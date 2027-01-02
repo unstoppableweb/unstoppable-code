@@ -93,7 +93,6 @@ const MORE_PROVIDERS: readonly MoreProvider[] = [
   },
 ];
 
-/** Which of the Settings-only providers this build offers. */
 function useOfferedMoreProviders(): readonly MoreProvider[] {
   const offered: Readonly<Record<MoreProviderId, boolean>> = {
     cursor: true,
@@ -104,14 +103,6 @@ function useOfferedMoreProviders(): readonly MoreProvider[] {
   return MORE_PROVIDERS.filter((provider) => offered[provider.id]);
 }
 
-/**
- * What the billing setup gate adds to the first-run provider rows: Ollama,
- * the providers set up in Settings, and an "All provider settings" link,
- * with click analytics for `surface`. While `active`, it also records the
- * gate's view for `surface` (once per gate episode). First run spreads these
- * onto its own chooser only while the gate is shown, so the chooser never
- * remounts (and never drops a sign-in in progress) when the gate clears.
- */
 export function useBillingGateChooserProps(
   surface: BillingSetupGateSurface,
   active: boolean,
@@ -131,11 +122,6 @@ export function useBillingGateChooserProps(
   }, [active, surface]);
 
   if (!active) return {};
-  // The App Advisor window has its own settings modal (Orchestrator defaults
-  // only) and no route to the main window's provider Settings, so the rows
-  // that only open Settings would do nothing there. Offer them only where
-  // Settings is reachable; the Claude, Codex, AI Credits and gateway rows
-  // work in place in either window.
   const settingsReachableHere =
     typeof document === 'undefined' ||
     document.body.dataset.rendererSurface !== 'app-advisor';
@@ -211,12 +197,6 @@ export function useBillingGateChooserProps(
   };
 }
 
-/**
- * The organization's model policy leaves nothing runnable on any lane, so no
- * provider row could clear the gate. The same test the No billing source
- * notice applies (`policyOnlyDeadEnd`): a real policy in force, and a lane
- * resolution that names no lane or has no policy-allowed lane at all.
- */
 function usePolicyOnlyDeadEnd(projectId: string | undefined): boolean {
   const laneFactsVersion = useSyncExternalStore(
     subscribeRendererBillingLaneFacts,
@@ -239,21 +219,10 @@ function usePolicyOnlyDeadEnd(projectId: string | undefined): boolean {
         resolution.lanesNeeded.length === 0) ||
       (resolution.missing === 'both' && !resolution.hasPolicyAllowedLane)
     );
-    // The lane and model fact versions stand for module-level runtimes the
-    // resolver reads.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [projectId, modelDefaults, laneFactsVersion, modelFactsVersion]);
 }
 
-/**
- * The billing setup gate on desktop: the shared billing setup panel with the
- * first-run rows (Claude, Codex, the AI gateway, the account row), Ollama,
- * and the providers that can only be set up in Settings. It replaces a
- * new-chat composer while readiness is confirmed `none`; the sidebar,
- * Settings and existing chats stay reachable. There is no Skip.
- *
- * Hosts mount it only while `useDesktopBillingGate().gate.shown`.
- */
 export function DesktopBillingSetupGate({
   surface,
   projectId,
@@ -261,22 +230,8 @@ export function DesktopBillingSetupGate({
   onReturnFocus,
 }: {
   readonly surface: BillingSetupGateSurface;
-  /**
-   * The project the replaced composer would start its chat in. Used only to
-   * spot an organization policy that leaves nothing runnable; omitted, the
-   * gate shows the provider rows.
-   */
   readonly projectId?: string;
-  /**
-   * The composer box this panel replaces. Read on the panel's first render,
-   * while the composer is still in the document: when focus was inside it,
-   * the panel takes focus.
-   */
   readonly composerRef?: RefObject<HTMLElement | null>;
-  /**
-   * Called after the panel goes away while it held focus, once the composer
-   * is back, so the host can focus its editor.
-   */
   readonly onReturnFocus?: () => void;
 }): JSX.Element {
   const gateProps = useBillingGateChooserProps(surface, true);
@@ -288,9 +243,6 @@ export function DesktopBillingSetupGate({
   const regionRef = useRef<HTMLDivElement | null>(null);
   const onReturnFocusRef = useRef(onReturnFocus);
   onReturnFocusRef.current = onReturnFocus;
-  // A layout cleanup runs before the panel's nodes leave the document, so it
-  // can still see whether focus was inside. The composer mounts in the same
-  // commit; focus it on the next frame.
   useLayoutEffect(() => {
     const region = regionRef.current;
     return (): void => {
@@ -305,10 +257,6 @@ export function DesktopBillingSetupGate({
   return (
     <div ref={regionRef} className="flex w-full min-w-0 flex-col">
       {policyDeadEnd ? (
-        // No provider row can help: the organization's model policy leaves
-        // nothing runnable on any lane. "Contact your admin" in place of the
-        // rows, with the copy the No billing source notice shows for this
-        // dead end.
         <ContactAdminPanel surface={surface} focusOnMount={focusOnMount} />
       ) : (
         <FirstRunProviderChooser
@@ -331,7 +279,6 @@ function ContactAdminPanel({
   readonly focusOnMount: boolean;
 }): JSX.Element {
   const ref = useRef<HTMLElement | null>(null);
-  // Read once, on mount, as the shared panel does.
   const focusOnMountRef = useRef(focusOnMount);
   useEffect(() => {
     if (focusOnMountRef.current) ref.current?.focus({ preventScroll: true });

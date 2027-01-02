@@ -1,16 +1,5 @@
 import { BlockList, isIP } from 'node:net';
 
-/**
- * The one rule for whether an IP address is public, shared by every Node
- * caller that refuses non-public network targets: the plugin source gate in
- * Electron main and the daemon (`catalog/plugin-write-security.ts`) and MCP
- * OAuth endpoint resolution in Electron main (`main/mcp/network-address.ts`)
- * (CAN-9911). A change here changes all of them, so keep it a pure address
- * rule. `packages/mcp-oauth-core/src/network-address.ts` keeps a separate,
- * browser-safe rule without Node's BlockList.
- */
-
-/** IPv4 ranges that are never public (loopback, private, CGNAT, reserved). */
 const NON_PUBLIC_IPV4: readonly (readonly [string, number])[] = [
   ['0.0.0.0', 8],
   ['10.0.0.0', 8],
@@ -29,11 +18,6 @@ const NON_PUBLIC_IPV4: readonly (readonly [string, number])[] = [
   ['240.0.0.0', 4],
 ];
 
-/**
- * IPv6 ranges that are never public. Besides loopback, unique-local,
- * link-local and multicast: IPv4-compatible (`::a.b.c.d`), SIIT
- * IPv4-translated, and documentation ranges.
- */
 const NON_PUBLIC_IPV6: readonly (readonly [string, number])[] = [
   ['::', 128],
   ['::1', 128],
@@ -51,8 +35,6 @@ const NON_PUBLIC_IPV6: readonly (readonly [string, number])[] = [
 const NON_PUBLIC_NETWORKS = new BlockList();
 for (const [address, prefix] of NON_PUBLIC_IPV4) {
   NON_PUBLIC_NETWORKS.addSubnet(address, prefix, 'ipv4');
-  // NAT64 (`64:ff9b::/96`) and 6to4 (`2002::/16`) embed an IPv4 address, so
-  // each non-public IPv4 range is non-public inside them too.
   const [a, b, c, d] = address.split('.').map(Number);
   const high = ((a << 8) | b).toString(16);
   const low = ((c << 8) | d).toString(16);
@@ -76,7 +58,6 @@ function mappedIpv4Address(address: string): string | null {
   return [high >> 8, high & 0xff, low >> 8, low & 0xff].join('.');
 }
 
-/** True for loopback, private, link-local, CGNAT, multicast, and reserved IPs. */
 export function isNonPublicIpAddress(address: string): boolean {
   const normalized = address.toLowerCase().replace(/^\[|\]$/g, '');
   const mappedIpv4 = mappedIpv4Address(normalized);

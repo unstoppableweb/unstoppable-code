@@ -7,12 +7,6 @@ import type {
 import { toAppError } from '@canopy/protocol/app-errors';
 import { localChatBackend } from '@/stores/chat/backend';
 
-/*
- * A local chat's held agent secrets for the Secrets chip (U3): names and
- * metadata only, read over private IPC blocked from remote control, and read
- * again whenever main says the chat's secrets or ambient status changed.
- */
-
 const EMPTY: AgentSecretsListResponse = { secrets: [], ambient: 'none' };
 
 function sameScope(
@@ -26,14 +20,8 @@ function sameScope(
   );
 }
 
-// No name in the text: the chip's notice isn't blocked from session replay,
-// and the row still shows which secret it was.
 const REVOKE_FAILED = "Couldn't revoke the secret. Try again.";
 
-/**
- * What the composer's Secrets chip shows and does: a local chat's
- * (`useChatAgentSecrets`) or a cloud chat's (`useWebCoreChatSecrets`).
- */
 export interface ComposerAgentSecrets {
   readonly state: {
     readonly secrets: readonly Pick<
@@ -42,10 +30,8 @@ export interface ComposerAgentSecrets {
     >[];
     readonly ambient: AgentSecretsListResponse['ambient'];
   };
-  /** Resolves what went wrong when the revoke failed, else undefined. */
   readonly revoke: (name: string) => Promise<string | undefined>;
   readonly restart: () => Promise<void>;
-  /** Reads the list again, as the chip opens; local chats are pushed. */
   readonly refresh?: () => void;
 }
 
@@ -53,7 +39,6 @@ export interface ChatAgentSecrets extends ComposerAgentSecrets {
   readonly state: AgentSecretsListResponse;
 }
 
-/** The chat's held secrets, refetched whenever main says they changed. */
 export function useChatAgentSecrets(
   scope: AgentSecretsChatScope | undefined,
 ): ChatAgentSecrets {
@@ -75,8 +60,6 @@ export function useChatAgentSecrets(
         .listAgentSecrets(target)
         .then((next) => {
           if (!cancelled && current === generation) {
-            // An answer equal to the held one keeps it, so the composer does
-            // not render again when its chat opens.
             setState((previous) =>
               JSON.stringify(previous) === JSON.stringify(next)
                 ? previous
@@ -85,9 +68,6 @@ export function useChatAgentSecrets(
           }
         })
         .catch((error: unknown) => {
-          // A list that can't be read for now keeps what shows; the next
-          // change notice reads it again. Classified only: the reply holds
-          // names, never a value.
           toAppError(error);
         });
     };
@@ -110,8 +90,6 @@ export function useChatAgentSecrets(
           response.ok ? undefined : (response.error ?? REVOKE_FAILED),
         )
         .catch((error: unknown): string => {
-          // The chip says it couldn't revoke; the store retries a revocation
-          // it couldn't write.
           toAppError(error);
           return REVOKE_FAILED;
         });
@@ -123,7 +101,6 @@ export function useChatAgentSecrets(
     await localChatBackend()
       .chat.restartForAgentSecrets({ projectId, worktreeId, chatId })
       .catch((error: unknown) => {
-        // Restart to apply stays offered while the chip still says restart.
         toAppError(error);
       });
   }, [projectId, worktreeId, chatId]);

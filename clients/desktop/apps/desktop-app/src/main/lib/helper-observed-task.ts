@@ -11,7 +11,6 @@ import {
 } from '@canopy/desktop-shared/types';
 import { codexServiceTierForModelConfig } from '@canopy/execution-engine/lib/codex-model-config';
 import { getExecutionObservabilityIngest } from '../observability/ingest';
-import type { HelperInvocation } from '../ollama/helper-invocation';
 import type { RunWithOptionalHelperPluginsOptions } from './helper-plugin-resolution';
 
 export interface HelperAuditContext {
@@ -31,11 +30,6 @@ export interface ObservedHelperTaskOptions {
   auditContext?: HelperAuditContext;
   chatId?: string;
   linkTarget?: AgentAuditLinkTarget;
-  /**
-   * Set when the caller already knows this helper routed through AI Credits at
-   * start time. Helpers that resolve routing inside their query should instead
-   * call {@link markObservedHelperTaskAiCreditsRouted} once resolved.
-   */
   aiCreditsRouted?: boolean;
 }
 
@@ -150,62 +144,21 @@ export function startObservedHelperTask(
   getExecutionObservabilityIngest().startObservedTask(options.taskKey, entry);
 }
 
-/**
- * Mark an already-started observed helper task as having routed through AI
- * Credits. Used by helpers that resolve routing inside their query (after the
- * observed task is started) so the Audit Trail entry reflects the real path.
- */
 export function markObservedHelperTaskAiCreditsRouted(
   taskKey: string,
   aiCreditsRouted: boolean,
   accountProxyRouted = false,
 ): void {
-  // The account proxy served it: no native account is credited (CAN-4030).
   if (accountProxyRouted) {
     getExecutionObservabilityIngest().markObservedTaskAccountProxyRouted(
       taskKey,
     );
   }
-  // `aiCreditsRouted` is documented as absent on natively-authenticated runs,
-  // so only persist the field when routing actually happened. Writing an
-  // explicit `false` would diverge from the pre-resolution entry (where the
-  // field is absent) and contradict the AgentAuditEntry contract.
   if (!aiCreditsRouted) {
     return;
   }
   getExecutionObservabilityIngest().updateObservedTask(taskKey, {
     aiCreditsRouted: true,
-  });
-}
-
-/**
- * Record the model and route an already-started helper task actually ran,
- * when routing substituted another model (a Personal or organization AI
- * gateway model) or an organization's gateway carried it, so the Audit Trail
- * and cost views name what answered and who paid. The provider,
- * source and harness come from the resolved route, never a catalog lookup
- * that could fail an answered run.
- */
-export function markObservedHelperTaskModel(
-  taskKey: string,
-  model: string,
-  route: Pick<
-    HelperInvocation,
-    'providerType' | 'source' | 'harness' | 'modelGatewayRouted'
-  >,
-  modelConfig: AgentModelConfig | undefined,
-): void {
-  getExecutionObservabilityIngest().updateObservedTask(taskKey, {
-    model,
-    provider: route.providerType,
-    modelSource: route.source,
-    executionHarness: route.harness,
-    serviceTier:
-      route.harness === 'codex'
-        ? codexServiceTierForModelConfig(modelConfig)
-        : undefined,
-    // An organization's gateway, not AI Credits, carried it.
-    ...(route.modelGatewayRouted === true ? { modelGatewayRouted: true } : {}),
   });
 }
 

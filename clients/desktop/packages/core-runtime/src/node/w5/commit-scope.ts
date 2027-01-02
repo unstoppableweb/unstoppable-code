@@ -10,16 +10,12 @@ import type { W5CommitRequest, W5Resource } from './commit-log';
 
 export interface W5CommitOptions {
   operation: string;
-  /** Host-local files to lock before work; multi-file boundaries declare their full set. */
   locks?: readonly W5RepositoryLock[];
-  /** Fence declared locks' entry images, including unchanged or absent dependencies. */
   fenceLockedFiles?: boolean;
   expectedRevisions?: W5CommitRequest['expectedRevisions'];
   receipt?: W5CommitRequest['receipt'];
   reservationId?: string;
-  /** Portable result recorded atomically with the files and receipt. */
   outcome?: unknown;
-  /** Trusted attempt signal before the decision; never sent to the worker. */
   beforeDecision?: () => void;
 }
 
@@ -38,9 +34,7 @@ export interface W5CommitScope {
   advance: Map<string, W5Resource>;
   storage: Map<string, W5StorageTarget>;
   afterCommit: Array<() => void | Promise<void>>;
-  /** Owner phases that must finish under the scope's locks after application. */
   afterApply: Array<() => void | Promise<void>>;
-  /** Synchronous host-memory undo for work that wrote nothing durable. */
   onAbort: Array<() => void>;
   closed: boolean;
   store: object;
@@ -48,14 +42,8 @@ export interface W5CommitScope {
 
 const context = new AsyncLocalStorage<W5CommitScope>();
 
-/** Each written file's commits, from application until their post-commit work ends. */
 const settling = new Map<string, Set<Promise<void>>>();
 
-/**
- * The commits that wrote `path` and have not finished their post-commit work,
- * which runs after their locks release. Awaiting them from that work would
- * never settle.
- */
 export function w5CommitsSettling(path: string): Promise<void>[] {
   return Array.from(settling.get(path) ?? []);
 }
@@ -86,17 +74,10 @@ export function currentW5CommitScope(): W5CommitScope | undefined {
   return scope;
 }
 
-/**
- * Runs host work that precedes a decision without belonging to it (chat
- * normalization before a defaults change): its W5 writes, and the deferred
- * ones it schedules, commit on their own instead of joining or outliving the
- * caller's scope.
- */
 export function outsideW5CommitScope<T>(work: () => T): T {
   return context.exit(() => outsideW5CommitLocks(work));
 }
 
-/** Repository hooks and host notifications run only after durable application. */
 export async function afterW5Commit(
   work: () => void | Promise<void>,
 ): Promise<void> {
@@ -105,12 +86,6 @@ export async function afterW5Commit(
   else await work();
 }
 
-/**
- * Runs after durable application while the scope still holds its locks, for
- * registry-owner phases (such as sidebar group reconciliation) that rely on
- * that lock to serialize their own writes. Outside a scope it runs now, under
- * whatever lock the caller holds.
- */
 export async function afterW5Apply(
   work: () => void | Promise<void>,
 ): Promise<void> {
@@ -119,23 +94,16 @@ export async function afterW5Apply(
   else await work();
 }
 
-/**
- * Undoes host-memory state staged with the scope's writes when the scope
- * fails, so a refused decision leaves nothing behind. Outside a scope the
- * write has already applied, so there is nothing to undo.
- */
 export function onW5Abort(undo: () => void): void {
   currentW5CommitScope()?.onAbort.push(undo);
 }
 
-/** Boundaries project their result while still inside the staging scope. */
 export function setW5CommitOutcome(outcome: unknown): void {
   const scope = currentW5CommitScope();
   if (!scope) throw new Error('A W5 outcome requires a commit scope');
   scope.options.outcome = outcome;
 }
 
-/** No retry: work may have performed Git, filesystem or other host effects. */
 export async function runW5Commit<T>(
   store: object,
   options: W5CommitOptions,
@@ -174,18 +142,15 @@ export async function runW5Commit<T>(
         let value: T;
         try {
           value = await context.run(scope, work);
-          // Detached descendants must not stage during decision/application.
           scope.closed = true;
           await commit(scope);
         } catch (error) {
-          // Still under the scope's locks, before any waiting writer rereads.
           for (const undo of scope.onAbort.reverse()) undo();
           throw error;
         } finally {
           scope.closed = true;
         }
         for (const callback of scope.afterApply) await callback();
-        // Before the locks release, so their next holder sees the work pending.
         settled = markSettling(Array.from(scope.files.keys()));
         return value;
       },

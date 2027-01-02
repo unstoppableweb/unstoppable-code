@@ -12,14 +12,10 @@ import { worktreeSavedReferences } from '../w5/worktree-storage-keys';
 import { isErrnoException } from '../type-guards';
 import { withBotRegistryFileLock } from '../bots/registry-store';
 
-/** Defined by the desktop and daemon builds; absent elsewhere, so read through `typeof`. */
 declare const __CANOPY_E2E__: boolean | undefined;
 
-/** What the process hosting the sidecar store supplies. */
 export interface SidebarGroupSidecarStorePorts {
-  /** The host's resolver for a workspace's sidecar file. */
   sidecarPath(workspaceId: string): string;
-  /** The host's admitted atomic replace. */
   writeFileAtomically(
     path: string,
     text: string,
@@ -30,7 +26,6 @@ export interface SidebarGroupSidecarStorePorts {
 
 let ports: SidebarGroupSidecarStorePorts | undefined;
 
-/** Install the host ports once, before any read or write. */
 export function configureSidebarGroupSidecarStore(
   next: SidebarGroupSidecarStorePorts,
 ): void {
@@ -52,17 +47,10 @@ function writeFileAtomically(
   return host().writeFileAtomically(...args);
 }
 
-// Registry owners serialize writes; read-only projections read without their
-// lock. Cache the raw envelope only, keyed by its exact text: every use still
-// reconciles against the complete current registry inventory.
 const envelopes = new Map<string, { text: string; value: unknown }>();
 
-// Main and core-daemon both write the sidecar (CAN-9912, Ruling 14:12 Q2 A):
-// the text this process's writer last read or wrote (`null`: absent), which
-// the file must still hold, under the lock, when it writes.
 const writerReads = new Map<string, string | null>();
 
-/** The sidecar's cross-process lockfile `.<file>.lock`, as the Bot stores'. */
 export function withSidebarItemGroupsLock<T>(
   workspaceId: string,
   work: () => Promise<T>,
@@ -85,7 +73,6 @@ async function currentText(path: string): Promise<string | null> {
 const pendingChanges = new Set<string>();
 const changeListeners = new Set<(workspaceId: string) => void>();
 
-/** The registry owner executes these phases inside its existing write lock. */
 export interface SidebarGroupRegistryReconciliation<T> {
   rows: T[];
   beforeWrite?: () => Promise<void>;
@@ -93,14 +80,12 @@ export interface SidebarGroupRegistryReconciliation<T> {
   rollback?: () => Promise<void>;
 }
 
-/** Restore a creation prewrite when its owning registry cannot commit. */
 export async function restoreSidebarItemGroupsEnvelope(
   workspaceId: string,
   envelope: unknown,
 ): Promise<void> {
   const path = getSidebarItemGroupsFilePath(workspaceId);
   await withSidebarItemGroupsLock(workspaceId, async () => {
-    // External writers may have installed newer data since the prewrite.
     await readSidebarItemGroups(workspaceId, sidebarGroupInventory([]));
     if (envelope === undefined) await rm(path, { force: true });
     else
@@ -122,7 +107,6 @@ export function onSidebarItemGroupsChanged(
   };
 }
 
-/** A sidecar another process may have written (the daemon's reconcile): publish it. */
 export function publishSidebarItemGroupsChangedElsewhere(
   workspaceId: string,
 ): void {
@@ -130,15 +114,12 @@ export function publishSidebarItemGroupsChangedElsewhere(
   publishSidebarItemGroupsChanged(workspaceId);
 }
 
-/** Publish pending workspace invalidation, not a correlated command receipt. */
 export function publishSidebarItemGroupsChanged(workspaceId: string): void {
   if (!pendingChanges.delete(workspaceId)) return;
   for (const listener of Array.from(changeListeners)) {
     try {
       listener(workspaceId);
-    } catch {
-      /* Observers cannot fail a durable write. */
-    }
+    } catch {}
   }
 }
 
@@ -152,10 +133,8 @@ export class SidebarItemGroupsVersionError extends Error {
   }
 }
 
-/** Upper bound for daemon query sidecar reads before buffering/parsing. */
 export const MAX_SIDEBAR_GROUPS_FILE_BYTES = 16 * 1024 * 1024;
 
-/** Raised when a byte-capped sidecar query read encounters a file above its cap. */
 export class SidebarItemGroupsFileTooLargeError extends Error {
   readonly maxBytes: number;
 
@@ -213,8 +192,6 @@ function openSidecarWithSignal(
     const onAbort = (): void => {
       if (settled) return;
       settled = true;
-      // The `openPromise` fulfillment handler owns closing any late handle so
-      // `handle.close()` is invoked exactly once.
       reject(createSidecarAbortError(signal));
     };
     signal.addEventListener('abort', onAbort, { once: true });
@@ -281,20 +258,10 @@ async function readUtf8FileCapped(
   }
 }
 
-/** `readOnly` skips quarantining an unreadable file; its owner does that. */
 export interface SidebarItemGroupsReadOptions {
   readOnly?: boolean;
-  /** Optional cancellation signal checked between I/O stages and passed to file reads. */
   signal?: AbortSignal;
-  /**
-   * Optional byte cap enforced on the actual bytes read from a single open file
-   * handle (used by `core.sidebar.group.list`, never by writers).
-   */
   maxBytes?: number;
-  /**
-   * Runs just before an unreadable file is set aside; throwing leaves it and
-   * its recovery copies as they were (CAN-8380).
-   */
   beforeQuarantine?: () => void;
 }
 
@@ -376,12 +343,7 @@ export async function readSidebarItemGroupsViews(
 }
 
 export interface SidebarItemGroupsWriteOptions {
-  /**
-   * Runs once the new file is staged, just before it is installed and again
-   * before each install retry; throwing abandons the write.
-   */
   beforeInstall?: () => void;
-  /** The caller already holds {@link withSidebarItemGroupsLock}. */
   locked?: boolean;
 }
 
@@ -392,10 +354,8 @@ export async function writeSidebarItemGroups(
   options?: SidebarItemGroupsWriteOptions,
 ): Promise<void> {
   const path = getSidebarItemGroupsFilePath(workspaceId);
-  // What this process decided from, taken before waiting for the lock.
   const decidedFrom = writerReads.get(path);
   const write = async (): Promise<void> => {
-    // The other process wrote since this one read: refuse, never overwrite.
     if (decidedFrom !== undefined && (await currentText(path)) !== decidedFrom)
       throw new Error('Sidebar groups changed in another process. Try again.');
     await writeLocked(workspaceId, path, groups, inventory, options);
@@ -412,8 +372,6 @@ async function writeLocked(
   inventory: SidebarGroupInventory,
   options?: SidebarItemGroupsWriteOptions,
 ): Promise<void> {
-  // Refuse to overwrite future data, including data installed externally since
-  // the preceding read. Transient I/O failures also abort the mutation.
   await readSidebarItemGroups(workspaceId, inventory);
   const value = {
     version: 1,
@@ -440,7 +398,6 @@ async function writeLocked(
   pendingChanges.add(workspaceId);
 }
 
-/** Test-only fence around the real writer, never an alternate persistence path. */
 async function waitForE2eGroupWriteFence(path: string): Promise<void> {
   if (
     typeof __CANOPY_E2E__ === 'undefined' ||
@@ -480,7 +437,6 @@ export interface SidebarGroupRegistryItem {
 }
 
 export interface SidebarGroupInventory extends SidebarItemGroupInventory {
-  /** Saved owner IDs mapped to the live worktree ID they name. */
   savedReferenceToCurrentId: ReadonlyMap<string, string>;
 }
 
@@ -505,15 +461,12 @@ export function sidebarGroupInventory(
     liveItemIds: [...items.map((item) => item.id), ...additionalLiveItemIds],
     ineligibleItemIds: [
       ...childIds,
-      ...items
-        .filter((item) => item.pinned || item.hidden)
-        .map((item) => item.id),
+      ...items.filter((item) => item.hidden).map((item) => item.id),
     ],
     savedReferenceToCurrentId,
   };
 }
 
-/** Expand the live/ineligible inventory only for saved-form protocol parsing. */
 export function sidebarGroupSavedReferenceInventory(
   inventory: SidebarGroupInventory,
   additionalLiveItemIds: readonly string[] = [],
@@ -534,7 +487,6 @@ export function sidebarGroupSavedReferenceInventory(
   };
 }
 
-/** Project parsed saved references without changing their durable source form. */
 export function currentSidebarItemGroupViews(
   savedGroups: readonly SidebarItemGroup[],
   inventory: SidebarGroupInventory,
@@ -573,7 +525,6 @@ export function currentSidebarItemGroupViews(
   return normalizeSidebarItemGroups(projected, currentInventory);
 }
 
-/** Keep an unchanged group's saved owner form; new/moved memberships stay current. */
 export function preserveSidebarItemGroupSavedReferences(
   currentGroups: readonly SidebarItemGroup[],
   savedGroups: readonly SidebarItemGroup[],
@@ -611,8 +562,6 @@ export function preserveSidebarItemGroupSavedReferences(
 }
 
 export interface SidebarItemGroupViews {
-  /** Normalized groups in the representation parsed from disk. */
   savedGroups: SidebarItemGroup[];
-  /** The same groups projected through saved worktree references. */
   groups: SidebarItemGroup[];
 }

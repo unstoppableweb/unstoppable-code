@@ -35,14 +35,6 @@ const MAP_WRITER: AdmittedWriterTarget = {
   module: 'main/lib/cowork-migration-map',
 };
 
-/**
- * In-memory cache of the persisted id-map so
- * {@link getCoworkWorkspaceIdForLegacyChatProject} can offer a synchronous
- * lookup (mirrors the `workspace-registry.ts` pattern: an async writer
- * populates a module-level cache that a sync accessor reads). The cache is
- * primed by {@link loadCoworkMigrationMapCache} and kept current by
- * {@link writeCoworkMigrationMap}.
- */
 let cachedIdMap: Record<string, string> = {};
 
 function normalizeIdMap(value: unknown): Record<string, string> {
@@ -82,7 +74,6 @@ function parseMap(bytes: Buffer): MapFile {
     return newer ? { kind: 'newer', bytes } : { kind: 'damaged', bytes };
   }
   if (!isRecord(value.idMap)) return { kind: 'damaged', bytes };
-  // Non-string values are dropped, as before; the file still reads as ready.
   return { kind: 'ready', idMap: normalizeIdMap(value.idMap), bytes };
 }
 
@@ -104,9 +95,6 @@ function writeMapFile(filePath: string, content: Buffer): Promise<void> {
   });
 }
 
-// Every load and write runs in turn, so a refresh never lands over a newer
-// write from this process. Electron's single-instance lock keeps other
-// desktop processes out.
 let mapQueue: Promise<void> = Promise.resolve();
 
 function serialized<T>(task: () => Promise<T>): Promise<T> {
@@ -118,12 +106,8 @@ function serialized<T>(task: () => Promise<T>): Promise<T> {
   return run;
 }
 
-/** Last-good content this process has confirmed, per map path. */
 const confirmedLastGood = new Map<string, Buffer>();
 
-// Recovery never blocks startup or the migration: a failed evidence copy,
-// last-good read, install or refresh is logged and reported, and the load
-// serves what it would have served without that step.
 function bestEffortFailed(action: string, error: unknown): void {
   logMainProcessWarn(`[cowork-migration-map] Failed to ${action}`, {
     error: error instanceof Error ? error.message : String(error),
@@ -149,9 +133,9 @@ async function refreshLastGood(filePath: string, bytes: Buffer): Promise<void> {
   if (confirmedLastGood.get(filePath)?.equals(bytes)) return;
   try {
     const lastGoodPath = createCoworkMigrationMapLastGoodPath(filePath);
-    const lastGood = await readMapFile(lastGoodPath).catch(
-      (): MapFile => ({ kind: 'missing' }),
-    );
+    const lastGood = await readMapFile(lastGoodPath).catch((): MapFile => ({
+      kind: 'missing',
+    }));
     if (lastGood.kind !== 'ready' || !lastGood.bytes.equals(bytes)) {
       await writeMapFile(lastGoodPath, bytes);
     }
@@ -161,7 +145,6 @@ async function refreshLastGood(filePath: string, bytes: Buffer): Promise<void> {
   }
 }
 
-/** Keeps `bytes` once as a damaged copy, with at most the newest five. */
 async function keepDamagedCopy(filePath: string, bytes: Buffer): Promise<void> {
   try {
     const folder = dirname(filePath);
@@ -196,20 +179,12 @@ async function installLastGood(filePath: string, bytes: Buffer): Promise<void> {
   }
 }
 
-/**
- * The id-map to serve. Leaks, never blocks: a missing or unreadable map with
- * no last-good copy reads as empty, as it always has, so untranslated legacy
- * ids fall back to themselves. An unreadable map's bytes are kept aside
- * first, so a pending migration that then rewrites the map keeps the
- * evidence.
- */
 async function loadMap(): Promise<Record<string, string>> {
   const filePath = getCoworkMigrationMapFilePath();
   let primary: MapFile;
   try {
     primary = await readMapFile(filePath);
   } catch (error) {
-    // Unreadable for a reason other than absence, which always threw.
     const lastGood = await readLastGood(filePath);
     if (!lastGood) throw error;
     logMainProcessWarn(
@@ -230,7 +205,6 @@ async function loadMap(): Promise<Record<string, string>> {
   }
   const lastGood = await readLastGood(filePath);
   if (!lastGood) return {};
-  // A newer map is never written over by a restore; serve last-good in memory.
   if (primary.kind !== 'newer') await installLastGood(filePath, lastGood.bytes);
   logMainProcessWarn(
     '[cowork-migration-map] Serving the id-map from its last-good copy',
@@ -240,19 +214,12 @@ async function loadMap(): Promise<Record<string, string>> {
 }
 
 export async function readCoworkMigrationMap(): Promise<CoworkMigrationMapFile> {
-  return serialized(
-    async (): Promise<CoworkMigrationMapFile> => ({
-      version: MAP_VERSION,
-      idMap: await loadMap(),
-    }),
-  );
+  return serialized(async (): Promise<CoworkMigrationMapFile> => ({
+    version: MAP_VERSION,
+    idMap: await loadMap(),
+  }));
 }
 
-/**
- * Writes the id-map durably and atomically: last-good first, so it never
- * lacks an entry the map has, then the map. Only a failed folder or map
- * write rejects, as before; a failed last-good write is logged and reported.
- */
 export async function writeCoworkMigrationMap(
   idMap: Record<string, string>,
 ): Promise<void> {
@@ -280,37 +247,18 @@ export async function writeCoworkMigrationMap(
   cachedIdMap = normalized;
 }
 
-/**
- * Loads the persisted id-map from disk into the in-memory cache. Safe to call
- * on every startup regardless of whether the migration itself has already
- * run, so translation lookups keep working across app restarts.
- */
 export async function loadCoworkMigrationMapCache(): Promise<void> {
   const { idMap } = await readCoworkMigrationMap();
   cachedIdMap = idMap;
 }
 
-/**
- * Synchronous lookup of the cowork workspace id that a legacy standalone-chat
- * project id was migrated to. Returns `null` when the cache has not been
- * primed yet or the legacy id has no recorded mapping (e.g. it was never a
- * real chat project). Intended to back a future read-time translation shim
- * for persisted `linkTarget`s and other old-id references.
- */
 export function getCoworkWorkspaceIdForLegacyChatProject(
   legacyId: string,
 ): string | null {
-  return cachedIdMap[legacyId] ?? null;
+  const own = Object.prototype.hasOwnProperty.call(cachedIdMap, legacyId);
+  return own ? cachedIdMap[legacyId] : null;
 }
 
-/**
- * Resolves a legacy standalone-chat project id (or an already-current cowork
- * workspace id) to the cowork workspace id that main-process persistence
- * helpers should address. Falls back to the input id unchanged when there is
- * no recorded legacy mapping, so this is correct both before Plan 5 (renderer
- * still sends legacy chat-project ids) and after Plan 5 (renderer sends real
- * workspace ids directly, making the lookup a no-op).
- */
 export function resolveCoworkWorkspaceId(legacyOrWorkspaceId: string): string {
   return (
     getCoworkWorkspaceIdForLegacyChatProject(legacyOrWorkspaceId) ??
@@ -318,13 +266,6 @@ export function resolveCoworkWorkspaceId(legacyOrWorkspaceId: string): string {
   );
 }
 
-/**
- * CAN-9909 8a-H SC-2: the cowork workspace this id-map records for a legacy
- * standalone-chat scope, else null (another scope, or a legacy id with no
- * entry). The one lookup behind both the scope every forwarder sends
- * ({@link canonicalDaemonChatScope}) and so of the owner of the scope's flush
- * and deletion fences (daemon-chat-scope-route.ts `daemonServesChatScope`).
- */
 export function mappedStandaloneCoworkWorkspaceId(scope: {
   readonly projectId: string;
   readonly worktreeId: string;
@@ -334,27 +275,12 @@ export function mappedStandaloneCoworkWorkspaceId(scope: {
     : null;
 }
 
-/**
- * CAN-9909 8a-H SC-2 (Codex Run 3 I1): whether this id-map records
- * `workspaceId` as a cowork workspace, the destination of a migrated legacy
- * standalone-chat project. Lets the owner of a canonical cowork scope's flush
- * and deletion fences (daemon-chat-scope-route.ts `daemonServesChatScope`) be
- * decided before main's registry types the workspace, as its reads and queue
- * writes already go to the daemon then.
- */
 export function isCoworkWorkspaceIdInMigrationMap(
   workspaceId: string,
 ): boolean {
   return Object.values(cachedIdMap).includes(workspaceId);
 }
 
-/**
- * CAN-9909 8a-H SC-2: the chat scope core-daemon serves for this one. The
- * legacy standalone-chat sentinel aliases its cowork workspace's `home` entry
- * (`chat-scope-paths.ts`), so it is sent as `(coworkWorkspaceId, 'home')`
- * from this id-map; the daemon refuses the alias and never reads the map.
- * Every other scope is already canonical.
- */
 export function canonicalDaemonChatScope<
   Scope extends { readonly projectId: string; readonly worktreeId: string },
 >(scope: Scope): Scope {
@@ -366,11 +292,6 @@ export function canonicalDaemonChatScope<
   };
 }
 
-/**
- * {@link canonicalDaemonChatScope} over a routed `{ workspaceId, worktreeId }`
- * scope: what every Electron main forwarder sends to core-daemon. The same
- * object when it is already canonical.
- */
 export function canonicalDaemonRoutedChatScope<
   Scope extends { readonly workspaceId: string; readonly worktreeId: string },
 >(scope: Scope): Scope {
@@ -388,7 +309,6 @@ export function canonicalDaemonRoutedChatScope<
       };
 }
 
-/** @internal - exposed for testing only */
 export const coworkMigrationMapTestExports: {
   resetCache: () => void;
 } = {

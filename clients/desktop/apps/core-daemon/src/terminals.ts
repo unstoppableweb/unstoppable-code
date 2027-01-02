@@ -19,6 +19,8 @@ import {
   type TerminalHostLaunch,
   type TerminalHostProcess,
   type TerminalHostTerminal,
+  type TerminalRootCreate,
+  type WorkerTerminalHandlerOptions,
 } from '@canopy/core-runtime/node/terminal/host';
 import {
   TerminalRecordAuthority,
@@ -33,6 +35,8 @@ import type {
   OwnedExecutionHostPort,
 } from '@canopy/core-platform/execution-host';
 import {
+  CLAUDE_TERMINAL_BOT_HOME_ROOT_ID,
+  isClaudeTerminalBotScope,
   WORKER_TERMINAL_INSTRUCTION_DEFINITIONS,
   WORKER_TERMINAL_QUERY_DEFINITIONS,
   WORKER_TERMINAL_RECORD_INSTRUCTION_DEFINITIONS,
@@ -54,21 +58,14 @@ import {
   accountExecutionHost,
   type DaemonExecutionAccounting,
 } from './execution';
+import type { DaemonChatTerminals } from './chat-turn-terminal';
+import { createDaemonExecutionHostHealth } from './execution-host-health';
 
-/**
- * The terminal host's limits. Terminal output lives in replay windows of at
- * most 1 MiB for at most 48 terminals, so these leave wide headroom; a host
- * past them is stopped and its terminals reported lost.
- */
 export const DAEMON_TERMINAL_HOST_BUDGET: ExecutionHostBudget = {
   heapMb: 768,
   rssMb: 1536,
 };
 
-/**
- * Every `worker.terminal.*` operation the daemon serves (CAN-5088), with
- * the worktree terminal record (CAN-7051) and the events stream (CAN-8038).
- */
 export const DAEMON_TERMINAL_DEFINITIONS = {
   queries: {
     ...WORKER_TERMINAL_QUERY_DEFINITIONS,
@@ -87,31 +84,27 @@ export const DAEMON_TERMINAL_DEFINITIONS = {
 };
 
 export interface DaemonTerminalOptions {
-  /** Launches budgeted execution hosts: the daemon relaunched in entry mode. */
   readonly hosts: OwnedExecutionHostPort;
-  /** Stops what the hosts ran on, after they stopped. */
+  readonly hostsDirectory?: string;
   readonly shutdown?: () => Promise<void>;
-  /** Resolves the selected scope and its trusted owner on every request. */
   readonly resolveScope: FilesystemScopeResolver;
-  /**
-   * The daemon's execution accounting: the terminal host holds a `terminal`
-   * lease and a registration of its process tree while it runs (CAN-5690).
-   */
   readonly accounting?: DaemonExecutionAccounting;
-  /** Observes each terminal host that ended under its terminals. */
   readonly onHostLost?: (report: {
     readonly code: number;
     readonly lost: number;
   }) => void;
-  /** The daemon's data root, which holds `terminal-records/` (CAN-7051). */
   readonly dataRoot: string;
-  /** The host's directory flush after each record install. */
   readonly flushDirectorySync: (directory: string) => void;
   readonly log?: (message: string, details: Record<string, unknown>) => void;
-  /**
-   * Tests only: give every Claude worker spawn its own private terminal host
-   * (the win32 default; see {@link createDaemonTerminalRuntime}).
-   */
+  readonly launchEnvironment?: WorkerTerminalHandlerOptions['launchEnvironment'];
+  readonly onInterrupted?: WorkerTerminalHandlerOptions['onInterrupted'];
+  readonly interruptPending?: WorkerTerminalHandlerOptions['interruptPending'];
+  readonly botLaunchRoot?: (
+    create: TerminalRootCreate & {
+      readonly projectId: string;
+      readonly worktreeId: string;
+    },
+  ) => Promise<string | undefined>;
   readonly isolateManagedTerminalHosts?: boolean;
 }
 
@@ -134,7 +127,6 @@ export interface VerifiedTerminalProcessGroupReaper {
   readonly drainPendingKills: () => Promise<void>;
 }
 
-/** Verifies POSIX PTY groups by `(pid, startTime)` before `-pid` SIGKILL. */
 export function createVerifiedTerminalProcessGroupReaper(
   opts: {
     readonly platform?: NodeJS.Platform;
@@ -208,20 +200,6 @@ export function createVerifiedTerminalProcessGroupReaper(
   };
 }
 
-/**
- * `worker.terminal.*` over a supervised terminal host process (CAN-5088).
- * The host is this daemon relaunched in its execution host entry mode, in
- * its own owned process tree under {@link DAEMON_TERMINAL_HOST_BUDGET}; it
- * starts with the first terminal and again after it ends. The module's
- * service stops it in phase 5, killing every terminal first: terminals hold
- * no keep-alive obligation (D4), so they end with the daemon.
- */
-/**
- * In-process managed-terminal port backed by the daemon's supervised terminal
- * host (CAN-9909 B4). Used by the daemon Claude worker runner to launch and
- * stop exact-environment managed commands without routing through the public
- * `worker.terminal.create` wire operation.
- */
 export interface DaemonManagedTerminalPort {
   spawn(request: {
     readonly projectId: string;
@@ -239,7 +217,6 @@ export interface DaemonManagedTerminalPort {
       readonly exitCode: number | null;
       readonly signal: string | null;
     }) => void;
-    /** Fences the create at the host before its OS spawn. */
     readonly signal?: AbortSignal;
   }): Promise<{
     readonly terminalId: string;
@@ -247,7 +224,6 @@ export interface DaemonManagedTerminalPort {
   }>;
   kill(terminalId: string, signal?: string): Promise<void>;
   release(terminalId: string, signal?: string): Promise<void>;
-  /** See {@link classifyManagedTerminalSpawnError}. */
   classifySpawnError(error: unknown): 'no_terminal' | 'unconfirmed';
   onExit(
     terminalId: string,
@@ -258,25 +234,20 @@ export interface DaemonManagedTerminalPort {
   ): () => void;
 }
 
+export type HasLiveTerminals = (scope: {
+  readonly projectId: string;
+  readonly worktreeId: string;
+}) => Promise<boolean>;
+
 export interface DaemonTerminalRuntime {
   readonly module: RuntimeModule;
   readonly managed: DaemonManagedTerminalPort;
+  readonly hasLiveTerminals: HasLiveTerminals;
+  readonly opened: Pick<DaemonChatTerminals, 'isRunning' | 'close'>;
 }
 
-/**
- * The supervisor's `unavailable` answer for a create it fenced before the
- * OS spawn; the managed port throws the same error for a create aborted
- * before it reached the supervisor.
- */
 const ABORTED_CREATE_MESSAGE = 'The terminal host request was aborted.';
 
-/**
- * The supervisor's own `failed` answers to a create whose PTY may still be
- * alive (CAN-9909 #14863): the host stopped answering or died mid-create, a
- * cancelled create's release was never confirmed, or its leader exited
- * before the drain was confirmed. Kept in step with supervisor.ts by the
- * runner hardening golden.
- */
 export const UNCONFIRMED_SPAWN_FAILURES: readonly string[] = [
   'The terminal host did not answer create.',
   'The terminal host stopped during create.',
@@ -286,15 +257,6 @@ export const UNCONFIRMED_SPAWN_FAILURES: readonly string[] = [
 const UNCONFIRMED_SPAWN_FAILURE_PREFIX =
   'Failed to release cancelled terminal:';
 
-/**
- * Classifies a rejected managed create for the Claude worker spawn
- * lifecycle, which removes the run's runtime folder only for `no_terminal`.
- * `no_terminal`: the host refused the create (any host-reported error), the
- * create was fenced before its OS spawn (`unavailable`), or a cancelled
- * create's PTY was released and its drain confirmed. `unconfirmed`: anything
- * the supervisor could not confirm (see {@link UNCONFIRMED_SPAWN_FAILURES})
- * or an error that is not the supervisor's; the folder then stays.
- */
 export function classifyManagedTerminalSpawnError(
   error: unknown,
 ): 'no_terminal' | 'unconfirmed' {
@@ -311,10 +273,16 @@ export function createDaemonTerminalRuntime(
   options: DaemonTerminalOptions,
 ): DaemonTerminalRuntime {
   const platform = hostOperatingSystem() ?? undefined;
-  // Each supervisor owns its verified process-group reaper (CAN-9909 #14863),
-  // so no host's pid bookkeeping can touch another's; stop drains them all.
   const reapers: ReturnType<typeof createVerifiedTerminalProcessGroupReaper>[] =
     [];
+  const hostHealth = createDaemonExecutionHostHealth({
+    service: 'worker.terminal.host',
+    entry: DAEMON_TERMINAL_HOST_ENTRY,
+    work: 'terminals',
+    ...(options.hostsDirectory !== undefined && {
+      directory: options.hostsDirectory,
+    }),
+  });
   const createSupervisor = (label: string): TerminalHostSupervisor => {
     const reaper = createVerifiedTerminalProcessGroupReaper({
       ...(platform && { platform }),
@@ -326,11 +294,13 @@ export function createDaemonTerminalRuntime(
       launch: (): TerminalHostProcess =>
         accountExecutionHost(
           options.accounting,
-          options.hosts.launch({
-            entry: DAEMON_TERMINAL_HOST_ENTRY,
-            serviceName: label,
-            budget: DAEMON_TERMINAL_HOST_BUDGET,
-          }),
+          hostHealth.observe(
+            options.hosts.launch({
+              entry: DAEMON_TERMINAL_HOST_ENTRY,
+              serviceName: label,
+              budget: DAEMON_TERMINAL_HOST_BUDGET,
+            }),
+          ),
           {
             family: 'terminal',
             label,
@@ -350,13 +320,6 @@ export function createDaemonTerminalRuntime(
     });
   };
   const supervisor = createSupervisor('Terminal host');
-  // Owner-only daemon Claude worker PTYs (CAN-9909 B4) run on private
-  // supervisors, never visible to interface-facing
-  // worker.terminal.{list,get,attach,write,resize,kill}; hosts start lazily
-  // on first spawn. On Windows each worker spawn gets its own host: the
-  // supervisor retires a host whose cancelled create was drained (reparented
-  // descendants can outlive taskkill inside its Job Object), and a shared
-  // host would take every other worker's terminal with it.
   const isolateManagedHosts =
     options.isolateManagedTerminalHosts ?? platform === 'win32';
   const sharedManagedSupervisor = createSupervisor(
@@ -366,8 +329,6 @@ export function createDaemonTerminalRuntime(
   const managedByTerminal = new Map<string, TerminalHostSupervisor>();
   const managedSupervisorFor = (terminalId: string): TerminalHostSupervisor =>
     managedByTerminal.get(terminalId) ?? sharedManagedSupervisor;
-  // The one writer of every worktree terminal record (CAN-7051): in this
-  // module, never in the PTY host, which only reports.
   const authority = new TerminalRecordAuthority({
     repository: new TerminalRecordRepository({
       dataRoot: options.dataRoot,
@@ -382,8 +343,6 @@ export function createDaemonTerminalRuntime(
   >();
   let recordWritesFenced = false;
   let fenceExitFailed = false;
-  // Even history reads can retry attribution and schedule installs. Only the
-  // lifecycle's final flush and disposal may bypass this admission fence.
   const activeRecord = (): TerminalRecordAuthority | null =>
     recordWritesFenced ? null : authority;
   const unsubscribeReports = supervisor.onReport((report, registration) => {
@@ -406,8 +365,6 @@ export function createDaemonTerminalRuntime(
   ): void => {
     const progress = outputProgress.get(registration);
     if (!progress) return;
-    // Only the host's own PTY exit confirms its final offset; it reports every
-    // byte before that exit. Any other end may have lost output.
     if (confirmedOffset === undefined || confirmedOffset > progress.nextOffset)
       authority.output(registration, TRUNCATION_MARKER_BYTES);
     outputProgress.delete(registration);
@@ -422,7 +379,6 @@ export function createDaemonTerminalRuntime(
   const fenceRecordWrites = (): void => {
     if (recordWritesFenced) return;
     recordWritesFenced = true;
-    // No later host exit can reach the record after this admission fence.
     for (const {
       registration,
       exitCode,
@@ -432,7 +388,6 @@ export function createDaemonTerminalRuntime(
       try {
         recordExit(registration, exitCode, signal);
       } catch {
-        // Finish fencing every lifetime; phase 6 reports the durability failure.
         fenceExitFailed = true;
       }
     }
@@ -451,6 +406,13 @@ export function createDaemonTerminalRuntime(
   };
   const terminalHandlers = createWorkerTerminalHandlers({
     supervisor,
+    ...(options.launchEnvironment && {
+      launchEnvironment: options.launchEnvironment,
+    }),
+    ...(options.onInterrupted && { onInterrupted: options.onInterrupted }),
+    ...(options.interruptPending && {
+      interruptPending: options.interruptPending,
+    }),
     record: {
       attribute: (attribution): TerminalRecordRegistration | undefined =>
         activeRecord()?.attribute(attribution),
@@ -468,7 +430,20 @@ export function createDaemonTerminalRuntime(
       outputProgress.set(registration, { nextOffset: fromOffset });
     },
     ...(options.log && { log: options.log }),
-    resolveRoot: async (scope, rootId) => {
+    resolveRoot: async (scope, rootId, create) => {
+      const { workspaceId: projectId, worktreeId } = scope;
+      if (
+        rootId === CLAUDE_TERMINAL_BOT_HOME_ROOT_ID &&
+        projectId !== undefined &&
+        worktreeId !== undefined &&
+        isClaudeTerminalBotScope({ projectId })
+      ) {
+        const home =
+          create &&
+          (await options.botLaunchRoot?.({ ...create, projectId, worktreeId }));
+        if (home === undefined) throw rootNotFound();
+        return home;
+      }
       let root;
       try {
         const catalog = await readFilesystemScope(
@@ -478,7 +453,6 @@ export function createDaemonTerminalRuntime(
         );
         root = catalog.byId.get(rootId);
       } catch (error) {
-        // A catalog the system refused to read is not a missing directory.
         if (isFilesystemSnapshotUnavailable(error))
           throw filesystemSnapshotFailure(error);
         throw rootNotFound();
@@ -487,8 +461,6 @@ export function createDaemonTerminalRuntime(
       return root.absolutePath;
     },
   });
-  // Record failures are the caller's to retry: an `apply` outcome is then
-  // unknown, and its producer keeps the batch.
   const recorded = <T>(run: () => T): Promise<T> => {
     try {
       return Promise.resolve(run());
@@ -519,8 +491,6 @@ export function createDaemonTerminalRuntime(
         });
       return run(record);
     });
-  // Only deliberate, side-effect-free input checks are permanent failures.
-  // Authority execution may already have published: retain same-request retry.
   const preflight = <T>(
     validate: () => void,
     run: (record: TerminalRecordAuthority) => T,
@@ -546,10 +516,9 @@ export function createDaemonTerminalRuntime(
       {
         name: 'worker.terminal.host',
         plane: 'worker',
+        health: hostHealth.health,
         stop: {
           5: async (signal): Promise<void> => {
-            // A phase timeout advances shutdown without awaiting this hook.
-            // Fence synchronously on abort, before flush can release ownership.
             signal.addEventListener('abort', fenceRecordWrites, { once: true });
             if (signal.aborted) fenceRecordWrites();
             try {
@@ -576,8 +545,6 @@ export function createDaemonTerminalRuntime(
         },
       },
       {
-        // Phase 5 drained the host or fenced reports at its deadline.
-        // Install every accepted report, even when host drain was unconfirmed.
         name: 'worker.terminal.record',
         plane: 'worker',
         stop: {
@@ -589,7 +556,6 @@ export function createDaemonTerminalRuntime(
                 throw new Error('Terminal record shutdown exits failed.');
             });
           },
-          // A failed final flush must not leave background publication retries.
           7: (): void => {
             fenceRecordWrites();
             authority.dispose();
@@ -692,8 +658,6 @@ export function createDaemonTerminalRuntime(
         : sharedManagedSupervisor;
       if (isolateManagedHosts)
         isolatedManagedSupervisors.add(managedSupervisor);
-      // An isolated host idles out on its own once its terminal is gone; the
-      // runtime only drops its reference when that terminal exits.
       const forget = (terminalId?: string): void => {
         if (terminalId !== undefined) managedByTerminal.delete(terminalId);
         if (isolateManagedHosts)
@@ -705,8 +669,6 @@ export function createDaemonTerminalRuntime(
           launch,
           request.cols ?? 120,
           request.rows ?? 40,
-          // Runs before held reports and exits arrive, so neither the
-          // caller's exit listener nor the host bookkeeping misses an exit.
           (terminal): void => {
             const targetId = terminal.session.id;
             managedByTerminal.set(targetId, managedSupervisor);
@@ -756,7 +718,37 @@ export function createDaemonTerminalRuntime(
     },
   };
 
-  return { module, managed };
+  const hasLiveTerminals: HasLiveTerminals = async ({
+    projectId,
+    worktreeId,
+  }) => {
+    const listed = await Promise.all(
+      [supervisor, sharedManagedSupervisor, ...isolatedManagedSupervisors].map(
+        (each) => each.list(),
+      ),
+    );
+    return listed
+      .flat()
+      .some(
+        ({ session }) =>
+          session.projectId === projectId && session.worktreeId === worktreeId,
+      );
+  };
+
+  return {
+    module,
+    managed,
+    hasLiveTerminals,
+    opened: {
+      isRunning: (terminalId) => supervisor.isLive(terminalId),
+      close: async (terminalId) => {
+        await supervisor.release(
+          terminalId,
+          TERMINAL_CANOPY_MANAGED_CLEANUP_SIGNAL,
+        );
+      },
+    },
+  };
 }
 
 export function createDaemonTerminalModule(

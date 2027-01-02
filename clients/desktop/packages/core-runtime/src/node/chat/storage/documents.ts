@@ -1,17 +1,3 @@
-/**
- * The chat document types the store persists. A host that owns the full
- * document model names them by augmenting `ChatStorageDocumentTypes`:
- *
- *   declare module '@canopy/core-runtime/node/chat/storage/documents' {
- *     interface ChatStorageDocumentTypes {
- *       PersistedChatTab: PersistedChatTab;
- *       // ...
- *     }
- *   }
- *
- * Without an augmentation, the portable shapes below apply. Types erase, so
- * the store's emitted JavaScript is the same for every host.
- */
 // eslint-disable-next-line @typescript-eslint/no-empty-object-type -- hosts augment it
 export interface ChatStorageDocumentTypes {}
 

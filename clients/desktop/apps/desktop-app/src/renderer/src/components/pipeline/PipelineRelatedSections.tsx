@@ -30,12 +30,6 @@ interface RelatedPipelineSourceData {
   loading: boolean;
 }
 
-/**
- * Fetch every locally readable pipeline plus its capability summary. Shared
- * Cloud pipelines are excluded: their definitions require per-pipeline remote
- * fetches, and unavailable/unauthorized items must never be recommended.
- * Fail-soft on IPC errors (sections fall back to empty states).
- */
 function useRelatedPipelineSources(
   cwd?: string,
   refreshKey = 0,
@@ -47,15 +41,12 @@ function useRelatedPipelineSources(
   const [loading, setLoading] = useState(true);
   useEffect(() => {
     let cancelled = false;
-    // Reset on cwd change so a worktree switch can't leave stale project
-    // pipelines (or a stale filePath paired with the new cwd) on screen.
     setData({ candidates: [], refsEntries: [] });
     setLoading(true);
     void (async (): Promise<void> => {
       const candidates: PipelineInfo[] = [];
       let refsEntries: PipelineCapabilityRefsEntry[] = [];
       try {
-        // Independent lookups — issue the IPC calls concurrently.
         const [stored, project, refs] = await Promise.all([
           window.pipelines.list(),
           cwd ? window.pipelines.discoverProject(cwd) : Promise.resolve(null),
@@ -70,9 +61,7 @@ function useRelatedPipelineSources(
         if (refs.success && refs.data) {
           refsEntries = refs.data.pipelines;
         }
-      } catch {
-        // Sections fall back to their empty states.
-      }
+      } catch {}
       if (!cancelled) {
         const readablePipelineKeys = new Set(
           refsEntries.map((entry) => pipelineRefsKey(entry)),
@@ -103,8 +92,6 @@ function editLinkForPipeline(
   if (info.source === 'project') {
     return { pipelineId: info.id, cwd, filePath: info.filePath };
   }
-  // Carry the stored-catalog namespace: bundled and user pipelines can share
-  // an id and bare-id lookups resolve user-before-bundled.
   return { pipelineId: info.id, source: info.source };
 }
 
@@ -148,30 +135,15 @@ function returnTargetForPipeline(
 interface PipelineRelatedSectionsProps {
   pipeline: Pipeline;
   pipelineInfo: PipelineInfo | null;
-  /** Editor load-locator cwd — only set when viewing a project pipeline. */
   cwd?: string;
-  /** Bumped only after a successful save so persisted summaries refetch. */
   refreshKey: number;
-  /** Capability detail that opened the current editor, if any. */
   returnToEntryId?: string;
-  /** Complete capability detail history that opened the current editor. */
   returnToEntryContext?: EntryDetailReturnContext;
-  /** Earlier pipeline in the current recommendation chain, if any. */
   returnToPipeline?: PipelineReturnTarget;
-  /** Marketplace discovery state behind the current pipeline. */
   returnToMarketplace?: PipelineReturnTarget['returnToMarketplace'];
-  /** Editor-owned dirty/save guard for recommendation navigation. */
   onNavigate: (navigate: (savedPipelineInfo?: PipelineInfo) => void) => void;
 }
 
-/**
- * "Similar pipelines" and "Related skills and plugins" sections for the
- * pipeline detail surface (CAN-2382), rendered at the bottom of the pipeline
- * settings panel. Similarity is deterministic: shared declared capabilities
- * first, then shared trigger types, then name/description overlap. Related
- * capabilities are the pipeline's declared refs that resolve against the
- * installed catalog.
- */
 export function PipelineRelatedSections({
   pipeline,
   pipelineInfo,
@@ -183,10 +155,6 @@ export function PipelineRelatedSections({
   returnToMarketplace,
   onNavigate,
 }: PipelineRelatedSectionsProps): JSX.Element {
-  // The locator cwd is unset for bundled/user/shared pipelines, but project
-  // pipelines from the active worktree should still surface as similar; fall
-  // back to the page-level active worktree the same way the capability
-  // surfaces do.
   const activeCwd = useActiveWorktreeCwd();
   const effectiveCwd = cwd ?? activeCwd;
   const { candidates, refsEntries, loading } = useRelatedPipelineSources(
@@ -196,8 +164,6 @@ export function PipelineRelatedSections({
   const { marketplaces, loading: marketplacesLoading } =
     useInstalledMarketplaces();
   const openPipelineEdit = useNavigationStore((s) => s.openPipelineEdit);
-  // The checkout the shown editor opened in, so a project workflow opened
-  // from here keeps its own assistant chats (phase 01g2).
   const shownEdit = useNavigationStore((s) => s.workflowEdit);
   const originWorktree =
     cwd !== undefined && shownEdit?.kind === 'pipeline' && shownEdit.cwd === cwd
@@ -207,9 +173,6 @@ export function PipelineRelatedSections({
     (s) => s.openPluginsNavigation,
   );
 
-  // Locator of the pipeline being viewed, used as the return target for
-  // recommendation clicks so Back restores this pipeline (CAN-2382).
-  // Unsaved drafts have no locator and simply skip the return context.
   const currentReturnTarget = useMemo(
     (): PipelineReturnTarget | undefined =>
       pipelineInfo
@@ -230,8 +193,6 @@ export function PipelineRelatedSections({
     ],
   );
 
-  // The current pipeline's declared refs come from the in-memory definition
-  // so unsaved drafts still contribute to the similarity signal.
   const capabilityKeys = useMemo(() => {
     const persistedEntry = pipelineInfo
       ? refsEntries.find(
@@ -254,8 +215,6 @@ export function PipelineRelatedSections({
     });
   }, [pipeline, pipelineInfo, refsEntries]);
 
-  // Keyed by source-qualified pipeline identity: bundled/user/project
-  // namespaces can reuse the same bare id.
   const refsByPipeline = useMemo(
     () =>
       new Map<string, readonly string[]>(
@@ -276,8 +235,6 @@ export function PipelineRelatedSections({
             source: pipelineInfo?.source ?? 'user',
             name: pipeline.name,
             description: pipeline.description ?? '',
-            // Live triggers from the in-memory definition, so drafts and
-            // unsaved edits score correctly.
             triggerTypes: getTriggerTypes(pipeline.on),
           },
           capabilityKeys,
@@ -288,8 +245,6 @@ export function PipelineRelatedSections({
     [pipelineInfo, pipeline, capabilityKeys, candidates, refsByPipeline],
   );
 
-  // Install-state resolution comes from the saved summary; a matched entry is
-  // required for navigation, so drafts and unsaved collections list nothing.
   const relatedCapabilities = useMemo(() => {
     const entry = pipelineInfo
       ? refsEntries.find(

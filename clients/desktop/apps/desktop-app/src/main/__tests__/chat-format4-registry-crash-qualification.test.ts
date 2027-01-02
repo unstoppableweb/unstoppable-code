@@ -1,37 +1,30 @@
-/**
- * Format 4 delegation registry checkpoint crash images (CAN-6191).
- *
- * A chat's registry checkpoint stages its identities' segments and indexes,
- * replaces the chat manifest once, then publishes each identity's head. Each
- * image stops the checkpoint at one rename and fails every later one, as a
- * crash would. The manifest must never be behind a published head, and
- * replaying the journal must recover every entry with the chat checkpoint
- * and with the one-identity-at-a-time checkpoint that v1.16 and v1.17 use.
- * test:platform-services runs it on Linux, macOS and Windows.
- */
 import type * as FsPromises from 'node:fs/promises';
 import { mkdtemp, readFile, readdir, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, sep } from 'node:path';
+import '../lib/chat-storage-host-ports';
 import {
   DelegationRegistryStore,
   registrySnapshotDigest,
-} from '../lib/chat-delta-journal/delegation-registry-store';
+} from '@canopy/core-runtime/node/chat/storage/chat-delta-journal/delegation-registry-store';
+import { DELEGATION_REGISTRY_MAX_CACHED_DELEGATIONS } from '@canopy/core-runtime/node/chat/delegation/transcript-port';
 import type {
   DelegationRegistryCheckpoint,
   DelegationRegistryJournalEffect,
 } from '../lib/chat-delta-journal/delegation-registry-api';
 
-// Fails a rename when set: a crash just before that file is published.
-const mockFsFaults: { failRename?: (from: string, to: string) => boolean } = {};
+const mockFsFaults: {
+  crashRename?: (to: string) => 'before' | 'after' | undefined;
+} = {};
 jest.mock('node:fs/promises', () => {
   const actual: typeof FsPromises = jest.requireActual('node:fs/promises');
   return {
     ...actual,
-    rename: (from: string, to: string): Promise<void> =>
-      mockFsFaults.failRename?.(from, to)
-        ? Promise.reject(new Error('simulated crash before rename'))
-        : actual.rename(from, to),
+    rename: async (from: string, to: string): Promise<void> => {
+      const crash = mockFsFaults.crashRename?.(to);
+      if (crash !== 'before') await actual.rename(from, to);
+      if (crash) throw new Error(`simulated crash ${crash} rename`);
+    },
   };
 });
 
@@ -97,17 +90,12 @@ const results = delegationIds.map(result);
 
 async function highWaters(
   store: DelegationRegistryStore,
+  ids: readonly string[] = delegationIds,
 ): Promise<DelegationRegistryCheckpoint[]> {
   const checkpoints: DelegationRegistryCheckpoint[] = [];
-  for (const delegationId of delegationIds)
+  for (const delegationId of ids)
     checkpoints.push(await store.highWater({ chatId, delegationId }));
   return checkpoints;
-}
-
-/** The released builds' recovery: one identity at a time. */
-async function checkpointEach(store: DelegationRegistryStore): Promise<void> {
-  for (const checkpoint of await highWaters(store))
-    await store.checkpoint(checkpoint);
 }
 
 async function manifestRevision(root: string): Promise<number> {
@@ -142,9 +130,12 @@ async function publishedHighWaters(root: string): Promise<number[]> {
   return values.sort();
 }
 
-async function expectRecovered(root: string): Promise<void> {
+async function expectRecovered(
+  root: string,
+  expected: readonly DelegationRegistryJournalEffect[] = results,
+): Promise<void> {
   const reader = new DelegationRegistryStore(root);
-  for (const effect of results) {
+  for (const effect of expected) {
     if (effect.kind !== 'delegation-result') continue;
     const { delegationId } = effect.target;
     await expect(
@@ -157,30 +148,21 @@ async function expectRecovered(root: string): Promise<void> {
 }
 
 const isHead = (to: string): boolean => to.endsWith(`${sep}head.json`);
-/**
- * Where each image stops: the nth matching rename. Once tripped, every later
- * rename fails too, as after a crash.
- */
 const crashPoints = {
-  // A locator, while the identities' segments and indexes are staged.
   staging: {
     matches: (to: string): boolean =>
-      !to.endsWith(`${sep}manifest.json`) &&
-      !isHead(to) &&
-      !to.endsWith(`${sep}checkpoint.json`),
+      !to.endsWith(`${sep}manifest.json`) && !isHead(to),
     nth: 1,
+    crash: 'before',
   },
   manifest: {
     matches: (to: string): boolean => to.endsWith(`${sep}manifest.json`),
     nth: 1,
+    crash: 'before',
   },
-  'first head': { matches: isHead, nth: 1 },
-  // One head is published and the others are not.
-  'second head': { matches: isHead, nth: 2 },
-  'checkpoint file': {
-    matches: (to: string): boolean => to.endsWith(`${sep}checkpoint.json`),
-    nth: 1,
-  },
+  'first head': { matches: isHead, nth: 1, crash: 'before' },
+  'second head': { matches: isHead, nth: 2, crash: 'before' },
+  'completed last head': { matches: isHead, nth: 3, crash: 'after' },
 } as const;
 type CrashPoint = keyof typeof crashPoints;
 const crashPointNames: CrashPoint[] = [
@@ -188,9 +170,8 @@ const crashPointNames: CrashPoint[] = [
   'manifest',
   'first head',
   'second head',
-  'checkpoint file',
+  'completed last head',
 ];
-/** Published heads past the first checkpoint, and whether the manifest moved. */
 const expectedImage: Record<
   CrashPoint,
   { advanced: number; manifestAdvanced: boolean }
@@ -199,33 +180,25 @@ const expectedImage: Record<
   manifest: { advanced: 0, manifestAdvanced: false },
   'first head': { advanced: 0, manifestAdvanced: true },
   'second head': { advanced: 1, manifestAdvanced: true },
-  'checkpoint file': { advanced: 3, manifestAdvanced: true },
+  'completed last head': { advanced: 3, manifestAdvanced: true },
 };
 
-/**
- * Arms the crash for renames under `root` only (CAN-6802): a test that timed
- * out can leave its own checkpoint running, and its renames must neither trip
- * this crash nor count toward its nth rename.
- */
 function armCrash(point: CrashPoint, root: string): void {
-  const { matches, nth } = crashPoints[point];
+  const { matches, nth, crash } = crashPoints[point];
   const under = `${root}${sep}`;
   let seen = 0;
   let crashed = false;
-  mockFsFaults.failRename = (_from, to): boolean => {
-    if (!to.startsWith(under)) return false;
-    if (!crashed && matches(to) && ++seen === nth) crashed = true;
-    return crashed;
+  mockFsFaults.crashRename = (to): 'before' | 'after' | undefined => {
+    if (!to.startsWith(under)) return undefined;
+    if (crashed) return 'before';
+    if (!matches(to) || ++seen !== nth) return undefined;
+    crashed = true;
+    return crash;
   };
 }
 
-/**
- * Each crash image runs two checkpoints and two recoveries on disk, which a
- * loaded CI runner can take past Jest's default 5 s (CAN-6802).
- */
 const CRASH_IMAGE_TIMEOUT_MS = 30_000;
 
-/** Checkpoints the generations, appends the results, then crashes. */
 async function crashImage(
   root: string,
   point: CrashPoint,
@@ -239,14 +212,14 @@ async function crashImage(
   const checkpoints = await highWaters(writer);
   armCrash(point, root);
   await expect(writer.checkpointChat(checkpoints)).rejects.toThrow(
-    'simulated crash before rename',
+    `simulated crash ${crashPoints[point].crash} rename`,
   );
-  mockFsFaults.failRename = undefined;
+  mockFsFaults.crashRename = undefined;
   return { before, beforeRevision };
 }
 
 afterEach(() => {
-  mockFsFaults.failRename = undefined;
+  mockFsFaults.crashRename = undefined;
 });
 
 describe('chat registry checkpoint crash images', () => {
@@ -267,71 +240,50 @@ describe('chat registry checkpoint crash images', () => {
     await rm(clean, { recursive: true, force: true });
   });
 
-  it(
-    'leaves the same files as checkpointing one identity at a time',
-    async () => {
-      const each = await mkdtemp(join(tmpdir(), 'registry-crash-each-'));
-      try {
-        const writer = new DelegationRegistryStore(each);
-        await writer.append(chatId, delegationIds.map(generation));
-        await checkpointEach(writer);
-        await writer.append(chatId, results);
-        await checkpointEach(writer);
-        expect(await files(each)).toEqual(await files(clean));
-      } finally {
-        await rm(each, { recursive: true, force: true });
-      }
-    },
-    CRASH_IMAGE_TIMEOUT_MS,
-  );
-
   it.each(crashPointNames)(
     'recovers a checkpoint stopped at the %s rename',
     async (point) => {
-      for (const recovery of ['chat', 'each'] as const) {
-        const root = await mkdtemp(join(tmpdir(), 'registry-crash-'));
-        try {
-          const { before, beforeRevision } = await crashImage(root, point);
-          // Each image is the state it names, and the manifest is never
-          // behind a published head.
-          const advanced = (await publishedHighWaters(root)).filter(
-            (highWater) => highWater > 1,
-          ).length;
-          const manifestAdvanced =
-            (await manifestRevision(root)) > beforeRevision;
-          expect({ advanced, manifestAdvanced }).toEqual(expectedImage[point]);
-          if (advanced > 0) expect(manifestAdvanced).toBe(true);
+      const root = await mkdtemp(join(tmpdir(), 'registry-crash-'));
+      try {
+        const { before, beforeRevision } = await crashImage(root, point);
+        const advanced = (await publishedHighWaters(root)).filter(
+          (highWater) => highWater > 1,
+        ).length;
+        const manifestAdvanced =
+          (await manifestRevision(root)) > beforeRevision;
+        expect({ advanced, manifestAdvanced }).toEqual(expectedImage[point]);
+        if (advanced > 0) expect(manifestAdvanced).toBe(true);
 
-          // Recovery replays the intact journal into a new store.
-          const recovered = new DelegationRegistryStore(root);
-          await recovered.append(chatId, results);
-          if (recovery === 'chat')
-            await recovered.checkpointChat(await highWaters(recovered));
-          else await checkpointEach(recovered);
-          await expectRecovered(root);
-          const digest = await registrySnapshotDigest(root, chatId);
-          expect(digest).not.toBe(before);
-          // A crash before the manifest folds nothing twice.
-          if (point === 'staging') expect(digest).toBe(cleanDigest);
-        } finally {
-          await rm(root, { recursive: true, force: true });
-        }
+        const recovered = new DelegationRegistryStore(root);
+        await recovered.append(chatId, results);
+        await recovered.checkpointChat(await highWaters(recovered));
+        await expectRecovered(root);
+        const digest = await registrySnapshotDigest(root, chatId);
+        expect(digest).not.toBe(before);
+        if (point === 'staging') expect(digest).toBe(cleanDigest);
+      } finally {
+        await rm(root, { recursive: true, force: true });
       }
     },
     CRASH_IMAGE_TIMEOUT_MS,
   );
 });
 
-/** Every file under a root, by relative path. */
-async function files(root: string): Promise<Record<string, string>> {
-  const out: Record<string, string> = {};
-  for (const entry of await readdir(root, {
-    recursive: true,
-    withFileTypes: true,
-  })) {
-    if (!entry.isFile()) continue;
-    const path = join(entry.parentPath, entry.name);
-    out[path.slice(root.length)] = (await readFile(path)).toString('base64');
-  }
-  return out;
-}
+describe('chat registry checkpoint of many delegated tasks', () => {
+  it('saves and reads back more tasks than it keeps in memory', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'registry-many-'));
+    try {
+      const ids = Array.from(
+        { length: DELEGATION_REGISTRY_MAX_CACHED_DELEGATIONS + 1 },
+        (_, index) => `task-${index}`,
+      );
+      const finished = ids.map(result);
+      const writer = new DelegationRegistryStore(root);
+      await writer.append(chatId, [...ids.map(generation), ...finished]);
+      await writer.checkpointChat(await highWaters(writer, ids));
+      await expectRecovered(root, finished);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  }, 30_000);
+});

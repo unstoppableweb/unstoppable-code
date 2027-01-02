@@ -1,15 +1,3 @@
-/**
- * AudioWorklet processor source as a string. The browser requires the
- * processor to be registered via `audioWorkletNode.addModule(url)` with a
- * URL — we build a Blob URL from this source so we do not need a separate
- * bundled JS entry point.
- *
- * The processor downsamples the incoming Web Audio stream (typically 48 kHz)
- * to 16 kHz mono Int16 PCM and posts each frame chunk back to the main
- * thread as a transferable `ArrayBuffer`. The Swift helper expects little-
- * endian signed 16-bit samples, which is the native byte order on every
- * platform we support.
- */
 const PCM_WORKLET_SOURCE = `
 class DownsamplePCMProcessor extends AudioWorkletProcessor {
   constructor() {
@@ -19,7 +7,7 @@ class DownsamplePCMProcessor extends AudioWorkletProcessor {
     this._accumulator = 0;
     this._pending = [];
     this._pendingFrames = 0;
-    this._frameSize = 1600; // 100ms at 16kHz
+    this._frameSize = 1600;
   }
 
   process(inputs) {
@@ -61,11 +49,6 @@ registerProcessor('canopy-pcm-downsampler', DownsamplePCMProcessor);
 
 let cachedModuleUrl: string | null = null;
 
-/**
- * Build (or return the cached) Blob URL for the worklet source. Revoked
- * automatically when the renderer navigates away because the browser owns
- * the URL lifetime.
- */
 export function getPcmWorkletModuleUrl(): string {
   if (cachedModuleUrl) return cachedModuleUrl;
   const blob = new Blob([PCM_WORKLET_SOURCE], {

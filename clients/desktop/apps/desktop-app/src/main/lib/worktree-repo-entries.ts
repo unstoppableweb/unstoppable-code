@@ -3,11 +3,7 @@ import {
   WORKSPACE_ROOT_REPO_NAME,
   type WorkspaceConfigFile,
 } from '@canopy/desktop-shared/types';
-import type { CodeGraphRepositoryInput } from '@canopy/desktop-shared/types/code-graph';
-import {
-  codeGraphBuildRepositories,
-  listCodeGraphWorktreeRepositories,
-} from '@canopy/code-graph/host/worktree-repositories';
+import { listWorktreeRepositories } from '@canopy/core-runtime/node/worktree/worktree-repositories';
 import { isGitRepo } from './git';
 import { readWorkspaceConfig } from './workspace-persistence';
 
@@ -22,7 +18,6 @@ interface WorkspaceRepoEntries {
   entries: WorktreeRepoEntry[];
 }
 
-/** Reads one workspace's normalized manifest. */
 export type WorkspaceConfigReader = (
   workspaceId: string,
 ) => Promise<WorkspaceConfigFile>;
@@ -44,7 +39,6 @@ async function loadWorkspaceWorktreeRepoEntries(
   return enumerateWorkspaceWorktreeRepoEntries(worktreePath, config, signal);
 }
 
-/** A `signal` stops the listing before each later read or Git launch. */
 async function enumerateWorkspaceWorktreeRepoEntries(
   worktreePath: string,
   config: WorkspaceConfigFile,
@@ -54,7 +48,7 @@ async function enumerateWorkspaceWorktreeRepoEntries(
   const repoNameById = new Map(
     config.repos.map((repo) => [repo.id, repo.name]),
   );
-  const repositories = await listCodeGraphWorktreeRepositories(
+  const repositories = await listWorktreeRepositories(
     worktreePath,
     {
       multiRepo: config.type === 'multi-repo',
@@ -70,25 +64,18 @@ async function enumerateWorkspaceWorktreeRepoEntries(
         }
       : isGitRepo,
   );
-  const repoEntries = repositories.map(
-    (repository): WorktreeRepoEntry => ({
-      repoId: repository.repoId,
-      repoName:
-        repository.repoId === WORKSPACE_ROOT_REPO_ID
-          ? WORKSPACE_ROOT_REPO_NAME
-          : (repoNameById.get(repository.repoId) ?? repository.repoId),
-      repoPath: repository.rootPath,
-    }),
-  );
+  const repoEntries = repositories.map((repository): WorktreeRepoEntry => ({
+    repoId: repository.repoId,
+    repoName:
+      repository.repoId === WORKSPACE_ROOT_REPO_ID
+        ? WORKSPACE_ROOT_REPO_NAME
+        : (repoNameById.get(repository.repoId) ?? repository.repoId),
+    repoPath: repository.rootPath,
+  }));
 
   return { config, entries: repoEntries };
 }
 
-/**
- * `readConfig` defaults to today's manifest read; only the read-cache
- * readers (CAN-7835) pass their own. Worktree health keeps the default on
- * purpose: it must agree with the daemon's reader on disk.
- */
 export async function listWorkspaceWorktreeRepoEntries(
   workspaceId: string,
   worktreePath: string,
@@ -105,30 +92,10 @@ export async function listWorkspaceWorktreeRepoEntries(
   ).entries;
 }
 
-/** Stats phase enumeration uses its own normalized local config, not effective repos. */
 export async function listWorkspaceWorktreeRepoEntriesFromConfig(
   worktreePath: string,
   config: WorkspaceConfigFile,
 ): Promise<WorktreeRepoEntry[]> {
   return (await enumerateWorkspaceWorktreeRepoEntries(worktreePath, config))
     .entries;
-}
-
-/** Canonical graph descriptor resolution shared by scheduler and tool builds. */
-export async function resolveWorktreeCodeGraphRepositories(
-  workspaceId: string,
-  worktreePath: string,
-): Promise<CodeGraphRepositoryInput[]> {
-  const { config, entries } = await loadWorkspaceWorktreeRepoEntries(
-    workspaceId,
-    worktreePath,
-  );
-  return codeGraphBuildRepositories(
-    worktreePath,
-    config.type === 'multi-repo',
-    entries.map((entry) => ({
-      repoId: entry.repoId,
-      rootPath: entry.repoPath,
-    })),
-  );
 }

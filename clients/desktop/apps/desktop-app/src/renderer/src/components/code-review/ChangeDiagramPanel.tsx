@@ -20,10 +20,6 @@ export interface ChangeDiagramPanelProps {
   active: boolean;
 }
 
-/**
- * The worktree's change diagrams with their comments; Cmd/Ctrl+F opens the
- * shared find bar in diagram mode over the shown diagram.
- */
 export function ChangeDiagramPanel({
   projectId,
   worktreeId,
@@ -34,7 +30,6 @@ export function ChangeDiagramPanel({
     () => reviewForFingerprint(artifacts.review ?? null, artifacts.fingerprint),
     [artifacts.fingerprint, artifacts.review],
   );
-  // Our sentence, with the raw failure kept for Copy details.
   const [error, setError] = useState<{
     message: string;
     details?: string;
@@ -62,7 +57,6 @@ export function ChangeDiagramPanel({
     chatActive: false,
     commentThreadCount: review?.commentThreads.length ?? 0,
   });
-  // Named as its panel tab is, so the bar's scope menu matches the tab.
   const findTitle = useEarlyAccessTitle('Change Diagram');
   const find = useDiagramFind({
     enabled: active,
@@ -126,8 +120,6 @@ export function ChangeDiagramPanel({
   return (
     <div
       ref={root}
-      // Recorded chrome (notices); the diagrams panel blocks its diagrams and
-      // the comments tray blocks its threads.
       className="flex min-h-0 flex-1 flex-col outline-none"
       data-testid="change-diagram-panel"
       {...find.surfaceProps}

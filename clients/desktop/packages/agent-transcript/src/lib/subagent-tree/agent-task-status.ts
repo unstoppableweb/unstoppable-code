@@ -6,10 +6,8 @@ import {
 } from '@canopy/protocol/cloud-session';
 import type { SubagentStatus } from './index';
 
-/** Error shown for a task whose sandbox stopped under it. */
 export const AGENT_TASK_LOST_ERROR = 'Lost when the sandbox stopped';
 
-/** A task's status in the shared Subagents panel vocabulary. */
 export interface AgentTaskSubagentState {
   readonly status: SubagentStatus;
   readonly approvalPending: boolean;
@@ -32,7 +30,6 @@ function failed(errorMessage: string | null): AgentTaskSubagentState {
     : { status: 'failed', approvalPending: false };
 }
 
-/** Maps an agent task's lifecycle onto the panel's shared statuses. */
 export function agentTaskSubagentState(input: {
   readonly status: AgentTaskStatus;
   readonly approvalPending: boolean;

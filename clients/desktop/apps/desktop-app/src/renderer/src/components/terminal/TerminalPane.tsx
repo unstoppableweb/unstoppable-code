@@ -11,7 +11,6 @@ export interface TerminalPaneProps extends Omit<
   SharedTerminalPaneProps,
   'onSendToChat' | 'getPathsForFiles'
 > {
-  /** Worktree whose editable chat should receive terminal selections. */
   projectId?: string;
   worktreeId?: string;
 }

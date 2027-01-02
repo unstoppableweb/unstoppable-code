@@ -16,7 +16,6 @@ export class CloudAccountAuthorizationError extends Error {
 export function applyCloudAccountHeader(headers: Headers, key: string): void {
   headers.delete('authorization');
   const value = key.trimEnd();
-  // Validate before Headers.set: its TypeError can quote the credential.
   if (!value || !/^[\x20-\x7e]+$/.test(value))
     throw new CloudAccountAuthorizationError('unavailable');
   headers.set('authorization', `Bearer ${value}`);
@@ -24,17 +23,11 @@ export function applyCloudAccountHeader(headers: Headers, key: string): void {
 
 export interface CloudAccountHeaderAuthorization {
   readonly credentialVersion?: string;
-  /**
-   * Opaque per-request value the host attached to this credential; handed
-   * back to the route's dispatch gate so it can tell whether the credential
-   * this request holds was retired after it loaded.
-   */
   readonly dispatchTag?: unknown;
   apply(headers: Headers): void;
   release(): void;
 }
 
-/** Compatibility input from Electron and third-party gateway hosts. */
 export type CloudAccountGatewayCredential =
   | string
   | {
@@ -47,11 +40,9 @@ export type CloudAccountGatewayCredential =
 
 export interface CloudAccountGatewayAuthorization {
   readonly authorization: CloudAccountHeaderAuthorization;
-  /** Custody leases must be reacquired after body collection and retry waits. */
   readonly revalidateBeforeAttempt: boolean;
 }
 
-/** Normalize legacy credentials here so the shared proxy never holds a key. */
 export async function resolveCloudAccountGatewayAuthorization(
   resolveToken: () => Promise<CloudAccountGatewayCredential>,
 ): Promise<CloudAccountGatewayAuthorization | null> {

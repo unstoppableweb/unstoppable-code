@@ -23,12 +23,6 @@ export interface PlanReviewStatusBadgeProps {
   'data-testid'?: string;
 }
 
-/**
- * A tracked plan's review or implementation status, shared by the plan
- * header and the Plans cards on desktop and web. Pure display: hosts resolve
- * the status with `resolvePlanDisplayStatus`. Implementing carries a
- * decorative spinner; the label alone names the state.
- */
 export function PlanReviewStatusBadge({
   status,
   className,
@@ -56,24 +50,18 @@ export function PlanReviewStatusBadge({
 }
 
 export interface PlanStatusNoteLink {
-  /** Visible link label, for example `View run` or `View chat`. */
   label: string;
   onSelect: () => void;
   'data-testid'?: string;
 }
 
 export interface PlanStatusNoteProps {
-  /** Leading outcome text, for example `Workflow failed`. */
   text?: string;
   link?: PlanStatusNoteLink;
   className?: string;
   'data-testid'?: string;
 }
 
-/**
- * One line beside a plan's status: an optional outcome and a navigation
- * link (`Workflow failed · View run`). Renders nothing when it has neither.
- */
 export function PlanStatusNote({
   text,
   link,

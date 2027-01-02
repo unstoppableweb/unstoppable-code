@@ -44,7 +44,6 @@ import type { DesktopIpcCallerResolver } from './file-tree';
 
 type VoiceDispatcher = Pick<DesktopCanopyDispatcher, 'query' | 'instruction'>;
 
-/** Main's own caller for a first read aloud's download. */
 const READ_ALOUD_CALLER: CanopyCallerDescriptor = {
   principalId: 'core',
   clientInstanceId: 'electron-main-read-aloud',
@@ -57,12 +56,6 @@ const VoiceModelRequestSchema = z.strictObject({
   op: z.enum(['status', 'install', 'cancel', 'remove']),
 });
 
-/**
- * `voice:voice-model` projects `core.voice.model.*` on the desktop
- * dispatcher (CAN-8467), as `voice:speech-model-*` does `core.dictation.*`.
- * A refusal the status explains (voice features off, no download location)
- * answers with that status; anything else rejects with its message.
- */
 export function createVoiceModelActions(
   dispatcher: VoiceDispatcher,
   callerDescriptor: CanopyCallerDescriptor,
@@ -115,10 +108,6 @@ export function createVoiceModelActions(
   };
 }
 
-/**
- * The chosen voice and speed, falling back to the defaults, and the paid
- * cloud voice when it is chosen and available now.
- */
 async function voiceSettings(): Promise<{
   voice: string;
   speed: number;
@@ -170,12 +159,6 @@ function ownerFor(sender: WebContents): ReadAloudOwner {
   };
 }
 
-/**
- * `voice:voice-model` (the voices' download in Settings),
- * `voice:read-aloud` (a window's read aloud sessions). Both serve this
- * computer's own windows only; a Remote Control
- * bridge is refused.
- */
 export function registerReadAloudHandlers(
   dispatcher: VoiceDispatcher,
   resolveCaller: DesktopIpcCallerResolver,
@@ -190,8 +173,6 @@ export function registerReadAloudHandlers(
       modelDirectory: resolveInstalledVoiceModel,
       voiceSettings,
       startWorker: startSynthesisWorker,
-      // A billing session id per read aloud, minted here: the window's own
-      // session id never names what is billed.
       cloudSession: ({ config, chat, reply, onFallback }) =>
         createCloudSpeechSession({
           config,
@@ -229,7 +210,6 @@ export function registerReadAloudHandlers(
       const owner = ownerFor(event.sender);
       switch (request.op) {
         case 'start':
-          // Answers at once; the session reports its progress as events.
           readAloud()
             .start(
               owner,

@@ -90,7 +90,6 @@ export function createWorkerGitMergeHandlers<Checkout>(
             },
             error.hostCause ?? error,
           );
-        // CAN-7169: a branch name Git would not accept never reaches the merge.
         if (
           error instanceof GitBranchWriteRefusal &&
           error.reason === 'invalid-name'

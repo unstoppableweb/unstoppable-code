@@ -1,9 +1,5 @@
 import { appendFile, mkdir, readFile, writeFile } from 'node:fs/promises';
 
-/**
- * The durability a host gives run-log metadata and compacted logs: replace a
- * file so that a reader sees the old or the new content, never a mix.
- */
 export interface RunLogFiles {
   writeFileAtomically(path: string, text: string): Promise<void>;
 }
@@ -33,7 +29,6 @@ export interface RunLogCoordinator {
     worktreeId: string,
     runKey: string,
   ) => Promise<void>;
-  /** `access` is `write` unless the section only reads the run logs. */
   withWriteChain: <T>(
     key: string,
     fn: () => Promise<T>,
@@ -68,7 +63,6 @@ export async function startRunLogFiles(args: {
   runId: string;
   paths: RunLogPaths;
   meta: unknown;
-  /** Runs on the write chain before the run's files are replaced. */
   beforeStart?: () => Promise<void>;
 }): Promise<void> {
   const writeKey = args.coordinator.getWriteKey(
@@ -169,11 +163,6 @@ function getWorktreeWriteKeyPrefix(
   return `${getWorktreeLogKey(projectId, worktreeId)}\0`;
 }
 
-/**
- * Holds a worktree's log writes against writers in other processes
- * (CAN-5839). `work` runs while no other holder of the same worktree runs.
- */
-/** Whether a section changes the run logs or only reads them. */
 export type RunLogAccess = 'write' | 'read';
 
 export type RunLogExclusive = <T>(
@@ -184,10 +173,6 @@ export type RunLogExclusive = <T>(
 ) => Promise<T>;
 
 export interface RunLogCoordinatorOptions {
-  /**
-   * When set, every write-chain section and a worktree's log removal run
-   * inside it, one section per worktree at a time in this process.
-   */
   exclusive?: RunLogExclusive;
 }
 
@@ -208,10 +193,6 @@ export function createRunLogCoordinator(
     return `${projectId}\0${worktreeId}\0${runKey}`;
   }
 
-  /**
-   * One worktree section at a time in this process, so this process's own
-   * writers queue here instead of contending for the cross-process lock.
-   */
   async function inWorktreeSection<T>(
     projectId: string,
     worktreeId: string,
@@ -283,7 +264,6 @@ export function createRunLogCoordinator(
     writeChains.set(key, current);
     await prev;
     try {
-      // Keys come from getWriteKey; workspace and worktree ids hold no NUL.
       const [projectId = '', worktreeId = ''] = key.split('\0');
       return await inWorktreeSection(projectId, worktreeId, fn, access);
     } finally {
@@ -398,7 +378,6 @@ export async function compactRunLog(
   return buildActiveRunState(runId, compactedLines);
 }
 
-/** The newest lines of a run log, within the line and byte caps. */
 export async function readRunLogTailLines(
   logPath: string,
   maxLines: number,

@@ -20,7 +20,6 @@ import { summarize } from './statistics.mjs';
 
 const POLL_MS = 25;
 
-/** Daemon defaults (daemon.ts, leases.ts); 90 s censors a stop, it is no budget. */
 export const LIFECYCLE_DEFAULTS = Object.freeze({
   idleGraceMs: 30_000,
   reconnectGraceMs: 10_000,
@@ -37,7 +36,6 @@ export const POPULATION_DEFAULTS = Object.freeze({
 export const STOP_MODES = ['signal', 'idle-grace'];
 export const POPULATION_ARMS = ['standalone', 'product-on', 'flag-off'];
 
-/** Document 05 performance bullets under their performance-baseline.mjs keys. */
 export const REQUIREMENTS = Object.freeze({
   idle_resources: 'idle CPU, wakeups, network, and open handles',
   process_memory: 'main, daemon, renderer, and child-process private memory',
@@ -60,7 +58,6 @@ const DIAGNOSTIC_UNITS = {
 const drainMetric = (stop) =>
   stop === 'signal' ? 'shutdownDrainMs' : 'idleGraceExitMs';
 
-/** Only standalone daemons are collected; no build-default product collector exists. */
 export function resolvePopulation(arm) {
   if (arm === 'standalone') return { arm, status: 'collected' };
   if (!POPULATION_ARMS.includes(arm))
@@ -70,11 +67,6 @@ export function resolvePopulation(arm) {
   return { arm, status: 'unavailable', reason };
 }
 
-/**
- * `ps -A -o pid=,pgid=,ppid=,stat=,lstart=` under TZ=UTC. macOS `proc_pidinfo`
- * answers ESRCH for a zombie, exactly as for a reaped process, so this table is
- * the source of post-exit state. `startSec` is lstart's whole second.
- */
 export function parseProcessTable(stdout) {
   const rows = new Map();
   for (const line of String(stdout).split('\n')) {
@@ -100,24 +92,21 @@ export async function listProcessTable() {
   return parseProcessTable(stdout);
 }
 
-/** `rootPid` and its descendants by parent PID, zombies included. */
 export function treeDescendants(table, rootPid) {
   const tree = new Set([rootPid]);
-  for (let size = 0; size !== tree.size; ) {
+  for (let size = 0; size !== tree.size;) {
     size = tree.size;
     for (const row of table.values()) if (tree.has(row.ppid)) tree.add(row.pid);
   }
   return [...table.values()].filter((row) => tree.has(row.pid));
 }
 
-/** Zombie descendants of `rootPid`, which native tree discovery cannot see. */
 export function zombieDescendants(table, rootPid) {
   return treeDescendants(table, rootPid)
     .filter((row) => row.zombie)
     .map(({ pid, startSec }) => ({ pid, startId: null, startSec }));
 }
 
-/** Post-exit state of a retained identity; a reused PID has another start second. */
 export function classifyIdentity({ pid, startSec }, table) {
   if (!table) return 'unknown';
   const listed = table.get(pid);
@@ -125,7 +114,6 @@ export function classifyIdentity({ pid, startSec }, table) {
   return listed.zombie ? 'zombie' : 'live';
 }
 
-/** Counts only: no names, paths or token contents leave the runtime directory. */
 export async function observePublication(runtimeDirectory, endpointPath) {
   const failed = (missing) => (error) =>
     error.code === 'ENOENT' ? missing : `error:${error.code}`;
@@ -141,7 +129,6 @@ export async function observePublication(runtimeDirectory, endpointPath) {
   return { descriptor, tokenFiles, otherEntries, endpoint, residue };
 }
 
-// A known value is a number; an unknown one is the string naming its first cause.
 const known = (value) => typeof value === 'number';
 const counter = (raw) => (raw == null ? 'counter_missing' : Number(raw));
 const quantity = (q) =>
@@ -162,7 +149,6 @@ function windowMembership(rootPid, { start, end }, zombies) {
       .map((row) => `${row.pid}:${row.startId}`)
       .sort()
       .join();
-  // A tree member whose sample failed has an error row but no process row.
   const unreadable = ({ processes, errors }) =>
     errors.some(
       (error) =>
@@ -177,11 +163,6 @@ function windowMembership(rootPid, { start, end }, zombies) {
   return members(start) === members(end) ? 'stable' : 'changed';
 }
 
-/**
- * Deltas and end levels over the window's processes. Truncated discovery, a
- * missing or zombie process, changed membership or an unreadable table makes
- * every total unknown, never zero. Diagnostics stay out of the metrics.
- */
 export function measureIdleWindow(rootPid, raw, zombies, nominalMs) {
   const membership = windowMembership(rootPid, raw, zombies);
   const find = (sample, row) =>
@@ -238,10 +219,6 @@ export function measureIdleWindow(rootPid, raw, zombies, nominalMs) {
   };
 }
 
-/**
- * Members of the daemon's process group, or why they are not attributable.
- * Once the daemon is reaped, a listed leader means its PID was recycled.
- */
 export function daemonGroup(table, daemonPid, reaped) {
   if (!table) return 'process_table_unavailable';
   if (reaped && table.has(daemonPid)) return 'process_group_recycled';
@@ -250,10 +227,6 @@ export function daemonGroup(table, daemonPid, reaped) {
     .map(({ pid, zombie, startSec }) => ({ pid, zombie, startSec }));
 }
 
-/**
- * Survivors after exit; unobserved identities or group members leave both
- * unknown. A group member that reuses a retained identity's PID is late.
- */
 export function countSurvivors(descendants, groupMembers) {
   const unknown = [descendants, groupMembers].find((v) => !Array.isArray(v));
   if (unknown)
@@ -275,7 +248,6 @@ export function countSurvivors(descendants, groupMembers) {
   };
 }
 
-/** One value per launch, so samples are clustered by launch, never inflated. */
 export function summarizeLaunches(values) {
   const unknownReasons = {};
   for (const value of values.filter((v) => !known(v)))
@@ -293,11 +265,6 @@ export function summarizeLaunches(values) {
   };
 }
 
-/**
- * The observed phases each shutdown metric needs. A metric is a number only
- * when every input phase is `true`; otherwise it is the first other state.
- * `stop`, `exit` and `clean` are content checks, the rest are reads.
- */
 export const SHUTDOWN_INPUTS = Object.freeze({
   drain: ['stop', 'exit', 'clean'],
   publicationWithdrawnMs: [
@@ -309,7 +276,6 @@ export const SHUTDOWN_INPUTS = Object.freeze({
   ],
   survivors: ['exit', 'window-start', 'window-end', 'pre-stop', 'settled'],
 });
-/** Read phases retained as evidence only; no shutdown metric depends on them. */
 export const EVIDENCE_PHASES = Object.freeze([
   'preparation',
   'network-start',
@@ -322,7 +288,6 @@ export const EVIDENCE_PHASES = Object.freeze([
 const isFailure = (state) =>
   typeof state === 'string' && !state.startsWith('not_observed:');
 
-/** Every phase starts unobserved; a recorded failure is never overwritten. */
 function mark(observed, phase, state) {
   if (!isFailure(observed[phase])) observed[phase] = state;
 }
@@ -332,12 +297,6 @@ function gated(observed, inputs, value) {
   return unmet ?? value;
 }
 
-/**
- * Wraps reads so their duration and harness CPU are retained as overhead, and
- * each outcome is recorded against its phase. A publication read reports its
- * failure in-band as an `error` string. `onRead` is a test seam that may throw
- * to fault the read.
- */
 function createObserverLedger(observed, onRead) {
   const calls = [];
   async function observe(kind, phase, read) {
@@ -356,7 +315,6 @@ function createObserverLedger(observed, onRead) {
       const durationMs = performance.now() - startMs;
       const reason = error === null ? null : `unreadable:${kind}:${phase}`;
       const last = calls.at(-1);
-      // One entry per run of successful reads, so a 30 s withdrawal poll stays small.
       if (!reason && last?.ok && last.kind === kind && last.phase === phase) {
         last.count += 1;
         last.durationMs += durationMs;
@@ -390,19 +348,16 @@ function waitForExit(child) {
   return new Promise((resolve) => {
     if (exitOf(child)) return resolve(exitOf(child));
     child.once('exit', (code, signal) => resolve({ code, signal }));
-    // A failed spawn emits only 'error'.
     child.once('error', () => resolve({ code: null, signal: null }));
   });
 }
 
-/** `promise`, or null once `ms` elapse; the timer never outlives the race. */
 async function within(promise, ms) {
   const controller = new AbortController();
   const timer = delay(ms, null, { signal: controller.signal });
   return Promise.race([promise, timer]).finally(() => controller.abort());
 }
 
-/** Polls until `probe` returns a value, the deadline passes or `signal` aborts. */
 async function poll(probe, timeoutMs, signal) {
   const deadline = performance.now() + timeoutMs;
   for (;;) {
@@ -415,10 +370,6 @@ async function poll(probe, timeoutMs, signal) {
 
 const interrupted = (signal) => `interrupted:${signal.reason}`;
 
-/**
- * SIGINT/SIGTERM abort `signal` instead of terminating, so the active launch
- * still stops, is observed and is cleaned up; no further launch starts.
- */
 export function interruptOnSignals(names = ['SIGINT', 'SIGTERM']) {
   const controller = new AbortController();
   const onSignal = (name) => {
@@ -437,20 +388,12 @@ export function interruptOnSignals(names = ['SIGINT', 'SIGTERM']) {
   };
 }
 
-/**
- * 128 + signal for an interrupted population, 1 for a failed one, otherwise 0;
- * read from the artifact, so the status and the exit code never disagree.
- */
 export function runnerExitCode({ population }) {
   if (population.status === 'interrupted')
     return 128 + osConstants.signals[population.interrupted];
   return population.status === 'failed' ? 1 : 0;
 }
 
-/**
- * Adds identities to the trial's; none is dropped. A table-only identity
- * (no `startId`) never replaces a native one with the same start second.
- */
 function retain(trial, identities) {
   const held = new Map((trial.identities ?? []).map((i) => [i.pid, i]));
   for (const identity of identities) {
@@ -462,7 +405,6 @@ function retain(trial, identities) {
   trial.identities = [...held.values()];
 }
 
-/** Process rows and failed samples that still name their start identity. */
 const nativeIdentities = ({ processes, errors }) =>
   [...processes, ...errors.filter(({ startId }) => startId !== null)].map(
     ({ pid, startId }) => ({
@@ -472,7 +414,6 @@ const nativeIdentities = ({ processes, errors }) =>
     }),
   );
 
-/** Each read of the daemon's tree, retained as soon as it succeeds. */
 function treeReaders(trial, rootPid, deps, observe) {
   return {
     async native(phase) {
@@ -482,7 +423,6 @@ function treeReaders(trial, rootPid, deps, observe) {
       retain(trial, nativeIdentities(sample));
       return sample;
     },
-    /** Live and zombie descendants alike; null when the read failed. */
     async table(phase) {
       const table = await observe('process-table', phase, deps.listTable).catch(
         () => null,
@@ -501,11 +441,6 @@ function treeReaders(trial, rootPid, deps, observe) {
   };
 }
 
-/**
- * The warmed daemon's idle window, bracketed by native, table and nettop reads.
- * Every read's identities are retained on `trial` at once, so cleanup can
- * still revalidate its descendants if a later read fails.
- */
 async function observeIdleWindow(trial, rootPid, options, deps, observe) {
   const { idleWindowMs, signal } = options;
   const read = treeReaders(trial, rootPid, deps, observe);
@@ -530,10 +465,6 @@ async function observeIdleWindow(trial, rootPid, options, deps, observe) {
   return measureIdleWindow(rootPid, raw, zombies, idleWindowMs);
 }
 
-/**
- * Attach, warm-up and idle window. A failure is returned, not thrown, so the
- * attributable daemon is still stopped and observed before cleanup.
- */
 async function observeIdlePhase(trial, descriptor, options, deps, observe) {
   const { signal } = options;
   let session = null;
@@ -558,11 +489,6 @@ async function observeIdlePhase(trial, descriptor, options, deps, observe) {
   }
 }
 
-/**
- * Before every stop, re-reads the daemon's tree and table into the retained
- * identities; once the daemon exits, a detached descendant is findable only
- * through them. Each read is recorded on its own, never filled in.
- */
 async function retainPreStopIdentities(trial, rootPid, deps, observe) {
   const read = treeReaders(trial, rootPid, deps, observe);
   const sample = await read.native('pre-stop').catch(() => null);
@@ -571,7 +497,6 @@ async function retainPreStopIdentities(trial, rootPid, deps, observe) {
   await read.table('pre-stop');
 }
 
-/** Publication, descendant and reaping state after exit, read before cleanup. */
 async function observeAfterStop(trial, options, observe, phase) {
   const table = await observe('process-table', phase, options.listTable).catch(
     () => null,
@@ -587,15 +512,9 @@ async function observeAfterStop(trial, options, observe, phase) {
   };
 }
 
-/**
- * Sends the stop (or waits for the idle-grace one) while polling until the
- * descriptor is withdrawn or the daemon exits; `exit` is null when censored.
- * A failed poll read is recorded by the ledger and polling continues.
- */
 async function stopDaemon(child, signal, options) {
   const stopAt = performance.now();
   let cut = false;
-  // An interrupt cuts an idle-grace wait short with SIGTERM; never admitted.
   const cutShort = () => {
     cut = true;
     child.kill('SIGTERM');
@@ -617,18 +536,12 @@ async function stopDaemon(child, signal, options) {
   return { exit, drainMs: exitedAt - stopAt, withdrawnMs, cut };
 }
 
-/**
- * Releases the lease, stops the daemon and retains exit, publication,
- * descendant and reaping evidence; returns the launch's failure, if any.
- */
 async function stopAndObserve(trial, session, child, options, observe) {
   const { observed } = trial;
   const beforeStop = await options.readPublication('before-stop');
   if (beforeStop.descriptor === false)
     mark(observed, 'before-stop', 'descriptor_absent_before_stop');
   trial.publication = { pollMs: POLL_MS, beforeStop };
-  // A dropped connection fails release; the shutdown evidence is still retained.
-  // A launch whose attach failed has no lease to release.
   const released =
     session &&
     ((await within(
@@ -639,7 +552,6 @@ async function stopAndObserve(trial, session, child, options, observe) {
       options.censorMs,
     )) ??
       'release_timed_out');
-  // A daemon that died before the stop has no drain, but its residue still counts.
   const crashed = exitOf(child) && 'exited_before_stop';
   const signal = !crashed && options.stop === 'signal';
   const { exit, drainMs, withdrawnMs, cut } = await stopDaemon(
@@ -651,7 +563,6 @@ async function stopAndObserve(trial, session, child, options, observe) {
   trial.exit = { ...exit, clean, censored: !exit };
   const stopCause = crashed || (cut && interrupted(options.signal));
   mark(observed, 'stop', stopCause || true);
-  // A censored daemon is still running, so survivors cannot be counted yet.
   mark(observed, 'exit', exit ? true : 'censored');
   if (exit)
     mark(
@@ -690,13 +601,6 @@ async function stopAndObserve(trial, session, child, options, observe) {
   return stopCause || (released !== 'released' && released) || null;
 }
 
-/**
- * One launch: fresh profile, idle window, stop, then every exit, publication,
- * descendant and reaping observation is retained before cleanup runs. `deps`
- * supplies the daemon spawn, an authenticated leased attach, the native and
- * network readers, the process table and cleanup, so a fake daemon can drive it;
- * an optional `observePublication` replaces every publication read.
- */
 async function runIdleShutdownTrial(options, deps) {
   const trial = {
     startedAt: new Date().toISOString(),
@@ -719,14 +623,12 @@ async function runIdleShutdownTrial(options, deps) {
       return finish('excluded', 'preparation_unreadable');
     if (trial.preparation.residue !== false)
       return finish('excluded', 'preparation_residue');
-    // A signal during profile setup or the preflight starts no daemon.
     if (signal?.aborted) return finish('failed', interrupted(signal));
     child = deps.spawnDaemon(options.dataRoot);
-    waitForExit(child); // Handles a failed spawn's 'error' event.
+    waitForExit(child);
     const descriptorPath = join(options.runtimeDirectory, 'core.json');
     const readDescriptor = () =>
       readFile(descriptorPath, 'utf8').then(JSON.parse, () => undefined);
-    // An exit ends the wait with an exit record, which has no PID.
     const descriptor = await poll(
       () => exitOf(child) ?? readDescriptor(),
       options.readyTimeoutMs,
@@ -740,7 +642,6 @@ async function runIdleShutdownTrial(options, deps) {
       );
     if (descriptor.pid !== child.pid)
       return finish('excluded', 'ambiguous_attribution');
-    // Attributable from here on, so every outcome is stopped and observed.
     trial.daemon = { pid: child.pid, startId: null };
     let failure;
     ({ session, failure } = await observeIdlePhase(
@@ -750,7 +651,6 @@ async function runIdleShutdownTrial(options, deps) {
       deps,
       observe,
     ));
-    // Waiting out an idle grace after an interrupt is not worth the delay.
     if (!failure && signal?.aborted && options.stop !== 'signal')
       failure = interrupted(signal);
     await retainPreStopIdentities(trial, child.pid, deps, observe);
@@ -758,7 +658,6 @@ async function runIdleShutdownTrial(options, deps) {
     session = null;
     const stopOptions = {
       ...options,
-      // SIGTERM bounds a failed or interrupted launch's stop; neither is admitted.
       stop: failure ? 'signal' : options.stop,
       listTable: deps.listTable,
       readPublication: (phase) =>
@@ -779,17 +678,12 @@ async function runIdleShutdownTrial(options, deps) {
     return finish('failed', error.message);
   } finally {
     trial.observer = calls;
-    // A launch that failed before its stop still records whether it had exited.
     if (child) trial.exit ??= exitOf(child);
     await session?.release().catch(() => undefined);
     trial.cleanup = await deps.cleanup(child, trial);
   }
 }
 
-/**
- * Runs only after the trial's observations are retained: kills the daemon,
- * its group and revalidated live descendants, then removes the profile.
- */
 export async function cleanupTrial(
   child,
   trial,
@@ -810,7 +704,6 @@ export async function cleanupTrial(
   ];
   await attempt('daemon', async () => {
     if (!rootPid || exitOf(child)) return;
-    // Unreaped, so its PID and process group cannot have been recycled.
     kill(rootPid);
     record.groupKilled = true;
     await killProcessTree(rootPid, 'SIGKILL');
@@ -821,8 +714,6 @@ export async function cleanupTrial(
     const rows = [...(await listTable()).values()].map(
       ({ pid, pgid, startSec }) => ({ pid, pgid, startTime: startSec }),
     );
-    // The leader is reaped: a listed leader is recycled (no leaderStart), and
-    // a leaderless group is signalled only through a retained member identity.
     const members = new Map(
       retained.map(({ pid, startSec }) => [pid, startSec]),
     );
@@ -830,7 +721,6 @@ export async function cleanupTrial(
     record.groupKilled = posixProcessGroupIsOwned(group, rows);
     if (record.groupKilled) await killProcessTree(rootPid, 'SIGKILL');
   });
-  // Only exact start identities, revalidated by a native read, are killed.
   const descendants = (trial.identities ?? []).filter(
     ({ pid, startId }) => pid !== rootPid && startId !== null,
   );
@@ -854,7 +744,6 @@ export async function cleanupTrial(
   return record;
 }
 
-/** A launch whose profile cannot be created fails alone; earlier ones stand. */
 async function runLaunch(config, deps) {
   let dataRoot;
   try {
@@ -875,7 +764,6 @@ async function runLaunch(config, deps) {
   return runIdleShutdownTrial(options, { ...deps, cleanup });
 }
 
-/** Declared warm-up launches run first and stay in the raw trials only. */
 export async function runIdleShutdownPopulation(config, deps) {
   const trials = [];
   const collected = resolvePopulation(config.arm).status === 'collected';
@@ -916,7 +804,6 @@ const LIMITATIONS = [
   'No writer, Files route or Labs choice is activated.',
 ];
 
-/** Raw attempts, outcomes and shutdown tallies, warm-ups included. */
 function tallyTrials(trials, admitted, warmUpTrials) {
   const reasons = (outcome) =>
     trials.filter((trial) => trial.outcome === outcome).map((t) => t.reason);
@@ -929,7 +816,6 @@ function tallyTrials(trials, admitted, warmUpTrials) {
     failures: reasons('failed'),
     exclusions: reasons('excluded'),
     censored: count(({ exit }) => exit?.censored),
-    // Only stopped launches; one that exited before publishing was never stopped.
     uncleanExits: count(({ exit, shutdown }) => shutdown && !exit.clean),
     publicationResidueOrUnknown: count(
       ({ shutdown }) => shutdown && shutdown.publicationResidue !== false,
@@ -938,10 +824,6 @@ function tallyTrials(trials, admitted, warmUpTrials) {
   };
 }
 
-/**
- * A collected arm is `interrupted` when a signal cut it short and `failed`
- * when no launch was admitted; either way the reason names what happened.
- */
 function populationShortfall(trials, admitted, context, interruptedBy) {
   const planned = context.cycles + context.warmUpTrials;
   if (interruptedBy)
@@ -962,7 +844,6 @@ function populationShortfall(trials, admitted, context, interruptedBy) {
   };
 }
 
-/** Each metric is published under its document 05 requirement and population. */
 export function publishIdleShutdown({
   arm,
   stop,
@@ -978,7 +859,6 @@ export function publishIdleShutdown({
   );
   const shortfall =
     collected && populationShortfall(trials, admitted, context, interruptedBy);
-  // Each name maps to [unit, pick(trial)]; one value per admitted launch.
   const summaries = (table) =>
     Object.fromEntries(
       Object.entries(table).map(([name, [unit, pick]]) => {
@@ -995,7 +875,6 @@ export function publishIdleShutdown({
         ]),
       ),
     );
-  // An interrupted population keeps its admitted values under its own status.
   const requirement = (key, metrics, reason = population.reason) => ({
     requirement: key,
     text: REQUIREMENTS[key],
@@ -1073,7 +952,6 @@ const sha256File = async (path) =>
     .update(await readFile(path))
     .digest('hex');
 
-/** Host, artifact and helper identity retained alongside every population. */
 export async function collectContext({ executable, collectors, options }) {
   const collectorSha256 = {};
   for (const path of collectors)

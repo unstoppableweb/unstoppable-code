@@ -14,8 +14,6 @@ import {
 import {
   DelayedLoadingPlaceholder,
   ErrorBanner,
-  Fact,
-  FactList,
   SegmentedControl,
   type SegmentedControlOption,
   Heading,
@@ -96,7 +94,6 @@ import {
 import type { SettingsFailure } from '../../errors';
 import { Surface } from '@canopy/ui-shared/components';
 
-// recharts loads with the chart chunk, after the statistics shell renders.
 const LazyStackedTimeSeriesChart = lazy(() =>
   import('../../../charts/charts').then((module) => ({
     default: module.StackedTimeSeriesChart,
@@ -108,15 +105,10 @@ const LazyCategoryBarChart = lazy(() =>
   })),
 );
 
-/** Join class names, dropping empty ones so no stray whitespace remains. */
 function cx(...classNames: ReadonlyArray<string | undefined>): string {
   return classNames.filter(Boolean).join(' ');
 }
 
-/**
- * Stacked time-series chart behind a lazy chunk. The fallback keeps the
- * chart's geometry (the empty state's `h-48`, otherwise `h-72`).
- */
 function StackedTimeSeriesChart(
   props: ComponentProps<typeof StackedTimeSeriesChartComponent>,
 ): JSX.Element {
@@ -137,7 +129,6 @@ function StackedTimeSeriesChart(
   );
 }
 
-/** Category bar chart behind a lazy chunk, with a same-height fallback. */
 function CategoryBarChart(
   props: ComponentProps<typeof CategoryBarChartComponent>,
 ): JSX.Element {
@@ -163,29 +154,14 @@ function CategoryBarChart(
 
 interface TeamStatisticsSectionProps {
   orgId: string;
-  /** Org display name for the People tab's data-sharing hint. */
   organizationName: string;
-  /** Session identity supplied by the page; invalidates viewer evidence. */
   viewerIdentity?: string;
-  /** Server-derived from the request user agent; mobile gets text guidance. */
   mobileBrowser: boolean;
   subTeams: readonly OrganizationSubTeam[];
   members: readonly OrganizationMember[];
-  /**
-   * The org is the viewer's personal organization. Its statistics are the
-   * viewer's own activity, so team scope, person filters, and the People
-   * leaderboard (with its member-profile links) are not offered, and stale
-   * `scope` / `team` / `user` query params are ignored rather than sent.
-   */
   personal?: boolean;
 }
 
-/**
- * Client container for the team Statistics dashboard. Owns the scope / range /
- * granularity / user-filter / metric-tab state, fetches the rolled-up payload
- * from `GET /api/account/organizations/[orgId]/usage`, and renders the active metric
- * tab. All visuals derive from plaintext rollup metadata only.
- */
 export function TeamStatisticsSection({
   orgId,
   organizationName,
@@ -201,10 +177,6 @@ export function TeamStatisticsSection({
   const searchParams = useSettingsSearchParams();
   const { blockClassName } = useSettingsPrivacy();
 
-  // The URL query string is the single source of truth for the view state, so
-  // refreshing or sharing a link reproduces the exact tab + filter selection.
-  // A personal org ignores team/person params: the server rejects them, and a
-  // shared or stale link must not turn the page into an error.
   const parsedTab = parseMetricTab(searchParams.get('tab'));
   const activeTab =
     personal && parsedTab === 'people' ? DEFAULT_TAB : parsedTab;
@@ -217,11 +189,6 @@ export function TeamStatisticsSection({
   const rangeMs = rangeMsForKey(rangeKey);
   const userId = personal ? '' : (searchParams.get('user') ?? '');
 
-  /**
-   * Merge `partial` into the current query string and navigate. A `null` or
-   * empty value deletes its key so canonical/short URLs stay clean (Overview
-   * with default filters collapses back to a bare `/statistics`).
-   */
   const updateParams = useCallback(
     (partial: Record<string, string | null>): void => {
       const next = new URLSearchParams(searchParams.toString());
@@ -238,8 +205,6 @@ export function TeamStatisticsSection({
     [pathname, router, searchParams],
   );
 
-  // Purely-internal within-tab toggles stay local: they are not part of the
-  // request and would only clutter the shareable URL.
   const [tokenDim, setTokenDim] = useState<'provider' | 'model'>('provider');
   const [costDim, setCostDim] = useState<'provider' | 'model'>('provider');
   const [peopleDetailed, setPeopleDetailed] = useState(false);
@@ -248,12 +213,9 @@ export function TeamStatisticsSection({
   const [usage, setUsage] = useState<TeamUsageResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<SettingsFailure | null>(null);
-  // Bumped by Retry to fetch the usage again.
   const [reloadToken, setReloadToken] = useState(0);
 
   const effectiveTeamId = scope === 'team' ? teamId : '';
-  // Derived during render so the effect never synchronously syncs state: a
-  // team-scoped view waits for a team selection before fetching.
   const awaitingTeamSelection = scope === 'team' && !effectiveTeamId;
 
   useEffect(() => {
@@ -265,8 +227,6 @@ export function TeamStatisticsSection({
     const endIso = new Date().toISOString();
     const startIso = new Date(Date.now() - rangeMs).toISOString();
 
-    // The state updates live inside an async closure (not the synchronous
-    // effect body) so the kickoff doesn't trigger a cascading re-render.
     void (async (): Promise<void> => {
       setLoading(true);
       setError(null);
@@ -310,21 +270,11 @@ export function TeamStatisticsSection({
     reloadToken,
   ]);
 
-  // Signals (via a dot on the filter trigger) whether any filter still hidden
-  // in the popover differs from its default. Range is now a visible standalone
-  // control, so it is intentionally excluded — a dot driven by range would be
-  // confusing when every popover field reads default. A short range still lights
-  // the dot indirectly via granularity, since it forces `hour` (a genuinely
-  // non-default granularity).
   const hasActiveFilters =
     scope !== DEFAULT_SCOPE ||
     granularity !== DEFAULT_GRANULARITY ||
     userId !== '';
 
-  // People-tab data-sharing hint (CAN-3383). It names the viewer's absence
-  // from the leaderboard, so it waits for BOTH the usage payload and the
-  // viewer's status: loading is not absence. Team scope and a person filter
-  // narrow `byUser` for reasons sharing cannot fix, so they never show it.
   const viewerSharing = useViewerDataSharing(orgId, viewerIdentity);
   const viewerUserId =
     viewerSharing.state === 'ready'
@@ -350,11 +300,6 @@ export function TeamStatisticsSection({
   ) : null;
 
   const handleRangeChange = (ms: number): void => {
-    // Range and granularity move together: a short range forces hourly, and
-    // returning to a multi-day range steps hourly back up to daily (hourly
-    // over 90 days would issue ~2,160 buckets). A coarser manual choice
-    // (weekly) is preserved. Write both keys in one navigation so the
-    // derived-from-URL clamp holds.
     const nextGranularity: TelemetryTimeGranularity =
       ms <= MS_PER_DAY ? 'hour' : granularity === 'hour' ? 'day' : granularity;
     updateParams({
@@ -381,7 +326,6 @@ export function TeamStatisticsSection({
           onScopeChange: (next) =>
             updateParams({
               scope: next === 'organization' ? null : 'team',
-              // Switching back to the whole org clears any stale team filter.
               team: next === 'organization' ? null : teamId,
             }),
           teamId,
@@ -450,9 +394,7 @@ export function TeamStatisticsSection({
 
 interface TabContentProps {
   tab: MetricTab;
-  /** Org id used to link People rows through to each member's profile. */
   orgId: string;
-  /** Replay-privacy class for member names; empty on hosts without replay. */
   blockClassName: string;
   usage: TeamUsageResponse;
   tokenDim: 'provider' | 'model';
@@ -461,7 +403,6 @@ interface TabContentProps {
   onCostDimChange: (dim: 'provider' | 'model') => void;
   peopleDetailed: boolean;
   onPeopleDetailedChange: (detailed: boolean) => void;
-  /** Data-sharing hint rendered directly above the Impact leaderboard. */
   peopleSharingHint?: JSX.Element | null;
 }
 
@@ -507,10 +448,6 @@ function TabContent({
     () => aggregateCostBreakdown(costBuckets),
     [costBuckets],
   );
-  // Billed cost aggregated per provider (lowercased key) for the observed-vs-
-  // billed columns. Provider keys differ in case between the observed rollup
-  // (`t.provider` enum → `CLAUDE`) and the billed buckets (`claude`), so match
-  // case-insensitively.
   const billedByProvider = useMemo(() => {
     const map = new Map<string, number>();
     for (const bucket of usage.billedCost?.byBucket ?? []) {
@@ -531,10 +468,6 @@ function TabContent({
     () => peoplePipelineColumns(orgId, blockClassName),
     [orgId, blockClassName],
   );
-  // Per-user pipeline execution rows: only users with completed runs in range,
-  // ordered by executed pipeline agent steps. That metric lives only in this
-  // breakdown — the summary column and the Impact bonus now key on agent turns.
-  // `filter` returns a fresh array, so `sort` never mutates state.
   const pipelinePeopleRows = useMemo(
     () =>
       usage.byUser
@@ -615,15 +548,6 @@ function TabContent({
                     </p>
                   ) : null}
                 </>
-              </StatisticsPanel>
-            ) : null}
-            {usage.autoRoutingSavings ? (
-              <StatisticsPanel
-                title="Model routing"
-                subtitle="Saved by picking a model for each message, apart from subscription savings."
-                testId="auto-routing-panel"
-              >
-                <AutoRoutingSavingsPanel savings={usage.autoRoutingSavings} />
               </StatisticsPanel>
             ) : null}
           </section>
@@ -900,13 +824,11 @@ function subscriptionPlanColumns(): Array<
   ];
 }
 
-/** Short plain-language explanation of the Impact Score for the header tooltip. */
 const IMPACT_TOOLTIP =
   'Merged-PR base score (commit type + size) plus ticket linkage and cross-repo ' +
   'work, a delivery score for Cowork work items, a bonus per implemented plan, ' +
   'and a soft-capped bonus for agent turns weighted by the tools they used.';
 
-/** Grouped header row spanning the full (detailed) leaderboard columns. */
 const PEOPLE_COLUMN_GROUPS_DETAILED: ReadonlyArray<DataTableColumnGroup> = [
   { label: 'Person', span: 1 },
   { label: 'Impact', span: 1 },
@@ -916,11 +838,6 @@ const PEOPLE_COLUMN_GROUPS_DETAILED: ReadonlyArray<DataTableColumnGroup> = [
   { label: 'Usage', span: 4 },
 ];
 
-/**
- * Grouped header row for the default (compact) view. The spans below must sum
- * to `COMPACT_PEOPLE_COLUMN_KEYS.length` — asserted by the People table test so
- * adding a column cannot silently desync the group header from the body.
- */
 const PEOPLE_COLUMN_GROUPS_COMPACT: ReadonlyArray<DataTableColumnGroup> = [
   { label: 'Person', span: 1 },
   { label: 'Impact', span: 1 },
@@ -929,11 +846,6 @@ const PEOPLE_COLUMN_GROUPS_COMPACT: ReadonlyArray<DataTableColumnGroup> = [
   { label: 'Usage', span: 1 },
 ];
 
-/**
- * Column `key`s shown in the default compact view. Expanding to the detailed
- * view reveals the rest. The compact subset preserves the detailed column order
- * so toggling reveals/hides columns in place rather than reshuffling them.
- */
 const COMPACT_PEOPLE_COLUMN_KEYS: ReadonlySet<string> = new Set([
   'user',
   'impact',
@@ -945,19 +857,10 @@ const COMPACT_PEOPLE_COLUMN_KEYS: ReadonlySet<string> = new Set([
   'costPerMergedPr',
 ]);
 
-/**
- * Sort key for a rate column: a zero denominator returns `null` (a "missing"
- * value the table always sorts to the bottom, mirroring the `'—'` the cell
- * renders) instead of producing `NaN` or a direction-dependent sentinel.
- */
 function rateForSort(numerator: number, denominator: number): number | null {
   return denominator === 0 ? null : numerator / denominator;
 }
 
-/**
- * A leaderboard person cell: a member-profile link when the row is
- * attributed, plain text otherwise. Names carry the replay-privacy class.
- */
 function MemberName({
   orgId,
   row,
@@ -982,15 +885,6 @@ function MemberName({
   return blockClassName ? <span className={blockClassName}>{name}</span> : name;
 }
 
-/**
- * Build the People-tab leaderboard columns in their full (detailed) order.
- * Impact leads and is the default sort; every column is sortable. Rate cells
- * guard division (`'—'` on a zero denominator) and sort consistently via
- * {@link rateForSort}. The compact view ({@link COMPACT_PEOPLE_COLUMN_KEYS})
- * is a filtered subset of this same ordered list, so toggling reveals/hides
- * columns in place. Columns within each block follow the order of
- * {@link PEOPLE_COLUMN_GROUPS_DETAILED}.
- */
 function peopleColumns(
   orgId: string,
   detailed: boolean,
@@ -1022,13 +916,12 @@ function peopleColumns(
           className="min-w-0 max-w-full"
           allowShrink
         >
-          <span tabIndex={0} className="font-semibold fg-primary">
+          <span tabIndex={0} className="font-medium fg-primary">
             {formatImpactScore(row.impactScore)}
           </span>
         </Tooltip>
       ),
     },
-    // --- Activity ---
     {
       key: 'prsOpened',
       header: 'PRs opened',
@@ -1157,7 +1050,6 @@ function peopleColumns(
       sortValue: (row) => row.deliverySharedRuns,
       render: (row) => formatCount(row.deliverySharedRuns),
     },
-    // --- Quality ---
     {
       key: 'checkPassRate',
       header: 'Check pass',
@@ -1176,7 +1068,6 @@ function peopleColumns(
       sortValue: (row) => row.avgPrSize,
       render: (row) => (row.avgPrSize > 0 ? formatCount(row.avgPrSize) : '—'),
     },
-    // --- Linkage ---
     {
       key: 'ticketLinked',
       header: 'Linked',
@@ -1186,7 +1077,6 @@ function peopleColumns(
       sortValue: (row) => rateForSort(row.prsWithTicket, row.prsCreated),
       render: (row) => formatPercent(row.prsWithTicket, row.prsCreated),
     },
-    // --- Usage ---
     {
       key: 'billedTurns',
       header: 'Billed turns',
@@ -1232,15 +1122,6 @@ function peopleColumns(
     : columns.filter((column) => COMPACT_PEOPLE_COLUMN_KEYS.has(column.key));
 }
 
-/**
- * Columns for the detailed-only per-user Pipelines breakdown. Surfaces the
- * richer pipeline-execution stats (runs, success rate, distinct pipelines,
- * retries, avg duration) that would over-crowd the main leaderboard, plus the
- * declared agent-steps pipeline-shape stat that no longer feeds Impact and is
- * only honest here. Rate/duration cells guard division and render
- * `'—'` when there is nothing to show, sorting consistently via
- * {@link rateForSort}.
- */
 function peoplePipelineColumns(
   orgId: string,
   blockClassName: string,
@@ -1327,10 +1208,6 @@ interface ColumnsToggleProps {
   onChange: (detailed: boolean) => void;
 }
 
-/**
- * Toggles the People leaderboard between the default compact column set and the
- * full detailed set, on the shared segmented control like {@link DimToggle}.
- */
 function ColumnsToggle({
   detailed,
   onChange,
@@ -1358,86 +1235,3 @@ const COLUMNS_OPTIONS: readonly SegmentedControlOption<
     dataTestId: 'people-columns-detailed',
   },
 ];
-
-/**
- * Bounded Auto comparison for the selected scope and range.
- *
- * Every figure is an ESTIMATE and is labelled as one. `comparableTurnCount`
- * is shown separately from `autoTurnCount` on purpose: a turn whose harness
- * has no eligible, comparably priced default contributes to the Auto count but
- * not to the money, and hiding that gap would turn an estimate into a claim.
- */
-function AutoRoutingSavingsPanel({
-  savings,
-}: {
-  readonly savings: NonNullable<TeamUsageResponse['autoRoutingSavings']>;
-}): JSX.Element {
-  const rows: readonly {
-    readonly key: string;
-    readonly label: string;
-    readonly value: string;
-  }[] = [
-    {
-      key: 'benchmark',
-      label: 'Your usual model (est.)',
-      value:
-        savings.benchmarkEstimatedExecutionCostUsd === null
-          ? '—'
-          : formatUsd(savings.benchmarkEstimatedExecutionCostUsd),
-    },
-    {
-      key: 'selected',
-      label: 'With model routing (est.)',
-      value:
-        savings.actualWithAutoCostUsd === null
-          ? '—'
-          : formatUsd(savings.actualWithAutoCostUsd),
-    },
-    {
-      key: 'routing',
-      label: 'Cost of picking',
-      value:
-        savings.routingCostUsd === null
-          ? '—'
-          : formatUsd(savings.routingCostUsd),
-    },
-    {
-      key: 'net',
-      label: 'Model routing savings (est.)',
-      value:
-        savings.netEstimatedSavingsUsd === null
-          ? '—'
-          : formatUsd(savings.netEstimatedSavingsUsd),
-    },
-  ];
-  return (
-    <div className="flex flex-col gap-3" data-testid="auto-routing-savings">
-      <FactList
-        layout="stacked"
-        columns={4}
-        valueSize="large"
-        labelTone="secondary"
-        columnGap="3"
-        rowGap="3"
-      >
-        {rows.map((row) => (
-          <Fact
-            key={row.key}
-            label={row.label}
-            testId={`auto-routing-savings-${row.key}`}
-          >
-            {row.value}
-          </Fact>
-        ))}
-      </FactList>
-      <p
-        className="text-xs fg-secondary"
-        data-testid="auto-routing-savings-basis"
-      >
-        Based on {formatCount(savings.comparableTurnCount)} of{' '}
-        {formatCount(savings.autoTurnCount)} routed turn
-        {savings.autoTurnCount === 1 ? '' : 's'}.
-      </p>
-    </div>
-  );
-}

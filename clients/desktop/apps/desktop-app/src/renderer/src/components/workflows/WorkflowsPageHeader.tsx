@@ -16,18 +16,11 @@ import { PageHeader } from '@canopy/ui-shared/primitives/PageHeader';
 import { WorkflowsTabContext } from './workflowsTabContext';
 
 export interface WorkflowsPageHeaderProps {
-  /** The current tab's own actions, placed beside the heading. */
   readonly actions?: ReactNode;
-  /** Counts beside the tab labels, in the selected context. */
   readonly counts?: Readonly<Partial<Record<WorkflowsTabId, number>>>;
-  /** Tabs whose count is still settling; see `WorkflowsTabBar`. */
   readonly countsLoading?: Readonly<Partial<Record<WorkflowsTabId, boolean>>>;
 }
 
-/**
- * The Workflows heading and its Runs | Schedule | Library tab bar. A view
- * that needs full-page chrome (the pipeline editor) leaves it out.
- */
 export function WorkflowsPageHeader({
   actions,
   counts,
@@ -37,7 +30,6 @@ export function WorkflowsPageHeader({
   const tab = context?.tab ?? 'workflows';
   const keyboardTarget = context?.keyboardTarget ?? null;
   const navigate = useNavigationStore((s) => s.navigate);
-  // Read once: this bar takes focus on mount if a keyboard change brought it.
   const [focusSelectedOnMount] = useState(
     () => keyboardTarget !== null && keyboardTarget.current === tab,
   );

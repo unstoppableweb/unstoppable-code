@@ -16,23 +16,15 @@ import {
   keyedOperationErrorSchema,
 } from '../shared';
 
-/*
- * A pipeline's saved model alias choices (CAN-9910 P1a), kept in
- * `<data>/pipeline-plugin-preferences.json`. core-daemon serves them to the
- * launching desktop's proven peer alone, under their own grants.
- */
-
 export const PIPELINE_PREFERENCE_GRANTS = {
   read: 'core.pipeline.preferences.read',
   write: 'core.pipeline.preferences.write',
 } as const;
 
-/** The most aliases one request map names: far above any pipeline's count. */
 export const PIPELINE_MODEL_ALIAS_MAX = 1024;
 
 const LocatorValueSchema = z.string().min(1).max(4096);
 
-/** Which pipeline the choices belong to (`PipelinePreferenceLocator`). */
 export const PipelinePreferenceLocatorSchema = z.discriminatedUnion('type', [
   z.strictObject({
     type: z.literal('stored'),
@@ -46,25 +38,21 @@ export const PipelinePreferenceLocatorSchema = z.discriminatedUnion('type', [
 
 const AliasTextSchema = z.string().max(4096);
 
-/** A request's choice, or `reset` to remove the alias's stored choice. */
 export const PipelineModelAliasChoiceSchema = z.discriminatedUnion('mode', [
   z.strictObject({
     mode: z.literal('inline'),
-    // A blank base would silently drop the alias's saved choice.
     base: AliasTextSchema.regex(/\S/),
     instructions: z.string().max(1_048_576).optional(),
     plugin_collection_id: AliasTextSchema.regex(/\S/).optional(),
   }),
   z.strictObject({
     mode: z.literal('agent'),
-    // A blank id would silently drop the alias's saved choice too.
     agent_id: AliasTextSchema.regex(/\S/),
     base: AliasTextSchema.optional(),
   }),
   z.strictObject({ mode: z.literal('reset') }),
 ]);
 
-/** A stored choice, unbounded: the answer carries what the store kept. */
 export const PipelineStoredModelAliasSchema = z.discriminatedUnion('mode', [
   z.strictObject({
     mode: z.literal('inline'),
@@ -98,14 +86,11 @@ export const PipelineModelAliasesGetResultSchema = z.strictObject({
 export const PipelineModelAliasesSetParamsSchema = z.strictObject({
   locator: PipelinePreferenceLocatorSchema.optional(),
   preferences: ChoiceMapSchema,
-  /** When non-empty, only these aliases are kept in the saved field. */
   aliasIds: z.array(AliasIdSchema).max(PIPELINE_MODEL_ALIAS_MAX).optional(),
-  /** Submitted values paired with a legacy reset that cannot fit in the map. */
   explicitAliasIds: z
     .array(AliasIdSchema)
     .max(PIPELINE_MODEL_ALIAS_MAX)
     .optional(),
-  /** The stored choices the caller started from: a compare-and-set base. */
   base: ChoiceMapSchema.optional(),
 });
 
@@ -113,7 +98,6 @@ export const PipelineModelAliasesSetResultSchema = z.discriminatedUnion('ok', [
   z.strictObject({
     ok: z.literal(true),
     preferences: StoredMapSchema,
-    /** Another writer changed the field since `base`; changes were merged. */
     merged: z.boolean(),
   }),
   z.strictObject({
@@ -122,19 +106,9 @@ export const PipelineModelAliasesSetResultSchema = z.discriminatedUnion('ok', [
   }),
 ]);
 
-/*
- * A pipeline's saved plugin collection preferences (CAN-9910), the
- * `plugin_collections` field of the same file. Requests carry the shape the
- * store's normalizer produces; answers carry whatever the store kept, with
- * the same closed shape but no size bounds.
- */
-
-/** The most collections one request map names. */
 export const PIPELINE_PLUGIN_COLLECTION_MAX = 1024;
-/** The most items one selection list in a request holds. */
 export const PIPELINE_PLUGIN_SELECTION_ITEMS_MAX = 1024;
 
-/** One collection's preference (`PipelinePluginCollectionPreference`). */
 export interface PipelinePluginCollectionPreferenceShape {
   disabledDefaultKeys: string[];
   extraSelections: ChatTabPluginSelections;
@@ -204,14 +178,27 @@ const pluginCollectionShapes = (
   });
 };
 
-/** A request's preference for one collection, as the store normalizes it. */
 export const PipelinePluginCollectionPreferenceSchema =
   pluginCollectionShapes(true);
-/** A stored preference, unbounded: the answer carries what the store kept. */
 export const PipelineStoredPluginCollectionPreferenceSchema =
   pluginCollectionShapes(false);
 
-const CollectionIdSchema = z.string().min(1).max(512).regex(/\S/);
+const RESERVED_PLUGIN_COLLECTION_IDS = new Set([
+  '__proto__',
+  'constructor',
+  'prototype',
+]);
+export const isReservedPipelinePluginCollectionId = (id: string): boolean =>
+  RESERVED_PLUGIN_COLLECTION_IDS.has(id.trim());
+const CollectionIdSchema = z
+  .string()
+  .min(1)
+  .max(512)
+  .regex(/\S/)
+  .refine(
+    (id) => !isReservedPipelinePluginCollectionId(id),
+    'Reserved plugin collection ID is not allowed.',
+  );
 const PluginCollectionMapSchema = boundedRecord(
   z.record(CollectionIdSchema, PipelinePluginCollectionPreferenceSchema),
   PIPELINE_PLUGIN_COLLECTION_MAX,
@@ -224,7 +211,6 @@ const StoredPluginCollectionMapSchema = z.record(
 export const PipelinePluginCollectionsSetParamsSchema = z.strictObject({
   locator: PipelinePreferenceLocatorSchema.optional(),
   preferences: PluginCollectionMapSchema,
-  /** The stored preferences the caller started from: a compare-and-set base. */
   base: PluginCollectionMapSchema.optional(),
 });
 
@@ -234,7 +220,6 @@ export const PipelinePluginCollectionsSetResultSchema = z.discriminatedUnion(
     z.strictObject({
       ok: z.literal(true),
       preferences: StoredPluginCollectionMapSchema,
-      /** Another writer changed the field since `base`; changes were merged. */
       merged: z.boolean(),
     }),
     z.strictObject({

@@ -1,11 +1,16 @@
-import type { CanopyCallerDescriptor } from '@canopy/protocol/canopy-core';
+import type {
+  CanopyCallerDescriptor,
+  CoreChatTabFacts,
+} from '@canopy/protocol/canopy-core';
 import {
   PIPELINE_EDITOR_PROJECT_ID,
   COWORK_HOME_WORKTREE_ID,
   type AppAdvisorUiStateSnapshot,
   type ChatStateSnapshot,
   type PersistedChatMessage,
+  type PersistedChatTab,
 } from '@canopy/desktop-shared/types';
+import type { AdvisorUnreadTabFields } from '@canopy/desktop-shared/lib/app-advisor-chat-reads';
 import type { ReadAppAdvisorPipelineAssistantContext } from '../ipc/app-advisor';
 import { getActiveDesktopRuntime } from '../canopy-runtime/desktop-runtime';
 import { LOCAL_DESKTOP_AUTHORITY_ID } from '../canopy-runtime/desktop-runtime-identity';
@@ -27,6 +32,15 @@ import {
 } from '../pipeline-editor/workflow-scope-access';
 import { serializeWorkspaceContext } from '@canopy/protocol/workspace-context';
 import { readChatSnapshot } from '../lib/chat-snapshot-reader';
+import { readArchivedChatTabOnDaemon } from '../canopy-runtime/daemon-archived-chat-tab';
+import {
+  readChatWorkspaceType,
+  routesChatArchiveReadToDaemon,
+} from '../canopy-runtime/daemon-chat-archive-route';
+import {
+  isDaemonSnapshotTab,
+  isChatTabFieldRead,
+} from '../canopy-runtime/daemon-chat-tab-fields';
 import { archivedChatSummaryFromSnapshot } from '../canopy-runtime/daemon-chat-view';
 import { serializeChatProjectOperation } from '../lib/chat-project-operation-queue';
 import { listWorkEntries } from '../lib/cowork-work-entries';
@@ -47,7 +61,7 @@ import {
 import { assertWorkEntryWorkspace } from '../ipc/work-entries';
 import { loadMarketplacesForPresentation } from '../plugins/plugin-service';
 import { projectRuntimeEvidence } from '../project-discovery/runtime-state';
-import { getChatStateService } from '../services/chat-state-service';
+import { chatStateConstructionRefusal } from '../services/chat-state-construction-gate';
 import { sidebarItemGroupsService } from '../services/sidebar-item-groups-service';
 import {
   annotateSharedSkillInstalls,
@@ -61,7 +75,6 @@ import {
   type ScopeTarget,
 } from './advisor-chat-reads';
 
-/** Pages before a transcript read stops; each page holds at most 100 rows. */
 const MAX_TRANSCRIPT_PAGES = 1_000;
 
 export async function resolvePipelineAssistantTarget(
@@ -126,7 +139,6 @@ export async function resolvePipelineAssistantTarget(
     isCurrent,
     ...(readContext && context
       ? {
-          // The window reports its mounted binding without looking up the document.
           isRouteCurrent: () =>
             readContext().then(
               (current) =>
@@ -139,10 +151,6 @@ export async function resolvePipelineAssistantTarget(
   };
 }
 
-/**
- * App Advisor's identity for the core reads its chat reads make, carrying
- * only the read grant each call needs.
- */
 export function advisorReadCaller(
   chatId: string,
   grant: CanopyCallerDescriptor['grants'][number],
@@ -168,11 +176,27 @@ function tabStatus(
       : 'idle';
 }
 
-/**
- * The main owners behind App Advisor's moved chat reads (CAN-5999), the same
- * ones the window's IPC handlers call. `readUiState` reads the main window's
- * current UI state through its lease and answers null without one.
- */
+function withUnreadFields(
+  tab: PersistedChatTab,
+): PersistedChatTab & AdvisorUnreadTabFields {
+  return {
+    ...tab,
+    ...(isChatTabFieldRead(tab, 'pluginSelections')
+      ? {}
+      : { pluginSelectionsUnread: true as const }),
+    ...(isChatTabFieldRead(tab, 'staleSessionDetected')
+      ? {}
+      : { sessionUnread: true as const }),
+  };
+}
+
+function listedPluginPresence(
+  facts: CoreChatTabFacts | undefined,
+): boolean | null {
+  if (!facts || facts.hasPluginSelections === false) return null;
+  return facts.hasPluginSelections === true;
+}
+
 export function mainAdvisorChatReadHost(options: {
   chatId: string;
   readUiState: () => Promise<AppAdvisorUiStateSnapshot | null>;
@@ -188,7 +212,7 @@ export function mainAdvisorChatReadHost(options: {
         chatId,
       ),
     readTabs: async (projectId, worktreeId) => {
-      const { legacyResult: snapshot } =
+      const { canonicalResult, legacyResult: snapshot } =
         await getActiveDesktopRuntime().queryChatStateForLegacyIpc(
           {
             scope: {
@@ -202,8 +226,17 @@ export function mainAdvisorChatReadHost(options: {
         throw new Error('The chat state could not be read.');
       return {
         activeTabId: snapshot.tabsFile.activeTabId,
-        tabs: snapshot.tabsFile.tabs.map((tab) => ({
-          ...tab,
+        tabs: snapshot.tabsFile.tabs.map((tab, index) => ({
+          ...withUnreadFields(tab),
+          ...(isDaemonSnapshotTab(tab) && {
+            daemonSnapshot: {
+              workspaceId: snapshot.projectId,
+              settingsAvailable: isChatTabFieldRead(tab, 'planMode'),
+              hasPluginSelections: listedPluginPresence(
+                canonicalResult.tabs.items[index]?.facts,
+              ),
+            },
+          }),
           status: tabStatus(snapshot, tab.id),
           queuedMessages: snapshot.queue
             .filter((event) => event.chatId === tab.id)
@@ -256,8 +289,9 @@ export function mainAdvisorChatReadHost(options: {
       }
       return messages;
     },
-    readPluginInventories: async () => {
+    readPluginInventories: async (kind) => {
       const skills = loadSkills();
+      const readsMcp = kind === undefined || kind === 'mcp';
       const [annotated, marketplaces, collections, mcp] = await Promise.all([
         skills.success && skills.data
           ? annotateSharedSkillInstalls(
@@ -266,7 +300,9 @@ export function mainAdvisorChatReadHost(options: {
           : Promise.resolve(undefined),
         loadMarketplacesForPresentation(),
         readCollectionIndex(),
-        readMcpServersIndexForPresentation(),
+        readsMcp
+          ? readMcpServersIndexForPresentation()
+          : Promise.resolve({ servers: [] }),
       ]);
       return {
         skills: annotated ? { ...skills, data: annotated } : skills,
@@ -289,16 +325,30 @@ export function mainAdvisorChatReadHost(options: {
       };
     },
     readArchivedChat: async (projectId, worktreeId, chatId) => {
-      const entry = await getChatStateService().readCompatibilityArchive(
-        { projectId, worktreeId },
-        chatId,
-        true,
-      );
-      if (!entry) throw new Error('Archived chat not found');
-      return entry.tab;
+      const scope = {
+        projectId: resolveCoworkWorkspaceId(projectId),
+        worktreeId,
+      };
+      if (
+        await routesChatArchiveReadToDaemon(
+          scope.projectId,
+          worktreeId,
+          readChatWorkspaceType,
+        )
+      )
+        return withUnreadFields(
+          await readArchivedChatTabOnDaemon({
+            ...scope,
+            chatId,
+            fullTranscript: true,
+          }),
+        );
+      throw chatStateConstructionRefusal();
     },
-    readLegacyArchivedChat: async (projectId, chatId) =>
-      (await readArchive({ projectId, chatId })).snapshot?.tab ?? null,
+    readLegacyArchivedChat: async (projectId, chatId) => {
+      const { snapshot } = await readArchive({ projectId, chatId });
+      return snapshot ? withUnreadFields(snapshot.tab) : null;
+    },
     listWorkEntryIds: async (projectId) =>
       (
         await listWorkEntries(assertWorkEntryWorkspace(projectId), {
@@ -346,8 +396,6 @@ export function mainAdvisorChatReadHost(options: {
         projectId,
         promptId,
       ),
-    // Cowork attachments are shared across Work Entries, so the window lists
-    // them under the shared home bucket.
     listAttachments: (projectId) =>
       listAttachmentsForIpc(
         getActiveDesktopRuntime(),

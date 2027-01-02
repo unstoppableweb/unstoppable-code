@@ -178,10 +178,7 @@ export class DefaultBrowserRegistrationService {
           } else {
             this.options.registrar.removeAsDefaultProtocolClient(protocol);
           }
-        } catch {
-          // Read back both registrations below; one removal can fail without
-          // preventing the other protocol from being cleaned up.
-        }
+        } catch {}
       }
       let registered: boolean;
       try {
@@ -203,11 +200,6 @@ export class DefaultBrowserRegistrationService {
     let registered: boolean;
     try {
       if (this.options.platform === 'win32') {
-        // Windows protects the effective HTTP(S) default behind Default Apps.
-        // Electron's set/is APIs only write and compare direct Classes keys,
-        // so advertise the current executable as a browser choice (including
-        // ZIP builds where the NSIS hook never ran), remove any legacy direct
-        // registration, and leave the effective association to user selection.
         await this.options.advertiseWindowsCapabilities?.();
         for (const protocol of WEB_PROTOCOLS) {
           try {
@@ -220,9 +212,7 @@ export class DefaultBrowserRegistrationService {
             } else {
               this.options.registrar.removeAsDefaultProtocolClient(protocol);
             }
-          } catch {
-            // Effective association verification below remains authoritative.
-          }
+          } catch {}
         }
       } else {
         for (const protocol of WEB_PROTOCOLS) {
@@ -272,9 +262,7 @@ export class DefaultBrowserRegistrationService {
     ) {
       try {
         await this.options.openWindowsSettings?.();
-      } catch {
-        // Status already carries the user-action guidance.
-      }
+      } catch {}
     }
 
     return status;

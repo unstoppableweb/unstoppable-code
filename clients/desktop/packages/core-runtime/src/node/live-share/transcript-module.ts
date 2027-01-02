@@ -27,15 +27,6 @@ import {
   projectLiveShareMessage,
 } from './transcript-projection';
 
-/**
- * `core.liveShareTranscript.*` (CAN-10120, D1, D6): a viewer's read-only
- * view of the shared entry's chats. Each call admits the relay attestation
- * against the host's grant list first (`core.liveShareHost.viewer.admit`,
- * served by core-daemon), then reads only the admitted entry through the
- * chat source and projects what it returns. The events stream is admitted
- * again every 15 seconds and ends when that fails.
- */
-
 export interface LiveShareChatSourceChat {
   readonly chatId: string;
   readonly title: string;
@@ -50,7 +41,6 @@ export interface LiveShareRawApproval {
   readonly summary: string;
 }
 
-/** The owner's own chat reads for one entry; never a viewer's input. */
 export interface LiveShareChatSource {
   listChats(
     this: void,
@@ -72,7 +62,6 @@ export interface LiveShareChatSource {
     scope: LiveShareHostScope,
     onItem: (item: CoreChatEventsItem) => void,
     signal: AbortSignal,
-    /** The owner's chat events ended; the viewer's stream ends with them. */
     onEnd: () => void,
   ): Promise<() => void>;
   pendingApprovals(
@@ -82,13 +71,11 @@ export interface LiveShareChatSource {
 }
 
 export interface LiveShareTranscriptModuleOptions {
-  /** `core.liveShareHost.viewer.admit` through the daemon route. */
   readonly admit: (
     viewer: LiveShareViewerIdentity,
   ) => Promise<LiveShareHostScope>;
   readonly chats: LiveShareChatSource;
   readonly now?: () => Date;
-  /** How often the open events stream is admitted again. */
   readonly readmitIntervalMs?: number;
 }
 
@@ -101,7 +88,6 @@ function chatNotFound(): CanopyOperationError {
   });
 }
 
-/** Approvals of the listed chats only: a hidden chat's stay home too. */
 function projectApprovals(
   approvals: readonly LiveShareRawApproval[],
   chats: readonly { readonly chatId: string }[],
@@ -117,7 +103,6 @@ function projectApprovals(
     }));
 }
 
-/** The entry-level changes a raw core.chat.events item carries for a viewer. */
 export function projectLiveShareChatEvent(
   scope: LiveShareHostScope,
   item: CoreChatEventsItem,
@@ -145,8 +130,7 @@ export function projectLiveShareChatEvent(
         changes.push(
           message
             ? { type: 'message.upserted', chatId: change.chatId, message }
-            : // A row now hidden from viewers reads as removed.
-              {
+            : {
                 type: 'message.removed',
                 chatId: change.chatId,
                 messageId: change.message.id,
@@ -163,7 +147,6 @@ export function projectLiveShareChatEvent(
           });
         break;
       case 'messages.replaced': {
-        // Like an upsert: an unlisted chat may have just become visible.
         if (!chatIds.has(change.chatId)) {
           chatsChanged = true;
           break;
@@ -176,7 +159,6 @@ export function projectLiveShareChatEvent(
           type: 'messages.replaced',
           chatId: change.chatId,
           messages,
-          // A row hidden from viewers reads as removed.
           removedMessageIds: [
             ...change.removedMessageIds,
             ...change.messages
@@ -202,7 +184,6 @@ export interface LiveShareTranscriptHandlers {
   >;
 }
 
-/** The handlers, for a host that registers them on its own dispatcher. */
 export function createLiveShareTranscriptHandlers(
   options: LiveShareTranscriptModuleOptions,
 ): LiveShareTranscriptHandlers {
@@ -214,11 +195,6 @@ export function createLiveShareTranscriptHandlers(
   ): Promise<ReturnType<typeof projectLiveShareChats>> =>
     projectLiveShareChats(await chats.listChats(scope));
 
-  /**
-   * The entry's chat ids for a page read's membership check, reused for two
-   * seconds so a viewer paging through a chat doesn't list every chat again
-   * on each call.
-   */
   const recentChatIds = new Map<
     string,
     { at: number; ids: ReadonlySet<string> }
@@ -236,11 +212,6 @@ export function createLiveShareTranscriptHandlers(
     return ids;
   };
 
-  /**
-   * The chat list and approvals a viewer opens with, shared for a second
-   * per entry: every viewer's reconnect asks for it, and each read lists
-   * every chat. Live changes arrive on the stream in between.
-   */
   const recentListings = new Map<
     string,
     {
@@ -259,7 +230,6 @@ export function createLiveShareTranscriptHandlers(
   }> => {
     const key = `${scope.projectId}\0${scope.entryId}`;
     const at = now().getTime();
-    // Stale listings go as soon as anyone asks, not only at the size cap.
     for (const [entry, value] of recentListings)
       if (at - value.at >= 1_000) recentListings.delete(entry);
     const cached = recentListings.get(key);
@@ -271,13 +241,11 @@ export function createLiveShareTranscriptHandlers(
       chats: list,
       approvals: projectApprovals(approvals, list),
     }));
-    // A failed read is not reused.
     listing.catch(() => {
       if (recentListings.get(key)?.listing === listing)
         recentListings.delete(key);
     });
     recentListings.set(key, { at, listing });
-    // A backstop only: the sweep above already drops stale listings.
     if (recentListings.size > 256) recentListings.clear();
     return listing;
   };
@@ -309,7 +277,6 @@ export function createLiveShareTranscriptHandlers(
         let chatIds = new Set(
           (await entryChats(scope)).map((chat) => chat.chatId),
         );
-        // Once the stream ended (or was closed), nothing more goes out.
         let ended = false;
         const live = (): boolean => !ended && !context.signal.aborted;
         const endWith = (error: Parameters<typeof sink.end>[1]): void => {
@@ -318,8 +285,6 @@ export function createLiveShareTranscriptHandlers(
           sink.end('error', error);
         };
         let refreshing: Promise<void> | null = null;
-        // At most one list read every two seconds: a chat that keeps
-        // streaming while off the list (archived) can't drive one per event.
         let lastRefreshAt = 0;
         let trailing: ReturnType<typeof setTimeout> | null = null;
         const refreshChats = (): void => {

@@ -13,7 +13,6 @@ import type {
   ScriptsSectionOrphanGroupStop,
 } from '@canopy/ui-app';
 
-/** A refused script action, with the refusal's code. */
 export class ScriptActionError extends Error {
   readonly code: CanopyErrorPayload['code'];
 
@@ -24,11 +23,6 @@ export class ScriptActionError extends Error {
   }
 }
 
-/**
- * A user's Stop of an orphaned script run and Remove of a lost one
- * (CAN-6482), as worker.script instructions through the renderer relay.
- * Both are keyed: a retry with the same key never acts twice.
- */
 async function instruct(
   method: string,
   params: Record<string, unknown>,
@@ -84,11 +78,6 @@ export interface ScriptRunTarget {
   readonly executionId: string;
 }
 
-/**
- * The run `target` names, read again: `ended` when it no longer runs or
- * another run has taken its key, `running` while it runs or is orphaned, and
- * `unread` when the read failed, which is recorded.
- */
 type ScriptRunReread = 'ended' | 'running' | 'unread';
 
 async function rereadScriptRun(
@@ -110,11 +99,6 @@ async function rereadScriptRun(
   }
 }
 
-/**
- * Runs a Stop. When its outcome is unknown (CAN-7586), it reads the run again
- * and calls `ended` if the run has stopped. The Stop's error is thrown either
- * way; a run still running, or one that could not be read, stays as shown.
- */
 async function stopWithReread<T>(
   target: ScriptRunTarget,
   stop: () => Promise<T>,
@@ -153,7 +137,6 @@ export async function stopOrphanedScriptRun(
   return WorkerScriptExecutionStopResultSchema.parse(value).outcome;
 }
 
-/** An orphaned run's live processes once its main process has ended (CAN-6601). */
 export async function listOrphanedScriptRunGroup(
   target: ScriptRunTarget,
 ): Promise<ScriptsSectionOrphanGroup> {
@@ -175,7 +158,6 @@ export async function listOrphanedScriptRunGroup(
   };
 }
 
-/** A confirmed group Force stop of exactly the members the user saw (CAN-6601). */
 export async function forceStopOrphanedScriptRunGroup(
   target: ScriptRunTarget,
   members: readonly ScriptsSectionOrphanGroupMember[],
@@ -207,7 +189,6 @@ export async function forceStopOrphanedScriptRunGroup(
   };
 }
 
-/** True when the run's record and output were removed. */
 export async function clearScriptRun(
   target: ScriptRunTarget,
 ): Promise<boolean> {

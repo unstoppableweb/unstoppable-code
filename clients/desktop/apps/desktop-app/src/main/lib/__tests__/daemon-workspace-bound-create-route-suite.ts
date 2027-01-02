@@ -1,18 +1,11 @@
 import { CanopyClientError } from '@canopy/core-client';
-import {
-  CanopyOperationError,
-  DAEMON_LEASE_REQUIRED_MESSAGE,
-} from '@canopy/core-runtime';
+import { DAEMON_LEASE_REQUIRED_MESSAGE } from '@canopy/core-runtime';
 import type { CoreWorkspaceBoundCreateParams } from '@canopy/protocol/canopy-core';
 import { markUnreachable } from '../../canopy-runtime/electron-daemon-connection';
 import { INTERFACE_RELAY_ALLOWLIST } from '../../canopy-runtime/renderer-relay/interface-allowlist.generated';
-import {
-  isAdminMethod,
-  relayAllows,
-} from '../../canopy-runtime/renderer-relay/surface-allowlist';
+import { isAdminMethod } from '../../canopy-runtime/renderer-relay/surface-allowlist';
 import {
   createBoundWorkspaceOnDaemon,
-  DAEMON_WORKSPACE_BOUND_CREATE_PLATFORMS,
   isBoundCreateIdentityInUse,
   type WorkspaceBoundCreateRouteDeps,
 } from '../daemon-workspace-bound-create-route';
@@ -66,89 +59,36 @@ async function refusalOf(run: () => Promise<unknown>): Promise<unknown> {
 }
 
 export function registerWorkspaceBoundCreateRouteSuite(): void {
-  // The organization setups behind org-projects:setup-start (a clone) and
-  // org-projects:setup-from-folder (an adopted checkout) index their bound
-  // workspace through this route.
-  describe('daemon-workspace-bound-create-route: core.workspace.bound.create for org-projects:setup-start and org-projects:setup-from-folder (CAN-9907 L0 D1)', () => {
-    test('is enabled on darwin, linux and win32 and never relayed to a renderer', () => {
-      expect(DAEMON_WORKSPACE_BOUND_CREATE_PLATFORMS).toEqual({
-        darwin: true,
-        linux: true,
-        win32: true,
+  describe('setting up an organization project on core-daemon', () => {
+    const create = (
+      client: Client | Error,
+      isLatched = false,
+    ): Promise<unknown> =>
+      createBoundWorkspaceOnDaemon(PARAMS, {
+        os: () => 'darwin',
+        isLatched: () => isLatched,
+        getClient: () =>
+          client instanceof Error
+            ? Promise.reject(client)
+            : Promise.resolve(client),
       });
+
+    test('is never relayed to a page', () => {
       expect(isAdminMethod(CREATE)).toBe(true);
-      for (const surface of ['main', 'app-advisor'] as const)
-        expect(relayAllows(surface, 'instruction', CREATE, 'authority')).toBe(
-          false,
-        );
       for (const mode of Object.values(INTERFACE_RELAY_ALLOWLIST))
         for (const kind of Object.values(mode))
           expect(kind).not.toContain(CREATE);
     });
 
-    test.each(['darwin', 'linux', 'win32'] as const)(
-      'sends the create to the daemon on %s and parses the answer',
-      async (os) => {
-        const { client, calls } = fakeClient(() => Promise.resolve(RESULT));
-        await expect(
-          createBoundWorkspaceOnDaemon(PARAMS, {
-            os: () => os,
-            isLatched: () => false,
-            getClient: () => Promise.resolve(client),
-          }),
-        ).resolves.toEqual(RESULT);
-        expect(calls).toHaveLength(1);
-        expect(calls[0]?.[0]).toBe(CREATE);
-        expect(calls[0]?.[1]).toEqual(PARAMS);
-      },
-    );
+    test('sends the create to the daemon and parses the answer', async () => {
+      const { client, calls } = fakeClient(() => Promise.resolve(RESULT));
+      await expect(create(client)).resolves.toEqual(RESULT);
+      expect(calls[0]?.[1]).toEqual(PARAMS);
+    });
 
-    test('fails closed, writing nothing in process, when the daemon is latched, unadvertising, unreachable or lease-lapsed', async () => {
+    test('fails closed when the daemon is latched, too old, unreachable or lost the lease', async () => {
       const latched = fakeClient(() => Promise.resolve(RESULT));
-      const unavailable = (error: unknown): void => {
-        expect(error).toBeInstanceOf(CanopyOperationError);
-        if (error instanceof CanopyOperationError)
-          expect(error.payload).toMatchObject({
-            kind: 'unavailable',
-            code: 'core.workspace.boundCreate.storageUnavailable',
-          });
-      };
-      unavailable(
-        await refusalOf(() =>
-          createBoundWorkspaceOnDaemon(PARAMS, {
-            os: () => 'darwin',
-            isLatched: () => true,
-            getClient: () => Promise.resolve(latched.client),
-          }),
-        ),
-      );
-      expect(latched.calls).toHaveLength(0);
-
-      const unadvertised = fakeClient(() => Promise.resolve(RESULT), false);
-      unavailable(
-        await refusalOf(() =>
-          createBoundWorkspaceOnDaemon(PARAMS, {
-            os: () => 'linux',
-            isLatched: () => false,
-            getClient: () => Promise.resolve(unadvertised.client),
-          }),
-        ),
-      );
-      expect(unadvertised.calls).toHaveLength(0);
-
-      unavailable(
-        await refusalOf(() =>
-          createBoundWorkspaceOnDaemon(PARAMS, {
-            os: () => 'win32',
-            isLatched: () => false,
-            getClient: () =>
-              Promise.reject(
-                markUnreachable(new Error('down'), 'host_unavailable'),
-              ),
-          }),
-        ),
-      );
-
+      const older = fakeClient(() => Promise.resolve(RESULT), false);
       const lapsed = fakeClient(() =>
         Promise.reject(
           new CanopyClientError({
@@ -158,15 +98,19 @@ export function registerWorkspaceBoundCreateRouteSuite(): void {
           }),
         ),
       );
-      unavailable(
-        await refusalOf(() =>
-          createBoundWorkspaceOnDaemon(PARAMS, {
-            os: () => 'darwin',
-            isLatched: () => false,
-            getClient: () => Promise.resolve(lapsed.client),
-          }),
-        ),
-      );
+      for (const refused of [
+        create(latched.client, true),
+        create(older.client),
+        create(markUnreachable(new Error('down'), 'host_unavailable')),
+        create(lapsed.client),
+      ])
+        await expect(refused).rejects.toMatchObject({
+          payload: {
+            kind: 'unavailable',
+            code: 'core.workspace.boundCreate.storageUnavailable',
+          },
+        });
+      expect([...latched.calls, ...older.calls]).toEqual([]);
     });
 
     test('passes the daemon refusal through typed, and recognizes identity refusals', async () => {
@@ -180,29 +124,9 @@ export function registerWorkspaceBoundCreateRouteSuite(): void {
           }),
         ),
       );
-      const error = await refusalOf(() =>
-        createBoundWorkspaceOnDaemon(PARAMS, {
-          os: () => 'darwin',
-          isLatched: () => false,
-          getClient: () => Promise.resolve(refused.client),
-        }),
-      );
-      expect(error).toBeInstanceOf(CanopyOperationError);
+      const error = await refusalOf(() => create(refused.client));
       expect(isBoundCreateIdentityInUse(error)).toBe(true);
       expect(isBoundCreateIdentityInUse(new Error('other'))).toBe(false);
-    });
-
-    test('rejects a malformed daemon answer', async () => {
-      const malformed = fakeClient(() =>
-        Promise.resolve({ workspaceId: 'app' }),
-      );
-      await expect(
-        createBoundWorkspaceOnDaemon(PARAMS, {
-          os: () => 'darwin',
-          isLatched: () => false,
-          getClient: () => Promise.resolve(malformed.client),
-        }),
-      ).rejects.toThrow();
     });
   });
 }

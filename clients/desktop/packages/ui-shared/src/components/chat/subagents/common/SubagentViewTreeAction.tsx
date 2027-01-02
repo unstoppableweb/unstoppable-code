@@ -11,7 +11,6 @@ export interface SubagentViewTreeActionProps {
   readonly appearance?: 'default' | 'section';
 }
 
-/** Shared chat-header action for opening the current chat's subagent tree. */
 export function SubagentViewTreeAction({
   onClick,
   dataTestId = 'agent-activity-view-tree',

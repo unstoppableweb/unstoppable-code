@@ -58,18 +58,6 @@ import {
 import { ProjectDefaultsSkeleton } from './project-defaults-skeleton';
 import { PlanPricingCardSkeleton } from './team-subscription-pricing-skeleton';
 
-/**
- * The organization Settings page while its page data loads: the resolved
- * page's cards, each drawn by the loading state the card shows itself, so
- * the loaded page replaces this in place. Light on purpose: it imports
- * loading states and display parts, never a section that fetches.
- *
- * What it can't know before the page loads it takes from the settings
- * store's caches: the organization's bootstrap (role, page flags), else the
- * account bootstrap's membership (role), and the detail an earlier tab
- * loaded. Without a flag it draws the usual organization.
- */
-
 const noop = (): void => undefined;
 
 function SampleSkeleton({
@@ -91,7 +79,6 @@ function SampleSkeleton({
   );
 }
 
-/** General's Organization card: the logo row and the name field. */
 function BrandingCardSkeleton({ name }: { name: string }): JSX.Element {
   return (
     <SettingsCard title={BRANDING_CARD_TITLE}>
@@ -114,7 +101,6 @@ function BrandingCardSkeleton({ name }: { name: string }): JSX.Element {
   );
 }
 
-/** General's last box, an owner's delete row. */
 function DangerZoneSkeleton(): JSX.Element {
   return (
     <section className={SETTINGS_CARD_GROUP_CLASS}>
@@ -125,7 +111,6 @@ function DangerZoneSkeleton(): JSX.Element {
   );
 }
 
-/** Integrations' GitHub card: the App's connection row. */
 function GitHubCardSkeleton({
   brandName,
   connected,
@@ -164,10 +149,6 @@ interface PageFacts {
   readonly publicArtifactsHost: boolean;
 }
 
-/**
- * One page's cards, in `TeamSettingsSection`'s order and behind the same
- * role and flag gates its cards check.
- */
 function pageCards(
   subtab: OrganizationSettingsSubtab,
   facts: PageFacts,
@@ -198,7 +179,6 @@ function pageCards(
     case 'billing':
       return (
         <div className="flex flex-col gap-6">
-          {/* Both hosts that bill show the automatic top-up panel. */}
           <AiCreditPoolCardSkeleton autoTopUp />
         </div>
       );
@@ -278,11 +258,6 @@ function pageCards(
   }
 }
 
-/**
- * The organization Settings page body while its page data loads, under the
- * organization tab placeholder's header. A bare or hidden `?tab=` opens the
- * viewer's first Settings page, resolved as the placeholder's title is.
- */
 export function OrganizationSettingsPageSkeleton({
   route,
 }: {
@@ -314,7 +289,6 @@ export function OrganizationSettingsPageSkeleton({
   );
 }
 
-/** The loading body for the `organization.settings` page-data kind. */
 export function organizationSettingsLoadingBody(
   route: SettingsRoute,
 ): JSX.Element {

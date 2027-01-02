@@ -32,7 +32,6 @@ import {
 import {
   updateWorkspacePlanDetection,
   type WorkspacePlanDetectionUpdateRequest,
-  type WorktreeHooksSetPausedOutcome,
 } from '../lib/workspace-script-hook-settings';
 import type { WorktreeUpdateOutcome } from '../lib/worktree-update';
 import type { WorkspacePluginsUpdateOutcome } from '../lib/workspace-plugin-defaults';
@@ -53,28 +52,11 @@ import {
 import { recordWorkspaceCrudTelemetry } from '../lib/desktop-telemetry';
 import { notifyWorkspaceMemoryBindingChanged } from '../lib/workspace-memory-binding-events';
 import { scheduleDesktopStructureChanged } from '../services/desktop-structure-signal';
-import { notifyScriptActionsRepositoryAdd } from '../services/script-actions-lifecycle';
+import { notifyScriptActionsRepositoryAdd } from '@canopy/core-runtime/node/workspace/script-actions-lifecycle';
 import { serializeWorkspaceMutation } from '../lib/chat-project-operation-queue';
 import { isProjectStartPage } from '@canopy/protocol/start-page';
 import { markDesktopW5ReadCacheDirty } from './w5-read-cache';
 import type { DesktopCanopyDispatcher } from './desktop-runtime';
-
-/*
- * `core.workspace.update` and `core.workspace.reorder` are no projections:
- * only the daemon decides them (CAN-9912 C1), through `saveMetadata`,
- * `admitCoworkPresentation` (CAN-10226), `saveOrder` and `saveWorkspaceOrder`
- * below.
- *
- * The IPC projections of the registered `core.workspace.*` metadata commands
- * (W7a, CAN-5523). Each dispatches its operation with `core.workspace.write`
- * added for this call, so the dispatcher's grant check and draining apply,
- * and hands the handler the host request today's caller makes (its source,
- * its unkeyed `desktop-host:*` decision, a trusted path) in an in-process
- * projection context. The handler runs that request unchanged, so bytes,
- * results, receipts and errors stay as they were; the dispatcher key minted
- * per call never reaches a receipt. A request the wire cannot express, or a
- * keyed one, keeps its in-process call.
- */
 
 type AddedRepository = WorkspaceRepoData & {
   scriptActionsOperationId?: string;
@@ -85,16 +67,12 @@ interface ProjectedOutcomes {
   'core.workspace.privateMemory.update': WorkspacePrivateMemoryUpdateOutcome;
   'core.workspace.repository.add': AddedRepository;
   'core.workspace.repository.remove': WorkspaceRepositoryRemoveOutcome;
-  // The guarded commands (W7b-1b and 1c, workspace-guarded-dispatch.ts).
-  'core.workspace.hooks.update': void;
   'core.workspace.plugins.update': WorkspacePluginsUpdateOutcome;
   'core.workspace.cowork.update': CoworkSettingsUpdateOutcome;
   'core.worktree.update': WorktreeUpdateOutcome;
   'core.worktree.reorder': void;
-  'core.worktree.hooks.setPaused': WorktreeHooksSetPausedOutcome;
 }
 
-/** The host request one projected call runs, and how it settled. */
 export interface WorkspaceMetadataProjection<T> {
   readonly run: () => Promise<T>;
   outcome?: { readonly value: T };
@@ -109,10 +87,6 @@ type ProjectionSlots = {
 
 const projections = new AsyncLocalStorage<ProjectionSlots>();
 
-/**
- * The projection the current call carries for `operation`, taken once so a
- * nested call of the same operation runs as a wire call.
- */
 export function takeWorkspaceMetadataProjection<
   Operation extends keyof ProjectedOutcomes,
 >(
@@ -124,7 +98,6 @@ export function takeWorkspaceMetadataProjection<
   return projection;
 }
 
-/** Runs a projection's host request and records how it settled. */
 export async function runWorkspaceMetadataProjection<T>(
   projection: WorkspaceMetadataProjection<T>,
 ): Promise<T> {
@@ -139,11 +112,6 @@ export async function runWorkspaceMetadataProjection<T>(
   return value;
 }
 
-/**
- * Ends a projected call once its host request answered, where building the
- * wire result would cost a read the IPC caller never uses (#3's workspace
- * projection): the projection's outcome is the answer.
- */
 export class WorkspaceMetadataProjectionAnswered extends Error {
   constructor() {
     super('The IPC projection answered from its host request.');
@@ -156,11 +124,6 @@ export interface WorkspaceMetadataProjectionTarget {
   caller: CanopyCallerDescriptor;
 }
 
-/**
- * Once the host request settled, it is the answer: its outcome, or its own
- * error whatever the wire mapping made of it. A refusal before the handler
- * (grant, draining) is the dispatcher's.
- */
 export async function project<T>(
   slots: ProjectionSlots,
   projection: WorkspaceMetadataProjection<T>,
@@ -180,13 +143,6 @@ export async function project<T>(
   return projection.outcome.value;
 }
 
-/**
- * A revision conflict keeps its typed failure on the host error an IPC caller
- * gets, so the renderer can refresh on it (CAN-3798). Only the wire mapping's
- * own payload for this very host error counts, and only a workspace revision
- * conflict to retry after a refresh: every other projected failure keeps
- * today's untyped classification.
- */
 function markRevisionConflict(dispatched: unknown, hostFailure: unknown): void {
   if (
     !(dispatched instanceof CanopyOperationError) ||
@@ -221,7 +177,6 @@ function revision(request: W5BoundaryOptions): { expectedRevision?: number } {
     : { expectedRevision: request.expectedRevision };
 }
 
-/** The wire form of a desktop patch; undefined when it has none. */
 function wirePatch(
   patch: WorkspaceMetadataPatch,
 ): Record<string, unknown> | undefined {
@@ -229,7 +184,6 @@ function wirePatch(
   const defined = Object.fromEntries(
     Object.entries(fields)
       .filter(([, value]) => value !== undefined)
-      // The command stores a trimmed name; the wire bounds the sent one.
       .map(([key, value]) =>
         key === 'name' && typeof value === 'string'
           ? [key, value.trim()]
@@ -239,8 +193,6 @@ function wirePatch(
   if (startPage === undefined) return defined;
   if (startPage.kind === 'inherit')
     return { ...defined, startPage: { kind: 'inherit' } };
-  // A set is a page or null; anything else (an `inherit` object included)
-  // was refused by the in-process command, so it isn't sent as one.
   if (
     startPage.kind === 'set' &&
     (startPage.startPage === null || isProjectStartPage(startPage.startPage))
@@ -249,15 +201,8 @@ function wirePatch(
   return undefined;
 }
 
-/** A metadata save's name bound, a code project's in the daemon (#13245). */
 const CORE_WORKSPACE_NAME_MAX_LENGTH = 256;
 
-/**
- * After a save the daemon decided (CAN-9912): the files it may have written
- * stop being served from main's read cache, and the desktop structure is
- * scheduled, before the IPC answers, as the in-process commit hooks do. The
- * W5 commit-event bridge still refreshes registries when the event arrives.
- */
 function afterRoutedSave(
   files: readonly (
     | { readonly kind: 'index' }
@@ -270,21 +215,12 @@ function afterRoutedSave(
 
 type RoutedFiles = Parameters<typeof afterRoutedSave>[0];
 
-/**
- * One daemon-only send (CAN-9912 C1): main refreshes after the save, and
- * after one the daemon may have applied, so the refresh it asks for reads
- * past main's cache. A forwarded wire call's errors pass through as the wire
- * mapped them.
- */
 export async function forwardedMetadataSave<T>(
   files: RoutedFiles,
   send: () => Promise<T>,
 ): Promise<T> {
   let answer: T;
   try {
-    // In main's workspace mutation queue, as the in-process command was, so
-    // a routed save never overtakes a projects:save in flight (re-entrant:
-    // the projects save's own sends run inside its turn).
     answer = await serializeWorkspaceMutation(send);
   } catch (error) {
     if (mayHaveBeenSaved(error)) afterRoutedSave(files);
@@ -294,7 +230,6 @@ export async function forwardedMetadataSave<T>(
   return answer;
 }
 
-/** An IPC save's send: as forwarded, with its refusals as the IPC knew them. */
 async function strictSave(
   files: RoutedFiles,
   send: () => Promise<unknown>,
@@ -314,11 +249,6 @@ const METADATA_REFUSALS: readonly WorkspaceMetadataRefusal[] = [
   'configuration-unavailable',
 ];
 
-/**
- * The daemon's refusal of a metadata save, as the in-process command refused
- * it: only a revision conflict reaches the renderer typed (CAN-3798), and the
- * projects save preserves a workspace by the refusal's reason.
- */
 function asMetadataRefusal(error: unknown): unknown {
   if (!(error instanceof CanopyOperationError)) return error;
   const { code, details, message } = error.payload;
@@ -336,11 +266,6 @@ function asMetadataRefusal(error: unknown): unknown {
     : new WorkspaceMetadataRefusedError(refusal, message);
 }
 
-/**
- * One routed send: main refreshes after a save the daemon took, and after one
- * it may have applied ("may have been saved"), so the refresh the refusal
- * asks for reads past main's cache. A falsy answer kept the save in process.
- */
 async function routedSave<T>(
   files: RoutedFiles,
   send: () => Promise<T>,
@@ -355,38 +280,20 @@ async function routedSave<T>(
   }
 }
 
-/** The window saves whose rename or recolor main records (CAN-9912). */
 type RoutedMetadataSource =
   | 'desktop_canopy_client'
   | 'desktop_set_start_page'
   | 'projects_save';
 
 export interface ProjectedWorkspaceMetadataCommands {
-  /**
-   * A window's or Remote Control bridge's own metadata save: only the daemon
-   * decides it (CAN-9912 C1, Ruling 19:32). Nothing runs in process; an
-   * unreachable daemon refuses it with nothing written.
-   */
   saveMetadata(
     request: WorkspaceMetadataUpdateRequest & { source: RoutedMetadataSource },
   ): Promise<void>;
-  /**
-   * Admits the name, color and Always show part of a window's or Remote
-   * Control bridge's Cowork save with nothing sent, and returns its save:
-   * only the daemon decides it, as `saveMetadata` (CAN-10226). Admitted
-   * before any part of the save writes; it records no workspace CRUD event
-   * (the save records its own).
-   */
   admitCoworkPresentation(request: {
     workspaceId: string;
     patch: Pick<WorkspaceMetadataPatch, 'name' | 'color' | 'alwaysShow'>;
   }): () => Promise<void>;
-  /** A drag move: only the daemon decides it (CAN-9912 C1). */
   saveOrder(request: WorkspaceMoveRequest & W5BoundaryOptions): Promise<void>;
-  /**
-   * The projects save's whole order (`core.workspace.reorder` schema
-   * revision 2): only the daemon decides it (CAN-9912 C1).
-   */
   saveWorkspaceOrder(workspaceOrder: readonly string[]): Promise<void>;
   updatePlanDetection(
     request: WorkspacePlanDetectionUpdateRequest,
@@ -394,19 +301,6 @@ export interface ProjectedWorkspaceMetadataCommands {
   updatePrivateMemory(
     request: WorkspacePrivateMemoryUpdateRequest,
   ): Promise<WorkspacePrivateMemoryUpdateOutcome>;
-  /** A settings add of a trusted folder; the wire names it by a selection. */
-  addRepository(
-    request: W5BoundaryOptions & {
-      workspaceId: string;
-      source: 'workspace_settings';
-      repository: WorkspaceRepositoryCandidate;
-    },
-  ): Promise<AddedRepository>;
-  /**
-   * A window's repository addition: the daemon decides it where selected
-   * (CAN-9912), unless the org sync around it keeps the project's
-   * repositories on the organization (`organizationSynced`).
-   */
   saveRepositoryAdd(
     request: W5BoundaryOptions & {
       workspaceId: string;
@@ -415,22 +309,14 @@ export interface ProjectedWorkspaceMetadataCommands {
       readonly organizationSynced: boolean;
     },
   ): Promise<AddedRepository>;
-  removeRepository(
-    request: WorkspaceRepositoryRemoveRequest,
-  ): Promise<WorkspaceRepositoryRemoveOutcome>;
-  /**
-   * A window's repository removal: the daemon decides it where selected
-   * (CAN-9912), unless the org sync around it keeps the project's
-   * repositories on the organization (`organizationSynced`).
-   */
   saveRepositoryRemoval(
     request: WorkspaceRepositoryRemoveRequest & {
       readonly organizationSynced: boolean;
+      readonly assertCanRemove?: () => void;
     },
   ): Promise<void>;
 }
 
-/** The desktop commands, each projected through its registered operation. */
 export function projectedWorkspaceMetadataCommands(
   target: WorkspaceMetadataProjectionTarget,
 ): ProjectedWorkspaceMetadataCommands {
@@ -445,7 +331,6 @@ export function projectedWorkspaceMetadataCommands(
     },
   ): Promise<AddedRepository> {
     const run = (): Promise<AddedRepository> => addWorkspaceRepository(request);
-    // Only this projection can redeem its trusted folder selection (D8).
     const params = workspaceRepositoryAddParams(request, randomUUID());
     if (request.idempotencyKey !== undefined || !params.success) return run();
     const projection: WorkspaceMetadataProjection<AddedRepository> = { run };
@@ -461,9 +346,10 @@ export function projectedWorkspaceMetadataCommands(
   }
   function removeRepository(
     request: WorkspaceRepositoryRemoveRequest,
+    assertCanRemove?: () => void,
   ): Promise<WorkspaceRepositoryRemoveOutcome> {
     const run = (): Promise<WorkspaceRepositoryRemoveOutcome> =>
-      removeWorkspaceRepository(request);
+      removeWorkspaceRepository(request, assertCanRemove);
     const params = workspaceRepositoryRemoveParams(request);
     if (request.idempotencyKey !== undefined || !params.success) return run();
     const projection: WorkspaceMetadataProjection<WorkspaceRepositoryRemoveOutcome> =
@@ -482,15 +368,11 @@ export function projectedWorkspaceMetadataCommands(
   return {
     async saveMetadata(request) {
       const patch = wirePatch(request.patch);
-      // A start page the wire cannot express is refused before any send,
-      // untyped as the in-process command refused it (CAN-3798).
       if (patch === undefined)
         throw new WorkspaceMetadataRefusedError(
           'invalid-patch',
           'Invalid start page',
         );
-      // A longer name is refused before any send, a Cowork row's too
-      // (CAN-9912 C1); chat-project:update keeps Cowork names unbounded.
       if (
         typeof patch.name === 'string' &&
         patch.name.length > CORE_WORKSPACE_NAME_MAX_LENGTH
@@ -499,8 +381,6 @@ export function projectedWorkspaceMetadataCommands(
           'invalid-patch',
           `Project names can be at most ${CORE_WORKSPACE_NAME_MAX_LENGTH} characters.`,
         );
-      // A patch with no field changes nothing, as the in-process command
-      // answered it: nothing is sent.
       if (Object.keys(patch).length === 0) return;
       await strictSave(
         [
@@ -517,8 +397,6 @@ export function projectedWorkspaceMetadataCommands(
             routeCaller,
           ),
       );
-      // The daemon has no desktop telemetry, so main records a committed
-      // rename or recolor; a projects save's view edits never did.
       if (
         request.source !== 'projects_save' &&
         (request.patch.name !== undefined || request.patch.color !== undefined)
@@ -530,14 +408,11 @@ export function projectedWorkspaceMetadataCommands(
         });
     },
     admitCoworkPresentation(request) {
-      // No name bound here: a Cowork project keeps any name its settings
-      // save always stored; the daemon bounds a code project's.
       let send: () => Promise<unknown>;
       try {
         send = admitWorkspaceUpdate(
           {
             workspaceId: request.workspaceId,
-            // The daemon refuses a code project, as the Cowork writer did.
             requireKind: 'cowork',
             patch: wirePatch(request.patch) ?? {},
           },
@@ -569,7 +444,6 @@ export function projectedWorkspaceMetadataCommands(
       );
     },
     async saveWorkspaceOrder(workspaceOrder) {
-      // An empty order names no slot to fill: nothing to save.
       if (workspaceOrder.length === 0) return;
       await strictSave([{ kind: 'index' }], () =>
         routeWorkspaceReorder(
@@ -638,7 +512,6 @@ export function projectedWorkspaceMetadataCommands(
             ),
         );
       } catch (error) {
-        // As the in-process command does whether or not it saved.
         notifyWorkspaceMemoryBindingChanged(request.workspaceId);
         throw error;
       }
@@ -667,7 +540,6 @@ export function projectedWorkspaceMetadataCommands(
           ),
       );
     },
-    addRepository,
     async saveRepositoryAdd({ organizationSynced, ...request }) {
       const change = { ...request, organizationSynced };
       return withWorkspaceRepositoryChange(change, routeCaller, async () => {
@@ -687,15 +559,18 @@ export function projectedWorkspaceMetadataCommands(
         };
       });
     },
-    removeRepository,
-    async saveRepositoryRemoval({ organizationSynced, ...request }) {
+    async saveRepositoryRemoval({
+      organizationSynced,
+      assertCanRemove,
+      ...request
+    }) {
       const change = { ...request, organizationSynced };
       return withWorkspaceRepositoryChange(change, routeCaller, async () => {
         const routed = await routedSave(
           [{ kind: 'manifest', workspaceId: request.workspaceId }],
           () => routeWorkspaceRepositoryRemove(change, routeCaller),
         );
-        if (!routed) await removeRepository(request);
+        if (!routed) await removeRepository(request, assertCanRemove);
       });
     },
   };

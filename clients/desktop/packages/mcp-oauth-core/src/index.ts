@@ -3,19 +3,12 @@ import { isIpLiteral, isNonPublicIpAddress } from './network-address';
 
 const GOOGLE_AUTHORIZATION_ORIGIN = 'https://accounts.google.com';
 
-// Pure policy lifted from the desktop OAuth client; desktop migration follows W2.
 const TRUSTED_DELEGATED_OAUTH_ENDPOINT_TUPLES = [
   {
     resourceOrigin: 'https://calendarmcp.googleapis.com',
     authorizationOrigin: 'https://accounts.google.com',
     tokenOrigin: 'https://oauth2.googleapis.com',
   },
-  // First-party stateless Google Calendar MCP endpoint (ECW-8473). It declares
-  // Google as its authorization server, so the same accounts.google.com →
-  // oauth2.googleapis.com delegation applies. The endpoint forwards the
-  // caller's token to Google and stores nothing; token custody stays on the
-  // user's machine. Entries are per-origin on purpose — adding a host here is
-  // an explicit statement that Canopy trusts it with Google-minted tokens.
   {
     resourceOrigin: 'https://code.unstoppabledomains.com',
     authorizationOrigin: 'https://accounts.google.com',
@@ -33,19 +26,12 @@ const TRUSTED_DELEGATED_OAUTH_ENDPOINT_TUPLES = [
   },
 ] as const;
 
-/**
- * Hosted identity providers a site may run its token endpoint on while its
- * authorization endpoint stays on the site itself (Harvey on Auth0, Descript
- * and Ketryx on Stytch). Matched by hostname suffix, and trusted only for a
- * resource on the authorization endpoint's site.
- */
 const TRUSTED_TOKEN_IDENTITY_PROVIDER_SUFFIXES = [
   'auth0.com',
   'okta.com',
   'stytch.com',
 ] as const;
 
-/** Sites one owner splits sign-in across, as (authorization, token) sites. */
 const TRUSTED_OAUTH_SITE_PAIRS = [
   { authorizationSite: 'dropbox.com', tokenSite: 'dropboxapi.com' },
   { authorizationSite: 'fathom.video', tokenSite: 'fathom.ai' },
@@ -80,15 +66,11 @@ export interface AuthorizationServerMetadata {
   tokenEndpoint: string;
   registrationEndpoint?: string;
   scopesSupported: string[];
-  /** `token_endpoint_auth_methods_supported`, when the server lists it. */
   tokenEndpointAuthMethodsSupported?: string[];
-  /** `client_id_metadata_document_supported`. */
   clientIdMetadataDocumentSupported: boolean;
-  /** `code_challenge_methods_supported`, when the server lists it. */
   codeChallengeMethodsSupported?: string[];
 }
 
-/** How a client authenticates at the token endpoint (RFC 7591 §2). */
 export type TokenEndpointAuthMethod =
   | 'none'
   | 'client_secret_basic'
@@ -109,13 +91,6 @@ type TokenEndpointAuthMetadata = Pick<
   'tokenEndpointAuthMethodsSupported'
 >;
 
-/**
- * The method a client uses at this server's token endpoint, or null when the
- * server takes none this client can use. A server that omits the list takes
- * `client_secret_basic` (RFC 8414 §2). A client with a secret prefers Basic,
- * which RFC 6749 §2.3.1 recommends over the form body; one without a secret
- * can only be a public client.
- */
 export function selectTokenEndpointAuthMethod(
   metadata: TokenEndpointAuthMetadata,
   hasClientSecret: boolean,
@@ -130,10 +105,6 @@ export function selectTokenEndpointAuthMethod(
   return supported.includes('none') ? 'none' : null;
 }
 
-/**
- * Whether an OAuth app for this server needs a client secret: the server takes
- * no public clients, but does take one of the secret methods.
- */
 export function oauthClientSecretRequired(
   metadata: TokenEndpointAuthMetadata,
 ): boolean {
@@ -143,11 +114,6 @@ export function oauthClientSecretRequired(
   );
 }
 
-/**
- * The method a dynamically registered client uses: the one its registration
- * response named, else the server's choice for a client with (or without) the
- * secret it was issued.
- */
 export function registeredTokenEndpointAuthMethod(
   client: ClientRegistration,
   metadata: TokenEndpointAuthMetadata,
@@ -164,11 +130,6 @@ function formUrlEncode(value: string): string {
   return new URLSearchParams({ value }).toString().slice('value='.length);
 }
 
-/**
- * The body fields and headers that authenticate a token request's client. A
- * Basic header carries the form-urlencoded ID and secret (RFC 6749 §2.3.1);
- * no method ever puts a secret anywhere else.
- */
 export function tokenEndpointClientAuthentication(client: {
   clientId: string;
   clientSecret?: string;
@@ -254,11 +215,6 @@ export function parseDiscoveredPublicHttpsUrl(
   return parsed;
 }
 
-/**
- * The origin of an MCP server URL on this machine (`localhost`, `127.0.0.1`
- * or `[::1]`), or undefined. A desktop passes it to the discovery parsers so a
- * local server can name its own authorization server.
- */
 export function loopbackOriginOf(url: string): string | undefined {
   if (!URL.canParse(url)) return undefined;
   const parsed = new URL(url);
@@ -269,11 +225,6 @@ export function loopbackOriginOf(url: string): string | undefined {
     : undefined;
 }
 
-/**
- * A discovered OAuth URL: public HTTPS, or any URL on `loopbackOrigin`. Only
- * the desktop passes that origin, and only for a local MCP server the person
- * entered, so the hosted web never fetches a loopback address.
- */
 export function parseDiscoveredOAuthUrl(
   value: string,
   label: string,
@@ -316,9 +267,6 @@ export function isSameRegistrableDomain(left: string, right: string): boolean {
 }
 
 function registrableDomain(hostname: string): string | null {
-  // Security-sensitive OAuth origin check: callers pass hostnames parsed by
-  // URL, and allowPrivateDomains must stay true so shared-hosting PSL entries
-  // such as herokuapp.com do not collapse into one trusted parent domain.
   return getDomain(hostname.toLowerCase(), {
     allowPrivateDomains: true,
     extractHostname: false,
@@ -349,12 +297,6 @@ function isTrustedOAuthSitePair(
   );
 }
 
-/**
- * One site may split its authorization and token endpoints across hosts
- * (`auth.example.com` and `api.example.com`). The pair stays on one
- * registrable domain, which the PSL-aware check keeps from spanning tenants of
- * a shared host such as herokuapp.com.
- */
 function isSameSiteOAuthEndpointPair(
   authorizationEndpoint: URL,
   tokenEndpoint: URL,
@@ -368,11 +310,6 @@ function isSameSiteOAuthEndpointPair(
   );
 }
 
-/**
- * A pair across sites that some resource may use: a documented site pair, or
- * a token endpoint on a trusted identity provider.
- * {@link isTrustedOAuthEndpointPairForResource} decides which resources.
- */
 function isCrossSiteOAuthEndpointPair(
   authorizationEndpoint: URL,
   tokenEndpoint: URL,
@@ -400,14 +337,6 @@ export function isTrustedOAuthEndpointPair(
   );
 }
 
-/**
- * The endpoint pair a requesting resource may use: one origin or one site as
- * for any resource, while delegation across registrable domains stays limited
- * to the resources its tuple names. A documented site pair serves resources
- * on either of its sites. A token endpoint on an identity provider serves
- * resources on the authorization endpoint's site, so the consent screen is
- * always the resource owner's own.
- */
 export function isTrustedOAuthEndpointPairForResource(
   resource: URL,
   authorizationEndpoint: URL,
@@ -575,12 +504,6 @@ export function buildAuthorizationServerMetadataUrls(
   ];
 }
 
-/**
- * Whether two issuer identifiers name the same public HTTPS authorization
- * server: equal once parsed as URLs (so `https://a.example` and
- * `https://a.example/` agree), with no query or fragment. The broker matches
- * discovered metadata, and the issuer it was discovered for, this way.
- */
 export function isSameOAuthIssuer(
   left: string,
   right: string,
@@ -626,10 +549,6 @@ export function parseAuthorizationServerMetadata(
   let authorizationEndpointUrl: URL;
   let tokenEndpointUrl: URL;
   try {
-    // RFC 8414 metadata may delegate endpoints to a different origin. Trust
-    // the HTTPS metadata document rather than requiring its endpoint URLs to
-    // reuse the metadata host, while retaining public-network and endpoint
-    // origin binding checks.
     authorizationEndpointUrl = parseDiscoveredOAuthUrl(
       authorizationEndpoint,
       'OAuth authorization endpoint',
@@ -643,11 +562,6 @@ export function parseAuthorizationServerMetadata(
   } catch {
     return null;
   }
-  // RFC 8414 permits endpoint delegation, but sending the authorization code
-  // and PKCE verifier to an arbitrary site would cross the consent screen's
-  // trust boundary. Pairs on one registrable domain stay with one owner;
-  // delegation beyond it stays in main-process-owned policy instead of
-  // trusting forgeable definition metadata such as `curated`.
   if (!isTrustedOAuthEndpointPair(authorizationEndpointUrl, tokenEndpointUrl)) {
     return null;
   }
@@ -659,9 +573,6 @@ export function parseAuthorizationServerMetadata(
         registrationEndpoint,
         'OAuth registration endpoint',
       );
-      // Registration only mints a client, so a host on the issuer's or the
-      // authorization endpoint's site (`api.vercel.com` for `vercel.com`)
-      // is enough.
       if (
         isSameRegistrableDomain(registrationEndpointUrl.hostname, issuerHost) ||
         isSameRegistrableDomain(
@@ -671,14 +582,10 @@ export function parseAuthorizationServerMetadata(
       ) {
         validatedRegistrationEndpoint = registrationEndpointUrl.toString();
       }
-    } catch {
-      // Dynamic registration is optional; ignore an unsafe endpoint while
-      // preserving otherwise usable authorization-server metadata.
-    }
+    } catch {}
   }
 
   return {
-    // Preserve the advertised issuer spelling for exact RFC 9207 response binding.
     issuer,
     authorizationResponseIssParameterSupported:
       payload.authorization_response_iss_parameter_supported === true,
@@ -707,12 +614,6 @@ export function parseAuthorizationServerMetadata(
   };
 }
 
-/**
- * Whether the server takes PKCE with S256, which every sign-in here sends.
- * The MCP authorization spec has clients verify this from metadata and refuse
- * to proceed when `code_challenge_methods_supported` is absent, since PKCE
- * support cannot be discovered any other way.
- */
 export function supportsPkceS256(
   metadata: Pick<AuthorizationServerMetadata, 'codeChallengeMethodsSupported'>,
 ): boolean {
@@ -736,32 +637,9 @@ export type OAuthErrorCode =
   | 'unauthorized_client'
   | 'unsupported_redirect'
   | 'registration_unavailable'
-  /**
-   * The registration endpoint refused by policy: it takes only clients its
-   * operator approved (an allowlist, trusted partners, a host policy, a
-   * disabled endpoint or a client quota), whatever this client sends.
-   */
   | 'registration_refused'
   | 'invalid_metadata';
 
-/**
- * Which approval a `registration_refused` endpoint wants, read from the same
- * status, `error` and description that made it a refusal:
- *
- * - `partner_only`: only pre-registered clients or trusted partners, or a
- *   redirect allowlist (`registration_not_supported`). It refuses this
- *   callback; a desktop's loopback registration can still pass (Dropbox).
- * - `initial_access_token`: a 401, or a 400 or 403 asking for an initial
- *   access token or authorization (`insufficient_scope`, `invalid_token`).
- * - `disabled`: registration is turned off.
- * - `vendor_not_approved`: only approved vendors, clients or apps, or an
- *   unapproved software statement (ZoomInfo).
- * - `rate_limited`: a client quota ("Too many clients").
- * - `policy`: any other refusal, such as a host policy (Okta "Trusted Hosts").
- *
- * Only `partner_only` is about where the client signs in from; every other
- * reason refuses a registration that sends no credential, from anywhere.
- */
 export type RegistrationRefusalReason =
   | 'partner_only'
   | 'initial_access_token'
@@ -770,7 +648,6 @@ export type RegistrationRefusalReason =
   | 'rate_limited'
   | 'policy';
 
-/** The step of a sign-in an upstream request belongs to. */
 export type OAuthStage =
   | 'protected_resource_metadata'
   | 'authorization_server_metadata'
@@ -778,40 +655,20 @@ export type OAuthStage =
   | 'registration'
   | 'token';
 
-/** Why an upstream request gave nothing usable. */
 export type OAuthAttemptOutcome =
-  /** 404 or 405: nothing is published here. */
   | 'not_found'
-  /** Any other 4xx but 429. */
   | 'rejected'
-  /** A network error, timeout, 429 or 5xx: the only outcome worth a retry. */
   | 'unavailable'
-  /** The URL, or a redirect it answered with, is not a public HTTPS URL. */
   | 'unsafe_url'
-  /** A response that is not usable OAuth data. */
   | 'unusable';
 
-/**
- * One upstream request that gave nothing usable, for diagnostics. It never
- * carries a query, credential, token or code: a URL built from the MCP
- * server's address shows only a redacted path shape, a provider's URL shows
- * only its origin, and `error` is a known OAuth code or `other`. A provider's
- * free-text description is never kept: it can echo an email, tenant or token.
- */
 export interface OAuthAttempt {
   readonly stage: OAuthStage;
-  /**
-   * The origin, or for a URL built from the MCP server's address its redacted
-   * path shape (see {@link resourceDiagnosticUrl}); never a query.
-   */
   readonly url: string;
   readonly outcome: OAuthAttemptOutcome;
   readonly status?: number;
-  /** The provider's OAuth `error` code when it is a known one, else `other`. */
   readonly error?: string;
-  /** Our own reason a response was unusable. */
   readonly reason?: string;
-  /** Closed class of a request that threw before any response. */
   readonly cause?: OAuthNetworkCause;
 }
 
@@ -842,10 +699,6 @@ function networkCauseOfCode(code: unknown): OAuthNetworkCause | undefined {
   return undefined;
 }
 
-/**
- * Classifies a thrown fetch by its error codes along the `cause` chain (and
- * an AggregateError's first error); a message is never read or kept.
- */
 function oauthNetworkCause(error: unknown): OAuthNetworkCause {
   let current: unknown = error;
   for (let depth = 0; depth < 5; depth++) {
@@ -869,11 +722,9 @@ export type OAuthAttemptObserver = (attempt: OAuthAttempt) => void;
 
 export class OAuthError extends Error {
   readonly requiresReauthorization: boolean;
-  /** Set only on `registration_refused`: which approval the endpoint wants. */
   readonly refusalReason?: RegistrationRefusalReason;
   constructor(
     readonly code: OAuthErrorCode,
-    /** The request that failed, when one did; safe to log. */
     readonly attempt?: OAuthAttempt,
     refusalReason?: RegistrationRefusalReason,
   ) {
@@ -888,11 +739,6 @@ export class OAuthError extends Error {
   }
 }
 
-/**
- * A URL as diagnostics may show it: the origin only. An authorization
- * server's paths can carry a tenant or account id, so the endpoint kind is
- * the attempt's `stage`, not its path.
- */
 export function diagnosticUrl(value: string | URL): string {
   try {
     return new URL(value).origin;
@@ -901,12 +747,6 @@ export function diagnosticUrl(value: string | URL): string {
   }
 }
 
-/**
- * The only path segments a diagnostic may show for a URL built from the MCP
- * URL: well-known discovery names and MCP's own transport words (`/mcp`,
- * `/sse`, `/api/v1/mcp`, `/messages`). Any other word may be a per-user key,
- * however ordinary it looks, so it shows as `*`.
- */
 const LOGGABLE_PATH_SEGMENTS = new Set([
   '.well-known',
   'oauth-protected-resource',
@@ -921,15 +761,8 @@ const LOGGABLE_PATH_SEGMENTS = new Set([
   'messages',
 ]);
 
-/** An API version segment (`v1`, `v20`). */
 const VERSION_PATH_SEGMENT = /^v\d{1,3}$/;
 
-/**
- * A URL built from the MCP server's own address, as diagnostics may show it.
- * Hosted MCP servers may put a per-user secret in the path
- * (`/api/mcp/s/<key>/mcp`), so every segment outside a fixed allowlist of
- * discovery and transport words or a version shows as `*`. Never the query.
- */
 export function resourceDiagnosticUrl(value: string | URL): string {
   try {
     const url = new URL(value);
@@ -949,10 +782,6 @@ export function resourceDiagnosticUrl(value: string | URL): string {
   }
 }
 
-/**
- * The diagnostic URL for a stage: protected-resource metadata and initialize
- * URLs come from the user's MCP URL, so only their redacted shape is shown.
- */
 function stageDiagnosticUrl(stage: OAuthStage, value: string | URL): string {
   return stage === 'protected_resource_metadata' || stage === 'initialize'
     ? resourceDiagnosticUrl(value)
@@ -965,12 +794,6 @@ export function oauthStatusOutcome(status: number): OAuthAttemptOutcome {
   return 'rejected';
 }
 
-/**
- * OAuth `error` codes a log may name (RFC 6749 §4.1.2.1 and §5.2, RFC 6750
- * §3.1, RFC 7591 §3.2.2, RFC 8707 §2, RFC 9449 §12.2). A provider can put
- * anything in `error`, including a code or token it echoes back, so every
- * other value is logged as `other`.
- */
 const LOGGABLE_OAUTH_ERROR_CODES = new Set([
   'invalid_request',
   'invalid_client',
@@ -999,14 +822,8 @@ function diagnosticErrorCode(value: unknown): string | undefined {
   return LOGGABLE_OAUTH_ERROR_CODES.has(value) ? value : 'other';
 }
 
-/** How many bytes of an error response are read; a longer one is ignored. */
 const MAX_ERROR_BODY_BYTES = 16 * 1024;
 
-/**
- * A non-success response's JSON body, or null when it is unreadable, not
- * JSON, or longer than {@link MAX_ERROR_BODY_BYTES}: only its short `error`
- * fields are ever used, so a larger body is never read or parsed.
- */
 async function readErrorPayload(response: Response): Promise<unknown> {
   const reader = response.body?.getReader();
   if (!reader) return null;
@@ -1052,30 +869,16 @@ const REDIRECT_URI_MENTION = /redirect[\s_-]*ur[il]/i;
 const CLIENT_AUTHENTICATION_MENTION =
   /token[\s_-]*endpoint[\s_-]*auth|auth(?:entication)?[\s_-]*method/i;
 
-/**
- * Registration `error` codes that refuse this client by policy: dynamic
- * registration is off, or only approved software may register.
- */
 const REGISTRATION_REFUSAL_ERRORS = new Set([
   'registration_not_supported',
   'unapproved_software_statement',
   'access_denied',
 ]);
 
-/**
- * Words a registration refusal uses when the endpoint takes only approved
- * clients, whatever this one sends: "registration is not supported", "Only
- * pre-registered MCP trusted partners", "not found in approved vendors",
- * "Policy 'Trusted Hosts' rejected", "registration is currently disabled",
- * "Too many clients". A bare "not allowed" is not enough: "Confidential
- * clients are not allowed" refuses one kind of client another method fixes.
- */
 const REGISTRATION_REFUSAL_MENTION =
   /registration (?:is )?(?:currently )?(?:not (?:allowed|permitted|supported|enabled)|disabled)|pre-?registered|trusted partners?|approved (?:vendors?|clients?|apps?|applications?)|trusted hosts?|too many clients/i;
 
-/** Words a partner-only refusal uses: only pre-registered clients pass. */
 const PARTNER_ONLY_MENTION = /pre-?registered|trusted partners?/i;
-/** A redirect allowlist: some callbacks register, this one does not. */
 const REDIRECT_ALLOWLIST_MENTION =
   /(?:allow|white)[\s_-]*list|allowed[\s_-]*redirect/i;
 const DISABLED_MENTION =
@@ -1091,13 +894,6 @@ const INITIAL_ACCESS_TOKEN_ERRORS = new Set([
   'invalid_token',
 ]);
 
-/**
- * Which approval a refused registration wants (see
- * {@link RegistrationRefusalReason}). The description's own words come first,
- * so a host policy answered as `insufficient_scope` (Okta) stays a policy and a
- * partner-only refusal names partners however it is coded. A refusal with no
- * telling words is `policy`, which no desktop sign-in is promised for.
- */
 function registrationRefusalReason(
   status: number,
   error: unknown,
@@ -1124,11 +920,6 @@ function registrationRefusalReason(
   return 'policy';
 }
 
-/**
- * Whether a registration error refuses our callback. `invalid_client_metadata`
- * covers every client field, so its description must be about the redirect
- * URI and not about how the client authenticates.
- */
 function isRedirectRejection(error: unknown, description: unknown): boolean {
   if (error === 'invalid_redirect_uri') return true;
   return (
@@ -1139,13 +930,6 @@ function isRedirectRejection(error: unknown, description: unknown): boolean {
   );
 }
 
-/**
- * Whether a registration error refuses this client by policy rather than for
- * something it sent. Checked after the redirect URI and client authentication
- * classifications, so an error about either keeps its own meaning: a 401 or
- * 403, a refusal code, or a description in {@link REGISTRATION_REFUSAL_MENTION}
- * that names neither.
- */
 function isRegistrationRefusal(
   status: number,
   error: unknown,
@@ -1161,11 +945,6 @@ function isRegistrationRefusal(
   );
 }
 
-/**
- * A registration error's prose: the OAuth `error_description`, else the
- * `message` some frameworks answer with instead (`{"statusCode":400,
- * "error":"Bad Request","message":"..."}`).
- */
 function registrationErrorText(payload: unknown): string | undefined {
   if (!isRecord(payload)) return undefined;
   if (typeof payload.error_description === 'string')
@@ -1230,16 +1009,9 @@ async function requestJson(
     status: response.status,
     ...(errorCode ? { error: errorCode } : {}),
   };
-  // A 429 is a rate limit whatever its body says, so it stays transient.
   const refused =
     response.status >= 400 && response.status < 500 && response.status !== 429;
   if (refused && stage === 'registration') {
-    // Registration classifies its own refusals: a token-grant error code
-    // means nothing here. A refused callback comes first, then
-    // `invalid_client`, which stays itself so the caller can retry once, then
-    // a refused client authentication method, which another method may fix.
-    // A policy refusal (approved clients only) is `registration_refused`;
-    // any other (other metadata wanted) is `registration_unavailable`.
     const text = typeof description === 'string' ? description : undefined;
     if (isRedirectRejection(error, text))
       throw failure('unsupported_redirect', attempt);
@@ -1264,13 +1036,6 @@ async function requestJson(
   throw failure('transient', attempt);
 }
 
-/**
- * One deadline and one request count shared by every request a sign-in sends,
- * however many fallbacks discovery walks, so a slow or redirecting host cannot
- * hold a start open for the sum of each request's own timeout. A request past
- * either limit fails like a network error; one in flight at the deadline is
- * aborted. Each request keeps its own timeout too. Call `dispose` when done.
- */
 export function createOAuthRequestBudget(
   fetch: OAuthFetch,
   limits: { readonly timeoutMs: number; readonly maxRequests: number },
@@ -1299,7 +1064,6 @@ export function createOAuthRequestBudget(
 const METADATA_REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
 const MAX_METADATA_REDIRECTS = 5;
 
-/** A redirect's `Location` against the URL that answered it, if valid. */
 export function resolveLocation(location: string, base: URL): URL | null {
   try {
     return new URL(location, base);
@@ -1308,11 +1072,6 @@ export function resolveLocation(location: string, base: URL): URL | null {
   }
 }
 
-/**
- * One metadata document, or null when this URL gives none. Every failure,
- * including an unsafe redirect, only moves discovery on to its next
- * candidate; the observer hears why.
- */
 async function metadataJson(
   fetch: OAuthFetch,
   candidate: URL,
@@ -1335,7 +1094,6 @@ async function metadataJson(
     return null;
   };
   let url = candidate;
-  // Metadata may redirect, but every hop must be validated by the host's fetch.
   for (let redirects = 0; ; redirects++) {
     try {
       parseDiscoveredPublicHttpsUrl(url.toString(), 'OAuth metadata');
@@ -1370,10 +1128,6 @@ async function metadataJson(
   }
 }
 
-/**
- * The `resource_metadata` parameter of a `WWW-Authenticate` challenge (RFC
- * 9728 §5.1), whether quoted or, as some servers send it, a bare token.
- */
 export function parseResourceMetadataChallenge(
   header: string | null | undefined,
 ): string | undefined {
@@ -1385,12 +1139,6 @@ export function parseResourceMetadataChallenge(
   return match[1] === undefined ? match[2] : match[1].replace(/\\(.)/g, '$1');
 }
 
-/**
- * The metadata URL a challenge names, when it is on the MCP server's site. A
- * server may publish it on a sibling host (`app.example.com` for
- * `api.example.com`); the resource it describes must still be the MCP
- * server's own origin (see {@link normalizeResourceIdentifier}).
- */
 function challengeMetadataUrl(value: string, mcpUrl: URL): URL | null {
   try {
     const url = parseDiscoveredPublicHttpsUrl(value, 'Resource metadata');
@@ -1404,7 +1152,6 @@ export async function discoverProtectedResourceMetadata(
   mcpUrl: string,
   fetch: OAuthFetch,
   options: {
-    /** The URL a 401 challenge named; replaces the well-known candidates. */
     resourceMetadataUrl?: string;
     observe?: OAuthAttemptObserver;
   } = {},
@@ -1448,12 +1195,6 @@ export async function discoverProtectedResourceMetadata(
   return null;
 }
 
-/**
- * Servers on the 2025-03-26 MCP authorization spec publish no protected
- * resource metadata: the authorization server is the MCP server's own origin.
- * Answers what such a server would have published, once the origin serves
- * valid authorization-server metadata.
- */
 export async function discoverOriginAuthorizationServer(
   mcpUrl: string,
   fetch: OAuthFetch,
@@ -1476,12 +1217,6 @@ export async function discoverOriginAuthorizationServer(
     : null;
 }
 
-/**
- * Servers publish the resource identifier as the exact MCP URL, as its origin,
- * or not at all. A missing identifier binds to the canonical MCP URL, a
- * same-origin identifier is accepted as published, and anything else stays
- * bound to the canonical URL so the parser rejects it.
- */
 export function normalizeResourceIdentifier(
   payload: Record<string, unknown>,
   mcpUrl: string,
@@ -1504,11 +1239,6 @@ export function normalizeResourceIdentifier(
   };
 }
 
-/**
- * Tries every RFC 8414 and OpenID discovery URL for the issuer (Cognito
- * refuses the first two with 400 and serves the third). Null when none is
- * usable; `transient` only when none could be reached at all.
- */
 export async function discoverAuthorizationServerMetadata(
   issuer: string,
   fetch: OAuthFetch,
@@ -1543,13 +1273,6 @@ export async function discoverAuthorizationServerMetadata(
   return null;
 }
 
-/**
- * The methods to register a client with, most preferred first. A public
- * client needs no stored secret, so `none` wins when offered. A server that
- * omits the list takes `client_secret_basic` (RFC 8414 §2), though some of
- * those take public clients too. Empty when no method a client here can use
- * is offered.
- */
 export function registrationTokenEndpointAuthMethods(
   metadata: TokenEndpointAuthMetadata,
 ): TokenEndpointAuthMethod[] {
@@ -1565,7 +1288,6 @@ export interface ClientRegistration {
   clientId: string;
   clientSecret?: string;
   clientSecretExpiresAt?: Date;
-  /** The method a registration response named, when it named one. */
   tokenEndpointAuthMethod?: TokenEndpointAuthMethod;
 }
 export async function registerDynamicClient(input: {
@@ -1573,7 +1295,6 @@ export async function registerDynamicClient(input: {
   redirectUri: string;
   clientName: string;
   fetch: OAuthFetch;
-  /** The method to ask for; `none` registers a public client. */
   tokenEndpointAuthMethod?: TokenEndpointAuthMethod;
 }): Promise<ClientRegistration> {
   const payload = await requestJson(
@@ -1606,8 +1327,6 @@ export async function registerDynamicClient(input: {
   if (!clientId) throw unusable('invalid_metadata', 'missing_client_id');
   const clientSecret = readString(payload, 'client_secret');
   const method = readString(payload, 'token_endpoint_auth_method');
-  // A client that must sign its token requests (`private_key_jwt`) or use
-  // mutual TLS is one no client here can be.
   if (method !== undefined && !isTokenEndpointAuthMethod(method))
     throw unusable(
       'registration_unavailable',
@@ -1615,10 +1334,6 @@ export async function registerDynamicClient(input: {
     );
   if (method !== undefined && method !== 'none' && !clientSecret)
     throw unusable('invalid_metadata', 'missing_client_secret');
-  // A response that names no method registered the one asked for (RFC 7591
-  // §3.2.1 returns registered values; we keep what we requested). A secret
-  // method still needs the secret: without one the server gave no client of
-  // that kind, so the caller moves on to its next method.
   const requested = input.tokenEndpointAuthMethod ?? 'none';
   const registeredMethod =
     method ?? (requested === 'none' ? undefined : requested);
@@ -1649,12 +1364,6 @@ export async function registerDynamicClient(input: {
   };
 }
 
-/**
- * A client's registration published as JSON at the HTTPS URL that is its
- * client ID (draft-ietf-oauth-client-id-metadata-document). A server that
- * takes such clients fetches it on the authorization request and allows only
- * the redirect URIs it lists. It never carries a secret.
- */
 export interface ClientIdMetadataDocument {
   client_id: string;
   client_name: string;
@@ -1682,12 +1391,6 @@ export function buildClientIdMetadataDocument(input: {
   };
 }
 
-/**
- * Whether a URL can be a client ID naming its own metadata document: a
- * public HTTPS URL with a path, written in canonical form, without
- * credentials, query, fragment or dot segments. Servers compare client IDs as
- * plain strings, so the URL must be exactly the one the document names.
- */
 export function isClientIdMetadataDocumentUrl(value: string): boolean {
   let url: URL;
   try {
@@ -1703,20 +1406,6 @@ export function isClientIdMetadataDocumentUrl(value: string): boolean {
   );
 }
 
-/**
- * Whether to sign in to this server with a Client ID Metadata Document rather
- * than register a client: the MCP authorization spec prefers it to dynamic
- * registration wherever the server advertises it. The client is public, so a
- * server that lists its token endpoint methods must list `none`.
- *
- * Every such server sees the same client ID and callback, so nothing in the
- * redirect itself says which server answered: a malicious server could relay
- * the authorization request to an honest one and receive its code at its own
- * token endpoint (a mix-up, RFC 9700 §4.4). Only the server's RFC 9207 `iss`
- * tells them apart, so a server must advertise
- * `authorization_response_iss_parameter_supported`, and its response's `iss`
- * must equal its issuer before the code is sent anywhere.
- */
 export function supportsClientIdMetadataDocument(
   metadata: Pick<
     AuthorizationServerMetadata,
@@ -1732,12 +1421,6 @@ export function supportsClientIdMetadataDocument(
   );
 }
 
-/**
- * Google issues a refresh token only when `access_type=offline` is sent with a
- * fresh consent; re-authorizing an already-consented client otherwise returns
- * an access token alone. Scoped to Google's exact authorization origin so no
- * other provider's request changes.
- */
 export function providerAuthorizationParameters(
   authorizationEndpoint: URL,
 ): Record<string, string> {
@@ -1756,13 +1439,6 @@ export async function buildAuthorizationUrl(input: {
   state: string;
   codeVerifier: string;
   scopes?: string[];
-  /**
-   * Ask the provider to let the person choose which account signs in
-   * (`prompt=select_account`), for another account of a connector they
-   * already hold (CAN-6226). Plain OAuth servers ignore the value; an OpenID
-   * Connect server that answers the request with an error instead is asked
-   * again without it (`withoutAccountChooser`, CAN-7198).
-   */
   selectAccount?: boolean;
 }): Promise<string> {
   const url = parseDiscoveredPublicHttpsUrl(
@@ -1791,12 +1467,6 @@ export async function buildAuthorizationUrl(input: {
   return url.toString();
 }
 
-/**
- * The same authorization request without `prompt=select_account`, under a
- * new `state`, or null when the request never asked for the account chooser
- * (CAN-7198). Every other parameter, including another prompt value such as
- * Google's `consent`, is kept, so only the chooser is dropped.
- */
 export function withoutAccountChooser(
   authorizationUrl: string,
   state: string,

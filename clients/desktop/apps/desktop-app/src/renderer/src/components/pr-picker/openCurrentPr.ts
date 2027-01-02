@@ -26,7 +26,6 @@ function collectWorktreePrOptions(
   }
   const options: PrPickerOption[] = [];
   for (const repo of status.repos) {
-    // A pull request without a link has nothing to open (CAN-7778).
     if (!repo.status || repo.status.prUrl === '') {
       continue;
     }
@@ -46,9 +45,6 @@ function collectWorktreePrOptions(
 }
 
 export function openCurrentWorktreePr(): OpenCurrentPrResult {
-  // The task shown, on this computer or another (CAN-7778): only its pull
-  // request status is read, and a paired task's links were validated when
-  // they arrived, so no id reaches this computer's handlers.
   const selection = activeChatSelection(useChatStore.getState());
   if (!selection || isCoworkChatTarget(selection.projectId)) {
     return { kind: 'no-worktree' };
@@ -74,11 +70,6 @@ export function openCurrentWorktreePr(): OpenCurrentPrResult {
   return { kind: 'picker', options };
 }
 
-/**
- * Closes a picker of another computer's pull requests once its task isn't
- * the one shown: another task, or the paired view closing while this
- * window checks the account, which drops no store (CAN-9196).
- */
 function closeWhenTaskLeaves(projectId: string, worktreeId: string): void {
   const stop = (): void => {
     stopChat();

@@ -1,10 +1,3 @@
-/**
- * CAN-10162 R5: whether a failed run failed only because a Bot's mode kept
- * a step from running, read from the steps' structured `bot_mode_block`
- * (never from their text). A run with any other failure is a genuine error,
- * so it reads as none: its surfaces keep the error rendering. Pure, and safe
- * for every host's interface.
- */
 import {
   parseBotModeStepBlock,
   type BotModeStepBlock,
@@ -24,12 +17,6 @@ type BlockSource = Pick<ExecutionState, 'status' | 'error'> & {
   readonly job_groups?: Readonly<Record<string, { readonly error?: string }>>;
 };
 
-/**
- * The block of a run that failed only on one; else undefined. A job or
- * group that failed with no refused step behind it (a matrix that couldn't
- * expand, a read-only job's refused write) is a genuine error, so the whole
- * run is.
- */
 export function executionBotModeBlock(
   state: BlockSource,
 ): BotModeStepBlock | undefined {
@@ -42,7 +29,6 @@ export function executionBotModeBlock(
     for (const step of Object.values(job.steps)) {
       if (step.status !== 'failure') continue;
       const stepBlock = parseBotModeStepBlock(step.bot_mode_block);
-      // A step that failed on its own makes the whole run a genuine error.
       if (stepBlock === undefined) return undefined;
       block ??= stepBlock;
       jobBlocked = true;

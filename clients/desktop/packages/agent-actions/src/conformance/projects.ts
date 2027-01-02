@@ -12,38 +12,22 @@ import type { AgentActionToolResult } from '../tools/definition';
 import { at, check, checkEqual, checkSubset, stringAt } from './assert';
 import type { AgentConformanceTestApi } from './suite';
 
-/**
- * The world a pipeline's project writes run in. IDs are lowercase UUIDs, so
- * a host can seed them into stores that only take UUIDs.
- */
 export interface ProjectWriteConformanceWorld {
-  /** The run's owner; `projects.cowork` and `projects.code` have it. */
   readonly owner: AgentProjectOwner;
   readonly projects: {
     readonly cowork: string;
     readonly code: string;
-    /** Visible to the run's principal, but saved under another owner. */
     readonly otherOwner: string;
-    /** Not visible to the run's principal at all. */
     readonly missing: string;
   };
-  /**
-   * Tasks of the Cowork project; a task's root chat shares its ID. The
-   * promoted task's former root was closed, so a later chat became its root
-   * and the archived former root lists first.
-   */
   readonly tasks: {
     readonly live: string;
     readonly archived: string;
     readonly promoted: string;
   };
-  /** The promoted task's archived former root. */
   readonly promotedFormerRoot: string;
-  /** A chat of the live task that started the run, for agent-originated runs. */
   readonly originChat: string;
-  /** A chat of the live task whose turn is running, so a send queues. */
   readonly busyChat: string;
-  /** A task of the other owner's project. */
   readonly otherOwnerTask: string;
 }
 
@@ -69,63 +53,33 @@ export const PROJECT_WRITE_CONFORMANCE_WORLD: ProjectWriteConformanceWorld = {
   otherOwnerTask: '61c2b07e-8d9f-4e01-9c7d-8e9fa0b1c2d3',
 };
 
-/** The planned task IDs the suite pins, one per creation. */
 const PLANNED = [
   '72d3c18f-9ea0-4f12-8d8e-9fa0b1c2d3e4',
   '83e4d290-afb1-4023-9e9f-a0b1c2d3e4f5',
   '94f5e3a1-b0c2-4134-8fa0-b1c2d3e4f5a6',
 ] as const;
 
-/** One host step's call: its key and, for a task creation, its planned task. */
 export interface ProjectWriteConformanceStep {
   readonly idempotencyKey: string;
   readonly plannedTaskId?: string;
-  /** Overrides of the run's trusted caller, such as its origin agent. */
   readonly caller?: Partial<PipelineTrustedCaller>;
 }
 
 export interface ProjectWriteConformanceHost {
-  /**
-   * The project types this host serves to pipelines; the suite expects
-   * every other project action to answer `unsupported_action`.
-   */
   readonly supports: readonly ProjectAction['type'][];
-  /** Runs one host step's write, behind the host's durable receipts. */
   dispatch(
     action: ProjectAction | BotAction,
     step: ProjectWriteConformanceStep,
   ): Promise<AgentActionToolResult>;
-  /** Every chat that exists now, for checking a write's effects. */
   chats(): Promise<
     readonly { projectId: string; taskId: string; chatId: string }[]
   >;
-  /**
-   * Makes the next chat creation fail after the chat exists, as a
-   * provisioning failure after Core made its session does. Optional.
-   */
   failNextCreateAfterEffect?(): void;
-  /**
-   * Every message sent so far, with the sender the target chat shows for
-   * it (the shared `ChatAgentSentInfo` sender), for checking attribution.
-   */
   messages(): Promise<
     readonly { chatId: string; text: string; sender: unknown }[]
   >;
-  /**
-   * Whether the target's session can take a queued input into its running
-   * turn. A host that cannot answers `missing_capability` for a steer the run
-   * may make, and the input stays queued.
-   */
   readonly steersQueuedInput: boolean;
-  /**
-   * Makes the next accepted send fail as an unknown outcome after the
-   * target accepted it, as a lost response does. Optional.
-   */
   loseNextSendResponse?(): void;
-  /**
-   * Makes the target definitely refuse the next message, before accepting
-   * it. Optional.
-   */
   refuseNextSend?(): void;
 }
 
@@ -139,7 +93,6 @@ const CALLER: Omit<PipelineTrustedCaller, 'owner'> = {
   stepId: 'conformance-step',
 };
 
-/** The sender a run's message shows: its step, never its inputs. */
 const RUN_SENDER = {
   kind: 'pipeline',
   executionId: CALLER.executionId,
@@ -167,7 +120,6 @@ function checkCode(
   return json;
 }
 
-/** A project chat creation's receipt, as the suite compares it. */
 interface CreatedProjectChat {
   address: ProjectReceiptAddress;
   taskCreated: boolean;
@@ -204,12 +156,6 @@ function checkReceipt(
   };
 }
 
-/**
- * The explicit-target project writes a pipeline host step makes through a
- * host's project port, bound to a trusted pipeline caller: owner rules,
- * replay and key reuse under the step's key, the Cowork-only task creation
- * with its planned task ID, and refusals of what the host does not serve.
- */
 export function runProjectWriteConformance(
   t: AgentConformanceTestApi,
   makeHost: MakeProjectWriteConformanceHost,
@@ -504,8 +450,6 @@ export function runProjectWriteConformance(
           ...address,
           text: 'Next.',
         };
-        // A lost response leaves the step uncertain; its retry still learns
-        // that the input is queued, so the run can name it.
         if (host.loseNextSendResponse) {
           host.loseNextSendResponse();
           const lost = await host.dispatch(send, {
@@ -825,7 +769,6 @@ export function runProjectWriteConformance(
   });
 }
 
-/** A refusal after a write took effect, which the reference host records. */
 class RecordedRefusal extends Error {
   constructor(
     readonly code: string,
@@ -835,10 +778,6 @@ class RecordedRefusal extends Error {
   }
 }
 
-/**
- * The in-memory host the package runs the suite against: the shared rules
- * over plain chat and message lists, behind the in-memory receipts.
- */
 export function createReferenceProjectWriteHost(
   world: ProjectWriteConformanceWorld,
 ): ProjectWriteConformanceHost {
@@ -890,7 +829,6 @@ export function createReferenceProjectWriteHost(
   ];
   const messages: { chatId: string; text: string; sender: unknown }[] = [];
   let refuseSend = false;
-  /** Queued inputs by ID, with the run that queued each. */
   const queued = new Map<
     string,
     { executionId: string; address: ProjectReceiptAddress }
@@ -1054,12 +992,10 @@ export function createReferenceProjectWriteHost(
         input: send(created.address, action.initialMessage, step, caller),
       };
     } catch (error) {
-      // The chat exists: the refusal is the step's recorded answer.
       if (!(error instanceof AgentPortError)) throw error;
       throw new RecordedRefusal(error.code, error.message);
     }
   };
-  /** The step's response: its result, or a refusal recorded after an effect. */
   const respond = (
     action: ProjectAction | BotAction,
     step: ProjectWriteConformanceStep,
@@ -1133,7 +1069,6 @@ export function createReferenceProjectWriteHost(
   };
 }
 
-/** The trusted caller a host builds for a suite step. */
 export function projectWriteConformanceCaller(
   world: ProjectWriteConformanceWorld,
   step: ProjectWriteConformanceStep,

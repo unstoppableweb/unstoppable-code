@@ -11,23 +11,19 @@ import {
   CORE_APPROVAL_PENDING_MESSAGE_MAX,
   CoreApprovalRuleTargetSchema,
   type CoreApprovalPendingDecision,
+  type CoreApprovalPendingPresentation,
   type CoreApprovalPendingVerdict,
 } from '@canopy/protocol/canopy-core';
 import type { ApprovalPendingHost } from '../canopy-runtime/daemon-approval-pending-route';
 import { rendererContentsOf } from '../lib/renderer-surface';
 import { logMainProcessWarn } from '../lib/main-process-logging';
 import type { SendableBrowserWindow } from '../lib/window-send';
+import { pairedTaskOpen } from '../remote-control/host/paired-chat-access';
 import { sameApprovalRuleTarget } from './approval-decision-validation';
 import {
   getApprovalAuthorityRevision,
   onApprovalAuthorityRevision,
 } from './rule-revisions';
-
-// Pending tool approvals live in the core-daemon broker (CAN-6995 S4,
-// CAN-9909). Electron main is its only host and its only client: it opens
-// each request, keeps this registry of what it opened, decides which window
-// may answer, and forwards answers the daemon then settles. OS prompts and
-// window ownership never leave main.
 
 export interface PendingApprovalIdentity {
   readonly projectId: string;
@@ -35,28 +31,19 @@ export interface PendingApprovalIdentity {
   readonly chatId: string;
 }
 
-/** The card a request shows, as main built it (desktop rule targets intact). */
 export type PendingApprovalPresentation = Omit<
   ApprovalRequestEvent,
   'requestId' | 'policyRevision'
 >;
 
 export interface ApprovalResponder {
-  /** Stable id of the answering sender, for replay detection. */
   readonly id: string;
-  /** The actual sender first, followed by any window it acts for. */
   readonly owners: readonly object[];
-  /**
-   * A remote controller's bridge answers (CAN-7865): it settles only a
-   * chat's approval, with the rule the host builds (`remoteDecision`).
-   */
   readonly remote?: boolean;
-  /**
-   * Rechecked right before the answer is forwarded, after every await: false
-   * once a remote controller's pairing is gone or its bridge closed.
-   */
   readonly stillAuthorized?: () => boolean;
 }
+
+type OfferedTarget = CoreApprovalPendingPresentation['suggestedTarget'];
 
 interface PendingEntry {
   readonly requestId: string;
@@ -65,44 +52,42 @@ interface PendingEntry {
   readonly presentation: PendingApprovalPresentation;
   readonly getWindow: () => SendableBrowserWindow | null;
   readonly localWindowOnly: boolean;
-  /** Re-runs this request's policy under the current authority revision. */
   readonly revalidate: () => Promise<ApprovalRevalidation>;
-  /**
-   * The broker the request opens on; every answer goes there. Null while
-   * the host is being chosen: nothing is open yet, so no answer is sent.
-   */
   host: ApprovalPendingHost | null;
-  /** Aborts the pending core.approval.pending.open instruction. */
   readonly abort: AbortController;
-  /** Set once the open instruction is sent; revise verdicts cover it from then. */
+  readonly openedByDaemon?: boolean;
+  readonly offeredTarget?: OfferedTarget;
   opened: boolean;
-  /** The daemon policy revision of the card last delivered; null before one. */
   policyRevision: number | null;
-  /** Whether that card's send reached the window. */
   windowDelivered: boolean;
-  /** Sends the card to the window again; true when the send reached it. */
   readonly redeliver: (policyRevision: number) => boolean;
-  /** The decision main forwarded last, with its desktop rule target. */
   answer: ApprovalPromptDecision | null;
-  /** Answers to one request are forwarded one at a time. */
   answering: Promise<unknown>;
 }
 
 const pendingMap = new Map<string, PendingEntry>();
+
+const OPENED_BY_MAIN_MEMORY = 1024;
+const openedByMain = new Set<string>();
+
+export function isApprovalOpenedByMain(requestId: string): boolean {
+  const entry = pendingMap.get(requestId);
+  return entry !== undefined
+    ? entry.openedByDaemon !== true
+    : openedByMain.has(requestId);
+}
 const changeListeners = new Set<(identity: PendingApprovalIdentity) => void>();
 
-// One-use secret consumers: registered for a pending secret-input card and
-// called once the daemon's open returns its secret. Never logged or stored.
 const secretConsumers = new Map<string, (secret: string) => void>();
 
 interface RememberedAnswer {
   readonly responderId: string;
   readonly behavior: ApprovalPromptDecision['behavior'];
   readonly scope: ApprovalPromptDecision['scope'];
+  readonly stopTurn: boolean;
   readonly botAlwaysAllow: ApprovalPromptDecision['botAlwaysAllow'];
 }
 
-/** Accepted answers kept for replay detection, oldest evicted first. */
 const SETTLED_ANSWER_MEMORY = 256;
 const settledAnswers = new Map<string, RememberedAnswer>();
 
@@ -111,14 +96,11 @@ function notify(identity: PendingApprovalIdentity): void {
     for (const listener of Array.from(changeListeners)) {
       try {
         listener(identity);
-      } catch {
-        // A summary subscriber must not interrupt approval delivery or settling.
-      }
+      } catch {}
     }
   });
 }
 
-/** Called by requestApprovalDecision before it opens the request in the daemon. */
 export function registerPendingApproval(entry: {
   requestId: string;
   sessionKey: string;
@@ -129,8 +111,17 @@ export function registerPendingApproval(entry: {
   redeliver: (policyRevision: number) => boolean;
   host: ApprovalPendingHost | null;
   abort: AbortController;
+  openedByDaemon?: boolean;
+  offeredTarget?: OfferedTarget;
 }): void {
   const { projectId, worktreeId, chatId } = entry.presentation;
+  if (entry.openedByDaemon !== true) {
+    openedByMain.add(entry.requestId);
+    if (openedByMain.size > OPENED_BY_MAIN_MEMORY) {
+      const oldest = openedByMain.values().next();
+      if (!oldest.done) openedByMain.delete(oldest.value);
+    }
+  }
   const identity = { projectId, worktreeId, chatId };
   pendingMap.set(entry.requestId, {
     ...entry,
@@ -144,7 +135,6 @@ export function registerPendingApproval(entry: {
   notify(identity);
 }
 
-/** The broker the request opens on, once chosen; it is kept until it settles. */
 export function bindPendingApprovalHost(
   requestId: string,
   host: ApprovalPendingHost,
@@ -153,13 +143,11 @@ export function bindPendingApprovalHost(
   if (entry && entry.host === null) entry.host = host;
 }
 
-/** The open instruction is about to be sent. */
 export function markApprovalOpened(requestId: string): void {
   const entry = pendingMap.get(requestId);
   if (entry) entry.opened = true;
 }
 
-/** The daemon delivered the card at this policy revision; `shown` when it reached the window. */
 export function markApprovalDelivered(
   requestId: string,
   policyRevision: number,
@@ -171,10 +159,6 @@ export function markApprovalDelivered(
   entry.windowDelivered = shown;
 }
 
-/**
- * An allow needs a card the window received. Otherwise the card is sent
- * again and this allow refused; a later allow after a successful send counts.
- */
 function cardReachedWindow(entry: PendingEntry): boolean {
   if (entry.windowDelivered) return true;
   if (entry.policyRevision !== null) {
@@ -183,10 +167,6 @@ function cardReachedWindow(entry: PendingEntry): boolean {
   return false;
 }
 
-/**
- * The decision main forwarded for a request, when it matches the settled
- * one: it keeps the desktop rule target the protocol decision cannot carry.
- */
 export function forwardedApprovalDecision(
   requestId: string,
   settled: { behavior: string; scope: string },
@@ -199,7 +179,6 @@ export function forwardedApprovalDecision(
     : null;
 }
 
-/** Called by requestApprovalDecision once the daemon open call returned. */
 export function markApprovalSettled(requestId: string): void {
   const entry = pendingMap.get(requestId);
   pendingMap.delete(requestId);
@@ -207,7 +186,6 @@ export function markApprovalSettled(requestId: string): void {
   if (entry) notify(entry.identity);
 }
 
-/** Subscribe to pending approval changes (pending/settled transitions). */
 export function subscribePendingApprovalChanges(
   listener: (identity: PendingApprovalIdentity) => void,
 ): () => void {
@@ -235,7 +213,6 @@ export function hasPendingApprovalForChat(
   return false;
 }
 
-/** True while an approval of this session is open and not being cancelled. */
 export function hasPendingApprovalForSession(sessionKey: string): boolean {
   for (const entry of pendingMap.values()) {
     if (entry.sessionKey === sessionKey && !entry.abort.signal.aborted)
@@ -248,7 +225,6 @@ export function hasPendingApprovalsForSession(sessionKey: string): boolean {
   return hasPendingApprovalForSession(sessionKey);
 }
 
-/** Cancels a single pending approval by aborting its open instruction. */
 export function cancelApproval(requestId: string, reason: string): boolean {
   const entry = pendingMap.get(requestId);
   if (!entry) return false;
@@ -257,7 +233,6 @@ export function cancelApproval(requestId: string, reason: string): boolean {
   return true;
 }
 
-/** Cancels all pending approvals belonging to a session. */
 export function rejectAllApprovalsForSession(
   sessionKey: string,
   reason = 'session_destroyed',
@@ -267,7 +242,6 @@ export function rejectAllApprovalsForSession(
   }
 }
 
-/** One-use callback for a pending secret-input card, kept out of its presentation. */
 export function registerApprovalSecretConsumer(
   requestId: string,
   consumer: (secret: string) => void,
@@ -282,7 +256,6 @@ export function registerApprovalSecretConsumer(
   return true;
 }
 
-/** Called by requestApprovalDecision when the daemon open returns a secret. */
 export function callApprovalSecretConsumer(
   requestId: string,
   secret: string,
@@ -293,12 +266,6 @@ export function callApprovalSecretConsumer(
   consume(secret);
 }
 
-/**
- * Whether these owners may answer the request: the renderer its window shows
- * now (so App Advisor's hosted view and a replacement window qualify), or a
- * Remote Control bridge acting for it. A local-window-only request accepts
- * the owning renderer itself and nothing acting for it.
- */
 function ownersMayAnswer(
   entry: PendingEntry,
   owners: readonly object[],
@@ -313,15 +280,31 @@ function ownersMayAnswer(
     : owners.includes(contents);
 }
 
-/** Open requests these owners may answer, each with its delivered policy revision. */
+export interface DaemonApprovalAnswer {
+  readonly shownWhenAsked: ReadonlySet<string>;
+  readonly revisions: ReadonlyMap<string, number>;
+}
+
+export function approvalsShownFromDaemon(): ReadonlySet<string> {
+  const shown = new Set<string>();
+  for (const { requestId, host, policyRevision } of pendingMap.values())
+    if (host?.kind === 'daemon' && policyRevision !== null)
+      shown.add(requestId);
+  return shown;
+}
+
 export function pendingApprovalRequests(
   owners: readonly object[],
+  daemon: DaemonApprovalAnswer | null = null,
 ): ApprovalRequestEvent[] {
   const result: ApprovalRequestEvent[] = [];
   for (const entry of pendingMap.values()) {
+    const held = daemon?.revisions.get(entry.requestId);
     if (
       entry.abort.signal.aborted ||
       entry.policyRevision === null ||
+      (held === undefined &&
+        daemon?.shownWhenAsked.has(entry.requestId) === true) ||
       !ownersMayAnswer(entry, owners)
     ) {
       continue;
@@ -329,27 +312,17 @@ export function pendingApprovalRequests(
     result.push({
       ...entry.presentation,
       requestId: entry.requestId,
-      policyRevision: entry.policyRevision,
+      policyRevision: Math.max(entry.policyRevision, held ?? 0),
     });
   }
   return result;
 }
 
-/**
- * What a remote controller's answer may settle (CAN-7865), or null to refuse
- * it. Only an approval that belongs to a chat: a non-chat prompt, such as a
- * cloud MCP server's reach-back, is answered only on this computer. Never a
- * project or global rule, nor Always allow Bot changes, and a session rule is built from the request
- * itself: a target the caller sends must name the same thing, and a request
- * with no rule to offer refuses it. A secret prompt only fails closed: a
- * Deny once, never an Allow or a rule.
- */
 function remoteDecision(
   entry: PendingEntry,
   decision: ApprovalPromptDecision,
 ): ApprovalPromptDecision | null {
   if (decision.scope === 'project' || decision.scope === 'global') return null;
-  // CAN-9953: turned on only at this computer.
   if (decision.botAlwaysAllow !== undefined) return null;
   if (entry.localWindowOnly) return null;
   const request = entry.presentation;
@@ -370,7 +343,6 @@ function remoteDecision(
   return { ...decision, target };
 }
 
-/** The protocol form of a desktop rule target, or undefined when it has none. */
 function protocolTargetOf(
   target: ApprovalRuleTarget | undefined,
 ): CoreApprovalPendingDecision['target'] {
@@ -379,11 +351,6 @@ function protocolTargetOf(
   return parsed.success ? parsed.data : undefined;
 }
 
-/**
- * The decision as it crosses to the daemon. A desktop file-write target names
- * a path where the protocol names a root and pattern, so it stays in main
- * (`forwardedApprovalDecision`); the broker settles on behavior and scope.
- */
 export function toProtocolDecision(
   decision: ApprovalPromptDecision,
 ): CoreApprovalPendingDecision {
@@ -392,8 +359,6 @@ export function toProtocolDecision(
     behavior: decision.behavior,
     scope: decision.scope,
     ...(target !== undefined ? { target } : {}),
-    // The broker's copy is bounded; main keeps the full reason
-    // (`forwardedApprovalDecision`).
     ...(decision.message !== undefined
       ? { message: clampMessage(decision.message) }
       : {}),
@@ -409,38 +374,42 @@ function clampMessage(message: string): string {
   return `${message.slice(0, end)}…`;
 }
 
-/** A settled protocol decision as main uses it; targets main cannot name are dropped. */
-export function fromProtocolDecision(
-  decision: CoreApprovalPendingDecision,
-): ApprovalPromptDecision {
-  const target = decision.target;
-  let desktopTarget: ApprovalRuleTarget | undefined;
+function desktopTargetOf(
+  target: OfferedTarget,
+): ApprovalRuleTarget | undefined {
   switch (target?.kind) {
     case 'command':
-      desktopTarget = { kind: 'command', pattern: target.pattern };
-      break;
+      return { kind: 'command', pattern: target.pattern };
     case 'mcp':
-      desktopTarget = {
+      return {
         kind: 'mcp',
         server: target.server,
         ...(target.tool !== undefined ? { tool: target.tool } : {}),
       };
-      break;
     case 'network':
-      desktopTarget = { kind: 'network', host: target.host };
-      break;
+      return { kind: 'network', host: target.host };
     case 'tool':
-      desktopTarget = { kind: 'tool', toolName: target.toolName };
-      break;
+      return { kind: 'tool', toolName: target.toolName };
     case 'browser-upload':
-      desktopTarget =
-        target.location === undefined
-          ? { kind: 'browser-upload', origin: target.origin }
-          : undefined;
-      break;
+      return target.location === undefined
+        ? { kind: 'browser-upload', origin: target.origin }
+        : undefined;
     default:
-      desktopTarget = undefined;
+      return undefined;
   }
+}
+
+export const cardTargetOf = (
+  offered: OfferedTarget,
+): ApprovalRuleTarget | undefined =>
+  offered?.kind === 'file-write'
+    ? { kind: 'file-write', path: offered.relativePattern }
+    : desktopTargetOf(offered);
+
+export function fromProtocolDecision(
+  decision: CoreApprovalPendingDecision,
+): ApprovalPromptDecision {
+  const desktopTarget = desktopTargetOf(decision.target);
   return {
     behavior: decision.behavior,
     scope: decision.scope,
@@ -459,6 +428,7 @@ function rememberAnswer(
     responderId,
     behavior: decision.behavior,
     scope: decision.scope,
+    stopTurn: decision.stopTurn === true,
     botAlwaysAllow: decision.botAlwaysAllow,
   });
   while (settledAnswers.size > SETTLED_ANSWER_MEMORY) {
@@ -468,7 +438,6 @@ function rememberAnswer(
   }
 }
 
-/** A retry of the answer that settled a request repeats its result. */
 function isReplay(
   requestId: string,
   responderId: string,
@@ -480,17 +449,11 @@ function isReplay(
     answer.responderId === responderId &&
     answer.behavior === decision.behavior &&
     answer.scope === decision.scope &&
+    (answer.stopTurn || decision.stopTurn !== true) &&
     answer.botAlwaysAllow === decision.botAlwaysAllow
   );
 }
 
-/**
- * Forwards one answer to the daemon, after any answer already in flight for
- * the request. An allow first waits until the daemon holds main's current
- * policy revision, so a card shown before a rule change cannot be allowed.
- * Every check that an await could invalidate runs again right before the
- * daemon call.
- */
 function forwardAnswer(
   entry: PendingEntry,
   responderId: string,
@@ -502,11 +465,6 @@ function forwardAnswer(
   ) => Promise<{ settled: boolean }>,
 ): Promise<boolean> {
   const run = entry.answering.then(async (): Promise<boolean> => {
-    // An allow is fenced to the authority revision the broker acknowledged.
-    // A rule saved after that (even in the await that delivers it, or while
-    // the daemon session is set up, before its revise reaches the broker)
-    // refuses the allow; the fence is checked again immediately before
-    // dispatch.
     const fence =
       decision.behavior === 'allow' ? await acknowledgedRevision() : null;
     if (decision.behavior === 'allow' && fence === null) return false;
@@ -521,11 +479,8 @@ function forwardAnswer(
     entry.answer = decision;
     let settled = false;
     try {
-      // The route checks eligibility again once its daemon session is up,
-      // immediately before the answer is dispatched.
       settled = (await send(host, eligible)).settled;
     } catch {
-      // A refused or failed forward settles nothing.
       settled = false;
     } finally {
       if (!settled && entry.answer === decision) entry.answer = null;
@@ -537,10 +492,6 @@ function forwardAnswer(
   return run;
 }
 
-/**
- * The authority revision the broker acknowledged, once main's live revision
- * equals it; null when authority keeps moving.
- */
 async function acknowledgedRevision(): Promise<number | null> {
   for (let attempt = 0; attempt < 3; attempt += 1) {
     const synced = await syncApprovalPolicyToDaemon();
@@ -549,7 +500,15 @@ async function acknowledgedRevision(): Promise<number | null> {
   return null;
 }
 
-/** Shared checks of a client answer; null refuses it. */
+const answersOffer = (
+  { offeredTarget, presentation }: PendingEntry,
+  { target }: ApprovalPromptDecision,
+): boolean =>
+  offeredTarget !== undefined &&
+  presentation.suggestedTarget !== undefined &&
+  target !== undefined &&
+  sameApprovalRuleTarget(target, presentation.suggestedTarget);
+
 function clientAnswer(
   requestId: string,
   decision: ApprovalPromptDecision,
@@ -557,8 +516,9 @@ function clientAnswer(
   identity: PendingApprovalIdentity,
 ): { entry: PendingEntry; decision: ApprovalPromptDecision } | null {
   const entry = pendingMap.get(requestId);
-  if (!entry || !sameIdentity(entry.identity, identity)) return null;
-  // A secret-input card is allowed only with its secret.
+  if (!entry) return null;
+  if (responder.remote === true && !pairedTaskOpen(entry.identity)) return null;
+  if (!sameIdentity(entry.identity, identity)) return null;
   if (
     decision.behavior === 'allow' &&
     entry.presentation.secretInput !== undefined
@@ -566,7 +526,6 @@ function clientAnswer(
     return null;
   }
   if (!ownersMayAnswer(entry, responder.owners)) return null;
-  // CAN-9953: only on the card main offered it on.
   if (
     decision.botAlwaysAllow !== undefined &&
     entry.presentation.offersBotAlwaysAllow !== true
@@ -576,6 +535,12 @@ function clientAnswer(
   const settled =
     responder.remote === true ? remoteDecision(entry, decision) : decision;
   if (settled === null) return null;
+  if (
+    entry.openedByDaemon === true &&
+    settled.scope !== 'once' &&
+    (responder.remote === true || !answersOffer(entry, settled))
+  )
+    return null;
   if (settled.behavior === 'allow' && !cardReachedWindow(entry)) return null;
   return { entry, decision: settled };
 }
@@ -589,7 +554,6 @@ function stillEligibleFor(
     ownersMayAnswer(entry, responder.owners);
 }
 
-/** A client's answer: true when it settled the request or repeats the answer that did. */
 export async function resolveApproval(
   requestId: string,
   decision: ApprovalPromptDecision,
@@ -610,10 +574,12 @@ export async function resolveApproval(
         {
           requestId,
           ...entry.identity,
-          decision: toProtocolDecision(answer.decision),
+          decision: {
+            ...toProtocolDecision(answer.decision),
+            ...(answer.decision.scope !== 'once' &&
+              entry.offeredTarget && { target: entry.offeredTarget }),
+          },
           policyRevision: policyRevision ?? null,
-          // Each answer is its own attempt: a refused allow may be retried
-          // from a re-delivered card.
           _meta: { idempotencyKey: `ipc:${requestId}:${randomUUID()}` },
         },
         eligible,
@@ -623,12 +589,12 @@ export async function resolveApproval(
 
 const DISMISS: ApprovalPromptDecision = { behavior: 'deny', scope: 'once' };
 
-/** A client closing the card: Deny once, under the same checks as an answer. */
 export async function dismissApproval(
   requestId: string,
   responder: ApprovalResponder,
   identity: PendingApprovalIdentity,
 ): Promise<boolean> {
+  if (pendingMap.get(requestId)?.openedByDaemon === true) return false;
   const answer = clientAnswer(requestId, DISMISS, responder, identity);
   if (answer === null) return isReplay(requestId, responder.id, DISMISS);
   const { entry } = answer;
@@ -642,11 +608,6 @@ export async function dismissApproval(
   );
 }
 
-/**
- * A secret submission is the card's allow: only the owning local window may
- * send it, with the card's revision, and the secret reaches its consumer only
- * once the daemon accepted it.
- */
 export async function resolveApprovalSecretInput(
   request: ApprovalSecretInputRequest,
   responder: ApprovalResponder,
@@ -682,11 +643,6 @@ export async function resolveApprovalSecretInput(
   );
 }
 
-/**
- * Host release (CAN-3083 mode widening): the session key is the
- * authorization. `authorityRevision` is the authority revision the release
- * was decided under; the daemon refuses it once main reported a newer one.
- */
 export async function resolveApprovalFromMain(
   requestId: string,
   sessionKey: string,
@@ -723,20 +679,8 @@ export async function resolveApprovalFromMain(
   }
 }
 
-// Policy revision sync. Main owns approval policy: when its authority
-// revision moves, it re-runs every open request's policy check and sends the
-// verdicts with `revise`, which also advances the daemon's revision so a card
-// shown before the change cannot be allowed.
-
 let syncedAuthorityRevision = getApprovalAuthorityRevision();
 
-/**
- * Main's authority revision restarts at zero with the process, while a
- * surviving daemon keeps the newest one it was told. The value sent to the
- * broker is offset by this process's start time, so a restarted main always
- * reports revisions above its predecessor's and its releases are not fenced
- * out by them.
- */
 const HOST_AUTHORITY_EPOCH = Date.now() * 1000;
 
 function hostAuthorityRevisionOf(revision: number): number {
@@ -756,7 +700,6 @@ async function verdictOf(
   return { requestId: entry.requestId, result };
 }
 
-/** Revises every broker that holds an open request, with its own verdicts. */
 async function reviseOnce(target: number): Promise<void> {
   const byHost = new Map<ApprovalPendingHost, PendingEntry[]>();
   for (const entry of pendingMap.values()) {
@@ -785,10 +728,6 @@ async function reviseOnce(target: number): Promise<void> {
   syncedAuthorityRevision = Math.max(syncedAuthorityRevision, target);
 }
 
-/**
- * Resolves once the broker holds main's current approval authority revision,
- * with the revision it acknowledged.
- */
 export function syncApprovalPolicyToDaemon(): Promise<number> {
   if (syncing) return syncing.then(() => syncApprovalPolicyToDaemon());
   const target = getApprovalAuthorityRevision();
@@ -804,17 +743,16 @@ export function syncApprovalPolicyToDaemon(): Promise<number> {
 
 onApprovalAuthorityRevision(() => {
   syncApprovalPolicyToDaemon().catch((error: unknown) => {
-    // Never log the error itself: it can carry command text.
     logMainProcessWarn('approval_policy_sync_failed', {
       errorName: error instanceof Error ? error.name : typeof error,
     });
   });
 });
 
-/** Tests only: forget every pending request and remembered answer. */
 export function resetPendingApprovalsForTests(): void {
   for (const entry of pendingMap.values()) entry.abort.abort('test_reset');
   pendingMap.clear();
+  openedByMain.clear();
   secretConsumers.clear();
   settledAnswers.clear();
   syncing = null;

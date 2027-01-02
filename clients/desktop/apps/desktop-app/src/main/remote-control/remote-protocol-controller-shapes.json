@@ -1,10 +1,10 @@
 {
-  "protocolVersion": 34,
+  "protocolVersion": 40,
   "channels": {
-    "account-proxy:changed": "2e8db8fcd60cb113370e6cb7f0f1c87a",
-    "account-proxy:status": "a8b33fb1d3df772b5182cbcb77e4b2fc",
+    "account-proxy:changed": "172d47916fcf6cf60e8ab22c71462f0d",
+    "account-proxy:status": "468bb33a4a35cab52e12ae1f8fda0a77",
     "activity:changed-files": "f5f4e261375e64864693aed419596105",
-    "activity:file-diff": "22b5c8032700130fca3ec1f5144191c0",
+    "activity:file-diff": "cd47e2d2721b78649e595ecd201794d1",
     "activity:list-live-bg-tasks": "b41d601c2f0d0811db392a8e64634a0c",
     "activity:live-bg-tasks-changed": "81904870100ad41d092d6695d6de94bb",
     "activity:read-chat-workflow-agent-transcript": "d90a3f797c3649b4602c0719a88a4540",
@@ -16,62 +16,70 @@
     "antigravity-runtime:status": "abbc1c9a67e49e573813e3ba4b5ca6f2",
     "app-advisor:settings-changed": "a6acea2f56761e521c52e486926c4ddf",
     "app-advisor:settings-patch": "7271db55f1f50774aff0aadb032ae7e4",
-    "app-advisor:settings-view": "9abc4bb946286695c65cb22e2b6cc816",
-    "app-advisor:tool-request": "f9128a2eb215d67ab41e5e1022ae530c",
+    "app-advisor:settings-view": "38ba2c065413a811fdd8f187b1743152",
+    "app-advisor:tool-request": "9606fbcb12a9ea01d0a698847e4de409",
     "app-advisor:tool-request-cancelled": "eb6d99c177f13dd318ab7d48daf81ee3",
-    "app-advisor:tool-response": "1a26185f96c1ecb34d71d74b6f1a736a",
+    "app-advisor:tool-response": "508f6e489069a2c2da70f4156616080a",
     "app-advisor:watcher-delete": "0bd4c99f5b87e1d0543266030099b9d9",
-    "app-advisor:watchers-changed": "daef165fccdd392e5ceeb815cb3a8bfb",
-    "app-advisor:watchers-completed-list": "5568530b8fea8c1099a90d930b8dfea6",
-    "app-advisor:watchers-list": "c819ed0db56f76c8b86ae70203270593",
-    "app-advisor:window-command": "8ea5eb9a8b180a0ab4935bfae4b7c818",
-    "app-advisor:window-renderer-ready": "4f3727966cdac8641dc78766fe792406",
+    "app-advisor:watchers-changed": "cebbf0ee5dfb69fde186b4ca69354ffa",
+    "app-advisor:watchers-completed-list": "54ba53019ccdaf3f070ad650ec38c59a",
+    "app-advisor:watchers-list": "f0e39ec380d677a811b77c73f0699c99",
+    "app-advisor:window-command": "1bb1dafbf8186456366cd5689de8f5a5",
+    "app-advisor:window-renderer-ready": "5e248bf369a69c3659bec4b2d69e5f2e",
     "auth-terminal:exit": "a8196bc040e9874844d1bad4d78be2e1",
     "auth-terminal:output": "a6f9d05589e59ac51c45692494bef440",
     "auth-terminal:start": "141a5d44cdfd8a9a1e402b94cbcdc6f8",
     "auth-terminal:stop": "04e60106d69ccd9733499548afcae769",
     "auth-terminal:write": "459ba822efc01bc00b46b9e0b29f2ee1",
-    "automations:list-archive-impact": "af3eece46c795f17a55d206d883b9c04",
+    "automations:list-archive-impact": "ac71d7ea4cf6a5ef8b31fd38919d8e2a",
     "bots:archive": "0a8adf54f5f1d10887d0460d829bffc1",
     "bots:archive-progress": "f85386abc8478db54e0f696d0c65697a",
     "bots:changed": "4f0b1632fe3733bd93916641c6db23fc",
+    "bots:decisions:answer": "f54d378a2d2c91e4efc604d4966d8dc1",
+    "bots:decisions:list": "8f0c65a1e4f8bd19b97fd9f222c57528",
+    "bots:decisions:read-artifact": "aaa02a9c9256d845545a9327df0b82d4",
     "bots:list": "f0cc95c2ebc6e11cc73f65691ba8c406",
-    "bots:schedules:read": "3f302a256ea7947020f7b3c93c108f92",
+    "bots:mode:read": "60c6482cb77eba917159f29cfeb33623",
+    "bots:schedules:read": "8967520f46d44d7c8071a14a9333bddd",
+    "bots:sign-ins:answer": "0721feb1b5d8683800c56950591044b9",
+    "bots:sign-ins:read": "09e75f99aaa987b2b629a5ddc3e41ae1",
     "bots:triggers:read": "5d608713d65275c89fb7b0852ea64827",
     "bots:unarchive": "0a8adf54f5f1d10887d0460d829bffc1",
+    "bots:work:read": "613bc882232d4195ac9049b4e2cc958c",
     "chat-project:list": "278f428577f2aa7d115d41effccd1a02",
     "chat-search:catalog": "fc4dfd40a4ad7ab8ee3ff2bea830891e",
     "chat-search:updated": "3279b2989130ee7aeea331eebc0201da",
-    "chat:cancel": "c58fe62e00cb82b567c81d8028dcd164",
+    "chat:cancel": "723cbb7a02cc6011dfee1a6bc83f3e54",
     "chat:command": "1219db8a63b79a48348a03d64897ba54",
-    "chat:event": "c590f9ad20a6c22f12251f3242d13aaa",
-    "chat:get-state": "cebe4b736f6b74b621a3f448a887342b",
-    "chat:get-transcript-page": "cc85c5b25f3c9430c0ba843dc4137128",
+    "chat:event": "c22b11eb9cb11efb5c18643435800329",
+    "chat:get-state": "315a611dd30c19810080e765dec033be",
+    "chat:get-transcript-page": "0654b03da080337d34f3145d26ef76cf",
     "chat:queue-cancel": "3dc9775b61a06dccfe4782a505486c54",
-    "chat:queue-edit": "c22c0e2847bb9448733246e541f23071",
+    "chat:queue-edit": "78a901360f923c6451b6f135674bc380",
     "chat:queue-force": "9dcb651e368e01763ebb937a18e2c612",
-    "chat:queue-get-snapshot": "d3ffed539e69d4ed228a408b366ded12",
+    "chat:queue-get-snapshot": "3d42022a585d80ee6e6074ed740b93f9",
     "chat:queue-set-edit-lock": "a551ffe22c2beda6857e48d1d15c4673",
-    "chat:queue-updated": "a035ab062e3a87d9b5d3b84c0abfbce9",
+    "chat:queue-updated": "43d16ca6826066f85523046110a51b74",
     "chat:read-attachment-preview": "e9ceef33d28707285a544f158548ee99",
     "chat:read-delegation-blocks": "c03b7f76cd15b395bf9c5b577b4e6a74",
     "chat:read-delegation-content": "c03b7f76cd15b395bf9c5b577b4e6a74",
     "chat:read-delegation-page": "c03b7f76cd15b395bf9c5b577b4e6a74",
+    "chat:read-image-block": "18297a191dcc01c94a294c022b907776",
+    "chat:read-tool-output": "b6f0088ab82ea5792757486e27b6a406",
     "chat:read-visual": "23e58d7a12b51ce12639d64678c68028",
-    "chat:send-message": "3199a75f92d2211aaef84820d5972639",
+    "chat:send-message": "ba642f62516b20de067f19488d84286b",
     "chat:set-interest": "ed3f4e9c7ceaefb2d01241be6f7c614a",
     "chat:set-state-scopes": "ed3f4e9c7ceaefb2d01241be6f7c614a",
-    "chat:state-changed": "5927a4bf7a437dac809eb5a03e7dd3c3",
-    "claude-mods:get": "b9dfb904b13996cec92989e4333b66ac",
+    "chat:state-changed": "b8bfc66252d5ceca561fd0c4fdf86a1c",
+    "claude-mods:get": "4544055a5be17b6511136b4ff5242f3b",
     "claude-mods:surface-command": "ed3f4e9c7ceaefb2d01241be6f7c614a",
     "claude-mods:surface-push": "801db58eccad7202170dea67a4822b4c",
-    "claude-mods:update": "8a0c17a02690e31168400318e77586e7",
+    "claude-mods:update": "80530ac622c1d88f963feea3e2469576",
     "clone-jobs:background": "4034d507b9e1ce04fca02db0b9ec5bf0",
     "clone-jobs:cancel": "fd141fd5d6a4925a17c4c956a727b2b1",
     "clone-jobs:changed": "b69048fd5ce322bf4055dd9cca2e0b5b",
     "clone-jobs:dismiss": "fd141fd5d6a4925a17c4c956a727b2b1",
     "clone-jobs:list": "9672230862371960f251333dea88227d",
-    "code-graph:build-status-changed": "7a18297c1bf2f4989c448be3458ea0c1",
     "codex-login:cancel": "8853230d89a58987cf441ea0451f7e55",
     "codex-login:retry-verification": "b3f90aa2ddacab35e4dcb1e3759a1a4c",
     "codex-login:start": "959546579f8565d5f55a836e1ecee4e6",
@@ -91,7 +99,7 @@
     "cursor-connection:disconnect": "f4cac6475bf68c7f6ff16d2c25d36e6f",
     "cursor-connection:progress": "fea4faaef296c25c063ef98f61b09bc6",
     "cursor-connection:status": "29ab33360bcf7cd35dce445ec11a9dd5",
-    "desktop:session-snapshot": "e686d3c6b093effb9533169bc9cfc706",
+    "desktop:session-snapshot": "daeb3b82aa42db2ea8c82d5e94874629",
     "desktop:session-snapshot-invalidate": "f4cac6475bf68c7f6ff16d2c25d36e6f",
     "desktop:session-snapshot-stale": "3279b2989130ee7aeea331eebc0201da",
     "editor:list-invocables": "278f49d0a9a1e4f4f105824923cbe6e3",
@@ -101,26 +109,26 @@
     "file-reference:resolve": "f88c5bfa28f46b5110d9fe5741aff500",
     "file-tree:directory": "88479ae44f8fa42573fa6d6cf17618c3",
     "file-tree:roots": "abb0e32e4da2cea4bd2173a0bbc28cdd",
-    "file:read-content": "746b7b3cb74d8acbf06039ae33815721",
-    "file:read-range": "739cb7b0e0db37511c50b3d10ef7f6f6",
-    "github:commit-and-push": "55306d2c3eb1dd024968526ea967c882",
-    "github:create-pr": "524158e5cf70cd9c7125261c4fc15911",
-    "github:get-pr-state": "209a580acbc3bd7a184cf0e346af9a77",
-    "github:merge-pr": "7f87b5eb9b846bdc27c03d05f9539a85",
+    "file:read-content": "964fbb7e3df344b6b0bc67b194662341",
+    "file:read-range": "b8084855298d1598ca155455a669a29a",
+    "github:commit-and-push": "d57504cd83a7278e6536a97ddfbd7942",
+    "github:create-pr": "075e962fefa1aa3bd66ae9ba0a395586",
+    "github:get-pr-state": "8f373922c24a1ec8e635652621735522",
+    "github:merge-pr": "a33b8440670b8fec315761527e34e7a0",
     "github:merge-pr-progress": "483c3dd62779014ec75c8c9a83e186c7",
     "github:pr-creation-progress": "02dcb26225d4bea00013a10334cbabdb",
-    "github:pr-status-event": "ea2c0b796780a9da14fe8bb70c292106",
-    "github:pull": "ee68f91de80d2742a4b29bd52aa09126",
-    "github:push-only": "9225c89ffb3e62f65349ad69e2b94862",
+    "github:pr-status-event": "82d805f49b009784d2d232d78828a423",
+    "github:pull": "59e96e704d0d7839d065fb79423d2813",
+    "github:push-only": "81395900b22668a1fb8bf84fe7f1bf9a",
     "github:request-fast-refresh": "83142aa33c8349db1b27e623f3ab11ac",
     "github:request-refresh": "b15d988f3300d684a06f4a348b296673",
     "home:list-branch-targets": "136038dd9105deb1c45db4c6573e04c0",
     "hook:change-pause": "9a72b20b350baab595a5a68a6b39cc23",
-    "hook:complete": "82719573b2a79cbe993e83fee25be13d",
-    "hook:load-worktree-runs": "fd94cbd55ce30054d42ddd65c8947191",
+    "hook:complete": "384e308d0bad10d3f15792e0118b4513",
+    "hook:load-worktree-runs": "97cf32d3156098c66b5cf932eb433aee",
     "hook:run": "753d4baa02e90ff45ad96bc2bd4a65fa",
     "hook:source-info": "daa800f8ed258a39024fb8c6fdfc6b7b",
-    "hook:started": "8c940c90fa38ced461f2c5ff3496ff07",
+    "hook:started": "e443ad8013e6b7deee3098d3a80b971b",
     "hook:stop": "d3a9f5f5db731e123d6cffaa3b43d3b4",
     "installed-items:changed": "8f0f26d74a558bce12ba4dda8594fa91",
     "installed-items:list-status": "1cbfc0b022ec28bb9b562a9d68c8b3a8",
@@ -136,9 +144,9 @@
     "managed-delegation:stop-all": "44df5e80b489eafbc5fe38ed43e9b630",
     "managed-delegation:tree": "a464b43777c56182e7a3ac1d0b028573",
     "mcp-servers:load-index": "c23ec8d0dc1e23225f6a8ae60f7248df",
-    "model-registry:get": "f6c4e4d8d3478946844e54aac69a2088",
-    "observability:event": "b334ff52133b61f61d7fb2d331de8c1a",
-    "observability:load-snapshot": "0c8f4dac0db6377aca81da4eadd9e5a6",
+    "model-registry:get": "464d4c252219195810b73613007729a8",
+    "observability:event": "09670ce05627fe9fe7d04e1e5c1e992c",
+    "observability:load-snapshot": "97bec15e70b1ac53ffd3e802051a8bd3",
     "observability:refresh-usage": "8cd0f769a2469e434525d20c16cce597",
     "opencode-connection:cancel": "ed3f4e9c7ceaefb2d01241be6f7c614a",
     "opencode-connection:connect": "489a95e2c76f9c7042daaa13e732dac7",
@@ -152,40 +160,40 @@
     "personal-organization-upgrade:convert": "01a9d7372d0a75773188f99621735106",
     "personal-organization-upgrade:list": "6101ed85b980baafd88363a17b99a4d0",
     "personal-organization-upgrade:status": "e30de21f6e2fab099e44c120c67c8313",
-    "pipelines:cancel-execution": "0b132a8d9e00d4480246ce6b6e5fa59d",
-    "pipelines:curated-import": "4ca9360919d43197aa48f14e58eca3de",
-    "pipelines:discover-project": "81a7f3ecb5ea5882e431fdf151eb5914",
-    "pipelines:execute": "414cc84eb8f90448c416e910b2dabf0c",
-    "pipelines:execution-event": "9ccf2a7f3e02f282e34e1edc5eb1619a",
-    "pipelines:get": "31c411c9f41d27ed326d0daee6e42542",
-    "pipelines:get-execution": "ca91d6e34b1429f15b7859b47d07838e",
+    "pipelines:cancel-execution": "a7ac84c70061fd1bf354eb913a2019aa",
+    "pipelines:curated-import": "8e7f2373aedf5fabed65bf3b1247935e",
+    "pipelines:discover-project": "758e6b0519d3c1f8f315171632b6a18f",
+    "pipelines:execute": "5653206fac89d4ccd20520a0d0d16e85",
+    "pipelines:execution-event": "b02723ba13db296e78dc8721a2eb5ae5",
+    "pipelines:get": "87cecd61298060aa141779b0207fb923",
+    "pipelines:get-execution": "26cd53b649d48f81b42b20119edb2007",
     "pipelines:get-for-worktree": "3e21e4c9d2533be8aa87cd91a9f02ba0",
     "pipelines:get-worktree-execution": "6ca33bedd588e6760f70033b10722e94",
-    "pipelines:list": "f1ccd1249276b8ae503170cebe2aca17",
-    "pipelines:list-executions": "63342681e0019c3be8d6efa596a013b3",
+    "pipelines:list": "52c57ce25d60a4fd981e56dab46b781e",
+    "pipelines:list-executions": "f93457aceb387c54d677e5bf922b6ee1",
     "pipelines:list-for-worktree": "cdd5b5d99dd5f2439585722ab8d53cdf",
     "pipelines:list-worktree-executions": "cf2da72379c87ca9dd4b871720b062ee",
     "pipelines:queue-event": "4ab9f786ec59e4a8ef8301f7f2f74ee6",
     "pipelines:read-report-file": "7c2940292a5f293d78281c491dea9425",
     "pipelines:read-step-log": "f765d57d4fc0d67b1c7ca99ba08e4a34",
-    "pipelines:rerun-execution": "c44a34c31059170ee5d7ebe6341277a9",
-    "pipelines:resume": "bad5e8c93d83bbfa680f180343bb0bec",
-    "pipelines:retry-execution": "c44a34c31059170ee5d7ebe6341277a9",
+    "pipelines:rerun-execution": "ba00d8da2818e2cdef320c2c3ab58e87",
+    "pipelines:resume": "5afd9628493f79abcb356f4614f6d281",
+    "pipelines:retry-execution": "ba00d8da2818e2cdef320c2c3ab58e87",
     "pipelines:step-output-event": "b189b6d662881260d02fa9712d7719aa",
-    "plugin-catalog:list": "7c4b93036038f30ff93220271a6c9c9f",
-    "plugins:install-built-in-plugin": "1f9a9d85b64ae9d60c9e746fa7cbef34",
-    "plugins:install-plugin": "cc97a7a803abad4b89516b57764d85d7",
+    "plugin-catalog:list": "9cc9ce1ebb2a571066bb1e7203c86766",
+    "plugins:install-built-in-plugin": "f3c82de58630cad90cd91c0eda472cd6",
+    "plugins:install-plugin": "31d1745ba9f85f4024272d6ec132279a",
     "plugins:loadCacheOnly": "2df1da7221fb06b78c37be3ae74af26e",
     "preferences:changed": "3279b2989130ee7aeea331eebc0201da",
-    "preferences:load": "99735eaf8886f568bae316c4fe133bac",
+    "preferences:load": "bf9703f14b44c18a28c8ef33b51190d8",
     "preferences:load-onboarding-tips": "090205308dde0d3d44e0dfef7200dcc8",
-    "preferences:load-suggestions": "b79fb61e074398e58b9c7f92631abead",
-    "preferences:synced": "e00883436a3169cf5e0f66feb501ed99",
+    "preferences:load-suggestions": "ca73b308518a2bdaf32b1fd728743bd6",
+    "preferences:synced": "943a8486e54a08d611fa2d186dbcdc61",
     "preferences:update-onboarding-tips": "a7c8004eeaa46ec3edf4e418a46f4895",
-    "preferences:update-suggestions": "a72446e5dce78c4b57af50fd7d3115ab",
+    "preferences:update-suggestions": "f81e3d6d1befe6c674bac55aa3a7ad86",
     "project:delete": "7d41c3d171258b68a385f911507b600a",
-    "projects:load": "65dda55578865a433abc7e86afd41993",
-    "projects:save": "c13304fb1f9f29b4385cdc276cd0a15d",
+    "projects:load": "3a68f13cd75c6cad7e1f7df6d5893ff2",
+    "projects:save": "4b21d3ccaada7febe2586fff220690e0",
     "provider-usage:limits-get": "33a348975c21ac8d5aa6712303530adb",
     "provider-usage:load": "cf1de7fb939dc53201aa34b0793f267f",
     "provider-usage:refresh": "cf1de7fb939dc53201aa34b0793f267f",
@@ -218,7 +226,7 @@
     "tracked-plans:get": "1b6504e00a758b3d28a32c9efcd410ae",
     "tracked-plans:list": "2fb35ddad3a5beb515a112dcfe23168d",
     "tracked-plans:update": "b35d42fac535257a862f312e741c754e",
-    "tracked-plans:updated": "476cacc38661c3a3b0ea2e316514027d",
+    "tracked-plans:updated": "17406468ace1eda74d09140a5c83a40b",
     "voice-call:event": "031ac267d0f823410a1950993c415587",
     "voice-call:signal": "cf60611792755900467429ab608f1237",
     "work-entries:create": "391e597dd9a42e0a893326e275414d01",
@@ -226,21 +234,21 @@
     "work-entries:list": "dd51b6d4a92c7bdfddd52c163d260b39",
     "work-entries:list-archived": "a80b161712f7d291fae162db1f96fd80",
     "work-entries:update": "efb54952985e28537c14d8717221b086",
-    "workspace-items:delete-attachment": "f8299aa8625cadb22944f0548cf52d99",
+    "workspace-items:delete-attachment": "39c7ce270027ad21401ef07e078ad4f8",
     "workspace-items:import-attachments": "5ff4a616f492ae7d9b2dc205ea0747e4",
-    "workspace:add-from-remote": "fa069005abb955392a089bc6a65a5c8f",
+    "workspace:add-from-remote": "2cba91ab802a27709f13c707ffc6f93a",
     "workspace:archive-worktree": "7dc314172862ef5481a0382404e3e86c",
     "workspace:create-worktree": "ac39d58186d4a95678db525a0c55d341",
-    "workspace:delete": "de0b53515eed4ec4f73a3c91b8742f9a",
-    "workspace:delete-discard-describe": "94621faac4bbfcdd74ca0e78efca997f",
+    "workspace:delete": "97c5423d6bdf2ee472c5f5d32aef75f4",
+    "workspace:delete-discard-describe": "04daae50032906e0cdf102ecf67eb456",
     "workspace:load-claude-md": "678b0ad0a36a1fc9b7a6adcf2a7746bc",
     "workspace:merge-scripts": "10b3c041d7c2700b63bbd75e2a11a089",
     "workspace:read-scripts": "2dbc5c8c086ff2611a46e1a634f60ac2",
     "workspace:reorder": "bab0b0406cdbe2d3cb4289c95c823338",
     "workspace:save-claude-md": "db49c06bb3e1b8d546eae07c890d4fbb",
     "workspace:set-archive-retention": "4a60bad29adc44144c2a92f8af95e47c",
-    "workspace:update-metadata": "4874dc002f03a6b128a52e4796629d6f",
-    "workspace:worktrees-updated": "52637f6a3b76f3f81bb8690443a9908e",
+    "workspace:update-metadata": "8dd8029f8c0daa6b0be4941a4b1f7acf",
+    "workspace:worktrees-updated": "23b0d0fa485c0789366e332ebad0905c",
     "worktree-summary:generating": "c0ad62043ba176aa1295104b9223bdb8",
     "worktree-summary:load": "f4cedb1b760cdbd072a581375ae6a442",
     "worktree-summary:refresh": "b15d988f3300d684a06f4a348b296673",
@@ -252,11 +260,11 @@
     "worktree:discard": "fda92517d78a294893fa2317048a03c7",
     "worktree:discard-describe": "ecab621b58287935fd7f3d4d801bf1a5",
     "worktree:get-path": "a81177d1ca0e66c46fd12f1dc1821963",
-    "worktree:git-failed": "a0ef56cf34f880efd606fab6d89e8e5f",
+    "worktree:git-failed": "b3d705f603f2343b60bcbee1099d8152",
     "worktree:git-ready": "321c3a3e79d9c75a12b1b6bf29606de7",
     "worktree:list-repo-entries": "4beacccc2cc6a863986ab5aed7325432",
     "worktree:recovery-finish": "1864dd7c27b117343ae985400d33da09",
-    "worktree:recovery-list": "e8f384e71d6a1976acf570707b2a6db0",
+    "worktree:recovery-list": "698bc96c862695cdc405fa6afac0afc5",
     "worktree:recovery-resolve": "05abc373e93a065a816790f6293bf1ad",
     "worktree:recovery-set-aside": "e48231ba3414066525c546e6f8d2b6d5",
     "worktree:reorder": "da9e46ebbfcd8f8a4d96c72b96e67f25",
@@ -291,8 +299,8 @@
       },
       "activity:file-diff": {
         "capability": "changes",
-        "shape": "22b5c8032700130fca3ec1f5144191c0",
-        "fingerprint": "34e4ff4bb1c2987979a344c9614cbf81"
+        "shape": "cd47e2d2721b78649e595ecd201794d1",
+        "fingerprint": "2b9c4d6a70b9db8021378e88dac5bed4"
       },
       "activity:list-live-bg-tasks": {
         "capability": "activityReads",
@@ -321,8 +329,8 @@
       },
       "approval:auto-resolved": {
         "capability": "approvals",
-        "shape": "1ac6ff60b456433bdb14fcdab34707d0",
-        "fingerprint": "b547b2de4a57b752eaccfe9e24b89a50"
+        "shape": "e8384d3b34492078c7ac790e8adab548",
+        "fingerprint": "1adf7d2f19023040d21597be08d138c0"
       },
       "approval:cancelled": {
         "capability": "approvals",
@@ -343,8 +351,8 @@
       },
       "approval:request": {
         "capability": "approvals",
-        "shape": "3400175e2d7c01d9e64b340029799949",
-        "fingerprint": "4bfabcdadeccf1d33989151c00da9524"
+        "shape": "b43e3e48575b34e8902fa726a229e74b",
+        "fingerprint": "bb9344602b5cf57d600740d6e4f8fb82"
       },
       "approval:resolved-default": {
         "capability": "composer",
@@ -382,8 +390,8 @@
           "worktreeId"
         ],
         "allFieldsRequired": true,
-        "shape": "c58fe62e00cb82b567c81d8028dcd164",
-        "fingerprint": "5443c37aeda7a5a3945f27e18dd7baa2"
+        "shape": "723cbb7a02cc6011dfee1a6bc83f3e54",
+        "fingerprint": "049ae2adf7d8fb179af4d6c15bcf9064"
       },
       "chat:cancel-tool-output": {
         "capability": "toolOutput",
@@ -392,23 +400,23 @@
       },
       "chat:event": {
         "capability": "chats",
-        "shape": "c590f9ad20a6c22f12251f3242d13aaa",
-        "fingerprint": "13ba60a506575db1cd8de07bea33f07a"
+        "shape": "c22b11eb9cb11efb5c18643435800329",
+        "fingerprint": "1cf877e393f34cb8f3f132dc6328ca5e"
       },
       "chat:get-state": {
         "capability": "chats",
-        "shape": "cebe4b736f6b74b621a3f448a887342b",
-        "fingerprint": "35c619fbf5f939c8d203ec04dea926e8"
+        "shape": "315a611dd30c19810080e765dec033be",
+        "fingerprint": "f4a9552129b079e17510cb037dd619de"
       },
       "chat:get-transcript-page": {
         "capability": "chats",
-        "shape": "cc85c5b25f3c9430c0ba843dc4137128",
-        "fingerprint": "32eece54d0b1d7efed88858551e01fbe"
+        "shape": "0654b03da080337d34f3145d26ef76cf",
+        "fingerprint": "0b3b7e2e2a390e021c133102fa207bd9"
       },
       "chat:load-tabs": {
         "capability": "chats",
-        "shape": "1f181c2e574d6ae0be23c2c9fea8ea0f",
-        "fingerprint": "b283a79eeb11d3163f3ff7546ebfcc2b"
+        "shape": "19e8f0801b4453af1a2549684e9481d1",
+        "fingerprint": "36a26110252af1adb6ccfc67abf803bd"
       },
       "chat:model-change": {
         "capability": "settings",
@@ -433,13 +441,13 @@
       },
       "chat:queue-get-snapshot": {
         "capability": "chats",
-        "shape": "d3ffed539e69d4ed228a408b366ded12",
-        "fingerprint": "9f8cbfa9d6e6063f87d70098127ae28e"
+        "shape": "3d42022a585d80ee6e6074ed740b93f9",
+        "fingerprint": "75f352f688b774b146a22d3bb6b7b6ec"
       },
       "chat:queue-updated": {
         "capability": "chats",
-        "shape": "a035ab062e3a87d9b5d3b84c0abfbce9",
-        "fingerprint": "c08bf096941e897d09fd9c72688d535e"
+        "shape": "43d16ca6826066f85523046110a51b74",
+        "fingerprint": "3c06f5b7b9ed340cd37e0efb4bb7cb8d"
       },
       "chat:read-delegation-blocks": {
         "capability": "delegationPages",
@@ -483,13 +491,13 @@
       },
       "chat:state-changed": {
         "capability": "chats",
-        "shape": "5927a4bf7a437dac809eb5a03e7dd3c3",
-        "fingerprint": "be403ee687b700c7d6c606801a8f2c0c"
+        "shape": "b8bfc66252d5ceca561fd0c4fdf86a1c",
+        "fingerprint": "4a9592f465584738ced3714efeb243e7"
       },
       "desktop:session-snapshot": {
         "capability": "sidebar",
-        "shape": "e686d3c6b093effb9533169bc9cfc706",
-        "fingerprint": "f47cf2386999ffde72967a7761e0993c"
+        "shape": "daeb3b82aa42db2ea8c82d5e94874629",
+        "fingerprint": "45601ac0ec42df53293fc9fb5a12d01d"
       },
       "desktop:session-snapshot-stale": {
         "capability": "sidebar",
@@ -498,8 +506,8 @@
       },
       "github:pr-status-event": {
         "capability": "pullRequestReads",
-        "shape": "ea2c0b796780a9da14fe8bb70c292106",
-        "fingerprint": "763d8ecdf690ba375bcc424cad41ce9f"
+        "shape": "82d805f49b009784d2d232d78828a423",
+        "fingerprint": "21bfc9239bf5834d121d09cadb92e1f9"
       },
       "github:request-fast-refresh": {
         "capability": "pullRequestReads",
@@ -528,13 +536,13 @@
       },
       "model-registry:get": {
         "capability": "composer",
-        "shape": "f6c4e4d8d3478946844e54aac69a2088",
-        "fingerprint": "cc4c964970e2950afeef8e85b2e5c5fe"
+        "shape": "464d4c252219195810b73613007729a8",
+        "fingerprint": "c4bb0b3ed18b221da10495ec16f6a966"
       },
       "plugin-catalog:list": {
         "capability": "pluginCatalog",
-        "shape": "7c4b93036038f30ff93220271a6c9c9f",
-        "fingerprint": "2231e014b924dfbfd27511ea26bfe35f"
+        "shape": "9cc9ce1ebb2a571066bb1e7203c86766",
+        "fingerprint": "5c686f4144331a1c1452dfffa116ebd5"
       },
       "sidebar-item-groups:create": {
         "capability": "organizeGroups",
@@ -612,8 +620,8 @@
       },
       "tracked-plans:updated": {
         "capability": "activityReads",
-        "shape": "476cacc38661c3a3b0ea2e316514027d",
-        "fingerprint": "ff7da2e8aefef803607b5690f42983db"
+        "shape": "17406468ace1eda74d09140a5c83a40b",
+        "fingerprint": "b855cfa1cdfd3ce1b631b757f2d62d9d"
       },
       "worktree-summary:generating": {
         "capability": "activityReads",
@@ -677,8 +685,8 @@
           "schemaVersion",
           "worktreeId"
         ],
-        "shape": "872eed86d1c8714c30ef8942d25b5e1b",
-        "fingerprint": "62b6df760f6cce1bd5d164910aa7c7e3"
+        "shape": "750a5dc448ecd38fb4a456d4410386fb",
+        "fingerprint": "72918bb94452a7079eefba9a86ecf38c"
       },
       "chat:command#chat.dismiss_attention": {
         "capability": "readState",
@@ -710,8 +718,8 @@
           "schemaVersion",
           "worktreeId"
         ],
-        "shape": "ef87667a28200614de86399357ee14dd",
-        "fingerprint": "08319c2eadffd0b068bd919e0a9126df"
+        "shape": "09ebdb1da2b3544934a235d4a0287c01",
+        "fingerprint": "88d8c4b9a47532df3430f99a2088b8d6"
       },
       "chat:command#chat.force_queued_message": {
         "capability": "queueRunNow",
@@ -799,6 +807,7 @@
         "capability": "settings",
         "fields": [
           "command",
+          "command.basedOnChatPlugins",
           "command.expectedPendingPlanExitRequestId",
           "command.patch",
           "command.tabId",
@@ -808,8 +817,8 @@
           "schemaVersion",
           "worktreeId"
         ],
-        "shape": "54b2e43bc71c06a04c0ea9e97c8e3709",
-        "fingerprint": "67ce2400238ee93a23ff8d37aeba42cd"
+        "shape": "2959754c71fc59826eb580af8fecac4a",
+        "fingerprint": "f19dfc63729ebff7e091203af5fda6f5"
       },
       "chat:command#chat.send_message": {
         "capability": "send",
@@ -827,8 +836,8 @@
           "schemaVersion",
           "worktreeId"
         ],
-        "shape": "9bb0f9c08d6b977033d66c2ee1299021",
-        "fingerprint": "6e0b073366d99ca16f95a7ccef2077b3"
+        "shape": "d4d3a57890b59f456d3d5de698e4310d",
+        "fingerprint": "26f5d389bc1f4ac954ccce8cbd1f9c50"
       },
       "chat:command#chat.set_queued_message_edit_lock": {
         "capability": "queueEdit",
@@ -865,11 +874,6 @@
     },
     "reviews": [
       {
-        "channel": "terminal:task-kill",
-        "fingerprint": "84ca05d55db5eaebf914995fde5424b2",
-        "reason": "Compatible (CAN-9478): the host answers a kill only once its queued close ran, so the handler returns a promise of the same empty reply. A close that never ran is refused with external.service_unavailable. A kill could already be refused (offline, input.not_accepted), and every controller release from 29 up handles this refusal the same way. Requests and the reply value are unchanged."
-      },
-      {
         "channel": "activity:list-live-bg-tasks",
         "fingerprint": "c45f4f2927abadba805b3a50be090bd0",
         "reason": "CAN-9441: an optional `runId` on a live task, a `wf_` run id from its launch receipt. Older controllers keep only the fields they know, so they ignore it."
@@ -880,11 +884,6 @@
         "reason": "CAN-9441: an optional `runId` on a live task, a `wf_` run id from its launch receipt. Older controllers keep only the fields they know, so they ignore it."
       },
       {
-        "channel": "chat:read-image-block",
-        "fingerprint": "d9e05b124f3833dce7ccce6d72a8c7a1",
-        "reason": "CAN-9639: a read the host's read limit turns away answers `{ busy: true }` instead of null. An older controller reads any reply without a string `dataUrl` as no image and shows the block as unavailable, as it did for null, so it ignores the busy answer."
-      },
-      {
         "channel": "activity:read-chat-workflow-agent-transcript",
         "fingerprint": "67a9ca38d07a3b60d49ddee6f0acb1df",
         "reason": "CAN-9791 adds one optional reply field, tooLarge: true, sent with no lines when the host's redacted transcript ends in a record past the paired window's 8 Mi characters. Additive: an older desktop's decoder (a zod object) strips the unknown key and reads no lines, so its card shows the agent's result preview, as it did when it refused such a reply; an older host never sends it."
@@ -893,6 +892,31 @@
         "channel": "activity:read-task-output",
         "fingerprint": "8709922cc28df1870080585b3f7c674c",
         "reason": "CAN-9783 adds an optional generation: a reply field naming the output file read, and a request field naming the file fromOffset came from. Additive: an older desktop's decoder (a zod object) strips the reply field, and this computer sends the request field only to a host whose reply carried a generation, so a host that would refuse it never receives it. A mismatch reads as the existing reset."
+      },
+      {
+        "channel": "approval:pending-requests",
+        "fingerprint": "b415848a8f6d8c2d8c2e33451ce452ba",
+        "reason": "Additive (CAN-9953): an approval request gains the optional flag offersBotAlwaysAllow, set only on a Bot's own routine change. Older computers ignore it (a paired chat copies a fixed list of fields without it) and show the same card with the same answers; older hosts never send it. Only a window at this computer shows the choice it offers. No existing field or required value changes."
+      },
+      {
+        "channel": "approval:request",
+        "fingerprint": "bb9344602b5cf57d600740d6e4f8fb82",
+        "reason": "Compatible (CAN-10760): a second push site, the card of an approval core-daemon opened itself. It sends the same `ApprovalRequestEvent` as the first, to this computer's window, and the push mirror passes it to paired computers as it does the first (CAN-9909). An older computer shows the same card and answers it the same way; an answer that carries a rule is refused."
+      },
+      {
+        "channel": "approval:respond",
+        "fingerprint": "b6c5e03284cbcb095c8af3bc980c7564",
+        "reason": "Additive (CAN-9953): an answer's decision gains the optional flag botAlwaysAllow, which no computer sends to another: only a window at this computer showing its own chat offers it, a paired chat's answer is rebuilt without it, and it is not on this channel's field list. A host on this release refuses a remote answer that carries it. Every answer another computer sends is unchanged."
+      },
+      {
+        "channel": "chat:active-sessions",
+        "fingerprint": "34f60affd753903461e906b0f54b8911",
+        "reason": "Legacy session rows project Persistent turn settings to ordinary High; controller capabilities and session identifiers keep the same shape."
+      },
+      {
+        "channel": "chat:cancel",
+        "fingerprint": "049ae2adf7d8fb179af4d6c15bcf9064",
+        "reason": "CAN-9909: the request gains the optional localStopId, which only matches this computer's own Stop to its own notice. The window sends it only for a chat on this computer, never to a paired one, and the host reads it only for its own window, so older computers never see it. The answer is unchanged."
       },
       {
         "channel": "chat:command#chat.answer_question",
@@ -906,8 +930,8 @@
       },
       {
         "channel": "chat:command#chat.edit_queued_message",
-        "fingerprint": "08319c2eadffd0b068bd919e0a9126df",
-        "reason": "Additive (CAN-7735, chat transient retry): the shared chat command types gain two optional fields, turnDispatch on the command result (set only for chat.send_message) and transientRetry on a chat's runtime summary. Older desktops ignore both. Requests and required fields are unchanged."
+        "fingerprint": "88d8c4b9a47532df3430f99a2088b8d6",
+        "reason": "CAN-11058: attachment promptKind widens to include 'issue:<provider>' (Linear is the only provider). Older computers never receive it: the host's controller projection (projectControllerHostOnly) sends 'issue:linear' to every remote controller as the legacy 'linear-ticket', which means the same thing, so an older desktop controller never reads the new kind in a reply or push. A one-window controller cannot attach a new issue (no issue search or reference-preview channel is a one-window channel), and an older host refuses a send or edit carrying the new kind. See the CAN-11058 section of docs/remote-control-protocol.md."
       },
       {
         "channel": "chat:command#chat.force_queued_message",
@@ -935,6 +959,11 @@
         "reason": "Additive (CAN-7735, chat transient retry): the shared chat command types gain two optional fields, turnDispatch on the command result (set only for chat.send_message) and transientRetry on a chat's runtime summary. Older desktops ignore both. Requests and required fields are unchanged."
       },
       {
+        "channel": "chat:command#chat.patch_tab_settings",
+        "fingerprint": "f19dfc63729ebff7e091203af5fda6f5",
+        "reason": "Additive (CAN-9908): the settings patch may carry basedOnChatPlugins, the plugin lists the picker opened on, beside the patch. A paired computer sends it only to a host that announces the pluginBase capability and leaves it out toward an older one, which saves the patch as before. An older controller sends none; its save is refused when it would drop a plugin it did not name. Any plugin change is refused while the computer can't read the chat's stored lists. Neither peer sends Persistent. The canonical host refuses effort changes that would replace a hidden Persistent choice and merges speed independently. Never sent to another computer (CAN-9909): the command gains the optional `startsUntrackedPlan`, with which a window on this computer says that closing a review starts a plan without a saved record. An older host refuses a command that carries it, so a window sends it only for its own computer's chats, where the app and its window have the same version. A window connected to another computer leaves it out and sends the same command as before. A one-window controller may not send it: ONE_WINDOW_CHAT_COMMAND_FIELDS does not list it. A host that gets it from a device ignores it. Compatible: Auto model routing was removed. An older controller may still offer Auto for a chat on this computer. The host refuses modelSelectionMode 'auto' and saves nothing, and the controller keeps the chat's model and shows that the change failed. Null, which clears an old Auto setting, is still accepted. This computer no longer sends the field, so an older host reads the same request."
+      },
+      {
         "channel": "chat:command#chat.set_queued_message_edit_lock",
         "fingerprint": "0e55f2c9e4a03a07b942dcda13c6f318",
         "reason": "Additive (CAN-7735, chat transient retry): the shared chat command types gain two optional fields, turnDispatch on the command result (set only for chat.send_message) and transientRetry on a chat's runtime summary. Older desktops ignore both. Requests and required fields are unchanged."
@@ -945,69 +974,24 @@
         "reason": "Additive (CAN-7735, chat transient retry): the shared chat command types gain two optional fields, turnDispatch on the command result (set only for chat.send_message) and transientRetry on a chat's runtime summary. Older desktops ignore both. Requests and required fields are unchanged."
       },
       {
-        "channel": "approval:pending-requests",
-        "fingerprint": "b415848a8f6d8c2d8c2e33451ce452ba",
-        "reason": "Additive (CAN-9953): an approval request gains the optional flag offersBotAlwaysAllow, set only on a Bot's own routine change. Older computers ignore it (a paired chat copies a fixed list of fields without it) and show the same card with the same answers; older hosts never send it. Only a window at this computer shows the choice it offers. No existing field or required value changes."
+        "channel": "chat:read-image-block",
+        "fingerprint": "d9e05b124f3833dce7ccce6d72a8c7a1",
+        "reason": "CAN-9639: a read the host's read limit turns away answers `{ busy: true }` instead of null. An older controller reads any reply without a string `dataUrl` as no image and shows the block as unavailable, as it did for null, so it ignores the busy answer."
       },
       {
-        "channel": "approval:request",
-        "fingerprint": "4bfabcdadeccf1d33989151c00da9524",
-        "reason": "Additive (CAN-9953): an approval request gains the optional flag offersBotAlwaysAllow, set only on a Bot's own routine change. Older computers ignore it (a paired chat copies a fixed list of fields without it) and show the same card with the same answers; older hosts never send it. Only a window at this computer shows the choice it offers. No existing field or required value changes."
-      },
-      {
-        "channel": "approval:respond",
-        "fingerprint": "b6c5e03284cbcb095c8af3bc980c7564",
-        "reason": "Additive (CAN-9953): an answer's decision gains the optional flag botAlwaysAllow, which no computer sends to another: only a window at this computer showing its own chat offers it, a paired chat's answer is rebuilt without it, and it is not on this channel's field list. A host on this release refuses a remote answer that carries it. Every answer another computer sends is unchanged."
-      },
-      {
-        "channel": "chat:active-sessions",
-        "fingerprint": "34f60affd753903461e906b0f54b8911",
-        "reason": "Legacy session rows project Persistent turn settings to ordinary High; controller capabilities and session identifiers keep the same shape."
-      },
-      {
-        "channel": "chat:command#chat.patch_tab_settings",
-        "fingerprint": "67ce2400238ee93a23ff8d37aeba42cd",
-        "reason": "Neither peer sends Persistent. The canonical host refuses effort changes that would replace a hidden Persistent choice and merges speed independently."
+        "channel": "github:pr-status-event",
+        "fingerprint": "21bfc9239bf5834d121d09cadb92e1f9",
+        "reason": "Pull request status gains optional additions, deletions and relatedPullRequests. Older readers ignore them and new readers show one PR without counts when absent."
       },
       {
         "channel": "model-registry:get",
-        "fingerprint": "cc4c964970e2950afeef8e85b2e5c5fe",
-        "reason": "CAN-10216 adds canopy-desktop-bot-triggers to ClientFeatureFlagKey, used by the optional model featureFlag annotation. No model uses this key; existing model values, requests and required reply fields are unchanged, so older controllers receive the same model data."
+        "fingerprint": "c4bb0b3ed18b221da10495ec16f6a966",
+        "reason": "Additive (CAN-11066): ClientFeatureFlagKey gains canopy-desktop-issue-tracker-jira for the optional model featureFlag annotation, and the optional feature flag snapshot adds it, which older readers ignore and older hosts omit. No model uses it. Requests, required fields and existing model values are unchanged. CAN-11170: ClientFeatureFlagKey gains canopy-shared-artifact-rename for the optional model featureFlag annotation, and the optional feature flag snapshot adds it, which older readers ignore and older hosts omit. No model uses it; requests, required fields and existing model values are unchanged. CAN-11267: ClientFeatureFlagKey gains canopy-desktop-phone-decisions for the optional model featureFlag annotation, and the optional feature flag snapshot adds it, which older readers ignore and older hosts omit. No model uses it; requests, required fields and existing model values are unchanged. Compatible: Auto model routing was removed, so ClientFeatureFlagKey loses canopy-shared-auto-model-routing for the optional model featureFlag annotation. No model used it. Requests, required fields and existing model values are unchanged."
       },
       {
-        "channel": "approval:auto-resolved",
-        "fingerprint": "b547b2de4a57b752eaccfe9e24b89a50",
-        "reason": "Additive (CAN-10563): the transcript block union gains the display-only live_share_presence block, and live_share_comment gains optional byOwner and continued. Both exist only in the owner's renderer, merged into its list; transcript storage refuses them and no host sends them on this channel, so deployed clients never receive either."
-      },
-      {
-        "channel": "chat:event",
-        "fingerprint": "13ba60a506575db1cd8de07bea33f07a",
-        "reason": "Additive (CAN-10563): the transcript block union gains the display-only live_share_presence block, and live_share_comment gains optional byOwner and continued. Both exist only in the owner's renderer, merged into its list; transcript storage refuses them and no host sends them on this channel, so deployed clients never receive either."
-      },
-      {
-        "channel": "chat:get-transcript-page",
-        "fingerprint": "32eece54d0b1d7efed88858551e01fbe",
-        "reason": "Additive (CAN-10563): the transcript block union gains the display-only live_share_presence block, and live_share_comment gains optional byOwner and continued. Both exist only in the owner's renderer, merged into its list; transcript storage refuses them and no host sends them on this channel, so deployed clients never receive either."
-      },
-      {
-        "channel": "chat:queue-get-snapshot",
-        "fingerprint": "9f8cbfa9d6e6063f87d70098127ae28e",
-        "reason": "Additive (CAN-10391): ChatAgentSentInfo gains an optional top-level botName, a custom Bot sender's stored name captured when the message was accepted, shown after that Bot is deleted. Older readers rebuild agentSent through parseChatAgentSentInfo and drop the key, showing \"Unknown Bot\" as before; requests from older peers are unchanged."
-      },
-      {
-        "channel": "chat:queue-updated",
-        "fingerprint": "c08bf096941e897d09fd9c72688d535e",
-        "reason": "Additive (CAN-10391): ChatAgentSentInfo gains an optional top-level botName, a custom Bot sender's stored name captured when the message was accepted, shown after that Bot is deleted. Older readers rebuild agentSent through parseChatAgentSentInfo and drop the key, showing \"Unknown Bot\" as before; requests from older peers are unchanged."
-      },
-      {
-        "channel": "desktop:session-snapshot",
-        "fingerprint": "f47cf2386999ffde72967a7761e0993c",
-        "reason": "Additive (CAN-10357, CAN-10391): BackgroundServiceStatus launch.privacy gains the code elevated_default_owner: a Windows host refused a folder or file Administrators owns, as an elevated run on Windows Server leaves it; an older computer's reader drops the unknown fact on its own and keeps the generic outage copy. ChatAgentSentInfo gains an optional top-level botName, a custom Bot sender's stored name captured when the message was accepted, shown after that Bot is deleted; older readers rebuild agentSent through parseChatAgentSentInfo and drop the key, showing \"Unknown Bot\" as before. Requests from older peers are unchanged."
-      },
-      {
-        "channel": "chat:command#chat.send_message",
-        "fingerprint": "6e0b073366d99ca16f95a7ccef2077b3",
-        "reason": "Additive (CAN-10391): ChatAgentSentInfo gains an optional top-level botName, a custom Bot sender's stored name captured when the message was accepted, shown after that Bot is deleted. Older readers rebuild agentSent through parseChatAgentSentInfo and drop the key, showing \"Unknown Bot\" as before; requests from older peers are unchanged."
+        "channel": "terminal:task-kill",
+        "fingerprint": "84ca05d55db5eaebf914995fde5424b2",
+        "reason": "Compatible (CAN-9478): the host answers a kill only once its queued close ran, so the handler returns a promise of the same empty reply. A close that never ran is refused with external.service_unavailable. A kill could already be refused (offline, input.not_accepted), and every controller release from 29 up handles this refusal the same way. Requests and the reply value are unchanged."
       },
       {
         "channel": "tracked-plans:list",
@@ -1021,30 +1005,216 @@
       },
       {
         "channel": "tracked-plans:updated",
-        "fingerprint": "ff7da2e8aefef803607b5690f42983db",
-        "reason": "Additive (CAN-9910): a tracked plan's share state gains an optional ownerAccountId, the Canopy Cloud account that created the hosted share, so a share is never synced or unshared under another account. Older readers ignore the key, requests from older peers are unchanged, and a plan without it behaves as before."
+        "fingerprint": "b855cfa1cdfd3ce1b631b757f2d62d9d",
+        "reason": "CAN-9908 moves the plan file update publisher to the daemon route. The host still sends projectId, worktreeId and plan. It validates the daemon record as TrackedPlanData before sending, so older controllers receive the same fields and need no new handling. The optional share ownerAccountId is ignored by older readers (CAN-9910)."
+      },
+      {
+        "channel": "approval:auto-resolved",
+        "fingerprint": "1adf7d2f19023040d21597be08d138c0",
+        "reason": "CAN-8408: only the shared chat message type changes: it gains the optional host-only mark `scopedCaller`, on a message sent by an approved caller that is not the desktop. This channel's `resolutionMessage` is a system notice this computer writes itself, never a sent message, so it never carries the mark and what controllers receive is unchanged. Additive (CAN-10878): the transcript block union gains session_restart_info, a display-only system row the host commits when a Primary chat drops its expired provider session in place. Only the host writes it; controllers never send it. Deployed web clients drop the unknown session_restart origin-marker part, older paired desktops show the row as their unsupported-block placeholder (\"Open this on the paired computer to see it.\"), and older hosts never write it. Additive (CAN-9909): a chat message gains the optional host-only mark `voiceHandoff`. Every push and reply a controller receives drops it (controller-host-only.ts), and controllers never send it. CAN-11058: attachment promptKind widens to include 'issue:<provider>' (Linear is the only provider). Older computers never receive it: the host's controller projection (projectControllerHostOnly) sends 'issue:linear' to every remote controller as the legacy 'linear-ticket', which means the same thing, so an older desktop controller never reads the new kind in a reply or push. A one-window controller cannot attach a new issue (no issue search or reference-preview channel is a one-window channel), and an older host refuses a send or edit carrying the new kind. See the CAN-11058 section of docs/remote-control-protocol.md. This channel changed only because its types embed chat transcript or tab types that carry promptKind. Additive (CAN-9911): a chat message gains the optional host-only mark `botModeOriginsUnrecorded`, set when a workflow or an agent sent it without saying which Bots started its work. Every push and reply a controller receives drops it (controller-host-only.ts), and controllers never send it. Additive (CAN-9908): a chat message gains the optional host-only mark `continuesAutomated`. Every push and reply a controller receives drops it (controller-host-only.ts), and controllers never send it. Additive (PR #17744): a saved chat message and the message request gain the optional `writtenByPerson`, which records that a person wrote the message. This channel's `resolutionMessage` is a system notice this computer writes itself, so it never carries the field. Additive (PR #17639): a login failure in a chat can name one more recovery, `claude_mcp`, a login to a server in Claude Code's own settings, and the shared entry reference gains `claude-code-mcp`. This channel's `resolutionMessage` is a system notice this computer writes itself, so it never carries either."
+      },
+      {
+        "channel": "chat:event",
+        "fingerprint": "1cf877e393f34cb8f3f132dc6328ca5e",
+        "reason": "Compatible: a transcript page, and the page a stored tab embeds (`transcriptWindow`), gain the optional `turnDiffs` (CAN-9908) and `hiddenUserMessages` (CAN-9905). Main adds `turnDiffs` only to a page one of this computer's own windows reads, never for a paired device. `hiddenUserMessages` holds positions and times, no text. Older controllers ignore both, and an older host sends neither. CAN-8408: a chat message gains the optional host-only mark `scopedCaller`, on one sent by an approved caller that is not the desktop. No production code makes such a caller yet. Every push and reply a controller receives drops the mark from each message (controller-host-only.ts), so controllers on any release never see it, and they never send it: requests and all other reply data are unchanged. This computer also pushes the usage-limit, accepted-prompt and error events for chats core-daemon owns (CAN-9905, CAN-9908): the events are ones every release already gets on this channel, so only the number of places that send them changes. Additive (CAN-10878): the transcript block union gains session_restart_info, a display-only system row the host commits when a Primary chat drops its expired provider session in place. Only the host writes it; controllers never send it. Deployed web clients drop the unknown session_restart origin-marker part, older paired desktops show the row as their unsupported-block placeholder (\"Open this on the paired computer to see it.\"), and older hosts never write it. The changed-files record of a turn (CAN-9908) is a push site of its own that this check could not see before. It goes only to this computer's own windows: a remote controller's bridge window is skipped, so what controllers receive is unchanged. Web Remote Control's live replies for chats core-daemon owns (CAN-9910) are one more push site. They go only to a paired web session, as event types its released client already reads, under the saved message's own ID. The host's internal `committed` field is dropped before the event leaves, and paired desktops, phones and hosted sessions never get these events. Additive (CAN-9909): a chat message gains the optional host-only mark `voiceHandoff`. Every push and reply a controller receives drops it (controller-host-only.ts), and controllers never send it. CAN-11058: attachment promptKind widens to include 'issue:<provider>' (Linear is the only provider). Older computers never receive it: the host's controller projection (projectControllerHostOnly) sends 'issue:linear' to every remote controller as the legacy 'linear-ticket', which means the same thing, so an older desktop controller never reads the new kind in a reply or push. A one-window controller cannot attach a new issue (no issue search or reference-preview channel is a one-window channel), and an older host refuses a send or edit carrying the new kind. See the CAN-11058 section of docs/remote-control-protocol.md. The billing-route event `canopy_ai_credits_routing` gains two push sites (CAN-9913): when a window of this computer declares its chat interest, and when core-daemon runs a turn on the person's own login. The event type and its fields are unchanged. The interest site skips a remote controller's bridge window. The push mirror sees what the main window gets, but when core-daemon owns chats the host drops this event type for paired computers (cutProviderEventFor), so what they receive is unchanged. Releases 1.28.1 and 1.36.1 already read an event of this type with the same fields. Removed send (CAN-9908): the desktop main process no longer sends a `Cancelled` result when it archives a running chat. Built apps never reached that send: core-daemon archives the chat, and main's old path was refused before it got there. No event type or field changes, and every remaining send keeps its shape, so what controllers on any release receive is unchanged. Removed send (CAN-9908): the desktop main process loses the place that announced a saved prompt for a cloud-started turn it ran itself, because main no longer runs those turns. Nothing is added. Another place in main still sends the same event type with every field the removed one had, and the same message type, so controllers on any release meet no new or changed event. Additive (CAN-9911): a chat message gains the optional host-only mark `botModeOriginsUnrecorded`, set when a workflow or an agent sent it without saying which Bots started its work. Every push and reply a controller receives drops it (controller-host-only.ts), and controllers never send it. New event type (CAN-9908): `canopy_chat_notice` carries only `type` and `text`, and tells the person why a message waits or that a delegate result was lost. It replaces an `error` event that wrongly ended the running turn. Released browser clients show any event with `text` as a finished message, so they show it. The host never sends it to phones. A paired desktop on an older release turns an event type it does not know into an empty dropped event: its chat state is unchanged, but it does not show the notice. The computer that runs the chat still shows it in its window and as a system notification. Controllers never send it. Removed sends (CAN-9909): deleting Electron main's own chat turn runners removes the old main-hosted `chat:event` push sites; nothing is added, and every remaining send keeps a shape it already had. `canopy_user_prompt` is no longer sent on this channel, as was already so for turns core-daemon runs. Controllers on any release meet no new or incompatible event. Additive (CAN-9908): a chat message gains the optional host-only mark `continuesAutomated`. Every push and reply a controller receives drops it (controller-host-only.ts), and controllers never send it. Additive (PR #17744): a saved chat message and the message request gain the optional `writtenByPerson`, which records that a person wrote the message. The host drops it from every message and request in the replies and pushes a controller gets (controller-host-only.ts). Controllers send nothing on this channel. Additive (PR #17639): a login failure in a chat can name one more recovery, `claude_mcp`, a login to a server in Claude Code's own settings. Desktops at v1.36.2 check each failure's recovery (isAuthDependencyFailureShape) and drop one they don't know, so they show the tool call without a login card. Every other field reads as before."
+      },
+      {
+        "channel": "chat:get-transcript-page",
+        "fingerprint": "0b3b7e2e2a390e021c133102fa207bd9",
+        "reason": "Compatible: a transcript page, and the page a stored tab embeds (`transcriptWindow`), gain the optional `turnDiffs` (CAN-9908) and `hiddenUserMessages` (CAN-9905). Main adds `turnDiffs` only to a page one of this computer's own windows reads, never for a paired device. `hiddenUserMessages` holds positions and times, no text. Older controllers ignore both, and an older host sends neither. CAN-8408: a chat message gains the optional host-only mark `scopedCaller`, on one sent by an approved caller that is not the desktop. No production code makes such a caller yet. Every push and reply a controller receives drops the mark from each message (controller-host-only.ts), so controllers on any release never see it, and they never send it: requests and all other reply data are unchanged. Additive (CAN-10878): the transcript block union gains session_restart_info, a display-only system row the host commits when a Primary chat drops its expired provider session in place. Only the host writes it; controllers never send it. Deployed web clients drop the unknown session_restart origin-marker part, older paired desktops show the row as their unsupported-block placeholder (\"Open this on the paired computer to see it.\"), and older hosts never write it. Additive (CAN-9909): a chat message gains the optional host-only mark `voiceHandoff`. Every push and reply a controller receives drops it (controller-host-only.ts), and controllers never send it. CAN-11058: attachment promptKind widens to include 'issue:<provider>' (Linear is the only provider). Older computers never receive it: the host's controller projection (projectControllerHostOnly) sends 'issue:linear' to every remote controller as the legacy 'linear-ticket', which means the same thing, so an older desktop controller never reads the new kind in a reply or push. A one-window controller cannot attach a new issue (no issue search or reference-preview channel is a one-window channel), and an older host refuses a send or edit carrying the new kind. See the CAN-11058 section of docs/remote-control-protocol.md. Additive (CAN-9911): a chat message gains the optional host-only mark `botModeOriginsUnrecorded`, set when a workflow or an agent sent it without saying which Bots started its work. Every push and reply a controller receives drops it (controller-host-only.ts), and controllers never send it. Additive (CAN-9908): a chat message gains the optional host-only mark `continuesAutomated`. Every push and reply a controller receives drops it (controller-host-only.ts), and controllers never send it. Additive (PR #17744): a saved chat message and the message request gain the optional `writtenByPerson`, which records that a person wrote the message. The host drops it from every message and request in the replies and pushes a controller gets (controller-host-only.ts). The request is unchanged. Additive (PR #17639): a login failure in a chat can name one more recovery, `claude_mcp`, a login to a server in Claude Code's own settings. Desktops at v1.36.2 check each failure's recovery (isAuthDependencyFailureShape) and drop one they don't know, so they show the tool call without a login card. Every other field reads as before."
       },
       {
         "channel": "chat:load-tabs",
-        "fingerprint": "b283a79eeb11d3163f3ff7546ebfcc2b",
-        "reason": "Additive (CAN-9910): a chat send request, and the queued input row that keeps it, gains an optional host-only nativeAutomationScheduleId (the schedule a native automation send belongs to, so its rollback hold is rechecked after a restart), and host-side chat command options gain an optional in-process beforeCommit check. Main sets both only for its own automation sends and strips nativeAutomationScheduleId from untrusted controller input, so controllers never send it, older readers ignore the key, and rows without it behave as before."
-      },
-      {
-        "channel": "chat:command#chat.create_tab",
-        "fingerprint": "62b6df760f6cce1bd5d164910aa7c7e3",
-        "reason": "Additive (CAN-9910): a chat send request, and the queued input row that keeps it, gains an optional host-only nativeAutomationScheduleId (the schedule a native automation send belongs to, so its rollback hold is rechecked after a restart), and host-side chat command options gain an optional in-process beforeCommit check. Main sets both only for its own automation sends and strips nativeAutomationScheduleId from untrusted controller input, so controllers never send it, older readers ignore the key, and rows without it behave as before."
-      },
-      {
-        "channel": "chat:get-state",
-        "fingerprint": "35c619fbf5f939c8d203ec04dea926e8",
-        "reason": "Additive (no ticket, PR #15100): the chat runtime turn record gains an optional endedTurnInputs list, the input ids of its last 32 ended turns that had any, so the host can place a wake-up or background task an earlier turn started when deciding Bot mode limits. Controllers never read the turn record's fields, the web and mobile clients ignore unknown fields, and older hosts simply omit it."
+        "fingerprint": "36a26110252af1adb6ccfc67abf803bd",
+        "reason": "Additive (CAN-9907). The new optional tab fields (hookTerminalPrompt, terminalPlanDeliveries, a queued row's terminalPlan and startFreshSession, the transcript window's hiddenUserMessages and turnDiffs, the move ID of an ad hoc migration) are for this computer's own processes: the host keeps only the fields listed in paired-chat-fields.ts, which lists none of them, so no controller receives them. Additive (CAN-9909): a chat message gains the optional host-only mark `voiceHandoff`. Every push and reply a controller receives drops it (controller-host-only.ts), and controllers never send it. CAN-11058: attachment promptKind widens to include 'issue:<provider>' (Linear is the only provider). Older computers never receive it: the host's controller projection (projectControllerHostOnly) sends 'issue:linear' to every remote controller as the legacy 'linear-ticket', which means the same thing, so an older desktop controller never reads the new kind in a reply or push. A one-window controller cannot attach a new issue (no issue search or reference-preview channel is a one-window channel), and an older host refuses a send or edit carrying the new kind. See the CAN-11058 section of docs/remote-control-protocol.md. This channel changed only because its types embed chat transcript or tab types that carry promptKind. Additive (CAN-9909): the message request these types embed gains the optional `billing`, with which the desktop window states who pays. No controller receives it: the host keeps only the fields listed in paired-chat-fields.ts, which doesn't list it. Additive (CAN-9911): a chat message gains the optional host-only mark `botModeOriginsUnrecorded`, set when a workflow or an agent sent it without saying which Bots started its work. Every push and reply a controller receives drops it (controller-host-only.ts), and controllers never send it. Additive (CAN-9911): a queued send request gains the optional host-only mark `botModeOriginsUnrecorded`, set when a schedule's run can't show who started it. Every push and reply a controller receives drops it (controller-host-only.ts), and the host refuses it on input from outside (untrusted-input.ts). Additive (CAN-9907): a scheduled send's `automationDispatch` gains the optional `scheduleId`, the automation it belongs to. No controller receives it: the host keeps only the fields listed in paired-chat-fields.ts, which lists neither. Additive (CAN-9909): a chat tab gains the optional host-only field `guessedSdkSessionId`, which marks a saved session that may belong to another agent. The host keeps only the fields listed in paired-chat-fields.ts, which does not list it, so no controller receives it. Additive (CAN-9908): a chat message gains the optional host-only mark `continuesAutomated`. Every push and reply a controller receives drops it (controller-host-only.ts), and controllers never send it. Compatible: Auto model routing was removed, so a chat tab loses the optional modelSelectionMode and autoRoutedModels, and a message its optional modelRouting. The host keeps only the fields listed in paired-chat-fields.ts, which no longer lists modelSelectionMode and never listed the others. An older controller reads a missing modelSelectionMode as a chat on its saved model, which is what the host runs. Removal of Code Graph: the chat tool family 'graph' and the optional turn count graphCount are gone. This computer no longer sends either, and older readers treat both as absent. A transcript from an older host can still carry 'graph'; a reader drops a family it does not know and names the tool from its tool name. Additive (PR #17744): a saved chat message and the message request gain the optional `writtenByPerson`, which records that a person wrote the message. The host drops it from every message and request in the replies and pushes a controller gets (controller-host-only.ts). The request is unchanged. Additive (PR #17639): a login failure in a chat can name one more recovery, `claude_mcp`, a login to a server in Claude Code's own settings. Desktops at v1.36.2 check each failure's recovery (isAuthDependencyFailureShape) and drop one they don't know, so they show the tool call without a login card. Every other field reads as before."
       },
       {
         "channel": "chat:state-changed",
-        "fingerprint": "be403ee687b700c7d6c606801a8f2c0c",
-        "reason": "Additive (no ticket, PR #15100): the chat runtime turn record gains an optional endedTurnInputs list, the input ids of its last 32 ended turns that had any, so the host can place a wake-up or background task an earlier turn started when deciding Bot mode limits. Controllers never read the turn record's fields, the web and mobile clients ignore unknown fields, and older hosts simply omit it."
+        "fingerprint": "4a9592f465584738ced3714efeb243e7",
+        "reason": "Additive (CAN-9907). The new optional tab fields (hookTerminalPrompt, terminalPlanDeliveries, a queued row's terminalPlan and startFreshSession, the transcript window's hiddenUserMessages and turnDiffs, the move ID of an ad hoc migration) are for this computer's own processes: the host keeps only the fields listed in paired-chat-fields.ts, which lists none of them, so no controller receives them. The same holds for a metadata patch and a runtime patch. Additive (CAN-9909): a chat message gains the optional host-only mark `voiceHandoff`. Every push and reply a controller receives drops it (controller-host-only.ts), and controllers never send it. CAN-11058: attachment promptKind widens to include 'issue:<provider>' (Linear is the only provider). Older computers never receive it: the host's controller projection (projectControllerHostOnly) sends 'issue:linear' to every remote controller as the legacy 'linear-ticket', which means the same thing, so an older desktop controller never reads the new kind in a reply or push. A one-window controller cannot attach a new issue (no issue search or reference-preview channel is a one-window channel), and an older host refuses a send or edit carrying the new kind. See the CAN-11058 section of docs/remote-control-protocol.md. Additive (CAN-9909): the message request these types embed gains the optional `billing`, with which the desktop window states who pays. No controller receives it: the host keeps only the fields listed in paired-chat-fields.ts, which doesn't list it. Additive (CAN-9911): a chat message gains the optional host-only mark `botModeOriginsUnrecorded`, set when a workflow or an agent sent it without saying which Bots started its work. Every push and reply a controller receives drops it (controller-host-only.ts), and controllers never send it. Additive (CAN-9911): a queued send request gains the optional host-only mark `botModeOriginsUnrecorded`, set when a schedule's run can't show who started it. Every push and reply a controller receives drops it (controller-host-only.ts), and the host refuses it on input from outside (untrusted-input.ts). Additive (CAN-9907): a scheduled send's `automationDispatch` gains the optional `scheduleId`, the automation it belongs to. No controller receives it: the host keeps only the fields listed in paired-chat-fields.ts, which lists neither. Additive (CAN-9909): a chat tab gains the optional host-only field `guessedSdkSessionId`, which marks a saved session that may belong to another agent. The host keeps only the fields listed in paired-chat-fields.ts, which does not list it, so no controller receives it. Additive (CAN-9908): a chat message gains the optional host-only mark `continuesAutomated`. Every push and reply a controller receives drops it (controller-host-only.ts), and controllers never send it. Compatible: Auto model routing was removed, so a chat tab loses the optional modelSelectionMode and autoRoutedModels, and a message its optional modelRouting. The host keeps only the fields listed in paired-chat-fields.ts, which no longer lists modelSelectionMode and never listed the others. An older controller reads a missing modelSelectionMode as a chat on its saved model, which is what the host runs. The same holds for a metadata patch. Removal of Code Graph: the chat tool family 'graph' and the optional turn count graphCount are gone. This computer no longer sends either, and older readers treat both as absent. A transcript from an older host can still carry 'graph'; a reader drops a family it does not know and names the tool from its tool name. Additive (PR #17744): a saved chat message and the message request gain the optional `writtenByPerson`, which records that a person wrote the message. The host drops it from every message and request in the replies and pushes a controller gets (controller-host-only.ts). Controllers send nothing on this channel. Additive (PR #17639): a login failure in a chat can name one more recovery, `claude_mcp`, a login to a server in Claude Code's own settings. Desktops at v1.36.2 check each failure's recovery (isAuthDependencyFailureShape) and drop one they don't know, so they show the tool call without a login card. Every other field reads as before."
+      },
+      {
+        "channel": "chat:command#chat.create_tab",
+        "fingerprint": "72918bb94452a7079eefba9a86ecf38c",
+        "reason": "Additive (CAN-9907): only the tab types the command shares changed, by the optional fields reviewed for chat:get-state. A controller may still send only type, tabId, model, planMode and pluginSelections, whose types are unchanged, so an older host reads the same request. Additive (CAN-9909): a chat message gains the optional host-only mark `voiceHandoff`. Every push and reply a controller receives drops it (controller-host-only.ts), and controllers never send it. CAN-11058: attachment promptKind widens to include 'issue:<provider>' (Linear is the only provider). Older computers never receive it: the host's controller projection (projectControllerHostOnly) sends 'issue:linear' to every remote controller as the legacy 'linear-ticket', which means the same thing, so an older desktop controller never reads the new kind in a reply or push. A one-window controller cannot attach a new issue (no issue search or reference-preview channel is a one-window channel), and an older host refuses a send or edit carrying the new kind. See the CAN-11058 section of docs/remote-control-protocol.md. This channel changed only because its types embed chat transcript or tab types that carry promptKind. Additive (CAN-9909): the message request these types embed gains the optional `billing`, with which the desktop window states who pays. No controller receives it: the host keeps only the fields listed in paired-chat-fields.ts, which doesn't list it. A controller may not send it in this command either. Additive (CAN-9911): a chat message gains the optional host-only mark `botModeOriginsUnrecorded`, set when a workflow or an agent sent it without saying which Bots started its work. Every push and reply a controller receives drops it (controller-host-only.ts), and controllers never send it. Additive (CAN-9911): a queued send request gains the optional host-only mark `botModeOriginsUnrecorded`, set when a schedule's run can't show who started it. Every push and reply a controller receives drops it (controller-host-only.ts), and the host refuses it on input from outside (untrusted-input.ts). Additive (CAN-9907): the command gains the optional `activate`, with which the desktop window saves a waiting hook's new chat without selecting it. No controller sends it, because one-window controllers may still send only the fields named above (ONE_WINDOW_CHAT_COMMAND_FIELDS) and a host refuses any other. A command without it selects the new chat as before. Additive (CAN-9907): a scheduled send's `automationDispatch` gains the optional `scheduleId`, the automation it belongs to. No controller sends it: ONE_WINDOW_CHAT_COMMAND_FIELDS does not list `automationDispatch`, so it is refused in a one-window command. Additive (CAN-9909): only the tab types the command shares changed, by the optional host-only field `guessedSdkSessionId`. No controller sends it: ONE_WINDOW_CHAT_COMMAND_FIELDS does not list it, so a host refuses it in a one-window command. Additive (CAN-9908): a chat message gains the optional host-only mark `continuesAutomated`. Every push and reply a controller receives drops it (controller-host-only.ts), and controllers never send it. Compatible: only the tab types the command shares changed, by the optional Auto fields reviewed for chat:get-state. One-window controllers never could send them in this command. Removal of Code Graph: the chat tool family 'graph' and the optional turn count graphCount are gone. This computer no longer sends either, and older readers treat both as absent. A transcript from an older host can still carry 'graph'; a reader drops a family it does not know and names the tool from its tool name. Additive (PR #17744): a saved chat message and the message request gain the optional `writtenByPerson`, which records that a person wrote the message. The host drops it from every message and request in the replies and pushes a controller gets (controller-host-only.ts). A controller can't send it in this command: ONE_WINDOW_CHAT_COMMAND_FIELDS doesn't list it. Additive (PR #17639): a login failure in a chat can name one more recovery, `claude_mcp`, a login to a server in Claude Code's own settings. Only the tab types this command shares changed. A controller can't send saved messages in it: ONE_WINDOW_CHAT_COMMAND_FIELDS doesn't list them."
+      },
+      {
+        "channel": "activity:file-diff",
+        "fingerprint": "2b9c4d6a70b9db8021378e88dac5bed4",
+        "reason": "Compatible (CAN-9907): the host now marks the diff text and image previews as checked for secrets with a type that exists only at compile time. The fields, their JSON types and the request are unchanged, so clients already in use read the reply as before."
+      },
+      {
+        "channel": "chat:command#chat.send_message",
+        "fingerprint": "26f5d389bc1f4ac954ccce8cbd1f9c50",
+        "reason": "Additive (CAN-11096): the Orchestrator's UI state snapshot gains two optional home fields, issueProviderId (the tracker of the start-work issue) and issuePickerOpen (the issue picker's state under its provider-neutral name). linearPickerOpen is still sent with the same value. The snapshot is passed to the Orchestrator as it is and nothing validates its fields, so older hosts and controllers ignore the new ones. Additive (CAN-9907): a scheduled send's `automationDispatch` gains the optional `scheduleId`, the automation it belongs to. No controller sends it: ONE_WINDOW_CHAT_COMMAND_FIELDS does not list `automationDispatch`, so it is refused in a one-window command. Compatible: Auto model routing was removed, so the message request these types embed loses the optional modelSelectionMode. No one-window controller could send it: ONE_WINDOW_CHAT_COMMAND_FIELDS does not list it, so a host refuses it in this command. Removal of Code Graph: the chat tool family 'graph' and the optional turn count graphCount are gone. This computer no longer sends either, and older readers treat both as absent. A transcript from an older host can still carry 'graph'; a reader drops a family it does not know and names the tool from its tool name. CAN-11468. ONE_WINDOW_CHAT_COMMAND_FIELDS excludes hiddenContext on both versions, so a send cannot include the narrowed UI snapshot. The paired tab projection omits inputDelivery. No command field or reply value used by an older computer changed."
+      },
+      {
+        "channel": "chat:get-state",
+        "fingerprint": "f4a9552129b079e17510cb037dd619de",
+        "reason": "Additive (CAN-11096): the Orchestrator's UI state snapshot gains two optional home fields, issueProviderId (the tracker of the start-work issue) and issuePickerOpen (the issue picker's state under its provider-neutral name). linearPickerOpen is still sent with the same value. The snapshot is passed to the Orchestrator as it is and nothing validates its fields, so older hosts and controllers ignore the new ones. Additive (CAN-9911): a chat message gains the optional host-only mark `botModeOriginsUnrecorded`, set when a workflow or an agent sent it without saying which Bots started its work. Every push and reply a controller receives drops it (controller-host-only.ts), and controllers never send it. Additive (CAN-9911): a queued send request gains the optional host-only mark `botModeOriginsUnrecorded`, set when a schedule's run can't show who started it. Every push and reply a controller receives drops it (controller-host-only.ts), and the host refuses it on input from outside (untrusted-input.ts). A queued message gains another `waitingReason` value, `usage_limit` (CAN-9909), shown only, as `desktop_app` is: the web decoder drops a value it does not know, phones show it as a plain label, and an older paired desktop shows the row with no reason. A queued message gains `waitingReason` value `settings_variables` (CAN-9908), shown only: the web decoder drops a value it does not know, and an older paired computer shows the row with no reason. A queued message gains `waitingReason` values `gateway_settings` and `model_needed` (CAN-9908), shown only: the web decoder drops a value it does not know, and an older paired computer shows the row with no reason. CAN-9908 adds the display-only waitingReason `billing_check` to queued messages. Older web clients drop unknown reasons, older desktops show the row without a reason and phones can label the value. Requests are unchanged. Additive (CAN-9909): queued message rows gain an optional heldUntilRetry: true, for a message that waits for AI Credits and goes out only when a person presses Try again. Only the host writes it, and no request carries it. Older readers ignore it and show the row as before, without that button; newer readers show the old row when an older host leaves it out. Additive (CAN-9907): a scheduled send's `automationDispatch` gains the optional `scheduleId`, the automation it belongs to. No controller receives it: the host keeps only the fields listed in paired-chat-fields.ts, which lists neither. A queued message gains two more `waitingReason` values (CAN-9909), `terminal_view` and `terminal_turn`, for a message that waits for Claude Code's terminal in its chat. They are shown only, as `desktop_app` is: the web decoder drops a value it does not know, and an older paired desktop shows the row with no reason. Requests are unchanged. Additive (CAN-9909): a chat tab gains the optional host-only field `guessedSdkSessionId`, which marks a saved session that may belong to another agent. The host keeps only the fields listed in paired-chat-fields.ts, which does not list it, so no controller receives it. Additive (CAN-9908): a chat message gains the optional host-only mark `continuesAutomated`. Every push and reply a controller receives drops it (controller-host-only.ts), and controllers never send it. A queued message gains one more `waitingReason` value (CAN-9908), `plan_mode`, for a message that waits until plan mode is off because Codex can't use the chat's MCP servers in it. It is shown only, as `desktop_app` is: the web decoder drops a value it does not know, and an older paired desktop shows the row with no reason. Requests are unchanged. A queued message gains one more `waitingReason` value (CAN-9908), `sign_in_check`, for a message that waits until the host knows if the agent is signed in. It is shown only, as `desktop_app` is: the web decoder drops a value it does not know, and an older paired desktop shows the row with no reason. Requests are unchanged. Compatible: Auto model routing was removed, so a chat tab loses the optional modelSelectionMode and autoRoutedModels, and a message its optional modelRouting. The host keeps only the fields listed in paired-chat-fields.ts, which no longer lists modelSelectionMode and never listed the others. An older controller reads a missing modelSelectionMode as a chat on its saved model, which is what the host runs. A queued message gains one more `waitingReason` value (CAN-9908), `worktree_setup`, for a message that waits until its new worktree is ready. It is shown only, as `desktop_app` is: the web decoder drops a value it does not know, and an older paired desktop shows the row with no reason. Requests are unchanged. Additive (CAN-9909): queued message rows gain the waitingReason 'turn_limit' for a message that waits because the maximum number of chats is running. It is shown only: readers drop a reason they don't know and show the row without one. The request is unchanged. Removal of Code Graph: the chat tool family 'graph' and the optional turn count graphCount are gone. This computer no longer sends either, and older readers treat both as absent. A transcript from an older host can still carry 'graph'; a reader drops a family it does not know and names the tool from its tool name. Additive (PR #17744): a saved chat message and the message request gain the optional `writtenByPerson`, which records that a person wrote the message. The host drops it from every message and request in the replies and pushes a controller gets (controller-host-only.ts). The request is unchanged. CAN-11468. Neither side sends a page selector in this read. The only affected type is nested in the tab inputDelivery ledger, which cutPairedChatState omits for paired computers. Older transcript tool calls still load as text. Additive (PR #17639): a login failure in a chat can name one more recovery, `claude_mcp`, a login to a server in Claude Code's own settings. Desktops at v1.36.2 check each failure's recovery (isAuthDependencyFailureShape) and drop one they don't know, so they show the tool call without a login card. Every other field reads as before."
+      },
+      {
+        "channel": "chat:queue-get-snapshot",
+        "fingerprint": "75f352f688b774b146a22d3bb6b7b6ec",
+        "reason": "Compatible: a queued message gains another `waitingReason` value, `desktop_app` (CAN-9909), shown only: the web decoder drops a value it does not know, and an older paired desktop shows the row with no reason. The request is unchanged. A queued message gains four more `waitingReason` values (CAN-9905), `policy_unavailable`, `approval_unavailable`, `voice_approval` and `pairing_unavailable`, shown only, as `desktop_app` is: the web decoder drops a value it does not know, and an older paired desktop shows the row with no reason. Additive (CAN-11026): queued message rows gain an optional queueStall { reason, canStartNow? }, why an idle chat's queue hasn't started for 30 seconds. Older readers ignore it and show the queue as before; readers drop reasons they don't know, and Start now reuses chat.queue.force. Additive (CAN-11017): queued message rows gain the waitingReason 'memory' for sends held while main's memory is high, and scheduled activities gain an optional memoryHold { scheduledFor, since }. Older readers drop reasons and fields they don't know and show the row as queued; Start now reuses chat.queue.force, and the host refuses it for any held row but the oldest. CAN-11058: attachment promptKind widens to include 'issue:<provider>' (Linear is the only provider). Older computers never receive it: the host's controller projection (projectControllerHostOnly) sends 'issue:linear' to every remote controller as the legacy 'linear-ticket', which means the same thing, so an older desktop controller never reads the new kind in a reply or push. A one-window controller cannot attach a new issue (no issue search or reference-preview channel is a one-window channel), and an older host refuses a send or edit carrying the new kind. See the CAN-11058 section of docs/remote-control-protocol.md. A queued message gains another `waitingReason` value, `usage_limit` (CAN-9909), shown only, as `desktop_app` is: the web decoder drops a value it does not know, phones show it as a plain label, and an older paired desktop shows the row with no reason. A queued message gains `waitingReason` value `settings_variables` (CAN-9908), shown only: the web decoder drops a value it does not know, and an older paired computer shows the row with no reason. A queued message gains `waitingReason` values `gateway_settings` and `model_needed` (CAN-9908), shown only: the web decoder drops a value it does not know, and an older paired computer shows the row with no reason. CAN-9908 adds the display-only waitingReason `billing_check` to queued messages. Older web clients drop unknown reasons, older desktops show the row without a reason and phones can label the value. Requests are unchanged. Additive (CAN-9909): queued message rows gain an optional heldUntilRetry: true, for a message that waits for AI Credits and goes out only when a person presses Try again. Only the host writes it, and no request carries it. Older readers ignore it and show the row as before, without that button; newer readers show the old row when an older host leaves it out. A queued message gains two more `waitingReason` values (CAN-9909), `terminal_view` and `terminal_turn`, for a message that waits for Claude Code's terminal in its chat. They are shown only, as `desktop_app` is: the web decoder drops a value it does not know, and an older paired desktop shows the row with no reason. Requests are unchanged. A queued message gains one more `waitingReason` value (CAN-9908), `plan_mode`, for a message that waits until plan mode is off because Codex can't use the chat's MCP servers in it. It is shown only, as `desktop_app` is: the web decoder drops a value it does not know, and an older paired desktop shows the row with no reason. Requests are unchanged. A queued message gains one more `waitingReason` value (CAN-9908), `sign_in_check`, for a message that waits until the host knows if the agent is signed in. It is shown only, as `desktop_app` is: the web decoder drops a value it does not know, and an older paired desktop shows the row with no reason. Requests are unchanged. A queued message gains one more `waitingReason` value (CAN-9908), `worktree_setup`, for a message that waits until its new worktree is ready. It is shown only, as `desktop_app` is: the web decoder drops a value it does not know, and an older paired desktop shows the row with no reason. Requests are unchanged. Additive (CAN-9909): queued message rows gain the waitingReason 'turn_limit' for a message that waits because the maximum number of chats is running. It is shown only: readers drop a reason they don't know and show the row without one. The request is unchanged."
+      },
+      {
+        "channel": "chat:queue-updated",
+        "fingerprint": "3c06f5b7b9ed340cd37e0efb4bb7cb8d",
+        "reason": "Compatible: a queued message gains another `waitingReason` value, `desktop_app` (CAN-9909), shown only: the web decoder drops a value it does not know, and an older paired desktop shows the row with no reason. A queued message gains four more `waitingReason` values (CAN-9905), `policy_unavailable`, `approval_unavailable`, `voice_approval` and `pairing_unavailable`, shown only, as `desktop_app` is: the web decoder drops a value it does not know, and an older paired desktop shows the row with no reason. Additive (CAN-11026): queued message rows gain an optional queueStall { reason, canStartNow? }, why an idle chat's queue hasn't started for 30 seconds. Older readers ignore it and show the queue as before; readers drop reasons they don't know, and Start now reuses chat.queue.force. Additive (CAN-11017): queued message rows gain the waitingReason 'memory' for sends held while main's memory is high, and scheduled activities gain an optional memoryHold { scheduledFor, since }. Older readers drop reasons and fields they don't know and show the row as queued; Start now reuses chat.queue.force, and the host refuses it for any held row but the oldest. CAN-11058: attachment promptKind widens to include 'issue:<provider>' (Linear is the only provider). Older computers never receive it: the host's controller projection (projectControllerHostOnly) sends 'issue:linear' to every remote controller as the legacy 'linear-ticket', which means the same thing, so an older desktop controller never reads the new kind in a reply or push. A one-window controller cannot attach a new issue (no issue search or reference-preview channel is a one-window channel), and an older host refuses a send or edit carrying the new kind. See the CAN-11058 section of docs/remote-control-protocol.md. A queued message gains another `waitingReason` value, `usage_limit` (CAN-9909), shown only, as `desktop_app` is: the web decoder drops a value it does not know, phones show it as a plain label, and an older paired desktop shows the row with no reason. A queued message gains `waitingReason` value `settings_variables` (CAN-9908), shown only: the web decoder drops a value it does not know, and an older paired computer shows the row with no reason. A queued message gains `waitingReason` values `gateway_settings` and `model_needed` (CAN-9908), shown only: the web decoder drops a value it does not know, and an older paired computer shows the row with no reason. CAN-9908 adds the display-only waitingReason `billing_check` to queued messages. Older web clients drop unknown reasons, older desktops show the row without a reason and phones can label the value. Requests are unchanged. Additive (CAN-9909): queued message rows gain an optional heldUntilRetry: true, for a message that waits for AI Credits and goes out only when a person presses Try again. Only the host writes it, and no request carries it. Older readers ignore it and show the row as before, without that button; newer readers show the old row when an older host leaves it out. A queued message gains two more `waitingReason` values (CAN-9909), `terminal_view` and `terminal_turn`, for a message that waits for Claude Code's terminal in its chat. They are shown only, as `desktop_app` is: the web decoder drops a value it does not know, and an older paired desktop shows the row with no reason. Requests are unchanged. A queued message gains one more `waitingReason` value (CAN-9908), `plan_mode`, for a message that waits until plan mode is off because Codex can't use the chat's MCP servers in it. It is shown only, as `desktop_app` is: the web decoder drops a value it does not know, and an older paired desktop shows the row with no reason. Requests are unchanged. A queued message gains one more `waitingReason` value (CAN-9908), `sign_in_check`, for a message that waits until the host knows if the agent is signed in. It is shown only, as `desktop_app` is: the web decoder drops a value it does not know, and an older paired desktop shows the row with no reason. Requests are unchanged. A queued message gains one more `waitingReason` value (CAN-9908), `worktree_setup`, for a message that waits until its new worktree is ready. It is shown only, as `desktop_app` is: the web decoder drops a value it does not know, and an older paired desktop shows the row with no reason. Requests are unchanged. Additive (CAN-9909): queued message rows gain the waitingReason 'turn_limit' for a message that waits because the maximum number of chats is running. It is shown only: readers drop a reason they don't know and show the row without one. The request is unchanged."
+      },
+      {
+        "channel": "desktop:session-snapshot",
+        "fingerprint": "45601ac0ec42df53293fc9fb5a12d01d",
+        "reason": "CAN-10760 and CAN-9909: two additive changes of reply data only. The background service status gains the optional ownLogin, serviceChatsUnavailable and chatNoticeId, for the notice that a service answers with its own computer's Claude login: only the host writes them, the remote status reader drops fields it doesn't know, and older hosts omit them. A queued message gains another `waitingReason` value, `desktop_app`, shown only: the web decoder drops a value it does not know, and an older paired desktop shows the row with no reason. The request is unchanged. Pull request status gains optional additions, deletions and relatedPullRequests. Older readers ignore them and new readers show one PR without counts when absent. Additive (CAN-9908): a worktree chat summary gains one optional field, pluginSelectionsUnread: true, sent when the chat has plugins picked that the desktop did not or could not read. Older controllers ignore it and show no list, as they do for an absent pluginSelectionsDetail today; a save from one that would drop a stored plugin is refused by the host. Requests are unchanged. A queued message gains four more `waitingReason` values (CAN-9905), `policy_unavailable`, `approval_unavailable`, `voice_approval` and `pairing_unavailable`, shown only, as `desktop_app` is: the web decoder drops a value it does not know, and an older paired desktop shows the row with no reason. Additive (CAN-11026): queued message rows gain an optional queueStall { reason, canStartNow? }, why an idle chat's queue hasn't started for 30 seconds. Older readers ignore it and show the queue as before; readers drop reasons they don't know, and Start now reuses chat.queue.force. Additive (CAN-11017): queued message rows gain the waitingReason 'memory' for sends held while main's memory is high, and scheduled activities gain an optional memoryHold { scheduledFor, since }. Older readers drop reasons and fields they don't know and show the row as queued; Start now reuses chat.queue.force, and the host refuses it for any held row but the oldest. A queued message gains another `waitingReason` value, `usage_limit` (CAN-9909), shown only, as `desktop_app` is: the web decoder drops a value it does not know, phones show it as a plain label, and an older paired desktop shows the row with no reason. A queued message gains `waitingReason` value `settings_variables` (CAN-9908), shown only: the web decoder drops a value it does not know, and an older paired computer shows the row with no reason. A queued message gains `waitingReason` values `gateway_settings` and `model_needed` (CAN-9908), shown only: the web decoder drops a value it does not know, and an older paired computer shows the row with no reason. CAN-9908 adds the display-only waitingReason `billing_check` to queued messages. Older web clients drop unknown reasons, older desktops show the row without a reason and phones can label the value. Requests are unchanged. Additive (CAN-9909): queued message rows gain an optional heldUntilRetry: true, for a message that waits for AI Credits and goes out only when a person presses Try again. Only the host writes it, and no request carries it. Older readers ignore it and show the row as before, without that button; newer readers show the old row when an older host leaves it out. A queued message gains two more `waitingReason` values (CAN-9909), `terminal_view` and `terminal_turn`, for a message that waits for Claude Code's terminal in its chat. They are shown only, as `desktop_app` is: the web decoder drops a value it does not know, and an older paired desktop shows the row with no reason. Requests are unchanged. A queued message gains one more `waitingReason` value (CAN-9908), `plan_mode`, for a message that waits until plan mode is off because Codex can't use the chat's MCP servers in it. It is shown only, as `desktop_app` is: the web decoder drops a value it does not know, and an older paired desktop shows the row with no reason. Requests are unchanged. A queued message gains one more `waitingReason` value (CAN-9908), `sign_in_check`, for a message that waits until the host knows if the agent is signed in. It is shown only, as `desktop_app` is: the web decoder drops a value it does not know, and an older paired desktop shows the row with no reason. Requests are unchanged. Compatible: Auto model routing was removed, so a chat loses the optional modelSelectionMode and the controls lose the optional modelRoutingSupported. An older controller reads both as absent, hides its Auto row and shows the saved model. A queued message gains one more `waitingReason` value (CAN-9908), `worktree_setup`, for a message that waits until its new worktree is ready. It is shown only, as `desktop_app` is: the web decoder drops a value it does not know, and an older paired desktop shows the row with no reason. Requests are unchanged. Additive (CAN-9909): queued message rows gain the waitingReason 'turn_limit' for a message that waits because the maximum number of chats is running. It is shown only: readers drop a reason they don't know and show the row without one. The request is unchanged. Removal of Code Graph: the chat tool family 'graph' and the optional turn count graphCount are gone. This computer no longer sends either, and older readers treat both as absent. A transcript from an older host can still carry 'graph'; a reader drops a family it does not know and names the tool from its tool name."
+      },
+      {
+        "channel": "plugin-catalog:list",
+        "fingerprint": "5c686f4144331a1c1452dfffa116ebd5",
+        "reason": "Additive (PR #17639): the shared entry reference gains `claude-code-mcp`, a server in Claude Code's own settings. No computer sends it here: the desktop never fills the catalog's optional `entries`, the only place this reference occurs."
       }
     ]
   },
-  "reviews": []
+  "reviews": [
+    {
+      "channel": "claude-mods:get",
+      "fingerprint": "4544055a5be17b6511136b4ff5242f3b",
+      "reason": "Additive: the reply gains the optional `agentSettings`, the changed agent settings files of a project that a person can look at and allow. The computer sends it only to its own window, when that window asks for it. For a request from a browser or another paired computer it leaves the field out. Shipped browsers read the fields they know and ignore it, and an older computer never sends it. Phones don't use this channel."
+    },
+    {
+      "channel": "claude-mods:update",
+      "fingerprint": "80530ac622c1d88f963feea3e2469576",
+      "reason": "Additive: the `state` in a successful reply gains the optional `agentSettings`, the same list as in `claude-mods:get`. Only the answer to a person who allows changed agent settings in the computer's own window carries it. The computer refuses that action from a browser or another paired computer. The replies to every other action keep the fields they had, and an older computer never sends the field. Phones don't use this channel."
+    },
+    {
+      "channel": "preferences:load",
+      "fingerprint": "bf9703f14b44c18a28c8ef33b51190d8",
+      "reason": "No member was added, removed or changed. Only the order changed in which the four `activity:` entries of the optional `sidebarActivityCollapsed` are listed in the recorded shape. Clients read these entries by name, so a shipped phone or browser reads the same data as before."
+    },
+    {
+      "channel": "preferences:synced",
+      "fingerprint": "943a8486e54a08d611fa2d186dbcdc61",
+      "reason": "No member was added, removed or changed. Only the order changed in which the four `activity:` entries of the optional `sidebarActivityCollapsed` are listed in the recorded shape. Clients read these entries by name, so a shipped phone or browser reads the same data as before."
+    },
+    {
+      "channel": "pipelines:cancel-execution",
+      "fingerprint": "a7ac84c70061fd1bf354eb913a2019aa",
+      "reason": "Additive (CAN-3166): optional fields on a run's initiator record how a scheduled run started. Only the computer that runs the workflow reads them, and no request carries them. The web client reads only success and error of the reply, and the phone apps read only fields they name: checked in the web client at v1.36.1 and phone apps 1.1.13 and 1.1.14."
+    },
+    {
+      "channel": "pipelines:execute",
+      "fingerprint": "5653206fac89d4ccd20520a0d0d16e85",
+      "reason": "Additive (CAN-3166): optional fields on a run's initiator record how a scheduled run started. Only the computer that runs the workflow reads them, and no request carries them. The web client reads only success and error of the reply, and the phone apps read only fields they name: checked in the web client at v1.36.1 and phone apps 1.1.13 and 1.1.14."
+    },
+    {
+      "channel": "pipelines:execution-event",
+      "fingerprint": "b02723ba13db296e78dc8721a2eb5ae5",
+      "reason": "Additive (CAN-3166): optional fields on a run's initiator record how a scheduled run started. Only the computer that runs the workflow reads them, and no request carries them. The web client and the phone apps read only the ids of the run, its project and its task: checked in the web client at v1.36.1 and phone apps 1.1.13 and 1.1.14."
+    },
+    {
+      "channel": "pipelines:get-execution",
+      "fingerprint": "26cd53b649d48f81b42b20119edb2007",
+      "reason": "Additive (CAN-3166): optional fields on a run's initiator record how a scheduled run started. Only the computer that runs the workflow reads them, and no request carries them. Only phone apps call it, and they read only fields they name: checked in phone apps 1.1.13 and 1.1.14."
+    },
+    {
+      "channel": "pipelines:list-executions",
+      "fingerprint": "f93457aceb387c54d677e5bf922b6ee1",
+      "reason": "Additive (CAN-3166): optional fields on a run's initiator record how a scheduled run started. Only the computer that runs the workflow reads them, and no request carries them. Only phone apps call it, and they read only fields they name: checked in phone apps 1.1.13 and 1.1.14."
+    },
+    {
+      "channel": "pipelines:rerun-execution",
+      "fingerprint": "ba00d8da2818e2cdef320c2c3ab58e87",
+      "reason": "Additive (CAN-3166): optional fields on a run's initiator record how a scheduled run started. Only the computer that runs the workflow reads them, and no request carries them. Only the web client calls it, and it reads only success and error of the reply: checked at v1.36.1."
+    },
+    {
+      "channel": "pipelines:resume",
+      "fingerprint": "5afd9628493f79abcb356f4614f6d281",
+      "reason": "Additive (CAN-3166): optional fields on a run's initiator record how a scheduled run started. Only the computer that runs the workflow reads them, and no request carries them. The web client reads only success and error of the reply, and the phone apps read only fields they name: checked in the web client at v1.36.1 and phone apps 1.1.13 and 1.1.14."
+    },
+    {
+      "channel": "pipelines:retry-execution",
+      "fingerprint": "ba00d8da2818e2cdef320c2c3ab58e87",
+      "reason": "Additive (CAN-3166): optional fields on a run's initiator record how a scheduled run started. Only the computer that runs the workflow reads them, and no request carries them. The web client reads only success and error of the reply, and the phone apps read only fields they name: checked in the web client at v1.36.1 and phone apps 1.1.13 and 1.1.14."
+    },
+    {
+      "channel": "app-advisor:tool-request",
+      "fingerprint": "9606fbcb12a9ea01d0a698847e4de409",
+      "reason": "CAN-11468. The host no longer requests five developer galleries. Released desktops never enabled them. Phone and browser handlers already refuse navigation with unsupported_action. The desktop dispatcher answers an older development request with invalid_payload for the page. Additive (PR #17639): the shared entry reference gains `claude-code-mcp`, a server in Claude Code's own settings. It occurs only in capabilities.open_entry, whose one sender, a link in an artifact, accepts a fixed list of references that leaves this one out. No request carries it."
+    },
+    {
+      "channel": "app-advisor:tool-response",
+      "fingerprint": "508f6e489069a2c2da70f4156616080a",
+      "reason": "CAN-11468. Released desktops already filtered the five galleries out of activePage and availablePages. Phone and browser replies need no page. The host accepts version 1 UI snapshots from older development builds and intersects their pages with its own catalog."
+    },
+    {
+      "channel": "chat:get-state",
+      "fingerprint": "315a611dd30c19810080e765dec033be",
+      "reason": "CAN-11468. A state request carries only project and worktree IDs. The narrower page type occurs inside a stored send in inputDelivery. The paired tab projection omits that ledger. Old tool inputs still load as strings. Additive (PR #17639): a login failure in a chat can name one more recovery, `claude_mcp`, a login to a server in Claude Code's own settings. Web clients at v1.36.1 and v1.36.2 and the phone app in those releases never read these failure fields."
+    },
+    {
+      "channel": "chat:send-message",
+      "fingerprint": "ba642f62516b20de067f19488d84286b",
+      "reason": "CAN-11468. The page type occurs only in optional hiddenContext for an App Advisor UI snapshot. Phone and browser sends omit it. Neither the released desktop nor the previous development tree constructs that context. Chat ingress does not parse page names, and the send result is unchanged. Additive (PR #17639): a login failure in a chat can name one more recovery, `claude_mcp`, a login to a server in Claude Code's own settings. This reply lists only the logins that refused a send, which the check before a turn builds from the app's own connections. It never makes this recovery."
+    },
+    {
+      "channel": "preferences:load",
+      "fingerprint": "4399c73b712b0aad4e59a94ea237034e",
+      "reason": "Compatible (CAN-11486, CAN-11487). The web client at v1.36.2 and phone apps 1.1.13 and 1.1.14 accept a missing skill-share dismissal and do not read the four Workflow Advisor settings."
+    },
+    {
+      "channel": "preferences:load-suggestions",
+      "fingerprint": "ca73b308518a2bdaf32b1fd728743bd6",
+      "reason": "Compatible (CAN-11486). Web clients at v1.36.1 and v1.36.2 accept a missing skill-share dismissal. New clients validate the saved timestamp and discard only the retired dismissal."
+    },
+    {
+      "channel": "preferences:synced",
+      "fingerprint": "7b8ca342ef719db45dbd75c94f77d533",
+      "reason": "Compatible (CAN-11486, CAN-11487). Phone app 1.1.13 does not subscribe. Version 1.1.14 reads only promptSuggestionsEnabled. The web client at v1.36.2 needs neither the skill-share dismissal nor the four Workflow Advisor settings."
+    },
+    {
+      "channel": "preferences:update-suggestions",
+      "fingerprint": "f81e3d6d1befe6c674bac55aa3a7ad86",
+      "reason": "Compatible (CAN-11486). Only the removed desktop banner sent skill-share updates. Web clients at v1.36.1 and v1.36.2 accept the reply without that dismissal. The remaining requests still parse in both directions."
+    },
+    {
+      "channel": "app-advisor:settings-view",
+      "fingerprint": "38ba2c065413a811fdd8f187b1743152",
+      "reason": "Additive (PR #17639): the shared entry reference gains `claude-code-mcp`, a server in Claude Code's own settings. No computer sends it here: the desktop never fills the catalog's optional `entries`, the only place this reference occurs."
+    },
+    {
+      "channel": "chat:event",
+      "fingerprint": "c22b11eb9cb11efb5c18643435800329",
+      "reason": "Additive (PR #17639): a login failure in a chat can name one more recovery, `claude_mcp`, a login to a server in Claude Code's own settings. Web clients at v1.36.1 and v1.36.2 and the phone app in those releases never read these failure fields."
+    },
+    {
+      "channel": "chat:get-transcript-page",
+      "fingerprint": "0654b03da080337d34f3145d26ef76cf",
+      "reason": "Additive (PR #17639): a login failure in a chat can name one more recovery, `claude_mcp`, a login to a server in Claude Code's own settings. Web clients at v1.36.1 and v1.36.2 and the phone app in those releases never read these failure fields."
+    },
+    {
+      "channel": "chat:state-changed",
+      "fingerprint": "b8bfc66252d5ceca561fd0c4fdf86a1c",
+      "reason": "Additive (PR #17639): a login failure in a chat can name one more recovery, `claude_mcp`, a login to a server in Claude Code's own settings. Web clients at v1.36.1 and v1.36.2 and the phone app in those releases never read these failure fields."
+    },
+    {
+      "channel": "plugin-catalog:list",
+      "fingerprint": "9cc9ce1ebb2a571066bb1e7203c86766",
+      "reason": "Additive (PR #17639): the shared entry reference gains `claude-code-mcp`, a server in Claude Code's own settings. No computer sends it here: the desktop never fills the catalog's optional `entries`, the only place this reference occurs."
+    },
+    {
+      "channel": "app-advisor:watchers-changed",
+      "fingerprint": "cebbf0ee5dfb69fde186b4ca69354ffa",
+      "reason": "Additive (CAN-11506). The optional waiting field marks a watcher whose message is held for its chat. No request carries it. Only phone apps use this channel, and they read only fields they name: they take this push as a signal to read the lists again. Checked in phone apps 1.1.13 and 1.1.14."
+    },
+    {
+      "channel": "app-advisor:watchers-completed-list",
+      "fingerprint": "54ba53019ccdaf3f070ad650ec38c59a",
+      "reason": "Additive (CAN-11506). The optional waiting field marks a watcher whose message is held for its chat. No request carries it. Only phone apps use this channel, and they read only fields they name. This list never sets the field. Checked in phone apps 1.1.13 and 1.1.14."
+    },
+    {
+      "channel": "app-advisor:watchers-list",
+      "fingerprint": "f0e39ec380d677a811b77c73f0699c99",
+      "reason": "Additive (CAN-11506). The optional waiting field marks a watcher whose message is held for its chat. No request carries it. Only phone apps use this channel, and they read only fields they name. Such a row keeps the existing status firing, which they leave out of the watcher list; for a GitHub watcher they go on showing its runs or pull requests. Checked in phone apps 1.1.13 and 1.1.14."
+    }
+  ]
 }

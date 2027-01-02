@@ -12,6 +12,7 @@ import type {
   PersistedChatTab,
 } from '@canopy/desktop-shared/types';
 import type { TranscriptPage } from '@canopy/agent-transcript/transcript-storage';
+import { isPairedComputerId } from '@canopy/protocol/authority-qualified-id';
 import { TRANSCRIPT_PAGE_LOAD_ERROR } from '@canopy/ui-shared/components';
 import { sanitizePersistedChatMessages } from '@/lib/chatMessageSanitization';
 import { preservePendingUserMessages } from './optimistic-presentation';
@@ -32,19 +33,23 @@ import {
   replaceLoadedTranscriptPageCount,
   transcriptResetReloadKey,
   isLocallyRebasedTranscriptWindow,
+  newestTranscriptPageLoad,
+  trackNewestTranscriptPageLoad,
 } from './transcript-reset';
 import { useActivityStore } from '../activityStore';
 import { chatBackendFor, servesTurnPages } from './backend';
 import { retireFinishedPendingTurn } from './canonical-changes';
+import {
+  recordingCompletesPage,
+  replayRecordedChanges,
+  startTranscriptReadRecording,
+  transcriptReadRecordings,
+} from './transcript-read-recording';
 
-// Shared with the web transcript's older-page notice.
 export { TRANSCRIPT_PAGE_LOAD_ERROR };
 
-/**
- * Whether a transcript loads its newest page before it can page back: it is
- * not loaded, or it is a raw window to upgrade to a turn view where its host
- * serves one. A host without turn frames pages its window back by `before`.
- */
+const MAX_NEWEST_PAGE_REREADS = 2;
+
 export function needsNewestTranscriptPage(
   transcript:
     | Pick<PersistedChatTab, 'transcriptLoaded' | 'transcriptWindow'>
@@ -58,6 +63,17 @@ export function needsNewestTranscriptPage(
       transcript.transcriptWindow.view !== 'turns' &&
       (scope === undefined || servesTurnPages(scope)))
   );
+}
+
+function newestPageInstalledSince(
+  initial: ChatTab,
+  current: ChatTab,
+  scope: { readonly projectId: string },
+): boolean {
+  return initial.transcriptLoaded === false
+    ? current.transcriptLoaded !== false
+    : needsNewestTranscriptPage(initial, scope) &&
+        !needsNewestTranscriptPage(current, scope);
 }
 
 function watchTranscriptWindow(
@@ -224,23 +240,20 @@ function orderRowsByTranscriptOrdinal(
   });
 }
 
-/**
- * A tab with the turn ends its page names laid over its own (CAN-6560): a
- * host that records none on its tabs names them on its pages instead.
- */
-function withPageTurnEnds<T extends Pick<PersistedChatTab, 'turnEnds'>>(
-  tab: T,
-  page: TranscriptPage,
-): T {
-  return page.turnEnds === undefined
-    ? tab
-    : { ...tab, turnEnds: { ...tab.turnEnds, ...page.turnEnds } };
+function withPageTurnEnds<
+  T extends Pick<PersistedChatTab, 'turnEnds' | 'turnDiffs'>,
+>(tab: T, page: TranscriptPage): T {
+  return {
+    ...tab,
+    ...(page.turnEnds === undefined
+      ? {}
+      : { turnEnds: { ...tab.turnEnds, ...page.turnEnds } }),
+    ...(page.turnDiffs === undefined
+      ? {}
+      : { turnDiffs: { ...tab.turnDiffs, ...page.turnDiffs } }),
+  };
 }
 
-/**
- * Normalize a received turn projection's counts at the wire boundary: legacy
- * two-count outcomes, and a recovered-error count only when it fits them.
- */
 function readProjectionOutcomes<
   T extends { outcomes?: unknown; recoveredFailed?: unknown },
 >(
@@ -266,7 +279,11 @@ function readProjectionOutcomes<
 export function installTranscriptPage<
   T extends Pick<
     PersistedChatTab,
-    'messages' | 'transcriptWindow' | 'transcriptLoaded' | 'turnEnds'
+    | 'messages'
+    | 'transcriptWindow'
+    | 'transcriptLoaded'
+    | 'turnEnds'
+    | 'turnDiffs'
   > & { pendingUserMessages?: ChatMessage[] },
 >(tab: T, page: TranscriptPage, older: boolean): T {
   const finishPerformanceStage = beginTranscriptPerformanceStage(
@@ -289,8 +306,6 @@ export function installTranscriptPage<
       previous?.turns?.map((turn) => [turn.id, turn]) ?? [],
     );
     for (const wireTurn of page.turns ?? []) {
-      // Remote peers may still send the two-count projection. Normalize only
-      // at the wire boundary; persisted index validation stays strict.
       const turn = {
         ...readProjectionOutcomes(wireTurn),
         ...(wireTurn.continuations === undefined
@@ -395,8 +410,31 @@ export function installTranscriptPage<
   );
 }
 
-/** An in-flight read can never recreate a removed chat or overwrite a newer
- * stream/reset. Pagination changes only the selected chat's transient view. */
+async function newestPageLoadedElsewhere(
+  target: Pick<
+    ChatTranscriptPageRequest,
+    'projectId' | 'worktreeId' | 'chatId'
+  >,
+  tab: ChatTab,
+  loadKey: string,
+): Promise<boolean> {
+  const api = chatStoreApi();
+  const key = chatScopeKey(target.projectId, target.worktreeId);
+  let running = newestTranscriptPageLoad(loadKey);
+  while (running) {
+    await running;
+    const current = currentTranscriptTab(api, key, target.chatId);
+    if (
+      !current ||
+      current.createdAt !== tab.createdAt ||
+      !needsNewestTranscriptPage(current, target)
+    )
+      return true;
+    running = newestTranscriptPageLoad(loadKey);
+  }
+  return false;
+}
+
 export async function loadChatTranscriptPage(
   target: Pick<
     ChatTranscriptPageRequest,
@@ -406,8 +444,9 @@ export async function loadChatTranscriptPage(
   turnId?: string,
   options: {
     retainOlderWindow?: boolean;
-    /** Installs a stale chat's newest page with its replayed changes. */
     catchUp?: (tab: ChatTab, page: TranscriptPage) => ChatTab;
+    reread?: number;
+    tracked?: true;
   } = {},
 ): Promise<void> {
   const api = chatStoreApi();
@@ -415,21 +454,33 @@ export async function loadChatTranscriptPage(
   const initial = api
     .getState()
     .worktreeChats[key]?.tabs.find((tab) => tab.id === target.chatId);
-  // Hook startup persists its initial transcript before the queue releases the
-  // placeholder. Hydrating it early would make the still-cancellable queue
-  // entry look like a normal conversation with sent messages.
   if (!initial || initial.queuedHookPlaceholder === true) return;
-  const { catchUp } = options;
-  // Stale newest-page reads have one replay-aware owner. Earlier pages
-  // retain their normal lazy merge path.
+  const { catchUp, reread = 0 } = options;
   if (initial.transcriptStale && !older && !catchUp) return;
 
-  const windowWatch = watchTranscriptWindow(api, key, target.chatId, initial);
   const reloadKey = transcriptResetReloadKey(
     key,
     target.chatId,
     initial.createdAt,
   );
+  if (!older && turnId === undefined && !options.tracked) {
+    if (
+      !catchUp &&
+      !isPairedComputerId(target.projectId) &&
+      needsNewestTranscriptPage(initial, target) &&
+      newestTranscriptPageLoad(reloadKey) &&
+      (await newestPageLoadedElsewhere(target, initial, reloadKey))
+    )
+      return;
+    return trackNewestTranscriptPageLoad(
+      reloadKey,
+      loadChatTranscriptPage(target, false, undefined, {
+        ...options,
+        tracked: true,
+      }),
+    );
+  }
+  const windowWatch = watchTranscriptWindow(api, key, target.chatId, initial);
   const reloadForPendingReset = (): Promise<void> =>
     coalesceTranscriptResetReload(reloadKey, () =>
       reloadTranscriptWindowAfterReset(
@@ -442,12 +493,6 @@ export async function loadChatTranscriptPage(
       ),
     );
 
-  // A chat that was not loaded at startup gets its messages here. Adopt its
-  // background launches into the activity store, as hydration does for
-  // loaded chats, so the resolution pass settles what its session no longer
-  // runs. Without it a finished agent's launch receipt read as running
-  // forever. Adoption only adds this chat's entries; other chats' live work
-  // stays as it is. A reset reload installs the window too, so it adopts.
   const adoptIfFirstLoad = (): void => {
     if (initial.transcriptLoaded !== false) return;
     const loaded = currentTranscriptTab(api, key, target.chatId);
@@ -462,8 +507,6 @@ export async function loadChatTranscriptPage(
     }
   };
 
-  // A catch-up installs a fresh newest page, which supersedes a pending reset;
-  // the reset reload would neither replay its changes nor clear the stale mark.
   if (!catchUp && hasPendingTranscriptReset(initial)) {
     try {
       await reloadForPendingReset();
@@ -485,14 +528,10 @@ export async function loadChatTranscriptPage(
       older &&
       isLocallyRebasedTranscriptWindow(current.transcriptWindow)
     ) {
-      // The loaded boundary is still valid, but main rejected the old rank revision.
       await loadChatTranscriptPage(target, older, turnId, options);
     }
   };
 
-  // A turn outside the loaded window has no interior cursor yet: walk the
-  // global history cursor one page at a time until it appears (the same loop
-  // transcript search uses), instead of dropping the request.
   const knownTurn = turnId
     ? initial.transcriptWindow?.turns?.find((turn) => turn.id === turnId)
     : undefined;
@@ -504,6 +543,9 @@ export async function loadChatTranscriptPage(
     return;
   }
   const requestedIdentity = windowWatch.initial;
+  const recording =
+    reread > 0 ? startTranscriptReadRecording(target) : undefined;
+  const startedAt = initial.transcript?.transcriptRevision;
   try {
     let page: TranscriptPage;
     try {
@@ -530,6 +572,13 @@ export async function loadChatTranscriptPage(
         await recoverChangedWindow(current);
         return;
       }
+      if (
+        !older &&
+        !catchUp &&
+        current &&
+        newestPageInstalledSince(initial, current, target)
+      )
+        return;
       throw error;
     }
     let changed = false;
@@ -540,8 +589,6 @@ export async function loadChatTranscriptPage(
       if (!scope || !current || current.queuedHookPlaceholder === true)
         return state;
       const currentIdentity = windowWatch.current(current);
-      // A catch-up replays whatever committed meanwhile, so only a replaced
-      // chat invalidates its page.
       const stale = catchUp
         ? current.createdAt !== initial.createdAt
         : !isTranscriptPageForCurrentWindow(
@@ -549,15 +596,25 @@ export async function loadChatTranscriptPage(
             currentIdentity,
           ) ||
           (older
-            ? // Main guarantees ordinary inserts do not reset ordinal ranks;
-              // reset identity, rather than revision ordering, guards this map.
-              current.createdAt !== initial.createdAt ||
+            ? current.createdAt !== initial.createdAt ||
               current.transcriptWindow === undefined
             : current.createdAt !== initial.createdAt ||
               current.messages !== initial.messages ||
               current.transcript?.transcriptRevision !==
                 initial.transcript?.transcriptRevision);
-      if (stale) {
+      const outdated =
+        recording !== undefined &&
+        startedAt !== undefined &&
+        page.transcriptRevision < startedAt;
+      const replay =
+        stale &&
+        recording !== undefined &&
+        isTranscriptPageForCurrentWindow(requestedIdentity, currentIdentity) &&
+        !newestPageInstalledSince(initial, current, target) &&
+        recordingCompletesPage(recording, page, startedAt, current)
+          ? recording
+          : undefined;
+      if (outdated || (stale && replay === undefined)) {
         changed = true;
         return state;
       }
@@ -569,11 +626,17 @@ export async function loadChatTranscriptPage(
             ...scope,
             tabs: scope.tabs.map((tab) =>
               tab.id === target.chatId
-                ? // A page can carry the prompt's echo after its turn ended.
-                  retireFinishedPendingTurn(
+                ? retireFinishedPendingTurn(
                     catchUp
                       ? catchUp(tab, page)
-                      : installTranscriptPage(tab, page, older),
+                      : replay
+                        ? replayRecordedChanges(
+                            installTranscriptPage(tab, page, false),
+                            tab,
+                            page,
+                            replay,
+                          )
+                        : installTranscriptPage(tab, page, older),
                     state.runtimeByChatId[target.chatId],
                   )
                 : tab,
@@ -594,12 +657,22 @@ export async function loadChatTranscriptPage(
         return;
       }
       if (!current) return;
+      if (!older && !catchUp) {
+        if (newestPageInstalledSince(initial, current, target)) return;
+        if (reread < MAX_NEWEST_PAGE_REREADS) {
+          await loadChatTranscriptPage(target, false, undefined, {
+            ...options,
+            reread: reread + 1,
+          });
+          return;
+        }
+      }
       throw new Error(TRANSCRIPT_PAGE_LOAD_ERROR);
     }
-    // Hover prefetch loads it through `catchUp`, so that path counts too.
     if (installed && !older) adoptIfFirstLoad();
   } finally {
     windowWatch.stop();
+    if (recording) transcriptReadRecordings.delete(recording);
   }
 }
 
@@ -645,8 +718,6 @@ async function reloadTranscriptWindowAfterResetLoop(
   windowWatch: ReturnType<typeof watchTranscriptWindow>,
   retainOlderWindow: boolean,
 ): Promise<void> {
-  // A newest turn page can carry a sticky prompt from before its history cursor.
-  // That supplement alone must not make a multi-page window look restored.
   const historyBefore = initial.transcriptWindow?.before;
   const oldestPreResetMessageId = retainOlderWindow
     ? (initial.messages.find((message) => {
@@ -679,9 +750,11 @@ async function reloadTranscriptWindowAfterResetLoop(
     if (!reloadIdentity) return;
     let stagedTab: ChatTab = {
       ...resetTab,
+      pendingUserMessages: undefined,
       messages: [],
       transcriptLoaded: false,
       transcriptWindow: undefined,
+      turnDiffs: undefined,
     };
     let requests = 0;
     let before: number | undefined;
@@ -773,8 +846,6 @@ async function reloadTranscriptWindowAfterResetLoop(
       continue;
     }
 
-    // Retain live edits and optimistic sends that arrived during the staged
-    // read, but let the fetched pages decide which persisted rows survived.
     const resetMessages = new Map(
       resetTab.messages.map((message) => [message.id, message]),
     );
@@ -795,9 +866,6 @@ async function reloadTranscriptWindowAfterResetLoop(
         }
       }
     }
-    // Rows without an ordinal (web-core pages carry none) take the reloaded
-    // pages' order, never the pre-reset one; a live row keeps its place after
-    // its predecessor in the tab.
     const mergedMessages = orderRowsByTranscriptOrdinal(
       rows,
       stagedTab.transcriptWindow?.messageOrdinals ?? {},
@@ -808,6 +876,9 @@ async function reloadTranscriptWindowAfterResetLoop(
         ...latest,
         transcriptLoaded: true,
         transcriptWindow: stagedTab.transcriptWindow,
+        ...(stagedTab.turnDiffs === undefined
+          ? {}
+          : { turnDiffs: { ...latest.turnDiffs, ...stagedTab.turnDiffs } }),
       },
       mergedMessages,
       stagedTab.messages,

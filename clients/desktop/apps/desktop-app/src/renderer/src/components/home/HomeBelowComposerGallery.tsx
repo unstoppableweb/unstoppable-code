@@ -31,17 +31,11 @@ const GALLERY_PROMPTS: readonly SuggestedPrompt[] = [
   },
 ];
 
-/**
- * Dev-only fixture stack for every below-composer Home section. Spacing comes
- * from `home-composer-group`'s gap — sections here must not add outer margin.
- */
 export function HomeBelowComposerGallery(): JSX.Element {
   const hideGallery = useCallback((): void => {
     try {
       window.localStorage.setItem(HOME_BELOW_COMPOSER_GALLERY_STORAGE_KEY, '0');
-    } catch {
-      // Ignore private-mode storage failures; reload still exits preview.
-    }
+    } catch {}
     window.location.reload();
   }, []);
 
@@ -105,9 +99,7 @@ export function HomeBelowComposerGallery(): JSX.Element {
       <SuggestedPromptChips
         prompts={GALLERY_PROMPTS}
         surface="home"
-        onSelect={(): void => {
-          // Fixture-only preview — no composer insertion.
-        }}
+        onSelect={(): void => {}}
       />
 
       <HomeSection

@@ -1,32 +1,36 @@
 import type { AiGatewayConnectionResult } from '@canopy/protocol/model-gateway/discovery';
 import type { AiGatewayPreset } from '@canopy/protocol/model-gateway/presets';
+import { MODEL_GATEWAY_CUSTODY_ERROR_CODES } from '@canopy/protocol/canopy-core';
 import type { KnownSettingsError } from '../errors';
 
 export const AI_GATEWAY_ERROR_SCOPE = 'settings.ai-gateway';
 
-/**
- * The scope changed under the page (a revision or a promoted Personal
- * organization), so the save was refused rather than applied to stale data.
- */
 export const AI_GATEWAY_STALE_COPY =
   'This gateway changed since you opened it. Reload the page and try again.';
 
+export const AI_GATEWAY_KEYS_UNAVAILABLE_COPY =
+  "Your AI gateway keys aren't available right now. Restart the app on your computer, then try again.";
+export const AI_GATEWAY_KEYS_REPAIR_COPY =
+  "Couldn't load your AI gateway keys. Unlock secure storage on your computer if asked, then try again.";
+
 export const AI_GATEWAY_KNOWN_ERRORS: readonly KnownSettingsError[] = [
   { status: 409, copy: AI_GATEWAY_STALE_COPY },
+  {
+    serverCode: 'background_service_unavailable',
+    copy: AI_GATEWAY_KEYS_UNAVAILABLE_COPY,
+  },
+  {
+    serverCode: MODEL_GATEWAY_CUSTODY_ERROR_CODES.notSeeded,
+    copy: AI_GATEWAY_KEYS_REPAIR_COPY,
+  },
 ];
 
-/**
- * Copy for a Connect that reached the server but didn't connect. A hosted
- * preset names its provider (`OpenRouter didn't accept that API key.`).
- */
 export function connectionFailureCopy(
   status: Exclude<AiGatewayConnectionResult['status'], 'connected'>,
   keepsKeys: boolean,
   providerName?: string,
   inferenceAdapter?: AiGatewayPreset['inferenceAdapter'],
 ): string {
-  // IBM Bob's network edge can refuse a request before checking its key,
-  // which discovery reports as unreachable; say the key may still be fine.
   if (status === 'unreachable' && inferenceAdapter === 'ibm-bob')
     return "Couldn't connect to IBM Bob. Its network may have refused the request before checking your key. Check your connection and try again.";
   switch (status) {
@@ -47,7 +51,6 @@ export function connectionFailureCopy(
   }
 }
 
-/** The name a hosted preset goes by in links and failure copy. */
 export function presetShortName(
   preset: AiGatewayPreset | null,
 ): string | undefined {
@@ -56,7 +59,6 @@ export function presetShortName(
     : undefined;
 }
 
-/** `sk-…abcd`: enough of a key to recognize it, never the whole key. */
 export function maskedKeySuffix(key: string): string | null {
   const trimmed = key.trim();
   if (trimmed.length < 8) return null;

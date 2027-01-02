@@ -1,4 +1,3 @@
-// Standalone Electron entry. Never import the app facade, policy or bootstrap.
 import { app, safeStorage } from 'electron';
 import { fstatSync, lstatSync, readSync, writeSync } from 'node:fs';
 import { basename, isAbsolute } from 'node:path';
@@ -66,17 +65,11 @@ async function perform(): Promise<LinuxSafeStorageResponse> {
   const request = parseLinuxSafeStorageRequest(readRequest());
   if (!request) return { version: 1, ok: false, reason: 'unavailable' };
   const profile = privateProfile();
-  // Constructing safeStorage also schedules Chromium's async initialization.
-  // Refuse before that construction as well as after readiness; neither check
-  // requests an unlock prompt from a missing/locked provider.
   if (getLinuxSecretServiceState() !== 'secure')
     return { version: 1, ok: false, reason: 'unavailable' };
-  // Identical native key identity, but never share the live Electron profile.
-  // Build-time brand/release constants are the same as the normal app bundle.
   app.setName(getRuntimeAppName());
   app.setPath('userData', profile);
   app.setPath('sessionData', profile);
-  // Reuse the production backend policy, not an override or insecure fallback.
   app.commandLine.appendSwitch('password-store', 'gnome-libsecret');
   safeStorage.setUsePlainTextEncryption(false);
   await app.whenReady();
@@ -109,8 +102,6 @@ async function perform(): Promise<LinuxSafeStorageResponse> {
   const ciphertext = Buffer.from(request.ciphertext, 'base64');
   let text: string;
   try {
-    // Only this native cipher exception, after all secure preflight checks,
-    // identifies unreadable ciphertext. Setup/transport failures stay retryable.
     text = safeStorage.decryptString(ciphertext);
   } catch {
     return {
@@ -123,10 +114,7 @@ async function perform(): Promise<LinuxSafeStorageResponse> {
   return { version: 1, ok: true, operation: 'decrypt', text };
 }
 
-/** One native operation and a synchronous private-pipe flush, then immediate exit. */
 export async function runLinuxSafeStorageHelper(): Promise<void> {
-  // fd 3 must be our inherited anonymous transport, never an accidentally
-  // redirected regular file. Validate before reading any request/plaintext.
   try {
     const output = fstatSync(3);
     if (!output.isFIFO() && !output.isSocket()) {
@@ -162,11 +150,9 @@ export async function runLinuxSafeStorageHelper(): Promise<void> {
     app.exit(1);
     return;
   }
-  // Exit zero means the complete protocol response was flushed, not cipher success.
   app.exit(0);
 }
 
-// The generated main launcher dispatches here before loading the normal bundle.
 if (process.env[LINUX_SAFE_STORAGE_HELPER_MODE] === '1') {
   void runLinuxSafeStorageHelper();
 }

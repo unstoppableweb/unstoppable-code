@@ -8,7 +8,6 @@ export interface CoworkWorkspaceIdentity {
   readonly color?: string;
 }
 
-/** The name and colour the cowork page shows for a local or cloud project. */
 export function useCoworkWorkspaceIdentity(
   workspaceId: string,
 ): CoworkWorkspaceIdentity | null {
@@ -29,9 +28,5 @@ export function useCoworkWorkspaceIdentity(
         : { name: project.name, color: project.color };
     }),
   );
-  const identity = local ?? cloud;
-  if (identity === null) return null;
-  return identity.color === undefined
-    ? { name: identity.name }
-    : { name: identity.name, color: identity.color };
+  return local ?? cloud;
 }

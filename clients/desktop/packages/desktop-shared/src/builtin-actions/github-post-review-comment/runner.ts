@@ -8,6 +8,8 @@ import {
   writePrivateOutputFile,
 } from '../_lib/output';
 import { runWithActionEnvironment } from '../_lib/action-env';
+import { takeAgentSecretValues } from '../_lib/agent-secret-values';
+import { redactStructuredValue } from '@canopy/execution-engine/lib/redaction';
 import {
   appendOmittedInlineCommentsToBody,
   hasDiffLineEntries,
@@ -993,8 +995,11 @@ export async function runGithubPostReviewCommentAction(
   pendingReviewFilesystem: PendingReviewFilesystem = DEFAULT_PENDING_REVIEW_FILESYSTEM,
 ): Promise<void> {
   await runWithActionEnvironment(env, async () => {
+    const secretValues = takeAgentSecretValues(env);
     const pr = resolvePrReference(env);
-    const review = normalizeReviewContent(readReviewInput(env));
+    const review = normalizeReviewContent(
+      redactStructuredValue(readReviewInput(env), secretValues),
+    );
     const event = resolveReviewEvent(env.INPUT_EVENT);
     const failOnExistingPendingReview = parseBooleanInput(
       env.INPUT_FAIL_ON_EXISTING_PENDING_REVIEW,
@@ -1015,10 +1020,7 @@ export async function runGithubPostReviewCommentAction(
           reviewComments = validReviewComments;
           localFileLevelComments = fileLevelComments;
         }
-      } catch {
-        // Local diff prefiltering is best-effort. GitHub's rejection path below
-        // still validates against the live PR diff if inline coordinates fail.
-      }
+      } catch {}
     }
 
     const payload: Record<string, unknown> = {

@@ -23,7 +23,6 @@ export interface DetectionResult {
   watchedDirectories: string[];
 }
 
-/** Tracks literal multiline text without evaluating any shell syntax. */
 function literalContext(): (line: string) => boolean {
   let quote: string | null = null;
   const documents: { delimiter: string; stripTabs: boolean }[] = [];
@@ -54,7 +53,6 @@ function literalContext(): (line: string) => boolean {
       }
       if (char === '<' && line[i + 1] === '<') {
         literal = true;
-        // Here strings, expanded delimiters and unknown forms fail closed.
         const match =
           /^<<(-?)\s*(?:'([\w-]+)'|"([\w-]+)"|([\w-]+))(?=\s|;|$)/.exec(
             line.slice(i),
@@ -78,7 +76,6 @@ function eligible(value: string): boolean {
     allowed.has(first) || /^(?:\.\/|\.\.\/|~\/|\/)[^\s;|&]*\.sh$/.test(first)
   );
 }
-/** Conservative line parser: any uncertain block suppresses aliases until a known closing line. */
 export function parseStaticAliases(
   content: string,
   fish: boolean,
@@ -119,7 +116,6 @@ export function parseStaticAliases(
           : /^alias\s+([A-Za-z_][\w-]*)=(['"])((?:\\.|[^\\])*?)\2\s*/
       ).exec(remaining);
       if (!match?.[1] || match[3] === undefined || !match[2]) return;
-      // Do not reinterpret shell escapes or transfer substitutions to a new shell.
       const raw = match[3];
       if (/[$`\\]|[<>]\(/.test(raw) || !eligible(raw)) return;
       found.push({ name: match[1], command: raw, line: index + 1 });
@@ -194,7 +190,6 @@ export async function detectShellAliases(input: {
       });
     }
   }
-  // A repeated declaration in one file has shell-specific precedence; retain only the last literal.
   const unique = new Map(actions.map((action) => [action.id, action]));
   return {
     actions: Array.from(unique.values()),

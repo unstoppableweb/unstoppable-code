@@ -6,6 +6,7 @@ import {
   FeedbackOutcomeUnknownError,
   FeedbackReportResultSchema,
   FeedbackSubmissionConflictError,
+  type FeedbackCrashReportAvailability,
   type FeedbackReportClient,
   type FeedbackReportContext,
   type FeedbackReportError,
@@ -20,19 +21,11 @@ import { isGuestAccount } from '@canopy/desktop-shared/lib/guest-account';
 import { useCurrentUiStateStore } from '@/stores/currentUiStateStore';
 import { useStandaloneChatStore } from '@/stores/standaloneChatStore';
 
-/**
- * Build the slim, serializable UI-context snapshot attached to a feedback
- * report. Reads the already-sanitized current-UI-state envelope that App
- * Advisor also uses, so no free-form transcript or file content can leak in.
- */
 function buildFeedbackContext(): FeedbackReportContext {
   const snapshot = useCurrentUiStateStore.getState().envelope.snapshot;
   const worktree = snapshot.selectedWorktree;
   const chat = snapshot.activeChat;
   const workspaceName = worktree?.workspaceDisplayName ?? worktree?.projectName;
-  // The standalone-chat project id is not part of the sanitized UI snapshot, so
-  // read it directly from its store. Only meaningful on the standalone chat
-  // page, where it lets diagnostics attach that chat project's transcripts.
   const chatProjectId =
     snapshot.activePage === 'chat'
       ? useStandaloneChatStore.getState().activeChatProjectId
@@ -56,7 +49,6 @@ function buildFeedbackContext(): FeedbackReportContext {
 function mapContextToArea(context: FeedbackReportContext): FeedbackArea {
   switch (context.activePage) {
     case 'pipelines':
-    // The Library is where the Pipelines page went (CAN-3981).
     case 'workflows-library':
       return 'pipelines';
     case 'plugins':
@@ -77,11 +69,6 @@ function mapContextToArea(context: FeedbackReportContext): FeedbackArea {
   }
 }
 
-/**
- * Best-effort mapping of the captured context onto a `prepareFeedback` request
- * for an older host's offline fallback. Mirrors the backend's context→area
- * mapping; core diagnostics are always included.
- */
 function buildFallbackPrepareRequest(
   context: FeedbackReportContext,
   description: string,
@@ -112,16 +99,11 @@ function buildFallbackPrepareRequest(
 }
 
 interface HostFeedbackCapabilities {
-  /** The host has the exact-snapshot channels. */
   readonly snapshots: boolean;
-  /** The host accepts `source` on report errors (CAN-6895). */
   readonly errorSource: boolean;
+  readonly crashReports: boolean;
 }
 
-/**
- * One probe of the host executing these calls. Not cached: Remote Control can
- * switch hosts between calls.
- */
 async function probeHostCapabilities(): Promise<HostFeedbackCapabilities> {
   try {
     const capabilities = await window.api.feedbackDiagnosticsCapabilities();
@@ -130,18 +112,26 @@ async function probeHostCapabilities(): Promise<HostFeedbackCapabilities> {
     return {
       snapshots,
       errorSource: snapshots && capabilities.errorSource === true,
+      crashReports: snapshots && capabilities.crashReports === true,
     };
   } catch (error) {
     reportClientAppError(error);
-    // An older host refuses the unknown channel.
-    return { snapshots: false, errorSource: false };
+    return { snapshots: false, errorSource: false, crashReports: false };
   }
 }
 
-/**
- * Older hosts parse report errors strictly and reject an unknown `source` key,
- * even one set to undefined, so omit the key unless the host accepts it.
- */
+async function crashReportAvailability(
+  crashReports: boolean,
+): Promise<FeedbackCrashReportAvailability | undefined> {
+  if (!crashReports) return undefined;
+  try {
+    return (await window.api.feedbackCrashReportAvailability()) ?? undefined;
+  } catch (error) {
+    reportClientAppError(error);
+    return undefined;
+  }
+}
+
 function errorForHost(
   error: FeedbackReportError | undefined,
   errorSource: boolean,
@@ -154,14 +144,12 @@ function errorForHost(
 
 const SNAPSHOT_GONE_PATTERN =
   /Prepare a new (diagnostics )?preview|Prepare diagnostics again|Reopen the report/;
-// By name: the remote tunnel wraps the rejection again, so it isn't always first.
 const OUTCOME_UNKNOWN_PATTERN = /\bFeedbackOutcomeUnknownError\b/;
 const SUBMISSION_CONFLICT_PATTERN = /\bFeedbackSubmissionConflictError\b/;
 const DIAGNOSTICS_TOO_LARGE_PATTERN = /\bFeedbackArchiveSizeLimitError\b/;
 const ERROR_REPORT_UNAVAILABLE_COPY =
   'Error reporting is unavailable. Reconnect or update the app, then try again.';
 
-/** Electron flattens handler errors to strings; restore what the UI acts on. */
 function toReportError(error: unknown): Error {
   if (
     error instanceof FeedbackDiagnosticsExpiredError ||
@@ -205,23 +193,24 @@ export function createDesktopFeedbackReportClient(): FeedbackReportClient {
       ? 'inline'
       : 'download-only',
     async draft() {
-      // Read now, not after the awaits: this is where the person was.
       const context = buildFeedbackContext();
-      const [appVersion, { snapshots }, account] = await Promise.all([
-        // App version is best-effort; omit it on failure.
-        window.api.update.getAppVersion().catch((error: unknown) => {
-          reportClientAppError(error);
-          return undefined;
-        }),
-        probeHostCapabilities(),
-        Promise.resolve()
-          .then(() => window.api.loadCanopyCloudAccount())
-          .catch((error: unknown) => {
+      const [appVersion, { snapshots, crashReports }, account] =
+        await Promise.all([
+          window.api.update.getAppVersion().catch((error: unknown) => {
             reportClientAppError(error);
-            return null;
+            return undefined;
           }),
-      ]);
+          probeHostCapabilities(),
+          Promise.resolve()
+            .then(() => window.api.loadCanopyCloudAccount())
+            .catch((error: unknown) => {
+              reportClientAppError(error);
+              return null;
+            }),
+        ]);
+      const crashReport = await crashReportAvailability(crashReports);
       return {
+        ...(crashReport ? { crashReport } : {}),
         context: {
           ...context,
           ...(typeof appVersion === 'string' && appVersion.length > 0
@@ -241,8 +230,6 @@ export function createDesktopFeedbackReportClient(): FeedbackReportClient {
         const { snapshots, errorSource } = await probeHostCapabilities();
         if (!snapshots && request.error)
           throw new Error(ERROR_REPORT_UNAVAILABLE_COPY);
-        // A disconnected/replaced host cannot turn an inspected archive into
-        // a fresh legacy collection. Ordinary old-host feedback still works.
         if (!snapshots && request.diagnosticsSnapshotId)
           throw new FeedbackDiagnosticsExpiredError();
         if (!snapshots)
@@ -258,8 +245,6 @@ export function createDesktopFeedbackReportClient(): FeedbackReportClient {
     },
     prepareDiagnostics: ({ error, ...request }) =>
       withReportErrors(async () => {
-        // Probe only when there is a key to gate, so other previews keep their
-        // single round trip.
         const errorSource =
           error !== undefined && 'source' in error
             ? (await probeHostCapabilities()).errorSource

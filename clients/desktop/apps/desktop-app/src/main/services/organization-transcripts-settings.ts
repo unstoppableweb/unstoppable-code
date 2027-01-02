@@ -12,17 +12,6 @@ import { ORGANIZATION_SETTINGS_OPERATIONS } from '@canopy/protocol/settings/oper
 import type { OrganizationTranscriptSettingsCalls } from '../organization-capabilities/web-core-calls';
 import type { SettingsOrchestratedOperation } from './account-organization-settings';
 
-// ---------------------------------------------------------------------------
-// The organization Transcripts pages on desktop (docs/organization-transcripts.md).
-//
-// Their settings table entries name web compatibility routes; desktop main
-// answers them through `core.organizationTranscripts.*` on the web core
-// instead, as the signed-in account, as the Project defaults page does. A
-// refusal becomes the settings error the web route would have answered, so
-// the shared pages handle both hosts alike. Downloads are not table entries;
-// they go through the download channel (`services/organization-transcript-download.ts`).
-// ---------------------------------------------------------------------------
-
 const OPS = ORGANIZATION_SETTINGS_OPERATIONS;
 
 function payloadOf(error: unknown): CanopyErrorPayload | null {
@@ -31,11 +20,6 @@ function payloadOf(error: unknown): CanopyErrorPayload | null {
   return null;
 }
 
-/**
- * The settings error for a failed call, matching the compat routes' statuses
- * and codes. A write whose refusal doesn't prove it never applied is
- * `uncertain`, never retried.
- */
 export function organizationTranscriptsSettingsError(
   error: unknown,
   write: boolean,
@@ -98,11 +82,6 @@ function run(
   };
 }
 
-/**
- * The web core call that answers an organization transcripts table entry, or
- * null for any other entry. `getCalls` is lazy so the web core client loads
- * only when a Transcripts page is opened.
- */
 export function organizationTranscriptsOrchestration(
   name: SettingsOperationName,
   validatedInput: unknown,

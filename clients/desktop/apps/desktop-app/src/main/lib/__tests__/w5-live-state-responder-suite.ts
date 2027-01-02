@@ -1,9 +1,3 @@
-/**
- * CAN-9912 D3-2 (CAN-10006): Electron main answers core-daemon's `core:w5`
- * live-state requests. One `holderId` is one fence holder (CAN-4989) across
- * requests; only a fence starts one; a failed step answers a code-only
- * failure; the owner session's end releases every holder.
- */
 import {
   currentLocalFenceHolder,
   deferUntilLocalFenceHolderEnds,
@@ -79,7 +73,7 @@ function fakeLive(): FakeLive {
 }
 
 export function registerW5LiveStateResponderSuite(): void {
-  describe('main live-state responder (CAN-9912 D3-2)', () => {
+  describe('main live-state responder', () => {
     it('answers each kind for its holder and runs them as one fence holder', async () => {
       const live = fakeLive();
       const responder = createLiveStateOwnerResponder(live.port);
@@ -142,7 +136,6 @@ export function registerW5LiveStateResponderSuite(): void {
         message: 'w5.liveState.drain: live-state:sessions',
       });
       expect(JSON.stringify(answer)).not.toContain('/secret/path');
-      // The fence stays down until the daemon ends the holder.
       expect(live.lifted).toEqual([]);
     });
 
@@ -154,7 +147,6 @@ export function registerW5LiveStateResponderSuite(): void {
       responder.releaseAll();
       expect(live.lifted).toEqual(['wt-1', 'wt-1']);
       expect(responder.holderCount()).toBe(0);
-      // A late commit for an ended holder is refused, not run unfenced.
       await expect(
         responder.answer(request('commit', 'h-1')),
       ).resolves.toMatchObject({ result: { status: 'failure' } });

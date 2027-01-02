@@ -37,11 +37,11 @@ export * from './worktree-writes';
 export * from './worker-git-worktree-writes';
 export * from './git-action-cancellation';
 export * from './worker-git-checkout-writes';
-// These factories have no import-time effects. Keep the daemon composition
-// out of main when it imports only the recorded checkout resolver.
-export { createRepoShadowManager } from './repo-shadow/repo-shadow-manager';
 export {
-  createCoreRepoShadowPinHandlers,
+  createRepoShadowManager,
+  repoShadowKey,
+} from './repo-shadow/repo-shadow-manager';
+export {
   createWorkerGitRepoShadowHandlers,
   type WorkerGitRepoShadowHost,
 } from './repo-shadow/worker-git-repo-shadow';

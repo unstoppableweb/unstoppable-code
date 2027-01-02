@@ -13,12 +13,6 @@ import {
 
 const CanopyIdentifierSchema = z.string().min(1).max(512);
 
-/**
- * Dedicated desktop-peer-only grant for split-temporary destructive approval
- * minting and consumption (CAN-9912). Renderers, agents, MCP, CLI clients, and
- * unproven peers never hold this grant, preserving the invariant that only the
- * user's Split project dialog can authorize effective permanent deletion.
- */
 export const CORE_WORKSPACE_SPLIT_TEMPORARY_GRANTS = {
   approveDestructive: 'core.workspace.splitTemporary.approveDestructive',
 } as const;
@@ -35,11 +29,6 @@ export const CoreWorkspaceSplitTemporaryPreviewItemSummarySchema =
     entries: z.array(CoreWorkspaceSplitTemporaryPreviewItemSummaryEntrySchema),
   });
 
-/**
- * Portable wire projection of one child repository in a temporary-workspace
- * split preview (CAN-9912). Host filesystem paths (`repoPath`) never cross the
- * wire; desktop projects `repoPath` locally from its workspace manifest.
- */
 export const CoreWorkspaceSplitTemporaryPreviewRepoSchema = z.strictObject({
   repoId: CanopyIdentifierSchema,
   repoName: z.string().min(1).max(512),

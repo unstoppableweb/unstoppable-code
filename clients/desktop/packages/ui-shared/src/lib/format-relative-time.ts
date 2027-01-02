@@ -1,10 +1,3 @@
-/**
- * Compact relative-time label ("42s ago" / "3m ago" / "5h ago" / "2d ago").
- * Invalid, missing, or future timestamps render as "just now". Shared by the
- * desktop renderer (`@/lib/format` re-export) and shared activity bodies so
- * both surfaces format identically. `now` defaults to the current time; a
- * surface that ticks its own clock passes it.
- */
 export function formatRelativeTime(
   timestamp: string | number | undefined,
   now: number = Date.now(),
@@ -33,14 +26,6 @@ export function formatRelativeTime(
   return `${days}d ago`;
 }
 
-/**
- * Shortest age label for a list row's last activity: minutes (`5m`), hours
- * (`3h`), days (`2d`), weeks from seven days (`3w`), months from thirty days
- * (`2mo`), and years (`1y`). The first minute reads `1m`, never `now`, so
- * every row carries the same number-and-unit label. Invalid or future times
- * read `1m` too. `now` is passed in so a list renders every row against one
- * clock tick.
- */
 export function formatCompactAge(
   timestamp: string | number,
   now: number,

@@ -8,22 +8,10 @@ import { isWakeLockSupportedPlatform } from '@canopy/desktop-shared/platform-cap
 import type { WakeLockState } from '@canopy/desktop-shared/types';
 import { getExecutionObservabilityIngest } from '../observability/ingest';
 import type { AppDiagnosticRecord } from '../observability/service';
-import {
-  createElectronPowerServices,
-  type PowerSaveBlockerLike,
-} from './electron-power-services';
-
-export type { PowerSaveBlockerLike } from './electron-power-services';
+import { createElectronPowerServices } from './electron-power-services';
 
 interface WakeLockBroadcastHandlers {
   stateChanged: (state: WakeLockState) => void;
-}
-
-export interface WakeLockServiceOptions {
-  platform?: NodeJS.Platform;
-  powerSaveBlocker?: PowerSaveBlockerLike | null;
-  recordDiagnostic?: (record: AppDiagnosticRecord) => void;
-  now?: () => number;
 }
 
 const NO_POWER: PlatformPowerServices = {
@@ -36,12 +24,10 @@ const NO_POWER: PlatformPowerServices = {
 
 let diagWarningEmitted = false;
 
-function defaultRecordDiagnostic(record: AppDiagnosticRecord): void {
+function recordDiagnostic(record: AppDiagnosticRecord): void {
   try {
     getExecutionObservabilityIngest().recordAppDiagnostic(record);
   } catch (error) {
-    // Diagnostics are best-effort and must not affect wake-lock cleanup, but
-    // emit a one-shot warning so a broken telemetry pipeline is not invisible.
     if (!diagWarningEmitted) {
       diagWarningEmitted = true;
       process.emitWarning(
@@ -59,20 +45,13 @@ function getErrorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-/**
- * The in-process composition: the core holder policy over Electron's
- * `powerSaveBlocker`, with desktop diagnostics and the renderer broadcast.
- */
 export class WakeLockService {
   private readonly policy: WakeLockPolicy;
 
-  constructor(options: WakeLockServiceOptions = {}) {
-    const platform = options.platform ?? hostPlatformOperatingSystem();
-    const recordDiagnostic =
-      options.recordDiagnostic ?? defaultRecordDiagnostic;
+  constructor() {
     this.policy = new WakeLockPolicy(
-      isWakeLockSupportedPlatform(platform)
-        ? createElectronPowerServices(options.powerSaveBlocker)
+      isWakeLockSupportedPlatform(hostPlatformOperatingSystem())
+        ? createElectronPowerServices()
         : NO_POWER,
       {
         record: (record): void =>
@@ -87,7 +66,6 @@ export class WakeLockService {
             code: 'CANOPY_WAKE_LOCK_ERROR',
           });
         },
-        ...(options.now && { now: options.now }),
       },
     );
   }

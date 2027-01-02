@@ -1,7 +1,13 @@
 import { BRAND } from '@canopy/brand/current';
+import { isGuestAccount } from '@canopy/desktop-shared/lib/guest-account';
 import { getGitHubClient } from '../lib/github-client';
 import { getCanopyCloudBaseUrl } from '../canopy-cloud/config';
-import { loadCanopyCloudAccount } from '../lib/canopy-cloud-account-store';
+import {
+  isCanopyCloudAccountReadDegraded,
+  loadCanopyCloudAccount,
+  subscribeCanopyCloudAccountChanges,
+  type CanopyCloudAccountEntry,
+} from '../lib/canopy-cloud-account-store';
 import { readClaudeAuthInfo } from '../lib/claude-auth';
 import type { CanopyAccountResponse } from '@canopy/protocol/canopy-server';
 import type {
@@ -11,6 +17,42 @@ import type {
 import type { GetAccountResponse } from '@canopy/execution-engine/node/codex-runtime/generated/v2/GetAccountResponse';
 
 const PROBE_TIMEOUT_MS = 3_000;
+const REFRESHED_ACCOUNT_REUSE_MS = 10_000;
+
+let refreshedAccount: {
+  apiKey: string;
+  updatedAt: string;
+  at: number;
+  tick: number;
+} | null = null;
+
+export function noteRefreshedAccount({
+  apiKey,
+  updatedAt,
+}: CanopyCloudAccountEntry): void {
+  refreshedAccount = {
+    apiKey,
+    updatedAt,
+    at: Date.now(),
+    tick: performance.now(),
+  };
+}
+
+function takeRefreshedAccount(entry: CanopyCloudAccountEntry): boolean {
+  const note = refreshedAccount;
+  if (note?.apiKey !== entry.apiKey || note.updatedAt !== entry.updatedAt)
+    return false;
+  refreshedAccount = null;
+  const age = Date.now() - note.at;
+  return (
+    age >= 0 &&
+    Math.max(age, performance.now() - note.tick) <= REFRESHED_ACCOUNT_REUSE_MS
+  );
+}
+
+let lastRead: CanopyServerTargetingInfo | null = null;
+let accountChanges = 0;
+let stopWatching: (() => void) | null = null;
 
 export interface GitHubTargetingInfo {
   id: string | null;
@@ -28,8 +70,8 @@ export interface CanopyServerTargetingInfo {
   emails: string[];
   organizationIds: string[];
   teamIds: string[];
-  /** The custody account the probe read (null: none); targeting, not LaunchDarkly. */
   custodyAccountId?: string | null;
+  custodyGuest?: boolean;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -186,8 +228,6 @@ export async function readClaudeTargetingInfo(): Promise<ProviderTargetingInfo> 
 }
 
 async function readCodexAccount(): Promise<GetAccountResponse | null> {
-  // Both Codex modules reach plugin resolution, which reads feature flags.
-  // Load them only when probing so flag-service initialization does not cycle.
   const { parseGetAccountResponsePayload } =
     await import('@canopy/core-runtime/node/agent/providers/codex');
   const { getCodexRuntimeService } = await import('../codex/runtime-service');
@@ -273,8 +313,22 @@ function normalizeAccountResponse(
 }
 
 export async function readCanopyServerTargetingInfo(): Promise<CanopyServerTargetingInfo> {
-  const entry = await loadCanopyCloudAccount().catch(() => null);
+  stopWatching ??= subscribeCanopyCloudAccountChanges((): void => {
+    accountChanges += 1;
+    lastRead = null;
+  });
+  const changes = accountChanges;
+  let entry: CanopyCloudAccountEntry | null = null;
+  let readFailed = false;
+  try {
+    entry = await loadCanopyCloudAccount();
+    readFailed = entry === null && isCanopyCloudAccountReadDegraded();
+  } catch {
+    readFailed = true;
+  }
+  if (readFailed && lastRead) return lastRead;
   if (!entry || entry.apiKey.trim().length === 0) {
+    lastRead = null;
     return {
       userIds: [],
       emails: [],
@@ -284,6 +338,19 @@ export async function readCanopyServerTargetingInfo(): Promise<CanopyServerTarge
     };
   }
   const custodyAccountId = entry.account?.id ?? null;
+  const custodyGuest = isGuestAccount(entry);
+  const saved: CanopyServerTargetingInfo = {
+    userIds: entry.account ? [entry.account.id] : [],
+    emails: entry.account ? [entry.account.email] : [],
+    organizationIds: sortUnique(
+      (entry.organizations ?? []).map((organization) => organization.id),
+    ),
+    teamIds: sortUnique((entry.teams ?? []).map((team) => team.id)),
+    custodyAccountId,
+    custodyGuest,
+  };
+  if (changes === accountChanges) lastRead = saved;
+  if (entry.account && takeRefreshedAccount(entry)) return saved;
 
   try {
     const baseUrl = getCanopyCloudBaseUrl();
@@ -312,18 +379,11 @@ export async function readCanopyServerTargetingInfo(): Promise<CanopyServerTarge
       ),
       teamIds: payload.teams.map((team) => team.id),
       custodyAccountId,
+      custodyGuest,
     };
   } catch (error) {
     warnProbeFailure(`${BRAND.displayName} Cloud`, error);
   }
 
-  return {
-    userIds: entry.account ? [entry.account.id] : [],
-    emails: entry.account ? [entry.account.email] : [],
-    organizationIds: sortUnique(
-      (entry.organizations ?? []).map((organization) => organization.id),
-    ),
-    teamIds: sortUnique((entry.teams ?? []).map((team) => team.id)),
-    custodyAccountId,
-  };
+  return saved;
 }

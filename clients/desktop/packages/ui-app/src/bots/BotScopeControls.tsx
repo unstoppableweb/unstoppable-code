@@ -5,13 +5,13 @@ import {
   ChoiceList,
   DialogModal,
   Notice,
+  SettingsFieldButton,
+  SettingsRowsRow,
 } from '@canopy/ui-shared/components';
 import { REPLAY_MASK_CLASS } from '@canopy/ui-shared/lib/replay-privacy';
 import { BOT_SCOPE_COPY } from './bots-copy';
 
-/** A scope a Bot can live in: Personal or one of the person's organizations. */
 export interface BotScopeOption {
-  /** An opaque key the host maps back to the scope. */
   readonly key: string;
   readonly label: string;
 }
@@ -23,7 +23,6 @@ interface ScopeChoicesProps {
   readonly onPick: (key: string) => void;
   readonly describe?: (key: string) => string | null;
   readonly testIdPrefix: string;
-  /** Pins a move to `picked` unpins; named before the person confirms. */
   readonly unpinned: readonly string[];
   readonly failed: boolean;
 }
@@ -85,7 +84,6 @@ function ScopeChoices({
   );
 }
 
-/** A move that resolves whether it landed. */
 type Move = (key: string) => Promise<boolean>;
 
 function useMove(onMove: Move): {
@@ -112,20 +110,13 @@ function useMove(onMove: Move): {
 }
 
 export interface BotScopeFieldProps {
-  /** Where the Bot lives now, as the workspace switcher names it. */
   readonly currentLabel: string;
-  /** The other scopes it can move to; none hides Move to…. */
   readonly choices: readonly BotScopeOption[];
-  /** Names of the pinned projects a move to `key` unpins. */
   readonly unpinnedNames: (key: string) => readonly string[];
   readonly onMove: Move;
   readonly disabled?: boolean;
 }
 
-/**
- * CAN-10684 rule H: where a custom Bot lives, in its settings, and Move to…,
- * which confirms first and names the pinned projects the move unpins.
- */
 export function BotScopeField({
   currentLabel,
   choices,
@@ -137,37 +128,38 @@ export function BotScopeField({
   const [target, setTarget] = useState<string | null>(null);
   const move = useMove(onMove);
   const close = (): void => {
-    // A move in flight finishes first: its reply decides what happens.
     if (move.pending) return;
     setMoving(false);
     setTarget(null);
     move.reset();
   };
   return (
-    <div
-      className="flex items-center justify-between gap-3"
-      data-testid="bot-scope-field"
-    >
-      <div className="flex flex-col">
-        <span className="text-m fg-primary">{BOT_SCOPE_COPY.livesIn}</span>
-        <span
-          className={`text-s fg-secondary ${REPLAY_MASK_CLASS}`}
-          data-testid="bot-scope-current"
-        >
-          {currentLabel}
-        </span>
-      </div>
-      {choices.length === 0 ? null : (
-        <Button
-          variant="secondary"
-          size="compact"
-          disabled={disabled}
-          onClick={(): void => setMoving(true)}
-          data-testid="bot-scope-move"
-        >
-          {BOT_SCOPE_COPY.moveTo}
-        </Button>
-      )}
+    <>
+      <SettingsRowsRow
+        label={BOT_SCOPE_COPY.livesIn}
+        dataTestId="bot-scope-field"
+        control={
+          choices.length === 0 ? (
+            <span
+              className={`text-xs fg-secondary ${REPLAY_MASK_CLASS}`}
+              data-testid="bot-scope-current"
+            >
+              {currentLabel}
+            </span>
+          ) : (
+            <div className={`w-72 max-w-full ${REPLAY_MASK_CLASS}`}>
+              <SettingsFieldButton
+                aria-label={`${BOT_SCOPE_COPY.livesIn}: ${currentLabel}. ${BOT_SCOPE_COPY.moveTo}`}
+                disabled={disabled}
+                onClick={(): void => setMoving(true)}
+                data-testid="bot-scope-move"
+              >
+                <span data-testid="bot-scope-current">{currentLabel}</span>
+              </SettingsFieldButton>
+            </div>
+          )
+        }
+      />
       {moving && (
         <DialogModal
           title={BOT_SCOPE_COPY.moveTitle}
@@ -217,30 +209,20 @@ export function BotScopeField({
           </div>
         </DialogModal>
       )}
-    </div>
+    </>
   );
 }
 
 export interface ChooseBotScopeDialogProps {
   readonly botName: string;
-  /** Personal and the person's organizations. */
   readonly options: readonly BotScopeOption[];
-  /** The suggested choice's key, preselected; `null` preselects nothing. */
   readonly preselected: string | null;
-  /** Why `preselected` is suggested, shown under it. */
   readonly reason: string | null;
-  /** Names of the pinned projects a move to `key` unpins. */
   readonly unpinnedNames: (key: string) => readonly string[];
-  /** Saves the choice; resolves whether it landed. */
   readonly onConfirm: Move;
   readonly onClose: () => void;
 }
 
-/**
- * CAN-10684 rule J: "Where does <Bot> belong?" for a Bot saved before
- * scopes that nothing places. The suggestion is preselected; Cancel changes
- * nothing. A failed save keeps the dialog open and says so.
- */
 export function ChooseBotScopeDialog({
   botName,
   options,
@@ -253,7 +235,6 @@ export function ChooseBotScopeDialog({
   const [picked, setPicked] = useState<string | null>(preselected);
   const move = useMove(onConfirm);
   const title = BOT_SCOPE_COPY.belongsTitle(botName);
-  // A move in flight finishes first: Cancel can't race its reply.
   const close = (): void => {
     if (!move.pending) onClose();
   };

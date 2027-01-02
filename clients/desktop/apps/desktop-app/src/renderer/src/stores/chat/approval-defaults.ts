@@ -1,6 +1,3 @@
-// Shared helper for stamping a freshly created chat tab with its resolved
-// approval-mode default. Kept out of tab-lifecycle.ts/messaging.ts so both
-// can call it without a circular import.
 import {
   CODE_REVIEW_CHAT_PROJECT_ID,
   PLAN_EXPLORE_CHAT_PROJECT_ID,
@@ -8,8 +5,10 @@ import {
   type ApprovalMode,
   type WorktreeSelection,
 } from '@canopy/desktop-shared/types';
+import { reportClientAppError } from '@canopy/desktop-instrumentation/client';
 import { worktreeKey } from './utils';
 import type { ChatState } from './state';
+import { inFlightTabCreation } from './pending-tab-creation';
 
 type ChatSet = (
   partial:
@@ -57,6 +56,214 @@ export function approvalDefaultCacheKey(
 
 const provisionalApprovalModeResolutions = new Map<string, Promise<void>>();
 
+const FIRST_CHAT_PICK_PREFIX = 'canopy.firstChatApprovalPick.v1:';
+const FIRST_CHAT_PICK_MAX_AGE_MS = 24 * 60 * 60 * 1000;
+const FIRST_CHAT_PICK_SOURCE = 'chat_tabs.first_chat_approval_pick';
+const APPROVAL_MODE_BREADTH: Readonly<Record<ApprovalMode, number>> = {
+  ask: 0,
+  auto: 1,
+  'full-access': 2,
+};
+
+function isApprovalMode(value: unknown): value is ApprovalMode {
+  return (
+    typeof value === 'string' &&
+    Object.prototype.hasOwnProperty.call(APPROVAL_MODE_BREADTH, value)
+  );
+}
+
+function firstChatPickStorage(): Storage | undefined {
+  try {
+    return typeof window === 'undefined' ? undefined : window.localStorage;
+  } catch (error: unknown) {
+    reportClientAppError(error, { source: FIRST_CHAT_PICK_SOURCE });
+    return undefined;
+  }
+}
+
+interface FirstChatPick {
+  mode: ApprovalMode;
+  at: number;
+  chatId?: string;
+  raw: string;
+}
+
+const livePicks = new Map<string, FirstChatPick>();
+const inheritedPicks = new Map<string, FirstChatPick>();
+const savedModes = new Map<string, ApprovalMode>();
+
+function pickKey(key: string, chatId: string): string {
+  return JSON.stringify([key, chatId]);
+}
+
+export function isNarrowerApprovalMode(
+  a: ApprovalMode,
+  b: ApprovalMode,
+): boolean {
+  return APPROVAL_MODE_BREADTH[a] < APPROVAL_MODE_BREADTH[b];
+}
+
+function forgetFirstChatPick(key: string, raw?: string): void {
+  try {
+    const storage = firstChatPickStorage();
+    if (!raw || storage?.getItem(FIRST_CHAT_PICK_PREFIX + key) === raw)
+      storage?.removeItem(FIRST_CHAT_PICK_PREFIX + key);
+  } catch (error: unknown) {
+    reportClientAppError(error, { source: FIRST_CHAT_PICK_SOURCE });
+  }
+}
+
+export function forgetChatPick(key: string, chatId: string): void {
+  const id = pickKey(key, chatId);
+  livePicks.delete(id);
+  inheritedPicks.delete(id);
+  savedModes.delete(id);
+  forgetFirstChatPick(id);
+}
+
+export function savedChatMode(
+  key: string,
+  chatId: string,
+): ApprovalMode | undefined {
+  return savedModes.get(pickKey(key, chatId));
+}
+
+function writeFirstChatPick(key: string, raw: string): void {
+  try {
+    const storage = firstChatPickStorage();
+    storage?.setItem(FIRST_CHAT_PICK_PREFIX + key, raw);
+    for (const name of Object.keys(storage ?? {}))
+      if (name.startsWith(FIRST_CHAT_PICK_PREFIX))
+        readFirstChatPick(name.slice(FIRST_CHAT_PICK_PREFIX.length));
+  } catch (error: unknown) {
+    reportClientAppError(error, { source: FIRST_CHAT_PICK_SOURCE });
+  }
+}
+
+export function confirmFirstChatMode(
+  key: string,
+  chatId: string,
+  mode: ApprovalMode | undefined,
+  starter = false,
+): void {
+  if (!mode) return;
+  const id = pickKey(key, chatId);
+  savedModes.set(id, mode);
+  const local = livePicks.get(id);
+  const inherited = inheritedPicks.get(id);
+  const pick = local ?? inherited;
+  if (!pick || APPROVAL_MODE_BREADTH[mode] > APPROVAL_MODE_BREADTH[pick.mode])
+    return;
+  livePicks.delete(id);
+  inheritedPicks.delete(id);
+  if (pick.chatId === chatId) forgetFirstChatPick(id, pick.raw);
+  if (!pick.chatId || pick.chatId === chatId || starter)
+    forgetFirstChatPick(key, pick.raw);
+}
+
+function readFirstChatPick(key: string): FirstChatPick | undefined {
+  let raw: string | null | undefined;
+  try {
+    raw = firstChatPickStorage()?.getItem(FIRST_CHAT_PICK_PREFIX + key);
+  } catch (error: unknown) {
+    reportClientAppError(error, { source: FIRST_CHAT_PICK_SOURCE });
+    return undefined;
+  }
+  if (raw === null || raw === undefined) return undefined;
+  let stored: unknown;
+  try {
+    stored = JSON.parse(raw);
+  } catch (error: unknown) {
+    reportClientAppError(error, { source: FIRST_CHAT_PICK_SOURCE });
+    forgetFirstChatPick(key, raw);
+    return undefined;
+  }
+  const now = Date.now();
+  if (
+    typeof stored === 'object' &&
+    stored !== null &&
+    'mode' in stored &&
+    'at' in stored &&
+    isApprovalMode(stored.mode) &&
+    typeof stored.at === 'number' &&
+    stored.at <= now &&
+    now - stored.at < FIRST_CHAT_PICK_MAX_AGE_MS
+  )
+    return {
+      mode: stored.mode,
+      at: stored.at,
+      raw,
+      ...('chatId' in stored && typeof stored.chatId === 'string'
+        ? { chatId: stored.chatId }
+        : {}),
+    };
+  forgetFirstChatPick(key, raw);
+  return undefined;
+}
+
+export function restoredFirstChatPick(
+  key: string,
+  chatId: string,
+  mode: ApprovalMode,
+): boolean {
+  const id = pickKey(key, chatId);
+  const pick = readFirstChatPick(id) ?? readFirstChatPick(key);
+  if (pick?.chatId !== chatId) return false;
+  inheritedPicks.set(id, pick);
+  if (APPROVAL_MODE_BREADTH[mode] > APPROVAL_MODE_BREADTH[pick.mode])
+    return true;
+  confirmFirstChatMode(key, chatId, mode);
+  return false;
+}
+
+function applyFirstChatPick(
+  sel: WorktreeSelection,
+  chatId: string,
+  mode: ApprovalMode | undefined,
+  set: ChatSet,
+  get: ChatGet,
+): ApprovalMode | undefined {
+  if (mode === undefined) return mode;
+  const key = worktreeKey(sel);
+  const id = pickKey(key, chatId);
+  if (livePicks.has(id)) return mode;
+  const stored = readFirstChatPick(id) ?? readFirstChatPick(key);
+  if (!stored) return mode;
+  if (
+    stored.chatId !== chatId &&
+    get().worktreeChats[key]?.tabs.some(
+      (tab) => tab.id !== chatId && tab.kind !== 'file',
+    )
+  ) {
+    if (!stored.chatId) forgetFirstChatPick(key, stored.raw);
+    return mode;
+  }
+  inheritedPicks.set(id, stored);
+  const picked =
+    APPROVAL_MODE_BREADTH[stored.mode] < APPROVAL_MODE_BREADTH[mode]
+      ? stored.mode
+      : mode;
+  if (picked === mode) return mode;
+  set((state) => {
+    const wc = state.worktreeChats[key];
+    if (!wc) return state;
+    return {
+      worktreeChats: {
+        ...state.worktreeChats,
+        [key]: {
+          ...wc,
+          tabs: wc.tabs.map((tab) =>
+            tab.id === chatId && tab.kind !== 'file'
+              ? { ...tab, approvalMode: picked }
+              : tab,
+          ),
+        },
+      },
+    };
+  });
+  return picked;
+}
+
 function provisionalResolutionKey(
   sel: WorktreeSelection,
   chatId: string,
@@ -64,11 +271,6 @@ function provisionalResolutionKey(
   return `${worktreeKey(sel)}/${chatId}`;
 }
 
-/**
- * The fresh approval-default lookup still pending for a starter that shows a
- * provisional (cached) mode, or `undefined` when none is. Senders await it
- * before reading the tab's mode, so a provisional value never reaches a turn.
- */
 export function pendingProvisionalApprovalMode(
   sel: WorktreeSelection,
   chatId: string,
@@ -78,23 +280,79 @@ export function pendingProvisionalApprovalMode(
   );
 }
 
-/**
- * Resolves the default (`ChatApprovalsSlice.fetchApprovalDefault`) for a
- * just-created tab and stamps `approvalMode` onto
- * that tab — but only if nothing else (the user via the picker, or a
- * faster-resolving concurrent lookup) has set an explicit mode in the
- * meantime. The returned mode is the tab's latest explicit value, so callers
- * that commit canonical tab creation can persist the resolved default (or a
- * user choice that won the race) atomically with the new tab.
- *
- * Explicit tab creation stays synchronous and can use a cached value while a
- * fresh lookup is pending. A new worktree's starter may also be exposed at
- * once with the cached default, marked `approvalModeProvisional` (CAN-6957):
- * this helper still runs the fresh lookup for it, replaces the mode only while
- * the marker is set (the picker clears it, so a user choice wins), and clears
- * the marker on every exit. Without a cached value the starter waits for the
- * lookup before it is exposed, so its first rendered mode is authoritative.
- */
+export function recordPendingFirstChatPick(
+  sel: WorktreeSelection,
+  chatId: string,
+  mode: ApprovalMode,
+  state: ChatState,
+): boolean {
+  const key = worktreeKey(sel);
+  const id = pickKey(key, chatId);
+  const tabs = state.worktreeChats[key]?.tabs;
+  if (
+    !pendingProvisionalApprovalMode(sel, chatId) &&
+    !livePicks.has(id) &&
+    !tabs?.some((tab) => tab.id === chatId && tab.pendingInitialCreation) &&
+    !inFlightTabCreation(sel.projectId, sel.worktreeId, chatId)
+  )
+    return false;
+  const at = Date.now();
+  const raw = JSON.stringify({ mode, at, chatId });
+  livePicks.set(id, { mode, at, chatId, raw });
+  writeFirstChatPick(id, raw);
+  const named = readFirstChatPick(key)?.chatId;
+  if (
+    !tabs?.some(
+      (tab) =>
+        tab.kind !== 'file' &&
+        tab.id !== chatId &&
+        (named === undefined || tab.id === named),
+    )
+  )
+    writeFirstChatPick(key, raw);
+  return true;
+}
+
+export async function refreshCreationMode(
+  sel: WorktreeSelection,
+  chatId: string,
+  set: ChatSet,
+  get: ChatGet,
+): Promise<void> {
+  const key = worktreeKey(sel);
+  const id = pickKey(key, chatId);
+  if (livePicks.has(id)) return;
+  const fresh = await get().fetchApprovalDefault(
+    sel.projectId,
+    sel.worktreeId,
+    { forceFresh: true },
+  );
+  if (!fresh || livePicks.has(id)) return;
+  set((state) => {
+    const wc = state.worktreeChats[key];
+    const tab = wc?.tabs.find((entry) => entry.id === chatId);
+    if (
+      !wc ||
+      !tab ||
+      tab.kind === 'file' ||
+      (tab.approvalMode &&
+        APPROVAL_MODE_BREADTH[tab.approvalMode] <= APPROVAL_MODE_BREADTH[fresh])
+    )
+      return state;
+    return {
+      worktreeChats: {
+        ...state.worktreeChats,
+        [key]: {
+          ...wc,
+          tabs: wc.tabs.map((entry) =>
+            entry === tab ? { ...entry, approvalMode: fresh } : entry,
+          ),
+        },
+      },
+    };
+  });
+}
+
 export async function applyResolvedApprovalModeForNewTab(
   sel: WorktreeSelection,
   chatId: string,
@@ -107,19 +365,11 @@ export async function applyResolvedApprovalModeForNewTab(
   );
   if (existingTab?.kind !== 'file' && existingTab?.approvalMode !== undefined) {
     if (existingTab.approvalModeProvisional === true) {
-      // Keep this path free of any `await` before the resolution registers:
-      // senders find the pending lookup only once it is registered, so a gap
-      // here would let the cached mode reach a turn.
       return resolveProvisionalApprovalMode(sel, chatId, set, get);
     }
-    return existingTab.approvalMode;
+    return applyFirstChatPick(sel, chatId, existingTab.approvalMode, set, get);
   }
 
-  // Tab creation is a durability boundary, so confirm the current main-owned
-  // default instead of trusting a cache that may have been warmed while a
-  // Settings preference update was still in flight. A forced request also
-  // supersedes any older in-flight lookup for this scope, preventing that
-  // older response from replacing the creation-time result.
   const mode = await get().fetchApprovalDefault(sel.projectId, sel.worktreeId, {
     forceFresh: true,
   });
@@ -139,10 +389,10 @@ export async function applyResolvedApprovalModeForNewTab(
   const tab = get().worktreeChats[key]?.tabs.find(
     (entry) => entry.id === chatId,
   );
-  return tab?.kind === 'file' ? undefined : tab?.approvalMode;
+  if (!tab || tab.kind === 'file') return undefined;
+  return applyFirstChatPick(sel, chatId, tab.approvalMode, set, get);
 }
 
-/** Applies the fresh mode, unless the tab is gone or the picker won. */
 function clearProvisionalMarker(
   set: ChatSet,
   key: string,
@@ -153,7 +403,6 @@ function clearProvisionalMarker(
     const wc = state.worktreeChats[key];
     if (!wc) return state;
     const tab = wc.tabs.find((t) => t.id === chatId);
-    // Closed mid-lookup, or the picker already cleared the marker.
     if (!tab || tab.kind === 'file' || tab.approvalModeProvisional !== true) {
       return state;
     }
@@ -161,7 +410,7 @@ function clearProvisionalMarker(
       t.id === chatId
         ? {
             ...t,
-            ...(fresh === undefined ? {} : { approvalMode: fresh }),
+            approvalMode: fresh ?? 'ask',
             approvalModeProvisional: undefined,
           }
         : t,
@@ -183,8 +432,6 @@ async function resolveProvisionalApprovalMode(
 ): Promise<ApprovalMode | undefined> {
   const key = worktreeKey(sel);
   const resolutionKey = provisionalResolutionKey(sel, chatId);
-  // One lookup per tab: a second caller joins the one in flight, so every
-  // waiter is released by the same lookup and none is replaced.
   const inFlight = provisionalApprovalModeResolutions.get(resolutionKey);
   if (inFlight) {
     await inFlight;
@@ -193,24 +440,20 @@ async function resolveProvisionalApprovalMode(
     );
     return joined?.kind === 'file' ? undefined : joined?.approvalMode;
   }
+  let fresh: ApprovalMode | undefined;
   const resolution = (async (): Promise<void> => {
-    let fresh: ApprovalMode | undefined;
     try {
-      // Same durability boundary as above: never trust the cached value that
-      // the provisional mode came from. `fetchApprovalDefault` already falls
-      // back to the cache or 'ask' on a failed lookup.
       fresh = await get().fetchApprovalDefault(sel.projectId, sel.worktreeId, {
         forceFresh: true,
+        rejectOnFailure: true,
       });
+    } catch (error: unknown) {
+      reportClientAppError(error, { source: FIRST_CHAT_PICK_SOURCE });
+      fresh = undefined;
     } finally {
-      // Clear the marker on every exit. A lookup that throws keeps the shown
-      // cached mode, the value a failed lookup resolves to anyway, and
-      // propagates like the non-provisional path.
       clearProvisionalMarker(set, key, chatId, fresh);
     }
   })();
-  // Senders and canonical creation only wait for the marker to clear; a failed
-  // lookup leaves the cached mode in place, so they must never see it reject.
   const settled = resolution.then(
     () => undefined,
     () => undefined,
@@ -226,5 +469,7 @@ async function resolveProvisionalApprovalMode(
   const tab = get().worktreeChats[key]?.tabs.find(
     (entry) => entry.id === chatId,
   );
-  return tab?.kind === 'file' ? undefined : tab?.approvalMode;
+  if (!tab || tab.kind === 'file') return undefined;
+  if (tab.approvalMode !== fresh) return tab.approvalMode;
+  return applyFirstChatPick(sel, chatId, tab.approvalMode, set, get);
 }

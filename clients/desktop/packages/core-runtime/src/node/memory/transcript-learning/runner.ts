@@ -12,9 +12,9 @@ export type ChatLearningWorkerRunner = (
   signal: AbortSignal,
 ) => Promise<ChatLearningWorkerResult>;
 
-/** One bounded thread at a time; never queue transcript work or fall back to main. */
 export function createChatLearningWorkerRunner(
-  resolveWorkerScriptPath: () => string,
+  resolveWorkerScript: () => string,
+  options: { readonly source: 'path' | 'code' } = { source: 'path' },
 ): ChatLearningWorkerRunner {
   let active = false;
   const err = (detail: string): Error =>
@@ -48,8 +48,6 @@ export function createChatLearningWorkerRunner(
           else if (result) resolve(result);
           else reject(err('returned no result'));
         };
-        // The canonical host still owns the borrowed FD. Stop every read before
-        // resolving, so its owner can safely close it even on abort/deadline.
         if (worker) void worker.terminate().then(release, release);
         else release();
       };
@@ -61,7 +59,8 @@ export function createChatLearningWorkerRunner(
       );
       signal.addEventListener('abort', abort, { once: true });
       try {
-        worker = new Worker(resolveWorkerScriptPath(), {
+        worker = new Worker(resolveWorkerScript(), {
+          eval: options.source === 'code',
           workerData: { request: parsed.data, deadline },
           resourceLimits: { maxOldGenerationSizeMb: 256 },
         });

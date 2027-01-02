@@ -1,16 +1,13 @@
 import { useMemo } from 'react';
 import { readBotDecisionToolCall } from '@canopy/desktop-shared/lib/bot-decisions';
+import { BOTS_EXPERIMENT_ID } from '@canopy/protocol/experiments';
 import { CLIENT_FEATURE_FLAGS } from '@canopy/protocol/feature-flags';
+import { readBotDecisionOpenToolCall } from '@canopy/ui-shared/components/bots';
+import { brand } from '@/lib/brand';
 import { useFeatureFlagsStore } from '@/stores/featureFlagsStore';
+import { useLabsExperimentEnabled } from '@/stores/labsExperimentsStore';
 import type { KeepsOwnRow } from './tool-step-groups';
 
-/**
- * A Bot's Decided row (CAN-10156) is a turn-level row: it keeps its own row
- * when the turn folds or groups its steps, so the person
- * sees the decision and its Override without opening the turn. It reads a
- * call through the same check as the row (`readBotDecisionToolCall`), and
- * composes with the chat's other rules.
- */
 export function botDecisionKeepsOwnRow(
   other: KeepsOwnRow | undefined,
 ): KeepsOwnRow {
@@ -19,16 +16,34 @@ export function botDecisionKeepsOwnRow(
     readBotDecisionToolCall(block.toolName, block.input, block.result) !== null;
 }
 
-/** The chat's rule with Decided rows added while Bot modes is on. */
+export function openedDecisionKeepsOwnRow(
+  other: KeepsOwnRow | undefined,
+  trustedMcpNamespace: string,
+): KeepsOwnRow {
+  return (block) =>
+    other?.(block) === true ||
+    readBotDecisionOpenToolCall(
+      block.toolName,
+      block.input,
+      block.result,
+      trustedMcpNamespace,
+    ) !== null;
+}
+
 export function useBotDecisionRows(
   other: KeepsOwnRow | undefined,
 ): KeepsOwnRow | undefined {
-  // The same switch `ToolCallBlock` draws the Decided row under.
   const botModesEnabled = useFeatureFlagsStore((flags) =>
     flags.isEnabled(CLIENT_FEATURE_FLAGS.canopyDesktopBotModes.key),
   );
-  return useMemo(
-    () => (botModesEnabled ? botDecisionKeepsOwnRow(other) : other),
-    [botModesEnabled, other],
+  const botDecisionsEnabled = useFeatureFlagsStore((flags) =>
+    flags.isEnabled(CLIENT_FEATURE_FLAGS.canopyDesktopBotDecisions.key),
   );
+  const botsEnabled = useLabsExperimentEnabled(BOTS_EXPERIMENT_ID);
+  return useMemo(() => {
+    const withModes = botModesEnabled ? botDecisionKeepsOwnRow(other) : other;
+    return botsEnabled && botDecisionsEnabled
+      ? openedDecisionKeepsOwnRow(withModes, brand.tools.namespace)
+      : withModes;
+  }, [botModesEnabled, botDecisionsEnabled, botsEnabled, other]);
 }

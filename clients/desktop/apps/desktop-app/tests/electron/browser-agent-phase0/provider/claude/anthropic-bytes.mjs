@@ -1,6 +1,3 @@
-// Pure helpers over captured Anthropic Messages request bodies: byte
-// breakdowns, between-tool diffs, phase classification and shape digests.
-// No provider, network or filesystem access.
 import { createHash } from 'node:crypto';
 
 const enc = (value) => Buffer.byteLength(JSON.stringify(value) ?? 'null');
@@ -9,12 +6,10 @@ export function sha256(text) {
   return createHash('sha256').update(text).digest('hex');
 }
 
-/** True for a `POST /v1/messages` capture record (count_tokens excluded). */
 export function isMessagesRecord(record) {
   return record?.surface === 'anthropic-messages' && record?.method === 'POST';
 }
 
-/** Parsed JSON body of a capture record, or null. */
 export function recordBody(record) {
   return record?.parse === 'ok' &&
     record.json &&
@@ -28,7 +23,6 @@ function blocksOf(content) {
   return Array.isArray(content) ? content : [];
 }
 
-/** Text of a tool_result `content` (string or block array). */
 export function toolResultText(block) {
   return blocksOf(block?.content)
     .map((inner) => (typeof inner?.text === 'string' ? inner.text : ''))
@@ -41,17 +35,12 @@ function systemBlocks(body) {
   return Array.isArray(body?.system) ? body.system : [];
 }
 
-/** Concatenated system text. */
 export function systemText(body) {
   return systemBlocks(body)
     .map((block) => block?.text ?? '')
     .join('\n');
 }
 
-/**
- * Byte breakdown of one request. Sizes are the UTF-8 length of each part
- * re-serialized as JSON, so they sum to the wire size minus `framingBytes`.
- */
 export function breakdownRequest(body, totalBytes) {
   const topLevel = {};
   for (const [key, value] of Object.entries(body ?? {}))
@@ -135,7 +124,6 @@ export function breakdownRequest(body, totalBytes) {
   };
 }
 
-/** Growth series: bytes and deltas across consecutive requests of one loop. */
 export function growthSeries(breakdowns) {
   return breakdowns.map((entry, index) => ({
     request: index + 1,
@@ -149,22 +137,12 @@ export function growthSeries(breakdowns) {
   }));
 }
 
-/** Names of the tools advertised in a request body. */
 export function advertisedToolNames(body) {
   return (Array.isArray(body?.tools) ? body.tools : [])
     .map((tool) => tool?.name)
     .filter(Boolean);
 }
 
-/**
- * Phase per capture record, by arrival order (seq):
- *  - up to and including the first /v1/messages POST: before-inference
- *  - after it, up to the result message: after-tools
- *  - after the result message: completion
- * `resultSeq` is the largest seq already captured when the result message was
- * read (null when there was no result). With no /v1/messages POST at all,
- * every record is before-inference.
- */
 export function classifyRecordsByPhase(records, { resultSeq = null } = {}) {
   const messageSeqs = records
     .filter(isMessagesRecord)
@@ -182,7 +160,6 @@ export function classifyRecordsByPhase(records, { resultSeq = null } = {}) {
   return out;
 }
 
-/** Records of one phase. */
 export function recordsInPhase(records, phases, phase) {
   return records.filter((record) => phases.get(record.seq) === phase);
 }
@@ -204,10 +181,6 @@ function canariesIn(text, canaries) {
     .map(([id]) => id);
 }
 
-/**
- * Between-tool attachment pass: for consecutive requests of one loop, what
- * did the harness add besides the [assistant tool_use, user tool_result] pair?
- */
 export function betweenToolDiff(prevBody, nextBody, canaries = {}) {
   const prev = Array.isArray(prevBody?.messages) ? prevBody.messages : [];
   const next = Array.isArray(nextBody?.messages) ? nextBody.messages : [];
@@ -256,7 +229,6 @@ export function betweenToolDiff(prevBody, nextBody, canaries = {}) {
       role === 'user' &&
       described.some((block) => block.type === 'tool_result');
     if (!isAssistantPair && !isResultMessage) {
-      // A user message that mixes tool_result with other blocks: only the other blocks are extras.
       for (const block of described) {
         if (hasResult && block.type === 'tool_result') continue;
         extras.push({
@@ -316,7 +288,6 @@ export function betweenToolDiff(prevBody, nextBody, canaries = {}) {
 const UUID = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi;
 const HEX64 = /\b[0-9a-f]{64}\b/gi;
 
-/** Normalize volatile substrings (ids, cwd) so two launches can be compared. */
 export function normalizeText(text, replacements = []) {
   let out = text;
   for (const { from, to } of replacements)
@@ -324,7 +295,6 @@ export function normalizeText(text, replacements = []) {
   return out.replace(UUID, '<uuid>').replace(HEX64, '<hex64>');
 }
 
-/** Digest of a request's model-visible content, after normalization. */
 export function shapeDigest(body, replacements = []) {
   const norm = (value) =>
     normalizeText(JSON.stringify(stripCache(value ?? null)), replacements);
@@ -342,7 +312,6 @@ export function shapeDigest(body, replacements = []) {
   };
 }
 
-/** Compare two request series (same script) index by index after normalization. */
 export function compareRequestSeries(seriesA, seriesB) {
   const count = Math.min(seriesA.length, seriesB.length);
   const perRequest = [];
@@ -381,10 +350,6 @@ export function compareRequestSeries(seriesA, seriesB) {
   };
 }
 
-/**
- * Model-visible text the harness added to the first request around the
- * probe's own prompt: extra system text and non-prompt user text blocks.
- */
 export function harnessAddedText(body, { probeSystemPrompt, probePrompt }) {
   const system = systemText(body);
   const added = [];
@@ -411,7 +376,6 @@ export function harnessAddedText(body, { probeSystemPrompt, probePrompt }) {
   };
 }
 
-/** Distinct `model` values across messages records. */
 export function modelsSeen(records) {
   const models = new Map();
   for (const record of records.filter(isMessagesRecord)) {

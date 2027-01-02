@@ -1,3 +1,4 @@
+import type { PersistedChatTab } from '@canopy/core-runtime/node/chat/storage/documents';
 import { lstat, mkdir, readFile } from 'node:fs/promises';
 import { isAbsolute, join, resolve } from 'node:path';
 import '@canopy/core-runtime/node/chat/storage/document-types';
@@ -31,7 +32,10 @@ import {
 import {
   ChatScopeRootResolverConflictError,
   installChatScopeRootResolver,
+  setChatScopeSealedStorageProvider,
+  type ChatScopeSealedStorage,
 } from '@canopy/core-runtime/node/chat/storage/chat-scope-file-codec';
+import type { DaemonWorkflowRecordSealerFactory } from '@canopy/core-runtime/node/vault/workflow-vault-keys';
 import {
   readChatArchiveIndexFromPaths,
   readChatArchivedEntryOfDirectory,
@@ -78,7 +82,10 @@ import {
   buildTrustedArtifactDispatchToolNames,
   KNOWN_APP_TOOL_NAMESPACES,
 } from '@canopy/protocol/agent-artifacts';
-import { WORKFLOW_ASSISTANT_CHAT_ROOT_NAME } from '@canopy/protocol/chat-targets';
+import {
+  isCustomBotProject,
+  WORKFLOW_ASSISTANT_CHAT_ROOT_NAME,
+} from '@canopy/protocol/chat-targets';
 import {
   createDaemonChatHostDiagnosticsPort,
   createDaemonDelegationActivity,
@@ -90,55 +97,58 @@ import {
   getProviderForModel,
 } from './chat-repository-port';
 import { createDaemonWorkspacePortS3Members } from './chat-workspace-port';
+import { readCoworkMigrationWorkspaceId } from '@canopy/core-runtime/node/workspace/cowork-migration-lookup';
+import { STANDALONE_CHAT_PROJECT_ID } from '@canopy/protocol/chat-targets';
 import { createDaemonWorkspacePortS2Members } from './chat-workspace-port-s2';
 
-// The daemon installs the delegation host ports through this installer
-// (CAN-9909: delegation control storage runs without a chat host too).
 export { DelegationHostPortsConflictError, installDelegationHostPorts };
-// CAN-9909 B1: the transcript port's stopped-host refusal is the same class
-// the delegation routes recognize, reached through this installer.
 export { DelegationRegistryOperationError };
-// CAN-9199 S31a: the messaging module's retired-scope refusal reaches the
-// moved store only through this installer, like every daemon chat module.
 export { retiredChatScopeReason } from '@canopy/core-runtime/node/chat/storage/retired-chat-scope-guard';
-// CAN-9912 S27b: the scope module's archive capture writer claims the
-// desktop's reservation through this installer, never around it.
+export { isSealedChatScope } from '@canopy/core-runtime/node/chat/storage/chat-scope-file-codec';
+export { ChatStorageNewerFormatError } from '@canopy/core-runtime/node/chat/storage/chat-delta-journal/format';
+export {
+  chatStorageScopeIds,
+  readChatStorageDiscoveryIndex,
+} from '@canopy/core-runtime/node/chat/storage/chat-storage-discovery';
+export { chatsHeldInProject } from '@canopy/core-runtime/node/chat/storage/chats-held-in-project';
+export { rootMayHoldSharedRun } from '@canopy/core-runtime/node/chat/storage/shared-run-chats';
 export {
   CHAT_SCOPE_WRITER_LOCKS_DIRECTORY,
+  ensureChatWriterLockDirectory,
   withArchiveCaptureWriter,
 } from '@canopy/core-runtime/node/chat/storage/chat-delta-journal/writer-lock';
-// CAN-9909 8-C D2: the launch module's attempt ledger reaches the moved
-// store the same way.
+export { StreamClosureCopyRefusalError } from '@canopy/core-runtime/node/chat/storage/chat-delta-journal/stream-closure-copy';
 export {
+  CHAT_TURN_LAUNCH_ATTEMPTS_PER_SCOPE,
+  CHAT_UNCLAIMED_ANSWERS_PER_SCOPE,
   isChatTurnAgentSend,
+  isChatTurnWakeNamespace,
+  isChatTurnRun,
+  neverHadItsPrompt,
+  newestChatTurnRun,
+  ranAfter,
+  readChatTurnLaunchAttemptLedger,
+  isUnclaimedAnswerAttempt,
+  limitsRules,
   ChatTurnLaunchAttemptsSaturatedError,
+  ChatTurnLaunchAttemptsUnreadableError,
   ChatTurnLaunchAttemptsView,
+  chatTurnPromptAcceptedKey,
+  type ChatTurnLaunchAttemptGiven,
   type ChatTurnLaunchAttemptRecord,
   type ChatTurnRunOutcome,
 } from '@canopy/core-runtime/node/chat/storage/chat-turn-launch-attempts';
 
 const RESTORE_WINDOW_MS = 7 * 24 * 60 * 60 * 1000;
 
-/**
- * The flush every daemon in this process installs: the platform flush plus
- * the chat storage work counter, as Electron main's `fsyncDirectory`. One
- * module-level function, so a second daemon joins the installation instead
- * of conflicting with it.
- */
 async function flushChatStorageDirectory(directoryPath: string): Promise<void> {
   await flushDirectory(directoryPath);
   recordChatStorageDirectorySync(directoryPath);
 }
 
-/**
- * A daemon whose chat seams another daemon in this process already holds
- * with a different data root or tool namespace. One chat host per process
- * (S6b closure plan Q4): this daemon installs none of them and serves no chat.
- */
 export class DaemonChatPortsInUseError extends Error {
   readonly code = 'chat_ports_in_use';
 
-  /** The seam's own conflict error. */
   readonly conflict: Error;
 
   constructor(conflict: Error) {
@@ -148,7 +158,6 @@ export class DaemonChatPortsInUseError extends Error {
   }
 }
 
-/** A tool namespace that is not a brand's lower-kebab namespace refuses startup. */
 export class DaemonToolsNamespaceError extends Error {
   readonly code = 'invalid_tools_namespace';
 
@@ -158,15 +167,15 @@ export class DaemonToolsNamespaceError extends Error {
   }
 }
 
-/** The same rule brand validation applies to `tools.namespace`. */
 const TOOLS_NAMESPACE = /^[a-z][a-z0-9]*(?:[-_][a-z0-9]+)*$/;
 
 export interface DaemonChatHostPortsOptions {
-  /** The daemon's canonical data root. */
+  readonly markChatApprovalStateChanged?: RepositoryPort['markChatApprovalStateChanged'];
   readonly dataRoot: string;
-  /** The build brand's tool namespace; without one, no delegation ports. */
   readonly toolsNamespace?: string;
 }
+
+const END_OF_TIME = Date.UTC(10_000, 0);
 
 type WorkspaceArchiveEntry = Parameters<
   WorkspacePort['toArchivedChatSummary']
@@ -178,7 +187,7 @@ type WorkspaceArchivesFile = Awaited<
   ReturnType<WorkspacePort['readChatArchivesFileForIndex']>
 >;
 
-function lastTabActivityAt(tab: WorkspaceArchiveEntry['tab']): number {
+export function lastTabActivityAt(tab: WorkspaceArchiveEntry['tab']): number {
   const createdAt = Date.parse(tab.createdAt);
   let latest = Number.isFinite(createdAt) ? createdAt : 0;
   if (tab.transcript)
@@ -193,7 +202,15 @@ function lastTabActivityAt(tab: WorkspaceArchiveEntry['tab']): number {
   return latest;
 }
 
-/** Projects a persisted archive entry to its summary, matching desktop's archive window. */
+export function activeAt(tab: WorkspaceArchiveEntry['tab']): {
+  updatedAt?: string;
+} {
+  const at = lastTabActivityAt(tab);
+  return at > 0 && at < END_OF_TIME
+    ? { updatedAt: new Date(at).toISOString() }
+    : {};
+}
+
 export function daemonToArchivedChatSummary(
   entry: WorkspaceArchiveEntry,
   now: number,
@@ -278,7 +295,10 @@ function createDaemonTranscriptProjection(
   };
 }
 
-function createDaemonWorkspacePort(dataRoot: string): WorkspacePort {
+type DaemonWorkspacePort = WorkspacePort &
+  Required<Pick<WorkspacePort, 'chatScopeWithoutWorktreeRows'>>;
+
+function createDaemonWorkspacePort(dataRoot: string): DaemonWorkspacePort {
   const s2 = createDaemonWorkspacePortS2Members({ dataRoot });
   const s3 = createDaemonWorkspacePortS3Members({ dataRoot });
   return {
@@ -297,8 +317,11 @@ function createDaemonWorkspacePort(dataRoot: string): WorkspacePort {
   };
 }
 
-function createDaemonRepositoryPort(dataRoot: string): RepositoryPort {
-  // CAN-9909 8a-H SC-1: Bot storage answers from the daemon's own registry.
+function createDaemonRepositoryPort(
+  dataRoot: string,
+  markChatApprovalStateChanged: RepositoryPort['markChatApprovalStateChanged'] = () =>
+    undefined,
+): RepositoryPort {
   const s4 = createDaemonRepositoryPortS4Members({
     bots: daemonBotStorageAuthority(dataRoot),
   });
@@ -317,8 +340,7 @@ function createDaemonRepositoryPort(dataRoot: string): RepositoryPort {
           ),
       }),
     LocalSandboxStateError,
-    // Recorded no-op until Lane 3 moves approvals into core-daemon (S6b §3.2).
-    markChatApprovalStateChanged: () => undefined,
+    markChatApprovalStateChanged,
   };
 }
 
@@ -327,24 +349,19 @@ interface DaemonChatPortBundle {
   readonly toolsNamespace: string | undefined;
   readonly resolveScopeRoot: () => string;
   readonly transcriptProjection: ChatTranscriptProjection;
-  readonly workspacePort: WorkspacePort;
+  readonly workspacePort: DaemonWorkspacePort;
   readonly repositoryPort: RepositoryPort;
   readonly diagnosticsPort: ChatHostDiagnosticsPort;
   readonly delegations: DaemonDelegationActivity;
   holders: number;
 }
 
-/**
- * The active bundle of port identities for this process, so the daemon startup
- * and the chat host's `start` on the same `(dataRoot, toolsNamespace)` join
- * every `installIntoChatSlot` installation cleanly with ref-counting while a
- * different root or tool namespace builds fresh identities and fails closed.
- */
 let activeBundle: DaemonChatPortBundle | undefined;
 
 function buildBundle(
   canonicalDataRoot: string,
   toolsNamespace: string | undefined,
+  markChatApprovalStateChanged: DaemonChatHostPortsOptions['markChatApprovalStateChanged'],
 ): DaemonChatPortBundle {
   const scopeRoot = join(canonicalDataRoot, WORKFLOW_ASSISTANT_CHAT_ROOT_NAME);
   const delegations = createDaemonDelegationActivity();
@@ -354,7 +371,10 @@ function buildBundle(
     resolveScopeRoot: () => scopeRoot,
     transcriptProjection: createDaemonTranscriptProjection(toolsNamespace),
     workspacePort: createDaemonWorkspacePort(canonicalDataRoot),
-    repositoryPort: createDaemonRepositoryPort(canonicalDataRoot),
+    repositoryPort: createDaemonRepositoryPort(
+      canonicalDataRoot,
+      markChatApprovalStateChanged,
+    ),
     diagnosticsPort: createDaemonChatHostDiagnosticsPort({ delegations }),
     delegations,
     holders: 0,
@@ -378,19 +398,6 @@ function isChatPortConflict(error: unknown): error is Error {
   );
 }
 
-/**
- * Installs all seven chat host ports and storage seams for the daemon:
- * directory flush, workflow assistant scope root under `dataRoot`, delegation
- * host ports (when `toolsNamespace` is supplied), transcript projection,
- * workspace port (S2 + S3 + S11a + archive helpers), repository port (S4 +
- * local-sandbox), and chat host diagnostics port.
- *
- * Returns one composite uninstall handle. All or nothing: on any conflict it
- * releases what it installed and throws `DaemonChatPortsInUseError`, never
- * replacing another daemon's seams. Repeated installs for the same
- * `(dataRoot, toolsNamespace)` join the live installation and are ref-counted.
- * An invalid tool namespace throws `DaemonToolsNamespaceError`.
- */
 export function installDaemonChatHostPorts(
   options: DaemonChatHostPortsOptions,
 ): () => void {
@@ -405,7 +412,11 @@ export function installDaemonChatHostPorts(
     activeBundle.dataRoot === canonicalDataRoot &&
     activeBundle.toolsNamespace === toolsNamespace
       ? activeBundle
-      : buildBundle(canonicalDataRoot, toolsNamespace);
+      : buildBundle(
+          canonicalDataRoot,
+          toolsNamespace,
+          options.markChatApprovalStateChanged,
+        );
 
   const handles: (() => void)[] = [];
   const releaseSlots = (): void => {
@@ -434,45 +445,46 @@ export function installDaemonChatHostPorts(
   activeBundle = bundle;
   bundle.holders += 1;
   let released = false;
-  return (): void => {
+  const release = (): void => {
     if (released) return;
     released = true;
+    outstandingReleases.delete(release);
     releaseSlots();
     if (activeBundle === bundle) {
       bundle.holders -= 1;
       if (bundle.holders <= 0) activeBundle = undefined;
     }
   };
+  outstandingReleases.add(release);
+  return release;
 }
 
-/** Whether `error` is a cross-process chat scope writer lock refusal. */
+const outstandingReleases = new Set<() => void>();
+
+export function releaseDaemonChatHostPortsForTests(): number {
+  const pending = [...outstandingReleases];
+  for (const release of pending) release();
+  return pending.length;
+}
+
 export function isChatScopeWriterLockError(
   error: unknown,
 ): error is ChatScopeWriterLockError {
   return error instanceof ChatScopeWriterLockError;
 }
 
-/** Whether `error` is a delegation registry operation error from chat storage. */
 export function isDelegationRegistryOperationError(
   error: unknown,
 ): error is DelegationRegistryOperationError {
   return error instanceof DelegationRegistryOperationError;
 }
 
-/** Whether `error` reports that child stream reads require format-v4 chat storage. */
 export function isChildStreamUnsupportedFormatError(
   error: unknown,
 ): error is ChildStreamUnsupportedFormatError {
   return error instanceof ChildStreamUnsupportedFormatError;
 }
 
-/**
- * The chat storage directory a scope's chats live in, as
- * ChatStateV2Repository keys its scope entry: its legacy paths resolved
- * through the installed daemon workspace port (served-scope gate and path
- * confinement), then the moved store's directory for them. Throws while the
- * ports are not installed or when the scope does not resolve.
- */
 export function resolveDaemonChatStorageDirectory(
   projectId: string,
   worktreeId: string,
@@ -482,12 +494,6 @@ export function resolveDaemonChatStorageDirectory(
   );
 }
 
-/**
- * A scope's legacy tabs, archives and journal paths through the installed
- * daemon workspace port (served-scope gate and path confinement), as
- * `readCommittedChatIndexes` takes them. Throws while the ports are not
- * installed or when the scope does not resolve.
- */
 export function resolveDaemonChatLegacyPaths(
   projectId: string,
   worktreeId: string,
@@ -503,11 +509,41 @@ export function resolveDaemonChatLegacyPaths(
   };
 }
 
-/**
- * The installed daemon RepositoryPort's Bot storage guard (CAN-9909 8a-H
- * SC-1), so a scope check outside the repository answers as it does. Rejects
- * while the ports are not installed.
- */
+export async function daemonChatDataDirectory(scope: {
+  readonly workspaceId: string;
+  readonly worktreeId: string;
+}): Promise<string> {
+  if (!activeBundle)
+    throw new Error('Daemon chat host ports are not installed');
+  const { dataRoot } = activeBundle;
+  const folders = createDaemonWorkspacePortS2Members({ dataRoot });
+  return scope.workspaceId === STANDALONE_CHAT_PROJECT_ID
+    ? folders.getCoworkHomeDataDir(
+        await readCoworkMigrationWorkspaceId(dataRoot, scope.worktreeId),
+      )
+    : folders.getWorktreeDataDir(scope.workspaceId, scope.worktreeId);
+}
+
+export const daemonChatScopeWithoutWorktreeRows: DaemonWorkspacePort['chatScopeWithoutWorktreeRows'] =
+  (projectId, worktreeId) => {
+    if (!activeBundle)
+      throw new Error('Daemon chat host ports are not installed');
+    return activeBundle.workspacePort.chatScopeWithoutWorktreeRows(
+      projectId,
+      worktreeId,
+    );
+  };
+
+export const resolveDaemonRegisteredChatWorktree: WorkspacePort['resolveRegisteredChatWorktree'] =
+  (projectId, worktreeId) => {
+    if (!activeBundle)
+      throw new Error('Daemon chat host ports are not installed');
+    return activeBundle.workspacePort.resolveRegisteredChatWorktree(
+      projectId,
+      worktreeId,
+    );
+  };
+
 export function guardDaemonChatBotStorage(
   projectId: string,
   targets: readonly string[],
@@ -519,17 +555,28 @@ export function guardDaemonChatBotStorage(
   return activeBundle.repositoryPort.guardBotStorage(projectId, targets);
 }
 
-/** Reads delegation record metadata through the daemon's delegation host-port boundary. */
+export async function guardDaemonChatBotEntry(
+  projectId: string,
+  targets: readonly string[],
+): Promise<void> {
+  await guardDaemonChatBotStorage(projectId, targets);
+  if (activeBundle && isCustomBotProject(projectId))
+    await daemonBotStorageAuthority(activeBundle.dataRoot).guardEntry(
+      projectId,
+    );
+}
+
+export const inferDaemonLegacyExecutionHarness: RepositoryPort['inferLegacyExecutionHarness'] =
+  (input) => {
+    if (!activeBundle)
+      throw new Error('Daemon chat host ports are not installed');
+    return activeBundle.repositoryPort.inferLegacyExecutionHarness(input);
+  };
+
 export const readDaemonDelegationRecordMetadata = readMetadataOfRecord;
 
-/**
- * Reads one archived chat's committed V2 entry from its own storage directory
- * through the daemon's storage boundary. Undefined when the directory is not
- * V2-authoritative or holds no archived entry for the chat.
- */
 export const readDaemonArchivedChatEntry = readChatArchivedEntryOfDirectory;
 
-/** Classifies moved-storage errors through the host's storage boundary. */
 export function isChatTranscriptInvalidStateError(error: unknown): boolean {
   return (
     error instanceof ChatTranscriptIntegrityError ||
@@ -537,10 +584,6 @@ export function isChatTranscriptInvalidStateError(error: unknown): boolean {
   );
 }
 
-/**
- * Resolves the canonical legacy tabs path through the active daemon workspace
- * port (enforcing the v1 served-scope gate and path confinement).
- */
 export function resolveDaemonChatTabsFilePath(
   projectId: string,
   worktreeId: string,
@@ -554,13 +597,8 @@ export function resolveDaemonChatTabsFilePath(
   );
 }
 
-/** The health check a daemon refused its chat seams reports under. */
 export const DAEMON_CHAT_HOST_PORTS_SERVICE = 'core.daemon.chat-host-ports';
 
-/**
- * Optional, so the runtime reports `degraded` with the typed reason instead
- * of refusing startup; the daemon composes no agent host behind it.
- */
 export function chatPortsInUseService(): RuntimeService {
   return {
     name: DAEMON_CHAT_HOST_PORTS_SERVICE,
@@ -576,7 +614,6 @@ export function chatPortsInUseService(): RuntimeService {
   };
 }
 
-/** The daemon supplies its trusted, canonical data root, never a command key. */
 async function resolveCommandSpoolRoot(dataRoot: string): Promise<string> {
   if (!isAbsolute(dataRoot)) throw new Error('Expected an absolute data root');
   const root = join(dataRoot, 'delegation-transcript-spools');
@@ -585,17 +622,11 @@ async function resolveCommandSpoolRoot(dataRoot: string): Promise<string> {
   } catch (error) {
     if (!isErrnoException(error) || error.code !== 'EEXIST') throw error;
   }
-  // An existing link or junction must never redirect staging or cleanup.
   if (!(await lstat(root)).isDirectory())
     throw new Error('Expected a real command spool directory');
   return root;
 }
 
-/**
- * One lazy owner per delegated generation, writing as the daemon: the
- * compiled rows refuse it before the root is made. The harness binds it at
- * cutover; tests inject the rows.
- */
 export function createDaemonCommandOutputSpools(
   dataRoot: string,
   ownership?: readonly StorageOwnershipRow[],
@@ -607,16 +638,72 @@ export function createDaemonCommandOutputSpools(
   });
 }
 
-// The daemon's startup stream repair reaches private storage through this
-// installer, never around the moved module's old path (CAN-9909 S4 R1).
 export {
   renameWithRetry,
   WINDOWS_RENAME_ATTEMPTS,
 } from '@canopy/core-runtime/node/chat/delegation/private-storage';
 
-/**
- * CAN-9909 SO-1: peer-only grant allowing `core.chat.message.send` to carry
- * `agentSend` facts. Composed into `DAEMON_CHAT_EVENTS_PEER_GRANTS` so only
- * the launching desktop's proven peer (`peer && window === null`) holds it.
- */
 export const DAEMON_CHAT_AGENT_SEND_GRANT = 'core.chat.agentSend';
+
+export {
+  getToolCategory,
+  parseMcpToolName,
+} from '@canopy/execution-engine/lib/turn-utils';
+
+export {
+  bundleStagingFolder,
+  isBundleStagingId,
+  openBundleStaging,
+  removeBundleStaging,
+  sweepBundleStaging,
+} from '@canopy/core-runtime/node/chat/storage/bundle-staging';
+export {
+  chatImportStaging,
+  confineDaemonChatStagingParent,
+} from '@canopy/core-runtime/node/chat/storage/import-staging';
+export {
+  assertBundleTreeHasNoLinks,
+  assertRawBundleStorageFormats,
+  captureScopeForBundle,
+  copyPortableHistory,
+  installPreparedHistory,
+  openStagedPortableScope,
+  stageRawBundleScope,
+  UnsafeBundleError,
+  type PortableTransferAdmission,
+} from '@canopy/core-runtime/node/chat/storage/portable-chat-transfer';
+export {
+  readChatScopeDeletionRecord,
+  readChatScopeDeletionRecords,
+  removeChatScopeDeletionRecord,
+  writeChatScopeDeletionRecord,
+  type ChatScopeDeletionRecord,
+} from '@canopy/core-runtime/node/chat/storage/scope-deletion-records';
+
+export function installDaemonWorkflowChatSealing(
+  sealer: DaemonWorkflowRecordSealerFactory,
+): () => void {
+  const storage: ChatScopeSealedStorage = Object.freeze({
+    seal: async (purpose, aad, plaintext) =>
+      (await sealer()).seal(purpose, aad, plaintext),
+    open: async (purpose, aad, envelope) =>
+      (await sealer()).open(purpose, aad, envelope),
+  } satisfies ChatScopeSealedStorage);
+  setChatScopeSealedStorageProvider(() => storage);
+  let installed = true;
+  return (): void => {
+    if (!installed) return;
+    installed = false;
+    setChatScopeSealedStorageProvider(null);
+  };
+}
+
+export type { PersistedChatTab };
+
+export function isEmptyStarterTab(tab: PersistedChatTab): boolean {
+  if ((tab.kind ?? 'chat') !== 'chat') return false;
+  const transcript = tab.transcript;
+  if (!transcript) return tab.messages.length === 0;
+  if (transcript.hasActiveSidecar) return false;
+  return (transcript.messageCount ?? transcript.committedMessageCount) === 0;
+}

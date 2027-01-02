@@ -1,19 +1,18 @@
+import { pullRequestHookCause } from '@canopy/core-runtime/node/initiated-work/hook-run-cause';
+import type { HookRunCause } from '@canopy/protocol/canopy-core';
 import type { PersistedPrSnapshotFileV1 } from '@canopy/desktop-shared/types/github';
 
-const OCCURRENCE = /^github:(.+)#(\d+):/;
+export {
+  prHookOccurrenceKey,
+  prHookOccurrencePullRequest,
+} from '@canopy/core-runtime/node/github/pr-hook-occurrence';
 
-/** One PR state advance is one occurrence of each trigger it fired. */
-export function prHookOccurrenceKey(
+export function prHookCause(
   snapshot: PersistedPrSnapshotFileV1,
   triggerName: string,
-): string {
-  return `github:${snapshot.repository.fullName}#${snapshot.pr.number}:${triggerName}:${snapshot.capturedAt}`;
-}
-
-/** The pull request an automatic hook occurrence fired for, or null. */
-export function prHookOccurrencePullRequest(
-  occurrenceKey: string,
-): { repository: string; number: number } | null {
-  const match = OCCURRENCE.exec(occurrenceKey);
-  return match ? { repository: match[1], number: Number(match[2]) } : null;
+): HookRunCause {
+  return pullRequestHookCause(
+    { repository: snapshot.repository.fullName, number: snapshot.pr.number },
+    triggerName,
+  );
 }

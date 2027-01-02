@@ -1,5 +1,5 @@
 import { getDesktopNodeRuntime } from '../lib/node-runtime';
-import { TRUSTED_NODE_POSIX_SCRUB } from '../lib/trusted-node-environment';
+import { TRUSTED_NODE_POSIX_SCRUB } from '@canopy/core-runtime/node/trusted-node-environment';
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -29,7 +29,6 @@ import {
   type CursorCheckHook,
 } from './approval-check-hook';
 
-// This opt-in development check relies on this binary's inspected hook layout.
 export { CURSOR_RUNTIME_VERSION as CURSOR_HOOK_CHECK_VERSION } from '@canopy/desktop-shared/node/cursor/runtime-metadata';
 import { CURSOR_RUNTIME_VERSION as CURSOR_HOOK_CHECK_VERSION } from '@canopy/desktop-shared/node/cursor/runtime-metadata';
 
@@ -71,7 +70,6 @@ export function verifyCursorVersion(
   );
 }
 
-/** Runs the bounded check through the real app approval service and ACP client. */
 export async function runCursorApprovalCheck(options: {
   binaryPath: string;
   signal: AbortSignal;
@@ -103,7 +101,6 @@ export async function runCursorApprovalCheck(options: {
     closing ??= (async (): Promise<void> => {
       if (!child) return;
       signalGroup('SIGTERM');
-      // Escalate even if the parent exits before one of its hook/MCP children.
       await new Promise<void>((resolveWait) => setTimeout(resolveWait, 1500));
       signalGroup('SIGKILL');
       await childClosed;
@@ -112,7 +109,6 @@ export async function runCursorApprovalCheck(options: {
   }
 
   function onAbort(): void {
-    // Revoke first. ACP's cancelled stop reason does not stop a late hook allow.
     hook?.revoke();
     if (client && sessionId) void client.cancel(sessionId).catch(() => {});
     client?.close();
@@ -128,8 +124,6 @@ export async function runCursorApprovalCheck(options: {
       throw new Error('Select an absolute Cursor executable path on macOS.');
     }
     const env = cursorEnvironment();
-    // This opt-in check is macOS-only (guarded above), so the launcher is
-    // always the single `cursor-agent` executable.
     await verifyCursorVersion(
       {
         spawner: spawnProviderProcess,
@@ -143,8 +137,6 @@ export async function runCursorApprovalCheck(options: {
       abort.signal,
     );
     abort.signal.throwIfAborted();
-    // Keep only the latest run's result file for inspection; earlier runs
-    // would otherwise accumulate under the OS temp root indefinitely.
     const parent = join(tmpdir(), 'cursor-approval-check');
     await rm(parent, { recursive: true, force: true });
     await mkdir(parent, { recursive: true, mode: 0o700 });
@@ -160,14 +152,12 @@ export async function runCursorApprovalCheck(options: {
       projectId: CURSOR_APPROVAL_CHECK_PROJECT_ID,
       worktreeId: id,
       chatId: id,
-      // A capability probe, no chat tab (CAN-10162 C4).
       chatTurn: false,
       provider: 'cursor',
       workspaceRoot: workspace,
       mode: 'ask',
       trackChatTurn: false,
       promptTimeoutMs: 60_000,
-      // The hook capability admits only this fixture's preparatory Read.
       sessionRules: [
         {
           id: randomUUID(),
@@ -226,8 +216,6 @@ export async function runCursorApprovalCheck(options: {
       {
         cwd: workspace,
         env: { ...env, CURSOR_DATA_DIR: profile },
-        // This opt-in check refuses to run outside macOS, so the POSIX
-        // process-group teardown always applies here.
         detached: true,
         stdio: ['pipe', 'pipe', 'pipe'],
       },
@@ -254,7 +242,6 @@ export async function runCursorApprovalCheck(options: {
       clientInfo: { name: 'cursor-approval-check', version: '1' },
       resourceGeneration: 1,
       onUpdate: (): void => {},
-      // This bounded check offers only native Read/Write. Other ACP tools are denied.
       onPermission: (): Promise<'deny'> => Promise.resolve('deny'),
       timeouts: {
         initializeMs: 15_000,

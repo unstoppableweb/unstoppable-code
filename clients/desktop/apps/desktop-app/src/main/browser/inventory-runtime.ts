@@ -10,7 +10,6 @@ import {
   type ResourceRegistrationHandle,
 } from '../resource-monitor';
 
-/** One app-lifetime queue; labels and resource metadata contain no visited sites. */
 export const browserInventoryQueue = new BrowserInventoryQueue(() => {
   const child = forkHelperProcess(
     join(__dirname, 'browser-profile-inventory-worker.js'),
@@ -37,17 +36,13 @@ export const browserInventoryQueue = new BrowserInventoryQueue(() => {
     } catch {
       try {
         child.kill();
-      } catch {
-        /* Queue keeps ownership until exit. */
-      }
+      } catch {}
     }
   });
   child.once('exit', () => {
     try {
       registration?.unregister();
-    } catch {
-      /* Do not strand the queue's actual-exit notification. */
-    }
+    } catch {}
   });
   function once(event: 'exit', listener: (value: number) => void): unknown;
   function once(event: 'error', listener: (value: Error) => void): unknown;

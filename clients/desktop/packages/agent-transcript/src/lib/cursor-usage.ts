@@ -1,6 +1,4 @@
-/** Exact counters from Cursor's latest reported response, not session totals. */
 export interface CursorReportedUsage {
-  /** Includes cache reads/writes in the pinned runtime's hook contract. */
   inputTokens: number;
   outputTokens: number;
   cacheReadTokens?: number;

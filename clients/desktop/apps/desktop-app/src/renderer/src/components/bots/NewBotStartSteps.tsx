@@ -1,21 +1,3 @@
-/**
- * The New Bot setup's steps 3 and 4 (CAN-10622), after the Bot exists.
- *
- * - Step 3, the project, only when the template the Bot records starts it
- *   from GitHub. It is done once the registry lists a pin (R-B4d).
- * - Step 4, "How should I start working?": the shared `BotStartOptions`,
- *   prefilled from the template the Bot records and its held routine, or,
- *   for a typed job, from what its description suggested (CAN-10625).
- *   Ticking changes only the renderer's choice; nothing is on before Turn
- *   on (R-B4a). Turn on and Try again go through B4a (`applyBotStart`).
- *   Before Turn on the routine it would start shows, picked as B4a picks
- *   it. Afterwards the step collapses to what the reads say starts the Bot
- *   (R-B4c), with a pencil.
- * - Each source's setup is its real flow and readiness: the project picker
- *   for GitHub, the Linear connection for Linear, the Telegram link for
- *   Telegram (CAN-10623), the Claude connector for Gmail. Trigger UI shows
- *   only with `canopy-desktop-bot-triggers`.
- */
 import {
   useCallback,
   useEffect,
@@ -70,6 +52,7 @@ import {
   useDesktopBotTriggers,
   useDesktopBotTriggersEnabled,
 } from '@/lib/bots/desktop-bot-triggers';
+import { scheduleCronSaveProblem } from '@/lib/scheduleNextRuns';
 import { buildTimeSlotOptions } from '@/lib/timeSlotOptions';
 import {
   retryNewBotStart,
@@ -92,10 +75,6 @@ type RoutinesRead =
   | { readonly status: 'unreadable' }
   | ({ readonly status: 'ok' } & DesktopBotRoutines);
 
-/**
- * The Bot's routines, read as Turn on reads them: on mount, after each Turn
- * on settles (`start` changes) and on focus.
- */
 function useBotRoutines(
   botId: BotId,
   start: BotStartResult | null,
@@ -127,11 +106,6 @@ function useBotRoutines(
   return read;
 }
 
-/**
- * The routine Turn on would start, picked as B4a picks it: the setup's own
- * once a Turn on found or made one, else the template's first held one,
- * else the new one a typed job gets.
- */
 function botStartTarget(
   read: RoutinesRead,
   start: BotStartResult | null,
@@ -160,10 +134,6 @@ function botStartRoutine(
   };
 }
 
-/**
- * Step 4's first choice: the recorded template's triggers and held routine,
- * or a typed job's suggested triggers and routine schedule.
- */
 function botStartPrefill(
   suggested: Partial<Record<BotTriggerSource, readonly string[]>>,
   rows: DesktopBotRoutines['rows'],
@@ -188,7 +158,6 @@ function botStartPrefill(
   };
 }
 
-/** The last Turn on's failed parts, when it was for the shown choice. */
 function botStartFailures(
   start: BotStartResult | null,
   attempt: string,
@@ -226,11 +195,6 @@ export function NewBotStartSteps(props: {
   const bots = canopy?.capabilities.bots === true ? canopy.bots : undefined;
   const editBot = bots?.editBot;
   const pinKey = useRef<{ target: string; key: string } | null>(null);
-  /**
-   * R-B4d: the Bot works in the picked project. Step 3's pencil changes
-   * it, so the pick replaces the pins (the setup's Bot has at most the one
-   * it picked); a replay of the same pick keeps its key.
-   */
   const pin = useCallback(
     async (projectId: string): Promise<boolean> => {
       if (editBot === undefined || bot === undefined) return false;
@@ -247,7 +211,6 @@ export function NewBotStartSteps(props: {
     },
     [bot, editBot],
   );
-  // CAN-10683 rule D: the step offers the projects in the Bot's scope.
   const botsScope = useDesktopBotsScope(useSharedBotsSnapshot());
   const { all: projects, offeredItems } = useBotPinProjects(
     bot === undefined ? null : botsScope.viewOf(bot).scope,
@@ -260,8 +223,6 @@ export function NewBotStartSteps(props: {
 
   const settingsRead = settings.triggers !== null || settings.loadFailed;
   const templateSuggested = settings.createdFromTemplate?.suggestedTriggers;
-  // A typed job's suggestions (CAN-10625) are input only (R-B5b): they tick
-  // step 4, and Turn on is still the only writer.
   const typedSuggestion =
     setup.jobTemplateId === null ? setup.jobSuggestion : null;
   const suggested =
@@ -271,9 +232,6 @@ export function NewBotStartSteps(props: {
   const pinnedId = bot?.pins[0]?.projectId ?? null;
   const projectDone = pinnedId !== null && !setup.editingProject;
 
-  // R9: prefill from the template and routines read. Until the person
-  // changes the choice or turns it on, a later read (the template's setup
-  // saved after a Try again, its held routine listed) prefills again.
   const routineRows = routines.status === 'ok' ? routines.rows : null;
   const prefillReady = settingsRead && routines.status !== 'loading';
   const prefill = useMemo(
@@ -340,14 +298,11 @@ export function NewBotStartSteps(props: {
       ? null
       : (projects.find((project) => project.id === pinnedId)?.name ?? null);
 
-  // A typed job's new routine: the one its description suggested, else one
-  // named for the Bot that sends its job. Step 4 shows it before Turn on.
   const newRoutine =
     suggestedRoutine === null
       ? { name: botName, prompt: job }
       : { name: suggestedRoutine.name, prompt: suggestedRoutine.prompt };
   const routine = botStartRoutine(routines, setup.start, newRoutine);
-  // CAN-10514: the routine shown with its prompt, at the revision read with it.
   const shownId = botStartTarget(routines, setup.start)?.id;
   const shownRevision =
     shownId === undefined || routines.status !== 'ok'
@@ -362,7 +317,6 @@ export function NewBotStartSteps(props: {
     setup.start !== null && !botStartFailed(setup.start) && !setup.editingStart;
   const choice = setup.startChoice;
 
-  /** After Turn on or Try again: read again, and fold the step once all held. */
   const settled = (): void => {
     settings.retry();
     const latest = useNewBotSetupStore.getState().setup;
@@ -374,7 +328,6 @@ export function NewBotStartSteps(props: {
     )
       update({ editingStart: false });
   };
-  /** `telegramOffered`: Telegram's chip shows, so its tick counts. */
   const turnOn = (telegramOffered: boolean): void => {
     if (choice === null) return;
     const sent: BotStartChoice = {
@@ -385,7 +338,6 @@ export function NewBotStartSteps(props: {
       chatId,
       {
         botName,
-        // R7: with triggers off, nothing about triggers is asked for.
         choice: triggersEnabled ? sent : { ...sent, triggersOn: false },
         attempt: setup.startAttempt,
         newRoutine,
@@ -476,6 +428,7 @@ export function NewBotStartSteps(props: {
         timeZoneNote={BOT_SCHEDULES_COPY.timeZone(
           friendlyTimeZone(Intl.DateTimeFormat().resolvedOptions().timeZone),
         )}
+        cronProblem={scheduleCronSaveProblem}
         setupFor={setupFor(linear, telegram.setup)}
         noteFor={noteFor}
         routine={routine}

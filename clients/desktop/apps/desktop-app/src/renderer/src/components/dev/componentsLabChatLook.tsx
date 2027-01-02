@@ -32,14 +32,6 @@ import {
   SpecimenPanel,
 } from './componentsLabParts';
 
-/**
- * Sheets for `chat-look` (the detail, app name and step tense
- * providers with the hooks that read them) and for `composer-plan-chip`.
- * The providers have no markup of their own, so each one wraps the real
- * transcript parts that read it, next to a live readout of what the hooks
- * return.
- */
-
 const noop = (): void => undefined;
 const RESUMED_AT = Date.UTC(2026, 9, 25, 16, 41, 0);
 
@@ -55,14 +47,6 @@ const TENSES: readonly StepTense[] = [
 function Readout({ children }: { readonly children: ReactNode }): JSX.Element {
   return <InlineCode>{children}</InlineCode>;
 }
-
-// ---------------------------------------------------------------------------
-// Chat presentation contexts
-// ---------------------------------------------------------------------------
-
-// ---------------------------------------------------------------------------
-// ChatDetailProvider
-// ---------------------------------------------------------------------------
 
 function DetailReadout(): JSX.Element {
   const detail = useChatDetail();
@@ -126,10 +110,6 @@ function DetailColumn({
   );
 }
 
-// ---------------------------------------------------------------------------
-// ChatAppNameProvider
-// ---------------------------------------------------------------------------
-
 function AppNameReadout(): JSX.Element {
   const name = useChatAppName();
   return <Readout>{`useChatAppName: ${name ?? 'undefined'}`}</Readout>;
@@ -165,10 +145,6 @@ const RESUME_REASONS: readonly {
   },
   { label: 'No recorded reason', resume: undefined },
 ];
-
-// ---------------------------------------------------------------------------
-// StepTenseProvider and StepBadgeLine
-// ---------------------------------------------------------------------------
 
 function TenseReadout(): JSX.Element {
   const tense = useStepTense();
@@ -298,16 +274,6 @@ export function ChatLookSpecimen(): JSX.Element {
   );
 }
 
-// ---------------------------------------------------------------------------
-// composer-plan-chip
-// ---------------------------------------------------------------------------
-
-/**
- * Sheet for <composer-plan-chip> builders (buildPlanModeChip,
- * buildQuestionReadyChip). The chip config has no forced hover, press or
- * focus state, so those show only by hovering, pressing or tabbing to a chip.
- */
-
 function ComposerBox({
   children,
   narrow = false,
@@ -408,7 +374,7 @@ export function PlanChipSpecimen(): JSX.Element {
     <div className="flex flex-col gap-6">
       <SpecimenPanel
         title="Plan chip, dismissible"
-        hint="buildPlanModeChip: shown only while Plan is on; click removes it"
+        hint="<composer-plan-chip> buildPlanModeChip: shown only while Plan is on; click removes it"
       >
         <SpecimenGrid min={340}>
           <SpecimenCell label="Plan, on" wide>
@@ -447,7 +413,7 @@ export function PlanChipSpecimen(): JSX.Element {
       </SpecimenPanel>
       <SpecimenPanel
         title="Plan chip, toggle"
-        hint="buildPlanModeChip: stays mounted; click flips Plan"
+        hint="<composer-plan-chip> buildPlanModeChip: stays mounted; click flips Plan"
       >
         <SpecimenGrid min={340}>
           <SpecimenCell label="Off: icon only" wide>
@@ -516,7 +482,7 @@ export function PlanChipSpecimen(): JSX.Element {
       </SpecimenPanel>
       <SpecimenPanel
         title="Question chip"
-        hint="buildQuestionReadyChip: a question waits with its prompt closed"
+        hint="<composer-plan-chip> buildQuestionReadyChip: a question waits with its prompt closed"
       >
         <SpecimenGrid min={340}>
           <SpecimenCell label="Question" wide>

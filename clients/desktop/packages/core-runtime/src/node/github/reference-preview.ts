@@ -24,12 +24,6 @@ import {
   retryAfterMs as parseRetryAfterMs,
 } from './broker/rate-limit';
 
-/*
- * CAN-9912: the transcript GitHub reference preview reader, moved from
- * Electron main to the core. The host supplies the credential's opaque scope
- * and GitHub's answers; the reader never sees a credential.
- */
-
 const REVOKED_WINDOW_MS = 5 * 60 * 1000;
 const MAX_DESCRIPTION_SOURCE = 4_000;
 const MAX_DESCRIPTION_EXCERPT = 280;
@@ -54,23 +48,11 @@ export interface GitHubPullState {
 }
 
 export interface GitHubReferencePreviewDeps {
-  /**
-   * The opaque preview scope of the credential and account in use; never
-   * contains either. `null` when there is no credential; throws when it
-   * cannot be known.
-   */
   resolveScope: () => Promise<string | null>;
-  /**
-   * Changes whenever the credential or the account changes; a read whose
-   * generation moved is answered as disconnected.
-   */
   generation: () => string;
-  /** The issue or pull request, in GitHub's REST issue shape. */
   requestItem: (item: GitHubItemRequest) => Promise<unknown>;
-  /** The shared pull request read model, only when the issue omits PR state. */
   readPullState: (item: GitHubItemRequest) => Promise<GitHubPullState | null>;
   requestRepository: (repository: GitHubRepositoryRequest) => Promise<unknown>;
-  /** The worktree's single GitHub `owner/repo`; `null` or a throw means none. */
   resolveOriginRepository: (origin: {
     projectId: string;
     worktreeId: string;
@@ -80,10 +62,6 @@ export interface GitHubReferencePreviewDeps {
     target: GitHubItemRequest,
     scope: string,
   ) => Promise<TrackedPullFacts | null>;
-  /**
-   * A pull request's size and readiness for its card; best effort, so a
-   * rejection or `null` leaves them off.
-   */
   readPullFacts?: (
     item: GitHubItemRequest,
     options?: { signal?: AbortSignal },
@@ -102,14 +80,12 @@ export interface TrackedPullFacts {
   readonly updatedAt: string;
 }
 
-/** How long a preview waits for its pull request facts before going without. */
 export const PULL_FACTS_TIMEOUT_MS = 1_500;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-/** Collapses whitespace and bounds by code point; a cut ends with `…`. */
 function boundedText(value: unknown, max = MAX_FIELD): string | null {
   if (typeof value !== 'string') return null;
   const text = value.replace(/\s+/g, ' ').trim();
@@ -123,7 +99,6 @@ function boundedText(value: unknown, max = MAX_FIELD): string | null {
     : text;
 }
 
-/** Markdown to a short plain-text excerpt; never rendered as HTML. */
 function plainText(value: unknown, max: number): string | null {
   if (typeof value !== 'string') return null;
   return boundedText(
@@ -193,7 +168,6 @@ function trackedPullPreview(
   };
 }
 
-/** GitHub's returned page URL, or `null` unless it is a plain github.com https URL. */
 function gitHubUrl(value: unknown): string | null {
   if (
     typeof value !== 'string' ||
@@ -216,7 +190,6 @@ function gitHubUrl(value: unknown): string | null {
   }
 }
 
-/** A provider timestamp, or `null` unless it is a parseable date. */
 function timestamp(value: unknown): string | null {
   return typeof value === 'string' &&
     value.length > 0 &&
@@ -226,7 +199,6 @@ function timestamp(value: unknown): string | null {
     : null;
 }
 
-/** Draft and merge state when the payload carries both, else `null`. */
 function pullStateOf(
   draft: unknown,
   mergedAt: unknown,
@@ -304,7 +276,6 @@ function toRepositoryPreview(
   };
 }
 
-/** The provider's retry hint in ms, or `null` when it gave none. */
 function rateLimitRetryAfterMs(error: unknown, now: number): number | null {
   const cause: unknown = isGitHubBrokerError(error) ? error.cause : error;
   const headers = normalizeGitHubHeaders(githubErrorHeaders(cause));
@@ -318,8 +289,6 @@ function rateLimitRetryAfterMs(error: unknown, now: number): number | null {
   ) {
     return Math.max(0, reset * 1_000 - now);
   }
-  // A request the broker held back never reached GitHub, so only the broker
-  // knows when it will send it again.
   return isGitHubBrokerError(error) && error.retryAt !== undefined
     ? Math.max(0, error.retryAt - now)
     : null;
@@ -333,8 +302,6 @@ function failureResult(
   now: number,
 ): FailureResult {
   if (!isGitHubBrokerError(error)) {
-    // The broker passes some statuses through unwrapped: 410 is a deleted
-    // issue or disabled issue tracker, 451 a legal takedown.
     const status = githubErrorStatus(error);
     return status === 410 || status === 451
       ? { status: 'unavailable', scope }
@@ -365,12 +332,8 @@ export function createGitHubReferencePreviewReader(
   ) => Promise<GitHubOriginRepository>;
   read: (target: GitHubPreviewTarget) => Promise<GitHubPreviewResult>;
 } {
-  // A credential GitHub rejected reads as disconnected for five minutes, so no
-  // window keeps calling GitHub with it until the credential changes or time
-  // passes.
   const revokedUntil = new Map<string, number>();
 
-  // The credential's identity, and how long it stays rejected (0 when usable).
   const currentCredential = async (): Promise<{
     scope: string;
     revokedForMs: number;
@@ -391,10 +354,6 @@ export function createGitHubReferencePreviewReader(
       : null;
   };
 
-  // Size and readiness ride along on a pull request's card; a failed,
-  // malformed or slow read keeps the card without them. The reads are capped
-  // and cancelled once settled, so a held read (a rate-limit pause) never
-  // keeps the preview loading or runs on after it.
   const withPullFacts = async (
     preview: GitHubItemPreview,
   ): Promise<GitHubItemPreview> => {
@@ -423,8 +382,6 @@ export function createGitHubReferencePreviewReader(
       return facts ? { ...preview, pull: facts } : preview;
     } finally {
       clearTimeout(timer);
-      // Settled either way: cancel whichever read is still going, such as
-      // the other half of a pair that failed early.
       controller.abort();
     }
   };
@@ -448,7 +405,6 @@ export function createGitHubReferencePreviewReader(
     };
     const data = await deps.requestItem(item);
     if (!isRecord(data)) return null;
-    // GitHub numbers issues and pull requests together; a PR carries `pull_request`.
     if (!isRecord(data.pull_request)) return toItemPreview(data, item, null);
     const pull =
       pullStateOf(data.draft, data.pull_request.merged_at) ??
@@ -456,14 +412,9 @@ export function createGitHubReferencePreviewReader(
     return pull ? toItemPreview(data, item, pull) : null;
   };
 
-  // Shared by every window: identical concurrent reads make one request. The
-  // key carries the scope, so a read pinned to one credential never answers
-  // a caller that resolved another.
   const reads = new Map<string, Promise<GitHubPreviewResult>>();
 
   return {
-    // Local only. A rejected credential reports when the host will try it
-    // again, so every window can check back then.
     readScope: async (): Promise<GitHubPreviewScope> => {
       const current = await currentCredential();
       if (!current) return { scope: null };
@@ -474,7 +425,6 @@ export function createGitHubReferencePreviewReader(
     readOrigin: async (origin): Promise<GitHubOriginRepository> => {
       if (origin.kind !== 'worktree') return { repository: null };
       try {
-        // Reject unsafe ids before the host builds a path.
         validateId(origin.projectId, 'projectId');
         validateId(origin.worktreeId, 'worktreeId');
       } catch {
@@ -482,7 +432,6 @@ export function createGitHubReferencePreviewReader(
       }
       if (await deps.isCoworkProject(origin.projectId))
         return { repository: null };
-      // Operational failures reject so restored origins keep their original deadline.
       const found = await deps.resolveOriginRepository({
         projectId: origin.projectId,
         worktreeId: origin.worktreeId,

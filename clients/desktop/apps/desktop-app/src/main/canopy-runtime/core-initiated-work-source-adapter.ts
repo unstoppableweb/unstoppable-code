@@ -25,7 +25,6 @@ import {
 import { readWorkspaceConfig } from '../lib/workspace-persistence';
 import { readBoundedCanopyJson } from '../lib/source-layer-resolution';
 
-/** Host-typed values captured for one in-process compatibility projection. */
 export interface HookSourceProjection {
   resolved?: ResolvedHookMap;
   layers?: HookSourceLayer<HookAction>[];
@@ -33,7 +32,6 @@ export interface HookSourceProjection {
 
 const projectionContext = new AsyncLocalStorage<HookSourceProjection>();
 
-/** Runs a dispatch and returns what the handler resolved, in host types. */
 export async function captureHookSourceProjection<Result>(
   dispatch: () => Promise<Result>,
 ): Promise<{ result: Result; projection: HookSourceProjection }> {
@@ -42,8 +40,6 @@ export async function captureHookSourceProjection<Result>(
   return { result, projection };
 }
 
-// Target IDs become path segments, and the relay lets renderer principals
-// call these queries directly, so every ID is validated before any read.
 function validateHookSourceTarget(target: CoreHookSourceTarget): void {
   validateId(
     target.workspaceId,
@@ -53,7 +49,6 @@ function validateHookSourceTarget(target: CoreHookSourceTarget): void {
   if (target.kind === 'workspace-repo') validateId(target.repoId, 'repoId');
 }
 
-/** Maps a target to the checkout and config the legacy hook readers used. */
 export async function readHookSourceTargetLayers(
   target: CoreHookSourceTarget,
 ): Promise<HookLayerRead> {
@@ -75,8 +70,6 @@ export async function readHookSourceTargetLayers(
     );
   }
   if (target.kind === 'workspace-root') {
-    // Load the manifest before resolving worktree paths so the recorded
-    // checkout root (e.g. `worktrees.noindex`) is cached on a cold process.
     const localConfig = await readWorkspaceConfig(target.workspaceId);
     return readWorkspaceRootHookLayers(
       target.workspaceId,
@@ -127,12 +120,9 @@ export const desktopHookSourceHost: CoreHookSourceHost<HookAction> = {
   },
 };
 
-/** `core.initiatedWork.source.*` handlers over the desktop hook files. */
 export function createCoreInitiatedWorkSourceAdapter(
   host: CoreHookSourceHost<HookAction> = desktopHookSourceHost,
 ): CoreInitiatedWorkSourceHandlers {
-  // CAN-9076 / CAN-9910: the desktop host's get and list are routed to the
-  // daemon where selected.
   if (host === desktopHookSourceHost)
     return withDaemonHookSourceRead(
       createCoreInitiatedWorkSourceHandlers(host),

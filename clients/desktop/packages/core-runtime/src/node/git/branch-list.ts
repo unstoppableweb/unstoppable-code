@@ -21,7 +21,6 @@ function localBranchName(refName: string): string | null {
   return branchNameUnder(refName, LOCAL_REF_PREFIX);
 }
 
-/** Parses `git worktree list --porcelain` into checkout paths and branches. */
 export function parseGitWorktreeListPorcelain(
   output: string,
 ): GitWorktreeListEntry[] {
@@ -52,7 +51,6 @@ export function parseGitWorktreeListPorcelain(
   return entries;
 }
 
-/** Branches checked out by worktrees other than `checkoutPath`. */
 export function occupiedGitWorktreeBranches(
   entries: readonly GitWorktreeListEntry[],
   checkoutPath: string,
@@ -76,10 +74,6 @@ function compareBranches(
   return left.name.localeCompare(right.name);
 }
 
-/**
- * Merges {@link GIT_BRANCH_LIST_REF_ARGS} output into one entry per branch
- * name, ordered current first, then the default branch, then by name.
- */
 export function buildGitBranchList(
   forEachRefOutput: string,
   occupiedBranches: ReadonlySet<string>,
@@ -94,7 +88,6 @@ export function buildGitBranchList(
     const shortField = rawLine.slice(tab + 1).replace(/\r$/, '');
     const marker = shortField.slice(-1);
     const isCurrent = marker === '*';
-    // %(HEAD) contributes exactly one asterisk or ASCII space.
     const shortName =
       isCurrent || marker === ' ' ? shortField.slice(0, -1) : shortField;
     if (
@@ -103,9 +96,6 @@ export function buildGitBranchList(
       (!useFullRefNames && shortName === LEGACY_REMOTE_HEAD_SHORT_NAME)
     )
       continue;
-    // Today's names: Git's short name, remote when it starts with `origin/`.
-    // A shadowed ref keeps Git's qualified spelling (`heads/main`,
-    // `remotes/origin/<name>`) as a local entry.
     const remoteName = useFullRefNames
       ? branchNameUnder(refName, ORIGIN_REF_PREFIX)
       : branchNameUnder(shortName, ORIGIN_SHORT_PREFIX);
@@ -130,8 +120,6 @@ export function buildGitBranchList(
   );
 }
 
-// The full name only identifies refs/remotes/origin/HEAD, which Git 2.55
-// shortens to `origin` and Git 2.37 to `origin/HEAD`.
 export const GIT_BRANCH_LIST_REF_ARGS = [
   'for-each-ref',
   '--format=%(refname)%09%(refname:short)%(HEAD)',
@@ -139,20 +127,12 @@ export const GIT_BRANCH_LIST_REF_ARGS = [
   'refs/remotes/origin/',
 ] as const;
 
-/** The reads one branch listing needs from a single checkout. */
 export interface GitBranchListSources<DefaultBranch> {
-  /** Output of {@link GIT_BRANCH_LIST_REF_ARGS} in the checkout. */
   readBranchRefs(): Promise<string>;
-  /** `worktree list --porcelain` from the main repository root. */
   readWorktreeList(): Promise<{ output: string; checkoutPath: string }>;
   resolveDefaultBranch(): Promise<DefaultBranch>;
 }
 
-/**
- * `Promise.all`, except a failure is reported only once every read has
- * settled, so no Git command a caller launched outlives its answer
- * (CAN-9912). The first failure in input order wins.
- */
 export async function allGitReadsSettled<T extends readonly unknown[] | []>(
   reads: T,
 ): Promise<{ -readonly [P in keyof T]: Awaited<T[P]> }> {
@@ -163,11 +143,6 @@ export async function allGitReadsSettled<T extends readonly unknown[] | []>(
   ) as unknown as { -readonly [P in keyof T]: Awaited<T[P]> };
 }
 
-/**
- * Lists a checkout's branches. The three reads run concurrently; a failed
- * worktree listing reports no occupied branches, and only a failed ref read
- * fails the listing.
- */
 export async function listGitBranches<DefaultBranch>(
   sources: GitBranchListSources<DefaultBranch>,
   defaultBranchName: (value: DefaultBranch) => string | null,

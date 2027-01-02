@@ -1,13 +1,3 @@
-/**
- * Shared pieces of the device-to-device Remote Control runs (CAN-7858 and
- * CAN-7876): several E2E desktops on one machine, paired through the preload API, a
- * controller's separate window on a host, terminal work there, the real
- * `apps/device-relay` and a TCP proxy that shapes and breaks the network.
- *
- * Restored from the bench, soak and recovery specs that commit 5c15612d262
- * deleted under the golden-only rule, and their helpers, as harness code
- * that the runner in `run.mjs` drives; nothing here is a test.
- */
 import { spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
@@ -29,9 +19,6 @@ const repoRoot = path.resolve(here, '../../../../..');
 const SUPERVISOR_ENTRY = path.join(here, '../process-tree-supervisor.mjs');
 const RELAY_ENTRY = path.join(here, 'relay-entry.mjs');
 
-// Cloud sign-in needs OS secure storage. Electron cannot detect the Secret
-// Service under every Linux desktop, so point it there explicitly; macOS and
-// Windows ignore the switch.
 const REMOTE_ACCESS_ELECTRON_ARGS =
   process.platform === 'linux' ? ['--password-store=gnome-libsecret'] : [];
 
@@ -40,7 +27,6 @@ export const DEMO_APPS = {
   'ts-bun-api': 'TypeScript Bun API',
 };
 
-/** p50, p95 and max rounded to 0.1 ms, as the deleted runs reported them. */
 export function latencySummary(values) {
   const summary = summarize(values);
   const round = (value) =>
@@ -70,11 +56,6 @@ function seedDesktopPreferences(userDataDir) {
   );
 }
 
-/**
- * The app's own window. A paired controller may connect before it opens, and
- * the hidden bridge window that serves it (a `data:` page) can be the first
- * window of a restarted host.
- */
 async function appWindow(electronApp, timeoutMs = 60_000) {
   const deadline = Date.now() + timeoutMs;
   for (;;) {
@@ -90,11 +71,6 @@ async function appWindow(electronApp, timeoutMs = 60_000) {
   }
 }
 
-/**
- * Launches one desktop with its own data root, optionally seeded with a demo
- * project, signed in to `apiKey`. Pass the `userDataDir` of an earlier
- * desktop to start that computer again (a restart).
- */
 export async function launchDesktop({
   label,
   demoApp = null,
@@ -106,9 +82,6 @@ export async function launchDesktop({
     existingUserDataDir ??
     mkdtempSync(path.join(os.tmpdir(), `canopy-remote-${label}-`));
   if (existingUserDataDir === null) {
-    // Removed even when seeding or the launch fails; removals run after the
-    // apps are closed, or first of all on a signal.
-    // launchCanopy keeps secure data in a `-secure` sibling of the root.
     onCleanupSync(() => {
       rmSync(userDataDir, { recursive: true, force: true });
       rmSync(`${userDataDir}-secure`, { recursive: true, force: true });
@@ -126,7 +99,6 @@ export async function launchDesktop({
         : {}),
     }),
   );
-  // Closed here when the run fails or is interrupted before its own close.
   onCleanup(async () => {
     const child = launched.electronApp.process();
     if (child.exitCode === null && child.signalCode === null) {
@@ -140,16 +112,12 @@ export async function launchDesktop({
     await expect(window.getByTestId('app-sidebar')).toBeVisible({
       timeout: 60_000,
     });
-    // A relaunch on the same data keeps its account; saving the key again
-    // would race the app's own check of the stored account at startup.
     const stored =
       existingUserDataDir !== null &&
       (await window.evaluate(() => window.api.loadCanopyCloudAccount()))
         ?.hasApiKey === true;
     if (!stored) await connectMockCloudAccount(window, apiKey);
   } catch (error) {
-    // The caller never receives this desktop, so close it here; a leaked
-    // app would hold the performance host lease after the run fails.
     await closeCanopy(launched.electronApp, userDataDir);
     throw error;
   }
@@ -169,7 +137,6 @@ export async function remoteState(window, request = {}) {
   );
 }
 
-/** Turns on incoming control and returns the host's device ID. */
 async function allowIncoming(host) {
   const state = await host.window.evaluate(() =>
     window.api.remoteControl.setAllowIncoming(true),
@@ -179,7 +146,6 @@ async function allowIncoming(host) {
   return host.deviceId;
 }
 
-/** Pairs `controller` with `host` through the preload API (host approves). */
 export async function pairDevices(controller, host) {
   const hostId = host.deviceId ?? (await allowIncoming(host));
   await expect
@@ -232,11 +198,8 @@ export async function pairDevices(controller, host) {
   return hostId;
 }
 
-/** Opens the window that shows `host` on `controller`; waits for its project. */
 export async function openRemoteWindow(controller, host) {
   const startedAt = Date.now();
-  // Awaited together, so a failed open or a window that never comes is
-  // always handled, whichever settles first.
   const [remoteWindow] = await Promise.all([
     controller.electronApp.waitForEvent('window'),
     controller.window.evaluate(
@@ -254,12 +217,6 @@ export async function openRemoteWindow(controller, host) {
   return { window: remoteWindow, openedInMs: Date.now() - startedAt };
 }
 
-/**
- * Runs a shell command on the computer a window shows, through that window's
- * terminal API, and resolves with its streamed output once `marker` appears.
- * End commands with `sleep 1` after the marker: the terminal drops output
- * that arrives after the shell exits.
- */
 export async function runRemoteTerminal(
   remoteWindow,
   { projectId, worktreeId, command, marker, timeoutMs = 60_000 },
@@ -267,8 +224,6 @@ export async function runRemoteTerminal(
   return remoteWindow.evaluate(
     async ({ projectId, worktreeId, command, marker, timeoutMs }) => {
       const decoder = new TextDecoder();
-      // Output is kept per terminal until the spawned terminal's id is
-      // known, so another terminal's output can never satisfy the marker.
       const texts = new Map();
       let text = '';
       let terminalId = null;
@@ -276,7 +231,6 @@ export async function runRemoteTerminal(
       let timer = null;
       let unsubscribe = () => undefined;
       const startedAt = performance.now();
-      // One deadline covers the spawn and the wait for the marker.
       const deadline = new Promise((_, reject) => {
         timer = setTimeout(() => {
           timedOut = true;
@@ -310,7 +264,6 @@ export async function runRemoteTerminal(
         rows: 30,
         initialCommand: command,
       });
-      // A terminal that finishes spawning after the deadline is closed.
       spawning.then(
         (spawned) => {
           if (timedOut) {
@@ -329,8 +282,6 @@ export async function runRemoteTerminal(
       } finally {
         clearTimeout(timer);
         unsubscribe();
-        // The marker never came: close the terminal that did spawn, so a
-        // retried command does not leave its shell behind.
         if (timedOut && terminalId !== null) {
           window.api.terminal.kill({ terminalId }).catch(() => undefined);
         }
@@ -340,16 +291,6 @@ export async function runRemoteTerminal(
   );
 }
 
-/**
- * Key-to-paint in a window, measured the way the performance monitor does
- * (`monitor.mjs`): from keydown to the second animation frame after it,
- * which follows the frame that painted the key. Types `count` characters
- * into `textbox`, one every `intervalMs`, then clears it.
- *
- * To show what was busy when a key is slow, it also keeps the window's
- * longest animation frames with their scripts, and pings `electronApp`'s
- * main process (the window's app) every 50 ms while typing.
- */
 export async function measureKeyToPaint(
   window,
   textbox,
@@ -428,8 +369,6 @@ export async function measureKeyToPaint(
   const mainPingMs = [];
   let typing = true;
   let pingError = null;
-  // The ping's failure is held, not left unhandled, and fails the
-  // measurement once typing stops.
   const pinging = (async () => {
     while (typing) {
       const startedAt = performance.now();
@@ -450,7 +389,6 @@ export async function measureKeyToPaint(
     await pinging;
   }
   if (pingError) throw pingError;
-  // Give slow keys up to 3 s to paint; a key that never paints counts.
   await window
     .waitForFunction(
       (expected) => window.__remoteAccessKeyToPaint.samples.length >= expected,
@@ -475,14 +413,8 @@ export async function measureKeyToPaint(
   };
 }
 
-/** The performance suite's key-to-paint freeze ceiling (desktop-app-performance.md). */
 export const KEY_TO_PAINT_CEILING = Object.freeze({ p95Ms: 100, maxMs: 250 });
 
-/**
- * The ceiling verdict for one key-to-paint measurement. `overlapped` says
- * whether the typing ran while `load` did; a run where it did not measured
- * the window at rest.
- */
 export function keyToPaintVerdict(
   measurement,
   { overlapped = false, load = null } = {},
@@ -529,23 +461,14 @@ async function waitForHealth(url, child, output) {
         signal: AbortSignal.timeout(2_000),
       });
       if (response.ok) return;
-    } catch {
-      // Not listening yet.
-    }
+    } catch {}
     await new Promise((resolve) => setTimeout(resolve, 100));
   }
   throw new Error(`Device relay did not become healthy:\n${output.join('')}`);
 }
 
-/**
- * Runs the production relay server through `relay-entry.mjs` (bundled once),
- * listening on loopback only, on a fixed port so `restart()` brings it back
- * where the desktops reconnect. Pair it with the mock server's `cloud.deviceRelay` scenario so
- * desktops get tokens it accepts.
- */
 export async function startDeviceRelay() {
   const bundleDir = mkdtempSync(path.join(os.tmpdir(), 'canopy-relay-'));
-  // Removed even when the build or the spawn fails.
   onCleanupSync(() => rmSync(bundleDir, { recursive: true, force: true }));
   const entry = path.join(bundleDir, 'relay.cjs');
   await build({
@@ -611,8 +534,6 @@ export async function startDeviceRelay() {
   try {
     await spawnRelay();
   } catch (error) {
-    // A relay that never became healthy is stopped here: the caller gets
-    // no handle to stop it with.
     await stop();
     throw error;
   }
@@ -621,7 +542,6 @@ export async function startDeviceRelay() {
     url: `ws://127.0.0.1:${String(port)}`,
     secret,
     output: () => output.join(''),
-    /** Kills the relay and starts it again on the same port and secret. */
     async restart(downtimeMs = 0) {
       await stopRelay();
       if (downtimeMs > 0) {
@@ -633,12 +553,6 @@ export async function startDeviceRelay() {
   };
 }
 
-/**
- * Counts the outer WebSocket frames in one direction of a proxied
- * connection. Relay payloads are end-to-end encrypted, so frame and byte
- * counts are all the proxy can see. It parses frames only after a WebSocket
- * upgrade, and skips payload bytes as they pass instead of buffering them.
- */
 function webSocketFrameCounter(counts) {
   const MAX_HANDSHAKE_BYTES = 16 * 1024;
   let handshake = Buffer.alloc(0);
@@ -654,7 +568,6 @@ function webSocketFrameCounter(counts) {
         offset += step;
         continue;
       }
-      // A frame header is 2 to 14 bytes; take them one at a time.
       header.push(chunk[offset]);
       offset += 1;
       if (header.length < 2) continue;
@@ -697,7 +610,6 @@ function webSocketFrameCounter(counts) {
   };
 }
 
-/** Delayed bytes a proxy direction holds before it stops reading its source. */
 const PROXY_DELAY_BUFFER_BYTES = 4 * 1024 * 1024;
 
 export async function startProxy({ targetPort, oneWayDelayMs = 0 }) {
@@ -707,8 +619,6 @@ export async function startProxy({ targetPort, oneWayDelayMs = 0 }) {
     toDesktop: { bytes: 0, tcpChunks: 0, webSocketFrames: 0 },
   };
   const corruptions = { toRelay: 0, toDesktop: 0 };
-  // While stalled, no direction forwards anything: the sockets stay open but
-  // carry nothing, as on a link that has gone silent.
   let stalled = false;
   const flows = new Set();
   let corrupted = 0;
@@ -725,8 +635,6 @@ export async function startProxy({ targetPort, oneWayDelayMs = 0 }) {
   };
   const server = createServer((client) => {
     const upstream = createConnection({ host: '127.0.0.1', port: targetPort });
-    // Like the relay and the desktop client, never hold small frames back
-    // (Nagle plus delayed ACKs would add ~40 ms that real paths do not have).
     client.setNoDelay(true);
     upstream.setNoDelay(true);
     sockets.add(client);
@@ -735,10 +643,7 @@ export async function startProxy({ targetPort, oneWayDelayMs = 0 }) {
     client.on('close', forget(client));
     upstream.on('close', forget(upstream));
     const pipeDelayed = (from, to, direction) => {
-      // Frames are counted on the bytes that arrived, before any corruption.
       const count = webSocketFrameCounter(traffic[direction]);
-      // Backpressure passes through, as on a real link: while the delayed
-      // bytes or the destination's buffer are full, stop reading the source.
       let delayedBytes = 0;
       let waitingForDrain = false;
       const updateFlow = () => {
@@ -779,7 +684,6 @@ export async function startProxy({ targetPort, oneWayDelayMs = 0 }) {
         }, oneWayDelayMs);
       });
       flows.add(updateFlow);
-      // A connection made during a stall is held like the others.
       updateFlow();
       from.on('close', () => {
         flows.delete(updateFlow);
@@ -812,10 +716,6 @@ export async function startProxy({ targetPort, oneWayDelayMs = 0 }) {
       for (const socket of sockets) socket.resetAndDestroy();
       sockets.clear();
     },
-    /**
-     * Stops forwarding in both directions for `ms` without closing anything;
-     * resolves with the time forwarding resumed (epoch milliseconds).
-     */
     async stall(ms) {
       stalled = true;
       for (const flow of flows) flow();
@@ -827,9 +727,7 @@ export async function startProxy({ targetPort, oneWayDelayMs = 0 }) {
     corruptNext(direction) {
       corruptions[direction] += 1;
     },
-    /** Chunks corrupted so far. */
     corrupted: () => corrupted,
-    /** When each corruption happened (epoch milliseconds). */
     corruptionTimes: () => [...corruptionTimes],
     stop,
   };

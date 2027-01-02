@@ -3,8 +3,6 @@ import { createCipheriv, createDecipheriv } from 'node:crypto';
 const COUNTER_BYTES = 8;
 const TAG_BYTES = 16;
 const NONCE_BYTES = 12;
-/** Bytes a sealed frame adds to its plaintext: counter and tag. */
-export const SECURE_CHANNEL_OVERHEAD_BYTES = COUNTER_BYTES + TAG_BYTES;
 
 export class SecureChannelError extends Error {
   constructor(
@@ -22,10 +20,6 @@ function nonceFor(counter: bigint): Buffer {
   return nonce;
 }
 
-/**
- * The counter a sealed frame claims, read without authenticating it, or null
- * for a frame too short to be one. Only for discarding a frame unopened.
- */
 export function sealedFrameCounter(frame: Uint8Array): bigint | null {
   if (frame.byteLength < COUNTER_BYTES + TAG_BYTES) return null;
   return Buffer.from(
@@ -35,20 +29,6 @@ export function sealedFrameCounter(frame: Uint8Array): bigint | null {
   ).readBigUInt64BE(0);
 }
 
-/**
- * AES-256-GCM framing for one established session. (Electron's BoringSSL
- * build does not expose ChaCha20-Poly1305 through `createCipheriv`.) Each direction has
- * its own key and a strictly increasing counter used as the nonce. The relay
- * path is an ordered stream, so a frame whose counter is not exactly the next
- * one is a replay, a drop, or a reorder and ends the session.
- *
- * Session resume reuses the counters as sequence numbers: a sealed frame is
- * kept and re-sent byte for byte, never sealed again, so no nonce is ever
- * used for two plaintexts.
- *
- * Frame: `[counter u64 BE][ciphertext][tag 16]`, authenticated together with
- * the caller's associated data (the session header).
- */
 export class SecureChannel {
   private sendCounter = BigInt(0);
   private receiveCounter = BigInt(0);
@@ -62,12 +42,10 @@ export class SecureChannel {
     }
   }
 
-  /** The counter the next sealed frame gets. */
   get nextSendCounter(): bigint {
     return this.sendCounter;
   }
 
-  /** The counter the next frame opened must carry. */
   get nextReceiveCounter(): bigint {
     return this.receiveCounter;
   }

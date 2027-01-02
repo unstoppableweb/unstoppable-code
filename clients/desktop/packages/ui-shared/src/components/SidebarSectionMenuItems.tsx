@@ -9,37 +9,20 @@ import {
 } from '../primitives/MenuItem';
 import { CheckIcon, ShareIcon, DownloadIcon } from '../icons/AppIcons';
 
-/** Labels for the two ordering modes a sidebar section can be in. */
 const SORT_MODE_OPTIONS: { mode: SidebarSortMode; label: string }[] = [
   { mode: 'manual', label: 'Manual order' },
   { mode: 'last-updated', label: 'Last updated' },
 ];
 
 export interface SidebarSortMenuItemsProps {
-  /** Current mode for the section; missing resolves to `'manual'`. */
   mode: SidebarSortMode | undefined;
   onSelect: (mode: SidebarSortMode) => void;
-  /** Prefix for each item's `data-testid`, e.g. `sidebar-projects-sort`. */
   testIdPrefix: string;
-  /** Heading above the choices. Defaults to "Sort by". */
   label?: string;
-  /** Render a divider above the group. */
   divider?: boolean;
-  /**
-   * Render a divider below the group, for menus that lead with it: every
-   * section and project menu puts the sort choice first, then its actions.
-   */
   dividerAfter?: boolean;
 }
 
-/**
- * The "Sort by" group shared by every sidebar section menu (CAN-1074).
- *
- * `Manual order` is the default and keeps drag-and-drop for the section's
- * unpinned rows, so they stay where the user put them. `Last updated` orders
- * those rows by recency instead. Pinned rows are always manually ordered
- * regardless of the choice, so drag-and-drop is never fully retired.
- */
 export function SidebarSortMenuItems({
   mode,
   onSelect,
@@ -54,7 +37,6 @@ export function SidebarSortMenuItems({
     <>
       {divider && <MenuDivider />}
       <MenuLabel id={labelId}>{label}</MenuLabel>
-      {/* One radio set per heading, read with that heading. */}
       <div role="group" aria-labelledby={labelId} className="contents">
         {SORT_MODE_OPTIONS.map((option) => (
           <MenuItem
@@ -84,11 +66,6 @@ export interface SidebarChatsSectionMenuItemsProps {
   readonly onImport?: () => void;
 }
 
-/**
- * The Chats header's menu on every host: the sort choice, then template
- * sharing and session import where the host can run them. A host that cannot
- * offers no entry rather than a dead one.
- */
 export function SidebarChatsSectionMenuItems({
   mode,
   onSort,

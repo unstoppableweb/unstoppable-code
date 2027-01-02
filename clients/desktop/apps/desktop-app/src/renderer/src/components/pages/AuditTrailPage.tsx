@@ -1,3 +1,8 @@
+import { toAppError } from '@canopy/protocol/app-errors';
+import {
+  reportClientAppError,
+  resolveClientAppError,
+} from '@canopy/desktop-instrumentation/client';
 import { CodeBlock } from '@canopy/ui-shared/components';
 import { type BadgeTone } from '@canopy/ui-shared/primitives/Badge';
 import {
@@ -8,8 +13,10 @@ import {
   useRef,
   useState,
 } from 'react';
+import { createPortal, flushSync } from 'react-dom';
 import { PageTitlebar } from '../shared/PageTitlebar';
 import { PageContent } from '../shared/PageContent';
+import { trackProductEvent } from '@canopy/ui-app/product-events';
 import type {
   AgentAuditEntry,
   AgentAuditEventType,
@@ -23,7 +30,6 @@ import { AGENT_AUDIT_EVENT_TYPES } from '@canopy/desktop-shared/types';
 import {
   CHAT_LABEL,
   CHAT_UNIT_LABEL,
-  ORCHESTRATOR_LABEL,
   WORKTREE_LABEL,
   WORKTREE_UNIT_LABEL,
 } from '@canopy/protocol';
@@ -47,6 +53,10 @@ import { LoadingSpinner } from '@/components/shared/loading';
 import {
   Stack,
   EmptyState,
+  ErrorBanner,
+  NoticeButton,
+  TRY_AGAIN_LABEL,
+  TRYING_AGAIN_LABEL,
   ErrorState,
   Heading,
   StatusLabel,
@@ -95,7 +105,6 @@ function formatMetric(entry: AgentAuditEntry): string {
   return `${totalTokens.toLocaleString()} tokens`;
 }
 
-/** The Status filter's values, in order. */
 const AUDIT_TRAIL_STATUSES: readonly AgentAuditStatus[] = [
   'running',
   'success',
@@ -142,26 +151,13 @@ function displayLabelForEntry(entry: AgentAuditEntry): string {
       return `${CHAT_LABEL} ${CHAT_UNIT_LABEL.toLowerCase()}`;
     case 'chat_summary':
       return `${CHAT_UNIT_LABEL} summary`;
-    // Entries recorded before the rename stored "App Advisor" as their label.
     case 'app_advisor':
-      return ORCHESTRATOR_LABEL;
+      return EVENT_TYPE_FILTER_LABELS.app_advisor;
     default:
       return entry.label;
   }
 }
 
-/**
- * Opens an audited worktree chat: switches to its live tab when one still
- * exists, otherwise hands off to the worktree tab bar's read-only archive
- * transcript viewer.
- *
- * The distinction is load-bearing. Archived chats are removed from the active
- * tab list, and `switchTab` sets `activeTabId` unconditionally and persists it,
- * so calling it with an archived id both fails to open the chat and leaves the
- * worktree pointing at a tab that no longer exists. Archive-origin handoff
- * summaries hit exactly this path, since the archive flow intentionally leaves
- * its source chat archived. Mirrors `ForkedFromLink`'s navigation.
- */
 function openWorktreeChatOrArchive(
   projectId: string,
   worktreeId: string,
@@ -173,8 +169,6 @@ function openWorktreeChatOrArchive(
     chatStore.switchTab(chatId, { projectId, worktreeId });
     return;
   }
-  // A frame's delay lets the freshly selected worktree's tab bar mount its
-  // listener before the request fires.
   requestAnimationFrame(() => {
     window.dispatchEvent(
       new CustomEvent(WORKTREE_CHAT_OPEN_ARCHIVE_TRANSCRIPT_EVENT, {
@@ -184,11 +178,6 @@ function openWorktreeChatOrArchive(
   });
 }
 
-/**
- * Inspect a worktree-chat entry: select its worktree on the main page, open
- * its plan's Plan panel beside the entry's chat when it links a plan, then
- * open that chat.
- */
 async function openWorktreeChatLink(
   linkTarget: AgentAuditLinkTarget,
 ): Promise<void> {
@@ -199,7 +188,6 @@ async function openWorktreeChatLink(
   chatStore.selectWorktree(projectId, worktreeId);
   const tabsLoaded = await chatStore.ensureSelectedWorktreeTabsLoaded();
   if (planId) {
-    // The worktree is already on screen, so the opener only places the panel.
     await openTrackedPlan(
       { projectId, worktreeId, planId },
       { navigate: false, ...(chatId ? { origin: { chatTabId: chatId } } : {}) },
@@ -210,18 +198,10 @@ async function openWorktreeChatLink(
   }
 }
 
-/**
- * Display label for every audit event type. Exhaustive by construction, so a
- * new `AgentAuditEventType` is a compile error here and its filter option is
- * generated automatically. Previously the parser was compile-safe but the
- * `<option>` list was hand-maintained, so a new type could be recorded and
- * displayed while remaining impossible to filter for — the drift that hid
- * `automation_if_command_generation`.
- */
 const EVENT_TYPE_FILTER_LABELS: Record<AgentAuditEventType, string> = {
   worktree_chat: `${WORKTREE_LABEL} ${CHAT_UNIT_LABEL.toLowerCase()}`,
   standalone_chat: `${CHAT_LABEL} ${CHAT_UNIT_LABEL.toLowerCase()}`,
-  app_advisor: ORCHESTRATOR_LABEL,
+  app_advisor: 'Bots',
   pipeline_editor: 'Workflow editor',
   pipeline_agent_turn: 'Workflow agent',
   pipeline_advisor: 'Workflow Advisor',
@@ -309,10 +289,6 @@ function IdentifierRow({
   );
 }
 
-/**
- * The speed a turn requested. Audit entries hold only request evidence, so
- * the row never claims the requested speed was served.
- */
 function RequestedSpeedRow({ entry }: { entry: AgentAuditEntry }): JSX.Element {
   const speed = formatRequestedSpeed(entry);
   return (
@@ -330,14 +306,6 @@ interface AuditDurationProps {
   className?: string;
 }
 
-/**
- * Renders an audit entry's elapsed duration, always computed from the
- * start/stop timestamps rather than the persisted `durationMs`. For running
- * entries it ticks once per second by falling back to "now"; finished entries
- * (success/failure/cancelled/interrupted) render a static `startedAt` →
- * `completedAt` value. Reuses the shared pipeline timing helpers so audit
- * durations match the formatting used elsewhere in the activity UI.
- */
 function AuditDuration({ entry, className }: AuditDurationProps): JSX.Element {
   const isRunning = entry.status === 'running' && !entry.completedAt;
   const [now, setNow] = useState(() => Date.now());
@@ -379,7 +347,6 @@ interface AuditEntryCardProps {
   onInspect: () => void;
 }
 
-/** One audit entry: its run, status, timing, counts, and actions. */
 function AuditEntryCard({
   entry,
   onOpenTranscript,
@@ -393,7 +360,7 @@ function AuditEntryCard({
           <Stack gap="tight">
             <div className="flex flex-wrap items-center gap-2">
               <ModelProviderIcon provider={entry.provider} size="sm" />
-              <span className="text-s font-semibold fg-primary">
+              <span className="text-s font-medium fg-primary">
                 {displayLabelForEntry(entry)}
               </span>
               <Badge>{entry.provider}</Badge>
@@ -471,11 +438,6 @@ function AuditEntryCard({
 
 const noop = (): void => undefined;
 
-/**
- * Entries that have not arrived: `AuditEntryCard` itself, rendered from
- * plain samples inside the measured `Skeleton`, so the bars sit where the
- * entries will.
- */
 function AuditEntryListSkeleton(): JSX.Element {
   return (
     <Skeleton
@@ -511,6 +473,57 @@ function DurationRow({ label, entry }: DurationRowProps): JSX.Element {
   );
 }
 
+async function openEntry(entry: AgentAuditEntry): Promise<void> {
+  const workspaceId = auditEntryWorkspaceId(entry);
+  if (
+    workspaceId !== undefined &&
+    !(await switchContextForWorkspace(workspaceId))
+  ) {
+    return;
+  }
+  const linkTarget = entry.linkTarget;
+  if (!linkTarget) {
+    return;
+  }
+
+  if (linkTarget.kind === 'worktree-chat') {
+    await openWorktreeChatLink(linkTarget);
+    return;
+  }
+
+  if (linkTarget.kind === 'standalone-chat') {
+    const workspaceId = linkTarget.projectId ?? linkTarget.worktreeId;
+    if (!workspaceId) {
+      return;
+    }
+    await useStandaloneChatStore.getState().switchChatProject(workspaceId);
+    if (linkTarget.chatId) {
+      await useStandaloneChatStore.getState().selectChat(linkTarget.chatId);
+    }
+    useNavigationStore.getState().navigate('chat');
+    return;
+  }
+
+  if (linkTarget.kind === 'app-advisor') {
+    void window.api.appAdvisor.openWindow({
+      focus: true,
+      ...(linkTarget.chatId ? { chatId: linkTarget.chatId } : {}),
+    });
+    return;
+  }
+
+  if (
+    linkTarget.kind === 'pipeline-execution' &&
+    linkTarget.pipelineExecutionId
+  ) {
+    await openPipelineExecutionFromUi({
+      executionId: linkTarget.pipelineExecutionId,
+    });
+  }
+}
+
+type HistoryOperation = 'refresh' | 'more';
+
 export function AuditTrailPage(): JSX.Element {
   useObservabilityEntriesInterest();
   const initialize = useObservabilityStore((s) => s.initialize);
@@ -520,9 +533,15 @@ export function AuditTrailPage(): JSX.Element {
   const historyEntries = useObservabilityStore((s) => s.historyEntries);
   const loadingHistory = useObservabilityStore((s) => s.loadingHistory);
   const nextCursor = useObservabilityStore((s) => s.nextCursor);
-  const activeHistoryRequest = useObservabilityStore(
-    (s) => s.activeHistoryRequest,
-  );
+  const generation = useObservabilityStore((s) => s.historyScopeVersion);
+  const historyReadId = useRef(0);
+  const retryInFlight = useRef(false);
+  const [historyResult, setHistoryResult] = useState<{
+    request: AgentAuditHistoryRequest;
+    generation: number;
+    failed?: HistoryOperation;
+    retrying?: boolean;
+  } | null>(null);
 
   const [search, setSearch] = useState('');
   const [provider, setProvider] =
@@ -556,6 +575,22 @@ export function AuditTrailPage(): JSX.Element {
           }),
     [contextFilter, historyEntries, isInContext],
   );
+  const [retryHost] = useState(() => document.createElement('span'));
+  const retryButton = useRef<HTMLButtonElement>(null);
+  const restoreRetryFocus = useRef(false);
+  const attachRetry = useCallback(
+    (slot: HTMLSpanElement | null) => {
+      if (!slot) {
+        restoreRetryFocus.current =
+          document.activeElement === retryButton.current;
+        return;
+      }
+      slot.appendChild(retryHost);
+      if (restoreRetryFocus.current) retryButton.current?.focus();
+      restoreRetryFocus.current = false;
+    },
+    [retryHost],
+  );
   const transcriptDisplayEntry =
     transcriptEntry === null
       ? null
@@ -570,7 +605,6 @@ export function AuditTrailPage(): JSX.Element {
     setLoadingTranscript(false);
   });
 
-  // Transcript content search
   const transcriptContentRef = useRef<HTMLDivElement>(null);
   const transcriptSearchInputRef = useRef<HTMLInputElement>(null);
   const transcriptSearchExecutor = useMemo(
@@ -589,7 +623,6 @@ export function AuditTrailPage(): JSX.Element {
   transcriptSearchExecutorRef.current = transcriptSearchExecutor;
   const transcriptSearch = useContentSearch(transcriptSearchExecutorRef);
 
-  // Cmd+F focuses transcript search input when modal is open
   useEffect(() => {
     if (!transcriptEntry) return;
     function handleKeyDown(e: KeyboardEvent): void {
@@ -604,83 +637,97 @@ export function AuditTrailPage(): JSX.Element {
       document.removeEventListener('keydown', handleKeyDown, true);
   }, [transcriptEntry]);
 
-  const filterRequest: AgentAuditHistoryRequest = {
-    search,
-    provider,
-    status,
-    eventType,
-  };
-  const historyRequestIsCurrent =
-    activeHistoryRequest !== null &&
-    activeHistoryRequest.search === filterRequest.search &&
-    activeHistoryRequest.provider === filterRequest.provider &&
-    activeHistoryRequest.status === filterRequest.status &&
-    activeHistoryRequest.eventType === filterRequest.eventType;
-
-  useEffect(() => {
-    void initialize().then(() => {
-      void refreshHistory(filterRequest);
-    });
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [eventType, initialize, provider, refreshHistory, search, status]);
-
-  // History is paginated globally, so a selected context can have no entries
-  // in the first page even though matching entries exist later. Continue
-  // loading until one visible page is filled or the global history is
-  // exhausted. The active-request guard prevents a filter change from using a
-  // cursor that belongs to the previous request while refreshHistory starts.
-  useEffect(() => {
-    if (
-      contextFilter !== 'context' ||
-      !historyRequestIsCurrent ||
-      loadingHistory ||
-      !nextCursor ||
-      visibleHistoryEntries.length >= 50
-    ) {
-      return;
-    }
-    void loadMoreHistory(filterRequest);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [
-    contextFilter,
-    eventType,
-    historyRequestIsCurrent,
-    loadingHistory,
-    loadMoreHistory,
-    nextCursor,
-    provider,
-    search,
-    status,
-    visibleHistoryEntries.length,
-  ]);
-
-  // Infinite scroll via IntersectionObserver
-  const sentinelRef = useRef<HTMLDivElement>(null);
-  const loadMoreRef = useRef(loadMoreHistory);
-  loadMoreRef.current = loadMoreHistory;
-  const filterRequestRef = useRef(filterRequest);
-  filterRequestRef.current = filterRequest;
-  useEffect(() => {
-    const sentinel = sentinelRef.current;
-    if (!sentinel) {
-      return;
-    }
-
-    const observer = new IntersectionObserver(
-      (observerEntries) => {
-        const target = observerEntries[0];
-        if (target?.isIntersecting) {
-          void loadMoreRef.current(filterRequestRef.current);
+  const filterRequest = useMemo<AgentAuditHistoryRequest>(
+    () => ({ search, provider, status, eventType }),
+    [search, provider, status, eventType],
+  );
+  const readHistory = useCallback(
+    async (operation: HistoryOperation, retrying = false): Promise<void> => {
+      if (retrying && retryInFlight.current) return;
+      if (
+        operation === 'more' &&
+        useObservabilityStore.getState().loadingHistory
+      )
+        return;
+      const id = ++historyReadId.current;
+      retryInFlight.current = retrying;
+      const isCurrent = (): boolean =>
+        id === historyReadId.current &&
+        generation === useObservabilityStore.getState().historyScopeVersion;
+      setHistoryResult((previous) =>
+        retrying && previous ? { ...previous, retrying } : null,
+      );
+      try {
+        if (operation === 'refresh') {
+          await initialize();
+          if (!isCurrent()) return;
+          await refreshHistory(filterRequest);
+        } else {
+          await loadMoreHistory(filterRequest);
         }
-      },
-      { rootMargin: '200px' },
-    );
+        if (isCurrent()) {
+          flushSync(() =>
+            setHistoryResult({ request: filterRequest, generation }),
+          );
+        }
+      } catch (error) {
+        if (!isCurrent()) {
+          const staleError = resolveClientAppError(error);
+          if (toAppError(staleError)?.code !== 'external.state_changed')
+            reportClientAppError(staleError);
+          return;
+        }
+        reportClientAppError(error);
+        setHistoryResult((previous) =>
+          retrying && previous
+            ? { ...previous, retrying: false }
+            : { request: filterRequest, generation, failed: operation },
+        );
+      } finally {
+        if (id === historyReadId.current) retryInFlight.current = false;
+      }
+    },
+    [generation, filterRequest, initialize, loadMoreHistory, refreshHistory],
+  );
 
-    observer.observe(sentinel);
+  useEffect(() => {
+    void readHistory('refresh');
     return (): void => {
-      observer.disconnect();
+      historyReadId.current += 1;
     };
-  }, []);
+  }, [readHistory]);
+
+  const currentResult =
+    historyResult?.request === filterRequest &&
+    historyResult.generation === generation
+      ? historyResult
+      : null;
+  const failed = currentResult?.failed;
+  const retrySlot = failed ? <span ref={attachRetry} /> : null;
+  const canLoadMore =
+    currentResult !== null && !failed && !loadingHistory && !!nextCursor;
+  const fillContext =
+    contextFilter === 'context' && visibleHistoryEntries.length < 50;
+  useEffect(() => {
+    if (canLoadMore && fillContext) void readHistory('more');
+  }, [canLoadMore, fillContext, readHistory, nextCursor]);
+
+  const observeSentinel = useCallback(
+    (node: HTMLDivElement | null) => {
+      if (!node) return;
+      const observer = new IntersectionObserver(
+        ([entry]) => {
+          if (entry?.isIntersecting && node.isConnected) {
+            void readHistory('more');
+          }
+        },
+        { rootMargin: '200px' },
+      );
+      observer.observe(node);
+      return (): void => observer.disconnect();
+    },
+    [readHistory],
+  );
 
   const handleExport = useCallback(async (): Promise<void> => {
     setExporting(true);
@@ -711,76 +758,16 @@ export function AuditTrailPage(): JSX.Element {
       const csv = entriesToCsv(exportEntries);
       const timestamp = new Date().toISOString().replace(/[:.]/g, '-');
       downloadCsv(csv, `canopy-audit-${timestamp}.csv`);
+      trackProductEvent('Audit trail exported', {
+        entry_count: exportEntries.length,
+        context_filter: contextFilter,
+        has_search: search.trim().length > 0,
+      });
     } finally {
       setExporting(false);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [search, provider, status, eventType, contextFilter, isInContext]);
-
-  const openEntry = async (entry: AgentAuditEntry): Promise<void> => {
-    const workspaceId = auditEntryWorkspaceId(entry);
-    if (
-      workspaceId !== undefined &&
-      !(await switchContextForWorkspace(workspaceId))
-    ) {
-      return;
-    }
-    const linkTarget = entry.linkTarget;
-    if (!linkTarget) {
-      return;
-    }
-
-    if (linkTarget.kind === 'worktree-chat') {
-      await openWorktreeChatLink(linkTarget);
-      return;
-    }
-
-    if (linkTarget.kind === 'standalone-chat') {
-      // `projectId` carries the cowork workspace id on entries persisted
-      // after the cowork rekeying. Entries persisted before that rekeying
-      // only have `worktreeId` set to the legacy chat-project id; that
-      // fallback is best-effort and degrades to a no-op switch if the id no
-      // longer resolves to a chat project.
-      const workspaceId = linkTarget.projectId ?? linkTarget.worktreeId;
-      if (!workspaceId) {
-        return;
-      }
-      await useStandaloneChatStore.getState().switchChatProject(workspaceId);
-      if (linkTarget.chatId) {
-        // selectChat resolves which Work Entry owns the chat and selects it.
-        await useStandaloneChatStore.getState().selectChat(linkTarget.chatId);
-      }
-      useNavigationStore.getState().navigate('chat');
-      return;
-    }
-
-    if (linkTarget.kind === 'app-advisor') {
-      // Open / focus the standalone App Advisor window and forward the
-      // chatId so the App Advisor renderer's `select_chat` command
-      // subscription can select the requested tab once it finishes
-      // loading. Audit-trail links never originate from inside the App
-      // Advisor surface itself, so a fire-and-forget IPC is sufficient
-      // here; window-state sync arrives via the broadcast subscription
-      // mounted in `App.tsx`.
-      void window.api.appAdvisor.openWindow({
-        focus: true,
-        ...(linkTarget.chatId ? { chatId: linkTarget.chatId } : {}),
-      });
-      return;
-    }
-
-    if (
-      linkTarget.kind === 'pipeline-execution' &&
-      linkTarget.pipelineExecutionId
-    ) {
-      // The run (possibly a child run, which opens as its own panel) opens in
-      // its recorded owner's layout. The entry's scope is not passed as a
-      // hint: Cowork entries record the legacy workspace-id shape.
-      await openPipelineExecutionFromUi({
-        executionId: linkTarget.pipelineExecutionId,
-      });
-    }
-  };
 
   const handleOpenTranscript = useCallback(
     async (entry: AgentAuditEntry): Promise<void> => {
@@ -813,11 +800,41 @@ export function AuditTrailPage(): JSX.Element {
     [loadTranscript],
   );
 
+  const historyCards = useMemo(
+    () =>
+      visibleHistoryEntries.map((entry) => (
+        <AuditEntryCard
+          key={entry.id}
+          entry={entry}
+          onOpenTranscript={() => {
+            void handleOpenTranscript(entry);
+          }}
+          onInspect={() => {
+            void openEntry(entry);
+          }}
+        />
+      )),
+    [visibleHistoryEntries, handleOpenTranscript],
+  );
+
   return (
     <section
       className="page-scroll-gutter flex h-full flex-col overflow-y-auto"
       data-testid="page-audit"
     >
+      {failed &&
+        createPortal(
+          <NoticeButton
+            ref={retryButton}
+            busy={currentResult?.retrying}
+            busyLabel={TRYING_AGAIN_LABEL}
+            aria-disabled={currentResult?.retrying}
+            onClick={() => void readHistory(failed, true)}
+          >
+            {TRY_AGAIN_LABEL}
+          </NoticeButton>,
+          retryHost,
+        )}
       <PageTitlebar />
       <PageContent bottomInset="tight" className="shrink-0">
         <Stack gap="group">
@@ -921,44 +938,49 @@ export function AuditTrailPage(): JSX.Element {
               />
             </PageSearchControls>
           </PageSearchRow>
+          {failed && visibleHistoryEntries.length > 0 && (
+            <ErrorBanner
+              errorSource="audit-history"
+              errorRecordingDisabled
+              error={
+                failed === 'more'
+                  ? 'Couldn’t load older audit entries.'
+                  : 'Couldn’t refresh the audit trail.'
+              }
+              primaryAction={retrySlot}
+            />
+          )}
         </Stack>
       </PageContent>
 
       <div className="min-h-0 flex-1 overflow-auto">
         <PageContent>
           <Stack gap="item" data-testid="audit-entry-list">
-            {visibleHistoryEntries.length === 0 && loadingHistory ? (
+            {visibleHistoryEntries.length === 0 && !currentResult ? (
               <DelayedLoadingPlaceholder slowNote="Still loading audit entries…">
                 <AuditEntryListSkeleton />
               </DelayedLoadingPlaceholder>
             ) : null}
-            {visibleHistoryEntries.map((entry) => (
-              <AuditEntryCard
-                key={entry.id}
-                entry={entry}
-                onOpenTranscript={() => {
-                  void handleOpenTranscript(entry);
-                }}
-                onInspect={() => {
-                  void openEntry(entry);
-                }}
+            {failed && visibleHistoryEntries.length === 0 && (
+              <ErrorState
+                message="Couldn’t load the audit trail."
+                secondaryAction={retrySlot}
               />
-            ))}
+            )}
+            {historyCards}
 
-            {visibleHistoryEntries.length === 0 && !loadingHistory && (
+            {visibleHistoryEntries.length === 0 && currentResult && !failed && (
               <EmptyState title="No audit entries yet." />
             )}
 
-            {/* More entries on their way below the loaded ones, as the
-                list scrolls: a busy load-more keeps its verb. */}
-            {loadingHistory && visibleHistoryEntries.length > 0 && (
+            {loadingHistory && !failed && visibleHistoryEntries.length > 0 && (
               <div className="flex justify-center py-4 text-s fg-secondary">
                 <LoadingIndicator />
               </div>
             )}
 
-            {nextCursor && !loadingHistory && (
-              <div ref={sentinelRef} className="h-1" aria-hidden="true" />
+            {canLoadMore && !fillContext && (
+              <div ref={observeSentinel} className="h-1" aria-hidden="true" />
             )}
           </Stack>
         </PageContent>

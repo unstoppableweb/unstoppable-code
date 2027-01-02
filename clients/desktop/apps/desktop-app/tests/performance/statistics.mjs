@@ -28,8 +28,6 @@ export function summarize(values) {
   }
 
   const total = finite.reduce((sum, value) => sum + value, 0);
-  // Folded, not spread: a long run can hold more samples than a call takes
-  // as arguments.
   return {
     count: finite.length,
     min: finite.reduce((low, value) => Math.min(low, value), Infinity),

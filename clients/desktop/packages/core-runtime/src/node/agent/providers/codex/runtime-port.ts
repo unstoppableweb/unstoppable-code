@@ -1,16 +1,5 @@
-/*
- * Codex provider runtime port (CAN-9909, Lane 3 PR 5).
- *
- * The Codex provider implementation lives in
- * `@canopy/desktop-shared/node/agent/providers/codex/*`, and only the composing
- * host (`canopy-runtime/desktop-runtime.ts` on Electron main, or the core
- * daemon's agent host) loads it at runtime and installs it here. Every other
- * Electron main module reaches the Codex runtime through this core-runtime
- * port, keeping the implementation-imports baseline shrinking toward empty.
- */
 import type { PersistedChatMessage } from '@canopy/agent-transcript';
 import type { AgentModelConfig } from '@canopy/protocol/agent-model-config';
-import type { AgentProviderType } from '@canopy/protocol/agent-providers';
 import type { ApprovalMode } from '@canopy/protocol/approval-policy';
 import type {
   CodexSpeedRouteObservation,
@@ -27,7 +16,6 @@ import type {
   CodexDelegationPreparationContract,
   CodexDiscoveryOptionsContract,
   CodexDiscoveryResultContract,
-  CodexForkOptionsContract,
   CodexHostExtension,
   CodexHostParam,
   CodexJsonValue,
@@ -46,7 +34,6 @@ import type {
 } from './types';
 
 export interface CodexProviderRuntimePort {
-  // codex-worker-runtime
   readonly onCodexWorkerRuntimeReplaced: (listener: () => void) => () => void;
   readonly acquireCodexWorkerRuntime: () => CodexHostExtension<'codexRuntimeService'>;
   readonly shutdownCodexWorkerRuntime: () => Promise<void>;
@@ -56,15 +43,12 @@ export interface CodexProviderRuntimePort {
   ) => CodexHostExtension<'codexRuntimeService'>;
   readonly getCodexWorkerRuntime: () => CodexWorkerRuntime;
 
-  // codex-gateway-proxy-service
   readonly getCodexGatewayProxyService: () => CodexGatewayProxyService;
 
-  // capability-store
   readonly getDesktopCodexCapabilityStore: () => CodexHostExtension<'codexCapabilityStore'>;
   readonly collectDesktopCodexCapabilityGarbage: () => Promise<void>;
   readonly resetDesktopCodexCapabilityStoreForTests: () => void;
 
-  // codex-discovery
   readonly discoverSelectedCodexCapabilityRootSkills: (
     roots: CodexHostParam<'codexSelectedCapabilityRoot', never>[],
   ) => Promise<CodexHostExtension<'slashCommandData', unknown>[]>;
@@ -72,7 +56,6 @@ export interface CodexProviderRuntimePort {
     options: CodexDiscoveryOptionsContract,
   ) => Promise<CodexDiscoveryResultContract>;
 
-  // codex-runner
   readonly createCodexDelegationRunner: (
     options: CodexHostParam<'createCodexDelegationRunnerOptions', never>,
   ) => CodexHostExtension<'localDelegationRunner'>;
@@ -80,7 +63,6 @@ export interface CodexProviderRuntimePort {
     options: CodexHostParam<'buildCodexDelegationThreadParamsOptions', never>,
   ) => CodexHostExtension<'threadStartParams'>;
 
-  // app-server-client parsers
   readonly parseGetAccountResponsePayload: (
     payload: unknown,
   ) => CodexHostExtension<'getAccountResponse'>;
@@ -94,7 +76,6 @@ export interface CodexProviderRuntimePort {
     config: CodexConfigContract | undefined,
   ) => string;
 
-  // approval-policy
   readonly codexApprovalPolicyFor: (
     mode: ApprovalMode,
   ) => CodexHostExtension<'codexAskForApproval'>;
@@ -135,7 +116,6 @@ export interface CodexProviderRuntimePort {
     platform?: CodexPlatformOperatingSystem,
   ) => { threadKind: CodexThreadSandboxKind; fields: Record<string, unknown> };
 
-  // canopy-dynamic-tools & dynamic-tool-spec
   readonly buildCanopyDynamicToolSpecs: (
     options: CodexBuildDynamicToolSpecsOptionsContract,
   ) => CodexHostExtension<'codexDynamicToolSpec', unknown>[];
@@ -143,16 +123,13 @@ export interface CodexProviderRuntimePort {
     spec: CodexHostParam<'codexFunctionToolSpecInput', never>,
   ) => CodexHostExtension<'codexFunctionToolSpec'>;
 
-  // capability-transition
   readonly materializeCodexCapabilityTransition: (
     input: CodexCapabilityTransitionInputContract,
   ) => Promise<CodexCapabilityTransitionContract>;
 
-  // command-output-clamp
   readonly getCodexCommandOutputTruncationNotice: () => string;
   readonly clampCodexCommandOutput: (output: string) => string;
 
-  // delivery-history
   readonly readCodexDeliveryHistory: (query: {
     threadId: string;
     turnId?: string;
@@ -161,16 +138,20 @@ export interface CodexProviderRuntimePort {
     codexHome?: string;
   }) => Promise<DeliveryHistoryVerdict>;
 
-  // fork-thread
-  readonly forkCodexThreadByIdViaOneShot: (
-    opts: CodexForkOptionsContract,
+  readonly trackPendingCodexFork: (
+    target: {
+      projectId: string;
+      worktreeId: string;
+      chatId: string;
+      sourceThreadId: string;
+    },
+    fork: () => Promise<string>,
   ) => Promise<string>;
   readonly waitForPendingCodexFork: (
     target: { projectId: string; worktreeId: string; chatId: string },
     signal: AbortSignal,
   ) => Promise<string | undefined>;
 
-  // gateway-model-catalog
   readonly buildGatewayCompatibleCodexCatalog: (
     bundledCatalog: unknown,
     gatewayEntries?: CodexHostParam<'gatewayModelEntries', never>,
@@ -180,10 +161,8 @@ export interface CodexProviderRuntimePort {
   >;
   readonly cleanupGatewayCompatibleCodexCatalog: () => Promise<void>;
 
-  // mcp-launcher-command
   readonly resolveDesktopCodexMcpLauncher: () => CodexMcpLauncherCommandContract;
 
-  // reconstruction-seed-store
   readonly publishCodexReconstructionSeed: (
     seedItems: readonly CodexJsonValue[],
   ) => Promise<string | undefined>;
@@ -191,12 +170,10 @@ export interface CodexProviderRuntimePort {
     seedId: string,
   ) => Promise<CodexJsonValue[]>;
 
-  // resolve-codex-home
   readonly resolveCodexHomeWithoutSpawn: (
     env?: Readonly<Record<string, string | undefined>>,
   ) => Promise<string>;
 
-  // speed-policy
   readonly classifyCodexSpeedRouteProfile: (
     evidence: CodexSpeedRouteEvidenceContract,
   ) => CodexSpeedRouteProfileContract;
@@ -214,18 +191,6 @@ export interface CodexProviderRuntimePort {
     config: Pick<AgentModelConfig, 'speed' | 'fastMode'> | null | undefined,
     ultrafastAdmitted: boolean,
   ) => void;
-  readonly resolveAutoRoutingCodexSpeed: (input: {
-    requestModelConfig?: AgentModelConfig | null;
-    requestCodexFastModeEnabled?: boolean | null;
-    tab?: {
-      providerType?: AgentProviderType | null;
-      modelConfig?: AgentModelConfig | null;
-      codexFastModeEnabled?: boolean | null;
-      retainedCodexSpeed?: CodexSpeed | null;
-    } | null;
-    defaults?: Partial<Record<AgentProviderType, AgentModelConfig>> | null;
-  }) => CodexSpeed;
-  readonly assertAutoRoutingCodexSpeed: (speed: CodexSpeed) => void;
   readonly codexSpeedGatewayForOrigin: (
     origin: string | null | undefined,
   ) => 'ai-credits' | 'org-gateway';
@@ -235,7 +200,6 @@ export interface CodexProviderRuntimePort {
     failure: CodexSpeedTurnFailureContract,
   ) => boolean;
 
-  // speed-route-context
   readonly predictCodexSpeedRouteFacts: (
     inputs: CodexSpeedRouteInputsContract,
   ) => Promise<CodexSpeedRouteFactsContract>;
@@ -246,7 +210,6 @@ export interface CodexProviderRuntimePort {
     ) => Promise<CodexSpeedRouteDecision>,
   ) => Promise<CodexSpeedRouteFactsContract>;
 
-  // transcript-seed
   readonly persistedMessagesToCodexSeedItems: (
     messages: readonly PersistedChatMessage[],
   ) => CodexJsonValue[];
@@ -388,10 +351,6 @@ export function resetCodexProviderRuntimeForTests(): void {
   testRuntimeResolverDisabled = true;
 }
 
-// ---------------------------------------------------------------------------
-// Proxy functions forwarding through the configured CodexProviderRuntimePort.
-// ---------------------------------------------------------------------------
-
 export const onCodexWorkerRuntimeReplaced: CodexProviderRuntimePort['onCodexWorkerRuntimeReplaced'] =
   (listener) =>
     deferRuntimeSubscription((runtime) =>
@@ -487,8 +446,8 @@ export const clampCodexCommandOutput: CodexProviderRuntimePort['clampCodexComman
 export const readCodexDeliveryHistory: CodexProviderRuntimePort['readCodexDeliveryHistory'] =
   (query) => codexProviderRuntime().readCodexDeliveryHistory(query);
 
-export const forkCodexThreadByIdViaOneShot: CodexProviderRuntimePort['forkCodexThreadByIdViaOneShot'] =
-  (opts) => codexProviderRuntime().forkCodexThreadByIdViaOneShot(opts);
+export const trackPendingCodexFork: CodexProviderRuntimePort['trackPendingCodexFork'] =
+  (target, fork) => codexProviderRuntime().trackPendingCodexFork(target, fork);
 export const waitForPendingCodexFork: CodexProviderRuntimePort['waitForPendingCodexFork'] =
   (target, signal) =>
     codexProviderRuntime().waitForPendingCodexFork(target, signal);
@@ -530,10 +489,6 @@ export const codexLifecycleServiceTier: CodexProviderRuntimePort['codexLifecycle
 export const assertCodexTurnSpeedAdmitted: CodexProviderRuntimePort['assertCodexTurnSpeedAdmitted'] =
   (speed, admission) =>
     codexProviderRuntime().assertCodexTurnSpeedAdmitted(speed, admission);
-export const resolveAutoRoutingCodexSpeed: CodexProviderRuntimePort['resolveAutoRoutingCodexSpeed'] =
-  (input) => codexProviderRuntime().resolveAutoRoutingCodexSpeed(input);
-export const assertAutoRoutingCodexSpeed: CodexProviderRuntimePort['assertAutoRoutingCodexSpeed'] =
-  (speed) => codexProviderRuntime().assertAutoRoutingCodexSpeed(speed);
 export const codexSpeedGatewayForOrigin: CodexProviderRuntimePort['codexSpeedGatewayForOrigin'] =
   (origin) => codexProviderRuntime().codexSpeedGatewayForOrigin(origin);
 export const reportCodexSpeedTurnFailure: CodexProviderRuntimePort['reportCodexSpeedTurnFailure'] =

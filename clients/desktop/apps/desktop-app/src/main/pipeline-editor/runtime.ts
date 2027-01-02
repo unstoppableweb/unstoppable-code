@@ -17,7 +17,6 @@ import {
   getRendererToolRequestScopeKey,
   isWorkflowAssistantScopeId,
   PIPELINE_EDITOR_PROJECT_ID,
-  isPipelineEditorTurnTarget,
 } from '@canopy/desktop-shared/types';
 import { ASK_USER_TIMEOUT_MS } from '@canopy/execution-engine/lib/canopy-injected-tool-surfaces';
 import { type CanopyInjectedToolRuntime } from '../canopy-tools/core';
@@ -34,7 +33,7 @@ import {
   type PipelineEditorSaveOutcome,
 } from './editor-save';
 import { isPersonWorkflowAssistantTurn } from './turn-initiator';
-import { getChatTurnOwnership } from '../services/chat-turn-ownership';
+import { getChatTurnOwnership } from '@canopy/core-runtime/node/chat/queue/chat-turn-ownership';
 import { logMainProcessWarn } from '../lib/main-process-logging';
 import type {
   PipelineEditorAction,
@@ -44,7 +43,7 @@ import { getPipelineEditorHomeDir } from '../lib/paths';
 import {
   getBuiltinActionDefinition,
   type BuiltinActionDefinitionResult,
-} from './builtin-actions';
+} from '@canopy/execution-engine/node/workflow-assistant/builtin-actions';
 import { getWorkflowAttachmentStore } from './workflow-attachments';
 import {
   createWorkflowTurnAttachments,
@@ -67,39 +66,21 @@ export interface PipelineEditorToolRuntime extends CanopyInjectedToolRuntime {
     requestId?: string,
   ): Promise<PipelineEditorRendererToolResponse>;
   listPipelines(requestId?: string): Promise<PipelineEditorRow[]>;
-  /**
-   * Resolve the raw `action.yml` for a bundled builtin action. Reads the
-   * brand-prepared bundled resources in the main process — no renderer
-   * round-trip — so it is synchronous.
-   */
-  getBuiltinActionDefinition(name: string): BuiltinActionDefinitionResult;
-  /**
-   * List, read, create or change an automation through the same resource
-   * action path, owner checks and agent policy as every other agent surface.
-   * The editor has no project, so it acts in the selected owner, as
-   * Orchestrator does.
-   */
+  getBuiltinActionDefinition(
+    name: string,
+  ): BuiltinActionDefinitionResult | Promise<BuiltinActionDefinitionResult>;
   dispatchAutomationAction(
     action: PipelineEditorAutomationAction,
     options?: { requestId?: string; signal?: AbortSignal },
   ): Promise<AppAdvisorActionResponse>;
-  /**
-   * A workflow assistant scope's turn-bound attachments (phase 01e4); absent
-   * for the shared editor chat.
-   */
   workflowAttachments?: WorkflowTurnAttachments;
 }
 
 export interface PipelineEditorToolRuntimeSurfaces {
   getMainWindow: () => BrowserWindow | null;
-  /**
-   * The root message id of the turn running in assistant chat `chatId`, if
-   * known. Defaults to the chat's canonical turn state.
-   */
   readTurnUserMessageId?: (chatId: string) => string | undefined;
 }
 
-/** The root message id of the turn the chat's canonical state has running. */
 function canonicalTurnUserMessageId(
   target: Pick<
     PipelineEditorToolRuntimeIdentity,
@@ -121,22 +102,20 @@ export interface PipelineEditorToolRuntimeIdentity {
   model?: ChatModel;
   pluginSelections?: ChatTabPluginSelections;
   deferredToolsAllowed?: boolean;
-  /**
-   * The workflow and owner of the chat's running turn (phase 01f3), read on
-   * every call: a reused provider session keeps this runtime across turns.
-   * Its editor tools and attachment reads act only while that owner is
-   * selected.
-   */
   getTurn?: () => WorkflowTurnIdentity | undefined;
+  interfaceTools?: () => readonly InterfaceToolName[];
 }
+
+const interfaceToolsOf = (
+  identity: PipelineEditorToolRuntimeIdentity,
+): Promise<readonly InterfaceToolName[]> =>
+  identity.interfaceTools
+    ? Promise.resolve(identity.interfaceTools())
+    : boundPipelineEditorInterfaceTools(identity.chatId, identity.worktreeId);
 
 const OTHER_WORKFLOW_MESSAGE =
   "This chat belongs to one workflow, so it can't open or create another. Open that workflow and use its own chat.";
 
-/**
- * Runs a turn's editor tool for the turn's owner only. A refusal is the
- * tool's failed result, so the agent says why instead of the turn failing.
- */
 async function forTurnOwner(
   identity: PipelineEditorToolRuntimeIdentity,
   requestId: string,
@@ -156,11 +135,6 @@ async function forTurnOwner(
   }
 }
 
-/**
- * The runtime identity for one tool call, its turn read once when the call
- * starts: every check and write of the call uses that turn, even when the
- * chat's next turn is bound while the call waits.
- */
 function forThisCall(
   identity: PipelineEditorToolRuntimeIdentity,
 ): PipelineEditorToolRuntimeIdentity {
@@ -168,7 +142,6 @@ function forThisCall(
   return { ...identity, getTurn: () => turn };
 }
 
-/** A workflow scope's turn stays on its own workflow. */
 function opensOtherWorkflow(
   action: PipelineEditorAction,
   identity: PipelineEditorToolRuntimeIdentity,
@@ -181,7 +154,6 @@ function opensOtherWorkflow(
   );
 }
 
-/** The editor tool call of one turn, in its own scope. */
 function editorToolCall(
   identity: PipelineEditorToolRuntimeIdentity,
   requestId: string,
@@ -193,9 +165,6 @@ function editorToolCall(
   const turn = identity.getTurn?.();
   const originScopeId =
     turn && isWorkflowBoundTurn(turn) ? turn.originScopeId : undefined;
-  // The window checks the owner it shows as it acts, so a snapshot or list
-  // is never another owner's. Without background execution contexts every
-  // turn is Personal and the owner never changes.
   const originOwner =
     turn && backgroundExecutionContextEnabled()
       ? serializeWorkspaceContext(turn.originOwner)
@@ -224,10 +193,6 @@ function unavailableScriptOutput(message: string): ScriptOutputSnapshot {
 const INVALID_RESULT = 'The window returned an invalid result.';
 const COMPLETED_RESPONSE_CACHE_LIMIT = 100;
 
-// A provider can retry a tool call under the same tool use id. Keyed by chat
-// plus request id, a retry joins the call in flight or gets its result, and
-// never runs the editor action, its save, or an automation write a second
-// time.
 function createOnce<T>(): (
   chatId: string,
   requestId: string,
@@ -259,11 +224,6 @@ function createOnce<T>(): (
 const once = createOnce<PipelineEditorRendererToolResponse>();
 const onceAutomation = createOnce<AppAdvisorActionResponse>();
 
-/**
- * A schedule an unattended turn wrote would name the assistant chat as its
- * agent author, which fire time reads as the person's; so only a turn the
- * person started creates or changes one (as only one saves a workflow).
- */
 function unattendedScheduleWriteResponse(): AppAdvisorActionResponse {
   return {
     requestId: '',
@@ -287,7 +247,6 @@ function stoppedTurnResponse(): AppAdvisorActionResponse {
   };
 }
 
-/** Today's field order for a result built in main. */
 function normalized(
   response: PipelineEditorRendererToolResponse,
 ): PipelineEditorRendererToolResponse {
@@ -298,12 +257,6 @@ function normalized(
   return parsed;
 }
 
-/**
- * CAN-5822: the window hands over its draft (`prepare_save`, or the YAML it
- * just applied for `set_yaml`); main saves it through core with the revision
- * the editor loaded, then the window adopts what core saved. A failed or
- * refused save leaves the editor's draft unsaved, never lost.
- */
 async function saveFromWindow(
   prepared: PipelineEditorRendererToolResponse,
   call: (
@@ -323,7 +276,6 @@ async function saveFromWindow(
     });
   let outcome: PipelineEditorSaveOutcome;
   try {
-    // A new draft is saved for the owner of the initiating turn.
     const turn = identity.getTurn?.();
     outcome = await savePipelineEditorSnapshot(
       snapshot,
@@ -337,9 +289,6 @@ async function saveFromWindow(
       error: error instanceof Error ? error.message : 'Failed to save workflow',
     };
   }
-  // Reported whatever happened, so the editor frees its save guard. An
-  // editor that cannot adopt keeps showing unsaved edits; its next save
-  // is refused as stale rather than overwriting this one.
   const adopted = await call('ui.pipeline_editor.adopt_saved', {
     snapshotId: snapshot.id,
     ...(outcome.ok && outcome.saved ? { saved: outcome.saved } : {}),
@@ -410,10 +359,6 @@ export function createPipelineEditorToolRuntime(
   const readTurn =
     surfaces.readTurnUserMessageId ??
     ((): string | undefined => canonicalTurnUserMessageId(identity));
-  // Whether the person started the turn running now: its root is a message
-  // they sent. Read once per call, before the call awaits anything, since the
-  // session and this runtime outlive a turn and a later turn, or a turn the
-  // provider started on its own, must never lend a call its authority.
   const personTurnNow = (): boolean =>
     isPersonWorkflowAssistantTurn(identity.chatId, readTurn(identity.chatId));
   return {
@@ -455,8 +400,6 @@ export function createPipelineEditorToolRuntime(
         ),
       ),
 
-    // The owner check wraps the retry cache too, so a retried call whose
-    // owner was switched gets nothing, not the first call's result.
     dispatchEditorAction: (action, requestId = randomUUID()) => {
       const call = forThisCall(identity);
       const personTurn = personTurnNow();
@@ -464,10 +407,7 @@ export function createPipelineEditorToolRuntime(
         once(identity.chatId, requestId, async () => {
           if (opensOtherWorkflow(action, call))
             return { requestId, ok: false, error: OTHER_WORKFLOW_MESSAGE };
-          const boundTools = await boundPipelineEditorInterfaceTools(
-            identity.chatId,
-            identity.worktreeId,
-          );
+          const boundTools = await interfaceToolsOf(identity);
           return runEditorAction(
             action,
             call,
@@ -485,10 +425,7 @@ export function createPipelineEditorToolRuntime(
           editorToolCall(
             call,
             requestId,
-            await boundPipelineEditorInterfaceTools(
-              identity.chatId,
-              identity.worktreeId,
-            ),
+            await interfaceToolsOf(identity),
           )('ui.pipeline_editor.get_current'),
         ),
       );
@@ -503,10 +440,7 @@ export function createPipelineEditorToolRuntime(
           editorToolCall(
             call,
             requestId,
-            await boundPipelineEditorInterfaceTools(
-              identity.chatId,
-              identity.worktreeId,
-            ),
+            await interfaceToolsOf(identity),
           )('ui.pipeline_editor.list'),
         ),
       );
@@ -519,7 +453,6 @@ export function createPipelineEditorToolRuntime(
     getBuiltinActionDefinition: (name) => getBuiltinActionDefinition(name),
 
     dispatchAutomationAction: (action, options) => {
-      // Phase 01f3b: the change acts for the owner of the turn making it.
       const turn = identity.getTurn?.();
       return onceAutomation(
         identity.chatId,
@@ -527,10 +460,8 @@ export function createPipelineEditorToolRuntime(
         async () => {
           const personTurn = personTurnNow();
           if (options?.signal?.aborted) return stoppedTurnResponse();
-          // Deferred: the resource actions pull in the automation service graph.
           const { dispatchAgentResourceAction } =
             await import('../canopy-tools/resource-actions');
-          // The turn may have stopped while the module loaded.
           if (options?.signal?.aborted) return stoppedTurnResponse();
           if (
             !personTurn &&
@@ -547,7 +478,6 @@ export function createPipelineEditorToolRuntime(
             getWindow: surfaces.getMainWindow,
             ...(options?.signal ? { signal: options.signal } : {}),
             ...(turn ? { pinnedCallerOwner: turn.originOwner } : {}),
-            // The person's turn: a schedule it writes is theirs.
             ...(personTurn ? { personTurn: true as const } : {}),
           });
         },
@@ -571,21 +501,6 @@ export function createPipelineEditorToolRuntime(
   };
 }
 
-export function assertPipelineEditorIdentity(
-  projectId: string,
-  worktreeId: string,
-): void {
-  if (!isPipelineEditorTurnTarget(projectId, worktreeId)) {
-    throw new Error(
-      'Pipeline Editor chat must use the pipeline-editor project with its legacy scope or a workflow assistant scope.',
-    );
-  }
-}
-
-/**
- * A workflow scope's turn attachments, read only for the turn's owner: a read
- * after another owner was selected is unavailable, as a missing blob is.
- */
 function forTurnOwnerAttachments(
   attachments: WorkflowTurnAttachments,
   getTurn: (() => WorkflowTurnIdentity | undefined) | undefined,

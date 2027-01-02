@@ -34,7 +34,6 @@ export async function losslessRealpath(path: string): Promise<string> {
   return canonical;
 }
 
-/** Naming only. Store effects require the separate checked folder proof. */
 export async function exactPathIdentity(path: string): Promise<string> {
   if (!isLosslessAbsolutePath(path)) {
     throw new SqliteStoreError('INVALID_REQUEST', undefined, { step: 'path' });
@@ -77,7 +76,6 @@ function sameDirectory(existing: BigIntStats, canonical: BigIntStats): boolean {
   );
 }
 
-/** Collision policy only; never use this spelling for filesystem operations. */
 export function foldedPathIdentity(exactIdentity: string): string {
   return exactIdentity.normalize('NFC').toLowerCase();
 }

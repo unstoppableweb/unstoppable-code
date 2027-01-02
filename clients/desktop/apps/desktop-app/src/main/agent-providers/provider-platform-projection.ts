@@ -8,7 +8,6 @@ import {
 } from '@canopy/protocol/canopy-core';
 import { getProviderPlatformInDaemon } from './daemon-agent-providers-route';
 
-/** The dispatcher surface the provider platform projection uses. */
 export interface WorkerAgentProviderPlatformDispatcher {
   query(
     name: 'worker.agent.provider.platform.get',
@@ -17,12 +16,6 @@ export interface WorkerAgentProviderPlatformDispatcher {
   ): Promise<WorkerAgentProviderPlatformGetResult>;
 }
 
-/**
- * Whether this worker's platform can run `providerId`, as a projection of
- * `worker.agent.provider.platform.get` (CAN-6718): the local scope with a
- * per-call `worker.agent.read` grant. The worker answers from pinned runtime
- * artifacts and platform checks alone.
- */
 export async function isProviderPlatformSupportedThroughWorker(
   dispatcher: WorkerAgentProviderPlatformDispatcher,
   caller: CanopyCallerDescriptor,

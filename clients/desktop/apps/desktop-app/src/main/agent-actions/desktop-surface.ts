@@ -2,7 +2,6 @@ import { reportMainAppError } from '@canopy/desktop-instrumentation/node';
 import {
   agentActionToolResult,
   createAgentActionSurface,
-  type AgentActionBrand,
   type AgentActionCall,
   type AgentActionHostCapabilities,
   type AgentActionSurface,
@@ -19,7 +18,6 @@ import { resolveDesktopTurnKey } from './desktop-environment-port';
 import {
   desktopAgentActionFamilies,
   desktopAgentActionPorts,
-  type DesktopAgentActionPorts,
 } from './desktop-host';
 import { DESKTOP_AGENT_ACTOR_KEY } from './desktop-limits-port';
 import {
@@ -28,7 +26,6 @@ import {
 } from './desktop-project-bot-port';
 import { desktopWatcherPort } from './desktop-watcher-port';
 
-/** Capabilities of the chat a runtime belongs to. */
 export function desktopAgentActionCapabilities(
   runtime: CanopyInjectedToolRuntime,
 ): AgentActionHostCapabilities {
@@ -39,11 +36,6 @@ export function desktopAgentActionCapabilities(
   });
 }
 
-/**
- * The capabilities SearchActions searches for one call: bot actions only
- * while the calling chat's bot access is on. Dispatch keeps them, and the bot
- * service rechecks access and refuses with its own error.
- */
 export async function desktopSearchCapabilities(
   runtime: CanopyInjectedToolRuntime,
   call: AgentActionCall<CanopyInjectedToolRuntime>,
@@ -64,17 +56,13 @@ export async function desktopSearchCapabilities(
 
 export function createDesktopAgentActionSurface(
   runtime: CanopyInjectedToolRuntime,
-  options: {
-    brand?: AgentActionBrand;
-    ports?: DesktopAgentActionPorts;
-    capabilities?: AgentActionHostCapabilities;
-  } = {},
+  options: { capabilities?: AgentActionHostCapabilities } = {},
 ): AgentActionSurface<CanopyInjectedToolRuntime> {
   const capabilities =
     options.capabilities ?? desktopAgentActionCapabilities(runtime);
-  const ports = options.ports ?? desktopAgentActionPorts();
+  const ports = desktopAgentActionPorts();
   return createAgentActionSurface({
-    brand: options.brand ?? AGENT_ACTION_BRAND,
+    brand: AGENT_ACTION_BRAND,
     capabilities,
     families: desktopAgentActionFamilies(capabilities, ports),
     watchers: desktopWatcherPort,
@@ -108,7 +96,6 @@ function isLimitedAction(key: AgentActionToolKey, rawArgs: unknown): boolean {
   );
 }
 
-/** The trusted identity of one desktop tool call. */
 export async function desktopAgentActionCall(
   key: AgentActionToolKey,
   rawArgs: unknown,
@@ -122,7 +109,6 @@ export async function desktopAgentActionCall(
     'action' in rawArgs
       ? rawArgs.action
       : null;
-  // App Advisor has no action runtime; its chat keys these writes' replays.
   const advisorScopedWrite =
     typeof action === 'object' &&
     action !== null &&
@@ -133,6 +119,7 @@ export async function desktopAgentActionCall(
       action.type === 'inventory_sync.set_enabled' ||
       action.type === 'pipeline.run' ||
       action.type === 'shared_artifact.publish' ||
+      action.type === 'slack.send_message' ||
       (typeof action.type === 'string' &&
         action.type.startsWith('installed_items.')));
   const scoped =
@@ -157,12 +144,6 @@ export async function desktopAgentActionCall(
         }
       : {}),
   };
-  // A run, a cloud run's cancel or resume (CAN-6354), a worktree chat's hook
-  // pause or script run (CAN-5830), a review posted as the GitHub App
-  // (CAN-6989), and a shared run comment write (CAN-4169) replay by tool
-  // call. For a worktree chat, the router passes each of them the provider's tool_use id rather
-  // than the per-connection request id; the turn, when known, also keeps a
-  // later turn's call apart. Neither is ever required.
   const keyedByCall =
     typeof action === 'object' &&
     action !== null &&
@@ -178,30 +159,27 @@ export async function desktopAgentActionCall(
       action.type === 'shared_artifact.publish' ||
       action.type === 'shared_run.comment.create' ||
       action.type === 'shared_run.comment.reply' ||
-      action.type === 'shared_run.comment.update');
-  // A worktree chat asks for it in its own session, whose Deny and stop
-  // ends the calling turn: the call names that turn.
+      action.type === 'shared_run.comment.update' ||
+      action.type === 'slack.send_message');
   const stopsCallingTurn =
-    runtime.worktreeActionRuntime !== undefined &&
+    (runtime.worktreeActionRuntime !== undefined ||
+      runtime.authorizeForcedMcpRemoval !== undefined) &&
     typeof action === 'object' &&
     action !== null &&
     'type' in action &&
     action.type === 'installed_items.force_mcp_removal';
   const keyed = keyedByTurn(key, rawArgs) || keyedByCall;
   if (!keyed && !stopsCallingTurn) return call;
-  // Only Deny and stop needs this turn: a failed lookup never refuses it.
   const turnKey = await (keyed
     ? resolveDesktopTurnKey(call)
     : resolveDesktopTurnKey(call).catch(() => undefined));
   return turnKey ? { ...call, turnKey } : call;
 }
 
-/** Writes key their replays and limits by the turn; reads need no turn. */
 function keyedByTurn(key: AgentActionToolKey, rawArgs: unknown): boolean {
   return isLimitedAction(key, rawArgs) || SPLIT_TOOL_KEYS.has(key);
 }
 
-/** Runs one agent action tool for a desktop chat runtime. */
 export async function executeDesktopAgentActionTool(
   key: AgentActionToolKey,
   rawArgs: unknown,

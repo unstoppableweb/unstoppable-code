@@ -12,42 +12,15 @@ import { Button } from '../primitives/Button';
 import { CLEAN_ICON_BUTTON_VARIANT } from './chat-look';
 import { MenuItem, MenuItemIcon } from '../primitives/MenuItem';
 
-/**
- * Set by a menu that hosts the thumbs (the clean chat look's "•••" menu):
- * the control then renders "Good response" and "Bad response" menu rows.
- */
 export const TurnFeedbackAsMenuItemsContext = createContext(false);
 
 export interface TurnFeedbackControlProps {
-  /** The rating already recorded on this turn, if any. */
   rating?: TurnFeedbackRating;
-  /**
-   * Sync state of the recorded rating. A `failed` rating still renders as
-   * selected — a rejected upload must never silently revert the user's click.
-   */
   syncState?: 'pending' | 'synced' | 'failed';
-  /**
-   * Called when the user picks a rating. Clicking the already-selected rating
-   * passes `null` so the host can clear it.
-   */
   onRate: (rating: TurnFeedbackRating | null) => void;
-  /**
-   * Optional tooltip wrapper, so each host supplies its own tooltip (the
-   * desktop's `Tooltip` with a description). The default renders the child
-   * unchanged.
-   */
   renderTooltip?: (node: ReactElement, label: string) => ReactNode;
 }
 
-/**
- * Turn-level thumbs up/down control (CAN-1521).
- *
- * Both buttons are **always mounted** — never conditionally rendered, never
- * `hidden`/`display:none`, so the control stays in the accessibility tree and
- * the tab order at all times and adds no layout shift. The turn footer shows
- * it right after the completion stamp and, like the stamp, always visible
- * (CAN-4278).
- */
 export function TurnFeedbackControl({
   rating,
   syncState,
@@ -58,14 +31,10 @@ export function TurnFeedbackControl({
   const wrap = (node: ReactElement, label: string): ReactNode =>
     renderTooltip ? renderTooltip(node, label) : node;
 
-  // The turn's 28px quiet icon button uses the step icons' 14px glyph:
-  // tertiary ink at rest, full ink while pressed, with a filled rating icon.
-
   const upSelected = rating === 'up';
   const downSelected = rating === 'down';
 
   if (asMenuItems) {
-    // A rating reads through the filled icon and `aria-checked`.
     return (
       <>
         <MenuItem

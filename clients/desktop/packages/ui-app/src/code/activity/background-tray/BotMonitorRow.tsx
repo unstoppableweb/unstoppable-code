@@ -25,26 +25,17 @@ import { useBotHeldTask } from '../../../bots/bot-held-tasks-context';
 import { DrawerRow } from './DrawerRow';
 import { DrawerRowPresentationContext } from './drawer-presentation';
 
-/**
- * A Bot's active monitors for the tray (BOTS-21, CAN-8332), from
- * `useBackgroundTrayBotMonitors`. Monitors are not watchers: they list in
- * the Watching group as their own row kind. `failed`: the monitors could not
- * be read, shown as one row with no Stop.
- */
 export type BackgroundTrayBotMonitors =
   | {
       readonly status: 'ready';
       readonly monitors: readonly BotMonitor[];
-      /** The person's Stop monitoring, through the Bot monitor service. */
       readonly onStop: (
         target: BotMonitorTarget,
       ) => Promise<BotMonitorStopOutcome>;
-      /** Absent where this window cannot show the task: no Open. */
       readonly onOpenTask?: (task: BotMonitoredTask) => void;
     }
   | { readonly status: 'failed' };
 
-/** The rows the tray lists for `monitors`. */
 export function botMonitorTrayRowCount(
   monitors: BackgroundTrayBotMonitors | undefined,
 ): number {
@@ -52,7 +43,6 @@ export function botMonitorTrayRowCount(
   return monitors.status === 'failed' ? 1 : monitors.monitors.length;
 }
 
-/** The row's key, unique within a window's monitors. */
 export function botMonitorRowKey(monitor: BotMonitorTarget): string {
   return `bot-monitor:${monitor.botId}:${monitor.projectId}:${monitor.taskId}`;
 }
@@ -76,7 +66,6 @@ export function BotMonitorRow({
   };
   const stop = useStopBotMonitor(onStop, target);
   const held = useBotHeldTask(target, monitor.botId);
-  // The legacy layout shows no status: the failure trails the row there.
   const legacy = useContext(DrawerRowPresentationContext) === 'legacy';
   const failure = stop.failed ? BOT_MONITOR_LIST_COPY.stopFailed : undefined;
   const testId = `background-tray-bot-monitor-${monitor.taskId}`;
@@ -85,9 +74,12 @@ export function BotMonitorRow({
       rowKey={botMonitorRowKey(target)}
       testId={testId}
       glyph={
-        <BotGlyph value={identity?.glyph ?? { kind: 'default' }} size="xs" />
+        <BotGlyph
+          value={identity?.glyph ?? { kind: 'default' }}
+          {...(identity === null ? {} : { botId: identity.botId })}
+          size="xs"
+        />
       }
-      // Task titles and Bot names are user-authored: masked for replay.
       name={
         <span className={REPLAY_MASK_CLASS}>
           {monitor.title ?? BOT_MONITOR_LIST_COPY.untitledTask}
@@ -149,7 +141,6 @@ export function BotMonitorRow({
   );
 }
 
-/** The one row for monitors that could not be read: no Stop, no list. */
 export function BotMonitorsUncheckedRow({
   listRef,
 }: {

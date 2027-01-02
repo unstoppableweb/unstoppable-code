@@ -51,9 +51,6 @@ export function useActivityEventSubscriptions(): void {
     const unsubscribeTrackedPlansUpdated =
       window.api.activity.onTrackedPlansUpdated(
         (event: TrackedPlansUpdatedEvent) => {
-          // CAN-1305: deletions (including portal-initiated ones) arrive on
-          // this same channel with `change: 'remove'`. Legacy senders omit
-          // `change` entirely and always mean an upsert.
           if (event.change === 'remove') {
             removeTrackedPlan(event.projectId, event.worktreeId, event.planId);
             return;

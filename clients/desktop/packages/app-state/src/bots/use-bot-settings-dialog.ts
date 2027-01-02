@@ -25,11 +25,9 @@ export type BotDeletePhase = 'idle' | 'confirming' | 'deleting';
 
 export interface BotDeleteFailure {
   readonly reason: BotsDeleteFailureReason;
-  /** The host's own sentence for a refused delete, when it sent one. */
   readonly message: string | null;
 }
 
-/** The person's edits: field values, and pin changes over the Bot's pins. */
 interface EditedBotIdentity {
   readonly fields: BotIdentityDraft;
   readonly pins: BotPinEdit;
@@ -37,44 +35,23 @@ interface EditedBotIdentity {
 
 const NO_PIN_EDIT: BotPinEdit = new Map();
 
-/**
- * Bot settings for one custom Bot (BOTS-26): its identity draft, Save and
- * Delete. The draft starts from the Bot as it is now. Save sends only what
- * differs from the Bot's current record at its current revision, so an edit
- * made elsewhere meanwhile is refused rather than overwritten, and a retry
- * after a partial save sends only what is left. Delete stops everything the
- * Bot is doing first and never applies to the default Bot.
- */
 export interface BotSettingsDialogControls {
-  /**
-   * The custom Bot, or null once it is gone, archived or Bots are off. While
-   * this dialog's Delete runs, and after it failed until Cancel, it is the
-   * Bot the Delete started from, even when the Bot left the active list.
-   */
   readonly bot: BotRecord | null;
-  /** The host has the person's edit route and the registry is writable. */
   readonly editable: boolean;
-  /** The host has the person's delete route and the registry is writable. */
   readonly deletable: boolean;
   readonly draft: BotIdentityDraft | null;
   readonly validation: BotIdentityValidation;
   readonly showValidation: boolean;
-  /** The identity draft differs from the Bot. */
   readonly dirty: boolean;
   readonly saving: boolean;
   readonly failure: BotsWriteFailureReason | null;
   readonly setName: (name: string) => void;
   readonly setDescription: (description: string) => void;
   readonly setGlyph: (glyph: BotIdentityDraft['glyph']) => void;
-  /** `picked` of the project ids the picker `offered`. Other pins stay. */
   readonly setPins: (
     picked: readonly string[],
     offered: readonly string[],
   ) => void;
-  /**
-   * Saves the identity changes. Resolves true when nothing was left to save
-   * or the save landed, false when it was invalid or refused.
-   */
   readonly save: () => Promise<boolean>;
   readonly deletePhase: BotDeletePhase;
   readonly deleteFailure: BotDeleteFailure | null;
@@ -84,9 +61,7 @@ export interface BotSettingsDialogControls {
 }
 
 export interface BotSettingsDialogOptions {
-  /** After the Bot was deleted. */
   readonly onDeleted?: (bot: BotRecord) => void;
-  /** Tests pin the edit keys. */
   readonly newKey?: () => string;
 }
 
@@ -112,12 +87,6 @@ export function useBotSettingsDialog(
   const [saving, setSaving] = useState(false);
   const [failure, setFailure] = useState<BotsWriteFailureReason | null>(null);
   const [deletePhase, setDeletePhase] = useState<BotDeletePhase>('idle');
-  // The Bot this dialog's Delete started from. The archive marks the Bot
-  // archiving before it stops anything, so the Bot leaves the active list
-  // while the delete runs, and stays out of it when a failed delete could
-  // not restore it. The dialog keeps showing this record until the delete
-  // answers and, after a failure, until Cancel, so the failure is shown and
-  // can be retried. Cancel and success let it go.
   const [deleteTarget, setDeleteTarget] = useState<BotRecord | null>(null);
   const bot =
     activeBot ??
@@ -142,8 +111,6 @@ export function useBotSettingsDialog(
     };
   }, []);
 
-  // Until the person edits, the draft follows the Bot as it is now. Its pins
-  // always do, with the person's own pin changes on top.
   const draft = useMemo((): BotIdentityDraft | null => {
     if (bot === null) return null;
     if (edited === null) return botIdentityDraft(bot);
@@ -159,7 +126,6 @@ export function useBotSettingsDialog(
   const dirty =
     bot !== null && draft !== null && botEditRequest(bot, draft, '-') !== null;
 
-  // Edits and saves apply only to the live Bot, never to the held one.
   const edit = useCallback(
     (change: (current: EditedBotIdentity) => EditedBotIdentity): void => {
       if (activeBot === null || !editable || busy.current || draft === null)
@@ -192,7 +158,6 @@ export function useBotSettingsDialog(
       setFailure(result.reason);
       return false;
     }
-    // The saved Bot is the new baseline; the draft follows it again.
     setEdited(null);
     setShowValidation(false);
     return true;

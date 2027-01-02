@@ -7,10 +7,6 @@ import type { PipelineRepoChoice } from './PipelineTriggerModal';
 
 interface PipelineWorktreeContext {
   cwd?: string;
-  /**
-   * The task's folder lookup has settled (or there is no task), so the
-   * dialog can list pipelines once instead of again when `cwd` arrives.
-   */
   cwdResolved: boolean;
   repoChoices: PipelineRepoChoice[];
 }
@@ -18,9 +14,6 @@ interface PipelineWorktreeContext {
 export function ensureWorkspaceRootRepoChoice(
   choices: PipelineRepoChoice[],
 ): PipelineRepoChoice[] {
-  // Repo discovery intentionally omits non-Git workspace roots. Pipeline
-  // dispatch can still run from that directory, so keep it selectable for
-  // local-only multi-repo workspaces, whether temporary or persistent.
   if (choices.some((choice) => choice.repoId === WORKSPACE_ROOT_REPO_ID)) {
     return choices;
   }
@@ -38,8 +31,6 @@ export function usePipelineWorktreeContext(
   worktreeId: string | undefined,
 ): PipelineWorktreeContext {
   const [cwd, setCwd] = useState<string | undefined>(undefined);
-  // The task whose folder lookup last settled, so a switched task reads as
-  // unresolved until its own lookup settles.
   const [resolvedTask, setResolvedTask] = useState<string | null>(null);
   const taskKey =
     projectId && worktreeId ? JSON.stringify([projectId, worktreeId]) : null;

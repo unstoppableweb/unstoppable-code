@@ -1,11 +1,5 @@
 'use client';
 
-/**
- * Bot templates as a gallery (CAN-10551 gallery reference): the Templates
- * view with search and a two-column list, and the quiet "All templates"
- * link that opens it from the setup's step 2. Presentational, for desktop and the web
- * Portal alike: hosts pass the templates they offer and what a pick does.
- */
 import { useMemo, useState, type JSX } from 'react';
 import type {
   BotTemplate,
@@ -14,14 +8,13 @@ import type {
 import {
   Button,
   ControlButton,
-  Heading,
+  PageHeader,
   SearchField,
   Surface,
   useOverlayEscape,
 } from '@canopy/ui-shared/components';
 import { BOT_ICON_OPTIONS } from '@canopy/ui-shared/components/bots/bot-icons';
 import {
-  BackIcon,
   ChevronRightIcon,
   MoreHorizontalIcon,
   ScheduleIcon,
@@ -35,7 +28,6 @@ export const BOT_TEMPLATE_GALLERY_COPY = {
   search: 'Search templates',
   noMatches: 'No templates match',
   back: 'Back',
-  /** The Bots page's Templates and Archived views go back to the list. */
   backToBots: 'Bots',
   onMessage: 'When you message it',
 } as const;
@@ -45,7 +37,6 @@ type RunsWhen =
   | { readonly kind: 'schedule'; readonly text: string }
   | { readonly kind: 'message'; readonly text: string };
 
-/** When a template's Bot runs: its first suggested event, else its routine. */
 function templateRunsWhen(template: BotTemplate): RunsWhen {
   for (const [source, events] of Object.entries(template.suggestedTriggers)) {
     const first = events?.[0];
@@ -99,7 +90,6 @@ function RunsWhenLine({
   );
 }
 
-/** The template's icon in a small card-coloured box. */
 function TemplateMark({
   template,
 }: {
@@ -121,7 +111,6 @@ function TemplateMark({
   );
 }
 
-/** One template; the whole tile picks it. */
 function TemplateTile({
   template,
   onPick,
@@ -140,6 +129,7 @@ function TemplateTile({
     >
       <ControlButton
         presentation="card-open"
+        appearance={{}}
         onClick={(): void => onPick(template.id)}
         aria-label={template.name}
         data-testid={`bot-template-${template.id}-pick`}
@@ -160,7 +150,6 @@ function TemplateTile({
   );
 }
 
-/** The quiet "All templates →" link. */
 export function AllTemplatesLink({
   onClick,
 }: {
@@ -182,65 +171,45 @@ export function AllTemplatesLink({
   );
 }
 
-/**
- * A view inside the Bots page or the setup: "← <backLabel>" and its title.
- * The back link and Escape go back to where it opened from. Escape is a
- * page-layer entry on the shared overlay stack, so a dialog or menu over the
- * view closes first, and it is off while `active` is false (a page kept
- * mounted, hidden, under another one).
- */
 export function BotsSubviewHeader({
   title,
   backLabel,
   onBack,
   testId,
   active = true,
+  headingInset,
 }: {
   readonly title: string;
   readonly backLabel: string;
   readonly onBack: () => void;
   readonly testId: string;
   readonly active?: boolean;
+  readonly headingInset?: 'page' | 'none';
 }): JSX.Element {
   useOverlayEscape(active, onBack, undefined, { layer: 'page' });
   return (
-    <div className="flex flex-col items-start gap-1">
-      <Button
-        type="button"
-        variant="ghost"
-        size="compact"
-        onClick={onBack}
-        data-testid={testId}
-      >
-        <span className="inline-flex items-center gap-1 fg-secondary">
-          <BackIcon size="sm" aria-hidden />
-          {backLabel}
-        </span>
-      </Button>
-      <Heading level={1} variant="title">
-        {title}
-      </Heading>
-    </div>
+    <PageHeader
+      title={title}
+      back={{ label: backLabel, onClick: onBack, testId }}
+      inset={headingInset}
+    />
   );
 }
 
-/**
- * Every template, searchable, in two columns. "← <backLabel>" and Escape go
- * back to where it opened from.
- */
 export function BotTemplatesView({
   templates,
   onPick,
   onBack,
   backLabel,
   active = true,
+  headingInset,
 }: {
   readonly templates: readonly BotTemplate[];
   readonly onPick: (templateId: BotTemplateId) => void;
   readonly onBack: () => void;
   readonly backLabel: string;
-  /** False while the view's page is kept mounted but hidden: no Escape. */
   readonly active?: boolean;
+  readonly headingInset?: 'page' | 'none';
 }): JSX.Element {
   const [query, setQuery] = useState('');
   const shown = useMemo(() => {
@@ -263,6 +232,7 @@ export function BotTemplatesView({
         onBack={onBack}
         testId="bot-templates-back"
         active={active}
+        headingInset={headingInset}
       />
       <SearchField
         value={query}

@@ -26,15 +26,6 @@ import type {
   CanopyHandlerContext,
 } from '../../../runtime/types';
 
-/*
- * Host steps as worker-to-core requests (CAN-4140). The worker raises each
- * host step on `worker.pipeline.hostRequests`; the owning core applies its
- * policy and settles it with `worker.pipeline.hostRequest.respond`. A request
- * nobody settles by its deadline is withdrawn by the executor, and a late
- * response reports `already_settled`.
- */
-
-/** How many settled requests a late response can still be told about. */
 const SETTLED_MEMORY = 1024;
 
 export function hostRequestNotFoundError(): CanopyOperationError {
@@ -46,7 +37,8 @@ export function hostRequestNotFoundError(): CanopyOperationError {
   });
 }
 
-/** No core settles host requests here; the step fails as it does without a desktop. */
+export const CHAT_TEARDOWN_SHUTDOWN = Symbol('chat teardown shutdown');
+
 export class PipelineHostUnavailableError extends Error {
   constructor() {
     super('No core is settling host requests.');
@@ -54,10 +46,6 @@ export class PipelineHostUnavailableError extends Error {
   }
 }
 
-/**
- * A reserved scope already holds its most pending requests (CAN-7522); the
- * request was never raised.
- */
 export class PipelineOwnerScopeFullError extends PipelineHostUnavailableError {
   constructor() {
     super();
@@ -66,21 +54,17 @@ export class PipelineOwnerScopeFullError extends PipelineHostUnavailableError {
   }
 }
 
-/** An owner request kind a subscriber serves, at a revision (CAN-7522). */
 export interface PipelineOwnerServedKind {
   readonly kind: string;
   readonly revision: number;
 }
 
-/** What a subscriber declares when it subscribes. */
 export interface PipelineHostSubscription {
-  /** Absent: only the owner requests every owner answers. */
   readonly serves?: readonly PipelineOwnerServedKind[];
 }
 
 type Subscriber = (item: WorkerPipelineHostRequestsItem) => void;
 
-/** Whether a subscription serves `kind` at `revision` or later. */
 function servesKind(
   subscription: PipelineHostSubscription,
   kind: string,
@@ -91,7 +75,6 @@ function servesKind(
   );
 }
 
-/** Whether a subscriber with these declarations may receive the request. */
 function serves(
   subscription: PipelineHostSubscription,
   request: WorkerPipelineHostRequest,
@@ -101,29 +84,19 @@ function serves(
   return servesKind(subscription, request.request.action, required);
 }
 
-/** What a host step settles with: never an owner answer (CAN-5095). */
 export type PipelineHostStepResult = Exclude<
   WorkerPipelineHostResult,
   { status: 'owner' }
 >;
 
-/** An owner request's answer and its host-local values (CAN-5095). */
 export interface PipelineOwnerSettlement {
   readonly result: WorkerPipelineHostResult;
   readonly values?: WorkerPipelineOwnerValues;
-  /**
-   * A detached run pauses instead of turning a refreshed policy denial into
-   * an error. `ai-credits` marks a daemon decline for lack of AI Credits
-   * consent (CAN-7730): a connected app routes the step, otherwise the run
-   * checkpoints for AI Credits.
-   */
-  readonly checkpoint?: 'policy' | 'ai-credits';
+  readonly checkpoint?: 'policy' | 'ai-credits' | 'gateway';
 }
 
-/** A host step's answer and its host-local values (CAN-5771). */
 export interface PipelineHostStepAnswer {
   readonly result: PipelineHostStepResult;
-  /** `_execution.pipelineHostStep` from the settling respond; absent without one. */
   readonly values?: WorkerPipelineHostStepValues;
 }
 
@@ -147,17 +120,12 @@ function isOwnerRequest(request: WorkerPipelineHostRequest): boolean {
   return isWorkerPipelineOwnerAction(request.request.action);
 }
 
-/** A host step never takes an owner answer. */
 function hostStepResult(
   result: WorkerPipelineHostResult,
 ): PipelineHostStepResult {
   return result.status === 'owner' ? UNEXPECTED : result;
 }
 
-/**
- * An owner request takes only an owner answer of its own kind, or a failure;
- * also how a worker settles a request it answers itself (CAN-6161).
- */
 export function ownerSettlement(
   request: WorkerPipelineHostRequest,
   result: WorkerPipelineHostResult,
@@ -172,7 +140,6 @@ export function ownerSettlement(
   )
     return { result: UNEXPECTED };
   if (!values) return { result };
-  // An MCP header rides only the authorization that granted it (CAN-6168).
   const granted =
     result.value.kind === 'mcp.authorize' && result.value.grantId !== null;
   if (values.mcpAuthorization === undefined || granted)
@@ -182,10 +149,8 @@ export function ownerSettlement(
   return { result, values: kept };
 }
 
-/** The worker side: pending host requests and their subscribers. */
 export class PipelineHostRequestBroker {
   private readonly pending = new Map<string, Pending>();
-  /** Recently settled requests: request id to execution and settle time. */
   private readonly done = new Map<
     string,
     { executionId: string; settledAt: string }
@@ -195,28 +160,42 @@ export class PipelineHostRequestBroker {
     PipelineHostSubscription
   >();
   private readonly announceWithdrawals: boolean;
+  private readonly capacityListeners = new Set<(scope: string) => void>();
+
+  waitForOwnerCapacity(scope: string, signal: AbortSignal): Promise<void> {
+    if (
+      signal.aborted ||
+      this.pendingIn(scope) < WORKER_PIPELINE_OWNER_SCOPE_PENDING_MAX
+    )
+      return Promise.resolve();
+    return new Promise((resolve) => {
+      const finish = (): void => {
+        this.capacityListeners.delete(onSlot);
+        signal.removeEventListener('abort', finish);
+        resolve();
+      };
+      const onSlot = (released: string): void => {
+        if (scope === released) finish();
+      };
+      this.capacityListeners.add(onSlot);
+      signal.addEventListener('abort', finish, { once: true });
+    });
+  }
 
   constructor(options: { readonly announceWithdrawals?: boolean } = {}) {
     this.announceWithdrawals = options.announceWithdrawals === true;
   }
 
-  /** Whether a subscriber serves owner requests of `kind` at `revision`. */
   servesOwner(kind: string, revision: number): boolean {
     for (const subscription of this.subscribers.values())
       if (servesKind(subscription, kind, revision)) return true;
     return false;
   }
 
-  /** Whether a core is subscribed to settle requests. */
   get settled(): boolean {
     return this.subscribers.size > 0;
   }
 
-  /**
-   * Raise a request and resolve with core's result. Rejects with
-   * {@link PipelineHostUnavailableError} when no core is subscribed, and
-   * withdraws the request when `signal` aborts.
-   */
   raise(
     request: WorkerPipelineHostRequest,
     signal: AbortSignal,
@@ -228,10 +207,6 @@ export class PipelineHostRequestBroker {
     return this.enqueue(request, signal, (result) => hostStepResult(result));
   }
 
-  /**
-   * `raise`, resolving with the host-local values the settling respond
-   * carried in `_execution.pipelineHostStep` (CAN-5771).
-   */
   raiseHostStep(
     request: WorkerPipelineHostRequest,
     signal: AbortSignal,
@@ -248,11 +223,6 @@ export class PipelineHostRequestBroker {
     });
   }
 
-  /**
-   * Raise an owner request (`owner.*` action, CAN-5095) and resolve with
-   * core's settlement. Shares pending requests, withdrawal and subscribers
-   * with {@link raise}.
-   */
   raiseOwner(
     request: WorkerPipelineHostRequest,
     signal: AbortSignal,
@@ -295,6 +265,11 @@ export class PipelineHostRequestBroker {
         this.remember(request);
         reject(withdrawn());
         if (!this.announceWithdrawals) return;
+        if (
+          request.request.action === 'owner.chat.close.teardown' &&
+          signal.reason === CHAT_TEARDOWN_SHUTDOWN
+        )
+          return;
         const withdrawal = {
           withdrawn: true,
           executionId: request.executionId,
@@ -332,10 +307,6 @@ export class PipelineHostRequestBroker {
     return count;
   }
 
-  /**
-   * Settle a pending request exactly once; `values` only for an owner
-   * request, `hostStep` only for a host step (CAN-5771).
-   */
   respond(
     executionId: string,
     requestId: string,
@@ -371,6 +342,8 @@ export class PipelineHostRequestBroker {
   }
 
   private remember(request: WorkerPipelineHostRequest): string {
+    for (const listener of this.capacityListeners)
+      listener(request.executionId);
     const settledAt = new Date().toISOString();
     this.done.delete(request.requestId);
     this.done.set(request.requestId, {
@@ -384,10 +357,6 @@ export class PipelineHostRequestBroker {
     return settledAt;
   }
 
-  /**
-   * Deliver every pending request, then each new item: only the owner
-   * requests the subscription serves (CAN-7522), and every withdrawal.
-   */
   subscribe(
     subscriber: Subscriber,
     subscription: PipelineHostSubscription = {},
@@ -452,7 +421,6 @@ export function createWorkerPipelineHostRequestHandlers(
   };
 }
 
-/** The owning core's caller for settling host requests. */
 export function pipelineHostCoreCaller(
   authorityId: string,
 ): CanopyCallerDescriptor {
@@ -465,11 +433,6 @@ export function pipelineHostCoreCaller(
   };
 }
 
-/**
- * The core side: subscribe to a worker's host requests, apply core policy to
- * each and settle it. An unexpected error, or a result the boundary refuses,
- * is settled as a redacted failure; its detail stays with `onError`.
- */
 export async function settlePipelineHostRequests(options: {
   dispatcher: Pick<CanopyDispatcher, 'openStream' | 'instruction'>;
   caller: CanopyCallerDescriptor;

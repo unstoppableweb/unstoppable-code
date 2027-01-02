@@ -16,7 +16,6 @@ import { organizationProjectsAvailable } from '../local-only/hosted-features';
 
 export interface ResourceContextDecideOptions {
   recordDenial?: boolean;
-  /** Main-only scope for a read that the host has already admitted. */
   readScope?: WorkspaceContext;
 }
 
@@ -27,18 +26,10 @@ export interface ResourceContextPolicyService {
   ): Promise<ResourceContextDecision>;
 }
 
-/**
- * Main-owned context eligibility, not a substitute for family read/team grants.
- * Pipelines use this boundary behind their organization-project feature gate.
- * Background hosts supply a persisted context; foreground selection remains main-owned.
- */
 async function decide(
   input: ResourceContextInput,
   { recordDenial = true, readScope }: ResourceContextDecideOptions = {},
 ): Promise<ResourceContextDecision> {
-  // CAN-2960: without organization projects the policy plane is inert. Every
-  // landed caller is gated separately; this keeps a stray call from reading
-  // the account or recording denial diagnostics.
   if (!organizationProjectsAvailable()) return { allow: true };
   const contextService = getWorkspaceContextService();
   await contextService.initialize();
@@ -54,7 +45,6 @@ async function decide(
           ? parseWorkspaceContext(input.invocation.executionContext)
           : null
       : (readScope ?? contextService.getState().context);
-  // An unavailable capability read must not silently opt into legacy mode.
   const strict =
     account.status !== 'ok' ||
     account.entry === null ||

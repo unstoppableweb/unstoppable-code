@@ -1,10 +1,6 @@
 import { createHash } from 'node:crypto';
 import { warn } from '../../host/diagnostics/port';
 
-/**
- * Why the transcript planner rewrote an existing chat's committed history.
- * Intentional replacements (import, reset, migration, fork) never report.
- */
 export type ChatTranscriptRewriteReason =
   | 'patch'
   | 'removal'
@@ -12,13 +8,6 @@ export type ChatTranscriptRewriteReason =
   | 'prompt_relocation'
   | 'replacement';
 
-/**
- * Content-free record of one full committed transcript rewrite. Shaped as
- * flat optional `AppDiagnosticRecord` fields so it can be forwarded verbatim
- * once the `chat_transcript_full_rewrite` kind is registered there. It never
- * carries message ids, text, paths, or scope identifiers; the chat key is an
- * opaque digest that only correlates repeated rewrites of one chat.
- */
 export interface ChatTranscriptFullRewriteDiagnostic {
   version: 1;
   timestamp: string;
@@ -27,21 +16,15 @@ export interface ChatTranscriptFullRewriteDiagnostic {
   chatTranscriptRewriteChatKey: string;
   chatTranscriptRewriteCommittedRows: number;
   chatTranscriptRewriteCommittedBytes: number;
-  /** JSONL bytes serialized by this replacement; cloned prefix excluded. */
   chatTranscriptRewriteBytesWritten?: number;
-  /** Serialized replacement through publication/index work; excludes queue wait. */
   chatTranscriptRewriteDurationMs?: number;
   chatTranscriptRewritePatchedRows: number;
   chatTranscriptRewriteRemovedRows: number;
-  /** Distinct block types of the patched rows, sorted, at most 8. */
   chatTranscriptRewritePatchedBlockTypes: string[];
-  /** Whether the replacement also keeps an active tail (a live turn). */
   chatTranscriptRewriteActiveTail: boolean;
-  /** Rewrites of this chat suppressed by the rate limit since the last record. */
   chatTranscriptRewriteSuppressedCount: number;
 }
 
-/** Content-free alert when one chat repeatedly rewrites a large transcript. */
 export interface ChatTranscriptRewriteRateDiagnostic {
   version: 1;
   timestamp: string;
@@ -73,7 +56,6 @@ export type ChatTranscriptRewriteRateDiagnosticSink = (
   diagnostic: ChatTranscriptRewriteRateDiagnostic,
 ) => void;
 
-/** At most one record per chat per minute; storms show up as counts. */
 export const CHAT_TRANSCRIPT_REWRITE_DIAGNOSTIC_INTERVAL_MS = 60_000;
 export const CHAT_TRANSCRIPT_REWRITE_RATE_WINDOW_MS = 60_000;
 export const CHAT_TRANSCRIPT_REWRITE_RATE_BUCKET_MS = 10_000;
@@ -101,9 +83,6 @@ const CHAT_KEY_HASH_PREFIX = createHash('sha256').update(
   'chat-transcript-rewrite\0',
 );
 
-// The host's diagnostics port owns the log sink. Its `warn` never throws; with
-// no port installed it refuses, and every caller below catches that so a
-// diagnostic never affects a canonical commit.
 function logRewriteWarning(message: string, diagnostic: unknown): void {
   warn(message, diagnostic);
 }
@@ -129,13 +108,9 @@ interface RateState {
   lastAlertAt?: number;
 }
 
-/** Every record (after rate limiting) reaches the main log. */
 let log: ChatTranscriptRewriteDiagnosticSink = logRecord;
-/** Production rate alerts share the main log; tests can replace or drop them. */
 let rateLog: ChatTranscriptRewriteRateDiagnosticSink = logRateRecord;
-/** Installed by the production chat state host: app diagnostics. */
 let forward: ChatTranscriptRewriteDiagnosticSink | undefined;
-/** Rate alerts are forwarded separately from full-rewrite records. */
 let rateForward: ChatTranscriptRewriteRateDiagnosticSink | undefined;
 let now: () => number = Date.now;
 const lastRecordedAt = new Map<string, number>();
@@ -165,7 +140,6 @@ function newRateState(): RateState {
   };
 }
 
-/** Move every reported chat to the tail, evicting only rate state when full. */
 function touchRateState(key: string): RateState {
   let state = rateStates.get(key);
   if (state === undefined) state = newRateState();
@@ -241,20 +215,12 @@ function reportRate(
   };
   try {
     rateLog(diagnostic);
-  } catch {
-    // Rate diagnostics never affect a canonical commit.
-  }
+  } catch {}
   try {
     rateForward?.(diagnostic);
-  } catch {
-    // Rate diagnostics never affect a canonical commit.
-  }
+  } catch {}
 }
 
-/**
- * Report a full committed rewrite. Rate-limited per chat; the record carries
- * the number of rewrites suppressed since the previous one. Never throws.
- */
 export function reportChatTranscriptFullRewrite(
   rewrite: ChatTranscriptFullRewrite,
 ): void {
@@ -262,12 +228,8 @@ export function reportChatTranscriptFullRewrite(
     const key = opaqueChatKey(rewrite.chatId);
     const at = now();
     try {
-      // Rate state must observe every durable rewrite, including suppressed
-      // ones, without making the commit path depend on diagnostics.
       reportRate(rewrite, key, at);
-    } catch {
-      // Rate diagnostics never affect a canonical commit.
-    }
+    } catch {}
     const previous = lastRecordedAt.get(key);
     if (
       previous !== undefined &&
@@ -310,34 +272,23 @@ export function reportChatTranscriptFullRewrite(
     }
     try {
       log(record);
-    } catch {
-      // A host without the diagnostics port still forwards the record.
-    }
+    } catch {}
     forward?.(record);
-  } catch {
-    // Diagnostics never affect a canonical commit.
-  }
+  } catch {}
 }
 
-/**
- * Route records to app diagnostics in addition to the main log. The storage
- * layer does not import observability itself: backends are also built by
- * read-only tools and tests that must not start its disk writer.
- */
 export function installChatTranscriptRewriteDiagnosticSink(
   sink: ChatTranscriptRewriteDiagnosticSink,
 ): void {
   forward = sink;
 }
 
-/** Forward rate alerts to app diagnostics independently of rewrite records. */
 export function installChatTranscriptRewriteRateDiagnosticSink(
   sink: ChatTranscriptRewriteRateDiagnosticSink,
 ): void {
   rateForward = sink;
 }
 
-/** Test seam: capture records (no log line) and control the clock. */
 export function setChatTranscriptRewriteDiagnosticsForTests(
   options: {
     sink?: ChatTranscriptRewriteDiagnosticSink;

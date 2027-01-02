@@ -9,13 +9,6 @@ import type {
   LedgerQueryOperation,
 } from './service-errors';
 
-/*
- * The `core.ledger.*` handlers over a Ledger service (moved verbatim from
- * Electron main's core-ledger-adapter.ts, CAN-9905 LG-3a). The handlers are
- * thin: the dispatcher has already validated params, metadata and grants,
- * and the service does the rest.
- */
-
 export type CoreLedgerQueryHandlers = {
   [Name in LedgerQueryOperation]: CanopyQueryHandler<
     Name,

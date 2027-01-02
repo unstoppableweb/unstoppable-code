@@ -1,8 +1,18 @@
+import { lstat } from 'node:fs/promises';
+import { join } from 'node:path';
+import type { PlatformSecureFileServices } from '@canopy/core-runtime';
 import type { CopilotLocalHostOptions } from '@canopy/copilot-recipient/local-host';
 import {
   createCopilotVaultGrantAuthority,
   copilotGrantLifetime,
+  createCopilotMigrationUse,
   type CopilotGrantAuthorityOptions,
+  type CopilotPilotInitialization,
+  type CopilotPilotState,
+  type CopilotSelectionPreferences,
+  type CopilotSelectionReceiptPort,
+  type CopilotSelectionRepository,
+  type CopilotUseCompletion,
   type CopilotVaultGrant,
   type CopilotGrantResult,
   type CopilotVaultGrantAuthority,
@@ -24,6 +34,9 @@ import {
   type CopilotRecipientResult,
 } from '@canopy/protocol/copilot-recipient';
 import type { CopilotSelectionIdentity } from '@canopy/protocol/copilot-selection';
+import type { DaemonPreferenceDocument } from './preferences';
+
+export const COPILOT_OPEN_DEADLINE_MS = 120_000;
 
 const owners = new WeakSet<object>();
 type Selection = CopilotGrantAuthorityOptions['selection'] & {
@@ -31,7 +44,6 @@ type Selection = CopilotGrantAuthorityOptions['selection'] & {
   prepare(
     identity: CopilotSelectionIdentity,
     expectedGeneration: string | null,
-    /** The nonce P4 minted with a lineage setup intent; absent lets the host mint one. */
     pinGeneration?: string,
   ): Promise<boolean>;
 };
@@ -40,17 +52,13 @@ export interface CopilotVaultPilotOptions extends Omit<
   CopilotGrantAuthorityOptions,
   'probe' | 'recipient' | 'selection'
 > {
-  platform: 'darwin' | 'win32' | 'linux';
   completed?: CopilotLocalHostOptions['completed'];
+  rejected?: CopilotLocalHostOptions['rejected'];
   capable(): boolean;
-  /** Trusted boot recovery; the existing receipt reaper, never a credential recovery port. */
   recoverRuntimeReceipts?(): Promise<void>;
-  /** Stable trusted receipt-directory owner across wrappers/families; absent uses the host's default namespace. */
   runtimeReceiptOwner?: object;
-  /** Qualification handoff's synchronous P1/binding/host/publication agreement; absent for P6 setup. */
   qualificationAdmission?(): boolean;
   selection: Selection;
-  /** Forward this setup override, or the projected launch owner, to the runtime spawner. */
   start(
     policyKey: string | undefined,
     signal: AbortSignal,
@@ -88,7 +96,6 @@ export interface CopilotVaultPilot {
   quiesce(): Promise<void>;
   close(): void;
 }
-/** Internal trusted composition. No daemon entrypoint or grant is selected by this factory. */
 export function createCopilotVaultPilot(
   options: CopilotVaultPilotOptions,
 ): CopilotVaultPilot {
@@ -155,7 +162,6 @@ export function createCopilotVaultPilot(
           host.recipient.admitted(handle, head, generation),
         ),
       deliver(handle, access, expiresAt) {
-        // Delivery is synchronous; a handle belongs to exactly one private host.
         let delivered = false;
         for (const host of hosts) {
           const binding = snapshot();
@@ -224,7 +230,6 @@ export function createCopilotVaultPilot(
         },
       };
       const host = createCopilotLocalRecipientHost({
-        platform: options.platform,
         capable: () => options.capable(),
         current: () =>
           !closed &&
@@ -330,7 +335,7 @@ export function createCopilotVaultPilot(
   });
   lifetime.onQuiesce(() => {
     closed = true;
-    revoke(); // Reuse local-host cancellation for active work and pending starts.
+    revoke();
   });
   function snapshot():
     | { head: NonNullable<CopilotAuthorityRecord['head']>; generation: number }
@@ -405,10 +410,9 @@ export function createCopilotVaultPilot(
         publicationGeneration: captured,
         audience,
         purpose,
-        deadline: performance.now() + 120_000,
+        deadline: performance.now() + COPILOT_OPEN_DEADLINE_MS,
       };
       const host = createCopilotLocalRecipientHost({
-        platform: options.platform,
         capable: () => options.capable(),
         start: async (signal) => {
           await recoverRuntimeReceipts();
@@ -440,6 +444,7 @@ export function createCopilotVaultPilot(
         },
         present: (handle, epoch) => authority.present(handle, epoch),
         completed: options.completed,
+        rejected: options.rejected,
       });
       hosts.add(host);
       const cancel = (): void => host.close();
@@ -482,6 +487,238 @@ export function createCopilotVaultPilot(
     quiesce(): Promise<void> {
       closed = true;
       return authority.quiesce();
+    },
+  });
+}
+
+function selectionKeys(
+  preferences: CopilotSelectionPreferences,
+): CopilotSelectionPreferences {
+  return {
+    copilotVaultSelection: preferences.copilotVaultSelection,
+    copilotAccount: preferences.copilotAccount,
+    copilotEnabled: preferences.copilotEnabled,
+  };
+}
+
+export function daemonCopilotSelectionRepository(
+  document: () => DaemonPreferenceDocument | undefined,
+): CopilotSelectionRepository {
+  function held(): DaemonPreferenceDocument {
+    const current = document();
+    if (!current) throw new Error('Copilot runtime is unavailable.');
+    return current;
+  }
+  return {
+    async read() {
+      const read = await held().readTyped();
+      if (read.authority !== 'ok' && read.authority !== 'absent')
+        throw new Error('Copilot runtime is unavailable.');
+      return selectionKeys(read.preferences);
+    },
+    async update(updater) {
+      const { next } = await held().updateTyped((latest) =>
+        updater(selectionKeys(latest)),
+      );
+      return selectionKeys(next);
+    },
+  };
+}
+
+const COPILOT_HANDOFF_FOLDER = 'copilot-qualification';
+const COPILOT_HANDOFF_CONTROL = 'handoff-control.v1.json';
+
+function absent(error: unknown): boolean {
+  return (
+    typeof error === 'object' &&
+    error !== null &&
+    'code' in error &&
+    error.code === 'ENOENT'
+  );
+}
+
+export function daemonCopilotPilotInitialization(
+  dataRoot: string,
+  secureFiles: Pick<PlatformSecureFileServices, 'permissions'>,
+): () => Promise<CopilotPilotInitialization> {
+  const folder = join(dataRoot, COPILOT_HANDOFF_FOLDER);
+  const path = join(folder, COPILOT_HANDOFF_CONTROL);
+  const fresh = { kind: 'initialize-unused', hostFence: 'absent' } as const;
+  return async () => {
+    try {
+      if (!(await lstat(folder)).isDirectory()) return { kind: 'existing' };
+      const permission = await secureFiles.permissions({
+        path: folder,
+        kind: 'directory',
+        mode: 'owner-only',
+        action: 'verify',
+      });
+      if (permission.state !== 'private') return { kind: 'existing' };
+    } catch (error) {
+      return absent(error) ? fresh : { kind: 'existing' };
+    }
+    try {
+      await lstat(path);
+    } catch (error) {
+      if (absent(error)) return fresh;
+    }
+    return { kind: 'existing' };
+  };
+}
+
+export interface DaemonCopilotPilotRuntime {
+  readonly start: CopilotVaultPilotOptions['start'];
+  capable(): boolean;
+  readonly classifyProbeFailure: CopilotVaultPilotOptions['classifyProbeFailure'];
+  readonly refresh: CopilotVaultPilotOptions['refresh'];
+  readonly recoverRuntimeReceipts?: CopilotVaultPilotOptions['recoverRuntimeReceipts'];
+}
+
+export type DaemonCopilotPilotVerification =
+  | 'verified'
+  | 'unverified'
+  | 'not-ready';
+
+export interface DaemonCopilotPilotHandle {
+  readonly pilot: CopilotVaultPilot;
+  verify(): Promise<DaemonCopilotPilotVerification>;
+  published(): void;
+  stop(): Promise<void>;
+}
+
+export function composeDaemonCopilotPilot(options: {
+  readonly state: CopilotPilotState;
+  readonly repository: CopilotVaultPilotOptions['repository'];
+  readonly probeKeyIfDue: CopilotVaultPilotOptions['probeKeyIfDue'];
+  readonly selection: CopilotSelectionReceiptPort;
+  readonly processLifetime?: object;
+  readonly runtime: DaemonCopilotPilotRuntime;
+  readonly rejected?: CopilotVaultPilotOptions['rejected'];
+  current(): boolean;
+}): DaemonCopilotPilotHandle {
+  const { state, runtime } = options;
+  let report: ((evidence: CopilotUseCompletion) => void) | undefined;
+  const pilot = createCopilotVaultPilot({
+    journal: state.journal,
+    repository: options.repository,
+    writer: () => Promise.resolve(state.writer),
+    probeKeyIfDue: options.probeKeyIfDue,
+    refresh: (grant, signal) => runtime.refresh(grant, signal),
+    selection: options.selection,
+    ...(options.processLifetime && {
+      processLifetime: options.processLifetime,
+    }),
+    capable: () => runtime.capable(),
+    classifyProbeFailure: (error) => runtime.classifyProbeFailure(error),
+    start: (policyKey, signal, owner) =>
+      runtime.start(policyKey, signal, owner),
+    ...(runtime.recoverRuntimeReceipts && {
+      recoverRuntimeReceipts: (): Promise<void> =>
+        runtime.recoverRuntimeReceipts?.() ?? Promise.resolve(),
+    }),
+    completed: (evidence) => report?.(evidence),
+    rejected: options.rejected,
+  });
+  pilot.revoke();
+  let stopped = false;
+  const use = createCopilotMigrationUse({
+    state,
+    current: () => options.current(),
+    async discoverModels(operationId, completed): Promise<void> {
+      report = (evidence): void => {
+        if (evidence.binding.audience.operationId === operationId)
+          completed(evidence);
+      };
+      try {
+        const audience = { kind: 'create' as const, operationId };
+        const channel = await pilot.open('models', audience, undefined, () =>
+          Promise.resolve(),
+        );
+        try {
+          if (channel.opened.kind !== 'opened')
+            throw new Error('Copilot runtime is unavailable.');
+          await channel.receive(
+            JSON.stringify({
+              requestId: 1,
+              command: {
+                version: 1,
+                kind: 'run',
+                handle: channel.opened.handle,
+                generation: channel.opened.generation,
+                purpose: 'models',
+                audience,
+              },
+            }),
+          );
+        } finally {
+          channel.disconnect();
+        }
+      } finally {
+        report = undefined;
+      }
+    },
+  });
+  async function verifyOnce(): Promise<DaemonCopilotPilotVerification> {
+    if (stopped || !options.current()) return 'not-ready';
+    const { binding: b, authority } = state.read();
+    if (
+      !b ||
+      b.phase !== 'published' ||
+      !authority.head ||
+      authority.removal ||
+      authority.head.epoch !== b.accountEpoch
+    )
+      return 'not-ready';
+    const journal = state.migration.read();
+    const attempt = journal.attempts.find((a) => a.id === b.attemptId);
+    if (
+      !attempt ||
+      journal.head.attemptId !== attempt.id ||
+      journal.head.authority !== 'vault'
+    )
+      return 'not-ready';
+    const resolved = state.migration.resolve(attempt.id);
+    if (attempt.state === 'verified' || attempt.state === 'legacy_deleted')
+      return resolved.kind === 'committed' ? 'verified' : 'not-ready';
+    if (attempt.state !== 'imported_unverified') return 'not-ready';
+    if (resolved.kind !== 'committed') return 'unverified';
+    const used = await use.use({
+      attemptId: attempt.id,
+      epoch: attempt.epoch,
+      source: {
+        flavorId: attempt.identity.sourceFlavor,
+        secureMode: attempt.identity.sourceMode,
+      },
+      generation: attempt.identity.generation,
+      pin: resolved.pin,
+      successorKeys: resolved.successorKeys,
+    });
+    if (used.kind !== 'used') return 'unverified';
+    state.migration.recordUse(attempt.id, attempt.epoch, used.receipt);
+    return 'verified';
+  }
+  let running: Promise<DaemonCopilotPilotVerification> | undefined;
+  function verify(): Promise<DaemonCopilotPilotVerification> {
+    if (stopped) return running ?? Promise.resolve('not-ready');
+    running ??= verifyOnce()
+      .catch((): DaemonCopilotPilotVerification => 'unverified')
+      .finally(() => {
+        running = undefined;
+      });
+    return running;
+  }
+  return Object.freeze({
+    pilot,
+    verify,
+    published(): void {
+      if (stopped) return;
+      pilot.reopen();
+      void verify();
+    },
+    async stop(): Promise<void> {
+      stopped = true;
+      pilot.revoke();
+      await running;
     },
   });
 }

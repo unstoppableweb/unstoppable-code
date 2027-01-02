@@ -15,15 +15,9 @@ const AI_GATEWAY_ROUTE: AccountSettingsRoute = {
   page: 'ai-gateway',
 };
 
-/**
- * The gateway editor the AI gateway page shows, for the dialog: the
- * account's own gateway when signed in, and this computer's while signed out
- * or a guest.
- */
 function AiGatewayDialogBody(): JSX.Element {
   const account = useHostedSettingsAccount();
   if (account.status === 'loading') return <CenteredLoadingSpinner />;
-  // Signed out, the dialog sets up this device's own gateway.
   if (account.status === 'signed_out') return <DeviceAiGatewayPage />;
   return (
     <HostedSettingsPageContent
@@ -33,11 +27,6 @@ function AiGatewayDialogBody(): JSX.Element {
   );
 }
 
-/**
- * Setting up an AI gateway, opened from its row on Settings, Providers. It
- * stays open through the setup: the row that opened it is replaced by the
- * gateway's own row once the gateway exists.
- */
 export function AiGatewayDialog({
   onClose,
 }: {
@@ -51,7 +40,6 @@ export function AiGatewayDialog({
       onClose={onClose}
       dataTestId="settings-ai-gateway-dialog"
     >
-      {/* The dialog is the setup's surface: no settings box inside it. */}
       <AiGatewayEditorFrame framed={false}>
         <AiGatewayDialogBody />
       </AiGatewayEditorFrame>

@@ -1,3 +1,4 @@
+import { standIn } from '@canopy/core-runtime/platform/testing';
 import { registerLocalModelGatewayGoldenSuite } from '../local-model-gateway-golden-suite';
 import { safeStorage } from 'electron';
 import { gatewayAuthorizationSchema } from '@canopy/protocol/model-gateway';
@@ -9,72 +10,61 @@ import {
   saveCanopyCloudAccount,
   type CanopyCloudAccountEntry,
 } from '../../lib/canopy-cloud-account-store';
-import { mkdir, readdir, rename, rm } from 'node:fs/promises';
+import { readdir, rm } from 'node:fs/promises';
 import { basename, dirname, join } from 'node:path';
 import {
-  getLocalModelGatewayOrganizationId,
-  readLocalModelGateway,
-  resetLocalModelGatewayStoreForTests,
-  updateLocalModelGateway,
-} from '../../lib/local-model-gateway-store';
-import { loadModelGatewayCredential } from '../../lib/model-gateway-credential-store';
-import * as atomicFile from '../../lib/atomic-file';
+  localModelGatewayCredentialFor,
+  parseLocalModelGatewayDocument,
+} from '@canopy/core-runtime/node/vault';
+import { resetLocalModelGatewayStoreForTests } from '../../lib/local-model-gateway-store';
 import {
+  setCurrentModelGatewayAccount,
+  settleModelGatewayMarkerWrites,
+} from '../../lib/model-gateway-state';
+import {
+  getCanopyCloudAccountFilePath,
   getLocalModelGatewayStorePath,
   getModelGatewayCredentialStorePath,
+  getModelGatewayMarkerFilePath,
 } from '../../lib/paths';
+import type { InProcessGatewayCustody } from './in-process-gateway-custody';
 
-/*
- * The shared AI gateway credential harness (CAN-8608, extended by CAN-8794).
- * It drives the real Settings owners and the real gateway and account stores;
- * only the OS cipher and HTTP are replaced. A recording fetch answers
- * `/v1/models` and the hosted gateway authorize route, and keeps every request
- * with its full URL, headers and body for the redaction checks. Accounts
- * change only through the account store's own write path, so its read cache
- * never serves a replaced account.
- */
+type HarnessGatewayCustody = Pick<
+  InProcessGatewayCustody,
+  | 'custody'
+  | 'deviceOrganizationId'
+  | 'accountDocument'
+  | 'deviceDocument'
+  | 'failDeviceReads'
+>;
 
 export const GATEWAY_URL = 'https://gateway.example.test';
-/** IBM Bob's preset URL; its fake answers `/inference/v1/model/info`. */
 export const IBM_BOB_URL = 'https://api.us-east.bob.ibm.com/inference/v1';
 const IBM_BOB_ORIGIN = 'https://api.us-east.bob.ibm.com';
-/** A self-hosted Bob, which only a saved gateway kind marks as Bob. */
 export const SELF_HOSTED_BOB_URL = 'https://bob.example.test/inference';
 const SELF_HOSTED_BOB_ORIGIN = 'https://bob.example.test';
 export const IBM_BOB_MODEL_INFO_PATH = '/inference/v1/model/info';
-/** The hosted settings origin a fake settings session sends to. */
-export const HOSTED_URL = 'https://cloud.example.test';
-export const AUTHORIZE_PATH = '/api/v1/settings/ai-gateway/authorize';
+const HOSTED_URL = 'https://cloud.example.test';
+const AUTHORIZE_PATH = '/api/v1/settings/ai-gateway/authorize';
 export const HARNESS_ACCOUNT_ID = 'account-harness';
 export const ORGANIZATION_ID = '11111111-1111-4111-8111-111111111111';
-export const PERSONAL_ORGANIZATION_ID = '33333333-3333-4333-8333-333333333333';
-/** An organization the signed-in account has no gateway policy for. */
+const NOW = '2026-12-01T00:00:00.000Z';
+const PERSONAL_ORGANIZATION_ID = '33333333-3333-4333-8333-333333333333';
 export const REFUSED_ORGANIZATION_ID = '22222222-2222-4222-8222-222222222222';
-/**
- * One organization's three gateways (CAN-10012): a self-hosted IBM Bob, a
- * LiteLLM at `GATEWAY_URL`, and a second LiteLLM at the same URL.
- */
 export const BOB_GATEWAY_ID = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
 export const LITELLM_GATEWAY_ID = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
 export const LITELLM_2_GATEWAY_ID = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc';
 
-export interface RecordedRequest {
-  /** The full URL, query and fragment included. */
+interface RecordedRequest {
   readonly url: string;
   readonly method: string;
   readonly headers: Readonly<Record<string, string>>;
   readonly body: string | null;
 }
 
-/** How the fake gateway answers `/v1/models`. */
-export type GatewayAnswer = 'models' | 'offline' | number;
-/**
- * How the fake IBM Bob answers: its model list, its network edge's HTML
- * refusal, or a JSON error status.
- */
-export type IbmBobAnswer = 'models' | 'edge' | number;
+type GatewayAnswer = 'models' | 'offline' | number;
+type IbmBobAnswer = 'models' | 'edge' | number;
 
-/** Bob's `/v1/model/info`, as live qualification read it (sanitized). */
 function ibmBobModelInfo(): Response {
   const row = (name: string, input: number): unknown => ({
     model_name: name,
@@ -98,8 +88,6 @@ function ibmBobModelInfo(): Response {
   });
 }
 
-// A recognisable stand-in for the OS cipher: sealed bytes never carry the
-// plaintext, and anything not sealed by it fails to decrypt.
 const SEALED = 'sealed:';
 function seal(value: string): Buffer {
   return Buffer.from(
@@ -112,7 +100,6 @@ function unseal(value: Buffer): string {
   return Buffer.from(text.slice(SEALED.length), 'base64').toString('utf8');
 }
 
-/** What a locked OS keychain reports on a read. */
 function secureStorageReadFailure(): Error {
   return Object.assign(new Error('Secure storage is locked'), {
     secureStorageFailure: {
@@ -126,51 +113,20 @@ function secureStorageReadFailure(): Error {
   });
 }
 
-/** What an unavailable OS keychain reports on an encryption. */
-function secureStorageWriteFailure(): Error {
-  return Object.assign(new Error('Secure storage is unavailable'), {
-    secureStorageFailure: {
-      version: 1,
-      code: 'SECURE_STORAGE_WRITE_UNAVAILABLE',
-      operation: 'write',
-      state: 'unavailable',
-      backend: null,
-      retryable: true,
-    },
-  });
-}
-
-function requestUrl(input: Parameters<typeof fetch>[0]): URL {
-  return new URL(
-    typeof input === 'string'
-      ? input
-      : input instanceof URL
-        ? input.href
-        : input.url,
-  );
-}
-
-// Matches on origin and path, so a query or fragment still counts.
-function isRequestTo(
-  request: RecordedRequest,
-  origin: string,
-  pathname: string,
-): boolean {
-  const url = new URL(request.url);
-  return url.origin === origin && url.pathname === pathname;
-}
-
-function accountEntry(
+type EnforcedSettings = NonNullable<
+  CanopyCloudAccountEntry['enforcedSettings']
+>;
+const saveAccount = (
+  accountId: string,
   fields: Partial<CanopyCloudAccountEntry>,
-  accountId = HARNESS_ACCOUNT_ID,
-): CanopyCloudAccountEntry {
-  return {
+): Promise<unknown> =>
+  saveCanopyCloudAccount({
     apiKey: 'csk_harness_account',
     authMode: 'api_key',
     credentialSource: 'manual',
     capabilities: [],
-    createdAt: '2026-12-01T00:00:00.000Z',
-    updatedAt: '2026-12-01T00:00:00.000Z',
+    createdAt: NOW,
+    updatedAt: NOW,
     account: {
       id: accountId,
       name: 'Harness account',
@@ -178,39 +134,45 @@ function accountEntry(
       role: 'DEVELOPER',
     },
     ...fields,
-  };
-}
+  });
+const gatewayOrganization = (
+  role: HarnessOrganizationRole,
+  policies: EnforcedSettings[number]['policies'],
+): Partial<CanopyCloudAccountEntry> => ({
+  organizations: [
+    {
+      id: ORGANIZATION_ID,
+      name: 'Gateway org',
+      role,
+      createdAt: NOW,
+      updatedAt: NOW,
+    },
+  ],
+  enforcedSettings: [
+    {
+      organizationId: ORGANIZATION_ID,
+      organizationName: 'Gateway org',
+      policies,
+    },
+  ],
+});
 
-/** An organization role, as the account entry and hosted settings name it. */
-export type HarnessOrganizationRole = 'OWNER' | 'ADMIN' | 'MEMBER';
+type HarnessOrganizationRole = 'OWNER' | 'ADMIN' | 'MEMBER';
 
-/** What hosted settings hold for an account: its organization standing. */
 interface HostedMembership {
   readonly role: HarnessOrganizationRole;
-  /** Whether the organization's plan includes `custom_model_gateway`. */
   readonly entitled: boolean;
 }
 
-/** Names the session's account to the fake hosted route, as its token would. */
 const SESSION_ACCOUNT_HEADER = 'x-harness-session-account';
 
-// What the hosted authorize route answers: 400 for a body its schema
-// refuses, then as `authorizeGatewayConnection` does: for a personal scope,
-// only the account's own Personal organization (409 otherwise); for an
-// organization scope, 404 without a membership in it, and otherwise only an
-// owner or admin, whose plan must include the gateway to connect. Hosted
-// settings know nothing of the device's gateway policy.
 function hostedAuthorization(
   body: string | null,
   membership: (organizationId: string) => HostedMembership | undefined,
 ): { organizationId: string } | { status: number } {
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(body ?? '');
-  } catch {
-    return { status: 400 };
-  }
-  const request = gatewayAuthorizationSchema.safeParse(parsed);
+  const request = gatewayAuthorizationSchema.safeParse(
+    JSON.parse(body ?? 'null'),
+  );
   if (!request.success) return { status: 400 };
   const { scope, intent } = request.data;
   if (scope.kind === 'personal')
@@ -224,38 +186,47 @@ function hostedAuthorization(
   return { organizationId: scope.organizationId };
 }
 
-/** The gateway targets an account can hold; `device` signs out. */
-export type GatewayTarget = 'organization' | 'personal' | 'device';
+type GatewayTarget = 'organization' | 'personal' | 'device';
+
+const liteLlm = (displayName: string, id: string) =>
+  ({
+    baseUrl: GATEWAY_URL,
+    gatewayKind: 'litellm',
+    displayName,
+    model: { id, gatewayId: 'anthropic/claude-opus-5.5', harness: 'claude' },
+  }) as const;
+const GATEWAYS: Record<
+  string,
+  | ReturnType<typeof liteLlm>
+  | {
+      baseUrl: string;
+      gatewayKind: 'ibm-bob';
+      displayName: string;
+      model: { id: string; gatewayId: string; harness: 'codex' };
+    }
+  | undefined
+> = {
+  [BOB_GATEWAY_ID]: {
+    baseUrl: SELF_HOSTED_BOB_URL,
+    gatewayKind: 'ibm-bob',
+    displayName: 'IBM Bob',
+    model: { id: 'org-bob-fast', gatewayId: 'fast', harness: 'codex' },
+  },
+  [LITELLM_GATEWAY_ID]: liteLlm('LiteLLM', 'org-litellm-opus'),
+  [LITELLM_2_GATEWAY_ID]: liteLlm('LiteLLM 2', 'org-litellm2-opus'),
+};
 
 export interface ModelGatewayHarness {
   readonly requests: RecordedRequest[];
-  /** `/v1/models` requests since the last `resetRequests`. */
+  useCustody(custody: HarnessGatewayCustody | null): void;
+  deviceOrganizationId(): Promise<string>;
   modelRequests(): number;
-  /** Hosted authorize requests since the last `resetRequests`. */
-  authorizeRequests(): number;
-  /** Sets how the fake IBM Bob answers later requests. */
   answerIbmBob(next: IbmBobAnswer): void;
   resetRequests(): void;
-  /** Sets every later answer, and drops any queued by `answerNext`. */
   answer(next: GatewayAnswer): void;
-  /** Answers the next `/v1/models` requests in order, then as `answer`. */
   answerNext(...next: GatewayAnswer[]): void;
-  /** Runs `hook` before the next `/v1/models` request is answered. */
   duringNextModelRequest(hook: () => void | Promise<void>): void;
-  /**
-   * How the hosted authorize route answers: as hosted settings would for the
-   * session's account (`allow`), or always with a status.
-   */
   answerAuthorize(next: 'allow' | number): void;
-  /**
-   * Signs the account in (or out, for `device`) through the account store's
-   * write path, and resolves the target's organization id. `accountId`
-   * signs another account in with the same gateway policy. For
-   * `organization`, `role` (default `MEMBER`, who may save a key but not
-   * connect) and `entitled` (default true) are also what hosted settings
-   * hold for that account, in that organization alone; any other target
-   * leaves the account no hosted organization.
-   */
   useTarget(
     target: GatewayTarget,
     options?: {
@@ -264,12 +235,6 @@ export interface ModelGatewayHarness {
       readonly entitled?: boolean;
     },
   ): Promise<string>;
-  /**
-   * Gives the account a role in `organizationId` in hosted settings alone,
-   * as one granted after the device's account entry last synced: the device
-   * holds neither the role nor a gateway policy for it. The next `useTarget`
-   * for the account drops it.
-   */
   grantHostedRole(
     organizationId: string,
     options: {
@@ -278,69 +243,32 @@ export interface ModelGatewayHarness {
       readonly entitled?: boolean;
     },
   ): void;
-  /**
-   * Signs a member in whose organization lists three gateways from a server
-   * that keeps lists (CAN-10012), in `order` (the default first): IBM Bob at
-   * `SELF_HOSTED_BOB_URL` and two LiteLLMs at `GATEWAY_URL`.
-   */
   useGatewayList(order: readonly string[]): Promise<string>;
-  /** Saves a device gateway at `GATEWAY_URL`, which offers its settings. */
   enableDeviceGatewaySettings(): Promise<void>;
-  /**
-   * A hosted settings session for `accountId` that sends through the
-   * recording fetch. `onAuthorize` runs before each authorize request is
-   * sent, with its 1-based count; `onAuthorized` runs once its response
-   * arrives, and a throw discards that response, as a disposed session does.
-   */
   hostedSession(options?: {
     readonly accountId?: string;
     readonly onAuthorize?: (call: number) => void | Promise<void>;
-    readonly onAuthorized?: (call: number) => void | Promise<void>;
   }): SettingsBridgeSession;
-  /** The stored key and its URL, read through the store. */
   readStored(
     organizationId: string,
   ): Promise<{ apiKey: string; baseUrlAtSave: string } | null>;
-  /** Fails every secure-storage read until the returned restore runs. */
   failSecureStorageReads(): () => void;
-  /** Fails every secure-storage encryption until the returned restore runs. */
-  failSecureStorageWrites(): () => void;
-  /**
-   * Makes the device gateway store unreadable, without a secure-storage
-   * failure record, until the returned restore runs.
-   */
-  breakDeviceStore(): Promise<() => Promise<void>>;
-  /**
-   * Runs `hook` before each atomic write under the gateway store's path
-   * (the store and its backups), until the returned restore runs. A hook
-   * that throws fails that write.
-   */
-  interceptStoreWrites(
-    hook: (path: string) => void | Promise<void>,
-  ): () => void;
-  /**
-   * Writes of the gateway store and the device gateway store (backups
-   * excluded) since the last `resetRequests`, failed ones included.
-   */
-  storeWrites(): number;
-  /** Rejects every `invalidateModelGatewaySessions` call until restore. */
   failSessionInvalidation(): Promise<{
     calls(): number;
     restore(): void;
   }>;
-  /**
-   * Restores the stand-ins and deletes the gateway stores (and their backups)
-   * this file wrote: the data root is the Jest worker's, so a later test file
-   * in the same worker would otherwise read this file's records.
-   */
   restore(): Promise<void>;
 }
 
-/** Deletes `path` and every sibling named after it (its backups). */
 async function removeStoreFiles(path: string): Promise<void> {
   const directory = dirname(path);
   const name = basename(path);
-  const siblings = await readdir(directory).catch(() => []);
+  const siblings = await readdir(directory).catch(
+    (error: unknown): string[] => {
+      if (Reflect.get(Object(error), 'code') !== 'ENOENT') throw error;
+      return [];
+    },
+  );
   await Promise.all(
     siblings
       .filter((sibling) => sibling.startsWith(name))
@@ -350,22 +278,13 @@ async function removeStoreFiles(path: string): Promise<void> {
   );
 }
 
-/**
- * Installs the cipher stand-in and the recording fetch. Requests to neither
- * the gateway nor the hosted authorize route go to `fallback`, or are refused.
- */
-export function installModelGatewayHarness(
-  options: {
-    fallback?: (url: URL, init?: RequestInit) => Promise<Response>;
-  } = {},
-): ModelGatewayHarness {
+export function installModelGatewayHarness(): ModelGatewayHarness {
   const requests: RecordedRequest[] = [];
   let answer: GatewayAnswer = 'models';
   const queued: GatewayAnswer[] = [];
   const modelRequestHooks: (() => void | Promise<void>)[] = [];
   let authorizeAnswer: 'allow' | number = 'allow';
   let ibmBobAnswer: IbmBobAnswer = 'models';
-  // Hosted settings' memberships, by account and then organization.
   const hostedMemberships = new Map<string, Map<string, HostedMembership>>();
   const grantHostedRole = (
     accountId: string,
@@ -386,7 +305,7 @@ export function installModelGatewayHarness(
   const fetchSpy = jest
     .spyOn(globalThis, 'fetch')
     .mockImplementation((input, init) => {
-      const url = requestUrl(input);
+      const url = new URL(input instanceof Request ? input.url : input);
       const body = typeof init?.body === 'string' ? init.body : null;
       requests.push({
         url: url.href,
@@ -439,9 +358,7 @@ export function installModelGatewayHarness(
         );
       }
       if (url.origin !== GATEWAY_URL)
-        return options.fallback
-          ? options.fallback(url, init)
-          : Promise.reject(new TypeError('Unexpected origin'));
+        return Promise.reject(new TypeError('Unexpected origin'));
       if (url.pathname !== '/v1/models')
         return Promise.resolve(new Response('Not found', { status: 404 }));
       const current = queued.shift() ?? answer;
@@ -454,33 +371,31 @@ export function installModelGatewayHarness(
             : new Response('Refused', { status: current }),
       );
     });
-  let storeWrites = 0;
-  let writeHook: ((path: string) => void | Promise<void>) | null = null;
-  const realWrite = atomicFile.writeFileAtomically;
-  const writeSpy = jest
-    .spyOn(atomicFile, 'writeFileAtomically')
-    .mockImplementation(async (path, ...rest) => {
-      const storePath = getModelGatewayCredentialStorePath();
-      if (path === storePath || path === getLocalModelGatewayStorePath())
-        storeWrites += 1;
-      if (writeHook && path.startsWith(storePath)) await writeHook(path);
-      return realWrite(path, ...rest);
-    });
+  let custody: HarnessGatewayCustody | null = null;
+  const attached = (): HarnessGatewayCustody => {
+    if (!custody) throw new Error('No gateway custody is attached');
+    return custody;
+  };
+  const deviceOrganizationId = async (): Promise<string> => {
+    const device = await attached().custody.readDevice();
+    return device.kind === 'ok'
+      ? device.organizationId
+      : attached().deviceOrganizationId;
+  };
   const harness: ModelGatewayHarness = {
     requests,
+    useCustody: (next) => {
+      custody = next;
+    },
+    deviceOrganizationId,
     modelRequests: () =>
-      requests.filter((request) =>
-        isRequestTo(request, GATEWAY_URL, '/v1/models'),
-      ).length,
-    authorizeRequests: () =>
-      requests.filter((request) =>
-        isRequestTo(request, HOSTED_URL, AUTHORIZE_PATH),
-      ).length,
+      requests.filter(({ url }) => {
+        const { origin, pathname } = new URL(url);
+        return origin === GATEWAY_URL && pathname === '/v1/models';
+      }).length,
     resetRequests: () => {
       requests.length = 0;
-      storeWrites = 0;
     },
-    storeWrites: () => storeWrites,
     answer: (next) => {
       answer = next;
       queued.length = 0;
@@ -505,136 +420,63 @@ export function installModelGatewayHarness(
       hostedMemberships.delete(accountId);
       if (target === 'device') {
         await clearCanopyCloudAccount();
-        return getLocalModelGatewayOrganizationId();
+        return deviceOrganizationId();
       }
       if (target === 'personal') {
-        await saveCanopyCloudAccount(
-          accountEntry(
-            { personalOrganizationId: PERSONAL_ORGANIZATION_ID },
-            accountId,
-          ),
-        );
+        await saveAccount(accountId, {
+          personalOrganizationId: PERSONAL_ORGANIZATION_ID,
+        });
         return PERSONAL_ORGANIZATION_ID;
       }
-      // A member (by default) whose organization enforces this gateway.
       grantHostedRole(accountId, ORGANIZATION_ID, { role, entitled });
-      await saveCanopyCloudAccount(
-        accountEntry(
+      await saveAccount(
+        accountId,
+        gatewayOrganization(role, [
           {
-            organizations: [
-              {
-                id: ORGANIZATION_ID,
-                name: 'Gateway org',
-                role,
-                createdAt: '2026-12-01T00:00:00.000Z',
-                updatedAt: '2026-12-01T00:00:00.000Z',
-              },
-            ],
-            enforcedSettings: [
-              {
-                organizationId: ORGANIZATION_ID,
-                organizationName: 'Gateway org',
-                policies: [
-                  {
-                    kind: 'model-gateway',
-                    baseUrl: GATEWAY_URL,
-                    models: [],
-                    enforced: true,
-                    promptCachePassthrough: true,
-                  },
-                ],
-              },
-            ],
+            kind: 'model-gateway',
+            baseUrl: GATEWAY_URL,
+            models: [],
+            enforced: true,
+            promptCachePassthrough: true,
           },
-          accountId,
-        ),
+        ]),
       );
       return ORGANIZATION_ID;
     },
     useGatewayList: async (order) => {
-      const gateways: Record<
-        string,
-        {
-          baseUrl: string;
-          gatewayKind: 'ibm-bob' | 'litellm';
-          name: string;
-          model: { id: string; gatewayId: string; harness: 'claude' | 'codex' };
-        }
-      > = {
-        [BOB_GATEWAY_ID]: {
-          baseUrl: SELF_HOSTED_BOB_URL,
-          gatewayKind: 'ibm-bob',
-          name: 'IBM Bob',
-          model: { id: 'org-bob-fast', gatewayId: 'fast', harness: 'codex' },
-        },
-        [LITELLM_GATEWAY_ID]: {
-          baseUrl: GATEWAY_URL,
-          gatewayKind: 'litellm',
-          name: 'LiteLLM',
-          model: {
-            id: 'org-litellm-opus',
-            gatewayId: 'anthropic/claude-opus-5.5',
-            harness: 'claude',
-          },
-        },
-        // The same upstream model at the same URL, under its own id.
-        [LITELLM_2_GATEWAY_ID]: {
-          baseUrl: GATEWAY_URL,
-          gatewayKind: 'litellm',
-          name: 'LiteLLM 2',
-          model: {
-            id: 'org-litellm2-opus',
-            gatewayId: 'anthropic/claude-opus-5.5',
-            harness: 'claude',
-          },
-        },
-      };
       grantHostedRole(HARNESS_ACCOUNT_ID, ORGANIZATION_ID, {
         role: 'MEMBER',
         entitled: true,
       });
-      await saveCanopyCloudAccount(
-        accountEntry({
-          capabilities: [AI_GATEWAY_LIST_CAPABILITY],
-          organizations: [
-            {
-              id: ORGANIZATION_ID,
-              name: 'Gateway org',
-              role: 'MEMBER',
-              createdAt: '2026-12-01T00:00:00.000Z',
-              updatedAt: '2026-12-01T00:00:00.000Z',
-            },
-          ],
-          enforcedSettings: [
-            {
-              organizationId: ORGANIZATION_ID,
-              organizationName: 'Gateway org',
-              policies: order.map((gatewayId) => {
-                const gateway = gateways[gatewayId];
-                if (!gateway) throw new Error(`Unknown gateway ${gatewayId}`);
-                return {
-                  kind: 'model-gateway' as const,
-                  gatewayId,
-                  displayName: gateway.name,
-                  baseUrl: gateway.baseUrl,
-                  gatewayKind: gateway.gatewayKind,
-                  models: [
-                    {
-                      ...gateway.model,
-                      label: `${gateway.name} model`,
-                      contextWindow: 200000,
-                      supportedThinkingLevels: ['off' as const],
-                      toolSchemaProfile: 'standard' as const,
-                    },
-                  ],
-                  enforced: false,
-                  promptCachePassthrough: true,
-                };
-              }),
-            },
-          ],
-        }),
-      );
+      await saveAccount(HARNESS_ACCOUNT_ID, {
+        capabilities: [AI_GATEWAY_LIST_CAPABILITY],
+        ...gatewayOrganization(
+          'MEMBER',
+          order.map((gatewayId) => {
+            const gateway = GATEWAYS[gatewayId];
+            if (!gateway) throw new Error(`Unknown gateway ${gatewayId}`);
+            const { baseUrl, gatewayKind, displayName, model } = gateway;
+            return {
+              kind: 'model-gateway' as const,
+              gatewayId,
+              displayName,
+              baseUrl,
+              gatewayKind,
+              models: [
+                {
+                  ...model,
+                  label: `${displayName} model`,
+                  contextWindow: 200000,
+                  supportedThinkingLevels: ['off' as const],
+                  toolSchemaProfile: 'standard' as const,
+                },
+              ],
+              enforced: false,
+              promptCachePassthrough: true,
+            };
+          }),
+        ),
+      });
       return ORGANIZATION_ID;
     },
     grantHostedRole: (
@@ -644,18 +486,17 @@ export function installModelGatewayHarness(
       grantHostedRole(accountId, organizationId, { role, entitled });
     },
     enableDeviceGatewaySettings: async () => {
-      if (await readLocalModelGateway()) return;
-      await updateLocalModelGateway({
-        expectedOrganizationId: await getLocalModelGatewayOrganizationId(),
-        expectedRevision: 'absent',
+      const device = await attached().custody.readDevice();
+      if (device.kind !== 'ok') throw new Error('No device gateway record');
+      if (device.gateway) return;
+      const updated = await attached().custody.updateDevice({
+        expectedOrganizationId: device.organizationId,
+        expectedRevision: device.revision,
         baseUrl: GATEWAY_URL,
       });
+      if (updated.kind !== 'ok') throw new Error('No device gateway saved');
     },
-    hostedSession: ({
-      accountId = HARNESS_ACCOUNT_ID,
-      onAuthorize,
-      onAuthorized,
-    } = {}) => {
+    hostedSession: ({ accountId = HARNESS_ACCOUNT_ID, onAuthorize } = {}) => {
       let authorizeCalls = 0;
       const session = {
         accountId,
@@ -664,25 +505,39 @@ export function installModelGatewayHarness(
           if (path !== AUTHORIZE_PATH)
             return fetch(`${HOSTED_URL}${path}`, init);
           authorizeCalls += 1;
-          const call = authorizeCalls;
-          await onAuthorize?.(call);
+          await onAuthorize?.(authorizeCalls);
           const headers = new Headers(init?.headers);
           headers.set(SESSION_ACCOUNT_HEADER, accountId);
-          const response = await fetch(`${HOSTED_URL}${path}`, {
-            ...init,
-            headers,
-          });
-          await onAuthorized?.(call);
-          return response;
+          return fetch(`${HOSTED_URL}${path}`, { ...init, headers });
         },
       };
-      // Only the members gateway connect reads; the real session mints tokens.
-      return session as unknown as SettingsBridgeSession;
+      return standIn<SettingsBridgeSession>(session);
     },
     readStored: async (organizationId) => {
-      const record = await loadModelGatewayCredential(organizationId);
-      return record
-        ? { apiKey: record.apiKey, baseUrlAtSave: record.baseUrlAtSave }
+      const held = attached();
+      if (organizationId === (await deviceOrganizationId())) {
+        const raw = await held.deviceDocument();
+        const document =
+          raw === null
+            ? null
+            : parseLocalModelGatewayDocument(JSON.stringify(raw));
+        const stored = document && localModelGatewayCredentialFor(document);
+        return stored
+          ? {
+              apiKey: stored.record.apiKey,
+              baseUrlAtSave: stored.record.baseUrlAtSave,
+            }
+          : null;
+      }
+      const newest = Object.values(
+        (await held.accountDocument())?.records ?? {},
+      )
+        .filter((record) => record.organizationId === organizationId)
+        .sort((left, right) =>
+          right.updatedAt.localeCompare(left.updatedAt),
+        )[0];
+      return newest
+        ? { apiKey: newest.apiKey, baseUrlAtSave: newest.baseUrlAtSave }
         : null;
     },
     failSecureStorageReads: () => {
@@ -693,37 +548,6 @@ export function installModelGatewayHarness(
       return () => {
         decrypt.mockImplementation(unseal);
         invalidateCanopyCloudAccountCache();
-      };
-    },
-    failSecureStorageWrites: () => {
-      encrypt.mockImplementation(() => {
-        throw secureStorageWriteFailure();
-      });
-      return () => {
-        encrypt.mockImplementation(seal);
-      };
-    },
-    breakDeviceStore: async () => {
-      const path = getLocalModelGatewayStorePath();
-      const aside = `${path}.harness-aside`;
-      await mkdir(dirname(path), { recursive: true });
-      const existed = await rename(path, aside).then(
-        () => true,
-        () => false,
-      );
-      // A directory in its place fails the read without a failure record.
-      await mkdir(path);
-      resetLocalModelGatewayStoreForTests();
-      return async () => {
-        await rm(path, { recursive: true, force: true });
-        if (existed) await rename(aside, path);
-        resetLocalModelGatewayStoreForTests();
-      };
-    },
-    interceptStoreWrites: (hook) => {
-      writeHook = hook;
-      return () => {
-        writeHook = null;
       };
     },
     failSessionInvalidation: async () => {
@@ -737,10 +561,14 @@ export function installModelGatewayHarness(
       };
     },
     restore: async () => {
+      await clearCanopyCloudAccount();
+      setCurrentModelGatewayAccount(null);
+      await settleModelGatewayMarkerWrites();
       fetchSpy.mockRestore();
-      writeSpy.mockRestore();
       encrypt.mockRestore();
       decrypt.mockRestore();
+      await removeStoreFiles(getCanopyCloudAccountFilePath());
+      await removeStoreFiles(getModelGatewayMarkerFilePath());
       await removeStoreFiles(getModelGatewayCredentialStorePath());
       await removeStoreFiles(getLocalModelGatewayStorePath());
       resetLocalModelGatewayStoreForTests();
@@ -750,8 +578,6 @@ export function installModelGatewayHarness(
   return harness;
 }
 
-// The registered gateway golden owns this fixture and the settings IPC runtime.
-// Keep the device cases in their own suite while sharing that one installation.
 let activeHarness: ModelGatewayHarness | undefined;
 registerLocalModelGatewayGoldenSuite(() => {
   if (!activeHarness) throw new Error('Gateway fixture was not installed');

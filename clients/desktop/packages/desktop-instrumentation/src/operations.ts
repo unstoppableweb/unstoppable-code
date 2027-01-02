@@ -5,18 +5,11 @@ import type {
   DesktopInstrumentationOperationOptions,
 } from './types';
 
-/**
- * A product operation also becomes one PostHog event when it finishes.
- * `posthogEvent` is a fixed `category:object_action` name; the variable part
- * of the operation (its `action`, `outcome`, ...) stays in property values.
- */
 interface ProductOperationPolicy {
   readonly kind: 'product';
   readonly posthogEvent: string;
   readonly contextKeys: readonly string[];
-  /** Narrows the operation to the contexts the event describes. */
   readonly includes?: (context: DesktopInstrumentationContext) => boolean;
-  /** Fixed renames for context keys that collide with operation properties. */
   readonly renamedContextKeys?: Readonly<Record<string, string>>;
 }
 
@@ -77,12 +70,6 @@ const STANDALONE_CONTEXT_KEYS = [
   'project_attachment_total',
 ];
 
-/**
- * Every custom operation the desktop app records. Operation APIs accept only
- * these names, so a new operation cannot compile until it declares the
- * PostHog event and context keys it reports.
- * Errors are not operations; they go through error capture.
- */
 export const DESKTOP_OPERATIONS = {
   'canopy.first_run_import_view': {
     kind: 'product',
@@ -107,29 +94,56 @@ export const DESKTOP_OPERATIONS = {
       'picked_folder',
     ],
   },
-  // The first-run "Make it yours" step (CAN-10443): its view, and the
-  // name and avatar save. Whether a name was given and what kind of avatar,
-  // never the name or the picture.
-  'canopy.onboarding_bot_identity_view': {
-    kind: 'product',
-    posthogEvent: 'onboarding:bot_identity_view',
-    contextKeys: [],
-  },
   'canopy.onboarding_bot_identity_submit': {
     kind: 'product',
     posthogEvent: 'onboarding:bot_identity_submit',
-    contextKeys: ['is_name_custom', 'glyph_kind', 'is_glyph_generated'],
+    contextKeys: ['is_name_custom', 'glyph_kind'],
   },
-  // New Bot created a Bot from a built-in template (CAN-10494): which
-  // template and its version, never the Bot's name, description or text.
   'canopy.bots_template_bot_create': {
     kind: 'product',
     posthogEvent: 'bots:template_bot_create',
     contextKeys: ['template_id', 'template_version'],
   },
-  // The first-run first-job step (CAN-10444): its view, the person's pick
-  // or Skip, and whether the job reached the bot. Which job and set, never
-  // the project, topic or words the person gave it.
+  'canopy.bot_work_panel_view': {
+    kind: 'product',
+    posthogEvent: 'bot_work:panel_view',
+    contextKeys: ['entry_point', 'bot_kind'],
+  },
+  'canopy.bot_work_check_ins_update': {
+    kind: 'product',
+    posthogEvent: 'bot_work:check_ins_update',
+    contextKeys: ['is_enabled', 'change_surface', 'bot_kind'],
+  },
+  'canopy.bot_work_item_create': {
+    kind: 'product',
+    posthogEvent: 'bot_work:item_create',
+    contextKeys: ['bot_kind'],
+  },
+  'canopy.bot_work_item_end': {
+    kind: 'product',
+    posthogEvent: 'bot_work:item_end',
+    contextKeys: ['item_status', 'bot_kind'],
+  },
+  'canopy.bot_work_check_in_send': {
+    kind: 'product',
+    posthogEvent: 'bot_work:check_in_send',
+    contextKeys: ['due_count', 'bot_kind'],
+  },
+  'canopy.bot_work_check_in_turn_end': {
+    kind: 'product',
+    posthogEvent: 'bot_work:check_in_turn_end',
+    contextKeys: ['is_quiet', 'bot_kind'],
+  },
+  'canopy.bot_work_suggestion_create': {
+    kind: 'product',
+    posthogEvent: 'bot_work:suggestion_create',
+    contextKeys: ['bot_kind'],
+  },
+  'canopy.bot_work_suggestion_fail': {
+    kind: 'product',
+    posthogEvent: 'bot_work:suggestion_fail',
+    contextKeys: ['refusal_reason', 'bot_kind'],
+  },
   'canopy.onboarding_first_job_view': {
     kind: 'product',
     posthogEvent: 'onboarding:first_job_view',
@@ -230,7 +244,6 @@ export const DESKTOP_OPERATIONS = {
       'outcome',
     ],
   },
-  // Remote Control host events (CAN-5985): bounded kinds and reasons only.
   'canopy.remote_control_device_add': {
     kind: 'product',
     posthogEvent: 'remote_control:device_add',
@@ -305,16 +318,8 @@ export const DESKTOP_OPERATIONS = {
   'canopy.credits_recovery_action': {
     kind: 'product',
     posthogEvent: 'billing:credits_recovery_click',
-    // `recovery_provider` is the provider-choice row a click acted on: one of
-    // the fixed `ProviderSourceId` strings (`@canopy/app-state/provider-choice`),
-    // `ollama` included.
     contextKeys: ['recovery_surface', 'recovery_action', 'recovery_provider'],
   },
-  // Billing setup gate (2026-11-25): the provider list that replaces a
-  // new-chat composer while nothing can run a model. The web uses the same
-  // event names but reports to Datadog RUM, not PostHog, so each platform has
-  // its own funnel. `gate_source` is one of the fixed
-  // `BillingReadinessSourceId` strings (`@canopy/app-state/provider-choice`).
   'canopy.billing_setup_gate': {
     kind: 'product',
     posthogEvent: 'billing:setup_gate_view',
@@ -353,9 +358,6 @@ export const DESKTOP_OPERATIONS = {
   'canopy.chat_turn': {
     kind: 'product',
     posthogEvent: 'chat:turn_end',
-    // Fixed values only: why a turn or one of its sub-agents failed, and who
-    // started it (CAN-4629).
-    // `failure_code`: the runtime state a failed turn ended in (CAN-8034).
     contextKeys: [
       ...AUDIT_CONTEXT_KEYS,
       'failure_category',
@@ -363,16 +365,12 @@ export const DESKTOP_OPERATIONS = {
       'failure_code',
       'sub_agent_failure_category',
       'trigger_type',
-      // The selection the turn started with; `model` is the one that served
-      // it (CAN-5233). May be an Agent id, like `chat:message_send.model`.
       'requested_model',
     ],
   },
   'canopy.chat_message_send': {
     kind: 'product',
     posthogEvent: 'chat:message_send',
-    // Fired when the user submits, before dispatch, so a send that fails
-    // before its turn starts is still counted. Never message content.
     contextKeys: [
       'chat_surface',
       'composer_mode',
@@ -386,9 +384,6 @@ export const DESKTOP_OPERATIONS = {
   'canopy.dictation_session': {
     kind: 'product',
     posthogEvent: 'dictation:session_end',
-    // One per recording session (CAN-6070). `failure_reason` is a closed value
-    // chosen from the error's type, only on `outcome: failed`. Never
-    // transcript text, audio details or ids.
     contextKeys: ['outcome', 'failure_reason', 'chat_surface'],
   },
   'canopy.portal_chat_visual_read': {
@@ -417,12 +412,7 @@ export const DESKTOP_OPERATIONS = {
       'failed_job_count',
       'cancelled_job_count',
       'skipped_job_count',
-      // Why a save of the run's state failed: an allowlisted errno, a store
-      // refusal, `lock_timeout` or `unknown` (CAN-7095).
       'persist_failure_code',
-      // What failed the run, closed values only (CAN-7118): `step`, `engine`,
-      // `host_port` or `spawn`, with an allowlisted errno or error class, and
-      // the first failed step's typed host failure reason and kind.
       'failure_origin',
       'failure_code',
       'failed_step_failure_reason',
@@ -444,8 +434,6 @@ export const DESKTOP_OPERATIONS = {
       'has_project_context',
       'has_search_query',
     ],
-    // Reads (list, get, discover) fire on ordinary page loads; only changes
-    // to a pipeline definition are product activity.
     includes: (context) => PIPELINE_DEFINITION_CHANGES.has(context.action),
   },
   'canopy.workspace_crud': {
@@ -499,14 +487,11 @@ export const DESKTOP_OPERATIONS = {
       'mcp_keys',
       'mcp_key',
     ],
-    // Its home/chat/cowork placement would otherwise be replaced by the
-    // window surface every renderer event carries.
     renamedContextKeys: { surface: 'prompt_surface' },
   },
   'canopy.provider_account_connect': {
     kind: 'product',
     posthogEvent: 'provider:account_connect',
-    // Never account details: no email, label, plan, or org.
     contextKeys: [
       'provider',
       'connect_source',
@@ -540,8 +525,6 @@ export const DESKTOP_OPERATIONS = {
       'repaired_link_count',
     ],
   },
-  // Customize discovery baseline (CAN-6806): enums, counts and positions
-  // only; never the query text, item names or marketplace ids.
   'canopy.customize_search': {
     kind: 'product',
     posthogEvent: 'customize:search_submit',
@@ -609,24 +592,24 @@ export const DESKTOP_OPERATIONS = {
   'canopy.skill_suggestion': {
     kind: 'product',
     posthogEvent: 'chat:skill_suggestion_update',
-    // Counts and outcomes only; never prompts, titles or skill names.
     contextKeys: ['action', 'occurrence_count', 'outcome', 'candidate_count'],
   },
-  // Phase 4 daemon route outcomes (CAN-5093): fixed family, host and reason codes only.
   'canopy.daemon_route': {
     kind: 'product',
     posthogEvent: 'daemon:route_select',
-    contextKeys: ['route_family', 'route_host', 'route_reason'],
+    contextKeys: [
+      'route_family',
+      'route_host',
+      'route_reason',
+      'route_limit_name',
+      'route_limit_size',
+    ],
   },
-  // CAN-7915: a data folder admitted although other accounts can open it.
-  // Closed codes only; never a path or SID.
   'canopy.daemon_data_folder': {
     kind: 'product',
     posthogEvent: 'daemon:data_folder_update',
     contextKeys: ['permission_outcome', 'path_role'],
   },
-  // CAN-8679: a stranded startup guard removed after its holder was proven
-  // gone. Closed codes only.
   'canopy.daemon_startup_guard': {
     kind: 'product',
     posthogEvent: 'daemon:startup_guard_remove',
@@ -647,8 +630,6 @@ export const DESKTOP_OPERATIONS = {
     posthogEvent: 'chat:storage_promotion_fail',
     contextKeys: ['promotion_reason'],
   },
-  // Code Review namespace guardrail (CAN-6848): a failed qualification and
-  // each effect class that proceeded anyway. Fixed codes only.
   'canopy.chat_review_namespace': {
     kind: 'product',
     posthogEvent: 'chat:review_namespace_fail',
@@ -668,8 +649,6 @@ export const DESKTOP_OPERATIONS = {
       'format4_trigger',
     ],
   },
-  // The chat automation migration (CAN-5479): one event per run with
-  // candidates, counts only; never an automation's name, prompt, ID or error.
   'canopy.chat_automation_migration': {
     kind: 'product',
     posthogEvent: 'automation:chat_migration_end',
@@ -736,14 +715,7 @@ export interface PostHogOperationTracker {
   ) => PostHogOperationEvent | undefined;
 }
 
-/** Bounds start times for operations that never finish. */
 const MAX_TRACKED_OPERATION_STARTS = 500;
-/**
- * Operations whose start-to-finish span is only reportable when capture was
- * eligible at the start, and is dropped when capture is withdrawn mid-span.
- * `canopy.dictation_session` joins because a take that began before analytics
- * opt-in must not be sent, with its duration, once the user opts in.
- */
 const ACQUISITION_LIFECYCLES: ReadonlySet<string> = new Set([
   'canopy.first_run_import',
   'canopy.project_import',
@@ -769,10 +741,6 @@ function projectContextKeys(
   return projected;
 }
 
-/**
- * Operations that measure their own working time keep it; wall-clock time
- * between start and finish is the fallback.
- */
 function resolveDurationMs(
   context: DesktopInstrumentationContext,
   started: number | undefined,
@@ -787,15 +755,10 @@ function resolveDurationMs(
 }
 
 export interface PostHogOperationTrackerOptions {
-  /** Bundled release version stamped as `app_version`; omitted when unset. */
   appVersion?: string;
   now?: () => number;
 }
 
-/**
- * Turns operation start/finish pairs into one PostHog event per finished
- * product operation.
- */
 export function createPostHogOperationTracker({
   appVersion,
   now = (): number => Date.now(),
@@ -812,7 +775,6 @@ export function createPostHogOperationTracker({
       const policy: ProductOperationPolicy = DESKTOP_OPERATIONS[name];
       if (policy.includes && !policy.includes(options?.context ?? {})) return;
       const key = keyOf(name, options);
-      // Re-insert so the map stays ordered oldest-first for eviction.
       startedAt.delete(key);
       startedAt.set(key, now());
       if (startedAt.size > MAX_TRACKED_OPERATION_STARTS) {

@@ -25,12 +25,9 @@ import {
   validWorkspaceId,
 } from '@canopy/core-runtime/node/archive/core-archive-list';
 
-/** The archive owners behind `core.archive.*`; tests inject them. */
 export interface CoreArchiveHost {
   list(workspaceId: string): Promise<ArchivedContainerSummary[]>;
-  /** The project's name, or null when the index has no such project. */
   workspaceName(workspaceId: string): Promise<string | null>;
-  /** The chat among the container's chats and archived chats, or null. */
   readChat(
     workspaceId: string,
     archiveId: string,
@@ -93,7 +90,6 @@ function notFound(
   });
 }
 
-/** Only this desktop's own callers read or lock its archive. */
 function ownAuthority(context: CanopyHandlerContext): void {
   if (context.caller.authorityId !== LOCAL_DESKTOP_AUTHORITY_ID)
     throw new CanopyOperationError({
@@ -104,7 +100,6 @@ function ownAuthority(context: CanopyHandlerContext): void {
     });
 }
 
-/** The project's live container, or not_found: never another project's. */
 async function containerOf(
   host: CoreArchiveHost,
   workspaceId: string,
@@ -121,11 +116,6 @@ async function containerOf(
   return container;
 }
 
-/**
- * `core.archive.container.list`, `core.archive.chat.get` and
- * `core.archive.container.update` on the desktop dispatcher (CAN-6007), over
- * the owners the window's archive handlers call.
- */
 export function createCoreArchiveAdapter(
   host: CoreArchiveHost = desktopArchiveHost,
 ): DesktopDomainAdapter {
@@ -170,14 +160,10 @@ export function createCoreArchiveAdapter(
     instructions: {
       'core.archive.container.update': (params, context) => {
         ownAuthority(context);
-        // CAN-9252: the window's lock answers from its own request, before
-        // the archive list below (which can purge and measure) is read.
         const projection = takeWorkspaceLifecycleProjection(
           'core.archive.container.update',
         );
         if (projection) return answerWorkspaceLifecycleProjection(projection);
-        // The preimage is produced under the archive locks by this host,
-        // never accepted from a dispatcher caller.
         if (params.prepared !== undefined)
           throw notServed('prepared', 'Archive preparation is internal.');
         if (params.expectedRevision !== undefined)
@@ -186,8 +172,6 @@ export function createCoreArchiveAdapter(
             'This desktop keeps no revision per archived container.',
           );
         return updates.run(context, params, async () => {
-          // Keep the direct caller's typed not-found result. The host then
-          // prepares the exact target for the daemon under the archive locks.
           await containerOf(host, params.workspaceId, params.archiveId);
           return {
             container: toArchiveContainerSummary(
@@ -204,8 +188,6 @@ export function createCoreArchiveAdapter(
       },
     },
   };
-  // CAN-4098, CAN-9908: the desktop host's list and chat reads are routed to
-  // the daemon where selected.
   return host === desktopArchiveHost
     ? withDaemonArchiveListRead(adapter)
     : adapter;

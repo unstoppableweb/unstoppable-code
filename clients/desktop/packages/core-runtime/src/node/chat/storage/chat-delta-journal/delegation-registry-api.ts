@@ -1,8 +1,3 @@
-/**
- * Frozen 11a engine boundary. S2 owns persistence/index algorithms; S3 owns
- * scope authorization and delegation -> target -> scope-lease exclusion.
- * No registry operation checkpoints implicitly or rewrites the parent chat.
- */
 import type { DelegationChildRow } from '@canopy/agent-transcript';
 import type {
   TranscriptStreamDescriptor,
@@ -35,10 +30,6 @@ import type {
 import { DELEGATION_REGISTRY_MAX_ENTRY_BYTES } from '../../delegation/transcript-port';
 import { canonicalDelegationJson } from '../../delegation/settlement-identity';
 
-/**
- * The one registry size bound, applied to whole effects by both journal
- * validation and the store. Throws when the value is not canonical JSON.
- */
 export function delegationRegistryJsonFits(value: unknown): boolean {
   return (
     Buffer.byteLength(canonicalDelegationJson(value), 'utf8') <=
@@ -46,19 +37,11 @@ export function delegationRegistryJsonFits(value: unknown): boolean {
   );
 }
 
-/** Portable domain failure, preserved by S3 without matching error messages. */
 export type DelegationRegistryFailure = DelegationTranscriptPortError;
 
-/**
- * Ordinary format-4 admission. New/changed revisions atomically acquire
- * writer-built admission metadata. Identical revisions retain their original
- * metadata, never the retry's revision/key. Missing mutationKey is reserved for
- * metadata-less compatibility fixtures and cannot synthesize a replay receipt.
- */
 export interface DelegationRegistryChildWrite {
   readonly target: DelegationTranscriptTarget;
   readonly rows: DelegationChildRow[];
-  /** Raw caller key, never the hashed crash-retry mutation ID. */
   readonly mutationKey?: string;
   readonly settle?: {
     readonly key: string;
@@ -66,7 +49,6 @@ export interface DelegationRegistryChildWrite {
   };
 }
 
-/** Metadata is outside logical rows, their equality and both row/log digests. */
 export interface DelegationItemAdmissionMetadata {
   readonly id: string;
   readonly itemRevision: number;
@@ -79,15 +61,6 @@ export type DelegationRegistryEntry =
   | DelegationTranscriptResultEntry
   | DelegationTranscriptReceiptEntry;
 
-/**
- * A registry owner (11c1, C1 engine). Delegation owners keep their exact key
- * (the two-element JSON `[chatId, delegationId]`), path hash, directory and
- * head bytes. The chat's receipts owner uses the three-element key
- * `["#owner", "chat_receipts", chatId]`, which no delegation key can equal, a
- * separately prefixed directory with a domain-tagged hash, and a head that
- * carries `owner: {kind: 'chat_receipts', chatId}`. Old heads decode as
- * delegation owners.
- */
 export type DelegationRegistryOwner =
   | {
       readonly kind: 'delegation';
@@ -113,7 +86,6 @@ export type DelegationRegistryJournalEffect =
       readonly items: readonly DelegationItemAdmissionMetadata[];
     }
   | {
-      /** Exactly `delegationReceiptEffect(entry)`; the 16 KiB bound measures it. */
       readonly kind: 'delegation-receipt';
       readonly owner: Extract<
         DelegationRegistryOwner,
@@ -132,13 +104,6 @@ export type DelegationSettlementKeyRequest =
     readonly settlementKey: string;
   };
 
-/**
- * Final rows, writer-built descriptor receipt and result are one journal mutation.
- * The answer is externalized within admission's maintenance exclusion and delete
- * lease, never before it. The input entry deliberately has no prepared answer or
- * settlement; only the writer can construct those from its admitted rows.
- * Both early replay paths compare all generation/result/admission effects.
- */
 export interface DelegationRegistrySettleMutation {
   readonly cardDraft?: CardStateDraft;
   readonly cardRevision?: number;
@@ -154,10 +119,6 @@ export interface DelegationRegistrySettleMutation {
     'answer' | 'settlement'
   >;
   readonly answerBody: DelegationTranscriptSettleRequest['answer'];
-  /**
-   * `finalize` synthesizes next-revision finals for the remaining stored open
-   * rows and admits the combined prepared set through both writer stages.
-   */
   readonly openRows: 'reject' | 'finalize';
 }
 
@@ -175,7 +136,6 @@ export interface DelegationRegistryGenerationResult {
   readonly replayed: boolean;
 }
 
-/** Trusted host context; no filesystem paths and no caller-provided authority. */
 export interface DelegationRegistryCursorContext {
   readonly projectId: string;
   readonly worktreeId: string;
@@ -183,18 +143,11 @@ export interface DelegationRegistryCursorContext {
     | { readonly kind: 'live' }
     | { readonly kind: 'container'; readonly id: string }
     | { readonly kind: 'standalone' };
-  /** Changes for an independent storage copy. */
   readonly storageIdentity: string;
 }
 
-/**
- * Decoded, validated cursor. The public cursor remains opaque and <=2048 chars.
- * Captured identity binds project/worktree/chat/archive/copy, not host paths.
- * Entries are fixed at highWater, descriptor projections are always current.
- */
 export interface DelegationRegistryCursor {
   readonly version: 1;
-  /** SHA-256 hex of UTF-8 canonicalDelegationJson(cursorContext). */
   readonly scopeIdentity: string;
   readonly identity: DelegationTranscriptRegistryIdentity;
   readonly kind: 'results' | 'generations';
@@ -202,13 +155,6 @@ export interface DelegationRegistryCursor {
   readonly highWater: number;
 }
 
-/**
- * Domain errors reject with DelegationRegistryOperationError carrying failure.
- * Only missing point entries return undefined. A referenced/known answer body
- * that is missing rejects with corruption, never undefined/not_found. Lost
- * answers reject with answer_unavailable. Unexpected I/O/integrity exceptions
- * retain the existing adapter mappings. S3 must preserve structured failure.
- */
 export interface DelegationRegistryReader {
   result(
     input: DelegationTranscriptResultRequest,
@@ -237,7 +183,6 @@ export interface DelegationRegistryReader {
   itemAdmission(
     input: DelegationAdmissionRequest,
   ): Promise<DelegationItemAdmissionMetadata | undefined>;
-  /** Chat-scoped point read; undefined only when absent. */
   receipt(
     input: DelegationTranscriptReceiptIdentity,
   ): Promise<DelegationTranscriptReceiptEntry | undefined>;
@@ -250,17 +195,11 @@ export interface DelegationRegistryWriter extends DelegationRegistryReader {
   settleDelegationResult(
     input: DelegationRegistrySettleMutation,
   ): Promise<DelegationTranscriptSettleResult>;
-  /** Identical entry replays; a different entry under the identity is `conflict`. */
   appendDelegationReceipt(
     input: DelegationRegistryReceiptMutation,
   ): Promise<DelegationTranscriptReceiptAppendResult>;
 }
 
-/**
- * Scope-facing service/repository calls capture trusted context, not a portable
- * request field. S3 supplies it to the engine/backend's required page argument;
- * S2 validates its scopeIdentity and reports invalid_request on mismatch.
- */
 export interface DelegationRegistryOperations extends Omit<
   DelegationRegistryReader,
   'resultsPage' | 'generationsPage'
@@ -285,13 +224,7 @@ export interface DelegationRegistryOperations extends Omit<
   ): Promise<DelegationTranscriptReceiptAppendResult>;
 }
 
-/**
- * Checkpoint appends only entries after highWater. Verified segments are
- * append-only; the index is rebuildable, not canonical. Work must not grow with
- * retained entries for fixed-size appends, checkpoint batches or point reads.
- */
 export interface DelegationRegistryCheckpoint {
-  /** Delegation identities stay as in 11a; the receipts owner is tagged. */
   readonly identity:
     | DelegationTranscriptRegistryIdentity
     | Extract<DelegationRegistryOwner, { kind: 'chat_receipts' }>;
@@ -302,7 +235,6 @@ export interface DelegationRegistryCheckpointReader extends DelegationRegistryRe
   highWater(
     input: DelegationRegistryCheckpoint['identity'],
   ): Promise<DelegationRegistryCheckpoint>;
-  /** Enumerates answer-only refs too; used for closure/capture/GC/delete fencing. */
   answerReferences(
     chatId: string,
   ): AsyncIterable<
@@ -315,9 +247,7 @@ export interface DelegationRegistryCheckpointWriter {
   ): Promise<DelegationRegistryCheckpoint>;
 }
 
-/** Lease-free replay and no-journal checkpoint reads expose identical semantics. */
 export interface DelegationRegistryReadView {
-  /** Registry and descriptor accessors remain valid until dispose resolves. */
   readonly registry: DelegationRegistryCheckpointReader;
   dispose(): Promise<void>;
   descriptor(

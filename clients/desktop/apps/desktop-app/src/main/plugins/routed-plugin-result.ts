@@ -42,7 +42,6 @@ const PluginSkillInfoSchema = z.object({
   userInvocable: z.boolean().optional(),
 });
 
-// Agents, commands and apps share one `{ name, description, filePath }` shape.
 const PluginFileInfoSchema = z.object({
   name: z.string(),
   description: z.string(),
@@ -110,7 +109,6 @@ const PluginCopyProvenanceSchema: z.ZodType<PluginCopyProvenance> = z.object({
   remoteSourceRestricted: z.boolean().optional(),
 });
 
-// Field runs a provider facet and a plugin row share, in the same order.
 const PluginMetaShape = {
   displayName: z.string().optional(),
   description: z.string().optional(),
@@ -213,7 +211,6 @@ function parseOptionalAppError(result: object): AppError | undefined {
   return parsed.success ? parsed.data : undefined;
 }
 
-/** Validates a daemon-routed `PluginInfo` row at the main-process boundary. */
 export function parseRoutedPluginInfo(value: unknown): PluginInfo {
   const parsed = PluginInfoWireSchema.safeParse(value);
   if (!parsed.success) {
@@ -239,7 +236,6 @@ export function parseRoutedPluginInfo(value: unknown): PluginInfo {
   };
 }
 
-/** Maps a daemon-routed external plugin install reply to the IPC reply shape. */
 export function parseRoutedPluginInstallResult(
   result: CatalogPluginInstallExternalResult,
 ): IPCResultWithAppError<PluginInfo> {
@@ -250,7 +246,6 @@ export function parseRoutedPluginInstallResult(
   };
 }
 
-/** Maps a daemon-routed codex-compatibility reply to `IPCResult<PluginInfo>`. */
 export function parseRoutedPluginIpcResult(
   result: CatalogPluginCodexCompatResult,
 ): IPCResult<PluginInfo> {
@@ -263,7 +258,6 @@ export function parseRoutedPluginIpcResult(
   };
 }
 
-/** Maps a daemon-routed built-in plugin install reply to the IPC reply shape. */
 export function parseRoutedBuiltInInstallResult(
   result: CatalogPluginInstallBuiltInResult,
 ): IPCResultWithAppError<InstallBuiltInPluginResult> {
@@ -295,27 +289,12 @@ function parseShared<T>(schema: z.ZodType<T>, value: unknown): T {
   return parsed.data;
 }
 
-/*
- * Shared-plugin replies use the protocol result schemas (CAN-9911). The daemon
- * refuses a cloud body that breaks them and the Electron daemon client checks
- * replies against main's own definitions; the route hands back `unknown`, so
- * this parse narrows it to the IPC types at the main-process boundary.
- */
-
-/** Validates a daemon-routed `core.catalog.plugin.shared.list` payload. */
 export function parseRoutedSharedPluginList(
   value: unknown,
 ): SharedPluginSummary[] {
   return parseShared(PluginSharedListResultSchema, value).data;
 }
 
-/**
- * Lists one resource lane through the daemon with the lane's cached ETag as
- * `ifNoneMatch`, and validates the reply (`{ notModified: true }` or a page).
- * A cached tag the protocol would refuse is not sent. A daemon built before
- * `ifNoneMatch` refuses the param as `invalid_argument` before any cloud
- * request, so that lane is read once more without it.
- */
 export async function routeSharedPluginLane(
   etag: string | null,
   send: (conditional: { ifNoneMatch?: string }) => Promise<unknown>,
@@ -352,14 +331,12 @@ export async function routeSharedPluginLane(
   return { status: 'fresh', data: page.data, etag: page.etag ?? null };
 }
 
-/** Validates a daemon-routed shared-plugin detail payload (`get`/`create`/`update`). */
 export function parseRoutedSharedPluginDetail(
   value: unknown,
 ): SharedPluginDetail {
   return parseShared(PluginSharedSummarySchema, value);
 }
 
-/** Validates a daemon-routed `core.catalog.plugin.shared.publishToPublic` payload. */
 export function parseRoutedSharedPluginPublicShare(
   value: unknown,
 ): SharedPluginPublicShareInfo {

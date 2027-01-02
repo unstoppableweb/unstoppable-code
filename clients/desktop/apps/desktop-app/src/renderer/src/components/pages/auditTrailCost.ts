@@ -1,18 +1,9 @@
 import type { AgentAuditEntry } from '@canopy/desktop-shared/types';
 
-/**
- * The reason an observed-cost computation produced a non-priced result.
- * Derived from the shared transport type so this module never redefines it.
- */
 type ObservedCostReason = NonNullable<
   AgentAuditEntry['observedCost']
 >['reason'];
 
-/**
- * User-facing speed names for the Codex service tiers a turn can request.
- * Regular (`default`/`standard`) requests are omitted from speed displays.
- * A `Map` so inherited `Object.prototype` keys never resolve to a label.
- */
 const REQUESTED_SPEED_LABELS: ReadonlyMap<string, string> = new Map([
   ['priority', 'Fast'],
   ['fast', 'Fast'],
@@ -24,13 +15,6 @@ const REGULAR_SERVICE_TIERS: ReadonlySet<string> = new Set([
   'standard',
 ]);
 
-/**
- * Human-readable copy for an unpriced Codex turn. Every reason maps to a
- * concise "Cost unavailable" message so no Codex entry renders a misleading
- * `$0`, while the most actionable reasons get a tailored sentence.
- * `serviceTier` is the requested tier, used to name a recognized speed whose
- * exact rates are missing.
- */
 export function observedCostUnavailableMessage(
   reason: ObservedCostReason,
   serviceTier?: string,
@@ -52,8 +36,6 @@ export function observedCostUnavailableMessage(
       return `Cost unavailable: pricing data has no rates for ${speed ?? 'the requested speed'}.`;
     }
     default:
-      // model_missing / unsupported_usage_shape / invalid_pricing_payload and
-      // any future reason fall back to a generic, non-misleading message.
       return 'Cost unavailable: cost could not be determined for this Codex turn.';
   }
 }
@@ -71,18 +53,10 @@ function observedCostPartiallyUnavailableMessage(
 }
 
 export interface RequestedSpeedDisplay {
-  /** For example `Requested Ultra fast`. */
   requested: string;
-  /** What the provider reported about the tier it actually served. */
   actual: string;
 }
 
-/**
- * The speed a turn requested, or `null` for Regular requests and entries
- * without a tier. `serviceTier` is request evidence only: the bundled Codex
- * runtime reports no served tier, so the actual tier is always unreported.
- * An unrecognized tier keeps its exact identifier.
- */
 export function formatRequestedSpeed(
   entry: AgentAuditEntry,
 ): RequestedSpeedDisplay | null {
@@ -96,21 +70,6 @@ export function formatRequestedSpeed(
   };
 }
 
-/**
- * The cost label to render in an audit row, or `null` when no cost cell should
- * appear. Backward-compatible: entries without `observedCost` (older entries,
- * Claude, Ollama) keep their previous behavior.
- *
- * - Partially priced turns show a partial-unavailable message before any
- *   incomplete positive total.
- * - Unpriced Codex turns (`observedCost.status === 'unpriced'`) show a
- *   `Cost unavailable` message with a concise reason, even beside a stale
- *   positive `totalCostUsd`.
- * - Other turns with `totalCostUsd > 0` (priced or provider-reported) show
- *   `$X.XXXX` (unchanged).
- * - Codex/Ollama turns without a priced cost show `Cost N/A` (unchanged).
- * - Everything else renders no cost cell.
- */
 export function formatAuditCostLabel(entry: AgentAuditEntry): string | null {
   if (entry.modelGatewayRouted === true) {
     return null;
@@ -122,10 +81,6 @@ export function formatAuditCostLabel(entry: AgentAuditEntry): string | null {
       requestedTier,
     );
   }
-  // The explicit unpriced outcome is authoritative. `totalCostUsd` mirrors
-  // `observedCost.totalUsd`, which an unpriced outcome never has, and
-  // finalization deletes the total for one, so a positive total here is a
-  // stale estimate (for example Standard or Fast rates for Ultra fast).
   if (entry.observedCost?.status === 'unpriced') {
     return observedCostUnavailableMessage(
       entry.observedCost.reason,
@@ -164,18 +119,11 @@ export function entriesToCsv(entries: AgentAuditEntry[]): string {
     'Cache Read Tokens',
     'Cache Creation Tokens',
     'Total Cost (USD)',
-    // Observed-cost disclosure columns. Appended after `Total Cost (USD)` so
-    // existing consumers that read columns by leading position keep working;
-    // these are blank for entries without an `observedCost` (older entries,
-    // Claude, Ollama).
     'Observed Cost Status',
     'Observed Cost Reason',
     'Token Cost (USD)',
     'Non-Token Cost (USD)',
     'Pricing Basis',
-    // AI Credits routing disclosure. Appended after the observed-cost columns
-    // so existing position-based consumers keep working; blank for older
-    // entries and natively-authenticated runs.
     'AI Credits Routed',
     'Messages',
     'Assistant Messages',
@@ -209,8 +157,6 @@ export function entriesToCsv(entries: AgentAuditEntry[]): string {
       String(entry.tokens.output),
       String(entry.tokens.cacheReadInputTokens),
       String(entry.tokens.cacheCreationInputTokens),
-      // An explicit unpriced outcome exports no stale flat total, matching
-      // the audit row.
       entry.modelGatewayRouted !== true &&
       entry.observedCost?.status !== 'unpriced' &&
       entry.totalCostUsd !== undefined

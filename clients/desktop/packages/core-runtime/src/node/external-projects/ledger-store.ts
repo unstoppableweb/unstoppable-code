@@ -48,11 +48,11 @@ export const EXTERNAL_PROJECT_IMPORTS_FILE_NAME =
 const LOCK_DIR = '.external-project-imports-locks';
 const LOCK_FILE = 'external-project-imports.json.lock';
 const MAX_BYTES = 32 * 1024 * 1024;
-const MAX_ID = 4_096; // Legacy T3 thread ids have no upstream length cap.
+const MAX_ID = 4_096;
 const MAX_IMP = 5_000;
+const PAGE_IDLE_MS = 10_000;
 const BAD = new Set(['__proto__', 'constructor', 'prototype']);
 
-/** chatWorktreeAt orders destination writes so a replay never rolls back. */
 type DiskEntry = Entry & { rootPath?: string; chatWorktreeAt?: string };
 type DiskLedger = {
   imports: Record<string, DiskEntry>;
@@ -81,7 +81,7 @@ export interface ExternalProjectLedgerStoreOptions {
   readonly rename?: RenameReplacingOptions['rename'];
   readonly sleep?: RenameReplacingOptions['sleep'];
   readonly now?: () => string;
-  readonly maxBytes?: number; // Test seam; defaults to 32 MiB.
+  readonly maxBytes?: number;
 }
 interface ImportGuard {
   readonly provisional?: boolean;
@@ -100,6 +100,11 @@ export interface ExternalProjectLedgerStore {
 class CorruptError extends Error {}
 class OutcomeUnknownError extends Error {}
 class StaleCursorError extends Error {}
+
+export function isStaleExternalProjectLedgerCursor(error: unknown): boolean {
+  return error instanceof StaleCursorError;
+}
+
 function need(
   ok: boolean,
   msg = 'Malformed external project ledger.',
@@ -256,12 +261,6 @@ function projectPage(d: DiskLedger, gen: string, o?: Page): ReadRes {
 }
 
 const older = (a: string, b: string): boolean => Date.parse(a) < Date.parse(b);
-/**
- * A write a ledger limit refuses (the project count, an entry's chat count,
- * the file size): a daemon answer, never retried. Its
- * code tells it apart from the daemon's own backpressure, which is also
- * `resource_exhausted` but retryable.
- */
 const full = (): CanopyOperationError =>
   new CanopyOperationError({
     kind: 'resource_exhausted',
@@ -286,7 +285,7 @@ function applyAction(
       importedAt: ex?.importedAt ?? a.importedAt ?? now(),
       sessions: ex?.sessions ?? {},
     };
-    ent.rootPath = ex?.rootPath ?? ''; // Pre-cutover readers need a string.
+    ent.rootPath = ex?.rootPath ?? '';
     if (ex?.chatWorktreeId) ent.chatWorktreeId = ex.chatWorktreeId;
     if (ex?.chatWorktreeAt) ent.chatWorktreeAt = ex.chatWorktreeAt;
     ledger.imports[a.candidateId] = ent;
@@ -305,7 +304,6 @@ function applyAction(
   }
   const e = own(ledger.imports, a.candidateId);
   if (!e && a.kind === 'removeImport') return false;
-  // Chats recorded on a missing entry would be lost, so fail rather than drop.
   if (!e)
     throw new CanopyOperationError({
       kind: 'not_found',
@@ -339,7 +337,11 @@ function applyAction(
 
 type Loaded = { ledger: DiskLedger; gen: string };
 
-async function readLedgerFile(file: string, max: number): Promise<Loaded> {
+async function readLedgerFile(
+  file: string,
+  max: number,
+  previousPage?: Loaded,
+): Promise<Loaded> {
   let h;
   try {
     h = await open(
@@ -364,14 +366,15 @@ async function readLedgerFile(file: string, max: number): Promise<Loaded> {
       st.isFile() && st.size <= max,
       'Ledger is not a bounded regular file.',
     );
-    const buf = Buffer.alloc(st.size + 1); // +1 detects growth on this fd.
+    const buf = Buffer.alloc(st.size + 1);
     let n = 0;
     for (let got = 1; got > 0 && n < buf.length; n += got)
       ({ bytesRead: got } = await h.read(buf, n, buf.length - n, n));
     need(n <= st.size, 'Ledger changed while reading.');
     const raw = buf.subarray(0, n);
-    const ledger = parseDisk(raw.toString('utf8'));
-    return { ledger, gen: createHash('sha256').update(raw).digest('hex') };
+    const gen = createHash('sha256').update(raw).digest('hex');
+    if (previousPage?.gen === gen) return previousPage;
+    return { ledger: parseDisk(raw.toString('utf8')), gen };
   } finally {
     await h.close();
   }
@@ -386,7 +389,14 @@ export function createExternalProjectLedgerStore(
   const now = opts.now ?? ((): string => new Date().toISOString());
   const maxBytes = opts.maxBytes ?? MAX_BYTES;
   let queue: Promise<unknown> = Promise.resolve();
-  let pendingFlush = true; // Unknown after a restart.
+  let pendingFlush = true;
+  let pendingRead: Loaded | undefined;
+  let expiry: ReturnType<typeof setTimeout> | undefined;
+  const releaseRead = (): void => {
+    clearTimeout(expiry);
+    expiry = undefined;
+    pendingRead = undefined;
+  };
   const serial = async <T>(
     c: Call | undefined,
     fn: () => Promise<T>,
@@ -443,15 +453,13 @@ export function createExternalProjectLedgerStore(
       } finally {
         await h.close();
       }
-      // Checked last right before the replacement starts: a Windows rename
-      // retry after a refused attempt runs to an answer, so the store never
-      // reports a deadline that hides whether the file was replaced.
       active(c);
       await renameReplacing(temp, file, {
         platform: opts.platform,
         rename: baseRename,
         ...(opts.sleep ? { sleep: opts.sleep } : {}),
       });
+      releaseRead();
     } catch (e) {
       await unlink(temp).catch(() => undefined);
       throw e;
@@ -466,8 +474,6 @@ export function createExternalProjectLedgerStore(
   ): Promise<MutRes> => {
     active(c);
     const { ledger } = await readLedgerFile(file, maxBytes);
-    // Check under the owner lock. Only an empty record for the exact
-    // project missing at registration can become a new provisional entry.
     if (guard && 'candidateId' in a) {
       const current = own(ledger.imports, a.candidateId);
       if (guard.workspaceId && current?.workspaceId !== guard.workspaceId)
@@ -494,8 +500,6 @@ export function createExternalProjectLedgerStore(
     const changed = applyAction(ledger, a, now);
     if (a.kind === 'recordSessionImports' && a.dryRun) {
       if (changed) encode(ledger);
-      // The visible file may be an unconfirmed replacement: a batch is
-      // approved only against one whose directory flush completed.
       if (pendingFlush) await flushDir();
       return {
         changed: false,
@@ -519,8 +523,15 @@ export function createExternalProjectLedgerStore(
       }),
     read: (p, c) =>
       serial(c, async () => {
-        const { ledger, gen } = await readLedgerFile(file, maxBytes);
-        return projectPage(ledger, gen, p);
+        const previous = pendingRead;
+        releaseRead();
+        const loaded = await readLedgerFile(file, maxBytes, previous);
+        const page = projectPage(loaded.ledger, loaded.gen, p);
+        if (!page.nextCursor) return page;
+        pendingRead = loaded;
+        expiry = setTimeout(releaseRead, PAGE_IDLE_MS);
+        expiry.unref();
+        return structuredClone(page);
       }),
     mutate: (a, c, guard) =>
       serial(c, async () => {
@@ -543,8 +554,6 @@ export function createExternalProjectLedgerStore(
             { maxWaitMs, timeoutMessage: 'Timed out waiting for ledger lock.' },
           );
         } catch (err) {
-          // A lock-release error after replacement and directory flush must
-          // not hide a committed mutation as an ordinary unavailable failure.
           if (committed !== undefined) return committed;
           throw err;
         }
@@ -552,12 +561,6 @@ export function createExternalProjectLedgerStore(
   };
 }
 
-/**
- * One selected candidate. The desktop supplies scan facts, applies the
- * requested W5 registration and projects chats with its host-only ports.
- * Each answer is a continuation or a terminal item result. No suspended
- * transaction or transcript is held across calls.
- */
 async function importProject(
   store: ExternalProjectLedgerStore,
   action: CoreExternalProjectImportAction,
@@ -566,7 +569,11 @@ async function importProject(
   const { candidateId } = action;
   switch (action.kind) {
     case 'select': {
-      if (action.status === 'unavailable') return { kind: 'unavailable' };
+      if (
+        action.status === 'unavailable' ||
+        (action.status === 'already-tracked' && !action.trackedWorkspaceId)
+      )
+        return { kind: 'unavailable' };
       if (!action.directory) return { kind: 'missing' };
       const reuseWorkspaceId = await store.recordedWorkspaceId(
         candidateId,
@@ -586,9 +593,6 @@ async function importProject(
       };
     }
     case 'recordImport': {
-      // A tracked project must not disappear from discovery just because
-      // the user attempted a chat import. Keep a new or reassigned
-      // receipt provisional until a chat or its destination lands.
       const provisional =
         action.alreadyPresent &&
         action.importChats &&
@@ -631,7 +635,6 @@ async function importProject(
         retryable: action.retryableSkips,
       };
     case 'finish':
-      // Uncertain saves must retry against the very same destination.
       if (action.provisional && !action.unresolved && !action.keptDestination)
         await store.mutate({ kind: 'removeImport', candidateId }, call, {
           workspaceId: action.workspaceId,

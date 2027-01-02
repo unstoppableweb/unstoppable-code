@@ -1,5 +1,3 @@
-// Consolidation prompt input budgeting, kept free of the Markdown parser so
-// the import runner can consult it without loading the rest of consolidation.
 import { IMPORTS_INPUT_BUDGET_BYTES } from './limits';
 import { utf8ByteLength } from './text';
 
@@ -72,24 +70,12 @@ export function promptInputEntry(file: PromptEntryFile): {
   };
 }
 
-// The prompt embeds each file as an entry of JSON.stringify(entries, null, 2),
-// so the budget must charge the serialized fragment (JSON escaping, the
-// filename/metadata, and array indentation), not raw content bytes — a
-// quote-heavy file serializes to roughly double its raw size. Every line of
-// the entry is indented two extra spaces inside the array, plus the ",\n"
-// separator.
 export function promptEntryCostBytes(file: PromptEntryFile): number {
   const serialized = JSON.stringify(promptInputEntry(file), null, 2);
   const lines = serialized.split('\n').length;
   return utf8ByteLength(serialized) + 2 * lines + 2;
 }
 
-// Whether a prompt entry could fit an input budget at all, with nothing
-// else selected. A 'stop' selection keeps FIFO order by stopping at the
-// first entry that does not fit the room left, which is right only while
-// that entry leads the next run: an entry this rejects leads nothing, so
-// stopping at it would hold every later entry back forever. Selections pass
-// such an entry over and report it instead.
 export function promptEntryFitsBudget(
   file: PromptEntryFile,
   budgetBytes: number,
@@ -97,9 +83,6 @@ export function promptEntryFitsBudget(
   return promptEntryCostBytes(file) <= budgetBytes;
 }
 
-// Import staging refuses files whose serialized prompt entry could never fit
-// the imports budget — staged anyway, they would sit undrainable forever
-// behind the 'stop' selection.
 export function importEntryFitsBudget(options: {
   filename: string;
   originalPath: string;

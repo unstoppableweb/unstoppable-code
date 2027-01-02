@@ -13,25 +13,11 @@ export interface TaskOutputSlice {
   nextOffset: number;
   reset: boolean;
   truncated: boolean;
-  /**
-   * `nextOffset` reaches the end of the file as it stands at the read, or
-   * only a last line kept back follows (CAN-8752).
-   */
   atEnd: boolean;
-  /**
-   * The page starts at a line's start and ends at a line's end or the file's
-   * end, so no value in it is cut at either edge (CAN-8752).
-   */
   wholeLines: boolean;
-  /**
-   * The file this read came from: its path, device and inode, opaque. A
-   * replaced file has another; one deleted and recreated on a reused inode
-   * keeps it (CAN-9783).
-   */
   generation: string;
 }
 
-/** Sixteen hex digits naming an output file as it was opened (CAN-9783). */
 export const TASK_OUTPUT_GENERATION = /^[0-9a-f]{16}$/;
 
 function generationOf(path: string, dev: number, ino: number): string {
@@ -51,7 +37,6 @@ async function readAt(
   return buffer.subarray(0, bytesRead);
 }
 
-/** Up to `maxLines` complete lines, and a last partial one when `final`. */
 function takeLines(
   data: Buffer,
   maxLines: number,
@@ -72,48 +57,22 @@ function takeLines(
   return { lines, consumed };
 }
 
-/**
- * Whether a page's last line stops where the file still goes on, so it may
- * be cut: a byte past the page, from the same read, follows (CAN-8752).
- */
 function cutAtEnd(data: Buffer, consumed: number, more: boolean): boolean {
   return more && consumed === data.length && data[data.length - 1] !== 0x0a;
 }
 
-/**
- * A task's recorded output file (CAN-8752): its folder must resolve inside a
- * root, and the file opens `O_NOFOLLOW | O_NONBLOCK` and is read only as the
- * regular file checked (device and inode). Anything else reads as `null`,
- * and a file or folder that's gone or a link (ENOENT, ENOTDIR, ELOOP)
- * rejects, which the by-id handler answers as `not_found` too. `final` (the
- * task ended) also returns a last unfinished line.
- */
 export async function readTaskOutputFile(
   outputFile: string,
   fromOffset: number | undefined,
   final: boolean,
-  /** Folders this computer itself names as output roots (CAN-9017). */
   extraRoots: readonly string[] = [],
-  /**
-   * Keep a finished task's unterminated last line back, as for a paired
-   * window: finishing doesn't seal the file, so that line may be cut
-   * (CAN-8752).
-   */
   holdLastLine = false,
-  /**
-   * The file `fromOffset` was read from. Another file under the same task
-   * reads from its start, as a reset (CAN-9783).
-   */
   fromGeneration?: string,
 ): Promise<TaskOutputSlice | null> {
   const lastLine = final && !holdLastLine;
-  // Nothing follows the page in the same read but, once the task ended, a
-  // last line kept back: the end as the file stands now, not at open.
   const settled = (rest: Buffer, more: boolean): boolean =>
     !more &&
     (rest.length === 0 || (final && holdLastLine && !rest.includes(0x0a)));
-  // The confined open is shared with the full-output read and the poller
-  // (CAN-10386).
   const opened = await openConfinedOutputFile(outputFile, {
     os: hostOperatingSystem(),
     extraRoots,
@@ -128,14 +87,11 @@ export async function readTaskOutputFile(
         (fromGeneration !== undefined && fromGeneration !== generation));
     if (fromOffset === undefined || reset) {
       const start = Math.max(0, size - TAIL_BYTES);
-      // The byte before the tail comes in the same read as the tail, so both
-      // describe the same contents (CAN-8752).
       const lead = start > 0 ? 1 : 0;
       const length = size - start;
       const read = await readAt(file, start - lead, lead + length + 1);
       const data = read.subarray(lead, lead + length);
       const more = read.length > lead + length;
-      // A tail starting mid-line starts at its first whole line, if one follows.
       const before = lead === 0 ? 0x0a : read[0];
       const first = data.indexOf(0x0a) + 1;
       const skip =
@@ -156,14 +112,12 @@ export async function readTaskOutputFile(
         generation,
       };
     }
-    // The byte before the page comes in the same read as the page (CAN-8752).
     const lead = fromOffset > 0 ? 1 : 0;
     const read = await readAt(file, fromOffset - lead, lead + DELTA_BYTES + 1);
     const data = read.subarray(lead, lead + DELTA_BYTES);
     const more = read.length > lead + DELTA_BYTES;
     let wholeLines = lead === 0 || read[0] === 0x0a;
     let { lines, consumed } = takeLines(data, DELTA_LINES, lastLine && !more);
-    // A line longer than a reply still moves on, short of a split character.
     if (consumed === 0 && data.length === DELTA_BYTES) {
       let lead = data.length - 1;
       while (lead > data.length - 4 && ((data[lead] ?? 0) & 0xc0) === 0x80)

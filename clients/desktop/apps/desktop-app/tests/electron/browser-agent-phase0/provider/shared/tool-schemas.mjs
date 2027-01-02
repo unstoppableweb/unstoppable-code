@@ -1,6 +1,3 @@
-// Native tool schemas derived from the portable contract. The input schemas
-// are exact (`z.toJSONSchema` over BROWSER_AGENT_TOOL_ARGUMENTS); descriptions
-// are clearly labelled probe placeholders, not production tool copy.
 import { z } from 'zod';
 import {
   BROWSER_AGENT_TOOL_ARGUMENTS,
@@ -10,20 +7,12 @@ import {
 export const PROBE_TOOL_DESCRIPTION_NOTE =
   'Probe placeholder description; production copy is not defined by S0.1.';
 
-/** Input JSON Schema for one closed browser-agent tool. */
 export function toolInputJsonSchema(name) {
   const schema = BROWSER_AGENT_TOOL_ARGUMENTS[name];
   if (!schema) throw new Error(`Unknown browser-agent tool ${name}`);
-  // Refinements (URL syntax, blank text) are not representable in JSON
-  // Schema; the host still validates arguments with the zod schema.
   return z.toJSONSchema(schema, { io: 'input', unrepresentable: 'any' });
 }
 
-/**
- * Every closed tool with its derived schema and serialized size.
- *
- * @returns {{ name: string, description: string, inputSchema: object, schemaBytes: number, definitionBytes: number }[]}
- */
 export function deriveBrowserToolSchemas() {
   return BROWSER_AGENT_TOOL_NAMES.map((name) => {
     const inputSchema = toolInputJsonSchema(name);
@@ -36,14 +25,12 @@ export function deriveBrowserToolSchemas() {
   });
 }
 
-/** The zod object for a tool (for SDK helpers that take zod shapes). */
 export function toolArgumentSchema(name) {
   const schema = BROWSER_AGENT_TOOL_ARGUMENTS[name];
   if (!schema) throw new Error(`Unknown browser-agent tool ${name}`);
   return schema;
 }
 
-/** Validate tool arguments the way the host gateway would. */
 export function validateToolArguments(name, input) {
   const result = toolArgumentSchema(name).safeParse(input);
   return result.success
@@ -54,7 +41,6 @@ export function validateToolArguments(name, input) {
       };
 }
 
-/** Size summary for the report (bytes, not tokens). */
 export function schemaOverheadSummary(tools = deriveBrowserToolSchemas()) {
   return {
     toolCount: tools.length,

@@ -1,15 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { constants, createReadStream } from 'node:fs';
-import {
-  copyFile,
-  mkdir,
-  opendir,
-  rename,
-  rm,
-  stat,
-  truncate,
-  writeFile,
-} from 'node:fs/promises';
+import { constants } from 'node:fs';
 import { dirname, join } from 'node:path';
 import type { PersistedChatMessage } from '@canopy/agent-transcript/types';
 import {
@@ -27,13 +17,12 @@ import {
   type ChatScopeRecord,
   type ChatTranscriptRowCodec,
 } from './chat-scope-file-codec';
+import { isConfinementError, type ConfinedFs } from './confined-fs';
 
-/** Rows are bounded on the write side so a stored row can always be read back. */
 export const MAX_TRANSCRIPT_ROW_BYTES = 16 * 1024 * 1024;
 const LOCATOR_BATCH = 64;
 const YIELD_BYTES = 1024 * 1024;
 
-/** The committed log a verified sparse index describes. */
 export interface CommittedLogIdentity {
   committedDigest: string;
   committedMessageCount: number;
@@ -41,47 +30,30 @@ export interface CommittedLogIdentity {
 }
 
 export interface SharedPrefixReplaceOptions {
+  files: ConfinedFs;
   logPath: string;
   indexPath: string;
   turnsPath: string;
-  /** Fresh `<chatId>.<uuid>.rewrite.tmp` path beside the log. */
   temporaryPath: string;
   locatorDirectory: string;
   messages:
     | Iterable<PersistedChatMessage>
     | AsyncIterable<PersistedChatMessage>;
   externalize: (message: PersistedChatMessage) => Promise<PersistedChatMessage>;
-  /** Folds one replacement row, in order, into the caller's fresh index. */
   record: (
     message: PersistedChatMessage,
     offset: number,
     end: number,
     rowDigest: string,
   ) => void | Promise<void>;
-  /**
-   * The caller's cached index when its locator inventory is known complete
-   * and the directory stamp is unchanged; otherwise the inventory is counted.
-   */
   verifiedIndex: CommittedLogIdentity | undefined;
-  /**
-   * The log's row codec for a sealed scope: old rows are opened and new rows
-   * sealed at their offsets, and rows compare by their JSON. Omitted for
-   * every other scope, whose rows compare by their stored bytes.
-   */
   codec?: ChatTranscriptRowCodec;
-  /**
-   * The derived files' records: the sparse and turn indexes are read, and
-   * locators written, through them. A sealed scope's are envelopes; every
-   * other scope's records read and write the JSON itself.
-   */
   records: SharedPrefixReplaceRecords;
 }
 
-/** Records of the derived files beside one chat's log. */
 export interface SharedPrefixReplaceRecords {
   index: ChatScopeRecord;
   turns: ChatScopeRecord;
-  /** The record of the locator named `name` (`<sha256(messageId)>.json`). */
   locator: (name: string) => ChatScopeRecord;
 }
 
@@ -89,7 +61,6 @@ export type SharedPrefixReplaceMode = 'identical' | 'append' | 'rewrite';
 
 export type SharedPrefixReplaceResult =
   | {
-      /** No trusted baseline or no shared first row: nothing was recorded. */
       kind: 'full';
       messages:
         | Iterable<PersistedChatMessage>
@@ -97,18 +68,15 @@ export type SharedPrefixReplaceResult =
     }
   | {
       kind: 'preserved';
-      /** JSONL bytes serialized into the suffix; cloned prefix bytes excluded. */
       bytesWritten: number;
       mode: SharedPrefixReplaceMode;
       prefixRows: number;
       suffixRows: number;
       locatorWrites: number;
       locatorRemovals: number;
-      /** Turns of the previous turn index that the replacement cannot change. */
       reusableTurns: IndexedTurn[];
     };
 
-/** A row's JSON bytes and its stored line's extent. */
 interface RawRow {
   bytes: Buffer;
   offset: number;
@@ -129,7 +97,6 @@ function locatorName(messageId: string): string {
   return `${sha256(messageId)}.json`;
 }
 
-/** Same field order as the log's `MessageLocator` writes. */
 function locatorContent(
   messageId: string,
   offset: number,
@@ -165,16 +132,15 @@ function yieldToEventLoop(): Promise<void> {
   return new Promise<void>((resolve) => setImmediate(resolve));
 }
 
-/**
- * Unparsed rows (without their newline); only one row is held at a time. A
- * sealed log's lines are opened, so `bytes` is always the row's JSON.
- */
 async function* rawRows(
+  files: ConfinedFs,
   path: string,
   start = 0,
   codec?: ChatTranscriptRowCodec,
 ): AsyncGenerator<RawRow> {
-  const chunks: AsyncIterable<unknown> = createReadStream(path, { start });
+  const chunks: AsyncIterable<unknown> = files.createReadStream(path, {
+    start,
+  });
   let offset = start;
   let pending: Buffer[] = [];
   let length = 0;
@@ -216,9 +182,11 @@ async function* rawRows(
     throw new Error(`Incomplete transcript tail at byte ${offset}`);
 }
 
-/** An operating-system I/O failure stays an error; bad bytes do not. */
 function isSystemError(error: unknown): boolean {
-  return isErrnoException(error) && typeof error.syscall === 'string';
+  return (
+    isConfinementError(error) ||
+    (isErrnoException(error) && typeof error.syscall === 'string')
+  );
 }
 
 function isMissingOrMalformed(error: unknown): boolean {
@@ -229,12 +197,13 @@ function isMissingOrMalformed(error: unknown): boolean {
 }
 
 async function locatorInventoryComplete(
+  files: ConfinedFs,
   directory: string,
   expected: number,
 ): Promise<boolean> {
   let count = 0;
   try {
-    for await (const entry of await opendir(directory)) {
+    for await (const entry of await files.opendir(directory)) {
       if (!entry.isFile() || !/^[a-f0-9]{64}\.json$/.test(entry.name))
         return false;
       if (++count > expected) return false;
@@ -246,12 +215,6 @@ async function locatorInventoryComplete(
   }
 }
 
-/**
- * A prefix can be preserved only when the checksummed sparse index describes
- * exactly the current log and every committed row has a locator. Anything
- * else (a crash inside an earlier rewrite or append, a missing or legacy
- * index, an incomplete inventory) uses the full replacement.
- */
 async function trustedBaseline(
   options: SharedPrefixReplaceOptions,
 ): Promise<CommittedLogIdentity | undefined> {
@@ -261,6 +224,7 @@ async function trustedBaseline(
       await readChatScopeDerivedRecordText(
         options.records.index,
         options.indexPath,
+        options.files,
       ),
     );
   } catch (error) {
@@ -289,7 +253,7 @@ async function trustedBaseline(
     return undefined;
   let size: number;
   try {
-    size = (await stat(options.logPath)).size;
+    size = (await options.files.stat(options.logPath)).size;
   } catch (error) {
     if (isErrnoException(error) && error.code === 'ENOENT') return undefined;
     throw error;
@@ -308,6 +272,7 @@ async function trustedBaseline(
   )
     return identity;
   return (await locatorInventoryComplete(
+    options.files,
     options.locatorDirectory,
     committedMessageCount,
   ))
@@ -315,13 +280,8 @@ async function trustedBaseline(
     : undefined;
 }
 
-/**
- * Turns split only at user boundary rows, and each turn's projection depends
- * only on its own rows and on whether a turn follows. A previously indexed
- * turn that is not the index's last turn and ends before the last preserved
- * row is therefore identical in the replacement.
- */
 async function reusablePriorTurns(
+  files: ConfinedFs,
   turnsPath: string,
   turnsRecord: ChatScopeRecord,
   baseline: CommittedLogIdentity,
@@ -330,7 +290,7 @@ async function reusablePriorTurns(
   let parsed: unknown;
   try {
     parsed = JSON.parse(
-      await readChatScopeDerivedRecordText(turnsRecord, turnsPath),
+      await readChatScopeDerivedRecordText(turnsRecord, turnsPath, files),
     );
   } catch (error) {
     if (isMissingOrMalformed(error)) return [];
@@ -360,8 +320,8 @@ async function settleBatch(work: Array<Promise<unknown>>): Promise<void> {
     if (result.status === 'rejected') throw result.reason;
 }
 
-/** Bounded batches; a name collision means the inventory was not as trusted. */
 async function createLocators(
+  files: ConfinedFs,
   directory: string,
   entries: ReadonlyArray<readonly [string, string]>,
   record: (name: string) => ChatScopeRecord,
@@ -370,20 +330,17 @@ async function createLocators(
     const results = await Promise.allSettled(
       entries.slice(start, start + LOCATOR_BATCH).map(async ([name, json]) => {
         const path = join(directory, name);
-        // A sealed locator is bound to its final name, not the directory.
         const sealing = record(name);
         const content = sealing.scope.sealed
           ? await encodeChatScopeRecordText(sealing, json)
           : json;
-        await writeFile(path, content, {
+        await files.writeFile(path, content, {
           mode: 0o600,
           flag: 'wx',
         });
         try {
           recordChatStorageFileWrite(path, Buffer.byteLength(content), true);
-        } catch {
-          // A counter failure must not turn a successful locator write into an error.
-        }
+        } catch {}
       }),
     );
     let collision = false;
@@ -398,8 +355,8 @@ async function createLocators(
   return 'created';
 }
 
-/** Rebuild the complete inventory from the published log, as `load` does. */
 async function rebuildLocators(
+  files: ConfinedFs,
   logPath: string,
   directory: string,
   codec: ChatTranscriptRowCodec | undefined,
@@ -408,10 +365,10 @@ async function rebuildLocators(
   const temporary = `${directory}.${randomUUID()}.tmp`;
   let renamed = false;
   let written = 0;
-  await mkdir(temporary, { recursive: true });
+  await files.mkdir(temporary, { recursive: true });
   try {
     let batch: Array<readonly [string, string]> = [];
-    for await (const row of rawRows(logPath, 0, codec)) {
+    for await (const row of rawRows(files, logPath, 0, codec)) {
       const message = parseRow(row.bytes);
       batch.push([
         locatorName(message.id),
@@ -423,23 +380,26 @@ async function rebuildLocators(
         ),
       ]);
       if (batch.length === LOCATOR_BATCH) {
-        if ((await createLocators(temporary, batch, record)) === 'collision')
+        if (
+          (await createLocators(files, temporary, batch, record)) ===
+          'collision'
+        )
           throw new Error('Invalid or duplicate committed message');
         written += batch.length;
         batch = [];
       }
     }
-    if ((await createLocators(temporary, batch, record)) === 'collision')
+    if ((await createLocators(files, temporary, batch, record)) === 'collision')
       throw new Error('Invalid or duplicate committed message');
     written += batch.length;
     await fsyncDirectory(temporary);
-    await mkdir(dirname(directory), { recursive: true });
-    await rm(directory, { recursive: true, force: true });
-    await rename(temporary, directory);
+    await files.mkdir(dirname(directory), { recursive: true });
+    await files.rm(directory, { recursive: true, force: true });
+    await files.rename(temporary, directory);
     renamed = true;
     await fsyncDirectory(dirname(directory));
   } finally {
-    if (!renamed) await rm(temporary, { recursive: true, force: true });
+    if (!renamed) await files.rm(temporary, { recursive: true, force: true });
   }
   return written;
 }
@@ -464,27 +424,6 @@ async function* resumeAfter(
   }
 }
 
-/**
- * Replace a committed log in time proportional to its changed suffix.
- *
- * The old JSONL is streamed beside the replacement rows. A replacement row
- * extends the shared prefix only while its serialized bytes equal the old row
- * at the same offset, so the prefix has the same ids, rows, row digests and
- * offsets. Prefix rows whose raw serialization already equals the committed
- * bytes are in stored form and skip externalization (and its artifact
- * re-verification); every other row is externalized as before.
- *
- * A changed log (append or rewrite) is a copy-on-write clone of the old log,
- * truncated to the prefix, plus the serialized suffix, atomically renamed
- * into place: a crash leaves either the old or the new log.
- *
- * Publication order matches the full replacement: the sparse and turn
- * indexes are removed first and the caller publishes them last, so an
- * interrupted call leaves no trusted index and the next load or transaction
- * replay rebuilds from JSONL. Changed locators are unlinked before their
- * replacements are created with `wx`, so a durable locator is current,
- * missing or torn, never stale and well-formed.
- */
 export async function replaceSharedPrefix(
   options: SharedPrefixReplaceOptions,
 ): Promise<SharedPrefixReplaceResult> {
@@ -493,7 +432,8 @@ export async function replaceSharedPrefix(
   const root = dirname(options.logPath);
   const incoming = iterateAsync(options.messages);
   const codec = options.codec;
-  const old = rawRows(options.logPath, 0, codec);
+  const files = options.files;
+  const old = rawRows(files, options.logPath, 0, codec);
   const ids = new Set<string>();
   let prefixRows = 0;
   let prefixEnd = 0;
@@ -538,7 +478,6 @@ export async function replaceSharedPrefix(
       if (!isPersistedChatMessage(stored) || ids.has(stored.id))
         throw new Error('Invalid or duplicate replacement message');
       ids.add(stored.id);
-      // Only a paged row's record reads its pages; others stay synchronous.
       const recorded = options.record(
         stored,
         oldRow.offset,
@@ -588,7 +527,6 @@ export async function replaceSharedPrefix(
       const rowBytes = Buffer.byteLength(json, 'utf8');
       if (rowBytes > MAX_TRANSCRIPT_ROW_BYTES)
         throw new Error('Transcript row exceeds maximum size');
-      // A sealed row is stored as its line, sealed at its offset.
       const line = codec ? await codec.seal(offset, json) : undefined;
       const end =
         offset +
@@ -621,20 +559,15 @@ export async function replaceSharedPrefix(
   let temporaryCreated = false;
   let renamed = false;
   try {
-    // Build the complete replacement beside the log before any canonical file
-    // changes, so validation failures (duplicates, oversized rows) and crashes
-    // leave the committed log intact. The prefix is a copy-on-write clone
-    // where the file system supports it (APFS, reflink) and a kernel byte copy
-    // elsewhere; only the suffix is serialized.
     if (mode !== 'identical') {
       temporaryCreated = true;
-      await copyFile(
+      await files.copyFile(
         options.logPath,
         options.temporaryPath,
         constants.COPYFILE_FICLONE,
       );
       if (prefixEnd < baseline.committedByteLength)
-        await truncate(options.temporaryPath, prefixEnd);
+        await files.truncate(options.temporaryPath, prefixEnd);
       bytesWritten = await writeJsonValuesCooperatively(
         options.temporaryPath,
         suffix(),
@@ -644,17 +577,21 @@ export async function replaceSharedPrefix(
           separator: '\n',
           trailingSeparator: true,
           append: true,
+          files,
         },
       );
     }
 
-    // Old suffix locators, read before the old log is replaced. A row that
-    // cannot be read, or an id that repeats, makes the inventory untrusted.
     const staleLocators = new Map<string, string>();
     let rebuild = oldBroken;
     if (mode === 'rewrite' && !rebuild) {
       try {
-        for await (const row of rawRows(options.logPath, prefixEnd, codec)) {
+        for await (const row of rawRows(
+          files,
+          options.logPath,
+          prefixEnd,
+          codec,
+        )) {
           const message = parseRow(row.bytes);
           const name = locatorName(message.id);
           if (
@@ -681,20 +618,19 @@ export async function replaceSharedPrefix(
     }
 
     const reusableTurns = await reusablePriorTurns(
+      files,
       options.turnsPath,
       options.records.turns,
       baseline,
       prefixRows,
     );
     if (mode !== 'identical') {
-      // A crash must not leave an old but byte-length-compatible sparse
-      // index describing the replacement log.
-      await rm(options.turnsPath, { force: true });
-      await rm(options.indexPath, { force: true });
+      await files.rm(options.turnsPath, { force: true });
+      await files.rm(options.indexPath, { force: true });
       await fsyncDirectory(root);
     }
     if (mode !== 'identical') {
-      await rename(options.temporaryPath, options.logPath);
+      await files.rename(options.temporaryPath, options.logPath);
       renamed = true;
       await fsyncDirectory(root);
     }
@@ -713,12 +649,13 @@ export async function replaceSharedPrefix(
           removals
             .slice(start, start + LOCATOR_BATCH)
             .map((name) =>
-              rm(join(options.locatorDirectory, name), { force: true }),
+              files.rm(join(options.locatorDirectory, name), { force: true }),
             ),
         );
       locatorRemovals = removals.length;
       if (
         (await createLocators(
+          files,
           options.locatorDirectory,
           creates,
           options.records.locator,
@@ -732,6 +669,7 @@ export async function replaceSharedPrefix(
     if (rebuild) {
       locatorRemovals = baseline.committedMessageCount;
       locatorWrites = await rebuildLocators(
+        files,
         options.logPath,
         options.locatorDirectory,
         codec,
@@ -751,6 +689,6 @@ export async function replaceSharedPrefix(
   } finally {
     if (next) await incoming.return(undefined);
     if (temporaryCreated && !renamed)
-      await rm(options.temporaryPath, { force: true });
+      await files.rm(options.temporaryPath, { force: true });
   }
 }

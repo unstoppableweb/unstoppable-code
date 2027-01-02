@@ -1,6 +1,10 @@
 import { type JSX, useEffect, useState } from 'react';
 import type { ChatTabPluginSelections } from '@canopy/desktop-shared/types';
-import { Button, DialogModal } from '@canopy/ui-shared/components';
+import {
+  Button,
+  DialogModal,
+  SettingsFieldButton,
+} from '@canopy/ui-shared/components';
 import { PluginsIcon } from '@canopy/ui-shared/icons/AppIcons';
 import type { PluginPickerSelectionCopy } from '@canopy/ui-shared/lib';
 import { PluginSelector } from '../shared/PluginSelector';
@@ -8,12 +12,13 @@ import { SettingsRow } from './SettingsLayout';
 
 interface SettingsPluginPickerProps {
   label: string;
-  description: string;
+  description?: string;
   selections: ChatTabPluginSelections;
   onChange: (selections: ChatTabPluginSelections) => void;
   disabled?: boolean;
-  /** What selecting means in this picker; words only. */
+  loading?: boolean;
   selectionCopy?: PluginPickerSelectionCopy;
+  layout?: 'row' | 'wide';
 }
 
 function countSelections(selections: ChatTabPluginSelections): number {
@@ -31,14 +36,13 @@ export function SettingsPluginPicker({
   selections,
   onChange,
   disabled = false,
+  loading = false,
   selectionCopy,
+  layout = 'row',
 }: SettingsPluginPickerProps): JSX.Element {
   const [open, setOpen] = useState(false);
   const [draft, setDraft] = useState<ChatTabPluginSelections>(selections);
 
-  // Keep the draft in sync with the latest selections whenever the modal is
-  // closed; opening clones the current selections so the user starts editing
-  // from the persisted state.
   useEffect(() => {
     if (!open) setDraft(selections);
   }, [open, selections]);
@@ -57,33 +61,51 @@ export function SettingsPluginPicker({
     setOpen(false);
   }
 
+  const summaryText = <span className="text-xs fg-secondary">{summary}</span>;
+  const openButton = (
+    <Button
+      size="compact"
+      variant="secondary"
+      disabled={disabled}
+      onClick={() => setOpen(true)}
+      aria-label="Plugins"
+    >
+      <PluginsIcon size="sm" aria-hidden="true" />
+      Plugins
+    </Button>
+  );
   return (
     <>
-      <SettingsRow
-        label={label}
-        description={description}
-        control={
-          <>
-            <span className="text-xs fg-secondary">{summary}</span>
-            <Button
-              size="compact"
-              variant="secondary"
-              disabled={disabled}
-              onClick={() => setOpen(true)}
-              aria-label="Plugins"
-            >
-              <PluginsIcon size="sm" aria-hidden="true" />
-              Plugins
-            </Button>
-          </>
-        }
-      />
+      {layout === 'wide' ? (
+        <SettingsRow
+          label={label}
+          description={description}
+          controlLoading={loading}
+          control={
+            <div className="w-72 max-w-full">
+              <SettingsFieldButton
+                aria-label={`${label}: ${summary}`}
+                disabled={disabled}
+                onClick={() => setOpen(true)}
+              >
+                {summary}
+              </SettingsFieldButton>
+            </div>
+          }
+        />
+      ) : (
+        <SettingsRow
+          label={label}
+          description={description}
+          control={
+            <>
+              {summaryText}
+              {openButton}
+            </>
+          }
+        />
+      )}
 
-      {/* The shared dialog portals to the page body, so it is never a row
-          of the settings group it opens from (the group pads and divides
-          every direct child). The selector's short list form: a setting
-          picks a few items, so it gets a search and a tick list, not the
-          Plugins table. The list blocks its rows from session replay. */}
       {open && (
         <DialogModal
           inset="flush"

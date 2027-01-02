@@ -5,6 +5,7 @@ import {
   MAX_SHARED_RUN_COMMENT_BODY_LENGTH,
   MAX_SHARED_RUN_COMMENT_THREADS,
   MAX_SHARED_RUN_COMMENTS_PER_THREAD,
+  RUN_SHARE_SCOPES,
 } from '../../../runs';
 import {
   CanopyStreamCursorSchema,
@@ -26,36 +27,11 @@ import {
 import { PUBLICATION_GRANTS, PublicationSchema } from './operations';
 import { PUBLICATION_SHARE_ERROR_CODES } from './plan-sharing';
 
-/*
- * A shared run's comment threads (CAN-4169). `markSeen` advances the local
- * seen marker that drives the unread badge; comment bodies stay hosted. A
- * shared run's `publicationId` is its `clientLocalRunId`, the UUIDv5 desktop
- * derives from the chat and the hosted runs routes accept. The keyed
- * envelope carries `_meta.idempotencyKey`, as core.plan's writes do.
- *
- * `list`, `create`, `reply` and `update` match desktop's runs:comments:list,
- * create, reply and setStatus channels, which name the shared chat rather
- * than its publication (CAN-4169 PR 3b).
- *
- * `watch`, `unwatch`, `poll` and `events` (CAN-10301 A2): core-daemon keeps
- * the device's registry of watched shared runs and polls their comments; a
- * share watches its run, an unshare stops, focus asks for an early poll, and
- * `events` streams each observed change, which desktop relays as
- * runs:comments:updated.
- *
- * `core.publication.run.unshare` (CAN-9910): desktop's runs:unshare. The
- * daemon deletes the hosted run and ends its watch in one call.
- */
-
 const RevisionSchema = PublicationSchema.shape.revision;
 
 export const PublicationCommentMarkSeenParamsSchema = z.strictObject({
   publicationId: PublicationSchema.shape.publicationId,
   throughRevision: RevisionSchema,
-  /**
-   * The hosted run the caller saw. When the chat has been shared again since,
-   * nothing is written (CAN-10301 A2 review 5). Optional for older callers.
-   */
   externalId: z.string().min(1).max(512).optional(),
 });
 export type PublicationCommentMarkSeenParams = z.output<
@@ -77,7 +53,6 @@ export const CORE_PUBLICATION_COMMENT_INSTRUCTION_DEFINITIONS =
       params: PublicationCommentMarkSeenParamsSchema,
       result: PublicationCommentMarkSeenResultSchema,
       error: CanopyErrorPayloadSchema.extend({
-        // `not_found`: this core watches no shared run with that id.
         code: z.enum([PUBLICATION_SHARE_ERROR_CODES.NOT_FOUND]).optional(),
         retry: CanopyKeyedRetryDirectiveSchema,
       }),
@@ -86,9 +61,6 @@ export const CORE_PUBLICATION_COMMENT_INSTRUCTION_DEFINITIONS =
     }),
   });
 
-// The hosted route's checks (apps/web/src/lib/runs/run-comments.ts): a body
-// with a non-whitespace character, and an anchor naming the whole run or one
-// message by an opaque id.
 const CommentBodySchema = z
   .string()
   .max(MAX_SHARED_RUN_COMMENT_BODY_LENGTH)
@@ -113,18 +85,12 @@ const CommentAnchorSchema = z.discriminatedUnion('kind', [
 
 const ThreadStatusSchema = z.enum(['open', 'resolved']);
 
-// Desktop's validateCommentThreadId: server-minted (`web:<uuid>` today) and
-// bounded by the hosted VarChar(128) column.
 const ThreadIdSchema = z
   .string()
   .min(1)
   .max(128)
   .regex(/^[A-Za-z0-9:_-]+$/);
 
-// A shared run's comment state, built from the hosted run detail. The
-// detail's diff (up to 5 MiB), transcript, messages and plans never cross: the
-// renderer relay caps a reply at 1 MiB. `anchorText` previews the message a
-// thread is anchored to, whitespace collapsed and cut to 256 characters.
 const SharedRunCommentSchema = z.strictObject({
   id: z.string(),
   author: z.strictObject({
@@ -148,11 +114,6 @@ export const SharedRunCommentThreadSchema = z.strictObject({
     .max(MAX_SHARED_RUN_COMMENTS_PER_THREAD),
 });
 
-/**
- * The hosted run detail fields the comment state reads. Every other field of
- * the detail passes unread; a detail missing one of these is not a run's
- * comments.
- */
 export const SharedRunCommentDetailSchema = z.object({
   messages: z.array(z.object({ messageId: z.string(), text: z.string() })),
   commentThreads: z.array(
@@ -181,6 +142,7 @@ export const SharedRunCommentDetailSchema = z.object({
   ),
   commentRevision: z.number(),
   viewerUserId: z.string().nullable(),
+  author: z.object({ userId: z.string().nullable() }).optional(),
 });
 export type SharedRunCommentDetail = z.output<
   typeof SharedRunCommentDetailSchema
@@ -197,16 +159,12 @@ export type SharedRunCommentState = z.output<
   typeof SharedRunCommentStateSchema
 >;
 
-/** The project, worktree and chat id charset (`validateId`). */
 const SlugSchema = z
   .string()
   .min(1)
   .max(512)
   .regex(/^[a-z0-9][a-z0-9-]*$/);
 
-// The shared chat, as desktop's runs:comments channels name it: the core
-// resolves its hosted run from the chat's share metadata, and registers a run
-// shared before comments existed on its first list.
 const ChatParams = {
   projectId: SlugSchema,
   worktreeId: SlugSchema,
@@ -216,7 +174,6 @@ const ChatParams = {
 export const PublicationCommentListParamsSchema = z.strictObject(ChatParams);
 
 export const PublicationCommentListResultSchema = z.strictObject({
-  // null: the chat is not shared, or the hosted service has no comments.
   comments: SharedRunCommentStateSchema.nullable(),
   lastSeenCommentRevision: RevisionSchema,
 });
@@ -257,13 +214,8 @@ const comment = {
 } as const;
 
 export const PUBLICATION_COMMENT_ERROR_CODES = {
-  // resource_exhausted, retry never: the hosted thread or comment cap (429).
   LIMIT_REACHED: 'core.publication.commentLimitReached',
-  // conflict, retry same_idempotency_key after a delay: the hosted write lost
-  // its serializable retries and rolled back (409).
   WRITE_CONTENDED: 'core.publication.commentWriteContended',
-  // unavailable, retry never: the hosted request left the process and may
-  // have landed (a timeout, reset or unreadable reply).
   SEND_UNCERTAIN: 'core.publication.commentSendUncertain',
 } as const;
 
@@ -274,17 +226,11 @@ const ErrorBase = CanopyErrorPayloadSchema.pick({
 });
 const NEVER = z.strictObject({ kind: z.literal('never') });
 const SAME_KEY = CanopyRetryDirectiveSchema.options[2];
-// A contended write is resent under its key only after a delay.
 const SAME_KEY_AFTER_DELAY = z.strictObject({
   kind: z.literal('same_idempotency_key'),
   delayMs: z.number().int().positive().max(86_400_000),
 });
 
-// The hosted writes take no idempotency key, so each refusal is one variant
-// with one retry, and no two variants overlap: a request that may have been
-// sent is never retried, the cap is final, a contended write is retried under
-// its key, and a reused key is not. A plain `unavailable` is the dispatcher's
-// own refusal before anything is sent (a draining or closed runtime).
 const CommentWriteErrorSchema = z.union([
   ErrorBase.extend({ kind: z.literal('unavailable'), retry: SAME_KEY }),
   ErrorBase.extend({
@@ -323,7 +269,6 @@ export const CORE_PUBLICATION_COMMENT_QUERY_DEFINITIONS =
         retry: CanopyQueryRetryDirectiveSchema,
       }),
       idempotency: 'inherent',
-      // It reads a local chat's share metadata: plus workspace.read.
       requiredGrants: [PUBLICATION_GRANTS.read, 'core.workspace.read'],
     }),
   });
@@ -336,7 +281,6 @@ export const CORE_PUBLICATION_COMMENT_THREAD_INSTRUCTION_DEFINITIONS =
       result: PublicationCommentMutationResultSchema,
       error: CommentWriteErrorSchema,
       idempotency: 'keyed',
-      // Named by a local chat, as the list is: plus workspace.write.
       requiredGrants: [PUBLICATION_GRANTS.write, 'core.workspace.write'],
     }),
     'core.publication.comment.reply': defineCanopyInstruction({
@@ -345,7 +289,6 @@ export const CORE_PUBLICATION_COMMENT_THREAD_INSTRUCTION_DEFINITIONS =
       result: PublicationCommentMutationResultSchema,
       error: CommentWriteErrorSchema,
       idempotency: 'keyed',
-      // Named by a local chat, as the list is: plus workspace.write.
       requiredGrants: [PUBLICATION_GRANTS.write, 'core.workspace.write'],
     }),
     'core.publication.comment.update': defineCanopyInstruction({
@@ -354,7 +297,6 @@ export const CORE_PUBLICATION_COMMENT_THREAD_INSTRUCTION_DEFINITIONS =
       result: PublicationCommentMutationResultSchema,
       error: CommentWriteErrorSchema,
       idempotency: 'keyed',
-      // Named by a local chat, as the list is: plus workspace.write.
       requiredGrants: [PUBLICATION_GRANTS.write, 'core.workspace.write'],
     }),
   });
@@ -365,27 +307,81 @@ const WatchErrorSchema = CanopyErrorPayloadSchema.omit({ code: true }).extend({
 
 export const PublicationCommentWatchParamsSchema = z.strictObject({
   ...ChatParams,
-  /** The hosted run's id (`SharedRun.externalId`) as of the share. */
   externalId: z.string().min(1).max(512),
 });
 
 export const PublicationCommentUnwatchParamsSchema = z.strictObject(ChatParams);
 
-/** The shared chat whose hosted run `core.publication.run.unshare` deletes. */
 export const PublicationRunUnshareParamsSchema = z.strictObject(ChatParams);
 
 export const PublicationRunUnshareResultSchema = z.strictObject({
-  /** False when the Cloud had no such run for this account (its 404). */
   unshared: z.boolean(),
 });
 export type PublicationRunUnshareResult = z.output<
   typeof PublicationRunUnshareResultSchema
 >;
 
+export const PublicationRunShareParamsSchema = z.strictObject({
+  ...ChatParams,
+  shareScope: z.enum(RUN_SHARE_SCOPES),
+  teamId: z.string().min(1).max(256).optional(),
+  organizationId: z.string().min(1).max(256).optional(),
+  selectedOrganizationId: z.string().min(1).max(256).nullable(),
+  preserveExistingOwner: z.boolean().optional(),
+});
+export type PublicationRunShareParams = z.output<
+  typeof PublicationRunShareParamsSchema
+>;
+
+const RetentionDaysSchema = z.number().int().min(1).max(365);
+const OrganizationNamesSchema = z.array(z.string().max(256)).max(64);
+
+export const PublicationRunShareResultSchema = z.discriminatedUnion('status', [
+  z.strictObject({
+    status: z.literal('shared'),
+    externalId: z.string().min(1).max(512),
+  }),
+  z.strictObject({
+    status: z.literal('no-activity'),
+    auditRetentionDays: RetentionDaysSchema,
+  }),
+  z.strictObject({
+    status: z.enum(['blocked-by-org-policy', 'blocked-by-org-billing']),
+    auditRetentionDays: RetentionDaysSchema,
+    organizationNames: OrganizationNamesSchema,
+  }),
+]);
+export type PublicationRunShareResult = z.output<
+  typeof PublicationRunShareResultSchema
+>;
+
+export const PublicationRunShareFailureSchema = z.strictObject({
+  writeSent: z.boolean(),
+  cloud: z
+    .strictObject({
+      code: z.enum([
+        'missing-api-key',
+        'network-error',
+        'http-error',
+        'invalid-response',
+        'unsupported-capability',
+      ]),
+      message: z.string().max(4_096),
+      status: z.number().int().optional(),
+      serverCode: z.string().max(256).optional(),
+      serverReason: z.string().max(256).optional(),
+      requestId: z.string().max(256).optional(),
+      retryAfterMs: z.number().nonnegative().optional(),
+      validated: z.boolean(),
+    })
+    .optional(),
+});
+export type PublicationRunShareFailure = z.output<
+  typeof PublicationRunShareFailureSchema
+>;
+
 export const CORE_PUBLICATION_COMMENT_WATCH_INSTRUCTION_DEFINITIONS =
   defineCanopyInstructionRegistry('core', {
-    // Watch (or re-watch) a shared run: a new hosted run starts with nothing
-    // seen; the same run keeps its seen and unread state.
     'core.publication.comment.watch': defineCanopyInstruction({
       ...comment,
       params: PublicationCommentWatchParamsSchema,
@@ -394,7 +390,6 @@ export const CORE_PUBLICATION_COMMENT_WATCH_INSTRUCTION_DEFINITIONS =
       idempotency: 'inherent',
       requiredGrants: [PUBLICATION_GRANTS.write],
     }),
-    // Stop watching: `removed` is false when the chat was not watched.
     'core.publication.comment.unwatch': defineCanopyInstruction({
       ...comment,
       params: PublicationCommentUnwatchParamsSchema,
@@ -403,11 +398,6 @@ export const CORE_PUBLICATION_COMMENT_WATCH_INSTRUCTION_DEFINITIONS =
       idempotency: 'inherent',
       requiredGrants: [PUBLICATION_GRANTS.write],
     }),
-    // Poll the watched runs soon, as when the app gains focus: `started` is
-    // false when a poll ran within the last minute or is running now. It
-    // stays 'inherent' (CAN-10301 A3): a repeat inside that minute starts
-    // nothing, so a key adds no safety, and the dispatcher would refuse the
-    // key-less call every earlier desktop sends.
     'core.publication.comment.poll': defineCanopyInstruction({
       ...comment,
       params: z.strictObject({}),
@@ -416,11 +406,14 @@ export const CORE_PUBLICATION_COMMENT_WATCH_INSTRUCTION_DEFINITIONS =
       idempotency: 'inherent',
       requiredGrants: [PUBLICATION_GRANTS.write],
     }),
-    // Stop sharing a chat's run (CAN-9910, desktop's runs:unshare): the
-    // hosted run is hard-deleted by the chat's clientLocalRunId as the
-    // caller's expected account, then the chat stops being watched, so the
-    // registry's single writer also ends the watch. 'inherent': the delete is
-    // keyed by the chat, and a repeat answers `unshared: false`.
+    'core.publication.run.share': defineCanopyInstruction({
+      ...comment,
+      params: PublicationRunShareParamsSchema,
+      result: PublicationRunShareResultSchema,
+      error: WatchErrorSchema,
+      idempotency: 'inherent',
+      requiredGrants: [PUBLICATION_GRANTS.write],
+    }),
     'core.publication.run.unshare': defineCanopyInstruction({
       ...comment,
       params: PublicationRunUnshareParamsSchema,
@@ -431,14 +424,8 @@ export const CORE_PUBLICATION_COMMENT_WATCH_INSTRUCTION_DEFINITIONS =
     }),
   });
 
-// Bounded strings, not slugs: a run watched under an older worktree id still
-// reports under the current one, whatever form that takes.
 const EventIdSchema = z.string().min(1).max(512);
 
-/**
- * One watched run's comments changed: desktop's RunCommentsUpdatedEvent.
- * `ownCommentsOnly`: every new comment is the viewer's own, so no notice.
- */
 export const PublicationCommentEventSchema = z.strictObject({
   projectId: EventIdSchema,
   worktreeId: EventIdSchema,
@@ -455,8 +442,6 @@ export type PublicationCommentEvent = z.output<
 
 export const CORE_PUBLICATION_COMMENT_STREAM_DEFINITIONS =
   defineCanopyStreamRegistry('core', {
-    // Live only: a subscriber sees changes polled after it opens; the list
-    // and the registry hold the state.
     'core.publication.comment.events': defineCanopyStream({
       ...comment,
       params: z.strictObject({

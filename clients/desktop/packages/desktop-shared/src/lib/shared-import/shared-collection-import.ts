@@ -16,10 +16,6 @@ export interface SharedCollectionMemberFailure {
   label: string;
   required: boolean;
   message: string;
-  /**
-   * What the member threw, for the caller to record. A failure main already
-   * recorded carries that record as its `appError`.
-   */
   error?: unknown;
 }
 
@@ -34,7 +30,6 @@ export interface SharedCollectionImportSource {
   customSkills: Array<SharedSkillImportSource & { id: string }>;
 }
 
-/** Resolve every member independently; one broken member never aborts import. */
 export async function resolveSharedCollectionImport(
   port: SharedImportPort,
   detail: SharedCollectionImportSource,
@@ -79,7 +74,6 @@ export async function resolveSharedCollectionImport(
             port,
             item.marketplace,
             item.plugin_name,
-            // CAN-10044 rule C7: a pinned member installs its commit or fails.
             {
               onProgress,
               ...(item.revision === undefined
@@ -136,7 +130,6 @@ export async function resolveSharedCollectionImport(
   return { skills, plugins, failures };
 }
 
-/** A Collection member, or an environment requirement, that didn't land. */
 export interface SharedCollectionUnavailableItem {
   name: string;
   reason: string;
@@ -152,11 +145,6 @@ const MEMBER_INCOMPLETE =
 const REQUIREMENT_UNMET =
   "This isn't set up on this computer yet. Set it up in Customize.";
 
-/**
- * Main words every shared-plugin failure without the plugin's address
- * (`installSharedPluginForCaller`, CAN-9986), so only that copy is shown.
- * Other messages can name a repository and get the fixed reason instead.
- */
 function memberReason(message: string): string {
   return message.startsWith("This plugin isn't installed") ||
     message === "This plugin's marketplace changed. Refresh it, then try again."
@@ -170,13 +158,6 @@ function memberLabel(item: SharedCollectionDocument['items'][number]): string {
     : item.skill_name;
 }
 
-/**
- * CAN-10026: what a shared Collection install reports. One entry per member
- * that wasn't installed and per unmet requirement (by id); the count is the
- * list's length. Package resource labels are parts of plugin members, which
- * install from their marketplace, so they are never counted. Without
- * failures (the members couldn't be linked) every member is listed.
- */
 export function summarizeSharedCollectionInstall(input: {
   items: SharedCollectionDocument['items'];
   failures?: readonly SharedCollectionMemberFailure[];

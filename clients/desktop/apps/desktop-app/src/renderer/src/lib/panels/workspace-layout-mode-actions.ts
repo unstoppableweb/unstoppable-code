@@ -18,20 +18,14 @@ import {
 } from './minimal-layout-defaults';
 import { DEFAULT_TERMINAL_GROUP_ID } from './panel-group-ids';
 
-/** Worktrees with a mode transition in flight. */
 const pendingTransitions = new Set<string>();
 
-/** Whether a mode transition for this worktree has not settled yet. */
 export function isWorkspaceLayoutModeTransitionPending(
   worktreeKey: string,
 ): boolean {
   return pendingTransitions.has(worktreeKey);
 }
 
-/**
- * Applies the per-worktree mode transition used by the layout controls and
- * persists it as the worktree's own mode.
- */
 export async function setWorkspacePanelLayoutMode(
   worktreeKey: string,
   mode: WorkspaceLayoutMode,
@@ -47,12 +41,6 @@ export async function setWorkspacePanelLayoutMode(
   }
 }
 
-/**
- * The Advanced transition only changes policy. The Minimal transition first
- * folds auxiliary windows into the main grid, then atomically applies the
- * fixed three-section plan and commits the policy, rolling the layout family
- * back if any step fails.
- */
 async function runTransition(
   worktreeKey: string,
   mode: WorkspaceLayoutMode,
@@ -110,9 +98,6 @@ async function runTransition(
         throw new Error('auxiliary adoption failed');
       }
     }
-    // Minimal opens on Chat alone; the user reveals the Side
-    // Panel or Bottom Drawer when they want them. This runs only for a
-    // switch the user asked for, never because early access turned on.
     const target = usesSimplifiedMinimalDefaults(worktreeKey)
       ? hideOptionalMinimalRegions(plan.layout)
       : plan.layout;

@@ -25,16 +25,6 @@ function isMarkdownPath(path: string): boolean {
   return /\.(md|markdown)$/i.test(path.trim());
 }
 
-/**
- * Inline report renderer for the pipeline Summary view. Always renders the
- * report(s) when present (no expand/collapse): a `.md` text report is rendered
- * with the markdown renderer, anything else (plain-text or JSON reports) is
- * rendered as preformatted plain text.
- *
- * With `archivedSource` set, report content is read through the
- * container-scoped `window.api.archivedContainers` transport instead of the
- * live `window.pipelines` API (archived executions no longer exist there).
- */
 export function PipelineReportView({
   executionId,
   reportOutputs,

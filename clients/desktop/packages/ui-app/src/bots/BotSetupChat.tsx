@@ -1,19 +1,5 @@
 'use client';
 
-/**
- * The conversational New Bot setup's pieces (CAN-10617), shown in the new
- * Bot's own chat; the host renders the real chat surface around them.
- *
- * - `BotSetupStep`: one numbered step, its circle in the gutter left of the
- *   Bot's line, a check once answered.
- * - `BotSetupCard`: the Bot's first card. A large avatar with a "+" opens
- *   the Bot icon picker; under it, the onboarding bot step's own identity
- *   form (`OnboardingBotIdentity`); then Continue.
- * - `BotNamedHeader`: the card once named, as a compact header.
- * - `BotTemplateBubbles`: the templates as the onboarding first-job step's
- *   bubbles (`RoleBubbles`), all of them.
- * - `BotCreateProposalCard`: a chat's create proposal, which opens the setup.
- */
 import {
   useEffect,
   useId,
@@ -43,10 +29,8 @@ import {
 } from '@canopy/ui-shared/components';
 import { TranscriptCard } from '@canopy/ui-shared/components/chat';
 import {
-  BotAvatarGenerate,
   BotGlyph,
   BotGlyphPicker,
-  BotImageUpload,
   type BotAvatarGenerator,
   type BotColorTheme,
 } from '@canopy/ui-shared/components/bots';
@@ -61,7 +45,6 @@ import { BotDraftGlyph } from './BotDraftGlyph';
 import { BotSetupEditButton } from './BotSetupEditButton';
 import { NEW_BOT_SETUP_COPY } from './bots-copy';
 
-/** The onboarding first-job step's bubble tuning. */
 const TEMPLATE_BUBBLES = {
   drift: 26,
   swirl: 0.16,
@@ -76,9 +59,7 @@ export interface BotSetupCardProps {
   readonly tileSeeds: readonly string[];
   readonly selectedTile: number | null;
   readonly theme: BotColorTheme | null;
-  /** A tile is being drawn or the identity saved, so Continue waits. */
   readonly busy: boolean;
-  /** Why the last save failed, under the card. */
   readonly error?: string | null;
   readonly rootRef: (element: HTMLDivElement | null) => void;
   readonly onNameChange: (name: string) => void;
@@ -90,7 +71,6 @@ export interface BotSetupCardProps {
   readonly onContinue: () => void;
 }
 
-/** The large avatar: dashed while it has none, with a "+" to pick one. */
 function AvatarPicker({
   glyph,
   onChange,
@@ -103,11 +83,6 @@ function AvatarPicker({
   const anchorRef = useRef<HTMLButtonElement>(null);
   const [open, setOpen] = useState(false);
   const id = useId();
-  const use = (next: BotGlyphValue): void => {
-    onChange(next);
-    setOpen(false);
-  };
-  // The avatar shows what the card holds; the "+" on it is the control.
   return (
     <span
       className="relative inline-flex shrink-0"
@@ -116,7 +91,7 @@ function AvatarPicker({
       {glyph.kind === 'default' ? (
         <BotDraftGlyph size="xl" />
       ) : (
-        <BotGlyph value={glyph} size="xl" emojiTile={false} />
+        <BotGlyph value={glyph} size="xl" />
       )}
       <Tooltip label={NEW_BOT_SETUP_COPY.chooseAvatar} suppressed={open}>
         <Button
@@ -148,20 +123,10 @@ function AvatarPicker({
         <div data-canopy-escape-boundary="true">
           <BotGlyphPicker
             value={glyph}
-            onChange={onChange}
-            initialTab="bot"
-            extraPanels={{
-              ...(generateAvatar === undefined
-                ? {}
-                : {
-                    generate: (
-                      <BotAvatarGenerate
-                        generate={generateAvatar}
-                        onUse={use}
-                      />
-                    ),
-                  }),
-              upload: <BotImageUpload onUse={use} />,
+            generateAvatar={generateAvatar}
+            onChange={(next): void => {
+              onChange(next);
+              if (next.kind === 'image') setOpen(false);
             }}
           />
         </div>
@@ -170,12 +135,10 @@ function AvatarPicker({
   );
 }
 
-/** The Bot's first card: its avatar, name and tiles, then Continue. */
 export function BotSetupCard(props: BotSetupCardProps): JSX.Element {
   const root = useRef<HTMLDivElement | null>(null);
   const { rootRef } = props;
   useEffect(() => {
-    // The cursor starts in the name.
     root.current
       ?.querySelector<HTMLInputElement>('[data-testid=onboarding-bot-name]')
       ?.focus();
@@ -189,9 +152,7 @@ export function BotSetupCard(props: BotSetupCardProps): JSX.Element {
           <AvatarPicker
             glyph={props.glyph}
             onChange={props.onGlyphChange}
-            {...(props.generateAvatar === undefined
-              ? {}
-              : { generateAvatar: props.generateAvatar })}
+            generateAvatar={props.generateAvatar}
           />
           <span
             className={`min-w-0 truncate font-medium ${named ? `fg-primary ${REPLAY_MASK_CLASS}` : 'fg-tertiary'}`}
@@ -235,7 +196,6 @@ export function BotSetupCard(props: BotSetupCardProps): JSX.Element {
   );
 }
 
-/** The first card once named: the avatar and name. */
 export function BotNamedHeader({
   name,
   glyph,
@@ -243,7 +203,6 @@ export function BotNamedHeader({
 }: {
   readonly name: string;
   readonly glyph: BotGlyphValue;
-  /** Re-opens the first card; absent, no pencil. */
   readonly onEdit?: () => void;
 }): JSX.Element {
   return (
@@ -274,17 +233,10 @@ function templateIcon(template: BotTemplate): ChoiceBubble['icon'] {
   return ({ size }) => <Icon size={size ?? 16} exactSize aria-hidden />;
 }
 
-/** The bubble box never gets smaller than this, nor larger than the max. */
 const BUBBLES_MIN_HEIGHT = 300;
 const BUBBLES_MAX_HEIGHT = 560;
-/** Room kept between the bubbles and the bottom of the transcript. */
 const BUBBLES_BOTTOM_GAP = 16;
 
-/**
- * The height that fills the transcript's free space below `element`, so the
- * bubbles gather in the middle of it rather than leaving a gap above the
- * composer. Bounded, so a short window scrolls instead of squashing them.
- */
 function useFreeHeight(element: HTMLDivElement | null): number {
   const [height, setHeight] = useState(BUBBLES_MIN_HEIGHT);
   useEffect(() => {
@@ -317,12 +269,10 @@ function useFreeHeight(element: HTMLDivElement | null): number {
   return height;
 }
 
-/** The templates, as the onboarding first-job step's bubbles: all of them. */
 export function BotTemplateBubbles({
   templates,
   onPick,
 }: {
-  /** The templates this host offers, in order. */
   readonly templates: readonly BotTemplate[];
   readonly onPick: (templateId: BotTemplateId) => void;
 }): JSX.Element {
@@ -358,11 +308,6 @@ export function BotTemplateBubbles({
 
 export type BotSetupStepState = 'current' | 'answered';
 
-/**
- * The top that centres the marker on the first line box of the step's
- * first text (the Bot's line), read from the laid-out text, so it holds at
- * any font size or line height.
- */
 function useFirstLineCentre(
   group: HTMLDivElement | null,
   marker: HTMLSpanElement | null,
@@ -383,8 +328,6 @@ function useFirstLineCentre(
       if (text === null) return;
       const range = document.createRange();
       range.selectNodeContents(text);
-      // The first line's box: half-leading sits evenly above and below the
-      // glyphs, so its centre is the line box's centre at any line height.
       const line = range.getClientRects()[0];
       if (line === undefined) return;
       const centre =
@@ -399,11 +342,6 @@ function useFirstLineCentre(
   return top;
 }
 
-/**
- * One setup step: the Bot's line and the person's answer, with its number in
- * a circle in the gutter left of the text line (a filled check once
- * answered), centred on the Bot line's first line.
- */
 export function BotSetupStep({
   number,
   state,
@@ -425,8 +363,6 @@ export function BotSetupStep({
       data-testid={testId}
       data-step-state={state}
     >
-      {/* The 20px step marker, 6px left of the text line (12px in from the
-          column): outside the content edge. */}
       <span
         ref={setMarker}
         aria-hidden
@@ -452,12 +388,6 @@ export function BotSetupStep({
   );
 }
 
-/**
- * A chat's "make me a Bot" proposal (`bots.propose` create, CAN-10626) as one
- * compact card: the suggested avatar, name and job, and Set up, which opens
- * the same New Bot setup as the sidebar's +, prefilled. Once the proposal
- * made its Bot, the card opens that Bot instead.
- */
 export function BotCreateProposalCard({
   name,
   glyph,
@@ -468,7 +398,6 @@ export function BotCreateProposalCard({
   readonly name: string | null;
   readonly glyph: BotGlyphValue | null;
   readonly job: string | null;
-  /** The proposal made its Bot: the button opens it. */
   readonly applied: boolean;
   readonly onAction: () => void;
 }): JSX.Element {

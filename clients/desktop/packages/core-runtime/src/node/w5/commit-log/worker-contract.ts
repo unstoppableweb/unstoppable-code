@@ -29,60 +29,19 @@ import type {
 import type { W5CommitLogErrorCode, W5CommitRefusal } from './errors';
 import { isRecord } from './is-record';
 
-/*
- * Private, same-process message contract between the W5 commit log host on the
- * Electron main thread and the worker thread that holds the commit log's only
- * connection (CAN-3805). It carries commit log calls and their outcomes; what
- * a write commits stays with the W5 repositories.
- */
-
-/** The `workerData` the host starts the worker with. */
 export interface W5CommitLogWorkerData {
-  /** The commit log database. */
   dbPath: string;
-  /** The W5 data root; every file a commit writes must be inside it. */
   root: string;
-  /**
-   * The Canopy data root holding `root` and the database's folder; the worker
-   * makes every folder up to it durable before `ready`. Absent: `root`, and
-   * the database's folder is not covered.
-   */
   dataRoot?: string;
-  /**
-   * The realpath of `root`, which the host's first worker resolves before it
-   * is ready and the host passes to every worker after, so a restart never
-   * re-anchors it. Windows capture confines reads to it and refuses without it.
-   */
   captureRoot?: string;
   healCleanConflictOperations?: readonly string[];
-  /**
-   * The longest a read waits in the worker for writes to settle before it
-   * refuses as `overloaded` (CAN-5589); under the host's request bound, so
-   * the host never retires a worker over a waiting read. Default 10 s.
-   */
   readWaitMs?: number;
 }
 
-/**
- * What `W5CommitLogHost` starts each worker with: the portable data plus the
- * fields only a host's worker entry reads. The portable body ignores them.
- */
 export interface W5CommitLogHostWorkerData extends W5CommitLogWorkerData {
-  /** win32: the native addon the entry loads its handle-confined reader from. */
   readonly confinementAddon?: string;
 }
 
-/**
- * `recoveryReport` returns what launch recovery found when the worker opened
- * the log; `commit` commits a change and writes its files before answering;
- * `revision` reads one resource's revision; `lookupReceipt` admits a keyed
- * attempt without effects; `reserve` durably names it before uncertain effects; `snapshot` reads the verified
- * backup position after file recovery.
- *
- * `resolveRecovery`, `retryRecoveryRequiredCommit` and
- * `abandonRecoveryRequiredCommit` are for offline maintenance's cold host
- * only (RX1); nothing else sends them.
- */
 export type W5CommitLogMethod =
   | 'recoveryReport'
   | 'commit'
@@ -98,25 +57,16 @@ export type W5CommitLogMethod =
   | 'retryRecoveryRequiredCommit'
   | 'abandonRecoveryRequiredCommit';
 
-/** What one commit request did. */
 export type W5CommitOutcome =
-  /** A keyed request seen before: its saved outcome, with no new effect. */
   | { status: 'replayed'; commitId: number; outcome: unknown }
-  /** Already completed; the saved outcome expired, so no effect is repeated. */
   | { status: 'replay-expired'; commitId: number }
-  /** Committed and written to its files. */
   | { status: 'applied'; commitId: number; revisions: Record<string, number> }
-  /** Recorded and abandoned without writing files; revision advances stay. */
   | {
       status: 'conflict';
       commitId: number;
       revisions: Record<string, number>;
       conflicts: W5FileConflict[];
     }
-  /**
-   * Committed, but its files could not be brought up to date; the commit
-   * waits for manual recovery and blocks later changes to those files.
-   */
   | {
       status: 'recovery-required';
       commitId: number;
@@ -124,27 +74,14 @@ export type W5CommitOutcome =
       apply: Extract<W5ApplyResult, { status: 'recovery-required' }>;
     };
 
-/**
- * What retrying a commit awaiting recovery did, in the same request. Unlike
- * {@link W5CommitOutcome} it carries no revisions: the log keeps none per
- * commit, and a retry advances none.
- */
 export type W5RecoveryRetryOutcome =
-  /** Its files were brought up to date and it now counts as applied. */
   | { status: 'applied'; commitId: number }
-  /** Its files still match neither side; it waits for recovery again. */
   | {
       status: 'recovery-required';
       commitId: number;
       apply: Extract<W5ApplyResult, { status: 'recovery-required' }>;
     };
 
-/**
- * A failure the worker reports. The commit log's own errors keep their code
- * or refusal reason. `malformed` is a request the worker rejected before
- * running it; `failed` is any other failure, with a fixed message, after
- * which a commit may or may not have been made.
- */
 export type W5CommitLogWorkerError =
   | ({
       kind: 'log';
@@ -162,31 +99,35 @@ export type W5CommitLogWorkerError =
     }
   | { kind: 'malformed'; message: string }
   | { kind: 'failed'; message: string }
-  /** A read that waited past its bound for writes to settle; it changed nothing. */
   | { kind: 'overloaded'; message: string };
 
-/**
- * Host to worker. Writes go one at a time, in FIFO order; reads (`capture`,
- * `revision`, `recoveryReport`) can be sent beside them (CAN-5589).
- */
 export interface W5CommitLogRequest {
   id: number;
   method: W5CommitLogMethod;
   args: readonly unknown[];
 }
 
-/** Worker to host: the outcome of the request with the same `id`. */
 export type W5CommitLogResponse =
   | { id: number; ok: true; result: unknown }
   | { id: number; ok: false; error: W5CommitLogWorkerError };
 
-/**
- * Worker to host, sent once after the worker has opened the log and run
- * launch recovery, before any response. `ready` carries the capture root the
- * worker uses: the one it was started with, or the root's realpath it
- * resolved, absent if that failed.
- */
+export const W5_WORKER_STARTUP_STEPS = [
+  'open_log',
+  'upgrade_schema',
+  'prepare_folders',
+  'recover_commits',
+  'compact',
+  'read_recovery',
+  'anchor_root',
+] as const;
+export type W5WorkerStartupStep = (typeof W5_WORKER_STARTUP_STEPS)[number];
+export type W5StartupStep = 'start_thread' | 'load_code' | W5WorkerStartupStep;
+
+export const w5ClockMs = (): number =>
+  Number(process.hrtime.bigint() / 1_000n) / 1_000;
+
 export type W5CommitLogStartupMessage =
+  | { type: 'step'; step: W5WorkerStartupStep; atMs: number }
   | { type: 'ready'; captureRoot?: string }
   | { type: 'openFailed'; error: W5CommitLogWorkerError };
 
@@ -301,6 +242,12 @@ export function isW5CommitLogStartupMessage(
 ): value is W5CommitLogStartupMessage {
   if (!isRecord(value)) return false;
   if (value.type === 'ready') return isOptionalPath(value.captureRoot);
+  if (value.type === 'step')
+    return (
+      W5_WORKER_STARTUP_STEPS.some((step) => step === value.step) &&
+      typeof value.atMs === 'number' &&
+      Number.isFinite(value.atMs)
+    );
   return value.type === 'openFailed' && isWorkerError(value.error);
 }
 
@@ -324,7 +271,6 @@ function isRevisionMap(value: unknown): value is Record<string, number> {
 }
 
 export type W5HostRecoveryReport = W5RecoveryReport & {
-  /** Existing reservation records, for host lifecycle diagnostics and id admission. */
   reservations?: W5Reservation[];
 };
 
@@ -431,7 +377,6 @@ export function isW5RecoveryRetryOutcome(
   }
 }
 
-/** The `id` of a message, when it carries one a response can answer. */
 export function readW5CommitLogRequestId(value: unknown): number | undefined {
   return isRecord(value) && isRequestId(value.id) ? value.id : undefined;
 }
@@ -457,12 +402,10 @@ export function isW5ReceiptLookup(value: unknown): value is W5ReceiptLookup {
   }
 }
 
-/** Private worker reply for the backup's stable log position. */
 export function isW5BackupPosition(value: unknown): value is W5BackupPosition {
   return (
     isRecord(value) &&
     isW5Revision(value.commitId) &&
-    // The log's own schema; the backup compares it, the host does not.
     isW5Revision(value.schemaVersion) &&
     value.schemaVersion > 0 &&
     isRecord(value.revisions) &&

@@ -72,12 +72,6 @@ export function MonacoFileDiff({
       listeners.forEach((listener) => listener.dispose());
     };
   }, [editor, snapshot.identity.snapshotId, viewState]);
-  // @monaco-editor/react disposes a diff's text models before the widget
-  // that still shows them, which throws "TextModel got disposed before
-  // DiffEditorWidget model got reset" (CAN-6408). It keeps the models
-  // instead, and this lets the live widget go of them before disposing
-  // them. React runs this cleanup before the DiffEditor child's own, and
-  // after the view-state save above, which needs the models attached.
   useEffect(() => {
     if (!editor) return;
     const models = editor.getModel();
@@ -257,7 +251,6 @@ export function MonacoFileDiff({
       className={`${POSTHOG_REPLAY_BLOCK_CLASS} canopy-monaco-file-editor flex min-h-0 flex-1 flex-col`}
     >
       {snapshot.data.truncated && (
-        // The shared notice, worded as on the web (REG-3024).
         <div className="shrink-0 p-2">
           <DiffBoundNotice kind="oversized" className="shrink-0" />
         </div>
@@ -278,12 +271,6 @@ export function MonacoFileDiff({
             viewState.current.editor
           )
             instance.restoreViewState(viewState.current.editor);
-          // Monaco binds its global hover-delegate factory to the services of
-          // the last editor created; these inner editors' services die with the
-          // diff, so later suggest, menu or find widgets in any editor throw
-          // "InstantiationService has been disposed" (monaco-editor#5518). A
-          // plain editor rebinds the factory to the never-disposed root services.
-          // The diff editor's own onDidDispose never fires in Monaco 0.55.
           instance
             .getModifiedEditor()
             .onDidDispose(() =>

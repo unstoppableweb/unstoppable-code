@@ -11,32 +11,19 @@ import type { HelperInvocation } from '../ollama/helper-invocation';
 interface Ticket {
   request: HelperRouteRequest;
   invocation: HelperInvocation;
-  /** Redeemable more than once until the owning RPC settles. */
   reusable: boolean;
 }
 
 export interface HelperProxyTicketOptions {
-  /**
-   * One request that runs several helper attempts on the same candidate
-   * (commit messages: per repository, with a retry) redeems the same
-   * ticket for each. Each redemption must still match the exact request,
-   * and the route is released only when `send` settles.
-   */
   readonly reusable?: boolean;
 }
 
 const pending = new Map<string, Ticket>();
 
-/**
- * The owner retains the exact billing decision until the RPC settles. Only
- * the policy-checked host lookup can consume it. A dropped response, timeout
- * or disconnect revokes the underlying route even if release never arrives.
- */
 export async function withHelperProxyTicket<T>(
   request: HelperRouteRequest,
   invocation: HelperInvocation,
   send: (ticket: string) => Promise<T>,
-  /** Cancelling revokes the ticket and route at once, before the RPC settles. */
   signal?: AbortSignal,
   options: HelperProxyTicketOptions = {},
 ): Promise<T> {
@@ -64,6 +51,29 @@ export async function withHelperProxyTicket<T>(
   }
 }
 
+export function helperLeaseRoute(
+  leaseId: string,
+  invocation: HelperInvocation,
+): WorkerAgentHelperRouteLease {
+  const result = WorkerAgentHelperRouteLeaseSchema.safeParse({
+    leaseId,
+    harness: invocation.harness,
+    providerType: invocation.providerType,
+    source: invocation.source,
+    aiCreditsRouted: invocation.aiCreditsRouted,
+    ...(invocation.modelGatewayRouted && { modelGatewayRouted: true }),
+    ...(invocation.accountProxyRouted && { accountProxyRouted: true }),
+    ...(invocation.sdkModel && { sdkModel: invocation.sdkModel }),
+    ...(invocation.resolvedModel && {
+      resolvedModel: invocation.resolvedModel,
+    }),
+    ...(invocation.envOverride && { envOverride: invocation.envOverride }),
+    ...(invocation.codexConfig && { codexConfig: invocation.codexConfig }),
+  });
+  if (!result.success) throw new Error('The helper route cannot be leased.');
+  return result.data;
+}
+
 export function takeHelperProxyTicket(request: HelperRouteRequest): {
   route: WorkerAgentHelperRouteLease;
   waitForQuotaRecovery: HelperInvocation['waitForQuotaRecovery'];
@@ -83,28 +93,12 @@ export function takeHelperProxyTicket(request: HelperRouteRequest): {
   }
   if (!entry.reusable) pending.delete(proxyTicket);
   const invocation = entry.invocation;
-  const result = WorkerAgentHelperRouteLeaseSchema.safeParse({
-    leaseId: proxyTicket,
-    harness: invocation.harness,
-    providerType: invocation.providerType,
-    source: invocation.source,
-    aiCreditsRouted: invocation.aiCreditsRouted,
-    ...(invocation.modelGatewayRouted && { modelGatewayRouted: true }),
-    ...(invocation.accountProxyRouted && { accountProxyRouted: true }),
-    ...(invocation.sdkModel && { sdkModel: invocation.sdkModel }),
-    ...(invocation.resolvedModel && {
-      resolvedModel: invocation.resolvedModel,
-    }),
-    ...(invocation.envOverride && { envOverride: invocation.envOverride }),
-    ...(invocation.codexConfig && { codexConfig: invocation.codexConfig }),
-  });
-  if (!result.success || !isWorkerHelperProxyLease(result.data))
+  const route = helperLeaseRoute(proxyTicket, invocation);
+  if (!isWorkerHelperProxyLease(route))
     throw new Error('The helper route cannot be leased.');
   return {
-    route: result.data,
+    route,
     waitForQuotaRecovery: invocation.waitForQuotaRecovery,
-    // A reusable ticket's route outlives each redemption; the owning
-    // `withHelperProxyTicket` disposes it when its RPC settles.
     release: entry.reusable ? () => undefined : invocation.dispose,
   };
 }

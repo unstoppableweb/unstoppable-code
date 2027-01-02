@@ -1,34 +1,3 @@
-/**
- * Bot settings' routes for a custom Bot (CAN-7405, BOTS-26): the person's own
- * edit, delete and settings read and save from this computer's app window.
- *
- * - The sender must be the live main frame of one of this computer's app
- *   windows; a Remote Control bridge, another frame or any other page is
- *   refused before anything is read or written. Every channel is `blocked`
- *   for Remote Control, and no agent action, tool or CLI command maps to
- *   them. Agents propose Bot changes with `bots.propose`; only the person
- *   edits or deletes.
- * - Edits run `core.bots.update` and `core.bots.pins.set` as the person, at
- *   the revision the dialog shows: an edit made elsewhere meanwhile is
- *   refused, never overwritten.
- * - Delete runs the Bot deletion owner (BOTS-27, `bots/deletion`): refused
- *   while the Bot has a running chat; otherwise it stops everything else the
- *   Bot is doing (the BOTS-56 archive), turns off its schedules with a
- *   visible reason, moves its Tasks to Archived and deleted and writes the
- *   tombstone. A step that fails leaves the Bot active or archived, never
- *   half-deleted, and a retry finishes the job.
- * - CAN-9953: the same two settings channels read and set Always allow Bot
- *   changes, the one switch for every Bot, under the same checks.
- * - The default Bot is never deleted or read here, and its only edit is its
- *   avatar (CAN-10020): its name is fixed (D3), and its other settings keep
- *   their Orchestrator routes. Its own Bot mode is saved here like any
- *   Bot's, into the `appAdvisorBotMode` preference (CAN-10427).
- * - CAN-10204: a Bot mode save, with the Bot modes switch on, leaves the
- *   "Mode changed to … by you" row in the Bot's Primary chat before it is
- *   acknowledged (`bots/bot-mode-change-row.ts`). Mode saves of one Bot run
- *   one at a time, so rows land in the order the modes were saved.
- * - Bots off: nothing is read or written.
- */
 import type { IpcMainInvokeEvent } from 'electron';
 import { z } from 'zod';
 import { BotModeSchema, type BotMode } from '@canopy/protocol/bots/bot-mode';
@@ -38,12 +7,15 @@ import { normalizePluginSelections } from '@canopy/execution-engine/lib/plugin-s
 import type {
   BotAlwaysAllowView,
   BotDeleteFailureReason,
+  BotModeInForceView,
+  BotModeLimitView,
   BotPausedView,
   BotDeleteResponse,
   BotEditFailureReason,
   BotEditResponse,
   BotSettingsSaveResponse,
   BotSettingsView,
+  BotCheckInsView,
   BotTriggersView,
 } from '@canopy/desktop-shared/lib/bot-proposals';
 import { MAX_ARCHIVE_RETENTION_DAYS } from '@canopy/desktop-shared/lib/archive-retention';
@@ -58,10 +30,12 @@ import type {
 import {
   BOT_GRANTS,
   BOT_PLACEMENT_MAX_PINS,
+  BotActiveHoursSchema,
   BotDescriptionSchema,
   BotGlyphSchema,
   BotIdSchema,
   BotNameSchema,
+  BotSuggestionsPerDaySchema,
   type BotRecord,
   type BotUpdateParams,
   type CanopyCallerDescriptor,
@@ -78,6 +52,8 @@ import {
   type BotSettingsPatch,
 } from '../bots/bot-settings';
 import type { BotModeChangeRecorder } from '../bots/bot-mode-change-row';
+import { notifyBotWorkWritten } from '../bots/registry-change-events';
+import { recordBotCheckInsUpdate } from '../bots/work-telemetry';
 import type { BotPauseService } from '../bots/bot-pause';
 import { logMainProcessWarn } from '../lib/main-process-logging';
 import { BOT_CREATE_MAX_INSTRUCTIONS_LENGTH } from './bot-create';
@@ -88,10 +64,6 @@ const SETTINGS_UNREADABLE = {
   reason: 'settings_unreadable',
 } as const satisfies BotSettingsSaveResponse;
 
-/**
- * The person at this computer, as for New Bot: the registry's validation,
- * receipts and visibility apply unchanged. Archive needs its own grant.
- */
 const PERSON_CALLER: CanopyCallerDescriptor = {
   principalId: 'local-desktop-user',
   clientInstanceId: 'electron-main-bot-settings',
@@ -100,7 +72,6 @@ const PERSON_CALLER: CanopyCallerDescriptor = {
   grants: [BOT_GRANTS.read, BOT_GRANTS.write, BOT_GRANTS.archiveWrite],
 };
 
-/** CAN-10684: a move's one patch: always a scope, unpins only when any. */
 type BotMovePatch = Required<Pick<BotUpdateParams['patch'], 'ownerScope'>> &
   Pick<BotUpdateParams['patch'], 'unpin'>;
 
@@ -123,11 +94,6 @@ const editRequestSchema = z.strictObject({
     .array(z.string().min(1).max(512))
     .max(BOT_PLACEMENT_MAX_PINS)
     .optional(),
-  /**
-   * CAN-10684: move the Bot here (Move to…, or confirming where it belongs).
-   * Alone: no other field rides with it. Main stamps the basis, lower-cases
-   * the organization and unpins the projects outside it.
-   */
   ownerScope: z
     .discriminatedUnion('kind', [
       z.strictObject({ kind: z.literal('personal') }),
@@ -143,15 +109,27 @@ const deleteRequestSchema = z.strictObject({ botId: BotIdSchema });
 
 const loadRequestSchema = z.strictObject({ botId: customBotId });
 
-/** CAN-9953: the person's one switch for every Bot, so no Bot is named. */
 const alwaysAllowLoadSchema = z.strictObject({
   kind: z.literal('always_allow'),
 });
 
-/** CAN-10682: which Bots are paused (Hide and pause), for every Bot. */
 const pausedLoadSchema = z.strictObject({ kind: z.literal('paused') });
 
-/** CAN-10646: any live Bot's triggers, the default Bot's included. */
+const modeLimitLoadSchema = z.strictObject({
+  kind: z.literal('mode_limit'),
+  botId: BotIdSchema,
+});
+
+const modeInForceLoadSchema = z.strictObject({
+  kind: z.literal('mode_in_force'),
+  botId: BotIdSchema,
+});
+
+const checkInsLoadSchema = z.strictObject({
+  kind: z.literal('check_ins'),
+  botId: BotIdSchema,
+});
+
 const triggersLoadSchema = z.strictObject({
   kind: z.literal('triggers'),
   botId: BotIdSchema,
@@ -183,15 +161,11 @@ const saveRequestSchema = z.discriminatedUnion('kind', [
     kind: z.literal('plugins'),
     pluginSelections: z.unknown(),
   }),
-  // CAN-10100: only 1, 2 or 3; anything else is an invalid request.
   z.strictObject({
     botId: customBotId,
     kind: z.literal('workAtOnce'),
     workAtOnce: z.union([z.literal(1), z.literal(2), z.literal(3)]),
   }),
-  // CAN-10151: one Bot mode, or `null` for "use default"; nothing else.
-  // CAN-10427: the one kind the Orchestrator has too, with a mode only: its
-  // picker never sends "use default", and its stored mode is never cleared.
   z
     .strictObject({
       botId: BotIdSchema,
@@ -202,31 +176,42 @@ const saveRequestSchema = z.discriminatedUnion('kind', [
       (request) =>
         request.botId !== APP_ADVISOR_BOT_ID || request.botMode !== null,
     ),
-  // CAN-10174: Resume after usage limits; a boolean only.
   z.strictObject({
     botId: customBotId,
     kind: z.literal('resumeAfterUsageLimits'),
     resumeAfterUsageLimits: z.boolean(),
   }),
-  // CAN-10495: Answer Telegram messages; a boolean only.
   z.strictObject({
     botId: customBotId,
     kind: z.literal('answersTelegram'),
     answersTelegram: z.boolean(),
   }),
-  // CAN-10161: the one-time Autopilot card showed; main stamps the time.
   z.strictObject({
     botId: customBotId,
     kind: z.literal('botModeIntroSeen'),
   }),
-  // CAN-10216: one change to the Bot's triggers. CAN-10646: the default Bot
-  // has triggers too; `core.bots.settings.save` decides which kinds it takes.
+  z.strictObject({
+    botId: BotIdSchema,
+    kind: z.literal('checkIns'),
+    enabled: z.boolean().optional(),
+    dismissOffer: z.literal(true).optional(),
+    surface: z.enum(['chat_card', 'item', 'settings']).optional(),
+  }),
+  z.strictObject({
+    botId: BotIdSchema,
+    kind: z.literal('activeHours'),
+    activeHours: BotActiveHoursSchema.nullable(),
+  }),
+  z.strictObject({
+    botId: BotIdSchema,
+    kind: z.literal('suggestionsPerDay'),
+    suggestionsPerDay: BotSuggestionsPerDaySchema,
+  }),
   z.strictObject({
     botId: BotIdSchema,
     kind: z.literal('triggers'),
     change: BotTriggerChangeSchema,
   }),
-  // CAN-10682: pause or resume a custom Bot's routines and triggers.
   z.strictObject({
     botId: customBotId,
     kind: z.enum(['pause', 'resume']),
@@ -258,9 +243,7 @@ const DELETE_REASONS: readonly BotDeleteFailureReason[] = [
 ];
 
 export interface BotSettingsHandlerDependencies {
-  /** CAN-10682: main's Bot pauses; the app's own when omitted (tests inject). */
   botPauses?: () => Promise<Pick<BotPauseService, 'pause' | 'resume' | 'list'>>;
-  /** True only for the live main frame of this computer's own app window. */
   isTrustedSender: (event: IpcMainInvokeEvent) => boolean;
   isEnabled: () => boolean;
   runtime: () => Pick<DesktopCanopyDispatcher, 'instruction' | 'query'>;
@@ -274,35 +257,24 @@ export interface BotSettingsHandlerDependencies {
     botId: BotId,
     patch: BotSettingsPatch,
   ) => Promise<BotSettingsFile>;
-  /**
-   * CAN-10216: the Bot triggers release switch. A triggers save is refused
-   * unless it answers true; absent, it is off.
-   */
   isTriggersEnabled?: () => boolean;
-  /** CAN-9953: the proposal service's Always allow switch. */
   readAlwaysAllow: () => Promise<boolean>;
   setAlwaysAllow: (enabled: boolean) => Promise<void>;
-  /** CAN-10204: true while the Bot modes switch is on. */
   isBotModesEnabled?: () => boolean;
-  /** CAN-10204: the "Mode changed" row after a mode save. */
+  isModeLimitKnown?: (botId: BotId) => Promise<boolean>;
+  readModeInForce?: (botId: BotId) => Promise<BotModeInForceView>;
   recordBotModeChange?: BotModeChangeRecorder;
-  /** CAN-10684: a move's one patch (`scopeBotMove`); tests inject it. */
   scopeBotMove?: (
     bot: BotRecord,
     target: WorkspaceContext,
     retryKey: string,
   ) => Promise<BotMovePatch>;
-  /**
-   * CAN-10427: the Orchestrator's own mode, kept outside any Bot settings
-   * file. Absent, its mode save is refused.
-   */
   orchestratorBotMode?: {
     readonly read: () => Promise<BotMode | undefined>;
     readonly save: (mode: BotMode) => Promise<BotMode | undefined>;
   };
 }
 
-/** A core refusal is definite; anything else may have written. */
 function refusal<Reason extends string>(
   error: unknown,
   known: readonly Reason[],
@@ -342,7 +314,13 @@ export interface BotSettingsHandlers {
     event: IpcMainInvokeEvent,
     request: unknown,
   ) => Promise<
-    BotSettingsView | BotAlwaysAllowView | BotPausedView | BotTriggersView
+    | BotSettingsView
+    | BotAlwaysAllowView
+    | BotPausedView
+    | BotCheckInsView
+    | BotTriggersView
+    | BotModeLimitView
+    | BotModeInForceView
   >;
   save: (
     event: IpcMainInvokeEvent,
@@ -367,12 +345,6 @@ export function createBotSettingsHandlers(
     if (!dependencies.isEnabled()) throw new Error("Bots aren't available.");
   };
 
-  /**
-   * CAN-10684 rules H and J: ONE `core.bots.update` writes the Bot's new
-   * scope and unpins its projects outside it, at the revision the person's
-   * dialog showed. The adapter re-checks the organization is still theirs;
-   * the store fences the revision and replays a keyed retry.
-   */
   const move = async (
     botId: BotId,
     expectedRevision: number,
@@ -437,11 +409,6 @@ export function createBotSettingsHandlers(
         ? move(botId, expectedRevision, fields.idempotencyKey, ownerScope)
         : { ok: false, reason: 'invalid_input' };
     }
-    // The default Bot's avatar (CAN-10020), name (CAN-10062) and pinned
-    // projects (CAN-10646) are edited here. Its description is the
-    // Orchestrator settings' (`core.appAdvisor.settings.save`).
-    if (botId === APP_ADVISOR_BOT_ID && fields.description !== undefined)
-      return { ok: false, reason: 'default_bot_protected' };
     const runtime = dependencies.runtime();
     const patch = {
       ...(fields.name === undefined ? {} : { name: fields.name }),
@@ -455,8 +422,6 @@ export function createBotSettingsHandlers(
     try {
       const glyph = fields.glyph;
       if (glyph !== undefined && !isWritableBotGlyph(glyph)) {
-        // A new emoji must be one emoji. A color change keeps the Bot's
-        // stored emoji from before that rule, which is not a new one.
         const { bot: current } = await runtime.query(
           'core.bots.get',
           { botId },
@@ -521,16 +486,11 @@ export function createBotSettingsHandlers(
       return { ok: false, reason: 'default_bot_protected', message: null };
     const runtime = dependencies.runtime();
     try {
-      // At the revision as it is now: the dialog sends no revision, and an
-      // earlier delete that stopped midway left the Bot archived.
       const { bot: current } = await runtime.query(
         'core.bots.get',
         { botId },
         { caller: PERSON_CALLER },
       );
-      // BOTS-27: `core.bots.delete` runs the one delete owner: refused while
-      // a turn runs, otherwise it stops everything else, archives the Tasks
-      // and writes the tombstone.
       const metadata = {
         idempotencyKey: `bots.delete:${botId}:${current.revision}`,
       };
@@ -554,6 +514,33 @@ export function createBotSettingsHandlers(
     if (pausedLoadSchema.safeParse(request).success) {
       requireEnabled();
       return { paused: await (await botPauses()).list() };
+    }
+    const modeLimit = modeLimitLoadSchema.safeParse(request);
+    if (modeLimit.success) {
+      requireEnabled();
+      const isKnown =
+        dependencies.isModeLimitKnown ??
+        (await import('../bots/bot-owner-scope')).isBotModeLimitKnown;
+      return { known: await isKnown(modeLimit.data.botId) };
+    }
+    const modeInForce = modeInForceLoadSchema.safeParse(request);
+    if (modeInForce.success) {
+      requireEnabled();
+      const read =
+        dependencies.readModeInForce ??
+        (await import('../lib/daemon-bots-route')).getBotModeInDaemon;
+      return { mode: (await read(modeInForce.data.botId)).mode };
+    }
+    const checkIns = checkInsLoadSchema.safeParse(request);
+    if (checkIns.success) {
+      requireEnabled();
+      return dependencies
+        .runtime()
+        .query(
+          'core.bots.checkIns.get',
+          { botId: checkIns.data.botId },
+          { caller: PERSON_CALLER },
+        );
     }
     const triggers = triggersLoadSchema.safeParse(request);
     if (triggers.success) {
@@ -592,6 +579,9 @@ export function createBotSettingsHandlers(
         triggers: settings.triggers,
         answersTelegram: settings.answersTelegram,
         createdFromTemplate: settings.createdFromTemplate,
+        checkIns: settings.checkIns,
+        activeHours: settings.activeHours,
+        suggestionsPerDay: settings.suggestionsPerDay,
       };
     }
     const settings = await dependencies
@@ -609,11 +599,12 @@ export function createBotSettingsHandlers(
       triggers: settings.triggers,
       answersTelegram: settings.answersTelegram,
       createdFromTemplate: settings.createdFromTemplate,
+      checkIns: settings.checkIns,
+      activeHours: settings.activeHours,
+      suggestionsPerDay: settings.suggestionsPerDay,
     };
   };
 
-  // CAN-9525: an unreadable settings file is a refusal Bot settings can
-  // name, not an unknown failure. Nothing was written.
   const updateReadableSettings = async (
     botId: BotId,
     patch: BotSettingsPatch,
@@ -627,13 +618,84 @@ export function createBotSettingsHandlers(
     }
   };
 
+  const saveCheckInSetting = async (
+    next: Extract<
+      z.output<typeof saveRequestSchema>,
+      { kind: 'checkIns' | 'activeHours' | 'suggestionsPerDay' }
+    >,
+  ): Promise<BotSettingsSaveResponse> => {
+    const botId: BotId = next.botId;
+    const patch: BotSettingsPatch =
+      next.kind === 'checkIns'
+        ? {
+            checkInsChange: {
+              ...(next.enabled === undefined ? {} : { enabled: next.enabled }),
+              ...(next.dismissOffer === true ? { dismissOffer: true } : {}),
+            },
+          }
+        : next.kind === 'activeHours'
+          ? { activeHours: next.activeHours }
+          : { suggestionsPerDay: next.suggestionsPerDay };
+    const answer = (
+      settings: Pick<
+        BotSettingsFile,
+        'checkIns' | 'activeHours' | 'suggestionsPerDay'
+      >,
+    ): BotSettingsSaveResponse =>
+      next.kind === 'checkIns'
+        ? { kind: 'checkIns', checkIns: settings.checkIns }
+        : next.kind === 'activeHours'
+          ? { kind: 'activeHours', activeHours: settings.activeHours }
+          : {
+              kind: 'suggestionsPerDay',
+              suggestionsPerDay: settings.suggestionsPerDay,
+            };
+    if (dependencies.updateSettings) {
+      const saved = await updateReadableSettings(botId, patch);
+      return saved === null ? SETTINGS_UNREADABLE : answer(saved);
+    }
+    const saved = await dependencies.runtime().instruction(
+      'core.bots.settings.save',
+      next.kind === 'checkIns'
+        ? {
+            botId,
+            kind: 'checkIns',
+            ...(next.enabled === undefined ? {} : { enabled: next.enabled }),
+            ...(next.dismissOffer === true ? { dismissOffer: true } : {}),
+          }
+        : next.kind === 'activeHours'
+          ? { botId, kind: 'activeHours', activeHours: next.activeHours }
+          : {
+              botId,
+              kind: 'suggestionsPerDay',
+              suggestionsPerDay: next.suggestionsPerDay,
+            },
+      { caller: PERSON_CALLER },
+    );
+    if (saved.kind === 'refused') {
+      if (saved.reason === 'unsupported_definition_version') {
+        throw new BotDefinitionVersionError(undefined);
+      }
+      return SETTINGS_UNREADABLE;
+    }
+    if (saved.kind === 'checkIns')
+      return { kind: 'checkIns', checkIns: saved.checkIns };
+    if (saved.kind === 'activeHours')
+      return { kind: 'activeHours', activeHours: saved.activeHours };
+    if (saved.kind === 'suggestionsPerDay')
+      return {
+        kind: 'suggestionsPerDay',
+        suggestionsPerDay: saved.suggestionsPerDay,
+      };
+    return SETTINGS_UNREADABLE;
+  };
+
   const saveBotMode = async (
     botId: BotId,
     botMode: BotMode | null,
   ): Promise<BotSettingsSaveResponse> => {
     if (botId === APP_ADVISOR_BOT_ID) {
       const orchestrator = dependencies.orchestratorBotMode;
-      // The request schema already refuses `null` for the Orchestrator.
       if (!orchestrator || botMode === null)
         throw new Error('Invalid Bot settings request.');
       return {
@@ -665,16 +727,12 @@ export function createBotSettingsHandlers(
     return SETTINGS_UNREADABLE;
   };
 
-  // CAN-10204: one mode save per Bot at a time, from the read before it to
-  // its row. In-process order only: nothing is stored or compared across
-  // restarts.
   const modeSaves = new Map<BotId, Promise<void>>();
   const serializeModeSave = <T>(
     botId: BotId,
     run: () => Promise<T>,
   ): Promise<T> => {
     const previous = modeSaves.get(botId) ?? Promise.resolve();
-    // A failed save never blocks the next one.
     const current = previous.then(run, run);
     const settled = current.then(
       () => undefined,
@@ -687,7 +745,6 @@ export function createBotSettingsHandlers(
     return current;
   };
 
-  /** The stored override before a save; `undefined` when unreadable. */
   const readStoredBotMode = async (
     botId: BotId,
   ): Promise<BotMode | null | undefined> => {
@@ -724,7 +781,6 @@ export function createBotSettingsHandlers(
     switch (next.kind) {
       case 'pause':
       case 'resume': {
-        // Idempotent: a double-click or a retry after a lost reply is safe.
         const pauses = await botPauses();
         await (next.kind === 'pause'
           ? pauses.pause(botId)
@@ -935,9 +991,22 @@ export function createBotSettingsHandlers(
         }
         return SETTINGS_UNREADABLE;
       }
+      case 'checkIns':
+      case 'activeHours':
+      case 'suggestionsPerDay':
+        return saveCheckInSetting(next).then((saved) => {
+          if (saved.kind === next.kind) {
+            notifyBotWorkWritten();
+            if (next.kind === 'checkIns' && next.enabled !== undefined)
+              recordBotCheckInsUpdate(
+                next.botId,
+                next.enabled,
+                next.surface ?? 'settings',
+              );
+          }
+          return saved;
+        });
       case 'botMode':
-        // Every mode save of a Bot queues, so one made while Bot modes turn
-        // off never overtakes a recorded one; the switch is read in turn.
         return serializeModeSave(botId, async () => {
           const record = dependencies.recordBotModeChange;
           if (!record || dependencies.isBotModesEnabled?.() !== true)
@@ -952,8 +1021,6 @@ export function createBotSettingsHandlers(
                 `[bots] A Bot mode change has no row in its chat (${outcome})`,
               );
           } catch (error: unknown) {
-            // The mode is saved and the window must show it. The row stays
-            // missing until a later save writes one (R2 in the design).
             logMainProcessWarn(
               '[bots] Could not record a Bot mode change in its chat',
               error,
@@ -962,8 +1029,6 @@ export function createBotSettingsHandlers(
           return saved;
         });
       case 'triggers': {
-        // The release switch is checked here, at main's window route,
-        // before anything is written (CAN-10216).
         if (dependencies.isTriggersEnabled?.() !== true)
           throw new Error('Bot triggers are turned off.');
         if (dependencies.updateSettings) {
@@ -992,8 +1057,6 @@ export function createBotSettingsHandlers(
         return SETTINGS_UNREADABLE;
       }
       case 'botModeIntroSeen': {
-        // The injected readers (tests) read, then write; production goes
-        // through the runtime, which decides under the settings lock.
         const { readSettings, updateSettings } = dependencies;
         if (readSettings && updateSettings) {
           const stamp = new Date().toISOString();
@@ -1050,7 +1113,13 @@ export function registerBotSettingsHandlers(
   );
   registerIpcHandler<
     [unknown],
-    BotSettingsView | BotAlwaysAllowView | BotPausedView | BotTriggersView
+    | BotSettingsView
+    | BotAlwaysAllowView
+    | BotPausedView
+    | BotCheckInsView
+    | BotTriggersView
+    | BotModeLimitView
+    | BotModeInForceView
   >(IPC_CHANNELS.botsSettingsLoad, (event, request) =>
     handlers.load(event, request),
   );

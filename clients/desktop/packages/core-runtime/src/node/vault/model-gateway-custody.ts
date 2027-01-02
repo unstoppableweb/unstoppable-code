@@ -1,4 +1,6 @@
+import { createHash, randomUUID } from 'node:crypto';
 import { normalizeModelGatewayBaseUrl } from '@canopy/protocol/canopy-server';
+import type { PersonalAiGatewayConfig } from '@canopy/protocol/model-gateway';
 import type { AiGatewayKind } from '@canopy/protocol/model-gateway/presets';
 import { normalizeUuid } from '@canopy/protocol/workspace-owner';
 import type { CloudAccountAuthority } from '../cloud-account/authority';
@@ -13,11 +15,33 @@ import type {
 } from './github-credential-authority';
 import type { GitHubCredentialResolution } from '../git/github-credential-lease';
 import {
+  applyLocalModelGatewayAdoptionClear,
+  applyLocalModelGatewayClear,
+  applyLocalModelGatewayRejection,
+  applyLocalModelGatewaySave,
+  applyLocalModelGatewayUpdate,
+  decodeLocalModelGatewaySeed,
+  emptyLocalModelGatewayDocument,
+  encodeLocalModelGatewayDocument,
   LOCAL_MODEL_GATEWAY_ACCOUNT_ID,
+  LocalModelGatewayError,
+  localModelGatewayBinding,
+  localModelGatewayBindingHolds,
+  localModelGatewayCredentialFor,
+  localModelGatewayHosts,
+  localModelGatewayKind,
+  localModelGatewayRevision,
+  modelGatewayLeaseAdmits,
   parseLocalModelGatewayDocument,
+  projectLocalModelGatewayConfig,
+  type LocalModelGatewayBinding,
+  type LocalModelGatewayDocument,
+  type LocalModelGatewayErrorCode,
 } from './local-model-gateway-document';
 import {
+  accountModelGatewayBaseUrls,
   accountUsesDeviceModelGateway,
+  applyModelGatewayAdopt,
   applyModelGatewayClaimLegacy,
   applyModelGatewayClear,
   applyModelGatewayClearForEndpoint,
@@ -27,93 +51,36 @@ import {
   configuredModelGatewayBaseUrl,
   configuredModelGatewayKind,
   emptyModelGatewayDocument,
+  heldModelGatewayKey,
   encodeModelGatewayDocument,
   listModelGatewayIds,
   ModelGatewayEndpointError,
+  modelGatewayLeaseSelection,
   modelGatewayOwnerFields,
   modelGatewayRecordGatewayId,
   parseModelGatewayDocument,
   pickModelGatewayRecord,
   resolveModelGatewayCredentialOwner,
-  type ModelGatewayCredentialSlot,
+  type ModelGatewayClaimDefault,
   type ModelGatewayDocument,
   type ModelGatewayOwnerFields,
   type ModelGatewayRejectionIdentity,
 } from './model-gateway-document';
 
-/*
- * CAN-10597 (G-1): the daemon's account gateway key custody over the
- * `model-gateway` family (every account's slots). The `local-model-gateway`
- * family (the device gateway, account `device`) is reserved beside it and
- * served here only through its create-only seed; its custody and operations
- * are G-1b's. One mutation queue serves both families' writes, and each seed
- * path's `importIfAbsent` joins it, so a seed can never land between a
- * mutation's read and its write (and be overwritten by it). Every mutation
- * resolves the document, applies the ported pure model, then puts the whole
- * document through the family's own custody put (`model-gateway-family.ts`),
- * never the owned family set. A last-key clear writes an empty document;
- * nothing here calls the family clear. Every mutation runs through one fenced
- * entry (`mutation`), the only holder of the writer: a request aborted before
- * its put writes nothing.
- *
- * The owner checks read the daemon's Cloud account authority, read-only;
- * this custody never writes the `cloud-account` family. An operation carrying
- * `expectedAccountId` answers `accountChanged` whenever the daemon's account
- * differs from it, a null account included; the caller awaits provisioning
- * and retries once (decision 2a). The daemon never waits itself.
- *
- * Main routes an organization's key to the device gateway while the account
- * names no Personal organization (`deviceGatewayTarget`). Until G-1b serves
- * that record, an operation such an account may route there answers
- * `notServed`, so the caller keeps main's store for it; nothing here reads
- * or writes the device record.
- *
- * Inside one queued operation only the Cloud account can change: no vault
- * document can, since only this custody writes them and the seed joins its
- * queue. So every operation reads the document it needs, then the owner, and
- * decides synchronously from that one owner read. The account can still
- * change between that read and the vault commit inside the put; main has the
- * same window around its store write, and it is accepted.
- *
- * Inert: while either row is reserved every operation answers `notServed`.
- * No result, event or failure carries a key except the lease's `value`.
- */
-
 export type ModelGatewayCustodyFailure =
-  /**
-   * A row is reserved, the lease's family isn't admitted, or the key may be
-   * the device gateway's, which this core doesn't serve yet (G-1b).
-   */
   | { readonly kind: 'notServed' }
-  /** The daemon's Cloud account isn't the caller's `expectedAccountId`. */
   | { readonly kind: 'accountChanged' }
-  /** The vault, or the Cloud account record, can't be read or written now. */
   | { readonly kind: 'storageUnavailable' }
-  /** The vault refused the write. */
   | { readonly kind: 'writeFailed' }
-  /**
-   * The vault put may have committed; nothing here retries it. The change is
-   * announced as if it had, so a subscriber retires what it leased and re-reads.
-   * The vault holds the entry unconfirmed (every read answers
-   * `storageUnavailable`) until its reconciliation; nothing here clears it.
-   */
   | { readonly kind: 'outcomeUnknown' }
-  /** The mutation's request aborted before its put: nothing written. */
-  | { readonly kind: 'cancelled' };
+  | { readonly kind: 'cancelled' }
+  | {
+      readonly kind: 'notSeeded';
+      readonly slot?: ModelGatewayCustodyChange['family'];
+    };
 
-/**
- * Every mutation's request fence, checked by the one mutation queue entry
- * all writes go through: a request aborted while it waits in the queue, or
- * before its put is dispatched, answers `cancelled` and writes nothing, so a
- * call its caller saw time out never lands late. An abort after the put
- * started leaves the mutation to finish.
- */
 export interface ModelGatewayMutationFence {
   readonly signal?: AbortSignal;
-  /**
-   * Called just before the put, after the last abort check: an abort past it
-   * is outcome-unknown, never `cancelled`.
-   */
   readonly markDispatched?: () => void;
 }
 
@@ -127,30 +94,22 @@ const OUTCOME_UNKNOWN = Object.freeze({ kind: 'outcomeUnknown' } as const);
 const CANCELLED = Object.freeze({ kind: 'cancelled' } as const);
 
 export interface ModelGatewayCustodyOptions {
-  /** The `model-gateway` family. */
   readonly account: ModelGatewayCustodyFamily;
-  /** The `local-model-gateway` family: its row and create-only seed only. */
   readonly device: ModelGatewayCustodyFamily;
-  /** The daemon's Cloud account authority, read-only. */
   readonly cloudAccount: Pick<CloudAccountAuthority, 'read'>;
-  /** Tests only. */
   readonly now?: () => Date;
+  readonly mintDeviceOrganizationId?: () => string;
 }
 
-/** Which family a change committed to; never a key, account or gateway. */
 export interface ModelGatewayCustodyChange {
   readonly family: 'model-gateway' | 'local-model-gateway';
 }
 
-/** An account's pre-probe authorization, re-checked under the queue. */
 export interface ModelGatewayAuthorization {
   readonly accountId: string;
   readonly slotKey: string;
-  /**
-   * The gateway the slot resolved to (null for an unnamed gateway): both
-   * defaults share one slot key, so a moved default is caught here.
-   */
   readonly gatewayId: string | null;
+  readonly device?: LocalModelGatewayBinding;
 }
 
 export interface ModelGatewaySaveInput extends ModelGatewayMutationFence {
@@ -158,56 +117,72 @@ export interface ModelGatewaySaveInput extends ModelGatewayMutationFence {
   readonly organizationId: string;
   readonly gatewayId?: string;
   readonly baseUrlAtSave: string;
-  /** A blank key clears the gateway's keys. */
   readonly apiKey: string;
   readonly lastValidatedAt?: string;
   readonly validated?: boolean;
   readonly lastError?: string;
-  /**
-   * The {@link ModelGatewayCustody.authorize} result the caller probed
-   * under: a save whose slot moved since answers `accountChanged`.
-   */
   readonly authorized?: ModelGatewayAuthorization;
 }
 
-/** The key's status for a client: never the key, a masked suffix at most. */
 export interface ModelGatewayCredentialStatus {
   readonly hasKey: boolean;
-  /** `prefix…last4`, as the desktop's key row shows it; null without a key. */
   readonly maskedSuffix: string | null;
   readonly baseUrlAtSave: string;
   readonly updatedAt?: string;
   readonly lastValidatedAt?: string;
   readonly validated?: boolean;
   readonly lastError?: string;
-  /** No key for this URL, but one for another endpoint of the gateway. */
   readonly keyForOtherUrl: boolean;
+  readonly connectionFingerprint?: string;
 }
+
+export interface ModelGatewayEgressAllowance {
+  readonly deviceHosts: readonly string[] | ModelGatewayCustodyFailure;
+  readonly accountBaseUrls: readonly string[];
+}
+
+export type ModelGatewayProbeKey =
+  | {
+      readonly kind: 'key';
+      readonly apiKey: string;
+      readonly gatewayKind?: AiGatewayKind;
+      readonly egress: ModelGatewayEgressAllowance;
+    }
+  | { readonly kind: 'noKey' }
+  | { readonly kind: 'outsideAccountPolicy' };
 
 export type ModelGatewayLease =
   | {
       readonly kind: 'available';
-      /** The key: memory only, never logged (q-10 a). */
       readonly value: string;
       readonly credentialVersion: string;
-      /** What a 401 for this key rejects; nothing else. */
       readonly rejection: ModelGatewayRejectionIdentity;
     }
   | { readonly kind: 'missing' };
 
+export interface ModelGatewayDeviceSnapshot {
+  readonly organizationId: string;
+  readonly gateway: PersonalAiGatewayConfig | null;
+  readonly gatewayKind: AiGatewayKind | null;
+  readonly revision: string;
+  readonly endpointHosts: readonly string[];
+}
+
 export interface ModelGatewayCustody {
-  /** False while either row is reserved: every operation is `notServed`. */
   readonly served: boolean;
   authorize(input: {
     readonly expectedAccountId?: string | null;
     readonly organizationId: string;
     readonly baseUrl: string;
     readonly gatewayId?: string;
+    readonly forSave?: boolean;
   }): Promise<
     | ({
         readonly kind: 'authorized';
-        /** The preset the gateway routed at `baseUrl` names, for its probe. */
+        readonly baseUrl?: string;
+        readonly endpoint?: string;
         readonly gatewayKind?: AiGatewayKind;
+        readonly egress: ModelGatewayEgressAllowance;
       } & ModelGatewayAuthorization)
     | { readonly kind: 'outsideAccountPolicy' }
     | ModelGatewayCustodyFailure
@@ -262,9 +237,26 @@ export interface ModelGatewayCustody {
   claimLegacy(
     input: {
       readonly expectedAccountId?: string | null;
+      readonly defaults?: readonly ModelGatewayClaimDefault[];
     } & ModelGatewayMutationFence,
   ): Promise<
     | { readonly kind: 'ok'; readonly changed: boolean }
+    | ModelGatewayCustodyFailure
+  >;
+  adoptDevice(
+    input: {
+      readonly expectedAccountId?: string | null;
+      readonly accountId: string;
+      readonly organizationId: string;
+      readonly baseUrl: string;
+      readonly deviceRevision: string;
+    } & ModelGatewayMutationFence,
+  ): Promise<
+    | {
+        readonly kind: 'ok';
+        readonly key: 'adopted' | 'exists' | 'no-key' | 'unauthorized';
+        readonly deviceCleared: boolean;
+      }
     | ModelGatewayCustodyFailure
   >;
   status(input: {
@@ -274,26 +266,15 @@ export interface ModelGatewayCustody {
     readonly baseUrl?: string;
   }): Promise<
     | ({ readonly kind: 'ok' } & ModelGatewayCredentialStatus)
-    /** A `baseUrl` given that doesn't normalize, as main's status IPC throws. */
     | { readonly kind: 'invalidEndpoint' }
     | ModelGatewayCustodyFailure
   >;
-  /**
-   * The routed key of a gateway: its key for `baseUrl` when that is the URL
-   * the account routes it at, unrejected. Usable as G-4a's
-   * `CloudAccountGatewayCredential` (`{token: value, credentialVersion}`).
-   */
   lease(input: {
     readonly expectedAccountId?: string | null;
     readonly organizationId: string;
     readonly gatewayId?: string;
     readonly baseUrl: string;
   }): Promise<ModelGatewayLease | ModelGatewayCustodyFailure>;
-  /**
-   * A gateway's answer to a leased key. Only a 401 records, and only against
-   * the exact identity the lease named: a 403 is not a bad key, and a key
-   * saved since is `stale`, never touched.
-   */
   reject(
     input: {
       readonly rejection: ModelGatewayRejectionIdentity;
@@ -303,16 +284,59 @@ export interface ModelGatewayCustody {
     | { readonly kind: 'recorded' | 'ignored' | 'stale' }
     | ModelGatewayCustodyFailure
   >;
-  /**
-   * Fires after each committed write to either family, seeds included, and
-   * after a put or seed whose outcome is unknown, since it may have committed.
-   */
+  probeKey(input: {
+    readonly expectedAccountId?: string | null;
+    readonly organizationId: string;
+    readonly gatewayId?: string;
+    readonly baseUrl: string;
+    readonly apiKey?: string;
+    readonly authorizedCandidate?: boolean;
+  }): Promise<ModelGatewayProbeKey | ModelGatewayCustodyFailure>;
+  readDevice(input?: { readonly accountId?: string }): Promise<
+    | ({
+        readonly kind: 'ok';
+        readonly keptAccountRevision?: string | null;
+      } & ModelGatewayDeviceSnapshot)
+    | ModelGatewayCustodyFailure
+  >;
+  updateDevice(
+    patch: unknown,
+    fence?: ModelGatewayMutationFence,
+  ): Promise<
+    | { readonly kind: 'ok'; readonly gateway: PersonalAiGatewayConfig }
+    | { readonly kind: LocalModelGatewayErrorCode }
+    | ModelGatewayCustodyFailure
+  >;
+  clearDevice(
+    input: {
+      readonly expectedRevision: string;
+    } & ModelGatewayMutationFence,
+  ): Promise<
+    | { readonly kind: 'ok'; readonly cleared: boolean }
+    | ModelGatewayCustodyFailure
+  >;
+  recordConflictNotice(
+    input: {
+      readonly accountId: string;
+      readonly revision: string;
+    } & ModelGatewayMutationFence,
+  ): Promise<
+    | { readonly kind: 'ok'; readonly recorded: boolean }
+    | ModelGatewayCustodyFailure
+  >;
+  readKeptAccountChoice(input: {
+    readonly accountId: string;
+  }): Promise<
+    | { readonly kind: 'ok'; readonly revision: string | null }
+    | ModelGatewayCustodyFailure
+  >;
+  recordKeptAccountChoice(
+    input: {
+      readonly accountId: string;
+      readonly revision: string;
+    } & ModelGatewayMutationFence,
+  ): Promise<{ readonly kind: 'ok' } | ModelGatewayCustodyFailure>;
   onChange(listener: (change: ModelGatewayCustodyChange) => void): () => void;
-  /**
-   * The two families for `core.vault.family.seed`, each authority's
-   * `importIfAbsent` queued here and accepting only a whole document (main's
-   * ownerless v1 file never). Nothing else is served through them.
-   */
   seedFamilies(): readonly IntegrationCredentialFamily[];
 }
 
@@ -321,6 +345,7 @@ type Owner =
       readonly kind: 'ok';
       readonly record: CloudAccountRecord | null;
       readonly fields: ModelGatewayOwnerFields | null;
+      readonly policyUnavailable?: true;
     }
   | ModelGatewayCustodyFailure;
 
@@ -328,22 +353,35 @@ type Read<T> =
   | { readonly kind: 'ok'; readonly document: T }
   | ModelGatewayCustodyFailure;
 
-/** One operation's account document and the owner read after it. */
+type Target = 'account' | 'device' | 'refused';
+
+interface Writes {
+  account(
+    document: ModelGatewayDocument,
+  ): Promise<ModelGatewayCustodyFailure | null>;
+  device(
+    document: LocalModelGatewayDocument,
+  ): Promise<ModelGatewayCustodyFailure | null>;
+}
+
 interface View {
   readonly kind: 'ok';
   readonly owner: Extract<Owner, { readonly kind: 'ok' }>;
+  readonly devices: Read<LocalModelGatewayDocument>;
   readonly accounts: Read<ModelGatewayDocument>;
 }
+
+const DEVICE_ONLY = Object.freeze({ device: true, account: false });
+const ACCOUNT_ONLY = Object.freeze({ device: false, account: true });
+const BOTH = Object.freeze({ device: true, account: true });
+
+const accountIdOf = (
+  owner: Extract<Owner, { readonly kind: 'ok' }>,
+): string | null => owner.record?.accountId ?? null;
 
 const DENIED: GitHubCredentialMutation & GitHubCredentialResolution =
   Object.freeze({ kind: 'blocked', reason: 'denied' });
 
-/**
- * Main's gateway id rule (its settings IPC): a gateway UUID in its lowercase
- * form, as Cloud names it, so every operation selects the slot the others
- * read. Any other id passes as sent. Organization ids stay as sent, as in
- * main: one Cloud doesn't name is refused, never stored under a new slot.
- */
 function withCanonicalGatewayId<
   T extends { readonly gatewayId?: string | null },
 >(input: T): T {
@@ -355,25 +393,63 @@ function withCanonicalGatewayId<
     : { ...input, gatewayId: canonical };
 }
 
-/**
- * Main's `deviceGatewayTarget` without the device record: while the account
- * names no Personal organization, an organization it names nowhere may be
- * the device gateway's, which G-1b serves. Any other organization is the
- * account owner check's, which refuses an id it doesn't know (the device's
- * included, as main refuses it once a Personal organization exists).
- */
-function mayBeDeviceGateway(
+function namesOrganization(
   owner: ModelGatewayOwnerFields | null,
   organizationId: string,
 ): boolean {
-  if (!accountUsesDeviceModelGateway(owner)) return false;
+  const id = normalizeUuid(organizationId);
+  if (id === null) return true;
+  if (owner === null) return false;
   return (
-    !owner ||
-    (!owner.organizations.some((org) => org.id === organizationId) &&
-      !owner.enforcedSettings.some(
-        (org) => org.organizationId === organizationId,
-      ))
+    normalizeUuid(owner.personalOrganizationId) === id ||
+    owner.organizations.some(
+      (organization) => normalizeUuid(organization.id) === id,
+    ) ||
+    owner.enforcedSettings.some(
+      (settings) => normalizeUuid(settings.organizationId) === id,
+    )
   );
+}
+
+function deviceGatewayKind(
+  document: LocalModelGatewayDocument,
+  endpoint: string | null,
+): AiGatewayKind | undefined {
+  const { config } = document;
+  return config?.enabled &&
+    config.kind &&
+    config.baseUrl !== null &&
+    config.baseUrl === endpoint
+    ? config.kind
+    : undefined;
+}
+
+function savedForEndpoint(
+  record: { readonly baseUrlAtSave: string },
+  url: string | null,
+): boolean {
+  const endpoint = normalizeModelGatewayBaseUrl(url);
+  return (
+    endpoint !== null &&
+    normalizeModelGatewayBaseUrl(record.baseUrlAtSave) === endpoint
+  );
+}
+
+function connectionFingerprint(
+  record:
+    | {
+        readonly apiKey: string;
+        readonly baseUrlAtSave: string;
+        readonly validated?: boolean;
+        readonly lastError?: string;
+      }
+    | undefined,
+): string | undefined {
+  if (!record || record.validated === false || record.lastError) return;
+  if (!record.apiKey) return;
+  return createHash('sha256')
+    .update(JSON.stringify([record.baseUrlAtSave, record.apiKey]))
+    .digest('hex');
 }
 
 function maskedSuffix(apiKey: string): string | null {
@@ -381,7 +457,6 @@ function maskedSuffix(apiKey: string): string | null {
   if (!key) return null;
   const prefix = /^[a-z]{2,4}-/i.exec(key)?.[0] ?? '';
   const rest = key.length - prefix.length;
-  // A short key keeps at least as many characters hidden as the mask shows.
   if (rest >= 8) return `${prefix}…${key.slice(-4)}`;
   return rest >= 4 ? `${prefix}…` : '…';
 }
@@ -396,9 +471,11 @@ export function createModelGatewayCustody(
   )
     throw new TypeError('The gateway custody composes its own two families.');
   const now = options.now ?? ((): Date => new Date());
+  const mint = options.mintDeviceOrganizationId ?? randomUUID;
   const served =
     account.row.state === 'active' && device.row.state === 'active';
   const listeners = new Set<(change: ModelGatewayCustodyChange) => void>();
+  let pendingDeviceOrganizationId: string | undefined;
   let tail: Promise<unknown> = Promise.resolve();
 
   function serial<T>(run: () => Promise<T>): Promise<T> {
@@ -406,79 +483,105 @@ export function createModelGatewayCustody(
     tail = operation.catch(() => undefined);
     return operation;
   }
-  /** The operation under the queue, `notServed` while a row is reserved. */
   function operation<T>(
     run: () => Promise<T | ModelGatewayCustodyFailure>,
   ): Promise<T | ModelGatewayCustodyFailure> {
     if (!served) return Promise.resolve(NOT_SERVED);
-    // A throw is an unexpected storage failure: content-free, never retried here.
     return serial(run).catch(() => STORAGE_UNAVAILABLE);
   }
-  function emit(family: ModelGatewayCustodyFamily): void {
-    const change: ModelGatewayCustodyChange = {
-      family:
-        family.row.family === 'model-gateway'
-          ? 'model-gateway'
-          : 'local-model-gateway',
-    };
+  function emit(family: ModelGatewayCustodyChange['family']): void {
     for (const listener of listeners)
       try {
-        listener({ ...change });
-      } catch {
-        // A listener never affects the committed write.
-      }
+        listener({ family });
+      } catch {}
   }
 
-  async function readAccountDocument(): Promise<Read<ModelGatewayDocument>> {
-    const resolved = await account.authority.resolve(
+  async function seedFailure(
+    family: ModelGatewayCustodyFamily,
+  ): Promise<ModelGatewayCustodyFailure | null> {
+    try {
+      return (await family.awaitsSeed())
+        ? {
+            kind: 'notSeeded',
+            slot: family === account ? 'model-gateway' : 'local-model-gateway',
+          }
+        : null;
+    } catch {
+      return STORAGE_UNAVAILABLE;
+    }
+  }
+  async function readText(
+    family: ModelGatewayCustodyFamily,
+  ): Promise<
+    | { readonly kind: 'text'; readonly text: string }
+    | { readonly kind: 'none' }
+    | ModelGatewayCustodyFailure
+  > {
+    const unseeded = await seedFailure(family);
+    if (unseeded) return unseeded;
+    const resolved = await family.authority.resolve(
       MODEL_GATEWAY_CUSTODY_PURPOSE,
     );
-    if (resolved.kind === 'absent')
-      return { kind: 'ok', document: emptyModelGatewayDocument() };
+    if (resolved.kind === 'absent') return { kind: 'none' };
     if (resolved.kind === 'blocked') return STORAGE_UNAVAILABLE;
-    let text: string;
     try {
-      text = Buffer.from(resolved.material).toString('utf8');
+      return {
+        kind: 'text',
+        text: Buffer.from(resolved.material).toString('utf8'),
+      };
     } finally {
       resolved.material.fill(0);
     }
-    const document = parseModelGatewayDocument(text);
-    // A document this build can't read is never replaced by a mutation.
+  }
+  async function readAccountDocument(): Promise<Read<ModelGatewayDocument>> {
+    const read = await readText(account);
+    if (read.kind === 'none')
+      return { kind: 'ok', document: emptyModelGatewayDocument() };
+    if (read.kind !== 'text') return read;
+    const document = parseModelGatewayDocument(read.text);
     return document ? { kind: 'ok', document } : STORAGE_UNAVAILABLE;
   }
-  async function writeAccount(
-    document: ModelGatewayDocument,
+  async function readDeviceDocument(): Promise<
+    Read<LocalModelGatewayDocument>
+  > {
+    const read = await readText(device);
+    if (read.kind === 'none') {
+      pendingDeviceOrganizationId ??= mint();
+      return {
+        kind: 'ok',
+        document: emptyLocalModelGatewayDocument(pendingDeviceOrganizationId),
+      };
+    }
+    if (read.kind !== 'text') return read;
+    const document = parseLocalModelGatewayDocument(read.text);
+    return document ? { kind: 'ok', document } : STORAGE_UNAVAILABLE;
+  }
+  async function write(
+    family: ModelGatewayCustodyFamily,
+    text: string,
     admit: () => boolean,
   ): Promise<ModelGatewayCustodyFailure | null> {
-    const material = Buffer.from(encodeModelGatewayDocument(document), 'utf8');
+    const material = Buffer.from(text, 'utf8');
     try {
-      if (material.length > account.row.maxBytes) return WRITE_FAILED;
+      if (material.length > family.row.maxBytes) return WRITE_FAILED;
       if (!admit()) return CANCELLED;
-      const put = await account.put.put(material);
+      const put = await family.put.put(material);
       if (put.kind === 'unavailable') return STORAGE_UNAVAILABLE;
-      // An uncertain put may have replaced the key: announced like a commit.
       if (put.kind !== 'committed' && put.kind !== 'outcomeUnknown')
         return WRITE_FAILED;
-      emit(account);
+      emit(
+        family.row.family === 'model-gateway'
+          ? 'model-gateway'
+          : 'local-model-gateway',
+      );
       return put.kind === 'outcomeUnknown' ? OUTCOME_UNKNOWN : null;
     } finally {
       material.fill(0);
     }
   }
-  /**
-   * The one way to write: a mutation under the queue, fenced by its
-   * request. Its writer exists only inside `run`, so no mutation can put
-   * past its fence. Checked at the queue's front and again just before the
-   * put, which the dispatch mark then follows synchronously. The writer
-   * answers `null` once the put committed.
-   */
   function mutation<T>(
     fence: ModelGatewayMutationFence | undefined,
-    run: (
-      write: (
-        document: ModelGatewayDocument,
-      ) => Promise<ModelGatewayCustodyFailure | null>,
-    ) => Promise<T | ModelGatewayCustodyFailure>,
+    run: (writes: Writes) => Promise<T | ModelGatewayCustodyFailure>,
   ): Promise<T | ModelGatewayCustodyFailure> {
     return operation(() => {
       if (fence?.signal?.aborted) return Promise.resolve(CANCELLED);
@@ -490,7 +593,12 @@ export function createModelGatewayCustody(
         fence?.markDispatched?.();
         return true;
       };
-      return run((document) => writeAccount(document, admit));
+      return run({
+        account: (document) =>
+          write(account, encodeModelGatewayDocument(document), admit),
+        device: (document) =>
+          write(device, encodeLocalModelGatewayDocument(document), admit),
+      });
     });
   }
 
@@ -499,9 +607,6 @@ export function createModelGatewayCustody(
   ): Promise<Owner> {
     const read = await cloudAccount.read();
     if (read.kind === 'unavailable') return STORAGE_UNAVAILABLE;
-    // Keeps the last stored policy while a refresh can't persist
-    // (`policyUnavailable`), as main's `readCanopyCloudAccountWithStatus`
-    // does; refusing would block what main serves.
     const record = read.kind === 'ok' ? read.record : null;
     if (
       expectedAccountId !== undefined &&
@@ -512,27 +617,53 @@ export function createModelGatewayCustody(
       kind: 'ok',
       record,
       fields: record ? modelGatewayOwnerFields(record) : null,
+      ...((read.kind !== 'ok' || read.policyUnavailable) && {
+        policyUnavailable: true as const,
+      }),
     };
   }
-  /**
-   * The account document when the operation needs it, then the owner:
-   * decided from this one owner read, nothing awaited between it and the
-   * decision. A document not asked for reads as unavailable, so a decision
-   * that uses one fails closed; its failure counts only where it is used.
-   */
   async function view(
     expectedAccountId: string | null | undefined,
-    readsAccount: boolean,
+    needs: { readonly device: boolean; readonly account: boolean },
   ): Promise<View | ModelGatewayCustodyFailure> {
-    const accounts = readsAccount
+    const devices = needs.device
+      ? await readDeviceDocument()
+      : STORAGE_UNAVAILABLE;
+    const accounts = needs.account
       ? await readAccountDocument()
       : STORAGE_UNAVAILABLE;
     const owner = await readOwner(expectedAccountId);
     if (owner.kind !== 'ok') return owner;
-    return { kind: 'ok', owner, accounts };
+    return { kind: 'ok', owner, devices, accounts };
+  }
+  function egressOf(
+    owner: Extract<Owner, { readonly kind: 'ok' }>,
+    devices: Read<LocalModelGatewayDocument>,
+  ): ModelGatewayEgressAllowance {
+    return {
+      deviceHosts:
+        devices.kind === 'ok'
+          ? localModelGatewayHosts(devices.document)
+          : devices,
+      accountBaseUrls: accountModelGatewayBaseUrls(owner.fields),
+    };
+  }
+  function targetOf(
+    organizationId: string,
+    owner: ModelGatewayOwnerFields | null,
+    devices: Read<LocalModelGatewayDocument>,
+  ): Target | ModelGatewayCustodyFailure {
+    if (devices.kind !== 'ok')
+      return (owner && !accountUsesDeviceModelGateway(owner)) ||
+        namesOrganization(owner, organizationId)
+        ? 'account'
+        : devices;
+    const normalized = normalizeUuid(organizationId);
+    if (normalized === null || normalized !== devices.document.organizationId)
+      return 'account';
+    return accountUsesDeviceModelGateway(owner) ? 'device' : 'refused';
   }
 
-  /** Main's `loadModelGatewayCredential` over one document snapshot. */
   function loadAccountKey(
     documents: ModelGatewayDocument,
     owner: ModelGatewayOwnerFields | null,
@@ -559,47 +690,15 @@ export function createModelGatewayCustody(
     );
   }
 
-  /**
-   * Main's send-time selection (`ai-credits-routing.ts`, which loads with no
-   * URL): the gateway's slot, and the endpoint it is routed at (null with no
-   * configured route, which picks the active slot's key, as main does).
-   */
-  function accountSelection(
-    owner: ModelGatewayOwnerFields | null,
-    input: { readonly organizationId: string; readonly gatewayId?: string },
-  ): {
-    readonly endpoint: string | null;
-    readonly slot: ModelGatewayCredentialSlot;
-  } | null {
-    const slot = resolveModelGatewayCredentialOwner(
-      owner,
-      input.organizationId,
-      undefined,
-      input.gatewayId,
-    );
-    if (!slot) return null;
-    return {
-      slot,
-      endpoint: normalizeModelGatewayBaseUrl(
-        configuredModelGatewayBaseUrl(
-          owner,
-          input.organizationId,
-          input.gatewayId,
-        ),
-      ),
-    };
-  }
-
   function seedAuthority(
     family: ModelGatewayCustodyFamily,
-    parses: (text: string) => boolean,
+    decode: (text: string) => string | null,
   ): VaultFamilyAuthority {
     return {
       resolve: () => Promise.resolve(DENIED),
       set: () => Promise.resolve(DENIED),
       clear: () => Promise.resolve(DENIED),
       importIfAbsent: (input) => {
-        // The seed module zeroes its buffer once this returns: copy first.
         const material = Uint8Array.from(input.material);
         const seed = {
           source: { ...input.source },
@@ -607,24 +706,33 @@ export function createModelGatewayCustody(
           material,
         };
         return serial(async (): Promise<GitHubCredentialMutation> => {
-          // Whole or nothing: a document this custody can't read is refused.
-          if (!parses(Buffer.from(material).toString('utf8'))) return DENIED;
-          const mutation = await family.authority.importIfAbsent(seed);
-          // An unconfirmed seed may have committed: announced like a commit,
-          // as an uncertain put is.
+          const decoded = decode(Buffer.from(material).toString('utf8'));
+          if (decoded === null) return DENIED;
+          const imported = Buffer.from(decoded, 'utf8');
+          let mutation: GitHubCredentialMutation;
+          try {
+            mutation = await family.authority.importIfAbsent({
+              ...seed,
+              material: imported,
+            });
+          } finally {
+            imported.fill(0);
+          }
           if (
             mutation.kind === 'committed' ||
             (mutation.kind === 'blocked' && mutation.reason === 'unconfirmed')
           )
-            emit(family);
+            emit(
+              family.row.family === 'model-gateway'
+                ? 'model-gateway'
+                : 'local-model-gateway',
+            );
           return mutation;
         })
-          .catch(
-            (): GitHubCredentialMutation => ({
-              kind: 'blocked',
-              reason: 'unavailable',
-            }),
-          )
+          .catch((): GitHubCredentialMutation => ({
+            kind: 'blocked',
+            reason: 'unavailable',
+          }))
           .finally(() => material.fill(0));
       },
     };
@@ -634,48 +742,111 @@ export function createModelGatewayCustody(
     served,
     authorize: (input) =>
       operation(async () => {
-        const seen = await view(input.expectedAccountId, false);
+        const accountSeed =
+          input.forSave === true ? await seedFailure(account) : null;
+        const seen = await view(input.expectedAccountId, DEVICE_ONLY);
         if (seen.kind !== 'ok') return seen;
-        const { owner } = seen;
-        if (mayBeDeviceGateway(owner.fields, input.organizationId))
-          return NOT_SERVED;
-        const slot = resolveModelGatewayCredentialOwner(
-          owner.fields,
-          input.organizationId,
-          input.baseUrl,
-          input.gatewayId,
-        );
+        const { owner, devices } = seen;
+        const target = targetOf(input.organizationId, owner.fields, devices);
+        if (typeof target !== 'string') return target;
+        const normalized =
+          normalizeModelGatewayBaseUrl(input.baseUrl) ?? input.baseUrl;
+        const egress = egressOf(owner, devices);
+        if (target === 'device') {
+          const document = devices.kind === 'ok' ? devices.document : null;
+          const endpoint = document
+            ? normalizeModelGatewayBaseUrl(input.baseUrl)
+            : null;
+          const gatewayKind = document
+            ? deviceGatewayKind(document, endpoint)
+            : undefined;
+          return {
+            kind: 'authorized',
+            baseUrl: normalized,
+            ...(document &&
+              endpoint !== null && {
+                endpoint,
+                device: localModelGatewayBinding(document, endpoint),
+              }),
+            accountId: LOCAL_MODEL_GATEWAY_ACCOUNT_ID,
+            slotKey: LOCAL_MODEL_GATEWAY_ACCOUNT_ID,
+            gatewayId: null,
+            ...(gatewayKind && { gatewayKind }),
+            egress,
+          };
+        }
+        const slot =
+          target === 'account'
+            ? resolveModelGatewayCredentialOwner(
+                owner.fields,
+                input.organizationId,
+                normalized,
+                input.gatewayId,
+              )
+            : null;
         if (!slot) return { kind: 'outsideAccountPolicy' };
+        if (accountSeed) return accountSeed;
         const gatewayKind = configuredModelGatewayKind(
           owner.fields,
           input.organizationId,
-          input.baseUrl,
+          normalized,
           input.gatewayId,
         );
         return {
           kind: 'authorized',
+          baseUrl: normalized,
           accountId: slot.accountId,
           slotKey: slot.key,
           gatewayId: slot.gatewayId ?? null,
           ...(gatewayKind && { gatewayKind }),
+          egress,
         };
       }),
 
     save: (input) =>
-      mutation(input, async (write) => {
-        const seen = await view(input.expectedAccountId, true);
+      mutation(input, async (writes) => {
+        const seen = await view(input.expectedAccountId, BOTH);
         if (seen.kind !== 'ok') return seen;
-        const { owner, accounts } = seen;
-        // The grant the caller probed under, against this owner read. An
-        // account grant that no longer holds is `accountChanged`, as before
-        // the device split: the key was already probed, so never `notServed`.
+        const { owner, devices, accounts } = seen;
         const { authorized } = input;
-        if (
-          (!authorized ||
-            authorized.accountId === LOCAL_MODEL_GATEWAY_ACCOUNT_ID) &&
-          mayBeDeviceGateway(owner.fields, input.organizationId)
-        )
-          return NOT_SERVED;
+        const target =
+          authorized && authorized.accountId !== LOCAL_MODEL_GATEWAY_ACCOUNT_ID
+            ? 'account'
+            : targetOf(input.organizationId, owner.fields, devices);
+        if (typeof target !== 'string') return target;
+        if (target === 'refused')
+          return authorized
+            ? ACCOUNT_CHANGED
+            : { kind: 'outsideAccountPolicy' };
+        if (target === 'device') {
+          if (devices.kind !== 'ok') return devices;
+          const binding = authorized?.device;
+          if (
+            binding &&
+            input.apiKey.trim() &&
+            !localModelGatewayBindingHolds(
+              devices.document,
+              binding,
+              input.baseUrlAtSave,
+            )
+          )
+            return ACCOUNT_CHANGED;
+          let outcome: 'saved' | 'cleared';
+          try {
+            outcome = applyLocalModelGatewaySave(
+              devices.document,
+              input,
+              now(),
+            );
+          } catch {
+            return { kind: 'invalidEndpoint' };
+          }
+          return (
+            (await writes.device(devices.document)) ?? {
+              kind: outcome,
+            }
+          );
+        }
         const slot = resolveModelGatewayCredentialOwner(
           owner.fields,
           input.organizationId,
@@ -705,16 +876,28 @@ export function createModelGatewayCustody(
             return { kind: 'invalidEndpoint' };
           throw error;
         }
-        return (await write(accounts.document)) ?? { kind: outcome };
+        return (
+          (await writes.account(accounts.document)) ?? {
+            kind: outcome,
+          }
+        );
       }),
 
     clear: (input) =>
-      mutation(input, async (write) => {
-        const seen = await view(input.expectedAccountId, true);
+      mutation(input, async (writes) => {
+        const seen = await view(input.expectedAccountId, BOTH);
         if (seen.kind !== 'ok') return seen;
-        const { owner, accounts } = seen;
-        if (mayBeDeviceGateway(owner.fields, input.organizationId))
-          return NOT_SERVED;
+        const { owner, devices, accounts } = seen;
+        const target = targetOf(input.organizationId, owner.fields, devices);
+        if (typeof target !== 'string') return target;
+        if (target === 'refused') return { kind: 'unauthorized' };
+        if (target === 'device') {
+          if (devices.kind !== 'ok') return devices;
+          if (Object.keys(devices.document.credentials).length === 0)
+            return { kind: 'nothing-to-clear' };
+          devices.document.credentials = {};
+          return (await writes.device(devices.document)) ?? { kind: 'cleared' };
+        }
         const slot = resolveModelGatewayCredentialOwner(
           owner.fields,
           input.organizationId,
@@ -730,12 +913,12 @@ export function createModelGatewayCustody(
           )
         )
           return { kind: 'nothing-to-clear' };
-        return (await write(accounts.document)) ?? { kind: 'cleared' };
+        return (await writes.account(accounts.document)) ?? { kind: 'cleared' };
       }),
 
     clearForEndpoint: (input) =>
-      mutation(input, async (write) => {
-        const seen = await view(undefined, true);
+      mutation(input, async (writes) => {
+        const seen = await view(undefined, ACCOUNT_ONLY);
         if (seen.kind !== 'ok') return seen;
         const { owner, accounts } = seen;
         if (accounts.kind !== 'ok') return accounts;
@@ -748,13 +931,16 @@ export function createModelGatewayCustody(
         )
           return { kind: 'ok', deleted: false };
         return (
-          (await write(accounts.document)) ?? { kind: 'ok', deleted: true }
+          (await writes.account(accounts.document)) ?? {
+            kind: 'ok',
+            deleted: true,
+          }
         );
       }),
 
     clearForRemovedGateway: (input) =>
-      mutation(input, async (write) => {
-        const seen = await view(undefined, true);
+      mutation(input, async (writes) => {
+        const seen = await view(undefined, ACCOUNT_ONLY);
         if (seen.kind !== 'ok') return seen;
         const { owner, accounts } = seen;
         if (accounts.kind !== 'ok') return accounts;
@@ -767,7 +953,10 @@ export function createModelGatewayCustody(
         )
           return { kind: 'ok', deleted: false };
         return (
-          (await write(accounts.document)) ?? { kind: 'ok', deleted: true }
+          (await writes.account(accounts.document)) ?? {
+            kind: 'ok',
+            deleted: true,
+          }
         );
       }),
 
@@ -786,58 +975,187 @@ export function createModelGatewayCustody(
       }),
 
     claimLegacy: (input) =>
-      mutation(input, async (write) => {
-        const seen = await view(input.expectedAccountId, true);
+      mutation(input, async (writes) => {
+        const seen = await view(input.expectedAccountId, ACCOUNT_ONLY);
         if (seen.kind !== 'ok') return seen;
         const { owner, accounts } = seen;
         if (accounts.kind !== 'ok') return accounts;
-        if (!applyModelGatewayClaimLegacy(accounts.document, owner.fields))
+        if (
+          !applyModelGatewayClaimLegacy(
+            accounts.document,
+            owner.fields,
+            input.defaults,
+          )
+        )
           return { kind: 'ok', changed: false };
         return (
-          (await write(accounts.document)) ?? { kind: 'ok', changed: true }
+          (await writes.account(accounts.document)) ?? {
+            kind: 'ok',
+            changed: true,
+          }
         );
+      }),
+
+    adoptDevice: (input) =>
+      mutation(input, async (writes) => {
+        const adopting = (owner: Extract<Owner, { kind: 'ok' }>): boolean => {
+          const personal = normalizeUuid(owner.fields?.personalOrganizationId);
+          return (
+            accountIdOf(owner) === input.accountId &&
+            personal !== null &&
+            personal === normalizeUuid(input.organizationId)
+          );
+        };
+        const unauthorized = {
+          kind: 'ok',
+          key: 'unauthorized',
+          deviceCleared: false,
+        } as const;
+        const seen = await view(input.expectedAccountId, BOTH);
+        if (seen.kind !== 'ok') return seen;
+        const { owner, devices, accounts } = seen;
+        if (!adopting(owner)) return unauthorized;
+        if (devices.kind !== 'ok') return devices;
+        const baseUrl = normalizeModelGatewayBaseUrl(input.baseUrl);
+        if (baseUrl === null)
+          return { kind: 'ok', key: 'no-key', deviceCleared: false };
+        const endpoint = baseUrl;
+        const local = localModelGatewayCredentialFor(
+          devices.document,
+          endpoint,
+        )?.record;
+        let key: 'adopted' | 'exists' | 'no-key' = 'no-key';
+        if (local) {
+          const slot = resolveModelGatewayCredentialOwner(
+            owner.fields,
+            input.organizationId,
+            baseUrl,
+          );
+          if (!slot || slot.accountId !== input.accountId) return unauthorized;
+          if (accounts.kind !== 'ok') return accounts;
+          const adoption = applyModelGatewayAdopt(
+            accounts.document,
+            slot,
+            { organizationId: input.organizationId, baseUrl, local },
+            now(),
+          );
+          key = adoption === 'copied' ? 'exists' : adoption;
+          if (key === 'adopted') {
+            const failed = await writes.account(accounts.document);
+            if (failed) return failed;
+            const again = await readOwner(input.expectedAccountId);
+            const current =
+              again.kind === 'ok' && adopting(again)
+                ? resolveModelGatewayCredentialOwner(
+                    again.fields,
+                    input.organizationId,
+                    baseUrl,
+                  )
+                : null;
+            const held =
+              current?.accountId === input.accountId
+                ? heldModelGatewayKey(
+                    accounts.document,
+                    current,
+                    input.organizationId,
+                    baseUrl,
+                  )
+                : undefined;
+            if (!held || held.record.apiKey !== local.apiKey)
+              return { kind: 'ok', key, deviceCleared: false };
+          }
+        }
+        if (
+          endpoint !== devices.document.config?.baseUrl ||
+          localModelGatewayCredentialFor(devices.document, endpoint)?.record !==
+            local ||
+          !(local
+            ? applyLocalModelGatewayAdoptionClear(
+                devices.document,
+                input.deviceRevision,
+                local,
+              )
+            : applyLocalModelGatewayClear(
+                devices.document,
+                input.deviceRevision,
+              ))
+        )
+          return { kind: 'ok', key, deviceCleared: false };
+        const failed = await writes.device(devices.document);
+        if (!failed) return { kind: 'ok', key, deviceCleared: true };
+        if (key === 'adopted' && failed.kind !== 'outcomeUnknown')
+          return { kind: 'ok', key, deviceCleared: false };
+        return failed;
       }),
 
     status: (input) =>
       operation(async () => {
-        // Refused before any read, as main's status IPC does: a malformed
-        // URL normalizes to null, which would otherwise read the active slot.
         if (
           input.baseUrl !== undefined &&
           normalizeModelGatewayBaseUrl(input.baseUrl) === null
         )
           return { kind: 'invalidEndpoint' };
-        const seen = await view(input.expectedAccountId, true);
+        const seen = await view(input.expectedAccountId, BOTH);
         if (seen.kind !== 'ok') return seen;
-        const { owner, accounts } = seen;
-        if (mayBeDeviceGateway(owner.fields, input.organizationId))
-          return NOT_SERVED;
-        if (accounts.kind !== 'ok') return accounts;
-        const record = loadAccountKey(
-          accounts.document,
-          owner.fields,
-          input.organizationId,
-          input.baseUrl,
-          input.gatewayId,
-        )?.record;
-        const slot = resolveModelGatewayCredentialOwner(
-          owner.fields,
-          input.organizationId,
-          undefined,
-          input.gatewayId,
-        );
-        const anyKey = Boolean(
-          slot &&
-          pickModelGatewayRecord(
+        const { owner, devices, accounts } = seen;
+        const target = targetOf(input.organizationId, owner.fields, devices);
+        if (typeof target !== 'string') return target;
+        let record:
+          | {
+              readonly apiKey: string;
+              readonly baseUrlAtSave: string;
+              readonly updatedAt: string;
+              readonly lastValidatedAt?: string;
+              readonly validated?: boolean;
+              readonly lastError?: string;
+            }
+          | undefined;
+        let anyKey = false;
+        if (target === 'device') {
+          if (devices.kind !== 'ok') return devices;
+          record = localModelGatewayCredentialFor(
+            devices.document,
+            input.baseUrl === undefined
+              ? undefined
+              : normalizeModelGatewayBaseUrl(input.baseUrl),
+          )?.record;
+          anyKey = Boolean(
+            localModelGatewayCredentialFor(
+              devices.document,
+            )?.record.apiKey.trim(),
+          );
+        } else if (target === 'account') {
+          if (accounts.kind !== 'ok') return accounts;
+          record = loadAccountKey(
             accounts.document,
+            owner.fields,
             input.organizationId,
-            slot,
-            null,
-          )?.record.apiKey.trim(),
-        );
+            input.baseUrl,
+            input.gatewayId,
+          )?.record;
+          const slot = resolveModelGatewayCredentialOwner(
+            owner.fields,
+            input.organizationId,
+            undefined,
+            input.gatewayId,
+          );
+          anyKey = Boolean(
+            slot &&
+            pickModelGatewayRecord(
+              accounts.document,
+              input.organizationId,
+              slot,
+              null,
+            )?.record.apiKey.trim(),
+          );
+        }
         const apiKey = record?.apiKey ?? '';
+        const fingerprint = connectionFingerprint(record);
         return {
           kind: 'ok',
+          ...(fingerprint === undefined
+            ? {}
+            : { connectionFingerprint: fingerprint }),
           hasKey: apiKey.trim() !== '',
           maskedSuffix: maskedSuffix(apiKey),
           baseUrlAtSave: record?.baseUrlAtSave ?? '',
@@ -860,20 +1178,41 @@ export function createModelGatewayCustody(
     lease: (input) =>
       operation(
         async (): Promise<ModelGatewayLease | ModelGatewayCustodyFailure> => {
-          // The owner is read after the document: a sign-in, switch or
-          // moved route during the read answers for the owner it moved to.
-          const seen = await view(input.expectedAccountId, true);
+          const seen = await view(input.expectedAccountId, BOTH);
           if (seen.kind !== 'ok') return seen;
-          const { owner, accounts } = seen;
-          if (mayBeDeviceGateway(owner.fields, input.organizationId))
-            return NOT_SERVED;
+          const { owner, devices, accounts } = seen;
           const endpoint = normalizeModelGatewayBaseUrl(input.baseUrl);
-          if (endpoint === null) return { kind: 'missing' };
+          const target = targetOf(input.organizationId, owner.fields, devices);
+          if (typeof target !== 'string') return target;
+          if (target === 'refused' || endpoint === null)
+            return { kind: 'missing' };
+          if (target === 'device') {
+            if (!vaultFamilyExecutionReadServed(device.row)) return NOT_SERVED;
+            if (devices.kind !== 'ok') return devices;
+            const found = localModelGatewayCredentialFor(devices.document);
+            if (
+              !found ||
+              found.endpoint !== endpoint ||
+              !savedForEndpoint(found.record, found.endpoint) ||
+              found.record.lastError ||
+              !found.record.apiKey.trim()
+            )
+              return { kind: 'missing' };
+            return {
+              kind: 'available',
+              value: found.record.apiKey,
+              credentialVersion: found.record.updatedAt,
+              rejection: {
+                accountId: LOCAL_MODEL_GATEWAY_ACCOUNT_ID,
+                organizationId: devices.document.organizationId,
+                gatewayId: null,
+                endpoint: found.endpoint,
+                credentialVersion: found.record.updatedAt,
+              },
+            };
+          }
           if (!vaultFamilyExecutionReadServed(account.row)) return NOT_SERVED;
-          // Main's send path: the key in the gateway's slot for its routed
-          // endpoint, sent only when saved for the requested URL, so a key
-          // staged for another endpoint is never sent while a route exists.
-          const selected = accountSelection(owner.fields, input);
+          const selected = modelGatewayLeaseSelection(owner.fields, input);
           if (!selected) return { kind: 'missing' };
           if (accounts.kind !== 'ok') return accounts;
           const found = pickModelGatewayRecord(
@@ -882,36 +1221,51 @@ export function createModelGatewayCustody(
             selected.slot,
             selected.endpoint,
           );
+          const rejected =
+            found && normalizeModelGatewayBaseUrl(found.record.baseUrlAtSave);
           if (
             !found ||
-            normalizeModelGatewayBaseUrl(found.record.baseUrlAtSave) !==
-              endpoint ||
+            !rejected ||
+            !savedForEndpoint(found.record, input.baseUrl) ||
             found.record.lastError ||
             !found.record.apiKey.trim()
           )
+            return { kind: 'missing' };
+          const rejection = {
+            accountId: found.record.accountId,
+            organizationId: found.record.organizationId,
+            gatewayId: modelGatewayRecordGatewayId(found.key, found.record),
+            endpoint: rejected,
+            credentialVersion: found.record.updatedAt,
+          };
+          if (!modelGatewayLeaseAdmits(owner.fields, input, rejection))
             return { kind: 'missing' };
           return {
             kind: 'available',
             value: found.record.apiKey,
             credentialVersion: found.record.updatedAt,
-            rejection: {
-              accountId: found.record.accountId,
-              organizationId: found.record.organizationId,
-              gatewayId: modelGatewayRecordGatewayId(found.key, found.record),
-              endpoint,
-              credentialVersion: found.record.updatedAt,
-            },
+            rejection,
           };
         },
       ),
 
     reject: (input) =>
-      mutation(input, async (write) => {
+      mutation(input, async (writes) => {
         if (input.status !== 401) return { kind: 'ignored' };
         const { rejection } = input;
-        // A device key's lease is G-1b's: this core never issued one.
-        if (rejection.accountId === LOCAL_MODEL_GATEWAY_ACCOUNT_ID)
-          return NOT_SERVED;
+        if (rejection.accountId === LOCAL_MODEL_GATEWAY_ACCOUNT_ID) {
+          const devices = await readDeviceDocument();
+          if (devices.kind !== 'ok') return devices;
+          if (
+            devices.document.organizationId !== rejection.organizationId ||
+            rejection.gatewayId !== null ||
+            !applyLocalModelGatewayRejection(devices.document, rejection, now())
+          )
+            return { kind: 'stale' };
+          return (
+            (await writes.device(devices.document)) ?? { kind: 'recorded' }
+          );
+        }
         const documents = await readAccountDocument();
         if (documents.kind !== 'ok') return documents;
         if (
@@ -922,7 +1276,196 @@ export function createModelGatewayCustody(
           )
         )
           return { kind: 'stale' };
-        return (await write(documents.document)) ?? { kind: 'recorded' };
+        return (
+          (await writes.account(documents.document)) ?? { kind: 'recorded' }
+        );
+      }),
+
+    probeKey: (input) =>
+      operation(
+        async (): Promise<
+          ModelGatewayProbeKey | ModelGatewayCustodyFailure
+        > => {
+          const candidate = input.apiKey !== undefined;
+          const seen = await view(
+            input.expectedAccountId,
+            candidate ? DEVICE_ONLY : BOTH,
+          );
+          if (seen.kind !== 'ok') return seen;
+          const { owner, devices, accounts } = seen;
+          if (
+            candidate &&
+            input.authorizedCandidate === true &&
+            owner.policyUnavailable
+          )
+            return STORAGE_UNAVAILABLE;
+          const target = targetOf(input.organizationId, owner.fields, devices);
+          if (typeof target !== 'string') return target;
+          if (target === 'refused') return { kind: 'outsideAccountPolicy' };
+          const found = (
+            apiKey: string,
+            gatewayKind: AiGatewayKind | undefined,
+          ): ModelGatewayProbeKey => ({
+            kind: 'key',
+            apiKey,
+            ...(gatewayKind && { gatewayKind }),
+            egress: egressOf(owner, devices),
+          });
+          const saved = (
+            apiKey: string | undefined,
+            gatewayKind: AiGatewayKind | undefined,
+          ): ModelGatewayProbeKey =>
+            apiKey ? found(apiKey, gatewayKind) : { kind: 'noKey' };
+          if (target === 'device') {
+            if (devices.kind !== 'ok') return devices;
+            const endpoint = normalizeModelGatewayBaseUrl(input.baseUrl);
+            const gatewayKind = deviceGatewayKind(devices.document, endpoint);
+            if (input.apiKey !== undefined)
+              return found(input.apiKey, gatewayKind);
+            const record = localModelGatewayCredentialFor(
+              devices.document,
+              endpoint,
+            )?.record;
+            return saved(
+              record && savedForEndpoint(record, endpoint)
+                ? record.apiKey
+                : undefined,
+              gatewayKind,
+            );
+          }
+          const gatewayKind = configuredModelGatewayKind(
+            owner.fields,
+            input.organizationId,
+            input.baseUrl,
+            input.gatewayId,
+          );
+          if (input.apiKey !== undefined) {
+            if (
+              devices.kind !== 'ok' &&
+              !namesOrganization(owner.fields, input.organizationId)
+            )
+              return devices;
+            if (
+              input.authorizedCandidate === true &&
+              !resolveModelGatewayCredentialOwner(
+                owner.fields,
+                input.organizationId,
+                normalizeModelGatewayBaseUrl(input.baseUrl) ?? input.baseUrl,
+                input.gatewayId,
+              )
+            )
+              return { kind: 'outsideAccountPolicy' };
+            return found(input.apiKey, gatewayKind);
+          }
+          const slot = resolveModelGatewayCredentialOwner(
+            owner.fields,
+            input.organizationId,
+            input.baseUrl,
+            input.gatewayId,
+          );
+          if (!slot) return { kind: 'outsideAccountPolicy' };
+          if (accounts.kind !== 'ok') return accounts;
+          const record = loadAccountKey(
+            accounts.document,
+            owner.fields,
+            input.organizationId,
+            input.baseUrl,
+            input.gatewayId,
+          )?.record;
+          return saved(
+            record && savedForEndpoint(record, input.baseUrl)
+              ? record.apiKey
+              : undefined,
+            gatewayKind,
+          );
+        },
+      ),
+
+    readDevice: (input) =>
+      operation(async () => {
+        const devices = await readDeviceDocument();
+        if (devices.kind !== 'ok') return devices;
+        const { document } = devices;
+        const accountId = input?.accountId;
+        return {
+          kind: 'ok',
+          organizationId: document.organizationId,
+          gateway: projectLocalModelGatewayConfig(document),
+          gatewayKind: localModelGatewayKind(document),
+          revision: localModelGatewayRevision(document),
+          endpointHosts: localModelGatewayHosts(document),
+          ...(accountId !== undefined && {
+            keptAccountRevision: document.keptAccountGateway[accountId] ?? null,
+          }),
+        };
+      }),
+
+    updateDevice: (patch, fence) =>
+      mutation(fence, async (writes) => {
+        const devices = await readDeviceDocument();
+        if (devices.kind !== 'ok') return devices;
+        let gateway: PersonalAiGatewayConfig;
+        try {
+          gateway = applyLocalModelGatewayUpdate(devices.document, patch);
+        } catch (error) {
+          if (error instanceof LocalModelGatewayError)
+            return { kind: error.code };
+          throw error;
+        }
+        return (
+          (await writes.device(devices.document)) ?? { kind: 'ok', gateway }
+        );
+      }),
+
+    clearDevice: (input) =>
+      mutation(input, async (writes) => {
+        const devices = await readDeviceDocument();
+        if (devices.kind !== 'ok') return devices;
+        if (
+          !applyLocalModelGatewayClear(devices.document, input.expectedRevision)
+        )
+          return { kind: 'ok', cleared: false };
+        return (
+          (await writes.device(devices.document)) ?? {
+            kind: 'ok',
+            cleared: true,
+          }
+        );
+      }),
+
+    recordConflictNotice: (input) =>
+      mutation(input, async (writes) => {
+        const devices = await readDeviceDocument();
+        if (devices.kind !== 'ok') return devices;
+        const notices = devices.document.conflictNotices;
+        if (notices[input.accountId] === input.revision)
+          return { kind: 'ok', recorded: false };
+        notices[input.accountId] = input.revision;
+        return (
+          (await writes.device(devices.document)) ?? {
+            kind: 'ok',
+            recorded: true,
+          }
+        );
+      }),
+
+    readKeptAccountChoice: (input) =>
+      operation(async () => {
+        const devices = await readDeviceDocument();
+        if (devices.kind !== 'ok') return devices;
+        return {
+          kind: 'ok',
+          revision:
+            devices.document.keptAccountGateway[input.accountId] ?? null,
+        };
+      }),
+
+    recordKeptAccountChoice: (input) =>
+      mutation(input, async (writes) => {
+        const devices = await readDeviceDocument();
+        if (devices.kind !== 'ok') return devices;
+        devices.document.keptAccountGateway[input.accountId] = input.revision;
+        return (await writes.device(devices.document)) ?? { kind: 'ok' };
       }),
 
     onChange: (listener) => {
@@ -936,22 +1479,17 @@ export function createModelGatewayCustody(
       {
         row: account.row,
         legacyGeneration: account.legacyGeneration,
-        authority: seedAuthority(
-          account,
-          (text) => parseModelGatewayDocument(text) !== null,
+        authority: seedAuthority(account, (text) =>
+          parseModelGatewayDocument(text) === null ? null : text,
         ),
       },
       {
         row: device.row,
         legacyGeneration: device.legacyGeneration,
-        authority: seedAuthority(
-          device,
-          (text) => parseLocalModelGatewayDocument(text) !== null,
-        ),
+        authority: seedAuthority(device, decodeLocalModelGatewaySeed),
       },
     ],
   };
-  // The one entry every caller reaches: each gateway id in its canonical form.
   return {
     ...custody,
     authorize: (input) => custody.authorize(withCanonicalGatewayId(input)),
@@ -963,6 +1501,7 @@ export function createModelGatewayCustody(
       custody.clearForRemovedGateway(withCanonicalGatewayId(input)),
     status: (input) => custody.status(withCanonicalGatewayId(input)),
     lease: (input) => custody.lease(withCanonicalGatewayId(input)),
+    probeKey: (input) => custody.probeKey(withCanonicalGatewayId(input)),
     reject: (input) =>
       custody.reject({
         ...input,

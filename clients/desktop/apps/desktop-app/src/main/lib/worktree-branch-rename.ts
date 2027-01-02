@@ -42,34 +42,18 @@ import {
   type BranchRenameRouteCaller,
 } from './daemon-worktree-branch-rename-route';
 
-/**
- * The caller of a branch rename: the desktop renderer's branch dialogs today.
- * A closed set, so the later receipt (CAN-3805) can name it.
- */
 export type WorktreeBranchRenameSource = 'desktop';
 
 export interface WorktreeBranchRenameRequest extends W5BoundaryOptions {
   source: WorktreeBranchRenameSource;
   workspaceId: string;
   worktreeId: string;
-  /**
-   * The member repository whose branch is renamed, or the source-backed root;
-   * absent for a single-repository worktree.
-   */
   repoId?: string;
   newBranchName: string;
-  /** A registered wire call's receipt scope and admission (W7b-4). */
   wireCall?: W5WireCall;
 }
 
-/**
- * The rename's one Git effect, injected so the command never runs Git
- * itself: `worker.git.branch.rename` on the desktop dispatcher today, and
- * the binding W5's daemon composition supplies later. It renames the current
- * branch of the checkout the ids name; a started rename is never aborted.
- */
 export interface WorktreeBranchRenameGit {
-  /** Publication after Git and metadata settle, before saving the keyed outcome. */
   onRenamed?: () => void;
   renameCheckoutBranch(
     this: void,
@@ -80,7 +64,6 @@ export interface WorktreeBranchRenameGit {
 
 export interface WorktreeBranchRenameOutcome {
   branchName: string;
-  /** The persisted row after the rename. */
   worktree: WorktreeData | null;
 }
 
@@ -91,19 +74,12 @@ export type WorktreeBranchRenameRefusal =
   | 'checkout-unavailable'
   | 'not-found';
 
-/**
- * The rename was refused. The name stays `Error`, so the message a renderer
- * sees is unchanged. A `not-found` refusal comes after the Git rename: the
- * branch was renamed, but the worktree has no row to record it on.
- */
 export class WorktreeBranchRenameRefusedError extends Error {
   constructor(
     readonly reason: WorktreeBranchRenameRefusal,
     message: string,
   ) {
     super(message);
-    // CAN-7293: a name Git refuses, or one another branch holds, is the
-    // person's input to change, never a defect asking them to reload.
     if (reason === 'invalid-branch-name' || reason === 'branch-unavailable')
       classifyError(this, 'input.not_accepted');
   }
@@ -133,21 +109,6 @@ function resolveRenameCheckout(request: WorktreeBranchRenameRequest): string {
   return resolveWorktreeCwd(request.workspaceId, request.worktreeId);
 }
 
-/**
- * `core.worktree.branch.rename` (CAN-3820), the typed in-process command
- * behind `worktree:rename-branch`. Admission (ids, the read-only
- * shared-container scope, the repository id) runs before any Git work; the
- * branch name is checked through Git in the target checkout, and the
- * checkout's branch renamed through the injected `git` port
- * (`worker.git.branch.rename`, CAN-5516); then the row is recorded under the
- * worktree list lock in one write, as a `worktree.branch.rename` decision
- * through the record decision port (W6f1): a root or single-repository rename
- * stores the sidebar `branchName`, and any rename clears the PR status, which
- * belonged to the old name. Optional keyed attempts reserve before Git and
- * save only the final outcome; repository locks cover metadata publication.
- * A failure after Git, including a missing row, keeps the rename and leaves a
- * keyed attempt recovery-required.
- */
 export async function renameWorktreeBranch(
   request: WorktreeBranchRenameRequest,
   git: WorktreeBranchRenameGit,
@@ -189,10 +150,6 @@ export async function renameWorktreeBranch(
           expectedRevision,
         );
         const checkout = resolveRenameCheckout(request);
-        // The worker resolves the checkout again and guards its own answer.
-        // A remap in between (repair, publish) can only pick the folder
-        // readers now show for the same repository, which shares the refs
-        // the name check below reads.
         if (
           memberRepoId(request) !== undefined &&
           (await isInsideAnotherCheckout(checkout))
@@ -267,7 +224,6 @@ export async function renameWorktreeBranch(
           git.onRenamed?.();
           return outcome;
         } catch (error) {
-          // Git succeeded even if the row disappeared before publication.
           if (
             error instanceof WorktreeBranchRenameRefusedError &&
             error.reason === 'not-found'

@@ -1,19 +1,12 @@
 import { z } from 'zod';
 import { CanopyQueryRequestMetadataSchema } from '../../common';
-import { CanopyErrorPayloadSchema, CanopyJsonValueSchema } from '../shared';
+import { canopyJsonValueSchemaNestedWithin } from '../../errors';
+import { CanopyErrorPayloadSchema } from '../shared';
 import {
   defineCanopyInstruction,
   defineCanopyInstructionRegistry,
 } from '../shared-messaging';
 import { CoreChatTurnCancelErrorSchema } from './commands-messaging';
-
-/*
- * CAN-9199 B3-E: `core.chat.resetToPoint`, the desktop `chat:reset-to-point`
- * channel. It rolls the worktree's Git state back to the snapshot taken
- * before a user message's turn and appends a `revert_info` row; the
- * transcript is otherwise unchanged. Only the desktop's proven peer calls it,
- * and the result is that desktop's own chat tab, as the channel answers.
- */
 
 const id = z.string().min(1).max(512);
 
@@ -47,8 +40,7 @@ export const CORE_CHAT_RESET_INSTRUCTION_DEFINITIONS =
       requiredGrants: ['core.chat.write'],
       params: CoreChatResetToPointParamsSchema,
       result: z.strictObject({
-        /** The chat tab after the reset, full transcript. */
-        tab: z.record(z.string(), CanopyJsonValueSchema),
+        tab: z.record(z.string(), canopyJsonValueSchemaNestedWithin(64)),
       }),
       error: CanopyErrorPayloadSchema.extend({
         code: z.enum(CORE_CHAT_RESET_TO_POINT_ERROR_CODES).optional(),
@@ -56,3 +48,6 @@ export const CORE_CHAT_RESET_INSTRUCTION_DEFINITIONS =
       }),
     }),
   });
+
+export * from './adhoc-migrate';
+export * from './worktree-fork';

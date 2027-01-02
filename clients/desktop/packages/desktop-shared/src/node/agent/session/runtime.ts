@@ -1,10 +1,3 @@
-/*
- * In-process session core runtime assembler (CAN-9909, Lane 3 PR 3).
- *
- * Only the composing host (`desktop-runtime.ts` on Electron main, or the core
- * daemon's agent host) imports this module and installs its returned
- * `AgentSessionRuntimePort` into `@canopy/core-runtime/node/agent/session`.
- */
 import type { AgentSessionRuntimePort } from '@canopy/core-runtime/node/agent/session';
 import * as childToolsSettlement from './child-tools-settlement';
 import * as sessionEventRouter from './session-event-router';
@@ -14,12 +7,12 @@ import * as utils from './utils';
 
 export function createAgentSessionRuntime(): AgentSessionRuntimePort {
   return {
-    // session-manager
     subscribeChatSessionActivity: sessionManager.subscribeChatSessionActivity,
     subscribeLiveBackgroundTasks: sessionManager.subscribeLiveBackgroundTasks,
     hasActiveChatTurns: sessionManager.hasActiveChatTurns,
     hasActiveChatWork: sessionManager.hasActiveChatWork,
     hasActiveChatWorkForWorktree: sessionManager.hasActiveChatWorkForWorktree,
+    getChatSessionLiveness: sessionManager.getChatSessionLiveness,
     getChatTurnConcurrencySnapshot:
       sessionManager.getChatTurnConcurrencySnapshot,
     hasActiveChatTurnsForProject: sessionManager.hasActiveChatTurnsForProject,
@@ -27,8 +20,6 @@ export function createAgentSessionRuntime(): AgentSessionRuntimePort {
     restrictSessionApprovalRules: sessionManager.restrictSessionApprovalRules,
     canReuseSession: sessionManager.canReuseSession,
     getSessionChangedOptions: sessionManager.getSessionChangedOptions,
-    canPreserveSessionCapabilitySnapshot:
-      sessionManager.canPreserveSessionCapabilitySnapshot,
     getSession: sessionManager.getSession,
     getSessionDeferredToolsAllowed:
       sessionManager.getSessionDeferredToolsAllowed,
@@ -40,9 +31,13 @@ export function createAgentSessionRuntime(): AgentSessionRuntimePort {
     getSessionAiCreditsRoutedState:
       sessionManager.getSessionAiCreditsRoutedState,
     isSessionAccountProxyRouted: sessionManager.isSessionAccountProxyRouted,
+    isSessionNativeLogin: sessionManager.isSessionNativeLogin,
     getActiveChatIds: sessionManager.getActiveChatIds,
     getActiveSessionInfos: sessionManager.getActiveSessionInfos,
     getAllActiveSessionInfos: sessionManager.getAllActiveSessionInfos,
+    hasLiveChatProviderSession: sessionManager.hasLiveChatProviderSession,
+    getUnsettledChatSessions: sessionManager.getUnsettledChatSessions,
+    forceEndSessionTeardowns: sessionManager.forceEndSessionTeardowns,
     refreshCodexSessionsAfterMcpOAuth:
       sessionManager.refreshCodexSessionsAfterMcpOAuth,
     destroySession: sessionManager.destroySession,
@@ -114,7 +109,6 @@ export function createAgentSessionRuntime(): AgentSessionRuntimePort {
     getLiveBackgroundTasksForChat: sessionManager.getLiveBackgroundTasksForChat,
     getChildToolLiveness: sessionManager.getChildToolLiveness,
 
-    // session-event-router
     getTurnRootAcceptance: sessionEventRouter.getTurnRootAcceptance,
     isOwnedDelegationEvent: sessionEventRouter.isOwnedDelegationEvent,
     activatePendingTurnRoute: sessionEventRouter.activatePendingTurnRoute,
@@ -131,15 +125,12 @@ export function createAgentSessionRuntime(): AgentSessionRuntimePort {
         }
       : {}),
 
-    // typed-steer-turn-model-config
     captureTypedSteerTurnModelConfig:
       typedSteerTurnModelConfig.captureTypedSteerTurnModelConfig,
     typedSteerMatchesTurn: typedSteerTurnModelConfig.typedSteerMatchesTurn,
 
-    // child-tools-settlement
     startChildToolsSettlement: childToolsSettlement.startChildToolsSettlement,
 
-    // utils
     generateChatSummary: utils.generateChatSummary,
   };
 }

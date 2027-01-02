@@ -6,8 +6,6 @@ interface ExecToken {
   quotedCode: boolean;
 }
 
-// Desktop entries are data, not shell programs. Deliberately do not support
-// launchers that can reinterpret their remaining argv as code or another command.
 const WRAPPER =
   /^(?:(?:ba|da|a|k|z|fi|tc|c)?sh|busybox|env|sudo|doas|pkexec|su|xargs|nohup|setsid|nice|ionice|chrt|timeout|bwrap|firejail|systemd-run|flatpak|snap|gtk-launch|gio|xdg-open|(?:python|perl|ruby|node|nodejs|php|lua|tclsh|wish|deno|bun|java|js|qjs|gjs|pwsh|powershell|elvish|nu)(?:[\d.]+)?)$/i;
 
@@ -54,7 +52,6 @@ export function decodeDesktopString(raw: string): string | undefined {
   return decoded;
 }
 
-/** First unescape the desktop string, then tokenize Exec (never shell-parse). */
 function tokenize(raw: string): ExecToken[] | undefined {
   if (raw.length > 16_384 || /[\0\r\n]/.test(raw)) return undefined;
   const decoded = decodeDesktopString(raw);
@@ -90,7 +87,6 @@ function tokenize(raw: string): ExecToken[] | undefined {
       flush();
       continue;
     }
-    // Unquoted shell syntax is invalid Exec syntax, not an invitation to evaluate.
     if ((!quoted && /['><~|&;$*?#()`]/.test(c)) || (quoted && /[$`]/.test(c)))
       return undefined;
     if (c === '%' && decoded[i + 1] === '%') {
@@ -179,7 +175,6 @@ export function parseDesktopExec(
   return { command, args, hasTarget: targets > 0 };
 }
 
-/** Known terminal interfaces only; never feed an entry-supplied command to -e. */
 export function terminalDirectoryArgs(
   command: string,
   cwd: string,
@@ -256,10 +251,6 @@ const TERMINAL_VALUE_OPTIONS: Readonly<Record<string, readonly string[]>> = {
   kgx: ['--title'],
 };
 
-/** Terminal command modes are deny-by-default, including positional commands,
- * attached short flags and --. Only display/profile switches are accepted.
- * Unknown terminals need an explicit adapter: their command execution switches
- * and cwd semantics cannot safely be inferred from category metadata. */
 export function terminalLaunchArgs(
   command: string,
   entryArgs: readonly string[],
@@ -279,8 +270,6 @@ export function terminalLaunchArgs(
     }
     const equal = arg.indexOf('=');
     const key = equal < 0 ? arg : arg.slice(0, equal);
-    // Upstream WezTerm uses `start --cwd .`. Replace its directory with the
-    // selected worktree, while still validating every other entry argument.
     const replaceCwd = terminal === 'wezterm' && key === '--cwd';
     if (!replaceCwd && !TERMINAL_VALUE_OPTIONS[terminal]?.includes(key))
       return undefined;

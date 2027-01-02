@@ -13,16 +13,11 @@ import { toAppError } from '@canopy/protocol/app-errors';
 import { useCanopyCloudAccountState } from '../hooks/useCanopyCloudAccountState';
 import { isInstalledSourceSkill } from './cloud-picker-local-items';
 
-/** What COMPOSER's cloud plugin picker passes for a `needs_upload` row (R5d). */
 export interface CloudCopyConsentRequest {
-  /** A row `needsCloudUpload` accepts: a desktop entry the cloud lacks. */
   readonly row: CloudCapabilityUploadRow;
-  /** The account the cloud chat belongs to; the copy is refused for another. */
   readonly accountId: string;
-  /** The web core entry to select: the cloud copy, not the desktop entry. */
   readonly onDone: (cloudEntryId: string) => void;
   readonly onCancel: () => void;
-  /** The picker's document, so consent opens in the same window. */
   readonly ownerDocument?: Document;
 }
 
@@ -41,13 +36,6 @@ const REFUSALS: Record<
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === 'object' && value !== null && !Array.isArray(value);
 
-/**
- * The desktop side of the picker's cloud-copy slot (CAN-6176 9c): analyses a
- * desktop skill or plugin in main, shows the shared consent dialog, and on
- * Add publishes it through the local core's `core.catalog.entry.publish`
- * with the package the person agreed to. A server copy (#8711) joins here
- * when that dialog lands.
- */
 export function CloudCopyConsentHost({
   row,
   accountId,
@@ -62,7 +50,6 @@ export function CloudCopyConsentHost({
       : row.state.action === 'publish_plugin'
         ? 'plugin'
         : null;
-  // An installed skill's copy asks again after every change (CAN-6943).
   const offerKeepInStep =
     kind === 'skill' && !isInstalledSourceSkill(entry.entryId);
   const [analysis, setAnalysis] =
@@ -72,8 +59,6 @@ export function CloudCopyConsentHost({
   const [selected, setSelected] = useState<readonly string[]>([]);
   const [audience, setAudience] = useState<CloudCopyConsentAudience>('private');
   const generation = useRef(0);
-  // A sign-in change while the dialog is open analyses again, so the dialog
-  // refuses a copy for any account but the chat's (CAN-6176).
   const signedInAccountId =
     useCanopyCloudAccountState().account?.account?.id ?? null;
 
@@ -139,8 +124,6 @@ export function CloudCopyConsentHost({
         package: {
           analysisId: analysis.analysisId,
           selectedOptionalResourceIds: [...selected],
-          // The dialog offers it for a custom skill only; main records an
-          // installed skill's copy as never kept in step either way.
           keepInStep: offerKeepInStep && choice.keepInStep,
         },
         expectedAccountId: accountId,
@@ -148,8 +131,6 @@ export function CloudCopyConsentHost({
       },
     });
     if (!reply.ok) {
-      // A stale or blocked package is checked again, so the dialog shows
-      // what would go now.
       const code = isRecord(reply.error) ? reply.error.code : undefined;
       if (
         code === 'core.catalog.packageStale' ||

@@ -25,7 +25,6 @@ import { resolveRepository } from './worker-git-adapter';
 
 let route: DaemonGitRoute | undefined;
 
-/** What the host supplies; everything else is production's own wiring. */
 export interface DesktopDaemonGitRouteHost {
   readonly hostContext: DaemonGitRouteInputs['hostContext'];
   readonly connections: DaemonGitRouteInputs['connections'];
@@ -34,11 +33,6 @@ export interface DesktopDaemonGitRouteHost {
   readonly record: ReachableDaemonGitRouteOptions['record'];
 }
 
-/**
- * The production Git route over `host`'s daemon connection: its selection,
- * admission, reachability rule and app version, shared with the goldens so a
- * miswired input fails them.
- */
 export function createDesktopDaemonGitRoute(
   host: DesktopDaemonGitRouteHost,
 ): DaemonGitRoute {
@@ -59,18 +53,10 @@ export function createDesktopDaemonGitRoute(
         ...inputs,
       }),
     record: host.record,
-    // __CANOPY_APP_VERSION__: CANOPY_VERSION, else the root version, the
-    // expression scripts/build-core-daemon.mjs stamps the daemon's buildVersion with.
     appVersion: getDesktopInstrumentationConfig().appVersion,
   });
 }
 
-/**
- * Selects branch list, worktree health, changed files, recorded remote and
- * window Git facts on macOS, Linux and Windows (CAN-4729, CAN-6803, CAN-9905)
- * under the shared background-service rule (CAN-5541); constructing the route
- * makes no contact.
- */
 export function getDesktopDaemonGitRoute(): DaemonGitRoute {
   if (route) return route;
   const health = getElectronDaemonHealth();
@@ -79,7 +65,6 @@ export function getDesktopDaemonGitRoute(): DaemonGitRoute {
     hostContext: getElectronDaemonFilesContext,
     connections: getElectronDaemonConnections,
     reachability: {
-      // During W5 handoff, refuse selected reads without dialing the old host.
       isLatched: () => health.isLatched() || isElectronW5HandoffPending(),
       noteFallback: (reason) => health.noteFallback('git_reads', reason),
     },

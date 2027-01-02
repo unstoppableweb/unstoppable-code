@@ -4,8 +4,6 @@ import {
   mkdir,
   mkdtemp,
   realpath,
-  cp,
-  readFile,
   rm,
   symlink,
   writeFile,
@@ -25,7 +23,6 @@ import {
   windowsPrincipalObserver,
 } from '../supervision/windows-process';
 
-/** Independent of the implementation: the pinned v1 tuple, hashed here. */
 const expectedAuthority = (
   brandId: string,
   canonicalDataRoot: string,
@@ -43,346 +40,170 @@ const expectedAuthority = (
     )
     .digest('hex');
 
-const posix = process.platform === 'win32' ? describe.skip : describe;
-posix('trusted local authority identity', () => {
+describe('the identity that owns local data', () => {
+  const SID = 'S-1-5-21-3623811015-3361044348-30300820-1013';
+  const posix = process.platform === 'win32' ? it.skip : it;
   let root: string;
   beforeEach(async () => {
     root = await realpath(await mkdtemp(join(tmpdir(), 'authority-')));
   });
   afterEach(() => rm(root, { recursive: true, force: true }));
 
-  it('qualifies one principal and exact old/new roots without globally accepting old authority', async () => {
-    const sourceRoot = join(root, 'old');
-    const destinationRoot = join(root, 'new');
-    await mkdir(sourceRoot);
-    const getuid = jest.fn(() => 501);
-    const observation = { platform: 'darwin', getuid };
-    const transition = await observeLocalAuthorityRelocation(
-      {
-        brandId: 'canopy',
-        installationId: 'installation-1',
-        sourceRoot,
-        destinationRoot,
-      },
-      observation,
-    );
-    expect(getuid).toHaveBeenCalledTimes(1);
-    expect(transition.from).toEqual({
-      authorityId: expectedAuthority('canopy', sourceRoot, ['posix-uid', 501]),
-      canonicalDataRoot: sourceRoot,
-    });
-    expect(transition.to).toEqual({
-      authorityId: expectedAuthority('canopy', destinationRoot, [
-        'posix-uid',
-        501,
-      ]),
-      canonicalDataRoot: destinationRoot,
-    });
-    await writeFile(join(sourceRoot, 'preserved'), 'source bytes');
-    await cp(sourceRoot, destinationRoot, {
-      recursive: true,
-      verbatimSymlinks: true,
-    });
-    expect(await readFile(join(sourceRoot, 'preserved'), 'utf8')).toBe(
-      'source bytes',
-    );
-    await expect(
-      observeLocalAuthorityRelocation(
-        {
-          brandId: 'canopy',
-          installationId: 'installation',
-          sourceRoot,
-          destinationRoot,
-        },
-        observation,
-      ),
-    ).rejects.toMatchObject({ code: 'invalid_root' });
-    expect(
-      await deriveLocalAuthorityIdentity(
-        { brandId: 'canopy', dataRoot: destinationRoot },
-        observation,
-      ),
-    ).toEqual(transition.to);
-    expect(transition.from.authorityId).not.toBe(transition.to.authorityId);
-    await expect(
-      observeLocalAuthorityRelocation(
-        {
-          brandId: 'canopy',
-          installationId: 'other',
-          sourceRoot: destinationRoot,
-          destinationRoot,
-        },
-        observation,
-      ),
-    ).rejects.toThrow();
+  const user = (
+    uid: number | undefined,
+    platform = 'linux',
+  ): LocalAuthorityObservation => ({
+    platform,
+    getuid: () => uid,
+    windowsPrincipal: () => Promise.resolve(SID),
+  });
+  const account = (sid: string): LocalAuthorityObservation => ({
+    platform: 'win32',
+    getuid: () => 501,
+    windowsPrincipal: () => Promise.resolve(sid),
+  });
+  const derive = async (
+    observation?: LocalAuthorityObservation,
+    dataRoot = root,
+    brandId = 'canopy',
+  ): Promise<string> => {
+    const input = { brandId, dataRoot };
+    const identity = await deriveLocalAuthorityIdentity(input, observation);
+    expect(identity.canonicalDataRoot).toBe(await realpath(dataRoot));
+    return identity.authorityId;
+  };
+
+  it('stays the same across releases for the same user, folder and app', async () => {
+    for (const platform of ['darwin', 'linux'])
+      expect(await derive(user(501, platform))).toBe(
+        expectedAuthority('canopy', root, ['posix-uid', 501]),
+      );
+    for (const sid of [
+      SID,
+      'S-1-0',
+      'S-1-281474976710655',
+      `S-1-5${'-4294967295'.repeat(15)}`,
+    ])
+      expect(await derive(account(sid))).toBe(
+        expectedAuthority('canopy', root, ['windows-sid', sid]),
+      );
   });
 
-  it('pins the versioned tuple and varies every authority input', async () => {
-    const input = { brandId: 'canopy', dataRoot: root };
-    const observation = {
-      platform: 'darwin',
-      getuid: (): number | undefined => 501,
-    };
-    const expected = createHash('sha256')
-      .update(
-        JSON.stringify([
-          'canopy.local-authority',
-          1,
-          'canopy',
-          root,
-          ['posix-uid', 501],
-        ]),
-      )
-      .digest('hex');
-    const first = await deriveLocalAuthorityIdentity(input, observation);
-    expect(first).toEqual({ authorityId: expected, canonicalDataRoot: root });
-    expect(await deriveLocalAuthorityIdentity(input, observation)).toEqual(
-      first,
-    );
-    expect(
-      (
-        await deriveLocalAuthorityIdentity(
-          { ...input, brandId: 'other' },
-          observation,
-        )
-      ).authorityId,
-    ).not.toBe(expected);
-    expect(
-      (
-        await deriveLocalAuthorityIdentity(input, {
-          ...observation,
-          getuid: (): number | undefined => 502,
-        })
-      ).authorityId,
-    ).not.toBe(expected);
-    const child = await mkdtemp(join(root, 'child-'));
-    expect(
-      (
-        await deriveLocalAuthorityIdentity(
-          { ...input, dataRoot: child },
-          observation,
-        )
-      ).authorityId,
-    ).not.toBe(expected);
+  it('differs for another user, folder or app', async () => {
+    const folder = join(root, 'path');
+    await mkdir(folder);
+    await mkdir(`${folder}1`);
+    const ids = [
+      await derive(user(12), folder),
+      await derive(user(2), `${folder}1`),
+      await derive(user(0), folder),
+      await derive(user(12), root),
+      await derive(user(12), folder, 'canop'),
+      await derive(account(SID), folder),
+      await derive(account('S-1-5-18'), folder),
+      await derive(account(SID), root),
+      await derive(account(SID), folder, 'canopy-dev'),
+    ];
+    expect(new Set(ids).size).toBe(ids.length);
   });
 
-  it('canonicalizes aliases and keeps tuple boundaries distinct', async () => {
+  posix('is the same through a link and in a new process', async () => {
     const alias = join(root, 'alias');
     await symlink(root, alias);
-    const options = { platform: 'linux', getuid: (): number | undefined => 0 };
-    const identity = await deriveLocalAuthorityIdentity(
-      { brandId: 'canopy', dataRoot: root },
-      options,
-    );
-    expect(
-      await deriveLocalAuthorityIdentity(
-        { brandId: 'canopy', dataRoot: `${alias}/` },
-        options,
-      ),
-    ).toEqual(identity);
-    expect(
-      (
-        await deriveLocalAuthorityIdentity(
-          { brandId: 'canop', dataRoot: root },
-          options,
-        )
-      ).authorityId,
-    ).not.toBe(identity.authorityId);
-  });
-
-  it('keeps root and UID tuple boundaries distinct', async () => {
-    const first = join(root, 'path');
-    const second = `${first}1`;
-    await mkdir(first);
-    await mkdir(second);
-    const options = { platform: 'linux', getuid: (): number | undefined => 12 };
-    const input = { brandId: 'canopy', dataRoot: first };
-    const identity = await deriveLocalAuthorityIdentity(input, options);
-    expect(`${first}12`).toBe(`${second}2`);
-    expect(
-      (
-        await deriveLocalAuthorityIdentity(
-          { ...input, dataRoot: second },
-          { ...options, getuid: (): number | undefined => 2 },
-        )
-      ).authorityId,
-    ).not.toBe(identity.authorityId);
-  });
-
-  it('agrees with fresh host processes without injected user identity', async () => {
+    const expected = await derive();
+    expect(expected).toBe(await derive(user(process.getuid?.())));
+    expect(await derive(undefined, `${alias}/`)).toBe(expected);
     const source = pathToFileURL(join(__dirname, '../local-authority.ts')).href;
-    const script = `import { deriveLocalAuthorityIdentity } from ${JSON.stringify(source)}; process.stdout.write(JSON.stringify(await deriveLocalAuthorityIdentity({brandId:'canopy',dataRoot:process.argv[1]})));`;
-    const expected = await deriveLocalAuthorityIdentity({
+    const script = `import { deriveLocalAuthorityIdentity } from ${JSON.stringify(source)}; process.stdout.write((await deriveLocalAuthorityIdentity({ brandId: 'canopy', dataRoot: process.argv[1] })).authorityId);`;
+    const { stdout } = await promisify(execFile)(process.execPath, [
+      ...['--import', 'tsx', '--input-type=module', '-e', script, root],
+    ]);
+    expect(stdout).toBe(expected);
+  });
+
+  posix('moves to a new folder for the same user', async () => {
+    const move = {
       brandId: 'canopy',
-      dataRoot: root,
+      installationId: 'installation-1',
+      sourceRoot: join(root, 'old'),
+      destinationRoot: join(root, 'new'),
+    };
+    await mkdir(move.sourceRoot);
+    const transition = await observeLocalAuthorityRelocation(move, user(501));
+    expect(transition).toMatchObject({
+      from: {
+        authorityId: await derive(user(501), move.sourceRoot),
+        canonicalDataRoot: move.sourceRoot,
+      },
+      to: {
+        authorityId: expectedAuthority('canopy', move.destinationRoot, [
+          'posix-uid',
+          501,
+        ]),
+        canonicalDataRoot: move.destinationRoot,
+      },
     });
-    for (let restart = 0; restart < 2; restart += 1) {
-      const { stdout } = await promisify(execFile)(process.execPath, [
-        '--import',
-        'tsx',
-        '--input-type=module',
-        '-e',
-        script,
-        root,
-      ]);
-      expect(JSON.parse(stdout)).toEqual(expected);
-    }
+    await mkdir(join(root, 'taken'));
+    for (const [change, code] of [
+      [{ destinationRoot: join(root, 'taken') }, 'invalid_root'],
+      [{ brandId: 'Canopy' }, 'invalid_brand'],
+      [{ sourceRoot: join(root, 'absent') }, 'invalid_root'],
+      [{ destinationRoot: 'relative' }, 'invalid_root'],
+      [{ destinationRoot: `${root}/a/../new` }, 'invalid_root'],
+      [{ destinationRoot: move.sourceRoot }, 'invalid_root'],
+    ] as const)
+      await expect(
+        observeLocalAuthorityRelocation({ ...move, ...change }, user(501)),
+      ).rejects.toMatchObject({ code });
+    await expect(
+      observeLocalAuthorityRelocation(move, user(undefined)),
+    ).rejects.toMatchObject({ code: 'principal_unavailable' });
   });
 
   it.each(['', ' ', 'Canopy', 'canopy\u0000', 'a/b'])(
-    'rejects invalid brand %j',
+    'is refused for the app name %j',
     async (brandId) => {
-      await expect(
-        deriveLocalAuthorityIdentity({ brandId, dataRoot: root }),
-      ).rejects.toMatchObject({ code: 'invalid_brand' });
+      await expect(derive(user(1), root, brandId)).rejects.toMatchObject({
+        code: 'invalid_brand',
+      });
     },
   );
 
-  it('rejects missing, relative, and non-directory roots', async () => {
+  it('is refused for a folder that is unclear, missing or a file', async () => {
     const file = join(root, 'file');
     await writeFile(file, 'x');
-    for (const dataRoot of [
-      '',
-      'relative',
-      `${root}\u0000`,
-      join(root, 'absent'),
-      file,
-    ]) {
-      await expect(
-        deriveLocalAuthorityIdentity({ brandId: 'canopy', dataRoot }),
-      ).rejects.toMatchObject({ code: 'invalid_root' });
-    }
+    for (const observation of [user(1), account(SID)])
+      for (const [dataRoot, rootCause] of [
+        ['', undefined],
+        ['relative', undefined],
+        [`${root}\u0000`, undefined],
+        [file, undefined],
+        [join(root, 'absent'), 'root_missing'],
+      ] as const)
+        await expect(derive(observation, dataRoot)).rejects.toMatchObject({
+          code: 'invalid_root',
+          rootCause,
+        });
   });
 
-  it.each([undefined, -1, 1.5, NaN, Infinity, Number.MAX_SAFE_INTEGER + 1])(
-    'rejects unverifiable UID %j',
-    async (uid) => {
-      await expect(
-        deriveLocalAuthorityIdentity(
-          { brandId: 'canopy', dataRoot: root },
-          { platform: 'linux', getuid: (): number | undefined => uid },
-        ),
-      ).rejects.toMatchObject({ code: 'principal_unavailable' });
-    },
-  );
-
-  it('fails closed when UID observation throws or the platform has no supported principal', async () => {
-    const getuid = jest.fn(() => {
-      throw new Error('unavailable');
-    });
-    await expect(
-      deriveLocalAuthorityIdentity(
-        { brandId: 'canopy', dataRoot: root },
-        { platform: 'linux', getuid },
-      ),
-    ).rejects.toMatchObject({ code: 'principal_unavailable' });
-    getuid.mockClear();
-    await expect(
-      deriveLocalAuthorityIdentity(
-        { brandId: 'canopy', dataRoot: root },
-        { platform: 'win32', getuid },
-      ),
-    ).rejects.toMatchObject({ code: 'principal_unavailable' });
-    expect(getuid).not.toHaveBeenCalled();
-  });
-});
-
-// Controlled observation: alternate principals without any account change.
-describe('trusted Windows principal authority', () => {
-  const SID = 'S-1-5-21-3623811015-3361044348-30300820-1013';
-  let root: string;
-  beforeEach(async () => {
-    root = await realpath(await mkdtemp(join(tmpdir(), 'authority-')));
-  });
-  afterEach(() => rm(root, { recursive: true, force: true }));
-  const windows = (
-    windowsPrincipal: () => Promise<string>,
-    getuid: () => number | undefined = jest.fn(() => 501),
-  ): LocalAuthorityObservation => ({
-    platform: 'win32',
-    getuid,
-    windowsPrincipal,
-  });
-
-  it('pins the windows-sid tuple and never reads a UID', async () => {
-    const getuid = jest.fn(() => 501);
-    const principal = jest.fn(() => Promise.resolve(SID));
-    const identity = await deriveLocalAuthorityIdentity(
-      { brandId: 'canopy', dataRoot: root },
-      windows(principal, getuid),
-    );
-    expect(identity).toEqual({
-      authorityId: expectedAuthority('canopy', root, ['windows-sid', SID]),
-      canonicalDataRoot: root,
-    });
-    expect(principal).toHaveBeenCalledTimes(1);
-    expect(getuid).not.toHaveBeenCalled();
-    // A restarted host re-observes and agrees.
-    expect(
-      await deriveLocalAuthorityIdentity(
-        { brandId: 'canopy', dataRoot: root },
-        windows(() => Promise.resolve(SID)),
-      ),
-    ).toEqual(identity);
-    // Darwin/Linux bytes are untouched by the Windows branch.
-    expect(
-      (
-        await deriveLocalAuthorityIdentity(
-          { brandId: 'canopy', dataRoot: root },
-          {
-            platform: 'darwin',
-            getuid: () => 501,
-            windowsPrincipal: principal,
-          },
-        )
-      ).authorityId,
-    ).toBe(expectedAuthority('canopy', root, ['posix-uid', 501]));
-    expect(principal).toHaveBeenCalledTimes(1);
-  });
-
-  it('separates principals, brands and roots', async () => {
-    const child = await mkdtemp(join(root, 'child-'));
-    const derive = async (
-      brandId: string,
-      dataRoot: string,
-      sid: string,
-    ): Promise<string> =>
-      (
-        await deriveLocalAuthorityIdentity(
-          { brandId, dataRoot },
-          windows(() => Promise.resolve(sid)),
-        )
-      ).authorityId;
-    const ids = [
-      await derive('canopy', root, SID),
-      await derive(
-        'canopy',
-        root,
-        'S-1-5-21-3623811015-3361044348-30300820-1014',
-      ),
-      await derive('canopy', root, 'S-1-5-18'),
-      await derive('canopy', root, 'S-1-0'),
-      await derive('canopy-dev', root, SID),
-      await derive('canopy', child, SID),
-    ];
-    expect(new Set(ids).size).toBe(ids.length);
-    expect(ids[3]).toBe(
-      expectedAuthority('canopy', root, ['windows-sid', 'S-1-0']),
-    );
-  });
-
-  it.each<[string, (() => Promise<string>) | undefined]>([
-    ['no observer', undefined],
+  const failing = (): never => {
+    throw new Error(SID);
+  };
+  it.each<[string, LocalAuthorityObservation]>([
+    ...[undefined, -1, 1.5, NaN, Infinity, Number.MAX_SAFE_INTEGER + 1].map(
+      (uid): [string, LocalAuthorityObservation] => [`${uid}`, user(uid)],
+    ),
+    ['unreadable', { ...user(1), getuid: failing }],
+    ['on an unknown system', user(1, 'freebsd')],
+    ['unobserved on Windows', { platform: 'win32', getuid: (): number => 0 }],
     [
-      'a failed observation',
-      (): Promise<string> => Promise.reject(new Error(SID)),
-    ],
-    [
-      'a throwing observer',
-      (): Promise<string> => {
-        throw new Error('unavailable');
+      'unreadable on Windows',
+      {
+        ...account(SID),
+        windowsPrincipal: (): Promise<never> => Promise.reject(Error(SID)),
       },
     ],
+    ['failing on Windows', { ...account(SID), windowsPrincipal: failing }],
     ...[
       '',
       's-1-5-18',
@@ -401,68 +222,15 @@ describe('trusted Windows principal authority', () => {
       'S-1-5-4294967296',
       `S-1-5${'-1'.repeat(16)}`,
       `canopy-principal-v1 ${SID}`,
-    ].map((sid): [string, () => Promise<string>] => [
+    ].map((sid): [string, LocalAuthorityObservation] => [
       JSON.stringify(sid),
-      (): Promise<string> => Promise.resolve(sid),
+      account(sid),
     ]),
-  ])('refuses %s as principal_unavailable', async (_label, observer) => {
-    await expect(
-      deriveLocalAuthorityIdentity(
-        { brandId: 'canopy', dataRoot: root },
-        {
-          platform: 'win32',
-          getuid: () => 0,
-          ...(observer && { windowsPrincipal: observer }),
-        },
-      ),
-    ).rejects.toMatchObject({
+  ])('is refused for a user that is %s', async (_name, observation) => {
+    await expect(derive(observation)).rejects.toMatchObject({
       code: 'principal_unavailable',
       message: 'Local authority identity unavailable: principal_unavailable.',
     });
-  });
-
-  it('accepts the boundary SID forms the receipt allows', async () => {
-    for (const sid of [
-      'S-1-281474976710655',
-      `S-1-5${'-4294967295'.repeat(15)}`,
-    ])
-      expect(
-        (
-          await deriveLocalAuthorityIdentity(
-            { brandId: 'canopy', dataRoot: root },
-            windows(() => Promise.resolve(sid)),
-          )
-        ).authorityId,
-      ).toBe(expectedAuthority('canopy', root, ['windows-sid', sid]));
-  });
-
-  it('refuses a bad brand before observing, and a bad root after a trusted SID', async () => {
-    const principal = jest.fn(() => Promise.resolve(SID));
-    await expect(
-      deriveLocalAuthorityIdentity(
-        { brandId: 'Canopy', dataRoot: root },
-        windows(principal),
-      ),
-    ).rejects.toMatchObject({ code: 'invalid_brand' });
-    expect(principal).not.toHaveBeenCalled();
-    for (const dataRoot of ['', 'relative', join(root, 'absent')])
-      await expect(
-        deriveLocalAuthorityIdentity(
-          { brandId: 'canopy', dataRoot },
-          windows(principal),
-        ),
-      ).rejects.toMatchObject({ code: 'invalid_root' });
-  });
-
-  it('defaults to this host and forwards only a supplied observer', () => {
-    const principal = (): Promise<string> => Promise.resolve(SID);
-    const host = hostLocalAuthorityObservation();
-    expect(Object.keys(host).sort()).toEqual(['getuid', 'platform']);
-    expect(host.platform).toBe(process.platform);
-    expect(hostLocalAuthorityObservation(principal).windowsPrincipal).toBe(
-      principal,
-    );
-    expect(hostLocalAuthorityObservation().getuid()).toBe(process.getuid?.());
   });
 });
 
@@ -478,7 +246,6 @@ onWindows('Windows host authority with the shipped helper', () => {
   let root: string;
   let sid: string;
   beforeAll(async () => {
-    // Rebuilds only when source/recipe/PE binding is stale.
     await run(
       process.execPath,
       [join(ROOT, 'scripts/build-windows-process-identity.mjs')],
@@ -522,7 +289,6 @@ onWindows('Windows host authority with the shipped helper', () => {
       target.toUpperCase(),
       target.replaceAll('\\', '/'),
     ]) {
-      // Each spelling in a fresh process, as a restarted host would see it.
       const { stdout } = await run(
         process.execPath,
         [

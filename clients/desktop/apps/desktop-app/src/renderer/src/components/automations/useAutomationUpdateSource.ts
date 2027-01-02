@@ -5,13 +5,11 @@ import { toCuratedAutomationInstallSource } from '@canopy/protocol/automation-ca
 import type { AutomationInstallSourceKind } from '@/lib/automationShareRelationship';
 import { resolveSharedResourceErrorMessage } from '@/lib/sharedResourceErrors';
 
-/** Sources a Marketplace install or update can read from. */
 export type MarketplaceAutomationSourceKind = Exclude<
   AutomationInstallSourceKind,
   'public'
 >;
 
-/** The Marketplace source a local copy can be updated from, if it has one. */
 export function automationUpdateSourceOf(
   activity: ScheduledActivity,
 ): { sourceKind: MarketplaceAutomationSourceKind; remoteId: string } | null {
@@ -28,23 +26,13 @@ export interface PendingAutomationUpdate {
 }
 
 export interface AutomationUpdateSource {
-  /**
-   * Loads the source an installed copy came from, for the install wizard to
-   * apply. Rejects when it cannot load; `error` then holds the message.
-   */
   readonly openUpdate: (activity: ScheduledActivity) => Promise<void>;
-  /** The loaded update, ready for `InstallSharedAutomationModal`. */
   readonly pending: PendingAutomationUpdate | null;
   readonly loading: boolean;
   readonly error: string | null;
   readonly clear: () => void;
 }
 
-/**
- * Loads the update for an installed automation copy, shared by the
- * Marketplace detail and the Customize Workflows row (CAN-4845). Only the
- * newest request may settle; unmounting abandons it.
- */
 export function useAutomationUpdateSource(): AutomationUpdateSource {
   const [pending, setPending] = useState<PendingAutomationUpdate | null>(null);
   const [loading, setLoading] = useState(false);

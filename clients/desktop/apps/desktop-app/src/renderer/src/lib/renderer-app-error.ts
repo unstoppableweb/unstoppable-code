@@ -42,11 +42,6 @@ function normalize(
   }
 }
 
-/**
- * Called once per occurrence, from `componentDidCatch`, so the reference and
- * session links belong to this crash. With no app error the boundary keeps its
- * generic recovery view, without Details or Report this.
- */
 export function captureRendererAppError(
   error: unknown,
   surface: AppErrorSurface,
@@ -64,23 +59,16 @@ export function captureRendererAppError(
   }
 }
 
-/** The renderer's raw-detail policy, shared by boundaries and banners. */
 export const rendererAppErrorDisplayPolicy: AppErrorDisplayPolicy = {
   releaseFlavor: __CANOPY_RELEASE_FLAVOR__,
   isDevelopment: process.env.NODE_ENV === 'development',
 };
 
 export interface CapturedToastFailure {
-  /** The recorder's error, whose reference a repeat within its window shares. */
   error: AppError;
   telemetry?: FeedbackReportTelemetry;
 }
 
-/**
- * Records a background failure once and reads what a report of it needs. The
- * person's own work is not a defect: it is neither recorded nor reportable.
- * With no recorder the failure keeps its own error, unrecorded.
- */
 export function captureToastFailure(
   error: AppError,
   identifier: string,
@@ -98,10 +86,6 @@ export function captureToastFailure(
   }
 }
 
-/**
- * What a report of an already-recorded failure needs, without recording it
- * again: the session links for a defect's `Report this`.
- */
 export function readRecordedToastFailure(
   error: AppError,
 ): CapturedToastFailure {

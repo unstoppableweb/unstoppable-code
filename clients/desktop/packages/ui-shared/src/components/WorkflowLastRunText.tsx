@@ -11,17 +11,12 @@ import { StatusGlyph } from '../primitives/StatusGlyph';
 import { Tooltip } from '../primitives/Tooltip';
 
 export interface WorkflowLastRunTextProps {
-  /** `null` and `undefined` both read `Not run yet`. */
   readonly lastRun: WorkflowLastRun | null | undefined;
-  /** Test id on the glyph. */
   readonly dataTestId?: string;
-  /** Epoch milliseconds the relative time counts from. */
   readonly now?: number;
-  /** Compact treatment used only by Customize workflow rows. */
   readonly variant?: 'default' | 'customize';
 }
 
-/** A workflow's last run: glyph, outcome and how long ago it ran. */
 export function WorkflowLastRunText({
   lastRun,
   dataTestId = 'workflows-last-run-status',

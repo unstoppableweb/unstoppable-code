@@ -6,11 +6,6 @@ import {
 } from '@canopy/ui-shared/components';
 import { SpecimenPanel } from './componentsLabParts';
 
-/**
- * The shared color chooser in every state. Each swatch is a radio named by
- * the color it renders in, so switching the app's theme renames the group
- * swatches with their hues (CAN-6407).
- */
 export function ColorSwatchesSpecimen(): JSX.Element {
   const [group, setGroup] = useState<string>('categorical-2');
   const [project, setProject] = useState<string>(WORKSPACE_COLOR_PALETTE[2]);

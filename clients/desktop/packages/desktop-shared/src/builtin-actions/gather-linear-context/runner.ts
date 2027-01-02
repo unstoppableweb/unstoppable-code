@@ -1,6 +1,10 @@
 import fs from 'node:fs';
-import { getBrandEnv } from '@canopy/execution-engine/brand/env';
 import { runWithActionEnvironment } from '../_lib/action-env';
+import {
+  fetchLinearTeamPrefixes,
+  isLinearTeamListClientLike,
+  readLinearApiKey,
+} from '../_lib/issue-tracker/linear';
 import { createLinearClient } from '../_lib/linear-client';
 import { setOutput, writeOutputFile } from '../_lib/output';
 import {
@@ -12,29 +16,6 @@ import {
 
 const TICKET_ID_REGEX = /\b([A-Za-z][A-Za-z0-9]*-\d+)\b/g;
 const DEFAULT_MAX_TICKETS = 3;
-const TEAM_PAGE_SIZE = 250;
-const MAX_TEAM_PAGES = 20;
-
-interface LinearConnectionLike<NodeType> {
-  nodes: NodeType[];
-  pageInfo?: {
-    hasNextPage?: boolean;
-    endCursor?: string | null;
-  };
-}
-
-interface LinearTeamLike {
-  id: string;
-  key: string;
-  name: string;
-}
-
-interface LinearTeamListClientLike {
-  teams(variables?: {
-    first?: number;
-    after?: string;
-  }): Promise<LinearConnectionLike<LinearTeamLike>>;
-}
 
 interface TicketCandidate {
   id: string;
@@ -69,12 +50,6 @@ interface LinearContext {
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
-
-function isLinearTeamListClientLike(
-  value: unknown,
-): value is LinearTeamListClientLike {
-  return isRecord(value) && typeof value.teams === 'function';
 }
 
 function readJson(filePath: string, fallback: unknown): unknown {
@@ -151,30 +126,6 @@ function detectTicketCandidates(args: {
   }
 
   return candidates;
-}
-
-async function fetchLinearTeamPrefixes(
-  client: LinearTeamListClientLike,
-): Promise<string[]> {
-  const prefixes = new Set<string>();
-  let after: string | undefined;
-
-  for (let page = 0; page < MAX_TEAM_PAGES; page++) {
-    const payload = await client.teams({ first: TEAM_PAGE_SIZE, after });
-    for (const team of payload.nodes) {
-      const key = typeof team.key === 'string' ? team.key.trim() : '';
-      if (key.length > 0) {
-        prefixes.add(key.toUpperCase());
-      }
-    }
-
-    if (!payload.pageInfo?.hasNextPage || !payload.pageInfo.endCursor) {
-      break;
-    }
-    after = payload.pageInfo.endCursor;
-  }
-
-  return Array.from(prefixes).sort((left, right) => left.localeCompare(right));
 }
 
 function parseMaxTickets(rawValue: string | undefined): number {
@@ -323,7 +274,7 @@ export async function runGatherLinearContextAction(
   env: NodeJS.ProcessEnv = process.env,
 ): Promise<void> {
   await runWithActionEnvironment(env, async () => {
-    const apiKey = getBrandEnv(env, 'LINEAR_API_KEY')?.trim() ?? '';
+    const apiKey = readLinearApiKey(env);
     const hasLinearToken = apiKey.length > 0;
     const candidates = detectTicketCandidates({
       currentBranch: env.INPUT_CURRENT_BRANCH ?? '',

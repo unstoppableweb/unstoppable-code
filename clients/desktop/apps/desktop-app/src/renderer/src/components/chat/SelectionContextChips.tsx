@@ -18,7 +18,6 @@ import {
   AttachmentTileRemoveButton,
 } from './AttachmentTile';
 
-/** Characters of a selection shown on its tile: about its first lines. */
 const SELECTION_SNIPPET_LENGTH = 400;
 
 interface SessionFreshnessResult {
@@ -26,16 +25,6 @@ interface SessionFreshnessResult {
   freshness: SelectionFreshness;
 }
 
-/**
- * Freshness for each staged selection (CAN-1250). Selections whose file has a
- * live shared file-viewer session (the file is open in a tab) are checked
- * reactively against the current buffer — including unsaved edits. Selections
- * without a session fall back to a one-shot disk read per chip.
- *
- * Called only from {@link SelectionContextChips}, which mounts only when
- * selections exist — this keeps the provider-bound file-viewer store out of
- * ChatInput's own hook graph (it renders in provider-less harnesses).
- */
 function useSelectionFreshness(
   selections: readonly EditorSelectionContext[],
 ): Record<string, SelectionFreshness> {
@@ -160,25 +149,12 @@ function useSelectionFreshness(
 
 interface SelectionContextChipsProps {
   selections: readonly EditorSelectionContext[];
-  /** Passive reveal (chip focused): highlight the range if its editor shows. */
   onReveal: (selection: EditorSelectionContext) => void;
-  /** Full open (chip activated): open/activate the file tab, then reveal. */
   onOpen: (selection: EditorSelectionContext) => void;
   onRemove: (selectionId: string) => void;
-  /**
-   * Reports the latest freshness map so the composer can tag each selection's
-   * serialized block at send time without subscribing to the file store.
-   */
   onFreshnessChange?: (freshness: Record<string, SelectionFreshness>) => void;
 }
 
-/**
- * Editor selections staged on the composer (CAN-1250), as tiles in its
- * attachment strip: the selected code above "filename:lines". Fully keyboard
- * operable: Tab focuses a tile (passively revealing its range), Enter/Space
- * opens the file at the range, and Delete/Backspace — or the corner X —
- * removes it without touching the source file or the draft.
- */
 export const SelectionContextChips = memo(function SelectionContextChips({
   selections,
   onReveal,
@@ -192,8 +168,6 @@ export const SelectionContextChips = memo(function SelectionContextChips({
     onFreshnessChange?.(freshnessById);
   }, [freshnessById, onFreshnessChange]);
 
-  // Tiles in the composer's attachment strip, ahead of the files; the
-  // wrapper adds no box of its own.
   return (
     <span className="contents" data-testid="selection-context-chips">
       {selections.map((selection) => {
@@ -249,7 +223,8 @@ export const SelectionContextChips = memo(function SelectionContextChips({
                     onRemove(selection.id);
                   }
                 }}
-                presentation="attachment-preview"
+                presentation="message-attachment-tile"
+                appearance={{ kind: 'card' }}
               >
                 <AttachmentCardTile
                   kind="selection"

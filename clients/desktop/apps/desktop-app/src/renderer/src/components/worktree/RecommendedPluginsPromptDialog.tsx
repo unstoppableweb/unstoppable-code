@@ -19,10 +19,6 @@ interface RecommendedPluginsPromptDialogProps {
   prompt: PendingRecommendedPluginPrompt;
 }
 
-/**
- * Per-row UI status. Combines "what will happen if applied" with terminal
- * "what happened" labels so the dialog can render a single label per row.
- */
 type RowStatus =
   | { state: 'pending-select' }
   | { state: 'pending-install-and-select' }
@@ -67,19 +63,9 @@ const TERMINAL_STATES: ReadonlySet<RowStatus['state']> = new Set<
   RowStatus['state']
 >(['selected', 'installed-and-selected', 'error']);
 
-/**
- * Post-create / scope-change recommendation prompt for source-controlled
- * `canopy.json.plugins` recommendations. The dialog is mounted globally by
- * `WorktreeManager` whenever `pendingRecommendedPluginPrompt` is non-null;
- * dismissing or applying clears that store field via the corresponding
- * actions.
- */
 export function RecommendedPluginsPromptDialog({
   prompt,
 }: RecommendedPluginsPromptDialogProps): JSX.Element {
-  // A prompt for another scope starts fresh: rows decided in one project's
-  // prompt never hide another's, and work still running for the old one
-  // can't reach the new one (CAN-6241).
   return <PromptDialog key={promptIdentity(prompt)} prompt={prompt} />;
 }
 
@@ -115,7 +101,6 @@ function PromptDialog({
     [prompt.items],
   );
 
-  // Default every actionable row checked. Most users want the full set.
   const [checked, setChecked] = useState<Set<string>>(() => {
     const next = new Set<string>();
     for (const entry of actionable) {
@@ -123,8 +108,6 @@ function PromptDialog({
     }
     return next;
   });
-  // Re-seed checked when the prompt items change (e.g., re-inspection after
-  // a partial failure replaces the prompt with the latest state).
   useEffect(() => {
     setChecked(() => {
       const next = new Set<string>();
@@ -135,8 +118,6 @@ function PromptDialog({
     });
   }, [actionable]);
 
-  // An organization project's recommendations are decided for everyone
-  // (CAN-6241); the rows leave as each is added or dismissed.
   const [decidedKeys, setDecidedKeys] = useState<ReadonlySet<string>>(
     () => new Set(),
   );
@@ -144,10 +125,6 @@ function PromptDialog({
     () => prompt.items.filter((item) => !decidedKeys.has(item.key)),
     [prompt.items, decidedKeys],
   );
-  /**
-   * Set when a decision found the person can no longer change the project's
-   * setup: the rows go, and the dialog stays open so the message is read.
-   */
   const [lostAccess, setLostAccess] = useState<string | null>(null);
   useEffect(() => {
     if (
@@ -228,9 +205,6 @@ function PromptDialog({
     setApplying(true);
     setHasErrors(false);
 
-    // Mark all selected rows as installing/selecting up front so the dialog
-    // gives immediate feedback. Rows that aren't in `selectedKeys` are left
-    // untouched (their status reflects the prior render).
     setRowStatuses((current) => {
       const next: Record<string, RowStatus> = { ...current };
       for (const entry of actionable) {

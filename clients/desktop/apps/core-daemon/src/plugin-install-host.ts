@@ -65,16 +65,6 @@ import {
 } from './marketplace-host-declines';
 import { marketplaceRemovalPorts } from './marketplace-remove-host';
 
-/*
- * CAN-9911 I1: core.catalog.plugin.installExternal on the daemon, through the
- * T08 install service, the D3 lock and the plugins-cache store this daemon
- * owns. Git runs as the provider CLIs do (selected Git, allowlisted
- * environment, owned tree). A plugin with skills is main's (CAN-7733): it is
- * declined before it is published. Main keeps the companion links and harness
- * installs, and releases and resyncs them after a routed success (Q2).
- */
-
-/** Main's bound for a Git step it does not time itself. */
 const PLUGIN_GIT_TIMEOUT_MS = 15 * 60 * 1000;
 
 export type DaemonPluginGit = (
@@ -82,15 +72,11 @@ export type DaemonPluginGit = (
   options: { readonly timeoutMs: number; readonly skipLfsSmudge?: boolean },
 ) => Promise<{ code: number | null; stdout: string; stderr: string }>;
 
-/** CAN-9911 I2: what a built-in install needs; without it they stay in main. */
 export interface DaemonPluginBuiltIn {
-  /** The bundled plugins folder this daemon resolves (main registers it). */
   readonly bundledPluginsDir: string;
-  /** Claude's CLI through the provider launcher (allowlisted env, owned tree). */
   claude(
     args: readonly string[],
   ): Promise<{ code: number | null; stdout: string; stderr: string }>;
-  /** Codex's live `plugin/list` (local kinds); a failure declines to main. */
   listCodexPlugins(): Promise<CodexPluginList>;
 }
 
@@ -104,7 +90,6 @@ const declined = (
     retry: { kind: 'never' },
   });
 
-/** T08's skill refusal (CAN-7733): this request alone goes to main. */
 const skillsToMain = (error: unknown): never => {
   const skills =
     error instanceof CanopyOperationError &&
@@ -126,11 +111,8 @@ export function createDaemonPluginInstallHost(options: {
   readonly git: DaemonPluginGit;
   readonly afterInstall?: () => Promise<void>;
   readonly builtIn?: DaemonPluginBuiltIn;
-  /** From the daemon's preference document, never a second reader. */
   pendingUninstalls(): Promise<readonly { target: InstalledItemRef }[]>;
-  /** The marketplace refresh main ran after an install (detached there). */
   refresh(): Promise<unknown>;
-  /** The address check for a restricted source; the system resolver by default. */
   readonly dnsLookup?: PluginDnsLookup;
 }): Pick<
   CoreCatalogPluginWriteHost,
@@ -140,13 +122,7 @@ export function createDaemonPluginInstallHost(options: {
   | 'credentialFreeGitUrl'
   | 'scrubRemoteErrorText'
 > &
-  // CAN-9911 I3: the catalog alias, from the same service instance.
   Pick<CoreCatalogHost, 'findPlugin' | 'installPlugin'> & {
-    /**
-     * CAN-9911 L5: read-only preflight for built-in plugin installs (checks
-     * built-in host attachment, main registration receipt, healthy catalog,
-     * and live row/facet skill scan with zero writes).
-     */
     readonly canInstallBuiltInPlugin: (request: {
       readonly marketplaceId: string;
       readonly pluginName: string;
@@ -175,9 +151,6 @@ export function createDaemonPluginInstallHost(options: {
       resolve(path) !== compatRoot,
     matchPluginSources,
     stripPluginSourceCredentials,
-    // Main's fetchRepoRevision + materializeGitSubdir: the listing's pinned
-    // commit or ref, else the remote's HEAD, checked out detached under the
-    // strict settings when redirects are refused; then its plugin folder.
     async materialize({ directoryName, sourceUrl, revision, followRedirects }) {
       const strict = !followRedirects;
       const config = strict ? STRICT_REMOTE_CONFIG : [];
@@ -195,8 +168,6 @@ export function createDaemonPluginInstallHost(options: {
           ...['fetch', '--depth=1', '--no-tags', 'origin', '--end-of-options'],
           revision?.sha ?? revision?.ref ?? 'HEAD',
         );
-        // A strict checkout runs no filter (LFS included), as main's
-        // withoutCheckoutFilters; a template's attributes are put back.
         const attributes = join(stage, '.git', 'info', 'attributes');
         const kept = await readFile(attributes).catch((error: unknown) => {
           if (Reflect.get(Object(error), 'code') === 'ENOENT') return null;
@@ -222,7 +193,6 @@ export function createDaemonPluginInstallHost(options: {
           throw new Error(
             'The fetched commit does not match the pinned commit',
           );
-        // Decided on the real path: a link may lead out of the clone or into .git.
         const root = await realpath(stage);
         const folder = await realpath(
           join(root, ...(revision?.path ?? '').split('/').filter(Boolean)),
@@ -245,8 +215,6 @@ export function createDaemonPluginInstallHost(options: {
           force: true,
           maxRetries: 3,
         }).catch(() => undefined);
-        // TRANSITIONAL (S1 Q1): nothing is published yet; main reruns this
-        // install with its own secrets once the stage below is removed.
         throw isCredentialRefusal(
           error instanceof Error ? error.message : undefined,
         )
@@ -270,7 +238,6 @@ export function createDaemonPluginInstallHost(options: {
           ? (read as Record<string, unknown>)
           : null;
       const details = scanPluginDetails(cachePath, manifest);
-      // Declined below (CAN-7733), so never left behind unpublished.
       if (details.skills.length)
         await rm(cachePath, { recursive: true, force: true });
       const text = (key: string): string => manifestText(manifest?.[key]) ?? '';
@@ -307,7 +274,6 @@ export function createDaemonPluginInstallHost(options: {
     value && typeof value === 'object' && !Array.isArray(value)
       ? (value as Record<string, unknown>)
       : undefined;
-  // Q3: a failed Codex listing declines to main, never a cached status.
   let codexFailed = false;
   const scan =
     builtIn &&
@@ -377,8 +343,6 @@ export function createDaemonPluginInstallHost(options: {
     if (codexFailed) throw declined('hostDeclined');
     return row;
   };
-  // Q2: main registers the marketplace and is the receipts file's one writer;
-  // the daemon installs only into a registration main already recorded.
   const registeredByMain = (): boolean => {
     if (!builtIn) return false;
     const root = resolve(builtIn.bundledPluginsDir);
@@ -410,7 +374,6 @@ export function createDaemonPluginInstallHost(options: {
   const service = createPluginInstallService({
     lock: options.lock,
     store: options.store,
-    // A legacy, damaged or missing catalog is main's to recover.
     readCatalog: async () => {
       const read = await readPluginCatalogUnobservedAsync(
         join(options.dataRoot, 'plugins-cache.json'),
@@ -421,13 +384,11 @@ export function createDaemonPluginInstallHost(options: {
     },
     readIndex: () => removal.readIndex(),
     registry: removal.identities,
-    // I2: the built-in row, scanned as main scans it; curated stays in main.
     scanManaged: (marketplaceId) =>
       marketplaceId === BUILTIN_PLUGIN_MARKETPLACE_ID
         ? scanBuiltIn()
         : Promise.reject(declined('hostDeclined')),
     invalidateManaged: () => undefined,
-    // Codex writes use the ticket-bound host below, never the Claude CLI.
     provider: {
       supportedProviders: builtIn ? ['claude'] : [],
       install: async (_provider, target) => {
@@ -444,12 +405,10 @@ export function createDaemonPluginInstallHost(options: {
           )
         )
           return { alreadyInstalled: true };
-        // Main records the failure on the row (installError): it retries there.
         throw declined('hostDeclined');
       },
     },
     payload,
-    // Main keeps the companion links (Q2), so the daemon has none to release.
     ownership: {
       pendingUninstalls: () => options.pendingUninstalls(),
       records: { read: () => Promise.resolve({}), update: notServed },
@@ -463,12 +422,10 @@ export function createDaemonPluginInstallHost(options: {
     noteMutation: () => undefined,
     refreshAfterExternal: () => options.refresh().then(() => undefined),
   });
-  // A host whose Git cannot run with an owned tree is hostless, as S1.
   const gitRuns = (): Promise<unknown> =>
     run(['--version']).catch(() => {
       throw declined('hostUnattached');
     });
-  // I2: built-in Claude facets only, once main registered the marketplace.
   const managedHere = (
     marketplaceId: string,
     providers: readonly string[],
@@ -481,8 +438,6 @@ export function createDaemonPluginInstallHost(options: {
     )
       throw declined('hostDeclined');
   };
-  // The service has released its mutation slot. Finish maintenance before
-  // replying so main learns the token after any retirement publication.
   async function installed<T>(
     work: Promise<T>,
     succeeded: (result: T) => boolean,
@@ -530,7 +485,6 @@ export function createDaemonPluginInstallHost(options: {
       );
     },
     findPlugin: service.findPlugin,
-    // I3: the alias keeps each install kind's own guards.
     installPlugin: async (target, providers) => {
       if (target.install === 'external') await gitRuns();
       else managedHere(target.marketplaceId, providers);
@@ -542,11 +496,6 @@ export function createDaemonPluginInstallHost(options: {
   };
 }
 
-/**
- * CAN-9911 SEC Minor 4: decode `<dataRoot>/plugin-cache-index.json` using the
- * host's canonical `readPluginCacheIndexAsync` decoder so damaged metadata
- * triggers pre-write hand-off identically to `plugin-install-host`.
- */
 export async function readDaemonPluginCacheIndexPreflight(
   dataRoot: string,
 ): Promise<{
@@ -575,8 +524,6 @@ export async function readDaemonPluginCacheIndexPreflight(
   return { sharedUnknown: false, shared };
 }
 
-/** Called inside D3. The daemon shares main's evidence and removal gate.
- * Retired rows are pruned through the same token-fenced T03 store. */
 export async function sweepDaemonPluginCopies(options: {
   dataRoot: string;
   environment: Readonly<Record<string, string | undefined>>;
@@ -605,8 +552,6 @@ export async function sweepDaemonPluginCopies(options: {
   });
 }
 
-/** The provider writer is independent of built-in marketplace registration.
- * Preserve the launcher's exact environment and pin marketplace sync on every start. */
 export function createDaemonCodexPluginInstallHost(options: {
   readonly queue: PluginMutationQueue;
   readonly launcher: ProviderLaunchPort;

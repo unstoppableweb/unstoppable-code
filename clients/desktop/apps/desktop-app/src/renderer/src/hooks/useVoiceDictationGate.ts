@@ -8,10 +8,6 @@ import {
 } from '@/lib/voice/voice-platform';
 import { onVoiceDictationEnabledChanged } from '@/lib/voice/voice-dictation-pref';
 
-/**
- * The chat, Home and configuration composers share the same platform and
- * preference checks. Unsupported platforms skip both requests on mount.
- */
 export function useVoiceDictationGate(): {
   voiceSupported: boolean;
   voiceEnabledPref: boolean;
@@ -37,7 +33,6 @@ export function useVoiceDictationGate(): {
       .catch(() => {
         if (!cancelled) setVoiceSupported(false);
       });
-    // A settings change can arrive while the initial read is in flight.
     let preferenceChanged = false;
     void readDisplayPreferences('mount')
       .then((prefs) => {
@@ -45,10 +40,7 @@ export function useVoiceDictationGate(): {
           setVoiceEnabledPref(prefs.voiceDictationEnabled);
         }
       })
-      .catch(() => {
-        // Leave the default in place so the mic stays visible if the
-        // preference file is unreadable.
-      });
+      .catch(() => {});
     const unsubscribe = onVoiceDictationEnabledChanged((enabled) => {
       preferenceChanged = true;
       if (!cancelled) setVoiceEnabledPref(enabled);

@@ -2,9 +2,9 @@
 
 import { PickerSearchCombobox } from '../primitives/PickerSearch';
 
-import { ControlButton } from '../primitives/Button';
+import { FieldPickerChevron, FieldPickerTrigger } from '../primitives/Field';
 import { useId, useRef, useState, type JSX, type ReactNode } from 'react';
-import { ChevronDownMediumIcon, PlusIcon } from '../icons/AppIcons';
+import { PlusIcon } from '../icons/AppIcons';
 import { MENU_GAP } from '../primitives/Menu';
 import { Inline } from '../primitives/Stack';
 import { useMediaQuery } from '../primitives/useMediaQuery';
@@ -24,33 +24,24 @@ import {
 } from '../primitives/PickerParts';
 
 export interface CreatablePickerOption {
-  /** Stable value reported to onValueChange (for sidebar groups: the group name). */
   readonly value: string;
   readonly label: string;
-  /** 16px leading slot (e.g. a color dot). */
   readonly leading?: ReactNode;
   readonly description?: string;
 }
 
 export interface CreatablePickerSelectProps {
   readonly options: readonly CreatablePickerOption[];
-  /** '' = the empty option; otherwise an option value or a created (unmatched) label. */
   readonly value: string;
   readonly onValueChange: (value: string) => void;
-  /** Label of the '' choice, always listed first while the query is blank (e.g. "No group"). */
   readonly emptyLabel: string;
-  /** Builds the create row's label from normalized text, e.g. (t) => `Create “${t}”`. */
   readonly createLabel: (text: string) => string;
-  /** Trailing hint on the trigger and on the pinned row when `value` matches no option (e.g. "New group"). */
   readonly unmatchedValueHint?: string;
-  /** Leading slot for an unmatched value (optional). */
   readonly unmatchedValueLeading?: ReactNode;
-  /** Finds the option a text matches; default: case-insensitive comparison of trimmed label. Used for both the trigger display of `value` and to decide whether to offer the create row. */
   readonly findOption?: (
     options: readonly CreatablePickerOption[],
     text: string,
   ) => CreatablePickerOption | undefined;
-  /** Normalizes typed text before matching/creating; default: trim. Blank result → no create row. */
   readonly normalizeText?: (text: string) => string;
   readonly searchPlaceholder?: string;
   readonly emptyListMessage?: string;
@@ -59,7 +50,6 @@ export interface CreatablePickerSelectProps {
   readonly 'aria-label'?: string;
   readonly 'aria-labelledby'?: string;
   readonly 'data-testid'?: string;
-  /** Placement only. */
   readonly className?: string;
 }
 
@@ -72,9 +62,6 @@ type PickerRow =
       readonly index: number;
     }
   | { readonly type: 'create'; readonly text: string };
-
-// Mirrors Field.tsx's FIELD_CLASS so the searchable field keeps the shared
-// text-field edge, neutral focus, 36px form height, and coarse-pointer floor.
 
 function defaultFindOption(
   options: readonly CreatablePickerOption[],
@@ -90,7 +77,6 @@ function defaultNormalizeText(text: string): string {
   return text.trim();
 }
 
-/** Case-insensitive, with runs of whitespace treated as one space. */
 function filterKey(text: string): string {
   return text.trim().replace(/\s+/g, ' ').toLowerCase();
 }
@@ -153,7 +139,6 @@ export function CreatablePickerSelect({
   className = '',
 }: CreatablePickerSelectProps): JSX.Element {
   const [open, setOpen] = useState(false);
-  // Focusing the search on a touch device raises the keyboard over the list.
   const finePointer = useMediaQuery('(pointer: fine)');
   const [query, setQuery] = useState('');
   const [activeRowId, setActiveRowId] = useState<string | null>(null);
@@ -171,8 +156,6 @@ export function CreatablePickerSelect({
     normalizedText.trim().length > 0
       ? findOption(options, normalizedText)
       : undefined;
-  // The exact match stays listed even when its label differs from the typed
-  // text in ways the substring filter does not ignore.
   const visibleOptions = options
     .map((option, index) => ({ option, index }))
     .filter(
@@ -202,7 +185,6 @@ export function CreatablePickerSelect({
   }
   if (createRow) rows.push(createRow);
 
-  // Enter must pick the option the text matches, not an earlier partial match.
   const exactRow = rows.find(
     (row) => row.type === 'option' && row.option === exactOption,
   );
@@ -356,10 +338,9 @@ export function CreatablePickerSelect({
 
   return (
     <span className={withPlacement('relative flex w-full', className)}>
-      <ControlButton
+      <FieldPickerTrigger
         ref={triggerRef}
         id={id}
-        type="button"
         role="combobox"
         aria-haspopup="listbox"
         aria-expanded={open}
@@ -377,7 +358,6 @@ export function CreatablePickerSelect({
           setActiveRowId(null);
           setOpen(true);
         }}
-        presentation="creatable-picker-field"
       >
         {triggerLeading ? (
           <span
@@ -400,13 +380,8 @@ export function CreatablePickerSelect({
             </span>
           ) : null}
         </Inline>
-      </ControlButton>
-      <span
-        aria-hidden="true"
-        className="pointer-events-none absolute right-3 top-1/2 flex -translate-y-1/2 fg-tertiary"
-      >
-        <ChevronDownMediumIcon size={16} />
-      </span>
+      </FieldPickerTrigger>
+      <FieldPickerChevron />
       <Picker
         open={open}
         onOpenChange={setOpen}

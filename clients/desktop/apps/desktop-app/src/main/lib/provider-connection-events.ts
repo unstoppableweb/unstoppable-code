@@ -1,6 +1,5 @@
 import { classifyConnectionFailure as classifyProviderConnectionFailure } from '@canopy/core-runtime/node/ollama/model-entries';
 
-/** Content-free observations shared by the existing provider lifecycles. */
 export const CONNECTION_PROVIDERS = [
   'claude',
   'codex',
@@ -45,9 +44,7 @@ const connections = new Map<
 function deliver(listener: Listener, event: ProviderConnectionEvent): void {
   try {
     listener(event);
-  } catch {
-    // Analytics cannot affect provider setup or another subscriber.
-  }
+  } catch {}
 }
 
 function publish(event: ProviderConnectionEvent): void {
@@ -65,14 +62,12 @@ export function subscribeProviderConnections(listener: Listener): () => void {
   };
 }
 
-/** The fingerprint and scope stay in memory and never enter an event. */
 export function observeProviderConnection(options: {
   provider: ConnectionProvider;
   connectionMethod: ConnectionMethod;
   fingerprint: string | null;
   scope?: string;
   via: 'read' | 'in_app';
-  /** Update metadata baselines without treating the observation as new setup. */
   baselineOnly?: boolean;
 }): void {
   const key = `${options.provider}:${options.scope ?? ''}`;
@@ -106,16 +101,11 @@ export function recordProviderConnectionFailure(
   });
 }
 
-/**
- * One classification for every provider; the core daemon's Ollama service
- * records its failures with it too (CAN-9909 P1).
- */
 export const classifyConnectionFailure: (
   error: unknown,
   signal?: AbortSignal,
 ) => ConnectionFailureReason = classifyProviderConnectionFailure;
 
-/** Only failures are automatic; the producer confirms success after commit. */
 export async function withProviderConnectionAttempt<T>(
   provider: ConnectionProvider,
   connectionMethod: ConnectionMethod,
@@ -131,14 +121,7 @@ export async function withProviderConnectionAttempt<T>(
         connectionMethod,
         classifyConnectionFailure(error, signal),
       );
-    } catch {
-      // Even an unreadable rejection must retain the provider's original result.
-    }
+    } catch {}
     throw error;
   }
-}
-
-export function resetProviderConnectionEventsForTests(): void {
-  connections.clear();
-  listeners.clear();
 }

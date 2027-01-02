@@ -1,7 +1,5 @@
 import { isPeImageForArch } from './pe-signature.mjs';
 
-// Shared standalone CLI format validation. Release targets remain the
-// packager's responsibility; accepting ELF here does not enable an archive.
 export function assertCliExecutable(target, bytes, label) {
   const supportedTargets = new Set([
     'darwin-arm64',

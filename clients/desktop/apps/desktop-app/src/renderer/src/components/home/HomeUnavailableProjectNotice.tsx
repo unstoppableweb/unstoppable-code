@@ -10,15 +10,9 @@ import {
 
 interface HomeUnavailableProjectNoticeProps {
   readonly notice: HomeSeedFallbackNotice;
-  /** Opens the project picker of the surface showing this notice. */
   readonly onChangeProject: () => void;
 }
 
-/**
- * CAN-7326: the last project failed to load, so Home's launch seed picked
- * another one. Names both, offers Reload and Change project, and stays out of
- * Send's way: the reporter asked for a notice, not a blocked composer.
- */
 export function HomeUnavailableProjectNotice({
   notice,
   onChangeProject,
@@ -52,8 +46,6 @@ export function HomeUnavailableProjectNotice({
       threw = true;
       reportClientAppError(error, { source: 'home.seed_fallback_reload' });
     } finally {
-      // A successful recovery re-selects the project, which unmounts this
-      // notice during the await.
       if (mounted.current) {
         setIsReloading(false);
         setReloadFailed(
@@ -72,10 +64,6 @@ export function HomeUnavailableProjectNotice({
   const targetName = (
     <span className={POSTHOG_REPLAY_MASK_CLASS}>{notice.targetName}</span>
   );
-  // Surface-specific copy: the config file's name comes from the load
-  // warning, so the default brand reads "Its canopy.json is invalid." without
-  // a literal product name here. The title's full stop comes from the
-  // notice's inline title layout.
   return (
     <Notice
       data-testid="home-project-unavailable"

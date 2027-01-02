@@ -1,7 +1,6 @@
 import { delegationBrand as BRAND } from './delegation-host-ports';
 import type { AgentDelegationResult } from '@canopy/protocol/delegation';
 
-/** Compatibility only: never add these names to a live tool list. */
 export function isWatchDelegatesCompatibilityName(
   name: string,
   harness:
@@ -11,10 +10,10 @@ export function isWatchDelegatesCompatibilityName(
     | 'copilot'
     | 'antigravity'
     | 'opencode',
+  toolsNamespace = BRAND.tools.namespace,
 ): boolean {
-  // All transports may carry the bare display name in retained calls.
   void harness;
-  const namespaces = [BRAND.tools.namespace, ['cano', 'py'].join('')];
+  const namespaces = [toolsNamespace, ['cano', 'py'].join('')];
   return (
     name === 'WatchDelegates' ||
     namespaces.some(
@@ -25,7 +24,6 @@ export function isWatchDelegatesCompatibilityName(
   );
 }
 
-/** The phase 02 response, without a watcher, delegate lookup or broker call. */
 export function watchDelegatesCompatibilityResult(
   input: unknown,
 ): AgentDelegationResult<{

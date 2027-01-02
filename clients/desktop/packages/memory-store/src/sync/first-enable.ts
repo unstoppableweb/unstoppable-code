@@ -58,15 +58,6 @@ import { listPendingSources } from '../consolidation/pending-sources';
 import { inboxNoteToWire, renderPulledNote } from './note-records';
 import { splitOnLinesWithinBudget } from './note-split';
 
-/*
- * First enable of a scope that already holds memory on this device (design
- * §17). Nothing here writes: it reads this device's memory, turns it into the
- * notes the cloud is sent (inbox notes as they are, each document and staged
- * import as an import note), builds the merge consolidation's input over the
- * cloud documents, and says which documents a merge leaves. The engine sends
- * and commits; the review screen shows these results first.
- */
-
 export interface MemoryMergeDocument {
   path: string;
   content: string;
@@ -79,32 +70,14 @@ interface SourceFile {
 }
 
 export interface MemoryFirstEnableSource {
-  /** `MEMORY.md` and the topics. */
   documents: Array<MemoryMergeDocument & { modifiedAt: string }>;
-  /** Pending inbox notes, oldest first. */
   notes: SourceFile[];
-  /** Pending staged imports. */
   imports: SourceFile[];
-  /**
-   * Memory files this read carried nothing from, by file key: a document
-   * with nothing in it, bytes that are not UTF-8 text, a name a directory
-   * holds, a staged import no ledger entry describes. They stay on this
-   * device untouched, out of the upload and the merge, and are reported as
-   * skipped. The folder still holds them, so it is not an empty folder.
-   */
   skipped: string[];
-  /** Of {@link skipped}, those whose bytes are not UTF-8 text. */
   notText: string[];
-  /** Changes whenever any of the above does. */
   fingerprint: string;
 }
 
-/**
- * A file first enable read: its text, or the marker that its bytes are not
- * UTF-8 text. A lossy decode would replace those bytes with U+FFFD, and the
- * replacement copy is what would go up and become the live replica content,
- * so the bytes themselves decide (see {@link readMemoryFile}).
- */
 type ReadSourceFile =
   | { kind: 'file'; file: SourceFile }
   | { kind: 'not_text'; hash: string }
@@ -135,7 +108,6 @@ async function readSourceFile(
   };
 }
 
-/** Topic markdown names in `dir`, and those a file does not hold. */
 async function topicNames(
   dir: string,
 ): Promise<{ files: string[]; others: string[] }> {
@@ -166,7 +138,6 @@ function normalized(text: string): string {
   return text.replace(/\r\n?/g, '\n').replace(/\0/g, '');
 }
 
-/** This device's memory in `dir`, as first enable reads it. */
 export async function readFirstEnableSource(
   dir: string,
 ): Promise<MemoryFirstEnableSource> {
@@ -234,10 +205,6 @@ export async function readFirstEnableSource(
   };
 }
 
-/**
- * Whether the documents can go up as they are: a case-sensitive file system
- * can hold two spellings of one topic, which a commit cannot carry.
- */
 export function hasDistinctDocumentIdentities(
   documents: readonly MemoryMergeDocument[],
 ): boolean {
@@ -247,15 +214,6 @@ export function hasDistinctDocumentIdentities(
   );
 }
 
-/**
- * Whether the folder holds any memory, carried or not: the one notion of
- * "this folder is not empty" that both the folder-presence check and the
- * first-enable review read (see {@link scopeFolderHasMemory}). A folder
- * holding only skipped files still gets its review, which keeps the cloud as
- * it is and reports them; counting it empty in one place and not the other
- * refused that review on every attempt, so the folder could never register
- * or pull the cloud's memory.
- */
 export function hasFirstEnableSource(source: MemoryFirstEnableSource): boolean {
   return (
     source.documents.length > 0 ||
@@ -265,7 +223,6 @@ export function hasFirstEnableSource(source: MemoryFirstEnableSource): boolean {
   );
 }
 
-/** Whether a scope folder holds any memory, as a first enable reads it. */
 export async function scopeFolderHasMemory(dir: string): Promise<boolean> {
   try {
     return hasFirstEnableSource(await readFirstEnableSource(dir));
@@ -277,7 +234,6 @@ export async function scopeFolderHasMemory(dir: string): Promise<boolean> {
   }
 }
 
-/** A note ID that is the same for the same device, path and content. */
 function stableNoteId(seed: string, atMs: number): string {
   const randomness = createHash('sha256')
     .update(seed, 'utf8')
@@ -308,7 +264,6 @@ function importNote(
   part: number | null,
 ): MemoryNote | null {
   const contentHash = sha256(body);
-  // The same document sent again (a retried first enable) is the same note.
   const noteId = stableNoteId(`${device.deviceId}\0${path}\0${contentHash}`, 0);
   const parsed = MemoryNoteSchema.safeParse({
     noteId,
@@ -333,14 +288,6 @@ function importNote(
   return parsed.success ? parsed.data : null;
 }
 
-/**
- * What a queued import note will cost the consolidation input that reads
- * it, as the budget is measured: the serialized prompt entry. The first
- * enable's own merge reads the note as a plain entry under a file name it
- * may have lengthened to free it, and a later consolidation reads it again
- * as a staged import, whose entry also carries the import metadata, so the
- * larger of the two shapes is what has to fit.
- */
 function importEntryCostBytes(body: string): number {
   const longest = 'n'.repeat(MEMORY_SYNC_LIMITS.fileNameMaxBytes);
   return promptEntryCostBytes({
@@ -356,28 +303,10 @@ function importEntryCostBytes(body: string): number {
   });
 }
 
-/** Ordered import notes one document is carried as, at the very most. */
 const MAX_IMPORT_NOTES = 64;
 
-/**
- * Room each part of a split document has for its own text: the budget less
- * the lead that names the part and the margin redacting a finished body
- * needs, since a cut can start a piece where a secret pattern begins.
- */
 const SPLIT_RESEAL_MARGIN_BYTES = 256;
 
-/**
- * The bodies that carry `content` as import notes: one, or ordered parts
- * each inside the consolidation input budget. Null when a part would still
- * not fit, which only one very long line can cause.
- *
- * A note the budget cannot hold could never be consumed: every input built
- * over it would leave it out, while first enable reported it as sent, and a
- * later consolidation reading it back as a staged import would hold every
- * later import behind it. Splitting it is what keeps that from happening,
- * and the content is redacted before it is split, as a conflict's side is:
- * a secret over several lines is found only whole.
- */
 function importNoteBodies(path: string, content: string): string[] | null {
   const body = normalized(content);
   if (body.trim().length === 0) return null;
@@ -388,9 +317,6 @@ function importNoteBodies(path: string, content: string): string[] | null {
   const overhead =
     importEntryCostBytes(lead(MAX_IMPORT_NOTES, MAX_IMPORT_NOTES)) +
     SPLIT_RESEAL_MARGIN_BYTES;
-  // The prompt serializes each piece, and how much JSON escaping grows one
-  // is the text's own: the room a piece gets is halved until every
-  // finished body fits what it is measured against.
   for (
     let room = IMPORTS_INPUT_BUDGET_BYTES - overhead;
     room > 0;
@@ -412,11 +338,6 @@ function importNoteBodies(path: string, content: string): string[] | null {
   return null;
 }
 
-/**
- * Every import note `content` goes up as, and whether anything was left
- * behind: a document or staged import the budget cannot carry, even split,
- * stays on this device and is counted as skipped.
- */
 function importNotes(
   device: MemoryDeviceRef,
   path: string,
@@ -443,9 +364,7 @@ function importNotes(
 
 type NotePut = Extract<MemoryNoteOp, { op: 'put' }>;
 
-/** An inbox note of this device as it goes into the replica and the cloud. */
 export interface MemoryFirstEnableInboxNote {
-  /** The note file, with an ID minted from its content if it had none. */
   readonly content: string;
   readonly op: NotePut;
 }
@@ -473,20 +392,12 @@ function inboxNote(
 }
 
 export interface MemoryFirstEnableNotes {
-  /** This device's inbox notes, written into the replica and queued. */
   inbox: MemoryFirstEnableInboxNote[];
-  /** Every document and staged import, as an import note. */
   imports: NotePut[];
-  /** Memory this device cannot send (too large, unreadable front matter). */
   skipped: number;
-  /** Memory whose bytes are not UTF-8 text, part of {@link skipped}. */
   notText: number;
 }
 
-/**
- * The notes first enable sends: inbox notes as they are, and every document
- * and staged import as an import note.
- */
 export function firstEnableNotes(
   source: MemoryFirstEnableSource,
   device: MemoryDeviceRef,
@@ -520,30 +431,12 @@ export function firstEnableNotes(
 }
 
 export interface MemoryFirstEnableUpload {
-  /** The documents the commit carries, as they are. */
   documents: MemoryMergeDocument[];
-  /** Ordered import notes for the documents it cannot carry. */
   notes: NotePut[];
-  /** Documents too large for a commit, carried as {@link notes}. */
   asNotes: number;
-  /** Documents no budget could carry at all, left on this device. */
   skipped: number;
 }
 
-/**
- * This device's memory as an upload to an empty cloud scope carries it: the
- * documents a commit can hold, and import notes for those it cannot.
- *
- * A document the contract refuses -- one past `documentMaxBytes`, or with
- * content or a name no document has -- would make the whole commit refused,
- * and it cannot be left where it is either: once the replica is bound, the
- * folder the review read stops being this computer's memory, so a document
- * left out of the upload would be stranded there. Its content goes up as
- * ordered import notes instead, as a merge carries every document of this
- * computer (design §17), and the next consolidation folds it in. Only a
- * document no budget can carry even split stays behind, and the review
- * reports it.
- */
 export function firstEnableUpload(
   source: MemoryFirstEnableSource,
   device: MemoryDeviceRef,
@@ -567,11 +460,6 @@ export function firstEnableUpload(
   return upload;
 }
 
-/**
- * What a first enable's review showed, by name and content hash, so what
- * was saved after it can be told apart even after a restart: the reviewed
- * documents and staged imports by path and hash, and the inbox notes by ID.
- */
 export const MemoryFirstEnableReviewSchema = z.object({
   documents: z.array(z.tuple([z.string().max(512), z.string().length(64)])),
   noteIds: z.array(z.string().max(64)),
@@ -600,13 +488,6 @@ export function firstEnableReview(
   };
 }
 
-/**
- * Memory saved where a first enable reads after its review, as the notes
- * that carry it into the replica: a new inbox note as itself, a new or
- * changed document as an import note and, unless the review uploaded this
- * device's memory as it is, a newly staged import as one. Edits of reviewed
- * notes and deletions are not carried.
- */
 export function lateFirstEnableNotes(
   reviewed: MemoryFirstEnableReview,
   current: MemoryFirstEnableSource,
@@ -635,7 +516,6 @@ export function lateFirstEnableNotes(
               ({ fileKey, content }) =>
                 !reviewedImports.has(same(fileKey, sha256(content))),
             ),
-      // Carried memory only: the count this discards is the review's.
       skipped: [],
       notText: [],
       fingerprint: current.fingerprint,
@@ -648,10 +528,6 @@ export function lateFirstEnableNotes(
   };
 }
 
-/**
- * Whether an organization keeps a note off the cloud (design §10.4): such a
- * note stays on this device and out of a first-enable merge.
- */
 export function isFirstEnableNoteHeldBack(
   op: MemoryNoteOp,
   origins: MemoryOriginPolicy,
@@ -676,13 +552,6 @@ function inputFile(
   };
 }
 
-/**
- * Files oldest first, as many as fit `budgetBytes` and `maxFiles`. Stopping
- * at the first file that does not fit the room left keeps the order, since
- * that file leads the next run. A file no empty budget could hold leads
- * nothing: it is passed over, so the ones behind it are still read (see
- * {@link promptEntryFitsBudget}).
- */
 function withinBudget(
   files: readonly ConsolidationInputFile[],
   budgetBytes: number,
@@ -701,10 +570,6 @@ function withinBudget(
   return selected;
 }
 
-/**
- * Another name for a note whose file key another note holds: the stem with
- * the end of the note's ID, then a counter. Stays a valid file key.
- */
 export function noteFileKeyVariant(
   fileKey: string,
   noteId: string,
@@ -720,7 +585,6 @@ export function noteFileKeyVariant(
     : `${folder}note${suffix}.md`;
 }
 
-/** The first of `fileKey` and its variants whose name `taken` lacks. */
 export function freeNoteFileKey(
   fileKey: string,
   noteId: string,
@@ -757,8 +621,6 @@ async function noteIdsIn(
     onName?.(name);
     if (!isMemoryMarkdownFileName(name)) continue;
     const content = await readMemoryFile(join(folder, name), scopeDir);
-    // Bytes that are not UTF-8 hold no note: a lossy decode could read an
-    // ID out of a file sync can never carry.
     const noteId =
       content === null || content.text === null
         ? null
@@ -768,13 +630,9 @@ async function noteIdsIn(
   return noteIds;
 }
 
-/** The inbox notes in a replica: who holds which name, by note ID. */
 export async function readReplicaInboxNotes(dir: string): Promise<{
-  /** Every inbox file name's identity, note or not. */
   names: Set<string>;
-  /** Pending notes and those a consolidation consumed (`.consolidated/`). */
   noteIds: Set<string>;
-  /** Notes a consolidation consumed. */
   consumedNoteIds: Set<string>;
 }> {
   const names = new Set<string>();
@@ -801,29 +659,11 @@ function noteFile(
 
 export interface MemoryMergeInput {
   input: ConsolidationInput;
-  /**
-   * Every topic the cloud scope holds, which the input's own topics are only
-   * the part of that fit the prompt. The merge's write policy and its index
-   * links read this, so a topic the budget left out is never replaced and
-   * never unlinked.
-   */
   scopeTopics: ScopeTopicInventory;
-  /** Note ID of every inbox and import file in the input, by its key there. */
   noteIds: ReadonlyMap<string, string>;
-  /**
-   * Every note in the input with the organization it came from: a merge may
-   * carry any of them into a document, consumed or not.
-   */
   inputs: ReadonlyArray<{ noteId: string; organizationId: string | null }>;
 }
 
-/**
- * The merge consolidation's input (design §17): the cloud's index and topics,
- * and as pending sources the cloud's pending notes plus everything this
- * device sends, within today's budgets. Usage is unknown, so nothing prunes.
- * A note whose organization keeps it off the cloud is left out, wherever it
- * comes from: the cloud still lists one the sweep has not withheld yet.
- */
 export function firstEnableMergeInput(
   cloud: {
     documents: readonly MemoryDocument[];
@@ -833,8 +673,6 @@ export function firstEnableMergeInput(
   now: string,
   origins: MemoryOriginPolicy,
 ): MemoryMergeInput {
-  // One entry per note, the cloud's copy first; a note this device sent
-  // before is the same note. Two notes with one name each keep their own.
   const byId = new Map<string, MemoryNote | MemoryNoteRecord>();
   for (const note of cloud.pendingNotes) {
     if (!isMemoryNoteOriginBlocked(origins, note.origin.organizationId)) {
@@ -902,9 +740,6 @@ export function firstEnableMergeInput(
     input: {
       memoryMd,
       topicFiles,
-      // Link repair and measurements need the whole cloud tree, even when
-      // the helper's prompt budget excludes a topic. The scope inventory
-      // separately keeps those omitted topics outside its write policy.
       allTopicFiles: topics,
       inboxFiles,
       importFiles,
@@ -930,7 +765,6 @@ export function firstEnableMergeInput(
   };
 }
 
-/** The documents a merge leaves: the cloud's, with the output's replacing. */
 export function mergedDocuments(
   cloud: readonly MemoryMergeDocument[],
   output: ConsolidationOutput,
@@ -960,7 +794,6 @@ export function mergedDocuments(
   );
 }
 
-/** The commit that turns `before` into `after`. */
 export function documentChanges(
   before: readonly MemoryMergeDocument[],
   after: readonly MemoryMergeDocument[],

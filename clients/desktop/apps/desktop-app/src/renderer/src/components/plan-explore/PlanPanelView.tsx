@@ -1,3 +1,5 @@
+import { ActionFailureBanner } from '@/components/shared/ActionFailureBanner';
+import { planFailurePlace } from '@/stores/actionFailureStore';
 import {
   memo,
   Suspense,
@@ -59,26 +61,13 @@ import {
 } from '@/stores/planViewStore';
 
 export interface PlanPanelViewProps {
-  /** The latest tracked plan. */
   readonly plan: TrackedPlanData;
-  /**
-   * Read-only scopes show the document and its
-   * comments only: no Diagram tab, Split, follow-up actions, new comments, or
-   * submitting comments to chat.
-   */
   readonly readOnly: boolean;
-  /** Whether the panel is the active tab of the active group. */
   readonly isActive: boolean;
-  /** Whether the panel is on screen. */
   readonly isVisible: boolean;
-  /**
-   * Make this plan the worktree's active plan; called on pointer or focus
-   * inside the panel. A no-op for views that do not register (read-only).
-   */
   readonly onActivate: () => void;
 }
 
-/** The rendered document the find bar's plan mode searches and scrolls. */
 const PLAN_DOCUMENT_FIND_SELECTOR = '[data-testid="plan-explore-plan-panel"]';
 
 const DOCUMENT_TAB: RailTabBarTab<PlanViewInnerTab> = {
@@ -96,16 +85,11 @@ const DOCUMENT_AND_DIAGRAM_TABS: readonly RailTabBarTab<PlanViewInnerTab>[] = [
 
 interface PlanPanelSplitActionProps {
   readonly split: boolean;
-  /** Whether the split diagram is on screen, so needs no Show diagram. */
   readonly diagramOnScreen: boolean;
   readonly onSplit: () => void;
   readonly onShowDiagram: () => void;
 }
 
-/**
- * Split the diagram into its own panel, or bring the split diagram up while
- * it is off screen.
- */
 function PlanPanelSplitAction({
   split,
   diagramOnScreen,
@@ -135,12 +119,6 @@ function PlanPanelSplitAction({
   );
 }
 
-/**
- * Record the older revision this panel shows, so an active-plan send can tell
- * the agent which revision the user was reading; cleared while the latest is
- * shown and when the panel unmounts. Read-only panels never register a view
- * of the plan, so they record nothing.
- */
 function useRecordViewedRevision(
   plan: Pick<TrackedPlanData, 'projectId' | 'worktreeId' | 'id'>,
   viewedRevision: number | null,
@@ -161,7 +139,6 @@ function useRecordViewedRevision(
   }, [projectId, worktreeId, planId, viewedRevision, readOnly]);
 }
 
-/** The revision's content: the latest plan, or an older revision. */
 function viewedPlanContent(
   plan: TrackedPlanData,
   viewedRevision: number | null,
@@ -186,7 +163,6 @@ interface PlanPanelActionsState {
   readonly openExecution: (executionId: string) => void;
 }
 
-/** Stable handlers bound to one plan's identity. */
 function usePlanPanelActions(plan: TrackedPlanData): PlanPanelActionsState {
   const { projectId, worktreeId, id: planId } = plan;
   return useMemo((): PlanPanelActionsState => {
@@ -205,18 +181,12 @@ function usePlanPanelActions(plan: TrackedPlanData): PlanPanelActionsState {
       revealDiagramNode: (kind, nodeId): void => {
         revealPlanDiagramNode(scope, planId, kind, nodeId);
       },
-      // Implement reached the plan's own worktree chat; bring that chat up
-      // and keep this panel open.
       revealChat: (chatId): void => {
         revealWorktreeChatPanel(scope, chatId);
       },
-      // A plan_ready run started; bring up the worktree's pipeline runs,
-      // where its run card appears, and keep this panel open.
       revealRuns: (): void => {
         revealWorktreeActivityPanel(scope);
       },
-      // The run opens in its own panel; the plan's owner is the hint the
-      // opener checks against the run.
       openExecution: (executionId): void => {
         void openPipelineExecutionFromUi({ executionId, owner: scope });
       },
@@ -230,14 +200,9 @@ interface PlanPanelBodyProps {
   readonly diagramRef: RefObject<DiagramSearchHandle | null>;
   readonly documentView: ReactNode;
   readonly onAddNodeComment: UsePlanComments['addNodeComment'];
-  /** The shown diagram changed under an open find; re-run its query. */
   readonly onDiagramSearchContextChange: () => void;
 }
 
-/**
- * The Document stays mounted while hidden (it keeps its scroll position,
- * anchors, and draft); the diagram mounts only while its tab is shown.
- */
 function PlanPanelBody({
   plan,
   tab,
@@ -283,21 +248,6 @@ function PlanPanelBody({
   );
 }
 
-/**
- * A tracked plan's document panel: the shared plan header with its
- * follow-up actions, Document and Diagram tabs (Diagram only while the
- * diagram is not split into its own panel), and the plan document with its
- * comments. Follow-ups keep the panel open and bring up where they led:
- * Implement the owning chat, a started pipeline the worktree's runs. Comments are created and staged in shared storage here, and
- * **Submit N comments** hands the pending ones to the ordinary chat of the
- * worktree that owns the plan, then brings that chat forward. Submitting stays
- * available while an older revision is shown, since drafts belong to the
- * latest one; the submission tells the agent which revision was on screen.
- * Pointer or focus inside the panel makes its plan the worktree's active plan.
- * Read-only recipients can read comments but not submit them. Cmd/Ctrl+F
- * opens the shared find bar on the shown tab: plan mode over the document,
- * diagram mode over the joined Diagram tab.
- */
 export const PlanPanelView = memo(function PlanPanelView({
   plan,
   readOnly,
@@ -307,7 +257,6 @@ export const PlanPanelView = memo(function PlanPanelView({
   const { projectId, worktreeId, id: planId } = plan;
   const viewKey = planViewKey(projectId, worktreeId, planId);
   const [viewedRevision, setViewedRevision] = useState<number | null>(null);
-  // Choosing the latest revision by number is still reading the latest.
   const viewedOlderRevision =
     viewedRevision === plan.latestRevisionNumber ? null : viewedRevision;
   useRecordViewedRevision(plan, viewedOlderRevision, readOnly);
@@ -336,16 +285,12 @@ export const PlanPanelView = memo(function PlanPanelView({
   );
   const combined = !readOnly && !split;
   const tab: PlanViewInnerTab = combined ? innerTab : 'document';
-  // The Diagram tab mounts the visualizer on demand; with its code loaded
-  // ahead, the first switch shows the diagram without a loading pause.
   useEffect(() => {
     if (combined) void preloadPlanVisualizer();
   }, [combined]);
 
   const rootRef = useRef<HTMLDivElement | null>(null);
   const diagramRef = useRef<DiagramSearchHandle | null>(null);
-  // One find surface at a time, for the shown tab: switching tabs closes an
-  // open bar, as hiding any panel does. The comments tray is not searched.
   const planFind = useDomTextFind({
     mode: 'plan',
     enabled: isVisible && tab === 'document',
@@ -389,8 +334,6 @@ export const PlanPanelView = memo(function PlanPanelView({
       data-plan-inner-tab={tab}
       {...planFind.surfaceProps}
       {...diagramFind.surfaceProps}
-      // The plan header (title, revision, actions) and tabs are recorded; the
-      // document panel and the visualizer block the plan and its diagrams.
       className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden outline-none"
       onPointerDownCapture={onActivate}
       onFocusCapture={onActivate}
@@ -421,6 +364,11 @@ export const PlanPanelView = memo(function PlanPanelView({
             />
           )
         }
+      />
+      <ActionFailureBanner
+        place={planFailurePlace(planId)}
+        shown={isVisible}
+        inset="bar"
       />
       <PlanPanelBody
         plan={plan}

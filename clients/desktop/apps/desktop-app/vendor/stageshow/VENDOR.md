@@ -17,8 +17,7 @@ the desktop app's production bundles, which do not import it.
   The lab has no use for it, so none of it is copied.
 - The skill's `scripts/`, `examples/`, `playground/`, `references/` and
   `teaching/`. Filming and the rehearsal gate run from an installed copy of
-  the skill (`pnpm dlx skills add benjitaylor/skills --skill stageshow`); see
-  the lab's `REHEARSAL.md`.
+  the skill (`pnpm dlx skills add benjitaylor/skills --skill stageshow`).
 
 ## What was changed
 

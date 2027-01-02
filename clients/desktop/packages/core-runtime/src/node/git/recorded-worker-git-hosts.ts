@@ -21,7 +21,16 @@ import {
   stat,
   unlink,
 } from 'node:fs/promises';
-import { basename, dirname, isAbsolute, join, resolve, sep } from 'node:path';
+import {
+  basename,
+  dirname,
+  isAbsolute,
+  join,
+  relative,
+  resolve,
+  sep,
+  win32,
+} from 'node:path';
 import { isValidId } from '../identifiers';
 import { codeReviewStatePath } from '../review/state-read';
 import type { ConfinedWindowReader } from '../bounded-file-reader';
@@ -36,7 +45,11 @@ import {
   readWorkerActivityTurnFileDiff,
   type RecordedActivityFileDiffHost,
 } from './worker-activity-file-diff';
-import { gitCommonDirKey } from './git-common-dir-key';
+import {
+  gitCheckoutDirectories,
+  gitCommonDirKey,
+  type GitCheckoutDirectories,
+} from './git-common-dir-key';
 import { isUnreadablePathError } from '../filesystem/unreadable-path-error';
 import type {
   CanopyWorkspaceScope,
@@ -49,6 +62,7 @@ import {
   getGitExecutableDetectionMode,
   getGitExecutableRequirement,
 } from '@canopy/protocol/git-executable';
+import { isExplicitWorktreeBaseBranch } from '@canopy/protocol/remote-control/shell';
 import {
   WORKSPACE_ROOT_REPO_ID,
   WORKSPACE_ROOT_REPO_NAME,
@@ -66,6 +80,7 @@ import {
 } from '../workspace/read-formats';
 import { parseGitWorktreeListPorcelain } from './branch-list';
 import { worktreeCheckoutsRootOf } from '../workspace/worktree-checkout-location';
+import { parseWorkEntriesFile } from '../work-entries/codec';
 import {
   GitBranchWriteInterrupted,
   parseGitCheckedOutBranches,
@@ -103,10 +118,7 @@ import {
   GitCheckoutWriteRefusal,
   type WorkerGitCheckoutWriteHost,
 } from './worker-git-checkout-writes';
-import type {
-  createRepoShadowManager,
-  RepoShadowManagerOptions,
-} from './repo-shadow/repo-shadow-manager';
+import type { createRepoShadowManager } from './repo-shadow/repo-shadow-manager';
 import type { WorkerGitRepoShadowHost } from './repo-shadow/worker-git-repo-shadow';
 import { createRecordedRepoShadowHost } from './repo-shadow/recorded-worker-git-repo-shadow-host';
 import {
@@ -142,7 +154,6 @@ import type {
   WorktreeHealthSources,
 } from './worktree-health';
 
-/** The reads these hosts make outside Git; Node's by default. */
 export interface WorkerGitRecordFiles {
   readRecord(this: void, absolutePath: string): Promise<WorkspaceFileRead>;
   readText(this: void, absolutePath: string): Promise<string>;
@@ -157,54 +168,25 @@ export interface WorkerGitRecordFiles {
 }
 
 export interface RecordedWorkerGitHostsOptions {
-  /** The canonical data root whose workspace records select repositories. */
   readonly dataRoot: string;
-  /** The verified authority the hosts serve; no target is served (D7). */
   readonly authorityId: string;
-  /** The execution target whose records the hosts read. */
   readonly recordsTargetId: string;
-  /** The host's Node.js platform and architecture, for executable status. */
   readonly os: string;
   readonly arch: string;
-  /** Read-only repository reads and selection from the one Git read host. */
   readonly git: GitRepositoryReader;
-  /**
-   * The branch write commands, from the one Git write host. Absent, every
-   * branch change fails as Git unavailable before any command runs.
-   */
   readonly writes?: GitRepositoryWritePort;
   readonly worktreeRemoval?: WorktreeRemovalCoordinator;
   readonly files?: Partial<WorkerGitRecordFiles>;
   readonly now?: () => Date;
-  /** CAN-9912: the daemon's one writer of a branch list's remote default. */
   readonly remoteDefaultEffect?: WorkerGitBranchListHost<RecordedGitRepository>['remoteDefaultEffect'];
-  /** Shared Git action cancellation registry wired into the daemon write chain. */
   readonly actionCancellation?: DaemonGitActionCancellationRegistry;
-  /**
-   * CAN-9912: the repository shadow single writer, which only core-daemon
-   * composes. Without it the shadow operations are capability_unavailable,
-   * and a host that never serves them never loads the manager.
-   */
   readonly repoShadowManager?: typeof createRepoShadowManager;
-  /** Tests only: repository shadow pin clocks and limits. */
-  readonly repoShadowPinTiming?: Pick<
-    RepoShadowManagerOptions,
-    | 'now'
-    | 'monotonic'
-    | 'pinTtlMs'
-    | 'pinMaxMs'
-    | 'pinQueueWaitMs'
-    | 'pinPrepareMs'
-  >;
-  /** Windows handle-anchored confined file reader for working-tree diff reads. */
   readonly windowsFs?: () => ConfinedWindowReader;
 }
 
-/** A repository location and the recorded roots its Git output may name. */
 export interface RecordedGitRepository {
   readonly path: string;
   readonly recorded: readonly string[];
-  /** A multi-repo member's checkout under `repos/`. */
   readonly member?: true;
 }
 
@@ -214,91 +196,54 @@ export interface RecordedGitWorktree {
   readonly worktreePath: string;
 }
 
-/** CAN-10304: an existing branch's facts for a create's admission. */
 export interface RecordedExistingBranchFacts {
   readonly local: boolean;
   readonly remote: boolean;
-  /** False when the fetch failed and the refs read are the ones it had. */
   readonly originRefreshed: boolean;
-  /** The checkout that has the branch checked out, if any. */
   readonly checkedOutAt?: string;
 }
 
-/** CAN-10304: a resolved base: the branch tracked and where Git starts. */
 export interface RecordedCreateBase {
   readonly trackedBranch: string;
   readonly startPoint: string;
 }
 
 export interface RecordedWorkerGitHosts {
-  /**
-   * The resolved Git common directory of the repository the scope's records
-   * name (CAN-9221): the key the daemon serializes that repository's Git
-   * writes under. Reads records and the repository's `.git` only.
-   */
   readonly repositoryKey: (
     scope: WorkerGitRecordedRepositoryScope,
   ) => Promise<string>;
   readonly worktreeWrite: WorkerGitWorktreeWriteHost;
-  /**
-   * CAN-10303: whether `branch` is local or on `origin` in the repository
-   * `worktreeWrite`'s add for `scope` runs in, after the add's fetch.
-   */
   readonly addBranchFacts: (
     scope: WorkerGitWorktreeScope,
     branch: string,
     context: CanopyHandlerContext,
-  ) => Promise<{ readonly local: boolean; readonly remote: boolean }>;
-  /**
-   * CAN-10303: whether `path` is a registered worktree of the repository
-   * `worktreeWrite`'s add for `scope` runs in.
-   */
+  ) => Promise<{
+    readonly local: boolean;
+    readonly remote: boolean;
+    readonly originRefreshed: boolean;
+  }>;
   readonly checkoutRegistered: (
     scope: WorkerGitWorktreeScope,
     path: string,
     context: CanopyHandlerContext,
+    expectedRepositoryPath?: string,
   ) => Promise<boolean>;
-  /**
-   * CAN-10304: the desktop's `isBranchNameAvailable` in the repository
-   * `worktreeWrite`'s add for `scope` runs in: a valid branch name, no local
-   * branch of that name, and no ref hierarchy conflict. Origin is not read.
-   */
   readonly isBranchNameAvailable: (
     scope: WorkerGitWorktreeScope,
     branch: string,
     context: CanopyHandlerContext,
   ) => Promise<boolean>;
-  /**
-   * CAN-10304: the desktop's `validateBranchName` in the repository
-   * `worktreeWrite`'s add for `scope` runs in: `git check-ref-format
-   * --branch`, and never an option-shaped name.
-   */
   readonly isValidBranchName: (
     scope: WorkerGitWorktreeScope,
     branch: string,
     context: CanopyHandlerContext,
   ) => Promise<boolean>;
-  /**
-   * CAN-10304: the desktop's existing-branch facts for a create, in the
-   * repository an add for `scope` runs in. After a bounded `fetch origin`
-   * (a failure keeps the refs it has), whether `branch` is local or on
-   * origin, and the checkout that holds it. Admission reads, not effects.
-   * `fetch: false` reads the refs as they are (a suggested branch's
-   * checked-out check, which the desktop makes without fetching).
-   */
   readonly existingBranchFacts: (
     scope: WorkerGitWorktreeScope,
     branch: string,
     context: CanopyHandlerContext,
     options?: { readonly fetch?: boolean },
   ) => Promise<RecordedExistingBranchFacts>;
-  /**
-   * CAN-10304: the desktop's `resolveBaseBranch` for the forms the daemon
-   * create serves: a local branch, `origin/<name>`, or a branch only origin
-   * has, fetching as the desktop does. `origin-missing` is an `origin/`
-   * base origin lacks; `unsupported` is every other form (a commit ID, a
-   * `refs/` name, a tag), which the caller resolves in process.
-   */
   readonly resolveBase: (
     scope: WorkerGitWorktreeScope,
     baseBranch: string,
@@ -309,7 +254,6 @@ export interface RecordedWorkerGitHosts {
     RecordedGitRepository,
     RecordedBranchRepository
   >;
-  /** `worker.git.fetch` and `worker.git.pull`, on the branch writes' checkouts. */
   readonly syncWrite: WorkerGitSyncWriteHost<RecordedGitRepository>;
   readonly commitPush: WorkerGitCommitPushHost<RecordedGitRepository>;
   readonly mergeWrite: WorkerGitMergeHost<RecordedGitRepository>;
@@ -318,75 +262,53 @@ export interface RecordedWorkerGitHosts {
     RecordedGitRepository
   >;
   readonly actionCancellation: DaemonGitActionCancellationRegistry;
-  /** The repository shadow single writer (CAN-9912). */
   readonly repoShadow: WorkerGitRepoShadowHost;
   readonly remote: WorkerGitRemoteHost<string>;
   readonly worktreeHealth: WorkerGitWorktreeHealthHost<RecordedGitWorktree>;
   readonly executable: WorkerGitExecutableHost;
-  /** Changed files only: no patch reads, so `paths` is refused (CAN-4103). */
   readonly diff: WorkerGitDiffHost<string>;
-  /** The CAN-6803 merge-base and publication facts. */
   readonly facts: WorkerGitFactsHost<RecordedGitRepository>;
-  /** The repositories and reads `core.review.get` serves from (CAN-8939). */
   readonly review: RecordedReviewHost;
-  /** The worker-side file diff reads `core.worktree.activity*Diff.get` serve from (CAN-9912). */
   readonly activityFileDiff: RecordedActivityFileDiffHost;
 }
 
-/** One repository a review covers, with the base branch its row tracks. */
 export interface RecordedReviewRepository {
   readonly repoId: string;
   readonly repoPath: string;
-  /** Null when the worktree row tracks no base for it. */
   readonly trackedBaseBranch: string | null;
 }
 
-/** A listed worktree's review state file and repositories, from its records. */
 export interface RecordedReviewWorktree {
-  /** `<workspace>/worktree-data/<row's storage key>/code-review.json`. */
   readonly statePath: string;
   readonly repos: readonly RecordedReviewRepository[];
 }
 
-/**
- * The daemon's review host (CAN-8939). The state file and every repository
- * come from the data root's own records, by the worktree row, never from a
- * request path. The repositories are Electron main's `listReviewRepos`:
- * a single-repo worktree's checkout as `default`, else the worktree health
- * check's listing, which is main's.
- */
 export interface RecordedReviewHost {
   resolve(
     scope: { readonly workspaceId: string; readonly worktreeId: string },
     context: CanopyHandlerContext,
   ): Promise<RecordedReviewWorktree>;
-  /** The fingerprint's reads, with this request's signal and environment. */
   fingerprintReader(context: CanopyHandlerContext): ReviewFingerprintReader;
 }
 
-/** Electron main's repository id for a single-repo worktree's review. */
 const SINGLE_REPO_REVIEW_ID = 'default';
 
-/** A tracked base branch, as main reads it: an empty one is none. */
 function trackedBase(value: unknown): string | null {
   return typeof value === 'string' && value !== '' ? value : null;
 }
 
-/** A repository a workspace record names. */
 export interface RecordedGitRepo {
   readonly id: string;
   readonly name: string;
   readonly repoPath: string | null;
 }
 
-/** One tracked workspace's record, as these hosts read it. */
-/** A recorded checkout plus its workspace/worktree storage key for turn-diff refs. */
 export interface RecordedGitCheckoutTarget extends RecordedGitRepository {
   readonly workspaceId: string;
   readonly storageKey: string;
+  readonly createdFrom?: string;
 }
 
-/** A recorded repository a branch delete runs in, with its workspace record. */
 export interface RecordedBranchRepository {
   readonly path: string;
   readonly record: RecordedGitWorkspace;
@@ -396,7 +318,6 @@ export interface RecordedGitWorkspace {
   readonly workspaceId: string;
   readonly type: 'single-repo' | 'multi-repo' | 'cowork';
   readonly base: string;
-  /** The directory the manifest records for every worktree checkout. */
   readonly checkoutsRoot: string;
   readonly repoPath: string | null;
   readonly sourceRepoPath: string | null;
@@ -420,7 +341,6 @@ async function readRecordFile(
   }
 }
 
-/** The record files a recorded host uses unless its options replace them. */
 export const NODE_FILES: WorkerGitRecordFiles = {
   readRecord: readRecordFile,
   readText: (absolutePath) => readFile(absolutePath, 'utf8'),
@@ -437,11 +357,6 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-/**
- * The scope reader's workspace, worktree and repository id rule: the id
- * charset, at most 512 characters. Worktree create keeps an add in process
- * for a workspace whose recorded ids fail it (CAN-9221).
- */
 export function isRecordedId(value: unknown): value is string {
   return isValidId(value) && value.length <= 512;
 }
@@ -455,7 +370,52 @@ const unresolved = (): WorkerGitScopeError =>
     'The selected scope cannot be resolved from trusted workspace records.',
   );
 
-/** A recorded location Git can run in: absolute, without NUL. */
+const samePath = (left: string, right: string): boolean =>
+  relative(left, right) === '';
+
+async function belongsToAnotherCheckout(
+  { workTree, gitDir, commonDir }: GitCheckoutDirectories,
+  files: WorkerGitRecordFiles,
+): Promise<boolean> {
+  if (samePath(gitDir, commonDir)) return false;
+  try {
+    const backlink = (await files.readText(join(gitDir, 'gitdir'))).trimEnd();
+    if (backlink === '') return false;
+    const owner = await gitCheckoutDirectories(
+      dirname(resolve(gitDir, backlink)),
+      files,
+    );
+    return (
+      !samePath(owner.workTree, workTree) && samePath(owner.gitDir, gitDir)
+    );
+  } catch (error) {
+    if (isUnreadablePathError(error)) throw unresolved();
+    return false;
+  }
+}
+
+export async function recordedSnapshotDirectories(
+  { path, recorded, createdFrom }: RecordedGitCheckoutTarget,
+  files: WorkerGitRecordFiles = NODE_FILES,
+): Promise<GitCheckoutDirectories> {
+  const own = await gitCheckoutDirectories(path, files).catch(() => null);
+  if (!own || (await belongsToAnotherCheckout(own, files))) throw unresolved();
+  const linked = samePath(
+    dirname(own.gitDir),
+    join(own.commonDir, 'worktrees'),
+  );
+  for (const location of [
+    ...recorded,
+    ...(createdFrom === undefined ? [] : [createdFrom]),
+  ]) {
+    if (samePath(location, path)) return own;
+    if (!linked) continue;
+    const common = await gitCommonDirKey(location, files).catch(() => null);
+    if (common !== null && samePath(common, own.commonDir)) return own;
+  }
+  throw unresolved();
+}
+
 function usablePath(value: unknown): string | null {
   return typeof value === 'string' &&
     value !== '' &&
@@ -467,7 +427,6 @@ function usablePath(value: unknown): string | null {
 
 const firstLine = (output: string): string => output.trim();
 
-/** A `refs/heads/<b>` or `refs/remotes/origin/<b>` ref as the catalog read names it; else null. */
 function catalogBranchOf(
   ref: string,
 ): { readonly branch: string; readonly remote: boolean } | null {
@@ -481,7 +440,6 @@ function catalogBranchOf(
   return null;
 }
 
-/** The request's signal and forwarded environment, for each Git read it makes. */
 function invocationOf({
   signal,
   execution,
@@ -495,15 +453,9 @@ const UNAVAILABLE_WRITES: GitRepositoryWritePort = Object.freeze({
   run: () => Promise.reject(new GitRepositoryWriteError('git_unavailable')),
 });
 
-/** Write-host failures that mean no Git ran: the change is unavailable. */
 const UNAVAILABLE_WRITE_CODES: ReadonlySet<GitRepositoryWriteFailureCode> =
   new Set(['stopped', 'git_unavailable']);
 
-/**
- * Worktree-list failures in which Git itself answered, or printed past the
- * 8 MiB the desktop's runner also refuses, or the host refused its fixed
- * input or startup environment: retrying cannot change them.
- */
 const BEST_EFFORT_READ_CODES: ReadonlySet<GitRepositoryReadError['code']> =
   new Set([
     'exit_status',
@@ -537,7 +489,6 @@ interface RecordedGitScopes {
   ): Promise<string | null>;
 }
 
-/** The records-only part of the worker. Diff admission in main needs no Git hosts. */
 function createRecordedGitScopes(options: RecordOptions): RecordedGitScopes {
   const { dataRoot, authorityId, recordsTargetId } = options;
   if (!isAbsolute(dataRoot) || resolve(dataRoot) !== dataRoot)
@@ -545,7 +496,6 @@ function createRecordedGitScopes(options: RecordOptions): RecordedGitScopes {
   if (authorityId.trim() === '' || recordsTargetId.trim() === '')
     throw new Error('Recorded Git hosts require an authority and a target.');
   const files: WorkerGitRecordFiles = { ...NODE_FILES, ...options.files };
-  /** Validates every selector before the first read; returns the owner selector. */
   function checkSelectors(scope: CanopyWorkspaceScope): string | undefined {
     if (!safeId(scope.workspaceId))
       throw invalid('The workspace id is invalid.');
@@ -570,7 +520,6 @@ function createRecordedGitScopes(options: RecordOptions): RecordedGitScopes {
     );
   }
 
-  /** The one readable index entry for `workspaceId`. */
   async function indexEntry(
     workspaceId: string,
   ): Promise<RecordedGitWorkspace['type']> {
@@ -611,7 +560,6 @@ function createRecordedGitScopes(options: RecordOptions): RecordedGitScopes {
     return repos;
   }
 
-  /** Refuses a manifest for another workspace, authority, target or owner. */
   function checkManifest(
     config: Record<string, unknown>,
     workspaceId: string,
@@ -629,10 +577,8 @@ function createRecordedGitScopes(options: RecordOptions): RecordedGitScopes {
       throw unresolved();
   }
 
-  /** One tracked workspace's manifest, read with the scope reader's checks. */
   async function readWorkspace(
     scope: CanopyWorkspaceScope,
-    /** Ends the read between its index and manifest reads. */
     signal?: AbortSignal,
   ): Promise<RecordedGitWorkspace> {
     const selector = checkSelectors(scope);
@@ -664,7 +610,6 @@ function createRecordedGitScopes(options: RecordOptions): RecordedGitScopes {
     };
   }
 
-  /** A worktree a tracked code workspace lists: its checkout and its row. */
   async function readWorktree(
     record: RecordedGitWorkspace,
     worktreeId: string,
@@ -684,16 +629,12 @@ function createRecordedGitScopes(options: RecordOptions): RecordedGitScopes {
       (row.workspaceId !== undefined && row.workspaceId !== record.workspaceId)
     )
       throw unresolved();
-    // The row read from this record's base names the checkout.
     return {
       home: join(record.checkoutsRoot, worktreeCheckoutNameOfRow(row)),
       row,
     };
   }
 
-  // desktop `resolveDiffRepository`, over the records: the worktree must be
-  // listed, and a member is a directory under its `repos/`. The checkout the
-  // read-only diff and fact reads share (CAN-6803).
   async function readCheckoutPath(
     scope: CanopyWorkspaceScope,
     repoId: string,
@@ -720,13 +661,45 @@ export function resolveRecordedDiffCheckout(
   return createRecordedGitScopes(options).readCheckoutPath(scope, repoId);
 }
 
-/**
- * `worker.git.*` hosts over canonical workspace records and a read-only Git
- * host: every repository location comes from a tracked record, and a root
- * derived from Git output is used only when the records name it. Reads only:
- * no Canopy store, ref or preference is written, except by a supplied
- * `remoteDefaultEffect` (CAN-9912).
- */
+function reviewStatePathIn(
+  record: RecordedGitWorkspace,
+  storageKey: string,
+): string {
+  if (!isValidId(storageKey)) throw unresolved();
+  return codeReviewStatePath(join(record.base, 'worktree-data', storageKey));
+}
+
+function checkWorkEntry(read: WorkspaceFileRead, entryId: string): void {
+  if (read.state !== 'present') throw unresolved();
+  let listed: number;
+  try {
+    listed = parseWorkEntriesFile(read.raw).entries.filter(
+      ({ id }) => id === entryId,
+    ).length;
+  } catch {
+    throw unresolved();
+  }
+  if (listed !== 1) throw unresolved();
+}
+
+export async function resolveRecordedReviewStatePath(
+  options: RecordOptions,
+  scope: { readonly workspaceId: string; readonly worktreeId: string },
+): Promise<string> {
+  const { files, readWorkspace, readWorktree } =
+    createRecordedGitScopes(options);
+  const record = await readWorkspace(scope);
+  if (record.type === 'cowork') {
+    checkWorkEntry(
+      await files.readRecord(join(record.base, 'work-entries.json')),
+      scope.worktreeId,
+    );
+    return reviewStatePathIn(record, scope.worktreeId);
+  }
+  const { row } = await readWorktree(record, scope.worktreeId);
+  return reviewStatePathIn(record, worktreeStorageKeyOfRow(row));
+}
+
 export function createRecordedWorkerGitHosts(
   options: RecordedWorkerGitHostsOptions,
 ): RecordedWorkerGitHosts {
@@ -735,7 +708,6 @@ export function createRecordedWorkerGitHosts(
     createRecordedGitScopes(options);
   const now = options.now ?? ((): Date => new Date());
 
-  /** Every repository location the workspace records. */
   function recordedLocations(record: RecordedGitWorkspace): string[] {
     return [
       record.repoPath,
@@ -753,10 +725,6 @@ export function createRecordedWorkerGitHosts(
     return realLeft !== null && realLeft === realRight;
   }
 
-  /**
-   * CAN-9912: the main root Git names for `location`, exactly as the
-   * desktop's `getRepoRootFromWorktree` derives a shadow's key.
-   */
   async function linkedMainRoot(
     location: string,
     invocation: GitRepositoryReadInvocation,
@@ -770,11 +738,6 @@ export function createRecordedWorkerGitHosts(
     return dirname(resolved.replace(/[/\\]worktrees[/\\][^/\\]+$/, ''));
   }
 
-  /**
-   * The main repository root Git names for `checkout` (desktop's
-   * `getRepoRootFromWorktree`), as the recorded location it matches; `null`
-   * when no recorded location, or `checkout` itself, is that root.
-   */
   async function recordedRoot(
     checkout: string,
     recorded: readonly string[],
@@ -786,7 +749,6 @@ export function createRecordedWorkerGitHosts(
     return null;
   }
 
-  /** A configured reference location at its recorded main root, else as configured. */
   async function referenceRoot(
     configured: string,
     record: RecordedGitWorkspace,
@@ -806,16 +768,6 @@ export function createRecordedWorkerGitHosts(
     }
   }
 
-  /**
-   * CAN-9221: where a reference add's Git runs. As `referenceRoot`, except
-   * that a location whose main root is unrecorded (a linked checkout, say)
-   * runs at the main root Git names for it, as the desktop's add does
-   * (`getRepoRootFromWorktree`), so an add with no start point branches from
-   * the same HEAD. That root is used only when it exists, Git names it as
-   * its own work tree's top level, and it keys to the common directory the
-   * write is fenced by (the guard holds that key while this runs); otherwise
-   * Git runs at the configured location, as before.
-   */
   async function addReferenceRoot(
     configured: string,
     record: RecordedGitWorkspace,
@@ -865,8 +817,6 @@ export function createRecordedWorkerGitHosts(
   ): GitDefaultBranchFacts {
     const { signal } = invocation;
     return {
-      // Recorded freshness is the in-process projection's; this host reads
-      // no Canopy store.
       readHint: () => Promise.resolve(null),
       readRemoteHead: async () =>
         (
@@ -902,11 +852,6 @@ export function createRecordedWorkerGitHosts(
     };
   }
 
-  /**
-   * The checkout a listed worktree, or its member `repoId`, names. `own`
-   * keeps develop's `repos/<repoId>` for fetch, pull, merge, commit and push
-   * (CAN-8383).
-   */
   async function recordedCheckout(
     record: RecordedGitWorkspace,
     scope: CanopyWorkspaceScope,
@@ -925,8 +870,6 @@ export function createRecordedWorkerGitHosts(
         ? record.repos.find(({ id }) => id === scope.repoId)
         : undefined;
     if (!member) throw unresolved();
-    // Desktop `resolveWorktreeRepoPath` / `resolveWorktreeOwnRepoPath`, in
-    // lockstep.
     const dirName =
       memberFolder === 'own'
         ? member.id
@@ -947,13 +890,6 @@ export function createRecordedWorkerGitHosts(
     };
   }
 
-  /**
-   * Whether Git finds the same repository from `checkout` as from its real
-   * parent folder: a member folder that lost its Git metadata, inside another
-   * checkout. The read host runs no `--show-toplevel`, so `--git-dir` stands
-   * in. Every member-scoped write's checkout resolution refuses when it does,
-   * as does a branch list redirected to another member's folder.
-   */
   async function isInsideAnotherCheckout(
     checkout: string,
     invocation: GitRepositoryReadInvocation,
@@ -966,22 +902,16 @@ export function createRecordedWorkerGitHosts(
         );
       } catch {
         invocation.signal.throwIfAborted();
-        // Probe failure falls through: the guard refuses only a proven wrong
-        // checkout, never what develop completes. A missing folder fails in Git.
         return null;
       }
     };
     const own = await gitDirFrom(checkout);
     if (own === null) return false;
-    // Locations only: any Git root passes, including another repository's
-    // (a symlink to its root, say). Checking repository identity is CAN-8525.
-    // A symlinked member folder: the folder its target sits in.
     const real = await files.realpath(checkout).catch(() => checkout);
     const enclosing = await gitDirFrom(dirname(real));
     return enclosing !== null && (await sameLocation(own, enclosing));
   }
 
-  /** `worktree list --porcelain` in the recorded main root of `path`. */
   async function readRecordedWorktreeList(
     { path, recorded }: RecordedGitRepository,
     invocation: GitRepositoryReadInvocation,
@@ -1014,10 +944,6 @@ export function createRecordedWorkerGitHosts(
         return { path, recorded: [path] };
       }
       const checkout = await recordedCheckout(record, scope);
-      // A read redirected to another member's folder is guarded as writes
-      // are, so a folder that lost `.git` never lists the enclosing
-      // workspace's branches; a failed probe still lists. A member's own
-      // folder stays unprobed, as on develop.
       if (
         checkout.member === true &&
         basename(checkout.path) !== scope.repoId &&
@@ -1053,29 +979,43 @@ export function createRecordedWorkerGitHosts(
 
   const writes = options.writes ?? UNAVAILABLE_WRITES;
 
-  /**
-   * The write host's commands in `cwd`. A write host that is stopping or has
-   * no Git interrupts the change instead of answering. No write takes a
-   * signal, but after a cancel an effect that has not started does not start.
-   * Every command runs with the request's forwarded environment (CAN-5496).
-   */
   function writeCommands(
     cwd: string,
     { signal, environment }: GitRepositoryReadInvocation,
+    directories?: GitCheckoutDirectories,
   ): {
     readonly run: (
       write: GitRepositoryWrite,
     ) => Promise<GitRepositoryWriteOutput>;
     readonly succeeded: (write: GitRepositoryWrite) => Promise<string>;
     readonly unlessCancelled: (write: GitRepositoryWrite) => Promise<void>;
+    readonly unlessCancelledOutput: (
+      write: GitRepositoryWrite,
+    ) => Promise<string>;
     readonly probe: (write: GitRepositoryWrite) => Promise<boolean>;
   } {
     const run = async (
       write: GitRepositoryWrite,
+      cancellable = false,
     ): Promise<GitRepositoryWriteOutput> => {
       try {
-        return await writes.run(write, cwd, environment);
+        return await writes.run(
+          write,
+          cwd,
+          environment,
+          cancellable ? signal : undefined,
+          directories,
+        );
       } catch (error) {
+        if (
+          error instanceof GitRepositoryWriteError &&
+          error.code === 'cancelled'
+        )
+          throw new GitBranchWriteInterrupted(
+            'cancelled',
+            CANCELLED_MESSAGE,
+            error,
+          );
         if (
           error instanceof GitRepositoryWriteError &&
           UNAVAILABLE_WRITE_CODES.has(error.code)
@@ -1088,21 +1028,28 @@ export function createRecordedWorkerGitHosts(
         throw error;
       }
     };
-    const succeeded = async (write: GitRepositoryWrite): Promise<string> => {
-      const output = await run(write);
+    const succeeded = async (
+      write: GitRepositoryWrite,
+      cancellable = false,
+    ): Promise<string> => {
+      const output = await run(write, cancellable);
       if (output.exitCode !== 0) throw gitWriteExitError(output);
       return output.stdout;
     };
+    const unlessCancelledOutput = async (
+      write: GitRepositoryWrite,
+    ): Promise<string> => {
+      if (signal.aborted)
+        throw new GitBranchWriteInterrupted('cancelled', CANCELLED_MESSAGE);
+      return succeeded(write, true);
+    };
     return {
-      run,
-      succeeded,
-      // The caller was already answered `cancelled`: a fetch or effect that
-      // has not started does not start. A started one still runs to its end.
+      run: (write) => run(write),
+      succeeded: (write) => succeeded(write),
       unlessCancelled: async (write) => {
-        if (signal.aborted)
-          throw new GitBranchWriteInterrupted('cancelled', CANCELLED_MESSAGE);
-        await succeeded(write);
+        await unlessCancelledOutput(write);
       },
+      unlessCancelledOutput,
       probe: async (write) => {
         try {
           return (await run(write)).exitCode === 0;
@@ -1118,10 +1065,6 @@ export function createRecordedWorkerGitHosts(
     };
   }
 
-  /**
-   * A worktree listing cut short by the dispatcher signal or by the read
-   * host interrupts the change; Git's own failure is the caller's to judge.
-   */
   async function interruptibleListing<T>(
     signal: AbortSignal,
     list: () => Promise<T>,
@@ -1150,12 +1093,6 @@ export function createRecordedWorkerGitHosts(
     }
   }
 
-  /**
-   * The branch write port over the write host. A probe answers `false` only
-   * when Git ran and said no (or the host refused the value, which no ref can
-   * match), as the desktop's did; reads and effects reject. A worktree
-   * listing Git fails reads as no occupied branch.
-   */
   function branchWritePort(
     checkout: RecordedGitRepository,
     invocation: GitRepositoryReadInvocation,
@@ -1225,16 +1162,12 @@ export function createRecordedWorkerGitHosts(
     };
   }
 
-  /**
-   * The branch delete port over the write host, in a recorded repository.
-   * The worktree listing runs through the read host; any Git failure of it
-   * rejects, as the desktop's did.
-   */
   function branchDeletePort(
     { path: repository, record }: RecordedBranchRepository,
     invocation: GitRepositoryReadInvocation,
   ): GitBranchDeletePort {
-    const { unlessCancelled } = writeCommands(repository, invocation);
+    const { run, succeeded, unlessCancelled, unlessCancelledOutput } =
+      writeCommands(repository, invocation);
     return {
       listCheckedOutBranches: () =>
         interruptibleListing(invocation.signal, async () =>
@@ -1242,10 +1175,6 @@ export function createRecordedWorkerGitHosts(
             await git.read({ kind: 'worktree-list' }, repository, invocation),
           ),
         ),
-      // CAN-4731: the default branch, from local origin/HEAD only (every
-      // conventional name when Git reports none), and each recorded
-      // worktree's base branch. An unreadable list or origin/HEAD fails
-      // closed: only Git's own answer that the ref is absent counts as none.
       protectedBranches: async () => {
         const list = readWorktreeList(
           await files.readRecord(join(record.base, 'worktrees.json')),
@@ -1259,9 +1188,6 @@ export function createRecordedWorkerGitHosts(
           throw unresolved();
         const branches = new Set<string>();
         for (const row of list.worktrees) {
-          // A single-repo base, then each multi-repo or workspace-root base
-          // by repository; every one is protected, whichever repository the
-          // delete names, so none is ever missed.
           const perRepo: unknown = row.trackedRepoBaseBranches;
           const repoBases: unknown[] =
             typeof perRepo === 'object' && perRepo !== null
@@ -1279,8 +1205,6 @@ export function createRecordedWorkerGitHosts(
           );
         } catch (error) {
           invocation.signal.throwIfAborted();
-          // `symbolic-ref` exits 128 when origin/HEAD is absent or not
-          // symbolic; a signal or any other code is not that answer.
           if (
             !(error instanceof GitRepositoryReadError) ||
             error.code !== 'exit_status' ||
@@ -1305,14 +1229,31 @@ export function createRecordedWorkerGitHosts(
         }),
       deleteBranchRef: (branch, tip) =>
         unlessCancelled({ kind: 'delete-branch-ref', branch, tip }),
+      branchTip: async (branch) => {
+        const { exitCode, stdout } = await run({
+          kind: 'catalog-branch-tip',
+          branch,
+          remote: false,
+        });
+        if (exitCode === 0) return firstLine(stdout);
+        if (exitCode !== 128) throw new GitRepositoryWriteError('exit_status');
+        return undefined;
+      },
+      forceDeleteBranchReporting: async (branch, hashLength) => {
+        if (hashLength !== 40 && hashLength !== 64)
+          throw new GitRepositoryWriteError('invalid_request');
+        return unlessCancelledOutput({
+          kind: 'force-delete-branch-reporting',
+          branch,
+          hashLength,
+        });
+      },
+      createBranchAt: async (branch, commit) => {
+        await succeeded({ kind: 'create-branch-at', branch, commit });
+      },
     };
   }
 
-  /**
-   * The repository a workspace record names for `repoId`: its own repository
-   * (single-repo, or a multi-repo source repository) for an absent id or
-   * `__workspace_root__`, else that multi-repo member's.
-   */
   function recordedRepositoryLocation(
     record: RecordedGitWorkspace,
     repoId: string | undefined,
@@ -1336,7 +1277,6 @@ export function createRecordedWorkerGitHosts(
     return location;
   }
 
-  /** A member-scoped write refuses a folder Git resolves to another checkout. */
   async function writeCheckout(
     scope: CanopyWorkspaceScope,
     context: CanopyHandlerContext,
@@ -1372,12 +1312,6 @@ export function createRecordedWorkerGitHosts(
       branchDeletePort(repository, invocationOf(context)),
   };
 
-  /**
-   * An add's fetch of `origin`: a failure leaves the add on the refs it has,
-   * except that a sign-in the user was asked for and that failed (or was
-   * declined) fails it with its typed `authFailed` details, instead of
-   * adding from a stale base (CAN-9905).
-   */
   async function fetchOriginForAdd(
     commands: ReturnType<typeof writeCommands>,
     invocation: GitRepositoryReadInvocation,
@@ -1395,11 +1329,6 @@ export function createRecordedWorkerGitHosts(
     }
   }
 
-  /**
-   * Whether Git lists `path` among `repository`'s worktrees, comparing real
-   * locations (as given when one does not resolve). A listing Git fails
-   * throws.
-   */
   async function isRegisteredWorktree(
     repository: string,
     path: string,
@@ -1408,18 +1337,18 @@ export function createRecordedWorkerGitHosts(
     const listed = parseGitWorktreeListPorcelain(
       await git.read({ kind: 'worktree-list' }, repository, invocation),
     );
-    const real = await files.realpath(path).catch(() => path);
+    const locate = async (location: string): Promise<string> => {
+      const real = await files.realpath(location).catch(() => location);
+      return options.os === 'win32'
+        ? win32.normalize(real).toLowerCase()
+        : real;
+    };
+    const expected = await locate(path);
     for (const entry of listed)
-      if (
-        (await files
-          .realpath(entry.worktreePath)
-          .catch(() => entry.worktreePath)) === real
-      )
-        return true;
+      if ((await locate(entry.worktreePath)) === expected) return true;
     return false;
   }
 
-  /** The repository an add for `scope` runs in, from its records (CAN-9221). */
   async function addRepository(
     scope: WorkerGitWorktreeScope,
     invocation: GitRepositoryReadInvocation,
@@ -1434,56 +1363,64 @@ export function createRecordedWorkerGitHosts(
     );
   }
 
-  /**
-   * CAN-10303: whether `path` is a registered worktree of the repository an
-   * add for `scope` runs in. Worktree repair reads it for a folder it finds.
-   */
   async function checkoutRegistered(
     scope: WorkerGitWorktreeScope,
     path: string,
     context: CanopyHandlerContext,
+    expectedRepositoryPath?: string,
   ): Promise<boolean> {
     const invocation = invocationOf(context);
-    return isRegisteredWorktree(
-      await addRepository(scope, invocation),
-      path,
-      invocation,
-    );
+    const repository = await addRepository(scope, invocation);
+    if (expectedRepositoryPath !== undefined) {
+      const [resolved, expected] = await Promise.all([
+        gitCommonDirKey(repository, files),
+        gitCommonDirKey(expectedRepositoryPath, files),
+      ]);
+      if (resolved !== expected) throw unresolved();
+    }
+    return isRegisteredWorktree(repository, path, invocation);
   }
 
-  /**
-   * CAN-10303: whether `branch` is a local branch or one on `origin` in the
-   * repository an add for `scope` runs in, after fetching that branch from
-   * `origin`. Worktree repair reads it to choose the add's mode. The fetch is
-   * the write host's bounded single-branch one, since repair holds the
-   * repository's chain across it; a failure leaves the probe on the refs it
-   * has, and the add's own fetch keeps its sign-in rule (CAN-9905).
-   */
+  async function hasNoOrigin(
+    repository: string,
+    invocation: GitRepositoryReadInvocation,
+  ): Promise<boolean> {
+    try {
+      const names = await read('remote-names', repository, invocation);
+      return !names.split('\n').some((name) => name.trim() === 'origin');
+    } catch {
+      invocation.signal.throwIfAborted();
+      return false;
+    }
+  }
+
   async function addBranchFacts(
     scope: WorkerGitWorktreeScope,
     branch: string,
     context: CanopyHandlerContext,
-  ): Promise<{ readonly local: boolean; readonly remote: boolean }> {
+  ): Promise<{
+    readonly local: boolean;
+    readonly remote: boolean;
+    readonly originRefreshed: boolean;
+  }> {
     const invocation = {
       ...invocationOf(context),
       signal: new AbortController().signal,
     };
     const repository = await addRepository(scope, invocation);
     const commands = writeCommands(repository, invocation);
-    // As main's repair (`fetchOrigin`, whose failure it awaits away):
-    // `git fetch origin` within the configured refspec, and a fetch that
-    // fails or stops at the bound leaves the probe on the refs it has. Only
-    // a stopped or cancelled Git host is answered.
+    let originRefreshed = true;
     try {
       await commands.succeeded({ kind: 'fetch-origin-bounded' });
     } catch (error) {
       if (error instanceof GitBranchWriteInterrupted) throw error;
+      originRefreshed = await hasNoOrigin(repository, invocation);
     }
     const [local, remote] = await Promise.all([
       commands.probe({ kind: 'local-branch', branch }),
       commands.probe({ kind: 'remote-branch', branch }),
     ]);
-    return { local, remote };
+    return { local, remote, originRefreshed };
   }
 
   async function isBranchNameAvailable(
@@ -1496,7 +1433,6 @@ export function createRecordedWorkerGitHosts(
       await addRepository(scope, invocation),
       invocation,
     );
-    // CAN-7169: never hand Git an option-shaped name, even to validate it.
     if (
       branch.startsWith('-') ||
       !(await probe({ kind: 'check-branch-name', name: branch }))
@@ -1523,7 +1459,6 @@ export function createRecordedWorkerGitHosts(
       await addRepository(scope, invocation),
       invocation,
     );
-    // CAN-7169: never hand Git an option-shaped name, even to validate it.
     return (
       !branch.startsWith('-') &&
       probe({ kind: 'check-branch-name', name: branch })
@@ -1542,13 +1477,11 @@ export function createRecordedWorkerGitHosts(
     let originRefreshed = options?.fetch !== false;
     if (originRefreshed)
       try {
-        await succeeded({ kind: 'fetch-origin-bounded' });
+        await succeeded({ kind: 'fetch-origin-bounded', askpass: 'off' });
       } catch (error) {
         if (error instanceof GitBranchWriteInterrupted) throw error;
-        originRefreshed = false;
+        originRefreshed = await hasNoOrigin(repository, invocation);
       }
-    // As the desktop's settleAll (heron E6): every probe ends before the
-    // answer, so no Git process outlives a refusal that frees the key.
     const [localRead, remoteRead, listRead] = await Promise.allSettled([
       probe({ kind: 'local-branch', branch }),
       probe({ kind: 'remote-branch', branch }),
@@ -1576,24 +1509,28 @@ export function createRecordedWorkerGitHosts(
     baseBranch: string,
     context: CanopyHandlerContext,
   ): Promise<RecordedCreateBase | 'origin-missing' | 'unsupported'> {
-    // shortcut: a commit ID, a refs/ name or a tag resolve in process (C1a.2), until the hosts can read and peel a commit.
-    if (/^[a-fA-F0-9]{40}$/.test(baseBranch) || baseBranch.startsWith('refs/'))
+    if (
+      /^[a-fA-F0-9]{40}$/.test(baseBranch) ||
+      baseBranch.startsWith('refs/') ||
+      isExplicitWorktreeBaseBranch(baseBranch)
+    )
       return 'unsupported';
     const invocation = invocationOf(context);
     const repository = await addRepository(scope, invocation);
     const { succeeded, probe } = writeCommands(repository, invocation);
-    // As the desktop's `fetchOrigin`: a failed fetch leaves the refs it has
-    // (heron E1). Only an interrupted call stops the create.
-    const fetchOrigin = async (): Promise<void> => {
+    const fetchOrigin = async (askpass?: 'off'): Promise<void> => {
       try {
-        await succeeded({ kind: 'fetch-origin-bounded' });
+        await succeeded({
+          kind: 'fetch-origin-bounded',
+          ...(askpass && { askpass }),
+        });
       } catch (error) {
         if (error instanceof GitBranchWriteInterrupted) throw error;
       }
     };
     if (baseBranch.startsWith('origin/')) {
       const trackedBranch = baseBranch.slice('origin/'.length);
-      await fetchOrigin();
+      await fetchOrigin('off');
       if (!(await probe({ kind: 'remote-branch', branch: trackedBranch })))
         return 'origin-missing';
       return {
@@ -1617,7 +1554,6 @@ export function createRecordedWorkerGitHosts(
 
   const worktreeWrite: WorkerGitWorktreeWriteHost = {
     authorityId,
-    // CAN-9221: worktree create's revision 2 modes.
     servesAddRevision: true,
     resolve: async (scope, context, operation) => {
       const record = await readWorkspace(scope);
@@ -1635,8 +1571,6 @@ export function createRecordedWorkerGitHosts(
       if (operation === 'remove' && scope.worktreeId !== undefined) {
         const name = cleanup?.expectedCheckoutName;
         if (cleanup && !isValidId(name)) throw unresolved();
-        // Rollback may precede the list append. Never infer absence from a
-        // corrupt list, or take another row's checkout by its display name.
         if (cleanup?.rollbackCreated && name && record.type !== 'cowork') {
           const list = readWorktreeList(
             await files.readRecord(join(record.base, 'worktrees.json')),
@@ -1661,24 +1595,18 @@ export function createRecordedWorkerGitHosts(
           removalHome = removed.home;
         }
       }
-      // CAN-9221: an add's checkout is named by its recorded (reserved) row,
-      // never by the bare worktree id; with no row it is refused before Git.
       const added =
         operation === 'add' && scope.worktreeId !== undefined
           ? await readWorktree(record, scope.worktreeId)
           : undefined;
       const addHome = added?.home;
-      // The admitted source change may have removed the repository binding
-      // already. Only the repository comes from the peer, never a target path.
       const configured =
         cleanup?.repository ?? recordedRepository(record, scope);
       const invocation = invocationOf(context);
-      // Mutations (including their prerequisite reads) finish once admitted.
       const mutationInvocation = {
         ...invocation,
         signal: new AbortController().signal,
       };
-      // CAN-9221: a reference add runs where the desktop's does.
       const member =
         scope.repoId !== undefined && scope.repoId !== WORKSPACE_ROOT_REPO_ID;
       const repository =
@@ -1701,7 +1629,6 @@ export function createRecordedWorkerGitHosts(
                 ? ['repos', scope.repoId]
                 : []),
             );
-      // CAN-9221: an add's checkout lies under its recorded row's folder.
       const addTarget =
         addHome === undefined
           ? undefined
@@ -1761,6 +1688,20 @@ export function createRecordedWorkerGitHosts(
         if (exitCode !== 128) throw new GitRepositoryWriteError('exit_status');
         return undefined;
       };
+      const startCommit = async (
+        startPoint: string | null,
+      ): Promise<string | undefined> => {
+        const pinned = (startPoint ?? 'HEAD').replace(/\^\{commit\}$/, '');
+        if (startPoint === null || pinned === 'HEAD') {
+          const { exitCode, stdout } = await commands.run({ kind: 'head-sha' });
+          return exitCode === 0 ? firstLine(stdout) : undefined;
+        }
+        if (/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(pinned)) return pinned;
+        if (catalogBranchOf(startPoint) !== null) return refTip(startPoint);
+        return startPoint.startsWith('refs/')
+          ? undefined
+          : refTip(`refs/heads/${startPoint}`);
+      };
       return {
         ...(added !== undefined && {
           checkoutName: worktreeCheckoutNameOfRow(added.row),
@@ -1779,6 +1720,7 @@ export function createRecordedWorkerGitHosts(
                   ).defaultBranch,
                 localBranchExists,
                 availableBranchName,
+                startCommit,
                 add: (name, startPoint, create) =>
                   worktreeAdd(name, startPoint, create),
               },
@@ -1798,6 +1740,7 @@ export function createRecordedWorkerGitHosts(
                 commands.probe({ kind: 'remote-branch', branch: name }),
               availableBranchName,
               refTip,
+              startCommit,
               readTargetHeadRef: async () => {
                 const { exitCode, stdout } = await writeCommands(
                   requireAddTarget(),
@@ -1884,8 +1827,6 @@ export function createRecordedWorkerGitHosts(
                 }
               },
             });
-            // The folder is gone but the registration may remain. The source
-            // command owns its detached prune and warning context.
             if (pruneRequired)
               throw new CanopyOperationError({
                 kind: 'internal',
@@ -1920,8 +1861,6 @@ export function createRecordedWorkerGitHosts(
     reads: (path, context) => {
       const invocation = invocationOf(context);
       return {
-        // desktop `getRemoteUrlStrict`: an absent origin is null, any other
-        // failure rejects.
         readOriginUrl: async (): Promise<string | null> => {
           try {
             return firstLine(await read('origin-url', path, invocation));
@@ -1964,7 +1903,6 @@ export function createRecordedWorkerGitHosts(
           })),
           hasSourceRepository: record.sourceRepoPath !== null,
         }),
-      // desktop `listWorkspaceWorktreeRepoEntries`.
       listRepositoryEntries: async (): Promise<WorktreeHealthRepoEntry[]> => {
         const entries: WorktreeHealthRepoEntry[] = [];
         if (
@@ -1976,15 +1914,12 @@ export function createRecordedWorkerGitHosts(
             repoName: WORKSPACE_ROOT_REPO_NAME,
             repoPath: worktreePath,
           });
-        // A call that ended during the root probe lists nothing more.
         if (invocation.signal.aborted) throw canopyCancelledError();
         const names = new Map(record.repos.map(({ id, name }) => [id, name]));
         const reposDir = join(worktreePath, 'repos');
         for (const entry of await files
           .readDirectory(reposDir)
           .catch((error: unknown) => {
-            // Only a missing `repos/` lists nothing; unreadable is reported
-            // by the health check, not as missing repositories.
             if (isUnreadablePathError(error)) throw error;
             return [];
           })) {
@@ -2022,7 +1957,6 @@ export function createRecordedWorkerGitHosts(
     resolveWorktree: async ({ scope }, context) => {
       const record = await readWorkspace(scope, context.signal);
       if (record.type === 'cowork') throw unresolved();
-      // The check reports a missing worktree; it needs no list row.
       return {
         record,
         worktreeId: scope.worktreeId,
@@ -2037,10 +1971,6 @@ export function createRecordedWorkerGitHosts(
   };
 
   const mode = getGitExecutableDetectionMode(options.os, options.arch);
-  /**
-   * The status message for an issue (CAN-9905): the daemon keeps no
-   * per-candidate failure text. The Linux not-found text is the desktop's own.
-   */
   function describeIssue(issue: WorkerGitExecutableIssue): string {
     switch (issue) {
       case 'selected-unusable':
@@ -2130,8 +2060,6 @@ export function createRecordedWorkerGitHosts(
   const diff: WorkerGitDiffHost<string> = {
     authorityId,
     resolveRepository: ({ scope, repoId }) => readCheckoutPath(scope, repoId),
-    // Git runs with the request's forwarded environment (CAN-4729); the
-    // untracked-size estimate reads the filesystem, not Git.
     reads: (path, context) => {
       const invocation = invocationOf(context);
       return {
@@ -2142,8 +2070,6 @@ export function createRecordedWorkerGitHosts(
     },
   };
 
-  // Merge, fetch, pull, commit and push keep develop's `repos/<repoId>`, as
-  // the desktop's `resolveSyncWriteCheckout` does.
   const mergeWrite: WorkerGitMergeHost<RecordedGitRepository> = {
     authorityId,
     resolveCheckout: (scope, context) => writeCheckout(scope, context, 'own'),
@@ -2191,7 +2117,6 @@ export function createRecordedWorkerGitHosts(
           (await commands(path).succeeded({ kind: 'porcelain-status' }))
             .split('\n')
             .some((line) => /^(U[UADM]|[ADM]U|DD|AA)/.test(line)),
-        // Cleanup must run after cancellation, too.
         abort: async (path) => {
           await commands(path).succeeded({ kind: 'merge-abort' });
         },
@@ -2274,7 +2199,6 @@ export function createRecordedWorkerGitHosts(
     checkoutPath: string,
     filePath: string,
   ): Promise<void> {
-    // Windows: `C:name` is drive-relative and `name:stream` an NTFS stream.
     if (sep === '\\' && filePath.includes(':')) {
       throw new GitCheckoutWriteRefusal(
         'invalid_argument',
@@ -2339,6 +2263,23 @@ export function createRecordedWorkerGitHosts(
     await files.unlink(target);
   }
 
+  async function snapshotCommands(
+    checkout: RecordedGitCheckoutTarget,
+    invocation: GitRepositoryReadInvocation,
+  ): Promise<ReturnType<typeof writeCommands>> {
+    const directories = await recordedSnapshotDirectories(checkout, files);
+    const accepted = await git
+      .read({ kind: 'git-dir' }, directories.workTree, invocation)
+      .then(
+        () => true,
+        () => false,
+      );
+    if (invocation.signal.aborted)
+      throw new GitBranchWriteInterrupted('cancelled', CANCELLED_MESSAGE);
+    if (!accepted) throw unresolved();
+    return writeCommands(directories.workTree, invocation, directories);
+  }
+
   const checkoutWrite: WorkerGitCheckoutWriteHost<
     RecordedGitCheckoutTarget,
     RecordedGitRepository
@@ -2353,10 +2294,16 @@ export function createRecordedWorkerGitHosts(
         (await isInsideAnotherCheckout(checkout.path, invocationOf(context)))
       )
         throw unresolved();
+      const createdFrom = usablePath(
+        readRecordedCheckouts(row.creation)?.find(
+          ({ checkoutPath }) => usablePath(checkoutPath) === checkout.path,
+        )?.repositoryPath,
+      );
       return {
         ...checkout,
         workspaceId: scope.workspaceId,
         storageKey: worktreeStorageKeyOfRow(row),
+        ...(createdFrom !== null && { createdFrom }),
       };
     },
     checkoutPort: (checkout, context) => {
@@ -2405,40 +2352,39 @@ export function createRecordedWorkerGitHosts(
         restoreSnapshot: async ({ treeSha, headCommitSha }) => {
           if (invocation.signal.aborted)
             throw new GitBranchWriteInterrupted('cancelled', CANCELLED_MESSAGE);
-          // Once the first destructive step begins, run the remaining steps
-          // uninterrupted so a late cancel never leaves HEAD deleted or the
-          // checkout half-restored.
+          const snapshot = await snapshotCommands(checkout, invocation);
           if (headCommitSha !== undefined) {
-            await commands.succeeded({
+            await snapshot.succeeded({
               kind: 'reset-hard',
               ref: headCommitSha,
               disableHooks: true,
             });
           } else {
-            const headExists = await commands.probe({ kind: 'head-sha' });
+            const headExists = await snapshot.probe({ kind: 'head-sha' });
             if (headExists) {
-              await commands.succeeded({
+              await snapshot.succeeded({
                 kind: 'delete-head-ref',
                 disableHooks: true,
               });
             }
-            await commands.succeeded({
+            await snapshot.succeeded({
               kind: 'read-tree-empty',
               disableHooks: true,
             });
           }
-          await commands.succeeded({
+          await snapshot.succeeded({
             kind: 'read-tree-reset',
             treeSha,
             disableHooks: true,
           });
-          await commands.succeeded({
+          await snapshot.succeeded({
             kind: 'clean-fd',
             disableHooks: true,
           });
         },
         persistTurnRef: async ({ treeSha, pairStartTrees }) => {
-          await commands.unlessCancelled({
+          const snapshot = await snapshotCommands(checkout, invocation);
+          await snapshot.unlessCancelled({
             kind: 'update-turn-ref',
             namespace: 'trees',
             workspaceId: checkout.workspaceId,
@@ -2452,7 +2398,7 @@ export function createRecordedWorkerGitHosts(
                 'cancelled',
                 CANCELLED_MESSAGE,
               );
-            await commands
+            await snapshot
               .run({
                 kind: 'update-turn-ref',
                 namespace: 'pairs',
@@ -2649,13 +2595,8 @@ export function createRecordedWorkerGitHosts(
   const review: RecordedReviewHost = {
     resolve: async (scope, context) => {
       const record = await readWorkspace(scope);
-      // A cowork workspace and an unlisted worktree are refused here.
       const { home, row } = await readWorktree(record, scope.worktreeId);
-      const storageKey = worktreeStorageKeyOfRow(row);
-      if (!isValidId(storageKey)) throw unresolved();
-      const statePath = codeReviewStatePath(
-        join(record.base, 'worktree-data', storageKey),
-      );
+      const statePath = reviewStatePathIn(record, worktreeStorageKeyOfRow(row));
       if (record.type !== 'multi-repo')
         return {
           statePath,
@@ -2677,7 +2618,6 @@ export function createRecordedWorkerGitHosts(
         repos: entries.map(({ repoId, repoPath }) => ({
           repoId,
           repoPath,
-          // Own entries only, as main's Object.entries read.
           trackedBaseBranch: trackedBase(
             typeof perRepo === 'object' &&
               perRepo !== null &&
@@ -2743,9 +2683,6 @@ export function createRecordedWorkerGitHosts(
         retry: { kind: 'never' },
       });
     }
-    // Electron's `resolveContainedRepoPath` reads `repos/<repoId>`, and its
-    // secret check names that folder: never a recorded or shared folder of
-    // another member, so the bytes returned are the bytes it checks.
     const candidate = join(rootReal, 'repos', member.id);
     const repoReal = await files.realpath(candidate).catch(() => null);
     if (!repoReal) {
@@ -2768,8 +2705,6 @@ export function createRecordedWorkerGitHosts(
     return repoReal;
   }
 
-  // The activity handler imports nothing from this package: unsafe paths
-  // are refused here, before the checkout resolves (CAN-9912).
   const checkActivityPath = (filePath: string): void => {
     if (!isSafeActivityRelativePath(filePath))
       throw new CanopyOperationError({

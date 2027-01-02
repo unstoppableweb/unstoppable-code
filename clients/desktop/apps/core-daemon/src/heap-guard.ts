@@ -8,7 +8,6 @@ import {
   type HeapStatisticsSnapshot,
 } from '@canopy/core-runtime/node/heap-guard';
 
-/** Minimal stderr surface used by best-effort daemon heap telemetry. */
 export interface DaemonHeapGuardStderr {
   readonly destroyed?: boolean;
   readonly writableEnded?: boolean;
@@ -17,11 +16,6 @@ export interface DaemonHeapGuardStderr {
   off(event: 'error', listener: (error: unknown) => void): unknown;
 }
 
-/**
- * Structured single-line JSON stderr logger for core-daemon heap telemetry and
- * pre-OOM shedding. Emits fixed messages, numeric metrics, and hook IDs only —
- * never stack traces or host paths.
- */
 function createDaemonHeapGuardLogger(
   write: (line: string) => void,
 ): HeapGuardLogger {
@@ -50,10 +44,6 @@ export interface StartDaemonHeapGuardOptions {
   readonly initialHooks?: readonly HeapShedHook[];
 }
 
-/**
- * Starts the shared heap telemetry sampler and pre-OOM cache shedder for a
- * `core-daemon` (or split `--profile worker`) process.
- */
 export function startDaemonHeapGuard(
   options: StartDaemonHeapGuardOptions = {},
 ): HeapGuard {
@@ -74,7 +64,6 @@ export function startDaemonHeapGuard(
   const logger =
     options.logger ??
     createDaemonHeapGuardLogger((line) => {
-      // A closed or broken stderr must never surface from best-effort telemetry.
       if (stderrStream.destroyed || stderrStream.writableEnded) return;
       stderrStream.write(line, () => undefined);
     });
@@ -96,6 +85,8 @@ export function startDaemonHeapGuard(
     registerShedHook: (hook): (() => void) => guard.registerShedHook(hook),
     sampleNow: (): HeapStatisticsSnapshot => guard.sampleNow(),
     snapshot: (): HeapGuardTelemetrySnapshot => guard.snapshot(),
+    onLevelChange: (listener): (() => void) => guard.onLevelChange(listener),
+    onShed: (listener): (() => void) => guard.onShed(listener),
     start: (): void => {
       attachStderrErrorListener();
       try {

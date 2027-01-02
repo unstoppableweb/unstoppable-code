@@ -24,24 +24,9 @@ const SUBTITLE_GAP_CLASS: Readonly<Record<SpaceRole, string>> = {
 
 export type CollapsedIconColor = 'amber' | 'blue' | 'muted';
 
-/**
- * The header's trailing controls cell, exposed to body content. Hosts whose
- * action handlers live in the body (e.g. the desktop body-only chrome, where
- * a section owns its own modal/import state) `createPortal` their button into
- * this element so it lands in the same title-row-centered grid cell a
- * `headerAction` prop would, instead of overlaying the card. `null` until the
- * header has mounted, or when no `PanelSection` is above the reader.
- */
 export const PanelSectionHeaderActionSlotContext =
   createContext<HTMLElement | null>(null);
 
-/**
- * Opaque attribute bag passed to the section header. Used to wire up a
- * sortable pointer-drag adapter (e.g., the pointer listener from
- * `@dnd-kit/sortable`'s `useSortable()` hook). The shared component
- * deliberately does not import dnd-kit; instead, the host spreads its
- * attribute/listener bags into this object before passing it.
- */
 export type PanelSectionHeaderProps = Record<string, unknown>;
 
 export interface PanelSectionProps {
@@ -49,32 +34,15 @@ export interface PanelSectionProps {
   title: ReactNode;
   subtitle?: ReactNode;
   subtitleInline?: boolean;
-  /** Total title-to-subtitle gap for a margin-free subtitle; default tight. */
   subtitleGap?: SpaceRole;
   children?: ReactNode;
   headerAction?: ReactNode;
   collapsedIconColor?: CollapsedIconColor;
   defaultCollapsed?: boolean;
-  /** Whether the section has body content that can be expanded or collapsed. */
   collapsible?: boolean;
-  /**
-   * Preserve the body subtree while collapsed. Use this when a header action
-   * delegates to state or controls owned by the body.
-   */
   keepBodyMountedWhenCollapsed?: boolean;
-  /**
-   * Host reveal request. Each new value expands a collapsed section once;
-   * later collapse and expand clicks stay with the user. The value present
-   * at mount is not a request.
-   */
   expandRequest?: number;
-  /**
-   * Optional opaque header props. When provided the header row receives
-   * a grab cursor and all entries in this bag are spread onto the
-   * header element.
-   */
   headerProps?: PanelSectionHeaderProps;
-  /** Optional separate keyboard-only sortable handle supplied by the host. */
   keyboardDragHandleProps?: ButtonHTMLAttributes<HTMLButtonElement>;
   keyboardDragHandleRef?: Ref<HTMLButtonElement>;
 }
@@ -83,12 +51,6 @@ function getCollapsedIconColorClass(color: CollapsedIconColor): string {
   return color === 'amber' ? 'fg-warning' : 'fg-secondary';
 }
 
-/**
- * Pure display collapsible card. Matches the styling and behavior of
- * canopy's desktop `PanelSection`. To compose this inside a sortable
- * context (e.g., dnd-kit), pass `headerProps` with the supplied pointer
- * listener.
- */
 export function PanelSection({
   icon,
   title,
@@ -106,18 +68,12 @@ export function PanelSection({
   keyboardDragHandleProps,
   keyboardDragHandleRef,
 }: PanelSectionProps): JSX.Element {
-  // Collapsed section icons stay neutral unless the host explicitly marks
-  // the section with the warning/amber channel.
   const [collapsed, setCollapsed] = useState(defaultCollapsed);
-  // Adjusted while rendering rather than in an effect, so a revealed section
-  // paints expanded in the same commit that delivers the request.
   const [seenExpandRequest, setSeenExpandRequest] = useState(expandRequest);
   if (expandRequest !== seenExpandRequest) {
     setSeenExpandRequest(expandRequest);
     if (expandRequest !== undefined) setCollapsed(false);
   }
-  // Callback-ref state (not a ref object) so body readers re-render once the
-  // controls cell exists and can portal into it.
   const [headerActionSlot, setHeaderActionSlot] =
     useState<HTMLDivElement | null>(null);
 
@@ -129,7 +85,6 @@ export function PanelSection({
   const hasDraggable = headerProps !== undefined;
   const headerSpread: Record<string, unknown> = headerProps ?? {};
   const titleRowClassName = 'flex min-w-0 items-center gap-3 text-left';
-  // A truncated plain-text title keeps its full text in a native tooltip.
   const titleText = typeof title === 'string' ? title : undefined;
   const titleIcon = (
     <span
@@ -167,9 +122,6 @@ export function PanelSection({
       data-collapsible={collapsible ? 'true' : 'false'}
     >
       <div
-        // On touch, the 20px title row grows into the card's 12px padding so
-        // the toggle reaches 44px; `isolate` keeps that layer under the
-        // header's own controls but above the card fill.
         className={`group/section-header relative grid select-none grid-cols-[minmax(0,1fr)_auto] items-center gap-x-2 ${SUBTITLE_GAP_CLASS[subtitleGap]}${
           collapsible
             ? " cursor-pointer pointer-coarse:isolate pointer-coarse:before:absolute pointer-coarse:before:-inset-3 pointer-coarse:before:-z-10 pointer-coarse:before:content-['']"
@@ -193,12 +145,12 @@ export function PanelSection({
           <Heading
             level={3}
             variant="title"
-            truncate
-            className="col-start-1 row-start-1 min-w-0"
+            className="col-start-1 row-start-1 flex min-w-0"
           >
             <ControlButton
               type="button"
-              presentation="panel-section-disclosure"
+              presentation="section-heading-toggle"
+              appearance={{ placement: 'heading' }}
               data-panel-section-title-row
               aria-expanded={!collapsed}
               onClick={(event): void => {
@@ -261,7 +213,7 @@ export function PanelSection({
         </div>
         {!subtitleInline && subtitle != null && (
           <div
-            className="col-span-2 row-start-2 min-w-0 pl-7 text-2xs font-normal fg-secondary"
+            className={`col-span-2 row-start-2 min-w-0 text-2xs font-normal fg-secondary ${collapsible ? 'pl-6' : 'pl-7'}`}
             data-panel-section-subtitle
           >
             {subtitle}

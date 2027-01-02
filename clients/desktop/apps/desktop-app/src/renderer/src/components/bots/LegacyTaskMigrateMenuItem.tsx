@@ -1,9 +1,3 @@
-/**
- * The Migrate into a Bot row of a legacy Orchestrator task's menu (CAN-9556).
- * Migrate archives the task, so the row takes Archive's live-work reason:
- * while it is set, the row is disabled and explains why, as the row's
- * Migrate icon does.
- */
 import type { JSX } from 'react';
 import {
   MenuItem,
@@ -20,7 +14,6 @@ export function LegacyTaskMigrateMenuItem({
   onSelect,
 }: {
   readonly menu: WorkEntryRowMenuContext;
-  /** Archive's `removalDisabledReason`; set, the row is disabled. */
   readonly disabledReason: string | undefined;
   readonly onSelect: () => void;
 }): JSX.Element {

@@ -6,12 +6,14 @@ export type WorkspaceDeletionRefusal =
   | 'git-cleanup-pending'
   | 'archive-recovery-unverified'
   | 'source-unavailable'
-  | 'archive-in-progress';
+  | 'checkout-shared'
+  | 'archive-in-progress'
+  | 'repositories-unconfirmed';
 
-/** An admission check refused the deletion before anything was removed. */
+export const CONFIGURATION_UNAVAILABLE_REFUSAL =
+  'Cannot delete this project while its configuration is unavailable. Reload and try again.';
+
 export class WorkspaceDeletionRefusedError extends Error {
-  // `declare`: only some programs' libs (via type-fest) give Error a `cause`.
-  /** The admission check's own failure, when it caused the refusal. */
   declare readonly cause?: unknown;
 
   constructor(

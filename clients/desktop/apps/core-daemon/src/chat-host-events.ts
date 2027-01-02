@@ -3,6 +3,7 @@ import { daemonEventTranscriptProjection } from './chat-host-transcript-projecti
 import {
   CanopyOperationError,
   defineRuntimeModule,
+  isDesktopPeerCaller,
   type CanopyHandlerContext,
   type CanopyStreamSink,
   type RuntimeModule,
@@ -12,6 +13,10 @@ import {
   projectPortableChatEvent,
 } from '@canopy/core-runtime/node/chat/state/services/chat-event-projection';
 import {
+  CHAT_EVENT_WINDOW_MAX_BYTES,
+  createChatEventResumeWindow,
+} from '@canopy/core-runtime/node/chat/state/services/chat-event-resume-window';
+import {
   createChatEventReplayLog,
   type ChatEventReplayLimits,
   type ChatEventReplayLog,
@@ -19,6 +24,7 @@ import {
 } from '@canopy/core-runtime/node/chat/state/services/chat-event-replay-log';
 import type { ChatStateCommit } from '@canopy/core-runtime/node/chat/state/services/chat-state-contracts';
 import {
+  withCoreChatEventUnreadTabFields,
   CORE_CHAT_EVENTS_INITIATED_REVISION,
   CORE_STREAM_DEFINITIONS,
   type CanopyErrorPayload,
@@ -31,55 +37,32 @@ import {
   DAEMON_CHAT_AGENT_SEND_GRANT,
   daemonToArchivedChatSummary,
 } from './chat-host-ports';
+import { withoutDaemonQuestionFieldsInEvent } from './chat-host-question-waits';
 import {
   isLegacyWorkflowArchiveScopeId,
   isWorkflowAssistantScopeId,
   PIPELINE_EDITOR_PROJECT_ID,
 } from '@canopy/protocol/chat-targets';
-
-/*
- * CAN-9199 S26: the daemon chat host's `core.chat.events`. Every commit the
- * host's ChatStateV2Repository publishes becomes the same
- * `ChatStateChangedEvent` Electron main's ChatStateService publishes
- * (`chatStateChangedEventFromCommit`), and goes out as the same portable item
- * (`projectPortableChatEvent`): no host paths, hidden content, queued bodies
- * or turn state. A scope's stream resumes through the shared replay log,
- * whose epochs `core.chat.snapshot.get` hands out as `eventsCursor`.
- *
- * Served: revision 1 and revision 4 (`chat.initiated`), scope
- * `{ projectId, worktreeId }`, and scope `all` for the launching desktop's
- * proven peer only (daemon.ts checks the marker). Workflow assistant scopes
- * are never streamed: their own scope is refused before this handler runs
- * and their events are left out of `all` (no daemon owner check before S9).
- * Refused as unserved: revisions 2, 3, 5 and 6 and a `chatId` (cloud chats).
- */
+import {
+  mayOpenWorkflowScope,
+  namesWorkflowScope,
+} from './chat-host-workflow-scopes';
 
 export const DAEMON_CHAT_EVENTS_OPERATIONS = ['core.chat.events'] as const;
 
-/** The marker only the launching desktop's proven peer holds: scope `all`. */
 export const DAEMON_CHAT_EVENTS_ALL_READ_GRANT = 'core.chat.events.all';
 
-/**
- * Peer-only chat host grants the launching desktop's proven peer
- * (`peer && window === null`) receives whenever the chat host is composed
- * (never windows, the owner, the CLI or other peers):
- * - `core.chat.events.all` (CAN-9199 S26): scope `all` chat events;
- * - `core.chat.agentSend` (CAN-9909 SO-1): agent-sender facts on
- *   `core.chat.message.send` (composed unconditionally alongside
- *   `core.chat.events` in `chat-host.ts`).
- */
 export const DAEMON_CHAT_EVENTS_PEER_GRANTS: Readonly<
   CanopyCallerDescriptor['grants']
 > = [DAEMON_CHAT_EVENTS_ALL_READ_GRANT, DAEMON_CHAT_AGENT_SEND_GRANT];
 
-/** The batch the shared builder makes; the daemon imports no transcript package. */
 type ChatStateChangedEvent = ReturnType<typeof chatStateChangedEventFromCommit>;
 type ChatEventsItem = CanopyStreamItem<'core.chat.events'>;
 type ChatEventsParams = CanopyStreamParams<'core.chat.events'>;
 
-/** Batches of every scope retained for a scope-`all` resume. */
+type ItemOf = (event: ChatStateChangedEvent) => ChatEventsItem | null;
+
 const ALL_LIVE_WINDOW = 128;
-/** Cursors one retained batch remembers across scope-`all` streams. */
 const ALL_MAX_CURSOR_ALIASES = 128;
 
 const OPEN_SNAPSHOT_MESSAGE =
@@ -111,10 +94,6 @@ const HOST_UNAVAILABLE: CanopyErrorPayload = {
   retry: { kind: 'never' },
 };
 
-/**
- * Whether a scope is a workflow assistant's, the same rule the daemon's
- * chat read scope guard refuses (daemon.ts `chatReadScopeRefusal`).
- */
 export function isDaemonWorkflowChatScope(
   projectId: string,
   worktreeId: string,
@@ -129,20 +108,43 @@ export function isDaemonWorkflowChatScope(
   );
 }
 
-/** The chat host's event publication: fed by the repository, read by the module. */
+function withTurnRecordMarks(
+  portable: object,
+  event: ChatStateChangedEvent,
+): object {
+  const marked = new Set(
+    event.changes.flatMap((change, index) =>
+      (change.type === 'tab.metadata_patched' &&
+        Object.prototype.hasOwnProperty.call(change.patch, 'turnDiffs')) ||
+      (change.type === 'tab.upserted' &&
+        Object.keys(change.tab.turnDiffs ?? {}).length > 0)
+        ? [index]
+        : [],
+    ),
+  );
+  if (
+    marked.size === 0 ||
+    !('changes' in portable) ||
+    !Array.isArray(portable.changes)
+  )
+    return portable;
+  return {
+    ...portable,
+    changes: portable.changes.map((change: unknown, index) =>
+      marked.has(index) && typeof change === 'object'
+        ? { ...change, turnRecordsChanged: true }
+        : change,
+    ),
+  };
+}
+
 export interface DaemonChatEvents {
-  /** The repository's `onCommit`; never throws into the repository. */
+  subscribe(listener: (event: ChatStateChangedEvent) => void): () => void;
   publish(commit: ChatStateCommit): void;
-  /**
-   * `core.chat.snapshot.get`'s cursor: call before the read, then call the
-   * result with the snapshot's revision.
-   */
   beginSnapshot(
     scope: ChatEventReplayScope,
   ): ((revision: number) => CanopyStreamCursor) | undefined;
-  /** Ends every open stream as unavailable and stops publishing. */
   close(): void;
-  /** Opens the stream; the module's handler. */
   open(
     params: ChatEventsParams,
     context: CanopyHandlerContext,
@@ -151,11 +153,8 @@ export interface DaemonChatEvents {
 }
 
 export interface DaemonChatEventsOptions {
-  /** Event ids; defaults to `randomUUID`. */
   readonly createId?: () => string;
-  /** Replay retention; the shared log's defaults otherwise. */
   readonly limits?: Partial<ChatEventReplayLimits>;
-  /** A listener's or projection's failure, reported once each. */
   readonly onError?: (error: unknown, context: string) => void;
 }
 
@@ -176,28 +175,44 @@ export function createDaemonChatEvents(
     ...(options.limits && { limits: options.limits }),
   });
   replay.attach();
-  // Retained batches of every scope with the cursors scope-`all` streams gave them.
-  const history: Array<{
-    cursors: CanopyStreamCursor[];
-    event: ChatStateChangedEvent;
-  }> = [];
+  const history = createChatEventResumeWindow<
+    ChatStateChangedEvent,
+    CanopyStreamCursor
+  >({
+    maxBatches: ALL_LIVE_WINDOW,
+    maxCursorAliases: ALL_MAX_CURSOR_ALIASES,
+    maxBytes: CHAT_EVENT_WINDOW_MAX_BYTES,
+  });
   let activeAll = 0;
+  const newMemo = (): WeakMap<ChatStateChangedEvent, ChatEventsItem | null> =>
+    new WeakMap();
   const memos = {
-    standIn: new WeakMap<ChatStateChangedEvent, ChatEventsItem | null>(),
-    initiated: new WeakMap<ChatStateChangedEvent, ChatEventsItem | null>(),
+    portable: { standIn: newMemo(), initiated: newMemo() },
+    withFileTabs: { standIn: newMemo(), initiated: newMemo() },
   };
-  const portableItem = (
+  const readerItem = (
     event: ChatStateChangedEvent,
     initiated: boolean,
+    fileTabs: boolean,
   ): ChatEventsItem | null => {
-    const memo = initiated ? memos.initiated : memos.standIn;
+    const memo =
+      memos[fileTabs ? 'withFileTabs' : 'portable'][
+        initiated ? 'initiated' : 'standIn'
+      ];
     const known = memo.get(event);
     if (known !== undefined) return known;
     const parsed = CORE_STREAM_DEFINITIONS['core.chat.events'].item.safeParse(
-      projectPortableChatEvent(
+      withCoreChatEventUnreadTabFields(
         event,
-        initiated,
-        daemonEventTranscriptProjection,
+        withTurnRecordMarks(
+          projectPortableChatEvent(
+            event,
+            initiated,
+            daemonEventTranscriptProjection,
+            fileTabs,
+          ),
+          event,
+        ),
       ),
     );
     const item = parsed.success ? parsed.data : null;
@@ -214,7 +229,7 @@ export function createDaemonChatEvents(
   const openScoped = (
     scope: ChatEventReplayScope,
     cursor: CanopyStreamCursor | null,
-    initiated: boolean,
+    itemOf: ItemOf,
     sink: CanopyStreamSink<ChatEventsItem>,
   ): (() => void) => {
     const resumed = replay.resume(scope, cursor);
@@ -241,7 +256,7 @@ export function createDaemonChatEvents(
       if (ended) return;
       if (position !== null && event.revision <= position) return;
       if (position !== null && event.baseRevision > position) return endLost();
-      const item = portableItem(event, initiated);
+      const item = itemOf(event);
       if (!item) return endLost();
       position = event.revision;
       if (
@@ -250,7 +265,6 @@ export function createDaemonChatEvents(
       )
         finish();
     };
-    // Follow before replaying: a batch published meanwhile waits behind it.
     let replaying = true;
     const pending: ChatStateChangedEvent[] = [];
     unlisten = replay.follow(scope, {
@@ -275,7 +289,8 @@ export function createDaemonChatEvents(
 
   const openAll = (
     cursor: CanopyStreamCursor | null,
-    initiated: boolean,
+    itemOf: ItemOf,
+    shows: (event: ChatEventReplayScope) => boolean,
     sink: CanopyStreamSink<ChatEventsItem>,
   ): (() => void) => {
     activeAll += 1;
@@ -290,34 +305,21 @@ export function createDaemonChatEvents(
       unsubscribe();
       untrack();
       activeAll -= 1;
-      if (activeAll === 0) history.length = 0;
-    };
-    const remember = (event: ChatStateChangedEvent): void => {
-      if (history.some((entry) => entry.event === event)) return;
-      history.push({ cursors: [], event });
-      if (history.length > ALL_LIVE_WINDOW) history.shift();
+      if (activeAll === 0) history.clear();
     };
     const deliver = (event: ChatStateChangedEvent): void => {
       if (ended) return;
-      // Fail closed until S9: no workflow assistant scope leaves the daemon
-      // (also refused before retention; kept here for replayed history).
-      if (isDaemonWorkflowChatScope(event.projectId, event.worktreeId)) return;
-      const item = portableItem(event, initiated);
+      if (!shows(event)) return;
+      const item = itemOf(event);
       if (!item) return;
-      const assigned = sink.emit(item, (assignedCursor) => {
-        const entry = history.find((candidate) => candidate.event === event);
-        if (!entry) return;
-        entry.cursors.push(assignedCursor);
-        if (entry.cursors.length > ALL_MAX_CURSOR_ALIASES)
-          entry.cursors.shift();
-      });
+      const assigned = sink.emit(item, (assignedCursor) =>
+        history.alias(event, assignedCursor, false),
+      );
       if (assigned === null) finish();
     };
     unsubscribe = source.subscribe((event) => {
-      // Left out before it is retained, so a burst of workflow batches
-      // cannot push other scopes' batches out of the resume window.
-      if (isDaemonWorkflowChatScope(event.projectId, event.worktreeId)) return;
-      remember(event);
+      if (!shows(event)) return;
+      history.remember(event);
       if (replaying) pending.push(event);
       else deliver(event);
     });
@@ -327,22 +329,18 @@ export function createDaemonChatEvents(
       sink.end('error', HOST_UNAVAILABLE);
     });
     if (cursor) {
-      const index = history.findIndex((entry) =>
-        entry.cursors.some(
-          (issued) =>
-            issued.daemonEpoch === cursor.daemonEpoch &&
-            issued.sequence === cursor.sequence,
-        ),
+      const later = history.after(
+        (issued) =>
+          issued.daemonEpoch === cursor.daemonEpoch &&
+          issued.sequence === cursor.sequence,
       );
-      if (index < 0) {
+      if (later === null) {
         finish();
         sink.end('error', snapshotRequired(OPEN_SNAPSHOT_MESSAGE));
         return (): void => undefined;
       }
-      for (const entry of history.slice(index + 1)) deliver(entry.event);
+      for (const event of later) deliver(event);
     }
-    // Drained while still replaying, as a scope stream does: a batch
-    // published from inside an emit queues behind the ones already pending.
     for (let index = 0; index < pending.length; index += 1)
       deliver(pending[index]);
     pending.length = 0;
@@ -351,24 +349,28 @@ export function createDaemonChatEvents(
   };
 
   return {
+    subscribe: source.subscribe,
     publish: (commit): void => {
       if (closed) return;
       let event: ChatStateChangedEvent;
       try {
-        event = chatStateChangedEventFromCommit(
-          commit,
-          createId(),
-          daemonToArchivedChatSummary,
+        event = withoutDaemonQuestionFieldsInEvent(
+          chatStateChangedEventFromCommit(
+            commit,
+            createId(),
+            daemonToArchivedChatSummary,
+          ),
         );
       } catch (error) {
         options.onError?.(error, 'chat-host:events-publish');
         return;
       }
+      if (event.changes.length === 0)
+        event.changes.push({ type: 'tab.order_changed', tabIds: [] });
       for (const listener of Array.from(listeners))
         try {
           listener(event);
         } catch (error) {
-          // One stream's failure must not reach the repository or the others.
           options.onError?.(error, 'chat-host:events-listener');
         }
     },
@@ -381,9 +383,9 @@ export function createDaemonChatEvents(
       closers.clear();
       replay.dispose();
       listeners.clear();
-      history.length = 0;
+      history.clear();
     },
-    open: (params, _context, sink): Promise<() => void> => {
+    open: (params, context, sink): Promise<() => void> => {
       if (
         (params.revision !== undefined &&
           params.revision !== CORE_CHAT_EVENTS_INITIATED_REVISION) ||
@@ -393,9 +395,22 @@ export function createDaemonChatEvents(
       if (closed)
         return Promise.reject(new CanopyOperationError(HOST_UNAVAILABLE));
       const initiated = params.revision === CORE_CHAT_EVENTS_INITIATED_REVISION;
+      const fileTabs = isDesktopPeerCaller(context.caller);
+      const itemOf: ItemOf = (event) => readerItem(event, initiated, fileTabs);
       const cursor = params.cursor ?? null;
+      const shows = (scope: ChatEventReplayScope): boolean =>
+        !namesWorkflowScope(scope) ||
+        mayOpenWorkflowScope(scope, context.caller.grants);
       if (params.scope === 'all')
-        return Promise.resolve(openAll(cursor, initiated, sink));
+        return Promise.resolve(openAll(cursor, itemOf, shows, sink));
+      if (!shows(params.scope))
+        return Promise.reject(
+          new CanopyOperationError({
+            kind: 'permission_denied',
+            message: 'Workflow assistant chats are not read here.',
+            retry: { kind: 'never' },
+          }),
+        );
       return Promise.resolve(
         openScoped(
           {
@@ -403,7 +418,7 @@ export function createDaemonChatEvents(
             worktreeId: params.scope.worktreeId,
           },
           cursor,
-          initiated,
+          itemOf,
           sink,
         ),
       );
@@ -412,11 +427,9 @@ export function createDaemonChatEvents(
 }
 
 export interface DaemonChatEventsModuleOptions {
-  /** The composed host's events; undefined before start or after stop. */
   readonly getEvents: () => DaemonChatEvents | undefined;
 }
 
-/** `core.chat.events` over the chat host's publication (CAN-9199 S26). */
 export function createDaemonChatEventsModule(
   options: DaemonChatEventsModuleOptions,
 ): RuntimeModule {

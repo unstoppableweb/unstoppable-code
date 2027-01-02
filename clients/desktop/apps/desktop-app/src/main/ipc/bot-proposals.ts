@@ -1,20 +1,3 @@
-/**
- * The Bot proposal card's route (CAN-8133, CAN-9910 B2): thin Electron IPC
- * proxy that keeps the local app-window sender check (`isTrustedSender`) and
- * forwards reads/answers to `core-daemon` via `daemon-bots-route.ts`.
- *
- * - The sender must be the live main frame of one of this computer's app
- *   windows; a Remote Control bridge, another frame or any other page is
- *   refused before anything is read or written. The channels are `blocked`
- *   for Remote Control, and no agent action, tool or CLI command maps to them.
- * - The request names only a proposal and the chat showing its card. The chat
- *   that hears the outcome comes from the proposal record; a card in another
- *   chat can't answer it.
- * - Bots off: the card has nothing to read, and an answer writes nothing.
- * - CAN-9953: both also take the ID of a routine change that applied without
- *   a card, with the same checks. Those are served here in main, which owns
- *   routines; the entry names the chat that may undo it.
- */
 import type { IpcMainInvokeEvent } from 'electron';
 import { z } from 'zod';
 import { BotProposalIdSchema } from '@canopy/core-runtime/node/bots/proposal-store';
@@ -39,7 +22,6 @@ import {
 import { validateId } from '../lib/validation';
 import { registerIpcHandler } from './register';
 
-/** Whether `chatId` passes the shared IPC ID validator. */
 function isValidChatId(chatId: string): boolean {
   try {
     validateId(chatId, 'chatId');
@@ -77,13 +59,11 @@ const answerRequestSchema = z.union([
     proposalId: BotProposalIdSchema,
     answer: z.literal('decline'),
   }),
-  /** CAN-9953: Undo on a change that applied without a card. */
   z.strictObject({
     chatId: chatIdSchema,
     proposalId: BotProposalIdSchema,
     answer: z.literal('undo'),
   }),
-  /** CAN-10626: the New Bot setup made the create proposal's Bot. */
   z.strictObject({
     chatId: chatIdSchema,
     proposalId: BotProposalIdSchema,
@@ -91,11 +71,6 @@ const answerRequestSchema = z.union([
   }),
 ]);
 
-/**
- * The person at this computer: the live main frame of one of its own app
- * windows. A Remote Control bridge resolves to its paired device and is
- * refused, as is any other window, frame or page.
- */
 export function isLocalAppWindowSender(
   event: DesktopIpcEvent,
   options: DesktopIpcCallerOptions,
@@ -111,9 +86,7 @@ export function isLocalAppWindowSender(
 }
 
 export interface BotProposalHandlerDependencies {
-  /** True only for the live main frame of this computer's own app window. */
   isTrustedSender: (event: IpcMainInvokeEvent) => boolean;
-  /** True while the Bots experiment is enabled for the active session. */
   isEnabled: () => boolean;
 }
 

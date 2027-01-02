@@ -1,7 +1,6 @@
 import { readFile } from 'node:fs/promises';
 
 function isMissingFile(error: unknown): boolean {
-  // Not `instanceof Error`: fs errors can come from another realm.
   return (
     typeof error === 'object' &&
     error !== null &&
@@ -10,7 +9,6 @@ function isMissingFile(error: unknown): boolean {
   );
 }
 
-/** The raw state text, or null before the first write. */
 export async function readReviewStateText(
   statePath: string,
 ): Promise<string | null> {

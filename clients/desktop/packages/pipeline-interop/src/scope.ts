@@ -3,18 +3,8 @@ import {
   type PipelineExecutionScope,
 } from '@canopy/protocol/pipelines';
 
-/**
- * Shared, pure scope/capability helpers for pipeline + action execution
- * scopes. These have no Node/fs dependency, and are shared by desktop execution and hosted pipeline catalog validation. The
- * normalization/derivation semantics defined here are the agreed contract
- * that both the backend (normalization, validation, executor, runtime gating)
- * and the frontend (editor validation, scope filter helper) consume.
- */
-
-/** Default scopes for a pipeline that declares no `scope`. */
 export const DEFAULT_PIPELINE_SCOPES: PipelineExecutionScope[] = ['directory'];
 
-/** Every execution scope — the default for an action that declares no `scope`. */
 export const ALL_PIPELINE_EXECUTION_SCOPES: PipelineExecutionScope[] = [
   'global',
   'directory',
@@ -25,7 +15,6 @@ function supportedScopesSuffix(): string {
   return `Supported values: ${PIPELINE_EXECUTION_SCOPES.join(', ')}`;
 }
 
-/** Type guard for a single valid execution-scope string. */
 export function isPipelineExecutionScope(
   value: unknown,
 ): value is PipelineExecutionScope {
@@ -41,26 +30,10 @@ export function isPipelineExecutionScope(
 }
 
 export interface NormalizePipelineScopeConfigOptions {
-  /** Scopes to return when the value is undefined/null. */
   defaultScopes: readonly PipelineExecutionScope[];
-  /**
-   * Human-readable prefix for validation messages, e.g. `Pipeline` or
-   * `Action "/abs/path/action.yml"`. Messages are formatted as
-   * `${location} scope ...`.
-   */
   location: string;
 }
 
-/**
- * Normalize a raw `scope` declaration (string | string[] | undefined) into a
- * deduplicated array of valid execution scopes.
- *
- * - Undefined/null returns `options.defaultScopes` (copied).
- * - A string must be one of `global`/`directory`/`worktree`.
- * - An array must be non-empty and contain only unique valid scope strings.
- * - Duplicate values fail validation.
- * - Any unsupported value fails with a location-specific message.
- */
 export function normalizePipelineScopeConfig(
   value: unknown,
   options: NormalizePipelineScopeConfigOptions,
@@ -105,10 +78,6 @@ export function normalizePipelineScopeConfig(
   throw new Error(`${location} scope must be a string or string array`);
 }
 
-/**
- * Normalize a pipeline `scope` declaration. Missing scope defaults to
- * `['directory']`.
- */
 export function normalizePipelineScopes(
   value: unknown,
   location: string,
@@ -119,10 +88,6 @@ export function normalizePipelineScopes(
   });
 }
 
-/**
- * Normalize an action `scope` declaration. Missing scope defaults to all
- * scopes (`global`/`directory`/`worktree`).
- */
 export function normalizeActionScopes(
   value: unknown,
   location: string,
@@ -133,14 +98,6 @@ export function normalizeActionScopes(
   });
 }
 
-/**
- * Capability check for ONE actual execution context. A worktree context also
- * provides a plain directory cwd, so it satisfies `directory` requirements;
- * `directory` and `global` contexts do not provide a worktree. This is the
- * authoritative single-context gate used for top-level run gating, the
- * per-step action gate, child `run-pipeline` target validation, and UI
- * visibility.
- */
 export function executionContextSatisfies(
   declaredScopes: readonly PipelineExecutionScope[],
   contextScope: PipelineExecutionScope,
@@ -151,13 +108,6 @@ export function executionContextSatisfies(
   );
 }
 
-/**
- * Expand a declared scope set to the execution contexts it can actually run
- * in, applying the worktree ⊇ directory rule:
- *   ['directory'] -> ['directory','worktree']
- *   ['worktree']  -> ['worktree']
- *   ['global']    -> ['global']
- */
 export function reachableExecutionContexts(
   declaredScopes: readonly PipelineExecutionScope[],
 ): PipelineExecutionScope[] {
@@ -166,15 +116,6 @@ export function reachableExecutionContexts(
   );
 }
 
-/**
- * Set intersection over EXECUTION CONTEXTS (after expansion via
- * `reachableExecutionContexts`). Static-compatibility primitive: a pipeline
- * and an action are statically compatible iff their reachable contexts
- * overlap, and an `inherit` child is statically valid iff parent and child
- * reachable contexts overlap. It is NOT applied to raw declared scopes — doing
- * so would reject backwards-compatible pairs such as a `directory` pipeline
- * using a `worktree` action, which both run fine in a worktree context.
- */
 export function scopesOverlap(
   left: readonly PipelineExecutionScope[],
   right: readonly PipelineExecutionScope[],

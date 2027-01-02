@@ -1,19 +1,7 @@
-/**
- * The Triggers tab each Bot last showed, remembered on this device so its
- * settings open where the person left them (CAN-10216). Best effort: storage
- * access is wrapped (private mode and sandboxed frames throw), and anything
- * unreadable reads as Slack, the first tab (CAN-10305).
- */
 import type { BotTriggerSource } from '@canopy/protocol/bots/bot-triggers';
 
-/**
- * A Triggers tab: Slack and Telegram, shown only in this tab (CAN-10305,
- * CAN-10499), then each saved trigger source, Gmail last (CAN-10507).
- * Neither messaging app is a saved source.
- */
 export type TriggersSubTab = 'slack' | 'telegram' | BotTriggerSource;
 
-/** A saved source that has a Triggers tab. */
 export type TriggersTabSource = Exclude<TriggersSubTab, 'slack' | 'telegram'>;
 
 export const TRIGGERS_SUB_TABS: readonly TriggersSubTab[] = [
@@ -39,7 +27,5 @@ export function readLastTriggersTab(botId: string): TriggersSubTab {
 export function rememberTriggersTab(botId: string, tab: TriggersSubTab): void {
   try {
     window.localStorage.setItem(`${STORAGE_PREFIX}${botId}`, tab);
-  } catch {
-    // Not remembered; the next open shows Slack.
-  }
+  } catch {}
 }

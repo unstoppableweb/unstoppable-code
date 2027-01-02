@@ -10,7 +10,6 @@ import type {
 } from '../frames/action-targets';
 import type { ActionLaneContext } from './action-lane';
 
-/** What the action resolves its target with (the page model host). */
 export interface ActionTargetHost {
   resolveActionTarget(
     request: ActionTargetRequest,
@@ -18,7 +17,6 @@ export interface ActionTargetHost {
   releaseActionTarget(target: ResolvedActionTarget): Promise<void>;
 }
 
-/** The target could not be resolved; `code` is the receipt's error code. */
 export class TargetResolutionError extends Error {
   constructor(
     readonly code: Extract<
@@ -36,7 +34,6 @@ export class TargetResolutionError extends Error {
   }
 }
 
-/** A dialog opened while the target was being resolved. */
 export class TargetDialogError extends Error {
   constructor(readonly dialog: BrowserJavaScriptDialog) {
     super('A JavaScript dialog opened while resolving the target.');
@@ -44,12 +41,6 @@ export class TargetDialogError extends Error {
   }
 }
 
-/**
- * The target fields of an input command, as phase 03 reads them: a ref
- * first, then a locator (scoped by `frame`), then click coordinates, and
- * for a press without a target the focused element. Undefined when the
- * command names no target.
- */
 export function actionTargetRequest(
   command: Exclude<BrowserAutomationCommand, { kind: 'inspect' | 'wait_for' }>,
 ): ActionTargetRequest | undefined {
@@ -100,21 +91,11 @@ function resolutionError(
   );
 }
 
-/**
- * Resolves an action's target once, before actionability (D7), keeping
- * the prepared-target guarantees: its release is registered in the lane
- * before anything can throw; a dialog that opens while resolving fails the
- * action; a target that resolves after the action was cancelled or
- * abandoned is released when it arrives; and the retained object is
- * released exactly once, in the lane's cleanup.
- */
 export async function holdActionTarget(options: {
   host: ActionTargetHost;
   request: ActionTargetRequest;
   lane: ActionLaneContext;
-  /** Whether the action passed its dispatch boundary (releases are tracked). */
   isDispatched: () => boolean;
-  /** Calls the listener for a dialog that is or becomes pending; unsubscribes. */
   watchDialogs: (
     listener: (dialog: BrowserJavaScriptDialog) => void,
   ) => () => void;
@@ -163,11 +144,6 @@ export async function holdActionTarget(options: {
   return result.target;
 }
 
-/**
- * The receipt message for an unresolved target: phase 03's default for
- * stale and missing targets (undefined), and the model's, which names
- * frames, for the rest.
- */
 export function resolutionMessage(
   error: TargetResolutionError,
 ): string | undefined {

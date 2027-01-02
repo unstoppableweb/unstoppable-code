@@ -1,45 +1,18 @@
 import { isHumanAuthoredUserMessage } from '@canopy/agent-transcript/transcript-storage';
 import type { TurnGroup, TurnGroupOrMessage } from './types';
 
-/**
- * One sticky section of the transcript: a run of consecutive transcript items
- * whose first item is (usually) a real user turn. While the section scrolls
- * through the viewport its head user message is rendered as a
- * `position: sticky` header, so the prompt that produced the visible agent
- * output stays readable. Scrolling up past the head hands the sticky slot to
- * the previous section's user message, exactly like the sidebar's sticky
- * workspace headers.
- *
- * Watcher-fired user messages and automatic resumes do NOT start sections:
- * they are Canopy-generated follow-ups, so they scroll with the preceding
- * turn's flow and the previous real user message stays stuck through them.
- */
 export interface TranscriptStickySection {
-  /** Stable key — the head item's user/message id. */
   key: string;
-  /** Index of the section's first item in the flat transcript item list. */
   startIndex: number;
   items: TurnGroupOrMessage[];
-  /**
-   * The head turn group whose user message is hoisted into the sticky header.
-   * Absent for headerless sections: leading items before the first real user
-   * turn, reverted head turns (they collapse to a bar), and standalone user
-   * messages (no grouped content to scroll under them).
-   */
   stickyGroup?: TurnGroup;
 }
 
-/** Only human prompts start sticky sections; automatic turns stay inline. */
 function startsStickySection(item: TurnGroupOrMessage): boolean {
   const message = item.kind === 'turn-group' ? item.userMessage : item.message;
   return isHumanAuthoredUserMessage(message);
 }
 
-/**
- * An agent-sent turn (a pipeline or automation send) that only leading
- * standalone messages precede, such as an automation's banner, heads its own
- * headerless section, so a link to its user message still finds the turn.
- */
 function startsLeadingAgentSection(
   item: TurnGroupOrMessage,
   current: TranscriptStickySection | undefined,

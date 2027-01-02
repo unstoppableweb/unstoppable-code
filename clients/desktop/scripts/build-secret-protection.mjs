@@ -1,14 +1,5 @@
 #!/usr/bin/env node
 
-/**
- * Builds the secret-protection addon (packages/core-platform/native/secret-protection)
- * the same way as the owned-child addon. The daemon builder stages it as an
- * inert companion; production does not bind it yet. Darwin, Windows and Linux.
- *
- * Usage: node scripts/build-secret-protection.mjs [--out <file>]
- * Default output: .cache/native-secret-protection/<platform>-<arch>/core-secret-protection.node
- */
-
 import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import {
@@ -50,7 +41,6 @@ export const SECRET_PROTECTION_DEFAULT_OUTPUT = join(
   SECRET_PROTECTION_FILE,
 );
 
-/** Missing prerequisites have a distinct error; compilation failures propagate. */
 export function buildSecretProtection({
   out,
   testOut,
@@ -147,7 +137,6 @@ function buildWindowsSecretProtection({
   }
 }
 
-/** Dynamically linked companion; never linked into the daemon executable. */
 function buildLinuxSecretProtection({ out, fixture = false } = {}) {
   const include = resolve(dirname(process.execPath), '..', 'include', 'node');
   const header = join(include, 'node_version.h');
@@ -171,7 +160,6 @@ function buildLinuxSecretProtection({ out, fixture = false } = {}) {
       env,
       stdio: ['ignore', 'pipe', 'inherit'],
     }).trim();
-  // Uses the unstable session encoder; 0.21.4 is the qualification floor.
   pkgConfig(['--atleast-version=0.21.4', 'libsecret-1']);
   const cflags = pkgConfig(['--cflags', 'libsecret-1'])
     .split(/\s+/)

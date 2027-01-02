@@ -1,117 +1,3 @@
-// Hosted account and organization settings surface (desktop settings bridge).
-//
-// Serves what `apps/desktop-app/src/main/canopy-cloud/settings-session.ts`
-// and `settings-client.ts` call, so Electron specs can drive hosted settings
-// through the real bridge:
-//
-//   POST /api/v1/<ns>/auth-link                (Bearer `csk_`) → { url }
-//   GET  /api/v1/<ns>/auth-link/consume?code=  → 303 + Set-Cookie session
-//   GET  /api/v1/settings/bootstrap[?organizationId=]
-//   POST /api/v1/settings/page-data            { route }
-//   the `SETTINGS_OPERATIONS` entries listed in OPERATION_ROUTES below
-//   POST /api/auth/sign-out                    (bridge disposal)
-//   GET  /api/account/organizations/:id/stream (feed SSE, `Last-Event-ID`)
-//
-// Opt-in: a key without a `hostedSettings` scenario slice is never answered
-// here. Its auth-link mint falls through to `routes/cloud.mjs` unchanged, so
-// existing specs keep their behavior. Everything after the mint is
-// authenticated by the minted session cookie, not the Bearer key: a request
-// without a live session cookie gets 401. The cookie resolves to the scenario
-// key through this module's session table.
-//
-// Every keyed request is recorded in order (`GET /__mock/hosted-settings/
-// :key/requests`) and counted in `GET /__mock/activity/:key` as
-// `hostedSettings:<operation>`, so specs can assert which table entries the
-// desktop called and that it never reached a financial or unknown route.
-//
-// Control routes (JSON bodies):
-//
-//   GET  /__mock/hosted-settings/:key/requests       → request log and counters
-//   GET  /__mock/hosted-settings/:key/state          → current server data
-//   POST /__mock/hosted-settings/:key/sessions/expire → every session answers 401
-//   POST /__mock/hosted-settings/:key/feed           { organizationId?, items }
-//   POST /__mock/hosted-settings/:key/feed/close     { organizationId? }
-//   GET  /__mock/hosted-settings-unauthenticated     → requests with no session
-//
-// Scenario slice (all optional; see ./README.md):
-//
-//   hostedSettings: {
-//     mint: 'ok' | 'two-factor-pending' | 'rate-limited' | { status, body }
-//           | [ ...one per mint attempt, the last repeats ],
-//     retryAfterSeconds: 60,
-//     consume: 'ok' | 'login',
-//     twoFactorUser: false,        // consume also sets the proof cookie
-//     bootstrap: 'ok' | 'unsupported' | 'viewer-mismatch',
-//     integrationsEnabled: true,   // false: bootstrap reports Integrations
-//                                  // and Git off and their page data
-//                                  // answers 404
-//     delegationEnabled: false,    // true: bootstrap lists Delegation and
-//                                  // /api/v1/settings/delegation answers
-//     delegation: { maxDepth, maxConcurrent }, // saved limits; default 3, 5
-//     providerKeysEnabled: false,  // true: bootstrap offers Cloud chats'
-//                                  // API keys and /api/v1/settings/
-//                                  // model-providers answers; a saved key
-//                                  // is any non-empty value
-//     slack: {                     // Account → Integrations → Slack (CAN-7606);
-//                                  // absent: page data slack false, read 404
-//       available: true, unavailableReason: null,
-//       links: [...],              // { linkId, workspaceName, workspaceId,
-//                                  //   computer: { remoteId, name, online,
-//                                  //     deviceId? },
-//                                  //   status, attentionReason, linkedAt }
-//       computers: [...],          // { remoteId, name, online, deviceId? };
-//                                  // deviceId is the relay device id a
-//                                  // desktop matches against its own
-//     },
-//     discord: {                   // Messaging apps → Discord (CAN-9007);
-//                                  // absent: not offered, read 404
-//       available: true, unavailableReason: null, installUrl: null,
-//       links: [...],              // { linkId, username, computer, status,
-//                                  //   attentionReason, linkedAt }
-//       computers: [...],          // as slack.computers
-//     },
-//     telegram: {                  // Messaging apps → Telegram (CAN-9005);
-//                                  // absent: not offered, read 404
-//       available: true, unavailableReason: null, botUsername,
-//       links: [...],              // { linkId, accountName, computer,
-//                                  //   status, attentionReason, linkedAt }
-//       computers: [...],          // as for Slack
-//     },
-//     webhook: {                   // Webhooks → Message webhooks (CAN-9006);
-//                                  // absent: not offered, read 404
-//       tokens: [...],             // { tokenId, name, computer, lastUsedAt,
-//                                  //   createdAt }
-//       computers: [...],          // as slack.computers
-//     },
-//     workflowWebhooks: {          // Webhooks → Workflow webhooks; absent:
-//                                  // read answers available: false
-//       bindings: [...],           // WorkflowWebhookBindingView shape
-//       computers: [...],          // as slack.computers
-//       catalog: { workflows, projects }, // every online computer's catalog
-//     },
-//     desktopSetup: {              // Messaging desktop setup (Bearer `csk_`):
-//       refusal: null,             // a code both routes answer 409 with;
-//       computerName: 'This Mac',  // the name setup adds this computer as
-//     },                           // to the Telegram and webhook computers
-//     viewer: { id?, name?, email? },
-//     incomingInvitations: [...],  // { id, organization, role, invitedByName, createdAt, expiresAt }
-//     organizations: [...],        // defaultHostedSettingsOrganizations() shape
-//     brandDisplayName: 'Canopy',
-//     cloudGatewayKeys: { '<organizationId>': 'none' | 'saved' | ... },
-//                                  // cloud chat key statuses; absent: 404
-//     personalUseInCloudChats: true, // false: cloud chats don't use it
-//     operationErrors: { '<operation>': { status, body? } },
-//     operationDelaysMs: { '<operation>': ms },
-//     feed: {
-//       organizationId,            // default: the team the viewer owns
-//       items: [...],              // already in the feed (feed.page)
-//       scriptedItems: [...],      // appended when the first stream opens
-//       dropAfterScripted: false,  // end the first stream after them
-//       reconnect: 'allow' | 'unauthorized' | 'forbidden',
-//       stream: 'enabled' | 'disabled',
-//     },
-//   }
-
 import { randomUUID } from 'node:crypto';
 import {
   DEFAULT_SCENARIO,
@@ -148,7 +34,6 @@ import {
   visibleOrganizations,
 } from './hosted-settings-fixtures.mjs';
 
-/** Two card charges, so the Billing history table has rows to show. */
 const ACCOUNT_BILLING_CHARGES = Object.freeze([
   {
     id: 'chg_mock_topup',
@@ -182,14 +67,11 @@ const ACCOUNT_BILLING_CHARGES = Object.freeze([
   },
 ]);
 
-/** Better Auth's default session cookie name (no prefix configured on web). */
 export const HOSTED_SETTINGS_SESSION_COOKIE = 'better-auth.session_token';
-/** `TWO_FACTOR_VERIFIED_COOKIE` in `apps/web/src/lib/account-api-contracts.ts`. */
 export const HOSTED_SETTINGS_TWO_FACTOR_COOKIE = 'canopy.two_factor_verified';
 
 const MINT_PATH = /^\/api\/v1\/([^/]+)\/auth-link$/;
 const DESKTOP_SETUP_PATH = /^\/api\/v1\/messaging\/desktop-setup(\/prepare)?$/;
-/** The account's hosted root and this computer's remote id, as set up. */
 const DESKTOP_SETUP_ROOT_DEVICE = 'mockHostedRootDevice00';
 const DESKTOP_SETUP_REMOTE_ID = '7e57c0de-0000-4000-8000-00000000d5e7';
 const CONSUME_PATH = /^\/api\/v1\/([^/]+)\/auth-link\/consume$/;
@@ -202,27 +84,15 @@ const SESSION_PATH_PREFIXES = [
   '/api/cloud/github/',
   '/api/v1/github/',
 ];
-/**
- * Payment routes the table deliberately omits (setup intents, card mutation,
- * charging, automatic top-up, subscription mutation and plan-change quotes).
- * They are answered 404 and flagged `financial: true` in the request log.
- */
 const FINANCIAL_PATH =
   /\/billing\/(?:setup-intent|payment-method|subscription|credits\/(?:top-up|auto-top-up))(?:\/|$)|\/invites\/seat-quote(?:\/|$)/;
 const STREAM_POLL_MS = 50;
 const STREAM_RETRY_ADVICE_MS = 1_000;
 const UNAUTHENTICATED_LOG_CAP = 200;
 
-/** code → scenario key; single use. */
 const codeOwners = new Map();
-/** session token → scenario key. */
 const sessionOwners = new Map();
-/** Requests to session routes that carried no known session cookie. */
 const unauthenticatedRequests = [];
-
-/* -------------------------------------------------------------------------- */
-/* Small helpers                                                               */
-/* -------------------------------------------------------------------------- */
 
 function readRawBody(request) {
   return new Promise((resolve) => {
@@ -235,7 +105,6 @@ function readRawBody(request) {
   });
 }
 
-/** `undefined` for an empty body, `null` for malformed JSON. */
 async function readJsonBody(request) {
   const raw = await readRawBody(request);
   if (!raw.trim()) return undefined;
@@ -270,7 +139,6 @@ function parseCookies(request) {
   return cookies;
 }
 
-/** The trusted web origin, like Better Auth's `baseURL`: this server. */
 function requestOrigin(request, url) {
   const host = header(request, 'host');
   return host ? `http://${host}` : url.origin;
@@ -281,10 +149,6 @@ function sessionToken(request) {
   if (!value) return undefined;
   return decodeURIComponent(value).split('.')[0] || undefined;
 }
-
-/* -------------------------------------------------------------------------- */
-/* Per-key state                                                               */
-/* -------------------------------------------------------------------------- */
 
 function emptyFeed() {
   return {
@@ -406,9 +270,6 @@ function initialState(config, scenario) {
       maxConcurrent: config.delegation?.maxConcurrent ?? 5,
     },
     personalGateway: clone(config.personalGateway ?? null),
-    // CAN-10012: an owner's list of gateways, served at
-    // /api/v1/settings/ai-gateways when set; `null` keeps a server that
-    // predates lists (404 there).
     personalGateways: clone(config.personalGateways ?? null),
     personalOnlyThisGateway: config.personalOnlyThisGateway === true,
     personalUseInCloudChats: config.personalUseInCloudChats !== false,
@@ -440,16 +301,12 @@ function initialState(config, scenario) {
     mints: [],
     consumes: [],
     signOuts: 0,
-    // Code review approval policies by owner key (`personal` or
-    // `organization:<id>`), and the operations whose next request fails once.
     reviewApprovals: {
       available: config.reviewApprovals?.available !== false,
       policies: clone(config.reviewApprovals?.policies ?? {}),
       repositories: clone(
         config.reviewApprovals?.repositories ?? REVIEW_APPROVAL_REPOSITORIES,
       ),
-      // The viewer's approval readiness, whatever the run owner and
-      // repository. `off` by default, so existing specs render no notice.
       readiness: clone(
         config.reviewApprovals?.readiness ?? {
           state: 'off',
@@ -461,11 +318,6 @@ function initialState(config, scenario) {
   };
 }
 
-/**
- * Runtime state for `key`, or `null` when the key has no `hostedSettings`
- * slice. The frozen default scenario is never mutated; re-registering a key
- * drops its state (and so every session minted for it).
- */
 function stateForKey(key) {
   const scenario = getScenario(key);
   if (scenario === DEFAULT_SCENARIO || !isRecord(scenario?.hostedSettings)) {
@@ -478,7 +330,6 @@ function stateForKey(key) {
   return scenario.hostedSettingsState;
 }
 
-/** Mirror membership changes into the existing account-probe fixture. */
 function synchronizeCloudMembership(ctx) {
   const scenario = getScenario(ctx.key);
   const cloud = (scenario.cloud ??= {});
@@ -535,10 +386,6 @@ function nextId(state, prefix) {
   return `${prefix}${String(id).padStart(12, '0')}`;
 }
 
-/* -------------------------------------------------------------------------- */
-/* Request context                                                             */
-/* -------------------------------------------------------------------------- */
-
 function createContext(request, response, url, key, state) {
   const entry = {
     seq: state ? state.requests.length + 1 : unauthenticatedRequests.length + 1,
@@ -572,10 +419,6 @@ function recordOperation(ctx, operation) {
   recordScenarioActivity(ctx.key, `hostedSettings:${operation}`);
 }
 
-/* -------------------------------------------------------------------------- */
-/* Auth link: mint and consume                                                 */
-/* -------------------------------------------------------------------------- */
-
 function mintBehavior(config, attempt) {
   const mint = config.mint ?? 'ok';
   if (!Array.isArray(mint)) return mint;
@@ -583,11 +426,6 @@ function mintBehavior(config, attempt) {
   return mint[Math.min(attempt, mint.length - 1)];
 }
 
-/**
- * The messaging desktop setup routes (Bearer `csk_`): prepare answers the
- * hosted root; setup "pairs" by adding this computer to the scenario's
- * Telegram and webhook computers and answers its remote id. No relay runs.
- */
 async function handleDesktopSetup(request, response, url, prepare) {
   const key = keyFromBearer(request);
   if (!key?.startsWith('csk_')) return false;
@@ -647,7 +485,6 @@ async function handleMint(request, response, url, namespace) {
     return true;
   }
   ctx.entry.body = { redirectPath: body.redirectPath };
-  // Parity with `routes/cloud.mjs`, which counts every mint by destination.
   recordScenarioActivity(key, `authLinkMint:${body.redirectPath}`);
 
   const config = configForKey(key);
@@ -657,7 +494,6 @@ async function handleMint(request, response, url, namespace) {
 
   if (behavior === 'two-factor-pending') {
     mint.status = 403;
-    // `resolveAuthLinkUser` → `jsonError(403, ...)` in the real route.
     respond(ctx, 403, { error: 'Two-factor authentication required' });
     return true;
   }
@@ -704,8 +540,6 @@ function redirect(ctx, location, cookies = []) {
 function handleConsume(request, response, url) {
   const code = url.searchParams.get('code');
   const key = code ? codeOwners.get(code) : undefined;
-  // Codes this module did not mint (for example the static one
-  // `routes/cloud.mjs` hands out) are not ours to answer.
   if (key === undefined) return false;
   codeOwners.delete(code);
   const state = stateForKey(key);
@@ -749,10 +583,6 @@ function handleConsume(request, response, url) {
   return true;
 }
 
-/* -------------------------------------------------------------------------- */
-/* Operations                                                                  */
-/* -------------------------------------------------------------------------- */
-
 const ORG = '/api/account/organizations/([^/]+)';
 
 function orgFor(ctx, match) {
@@ -764,7 +594,6 @@ function orgFor(ctx, match) {
   return org;
 }
 
-/** The viewer's Slack link named by the path, or a 404 already sent. */
 function slackLinkFor(ctx, match) {
   const linkId = decodeURIComponent(match[1]);
   const link = ctx.state.slack?.links.find(
@@ -777,7 +606,6 @@ function slackLinkFor(ctx, match) {
   return link;
 }
 
-/** The viewer's Discord link named by the path, or a 404 already sent. */
 function discordLinkFor(ctx, match) {
   const linkId = decodeURIComponent(match[1]);
   const link = ctx.state.discord?.links.find(
@@ -790,7 +618,6 @@ function discordLinkFor(ctx, match) {
   return link;
 }
 
-/** The viewer's Telegram link named by the path, or a 404 already sent. */
 function telegramLinkFor(ctx, match) {
   const linkId = decodeURIComponent(match[1]);
   const link = ctx.state.telegram?.links.find(
@@ -864,11 +691,6 @@ function lastOwner(ctx) {
   });
 }
 
-/**
- * Gateway lists (CAN-10012), as the hosted service answers them: the default
- * first, switching the default off or removing it makes the next switched-on
- * gateway the default, and Make default moves one to the top.
- */
 function promoteDefaultGateway(gateways) {
   const first = gateways[0];
   if (first === undefined || first.enabled) return gateways;
@@ -903,7 +725,6 @@ function personalListBody(ctx) {
   });
 }
 
-/** Mirror the Personal list into the account the desktop reads. */
 function mirrorPersonalGateways(ctx) {
   const cloud = getScenario(ctx.key).cloud;
   const routes = ctx.state.personalGateways
@@ -1141,11 +962,6 @@ const GATEWAY_LIST_ROUTES = [
 const CLOUD_GATEWAY_KEY_PATH =
   /^\/api\/v1\/settings\/ai-gateway\/organization\/([^/]+)\/cloud-key$/;
 
-/**
- * The `SETTINGS_OPERATIONS` entries this mock serves, keyed by the request
- * each entry builds. Names match the table so the request log and
- * `operationErrors` speak the same vocabulary as the desktop.
- */
 const OPERATION_ROUTES = [
   ...GATEWAY_LIST_ROUTES,
   {
@@ -1157,7 +973,6 @@ const OPERATION_ROUTES = [
         return respond(ctx, 404, { error: 'Not found' });
       const first = ctx.state.personalGateways?.[0];
       respond(ctx, 200, {
-        // With a list, the single-gateway read describes the default.
         gateway: ctx.state.personalGateways
           ? first
             ? {
@@ -1239,8 +1054,6 @@ const OPERATION_ROUTES = [
       };
       if (gateway.enabled && (!gateway.baseUrl || gateway.models.length === 0))
         return respond(ctx, 400, { error: 'Add a URL and model' });
-      // As the hosted service: the cloud chats choice sits beside the
-      // gateway, and "Use only my AI gateway" keeps it on (CAN-7657).
       if (gateway.onlyThisGateway && useInCloudChats === false)
         return respond(ctx, 400, { error: 'AI gateway update is invalid.' });
       ctx.state.personalUseInCloudChats =
@@ -1307,7 +1120,6 @@ const OPERATION_ROUTES = [
     },
   },
 
-  /* Account → Cloud chats → API keys ----------------------------------- */
   {
     operation: 'account.settings.model-providers.read',
     method: 'GET',
@@ -1398,7 +1210,6 @@ const OPERATION_ROUTES = [
     },
   },
 
-  /* Account → Integrations → Slack (CAN-7606) --------------------------- */
   {
     operation: 'account.slack.link.read',
     method: 'GET',
@@ -1458,7 +1269,6 @@ const OPERATION_ROUTES = [
     },
   },
 
-  /* Messaging apps → Discord (CAN-9007) ---------------------------------- */
   {
     operation: 'account.discord.link.read',
     method: 'GET',
@@ -1535,7 +1345,6 @@ const OPERATION_ROUTES = [
     },
   },
 
-  /* Messaging apps → Telegram (CAN-9005) ------------------------------- */
   {
     operation: 'account.telegram.link.read',
     method: 'GET',
@@ -1610,7 +1419,6 @@ const OPERATION_ROUTES = [
       respond(ctx, 200, { ok: true });
     },
   },
-  /* Messaging apps → Webhook tokens (CAN-9006) --------------------------- */
   {
     operation: 'account.webhook.tokens.read',
     method: 'GET',
@@ -1643,7 +1451,6 @@ const OPERATION_ROUTES = [
         createdAt: new Date().toISOString(),
       };
       ctx.state.webhook.tokens.unshift(token);
-      // A fixed fake value: never a real token.
       respond(ctx, 200, {
         ok: true,
         token: clone(token),
@@ -1657,7 +1464,6 @@ const OPERATION_ROUTES = [
     path: /^\/api\/v1\/settings\/webhook-tokens\/([^/]+)$/,
     handle(ctx, match) {
       const tokenId = decodeURIComponent(match[1]);
-      // Message and workflow tokens share the one revoke.
       let revoked = false;
       for (const binding of ctx.state.workflowWebhooks?.bindings ?? []) {
         const kept = binding.tokens.filter(
@@ -1677,7 +1483,6 @@ const OPERATION_ROUTES = [
     },
   },
 
-  /* Webhooks → Workflow webhooks ---------------------------------------- */
   {
     operation: 'account.webhook.workflows.read',
     method: 'GET',
@@ -1830,7 +1635,6 @@ const OPERATION_ROUTES = [
         createdAt: new Date().toISOString(),
       };
       binding.tokens.unshift(token);
-      // A fixed fake value: never a real token.
       respond(ctx, 200, {
         ok: true,
         token: clone(token),
@@ -1839,7 +1643,6 @@ const OPERATION_ROUTES = [
     },
   },
 
-  /* Hosted settings reads ------------------------------------------------ */
   {
     operation: 'settings.bootstrap',
     method: 'GET',
@@ -1882,7 +1685,6 @@ const OPERATION_ROUTES = [
     },
   },
 
-  /* Account ---------------------------------------------------------------- */
   {
     operation: 'account.avatar.remove',
     method: 'PATCH',
@@ -2020,7 +1822,6 @@ const OPERATION_ROUTES = [
         lastUsedAt: null,
       };
       ctx.state.apiKeys.push(userApiKey);
-      // A placeholder shaped like a key; it authenticates nothing.
       respond(ctx, 200, {
         userApiKey: clone(userApiKey),
         token: `csk_mock_created_${id}`,
@@ -2056,7 +1857,6 @@ const OPERATION_ROUTES = [
     path: /^\/api\/auth\/change-password$/,
     handle(ctx) {
       const { currentPassword, newPassword } = ctx.body ?? {};
-      // Passwords never enter the request log.
       ctx.entry.body = { redacted: true };
       if (
         typeof currentPassword !== 'string' ||
@@ -2092,8 +1892,6 @@ const OPERATION_ROUTES = [
     path: /^\/api\/auth\/sign-out$/,
     handle(ctx) {
       const token = sessionToken(ctx.request);
-      // The owner mapping stays so later requests with this cookie are
-      // logged against the key as `session.rejected`.
       ctx.state.sessions.delete(token);
       ctx.state.signOuts += 1;
       respond(
@@ -2164,14 +1962,12 @@ const OPERATION_ROUTES = [
     handle(ctx, match) {
       const org = editableOrgFor(ctx, match);
       if (org === null) return;
-      // A seeded handoff only: no live installation, callback or connection write.
       respond(ctx, 200, {
         installUrl: 'https://github.com/apps/canopy-e2e/installations/new',
       });
     },
   },
 
-  /* Invitations (before `organizations/:id`, which would capture them) ----- */
   {
     operation: 'organization.invitations.incoming',
     method: 'GET',
@@ -2339,7 +2135,6 @@ const OPERATION_ROUTES = [
         respond(ctx, 400, { error: 'A valid email is required' });
         return;
       }
-      // The real API lists an open invite as `ACTIVE` with `invitedEmail`.
       const id = nextId(ctx.state, 'd1000000-0000-4000-8000-');
       const invite = {
         id,
@@ -2363,7 +2158,6 @@ const OPERATION_ROUTES = [
     },
   },
 
-  /* Organizations ---------------------------------------------------------- */
   {
     operation: 'organization.list',
     method: 'GET',
@@ -2425,7 +2219,6 @@ const OPERATION_ROUTES = [
       }
       endOrganizationStreams(ctx.state, org.id);
       ctx.state.orgOrder = ctx.state.orgOrder.filter((id) => id !== org.id);
-      // Retain a tombstone until cloud membership has been reconciled.
       org.viewerRole = null;
       synchronizeCloudMembership(ctx);
       delete ctx.state.organizations[org.id];
@@ -2622,7 +2415,6 @@ const OPERATION_ROUTES = [
   {
     operation: 'organization.memory.fact',
     method: 'GET',
-    // `facts/batch` is the graph selection read, not a fact id.
     path: new RegExp(`^${ORG}/memory-explorer/facts/(?!batch$)([^/]+)$`),
     handle(ctx, match) {
       const org = editableOrgFor(ctx, match);
@@ -2737,8 +2529,6 @@ const OPERATION_ROUTES = [
     },
   },
   {
-    // The web adapter's viewer evidence (CAN-3383). The fixture account id is
-    // not a UUID, which the status requires, so the viewer gets a fixed one.
     operation: 'organization.dataSharing.viewer',
     method: 'GET',
     path: new RegExp(`^${ORG}/data-sharing$`),
@@ -2809,22 +2599,6 @@ const OPERATION_ROUTES = [
   },
 ];
 
-/** Operation names this mock serves, for specs and tests. */
-export const HOSTED_SETTINGS_MOCK_OPERATIONS = Object.freeze([
-  ...OPERATION_ROUTES.map((route) => route.operation),
-  'account.github.reviewApprovals.read',
-  'account.github.reviewApprovals.update',
-  'account.github.reviewApprovals.repositories',
-  'organization.github.reviewApprovals.read',
-  'organization.github.reviewApprovals.update',
-  'organization.github.reviewApprovals.repositories',
-  'account.github.reviewApprovals.readiness',
-]);
-
-/* -------------------------------------------------------------------------- */
-/* Code review approval policy                                                 */
-/* -------------------------------------------------------------------------- */
-
 const REVIEW_APPROVAL_PATH = /^\/api\/v1\/github\/review-approval-policy$/;
 const REVIEW_APPROVAL_REPOSITORIES_PATH =
   /^\/api\/v1\/github\/review-approval-policy\/repositories$/;
@@ -2861,10 +2635,6 @@ function reviewApprovalPickerItem(repository) {
   };
 }
 
-/**
- * The owner a request names (query for GET, body for PATCH), its state key,
- * and whether the viewer may change it; answers 400/403/404 itself.
- */
 function reviewApprovalOwner(ctx, owner, write) {
   if (isRecord(owner) && owner.kind === 'personal') {
     return { key: 'personal', scopeLabel: 'canopy-e2e-user' };
@@ -2905,7 +2675,6 @@ function reviewApprovalRead(state, owner) {
   };
 }
 
-/** Consume a one-shot failure scripted through the control route. */
 function failedOnce(ctx, operation) {
   if (!ctx.state.failNext.has(operation)) return false;
   ctx.state.failNext.delete(operation);
@@ -2915,7 +2684,6 @@ function failedOnce(ctx, operation) {
 
 const REVIEW_APPROVAL_ROUTES = [
   {
-    // Both scopes share the route; the owner is in the query.
     operation: 'github.reviewApprovals.read',
     method: 'GET',
     path: REVIEW_APPROVAL_PATH,
@@ -3038,10 +2806,6 @@ function ownerScope(owner) {
   return owner.key === 'personal' ? 'account' : 'organization';
 }
 
-/* -------------------------------------------------------------------------- */
-/* Feed stream                                                                 */
-/* -------------------------------------------------------------------------- */
-
 function parseLastEventId(request) {
   const raw = header(request, 'last-event-id');
   return typeof raw === 'string' && /^\d+$/.test(raw.trim())
@@ -3086,7 +2850,6 @@ function handleStream(ctx, organizationId) {
 
   const cursor = parseLastEventId(ctx.request);
   let lastSent = cursor ?? feed.events.at(-1)?.sequence ?? 0;
-  // Scripted items arrive live on the first connection.
   const scripted = feed.scriptedPending.splice(0);
   const scriptedThrough =
     scripted.length === 0
@@ -3103,7 +2866,6 @@ function handleStream(ctx, organizationId) {
   };
   const flush = () => {
     if (closed || ctx.response.destroyed || ctx.response.writableEnded) return;
-    // A cleared or re-registered scenario ends the stream.
     if (stateForKey(ctx.key) !== ctx.state) {
       end();
       return;
@@ -3128,10 +2890,6 @@ function handleStream(ctx, organizationId) {
     feed.openStreams -= 1;
   });
 }
-
-/* -------------------------------------------------------------------------- */
-/* Session-authenticated dispatch                                              */
-/* -------------------------------------------------------------------------- */
 
 function isSessionPath(pathname) {
   return SESSION_PATH_PREFIXES.some((prefix) => pathname.startsWith(prefix));
@@ -3180,7 +2938,6 @@ async function handleSessionRequest(request, response, url) {
       return;
     }
   }
-  // Better Auth's origin check: `/api/auth/*` needs the trusted `Origin`.
   if (
     pathname.startsWith('/api/auth/') &&
     ctx.entry.origin !== requestOrigin(request, url)
@@ -3234,10 +2991,6 @@ async function handleSessionRequest(request, response, url) {
   recordOperation(ctx, 'unmatched');
   respond(ctx, 404, { error: `Unhandled hosted settings route: ${pathname}` });
 }
-
-/* -------------------------------------------------------------------------- */
-/* Control routes                                                              */
-/* -------------------------------------------------------------------------- */
 
 function controlJson(response, status, body) {
   response.writeHead(status, { 'content-type': 'application/json' });
@@ -3316,8 +3069,6 @@ async function handleControl(request, response, match) {
   }
 
   if (subpath === '/fail-next') {
-    // Fail the next request of one operation (for example
-    // `organization.github.reviewApprovals.update`) once, with a 500.
     if (typeof body.operation !== 'string') {
       controlJson(response, 400, { error: 'Expected operation: string.' });
       return;
@@ -3370,15 +3121,6 @@ async function handleControl(request, response, match) {
   });
 }
 
-/* -------------------------------------------------------------------------- */
-/* Entry point                                                                 */
-/* -------------------------------------------------------------------------- */
-
-/**
- * Handle a hosted settings request. Returns `true` when answered. Auth-link
- * routes for keys without a `hostedSettings` slice return `false`, so the
- * cloud surface keeps answering them.
- */
 export async function handleHostedSettingsRequest(request, response, url) {
   const { pathname } = url;
   const method = request.method;
@@ -3418,14 +3160,6 @@ export async function handleHostedSettingsRequest(request, response, url) {
   return false;
 }
 
-/** Test seam: forget every minted code and session. */
-export function resetHostedSettingsSessions() {
-  codeOwners.clear();
-  sessionOwners.clear();
-  unauthenticatedRequests.length = 0;
-}
-
-/** One provider's key status, in `ProviderKeyStatusSchema`'s shape. */
 function providerKeyStatus(state, provider) {
   const key = state.providerKeys[provider];
   const saved = key !== null && key.hint !== null;
@@ -3440,7 +3174,6 @@ function providerKeyStatus(state, provider) {
   };
 }
 
-/** Every provider's key status. */
 function providerKeyStatuses(state) {
   return Object.keys(state.providerKeys).map((provider) =>
     providerKeyStatus(state, provider),

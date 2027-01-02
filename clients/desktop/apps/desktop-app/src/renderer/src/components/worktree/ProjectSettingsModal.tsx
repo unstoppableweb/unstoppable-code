@@ -1,6 +1,15 @@
 import { Badge, clearProjectAppearance } from '@canopy/ui-shared/components';
+import { projectDeletionWarning } from '@canopy/ui-shared/lib/project-deletion-discard-copy';
 import { resolveHookComposerContext } from '@/lib/configurationComposerTargets';
-import { detailsFor, failureDetails, type FailureDetails } from '@/lib/errors';
+import {
+  detailsFor,
+  extractIpcErrorMessage,
+  failureDetails,
+  projectDeletionRefusalMessage,
+  type FailureDetails,
+} from '@/lib/errors';
+import { resolveClientAppError } from '@canopy/desktop-instrumentation/client';
+import { toAppError } from '@canopy/protocol/app-errors';
 import {
   offerLifecycleJournalQuarantine,
   offerProjectDeletionDiscard,
@@ -93,6 +102,7 @@ import {
   compareTriggerNames,
   getHookTriggerDisplayName,
 } from '@canopy/desktop-shared/hooks';
+import { isFinishedByProjectDeletion } from '@/lib/worktreeRemovalAdmission';
 import { useProjectsStore, TeardownFailedError } from '@/stores/projectsStore';
 import { useChatStore } from '@/stores/chatStore';
 import { useChatSidebarStore } from '@/stores/chatSidebarStore';
@@ -135,7 +145,6 @@ import {
 } from './worktree-settings-controls-state';
 import {
   CodeBracketsIcon,
-  GraphIcon,
   LayoutWindowIcon,
   PlanModeIcon,
   PlusIcon,
@@ -151,13 +160,13 @@ import {
   useShowsProjectSharedSetup,
 } from './ProjectSharedSetupPage';
 import { WorkspacePlanDetectionSection } from './WorkspacePlanDetectionSection';
-import { CodeGraphSummaryPanel } from './CodeGraphSummaryPanel';
 import { useNavigationStore } from '@/stores/navigationStore';
 import { useCurrentUiStateReporter } from '@/hooks/useCurrentUiStateReporter';
 import { WorkspaceReadinessRecommendations } from './WorkspaceReadinessRecommendations';
 import { resolveWorkspaceReadinessWorktreeId } from '@/lib/workspaceReadinessLauncher';
 import { worktreeNameForId } from '@/lib/worktreeNameForId';
 import { worktreeNameOf } from '@canopy/protocol/worktree-reference';
+import { ProjectIssueTrackerSetting } from '../settings/issue-tracker/ProjectIssueTrackerSetting';
 import { CodeStartPageSettings } from '../settings/start-page/CodeStartPageSettings';
 import type { StartPageSettingsIntent } from '@/stores/navigationStore';
 import { usePrivateMemoryDraft } from '@/hooks/usePrivateMemoryDraft';
@@ -179,19 +188,13 @@ import {
   type ProjectSettingsNavItem,
 } from './project-settings/ProjectSettingsFrame';
 import { ProjectSettingsScopeGroup } from './project-settings/ProjectSettingsScope';
+import { removePromptStashesForProject } from '@/lib/promptStashStorage';
 
-/** A page that opens from a row of its parent page, with a way back. */
 type ProjectSettingsDrillIn =
   | { readonly kind: 'recommended-plugins' }
   | { readonly kind: 'chat-plugins' }
-  /** One hook's actions, or the form that adds a hook (`null`). */
   | { readonly kind: 'hook'; readonly trigger: string | null };
 
-/** One line about a hook's actions, for the row that opens it. */
-/**
- * The draft a save for this computer sent, field by field. A field is
- * dropped once a refresh shows its value stored.
- */
 interface SentLocalDraft {
   scripts?: string;
   hooks?: string;
@@ -203,7 +206,6 @@ interface SentLocalDraft {
   autoArchiveDeleteBranch?: boolean;
 }
 
-/** A retention draft as the value it saves, so equal values compare equal. */
 function retentionKey(draft: ArchiveRetentionDraft): string {
   return JSON.stringify(
     toArchiveRetentionDraft(
@@ -224,7 +226,6 @@ const SENT_FIELDS = [
   'autoArchiveDeleteBranch',
 ] as const satisfies readonly (keyof SentLocalDraft)[];
 
-/** The stored value of each field a save for this computer can write. */
 function storedLocalDraft(project: SingleRepoSidebarItem): SentLocalDraft {
   return {
     scripts: serializeScripts(createEditableScripts(project.scripts)),
@@ -242,7 +243,6 @@ function storedLocalDraft(project: SingleRepoSidebarItem): SentLocalDraft {
   };
 }
 
-/** Sections that write through their own store and report their saves. */
 type OwnSaveSection = 'environment' | 'plans' | 'start-page';
 const OWN_SAVE_SECTIONS: readonly OwnSaveSection[] = [
   'environment',
@@ -305,11 +305,6 @@ const PAGE_COPY: Record<
     label: 'Start page',
     description: 'What opens first in each new worktree.',
   },
-  'code-graph': {
-    label: 'Code Graph',
-    description:
-      'A map of files, symbols and calls that agents use to find their way around this project.',
-  },
 };
 
 const PAGE_ICONS: Record<ProjectSettingsPageId, ReactNode> = {
@@ -320,7 +315,6 @@ const PAGE_ICONS: Record<ProjectSettingsPageId, ReactNode> = {
   'shared-setup': <SkillIcon size="sm" />,
   environment: <CodeBracketsIcon size="sm" />,
   'start-page': <LayoutWindowIcon size="sm" />,
-  'code-graph': <GraphIcon size="sm" />,
 };
 
 const PAGE_ORDER: readonly ProjectSettingsPageId[] = [
@@ -331,7 +325,6 @@ const PAGE_ORDER: readonly ProjectSettingsPageId[] = [
   'shared-setup',
   'environment',
   'start-page',
-  'code-graph',
 ];
 
 interface ProjectSettingsModalProps {
@@ -354,19 +347,12 @@ function scheduleAfterClosePaint(callback: () => void): void {
   });
 }
 
-/**
- * Stable serializer for `ShareablePluginRef[]` arrays. Sorts canonical keys
- * before joining so two arrays with the same refs (in any order) compare
- * equal — used to drive the source-controlled plugin dirty-flag.
- */
 function serializeShareablePluginRefs(refs: ShareablePluginRef[]): string {
   const keys: string[] = [];
   for (const ref of refs) {
     try {
       keys.push(getShareablePluginRefKey(ref));
-    } catch {
-      // Malformed refs cannot round-trip; ignore them in the comparison.
-    }
+    } catch {}
   }
   keys.sort();
   return keys.join('|');
@@ -380,7 +366,6 @@ function shareablePluginRefKeyOrNull(ref: ShareablePluginRef): string | null {
   }
 }
 
-/** Plain recommendations the loading skeleton lays out as plugin rows. */
 const SAMPLE_RECOMMENDED_PLUGINS = [
   { title: 'Code review', subtitle: 'Skill · github.com/acme/skills' },
   { title: 'Release notes', subtitle: 'Plugin · Acme marketplace' },
@@ -426,7 +411,6 @@ function countPluginSelections(selections: ChatTabPluginSelections): number {
   );
 }
 
-/** The first line of a command, for a row that summarizes it. */
 function commandSummary(command: string): string {
   const firstLine = command
     .split('\n')
@@ -465,6 +449,9 @@ export function ProjectSettingsModal({
   startPageIntent,
 }: ProjectSettingsModalProps): JSX.Element | null {
   const archiveWorktree = useProjectsStore((state) => state.archiveWorktree);
+  const reconcileArchivedWorktree = useProjectsStore(
+    (state) => state.reconcileArchivedWorktree,
+  );
   const forceArchiveWorktree = useProjectsStore(
     (state) => state.forceArchiveWorktree,
   );
@@ -480,8 +467,6 @@ export function ProjectSettingsModal({
     projectSettingsPageForTab(initialTab),
   );
   const [drillIn, setDrillIn] = useState<ProjectSettingsDrillIn | null>(null);
-  // Pages that write through their own store stay mounted once opened, so
-  // a save they run or hold is not dropped when another page opens.
   const [openedOwnSavePages, setOpenedOwnSavePages] = useState<
     readonly OwnSaveSection[]
   >([]);
@@ -491,9 +476,7 @@ export function ProjectSettingsModal({
       current.includes(activePage) ? current : [...current, activePage],
     );
   }, [activePage]);
-  // An Environment choice that cannot be written now (it waits for Retry).
   const [environmentUnsaved, setEnvironmentUnsaved] = useState(false);
-  // Reload the saved Cursor rules setting when the review closes.
   const repoRulesRefreshToken = useRepoRulesModalStore((state) =>
     state.target ? 0 : state.openCount,
   );
@@ -504,7 +487,6 @@ export function ProjectSettingsModal({
           open: true,
           workspaceId: project.id,
           workspaceType: 'single-repo',
-          // App Advisor reads the settings tab names it already knows.
           activeTab: activePage === 'plans' ? 'plan-detection' : activePage,
         }
       : null,
@@ -525,7 +507,6 @@ export function ProjectSettingsModal({
     [showsSharedSetup],
   );
 
-  // A page hidden at runtime moves the user off it.
   useEffect(() => {
     if (!visiblePages.some((page) => page.id === activePage)) {
       setActivePage('general');
@@ -540,13 +521,10 @@ export function ProjectSettingsModal({
   const [pendingScripts, setPendingScripts] = useState<EditableScripts>(
     createEditableScripts(project.scripts),
   );
-  // The script row whose editor is open, and the custom-script draft.
   const [editingScript, setEditingScript] = useState<string | null>(null);
   const [addingScript, setAddingScript] = useState(false);
   const [newScriptName, setNewScriptName] = useState('');
   const [newScriptCommand, setNewScriptCommand] = useState('');
-  // Timeout for the new custom-script draft. `undefined` keeps the global
-  // default; `null` disables the timeout entirely.
   const [newScriptTimeoutSeconds, setNewScriptTimeoutSeconds] = useState<
     number | null | undefined
   >(undefined);
@@ -557,20 +535,16 @@ export function ProjectSettingsModal({
     CommandShellDefinition | undefined
   >(undefined);
   const [newScriptInteractive, setNewScriptInteractive] = useState(false);
-  // Map of "validity scope id" → array of offending row ids. The pattern
-  // checks below (`localPatternsInvalid` and the others) read it by scope.
   const [devServerPatternsInvalidRows, setDevServerPatternsInvalidRows] =
     useState<Record<string, string[]>>({});
   const [error, setError] = useState('');
   const [errorFailure, setErrorFailure] = useState<FailureDetails | null>(null);
-  // Why removing or converting failed, shown under the Manage rows.
   const [manageError, setManageError] = useState('');
   const [manageFailure, setManageFailure] = useState<FailureDetails | null>(
     null,
   );
   const [confirmingDelete, setConfirmingDelete] = useState(false);
   const [isDeleting, setIsDeleting] = useState(false);
-  // A discard confirmation outlives this modal; its retry runs only here.
   const mountedRef = useRef(true);
   useEffect(() => {
     mountedRef.current = true;
@@ -586,9 +560,10 @@ export function ProjectSettingsModal({
   const [teardownError, setTeardownError] =
     useState<TeardownFailedError | null>(null);
   const [isTeardownRetrying, setIsTeardownRetrying] = useState(false);
+  const [teardownFinishWithProject, setTeardownFinishWithProject] = useState<
+    readonly string[]
+  >([]);
   const [isConverting, setIsConverting] = useState(false);
-  // Set while the pending change is written before converting. Separate from
-  // isConverting, which holds the autosave that this write needs.
   const [isPreparingConvert, setIsPreparingConvert] = useState(false);
   const [showConvertOptions, setShowConvertOptions] = useState(false);
   const [pendingAlwaysShow, setPendingAlwaysShow] = useState(
@@ -610,22 +585,15 @@ export function ProjectSettingsModal({
     useState(project.autoArchiveDeleteBranch === true);
   const defaultScriptTimeoutSeconds = useDefaultScriptTimeoutSeconds(isOpen);
 
-  // Worktree selector for source-controlled view
   const [hookComposerBlocked, setHookComposerBlocked] = useState(false);
   const [sourceInspectWorktreeId, setSourceInspectWorktreeId] = useState<
     string | undefined
   >(driftWorktreeId);
 
-  // Resolve a cwd for project pipeline discovery in the hook editor.
-  // When a worktree is being inspected we look up its path via getWorktreePath
-  // so the pipeline picker reflects what is actually checked out; otherwise
-  // we fall back to the project's source repo path.
   const [pipelineDiscoveryCwd, setPipelineDiscoveryCwd] = useState<
     string | undefined
   >(undefined);
 
-  // One "Save changes to" choice for scripts and hooks: canopy.json changes
-  // go into a worktree; changes on this computer save as they are made.
   const [scope, setScope] = useState<SettingsScope>(
     driftWorktreeId ? 'source' : 'local',
   );
@@ -635,7 +603,6 @@ export function ProjectSettingsModal({
   const sourceScriptsRef = useRef<EditableScripts>({});
   const loadedSourceScriptsRef = useRef<EditableScripts>({});
 
-  // Hook state (mirrors scripts)
   const [pendingHooks, setPendingHooks] = useState<EditableHooks>(
     createEditableHooks(project.hooks),
   );
@@ -665,8 +632,6 @@ export function ProjectSettingsModal({
   const [worktreeDropdownOpen, setWorktreeDropdownOpen] = useState(false);
   const [existingWorktreeDropdownOpen, setExistingWorktreeDropdownOpen] =
     useState(false);
-  // Save lines of the sections that write through their own store. A
-  // section's "Saved" rests after the same hold as the page's own saves.
   const [sectionSaveStates, setSectionSaveStates] = useState<
     Partial<Record<OwnSaveSection, SettingsSaveState>>
   >({});
@@ -707,8 +672,6 @@ export function ProjectSettingsModal({
     (state: SettingsSaveState): void => reportSectionSave('plans', state),
     [reportSectionSave],
   );
-  // Sections that write on their own give the page a way to wait for them
-  // before it closes.
   const sectionFlushesRef = useRef<
     Partial<Record<OwnSaveSection, () => Promise<boolean>>>
   >({});
@@ -742,7 +705,6 @@ export function ProjectSettingsModal({
     sourceInspectWorktreeIdRef.current = sourceInspectWorktreeId;
   }, [sourceInspectWorktreeId]);
 
-  // Dirty-state calculations
   const localScriptsDirty =
     serializeScripts(pendingScripts) !==
     serializeScripts(createEditableScripts(project.scripts));
@@ -772,8 +734,6 @@ export function ProjectSettingsModal({
   const sourcePluginsDirty =
     serializeShareablePluginRefs(sourcePlugins) !==
     serializeShareablePluginRefs(healthData?.manifest?.plugins ?? []);
-  // Local override scripts and hooks wait for Save local; the rest of this
-  // computer's settings save as they are made.
   const isLocalOverrideDirty = localScriptsDirty || localHooksDirty;
   const isLocalDirty =
     pluginsDirty ||
@@ -799,7 +759,6 @@ export function ProjectSettingsModal({
     [],
   );
 
-  // Scripts and hooks for the chosen scope.
   const activeScriptsForTab =
     scope === 'source' ? sourceScripts : pendingScripts;
   const setActiveScriptsForTab =
@@ -838,7 +797,6 @@ export function ProjectSettingsModal({
     ),
   );
 
-  // Reset state on open
   useEffect(() => {
     const shouldReset = shouldResetProjectSettingsModalState(
       isOpen,
@@ -899,9 +857,6 @@ export function ProjectSettingsModal({
       setSourcePlugins([]);
       setIsApplyingToWorktree(false);
       setSectionSaveStates({});
-      // hasLoadedWorkspaceSettingsData / workspaceSettingsLoadError are owned
-      // by useWorkspaceSettingsData and reset automatically when the load
-      // effect re-runs on isOpen / workspaceId / worktreeId changes.
       setAddToWorktreeFeedback({ phase: 'idle' });
       setWorktreeDropdownOpen(false);
       setExistingWorktreeDropdownOpen(false);
@@ -925,20 +880,12 @@ export function ProjectSettingsModal({
     setHealthData,
   ]);
 
-  // The project can refresh while the page is open (a save here, or a
-  // change made elsewhere). A draft the user has not touched follows the
-  // refreshed value, so a refresh alone never looks like a change to save
-  // and never writes old values back. A touched draft is kept. A draft that
-  // equals the old value but differs from what the running save sent was set
-  // back meanwhile: it is kept too, and saved next.
   const refreshBaseRef = useRef(project);
   const sentDraftRef = useRef<SentLocalDraft>({});
   useEffect(() => {
     const previous = refreshBaseRef.current;
     refreshBaseRef.current = project;
     if (!isOpen || previous === project || previous.id !== project.id) return;
-    // A copy: the updaters below run later, after the handled fields are
-    // dropped from the ref.
     const sent: SentLocalDraft = { ...sentDraftRef.current };
     const follows = <K extends keyof SentLocalDraft>(
       field: K,
@@ -946,7 +893,6 @@ export function ProjectSettingsModal({
       untouched: boolean,
     ): boolean =>
       untouched && (sent[field] === undefined || sent[field] === draft);
-    // Fields whose sent value is now stored: that save is settled for them.
     const stored = storedLocalDraft(project);
     const remaining: SentLocalDraft = { ...sentDraftRef.current };
     for (const field of SENT_FIELDS) {
@@ -956,7 +902,6 @@ export function ProjectSettingsModal({
       remaining.autoArchiveEnabled === undefined &&
       !stored.autoArchiveEnabled
     ) {
-      // Days are not stored while Auto delete is off.
       delete remaining.autoArchiveDays;
     }
     sentDraftRef.current = remaining;
@@ -1038,7 +983,6 @@ export function ProjectSettingsModal({
     );
   }, [isOpen, project]);
 
-  // Load remote URL
   useEffect(() => {
     if (!isOpen) return;
 
@@ -1071,8 +1015,6 @@ export function ProjectSettingsModal({
     };
   }, [isOpen, project.repoPath]);
 
-  // Resolve pipeline discovery cwd whenever the inspected worktree changes
-  // so the hook-editor pipeline picker can include project pipelines.
   useEffect(() => {
     if (!isOpen) {
       return;
@@ -1103,7 +1045,6 @@ export function ProjectSettingsModal({
     };
   }, [isOpen, project.id, project.repoPath, sourceInspectWorktreeId]);
 
-  // Initialize source scripts from healthData manifest
   useEffect(() => {
     if (!isOpen || !healthData) return;
     const manifestScripts = healthData.manifest?.scripts ?? {};
@@ -1119,7 +1060,6 @@ export function ProjectSettingsModal({
     setLoadedSourceScripts(nextState.loadedSourceScripts);
   }, [healthData, isOpen]);
 
-  // Initialize source hooks from healthData manifest
   useEffect(() => {
     if (!isOpen || !healthData) return;
     const manifestHooks = healthData.manifest?.hooks ?? {};
@@ -1135,19 +1075,11 @@ export function ProjectSettingsModal({
     setLoadedSourceHooks(nextState.loadedSourceHooks);
   }, [healthData, isOpen]);
 
-  // Initialize source-controlled plugin recommendations from the manifest.
-  // `Add to Worktree` re-fetches `healthData`, which clears the dirty flag
-  // on the next render via `sourcePluginsDirty`.
   useEffect(() => {
     if (!isOpen || !healthData) return;
     setSourcePlugins(healthData.manifest?.plugins ?? []);
   }, [healthData, isOpen]);
 
-  // Patterns that cannot be saved, per draft. Open editors report their
-  // rows by validity scope (`local:`, `source:`, the new-script form); the
-  // drafts are read too, so collapsing an editor never clears the block.
-  // Each one holds only what it would be saved with: this computer's
-  // autosave, Add to worktree, or Add script.
   const invalidPatternRowsIn = (prefix: string): boolean =>
     Object.entries(devServerPatternsInvalidRows).some(
       ([scopeId, rowIds]) => scopeId.startsWith(prefix) && rowIds.length > 0,
@@ -1162,13 +1094,7 @@ export function ProjectSettingsModal({
     'project:new-script-draft',
   );
 
-  /**
-   * Writes this computer's changes other than local override scripts and
-   * hooks. The page saves it a moment after each change.
-   */
   const saveLocalDraft = async (): Promise<void> => {
-    // Only fields this save changes: a marker on an unchanged field would
-    // outlive later outside changes to it and hold the draft on an old value.
     const sending: SentLocalDraft = {
       plugins: normalizeSelections(pendingPlugins),
       alwaysShow: pendingAlwaysShow,
@@ -1204,8 +1130,6 @@ export function ProjectSettingsModal({
         autoArchiveDeleteBranch: pendingAutoArchiveDeleteBranch,
       });
     }
-    // Last: a refusal (the value became organization-managed) reloads the
-    // value and shows why on its row, with everything else saved.
     const privateMemorySaved = await privateMemory.save();
     await loadProjects();
     if (!privateMemorySaved) {
@@ -1221,8 +1145,6 @@ export function ProjectSettingsModal({
         nextAutoArchiveDays,
         pendingAutoArchiveDeleteBranch,
         privateMemory.checked,
-        // A choice made during a save becomes dirty again only once the
-        // reloaded row arrives; this makes that a new draft to write.
         privateMemory.dirty,
       ])
     : null;
@@ -1236,11 +1158,7 @@ export function ProjectSettingsModal({
     ...Object.values(sectionSaveStates),
   ]);
 
-  // Local override scripts and hooks are written by Save local, never on
-  // their own; a pattern that cannot be saved or an unfinished hook action
-  // holds that button.
   const [isSavingLocal, setIsSavingLocal] = useState(false);
-  // A Start page choice for this computer that waits for its Save local.
   const [startPageUnsaved, setStartPageUnsaved] = useState(false);
   const startPageUnsavedRef = useRef(startPageUnsaved);
   startPageUnsavedRef.current = startPageUnsaved;
@@ -1279,17 +1197,18 @@ export function ProjectSettingsModal({
       }
       await loadProjects();
     } catch (cause) {
-      setError('Couldn’t save your changes. Try again.');
-      setErrorFailure(
-        failureDetails('Couldn’t save your changes. Try again.', cause),
-      );
+      const shown =
+        toAppError(resolveClientAppError(cause))?.code ===
+        'external.background_service_unavailable'
+          ? extractIpcErrorMessage(cause)
+          : 'Couldn’t save your changes. Try again.';
+      setError(shown);
+      setErrorFailure(failureDetails(shown, cause));
     } finally {
       setIsSavingLocal(false);
     }
   };
 
-  // Why closing now would drop a change: an unsaved local override, an
-  // Environment choice waiting for Retry, or the last save failed.
   const closeBlockReason =
     (autosave.state === 'error'
       ? (autosave.error ?? 'Couldn’t save your changes.')
@@ -1306,19 +1225,11 @@ export function ProjectSettingsModal({
     (environmentUnsaved
       ? 'Your Environment choice isn’t saved: open the Environment page and choose Try again.'
       : null);
-  // Set when a close found such a change; the page then says why it stayed.
   const [closeHeld, setCloseHeld] = useState(false);
   useEffect(() => {
     if (closeBlockReason === null) setCloseHeld(false);
   }, [closeBlockReason]);
 
-  // A pending change is written before the page closes. When that write
-  // fails, or a change cannot be written now, the page stays open and says
-  // why, so nothing is lost without a word. Closing again discards it.
-  // Manage environments leaves on purpose to retry secure storage, so a
-  // waiting Environment choice does not hold it.
-  // Resolves whether the page closed, so a button that leaves for another
-  // surface goes there only once it has.
   const closeAfterSaving = useCallback(
     async (holdForEnvironment: boolean): Promise<boolean> => {
       const close = (): boolean => {
@@ -1326,23 +1237,16 @@ export function ProjectSettingsModal({
         onClose();
         return true;
       };
-      // Writes everything that saves on its own: the page draft and the
-      // sections with their own store.
       const flushAll = async (): Promise<boolean> => {
         let saved = await autosave.flush();
         for (const section of OWN_SAVE_SECTIONS) {
           const flush = sectionFlushesRef.current[section];
-          // Manage environments leaves to fix the Environment save itself.
           if (section === 'environment' && !holdForEnvironment) continue;
           if (saved && flush) saved = await flush();
         }
-        // The page stays editable while the sections finish: write anything
-        // changed meanwhile too.
         if (saved) saved = await autosave.flush();
         return saved;
       };
-      // Closing again discards only what could not be written: a local
-      // override waiting for Save local, or a save that failed.
       if (closeHeld) {
         await flushAll();
         return close();
@@ -1352,7 +1256,6 @@ export function ProjectSettingsModal({
         return false;
       }
       const saved = await flushAll();
-      // Read after the writes: a Start page choice made meanwhile counts.
       const overrideUnsaved =
         localOverrideDirtyRef.current || startPageUnsavedRef.current;
       if (saved && !overrideUnsaved) return close();
@@ -1365,7 +1268,7 @@ export function ProjectSettingsModal({
     void closeAfterSaving(true);
   }, [closeAfterSaving]);
   const closeThenOpenSettings = (
-    destination: 'environment' | 'code-graph',
+    destination: 'environment',
     holdForEnvironment: boolean,
   ): void => {
     void closeAfterSaving(holdForEnvironment).then((closed) => {
@@ -1397,8 +1300,6 @@ export function ProjectSettingsModal({
       }
       appliedEventHandled = true;
 
-      // Marks the page closed only once it closes: a held close keeps it
-      // open, and the refreshed canopy.json must still reach it.
       handleClose();
     };
     const unsubscribeApplied = window.api.onProjectSourceChangesApplied(
@@ -1477,8 +1378,6 @@ export function ProjectSettingsModal({
       setSourceInspectWorktreeId(response.worktreeId);
       useChatStore.getState().selectWorktree(project.id, response.worktreeId);
       handleApplied();
-      // Applied: if the close is held, the page stays open and the row must
-      // not keep saying it is adding.
       setAddToWorktreeFeedback({ phase: 'idle' });
 
       scheduleAfterClosePaint(() => {
@@ -1488,10 +1387,6 @@ export function ProjectSettingsModal({
               .getState()
               .selectWorktree(project.id, response.worktreeId);
             void useProjectsStore.getState().refreshDiffStats();
-            // Surface a non-blocking install prompt for any newly authored chat
-            // hook plugins that aren't installed locally yet. Fire-and-forget —
-            // the dialog is rendered globally from WorktreeManager via the
-            // `pendingHookChatPluginInstallPrompt` store field.
             void useProjectsStore
               .getState()
               .inspectHookChatPluginDependencies(
@@ -1556,37 +1451,32 @@ export function ProjectSettingsModal({
     }
   };
 
-  /**
-   * CAN-5337: a refused deletion offers its discards. The confirmation opens
-   * only when discardable items are all that block it, and then replaces the
-   * refusal shown here; it re-runs this deletion once they are discarded.
-   * A refusal that settles after this modal closed offers nothing: its retry
-   * could not run.
-   */
   const offerDeletionDiscard = (message: string): void => {
     if (!mountedRef.current) return;
     offerProjectDeletionDiscard({
       workspaceId: project.id,
       projectName: project.name,
       message,
-      retry: () => {
-        if (mountedRef.current) void handleDelete();
+      retry: (finishWithProject) => {
+        if (mountedRef.current) void handleDelete(finishWithProject);
       },
       onOpen: () => setManageError(''),
       onDeleted: () => {
         clearProjectAppearance(project.id);
+        removePromptStashesForProject(project.id);
         void loadProjects();
         onClose();
       },
     });
   };
 
-  const handleDelete = async (): Promise<void> => {
+  const handleDelete = async (
+    finishWithProject: readonly string[] = [],
+  ): Promise<void> => {
     setManageError('');
     setIsDeleting(true);
 
     try {
-      // Read live worktree list from store to avoid re-archiving already-removed worktrees
       const liveProject = useProjectsStore
         .getState()
         .projects.find(
@@ -1601,16 +1491,25 @@ export function ProjectSettingsModal({
       );
       if (removalReason !== undefined) {
         setManageError(removalReason);
-        offerDeletionDiscard(removalReason);
+        if (finishWithProject.length === 0) offerDeletionDiscard(removalReason);
         return;
       }
 
+      const leftToDeletion: string[] = [];
       for (const wt of worktrees) {
+        if (
+          finishWithProject.includes(wt.uuid) ||
+          (await isFinishedByProjectDeletion(project.id, wt.uuid))
+        ) {
+          leftToDeletion.push(wt.uuid);
+          continue;
+        }
         try {
           await archiveWorktree(project.id, wt.uuid);
         } catch (err) {
           if (err instanceof TeardownFailedError) {
             setTeardownError(err);
+            setTeardownFinishWithProject(finishWithProject);
             setIsDeleting(false);
             setConfirmingDelete(false);
             return;
@@ -1623,19 +1522,20 @@ export function ProjectSettingsModal({
         projectId: project.id,
       });
       clearProjectAppearance(project.id);
+      removePromptStashesForProject(project.id);
       await loadProjects();
       onClose();
+      for (const worktreeId of leftToDeletion)
+        void reconcileArchivedWorktree(project.id, worktreeId);
     } catch (cause) {
       offerLifecycleJournalQuarantine(cause);
       const message =
         cause instanceof Error ? cause.message : 'Failed to delete project';
-      setManageError('Couldn’t delete the project. Try again.');
-      setManageFailure(
-        failureDetails('Couldn’t delete the project. Try again.', cause),
-      );
-      // Any failure, the archive loop's included: CAN-5035 arrives as a plain
-      // error. The description decides whether there is anything to discard.
-      offerDeletionDiscard(message);
+      const refusal = projectDeletionRefusalMessage(cause);
+      const shown = refusal ?? "Couldn't delete the project. Try again.";
+      setManageError(shown);
+      setManageFailure(refusal ? null : failureDetails(shown, cause));
+      if (finishWithProject.length === 0) offerDeletionDiscard(message);
     } finally {
       setIsDeleting(false);
       setConfirmingDelete(false);
@@ -1646,8 +1546,6 @@ export function ProjectSettingsModal({
     claudeMdMode: 'replace' | 'update' | 'unchanged',
   ): Promise<void> => {
     setManageError('');
-    // Local overrides wait for Save local; converting closes the page, so it
-    // never drops them silently.
     if (isLocalOverrideDirty || startPageUnsaved) {
       setManageError(
         'Save or discard your local override first, then convert the project.',
@@ -1655,9 +1553,6 @@ export function ProjectSettingsModal({
       setShowConvertOptions(false);
       return;
     }
-    // Other changes for this computer are written first; converting closes the page.
-    // The dialog stays busy meanwhile, so Cancel can't be pressed for a
-    // convert that would still run once the write lands.
     setIsPreparingConvert(true);
     let saved = false;
     try {
@@ -1921,13 +1816,8 @@ export function ProjectSettingsModal({
     </Button>
   );
 
-  const removeProjectDescription = (
-    <>
-      Takes <span className={POSTHOG_REPLAY_MASK_CLASS}>{project.name}</span>{' '}
-      and its worktrees out of the sidebar. A repository in{' '}
-      {`${brandText.appName}’s`} own folder is deleted too.
-    </>
-  );
+  const removeProjectDescription =
+    'Deletes the project and all its worktrees, with everything archived in it.';
 
   const generalPage = (
     <>
@@ -2089,6 +1979,7 @@ export function ProjectSettingsModal({
               />
             }
           />
+          <ProjectIssueTrackerSetting project={project} surface="row" />
           <PrivateMemoryCard
             surface="inline"
             checked={privateMemory.checked}
@@ -2222,7 +2113,6 @@ export function ProjectSettingsModal({
             dataTestId="project-settings-convert"
             description={
               project.owner?.type === 'organization' ? (
-                // An organization project stays single-repo (CAN-3546).
                 <span data-testid="project-settings-convert-org-note">
                   To create a shared multi-repo project, use worktree ⋯ → Add
                   repository, then Create shared project instead.
@@ -2246,17 +2136,15 @@ export function ProjectSettingsModal({
             }
           />
           <SettingsRow
-            label="Remove project"
+            label="Delete project"
             dataTestId="project-settings-danger"
             description={
               removalDisabledReason ??
               (hasActiveWorktrees
-                ? 'Can’t remove while worktrees have active sessions.'
+                ? "Can't delete while worktrees have active sessions."
                 : removeProjectDescription)
             }
             control={
-              // A quiet danger text action, as in the shared project
-              // settings dialog; the dialog below still asks first.
               <Button
                 size="compact"
                 variant="ghost-destructive"
@@ -2268,7 +2156,7 @@ export function ProjectSettingsModal({
                 }
                 data-testid="project-settings-remove"
               >
-                Remove…
+                Delete…
               </Button>
             }
           />
@@ -2549,8 +2437,6 @@ export function ProjectSettingsModal({
   const pluginsPage =
     drillIn?.kind === 'recommended-plugins' ? (
       !hasLoadedWorkspaceSettingsData && !workspaceSettingsLoadError ? (
-        // The worktree row is already known; the plugin table below it
-        // keeps its own loading state once the recommendations arrive.
         <DelayedLoadingPlaceholder slowNote="Still loading recommendations…">
           <Skeleton
             loading
@@ -2721,24 +2607,6 @@ export function ProjectSettingsModal({
         onUnsavedChange={setStartPageUnsaved}
       />
     ),
-    'code-graph': () => (
-      <CodeGraphSummaryPanel
-        layout="rows"
-        advisorContext={{
-          scope: 'workspace-shadow',
-          workspaceId: project.id,
-        }}
-        load={(): ReturnType<typeof window.api.codeGraphGetWorkspaceSummary> =>
-          window.api.codeGraphGetWorkspaceSummary({
-            workspaceId: project.id,
-          })
-        }
-        build={(): ReturnType<typeof window.api.codeGraphBuildWorkspace> =>
-          window.api.codeGraphBuildWorkspace({ workspaceId: project.id })
-        }
-        onOpenSettings={(): void => closeThenOpenSettings('code-graph', true)}
-      />
-    ),
   };
 
   const drillInCopy: {
@@ -2809,8 +2677,6 @@ export function ProjectSettingsModal({
           <SettingsSaveStatus
             state={saveState}
             idleLabel={
-              // Shared setup shows its own state: members get a read-only
-              // notice, so the page header claims no saving.
               activePage === 'scripts' ||
               activePage === 'start-page' ||
               activePage === 'shared-setup'
@@ -2849,21 +2715,14 @@ export function ProjectSettingsModal({
         <ConfirmDialog
           title={
             <>
-              Remove{' '}
-              <span className={POSTHOG_REPLAY_MASK_CLASS}>{project.name}</span>?
+              Delete project “
+              <span className={POSTHOG_REPLAY_MASK_CLASS}>{project.name}</span>
+              ”?
             </>
           }
-          message={
-            <>
-              <span className={POSTHOG_REPLAY_MASK_CLASS}>{project.name}</span>{' '}
-              and its {project.worktrees.length}{' '}
-              {project.worktrees.length === 1 ? 'worktree' : 'worktrees'} leave
-              the sidebar. A repository in {brandText.appName}’s own folder is
-              deleted from disk.
-            </>
-          }
-          confirmLabel="Remove"
-          busyLabel="Removing…"
+          message={projectDeletionWarning(project.type)}
+          confirmLabel="Delete project"
+          busyLabel="Deleting…"
           busy={isDeleting}
           destructive
           focusCancel
@@ -2930,7 +2789,7 @@ export function ProjectSettingsModal({
         isRetrying={isTeardownRetrying}
         archiveWorktree={archiveWorktree}
         forceArchiveWorktree={forceArchiveWorktree}
-        onRetryDelete={handleDelete}
+        onRetryDelete={() => handleDelete(teardownFinishWithProject)}
         onRetryingChange={setIsTeardownRetrying}
         onErrorChange={setTeardownError}
         onFailure={setManageError}

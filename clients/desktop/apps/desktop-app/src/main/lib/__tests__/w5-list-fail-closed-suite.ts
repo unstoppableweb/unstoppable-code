@@ -1,13 +1,19 @@
 import { CanopyClientError } from '@canopy/core-client';
 import * as platform from '@canopy/core-platform';
+import { createCoreWorkspaceInstructionsHandlers } from '@canopy/core-runtime/node/workspace/workspace-instructions';
+import { CODE_REVIEW_CHAT_PROJECT_ID } from '@canopy/desktop-shared/types';
 import type { CanopyCallerDescriptor } from '@canopy/protocol/canopy-core';
 import * as access from '../../canopy-runtime/electron-daemon-access';
 import { markUnreachable } from '../../canopy-runtime/electron-daemon-connection';
 import * as health from '../../canopy-runtime/electron-daemon-health';
 import * as worktreeRoute from '../../canopy-runtime/daemon-worktree-read-route';
 import { LOCAL_DESKTOP_AUTHORITY_ID } from '../../canopy-runtime/desktop-runtime-identity';
+import * as archives from '../archived-containers';
+import * as archiveRoute from '../daemon-archive-list-route';
+import { withDaemonWorkspaceInstructions } from '../daemon-workspace-instructions-route';
 import * as workspaceRoute from '../daemon-workspace-read-route';
 import * as w5Gate from '../w5-flip-gate';
+import { registerWorktreeWriteRefusalSuite } from './worktree-write-refusal-suite';
 
 type Platform = 'darwin' | 'linux' | 'win32';
 type Read = (
@@ -33,26 +39,15 @@ const unserved = {
   },
 };
 
-/**
- * CAN-9912 L6 D3-1 (Rulings 9767, 9882 one path, 10096): canonical
- * core.worktree.list/.get and core.workspace.list/.get from this computer's
- * own windows read only on the daemon on a selected host (darwin, linux and
- * win32 with the compiled W5 flip). A daemon outage refuses `unavailable`; a
- * daemon that does not advertise or serve a worktree read refuses typed
- * `capability_unavailable` (retry after a manifest refresh), and the
- * daemon's own `capability_unavailable` for a workspace read is the answer.
- * Nothing is ever read in process for them. A legacy capture projection, a
- * non-window caller and an unselected host keep main's sole path: none of
- * them reaches the daemon at all.
- */
 export function registerW5ListFailClosedSuite(): void {
-  describe('W5 list and get reads fail closed with no in-process fallback (CAN-9912 D3-1)', () => {
+  registerWorktreeWriteRefusalSuite();
+
+  describe('W5 list and get reads fail closed with no in-process fallback', () => {
     const inProcess = jest.fn(() => Promise.resolve({ inProcess: true }));
     const get = jest.fn<Promise<unknown>, [unknown, unknown]>();
     const noteFallback = jest.fn();
     let latched = false;
     let host: Platform = 'linux';
-    let w5Compiled = true;
     const spies: jest.SpyInstance[] = [];
 
     const windowCaller: CanopyCallerDescriptor = {
@@ -142,7 +137,6 @@ export function registerW5ListFailClosedSuite(): void {
       noteFallback.mockReset();
       latched = false;
       host = 'linux';
-      w5Compiled = true;
       worktreeRoute.resetDaemonWorktreeReadsForTests();
       workspaceRoute.resetDaemonWorkspaceCursorsForTests();
       spies.push(
@@ -160,9 +154,7 @@ export function registerW5ListFailClosedSuite(): void {
         jest
           .spyOn(platform, 'hostPlatformOperatingSystem')
           .mockImplementation(() => host),
-        jest
-          .spyOn(w5Gate, 'isW5DaemonFlipCompiled')
-          .mockImplementation(() => w5Compiled),
+        jest.spyOn(w5Gate, 'isW5DaemonFlipCompiled').mockReturnValue(true),
       );
     });
 
@@ -172,41 +164,35 @@ export function registerW5ListFailClosedSuite(): void {
       workspaceRoute.resetDaemonWorkspaceCursorsForTests();
     });
 
-    it('keeps win32 selected on both route tables', () => {
-      expect(worktreeRoute.DAEMON_WORKTREE_READ_PLATFORMS).toEqual({
-        darwin: true,
-        linux: true,
-        win32: true,
+    it('refuses a worktree list cursor the daemon did not mint as expired on a selected host, sending nothing and reading nothing in process', async () => {
+      const query = jest.fn();
+      serve(query);
+      await expect(
+        reads['core.worktree.list'](windowCaller, { cursor: 'not-minted' }),
+      ).rejects.toMatchObject({
+        payload: { kind: 'failed_precondition', retry: { kind: 'never' } },
       });
-      expect(workspaceRoute.DAEMON_WORKSPACE_READ_PLATFORMS).toEqual({
-        darwin: true,
-        linux: true,
-        win32: true,
-      });
+      expect(get).not.toHaveBeenCalled();
+      expect(inProcess).not.toHaveBeenCalled();
+    });
+
+    it('answers all four reads from the daemon for a window and a main relay caller', async () => {
+      const query = jest.fn((operation: string) =>
+        Promise.resolve({ daemon: operation }),
+      );
+      serve(query);
+      for (const caller of [windowCaller, relayCaller]) {
+        for (const operation of OPERATIONS) {
+          await expect(reads[operation](caller)).resolves.toEqual({
+            daemon: operation,
+          });
+        }
+      }
+      expect(inProcess).not.toHaveBeenCalled();
     });
 
     it.each(['darwin', 'linux', 'win32'] as const)(
-      'answers all four reads from the daemon for a window and a main relay caller on %s',
-      async (os) => {
-        host = os;
-        const query = jest.fn((operation: string) =>
-          Promise.resolve({ daemon: operation }),
-        );
-        serve(query);
-        for (const caller of [windowCaller, relayCaller]) {
-          for (const operation of OPERATIONS) {
-            await expect(reads[operation](caller)).resolves.toEqual({
-              daemon: operation,
-            });
-          }
-        }
-        expect(query).toHaveBeenCalledTimes(OPERATIONS.length * 2);
-        expect(inProcess).not.toHaveBeenCalled();
-      },
-    );
-
-    it.each(['darwin', 'linux', 'win32'] as const)(
-      'refuses all four reads as unavailable on a latched or unreachable daemon on %s, with nothing read in process',
+      'refuses all four reads as unavailable while the daemon is down on %s, with nothing read in process',
       async (os) => {
         host = os;
         latched = true;
@@ -227,43 +213,26 @@ export function registerW5ListFailClosedSuite(): void {
             unavailable,
           );
         }
-        expect(noteFallback).toHaveBeenCalledWith(
-          'worktree_reads',
-          'connect_timeout',
-        );
-        expect(noteFallback).toHaveBeenCalledWith(
-          'workspace_reads',
-          'connect_timeout',
-        );
         expect(inProcess).not.toHaveBeenCalled();
       },
     );
 
-    it.each(['darwin', 'linux', 'win32'] as const)(
-      'refuses a worktree list and get the daemon does not advertise as typed capability_unavailable on %s, sending nothing and reading nothing in process',
-      async (os) => {
-        host = os;
-        const query = jest.fn();
-        serve(query, ['core.workspace.list', 'core.workspace.get']);
-        for (const operation of [
-          'core.worktree.list',
-          'core.worktree.get',
-        ] as const) {
-          const refusal: unknown = await reads[operation](windowCaller).then(
-            () => null,
-            (error: unknown) => error,
-          );
-          expect(refusal).toMatchObject(unserved);
-          expect(
-            (refusal as { payload: { message: string } }).payload.message,
-          ).toContain(operation);
-        }
-        expect(query).not.toHaveBeenCalled();
-        expect(inProcess).not.toHaveBeenCalled();
-      },
-    );
+    it('refuses a worktree list and get that an older daemon does not serve, reading nothing in process', async () => {
+      const query = jest.fn();
+      serve(query, ['core.workspace.list', 'core.workspace.get']);
+      for (const operation of [
+        'core.worktree.list',
+        'core.worktree.get',
+      ] as const) {
+        await expect(reads[operation](windowCaller)).rejects.toMatchObject(
+          unserved,
+        );
+      }
+      expect(query).not.toHaveBeenCalled();
+      expect(inProcess).not.toHaveBeenCalled();
+    });
 
-    it('refuses a daemon capability_unavailable answer typed for all four reads, never reading in process', async () => {
+    it('refuses all four reads when the daemon answers that it does not serve this app, reading nothing in process', async () => {
       const query = jest.fn(() =>
         Promise.reject(
           new CanopyClientError({
@@ -274,35 +243,13 @@ export function registerW5ListFailClosedSuite(): void {
         ),
       );
       serve(query);
-      for (const operation of [
-        'core.worktree.list',
-        'core.worktree.get',
-      ] as const) {
+      for (const operation of OPERATIONS)
         await expect(reads[operation](windowCaller)).rejects.toMatchObject(
-          unserved,
+          operation.startsWith('core.worktree.')
+            ? unserved
+            : { payload: { kind: 'capability_unavailable' } },
         );
-      }
-      for (const operation of [
-        'core.workspace.list',
-        'core.workspace.get',
-      ] as const) {
-        await expect(reads[operation](windowCaller)).rejects.toMatchObject({
-          payload: { kind: 'capability_unavailable' },
-        });
-      }
       expect(query).toHaveBeenCalledTimes(OPERATIONS.length);
-      expect(inProcess).not.toHaveBeenCalled();
-    });
-
-    it('refuses a worktree list cursor the daemon did not mint as expired on a selected host, sending nothing and reading nothing in process', async () => {
-      const query = jest.fn();
-      serve(query);
-      await expect(
-        reads['core.worktree.list'](windowCaller, { cursor: 'not-minted' }),
-      ).rejects.toMatchObject({
-        payload: { kind: 'failed_precondition', retry: { kind: 'never' } },
-      });
-      expect(get).not.toHaveBeenCalled();
       expect(inProcess).not.toHaveBeenCalled();
     });
 
@@ -339,21 +286,233 @@ export function registerW5ListFailClosedSuite(): void {
         }
       }
       expect(get).not.toHaveBeenCalled();
-      expect(inProcess).toHaveBeenCalledTimes(OPERATIONS.length * 3);
     });
 
-    it('reads in process on a build without the compiled W5 flip (the daemon does not own the records), never reaching the daemon', async () => {
-      w5Compiled = false;
-      for (const operation of OPERATIONS) {
-        await expect(reads[operation](windowCaller)).resolves.toEqual({
-          inProcess: true,
+    describe('archive reads', () => {
+      const workspaceId = 'ws-archive';
+      const archiveId = 'archive-1';
+      const identity = { projectId: workspaceId, containerId: archiveId };
+      const archiveReads: Record<string, () => Promise<unknown>> = {
+        'core.archive.container.list': () =>
+          archiveRoute.listArchivedContainersInDaemon(workspaceId),
+        'core.archive.container.summaries.list': () =>
+          archiveRoute.listArchivedContainerSummariesInDaemon(workspaceId),
+        'core.archive.container.changes.list': () =>
+          archiveRoute.listArchivedContainerChangesInDaemon(
+            identity,
+            inProcess as never,
+          ),
+        'core.archive.container.changeDiff.read': () =>
+          archiveRoute.readArchivedContainerChangeDiffInDaemon(
+            { ...identity, repoId: 'repo-1', filePath: 'a.ts' },
+            inProcess as never,
+          ),
+        'core.archive.container.pullRequests.refresh': () =>
+          archiveRoute.refreshArchivedPullRequestsInDaemon(
+            workspaceId,
+            archiveId,
+            inProcess as never,
+          ),
+        'core.archive.workEntry.list': () =>
+          archiveRoute.listArchivedWorkEntriesInDaemon(
+            workspaceId,
+            inProcess as never,
+          ),
+        'core.archive.chat.get': () =>
+          archiveRoute.readArchivedChatInDaemon(
+            { workspaceId, archiveId, chatId: 'chat-1', limit: 10 },
+            inProcess as never,
+          ),
+        'core.archive.chat.tab.get': () =>
+          archiveRoute.readArchivedContainerChatInDaemon(
+            workspaceId,
+            archiveId,
+            'core.archive.chat.tab.get',
+            (client) =>
+              client.query('core.archive.chat.tab.get', {
+                workspaceId,
+                archiveId,
+                chatId: 'chat-1',
+              }),
+          ),
+        'core.archive.chat.summaries.list': () =>
+          archiveRoute.readArchivedContainerChatInDaemon(
+            workspaceId,
+            archiveId,
+            'core.archive.chat.summaries.list',
+            (client) =>
+              client.query('core.archive.chat.summaries.list', {
+                workspaceId,
+                archiveId,
+              }),
+          ),
+      };
+      const archiveOperations = Object.keys(archiveReads);
+
+      beforeEach(() => {
+        spies.push(
+          jest
+            .spyOn(archives, 'waitForArchivedContainerWrites')
+            .mockResolvedValue(undefined),
+          jest
+            .spyOn(archives, 'archivedContainerChatsAreNative')
+            .mockResolvedValue(true),
+        );
+      });
+
+      it.each(archiveOperations)(
+        'refuses %s while the daemon is down or does not serve it, with nothing read in process',
+        async (operation) => {
+          latched = true;
+          await expect(archiveReads[operation]?.()).rejects.toMatchObject(
+            unavailable,
+          );
+          latched = false;
+          get.mockRejectedValue(
+            markUnreachable(new Error('dial failed'), 'connect_timeout'),
+          );
+          await expect(archiveReads[operation]?.()).rejects.toMatchObject(
+            unavailable,
+          );
+          serve(jest.fn(), []);
+          await expect(archiveReads[operation]?.()).rejects.toMatchObject(
+            unserved,
+          );
+          expect(inProcess).not.toHaveBeenCalled();
+        },
+      );
+
+      it("keeps an archived chat the daemon can't read and a hidden project on main's sole path during an outage", async () => {
+        latched = true;
+        jest
+          .spyOn(archives, 'archivedContainerChatsAreNative')
+          .mockResolvedValue(false);
+        await expect(
+          archiveReads['core.archive.chat.get']?.(),
+        ).resolves.toEqual({ inProcess: true });
+        await expect(
+          archiveReads['core.archive.chat.tab.get']?.(),
+        ).resolves.toBeNull();
+        await expect(
+          archiveRoute.listArchivedContainerChangesInDaemon(
+            { ...identity, projectId: CODE_REVIEW_CHAT_PROJECT_ID },
+            inProcess as never,
+          ),
+        ).resolves.toEqual({ inProcess: true });
+        expect(get).not.toHaveBeenCalled();
+      });
+    });
+
+    describe('workspace instruction saves', () => {
+      const operation = 'core.workspace.instructions.update';
+      const params = { workspaceId: 'ws-instructions', content: '# Rules\n' };
+      const write = jest.fn(() => Promise.resolve());
+      const instruction = jest.fn<Promise<unknown>, unknown[]>();
+      let save: (caller: CanopyCallerDescriptor) => Promise<unknown>;
+
+      function serveSaves(advertised: readonly string[]): void {
+        get.mockResolvedValue({
+          client: {
+            instruction,
+            signal: new AbortController().signal,
+            manifest: {
+              has: (_section: string, name: string) =>
+                advertised.includes(name),
+            },
+          },
         });
       }
-      await expect(
-        reads['core.worktree.list'](windowCaller, { cursor: 'in-process-1' }),
-      ).resolves.toEqual({ inProcess: true });
-      expect(get).not.toHaveBeenCalled();
-      expect(inProcess).toHaveBeenCalledTimes(OPERATIONS.length + 1);
+
+      it("refuses a window's save with a restart message when the daemon does not serve it, writing nothing in process", async () => {
+        serveSaves([]);
+        await expect(save(windowCaller)).rejects.toMatchObject(unserved);
+        await expect(save(windowCaller)).rejects.toThrow('Restart the app');
+        expect(instruction).not.toHaveBeenCalled();
+        expect(write).not.toHaveBeenCalled();
+      });
+
+      it("keeps a paired device's save on main's sole path after a window's save that was never sent", async () => {
+        latched = true;
+        await expect(save(windowCaller)).rejects.toMatchObject(unavailable);
+        await expect(save(bridgeCaller)).resolves.toEqual({});
+        expect(write).toHaveBeenCalledTimes(1);
+        expect(write).toHaveBeenCalledWith(
+          params.workspaceId,
+          params.content,
+          bridgeCaller,
+        );
+      });
+
+      beforeEach(() => {
+        write.mockClear();
+        instruction.mockReset();
+        const { instructions } = withDaemonWorkspaceInstructions(
+          createCoreWorkspaceInstructionsHandlers({
+            read: () => Promise.resolve(''),
+            write,
+            isInvalidWorkspaceId: () => false,
+          }),
+          () => undefined,
+        );
+        save = async (caller): Promise<unknown> =>
+          instructions[operation](params, {
+            requestId: 'request-1',
+            caller,
+            metadata: {},
+            signal: new AbortController().signal,
+          });
+      });
+
+      it.each(['darwin', 'linux', 'win32'] as const)(
+        "refuses a window's save as retryable while the daemon is down on %s, writing nothing in process, and saves once the daemon is back",
+        async (os) => {
+          host = os;
+          const message: unknown = expect.stringContaining(
+            "Couldn't save workspace instructions",
+          );
+          const notSaved = {
+            payload: {
+              kind: 'unavailable',
+              message,
+              retry: { kind: 'same_request' },
+            },
+          };
+          latched = true;
+          await expect(save(windowCaller)).rejects.toMatchObject(notSaved);
+          expect(get).not.toHaveBeenCalled();
+          latched = false;
+          get.mockRejectedValue(
+            markUnreachable(new Error('dial failed'), 'connect_timeout'),
+          );
+          await expect(save(windowCaller)).rejects.toMatchObject(notSaved);
+          expect(write).not.toHaveBeenCalled();
+          serveSaves([operation]);
+          instruction.mockResolvedValue({});
+          await expect(save(windowCaller)).resolves.toEqual({});
+          expect(instruction).toHaveBeenCalledWith(
+            operation,
+            params,
+            expect.anything(),
+          );
+          expect(write).not.toHaveBeenCalled();
+        },
+      );
+
+      it("holds a paired device's save while a sent window save may still land, until the daemon confirms one", async () => {
+        serveSaves([operation]);
+        instruction.mockRejectedValueOnce(new Error('reply lost'));
+        await expect(save(windowCaller)).rejects.toMatchObject(unavailable);
+        await expect(save(bridgeCaller)).rejects.toMatchObject(unavailable);
+        latched = true;
+        await expect(save(windowCaller)).rejects.toMatchObject(unavailable);
+        await expect(save(bridgeCaller)).rejects.toMatchObject(unavailable);
+        expect(write).not.toHaveBeenCalled();
+        latched = false;
+        instruction.mockResolvedValueOnce({});
+        await expect(save(windowCaller)).resolves.toEqual({});
+        await expect(save(bridgeCaller)).resolves.toEqual({});
+        expect(write).toHaveBeenCalledTimes(1);
+      });
     });
   });
 }

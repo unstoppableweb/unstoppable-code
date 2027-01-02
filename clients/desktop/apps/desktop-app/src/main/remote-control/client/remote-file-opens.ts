@@ -11,14 +11,7 @@ import {
 } from '../remote-protocol';
 import { RpcRemoteError } from '../transport/rpc-peer';
 
-/**
- * Opening a file from a window that shows another computer happens on this
- * computer: the file is copied here first. A copy came from another machine,
- * so types that run programs when opened are refused, as a browser warns
- * about such downloads.
- */
 const EXTENSIONS_THAT_RUN_PROGRAMS = new Set([
-  // macOS
   'app',
   'action',
   'applescript',
@@ -37,7 +30,6 @@ const EXTENSIONS_THAT_RUN_PROGRAMS = new Set([
   'tool',
   'webloc',
   'workflow',
-  // Windows
   'appref-ms',
   'application',
   'appx',
@@ -81,7 +73,6 @@ const EXTENSIONS_THAT_RUN_PROGRAMS = new Set([
   'wsc',
   'wsf',
   'wsh',
-  // Scripts and archives an installed runtime executes when opened.
   'bash',
   'csh',
   'jar',
@@ -114,7 +105,6 @@ export interface RemoteFileCopyOptions {
   target: RemoteFileTarget;
   read: (params: FileReadParams) => Promise<FileReadResult>;
   store: RemoteUploadStore;
-  maxBytes?: number;
   chunkBytes?: number;
 }
 
@@ -132,8 +122,8 @@ function nameOf(path: string): string {
   return name === undefined || name === '' ? path : name;
 }
 
-function tooLargeError(fileName: string, maxBytes: number): Error {
-  const megabytes = Math.floor(maxBytes / (1024 * 1024));
+function tooLargeError(fileName: string): Error {
+  const megabytes = Math.floor(REMOTE_FILE_OPEN_MAX_BYTES / (1024 * 1024));
   return new Error(
     `Couldn't open ${fileName}. Files over ${String(megabytes)} MB can't be copied from another computer.`,
   );
@@ -145,7 +135,6 @@ function changedError(fileName: string): Error {
   );
 }
 
-/** The file a remote window's open request names. */
 export function parseFileOpenTarget(
   args: ReadonlyArray<unknown>,
 ): RemoteFileTarget {
@@ -159,20 +148,12 @@ export function parseFileOpenTarget(
   };
 }
 
-/**
- * The extension a file opens by: everything after the last dot, so `.exe` is
- * an `.exe`, after dropping the trailing dots and spaces Windows ignores.
- */
 function openingExtension(fileName: string): string {
   const name = fileName.replace(/[. ]+$/, '').toLowerCase();
   const dot = name.lastIndexOf('.');
   return dot === -1 ? '' : name.slice(dot + 1);
 }
 
-/**
- * Whether a file named this runs a program when opened in its default app,
- * judged by its name as given and as this computer would store it.
- */
 export function runsProgramsWhenOpened(fileName: string): boolean {
   const name = nameOf(fileName);
   return [name, safeFileName(name)].some((candidate) =>
@@ -180,7 +161,6 @@ export function runsProgramsWhenOpened(fileName: string): boolean {
   );
 }
 
-/** Fails for files this computer won't open once copied from another one. */
 export function assertSafeToOpen(fileName: string): void {
   if (runsProgramsWhenOpened(fileName)) {
     throw new Error(
@@ -189,15 +169,9 @@ export function assertSafeToOpen(fileName: string): void {
   }
 }
 
-/**
- * Copies a file from the controlled computer, one part at a time so at most
- * one part is held in memory, and returns the copy's path here. The copy is
- * deleted when anything fails, including the file changing between parts.
- */
 export async function copyRemoteFile(
   options: RemoteFileCopyOptions,
 ): Promise<string> {
-  const maxBytes = options.maxBytes ?? REMOTE_FILE_OPEN_MAX_BYTES;
   const chunkBytes = options.chunkBytes ?? REMOTE_FILE_READ_CHUNK_BYTES;
   const requestedName = nameOf(options.target.absolutePath);
   assertSafeToOpen(requestedName);
@@ -213,18 +187,17 @@ export async function copyRemoteFile(
         error instanceof RpcRemoteError &&
         error.code === REMOTE_FILE_TOO_LARGE_CODE
       ) {
-        throw tooLargeError(requestedName, maxBytes);
+        throw tooLargeError(requestedName);
       }
       throw error;
     }
   };
   const first = await read(0);
-  // Symbolic links resolve on the host, so the file's own name decides too.
   assertSafeToOpen(first.fileName);
-  if (first.sizeBytes > maxBytes) throw tooLargeError(first.fileName, maxBytes);
+  if (first.sizeBytes > REMOTE_FILE_OPEN_MAX_BYTES)
+    throw tooLargeError(first.fileName);
   const file = await options.store.create(options.deviceId, first.fileName);
   try {
-    // Storing can shorten a name and expose another extension.
     assertSafeToOpen(basename(file.path));
     let received = 0;
     let part = first;
@@ -250,11 +223,6 @@ export async function copyRemoteFile(
   }
 }
 
-/**
- * The raster image in a `file:read-preview` result, named with the extension
- * of its actual type; null for anything else. Hosts that predate `file.read`
- * can still send pictures this way.
- */
 export function remoteImageForLocalOpen(
   preview: unknown,
 ): RemoteImageFile | null {

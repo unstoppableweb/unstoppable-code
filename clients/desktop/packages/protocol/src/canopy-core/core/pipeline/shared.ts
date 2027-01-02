@@ -27,17 +27,6 @@ import {
 import { PipelineProjectShareLinkSetParamsSchema } from './projects';
 import { inherentOperationErrorSchema } from '../shared';
 
-/*
- * CAN-9910: shared workflow (pipeline) cloud CRUD on the core-daemon, the
- * same shape as the shared-plugin ops (CAN-9911). Desktop checks resource
- * context. Link targets belong only to the local daemon and never go to Cloud.
- */
-
-/**
- * Shared workflow reads are authenticated cloud reads made with the daemon's
- * cloud credential: their own grant, given (like the write grant) only to the
- * launching desktop's proven peer.
- */
 export const CORE_PIPELINE_SHARED_READ_GRANT = {
   read: 'core.pipeline.shared.read',
 } as const;
@@ -53,10 +42,6 @@ const SHARED_PIPELINE_ERROR_CODES = [
   'core.pipeline.shared.invalidRequest',
   'core.pipeline.shared.hostUnattached',
   'core.pipeline.shared.failed',
-  /**
-   * The daemon's provisioned cloud account is not the account the caller
-   * expected (`_meta.expectedCloudAccountId`); refused before any cloud call.
-   */
   'core.pipeline.shared.accountMismatch',
 ] as const;
 
@@ -68,16 +53,12 @@ export const CORE_PIPELINE_SHARED_OPERATIONS = [
   'core.pipeline.shared.delete',
   'core.pipeline.shared.publishToPublic',
   'core.pipeline.shared.revokePublic',
-  // CAN-9910: reads the curated catalog under the same cloud account lease.
   'core.pipeline.curated.list',
-  // CAN-9910: a schedule's pin of a shared workflow, read and checked here.
   'core.pipeline.installPin.resolve',
   'core.pipeline.installPin.verify',
 ] as const;
 
 const IdSchema = z.string().min(1).max(512);
-// One URL path segment, the shared-pipeline remote id charset
-// (pipelines/shared-pipeline-id.ts): never a separator, `.` or `..`.
 const RemoteIdSchema = z
   .string()
   .min(1)
@@ -86,14 +67,10 @@ const RemoteIdSchema = z
 const ShareScopeSchema = z.enum(PIPELINE_SHARE_SCOPES);
 const DistributionModeSchema = z.enum(['package', 'definition_only']);
 const generation = z.number().int().nonnegative();
-// Match the hosted YAML limit in web's pipeline-size-limits.ts, which counts
-// UTF-8 bytes. A UTF-16 unit is at least one byte, so the length bound is a
-// cheap first check and the byte count decides.
 export const SHARED_PIPELINE_MAX_YAML_BYTES = 10 * 1024 * 1024;
 export const SHARED_PIPELINE_YAML_LIMIT_MESSAGE =
   'This workflow is over the 10MB limit. Reduce it to 10MB or smaller.';
 
-/** UTF-8 length as TextEncoder writes it (a lone surrogate is 3 bytes). */
 export function sharedPipelineUtf8Bytes(value: string): number {
   let bytes = 0;
   for (let i = 0; i < value.length; i++) {
@@ -119,7 +96,6 @@ const RawPipelineSchema = z
     (value) => sharedPipelineUtf8Bytes(value) <= SHARED_PIPELINE_MAX_YAML_BYTES,
     SHARED_PIPELINE_YAML_LIMIT_MESSAGE,
   );
-// Validator header the desktop's lane cache sends back (visible ASCII).
 const EtagSchema = z
   .string()
   .min(1)
@@ -134,10 +110,8 @@ export const PipelineSharedListParamsSchema = z.strictObject({
   q: QueryTextSchema.optional(),
   triggerType: z.enum(API_PIPELINE_TRIGGER_TYPES).optional(),
   createdBy: QueryTextSchema.optional(),
-  // One resource lane: personal (`private`) or one organization.
   shareScope: z.enum(['private', 'organization']).optional(),
   organizationId: IdSchema.optional(),
-  /** The lane's last ETag; the cloud may answer `not-modified`. */
   ifNoneMatch: EtagSchema.optional(),
   credentialGeneration: generation,
   _meta: CanopyQueryRequestMetadataSchema.optional(),
@@ -146,11 +120,6 @@ export type PipelineSharedListParams = z.output<
   typeof PipelineSharedListParamsSchema
 >;
 
-/**
- * CAN-9910: one page of the curated workflow catalog, read with the daemon's
- * cloud account under the same lease as the shared lists. Electron main keeps
- * the page cache; the daemon keeps no pages.
- */
 export const PipelineCuratedListParamsSchema = z.strictObject({
   limit: z.number().int().min(1).max(100).optional(),
   cursor: z.string().min(1).max(2_048).optional(),
@@ -168,7 +137,6 @@ export type PipelineCuratedListParams = z.output<
 const NullableText = (max: number): z.ZodNullable<z.ZodString> =>
   z.string().max(max).nullable();
 
-/** A catalog row's bounded metadata: no definition, inputs or scripts. */
 export const PipelineCuratedSummarySchema = z.strictObject({
   key: z.string().min(1).max(64),
   name: z.string().min(1).max(256),
@@ -224,7 +192,6 @@ const SharedWriteFields = {
 
 export const PipelineSharedCreateParamsSchema = z.strictObject({
   ...SharedWriteFields,
-  // Desktop projects use the same host-local projection as project.shareLink.set.
   link: z
     .union([
       z.strictObject({ definitionId: IdSchema }),
@@ -240,11 +207,9 @@ export const PipelineSharedUpdateParamsSchema = z.strictObject({
   remoteId: RemoteIdSchema,
   ...SharedWriteFields,
   expectedContentHash: z.string().min(1).max(512).optional(),
-  // The public link version observed before an audience change.
   revokePublicShare: z
     .strictObject({ externalId: IdSchema, updatedAt: z.string().max(64) })
     .optional(),
-  /** Keep the current package pin when this client cannot analyze packages. */
   preservePackage: z.boolean().optional(),
 });
 export type PipelineSharedUpdateParams = z.output<
@@ -259,7 +224,6 @@ const RemoteIdActionParamsSchema = z.strictObject({
 
 export const PipelineSharedDeleteParamsSchema =
   RemoteIdActionParamsSchema.extend({
-    // A missing preflight may only confirm absence, never delete an unseen share.
     clearLinks: z.enum(['afterDelete', 'ifMissing']).optional(),
   });
 export type PipelineSharedDeleteParams = z.output<
@@ -276,9 +240,6 @@ export type PipelineSharedRevokePublicParams = z.output<
   typeof PipelineSharedRevokePublicParamsSchema
 >;
 
-// A read refused before admission (an expired lease) says so in the runtime's
-// code, so the desktop retries it on a fresh lease instead of reading a bare
-// refusal as a missing capability.
 const QueryErrorSchema = inherentOperationErrorSchema([
   ...SHARED_PIPELINE_ERROR_CODES,
   CANOPY_NOT_ADMITTED_CODE,
@@ -287,8 +248,6 @@ const NonIdempotentRetryDirectiveSchema = z.discriminatedUnion('kind', [
   CanopyRetryDirectiveSchema.options[0],
   CanopyRetryDirectiveSchema.options[3],
 ]);
-// A write refused before admission says so in the runtime's code, so the
-// desktop can tell "nothing was sent" from a lease fenced after dispatch.
 const InstructionErrorSchema: z.ZodType<CanopyErrorPayload> =
   CanopyErrorPayloadSchema.extend({
     code: z
@@ -297,19 +256,13 @@ const InstructionErrorSchema: z.ZodType<CanopyErrorPayload> =
     retry: NonIdempotentRetryDirectiveSchema,
   });
 
-// Project the hosted wire contract. Unknown response keys (including
-// diagnostics) must not cross from the cloud to the desktop.
 const text = z.string();
 const count = z.number().int().nonnegative();
 const affectedSteps = z.array(z.object({ jobId: text, stepId: text }));
-// Web adds enum values without a desktop release, and the direct client never
-// validated these: an unknown value, or a row of an unknown kind, is dropped
-// instead of failing the whole page.
 function knownValues<const Values extends readonly [string, ...string[]]>(
   values: Values,
 ): z.ZodType<Values[number][]> {
   const known = z.enum(values);
-  // Piped into the closed schema, so the serialized output stays described.
   return z
     .array(z.string())
     .transform((items) =>
@@ -323,23 +276,18 @@ function knownValues<const Values extends readonly [string, ...string[]]>(
 function knownKindRows<Row extends z.ZodObject>(
   row: Row,
 ): z.ZodType<z.output<Row>[]> {
-  return (
-    z
-      .array(row.extend({ kind: z.string() }))
-      .transform((rows) =>
-        rows.flatMap((value) => {
-          const parsed = row.safeParse(value);
-          return parsed.success ? [parsed.data] : [];
-        }),
-      )
-      // The rows carry no transforms, so their input is their output; the
-      // generic parameter just can't show that to the compiler.
-      .pipe(
-        z.array(row) as unknown as z.ZodType<z.output<Row>[], z.output<Row>[]>,
-      )
-  );
+  return z
+    .array(row.extend({ kind: z.string() }))
+    .transform((rows) =>
+      rows.flatMap((value) => {
+        const parsed = row.safeParse(value);
+        return parsed.success ? [parsed.data] : [];
+      }),
+    )
+    .pipe(
+      z.array(row) as unknown as z.ZodType<z.output<Row>[], z.output<Row>[]>,
+    );
 }
-/** A package summary, projected as the shared pipeline reads project it. */
 export const PipelinePackageSummarySchema = z.object({
   digest: text,
   version: z.literal(1),
@@ -439,20 +387,11 @@ const SummarySchema = z.object({
   publicShare: PublicShareSchema.nullish(),
   ...distribution,
 });
-// A stored definition is the server's to bound; the daemon's body cap
-// limits what it reads.
 export const PipelineSharedDetailSchema = SummarySchema.extend({
   rawPipeline: text,
   contentHash: text,
 });
 export type PipelineSharedDetail = z.output<typeof PipelineSharedDetailSchema>;
-/*
- * CAN-9910: a schedule's install pin of a shared workflow: the hash of its
- * YAML, its distribution mode and, for a package, the package digest. The
- * daemon reads the shared workflow (and, for a package, its manifest) under
- * its cloud account and answers with the owner, so main checks the caller's
- * resource context against it as it does for `core.pipeline.shared.get`.
- */
 const ContentHashSchema = z.string().regex(/^[a-f0-9]{64}$/);
 const PackageDigestSchema = z
   .string()
@@ -473,7 +412,6 @@ export type PipelineSharedInstallPinResolveParams = z.output<
   typeof PipelineSharedInstallPinResolveParamsSchema
 >;
 const pinTarget = { name: text, owner: OwnerSchema.optional() };
-/** `unpinnable`: a package share without a digest to pin. */
 export const PipelineSharedInstallPinResolveResultSchema = z.discriminatedUnion(
   'status',
   [
@@ -498,12 +436,6 @@ export const PipelineSharedInstallPinVerifyParamsSchema = z.strictObject({
 export type PipelineSharedInstallPinVerifyParams = z.output<
   typeof PipelineSharedInstallPinVerifyParamsSchema
 >;
-/**
- * `verified`: the shared workflow (and, for a package, a manifest whose
- * digest and workflow hash match) is still the pinned version. `mismatch`:
- * it moved. `unverifiable`: a package pin without a digest.
- * `packageMismatch`: the package the cloud serves is not that workflow's.
- */
 export const PipelineSharedInstallPinVerifyResultSchema = z.discriminatedUnion(
   'status',
   [
@@ -520,12 +452,10 @@ export const PipelineSharedInstallPinVerifyResultSchema = z.discriminatedUnion(
 export type PipelineSharedInstallPinVerifyResult = z.output<
   typeof PipelineSharedInstallPinVerifyResultSchema
 >;
-/** One hosted list page, as the cloud serializes it. */
 export const PipelineSharedListResultSchema = z.object({
   data: z.array(SummarySchema),
   nextCursor: text.nullable(),
 });
-/** A fresh page with its ETag, or `not-modified` for a matching validator. */
 export const PipelineSharedListReplySchema = z.discriminatedUnion('status', [
   PipelineSharedListResultSchema.extend({
     status: z.literal('fresh'),
@@ -537,10 +467,8 @@ export const PipelineSharedPublishToPublicResultSchema = z.object({
   publicShare: PublicShareSchema,
 });
 
-/** delete/revokePublic: the cloud answers 204 and the daemon reports null. */
 const NoContentResultSchema = z.null();
 
-// Revision 1 supports standalone Cloud mutations only.
 export const PIPELINE_SHARED_LINK_REVISION = 2;
 const SHARED_PIPELINE_OPERATION_VERSION = 1;
 

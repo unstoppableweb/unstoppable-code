@@ -1,9 +1,3 @@
-// Phase 01e2 of the workflow assistant history plan (CAN-8244): workflow
-// assistant turns and helpers are written to the plaintext audit, snapshot,
-// usage and diagnostics records only through a positive, content-free
-// projection. Ids, closed enums, fixed labels and numeric metrics pass; free
-// text (errors, provider-supplied labels, display names) never does.
-
 import {
   PIPELINE_EDITOR_PROJECT_ID,
   type AgentAuditEntry,
@@ -21,7 +15,6 @@ import {
 import { isWorkflowAuditTranscript } from './workflow-transcripts';
 import type { SessionDiagnosticRecord } from './service';
 
-/** Optional fields that are ids, closed enums, fixed labels or numbers. */
 const COPIED_ENTRY_FIELDS = [
   'modelSource',
   'executionHarness',
@@ -32,7 +25,6 @@ const COPIED_ENTRY_FIELDS = [
   'requestedModel',
   'totalCostUsd',
   'observedCost',
-  'modelRouting',
   'serviceTier',
   'billableToolCounts',
   'projectId',
@@ -52,7 +44,6 @@ const COPIED_ENTRY_FIELDS = [
   'linkTarget',
   'aiCreditsRouted',
   'modelGatewayRouted',
-  // Billing attribution of the account that paid, not workflow content.
   'providerAccountKey',
   'providerAccountEmail',
   'providerPlanType',
@@ -69,21 +60,9 @@ const COPIED_ENTRY_FIELDS = [
   'costRepair',
 ] as const satisfies readonly (keyof AgentAuditEntry)[];
 
-/**
- * A provider-dated Claude id (`claude-opus-4-5-20251101`): a fixed family
- * vocabulary, version numbers, an optional date and context suffix, so it
- * can carry no free text.
- */
 const DATED_CLAUDE_MODEL_ID =
   /^claude-(?:opus|sonnet|haiku)-\d{1,2}(?:-\d{1,2})?(?:-\d{8})?(?:\[1m\])?$/;
 
-/**
- * A provider can report its own model string, so a workflow record keeps a
- * model id only when it, or the alias it names, is a registered entry of the
- * app's model list, or when it is a provider-dated Claude id; anything else
- * is `unknown`. Membership is exact: a vendor-prefixed id that is merely well
- * formed (`cursor:…`, `copilot:…`) is not registered, so it is `unknown`.
- */
 export function workflowModelId(model: string): string {
   return ALL_MODELS.includes(resolveModelAlias(model)) ||
     DATED_CLAUDE_MODEL_ID.test(model)
@@ -91,16 +70,10 @@ export function workflowModelId(model: string): string {
     : 'unknown';
 }
 
-/** The closed codes a projected error can hold. */
 const WORKFLOW_FAILURE_CODES: ReadonlySet<string> = new Set(
   CHAT_TURN_FAILURE_CATEGORIES.map((category) => `failure:${category}`),
 );
 
-/**
- * A closed failure code; never the provider's error text. Idempotent: a value
- * that is already a closed code is kept, since a restored snapshot row is
- * projected again on the next write and its text no longer classifies.
- */
 export function workflowFailureCode(
   provider: AgentAuditEntry['provider'],
   error: string,
@@ -110,10 +83,6 @@ export function workflowFailureCode(
   return `failure:${failure?.category ?? 'other'}`;
 }
 
-/**
- * The content-free form of a workflow assistant audit entry. Any other entry
- * is returned unchanged.
- */
 export function projectWorkflowAuditEntry(
   entry: AgentAuditEntry,
 ): AgentAuditEntry {
@@ -175,8 +144,6 @@ export function projectWorkflowAuditEntry(
     delete delegation.label;
     projected.delegation = delegation;
   }
-  // Ids and counts only: an account label can be credential metadata or a
-  // configured group name, and cost attribution never reads it.
   if (entry.accountProxy)
     projected.accountProxy = {
       connectionId: entry.accountProxy.connectionId,
@@ -188,7 +155,6 @@ export function projectWorkflowAuditEntry(
   return projected;
 }
 
-/** Workflow usage events lose display labels and free-text errors. */
 export function projectWorkflowUsageEvent(
   event: UsageMetricEvent,
 ): UsageMetricEvent {
@@ -206,12 +172,10 @@ export function projectWorkflowUsageEvent(
   return projected;
 }
 
-/** Remembers workflow sessions so later records that carry only a session id classify too. */
 export class WorkflowSessionDiagnostics {
   private readonly sessionKeys = new Set<string>();
   private readonly sessionInstanceIds = new Set<string>();
 
-  /** Trusted project and session identity, before and after any audit entry. */
   isWorkflowSession(record: SessionDiagnosticRecord): boolean {
     const workflowProject =
       record.projectId === PIPELINE_EDITOR_PROJECT_ID ||
@@ -234,7 +198,6 @@ export class WorkflowSessionDiagnostics {
     );
   }
 
-  /** The content-free form of a workflow session's record. */
   project(record: SessionDiagnosticRecord): SessionDiagnosticRecord {
     return this.isWorkflowSession(record)
       ? contentFreeSessionDiagnostic(record)
@@ -242,7 +205,6 @@ export class WorkflowSessionDiagnostics {
   }
 }
 
-/** Workflow identity read from a persisted row's stored fields, before any full parse. */
 function isWorkflowRow(value: unknown): value is Record<string, unknown> {
   if (typeof value !== 'object' || value === null) return false;
   const eventType: unknown = Reflect.get(value, 'eventType');
@@ -258,7 +220,6 @@ function isWorkflowRow(value: unknown): value is Record<string, unknown> {
   );
 }
 
-/** Id and closed-enum strings a parser-rejected workflow row may keep. */
 const LEGACY_ROW_STRINGS: ReadonlySet<string> = new Set([
   'id',
   'eventType',
@@ -288,12 +249,6 @@ const LEGACY_ROW_STRINGS: ReadonlySet<string> = new Set([
   'stepId',
 ]);
 
-/**
- * A workflow row in content-free form. A row the audit parser rejects, such
- * as one written by an older build for a provider the parser no longer
- * accepts, keeps only numbers, booleans and allowlisted id and enum strings,
- * and its error becomes a closed failure code.
- */
 function contentFreeWorkflowRow(value: Record<string, unknown>): unknown {
   const entry = normalizeAuditEntry(value);
   if (entry) return projectWorkflowAuditEntry(entry);
@@ -314,18 +269,12 @@ function contentFreeWorkflowRow(value: Record<string, unknown>): unknown {
   return row;
 }
 
-/**
- * The content-free JSON for a retained persisted row that a cleanup rewrite
- * carries forward. Rows written before phase 01e2 may still hold free text;
- * any other row keeps its exact bytes.
- */
 export function contentFreeAuditLine(line: string, parsed: unknown): string {
   return isWorkflowRow(parsed)
     ? JSON.stringify(contentFreeWorkflowRow(parsed))
     : line;
 }
 
-/** The same for a retained snapshot row. */
 export function contentFreeSnapshotRow(row: unknown): unknown {
   return isWorkflowRow(row) ? contentFreeWorkflowRow(row) : row;
 }

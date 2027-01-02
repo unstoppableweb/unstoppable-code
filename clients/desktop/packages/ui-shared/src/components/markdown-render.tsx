@@ -30,11 +30,6 @@ import { isSingleDollarMathEnabled } from './markdown-math-settings';
 const SAFE_URL_PROTOCOL = /^(https?|ircs?|mailto|xmpp)$/i;
 type AnchorProps = ComponentPropsWithoutRef<'a'>;
 
-/**
- * Preserve the URL policy from react-markdown's default transformer: relative
- * URLs and a small set of browser-safe schemes are allowed; everything else
- * renders without a navigable URL.
- */
 function sanitizeMarkdownUrl(value: string): string | null {
   const colon = value.indexOf(':');
   const questionMark = value.indexOf('?');
@@ -68,7 +63,6 @@ const NO_LOCAL_LINKS: LocalLinkAllowance = {
   fileUrls: false,
 };
 
-/** Characters that make a URL a scheme name, e.g. `javascript` or `data`. */
 const SCHEME_NAME = /^[a-z][a-z0-9+-]*$/i;
 
 function hasControlCharacter(value: string): boolean {
@@ -79,16 +73,6 @@ function hasControlCharacter(value: string): boolean {
   return false;
 }
 
-/**
- * True for a slash-less relative file path with a line suffix, such as
- * `README.md:12` (CAN-4275). URL parsing reads its first colon as a scheme
- * delimiter, so the default policy drops it. Admit it only when the suffix is
- * recognized and the remaining path holds no colon, no control character,
- * and is not itself a bare scheme name: `javascript:12` and
- * `data:text/plain:12` never become local paths by losing a "suffix". A
- * dotless bare name such as `Makefile:12` is indistinguishable from a scheme
- * and stays rejected.
- */
 function isSlashlessLocalLineLink(value: string): boolean {
   if (hasControlCharacter(value)) return false;
   const parsed = parseFileLinkLineSuffix(value);
@@ -101,7 +85,6 @@ function isSlashlessLocalLineLink(value: string): boolean {
   );
 }
 
-/** True when `value` is a local target the host opted into handling itself. */
 function isAllowedLocalLink(
   value: string,
   allowance: LocalLinkAllowance,
@@ -152,10 +135,6 @@ function sanitizedAnchorOverride(
 
 type SanitizedAnchors = Map<string, MarkdownToJSX.Override>;
 
-// One sanitizing wrapper per wrapped anchor and local-link allowance.
-// `prepareMarkdownRender` builds the options again whenever the text changes,
-// and a new wrapper is a new component type, so React would remount every
-// link of a streaming reply on each frame, dropping its hover and focus.
 const sanitizedAnchorsByOverride = new WeakMap<object, SanitizedAnchors>();
 const sanitizedAnchorsByTag = new Map<string, SanitizedAnchors>();
 
@@ -184,29 +163,8 @@ function stableSanitizedAnchorOverride(
 
 const URL_SCHEME = /^[a-z][a-z0-9+.-]*$/i;
 
-/**
- * Schemes whose targets are hierarchical: they are only meaningful with an
- * `//authority` part. `https:report.md` and `https:/report.md` are NOT valid
- * absolute URLs — a browser resolves them against the current origin, which is
- * exactly the site-navigation this policy exists to prevent.
- */
 const HIERARCHICAL_SCHEMES = new Set(['http', 'https', 'irc', 'ircs']);
 
-/**
- * True when `href` is something a browser can meaningfully navigate to from an
- * agent transcript.
- *
- * Transcript markdown is authored by an agent running on the user's machine, so
- * it has no notion of the web app's route space: a bare path in that content is
- * a *filesystem* path (`/Users/me/notes.md`, `./report.md`, `C:\repo\a.ts`), not
- * a site route. Rendering those as anchors made the browser resolve them against
- * the current origin and navigate to a 404 (e.g. `https://<host>/Users/...`).
- *
- * Only in-document fragments and fully-qualified safe-scheme URLs navigate.
- * "Fully qualified" is enforced per scheme: hierarchical schemes need `//` plus
- * a non-empty authority, and opaque schemes (`mailto:`, `xmpp:`) need a
- * non-empty target.
- */
 export function isNavigableTranscriptHref(href: string): boolean {
   const trimmed = href.trim();
   if (trimmed.length === 0) {
@@ -224,7 +182,6 @@ export function isNavigableTranscriptHref(href: string): boolean {
   if (!URL_SCHEME.test(scheme)) {
     return false;
   }
-  // Reuse the shared scheme allow-list so this can never drift from it.
   if (sanitizeMarkdownUrl(trimmed) === null) {
     return false;
   }
@@ -240,17 +197,8 @@ export function isNavigableTranscriptHref(href: string): boolean {
   return rest.trim().length > 0;
 }
 
-/**
- * A text link in prose: accent ink over a faint underline set clear of the
- * descenders; the underline takes the ink's full colour on hover and focus.
- */
 export const TRANSCRIPT_LINK_CLASS = TEXT_LINK_INLINE_CLASS;
 
-/**
- * Anchor override for agent transcripts: navigable URLs stay links, everything
- * else renders as inert text carrying the original target in `title` so the
- * path is still readable and copyable.
- */
 export function TranscriptMarkdownAnchor({
   href,
   children,
@@ -291,7 +239,6 @@ function plainCellText(children: ReactNode): string | null {
     : null;
 }
 
-/** Layout metadata shared with hosts that decorate cell contents. */
 export function markdownTableCellProps(
   children: ReactNode,
   header = false,
@@ -339,8 +286,6 @@ function MarkdownOrderedList({
   children,
   ...props
 }: ComponentPropsWithoutRef<'ol'>): JSX.Element {
-  // Markdown produces one direct child per item. Reserve the widest marker
-  // for the whole list, including lists that cross from 99 to 100.
   const count = Array.isArray(children) ? children.length : 1;
   const last = (props.start ?? 1) + count - 1;
   const style =
@@ -360,10 +305,6 @@ function MarkdownOrderedList({
 export const DEFAULT_MARKDOWN_OVERRIDES: MarkdownToJSX.Overrides = {
   a: sanitizedAnchorOverride(),
   pre: MarkdownCodeBlock,
-  // CAN-9208: a fence's info string can carry attributes (```js style="…"),
-  // which the parser puts on its `<code>`. Only the language class and the
-  // text pass through: a string `style` makes React throw, and nothing else
-  // a document names belongs on the element.
   code: ({
     children,
     className,
@@ -371,9 +312,6 @@ export const DEFAULT_MARKDOWN_OVERRIDES: MarkdownToJSX.Overrides = {
     <code className={className}>{children}</code>
   ),
   table: MarkdownTableBlock,
-  // CAN-4785: one image for all default markdown (every transcript host and
-  // any caller without its own `img` override), so a failed load reads as
-  // announced alt text instead of a bare broken-image icon.
   img: MarkdownImage,
   th: ({ children, ...props }: ComponentPropsWithoutRef<'th'>): JSX.Element => (
     <th {...props} {...markdownTableCellProps(children, true)}>
@@ -385,9 +323,6 @@ export const DEFAULT_MARKDOWN_OVERRIDES: MarkdownToJSX.Overrides = {
       {children}
     </td>
   ),
-  // Raw HTML is never parsed (`disableParsingRawHTML`), so the only input
-  // the renderer emits is a GFM task-list marker: a read-only, disabled
-  // checkbox drawn as the shared mark, kept inline with the item's text.
   input: ({
     checked,
     readOnly,
@@ -398,13 +333,6 @@ export const DEFAULT_MARKDOWN_OVERRIDES: MarkdownToJSX.Overrides = {
   ),
 };
 
-/**
- * Shared defaults for every user-authored markdown surface.
- *
- * Raw HTML stays text-only, matching the previous renderer without `rehypeRaw`,
- * and expression evaluation remains disabled by markdown-to-jsx's secure
- * default. GFM features are built into markdown-to-jsx.
- */
 export const DEFAULT_MARKDOWN_OPTIONS: MarkdownToJSX.Options = {
   wrapper: Fragment,
   ...MARKDOWN_PARSE_FLAGS,
@@ -412,8 +340,6 @@ export const DEFAULT_MARKDOWN_OPTIONS: MarkdownToJSX.Options = {
   overrides: DEFAULT_MARKDOWN_OVERRIDES,
 };
 
-// A list or quote owns the side of its markers or rule. Let the browser
-// determine that side per block, even when a reply switches languages.
 const AUTO_DIRECTION = { dir: 'auto' };
 
 export const TRANSCRIPT_PROSE_OPTIONS: MarkdownToJSX.Options = {
@@ -426,7 +352,6 @@ export const TRANSCRIPT_PROSE_OPTIONS: MarkdownToJSX.Options = {
   },
 };
 
-/** Agent transcripts never render filesystem paths as navigable site links. */
 export const TRANSCRIPT_MARKDOWN_OPTIONS: MarkdownToJSX.Options = {
   ...TRANSCRIPT_PROSE_OPTIONS,
   overrides: {
@@ -436,56 +361,21 @@ export const TRANSCRIPT_MARKDOWN_OPTIONS: MarkdownToJSX.Options = {
 };
 
 export type MarkdownOptions = MarkdownToJSX.Options & {
-  /**
-   * Opt-in for a custom anchor that resolves local file paths safely: Windows
-   * drive paths and slash-less relative paths with a line suffix
-   * (`README.md:12`).
-   */
   allowLocalFileLinks?: boolean;
-  /**
-   * Keep `file:` link targets for a custom anchor that resolves them through
-   * its host instead of navigating (Remote Control transcripts, CAN-3172).
-   */
   allowFileUrlLinks?: boolean;
-  /**
-   * Keep the link targets this accepts as written, for a custom anchor that
-   * hands them to its host and never navigates to them (a Claude Mod answers
-   * its own Markdown links). Fixed for the life of the anchor override.
-   */
   keepLinkTarget?: (href: string) => boolean;
-  /**
-   * `false` shows math and diagrams as written: no renderer and none of its
-   * Copy or Save controls, for text from another computer (CAN-9209). Math
-   * keeps its source exactly; fenced math and diagrams stay code blocks.
-   */
   richBlocks?: boolean;
 };
 export type MarkdownOverrides = MarkdownToJSX.Overrides;
 
 const SOFT_LINE_BREAK = /\r?\n/;
 
-/**
- * Renders every single newline inside a text run as a `<br>` (CAN-2811).
- *
- * Markdown treats a lone newline as a soft break, and the browser collapses
- * it to a space — so a person who deliberately typed three lines saw one
- * paragraph in their own bubble. This is the equivalent of remark's
- * `breaks` for markdown-to-jsx, which exposes no such option: only text
- * nodes are touched, so fenced/indented code, inline code, hard breaks, and
- * blank-line paragraphs render exactly as before. Meant for user-authored
- * bubbles; agent prose keeps standard soft-break handling.
- */
 export function withSoftLineBreaks(options: MarkdownOptions): MarkdownOptions {
   const configuredRenderRule = options.renderRule;
   return {
     ...options,
     renderRule(next, node, renderChildren, state): ReactNode {
       if (node.type === RuleType.text && SOFT_LINE_BREAK.test(node.text)) {
-        // A flat list of strings and keyed `<br>`s, not fragments: hosts that
-        // post-process a paragraph's children (the desktop mention decorator
-        // transforms direct string children) must still see each line as a
-        // plain string. `Children.toArray` flattens nested arrays but not
-        // fragments.
         return node.text
           .split(SOFT_LINE_BREAK)
           .flatMap((line, index): ReactNode[] =>
@@ -505,11 +395,6 @@ export interface MarkdownProps {
   readonly children: string;
   readonly options?: MarkdownOptions;
   readonly streaming?: boolean;
-  /**
-   * Opt-in bounded mounting for large, immutable documents. Parsing still
-   * completes synchronously so references and custom render rules remain
-   * correct; only top-level React children are committed across frames.
-   */
   readonly progressive?: {
     readonly minimumCharacters?: number;
     readonly initialBlocks?: number;
@@ -531,6 +416,10 @@ export function markdownOptions(
       ? { kept: options.keepLinkTarget }
       : {}),
   };
+  const nonAnchorAllowance: LocalLinkAllowance = {
+    windowsPaths: allowance.windowsPaths,
+    fileUrls: false,
+  };
   const mergedOverrides: MarkdownOverrides = {
     ...DEFAULT_MARKDOWN_OVERRIDES,
     ...options?.overrides,
@@ -542,8 +431,13 @@ export function markdownOptions(
     ...options,
     ...(allowance.windowsPaths || allowance.fileUrls || allowance.kept
       ? {
-          sanitizer: (value: string) =>
-            isAllowedLocalLink(value, allowance)
+          sanitizer: (value: string, tag: string, attribute: string) =>
+            isAllowedLocalLink(
+              value,
+              tag === 'a' && attribute === 'href'
+                ? allowance
+                : nonAnchorAllowance,
+            )
               ? value
               : sanitizeMarkdownUrl(value),
         }
@@ -586,8 +480,6 @@ export function prepareMarkdownRender(
     singleDollar: isSingleDollarMathEnabled(),
   });
   const preparedOptions = markdownOptions(undefined, options);
-  // Keep ordinary prose on the existing fast path, but Mermaid-only documents
-  // must still install the code-block rule when there is no math.
   const richBlocks = options?.richBlocks !== false;
   const hasMermaid = richBlocks && /mermaid/i.test(markdown);
   if (!preparedMath.hasMath && !hasMermaid) {

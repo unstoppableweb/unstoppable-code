@@ -1,10 +1,4 @@
-import {
-  existsSync,
-  mkdirSync,
-  readFileSync,
-  readdirSync,
-  writeFileSync,
-} from 'node:fs';
+import { mkdirSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { connectInspector, reserveInspectorPort } from './inspector-client.mjs';
 import { renderHotspotMarkdown, summarizeCpuProfile } from './hotspots.mjs';
@@ -27,23 +21,12 @@ const TRACE_CATEGORIES = [
 
 export async function prepareDiagnosticLaunch(outputDir) {
   mkdirSync(outputDir, { recursive: true });
-  const utilityCpuProfileDir = path.join(outputDir, 'utility-cpu');
-  mkdirSync(utilityCpuProfileDir, { recursive: true });
   const inspectorPort = await reserveInspectorPort();
   return {
     outputDir,
-    utilityCpuProfileDir,
     inspectorPort,
     electronArgs: [`--inspect=${inspectorPort}`],
   };
-}
-
-export function listUtilityCpuProfiles(directory) {
-  if (!existsSync(directory)) return [];
-  return readdirSync(directory)
-    .filter((name) => name.endsWith('.cpuprofile'))
-    .sort()
-    .map((name) => path.join(directory, name));
 }
 
 async function startCpuProfiler(session) {
@@ -79,8 +62,6 @@ export async function stopDiagnosticTrace({
       await contentTracing.stopRecording(destination);
     }, tracePath),
   );
-  // A native stop can reject after our deadline. Observe that rejection even
-  // after this function has returned a bounded timeout.
   stopping.catch(() => undefined);
   try {
     return await Promise.race([
@@ -147,9 +128,6 @@ async function stopDiagnosticComponents({
   let mainProfile;
   let rendererProfile;
 
-  // Start the native trace stop before waiting for any optional profiler or
-  // session cleanup. Every underlying operation is invoked exactly once; a
-  // timeout reports unknown completion and only stops awaiting it.
   const traceStop = traceStarted
     ? stopDiagnosticTrace({
         electronApp,
@@ -278,7 +256,6 @@ export async function startDiagnosticCapture({
         errors: rollback.errors,
       };
     } catch {
-      // Evidence attachment must not replace the profiler start error.
       throw primary;
     }
     throw primary;
@@ -330,28 +307,6 @@ export async function startDiagnosticCapture({
             generatedOutputRoot,
           }),
         );
-      }
-      const utilityCpuProfiles = listUtilityCpuProfiles(
-        launch.utilityCpuProfileDir,
-      );
-      if (utilityCpuProfiles.length > 0) {
-        artifacts.utilityCpuProfiles = utilityCpuProfiles;
-      }
-      for (const profilePath of utilityCpuProfiles) {
-        try {
-          const profile = JSON.parse(readFileSync(profilePath, 'utf8'));
-          summaries.push(
-            summarizeCpuProfile(profile, {
-              processName: `Code Graph utility (${path.basename(profilePath)})`,
-              samplingIntervalUs: CPU_SAMPLING_INTERVAL_US,
-              generatedOutputRoot,
-            }),
-          );
-        } catch (error) {
-          errors.push(
-            `Code Graph utility CPU profile ${path.basename(profilePath)}: ${errorMessage(error)}`,
-          );
-        }
       }
       const hotspotsPath = path.join(launch.outputDir, 'hotspots.json');
       writeFileSync(

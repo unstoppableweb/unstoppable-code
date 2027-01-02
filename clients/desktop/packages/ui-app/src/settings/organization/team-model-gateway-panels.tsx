@@ -15,13 +15,6 @@ import {
 import type { ModelGatewayModel } from '@canopy/protocol';
 import { joinClassNames } from './settings/join-class-names';
 
-/**
- * The AI gateway card's three panels, drawn by the loaded card and, with an
- * empty gateway, by its loading state. Light so the organization Settings
- * route skeleton can draw them before the page's sections load.
- */
-
-/** The gateway fields exactly as the server last confirmed them. */
 export interface ModelGatewayState {
   enabled: boolean;
   baseUrl: string;
@@ -42,11 +35,9 @@ export interface ModelGatewayPanelsProps {
   readonly gateway: ModelGatewayState;
   readonly baseUrlDraft: string;
   readonly baseUrlChanged: boolean;
-  /** Set while a save runs, which holds every control. */
   readonly saving: boolean;
   readonly canAddModel: boolean;
   readonly addOpen: boolean;
-  /** The host's replay-privacy class for the URL field. */
   readonly privacyMask?: string;
   readonly onEnabledChange: (next: boolean) => void;
   readonly onEnforcedChange: (next: boolean) => void;
@@ -54,16 +45,9 @@ export interface ModelGatewayPanelsProps {
   readonly onBaseUrlDraftChange: (value: string) => void;
   readonly onBaseUrlSave: () => void;
   readonly onAddOpen: () => void;
-  /** The model list, the add form and the limit note, under the header. */
   readonly models?: ReactNode;
 }
 
-/**
- * Three panels, in the order the admin has to think about them: whether
- * traffic moves at all, where it goes, and what it may ask for. Everything
- * below the first panel is configuration for a route that only the first
- * panel can switch on.
- */
 export function ModelGatewayPanels({
   gateway,
   baseUrlDraft,

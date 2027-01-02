@@ -1,31 +1,15 @@
-// ---------------------------------------------------------------------------
-// Pure set algebra for {@link ChatTabPluginSelections} plus the inherited
-// default-plugin layers (CAN-1428 global defaults, REG-3015 project defaults).
-//
-// Neither the global layer (`PreferencesData.globalPluginSelections`) nor the
-// project layer (workspace `defaultPluginSelections`) is copied into chat
-// files. Chat-facing resolution computes the effective set at read time:
-//
-//   inherited = projectDefaults ∪ (global − workspace tombstones)
-//   effective = local ∪ (inherited − chat tombstones)
-//
-// Tombstones ({@link PluginSelectionTombstones}) are a scope's explicit,
-// durable rejections of individual inherited defaults. They only suppress
-// inherited layers — they never remove a scope's own local selections.
-//
-// This module is intentionally framework-free (no store/React/Node imports)
-// so the Electron main process, the renderer, and tests share one
-// implementation. The generic union/subtract helpers here also back the Home
-// composer's draft blending (`apps/.../lib/pluginSelectionsBlend.ts`
-// re-exports them).
-// ---------------------------------------------------------------------------
-
 import {
   hasAnyTombstones,
   normalizePluginSelectionTombstones,
 } from '@canopy/core-runtime/node/workspace/plugin-selection-tombstones';
-import { isAccountMcpInstanceConfigId } from '@canopy/protocol/mcp-servers';
-import { selectionRefOwnerKey } from '@canopy/protocol/plugins';
+import {
+  isAccountMcpInstanceConfigId,
+  keepMcpServerChoice,
+} from '@canopy/protocol/mcp-servers';
+import {
+  BUILTIN_PLUGIN_MARKETPLACE_ID,
+  selectionRefOwnerKey,
+} from '@canopy/protocol/plugins';
 import type { ConnectorScope } from './connector-scope';
 import {
   allowedOrganizationItemsOf,
@@ -40,9 +24,11 @@ import {
   type AccountMcpRefResolution,
 } from '@canopy/protocol/mcp-servers';
 
-import type {
-  ChatTabPluginSelections,
-  PluginSelectionTombstones,
+import {
+  chatInheritsProjectDefaults,
+  INHERITED_PLUGIN_DEFAULTS_VERSION,
+  type ChatTabPluginSelections,
+  type PluginSelectionTombstones,
 } from '@canopy/protocol/plugins/selections';
 import {
   CODE_REVIEW_CHAT_PROJECT_ID,
@@ -57,14 +43,6 @@ import type {
 import { mcpHttpAuthTargetKey } from '@canopy/execution-engine/lib/mcp-http-auth';
 import { normalizePluginSelections } from '@canopy/execution-engine/lib/plugin-selections-normalization';
 
-/**
- * Single source of truth for which chat surfaces inherit default plugins
- * (the project layer and the global overlay). Worktree and cowork chats do;
- * purpose-built surfaces (Bots, plan-explore, code-review, pipeline
- * editor) keep only their explicit selections. Every call site that opts a
- * session, discovery request, terminal, or picker into the inherited layers
- * must use this predicate — hand-rolled exclusion lists drift.
- */
 export function chatSurfaceUsesGlobalPluginDefaults(
   projectId: string,
 ): boolean {
@@ -108,9 +86,6 @@ function subtractByKey<T>(
 }
 
 const collectionIdKey = (id: string): string => id;
-// A ref's owner is part of its identity (CAN-6235): a person's item and an
-// organization's item with the same two fields are separate entries, and a
-// tombstone of one leaves the other.
 const skillRefKey = (ref: SkillRef): string =>
   JSON.stringify([
     ref.sourceId,
@@ -170,13 +145,6 @@ function subtractMcpHttpAuthPreferences(
   );
 }
 
-/**
- * Union of `a` and `b`'s enabled selections, deduplicated by each field's
- * identity (`collectionIds` by id, `skillRefs` by `sourceId`+`skillName`,
- * `pluginRefs` by `marketplaceId`+`pluginName`, `mcpServerRefs` by
- * `serverId`+`configId`). Entries from `a` win ordering ties (appear first);
- * on an `mcpHttpAuthPreferences` key collision `b`'s handler wins.
- */
 export function unionPluginSelections(
   a: ChatTabPluginSelections,
   b: ChatTabPluginSelections,
@@ -222,11 +190,6 @@ export function unionPluginSelections(
   };
 }
 
-/**
- * Removes every entry of `b` from `a`, matched by the same per-field
- * identities as {@link unionPluginSelections}. An `mcpHttpAuthPreferences`
- * entry is removed only when `b` carries the identical target *and* handler.
- */
 export function subtractPluginSelections(
   a: ChatTabPluginSelections,
   b: ChatTabPluginSelections,
@@ -272,11 +235,6 @@ export function subtractPluginSelections(
   };
 }
 
-/**
- * Order-insensitive equality over the four selection identity fields plus
- * auth preferences. Use this instead of `JSON.stringify` comparison so
- * reordered-but-equivalent selection sets are not treated as changes.
- */
 export function pluginSelectionsEqual(
   a: ChatTabPluginSelections | undefined,
   b: ChatTabPluginSelections | undefined,
@@ -307,17 +265,11 @@ function canonicalSelectionsKey(
   });
 }
 
-/** Whether any global default is suppressed by this tombstone set. */
 export {
   hasAnyTombstones,
   normalizePluginSelectionTombstones,
 } from '@canopy/core-runtime/node/workspace/plugin-selection-tombstones';
 
-/**
- * Removes tombstoned entries from `selections`. Auth preferences are left
- * untouched — tombstones cannot target them, and a dangling preference for a
- * suppressed server is inert.
- */
 export function subtractPluginSelectionTombstones(
   selections: ChatTabPluginSelections,
   tombstones: PluginSelectionTombstones | undefined,
@@ -348,10 +300,6 @@ export function subtractPluginSelectionTombstones(
   };
 }
 
-/**
- * The surviving global overlay for a scope: `global` minus every supplied
- * tombstone layer (typically workspace-level, then chat-level).
- */
 export function effectiveGlobalPluginSelections(
   global: ChatTabPluginSelections,
   tombstoneLayers: readonly (PluginSelectionTombstones | undefined)[],
@@ -363,11 +311,6 @@ export function effectiveGlobalPluginSelections(
   return result;
 }
 
-/**
- * A scope's effective plugin selections under the global overlay:
- * `local ∪ (global − tombstone layers)`. Globally supplied entries order
- * first; the local scope's `mcpHttpAuthPreferences` win on collision.
- */
 export function effectivePluginSelections(
   local: ChatTabPluginSelections,
   global: ChatTabPluginSelections | undefined,
@@ -375,41 +318,11 @@ export function effectivePluginSelections(
 ): ChatTabPluginSelections {
   if (!global) return local;
   const overlay = effectiveGlobalPluginSelections(global, tombstoneLayers);
-  // `b` wins auth-preference collisions in unionPluginSelections, so pass the
-  // local scope second to keep its handler overrides authoritative.
   return unionPluginSelections(overlay, local);
 }
 
-/**
- * Current {@link PersistedChatTab.inheritedPluginDefaultsVersion}: the chat's
- * `pluginSelections` hold only its own choices, and project defaults are
- * inherited live instead of copied in.
- */
-export const INHERITED_PLUGIN_DEFAULTS_VERSION = 1;
+export { chatInheritsProjectDefaults, INHERITED_PLUGIN_DEFAULTS_VERSION };
 
-/**
- * Whether a chat inherits its project's default plugins as a live layer. A
- * chat written before project defaults became live has no stamp and keeps
- * exactly the selection it had: the project layer adds nothing to it until it
- * is normalized, just before its project's defaults next change, and from
- * then on only defaults added later reach it. A chat that doesn't exist yet,
- * like the Home draft, inherits like a new chat. The global layer never
- * depends on this.
- */
-export function chatInheritsProjectDefaults(
-  tab: { inheritedPluginDefaultsVersion?: number } | undefined,
-): boolean {
-  return (
-    tab === undefined ||
-    (tab.inheritedPluginDefaultsVersion ?? 0) >=
-      INHERITED_PLUGIN_DEFAULTS_VERSION
-  );
-}
-
-/**
- * The project layer `tab` inherits: `projectDefaults`, or nothing for a chat
- * that {@link chatInheritsProjectDefaults} says keeps its own selection.
- */
 export function projectDefaultsForChat(
   tab: { inheritedPluginDefaultsVersion?: number } | undefined,
   projectDefaults: ChatTabPluginSelections | undefined,
@@ -417,12 +330,6 @@ export function projectDefaultsForChat(
   return chatInheritsProjectDefaults(tab) ? projectDefaults : undefined;
 }
 
-/**
- * The layering stamp for a chat created now on `projectId`: current when the
- * surface inherits project defaults (it stores only its own choices), absent
- * on purpose-built surfaces, which still seed a copy. Every path that creates
- * a chat applies it; a fork or transfer carries its source's value instead.
- */
 export function newChatPluginDefaultsStamp(projectId: string): {
   inheritedPluginDefaultsVersion?: number;
 } {
@@ -431,40 +338,15 @@ export function newChatPluginDefaultsStamp(projectId: string): {
     : {};
 }
 
-/** The layers a chat inherits plugin defaults from. */
 export interface InheritedPluginLayers {
-  /** The chat's workspace `defaultPluginSelections`. */
   projectDefaults?: ChatTabPluginSelections;
-  /** `PreferencesData.globalPluginSelections`, when the surface opts in. */
   global?: ChatTabPluginSelections;
-  /** The workspace's rejections of global defaults. */
   projectTombstones?: PluginSelectionTombstones;
-  /**
-   * Which workspace case the chat is in (CAN-6231). Read by the connector
-   * rules for organization work; absent reads as Personal.
-   */
   connectorScope?: ConnectorScope;
-  /**
-   * The organization's shared skills and plugins for this workspace
-   * (CAN-6237): its project's additions and the organization defaults it
-   * keeps, every ref owned by the organization. Inherited like the project
-   * defaults, so a chat that opted out of those gets it only by its own pick.
-   */
   organization?: ChatTabPluginSelections;
-  /**
-   * What organization-owned refs a chat here may use (CAN-6240), whether or
-   * not it inherits: the workspace's organization layer. An organization ref
-   * outside it (a removed item, or a pick from another project) is left out
-   * of the effective set. Absent: none is allowed.
-   */
   allowedOrganizationItems?: AllowedOrganizationItems;
 }
 
-/**
- * The organization fields of a chat's inherited layers from its workspace's
- * organization layer (CAN-6237): inherited only when the chat inherits
- * project defaults, and always what it may use. No view: none is allowed.
- */
 export function organizationLayersFor(
   view: OrganizationLayerView | null | undefined,
   inheritsProjectDefaults: boolean,
@@ -476,22 +358,12 @@ export function organizationLayersFor(
   };
 }
 
-/**
- * The global layer a chat in `scope` inherits (CAN-6230). In an
- * organization's workspace a person's "load everywhere" connectors stay out,
- * with their auth preferences: a personal account must not reach shared work
- * unless the person adds it there. Their global collections, skills and
- * plugins still load. Personal workspaces, and an absent scope, keep the
- * whole layer.
- */
 export function globalLayerForConnectorScope(
   global: ChatTabPluginSelections | undefined,
   scope: ConnectorScope | undefined,
 ): ChatTabPluginSelections | undefined {
   if (!global || scope === undefined || scope.kind === 'personal')
     return global;
-  // A standalone server's auth preference goes with its connector; one for a
-  // server a kept plugin brings stays with that plugin.
   const pluginAuthPreferences = (global.mcpHttpAuthPreferences ?? []).filter(
     (preference) => preference.target.kind === 'plugin',
   );
@@ -509,16 +381,6 @@ export function globalLayerForConnectorScope(
   };
 }
 
-/**
- * A lower layer without the accounts a higher layer picked another account of
- * the same connector over: a project whose own defaults choose an account of
- * a connector uses that one, not a global one beside it (CAN-6229), and a
- * chat or automation that picks an account uses it, not the project's or the
- * person's other account of that connector (CAN-6233), so it acts as the
- * account it chose. Only accounts are compared (one side an added `acct-*`
- * account), so two configurations of a device server keep loading together
- * as before.
- */
 export function withoutAccountsPickedOver(
   layer: ChatTabPluginSelections | undefined,
   picks: Pick<ChatTabPluginSelections, 'mcpServerRefs'> | undefined,
@@ -533,14 +395,6 @@ export function withoutAccountsPickedOver(
     : { ...global, mcpServerRefs: kept };
 }
 
-/**
- * Whether `picks` choose another account of `ref`'s connector, so `ref` gives
- * way to it ({@link withoutAccountsPickedOver}): same server, another
- * configuration, and one side an added (`acct-*`) account. Only the person's
- * own accounts give way to each other: an organization's shared connection
- * (CAN-6246) is another connection, never one of the person's accounts, so
- * picking a personal account neither drops it nor is dropped by it.
- */
 export function accountPickedOver(
   ref: McpServerRef,
   picks: readonly McpServerRef[],
@@ -556,13 +410,6 @@ export function accountPickedOver(
   );
 }
 
-/**
- * The person's global connectors this chat would have loaded and no longer
- * does in a workspace of `scope` (CAN-6230): what the one-time notice lists.
- * A connector the chat or the project still loads (its own selection or the
- * project's defaults), or one the project or the chat had turned off anyway,
- * is not listed. Empty in Personal workspaces.
- */
 export function globalConnectorsLeftOut(input: {
   global: ChatTabPluginSelections | undefined;
   scope: ConnectorScope | undefined;
@@ -580,20 +427,12 @@ export function globalConnectorsLeftOut(input: {
       ...(input.chatTombstones?.mcpServerRefs ?? []),
     ].map(mcpServerRefKey),
   );
-  // A global account the project's own choice of that connector shadows is
-  // not offered back either (CAN-6229).
   const global = withoutAccountsPickedOver(input.global, input.projectDefaults);
   return (global?.mcpServerRefs ?? []).filter(
     (ref) => !kept.has(mcpServerRefKey(ref)),
   );
 }
 
-/**
- * Everything a chat inherits before its own tombstones apply:
- * `projectDefaults ∪ (global − projectTombstones)`. `undefined` when neither
- * layer exists. On an auth-preference collision the project layer wins over
- * the global one.
- */
 export function inheritedPluginSelections(
   layers: InheritedPluginLayers,
 ): ChatTabPluginSelections | undefined {
@@ -620,14 +459,6 @@ export function inheritedPluginSelections(
   );
 }
 
-/**
- * A chat's effective selections:
- * `(local ∪ ((projectDefaults ∪ organization ∪ (global − projectTombstones))
- * − chatTombstones)) ∩ allowed`, where `allowed` keeps every personal ref and
- * only the organization refs the workspace's organization layer holds.
- * Inherited entries order first; the chat's own `mcpHttpAuthPreferences` win
- * on collision.
- */
 export function effectiveChatPluginSelections(
   input: InheritedPluginLayers & {
     local: ChatTabPluginSelections | undefined;
@@ -635,29 +466,28 @@ export function effectiveChatPluginSelections(
   },
 ): ChatTabPluginSelections {
   const local = normalizePluginSelections(input.local);
-  // The chat's own account pick of a connector stands in for an inherited
-  // account of it (CAN-6233), as the picker's uncheck does.
   const effective = effectivePluginSelections(
     local,
     withoutAccountsPickedOver(inheritedPluginSelections(input), local),
     [input.chatTombstones],
   );
-  // An organization pick lasts only while this workspace allows it (CAN-6240).
   return withOnlyAllowedOrganizationRefs(
     effective,
     input.allowedOrganizationItems,
   ).selections;
 }
 
-/**
- * Splits the set a chat picker saved against the chat's inherited layers:
- * unchecked inherited entries become chat tombstones, checked non-inherited
- * entries become local selections, and entries the chat already owned locally
- * stay local (so a later default removal cannot revoke them). Previous
- * tombstones for entries that are not inherited right now are kept unless
- * the user chose the entry, so turning a default off survives the default
- * being removed and added again.
- */
+export const VISUALIZE_PLUGIN = {
+  marketplaceId: BUILTIN_PLUGIN_MARKETPLACE_ID,
+  pluginName: 'builtin-visualize',
+} as const;
+
+export const VISUALIZE_DEFAULT: ChatTabPluginSelections = {
+  collectionIds: [],
+  skillRefs: [],
+  pluginRefs: [VISUALIZE_PLUGIN],
+};
+
 export function splitChosenChatPluginSelections(
   input: InheritedPluginLayers & {
     chosen: ChatTabPluginSelections;
@@ -668,7 +498,16 @@ export function splitChosenChatPluginSelections(
   localSelections: ChatTabPluginSelections;
   tombstones: PluginSelectionTombstones;
 } {
-  const inherited = inheritedPluginSelections(input);
+  let inherited = inheritedPluginSelections(input);
+  if (
+    input.previousLocal?.pluginRefs.some(
+      (ref) => pluginRefKey(ref) === pluginRefKey(VISUALIZE_PLUGIN),
+    )
+  ) {
+    inherited = inherited
+      ? unionPluginSelections(inherited, VISUALIZE_DEFAULT)
+      : VISUALIZE_DEFAULT;
+  }
   const split = splitChosenSelectionsAgainstGlobal(
     input.chosen,
     inherited,
@@ -705,14 +544,6 @@ export function splitChosenChatPluginSelections(
   };
 }
 
-/**
- * Derives the persisted state for a scope from the *effective* set a picker
- * displayed and the user's chosen set: local selections are everything chosen
- * beyond the surviving inherited overlay (`global` may be any inherited
- * layer, see {@link inheritedPluginSelections}), and tombstones record every
- * overlay entry the user unchecked. Auth preferences persist locally as
- * chosen.
- */
 export function splitChosenSelectionsAgainstGlobal(
   chosen: ChatTabPluginSelections,
   global: ChatTabPluginSelections | undefined,
@@ -732,11 +563,6 @@ export function splitChosenSelectionsAgainstGlobal(
     global,
     parentTombstoneLayers,
   );
-  // Only overlay entries the scope did not already own locally are absorbed
-  // into the overlay. A previously-local selection that also happens to be a
-  // global default stays in the scope's own selections, so a later global
-  // removal cannot silently revoke it ("removing a global default withdraws
-  // it everywhere unless a scope selected it locally").
   const overlayOnly = previousLocalSelections
     ? subtractPluginSelections(overlay, previousLocalSelections)
     : overlay;
@@ -768,21 +594,6 @@ export function splitChosenSelectionsAgainstGlobal(
   return { localSelections, tombstones };
 }
 
-/**
- * Normalizes an untrusted/persisted tombstone blob: drops malformed entries,
- * trims and de-duplicates, and omits empty arrays. Returns `undefined` when
- * nothing survives so persisted files stay compact.
- */
-
-// ---------------------------------------------------------------------------
-// Account MCP selection refs
-//
-// Account servers are selected as `{ serverId: serverKey, configId }`: the
-// curated catalog key or `custom:<uuid>`, the same shape cloud sessions,
-// workspace templates, and delegated agents use. Earlier desktop builds wrote
-// `account:<connectionId>`; those refs are mapped on read, never migrated.
-// ---------------------------------------------------------------------------
-
 const LEGACY_ACCOUNT_MCP_REF_PREFIX = 'account:';
 
 type AccountMcpRefConnection = Pick<
@@ -790,29 +601,40 @@ type AccountMcpRefConnection = Pick<
   'id' | 'serverKey' | 'configId' | 'kind' | 'isDefault'
 >;
 
-/** The connection id of a legacy `account:<connectionId>` ref. */
+export function accountMcpPinnedRef(
+  connection: Pick<AccountMcpRefConnection, 'id' | 'serverKey' | 'configId'>,
+): McpServerRef {
+  return {
+    serverId: `account:${connection.id}|${connection.serverKey}`,
+    configId: connection.configId,
+  };
+}
+
+export function accountMcpPinnedServerKey(
+  serverId: string,
+): string | undefined {
+  if (!serverId.startsWith(LEGACY_ACCOUNT_MCP_REF_PREFIX)) return undefined;
+  const separator = serverId.indexOf('|');
+  return separator === -1
+    ? undefined
+    : serverId.slice(separator + 1) || undefined;
+}
+
 export function legacyAccountMcpConnectionId(
   serverId: string,
 ): string | undefined {
-  return serverId.startsWith(LEGACY_ACCOUNT_MCP_REF_PREFIX)
-    ? serverId.slice(LEGACY_ACCOUNT_MCP_REF_PREFIX.length)
-    : undefined;
+  if (!serverId.startsWith(LEGACY_ACCOUNT_MCP_REF_PREFIX)) return undefined;
+  const separator = serverId.indexOf('|');
+  return serverId.slice(
+    LEGACY_ACCOUNT_MCP_REF_PREFIX.length,
+    separator === -1 ? undefined : separator,
+  );
 }
 
-/** Custom account servers are keyed `custom:<uuid>`; no device id has that shape. */
 export function isCustomAccountMcpServerKey(serverId: string): boolean {
   return serverId.startsWith('custom:');
 }
 
-/**
- * The account connection a selection ref names. `exact` (the default) matches
- * kind, server key and config id only, as stored refs, templates and pinned
- * delegations need. A run resolving what a chat loads passes `attended` or
- * `unattended` (CAN-6226): a curated ref with no exact match then reaches the
- * person's default account, or in an unattended run their only account, and a
- * ref to an added account (`acct-*`) reaches only that account
- * ({@link resolveAccountMcpRef}). Custom and legacy refs always match exactly.
- */
 export function accountMcpConnectionForRef<T extends AccountMcpRefConnection>(
   ref: McpServerRef,
   connections: readonly T[],
@@ -822,7 +644,10 @@ export function accountMcpConnectionForRef<T extends AccountMcpRefConnection>(
   if (legacyId !== undefined)
     return connections.find(
       (connection) =>
-        connection.id === legacyId && connection.configId === ref.configId,
+        connection.id === legacyId &&
+        connection.configId === ref.configId &&
+        (accountMcpPinnedServerKey(ref.serverId) ?? connection.serverKey) ===
+          connection.serverKey,
     );
   const kind = isCustomAccountMcpServerKey(ref.serverId) ? 'CUSTOM' : 'CURATED';
   const ofKind = connections.filter((connection) => connection.kind === kind);
@@ -835,29 +660,34 @@ export function accountMcpConnectionForRef<T extends AccountMcpRefConnection>(
   );
 }
 
-/** How a caller names the account connection it wants. */
+export function pinnedCuratedAccountConnections<
+  T extends AccountMcpRefConnection,
+>(refs: readonly McpServerRef[], rows: readonly T[], serverKey: string): T[] {
+  const curated = rows.filter(
+    (row) => row.kind === 'CURATED' && row.serverKey === serverKey,
+  );
+  return [
+    ...new Set(
+      refs.flatMap((ref) => {
+        if (
+          ref.owner ||
+          legacyAccountMcpConnectionId(ref.serverId) === undefined
+        )
+          return [];
+        const match = accountMcpConnectionForRef(ref, curated);
+        return match ? [match] : [];
+      }),
+    ),
+  ];
+}
+
 export interface AccountMcpConnectionMatchTarget {
   curatedKey?: string;
   accountConnectionId?: string;
-  /**
-   * The config the caller asks for. Omitted, the target is the person's
-   * default account for the key (a server a curated plugin brings).
-   */
   configId?: string;
-  /** How a key with no exact config match resolves; `attended` when omitted. */
   resolution?: AccountMcpRefResolution;
 }
 
-/**
- * The one connection a target names, or `undefined` when none does. An
- * explicit connection id is authoritative. A curated key matches only curated
- * connections with that server key, by {@link resolveAccountMcpRef}: the exact
- * config first; a config naming an added account (`acct-*`) only that
- * account; otherwise the person's default account (CAN-6226), or in an
- * unattended run their only account. Several accounts with no default (an
- * older cloud that sends no flag) fail closed. Names and URLs never match, so
- * an unrelated server can never be bound.
- */
 export function matchAccountMcpConnection<T extends AccountMcpRefConnection>(
   rows: readonly T[],
   target: AccountMcpConnectionMatchTarget,
@@ -916,11 +746,6 @@ function normalizeAccountMcpRefs(
   return { refs: unionByKey(mapped, [], mcpServerRefKey), dropped };
 }
 
-/**
- * Maps legacy `account:<connectionId>` refs to `{ serverId: serverKey,
- * configId }` using the account's connection list. Refs whose connection is
- * gone are removed and returned as `dropped` for the caller's warning path.
- */
 export function normalizeAccountMcpSelectionRefs<
   T extends ChatTabPluginSelections,
 >(
@@ -933,6 +758,61 @@ export function normalizeAccountMcpSelectionRefs<
     connections,
   );
   return { selections: { ...selections, mcpServerRefs: refs }, dropped };
+}
+
+export function withoutAccountsPickedOverByAccount(
+  layer: ChatTabPluginSelections | undefined,
+  picks: Pick<ChatTabPluginSelections, 'mcpServerRefs'> | undefined,
+  connections: readonly AccountMcpRefConnection[],
+): ChatTabPluginSelections | undefined {
+  if (!layer) return layer;
+  const canonical = (ref: McpServerRef): McpServerRef =>
+    normalizeAccountMcpRefs([ref], connections).refs[0] ?? ref;
+  const canonicalPicks = {
+    mcpServerRefs: (picks?.mcpServerRefs ?? []).map(canonical),
+  };
+  const pinnedPicks = (picks?.mcpServerRefs ?? []).flatMap((choice, index) => {
+    const resolved = canonicalPicks.mcpServerRefs[index];
+    return choice.owner === undefined &&
+      accountMcpPinnedServerKey(choice.serverId) !== undefined &&
+      resolved !== undefined &&
+      resolved !== choice
+      ? [{ choice, resolved }]
+      : [];
+  });
+  const refs = layer.mcpServerRefs ?? [];
+  const kept = refs.filter((ref) => {
+    const resolved = canonical(ref);
+    if (accountPickedOver(resolved, canonicalPicks.mcpServerRefs)) return false;
+    if (
+      ref.owner === undefined &&
+      pinnedPicks.some(
+        (pick) =>
+          pick.resolved.serverId === resolved.serverId &&
+          pick.resolved.configId === resolved.configId &&
+          (pick.choice.serverId !== ref.serverId ||
+            pick.choice.configId !== ref.configId),
+      )
+    )
+      return false;
+    const pinnedKey =
+      ref.owner === undefined
+        ? accountMcpPinnedServerKey(ref.serverId)
+        : undefined;
+    return !(
+      pinnedKey !== undefined &&
+      resolved === ref &&
+      canonicalPicks.mcpServerRefs.some(
+        (choice) =>
+          choice.owner === undefined &&
+          choice !== ref &&
+          choice.serverId === pinnedKey,
+      )
+    );
+  });
+  return kept.length === refs.length
+    ? layer
+    : { ...layer, mcpServerRefs: kept };
 }
 
 export function normalizeAccountMcpTombstoneRefs(
@@ -948,4 +828,115 @@ export function normalizeAccountMcpTombstoneRefs(
   if (refs.length > 0) result.mcpServerRefs = refs;
   else delete result.mcpServerRefs;
   return result;
+}
+
+export interface McpChoiceTab {
+  kind?: unknown;
+  inheritedPluginDefaultsVersion?: unknown;
+  pluginSelections?: ChatTabPluginSelections;
+  disabledGlobalPluginSelections?: PluginSelectionTombstones;
+}
+
+export interface McpChoiceProjectSettings {
+  readonly defaultPluginSelections?: ChatTabPluginSelections;
+  readonly disabledGlobalPluginSelections?: PluginSelectionTombstones;
+}
+
+export interface McpChoiceKeepInputs {
+  readonly serverKeys: readonly string[];
+  readonly previous: McpChoiceProjectSettings;
+  readonly next: Pick<McpChoiceProjectSettings, 'defaultPluginSelections'>;
+  readonly connectorScope: ConnectorScope;
+  readonly global: ChatTabPluginSelections | undefined;
+}
+
+export function needsInheritedDefaultsNormalization(tab: {
+  kind?: unknown;
+  inheritedPluginDefaultsVersion?: unknown;
+}): boolean {
+  return (
+    tab.kind !== 'file' &&
+    !(
+      typeof tab.inheritedPluginDefaultsVersion === 'number' &&
+      tab.inheritedPluginDefaultsVersion >= INHERITED_PLUGIN_DEFAULTS_VERSION
+    )
+  );
+}
+
+function sameJson(left: unknown, right: unknown): boolean {
+  if (left === right) return true;
+  if (Array.isArray(left) || Array.isArray(right)) {
+    if (!Array.isArray(left) || !Array.isArray(right)) return false;
+    return (
+      left.length === right.length &&
+      left.every((value, index) => sameJson(value, right[index]))
+    );
+  }
+  if (
+    typeof left !== 'object' ||
+    typeof right !== 'object' ||
+    left === null ||
+    right === null
+  )
+    return false;
+  const leftKeys = Object.keys(left);
+  const rightKeys = Object.keys(right);
+  return (
+    leftKeys.length === rightKeys.length &&
+    leftKeys.every(
+      (key) =>
+        Object.prototype.hasOwnProperty.call(right, key) &&
+        sameJson(Reflect.get(left, key), Reflect.get(right, key)),
+    )
+  );
+}
+
+export function keepTabMcpServerChoices<Tab extends McpChoiceTab>(
+  tab: Tab,
+  inputs: McpChoiceKeepInputs,
+): Tab | null {
+  let kept: Tab | null = null;
+  for (const serverKey of inputs.serverKeys) {
+    const chat: Tab = kept ?? tab;
+    const local = normalizePluginSelections(chat.pluginSelections);
+    const tombstones = normalizePluginSelectionTombstones(
+      chat.disabledGlobalPluginSelections,
+    );
+    const choice = {
+      added: local.mcpServerRefs ?? [],
+      removed: tombstones?.mcpServerRefs ?? [],
+    };
+    const choices = keepMcpServerChoice(
+      choice,
+      serverKey,
+      effectiveChatPluginSelections({
+        global: inputs.global,
+        connectorScope: inputs.connectorScope,
+        projectDefaults: inputs.previous.defaultPluginSelections,
+        projectTombstones: inputs.previous.disabledGlobalPluginSelections,
+        local,
+        chatTombstones: tombstones,
+      }).mcpServerRefs ?? [],
+      inputs.next.defaultPluginSelections?.mcpServerRefs ?? [],
+    );
+    if (choices === null || sameJson(choices, choice)) continue;
+    kept = {
+      ...chat,
+      pluginSelections: { ...local, mcpServerRefs: [...choices.added] },
+      disabledGlobalPluginSelections: normalizePluginSelectionTombstones({
+        ...tombstones,
+        mcpServerRefs: choices.removed,
+      }),
+    };
+  }
+  return kept;
+}
+
+export function keepReturningChat(
+  inputs: McpChoiceKeepInputs,
+): <Tab extends McpChoiceTab>(tab: Tab) => Tab {
+  return <Tab extends McpChoiceTab>(tab: Tab): Tab =>
+    needsInheritedDefaultsNormalization(tab)
+      ? tab
+      : (keepTabMcpServerChoices(tab, inputs) ?? tab);
 }

@@ -1,14 +1,9 @@
-import { CORE_PIPELINE_CLOUD_RUN_OPERATIONS } from '../../../src/main/canopy-runtime/renderer-relay/__tests__/web-core-wire.ts';
-
-/**
- * The cloud run operations the fake web core for cloud workflow runs reports
- * (CAN-6187, CAN-6344): the protocol's own group, so the desktop sees cloud
- * runs available exactly when the real web core would, and a change to the
- * group can't leave the fake behind. It comes through `web-core-wire.ts`, as
- * the cloud chat fixture's protocol does, so both load it the same way
- * (CAN-6351).
- */
-export const CLOUD_RUN_OPERATIONS = CORE_PIPELINE_CLOUD_RUN_OPERATIONS;
+export async function loadCloudRunOperations() {
+  const webCoreWire =
+    await import('../../../src/main/canopy-runtime/renderer-relay/__tests__/web-core-wire.ts');
+  return (webCoreWire.default ?? webCoreWire)
+    .CORE_PIPELINE_CLOUD_RUN_OPERATIONS;
+}
 
 const kindOf = (name) =>
   name.endsWith('.events')
@@ -17,14 +12,10 @@ const kindOf = (name) =>
       ? 'query'
       : 'instruction';
 
-/**
- * The group's `core.runtime.manifest.get` rows; none while cloud runs are
- * off, as the web core leaves them out behind its rollout flag.
- */
-export function cloudRunManifestOperations(available) {
+export function cloudRunManifestOperations(available, cloudRunOperations) {
   if (!available) return [];
   return [
-    ...CLOUD_RUN_OPERATIONS.map((name) => ({
+    ...cloudRunOperations.map((name) => ({
       name,
       kind: kindOf(name),
       version: 1,
@@ -36,7 +27,6 @@ export function cloudRunManifestOperations(available) {
       ],
       available: true,
     })),
-    // A cloud run's cost (CAN-6881), served behind the same flag.
     {
       name: 'core.cost.cloudRun.get',
       kind: 'query',

@@ -16,11 +16,8 @@ export type W5MaintenanceRefusal =
   | 'release-uncertain'
   | 'writer-exit-unconfirmed'
   | 'recovery-required'
-  /** A registered legacy W5 host (Electron main, CLI, create-worktree child) is live or unprovable. */
   | 'host-active'
-  /** An earlier maintenance record or the host list is unprovable. */
   | 'cohort-ambiguous'
-  /** Windows has no host registration: refused there unless offline migration's reopen or daemon recovery's root-presence fence (not restore) admits it. */
   | 'platform-unsupported'
   | W5MaintenanceDecisionRefusal;
 
@@ -28,7 +25,6 @@ export class W5MaintenanceRefusedError extends Error {
   constructor(
     readonly reason: W5MaintenanceRefusal,
     readonly operationError?: unknown,
-    /** Index of the refused resolve decision, when one decision is the cause. */
     readonly decision?: number,
   ) {
     super(`W5 maintenance refused (${reason}).`);
@@ -36,20 +32,10 @@ export class W5MaintenanceRefusedError extends Error {
   }
 }
 
-/**
- * A resolve that failed once decisions could run. `results` took effect.
- * `failure` stopped `decisions[results.length]`, whose own outcome may be
- * unknown, or followed every decision (writer shutdown or post-diagnosis)
- * when all have results.
- */
 export class W5MaintenanceDecisionError extends Error {
   constructor(
     readonly results: readonly W5MaintenanceDecisionResult[],
     readonly failure: unknown,
-    /**
-     * After a stopped decision: taken once the writer exited, still under the
-     * claim and record. Absent when aborted or when it could not be taken.
-     */
     readonly diagnosis?: W5Diagnosis,
   ) {
     super('W5 maintenance stopped while applying resolve decisions.');
@@ -79,7 +65,6 @@ export type W5MaintenanceResult =
   | {
       readonly mode: 'resolve';
       readonly results: readonly W5MaintenanceDecisionResult[];
-      /** Taken after the writer exited, still under the claim and record. */
       readonly diagnosis: W5Diagnosis;
     };
 

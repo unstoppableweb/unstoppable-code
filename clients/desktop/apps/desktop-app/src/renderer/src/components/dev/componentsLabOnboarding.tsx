@@ -69,11 +69,6 @@ const MENU = [
   },
 ];
 
-/**
- * Every state an agent row can be in, as first run's agents step draws it.
- * A state marked `download` shows OpenCode: Codex ships with the app, so
- * only agents like OpenCode add support on the first press.
- */
 const AGENT_STATES: readonly (readonly [
   string,
   OnboardingAgentRowState,
@@ -125,8 +120,6 @@ const AGENT_STATES: readonly (readonly [
       cancel: noop,
       expanded: (
         <div className="pb-4">
-          {/* A still of the sign-in terminal: the real one runs the
-              provider's sign-in command (`InlineAuthTerminal`). */}
           <AuthLoginTerminalFrame
             style={{ height: 168, backgroundColor: TERMINAL_BG_COLOR }}
           >
@@ -197,6 +190,17 @@ const AGENT_STATES: readonly (readonly [
     },
   ],
   [
+    'Failed, with an action that fixes it',
+    {
+      kind: 'failed',
+      message:
+        'Copilot isn’t available while the CLI runs the background service. The whole message wraps.',
+      retry: noop,
+      action: { label: 'Take over background service', run: noop },
+      cancel: noop,
+    },
+  ],
+  [
     'Connected: the account, and its menu',
     { kind: 'connected', line: 'ada@example.com', menu: MENU },
   ],
@@ -244,7 +248,6 @@ const SCANS: readonly (readonly [
   ],
 ];
 
-/** A footer link as the app's Git step draws it, inert here. */
 function GateLink({
   label,
   onClick = noop,
@@ -268,7 +271,6 @@ function GateLink({
   );
 }
 
-/** The Git footer before a check, while Check again runs, and after it finds nothing. */
 type GitFooter = 'ready' | 'checking' | 'empty';
 
 function alreadyHaveGit(
@@ -301,10 +303,6 @@ function alreadyHaveGit(
   );
 }
 
-/**
- * Check again for real: the foot crossfades to "Checking…", which shimmers
- * for 1.5s, then to "Couldn’t find Git. Browse"; Browse starts over.
- */
 function CheckAgainSpecimen(): JSX.Element {
   const [footer, setFooter] = useState<GitFooter>('ready');
   const check = (): void => {
@@ -320,7 +318,6 @@ function CheckAgainSpecimen(): JSX.Element {
         titleId="lab-git-check-again"
         title="Install Git"
         description="Unstoppable Code needs Git to work with your projects. Apple installs it for free in a few minutes."
-        // Install is off while Check again runs, as in the app.
         actions={installButton(footer === 'checking')}
         footer={alreadyHaveGit(footer, check, (): void => setFooter('ready'))}
       />
@@ -336,7 +333,6 @@ function installButton(disabled: boolean): JSX.Element {
   );
 }
 
-/** The Git step's states, with their controls, as the app shows them. */
 const GATES: readonly {
   readonly label: string;
   readonly mark: GitMark;
@@ -412,10 +408,6 @@ const ROLES: readonly ChoiceBubble[] = [
   { id: 'write', label: 'Writing', icon: PencilIcon },
 ];
 
-/**
- * The first-job step's tuning (CAN-10444): livelier drift, and an entrance
- * that blooms out of the middle. Replay restarts the entrance.
- */
 const LIVELY_TUNING: Partial<BubbleTuning> = {
   drift: 26,
   swirl: 0.16,
@@ -473,7 +465,6 @@ const SYNC_OFF: DataChoicesActivityValue = {
 };
 const ORGANIZATION_LOCK = 'Turned off by Acme';
 
-/** The welcome step's points, the last two of them the data choices. */
 function WelcomePointsSpecimen({
   id,
   usage = USAGE_ON,
@@ -515,10 +506,6 @@ function WelcomePointsSpecimen({
   );
 }
 
-/**
- * The dialog itself, opened inside its cell: a step (card and section), or
- * the narrow Git gate. Its button closes it, since nothing else can.
- */
 function DialogSpecimen({ gate }: { readonly gate: boolean }): JSX.Element {
   const [open, setOpen] = useState(false);
   const titleId = useId();
@@ -572,11 +559,6 @@ function DialogSpecimen({ gate }: { readonly gate: boolean }): JSX.Element {
   );
 }
 
-/**
- * First run's split-step onboarding parts: agent rows, the project list,
- * step dots, the Git step, the role bubbles, the welcome picture, the
- * welcome points with their data choices, and the dialog that holds them.
- */
 export function OnboardingSpecimen(): JSX.Element {
   return (
     <SpecimenPanel>
@@ -708,7 +690,7 @@ export function OnboardingSpecimen(): JSX.Element {
         <SpecimenCell label="Role bubbles: first-job tuning, entrance, none picked">
           <RolesSpecimen initial={null} tuning={LIVELY_TUNING} />
         </SpecimenCell>
-        <SpecimenCell label="Welcome picture: the app in the other color mode">
+        <SpecimenCell label="Welcome picture in the current color mode">
           <div className="h-140 w-96 overflow-hidden">
             <OnboardingWelcomeScene />
           </div>

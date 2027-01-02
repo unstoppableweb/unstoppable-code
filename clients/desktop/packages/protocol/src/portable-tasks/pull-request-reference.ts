@@ -1,8 +1,3 @@
-/**
- * Browser-safe pull request reference parsing shared by desktop and web.
- * Home detection is intentionally permissive; watch/status inputs stay strict.
- */
-
 export interface ParsedPullRequestReference {
   owner?: string;
   repo?: string;
@@ -40,7 +35,6 @@ function isPositiveSafeInteger(value: string): number | null {
   return Number.isSafeInteger(number) && number > 0 ? number : null;
 }
 
-/** Positive integer of at most ten digits, from a number or decimal string. */
 export function normalizeGitHubPullRequestNumber(
   value: unknown,
 ): number | null {
@@ -105,7 +99,6 @@ export function normalizeRepositoryParts(
   return `${decodedOwner.toLowerCase()}/${repo.toLowerCase()}`;
 }
 
-/** Lowercased GitHub owner and repository, or null when either is invalid. */
 export function normalizeGitHubRepositoryIdentity(
   owner: unknown,
   repo: unknown,
@@ -119,7 +112,6 @@ export function normalizeGitHubRepositoryIdentity(
     : { owner: normalizedOwner, repo: normalizedRepo };
 }
 
-/** Normalize an owner/repository slug or a canonical GitHub repository URL. */
 export function normalizeGitHubRepositoryReference(
   value: unknown,
 ): string | null {
@@ -196,7 +188,6 @@ function homeRepositoryFromUrl(
   return { owner, repo };
 }
 
-/** Shared URL core with policy-specific acceptance and canonicalization rules. */
 function parsePullRequestUrlCore(
   input: string,
   policy: PullRequestUrlPolicy,
@@ -281,7 +272,6 @@ function legacyHomeUrls(input: string): string[] {
   return urls;
 }
 
-/** Home-detection policy: embedded URLs, HTTP URLs and bare numbers are accepted. */
 export function parseHomePullRequestReference(
   input: string,
 ): ParsedPullRequestReference | null {
@@ -299,10 +289,8 @@ export function parseHomePullRequestReference(
   return number ? { number } : null;
 }
 
-/** Backward-compatible name for Home detection consumers. */
 export const parsePullRequestReference = parseHomePullRequestReference;
 
-/** Strict watch/status policy: canonical HTTPS URL or owner/repository#number. */
 export function parseStrictGitHubPullRequestReference(
   reference: unknown,
 ): ParseGitHubPullRequestReferenceResult {
@@ -345,11 +333,9 @@ export function parseStrictGitHubPullRequestReference(
       };
 }
 
-/** Backward-compatible name for strict watch/status consumers. */
 export const parseGitHubPullRequestReference =
   parseStrictGitHubPullRequestReference;
 
-/** True for a GitHub.com pull request URL; used to redirect misfiled run items. */
 export function isGitHubPullRequestUrl(value: unknown): boolean {
   return (
     typeof value === 'string' &&
@@ -358,10 +344,6 @@ export function isGitHubPullRequestUrl(value: unknown): boolean {
   );
 }
 
-/**
- * Parse a task-facing PR reference. Owner/repository identities are normalized
- * to lowercase so callers can match the repository case-insensitively.
- */
 export function parseTaskPullRequestReference(
   reference: unknown,
 ): ParsedTaskPullRequestReference | null {

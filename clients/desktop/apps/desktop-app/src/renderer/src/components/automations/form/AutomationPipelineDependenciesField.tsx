@@ -15,11 +15,6 @@ interface AutomationPipelineDependenciesFieldProps {
   onChange: (next: AutomationPipelineDependency[]) => void;
 }
 
-/**
- * The local pipelines a prompt automation runs. The prompt names them for
- * the agent; this list makes sure a share packages them even when the
- * prompt only mentions them by name. Lists the user's own pipelines.
- */
 export function AutomationPipelineDependenciesField({
   value,
   disabled,

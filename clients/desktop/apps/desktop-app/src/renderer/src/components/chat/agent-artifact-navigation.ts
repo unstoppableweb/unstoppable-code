@@ -1,8 +1,15 @@
-import type { AgentArtifactNavigationRequest } from '@canopy/desktop-shared/types';
+import type { AppNavigationRequest } from '@canopy/desktop-shared/types';
 import { normalizeCapabilityHttpsUrl } from '@canopy/protocol/agent-artifacts';
 import { unifiedEntryIdForRef } from '@canopy/ui-app/capability';
+import { requestDecisionFocus } from '@canopy/ui-app/bots/decisions';
 import { requestAgentEditor } from '@/lib/agents/agent-editor-request';
 import { useNavigationStore } from '@/stores/navigationStore';
+import {
+  failureDetails,
+  raiseActionFailure,
+  type ActionFailureInput,
+  type ActionFailurePlace,
+} from '@/stores/actionFailureStore';
 import { useGitHubStore } from '@/stores/githubStore';
 import { detectChatStoreSurface } from '@/stores/chat/surface';
 import { openPipelineExecutionFromUi } from '@/lib/panels/open-pipeline-execution';
@@ -10,12 +17,37 @@ import { readRemoteControlContext } from '@/stores/remoteControlStore';
 import { useChatStore } from '@/stores/chatStore';
 import { openChatTurnDestination } from '@/components/automations/resolveAutomationRunDestination';
 
+const OPEN_FAILED = "Couldn't open this item.";
+
+export function raiseCardFailure(
+  origin: ActionFailurePlace | undefined,
+  failure: ActionFailureInput,
+): void {
+  if (origin !== undefined) {
+    raiseActionFailure(origin, failure);
+    return;
+  }
+  const { message, details, caught } = failure;
+  useGitHubStore.getState().addToast(message, 'error', undefined, {
+    ...(caught === undefined ? {} : { caught }),
+    ...(details ? { copyDetails: details } : {}),
+  });
+}
+
 export async function openAgentArtifactNavigation(
-  target: AgentArtifactNavigationRequest,
+  target: AppNavigationRequest,
+  origin?: ActionFailurePlace,
 ): Promise<void> {
+  const reportFailure = (
+    reason: Pick<ActionFailureInput, 'caught' | 'details'>,
+  ): void =>
+    raiseCardFailure(origin, {
+      source: 'agent-artifact-open',
+      message: OPEN_FAILED,
+      ...reason,
+      retry: () => openAgentArtifactNavigation(target, origin),
+    });
   try {
-    // A window showing another computer cannot use that computer's browser
-    // channels; its own link handler opens the page on this computer.
     if (
       target.kind === 'github_workflow_run' &&
       readRemoteControlContext().mode === 'remote'
@@ -26,7 +58,7 @@ export async function openAgentArtifactNavigation(
     if (detectChatStoreSurface() === 'app-advisor') {
       const response = await window.api.appAdvisor.openAgentArtifact(target);
       if (!response.ok) {
-        useGitHubStore.getState().addToast(response.error.message, 'error');
+        reportFailure({ details: response.error.message });
       }
       return;
     }
@@ -64,8 +96,6 @@ export async function openAgentArtifactNavigation(
             pipelineId: target.pipelineId,
             cwd,
             filePath: pipeline.filePath,
-            // Its checkout, so its assistant has the project workflow's own
-            // chats wherever it is opened from (phase 01g2).
             worktree: {
               projectId: target.projectId,
               worktreeId: target.worktreeId,
@@ -84,8 +114,6 @@ export async function openAgentArtifactNavigation(
         return;
       }
       case 'pipeline_execution':
-        // The run's own panel in its owner's layout; the receipt's owner is a
-        // hint the opener checks against the run. Failures are toasted there.
         await openPipelineExecutionFromUi({
           executionId: target.executionId,
           owner: { projectId: target.projectId, worktreeId: target.worktreeId },
@@ -93,8 +121,6 @@ export async function openAgentArtifactNavigation(
         });
         return;
       case 'worktree_chat':
-        // Opens what main's artifact route dispatches for a card in the
-        // Orchestrator view: the named chat, or the Task on the main page.
         if (target.chatId !== undefined) {
           const result = await openChatTurnDestination({
             projectId: target.projectId,
@@ -146,25 +172,19 @@ export async function openAgentArtifactNavigation(
         return;
       }
       case 'external_url': {
-        // Opened in the browser only after the same HTTPS checks the receipt
-        // passed; nothing is fetched here.
         const url = normalizeCapabilityHttpsUrl(target.url);
         if (!url) throw new Error('This link cannot be opened.');
         await window.api.browser.openLink({ url });
         return;
       }
       case 'github_workflow_run':
-        // No in-app destination: GitHub's own run page opens in the browser.
         await window.api.browser.openLink({ url: target.htmlUrl });
+        return;
+      case 'bot_decision':
+        requestDecisionFocus({ decisionId: target.decisionId });
+        navigation.navigate('decisions');
     }
   } catch (cause) {
-    useGitHubStore
-      .getState()
-      .addToast(
-        cause instanceof Error ? cause.message : 'Unable to open artifact.',
-        'error',
-        undefined,
-        { caught: cause },
-      );
+    reportFailure(failureDetails(cause));
   }
 }

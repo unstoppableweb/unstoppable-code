@@ -6,34 +6,23 @@ import { Heading } from '../../primitives/Heading';
 
 export interface PanelEmptyGroupCatalogEntry {
   readonly key: string;
-  /** Text, or text with a replay-blocked name in it. */
   readonly label: ReactNode;
   readonly icon: ReactNode;
   readonly onActivate: () => void;
   readonly testId?: string;
   readonly disabled?: boolean;
-  /** Shows a spinner in place of the icon while the panel is being created. */
   readonly busy?: boolean;
 }
 
 export interface PanelEmptyGroupCatalogProps {
   readonly title: string;
   readonly entries: readonly PanelEmptyGroupCatalogEntry[];
-  /** Opens the group's full add menu, for what the short list leaves out. */
   readonly onMore?: () => void;
-  /**
-   * The open add menu, rendered inside the More row so it opens from that
-   * row rather than from the group's `+`.
-   */
   readonly moreMenu?: ReactNode;
   readonly moreLabel?: string;
   readonly testId?: string;
 }
 
-/**
- * An empty panel group's starting point: what can be opened there, one row
- * per surface, so the group explains itself instead of showing a blank area.
- */
 export function PanelEmptyGroupCatalog({
   title,
   entries,

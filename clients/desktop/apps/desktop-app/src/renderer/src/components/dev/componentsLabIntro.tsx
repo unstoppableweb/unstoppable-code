@@ -30,14 +30,6 @@ import { brand } from '@/lib/brand';
 import { COMPONENTS_LAB_ENTRIES } from './componentsLabCatalog';
 import { COMPONENTS_LAB_PAGES } from './componentsLabPages';
 
-/**
- * The lab's introduction: a bento of tiles on the shell, 4px apart as the
- * content card sits 4px from the shell's edge. The title tile sits in the
- * middle; around it, one tile per page shows that page's component itself,
- * live and at its real size, over the page's name. The stages (the scripted
- * windows) stay on the sheets.
- */
-
 const noop = (): void => undefined;
 
 function ButtonTile(): JSX.Element {
@@ -283,7 +275,6 @@ function TableTile(): JSX.Element {
 }
 
 interface TileSpec {
-  /** The page the tile opens, by its id in `componentsLabPages.ts`. */
   readonly pageId: string;
   readonly wide?: boolean;
   readonly Sample: () => JSX.Element;

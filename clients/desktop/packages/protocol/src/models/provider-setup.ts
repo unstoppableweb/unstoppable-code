@@ -1,32 +1,9 @@
-/**
- * Why each managed-runtime provider is or isn't ready, for Remote Control
- * pickers (`RemoteControlChatProviderAvailability.setup`). Without it, a
- * provider whose rows come only from discovery (Antigravity, Copilot,
- * OpenCode) disappears from a remote picker with no reason, and Cursor's
- * placeholder row asks for a connect the host cannot do.
- *
- * Projections read this synchronously and never wait on it. The facts come
- * from cheap reads (pinned runtime metadata, the managed install check and
- * preferences); nothing here launches a provider, signs in or discovers
- * models. Nothing is read until the first remote session attaches; from
- * then, a read refreshes in the background at most once a minute, and after
- * a model catalog change at most every ten seconds.
- * When an answer changes, {@link publishProviderSetupProjections} pushes it:
- * controllers re-read their projections on the session-stale push.
- */
 export interface ProviderSetupFacts {
-  /** This host's platform and architecture have a pinned runtime. */
   supported?: boolean;
-  /** The managed runtime (or, for Antigravity, a verified copy) is present. */
   installed?: boolean;
-  /** The person connected it, or has not turned it off. */
   enabled?: boolean | 'unreadable';
 }
 
-/**
- * Most specific reason first. `available` is the provider's projected
- * availability, which already folds in sign-in and discovery.
- */
 export function deriveProviderSetupState(input: {
   available: boolean | undefined;
   signInRequired?: boolean;

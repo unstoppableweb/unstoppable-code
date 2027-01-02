@@ -8,7 +8,6 @@ import {
   useWorkspaceContextStore,
 } from '@/stores/workspaceContextStore';
 
-/** Preserve the existing list until organization scoping is enabled and hydrated. */
 export function useSidebarScopingContext(): WorkspaceContext | undefined {
   const enabled = useCanopyOrgProjectsEnabled();
   const context = useWorkspaceContext();
@@ -16,7 +15,6 @@ export function useSidebarScopingContext(): WorkspaceContext | undefined {
   return enabled && hydrated ? context : undefined;
 }
 
-/** Read the same scoping rule outside React, including during page cleanup. */
 export function getSidebarScopingContext(): WorkspaceContext | undefined {
   const enabled = organizationProjectsAvailable();
   const { state, hydrated } = useWorkspaceContextStore.getState();

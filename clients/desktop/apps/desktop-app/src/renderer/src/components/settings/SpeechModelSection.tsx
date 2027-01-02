@@ -7,25 +7,13 @@ import {
 } from '@/hooks/useSpeechModelStatus';
 import { SettingsRow } from './SettingsLayout';
 
-/**
- * The speech model dictation and voice mode recognize speech with (CAN-7231),
- * as the row under the Dictation switch: its state, a download with
- * progress, and "Remove speech model". Hosts with no feature that needs it
- * report `unsupported`, and the row renders nothing.
- */
 export function SpeechModelRow({
   onInstalledChange,
   feature = 'Dictation',
 }: {
-  /** Called when the model becomes installed or stops being installed. */
   readonly onInstalledChange?: () => void;
-  /**
-   * The feature the row says needs the model: dictation, or voice mode on
-   * the Voice tab where dictation doesn't run (CAN-8467).
-   */
   readonly feature?: 'Dictation' | 'Voice mode';
 }): JSX.Element | null {
-  // Polls only once the first read says this host manages a model.
   const [managed, setManaged] = useState(false);
   const { status, readError, busy, actionError, act } = useSpeechModelStatus({
     fetchOnMount: true,
@@ -35,8 +23,6 @@ export function SpeechModelRow({
     setManaged(status !== null && status.state !== 'unsupported');
   }, [status]);
 
-  // Tell the Dictation row when installation changes, so it re-checks
-  // whether dictation can work.
   const installedNow = status?.state === 'installed';
   const installedBefore = useRef<boolean | null>(null);
   useEffect(() => {
@@ -163,8 +149,6 @@ export function SpeechModelRow({
       }
       break;
   }
-  // Files of an older model, or a partial download a cancel kept, stay until
-  // this model installs; let the person delete them from here too.
   if (
     status.extraFilesStored &&
     (status.state === 'notInstalled' || status.state === 'failed')

@@ -1,20 +1,9 @@
 import { isRecord } from '../w5/commit-log/is-record';
 import type { PreferencesDocument } from './document';
 
-/*
- * The usage-data consent journal around a preferences document (CAN-7956):
- * the write-ahead record of revoked usage-data flows, so a revocation holds
- * through a failed save and a last-good recovery. Electron main's in-process
- * writer keeps its own copy (`usage-data-consent-document.ts`) until F3
- * deletes that writer; the usage-data keys are injected because their list
- * lives in execution-engine.
- */
-
 export interface ConsentJournal<K extends string> {
-  /** Denied keys; an unreadable journal denies every key. */
   read(): Promise<readonly K[]>;
   write(denied: readonly K[]): Promise<void>;
-  /** Applies denials to the live usage-data policy before anything is written. */
   deny(denied: readonly K[]): void;
 }
 
@@ -25,7 +14,6 @@ function deniedKeys<K extends string>(
   return usageDataKeys.filter((key) => isRecord(usage) && usage[key] === false);
 }
 
-/** Records revocations before any primary-save bookkeeping can fail. */
 export async function recordUsageDataRevocations<K extends string>(
   journal: ConsentJournal<K>,
   usageDataKeys: readonly K[],
@@ -51,7 +39,6 @@ function parseDocument(
   return { ...parsed, preferences: parsed.preferences };
 }
 
-/** `document` with journaled revocations applied to every read and save. */
 export function withUsageDataConsentJournal<K extends string>(
   document: PreferencesDocument,
   journal: ConsentJournal<K>,
@@ -63,7 +50,6 @@ export function withUsageDataConsentJournal<K extends string>(
       const text = await document
         .readText(slot)
         .catch(async (error: unknown): Promise<string> => {
-          // A retained revocation is existing consent state, not a fresh profile.
           if (
             slot === 'primary' &&
             isRecord(error) &&
@@ -79,7 +65,6 @@ export function withUsageDataConsentJournal<K extends string>(
       if (slot === 'generation') return text;
       const denied = await journal.read();
       if (!denied.length) return text;
-      // Malformed bytes stay a parse failure the repository recovers from.
       let parsed: ReturnType<typeof parseDocument>;
       try {
         parsed = parseDocument(text);
@@ -106,7 +91,6 @@ export function withUsageDataConsentJournal<K extends string>(
         preferences.usageData,
       );
       await document.install(slot, content);
-      // Never lift a revocation before the allowing primary is durable.
       if (pending.some((key) => !denied.includes(key)))
         await journal.write(denied);
     },

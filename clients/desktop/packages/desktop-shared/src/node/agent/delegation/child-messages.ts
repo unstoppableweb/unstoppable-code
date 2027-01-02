@@ -10,7 +10,6 @@ export interface ManagedChildMessageBroker {
   waitHostMessage(delegationId: string, deliveryId: string): Promise<void>;
 }
 
-/** A queued message whose sender's authority went stale while it waited. */
 export class ChildMessageAdmissionRefusedError extends Error {
   constructor() {
     super('The host message is no longer authorized.');
@@ -18,11 +17,6 @@ export class ChildMessageAdmissionRefusedError extends Error {
   }
 }
 
-/**
- * Serializes trusted host messages addressed to one retained managed child.
- * The broker remains responsible for durable admission and invocation dedupe;
- * this queue only preserves recipient order across independent host sources.
- */
 export class ManagedChildMessageInbox {
   private readonly tails = new Map<string, Promise<void>>();
 
@@ -43,7 +37,6 @@ export class ManagedChildMessageInbox {
     this.tails.set(delegationId, next);
     return prior
       .then(async () => {
-        // Checked after the queue wait, with no await before the broker call.
         if (admit && !admit()) throw new ChildMessageAdmissionRefusedError();
         const broker = this.broker();
         const result = await broker.deliverHostMessage(

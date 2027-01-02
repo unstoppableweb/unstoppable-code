@@ -1,14 +1,4 @@
 import { createHash, randomUUID } from 'node:crypto';
-import {
-  mkdir,
-  open,
-  readFile,
-  readdir,
-  rename,
-  rm,
-  stat,
-  truncate,
-} from 'node:fs/promises';
 import { dirname, join, relative, sep } from 'node:path';
 import {
   PersistedToolOutputReferenceSchema,
@@ -52,7 +42,13 @@ import {
   type ChatScopeSealing,
   type ChatTranscriptRowCodec,
 } from '../chat-scope-file-codec';
+import {
+  confinedFsFor,
+  rethrowConfinementError,
+  type ConfinedFs,
+} from '../confined-fs';
 import { fsyncDirectory } from '../directory-sync';
+import { createdFolderAsRequested } from '../../../created-folder';
 import {
   delegationRegistryJsonFits,
   type DelegationAdmissionRequest,
@@ -66,7 +62,6 @@ import { DelegationRegistryOperationError } from './delegation-registry-error';
 
 const SEGMENT_ENTRY_LIMIT = 64;
 const MAX_METADATA_BYTES = 128 * 1024;
-/** The longest segment line of record JSON, with its newline. */
 const MAX_RECORD_LINE_BYTES = DELEGATION_REGISTRY_MAX_ENTRY_BYTES + 1024;
 const EMPTY_DIGEST = createHash('sha256').update(Buffer.alloc(0)).digest('hex');
 const utf8 = new TextDecoder('utf-8', { fatal: true });
@@ -92,7 +87,6 @@ interface RegistryHead {
   readonly currentSegmentBytes: number;
 }
 
-/** An identity's appended entries, durable in its segments, before its head. */
 interface StagedAppend {
   readonly identity: RegistryIdentity;
   readonly directory: string;
@@ -154,19 +148,10 @@ interface PendingOverlay {
   lastResultIndex?: number;
 }
 
-/**
- * Where one scope's registries live, and how their bytes are stored. Every
- * scope keeps its plaintext files except a sealed workflow scope (phase
- * 01d3d): its segment lines are sealed one record at a time, bound to the
- * segment file and their offset in it, and every other registry file is one
- * whole-file record named by its path under `transcripts`. Offsets, lengths
- * and the head's `currentSegmentBytes` count stored bytes; size limits apply
- * to the record text, with stored sizes allowed the envelope overhead.
- */
 interface RegistryStorage {
   readonly root: string;
+  readonly files: ConfinedFs;
   readonly sealing: ChatScopeSealing;
-  /** The longest stored segment line, with its newline. */
   readonly lineLimit: number;
   readonly segmentLimit: number;
 }
@@ -178,6 +163,7 @@ function registryStorage(root: string): RegistryStorage {
     : MAX_RECORD_LINE_BYTES;
   return {
     root,
+    files: confinedFsFor(root),
     sealing,
     lineLimit,
     segmentLimit: SEGMENT_ENTRY_LIMIT * lineLimit,
@@ -198,7 +184,6 @@ function metadataRecord(
   );
 }
 
-/** A metadata value as the bytes to store: its JSON line, or an envelope of it. */
 function encodeMetadata(
   storage: RegistryStorage,
   path: string,
@@ -210,7 +195,6 @@ function encodeMetadata(
   );
 }
 
-/** The record codec of segment `path`; `undefined` for an unsealed scope. */
 function segmentCodec(
   storage: RegistryStorage,
   chatId: string,
@@ -223,11 +207,6 @@ function segmentCodec(
   );
 }
 
-/**
- * The record JSON of a sealed segment line, without its newline. A line that
- * is blank, not canonical base64, or fails to authenticate where it lies is
- * refused, never skipped.
- */
 async function openSegmentLine(
   codec: ChatTranscriptRowCodec,
   offset: number,
@@ -251,15 +230,12 @@ async function openSegmentLine(
   }
 }
 
-/** One complete segment line: its record JSON, and where it is stored. */
 interface SegmentLine {
   readonly json: string;
   readonly offset: number;
-  /** Stored bytes, with the newline. */
   readonly length: number;
 }
 
-/** A plaintext segment's lines, from its text as each reader decodes it. */
 function* plaintextSegmentLines(text: string): Generator<SegmentLine> {
   const lines = text.split('\n');
   lines.pop();
@@ -271,15 +247,6 @@ function* plaintextSegmentLines(text: string): Generator<SegmentLine> {
   }
 }
 
-/**
- * A sealed segment's lines, found in its stored bytes. Each line is
- * authenticated as the exact bytes stored at its exact offset, never as
- * decoded or re-encoded text: a decoder that strips a byte order mark or
- * maps bytes back to the authenticated ones would accept bytes a direct
- * read refuses. A line is authenticated only when the caller asks for it,
- * so a caller stops at its committed head before reaching the uncommitted
- * tail, which the next append truncates.
- */
 async function* sealedSegmentLines(
   codec: ChatTranscriptRowCodec,
   bytes: Buffer,
@@ -349,7 +316,6 @@ function isSegmentRecord(
 }
 
 export interface DelegationRegistryStoreOptions {
-  /** Read-only journal tail. Effects already appended to this store are ignored. */
   readonly pendingEffects?: (
     chatId: string,
   ) =>
@@ -877,9 +843,11 @@ function assertHead(
     fail('corruption', 'Invalid delegation registry high-water metadata');
 }
 
-/** mkdir -p, then make each created directory's entry durable in its parent. */
-async function mkdirDurable(path: string): Promise<void> {
-  const first = await mkdir(path, { recursive: true });
+async function mkdirDurable(files: ConfinedFs, path: string): Promise<void> {
+  const first = createdFolderAsRequested(
+    path,
+    await files.mkdir(path, { recursive: true }),
+  );
   if (first === undefined) return;
   for (let directory = path; ; directory = dirname(directory)) {
     await fsyncDirectory(dirname(directory));
@@ -887,41 +855,49 @@ async function mkdirDurable(path: string): Promise<void> {
   }
 }
 
-async function writeAtomic(path: string, bytes: Buffer): Promise<void> {
-  await mkdirDurable(dirname(path));
+async function writeAtomic(
+  files: ConfinedFs,
+  path: string,
+  bytes: Buffer,
+): Promise<void> {
+  await mkdirDurable(files, dirname(path));
   const temporary = `${path}.${randomUUID()}.tmp`;
   let renamed = false;
   try {
-    const handle = await open(temporary, 'wx', 0o600);
+    const handle = await files.open(temporary, 'wx', 0o600);
     try {
       await handle.writeFile(bytes);
       await handle.sync();
     } finally {
       await handle.close();
     }
-    await rename(temporary, path);
+    await files.rename(temporary, path);
     renamed = true;
     await fsyncDirectory(dirname(path));
   } finally {
-    if (!renamed) await rm(temporary, { force: true });
+    if (!renamed) await files.rm(temporary, { force: true });
   }
 }
 
-async function writeRebuildable(path: string, bytes: Buffer): Promise<void> {
-  await mkdir(dirname(path), { recursive: true });
+async function writeRebuildable(
+  files: ConfinedFs,
+  path: string,
+  bytes: Buffer,
+): Promise<void> {
+  await files.mkdir(dirname(path), { recursive: true });
   const temporary = `${path}.${randomUUID()}.tmp`;
   let renamed = false;
   try {
-    const handle = await open(temporary, 'wx', 0o600);
+    const handle = await files.open(temporary, 'wx', 0o600);
     try {
       await handle.writeFile(bytes);
     } finally {
       await handle.close();
     }
-    await rename(temporary, path);
+    await files.rename(temporary, path);
     renamed = true;
   } finally {
-    if (!renamed) await rm(temporary, { force: true });
+    if (!renamed) await files.rm(temporary, { force: true });
   }
 }
 
@@ -931,14 +907,12 @@ async function readJson(
 ): Promise<unknown> {
   const record = metadataRecord(storage, path);
   try {
-    const info = await stat(path);
+    const info = await storage.files.stat(path);
     if (info.size > chatScopeRecordStoredLimit(record, MAX_METADATA_BYTES))
       fail('corruption', 'Registry metadata exceeds size limit');
-    const bytes = await readFile(path);
+    const bytes = await storage.files.readFile(path);
     let text: string;
     if (storage.sealing.sealed) {
-      // An authoritative head or manifest that fails to authenticate fails
-      // closed; a locator's caller rebuilds its index from the segments.
       text = await decodeChatScopeRecordText(record, bytes);
       if (Buffer.byteLength(text, 'utf8') > MAX_METADATA_BYTES)
         fail('corruption', 'Registry metadata exceeds size limit');
@@ -946,11 +920,25 @@ async function readJson(
     const parsed: unknown = JSON.parse(text);
     return parsed;
   } catch (error) {
+    rethrowConfinementError(error);
     if (isRecord(error) && error.code === 'ENOENT') return undefined;
     if (error instanceof DelegationRegistryOperationError) throw error;
     if (isChatScopeSecureStorageUnavailable(error))
       fail('storage_failure', 'Workflow chat storage is unavailable');
     fail('corruption', 'Invalid registry metadata');
+  }
+}
+
+async function readSegment(
+  storage: RegistryStorage,
+  path: string,
+  missing: string,
+): Promise<Buffer> {
+  try {
+    return await storage.files.readFile(path);
+  } catch (error) {
+    rethrowConfinementError(error);
+    return fail('corruption', missing);
   }
 }
 
@@ -1022,15 +1010,9 @@ function sameGenerationIdentity(
   );
 }
 
-/**
- * Append-only per-chat / per-delegation registry journal. Segments are bounded
- * to 64 entries; point locators and high-water metadata are independently
- * replaceable and rebuildable from those segments.
- */
 export class DelegationRegistryStore {
   private readonly heads = new Map<string, RegistryHead>();
   private readonly locks = new Map<string, Promise<void>>();
-  /** Authoritative until checkpoint; deliberately separate from the 64-head cache. */
   private readonly overlays = new Map<string, PendingOverlay>();
   private readonly replayLoads = new Map<string, Promise<void>>();
   private readonly indexed = new Map<string, true>();
@@ -1044,7 +1026,6 @@ export class DelegationRegistryStore {
     this.storage = registryStorage(transcriptsRoot);
   }
 
-  /** Drops every cached entry of a chat whose registry tree was removed. */
   public forgetChat(chatId: string): void {
     const caches: ReadonlyArray<{
       keys(): IterableIterator<string>;
@@ -1087,7 +1068,9 @@ export class DelegationRegistryStore {
     const parsed = await readJson(this.storage, join(directory, 'head.json'));
     if (parsed === undefined) {
       try {
-        const names = await readdir(join(directory, 'segments'));
+        const names = await this.storage.files.readdir(
+          join(directory, 'segments'),
+        );
         if (names.length > 0)
           fail('corruption', 'Registry segments have no high-water metadata');
       } catch (error) {
@@ -1445,7 +1428,6 @@ export class DelegationRegistryStore {
     }
   }
 
-  /** Holds every identity's lock, taken in one fixed order. */
   private serializeAll<T>(
     identities: readonly RegistryIdentity[],
     operation: () => Promise<T>,
@@ -1471,7 +1453,8 @@ export class DelegationRegistryStore {
         this.storage,
         indexPath(directory, category, key),
       );
-    } catch {
+    } catch (error) {
+      rethrowConfinementError(error);
       parsed = undefined;
     }
     if (isLocator(parsed, this.storage) && parsed.sequence <= head.highWater)
@@ -1501,8 +1484,10 @@ export class DelegationRegistryStore {
       for (let segment = 0; expectedSequence <= head.highWater; segment += 1) {
         const path = segmentPath(directory, segment);
         const codec = segmentCodec(this.storage, identity.chatId, path);
-        const bytes = await readFile(path).catch(() =>
-          fail('corruption', 'Missing committed registry segment'),
+        const bytes = await readSegment(
+          this.storage,
+          path,
+          'Missing committed registry segment',
         );
         if (bytes.length > this.storage.segmentLimit)
           fail('corruption', 'Registry segment exceeds bounded size');
@@ -1588,8 +1573,6 @@ export class DelegationRegistryStore {
           }
           previousDigest = value.entriesSha256;
           expectedSequence += 1;
-          // Stop before the next line is read: bytes past the committed head
-          // are an uncommitted tail, never authenticated or parsed here.
           if (expectedSequence > head.highWater) break;
         }
       }
@@ -1624,8 +1607,9 @@ export class DelegationRegistryStore {
     const codec = segmentCodec(this.storage, identity.chatId, path);
     let handle;
     try {
-      handle = await open(path, 'r');
-    } catch {
+      handle = await this.storage.files.open(path, 'r');
+    } catch (error) {
+      rethrowConfinementError(error);
       return fail('corruption', 'Missing delegation registry segment');
     }
     try {
@@ -1668,6 +1652,7 @@ export class DelegationRegistryStore {
   ): Promise<void> {
     const path = indexPath(directory, category, key);
     await writeRebuildable(
+      this.storage.files,
       path,
       await encodeMetadata(this.storage, path, locator),
     );
@@ -1686,17 +1671,14 @@ export class DelegationRegistryStore {
     });
   }
 
-  /**
-   * Make an identity's new entries durable in its segments and index them,
-   * without publishing its head. Undefined when every effect is stored.
-   */
   private async stageAppend(
     identity: RegistryIdentity,
     effects: readonly DelegationRegistryJournalEffect[],
   ): Promise<StagedAppend | undefined> {
     const directory = identityRoot(this.transcriptsRoot, identity);
-    let nextHead = await this.loadHead(identity);
-    await this.rebuildIndexes(identity, nextHead);
+    const storedHead = await this.loadHead(identity);
+    let nextHead = storedHead;
+    await this.rebuildIndexes(identity, storedHead);
     const indexedEffects: Array<{
       effect: DelegationRegistryJournalEffect;
       locator: Locator;
@@ -1715,7 +1697,7 @@ export class DelegationRegistryStore {
           identity,
           'receipt',
           receiptLocatorKey(effect.entry),
-          nextHead,
+          storedHead,
         );
         if (prior) {
           if (
@@ -1731,7 +1713,7 @@ export class DelegationRegistryStore {
           identity,
           'generation',
           generationLocatorKey(effect.entry.runGeneration),
-          nextHead,
+          storedHead,
         );
         if (existing) {
           if (!sameGenerationIdentity(existing, effect.entry))
@@ -1746,19 +1728,19 @@ export class DelegationRegistryStore {
           identity,
           'result',
           resultLocatorKey(effect.entry.resultIndex),
-          nextHead,
+          storedHead,
         );
         const bySettlement = await this.readByLocator(
           identity,
           'settlement',
           settlementLocatorKey(effect.entry.settlementKey),
-          nextHead,
+          storedHead,
         );
         const byGeneration = await this.readByLocator(
           identity,
           'result-generation',
           generationLocatorKey(effect.entry.runGeneration),
-          nextHead,
+          storedHead,
         );
         const prior = byIndex ?? bySettlement ?? byGeneration;
         if (prior) {
@@ -1792,7 +1774,7 @@ export class DelegationRegistryStore {
             identity,
             'admission',
             key,
-            nextHead,
+            storedHead,
           );
           if (!existing) continue;
           if (
@@ -1881,29 +1863,33 @@ export class DelegationRegistryStore {
       };
     }
 
-    if (indexedEffects.length === 0) return undefined;
-    // Segments never exist without a head: a crash before the final head
-    // leaves high-water 0, and recovery replays the journal over it.
+    if (indexedEffects.length === 0) {
+      await fsyncDirectory(directory);
+      return undefined;
+    }
     const publishedHead = await this.loadHead(identity);
     if (publishedHead.highWater === 0) {
       const headPath = join(directory, 'head.json');
       await writeAtomic(
+        this.storage.files,
         headPath,
         await encodeMetadata(this.storage, headPath, publishedHead),
       );
     }
-    await mkdirDurable(join(directory, 'segments'));
+    await mkdirDurable(this.storage.files, join(directory, 'segments'));
     let createdSegment = false;
     for (const [segment, batch] of Array.from(segmentChunks.entries())) {
       const path = segmentPath(directory, segment);
-      await truncate(path, batch.offset).catch((error: unknown) => {
-        if (isRecord(error) && error.code === 'ENOENT') {
-          createdSegment = true;
-          return;
-        }
-        throw error;
-      });
-      const handle = await open(path, 'a', 0o600);
+      await this.storage.files
+        .truncate(path, batch.offset)
+        .catch((error: unknown) => {
+          if (isRecord(error) && error.code === 'ENOENT') {
+            createdSegment = true;
+            return;
+          }
+          throw error;
+        });
+      const handle = await this.storage.files.open(path, 'a', 0o600);
       try {
         await handle.write(Buffer.concat(batch.chunks));
         await handle.sync();
@@ -1911,7 +1897,6 @@ export class DelegationRegistryStore {
         await handle.close();
       }
     }
-    // A head may reference a new segment only once its entry is durable.
     if (createdSegment) await fsyncDirectory(join(directory, 'segments'));
     for (const indexed of indexedEffects)
       await this.indexEffect(
@@ -1924,13 +1909,6 @@ export class DelegationRegistryStore {
     return { identity, directory, appendedEffects, nextHead };
   }
 
-  /**
-   * Publish staged appends of one chat: its manifest once, then each head.
-   * The manifest is never behind a published head, so a replay that finds
-   * an effect already stored never leaves the snapshot digest unchanged.
-   * A crash after the manifest folds the replayed effects in again, as a
-   * crash between one identity's manifest and head always could.
-   */
   private async publishStaged(
     chatId: string,
     staged: readonly StagedAppend[],
@@ -1945,6 +1923,7 @@ export class DelegationRegistryStore {
       staged.map(async ({ identity, directory, nextHead }) => {
         const headPath = join(directory, 'head.json');
         await writeAtomic(
+          this.storage.files,
           headPath,
           await encodeMetadata(this.storage, headPath, nextHead),
         );
@@ -2067,7 +2046,11 @@ export class DelegationRegistryStore {
       revision: revision + effects.length,
       digest,
     };
-    await writeAtomic(path, await encodeMetadata(this.storage, path, manifest));
+    await writeAtomic(
+      this.storage.files,
+      path,
+      await encodeMetadata(this.storage, path, manifest),
+    );
   }
 
   private async readByLocator(
@@ -2155,7 +2138,7 @@ export class DelegationRegistryStore {
     const directory = identityRoot(this.transcriptsRoot, identity);
     const indexDirectory = join(directory, 'index');
     try {
-      await stat(indexDirectory);
+      await this.storage.files.stat(indexDirectory);
       rememberBounded(this.indexed, identityKeyValue, true);
       return;
     } catch (error) {
@@ -2172,8 +2155,10 @@ export class DelegationRegistryStore {
     for (let segment = 0; expectedSequence <= head.highWater; segment += 1) {
       const path = segmentPath(directory, segment);
       const codec = segmentCodec(this.storage, identity.chatId, path);
-      const bytes = await readFile(path).catch(() =>
-        fail('corruption', 'Missing delegation registry segment'),
+      const bytes = await readSegment(
+        this.storage,
+        path,
+        'Missing delegation registry segment',
       );
       if (bytes.length > this.storage.segmentLimit)
         fail('corruption', 'Registry segment exceeds bounded size');
@@ -2214,7 +2199,6 @@ export class DelegationRegistryStore {
           generationsSeen += 1;
         previousDigest = nextDigest;
         expectedSequence += 1;
-        // As in `readOnlyIndex`: nothing past the committed head is read.
         if (expectedSequence > head.highWater) break;
       }
     }
@@ -2258,15 +2242,9 @@ export class DelegationRegistryStore {
       throw error;
     }
     this.overlays.delete(key);
-    await this.writeCheckpointFile(checkpoint);
     return checkpoint;
   }
 
-  /**
-   * Checkpoint several identities of one chat together: their segments and
-   * indexes in parallel, the chat manifest once, then their heads (see
-   * `publishStaged`). Validation and failure handling match `checkpoint`.
-   */
   public async checkpointChat(
     checkpoints: readonly DelegationRegistryCheckpoint[],
   ): Promise<void> {
@@ -2302,7 +2280,6 @@ export class DelegationRegistryStore {
             ),
           );
           const staged: StagedAppend[] = [];
-          // Every identity has stopped writing before a failure propagates.
           for (const result of settled) {
             if (result.status === 'rejected') throw result.reason;
             if (result.value) staged.push(result.value);
@@ -2317,11 +2294,6 @@ export class DelegationRegistryStore {
     }
     for (const { checkpoint } of work)
       this.overlays.delete(identityKey(checkpoint.identity));
-    const written = await Promise.allSettled(
-      work.map(({ checkpoint }) => this.writeCheckpointFile(checkpoint)),
-    );
-    for (const result of written)
-      if (result.status === 'rejected') throw result.reason;
   }
 
   private async assertCheckpoint(
@@ -2347,7 +2319,6 @@ export class DelegationRegistryStore {
       );
   }
 
-  /** After a failed checkpoint, keep only the effects its head did not take. */
   private async retainUncommitted(
     identity: RegistryIdentity,
     pending: readonly DelegationRegistryJournalEffect[],
@@ -2374,18 +2345,6 @@ export class DelegationRegistryStore {
     overlay.lastResultIndex = undefined;
     for (const effect of remaining)
       this.addOverlayEffect(overlay, effect, currentHead);
-  }
-
-  private async writeCheckpointFile(
-    checkpoint: DelegationRegistryCheckpoint,
-  ): Promise<void> {
-    const directory = identityRoot(this.transcriptsRoot, checkpoint.identity);
-    await mkdir(directory, { recursive: true });
-    const path = join(directory, 'checkpoint.json');
-    await writeAtomic(
-      path,
-      await encodeMetadata(this.storage, path, checkpoint),
-    );
   }
 
   public async receipt(
@@ -2823,10 +2782,6 @@ export async function* enumerateDelegationRegistryAnswerReferences(
     if (reference) yield reference;
 }
 
-/**
- * Every committed record, in order: its answer reference, or null when it
- * has none, so a bounded caller can charge records that yield nothing.
- */
 export async function* scanDelegationRegistryAnswerReferences(
   transcriptsRoot: string,
   chatId: string,
@@ -2847,7 +2802,7 @@ async function* committedRegistryEffects(
   const root = chatRoot(transcriptsRoot, chatId);
   let delegationDirs: string[];
   try {
-    delegationDirs = await readdir(root);
+    delegationDirs = await storage.files.readdir(root);
   } catch (error) {
     if (isRecord(error) && error.code === 'ENOENT') return;
     throw error;
@@ -2889,12 +2844,11 @@ async function* committedRegistryEffects(
     ) {
       const path = segmentPath(directory, segment);
       const codec = segmentCodec(storage, chatId, path);
-      let bytes: Buffer;
-      try {
-        bytes = await readFile(path);
-      } catch {
-        return fail('corruption', 'Missing committed registry segment');
-      }
+      const bytes = await readSegment(
+        storage,
+        path,
+        'Missing committed registry segment',
+      );
       if (bytes.length > storage.segmentLimit)
         fail('corruption', 'Registry segment exceeds bounded size');
       let offset = 0;
@@ -2936,9 +2890,6 @@ async function* committedRegistryEffects(
   }
 }
 
-/** Rebuild a private captured registry only when a projected physical child log
- * changes a recorded result. Logical settlement keys/digests, admissions and
- * all other effects are replayed unchanged by the normal checkpoint writer. */
 export async function projectCapturedRegistryResults(
   sourceRoot: string,
   capturedRoot: string,
@@ -2958,7 +2909,10 @@ export async function projectCapturedRegistryResults(
     }
   }
   if (!changed) return;
-  await rm(chatRoot(capturedRoot, chatId), { recursive: true, force: true });
+  await confinedFsFor(capturedRoot).rm(chatRoot(capturedRoot, chatId), {
+    recursive: true,
+    force: true,
+  });
   const registry = new DelegationRegistryStore(capturedRoot);
   const identities = new Map<string, RegistryIdentity>();
   const pending: DelegationRegistryJournalEffect[] = [];

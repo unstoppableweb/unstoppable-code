@@ -1,25 +1,9 @@
 import { closeSync, mkdirSync, openSync, writeSync } from 'node:fs';
 import path from 'node:path';
 
-/*
- * The cost index's performance fixture: audit day files shaped like a
- * developer machine's history, where the observability service writes them
- * (`{data dir}/agent-observability/audit/<UTC day>.jsonl`). A day measured on
- * one such machine held about 67,000 lines of about 1 KB: roughly 99% repeated
- * `worktree_summary` upserts of about 200 ids, and about 370 chat turns across
- * 14 scopes. The cost index reads every line: each summary is an entry-summary
- * helper record that replaces the last one with its id, so the summaries are
- * most of its reading and upsert work. Both sides of a comparison get the same
- * files; a build without the cost index leaves them to observability.
- */
-
-/** Distinct summary ids a day's upserts cycle through. */
 const SUMMARY_IDS_PER_DAY = 200;
-/** Chats each fixture scope's turns are spread over. */
 const CHATS_PER_SCOPE = 12;
-/** Worktrees other than the measured one that also record turns. */
 const OTHER_SCOPES = 4;
-/** Lines buffered before each write. */
 const WRITE_BATCH_LINES = 1_000;
 
 const TOOL_COUNT_KEYS = Object.freeze([
@@ -54,14 +38,12 @@ function toolCounts(seed) {
   return counts;
 }
 
-/** The UTC day `daysAgo` days before `now`, as `YYYY-MM-DD`. */
 function utcDay(now, daysAgo) {
   const date = new Date(now);
   date.setUTCDate(date.getUTCDate() - daysAgo);
   return date.toISOString().slice(0, 10);
 }
 
-/** An ISO time on `day`, `offsetMs` after its midnight, never after `now`. */
 function timeOn(day, offsetMs, now) {
   const at = Date.parse(`${day}T00:00:00.000Z`) + offsetMs;
   return new Date(Math.min(at, now - 1_000)).toISOString();
@@ -145,10 +127,6 @@ function chatTurnLine({
   });
 }
 
-/**
- * One day's lines in write order: summary upserts, with each chat turn
- * written once when it starts and again when it ends, as the service does.
- */
 function* dayLines({
   workspaceId,
   worktreeIds,
@@ -211,19 +189,6 @@ function writeDay(filePath, lines) {
   return { bytes, lines: count };
 }
 
-/**
- * Writes `days` audit day files ending today (UTC). Today's file stops before
- * `now`, so no entry starts in the future. Returns what was written.
- *
- * @param {object} options
- * @param {string} options.userDataDir isolated CANOPY_DATA_DIR
- * @param {string} options.workspaceId the measured workspace
- * @param {string} options.worktreeId the measured worktree
- * @param {number} options.days day files, at most the 7-day default retention
- * @param {number} options.linesPerDay lines per day file
- * @param {number} options.turnsPerDay chat turns per day, each two lines
- * @param {number} [options.now]
- */
 export function seedCostIndexAudit({
   userDataDir,
   workspaceId,
@@ -253,7 +218,6 @@ export function seedCostIndexAudit({
   const files = [];
   let bytes = 0;
   let lines = 0;
-  // Today's file holds the hours already passed, in proportion.
   const todayFraction =
     (now - Date.parse(`${utcDay(now, 0)}T00:00:00.000Z`)) /
     (24 * 60 * 60 * 1_000);

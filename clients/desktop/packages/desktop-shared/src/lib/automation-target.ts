@@ -70,11 +70,12 @@ export function resolveLocalAutomationTargetRequirement(
 
 export function automationTargetMismatchMessage(
   contexts: readonly TargetContext[],
+  botsOn: boolean,
 ): string {
   const labels: Record<TargetContext, string> = {
     cowork: `${CHAT_LABEL} project`,
     worktree: 'Code project',
-    app_advisor: ORCHESTRATOR_LABEL,
+    app_advisor: botsOn ? 'Bot' : ORCHESTRATOR_LABEL,
   };
   return `Edit this workflow and choose a compatible target: ${contexts.map((context) => labels[context]).join(' or ')}.`;
 }

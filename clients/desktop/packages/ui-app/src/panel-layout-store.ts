@@ -1,12 +1,3 @@
-/**
- * Deep-import shim for the shared panel layout store.
- *
- * Desktop consumers import through `@canopy/ui-app/panel-layout-store` so the
- * store's module graph stays limited to the layout-state core instead of
- * evaluating the whole ui-app barrel (heavy chat/shell components) — which
- * matters for renderer chunking and for node-environment jest suites whose
- * import chain reaches the store.
- */
 export {
   findPanelByInstanceKey,
   getActivePanelId,
@@ -15,10 +6,10 @@ export {
   getPanelInstanceKey,
   getPanelLayoutViewModel,
   isAuxPanelLayoutKey,
+  isGroupFoldedForWidth,
   isSingletonPanelKind,
   makeAuxPanelLayoutKey,
   makeWorktreePanelKey,
-  panelTabIndexForShownIndex,
   PRUNABLE_BOUND_PANEL_KINDS,
   pruneInvalidBoundPanelEntries,
   readPanelGroupRevealState,
@@ -45,8 +36,6 @@ export {
   type SplitGroupSeed,
   type WorktreePanelLayout,
 } from './code/panels/panel-layout-store';
-export { rememberChatSideViewOpen } from './code/panels/chat-scoped-collapse';
-export { isTabScopedOut } from './code/panels/panel-chat-scope';
 export {
   CHAT_SIBLING_CONTENT_KINDS,
   createChatSiblingGroupToRight,
@@ -65,3 +54,11 @@ export {
   rebindChatVisualsPanel,
   type OpenChatVisualsPanelRequest,
 } from './code/panels/chat-visuals-panel-open';
+export {
+  createNamedPanelLayouts,
+  type NamedPanelLayouts,
+} from './code/panels/named-panel-layouts';
+export {
+  shownPanelLayout,
+  type IsPanelTabHidden,
+} from './code/panels/shown-panel-layout';

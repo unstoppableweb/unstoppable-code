@@ -18,18 +18,6 @@ import type {
   PreferencesRepositoryHooks,
 } from './repository';
 
-/*
- * The preference commit events (CAN-7956), served on `core.events.subscribe`
- * in the `core.config` family once a core serves the document. One
- * `core.config.committed` per applied write that changed the content
- * revision, appended in the repository's commit callback, so journal order
- * is commit order; `core.config.invalidated` when a save's outcome is
- * unknown, a recovery restored last-good over the document, a read stops
- * serving a restore it could not write, or the host's write latch opens
- * (`writesOpened`, CAN-8592).
- */
-
-/** The content revision of a persisted preferences record (`ConfigDocumentRevisionSchema`). */
 export function configDocumentRevision(record: object): ConfigDocumentRevision {
   const digest = createHash('sha256')
     .update(stableStringify(record), 'utf8')
@@ -37,7 +25,6 @@ export function configDocumentRevision(record: object): ConfigDocumentRevision {
   return `sha256:${digest}`;
 }
 
-/** Top-level keys whose value differs between two records, sorted. */
 export function changedConfigKeys(previous: object, next: object): string[] {
   const keys = new Set([...Object.keys(previous), ...Object.keys(next)]);
   return [...keys]
@@ -50,33 +37,20 @@ export function changedConfigKeys(previous: object, next: object): string[] {
 }
 
 export interface ConfigCommitEventsOptions {
-  /** The runtime's `daemonEpoch`. */
   readonly epoch: string;
-  /**
-   * A host journal already served on `core.events` with the `core.config`
-   * family, such as W5e's (CAN-8106); its epoch is the runtime's. Absent,
-   * the events get their own journal.
-   */
   readonly journal?: EventJournal<CoreEventRecord>;
   readonly maxEntries?: number;
   readonly now?: () => Date;
 }
 
 export interface ConfigCommitEvents {
-  /** Serve with `createCoreEventsModule`; its epoch is the runtime's. */
   readonly journal: EventJournal<CoreEventRecord>;
-  /** Call in the repository's commit callback; skips an unchanged revision. */
   committed(change: PreferencesChange<object>, publishedBy?: string): void;
   invalidated(
     reason: CoreConfigInvalidatedPayload['reason'],
     commits?: readonly string[],
   ): void;
-  /**
-   * `recovered` with `writesOpened`: the host's write latch just opened, so
-   * saves it held can be sent again (CAN-8592). Call once, after it opens.
-   */
   writesOpened(): void;
-  /** Repository hooks that invalidate; compose them into the repository. */
   readonly hooks: Pick<
     PreferencesRepositoryHooks<object>,
     'onSaveOutcomeUnknown' | 'onRecovered' | 'onProvisionalResolved'
@@ -138,7 +112,6 @@ export function createConfigCommitEvents(
     hooks: {
       onSaveOutcomeUnknown: (): void => invalidated('uncertain'),
       onRecovered: (): void => invalidated('recovered'),
-      // A served restore is now written, or a valid primary replaced it.
       onProvisionalResolved: (): void => invalidated('recovered'),
     },
   };

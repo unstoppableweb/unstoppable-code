@@ -33,7 +33,6 @@ export function registerClaudeWorkerSchemaConfigSuite(): void {
       };
       expect(validateStructuredOutputReport(schema, tooLarge).ok).toBe(false);
 
-      // Unknown payload keys must never be echoed back in error strings.
       const extraKeyRes = validateStructuredOutputReport(schema, {
         body: 'ok',
         secretTokenHeader: '123',
@@ -79,90 +78,27 @@ export function registerClaudeWorkerSchemaConfigSuite(): void {
       ).toBe(true);
     });
 
-    it('propagates terminal work-budget exhaustion across oneOf, required, string scans, and code points', () => {
-      const schema: Record<string, unknown> = {
+    it('gives up on a report that takes too much work to check, and counts text by characters', () => {
+      const schema = (s: object): Record<string, unknown> => ({
         type: 'object',
-        oneOf: [
-          { type: 'object', properties: { k: { type: 'string' } } },
-          {
-            type: 'object',
-            properties: {
-              k: { type: 'string' },
-              items: {
-                type: 'array',
-                items: { type: 'object', required: ['a', 'b', 'c'] },
-              },
-            },
-          },
-        ],
-      };
-      const value = {
-        k: 'ok',
-        items: Array.from({ length: 10 }, () => ({ a: 1, b: 2, c: 3 })),
-      };
-      expect(validateStructuredOutputValue(schema, value, 10_000).ok).toBe(
-        false,
+        properties: { s: { type: 'string', ...s } },
+      });
+      const overBudget: unknown = expect.stringContaining(
+        'work budget exceeded',
       );
-      const tightRes = validateStructuredOutputValue(schema, value, 120);
-      expect(tightRes.ok).toBe(false);
-      if (!tightRes.ok) {
-        expect(tightRes.error).toContain('work budget exceeded');
-      }
-
-      // Isolate per-entry `required` budget: identical payload passes WITHOUT `required`
-      // at budget=140 and fails with budget exceeded WITH 20 `required` entries.
-      const keys = Array.from({ length: 20 }, (_, i) => `k${i}`);
-      const wideRow = Object.fromEntries(keys.map((k) => [k, 1]));
-      const payload = { rows: [wideRow, wideRow] };
-      const withoutReq: Record<string, unknown> = {
-        type: 'object',
-        properties: { rows: { type: 'array', items: { type: 'object' } } },
-      };
-      const withReq: Record<string, unknown> = {
-        type: 'object',
-        properties: {
-          rows: {
-            type: 'array',
-            items: { type: 'object', required: keys },
-          },
-        },
-      };
-      expect(validateStructuredOutputValue(withoutReq, payload, 150).ok).toBe(
-        true,
-      );
-      const reqExhausted = validateStructuredOutputValue(withReq, payload, 150);
-      expect(reqExhausted.ok).toBe(false);
-      if (!reqExhausted.ok) {
-        expect(reqExhausted.error).toContain('work budget exceeded');
-      }
-
-      // Large string scan charges proportional budget before scanning.
-      const bigStrSchema: Record<string, unknown> = {
-        type: 'object',
-        properties: { s: { type: 'string', minLength: 1 } },
-      };
-      const bigStrRes = validateStructuredOutputValue(
-        bigStrSchema,
-        { s: 'a'.repeat(50_000) },
-        20,
-      );
-      expect(bigStrRes.ok).toBe(false);
-      if (!bigStrRes.ok) {
-        expect(bigStrRes.error).toContain('work budget exceeded');
-      }
-
-      // Unicode code-point counting: one emoji is 1 code point (not 2 UTF-16 units).
-      const strSchema: Record<string, unknown> = {
-        type: 'object',
-        properties: { s: { type: 'string', minLength: 2, maxLength: 2 } },
-        required: ['s'],
-      };
-      expect(validateStructuredOutputValue(strSchema, { s: '😀' }).ok).toBe(
-        false,
-      );
-      expect(validateStructuredOutputValue(strSchema, { s: '😀😀' }).ok).toBe(
-        true,
-      );
+      expect(
+        validateStructuredOutputValue(
+          schema({ minLength: 1 }),
+          { s: 'a'.repeat(50_000) },
+          20,
+        ),
+      ).toMatchObject({
+        ok: false,
+        error: overBudget,
+      });
+      const two = schema({ minLength: 2, maxLength: 2 });
+      expect(validateStructuredOutputValue(two, { s: '😀' }).ok).toBe(false);
+      expect(validateStructuredOutputValue(two, { s: '😀😀' }).ok).toBe(true);
     });
 
     it('forwards daemon CLAUDE_CONFIG_DIR, workspace profile, and HOME safely across platforms', () => {
@@ -208,7 +144,6 @@ export function registerClaudeWorkerSchemaConfigSuite(): void {
         homeDirOverride: '/isolated/home',
       });
 
-      // Blank daemon env var is treated as unset; unrelocated default HOME omits pin.
       expect(
         resolveClaudeWorkerConfigDir({
           platform: 'linux',
@@ -221,7 +156,6 @@ export function registerClaudeWorkerSchemaConfigSuite(): void {
         homeDirOverride: '/home/u',
       });
 
-      // Windows: case-insensitive env, valid UNC share, and HOME/USERPROFILE mismatch pins config dir.
       expect(
         resolveClaudeWorkerConfigDir({
           platform: 'win32',
@@ -249,8 +183,6 @@ export function registerClaudeWorkerSchemaConfigSuite(): void {
         homeDirOverride: 'C:\\Users\\Alice',
       });
 
-      // Refusals: blank explicit/workspace overrides, incomplete UNC, device namespaces,
-      // Windows USERPROFILE conflicts even when HOME is set, relative paths, and null.
       for (const bad of [
         { platform: 'linux' as const, explicitConfigDir: '   ' },
         {

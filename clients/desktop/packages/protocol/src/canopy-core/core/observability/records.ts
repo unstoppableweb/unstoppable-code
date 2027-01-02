@@ -1,13 +1,5 @@
 import { z } from 'zod';
 
-/*
- * Wire schemas for the audit and usage records `core.observability.*` serves
- * (CAN-4137). They mirror the record contracts in `@canopy/protocol/
- * observability`, which the ingest stores; the protocol contract test keeps
- * each schema's output equal to its record type. Requests are closed. Results
- * strip unknown keys, so the wire carries exactly the declared record.
- */
-
 const AUDIT_PROVIDERS = [
   'claude',
   'codex',
@@ -65,7 +57,6 @@ const OBSERVED_COST_REASONS = [
   'invalid_pricing_payload',
 ] as const;
 
-/** Keys of `AgentAuditToolCounts`, in declaration order. */
 export const OBSERVABILITY_TOOL_COUNT_KEYS = [
   'thinking',
   'bash',
@@ -219,7 +210,6 @@ export const ObservabilityUsageMetricIdSchema = z.union([
 
 const isoDate = z.string();
 
-/** The most series one usage time series request may ask for (CAN-9223). */
 export const OBSERVABILITY_USAGE_MAX_SERIES = 256;
 
 export const ObservabilityUsageTimeseriesRequestSchema = z.strictObject({
@@ -299,11 +289,6 @@ export const ObservabilityUsageTabSummaryRequestSchema = z.strictObject({
   tab: ObservabilityUsageTabIdSchema,
 });
 
-/*
- * The result schemas are large and every process that loads the protocol
- * registry evaluates this module, so they are built on first use instead of
- * at import.
- */
 function memoized<Value>(build: () => Value): () => Value {
   let value: { readonly built: Value } | undefined;
   return (): Value => {
@@ -401,38 +386,6 @@ const results = memoized(() => {
     components: z.array(ObservedCostComponentSchema),
   });
 
-  const ModelRoutingAttributionSchema = z.object({
-    schemaVersion: z.literal(1),
-    selectionMode: z.literal('auto'),
-    outcome: z.enum(['selected', 'fallback']),
-    executionLane: z.enum(['provider_subscription', 'ai_credits']),
-    benchmarkModelId: z.string().optional(),
-    selectedModelId: z.string(),
-    routingCostUsd: optionalCount,
-    routingCredits: optionalCount,
-    cacheMissContextTokens: optionalCount,
-    savings: z
-      .object({
-        status: z.enum([
-          'computed',
-          'default_unavailable',
-          'unpriced_model',
-          'incomplete_usage',
-          'incomparable_basis',
-          'unresolved_routing_cost',
-        ]),
-        pricingRevision: z.string().optional(),
-        selectedCostBasis: z
-          .enum(['gateway_actual', 'api_equivalent'])
-          .optional(),
-        benchmarkEstimatedExecutionCostUsd: optionalCount,
-        selectedExecutionCostUsd: optionalCount,
-        actualWithAutoCostUsd: optionalCount,
-        netEstimatedSavingsUsd: optionalCount,
-      })
-      .optional(),
-  });
-
   const LinkTargetSchema = z.object({
     page: z.enum(['main', 'chat', 'pipelines', 'audit', 'usage']),
     kind: z.enum([
@@ -500,7 +453,6 @@ const results = memoized(() => {
     agentId: z.string().optional(),
     totalCostUsd: optionalCount,
     observedCost: ObservedCostSchema.optional(),
-    modelRouting: ModelRoutingAttributionSchema.optional(),
     serviceTier: z.string().optional(),
     billableToolCounts: z
       .object({ openAiWebSearchCalls: optionalCount })
@@ -672,11 +624,6 @@ const results = memoized(() => {
     [
       z.object({
         type: z.literal('success'),
-        // Recorded boundary exception: stored lines are served as written, and
-        // provider payloads in them name files by host path. Only this host's
-        // own user reads them, on this host or by remote control of it.
-        // CAN-5092 projects the paths before any other client reads
-        // transcripts (CAN-5096 N1).
         lines: z.array(z.string()),
         providerHint: ObservabilityAuditProviderSchema.optional(),
         truncation: z.object({

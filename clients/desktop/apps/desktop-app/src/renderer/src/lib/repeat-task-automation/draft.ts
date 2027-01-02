@@ -31,8 +31,6 @@ export function isEligibleHomeTask(snapshot: HomeTaskSnapshot): boolean {
     snapshot.text.trim() !== '' &&
     snapshot.workspaceId !== null &&
     !isBotProjectId(snapshot.workspaceId) &&
-    // A cloud project's task runs in the cloud; a local automation made from
-    // it would start a chat in a project no local IPC resolves (CAN-6757).
     !isWebCoreScope(snapshot.workspaceId) &&
     snapshot.fileReferenceCount === 0 &&
     snapshot.attachmentCount === 0 &&

@@ -1,8 +1,6 @@
 import type { JSX } from 'react';
 import { Badge, type BadgeTone } from '../primitives/Badge';
 
-/** Canonical check status — matches desktop's `CheckStatus` palette but
- * uses portable names instead of GitHub-specific verbs. */
 export type CheckStatusBadgeStatus =
   | 'success'
   | 'failure'
@@ -11,14 +9,9 @@ export type CheckStatusBadgeStatus =
 
 export interface CheckStatusBadgeProps {
   status: CheckStatusBadgeStatus;
-  /** Test ID hook for automation. */
   dataTestId?: string;
 }
 
-/**
- * Each status's tone and word. The words match the CI badge's plain-language
- * states (`getCheckStatusLabel`): a pending check is running.
- */
 const CHECK_STATUS_BADGE: Readonly<
   Record<CheckStatusBadgeStatus, { tone: BadgeTone; label: string }>
 > = {
@@ -28,9 +21,6 @@ const CHECK_STATUS_BADGE: Readonly<
   neutral: { tone: 'neutral', label: 'Neutral' },
 };
 
-/**
- * A CI check's state as a `Badge`, for PR check rows and self-test feeds.
- */
 export function CheckStatusBadge({
   status,
   dataTestId,

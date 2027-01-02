@@ -4,36 +4,13 @@ import path from 'node:path';
 import { isRecord } from '../type-guards';
 import { compareText, isoFromValue } from './file-head';
 
-/**
- * The Claude transcript and Codex rollout head readers the external project
- * scan and the presence probe share (CAN-2439). They read only the leading
- * metadata records a bounded head holds; prompt bodies are never retained.
- */
-
 export const CLAUDE_TITLE_MAX_LENGTH = 120;
-/** Only the first lines can become a title; never scan a whole transcript block. */
 const CLAUDE_TITLE_SCAN_CHARS = 4096;
 
-/** Claude Code's `projects/<slug>` name for a cwd: every other character becomes `-`. */
 export function claudeProjectDirSlug(root: string): string {
   return root.replace(/[^A-Za-z0-9-]/g, '-');
 }
 
-/**
- * Whether a `projects/<slug>` directory name lies at or under one of the
- * given roots' slugs. A slug either names the root itself or a path beneath
- * it (`<slug>-…`); a bare prefix match would also swallow unrelated
- * siblings such as `~/.canopy2`.
- *
- * The encoding is lossy: `/`, `.`, and space all become `-`, so a sibling
- * spelled `<root>-x`, `<root>.x`, or `<root> x` is indistinguishable from a
- * path under the root and is skipped too. Every root the adapter excludes is
- * a dot-directory in the home folder or a temp root, so that needs a project
- * folder literally named after the app's data directory; the trade is
- * accepted for the speed. The presence probe applies the same rule, and also
- * to attached Cowork folders, where a sibling spelled `<folder>-x` is a
- * known false negative backstopped by its global-config check.
- */
 export function isClaudeProjectDirUnderRoots(
   name: string,
   rootSlugs: readonly string[],
@@ -62,7 +39,6 @@ function textFromContent(content: unknown): string {
     .join('\n');
 }
 
-/** First non-empty line of a user prompt, without XML-ish system wrappers. */
 export function summarizeTitle(text: string): string | null {
   const stripped = text
     .slice(0, CLAUDE_TITLE_SCAN_CHARS)
@@ -177,7 +153,6 @@ export function readCodexRolloutHeadMetadata(
 export async function listCodexDayDirectoriesNewestFirst(
   root: string,
 ): Promise<string[]> {
-  // sessions/YYYY/MM/DD — lexical descending order is chronological descending.
   const out: string[] = [];
   const walk = async (dir: string, depth: number): Promise<void> => {
     let entries: Dirent[];

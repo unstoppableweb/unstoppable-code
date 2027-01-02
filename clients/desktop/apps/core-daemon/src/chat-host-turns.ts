@@ -17,6 +17,7 @@ import { createWorkerChatHandlers } from '@canopy/core-runtime/node/agent/worker
 import type { ChatTurnFrameSink } from '@canopy/core-runtime/node/chat/host/turn-frames';
 import {
   LocalWorkerExecution,
+  type OperationDomain,
   type OperationServicePort,
 } from '@canopy/core-runtime/node/operations';
 import {
@@ -27,43 +28,21 @@ import {
 
 import type { DaemonAgentHostOptions } from './agent-host';
 
-/**
- * The provider workers a daemon chat host runs its turns and subagents on
- * (CAN-6995 C1). They come from the agent host child; this is the one
- * injection point that composes them.
- */
 export interface DaemonAgentRunWorkers {
-  /** With `control`, the chat host can answer its runs' waits (CAN-9909 S2). */
   readonly turns: TurnExecutionWorker & Partial<TurnControlWorker>;
   readonly subagents: SubagentExecutionWorker;
-  /**
-   * Stops a live run without settling its chat turn, as a crash would. A
-   * quit whose interruption record fails or times out stops each run this
-   * way, so its durable running marker stays for the next start.
-   */
   abandon(ref: ChatTurnRunRef): Promise<void>;
 }
 
-/** What the chat host hands the agent host along with its own options. */
 export interface DaemonAgentRunContext {
-  /**
-   * Where the agent host sends each running turn's provider frames, in
-   * order; it answers each with a typed result and never drops one silently.
-   */
   readonly frames: ChatTurnFrameSink;
 }
 
-/** Called once, from the chat host service's start; construction does no I/O. */
 export type CreateDaemonAgentRunWorkers = (
   options: DaemonAgentHostOptions,
   context: DaemonAgentRunContext,
 ) => DaemonAgentRunWorkers;
 
-/**
- * The workers of a daemon whose agent host child runs no provider yet: every
- * run fails with the typed `worker.agent.runLaunchUnavailable`, and nothing
- * runs, so nothing is left to abandon.
- */
 export const createRefusingDaemonAgentRunWorkers: CreateDaemonAgentRunWorkers =
   () => ({
     turns: { run: () => Promise.reject(agentRunLaunchUnavailableError()) },
@@ -71,7 +50,6 @@ export const createRefusingDaemonAgentRunWorkers: CreateDaemonAgentRunWorkers =
     abandon: () => Promise.resolve(),
   });
 
-/** The trusted owning core, as the in-process worker sees it. */
 const CHAT_HOST_CORE_CALLER: CanopyCallerDescriptor = {
   principalId: 'core',
   clientInstanceId: 'daemon-chat-host',
@@ -88,24 +66,33 @@ const CHAT_HOST_CORE_CALLER: CanopyCallerDescriptor = {
 
 export interface DaemonChatLocalWorker {
   readonly execution: LocalWorkerExecution;
-  /** Stops the in-process worker dispatcher; in-flight runs are aborted. */
   close(): Promise<void>;
 }
 
-/** The runs, their controls (CAN-9909 S2) and their steers (S1). */
 const CHAT_HOST_WORKER_INSTRUCTIONS = {
   ...WORKER_AGENT_RUN_INSTRUCTION_DEFINITIONS,
   ...WORKER_AGENT_TURN_CONTROL_INSTRUCTION_DEFINITIONS,
 };
 
-/**
- * The chat host's builtin local worker: `worker.agent.turn.run`,
- * `worker.agent.subagent.run`, `worker.agent.turn.control` and `.steer` on a private
- * in-process dispatcher, wrapped in executor receipts so a reply the
- * core never received resolves by key and keyed retries replay. Its
- * `LocalWorkerExecution` registers the `core.delegation` domain for those two
- * kinds on construction, so build it once per operation service.
- */
+export function recordRegisteredDomains(
+  operations: OperationServicePort,
+  registered: OperationDomain[],
+): OperationServicePort {
+  return new Proxy(operations, {
+    get(target, property): unknown {
+      if (property === 'registerDomain')
+        return (domain: OperationDomain): void => {
+          target.registerDomain(domain);
+          registered.push(domain);
+        };
+      const value: unknown = Reflect.get(target, property, target);
+      if (typeof value !== 'function') return value;
+      const bound: unknown = value.bind(target);
+      return bound;
+    },
+  });
+}
+
 export function createDaemonChatLocalWorker(options: {
   operations: OperationServicePort;
   workers: Pick<DaemonAgentRunWorkers, 'turns' | 'subagents'>;
@@ -119,7 +106,6 @@ export function createDaemonChatLocalWorker(options: {
     subagents: options.workers.subagents,
     sinkFor: options.sinkFor,
   });
-  // A worker without controls refuses them as unavailable.
   const controls = createWorkerAgentTurnControlHandlers({
     controls: {
       control: (params, signal, markDispatched) =>
@@ -130,8 +116,6 @@ export function createDaemonChatLocalWorker(options: {
   });
   const dispatcher = createCanopyDispatcher({
     profile: 'core+worker',
-    // Closed only after the quit order stopped or abandoned every run, so
-    // whatever is still in flight is aborted at once, inside the phase.
     shutdownTimeoutMs: 0,
     definitions: { queries: {}, instructions, streams: {} },
     handlers: {

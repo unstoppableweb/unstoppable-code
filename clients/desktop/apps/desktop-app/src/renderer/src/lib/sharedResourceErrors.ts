@@ -1,24 +1,3 @@
-// ---------------------------------------------------------------------------
-// Standardized error display copy for shared-resource flows (shared skills
-// and shared Collections).
-//
-// The renderer surfaces these strings in mutation toast messages, list/detail
-// error slots, and modal error banners so the language is consistent across
-// every shared-resource surface (Phase F4 step 2 of the frontend plan).
-//
-// HTTP-status-to-copy mapping:
-//   400  -> server-provided message verbatim, else "Invalid request."
-//   401  -> "You do not have permission to perform this action."
-//   403  -> "You do not have permission to perform this action."
-//   404  -> "This shared resource was not found."
-//   409  -> resource-specific conflict copy.
-//   429  -> "<brand> Cloud is rate limiting requests. Try again shortly."
-//   5xx  -> "<brand> Cloud returned an unexpected error. Try again later."
-//   network/timeout -> "Could not reach <brand> Cloud. Check your
-//                       connection and try again."
-//   unsupported capability -> caller-specific (skills vs Collections).
-// ---------------------------------------------------------------------------
-
 import {
   classifyShareFailure,
   resourceContextRefusalMessage,
@@ -47,23 +26,12 @@ export const SHARED_RESOURCE_ERROR_COPY = {
     'This skill is used by one or more collections. Remove it from those collections before deleting it.',
 } as const;
 
-/**
- * Lightweight shape extracted from a thrown error or rejected promise body.
- * The desktop preload bridge propagates main-side errors through promise
- * rejection; callers may set a `status` field or include the original Response
- * status in the message.
- */
 export interface SharedResourceErrorInput {
   code?: string;
   status?: number;
   message?: string;
 }
 
-/**
- * A 404 is safe to recreate only when the durable author link was written by
- * the account that is still connected. Legacy/unbound links fail closed so an
- * account switch cannot orphan a previous account's share or public link.
- */
 export async function missingRemoteShareCanBeRecreated(
   remoteAccountId: string | undefined,
 ): Promise<boolean> {
@@ -76,19 +44,12 @@ export async function missingRemoteShareCanBeRecreated(
   }
 }
 
-/** The cloud share a share dialog reads and updates. */
 export interface ShareDialogRemoteLink {
   readonly remoteId: string;
-  /** The account the 404-recreate check compares with the connected one. */
   readonly accountId?: string;
   readonly contentHash: string;
 }
 
-/**
- * The link a share dialog opened with, keyed on its values: a parent that
- * rebuilds the resource object on a refresh must not change its identity, or
- * the dialog would re-run its preflight mid-dialog.
- */
 export function useOpenedShareLink(
   remote: ShareDialogRemoteLink | undefined,
 ): ShareDialogRemoteLink | undefined {
@@ -108,16 +69,10 @@ export function useOpenedShareLink(
   );
 }
 
-/** A share the open dialog wrote, for the resource it showed then. */
 export interface WrittenShareLink extends ShareDialogRemoteLink {
   readonly resourceKey: string;
 }
 
-/**
- * CAN-10116: the link a share dialog records right after a create or update
- * succeeds, naming the account main links the local resource with before it
- * replies.
- */
 export function writtenShareLinkOf(
   resourceKey: string,
   detail: { readonly id: string; readonly contentHash: string },
@@ -131,13 +86,6 @@ export function writtenShareLinkOf(
   };
 }
 
-/**
- * CAN-10116: the share a dialog reads and updates is the last share it wrote
- * for the resource it shows, else the link the dialog opened with. The open
- * dialog's resource prop keeps its opening link, so choosing create or update
- * from it makes a second share on the next change. A link written for another
- * resource the same dialog showed earlier never applies.
- */
 export function currentShareLink(
   written: WrittenShareLink | null,
   resourceKey: string,
@@ -147,30 +95,19 @@ export function currentShareLink(
   return openedWith;
 }
 
-/**
- * Map an error / status code combination to the canonical display copy.
- *
- * @param input  the thrown error / status descriptor
- * @param options.deleteConflictMessage   override returned on 409s, used by
- *   the shared skill delete flow which has a Collection-specific message.
- */
 export function resolveSharedResourceErrorMessage(
   input: unknown,
   options: {
     deleteConflictMessage?: string;
     unsupportedResource?: 'skills' | 'collections' | 'agents' | 'automations';
-    /** Resource noun for structured share failures, e.g. `skill`. */
     noun?: string;
   } = {},
 ): string {
-  // Structured share failures carry their category; never re-derive it from
-  // the message text.
   const failure = classifyShareFailure(input);
   if (failure) {
     if (failure.kind === 'conflict' && options.deleteConflictMessage) {
       return options.deleteConflictMessage;
     }
-    // A resource-context refusal reads as the same sentence the dialog shows.
     return (
       resourceContextRefusalMessage(failure.message) ??
       shareFailureCopy(options.noun ?? 'item', failure)
@@ -253,14 +190,12 @@ function readErrorStatus(input: unknown): number | undefined {
   }
   const message = readErrorMessage(input);
   if (!message) return undefined;
-  // Match patterns like "HTTP 404" or "(429)" embedded in propagated messages.
   const match = message.match(/(?:^|\s|\()(\d{3})(?:\s|:|\)|$)/);
   if (!match) return undefined;
   const parsed = Number(match[1]);
   return Number.isFinite(parsed) ? parsed : undefined;
 }
 
-/** The thrown message without Electron's IPC wrapper or an error-class prefix. */
 function readErrorMessage(input: unknown): string {
   const raw = readRawErrorMessage(input);
   return raw.length > 0 ? extractIpcErrorMessage(raw) : '';
@@ -332,12 +267,6 @@ function stripHttpStatusPrefix(message: string, status: number): string {
   return message.replace(prefix, '').trim();
 }
 
-/**
- * Best-effort HTTP status extraction from a shared-resource client error:
- * a numeric `status` field when present, otherwise the first three-digit
- * number that reads like a status code in the error message. Share modals use
- * it to detect 409 update conflicts.
- */
 export function readSharedResourceErrorStatus(
   input: unknown,
 ): number | undefined {

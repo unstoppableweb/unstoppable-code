@@ -1,22 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { keyFromBearer } from '../control-plane.mjs';
 
-/**
- * The hosted shared artifact service, as far as desktop publishing and the
- * Artifacts gallery need it (CAN-8231): `core.sharedArtifact.stage`,
- * `stagePoster` (CAN-8238), `commit`, `get` and `list` on the operations
- * route, the upload `PUT`s
- * (content and poster) and the poster `GET`. State is per Bearer key, in
- * memory, with no authorization beyond the key: real authorization is the
- * web golden's. `GET /__mock/shared-artifacts/state` answers a key's
- * counters, artifacts and posters, and `POST /__mock/shared-artifacts/reset`
- * clears it. `POST /__mock/shared-artifacts/options` sets a key's
- * `failPosterUploads` (the next n poster PUTs answer 503, as a failed poster
- * upload), `legacy` (DTOs without the CAN-8231 fields, for a build that
- * predates them) and `latencyMs` (every operation and upload for the key
- * answers that much later, as over a network, CAN-8238).
- */
-
 const OPERATIONS_PATH = '/api/v1/shared-artifacts/operations';
 const UPLOAD_PATH = /^\/api\/v1\/shared-artifacts\/uploads\/([0-9a-f-]{36})$/;
 const POSTER_PATH = /^\/api\/v1\/shared-artifacts\/([0-9a-f-]{36})\/poster$/;
@@ -141,8 +125,6 @@ function operation(state, method, params) {
     case 'core.sharedArtifact.stage': {
       const replay = state.stages.get(key);
       if (replay) return replay;
-      // Posters are staged only with stagePoster (CAN-8247); the strict
-      // params schema refuses one here.
       if (params.poster !== undefined)
         throw Object.assign(new Error('Invalid params'), {
           kind: 'invalid_argument',
@@ -235,6 +217,15 @@ function operation(state, method, params) {
       );
       if (!found)
         throw Object.assign(new Error('Not found'), { kind: 'not_found' });
+      return { artifact: found.artifact };
+    }
+    case 'core.sharedArtifact.rename': {
+      const found = state.artifacts.find(
+        (entry) => entry.artifact.id === params.artifactId,
+      );
+      if (!found)
+        throw Object.assign(new Error('Not found'), { kind: 'not_found' });
+      found.artifact = { ...found.artifact, title: params.title };
       return { artifact: found.artifact };
     }
     case 'core.sharedArtifact.list':

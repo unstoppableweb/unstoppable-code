@@ -12,19 +12,12 @@ import { useChatStore } from '@/stores/chatStore';
 import { useFeatureFlagsStore } from '@/stores/featureFlagsStore';
 import { useNavigationStore } from '@/stores/navigationStore';
 
-/*
- * App Advisor's Ledger panel action: opening shows the panel through the same
- * view stores as the person uses. It waits behind `canopy-ledger-enabled`.
- * Searching and adding entries run in main (CAN-6007).
- */
-
 export type LedgerAdvisorOutcome =
   | { readonly ok: true; readonly result: AppAdvisorJson }
   | { readonly ok: false; readonly error: AppAdvisorActionError };
 
 type LedgerOpenAction = Extract<AppAdvisorAction, { type: 'ledger.open' }>;
 
-/** Frames to wait for a newly shown scope's panel layout. */
 const LAYOUT_WAIT_FRAMES = 30;
 
 function failure(
@@ -43,7 +36,6 @@ function ledgerUnavailable(): LedgerAdvisorOutcome | null {
     : failure('surface_unavailable', 'The Feed is not available.');
 }
 
-/** The action's scope, or the selected work when it names none. */
 function resolveScope(action: {
   readonly projectId?: string;
   readonly worktreeId?: string;
@@ -67,7 +59,6 @@ function nextFrame(): Promise<void> {
   });
 }
 
-/** Shows the scope, opening its Ledger panel once its layout is built. */
 async function showLedger(scope: LedgerTaskViewScope): Promise<boolean> {
   const chat = useChatStore.getState();
   const selected = chat.selectedWorktree;
@@ -76,7 +67,6 @@ async function showLedger(scope: LedgerTaskViewScope): Promise<boolean> {
     selected.projectId === scope.projectId &&
     selected.worktreeId === scope.worktreeId;
   const cowork = isCoworkChatTarget(scope.projectId);
-  // A Cowork or App Advisor Work Entry is shown by selecting it first.
   if (!isSelected && cowork) return false;
   useNavigationStore.getState().navigate(cowork ? 'chat' : 'main');
   if (!isSelected) chat.selectWorktree(scope.projectId, scope.worktreeId);
@@ -104,7 +94,6 @@ export async function runLedgerOpenAction(
   if (action.entryId !== undefined) {
     const store = ledgerViewStoreFor(scope.projectId, scope.worktreeId);
     await store.getState().select(action.entryId);
-    // Opened only once the panel shows the entry; a failed read says why.
     const { detail } = store.getState();
     if (detail.status !== 'ready' || detail.entryId !== action.entryId) {
       const problem = detail.entryId === action.entryId ? detail.problem : null;

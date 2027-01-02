@@ -2,12 +2,6 @@ import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { deriveWorktreeUuid } from '../../src/main/lib/__tests__/seeded-worktree-identity-wire.ts';
 
-/**
- * The identity a seeded worktree row reads as: its ID (the row's UUID, which
- * a version 1 row derives from its name and creation time), the storage key
- * its owned files live under, and its name. The renderer and IPC callers name
- * a worktree by its ID; seeded files sit under its storage key.
- */
 export function seededWorktreeIdentity(userDataDir, workspaceId, name) {
   const { version, worktrees } = JSON.parse(
     readFileSync(

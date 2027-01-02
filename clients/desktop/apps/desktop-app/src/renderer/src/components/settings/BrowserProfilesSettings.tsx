@@ -3,6 +3,8 @@ import { BrowserProfileDataSettings } from './BrowserProfileDataSettings';
 import {
   useCallback,
   useEffect,
+  useEffectEvent,
+  useId,
   useRef,
   useState,
   type JSX,
@@ -15,6 +17,7 @@ import {
   ColorSwatchPicker,
   ConfirmDialog,
   DialogModal,
+  Disclosure,
   FormField,
   Notice,
   NoticeButton,
@@ -50,28 +53,20 @@ import {
 } from './SettingsLayout';
 import {
   collidingProfileNames,
+  compareProfileNames,
   profileNameQualifier,
 } from '@/lib/browserProfileNames';
+import { POSTHOG_REPLAY_MASK_CLASS } from '@canopy/desktop-instrumentation/posthog-replay-privacy';
+import {
+  BrowserProfileRowMenu,
+  type BrowserProfileRowAction,
+} from './BrowserProfileRowMenu';
+import { BrowserSharedProfileSwitch } from './BrowserSharedProfileSwitch';
+import {
+  sharedProfileStartsNewTasks,
+  useSharedProfileForNewTasks,
+} from '@/lib/browserSharedProfile';
 
-/**
- * Readable trailing label for a profile row.
- *
- * Every Task profile is stored with the display name `Task`, so the list needs
- * a second fact to tell two of them apart. Prefer the names the user already
- * knows: the workspace and branch this profile belongs to. Fall back to a
- * short monospaced id only when the owning task is not in the sidebar (an
- * archived worktree, a cowork entry this view cannot resolve); an id is a
- * technical identifier of last resort here, never the primary label.
- *
- * The whole task must resolve for the friendly label to be used. A workspace
- * name on its own is not a label — every archived worktree under one workspace
- * would render the same words, which is exactly the collision this trailing
- * column exists to break. A partial answer falls through to the id.
- *
- * A named profile needs nothing: its name is already unique to the user, and a
- * second column repeating "Named profile" on every row would only compete with
- * it. The detail panel still states the kind for the selected profile.
- */
 function taskScopeLabel(
   profile: BrowserProfileRecord,
   projects: SidebarItem[],
@@ -91,12 +86,6 @@ function taskScopeLabel(
   return { text: profile.profileId.slice(0, 6), mono: true };
 }
 
-/**
- * The trailing label for one row: the task's scope, or — for the named profile
- * whose name another profile is also using — the short id that tells them
- * apart. Nothing enforces unique names, so two rows can otherwise be identical
- * and there is no way to pick the intended one.
- */
 function rowLabel(
   profile: BrowserProfileRecord,
   projects: SidebarItem[],
@@ -108,10 +97,6 @@ function rowLabel(
     : taskScopeLabel(profile, projects);
 }
 
-/**
- * Where a failed action was started. A dialog covers the page, so a failure
- * started from one shows inside it; anything else shows above the list.
- */
 type FailureOrigin =
   | { readonly kind: 'page' }
   | { readonly kind: 'create' }
@@ -122,32 +107,39 @@ const CREATE_DIALOG: FailureOrigin = { kind: 'create' };
 
 const LOAD_FAILED = "Couldn't load browser profiles.";
 
-/** One row a profile: a later page can repeat a profile an earlier one had. */
-function uniqueProfiles(
-  profiles: readonly BrowserProfileRecord[],
-): BrowserProfileRecord[] {
-  return Array.from(
-    new Map(profiles.map((profile) => [profile.profileId, profile])).values(),
+const MAX_PAGES = 50;
+
+function isNewer(
+  next: BrowserProfileRecord,
+  shown: BrowserProfileRecord,
+): boolean {
+  return (
+    next.storageGeneration > shown.storageGeneration ||
+    (next.storageGeneration === shown.storageGeneration &&
+      next.metadataRevision > shown.metadataRevision)
   );
 }
 
-/** The code main gives a refused profile command; preload keeps it on the error. */
+function uniqueProfiles(
+  profiles: readonly BrowserProfileRecord[],
+): BrowserProfileRecord[] {
+  const byId = new Map<string, BrowserProfileRecord>();
+  for (const profile of profiles) {
+    const shown = byId.get(profile.profileId);
+    if (!shown || isNewer(profile, shown)) byId.set(profile.profileId, profile);
+  }
+  return Array.from(byId.values());
+}
+
 function profileFailureCode(cause: unknown): unknown {
   return typeof cause === 'object' && cause !== null && 'code' in cause
     ? cause.code
     : undefined;
 }
 
-/**
- * Settings › Browser: the rows passed in as their own group, then the
- * Profiles section, a list of every profile and the row that adds one.
- * Picking a profile opens its settings and browser data in a dialog; adding
- * one asks for its name in a dialog.
- */
 export function BrowserProfilesSettings({
   children,
 }: {
-  /** The Browser group's rows above Profiles. */
   readonly children?: ReactNode;
 }): JSX.Element {
   const projects = useProjectsStore((state) => state.projects);
@@ -160,17 +152,13 @@ export function BrowserProfilesSettings({
     setCleanup((await window.api.browser.profiles.cleanupStatus()).jobs);
   }, []);
   const [profiles, setProfiles] = useState<BrowserProfileRecord[]>([]);
+  const shared = useSharedProfileForNewTasks(profiles);
   const [nextOffset, setNextOffset] = useState<number>();
-  // Each first-page read starts a new list: it replaces the rows and the
-  // offset Load more continues from. A read answers only the list it was
-  // asked for, so a late answer for an earlier list is dropped.
   const listGeneration = useRef(0);
-  // The first page is being read: Load more waits for it, since the offset
-  // on screen belongs to the rows that read replaces.
   const [firstPagePending, setFirstPagePending] = useState(true);
-  // The list whose first page answered last: the one on screen.
   const [settledGeneration, setSettledGeneration] = useState(0);
   const [selectedId, setSelectedId] = useState<string>();
+  const [tasksOpen, setTasksOpen] = useState(false);
   const selectionEpoch = useRef(0);
   const selectedIdRef = useRef<string | undefined>(undefined);
   const [name, setName] = useState('');
@@ -178,8 +166,6 @@ export function BrowserProfilesSettings({
   const [rename, setRename] = useState('');
   const [busy, setBusy] = useState(false);
   const [loading, setLoading] = useState(true);
-  // A failed load offers Try again; any other failed action keeps the list
-  // refresh beside it, since a stale profile is the usual cause.
   const [error, setError] = useState<
     | (InlineFailure & {
         readonly failedLoad: boolean;
@@ -187,8 +173,6 @@ export function BrowserProfilesSettings({
       })
     | null
   >(null);
-  // A failure shown in a dialog goes away with that dialog. One that arrived
-  // after its dialog closed is above the list until the next dialog opens.
   const dismissDialogFailure = (): void => {
     setError((current) => (current?.origin.kind === 'page' ? current : null));
   };
@@ -199,14 +183,18 @@ export function BrowserProfilesSettings({
       displayName: string;
     }
   >();
-  // The delete button is disabled while the preview loads, so the
-  // confirmation names it as the place focus returns to when it closes.
   const deleteTrigger = useRef<HTMLButtonElement>(null);
+  const renameField = useRef<HTMLInputElement>(null);
+  const [requested, setRequested] = useState<{
+    readonly profileId: string;
+    readonly action: Exclude<BrowserProfileRowAction, 'details'>;
+  }>();
   const select = (profileId?: string): void => {
     if (selectedIdRef.current !== profileId) selectionEpoch.current++;
     selectedIdRef.current = profileId;
     setSelectedId(profileId);
     setPreview(undefined);
+    setRequested(undefined);
     dismissDialogFailure();
   };
   useEffect(
@@ -216,8 +204,6 @@ export function BrowserProfilesSettings({
     [],
   );
   const selected = profiles.find((profile) => profile.profileId === selectedId);
-  // One place per failure: the open dialog an action was started from, or
-  // the page when that dialog is no longer open.
   const failureOrigin = error?.origin;
   const profileDialogError =
     failureOrigin?.kind === 'profile' &&
@@ -228,6 +214,10 @@ export function BrowserProfilesSettings({
     creating && failureOrigin?.kind === 'create' ? error : null;
   const pageError = profileDialogError || createDialogError ? null : error;
   const colliding = collidingProfileNames(profiles);
+  const named = profiles
+    .filter((profile) => profile.kind === 'named')
+    .sort(compareProfileNames);
+  const tasks = profiles.filter((profile) => profile.kind === 'task');
   const activePreview =
     preview &&
     preview.profileId === selected?.profileId &&
@@ -241,8 +231,6 @@ export function BrowserProfilesSettings({
   const refreshSelected = useCallback(async (): Promise<void> => {
     if (selectedId) {
       const generation = listGeneration.current;
-      // A list read again since then has this profile as it is now, so
-      // neither this read's answer nor its failure is applied.
       const stale = (): boolean => listGeneration.current !== generation;
       try {
         const updated = await window.api.browser.profiles.get({
@@ -266,23 +254,22 @@ export function BrowserProfilesSettings({
     });
   }, [refreshCleanup]);
 
-  // Reads the first page, replacing the list. Reading it again (the page
-  // coming back into view, a refresh) keeps the rows on screen meanwhile.
   const load = useCallback(async (): Promise<void> => {
     listGeneration.current += 1;
     const generation = listGeneration.current;
     setFirstPagePending(true);
-    // The rows and offset on screen stand when the read fails, so either
-    // answer settles this list. A next page still on its way is dropped when
-    // it answers and never clears its own busy state, so this clears it.
     const settle = (): void => {
       setSettledGeneration(generation);
       setFirstPagePending(false);
       setLoading(false);
     };
     let page: BrowserProfilePage;
+    let named: BrowserProfilePage;
     try {
-      page = await window.api.browser.profiles.list({ offset: 0 });
+      [page, named] = await Promise.all([
+        window.api.browser.profiles.list({ offset: 0 }),
+        window.api.browser.profiles.list({ named: true }),
+      ]);
     } catch (cause) {
       if (listGeneration.current !== generation) return;
       settle();
@@ -290,7 +277,7 @@ export function BrowserProfilesSettings({
     }
     if (listGeneration.current !== generation) return;
     settle();
-    setProfiles(uniqueProfiles(page.profiles));
+    setProfiles(uniqueProfiles([...named.profiles, ...page.profiles]));
     setNextOffset(page.nextOffset);
   }, []);
   const loadFirstPage = useCallback((): void => {
@@ -308,8 +295,6 @@ export function BrowserProfilesSettings({
   useEffect(() => {
     loadFirstPage();
   }, [loadFirstPage]);
-  // The stored name the field last showed, to tell a name being typed from
-  // one that only mirrors the profile.
   const renameSource = useRef<{
     profileId: string | undefined;
     name: string;
@@ -319,8 +304,6 @@ export function BrowserProfilesSettings({
   useEffect(() => {
     const shown = renameSource.current;
     renameSource.current = { profileId: selectedProfileId, name: selectedName };
-    // The same profile read again (a refresh after a failed save) keeps a
-    // name the person is typing. A saved name or another profile replaces it.
     setRename((draft) =>
       shown.profileId === selectedProfileId &&
       draft !== shown.name &&
@@ -354,27 +337,36 @@ export function BrowserProfilesSettings({
     }
   };
   const loadMore = (): void => {
-    // Not while the first page is being read again: the offset here is the
-    // old rows', and that read replaces whatever this page would add. The
-    // generation is compared as drawn, so a press that lands before the
-    // refresh is drawn (either end of it) waits too.
     if (settledGeneration !== listGeneration.current) return;
     if (loading || nextOffset === undefined) return;
     const generation = listGeneration.current;
     setLoading(true);
     void run(async () => {
-      let page: BrowserProfilePage;
+      const shown = new Set(profiles.map((profile) => profile.profileId));
+      const added: BrowserProfileRecord[] = [];
+      const read: BrowserProfileRecord[] = [];
+      let offset: number | undefined = nextOffset;
       try {
-        page = await window.api.browser.profiles.list({ offset: nextOffset });
+        for (
+          let pages = 0;
+          offset !== undefined && added.length === 0 && pages < MAX_PAGES;
+          pages++
+        ) {
+          const page = await window.api.browser.profiles.list({ offset });
+          if (listGeneration.current !== generation) return;
+          read.push(...page.profiles);
+          added.push(...page.profiles.filter((p) => !shown.has(p.profileId)));
+          offset = page.nextOffset === offset ? undefined : page.nextOffset;
+        }
       } catch (cause) {
         if (listGeneration.current !== generation) return;
         setLoading(false);
         throw cause;
       }
-      if (listGeneration.current !== generation) return;
       setLoading(false);
-      setProfiles((current) => uniqueProfiles([...current, ...page.profiles]));
-      setNextOffset(page.nextOffset);
+      setProfiles((current) => uniqueProfiles([...current, ...read]));
+      setNextOffset(offset);
+      if (added.some((profile) => profile.kind === 'task')) setTasksOpen(true);
     }, "Couldn't load more profiles.");
   };
   const update = (patch: BrowserProfilePatch): void => {
@@ -397,10 +389,6 @@ export function BrowserProfilesSettings({
       { kind: 'profile', profileId: selected.profileId },
     );
   };
-  // Refresh profiles from a profile's dialog reads that profile again, so a
-  // save refused for a changed profile can be tried again: the dialog stays
-  // open on what is stored now, with the name being typed. A profile that is
-  // gone closes the dialog and reads the list again.
   const refreshOpenProfile = (profileId: string): void => {
     void run(
       async () => {
@@ -409,15 +397,12 @@ export function BrowserProfilesSettings({
         try {
           current = await window.api.browser.profiles.get({ profileId });
         } catch (cause) {
-          // A list read again since then is the newer news: this read's
-          // failure, and a profile it found missing, say nothing about it.
           if (listGeneration.current !== generation) return;
           if (profileFailureCode(cause) !== 'profile_unavailable') throw cause;
           if (selectedIdRef.current === profileId) select(undefined);
           await load();
           return;
         }
-        // A list read again since then has this profile as it is now.
         if (listGeneration.current !== generation) return;
         setProfiles((list) =>
           list.map((profile) =>
@@ -430,6 +415,50 @@ export function BrowserProfilesSettings({
       true,
     );
   };
+  const askDelete = (profile: BrowserProfileRecord): void => {
+    void run(
+      async () => {
+        const epoch = selectionEpoch.current;
+        const result = await window.api.browser.profiles.previewDelete({
+          profileId: profile.profileId,
+          expectedMetadataRevision: profile.metadataRevision,
+        });
+        if (
+          epoch === selectionEpoch.current &&
+          selectedIdRef.current === profile.profileId &&
+          result.profileId === profile.profileId
+        )
+          setPreview({
+            ...result,
+            selectionEpoch: epoch,
+            displayName: profile.displayName,
+          });
+      },
+      "Couldn't check what deleting this profile removes.",
+      { kind: 'profile', profileId: profile.profileId },
+    );
+  };
+  const onRowAction = (
+    profile: BrowserProfileRecord,
+    action: BrowserProfileRowAction,
+  ): void => {
+    select(profile.profileId);
+    if (action === 'rename') setRename(profile.displayName);
+    if (action !== 'details')
+      setRequested({ profileId: profile.profileId, action });
+  };
+  const takeRequest = useEffectEvent((): void => {
+    if (!requested) return;
+    setRequested(undefined);
+    if (selected?.profileId !== requested.profileId) return;
+    if (requested.action === 'rename') {
+      renameField.current?.focus();
+      renameField.current?.select();
+    } else askDelete(selected);
+  });
+  useEffect(() => {
+    takeRequest();
+  }, [requested]);
   const openCreate = (): void => {
     dismissDialogFailure();
     setCreating(true);
@@ -453,14 +482,29 @@ export function BrowserProfilesSettings({
       CREATE_DIALOG,
     );
   };
+  const moreProfiles = (
+    <SettingsRow
+      label="More profiles"
+      control={
+        <Button
+          size="compact"
+          variant="secondary"
+          disabled={loading || firstPagePending}
+          onClick={loadMore}
+        >
+          Load more
+        </Button>
+      }
+    />
+  );
   return (
     <>
       <SettingsSection ariaLabel="Browser" dataTestId="settings-browser">
         <SettingsGroup>{children}</SettingsGroup>
       </SettingsSection>
       <SettingsSection
-        title="Profiles"
-        description="Each profile keeps its own sign-ins and site data."
+        title="Shared profiles"
+        description="Stay logged in across every task that uses the same profile."
         dataTestId="browser-profiles-settings"
       >
         <DesktopErrorBanner
@@ -505,65 +549,24 @@ export function BrowserProfilesSettings({
             Browser data from deleted or reset profiles is still on disk.
           </Notice>
         )}
+        <BrowserSharedProfileSwitch shared={shared} disabled={busy} />
         <SettingsGroup>
-          {profiles.map((profile) => (
-            // Picking a profile opens its settings below; the chosen row
-            // carries the checkmark.
-            <SettingsButtonRow
+          {named.map((profile) => (
+            <BrowserProfileRow
               key={profile.profileId}
-              trailing="open"
-              data-testid={`browser-profile-row-${profile.profileId}`}
-              onClick={() => select(profile.profileId)}
-              label={
-                // The dot sits in the rows' mark column, centered with the
-                // plus of Add profile, and every name starts on the same
-                // edge. A named profile shows the color the person gave
-                // it. A task profile has no color of its own, and a dot
-                // beside it reads as a status, so it shows a quiet globe
-                // instead of an empty column (Daniil, 2026-11-30).
-                <SettingsMarkLabel
-                  mark={
-                    profile.kind === 'named' ? (
-                      <BrowserProfileDot
-                        {...(profile.color ? { color: profile.color } : {})}
-                      />
-                    ) : (
-                      <Globe
-                        size={16}
-                        aria-hidden
-                        className="shrink-0 fg-tertiary"
-                      />
-                    )
-                  }
-                  title={
-                    <span className="block truncate">
-                      {profile.displayName}
-                    </span>
-                  }
-                />
+              profile={profile}
+              meta={
+                sharedProfileStartsNewTasks(shared.state, profile.profileId)
+                  ? { text: 'New tasks start here', mono: false }
+                  : rowLabel(profile, projects, colliding)
               }
-              meta={<ScopeLabel {...rowLabel(profile, projects, colliding)} />}
+              disabled={busy}
+              onOpen={() => select(profile.profileId)}
+              onAction={(action) => onRowAction(profile, action)}
             />
           ))}
-          {/* First load only: loading more keeps the listed profiles and
-              holds the button until the next page arrives. */}
           {loading && profiles.length === 0 && (
             <SettingsLoading rows={2} dataTestId="browser-profiles-loading" />
-          )}
-          {nextOffset !== undefined && (
-            <SettingsRow
-              label="More profiles"
-              control={
-                <Button
-                  size="compact"
-                  variant="secondary"
-                  disabled={loading || firstPagePending}
-                  onClick={loadMore}
-                >
-                  Load more
-                </Button>
-              }
-            />
           )}
           <SettingsAddRow
             label="Add profile"
@@ -572,6 +575,34 @@ export function BrowserProfilesSettings({
             onClick={openCreate}
           />
         </SettingsGroup>
+        {tasks.length > 0 && (
+          <Disclosure
+            open={tasksOpen}
+            onOpenChange={setTasksOpen}
+            label={`Task-only profiles (${tasks.length}${nextOffset === undefined ? '' : '+'})`}
+            dataTestId="browser-profile-task-section"
+          >
+            <p className="text-s text-pretty fg-secondary">
+              Each task keeps its own logins here, removed when the task is
+              archived.
+            </p>
+            <SettingsGroup>
+              {tasks.map((profile) => (
+                <BrowserProfileRow
+                  key={profile.profileId}
+                  profile={profile}
+                  meta={rowLabel(profile, projects, colliding)}
+                  disabled={busy}
+                  onOpen={() => select(profile.profileId)}
+                  onAction={(action) => onRowAction(profile, action)}
+                />
+              ))}
+            </SettingsGroup>
+          </Disclosure>
+        )}
+        {nextOffset !== undefined && (
+          <SettingsGroup>{moreProfiles}</SettingsGroup>
+        )}
       </SettingsSection>
       {creating && (
         <DialogModal
@@ -630,18 +661,14 @@ export function BrowserProfilesSettings({
         </DialogModal>
       )}
       {selected && (
-        // A profile's settings and data open over the list, so the page
-        // stays the list of profiles. Automation scopes both together.
         <DialogModal
-          title={selected.displayName}
+          title={profileTitle(selected)}
           subtitle={profileSummary(selected, projects)}
           maxWidth="xl"
           onClose={() => select(undefined)}
           dataTestId="browser-profile-details"
         >
           <div className="flex flex-col gap-6">
-            {/* The page's own banner is behind this dialog, so a failed
-                change here says so here, with the same recovery. */}
             <DesktopErrorBanner
               errorSource="browser-profiles-error"
               className=""
@@ -679,6 +706,7 @@ export function BrowserProfilesSettings({
                       control={
                         <>
                           <SettingsTextField
+                            ref={renameField}
                             id="browser-profile-rename"
                             width="wide"
                             aria-label="Profile name"
@@ -713,8 +741,6 @@ export function BrowserProfilesSettings({
                     }
                   />
                 )}
-                {/* The shared permissions control lays out both agent
-                  permissions itself, so together they are one row here. */}
                 <BrowserProfilePermissions
                   task={selected.kind === 'task'}
                   allowEnable={selected.agentPermissions.allowEnable}
@@ -726,7 +752,7 @@ export function BrowserProfilesSettings({
                 {selected.kind === 'named' && (
                   <SettingsRow
                     label="Delete profile"
-                    description="Removes it with its sign-ins and site data."
+                    description="Removes it with its logins and site data."
                     control={
                       <Button
                         size="compact"
@@ -734,33 +760,7 @@ export function BrowserProfilesSettings({
                         variant="destructive"
                         data-testid="browser-profile-delete"
                         disabled={busy}
-                        onClick={() =>
-                          void run(
-                            async () => {
-                              const epoch = selectionEpoch.current;
-                              const result =
-                                await window.api.browser.profiles.previewDelete(
-                                  {
-                                    profileId: selected.profileId,
-                                    expectedMetadataRevision:
-                                      selected.metadataRevision,
-                                  },
-                                );
-                              if (
-                                epoch === selectionEpoch.current &&
-                                selectedIdRef.current === selected.profileId &&
-                                result.profileId === selected.profileId
-                              )
-                                setPreview({
-                                  ...result,
-                                  selectionEpoch: epoch,
-                                  displayName: selected.displayName,
-                                });
-                            },
-                            "Couldn't check what deleting this profile removes.",
-                            { kind: 'profile', profileId: selected.profileId },
-                          )
-                        }
+                        onClick={() => askDelete(selected)}
                       >
                         Delete profile
                       </Button>
@@ -786,7 +786,6 @@ export function BrowserProfilesSettings({
                     destructive
                     busy={busy}
                     errorMessage={inlineFailureText(profileDialogError)}
-                    // The dialog's banner records this failure.
                     errorRecordingDisabled
                     {...(profileDialogError?.details === undefined
                       ? {}
@@ -838,45 +837,103 @@ export function BrowserProfilesSettings({
   );
 }
 
-/** One line under a profile's name in its dialog: what the profile is for. */
+function BrowserProfileRow({
+  profile,
+  meta,
+  disabled,
+  onOpen,
+  onAction,
+}: {
+  readonly profile: BrowserProfileRecord;
+  readonly meta: { text: string; mono: boolean };
+  readonly disabled: boolean;
+  readonly onOpen: () => void;
+  readonly onAction: (action: BrowserProfileRowAction) => void;
+}): JSX.Element {
+  const nameId = useId();
+  const scopeId = useId();
+  const identityIds = meta.text ? `${nameId} ${scopeId}` : nameId;
+  const testId = `browser-profile-row-${profile.profileId}`;
+  return (
+    <SettingsButtonRow
+      trailing="open"
+      data-testid={testId}
+      {...(meta.text ? { 'aria-labelledby': identityIds } : {})}
+      onClick={onOpen}
+      label={
+        <SettingsMarkLabel
+          mark={
+            profile.kind === 'named' ? (
+              <BrowserProfileDot
+                {...(profile.color ? { color: profile.color } : {})}
+              />
+            ) : (
+              <Globe size={16} aria-hidden className="shrink-0 fg-tertiary" />
+            )
+          }
+          title={
+            <span
+              id={nameId}
+              className={`block truncate ${POSTHOG_REPLAY_MASK_CLASS}`}
+            >
+              {profileTitle(profile)}
+            </span>
+          }
+        />
+      }
+      meta={<ScopeLabel {...meta} id={scopeId} />}
+      {...(profile.kind === 'named'
+        ? {
+            action: (
+              <BrowserProfileRowMenu
+                nameIds={identityIds}
+                revision={profile.metadataRevision}
+                disabled={disabled}
+                testIdPrefix={testId}
+                onAction={onAction}
+              />
+            ),
+          }
+        : {})}
+    />
+  );
+}
+
+function profileTitle(profile: BrowserProfileRecord): string {
+  return profile.kind === 'task' ? 'Task-only profile' : profile.displayName;
+}
+
 function profileSummary(
   profile: BrowserProfileRecord,
   projects: SidebarItem[],
 ): string {
-  if (profile.kind !== 'task') return 'Use it in any task.';
+  if (profile.kind !== 'task') return 'Shared across tasks.';
   const scope = taskScopeLabel(profile, projects);
   return scope.mono || !scope.text
     ? 'Used by one task.'
     : `Used by one task: ${scope.text}.`;
 }
 
-/** Trailing identity for a profile row: a name, or a monospaced id fallback. */
 function ScopeLabel({
   text,
   mono,
+  id,
 }: {
   text: string;
   mono: boolean;
+  id?: string;
 }): JSX.Element | null {
   if (!text) return null;
   return (
     <span
-      className={`max-w-48 shrink-0 truncate text-s fg-tertiary ${mono ? 'font-mono' : ''}`}
+      id={id}
+      className={`max-w-48 shrink-0 truncate text-s fg-tertiary ${mono ? 'font-mono' : ''} ${POSTHOG_REPLAY_MASK_CLASS}`}
     >
       {text}
     </span>
   );
 }
 
-/**
- * One readable line for the pending retired-storage jobs.
- *
- * A failure carries a diagnostic message, and it is the only thing that tells
- * the user why Retry might not work either — a locked file, a missing
- * directory. Counting the failures without saying what went wrong leaves them
- * pressing the same button. One message is enough: the failures in a batch are
- * near-always the same cause, and the notice is a summary line, not a log.
- */
 function summarizeCleanup(
   jobs: Awaited<
     ReturnType<typeof window.api.browser.profiles.cleanupStatus>

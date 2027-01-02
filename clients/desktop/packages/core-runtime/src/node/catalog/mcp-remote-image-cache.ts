@@ -12,6 +12,7 @@ import { request as httpRequest } from 'node:http';
 import { request as httpsRequest } from 'node:https';
 import { BlockList, isIP, type LookupFunction } from 'node:net';
 import { join } from 'node:path';
+import { directAgentFor } from '../direct-agent';
 
 interface PinnedHttpAddress {
   address: string;
@@ -59,12 +60,6 @@ function mappedIpv4Address(address: string): string | null {
   return [high >> 8, high & 0xff, low >> 8, low & 0xff].join('.');
 }
 
-/**
- * True for an address outside the public internet (loopback, private,
- * link-local, carrier-grade NAT, documentation, multicast, reserved,
- * IPv4-mapped forms of those). Also used by the core daemon's allowlisted
- * HTTPS client (CAN-9907).
- */
 export function isNonPublicIpAddress(address: string): boolean {
   const normalized = address.toLowerCase().replace(/^\[|\]$/g, '');
   const mappedIpv4 = mappedIpv4Address(normalized);
@@ -104,6 +99,7 @@ function fetchPinnedHttpGetResponse(
         headers,
         signal,
         lookup: pinnedLookup,
+        agent: directAgentFor(url),
       },
       (incoming) => {
         try {
@@ -443,11 +439,6 @@ export interface CoreRemoteImageCacheOptions {
   readonly diskCacheDir?: string;
 }
 
-/**
- * Instance-scoped SSRF-hardened remote image resolver for core-daemon.
- * Enforces public-only IP pinning on every hop, content-type allowlist,
- * 1 MiB image cap, 256 KiB HTML head cap, and bounded LRU + disk cache.
- */
 export function createCoreRemoteImageCache(
   options: CoreRemoteImageCacheOptions = {},
 ): CoreRemoteImageCache {
@@ -472,9 +463,7 @@ export function createCoreRemoteImageCache(
       try {
         const { size, mtimeMs } = await stat(file);
         entries.push({ file, size, mtimeMs });
-      } catch {
-        // Removed meanwhile.
-      }
+      } catch {}
     }
     let count = entries.length;
     let bytes = entries.reduce((total, entry) => total + entry.size, 0);

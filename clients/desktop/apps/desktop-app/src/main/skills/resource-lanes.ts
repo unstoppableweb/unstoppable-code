@@ -6,6 +6,7 @@ import {
 import { isBotProjectId } from '@canopy/protocol/chat-targets';
 import { classifyResourceOwner } from '@canopy/execution-engine/lib/resource-context';
 import type { ResourceContextInput } from '@canopy/execution-engine/lib/resource-context-policy';
+import type { CatalogSkillExpectedContext } from '@canopy/protocol/canopy-core';
 import type { WorkspaceContext } from '@canopy/protocol/workspace-context';
 import {
   LanePartitioned,
@@ -37,6 +38,17 @@ export async function skillContextSnapshot(): Promise<string> {
     state.revision,
     state.context,
   ]);
+}
+
+export async function skillExpectedContext(): Promise<
+  CatalogSkillExpectedContext | undefined
+> {
+  if (!skillResourceContextEnabled()) return undefined;
+  const service = getWorkspaceContextService();
+  await service.initialize();
+  await service.whenIdle();
+  const { revision, context } = service.getState();
+  return { accountId: service.accountId(), revision, context };
 }
 
 export async function assertSkillContextSnapshot(
@@ -160,7 +172,6 @@ function decodeCursor(value: string, snapshot: string, query: string): Cursor {
   return { snapshot, query, lanes };
 }
 
-/** Each lane keeps its own conditional response, cursor and in-flight request. */
 export async function listSkillLanes(
   params: ListSharedSkillsRequest,
   fetch: (
@@ -237,9 +248,8 @@ export async function listSkillLanes(
         },
       );
       const allowed = await Promise.all(
-        page.skills.map(
-          async (row): Promise<boolean> =>
-            skillContextAllowed({ owner: row.owner }),
+        page.skills.map(async (row): Promise<boolean> =>
+          skillContextAllowed({ owner: row.owner }),
         ),
       );
       const data = page.skills.filter((row, index) => {

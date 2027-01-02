@@ -4,7 +4,6 @@ import { STANDALONE_CHAT_PROJECT_ID } from '@canopy/desktop-shared/types';
 import { buildChatSessionKey } from '@canopy/core-runtime/node/agent/session';
 import { openCodeHostPort } from '@canopy/core-runtime/node/agent/providers/opencode';
 
-/** Keep native forks and ordinary turns on the same canonical private profile. */
 export function getOpenCodeSessionProfile(scope: {
   projectId: string;
   worktreeId: string;

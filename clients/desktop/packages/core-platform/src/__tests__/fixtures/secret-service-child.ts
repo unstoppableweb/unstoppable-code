@@ -1,4 +1,3 @@
-// Disposable Secret Service only. Never inherit a login bus, HOME or XDG root.
 import assert from 'node:assert/strict';
 import { spawn, execFileSync } from 'node:child_process';
 import type { ChildProcessWithoutNullStreams } from 'node:child_process';
@@ -14,7 +13,6 @@ import { createInterface } from 'node:readline';
 import { registerHooks, stripTypeScriptTypes } from 'node:module';
 import { fileURLToPath } from 'node:url';
 
-// Standalone Node must resolve the same extensionless TS imports as Jest.
 registerHooks({
   resolve(specifier, context, next) {
     try {
@@ -140,7 +138,6 @@ mkdirSync(join(root, 'control'), { mode: 0o700 });
 function start(file: string, args: string[]): ChildProcessWithoutNullStreams {
   const child = spawn(file, args, { env, stdio: ['pipe', 'pipe', 'pipe'] });
   children.push(child);
-  // Provider diagnostics may contain caller attributes: never print them.
   child.stderr.resume();
   return child;
 }
@@ -179,7 +176,6 @@ const watchdog = setTimeout(() => {
 }, 15_000);
 watchdog.unref();
 try {
-  // No service directories: the missing-provider case must not auto-activate GNOME.
   if (mode === 'no-provider')
     writeFileSync(
       join(root, 'bus.conf'),
@@ -318,7 +314,6 @@ try {
       }
     }
     index = 0;
-    // Moving a host's data root does not enter this adapter's storage identity.
     process.env.CANOPY_DATA_DIR = join(root, 'other-data');
     for (const brand of ['canopy', 'unstoppable-code']) {
       for (const build of ['stable', 'internal', 'rc', 'dev'] as const) {
@@ -423,7 +418,6 @@ try {
     assert.equal(results.filter((r) => r.code === 'ok').length, 1);
     assert.equal(results.filter((r) => r.code === 'conflict').length, 7);
     assert.equal((await run('delete')).code, 'ok');
-    // Queued abort cannot reach the backend, even behind an active request.
     const active = run('status');
     const queued = new AbortController();
     const pending = run('create', new Uint8Array([3]), {
@@ -585,7 +579,6 @@ try {
     assert.equal(native.diagnostics().promptCalls, 0);
     assert.equal(native.diagnostics().dismissCalls, 0);
   } else throw new Error('Unknown qualification mode.');
-  // Diagnostics contain only counters, never material, identities or provider errors.
   assert.deepEqual(Object.keys(native.diagnostics()).sort(), [
     'apiCalls',
     'dismissCalls',

@@ -32,29 +32,6 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
---- packages/desktop-shared/resources/code-graph/licenses/swift.txt ---
-MIT License
-
-Copyright (c) 2021 alex-pinkus
-
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
-
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
-
 --- packages/ui-shared/src/assets/fonts/geist-mono/LICENSE.txt ---
 Copyright 2024 The Geist Project Authors (https://github.com/vercel/geist-font)
 
@@ -338,6 +315,74 @@ INCLUDING ANY GENERAL, SPECIAL, INDIRECT, INCIDENTAL, OR CONSEQUENTIAL
 DAMAGES, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
 FROM, OUT OF THE USE OR INABILITY TO USE THE FONT SOFTWARE OR FROM
 OTHER DEALINGS IN THE FONT SOFTWARE.
+
+--- packages/ui-shared/src/icons/vendor/central/LICENSE ---
+# Iconists License Agreement
+
+> For the most up-to-date version of this license, please visit: https://iconists.co/license
+
+This legal contract ("Agreement") is between you ("Licensee", "Customer") and David & Storm GbR - iconists ("Licensor", "Company", "we", "us", "our").
+
+## License Types
+
+We offer three license types for all our products, depending on your team size:
+
+### Single License
+
+- For individuals, freelancers, etc.
+
+### Team License
+
+- For small teams up to 5 users
+
+### Enterprise License
+
+- For companies, unlimited users
+
+### Ultimate License
+
+- For companies, unlimited users
+
+## Grant of License
+
+Licensor grants Licensee a non-exclusive, non-transferable, worldwide right to use the Product, subject to the terms and conditions set forth in this Agreement.
+
+## License Summary
+
+Any purchased license (paid and demo) allows you to use our digital assets in unlimited personal and commercial projects for yourself or a client. If you have more than one designer on your team, please purchase a license with the appropriate number of seats.
+
+## Permitted Uses
+
+- Client work: Develop an End Product for clients
+- Personal and commercial endeavors: Create personal or commercial End Products
+- Digital products for sale: Craft digital End Products for resale, such as UI kits, website themes, and templates
+- Physical products for sale: Design physical End Products for resale, including t-shirts, books, stickers, etc.
+- Modification and combination: Modify the Item and combine it with other digital assets
+- Unlimited projects: Utilize the Asset in multiple End Products without restrictions
+- Backups: Store backup copies of the Asset within your Figma account or physical/cloud storage
+- Library publication: Publish the Asset as a library within your Figma account
+- Access sharing: Share Asset access with team members (Team/Enterprise license only)
+
+## Forbidden Uses
+
+- Public sharing: Do not share the Item or its parts publicly on the web
+- Link sharing: Do not share the Item's link or distribute/embed it using Figma or other software
+- Private sharing: Do not share with friends or colleagues unless under Team/Enterprise license
+- Embedding Restrictions: Do not include the complete Asset within the End Product
+- Redistribution: Do not redistribute the Item or its parts as your own
+- Extraction: End users cannot extract the Item for separate use
+- Icon Limits: Do not exceed 300 icons per style in a single end product when combining multiple styles
+- Duplication: Team members cannot duplicate the Asset for use outside team projects
+
+## Copyright and Ownership
+
+All rights, title, and interest in and to the Product, including all intellectual property rights therein, are and shall remain the exclusive property of Licensor. Nothing in this Agreement shall be construed to transfer any rights, title, or interest in the Product to Licensee, except as expressly provided herein.
+
+## Enforcement
+
+If the Licensor has reason to suspect that the Customer has violated this agreement, the Licensor may terminate the agreement and restrict the Customer's ability to download the Asset. Upon termination, the original and all copies of the Asset, including backup copies, must be destroyed.
+
+The Licensor will send a notice to the email address provided by the Customer during the purchase after terminating this agreement or limiting access. These measures do not restrict the Licensor's ability to enforce this agreement through other means, such as pursuing legal action.
 
 --- packages/ui-shared/src/icons/vendor/lobehub/LICENSE ---
 MIT License
@@ -749,7 +794,7 @@ pnpm dependencies
 =================
 
 @agentclientprotocol/sdk
-Version: 1.4.0
+Version: 2.15.0
 License: Apache-2.0
 
 @antfu/install-pkg
@@ -1364,6 +1409,10 @@ License: MIT
 Version: 2.11.2
 License: MIT
 
+@sqlite.org/sqlite-wasm
+Version: 3.55.0-build1
+License: Apache-2.0
+
 @stablelib/base64
 Version: 1.0.1
 License: MIT
@@ -1576,10 +1625,6 @@ License: MIT
 Version: 0.0.6
 License: MIT
 
-@typescript/typescript6
-Version: 6.0.2
-License: Apache-2.0
-
 @upsetjs/venn.js
 Version: 2.0.0
 License: MIT
@@ -1615,6 +1660,10 @@ License: MIT
 @xyflow/system
 Version: 0.0.77
 License: MIT
+
+@zip.js/zip.js
+Version: 2.28.0
+License: BSD-3-Clause
 
 accepts
 Version: 2.0.0
@@ -2381,7 +2430,7 @@ Version: 4.0.0
 License: MIT
 
 js-yaml
-Version: 4.1.1
+Version: 4.3.3
 License: MIT
 
 jsesc
@@ -3224,10 +3273,6 @@ type-is
 Version: 2.0.1
 License: MIT
 
-typescript
-Version: 6.0.3
-License: Apache-2.0
-
 underscore
 Version: 1.13.8
 License: MIT
@@ -3296,10 +3341,6 @@ vscode-jsonrpc
 Version: 8.2.1
 License: MIT
 
-web-tree-sitter
-Version: 0.26.10
-License: MIT
-
 web-vitals
 Version: 6.2.1
 License: Apache-2.0
@@ -3329,7 +3370,7 @@ Version: 1.3.4
 License: ISC
 
 ws
-Version: 8.22.0
+Version: 8.23.4
 License: MIT
 
 xlsx
@@ -3370,6 +3411,10 @@ License: ISC
 
 zod
 Version: 4.3.6
+License: MIT
+
+zod
+Version: 4.6.7
 License: MIT
 
 zustand

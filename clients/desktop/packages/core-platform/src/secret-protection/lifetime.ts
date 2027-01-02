@@ -4,7 +4,6 @@ import {
 } from '../supervision/windows-closure';
 import type { NativeProtectionWork } from './work';
 
-/** One witness edge per owner; outstanding work has no cumulative call limit. */
 export function createNativeProtectionLifetime(): NativeProtectionWork & {
   readonly signal: AbortSignal;
   admit(): void;

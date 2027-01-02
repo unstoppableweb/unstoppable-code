@@ -42,7 +42,6 @@ export function getManagedDelegationSurfacePolicy(
   return MANAGED_DELEGATION_SURFACE_POLICIES[surface];
 }
 
-/** Remove only the Code-only worktree capability on non-Code surfaces. */
 export function filterManagedDelegationCapabilities<T extends string>(
   surface: ManagedDelegationSurface,
   capabilities: readonly T[],
@@ -56,10 +55,6 @@ function isRecord(input: unknown): input is Record<string, unknown> {
   return typeof input === 'object' && input !== null && !Array.isArray(input);
 }
 
-/**
- * Enforce a managed surface's isolation policy before caller-supplied values
- * are bound to a provider request. Other validation remains parser-owned.
- */
 export function validateManagedDelegationSurfaceIsolation(
   surface: ManagedDelegationSurface,
   input: unknown,

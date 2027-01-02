@@ -1,7 +1,22 @@
-import { mkdir, readFile, rm } from 'node:fs/promises';
-import { flushDirectory } from '@canopy/core-platform/directory-flush';
+import {
+  chmod,
+  cp,
+  lstat,
+  mkdir,
+  open,
+  readdir,
+  readFile,
+  rm,
+} from 'node:fs/promises';
+import type { Stats } from 'node:fs';
+import {
+  directoryFlushOpenFlags,
+  flushDirectory,
+} from '@canopy/core-platform/directory-flush';
+import { hostOperatingSystem } from '@canopy/core-platform/host-platform';
 import * as path from 'node:path';
 import type { PipelinePackageResource } from '@canopy/protocol/pipelines';
+import { PIPELINE_ASSET_ID_PATTERN } from '@canopy/pipeline-interop/assets';
 import {
   createPipelineAssetStore,
   type PipelineAssetEnvironment,
@@ -12,34 +27,17 @@ import type { AutomationPipelineAssetChanges } from '@canopy/desktop-shared/type
 import {
   getPipelineAssetsDir,
   getPipelineAssetsManifestPath,
+  getPipelineDataRoot,
 } from '../lib/paths';
 import { renameWithRetry } from '../lib/atomic-file';
 import { writeStoreFileDurably } from '../lib/durable-store-write';
 import { logMainProcessWarn } from '../lib/main-process-logging';
 
-/**
- * Installs an automation package's `file_asset` resources into the data dir
- * of the local pipeline that declared them, and records what it wrote in
- * `assets.json`. The package cache keeps the reviewed, immutable copy; the
- * asset dir is the recipient's working copy. Electron-main compatibility path
- * for `core.initiatedWork` installs, over the portable asset store
- * (CAN-7058).
- */
-
-export type {
-  PipelineAssetFileWrite,
-  PipelineAssetInstallPlan,
-  PipelineAssetsManifestV1,
-} from '@canopy/core-runtime/node/pipeline/store';
-
-/** Electron main's asset files under its data root, installed durably. */
 export const pipelineAssetEnvironment: PipelineAssetEnvironment = {
   assetsDir: getPipelineAssetsDir,
   manifestPath: getPipelineAssetsManifestPath,
   createAssetFolder: async (localPipelineId, relativeFolder) => {
     const assetsDir = getPipelineAssetsDir(localPipelineId);
-    // Only the asset dir itself gets its parents; every other folder is
-    // created alone, and an existing one fails with EEXIST.
     await mkdir(
       path.resolve(assetsDir, ...relativeFolder.split('/')),
       relativeFolder === '.' ? { recursive: true } : {},
@@ -90,65 +88,194 @@ export const pipelineAssetEnvironment: PipelineAssetEnvironment = {
 
 const store = createPipelineAssetStore(pipelineAssetEnvironment);
 
-/** Reads a file from a verified package cache directory by its sha256. */
 export function packageCacheBlobReader(
   packagePath: string,
 ): (sha256: string) => Promise<Uint8Array> {
   return (sha256) => readFile(path.join(packagePath, 'blobs', sha256));
 }
 
-/** The recorded install hashes, or an empty record when none are readable. */
-export function readPipelineAssetsManifest(
+async function assetFileStats(filename: string): Promise<Stats | undefined> {
+  try {
+    const stats = await lstat(filename);
+    if (stats.isDirectory() || stats.isFile()) return stats;
+    throw new Error('Workflow files must be regular files or folders.');
+  } catch (error) {
+    if (error instanceof Error && 'code' in error && error.code === 'ENOENT')
+      return undefined;
+    throw error;
+  }
+}
+
+function hostKeepsExecuteBits(): boolean {
+  return hostOperatingSystem() !== 'win32';
+}
+
+export async function discardPipelineInstallAssets(
+  pipelineId: string,
+): Promise<void> {
+  const assets = getPipelineAssetsDir(pipelineId);
+  const folder = path.dirname(assets);
+  if (!(await assetFileStats(getPipelineDataRoot()))?.isDirectory()) return;
+  if (!(await assetFileStats(folder))?.isDirectory()) return;
+  await rm(assets, { recursive: true, force: true });
+  await rm(getPipelineAssetsManifestPath(pipelineId), { force: true });
+  await flushDirectory(folder);
+}
+
+async function syncFile(file: string): Promise<void> {
+  const handle = await open(
+    file,
+    directoryFlushOpenFlags(hostOperatingSystem()),
+  );
+  try {
+    await handle.sync();
+  } finally {
+    await handle.close();
+  }
+}
+
+async function flushCopiedFile(file: string): Promise<void> {
+  try {
+    await syncFile(file);
+    return;
+  } catch (error) {
+    const code =
+      typeof error === 'object' && error !== null && 'code' in error
+        ? error.code
+        : undefined;
+    if (code !== 'EPERM' && code !== 'EACCES') throw error;
+  }
+  const { mode } = await lstat(file);
+  await chmod(file, mode | 0o200);
+  try {
+    await syncFile(file);
+  } finally {
+    await chmod(file, mode);
+  }
+}
+
+async function flushCopiedTree(root: string, stopAt: string): Promise<void> {
+  const items = await readdir(root, { recursive: true, withFileTypes: true });
+  for (const item of items) {
+    const full = path.join(item.parentPath, item.name);
+    if (item.isDirectory()) {
+      await flushDirectory(full);
+      continue;
+    }
+    await flushCopiedFile(full);
+  }
+  for (
+    let folder = root;
+    folder.startsWith(stopAt);
+    folder = path.dirname(folder)
+  ) {
+    await flushDirectory(folder);
+    if (folder === stopAt) break;
+  }
+}
+
+export async function carryForwardAssets(
+  previousPipelineId: string,
   localPipelineId: string,
-): Promise<PipelineAssetsManifestV1> {
-  return store.readManifest(localPipelineId);
+  assetIds: ReadonlySet<string>,
+): Promise<void> {
+  const source = getPipelineAssetsDir(previousPipelineId);
+  if (!(await assetFileStats(getPipelineDataRoot()))?.isDirectory()) return;
+  if (!(await assetFileStats(path.dirname(source)))?.isDirectory()) return;
+  if (!(await assetFileStats(source))?.isDirectory()) return;
+  const dest = getPipelineAssetsDir(localPipelineId);
+  const previous = await store.readManifest(previousPipelineId);
+  const carried: PipelineAssetsManifestV1 = { version: 1, assets: {} };
+  for (const assetId of assetIds) {
+    if (!assetId || !PIPELINE_ASSET_ID_PATTERN.test(assetId))
+      throw new Error('The automation package has an invalid file resource.');
+    const from = path.join(source, assetId);
+    const stats = await assetFileStats(from);
+    if (!stats) continue;
+    if (!stats.isDirectory())
+      throw new Error('The workflow asset must be a folder.');
+    const to = path.join(dest, assetId);
+    await cp(from, to, {
+      recursive: true,
+      dereference: false,
+      force: false,
+      errorOnExist: true,
+      filter: async (filename) => {
+        if (!(await assetFileStats(filename)))
+          throw new Error(
+            'Workflow files changed during the update. Try again.',
+          );
+        return true;
+      },
+    });
+    const copied = await readdir(to, { recursive: true, withFileTypes: true });
+    if (copied.some((item) => !item.isFile() && !item.isDirectory()))
+      throw new Error('Workflow files must be regular files or folders.');
+    await flushCopiedTree(to, path.dirname(dest));
+    const record = previous.assets[assetId];
+    if (record) carried.assets[assetId] = record;
+  }
+  if (Object.keys(carried.assets).length > 0) {
+    await pipelineAssetEnvironment.writeManifest(
+      localPipelineId,
+      `${JSON.stringify(carried, null, 2)}\n`,
+    );
+  }
 }
 
-/**
- * What installing the package's `file_asset` resources into a local
- * pipeline would write, without writing. `seed` writes only files that are
- * missing; `replace` overwrites. `assets.json` then records the hash of
- * every file install wrote (for `seed`, a file left in place keeps the hash
- * an earlier install recorded, or its own when it already matches).
- */
-export function planPipelineAssetInstall(input: {
+export async function installPipelineAssets(input: {
   localPipelineId: string;
-  /** The package's `file_asset` resources for this pipeline. */
-  resources: readonly PipelinePackageResource[];
-}): Promise<PipelineAssetInstallPlan> {
-  return store.plan(input);
-}
-
-/**
- * Copy each `file_asset` resource from the cached package into
- * `getPipelineAssetsDir(localPipelineId)/<assetId>`, as
- * {@link planPipelineAssetInstall} plans, then write `assets.json`.
- * `beforeWrite` receives the plan before the first write, so an install can
- * keep what it replaces (CAN-5677).
- * Idempotent: a retry writes the same bytes and the same record.
- */
-export function installPipelineAssets(input: {
-  localPipelineId: string;
-  /** The verified cache directory of the package. */
   packagePath: string;
-  /** The package's `file_asset` resources for this pipeline. */
   resources: readonly PipelinePackageResource[];
+  previousPipelineId?: string;
+  declaredAssetIds?: readonly string[];
   beforeWrite?: (plan: PipelineAssetInstallPlan) => Promise<void>;
 }): Promise<PipelineAssetsManifestV1> {
-  const { packagePath, ...rest } = input;
-  return store.install({
+  const { packagePath, previousPipelineId, declaredAssetIds, ...rest } = input;
+  if (previousPipelineId !== undefined) {
+    await carryForwardAssets(
+      previousPipelineId,
+      input.localPipelineId,
+      new Set([
+        ...(declaredAssetIds ?? []),
+        ...input.resources.flatMap(({ assetId }) =>
+          assetId === undefined ? [] : [assetId],
+        ),
+      ]),
+    );
+  }
+  const installed = await store.install({
     ...rest,
     readBlob: packageCacheBlobReader(packagePath),
   });
+  if (previousPipelineId !== undefined) {
+    const layout = await store.inspectRequiredLayout({
+      ...rest,
+      checkModes: hostKeepsExecuteBits(),
+    });
+    if (!layout.complete)
+      throw new Error('Workflow files changed during the update. Try again.');
+    for (const { relativePath, mode } of layout.modeChanges) {
+      await chmod(
+        path.resolve(getPipelineAssetsDir(rest.localPipelineId), relativePath),
+        mode,
+      );
+    }
+  }
+  return installed;
 }
 
-/**
- * What {@link installPipelineAssets} would do to the files already in a
- * local pipeline's asset dirs, without writing. A file counts as edited here
- * when it differs from the hash `assets.json` recorded for it, or when
- * install never recorded it. Files that already match the share are left
- * out.
- */
+export async function hasCurrentRequiredPipelineAssets(input: {
+  localPipelineId: string;
+  resources: readonly PipelinePackageResource[];
+}): Promise<boolean> {
+  const { complete, modeChanges } = await store.inspectRequiredLayout({
+    ...input,
+    checkModes: hostKeepsExecuteBits(),
+  });
+  return complete && modeChanges.length === 0;
+}
+
 export function previewPipelineAssetChanges(input: {
   localPipelineId: string;
   resources: readonly PipelinePackageResource[];

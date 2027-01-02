@@ -9,10 +9,6 @@ export const STRESS_TRANSCRIPT = Object.freeze({
   leanId: 'stress-lean',
 });
 
-// Same composition as the implanted Default chat: 25 agent turns, 647 rows
-// per turn, 480 tool exchanges, three mid-turn question/answer exchanges,
-// and a 26 KB Markdown handoff. Answers explicitly stay within the running
-// turn so all 25 display turns exceed the 500-row paging boundary.
 export function buildStressTranscriptMessages({
   turns = 25,
   batches = 160,
@@ -182,35 +178,39 @@ export async function seedStressTranscript(userDataDir, config = {}) {
   ];
   let indexes;
   try {
-    await storage.migrate(async () => ({
-      revision: 1,
-      index: { activeTabId: leanId, runtimeByChatId: {} },
-      recovery: {
-        receipts: [],
-        mutationIds: [],
-        removedTabIds: [],
-        removedArchiveEntryIds: [],
-        removedMessageIds: [],
-      },
-      chats: (async function* () {
-        for (const tab of tabs)
-          yield {
-            metadata: tab,
-            messages: (async function* () {
-              if (tab.id === chatId) yield* messages;
-              else
-                yield {
-                  id: 'stress-lean-message',
-                  role: 'assistant',
-                  timestamp: Date.parse(createdAt),
-                  blocks: [
-                    { type: 'text', text: 'Stress lean sibling ready.' },
-                  ],
-                };
-            })(),
-          };
-      })(),
-    }));
+    await storage.migrate(
+      async () => ({
+        revision: 1,
+        index: { activeTabId: leanId, runtimeByChatId: {} },
+        recovery: {
+          receipts: [],
+          mutationIds: [],
+          removedTabIds: [],
+          removedArchiveEntryIds: [],
+          removedMessageIds: [],
+        },
+        chats: (async function* () {
+          for (const tab of tabs)
+            yield {
+              metadata: tab,
+              messages: (async function* () {
+                if (tab.id === chatId) yield* messages;
+                else
+                  yield {
+                    id: 'stress-lean-message',
+                    role: 'assistant',
+                    timestamp: Date.parse(createdAt),
+                    blocks: [
+                      { type: 'text', text: 'Stress lean sibling ready.' },
+                    ],
+                  };
+              })(),
+            };
+        })(),
+      }),
+      undefined,
+      { writerPrincipal: 'daemon' },
+    );
     mkdirSync(root, { recursive: true });
     writeFileSync(
       path.join(root, 'work-entries.json'),
@@ -235,9 +235,6 @@ export async function seedStressTranscript(userDataDir, config = {}) {
     );
     indexes = await storage.indexes();
   } finally {
-    // The seed takes the scope's cross-process writer lock, which this harness
-    // process would hold until it exits; hand it back so main can write the
-    // scope after launch.
     await releaseChatScopeWriterLock(storage.directory);
   }
   const transcript = indexes.live.tabs.find(

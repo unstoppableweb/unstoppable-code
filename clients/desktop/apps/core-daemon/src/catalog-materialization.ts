@@ -40,7 +40,6 @@ import { getSkillSourceDirectoryName } from '@canopy/core-runtime/node/catalog/s
 import {
   ExecutionSecretGrants,
   ExecutionSecretStageError,
-  storedSecretRef,
 } from '@canopy/core-runtime/node/execution-secrets';
 import {
   isPathInside,
@@ -62,25 +61,10 @@ import {
   accountMcpAccountName,
   isAccountMcpConnectionEnabled,
   type AccountMcpConnection,
-  type McpServerConfigData,
-  type McpServerData,
-  type McpServerDefinitionData,
   type McpServerIndexEntry,
 } from '@canopy/protocol/mcp-servers';
 import type { PluginCopyProvenance } from '@canopy/protocol/plugins';
 import { BUILT_IN_SKILL_SOURCE_ID } from '@canopy/protocol/skills';
-
-/*
- * CAN-9911: `worker.catalog.materialize`, `worker.catalog.materialization.get`
- * and `worker.catalog.materialization.release` on `core-daemon` as SOLE owner.
- *
- * All materialized records, running attempts and secret-bearing pinned bundles
- * live exclusively in this daemon's memory. Device MCP server secrets are
- * redeemed strictly in-process through a dedicated `ExecutionSecretGrants`
- * backed by `createDaemonExecutionSecretReader({ mcpServers })` after the
- * daemon independently verifies every secret-bearing MCP descriptor against
- * `McpServerDiskRepository`. No raw secret or host path ever crosses the wire.
- */
 
 export const WORKER_CATALOG_OWNER_GRANTS: Readonly<
   CanopyCallerDescriptor['grants']
@@ -90,11 +74,6 @@ const LEGACY_ACCOUNT_MCP_REF_PREFIX = 'account:';
 const CUSTOM_ACCOUNT_MCP_SERVER_PREFIX = 'custom:';
 const FACET_KEYS = ['claude', 'codex', 'codexCompatibility'] as const;
 
-type SecretValueInput =
-  | string
-  | { readonly kind: 'stored-secret'; readonly ref: string };
-
-/** Fresh account list reads, memoized per bound account id. */
 type AccountListMemo = Map<
   string,
   Promise<readonly AccountMcpConnection[] | null>
@@ -127,28 +106,14 @@ export interface DaemonCatalogMaterializationOptions {
     readonly codexCompatDisabledPlugins?: readonly string[];
   }>;
   readonly mcpServerRepository: McpServerDiskRepository;
-  /**
-   * Reads the daemon's current cloud account custody state so account-bound
-   * materializations stay pinned to one account across cache lookup, joining,
-   * `get`, `release`, and bundle publication.
-   */
   readonly readCloudAccount?: () => Promise<DaemonCatalogCloudAccountState>;
-  /**
-   * Lists the cloud account's MCP connections for account-bound descriptors
-   * (zero secrets). Returns `[]` when signed out / unattached with no bound
-   * account, and `null` when cloud account connections are unavailable so
-   * lookup fails closed as retryable `unavailable`.
-   */
   readonly listAccountMcpConnections?: (
     signal: AbortSignal,
     expectedCloudAccountId?: string,
-    /** Materialization always asks for a fresh list, never the 60 s cache. */
     options?: { readonly fresh?: boolean },
   ) => Promise<readonly AccountMcpConnection[] | null>;
-  /** Optional test seams; production uses Node filesystem I/O. */
   readonly realpath?: (target: string) => Promise<string>;
   readonly realpathSync?: (target: string) => string;
-  /** Reads `target` held open inside `root` (no symlink escape). */
   readonly readSkillFile?: (target: string, root: string) => Promise<Buffer>;
   readonly skillExists?: (target: string) => boolean;
   readonly maxRecords?: number;
@@ -159,7 +124,6 @@ export interface DaemonCatalogMaterializationOptions {
   };
 }
 
-/** Daemon-internal bundle reader: an account-owned bundle resolves only under its own account. */
 export interface DaemonCatalogMaterializationReader extends WorkerCatalogMaterializationReader {
   resolve(
     materializationId: string,
@@ -169,7 +133,6 @@ export interface DaemonCatalogMaterializationReader extends WorkerCatalogMateria
 
 export interface DaemonCatalogMaterialization {
   readonly module: RuntimeModule;
-  /** Daemon-internal bundle reader for future CAN-4115 worker session launch. Never exposed on the wire. */
   readonly reader: DaemonCatalogMaterializationReader;
   readonly revokeAllGrants: () => void;
 }
@@ -351,7 +314,6 @@ function hasOpaqueGitLayout(
   );
 }
 
-/** Exact parity with `@canopy/execution-engine/node/plugins/plugin-copy`'s `isUsablePluginCopyAsync`. */
 async function isUsablePluginCopyAsync(
   cachePath: string,
   provenance: PluginCopyProvenance | undefined,
@@ -644,6 +606,31 @@ async function resolvePluginRootReadOnly(
   return resolveFacetPathReadOnly(facet, marketplace);
 }
 
+export function resolveSignInPluginRoot(
+  plugin: CachedPlugin,
+  marketplace: CachedMarketplace,
+  provider: 'claude' | 'codex' | undefined,
+): {
+  readonly facet: { readonly externalSourceUrl?: string } | undefined;
+  readonly remoteSourceRestricted: boolean;
+  readonly hasClaudeFacet: boolean;
+  root(): Promise<string | null>;
+} {
+  const facets = parsePluginFacets(plugin, marketplace);
+  const facet = provider ? facets[provider] : (facets.claude ?? facets.codex);
+  return {
+    facet,
+    remoteSourceRestricted:
+      (facet?.provenance?.remoteSourceRestricted ??
+        provenanceOf(plugin)?.remoteSourceRestricted) === true,
+    hasClaudeFacet: facets.claude !== undefined,
+    root: () =>
+      facet
+        ? resolveFacetPathReadOnly(facet, marketplace)
+        : Promise.resolve(null),
+  };
+}
+
 async function computeSkillCatalogRevision(
   ref: { readonly sourceId: string; readonly skillName: string },
   skillMdPath: string,
@@ -750,10 +737,6 @@ function accountMcpConnectionUnusableReason(
   return null;
 }
 
-/**
- * Must match the desktop resolver's `mcpServerConfigRevision`
- * (`apps/desktop-app/src/main/mcp/mcp-materialization.ts`).
- */
 function mcpServerConfigRevision(input: {
   readonly binding: 'device' | 'account';
   readonly index: Readonly<Record<string, unknown>>;
@@ -769,7 +752,6 @@ function mcpServerConfigRevision(input: {
   });
 }
 
-/** What a saved account row's revision pins of its cloud connection. */
 function savedAccountConnectionRevision(
   connection: Pick<AccountMcpConnection, 'id' | 'routeId' | 'enabledTools'>,
 ): Readonly<Record<string, unknown>> {
@@ -777,88 +759,6 @@ function savedAccountConnectionRevision(
     id: connection.id,
     routeId: connection.routeId,
     enabledTools: connection.enabledTools,
-  };
-}
-
-function mapRecord<A, B>(
-  record: Readonly<Record<string, A>> | undefined,
-  map: (key: string, value: A) => B,
-): Record<string, B> | undefined {
-  if (record === undefined) return undefined;
-  return Object.fromEntries(
-    Object.entries(record).map(([key, value]) => [key, map(key, value)]),
-  );
-}
-
-function toStoredSecretInput(
-  serverId: string,
-  slot: string,
-  value: string,
-): SecretValueInput {
-  if (value.length === 0) return '';
-  return {
-    kind: 'stored-secret',
-    ref: storedSecretRef('mcp.server', serverId, slot),
-  };
-}
-
-/**
- * Exact parity with Electron main's `projectMcpServerData` (CAN-4411 F4 / CAN-4125):
- * preserves every definition and config field verbatim, replacing non-empty
- * secret fields with `{ kind: 'stored-secret', ref }` so `configRevision`
- * hashes match main's resolver byte-for-byte.
- */
-function projectMcpServerForMaterialization(server: McpServerData): {
-  readonly definition: McpServerDefinitionData<SecretValueInput>;
-  readonly configs: readonly McpServerConfigData<SecretValueInput>[];
-} {
-  const id = server.definition.id;
-  const project = (slot: string, value: string): SecretValueInput =>
-    toStoredSecretInput(id, slot, value);
-  const { definition } = server;
-  const headers = mapRecord(definition.headers, (name, value) =>
-    project(`definition/headers/${name}`, value),
-  );
-  const projectedDefinition: McpServerDefinitionData<SecretValueInput> = {
-    ...definition,
-    ...(headers !== undefined ? { headers } : {}),
-    ...(definition.oauth !== undefined
-      ? {
-          oauth: {
-            ...definition.oauth,
-            ...(definition.oauth.clientSecret !== undefined
-              ? {
-                  clientSecret: project(
-                    MCP_OAUTH_CLIENT_SECRET_SLOT,
-                    definition.oauth.clientSecret,
-                  ),
-                }
-              : {}),
-          },
-        }
-      : {}),
-  };
-  return {
-    definition: projectedDefinition,
-    configs: server.configs.map((config) => ({
-      ...config,
-      envVars:
-        mapRecord(config.envVars, (key, value) =>
-          project(`config/${config.id}/envVars/${key}`, value),
-        ) ?? {},
-      extraHeaders:
-        mapRecord(config.extraHeaders, (name, value) =>
-          project(`config/${config.id}/extraHeaders/${name}`, value),
-        ) ?? {},
-      ...(config.authToken !== undefined
-        ? {
-            authToken: project(
-              `config/${config.id}/authToken`,
-              config.authToken,
-            ),
-          }
-        : {}),
-    })),
   };
 }
 
@@ -938,11 +838,6 @@ function damagedMcpStateError(): CanopyOperationError {
   });
 }
 
-/**
- * Retryable `unavailable`. `materialize` is keyed (`same_idempotency_key`);
- * `materialization.get` and `.release` are inherent and only accept
- * `same_request`.
- */
 function unavailableError(
   message: string,
   retry: 'same_request' | 'same_idempotency_key' = 'same_idempotency_key',
@@ -968,11 +863,6 @@ function grantStageFailureError(error: unknown): CanopyOperationError {
   return unavailableError('Execution secrets cannot be staged right now.');
 }
 
-/**
- * Composes the daemon's single `worker.catalog` module (`materialize`,
- * `materialization.get`, `materialization.release`), its read-only host over
- * the data root, and its in-process `ExecutionSecretGrants`.
- */
 export function createDaemonCatalogMaterialization(
   options: DaemonCatalogMaterializationOptions,
 ): DaemonCatalogMaterialization {
@@ -988,7 +878,7 @@ export function createDaemonCatalogMaterialization(
     options.skillExists ?? ((target: string): boolean => existsSync(target));
   const builtinIds = builtinSkillSourceIds(options.brandId);
   const skillsRootDir = join(options.dataRoot, 'skills');
-  const skillsLockPath = join(options.dataRoot, 'skills-lock.json');
+  const skillsLockPath = join(skillsRootDir, 'skills-lock.json');
 
   const cachedMarketplaces = async (): Promise<
     readonly CachedMarketplace[]
@@ -1069,10 +959,6 @@ export function createDaemonCatalogMaterialization(
     }
   };
 
-  /**
-   * One fresh cloud list (past the 60 s cache) per memo: an attempt, or one
-   * revalidation, judges every account server against the same snapshot.
-   */
   const freshAccountList = (
     signal: AbortSignal,
     expectedCloudAccountId: string | undefined,
@@ -1132,15 +1018,6 @@ export function createDaemonCatalogMaterialization(
     };
   };
 
-  /**
-   * A saved `scope: 'account'` index row (CAN-9911): the revision hashes the
-   * persisted row, its selected config and the connection's id, route and
-   * tool allowlist, exactly as the desktop resolver does
-   * (`mcp-materialization.ts`), while the pinned connection is resolved
-   * independently under the bound cloud account — by its saved
-   * `accountConnectionId` when present — and must exist and be usable.
-   * Disk state alone never authorizes an account server.
-   */
   const describeSavedAccountMcp = async (
     ref: { readonly serverId: string; readonly configId: string },
     entry: McpServerIndexEntry,
@@ -1163,9 +1040,6 @@ export function createDaemonCatalogMaterialization(
       entry.accountConnectionId.length > 0
         ? entry.accountConnectionId
         : undefined;
-    // A saved connection id names the connection exactly. A promoted device
-    // server keeps its local config id while its cloud connection uses
-    // `default`, so the saved config never has to equal the cloud's.
     const connection =
       savedConnectionId !== undefined
         ? connections.find((candidate) => candidate.id === savedConnectionId)
@@ -1181,8 +1055,6 @@ export function createDaemonCatalogMaterialization(
         configId: ref.configId,
         transport: entry.type === 'command' ? 'stdio' : 'http',
         binding: 'account',
-        // The route and tool allowlist are hashed too, so a changed one
-        // never replays a cached record.
         configRevision: mcpServerConfigRevision({
           binding: 'account',
           index,
@@ -1215,12 +1087,9 @@ export function createDaemonCatalogMaterialization(
       const entry = indexDocument?.servers.find(
         (candidate) => candidate.id === ref.serverId,
       );
-      // No saved row: described from the bound cloud account list, exactly
-      // as the desktop resolver does.
       if (entry === undefined) {
         return describeAccountMcp(ref, signal, expectedCloudAccountId, lists);
       }
-      // A saved device row is never an account binding.
       if (entry.scope !== 'account') return null;
       return describeSavedAccountMcp(
         ref,
@@ -1241,20 +1110,15 @@ export function createDaemonCatalogMaterialization(
     const entry = indexDocument?.servers.find(
       (candidate) => candidate.id === ref.serverId,
     );
-    // A deleted or account-scoped row is absent for a `device`-bound lookup:
-    // never fall through to the cloud account catalog when signed out.
     if (entry === undefined || entry.scope === 'account') {
       return null;
     }
     const summary = entry.configs.find((config) => config.id === ref.configId);
     if (summary === undefined) return null;
     if (!SAFE_MCP_SERVER_ID_RE.test(ref.serverId)) return null;
-    const serverDocument =
-      await options.mcpServerRepository.readServerForMutation(ref.serverId);
-    const projected =
-      serverDocument === undefined
-        ? undefined
-        : projectMcpServerForMaterialization(serverDocument.server);
+    const projected = (
+      await options.mcpServerRepository.readServerViewForMutation(ref.serverId)
+    )?.server;
     const config = projected?.configs.find(
       (candidate) => candidate.id === ref.configId,
     );
@@ -1291,10 +1155,6 @@ export function createDaemonCatalogMaterialization(
     readonly signal: AbortSignal;
     readonly expectedCloudAccountId?: string;
     readonly authorizePublish?: () => Promise<string | null>;
-    /**
-     * The current pass's fresh account list snapshot: one before secret
-     * redemption, one after it (see `beginMcpRecheck`).
-     */
     readonly accountLists?: AccountListMemo;
   }>();
   const fallbackSignal = new AbortController().signal;
@@ -1345,7 +1205,6 @@ export function createDaemonCatalogMaterialization(
       ) {
         codex = claude === null ? null : { root: claude, mode: 'compat' };
       }
-      // Root resolution and realpath must not publish stale healthy authority.
       await cachedMarketplaces();
       return {
         pluginRevision: pluginCatalogRevision(plugin, marketplace),
@@ -1422,8 +1281,6 @@ export function createDaemonCatalogMaterialization(
         pin: (values) => pinMcpServerSecrets(pinned, values),
       };
     },
-    // The post-redemption check reads one new snapshot for the whole bundle,
-    // so a connection revoked while secrets were read is never published.
     beginMcpRecheck: (): void => {
       callContextStorage.getStore()?.accountLists?.clear();
     },
@@ -1439,8 +1296,6 @@ export function createDaemonCatalogMaterialization(
   const handlers = createWorkerCatalogHandlers({
     host,
     secrets,
-    // Ready and failed records are published together with their owner, only
-    // after the running attempt's own custody check passes (CAN-9911).
     authorizePublish: async () => {
       const authorize = callContextStorage.getStore()?.authorizePublish;
       return authorize ? authorize() : null;
@@ -1450,9 +1305,7 @@ export function createDaemonCatalogMaterialization(
       : {}),
   });
 
-  /** Per-id serialized record mutations: commits, releases and custody evictions. */
   const perIdQueue = new Map<string, Promise<unknown>>();
-  /** Per-id in-flight materialize calls; duplicate concurrent callers join only under the same owner. */
   interface InFlightAttempt {
     readonly promise: Promise<WorkerCatalogMaterialization>;
     readonly controller: AbortController;
@@ -1463,7 +1316,6 @@ export function createDaemonCatalogMaterialization(
   const inFlight = new Map<string, InFlightAttempt>();
   let stopped = false;
 
-  /** Thrown inside an attempt that a release or shutdown overtook; never leaves the module. */
   class AttemptReleasedSignal extends Error {}
 
   const serialize = async <T>(
@@ -1541,10 +1393,6 @@ export function createDaemonCatalogMaterialization(
     return trimmed.length > 0 ? trimmed : undefined;
   };
 
-  /**
-   * Whether the daemon's cloud account custody is exactly `accountId`.
-   * Throws retryable `unavailable` when custody cannot be read.
-   */
   const custodyIs = async (
     accountId: string,
     retry: 'same_request' | 'same_idempotency_key',
@@ -1560,7 +1408,6 @@ export function createDaemonCatalogMaterialization(
     return custody.kind === 'ok' && custody.accountId === accountId;
   };
 
-  /** A stored record is visible only to its owner; device-only records to every owner caller. */
   const visibleTo = (
     stored: StoredWorkerCatalogMaterialization,
     requestedAccountId: string | undefined,
@@ -1600,19 +1447,12 @@ export function createDaemonCatalogMaterialization(
     }
   };
 
-  /**
-   * Revalidates a cached ready account-backed record's connections against
-   * the bound cloud list: usable, same binding and same revision. Throws
-   * retryable `unavailable` when the list cannot be read.
-   */
   const accountConnectionsStillCurrent = async (
     descriptors: readonly CatalogMaterializationMcpServerDescriptor[],
     accountId: string,
     signal: AbortSignal,
     lists: AccountListMemo,
   ): Promise<boolean> => {
-    // The whole bundle is judged against one fresh snapshot, which a
-    // rebuild in the same attempt reuses for its first pass.
     for (const item of descriptors) {
       if (item.binding !== 'account') continue;
       let described: DescribedDaemonMcpServer | null;
@@ -1642,20 +1482,6 @@ export function createDaemonCatalogMaterialization(
     return true;
   };
 
-  /**
-   * Independently verifies every secret-bearing MCP descriptor against the
-   * daemon's `McpServerDiskRepository` before staging a one-use grant.
-   *
-   * Returns:
-   * - `'stage'`: every secret-bearing descriptor is an authentic device MCP
-   *   server whose stored `configRevision` and `secretRefs` match exactly.
-   * - `'skip_conflict'`: at least one server is absent or has a different
-   *   `configRevision` (or binding), so no grant is staged and
-   *   `worker-handlers.ts` records the revision conflict cleanly.
-   * Throws `invalidStateError` if a caller supplies forged/mismatched
-   * `secretRefs` or attaches secrets to an account-bound descriptor, and
-   * `damagedMcpStateError` on damaged MCP state.
-   */
   const verifySecretDescriptors = async (
     descriptors: readonly CatalogMaterializationMcpServerDescriptor[],
     bindings: ReturnType<typeof catalogMaterializationSecretBindings>,
@@ -1758,7 +1584,6 @@ export function createDaemonCatalogMaterialization(
           if (stored.owner !== null) {
             const owner = stored.owner;
             if (!(await custodyIs(owner, 'same_request'))) {
-              // Custody moved: evict this exact record, fenced per id.
               await serialize(id, () => {
                 handlers.evict(id, stored);
                 return Promise.resolve();
@@ -1767,7 +1592,6 @@ export function createDaemonCatalogMaterialization(
             }
           }
           if (stopped) throw shuttingDownError('same_request');
-          // A replacement or eviction during the custody read wins.
           if (handlers.peek(id) !== stored) throw notFoundError();
           return stored.materialization;
         },
@@ -1790,7 +1614,6 @@ export function createDaemonCatalogMaterialization(
             identity.materializationId !== params.materializationId ||
             !sameStringList(params.secretGrantIds ?? [], expectedGrants)
           ) {
-            // The shared handler refuses these with its typed invalidState.
             return handlers.instructions['worker.catalog.materialize'](
               params,
               context,
@@ -1807,7 +1630,6 @@ export function createDaemonCatalogMaterialization(
           const hasAccountMcp = mcpDescriptors.some(
             (descriptor) => descriptor.binding === 'account',
           );
-          // Argument checks come before any custody I/O.
           if (
             mcpDescriptors.some(
               (descriptor) =>
@@ -1820,8 +1642,6 @@ export function createDaemonCatalogMaterialization(
             );
           }
           const requestedAccountId = requestedAccountOf(context);
-          // Account-backed work names its account explicitly (custody must
-          // match it); device-only work is owned by no account.
           if (hasAccountMcp && requestedAccountId === undefined) {
             throw accountRequiredError();
           }
@@ -1829,9 +1649,6 @@ export function createDaemonCatalogMaterialization(
             ? (requestedAccountId ?? null)
             : null;
 
-          // Every call, replays included, registers as the id's in-flight
-          // attempt before its first await, so a release at any later point
-          // finds it and wins (CAN-9911 Run 3).
           const existingInFlight = inFlight.get(id);
           if (existingInFlight) {
             if (existingInFlight.accountId === owner) {
@@ -1858,7 +1675,6 @@ export function createDaemonCatalogMaterialization(
           const throwIfOvertaken = (): void => {
             if (overtaken()) throw new AttemptReleasedSignal();
           };
-          /** Settles an overtaken attempt: shutdown, release, or cancel. */
           const overtakenOutcome = (): WorkerCatalogMaterialization => {
             if (stopped) throw shuttingDownError('same_idempotency_key');
             if (flag.released) {
@@ -1883,14 +1699,6 @@ export function createDaemonCatalogMaterialization(
             },
           };
 
-          /**
-           * A cached record under the same owner. Account-owned records are
-           * re-resolved against a fresh bound cloud list: a ready record
-           * whose connections changed is dropped, and a failed record whose
-           * connections are current again (say, reconnected) is dropped so
-           * the attempt resolves anew instead of replaying the failure.
-           * Returns the cached answer, or null to materialize afresh.
-           */
           const replayCached =
             async (): Promise<WorkerCatalogMaterialization | null> => {
               const cached = handlers.peek(id);
@@ -1950,8 +1758,6 @@ export function createDaemonCatalogMaterialization(
                   throw accountMismatchError();
                 }
               }
-              // Recheck after the queued custody read, before any secret is
-              // staged or the worker handler runs.
               if (stopped) throw shuttingDownError('same_idempotency_key');
               if (flag.released) {
                 return releasedResult(id, params.expectedFingerprint);
@@ -1965,7 +1771,6 @@ export function createDaemonCatalogMaterialization(
                     attemptContext,
                   );
                 }
-                // Another account's record never serves this owner.
                 handlers.evict(id, stored);
               }
 
@@ -1995,8 +1800,6 @@ export function createDaemonCatalogMaterialization(
                   ),
                 );
               } catch (error) {
-                // A release or shutdown that overtook the attempt answers for
-                // it, whatever the interrupted handler threw.
                 if (stopped) throw shuttingDownError('same_idempotency_key');
                 if (flag.released) {
                   return releasedResult(id, params.expectedFingerprint);
@@ -2020,7 +1823,6 @@ export function createDaemonCatalogMaterialization(
                   throw accountMismatchError();
                 }
               }
-              // Recheck after the initial custody read, before any work.
               if (overtaken()) return overtakenOutcome();
               const replayed = await replayCached();
               if (replayed !== null) return replayed;
@@ -2055,9 +1857,6 @@ export function createDaemonCatalogMaterialization(
               );
             };
 
-          // A release or shutdown that overtook the attempt answers for it,
-          // whatever an interrupted read (say, the cloud list) threw, so a
-          // released id is never handed a retry directive.
           const runMaterialize =
             async (): Promise<WorkerCatalogMaterialization> => {
               try {
@@ -2079,8 +1878,6 @@ export function createDaemonCatalogMaterialization(
             waiters: 0,
           };
           inFlight.set(id, attemptEntry);
-          // Prevent unhandled rejection when all callers abort before the inner promise settles,
-          // and remove the entry as soon as the attempt finishes.
           attemptEntry.promise
             .catch(() => undefined)
             .finally(() => {
@@ -2105,7 +1902,6 @@ export function createDaemonCatalogMaterialization(
           ) {
             throw notFoundError();
           }
-          // Cancel the attempt this caller owns now, so it never publishes.
           if (ownsAttempt && current && inFlight.get(id) === current) {
             current.flag.released = true;
             current.controller.abort();

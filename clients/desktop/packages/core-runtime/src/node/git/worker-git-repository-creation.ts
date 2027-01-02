@@ -10,7 +10,6 @@ export type WorkerGitRepositoryCreationName =
   | 'worker.git.repository.initialize'
   | 'worker.git.repository.clone';
 
-/** Destinations, remote URLs, clone options and progress stay behind the binding. */
 export interface WorkerGitRepositoryCreationHost {
   consume(
     bindingId: string,

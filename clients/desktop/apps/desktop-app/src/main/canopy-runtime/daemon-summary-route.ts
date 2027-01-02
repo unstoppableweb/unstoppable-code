@@ -1,10 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { hostPlatformOperatingSystem } from '@canopy/core-platform';
 import type { PlatformOperatingSystem } from '@canopy/core-runtime';
-import {
-  hasActiveChatTurnsForWorktree,
-  hasAgentSessionRuntime,
-} from '@canopy/core-runtime/node/agent/session';
 import { isValidId } from '@canopy/core-runtime/node/identifiers';
 import type { SummaryCadence } from '@canopy/core-runtime/node/summary';
 import { CanopyOperationError } from '@canopy/core-runtime/runtime/errors';
@@ -12,8 +8,6 @@ import {
   CORE_SUMMARY_GRANTS,
   isUnknownKeyedWriteOutcome,
   type CanopyCallerDescriptor,
-  type CoreSummaryOperationRef,
-  type CoreSummaryRegenerateParams,
   type WorkerPipelineHostRequest,
 } from '@canopy/protocol/canopy-core';
 import {
@@ -22,6 +16,7 @@ import {
   setDaemonPipelineOwnerScopeHandler,
   type DaemonPipelineOwnerAnswer,
 } from '../pipelines/daemon-pipeline-owner';
+import { worktreeChatsWork } from './chats-working-port';
 import {
   getElectronDaemonConnections,
   getElectronDaemonFilesContext,
@@ -34,34 +29,12 @@ import {
 import { getElectronDaemonHealth } from './electron-daemon-health';
 import type { ElectronDaemonClient } from './electron-daemon-host';
 import { isDaemonOwnerClaimUnsupported } from './electron-daemon-owner';
-import { isDaemonRoutableWindowCaller } from './daemon-routable-caller';
 import { isDaemonWorktreeFolderId } from './daemon-worktree-read-route';
-import type { DesktopDomainAdapter } from './desktop-runtime';
-import { LOCAL_DESKTOP_AUTHORITY_ID } from './desktop-runtime-identity';
 import {
   asOperationError,
   isLeaseRefusal,
 } from './electron-daemon-worktree-access';
 
-/**
- * Electron main's summary write route on core-daemon (CAN-9910):
- * - `core.summary.regenerate` (CAS on `expectedSourceRevision`)
- * - `core.worktree.summary.refresh` (unconditional manual refresh with
- *   revocable CAN-8903 paired admission checks)
- * - `core.worktree.summary.schedule` (automatic turn-triggered scheduling on
- *   the daemon's single schedule)
- * - `core.worktree.summary.cancel` (worktree cleanup cancellation)
- *
- * Routed on macOS, Linux, and Windows to the daemon's `CoreSummarySchedule`,
- * which calls back over `worker.pipeline.hostRequests` (`core:summary`) to
- * verify paired admission, check active turns, and run the generation helper
- * in Electron main.
- *
- * Pre-send unavailability fails closed (`unavailable`, `same_idempotency_key`)
- * without running in process. An older daemon that does not advertise the
- * operation or owner claim falls back in process before send. Once sent, no
- * instruction ever falls back in process.
- */
 export const DAEMON_SUMMARY_WRITE_PLATFORMS: Readonly<
   Record<PlatformOperatingSystem, boolean>
 > = {
@@ -70,6 +43,7 @@ export const DAEMON_SUMMARY_WRITE_PLATFORMS: Readonly<
   win32: true,
 };
 
+const ACTIVE_TURNS_WAIT_MS = 4_000;
 const SUMMARY_OWNER_SCOPE = 'core:summary';
 const SUMMARY_WRITE_CLIENT_ID = 'electron-main:summary-writes';
 
@@ -78,29 +52,15 @@ let ownerHandlerRegistered = false;
 const activeDaemonSummaryGenerations = new Map<string, number>();
 const activeDaemonSummaryPromises = new Map<string, Set<Promise<unknown>>>();
 const activeDaemonSummaryAborters = new Map<string, Set<() => void>>();
-/** Active worktree teardown fences blocking concurrent schedule/refresh sends. */
 const fencedCleanupScopes = new Map<string, number>();
-/** Monotonic cancel generation per scope to drop pre-teardown schedule sends. */
 const scopeCancelGeneration = new Map<string, number>();
-/** Revocable pairing admission guards registered for in-flight manual refreshes (CAN-8903). */
 const pendingRefreshAdmissionChecks = new Map<string, () => void>();
-/**
- * Per-scope FIFO queue of idempotency keys from manual refreshes whose
- * post-send outcome was uncertain (`isUnknownKeyedWriteOutcome`). Retaining a
- * queue per scope keeps every overlapping uncertain request's key intact so
- * subsequent retries replay each key instead of admitting a duplicate run.
- */
 const pendingUncertainRefreshKeys = new Map<string, string[]>();
 
 function generationScopeKey(workspaceId: string, worktreeId: string): string {
   return `${workspaceId}\u0000${worktreeId}`;
 }
 
-/**
- * Fences a worktree scope against new summary schedule/refresh sends while
- * worktree teardown runs, and advances its cancel generation so any send
- * already awaiting setup aborts before reaching core-daemon.
- */
 function abortActiveScopeCallbacks(key: string): void {
   const aborters = activeDaemonSummaryAborters.get(key);
   if (!aborters) return;
@@ -142,7 +102,6 @@ async function drainActiveScopeCallbacks(key: string): Promise<void> {
   }
 }
 
-/** Whether a daemon-orchestrated summary generation is running in main. */
 export function isDaemonSummaryGenerating(
   workspaceId: string,
   worktreeId: string,
@@ -154,7 +113,6 @@ export function isDaemonSummaryGenerating(
   );
 }
 
-/** Reads only local state: a host the platform table selects. */
 export function selectDaemonSummaryWriteHost(): boolean {
   try {
     const platform = hostPlatformOperatingSystem();
@@ -179,26 +137,6 @@ function daemonSummaryNotAccepting(): CanopyOperationError {
     message: 'The desktop core is not accepting summary requests.',
     retry: { kind: 'never' },
   });
-}
-
-function namesOtherAuthority(
-  scope: { readonly authorityId?: string } | undefined,
-): boolean {
-  const authorityId = scope?.authorityId;
-  return (
-    authorityId !== undefined && authorityId !== LOCAL_DESKTOP_AUTHORITY_ID
-  );
-}
-
-function withDaemonAuthority(
-  params: CoreSummaryRegenerateParams,
-  daemonAuthorityId: string,
-): CoreSummaryRegenerateParams {
-  if (params.scope.authorityId !== LOCAL_DESKTOP_AUTHORITY_ID) return params;
-  return {
-    ...params,
-    scope: { ...params.scope, authorityId: daemonAuthorityId },
-  };
 }
 
 function ownerFailure(message: string): DaemonPipelineOwnerAnswer {
@@ -232,8 +170,6 @@ function bindOwnerCallbackSignal(
   };
   brokerSignal.addEventListener('abort', abort, { once: true });
   owner.signal.addEventListener('abort', abort, { once: true });
-  // If the owner stream drops, a later daemon withdrawal can never arrive;
-  // abort immediately so the charged helper does not outlive the daemon's wait.
   const offClosed = onDaemonPipelineOwnerClosed(abort);
   const timer = setTimeout(abort, remainingMs);
   timer.unref?.();
@@ -288,9 +224,10 @@ async function handleSummaryOwnerRequest(
     ) {
       return ownerFailure('Invalid summary scope.');
     }
-    const active =
-      hasAgentSessionRuntime() &&
-      hasActiveChatTurnsForWorktree(req.workspaceId, req.worktreeId);
+    const active = await worktreeChatsWork(
+      { projectId: req.workspaceId, worktreeId: req.worktreeId },
+      ACTIVE_TURNS_WAIT_MS,
+    );
     return {
       result: {
         status: 'owner',
@@ -388,11 +325,6 @@ async function handleSummaryOwnerRequest(
   return runPromise;
 }
 
-/**
- * Registers Electron main's `'core:summary'` owner handler so daemon-owned
- * summary generations (including recovered operations after restart) can run
- * in main. Idempotent.
- */
 export function registerDaemonSummaryOwnerHandler(): void {
   if (ownerHandlerRegistered) return;
   setDaemonPipelineOwnerScopeHandler(
@@ -402,7 +334,6 @@ export function registerDaemonSummaryOwnerHandler(): void {
   ownerHandlerRegistered = true;
 }
 
-/** Unregisters Electron main's `'core:summary'` owner handler on shutdown. */
 export function unregisterDaemonSummaryOwnerHandler(): void {
   setDaemonPipelineOwnerScopeHandler(SUMMARY_OWNER_SCOPE, null);
   ownerHandlerRegistered = false;
@@ -414,21 +345,14 @@ async function ensureDaemonSummaryOwnerReady(): Promise<void> {
 }
 
 type DaemonSummaryOperation =
-  | 'core.summary.regenerate'
   | 'core.worktree.summary.refresh'
   | 'core.worktree.summary.schedule'
   | 'core.worktree.summary.cancel';
 
 type DaemonSummarySend<Result> = (
   session: ElectronDaemonClient,
-  daemonAuthorityId: string,
 ) => Promise<Result>;
 
-/**
- * Sends a summary write instruction to core-daemon.
- * Returns `null` ONLY pre-send when the daemon does not advertise the
- * operation or owner claim. Once sent, never falls back in process.
- */
 async function sendSummaryInstruction<Result>(
   operation: DaemonSummaryOperation,
   send: DaemonSummarySend<Result>,
@@ -515,7 +439,7 @@ async function sendSummaryInstruction<Result>(
   options?.onDispatched?.();
 
   try {
-    return await send(session, authorityId);
+    return await send(session);
   } catch (error) {
     const wrapped =
       session.signal.aborted && !owner.signal.aborted
@@ -533,64 +457,6 @@ async function sendSummaryInstruction<Result>(
   }
 }
 
-/**
- * Canonical `core.summary.regenerate` routed to core-daemon where selected.
- * Sentinels, reserved workspaces, non-local authorities, and unroutable
- * callers keep the in-process adapter.
- */
-export function withDaemonSummaryRegenerate(
-  adapter: DesktopDomainAdapter,
-): DesktopDomainAdapter {
-  const inProcess = adapter.instructions?.['core.summary.regenerate'];
-  if (!inProcess) return adapter;
-  return {
-    ...adapter,
-    instructions: {
-      ...adapter.instructions,
-      'core.summary.regenerate': async (
-        params: CoreSummaryRegenerateParams,
-        context,
-      ): Promise<CoreSummaryOperationRef> => {
-        const { workspaceId, worktreeId, targetId } = params.scope;
-        if (
-          !isDaemonRoutableWindowCaller(context?.caller) ||
-          namesOtherAuthority(params.scope) ||
-          targetId !== undefined ||
-          !isDaemonWorktreeFolderId(workspaceId) ||
-          !isValidId(worktreeId) ||
-          !selectDaemonSummaryWriteHost()
-        ) {
-          return inProcess(params, context);
-        }
-        const answer = await sendSummaryInstruction(
-          'core.summary.regenerate',
-          (session, authorityId) =>
-            session.instruction(
-              'core.summary.regenerate',
-              withDaemonAuthority(params, authorityId),
-              context?.signal ? { signal: context.signal } : undefined,
-            ),
-          { signal: context?.signal },
-        );
-        if (answer === null) {
-          return inProcess(params, context);
-        }
-        return answer;
-      },
-    },
-  };
-}
-
-/**
- * Manual `worktree-summary:refresh` routed to core-daemon's
- * `core.worktree.summary.refresh` instruction where selected.
- *
- * Enforces CAN-8903 both immediately before send AND at the daemon's commit
- * boundary via `owner.summary.checkAdmission` (`authorizationCheckId`), and
- * retains the idempotency key per scope across all unknown keyed-write
- * outcomes (`isUnknownKeyedWriteOutcome`) using compare-and-delete so an
- * overlapping refresh cannot erase another request's retained key.
- */
 export async function refreshWorktreeSummaryInDaemon(
   workspaceId: string,
   worktreeId: string,
@@ -692,12 +558,6 @@ export async function refreshWorktreeSummaryInDaemon(
   }
 }
 
-/**
- * Automatic turn-triggered summary scheduling routed to core-daemon's single
- * `CoreSummarySchedule` (`core.worktree.summary.schedule`), preserving the
- * desktop's debounce or Ledger quiet-window cadence and respecting per-scope
- * teardown fences.
- */
 export async function scheduleWorktreeSummaryInDaemon(
   workspaceId: string,
   worktreeId: string,
@@ -746,13 +606,6 @@ export async function scheduleWorktreeSummaryInDaemon(
   }
 }
 
-/**
- * Worktree cleanup cancellation routed to core-daemon's summary schedule
- * (`core.worktree.summary.cancel`). Fences the scope against concurrent
- * schedule/refresh sends, cancels daemon-owned work (propagating failure when
- * the daemon host is active so teardown does not proceed over live work), and
- * awaits any active owner callback helper to settle before returning.
- */
 export async function cancelWorktreeSummaryInDaemon(
   workspaceId: string,
   worktreeId: string,
@@ -790,16 +643,4 @@ export async function cancelWorktreeSummaryInDaemon(
   if (daemonError !== undefined) {
     throw daemonError;
   }
-}
-
-/** Tests only: reset active generation tracking, fences, keys, and owner handler state. */
-export function resetDaemonSummaryRouteForTests(): void {
-  activeDaemonSummaryGenerations.clear();
-  activeDaemonSummaryPromises.clear();
-  activeDaemonSummaryAborters.clear();
-  fencedCleanupScopes.clear();
-  scopeCancelGeneration.clear();
-  pendingRefreshAdmissionChecks.clear();
-  pendingUncertainRefreshKeys.clear();
-  unregisterDaemonSummaryOwnerHandler();
 }

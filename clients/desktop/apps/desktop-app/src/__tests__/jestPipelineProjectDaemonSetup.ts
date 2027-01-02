@@ -5,13 +5,6 @@ import type * as CanopyPaths from '@canopy/execution-engine/canopy-paths';
 import type * as Brand from '@canopy/brand/current';
 import type { CanopyHandlerContext } from '@canopy/core-runtime';
 
-// Project discovery and the project share-link catalog are the core daemon's
-// (CAN-9910 S1). Main's tests have no daemon, so the route answers in process
-// with the daemon's own handlers over the test's data root, every call and
-// reply checked against the wire schemas. The daemon suite
-// (apps/core-daemon/src/__tests__/pipelines.test.ts) covers the socket, the
-// peer-only grants and the lease. A suite replaces a route function with
-// jest.requireMock + spyOn to take the daemon away.
 jest.mock('../main/lib/daemon-pipeline-project-route', () => {
   const actual = jest.requireActual<typeof ProjectRoute>(
     '../main/lib/daemon-pipeline-project-route',
@@ -23,16 +16,15 @@ jest.mock('../main/lib/daemon-pipeline-project-route', () => {
     typeof DaemonPipelineProjects.createDaemonPipelineProjectHandlers
   > =>
     jest
-      .requireActual<
-        typeof DaemonPipelineProjects
-      >('../../../core-daemon/src/pipeline-projects')
+      .requireActual<typeof DaemonPipelineProjects>(
+        '../../../core-daemon/src/pipeline-projects',
+      )
       .createDaemonPipelineProjectHandlers({
         dataRoot: jest
-          .requireActual<
-            typeof CanopyPaths
-          >('@canopy/execution-engine/canopy-paths')
+          .requireActual<typeof CanopyPaths>(
+            '@canopy/execution-engine/canopy-paths',
+          )
           .getCanopyDataDir(),
-        // As the daemon build passes them: the brand's own folder names.
         projectConfigDirNames: jest.requireActual<typeof Brand>(
           '@canopy/brand/current',
         ).BRAND.storage.projectConfigDirNames,

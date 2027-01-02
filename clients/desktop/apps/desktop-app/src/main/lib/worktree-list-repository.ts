@@ -19,10 +19,8 @@ export { WorktreeRegistryUnreadableError } from '@canopy/core-runtime/node/w5/wo
 
 export type WorktreeListRead = CoreWorktreeListRead<WorktreeData>;
 export interface WorktreeListRepository extends CoreWorktreeListRepository<WorktreeData> {
-  /** The committed registry alone, without provider discovery enrichment. */
   readCommitted(workspaceId: string): Promise<WorktreeListRead>;
 }
-// The list reader supplies v2 identity; spreading preserves unknown fields.
 function readRow(row: W5WorktreeListReadRow): WorktreeData {
   return {
     ...row,
@@ -39,7 +37,6 @@ export function parseWorktreeList(
   return parseCoreWorktreeList(raw, workspaceId, readRow);
 }
 
-/** Discovery sidecars are non-W5 effects, applied only after the list commits. */
 export function withWorktreeDiscovery(
   list: CoreWorktreeListRepository<WorktreeData>,
   discoveryFilePath: WorktreeDiscoveryPath,
@@ -66,8 +63,6 @@ export function withWorktreeDiscovery(
           }
         : read;
     },
-    // The files follow the list only once its commit applies, so a refused
-    // or aborted decision leaves both as they were.
     async remove(workspaceId): Promise<void> {
       const removed = rows(await list.read(workspaceId));
       await list.remove(workspaceId);
@@ -88,8 +83,6 @@ export function withWorktreeDiscovery(
       const removed = rows(previous).filter((row) => !kept.has(row.uuid));
       await afterW5Apply(async () => {
         await storeWorktreeDiscovery(workspaceId, worktrees, discoveryFilePath);
-        // A removed row's file goes with its data directory; a reused id
-        // must not see what this process read for the old worktree.
         await forgetWorktreeDiscovery(workspaceId, removed, discoveryFilePath);
       });
       return contents;

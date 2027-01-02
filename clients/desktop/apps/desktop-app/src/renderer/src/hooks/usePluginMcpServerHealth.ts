@@ -24,32 +24,17 @@ import { useDetectedMcpServers } from './useDetectedMcpServers';
 import { useMcpServerStatuses } from './useMcpServerStatuses';
 
 interface LoadedIndex {
-  /** The server id set this read answered. */
   readonly key: string;
   readonly entries: McpServerIndexEntry[];
 }
 
 const NO_ENTRIES: McpServerIndexEntry[] = [];
 
-/** An installed plugin, whose bundled servers can connect from its page. */
 export interface PluginMcpConnectTarget {
   readonly marketplaceId: string;
   readonly pluginName: string;
 }
 
-/**
- * The plugin detail's MCP server health on this device (CAN-4842): each
- * bundled server the plugin installed reads its device index entry and cached
- * status, and tests through the same IPC as the MCP server page.
- *
- * The index is read once per distinct server id set. Once a server has a
- * target, a status refresh (after Test connection or an auth change) keeps
- * it, so the row never falls back to loading.
- *
- * With a `connectTarget`, a server also offers Connect, matched by plugin and
- * manifest name so a same-named server elsewhere never answers for it. A
- * server without a device row can still connect through its plugin target.
- */
 export function usePluginMcpServerHealth(
   bundledServerRows?: readonly UnifiedEntryBundledServerRow[],
   connectTarget?: PluginMcpConnectTarget,
@@ -77,7 +62,6 @@ export function usePluginMcpServerHealth(
         settle(file.servers.filter((entry) => ids.has(entry.id)));
       },
       () => {
-        // No handler / transport failure → no device configuration to show.
         settle([]);
       },
     );
@@ -116,8 +100,6 @@ export function usePluginMcpServerHealth(
     awaitingAuthorization,
     error: detectedError,
   } = detectedMcp;
-  // Keep a failed member visible even when its inventory refresh fails, and
-  // preserve its error while another member is connected.
   const [attemptedKey, setAttemptedKey] = useState<string | null>(null);
   const [attemptedServer, setAttemptedServer] =
     useState<DetectedMcpServerInfo | null>(null);
@@ -193,8 +175,6 @@ export function usePluginMcpServerHealth(
         ?.configs.find((candidate) => candidate.configId === server.configId);
       if (config && mcpAuthConnectLabel(config.authStatus, config.canRefresh))
         return true;
-      // Aggregate health cannot identify a rejected token among siblings.
-      // Only a sole enabled config is an unambiguous health recovery target.
       const enabled = entries
         .find((entry) => entry.id === server.serverId)
         ?.configs.filter((candidate) => candidate.enabled);
@@ -262,8 +242,6 @@ export function usePluginMcpServerHealth(
         );
         const pluginRows = pluginRowsOf(server.name);
         if (!row) {
-          // No device row says nothing about its state: only the inventory's
-          // own row does, and an empty inventory keeps "Not configured yet".
           const [pluginRow] = pluginRows;
           if (!pluginRow) return undefined;
           const connection = connectionOf(pluginRows);
@@ -273,7 +251,6 @@ export function usePluginMcpServerHealth(
               pluginRow.authStatus === 'connected'
                 ? 'Connected'
                 : pluginRow.authStatusLabel,
-            // Signed in: the row shows this with the green connected dot.
             connected: pluginRow.authStatus === 'connected',
             ...(connection ? { connection } : {}),
           };

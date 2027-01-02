@@ -88,14 +88,8 @@ function normalizeRelativePath(relativePath: string): string {
   return relativePath.replace(/\\/g, '/').replace(/^\/+/, '');
 }
 
-/** A plain name picomatch matches only by itself: no glob syntax, no dots-only. */
 const LITERAL_SEGMENT = /^(?!\.+$)[A-Za-z0-9._-]+$/;
 
-/**
- * A pattern made of `**`, one or more plain names or `{a,b}` sets of them,
- * then `**`, joined by slashes (the built-in `node_modules` form), as its
- * consecutive segment alternatives; `null` for any other pattern.
- */
 function parseSegmentRunGlob(pattern: string): string[][] | null {
   if (!pattern.startsWith('**/') || !pattern.endsWith('/**')) return null;
   const middle = pattern.slice(3, -3);
@@ -106,9 +100,7 @@ function parseSegmentRunGlob(pattern: string): string[][] | null {
       segment.startsWith('{') && segment.endsWith('}')
         ? segment.slice(1, -1).split(',')
         : [segment];
-    // `{a}` without a comma is a literal brace, not a set.
     if (segment.startsWith('{') && names.length < 2) return null;
-    // `..` inside a set is a range (`{1..3}`), not part of a name.
     if (
       !names.every((name) => LITERAL_SEGMENT.test(name) && !name.includes('..'))
     )
@@ -118,13 +110,6 @@ function parseSegmentRunGlob(pattern: string): string[][] | null {
   return run;
 }
 
-/**
- * The segments of a normalized relative path when picomatch answers a
- * segment-run glob over it by segment equality alone: no empty segment but a
- * trailing one, no `.` or `..` segment (which picomatch's `**` refuses to
- * cross), and no line terminator anywhere (its `**` is a `.` that never
- * matches one). `null` sends the path to picomatch.
- */
 function simplePathSegments(relativePath: string): string[] | null {
   if (/[\r\n\u2028\u2029]/.test(relativePath)) return null;
   const segments = relativePath.split('/');
@@ -134,10 +119,6 @@ function simplePathSegments(relativePath: string): string[] | null {
   return segments.length > 0 ? segments : null;
 }
 
-/**
- * Without `u`, a case-insensitive RegExp never folds a non-ASCII character
- * to an ASCII one (the Kelvin sign is not `k`), so only ASCII letters fold.
- */
 function foldAsciiCase(value: string): string {
   for (let index = 0; index < value.length; index += 1)
     if (value.charCodeAt(index) > 0x7f)
@@ -145,11 +126,6 @@ function foldAsciiCase(value: string): string {
   return value.toLowerCase();
 }
 
-/**
- * A matcher identical to `picomatch(patterns, { dot: true, nocase })` that
- * answers segment-run patterns by comparing path segments, and runs
- * picomatch only for the other patterns or an unusual path.
- */
 function createExclusionMatcher(
   patterns: readonly string[],
   nocase: boolean,
@@ -178,7 +154,6 @@ function createExclusionMatcher(
   const others =
     otherPatterns.length > 0 ? picomatch(otherPatterns, options) : null;
   return (relativePath) => {
-    // Folding never changes a separator or a dot, so the segments line up.
     const folded = simplePathSegments(fold(relativePath));
     if (!folded) return everyPattern(relativePath);
     if (runsByFirstName.size > 0) {
@@ -236,11 +211,6 @@ export function buildFileGlobMatcher(
   };
 }
 
-/**
- * Explorer search walks every path the lazy tree can display. User indexing
- * preferences intentionally do not apply here because Settings promises they
- * affect Cmd+P and `@` mentions only; `.git` remains hidden everywhere.
- */
 export function buildFileExplorerGlobMatcher(
   policy: FileIndexingMatchPolicy,
 ): FileGlobMatcher {

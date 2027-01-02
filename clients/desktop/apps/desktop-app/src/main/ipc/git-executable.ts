@@ -25,7 +25,6 @@ import type { DaemonGitExecutableSelect } from '../canopy-runtime/daemon-git-exe
 import { registerIpcHandler } from './register';
 import { sendToWebContents } from '../lib/web-contents-send';
 
-// The route loads with its daemon modules on the first Browse only.
 const selectGitExecutableInDaemon: DaemonGitExecutableSelect = async (
   candidate,
   signal,
@@ -34,7 +33,6 @@ const selectGitExecutableInDaemon: DaemonGitExecutableSelect = async (
     await import('../canopy-runtime/daemon-git-executable-select-route')
   ).selectGitExecutableInDaemon(candidate, signal);
 
-/** The daemon's refusal of the chosen file itself (CAN-9912). */
 function isRejection(error: unknown): error is CanopyOperationError {
   return (
     error instanceof CanopyOperationError &&
@@ -64,16 +62,8 @@ export function registerGitExecutableHandlers(
     dispatcher: WorkerGitDispatcher;
     resolveCaller: DesktopIpcCallerResolver;
     daemonGitRoute?: () => DaemonGitRoute;
-    /** Test seam; production sends Browse's choice to the daemon. */
-    selectGitExecutable?: DaemonGitExecutableSelect;
   },
 ): void {
-  const selectGitExecutable =
-    runtime.selectGitExecutable ?? selectGitExecutableInDaemon;
-  // worker.git.executable.get, from the daemon for a local window (CAN-9905);
-  // the installers and spawn-time resolution keep the direct detection
-  // (CAN-5137), as UI and main's own spawns. Browse shows the dialog here and
-  // the daemon validates and saves the choice (CAN-9912).
   registerIpcHandler(IPC_CHANNELS.gitExecutableStatus, async (event) =>
     getGitExecutableStatus(
       runtime.dispatcher,
@@ -112,9 +102,8 @@ export function registerGitExecutableHandlers(
     const selected = result.filePaths[0];
     const winget = await detectWinget();
     try {
-      // No fallback: an outage or a daemon that can't save rejects, typed.
       const validated = await selectGitExecutableInOrder(() =>
-        selectGitExecutable(selected),
+        selectGitExecutableInDaemon(selected),
       );
       return {
         ...getGitExecutablePlatformStatus(),

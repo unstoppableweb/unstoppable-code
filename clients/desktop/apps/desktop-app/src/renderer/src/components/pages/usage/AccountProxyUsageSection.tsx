@@ -23,13 +23,6 @@ import {
 } from '@/stores/accountProxyStore';
 import { useNavigationStore } from '@/stores/navigationStore';
 
-/**
- * A Usage card's body while the account proxy serves the provider's work on
- * this device: the proxy's accounts for it and each account's named limits,
- * how fresh they are and any failed read, in place of the user's own
- * sign-in, whose limits no longer apply. Rendered with the same shared
- * account view as the Remote Control usage panel.
- */
 export function AccountProxyUsageSection({
   harness,
   nowMs,

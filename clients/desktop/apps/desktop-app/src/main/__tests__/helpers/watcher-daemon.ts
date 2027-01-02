@@ -13,6 +13,7 @@ import {
   type WatcherBotFenceCheckResult,
   type WatcherScheduler,
 } from '@canopy/core-runtime/node/initiated-work/watcher-store';
+import { withWatcherRowChanges } from '@canopy/core-runtime/node/initiated-work/watcher-row-changes';
 import { isBotLive } from '@canopy/protocol/bot-liveness';
 import { APP_ADVISOR_BOT_ID, isBotId } from '@canopy/protocol/chat-targets';
 import {
@@ -85,151 +86,104 @@ function unwrapOutcome(outcome: WatcherAgentOwnerOutcome): WatcherReport {
   });
 }
 
-function defaultControlHandler(): StoreRoute.WatcherControlOwnerHandler {
-  return {
-    listWatchers: (req, sig) => {
-      const mod =
-        // eslint-disable-next-line @typescript-eslint/no-require-imports
-        require('../../canopy-runtime/core-watcher-adapter') as typeof CoreWatcherAdapterModule;
-      return mod.executeDesktopWatcherAgentList(req, sig);
-    },
-    createWatchers: (req, sig) => {
-      const mod =
-        // eslint-disable-next-line @typescript-eslint/no-require-imports
-        require('../../canopy-runtime/core-watcher-adapter') as typeof CoreWatcherAdapterModule;
-      return mod.executeDesktopWatcherAgentCreate(req, sig);
-    },
-    deleteWatchers: (req, sig) => {
-      const mod =
-        // eslint-disable-next-line @typescript-eslint/no-require-imports
-        require('../../canopy-runtime/core-watcher-adapter') as typeof CoreWatcherAdapterModule;
-      return mod.executeDesktopWatcherAgentDelete(req, sig);
-    },
-    setFiringHold: (req) => {
-      const mod =
-        // eslint-disable-next-line @typescript-eslint/no-require-imports
-        require('../../app-advisor/watchers') as typeof WatchersModule;
-      mod.getAppAdvisorWatcherService().holdChatFiring(req);
-    },
-    releaseFiringHold: async (req) => {
-      const mod =
-        // eslint-disable-next-line @typescript-eslint/no-require-imports
-        require('../../app-advisor/watchers') as typeof WatchersModule;
-      await mod.getAppAdvisorWatcherService().releaseChatFiring(req);
-    },
-    acknowledgeDelivery: (req) => {
-      const mod =
-        // eslint-disable-next-line @typescript-eslint/no-require-imports
-        require('../../app-advisor/watchers') as typeof WatchersModule;
-      return {
-        acknowledged: mod
-          .getAppAdvisorWatcherService()
-          .acknowledgeWatcherMessageDelivery(req.watcherId, req.deliveryId, {
-            stage: req.stage,
-            ok: req.ok,
-            error: req.error,
-          }),
-      };
-    },
-  };
+const adapter = (): typeof CoreWatcherAdapterModule =>
+  // eslint-disable-next-line @typescript-eslint/no-require-imports
+  require('../../canopy-runtime/core-watcher-adapter') as typeof CoreWatcherAdapterModule;
+const watchersModule = (): typeof WatchersModule =>
+  // eslint-disable-next-line @typescript-eslint/no-require-imports
+  require('../../app-advisor/watchers') as typeof WatchersModule;
+const watchers = (): ReturnType<
+  typeof WatchersModule.getAppAdvisorWatcherService
+> => watchersModule().getAppAdvisorWatcherService();
+const desktopControl: StoreRoute.WatcherControlOwnerHandler = {
+  listWatchers: (...args) => adapter().executeDesktopWatcherAgentList(...args),
+  createWatchers: (...args) =>
+    adapter().executeDesktopWatcherAgentCreate(...args),
+  deleteWatchers: (...args) =>
+    adapter().executeDesktopWatcherAgentDelete(...args),
+  setFiringHold: (request) => {
+    watchers().holdChatFiring(request);
+  },
+  releaseFiringHold: async (request) => {
+    await watchers().releaseChatFiring(request);
+  },
+  acknowledgeDelivery: ({ watcherId, deliveryId, stage, ok, error }) => ({
+    acknowledged: watchers().acknowledgeWatcherMessageDelivery(
+      watcherId,
+      deliveryId,
+      { stage, ok, error },
+    ),
+  }),
+};
+const control = (): StoreRoute.WatcherControlOwnerHandler =>
+  activeControl ?? desktopControl;
+
+function dataRoot(): string {
+  // eslint-disable-next-line @typescript-eslint/no-require-imports
+  return (require('../../lib/paths') as typeof PathsModule).getDataDir();
+}
+
+type Fence = Parameters<
+  NonNullable<
+    Parameters<typeof createWatcherStoreModule>[0]['withBotFenceLock']
+  >
+>[0][number];
+function checkFences(fences: readonly Fence[]): WatcherBotFenceCheckResult {
+  const isAdvisor = ({ botId }: Fence): boolean => botId === APP_ADVISOR_BOT_ID;
+  const checked = fences.filter(
+    (fence) => !isAdvisor(fence) || fence.primary !== undefined,
+  );
+  if (checked.length === 0) return { status: 'ok' };
+  const { isBotsExperimentEnabled } =
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    require('../../bots/gate') as typeof BotsGateModule;
+  if (!isBotsExperimentEnabled())
+    return { status: 'mismatch', failed: [...fences] };
+  const { getBotRegistryStore } =
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    require('../../bots/store-runtime') as typeof BotStoreRuntimeModule;
+  const bots = getBotRegistryStore().snapshot();
+  const failed = checked.filter((fence) => {
+    const bot = isBotId(fence.botId)
+      ? bots.find(({ botId }) => botId === fence.botId)
+      : undefined;
+    return (
+      !bot ||
+      (!isAdvisor(fence) && (bot.kind !== 'custom' || !isBotLive(bot))) ||
+      (fence.primary !== undefined &&
+        (bot.primaryChatId !== fence.primary.chatId ||
+          bot.primaryRevision !== fence.primary.revision))
+    );
+  });
+  return failed.length > 0 ? { status: 'mismatch', failed } : { status: 'ok' };
 }
 
 function dispatcher(): CanopyDispatcher {
-  // Resolved per call through the test registry, so a suite's own path mock
-  // still decides the data root without eagerly loading Electron-coupled code.
-  // eslint-disable-next-line @typescript-eslint/no-require-imports
-  const { getDataDir } = require('../../lib/paths') as typeof PathsModule;
-  const root = getDataDir();
+  const root = dataRoot();
   let existing = dispatchers.get(root);
   if (!existing) {
-    const botsFilePath = join(root, 'bots.json');
+    const { platform } = process;
     const { module, scheduler } = createWatcherStoreModule({
       dataRoot: root,
-      platform: process.platform,
-      flushDirectory: async (directoryPath) => {
-        await flushDirectory(directoryPath, {
+      platform,
+      flushDirectory: async (directory) => {
+        await flushDirectory(directory, {
           os:
-            process.platform === 'darwin' ||
-            process.platform === 'linux' ||
-            process.platform === 'win32'
-              ? process.platform
-              : 'linux',
+            platform === 'darwin' || platform === 'win32' ? platform : 'linux',
         });
       },
       withBotFenceLock: (fences, runUnderFence) =>
-        withBotFileLock(botsFilePath, async () => {
-          const evaluate = (): WatcherBotFenceCheckResult => {
-            const needsGateOrRegistry = fences.some(
-              (fence) =>
-                fence.botId !== APP_ADVISOR_BOT_ID ||
-                fence.primary !== undefined,
-            );
-            if (!needsGateOrRegistry) return { status: 'ok' };
-            // Resolved per call so a suite's own gate/registry mocks apply.
-            const { isBotsExperimentEnabled } =
-              // eslint-disable-next-line @typescript-eslint/no-require-imports
-              require('../../bots/gate') as typeof BotsGateModule;
-            if (!isBotsExperimentEnabled()) {
-              return { status: 'mismatch', failed: fences };
-            }
-            const { getBotRegistryStore } =
-              // eslint-disable-next-line @typescript-eslint/no-require-imports
-              require('../../bots/store-runtime') as typeof BotStoreRuntimeModule;
-            const snapshot = getBotRegistryStore().snapshot();
-            const failed = [];
-            for (const fence of fences) {
-              if (!isBotId(fence.botId)) {
-                failed.push(fence);
-                continue;
-              }
-              if (
-                fence.botId === APP_ADVISOR_BOT_ID &&
-                fence.primary === undefined
-              ) {
-                continue;
-              }
-              const record = snapshot.find(
-                (candidate) => candidate.botId === fence.botId,
-              );
-              if (!record) {
-                failed.push(fence);
-                continue;
-              }
-              if (
-                fence.botId !== APP_ADVISOR_BOT_ID &&
-                (record.kind !== 'custom' || !isBotLive(record))
-              ) {
-                failed.push(fence);
-                continue;
-              }
-              if (
-                fence.primary !== undefined &&
-                (record.primaryChatId !== fence.primary.chatId ||
-                  record.primaryRevision !== fence.primary.revision)
-              ) {
-                failed.push(fence);
-              }
-            }
-            return failed.length > 0
-              ? { status: 'mismatch', failed }
-              : { status: 'ok' };
-          };
-          return runUnderFence(evaluate());
-        }),
-      confirmAdmission: (request) => {
-        const verifier = activeVerifiers.get(request.admissionToken);
-        if (!verifier) {
+        withBotFileLock(join(root, 'bots.json'), async () =>
+          runUnderFence(checkFences(fences)),
+        ),
+      confirmAdmission: ({ admissionToken, stage }) => {
+        const verify = activeVerifiers.get(admissionToken);
+        if (!verify)
           return Promise.resolve({
             outcome: 'unavailable',
             message: 'Desktop owner admission verifier is not registered.',
           });
-        }
-        try {
-          const verified = verifier(request.stage);
-          return Promise.resolve(verified);
-        } catch {
-          return Promise.resolve({ outcome: 'refused' });
-        }
+        return Promise.resolve(verify(stage));
       },
       scheduler: {
         host: {
@@ -243,73 +197,54 @@ function dispatcher(): CanopyDispatcher {
         options: { tickMs: 1_000 },
       },
       controlHost: {
-        listWatchers: async (params, sig) => {
-          const h = activeControl ?? defaultControlHandler();
-          return unwrapOutcome(
-            await h.listWatchers(
-              {
-                recipient: params.recipient,
-                searchJson: JSON.stringify(params.search),
-              },
-              sig,
+        listWatchers: async ({ recipient, search }, signal) =>
+          unwrapOutcome(
+            await control().listWatchers(
+              { recipient, searchJson: JSON.stringify(search) },
+              signal,
             ),
-          );
-        },
-        createWatchers: async (params, sig) => {
-          const h = activeControl ?? defaultControlHandler();
-          const request =
-            params.request.kind === 'setup'
-              ? {
-                  kind: 'setup' as const,
-                  inputJson: JSON.stringify(params.request.input),
-                }
-              : params.request.kind === 'github'
-                ? {
-                    kind: 'github' as const,
-                    inputJson: JSON.stringify(params.request.input),
-                    ...(params.request.repoId !== undefined
-                      ? { repoId: params.request.repoId }
-                      : {}),
-                  }
-                : params.request;
-          return unwrapOutcome(
-            await h.createWatchers(
+          ),
+        createWatchers: async (
+          { recipient, request, createdBy, chatTurn },
+          signal,
+        ) =>
+          unwrapOutcome(
+            await control().createWatchers(
               {
-                recipient: params.recipient,
-                request,
-                ...(params.createdBy !== undefined
-                  ? { createdBy: params.createdBy }
-                  : {}),
-                chatTurn: params.chatTurn === true,
+                recipient,
+                request:
+                  request.kind === 'setup'
+                    ? {
+                        kind: request.kind,
+                        inputJson: JSON.stringify(request.input),
+                      }
+                    : request.kind === 'github'
+                      ? {
+                          kind: request.kind,
+                          inputJson: JSON.stringify(request.input),
+                          ...(request.repoId !== undefined && {
+                            repoId: request.repoId,
+                          }),
+                        }
+                      : request,
+                ...(createdBy !== undefined && { createdBy }),
+                chatTurn: chatTurn === true,
               },
-              sig,
+              signal,
             ),
-          );
-        },
-        deleteWatchers: async (params, sig) => {
-          const h = activeControl ?? defaultControlHandler();
-          return unwrapOutcome(
-            await h.deleteWatchers(
-              {
-                recipient: params.recipient,
-                watcherIds: [...params.watcherIds],
-              },
-              sig,
+          ),
+        deleteWatchers: async ({ recipient, watcherIds }, signal) =>
+          unwrapOutcome(
+            await control().deleteWatchers(
+              { recipient, watcherIds: [...watcherIds] },
+              signal,
             ),
-          );
-        },
-        setFiringHold: async (params) => {
-          const h = activeControl ?? defaultControlHandler();
-          await h.setFiringHold(params);
-        },
-        releaseFiringHold: async (params) => {
-          const h = activeControl ?? defaultControlHandler();
-          await h.releaseFiringHold(params);
-        },
-        acknowledgeDelivery: async (params) => {
-          const h = activeControl ?? defaultControlHandler();
-          return await h.acknowledgeDelivery(params);
-        },
+          ),
+        setFiringHold: async (params) => control().setFiringHold(params),
+        releaseFiringHold: async (params) =>
+          control().releaseFiringHold(params),
+        acknowledgeDelivery: async (params) =>
+          control().acknowledgeDelivery(params),
       },
     });
     existing = createCanopyDispatcher({
@@ -329,14 +264,25 @@ export const serveWatcherSchedulerTicks: typeof StoreRoute.serveWatcherScheduler
     if (!pass)
       return void ((activeTick = null), prev && schedulers.get(prev)?.stop());
     dispatcher();
-    // eslint-disable-next-line @typescript-eslint/no-require-imports
-    const { getDataDir } = require('../../lib/paths') as typeof PathsModule;
-    const root = getDataDir();
+    const root = dataRoot();
     if (prev && prev !== root) schedulers.get(prev)?.stop();
     activeTick = [root, pass];
     const s = schedulers.get(root);
     void (prev === root ? s?.kick() : s?.start());
   };
+
+const PREFIX = 'core.initiatedWork.watcher';
+const instruct = (
+  name: string,
+  params: unknown,
+  signal?: AbortSignal,
+  idempotencyKey?: string,
+): Promise<unknown> =>
+  dispatcher().instruction(`${PREFIX}.${name}`, params, {
+    caller,
+    ...(idempotencyKey !== undefined && { metadata: { idempotencyKey } }),
+    ...(signal && { signal }),
+  });
 
 export const readWatcherStore: typeof StoreRoute.readWatcherStore = async (
   scope = 'both',
@@ -344,9 +290,9 @@ export const readWatcherStore: typeof StoreRoute.readWatcherStore = async (
 ) =>
   WatcherStoreReadResultSchema.parse(
     await dispatcher().query(
-      'core.initiatedWork.watcher.store.read',
+      `${PREFIX}.store.read`,
       { scope },
-      { caller, ...(signal ? { signal } : {}) },
+      { caller, ...(signal && { signal }) },
     ),
   );
 
@@ -354,19 +300,21 @@ export const commitWatcherStore: typeof StoreRoute.commitWatcherStore = async (
   params,
   beforeSend,
   signal,
+  stored,
 ) => {
-  if (signal?.aborted) {
+  if (signal?.aborted)
     throw signal.reason ?? new DOMException('Aborted', 'AbortError');
-  }
   beforeSend?.();
   return WatcherStoreCommitResultSchema.parse(
-    await dispatcher().instruction(
-      'core.initiatedWork.watcher.store.commit',
-      params,
-      { caller, ...(signal ? { signal } : {}) },
+    await instruct(
+      'store.commit',
+      stored ? withWatcherRowChanges(params, stored) : params,
+      signal,
     ),
   );
 };
+export const commitCanonicalWatcherStore: typeof StoreRoute.commitCanonicalWatcherStore =
+  commitWatcherStore;
 
 export const serveWatcherControlRequests: typeof StoreRoute.serveWatcherControlRequests =
   (handler) => {
@@ -376,9 +324,9 @@ export const serveWatcherControlRequests: typeof StoreRoute.serveWatcherControlR
 export const listWatchersInDaemon: typeof StoreRoute.listWatchersInDaemon =
   async (params, signal) =>
     WatcherReportSchema.parse(
-      await dispatcher().query('core.initiatedWork.watcher.list', params, {
+      await dispatcher().query(`${PREFIX}.list`, params, {
         caller,
-        ...(signal ? { signal } : {}),
+        ...(signal && { signal }),
       }),
     );
 
@@ -386,15 +334,7 @@ export const createWatcherInDaemon: typeof StoreRoute.createWatcherInDaemon =
   async (params, idempotencyKey, signal, markDispatched) => {
     markDispatched?.();
     return WatcherReportSchema.parse(
-      await dispatcher().instruction(
-        'core.initiatedWork.watcher.create',
-        params,
-        {
-          caller,
-          metadata: { idempotencyKey },
-          ...(signal ? { signal } : {}),
-        },
-      ),
+      await instruct('create', params, signal, idempotencyKey),
     );
   };
 
@@ -402,68 +342,24 @@ export const deleteWatchersInDaemon: typeof StoreRoute.deleteWatchersInDaemon =
   async (params, idempotencyKey, signal, markDispatched) => {
     markDispatched?.();
     return WatcherReportSchema.parse(
-      await dispatcher().instruction(
-        'core.initiatedWork.watcher.delete',
-        params,
-        {
-          caller,
-          metadata: { idempotencyKey },
-          ...(signal ? { signal } : {}),
-        },
-      ),
+      await instruct('delete', params, signal, idempotencyKey),
     );
   };
 
 export const holdWatcherFiringInDaemon: typeof StoreRoute.holdWatcherFiringInDaemon =
   async (params, signal) =>
     WatcherFiringHoldResultSchema.parse(
-      await dispatcher().instruction(
-        'core.initiatedWork.watcher.firingHold.set',
-        params,
-        {
-          caller,
-          ...(signal ? { signal } : {}),
-        },
-      ),
+      await instruct('firingHold.set', params, signal),
     );
 
 export const releaseWatcherFiringInDaemon: typeof StoreRoute.releaseWatcherFiringInDaemon =
   async (params, signal) =>
     WatcherFiringHoldResultSchema.parse(
-      await dispatcher().instruction(
-        'core.initiatedWork.watcher.firingHold.release',
-        params,
-        {
-          caller,
-          ...(signal ? { signal } : {}),
-        },
-      ),
+      await instruct('firingHold.release', params, signal),
     );
 
 export const acknowledgeWatcherMessageDeliveryInDaemon: typeof StoreRoute.acknowledgeWatcherMessageDeliveryInDaemon =
   async (params, signal) =>
     WatcherDeliveryAcknowledgeResultSchema.parse(
-      await dispatcher().instruction(
-        'core.initiatedWork.watcher.delivery.acknowledge',
-        params,
-        {
-          caller,
-          ...(signal ? { signal } : {}),
-        },
-      ),
+      await instruct('delivery.acknowledge', params, signal),
     );
-
-export const commitCanonicalWatcherStore: typeof StoreRoute.commitCanonicalWatcherStore =
-  async (params, beforeSend, signal) => {
-    if (signal?.aborted) {
-      throw signal.reason ?? new DOMException('Aborted', 'AbortError');
-    }
-    beforeSend?.();
-    return WatcherStoreCommitResultSchema.parse(
-      await dispatcher().instruction(
-        'core.initiatedWork.watcher.store.commit',
-        params,
-        { caller, ...(signal ? { signal } : {}) },
-      ),
-    );
-  };

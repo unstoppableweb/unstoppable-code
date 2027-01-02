@@ -14,6 +14,7 @@ import {
   type RuntimeModule,
 } from '@canopy/core-runtime';
 import {
+  CORE_PULL_REQUEST_PICKER_QUERY_DEFINITIONS,
   CORE_PULL_REQUEST_REFERENCE_PREVIEW_QUERY_DEFINITIONS,
   type CanopyQueryHandler,
 } from '@canopy/protocol/canopy-core';
@@ -33,6 +34,11 @@ import {
   githubRepositoryOfRemote,
   recordedWorkspaceType,
 } from '@canopy/core-runtime/node/github/daemon-pull-request-host';
+import {
+  createCorePullRequestPickerHandlers,
+  createPullRequestPickerReads,
+  PULL_REQUEST_PICKER_LIST_DOCUMENTS,
+} from '@canopy/core-runtime/node/github/pull-request-picker';
 import { createCorePullRequestModule } from '@canopy/core-runtime/node/github/pull-request-read-module';
 import {
   createDaemonGitHubBroker,
@@ -61,6 +67,7 @@ import {
   dropGitHubPullRequestReadCache,
   resetGitHubPullRequestReadModel,
   type GitHubPullRequestProjection,
+  type GitHubPullRequestStatusView,
 } from '@canopy/desktop-shared/node/github/github-pr-read-model';
 import {
   GITHUB_MERGE_QUEUE_READ_DOCUMENT,
@@ -97,14 +104,10 @@ import {
   resolveGitHubCliScope,
   resolveGitHubDerivedCredentialScope,
 } from './github-read-transport';
+import type { DaemonPrPollerGitHubReads } from './github-pr-poller-identity';
 import { createDaemonWorkspacePortS2Members } from './chat-workspace-port-s2';
 import { createGitHubCliFallbackLeasePort } from './github-cli-credential';
 
-/*
- * CAN-9912: reference preview reads (core.pullRequest.referencePreview.read).
- * GitHub's REST issue, pull and repository reads, as GraphQL queries: the
- * daemon's client sends allowlisted query documents only.
- */
 const REFERENCE_PREVIEW_ITEM_QUERY = `
   query ($owner: String!, $name: String!, $number: Int!) {
     repository(owner: $owner, name: $name) {
@@ -133,18 +136,14 @@ const REFERENCE_PREVIEW_REPOSITORY_QUERY = `
   }
 `;
 
-/**
- * The GitHub queries the daemon's leases serve, by operation: the documents
- * pull request get, list and mergeQueue get send, the verification read a
- * merge makes, and no other. Create and update read nothing in GraphQL: their
- * fresh reads are pull request gets of their own.
- */
 export const DAEMON_GITHUB_READ_DOCUMENTS: GitHubReadDocuments = Object.freeze({
   'core.pullRequest.get': GITHUB_PULL_REQUEST_READ_DOCUMENTS.get,
   'core.pullRequest.list': GITHUB_PULL_REQUEST_READ_DOCUMENTS.list,
   'core.pullRequest.mergeQueue.get': Object.freeze([
     GITHUB_MERGE_QUEUE_READ_DOCUMENT,
   ]),
+  'core.pullRequest.picker.list': PULL_REQUEST_PICKER_LIST_DOCUMENTS,
+  'core.pullRequest.picker.resolve': GITHUB_PULL_REQUEST_READ_DOCUMENTS.get,
   'core.pullRequest.referencePreview.read': Object.freeze([
     REFERENCE_PREVIEW_ITEM_QUERY,
     REFERENCE_PREVIEW_PULL_SIZE_QUERY,
@@ -161,7 +160,6 @@ export const DAEMON_GITHUB_READ_DOCUMENTS: GitHubReadDocuments = Object.freeze({
   'core.pullRequest.reviewers.request': Object.freeze([]),
 });
 
-/** Keep the peer's shared write grant confined to the hosted PR operations. */
 export function assertDaemonPullRequestWrite(operation: string): void {
   if (
     operation.startsWith('core.pullRequest.') &&
@@ -180,7 +178,6 @@ export function assertDaemonPullRequestWrite(operation: string): void {
   }
 }
 
-/** The daemon's GitHub read broker, bound to the documents above. */
 export function createDaemonGitHubReadBroker(options: {
   readonly transport: GitHubReadTransport;
   readonly verifyCredential?: DaemonGitHubCredentialVerifier;
@@ -257,10 +254,8 @@ function toRecord(
   };
 }
 
-/** Exactly `owner/repo`: the one shape the merge queue's repository may take. */
 const REPOSITORY = /^([A-Za-z0-9-]+)\/([A-Za-z0-9._-]+)$/;
 
-/** A GitHub refusal of a write, typed; the GitHub error stays its cause. */
 function writeRejection(error: unknown, duplicate: boolean): unknown {
   if (duplicate && isDuplicatePrError(error))
     return new GitHubRequestError(
@@ -295,55 +290,25 @@ function readsOnly(): Promise<never> {
   );
 }
 
-/**
- * CAN-4109: the daemon answers pull request reads with desktop-shared's read
- * model and merge queue read, under the scoped lint exception for this file
- * and the daemon-desktop-shared-closure ratchet. It serves create, update and
- * merge through desktop-shared's writer over the write client (E1); refresh,
- * alignBase and the review writes stay in Electron main.
- */
 export function createDaemonGitHubRequestHandle(options: {
   broker: DaemonGitHubBroker;
   describe: () => Promise<GitHubCredentialDescription>;
-  /** Whether a recorded workspace's origin names the repository. */
   isRecordedRepository: (ref: GitHubRepositoryRef) => Promise<boolean>;
-  /**
-   * Changes whenever the GitHub credential is set, replaced or removed; `null`
-   * when there is none. Never the credential itself.
-   */
   credentialEpoch: () => Promise<string | null>;
-  /**
-   * CAN-9912: set where the `gh` sign-in fallback is composed. Any dispatch,
-   * read or write, from any caller, that starts while there is no desktop PAT
-   * (a `null` epoch) may use `gh` (Rulings 13:12 and 13:51 Dec 15: one
-   * credential path for every client). A dispatch that saw a PAT never uses
-   * `gh`, even if the PAT is removed before its lease.
-   */
   githubCliFallback?: GitHubCredentialLeasePort;
-  /**
-   * CAN-9912: the vault's key protection state (`available`, `locked`, ...).
-   * On a null epoch, an `absent` lease refusal may pass through as
-   * `noCredential` only while this explicitly resolves to `available`.
-   */
   vaultProtection?: () => Promise<string>;
 }): GitHubRequestHandle & {
-  /** CAN-9912: one read dispatch, under the same credential rules. */
   dispatchRead<T>(
     operation: GitHubReadOperation,
-    read: () => Promise<T>,
+    read: (credential: string | null) => Promise<T>,
   ): Promise<T>;
 } {
   setGitHubBrokerProvider(() => options.broker.current());
-  // A cached or in-flight read is answered without a lease of the caller's
-  // own, so the read models serve one credential namespace at a time: the
-  // dispatch's fallback eligibility and its own epoch. A dispatch in another
-  // namespace, or with no PAT (a `null` epoch), resets them first.
   let served: string | null = null;
   const dispatched = async <T>(
     operation: GitHubReadOperation,
-    read: () => Promise<T>,
+    read: (credential: string | null) => Promise<T>,
   ): Promise<T> => {
-    /** The epoch, or `undefined` when it could not be read. */
     let epoch: string | null | undefined;
     try {
       epoch = await options.credentialEpoch();
@@ -362,11 +327,6 @@ export function createDaemonGitHubRequestHandle(options: {
             resolveGitHubCliScope(fallback, operation, options.vaultProtection),
           )
         : undefined;
-    // From here to the read model's entry runs in one synchronous step (the
-    // broker's dispatch calls `read` at once, and each read model keys its
-    // cache and in-flight reads before its first await), so no other
-    // dispatch can reset or enter the models in between: a dispatch never
-    // joins or reuses a read made in another namespace.
     const namespace = epoch ?? null;
     if (
       (served !== null && namespace !== served) ||
@@ -378,15 +338,18 @@ export function createDaemonGitHubRequestHandle(options: {
       resetGitHubMergeQueueReadModel();
     }
     served = namespace;
+    const credential =
+      namespace !== null
+        ? `pat:${namespace}`
+        : githubCliScope !== undefined
+          ? `gh:${githubCliScope}`
+          : null;
     return translated(() =>
-      options.broker.dispatch(operation, read, { githubCliScope }),
+      options.broker.dispatch(operation, () => read(credential), {
+        githubCliScope,
+      }),
     );
   };
-  /**
-   * The shared writer's client for one write (E1): each call it makes is one
-   * of the write client's fixed requests, sent through this dispatch's broker
-   * under the dispatch's own `github-api-write` lease.
-   */
   const writeClient = (
     operation: GitHubPullRequestWriteOperation,
   ): GitHubClient => ({
@@ -410,7 +373,6 @@ export function createDaemonGitHubRequestHandle(options: {
         },
         {
           priority: priority === 'high' ? 'interactive' : 'background',
-          // Fail closed: a call that names neither is a write, never retried.
           operation: call.operation ?? 'mutation',
           idempotency: call.idempotency ?? 'unsafe',
           timeoutMs: 30_000,
@@ -425,9 +387,6 @@ export function createDaemonGitHubRequestHandle(options: {
   return {
     dispatchRead: dispatched,
     describe: options.describe,
-    // The merge queue names its repository itself: the daemon reads only one
-    // a recorded workspace's origin names, the reach get and list have, and
-    // refuses any other before a lease is minted.
     getMergeQueue: async (params) => {
       const parsed = REPOSITORY.exec(params.repository);
       const ref = parsed
@@ -500,7 +459,6 @@ export function createDaemonGitHubRequestHandle(options: {
                     );
                     return projection.state === 'merged' ? true : null;
                   } catch {
-                    // As Electron main does: the writer's own verification read decides.
                     projection = null;
                     return null;
                   }
@@ -546,7 +504,6 @@ export function createDaemonGitHubRequestHandle(options: {
         );
         return sha === null ? null : { sha };
       }),
-    // The writes take no signal: a sent GitHub mutation is never aborted.
     createPullRequest: (repository, input) =>
       dispatched('core.pullRequest.create', async () => {
         try {
@@ -591,7 +548,6 @@ export function createDaemonGitHubRequestHandle(options: {
         } catch (error) {
           throw writeRejection(error, false);
         } finally {
-          // Sent or not, no read cached before the write is served after it.
           invalidateGitHubPullRequest(ref);
         }
       }),
@@ -644,16 +600,6 @@ export function createDaemonGitHubRequestHandle(options: {
   };
 }
 
-/**
- * The credential epoch the daemon's pull request reads compare (CAN-4109):
- * the legacy PAT generation, which every desktop save and removal changes
- * first, and a count of the committed sets and clears made through the
- * daemon itself, which any token holder may call. `authority` is the
- * credential authority those calls must use. A write that throws or ends
- * unconfirmed may have committed, so it counts; an `unchanged` seed and a
- * refusal before any write do not (CAN-10238), so attach seeds keep the
- * cached reads. `null` while there is no legacy PAT.
- */
 export function createGitHubCredentialEpoch(options: {
   readonly authority: GitHubCredentialAuthority;
   readonly legacyGeneration: () => Promise<string | null>;
@@ -661,9 +607,6 @@ export function createGitHubCredentialEpoch(options: {
   readonly authority: GitHubCredentialAuthority;
   readonly epoch: () => Promise<string | null>;
 } {
-  // Both counters only grow. While a write is in flight the epoch names the
-  // latest write started, which no idle epoch and no other write's flight
-  // matches, so a read made during one write is never reused during another.
   let commits = 0;
   let started = 0;
   let inFlight = 0;
@@ -688,7 +631,6 @@ export function createGitHubCredentialEpoch(options: {
     authority: {
       resolve: (purpose) => authority.resolve(purpose),
       set: (input) => counted(() => authority.set(input), putMayHaveWritten),
-      // A clear deletes entry by entry, so any failure may follow a delete.
       clear: () =>
         counted(
           () => authority.clear(),
@@ -707,7 +649,6 @@ export function createGitHubCredentialEpoch(options: {
   };
 }
 
-/** A set or seed puts at most once: false only when its outcome proves no put. */
 function putMayHaveWritten(outcome: GitHubCredentialMutation): boolean {
   switch (outcome.kind) {
     case 'committed':
@@ -725,29 +666,14 @@ function putMayHaveWritten(outcome: GitHubCredentialMutation): boolean {
   }
 }
 
-/**
- * The daemon's `core.pullRequest` read module (CAN-4109): the recorded
- * repository's checkout names the GitHub repository, and every GitHub request
- * goes through the read transport under a single-use `github-api` lease.
- */
 export function createDaemonPullRequestReads(options: {
   readonly leases: GitHubCredentialLeasePort;
-  /**
-   * CAN-9912: leases of the `gh` sign-in, used for any dispatch (read or
-   * write) started while the desktop holds no PAT and `leases` has no
-   * credential to give (`createGitHubCliFallbackLeasePort`).
-   */
   readonly githubCliLeases?: GitHubCredentialLeasePort;
-  /** See {@link createDaemonGitHubRequestHandle}'s `vaultProtection`. */
   readonly vaultProtection?: () => Promise<string>;
+  readonly needsApp?: () => Promise<boolean>;
   readonly dataRoot: string;
   readonly readOriginUrl: (repoPath: string) => Promise<string>;
-  /** See {@link createDaemonGitHubRequestHandle}'s `credentialEpoch`. */
   readonly credentialEpoch: () => Promise<string | null>;
-  /**
-   * CAN-9912: the Cloud account whose identity scopes reference previews;
-   * absent when this daemon holds none (previews scope as signed out).
-   */
   readonly cloudAccount?: Pick<
     CloudAccountRequestPort,
     'current' | 'onAccountChanged'
@@ -757,6 +683,11 @@ export function createDaemonPullRequestReads(options: {
 }): {
   readonly module: RuntimeModule;
   readonly prTrackingReader: PrTrackingReader;
+  readonly pollerReads: DaemonPrPollerGitHubReads;
+  readonly readPullRequestStatus: (
+    ref: GitHubPullRequestStatusView['ref'],
+    signal?: AbortSignal,
+  ) => Promise<GitHubPullRequestStatusView>;
   hasPrBranchHistory(
     repoPath: string,
     branchName: string,
@@ -774,6 +705,7 @@ export function createDaemonPullRequestReads(options: {
   const broker = createDaemonGitHubReadBroker({
     transport: createDaemonGitHubReadTransport({
       leases: fallback ?? options.leases,
+      ...(options.needsApp && { needsApp: options.needsApp }),
       ...(options.fetch ? { fetch: options.fetch } : {}),
     }),
     verifyCredential: async ({
@@ -819,13 +751,37 @@ export function createDaemonPullRequestReads(options: {
       readOriginUrl: options.readOriginUrl,
     }),
   });
-  const pullRequests = createCorePullRequestModule(
-    createDaemonPullRequestHost({
-      github,
-      dataRoot: options.dataRoot,
-      readOriginUrl: options.readOriginUrl,
-    }),
-  );
+  const pickerReads = createPullRequestPickerReads({
+    broker: () => broker.current(),
+    dispatch: (operation, read) => github.dispatchRead(operation, read),
+  });
+  const host = createDaemonPullRequestHost({
+    github,
+    dataRoot: options.dataRoot,
+    readOriginUrl: options.readOriginUrl,
+    searchTitles: (repository, query) => pickerReads.search(repository, query),
+  });
+  const pullRequests = createCorePullRequestModule(host);
+  const picker = createCorePullRequestPickerHandlers({
+    host,
+    reads: pickerReads,
+    readPullRequest: (ref, signal) =>
+      github.dispatchRead('core.pullRequest.picker.resolve', async () => {
+        const view = await getGitHubPullRequestStatus(ref, {
+          priority: 'interactive',
+          caller: 'pr-resolver',
+          signal,
+        });
+        return {
+          number: view.ref.number,
+          title: view.title,
+          url: view.url,
+          headBranch: view.headBranch,
+          baseBranch: view.baseBranch,
+          headRepository: view.headRepository,
+        };
+      }),
+  });
   const previews = createReferencePreviewHandlers({
     dispatchRead: <T>(
       operation: GitHubReadOperation,
@@ -839,8 +795,6 @@ export function createDaemonPullRequestReads(options: {
     dataRoot: options.dataRoot,
     readOriginUrl: options.readOriginUrl,
   });
-  // CAN-9912 S2c: the poller's reader, scoped as `verifyCredential` checks
-  // (`gh` while no PAT, else the derived `pr-tracking` hash; none: refused).
   const poll = 'core.pullRequest.poller.poll' as const;
   const resolvePollerScope = async (): Promise<{
     readonly githubCliScope?: string;
@@ -927,24 +881,57 @@ export function createDaemonPullRequestReads(options: {
   };
   return {
     prTrackingReader,
+    pollerReads: {
+      broker,
+      reader: prTrackingReader,
+      resolveScope: resolvePollerScope,
+      derivedScope: (accountIdentity) =>
+        resolveGitHubDerivedCredentialScope({
+          leases: fallback ?? options.leases,
+          operation: poll,
+          purpose:
+            accountIdentity === undefined ? 'pr-tracking' : 'reference-preview',
+          githubCli: fallback !== undefined,
+          credentialEpoch: options.credentialEpoch,
+          ...(accountIdentity !== undefined && { accountIdentity }),
+        }),
+    },
     hasPrBranchHistory,
+    readPullRequestStatus: (ref, signal) =>
+      github
+        .dispatchRead('core.pullRequest.get', () =>
+          getGitHubPullRequestStatus(ref, {
+            priority: 'interactive',
+            caller: 'agent-pr-status',
+            ...(signal ? { signal } : {}),
+          }),
+        )
+        .catch((error: unknown) => {
+          throw brokerFailure(error);
+        }),
     module: {
       ...pullRequests,
       definitions: {
         ...pullRequests.definitions,
         queries: {
           ...pullRequests.definitions.queries,
+          ...CORE_PULL_REQUEST_PICKER_QUERY_DEFINITIONS,
           ...CORE_PULL_REQUEST_REFERENCE_PREVIEW_QUERY_DEFINITIONS,
         },
       },
       handlers: {
         ...pullRequests.handlers,
-        queries: { ...pullRequests.handlers.queries, ...previews },
+        queries: {
+          ...pullRequests.handlers.queries,
+          ...picker,
+          ...previews,
+        },
       },
     },
     clearCaches: (): void => {
       dropGitHubPullRequestReadCache();
       dropGitHubMergeQueueReadCache();
+      pickerReads.clear();
       broker.resetCredentials();
     },
     shutdown: () => broker.shutdown(),
@@ -969,7 +956,6 @@ function graphQlRepository(body: unknown): Record<string, unknown> | null {
   return isRecord(repository) ? repository : null;
 }
 
-/** GitHub's GraphQL issue or pull request, in the REST issue's shape. */
 function restIssueOf(body: unknown): Record<string, unknown> | null {
   const node = graphQlRepository(body)?.issueOrPullRequest;
   if (!isRecord(node)) return null;
@@ -995,7 +981,6 @@ function restIssueOf(body: unknown): Record<string, unknown> | null {
   };
 }
 
-/** GitHub's GraphQL repository, in the REST repository's shape. */
 function restRepositoryOf(body: unknown): Record<string, unknown> | null {
   const node = graphQlRepository(body);
   return node
@@ -1010,10 +995,6 @@ function restRepositoryOf(body: unknown): Record<string, unknown> | null {
     : null;
 }
 
-/**
- * The broker's own error under a dispatch's translation, so the reader maps
- * it as Electron main did; a refusal before any read is not authenticated.
- */
 function brokerFailure(error: unknown): unknown {
   if (!(error instanceof GitHubRequestError)) return error;
   if (isGitHubBrokerError(error.cause)) return error.cause;
@@ -1024,10 +1005,6 @@ function brokerFailure(error: unknown): unknown {
     : error;
 }
 
-/**
- * Starts `read` unless `signal` has ended, then settles with it or rejects
- * with the signal's reason once it ends; a read left behind settles unobserved.
- */
 function settleOnAbort<T>(
   read: () => Promise<T>,
   signal: AbortSignal,
@@ -1046,15 +1023,6 @@ function settleOnAbort<T>(
   });
 }
 
-/**
- * CAN-9912: `core.pullRequest.referencePreview.*`, the transcript GitHub
- * reference previews Electron main read in process. Each GitHub read is one
- * `core.pullRequest.referencePreview.read` dispatch under the pull request
- * reads' lease rules (the vault PAT, or the `gh` sign-in for the launching
- * desktop's peer only). The scope hashes the credential with the Cloud
- * account id and never carries either. There is no tracked-PR fast path:
- * the main poller's snapshots stay in main (Ruling 21:19 Q4 (b)).
- */
 export function createReferencePreviewHandlers(options: {
   readonly dispatchRead: <T>(
     operation: GitHubReadOperation,
@@ -1062,7 +1030,6 @@ export function createReferencePreviewHandlers(options: {
   ) => Promise<T>;
   readonly broker: DaemonGitHubBroker;
   readonly leases: GitHubCredentialLeasePort;
-  /** Whether `leases` falls back to the `gh` sign-in for a marked audience. */
   readonly githubCli: boolean;
   readonly credentialEpoch: () => Promise<string | null>;
   readonly cloudAccount?: Pick<
@@ -1072,10 +1039,9 @@ export function createReferencePreviewHandlers(options: {
   readonly dataRoot: string;
   readonly readOriginUrl: (repoPath: string) => Promise<string>;
 }): {
-  [K in keyof typeof CORE_PULL_REQUEST_REFERENCE_PREVIEW_QUERY_DEFINITIONS]: CanopyQueryHandler<
-    K,
-    CanopyHandlerContext
-  >;
+  [
+    K in keyof typeof CORE_PULL_REQUEST_REFERENCE_PREVIEW_QUERY_DEFINITIONS
+  ]: CanopyQueryHandler<K, CanopyHandlerContext>;
 } {
   let accountGeneration = 0;
   options.cloudAccount?.onAccountChanged(() => {
@@ -1145,7 +1111,6 @@ export function createReferencePreviewHandlers(options: {
   const worktrees = createDaemonWorkspacePortS2Members({
     dataRoot: options.dataRoot,
   });
-  /** `null` when the workspace is not recorded; throws when unreadable. */
   const workspaceTypeOf = async (
     projectId: string,
   ): Promise<ReturnType<typeof recordedWorkspaceType> | null> => {
@@ -1166,7 +1131,6 @@ export function createReferencePreviewHandlers(options: {
           restIssueOf,
         ),
       ),
-    // The item query carries draft and merge state.
     readPullState: () => Promise.resolve(null),
     readPullFacts: (item, readOptions) =>
       read(async () => {
@@ -1213,8 +1177,6 @@ export function createReferencePreviewHandlers(options: {
       ),
     isCoworkProject: async (projectId) =>
       (await workspaceTypeOf(projectId).catch(() => null)) === 'cowork',
-    // Electron main's `resolveUnambiguousGitHubRepository`: only a
-    // single-repository workspace's worktree origin qualifies.
     resolveOriginRepository: async ({ projectId, worktreeId }) => {
       if ((await workspaceTypeOf(projectId)) !== 'single-repo') return null;
       const remote = githubRepositoryOfRemote(
@@ -1228,8 +1190,6 @@ export function createReferencePreviewHandlers(options: {
   });
   return {
     'core.pullRequest.referencePreview.scope': () => reader.readScope(),
-    // The origin probe has its own Git timeout but not the call's signal:
-    // an ended call settles now and leaves the read-only probe to finish.
     'core.pullRequest.referencePreview.origin': ({ origin }, { signal }) =>
       settleOnAbort(() => reader.readOrigin(origin), signal),
     'core.pullRequest.referencePreview.read': ({ target }) =>

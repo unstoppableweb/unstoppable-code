@@ -18,7 +18,6 @@ function openCodeNativeDataDir(env: NodeJS.ProcessEnv, cwd: string): string {
   );
 }
 
-/** V2 keeps credentials and sessions together; only OpenCode writes this database. */
 export function openCodeNativeDatabase(
   env: NodeJS.ProcessEnv,
   cwd: string,
@@ -36,7 +35,6 @@ async function exists(file: string): Promise<boolean> {
   );
 }
 
-/** The v2 CLI has no switch to exclude system/MDM plugin discovery. */
 export async function assertOpenCodeSystemConfigSafe(
   env: NodeJS.ProcessEnv,
   platform: NodeJS.Platform = hostPlatformOperatingSystem(),
@@ -110,11 +108,6 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-/**
- * An `auth.json` open failure. Only its allowlisted errno (`other` for the
- * rest) may leave this host; the original error, whose message names the
- * path, stays a non-enumerable `runtimeCause` for local logs (CAN-7117).
- */
 class OpenCodeCredentialsReadError extends Error {
   readonly code: string;
   declare readonly runtimeCause: unknown;
@@ -131,7 +124,6 @@ class OpenCodeCredentialsReadError extends Error {
   }
 }
 
-/** Native API/OAuth credentials stay native-owned, including token refresh. */
 export async function assertOpenCodeAuthConfigSafe(
   env: NodeJS.ProcessEnv,
   cwd: string,
@@ -171,8 +163,6 @@ function validateAuth(source: string): void {
   }
   if (!isRecord(auth))
     throw new Error('OpenCode provider credentials contain invalid JSON.');
-  // V2 imports legacy credentials into its database on first use, including
-  // wellknown remote config sources. Reject those before native migration.
   if (
     Object.values(auth).some(
       (value) => isRecord(value) && value.type === 'wellknown',

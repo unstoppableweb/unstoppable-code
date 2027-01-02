@@ -26,11 +26,6 @@ interface UsageKindIndicatorsProps {
   indicators: UsageIndicators;
 }
 
-/**
- * Per-kind usage icons on an environment list row. Each icon is a hover
- * tooltip naming its usages; none of them is a control, so the row stays
- * the single interactive element.
- */
 export function UsageKindIndicators({
   environmentId,
   indicators,
@@ -106,7 +101,6 @@ interface ParentSelectProps {
   onChange: (next: string | null) => void;
 }
 
-/** Picks the environment this one inherits from, excluding its descendants. */
 export function ParentSelect({
   id,
   environments,
@@ -132,8 +126,6 @@ export function ParentSelect({
   );
 
   return (
-    // The dialog's fields all fill its width, so the Name field, this
-    // dropdown and the variables share both edges (Daniil, 2026-11-30).
     <SettingsSelect
       id={id}
       width="fill"
@@ -150,7 +142,6 @@ interface ResolvedVariablesListProps {
   sources: ReadonlyMap<string, string>;
 }
 
-/** The environment's variables after inheritance, with each value's source. */
 export function ResolvedVariablesList({
   resolved,
   sources,
@@ -174,7 +165,6 @@ export function ResolvedVariablesList({
     );
   }
   return (
-    // Resolved `KEY=value` pairs include secret values: blocked in replay.
     <SettingsGroup dataTestId="environments-resolved-list" blockFromReplay>
       {entries.map(([key, value]) => {
         const source = sources.get(key);

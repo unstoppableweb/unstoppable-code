@@ -142,9 +142,7 @@ async function loadFile(): Promise<GitFetchFreshnessFile> {
       ) {
         replaceLegacyFile = true;
       }
-    } catch {
-      // Missing and corrupt advisory state are ordinary cold-cache misses.
-    }
+    } catch {}
     loadedFile = { version: FILE_VERSION, entries };
     if (replaceLegacyFile) {
       await persistFile(loadedFile);

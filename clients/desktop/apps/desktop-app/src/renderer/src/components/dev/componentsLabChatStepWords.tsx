@@ -15,9 +15,6 @@ import {
 
 type Counts = readonly (readonly [StepKind, number, PlanWriteStatus?])[];
 
-// The module has no component of its own: its helpers fill the words and the
-// icon of every step row and step group, so the sheet reads them live.
-// Captions name the module as <step-words>.
 const MODULE_TAG = '<step-words>';
 
 const KINDS: readonly StepKind[] = [
@@ -27,7 +24,6 @@ const KINDS: readonly StepKind[] = [
   'edit',
   'plan',
   'command',
-  'graph',
   'web',
   'tasks',
   'agent',
@@ -49,7 +45,6 @@ const RUNS: readonly { readonly label: string; readonly counts: Counts }[] = [
     counts: [
       ['search', 3],
       ['read', 4],
-      ['graph', 2],
     ],
   },
   { label: 'Thinking alone', counts: [['thinking', 1]] },

@@ -1,7 +1,3 @@
-// Dedicated entry for the worktree header's shared PR actions (REG-3025).
-// The desktop status bar imports THIS subpath instead of the package barrel
-// so renderer unit tests do not drag the chat transcript chain in — the same
-// precedent as `./pull-request-section-body`.
 export {
   getMultiRepoBranchSyncVisibility,
   getSingleRepoBranchSyncVisibility,

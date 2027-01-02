@@ -1,27 +1,3 @@
-// ---------------------------------------------------------------------------
-// Browser client for the "GitHub for cloud" routes (REG-3020).
-//
-// The connection calls go through the host's settings client (the fixed
-// `account.github.connection.*` table entries: session included, the split
-// deployment prefix applied, the body validated with the browser-safe runtime
-// guards). A failure rejects with `GitHubCloudApiError`, whose `code` is set
-// only for an allowlisted service code at its contract status (the settings
-// error's `serverCode` and `status`). Nothing a response says is ever user
-// copy: `gitHubCloudErrorMessage` maps the code (or the failure kind) to fixed
-// local copy, so an arbitrary body carrying a string `code` or `error` is
-// never displayed. An aborted call rejects with the abort itself, untouched,
-// so callers can tell cancellation apart.
-//
-// The repository listing and creation capability routes (REG-3021) answer
-// failures with the cloud envelope `{ error: { code, message, details? } }`
-// instead, and say when to retry in `Retry-After`; the settings table carries
-// neither, so they go through the GitHub host's repository transport. They
-// reject with `GitHubCloudRepositoryApiError`, which trusts a repository or
-// GitHub code only at its contract status, keeps only the allowlisted
-// details, and maps to fixed copy through `gitHubCloudRepositoryErrorMessage`.
-// A host without a repository transport answers `unavailable`.
-// ---------------------------------------------------------------------------
-
 import type { AccountOrganizationSettingsClient } from '@canopy/app-core/settings';
 import {
   isGitHubCloudConnectionDto,
@@ -60,21 +36,14 @@ import type {
   GitHubCloudRepositoryTransport,
 } from './github-cloud-host';
 
-/** Which call failed; picks the generic copy for an untyped failure. */
 export type GitHubCloudApiAction = 'load' | 'verify' | 'connect' | 'disconnect';
 
 export type GitHubCloudApiFailureKind =
-  /** An allowlisted service code at its contract status. */
   | 'typed'
-  /** 404: GitHub for cloud (or cloud work) is off for this account. */
   | 'unavailable'
-  /** 401: no usable session. */
   | 'unauthorized'
-  /** Any other non-2xx answer, including route-level and wrapper codes. */
   | 'http'
-  /** A 2xx answer whose body failed the runtime guard. */
   | 'invalid-response'
-  /** The request never got an answer. */
   | 'network';
 
 export const GITHUB_CLOUD_ACTION_ERROR_COPY: Readonly<
@@ -92,12 +61,9 @@ export const GITHUB_CLOUD_UNAVAILABLE_COPY =
 export const GITHUB_CLOUD_SIGNED_OUT_COPY =
   'Your session ended. Log in again to continue.';
 
-/** A failed GitHub for cloud call. Its message is never user copy. */
 export class GitHubCloudApiError extends Error {
   readonly kind: GitHubCloudApiFailureKind;
-  /** HTTP status, or null when there was no answer. */
   readonly status: number | null;
-  /** The allowlisted service code, only for `kind === 'typed'`. */
   readonly code: GitHubCloudErrorCode | null;
 
   constructor(
@@ -119,7 +85,6 @@ export function isGitHubCloudApiError(
   return error instanceof GitHubCloudApiError;
 }
 
-/** Fixed local copy for a failure of `action`; never text from a response. */
 export function gitHubCloudErrorMessage(
   error: unknown,
   action: GitHubCloudApiAction,
@@ -158,10 +123,6 @@ async function readJson(
   }
 }
 
-/**
- * An `Error` or an error from another realm (a `DOMException` is not an
- * `instanceof Error` across realms).
- */
 function isErrorLike(value: unknown): value is Error {
   if (value instanceof Error) return true;
   return (
@@ -172,7 +133,6 @@ function isErrorLike(value: unknown): value is Error {
   );
 }
 
-/** The abort itself, as an aborted fetch rejects with it. */
 function abortReason(signal: AbortSignal): Error {
   const reason: unknown = signal.reason;
   return isErrorLike(reason)
@@ -180,12 +140,6 @@ function abortReason(signal: AbortSignal): Error {
     : new DOMException('Aborted', 'AbortError');
 }
 
-/**
- * Settles with `call`, or rejects with the abort once `signal` aborts. The
- * settings client takes no signal, so an aborted read's late answer is
- * dropped here instead. The abort is watched before `call` starts, so an
- * abort raised while it is sent still wins.
- */
 function abortable<T>(
   call: () => Promise<T>,
   signal: AbortSignal | undefined,
@@ -202,7 +156,6 @@ function abortable<T>(
   });
 }
 
-/** The settings client's failure as this module's error. */
 function failureFromSettings(error: unknown): GitHubCloudApiError {
   if (!(error instanceof SettingsOperationError)) {
     return new GitHubCloudApiError('network', null);
@@ -210,17 +163,11 @@ function failureFromSettings(error: unknown): GitHubCloudApiError {
   if (error.code === 'invalid_response') {
     return new GitHubCloudApiError('invalid-response', error.status ?? null);
   }
-  // No answer: offline, an unsent request, or a write whose outcome is unknown.
   if (error.status === undefined)
     return new GitHubCloudApiError('network', null);
   return failureFor(error.status, { code: error.serverCode });
 }
 
-/**
- * Runs one connection entry, rejecting with `GitHubCloudApiError`. The
- * client validates the result against the entry; the guard is checked here
- * again so a host client that answers loosely still never reaches a view.
- */
 async function request<T>(
   call: () => Promise<unknown>,
   guard: (body: unknown) => body is T,
@@ -237,7 +184,6 @@ async function request<T>(
   return body;
 }
 
-/** The stored connection projection (not a live check). */
 export function fetchGitHubCloudConnection(
   client: AccountOrganizationSettingsClient,
   signal?: AbortSignal,
@@ -249,7 +195,6 @@ export function fetchGitHubCloudConnection(
   );
 }
 
-/** Verifies the user's GitHub authorization and installations live. */
 export function verifyGitHubCloudConnection(
   client: AccountOrganizationSettingsClient,
   signal?: AbortSignal,
@@ -262,15 +207,11 @@ export function verifyGitHubCloudConnection(
 }
 
 export interface GitHubCloudConnectRequest {
-  /** In-app path GitHub setup returns to; the server normalizes it. */
   returnTo: string;
-  /** `install` always offers the App install step (Add account). */
   intent?: GitHubCloudConnectIntent;
-  /** The original OAuth flow's server-side fence; never refreshed on callback. */
   continuationGeneration?: number;
 }
 
-/** The explicit Connect: follow `next`, not the connection state. */
 export function startGitHubCloudConnect(
   client: AccountOrganizationSettingsClient,
   { returnTo, intent, continuationGeneration }: GitHubCloudConnectRequest,
@@ -288,7 +229,6 @@ export function startGitHubCloudConnect(
   );
 }
 
-/** Disconnects GitHub for cloud; returns the projection read afterwards. */
 export function disconnectGitHubCloud(
   client: AccountOrganizationSettingsClient,
 ): Promise<GitHubCloudConnectionDto> {
@@ -298,18 +238,9 @@ export function disconnectGitHubCloud(
   );
 }
 
-// ---------------------------------------------------------------------------
-// Repository listing and creation capability (REG-3021)
-// ---------------------------------------------------------------------------
-
 const REPOSITORIES_PATH = '/cloud/github/repositories';
 const CREATION_CAPABILITY_PATH = `${REPOSITORIES_PATH}/creation-capability`;
 
-/**
- * The backend path (after `/api`) of one repository route. `cursor` 1 and a
- * blank `query` are left out of the address; the query is trimmed and
- * bounded to what the route accepts.
- */
 export function gitHubCloudRepositoryRoutePath(
   route: GitHubCloudRepositoryRoute,
 ): string {
@@ -327,7 +258,6 @@ export function gitHubCloudRepositoryRoutePath(
   return `${REPOSITORIES_PATH}?${params.toString()}`;
 }
 
-/** Which repository call failed; picks the generic copy for an untyped failure. */
 export type GitHubCloudRepositoryApiAction = 'list' | 'capability';
 
 export const GITHUB_CLOUD_REPOSITORY_ACTION_ERROR_COPY: Readonly<
@@ -338,18 +268,12 @@ export const GITHUB_CLOUD_REPOSITORY_ACTION_ERROR_COPY: Readonly<
     "Couldn't check whether this account can create repositories. Try again.",
 };
 
-/** A failed repository listing or capability call. Its message is never user copy. */
 export class GitHubCloudRepositoryApiError extends Error {
   readonly kind: GitHubCloudApiFailureKind;
-  /** HTTP status, or null when there was no answer. */
   readonly status: number | null;
-  /** A repository or GitHub code at its contract status, for `typed` only. */
   readonly code: CloudRepositoryFailureCode | null;
-  /** Allowlisted diagnostics of a typed failure; never provider text. */
   readonly details: CloudRepositoryErrorDetails | null;
-  /** From the fixed table for the code; never retried automatically. */
   readonly retryable: boolean;
-  /** `Retry-After` in seconds, capped; null when absent. */
   readonly retryAfterSeconds: number | null;
 
   constructor(
@@ -379,7 +303,6 @@ export function isGitHubCloudRepositoryApiError(
   return error instanceof GitHubCloudRepositoryApiError;
 }
 
-/** Fixed local copy for a failed repository call; never text from a response. */
 export function gitHubCloudRepositoryErrorMessage(
   error: unknown,
   action: GitHubCloudRepositoryApiAction,
@@ -446,12 +369,6 @@ async function repositoryRequest<T>(
   return body;
 }
 
-/**
- * One page of the repositories the user's GitHub token can see in one
- * installation (see `gitHubCloudRepositoryRoutePath` for the address). A
- * page that answers for another installation is refused as an invalid
- * response. Without a repository transport it rejects as `unavailable`.
- */
 export function fetchGitHubCloudRepositoryPage(
   transport: GitHubCloudRepositoryTransport | null,
   input: GitHubCloudRepositoryListingInput,
@@ -467,11 +384,6 @@ export function fetchGitHubCloudRepositoryPage(
   );
 }
 
-/**
- * Whether the user can create a repository under one installation's account.
- * Computed from fresh evidence on every call; the server checks again before
- * any create, so this only decides what the dialog offers.
- */
 export function fetchGitHubRepositoryCreationCapability(
   transport: GitHubCloudRepositoryTransport | null,
   installationId: string,

@@ -12,15 +12,9 @@ import type { CostActivityScopeValue } from './CostActivityScopeContext';
 export interface CostActivityScopeSourceProps {
   readonly projectId: string;
   readonly worktreeId: string;
-  /** Receives the scope's current value, and null when this source unmounts. */
   readonly onChange: (value: CostActivityScopeValue | null) => void;
 }
 
-/**
- * Owns one entry-scope cost store shared by the rail, row and preview, and
- * reports it to `CostActivityScopeHost`. It renders nothing, so the host can
- * load it lazily beside the rail instead of around it.
- */
 export function CostActivityScopeSource({
   projectId,
   worktreeId,

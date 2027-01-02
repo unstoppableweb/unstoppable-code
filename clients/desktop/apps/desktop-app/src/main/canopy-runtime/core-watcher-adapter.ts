@@ -1,13 +1,22 @@
 import { CanopyOperationError } from '@canopy/core-runtime/runtime/errors';
 import { KeyedOutcomes } from '@canopy/core-runtime/node/operations/keyed-outcomes';
-import type { AgentActionToolResult } from '@canopy/agent-actions';
+import {
+  invalidAgentActionArguments,
+  type AgentActionToolResult,
+} from '@canopy/agent-actions';
 import {
   WatcherJsonObjectSchema,
   type WatcherAgentOwnerOutcome,
+  type WatcherBotTurn,
   type WatcherCreateRequest,
   type WatcherRecipient,
   type WatcherReport,
 } from '@canopy/protocol/canopy-core';
+import {
+  parseBotModeOrigins,
+  type BotModeOrigins,
+} from '@canopy/protocol/bots/bot-mode-origins';
+import { isBotProjectId } from '@canopy/protocol/chat-targets';
 import type { AppAdvisorWatcherDestination } from '@canopy/desktop-shared/types';
 import type { DesktopDomainAdapter } from './desktop-runtime';
 import {
@@ -22,17 +31,21 @@ type ToolReport = AgentActionToolResult & {
   failure?: { code: string; message: string };
 };
 
-/** The watcher service behind `core.initiatedWork.watcher.*`; Electron main's by default, tests inject one. */
 export interface CoreWatcherHost {
   list(
     search: Record<string, unknown>,
     destination: AppAdvisorWatcherDestination,
+    botTurn?: true,
   ): Promise<ToolReport>;
   create(
     request: WatcherCreateRequest,
     destination: AppAdvisorWatcherDestination,
-    /** `chatTurn`: the calling session's declaration (CAN-10162 C4). */
-    call: { createdBy?: string; signal: AbortSignal; chatTurn: boolean },
+    call: {
+      createdBy?: string;
+      signal: AbortSignal;
+      chatTurn: boolean;
+      botTurn?: WatcherBotTurn;
+    },
   ): Promise<ToolReport>;
   delete(
     watcherIds: string[],
@@ -41,18 +54,12 @@ export interface CoreWatcherHost {
   ): Promise<ToolReport>;
 }
 
-/**
- * Where a watcher's calling session works (CAN-6031): the host resolves it
- * from the recipient's ids, never from a path in the request.
- */
 export interface CoreWatcherDirectories {
-  /** A chat's directory: the one its session was started in. */
   chat(
     workspaceId: string,
     worktreeId: string,
     repoId: string | undefined,
   ): Promise<string>;
-  /** A managed delegate's live run's directory, or undefined without one. */
   delegate(
     scope: { projectId: string; worktreeId: string; chatId: string },
     delegationId: string,
@@ -72,11 +79,6 @@ const desktopWatcherDirectories: CoreWatcherDirectories = {
     ).managedDelegationWorkingDirectory(scope, delegationId),
 };
 
-/**
- * The directory a command or GitHub watcher's session works in. A custom
- * Bot's directory must stay in its own folder (so never the Orchestrator
- * home) before any caller uses it.
- */
 export async function resolveWatcherDirectory(
   destination: AppAdvisorWatcherDestination,
   repoId: string | undefined,
@@ -128,61 +130,83 @@ function invalidRequest(message: string): CanopyOperationError {
   });
 }
 
-/** Re-validates a JSON tool input with the schema the tool used. */
-function parsed<T>(
-  schema: {
-    safeParse(value: unknown): { success: true; data: T } | { success: false };
-  },
-  value: unknown,
-): T {
-  const result = schema.safeParse(value);
-  if (!result.success)
-    throw invalidRequest('The watcher request is not valid for its tool.');
-  return result.data;
+function namedBots(
+  { origins, target }: WatcherBotTurn,
+  { delegationId }: AppAdvisorWatcherDestination,
+): BotModeOrigins {
+  const named =
+    origins.kind === 'set'
+      ? parseBotModeOrigins(origins.origins)
+      : { kind: 'garbled' as const };
+  if (
+    named.kind !== 'set' ||
+    named.origins.length === 0 ||
+    target !== undefined ||
+    delegationId !== undefined
+  )
+    throw invalidRequest('The Bots behind this turn are not known.');
+  return named.origins;
 }
 
 const desktopWatcherHost: CoreWatcherHost = {
-  list: async (search, destination) => {
+  list: async (search, destination, botTurn) => {
+    if (botTurn)
+      return (
+        await import('../app-advisor/bot-turn-watchers')
+      ).searchBotTurnWatchers(search, destination);
     const [{ searchWatchersFor }, { searchWatchersSchema }] = await Promise.all(
       [
         import('../agent-actions/desktop-watcher-port'),
         import('../canopy-tools/definitions'),
       ],
     );
-    return searchWatchersFor(parsed(searchWatchersSchema, search), destination);
+    const input = searchWatchersSchema.safeParse(search);
+    return input.success
+      ? searchWatchersFor(input.data, destination)
+      : invalidAgentActionArguments('SearchWatchers');
   },
   create: async (request, destination, call) => {
+    const { botTurn } = call;
+    if (botTurn && isBotProjectId(destination.projectId))
+      return (
+        await import('../app-advisor/bot-turn-watchers')
+      ).createBotTurnWatcher(request, destination, { ...call, botTurn });
+    const armed = {
+      signal: call.signal,
+      chatTurn: call.chatTurn,
+      ...(botTurn && { startedByBots: namedBots(botTurn, destination) }),
+    };
     const port = await import('../agent-actions/desktop-watcher-port');
     switch (request.kind) {
       case 'setup': {
         const { setupWatchersSchema } =
           await import('../canopy-tools/definitions');
-        return port.setupWatchersFor(
-          parsed(setupWatchersSchema, request.input),
-          destination,
-          {
-            ...(call.createdBy ? { toolUseId: call.createdBy } : {}),
-            signal: call.signal,
-            chatTurn: call.chatTurn,
-          },
-        );
+        const input = setupWatchersSchema.safeParse(request.input);
+        if (!input.success)
+          return invalidAgentActionArguments(
+            'SetupWatchers',
+            input.error.issues
+              .filter((issue) => issue.code === 'custom')
+              .map((issue) => issue.message),
+          );
+        return port.setupWatchersFor(input.data, destination, {
+          ...(call.createdBy ? { toolUseId: call.createdBy } : {}),
+          ...armed,
+        });
       }
       case 'github': {
-        const { watchGitHubItemsSchema } =
+        const { invalidWatchGitHubItems, watchGitHubItemsSchema } =
           await import('../canopy-tools/definitions');
-        return port.watchGitHubItemsFor(
-          parsed(watchGitHubItemsSchema, request.input),
-          destination,
-          {
-            ...(call.createdBy ? { toolUseId: call.createdBy } : {}),
-            signal: call.signal,
-            chatTurn: call.chatTurn,
-            repositoryCwd: await resolveWatcherDirectory(
-              destination,
-              request.repoId,
-            ),
-          },
-        );
+        const input = watchGitHubItemsSchema.safeParse(request.input);
+        if (!input.success) return invalidWatchGitHubItems(input.error.issues);
+        return port.watchGitHubItemsFor(input.data, destination, {
+          ...(call.createdBy ? { toolUseId: call.createdBy } : {}),
+          ...armed,
+          repositoryCwd: await resolveWatcherDirectory(
+            destination,
+            request.repoId,
+          ),
+        });
       }
       case 'command':
       case 'wakeup':
@@ -208,8 +232,7 @@ const desktopWatcherHost: CoreWatcherHost = {
             ...(request.followUpInstruction !== undefined
               ? { followUpInstruction: request.followUpInstruction }
               : {}),
-            signal: call.signal,
-            chatTurn: call.chatTurn,
+            ...armed,
           },
         );
     }
@@ -229,10 +252,10 @@ const desktopWatcherHost: CoreWatcherHost = {
         ? signal.reason
         : new DOMException('Aborted', 'AbortError');
     }
-    return deleteWatchersFor(
-      parsed(deleteWatchersInputSchema, { watcherIds }),
-      destination,
-    );
+    const input = deleteWatchersInputSchema.safeParse({ watcherIds });
+    return input.success
+      ? deleteWatchersFor(input.data, destination)
+      : invalidAgentActionArguments('DeleteWatchers');
   },
 };
 
@@ -310,14 +333,11 @@ function parseJsonRecord(
   return result.data;
 }
 
-/**
- * Executes `owner.watcher.agent.list` on Electron main's watcher host for
- * `core-daemon` (CAN-9910).
- */
 export async function executeDesktopWatcherAgentList(
   request: {
     readonly recipient: WatcherRecipient;
     readonly searchJson: string;
+    readonly botTurn?: true;
   },
   signal: AbortSignal,
   host: CoreWatcherHost = desktopWatcherHost,
@@ -331,7 +351,13 @@ export async function executeDesktopWatcherAgentList(
     const search = parseJsonRecord(request.searchJson);
     return {
       status: 'ok',
-      report: report(await host.list(search, destinationOf(request.recipient))),
+      report: report(
+        await host.list(
+          search,
+          destinationOf(request.recipient),
+          request.botTurn,
+        ),
+      ),
     };
   } catch (error) {
     if (signal.aborted) throw error;
@@ -339,10 +365,6 @@ export async function executeDesktopWatcherAgentList(
   }
 }
 
-/**
- * Executes `owner.watcher.agent.create` on Electron main's watcher host for
- * `core-daemon` (CAN-9910).
- */
 export async function executeDesktopWatcherAgentCreate(
   request: {
     readonly recipient: WatcherRecipient;
@@ -356,6 +378,7 @@ export async function executeDesktopWatcherAgentCreate(
       | Extract<WatcherCreateRequest, { kind: 'command' | 'wakeup' }>;
     readonly createdBy?: string;
     readonly chatTurn: boolean;
+    readonly botTurn?: WatcherBotTurn;
   },
   signal: AbortSignal,
   host: CoreWatcherHost = desktopWatcherHost,
@@ -386,6 +409,7 @@ export async function executeDesktopWatcherAgentCreate(
         ...(request.createdBy ? { createdBy: request.createdBy } : {}),
         signal,
         chatTurn: request.chatTurn,
+        ...(request.botTurn && { botTurn: request.botTurn }),
       }),
     );
     return { status: 'ok', report: report(result) };
@@ -395,10 +419,6 @@ export async function executeDesktopWatcherAgentCreate(
   }
 }
 
-/**
- * Executes `owner.watcher.agent.delete` on Electron main's watcher host for
- * `core-daemon` (CAN-9910).
- */
 export async function executeDesktopWatcherAgentDelete(
   request: {
     readonly recipient: WatcherRecipient;
@@ -429,12 +449,6 @@ export async function executeDesktopWatcherAgentDelete(
   }
 }
 
-/**
- * `core.initiatedWork.watcher.list`, `.create` and `.delete` on the desktop
- * dispatcher (CAN-5994, CAN-9910). In production (default host), calls route
- * through `core-daemon` (`daemon-watcher-store-route.ts`) on macOS, Linux, and
- * Windows; tests injecting a custom `CoreWatcherHost` run against it directly.
- */
 export function createCoreWatcherAdapter(
   host?: CoreWatcherHost,
 ): DesktopDomainAdapter {
@@ -478,14 +492,11 @@ export function createCoreWatcherAdapter(
     instructions: {
       'core.initiatedWork.watcher.create': (params, context) =>
         creates.run(context, params, async () =>
-          // A policy refusal is the call's answer, with its copy, not a
-          // failed operation (CAN-6900).
           report(
             await withBackgroundRefusalAsToolError(() =>
               host.create(params.request, destinationOf(params.recipient), {
                 ...(params.createdBy ? { createdBy: params.createdBy } : {}),
                 signal: context.signal,
-                // Absent is not a chat turn (CAN-10162 C4).
                 chatTurn: params.chatTurn === true,
               }),
             ),

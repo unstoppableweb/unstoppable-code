@@ -28,11 +28,9 @@ import { resolveWorkspaceReferenceRepoPath } from './workspace-reference-repo';
 interface WorkspaceClaudeMdTarget {
   filePath: string;
   mirrorPath?: string;
-  /** The workspace's own copy under the data root (`workspace_claude_md`). */
   local?: true;
 }
 
-/** Refuses a workspace CLAUDE.md write once Electron main no longer owns the row (CAN-4735). */
 function assertWorkspaceClaudeMdWriteAllowed(): void {
   assertStorageWriteAllowed(
     'workspace_claude_md',
@@ -41,12 +39,6 @@ function assertWorkspaceClaudeMdWriteAllowed(): void {
   );
 }
 
-/**
- * Writes a new workspace's default CLAUDE.md: an exclusive create, a sync,
- * then a flush of its folder (CAN-4735). A file already there, as in an
- * orphan folder a bound or cloud-project create adopts, is replaced as a
- * save replaces it, as the plain write it replaces overwrote it.
- */
 export async function createWorkspaceClaudeMd(
   workspaceId: string,
   content: string,
@@ -65,15 +57,8 @@ export async function createWorkspaceClaudeMd(
   }
 }
 
-/** Saves of one workspace run one at a time (CAN-4735). */
 const withWorkspaceSaveLock = createWorkspaceItemStoreLocks();
 
-/**
- * Resolve where a workspace's editable instructions live. For a source-backed
- * workspace this preserves the attached source repo's instruction file; otherwise it is
- * the local per-workspace copy. This is the trusted host port behind
- * `core.workspace.instructions.*`; interfaces reach it through the dispatcher.
- */
 async function resolveWorkspaceClaudeMdTarget(
   workspaceId: string,
 ): Promise<WorkspaceClaudeMdTarget> {
@@ -87,10 +72,6 @@ async function resolveWorkspaceClaudeMdTarget(
     : { filePath: getWorkspaceClaudeMdPath(workspaceId), local: true };
 }
 
-/**
- * Read a workspace's instructions. Returns an empty string when the file does
- * not exist yet (never throws for a missing file).
- */
 export async function loadWorkspaceClaudeMd(
   workspaceId: string,
 ): Promise<string> {
@@ -100,12 +81,6 @@ export async function loadWorkspaceClaudeMd(
   );
 }
 
-/**
- * Write a workspace's instructions (creating the directory as needed), keeping
- * existing aliases and synchronized copies for source-backed workspaces, and recording
- * update telemetry. `telemetrySource` distinguishes the caller (`claude_md` for
- * the renderer, `portal` for the browser Remote Control).
- */
 export async function saveWorkspaceClaudeMd(
   workspaceId: string,
   content: string,
@@ -113,7 +88,6 @@ export async function saveWorkspaceClaudeMd(
 ): Promise<void> {
   await withWorkspaceSaveLock(workspaceId, async () => {
     const target = await resolveWorkspaceClaudeMdTarget(workspaceId);
-    // Only the local copy is this row's; a repository's file is never refused.
     if (target.local) assertWorkspaceClaudeMdWriteAllowed();
     await writeInstructionTarget(target, content, {
       ensureDirectory: async (path) => {

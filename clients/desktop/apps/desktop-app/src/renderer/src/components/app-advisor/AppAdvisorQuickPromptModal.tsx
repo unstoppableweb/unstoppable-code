@@ -1,5 +1,8 @@
+import {
+  resolvePromptOwner,
+  useWorkspaceContextStore,
+} from '@/stores/workspaceContextStore';
 import { resolveClientAppError } from '@canopy/desktop-instrumentation/client';
-import { ORCHESTRATOR_LABEL } from '@canopy/protocol';
 import {
   useEffect,
   useMemo,
@@ -10,7 +13,11 @@ import {
 } from 'react';
 import { AppAdvisorIcon } from '@canopy/ui-shared/icons';
 import { OrchestratorGlyph } from '@canopy/ui-app/orchestrator/OrchestratorGlyph';
-import { OrchestratorName } from '@canopy/ui-app/orchestrator/OrchestratorName';
+import {
+  OrchestratorName,
+  useOrchestratorName,
+  useOrchestratorNameMask,
+} from '@canopy/ui-app/orchestrator/OrchestratorName';
 import { Button, DialogModal } from '@canopy/ui-shared/components';
 import { ArrowUp as AppCatalogArrowUp } from '@canopy/ui-shared/icons/AppIcons';
 import {
@@ -21,8 +28,27 @@ import {
   type SlateEditorHandle,
 } from '@canopy/ui-rich/editor';
 import { toAppError } from '@canopy/protocol/app-errors';
+import { trackProductEvent } from '@canopy/ui-app/product-events';
 import { DesktopErrorBanner } from '@/components/shared/DesktopErrorBanner';
 import { inlineFailure, type InlineFailure } from '@/lib/inline-app-error';
+
+export async function openQuickPromptForPress(
+  owner: number,
+  text: string,
+): Promise<boolean> {
+  const stamp = await resolvePromptOwner(owner);
+  if (
+    stamp === null &&
+    useWorkspaceContextStore.getState().accountEpoch !== owner
+  )
+    return false;
+  if (stamp === null) throw new Error('Workspace identity unavailable.');
+  await window.api.appAdvisor.ensureWindow({
+    quickPrompt: text,
+    ...(stamp !== undefined && { promptOwner: stamp }),
+  });
+  return useWorkspaceContextStore.getState().accountEpoch === owner;
+}
 
 interface AppAdvisorQuickPromptModalProps {
   onClose: () => void;
@@ -31,6 +57,8 @@ interface AppAdvisorQuickPromptModalProps {
 export function AppAdvisorQuickPromptModal({
   onClose,
 }: AppAdvisorQuickPromptModalProps): JSX.Element {
+  const orchestratorName = useOrchestratorName();
+  const orchestratorNameMask = useOrchestratorNameMask();
   const editor = useMemo(() => createChatEditor(), []);
   const [value, setValue] = useState(createEmptyValue);
   const [sending, setSending] = useState(false);
@@ -45,16 +73,34 @@ export function AppAdvisorQuickPromptModal({
     requestAnimationFrame(() => editorRef.current?.focus());
   }, []);
 
+  useEffect(
+    () =>
+      useWorkspaceContextStore.subscribe((next, previous) => {
+        if (next.accountEpoch !== previous.accountEpoch) onClose();
+      }),
+    [onClose],
+  );
+
   const sendPrompt = async (): Promise<void> => {
     if (sending) return;
     if (!promptText) return;
 
+    const promptOwner = useWorkspaceContextStore.getState().accountEpoch;
     setSending(true);
     setError(null);
     try {
-      await window.api.appAdvisor.ensureWindow({ quickPrompt: promptText });
+      if (!(await openQuickPromptForPress(promptOwner, promptText))) {
+        setSending(false);
+        return;
+      }
+      trackProductEvent('Orchestrator prompt sent', {
+        prompt_length: promptText.length,
+        entry_point: 'quick_prompt',
+      });
       onClose();
     } catch (sendError) {
+      if (useWorkspaceContextStore.getState().accountEpoch !== promptOwner)
+        return;
       const appError = toAppError(resolveClientAppError(sendError));
       if (appError)
         setError(inlineFailure(appError, "Couldn't send the quick prompt."));
@@ -62,7 +108,6 @@ export function AppAdvisorQuickPromptModal({
     }
   };
 
-  // Escape belongs to the dialog.
   function handleKeyDown(event: KeyboardEvent<HTMLDivElement>): void {
     if (event.key === 'Enter' && !event.shiftKey) {
       event.preventDefault();
@@ -71,9 +116,7 @@ export function AppAdvisorQuickPromptModal({
   }
 
   return (
-    // The card records; `SlateEditor` blocks the prompt draft itself.
     <DialogModal
-      // Opened from the keyboard many times a day: no open or close motion.
       motion="none"
       onClose={onClose}
       placement="top"
@@ -101,8 +144,8 @@ export function AppAdvisorQuickPromptModal({
           value={value}
           onChange={setValue}
           onKeyDown={handleKeyDown}
-          placeholder={`Ask ${ORCHESTRATOR_LABEL}…`}
-          containerClassName="min-h-33 max-h-65 cursor-text overflow-y-auto px-6 py-3"
+          placeholder={`Ask ${orchestratorName}…`}
+          containerClassName={`min-h-33 max-h-65 cursor-text overflow-y-auto px-6 py-3 ${orchestratorNameMask}`}
           editableClassName="min-h-27 whitespace-pre-wrap break-words bg-transparent pr-16 text-s leading-5 fg-primary outline-none placeholder:fg-secondary"
           dataTestId="app-advisor-quick-prompt-editor"
         />
@@ -112,7 +155,7 @@ export function AppAdvisorQuickPromptModal({
             iconOnly
             onClick={() => void sendPrompt()}
             disabled={sending || !promptText}
-            aria-label={`Send ${ORCHESTRATOR_LABEL} prompt`}
+            aria-label="Send prompt"
           >
             <AppCatalogArrowUp width="14" height="14" />
           </Button>

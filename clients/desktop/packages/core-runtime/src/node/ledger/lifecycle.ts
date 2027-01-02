@@ -1,5 +1,4 @@
 import type { LedgerScopeRecord } from './store';
-// Only the pure time helper: the store itself runs in the storage worker.
 import { canonicalizeLedgerInstant } from './store/time';
 import type { WorkspaceType } from '@canopy/protocol/workspace-type';
 import type { LedgerContainer } from '@canopy/protocol/canopy-core';
@@ -56,133 +55,50 @@ import { DESKTOP_LEDGER_LIFECYCLE_PERSISTENCE } from './lifecycle-persistence';
 
 export { DESKTOP_LEDGER_LIFECYCLE_PERSISTENCE };
 
-/*
- * Keeps every local Ledger scope in step with its container (LD10, E04).
- * Host code calls a participant once the container's own state change has
- * committed: archive makes the scope read-only, permanent deletion and
- * retention purge retire and purge it, restore reattaches it to the restored
- * container, and a move to another workspace takes it along. A participant
- * returns at once and never throws. Its work runs later, in order per
- * container, holds no host lock, and a failure only records a content-free
- * diagnostic. The startup pass settles whatever a participant missed,
- * including deletions made through the CLI while the app was closed and moves
- * interrupted before their participant ran.
- *
- * A restore or a move that would otherwise leave its old → new mapping only in
- * memory first records an intent in the durable intent journal
- * (`lifecycle-intents.ts`, `lifecycle-intents.json` beside the database). The
- * host awaits that write before its commit, for a bounded time; the write
- * never rejects. When the database exists and the write is not durable, the
- * mapping must not become memory-only: a restore keeps its archive, and a
- * move or the deletion of a partially restored archive refuses, so it can be
- * retried. The participant removes the intent once it has applied it.
- *
- * Intents chain when a container is restored and then moved, or moved twice,
- * before its participants ran: each hop's destination is the next hop's
- * source. The startup pass resolves what remains before anything else. It
- * follows each chain in recorded order, only to later hops, to the place its
- * container is now, moves the scope straight there, and then clears the whole
- * chain. A hop whose source is still live never committed and is dropped. A
- * chain that a read cannot settle stays, and no scope on it retires. Nor does
- * a scope that an intent the journal may have lost could name: one covered by
- * the journal's gap (`lifecycle-intents.ts`) is kept instead.
- *
- * Nothing here opens the Ledger database. Every step first checks that the
- * file exists, with `stat` alone, so a container that never used the Ledger
- * neither creates the database nor starts the storage worker.
- */
-
-/** A container at one incarnation: its identifiers and its own creation time. */
 export interface LedgerContainerIncarnation {
   readonly container: LedgerContainer;
-  /** The container's creation time (RFC 3339), as persisted. */
   readonly containerCreatedAt: string;
 }
 
 export interface LedgerContainerArchivedOptions {
-  /** True when the container was archived with retention, false when deleted. */
   readonly retained: boolean;
 }
 
-/**
- * The container was archived (`retained: true`) or permanently deleted
- * (`retained: false`). Call after the container's own state change commits.
- * Returns at once and never throws.
- */
 export function notifyLedgerContainerArchived(
   incarnation: LedgerContainerIncarnation,
   options: LedgerContainerArchivedOptions,
 ): void {
   try {
     getDesktopLedgerLifecycle().containerArchived(incarnation, options);
-  } catch {
-    // Participants never throw; the startup pass settles the scope.
-  }
+  } catch {}
 }
 
-/**
- * An archived container was restored into a new incarnation. Call after the
- * restore commits. Returns at once and never throws.
- */
 export function notifyLedgerContainerRestored(
   archived: LedgerContainerIncarnation,
   restored: LedgerContainerIncarnation,
 ): void {
   try {
     getDesktopLedgerLifecycle().containerRestored(archived, restored);
-  } catch {
-    // Participants never throw; the startup pass settles the scope.
-  }
+  } catch {}
 }
 
-/**
- * A live container moved to another parent, for example a worktree split out
- * of, or combined into, a temporary workspace, and now persists as `to`. Call
- * after the move commits. The scope follows the container and keeps its
- * ledger. Returns at once and never throws.
- */
 export function notifyLedgerContainerMoved(
   from: LedgerContainerIncarnation,
   to: LedgerContainerIncarnation,
 ): void {
   try {
     getDesktopLedgerLifecycle().containerMoved(from, to);
-  } catch {
-    // Participants never throw; the startup pass settles the scope.
-  }
+  } catch {}
 }
 
-/**
- * Whether a host's intent is safe to rely on: `recorded` durably in the
- * journal, or `not_needed` because no Ledger database exists. `not_durable`
- * otherwise: the write failed, timed out or was refused because the journal
- * is full, or the journal or database could not be read. Each of those is
- * recorded as a content-free diagnostic.
- */
 export type LedgerIntentRecording = 'recorded' | 'not_needed' | 'not_durable';
 
-/**
- * How long a host waits on the intent write when it refuses to go ahead
- * without it: a move, or deleting a partially restored archive. Refusing
- * means the operation fails and can be retried, so it waits longer than a
- * host that has a safe fallback.
- */
 export const LEDGER_INTENT_REFUSING_WAIT_MS = 5_000;
 
 export interface LedgerIntentRecordOptions {
-  /** How long to wait for the write; defaults to a short bound. */
   readonly waitMs?: number;
 }
 
-/**
- * Durably records, before a restore purges the archive, that the archived
- * incarnation's scope belongs to the restored one, so an exit before the
- * participant runs cannot lose it. Awaits the write only when the Ledger
- * database exists, and at most `options.waitMs` (a short bound by default).
- * Never rejects. Unless the result is `recorded` or `not_needed`, the restore
- * must keep its archive: its `restoredTo` is then the only lasting record of
- * where the container went.
- */
 export function recordLedgerRestoreIntent(
   archived: LedgerContainerIncarnation,
   restored: LedgerContainerIncarnation,
@@ -191,16 +107,6 @@ export function recordLedgerRestoreIntent(
   return recordDesktopIntent('rebind', archived, restored, options.waitMs);
 }
 
-/**
- * Durably records, before a move commits, that the source incarnation's
- * scope belongs to the destination, whose ID may differ. Awaits the write
- * only when the Ledger database exists, and at most `options.waitMs` (a
- * short bound by default). Never rejects. When the result is `not_durable`,
- * nothing lasting would map the source to the destination after an exit, so
- * the move must not commit: it fails and can be retried. Call
- * `notifyLedgerContainerMoved` after the commit, or `discardLedgerMoveIntent`
- * when the move does not commit.
- */
 export function recordLedgerMoveIntent(
   from: LedgerContainerIncarnation,
   to: LedgerContainerIncarnation,
@@ -209,29 +115,19 @@ export function recordLedgerMoveIntent(
   return recordDesktopIntent('move', from, to, options.waitMs);
 }
 
-/** Forgets a recorded move that did not commit. Returns at once, never throws. */
 export function discardLedgerMoveIntent(
   from: LedgerContainerIncarnation,
   to: LedgerContainerIncarnation,
 ): void {
   try {
     getDesktopLedgerLifecycle().discardIntent({ kind: 'move', from, to });
-  } catch {
-    // The startup pass drops an intent whose move never committed.
-  }
+  } catch {}
 }
 
-/** The incarnations a workspace held, captured before its deletion. */
 export interface LedgerWorkspaceCapture {
   readonly incarnations: readonly LedgerContainerIncarnation[];
 }
 
-/**
- * Captures, before a workspace is deleted, every incarnation it holds: its
- * live worktrees or Work Entries and the containers its archive manifests
- * record. Null, reading nothing more than a `stat`, when the Ledger database
- * does not exist. Bounded by `HOST_WAIT_MS`; never rejects.
- */
 export function captureLedgerWorkspaceIncarnations(
   workspaceId: string,
   archivedManifests: readonly ArchivedContainerManifest[],
@@ -250,12 +146,6 @@ export function captureLedgerWorkspaceIncarnations(
   }
 }
 
-/**
- * Whether the Ledger database may exist: false only once a `stat` shows it
- * does not. For a host that cannot read a mapping it may have to keep, such
- * as an archive whose manifest read failed. Bounded by `HOST_WAIT_MS`;
- * never rejects, and resolves true when it cannot tell.
- */
 export function ledgerDatabaseMayExist(): Promise<boolean> {
   try {
     return settleWithin(
@@ -268,66 +158,25 @@ export function ledgerDatabaseMayExist(): Promise<boolean> {
   }
 }
 
-/**
- * The captured workspace was deleted: its scopes retire, except one whose
- * container a pending intent or its own worktree listed elsewhere shows had
- * moved. Call after the deletion commits. Returns at once, never throws.
- */
 export function notifyLedgerWorkspaceDeleted(
   capture: LedgerWorkspaceCapture | null,
 ): void {
   if (capture === null) return;
   try {
     getDesktopLedgerLifecycle().workspaceDeleted(capture);
-  } catch {
-    // Participants never throw; the startup pass settles the scopes.
-  }
+  } catch {}
 }
 
-/**
- * Archive retention purged an archived container. Returns at once and never
- * throws.
- */
 export function notifyLedgerContainerPurged(
   incarnation: LedgerContainerIncarnation,
 ): void {
   try {
     getDesktopLedgerLifecycle().containerPurged(incarnation);
-  } catch {
-    // Participants never throw; the startup pass settles the scope.
-  }
+  } catch {}
 }
 
-/**
- * A container disappeared outside the app, for example a worktree deleted
- * through the CLI. `containerCreatedAt` is null when the removed record's
- * creation time is unknown. Returns at once and never throws.
- */
-export function notifyLedgerContainerRemovedExternally(
-  container: LedgerContainer,
-  containerCreatedAt: string | null,
-): void {
-  try {
-    getDesktopLedgerLifecycle().containerRemovedExternally(
-      container,
-      containerCreatedAt,
-    );
-  } catch {
-    // Participants never throw; the startup pass settles the scope.
-  }
-}
-
-/**
- * How the startup pass ended: `settled` when it settled every scope and
- * pending intent (or there is no database), `incomplete` when a failure left
- * some for the next pass.
- */
 export type LedgerStartupPassOutcome = 'settled' | 'incomplete';
 
-/**
- * Settles every scope against its container's current state. Runs once, off
- * the startup critical path. Never rejects.
- */
 export function reconcileLedgerScopesAtStartup(): Promise<LedgerStartupPassOutcome> {
   try {
     return getDesktopLedgerLifecycle().reconcileAtStartup();
@@ -336,10 +185,6 @@ export function reconcileLedgerScopesAtStartup(): Promise<LedgerStartupPassOutco
   }
 }
 
-/**
- * Settles once the startup pass and every participant step queued so far have
- * finished, for example before Ledger storage shuts down. Never rejects.
- */
 export function whenLedgerLifecycleIdle(): Promise<void> {
   const lifecycleIdle = desktopLifecycle?.whenIdle();
   const sessionEndIdle = desktopSessionEndSweep?.whenIdle();
@@ -350,62 +195,42 @@ export function whenLedgerLifecycleIdle(): Promise<void> {
   );
 }
 
-/** Evicts the Ledger service state a scope lifecycle change can make stale. */
 export interface LedgerLifecycleCaches {
-  /** Forgets every cached incarnation of a container. */
   forgetContainer(container: LedgerContainer): void;
-  /** Forgets every cached actor of a ledger. */
   forgetLedger(ledgerId: string): void;
 }
 
 let desktopCaches: LedgerLifecycleCaches | undefined;
 
-/**
- * Registers the eviction hooks of the app's Ledger service, so purges and
- * rebinds drop its cached scopes and actors. The adapter registers them when
- * it creates the service; before that nothing is cached.
- */
 export function registerLedgerLifecycleCaches(
   caches: LedgerLifecycleCaches,
 ): void {
   desktopCaches = caches;
 }
 
-/** A participant, or the startup pass, as diagnostics name it. */
 export type LedgerLifecycleOperation =
   | 'archive'
   | 'delete'
   | 'purge'
   | 'restore'
   | 'move'
-  | 'external_removal'
   | 'workspace_deletion'
   | 'intent_journal'
   | 'reconcile'
   | 'session_end_sweep';
 
-/**
- * A lifecycle failure without content: no IDs, paths or entry text. The
- * reason is a store error reason, a filesystem error code, a lifecycle
- * reason such as `SCOPE_NOT_ARCHIVED` or `DESTINATION_HAS_SCOPE`, or
- * `UNEXPECTED`.
- */
 export interface LedgerLifecycleFailure {
   readonly operation: LedgerLifecycleOperation;
   readonly reason: string;
 }
 
-/** Which registry lists a container: `worktrees.json` or `work-entries.json`. */
 export type LedgerContainerRegistryKind = 'worktrees' | 'work_entries';
 
-/** A registry read: each row's ID and creation time, as persisted. */
 export type LedgerContainerRegistryRead =
   | {
       readonly status: 'ok';
       readonly createdAtById: ReadonlyMap<string, string>;
-      /** The current row ID for each unambiguous saved owner ID. */
       readonly idBySavedReference: ReadonlyMap<string, string>;
-      /** The actual rows, without the additional saved-reference aliases. */
       readonly rows: readonly {
         readonly id: string;
         readonly createdAt: string;
@@ -414,43 +239,24 @@ export type LedgerContainerRegistryRead =
   | { readonly status: 'absent' }
   | { readonly status: 'unreadable' };
 
-/** What an archived-container manifest records about its container. */
 export interface LedgerArchivedContainerRecord {
   readonly kind: ArchivedContainerKind;
-  /** The archived container's own ID. */
   readonly id: string;
-  /** The workspace, or App Advisor, the container belonged to. */
   readonly projectId: string;
-  /** The container's verified original creation time. */
   readonly createdAt: string;
-  /** Where a restore put the container, while the manifest remains. */
   readonly restoredTo: {
     readonly kind: ArchivedContainerKind;
     readonly id: string;
-    /** Null when the manifest predates restore identities. */
     readonly createdAt: string | null;
   } | null;
 }
 
-/**
- * The archive filed under one container ID: `absent` when no archive
- * directory exists, `unreadable` when one exists without a readable, valid
- * manifest (a capture or purge in progress, or damage).
- */
 export type LedgerArchivedContainerRead =
   | { readonly status: 'absent' }
   | { readonly status: 'ok'; readonly record: LedgerArchivedContainerRecord }
   | { readonly status: 'unreadable' };
 
-/**
- * Strict reads of the persistence that owns containers. Unlike the app's
- * lenient readers, damage is never reported as absence.
- */
 export interface LedgerLifecyclePersistence {
-  /**
-   * Every indexed workspace and its type, or null when the index is absent,
-   * unreadable or partial. None of those proves that a workspace is gone.
-   */
   readWorkspaceIndex(): Promise<ReadonlyMap<string, WorkspaceType> | null>;
   readContainerRegistry(
     registry: LedgerContainerRegistryKind,
@@ -463,21 +269,14 @@ export interface LedgerLifecyclePersistence {
 }
 
 export interface LedgerLifecycleOptions {
-  /** The store client. Called only once the database file is known to exist. */
   readonly store: () => LedgerStoreClient;
-  /**
-   * `stat` of the Ledger database file. It must never open or read the file:
-   * only the storage worker may.
-   */
   readonly statDatabase: () => Promise<{ isFile(): boolean }>;
   readonly persistence: LedgerLifecyclePersistence;
-  /** The Ledger service's caches, once the service exists. */
   readonly caches: () => LedgerLifecycleCaches | undefined;
   readonly callerBindings: () => Pick<
     LedgerCallerBindingRegistry,
     'revokeWhere'
   >;
-  /** The ledger's owner admission fence; see `withLedgerOwnerAdmission`. */
   readonly withOwnerAdmission: <T>(
     ledgerId: string,
     fn: () => Promise<T>,
@@ -485,68 +284,37 @@ export interface LedgerLifecycleOptions {
   readonly invalidateOwnerEligibility: (
     target: LedgerOwnerEligibilityTarget,
   ) => void;
-  /** Records a content-free diagnostic. */
   readonly recordFailure: (failure: LedgerLifecycleFailure) => void;
-  /**
-   * Sends a retiring scope's outbox to the mirror, within a bounded wait,
-   * just before its rows are purged (LD10). Its failure never stops the
-   * purge. None by default.
-   */
   readonly drainOutbox?: (ledgerId: string) => Promise<void>;
-  /**
-   * Asks sync to send soon: an archive, a restore or a move just added an
-   * event to a scope's outbox. None by default.
-   */
   readonly requestSync?: () => void;
-  /** The durable intent journal beside the database. */
   readonly intents: LedgerLifecycleIntentJournal;
-  /** Desktop session-end replay; injected tests leave this absent. */
   readonly sessionEndSweep?: Pick<LedgerSessionEndSweep, 'replay' | 'whenIdle'>;
-  /** Runs between the batches of the startup pass. */
   readonly yieldToEventLoop?: () => Promise<void>;
-  /** Scopes the startup pass settles between two yields. */
   readonly batchSize?: number;
-  /** The clock intents are stamped with. */
   readonly now?: () => Date;
 }
 
 const MISSING_PATH_CODES: ReadonlySet<string> = new Set(['ENOENT', 'ENOTDIR']);
-/** After these, no later store call in the same pass can succeed. */
 const PASS_ENDING_REASONS: ReadonlySet<string> = new Set([
   'STORAGE_UNAVAILABLE',
   'WRITER_UNAVAILABLE',
   'UNSUPPORTED_SCHEMA',
 ]);
 const DEFAULT_BATCH_SIZE = 100;
-/**
- * How long a host waits on a Ledger write before its own commit: the intent
- * journal, or the capture before a workspace deletion.
- */
 const HOST_WAIT_MS = 500;
-/**
- * Outcomes after which an intent has nothing left to apply. Anything else,
- * such as storage being unavailable, keeps it for the startup pass.
- */
 const FINAL_INTENT_REASONS: ReadonlySet<string> = new Set([
   'FORBIDDEN',
   'INVALID_INPUT',
   'NOT_FOUND',
   'SCOPE_RETIRED',
 ]);
-/**
- * The most intents one chain resolution takes on: the journal's own bound. A
- * larger set of connected intents stays, and so does every scope on it.
- */
 const MAX_INTENT_CHAIN_HOPS = DEFAULT_MAX_INTENTS;
-/** Rounds of one replay; each takes up at least one intent it had not. */
 const MAX_REPLAY_ROUNDS = 4 * DEFAULT_MAX_INTENTS;
-/** Workspace types whose `worktrees.json` lists code worktrees. */
 const CODE_WORKSPACE_TYPES: readonly WorkspaceType[] = [
   'single-repo',
   'multi-repo',
 ];
 
-/** A refused lifecycle input or state, named by a content-free reason. */
 class LedgerLifecycleError extends Error {
   readonly reason: string;
 
@@ -564,7 +332,6 @@ function systemErrorCode(error: unknown): string | undefined {
   return typeof error.code === 'string' ? error.code : undefined;
 }
 
-/** A filesystem error code such as `EACCES`; never a message or a path. */
 function fileSystemErrorCode(error: unknown): string | null {
   const code = systemErrorCode(error);
   return code !== undefined && /^E[A-Z0-9]+$/.test(code) ? code : null;
@@ -582,9 +349,7 @@ function failureReason(error: unknown): string {
   return fileSystemErrorCode(error) ?? 'UNEXPECTED';
 }
 
-function noop(): void {
-  // Settled; outcomes are observed where the task was created.
-}
+function noop(): void {}
 
 function yieldToEventLoop(): Promise<void> {
   return new Promise<void>((resolve) => {
@@ -592,10 +357,6 @@ function yieldToEventLoop(): Promise<void> {
   });
 }
 
-/**
- * `work`, or `fallback` once `milliseconds` pass or `work` rejects. Only the
- * wait is bounded: the work itself runs on.
- */
 function settleWithin<T>(
   work: Promise<T>,
   fallback: T,
@@ -611,7 +372,6 @@ function settleWithin<T>(
   );
 }
 
-/** A private copy, so a caller's later changes cannot reach queued work. */
 function snapshotIncarnation(
   incarnation: LedgerContainerIncarnation,
 ): LedgerContainerIncarnation {
@@ -621,18 +381,11 @@ function snapshotIncarnation(
   };
 }
 
-/** Where a container is persisted and what may hold it. */
 interface LedgerContainerLocation {
-  /** The workspace, or App Advisor, that persists the container. */
   readonly parentId: string;
   readonly itemId: string;
   readonly registry: LedgerContainerRegistryKind;
-  /** The kind its archived-container manifest records. */
   readonly archiveKind: ArchivedContainerKind;
-  /**
-   * Workspace types that can hold it; null for App Advisor entries, which
-   * live outside the workspace index.
-   */
   readonly workspaceTypes: readonly WorkspaceType[] | null;
 }
 
@@ -663,13 +416,10 @@ function locateContainer(container: LedgerContainer): LedgerContainerLocation {
         workspaceTypes: null,
       };
     case 'global':
-      // A global (workflow) Ledger has no container to persist; every pass
-      // skips it before it gets here.
       throw new LedgerLifecycleError('GLOBAL_SCOPE');
   }
 }
 
-/** The same kind of container, in the same parent, under another ID. */
 function withItemId(
   container: LedgerContainer,
   itemId: string,
@@ -697,10 +447,6 @@ function isSameIncarnation(
   );
 }
 
-/**
- * Whether a persisted creation time is the canonical instant: null when it
- * cannot be read as an instant, so it proves nothing either way.
- */
 function isSameInstant(
   persisted: string | undefined,
   canonical: string,
@@ -710,17 +456,10 @@ function isSameInstant(
   return instant === null ? null : instant === canonical;
 }
 
-/**
- * What current persistence proves about a scope's container incarnation:
- * `live` in its registry, `archived` under a manifest that records exactly
- * that incarnation, `gone` when every read that could list it was definite
- * and none does, and `unknown` otherwise.
- */
 type LedgerContainerPresence =
   | { readonly kind: 'live' }
   | {
       readonly kind: 'archived';
-      /** A restore destination the manifest and registry both prove. */
       readonly restoredTo: LedgerContainerIncarnation | null;
     }
   | { readonly kind: 'gone' }
@@ -736,10 +475,6 @@ const UNREADABLE_ARCHIVE: LedgerArchivedContainerRead = {
   status: 'unreadable',
 };
 
-/**
- * Persistence reads for one decision; a pass shares one index read to
- * classify its scopes. The search for a moved worktree reads it afresh.
- */
 interface LedgerPresenceReads {
   readonly persistence: LedgerLifecyclePersistence;
   workspaceIndex(): Promise<ReadonlyMap<string, WorkspaceType> | null>;
@@ -771,11 +506,6 @@ async function readArchiveSafely(
   }
 }
 
-/**
- * The restored incarnation, when the manifest records its destination and
- * the registry lists that destination with the recorded creation time: the
- * same proof a resumed restore relies on.
- */
 function provenRestoreDestination(
   container: LedgerContainer,
   record: LedgerArchivedContainerRecord,
@@ -805,28 +535,20 @@ function provenRestoreDestination(
   };
 }
 
-/**
- * Whether a container that is neither live nor archived was removed, rather
- * than hidden by a damaged or missing file.
- */
 async function isRemovalProven(
   location: LedgerContainerLocation,
   registry: LedgerContainerRegistryRead,
   reads: LedgerPresenceReads,
 ): Promise<boolean> {
-  // App Advisor always exists, so only its own registry can prove a removal.
   if (location.workspaceTypes === null) return registry.status === 'ok';
   const index = await reads.workspaceIndex();
   if (index === null) return false;
   const type = index.get(location.parentId);
-  // The whole workspace is gone.
   if (type === undefined) return true;
   if (!location.workspaceTypes.includes(type)) return false;
-  // A present workspace without its registry proves nothing.
   return registry.status === 'ok';
 }
 
-/** Whether the registry lists the incarnation; null when it cannot tell. */
 function isListed(
   registry: LedgerContainerRegistryRead,
   location: LedgerContainerLocation,
@@ -837,11 +559,6 @@ function isListed(
   return isSameInstant(registry.createdAtById.get(location.itemId), createdAt);
 }
 
-/**
- * The manifest filed under the container's ID when it records exactly this
- * incarnation, `absent` when it records none or another incarnation, or null
- * when it cannot tell.
- */
 function archivedRecordOf(
   archive: LedgerArchivedContainerRead,
   location: LedgerContainerLocation,
@@ -890,9 +607,6 @@ async function classifyIncarnation(
   ) {
     return UNKNOWN;
   }
-  // The registry is read before the archive: an archive commits its
-  // manifest before it removes the registry row, so a row missing here has
-  // its manifest visible below.
   const registry = await readRegistrySafely(
     reads.persistence,
     location.registry,
@@ -907,7 +621,6 @@ async function classifyIncarnation(
   );
   if (archived === null) return UNKNOWN;
   if (archived !== 'absent') {
-    // Listed and archived at once: an archive is between its commit steps.
     if (live) return UNKNOWN;
     return {
       kind: 'archived',
@@ -918,11 +631,6 @@ async function classifyIncarnation(
   return (await isRemovalProven(location, registry, reads)) ? GONE : UNKNOWN;
 }
 
-/**
- * Where a container its own parent no longer lists lives now: nowhere
- * (`none`), in exactly one other parent (`moved`), or it cannot be told
- * (`unknown`).
- */
 type LedgerRelocation =
   | { readonly kind: 'none' }
   | { readonly kind: 'unknown' }
@@ -934,11 +642,6 @@ type LedgerRelocation =
 const NOT_RELOCATED: LedgerRelocation = { kind: 'none' };
 const RELOCATION_UNKNOWN: LedgerRelocation = { kind: 'unknown' };
 
-/**
- * What settling a scope left to do: nothing, or settling it again once the
- * queue holds these containers too, such as the destination its worktree
- * moved to or every container a chain of pending intents names.
- */
 type LedgerSettleOutcome =
   | { readonly kind: 'settled' }
   | {
@@ -948,17 +651,12 @@ type LedgerSettleOutcome =
 
 const SETTLED: LedgerSettleOutcome = { kind: 'settled' };
 
-/**
- * What a gone scope's chains of pending intents left: an outcome they
- * decided, or the scope to settle by the usual rules for a gone container.
- */
 type LedgerChainedSettle =
   | { readonly kind: 'decided'; readonly outcome: LedgerSettleOutcome }
   | { readonly kind: 'unchained'; readonly scope: LedgerScopeRecord };
 
 const DECIDED: LedgerChainedSettle = { kind: 'decided', outcome: SETTLED };
 
-/** The queue keys of the containers a step holds. */
 function heldKeys(containers: readonly LedgerContainer[]): ReadonlySet<string> {
   return new Set(containers.map((container) => ledgerContainerKey(container)));
 }
@@ -968,12 +666,6 @@ type LedgerWorktreeContainer = Extract<
   { kind: 'code_worktree' }
 >;
 
-/**
- * The worktree's incarnation in one other workspace's registry: listed there
- * with the same creation time (the canonical `createdAt`), `none` when the
- * registry lists it under no or another creation time, or null when it
- * cannot tell.
- */
 function listedElsewhere(
   registry: LedgerContainerRegistryRead,
   container: LedgerWorktreeContainer,
@@ -996,12 +688,6 @@ function listedElsewhere(
   });
 }
 
-/**
- * Every other code workspace whose registry lists the worktree with the same
- * creation time. The index is read afresh, so a workspace that a move created
- * after the pass began counts. Null, proving nothing, when the index or any
- * of those registries cannot be read.
- */
 async function listRelocationCandidates(
   container: LedgerWorktreeContainer,
   containerCreatedAt: string,
@@ -1032,15 +718,8 @@ async function listRelocationCandidates(
   return candidates;
 }
 
-/**
- * Runs lifecycle work one task at a time per container. A task names every
- * container it touches (a restore names two) and starts once the earlier
- * tasks for each have settled, so an archive followed by a restore applies in
- * order.
- */
 class LedgerLifecycleQueue {
   private readonly tails = new Map<string, Promise<void>>();
-  /** Tasks running or waiting, per container key. */
   private readonly holders = new Map<string, number>();
   private readonly inFlight = new Set<Promise<void>>();
 
@@ -1068,7 +747,6 @@ class LedgerLifecycleQueue {
     return result;
   }
 
-  /** True while another task waits for a container the running task holds. */
   isContended(key: string): boolean {
     return (this.holders.get(key) ?? 0) > 1;
   }
@@ -1080,20 +758,17 @@ class LedgerLifecycleQueue {
   }
 }
 
-/** One queued step: what it is, for diagnostics, and the store it uses. */
 interface LedgerLifecycleStep {
   readonly operation: LedgerLifecycleOperation;
   readonly store: LedgerStoreClient;
 }
 
-/** The participant, as diagnostics name it, that applies an intent. */
 function intentOperation(
   kind: LedgerLifecycleIntentKind,
 ): LedgerLifecycleOperation {
   return kind === 'rebind' ? 'restore' : 'move';
 }
 
-/** A registry's rows, or none when it could not be read. */
 function registryRows(
   registry: LedgerContainerRegistryRead,
 ): readonly (readonly [string, string])[] {
@@ -1124,7 +799,6 @@ function findScopesForContainer(
   return store.findContainerScopes({ container, worktreeSavedReferences });
 }
 
-/** The incarnation a scope is bound to. */
 function incarnationOf(scope: LedgerScopeRecord): LedgerContainerIncarnation {
   return {
     container: scope.scope.container,
@@ -1132,7 +806,6 @@ function incarnationOf(scope: LedgerScopeRecord): LedgerContainerIncarnation {
   };
 }
 
-/** A pending intent, as a hop from one incarnation to another. */
 interface LedgerIntentHop {
   readonly intent: LedgerLifecycleIntent;
   readonly identity: string;
@@ -1140,21 +813,11 @@ interface LedgerIntentHop {
   readonly toKey: string;
 }
 
-/**
- * Pending intents that share incarnations, directly or through each other,
- * in recorded order, with every incarnation they name. Two hops chain when
- * the later one's source is the earlier one's destination: a restore and then
- * a move, or two moves, of one container.
- */
 interface LedgerIntentChains {
   readonly hops: readonly LedgerIntentHop[];
   readonly incarnations: ReadonlyMap<string, LedgerContainerIncarnation>;
 }
 
-/**
- * Each intent's hop, computed once: the journal hands out the same intents on
- * every read, and a replay reads it once per round.
- */
 const intentHops = new WeakMap<LedgerLifecycleIntent, LedgerIntentHop>();
 
 function hopOf(intent: LedgerLifecycleIntent): LedgerIntentHop {
@@ -1170,10 +833,6 @@ function hopOf(intent: LedgerLifecycleIntent): LedgerIntentHop {
   return hop;
 }
 
-/**
- * The pending intents connected to any of `seeds`. Conflicted intents are
- * never applied, so they take no part in a chain.
- */
 function connectedIntents(
   intents: readonly LedgerLifecycleIntent[],
   seeds: readonly LedgerContainerIncarnation[],
@@ -1212,7 +871,6 @@ function connectedIntents(
   return { hops: chained, incarnations };
 }
 
-/** Every container the chains name, for the queue to hold. */
 function chainContainers(chains: LedgerIntentChains): LedgerContainer[] {
   return Array.from(
     chains.incarnations.values(),
@@ -1240,7 +898,6 @@ function isSameHops(
   );
 }
 
-/** The recorded position of the last hop that arrived at `key`, or -1. */
 function arrivalPosition(
   hops: readonly LedgerIntentHop[],
   key: string,
@@ -1252,7 +909,6 @@ function arrivalPosition(
   return position;
 }
 
-/** The recorded position of the first hop that left `key`. */
 function departurePosition(
   hops: readonly LedgerIntentHop[],
   key: string,
@@ -1261,16 +917,12 @@ function departurePosition(
   return position < 0 ? hops.length : position;
 }
 
-/** A place a chain leads to: where its container is now. */
 interface LedgerChainEnd {
   readonly incarnation: LedgerContainerIncarnation;
-  /** Archived there, with no restore taking it onward. */
   readonly archived: boolean;
-  /** The recorded position of the hop that arrived there; -1 at the start. */
   readonly arrival: number;
 }
 
-/** Every place a chain leads to, none when nowhere, or `unknown`. */
 type LedgerChainOutcome =
   | { readonly kind: 'unknown' }
   | {
@@ -1284,12 +936,6 @@ function endingAt(key: string, end: LedgerChainEnd): LedgerChainOutcome {
   return { kind: 'ends', ends: new Map([[key, end]]) };
 }
 
-/**
- * Whether a hop can have left an incarnation in this state. A move takes a
- * live container and leaves nothing behind; a restore takes an archived one,
- * whose archive is purged afterwards. A hop whose source is still live where
- * it was never committed.
- */
 function mayHaveLeft(
   kind: LedgerLifecycleIntentKind,
   presence: LedgerContainerPresence,
@@ -1298,18 +944,9 @@ function mayHaveLeft(
   return kind === 'rebind' && presence.kind === 'archived';
 }
 
-/**
- * Follows chains of pending intents in recorded order, from each hop only on
- * to a later one, so every walk ends, through cycles too, within as many
- * steps as there are hops. A walk stops where persistence shows the container
- * live, or archived with no restore onward, and leads nowhere from an
- * incarnation that is gone with no hop onward. A read that cannot tell on the
- * way makes the outcome `unknown`.
- */
 class LedgerChainWalk {
   private readonly hops: readonly LedgerIntentHop[];
   private readonly presence: ReadonlyMap<string, LedgerContainerPresence>;
-  /** Where each hop leads once taken, computed from the last hop back. */
   private readonly onward: LedgerChainOutcome[] = [];
 
   constructor(
@@ -1324,7 +961,6 @@ class LedgerChainWalk {
     }
   }
 
-  /** Where the container of a scope bound at `start` is now. */
   from(start: LedgerContainerIncarnation): LedgerChainOutcome {
     return this.leadsFrom(ledgerIncarnationKey(start), start, -1);
   }
@@ -1357,29 +993,18 @@ class LedgerChainWalk {
     if (ends.size > 0 || presence.kind === 'gone') {
       return { kind: 'ends', ends };
     }
-    // Archived, and no restore took it onward.
     return endingAt(key, { incarnation, archived: true, arrival: position });
   }
 }
 
-/** Where one scope on a chain goes. */
 interface LedgerChainMove {
   readonly scope: LedgerScopeRecord;
   readonly end: LedgerChainEnd;
-  /** Whether the scope's own container is verified gone. */
   readonly sourceGone: boolean;
-  /** The recorded position of the hop that brought its container there. */
   readonly arrival: number;
-  /** The recorded position of the first hop that took it onward. */
   readonly departure: number;
 }
 
-/**
- * The order the participants would have moved the scopes in, so a contested
- * place goes to the same ledger: first the scope whose container reached the
- * end first; of two on one chain, the one further along, as a destination
- * keeps its own ledger; of two joined into one, the one that moved first.
- */
 function compareChainMoves(
   left: LedgerChainMove,
   right: LedgerChainMove,
@@ -1391,25 +1016,13 @@ function compareChainMoves(
   return left.departure - right.departure;
 }
 
-/**
- * The lifecycle participants and the startup pass over injected storage,
- * persistence and caches. The app uses one instance; tests make their own.
- */
 export class LedgerLifecycle {
   private readonly options: LedgerLifecycleOptions;
   private readonly queue = new LedgerLifecycleQueue();
-  /** The database file is never removed while the app runs, so a sighting holds. */
   private databaseFound = false;
   private startupPass: Promise<LedgerStartupPassOutcome> | undefined;
-  /** Whether a scope kept for a gap in the journal was reported this run. */
   private journalGapReported = false;
-  /** Intent writes and workspace captures a host may still be awaiting. */
   private readonly hostWork = new Set<Promise<unknown>>();
-  /**
-   * Per intent identity, the host's last write to it, so a record and the
-   * discard of the same intent reach the journal in the order the host made
-   * them, even when the host stopped waiting on the record.
-   */
   private readonly intentWrites = new Map<string, Promise<void>>();
 
   constructor(options: LedgerLifecycleOptions) {
@@ -1469,12 +1082,6 @@ export class LedgerLifecycle {
     }
   }
 
-  /**
-   * Durably records an intent, only once the database exists, so a host can
-   * await it before its commit, and tells the host whether it may rely on
-   * it. Never rejects: whatever keeps the intent from being durable is
-   * recorded as a diagnostic.
-   */
   recordIntent(
     intent: LedgerLifecycleIntentKey,
   ): Promise<LedgerIntentRecording> {
@@ -1492,7 +1099,6 @@ export class LedgerLifecycle {
           async (): Promise<LedgerIntentRecording> => {
             const database = await this.databaseState(operation);
             if (database === 'missing') return 'not_needed';
-            // A database that cannot be seen may still exist.
             if (database === 'unknown') return 'not_durable';
             if ((await this.options.intents.add(recorded)) === 'full') {
               this.record('intent_journal', 'FULL');
@@ -1511,11 +1117,6 @@ export class LedgerLifecycle {
     }
   }
 
-  /**
-   * Forgets an intent whose host operation did not commit, after any write
-   * of it the host started earlier, so a record that outlived the host's wait
-   * cannot land afterwards. Never throws.
-   */
   discardIntent(intent: LedgerLifecycleIntentKey): void {
     const operation = intentOperation(intent.kind);
     try {
@@ -1535,10 +1136,6 @@ export class LedgerLifecycle {
     }
   }
 
-  /**
-   * Every incarnation a workspace holds, read before it is deleted; null
-   * when the database does not exist. Never rejects.
-   */
   captureWorkspace(
     workspaceId: string,
     archivedManifests: readonly ArchivedContainerManifest[],
@@ -1553,10 +1150,6 @@ export class LedgerLifecycle {
     );
   }
 
-  /**
-   * The captured workspace is gone: each of its scopes settles as a
-   * container that no longer exists, so it retires unless it moved.
-   */
   workspaceDeleted(capture: LedgerWorkspaceCapture): void {
     for (const incarnation of capture.incarnations) {
       try {
@@ -1581,21 +1174,6 @@ export class LedgerLifecycle {
     }
   }
 
-  containerRemovedExternally(
-    container: LedgerContainer,
-    containerCreatedAt: string | null,
-  ): void {
-    try {
-      const removed: LedgerContainer = { ...container };
-      this.dispatch('external_removal', [removed], (step) =>
-        this.onRemovedExternally(step, removed, containerCreatedAt),
-      );
-    } catch (error) {
-      this.fail('external_removal', error);
-    }
-  }
-
-  /** The startup pass; later calls share the first one. Never rejects. */
   reconcileAtStartup(): Promise<LedgerStartupPassOutcome> {
     this.startupPass ??= this.runStartupPass().catch(
       (error: unknown): LedgerStartupPassOutcome => {
@@ -1606,10 +1184,6 @@ export class LedgerLifecycle {
     return this.startupPass;
   }
 
-  /**
-   * False only when the database file is known not to exist. Never opens or
-   * creates it, and never rejects.
-   */
   databaseMayExist(): Promise<boolean> {
     return this.trackHostWork(
       this.databaseState('delete').then(
@@ -1619,10 +1193,6 @@ export class LedgerLifecycle {
     );
   }
 
-  /**
-   * Settles once the startup pass, every queued step and every intent write
-   * or capture a host started have finished.
-   */
   async whenIdle(): Promise<void> {
     if (this.startupPass !== undefined) await this.startupPass;
     while (this.hostWork.size > 0) {
@@ -1632,10 +1202,6 @@ export class LedgerLifecycle {
     await this.options.sessionEndSweep?.whenIdle();
   }
 
-  /**
-   * Queues work behind the earlier steps for the same containers. The work
-   * starts only when the database file exists, so nothing creates it.
-   */
   private dispatch(
     operation: LedgerLifecycleOperation,
     containers: readonly LedgerContainer[],
@@ -1649,11 +1215,6 @@ export class LedgerLifecycle {
     void task.catch((error: unknown): void => this.fail(operation, error));
   }
 
-  /**
-   * Runs a host's write of an intent after its earlier writes of the same
-   * intent have settled. The journal applies writes in the order they reach
-   * it; this keeps the database check before each from reordering them.
-   */
   private orderIntentWrite<T>(
     intent: LedgerLifecycleIntentKey,
     write: () => Promise<T>,
@@ -1674,7 +1235,6 @@ export class LedgerLifecycle {
     return result;
   }
 
-  /** Keeps work a host started visible to `whenIdle` until it settles. */
   private trackHostWork<T>(work: Promise<T>): Promise<T> {
     this.hostWork.add(work);
     const settled = (): void => {
@@ -1696,7 +1256,6 @@ export class LedgerLifecycle {
       readRegistrySafely(persistence, 'work_entries', workspaceId),
     ]);
     const incarnations: LedgerContainerIncarnation[] = [];
-    // A row's other saved reference is its storage key.
     const storageKeys = new Map<string, string>();
     if (worktrees.status === 'ok')
       for (const [reference, id] of worktrees.idBySavedReference)
@@ -1729,7 +1288,6 @@ export class LedgerLifecycle {
   ): Promise<void> {
     const scope = await findScopeForIncarnation(step.store, incarnation);
     if (scope === null) return;
-    // A retiring scope never becomes live again, so finish its retirement.
     if (!retained || scope.lifecycleState === 'retirement_pending') {
       await this.retireScope(step, scope);
       return;
@@ -1745,15 +1303,6 @@ export class LedgerLifecycle {
     if (scope !== null) await this.retireScope(step, scope);
   }
 
-  /**
-   * Reattaches the archived incarnation's scope to the restored container.
-   * Only one archived scope with exactly that creation time qualifies. In
-   * every other case the old scope stays as it is, and the restored container
-   * mints a new ledger on first use, rather than guessing. When the restored
-   * container already has a ledger of its own, the archived scope is kept,
-   * read-only, under a conflicted intent (`kept`). True when it found the
-   * scope to reattach.
-   */
   private async onRestored(
     step: LedgerLifecycleStep,
     archived: LedgerContainerIncarnation,
@@ -1774,7 +1323,6 @@ export class LedgerLifecycle {
     if (matches.length !== 1) return false;
     const [scope] = matches;
     if (scope.lifecycleState !== 'archived') {
-      // Its archive step was missed; the startup pass settles it.
       throw new LedgerLifecycleError('SCOPE_NOT_ARCHIVED');
     }
     if (await this.hasOtherLedger(step, scope, restored)) {
@@ -1784,7 +1332,6 @@ export class LedgerLifecycle {
     try {
       await this.rebindScope(step, scope, restored);
     } catch (error) {
-      // The restored container gained a ledger since the check above.
       if (
         failureReason(error) !== 'FORBIDDEN' ||
         !(await this.hasOtherLedger(step, scope, restored))
@@ -1797,7 +1344,6 @@ export class LedgerLifecycle {
     return true;
   }
 
-  /** Whether `target` already holds a ledger other than `scope`'s. */
   private async hasOtherLedger(
     step: LedgerLifecycleStep,
     scope: LedgerScopeRecord,
@@ -1809,12 +1355,6 @@ export class LedgerLifecycle {
     );
   }
 
-  /**
-   * Keeps an archived scope whose restore can never be applied: the restored
-   * container already has a ledger of its own, and ledgers cannot merge. The
-   * restore's intent stays in the journal, conflicted, so the startup pass
-   * keeps the archived scope, read-only, while the restored container exists.
-   */
   private async keepConflictedRestore(
     step: LedgerLifecycleStep,
     archived: LedgerContainerIncarnation,
@@ -1828,12 +1368,6 @@ export class LedgerLifecycle {
     if (kept === 'full') this.record('intent_journal', 'FULL');
   }
 
-  /**
-   * Takes the source incarnation's scope along to the destination, keeping
-   * its ledger. A source without a scope never used the Ledger, so there is
-   * nothing to move. When the destination already has a scope of its own,
-   * see `moveUnlessOccupied`. True when the source had a scope.
-   */
   private async onMoved(
     step: LedgerLifecycleStep,
     from: LedgerContainerIncarnation,
@@ -1855,14 +1389,6 @@ export class LedgerLifecycle {
     return true;
   }
 
-  /**
-   * Moves a scope to `to`, keeping its ledger, unless `to` already has a
-   * scope of its own. Only one ledger can stay: a two-into-one move retires
-   * the moving source's scope, revoking its callers, once its container is
-   * verified gone. Otherwise, as when a restored container already has a
-   * ledger, the scope stays as it is and the refusal is recorded, rather
-   * than guessing. Returns the moved scope, or null.
-   */
   private async moveUnlessOccupied(
     step: LedgerLifecycleStep,
     scope: LedgerScopeRecord,
@@ -1870,11 +1396,8 @@ export class LedgerLifecycle {
     isSourceGone: () => Promise<boolean>,
   ): Promise<LedgerScopeRecord | null> {
     const occupant = await findScopeForIncarnation(step.store, to);
-    // An empty move: the scope already belongs to the destination.
     if (occupant?.scope.ledgerId === scope.scope.ledgerId) return occupant;
     if (occupant === null) return this.moveScope(step, scope, to);
-    // Only a live container's scope loses a two-into-one move; an archived
-    // scope is history and is never retired for want of a place.
     if (scope.lifecycleState !== 'archived' && (await isSourceGone())) {
       await this.retireScope(step, scope);
       return null;
@@ -1883,13 +1406,6 @@ export class LedgerLifecycle {
     return null;
   }
 
-  /**
-   * Runs the participant that applies a recorded intent, then removes the
-   * intent once nothing is left to apply: done, nothing to do, or refused for
-   * good. A transient failure keeps it for the startup pass. So does a hop
-   * whose source's scope never arrived because an earlier hop into that
-   * source is still pending: the startup pass resolves the chain as a whole.
-   */
   private async applyingIntent(
     step: LedgerLifecycleStep,
     intent: LedgerLifecycleIntentKey,
@@ -1904,17 +1420,11 @@ export class LedgerLifecycle {
       }
       throw error;
     }
-    // A conflicted intent stays, so it keeps its archived scope.
     if (carried === 'kept') return;
     if (!carried && (await this.continuesPendingChain(intent))) return;
     await this.forgetIntent(step, intent);
   }
 
-  /**
-   * Whether a pending intent leads into this intent's source, so its hop
-   * belongs to a chain the startup pass must see whole. True, keeping the
-   * intent, when the journal cannot be read.
-   */
   private async continuesPendingChain(
     intent: LedgerLifecycleIntentKey,
   ): Promise<boolean> {
@@ -1935,22 +1445,10 @@ export class LedgerLifecycle {
     try {
       await this.options.intents.remove(intent);
     } catch (error) {
-      // The startup pass drops an intent that has nothing left to apply.
       this.fail(step.operation, error);
     }
   }
 
-  /**
-   * Resolves connected chains of pending intents, while the queue holds every
-   * container they name: each scope on them moves straight to the place its
-   * container is now, in the order the participants would have moved them,
-   * and the chains are cleared. A hop whose source is still live never
-   * committed, so it only ends its chain there, and a chain that leads
-   * nowhere leaves its scope to the rules for a container that is gone. Any
-   * read that cannot tell changes nothing and keeps every intent. So does a
-   * refusal: two places claiming one container, or more connected intents
-   * than the journal holds. True once the chains are cleared.
-   */
   private async resolveIntentChains(
     step: LedgerLifecycleStep,
     chains: LedgerIntentChains,
@@ -1964,9 +1462,6 @@ export class LedgerLifecycle {
       if (moves === null) return false;
       for (const move of moves) await this.applyChainMove(step, move, chains);
     }
-    // Read afresh, after every persistence read above: a host records its
-    // intent before the commit it describes. Clear nothing if one was
-    // recorded for these containers meanwhile.
     const journal = await this.options.intents.read();
     if (journal.status !== 'ok') return false;
     const current = connectedIntents(
@@ -1978,7 +1473,6 @@ export class LedgerLifecycle {
     return true;
   }
 
-  /** The scopes bound to the chains' incarnations, except retiring ones. */
   private async scopesOnChains(
     step: LedgerLifecycleStep,
     chains: LedgerIntentChains,
@@ -1993,10 +1487,6 @@ export class LedgerLifecycle {
     return scopes;
   }
 
-  /**
-   * Where each scope on the chains goes, in the order to move them; null while
-   * a read cannot tell. Refuses when two places claim one container.
-   */
   private async planChainMoves(
     chains: LedgerIntentChains,
     scopes: readonly LedgerScopeRecord[],
@@ -2017,7 +1507,6 @@ export class LedgerLifecycle {
         throw new LedgerLifecycleError('INTENT_CHAIN_AMBIGUOUS');
       }
       const startKey = ledgerIncarnationKey(start);
-      // None when the chain leads nowhere, or back to where the scope is.
       const end = ends.find(
         (candidate) => ledgerIncarnationKey(candidate.incarnation) !== startKey,
       );
@@ -2033,16 +1522,11 @@ export class LedgerLifecycle {
     return moves.sort(compareChainMoves);
   }
 
-  /**
-   * Moves a scope straight to its chain's end. A completed move is found
-   * there, so applying one twice changes nothing.
-   */
   private async applyChainMove(
     step: LedgerLifecycleStep,
     move: LedgerChainMove,
     chains: LedgerIntentChains,
   ): Promise<void> {
-    // An earlier move of these chains may have retired it.
     const scope = await step.store.getScope(move.scope.scope.ledgerId);
     if (
       scope === null ||
@@ -2051,8 +1535,6 @@ export class LedgerLifecycle {
     ) {
       return;
     }
-    // An archived scope is a restore's history: when its destination already
-    // has a ledger, it is kept under its conflicted intents, never retired.
     if (
       scope.lifecycleState === 'archived' &&
       (await this.hasOtherLedger(step, scope, move.end.incarnation))
@@ -2066,17 +1548,11 @@ export class LedgerLifecycle {
       move.end.incarnation,
       () => Promise.resolve(move.sourceGone),
     );
-    // Its container was archived there since: the scope follows it.
     if (moved !== null && move.end.archived) {
       await this.archiveScope(step, moved);
     }
   }
 
-  /**
-   * Marks conflicted every hop that would take an archived scope from its
-   * incarnation into a place that already has a ledger. The chain then stays
-   * unresolved for the rest of its hops, which later rounds resolve alone.
-   */
   private async keepConflictedChain(
     step: LedgerLifecycleStep,
     scope: LedgerScopeRecord,
@@ -2095,10 +1571,6 @@ export class LedgerLifecycle {
     }
   }
 
-  /**
-   * Settles the scope of a container deleted with its workspace, as a
-   * container that no longer exists.
-   */
   private async onContainerDeleted(
     step: LedgerLifecycleStep,
     incarnation: LedgerContainerIncarnation,
@@ -2116,45 +1588,6 @@ export class LedgerLifecycle {
     }
   }
 
-  /**
-   * Settles the container's incarnations that are not archived: that one
-   * incarnation when the creation time is known, else every one. Each is
-   * retired only once persistence proves it gone. Archived incarnations
-   * belong to archive retention.
-   */
-  private async onRemovedExternally(
-    step: LedgerLifecycleStep,
-    container: LedgerContainer,
-    containerCreatedAt: string | null,
-  ): Promise<void> {
-    const wanted =
-      containerCreatedAt === null
-        ? null
-        : canonicalizeLedgerInstant(containerCreatedAt);
-    if (containerCreatedAt !== null && wanted === null) {
-      throw new LedgerLifecycleError('INVALID_INPUT');
-    }
-    const scopes = (await findScopesForContainer(step.store, container)).filter(
-      (scope) =>
-        scope.lifecycleState !== 'archived' &&
-        (wanted === null ||
-          canonicalizeLedgerInstant(scope.containerCreatedAt) === wanted),
-    );
-    if (scopes.length === 0) return;
-    const reads = this.presenceReads();
-    for (const scope of scopes) {
-      const outcome = await this.settleScope(step, scope, reads, undefined);
-      if (outcome.kind === 'hold') {
-        this.settleHolding(step.operation, scope, outcome.containers);
-      }
-    }
-  }
-
-  /**
-   * Settles a scope again once the queue holds `containers` too, such as the
-   * destination its worktree moved to, or every container its chain of
-   * pending intents names: after the current step, which holds the scope's.
-   */
   private settleHolding(
     operation: LedgerLifecycleOperation,
     scope: LedgerScopeRecord,
@@ -2170,32 +1603,21 @@ export class LedgerLifecycle {
     );
   }
 
-  /**
-   * Resolves the intent journal first, so a restore or move that ended before
-   * its participant ran is applied before anything could retire its scope.
-   * Then settles every scope, in batches with a yield between them.
-   */
   private async runStartupPass(): Promise<LedgerStartupPassOutcome> {
     const database = await this.databaseState('reconcile');
-    // Without a database there is nothing to settle. One that cannot be
-    // checked may still hold scopes and intents, so nothing is settled.
     if (database === 'missing') return 'settled';
     if (database === 'unknown') return 'incomplete';
     const step: LedgerLifecycleStep = {
       operation: 'reconcile',
       store: this.options.store(),
     };
-    // Every failure the pass records, so its outcome can report them.
     const recorded = new Set<string>();
     if (!(await this.replayIntents(step, recorded))) return 'incomplete';
     try {
       await this.options.sessionEndSweep?.replay();
     } catch {
-      // The sweep retains and diagnoses its own work; it cannot gate scope or
-      // Summary reconciliation for this startup pass.
       this.record('session_end_sweep', 'REPLAY_FAILED');
     }
-    // Global (workflow) Ledgers have no container: nothing retires them.
     const listed = (await step.store.listScopes()).filter(
       (scope) => scope.scope.container.kind !== 'global',
     );
@@ -2203,7 +1625,6 @@ export class LedgerLifecycle {
     const batchSize = Math.max(1, this.options.batchSize ?? DEFAULT_BATCH_SIZE);
     const pause = this.options.yieldToEventLoop ?? yieldToEventLoop;
     for (let start = 0; start < listed.length; start += batchSize) {
-      // Yield between batches, so a long pass never holds the event loop.
       if (start > 0) await pause();
       for (const scope of listed.slice(start, start + batchSize)) {
         const ended = await this.passStep(recorded, () =>
@@ -2216,12 +1637,6 @@ export class LedgerLifecycle {
     return recorded.size === 0 ? 'settled' : 'incomplete';
   }
 
-  /**
-   * Resolves the pending intents, one set of connected chains at a time, each
-   * in the queue of every container it names. Each round takes up an intent
-   * no earlier round did, so the replay ends. False when a failure ends the
-   * pass.
-   */
   private async replayIntents(
     step: LedgerLifecycleStep,
     recorded: Set<string>,
@@ -2230,7 +1645,6 @@ export class LedgerLifecycle {
     for (let round = 0; round < MAX_REPLAY_ROUNDS; round += 1) {
       const journal = await this.options.intents.read();
       if (journal.status !== 'ok') {
-        // Scopes that are gone stay put this pass: an intent may name them.
         this.record('reconcile', 'INTENT_JOURNAL_UNREADABLE');
         recorded.add('INTENT_JOURNAL_UNREADABLE');
         return true;
@@ -2250,18 +1664,12 @@ export class LedgerLifecycle {
     return true;
   }
 
-  /**
-   * Resolves the chains once the queue holds every container they name, so
-   * no participant for one of them interleaves. Chains that grew meanwhile
-   * wait for a later round, or pass, that holds all of their containers.
-   */
   private async resolveQueued(
     step: LedgerLifecycleStep,
     chains: LedgerIntentChains,
   ): Promise<void> {
     const held = heldKeys(chainContainers(chains));
     await this.queue.run(Array.from(held), async (): Promise<void> => {
-      // Read afresh: a participant may have applied some of them since.
       const journal = await this.options.intents.read();
       if (journal.status !== 'ok') return;
       const current = connectedIntents(
@@ -2273,10 +1681,6 @@ export class LedgerLifecycle {
     });
   }
 
-  /**
-   * Runs one step of the startup pass, recording its failure. True when the
-   * failure ends the pass: no later store call could succeed.
-   */
   private async passStep(
     recorded: Set<string>,
     work: () => Promise<void>,
@@ -2290,7 +1694,6 @@ export class LedgerLifecycle {
         this.record('reconcile', reason);
         return true;
       }
-      // One record per reason keeps a repeated failure bounded.
       if (!recorded.has(reason)) {
         recorded.add(reason);
         this.record('reconcile', reason);
@@ -2299,13 +1702,6 @@ export class LedgerLifecycle {
     }
   }
 
-  /**
-   * Settles one listed scope in its container's queue. A scope that must
-   * follow its worktree or its chain of pending intents is settled again,
-   * from fresh reads, once the queue holds those containers too, so no
-   * participant for any of them interleaves. Containers that changed in
-   * between wait for the next pass.
-   */
   private async reconcileListedScope(
     step: LedgerLifecycleStep,
     listed: LedgerScopeRecord,
@@ -2328,27 +1724,17 @@ export class LedgerLifecycle {
     reads: LedgerPresenceReads,
     held: ReadonlySet<string> | undefined,
   ): Promise<LedgerSettleOutcome> {
-    // A participant may have moved or removed the scope since the listing.
     const scope = await step.store.getScope(listed.scope.ledgerId);
     if (scope === null || !isSameIncarnation(scope, listed)) return SETTLED;
     return this.settleScope(step, scope, reads, held);
   }
 
-  /**
-   * Moves a scope to the state its container's persistence proves. A scope
-   * that must follow its worktree to another workspace, or its chain of
-   * pending intents, moves only while the queue holds those containers
-   * (`held`: the keys of every container the current step holds); otherwise
-   * the outcome names them for a step that holds them.
-   */
   private async settleScope(
     step: LedgerLifecycleStep,
     scope: LedgerScopeRecord,
     reads: LedgerPresenceReads,
     held: ReadonlySet<string> | undefined,
   ): Promise<LedgerSettleOutcome> {
-    // A global (workflow) Ledger is always active: no container, run,
-    // account or sign-out ever archives or retires it.
     if (scope.scope.container.kind === 'global') return SETTLED;
     if (scope.lifecycleState === 'retirement_pending') {
       await this.retireScope(step, scope);
@@ -2357,7 +1743,6 @@ export class LedgerLifecycle {
     const presence = await classifyLedgerScope(scope, reads);
     switch (presence.kind) {
       case 'live':
-        // For example a scope an interrupted restore left archived.
         if (scope.lifecycleState === 'archived') {
           this.recorded(
             scope,
@@ -2393,21 +1778,11 @@ export class LedgerLifecycle {
     }
   }
 
-  /**
-   * A scope whose container its own parent no longer lists. It follows its
-   * chain of pending intents, or a worktree that moved to another workspace
-   * under the same ID, and retires only when neither shows where the
-   * container went. While a chain that names its container cannot be
-   * resolved, or the journal cannot be read, it stays as it is.
-   */
   private async settleGoneScope(
     step: LedgerLifecycleStep,
     scope: LedgerScopeRecord,
     held: ReadonlySet<string> | undefined,
   ): Promise<LedgerSettleOutcome> {
-    // A step queued behind this one knows more: a restore reattaches the
-    // scope before its archive disappears, and a move participant moves it.
-    // Leave the scope to it.
     if (this.queue.isContended(ledgerContainerKey(scope.scope.container))) {
       return SETTLED;
     }
@@ -2417,12 +1792,6 @@ export class LedgerLifecycle {
     return this.settleUnchained(step, chained.scope, held);
   }
 
-  /**
-   * Whether a conflicted restore keeps this scope: its intent starts at the
-   * scope's incarnation, and the container it was restored into still exists,
-   * live or archived, or cannot be told apart from one that does. True, keeping
-   * it, when the journal cannot be read.
-   */
   private async isKeptByConflict(scope: LedgerScopeRecord): Promise<boolean> {
     const journal = await this.options.intents.read();
     if (journal.status !== 'ok') return true;
@@ -2441,10 +1810,6 @@ export class LedgerLifecycle {
     return false;
   }
 
-  /**
-   * Drops conflicted intents whose archived scope no longer exists: nothing is
-   * left for them to keep. Runs at the end of the startup pass.
-   */
   private async dropSpentConflicts(step: LedgerLifecycleStep): Promise<void> {
     const journal = await this.options.intents.read();
     if (journal.status !== 'ok') return;
@@ -2458,18 +1823,11 @@ export class LedgerLifecycle {
     if (spent.length > 0) await this.options.intents.removeAll(spent);
   }
 
-  /**
-   * Follows the chains of pending intents that name a gone scope's container.
-   * `decided` once they settle it, or while they cannot be resolved; else the
-   * scope, for the usual rules: no chain names it, or its chain led nowhere.
-   */
   private async settleChainsOf(
     step: LedgerLifecycleStep,
     scope: LedgerScopeRecord,
     held: ReadonlySet<string> | undefined,
   ): Promise<LedgerChainedSettle> {
-    // The journal is read afresh: a host records its intent before the
-    // commit that removed this container.
     const journal = await this.options.intents.read();
     if (journal.status !== 'ok') return DECIDED;
     const chains = connectedIntents(journal.intents, [incarnationOf(scope)]);
@@ -2487,16 +1845,10 @@ export class LedgerLifecycle {
       return DECIDED;
     }
     const current = await step.store.getScope(scope.scope.ledgerId);
-    // It followed its chain, or lost the place it led to.
     if (current === null || !isSameIncarnation(current, scope)) return DECIDED;
-    // Its chain led nowhere: settle it as any container that is gone.
     return { kind: 'unchained', scope: current };
   }
 
-  /**
-   * A gone scope that no pending intent accounts for follows its worktree to
-   * another workspace, or retires once no workspace lists that incarnation.
-   */
   private async settleUnchained(
     step: LedgerLifecycleStep,
     scope: LedgerScopeRecord,
@@ -2505,7 +1857,6 @@ export class LedgerLifecycle {
     const relocation = await this.findRelocation(step, scope);
     switch (relocation.kind) {
       case 'none':
-        // An intent the journal may have lost could say where it went.
         if (await this.mayBeNamedByLostIntent(step, scope)) return SETTLED;
         await this.retireScope(step, scope);
         return SETTLED;
@@ -2524,11 +1875,6 @@ export class LedgerLifecycle {
     }
   }
 
-  /**
-   * Whether an intent the journal may have lost could name this scope, which
-   * is then kept rather than retired: the journal cannot be read, or holds a
-   * gap that covers the scope's creation. Reported once a run.
-   */
   private async mayBeNamedByLostIntent(
     step: LedgerLifecycleStep,
     scope: LedgerScopeRecord,
@@ -2544,13 +1890,6 @@ export class LedgerLifecycle {
     return covered;
   }
 
-  /**
-   * Where a code worktree its own workspace no longer lists lives now. A move
-   * between workspaces keeps the worktree ID and creation time, so exactly one
-   * other workspace listing both locates it. Several listings, a failed read,
-   * or a listed incarnation with a scope of its own leave the scope where it
-   * is. Work Entries never move between workspaces.
-   */
   private async findRelocation(
     step: LedgerLifecycleStep,
     scope: LedgerScopeRecord,
@@ -2567,19 +1906,12 @@ export class LedgerLifecycle {
     }
     if (candidates.length === 0) return NOT_RELOCATED;
     const [destination] = candidates;
-    // A worktree that already minted a ledger of its own keeps it.
     if ((await findScopeForIncarnation(step.store, destination)) !== null) {
       return RELOCATION_UNKNOWN;
     }
     return { kind: 'moved', destination };
   }
 
-  /**
-   * Moves a scope to another incarnation of the same kind of container,
-   * keeping its ledger ID, entries, revisions and actors. Only an archived
-   * scope can be rebound, so an active one is archived first. A retiring
-   * scope never moves.
-   */
   private async moveScope(
     step: LedgerLifecycleStep,
     scope: LedgerScopeRecord,
@@ -2592,7 +1924,6 @@ export class LedgerLifecycle {
     return this.rebindScope(step, archived, destination);
   }
 
-  /** `active` → `archived`: the scope stays readable but takes no writes. */
   private archiveScope(
     step: LedgerLifecycleStep,
     scope: LedgerScopeRecord,
@@ -2606,13 +1937,11 @@ export class LedgerLifecycle {
           await step.store.setScopeLifecycle({ ledgerId, state: 'archived' }),
         );
       } finally {
-        // The archived container's actors are no longer assignable owners.
         this.afterScopeChange(step, scope, [], { incarnationEnded: false });
       }
     });
   }
 
-  /** Any state → `retirement_pending`, then purged with every row it owns. */
   private async retireScope(
     step: LedgerLifecycleStep,
     scope: LedgerScopeRecord,
@@ -2629,17 +1958,11 @@ export class LedgerLifecycle {
         await this.drainOutbox(ledgerId);
         await step.store.purgeScope(ledgerId);
       } finally {
-        // The container is gone whether or not the purge completed; a
-        // retiring scope never becomes live again.
         this.afterScopeChange(step, scope, [], { incarnationEnded: true });
       }
     });
   }
 
-  /**
-   * A scope moved between archived and active, so the store added an event
-   * to its outbox: sync is asked to send it. Returns the scope as it now is.
-   */
   private recorded(
     before: LedgerScopeRecord,
     after: LedgerScopeRecord,
@@ -2647,26 +1970,17 @@ export class LedgerLifecycle {
     if (after.lifecycleState !== before.lifecycleState) {
       try {
         this.options.requestSync?.();
-      } catch {
-        // Sync's next pass sends it.
-      }
+      } catch {}
     }
     return after;
   }
 
-  /** What is left to send, before the rows go; see `drainOutbox`. */
   private async drainOutbox(ledgerId: string): Promise<void> {
     try {
       await this.options.drainOutbox?.(ledgerId);
-    } catch {
-      // Sync records its own diagnostics, and the purge goes ahead (LD10).
-    }
+    } catch {}
   }
 
-  /**
-   * Reattaches an archived scope to another incarnation, a restored or moved
-   * container, and activates it.
-   */
   private rebindScope(
     step: LedgerLifecycleStep,
     scope: LedgerScopeRecord,
@@ -2694,14 +2008,6 @@ export class LedgerLifecycle {
     });
   }
 
-  /**
-   * Runs inside the ledger's owner admission fence, so no owner check can
-   * pass against a token issued before the change: every owner token for the
-   * affected containers stops verifying. A purge or rebind can also leave
-   * the Ledger service's cached bindings and actors stale, so those are
-   * evicted. Once the scope's incarnation no longer owns it, the caller
-   * bindings registered for that incarnation are revoked as well.
-   */
   private afterScopeChange(
     step: LedgerLifecycleStep,
     scope: LedgerScopeRecord,
@@ -2749,19 +2055,12 @@ export class LedgerLifecycle {
     };
   }
 
-  /** True once the database file exists; see `databaseState`. */
   private async databaseExists(
     operation: LedgerLifecycleOperation,
   ): Promise<boolean> {
     return (await this.databaseState(operation)) === 'present';
   }
 
-  /**
-   * Whether the database file exists: `missing` is the common case (the
-   * Ledger was never used) and is checked again next time, as is `unknown`,
-   * any other failure, which is recorded. A path that is not a file is no
-   * database.
-   */
   private async databaseState(
     operation: LedgerLifecycleOperation,
   ): Promise<'present' | 'missing' | 'unknown'> {
@@ -2785,16 +2084,10 @@ export class LedgerLifecycle {
   private record(operation: LedgerLifecycleOperation, reason: string): void {
     try {
       this.options.recordFailure({ operation, reason });
-    } catch {
-      // A diagnostic sink failure must not escape a participant.
-    }
+    } catch {}
   }
 }
 
-/**
- * Records a lifecycle failure in the global app diagnostics: only the step
- * and a reason code, never container IDs, paths or entry text.
- */
 function recordLedgerLifecycleFailure(failure: LedgerLifecycleFailure): void {
   getObservabilityService().recordAppDiagnostic({
     version: 1,
@@ -2807,12 +2100,6 @@ function recordLedgerLifecycleFailure(failure: LedgerLifecycleFailure): void {
 let desktopLifecycle: LedgerLifecycle | undefined;
 let desktopSessionEndSweep: LedgerSessionEndSweep | undefined;
 
-/**
- * Drops the lifecycle and sweep built over the ports installed before, so the
- * next participant builds them over the ports installed now (their
- * persistence and intent journals are bound when built). For a host that
- * takes over the ports; queued work on the old ones still settles.
- */
 export function resetDesktopLedgerLifecycle(): void {
   desktopLifecycle = undefined;
   desktopSessionEndSweep = undefined;
@@ -2833,8 +2120,6 @@ function getDesktopLedgerSessionEndSweep(): LedgerSessionEndSweep {
   return desktopSessionEndSweep;
 }
 
-// This module is imported during main-process lifecycle startup, before
-// session-ending hooks can run and before a Ledger operation handler is used.
 registerLedgerSessionEndSink((transition: LedgerSessionEndTransition) =>
   getDesktopLedgerSessionEndSweep().record(transition),
 );
@@ -2865,12 +2150,6 @@ function getDesktopLedgerLifecycle(): LedgerLifecycle {
   return desktopLifecycle;
 }
 
-/**
- * The desktop lifecycle's `recordIntent`, awaited at most `waitMs`. A write
- * still running by then is not durable as far as the host can tell, and is
- * recorded as such; it still completes, a later discard of the same intent
- * waits for it, and quit waits for it.
- */
 async function recordDesktopIntent(
   kind: LedgerLifecycleIntentKind,
   from: LedgerContainerIncarnation,

@@ -17,7 +17,6 @@ export interface PipelineRunCostProviderProps {
   readonly enabled?: boolean;
   readonly client?: CostClient;
   readonly navigator?: CostNavigator;
-  /** Test seam; production panels use the cost view store hook. */
   readonly store?: PipelineRunCostStore;
   readonly children: ReactNode;
 }
@@ -30,11 +29,6 @@ interface PipelineRunCostProviderContentProps {
   readonly children: ReactNode;
 }
 
-/**
- * Supplies the single run-cost store to the job list, Summary preview,
- * breakdown and agent-step rows. `enabled` is checked before the store hook
- * mounts, so a disabled panel issues no cost read at all.
- */
 export function PipelineRunCostProvider({
   scope,
   executionId,

@@ -37,8 +37,6 @@ import { readWorkspaceConfig } from './workspace-persistence';
 import { isCoworkWorkspace, isMultiRepoWorkspace } from './workspace-registry';
 import { guardBotEntry } from '../bots/bot-entry-guard';
 
-export type FileBrowserRootKind = FileTreeRoot['rootKind'];
-
 export interface FileBrowserRoot extends FileTreeRoot {
   gitAware: boolean;
   excludedDescendantRoots: string[];
@@ -114,21 +112,12 @@ export async function getFileBrowserRoots(
   worktreeId: string,
 ): Promise<FileBrowserRootsResult> {
   if (isBotProjectId(projectId)) {
-    // BOTS-49: a custom Bot's roots are listed only for an active Bot with
-    // a link-free folder.
     await guardBotEntry(projectId);
-    // Bot per-entry attachments are private app metadata. The file explorer
-    // exposes only the shared agent cwd, including the
-    // user-facing .{brand} folders nested inside it.
     const home = resolveWorktreeCwd(projectId, worktreeId);
     return finalizeRoots([createStandaloneRoot(projectId, projectId, home)]);
   }
 
   if (isCoworkWorkspace(projectId)) {
-    // `resolveWorktreeCwd` already resolves to the cowork home dir for both
-    // the legacy sentinel keying and real cowork workspace ids. The renderer's
-    // `getCwdFromFileIndex` special-cases the workspace root id to resolve
-    // the cowork cwd.
     const target = resolveWorktreeTargetIds(projectId, worktreeId);
     if (!target) throw filesystemScopeError('roots', 'notFound');
     const entry = readFilesystemWorkspaceIndexEntry(

@@ -1,5 +1,3 @@
-/** Serializes agent input for one live browser runtime, never user input or reads. */
-
 export type ActionLaneNotExecutedReason =
   | 'cancelled'
   | 'timeout'
@@ -31,9 +29,7 @@ export type ActionLaneOutcome<T> =
 export interface ActionLaneContext {
   readonly signal: AbortSignal;
   readonly sequence: number;
-  /** Call synchronously immediately before the first state-changing command. */
   readonly beginDispatch: () => void;
-  /** Track every command issued after the dispatch boundary, including releases. */
   readonly trackCommand: <T>(command: Promise<T>) => Promise<T>;
   readonly registerCleanup: (cleanup: () => void | Promise<void>) => void;
 }
@@ -42,14 +38,12 @@ export interface ActionLaneOptions {
   readonly runtimeKey: object;
   readonly generation: number;
   readonly isCurrent: (runtimeKey: object, generation: number) => boolean;
-  readonly drainTimeoutMs?: number;
-  readonly sequence?: ActionLaneSequence;
+  readonly sequence: ActionLaneSequence;
 }
 
 export interface ActionLaneRunOptions {
   readonly signal?: AbortSignal;
   readonly timeoutMs?: number;
-  readonly drainTimeoutMs?: number;
 }
 
 type StopReason = 'aborted' | 'timeout' | 'runtime_lost' | 'disposed';
@@ -81,7 +75,6 @@ export class ActionLanePreDispatchError extends Error {
 
 export class ActionLaneDispatchTimeoutError extends Error {}
 
-/** One sequence source per browser runtime generation, including independent reads. */
 export class ActionLaneSequence {
   private value = 0;
 
@@ -139,34 +132,22 @@ export class ActionLane {
   readonly generation: number;
 
   private readonly isCurrent: ActionLaneOptions['isCurrent'];
-  private readonly drainTimeoutMs: number;
   private readonly sequence: ActionLaneSequence;
   private readonly queue: QueueEntry[] = [];
   private busy = false;
   private disposed = false;
   private quarantined = false;
-  private attributedSequence: number | null = null;
   private stopActive: ((reason: StopReason) => void) | null = null;
 
   constructor(options: ActionLaneOptions) {
     this.runtimeKey = options.runtimeKey;
     this.generation = options.generation;
     this.isCurrent = options.isCurrent;
-    this.drainTimeoutMs = options.drainTimeoutMs ?? DRAIN_BOUND_MS;
-    this.sequence = options.sequence ?? new ActionLaneSequence();
+    this.sequence = options.sequence;
   }
 
-  /** Reserves an ordered sequence without entering or waiting for the input queue. */
   reserveSequence(): number {
     return this.sequence.next();
-  }
-
-  currentAction(): number | null {
-    return this.attributedSequence;
-  }
-
-  runRead<T>(read: () => T | Promise<T>): Promise<T> {
-    return Promise.resolve().then(read);
   }
 
   run<T>(
@@ -236,7 +217,6 @@ export class ActionLane {
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
-    this.attributedSequence = null;
     this.stopActive?.('disposed');
     this.refuseQueue();
   }
@@ -353,7 +333,6 @@ export class ActionLane {
                 : 'runtime_lost',
           );
         dispatched = true;
-        this.attributedSequence = sequence;
       },
       trackCommand: <U>(command: Promise<U>): Promise<U> => {
         if (!dispatched)
@@ -381,7 +360,6 @@ export class ActionLane {
     if (timeout !== undefined) clearTimeout(timeout);
     options.signal?.removeEventListener('abort', onAbort);
     this.stopActive = null;
-    this.attributedSequence = null;
 
     const lost = !this.runtimeIsCurrent();
     const finalReason = getStopReason() ?? (lost ? 'runtime_lost' : null);
@@ -401,13 +379,13 @@ export class ActionLane {
         ),
       );
       this.runCleanups(cleanups, tracker);
-      await this.drain(tracker, options.drainTimeoutMs);
+      await this.drain(tracker);
       return;
     }
     if (result.kind === 'completed' && finalReason === null) {
       resolve({ status: 'executed', sequence, value: result.value });
       this.runCleanups(cleanups, tracker);
-      await this.drain(tracker, options.drainTimeoutMs);
+      await this.drain(tracker);
       return;
     }
 
@@ -426,7 +404,7 @@ export class ActionLane {
         : {}),
     });
     this.runCleanups(cleanups, tracker);
-    await this.drain(tracker, options.drainTimeoutMs);
+    await this.drain(tracker);
   }
 
   private runCleanups(
@@ -437,23 +415,15 @@ export class ActionLane {
       try {
         const completion = Promise.resolve(cleanup());
         void tracker.track(completion);
-      } catch {
-        // Continue releasing other held input and prepared handles.
-      }
+      } catch {}
     }
   }
 
-  private async drain(
-    tracker: CommandTracker,
-    timeoutMs?: number,
-  ): Promise<void> {
+  private async drain(tracker: CommandTracker): Promise<void> {
     if (tracker.pending === 0) return;
     let bound: ReturnType<typeof setTimeout> | undefined;
     const expired = new Promise<'expired'>((resolve) => {
-      bound = setTimeout(
-        () => resolve('expired'),
-        timeoutMs ?? this.drainTimeoutMs,
-      );
+      bound = setTimeout(() => resolve('expired'), DRAIN_BOUND_MS);
     });
     while (tracker.pending > 0) {
       const result = await Promise.race([
@@ -499,7 +469,6 @@ export class ActionLaneRegistry {
     return lane;
   }
 
-  /** Runtime teardown and replacement must call this to fence in-flight input. */
   disposeFor(runtimeKey: object): void {
     this.lanes.get(runtimeKey)?.lane.dispose();
     this.lanes.delete(runtimeKey);

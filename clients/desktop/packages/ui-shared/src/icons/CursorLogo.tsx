@@ -1,11 +1,5 @@
 import type { JSX, SVGProps } from 'react';
 
-/**
- * Cursor's official 2D cube mark, from https://cursor.com/brand.
- * The square viewBox centres the mark and pads its height by 2.5 units on a
- * 24 grid: the solid cube sits slightly smaller so it does not outweigh
- * 2px-stroke Lucide glyphs.
- */
 export function CursorLogo(props: SVGProps<SVGSVGElement>): JSX.Element {
   return (
     <svg

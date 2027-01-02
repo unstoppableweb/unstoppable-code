@@ -23,8 +23,6 @@ function assertPeer(caller: CanopyCallerDescriptor): void {
     });
 }
 
-// A forced read bypasses freshness and failure backoff, but still joins an
-// outstanding fetch. A failed refresh can leave an unexpired list usable.
 function planRead(
   clock: CodexSpeedRead['native'],
   force: boolean,
@@ -62,7 +60,6 @@ export function createDaemonCodexSpeed(
         },
         'core.agent.codexSpeed.readRoute': (params, { caller }) => {
           assertPeer(caller);
-          // The daemon launch intent does not carry the account admission proof.
           return {
             routeProfile: codexSpeedRouteProfileFromObservation(params),
             ...(params.daemonChat && { persistentUnavailable: true as const }),

@@ -27,16 +27,6 @@ import { allowsAutomaticCall } from '../local-only/policy';
 export type { CursorRuntimeArtifact };
 export type CursorInstallPhase = 'downloading' | 'verifying' | 'installing';
 
-/**
- * How to start the installed runtime. Windows ships no `cursor-agent` binary,
- * so its launcher is `node.exe` plus the `index.js` its `.cmd`/`.ps1` wrappers
- * would have run; modelling that as command + prefix keeps every spawn site on
- * an argv array instead of a shell string.
- *
- * Re-exported rather than redeclared. Two structurally identical declarations
- * compile, which is exactly why the duplicate survived the extraction — and
- * why the next field added to one of them would not.
- */
 export type { CursorLaunch };
 
 interface InstallerOptions {
@@ -44,7 +34,6 @@ interface InstallerOptions {
   artifact: CursorRuntimeArtifact;
   target: CursorRuntimeTarget;
   fetchArchive?: typeof fetch;
-  /** Only supplied by the compiled Electron test harness. */
   allowLoopback?: boolean;
 }
 const MAX_FILES = MAX_RUNTIME_ENTRIES;
@@ -58,7 +47,6 @@ function missing(error: unknown): boolean {
   );
 }
 
-/** Inert until install/verify is requested. Does not use the vendor's global installer. */
 export class CursorRuntimeInstaller {
   private installing?: Promise<CursorLaunch>;
   readonly directory: string;
@@ -83,16 +71,12 @@ export class CursorRuntimeInstaller {
         const launcher = join(this.directory, name);
         const entry = await lstat(launcher);
         if (!entry.isFile() || entry.isSymbolicLink()) return false;
-        // Zip archives carry no mode bits, so only targets that declare an
-        // executable expect the execute bit to survive extraction.
         if (this.options.target.executables.includes(name))
           await access(launcher, constants.X_OK);
       }
       return true;
     } catch (error) {
       if (missing(error)) return false;
-      // A slot left as a file or a symlink loop is "not installed" so the
-      // atomic replacement path can repair it.
       if (
         typeof error === 'object' &&
         error !== null &&
@@ -106,10 +90,6 @@ export class CursorRuntimeInstaller {
     }
   }
 
-  /**
-   * Best-effort removal of previous versions and backups orphaned by an
-   * interrupted repair. Only the pinned version and the live stage survive.
-   */
   private async pruneObsolete(stage: string): Promise<void> {
     const keep = new Set([this.options.artifact.version, basename(stage)]);
     try {
@@ -120,9 +100,7 @@ export class CursorRuntimeInstaller {
           force: true,
         });
       }
-    } catch {
-      /* Cleanup must never fail a successful installation. */
-    }
+    } catch {}
   }
 
   private async fingerprint(
@@ -149,8 +127,6 @@ export class CursorRuntimeInstaller {
       )
         return this.launch;
     } catch {
-      // Missing versions and unreadable files need the same explicit repair flow
-      // as a digest mismatch. Never surface private filesystem paths in chat.
       signal.throwIfAborted();
     }
     throw new Error(
@@ -272,8 +248,6 @@ export class CursorRuntimeInstaller {
         signal.throwIfAborted();
       }
     }
-    // A local-only build never downloads the Cursor runtime, so reconnecting
-    // can't repair it; say so instead of pointing at reconnect.
     if (!allowsAutomaticCall('runtime.cursor-download')) {
       throw new Error(
         "Cursor runtime isn't installed, and this build doesn't download it.",
@@ -292,9 +266,6 @@ export class CursorRuntimeInstaller {
       signal.throwIfAborted();
       if (this.options.target.archive === 'zip') {
         progress('installing');
-        // The zip extractor creates its own destination and applies the same
-        // entry policy as the tar path, writing nothing until every entry has
-        // passed it.
         await extractCursorZip({
           archive,
           destination: unpacked,
@@ -309,9 +280,6 @@ export class CursorRuntimeInstaller {
       let entries = 0;
       let size = 0;
       const paths = new Set<string>();
-      // Each pass reads the archive through a stream that the signal stops;
-      // tar settles only after the entries in work finish, so cleanup never
-      // races it.
       await t({
         input: createReadStream(archive, { signal }),
         strict: true,
@@ -336,7 +304,6 @@ export class CursorRuntimeInstaller {
       signal.throwIfAborted();
       progress('installing');
       await mkdir(unpacked, { mode: 0o700 });
-      // Download digest and entry topology are checked before extracting any entry.
       await x({
         input: createReadStream(archive, { signal }),
         cwd: unpacked,
@@ -346,8 +313,6 @@ export class CursorRuntimeInstaller {
       });
       return await this.promote(unpacked, stage, signal);
     } finally {
-      // Entries already handed to the filesystem may still be flushing after
-      // an abort; retry rather than let ENOTEMPTY replace the real outcome.
       await rm(stage, {
         recursive: true,
         force: true,
@@ -357,11 +322,6 @@ export class CursorRuntimeInstaller {
     }
   }
 
-  /**
-   * Verify the staged tree and swap it into place atomically. Shared by both
-   * archive formats so a zip install gets the same digest gate, backup, and
-   * rollback as a tarball.
-   */
   private async promote(
     unpacked: string,
     stage: string,
@@ -393,7 +353,6 @@ export class CursorRuntimeInstaller {
     return this.launch;
   }
 
-  /** Reclaim stage directories orphaned by an earlier crash or cancel. */
   private async sweepStaleStages(): Promise<void> {
     try {
       for (const entry of await readdir(this.options.root)) {
@@ -405,8 +364,6 @@ export class CursorRuntimeInstaller {
           retryDelay: 100,
         });
       }
-    } catch {
-      /* Cleanup must never block a fresh installation attempt. */
-    }
+    } catch {}
   }
 }

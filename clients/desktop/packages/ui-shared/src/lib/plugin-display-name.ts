@@ -15,7 +15,6 @@ const MARKETPLACE_TITLE_SMALL_WORDS = new Set([
   'with',
 ]);
 
-/** Acronyms and product spellings that generic capitalization would damage. */
 const MARKETPLACE_TITLE_WORD_OVERRIDES: Readonly<Record<string, string>> = {
   '2fa': '2FA',
   '3d': '3D',
@@ -80,8 +79,6 @@ function marketplaceTitleWord(
   ) {
     return lower;
   }
-  // Preserve intentional product casing such as AirOps, bioRxiv, iPhone,
-  // ChatGPT, and existing acronyms rather than flattening vendor names.
   if (/^[A-Z0-9]+$/.test(word) || /[a-z][A-Z]/.test(word)) {
     return word;
   }
@@ -92,11 +89,6 @@ function marketplaceTitleWord(
     .toLowerCase()}`;
 }
 
-/**
- * Humanize and title-case a Marketplace capability name for display only.
- * Source ids, refs, filenames, and install keys deliberately keep their exact
- * provider values.
- */
 export function marketplaceTitleCase(value: string): string {
   const trimmed = value.trim();
   if (trimmed === '') return trimmed;
@@ -124,7 +116,6 @@ export function marketplaceTitleCase(value: string): string {
     .join(' ');
 }
 
-/** Prefer the manifest's spelling; humanize only identifier fallbacks. */
 export function pluginDisplayName(plugin: {
   name: string;
   displayName?: string | null;

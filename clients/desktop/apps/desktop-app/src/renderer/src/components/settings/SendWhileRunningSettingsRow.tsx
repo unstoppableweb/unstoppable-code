@@ -21,22 +21,14 @@ import { rowLoadFailure } from './stored-preference-reads';
 const SAVE_ERROR_MESSAGE = 'Could not save this setting. Try again.';
 
 interface SendWhileRunningSetting {
-  /** The choice that applies: saved, else the one Labs implies. */
   readonly choice: SendWhileRunning;
   readonly saved: SendWhileRunning | undefined;
   readonly hydrated: boolean;
   readonly onChange: (next: SendWhileRunning) => void;
   readonly saveError: string | null;
-  /** The first read failed: the row says so and takes no change. */
   readonly loadFailure: SettingsRowFailure | null;
 }
 
-/**
- * This computer's "When a turn is running" choice, for every place that
- * offers its picker: the Settings row and the composer's steer tip
- * (CAN-7355). Saves are optimistic; the store reads each one back and owns
- * what shows, including its failure (CAN-9825).
- */
 function useSendWhileRunningSetting(): SendWhileRunningSetting {
   const choice = useSendWhileRunningPreference();
   const saved = useSendWhileRunningStore((state) => state.saved);
@@ -74,15 +66,6 @@ function useSendWhileRunningSetting(): SendWhileRunningSetting {
   };
 }
 
-/**
- * Models → Composer → "When a turn is running": whether a message sent while
- * a turn runs steers it or waits in the queue, for every chat on this
- * computer. Until a choice is saved, the picker shows the one Labs → "Steer
- * by default" implies, and picking either choice saves it. Saves are
- * optimistic, and what shows is what main stores when read back. If the
- * choice can't be read, the row says so and offers Try again. ChatTab shows
- * the row only while that experiment is on.
- */
 export function SendWhileRunningSettingsRow(): JSX.Element {
   const { choice, saved, hydrated, onChange, saveError, loadFailure } =
     useSendWhileRunningSetting();
@@ -99,8 +82,6 @@ export function SendWhileRunningSettingsRow(): JSX.Element {
       }
       dataTestId="settings-send-while-running-row"
       control={
-        // With no choice read, no choice is drawn: one would pass for the
-        // saved one.
         loadFailure !== null ? (
           <SettingsRowFailureActions failure={loadFailure} />
         ) : (
@@ -122,10 +103,6 @@ export function SendWhileRunningSettingsRow(): JSX.Element {
   );
 }
 
-/**
- * The same picker inside the composer's steer tip (CAN-7355): the setting
- * this row saves, never a second one.
- */
 export function SendWhileRunningTipToggle(): JSX.Element {
   const { choice, saved, hydrated, onChange, saveError } =
     useSendWhileRunningSetting();

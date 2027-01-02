@@ -29,24 +29,17 @@ export interface QueueHarness {
   persisted: RecordedPersistence[];
   broadcasts: ChatQueueUpdatedEvent[];
   cancels: ChatQueueTarget[];
-  /** `dispatch:<userMessageId>` and `cancel:<chatId>`, in call order. */
   events: string[];
-  /** Run every callback the service scheduled, repeatedly, until none is left (max 50 rounds). */
   flush(): Promise<void>;
-  /** Hold the next `dispatch` call open until `release()` is called. */
   holdNextDispatch(): { release(): void };
-  /** Make the next `persistRuntime` call reject once with this error. */
   failNextPersistence(error: Error): void;
-  /** Report the dispatched turn as finished, as a root terminal does. */
   finishTurn(target: ChatQueueTarget): void;
-  /** Mark a provider turn as running for `hasActiveProviderTurn`. */
   setProviderTurnActive(target: ChatQueueTarget, active: boolean): void;
 }
 
 const targetKey = (target: ChatQueueTarget): string =>
   `${target.projectId}/${target.worktreeId}/${target.chatId}`;
 
-/** A real, already-cleared timer handle, so `clearTimeout` stays a no-op. */
 function inertTimer(): ReturnType<typeof setTimeout> {
   const timer = setTimeout(() => undefined, 0);
   clearTimeout(timer);
@@ -84,14 +77,12 @@ export function createQueueHarness(
     cancel: (target) => {
       cancels.push(target);
       events.push(`cancel:${target.chatId}`);
-      // A cancelled provider turn is no longer running.
       activeTurns.delete(targetKey(target));
       return Promise.resolve();
     },
     settleCancelledTurn: () => Promise.resolve(),
     hasActiveProviderTurn: (target) => activeTurns.has(targetKey(target)),
     hasPendingProviderContinuation: () => false,
-    // No committed tab: a row keeps its own plugin selection (CAN-8630).
     readCommittedPluginSelections: () => Promise.resolve(undefined),
     persistRuntime: (
       target,

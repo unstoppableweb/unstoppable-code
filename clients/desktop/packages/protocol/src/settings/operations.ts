@@ -17,16 +17,9 @@ import {
 import { ACCOUNT_SETTINGS_OPERATIONS } from './operations-account';
 import { ORGANIZATION_SETTINGS_OPERATIONS } from './operations-organization';
 
-/** Session-authenticated settings routes added for hosted settings. */
 export const SETTINGS_BOOTSTRAP_PATH = '/api/v1/settings/bootstrap';
 export const SETTINGS_PAGE_DATA_PATH = '/api/v1/settings/page-data';
 
-/**
- * The fixed table of hosted settings server calls. Financial operations
- * (setup intents, card mutation, charging, automatic top-up mutation,
- * subscription mutation and plan-change quotes) are deliberately absent: they
- * stay in the web billing modules behind `inlineCheckout`.
- */
 export const SETTINGS_OPERATIONS = {
   ...ACCOUNT_SETTINGS_OPERATIONS,
   ...ORGANIZATION_SETTINGS_OPERATIONS,
@@ -69,12 +62,10 @@ export type SettingsWriteName = {
     : never;
 }[SettingsOperationName];
 
-/** Caller-facing input (before schema defaults and transforms). */
 export type SettingsOperationInput<K extends SettingsOperationName> = z.input<
   SettingsOperations[K]['input']
 >;
 
-/** Validated result. */
 export type SettingsOperationResult<K extends SettingsOperationName> = z.output<
   SettingsOperations[K]['result']
 >;
@@ -116,14 +107,12 @@ export function isSettingsWriteName(
   );
 }
 
-/** The table entry for a name. */
 export function settingsOperation(
   name: SettingsOperationName,
 ): AnySettingsOperation {
   return SETTINGS_OPERATIONS[name];
 }
 
-/** UTF-8 size of an input's JSON serialization. */
 export function settingsInputByteLength(input: unknown): number {
   const serialized = JSON.stringify(input ?? null);
   return new TextEncoder().encode(serialized).byteLength;
@@ -133,10 +122,6 @@ export type SettingsInputValidation =
   | { ok: true; input: unknown }
   | { ok: false; reason: 'too_large' | 'invalid' };
 
-/**
- * Validate untrusted input for an entry: refuse oversized input before
- * parsing, then parse with the entry's schema.
- */
 export function validateSettingsOperationInput(
   name: SettingsOperationName,
   input: unknown,
@@ -151,7 +136,6 @@ export function validateSettingsOperationInput(
     : { ok: false, reason: 'invalid' };
 }
 
-/** The request for already-validated input. */
 export function settingsOperationRequest(
   name: SettingsOperationName,
   validatedInput: unknown,
@@ -163,7 +147,6 @@ export type SettingsResultValidation =
   | { ok: true; result: unknown }
   | { ok: false };
 
-/** Validate a server response against an entry's result schema. */
 export function validateSettingsOperationResult(
   name: SettingsOperationName,
   response: unknown,

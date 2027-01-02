@@ -39,18 +39,9 @@ import {
   type WorkerGitServedSelection,
 } from './worker-git-selection';
 
-/** The message the caller refusal carries. */
 export const WORKER_GIT_WRITE_CALLER_REFUSED_MESSAGE =
   'Git branch changes are available only from the desktop app on this machine.';
 
-/**
- * Who may change a checkout's branch (CAN-4108 Q8): the trusted core (the
- * desktop's in-process ports, and the daemon's core-to-worker binding), and
- * desktop IPC callers: the local desktop user and a paired controller acting
- * through the desktop's IPC bridge, which tunnels the same channels. Renderer
- * relay surfaces (`local-desktop-renderer:*`), Portal sessions (interface
- * `portal`) and every other principal are refused, whatever their grants.
- */
 export function isWorkerGitWriteCaller(
   caller: Pick<CanopyCallerDescriptor, 'principalId' | 'interfaceKind'>,
 ): boolean {
@@ -62,32 +53,20 @@ export function isWorkerGitWriteCaller(
   );
 }
 
-/**
- * Host port for `worker.git.checkout`, `worker.git.branch.create`,
- * `worker.git.branch.rename` and `worker.git.branch.delete`. The host maps
- * the scope to a checkout or a recorded repository from trusted records and
- * supplies its Git port; handles and paths never leave the host. Effects are
- * never handed the dispatcher's signal: a started mutation runs to completion.
- */
-export interface WorkerGitBranchWriteHost<
+export interface WorkerGitCheckoutBranchHost<
   Checkout,
-  Repository = Checkout,
 > extends WorkerGitServedSelection {
-  /**
-   * Throws {@link WorkerGitScopeError} for a refused scope, including a
-   * member checkout where Git would run in another repository. Fetch, pull,
-   * merge, commit and push resolve a member's own folder instead, with the
-   * same refusal.
-   */
   resolveCheckout(
     scope: WorkerGitCheckoutScope,
     context: CanopyHandlerContext,
   ): Promise<Checkout>;
   port(checkout: Checkout, context: CanopyHandlerContext): GitBranchWritePort;
-  /**
-   * The repository a workspace records for `scope`; throws
-   * {@link WorkerGitScopeError} for a refused or unrecorded one.
-   */
+}
+
+export interface WorkerGitBranchWriteHost<
+  Checkout,
+  Repository = Checkout,
+> extends WorkerGitCheckoutBranchHost<Checkout> {
   resolveRepository(
     scope: WorkerGitRecordedRepositoryScope,
     context: CanopyHandlerContext,
@@ -98,7 +77,7 @@ export interface WorkerGitBranchWriteHost<
   ): GitBranchDeletePort;
 }
 
-export interface WorkerGitBranchWriteHandlers {
+export interface WorkerGitCheckoutBranchHandlers {
   'worker.git.checkout': CanopyInstructionHandler<
     'worker.git.checkout',
     CanopyHandlerContext
@@ -111,6 +90,9 @@ export interface WorkerGitBranchWriteHandlers {
     'worker.git.branch.rename',
     CanopyHandlerContext
   >;
+}
+
+export interface WorkerGitBranchWriteHandlers extends WorkerGitCheckoutBranchHandlers {
   'worker.git.branch.delete': CanopyInstructionHandler<
     'worker.git.branch.delete',
     CanopyHandlerContext
@@ -128,7 +110,6 @@ interface FamilyCodes<Code extends WorkerGitWriteErrorCode> {
   readonly scopeUnsupported: Code;
   readonly callerRefused: Code;
   readonly refusals: Partial<Record<GitBranchWriteRefusalReason, Code>>;
-  /** A create that may have changed Git state before it failed (CAN-4731). */
   readonly creationIncomplete?: Code;
 }
 
@@ -176,6 +157,7 @@ const DELETE_CODES: FamilyCodes<WorkerGitBranchDeleteErrorCode> = {
     'invalid-name': 'worker.git.branch.invalidName',
     'checked-out': 'worker.git.branch.checkedOut',
     protected: 'worker.git.branch.protected',
+    'head-changed': 'worker.git.branch.headChanged',
   },
 };
 
@@ -191,15 +173,11 @@ const REFUSAL_KINDS: Record<GitBranchWriteRefusalReason, CanopyErrorKind> = {
   'head-changed': 'conflict',
 };
 
-// Refreshing the checkout's branch state is what makes a retry meaningful.
 const REFRESH = {
   kind: 'after_refresh',
   resource: 'worker.git.branch.list',
 } as const;
 
-// The host's own error stays the runtime cause, so in-process projections can
-// rethrow it with its exact message. Unclassified failures are `internal`,
-// with the write host's value-free details when it has them (CAN-7113).
 function typedError<Code extends WorkerGitWriteErrorCode>(
   error: unknown,
   codes: FamilyCodes<Code>,
@@ -221,7 +199,6 @@ function typedError<Code extends WorkerGitWriteErrorCode>(
           },
       error.hostCause ?? error,
     );
-  // No change ran after the interruption, so a refreshed retry is safe.
   if (error instanceof GitBranchWriteInterrupted)
     return error.reason === 'cancelled'
       ? canopyCancelledError()
@@ -234,8 +211,6 @@ function typedError<Code extends WorkerGitWriteErrorCode>(
           },
           error.hostCause ?? error,
         );
-  // The state summary is Canopy's own text, never Git's (CAN-7113), so a
-  // routed create keeps the branch name and whether it was created.
   if (
     error instanceof GitCheckoutCreationError &&
     codes.creationIncomplete !== undefined
@@ -286,28 +261,25 @@ function assertWriteCaller<Code extends WorkerGitWriteErrorCode>(
     );
 }
 
-/**
- * The four branch writes over a host's checkout and repository ports. The
- * caller and the served selection are checked before the scope is resolved
- * or any Git runs.
- */
-export function createWorkerGitBranchWriteHandlers<Checkout, Repository>(
-  host: WorkerGitBranchWriteHost<Checkout, Repository>,
-): WorkerGitBranchWriteHandlers {
-  const guarded = async <Result, Code extends WorkerGitWriteErrorCode>(
-    scope: WorkerGitCheckoutScope | WorkerGitRecordedRepositoryScope,
-    context: CanopyHandlerContext,
-    codes: FamilyCodes<Code>,
-    work: () => Promise<Result>,
-  ): Promise<Result> => {
-    assertWriteCaller(context, codes);
-    assertWorkerGitServedSelection(scope, host);
-    try {
-      return await work();
-    } catch (error) {
-      throw typedError(error, codes);
-    }
-  };
+async function guarded<Result, Code extends WorkerGitWriteErrorCode>(
+  host: WorkerGitServedSelection,
+  scope: WorkerGitCheckoutScope | WorkerGitRecordedRepositoryScope,
+  context: CanopyHandlerContext,
+  codes: FamilyCodes<Code>,
+  work: () => Promise<Result>,
+): Promise<Result> {
+  assertWriteCaller(context, codes);
+  assertWorkerGitServedSelection(scope, host);
+  try {
+    return await work();
+  } catch (error) {
+    throw typedError(error, codes);
+  }
+}
+
+export function createWorkerGitCheckoutBranchHandlers<Checkout>(
+  host: WorkerGitCheckoutBranchHost<Checkout>,
+): WorkerGitCheckoutBranchHandlers {
   const run = <Request, Result, Code extends WorkerGitWriteErrorCode>(
     scope: WorkerGitCheckoutScope,
     context: CanopyHandlerContext,
@@ -315,7 +287,7 @@ export function createWorkerGitBranchWriteHandlers<Checkout, Repository>(
     prepare: () => Request,
     operation: (port: GitBranchWritePort, request: Request) => Promise<Result>,
   ): Promise<Result> =>
-    guarded(scope, context, codes, async () => {
+    guarded(host, scope, context, codes, async () => {
       const request = prepare();
       const checkout = await host.resolveCheckout(scope, context);
       return operation(host.port(checkout, context), request);
@@ -335,8 +307,6 @@ export function createWorkerGitBranchWriteHandlers<Checkout, Repository>(
           return { branch };
         },
       ),
-    // The new name and start point are checked before the checkout resolves,
-    // as the desktop dialog's handler checked them.
     'worker.git.branch.create': (params, context) =>
       run(
         params.scope,
@@ -365,9 +335,17 @@ export function createWorkerGitBranchWriteHandlers<Checkout, Repository>(
           return { branch: name };
         },
       ),
-    // The name is checked before the repository resolves.
+  };
+}
+
+export function createWorkerGitBranchWriteHandlers<Checkout, Repository>(
+  host: WorkerGitBranchWriteHost<Checkout, Repository>,
+): WorkerGitBranchWriteHandlers {
+  return {
+    ...createWorkerGitCheckoutBranchHandlers(host),
     'worker.git.branch.delete': (params, context) =>
       guarded(
+        host,
         params.scope,
         context,
         DELETE_CODES,

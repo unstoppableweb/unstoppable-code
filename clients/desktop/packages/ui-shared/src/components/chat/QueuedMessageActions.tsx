@@ -33,7 +33,6 @@ export const QUEUED_MESSAGE_CAPABILITY_CHANGE_TOOLTIP =
 export const QUEUED_MESSAGE_CAPABILITY_CHANGE_TOOLTIP_TITLE =
   'Steering unavailable';
 
-/** Why a held row's Retry or Send now is disabled, by host-reported reason. */
 export const QUEUED_MESSAGE_RETRY_BLOCKED_TOOLTIPS: Readonly<
   Record<
     QueuedMessageRetryBlockedReason,
@@ -47,53 +46,30 @@ export const QUEUED_MESSAGE_RETRY_BLOCKED_TOOLTIPS: Readonly<
   },
 };
 
-/**
- * Where the strip renders inside a queued-message bubble:
- * - `corner`: the hover Edit and Clear badges over the bubble surface.
- * - `footer`: the Steer, Interrupt, Retry and Run now pills under the bubble,
- *   or a scheduled message's Change time, Cancel schedule and Send now.
- */
 export type QueuedMessageActionsPlacement = 'corner' | 'footer';
 
-/**
- * Visual treatment of the corner badges and footer row.
- * - `popover`: text Edit button on a popover chip; the footer does not wrap.
- * - `badge`: icon Edit button on the shared bubble action badge; the footer
- *   wraps on narrow panels.
- */
 export type QueuedMessageActionsVariant = 'popover' | 'badge';
 
-/**
- * A one-time scheduled message's footer (CAN-8932). When passed to the footer
- * placement it replaces every queued action: a scheduled row is not in the
- * chat queue, so Steer, Interrupt, Try again and Run now never apply.
- */
 export interface ScheduledMessageFooterDescriptor {
-  /**
-   * Identifies the pending occurrence (for example the automation id and its
-   * scheduled time). An open confirmation only sends the occurrence it opened
-   * for; a change here dismisses it.
-   */
   readonly occurrenceKey: string;
-  /** The bubble's formatted send time (`Mon 9:00 AM`), or null without one. */
   readonly sendTimeLabel: string | null;
-  /** Opens the time editor. Omitted when the message can't be edited here. */
   readonly onChangeTime?: () => void;
-  /** Turns the schedule off without sending. */
   readonly onCancelSchedule: () => void;
-  /** Sends the message now and consumes the scheduled occurrence. */
   readonly onSendNow: () => void;
-  /**
-   * A foreground turn is streaming or dispatching: Send now queues behind it
-   * at once, so it skips the confirmation.
-   */
   readonly turnRunning?: boolean;
-  /** An early send is in flight: Send now and its confirmation are disabled. */
   readonly sendNowBusy?: boolean;
+  readonly delivery?: 'not_sent' | 'maybe_sent' | 'unknown';
 }
 
 const SCHEDULED_SEND_NOW_MESSAGE =
   "The message sends now and won't send again at its scheduled time.";
+const ENDED_SEND_NOW_MESSAGES = {
+  not_sent: 'This message was not sent when it was due. It sends now, once.',
+  maybe_sent:
+    'This message may already be in the chat. Sending it now could send a second copy.',
+  unknown:
+    'It is not known whether this message was sent when it was due. Sending it now could send a second copy.',
+} as const;
 
 interface OpenSendNowConfirmation {
   readonly occurrenceKey: string;
@@ -101,14 +77,6 @@ interface OpenSendNowConfirmation {
   readonly ownerDocument: Document;
 }
 
-/**
- * The scheduled-message footer: Change time, Cancel schedule, then Send now.
- * Visible at rest, without hover or focus.
- *
- * `Change time` and `Cancel schedule` deliberately depart from the global
- * Edit/Clear verbs: the reporter approved them for CAN-8932 because they name
- * what each control does to the schedule, beside a Send now that sends.
- */
 function ScheduledMessageFooter({
   scheduled,
   variant,
@@ -124,21 +92,16 @@ function ScheduledMessageFooter({
     onSendNow,
     turnRunning = false,
     sendNowBusy = false,
+    delivery,
   } = scheduled;
   const [confirmation, setConfirmation] =
     useState<OpenSendNowConfirmation | null>(null);
-  // Consumes one activation until the next commit, so a repeated click or
-  // Enter before the busy state renders can't send twice.
   const activationConsumedRef = useRef(false);
-  // Where focus goes if this row is gone when the dialog closes.
   const fallbackFocusRef = useRef<HTMLElement | null>(null);
   useEffect(() => {
     activationConsumedRef.current = false;
   });
 
-  // A confirmation belongs to the occurrence and time it showed. A
-  // rescheduled, replaced or busy occurrence invalidates it; a foreground
-  // phase change alone does not.
   const confirmationStale =
     confirmation !== null &&
     (sendNowBusy ||
@@ -156,14 +119,12 @@ function ScheduledMessageFooter({
 
   const handleSendNowClick = (event: MouseEvent<HTMLButtonElement>): void => {
     if (sendNowBusy || activationConsumedRef.current) return;
-    if (turnRunning) {
+    if (turnRunning && (delivery === undefined || delivery === 'not_sent')) {
       sendOnce();
       return;
     }
     const trigger = event.currentTarget;
     trigger.focus({ preventScroll: true });
-    // A focusable container in the same chat and window, for when the row
-    // unmounts before the dialog closes.
     fallbackFocusRef.current =
       trigger.parentElement?.closest<HTMLElement>('[tabindex]') ?? null;
     setConfirmation({
@@ -189,9 +150,13 @@ function ScheduledMessageFooter({
   const changeTimeLabel = sendTimeLabel
     ? `Change time for message sending ${sendTimeLabel}`
     : 'Change time for scheduled message';
-  const cancelScheduleLabel = sendTimeLabel
-    ? `Cancel schedule for message sending ${sendTimeLabel}`
-    : 'Cancel schedule for scheduled message';
+  const cancelScheduleLabel = delivery
+    ? delivery === 'not_sent'
+      ? 'Remove message that was not sent'
+      : 'Remove this message from the list'
+    : sendTimeLabel
+      ? `Cancel schedule for message sending ${sendTimeLabel}`
+      : 'Cancel schedule for scheduled message';
   const sendNowLabel = sendTimeLabel
     ? `Send now instead of ${sendTimeLabel}`
     : 'Send now';
@@ -223,7 +188,7 @@ function ScheduledMessageFooter({
         aria-label={cancelScheduleLabel}
         onClick={onCancelSchedule}
       >
-        Cancel schedule
+        {delivery ? 'Remove' : 'Cancel schedule'}
       </Button>
       <Button
         variant="secondary"
@@ -246,7 +211,11 @@ function ScheduledMessageFooter({
               ? `Send now instead of ${shownConfirmation.sendTimeLabel}?`
               : 'Send this scheduled message now?'
           }
-          message={SCHEDULED_SEND_NOW_MESSAGE}
+          message={
+            delivery
+              ? ENDED_SEND_NOW_MESSAGES[delivery]
+              : SCHEDULED_SEND_NOW_MESSAGE
+          }
           confirmLabel="Send now"
           confirmDisabled={sendNowBusy}
           onConfirm={handleConfirm}
@@ -264,93 +233,30 @@ export interface QueuedMessageActionsProps {
   readonly variant?: QueuedMessageActionsVariant;
   readonly onEdit?: MessageEditHandler;
   readonly onCancel?: () => void;
-  /** Moves this queued message one slot earlier in the queue (corner). */
   readonly onMoveUp?: () => void;
-  /** Moves this queued message one slot later in the queue (corner). */
   readonly onMoveDown?: () => void;
-  /**
-   * The chat's turn phase, reported by the host on each queued row. Steer and
-   * Interrupt act on a running foreground turn, so they render only in
-   * `foreground`. In `idle` or `background` a send goes at once, so neither is
-   * offered. `undefined` comes from an older host that reports no phase and
-   * keeps the pre-phase behavior (both may render).
-   */
   readonly turnPhase?: ChatTurnPhase;
-  /** Moves the message into the running turn. Phase-gated. */
   readonly onSteer?: () => void;
-  /**
-   * Host-authoritative steer eligibility for this row. Defaults to true for
-   * hosts that already withhold `onSteer` from ineligible rows. Does not
-   * affect the disabled capability-change Steer.
-   */
   readonly canSteer?: boolean;
-  /** Stops the running turn so the message sends now. Phase-gated. */
   readonly onInterrupt?: () => void;
-  /**
-   * Re-sends a message whose delivery failed or is uncertain. Renders in any
-   * phase, subject to the same head-row locks as Interrupt.
-   */
   readonly onRetry?: () => void;
-  /**
-   * Starts a message that is waiting on something other than a running turn
-   * (for example a hook concurrency slot). Renders in any phase, subject to
-   * the same head-row locks as Interrupt.
-   */
   readonly onRunNow?: () => void;
-  /**
-   * Why Run now can't run here: it renders disabled with this reason as its
-   * tooltip and description, even without `onRunNow` (CAN-7947).
-   */
   readonly runNowUnavailableReason?: string;
-  /**
-   * The host holds this row until something outside the queue changes (for
-   * example the account has no AI credits). Retry renders disabled with the
-   * reason's explanation, even without `onRetry`; Steer, Interrupt and Run now
-   * are withheld. The head-row locks still hide Retry.
-   */
+  readonly onStartNow?: () => void;
   readonly retryBlockedReason?: QueuedMessageRetryBlockedReason;
-  /**
-   * The chat supports steering. Together with
-   * `steerBlockedByCapabilityChange`, shows a disabled Steer that explains why
-   * the message cannot be steered.
-   */
   readonly steeringSupported?: boolean;
   readonly steerBlockedByCapabilityChange?: boolean;
-  /**
-   * Settings that wait for live background work (empty when the host did not
-   * say which). When present, a warning before Steer and Interrupt names them
-   * and says what each action does to this message now.
-   */
   readonly settingsHeld?: readonly SettingsHeldChange[];
-  /** Hides Edit and Steer. Also hides Interrupt unless `forceLocked` is set. */
   readonly editLocked?: boolean;
-  /** Hides Interrupt, Retry and Run now. Defaults to `editLocked`. */
   readonly forceLocked?: boolean;
-  /**
-   * The message is being sent: hides Edit, Interrupt, Retry and Run now, and
-   * disables Clear.
-   */
   readonly pending?: boolean;
-  /** Another queued message is being edited: hides every action but Clear. */
   readonly anyEditing?: boolean;
-  /**
-   * A one-time scheduled message (desktop only today). In the footer it
-   * replaces every queued action; the corner placement ignores it.
-   */
   readonly scheduled?: ScheduledMessageFooterDescriptor;
-  /** Accessible name for the Edit button. */
   readonly editLabel?: string;
-  /** Accessible name for the Clear button. */
   readonly cancelLabel?: string;
-  /** Host-owned corner controls rendered before Edit (for example Copy). */
   readonly cornerLeading?: ReactNode;
 }
 
-/**
- * The queued-message action strip shared by every queued-message bubble.
- * Hosts decide which callbacks a row gets; the strip owns the controls'
- * markup, ordering and visibility rules.
- */
 export const QueuedMessageActions = memo(function QueuedMessageActions({
   placement,
   variant = 'popover',
@@ -365,6 +271,7 @@ export const QueuedMessageActions = memo(function QueuedMessageActions({
   onRetry,
   onRunNow,
   runNowUnavailableReason,
+  onStartNow,
   retryBlockedReason,
   steeringSupported = false,
   steerBlockedByCapabilityChange = false,
@@ -394,9 +301,6 @@ export const QueuedMessageActions = memo(function QueuedMessageActions({
     const showEdit = Boolean(onEdit) && !editLocked && !pending && !anyEditing;
     const isBadge = variant === 'badge';
     return (
-      // On touch each 28px Button's hit area reaches 8px past its sides, so
-      // `pointer-coarse:gap-4` (16px) lets neighbouring 44px targets meet
-      // without overlapping; a fine pointer keeps the 4px gap.
       <div className="absolute -right-2 -top-2 z-10 flex gap-1 opacity-0 transition-opacity group-focus-within:opacity-100 group-hover:opacity-100 pointer-coarse:gap-4 pointer-coarse:opacity-100">
         {cornerLeading}
         {showMoveUp && onMoveUp ? (
@@ -465,11 +369,8 @@ export const QueuedMessageActions = memo(function QueuedMessageActions({
     return <ScheduledMessageFooter scheduled={scheduled} variant={variant} />;
   }
 
-  // Steer and Interrupt act on a running foreground turn. A host that reports
-  // no phase predates phase reporting and keeps its earlier behavior.
   const turnActionsAllowed =
     turnPhase === undefined || turnPhase === 'foreground';
-  // A held row offers only its disabled Retry: every other path would send it.
   const retryBlock =
     retryBlockedReason === undefined
       ? undefined
@@ -491,9 +392,14 @@ export const QueuedMessageActions = memo(function QueuedMessageActions({
     sendAllowed &&
     (Boolean(onRunNow) || runNowUnavailableReason !== undefined) &&
     forceAvailable;
-  // While another message is being edited, a row that offers Steer keeps its
-  // spacing so the queue does not shift as Steer hides.
-  if (!steerOffered && !showInterrupt && !showRetry && !showRunNow) {
+  const showStartNow = sendAllowed && Boolean(onStartNow) && forceAvailable;
+  if (
+    !steerOffered &&
+    !showInterrupt &&
+    !showRetry &&
+    !showRunNow &&
+    !showStartNow
+  ) {
     return null;
   }
   return (
@@ -558,8 +464,6 @@ export const QueuedMessageActions = memo(function QueuedMessageActions({
           description={retryBlock?.description ?? ''}
           disabled={retryBlock === undefined}
         >
-          {/* `aria-disabled` rather than `disabled`, so the held action stays in
-              the tab order and its explanation is reachable from the keyboard. */}
           <Button
             variant="secondary"
             size="compact"
@@ -581,19 +485,15 @@ export const QueuedMessageActions = memo(function QueuedMessageActions({
         <Tooltip
           label={runNowUnavailableReason ?? ''}
           disabled={runNowUnavailableReason === undefined}
-          // The reason names a computer (CAN-7947), and a tap shows it.
           replayBlock
           showOnTouch={runNowUnavailableReason !== undefined}
         >
-          {/* `aria-disabled` keeps the reason reachable by keyboard and tap. */}
           <Button
             variant="secondary"
             size="compact"
             data-testid="queued-message-run-now"
             onClick={runNowUnavailableReason ? undefined : onRunNow}
             aria-disabled={runNowUnavailableReason ? true : undefined}
-            // The reason names a computer, and replay records attributes
-            // verbatim, so it is read from a blocked element (CAN-7947).
             aria-describedby={
               runNowUnavailableReason ? runNowReasonId : undefined
             }
@@ -611,6 +511,21 @@ export const QueuedMessageActions = memo(function QueuedMessageActions({
         <span id={runNowReasonId} className={`sr-only ${REPLAY_BLOCK_CLASS}`}>
           {runNowUnavailableReason}
         </span>
+      ) : null}
+      {showStartNow ? (
+        <Button
+          variant="secondary"
+          size="compact"
+          data-testid="queued-message-start-now"
+          onClick={onStartNow}
+        >
+          <PlayCircleIcon
+            data-testid="queued-message-start-now-icon"
+            size="sm"
+            className="-my-1"
+          />
+          Start now
+        </Button>
       ) : null}
     </div>
   );

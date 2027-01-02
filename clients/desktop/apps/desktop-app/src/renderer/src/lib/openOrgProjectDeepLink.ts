@@ -18,24 +18,13 @@ import { resolveOrgFolderConflict } from './orgProjectFolderConflict';
 
 let generation = 0;
 
-/** `superseded` is silent: a newer open, account, or context owns the UI. */
 export type OrgProjectOpenOutcome = 'opened' | 'unavailable' | 'superseded';
 
 export interface OrgProjectOpenTarget {
   readonly organizationId: string;
   readonly projectId: string;
-  /** `null` asks the catalog to set the project up on this device. */
   readonly workspaceId: string | null;
-  /**
-   * Opens only this exact local binding, and only while the catalog reports
-   * its instance `READY` from a successful load (CAN-3648). Without it, the
-   * deep-link rules apply unchanged.
-   */
   readonly expectedBinding?: WorkspaceOwnerBinding;
-  /**
-   * `workspaceId` is a Personal checkout linked to the project (CAN-3469),
-   * which the organization's sidebar shows in place of a bound one.
-   */
   readonly linkedPersonal?: boolean;
 }
 
@@ -51,12 +40,6 @@ type OrgProjectOpenStore = {
   >;
 };
 
-/**
- * The canonical open of an organization project in the current organization
- * context. Membership, project usability, the bound-workspace lookup (with one
- * reload), and the account/generation guards live here so every caller shares
- * them. Callers own any failure message.
- */
 export async function openOrgProject(
   target: OrgProjectOpenTarget,
   store: OrgProjectOpenStore,
@@ -86,8 +69,6 @@ export async function openOrgProject(
   };
   try {
     await useWorkspaceContextStore.getState().hydrate();
-    // Initial hydration may establish a revision. Once hydrated, compare the
-    // revision so a duplicate broadcast of the committed switch is harmless.
     if (
       (!initialContext.hydrated &&
         hydrationGeneration !==
@@ -133,9 +114,13 @@ export async function openOrgProject(
     const key = `org:${target.organizationId}`;
     const project = store
       .getState()
-      .snapshots[
-        key
-      ]?.projects.find((item) => item.id === target.projectId && item.organizationId === target.organizationId && item.state === 'ACTIVE' && item.capabilities.use);
+      .snapshots[key]?.projects.find(
+        (item) =>
+          item.id === target.projectId &&
+          item.organizationId === target.organizationId &&
+          item.state === 'ACTIVE' &&
+          item.capabilities.use,
+      );
     if (
       project === undefined ||
       (target.workspaceId === null && project.listed === false)
@@ -151,9 +136,6 @@ export async function openOrgProject(
             item.owner.projectId === target.projectId);
       let workspace = useProjectsStore.getState().projects.find(bound);
       if (workspace === undefined) {
-        // Main resolved this id from the on-disk sidebar index, so the row
-        // exists; a cold deep-link launch can still beat the renderer's first
-        // workspace load. Re-read once before calling the project missing.
         await useProjectsStore.getState().loadProjects({ silent: true });
         if (superseded() || !inTargetContext()) return 'superseded';
         workspace = useProjectsStore.getState().projects.find(bound);
@@ -177,13 +159,11 @@ export async function openOrgProject(
   }
 }
 
-/** Async handoff is owned by the stores, not a route component's lifetime. */
 export async function openOrgProjectDeepLink(
   event: OrgProjectDeepLinkOpenEvent,
   store: OrgProjectOpenStore,
 ): Promise<void> {
   if (event.ok === false) {
-    // A refused link still supersedes an earlier open in flight.
     generation += 1;
     useGitHubStore.getState().addToast('Project not available', 'error');
     return;

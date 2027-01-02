@@ -20,3 +20,4 @@ export {
   type FakePowerAssertion,
   type FakePowerOutcome,
 } from './fake-power';
+export { standIn } from './stand-in';

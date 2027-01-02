@@ -5,6 +5,8 @@ import {
 } from '@canopy/app-state/bots';
 import { ORCHESTRATOR_LABEL } from '@canopy/protocol';
 import { APP_ADVISOR_BOT_ID } from '@canopy/protocol/chat-targets';
+import { OrchestratorGlyph } from '@canopy/ui-app/orchestrator/OrchestratorGlyph';
+import { useOrchestratorName } from '@canopy/ui-app/orchestrator/OrchestratorName';
 import { BotGlyph, FormField, Notice } from '@canopy/ui-shared';
 import { SearchableSelect } from '@/components/shared/SearchableSelect';
 import {
@@ -14,14 +16,6 @@ import {
   type FormState,
 } from './automationFormState';
 
-/**
- * The Bot a prompt or workflow schedule runs in (BOTS-15): the default Bot,
- * then every active custom Bot. Shown only while Bots are on, so
- * with Bots off the form reads as it did before. A saved custom Bot that is
- * no longer active (Bots off, archived or deleted) gets a notice instead of
- * being swapped for another Bot. `customBotId` is undefined for the default
- * Bot; a pick of the default Bot calls `onPick` with its id.
- */
 export function BotPickerField({
   bots,
   customBotId,
@@ -39,6 +33,7 @@ export function BotPickerField({
   readonly onPick: (botId: string) => void;
   readonly testId: string;
 }): JSX.Element | null {
+  const orchestratorName = useOrchestratorName();
   const missing =
     customBotId !== undefined &&
     !(bots ?? []).some((bot) => bot.botId === customBotId);
@@ -50,21 +45,28 @@ export function BotPickerField({
           {(control) => (
             <SearchableSelect
               id={control.id}
-              // The default Bot's option has its own id, so the field shows
-              // it when it is picked and search finds it.
               value={customBotId ?? APP_ADVISOR_BOT_ID}
               ownerDocument={ownerDocument}
               options={[
                 {
                   id: APP_ADVISOR_BOT_ID,
-                  label: ORCHESTRATOR_LABEL,
-                  badge: <BotGlyph value={{ kind: 'default' }} size="xs" />,
+                  label: orchestratorName,
+                  maskInReplay: orchestratorName !== ORCHESTRATOR_LABEL,
+                  badge: (
+                    <OrchestratorGlyph
+                      size="xs"
+                      fallback={
+                        <BotGlyph value={{ kind: 'default' }} size="xs" />
+                      }
+                    />
+                  ),
                 },
                 ...bots.map((bot) => ({
                   id: bot.botId,
                   label: bot.name,
-                  badge: <BotGlyph value={bot.glyph} size="xs" />,
-                  // A Bot's name is user-authored.
+                  badge: (
+                    <BotGlyph value={bot.glyph} botId={bot.botId} size="xs" />
+                  ),
                   maskInReplay: true,
                 })),
               ]}
@@ -97,10 +99,6 @@ export function BotPickerField({
   );
 }
 
-/**
- * The automation form's Bot field for an Orchestrator-target prompt: the
- * form stores the default Bot as an empty `botId`.
- */
 export function AutomationFormBotField({
   state,
   disabled,

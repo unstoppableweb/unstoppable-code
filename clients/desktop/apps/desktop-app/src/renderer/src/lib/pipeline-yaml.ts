@@ -10,19 +10,6 @@ import {
 } from '@canopy/desktop-shared/lib/chat-automation-conversion';
 import { getDraftValidation } from './pipelineEditor';
 
-/**
- * Shared Pipeline↔YAML helpers used by both the raw-YAML editor
- * (`usePipelineEditorSession`) and the renderer live-edit bridge
- * (`PipelineEditorRuntimeBridge`). Kept in a plain lib module (rather than
- * exported from the editor component) so the bridge can import them without
- * pulling in a React component and so neither file trips the
- * `react-refresh/only-export-components` rule.
- */
-
-/**
- * Serialize a `Pipeline` to the canonical document YAML (`{ pipeline }`) using
- * the same `js-yaml` options the editor persists with.
- */
 export function serializePipelineToYaml(pipeline: Pipeline): string {
   return yaml.dump({ pipeline }, { lineWidth: 120, noRefs: true });
 }
@@ -31,8 +18,6 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-// The editor serializes drafts without aliases. Count repeated references
-// each time they would be written, and reject cycles along the current path.
 function validateDraftSize(pipeline: Pipeline): void {
   const ancestors = new Set<object>();
   let nodes = 0;
@@ -57,10 +42,6 @@ function validateDraftSize(pipeline: Pipeline): void {
   visit(pipeline, 0);
 }
 
-/**
- * Parse YAML text and validate the resulting pipeline.
- * Returns the parsed Pipeline on success, or an error string on failure.
- */
 export function tryParseAndValidateYaml(
   text: string,
 ): { success: true; pipeline: Pipeline } | { success: false; error: string } {
@@ -127,15 +108,6 @@ function entryTitleOf(pipeline: Pipeline): unknown {
   return pipeline.jobs[CHAT_AUTOMATION_JOB]?.steps[0]?.with?.title;
 }
 
-/**
- * Raw YAML someone typed, with a converted Orchestrator entry's title moved
- * from one generated for any of `previousNames` to the one for `savedName`, the
- * name the save stored (CAN-5782), and every other line as typed: a newer
- * name typed meanwhile isn't saved yet, so the title doesn't follow it. A plain or quoted title
- * line matches. Null when the text
- * doesn't parse, has no such title, or no single line holds it; the result
- * is checked by parsing it again.
- */
 export function retitleRawYaml(
   text: string,
   previousNames: readonly string[],
@@ -156,7 +128,6 @@ export function retitleRawYaml(
     typeof to !== 'string'
   )
     return null;
-  // The title as it may be written: plain, double-quoted or single-quoted.
   const forms = new Set([
     yaml.dump(from, { lineWidth: -1 }).trimEnd(),
     JSON.stringify(from),

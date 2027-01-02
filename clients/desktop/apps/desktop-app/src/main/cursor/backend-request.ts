@@ -1,10 +1,6 @@
 import { CURSOR_RUNTIME_VERSION } from '@canopy/desktop-shared/node/cursor/runtime-metadata';
 import { isRecord } from '../lib/type-guards';
 
-/**
- * Request headers for a read-only call to Cursor's backend with the managed
- * sign-in's access token, identifying as the pinned CLI the token belongs to.
- */
 export function cursorBackendHeaders(token: string): Record<string, string> {
   return {
     Authorization: `Bearer ${token}`,
@@ -15,11 +11,6 @@ export function cursorBackendHeaders(token: string): Record<string, string> {
   };
 }
 
-/**
- * Read a JSON object body with a byte bound. Returns null for a missing body,
- * a body over `maxBytes`, malformed JSON, or a non-object payload; the body is
- * always released. The raw payload never leaves this function.
- */
 export async function readCursorBackendJson(
   response: Response,
   maxBytes: number,

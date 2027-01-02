@@ -14,24 +14,12 @@ import {
 } from '@/stores/releaseHighlightsStore';
 
 interface ReleaseHighlightsHostProps {
-  /**
-   * Startup gates (legal consent, cloud sign-in, hydration, platform checks)
-   * have cleared. Automatic presentation waits for this.
-   */
   readonly ready: boolean;
 }
 
-/**
- * App-root host for the "What's new" dialog. The automatic decision and its
- * single pending presentation live in the store, so Strict Mode effect
- * replay, remounts, and unmounts cannot run it twice or lose it. While that
- * decision is pending, a presentation controller defers it past any user
- * interaction until an idle milestone (CAN-5006).
- */
 export function ReleaseHighlightsHost({
   ready,
 }: ReleaseHighlightsHostProps): JSX.Element | null {
-  // Release notes come from the hosted app; a local-only build has none.
   const enabled = useCloudAccountAvailable();
   const initialSnapshot = useReleaseHighlightsStore((s) => s.initialSnapshot);
   const presentation = useReleaseHighlightsStore((s) => s.presentation);
@@ -56,8 +44,6 @@ export function ReleaseHighlightsHost({
     controllerRef.current?.reevaluate();
   }, [ready]);
 
-  // Declared before the decision starts so the first interaction after the
-  // startup gates clear is never missed; earlier ones do not count.
   useEffect(() => {
     if (!tracking) return undefined;
     useReleaseHighlightsStore.getState().noteAutomaticTrackingStarted();
@@ -76,9 +62,6 @@ export function ReleaseHighlightsHost({
     void useReleaseHighlightsStore.getState().startAutomaticDecision();
   }, [initialSnapshot, ready, enabled]);
 
-  // An automatic presentation spends the session's notice budget: tips clear
-  // before the dialog paints and wait for the user's next turn (CAN-5005).
-  // A manual open is the user's choice and holds nothing.
   const holdTipsForNotice = useOnboardingTipsStore(
     (state) => state.holdForNotice,
   );
@@ -94,8 +77,6 @@ export function ReleaseHighlightsHost({
       presentation?.source === 'automatic' &&
       presentation.recordVersion !== null
     ) {
-      // A queued store transition can be replaced before React commits it.
-      // Persist only once the dialog has actually mounted, never on dismissal.
       useReleaseHighlightsStore
         .getState()
         .recordAutomaticPresentation(presentation.id);

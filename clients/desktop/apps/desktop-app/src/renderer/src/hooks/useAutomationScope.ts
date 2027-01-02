@@ -31,7 +31,6 @@ import {
 } from '@/lib/automationContextScope';
 
 export interface AutomationScope {
-  /** `undefined` while org projects are off or the context hasn't loaded. */
   context: WorkspaceContext | undefined;
   inContext: (activity: {
     action: AutomationAction;
@@ -41,23 +40,13 @@ export interface AutomationScope {
     watcher: Pick<AppAdvisorWatcherSummary, 'destination'>,
   ) => boolean;
   shareInContext: (summary: Pick<SharedAutomationSummary, 'owner'>) => boolean;
-  /** Label for the selected context; `null` when unscoped. */
   contextLabel: string | null;
-  /** `Runs in {context}` for an automation's row; `null` when unscoped. */
   runsInLabel: (
     activity: Pick<ScheduledActivity, 'enabled' | 'executionContext'>,
   ) => string | null;
-  /**
-   * `Personal` or the organization name of an automation owner: a saved
-   * `executionContext`, or the selected context (Personal when unscoped)
-   * for a new automation.
-   */
   ownerLabel: (executionContext: string | undefined) => string;
-  /** Label for the context a workspace belongs to. */
   labelForWorkspace: (workspace: Pick<SidebarItem, 'id' | 'owner'>) => string;
-  /** Whether the account may run in the context a workspace belongs to. */
   memberOfWorkspace: (workspace: Pick<SidebarItem, 'id' | 'owner'>) => boolean;
-  /** Projects in the selected context, for pickers. */
   projectsInContext: SidebarItem[];
 }
 
@@ -69,7 +58,6 @@ interface AutomationScopeInputs {
   personalOrganizationId: string | null;
 }
 
-/** The projects of `projects` in the selected context; all without one. */
 function filterProjectsInContext(
   projects: SidebarItem[],
   context: WorkspaceContext | undefined,
@@ -120,7 +108,6 @@ function buildAutomationScope({
   };
 }
 
-/** Scope automation lists and pickers to the sidebar's Personal/organization context (CAN-3448). */
 export function useAutomationScope(): AutomationScope {
   const context = useSidebarScopingContext();
   const { personalOrganizationId } = useResourceContext();
@@ -144,11 +131,6 @@ export function useAutomationScope(): AutomationScope {
   );
 }
 
-/**
- * The projects of `projects` in the sidebar's Personal/organization context,
- * as `useAutomationScope().projectsInContext` picks them from the sidebar
- * list, for a window that read its own project list.
- */
 export function useProjectsInSidebarContext(
   projects: SidebarItem[],
 ): SidebarItem[] {

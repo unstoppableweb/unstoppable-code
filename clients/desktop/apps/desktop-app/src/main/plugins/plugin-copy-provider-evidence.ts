@@ -6,9 +6,7 @@ import {
 } from '@canopy/execution-engine/node/plugins/plugin-copy-provider-evidence';
 export {
   isPluginCopyEvidenceRecord,
-  isPluginCopyManifest,
   isPluginCopyInstallMetadata,
-  type PluginCopyEvidence,
 } from '@canopy/execution-engine/node/plugins/plugin-copy-provider-evidence';
 import {
   CodexNotInstalledError,
@@ -17,11 +15,6 @@ import {
 import { getPluginCacheDir } from '../lib/paths';
 import { safeReadJsonAsync } from '../lib/fs-utils';
 
-/**
- * The closed evidence set one refresh judges before its sweep may reclaim.
- * Each source is judged where it is read. Codex starts unread, so a refresh
- * that never judged a listing cannot admit; any other unknown taints it.
- */
 export interface PluginCopySweepEvidence {
   codex: 'unread' | 'complete' | 'absent' | 'unknown';
   tainted: boolean;
@@ -51,7 +44,6 @@ export function taintPluginCopyEvidence(): void {
   if (evidence) evidence.tainted = true;
 }
 
-/** The single admission check for every sweep entry point. */
 export function admitsPluginCopySweep(): boolean {
   const evidence = openEvidence();
   return (
@@ -72,7 +64,6 @@ export const {
 } = reader;
 const { judgesCodexListingComplete } = reader;
 
-/** Evidence shape checks must not discard values legacy readers tolerated. */
 export async function readPluginCopyJsonWithRecovery<T>(
   file: string,
   accepts: (value: unknown) => value is T,
@@ -82,15 +73,10 @@ export async function readPluginCopyJsonWithRecovery<T>(
   return evidence.state === 'unknown' ? safeReadJsonAsync<T>(file) : null;
 }
 
-/** A failed probe cannot confirm absence. */
 async function isCodexExecutableFreshlyAbsent(): Promise<boolean> {
   return !(await probeCodexExecutableInstalled().catch(() => true));
 }
 
-/**
- * Absence is judged again before deleting: a Codex CLI restored since its
- * listing failed may hold registrations no listing reported.
- */
 export async function reconfirmsPluginCopyProviderAbsence(): Promise<boolean> {
   const evidence = openEvidence();
   if (evidence?.codex !== 'absent') return true;
@@ -99,11 +85,6 @@ export async function reconfirmsPluginCopyProviderAbsence(): Promise<boolean> {
   return false;
 }
 
-/**
- * The admission recheck before each deletion: every stamped evidence file is
- * unchanged, `unchanged` holds, and an absent Codex is still absent. A failure
- * taints the refresh, so later candidates are refused without further I/O.
- */
 export async function reconfirmsPluginCopyEvidence(
   stamps: ReadonlyMap<string, string>,
   unchanged: () => Promise<boolean>,
@@ -122,9 +103,6 @@ export async function reconfirmsPluginCopyEvidence(
   return false;
 }
 
-/** Observe bounded responses before DTO reduction; failure only suppresses maintenance.
- * A missing Codex CLI is absent evidence: it runs no copy, and unknown would never reclaim.
- * The executable check caches a miss, so absence needs a fresh probe. */
 export async function readPluginCopyProviderEvidence<
   T extends { marketplaceLoadErrors: readonly unknown[] },
 >(
@@ -143,7 +121,6 @@ export async function readPluginCopyProviderEvidence<
     throw error;
   }
   observePluginCopyReferences(response, getPluginCacheDir());
-  // Unknown is sticky: later responses cannot restore it, so skip their reads.
   if (evidence && evidence.codex !== 'unknown') {
     if (
       !(await judgesCodexListingComplete(

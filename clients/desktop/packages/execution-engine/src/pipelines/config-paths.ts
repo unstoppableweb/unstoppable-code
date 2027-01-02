@@ -12,7 +12,11 @@ import { getGitExecutableDetectionMode } from '@canopy/protocol/git-executable';
 import { BRAND } from '@canopy/brand/current';
 import { getBrandEnv } from '../brand/env';
 import { sanitizeEnvVars } from '../lib/mcp-security';
-import { stripAgentSecretValues } from '../lib/agent-secret-values-env';
+import {
+  PROJECT_ACTIONS_FOLDER,
+  PROJECT_PIPELINES_FOLDER,
+} from '../lib/project-config-folders';
+import { stripHostChildEnvironment } from '@canopy/core-runtime/user-environment';
 import { getCanopyDataDir, getCanopyRuntimeMode } from '../canopy-paths';
 import { findExecutableOnPath } from '../node/lib/path-lookup';
 import { applyLocalOnlyChildEnv } from '../node/local-only-build';
@@ -20,19 +24,12 @@ import { applyLoopbackProxyBypass } from '../node/loopback-proxy-bypass';
 import type { ResolveEnvironmentRequest } from '../types/user-environment';
 import type { SecureStorageFailureCode } from '../types/secure-storage';
 
-const LOGIN_SHELL_PATH_TTL_MS = 5 * 60_000; // 5 minutes
+const LOGIN_SHELL_PATH_TTL_MS = 5 * 60_000;
 const MACOS_DEFAULT_PATH = '/usr/bin:/bin:/usr/sbin:/sbin';
 const LINUX_DEFAULT_PATH =
   '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin';
 const LINUX_PATH_MARKER = '__CANOPY_LOGIN_PATH__';
 
-/**
- * Env marker stamped on the result of `getEnhancedEnv()` in any process that
- * actually injects user-configured environment variables (i.e. the Electron
- * main process). Descendants inherit this marker and short-circuit their own
- * `getEnhancedEnv()` call so they never re-read or re-decrypt the persisted
- * file — the values are already in their `process.env`.
- */
 export const CANOPY_ENV_ENHANCED_MARKER = 'CANOPY_ENV_ENHANCED';
 
 let cachedLoginShellPath: string | undefined;
@@ -44,14 +41,6 @@ type UserEnvironmentInjector = (
 ) => Record<string, string>;
 let userEnvironmentInjector: UserEnvironmentInjector | null = null;
 
-/**
- * Secrets injector — like {@link userEnvironmentInjector} but reserved for
- * Canopy-managed credentials (e.g. the GitHub PAT exposed as `GH_TOKEN`).
- * Callers can opt out via {@link GetEnhancedEnvOptions.includeCanopySecrets}
- * so flows that deliberately need to bypass Canopy-injected credentials
- * (e.g. running `gh auth login` interactively) can do so without affecting
- * user-set environment variables.
- */
 type SecretsEnvInjector = () => Record<string, string>;
 let secretsEnvInjector: SecretsEnvInjector | null = null;
 
@@ -59,11 +48,6 @@ function withExeOnWindows(name: string): string {
   return hostOperatingSystem() === 'win32' ? `${name}.exe` : name;
 }
 
-/**
- * Tools every bundled target stages in its `bin/` directory. Codex finds
- * `codex-code-mode-host` beside its own executable, so the host has no
- * override of its own and always follows the resolved Codex.
- */
 export const BUNDLED_BINARY_MEMBERS = [
   'claude',
   'codex',
@@ -75,7 +59,6 @@ export const BUNDLED_BINARY_MEMBERS = [
 
 export type BundledBinaryMember = (typeof BUNDLED_BINARY_MEMBERS)[number];
 
-/** Recognize only bare host command names, preserving explicit paths. */
 export function getBundledBinaryMember(
   command: string,
 ): BundledBinaryMember | undefined {
@@ -84,15 +67,6 @@ export function getBundledBinaryMember(
   );
 }
 
-/**
- * - `override`: an explicit environment override, used as given.
- * - `bundled`: the staged file exists in the bundled `bin/` directory.
- * - `missing`: the bundle promises the member but the file is absent; `path`
- *   is where it was expected.
- * - `host-fallback`: macOS/Windows development only; a PATH install replaces
- *   a staged provider that is not there yet.
- * - `unbundled`: the platform has no bundled target; `path` is the bare name.
- */
 export type BundledBinaryStatus =
   | 'override'
   | 'bundled'
@@ -106,7 +80,6 @@ export interface BundledBinaryResolution {
   path: string;
 }
 
-/** Resolve an unbundled CLI without substituting for an explicit invalid override. */
 export async function resolveInstalledBinaryPath(
   names: readonly string[],
   env: NodeJS.ProcessEnv,
@@ -130,7 +103,6 @@ export async function resolveInstalledBinaryPath(
   return undefined;
 }
 
-/** A resolved path before the bundled file's existence has been checked. */
 interface BundledBinaryLocation {
   source: 'override' | 'bundle' | 'host-fallback' | 'unbundled';
   path: string;
@@ -167,14 +139,6 @@ export function getBundledBinaryOverride(
   );
 }
 
-/**
- * Dev worktrees on macOS and Windows can resolve `.cache/bin` before host
- * binaries are staged, so a missing staged provider falls back to a PATH
- * install. It is resolved to an absolute path so Windows never searches the
- * user-controlled spawn cwd for an unqualified executable name. Bundled Linux
- * targets report the missing member instead: a host install would mask a broken
- * staging step with a provider the bundle does not pin.
- */
 function findDevHostProviderFallback(
   executableName: string,
   bundledPath: string,
@@ -229,7 +193,6 @@ function locateBundledBinary(
     : { source: 'bundle', path: bundledPath };
 }
 
-/** Resolves a promised bundle member and reports where the path came from. */
 export function resolveBundledBinary(
   member: BundledBinaryMember,
   options?: { probeOnly: boolean },
@@ -245,7 +208,6 @@ export function resolveBundledBinary(
   };
 }
 
-/** Promised bundle members whose staged file is absent. */
 export function listMissingBundledBinaries(): BundledBinaryResolution[] {
   return BUNDLED_BINARY_MEMBERS.map((member) =>
     resolveBundledBinary(member),
@@ -263,8 +225,6 @@ function getTrimmedEnvVar(name: string): string | undefined {
 }
 
 function getBundledResourcesDirOverride(): string | undefined {
-  // The packaged CLI also supplies its extraction cache here; this is not a
-  // test-only data-root override.
   const overridePath = getBrandEnv(process.env, 'BUNDLED_RESOURCES_DIR');
   if (!overridePath || !path.isAbsolute(overridePath)) {
     return undefined;
@@ -279,8 +239,7 @@ function getPipelineBundledBinDirOverride(): string | undefined {
     getBrandEnv(process.env, 'CODEX_BINARY_PATH') ??
     getBrandEnv(process.env, 'GH_BINARY_PATH') ??
     getBrandEnv(process.env, 'RTK_BINARY_PATH') ??
-    getBrandEnv(process.env, 'RG_BINARY_PATH') ??
-    getBrandEnv(process.env, 'DICTATE_BINARY_PATH');
+    getBrandEnv(process.env, 'RG_BINARY_PATH');
 
   if (!overridePath || !path.isAbsolute(overridePath)) {
     return undefined;
@@ -292,7 +251,6 @@ function getPipelineBundledBinDirOverride(): string | undefined {
 let loginShellPathRefreshInFlight: Promise<void> | null = null;
 let loginShellPathGeneration = 0;
 
-/** Supported Linux desktops share the Git detector's login-shell resolution. */
 export function isLinuxLoginShellPathSupported(): boolean {
   return (
     getGitExecutableDetectionMode(hostOperatingSystem() ?? '', process.arch) ===
@@ -307,11 +265,6 @@ function getLoginShellPathFallback(): string {
   );
 }
 
-/**
- * Environment for short-lived Linux probes (the login shell, `git --version`):
- * a copy of `process.env` without loader, startup-file or Node injection
- * variables. Never mutates `process.env`.
- */
 export function getLinuxProbeEnv(): Record<string, string> {
   const env: Record<string, string> = {};
   for (const [key, value] of Object.entries(process.env)) {
@@ -338,11 +291,6 @@ export function getLinuxProbeEnv(): Record<string, string> {
 
 let loginShellProbe: LoginShellProbe = execFileLoginShellProbe;
 
-/**
- * Runs login-shell lookups through a host's execution host port, so they
- * launch like its other execution children. Without one (the CLI), lookups
- * use an unreferenced `execFile`. `undefined` restores that default.
- */
 export function setLoginShellProbe(probe: LoginShellProbe | undefined): void {
   loginShellProbe = probe ?? execFileLoginShellProbe;
 }
@@ -403,10 +351,6 @@ async function getLinuxAccountShell(
     : undefined;
 }
 
-/**
- * The real-UID account shell for Linux x64/arm64 terminals, via the same bounded
- * `getent` lookup the login-shell PATH probe uses. Never rejects.
- */
 export async function resolveLinuxAccountShell(): Promise<string | undefined> {
   if (!isLinuxLoginShellPathSupported()) return undefined;
   try {
@@ -422,7 +366,6 @@ async function resolveLinuxLoginShellPath(
   const env = getLinuxProbeEnv();
   const shell = process.env.SHELL?.trim() || (await getLinuxAccountShell(env));
   if (generation !== loginShellPathGeneration) return undefined;
-  // A broken default/profile must not bypass executable validation for Bash.
   const candidates =
     shell && shell !== '/bin/bash' ? [shell, '/bin/bash'] : ['/bin/bash'];
   for (const candidate of candidates) {
@@ -438,8 +381,6 @@ async function resolveLinuxLoginShellPath(
     );
     if (generation !== loginShellPathGeneration) return undefined;
     if (output === undefined) continue;
-    // Startup output need not end with a newline. Never trust the final noise
-    // line; quoted PATH preserves unexported values and Fish's colon joining.
     const markerAt = output.lastIndexOf(LINUX_PATH_MARKER);
     if (markerAt < 0) continue;
     const value = output
@@ -483,7 +424,6 @@ function startLoginShellPathRefresh(): Promise<void> {
       if (stdout === undefined) {
         cachedLoginShellPath = cachedLoginShellPath ?? fallback;
       } else {
-        // Take the last non-empty line to skip any motd / shell init output
         const lines = stdout
           .split('\n')
           .filter((line) => line.trim().length > 0);
@@ -496,26 +436,6 @@ function startLoginShellPathRefresh(): Promise<void> {
   return loginShellPathRefreshInFlight;
 }
 
-/**
- * Resolve the full login-shell PATH on macOS and Linux x64/arm64. Linux validates
- * the configured/account shell and probes marked output, with a Bash fallback.
- * Desktop launchers (Finder/Dock or GNOME) can supply a minimal inherited
- * PATH. Running the
- * user's login shell and reading its PATH variable picks up
- * Homebrew, nvm, pyenv, and other tool-manager additions. Printing the quoted
- * shell variable also preserves an unexported PATH, while Fish joins its path
- * list with colons. The fixed printf format preserves literal backslashes.
- * Keep exec so logout output cannot replace the captured PATH.
- *
- * The interactive login shell can take multiple seconds with heavy shell
- * init, so resolution is stale-while-revalidate: this function NEVER blocks.
- * Expired cache entries are returned immediately while a background refresh
- * updates the cache for later callers; before the first resolution completes
- * it returns the process PATH fallback. Call {@link prewarmLoginShellPath}
- * early at app startup so the cache is warm before the first spawn needs it.
- *
- * Other platforms retain process.env.PATH without probing.
- */
 export function getLoginShellPath(): string {
   if (hostOperatingSystem() !== 'darwin' && !isLinuxLoginShellPathSupported()) {
     return process.env.PATH ?? '';
@@ -537,14 +457,6 @@ export function getLoginShellPathSnapshot(): string {
   return cachedLoginShellPath ?? getLoginShellPathFallback();
 }
 
-/**
- * Kick off (and await) the initial login-shell PATH resolution. Intended for
- * app startup so the first terminal/agent spawn sees the full user PATH
- * instead of the inherited fallback. `force` also refreshes a fresh cache, for
- * an explicit user recheck after installing a tool; it shares an in-flight
- * probe and keeps the previous value if the probe fails. No-op outside macOS
- * and supported Linux desktops.
- */
 export async function prewarmLoginShellPath(options?: {
   force?: boolean;
 }): Promise<void> {
@@ -561,7 +473,6 @@ export async function prewarmLoginShellPath(options?: {
   await startLoginShellPathRefresh();
 }
 
-/** @internal — exposed for testing only */
 export function resetLoginShellPathCache(): void {
   loginShellPathGeneration += 1;
   cachedLoginShellPath = undefined;
@@ -569,32 +480,15 @@ export function resetLoginShellPathCache(): void {
   loginShellPathRefreshInFlight = null;
 }
 
-/**
- * Register the source of user-configured environment variables.
- *
- * Only the Electron main process should register an injector — it has access
- * to `safeStorage` to decrypt the persisted on-disk file. Descendants (action
- * subprocesses, helper agents, SEA CLI launched from the app) inherit the
- * already-merged env via the `CANOPY_ENV_ENHANCED` marker and never need to
- * decrypt anything.
- *
- * Pass `null` to unregister (used by tests).
- */
 export function registerUserEnvironmentInjector(
   injector: UserEnvironmentInjector | null,
 ): void {
   userEnvironmentInjector = injector;
-  // A replaced injector has not thrown yet.
   noteSpawnEnvironmentInjectorOutcome('user-environment', false);
 }
 
-/** A spawn environment part an injector failed to supply. */
 export type SpawnEnvironmentSource = 'github-pat' | 'user-environment';
 
-/**
- * Allowlisted reason an injector could not supply its part. Never carries a
- * value, message, path or native diagnostic.
- */
 export type SpawnEnvironmentFailureCode =
   | Extract<
       SecureStorageFailureCode,
@@ -609,11 +503,9 @@ export type SpawnEnvironmentFailureCode =
 export interface SpawnEnvironmentFailure {
   readonly source: SpawnEnvironmentSource;
   readonly code: SpawnEnvironmentFailureCode;
-  /** True for the first report attempt of this failure episode. */
   readonly firstAttempt: boolean;
 }
 
-/** Returns true only when the failure was recorded by the host's sink. */
 export type SpawnEnvironmentFailureReporter = (
   failure: SpawnEnvironmentFailure,
 ) => boolean;
@@ -622,20 +514,10 @@ const SPAWN_ENVIRONMENT_REPORT_RETRY_MS = 60_000;
 const SPAWN_ENVIRONMENT_REPORTS_PER_SOURCE_MAX = 10;
 
 interface SpawnEnvironmentFailureState {
-  /** A report for the current episode was recorded. */
   reported: boolean;
-  /** A report was attempted in the current episode. */
   attempted: boolean;
-  /**
-   * When the last unrecorded report was attempted. Kept across episodes, so
-   * a source that alternates between failing and working cannot retry sooner.
-   */
   lastUnrecordedAttemptAt: number | null;
   recordedReports: number;
-  /**
-   * The registered injector's last call threw. A read it completed first is
-   * not a success, so it does not end the episode.
-   */
   injectorThrowing: boolean;
 }
 
@@ -659,21 +541,12 @@ const spawnEnvironmentFailureStates: Record<
   'user-environment': initialSpawnEnvironmentFailureState(),
 };
 
-/**
- * Register the host sink for spawn environment injector failures. Only the
- * Electron main process registers one. Pass `null` to unregister.
- */
 export function registerSpawnEnvironmentFailureReporter(
   reporter: SpawnEnvironmentFailureReporter | null,
 ): void {
   spawnEnvironmentFailureReporter = reporter;
 }
 
-/**
- * Note that `source` could not supply its part of a spawn environment. Reports
- * once per failure episode: an unrecorded report is retried at most once per
- * minute, and recorded reports are capped per source per process.
- */
 export function noteSpawnEnvironmentFailure(
   source: SpawnEnvironmentSource,
   code: SpawnEnvironmentFailureCode,
@@ -689,7 +562,6 @@ export function noteSpawnEnvironmentFailure(
   const now = Date.now();
   if (state.lastUnrecordedAttemptAt !== null) {
     const sinceUnrecorded = now - state.lastUnrecordedAttemptAt;
-    // A wall clock set backwards must not hold the retry off indefinitely.
     if (
       sinceUnrecorded >= 0 &&
       sinceUnrecorded < SPAWN_ENVIRONMENT_REPORT_RETRY_MS
@@ -698,21 +570,17 @@ export function noteSpawnEnvironmentFailure(
   }
   const firstAttempt = !state.attempted;
   state.attempted = true;
-  // Set before the call, so a reporter that spawns cannot re-enter.
   state.lastUnrecordedAttemptAt = now;
   let recorded = false;
   try {
     recorded = reporter({ source, code, firstAttempt });
-  } catch {
-    // Reporting is diagnostic; it never breaks the spawn being prepared.
-  }
+  } catch {}
   if (!recorded) return;
   state.lastUnrecordedAttemptAt = null;
   state.reported = true;
   state.recordedReports += 1;
 }
 
-/** Note that `source` supplied its part again, ending a failure episode. */
 export function noteSpawnEnvironmentSuccess(
   source: SpawnEnvironmentSource,
 ): void {
@@ -722,7 +590,6 @@ export function noteSpawnEnvironmentSuccess(
   state.attempted = false;
 }
 
-/** Record whether `source`'s injector threw on the call that just ended. */
 function noteSpawnEnvironmentInjectorOutcome(
   source: SpawnEnvironmentSource,
   threw: boolean,
@@ -748,19 +615,10 @@ function getUserEnvironmentForSpawn(
   return environment;
 }
 
-/**
- * Register the source of Canopy-managed secret environment variables (e.g.
- * the encrypted GitHub PAT exposed as `GH_TOKEN`). Only the Electron main
- * process should register an injector. Descendants inherit the merged env
- * via {@link CANOPY_ENV_ENHANCED_MARKER}.
- *
- * Pass `null` to unregister (used by tests).
- */
 export function registerSecretsEnvInjector(
   injector: SecretsEnvInjector | null,
 ): void {
   secretsEnvInjector = injector;
-  // A replaced injector has not thrown yet.
   noteSpawnEnvironmentInjectorOutcome('github-pat', false);
 }
 
@@ -822,7 +680,6 @@ function findDevResourcesDir(startPath: string): string | undefined {
 }
 
 function getDevResourcesDir(): string {
-  // Source runs are now dev under Jest; preserve its committed-resource preference.
   const workspaceResourcesDir =
     process.env.JEST_WORKER_ID !== undefined
       ? findWorkspaceResourcesDirFallback(process.cwd())
@@ -851,15 +708,6 @@ function hasBundledResources(candidateDir: string): boolean {
   );
 }
 
-/**
- * Walks up from `startPath` looking only for the committed workspace
- * resources directory (`packages/desktop-shared/resources`), deliberately
- * skipping the per-brand `.cache/brand/<id>/resources` mirror that
- * {@link findDevResourcesDir} prefers. Used for source runs under Jest and as
- * a Jest-only last-resort fallback for non-dev runtimes, whose resource
- * lookups would otherwise resolve relative to the Node executable. This keeps
- * tests independent of whether `brand:prepare` has generated a brand mirror.
- */
 function findWorkspaceResourcesDirFallback(
   startPath: string,
 ): string | undefined {
@@ -885,7 +733,6 @@ function findWorkspaceResourcesDirFallback(
 }
 
 function getBundledResourcesDir(): string {
-  // Source runs are dev even under NODE_ENV=test; keep explicit fixture roots.
   const overridePath = getBundledResourcesDirOverride();
   if (overridePath) {
     return overridePath;
@@ -909,10 +756,6 @@ function getBundledResourcesDir(): string {
     return parentDir;
   }
 
-  // Jest-only last resort for non-dev runtimes: avoid resolving relative to
-  // the Node executable. The gate is deliberately narrow — a real SEA CLI
-  // run manually from a repo checkout must NOT
-  // silently pick up the source tree and mask a broken staging step.
   if (process.env.JEST_WORKER_ID !== undefined) {
     const workspaceResourcesDir = findWorkspaceResourcesDirFallback(
       process.cwd(),
@@ -937,55 +780,23 @@ export function getBundledPipelinesDir(): string {
   return path.join(getBundledResourcesDir(), 'pipelines');
 }
 
-/**
- * CLI-only escape hatch for {@link getBundledCodeGraphDir}. The desktop CLI's
- * `initEmbeddedResources()` (`apps/desktop-cli/src/index.ts`) unconditionally
- * extracts embedded actions/pipelines content and points `BUNDLED_RESOURCES_DIR`
- * at that extraction cache for the lifetime of the process — see
- * `packages/desktop-shared/src/node/pipelines/embedded-resources.ts`. Code-graph
- * wasm/query resources are deliberately NOT routed through that string-embed
- * pipeline (binary wasm would corrupt through a UTF-8 round trip), so once the
- * override is set, `getBundledResourcesDir()`'s override branch always wins
- * and the plain `<bundled resources dir>/code-graph` join below would resolve
- * to the extraction cache — which never contains a `code-graph` subdirectory.
- *
- * `scripts/build-cli.mjs` stages the real `code-graph/` resource directory
- * into `resources/code-graph/` beside EVERY built CLI binary: the standalone
- * SEA build (`dist/cli/canopy`) and each `.cache/cli/<target>/` staging dir.
- * The Electron-embedded CLI copy is covered by the same layout —
- * `build.extraResources` copies `.cache/cli/<target>` wholesale into
- * `Contents/Resources/cli/`, staged `resources/code-graph/` included — so the
- * single `<execDir>/resources/code-graph` lookup below resolves for every CLI
- * distribution. It bypasses the override entirely; Electron main/renderer
- * never set the override and fall through to the general resolution
- * (`process.resourcesPath`).
- */
-function getCliStagedCodeGraphDir(): string | undefined {
-  if (isDevRuntime() || typeof process.resourcesPath === 'string') {
-    // Dev runtime and Electron main/renderer already resolve code-graph
-    // correctly through the general resolution below.
-    return undefined;
-  }
+let packagedActionsDirResolver: (() => string | undefined) | undefined;
 
-  const execDir = path.dirname(getResolvedExecPath());
-  const siblingCandidate = path.join(execDir, 'resources', 'code-graph');
-  if (existsSync(siblingCandidate)) {
-    return siblingCandidate;
-  }
-
-  return undefined;
-}
-
-export function getBundledCodeGraphDir(): string {
-  const cliStagedDir = getCliStagedCodeGraphDir();
-  if (cliStagedDir) {
-    return cliStagedDir;
-  }
-  return path.join(getBundledResourcesDir(), 'code-graph');
+export function installPackagedActionsDirResolver(
+  resolver: () => string | undefined,
+): void {
+  packagedActionsDirResolver = resolver;
 }
 
 export function getBundledActionsDir(): string {
-  return path.join(getBundledResourcesDir(), 'actions');
+  const isSettled =
+    getBundledResourcesDirOverride() !== undefined ||
+    isDevRuntime() ||
+    typeof process.resourcesPath === 'string';
+  return (
+    (isSettled ? undefined : packagedActionsDirResolver?.()) ??
+    path.join(getBundledResourcesDir(), 'actions')
+  );
 }
 
 export function getBundledPluginsDir(): string {
@@ -1063,87 +874,34 @@ export function getBundledCanopyCliPath(): string {
 }
 
 export interface GetEnhancedEnvOptions {
-  /**
-   * When `false`, omit Canopy-managed secret env vars (e.g. the PAT-derived
-   * `GH_TOKEN`) from the result. Any externally-set values present in
-   * `process.env` still pass through unchanged. Defaults to `true`.
-   *
-   * The opt-out only takes effect on the source path (Electron main). On the
-   * descendant short-circuit path the parent has already merged secrets into
-   * `process.env`, so this option is a no-op there — flows that need a
-   * secret-free spawn must run from main.
-   */
   includeCanopySecrets?: boolean;
-  /**
-   * Runtime/workspace environment to inject. `false` disables user-configured
-   * variables while still preserving Canopy's managed PATH and marker.
-   * Apply this opt-out in the source process before spawning children; a
-   * descendant that already inherited `CANOPY_ENV_ENHANCED` keeps whatever
-   * user variables the parent put in `process.env`.
-   * Omitted preserves the legacy global behavior and resolves the Canopy
-   * runtime without a workspace override.
-   */
   environment?: ResolveEnvironmentRequest | false;
 }
 
-/**
- * Chromium hands the app's own child processes its crash handler pipe through
- * this variable. A process Canopy spawns is not one of them: an Electron app
- * that an agent launches (an E2E run, a repro) would connect to the user's
- * running handler, write its crashes into the app's crash database and have
- * them reported as the app's own. Withheld here, never removed from
- * `process.env`, which the app's renderers still inherit.
- */
-const HOST_CRASH_REPORTER_PIPE_ENV = 'CHROME_CRASHPAD_PIPE_NAME';
-const CLAUDE_CODE_PLUGIN_DIRS_ENV = 'CLAUDE_CODE_PLUGIN_DIRS';
+export function filterChildEnvironment(
+  env: Record<string, string | undefined>,
+): Record<string, string | undefined> {
+  stripHostChildEnvironment(
+    env,
+    BRAND.environment.prefixes,
+    claudeModAdmissionEnabled,
+    hostOperatingSystem() === 'win32',
+  );
+  return env;
+}
 
-/** Apply the desktop Claude Mod feature-flag state to future environment copies. */
 export function setClaudeModAdmissionEnabled(enabled: boolean): void {
   claudeModAdmissionEnabled = enabled;
 }
 
-function stripHostCrashReporterPipe(
-  env: Record<string, string | undefined>,
-): Record<string, string | undefined> {
-  delete env[HOST_CRASH_REPORTER_PIPE_ENV];
-  return env;
-}
-
-function stripInheritedClaudePluginDirs(
-  env: Record<string, string | undefined>,
-): Record<string, string | undefined> {
-  if (!claudeModAdmissionEnabled) return env;
-  const copy = { ...env };
-  delete copy[CLAUDE_CODE_PLUGIN_DIRS_ENV];
-  return copy;
-}
-
-/**
- * Where the desktop main entry records the environment main started with,
- * before the bundle and its dependencies load
- * (`scripts/lib/desktop-main-entry.mjs`). Other processes record nothing.
- */
 const STARTUP_ENVIRONMENT_SLOT = Symbol.for('canopy.startupEnvironment');
 
-/**
- * Variables a library sets on this process's `process.env` when it loads.
- * The Claude Agent SDK sets `NoDefaultCurrentDirectoryInExePath=1`. This
- * process keeps it, because Node resolves the programs it spawns by this
- * process's value. A child's cmd.exe reads its own copy, though, and would
- * stop running programs from its current directory by bare name, which a
- * standalone terminal allows and builds rely on: node-pty's winpty build runs
- * `cd shared && GetCommitHash.bat`. A child gets the startup value instead.
- */
 const LIBRARY_INJECTED_ENV_NAMES = ['NoDefaultCurrentDirectoryInExePath'];
 
 let startupLibraryInjectedEnvironment:
   | { recorded: object; environment: Readonly<Record<string, string>> }
   | undefined;
 
-/**
- * The library-injected variables of the recorded startup environment. The
- * entry stub freezes its record, so they are read from it once.
- */
 function readStartupLibraryInjectedEnvironment():
   | Readonly<Record<string, string>>
   | undefined {
@@ -1178,11 +936,6 @@ function envKeysNamed(
   return Object.keys(env).filter((key) => key.toLowerCase() === lowerName);
 }
 
-/**
- * Gives `env` the startup value of each library-injected variable, except
- * one `configured` sets explicitly for spawns. Without a recorded startup
- * environment `env` keeps its values.
- */
 function restoreLibraryInjectedEnvironment(
   env: Record<string, string | undefined>,
   configured: Readonly<Record<string, string>> = {},
@@ -1197,20 +950,10 @@ function restoreLibraryInjectedEnvironment(
   return env;
 }
 
-/**
- * A relaunched or updated app inherits this process's environment and would
- * record a library-injected value as the user's own. Call this immediately
- * before handing off to the next instance.
- */
 export function restoreStartupEnvironmentForRelaunch(): void {
   restoreLibraryInjectedEnvironment(process.env);
 }
 
-/**
- * Where the desktop main entry counts writes to the `process.env` it
- * installs (`scripts/lib/desktop-main-entry.mjs`). Other processes, and a
- * `process.env` replaced after startup, are untracked and copied per call.
- */
 const ENVIRONMENT_WRITES_SLOT = Symbol.for('canopy.environmentWrites');
 
 let processEnvironmentCopy:
@@ -1221,10 +964,6 @@ let processEnvironmentCopy:
     }
   | undefined;
 
-/**
- * `process.env`, or an identical copy taken after its last tracked write.
- * Enumerating the native object dominates a spawn's environment cost.
- */
 function currentProcessEnvironment(): Readonly<
   Record<string, string | undefined>
 > {
@@ -1267,58 +1006,36 @@ export function getEnhancedEnv(
   const hasLocalInjectors =
     userEnvironmentInjector !== null || secretsEnvInjector !== null;
 
-  // Descendant short-circuit: an ancestor process already merged the user's
-  // environment variables into our `process.env`, so we just keep PATH fresh
-  // and pass through. If this process registered injectors, it is an
-  // environment source even when it inherited the marker from its own parent.
-  // A local-only build (docs/local-only-build.md) adds its child-process
-  // telemetry and update opt-outs on both return paths, after the user's
-  // values, so a user variable cannot turn them back on.
   if (process.env[CANOPY_ENV_ENHANCED_MARKER] === '1' && !hasLocalInjectors) {
     return applyLoopbackProxyBypass(
       applyLocalOnlyChildEnv(
-        stripInheritedClaudePluginDirs(
-          stripHostCrashReporterPipe(
-            stripAgentSecretValues(
-              restoreLibraryInjectedEnvironment({
-                ...currentProcessEnvironment(),
-                PATH: pathValue,
-              }),
-            ),
-          ),
+        filterChildEnvironment(
+          restoreLibraryInjectedEnvironment({
+            ...currentProcessEnvironment(),
+            PATH: pathValue,
+          }),
         ),
       ),
     );
   }
 
-  // Source path: only the Electron main process registers injectors. In every
-  // other context these return `{}` and user vars/secrets are simply absent.
   const userEnvironment =
     options.environment === false
       ? {}
       : getUserEnvironmentForSpawn(options.environment);
   const secrets = includeCanopySecrets ? getSecretsForSpawn() : {};
-  // A builtin agent action's aggregate of configured values is for that
-  // action only; nothing it spawns needs it. Stripped from the object this
-  // function already builds, so a spawn still copies the environment once.
-  // Loopback is added to NO_PROXY last, after the user's values, keeping
-  // theirs (CAN-9084).
   return applyLoopbackProxyBypass(
     applyLocalOnlyChildEnv(
-      stripInheritedClaudePluginDirs(
-        stripHostCrashReporterPipe(
-          stripAgentSecretValues(
-            restoreLibraryInjectedEnvironment(
-              {
-                ...currentProcessEnvironment(),
-                ...userEnvironment,
-                ...secrets,
-                [CANOPY_ENV_ENHANCED_MARKER]: '1',
-                PATH: pathValue,
-              },
-              userEnvironment,
-            ),
-          ),
+      filterChildEnvironment(
+        restoreLibraryInjectedEnvironment(
+          {
+            ...currentProcessEnvironment(),
+            ...userEnvironment,
+            ...secrets,
+            [CANOPY_ENV_ENHANCED_MARKER]: '1',
+            PATH: pathValue,
+          },
+          userEnvironment,
         ),
       ),
     ),
@@ -1369,12 +1086,10 @@ export function getRtkManagedEnv(): Record<string, string> {
   };
 }
 
-/** Managed Cursor CLI runtimes, one directory per pinned version. */
 export function getCursorRuntimeRootDir(): string {
   return path.join(getCanopyDataDir(), 'cursor-runtime');
 }
 
-/** Private HOME/XDG overlay the managed Cursor CLI runs against. */
 export function getCursorRuntimeStateDir(): string {
   return path.join(getCanopyDataDir(), 'cursor-runtime-state');
 }
@@ -1399,46 +1114,19 @@ export function getOpenCodeRuntimeStateDir(): string {
   return path.join(getCanopyDataDir(), 'opencode-runtime-state');
 }
 
-/**
- * Managed CLI configuration and state; never credentials
- * (docs/desktop-persistence.md). Per-chat session state uses a separate config
- * directory.
- */
 export function getCopilotRuntimeStateDir(): string {
   return path.join(getCanopyDataDir(), 'copilot-runtime-state');
 }
 
-export function getBundledDictateBinaryPath(): string {
-  const pipelineOverride = getBrandEnv(process.env, 'DICTATE_BINARY_PATH');
-  if (pipelineOverride) {
-    return pipelineOverride;
-  }
-
-  const override = getTrimmedEnvVar('DICTATE_EXECUTABLE');
-  if (override) {
-    return override;
-  }
-
-  // macOS ships the Speech framework helper and Linux the Moonshine helper
-  // (with libmoonshine.so and libonnxruntime.so.1 beside it in bin/).
-  const operatingSystem = hostOperatingSystem();
-  if (operatingSystem !== 'darwin' && operatingSystem !== 'linux') {
-    return '';
-  }
-
-  const binDir = getBundledBinDir();
-  return binDir ? path.join(binDir, BRAND.dictation.binaryName) : '';
-}
-
 export function getProjectActionsDirCandidates(repoPath: string): string[] {
   return BRAND.storage.projectConfigDirNames.map((dirName) =>
-    path.join(repoPath, dirName, 'actions'),
+    path.join(repoPath, dirName, PROJECT_ACTIONS_FOLDER),
   );
 }
 
 export function getProjectPipelinesDirCandidates(repoPath: string): string[] {
   return BRAND.storage.projectConfigDirNames.map((dirName) =>
-    path.join(repoPath, dirName, 'pipelines'),
+    path.join(repoPath, dirName, PROJECT_PIPELINES_FOLDER),
   );
 }
 

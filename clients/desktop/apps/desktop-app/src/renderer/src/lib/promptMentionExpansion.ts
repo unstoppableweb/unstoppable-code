@@ -1,28 +1,68 @@
-/**
- * Prompt-mention expansion — the send-time half of the Prompts feature.
- *
- * An `@`-mentioned prompt is EXPANDED: its markdown body replaces the pill's
- * display token in the outgoing text and the reference is dropped from the
- * outgoing `fileReferences` list, so prompt refs never reach the wire or the
- * persisted transcript. Notes/attachments pass through untouched (they stay
- * file-reference pills). One implementation covers every renderer send path:
- * ChatInput's normal / edit-save / scheduled branches and the Home
- * composer's `homeSend` (cowork sends flow through ChatInput). Portal sends
- * never reach the renderer; desktop main runs the same shared core in
- * `handlePortalChatSend` (see `main/lib/workspace-prompt-mentions.ts`).
- *
- * The expansion algorithm lives in
- * `@canopy/desktop-shared/lib/prompt-mention-expansion`; this wrapper injects
- * the renderer's prompt body reader — the path-validated
- * `workspacePromptsReadByPath` IPC (must resolve inside the workspace's
- * prompts dir). A missing/unreadable prompt leaves the pill intact so the
- * agent still sees the reference.
- */
 import type { SerializedFileReference } from '@canopy/ui-rich/types';
 import {
   expandPromptMentionsWithReader,
   isPromptMentionReference,
 } from '@canopy/desktop-shared/lib/prompt-mention-expansion';
+
+export interface PromptMentionProblem {
+  message: string;
+  retryable: boolean;
+  absolutePath: string | undefined;
+}
+
+class UnreadPromptMentionError extends Error {
+  readonly absolutePath: string;
+  readonly reason: unknown;
+
+  constructor(absolutePath: string, reason: unknown) {
+    super(reason instanceof Error ? reason.message : String(reason));
+    this.name = 'UnreadPromptMentionError';
+    this.absolutePath = absolutePath;
+    this.reason = reason;
+  }
+}
+
+export function mentionsUnreadPrompt(
+  fileReferences: readonly SerializedFileReference[],
+  absolutePath: string | undefined,
+): boolean {
+  return fileReferences.some(
+    (reference) =>
+      isPromptMentionReference(reference) &&
+      (absolutePath === undefined || reference.absolutePath === absolutePath),
+  );
+}
+
+export async function describePromptMentionProblem(
+  thrown: unknown,
+): Promise<PromptMentionProblem> {
+  const unread = thrown instanceof UnreadPromptMentionError;
+  const error = unread ? thrown.reason : thrown;
+  const absolutePath = unread ? thrown.absolutePath : undefined;
+  const failure = await import('@/lib/ipc-operation-failure').then(
+    ({ resolveIpcOperationFailure }) => resolveIpcOperationFailure(error),
+    () => undefined,
+  );
+  if (failure?.status === 'unavailable')
+    return {
+      message:
+        "Couldn't load the prompt you mentioned because the background service is unavailable.",
+      retryable: true,
+      absolutePath,
+    };
+  if (failure?.retry.kind === 'same_request')
+    return {
+      message: "Couldn't load the prompt you mentioned.",
+      retryable: true,
+      absolutePath,
+    };
+  return {
+    message:
+      "Couldn't load the prompt you mentioned. Remove it or choose it again, then send your message.",
+    retryable: false,
+    absolutePath,
+  };
+}
 
 export interface ExpandedPromptMentions {
   text: string;
@@ -45,8 +85,6 @@ export function mergePromptAwareFileReferences<
 
   for (const reference of editorFileReferences) {
     if (isPromptMentionReference(reference)) {
-      // Each prompt pill represents one replacement occurrence, even when
-      // multiple pills point at the same prompt file.
       promptReferences.push(reference);
     } else {
       mergedNonPrompt.set(reference.absolutePath, reference);
@@ -67,11 +105,15 @@ export async function expandPromptMentions(
     text,
     fileReferences,
     async (absolutePath) => {
-      const response = await window.api.workspaceItems.readPromptByPath({
-        projectId,
-        absolutePath,
-      });
-      return response.content;
+      try {
+        const response = await window.api.workspaceItems.readPromptByPath({
+          projectId,
+          absolutePath,
+        });
+        return response.content;
+      } catch (error) {
+        throw new UnreadPromptMentionError(absolutePath, error);
+      }
     },
   );
 }

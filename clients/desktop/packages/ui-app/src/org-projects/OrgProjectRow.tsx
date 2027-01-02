@@ -1,11 +1,5 @@
 'use client';
 
-// ---------------------------------------------------------------------------
-// One organization project row, shared by the Add project dialog's catalog
-// and the organization Projects settings page so both lists read the same.
-// The row is frameless: the list around it owns borders and dividers.
-// ---------------------------------------------------------------------------
-
 import {
   ControlButton,
   ProjectBrowseAvatar,
@@ -29,12 +23,6 @@ const VISIBILITY_LABEL: Record<OrgProjectRepositoryVisibility, string> = {
   INTERNAL: 'Internal',
 };
 
-/** The row's name: the GitHub repository, like GitHub's own list (CAN-3489). */
-/**
- * The list grid for rows with `columns`: text, the middle column (from `sm`
- * up), and the actions. Each column is as wide as its widest cell, so the
- * access summaries and actions line up from row to row.
- */
 export const ORG_PROJECT_ROW_COLUMNS_CLASS =
   'grid grid-cols-[minmax(0,1fr)_auto] gap-x-4 sm:grid-cols-[minmax(0,1fr)_auto_auto]';
 
@@ -46,35 +34,18 @@ function orgProjectRowName(project: OrgProjectSummary): string {
 
 export interface OrgProjectRowProps {
   readonly project: OrgProjectSummary;
-  /** Test-id prefix: `add-workspace-org-catalog` or `team-projects`. */
   readonly testIdPrefix: string;
-  /** The row's title; the repository name by default (CAN-3489). */
   readonly name?: string;
-  /**
-   * The host's session-replay block token for the name and description; ''
-   * when the host has none. A privacy marker, not styling.
-   */
   readonly replayBlock?: string;
-  /** The line under the name; the repository's GitHub description by default. */
   readonly description?: string | null;
-  /** Extra pills after the visibility pills (Archived, Hidden, Stale). */
   readonly pills?: ReactNode;
-  /** Drops the "Only you" pill when the list's heading already says it. */
   readonly hidePrivatePill?: boolean;
-  /** Leading status text of the "status · Updated …" line, or null. */
   readonly status?: string | null;
-  /** Optional column between the text and the actions (the access summary). */
   readonly middle?: ReactNode;
-  /** Right-side controls (Add / Added, or Set up / Open and the ⋯ menu). */
   readonly actions?: ReactNode;
-  /** Makes the row activatable (the settings page opens the editor). */
   readonly onActivate?: (() => void) | undefined;
   readonly disabled?: boolean;
   readonly busy?: boolean;
-  /**
-   * Lays the row on its list's grid (`ORG_PROJECT_ROW_COLUMNS_CLASS`) instead
-   * of sizing each row's columns to its own content.
-   */
   readonly columns?: boolean;
 }
 
@@ -157,7 +128,8 @@ export function OrgProjectRow({
         <div className="flex min-w-0 items-center gap-2">
           {activatable ? (
             <ControlButton
-              presentation="project-catalog-row-press"
+              presentation="card-open"
+              appearance={{ content: 'hug', corner: 'row' }}
               aria-disabled={disabled || busy || undefined}
               onClick={activate}
             >
@@ -208,14 +180,12 @@ export function OrgProjectRow({
           </div>
         )}
       </div>
-      {/* On the list grid, every row keeps its cells so columns hold. */}
       {(hasMiddle || columns) && (
         <div className="hidden shrink-0 text-xs fg-secondary sm:block">
           {middle}
         </div>
       )}
       {(hasActions || columns) && (
-        // Controls never activate the row around them.
         <div
           className="relative z-10 flex shrink-0 items-center justify-end gap-2"
           onClick={stop}

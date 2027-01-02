@@ -8,11 +8,6 @@ import { createW5RecordImageReaders } from '../w5/record-image-repositories';
 import { worktreeSavedReferencesOfRow } from '../w5/worktree-storage-keys';
 import { storageUnavailable } from './worktree-effective';
 
-// CAN-8398: core.worktree.slashCommands.list, the slash commands a
-// worktree's provider discovery saved on its W5 row, as Electron main's
-// listEditorSlashCommands read them from `core.worktree.get`. Read-only:
-// discovery is never run here.
-
 type Command = CoreWorktreeSlashCommandsListResult['commands'][number];
 
 const NONE: CoreWorktreeSlashCommandsListResult = {
@@ -28,7 +23,6 @@ const isRecord = (value: unknown): value is Record<string, unknown> =>
 const text = (value: unknown): value is string =>
   typeof value === 'string' && value.length <= TEXT_MAX;
 
-/** A saved command as main projected it; one without a name is skipped. */
 function commandOf(entry: unknown): Command | null {
   if (!isRecord(entry) || !text(entry.name)) return null;
   const { name, description, displayName, insertText } = entry;
@@ -40,7 +34,6 @@ function commandOf(entry: unknown): Command | null {
   };
 }
 
-/** The saved discovery of `discovery`, or none. */
 export function projectSlashCommandDiscovery(
   discovery: unknown,
 ): CoreWorktreeSlashCommandsListResult {

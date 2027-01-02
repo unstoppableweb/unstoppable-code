@@ -29,7 +29,6 @@ const common = {
   error: TEST_ERROR,
 } as const;
 
-/** Test-only operations; `core.test.hidden` is defined but never advertised. */
 export const CANONICAL_DEFINITIONS = {
   queries: {
     'core.test.echo': defineCanopyQuery({
@@ -65,7 +64,6 @@ export const CANONICAL_DEFINITIONS = {
       idempotency: 'inherent',
       params: z.strictObject({
         count: z.number().int().nonnegative(),
-        // Ticks sent ahead of the open reply, as the POST plus SSE legs race.
         early: z.number().int().nonnegative().optional(),
         hold: z.boolean().optional(),
         cursor: CanopyStreamCursorSchema.nullable().optional(),
@@ -74,7 +72,6 @@ export const CANONICAL_DEFINITIONS = {
         subscriptionId: z.string().min(1),
         acceptedCursor: CanopyStreamCursorSchema.nullable(),
       }),
-      // `pad` inflates encoded frames for byte-budget cases.
       item: z.strictObject({
         tick: z.number().int(),
         pad: z.string().optional(),
@@ -122,7 +119,6 @@ export type CanonicalHandlers = Record<
   (params: Record<string, unknown>) => unknown
 >;
 
-/** Thrown by a handler to answer with a typed operation error. */
 export class CanonicalCoreError extends Error {
   constructor(readonly payload: CanopyErrorPayload) {
     super(payload.message);
@@ -130,24 +126,12 @@ export class CanonicalCoreError extends Error {
 }
 
 export interface CanonicalCoreServer {
-  /** Every request the core received, initialize included. */
   readonly requests: readonly CanopyJsonRpcRequest[];
-  /** Settles when the connection closes. */
   readonly done: Promise<void>;
-  /** Sends the next item of an open stream; the core keeps one sequence. */
   emit(subscriptionId: string, item: unknown): Promise<void>;
-  /** Ends an open stream as completed at its last cursor. */
   end(subscriptionId: string): Promise<void>;
 }
 
-/**
- * Plays a canonical core on `server`: answers `core.runtime.initialize`
- * (overridable by a handler) and runs handlers concurrently, so replies can
- * land out of order. Serves `core.test.ticks` after any handler for it, which
- * may throw, return a replacement open result, or return nothing: `early`
- * ticks precede the open reply and `count` follow it, then an end unless
- * `hold` is set.
- */
 export function serveCanonicalCore(
   server: CanopyFramedConnection,
   handlers: CanonicalHandlers,
@@ -156,7 +140,6 @@ export function serveCanonicalCore(
   const initialize = options.initialize ?? canonicalInitializeResult();
   const { daemonEpoch } = initialize.runtime;
   const requests: CanopyJsonRpcRequest[] = [];
-  /** The last cursor sequence of each open `core.test.ticks` subscription. */
   const streams = new Map<string, number>();
   let sequence = 0;
   const send = (message: CanopyJsonRpcMessage): Promise<void> =>

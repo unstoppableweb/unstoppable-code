@@ -1,5 +1,3 @@
-// Audit day files, retention cutoffs and entry ordering. Day files are named
-// by UTC day (`YYYY-MM-DD.jsonl`).
 import type { AgentAuditEntry } from '@canopy/protocol/observability';
 
 export interface AuditDayWindow {
@@ -26,10 +24,6 @@ function readIsoDayPrefix(value: string | undefined): string | undefined {
   return Number.isFinite(timestamp) ? day : undefined;
 }
 
-/**
- * The start of the day a retention file or directory is named for, or null
- * when the name is not a calendar date. Retention never deletes such a name.
- */
 export function retainedDayStartTime(day: string): number | null {
   if (!/^\d{4}-\d{2}-\d{2}$/.test(day)) return null;
   const time = Date.parse(`${day}T00:00:00.000Z`);

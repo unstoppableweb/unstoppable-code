@@ -1,18 +1,3 @@
-// Browser Remote Control over the direct device-relay protocol (CAN-5985),
-// end to end: real Chromium pages on the web app's `/chat`, the real web
-// server and Postgres, the real relay and the E2E desktop. The page loads the
-// production connection owner the way the app does (`new SharedWorker(new
-// URL(...))` through the Next bundler; the leader tab's dedicated worker when
-// SharedWorker is missing), and every key, handshake and frame uses the
-// browser's own WebCrypto, IndexedDB and compression. Test-driven protocol
-// clients present browser credentials directly to prove the desktop refuses
-// what a browser must not do, and other accounts' devices.
-//
-// The page never exposes the owner. Its state is read by teeing the tab's
-// own MessagePort (an init script wraps the SharedWorker constructor and
-// records what the owner posts), the relay's logs show its connections, and
-// Chrome DevTools reaches the SharedWorker only to shorten the five-minute
-// hidden-tab timer.
 import { execFileSync } from 'node:child_process';
 import { createHash, createHmac, randomBytes, randomUUID } from 'node:crypto';
 import {
@@ -52,6 +37,7 @@ import {
   readChatStorageMessages,
   readChatStorageTabs,
 } from '../readChatStorage.mjs';
+import { windowSendStamp } from '../canopyApp.mjs';
 import { startDeviceRelay } from './relay.mjs';
 import {
   answerDesktopPairingPrompt,
@@ -70,25 +56,21 @@ test.describe.configure({ mode: 'serial' });
 
 const PROJECT_NAME = 'TypeScript pnpm Vite';
 const WORKSPACE_ID = 'demo-ts-pnpm-vite';
-/** The demo worktree's name; seeded files are stored under it. */
 const WORKTREE_NAME = 'demo-main';
-/** The desktop's refusal for a channel outside the controller's profile. */
 const HOST_PROFILE_REFUSAL =
   /is not available while controlling another computer/;
-/** Low enough that one spare account can fill it with test devices. */
 const RELAY_DEVICE_CAP = 8;
 const OWNER_SHARED_WORKER = 'canopy-remote-control';
 const HIDDEN_DISCONNECT_MS = 5 * 60_000;
 const NOTICE = '[data-testid="chat-direct-remote-control-notice"]';
 const POLL = { timeout: 30_000, intervals: [250, 500, 1_000] };
-/** Seeded on the desktop for the panel rows case. */
+const TURN_START_POLL = { ...POLL, timeout: 90_000 };
 const SEEDED_PLAN = { id: 'direct-web-plan', title: 'Direct web seeded plan' };
 const SEEDED_PIPELINE = {
   id: 'direct-web-pipeline',
   name: 'Direct web seeded pipeline',
   output: 'DIRECT_PIPELINE_RAN',
 };
-/** A finished manual hook run in the worktree's hook run ledger. */
 const SEEDED_HOOK_RUN = {
   runId: 'direct-web-hook-run',
   triggerName: 'worktree:precommit:failure',
@@ -96,12 +78,6 @@ const SEEDED_HOOK_RUN = {
   output: 'DIRECT_HOOK_RAN',
 };
 
-/**
- * Seeds a finished hook run where the desktop's hook run ledger keeps it
- * (`hook-invocations/<runId>/meta.json` and `output.log` under the
- * worktree's data directory). A manual run needs a pull request snapshot,
- * which this harness has none of.
- */
 function seedHookRun(userDataDir) {
   const dir = path.join(
     userDataDir,
@@ -154,23 +130,11 @@ let desktop = null;
 let userA = null;
 let userB = null;
 let userC = null;
-/** The link-paired browser profile that most cases drive. */
 let primary = null;
-/** The code-paired browser profile, on its own session, signed out later. */
 let secondary = null;
-/** The reply in the chat the primary page has open, stored on the desktop. */
 let openChatReply = null;
-/** The desktop's public key, as a paired controller pins it. */
 let hostPublicKey = null;
 
-// ---------------------------------------------------------------------------
-// Browser profiles
-// ---------------------------------------------------------------------------
-
-/**
- * Records every message the owner posts to this tab's own SharedWorker port,
- * without opening another port: the tab's state as the owner reports it.
- */
 function teeOwnerPort(sharedWorkerName) {
   const messages = [];
   Object.defineProperty(window, '__directOwner', {
@@ -196,11 +160,6 @@ function teeOwnerPort(sharedWorkerName) {
   });
 }
 
-/**
- * A fresh browser profile (its own IndexedDB, so its own Remote Control
- * identity) signed in with `cookie`. `leaderTab` removes SharedWorker so the
- * owner runs in the leader tab's dedicated worker.
- */
 async function openProfile(cookie, { leaderTab = false } = {}) {
   const context = await browser.newContext({
     baseURL: REMOTE_CONTROL_WEB_ORIGIN,
@@ -212,9 +171,6 @@ async function openProfile(cookie, { leaderTab = false } = {}) {
   }
   await context.addInitScript(teeOwnerPort, OWNER_SHARED_WORKER);
   await context.addCookies([cookie]);
-  // Portal transport traffic: pairing by code and the per-session routes
-  // (state, commands, events, chat history, files). The session status read
-  // and the synced desktop inventory read carry no remote work.
   const remoteControlRequests = [];
   context.on('request', (request) => {
     const { pathname } = new URL(request.url());
@@ -255,8 +211,6 @@ async function waitForOwnerState(page, predicate, label) {
       )
       .toBe(true);
   } catch (cause) {
-    // expect.poll does not call a function `message`, so a failure would
-    // print that function's source. Attach the browser's last owner state.
     throw new Error(`${label}; last=${JSON.stringify(last)}`, { cause });
   }
   return last;
@@ -280,7 +234,6 @@ async function setTabVisible(page, visible) {
   }, visible);
 }
 
-/** Chrome's target ID for this context's SharedWorker owners. */
 async function sharedWorkerTargets(cdp, page) {
   const pageSession = await page.context().newCDPSession(page);
   try {
@@ -296,7 +249,6 @@ async function sharedWorkerTargets(cdp, page) {
   }
 }
 
-/** Evaluates `expression` inside one worker target over the browser session. */
 async function evaluateInTarget(cdp, targetId, expression) {
   const { sessionId } = await cdp.send('Target.attachToTarget', {
     targetId,
@@ -331,10 +283,6 @@ async function evaluateInTarget(cdp, targetId, expression) {
   }
 }
 
-// ---------------------------------------------------------------------------
-// Accounts and the desktop
-// ---------------------------------------------------------------------------
-
 async function externalIdOf(userId) {
   return withRemoteControlDbClient(async (client) => {
     const result = await client.query(
@@ -345,7 +293,6 @@ async function externalIdOf(userId) {
   });
 }
 
-/** Another signed-in session for the same account (its own cookie). */
 async function seedSessionCookie(userId) {
   const token = randomBytes(32).toString('hex');
   await withRemoteControlDbClient((client) =>
@@ -376,7 +323,6 @@ async function browserControllers() {
   );
 }
 
-/** Records the desktop's pairing events from here on. */
 async function recordDesktopPairingEvents() {
   await desktop.window.evaluate(() => {
     window.__directWebPairingEvents = [];
@@ -392,11 +338,6 @@ function desktopPairingEvents() {
   return desktop.window.evaluate(() => window.__directWebPairingEvents ?? []);
 }
 
-/**
- * The desktop's pairing link, on the harness web origin. The desktop builds
- * it from its cloud base (the server's loopback address); the seeded browser
- * session lives on `localhost`, the same server.
- */
 function webPairingLink(link) {
   expect(
     link.startsWith(
@@ -424,7 +365,6 @@ async function forgetController(deviceId) {
   );
 }
 
-/** The demo worktree's UUID, the ID callers name it by. */
 function demoWorktreeId() {
   return seededWorktreeIdentity(
     desktop.userDataDir,
@@ -433,7 +373,6 @@ function demoWorktreeId() {
   ).id;
 }
 
-/** Where the demo worktree's chats are stored: its name, as seeded. */
 function demoStorageKey() {
   return seededWorktreeIdentity(
     desktop.userDataDir,
@@ -446,7 +385,16 @@ function demoWorkspaceRoot() {
   return path.join(desktop.userDataDir, 'workspaces', WORKSPACE_ID);
 }
 
-/** Everything stored in the demo worktree's chats on the desktop. */
+function worktreeChatIdWith(text) {
+  const root = demoWorkspaceRoot();
+  const storageKey = demoStorageKey();
+  return readChatStorageTabs(root, storageKey).tabs.find((tab) =>
+    JSON.stringify(
+      readChatStorageMessages(root, storageKey, tab.id) ?? [],
+    ).includes(text),
+  )?.id;
+}
+
 function worktreeChatText() {
   const root = demoWorkspaceRoot();
   const storageKey = demoStorageKey();
@@ -473,20 +421,12 @@ async function releaseMockBarrier(key, name) {
   });
 }
 
-/**
- * The open chat's composer. Each chat tab keeps its own panel mounted, so
- * only the visible composer is the open chat's.
- */
 function composer(page) {
   return page
     .locator('[data-testid="remote-control-chat-composer"]:visible')
     .first();
 }
 
-/**
- * Opens the desktop's demo worktree from the sidebar, ready to chat. The row
- * is found by name; its `data-worktree-id` is the worktree's UUID.
- */
 async function openWorktree(page) {
   await page
     .locator(`[data-worktree-name="${WORKTREE_NAME}"]`)
@@ -495,33 +435,72 @@ async function openWorktree(page) {
   await expect(composer(page)).toBeVisible({ timeout: 60_000 });
 }
 
-/** A mock provider reply for one prompt carrying a fresh marker. */
-async function registerChatReply(label) {
+async function registerChatReplies(label, count) {
   const marker = `Canopy-CDIRECT${label}${randomBytes(4).toString('hex')}`;
-  const reply = `Direct ${label.toLowerCase()} reply ${randomBytes(3).toString('hex')}`;
+  const replies = Array.from(
+    { length: count },
+    () =>
+      `Direct ${label.toLowerCase()} reply ${randomBytes(3).toString('hex')}`,
+  );
   await registerScenario(DEFAULT_MOCK_BASE_URL, marker, {
-    llm: { steps: [{ text: reply, stopReason: 'end_turn' }] },
+    llm: { steps: replies.map((text) => ({ text, stopReason: 'end_turn' })) },
   });
-  return { prompt: `[${marker}] Reply over direct.`, reply };
+  return { prompt: `[${marker}] Reply over direct.`, replies };
 }
 
-/**
- * Opens a new chat in the open worktree. The worktree opens on the desktop's
- * existing chats, and the mock provider answers the first marker in a chat's
- * history, so each later turn gets its own chat.
- */
+async function registerChatReply(label) {
+  const { prompt, replies } = await registerChatReplies(label, 1);
+  return { prompt, reply: replies[0] };
+}
+
 async function openNewChat(page) {
   await page.locator('[data-testid^="panel-add-tab-"]').first().click();
-  await page.getByRole('menuitem', { name: 'New chat' }).click();
   await expect(
     page.locator(':text("What should we work on?"):visible').first(),
   ).toBeVisible({ timeout: 30_000 });
 }
 
-/**
- * Sends `text` from the page's composer and waits for the desktop to store
- * the turn's reply and the page to show it.
- */
+async function createDesktopChat() {
+  return desktop.window.evaluate(
+    async ({ projectId, worktreeId }) => {
+      const tabId = crypto.randomUUID();
+      const created = await window.api.chat.command({
+        schemaVersion: 1,
+        commandId: crypto.randomUUID(),
+        projectId,
+        worktreeId,
+        command: { type: 'chat.create_tab', tabId },
+      });
+      return created.entityId ?? tabId;
+    },
+    { projectId: WORKSPACE_ID, worktreeId: demoWorktreeId() },
+  );
+}
+
+async function sendFromDesktop(chatId, text) {
+  await desktop.window.evaluate(
+    (request) => window.api.chat.sendMessage(request),
+    {
+      ...(await windowSendStamp(desktop.window)),
+      projectId: WORKSPACE_ID,
+      worktreeId: demoWorktreeId(),
+      chatId,
+      userMessageId: randomBytes(8).toString('hex'),
+      text,
+    },
+  );
+}
+
+function desktopTurnStatus(chatId) {
+  return desktop.window.evaluate(
+    async ({ projectId, worktreeId, chatId }) => {
+      const state = await window.api.chat.getState({ projectId, worktreeId });
+      return state.runtimeByChatId[chatId]?.status;
+    },
+    { projectId: WORKSPACE_ID, worktreeId: demoWorktreeId(), chatId },
+  );
+}
+
 async function sendChat(page, text, reply) {
   await composer(page).click();
   await page.keyboard.type(text);
@@ -534,7 +513,6 @@ function scriptContext() {
   return { projectId: WORKSPACE_ID, worktreeId: demoWorktreeId() };
 }
 
-/** The demo worktree's script actions as the desktop itself lists them. */
 function desktopScriptActions() {
   return desktop.window.evaluate(
     (request) => window.api.scriptActions.list(request),
@@ -547,10 +525,6 @@ async function desktopScriptStatus(name) {
   return snapshot.actions.find((action) => action.name === name)?.status;
 }
 
-/**
- * A bare repository whose one commit declares a package.json script, cloned
- * offline through its `file://` URL. Returns that URL.
- */
 function seedScriptRepository(root, name) {
   const git = (cwd, args) =>
     execFileSync(
@@ -576,8 +550,6 @@ function seedScriptRepository(root, name) {
 }
 
 test.beforeAll(async ({ remoteControlServerManager }) => {
-  // A cold Turbopack compile of `/chat`, the pairing page and the owner's
-  // worker chunk can take minutes; the budget absorbs it here.
   test.setTimeout(900_000);
   await ensureRemoteControlSchema();
   await truncateWebTestState();
@@ -587,12 +559,12 @@ test.beforeAll(async ({ remoteControlServerManager }) => {
   );
   await warmRemoteControlRoutes([
     { path: '/api/v1/device-relay/token', method: 'POST' },
-    // Sign-out lands on /login, which no other test here opens. Its cold
-    // compile would otherwise run inside that test's 60 s navigation wait.
     { path: '/login', method: 'GET' },
-    // The chat-visuals test loads this route cold inside AgentVisualFrame's
-    // 9 s ready deadline. A retry starts a fresh server, so warm it here.
     { path: '/api/v1/chat-visual-frame', method: 'GET' },
+    { path: '/api/v1/ai-credits/balance', method: 'GET' },
+    { path: '/api/v1/ai-credits/subscription', method: 'GET' },
+    { path: '/api/v1/entitlements', method: 'GET' },
+    { path: '/api/v1/mcp-connections', method: 'GET' },
   ]);
 
   userA = await seedRemoteControlWebUser({ name: 'Direct web owner' });
@@ -651,16 +623,9 @@ test.afterAll(async () => {
   await relay?.stop();
 });
 
-// ---------------------------------------------------------------------------
-// Pairing
-// ---------------------------------------------------------------------------
-
 test('link pairing: the browser opens the desktop pairing link and pairs by proof with no desktop prompt', async () => {
   test.setTimeout(600_000);
   await recordDesktopPairingEvents();
-  // The desktop opens its pairing window from the Remote Control dialog;
-  // Copy link hands over the QR code's link. The page's clipboard write is
-  // captured instead of reaching the machine's shared clipboard.
   await desktop.app.openRemoteControlDialog();
   await expect(
     desktop.window.getByTestId('remote-control-pairing-qr-image'),
@@ -689,10 +654,8 @@ test('link pairing: the browser opens the desktop pairing link and pairs by proo
   await expect(
     primary.page.getByTestId('chat-connect-direct-connected'),
   ).toBeVisible({ timeout: 300_000 });
-  // The secret left the address bar and history at once.
   expect(primary.page.url()).not.toContain('secret=');
 
-  // Paired as a browser, by the link, without asking anyone on the desktop.
   await expect
     .poll(async () => (await browserControllers()).length, POLL)
     .toBe(1);
@@ -730,9 +693,6 @@ test('link pairing: the browser opens the desktop pairing link and pairs by proo
       session: 'open',
     }),
   );
-  // Until a computer was selected, `/chat` may check for a Portal session
-  // (it keeps one working until the browser pairs directly). From here on
-  // this profile is served directly only.
   primary.remoteControlRequests.length = 0;
 });
 
@@ -747,7 +707,6 @@ test('code pairing: the browser and the desktop show the same code and Allow on 
   await expect(webCode).toHaveText(/\d/, { timeout: 60_000 });
   const code = (await webCode.innerText()).replace(/\D/g, '');
   expect(code).toMatch(/^\d{6}$/);
-  // Throws unless the desktop's prompt shows the same six digits.
   await answerDesktopPairingPrompt(desktop.window, { code, approve: true });
 
   await expect(
@@ -779,10 +738,6 @@ test('code pairing: the browser and the desktop show the same code and Allow on 
   await expect(projectRow(secondary.page)).toBeVisible({ timeout: 60_000 });
 });
 
-// ---------------------------------------------------------------------------
-// Chat over direct
-// ---------------------------------------------------------------------------
-
 test('chat: a message sent from /chat runs on the desktop and its reply streams back over direct', async () => {
   test.setTimeout(240_000);
   const marker = `Canopy-CDIRECTWEB${randomBytes(4).toString('hex')}`;
@@ -799,15 +754,12 @@ test('chat: a message sent from /chat runs on the desktop and its reply streams 
   await page.keyboard.type(prompt);
   await page.keyboard.press('Enter');
 
-  // The desktop runs the turn: the provider request is waiting on the
-  // barrier, and the page already shows the prompt but no reply.
   await expect
-    .poll(() => mockBarrierWaiting(marker, 'reply'), POLL)
+    .poll(() => mockBarrierWaiting(marker, 'reply'), TURN_START_POLL)
     .toBeGreaterThan(0);
   await expect(page.getByText(prompt).first()).toBeVisible();
   await expect(page.getByText(reply)).toHaveCount(0);
 
-  // Released, the reply reaches the open page as pushed chat events.
   await releaseMockBarrier(marker, 'reply');
   await expect(page.getByText(reply).first()).toBeVisible({ timeout: 60_000 });
   await expect.poll(() => worktreeChatText(), POLL).toContain(reply);
@@ -816,7 +768,6 @@ test('chat: a message sent from /chat runs on the desktop and its reply streams 
   openChatReply = reply;
 });
 
-/** The open composer's text, without the editor's placeholder. */
 function composerText(page) {
   return composer(page).evaluate((element) => {
     const copy = element.cloneNode(true);
@@ -826,7 +777,6 @@ function composerText(page) {
   });
 }
 
-/** Closes the open menu and deletes the `typed` text from the composer. */
 async function clearComposer(page, typed) {
   await page.keyboard.press('Escape');
   for (let index = 0; index < typed.length; index += 1)
@@ -840,7 +790,6 @@ test('composer menus: the open chat’s / and @ menus and its Plugins picker are
   await expect(composer(page)).toBeVisible();
   expect(await composerText(page)).toBe('');
 
-  // `/` lists the chat's inventory from the computer (CAN-7217).
   await composer(page).click();
   await page.keyboard.type('/');
   await expect(
@@ -850,7 +799,6 @@ test('composer menus: the open chat’s / and @ menus and its Plugins picker are
   ).toBeVisible({ timeout: 60_000 });
   await clearComposer(page, '/');
 
-  // `@` searches the demo worktree's files on the computer.
   await page.keyboard.type('@status');
   await expect(
     page
@@ -860,8 +808,6 @@ test('composer menus: the open chat’s / and @ menus and its Plugins picker are
   ).toBeVisible({ timeout: 60_000 });
   await clearComposer(page, '@status');
 
-  // The Plugins picker reads the computer's catalog, which always lists the
-  // app's built-in skills.
   await page
     .locator('[data-testid="remote-control-chat-plus-button"]:visible')
     .first()
@@ -882,11 +828,6 @@ test('composer menus: the open chat’s / and @ menus and its Plugins picker are
 
 test('chat visuals: a visual shown in a live turn runs in the frame the web serves, read over direct', async () => {
   test.setTimeout(240_000);
-  // CAN-7432: the page reads the visual's bytes from the computer
-  // (`chat:read-visual`) and loads them into the shell served at
-  // `/api/v1/chat-visual-frame`, whose policy lets the visual's script run.
-  // The turn holds its reply on a barrier, so the visual must reach the open
-  // page from the live tool result, with no reload or history read.
   const marker = `Canopy-CDIRECTVISUAL${randomBytes(4).toString('hex')}`;
   const reply = `Direct visual reply ${randomBytes(3).toString('hex')}`;
   const ran = `Visual ran ${randomBytes(3).toString('hex')}`;
@@ -923,10 +864,8 @@ test('chat visuals: a visual shown in a live turn runs in the frame the web serv
   await page.keyboard.press('Enter');
 
   await expect
-    .poll(() => mockBarrierWaiting(marker, 'reply'), POLL)
+    .poll(() => mockBarrierWaiting(marker, 'reply'), TURN_START_POLL)
     .toBeGreaterThan(0);
-  // The served shell takes the agent document by message and runs it in its
-  // own sandboxed child frame, while the turn is still running.
   const shell = page.locator('iframe[src="/api/v1/chat-visual-frame"]').first();
   await expect(shell).toBeAttached({ timeout: 60_000 });
   await expect(
@@ -943,41 +882,14 @@ test('chat visuals: a visual shown in a live turn runs in the frame the web serv
 test('existing desktop chats: a chat started on the desktop lists in its worktree with its transcript over direct', async () => {
   test.setTimeout(240_000);
   const seeded = await registerChatReply('SEEDED');
-  // The chat is created and run on the desktop itself, as its own composer
-  // would; the browser has never seen it.
-  const chatId = await desktop.window.evaluate(
-    async ({ projectId, worktreeId }) => {
-      const tabId = crypto.randomUUID();
-      const created = await window.api.chat.command({
-        schemaVersion: 1,
-        commandId: crypto.randomUUID(),
-        projectId,
-        worktreeId,
-        command: { type: 'chat.create_tab', tabId },
-      });
-      return created.entityId ?? tabId;
-    },
-    { projectId: WORKSPACE_ID, worktreeId: demoWorktreeId() },
-  );
-  await desktop.window.evaluate(
-    (request) => window.api.chat.sendMessage(request),
-    {
-      projectId: WORKSPACE_ID,
-      worktreeId: demoWorktreeId(),
-      chatId,
-      userMessageId: randomBytes(8).toString('hex'),
-      text: seeded.prompt,
-    },
-  );
+  const chatId = await createDesktopChat();
+  await sendFromDesktop(chatId, seeded.prompt);
   await expect.poll(() => worktreeChatText(), POLL).toContain(seeded.reply);
 
-  // A fresh load lists the desktop's chat in its worktree, and opening it
-  // reads its transcript from the computer.
   const page = primary.page;
   await page.reload();
   await expect(projectRow(page)).toBeVisible({ timeout: 60_000 });
   await openWorktree(page);
-  // The worktree's chat tabs sit in the panel strip, one per chat panel.
   const tab = page.getByTestId(`panel-tab-panel-chat-${chatId}`);
   await expect(tab).toBeVisible({ timeout: 60_000 });
   await tab.click();
@@ -987,6 +899,68 @@ test('existing desktop chats: a chat started on the desktop lists in its worktre
   await expect(page.getByText(seeded.prompt).first()).toBeVisible();
   expect(primary.remoteControlRequests).toEqual([]);
   openChatReply = seeded.reply;
+});
+
+test('open chats: messages sent on the desktop show with their replies in a chat the page already has open', async () => {
+  test.setTimeout(240_000);
+  const page = primary.page;
+  await openWorktree(page);
+  const shown = (text) => page.getByText(text).filter({ visible: true });
+  const turnShownOnce = async (prompt, reply) => {
+    const turn = page
+      .getByTestId('chat-turn-group')
+      .filter({ has: shown(prompt) });
+    await expect(turn.getByText(reply)).toHaveCount(1, { timeout: 30_000 });
+    await expect(shown(prompt)).toHaveCount(1);
+    await expect(shown(reply)).toHaveCount(1);
+  };
+
+  const chatId = await createDesktopChat();
+  const tab = page.getByTestId(`panel-tab-panel-chat-${chatId}`);
+  await expect(tab).toBeVisible({ timeout: 60_000 });
+  const heard = await page.evaluate(() => window.__directOwner.messages.length);
+  await tab.click();
+  await expect
+    .poll(
+      () =>
+        page.evaluate(
+          (from) =>
+            window.__directOwner.messages
+              .slice(from)
+              .some(
+                (message) =>
+                  message?.type === 'result' &&
+                  message.value?.messages?.length === 0,
+              ),
+          heard,
+        ),
+      POLL,
+    )
+    .toBe(true);
+  await expect(
+    page.locator(':text("What should we work on?"):visible').first(),
+  ).toBeVisible({ timeout: 30_000 });
+  const fromDesktop = await registerChatReplies('OPENEMPTY', 2);
+  await sendFromDesktop(chatId, fromDesktop.prompt);
+  await turnShownOnce(fromDesktop.prompt, fromDesktop.replies[0]);
+
+  await expect.poll(() => desktopTurnStatus(chatId), POLL).toBe('completed');
+  const again = 'Reply again over direct.';
+  await sendFromDesktop(chatId, again);
+  await turnShownOnce(again, fromDesktop.replies[1]);
+  await turnShownOnce(fromDesktop.prompt, fromDesktop.replies[0]);
+
+  await openNewChat(page);
+  const own = await registerChatReplies('OPENOWN', 2);
+  await sendChat(page, own.prompt, own.replies[0]);
+  const ownChatId = worktreeChatIdWith(own.prompt);
+  await expect.poll(() => desktopTurnStatus(ownChatId), POLL).toBe('completed');
+  const followUp = 'Follow up over direct.';
+  await sendFromDesktop(ownChatId, followUp);
+  await turnShownOnce(followUp, own.replies[1]);
+  await turnShownOnce(own.prompt, own.replies[0]);
+  expect(primary.remoteControlRequests).toEqual([]);
+  openChatReply = own.replies[1];
 });
 
 test('offline and reconnect: a quit desktop shows D1 with no stale rows, and the page resynchronizes when it returns', async () => {
@@ -1000,7 +974,6 @@ test('offline and reconnect: a quit desktop shows D1 with no stale rows, and the
   const offline = notice(page, 'offline');
   await expect(offline).toBeVisible({ timeout: 60_000 });
   await expect(offline).toContainText('is offline');
-  // The computer keeps its name; none of its rows stay on screen as live.
   await expect(page.getByText(PROJECT_NAME)).toHaveCount(0);
   await expect(page.getByText(openChatReply)).toHaveCount(0);
   const offlineState = await ownerState(page);
@@ -1014,11 +987,9 @@ test('offline and reconnect: a quit desktop shows D1 with no stale rows, and the
   );
 
   await desktop.relaunch();
-  // A new app process on the same data rejoined as the same computer.
   expect(desktop.electronApp.process().pid).not.toBe(quitPid);
   await expect(offline).toHaveCount(0, { timeout: 120_000 });
   await expect(projectRow(page)).toBeVisible({ timeout: 120_000 });
-  // The open chat's transcript is read from the computer again.
   await expect(page.getByText(openChatReply).first()).toBeVisible({
     timeout: 60_000,
   });
@@ -1033,9 +1004,16 @@ test('offline and reconnect: a quit desktop shows D1 with no stale rows, and the
   );
 });
 
+async function openActivitySection(panel, key) {
+  const header = panel.getByTestId(`activity-card-row-${key}`);
+  await expect(header).toBeVisible({ timeout: 60_000 });
+  if ((await header.getAttribute('aria-expanded')) !== 'true')
+    await header.click();
+  await expect(header).toHaveAttribute('aria-expanded', 'true');
+}
+
 test('panels: a pipeline run, a tracked plan and a hook run the desktop finished list in their panels over direct', async () => {
   test.setTimeout(240_000);
-  // A pipeline run the desktop finished, as its Dispatch modal starts one.
   const started = await desktop.window.evaluate(
     async ({ id, projectId, worktreeId }) => {
       const loaded = await window.pipelines.get(id);
@@ -1069,30 +1047,180 @@ test('panels: a pipeline run, a tracked plan and a hook run the desktop finished
   await page.reload();
   await expect(projectRow(page)).toBeVisible({ timeout: 60_000 });
   await openWorktree(page);
-  const panel = page.locator('[data-testid="activity-panel"]:visible').first();
-  // The seeded plan, the finished pipeline run and the finished hook run,
-  // read from the computer as Portal's worktree snapshot carries them.
+  const panel = page
+    .locator('[data-testid="activity-card-panel"]:visible')
+    .first();
+  await openActivitySection(panel, 'plans');
   await expect(panel.getByText(SEEDED_PLAN.title).first()).toBeVisible({
     timeout: 60_000,
   });
+  await openActivitySection(panel, 'pipeline-runs');
   await expect(panel.getByText(SEEDED_PIPELINE.name).first()).toBeVisible({
     timeout: 60_000,
   });
-  const completedHooks = panel.getByTestId('activity-hooks-completed-toggle');
-  await expect(completedHooks).toBeVisible({ timeout: 60_000 });
-  await completedHooks.click();
-  await expect(panel.getByTestId('activity-hooks-completed')).toContainText(
-    SEEDED_HOOK_RUN.label,
-  );
-  await expect(panel.getByTestId('activity-hooks-completed')).toContainText(
-    'Success',
-  );
+  await openActivitySection(panel, 'hooks');
+  const completedHook = panel
+    .getByTestId('activity-hooks-completed')
+    .getByTestId('activity-hooks-completed-run')
+    .filter({ hasText: SEEDED_HOOK_RUN.label });
+  await expect(completedHook).toBeVisible({ timeout: 60_000 });
+  await expect(
+    completedHook.locator('[data-status-glyph="done"]'),
+  ).toBeVisible();
   expect(primary.remoteControlRequests).toEqual([]);
 });
 
-// ---------------------------------------------------------------------------
-// Host authorization for browser controllers
-// ---------------------------------------------------------------------------
+async function openFileExplorer(page) {
+  const panel = page.locator(
+    '[data-testid="remote-control-file-explorer-panel"]:visible',
+  );
+  if (!(await panel.isVisible())) {
+    const expand = page.getByTestId('panel-group-expand-group-activity');
+    if (await expand.isVisible()) await expand.click();
+    const tab = page.getByTestId('panel-tab-panel-file-explorer').first();
+    if (await tab.isVisible()) {
+      await tab.click();
+    } else {
+      await page.getByTestId('panel-add-tab-group-activity').click();
+      await page.getByTestId('panel-add-menu-item-file-explorer').click();
+    }
+  }
+  await expect(panel).toBeVisible({ timeout: 60_000 });
+  return panel;
+}
+
+async function openWorktreeFolder(page, worktreeName, folder, leaving) {
+  await page
+    .locator(`[data-worktree-name="${worktreeName}"]`)
+    .first()
+    .click({ timeout: 60_000 });
+  await expect(page.getByRole('heading', { name: leaving })).toHaveCount(0, {
+    timeout: 60_000,
+  });
+  const panel = await openFileExplorer(page);
+  const tree = panel.getByTestId('files-tree-tab');
+  const row = tree.locator(`[data-file-tree-id="${folder}"]`);
+  await expect(row).toBeVisible({ timeout: 60_000 });
+  await row.click();
+  await expect(panel.getByTestId('activity-files-breadcrumb')).toContainText(
+    folder,
+    { timeout: 60_000 },
+  );
+  return { panel, tree };
+}
+
+test('files: a paired desktop’s worktree roots and a folder’s listing show in Files over direct, each worktree with its own', async () => {
+  test.setTimeout(300_000);
+  const suffix = randomBytes(3).toString('hex');
+  const folder = `direct-web-files-${suffix}`;
+  const { repoPath } = JSON.parse(
+    readFileSync(path.join(demoWorkspaceRoot(), 'workspace.json'), 'utf8'),
+  );
+  const second = await desktop.window.evaluate(
+    (request) => window.api.createWorktree(request),
+    {
+      projectId: WORKSPACE_ID,
+      repoPath,
+      existingWorktreeIds: [demoWorktreeId()],
+      branchName: `direct-web-second-${suffix}`,
+    },
+  );
+  const worktrees = [
+    {
+      id: demoWorktreeId(),
+      name: WORKTREE_NAME,
+      only: 'only-first.md',
+      heading: 'Direct web files',
+    },
+    {
+      id: second.id,
+      name: second.displayName,
+      only: 'only-second.md',
+      heading: 'Second worktree files',
+    },
+  ];
+  const folders = [];
+  let archived = null;
+  try {
+    await expect
+      .poll(
+        () =>
+          JSON.parse(
+            readFileSync(
+              path.join(demoWorkspaceRoot(), 'worktrees.json'),
+              'utf8',
+            ),
+          ).worktrees.find((row) => row.uuid === second.id)?.setupPhase,
+        { ...POLL, timeout: 60_000 },
+      )
+      .toBe('git-ready');
+    for (const worktree of worktrees) {
+      const cwd = await desktop.window.evaluate(
+        (request) => window.api.getWorktreePath(request),
+        { projectId: WORKSPACE_ID, worktreeId: worktree.id },
+      );
+      const seeded = path.join(cwd, folder);
+      expect(folders).not.toContain(seeded);
+      mkdirSync(seeded);
+      folders.push(seeded);
+      writeFileSync(path.join(seeded, 'inside.md'), `# ${worktree.heading}\n`);
+      writeFileSync(path.join(seeded, worktree.only), `# ${worktree.only}\n`);
+    }
+    const page = primary.page;
+    primary.remoteControlRequests.length = 0;
+    await page.reload();
+    await expect(projectRow(page)).toBeVisible({ timeout: 60_000 });
+    await openWorktree(page);
+    for (const [index, worktree] of [
+      ...worktrees.entries(),
+      [0, worktrees[0]],
+    ]) {
+      const other = worktrees[1 - index];
+      const { panel, tree } = await openWorktreeFolder(
+        page,
+        worktree.name,
+        folder,
+        other.heading,
+      );
+      await expect(
+        tree.locator(`[data-file-tree-id="${folder}/${worktree.only}"]`),
+      ).toBeVisible({ timeout: 60_000 });
+      await expect(
+        tree.locator(`[data-file-tree-id="${folder}/${other.only}"]`),
+      ).toHaveCount(0);
+      await expect(panel.getByRole('button', { name: 'New file' })).toHaveCount(
+        0,
+      );
+      await tree.locator(`[data-file-tree-id="${folder}/inside.md"]`).click();
+      await expect(
+        page.getByRole('heading', { name: worktree.heading }),
+      ).toBeVisible({ timeout: 60_000 });
+      await expect(
+        page.getByRole('heading', { name: other.heading }),
+      ).toHaveCount(0);
+    }
+    expect(primary.remoteControlRequests).toEqual([]);
+    await page.getByRole('button', { name: 'Close File explorer' }).click();
+    await expect(page.getByRole('tab', { name: 'Activity' })).toHaveAttribute(
+      'aria-selected',
+      'true',
+      { timeout: 60_000 },
+    );
+  } finally {
+    for (const seeded of folders)
+      rmSync(seeded, { recursive: true, force: true });
+    archived = await desktop.window.evaluate(
+      (request) => window.api.archiveWorktree(request),
+      {
+        projectId: WORKSPACE_ID,
+        worktreeId: second.id,
+        repoPath,
+        deleteBranch: true,
+      },
+    );
+  }
+  expect(archived.success, JSON.stringify(archived)).toBe(true);
+});
 
 test('the desktop refuses a paired browser session’s forbidden invokes and never forwards forbidden pushes', async () => {
   test.setTimeout(180_000);
@@ -1123,8 +1251,6 @@ test('the desktop refuses a paired browser session’s forbidden invokes and nev
     transport.on('terminal:output', () => {
       received.terminal += 1;
     });
-    // A post-add scan notice the desktop pushes to its own windows (CAN-6038):
-    // web notices poll the receipt, so the browser never gets the push.
     transport.on('script-actions:found', () => {
       received.found += 1;
     });
@@ -1132,15 +1258,11 @@ test('the desktop refuses a paired browser session’s forbidden invokes and nev
     const snapshot = await settle(transport.invoke('desktop:session-snapshot'));
     expect(snapshot.ok, snapshot.message).toBe(true);
 
-    // Script review is in the browser list (CAN-6038); terminals stay out.
     const scripts = await settle(
       transport.invoke('script-actions:list', scriptContext()),
     );
     expect(scripts.ok, scripts.message).toBe(true);
 
-    // Claude Mods are in the browser list (CAN-7436): the browser reads the
-    // computer's admission state and sends surface commands, but a Mod's
-    // composer answers stay on this computer's own window.
     const mods = await settle(transport.invoke('claude-mods:get', {}));
     expect(mods.ok, mods.message).toBe(true);
     expect(typeof mods.value?.enabled).toBe('boolean');
@@ -1169,8 +1291,6 @@ test('the desktop refuses a paired browser session’s forbidden invokes and nev
     expect(answer.ok).toBe(false);
     expect(answer.message).toMatch(HOST_PROFILE_REFUSAL);
 
-    // Outside BROWSER_CONTROLLER_CHANNELS: terminals, chat interest
-    // subscriptions and preferences reads.
     for (const [channel, args] of [
       ['terminal:spawn', [{ id: 'direct-web-forbidden', cwd: '/' }]],
       [
@@ -1184,9 +1304,6 @@ test('the desktop refuses a paired browser session’s forbidden invokes and nev
       expect(refused.message, channel).toMatch(HOST_PROFILE_REFUSAL);
     }
 
-    // A preferences save pushes `preferences:synced` (a tunneled push a
-    // desktop controller receives) to the desktop's main window. This
-    // session never gets it, while an allowed push sent after it arrives.
     await desktop.window.evaluate(() => {
       window.__directWebPreferencePushes = 0;
       window.api.onPreferencesSynced(() => {
@@ -1194,7 +1311,6 @@ test('the desktop refuses a paired browser session’s forbidden invokes and nev
       });
     });
     await desktop.window.evaluate(async () => {
-      // Two values, so at least one save is a change.
       await window.api.savePreferences({ chatDetail: 'compact' });
       await window.api.savePreferences({ chatDetail: 'detailed' });
     });
@@ -1204,8 +1320,6 @@ test('the desktop refuses a paired browser session’s forbidden invokes and nev
         POLL,
       )
       .toBeGreaterThan(0);
-    // A desktop clone pushes `script-actions:found` to the desktop's
-    // windows once its scan completes; this session never gets it.
     const foundRoot = mkdtempSync(
       path.join(os.tmpdir(), 'canopy-direct-web-found-'),
     );
@@ -1237,9 +1351,6 @@ test('the desktop refuses a paired browser session’s forbidden invokes and nev
     expect(received.terminal).toBe(0);
     expect(received.found).toBe(0);
 
-    // Refusals leave the session usable. The rebuilt snapshot's W5 reads
-    // take the daemon path (CAN-8359): the W6 cache the daemon's captures
-    // fill, or a capture, and never a direct read of a record file.
     await desktop.electronApp.evaluate(() =>
       globalThis.__CANOPY_WORK_COUNTERS__?.reset(),
     );
@@ -1250,7 +1361,6 @@ test('the desktop refuses a paired browser session’s forbidden invokes and nev
     );
     expect(w5, 'E2E builds expose the work counters').not.toBeNull();
     expect(w5['read.backend.direct'] ?? 0).toBe(0);
-    // A background write's own staged reads are the one uncaptured class.
     expect(
       Object.keys(w5).filter(
         (key) =>
@@ -1262,8 +1372,6 @@ test('the desktop refuses a paired browser session’s forbidden invokes and nev
       (w5['readView.cached'] ?? 0) + (w5['readView.captured'] ?? 0),
     ).toBeGreaterThan(0);
 
-    // macOS keeps the host alive without a local window. The browser must
-    // still receive allowed pushes, not just successful invoke replies.
     if (process.platform === 'darwin') {
       const main = await desktop.electronApp.browserWindow(desktop.window);
       const mainId = await main.evaluate((window) => window.id);
@@ -1271,7 +1379,6 @@ test('the desktop refuses a paired browser session’s forbidden invokes and nev
       await main.evaluate((window) => window.close());
       await closed;
       mainWindowClosed = true;
-      // Playwright's page close can precede Electron's window destruction.
       await expect
         .poll(
           () =>
@@ -1310,8 +1417,6 @@ test('the desktop refuses a paired browser session’s forbidden invokes and nev
 });
 
 test('tips and suggestions: a browser session reads them through the narrow channels and its writes reach only those fields', async () => {
-  // CAN-7434: the browser never gets preferences:load (the refusal case
-  // above), so it reads tips and suggestions through their narrow channels.
   test.setTimeout(180_000);
   const link = await openDesktopPairingLink();
   const secret = /&secret=([A-Za-z0-9_-]{43})$/.exec(link)[1];
@@ -1350,7 +1455,6 @@ test('tips and suggestions: a browser session reads them through the narrow chan
       return read.value;
     };
 
-    // Only the tips or suggestions state, never another preference.
     const tips = await readTips();
     expect(Object.keys(tips)).toEqual(['dismissed']);
     expect(tips.dismissed).toEqual(original.tips);
@@ -1363,7 +1467,6 @@ test('tips and suggestions: a browser session reads them through the narrow chan
     expect(suggestions.enabled).toBe(original.suggestions.enabled);
     expect(suggestions.dismissed).toEqual(original.suggestions.dismissed);
 
-    // Malformed writes are refused and save nothing.
     for (const [channel, payload] of [
       ['preferences:update-onboarding-tips', { action: 'dismiss', tipId: 'x' }],
       ['preferences:update-onboarding-tips', { chatDetail: 'compact' }],
@@ -1378,8 +1481,6 @@ test('tips and suggestions: a browser session reads them through the narrow chan
     }
     expect(await storedPreferences()).toEqual(original);
 
-    // A tip dismissal written over direct shows in the next narrow read and
-    // leaves every other preference as it was.
     const dismissed = await settle(
       transport.invoke('preferences:update-onboarding-tips', {
         action: 'dismiss',
@@ -1389,9 +1490,6 @@ test('tips and suggestions: a browser session reads them through the narrow chan
     expect(dismissed.ok, dismissed.message).toBe(true);
     expect(typeof (await readTips()).dismissed['worktree-chat']).toBe('string');
 
-    // The suggestions master switch round-trips the same way. A suggestion
-    // dismissal has no write that undoes it (Settings snapshots never carry
-    // `suggestions`), so the test flips the switch, which it can restore.
     const toggled = await settle(
       transport.invoke('preferences:update-suggestions', {
         action: 'set-enabled',
@@ -1425,10 +1523,6 @@ test('tips and suggestions: a browser session reads them through the narrow chan
   expect(await storedPreferences()).toEqual(original);
 });
 
-// ---------------------------------------------------------------------------
-// Connection owner lifecycle (production worker loading, browser crypto)
-// ---------------------------------------------------------------------------
-
 test('owner: two tabs of one profile share one SharedWorker owner and one relay connection', async () => {
   test.setTimeout(180_000);
   const cdp = await browser.newBrowserCDPSession();
@@ -1460,8 +1554,6 @@ test('owner: with no visible tab the connection suspends after the hidden timeou
   try {
     await expect(projectRow(second)).toBeVisible({ timeout: 60_000 });
     const [owner] = await sharedWorkerTargets(cdp, primary.page);
-    // Only the five-minute hidden-tab timer is shortened, inside the
-    // production worker; everything else runs unchanged.
     await evaluateInTarget(
       cdp,
       owner.targetId,
@@ -1543,7 +1635,6 @@ test('owner: without SharedWorker the leader tab owns the connection and another
       label: 'the new leader to connect',
     });
     await expect(projectRow(follower)).toBeVisible({ timeout: 60_000 });
-    // The new leader carries a whole chat turn.
     const turn = await registerChatReply('LEADER');
     await openWorktree(follower);
     await openNewChat(follower);
@@ -1560,8 +1651,6 @@ test('owner: a key store that cannot be opened fails as identity_unavailable wit
   try {
     const page = await profile.context.newPage();
     await page.goto('/robots.txt');
-    // The account key store, already at a newer schema: opening it fails,
-    // while the support probes (their own databases) still pass.
     await page.evaluate(
       () =>
         new Promise((resolve, reject) => {
@@ -1631,20 +1720,12 @@ test('owner: the relay’s device cap refuses another browser as too_many_device
   }
 });
 
-// ---------------------------------------------------------------------------
-// Synced desktop inventory and the Marketplace
-// ---------------------------------------------------------------------------
-
 test('inventory: the synced desktop inventory and the Marketplace serve over direct', async () => {
-  // CAN-7262 added one more Allow incoming off/on cycle (a relay leave and
-  // rejoin) to prove the unpause report clears the paused flag.
   test.setTimeout(720_000);
   const profile = await openProfile(await seedSessionCookie(userA.userId));
   try {
     const page = await profile.open('/account/plugins');
 
-    // The account read serves the documents the desktop pushed, including the
-    // installed-item snapshot (CAN-6037).
     const readInventory = () =>
       page.evaluate(async () => {
         const response = await fetch('/api/account/desktop-inventory');
@@ -1667,10 +1748,6 @@ test('inventory: the synced desktop inventory and the Marketplace serve over dir
       .toBe('synced');
     const inventory = (await readInventory()).body;
 
-    // Named by the paired computer's relay device, the read returns that
-    // computer's inventory even when another device synced more recently
-    // (CAN-7441). The decoy is synced last, so the account-level fallback
-    // would return it: only the relay install join can pass.
     const decoyId = randomUUID();
     const decoyUrl = `${REMOTE_CONTROL_WEB_ORIGIN_LOOPBACK}/api/v1/desktop-app/desktop-inventory/documents?clientDeviceId=${encodeURIComponent(decoyId)}`;
     const decoyPayload = { items: [] };
@@ -1725,8 +1802,6 @@ test('inventory: the synced desktop inventory and the Marketplace serve over dir
       expect(Array.isArray(item.notices)).toBe(true);
     }
 
-    // The Marketplace lists answer, and the desktop's manifest read is
-    // admitted.
     const catalogStatuses = await page.evaluate(async () =>
       Promise.all(
         [
@@ -1742,11 +1817,8 @@ test('inventory: the synced desktop inventory and the Marketplace serve over dir
     );
     expect(manifest.status).toBe(200);
 
-    // Settings no longer has Plugins or MCP servers: their old links open
-    // the synced snapshot in Customize (CAN-8438).
     await page.goto('/account/plugins');
     await expect(page).toHaveURL(/\/portal\/plugins\//);
-    // Customize renders the desktop's installed items, not a read error.
     await expect(page.getByTestId('remote-control-plugins-page')).toBeVisible({
       timeout: 60_000,
     });
@@ -1756,8 +1828,6 @@ test('inventory: the synced desktop inventory and the Marketplace serve over dir
     await page.goto('/account/mcp');
     await expect(page).toHaveURL(/\/portal\/plugins\/mcp/);
 
-    // The desktop's inventory sync gate opens on direct Remote Control
-    // (CAN-6037), so a relaunch re-sends the installed-item snapshot.
     const syncedBefore = installedItems.syncedAt;
     await desktop.relaunch();
     await expect
@@ -1773,9 +1843,6 @@ test('inventory: the synced desktop inventory and the Marketplace serve over dir
       )
       .toBe(true);
 
-    // Opting out (CAN-5986). The documents DELETE needs an account and
-    // touches only that account's rows for the device: another account's
-    // delete of this device removes nothing.
     const documentsUrl = `${REMOTE_CONTROL_WEB_ORIGIN_LOOPBACK}/api/v1/desktop-app/desktop-inventory/documents?clientDeviceId=${encodeURIComponent(inventory.device.clientDeviceId)}`;
     const ownDocumentCount = async () => {
       const response = await fetch(documentsUrl, {
@@ -1793,8 +1860,6 @@ test('inventory: the synced desktop inventory and the Marketplace serve over dir
     expect(await otherAccountDelete.json()).toEqual({ deleted: 0 });
     expect(await ownDocumentCount()).toBeGreaterThan(0);
 
-    // Allow incoming off pauses uploads but never the opt-out. With no
-    // computers to control, the desktop also leaves the relay.
     const allowOff = await desktop.window.evaluate(() =>
       window.api.remoteControl.setAllowIncoming(false),
     );
@@ -1803,8 +1868,6 @@ test('inventory: the synced desktop inventory and the Marketplace serve over dir
       label: 'the desktop to leave the relay',
     });
 
-    // With the switch on and Allow incoming off, the desktop reports its
-    // uploads paused, and the account read says so (CAN-7262).
     const readUploadsPaused = async () =>
       (await readInventory()).body.device?.uploadsPaused;
     await expect
@@ -1817,8 +1880,6 @@ test('inventory: the synced desktop inventory and the Marketplace serve over dir
     expect(typeof pausedSince).toBe('string');
     expect(new Date(pausedSince).toISOString()).toBe(pausedSince);
 
-    // Turning this computer's sync switch off deletes its documents on the
-    // web, and the settings row returns to idle once the delete lands.
     const optedOut = await desktop.window.evaluate(() =>
       window.api.remoteControl.setInventorySyncEnabled(false),
     );
@@ -1836,8 +1897,6 @@ test('inventory: the synced desktop inventory and the Marketplace serve over dir
       body: { device: null, documents: [] },
     });
 
-    // Turning it back on uploads nothing while Allow incoming is off (past
-    // the push debounce), and the lists upload again once it is on.
     await desktop.window.evaluate(() =>
       window.api.remoteControl.setInventorySyncEnabled(true),
     );
@@ -1859,14 +1918,10 @@ test('inventory: the synced desktop inventory and the Marketplace serve over dir
       )
       .toBe(true);
     expect(await ownDocumentCount()).toBeGreaterThan(0);
-    // The opt-out removed the device's status row with its documents.
     await expect
       .poll(readUploadsPaused, { ...POLL, timeout: 60_000 })
       .toBeUndefined();
 
-    // One more cycle with the documents in place: Allow incoming off pauses,
-    // and turning it back on reports the unpause, which alone clears the
-    // flag when nothing changed (no document PUT is sent).
     await desktop.window.evaluate(() =>
       window.api.remoteControl.setAllowIncoming(false),
     );
@@ -1885,7 +1940,6 @@ test('inventory: the synced desktop inventory and the Marketplace serve over dir
     await expect
       .poll(readUploadsPaused, { ...POLL, timeout: 60_000 })
       .toBeUndefined();
-    // The paired browser the later cases drive reconnects on its own.
     if (primary?.page) {
       await waitForOwnerState(
         primary.page,
@@ -1917,8 +1971,6 @@ test('script review: a direct browser reviews detected scripts, and the desktop 
   const fromBrowser = `direct-web-browser-${randomBytes(3).toString('hex')}`;
   const fromDesktop = `direct-web-desktop-${randomBytes(3).toString('hex')}`;
   try {
-    // Two detected scripts: one approved from the browser, one from the
-    // desktop.
     const manifest = JSON.parse(originalPackage);
     writeFileSync(
       packagePath,
@@ -1949,8 +2001,6 @@ test('script review: a direct browser reviews detected scripts, and the desktop 
       )
       .toEqual(['pending', 'pending']);
 
-    // The worktree panel's Detected scripts opens the shared review over
-    // direct, and an approval there lands on the desktop.
     primary.remoteControlRequests.length = 0;
     await page.reload();
     await expect(projectRow(page)).toBeVisible({ timeout: 60_000 });
@@ -1963,7 +2013,7 @@ test('script review: a direct browser reviews detected scripts, and the desktop 
     await expect(review).toBeVisible({ timeout: 30_000 });
     await review
       .locator(
-        `[data-testid="script-actions-pending-row"][data-script-name="${fromBrowser}"] [data-testid="script-actions-row-select"]`,
+        `[data-testid="script-actions-row-select"][data-script-name="${fromBrowser}"]`,
       )
       .click();
     await review.getByTestId('script-actions-approve').click();
@@ -1976,8 +2026,6 @@ test('script review: a direct browser reviews detected scripts, and the desktop 
       );
     await expect(approvedRow(fromBrowser)).toBeVisible();
 
-    // A desktop approval reaches the open review without a reload: the
-    // `script-actions:changed` push refreshes the snapshot.
     await desktop.window.evaluate(
       async ({ request, name }) => {
         const snapshot = await window.api.scriptActions.list(request);
@@ -1995,22 +2043,21 @@ test('script review: a direct browser reviews detected scripts, and the desktop 
     await page.keyboard.press('Escape');
     await expect(review).toBeHidden();
 
-    // A clone from the browser polls its scan receipt and offers Review.
     const remoteUrl = seedScriptRepository(repositoryRoot, 'direct-web-notice');
     await page.getByTestId('remote-control-workspaces-header').hover();
     await page.getByTestId('remote-control-add-workspace').click();
     const dialog = page.getByTestId('chat-add-workspace-dialog');
     await expect(dialog).toBeVisible();
-    // Only the paired device is available, so the URL field opens directly.
     await expect(dialog.getByLabel('Git repository URL')).toBeFocused();
     await dialog.getByLabel('Git repository URL').fill(remoteUrl);
     await dialog.getByTestId('chat-add-workspace-submit').click();
     await expect(dialog).toBeHidden({ timeout: 90_000 });
-    const notice = page
-      .getByTestId('toast-stack-card')
-      .filter({ hasText: /Found .+ in direct-web-notice to review/ });
+    const notice = page.getByTestId('toast-stack-card').filter({
+      hasText:
+        'Found 1 script in direct-web-notice. Open a worktree in this project to review it.',
+    });
     await expect(notice).toBeVisible({ timeout: 60_000 });
-    await expect(notice.getByTestId('toast-action')).toHaveText('Review');
+    await expect(notice.getByTestId('toast-action')).toHaveCount(0);
     expect(primary.remoteControlRequests).toEqual([]);
   } finally {
     writeFileSync(packagePath, originalPackage, 'utf8');
@@ -2018,11 +2065,6 @@ test('script review: a direct browser reviews detected scripts, and the desktop 
   }
 });
 
-/**
- * A bare `origin` (cloned offline through its `file://` URL) whose default
- * branch `main` and second branch `feature` have different tips. Returns the
- * URL and both tips.
- */
 function seedBaseBranchRepository(root, name) {
   const git = (cwd, args) =>
     execFileSync(
@@ -2048,8 +2090,6 @@ function seedBaseBranchRepository(root, name) {
 }
 
 test('New Task base branches: the browser lists the computer’s branches, starts from its default and creates a task from a picked branch', async () => {
-  // CAN-7437: home:list-branch-targets joins the browser list, and the host
-  // agrees the exact (local:/remote:) base mode with a browser that offers it.
   test.setTimeout(300_000);
   const page = primary.page;
   const name = `direct-web-bases-${randomBytes(3).toString('hex')}`;
@@ -2061,14 +2101,12 @@ test('New Task base branches: the browser lists the computer’s branches, start
     const seeded = seedBaseBranchRepository(repositoryRoot, name);
     expect(seeded.featureTip).not.toBe(seeded.mainTip);
 
-    // Clone it onto the computer from the browser.
     await page.goto('/chat', { timeout: 120_000 });
     await expect(projectRow(page)).toBeVisible({ timeout: 60_000 });
     await page.getByTestId('remote-control-workspaces-header').hover();
     await page.getByTestId('remote-control-add-workspace').click();
     const dialog = page.getByTestId('chat-add-workspace-dialog');
     await expect(dialog).toBeVisible();
-    // Only the paired device is available, so the URL field opens directly.
     await expect(dialog.getByLabel('Git repository URL')).toBeFocused();
     await dialog.getByLabel('Git repository URL').fill(seeded.url);
     await dialog.getByTestId('chat-add-workspace-submit').click();
@@ -2089,8 +2127,6 @@ test('New Task base branches: the browser lists the computer’s branches, start
     const workspace = await desktopWorkspace();
     expect(workspace.type).toBe('single-repo');
 
-    // Over the paired browser transport the catalogue is exact: the default
-    // branch, and a branch with both refs reports both.
     const link = await openDesktopPairingLink();
     const secret = /&secret=([A-Za-z0-9_-]{43})$/.exec(link)[1];
     controller = await pairTestBrowserController({
@@ -2116,7 +2152,6 @@ test('New Task base branches: the browser lists the computer’s branches, start
     });
     expect(entry('feature')).toMatchObject({ hasRemoteRef: true });
 
-    // Web New Task starts from the computer's default branch.
     await page.getByTestId('remote-control-create-task').click();
     await expect(page.getByTestId('remote-control-new-task')).toBeVisible({
       timeout: 60_000,
@@ -2140,7 +2175,6 @@ test('New Task base branches: the browser lists the computer’s branches, start
     });
     await expect(baseTrigger).toContainText('main');
 
-    // The Branches tab lists the computer's branches; pick `feature`.
     await baseTrigger.click();
     await page
       .getByTestId('remote-control-new-task-branch-tab-branches')
@@ -2156,7 +2190,6 @@ test('New Task base branches: the browser lists the computer’s branches, start
       .click();
     await expect(baseTrigger).toContainText('feature');
 
-    // The task's new worktree starts at the picked branch's commit.
     const { prompt } = await registerChatReply('Base');
     const newTaskComposer = composer(page);
     await expect(newTaskComposer).toHaveAttribute('contenteditable', 'true', {
@@ -2203,10 +2236,6 @@ test('New Task base branches: the browser lists the computer’s branches, start
   }
 });
 
-// ---------------------------------------------------------------------------
-// Sign-out, other accounts, revocation
-// ---------------------------------------------------------------------------
-
 test('signing out detaches the owner: the profile leaves the relay and the page keeps no remote state', async () => {
   test.setTimeout(180_000);
   const page = secondary.page;
@@ -2214,8 +2243,6 @@ test('signing out detaches the owner: the profile leaves the relay and the page 
   expect(relay.connectedDeviceIds().has(secondary.deviceId)).toBe(true);
   await page.getByTestId('sidebar-account-menu-trigger').click();
   await page.getByRole('menuitem', { name: 'Sign out' }).click();
-  // Either landing ends the session on the page: a slow server lands on the
-  // unconfirmed one, which finishes the sign-out (CAN-6370).
   await page.waitForURL(/\/login\?signedOut=(?:1|unconfirmed)$/, {
     timeout: 60_000,
   });
@@ -2243,8 +2270,6 @@ test('another account’s browser cannot see or reach this computer', async () =
       page.getByTestId(`chat-connect-direct-computer-${desktop.deviceId}`),
     ).toHaveCount(0);
 
-    // A browser device of that account, even holding this computer's key,
-    // never sees it on the relay and cannot open a session to it.
     const { generateDeviceIdentity } = await import('@canopy/remote-session');
     const probe = await connectTestRelayDevice({
       relay,
@@ -2310,7 +2335,6 @@ test('removing the browser in desktop Settings ends its control: the page asks t
       ),
     'the owner to drop the pairing',
   );
-  // A fresh load stays unpaired: the desktop refuses the old key.
   await page.reload();
   await expect(notice(page, 'pair-again')).toBeVisible({ timeout: 60_000 });
   await expect(page.getByText(PROJECT_NAME)).toHaveCount(0);

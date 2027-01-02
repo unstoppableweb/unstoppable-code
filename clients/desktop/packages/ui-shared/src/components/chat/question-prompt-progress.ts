@@ -1,14 +1,3 @@
-/**
- * In-progress answers for the composer question prompt, keyed by request id,
- * so a panel switch that unmounts the prompt does not restart the questions.
- *
- * A plain module map rather than a store: it is read only when a prompt mounts
- * or its request changes, so nothing needs to re-render when it changes. It is
- * never persisted because answers can be secret (password fields and `secret`
- * questions); a reload drops it. Entries are cleared on answer or skip, and the
- * map is capped so abandoned requests cannot accumulate for the session.
- */
-
 import { useCallback, useSyncExternalStore } from 'react';
 
 export interface QuestionPromptProgress {
@@ -31,7 +20,6 @@ export function saveQuestionPromptProgress(
   requestId: string,
   progress: QuestionPromptProgress,
 ): void {
-  // Re-insert so the entry counts as the newest for eviction.
   progressByRequest.delete(requestId);
   progressByRequest.set(requestId, progress);
   while (progressByRequest.size > MAX_ENTRIES) {
@@ -46,8 +34,6 @@ export function clearQuestionPromptProgress(requestId: string): void {
   if (closedRequests.delete(requestId)) notifyClosedListeners();
 }
 
-// Requests whose prompt the person closed (x or Escape), so a composer that
-// remounts keeps the question behind its chip until the chip reopens it.
 const closedRequests = new Set<string>();
 const closedListeners = new Set<() => void>();
 
@@ -62,11 +48,6 @@ function subscribeClosed(listener: () => void): () => void {
   };
 }
 
-export function isQuestionPromptClosed(requestId: string): boolean {
-  return closedRequests.has(requestId);
-}
-
-/** Whether the person closed this request's prompt; re-renders on change. */
 export function useQuestionPromptClosed(
   requestId: string | undefined,
 ): boolean {

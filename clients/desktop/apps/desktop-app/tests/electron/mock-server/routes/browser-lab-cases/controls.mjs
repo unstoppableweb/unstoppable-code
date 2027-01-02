@@ -1,5 +1,3 @@
-// Browser Lab interaction case `controls` (CAN-1570).
-
 const ENTRY_PATH = '/browser-lab/controls';
 const SUBMIT_PATH = '/browser-lab/controls/submit';
 const ENTER_SUBMIT_PATH = '/browser-lab/controls/enter-submit';

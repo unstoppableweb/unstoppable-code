@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { isAbsolute, join } from 'node:path';
 import { resolveCodexHomeFromEnvironment } from '@canopy/core-platform/codex-home';
+import { ProviderCliUnavailableError } from '@canopy/core-platform/provider-cli-launcher';
 import type { PlatformOperatingSystem } from '@canopy/core-runtime';
 import {
   buildCodexAuthStatus,
@@ -11,7 +12,10 @@ import { readCodexAdminAccount } from '@canopy/core-runtime/node/catalog/codex-a
 import type { ProviderLaunchPort } from '@canopy/core-runtime/node/catalog/provider-launch';
 import type { UserEnvironmentInjectorPort } from '@canopy/core-runtime/node/vault';
 import { daemonCodexAccountReadOptions } from './marketplace-add-host';
-import { readMockAuthInE2e } from './provider-auth-claude-status';
+import {
+  missingExecutableError,
+  readMockAuthInE2e,
+} from './provider-auth-claude-status';
 
 declare const __CANOPY_E2E__: boolean | undefined;
 
@@ -26,8 +30,6 @@ interface Options {
   >;
 }
 
-// Match main's fingerprintCodexAuthStatus for rotations behind the same
-// "API key" label. The account decision always comes from account/read.
 async function apiKeyRevision(options: Options): Promise<string> {
   const home = resolveCodexHomeFromEnvironment(options);
   if (home && isAbsolute(home)) {
@@ -36,9 +38,7 @@ async function apiKeyRevision(options: Options): Promise<string> {
         .update(await readFile(join(home, 'auth.json')))
         .digest('hex');
       return `auth-file:${digest.slice(0, 16)}`;
-    } catch {
-      // As in the session observer, a key may exist only in the environment.
-    }
+    } catch {}
   }
   const key = options.environment.OPENAI_API_KEY?.trim();
   return key
@@ -59,11 +59,19 @@ export function createDaemonCodexAuthStatusPort(
       }
       const launch = options.launcher();
       if (!launch) throw new Error('Codex account reader unavailable.');
-      const payload = await readCodexAdminAccount({
-        ...daemonCodexAccountReadOptions(options, launch),
-        timeoutMs: 20_000,
-      });
-      return buildCodexAuthStatus(payload, () => apiKeyRevision(options));
+      try {
+        const payload = await readCodexAdminAccount({
+          ...daemonCodexAccountReadOptions(options, launch),
+          timeoutMs: 20_000,
+        });
+        return await buildCodexAuthStatus(payload, () =>
+          apiKeyRevision(options),
+        );
+      } catch (error) {
+        if (error instanceof ProviderCliUnavailableError)
+          throw missingExecutableError(error.message);
+        throw error;
+      }
     },
     async hasUserSuppliedCredential(signal) {
       await options.userEnvironmentInjector.prime(signal);

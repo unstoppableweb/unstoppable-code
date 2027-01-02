@@ -12,18 +12,9 @@ const id = z.string().min(1).max(512);
 const timestamp = z.iso.datetime({ offset: true });
 const count = z.number().int().nonnegative();
 
-/**
- * The cloud sidebar's worktree fields (CAN-6111), as `GET
- * /api/cloud/workspaces` sends them; the nested records are its own,
- * unchanged. They and the label are exempt from the host path refusal: a
- * path in them is the cloud sandbox's (a setup command, its log, an error),
- * which the REST listing already shows the same caller, never one of the
- * serving host's.
- */
 const CLOUD_WORKTREE_FIELDS = {
   label: z.string().nullable().optional(),
   hidden: z.boolean().optional(),
-  /** The cloud's own state (`CREATING` … `ARCHIVED`) beside `state`. */
   cloudState: z.string().min(1).optional(),
   stateError: CoreCloudRecordSchema.nullable().optional(),
   lifecycle: z.string().min(1).optional(),
@@ -50,7 +41,6 @@ const HOST_PATH_EXEMPT: ReadonlySet<string> = new Set([
   'setup',
   'firstMessage',
   'activeCombine',
-  // The web core's get only: its chat summary's title is free text.
   'creation',
 ]);
 
@@ -59,7 +49,6 @@ export const CoreWorktreeSchema = z
     worktreeId: id,
     workspaceId: id,
     name: z.string().min(1),
-    // The row's UUID and display name, so a caller can address it by either.
     uuid: id.optional(),
     displayName: z.string().min(1).max(512).optional(),
     state: z.enum(['creating', 'ready', 'archived', 'deleting', 'error']),
@@ -95,18 +84,21 @@ export const CoreWorktreeListResultSchema = z
   .object({
     items: z.array(CoreWorktreeSchema).max(500),
     nextCursor: z.string().max(2048).nullable(),
-    // One workspace's worktree collection: membership and order, not its
-    // items' contents. Only on a complete, verified workspace-scoped listing;
-    // no revision spans workspaces (CAN-5319).
     collectionRevision: z.number().int().nonnegative().optional(),
   })
   .catchall(CanopyJsonValueSchema);
 export const CoreWorktreeGetResultSchema = CoreWorktreeSchema.safeExtend({
-  /**
-   * The web core's cloud worktree only (CAN-6110), as `GET
-   * /api/cloud/worktrees/[id]` answers it: whether its first chat is still
-   * being made, and that chat's summary, unchanged, once it is ready.
-   */
+  creationBlockedBy: z
+    .enum([
+      'insufficient-credits',
+      'own-key-compute-limit',
+      'model-policy-blocked',
+      'model-policy-denied',
+      'model-key-missing',
+      'model-unavailable',
+      'auto-routing-unavailable',
+    ])
+    .optional(),
   creation: z
     .strictObject({
       pending: z.boolean(),

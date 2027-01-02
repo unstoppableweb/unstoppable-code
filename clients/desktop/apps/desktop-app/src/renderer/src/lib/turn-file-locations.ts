@@ -10,12 +10,7 @@ import {
   type TurnFileLocation,
 } from '@canopy/desktop-shared/lib/turn-files';
 
-/**
- * Roots rarely change within a transcript render pass; a short cache keeps a
- * chat with many file-bearing turns from repeating the same host query.
- */
 const ROOTS_CACHE_MS = 10_000;
-/** Host checks in flight at once; a large scaffold must not burst the IPC. */
 const CHECK_CONCURRENCY = 8;
 const rootsCache = new Map<
   string,
@@ -44,7 +39,6 @@ async function mapWithConcurrency<T, R>(
   return results;
 }
 
-/** Drop expired entries so a long session with many chats stays bounded. */
 function pruneExpired(
   cache: Map<string, { expiresAt: number }>,
   now: number,
@@ -77,11 +71,6 @@ function rootsFor(
   return roots;
 }
 
-/**
- * Existence answers are reused for the same short window so a transcript that
- * remounts file-bearing turns (virtualization, switching chats) does not
- * repeat one host check per file. An end-of-turn recheck refreshes it.
- */
 const existenceCache = new Map<
   string,
   { expiresAt: number; exists: Promise<boolean> }
@@ -96,9 +85,6 @@ function existsAsFile(
   const now = Date.now();
   const cached = existenceCache.get(key);
   if (cached && cached.expiresAt > now) return cached.exists;
-  // The markdown link resolver already answers "does this regular file exist
-  // inside the target's roots" without reading it, so a chip is presented
-  // only when the same host check that opening relies on would succeed.
   const filename = absolutePath.slice(absolutePath.lastIndexOf('/') + 1);
   const exists = window.api
     .resolveFileReference({
@@ -170,22 +156,10 @@ async function locateExistingTurnFile(
 }
 
 export interface TurnFileLocationsResolution {
-  /** Files that exist as regular files inside a root, in transcript order. */
   located: TurnFileLocation[];
-  /**
-   * True when a host check could not be completed for at least one file, as
-   * opposed to the file being absent. Callers should not treat that as a
-   * final answer.
-   */
   failed: boolean;
 }
 
-/**
- * Keeps the files that exist as regular files inside a root of their
- * workspace, in transcript order. Paths outside every root, missing files
- * and directories are dropped rather than presented as dead chips. `fresh`
- * refreshes the short-lived caches first, for the end-of-turn recheck.
- */
 export async function resolveTurnFileLocations(
   target: ShowFilesWorkspaceTarget,
   files: readonly TranscriptTurnFile[],
@@ -195,8 +169,6 @@ export async function resolveTurnFileLocations(
     options.fresh ||
     files.some((file) => file.removed || file.movedFrom?.length)
   ) {
-    // Drop what this pass would otherwise reuse, once, so the files of one
-    // turn still share a single roots read and one existence check each.
     for (const file of files) {
       const scope = file.target ?? target;
       const prefix = `${scope.projectId}/${scope.worktreeId}`;

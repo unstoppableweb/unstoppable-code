@@ -2,8 +2,12 @@ import {
   CanopyOperationError,
   canopyCapabilityUnavailableError,
 } from '@canopy/core-runtime/runtime/errors';
+import type { StoredBotModeOrigins } from '@canopy/protocol/bots/bot-mode-origins';
 import type { AgentTurnSource } from '@canopy/protocol/observability';
-import type { PersistedChatTab } from '@canopy/desktop-shared/types';
+import type {
+  ChatSendMessageRequest,
+  PersistedChatTab,
+} from '@canopy/desktop-shared/types';
 import {
   CoreChatCreateParamsSchema,
   CoreChatSourceBannerMessageSchema,
@@ -11,57 +15,43 @@ import {
   type CanopyInstructionParams,
   type CanopyInstructionResult,
 } from '@canopy/protocol/canopy-core';
-import { resolveChatLifecycleRoute } from './daemon-chat-lifecycle-route';
-import { resolveChatMessagingRoute } from './daemon-chat-messaging-route';
+import type { ChatSendRouteFacts } from './chat-send-route-facts';
+import {
+  resolveChatMessagingRoute,
+  resolveChatSendRoute,
+} from './daemon-chat-messaging-route';
 import {
   routeChatSendToDaemon,
   type DaemonChatSendLaunchDependencies,
 } from './daemon-chat-send-launch';
 import { assertDaemonChatWriter } from './daemon-chat-session';
-
-/*
- * CAN-9912 L6: a PR status bar chat (github:start-merge-conflict-resolution,
- * github:start-pr-comment-triage, github:start-ci-check-fix, and the merge
- * queue chat) under the daemon agent host route. It is the same chat
- * `lib/builtin-gh-chat.ts` builds in process, sent as core-daemon commands:
- *
- * 1. `core.chat.create` commits the tab with its title, model, thinking level,
- *    approval mode, `builtin-gh` plugin selection, selected repository and
- *    its one source banner message (the daemon create's served seed,
- *    `isCoreChatDaemonSeedTranscript`), and activates it.
- * 2. Main tells the window the tab started (native UI intent).
- * 3. `core.chat.message.send` then `core.chat.turn.launch` send the skill
- *    invocation as the composer's daemon send does (`routeChatSendToDaemon`).
- *
- * Under `in_process` (the compiled rows today) nothing here runs and the
- * launcher keeps main's queue admission. Under `daemon` nothing falls back
- * in process: a refusal or an unreachable daemon throws typed. The caller
- * must be one of this computer's own windows; a missing caller is refused
- * before any write. An agent-started chat (`turnSource: 'agent'`) is refused
- * typed, because the launch intent carries no turn source and its
- * completion would then be allowed to push as the person's.
- */
+import {
+  daemonHostChatCaller,
+  mainHostedHostSend,
+} from './daemon-host-chat-send';
 
 type CreateParams = CanopyInstructionParams<'core.chat.create'>;
 type CreateResult = CanopyInstructionResult<'core.chat.create'>;
 
-/** Everything the in-process launcher resolved, as plain data. */
 export interface BuiltinGhDaemonChatPlan {
   readonly projectId: string;
   readonly worktreeId: string;
   readonly chatId: string;
   readonly userMessageId: string;
-  /** The tab the in-process launcher would commit; its first message is the banner. */
   readonly tab: PersistedChatTab;
   readonly promptText: string;
   readonly turnSource: AgentTurnSource;
+  readonly botModeOrigins?: StoredBotModeOrigins;
+  readonly routeFacts: ChatSendRouteFacts;
+  readonly activate?: boolean;
 }
+
+export const BUILTIN_GH_CHAT_HOOK_FEATURE = 'builtin-gh-chat';
 
 export interface BuiltinGhDaemonChatDependencies extends Omit<
   DaemonChatSendLaunchDependencies,
   'caller'
 > {
-  /** The IPC sender's own caller; undefined (no IPC event) is refused. */
   readonly caller: CanopyCallerDescriptor | undefined;
   readonly create: (
     params: CreateParams,
@@ -70,20 +60,46 @@ export interface BuiltinGhDaemonChatDependencies extends Omit<
       metadata: { idempotencyKey: string };
     },
   ) => Promise<CreateResult>;
-  /** Whether a renderer window can show the tab; checked before any write. */
   readonly hasWindow: () => boolean;
-  /** Main's `chat:hook-tab-started` notice for the committed tab. */
   readonly notifyTabStarted: (tab: PersistedChatTab) => void;
+  readonly sendMainHosted: (
+    request: ChatSendMessageRequest,
+    feature: typeof BUILTIN_GH_CHAT_HOOK_FEATURE,
+  ) => Promise<void>;
+  readonly admitMainHosted: (request: ChatSendMessageRequest) => Promise<void>;
+  readonly notifyFailed: (errorMessage: string) => Promise<void> | void;
 }
 
-/** Whether PR status bar chats take the daemon route on this computer now. */
-export function builtinGhChatRoutesToDaemon(
+export function builtinGhChatFirstTurnRoute(
+  facts: ChatSendRouteFacts,
   options: Pick<DaemonChatSendLaunchDependencies, 'route' | 'platform'> = {},
-): boolean {
-  return (
-    resolveChatMessagingRoute(options)() === 'daemon' &&
-    resolveChatLifecycleRoute(options)() === 'daemon'
-  );
+): 'main' | 'daemon' {
+  return resolveChatSendRoute(options)(facts) === 'daemon' ? 'daemon' : 'main';
+}
+
+export function builtinGhMainHostedRequest(
+  plan: BuiltinGhDaemonChatPlan,
+): ChatSendMessageRequest {
+  const { tab } = plan;
+  return {
+    projectId: plan.projectId,
+    worktreeId: plan.worktreeId,
+    chatId: plan.chatId,
+    userMessageId: plan.userMessageId,
+    text: plan.promptText,
+    planMode: false,
+    initiationSource: 'hook',
+    ...(plan.botModeOrigins !== undefined && {
+      botModeOrigins: plan.botModeOrigins,
+    }),
+    ...(tab.model ? { model: tab.model } : {}),
+    ...(tab.thinkingLevel ? { thinkingLevel: tab.thinkingLevel } : {}),
+    ...(tab.providerType ? { providerType: tab.providerType } : {}),
+    ...(tab.executionHarness ? { executionHarness: tab.executionHarness } : {}),
+    ...(tab.approvalMode ? { approvalMode: tab.approvalMode } : {}),
+    ...(tab.pluginSelections ? { pluginSelections: tab.pluginSelections } : {}),
+    ...(tab.selectedRepoId ? { selectedRepoId: tab.selectedRepoId } : {}),
+  };
 }
 
 function unwired(reason: string, message: string): CanopyOperationError {
@@ -95,11 +111,6 @@ function unwired(reason: string, message: string): CanopyOperationError {
   });
 }
 
-/**
- * The create's tab fields, from the tab main built. A tab the wire cannot
- * carry (no banner, or a provider the create does not take) is refused
- * typed before any write.
- */
 function createParams(plan: BuiltinGhDaemonChatPlan): CreateParams {
   const { tab } = plan;
   const banner = CoreChatSourceBannerMessageSchema.safeParse(tab.messages[0]);
@@ -129,6 +140,7 @@ function createParams(plan: BuiltinGhDaemonChatPlan): CreateParams {
         ? { pluginSelections: tab.pluginSelections }
         : {}),
       ...(tab.selectedRepoId ? { selectedRepoId: tab.selectedRepoId } : {}),
+      ...(plan.activate === false ? { activate: false } : {}),
     },
   });
   if (!params.success)
@@ -139,10 +151,6 @@ function createParams(plan: BuiltinGhDaemonChatPlan): CreateParams {
   return params.data;
 }
 
-/**
- * Creates and starts a PR status bar chat on core-daemon. Call it only when
- * `builtinGhChatRoutesToDaemon` answered true; it never runs in process.
- */
 export async function launchBuiltinGhChatOnDaemon(
   plan: BuiltinGhDaemonChatPlan,
   deps: BuiltinGhDaemonChatDependencies,
@@ -154,8 +162,19 @@ export async function launchBuiltinGhChatOnDaemon(
     );
   const caller = deps.caller;
   assertDaemonChatWriter(caller, 'core.chat.create');
-  // Refused above; never a fall-through to the in-process launcher.
   if (caller === undefined) throw canopyCapabilityUnavailableError();
+  if (resolveChatMessagingRoute(deps)() !== 'daemon')
+    throw unwired(
+      'route_unavailable',
+      'GitHub chats need the background service, which does not run chats on this computer.',
+    );
+  const route = builtinGhChatFirstTurnRoute(plan.routeFacts, deps);
+  const hosted =
+    route === 'main' ? builtinGhMainHostedRequest(plan) : undefined;
+  if (hosted) {
+    mainHostedHostSend(hosted, BUILTIN_GH_CHAT_HOOK_FEATURE);
+    await deps.admitMainHosted(hosted);
+  }
   const params = createParams(plan);
   if (!deps.hasWindow())
     throw new CanopyOperationError({
@@ -181,6 +200,19 @@ export async function launchBuiltinGhChatOnDaemon(
       retry: { kind: 'never' },
     });
   deps.notifyTabStarted(plan.tab);
+  if (hosted) {
+    try {
+      await deps.sendMainHosted(hosted, BUILTIN_GH_CHAT_HOOK_FEATURE);
+    } catch (error) {
+      await Promise.resolve(
+        deps.notifyFailed(
+          error instanceof Error ? error.message : String(error),
+        ),
+      ).catch(() => undefined);
+      throw error;
+    }
+    return { chatId: plan.chatId };
+  }
   const { tab } = plan;
   const sent = await routeChatSendToDaemon(
     {
@@ -189,14 +221,25 @@ export async function launchBuiltinGhChatOnDaemon(
       chatId: plan.chatId,
       userMessageId: plan.userMessageId,
       text: plan.promptText,
+      initiationSource: 'hook',
+      deferredToolsAllowed: plan.routeFacts.deferredToolsAllowed !== false,
+      ...(plan.botModeOrigins !== undefined && {
+        botModeOrigins: plan.botModeOrigins,
+      }),
       ...(tab.model ? { model: tab.model } : {}),
       ...(tab.thinkingLevel ? { thinkingLevel: tab.thinkingLevel } : {}),
       ...(tab.approvalMode ? { approvalMode: tab.approvalMode } : {}),
       ...(tab.selectedRepoId ? { selectedRepoId: tab.selectedRepoId } : {}),
     },
-    { ...deps, caller: () => caller, trustedInitiationSource: 'hook' },
+    {
+      ...deps,
+      caller: () => daemonHostChatCaller(BUILTIN_GH_CHAT_HOOK_FEATURE),
+      trustedHostSend: {
+        feature: BUILTIN_GH_CHAT_HOOK_FEATURE,
+        initiator: 'local',
+      },
+    },
   );
-  // The route moved between the create and the send: nothing ran in process.
   if (sent === undefined)
     throw unwired(
       'route_changed',

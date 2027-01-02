@@ -1,7 +1,3 @@
-/**
- * Canonical grammar for user-visible skill and plugin-member invocations.
- * Unknown and tool-loop harnesses intentionally use bare names.
- */
 export type InvocationHarness = string | null | undefined;
 
 export function invocationPrefixForHarness(harness: InvocationHarness): string {

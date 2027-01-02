@@ -22,26 +22,6 @@ import {
 } from './identity';
 import { hkdfSha256, randomBytes, sha256, subtleCrypto } from './web-crypto';
 
-/**
- * Mutually authenticated key exchange between two devices over the untrusted
- * relay; a byte-for-byte port of the desktop handshake
- * (`apps/desktop-app/src/main/remote-control/crypto/handshake.ts`).
- *
- *   1. I → R  hello1  { purpose, initiatorKey, commitment = H("commit"||eI||nI), delegation? }
- *   2. R → I  hello2  { responderKey, eR, nR }
- *   3. I → R  hello3  { eI, nI, sig_I("initiator" || transcript) }
- *   4. R → I  hello4  { sig_R("responder" || transcript) }
- *
- * The transcript hash is SHA-256 over the u32-length-prefixed protocol label,
- * purpose, session ID, both identity keys, commitment, both ephemeral keys
- * and both nonces, in that order. Traffic keys are HKDF-SHA256 over
- * X25519(eI, eR) salted with the transcript: 32 bytes initiator→responder,
- * then 32 bytes responder→initiator. The six-digit short authentication
- * string is the big-endian u32 of a 4-byte HKDF output modulo 1,000,000.
- *
- * An optional hosted delegation rides in hello1. It is not transcript input:
- * its session key must equal `initiatorKey`, which the transcript binds.
- */
 export const HANDSHAKE_PROTOCOL = 'canopy-remote-control/1';
 
 export type HandshakePurpose = 'control' | 'pair';
@@ -84,11 +64,8 @@ export interface HandshakeResult {
   peerPublicKey: string;
   sendKey: Bytes;
   receiveKey: Bytes;
-  /** Transcript hash; pairing proofs MAC it. */
   transcriptHash: Bytes;
-  /** Six-digit short authentication string for first-time pairing. */
   shortAuthenticationString: string;
-  /** The delegation hello1 carried (sent by an initiator, received by a responder). */
   delegation: HostedDelegation | null;
 }
 
@@ -269,7 +246,6 @@ async function deriveResult(
       ),
     );
   } catch {
-    // WebCrypto refuses small-order points (an all-zero shared secret).
     throw new HandshakeError('weak_key', 'Peer ephemeral key is degenerate.');
   }
   if (shared.every((byte) => byte === 0)) {
@@ -310,22 +286,11 @@ export interface HandshakeInitiatorOptions {
   sessionId: Uint8Array;
   purpose: HandshakePurpose;
   identity: DeviceIdentity;
-  /** Device the initiator addressed through the relay. */
   peerDeviceId: string;
-  /**
-   * Pinned public key for `control` sessions. Pairing has no pin yet; the
-   * peer key must still hash to `peerDeviceId`.
-   */
   pinnedPeerPublicKey: string | null;
-  /** Hosted delegation for this session's identity, sent in hello1. */
   delegation?: HostedDelegation | null;
 }
 
-/**
- * The controller's side. Every step is asynchronous (WebCrypto); a step
- * claims its stage before awaiting, so a re-entrant or out-of-order message
- * fails instead of racing.
- */
 export class HandshakeInitiator {
   private stage:
     | 'new'
@@ -455,7 +420,6 @@ export class HandshakeInitiator {
   }
 }
 
-/** What a responder is asked before answering hello1. */
 export interface HandshakeAuthorizationRequest {
   purpose: HandshakePurpose;
   initiatorKey: string;
@@ -465,12 +429,7 @@ export interface HandshakeAuthorizationRequest {
 export interface HandshakeResponderOptions {
   sessionId: Uint8Array;
   identity: DeviceIdentity;
-  /** Source device reported by the relay for hello1. */
   peerDeviceId: string;
-  /**
-   * Decides whether a peer may open a session of this purpose, before hello2
-   * is sent. The session manager asks again after hello3.
-   */
   authorize: (
     request: HandshakeAuthorizationRequest,
   ) => boolean | Promise<boolean>;

@@ -62,10 +62,6 @@ export class McpVerificationAttempts {
     };
   }
 
-  cancelRunning(ownerId: number, verificationId: string): void {
-    this.receipts.get(`${ownerId}:${verificationId}`)?.finish?.();
-  }
-
   cancelOwner(ownerId: number): void {
     for (const receipt of this.receipts.values()) {
       if (receipt.ownerId === ownerId) receipt.finish?.();

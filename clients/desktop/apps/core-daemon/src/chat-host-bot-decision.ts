@@ -25,16 +25,6 @@ import {
 } from './chat-host-reads';
 import { daemonChatExecutionUncomposed } from './chat-host-sessions';
 
-/**
- * CAN-9199 L2-2 (CAN-10156): `core.chat.botDecision.override`, Electron
- * main's `bots:decision-override` committed in one chat-state transaction
- * over the full transcript (`planBotDecisionOverride`, shared with main).
- * Admission before any I/O: ownership rows, a desktop caller, valid confined
- * ids; any non-Bot scope answers `not-found` unread. It checks the `bots` Labs
- * gate but not the Bot modes switch: main's IPC checks that, and it is the
- * only entry (the relay refuses `core.chat.botDecision.*` as admin).
- */
-
 export const DAEMON_CHAT_BOT_DECISION_MODULE = 'core.daemon.chat-bot-decision';
 
 export const DAEMON_CHAT_BOT_DECISION_OPERATIONS = [
@@ -44,17 +34,13 @@ export const DAEMON_CHAT_BOT_DECISION_OPERATIONS = [
 export interface DaemonChatBotDecisionModuleOptions {
   readonly dataRoot: string;
   readonly ownership: readonly StorageOwnershipRow[];
-  /** The chat repository the Override commits through. */
   readonly getRepository: () => ChatStateV2Repository | undefined;
-  /** The `bots` Labs gate; the data root's Labs files by default. */
   readonly isBotsEnabled?: () => Promise<boolean>;
-  /** The scope's storage confinement; the data root's by default. */
   readonly confine?: (scope: {
     readonly workspaceId: string;
     readonly worktreeId: string;
   }) => Promise<void>;
   readonly now?: () => number;
-  /** The host's admission around the module (scope deletion fences). */
   readonly admit?: (module: RuntimeModule) => RuntimeModule;
 }
 
@@ -89,7 +75,6 @@ export function createDaemonChatBotDecisionModule(
     },
     context: CanopyHandlerContext,
   ): Promise<CoreChatBotDecisionOverrideResult> => {
-    // Literal rows: neither chat row is platform-scoped (CAN-7524 golden).
     const namespace = !evaluateStorageWrite(
       'chat_storage_v2',
       'daemon',
@@ -125,7 +110,6 @@ export function createDaemonChatBotDecisionModule(
     if (!isValidId(params.chatId))
       throw canopyInvalidArgumentError('Invalid chat identifier.');
     if (!(await isBotsEnabled())) return { status: 'unavailable' };
-    // Only a Bot's chat records decisions; nothing else is read.
     if (!isBotProjectId(scope.projectId)) return { status: 'not-found' };
     try {
       await confine(params.scope);
@@ -136,8 +120,6 @@ export function createDaemonChatBotDecisionModule(
     if (!repository)
       throw daemonChatExecutionUncomposed('The chat host is not composed.');
     let result: CoreChatBotDecisionOverrideResult = { status: 'not-found' };
-    // No mutation ID: the scan in the transaction is the idempotency check,
-    // and a recorded ID would skip it and answer a repeat as not found.
     await repository.transactWith(
       scope,
       (current) => {

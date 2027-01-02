@@ -11,36 +11,15 @@ import {
   keyedOperationErrorSchema,
 } from '../shared';
 
-/**
- * Organization transcripts: owners browse, download and export the chat
- * transcripts members share with the organization
- * (docs/organization-transcripts.md). Served by the web core only; desktop and
- * the daemon answer `capability_unavailable`.
- */
-
-/** Sessions list page size: 50 by default, at most 100. */
 export const ORG_TRANSCRIPT_SESSIONS_DEFAULT_LIMIT = 50;
 export const ORG_TRANSCRIPT_SESSIONS_MAX_LIMIT = 100;
-/** Exports and access log page size. */
 export const ORG_TRANSCRIPT_LIST_DEFAULT_LIMIT = 25;
 export const ORG_TRANSCRIPT_LIST_MAX_LIMIT = 100;
-/** A date range spans at most 366 days. */
 export const ORG_TRANSCRIPT_MAX_RANGE_DAYS = 366;
-/** Export caps: sessions per export. */
 export const ORG_TRANSCRIPT_EXPORT_SESSION_LIMIT = 20_000;
-/**
- * Transcript bytes one export reads: bodies (the selection rule's per-turn
- * measure) plus the selected extras, uncompressed. This bounds the work, so
- * an export finishes inside one attempt's 50-minute deadline: staging's
- * one-read worker read a team's 7.0 GB day at 14.7 MB/s (2026-11-29), so
- * 20 GiB takes about 24 minutes, about half the deadline.
- */
 export const ORG_TRANSCRIPT_EXPORT_CONTENT_BYTE_LIMIT = 20 * 1024 ** 3;
-/** The download: the ZIP's bytes before encryption. */
 export const ORG_TRANSCRIPT_EXPORT_BYTE_LIMIT = 4 * 1024 ** 3;
-/** A Ready export can be downloaded for 7 days. */
 export const ORG_TRANSCRIPT_EXPORT_RETENTION_DAYS = 7;
-/** A single-session download is synchronous up to 50 MiB. */
 export const ORG_TRANSCRIPT_SESSION_DOWNLOAD_BYTE_LIMIT = 50 * 1024 * 1024;
 
 export const ORG_TRANSCRIPT_DOWNLOAD_FORMATS = ['md', 'jsonl'] as const;
@@ -54,16 +33,11 @@ export type OrgTranscriptDownloadFormat = z.output<
 const isoInstant = z.iso.datetime({ offset: true });
 const cursor = z.string().min(1).max(512);
 
-/** A required `[from, to)` range of at most 366 days. */
 const dateRangeShape = {
   from: isoInstant,
   to: isoInstant,
 };
 
-/**
- * Why a `[from, to)` range is invalid, or null. Params schemas stay plain
- * objects (so hosts can extend them); every server enforces this.
- */
 export function orgTranscriptRangeProblem(range: {
   from: string;
   to: string;
@@ -77,26 +51,17 @@ export function orgTranscriptRangeProblem(range: {
   return null;
 }
 
-/** Session-level filters shared by the list, the estimate and the export. */
 const sessionFilterShape = {
   organizationId: z.uuid(),
   ...dateRangeShape,
-  /** An opaque member ID the server issued (a user external ID). */
   memberUserId: z.uuid().optional(),
-  /**
-   * An opaque project ID the server issued (a workspace external ID). It
-   * matches every workspace with that project's name, since each member keeps
-   * their own workspace for a shared project.
-   */
   projectId: z.uuid().optional(),
   model: z.string().min(1).max(256).optional(),
 };
 
 export const OrgTranscriptMemberSchema = z.strictObject({
-  /** Null when the user account no longer exists. */
   id: z.uuid().nullable(),
   name: z.string().nullable(),
-  /** True when the user has no membership in the organization anymore. */
   formerMember: z.boolean(),
 });
 export type OrgTranscriptMember = z.output<typeof OrgTranscriptMemberSchema>;
@@ -109,7 +74,6 @@ export const OrgTranscriptProjectSchema = z.strictObject({
 export const OrgTranscriptSessionStatusSchema = z.enum(['done', 'failed']);
 
 export const OrgTranscriptSessionSummarySchema = z.strictObject({
-  /** The canonical session ID: the lowest-id qualifying turn's external ID. */
   id: z.uuid(),
   member: OrgTranscriptMemberSchema,
   project: OrgTranscriptProjectSchema,
@@ -134,10 +98,6 @@ export type OrgTranscriptFilterOptions = z.output<
   typeof OrgTranscriptFilterOptionsSchema
 >;
 
-/**
- * One transcript message, the shape the memory explorer's transcript renderer
- * (`ExplorerTranscriptMessage`) already consumes.
- */
 export const OrgTranscriptMessageSchema = z.strictObject({
   scope: z.literal('worktree'),
   localChatId: z.string(),
@@ -161,7 +121,6 @@ export const OrgTranscriptTurnSchema = z.strictObject({
   completedAt: isoInstant.nullable(),
   model: z.string().nullable(),
   messages: z.array(OrgTranscriptMessageSchema),
-  /** Set when this part of the transcript can't be read. */
   unavailable: OrgTranscriptTurnUnavailableSchema.optional(),
 });
 export type OrgTranscriptTurn = z.output<typeof OrgTranscriptTurnSchema>;
@@ -184,7 +143,6 @@ export const OrgTranscriptExportFailureReasonSchema = z.enum(
 
 export const OrgTranscriptExportSchema = z.strictObject({
   id: z.uuid(),
-  /** `deleted` exports are only returned by `exports.delete`. */
   status: z.enum([...ORG_TRANSCRIPT_EXPORT_STATUSES, 'deleted']),
   requestedAt: isoInstant,
   requestedBy: OrgTranscriptMemberSchema.nullable(),
@@ -216,7 +174,6 @@ export const OrgTranscriptAccessEventSchema = z.strictObject({
   subject: OrgTranscriptMemberSchema.nullable(),
   sessionId: z.uuid().nullable(),
   sessionBranchName: z.string().nullable(),
-  /** The export's `requestedAt`, for export events. */
   exportRequestedAt: isoInstant.nullable(),
   sessionCount: z.number().int().min(0).nullable(),
   format: OrgTranscriptDownloadFormatSchema.nullable(),
@@ -298,9 +255,7 @@ export type OrgTranscriptExportsListParams = z.output<
 export const OrgTranscriptExportsListResultSchema = z.strictObject({
   exports: z.array(OrgTranscriptExportSchema),
   nextCursor: cursor.nullable(),
-  /** The org's QUEUED or RUNNING export, if any: Export is off while set. */
   activeExport: OrgTranscriptExportSchema.nullable(),
-  /** False when export storage isn't configured: Export is off. */
   storageAvailable: z.boolean(),
 });
 export type OrgTranscriptExportsListResult = z.output<
@@ -341,7 +296,6 @@ export type OrgTranscriptAccessEventsListResult = z.output<
   typeof OrgTranscriptAccessEventsListResultSchema
 >;
 
-/** Operation-specific error codes. */
 export const ORG_TRANSCRIPT_ERROR_CODES = {
   tooLarge: 'core.organizationTranscripts.exports.tooLarge',
   activeExportExists: 'core.organizationTranscripts.exports.activeExportExists',
@@ -350,10 +304,6 @@ export const ORG_TRANSCRIPT_ERROR_CODES = {
   storageUnavailable: 'core.organizationTranscripts.storageUnavailable',
 } as const;
 
-/**
- * Owners only, and never through an agent: `agent-chat` sessions never hold
- * this grant.
- */
 export const ORG_TRANSCRIPTS_GRANT = 'core.organizationTranscripts.owner';
 
 const BASE = {
@@ -363,7 +313,6 @@ const BASE = {
   placement: 'core-only',
 } as const;
 
-// Web-core only. Do not compose into desktop or daemon definitions.
 export const CORE_ORGANIZATION_TRANSCRIPT_QUERIES = defineCanopyQueryRegistry(
   'core',
   {

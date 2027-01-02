@@ -25,49 +25,94 @@ import {
 } from '../lib/canopy-cloud-account-store';
 import type { AccountOrganizationSettingsService } from './account-organization-settings';
 import {
-  clearLocalModelGateway,
-  readLocalModelGateway,
-  readLocalModelGatewayKeptAccountChoice,
-  readLocalModelGatewaySnapshot,
-  recordLocalModelGatewayConflictNotice,
-  recordLocalModelGatewayKeptAccountChoice,
-  subscribeLocalModelGatewayChanges,
-} from '../lib/local-model-gateway-store';
-import { adoptLocalModelGatewayCredential } from '../lib/model-gateway-credential-store';
+  adoptDeviceModelGatewayCredentialInDaemon,
+  recordDeviceModelGatewayChoiceInDaemon,
+} from '../canopy-runtime/electron-daemon-model-gateway-custody-access';
+import {
+  readModelGatewayDeviceSnapshot,
+  subscribeModelGatewayDeviceChanges,
+  withLegacyGatewayErrors,
+} from '../canopy-runtime/model-gateway-custody-callers';
 import { sendToAllWindows, sendToWindow } from '../lib/window-send';
 import { refreshLocalModelGatewayPolicy } from './org-enforced-settings';
 
-/**
- * The device AI gateway's two background jobs:
- *
- * - Policy sync: re-applies the gateway policy whenever the device gateway
- *   changes, and once at startup, then tells windows to re-read it.
- * - Sign-in migration: once an account names a Personal organization, moves
- *   the device gateway into it when the account has none or has the same
- *   URL. When the account has a different URL, the user chooses which one
- *   to keep; windows hear about it once per device-config revision.
- */
+const readDeviceGateway = (): Promise<PersonalAiGatewayConfig | null> =>
+  readModelGatewayDeviceSnapshot().then((device) => device.gateway);
 
-/** Policy sync waits; the last attempt gives up until the next change. */
+const readDeviceGatewaySnapshot = readModelGatewayDeviceSnapshot;
+
+const readKeptAccountChoice = async (
+  accountId: string,
+): Promise<string | null> =>
+  (await readModelGatewayDeviceSnapshot(accountId)).keptAccountRevision ?? null;
+
+const recordConflictNotice = async (
+  accountId: string,
+  revision: string,
+): Promise<boolean> =>
+  (
+    await withLegacyGatewayErrors(() =>
+      recordDeviceModelGatewayChoiceInDaemon({
+        choice: 'conflictNotice',
+        accountId,
+        revision,
+      }),
+    )
+  ).recorded;
+
+const recordKeptAccountChoice = async (
+  accountId: string,
+  revision: string,
+): Promise<void> => {
+  await withLegacyGatewayErrors(() =>
+    recordDeviceModelGatewayChoiceInDaemon({
+      choice: 'keptAccount',
+      accountId,
+      revision,
+    }),
+  );
+};
+
+const subscribeDeviceGatewayChanges = (listener: () => void): (() => void) =>
+  subscribeModelGatewayDeviceChanges(listener);
+
+async function adoptDeviceGateway(
+  account: { accountId: string; personalOrganizationId: string },
+  local: PersonalAiGatewayConfig,
+  baseUrl: string,
+): Promise<{
+  key: 'adopted' | 'exists' | 'no-key' | 'unauthorized';
+  deviceKept: boolean;
+}> {
+  const adopted = await withLegacyGatewayErrors(() =>
+    adoptDeviceModelGatewayCredentialInDaemon({
+      expectedAccountId: account.accountId,
+      accountId: account.accountId,
+      organizationId: account.personalOrganizationId,
+      baseUrl,
+      deviceRevision: local.revision,
+    }),
+  );
+  const key = adopted.key === 'noKey' ? 'no-key' : adopted.key;
+  return {
+    key,
+    deviceKept:
+      (key === 'adopted' || key === 'exists') && !adopted.deviceCleared,
+  };
+}
+
 const RETRY_DELAYS_MS = [2_000, 5_000, 15_000, 30_000, 60_000, 120_000];
 
-/** Migration backoff: it keeps trying while the device copy exists. */
 function migrationRetryDelay(attempt: number): number {
   return Math.min(2_000 * 2 ** attempt, 5 * 60_000);
 }
 
-/**
- * Running migrations to restart from scratch, forgetting what they settled:
- * the user's choice changed the account, so the settled revision no longer
- * describes it.
- */
 const migrationRestarts = new Set<() => void>();
 
 function restartMigrations(): void {
   for (const restart of migrationRestarts) restart();
 }
 
-/** `no_window`: a notice is due but no window can show it yet. */
 type ReconcileOutcome = 'done' | 'idle' | 'retry' | 'no_window';
 
 class HostedGatewayError extends Error {
@@ -77,7 +122,6 @@ class HostedGatewayError extends Error {
   }
 }
 
-/** Failures worth another attempt: the flag, the session or the network. */
 function retryable(payload: SettingsErrorPayload): boolean {
   return (
     payload.code === 'not_found' ||
@@ -111,7 +155,6 @@ async function currentMigrationAccount(): Promise<MigrationAccount | null> {
   return read.status === 'ok' ? migrationAccount(read.entry) : null;
 }
 
-/** Loaded lazily, as the agent action does, to keep this module's graph small. */
 async function settingsService(): Promise<AccountOrganizationSettingsService> {
   return (
     await import('./account-organization-settings-host')
@@ -139,10 +182,7 @@ async function writeHostedGateway(
   expectedRevision: string,
 ): Promise<{ ok: true } | { ok: false; error: SettingsErrorPayload }> {
   const service = await settingsService();
-  // Sent only when set: a server that predates kinds refuses the field, and
-  // a new URL without one clears the account's. Taken only from the snapshot
-  // that holds this config, so a save in between can't pair them wrongly.
-  const snapshot = await readLocalModelGatewaySnapshot();
+  const snapshot = await readDeviceGatewaySnapshot();
   const kind =
     snapshot.gateway?.revision === local.revision ? snapshot.gatewayKind : null;
   const response = await service.write({
@@ -154,7 +194,6 @@ async function writeHostedGateway(
       displayName: local.displayName,
       baseUrl: local.baseUrl,
       ...(kind ? { kind } : {}),
-      // Model IDs are kept, so chats that selected one keep it.
       models: local.models,
       enabled: local.enabled,
       onlyThisGateway: local.onlyThisGateway,
@@ -191,51 +230,29 @@ async function readHostedForMigration(
   }
 }
 
-/**
- * The account has a different gateway, so the user chooses. Until then the
- * device copy stays for signed-out use. Report it once per account and
- * device-config revision, and only when a window can show it; with none
- * open, the pass waits for one.
- */
 async function reportConflict(
   account: MigrationAccount,
   local: PersonalAiGatewayConfig,
 ): Promise<ReconcileOutcome> {
-  if (
-    (await readLocalModelGatewayKeptAccountChoice(account.accountId)) ===
-    local.revision
-  )
+  if ((await readKeptAccountChoice(account.accountId)) === local.revision)
     return 'done';
   const window =
     BrowserWindow.getFocusedWindow() ?? BrowserWindow.getAllWindows()[0];
   if (!window) return 'no_window';
-  // One window shows the notice; every window mounts its listener.
-  if (
-    await recordLocalModelGatewayConflictNotice(
-      account.accountId,
-      local.revision,
-    )
-  )
+  if (await recordConflictNotice(account.accountId, local.revision))
     sendToWindow(window, IPC_CHANNELS.localModelGatewayMigrationConflict);
   return 'done';
 }
 
-/** The config is on the account: move the key, then clear the device copy. */
 async function finishMove(
   account: MigrationAccount,
   local: PersonalAiGatewayConfig,
   baseUrl: string,
 ): Promise<ReconcileOutcome> {
   if (!sameAccount(await currentMigrationAccount(), account)) return 'idle';
-  const adopted = await adoptLocalModelGatewayCredential({
-    accountId: account.accountId,
-    organizationId: account.personalOrganizationId,
-    baseUrl,
-  });
-  if (adopted === 'unauthorized') return 'retry';
-  // A device edit since this pass read it stays; the next pass decides it.
-  await clearLocalModelGateway(local.revision);
-  if (adopted === 'adopted') {
+  const adopted = await adoptDeviceGateway(account, local, baseUrl);
+  if (adopted.key === 'unauthorized') return 'retry';
+  if (adopted.key === 'adopted') {
     const { afterModelGatewayCredentialChanged } =
       await import('../ipc/settings');
     await afterModelGatewayCredentialChanged(account.personalOrganizationId);
@@ -244,14 +261,9 @@ async function finishMove(
       account.personalOrganizationId,
     );
   }
-  return 'done';
+  return adopted.deviceKept ? 'retry' : 'done';
 }
 
-/**
- * Both copies name the same gateway, so the device key works for the
- * account's copy whatever its other fields say: an earlier pass wrote it, a
- * web edit landed since, or the account set up the same gateway itself.
- */
 const sameEndpoint = (
   hosted: PersonalAiGatewayConfig | null,
   baseUrl: string,
@@ -259,7 +271,6 @@ const sameEndpoint = (
   normalizeModelGatewayBaseUrl(hosted?.baseUrl) ===
   normalizeModelGatewayBaseUrl(baseUrl);
 
-/** One decision against the hosted gateway; `again` after a stale revision. */
 async function reconcileOnce(
   account: MigrationAccount,
   local: PersonalAiGatewayConfig,
@@ -277,21 +288,13 @@ async function reconcileOnce(
     hosted?.revision ?? 'absent',
   );
   if (written.ok) return finishMove(account, local, baseUrl);
-  // Someone saved a gateway meanwhile: decide again against it.
   return written.error.serverCode === 'stale_revision'
     ? 'again'
     : failureOutcome(written.error);
 }
 
-/**
- * One idempotent pass. Safe to repeat after any partial failure: a hosted
- * gateway on the device's URL means the config already moved, so only the
- * key and the device copy remain. The hosted gate decides whether gateway
- * settings are available; its `not_found` retries, so a flag that has not
- * answered since sign-in only delays the move.
- */
 async function reconcileLocalModelGateway(): Promise<ReconcileOutcome> {
-  const local = await readLocalModelGateway();
+  const local = await readDeviceGateway();
   const baseUrl = local?.baseUrl;
   if (!local || !baseUrl) return 'idle';
   const account = await currentMigrationAccount();
@@ -302,14 +305,7 @@ async function reconcileLocalModelGateway(): Promise<ReconcileOutcome> {
   return second === 'again' ? 'retry' : second;
 }
 
-/**
- * The choice the AI gateway page offers while the account and this device
- * name different gateways, or null when there is none to make (including when
- * the account's gateway can't be read right now).
- */
 export async function readLocalModelGatewayMigrationChoice(): Promise<LocalModelGatewayMigrationChoice | null> {
-  // Only the isolated settings bridge can supply the fresh hosted fact.
-  // Fence the whole exchange, including a sign-out and back in mid-read.
   let changed = false;
   const unsubscribe = subscribeCanopyCloudAccountChanges(() => {
     changed = true;
@@ -345,11 +341,6 @@ export async function readLocalModelGatewayMigrationChoice(): Promise<LocalModel
   }
 }
 
-/**
- * Replace the account's gateway with the device's, only at the revision the
- * user saw. A stale revision is refused, so the page re-reads and asks again
- * rather than overwriting a gateway the user never looked at.
- */
 async function replaceAccountGatewayWithDevice(
   account: MigrationAccount,
   local: PersonalAiGatewayConfig,
@@ -358,38 +349,25 @@ async function replaceAccountGatewayWithDevice(
 ): Promise<void> {
   const written = await writeHostedGateway(account, local, accountRevision);
   if (!written.ok) {
-    // An uncertain write may have landed; the migration re-reads the account
-    // and finishes the move if it did.
     restartMigrations();
     throw new SettingsOperationError(written.error);
   }
-  // The account now names the device's URL. A key it can't adopt yet stays
-  // on the device, and the migration retries the move with backoff.
   const moved = await finishMove(account, local, baseUrl).catch(
     (): ReconcileOutcome => 'retry',
   );
   if (moved !== 'done') restartMigrations();
 }
 
-/**
- * Apply the user's choice between the account's gateway and this device's.
- * `device` replaces the account's copy, at the account revision the choice
- * showed, and moves the key; `account` keeps the account's and leaves the
- * device copy for signed-out use.
- */
 export async function chooseLocalModelGatewayMigration(
   decision: LocalModelGatewayMigrationDecision,
   accountRevision: string,
 ): Promise<void> {
-  const local = await readLocalModelGateway();
+  const local = await readDeviceGateway();
   const account = await currentMigrationAccount();
   if (!local?.baseUrl || !account)
     throw new SettingsOperationError({ code: 'not_found' });
   if (decision === 'account') {
-    await recordLocalModelGatewayKeptAccountChoice(
-      account.accountId,
-      local.revision,
-    );
+    await recordKeptAccountChoice(account.accountId, local.revision);
     return;
   }
   await replaceAccountGatewayWithDevice(
@@ -400,10 +378,6 @@ export async function chooseLocalModelGatewayMigration(
   );
 }
 
-/**
- * Re-apply the gateway policy whenever the device gateway changes, and once
- * now. Windows re-read the device gateway after the catalog updated.
- */
 export function startLocalModelGatewayPolicySync(): () => void {
   let disposed = false;
   let timer: ReturnType<typeof setTimeout> | null = null;
@@ -413,9 +387,7 @@ export function startLocalModelGatewayPolicySync(): () => void {
     timer = null;
     await refreshLocalModelGatewayPolicy();
     sendToAllWindows(IPC_CHANNELS.localModelGatewayChanged);
-    // An unreadable device store kept the previous policy; nothing else
-    // re-applies it while signed out, so try again with backoff.
-    const readable = await readLocalModelGateway().then(
+    const readable = await readDeviceGateway().then(
       () => true,
       () => false,
     );
@@ -432,7 +404,7 @@ export function startLocalModelGatewayPolicySync(): () => void {
     }, delay);
     timer.unref?.();
   };
-  const unsubscribe = subscribeLocalModelGatewayChanges(() => {
+  const unsubscribe = subscribeDeviceGatewayChanges(() => {
     attempt = 0;
     void apply();
   });
@@ -444,19 +416,15 @@ export function startLocalModelGatewayPolicySync(): () => void {
   };
 }
 
-/** Run the sign-in migration on account changes and once at startup. */
 export function startLocalModelGatewayMigration(): () => void {
   let disposed = false;
   let timer: ReturnType<typeof setTimeout> | null = null;
   let attempt = 0;
   let running = false;
   let rerun = false;
-  /** Account and device revision a finished pass already settled. */
   let settled: string | null = null;
-  /** Stops waiting for a window that can show a pending notice. */
   let stopWindowWait: (() => void) | null = null;
 
-  /** Run again once a window has loaded, without spending retries. */
   const waitForWindow = (): void => {
     if (disposed || stopWindowWait) return;
     const onWindow = (_event: unknown, window: BrowserWindow): void => {
@@ -485,7 +453,7 @@ export function startLocalModelGatewayMigration(): () => void {
   const settledKey = async (): Promise<string | null> => {
     const [account, local] = await Promise.all([
       currentMigrationAccount(),
-      readLocalModelGateway(),
+      readDeviceGateway(),
     ]);
     return account && local?.baseUrl
       ? `${account.accountId}/${account.personalOrganizationId}/${local.revision}`
@@ -514,7 +482,6 @@ export function startLocalModelGatewayMigration(): () => void {
       if (outcome === 'no_window') waitForWindow();
       if (outcome === 'done') settled = key;
     } catch {
-      // Best effort: the next account or device change tries again.
     } finally {
       running = false;
       if (rerun) {
@@ -534,7 +501,7 @@ export function startLocalModelGatewayMigration(): () => void {
   };
   migrationRestarts.add(restartUnsettled);
   const stopAccount = subscribeCanopyCloudAccountChanges(restart);
-  const stopLocal = subscribeLocalModelGatewayChanges(restart);
+  const stopLocal = subscribeDeviceGatewayChanges(restart);
   const stopFlags = getFeatureFlagService().onSnapshotChanged(() => {
     if (attempt > 0) armRun(0);
   });

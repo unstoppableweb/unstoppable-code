@@ -1,13 +1,3 @@
-/**
- * Account proxy preference commits (opt-in, provider routing, connection),
- * signalled synchronously as soon as the effective served preferences change
- * (durable own commit, foreign revision adoption, or locally persisted outbox
- * save), before client-local writes and host effects (CAN-9909). The proxy
- * service reconciles them later, asynchronously; a provider usage lookup or
- * route lookup that captured the old settings in between must not use or date
- * retired settings as current, so its readers fence on this signal and its
- * monotonic commit revision.
- */
 import type { AiCreditsRoutingMode } from '@canopy/desktop-shared/types';
 import type { AccountProxyConnection } from '@canopy/desktop-shared/types/account-proxy';
 
@@ -18,7 +8,6 @@ let proxyPreferenceCommitRevision = 0;
 let proxyOptOutRevision = 0;
 let latestCommittedAiCreditsRoutingMode: AiCreditsRoutingMode | undefined;
 
-/** The domain preference keys that change the account proxy's settings. */
 export const ACCOUNT_PROXY_PREFERENCE_KEYS = [
   'accountProxyEnabled',
   'accountProxyKeepChatOnOneAccount',
@@ -29,21 +18,14 @@ export const ACCOUNT_PROXY_PREFERENCE_KEYS = [
 
 type AccountProxyPreferenceKey = (typeof ACCOUNT_PROXY_PREFERENCE_KEYS)[number];
 
-/** Monotonic revision advanced synchronously on every proxy preference or connection commit. */
 export function getAccountProxyPreferenceCommitRevision(): number {
   return proxyPreferenceCommitRevision;
 }
 
-/**
- * Monotonic revision advanced synchronously only when a commit turns
- * `accountProxyEnabled` off. A (re)connect's own connection commit does not
- * advance it, so the connect can tell the user's opt-out apart (CAN-9909).
- */
 export function getAccountProxyOptOutRevision(): number {
   return proxyOptOutRevision;
 }
 
-/** Subscribe to committed account proxy preference or connection changes. */
 export function onAccountProxyPreferencesCommitted(
   listener: () => void,
 ): () => void {
@@ -53,24 +35,15 @@ export function onAccountProxyPreferencesCommitted(
   };
 }
 
-/** Call right after a commit that changed an account proxy preference or connection. */
 export function notifyAccountProxyPreferencesCommitted(): void {
   proxyPreferenceCommitRevision += 1;
   for (const listener of Array.from(listeners)) {
     try {
       listener();
-    } catch {
-      // A subscriber cannot prevent the preference commit from progressing.
-    }
+    } catch {}
   }
 }
 
-/**
- * Applies a committed AI Credits routing mode to its live cache. Usage
- * lookups read the mode there, so it is applied before any signal; the
- * cache announces its own change. If a commit already landed before this
- * module registered, it is applied immediately.
- */
 export function registerAiCreditsRoutingModeCommitApplier(
   applier: (mode: AiCreditsRoutingMode) => void,
 ): () => void {
@@ -78,21 +51,13 @@ export function registerAiCreditsRoutingModeCommitApplier(
   if (latestCommittedAiCreditsRoutingMode !== undefined) {
     try {
       applier(latestCommittedAiCreditsRoutingMode);
-    } catch {
-      // An applier cannot prevent module registration from succeeding.
-    }
+    } catch {}
   }
   return (): void => {
     routingModeAppliers.delete(applier);
   };
 }
 
-/**
- * Registers a synchronous fencer invoked immediately when `accountProxyConnection`
- * changes (disconnect or replacement) or `accountProxyEnabled` turns off, so
- * the proxy service retires its cached generation before downstream listeners
- * or quota fetches can expose the retired connection (CAN-9909).
- */
 export function registerAccountProxyConnectionCommitFencer(
   fencer: () => void,
 ): () => void {
@@ -122,12 +87,6 @@ type CommittedPreferences = Readonly<
   }
 >;
 
-/**
- * A committed or adopted effective preference change (own, foreign, or
- * locally persisted outbox): applies a changed AI Credits routing mode first,
- * then signals a changed account proxy preference or connection identity. Any
- * other commit does nothing.
- */
 export function noteAccountProxyPreferenceCommit(change: {
   readonly previous: CommittedPreferences;
   readonly next: CommittedPreferences;
@@ -140,9 +99,7 @@ export function noteAccountProxyPreferenceCommit(change: {
     for (const apply of Array.from(routingModeAppliers)) {
       try {
         apply(mode);
-      } catch {
-        // An applier cannot prevent the preference commit from progressing.
-      }
+      } catch {}
     }
   }
   const proxySettingChanged = ACCOUNT_PROXY_PREFERENCE_KEYS.some(
@@ -160,17 +117,10 @@ export function noteAccountProxyPreferenceCommit(change: {
     for (const fence of Array.from(connectionFencers)) {
       try {
         fence();
-      } catch {
-        // A fencer cannot prevent the preference commit from progressing.
-      }
+      } catch {}
     }
   }
   if (proxySettingChanged || connectionChanged) {
     notifyAccountProxyPreferencesCommitted();
   }
-}
-
-/** Reset cached commit state between tests. */
-export function resetAccountProxyPreferenceCommitsForTests(): void {
-  latestCommittedAiCreditsRoutingMode = undefined;
 }

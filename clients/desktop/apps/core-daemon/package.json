@@ -8,7 +8,6 @@
   "main": "./src/main.ts",
   "dependencies": {
     "@canopy/copilot-recipient": "workspace:*",
-    "@canopy/code-graph": "workspace:*",
     "@canopy/core-platform": "workspace:*",
     "@canopy/core-runtime": "workspace:*",
     "@canopy/core-transport": "workspace:*",
@@ -16,7 +15,9 @@
     "@canopy/memory-store": "workspace:*",
     "@canopy/plugin-interop": "workspace:*",
     "@canopy/protocol": "workspace:*",
-    "launchdarkly-node-client-sdk": "^3.3.1"
+    "bcryptjs": "3.0.3",
+    "launchdarkly-node-client-sdk": "^3.3.1",
+    "tar": "^8.0.2"
   },
   "devDependencies": {
     "@canopy/core-client": "workspace:*"

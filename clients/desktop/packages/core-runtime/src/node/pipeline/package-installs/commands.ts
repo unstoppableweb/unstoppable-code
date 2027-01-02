@@ -30,14 +30,6 @@ import {
   type PipelinePackageInstallWriter,
 } from './write';
 
-/*
- * `core.pipeline.packageInstalls.*` (CAN-9910, Audit #430): the daemon's
- * writes to `<data>/pipeline-package-installs.json`, through the ledger's one
- * locked writer. Only the desktop app on this machine may write; the daemon
- * composition grants the write grant to the launching desktop's proven peer
- * alone.
- */
-
 export const PIPELINE_PACKAGE_INSTALL_CALLER_REFUSED_MESSAGE =
   'Package installs are recorded only by the desktop app on this machine.';
 
@@ -52,7 +44,6 @@ export const CORE_PIPELINE_PACKAGE_INSTALL_WRITE_OPERATIONS = [
 
 const NEVER = { kind: 'never' } as const;
 
-// Persist only digests, never caller IDs, request keys or package payloads.
 function digest(value: string): string {
   return createHash('sha256').update(value).digest('hex');
 }
@@ -60,11 +51,8 @@ function digest(value: string): string {
 interface ReplayEntry {
   readonly fingerprint: string;
   result: Promise<unknown>;
-  /** Set once the write settled; only settled entries are evicted. */
   settled: boolean;
-  /** Past its commit boundary: every request joining it may see it commit. */
   dispatched: boolean;
-  /** Requests still waiting on the write; it stops when none is left. */
   live: number;
   readonly controller: AbortController;
   readonly markDispatched: (() => void)[];
@@ -164,12 +152,6 @@ export function createCorePipelinePackageInstallWriteHandlers(
     context: CanopyHandlerContext,
   ) => Promise<PipelinePackageInstallReleaseResult>;
 } {
-  // A replayed key answers the first request's result instead of writing
-  // again, so a retry after a lost reply never undoes a later write for the
-  // same owner; the key with other parameters is a conflict. A failed write
-  // releases its key so the same request can be retried. The write runs on
-  // its own signal, cancelled only when every request waiting on it has gone,
-  // so a retry that joins it never inherits the first request's cancel.
   const replays = new Map<string, ReplayEntry>();
 
   function attach(entry: ReplayEntry, context: CanopyHandlerContext): void {
@@ -206,7 +188,6 @@ export function createCorePipelinePackageInstallWriteHandlers(
     admit(context);
     const idempotencyKey = context.metadata.idempotencyKey;
     const fingerprint = digest(stableJson(params));
-    // JSON keeps caller, client, operation and key apart whatever they hold.
     const replayKey =
       idempotencyKey === undefined
         ? undefined
@@ -217,9 +198,6 @@ export function createCorePipelinePackageInstallWriteHandlers(
             idempotencyKey,
           ]);
     const cached = replayKey === undefined ? undefined : replays.get(replayKey);
-    // A write every request left before its commit boundary checks that
-    // under the lock and never lands, so a resend starts the write again
-    // rather than inherit that cancel.
     const existing =
       cached && cached.controller.signal.aborted && !cached.dispatched
         ? undefined
@@ -232,8 +210,6 @@ export function createCorePipelinePackageInstallWriteHandlers(
     }
     if (replayKey !== undefined) {
       evictSettled();
-      // Every kept entry is a write still in flight: take no new key until
-      // one settles, so the replay map stays bounded.
       if (replays.size >= MAX_REPLAY_ENTRIES)
         return Promise.reject(
           new CanopyOperationError({

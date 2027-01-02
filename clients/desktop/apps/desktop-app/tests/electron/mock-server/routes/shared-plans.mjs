@@ -1,45 +1,3 @@
-// Shared-plan cloud surface (plan workspace panels, phase 01).
-//
-// Serves the desktop owner's shared-plan client paths so Electron specs can
-// drive teammate comments through the real cloud client, IPC, persistence
-// merge, update event, and plan renderer:
-//
-//   GET  /api/v1/<ns>/plans/:id          → full `SharedPlanDetail`
-//   PUT  /api/v1/<ns>/plans/:id          → merge `commentThreads`, record body
-//   GET  /api/v1/<ns>/plans/:id/stream   → `plan.detail` SSE signals
-//
-// Client sources: `apps/desktop-app/src/main/plans/canopy-server-client.ts`
-// and `plan-realtime-subscription.ts`. Wire shapes:
-// `packages/protocol/src/plans/index.ts` (`SharedPlanDetail`,
-// `WirePlanCommentThread`, `SharedPlanUpdateRequest`) and
-// `packages/protocol/src/realtime/index.ts` (`PlanRealtimeSignal`). The SSE
-// framing mirrors `apps/web/src/lib/realtime/sse-core.ts`.
-//
-// State is keyed by the bearer credential like every other surface. A key
-// without a registered `sharedPlans` slice answers 404, so specs that never
-// opt in see the same "no plan route" behavior as before this module existed.
-// Runtime state lives on the registered scenario object
-// (`scenario.sharedPlansState`) and is dropped with it by `clearScenario`.
-// Re-registering a key mid-run wipes that state (and its activity counters),
-// so tests mutate a running scenario only through the control routes:
-//
-//   POST /__mock/shared-plans/:key/:planId/threads                     { thread, signal? }
-//   POST /__mock/shared-plans/:key/:planId/threads/:threadId/comments  { comment, signal? }
-//   POST /__mock/shared-plans/:key/:planId/threads/:threadId/status    { status, signal? }
-//   POST /__mock/shared-plans/:key/:planId/signal                      {}
-//   POST /__mock/shared-plans/:key/:planId/faults                      { getError }
-//   POST /__mock/shared-plans/:key/:planId/streams/close               {}
-//   GET  /__mock/shared-plans/:key/:planId/requests  → { puts, gets, streamConnections, openStreams, events }
-//   GET  /__mock/shared-plans/:key/:planId           → current detail
-//
-// Deliberate differences from the web service, noted for reviewers:
-//   - PUT bumps `remoteRevisionNumber` only when `snapshotHash` changes, like
-//     `updateSharedPlan` in `apps/web/src/lib/plans/plan-service.ts`, but it
-//     trusts the client's `snapshotHash` instead of recomputing it.
-//   - Signals come from an explicit per-plan event log. Control routes signal
-//     by default (`signal: false` opts out); a PUT signals only when the
-//     scenario sets `signalOnPut: true`, so startup sync stays quiet.
-
 import { createHash } from 'node:crypto';
 import {
   DEFAULT_SCENARIO,
@@ -56,10 +14,8 @@ const STREAM_POLL_MS = 100;
 const STREAM_KEEPALIVE_MS = 15_000;
 const STREAM_RETRY_ADVICE_MS = 3_000;
 
-/** Fixed fixture timestamp for seeded details that do not supply their own. */
 export const SHARED_PLAN_MOCK_TIME = '2026-06-11T12:00:00.000Z';
 
-/** Team owner that mirrors `seeders/shareMembership.mjs`. */
 export const SHARED_PLAN_MOCK_TEAM_OWNER = Object.freeze({
   type: 'team',
   id: '55555555-5555-4555-8555-555555555551',
@@ -84,7 +40,6 @@ function sha256Hex(input) {
   return createHash('sha256').update(input).digest('hex');
 }
 
-/** Sorted-key JSON so value-equal diagrams hash identically. */
 function stableStringify(value) {
   if (Array.isArray(value)) {
     return `[${value.map((entry) => stableStringify(entry)).join(',')}]`;
@@ -103,11 +58,6 @@ function diagramsHash(diagrams) {
   return sha256Hex(stableStringify(diagrams ?? null));
 }
 
-/**
- * Fill a seeded (possibly partial) shared plan into a complete
- * `SharedPlanDetail`. The default owner is the share-membership team so the
- * desktop's `shareFromRemote` keeps a visible team share after every GET/PUT.
- */
 export function buildSharedPlanDetail(seed) {
   if (!seed || typeof seed.id !== 'string' || seed.id.length === 0) {
     throw new Error('A shared-plan seed requires a remote id.');
@@ -143,14 +93,6 @@ export function buildSharedPlanDetail(seed) {
   return detail;
 }
 
-/**
- * Merge desktop-pushed wire threads into the server copy the way the web's
- * `syncInboundCommentThreads` does: upsert threads by id taking the incoming
- * status/anchor/anchorState, append comments with new ids, never delete, and
- * keep server-only (web-authored) threads. An existing comment is never
- * overwritten (the web upserts it with an empty update), so a desktop push
- * cannot replace a teammate's text.
- */
 export function mergeWireCommentThreads(existing, incoming) {
   const merged = clone(existing ?? []);
   for (const thread of incoming ?? []) {
@@ -174,7 +116,6 @@ export function mergeWireCommentThreads(existing, incoming) {
   return merged;
 }
 
-/** One SSE frame carrying a `RealtimeEventEnvelope<PlanRealtimeSignal>`. */
 export function formatPlanDetailFrame(event, remoteId) {
   const envelope = {
     type: 'plan.detail',
@@ -186,11 +127,6 @@ export function formatPlanDetailFrame(event, remoteId) {
   return `id: ${event.id}\nevent: plan.detail\ndata: ${JSON.stringify(envelope)}\n\n`;
 }
 
-/**
- * Resolve the replay cursor like the web: `Last-Event-ID` first, then
- * `?after`, accepting only non-negative integers. `null` means "no cursor",
- * which starts the stream at the current head.
- */
 export function parseStreamCursor(request, url) {
   const header = request.headers?.['last-event-id'];
   const raw =
@@ -242,20 +178,13 @@ function initialState(config) {
       gets: 0,
       streamConnections: 0,
       openStreams: 0,
-      // Per-plan GET failure set at runtime through `/faults`; it takes
-      // precedence over the scenario's `getError`.
       getError: null,
-      // Enders of this plan's open streams, for `/streams/close`.
       streamEnders: new Set(),
     };
   }
   return { nextEventId: 1, plans };
 }
 
-/**
- * Runtime state for `key`, or `null` when the key has no `sharedPlans` slice.
- * The frozen default scenario is never mutated.
- */
 function stateForKey(key) {
   const scenario = getScenario(key);
   if (scenario === DEFAULT_SCENARIO || !scenario?.sharedPlans) {
@@ -414,8 +343,6 @@ function handleStream(request, response, url, key, remoteId) {
     if (closed || response.destroyed || response.writableEnded) {
       return;
     }
-    // Re-read the registered scenario every tick rather than holding `entry`,
-    // so a cleared (or re-registered) scenario ends the stream.
     const latest = stateForKey(key)?.plans[remoteId];
     if (latest !== entry) {
       response.end();
@@ -436,8 +363,6 @@ function handleStream(request, response, url, key, remoteId) {
 
   const timer = setInterval(flush, STREAM_POLL_MS);
   timer.unref?.();
-  // `/streams/close` ends the response like a dropped connection; the client
-  // reconnects with `Last-Event-ID` and the event log replays what it missed.
   const end = () => {
     if (!response.writableEnded) response.end();
   };
@@ -526,8 +451,6 @@ async function handleControl(request, response, match) {
     return;
   }
 
-  // `readJsonBody` yields `undefined` for an empty body (a bare `/signal`)
-  // and `null` for malformed JSON.
   const parsed = await readJsonBody(request);
   const body = parsed === undefined ? {} : parsed;
   if (body === null || typeof body !== 'object' || Array.isArray(body)) {
@@ -630,11 +553,6 @@ async function handleControl(request, response, match) {
   });
 }
 
-/**
- * Handle a shared-plan cloud or control route. Returns `true` when the request
- * was answered. Unhandled methods on the plan paths return `false` so the
- * remaining surfaces keep their existing behavior.
- */
 export async function handleSharedPlansRequest(request, response, url) {
   const { pathname } = url;
   const method = request.method;

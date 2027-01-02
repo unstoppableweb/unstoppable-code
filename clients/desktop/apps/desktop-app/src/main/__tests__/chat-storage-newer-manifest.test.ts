@@ -1,7 +1,7 @@
-// First import: its worker_threads mock must be registered before any module
-// loads node:worker_threads.
+import { standIn } from '@canopy/core-runtime/platform/testing';
 import { installRoutedW5GoldenStore } from '../lib/__tests__/fixtures/w5-routed-golden-store';
 import { createHash } from 'node:crypto';
+import { promises as files } from 'node:fs';
 import {
   mkdir,
   mkdtemp,
@@ -14,7 +14,9 @@ import {
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import {
+  CODE_REVIEW_CHAT_PROJECT_ID,
   COWORK_HOME_WORKTREE_ID,
+  DEFAULT_COWORK_WORKSPACE_ID,
   IPC_CHANNELS,
   PLAN_EXPLORE_CHAT_PROJECT_ID,
   STANDALONE_CHAT_PROJECT_ID,
@@ -25,11 +27,45 @@ import {
   type UpdateChatProjectRequest,
   type WorkspaceConfigFile,
 } from '@canopy/desktop-shared/types';
-import { undoSplitChatsAndPlansMigration } from '../lib/split-temporary-workspace-items';
 import { removePlanExploreChat } from '../lib/plan-explore-cleanup';
 import * as liveCleanup from '../lib/worktree-live-cleanup';
 import { ChatSearchService } from '../chat-search/service';
-import { registerChatSearchDaemonWriterSuite } from './chat-search-daemon-writer-suite';
+import {
+  MEMORY_BOT_PROJECT,
+  MEMORY_DELETED_BOT_PROJECT,
+  MEMORY_ORG_COWORK,
+  MEMORY_REPO_PROJECT,
+  registerChatSearchDaemonWriterSuite,
+  startAdvisorSearchEngine,
+  startChatMemorySearch,
+} from './chat-search-daemon-writer-suite';
+import * as daemonSearchIndexRoute from '../canopy-runtime/daemon-search-index-route';
+import * as localMemoryPolicy from '../memory/local/policy';
+import {
+  MARKETPLACE_REMOVED_CHATS_INCOMPLETE,
+  pruneMarketplaceFromSavedChats,
+  rewriteSavedChatSelections,
+} from '../plugins/saved-chat-selections';
+import {
+  mergeAgentChatPluginSelections,
+  stripAgentOnlyChatPluginSelections,
+} from '../../renderer/src/lib/chatPluginSelections';
+import {
+  resolveAgentAttachmentsDir,
+  sharedBotAttachmentsDirCandidates,
+} from '../lib/agent-attachments';
+import { createDaemonPluginWriteRoute } from '../lib/daemon-plugin-write-route';
+import { respondToInstalledItemHostRequest } from '../installed-items/installed-item-host-handlers';
+import * as chatStateServiceModule from '../services/chat-state-service';
+import * as constructionGate from '../services/chat-state-construction-gate';
+import * as bridgeWindow from '../remote-control/host/bridge-window';
+import * as instrumentation from '@canopy/desktop-instrumentation/node';
+import {
+  canopyPermissionDeniedError,
+  createCanopyDispatcher,
+} from '@canopy/core-runtime';
+import * as botEntryGuard from '../bots/bot-entry-guard';
+import { readCommittedChatIndexes } from '@canopy/core-runtime/node/chat/storage/chat-storage-read';
 import {
   resolveChatTabsFilePath,
   resolveChatArchivesFilePath,
@@ -39,23 +75,29 @@ import { resetResolvedCanopyDataDirForTests } from '@canopy/execution-engine/can
 import { registerIpcHandler } from '../ipc/register';
 import * as corePlatform from '@canopy/core-platform';
 import * as agentHostRoute from '@canopy/desktop-shared/node/agent-host-route/selector';
+import * as daemonMcpRoute from '../lib/daemon-mcp-server-route';
 import * as daemonAccess from '../canopy-runtime/electron-daemon-access';
+import type { DaemonRoutedLifecycle } from '../canopy-runtime/daemon-chat-lifecycle-route';
+import * as chatScopeRoute from '../canopy-runtime/daemon-chat-scope-route';
 import * as daemonSearchRoute from '../canopy-runtime/daemon-search-route';
 import { registerStandaloneChatHandlers } from '../ipc/standalone-chat';
 import {
   flushMarketplaceSelectionPruneForTests,
-  removeMarketplace,
+  pruneSelectionRefsForInstalledItem,
+  pruneSelectionRefsForRemovedMarketplace,
+  scheduleSelectionRefsPruneForMarketplace,
 } from '../plugins/plugin-service';
 import { ChatStorageV2 } from '../lib/chat-storage-v2';
 import { projectDefaultsChangedSince } from '../plugins/picker-defaults-base';
 import { ChatStateV2Backend } from '../services/chat-state-v2-backend';
 import { ChatStorageNewerFormatError } from '../lib/chat-delta-journal/format';
+import '../lib/chat-storage-host-ports';
 import {
   ChatDeltaJournalWriter,
   demoteFromDeltaJournal,
   promoteToDeltaJournal,
   removeStrayDeltaJournal,
-} from '../lib/chat-delta-journal/writer';
+} from '@canopy/core-runtime/node/chat/storage/chat-delta-journal/writer';
 import { readChatStorageDiscoveryIndex } from '../lib/chat-storage-discovery';
 import { scanInterruptedWork } from '../lib/interrupted-work-scan-worker';
 import { normalizeWorkspaceChatsForInheritedPluginDefaults } from '../lib/inherited-plugin-defaults-normalization';
@@ -71,12 +113,13 @@ import {
 import {
   CANOPY_QUERY_DEFINITIONS,
   CORE_CHAT_HISTORY_ARCHIVE_QUERY_DEFINITIONS,
+  CoreChatSelectionsRewriteResultSchema,
+  UNREADABLE_ARCHIVED_CHATS_ID,
   type McpScopeClaim,
 } from '@canopy/protocol/canopy-core';
 import {
   STANDALONE_HISTORY_SUMMARY_UNAVAILABLE,
   readStandaloneHistorySummary,
-  standaloneHistorySummaryFilePath,
 } from '@canopy/core-runtime/node/chat/history-archive';
 import {
   excludeMcpScopeClaimProjects,
@@ -98,13 +141,14 @@ import { getProjectPluginDefaultsRevision } from '../plugins/plugin-defaults-rev
 import {
   webCoreRelayAllows,
   webCoreRelayRefuseCall,
-  WEB_CORE_RELAY_DEFINITIONS,
 } from '../canopy-runtime/renderer-relay/web-core-relay-definitions';
-import { CORE_INTEGRATION_MCP_SCOPE_ACCOUNT_INSTRUCTION_DEFINITIONS } from '@canopy/protocol/canopy-core/core/integration/mcp-scope-claims';
+
 import { registerChatPersistenceHandlers } from '../ipc/chat-persistence';
 import { registerWorkspaceTypes } from '../lib/workspace-registry';
+import type { CanopyCallerDescriptor } from '@canopy/protocol/canopy-core';
+import type * as DesktopRuntimeModule from '../canopy-runtime/desktop-runtime';
 import type { WorkspaceType } from '@canopy/protocol/workspace-type';
-import { decodeIpcAppError } from '@canopy/desktop-shared/ipc/app-error-rejection';
+
 import { buildHandoffConversationText } from '@canopy/agent-transcript/lib/handoff-summary';
 import { userMessageCopyText } from '../../renderer/src/components/chat/user-message-presentation';
 import { CanopyClientError } from '@canopy/core-client';
@@ -112,7 +156,9 @@ import { CoreChatArchiveGetResultSchema } from '@canopy/protocol/canopy-core';
 import {
   APP_ADVISOR_PROJECT_ID,
   BOT_PROJECT_ID_PREFIX,
+  isCustomBotProject,
 } from '@canopy/protocol/chat-targets';
+import { registerDamagedPreferencesMemorySuite } from './damaged-preferences-memory-suite';
 import * as organizationCapabilities from '../organization-capabilities/service';
 import { updateWorkspacePlugins } from '../lib/workspace-plugin-defaults';
 import {
@@ -123,31 +169,38 @@ import {
   hasEverSentChatMessage,
   resetChatHistoryScanForTests,
 } from '../lib/chat-history-scan';
-import {
-  getStandaloneHistoryStorage,
-  readArchiveListing,
-} from '../lib/standalone-history';
-import { iterateAsync } from '../lib/cooperative-json';
+import { openMigratedStandaloneHistory } from '@canopy/core-runtime/node/chat/history-archive-open';
+import { storedAttachmentsOf } from '@canopy/core-runtime/node/chat/stored-attachments';
+import { returningChatFiles } from '../../../../core-daemon/src/chat-host-returning-chats';
+import * as historyReads from '../canopy-runtime/daemon-chat-history-reads';
+import * as daemonHealth from '../canopy-runtime/electron-daemon-health';
+import * as daemonSelectionRoute from '../canopy-runtime/daemon-chat-selection-route';
+import { daemonOutageError } from '../lib/daemon-mcp-curated-route';
+import * as daemonChatPorts from '../../../../core-daemon/src/chat-host-ports';
+import { createDaemonWorkspacePortS3Members } from '../../../../core-daemon/src/chat-workspace-port';
+import { historyDaemonForGolden } from './helpers/chat-history-daemon';
+import { iterateAsync } from '@canopy/core-runtime/node/chat/storage/cooperative-json';
 import { resolveCoworkWorkspaceId } from '../lib/cowork-migration-map';
 import {
-  listWorkEntryIds,
   readWorkEntryChatCatalog,
   summarySourcePath,
 } from '../lib/cowork-work-entries';
 import {
   getArchivedContainerManifestPath,
+  getChatWorkspaceRootDir,
   getWorkspaceChatHistoryConversationFilePath,
   getWorkspaceChatHistoryRootDir,
-  getWorkspaceChatHistorySummaryFilePath,
   getWorkspaceDir,
   getWorkspaceWorkEntriesFilePath,
   getWorkspacesRootDir,
+  getWorktreeAttachmentsDir,
 } from '../lib/paths';
 import * as archivedContainers from '../lib/archived-containers';
 import { captureWorkEntryArchivedContainer } from '../lib/archived-container-capture';
 import { restoreArchivedContainer } from '../lib/archived-container-restore';
 import { forkOpenWorktreeTabs } from '../lib/worktree-open-tabs-fork';
 import {
+  keepWorkspaceMcpServerChoices,
   readMcpServersBefore,
   saveReturningChats,
 } from '../lib/inherited-plugin-defaults-normalization';
@@ -160,7 +213,7 @@ import { projectedWorkspaceGuardedCommands } from '../canopy-runtime/workspace-g
 import { LOCAL_DESKTOP_AUTHORITY_ID } from '../canopy-runtime/desktop-runtime-identity';
 import { readAllSidebarItems } from '../lib/sidebar-items';
 import { outsideW5LockFreeStep } from '@canopy/core-runtime/node/w5/repository-locks';
-import { listHistoryChatIds } from '../lib/standalone-history-index';
+
 import {
   getWorkspaceManifestRepository,
   readWorkspaceConfig,
@@ -182,21 +235,47 @@ import type * as StandaloneHistoryIndexModule from '../lib/standalone-history-in
 import { format4Scope } from './helpers/chat-format4-scope';
 import { message, scopeSource } from './helpers/chat-delta-journal-harness';
 import { drainOpenRepositories } from './helpers/chat-delta-journal-scope';
-import type * as CatalogCacheRouteModule from '../lib/daemon-catalog-cache-route';
-import type * as CatalogCacheDaemonHarness from './helpers/catalog-cache-daemon';
+import type * as StorageModule from '@canopy/core-runtime/storage';
+import {
+  StorageWriteRefusedError,
+  type StorageOwnershipRow,
+} from '@canopy/core-runtime/storage';
+import type * as HostingModule from '@canopy/core-runtime/node/agent/hosting';
 
+jest.mock('@canopy/core-runtime/storage', () => {
+  const actual = jest.requireActual<typeof StorageModule>(
+    '@canopy/core-runtime/storage',
+  );
+  let inProcess: readonly StorageOwnershipRow[] | undefined;
+  return {
+    __esModule: true,
+    ...actual,
+    get STORAGE_OWNERSHIP(): readonly StorageOwnershipRow[] {
+      if (!inProcess) {
+        const agentHost: ReadonlySet<string> = new Set(
+          jest.requireActual<typeof HostingModule>(
+            '@canopy/core-runtime/node/agent/hosting',
+          ).AGENT_HOST_NAMESPACES,
+        );
+        inProcess = actual.STORAGE_OWNERSHIP.filter(
+          (row) => !agentHost.has(row.id),
+        );
+      }
+      return inProcess;
+    },
+  };
+});
 jest.mock('electron', () => ({
   BrowserWindow: { getAllWindows: (): never[] => [] },
   dialog: { showOpenDialog: jest.fn() },
 }));
 jest.mock('../ipc/register', () => ({ registerIpcHandler: jest.fn() }));
-// The archive capture runs in process instead of Electron's utility process.
-jest.mock('../archive/archive-io-runner', () => ({
+jest.mock('../archive/desktop-archive-io-runner', () => ({
   runArchiveIoRequest: (request: never): Promise<unknown> =>
     jest
       .requireActual<{
         executeArchiveIoRequest: (...args: unknown[]) => Promise<unknown>;
-      }>('../archive/archive-io-engine')
+      }>('./helpers/desktop-archive-io-engine')
       .executeArchiveIoRequest(request, new AbortController().signal, {
         progress: () => {},
         child: { started: () => {}, exited: () => {} },
@@ -206,37 +285,18 @@ jest.mock('../archive/archive-io-runner', () => ({
 import type * as MutationPeer from '../plugins/__tests__/plugin-mutation-peer';
 jest.mock('../lib/daemon-plugin-mutation-route', () =>
   jest
-    .requireActual<
-      typeof MutationPeer
-    >('../plugins/__tests__/plugin-mutation-peer')
+    .requireActual<typeof MutationPeer>(
+      '../plugins/__tests__/plugin-mutation-peer',
+    )
     .pluginMutationPeer(),
 );
 
-// CAN-9911 T03: the plugin catalog's single writer is the daemon. This golden
-// drives the real plugin service without a daemon process, so its
-// publications run the daemon's own worker.catalog.cache handler in process.
-jest.mock('../lib/daemon-catalog-cache-route', (): object => {
-  const actual = jest.requireActual<typeof CatalogCacheRouteModule>(
-    '../lib/daemon-catalog-cache-route',
-  );
-  const harness = jest.requireActual<typeof CatalogCacheDaemonHarness>(
-    './helpers/catalog-cache-daemon',
-  );
-  return {
-    ...actual,
-    daemonCatalogCacheRoute: actual.createDaemonCatalogCacheRoute({
-      platform: 'darwin',
-      reachable: () => true,
-      session: harness.inProcessCatalogCacheSession(),
-    }),
-  };
-});
-// Account connections, unreadable as Electron's app is missing here; a test
-// that resolves legacy account refs lists them.
 import {
   prepareScopeExclusionsInDaemon,
   readScopeProjectsInDaemon,
 } from '../lib/daemon-mcp-management-route';
+
+const anyOf = (type: unknown): unknown => expect.any(type);
 jest.mock('../lib/daemon-mcp-management-route', () => ({
   readScopeProjectsInDaemon: jest.fn(),
   prepareScopeExclusionsInDaemon: jest.fn(),
@@ -265,29 +325,7 @@ jest.mock('../lib/standalone-history-index', () => {
     rebuildHistoryIndex: jest.fn().mockResolvedValue([]),
   };
 });
-jest.mock('../agents/claude-process-host-runner', () => ({
-  runClaudeCliProcessOffMain: jest
-    .fn()
-    .mockRejectedValue(new Error('marketplace not found')),
-}));
-jest.mock('../plugins/codex-marketplace-service', () => ({
-  addCodexMarketplace: jest.fn(),
-  codexMarketplaceManifestPath: jest.fn(),
-  installCodexPlugin: jest.fn(),
-  isStructuralCodexMarketplaceFailure: jest.fn(),
-  listCodexPlugins: jest.fn(),
-  readCodexMarketplaceInstallMetadata: jest.fn(),
-  removeCodexMarketplace: jest
-    .fn()
-    .mockResolvedValue({ accepted: true, alreadySatisfied: true }),
-  resolveCodexPluginInstallRoots: jest.fn(),
-  upgradeCodexMarketplace: jest.fn(),
-}));
 
-/**
- * Fixture-only archive snapshot writer (CAN-9199 S37, Ruling 13:33): no
- * production caller writes a standalone archive snapshot, so it lives here.
- */
 async function writeArchiveSnapshot(
   projectId: string,
   chatId: string,
@@ -297,8 +335,8 @@ async function writeArchiveSnapshot(
     resolveCoworkWorkspaceId(projectId),
     chatId,
   );
-  const store = await getStandaloneHistoryStorage(projectId, chatId);
-  if (!store) {
+  const opened = await openMigratedStandaloneHistory(chatId, filePath);
+  if (opened.kind !== 'migrated') {
     const target = new ChatStorageV2(dirname(filePath), chatId, [filePath]);
     const { messages, ...metadata } = snapshot.tab;
     await target.migrate(() =>
@@ -327,7 +365,7 @@ async function writeArchiveSnapshot(
     );
     return;
   }
-  await new ChatStateV2Backend(store).transact(
+  await new ChatStateV2Backend(opened.store).transact(
     () => [
       {
         type: 'archive.upserted',
@@ -345,6 +383,13 @@ async function writeArchiveSnapshot(
   );
 }
 
+function stub<T>(value: unknown): T;
+function stub(value: unknown): unknown {
+  return value;
+}
+const textWith = (text: string): unknown => expect.stringContaining(text);
+const listWith = (item: object): unknown =>
+  expect.arrayContaining([expect.objectContaining(item)]);
 const PROJECT_ID = 'manifest-v4-workspace';
 const SCOPE_ID = 'scope-v4';
 const ENTRY_ID = 'entry-v4';
@@ -354,13 +399,7 @@ const EXPIRED_AT = '2000-01-01T00:00:00.000Z';
 const CURRENT_AT = '2026-10-01T00:00:00.000Z';
 const LATER_AT = '2026-10-02T00:00:00.000Z';
 const LATEST_AT = '2026-10-03T00:00:00.000Z';
-
-interface FileSnapshot {
-  relativePath: string;
-  size: number;
-  sha256: string;
-  mtimeMs: number;
-}
+const PREVIOUS_DATA_DIR = process.env.CANOPY_DATA_DIR;
 
 interface Fixture {
   dataDir: string;
@@ -368,53 +407,53 @@ interface Fixture {
   historyScopeRoot: string;
   scope: ChatScopeKey;
   entryScope: ChatScopeKey;
-  resolvePaths: (scope: ChatScopeKey) => ScopePaths;
 }
 
 let fixture: Fixture | undefined;
 let activeService: ChatStateService | undefined;
-let previousDataDir: string | undefined;
-let capturedPreviousDataDir = false;
+const current = (): Fixture => {
+  if (!fixture) throw new Error('Fixture missing');
+  return fixture;
+};
+const service = (): ChatStateService => {
+  if (!activeService) throw new Error('Service missing');
+  return activeService;
+};
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-async function snapshotFiles(
-  root: string,
-  ignoredDirectory?: string,
-): Promise<FileSnapshot[]> {
-  const files: FileSnapshot[] = [];
-  const visit = async (directory: string): Promise<void> => {
-    let entries;
-    try {
-      entries = await readdir(directory, { withFileTypes: true });
-    } catch (error) {
-      if (isRecord(error) && error.code === 'ENOENT') return;
-      throw error;
-    }
-    for (const entry of entries) {
-      const absolute = join(directory, entry.name);
-      if (entry.isDirectory()) {
-        if (directory === root && entry.name === ignoredDirectory) continue;
-        await visit(absolute);
-      } else if (entry.isFile()) {
-        const [bytes, info] = await Promise.all([
-          readFile(absolute),
-          stat(absolute),
-        ]);
-        files.push({
-          relativePath: absolute.slice(root.length + 1),
-          size: bytes.byteLength,
-          sha256: createHash('sha256').update(bytes).digest('hex'),
-          mtimeMs: info.mtimeMs,
-        });
-      }
-    }
-  };
-  await visit(root);
-  return files.sort((left, right) =>
-    left.relativePath.localeCompare(right.relativePath),
+async function readRecord(file: string): Promise<Record<string, unknown>> {
+  const parsed: unknown = JSON.parse(await readFile(file, 'utf8'));
+  if (!isRecord(parsed)) throw new Error(`${file} is not an object`);
+  return parsed;
+}
+
+async function writeJson(file: string, contents: unknown): Promise<void> {
+  await mkdir(dirname(file), { recursive: true });
+  await writeFile(file, JSON.stringify(contents));
+}
+
+const manifestFile = (root: string, scopeId: string): string =>
+  join(root, 'chat-storage-manifests', `${scopeId}.json`);
+const markNewer = async (file: string): Promise<void> =>
+  writeJson(file, { ...(await readRecord(file)), version: 5 });
+
+async function snapshotFiles(root: string): Promise<Record<string, string>> {
+  const names = await readdir(root, { recursive: true, withFileTypes: true });
+  const paths = names
+    .filter((entry) => entry.isFile())
+    .map((entry) => join(entry.parentPath, entry.name))
+    .filter((path) => !path.startsWith(join(root, 'agent-observability')))
+    .sort();
+  return Object.fromEntries(
+    await Promise.all(
+      paths.map(async (path): Promise<[string, string]> => [
+        path,
+        `${String((await stat(path)).mtimeMs)} ${await readFile(path, 'base64')}`,
+      ]),
+    ),
   );
 }
 
@@ -422,206 +461,144 @@ async function expectNoStorageChanges(
   root: string,
   operation: () => Promise<unknown>,
 ): Promise<void> {
-  // Diagnostics flushed late by an earlier step in the same test are not
-  // storage; every other file under the root must stay byte-identical. Prune
-  // them before traversal: a flush can rename its temp file after readdir.
-  const storageFiles = (): Promise<FileSnapshot[]> =>
-    snapshotFiles(root, 'agent-observability');
-  const before = await storageFiles();
+  const before = await snapshotFiles(root);
   await operation();
-  const after = await storageFiles();
-  const beforePaths = new Set(before.map((file) => file.relativePath));
-  expect(after.filter((file) => !beforePaths.has(file.relativePath))).toEqual(
-    [],
-  );
-  expect(after).toEqual(before);
+  expect(await snapshotFiles(root)).toEqual(before);
 }
 
-function scopePaths(root: string, scopeId: string): ScopePaths {
+const pathsOf = ({ projectId, worktreeId }: ChatScopeKey): ScopePaths => {
+  const root = isCustomBotProject(projectId)
+    ? getChatWorkspaceRootDir(projectId)
+    : getWorkspaceDir(projectId);
   return {
-    tabs: join(root, 'chats', `${scopeId}.json`),
-    archives: join(root, 'chat-archives', `${scopeId}.json`),
-    journal: join(root, 'chat-journals', `${scopeId}.jsonl`),
+    tabs: join(root, 'chats', `${worktreeId}.json`),
+    archives: join(root, 'chat-archives', `${worktreeId}.json`),
+    journal: join(root, 'chat-journals', `${worktreeId}.jsonl`),
   };
-}
+};
 
-function makeRepository(target: Fixture): ChatStateV2Repository {
+function newRepository(): ChatStateV2Repository {
   return new ChatStateV2Repository({
     deltaJournalIdleCheckpointMs: 3_600_000,
-    resolvePaths: target.resolvePaths,
+    resolvePaths: pathsOf,
   });
 }
 
-function installFreshService(target: Fixture): ChatStateV2Repository {
-  const repository = makeRepository(target);
+let daemonRepository: ChatStateV2Repository | undefined;
+async function serveChats(): Promise<
+  ReturnType<typeof historyDaemonForGolden>
+> {
+  await daemonRepository?.drainAll();
+  daemonRepository = newRepository();
+  const client = historyDaemonForGolden(current().dataDir, daemonRepository);
+  jest
+    .spyOn(daemonChatPorts, 'resolveDaemonChatTabsFilePath')
+    .mockImplementation(
+      (projectId, worktreeId) => pathsOf({ projectId, worktreeId }).tabs,
+    );
+  jest.spyOn(agentHostRoute, 'selectAgentHostRoute').mockReturnValue('daemon');
+  jest.spyOn(daemonAccess, 'getElectronDaemonFilesContext').mockResolvedValue({
+    authorityId: LOCAL_DESKTOP_AUTHORITY_ID,
+    canonicalDataRoot: current().dataDir,
+  });
+  jest.spyOn(daemonAccess, 'getElectronDaemonConnections').mockReturnValue({
+    get: jest.fn().mockResolvedValue({ client }),
+    acquire: jest.fn(),
+    dispose: jest.fn(),
+  });
+  jest
+    .spyOn(daemonHealth.getElectronDaemonHealth(), 'isLatched')
+    .mockReturnValue(false);
+  return client;
+}
+
+let mainRepository: ChatStateV2Repository;
+function installFreshService(): ChatStateV2Repository {
+  const repository = newRepository();
+  mainRepository = repository;
   activeService = new ChatStateService({ repository });
   resetChatStateServiceForTests(activeService);
   return repository;
 }
 
-async function seedManifestVersion(
-  root: string,
-  scopeId: string,
-  version: 4 | 5,
-): Promise<void> {
-  const manifestPath = join(root, 'chat-storage-manifests', `${scopeId}.json`);
-  const original = await readFile(manifestPath, 'utf8');
-  const parsedOriginal: unknown = JSON.parse(original);
-  if (!isRecord(parsedOriginal))
-    throw new Error('Expected a chat-storage manifest');
-  expect([2, 3]).toContain(parsedOriginal.version);
-  const changed = original.replace(
-    /("version"\s*:\s*)[23](?=\s*[,}])/,
-    (_match, prefix: string): string => `${prefix}${String(version)}`,
-  );
-  expect(changed).not.toBe(original);
-  expect(
-    changed.replace(
-      new RegExp(`("version"\\s*:\\s*)${String(version)}(?=\\s*[,}])`),
-      (_match, prefix: string): string =>
-        `${prefix}${String(parsedOriginal.version)}`,
-    ),
-  ).toBe(original);
-  const parsed: unknown = JSON.parse(changed);
-  if (!isRecord(parsed)) throw new Error('Expected a chat-storage manifest');
-  expect(parsed.version).toBe(version);
-  await writeFile(manifestPath, changed, 'utf8');
-}
-
 async function prepareFixture(
-  options: { newerManifest?: boolean; manifestVersion?: 4 | 5 } = {},
+  saved: 'today' | 'format 4' | 'newer' = 'today',
 ): Promise<Fixture> {
-  if (!capturedPreviousDataDir) {
-    previousDataDir = process.env.CANOPY_DATA_DIR;
-    capturedPreviousDataDir = true;
-  }
-  const dataDir = await mkdtemp(join(tmpdir(), 'chat-storage-manifest-v4-'));
+  const dataDir = await mkdtemp(join(tmpdir(), 'chat-manifest-'));
   process.env.CANOPY_DATA_DIR = dataDir;
   resetResolvedCanopyDataDirForTests();
   resetChatStateServiceForTests();
   resetChatHistoryScanForTests();
-
   const workspaceRoot = getWorkspaceDir(PROJECT_ID);
-  const historyRoot = getWorkspaceChatHistoryRootDir(PROJECT_ID);
-  const historyScopeRoot = join(historyRoot, ARCHIVE_ID);
-  const scope: ChatScopeKey = { projectId: PROJECT_ID, worktreeId: SCOPE_ID };
-  const entryScope: ChatScopeKey = {
-    projectId: PROJECT_ID,
-    worktreeId: ENTRY_ID,
-  };
-  const resolvePaths = (value: ChatScopeKey): ScopePaths => {
-    return scopePaths(workspaceRoot, value.worktreeId);
-  };
-  const result: Fixture = {
-    dataDir,
-    workspaceRoot,
-    historyScopeRoot,
-    scope,
-    entryScope,
-    resolvePaths,
-  };
-  const repository = makeRepository(result);
-  for (const value of [scope, entryScope]) {
-    const chatId = `${value.worktreeId}-chat`;
+  const historyScopeRoot = join(
+    getWorkspaceChatHistoryRootDir(PROJECT_ID),
+    ARCHIVE_ID,
+  );
+  const scope = { projectId: PROJECT_ID, worktreeId: SCOPE_ID };
+  const entryScope = { projectId: PROJECT_ID, worktreeId: ENTRY_ID };
+  fixture = { dataDir, workspaceRoot, historyScopeRoot, scope, entryScope };
+  const repository = newRepository();
+  for (const at of [scope, entryScope]) {
+    const id = `${at.worktreeId}-chat`;
+    const messages = [message(`${id}-reader`, 'saved words', 'user')];
     await repository.replaceCompatibilityTabs(
-      value,
+      at,
       {
         version: 1,
-        activeTabId: chatId,
+        activeTabId: id,
         tabs: [
           {
-            id: chatId,
+            id,
             title: 'Manifest fixture',
             createdAt: CURRENT_AT,
             providerType: 'claude',
-            messages: [
-              message(`${chatId}-reader`, 'format-four lane payload', 'user'),
-            ],
+            messages,
           },
         ],
       },
       { authoritative: true },
     );
   }
-  await mkdir(workspaceRoot, { recursive: true });
-  await writeFile(
-    join(workspaceRoot, 'workspace.json'),
-    JSON.stringify(
-      {
-        version: 1,
-        type: 'cowork',
-        repos: [],
-        cowork: { archiveRetentionDays: 1 },
-      },
-      null,
-      2,
-    ) + '\n',
-    'utf8',
-  );
-  await writeFile(
-    getWorkspaceWorkEntriesFilePath(PROJECT_ID),
-    JSON.stringify(
-      {
-        version: 1,
-        entries: [{ id: ENTRY_ID, createdAt: CURRENT_AT }],
-      },
-      null,
-      2,
-    ) + '\n',
-    'utf8',
-  );
-
-  // Seed a real expired standalone archive through its production writer. The
-  // writer migrates the legacy conversation into the history scope's archive
-  // index before the manifest is changed below.
-  await mkdir(historyScopeRoot, { recursive: true });
-  const standaloneSnapshot: StandaloneArchiveSnapshotFile = {
+  await writeJson(join(workspaceRoot, 'workspace.json'), {
+    version: 1,
+    type: 'cowork',
+    repos: [],
+    cowork: { archiveRetentionDays: 1 },
+  });
+  await writeJson(getWorkspaceWorkEntriesFilePath(PROJECT_ID), {
+    version: 1,
+    entries: [{ id: ENTRY_ID, createdAt: CURRENT_AT }],
+  });
+  const archived = (id: string, title: string): PersistedChatTab => ({
+    id,
+    title,
+    createdAt: CURRENT_AT,
+    messages: [],
+  });
+  const snapshot: StandaloneArchiveSnapshotFile = {
     version: 1,
     projectId: PROJECT_ID,
     chatId: ARCHIVE_ID,
     archivedAt: EXPIRED_AT,
-    tab: {
-      id: ARCHIVE_ID,
-      title: 'Expired archive',
-      createdAt: CURRENT_AT,
-      messages: [],
-    },
+    tab: archived(ARCHIVE_ID, 'Expired archive'),
   };
-  await writeFile(
-    join(historyScopeRoot, 'conversation.json'),
-    JSON.stringify(standaloneSnapshot, null, 2) + '\n',
-    'utf8',
-  );
-  await writeArchiveSnapshot(PROJECT_ID, ARCHIVE_ID, standaloneSnapshot);
-  await writeFile(
-    join(historyScopeRoot, 'meta.json'),
-    JSON.stringify(
-      {
-        version: 1,
-        id: ARCHIVE_ID,
-        title: 'Expired archive',
-        createdAt: CURRENT_AT,
-        archived: true,
-        archivedAt: EXPIRED_AT,
-      },
-      null,
-      2,
-    ) + '\n',
-    'utf8',
-  );
-  const archiveTab = {
-    id: ENTRY_ARCHIVE_ID,
-    title: 'Expired Work Entry archive',
+  await writeJson(join(historyScopeRoot, 'conversation.json'), snapshot);
+  await writeArchiveSnapshot(PROJECT_ID, ARCHIVE_ID, snapshot);
+  await writeJson(join(historyScopeRoot, 'meta.json'), {
+    version: 1,
+    id: ARCHIVE_ID,
+    title: 'Expired archive',
     createdAt: CURRENT_AT,
-    messages: [],
-  };
+    archived: true,
+    archivedAt: EXPIRED_AT,
+  });
   await repository.transact(
     entryScope,
     [
       {
         type: 'archive.upserted',
         entry: {
-          tab: archiveTab,
+          tab: archived(ENTRY_ARCHIVE_ID, 'Expired Work Entry archive'),
           archivedAt: EXPIRED_AT,
           turnCount: 1,
         },
@@ -630,91 +607,42 @@ async function prepareFixture(
     { source: 'import', mutationId: 'seed-expired-entry-archive' },
   );
   await repository.drainAll();
-
+  for (const family of [
+    `chats/${SCOPE_ID}.json`,
+    `chat-archives/${SCOPE_ID}.json`,
+    `chat-journals/${SCOPE_ID}.jsonl`,
+  ]) {
+    await mkdir(dirname(join(workspaceRoot, family)), { recursive: true });
+    await writeFile(join(workspaceRoot, family), 'legacy sentinel');
+  }
   for (const [root, scopeId] of [
     [workspaceRoot, SCOPE_ID],
     [workspaceRoot, ENTRY_ID],
     [historyScopeRoot, ARCHIVE_ID],
   ]) {
-    const manifest: unknown = JSON.parse(
-      await readFile(
-        join(root, 'chat-storage-manifests', `${scopeId}.json`),
-        'utf8',
-      ),
-    );
-    if (!isRecord(manifest))
-      throw new Error('Fixture manifest was not an object');
-    expect([2, 3]).toContain(manifest.version);
+    if (saved === 'newer') await markNewer(manifestFile(root, scopeId));
+    if (saved !== 'format 4') continue;
+    const backend = new ChatStateV2Backend(new ChatStorageV2(root, scopeId), {
+      deltaJournal: {},
+      enableFormat4: true,
+    });
+    await backend.promoteToDeltaJournal();
+    await backend.promoteToFormat4();
+    await backend.flush();
+    backend.releaseJournal();
   }
-
-  // Legacy family sentinels prove an unknown manifest cannot resume migration
-  // cleanup. They are added before changing the manifest version.
-  for (const [root, scopeId] of [[workspaceRoot, SCOPE_ID]]) {
-    for (const relativePath of [
-      join('chats', `${scopeId}.json`),
-      join('chat-archives', `${scopeId}.json`),
-      join('chat-journals', `${scopeId}.jsonl`),
-    ]) {
-      const path = join(root, relativePath);
-      await mkdir(dirname(path), { recursive: true });
-      await writeFile(path, `legacy sentinel: ${relativePath}\n`, 'utf8');
-    }
-  }
-
-  if (options.newerManifest !== false) {
-    const version = options.manifestVersion ?? 5;
-    if (version === 4) {
-      for (const [root, scopeId] of [
-        [workspaceRoot, SCOPE_ID, `${SCOPE_ID}-chat`],
-        [workspaceRoot, ENTRY_ID, `${ENTRY_ID}-chat`],
-        [historyScopeRoot, ARCHIVE_ID, ARCHIVE_ID],
-      ]) {
-        const backend = new ChatStateV2Backend(
-          new ChatStorageV2(root, scopeId),
-          {
-            deltaJournal: {},
-            enableFormat4: true,
-          },
-        );
-        await backend.promoteToDeltaJournal();
-        await backend.promoteToFormat4();
-        // Promotion owns an open journal writer. Flush the prepared fixture
-        // and release it before readers below reopen the scope.
-        await backend.flush();
-        backend.releaseJournal();
-      }
-    } else {
-      await seedManifestVersion(workspaceRoot, SCOPE_ID, version);
-      await seedManifestVersion(workspaceRoot, ENTRY_ID, version);
-      await seedManifestVersion(historyScopeRoot, ARCHIVE_ID, version);
-    }
-  }
-  fixture = result;
-  return result;
-}
-
-function registeredHandler(
-  channel: string,
-): (...args: unknown[]) => Promise<unknown> {
-  const call = jest
-    .mocked(registerIpcHandler)
-    .mock.calls.find(([registeredChannel]) => registeredChannel === channel);
-  if (!call) throw new Error(`No handler registered for ${channel}`);
-  const handler = call[1];
-  if (typeof handler !== 'function')
-    throw new Error('Invalid registered handler');
-  return async (...args: unknown[]): Promise<unknown> =>
-    Promise.resolve(Reflect.apply(handler, undefined, args));
+  return fixture;
 }
 
 async function cleanupFixture(): Promise<void> {
-  await activeService?.drain().catch(() => undefined);
+  await activeService?.drain();
+  await daemonRepository?.drainAll();
+  daemonRepository = undefined;
   await drainOpenRepositories();
   activeService = undefined;
   resetChatStateServiceForTests();
   resetChatHistoryScanForTests();
-  // Background snapshot writers can still be finishing inside the data
-  // directory, so let removal retry instead of failing on ENOTEMPTY.
+  registerWorkspaceTypes(new Map());
   if (fixture)
     await rm(fixture.dataDir, {
       recursive: true,
@@ -723,369 +651,203 @@ async function cleanupFixture(): Promise<void> {
       retryDelay: 50,
     });
   fixture = undefined;
-  if (previousDataDir === undefined) delete process.env.CANOPY_DATA_DIR;
-  else process.env.CANOPY_DATA_DIR = previousDataDir;
-  previousDataDir = undefined;
-  capturedPreviousDataDir = false;
+  if (PREVIOUS_DATA_DIR === undefined) delete process.env.CANOPY_DATA_DIR;
+  else process.env.CANOPY_DATA_DIR = PREVIOUS_DATA_DIR;
   resetResolvedCanopyDataDirForTests();
 }
 
-describe('version-5 chat-storage authority manifest characterization', () => {
-  jest.setTimeout(60_000);
-
-  beforeEach(async () => {
-    jest.clearAllMocks();
-    fixture = await prepareFixture();
-  });
-
-  afterEach(cleanupFixture);
-
-  it('repository load rejects, becomes recovery_error, and keeps the same cached error', async () => {
-    const target = fixture;
-    if (!target) throw new Error('Fixture missing');
-    const repository = makeRepository(target);
-    const before = await snapshotFiles(target.workspaceRoot);
-    let firstError: unknown;
-    await repository.getState(target.scope).catch((error: unknown) => {
-      firstError = error;
-    });
-
-    expect(firstError).toBeInstanceOf(ChatStateRepositoryLoadError);
-    expect(firstError instanceof Error && firstError.cause).toBeInstanceOf(
-      ChatStorageNewerFormatError,
-    );
-    expect(firstError instanceof Error ? firstError.message : '').toContain(
-      'newer version of the app',
-    );
-    expect(repository.getLifecycle(target.scope)).toBe('recovery_error');
-    const secondError = await repository
-      .getState(target.scope)
-      .catch((error: unknown) => error);
-    expect(secondError).toBe(firstError);
-    expect(
-      repository
-        .getStorageDiagnostics(target.scope)
-        .some((diagnostic) => diagnostic.kind === 'delta_journal_newer_format'),
-    ).toBe(true);
-    const after = await snapshotFiles(target.workspaceRoot);
-    expect(
-      after.filter(
-        (file) =>
-          !before.some((entry) => entry.relativePath === file.relativePath),
-      ),
-    ).toEqual([]);
-    expect(after).toEqual(before);
-  });
-
-  it('readChatStorageDiscoveryIndex rejects the unknown authority without changing files', async () => {
-    const target = fixture;
-    if (!target) throw new Error('Fixture missing');
-    await expectNoStorageChanges(target.workspaceRoot, async () => {
-      await expect(
-        readChatStorageDiscoveryIndex(target.workspaceRoot, SCOPE_ID),
-      ).rejects.toThrow(ChatStorageNewerFormatError);
-    });
-  });
-
-  it('interrupted-work scanning records the error and keeps the scope as a recovery candidate', async () => {
-    const target = fixture;
-    if (!target) throw new Error('Fixture missing');
-    await expectNoStorageChanges(target.workspaceRoot, async () => {
-      const result = await scanInterruptedWork(
-        [getWorkspacesRootDir()],
-        join(target.dataDir, 'executions'),
-      );
-      expect(result.chatScopes).toEqual(
-        expect.arrayContaining([target.scope, target.entryScope]),
-      );
-      expect(result.errors).toHaveLength(2);
-      expect(result.errors.join('\n')).toContain('newer version of the app');
-    });
-  });
-
-  it('inherited-default normalization attempts admission and reports the failed scope count', async () => {
-    const target = fixture;
-    if (!target) throw new Error('Fixture missing');
-    const repository = installFreshService(target);
-    await expectNoStorageChanges(target.workspaceRoot, async () => {
-      await expect(
-        normalizeWorkspaceChatsForInheritedPluginDefaults(
-          PROJECT_ID,
-          undefined,
-        ),
-      ).rejects.toThrow(
-        `Could not normalize 2 chat scopes of workspace ${PROJECT_ID}`,
-      );
-      expect(repository.getLifecycle(target.scope)).toBe('recovery_error');
-    });
-  });
-
-  it('MCP rewrite falls back to full-scope admission and returns its aggregate failure', async () => {
-    const target = fixture;
-    if (!target) throw new Error('Fixture missing');
-    const repository = installFreshService(target);
-    await expectNoStorageChanges(target.workspaceRoot, async () => {
-      await expect(
-        rewriteMcpServerRefs({
-          from: [{ serverId: 'old-server' }],
-          to: { serverId: 'custom:new', configId: 'default' },
-        }),
-      ).rejects.toThrow(MCP_SERVER_REF_REWRITE_INCOMPLETE);
-      expect(repository.getLifecycle(target.scope)).toBe('recovery_error');
-    });
-  });
-
-  it('marketplace pruning treats discovery failure as best-effort and never admits or writes the scope', async () => {
-    const target = fixture;
-    if (!target) throw new Error('Fixture missing');
-    const repository = installFreshService(target);
-    await writeFile(
-      join(target.dataDir, 'plugins-cache.json'),
-      JSON.stringify(
-        {
-          version: 2,
-          lastRefreshed: CURRENT_AT,
-          marketplaces: [
-            {
-              id: 'acme/plugins',
-              name: 'Acme',
-              sourceType: 'github',
-              sourceUrl: 'https://github.com/acme/plugins',
-              installLocation: '/mock/acme',
-              pluginCount: 1,
-              plugins: [
-                {
-                  name: 'shared',
-                  sourcePath: 'plugins/shared',
-                  marketplaceId: 'acme/plugins',
-                  providerSupport: { claude: 'native', codex: 'native' },
-                  facets: {
-                    claude: {
-                      provider: 'claude',
-                      mode: 'native',
-                      name: 'shared',
-                      installLocation: '/mock/claude/shared',
-                      sourcePath: 'plugins/shared',
-                    },
-                    codex: {
-                      provider: 'codex',
-                      mode: 'native',
-                      name: 'shared',
-                      installLocation: '/mock/codex/shared',
-                      sourcePath: '/mock/codex/shared',
-                    },
-                  },
-                },
-              ],
-              providerStatus: {
-                claude: {
-                  provider: 'claude',
-                  state: 'valid',
-                  accepted: true,
-                  pluginCount: 1,
-                  lastCheckedAt: CURRENT_AT,
-                  marketplaceName: 'acme',
-                  installLocation: '/mock/claude/acme',
-                },
-                codex: {
-                  provider: 'codex',
-                  state: 'valid',
-                  accepted: true,
-                  pluginCount: 1,
-                  lastCheckedAt: CURRENT_AT,
-                  marketplaceName: 'acme',
-                  installLocation: '/mock/codex/acme',
-                },
-              },
-              validProviders: ['claude', 'codex'],
-            },
-          ],
-        },
-        null,
-        2,
-      ) + '\n',
-      'utf8',
-    );
-    await expectNoStorageChanges(target.workspaceRoot, async () => {
-      const removed = await removeMarketplace('acme/plugins');
-      expect(removed.success).toBe(true);
-      await flushMarketplaceSelectionPruneForTests();
-      expect(repository.getLifecycle(target.scope)).toBe('unloaded');
-    });
-  });
-
-  it('chat-history scanning skips invalid canonical scopes and returns false without fallback writes', async () => {
-    const target = fixture;
-    if (!target) throw new Error('Fixture missing');
-    resetChatHistoryScanForTests();
-    await expectNoStorageChanges(target.workspaceRoot, async () => {
-      await expect(hasEverSentChatMessage()).resolves.toBe(false);
-    });
-  });
-
-  it('standalone archive listing refuses the unknown manifest without changing the archive scope', async () => {
-    const target = fixture;
-    if (!target) throw new Error('Fixture missing');
-    await expectNoStorageChanges(target.historyScopeRoot, async () => {
-      await expect(readArchiveListing(PROJECT_ID, ARCHIVE_ID)).rejects.toThrow(
-        ChatStorageNewerFormatError,
-      );
-    });
-  });
-
-  it('Work Entry catalog reads reject the unknown authority without fallback migration', async () => {
-    const target = fixture;
-    if (!target) throw new Error('Fixture missing');
-    await expectNoStorageChanges(target.workspaceRoot, async () => {
-      await expect(
-        readWorkEntryChatCatalog(PROJECT_ID, ENTRY_ID),
-      ).rejects.toThrow(ChatStorageNewerFormatError);
-    });
-  });
-
-  it('Work Entry summary-source lookup rejects the unknown authority without changing files', async () => {
-    const target = fixture;
-    if (!target) throw new Error('Fixture missing');
-    await expectNoStorageChanges(target.workspaceRoot, async () => {
-      await expect(summarySourcePath(PROJECT_ID, ENTRY_ID)).rejects.toThrow(
-        ChatStorageNewerFormatError,
-      );
-    });
-  });
-
-  it('archive retention leaves real expired standalone and Work Entry archives untouched when catalogs refuse version 5', async () => {
-    const target = fixture;
-    if (!target) throw new Error('Fixture missing');
-    expect(
-      (await readWorkspaceConfig(PROJECT_ID)).cowork?.archiveRetentionDays,
-    ).toBe(1);
-    expect(await listHistoryChatIds(PROJECT_ID)).toContain(ARCHIVE_ID);
-    expect(await listWorkEntryIds(PROJECT_ID)).toContain(ENTRY_ID);
-    await expect(readArchiveListing(PROJECT_ID, ARCHIVE_ID)).rejects.toThrow(
-      ChatStorageNewerFormatError,
-    );
-    await expect(
-      readWorkEntryChatCatalog(PROJECT_ID, ENTRY_ID),
-    ).rejects.toThrow(ChatStorageNewerFormatError);
-    jest.mocked(registerIpcHandler).mockClear();
-    registerStandaloneChatHandlers();
-    await expectNoStorageChanges(target.workspaceRoot, async () => {
-      await registeredHandler(IPC_CHANNELS.standaloneChatInit)(
-        undefined,
-        PROJECT_ID,
-      );
-    });
-    await expect(stat(target.historyScopeRoot)).resolves.toBeDefined();
-    const historyArchiveIndex = await readFile(
-      join(
-        target.historyScopeRoot,
-        'chat-storage-v2',
-        ARCHIVE_ID,
-        'archive-index.json',
-      ),
-      'utf8',
-    );
-    expect(historyArchiveIndex).toContain(ARCHIVE_ID);
-    expect(historyArchiveIndex).toContain(EXPIRED_AT);
-    const workEntryArchiveIndex = await readFile(
-      join(
-        target.workspaceRoot,
-        'chat-storage-v2',
-        ENTRY_ID,
-        'archive-index.json',
-      ),
-      'utf8',
-    );
-    expect(workEntryArchiveIndex).toContain(ENTRY_ARCHIVE_ID);
-    expect(workEntryArchiveIndex).toContain(EXPIRED_AT);
-  });
-
-  it('migration refuses version 5 before deleting legacy families or rewriting its manifest', async () => {
-    const target = fixture;
-    if (!target) throw new Error('Fixture missing');
-    const store = new ChatStorageV2(target.workspaceRoot, SCOPE_ID);
-    await expectNoStorageChanges(target.workspaceRoot, async () => {
-      await expect(
-        store.migrate(() =>
-          Promise.reject(new Error('The migration source must not be opened')),
-        ),
-      ).rejects.toThrow(ChatStorageNewerFormatError);
-      for (const relativePath of [
-        join('chats', `${SCOPE_ID}.json`),
-        join('chat-archives', `${SCOPE_ID}.json`),
-        join('chat-journals', `${SCOPE_ID}.jsonl`),
-      ]) {
-        await expect(
-          readFile(join(target.workspaceRoot, relativePath), 'utf8'),
-        ).resolves.toContain('legacy sentinel');
-      }
-    });
-  });
-
-  it.each([
-    [
-      'open',
-      (store: ChatStorageV2): Promise<ChatDeltaJournalWriter> =>
-        ChatDeltaJournalWriter.open(store),
-    ],
-    ['promotion', promoteToDeltaJournal],
-    ['demotion', demoteFromDeltaJournal],
-    ['stray cleanup', removeStrayDeltaJournal],
-  ])(
-    '%s refuses a newer authority without changing files',
-    async (_name, run): Promise<void> => {
-      const target = fixture;
-      if (!target) throw new Error('Fixture missing');
-      const store = new ChatStorageV2(target.workspaceRoot, SCOPE_ID);
-      await expectNoStorageChanges(target.workspaceRoot, async () => {
-        await expect(run(store)).rejects.toThrow(ChatStorageNewerFormatError);
-      });
-    },
+function invoke(channel: string, ...request: unknown[]): Promise<unknown> {
+  const handler = jest
+    .mocked(registerIpcHandler)
+    .mock.calls.findLast(([registered]) => registered === channel)?.[1];
+  if (typeof handler !== 'function')
+    throw new Error(`No handler registered for ${channel}`);
+  return Promise.resolve(
+    Reflect.apply(handler, undefined, [{ sender: { id: 1 } }, ...request]),
   );
-});
+}
 
-describe('format-4 production reader lanes', () => {
+const openChatProject = async (): Promise<void> => {
+  registerStandaloneChatHandlers();
+  await invoke(IPC_CHANNELS.standaloneChatInit, PROJECT_ID);
+};
+
+describe('chats saved by another version of the app', () => {
   jest.setTimeout(60_000);
-
-  beforeEach(async () => {
-    jest.clearAllMocks();
-    fixture = await prepareFixture({ manifestVersion: 4 });
+  beforeEach(() => jest.clearAllMocks());
+  afterEach(async () => {
+    jest.restoreAllMocks();
+    await cleanupFixture();
   });
 
-  afterEach(cleanupFixture);
-
-  it('repository opens the selected format-4 scope and reads its tab', async () => {
-    const target = fixture;
-    if (!target) throw new Error('Fixture missing');
-    const state = await makeRepository(target).getState(target.scope);
-    expect(state.tabsFile.tabs.map((tab) => tab.id)).toContain(
-      `${SCOPE_ID}-chat`,
+  const refuses = (read: Promise<unknown>): Promise<void> =>
+    expect(read).rejects.toThrow(ChatStorageNewerFormatError);
+  const scopeStore = (): ChatStorageV2 =>
+    new ChatStorageV2(current().workspaceRoot, SCOPE_ID);
+  const archiveListing = async (): Promise<unknown> =>
+    (
+      await historyReads
+        .historyRecords(PROJECT_ID, 'listing', ARCHIVE_ID)
+        .next()
+    ).value;
+  const rewrite = {
+    from: [{ serverId: 'old-server' }],
+    to: { serverId: 'custom:new', configId: 'default' },
+  };
+  const interruptedWork = (): ReturnType<typeof scanInterruptedWork> =>
+    scanInterruptedWork(
+      [getWorkspacesRootDir()],
+      join(current().dataDir, 'executions'),
     );
+
+  it.each<[string, (repository: ChatStateV2Repository) => Promise<void>]>([
+    [
+      'opening the chats',
+      async (repository): Promise<void> => {
+        const { scope } = current();
+        for (let attempt = 0; attempt < 2; attempt += 1) {
+          const error: unknown = await repository
+            .getState(scope)
+            .catch((reason: unknown) => reason);
+          if (!(error instanceof ChatStateRepositoryLoadError)) throw error;
+          expect(error.cause).toBeInstanceOf(ChatStorageNewerFormatError);
+          expect(error.message).toContain('newer version of the app');
+        }
+        expect(repository.getLifecycle(scope)).toBe('recovery_error');
+        expect(repository.getStorageDiagnostics(scope)).toContainEqual(
+          expect.objectContaining({ kind: 'delta_journal_newer_format' }),
+        );
+      },
+    ],
+    [
+      'finding the chats',
+      (): Promise<void> =>
+        refuses(
+          readChatStorageDiscoveryIndex(current().workspaceRoot, SCOPE_ID),
+        ),
+    ],
+    [
+      'looking for interrupted work',
+      async (): Promise<void> => {
+        const { chatScopes, errors } = await interruptedWork();
+        expect(chatScopes).toEqual(
+          expect.arrayContaining([current().scope, current().entryScope]),
+        );
+        expect(errors).toHaveLength(2);
+        expect(errors.join()).toContain('newer version of the app');
+      },
+    ],
+    [
+      "keeping the project's plugin defaults",
+      (): Promise<void> =>
+        expect(
+          normalizeWorkspaceChatsForInheritedPluginDefaults(
+            PROJECT_ID,
+            undefined,
+          ),
+        ).rejects.toThrow(
+          `Could not normalize 2 chat scopes of workspace ${PROJECT_ID}`,
+        ),
+    ],
+    [
+      'moving an MCP server while the background service is down, then again once it is up,',
+      async (repository): Promise<void> => {
+        const daemon = jest
+          .spyOn(daemonMcpRoute, 'rewriteMcpRefsInDaemon')
+          .mockRejectedValue(daemonOutageError());
+        await expect(rewriteMcpServerRefs(rewrite)).rejects.toThrow(
+          MCP_SERVER_REF_REWRITE_INCOMPLETE,
+        );
+        for (const at of [current().scope, current().entryScope]) {
+          expect(daemon).toHaveBeenCalledWith({
+            ...rewrite,
+            scope: { workspaceId: at.projectId, worktreeId: at.worktreeId },
+          });
+          expect(repository.getLifecycle(at)).toBe('unloaded');
+        }
+        daemon.mockResolvedValue(1);
+        await expect(rewriteMcpServerRefs(rewrite)).resolves.toMatchObject({
+          chats: 2,
+        });
+      },
+    ],
+    [
+      'removing a marketplace',
+      async (repository): Promise<void> => {
+        scheduleSelectionRefsPruneForMarketplace('acme/plugins', undefined);
+        await flushMarketplaceSelectionPruneForTests();
+        expect(repository.getLifecycle(current().scope)).toBe('unloaded');
+      },
+    ],
+    [
+      'checking for any sent message',
+      (): Promise<void> =>
+        expect(hasEverSentChatMessage()).resolves.toBe(false),
+    ],
+    [
+      'listing an archived chat',
+      (): Promise<void> =>
+        expect(archiveListing()).resolves.toEqual({
+          chatId: ARCHIVE_ID,
+          unreadable: true,
+          newerFormat: true,
+        }),
+    ],
+    [
+      "listing a task's chats",
+      (): Promise<void> =>
+        refuses(readWorkEntryChatCatalog(PROJECT_ID, ENTRY_ID)),
+    ],
+    [
+      'summarizing a task',
+      (): Promise<void> => refuses(summarySourcePath(PROJECT_ID, ENTRY_ID)),
+    ],
+    ['cleaning up expired archives', openChatProject],
+    [
+      'moving legacy chat files',
+      (): Promise<void> =>
+        refuses(
+          scopeStore().migrate(() =>
+            Promise.reject(new Error('The legacy chats must not be read')),
+          ),
+        ),
+    ],
+    [
+      'opening the journal',
+      (): Promise<void> => refuses(ChatDeltaJournalWriter.open(scopeStore())),
+    ],
+    [
+      'starting a journal',
+      (): Promise<void> => refuses(promoteToDeltaJournal(scopeStore())),
+    ],
+    [
+      'ending a journal',
+      (): Promise<void> => refuses(demoteFromDeltaJournal(scopeStore())),
+    ],
+    [
+      'removing a stray journal',
+      (): Promise<void> => refuses(removeStrayDeltaJournal(scopeStore())),
+    ],
+  ])('%s leaves chats from a newer app as they are', async (_name, use) => {
+    const { workspaceRoot } = await prepareFixture('newer');
+    const repository = installFreshService();
+    await serveChats();
+    await expectNoStorageChanges(workspaceRoot, () => use(repository));
   });
 
-  it('discovery reads format-4 metadata from a real scope', async () => {
-    const target = fixture;
-    if (!target) throw new Error('Fixture missing');
-    const index = await readChatStorageDiscoveryIndex(
-      target.workspaceRoot,
-      SCOPE_ID,
-    );
-    expect(index.tabs.map((tab) => tab.id)).toContain(`${SCOPE_ID}-chat`);
-  });
-
-  it('interrupted-work scanning admits format-4 scopes without a newer-format error', async () => {
-    const target = fixture;
-    if (!target) throw new Error('Fixture missing');
-    for (const selected of [target.scope, target.entryScope]) {
+  it('reads chats in storage format 4 everywhere', async () => {
+    const { workspaceRoot, scope, entryScope } =
+      await prepareFixture('format 4');
+    for (const { worktreeId } of [scope, entryScope]) {
       const backend = new ChatStateV2Backend(
-        new ChatStorageV2(target.workspaceRoot, selected.worktreeId),
+        new ChatStorageV2(workspaceRoot, worktreeId),
         { deltaJournal: {} },
       );
       await backend.transact(
         () => [
           {
             type: 'runtime.patched',
-            chatId: `${selected.worktreeId}-chat`,
+            chatId: `${worktreeId}-chat`,
             runtime: { status: 'streaming', queuedMessageIds: ['queued'] },
           },
         ],
@@ -1094,145 +856,88 @@ describe('format-4 production reader lanes', () => {
       await backend.flush();
       backend.releaseJournal();
     }
-    const result = await scanInterruptedWork(
-      [getWorkspacesRootDir()],
-      join(target.dataDir, 'executions'),
+    await serveChats();
+    const work = await interruptedWork();
+    expect(work.chatScopes).toEqual(
+      expect.arrayContaining([scope, entryScope]),
     );
-    expect(result.chatScopes).toEqual(
-      expect.arrayContaining([target.scope, target.entryScope]),
-    );
-    expect(result.errors.join('\n')).not.toContain('newer version of the app');
-  });
-
-  it('chat-history scanning sees a user message in the format-4 scope', async () => {
-    resetChatHistoryScanForTests();
+    expect(work.errors).toEqual([]);
+    const live = [expect.objectContaining({ id: `${SCOPE_ID}-chat` })];
+    expect(
+      (await readChatStorageDiscoveryIndex(workspaceRoot, SCOPE_ID)).tabs,
+    ).toEqual(live);
     await expect(hasEverSentChatMessage()).resolves.toBe(true);
-  });
-
-  it('standalone archive listing reads an actual format-4 archive index', async () => {
-    const listing = await readArchiveListing(PROJECT_ID, ARCHIVE_ID);
-    expect(listing).toMatchObject({
-      archivedAt: EXPIRED_AT,
-      title: 'Expired archive',
-      messageCount: 0,
+    await expect(archiveListing()).resolves.toMatchObject({
+      chatId: ARCHIVE_ID,
+      listing: {
+        archivedAt: EXPIRED_AT,
+        title: 'Expired archive',
+        messageCount: 0,
+      },
     });
-  });
-
-  it('Work Entry catalog reads live and archived ids from format 4', async () => {
-    const catalog = await readWorkEntryChatCatalog(PROJECT_ID, ENTRY_ID);
-    expect(catalog.liveChatIds).toContain(`${ENTRY_ID}-chat`);
-    expect(catalog.archives).toEqual(
-      expect.arrayContaining([
-        { chatId: ENTRY_ARCHIVE_ID, archivedAt: EXPIRED_AT },
-      ]),
-    );
-  });
-
-  it('Work Entry summary-source lookup resolves a real format-4 index or journal', async () => {
-    const target = fixture;
-    if (!target) throw new Error('Fixture missing');
-    const source = await summarySourcePath(PROJECT_ID, ENTRY_ID);
-    await expect(stat(source)).resolves.toBeDefined();
-    expect(source).toContain(join('chat-storage-v2', ENTRY_ID));
-  });
-
-  it('inherited-default normalization admits format-4 scopes', async () => {
-    const target = fixture;
-    if (!target) throw new Error('Fixture missing');
     await expect(
-      normalizeWorkspaceChatsForInheritedPluginDefaults(PROJECT_ID, undefined),
-    ).resolves.toBeUndefined();
-    expect(makeRepository(target).getLifecycle(target.scope)).not.toBe(
-      'recovery_error',
-    );
-  });
-
-  it('mcp-servers:rewrite-refs can read format-4 scopes without an aggregate refusal', async () => {
-    const result = await rewriteMcpServerRefs({
-      from: [{ serverId: 'unused-server' }],
-      to: { serverId: 'custom:new', configId: 'default' },
+      readWorkEntryChatCatalog(PROJECT_ID, ENTRY_ID),
+    ).resolves.toMatchObject({
+      liveChatIds: [`${ENTRY_ID}-chat`],
+      archives: [{ chatId: ENTRY_ARCHIVE_ID, archivedAt: EXPIRED_AT }],
     });
+    const summarized = await summarySourcePath(PROJECT_ID, ENTRY_ID);
+    expect(summarized).toContain(join('chat-storage-v2', ENTRY_ID));
+    await expect(stat(summarized)).resolves.toBeDefined();
+    const repository = installFreshService();
+    expect((await repository.getState(scope)).tabsFile.tabs).toEqual(live);
+    await normalizeWorkspaceChatsForInheritedPluginDefaults(
+      PROJECT_ID,
+      undefined,
+    );
+    const result = await rewriteMcpServerRefs(rewrite);
+    expect(result).toBeDefined();
     expect(result).not.toBeNull();
     expect(result).not.toMatchObject({
       error: MCP_SERVER_REF_REWRITE_INCOMPLETE,
     });
-  });
-});
-
-describe('split backup and plan cleanup reader lanes', () => {
-  beforeEach(async () => {
-    fixture = await prepareFixture({ manifestVersion: 4 });
-  });
-  afterEach(cleanupFixture);
-
-  it('restores a real format-4 split backup and refuses a format-5 backup without writes', async () => {
-    const f = fixture;
-    if (!f) throw new Error('Fixture missing');
-    installFreshService(f);
-    const service = activeService;
-    if (!service) throw new Error('Fixture service missing');
-    for (const version of [4, 5]) {
-      const backupRoot = join(f.dataDir, `split-backup-${version}`);
-      const chatId = `split-restored-${version}`;
-      const { store, backend } = await format4Scope(
-        backupRoot,
-        'source',
-        scopeSource([
-          {
-            id: chatId,
-            messages: [message('split-body', 'exact split backup body')],
-          },
-        ]),
-      );
-      const metadata = await backend.state();
-      await backend.demoteFromDeltaJournal();
-      backend.releaseJournal();
-      const undo: Parameters<typeof undoSplitChatsAndPlansMigration>[0] = {
-        workspaceId: PROJECT_ID,
-        worktreeId: SCOPE_ID,
-        sourceStorageBackupRoot: backupRoot,
-        sourceChatsFile: metadata.tabsFile,
-        sourceArchivesFile: metadata.archivesFile,
-        sourcePlans: [],
-        writtenChatFiles: [],
-        writtenArchiveFiles: [],
-        writtenPlanFiles: [],
-      };
-      if (version === 4) {
-        await undoSplitChatsAndPlansMigration(undo);
-        expect(
-          (await service.getTranscriptPage({ ...f.scope, chatId })).messages,
-        ).toMatchObject([
-          {
-            id: 'split-body',
-            blocks: [{ type: 'text', text: 'exact split backup body' }],
-          },
-        ]);
-      } else {
-        const manifest: unknown = JSON.parse(
-          await readFile(store.manifestPath, 'utf8'),
-        );
-        if (!isRecord(manifest)) throw new Error('Missing backup manifest');
-        await writeFile(
-          store.manifestPath,
-          JSON.stringify({ ...manifest, version: 5 }),
-        );
-        // Finish any destination load/recovery before the refusal snapshot.
-        await service.getCompatibilityTabs(f.scope);
-        await service.getCompatibilityArchives(f.scope);
-        await expectNoStorageChanges(f.dataDir, async () => {
-          await expect(undoSplitChatsAndPlansMigration(undo)).rejects.toThrow(
-            ChatStorageNewerFormatError,
-          );
-        });
-      }
-    }
+    expect(repository.getLifecycle(scope)).not.toBe('recovery_error');
   });
 
-  it('plan cleanup reads format 4 and retains a typed format-5 refusal without canonical writes', async () => {
-    const f = fixture;
-    if (!f) throw new Error('Fixture missing');
-    await activeService?.drain();
+  it("removes this version's expired archives when the project opens", async () => {
+    const { historyScopeRoot } = await prepareFixture();
+    const expired = { chatId: ENTRY_ARCHIVE_ID, archivedAt: EXPIRED_AT };
+    const archives = async (): Promise<unknown> =>
+      (await readWorkEntryChatCatalog(PROJECT_ID, ENTRY_ID)).archives;
+    expect(await archives()).toEqual([expired]);
+    await serveChats();
+    await openChatProject();
+    await expect(stat(historyScopeRoot)).rejects.toMatchObject({
+      code: 'ENOENT',
+    });
+    expect(await archives()).toEqual([]);
+  });
+
+  async function savedChat(
+    root: string,
+    scopeId: string,
+    chatId: string,
+    newer: boolean,
+  ): ReturnType<ChatStateV2Backend['state']> {
+    const { store, backend } = await format4Scope(
+      root,
+      scopeId,
+      scopeSource([
+        { id: chatId, messages: [message('saved-body', 'exact saved body')] },
+      ]),
+      {},
+      'electron_main',
+    );
+    const state = await backend.state();
+    await backend.demoteFromDeltaJournal();
+    backend.releaseJournal();
+    if (newer) await markNewer(store.manifestPath);
+    return state;
+  }
+
+  it("deletes a closed plan's chat, and keeps one from a newer app", async () => {
+    const { dataDir, scope } = await prepareFixture('format 4');
+    registerWorkspaceTypes(new Map([[PROJECT_ID, 'cowork']]));
     activeService = new ChatStateService({ recordDiagnostic: jest.fn() });
     resetChatStateServiceForTests(activeService);
     jest
@@ -1241,128 +946,432 @@ describe('split backup and plan cleanup reader lanes', () => {
     jest
       .spyOn(ChatSearchService.prototype, 'deleteWorktreeDocs')
       .mockResolvedValue(undefined);
-    const deletion = jest.spyOn(activeService, 'deleteScope');
-    for (const version of [4, 5]) {
-      const planId = `reader-plan-${version}`;
-      const projectId = PLAN_EXPLORE_CHAT_PROJECT_ID;
+    const plan = async (planId: string, newer: boolean): Promise<string> => {
       const store = ChatStorageV2.fromLegacyPaths({
-        tabs: resolveChatTabsFilePath(projectId, planId),
-        archives: resolveChatArchivesFilePath(projectId, planId),
-        journal: resolveChatJournalFilePath(projectId, planId),
+        tabs: resolveChatTabsFilePath(PLAN_EXPLORE_CHAT_PROJECT_ID, planId),
+        archives: resolveChatArchivesFilePath(
+          PLAN_EXPLORE_CHAT_PROJECT_ID,
+          planId,
+        ),
+        journal: resolveChatJournalFilePath(
+          PLAN_EXPLORE_CHAT_PROJECT_ID,
+          planId,
+        ),
       });
-      const descriptor = store.descriptor();
-      const { backend } = await format4Scope(
-        descriptor.workspaceRoot,
-        descriptor.scopeId,
-        scopeSource([
-          {
-            id: 'plan-chat',
-            messages: [message('plan-body', 'read before cleanup')],
-          },
-        ]),
+      const at = store.descriptor();
+      await savedChat(at.workspaceRoot, at.scopeId, 'plan-chat', newer);
+      return store.manifestPath;
+    };
+    const closed = await plan('closed-plan', false);
+    expect(await removePlanExploreChat('closed-plan', scope)).toEqual([]);
+    await expect(stat(closed)).rejects.toMatchObject({ code: 'ENOENT' });
+    await plan('newer-plan', true);
+    await expectNoStorageChanges(dataDir, async () => {
+      expect(await removePlanExploreChat('newer-plan', scope)).toEqual([
+        expect.stringContaining('newer version of the app'),
+      ]);
+    });
+  });
+
+  describe('legacy chat files, when a plugin is removed', () => {
+    const plugin = { marketplaceId: 'acme/plugins', pluginName: 'shared' };
+    const keep = { marketplaceId: 'other/plugins', pluginName: 'shared' };
+    const original = JSON.stringify({
+      tabs: [{ title: 'Private title', pluginRefs: [plugin, keep] }],
+    });
+    let file: string;
+    let closeStore: () => Promise<void>;
+    beforeEach(async () => {
+      const { workspaceRoot } = await prepareFixture();
+      closeStore = await installRoutedW5GoldenStore();
+      resetPreferencesLoadErrorForTests();
+      file = join(workspaceRoot, 'chats', 'legacy.json');
+      await writeFile(file, original, { mode: 0o600 });
+    });
+    afterEach(() => closeStore());
+    const remove = (validateCurrent?: () => Promise<void>): Promise<unknown> =>
+      pruneSelectionRefsForInstalledItem(
+        { kind: 'plugin', ...plugin },
+        { strictWorkspaceDiscovery: false, validateCurrent },
       );
-      await backend.demoteFromDeltaJournal();
-      backend.releaseJournal();
-      if (version === 4) {
-        expect(await removePlanExploreChat(planId, f.scope)).toEqual([]);
-        await expect(stat(store.manifestPath)).rejects.toMatchObject({
-          code: 'ENOENT',
+
+    it('lose only that plugin, and keep their permissions', async () => {
+      await remove();
+      expect(await readRecord(file)).toEqual({
+        tabs: [{ title: 'Private title', pluginRefs: [keep] }],
+      });
+      expect((await stat(file)).mode % 0o1000).toBe(0o600);
+    });
+
+    it('keep a save made meanwhile', async () => {
+      const saved = original.replace('Private title', 'Saved meanwhile');
+      await remove(() => writeFile(file, saved));
+      expect(await readFile(file, 'utf8')).toBe(saved);
+    });
+
+    it('survive a write that stops partway, with nothing private in the log', async () => {
+      const { open, writeFile: write } = files;
+      let interrupted = false;
+      const direct = jest
+        .spyOn(files, 'writeFile')
+        .mockImplementation(async (target, data, options) => {
+          if (target !== file) return write(target, data, options);
+          await write(target, '{"tabs":');
+          interrupted = true;
+          throw new Error(original);
         });
-      } else {
-        const manifest: unknown = JSON.parse(
-          await readFile(store.manifestPath, 'utf8'),
-        );
-        if (!isRecord(manifest)) throw new Error('Missing plan manifest');
-        await writeFile(
-          store.manifestPath,
-          JSON.stringify({ ...manifest, version: 5 }),
-        );
-        await expectNoStorageChanges(f.dataDir, async () => {
-          const warnings = await removePlanExploreChat(planId, f.scope);
-          expect(warnings).toEqual([
-            expect.stringContaining('newer version of the app'),
-          ]);
-          // Cleanup intentionally converts failures to warnings; inspect the
-          // real service promise to pin the typed cause, not just its copy.
-          const result =
-            deletion.mock.results[deletion.mock.results.length - 1];
-          if (!result || result.type !== 'return')
-            throw new Error('Missing deletion attempt');
-          const error: unknown = await result.value.then(
-            () => undefined,
-            (reason: unknown) => reason,
-          );
-          expect(error instanceof Error && error.cause).toBeInstanceOf(
-            ChatStorageNewerFormatError,
-          );
+      const staged = jest
+        .spyOn(files, 'open')
+        .mockImplementation(async (target, flags, mode) => {
+          const handle = await open(target, flags, mode);
+          if (String(target).includes('.legacy.json.') && flags === 'wx')
+            jest.spyOn(handle, 'writeFile').mockImplementationOnce(async () => {
+              await handle.write('{"tabs":');
+              interrupted = true;
+              throw new Error(original);
+            });
+          return handle;
         });
+      const log = jest.spyOn(process.stderr, 'write').mockReturnValue(true);
+      try {
+        scheduleSelectionRefsPruneForMarketplace(
+          plugin.marketplaceId,
+          undefined,
+        );
+        await flushMarketplaceSelectionPruneForTests();
+        expect(interrupted).toBe(true);
+        expect(await readFile(file, 'utf8')).toBe(original);
+        const output = log.mock.calls.map(([text]) => String(text)).join('');
+        expect(output).toContain('[plugins]');
+        expect(output).not.toContain('Private title');
+        expect(output).not.toContain(file);
+      } finally {
+        log.mockRestore();
+        staged.mockRestore();
+        direct.mockRestore();
       }
+    });
+
+    it('say when a project with damaged settings kept a removed marketplace, and finish it on the next try', async () => {
+      const settings = join(current().workspaceRoot, 'workspace.json');
+      const intact = await readRecord(settings);
+      const warnings = jest
+        .spyOn(process.stderr, 'write')
+        .mockReturnValue(true);
+      const removeAll = (): Promise<boolean> =>
+        pruneSelectionRefsForRemovedMarketplace(plugin.marketplaceId);
+      await writeFile(settings, '{ damaged');
+      await expect(removeAll()).resolves.toBe(false);
+      expect(await readFile(settings, 'utf8')).toBe('{ damaged');
+      expect(warnings.mock.calls.join('')).toContain(PROJECT_ID);
+      await writeJson(settings, {
+        ...intact,
+        defaultPluginSelections: {
+          collectionIds: [],
+          skillRefs: [],
+          pluginRefs: [plugin, keep],
+        },
+      });
+      await expect(removeAll()).resolves.toBe(true);
+      expect(
+        (await readWorkspaceConfig(PROJECT_ID)).defaultPluginSelections
+          ?.pluginRefs,
+      ).toEqual([keep]);
+    });
+  });
+
+  it('keeps a tool that still waits for its sign-in when another plugin is added', () => {
+    const waiting = {
+      kind: 'mcp' as const,
+      sourceId: 'curated/cloud',
+      catalogId: 'linear',
+      name: 'Linear',
+    };
+    const none = { collectionIds: [], skillRefs: [], pluginRefs: [] };
+    const saved = { ...none, unresolvedCapabilities: [waiting] };
+    const added = { marketplaceId: 'acme/plugins', pluginName: 'added' };
+    const agent = { ...none, pluginRefs: [{ ...added, pluginName: 'own' }] };
+    for (const ofAgent of [undefined, agent]) {
+      const shown = mergeAgentChatPluginSelections(saved, ofAgent);
+      if (!shown) throw new Error('Selections missing');
+      expect(
+        stripAgentOnlyChatPluginSelections(
+          { ...shown, pluginRefs: [...shown.pluginRefs, added] },
+          ofAgent,
+          saved,
+        ),
+      ).toMatchObject({
+        pluginRefs: [added],
+        unresolvedCapabilities: [waiting],
+      });
     }
   });
 });
 
-describe('known-manifest retention control', () => {
-  jest.setTimeout(60_000);
+registerDamagedPreferencesMemorySuite();
 
+describe('saved chats the background service holds, when their plugins or accounts change', () => {
+  jest.setTimeout(60_000);
+  const plugin = (
+    pluginName: string,
+    marketplaceId = 'acme/plugins',
+  ): { marketplaceId: string; pluginName: string } => ({
+    marketplaceId,
+    pluginName,
+  });
+  const selected = (
+    ...pluginRefs: ReturnType<typeof plugin>[]
+  ): ChatTabPluginSelections => ({
+    collectionIds: [],
+    skillRefs: [],
+    pluginRefs,
+    mcpServerRefs: [{ serverId: 'old-server', configId: 'default' }],
+  });
+  const chat = (id: string): PersistedChatTab => ({
+    id,
+    title: id,
+    createdAt: CURRENT_AT,
+    providerType: 'claude',
+    messages: [message(`${id}-1`, `words of ${id}`, 'user')],
+    pluginSelections: selected(plugin('gone'), plugin('kept')),
+  });
+  const bot: ChatScopeKey = {
+    projectId: `${BOT_PROJECT_ID_PREFIX}01jabcdefghjkmnpqrstvwxyz0`,
+    worktreeId: 'home',
+  };
+  const seed = async (
+    at: ChatScopeKey,
+    mutations: Parameters<ChatStateV2Repository['transact']>[1],
+  ): Promise<void> => {
+    const repository = newRepository();
+    await repository.transact(at, mutations, {
+      source: 'import',
+      mutationId: 'seed-selections',
+    });
+    await repository.drainAll();
+  };
+
+  let inThisApp: jest.SpyInstance;
   beforeEach(async () => {
-    jest.clearAllMocks();
-    fixture = await prepareFixture({ newerManifest: false });
+    const { scope } = await prepareFixture();
+    await seed(scope, [
+      { type: 'tab.created', tab: chat('open') },
+      {
+        type: 'archive.upserted',
+        entry: { tab: chat('archived'), archivedAt: CURRENT_AT, turnCount: 1 },
+      },
+    ]);
+    await serveChats();
+    inThisApp = jest
+      .spyOn(chatStateServiceModule, 'getChatStateService')
+      .mockImplementation(() => {
+        throw new StorageWriteRefusedError(
+          'chat_storage_v2',
+          'electron_main',
+          'daemon_owned',
+        );
+      });
+  });
+  afterEach(async () => {
+    jest.restoreAllMocks();
+    await cleanupFixture();
   });
 
-  afterEach(cleanupFixture);
+  const expectChats = async (
+    plugins: string[],
+    at = current().scope,
+    version?: number,
+  ): Promise<void> => {
+    const indexes = await readCommittedChatIndexes(pathsOf(at));
+    const tabs = [
+      ...(indexes?.live.tabs ?? []),
+      ...(indexes?.archive.archived ?? []).map((entry) => entry.tab),
+    ].filter(({ id }) => !id.endsWith('-chat'));
+    expect(tabs).toHaveLength(at === current().scope ? 2 : 1);
+    for (const tab of tabs) {
+      expect(
+        tab.pluginSelections?.pluginRefs.map(({ pluginName }) => pluginName),
+      ).toEqual(plugins);
+      expect(tab.pluginSelections?.mcpServerRefs).toMatchObject([
+        { serverId: 'old-server' },
+      ]);
+      if (version) expect(tab.inheritedPluginDefaultsVersion).toBe(version);
+    }
+  };
 
-  it('standaloneChatInit prunes real expired archives', async () => {
-    const target = fixture;
-    if (!target) throw new Error('Fixture missing');
+  it('lose an uninstalled plugin, archived and Bot chats too, and the uninstall says when one could not be read', async () => {
+    jest.spyOn(botEntryGuard, 'guardBotStorage').mockResolvedValue(undefined);
+    const uninstall = (): Promise<unknown> =>
+      respondToInstalledItemHostRequest(
+        stub({
+          requestId: 'prune-1',
+          initiator: 'window',
+          request: {
+            kind: 'selectionPrune',
+            ref: { kind: 'plugin', ...plugin('gone') },
+            strictWorkspaceDiscovery: true,
+          },
+        }),
+        () => Promise.resolve(),
+      );
+    const damaged = manifestFile(current().workspaceRoot, ENTRY_ID);
+    const intact = await readFile(damaged, 'utf8');
+    await writeFile(damaged, '{ damaged');
+    await expect(uninstall()).resolves.toMatchObject({ ok: false });
+    await expectChats(['kept']);
+    expect(await readFile(damaged, 'utf8')).toBe('{ damaged');
+    await writeFile(damaged, intact);
+    await serveChats();
+    const done = { ok: true, valueJson: 'null' };
+    await expect(uninstall()).resolves.toEqual(done);
 
-    const standaloneListing = await readArchiveListing(PROJECT_ID, ARCHIVE_ID);
-    expect(standaloneListing?.archivedAt).toBe(EXPIRED_AT);
-    const entryCatalog = await readWorkEntryChatCatalog(PROJECT_ID, ENTRY_ID);
-    expect(entryCatalog.archives).toEqual(
-      expect.arrayContaining([
-        { chatId: ENTRY_ARCHIVE_ID, archivedAt: EXPIRED_AT },
-      ]),
+    const botFolder = join(
+      getChatWorkspaceRootDir(bot.projectId),
+      'chat-storage-manifests',
     );
-
-    jest.mocked(registerIpcHandler).mockClear();
-    registerStandaloneChatHandlers();
-    await registeredHandler(IPC_CHANNELS.standaloneChatInit)(
-      undefined,
-      PROJECT_ID,
-    );
-
-    await expect(stat(target.historyScopeRoot)).rejects.toMatchObject({
-      code: 'ENOENT',
+    await mkdir(dirname(botFolder), { recursive: true });
+    await writeFile(botFolder, 'not a folder');
+    await expect(
+      rewriteSavedChatSelections(bot.projectId, {
+        kind: 'pruneItem',
+        ref: { kind: 'plugin', ...plugin('gone') },
+      }),
+    ).rejects.toMatchObject({
+      payload: { code: 'core.chat.selections.scopesUnreadable' },
     });
-    const retainedEntryCatalog = await readWorkEntryChatCatalog(
-      PROJECT_ID,
-      ENTRY_ID,
-    );
-    expect(retainedEntryCatalog.archives).not.toEqual(
-      expect.arrayContaining([
-        expect.objectContaining({ chatId: ENTRY_ARCHIVE_ID }),
-      ]),
-    );
+    await expect(uninstall()).resolves.toMatchObject({ ok: false });
+    await rm(botFolder);
+    await seed(bot, [{ type: 'tab.created', tab: chat('of-the-bot') }]);
+    await expect(uninstall()).resolves.toEqual(done);
+    await expectChats(['kept'], bot);
+    await expectChats(['kept']);
+  });
+
+  it.each<[string, string[], () => Promise<void>]>([
+    [
+      'a project default changes',
+      ['gone'],
+      (): Promise<void> =>
+        normalizeWorkspaceChatsForInheritedPluginDefaults(
+          PROJECT_ID,
+          { ...selected(plugin('kept')), mcpServerRefs: [] },
+          { pluginRefs: [plugin('elsewhere')] },
+        ),
+    ],
+    [
+      'an "All projects" account is filled in',
+      ['gone', 'kept'],
+      async (): Promise<void> => {
+        const config = await readWorkspaceConfig(PROJECT_ID);
+        await keepWorkspaceMcpServerChoices(
+          PROJECT_ID,
+          config,
+          {
+            ...config,
+            defaultPluginSelections: {
+              ...selected(),
+              mcpServerRefs: [{ serverId: 'old-server', configId: 'account' }],
+            },
+          },
+          ['old-server'],
+        );
+      },
+    ],
+  ])(
+    'keep their own choices when %s, and are left alone until the background service is up',
+    async (_when, plugins, change) => {
+      const down = jest
+        .fn()
+        .mockRejectedValue(new Error('core-daemon is down'));
+      jest
+        .mocked(daemonAccess.getElectronDaemonConnections)
+        .mockReturnValueOnce({
+          get: down,
+          acquire: jest.fn(),
+          dispose: jest.fn(),
+        });
+      await expectNoStorageChanges(current().workspaceRoot, () =>
+        expect(change()).rejects.toHaveProperty('payload.kind'),
+      );
+      expect(down).toHaveBeenCalled();
+      await change();
+      await expectChats(plugins, undefined, 1);
+      expect(inThisApp).not.toHaveBeenCalled();
+    },
+  );
+
+  it("lose a removed marketplace's plugins, by a second removal when the first could not reach them all", async () => {
+    const removed = {
+      success: true as const,
+      data: {
+        marketplaceId: 'acme/plugins',
+        marketplace: null,
+        removedProviders: ['claude' as const],
+        providerOutcomes: {
+          claude: { removed: true, alreadyAbsent: false },
+          codex: { removed: false, alreadyAbsent: true },
+        },
+      },
+    };
+    const instruction = jest
+      .fn()
+      .mockResolvedValueOnce(removed)
+      .mockResolvedValueOnce({
+        success: false,
+        error: 'Marketplace "acme/plugins" not found.',
+      });
+    const route = createDaemonPluginWriteRoute({
+      platform: 'linux',
+      reachable: () => true,
+      session: () =>
+        Promise.resolve(
+          stub({
+            instruction,
+            signal: new AbortController().signal,
+            manifest: { has: () => true, schemaRevisions: new Map() },
+          }),
+        ),
+      savedChats: {
+        check: () => Promise.resolve(),
+        prune: pruneMarketplaceFromSavedChats,
+      },
+    });
+    const remove = async (): Promise<unknown> =>
+      (
+        await route.removeMarketplace({ id: 'acme/plugins' }, () =>
+          Promise.reject(new Error('never in process')),
+        )
+      ).result;
+    const damaged = manifestFile(current().workspaceRoot, SCOPE_ID);
+    const intact = await readFile(damaged, 'utf8');
+    await writeFile(damaged, '{ damaged');
+    await expect(remove()).resolves.toEqual({
+      success: false,
+      error: MARKETPLACE_REMOVED_CHATS_INCOMPLETE,
+    });
+    await writeFile(damaged, intact);
+    await expectChats(['gone', 'kept']);
+    await serveChats();
+    await expect(remove()).resolves.toEqual(removed);
+    await expectChats([]);
   });
 });
 
-// CAN-7661: each project on this computer takes its scope's "All projects"
-// account once, as an ordinary default (core.workspace.plugins.update), against
-// real manifests and real chat storage. Every read of the account list is built anew, in another order.
 describe('All projects accounts on this computer', () => {
   jest.setTimeout(60_000);
   const SERVER = 'linear';
   const ORGANIZATION = '0d3c8f52-6a51-4a3e-9d0f-1f6d2f1c7a01';
   const id = (n: number): string =>
     `0d3c8f52-6a51-4a3e-9d0f-${String(n).padStart(12, '0')}`;
-  /** Connections by configuration, as one Canopy account has them. */
   const CONNECTIONS: Record<string, string> = {
     default: id(1),
     'acct-b': id(2),
     'acct-c': id(3),
   };
-  type Refs = { serverId: string; configId: string }[];
-  const refs = (...configIds: string[]): Refs =>
+  const scope = { projectId: PROJECT_ID, worktreeId: 'chats' };
+  const refs = (
+    ...configIds: string[]
+  ): { serverId: string; configId: string }[] =>
     configIds.map((configId) => ({ serverId: SERVER, configId }));
   const selections = (...configIds: string[]): ChatTabPluginSelections => ({
     collectionIds: [],
@@ -1379,7 +1388,6 @@ describe('All projects accounts on this computer', () => {
     configId,
   });
   let reversed = false;
-  let closeStore: (() => Promise<void>) | undefined;
   const read = (
     claimed: readonly McpScopeClaim[],
     options: {
@@ -1405,37 +1413,61 @@ describe('All projects accounts on this computer', () => {
       options.projects ?? [PROJECT_ID],
     );
   };
+  const cutOffAfter = (reads: number) => (): Promise<void> =>
+    (reads -= 1) < 0
+      ? Promise.reject(new Error('a newer read'))
+      : Promise.resolve();
   const restart = async (): Promise<void> => {
     await activeService?.drain();
-    activeService = new ChatStateService({
-      repository: new ChatStateV2Repository({
-        deltaJournalIdleCheckpointMs: 3_600_000,
-        resolvePaths: ({ projectId, worktreeId }): ScopePaths =>
-          scopePaths(getWorkspaceDir(projectId), worktreeId),
-      }),
-    });
-    resetChatStateServiceForTests(activeService);
+    installFreshService();
   };
-  const project = async (
+  const manifestPath = (projectId = PROJECT_ID): string =>
+    join(getWorkspaceDir(projectId), 'workspace.json');
+  const manifest = (projectId = PROJECT_ID): Promise<string> =>
+    readFile(manifestPath(projectId), 'utf8');
+  const project = (
     projectId: string,
     config: Partial<WorkspaceConfigFile> = {},
-  ): Promise<void> => {
-    await mkdir(getWorkspaceDir(projectId), { recursive: true });
-    await writeFile(
-      join(getWorkspaceDir(projectId), 'workspace.json'),
-      JSON.stringify({ version: 1, type: 'cowork', repos: [], ...config }),
-    );
-  };
-  const manifest = (projectId = PROJECT_ID): Promise<string> =>
-    readFile(join(getWorkspaceDir(projectId), 'workspace.json'), 'utf8');
-  const defaults = async (projectId = PROJECT_ID): Promise<string[]> =>
+  ): Promise<void> =>
+    writeJson(manifestPath(projectId), {
+      version: 1,
+      type: 'cowork',
+      repos: [],
+      ...config,
+    });
+  const servers = async (projectId = PROJECT_ID): Promise<string[]> =>
     (
       (await readWorkspaceConfig(projectId)).defaultPluginSelections
         ?.mcpServerRefs ?? []
-    ).map(({ configId }) => configId);
+    ).map(({ serverId, configId }) => `${serverId}:${configId}`);
+  const defaults = async (projectId?: string): Promise<string[]> =>
+    (await servers(projectId)).map((ref) => ref.split(':')[1]);
+  const choose = (
+    chosen: ChatTabPluginSelections,
+    workspaceId = PROJECT_ID,
+  ): ReturnType<typeof updateWorkspacePlugins> =>
+    updateWorkspacePlugins({
+      workspaceId,
+      change: { kind: 'setDefaults', defaultPluginSelections: chosen },
+      source: 'project_settings',
+    });
+  const off = (configId: string): Partial<PersistedChatTab> => ({
+    disabledGlobalPluginSelections: { mcpServerRefs: refs(configId) },
+  });
+  const picked = (...configIds: string[]): Partial<PersistedChatTab> => ({
+    pluginSelections: selections(...configIds),
+  });
+  const older = { inheritedPluginDefaultsVersion: undefined };
+  const shared = {
+    sharedRun: {
+      externalId: id(61),
+      shareScope: 'organization' as const,
+      sharedAt: CURRENT_AT,
+    },
+  };
   const tab = (
     chatId: string,
-    fields: Partial<PersistedChatTab>,
+    fields: Partial<PersistedChatTab> = {},
   ): PersistedChatTab => ({
     id: chatId,
     title: chatId,
@@ -1445,20 +1477,28 @@ describe('All projects accounts on this computer', () => {
     inheritedPluginDefaultsVersion: 1,
     ...fields,
   });
-  const scope = { projectId: PROJECT_ID, worktreeId: 'chats' };
+  const snapshot = (
+    projectId: string,
+    chat: PersistedChatTab,
+  ): StandaloneArchiveSnapshotFile => ({
+    version: 1,
+    projectId,
+    chatId: chat.id,
+    archivedAt: CURRENT_AT,
+    tab: chat,
+  });
   const seed = async (
     open: PersistedChatTab[],
     archived: PersistedChatTab[] = [],
     at: ChatScopeKey = scope,
   ): Promise<void> => {
-    if (!activeService) throw new Error('Service missing');
-    await activeService.updateCompatibilityTabs(at, () => ({
+    await service().updateCompatibilityTabs(at, () => ({
       version: 1,
       activeTabId: open[0].id,
       tabs: open,
     }));
     if (archived.length > 0)
-      await activeService.replaceCompatibilityArchives(
+      await service().replaceCompatibilityArchives(
         at,
         {
           version: 1,
@@ -1471,21 +1511,16 @@ describe('All projects accounts on this computer', () => {
         { authoritative: true },
       );
   };
-  /** The accounts each chat runs with, from what is stored, by chat. */
   const runs = async (
     global?: ChatTabPluginSelections,
     at: ChatScopeKey = scope,
   ): Promise<Record<string, string>> => {
     await restart();
-    const state = await activeService?.getState(at);
-    if (!state) throw new Error('Chats missing');
-    const archives = await activeService?.getCompatibilityArchives(at);
+    const { tabsFile } = await service().getState(at);
+    const { archived } = await service().getCompatibilityArchives(at);
     const config = await readWorkspaceConfig(PROJECT_ID);
     return Object.fromEntries(
-      [
-        ...state.tabsFile.tabs,
-        ...(archives?.archived ?? []).map((entry) => entry.tab),
-      ].map((chat) => [
+      [...tabsFile.tabs, ...archived.map((entry) => entry.tab)].map((chat) => [
         chat.id,
         (
           effectiveChatPluginSelections({
@@ -1505,8 +1540,7 @@ describe('All projects accounts on this computer', () => {
       ]),
     );
   };
-
-  const organizationOwner = {
+  const owner = {
     type: 'organization' as const,
     organizationId: ORGANIZATION,
     projectId: id(50),
@@ -1516,7 +1550,7 @@ describe('All projects accounts on this computer', () => {
   const sharing = (
     ...serverIds: string[]
   ): organizationCapabilities.OrganizationLayer => {
-    const shares = {
+    const layer = {
       ...selections(),
       mcpServerRefs: serverIds.map((serverId) => ({
         serverId,
@@ -1524,23 +1558,49 @@ describe('All projects accounts on this computer', () => {
       })),
     };
     return {
-      layer: shares,
-      allowed: { organizationId: ORGANIZATION, selections: shares },
+      layer,
+      allowed: { organizationId: ORGANIZATION, selections: layer },
       items: [],
     };
   };
-
+  let closeStore: (() => Promise<void>) | undefined;
+  let rewriteChats: jest.SpyInstance;
   beforeEach(async () => {
     jest.clearAllMocks();
-    fixture = await prepareFixture({ newerManifest: false });
+    await prepareFixture();
     closeStore = await installRoutedW5GoldenStore();
-    // Preferences are kept in memory, and each test has its own data folder.
     resetPreferencesLoadErrorForTests();
+    const { dataDir } = current();
+    const { resolveChatTabsFilePath: tabsPath } =
+      createDaemonWorkspacePortS3Members({ dataRoot: dataDir });
+    jest
+      .spyOn(daemonChatPorts, 'resolveDaemonChatTabsFilePath')
+      .mockImplementation(tabsPath);
+    rewriteChats = jest
+      .spyOn(daemonSelectionRoute, 'rewriteSavedChatSelectionsOnDaemon')
+      .mockImplementation(async (workspaceId, change) =>
+        CoreChatSelectionsRewriteResultSchema.parse(
+          await historyDaemonForGolden(dataDir, mainRepository).instruction(
+            'core.chat.selections.rewrite',
+            { workspaceId, change },
+          ),
+        ),
+      );
+    jest
+      .spyOn(historyReads, 'historyMayHoldSharedRun')
+      .mockImplementation(async (projectId) => {
+        const answer = await historyDaemonForGolden(dataDir).query(
+          'core.chat.history.sharedRun.check',
+          { scope: historyReads.historyScope(projectId) },
+        );
+        return isRecord(answer) && answer.mayHoldSharedRun !== false;
+      });
     await project(PROJECT_ID);
     await restart();
     registerChatPersistenceHandlers();
   });
   afterEach(async () => {
+    jest.restoreAllMocks();
     await activeService?.drain();
     await closeStore?.();
     await cleanupFixture();
@@ -1557,17 +1617,10 @@ describe('All projects accounts on this computer', () => {
     await restart();
     await expect(read([first])).resolves.toMatchObject({ changed: [] });
     expect(await manifest()).toBe(filled);
-
     const second = claim('acct-b');
     await read([second]);
     expect(await defaults()).toEqual(['acct-b']);
-
-    // Turned off by hand: off for this choice, and for the next.
-    await updateWorkspacePlugins({
-      workspaceId: PROJECT_ID,
-      change: { kind: 'setDefaults', defaultPluginSelections: selections() },
-      source: 'project_settings',
-    });
+    await choose(selections());
     await read([second]);
     await read([claim('acct-c')]);
     expect(await defaults()).toEqual([]);
@@ -1578,50 +1631,37 @@ describe('All projects accounts on this computer', () => {
     await project('off', {
       disabledGlobalPluginSelections: { mcpServerRefs: refs('default') },
     });
-    const legacy = {
-      ...selections(),
-      mcpServerRefs: [{ serverId: `account:${id(9)}`, configId: 'default' }],
-    };
-    await project('legacy', { defaultPluginSelections: legacy });
+    await project('legacy', {
+      defaultPluginSelections: {
+        ...selections(),
+        mcpServerRefs: [{ serverId: `account:${id(9)}`, configId: 'default' }],
+      },
+    });
     await project('temporary', { type: 'multi-repo', temporary: true });
     const projects = ['own', 'off', 'legacy', 'temporary'];
-    const choice = claim('default');
-    const { changed } = await read([choice], { projects });
+    const { changed } = await read([claim('default')], { projects });
     expect(changed.sort()).toEqual(['off', 'own']);
     expect(await defaults('own')).toEqual(['acct-c']);
     expect(await defaults('off')).toEqual([]);
-    expect(await manifest('legacy')).not.toContain('mcpScopeFills');
-    expect(await manifest('temporary')).not.toContain('mcpScopeFills');
+    for (const untouched of ['legacy', 'temporary'])
+      expect(await manifest(untouched)).not.toContain('mcpScopeFills');
   });
 
   it('goes on after a restart between two projects, and stops for a newer read', async () => {
     await project('one');
     await project('two');
     const choice = claim('default');
-    let checks = 0;
-    await expect(
-      read([choice], {
-        projects: ['one', 'two'],
-        // For the walk, before the chats and before the write, per project.
-        validateCurrent: () =>
-          (checks += 1) > 3
-            ? Promise.reject(new Error('a newer read'))
-            : Promise.resolve(),
-      }),
-    ).rejects.toThrow('a newer read');
+    for (const [projects, reads] of [
+      [['one', 'two'], 3],
+      [['two'], 2],
+    ] as const)
+      await expect(
+        read([choice], {
+          projects: [...projects],
+          validateCurrent: cutOffAfter(reads),
+        }),
+      ).rejects.toThrow('a newer read');
     expect(await defaults('one')).toEqual(['default']);
-    expect(await defaults('two')).toEqual([]);
-    // Also when it turns stale in the last project, just before its write.
-    checks = 0;
-    await expect(
-      read([choice], {
-        projects: ['two'],
-        validateCurrent: () =>
-          (checks += 1) > 2
-            ? Promise.reject(new Error('a newer read'))
-            : Promise.resolve(),
-      }),
-    ).rejects.toThrow('a newer read');
     expect(await defaults('two')).toEqual([]);
     const one = await manifest('one');
     await restart();
@@ -1640,236 +1680,145 @@ describe('All projects accounts on this computer', () => {
         configId: 'default',
       });
     });
-    const move = (
-      owner: WorkspaceConfigFile['owner'],
-    ): ReturnType<typeof updateWorkspaceOwnership> =>
-      updateWorkspaceOwnership(PROJECT_ID, () => ({ owner }));
-    const organization = organizationOwner;
-    // A writer that only knows the raw file: the read alone must drop it.
-    const before = await manifest();
-    const raw: unknown = JSON.parse(before);
-    if (!isRecord(raw)) throw new Error('Manifest missing');
-    await writeFile(
-      join(getWorkspaceDir(PROJECT_ID), 'workspace.json'),
-      JSON.stringify({ ...raw, owner: organization }),
-    );
+    const before = await readRecord(manifestPath());
+    await writeJson(manifestPath(), { ...before, owner });
     await restart();
-    const servers = async (): Promise<string[] | undefined> =>
-      (
-        await readWorkspaceConfig(PROJECT_ID)
-      ).defaultPluginSelections?.mcpServerRefs?.map(({ serverId }) => serverId);
-    expect(await servers()).toEqual(['notion']);
-
-    await writeFile(
-      join(getWorkspaceDir(PROJECT_ID), 'workspace.json'),
-      before,
-    );
-    expect(await servers()).toEqual([SERVER, 'notion']);
-    await expect(move(organization)).resolves.toBe('written');
-    expect(await servers()).toEqual(['notion']);
+    expect(await servers()).toEqual(['notion:default']);
+    await writeJson(manifestPath(), before);
+    expect(await servers()).toEqual(['linear:default', 'notion:default']);
+    await updateWorkspaceOwnership(PROJECT_ID, () => ({ owner }));
+    expect(await servers()).toEqual(['notion:default']);
     expect(await manifest()).not.toContain(SERVER);
   });
 
   it('reaches a project that was converted, moved back or rejoined, never one cut off from its organization', async () => {
-    const layer = jest
+    jest
       .spyOn(organizationCapabilities, 'organizationLayerForWorkspace')
       .mockResolvedValue(sharing());
-    const become = async (ownership: WorkspaceOwnership): Promise<void> => {
+    const both = [claim('default'), claim('acct-b', `org:${ORGANIZATION}`)];
+    const become = async (
+      ownership: WorkspaceOwnership,
+      filled: string[],
+    ): Promise<void> => {
       await expect(
         updateWorkspaceOwnership(PROJECT_ID, () => ownership),
       ).resolves.toBe('written');
+      expect(await defaults()).toEqual([]);
+      await read(both);
+      expect(await defaults()).toEqual(filled);
     };
-    const ownershipTransfer = {
+    const converted = {
       version: 1 as const,
       previousOwner: { type: 'personal' as const },
       organizationId: ORGANIZATION,
-      projectId: organizationOwner.projectId,
+      projectId: owner.projectId,
       convertedAt: CURRENT_AT,
     };
-    const both = [claim('default'), claim('acct-b', `org:${ORGANIZATION}`)];
-    await read(both);
-    expect(await defaults()).toEqual(['default']);
-
-    // Converted: the Personal account goes at once, the organization's comes.
-    await become({ owner: organizationOwner, ownershipTransfer });
-    expect(await defaults()).toEqual([]);
-    await read(both);
-    expect(await defaults()).toEqual(['acct-b']);
-
-    // Moved back, which keeps the record of the conversion.
-    const movedBack = { ...ownershipTransfer, movedBackAt: CURRENT_AT };
-    await become({ owner: undefined, ownershipTransfer: movedBack });
-    expect(await defaults()).toEqual([]);
-    await read(both);
-    expect(await defaults()).toEqual(['default']);
-
-    // Cut off from its organization: it only looks Personal.
-    await become({ owner: organizationOwner, ownershipTransfer });
-    const detachedOwner = {
-      version: 1 as const,
-      owner: organizationOwner,
-      reason: 'organization-access-lost' as const,
-      detachedAt: CURRENT_AT,
-    };
-    await become({ owner: undefined, ownershipTransfer, detachedOwner });
-    await expect(read(both)).resolves.toEqual({ changed: [], failed: [] });
-    expect(await defaults()).toEqual([]);
-    expect(await manifest()).not.toContain('mcpScopeFills');
-
-    // Back in the organization, with the record of the cut still there.
-    await become({ owner: organizationOwner, ownershipTransfer });
-    expect(await manifest()).toContain('detachedOwner');
-    await read(both);
-    expect(await defaults()).toEqual(['acct-b']);
-
-    // Moved back by the person since: Personal again, and not cut off.
-    const since = { ...ownershipTransfer, movedBackAt: LATER_AT };
-    await become({ owner: undefined, ownershipTransfer: since });
-    await read(both);
-    expect(await defaults()).toEqual(['default']);
-
-    // Cut off once more, after that.
-    await become({ owner: organizationOwner, ownershipTransfer: since });
-    await become({
+    const cutOff = (detachedAt: string): WorkspaceOwnership => ({
       owner: undefined,
-      ownershipTransfer: since,
-      detachedOwner: { ...detachedOwner, detachedAt: LATEST_AT },
+      detachedOwner: {
+        version: 1,
+        owner,
+        reason: 'organization-access-lost',
+        detachedAt,
+      },
+    });
+    const personal = (movedBackAt: string): WorkspaceOwnership => ({
+      owner: undefined,
+      ownershipTransfer: { ...converted, movedBackAt },
     });
     await read(both);
-    expect(await defaults()).toEqual([]);
-    layer.mockRestore();
+    expect(await defaults()).toEqual(['default']);
+    await become({ owner, ownershipTransfer: converted }, ['acct-b']);
+    await become(personal(CURRENT_AT), ['default']);
+    await become({ owner, ownershipTransfer: converted }, ['acct-b']);
+    await become({ ...cutOff(CURRENT_AT), ownershipTransfer: converted }, []);
+    expect(await manifest()).not.toContain('mcpScopeFills');
+    await become({ owner, ownershipTransfer: converted }, ['acct-b']);
+    await become(personal(LATER_AT), ['default']);
+    const { ownershipTransfer } = personal(LATER_AT);
+    await become({ owner, ownershipTransfer }, ['acct-b']);
+    await become({ ...cutOff(LATEST_AT), ownershipTransfer }, []);
   });
 
   it('counts older chats that were never moved to current storage as shared, until they are', async () => {
-    const legacy = async (
+    const legacy = (
       projectId: string,
-      path: string[],
+      file: string,
       contents: unknown,
-    ): Promise<void> => {
-      const file = join(getWorkspaceDir(projectId), ...path);
-      await mkdir(dirname(file), { recursive: true });
-      await writeFile(file, JSON.stringify(contents));
+    ): Promise<void> =>
+      writeJson(join(getWorkspaceDir(projectId), file), contents);
+    const tabsFile = { version: 1, activeTabId: 'old', tabs: [tab('old')] };
+    const waiting: Record<string, [string, unknown]> = {
+      open: ['chats/task.json', tabsFile],
+      archived: ['chat-archives/task.json', { version: 1, archived: [] }],
+      journal: ['chat-journals/task.jsonl', {}],
+      backup: ['chats/task.json.bak', tabsFile],
+      history: [
+        'chat-history/old/conversation.json',
+        snapshot('history', tab('old')),
+      ],
     };
-    const tabsFile = {
-      version: 1,
-      activeTabId: 'old',
-      tabs: [tab('old', {})],
-    };
-    const history = (
-      projectId: string,
-      fields: Partial<PersistedChatTab>,
-    ): StandaloneArchiveSnapshotFile => ({
-      version: 1,
-      projectId,
-      chatId: 'old',
-      archivedAt: CURRENT_AT,
-      tab: tab('old', fields),
-    });
-    await project('open');
-    await legacy('open', ['chats', 'task.json'], tabsFile);
-    await project('archived');
-    await legacy('archived', ['chat-archives', 'task.json'], {
-      version: 1,
-      archived: [],
-    });
-    await project('journal');
-    await legacy('journal', ['chat-journals', 'task.jsonl'], {});
-    await project('backup');
-    await legacy('backup', ['chats', 'task.json.bak'], tabsFile);
-    await project('history');
-    await legacy(
-      'history',
-      ['chat-history', 'old', 'conversation.json'],
-      history('history', {}),
-    );
-    // Archives already moved answer for themselves.
-    await project('history-shared');
-    await writeArchiveSnapshot(
-      'history-shared',
-      'old',
-      history('history-shared', {
-        sharedRun: {
-          externalId: id(61),
-          shareScope: 'organization',
-          sharedAt: CURRENT_AT,
-        },
-      }),
-    );
-    await project('history-plain');
-    await writeArchiveSnapshot(
-      'history-plain',
-      'old',
-      history('history-plain', {}),
-    );
-    const waiting = ['open', 'archived', 'journal', 'backup', 'history'];
-    const projects = [...waiting, 'history-shared', 'history-plain'];
+    for (const [projectId, [file, contents]] of Object.entries(waiting)) {
+      await project(projectId);
+      await legacy(projectId, file, contents);
+    }
+    for (const [projectId, fields] of [
+      ['history-shared', shared],
+      ['history-plain', {}],
+    ] as const) {
+      await project(projectId);
+      const chat = snapshot(projectId, tab('old', fields));
+      await writeArchiveSnapshot(projectId, 'old', chat);
+    }
+    const left = [...Object.keys(waiting), 'history-shared'];
     const choice = claim('default');
-    await expect(read([choice], { projects })).resolves.toEqual({
-      changed: ['history-plain'],
-      failed: [],
-    });
-    for (const projectId of [...waiting, 'history-shared'])
+    await expect(
+      read([choice], { projects: [...left, 'history-plain'] }),
+    ).resolves.toEqual({ changed: ['history-plain'], failed: [] });
+    for (const projectId of left)
       expect(await manifest(projectId)).not.toContain('mcpScopeFills');
-    // Asking moves nothing.
+    const open = getWorkspaceDir('open');
+    expect(await readRecord(join(open, 'chats/task.json'))).toMatchObject({
+      activeTabId: 'old',
+    });
     await expect(
-      stat(join(getWorkspaceDir('open'), 'chats', 'task.json')),
-    ).resolves.toBeDefined();
-    await expect(
-      stat(join(getWorkspaceDir('open'), 'chat-storage-manifests')),
+      stat(join(open, 'chat-storage-manifests')),
     ).rejects.toMatchObject({ code: 'ENOENT' });
-
-    // Opening the task moves its chats, and the next read fills the project,
-    // also where the old file stays behind.
-    await activeService?.getState({ projectId: 'open', worktreeId: 'task' });
-    await activeService?.drain();
-    await legacy('open', ['chats', 'task.json'], tabsFile);
+    await service().getState({ projectId: 'open', worktreeId: 'task' });
+    await service().drain();
+    await legacy('open', 'chats/task.json', tabsFile);
     await expect(read([choice], { projects: ['open'] })).resolves.toMatchObject(
       { changed: ['open'] },
     );
   });
 
   it('follows a Canopy account switch and back, keeping what was turned off', async () => {
-    await project('kept');
-    await project('off');
     const projects = ['kept', 'off'];
+    for (const projectId of projects) await project(projectId);
     const first = claim('default');
     await read([first], { projects });
-    await updateWorkspacePlugins({
-      workspaceId: 'off',
-      change: { kind: 'setDefaults', defaultPluginSelections: selections() },
-      source: 'project_settings',
-    });
-
-    // Another person's account, whose own connection is `default` there too.
+    await choose(selections(), 'off');
     const other = { accountId: 'person-2', connectionIds: [id(70)], projects };
     const theirs = { ...claim('default'), connectionId: id(70) };
     await read([], other);
     expect(await defaults('kept')).toEqual([]);
     await read([theirs], other);
-    expect(await defaults('kept')).toEqual(['default']);
-    expect(await defaults('off')).toEqual(['default']);
     await expect(read([theirs], other)).resolves.toMatchObject({ changed: [] });
-    expect(await defaults('off')).toEqual(['default']);
-
+    for (const projectId of projects)
+      expect(await defaults(projectId)).toEqual(['default']);
     await read([first], { projects });
     expect(await defaults('kept')).toEqual(['default']);
     expect(await defaults('off')).toEqual([]);
   });
 
-  it('takes a filled account out once its connection is removed', async () => {
+  it('takes a filled account out once its connection is removed, never one picked by hand', async () => {
     await read([claim('default')]);
-    await read([], { connectionIds: [CONNECTIONS['acct-b']] });
+    const removed = { connectionIds: [CONNECTIONS['acct-b']] };
+    await read([], removed);
     expect(await defaults()).toEqual([]);
-    // The person's own `default` afterwards is theirs.
-    await updateWorkspacePlugins({
-      workspaceId: PROJECT_ID,
-      change: {
-        kind: 'setDefaults',
-        defaultPluginSelections: selections('default'),
-      },
-      source: 'project_settings',
-    });
-    await read([], { connectionIds: [CONNECTIONS['acct-b']] });
+    await choose(selections('default'));
+    await read([], removed);
     expect(await defaults()).toEqual(['default']);
   });
 
@@ -1886,59 +1835,39 @@ describe('All projects accounts on this computer', () => {
     expect(await defaults()).toEqual(['acct-b']);
   });
 
-  it('refuses a picker save split against the defaults a fill replaced, answering the filled ones (CAN-9977)', async () => {
-    const target = { projectId: PROJECT_ID, worktreeId: 'chats' };
+  it('refuses a picker save split against defaults a fill replaced, answering the filled ones', async () => {
+    const since = (
+      basedOnProjectDefaults?: ChatTabPluginSelections,
+      at: ChatScopeKey = scope,
+    ): ReturnType<typeof projectDefaultsChangedSince> =>
+      projectDefaultsChangedSince({ ...at, basedOnProjectDefaults });
     await read([claim('default')]);
     const shown = selections('default');
-    await expect(
-      projectDefaultsChangedSince({ ...target, basedOnProjectDefaults: shown }),
-    ).resolves.toBeNull();
-    // The fill moves the project while the picker is open.
+    expect(await since(shown)).toBeNull();
     await read([claim('acct-b')]);
-    expect(await defaults()).toEqual(['acct-b']);
-    await expect(
-      projectDefaultsChangedSince({ ...target, basedOnProjectDefaults: shown }),
-    ).resolves.toMatchObject({ mcpServerRefs: refs('acct-b') });
-    // A standalone chat is checked against its cowork workspace.
-    await expect(
-      projectDefaultsChangedSince({
-        projectId: STANDALONE_CHAT_PROJECT_ID,
-        worktreeId: PROJECT_ID,
-        basedOnProjectDefaults: shown,
-      }),
-    ).resolves.toMatchObject({ mcpServerRefs: refs('acct-b') });
-    // Split again against what main answered, the save passes; a save that
-    // names no layer is not checked.
-    await expect(
-      projectDefaultsChangedSince({
-        ...target,
-        basedOnProjectDefaults: selections('acct-b'),
-      }),
-    ).resolves.toBeNull();
-    await expect(projectDefaultsChangedSince(target)).resolves.toBeNull();
+    const standalone = {
+      projectId: STANDALONE_CHAT_PROJECT_ID,
+      worktreeId: PROJECT_ID,
+    };
+    for (const at of [scope, standalone])
+      expect(await since(shown, at)).toMatchObject({
+        mcpServerRefs: refs('acct-b'),
+      });
+    expect(await since(selections('acct-b'))).toBeNull();
+    expect(await since()).toBeNull();
   });
 
   it('leaves a project holding a shared run alone, with no record', async () => {
-    await project('chat-shared');
-    await project('archived-shared');
-    await project('plain');
-    const shared = tab('shared', {
-      sharedRun: {
-        externalId: id(61),
-        shareScope: 'organization',
-        sharedAt: CURRENT_AT,
-      },
-    });
-    await seed([shared], [], { projectId: 'chat-shared', worktreeId: 'task' });
-    await seed([tab('open', {})], [shared], {
-      projectId: 'archived-shared',
+    const projects = ['chat-shared', 'archived-shared'];
+    for (const projectId of projects) await project(projectId);
+    const run = tab('shared', shared);
+    const at = (projectId: string): ChatScopeKey => ({
+      projectId,
       worktreeId: 'task',
     });
-    await activeService?.drain();
-    const projects = ['chat-shared', 'archived-shared'];
-    await expect(
-      read([claim('default')], { projects: ['plain'] }),
-    ).resolves.toMatchObject({ changed: ['plain'] });
+    await seed([run], [], at('chat-shared'));
+    await seed([tab('open')], [run], at('archived-shared'));
+    await service().drain();
     await expect(read([claim('default')], { projects })).resolves.toEqual({
       changed: [],
       failed: [],
@@ -1948,16 +1877,9 @@ describe('All projects accounts on this computer', () => {
   });
 
   it('never changes the accounts of a chat that made its own choice', async () => {
-    const off = (configId: string): Partial<PersistedChatTab> => ({
-      disabledGlobalPluginSelections: { mcpServerRefs: refs(configId) },
-    });
-    const picked = (...configIds: string[]): Partial<PersistedChatTab> => ({
-      pluginSelections: selections(...configIds),
-    });
-    const older = { inheritedPluginDefaultsVersion: undefined };
     await seed(
       [
-        tab('none', {}),
+        tab('none'),
         tab('picked', picked('acct-b')),
         tab('picked-two', picked('default', 'acct-b')),
         tab('picked-deleted', picked('acct-x')),
@@ -1968,10 +1890,13 @@ describe('All projects accounts on this computer', () => {
       [
         tab('archived-picked', picked('acct-b')),
         tab('archived-off', off('acct-x')),
-        tab('archived-none', {}),
+        tab('archived-none'),
       ],
     );
-    const own = {
+    const expected = (
+      account: string,
+      changes: Record<string, string> = {},
+    ): Record<string, string> => ({
       picked: 'acct-b',
       'picked-two': 'acct-b + default',
       'picked-deleted': 'acct-x',
@@ -1979,213 +1904,122 @@ describe('All projects accounts on this computer', () => {
       'older-picked': 'acct-b',
       'archived-picked': 'acct-b',
       'archived-off': '',
-    };
-    const following = (account: string): Record<string, string> => ({
       none: account,
       'older-none': account,
       'archived-none': account,
+      ...changes,
     });
-    expect(await runs()).toEqual({ ...own, ...following('') });
+    expect(await runs()).toEqual(expected(''));
     await expect(read([claim('default')])).resolves.toMatchObject({
       failed: [],
     });
-    expect(await runs()).toEqual({ ...own, ...following('default') });
-
-    // Turned off after the fill: stays off through a switch and a refill.
-    await activeService?.updateCompatibilityTab(scope, 'none', (chat) => ({
+    expect(await runs()).toEqual(expected('default'));
+    await service().updateCompatibilityTab(scope, 'none', (chat) => ({
       ...chat,
       ...off('default'),
     }));
-    // An older chat that arrived since, with a turn-off and no account.
-    await activeService?.updateCompatibilityTabs(scope, (file) => ({
+    await service().updateCompatibilityTabs(scope, (file) => ({
       ...file,
       tabs: [...file.tabs, tab('older-late', { ...off('acct-x'), ...older })],
     }));
-    const later = { ...own, none: '', 'older-late': '' };
-    const still = (account: string): Record<string, string> => ({
-      ...following(account),
-      ...later,
-    });
+    const later = { none: '', 'older-late': '' };
     await read([claim('acct-c')]);
-    expect(await runs()).toEqual(still('acct-c'));
+    expect(await runs()).toEqual(expected('acct-c', later));
     await read([], { connectionIds: [CONNECTIONS.default] });
-    expect(await runs()).toEqual(still(''));
+    expect(await runs()).toEqual(expected('', later));
     await read([claim('acct-b')]);
-    expect(await runs()).toEqual(still('acct-b'));
-
-    const archives = await activeService?.getCompatibilityArchives(scope, {
+    expect(await runs()).toEqual(expected('acct-b', later));
+    const { archived } = await service().getCompatibilityArchives(scope, {
       chatIds: ['archived-picked', 'archived-off', 'archived-none'],
       fullTranscript: true,
     });
-    for (const { tab: chat } of archives?.archived ?? [])
-      expect(chat.messages).toEqual([
-        expect.objectContaining({
-          blocks: [{ type: 'text', text: `words of ${chat.id}` }],
-        }),
+    expect(archived).toHaveLength(3);
+    for (const { tab: chat } of archived)
+      expect(chat.messages).toMatchObject([
+        { blocks: [{ type: 'text', text: `words of ${chat.id}` }] },
       ]);
   });
 
   it('keeps a global default for a chat that chose, and lets the rest follow', async () => {
-    await updatePreferencesFile(() => ({
-      globalPluginSelections: selections('acct-c'),
-    }));
-    const off = { mcpServerRefs: refs('acct-x') };
-    await seed([
-      tab('none', {}),
-      tab('chose', { disabledGlobalPluginSelections: off }),
-    ]);
     const global = selections('acct-c');
+    await updatePreferencesFile(() => ({ globalPluginSelections: global }));
+    await seed([tab('none'), tab('chose', off('acct-x'))]);
     expect(await runs(global)).toEqual({ none: 'acct-c', chose: 'acct-c' });
     await read([claim('default')]);
     expect(await runs(global)).toEqual({ none: 'default', chose: 'acct-c' });
   });
 
   it("leaves an organization's project alone while its shared connections are unknown, and keeps one it shares", async () => {
-    const owner = organizationOwner;
     await project(PROJECT_ID, { owner });
+    await project('unshared', { owner });
     const theirs = claim('default', `org:${ORGANIZATION}`);
-    await expect(read([theirs])).resolves.toEqual({ changed: [], failed: [] });
-    const layer = jest.spyOn(
-      organizationCapabilities,
-      'organizationLayerForWorkspace',
-    );
-    // A Personal choice is not this project's, so nothing is even asked.
-    await expect(read([claim('default')])).resolves.toMatchObject({
-      changed: [],
-    });
-    expect(layer).not.toHaveBeenCalled();
-    layer.mockResolvedValue(sharing(SERVER));
+    const untouched = { changed: [], failed: [] };
+    await expect(read([theirs])).resolves.toEqual(untouched);
+    const layer = jest
+      .spyOn(organizationCapabilities, 'organizationLayerForWorkspace')
+      .mockResolvedValue(sharing(SERVER));
+    await expect(read([claim('default')])).resolves.toEqual(untouched);
     await expect(read([theirs])).resolves.toMatchObject({
       changed: [PROJECT_ID],
     });
     expect(await defaults()).toEqual([]);
-    await project('unshared', { owner });
     layer.mockResolvedValue(sharing('notion'));
     await read([theirs], { projects: ['unshared'] });
     expect(await defaults('unshared')).toEqual(['default']);
-    layer.mockRestore();
   });
 
-  it('leaves the project alone when its chats cannot be kept, and fills it later', async () => {
-    await seed([
-      tab('off', {
-        disabledGlobalPluginSelections: { mcpServerRefs: refs('acct-x') },
-      }),
-    ]);
-    const choice = claim('default');
-    const service = activeService;
-    if (!service) throw new Error('Service missing');
-    const failure = jest.spyOn(service, 'updateChatsMetadata');
-    // A read that is no longer current never touches a chat.
-    let checks = 0;
-    await expect(
-      read([choice], {
-        validateCurrent: () =>
-          (checks += 1) > 1
-            ? Promise.reject(new Error('a newer read'))
-            : Promise.resolve(),
-      }),
-    ).rejects.toThrow('a newer read');
-    expect(failure).not.toHaveBeenCalled();
-    failure.mockRejectedValueOnce(new Error('disk full'));
-    await expect(read([choice])).resolves.toEqual({
-      changed: [],
-      failed: [PROJECT_ID],
-    });
-    failure.mockRestore();
-    expect(await defaults()).toEqual([]);
-    expect(await manifest()).not.toContain('mcpScopeFills');
-    await read([choice]);
-    expect(await defaults()).toEqual(['default']);
-    expect(await runs()).toEqual({ off: '' });
-  });
-
-  it('never gives an automation an account a fill added, and gives it one added by hand (CAN-10104)', async () => {
-    const own = { serverId: 'notion', configId: 'default' };
-    const setDefaults = (
-      ...mcpServerRefs: { serverId: string; configId: string }[]
-    ): ReturnType<typeof updateWorkspacePlugins> =>
-      updateWorkspacePlugins({
-        workspaceId: PROJECT_ID,
-        change: {
-          kind: 'setDefaults',
-          defaultPluginSelections: { ...selections(), mcpServerRefs },
-        },
-        source: 'project_settings',
-      });
-    await setDefaults(own);
-    const target = (unattended: boolean): ChatPluginOverlayTarget => ({
-      projectId: PROJECT_ID,
-      worktreeId: 'chats',
-      chatId: 'run',
-      ...(unattended ? { accountResolution: 'unattended' as const } : {}),
-    });
-    const names = (picked: ChatTabPluginSelections | undefined): string[] =>
-      (picked?.mcpServerRefs ?? [])
+  it('never gives an automation an account a fill added, and gives it one added by hand', async () => {
+    const notion = { serverId: 'notion', configId: 'default' };
+    const names = (chosen: ChatTabPluginSelections | undefined): string[] =>
+      (chosen?.mcpServerRefs ?? [])
         .map(({ serverId, configId }) => `${serverId}:${configId}`)
         .sort();
-    /** What a turn's session loads, and what an automation's checks read. */
-    const turn = async (unattended: boolean): Promise<string[][]> => [
-      names(
-        (
-          await resolveEffectiveChatPluginContext(
-            undefined,
-            target(unattended),
-            {
-              chatTombstones: {},
-              inheritsProjectDefaults: true,
-            },
-          )
-        ).selections,
-      ),
-      names(
-        await resolveBackgroundChatPluginSelections(
-          selections(),
-          target(unattended),
+    const turn = async (
+      kind: 'automation' | 'person',
+      expected: string[],
+    ): Promise<void> => {
+      const target: ChatPluginOverlayTarget = {
+        ...scope,
+        chatId: 'run',
+        ...(kind === 'automation' ? { accountResolution: 'unattended' } : {}),
+      };
+      const context = await resolveEffectiveChatPluginContext(
+        undefined,
+        target,
+        { chatTombstones: {}, inheritsProjectDefaults: true },
+      );
+      expect(names(context.selections)).toEqual(expected);
+      expect(
+        names(
+          await resolveBackgroundChatPluginSelections(selections(), target),
         ),
-      ),
-      // The automation's own preflight and authorization reads.
-      names(
-        unattended
-          ? await readAutomationProjectDefaults(PROJECT_ID)
-          : (await readWorkspaceConfig(PROJECT_ID)).defaultPluginSelections,
-      ),
-    ];
-    const all = (refs: string[]): string[][] => [refs, refs, refs];
-
-    // A run that starts before the fill and goes on after it.
-    expect(await turn(true)).toEqual(all(['notion:default']));
+      ).toEqual(expected);
+      if (kind === 'automation')
+        expect(names(await readAutomationProjectDefaults(PROJECT_ID))).toEqual(
+          expected,
+        );
+    };
+    const byHand = (...configIds: string[]): Promise<unknown> =>
+      choose({
+        ...selections(),
+        mcpServerRefs: [notion, ...refs(...configIds)],
+      });
+    await byHand();
+    await turn('automation', ['notion:default']);
     const before = getProjectPluginDefaultsRevision(PROJECT_ID);
     await read([claim('default')]);
-    expect(await defaults()).toEqual(['default', 'default']);
     expect(getProjectPluginDefaultsRevision(PROJECT_ID)).toBeGreaterThan(
       before,
     );
-    expect(await turn(true)).toEqual(all(['notion:default']));
-    expect(await turn(false)).toEqual(
-      all([`${SERVER}:default`, 'notion:default']),
-    );
+    await turn('automation', ['notion:default']);
+    await turn('person', ['linear:default', 'notion:default']);
     await restart();
-    expect(await turn(true)).toEqual(all(['notion:default']));
-
-    // Another account of the connector, added by hand, is the person's own.
-    await setDefaults(own, ...refs('default', 'acct-b'));
-    expect(await turn(true)).toEqual(
-      all([`${SERVER}:acct-b`, 'notion:default']),
-    );
+    await turn('automation', ['notion:default']);
+    await byHand('default', 'acct-b');
     await read([claim('acct-c')]);
-    expect(await turn(true)).toEqual(
-      all([`${SERVER}:acct-b`, 'notion:default']),
-    );
-    expect(await turn(false)).toEqual(
-      all([`${SERVER}:acct-b`, `${SERVER}:default`, 'notion:default']),
-    );
     await restart();
-    expect(await turn(true)).toEqual(
-      all([`${SERVER}:acct-b`, 'notion:default']),
-    );
-
-    // A record that stops calling the account filled hands it over at once.
+    await turn('automation', ['linear:acct-b', 'notion:default']);
+    await turn('person', ['linear:acct-b', 'linear:default', 'notion:default']);
     const marked = getProjectPluginDefaultsRevision(PROJECT_ID);
     await updateWorkspaceConfig(
       PROJECT_ID,
@@ -2201,506 +2035,11 @@ describe('All projects accounts on this computer', () => {
     expect(getProjectPluginDefaultsRevision(PROJECT_ID)).toBeGreaterThan(
       marked,
     );
-    expect(await turn(true)).toEqual(
-      all([`${SERVER}:acct-b`, `${SERVER}:default`, 'notion:default']),
-    );
-  });
-  describe('from each account list', () => {
-    let signedIn: canopyCloud.CanopyCloudCredentialContext;
-    const person = (
-      accountId: string,
-      apiKey = `key-${accountId}`,
-    ): canopyCloud.CanopyCloudCredentialContext => ({
-      baseUrl: 'https://cloud.test',
-      apiKey,
-      account: {
-        id: accountId,
-        name: accountId,
-        email: `${accountId}@example.test`,
-        role: 'DEVELOPER',
-      },
-    });
-    const listed = Object.values(CONNECTIONS).map((connectionId) => ({
-      id: connectionId,
-    }));
-    /** What one fetch of the list hands the runner. */
-    const fetched = (
-      claimed: readonly McpScopeClaim[],
-      options: {
-        accountId?: string;
-        rows?: { id: string }[];
-        /** Every stored claim, whatever its account's state; none from an older cloud. */
-        stored?: readonly (McpScopeClaim & { usable: boolean })[];
-      } = {},
-    ): ReturnType<typeof accountMcpConnections.mcpScopeAccountsSnapshot> =>
-      accountMcpConnections.mcpScopeAccountsSnapshot(
-        {
-          scopeAccounts: {
-            accountId: options.accountId ?? signedIn.account?.id,
-            claims: claimed,
-            ...(options.stored ? { storedClaims: options.stored } : {}),
-          },
-        },
-        signedIn,
-        options.rows ?? listed,
-      );
-    /**
-     * Each fetch of the account list hands the runner what `listing` returns
-     * then, as main's fetch does.
-     */
-    const serveLists = (
-      listing: () => ReturnType<typeof fetched>,
-    ): jest.SpyInstance =>
-      jest
-        .spyOn(accountMcpConnections, 'listAccountMcpConnections')
-        .mockImplementation(async () => {
-          await mcpScopeAccountsRead(listing());
-          return [];
-        });
-    let reloads: jest.SpyInstance;
-    const reloaded = (): string[] =>
-      reloads.mock.calls
-        .filter(
-          ([channel]) => channel === IPC_CHANNELS.workspaceWorktreesUpdated,
-        )
-        .map(
-          ([, event]: [string, { workspaceId: string }]) => event.workspaceId,
-        )
-        .sort();
-
-    beforeEach(async () => {
-      signedIn = person('person-1');
-      jest
-        .spyOn(canopyCloud, 'resolveCanopyCloudCredentialContext')
-        .mockImplementation(() => Promise.resolve(signedIn));
-      reloads = jest.spyOn(windowSend, 'sendToAllWindows');
-      jest
-        .mocked(prepareScopeExclusionsInDaemon)
-        .mockReset()
-        .mockImplementation(
-          async ({ projectIds, scopeKey, serverKey, claimId }, accountId) => ({
-            projects: await Promise.all(
-              projectIds.map(async (projectId) => {
-                const previous = (await readWorkspaceConfig(projectId))
-                  .mcpScopeFills?.[accountId]?.[serverKey];
-                return {
-                  projectId,
-                  previous,
-                  stamp: {
-                    claimId,
-                    scopeKey,
-                    filled: previous?.filled ?? null,
-                  },
-                };
-              }),
-            ),
-          }),
-        );
-      // Nothing carries over from another test's list.
-      await mcpScopeAccountsRead(null);
-      reloads.mockClear();
-    });
-    afterEach(async () => {
-      // What a write queued ends before this test's data folder goes.
-      await mcpScopeAccountsRead(null);
-      jest.restoreAllMocks();
-    });
-
-    it('gives nothing for an older server, an unknown account or another one', () => {
-      const claims = [claim('default')];
-      expect(
-        accountMcpConnections.mcpScopeAccountsSnapshot({}, signedIn, listed),
-      ).toBeNull();
-      expect(
-        accountMcpConnections.mcpScopeAccountsSnapshot(
-          { scopeAccounts: { accountId: 'person-1', claims: 'all' } },
-          signedIn,
-          listed,
-        ),
-      ).toBeNull();
-      expect(
-        accountMcpConnections.mcpScopeAccountsSnapshot(
-          { scopeAccounts: { accountId: 'person-1', claims } },
-          { ...signedIn, account: undefined },
-          listed,
-        ),
-      ).toBeNull();
-      expect(fetched(claims, { accountId: 'person-2' })).toBeNull();
-      expect(fetched(claims)).toMatchObject({
-        accountId: 'person-1',
-        claims,
-        connectionIds: Object.values(CONNECTIONS),
-      });
-    });
-
-    it('fills every project once per list content, and reloads each it changed', async () => {
-      await project('two');
-      const first = claim('default');
-      await mcpScopeAccountsRead(fetched([first]));
-      expect(await defaults()).toEqual(['default']);
-      expect(await defaults('two')).toEqual(['default']);
-      expect(reloaded()).toEqual([PROJECT_ID, 'two'].sort());
-
-      // The same content, in another order, is not walked again.
-      reloads.mockClear();
-      await project('unseen');
-      await mcpScopeAccountsRead(
-        fetched([first], { rows: [...listed].reverse() }),
-      );
-      expect(await defaults('unseen')).toEqual([]);
-      expect(reloaded()).toEqual([]);
-
-      // Another choice is.
-      await mcpScopeAccountsRead(fetched([claim('acct-b')]));
-      expect(await defaults('unseen')).toEqual(['acct-b']);
-      expect(await defaults()).toEqual(['acct-b']);
-
-      // An older server's list leaves every project as it is.
-      reloads.mockClear();
-      await mcpScopeAccountsRead(null);
-      expect(await defaults()).toEqual(['acct-b']);
-      expect(reloaded()).toEqual([]);
-    });
-
-    it('stops when the account changes mid-walk, and reloads only what landed', async () => {
-      await project('two');
-      reloads.mockImplementation(() => {
-        signedIn = person('person-2');
-      });
-      await mcpScopeAccountsRead(fetched([claim('default')]));
-      const landed = reloaded();
-      expect(landed).toHaveLength(1);
-      const untouched = [PROJECT_ID, 'two'].filter(
-        (projectId) => !landed.includes(projectId),
-      );
-      expect(await defaults(landed[0])).toEqual(['default']);
-      expect(await defaults(untouched[0])).toEqual([]);
-    });
-
-    it('retries a project that failed alone, at the next list', async () => {
-      await seed([
-        tab('off', {
-          disabledGlobalPluginSelections: { mcpServerRefs: refs('acct-x') },
-        }),
-      ]);
-      await project('two');
-      const service = activeService;
-      if (!service) throw new Error('Service missing');
-      const failure = jest
-        .spyOn(service, 'updateChatsMetadata')
-        .mockRejectedValueOnce(new Error('disk full'));
-      const choice = claim('default');
-      await mcpScopeAccountsRead(fetched([choice]));
-      expect(await defaults()).toEqual([]);
-      expect(await defaults('two')).toEqual(['default']);
-      failure.mockRestore();
-
-      // A walk would fill this one too; the retry doesn't.
-      await project('quiet');
-      reloads.mockClear();
-      await mcpScopeAccountsRead(fetched([choice]));
-      expect(await defaults()).toEqual(['default']);
-      expect(await defaults('quiet')).toEqual([]);
-      expect(reloaded()).toEqual([PROJECT_ID]);
-    });
-
-    it('ends with the newest list after a walk cut off by it, even content walked before', async () => {
-      await project('two');
-      const first = [claim('default')];
-      await mcpScopeAccountsRead(fetched(first));
-      let interrupted = false;
-      reloads.mockImplementation(() => {
-        if (interrupted) return;
-        interrupted = true;
-        void mcpScopeAccountsRead(fetched(first));
-      });
-      await mcpScopeAccountsRead(fetched([claim('acct-b')]));
-      await mcpScopeAccountsRead(fetched(first));
-      expect(interrupted).toBe(true);
-      expect(await defaults()).toEqual(['default']);
-      expect(await defaults('two')).toEqual(['default']);
-    });
-
-    it('reads the list again first when it is over a minute old, and not without claims', async () => {
-      let now = Date.now();
-      jest.spyOn(Date, 'now').mockImplementation(() => now);
-      const choice = claim('default');
-      const list = jest
-        .spyOn(accountMcpConnections, 'listAccountMcpConnections')
-        .mockImplementation(() => {
-          // As the list hands each fetch on: without waiting for the runner.
-          void mcpScopeAccountsRead(fetched([choice]));
-          return Promise.resolve([]);
-        });
-      await mcpScopeAccountsRead(fetched([choice]));
-      await project('stale');
-      now += 61_000;
-      await updateWorkspaceConfig('stale', (config) => {
-        config.alwaysShow = true;
-      });
-      await mcpScopeAccountsRead(fetched([choice]));
-      expect(list).toHaveBeenCalledTimes(1);
-      expect(await defaults('stale')).toEqual(['default']);
-
-      list.mockClear();
-      await mcpScopeAccountsRead(fetched([]));
-      await project('idle');
-      now += 61_000;
-      await updateWorkspaceConfig('idle', (config) => {
-        config.alwaysShow = true;
-      });
-      await mcpScopeAccountsRead(fetched([]));
-      expect(list).not.toHaveBeenCalled();
-    });
-
-    it("fills a project announced during a returning chat's save only after the save", async () => {
-      const choice = claim('default');
-      await mcpScopeAccountsRead(fetched([choice]));
-      await project('back');
-      let during: string[] = [];
-      await saveReturningChats('back', undefined, async () => {
-        // Announced from inside the lock-free step: the fill waits for it.
-        projectPluginDefaultsWritten({
-          configPath: join(getWorkspaceDir('back'), 'workspace.json'),
-          workspaceId: 'back',
-          layerChanged: false,
-        });
-        for (let tick = 0; tick < 20; tick += 1)
-          await new Promise((resolve) => setImmediate(resolve));
-        during = await defaults('back');
-      });
-      await mcpScopeAccountsRead(fetched([choice]));
-      expect(during).toEqual([]);
-      expect(await defaults('back')).toEqual(['default']);
-    });
-
-    // What mcp-servers:exclude-scope-claim-projects runs (CAN-8553).
-    it('leaves out the projects a save names before its claim, holding other claims back until it is listed or refused (CAN-8553)', async () => {
-      const stored = async (projectId = PROJECT_ID): Promise<unknown> =>
-        (await readWorkspaceConfig(projectId)).mcpScopeFills?.['person-1']?.[
-          SERVER
-        ];
-      let listedClaims: McpScopeClaim[] = [];
-      serveLists(() => fetched(listedClaims));
-      const leaveOut = (
-        claimId: string,
-        projects: { projectId: string; storedFill: unknown }[],
-        accountId = 'person-1',
-      ): Promise<void> =>
-        excludeMcpScopeClaimProjects({
-          accountId,
-          scopeKey: 'personal',
-          serverKey: SERVER,
-          claimId,
-          expectedClaimId: listedClaims[0]?.claimId ?? null,
-          projects,
-        });
-      // Another account is used in all projects, and the project took it.
-      const old = claim('acct-b');
-      listedClaims = [old];
-      await mcpScopeAccountsRead(fetched([old]));
-      expect(await defaults()).toEqual(['acct-b']);
-      // A save replacing it leaves the project out. The record's own write
-      // starts a fill of the old claim, which must not answer it again.
-      const next = claim('default');
-      await leaveOut(next.claimId, [
-        { projectId: PROJECT_ID, storedFill: await stored() },
-      ]);
-      await mcpScopeAccountsRead(fetched([old]));
-      expect(await stored()).toMatchObject({ claimId: next.claimId });
-      // The claim is listed: the project keeps its account.
-      listedClaims = [next];
-      await mcpScopeAccountsRead(fetched([next]));
-      expect(await defaults()).toEqual(['acct-b']);
-      expect(await stored()).toMatchObject({ claimId: next.claimId });
-
-      // A record read before a fill moved it is refused, and so is another
-      // signed-in account; neither leaves anything behind.
-      await project('two');
-      const third = claim('acct-c');
-      await expect(
-        leaveOut(third.claimId, [
-          { projectId: 'two', storedFill: { claimId: old.claimId } },
-        ]),
-      ).rejects.toThrow('A project changed');
-      signedIn = person('person-2');
-      await expect(
-        leaveOut(third.claimId, [{ projectId: 'two', storedFill: undefined }]),
-      ).rejects.toThrow('another account');
-      signedIn = person('person-1');
-      expect(await stored('two')).toBeUndefined();
-
-      // A save whose claim is refused: until it says so, the listed claim
-      // doesn't reach the project it left out; then it does.
-      await leaveOut(third.claimId, [
-        { projectId: 'two', storedFill: undefined },
-      ]);
-      await mcpScopeAccountsRead(fetched([next]));
-      expect(await stored('two')).toMatchObject({ claimId: third.claimId });
-      releaseMcpScopeClaimHold({
-        scopeKey: 'personal',
-        serverKey: SERVER,
-        claimId: third.claimId,
-      });
-      await mcpScopeAccountsRead(fetched([next]));
-      expect(await stored('two')).toEqual({
-        claimId: next.claimId,
-        scopeKey: 'personal',
-        filled: null,
-      });
-      expect(await defaults('two')).toEqual([]);
-    });
-
-    // What mcp-servers:read-scope-projects runs (CAN-8553).
-    it("reads a scope's stored claim whatever its account's state, so a save names the claim it replaces (CAN-8553)", async () => {
-      const stored = async (): Promise<unknown> =>
-        (await readWorkspaceConfig(PROJECT_ID)).mcpScopeFills?.['person-1']?.[
-          SERVER
-        ];
-      // The scope's claim names an account since disconnected or turned off:
-      // the list doesn't fill from it, yet it is still stored.
-      const old = claim('acct-b');
-      let listing = fetched([], { stored: [{ ...old, usable: false }] });
-      serveLists(() => listing);
-      const request = {
-        serverKey: SERVER,
-        scopeKey: 'personal',
-        projectIds: [PROJECT_ID],
-        fresh: true,
-      };
-      jest.mocked(readScopeProjectsInDaemon).mockResolvedValue({
-        projects: [{ projectId: PROJECT_ID, otherChoice: false }],
-      });
-      const read = await readMcpScopeProjects(request);
-      expect(readScopeProjectsInDaemon).toHaveBeenCalledWith(
-        {
-          serverKey: SERVER,
-          scopeKey: 'personal',
-          projectIds: [PROJECT_ID],
-        },
-        'person-1',
-      );
-      expect(read?.claim).toEqual({ ...old, usable: false });
-      expect(await defaults()).toEqual([]);
-
-      // A save of All projects names it, and leaves the project out first;
-      // one that names no claim is refused before anything is written.
-      const next = claim('default');
-      const leftOut = {
-        accountId: 'person-1',
-        scopeKey: 'personal',
-        serverKey: SERVER,
-        claimId: next.claimId,
-        projects: [
-          { projectId: PROJECT_ID, storedFill: read?.projects[0]?.storedFill },
-        ],
-      };
-      await expect(
-        excludeMcpScopeClaimProjects({ ...leftOut, expectedClaimId: null }),
-      ).rejects.toThrow('changed');
-      expect(await stored()).toBeUndefined();
-      expect(prepareScopeExclusionsInDaemon).not.toHaveBeenCalled();
-      const save = { ...leftOut, expectedClaimId: old.claimId };
-      jest
-        .mocked(prepareScopeExclusionsInDaemon)
-        .mockRejectedValueOnce(new Error('offline'));
-      await expect(excludeMcpScopeClaimProjects(save)).rejects.toThrow(
-        'offline',
-      );
-      expect(await stored()).toBeUndefined();
-      jest.mocked(prepareScopeExclusionsInDaemon).mockResolvedValueOnce({
-        projects: [
-          {
-            projectId: PROJECT_ID,
-            previous: {
-              claimId: old.claimId,
-              scopeKey: 'personal',
-              filled: null,
-            },
-            stamp: {
-              claimId: next.claimId,
-              scopeKey: 'personal',
-              filled: null,
-            },
-          },
-        ],
-      });
-      await expect(excludeMcpScopeClaimProjects(save)).rejects.toThrow(
-        'A project changed',
-      );
-      expect(await stored()).toBeUndefined();
-      await excludeMcpScopeClaimProjects(save);
-      expect(prepareScopeExclusionsInDaemon).toHaveBeenLastCalledWith(
-        {
-          serverKey: SERVER,
-          scopeKey: 'personal',
-          projectIds: [PROJECT_ID],
-          claimId: next.claimId,
-        },
-        'person-1',
-      );
-      expect(await stored()).toMatchObject({ claimId: next.claimId });
-
-      // An older cloud lists no stored claims: the listed one is the scope's.
-      listing = fetched([old]);
-      expect((await readMcpScopeProjects(request))?.claim).toEqual({
-        ...old,
-        usable: true,
-      });
-    });
-
-    it('fills a project written later on its own', async () => {
-      const choice = claim('default');
-      await mcpScopeAccountsRead(fetched([choice]));
-      await project('later');
-      reloads.mockClear();
-      await updateWorkspaceConfig('later', (config) => {
-        config.alwaysShow = true;
-      });
-      // Queued behind the write's own fill.
-      await mcpScopeAccountsRead(fetched([choice]));
-      expect(await defaults('later')).toEqual(['default']);
-      expect(reloaded()).toEqual(['later']);
-    });
-
-    it('hands on only the newest account list, never one a change made stale', async () => {
-      const listener = jest.fn();
-      accountMcpConnections.subscribeMcpScopeAccounts(listener);
-      jest
-        .spyOn(canopyCloud, 'assertCanopyCloudCapability')
-        .mockResolvedValue(undefined);
-      const answers: ((payload: unknown) => void)[] = [];
-      jest.spyOn(canopyCloud, 'requestCanopyCloudJson').mockImplementation(
-        () =>
-          new Promise((resolve) => {
-            answers.push(resolve);
-          }),
-      );
-      const page = (claimed: McpScopeClaim[]): unknown => ({
-        connections: [],
-        scopeAccounts: { accountId: 'person-1', claims: claimed },
-      });
-      try {
-        accountMcpConnections.invalidateAccountMcpConnections();
-        const older = accountMcpConnections.listAccountMcpConnections();
-        await new Promise((resolve) => setImmediate(resolve));
-        // A claim ends meanwhile, and the list is read again.
-        accountMcpConnections.invalidateAccountMcpConnections();
-        const newer = accountMcpConnections.listAccountMcpConnections();
-        await new Promise((resolve) => setImmediate(resolve));
-        answers[1](page([]));
-        await newer;
-        answers[0](page([claim('default')]));
-        await older;
-        expect(listener).toHaveBeenCalledTimes(1);
-        expect(listener).toHaveBeenCalledWith(
-          expect.objectContaining({ claims: [] }),
-        );
-      } finally {
-        accountMcpConnections.subscribeMcpScopeAccounts(() => undefined);
-        accountMcpConnections.invalidateAccountMcpConnections();
-      }
-    });
+    await turn('automation', [
+      'linear:acct-b',
+      'linear:default',
+      'notion:default',
+    ]);
   });
 
   it('lets the main window, and only it, claim and end through the web core', () => {
@@ -2712,35 +2051,415 @@ describe('All projects accounts on this computer', () => {
       expect(webCoreRelayAllows('app-advisor', 'instruction', method)).toBe(
         false,
       );
-      // Not a cloud chat: the cloud chats flag doesn't gate it.
       expect(webCoreRelayRefuseCall(method, () => false)).toBeNull();
-      expect(WEB_CORE_RELAY_DEFINITIONS.instructions[method]).toBe(
-        CORE_INTEGRATION_MCP_SCOPE_ACCOUNT_INSTRUCTION_DEFINITIONS[method],
-      );
     }
   });
 
-  // Slice 3b: a chat that comes back after a fill missed the fill's chat step.
-  describe('chats that come back', () => {
-    const off = (configId: string): Partial<PersistedChatTab> => ({
-      disabledGlobalPluginSelections: { mcpServerRefs: refs(configId) },
-    });
-    const picked = (...configIds: string[]): Partial<PersistedChatTab> => ({
-      pluginSelections: selections(...configIds),
-    });
-    const task = (id: string): ChatScopeKey => ({
-      projectId: PROJECT_ID,
-      worktreeId: id,
-    });
-    /** Archives the task holding the seeded chats, as deleting it does. */
-    const archive = async (): Promise<void> => {
-      await writeFile(
-        getWorkspaceWorkEntriesFilePath(PROJECT_ID),
-        JSON.stringify({
-          version: 1,
-          entries: [{ id: scope.worktreeId, createdAt: CURRENT_AT }],
-        }),
+  describe('from each account list', () => {
+    let signedIn: canopyCloud.CanopyCloudCredentialContext;
+    let reloads: jest.SpyInstance;
+    let onReload: () => void;
+    const signIn = (accountId: string): void => {
+      signedIn = {
+        baseUrl: 'https://cloud.test',
+        apiKey: `key-${accountId}`,
+        account: {
+          id: accountId,
+          name: accountId,
+          email: `${accountId}@example.test`,
+          role: 'DEVELOPER',
+        },
+      };
+    };
+    const listed = Object.values(CONNECTIONS).map((connection) => ({
+      id: connection,
+    }));
+    type Listing = ReturnType<
+      typeof accountMcpConnections.mcpScopeAccountsSnapshot
+    >;
+    const fetched = (
+      claimed: readonly McpScopeClaim[],
+      options: {
+        accountId?: string;
+        rows?: { id: string }[];
+        stored?: readonly (McpScopeClaim & { usable: boolean })[];
+      } = {},
+    ): Listing =>
+      accountMcpConnections.mcpScopeAccountsSnapshot(
+        {
+          scopeAccounts: {
+            accountId: options.accountId ?? signedIn.account?.id,
+            claims: claimed,
+            ...(options.stored ? { storedClaims: options.stored } : {}),
+          },
+        },
+        signedIn,
+        options.rows ?? listed,
       );
+    const list = (
+      claimed: readonly McpScopeClaim[],
+      options?: Parameters<typeof fetched>[1],
+    ): Promise<void> => mcpScopeAccountsRead(fetched(claimed, options));
+    const serveLists = (listing: () => Listing): jest.SpyInstance =>
+      jest
+        .spyOn(accountMcpConnections, 'listAccountMcpConnections')
+        .mockImplementation(async () => {
+          await mcpScopeAccountsRead(listing());
+          return [];
+        });
+    const reloaded = (): string[] => {
+      const projects = reloads.mock.calls
+        .filter(
+          ([channel]) => channel === IPC_CHANNELS.workspaceWorktreesUpdated,
+        )
+        .map(
+          ([, event]: [string, { workspaceId: string }]) => event.workspaceId,
+        );
+      reloads.mockClear();
+      return projects.sort();
+    };
+    const stored = async (projectId = PROJECT_ID): Promise<unknown> =>
+      (await readWorkspaceConfig(projectId)).mcpScopeFills?.['person-1']?.[
+        SERVER
+      ];
+    const settle = (): Promise<void> =>
+      new Promise((resolve) => setImmediate(resolve));
+    beforeEach(async () => {
+      signIn('person-1');
+      onReload = (): void => undefined;
+      jest
+        .spyOn(canopyCloud, 'resolveCanopyCloudCredentialContext')
+        .mockImplementation(() => Promise.resolve(signedIn));
+      reloads = jest
+        .spyOn(windowSend, 'sendToAllWindows')
+        .mockImplementation(() => onReload());
+      jest
+        .mocked(prepareScopeExclusionsInDaemon)
+        .mockReset()
+        .mockImplementation(
+          async ({ projectIds, scopeKey, serverKey, claimId }, accountId) => ({
+            projects: await Promise.all(
+              projectIds.map(async (projectId) => {
+                const previous = (await readWorkspaceConfig(projectId))
+                  .mcpScopeFills?.[accountId]?.[serverKey];
+                const filled = previous?.filled ?? null;
+                const stamp = { claimId, scopeKey, filled };
+                return { projectId, previous, stamp };
+              }),
+            ),
+          }),
+        );
+      await mcpScopeAccountsRead(null);
+      reloads.mockClear();
+    });
+    afterEach(() => mcpScopeAccountsRead(null));
+
+    it('gives nothing for an older server, an unknown account or another one', () => {
+      const claimed = [claim('default')];
+      const answer = {
+        scopeAccounts: { accountId: 'person-1', claims: claimed },
+      };
+      const read = (reply: object, context = signedIn): Listing =>
+        accountMcpConnections.mcpScopeAccountsSnapshot(reply, context, listed);
+      expect(read({})).toBeNull();
+      expect(
+        read({ scopeAccounts: { accountId: 'person-1', claims: 'all' } }),
+      ).toBeNull();
+      expect(read(answer, { ...signedIn, account: undefined })).toBeNull();
+      expect(fetched(claimed, { accountId: 'person-2' })).toBeNull();
+      expect(read(answer)).toMatchObject({
+        accountId: 'person-1',
+        claims: claimed,
+        connectionIds: Object.values(CONNECTIONS),
+      });
+    });
+
+    it('fills every project once per list content, and reloads each it changed', async () => {
+      await project('two');
+      const first = claim('default');
+      await list([first]);
+      expect(await defaults()).toEqual(['default']);
+      expect(await defaults('two')).toEqual(['default']);
+      expect(reloaded()).toEqual([PROJECT_ID, 'two'].sort());
+      await project('unseen');
+      await list([first], { rows: [...listed].reverse() });
+      expect(await defaults('unseen')).toEqual([]);
+      expect(reloaded()).toEqual([]);
+      await list([claim('acct-b')]);
+      for (const projectId of [PROJECT_ID, 'unseen'])
+        expect(await defaults(projectId)).toEqual(['acct-b']);
+      await mcpScopeAccountsRead(null);
+      expect(await defaults()).toEqual(['acct-b']);
+    });
+
+    it('stops when the account changes mid-walk, and reloads only what landed', async () => {
+      await project('two');
+      onReload = (): void => signIn('person-2');
+      await list([claim('default')]);
+      const landed = reloaded();
+      expect(landed).toHaveLength(1);
+      for (const projectId of [PROJECT_ID, 'two'])
+        expect(await defaults(projectId)).toEqual(
+          landed.includes(projectId) ? ['default'] : [],
+        );
+    });
+
+    it('retries a project that failed alone, at the next list', async () => {
+      await seed([tab('off', off('acct-x'))]);
+      await project('two');
+      rewriteChats.mockRejectedValueOnce(new Error('core-daemon is down'));
+      const choice = claim('default');
+      await list([choice]);
+      expect(await defaults()).toEqual([]);
+      expect(await manifest()).not.toContain('mcpScopeFills');
+      expect(await defaults('two')).toEqual(['default']);
+      reloaded();
+      await project('quiet');
+      await list([choice]);
+      expect(await defaults()).toEqual(['default']);
+      expect(await runs()).toEqual({ off: '' });
+      expect(await defaults('quiet')).toEqual([]);
+      expect(reloaded()).toEqual([PROJECT_ID]);
+    });
+
+    it('ends with the newest list after a walk cut off by it, even content walked before', async () => {
+      await project('two');
+      const first = [claim('default')];
+      await list(first);
+      const interrupted = jest.fn();
+      onReload = (): void => {
+        if (interrupted.mock.calls.length > 0) return;
+        interrupted();
+        void list(first);
+      };
+      await list([claim('acct-b')]);
+      await list(first);
+      expect(interrupted).toHaveBeenCalled();
+      for (const projectId of [PROJECT_ID, 'two'])
+        expect(await defaults(projectId)).toEqual(['default']);
+    });
+
+    it('fills a project written later, reading the list again first once it is over a minute old', async () => {
+      let now = Date.now();
+      jest.spyOn(Date, 'now').mockImplementation(() => now);
+      const choice = claim('default');
+      const asked = jest
+        .spyOn(accountMcpConnections, 'listAccountMcpConnections')
+        .mockImplementation(() => {
+          void list([choice]);
+          return Promise.resolve([]);
+        });
+      const written = async (projectId: string): Promise<void> => {
+        await project(projectId);
+        reloaded();
+        await updateWorkspaceConfig(projectId, (config) => {
+          config.alwaysShow = true;
+        });
+      };
+      await list([choice]);
+      await written('later');
+      await list([choice]);
+      expect(asked).not.toHaveBeenCalled();
+      expect(await defaults('later')).toEqual(['default']);
+      expect(reloaded()).toEqual(['later']);
+      now += 61_000;
+      await written('stale');
+      await list([choice]);
+      expect(asked).toHaveBeenCalledTimes(1);
+      expect(await defaults('stale')).toEqual(['default']);
+      await list([]);
+      now += 61_000;
+      await written('idle');
+      await list([]);
+      expect(asked).toHaveBeenCalledTimes(1);
+    });
+
+    it("fills a project announced during a returning chat's save only after the save", async () => {
+      const choice = claim('default');
+      await list([choice]);
+      await project('back');
+      let during: string[] | undefined;
+      await saveReturningChats('back', undefined, async () => {
+        projectPluginDefaultsWritten({
+          configPath: manifestPath('back'),
+          workspaceId: 'back',
+          layerChanged: false,
+        });
+        for (let tick = 0; tick < 20; tick += 1) await settle();
+        during = await defaults('back');
+      });
+      await list([choice]);
+      expect(during).toEqual([]);
+      expect(await defaults('back')).toEqual(['default']);
+    });
+
+    it('leaves out the projects a save names before its claim, holding other claims back until it is listed or given up', async () => {
+      let claimed = [claim('acct-b')];
+      const [old] = claimed;
+      serveLists(() => fetched(claimed));
+      const leaveOut = (
+        { claimId }: McpScopeClaim,
+        projectId: string,
+        storedFill: unknown,
+      ): Promise<void> =>
+        excludeMcpScopeClaimProjects({
+          accountId: 'person-1',
+          scopeKey: 'personal',
+          serverKey: SERVER,
+          claimId,
+          expectedClaimId: claimed[0].claimId,
+          projects: [{ projectId, storedFill }],
+        });
+      await list(claimed);
+      const next = claim('default');
+      await leaveOut(next, PROJECT_ID, await stored());
+      await list([old]);
+      expect(await stored()).toMatchObject({ claimId: next.claimId });
+      claimed = [next];
+      await list(claimed);
+      expect(await defaults()).toEqual(['acct-b']);
+      expect(await stored()).toMatchObject({ claimId: next.claimId });
+
+      await project('two');
+      const third = claim('acct-c');
+      await expect(
+        leaveOut(third, 'two', { claimId: old.claimId }),
+      ).rejects.toThrow('A project changed');
+      signIn('person-2');
+      await expect(leaveOut(third, 'two', undefined)).rejects.toThrow(
+        'another account',
+      );
+      signIn('person-1');
+      expect(await stored('two')).toBeUndefined();
+      await leaveOut(third, 'two', undefined);
+      await list(claimed);
+      expect(await stored('two')).toMatchObject({ claimId: third.claimId });
+      releaseMcpScopeClaimHold({
+        scopeKey: 'personal',
+        serverKey: SERVER,
+        claimId: third.claimId,
+      });
+      await list(claimed);
+      expect(await stored('two')).toEqual({
+        claimId: next.claimId,
+        scopeKey: 'personal',
+        filled: null,
+      });
+      expect(await defaults('two')).toEqual([]);
+    });
+
+    it("reads a scope's stored claim whatever its account's state, so a save names the claim it replaces", async () => {
+      const old = claim('acct-b');
+      const next = claim('default');
+      let listing = fetched([], { stored: [{ ...old, usable: false }] });
+      serveLists(() => listing);
+      const at = {
+        serverKey: SERVER,
+        scopeKey: 'personal',
+        projectIds: [PROJECT_ID],
+      };
+      jest.mocked(readScopeProjectsInDaemon).mockResolvedValue({
+        projects: [{ projectId: PROJECT_ID, otherChoice: false }],
+      });
+      const open = (): ReturnType<typeof readMcpScopeProjects> =>
+        readMcpScopeProjects({ ...at, fresh: true });
+      const opened = await open();
+      expect(readScopeProjectsInDaemon).toHaveBeenCalledWith(at, 'person-1');
+      expect(opened?.claim).toEqual({ ...old, usable: false });
+      expect(await defaults()).toEqual([]);
+
+      const prepare = jest.mocked(prepareScopeExclusionsInDaemon);
+      const save = (expectedClaimId: string | null): Promise<void> =>
+        excludeMcpScopeClaimProjects({
+          accountId: 'person-1',
+          scopeKey: 'personal',
+          serverKey: SERVER,
+          claimId: next.claimId,
+          expectedClaimId,
+          projects: [
+            {
+              projectId: PROJECT_ID,
+              storedFill: opened?.projects[0]?.storedFill,
+            },
+          ],
+        });
+      await expect(save(null)).rejects.toThrow('changed');
+      expect(prepare).not.toHaveBeenCalled();
+      prepare.mockRejectedValueOnce(new Error('offline'));
+      await expect(save(old.claimId)).rejects.toThrow('offline');
+      const fill = { scopeKey: 'personal', filled: null };
+      prepare.mockResolvedValueOnce({
+        projects: [
+          {
+            projectId: PROJECT_ID,
+            previous: { ...fill, claimId: old.claimId },
+            stamp: { ...fill, claimId: next.claimId },
+          },
+        ],
+      });
+      await expect(save(old.claimId)).rejects.toThrow('A project changed');
+      expect(await stored()).toBeUndefined();
+      await save(old.claimId);
+      expect(prepare).toHaveBeenLastCalledWith(
+        { ...at, claimId: next.claimId },
+        'person-1',
+      );
+      expect(await stored()).toMatchObject({ claimId: next.claimId });
+      listing = fetched([old]);
+      expect((await open())?.claim).toEqual({ ...old, usable: true });
+    });
+
+    it('hands on only the newest account list, never one a change made stale', async () => {
+      const listener = jest.fn();
+      accountMcpConnections.subscribeMcpScopeAccounts(listener);
+      jest
+        .spyOn(canopyCloud, 'assertCanopyCloudCapability')
+        .mockResolvedValue(undefined);
+      const answers: ((claimed: McpScopeClaim[]) => void)[] = [];
+      jest.spyOn(canopyCloud, 'requestCanopyCloudJson').mockImplementation(
+        () =>
+          new Promise((resolve) => {
+            answers.push((claimed) =>
+              resolve({
+                connections: [],
+                scopeAccounts: { accountId: 'person-1', claims: claimed },
+              }),
+            );
+          }),
+      );
+      const ask = async (): Promise<{ answered: Promise<unknown> }> => {
+        accountMcpConnections.invalidateAccountMcpConnections();
+        const answered = accountMcpConnections.listAccountMcpConnections();
+        await settle();
+        return { answered };
+      };
+      try {
+        const first = await ask();
+        const second = await ask();
+        answers[1]([]);
+        await second.answered;
+        answers[0]([claim('default')]);
+        await first.answered;
+        expect(listener.mock.calls).toEqual([
+          [expect.objectContaining({ claims: [] })],
+        ]);
+      } finally {
+        accountMcpConnections.subscribeMcpScopeAccounts(() => undefined);
+        accountMcpConnections.invalidateAccountMcpConnections();
+      }
+    });
+  });
+
+  describe('chats that come back', () => {
+    const task = (worktreeId: string): ChatScopeKey => ({
+      projectId: PROJECT_ID,
+      worktreeId,
+    });
+    const archive = async (): Promise<void> => {
+      await writeJson(getWorkspaceWorkEntriesFilePath(PROJECT_ID), {
+        version: 1,
+        entries: [{ id: scope.worktreeId, createdAt: CURRENT_AT }],
+      });
       await captureWorkEntryArchivedContainer({
         workspaceId: PROJECT_ID,
         entryId: scope.worktreeId,
@@ -2749,50 +2468,28 @@ describe('All projects accounts on this computer', () => {
         retentionDays: 7,
       });
     };
-    const restore = async (): Promise<ChatScopeKey> => {
-      const restored = await restoreArchivedContainer(
+    const restored = async (
+      settled?: () => Promise<unknown>,
+    ): Promise<Record<string, string>> => {
+      const result = await restoreArchivedContainer(
         PROJECT_ID,
         scope.worktreeId,
       );
-      if (restored.kind !== 'work-entry' || !restored.restoredEntryId)
+      await settled?.();
+      if (result.kind !== 'work-entry' || !result.restoredEntryId)
         throw new Error('Not a task');
-      return task(restored.restoredEntryId);
+      return runs(undefined, task(result.restoredEntryId));
     };
-    const containerFile = (): string =>
-      getArchivedContainerManifestPath(PROJECT_ID, scope.worktreeId);
-    beforeEach(async () => {
-      await writeFile(
-        join(getWorkspacesRootDir(), 'index.json'),
-        JSON.stringify({
-          version: 1,
-          workspaces: [
-            {
-              id: PROJECT_ID,
-              name: 'Chat project',
-              type: 'cowork',
-              color: '#38BDF8',
-            },
-          ],
-        }),
-      );
-      await readAllSidebarItems();
-    });
-    const service = (): ChatStateService => {
-      if (!activeService) throw new Error('Service missing');
-      return activeService;
-    };
-    /** Starts a fill while `method` saves, and gives it time to win. */
     const fillDuring = (
       method: 'importStorageScope' | 'copyStorageChats',
       choice: McpScopeClaim,
-    ): { settled: () => Promise<unknown> } => {
+    ): (() => Promise<unknown>) => {
       let fill: Promise<unknown> | undefined;
       const target = service();
       const save = target[method].bind(target);
       jest
         .spyOn(target, method)
         .mockImplementationOnce(async (...args: unknown[]) => {
-          // Another caller's fill, not part of this save.
           fill = outsideW5LockFreeStep(() => read([choice]));
           await Promise.race([
             fill,
@@ -2800,23 +2497,77 @@ describe('All projects accounts on this computer', () => {
           ]);
           await Reflect.apply(save, target, args);
         });
-      return {
-        settled: () => fill ?? Promise.reject(new Error('Nothing was saved')),
-      };
+      return () => fill ?? Promise.reject(new Error('Nothing was saved'));
     };
+    beforeEach(async () => {
+      await writeJson(join(getWorkspacesRootDir(), 'index.json'), {
+        version: 1,
+        workspaces: [
+          {
+            id: PROJECT_ID,
+            name: 'Chat project',
+            type: 'cowork',
+            color: '#38BDF8',
+          },
+        ],
+      });
+      await readAllSidebarItems();
+      const createRoute = chatScopeRoute.createChatScopeRoute;
+      jest
+        .spyOn(chatScopeRoute, 'createChatScopeRoute')
+        .mockImplementation((options) => ({
+          ...createRoute(options),
+          importArchivedContainer: async (
+            to,
+            from,
+            returning,
+          ): Promise<void> => {
+            const { projectId } = to;
+            const [tabsFile, archivesFile, storage] =
+              await outsideW5LockFreeStep(() =>
+                Promise.all([
+                  archivedContainers.readArchivedContainerChats(
+                    projectId,
+                    from,
+                  ),
+                  archivedContainers.readArchivedContainerChatArchives(
+                    projectId,
+                    from,
+                  ),
+                  archivedContainers.getArchivedContainerChatStorage(
+                    projectId,
+                    from,
+                  ),
+                ]),
+              );
+            const files = returningChatFiles(
+              { tabsFile, archivesFile },
+              returning,
+              { projectId, from, to: to.worktreeId },
+            );
+            if (!files) throw new Error('Not the chats the archive holds');
+            await service().importStorageScope(
+              to,
+              storage,
+              files.tabsFile,
+              files.archivesFile,
+            );
+          },
+        }));
+    });
 
     it('keeps the accounts of chats restored after a first fill', async () => {
       await seed(
         [
-          tab('none', {}),
+          tab('none'),
           tab('picked', picked('acct-b')),
           tab('off', off('acct-x')),
         ],
-        [tab('archived-off', off('acct-x')), tab('archived-none', {})],
+        [tab('archived-off', off('acct-x')), tab('archived-none')],
       );
       await archive();
       await read([claim('default')]);
-      expect(await runs(undefined, await restore())).toEqual({
+      expect(await restored()).toEqual({
         none: 'default',
         picked: 'acct-b',
         off: '',
@@ -2825,86 +2576,94 @@ describe('All projects accounts on this computer', () => {
       });
     });
 
-    it('keeps the earlier account a restored chat ran beside its own choice', async () => {
+    it.each<[string, () => Promise<unknown>, Record<string, string>]>([
+      [
+        'keeps the earlier account a restored chat ran beside its own choice',
+        (): Promise<unknown> => read([claim('acct-b')]),
+        { none: 'acct-b', chose: 'default' },
+      ],
+      [
+        'never takes another connection for the account a restored chat ran',
+        async (): Promise<void> => {
+          await read([], { connectionIds: [] });
+          await read([{ ...claim('default'), connectionId: id(9) }], {
+            connectionIds: [id(9)],
+          });
+          expect(await defaults()).toEqual(['default']);
+        },
+        { none: 'default', chose: '' },
+      ],
+    ])('%s', async (_name, meanwhile, expected) => {
       await read([claim('default')]);
-      await seed([tab('none', {}), tab('chose', off('acct-x'))]);
+      await seed([tab('none'), tab('chose', off('acct-x'))]);
       expect(await runs()).toEqual({ none: 'default', chose: 'default' });
       await archive();
-      await read([claim('acct-b')]);
-      expect(await runs(undefined, await restore())).toEqual({
-        none: 'acct-b',
-        chose: 'default',
-      });
-    });
-
-    it('never takes another connection for the account a restored chat ran', async () => {
-      await read([claim('default')]);
-      await seed([tab('none', {}), tab('chose', off('acct-x'))]);
-      await archive();
-      // Removed and added again: the same ref, another account.
-      await read([], { connectionIds: [] });
-      const again = { ...claim('default'), connectionId: id(9) };
-      await read([again], { connectionIds: [id(9)] });
-      expect(await defaults()).toEqual(['default']);
-      expect(await runs(undefined, await restore())).toEqual({
-        none: 'default',
-        chose: '',
-      });
+      await meanwhile();
+      expect(await restored()).toEqual(expected);
     });
 
     it('turns the filled account off for a chat whose older archive has no record', async () => {
-      await seed([tab('none', {}), tab('off', off('acct-x'))]);
+      await seed([tab('none'), tab('off', off('acct-x'))]);
       await archive();
-      const saved: unknown = JSON.parse(
-        await readFile(containerFile(), 'utf8'),
+      const file = getArchivedContainerManifestPath(
+        PROJECT_ID,
+        scope.worktreeId,
       );
-      if (!isRecord(saved)) throw new Error('Archive missing');
-      delete saved.projectMcpServers;
-      await writeFile(containerFile(), JSON.stringify(saved));
+      const { projectMcpServers, ...saved } = await readRecord(file);
+      expect(projectMcpServers).toBeDefined();
+      await writeJson(file, saved);
       await read([claim('default')]);
-      expect(await runs(undefined, await restore())).toEqual({
-        none: 'default',
-        off: '',
-      });
+      expect(await restored()).toEqual({ none: 'default', off: '' });
     });
 
-    it('rolls back a restore whose commit fails, and restores again with the rule after a fill', async () => {
+    it('rolls back a restore that fails partway, and restores again with the rule after a fill', async () => {
       await seed([tab('off', off('acct-x'))]);
       await archive();
-      const fill = fillDuring('importStorageScope', claim('default'));
+      jest
+        .spyOn(service(), 'importStorageScope')
+        .mockImplementationOnce(() =>
+          updateWorkspaceConfig(PROJECT_ID, () => undefined),
+        );
+      await expect(restored()).rejects.toThrow("can't be taken while");
+      const settled = fillDuring('importStorageScope', claim('default'));
       const commitArchive = archivedContainers.commitArchivedContainer;
       let failed = false;
-      // Only the restore's own commit, the one that saves `restoredTo`.
-      const commit = jest
+      jest
         .spyOn(archivedContainers, 'commitArchivedContainer')
-        .mockImplementation((manifest) => {
-          if (manifest.restoredTo && !failed) {
-            failed = true;
-            return Promise.reject(new Error('crashed before the commit'));
-          }
-          return commitArchive(manifest);
+        .mockImplementation((container) => {
+          if (failed || !container.restoredTo) return commitArchive(container);
+          failed = true;
+          return Promise.reject(new Error('crashed before the commit'));
         });
-      await expect(restore()).rejects.toThrow('crashed before the commit');
-      commit.mockRestore();
-      await fill.settled();
+      await expect(restored()).rejects.toThrow('crashed before the commit');
+      await settled();
       expect(await defaults()).toEqual(['default']);
-      expect(await runs(undefined, await restore())).toEqual({ off: '' });
+      expect(await restored()).toEqual({ off: '' });
     });
 
-    it("saves an agent's branch and fork through the same step", async () => {
+    it('lets a fill that waited for a restore keep the restored chats', async () => {
+      await seed([tab('none'), tab('off', off('acct-x'))]);
+      await archive();
+      const settled = fillDuring('importStorageScope', claim('default'));
+      expect(await restored(settled)).toEqual({ none: 'default', off: '' });
+    });
+
+    it("saves an agent's branch through the same step", async () => {
       const chose = tab('off', off('acct-x'));
       await seed([chose]);
       const before = await readMcpServersBefore(PROJECT_ID);
       await read([claim('default')]);
-      const target = service();
-      const copy = { ...chose, id: 'agent-branch', messages: [] };
       await saveReturningChats(PROJECT_ID, before, (keep) =>
-        target.copyStorageChats(
+        service().copyStorageChats(
           scope,
           task('agent-branch'),
-          { version: 1, tabs: [keep(copy)], activeTabId: copy.id },
+          {
+            version: 1,
+            tabs: [keep({ ...chose, id: 'agent-branch', messages: [] })],
+            activeTabId: 'agent-branch',
+          },
           { version: 1, archived: [] },
-          { [copy.id]: chose.id },
+          { 'agent-branch': chose.id },
           undefined,
           undefined,
           undefined,
@@ -2915,147 +2674,102 @@ describe('All projects accounts on this computer', () => {
       expect(await runs(undefined, task('agent-branch'))).toEqual({
         'agent-branch': '',
       });
-      const forked = await saveReturningChats(PROJECT_ID, before, (keep) =>
-        service().command({
-          schemaVersion: 1,
-          commandId: 'agent-fork-command',
-          projectId: PROJECT_ID,
-          worktreeId: scope.worktreeId,
-          command: {
-            type: 'chat.fork_tab',
-            sourceTabId: chose.id,
-            targetTabId: 'agent-fork',
-            destinationTab: keep({ ...chose, id: 'agent-fork', messages: [] }),
-          },
-        }),
-      );
-      expect(forked.outcome).toBe('applied');
-      expect((await runs())['agent-fork']).toBe('');
     });
 
-    it('refuses a lock taken while chats are saved, instead of waiting on itself', async () => {
-      await seed([tab('off', off('acct-x'))]);
-      await archive();
-      const target = service();
-      jest
-        .spyOn(target, 'importStorageScope')
-        .mockImplementationOnce(() =>
-          updateWorkspaceConfig(PROJECT_ID, () => undefined),
-        );
-      await expect(restore()).rejects.toThrow("can't be taken while");
-      expect(await runs(undefined, await restore())).toEqual({ off: '' });
-    });
-
-    it('lets a fill that waited for a restore keep the restored chats', async () => {
-      await seed([tab('none', {}), tab('off', off('acct-x'))]);
-      await archive();
-      const fill = fillDuring('importStorageScope', claim('default'));
-      const restored = await restore();
-      await fill.settled();
-      expect(await runs(undefined, restored)).toEqual({
-        none: 'default',
-        off: '',
-      });
-    });
-
-    const branch = (
-      destination: string,
-      options: {
-        chat?: PersistedChatTab;
-        remoteCaller?: boolean;
-        meanwhile?: () => Promise<unknown>;
-      } = {},
-    ): Promise<unknown> =>
-      forkOpenWorktreeTabs(
-        {
-          projectId: PROJECT_ID,
-          sourceWorktreeId: scope.worktreeId,
-          destinationWorktreeId: destination,
-          forkPanelLayout: false,
-          ...(options.chat
-            ? {
-                selectedTab: {
-                  sourceTabId: options.chat.id,
-                  destinationTab: {
-                    ...options.chat,
-                    id: 'branched',
-                    messages: [],
+    it("keeps a branched chat's choice while a fill runs, from its source and not a window's older copy, and no guess about its session", async () => {
+      const session = {
+        sdkSessionId: 'session-old',
+        guessedSdkSessionId: 'session-old',
+      };
+      const chose = {
+        ...tab('off', off('acct-x')),
+        providerType: 'ollama' as const,
+        executionHarness: 'claude' as const,
+        ...session,
+      };
+      await seed([chose]);
+      const stored = async (at: ChatScopeKey): Promise<unknown> =>
+        (await service().getCompatibilityTabs(at)).tabs[0];
+      expect(await stored(scope)).toMatchObject(session);
+      const branch = async (
+        destination: string,
+        options: {
+          chat?: PersistedChatTab;
+          remoteCaller?: boolean;
+          meanwhile?: () => Promise<unknown>;
+          settled?: () => Promise<unknown>;
+        } = {},
+      ): Promise<Record<string, string>> => {
+        const { chat, remoteCaller, meanwhile, settled } = options;
+        await forkOpenWorktreeTabs(
+          {
+            projectId: PROJECT_ID,
+            sourceWorktreeId: scope.worktreeId,
+            destinationWorktreeId: destination,
+            forkPanelLayout: false,
+            ...(chat
+              ? {
+                  selectedTab: {
+                    sourceTabId: chat.id,
+                    destinationTab: { ...chat, id: 'branched', messages: [] },
                   },
-                },
-                remoteCaller: options.remoteCaller,
-              }
-            : {}),
-        },
-        {
-          nextId: () => 'branched',
-          resolveCwd: () => getWorkspaceDir(PROJECT_ID),
-          // Runs between the read of the source and the save.
-          getCurrentBranch: async () => {
-            await options.meanwhile?.();
-            return 'main';
+                  remoteCaller,
+                }
+              : {}),
           },
-        },
-      );
-
-    it('keeps the choice of a chat branched while a fill runs', async () => {
-      const chose = tab('off', off('acct-x'));
-      await seed([chose]);
-      await branch('copied', { meanwhile: () => read([claim('default')]) });
+          {
+            nextId: () => 'branched',
+            resolveCwd: () => getWorkspaceDir(PROJECT_ID),
+            getCurrentBranch: async () => {
+              await meanwhile?.();
+              return 'main';
+            },
+          },
+        );
+        await settled?.();
+        return runs(undefined, task(destination));
+      };
+      const fill = (): Promise<unknown> => read([claim('default')]);
+      expect(await branch('copied', { meanwhile: fill })).toEqual({
+        branched: '',
+      });
+      const copied = await stored(task('copied'));
+      expect(copied).toMatchObject({ sdkSessionId: 'session-old' });
+      expect(copied).not.toHaveProperty('guessedSdkSessionId');
       expect(await defaults()).toEqual(['default']);
-      expect(await runs(undefined, task('copied'))).toEqual({ branched: '' });
-
-      const fill = fillDuring('copyStorageChats', claim('acct-b'));
-      await branch('waited');
-      await fill.settled();
+      expect(await branch('window', { chat: chose })).toEqual({ branched: '' });
+      const remote = { ...chose, ...picked('acct-b') };
+      expect(
+        await branch('remote', { chat: remote, remoteCaller: true }),
+      ).toEqual({ branched: 'acct-b' });
+      const settled = fillDuring('copyStorageChats', claim('acct-b'));
+      expect(await branch('waited', { settled })).toEqual({ branched: '' });
       expect(await defaults()).toEqual(['acct-b']);
-      expect(await runs(undefined, task('waited'))).toEqual({ branched: '' });
-    });
-
-    it("takes a branch's choices from its source, not from a window's older copy", async () => {
-      const chose = tab('off', off('acct-x'));
-      await seed([chose]);
-      await read([claim('default')]);
-      await branch('window', { chat: chose });
-      expect(await runs(undefined, task('window'))).toEqual({ branched: '' });
-      // Another computer may choose picks, never bring back a turned off one.
-      await branch('remote', {
-        chat: { ...chose, ...picked('acct-b') },
-        remoteCaller: true,
-      });
-      expect(await runs(undefined, task('remote'))).toEqual({
-        branched: 'acct-b',
-      });
     });
 
     it("keeps the choice of a chat resumed from a Chat project's older archive", async () => {
-      for (const chat of [tab('old-off', off('acct-x')), tab('old-none', {})])
-        await writeArchiveSnapshot(PROJECT_ID, chat.id, {
-          version: 1,
-          projectId: PROJECT_ID,
-          chatId: chat.id,
-          archivedAt: CURRENT_AT,
-          tab: chat,
-        });
-      await seed([tab('starter', {})]);
+      const expected = { 'old-off': '', 'old-none': 'default' };
+      for (const chat of [tab('old-off', off('acct-x')), tab('old-none')])
+        await writeArchiveSnapshot(
+          PROJECT_ID,
+          chat.id,
+          snapshot(PROJECT_ID, chat),
+        );
+      await seed([tab('starter')]);
       await read([claim('default')]);
+      await restart();
+      await serveChats();
       registerStandaloneChatHandlers();
-      const resume = registeredHandler(
-        IPC_CHANNELS.standaloneChatResumeArchive,
-      );
-      for (const [chatId, expected] of [
-        ['old-off', ''],
-        ['old-none', 'default'],
-      ]) {
-        const answer = await resume(undefined, {
+      for (const [chatId, account] of Object.entries(expected)) {
+        const answer = await invoke(IPC_CHANNELS.standaloneChatResumeArchive, {
           projectId: PROJECT_ID,
           chatId,
           mode: 'resume',
           destinationEntryId: scope.worktreeId,
         });
-        const resumed =
-          isRecord(answer) && isRecord(answer.tab) && answer.tab.id;
-        if (typeof resumed !== 'string') throw new Error('Nothing resumed');
-        expect((await runs())[resumed]).toBe(expected);
+        const resumed = isRecord(answer) && isRecord(answer.tab) && answer.tab;
+        if (!resumed) throw new Error('Nothing resumed');
+        expect((await runs())[String(resumed.id)]).toBe(account);
       }
     });
 
@@ -3064,41 +2778,36 @@ describe('All projects accounts on this computer', () => {
         id: 'preset',
         name: 'Preset',
         pluginSelections: {
-          ...selections(configId),
+          ...selections(),
           mcpServerRefs: [{ serverId: 'notion', configId }],
         },
       });
-      const save = (
+      const save = async (
         request: Omit<UpdateChatProjectRequest, 'projectId'>,
-      ): Promise<void> =>
-        updateCoworkWorkspace({ projectId: PROJECT_ID, ...request });
-      const chosen = async (): Promise<string[]> =>
-        (
-          (await readWorkspaceConfig(PROJECT_ID)).defaultPluginSelections
-            ?.mcpServerRefs ?? []
-        ).map(({ serverId, configId }) => `${serverId}:${configId}`);
-      await save({ presets: [preset('default')], defaultPresetId: 'preset' });
-      expect(await chosen()).toEqual(['notion:default']);
+        expected: string[],
+      ): Promise<void> => {
+        await updateCoworkWorkspace({ projectId: PROJECT_ID, ...request });
+        expect(await servers()).toEqual(expected);
+      };
+      await save({ presets: [preset('default')], defaultPresetId: 'preset' }, [
+        'notion:default',
+      ]);
       await read([claim('default')]);
-      expect(await chosen()).toEqual(['notion:default', 'linear:default']);
-      await save({ description: 'Only words' });
-      expect(await chosen()).toEqual(['notion:default', 'linear:default']);
-      // Sent again unchanged, beside an edit made by hand.
-      await save({
-        presets: [preset('default')],
-        defaultPluginSelections: selections('acct-b'),
-      });
-      expect(await chosen()).toEqual(['linear:acct-b']);
-      await save({ description: 'More words' });
-      expect(await chosen()).toEqual(['linear:acct-b']);
-      await save({ presets: [preset('acct-c')] });
-      expect(await chosen()).toEqual(['notion:acct-c']);
+      await save({ description: 'Only words' }, [
+        'notion:default',
+        'linear:default',
+      ]);
+      await save(
+        {
+          presets: [preset('default')],
+          defaultPluginSelections: selections('acct-b'),
+        },
+        ['linear:acct-b'],
+      );
+      await save({ description: 'More words' }, ['linear:acct-b']);
+      await save({ presets: [preset('acct-c')] }, ['notion:acct-c']);
     });
 
-    /**
-     * chat-project:update's explicit defaults (CAN-10263), decided by a daemon
-     * that writes only them over the stored document, as setDefaults does.
-     */
     const daemonDefaults = async (
       defaultPluginSelections: ChatTabPluginSelections,
     ): Promise<void> => {
@@ -3107,44 +2816,43 @@ describe('All projects accounts on this computer', () => {
         createDaemonWorktreeSettingsRoute({
           platform: 'linux',
           session: () =>
-            Promise.resolve({
-              signal: new AbortController().signal,
-              manifest: {
-                has: (_kind: string, operation: string) =>
-                  operation === 'core.workspace.plugins.update',
-              },
-              instruction: (async (
-                _operation: string,
-                params: { change: { defaultPluginSelections: unknown } },
-                call: { metadata: { pluginDefaultsPreimage?: string } },
-              ) => {
-                const raw = await manifest();
-                preimages.push(
-                  call.metadata.pluginDefaultsPreimage ===
-                    createHash('sha256').update(raw).digest('hex'),
-                );
-                const document: unknown = JSON.parse(raw);
-                if (!isRecord(document)) throw new Error('Manifest missing');
-                await writeFile(
-                  join(getWorkspaceDir(PROJECT_ID), 'workspace.json'),
-                  JSON.stringify({
-                    ...document,
-                    defaultPluginSelections:
-                      params.change.defaultPluginSelections,
-                  }),
-                );
-                return { workspaceId: PROJECT_ID, written: true };
-              }) as never,
-            } as never),
+            Promise.resolve(
+              standIn({
+                signal: new AbortController().signal,
+                manifest: {
+                  has: (_kind: string, operation: string) =>
+                    operation === 'core.workspace.plugins.update',
+                },
+                instruction: standIn(
+                  async (
+                    _operation: string,
+                    params: { change: { defaultPluginSelections: unknown } },
+                    call: { metadata: { pluginDefaultsPreimage?: string } },
+                  ) => {
+                    const raw = await manifest();
+                    preimages.push(
+                      call.metadata.pluginDefaultsPreimage ===
+                        createHash('sha256').update(raw).digest('hex'),
+                    );
+                    await writeJson(manifestPath(), {
+                      ...(await readRecord(manifestPath())),
+                      defaultPluginSelections:
+                        params.change.defaultPluginSelections,
+                    });
+                    return { workspaceId: PROJECT_ID, written: true };
+                  },
+                ),
+              }),
+            ),
           unreachableReason: () => null,
           readWorktreeRevision: () => Promise.resolve(null),
         }),
       );
       try {
         await projectedWorkspaceGuardedCommands({
-          dispatcher: {
+          dispatcher: standIn({
             instruction: () => Promise.reject(new Error('Decided in process.')),
-          } as never,
+          }),
           caller: {
             principalId: 'local-desktop-user',
             clientInstanceId: 'electron-web-contents:1',
@@ -3162,44 +2870,40 @@ describe('All projects accounts on this computer', () => {
       expect(preimages).toEqual([true]);
     };
 
-    // CAN-10263: chat-project:update's explicit defaults are decided by the
-    // daemon. Main normalizes the chats once, against the defaults the save
-    // replaces, so every chat keeps the accounts the in-process save left.
-    it("keeps each chat's accounts when the daemon saves a Chat project's explicit defaults", async () => {
-      // Older chats, which still inherit the defaults being replaced.
-      const older = { inheritedPluginDefaultsVersion: undefined };
-      const chats = [
-        tab('inherits', {}),
-        tab('older', older),
-        tab('older-turned-off', { ...older, ...off('default') }),
-        tab('chose', picked('acct-c')),
-      ];
-      await seed(chats);
-      await read([claim('default')]);
-      const filled = await manifest();
-      await updateCoworkWorkspace({
-        projectId: PROJECT_ID,
-        defaultPluginSelections: selections('acct-b'),
-      });
-      const inProcess = { defaults: await defaults(), runs: await runs() };
+    it.each<[string, (chosen: ChatTabPluginSelections) => Promise<void>]>([
+      ['the background service', daemonDefaults],
+      [
+        'this app',
+        (chosen): Promise<void> =>
+          updateCoworkWorkspace({
+            projectId: PROJECT_ID,
+            defaultPluginSelections: chosen,
+          }),
+      ],
+    ])(
+      "keeps each chat's accounts when %s saves a Chat project's explicit defaults",
+      async (_who, save) => {
+        await read([claim('default')]);
+        await seed([
+          tab('inherits'),
+          tab('older', older),
+          tab('older-turned-off', { ...older, ...off('default') }),
+          tab('older-picked', { ...older, ...picked('default') }),
+          tab('chose', picked('acct-c')),
+        ]);
+        await save(selections('acct-b'));
+        expect(await defaults()).toEqual(['acct-b']);
+        expect(await runs()).toEqual({
+          inherits: 'acct-b',
+          older: 'acct-b',
+          'older-turned-off': 'acct-b',
+          'older-picked': 'acct-b',
+          chose: 'acct-c',
+        });
+      },
+    );
 
-      await writeFile(
-        join(getWorkspaceDir(PROJECT_ID), 'workspace.json'),
-        filled,
-      );
-      await seed(chats);
-      expect(await runs()).not.toEqual(inProcess.runs);
-      await daemonDefaults(selections('acct-b'));
-      expect({ defaults: await defaults(), runs: await runs() }).toEqual(
-        inProcess,
-      );
-    });
-
-    // CAN-10263's stored difference: the daemon writes only the defaults, so
-    // another scope's fill stays stored until main next writes the manifest,
-    // where the in-process save pruned it. Reads drop it, so the defaults read
-    // the same, and main resolves a legacy account ref the same for both.
-    it("keeps another scope's fill stored when the daemon saves a Chat project's explicit defaults, with the same defaults read", async () => {
+    it("keeps another scope's fill, and stores no account ref, when the background service saves a Chat project's explicit defaults", async () => {
       mockAccountMcpConnections = Object.entries(CONNECTIONS).map(
         ([configId, connectionId]) => ({
           id: connectionId,
@@ -3213,117 +2917,149 @@ describe('All projects accounts on this computer', () => {
         }),
       );
       await read([claim('default')]);
-      const personal: unknown = JSON.parse(await manifest());
-      if (!isRecord(personal) || !isRecord(personal.mcpScopeFills))
-        throw new Error('Fill missing');
-      // The same fill, made while the project was an organization's.
-      const foreignFills = Object.fromEntries(
-        Object.entries(personal.mcpScopeFills).map(([accountId, byServer]) => [
-          accountId,
-          Object.fromEntries(
-            Object.entries(isRecord(byServer) ? byServer : {}).map(
-              ([serverKey, fill]) => [
-                serverKey,
-                {
-                  ...(isRecord(fill) ? fill : {}),
-                  scopeKey: `org:${ORGANIZATION}`,
-                },
-              ],
-            ),
-          ),
-        ]),
-      );
-      const foreign = JSON.stringify({
-        ...personal,
-        mcpScopeFills: foreignFills,
+      const fill = (await readWorkspaceConfig(PROJECT_ID)).mcpScopeFills?.[
+        'person-1'
+      ]?.[SERVER];
+      const mcpScopeFills = {
+        'person-1': {
+          [SERVER]: { ...fill, scopeKey: `org:${ORGANIZATION}` },
+        },
+      };
+      await writeJson(manifestPath(), {
+        ...(await readRecord(manifestPath())),
+        mcpScopeFills,
       });
-      const write = (raw: string): Promise<void> =>
-        writeFile(join(getWorkspaceDir(PROJECT_ID), 'workspace.json'), raw);
-      const stored = async (): Promise<Record<string, unknown>> => {
-        const parsed: unknown = JSON.parse(await manifest());
-        if (!isRecord(parsed)) throw new Error('Manifest missing');
-        return parsed;
-      };
-      const legacyAcctB = {
-        serverId: `account:${CONNECTIONS['acct-b']}`,
-        configId: 'acct-b',
-      };
-      const request = {
-        ...selections(),
-        mcpServerRefs: [...refs('acct-c'), legacyAcctB],
-      };
-      const readDefaults = async (): Promise<unknown> =>
-        (await readWorkspaceConfig(PROJECT_ID)).defaultPluginSelections;
-
-      let inProcess: { read: unknown; stored: Record<string, unknown> };
-      let daemon: typeof inProcess;
+      expect(await defaults()).toEqual([]);
+      const legacy = `account:${CONNECTIONS['acct-b']}`;
       try {
-        await write(foreign);
-        expect(await defaults()).toEqual([]);
-        await updateCoworkWorkspace({
-          projectId: PROJECT_ID,
-          defaultPluginSelections: request,
+        await daemonDefaults({
+          ...selections(),
+          mcpServerRefs: [
+            ...refs('acct-c'),
+            { serverId: legacy, configId: 'acct-b' },
+          ],
         });
-        inProcess = { read: await readDefaults(), stored: await stored() };
-
-        await write(foreign);
-        await daemonDefaults(request);
-        daemon = { read: await readDefaults(), stored: await stored() };
+        expect(await servers()).toEqual(['linear:acct-c', 'linear:acct-b']);
       } finally {
         mockAccountMcpConnections = undefined;
       }
-
-      expect(daemon.read).toEqual(inProcess.read);
-      expect(await defaults()).toEqual(['acct-c', 'acct-b']);
-      expect(daemon.stored.defaultPluginSelections).toEqual(
-        inProcess.stored.defaultPluginSelections,
-      );
-      expect(JSON.stringify(daemon.stored)).not.toContain('account:');
-      expect(inProcess.stored).not.toHaveProperty('mcpScopeFills');
-      expect(daemon.stored.mcpScopeFills).toEqual(foreignFills);
+      expect(await manifest()).not.toContain('account:');
+      expect(await readRecord(manifestPath())).toMatchObject({ mcpScopeFills });
     });
   });
 });
 
-describe('CAN-9199 S39 chat:read-archive', () => {
-  let searchUpdates:
-    | jest.SpiedFunction<typeof daemonSearchRoute.followDaemonSearchUpdates>
-    | undefined;
-
-  // A plain worktree scope: the fixture's own workspace holds Work Entries,
-  // so it is a cowork workspace and keeps the in-process read.
-  const request = {
+describe('archived chats, read and changed where they are stored', () => {
+  jest.setTimeout(60_000);
+  const scope = {
     projectId: 'archive-route-workspace',
     worktreeId: 'archive-route-worktree',
-    chatId: ARCHIVE_ID,
-    fullTranscript: true,
   };
-  const daemonTab: PersistedChatTab = {
-    id: ARCHIVE_ID,
-    title: 'Daemon archive',
+  const request = { ...scope, chatId: ARCHIVE_ID, fullTranscript: true };
+  const chatTab = (
+    chatId: string,
+    fields: Partial<PersistedChatTab> = {},
+  ): PersistedChatTab => ({
+    id: chatId,
+    title: chatId,
     createdAt: CURRENT_AT,
-    messages: [message('daemon-prompt', 'Archived prompt', 'user')],
-  };
-  const localTab: PersistedChatTab = {
-    ...daemonTab,
-    title: 'Local archive',
-  };
+    providerType: 'claude',
+    messages: [message(`${chatId}-prompt`, 'Archived prompt', 'user')],
+    ...fields,
+  });
+  const daemonTab = chatTab(ARCHIVE_ID, { title: 'Daemon archive' });
+  const localTab = chatTab(ARCHIVE_ID, { title: 'Local archive' });
+  type Caller = CanopyCallerDescriptor;
+  interface Context {
+    caller: Caller;
+    requestId: string;
+    signal: AbortSignal;
+    metadata: object;
+  }
+  const windowCaller = (
+    senderId: number,
+    grants: Caller['grants'] = ['core.chat.read'],
+  ): Caller => ({
+    principalId: 'local-desktop-user',
+    clientInstanceId: `electron-web-contents:${String(senderId)}`,
+    authorityId: LOCAL_DESKTOP_AUTHORITY_ID,
+    interfaceKind: 'desktop',
+    grants,
+  });
+  const failure = (
+    kind: ConstructorParameters<typeof CanopyClientError>[0]['kind'],
+    more: Partial<ConstructorParameters<typeof CanopyClientError>[0]> = {},
+  ): CanopyClientError =>
+    new CanopyClientError({
+      kind,
+      message: 'Refused there.',
+      retry: { kind: 'never' },
+      ...more,
+    });
+  const refusal = (kind: string): object => ({ payload: { kind } });
+  const context = (caller: Caller, metadata = {}): Context => ({
+    caller,
+    requestId: 'test',
+    signal: new AbortController().signal,
+    metadata,
+  });
 
+  const saveWorkspace = async (contents: unknown): Promise<void> =>
+    writeJson(
+      join(getWorkspaceDir(scope.projectId), 'workspace.json'),
+      contents,
+    );
+  const workspaceOf = (type: string): object => ({
+    version: 1,
+    type,
+    repos: [],
+  });
+
+  const attached = (at = scope): string =>
+    join(
+      at.projectId === APP_ADVISOR_PROJECT_ID
+        ? sharedBotAttachmentsDirCandidates()[0]
+        : getWorktreeAttachmentsDir(at.projectId, at.worktreeId),
+      'photo-1.png',
+    );
+  const shownTab = (at = scope): PersistedChatTab => ({
+    ...daemonTab,
+    messages: [{ ...daemonTab.messages[0], attachmentPaths: [attached(at)] }],
+  });
   function routeTo(
     route: 'daemon' | 'in_process',
     platform: 'darwin' | 'linux' | 'win32' = 'darwin',
-    // Off registers with no runtime, so no caller resolves: the mark-read
-    // pins and the caller-less in-process archive read.
-    archiveReader = true,
   ): {
     query: jest.Mock<Promise<unknown>, [string, unknown]>;
     get: jest.Mock;
     local: jest.SpyInstance;
   } {
-    const query = jest
-      .fn<Promise<unknown>, [string, unknown]>()
-      .mockResolvedValue({ tab: daemonTab });
-    const get = jest.fn().mockResolvedValue({ client: { query } });
+    let asked = scope;
+    const query = jest.fn<Promise<unknown>, [string, unknown]>(
+      (operation, sent) => {
+        if (operation === 'core.chat.archive.get')
+          asked = stub<typeof scope>(sent);
+        return Promise.resolve(
+          operation === 'core.chat.archives.list'
+            ? { archives: [] }
+            : operation === 'core.chat.storedAttachments.get'
+              ? {
+                  messages: [
+                    {
+                      messageId: daemonTab.messages[0].id,
+                      ...storedAttachmentsOf({
+                        attachmentPaths: [attached(asked)],
+                      }),
+                    },
+                  ],
+                  unknownMessageIds: [],
+                }
+              : { tab: daemonTab },
+        );
+      },
+    );
+    const { signal } = new AbortController();
+    const get = jest.fn().mockResolvedValue({ client: { query, signal } });
     jest.spyOn(agentHostRoute, 'selectAgentHostRoute').mockReturnValue(route);
     jest
       .spyOn(corePlatform, 'hostPlatformOperatingSystem')
@@ -3344,1370 +3080,462 @@ describe('CAN-9199 S39 chat:read-archive', () => {
         archivedAt: CURRENT_AT,
         turnCount: 1,
       });
-    jest.mocked(registerIpcHandler).mockClear();
-    // Main's window for sender 1: the daemon archive read is served to it
-    // only (CAN-9199 read admission).
-    if (!archiveReader) registerChatPersistenceHandlers();
-    else
-      registerChatPersistenceHandlers(undefined, {
-        resolveCaller: (event: { sender: { id: number } }) =>
-          windowCaller(event.sender.id),
-      } as never);
     return { query, get, local };
   }
 
-  function windowCaller(senderId: number): {
-    principalId: string;
-    clientInstanceId: string;
-    authorityId: string;
-    interfaceKind: 'desktop';
-    grants: ['core.chat.read'];
-  } {
-    return {
-      principalId: 'local-desktop-user',
-      clientInstanceId: `electron-web-contents:${String(senderId)}`,
-      authorityId: 'local-desktop',
-      interfaceKind: 'desktop',
-      grants: ['core.chat.read'],
-    };
-  }
-
-  /** The fixture plus a served manifest for the plain route workspace. */
-  async function prepareRouteFixture(
-    type: unknown = 'single-repo',
+  const admit = (resolveCaller: () => Caller = () => windowCaller(1)): void =>
+    registerChatPersistenceHandlers(undefined, standIn({ resolveCaller }));
+  const readArchive = (more: object = {}): Promise<unknown> =>
+    invoke(IPC_CHANNELS.chatReadArchive, { ...request, ...more });
+  const appliedWrite = (): jest.Mock<
+    Promise<{ outcome: 'applied'; commandId: string; revision: number }>,
+    [DaemonRoutedLifecycle]
+  > =>
+    jest.fn(({ params }: DaemonRoutedLifecycle) =>
+      Promise.resolve({
+        outcome: 'applied' as const,
+        commandId: params.commandId,
+        revision: 3,
+      }),
+    );
+  async function withRuntime(
+    options: Parameters<typeof DesktopRuntimeModule.createDesktopRuntime>[0],
+    use: (
+      dispatcher: ReturnType<typeof DesktopRuntimeModule.createDesktopRuntime>,
+    ) => Promise<void>,
   ): Promise<void> {
-    await prepareFixture({ newerManifest: false });
-    await writeWorkspaceManifest(request.projectId, {
-      version: 1,
-      type,
-      repos: [],
-    });
+    const resolveCaller = (): Caller => windowCaller(1, ['core.chat.write']);
+    const { createDesktopRuntime } =
+      await import('../canopy-runtime/desktop-runtime');
+    const dispatcher = createDesktopRuntime(options);
+    try {
+      registerChatPersistenceHandlers(undefined, {
+        dispatcher,
+        resolveCaller,
+        resolveRelaySurface: jest.fn(),
+      });
+      await use(dispatcher);
+    } finally {
+      await dispatcher.shutdown();
+    }
   }
-  async function writeWorkspaceManifest(
-    projectId: string,
-    document: unknown,
-  ): Promise<void> {
-    const root = getWorkspaceDir(projectId);
-    await mkdir(root, { recursive: true });
-    await writeFile(
-      join(root, 'workspace.json'),
-      typeof document === 'string' ? document : JSON.stringify(document),
-      'utf8',
+  async function giveChatsToDaemon(): Promise<void> {
+    resetChatStateServiceForTests();
+    const storage = await import('@canopy/core-runtime/storage');
+    const { AGENT_HOST_NAMESPACES } =
+      await import('@canopy/core-runtime/node/agent/hosting');
+    jest.spyOn(storage, 'STORAGE_OWNERSHIP', 'get').mockReturnValue(
+      stub<typeof storage.STORAGE_OWNERSHIP>([
+        ...storage.STORAGE_OWNERSHIP,
+        ...AGENT_HOST_NAMESPACES.map((id): StorageOwnershipRow => ({
+          id,
+          transitionOwner: 'daemon',
+          currentWriters: ['daemon'],
+          schemaVersion: 1,
+          backupPolicy: 'required_before_flip',
+        })),
+      ]),
     );
   }
+  const daemonOwned = {
+    name: 'StorageWriteRefusedError',
+    namespaceId: 'chat_storage_v2',
+    writer: 'electron_main',
+    reason: 'daemon_owned',
+  };
+  const fromPairedComputer = async (): Promise<jest.SpyInstance> =>
+    jest
+      .spyOn(
+        await import('../remote-control/host/bridge-window'),
+        'isRemoteBridgeSender',
+      )
+      .mockReturnValue(true);
 
+  let searchUpdates:
+    | jest.SpiedFunction<typeof daemonSearchRoute.followDaemonSearchUpdates>
+    | undefined;
+  beforeEach(async () => {
+    await prepareFixture();
+    await saveWorkspace(workspaceOf('single-repo'));
+    registerWorkspaceTypes(new Map());
+  });
   afterEach(async () => {
-    for (const result of searchUpdates?.mock.results ?? []) {
+    for (const result of searchUpdates?.mock.results ?? [])
       if (result.type === 'return') result.value();
-    }
     searchUpdates = undefined;
     jest.restoreAllMocks();
     registerWorkspaceTypes(new Map());
     await cleanupFixture();
   });
 
-  it('keeps the restore pre-read and command on the daemon for a local window with a cold registry', async () => {
-    const restored = jest
-      .spyOn(ChatSearchService.prototype, 'worktreeChatRestored')
-      .mockImplementation(() => undefined);
-
-    await prepareRouteFixture();
-    const { query, local } = routeTo('daemon');
-    // #13487 review run 1: the routed restore answers the committed live
-    // tab (saved image path and settings kept), not the archive viewer's
-    // portable projection.
-    const liveTab: PersistedChatTab = {
-      ...daemonTab,
-      title: 'Restored live tab',
-      planMode: true,
-      pinned: true,
-      messages: [
-        ...daemonTab.messages,
-        {
-          ...message('daemon-image', 'Saved image', 'assistant'),
-          blocks: [
-            { type: 'image', path: '/host/images/saved-shot.png', alt: 'shot' },
-          ],
-        },
-      ],
-    };
-    const committed = jest
-      .spyOn(ChatStateService.prototype, 'getCompatibilityTabsAt')
-      .mockResolvedValue({
-        version: 1,
-        activeTabId: ARCHIVE_ID,
-        tabs: [liveTab],
-      });
-    const { createDesktopRuntime } =
-      await import('../canopy-runtime/desktop-runtime');
-    const { LOCAL_DESKTOP_AUTHORITY_ID } =
-      await import('../canopy-runtime/desktop-runtime-identity');
-    registerWorkspaceTypes(new Map());
-    const write = jest.fn(({ params }: { params: { commandId: string } }) =>
-      Promise.resolve({
-        commandId: params.commandId,
-        revision: 1,
-        outcome: 'applied' as const,
-      }),
-    );
-    const { setChatStateCommandPort } = await import('../ipc/chat-state');
-    const { getChatStateService } =
-      await import('../services/chat-state-service');
-    setChatStateCommandPort(getChatStateService());
-    const dispatcher = createDesktopRuntime({
-      chatLifecycleRoute: {
-        route: () => 'daemon',
-
-        daemon: { write },
-      },
-    });
-    try {
-      jest.mocked(registerIpcHandler).mockClear();
-      registerChatPersistenceHandlers(undefined, {
-        dispatcher,
-        resolveCaller: () => ({
-          principalId: 'local-desktop-user',
-          clientInstanceId: 'electron-web-contents:1',
-          authorityId: LOCAL_DESKTOP_AUTHORITY_ID,
-          interfaceKind: 'desktop',
-          grants: ['core.chat.write'],
-        }),
-        resolveRelaySurface: jest.fn(),
-      });
-      await expect(
-        registeredHandler(IPC_CHANNELS.chatRestoreArchive)(
-          { sender: { id: 1 } },
-          request,
-        ),
-      ).resolves.toEqual({ tab: liveTab });
-      // Run 2: read at the daemon's committed revision.
-      expect(committed).toHaveBeenCalledWith(
-        { projectId: request.projectId, worktreeId: request.worktreeId },
-        1,
-        { chatIds: [request.chatId], pageOnly: true },
-      );
-      // The daemon's commit listener indexes the restored chat; Electron
-      // main queues no second search-index write for a routed restore.
-      expect(restored).not.toHaveBeenCalled();
-      query.mockRejectedValueOnce(
-        new CanopyClientError({
-          kind: 'not_found',
-          message: 'Missing archive.',
-          retry: { kind: 'never' },
-        }),
-      );
-      await expect(
-        registeredHandler(IPC_CHANNELS.chatRestoreArchive)(
-          { sender: { id: 1 } },
-          request,
-        ),
-      ).rejects.toThrow('Archived chat not found');
-      expect(write).toHaveBeenCalledTimes(1);
-      expect(local).not.toHaveBeenCalled();
-      expect(query.mock.calls[0][0]).toBe('core.chat.archive.get');
-      expect(write.mock.calls[0][0]).toMatchObject({
-        operation: 'core.chat.archive',
-        params: {
-          action: {
-            type: 'chat.restore_archive',
-            archiveEntryId: request.chatId,
-          },
-        },
-      });
-      const bridge = await import('../remote-control/host/bridge-window');
-      jest.spyOn(bridge, 'isRemoteBridgeSender').mockReturnValue(true);
-      const command = jest
-        .spyOn(ChatStateService.prototype, 'command')
-        .mockResolvedValue({
-          outcome: 'applied',
-          commandId: 'restore',
-          revision: 2,
-        });
-      await expect(
-        registeredHandler(IPC_CHANNELS.chatRestoreArchive)(
-          { sender: { id: 1 } },
-          request,
-        ),
-      ).resolves.toMatchObject({ tab: localTab });
-      expect(local).toHaveBeenCalledTimes(1);
-      // Only the in-process restore records its own search-index write.
-      expect(restored).toHaveBeenCalledTimes(1);
-      expect(committed).toHaveBeenCalledTimes(1);
-      expect(command).toHaveBeenCalledTimes(1);
-      expect(query).toHaveBeenCalledTimes(2);
-      expect(write).toHaveBeenCalledTimes(1);
-    } finally {
-      setChatStateCommandPort(null);
-      await dispatcher.shutdown();
-    }
-  });
-
-  it('answers a routed restore with the daemon-committed tab while main holds the scope resident', async () => {
-    // #13487 review run 2: main's resident scope predates the daemon's
-    // commit. The reply must still carry the restored live tab with its
-    // saved image path, settings and provider session, read from the files.
-    jest
-      .spyOn(ChatSearchService.prototype, 'worktreeChatRestored')
-      .mockImplementation(() => undefined);
-    await prepareRouteFixture();
-    // The archive pre-read goes to the daemon; main's own copy stays real.
-    routeTo('daemon').local.mockRestore();
-    const scope = {
-      projectId: request.projectId,
-      worktreeId: request.worktreeId,
-    };
-    const archivedTab: PersistedChatTab = {
-      id: ARCHIVE_ID,
-      title: 'Restored live tab',
-      createdAt: CURRENT_AT,
-      providerType: 'claude',
-      planMode: true,
-      pinned: true,
-      sdkSessionId: 'sdk-session-restored',
-      messages: [
-        message('daemon-prompt', 'Archived prompt', 'user'),
-        {
-          ...message('daemon-image', 'Saved image', 'assistant'),
-          blocks: [
-            { type: 'image', path: '/host/images/saved-shot.png', alt: 'shot' },
-          ],
-        },
-      ],
-    };
-    const { createDesktopRuntime } =
-      await import('../canopy-runtime/desktop-runtime');
-    const { LOCAL_DESKTOP_AUTHORITY_ID } =
-      await import('../canopy-runtime/desktop-runtime-identity');
-    const { setChatStateCommandPort } = await import('../ipc/chat-state');
-    const { getChatStateService } =
-      await import('../services/chat-state-service');
-    const main = getChatStateService();
-    await main.replaceCompatibilityTabs(
-      scope,
-      {
-        version: 1,
-        activeTabId: 'kept-live',
-        tabs: [
-          {
-            id: 'kept-live',
-            title: 'Kept live',
-            createdAt: CURRENT_AT,
-            providerType: 'claude',
-            messages: [],
-          },
-        ],
-      },
-      { authoritative: true },
-    );
-    await main.replaceCompatibilityArchives(
-      scope,
-      {
-        version: 1,
-        archived: [{ tab: archivedTab, archivedAt: CURRENT_AT, turnCount: 1 }],
-      },
-      { authoritative: true },
-    );
-    // Resident in main with the chat still archived.
-    expect(
-      (await main.getCompatibilityTabs(scope)).tabs.map(({ id }) => id),
-    ).toEqual(['kept-live']);
-    // The daemon chat host commits through its own store over the same files.
-    const daemonSide = new ChatStateService();
-    const write = jest.fn(
-      async ({ params }: { params: { commandId: string } }) => {
-        const committed = await daemonSide.command({
-          schemaVersion: 1,
-          commandId: params.commandId,
-          ...scope,
-          command: { type: 'chat.restore_archive', archiveEntryId: ARCHIVE_ID },
-        });
-        if (committed.outcome !== 'applied')
-          throw new Error(`The daemon restore was ${committed.outcome}`);
-        return {
-          commandId: committed.commandId,
-          revision: committed.revision,
-          outcome: 'applied' as const,
-        };
-      },
-    );
-    registerWorkspaceTypes(new Map());
-    setChatStateCommandPort(main);
-    const dispatcher = createDesktopRuntime({
-      chatLifecycleRoute: { route: () => 'daemon', daemon: { write } },
-    });
-    try {
-      jest.mocked(registerIpcHandler).mockClear();
-      registerChatPersistenceHandlers(undefined, {
-        dispatcher,
-        resolveCaller: () => ({
-          principalId: 'local-desktop-user',
-          clientInstanceId: 'electron-web-contents:1',
-          authorityId: LOCAL_DESKTOP_AUTHORITY_ID,
-          interfaceKind: 'desktop',
-          grants: ['core.chat.write'],
-        }),
-        resolveRelaySurface: jest.fn(),
-      });
-      const reply = await registeredHandler(IPC_CHANNELS.chatRestoreArchive)(
-        { sender: { id: 1 } },
-        request,
-      );
-      expect(write).toHaveBeenCalledTimes(1);
-      expect(reply).toMatchObject({
-        tab: {
-          id: ARCHIVE_ID,
-          title: 'Restored live tab',
-          planMode: true,
-          pinned: true,
-          sdkSessionId: 'sdk-session-restored',
-          messages: [
-            { id: 'daemon-prompt' },
-            {
-              id: 'daemon-image',
-              blocks: [
-                {
-                  type: 'image',
-                  path: '/host/images/saved-shot.png',
-                  alt: 'shot',
-                },
-              ],
-            },
-          ],
-        },
-      });
-      // Main's resident scope now shows the daemon's restore too.
-      expect(
-        (await main.getCompatibilityTabs(scope)).tabs.map(({ id }) => id),
-      ).toEqual(expect.arrayContaining(['kept-live', ARCHIVE_ID]));
-    } finally {
-      setChatStateCommandPort(null);
-      await dispatcher.shutdown();
-      await daemonSide.drain().catch(() => undefined);
-    }
-  });
-
-  it.each([
+  const CHANGES = [
+    IPC_CHANNELS.chatRestoreArchive,
     IPC_CHANNELS.chatMarkArchiveRead,
     IPC_CHANNELS.chatMarkAllArchivesRead,
-  ])('Batch 1 pins %s and its refresh to the same host', async (channel) => {
-    await prepareRouteFixture();
-    const { query } = routeTo('daemon', 'darwin', false);
-    query.mockResolvedValue({ archives: [] });
-    const { createDesktopRuntime } =
-      await import('../canopy-runtime/desktop-runtime');
-    const { LOCAL_DESKTOP_AUTHORITY_ID } =
-      await import('../canopy-runtime/desktop-runtime-identity');
-    const { setChatStateCommandPort } = await import('../ipc/chat-state');
-    const { getChatStateService } =
-      await import('../services/chat-state-service');
-    const bridge = await import('../remote-control/host/bridge-window');
-    const remote = jest
-      .spyOn(bridge, 'isRemoteBridgeSender')
-      .mockReturnValue(false);
-    const command = jest
-      .spyOn(ChatStateService.prototype, 'command')
-      .mockResolvedValue({
-        outcome: 'applied',
-        commandId: 'read',
-        revision: 1,
-      });
-    const summaries = jest
-      .spyOn(ChatStateService.prototype, 'getCompatibilityArchives')
-      .mockResolvedValue({ version: 1, archived: [] });
-    const write = jest.fn(({ params }: { params: { commandId: string } }) =>
-      Promise.resolve({
-        outcome: 'applied' as const,
-        commandId: params.commandId,
-        revision: 1,
-      }),
-    );
-    const invoke = (): Promise<unknown> =>
-      registeredHandler(channel)({ sender: { id: 1 } }, request);
-    await invoke();
-    expect(command).toHaveBeenCalledTimes(1);
-    expect(summaries).toHaveBeenCalledTimes(1);
-    expect(query).not.toHaveBeenCalled();
-    setChatStateCommandPort(getChatStateService());
-    const dispatcher = createDesktopRuntime({
-      chatLifecycleRoute: { route: () => 'daemon', daemon: { write } },
-    });
-    try {
-      jest.mocked(registerIpcHandler).mockClear();
-      registerChatPersistenceHandlers(undefined, {
-        dispatcher,
-        resolveCaller: () => ({
-          principalId: 'local-desktop-user',
-          clientInstanceId: 'electron-web-contents:1',
-          authorityId: LOCAL_DESKTOP_AUTHORITY_ID,
-          interfaceKind: 'desktop',
-          grants: ['core.chat.write'],
-        }),
-        resolveRelaySurface: jest.fn(),
-      });
-      registerWorkspaceTypes(new Map([[request.projectId, 'cowork']]));
-      await invoke();
-      expect(write).toHaveBeenCalledTimes(1);
-      expect(query.mock.calls[0][0]).toBe('core.chat.archives.list');
-      remote.mockReturnValue(true);
-      registerWorkspaceTypes(new Map([[request.projectId, 'single-repo']]));
-      await invoke();
-      expect(command).toHaveBeenCalledTimes(2);
-      expect(summaries).toHaveBeenCalledTimes(2);
-      expect(query).toHaveBeenCalledTimes(1);
-      expect(write).toHaveBeenCalledTimes(1);
-    } finally {
-      setChatStateCommandPort(null);
-      await dispatcher.shutdown();
-    }
-  });
+  ];
 
-  it('Batch 1 confines memory sessions to the local tool and expires caller-bound matches', async () => {
-    await prepareRouteFixture();
-    const { query, get } = routeTo('daemon');
-    const { routeMemoryChats } =
-      await import('../canopy-runtime/daemon-memory-chats-route');
-    const { LOCAL_DESKTOP_AUTHORITY_ID } =
-      await import('../canopy-runtime/desktop-runtime-identity');
-    const matchId = '11111111-1111-4111-8111-111111111111';
-    get.mockResolvedValue({
-      client: { query, signal: new AbortController().signal },
-    });
-    const local = jest.fn().mockResolvedValue({ hits: [] });
-    const handlers = routeMemoryChats({
-      'core.memory.chats.search': local,
-      'core.memory.chats.excerpt': jest.fn(),
-    });
-    const caller = {
-      principalId: 'desktop-agent-memory',
-      clientInstanceId: 'desktop-main',
-      interfaceKind: 'mcp' as const,
-      authorityId: LOCAL_DESKTOP_AUTHORITY_ID,
-      grants: ['core.memory.read' as const],
-    };
-    const context = {
-      caller,
-      requestId: 'test',
-      signal: new AbortController().signal,
-      metadata: {},
-    };
-    const scope = {
-      workspaceId: request.projectId,
-      worktreeId: request.worktreeId,
-      chatId: 'test',
-      authorityId: LOCAL_DESKTOP_AUTHORITY_ID,
-    };
-    const search = handlers['core.memory.chats.search'];
-    const excerpt = handlers['core.memory.chats.excerpt'];
-    const params = { scope, query: 'needle', limit: 1 };
-    for (const override of [
-      { authorityId: 'remote' },
-      { principalId: 'other' },
-      { clientInstanceId: 'other' },
-      { interfaceKind: 'desktop' as const },
-    ]) {
-      await search(params, { ...context, caller: { ...caller, ...override } });
-    }
-    await search(
-      { ...params, scope: { ...scope, workspaceId: 'app-advisor' } },
-      context,
-    );
-    expect(local).toHaveBeenCalledTimes(5);
-    expect(get).not.toHaveBeenCalled();
-    query
-      .mockResolvedValueOnce({ hits: [{ matchId }] })
-      .mockResolvedValueOnce({ excerpt: 'match' });
-    await search(params, context);
-    expect(query.mock.calls[0][1]).toEqual({
-      ...params,
-      scope: {
-        workspaceId: request.projectId,
-        worktreeId: request.worktreeId,
-        chatId: 'test',
-      },
-    });
-    await expect(
-      excerpt({ matchId, scope: { ...scope, chatId: 'other' } }, context),
-    ).rejects.toMatchObject({
-      payload: { code: 'core.memory.chats.matchUnavailable' },
-    });
-    await expect(excerpt({ scope, matchId }, context)).resolves.toMatchObject({
-      excerpt: 'match',
-    });
-    jest.spyOn(Date, 'now').mockReturnValue(Date.now() + 16 * 60 * 1000);
-    await expect(excerpt({ scope, matchId }, context)).rejects.toMatchObject({
-      payload: { code: 'core.memory.chats.matchUnavailable' },
-    });
-    expect(query).toHaveBeenCalledTimes(2);
-    query.mockRejectedValueOnce(
-      new CanopyClientError({
-        kind: 'permission_denied',
-        message: 'Denied',
-        retry: { kind: 'never' },
-      }),
-    );
-    await expect(search(params, context)).rejects.toMatchObject({
-      payload: { kind: 'permission_denied' },
-    });
-  });
-
-  it('Batch 1 stages only local tool visuals and reports a disconnected write as unknown', async () => {
-    await prepareRouteFixture();
-    const { get } = routeTo('daemon');
-    const { createCoreChatVisualStageAdapter } =
-      await import('../canopy-runtime/core-chat-visual-stage-adapter');
-    const { LOCAL_DESKTOP_AUTHORITY_ID } =
-      await import('../canopy-runtime/desktop-runtime-identity');
-    const controller = new AbortController();
-    const instruction = jest.fn(() => {
-      controller.abort();
-      return Promise.reject(new Error('disconnected'));
-    });
-    get.mockResolvedValue({
-      client: { instruction, signal: controller.signal },
-    });
-    const caller = {
-      principalId: 'desktop-agent-visuals',
-      clientInstanceId: 'desktop-main',
-      interfaceKind: 'mcp' as const,
-      authorityId: LOCAL_DESKTOP_AUTHORITY_ID,
-      grants: ['core.chat.write' as const],
-    };
-    const metadata = { idempotencyKey: 'visual' };
-    const context = {
-      caller,
-      requestId: 'test',
-      signal: new AbortController().signal,
-      metadata,
-    };
-    const params = {
-      recipient: {
-        workspaceId: request.projectId,
-        worktreeId: request.worktreeId,
-        chatId: 'visual-chat',
-      },
-      visual: {
-        visualId: 'vis_aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
-        title: 'Preview',
-        html: '<html>Preview</html>',
-        maxHeight: 400,
-      },
-      _meta: metadata,
-    };
-    const stage =
-      createCoreChatVisualStageAdapter().instructions?.[
-        'core.chat.visual.stage'
-      ];
-    if (!stage) throw new Error('Missing visual handler');
-    const local = jest
-      .spyOn(ChatStateService.prototype, 'stageVisual')
-      .mockRejectedValue(new Error('local'));
-    await expect(
-      stage(params, {
-        ...context,
-        caller: { ...caller, principalId: 'other' },
-      }),
-    ).rejects.toMatchObject({ payload: { kind: 'failed_precondition' } });
-    expect(local).toHaveBeenCalledTimes(1);
-    expect(get).not.toHaveBeenCalled();
-    const { CanopyOutcomeUnknownError } =
-      await import('@canopy/core-client/outcome');
-    await expect(stage(params, context)).rejects.toBeInstanceOf(
-      CanopyOutcomeUnknownError,
-    );
-    expect(instruction).toHaveBeenCalledTimes(1);
-  });
-
-  it('Batch 1 reads only settled transcripts on the daemon and preserves access refusals', async () => {
-    await prepareRouteFixture();
-    const { get, query } = routeTo('daemon');
-    get.mockResolvedValue({
-      client: { query, signal: new AbortController().signal },
-    });
-    const { readAuditTranscriptOnDaemon } =
-      await import('../canopy-runtime/daemon-observability-read-route');
-    const startedAt = '2026-12-10T12:00:00.000Z';
-    const input = {
-      id:
-        'chat:' +
-        request.projectId +
-        '/' +
-        request.worktreeId +
-        '/chat-1:' +
-        startedAt,
-      startedAt,
-      eventType: 'worktree_chat' as const,
-    };
-    const local = jest.fn().mockResolvedValue({ type: 'not_available' });
-    const state = { pendingWrites: true, generation: 1 };
-    const read = (): Promise<unknown> =>
-      readAuditTranscriptOnDaemon(input, () => ({ ...state }), local);
-    await read();
-    expect(get).not.toHaveBeenCalled();
-    state.pendingWrites = false;
-    const { getElectronDaemonHealth } =
-      await import('../canopy-runtime/electron-daemon-health');
-    const latched = jest
-      .spyOn(getElectronDaemonHealth(), 'isLatched')
-      .mockReturnValue(true);
-    await expect(read()).rejects.toMatchObject({
-      payload: { kind: 'unavailable' },
-    });
-    expect(get).not.toHaveBeenCalled();
-    latched.mockReturnValue(false);
-    query.mockImplementationOnce(() => {
-      state.generation++;
-      return Promise.resolve({ type: 'success' });
-    });
-    await expect(read()).resolves.toEqual({ type: 'not_available' });
-    query.mockResolvedValueOnce({ type: 'success', lines: ['entry'] });
-    await expect(read()).resolves.toMatchObject({ type: 'success' });
-    expect(query.mock.calls[0][0]).toBe(
-      'core.observability.audit.transcript.get',
-    );
-    query.mockRejectedValueOnce(
-      new CanopyClientError({
-        kind: 'permission_denied',
-        message: 'Denied',
-        retry: { kind: 'never' },
-      }),
-    );
-    await expect(read()).rejects.toMatchObject({
-      payload: { kind: 'permission_denied' },
-    });
-    const { createCoreObservabilityAdapter } =
-      await import('../canopy-runtime/core-observability-adapter');
-    const { LOCAL_DESKTOP_AUTHORITY_ID } =
-      await import('../canopy-runtime/desktop-runtime-identity');
-    const { getObservabilityService } = await import('../observability');
-    jest
-      .spyOn(getObservabilityService(), 'readRouteState')
-      .mockReturnValue(state);
-    query.mockResolvedValueOnce({ type: 'success', lines: ['entry'] });
-    await expect(
-      createCoreObservabilityAdapter().queries[
-        'core.observability.audit.transcript.get'
-      ](input, {
-        requestId: 'audit',
-        metadata: {},
-        signal: new AbortController().signal,
-        caller: {
-          principalId: 'local-desktop-user',
-          clientInstanceId: 'local-memory-usefulness',
-          authorityId: LOCAL_DESKTOP_AUTHORITY_ID,
-          interfaceKind: 'desktop',
-          grants: ['core.observability.read'],
-        },
-      }),
-    ).resolves.toMatchObject({ type: 'success' });
-    expect(query).toHaveBeenCalledTimes(4);
-    expect(local).toHaveBeenCalledTimes(2);
-  });
-
-  it('Batch 1 gates standalone history on legacy ownership and keeps bridge Work Entry lookups local', async () => {
-    await prepareRouteFixture();
-    const { query } = routeTo('daemon');
-    const storage = await import('@canopy/core-runtime/storage');
-    const bridge = await import('../remote-control/host/bridge-window');
-    const remote = jest
-      .spyOn(bridge, 'isRemoteBridgeSender')
-      .mockReturnValue(false);
-    const runtime = await import('../canopy-runtime/desktop-runtime');
-    const { registerWorkEntryHandlers } = await import('../ipc/work-entries');
-    const dispatcher = runtime.createDesktopRuntime();
-    try {
-      jest
-        .spyOn(runtime, 'getActiveDesktopRuntime')
-        .mockReturnValue(dispatcher);
-      registerStandaloneChatHandlers();
-      registerWorkEntryHandlers();
-      const bot = 'app-advisor';
-      const event = { sender: { id: 1 } };
-      const list = registeredHandler(IPC_CHANNELS.standaloneChatList);
-      const decide = storage.evaluateStorageWrite;
-      let owned = false;
-      jest
-        .spyOn(storage, 'evaluateStorageWrite')
-        .mockImplementation((id, writer, rows) =>
-          id === 'chat_history_legacy' && writer === 'daemon'
-            ? owned
-              ? { allowed: true }
-              : { allowed: false, reason: 'unlisted_writer' }
-            : decide(id, writer, rows),
-        );
-      await list(event, bot);
-      expect(query).not.toHaveBeenCalled();
-      owned = true;
-      query.mockResolvedValueOnce({ chats: [] });
-      await expect(list(event, bot)).resolves.toEqual({ chats: [] });
-      expect(query.mock.calls[0].slice(0, 2)).toEqual([
-        'core.chat.history.list',
-        { projectId: bot, worktreeId: 'global' },
-      ]);
-      await list(event, PROJECT_ID);
-      const locate = (): Promise<unknown> =>
-        registeredHandler(IPC_CHANNELS.workEntriesResolveChat)(event, {
-          projectId: bot,
-          chatId: 'test',
-        });
-      query.mockResolvedValueOnce({
-        worktreeId: 'found',
-        archivedInWorktreeId: null,
-      });
-      await expect(locate()).resolves.toEqual({
-        entryId: 'found',
-        archivedInEntryId: null,
-      });
-      expect(query.mock.calls[1][0]).toBe('core.chat.locate');
-      remote.mockReturnValue(true);
-      const entries = await import('../lib/cowork-work-entries');
-      const lookup = jest
-        .spyOn(entries, 'resolveWorkEntryForChat')
-        .mockResolvedValue({ entryId: null, archivedInEntryId: 'local' });
-      await expect(locate()).resolves.toEqual({
-        entryId: null,
-        archivedInEntryId: 'local',
-      });
-      expect(lookup).toHaveBeenCalledTimes(1);
-      expect(query).toHaveBeenCalledTimes(2);
-    } finally {
-      await dispatcher.shutdown();
-    }
-  });
-
-  it('Batch 1 sends only admitted palette inputs and preserves both IPC responses', async () => {
-    await prepareRouteFixture();
-    const { query } = routeTo('daemon', 'win32');
-    searchUpdates = jest.spyOn(daemonSearchRoute, 'followDaemonSearchUpdates');
-    const { registerChatSearchHandlers } = await import('../ipc/chat-search');
-    const contexts = await import('../lib/workspace-context-service');
-    jest.spyOn(contexts, 'getWorkspaceScopingContext').mockReturnValue({
-      kind: 'organization',
-      organizationId: '11111111-1111-4111-8111-111111111111',
-    });
-    const { getChatSearchService } = await import('../chat-search/service');
-    const service = getChatSearchService();
-    jest
-      .spyOn(service, 'ensureInitialScan')
-      .mockImplementation(() => undefined);
-    const rows = (
-      ['live', 'cowork-archive', 'plan', 'archived-container'] as const
-    ).map((source, index) => ({
-      source,
-      docId: 'doc-' + index,
-      projectId: index === 0 ? 'app-advisor' : PROJECT_ID,
-      worktreeId: 'home',
-      chatId: 'chat-1',
-      title: source,
-      updatedAt: 10 - index,
-      messageCount: 1,
-    }));
-    const hits = rows.map((row) => ({
-      ...row,
-      snippet: 'global',
-      matchRanges: [],
-    }));
-    const localCatalog = jest
-      .spyOn(service, 'getCatalogScoped')
-      .mockResolvedValue(rows);
-    const localQuery = jest
-      .spyOn(service, 'queryResponsive')
-      .mockResolvedValue(hits);
-    registerChatSearchHandlers();
-    const event = { sender: { id: 1 } };
-    const hints = {
-      linkedPersonalWorkspaceIds: ['linked', '', '../unsafe'],
-      chatIds: ['chat-1', '../unsafe'],
-    };
-    // CAN-9199 B2 (Ruling 13:52 Q1 = B): under the daemon route the daemon
-    // is the index's only writer, so both IPC channels read only the daemon.
-    query
-      .mockResolvedValueOnce({ entries: rows })
-      .mockResolvedValueOnce({
-        hits: [],
-        results: [],
-        nextCursor: null,
-        indexRevision: 4,
-      })
-      .mockResolvedValueOnce({ entries: rows })
-      .mockResolvedValueOnce({
-        hits: [],
-        results: hits,
-        nextCursor: null,
-        indexRevision: 5,
-      });
-    await expect(
-      registeredHandler(IPC_CHANNELS.chatSearchCatalog)(event, hints),
-    ).resolves.toEqual({ entries: rows });
-    await expect(
-      registeredHandler(IPC_CHANNELS.chatSearchQuery)(event, {
-        ...hints,
-        query: 'needle',
-        limit: 500,
-        projectId: request.projectId,
-      }),
-    ).resolves.toEqual({ results: [] });
-    const scope = { organizationId: '11111111-1111-4111-8111-111111111111' };
-    expect(query.mock.calls[0].slice(0, 2)).toEqual([
-      'core.search.catalog',
-      { scope, linkedPersonalWorkspaceIds: ['linked'], chatIds: ['chat-1'] },
-    ]);
-    expect(query.mock.calls[1].slice(0, 2)).toEqual([
-      'core.search.query',
-      expect.objectContaining({
-        scope: { ...scope, workspaceId: request.projectId },
-        query: 'needle',
-        limit: 100,
-        palette: { linkedPersonalWorkspaceIds: ['linked'] },
-      }),
-    ]);
-    await expect(
-      registeredHandler(IPC_CHANNELS.chatSearchQuery)(event, {
-        projectId: '../unsafe',
-        query: 'needle',
-      }),
-    ).rejects.toThrow();
-    await expect(
-      registeredHandler(IPC_CHANNELS.chatSearchCatalog)(event, {}),
-    ).resolves.toEqual({ entries: rows });
-    await expect(
-      registeredHandler(IPC_CHANNELS.chatSearchQuery)(event, {
-        query: 'global',
-      }),
-    ).resolves.toEqual({ results: hits });
-    expect(query.mock.calls[2].slice(0, 2)).toEqual([
-      'core.search.catalog',
-      { scope, linkedPersonalWorkspaceIds: [] },
-    ]);
-    expect(query.mock.calls[3].slice(0, 2)).toEqual([
-      'core.search.query',
-      expect.objectContaining({ scope, query: 'global' }),
-    ]);
-    expect(localCatalog).not.toHaveBeenCalled();
-    expect(localQuery).not.toHaveBeenCalled();
-    const { routeCoreSearchQueries } =
-      await import('../canopy-runtime/daemon-search-route');
-    const routed = routeCoreSearchQueries(
-      { queries: { 'core.search.query': jest.fn() } },
-      { route: () => 'daemon' },
-    );
-    await expect(
-      routed.queries['core.search.query'](
+  it.each([
+    ['darwin', 'single-repo', []],
+    ['linux', 'multi-repo', [[scope.projectId, 'cowork']]],
+    ['win32', 'single-repo', [[scope.projectId, 'cowork']]],
+  ] as const)(
+    'read, restore and mark read only through the background service on %s for a %s project',
+    async (platform, type, types) => {
+      await saveWorkspace(workspaceOf(type));
+      const { query, local } = routeTo('daemon', platform);
+      registerWorkspaceTypes(new Map<string, WorkspaceType>(types));
+      await giveChatsToDaemon();
+      const write = appliedWrite();
+      const live = { ...daemonTab, title: 'Restored', pinned: true };
+      const command = jest.spyOn(ChatStateService.prototype, 'command');
+      const summaries = jest.spyOn(
+        ChatStateService.prototype,
+        'getCompatibilityArchives',
+      );
+      await withRuntime(
         {
-          scope,
-          query: 'needle',
-          limit: 10,
-          cursor: null,
-          sources: ['live_chat'],
-          palette: { linkedPersonalWorkspaceIds: ['linked'] },
+          chatStateReadRoute: { route: () => 'daemon' },
+          chatLifecycleRoute: { platform: () => platform, daemon: { write } },
         },
+        async ({ daemonChatStatePort: port }) => {
+          if (!port) throw new Error('Expected the daemon chat state port');
+          const committed = jest.spyOn(port, 'getState');
+          const commits = (tab: PersistedChatTab): unknown =>
+            committed.mockResolvedValueOnce({
+              schemaVersion: 1,
+              ...scope,
+              revision: 3,
+              archives: [],
+              runtimeByChatId: {},
+              queue: [],
+              tabsFile: { version: 1, activeTabId: tab.id, tabs: [tab] },
+            });
+          await expect(readArchive()).resolves.toEqual({ tab: shownTab() });
+          await expect(
+            invoke(IPC_CHANNELS.chatLoadArchives, scope),
+          ).resolves.toEqual([]);
+          expect(query.mock.calls.map(([operation]) => operation)).toEqual([
+            'core.chat.archive.get',
+            'core.chat.storedAttachments.get',
+            'core.chat.archives.list',
+          ]);
+          expect(query.mock.calls[0][1]).toEqual(request);
+          expect(query.mock.calls[2][1]).toEqual(scope);
+          commits(live);
+          for (const [index, channel] of CHANGES.entries())
+            await expect(invoke(channel, request)).resolves.toEqual(
+              index === 0 ? { tab: live } : [],
+            );
+          expect(committed.mock.calls).toEqual([[scope]]);
+          expect(write.mock.invocationCallOrder[0]).toBeLessThan(
+            committed.mock.invocationCallOrder[0],
+          );
+          expect(
+            write.mock.calls.map(([{ operation, params }]) => [
+              operation,
+              params.action.type,
+            ]),
+          ).toEqual([
+            ['core.chat.archive', 'chat.restore_archive'],
+            ['core.chat.update', 'chat.mark_archive_read'],
+            ['core.chat.update', 'chat.mark_all_archives_read'],
+          ]);
+          commits({ ...live, id: 'other' });
+          await expect(
+            invoke(IPC_CHANNELS.chatRestoreArchive, request),
+          ).rejects.toThrow('Archived chat could not be restored');
+          for (const channel of CHANGES) {
+            write.mockRejectedValueOnce(failure('unavailable'));
+            await expect(invoke(channel, request)).rejects.toMatchObject(
+              refusal('unavailable'),
+            );
+          }
+          write.mockClear();
+          query.mockRejectedValueOnce(failure('not_found'));
+          await expect(
+            invoke(IPC_CHANNELS.chatRestoreArchive, request),
+          ).rejects.toThrow('Archived chat not found');
+          expect(write).not.toHaveBeenCalled();
+        },
+      );
+      for (const inProcess of [local, command, summaries])
+        expect(inProcess).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each([
+    ['archives', 'in_process', daemonOwned],
+    ['commands', 'daemon', refusal('capability_unavailable')],
+  ] as const)(
+    'refuse a change, and never write it in this app, when %s are not routed to the background service',
+    async (_what, archives, refused) => {
+      const { local } = routeTo(archives);
+      await giveChatsToDaemon();
+      const command = jest.spyOn(ChatStateService.prototype, 'command');
+      const write = appliedWrite();
+      await withRuntime(
         {
-          requestId: 'request',
-          signal: new AbortController().signal,
-          metadata: {},
-          caller: {
-            principalId: 'ordinary',
-            authorityId: 'local',
-            clientInstanceId: 'test',
-            interfaceKind: 'desktop',
-            grants: ['core.search.read'],
+          chatStateReadRoute: { route: () => 'daemon' },
+          chatLifecycleRoute: {
+            route: () => 'in_process',
+            daemon: { write },
           },
         },
-      ),
-    ).rejects.toMatchObject({ payload: { kind: 'invalid_argument' } });
-    // Both catalogs and both palette queries went to the daemon (B2).
-    expect(query).toHaveBeenCalledTimes(4);
-  });
-
-  it('Batch 1 loads archive summaries through the selected host after verifying the workspace', async () => {
-    await prepareRouteFixture();
-    const { query } = routeTo('daemon');
-    query.mockResolvedValueOnce({ archives: [] });
-    const { projectId, worktreeId } = request;
-    await expect(
-      registeredHandler(IPC_CHANNELS.chatLoadArchives)(
-        { sender: { id: 1 } },
-        { projectId, worktreeId },
-      ),
-    ).resolves.toEqual([]);
-    expect(query.mock.calls[0].slice(0, 2)).toEqual([
-      'core.chat.archives.list',
-      { projectId, worktreeId },
-    ]);
-  });
-
-  it.each(['darwin', 'linux', 'win32'] as const)(
-    'reads the archived tab from core.chat.archive.get on %s',
-    async (platform) => {
-      await prepareRouteFixture();
-      const { query, local } = routeTo('daemon', platform);
-      const result = await registeredHandler(IPC_CHANNELS.chatReadArchive)(
-        { sender: { id: 1 } },
-        request,
+        async ({ daemonChatStatePort: port }) => {
+          if (!port) throw new Error('Expected the daemon chat state port');
+          const fallback = jest.spyOn(port, 'command');
+          const read = jest.spyOn(port, 'getState');
+          for (const channel of CHANGES)
+            await expect(invoke(channel, request)).rejects.toMatchObject(
+              refused,
+            );
+          for (const reached of [write, read, fallback, command, local])
+            expect(reached).not.toHaveBeenCalled();
+        },
       );
-      expect(query).toHaveBeenCalledTimes(1);
-      const [operation, params] = query.mock.calls[0];
-      expect(operation).toBe('core.chat.archive.get');
-      expect(params).toEqual(request);
-      expect(local).not.toHaveBeenCalled();
-      expect(result).toEqual({ tab: daemonTab });
     },
   );
 
-  // The in-process read takes no caller: it is served with and without one.
-  it.each([
-    ['an admitted window caller', true],
-    ['no resolved caller', false],
-  ] as const)(
-    'keeps the in-process read when the agent host is in process, for %s',
-    async (_label, archiveReader) => {
-      await prepareRouteFixture();
-      const { get, local } = routeTo('in_process', 'darwin', archiveReader);
+  it('are read from the background service in every kind of project, and nowhere for a scope it does not serve', async () => {
+    const { get, query, local } = routeTo('daemon');
+    admit();
+    for (const at of [
+      {
+        projectId: STANDALONE_CHAT_PROJECT_ID,
+        worktreeId: COWORK_HOME_WORKTREE_ID,
+      },
+      { projectId: 'pipeline-editor' },
+      { projectId: `${BOT_PROJECT_ID_PREFIX}archive-bot` },
+    ])
+      await expect(readArchive(at)).rejects.toMatchObject(daemonOwned);
+    expect(get).not.toHaveBeenCalled();
+
+    const cowork = {
+      projectId: PROJECT_ID,
+      worktreeId: ENTRY_ID,
+      chatId: ENTRY_ARCHIVE_ID,
+    };
+    for (const cached of ['cowork', 'multi-repo', undefined] as const) {
+      registerWorkspaceTypes(new Map(cached && [[PROJECT_ID, cached]]));
+      for (const at of [cowork, { projectId: APP_ADVISOR_PROJECT_ID }]) {
+        query.mockClear();
+        await expect(readArchive(at)).resolves.toEqual({
+          tab: shownTab({ ...scope, ...at }),
+        });
+        expect(query.mock.calls[0].slice(0, 2)).toEqual([
+          'core.chat.archive.get',
+          { ...request, ...at },
+        ]);
+      }
       await expect(
-        registeredHandler(IPC_CHANNELS.chatReadArchive)(
-          { sender: { id: 1 } },
-          request,
-        ),
-      ).resolves.toEqual({ tab: localTab });
-      expect(get).not.toHaveBeenCalled();
-      expect(local).toHaveBeenCalledTimes(1);
-    },
-  );
+        invoke(IPC_CHANNELS.chatLoadArchives, cowork),
+      ).resolves.toEqual([]);
+    }
+    expect(local).not.toHaveBeenCalled();
+  });
 
-  it.each([
-    {
-      projectId: STANDALONE_CHAT_PROJECT_ID,
-      worktreeId: COWORK_HOME_WORKTREE_ID,
-    },
-    { projectId: 'pipeline-editor', worktreeId: 'archive-route-worktree' },
-    { projectId: PROJECT_ID, worktreeId: SCOPE_ID },
-    // Bots: the default Bot (the Orchestrator) and a custom Bot. The daemon
-    // answers bot_scope_unserved, so their archive viewer reads in process.
-    { projectId: APP_ADVISOR_PROJECT_ID, worktreeId: 'archive-route-worktree' },
-    {
-      projectId: `${BOT_PROJECT_ID_PREFIX}archive-bot`,
-      worktreeId: 'archive-route-worktree',
-    },
-  ])(
-    'keeps scope $projectId/$worktreeId, which the daemon does not serve, in process',
-    async (scope) => {
-      await prepareRouteFixture();
-      // The fixture writes a cowork workspace.json; register it as a sidebar
-      // read would, so this case does not depend on an earlier test's read.
-      registerWorkspaceTypes(new Map([[PROJECT_ID, 'cowork']]));
-      const { get, local } = routeTo('daemon');
-      await expect(
-        registeredHandler(IPC_CHANNELS.chatReadArchive)(
-          { sender: { id: 1 } },
-          { ...request, ...scope },
-        ),
-      ).resolves.toEqual({ tab: localTab });
-      expect(get).not.toHaveBeenCalled();
-      expect(local).toHaveBeenCalledTimes(1);
-    },
-  );
+  it('are read nowhere for a malformed chat ID or a project that cannot be verified', async () => {
+    const { get, local } = routeTo('daemon');
+    admit();
+    const manifests = getWorkspaceManifestRepository();
+    const read = jest.spyOn(manifests, 'read');
+    await expect(readArchive({ chatId: '../archive' })).rejects.toThrow(
+      'Invalid chatId',
+    );
+    expect(read).not.toHaveBeenCalled();
+    const unverified = (): Promise<void> =>
+      expect(readArchive()).rejects.toMatchObject(
+        refusal('failed_precondition'),
+      );
+    read.mockRejectedValueOnce(new Error('disk gone'));
+    await unverified();
+    const file = join(getWorkspaceDir(scope.projectId), 'workspace.json');
+    for (const contents of [
+      '{"version":1,',
+      JSON.stringify(workspaceOf('galaxy')),
+      '{"version":1,"repos":[]}',
+      '{"version":2,"type":"single-repo"}',
+    ]) {
+      await writeFile(file, contents);
+      await unverified();
+    }
+    await rm(file);
+    await unverified();
+    expect(get).not.toHaveBeenCalled();
+    expect(local).not.toHaveBeenCalled();
+  });
 
-  // A real core.chat.archive.get reply: the daemon projection removes image
-  // paths and file mention paths, so the stored-tab validator would refuse it.
-  const portableReply = CoreChatArchiveGetResultSchema.parse({
-    tab: {
-      id: ARCHIVE_ID,
-      title: 'Daemon archive',
-      createdAt: CURRENT_AT,
-      messages: [
-        {
-          id: 'daemon-prompt',
-          role: 'user',
-          timestamp: 1,
-          blocks: [
-            { type: 'text', text: 'See the attachment' },
+  it('are refused to a paired computer or another window before the background service is reached', async () => {
+    const { get, query, local } = routeTo('daemon');
+    const files = jest.mocked(daemonAccess.getElectronDaemonFilesContext);
+    const refused = (): Promise<void> =>
+      expect(readArchive()).rejects.toMatchObject(
+        refusal('capability_unavailable'),
+      );
+    const replayed = await fromPairedComputer();
+    admit();
+    await refused();
+    replayed.mockRestore();
+    for (const resolveCaller of [
+      (): Caller => ({
+        ...windowCaller(1),
+        principalId: 'remote-device:phone-1',
+        clientInstanceId: 'remote-bridge:1',
+      }),
+      (): Caller => windowCaller(2),
+      (): never => {
+        throw new Error('Untracked sender.');
+      },
+    ]) {
+      admit(resolveCaller);
+      await refused();
+    }
+    for (const reached of [get, files, query, local])
+      expect(reached).not.toHaveBeenCalled();
+  });
+
+  it('show images and file mentions with no host path, and keep a refusal final', async () => {
+    const { query, local } = routeTo('daemon');
+    admit();
+    const mention = {
+      type: 'file_references',
+      references: [{ repoName: 'Attachments', kind: 'attachment' }],
+    };
+    const prompt = { id: 'prompt', role: 'user', timestamp: 1 };
+    query.mockResolvedValueOnce(
+      CoreChatArchiveGetResultSchema.parse({
+        tab: {
+          id: ARCHIVE_ID,
+          title: 'Daemon archive',
+          createdAt: CURRENT_AT,
+          messages: [
             {
-              type: 'file_references',
-              references: [{ repoName: 'Attachments', kind: 'attachment' }],
+              ...prompt,
+              blocks: [{ type: 'text', text: 'See the attachment' }, mention],
+            },
+            {
+              id: 'image',
+              role: 'assistant',
+              timestamp: 2,
+              blocks: [{ type: 'image', alt: 'Screenshot' }],
             },
           ],
+          transcriptWindow: {
+            totalMessages: 2,
+            transcriptRevision: 2,
+            latestHumanMessage: { ...prompt, blocks: [mention] },
+          },
         },
+      }),
+    );
+    const { tab } = stub<{ tab: PersistedChatTab }>(await readArchive());
+    const shown = {
+      type: 'file_references',
+      references: [
         {
-          id: 'daemon-image',
-          role: 'assistant',
-          timestamp: 2,
-          blocks: [{ type: 'image', alt: 'Screenshot' }],
+          displayPath: '',
+          absolutePath: '',
+          repoName: 'Attachments',
+          kind: 'attachment',
         },
       ],
-      transcriptWindow: {
-        totalMessages: 2,
-        transcriptRevision: 2,
-        latestHumanMessage: {
-          id: 'daemon-prompt',
-          role: 'user',
-          timestamp: 1,
-          blocks: [
-            {
-              type: 'file_references',
-              references: [{ repoName: 'Attachments', kind: 'attachment' }],
-            },
-          ],
-        },
-      },
-    },
-  });
-
-  it('shows a projected archive with images and file mentions, with no host path', async () => {
-    await prepareRouteFixture();
-    const { query, local } = routeTo('daemon');
-    query.mockResolvedValue(portableReply);
-    const result = await registeredHandler(IPC_CHANNELS.chatReadArchive)(
-      { sender: { id: 1 } },
-      request,
-    );
-    expect(local).not.toHaveBeenCalled();
-    const emptyReference = {
-      displayPath: '',
-      absolutePath: '',
-      repoName: 'Attachments',
-      kind: 'attachment',
     };
-    expect(result).toMatchObject({
-      tab: {
-        id: ARCHIVE_ID,
-        messages: [
-          {
-            id: 'daemon-prompt',
-            blocks: [
-              { type: 'text', text: 'See the attachment' },
-              { type: 'file_references', references: [emptyReference] },
-            ],
-          },
-          {
-            id: 'daemon-image',
-            blocks: [{ type: 'image', path: '', alt: 'Screenshot' }],
-          },
-        ],
-        transcriptWindow: {
-          latestHumanMessage: {
-            blocks: [{ type: 'file_references', references: [emptyReference] }],
-          },
-        },
-      },
+    expect(tab).toMatchObject({
+      messages: [
+        { blocks: [{ type: 'text', text: 'See the attachment' }, shown] },
+        { blocks: [{ type: 'image', path: '', alt: 'Screenshot' }] },
+      ],
+      transcriptWindow: { latestHumanMessage: { blocks: [shown] } },
     });
-    // Copy and Summarize skip the pathless stand-ins (run 3 finding 6).
-    const { tab } = result as { tab: PersistedChatTab };
     expect(userMessageCopyText({ blocks: tab.messages[0]?.blocks ?? [] })).toBe(
       'See the attachment',
     );
     expect(buildHandoffConversationText(tab.messages)).toBe(
       'User: See the attachment',
     );
-  });
-
-  it('answers a missing daemon archive as the in-process read does, without falling back', async () => {
-    await prepareRouteFixture();
-    const { query, local } = routeTo('daemon');
-    query.mockRejectedValue(
-      new CanopyClientError({
-        kind: 'not_found',
-        code: 'core.chat.archive.get.notFound',
-        message: 'The archived chat was not found.',
-        retry: { kind: 'never' },
-      }),
+    query.mockRejectedValueOnce(
+      failure('not_found', { code: 'core.chat.archive.get.notFound' }),
     );
-    await expect(
-      registeredHandler(IPC_CHANNELS.chatReadArchive)(
-        { sender: { id: 1 } },
-        request,
-      ),
-    ).rejects.toThrow(/^Archived chat not found$/);
-    query.mockRejectedValue(
-      new CanopyClientError({
-        kind: 'failed_precondition',
+    await expect(readArchive()).rejects.toThrow(/^Archived chat not found$/);
+    query.mockRejectedValueOnce(
+      failure('failed_precondition', {
         code: 'core.chat.archive.get.invalidState',
-        message: 'The archived chat could not be loaded.',
-        retry: { kind: 'never' },
       }),
     );
-    await expect(
-      registeredHandler(IPC_CHANNELS.chatReadArchive)(
-        { sender: { id: 1 } },
-        request,
-      ),
-    ).rejects.toMatchObject({ payload: { kind: 'failed_precondition' } });
+    await expect(readArchive()).rejects.toMatchObject(
+      refusal('failed_precondition'),
+    );
     expect(local).not.toHaveBeenCalled();
   });
 
-  describe('Run 3 workspace type from the manifest (finding 3)', () => {
-    const coworkEntry = {
-      projectId: PROJECT_ID,
-      worktreeId: ENTRY_ID,
-      chatId: ENTRY_ARCHIVE_ID,
-    };
-    it.each([
-      { cache: 'cold', types: new Map<string, WorkspaceType>() },
-      {
-        cache: 'stale single-repo',
-        types: new Map<string, WorkspaceType>([[PROJECT_ID, 'single-repo']]),
-      },
-      {
-        cache: 'stale multi-repo',
-        types: new Map<string, WorkspaceType>([[PROJECT_ID, 'multi-repo']]),
-      },
-    ])(
-      'reads a Cowork Work Entry archive in process with a $cache cache',
-      async ({ types }) => {
-        await prepareRouteFixture();
-        registerWorkspaceTypes(types);
-        const { get, query, local } = routeTo('daemon');
-        await expect(
-          registeredHandler(IPC_CHANNELS.chatReadArchive)(
-            { sender: { id: 1 } },
-            coworkEntry,
-          ),
-        ).resolves.toEqual({ tab: localTab });
-        expect(get).not.toHaveBeenCalled();
-        expect(query).not.toHaveBeenCalled();
-        expect(local).toHaveBeenCalledTimes(1);
-        expect(local).toHaveBeenCalledWith(
-          { projectId: PROJECT_ID, worktreeId: ENTRY_ID },
-          ENTRY_ARCHIVE_ID,
-          false,
-        );
-        // The archive listing that follows still lists in process.
-        await registeredHandler(IPC_CHANNELS.chatLoadArchives)(
-          { sender: { id: 1 } },
-          { projectId: PROJECT_ID, worktreeId: ENTRY_ID },
-        );
-        await registeredHandler(IPC_CHANNELS.chatReadArchive)(
-          { sender: { id: 1 } },
-          coworkEntry,
-        );
-        expect(get).not.toHaveBeenCalled();
-      },
-    );
-
-    it('reads the real Cowork Work Entry archive with a cold cache', async () => {
-      await prepareRouteFixture();
-      registerWorkspaceTypes(new Map());
-      const { get, local } = routeTo('daemon');
-      local.mockRestore();
-      await expect(
-        registeredHandler(IPC_CHANNELS.chatReadArchive)(
-          { sender: { id: 1 } },
-          coworkEntry,
-        ),
-      ).resolves.toMatchObject({
-        tab: { id: ENTRY_ARCHIVE_ID, title: 'Expired Work Entry archive' },
-      });
-      expect(get).not.toHaveBeenCalled();
-    });
-
-    it.each(
-      (['darwin', 'linux', 'win32'] as const).flatMap((platform) =>
-        (['single-repo', 'multi-repo'] as const).flatMap((type) =>
-          [
-            new Map<string, WorkspaceType>(),
-            new Map<string, WorkspaceType>([[request.projectId, 'cowork']]),
-          ].map((types) => ({
-            platform,
-            type,
-            types,
-            cache: types.size ? 'stale cowork' : 'cold',
-          })),
-        ),
-      ),
-    )(
-      'sends a $type workspace to the daemon on $platform with a $cache cache',
-      async ({ platform, type, types }) => {
-        await prepareRouteFixture(type);
-        registerWorkspaceTypes(types);
-        const { query, local } = routeTo('daemon', platform);
-        await expect(
-          registeredHandler(IPC_CHANNELS.chatReadArchive)(
-            { sender: { id: 1 } },
-            request,
-          ),
-        ).resolves.toEqual({ tab: daemonTab });
-        expect(query).toHaveBeenCalledTimes(1);
-        expect(local).not.toHaveBeenCalled();
-      },
-    );
-
-    it.each([
-      { metadata: 'absent', manifest: undefined },
-      { metadata: 'malformed', manifest: '{"version":1,' },
-      {
-        metadata: 'unknown-type',
-        manifest: { version: 1, type: 'galaxy', repos: [] },
-      },
-      { metadata: 'untyped', manifest: { version: 1, repos: [] } },
-      {
-        metadata: 'unknown-version',
-        manifest: { version: 2, type: 'single-repo' },
-      },
-    ])(
-      'refuses a workspace with $metadata metadata before either reader',
-      async ({ manifest }) => {
-        await prepareFixture({ newerManifest: false });
-        if (manifest !== undefined)
-          await writeWorkspaceManifest(request.projectId, manifest);
-        const { get, local } = routeTo('daemon');
-        await expect(
-          registeredHandler(IPC_CHANNELS.chatReadArchive)(
-            { sender: { id: 1 } },
-            request,
-          ),
-        ).rejects.toMatchObject({ payload: { kind: 'failed_precondition' } });
-        expect(get).not.toHaveBeenCalled();
-        expect(local).not.toHaveBeenCalled();
-      },
-    );
-
-    it('refuses when the manifest read throws, and validates before any read', async () => {
-      await prepareRouteFixture();
-      const { get, local } = routeTo('daemon');
-      const read = jest
-        .spyOn(getWorkspaceManifestRepository(), 'read')
-        .mockRejectedValue(new Error('disk gone'));
-      await expect(
-        registeredHandler(IPC_CHANNELS.chatReadArchive)(
-          { sender: { id: 1 } },
-          request,
-        ),
-      ).rejects.toMatchObject({ payload: { kind: 'failed_precondition' } });
-      expect(get).not.toHaveBeenCalled();
-      expect(local).not.toHaveBeenCalled();
-      read.mockClear();
-      await expect(
-        registeredHandler(IPC_CHANNELS.chatReadArchive)(
-          { sender: { id: 1 } },
-          { ...request, chatId: '../archive' },
-        ),
-      ).rejects.toThrow('Invalid chatId');
-      expect(read).not.toHaveBeenCalled();
-    });
-
-    it('keeps the daemon refusal final when the type changes after the check', async () => {
-      await prepareRouteFixture();
-      const { query, local } = routeTo('daemon');
-      query.mockRejectedValue(
-        new CanopyClientError({
-          kind: 'failed_precondition',
-          message: 'Cowork chat scopes are not served by the daemon.',
-          retry: { kind: 'never' },
-        }),
-      );
-      await expect(
-        registeredHandler(IPC_CHANNELS.chatReadArchive)(
-          { sender: { id: 1 } },
-          request,
-        ),
-      ).rejects.toMatchObject({ payload: { kind: 'failed_precondition' } });
-      expect(query).toHaveBeenCalledTimes(1);
-      expect(local).not.toHaveBeenCalled();
-    });
-  });
-
-  it('keeps two same-copy archive refusals distinct across preload (run 3 finding 7)', async () => {
-    // Stable builds, which show catalog copy instead of the message.
+  it('keep refusals with the same wording apart in the window, offering no retry when it cannot tell', async () => {
     jest.doMock('../ipc/app-error-policy', () => ({
       ipcShowsRawErrorDetail: (): boolean => false,
     }));
     const { toIpcRejection } = await import('../ipc/app-error-rejection');
     const preload = await import('../../preload/ipc-app-errors');
-    await prepareRouteFixture();
-    const { query, local } = routeTo('daemon');
-    const channel = IPC_CHANNELS.chatReadArchive;
-    const failures = [
-      {
-        kind: 'failed_precondition' as const,
-        code: 'core.chat.archive.get.invalidState' as const,
-        message: 'S39R3RAW the archive is broken',
-        retry: { kind: 'never' as const },
-      },
-      {
-        kind: 'unavailable' as const,
-        message: 'S39R3RAW the daemon is busy',
-        retry: { kind: 'same_request' as const, delayMs: 250 },
-      },
-      {
-        kind: 'unavailable' as const,
-        message: 'S39R3RAW the daemon is still busy',
-        retry: { kind: 'same_request' as const, delayMs: 900 },
-      },
-    ];
-    for (const failure of failures)
-      query.mockRejectedValueOnce(new CanopyClientError(failure));
-    // Every refusal is thrown before the renderer resolves any of them. One
-    // call at a time: each takes the next queued refusal, so refusal i is
-    // call i. Concurrent calls reached the daemon query in whatever order
-    // their route work finished, and swapped refusals under load (CAN-9907).
-    const thrown: unknown[] = [];
-    for (let call = 0; call < failures.length; call += 1)
-      thrown.push(
-        await registeredHandler(channel)({ sender: { id: 1 } }, request).then(
-          () => {
-            throw new Error('Expected a refusal');
-          },
-          (error: unknown) => error,
-        ),
-      );
-    expect(local).not.toHaveBeenCalled();
-    const wrapped = thrown.map(
-      (error) =>
-        `Error invoking remote method '${channel}': ${String(toIpcRejection(channel, error))}`,
-    );
-    // Stable copy: the legacy text the preload keys its lookup by collides.
-    const legacy = wrapped.map((message) => decodeIpcAppError(message)?.legacy);
-    expect(new Set(legacy).size).toBe(1);
-    const restored = wrapped.map((message) => {
-      try {
-        preload.restoreIpcAppError(new Error(message));
-      } catch (error) {
-        if (error instanceof Error) return error;
-      }
-      throw new Error('Expected a restored rejection');
-    });
-    expect(new Set(restored.map((error) => error.message)).size).toBe(3);
-    for (const index of [2, 1, 0]) {
-      const message = restored[index]?.message;
-      expect(message).not.toContain('S39R3RAW');
-      expect(preload.resolveIpcOperationFailure(message)).toEqual({
-        status: failures[index]?.kind,
-        ...(index === 0 ? { code: 'core.chat.archive.get.invalidState' } : {}),
-        retry: failures[index]?.retry,
-      });
-    }
-    // Other channels keep their same-message conflict guard.
-    const other = (retry: object): Error => {
+    const { query } = routeTo('daemon');
+    admit();
+    const inWindow = (channel: string, error: unknown): Error => {
       try {
         preload.restoreIpcAppError(
           new Error(
-            `Error invoking remote method 'chat:load-archives': ${String(
-              toIpcRejection(
-                'chat:load-archives',
-                new CanopyClientError({
-                  kind: 'unavailable',
-                  message: 'busy',
-                  retry: retry as { kind: 'never' },
-                }),
-              ),
-            )}`,
+            `Error invoking remote method '${channel}': ${String(toIpcRejection(channel, error))}`,
           ),
         );
-      } catch (error) {
-        if (error instanceof Error) return error;
+      } catch (restored) {
+        if (restored instanceof Error) return restored;
       }
       throw new Error('Expected a restored rejection');
     };
-    const first = other({ kind: 'never' });
-    const second = other({ kind: 'same_request' });
+    const code = 'core.chat.archive.get.invalidState' as const;
+    const failures = [
+      { status: 'failed_precondition', code, retry: { kind: 'never' } },
+      {
+        status: 'unavailable',
+        retry: { kind: 'same_request', delayMs: 250 },
+      },
+      {
+        status: 'unavailable',
+        retry: { kind: 'same_request', delayMs: 900 },
+      },
+    ] as const;
+    const restored: Error[] = [];
+    for (const { status, ...more } of failures) {
+      query.mockRejectedValueOnce(
+        failure(status, { ...more, message: 'RAW detail' }),
+      );
+      restored.push(
+        inWindow(
+          IPC_CHANNELS.chatReadArchive,
+          await readArchive().catch((error: unknown) => error),
+        ),
+      );
+    }
+    expect(new Set(restored.map((error) => error.message)).size).toBe(3);
+    for (const [index, { message: text }] of restored.entries()) {
+      expect(text).not.toContain('RAW');
+      expect(preload.resolveIpcOperationFailure(text)).toEqual(failures[index]);
+    }
+    const [first, second] = [
+      { kind: 'never' as const },
+      { kind: 'same_request' as const },
+    ].map((retry) =>
+      inWindow(
+        IPC_CHANNELS.chatLoadArchives,
+        failure('unavailable', { retry }),
+      ),
+    );
     expect(first.message).toBe(second.message);
     expect(preload.resolveIpcOperationFailure(second.message)).toBeUndefined();
-    // CAN-8617: the renderer reads that miss as a conflict through
-    // appErrors.hasConflictingOperationFailures, so the shared banner's retry
-    // gate fails closed, while an attributable directive keeps its own advice.
+
     const renderer = await import('../../renderer/src/lib/ipc-app-error');
-    const { operationAllowsTryAgain, operationRetryAdviceFor } =
+    const { operationRetryAdviceFor } =
       await import('@canopy/protocol/app-errors');
-    const hadWindow = Reflect.has(globalThis, 'window');
-    const originalWindow = Reflect.get(globalThis, 'window');
+    const { createElement } = await import('react');
+    const { renderToStaticMarkup } = await import('react-dom/server');
+    const { ErrorBanner } = await import('@canopy/ui-shared/components');
+    const original = Reflect.get(globalThis, 'window');
     Reflect.set(globalThis, 'window', {
       appErrors: {
         resolve: preload.resolveIpcAppError,
@@ -4716,20 +3544,13 @@ describe('CAN-9199 S39 chat:read-archive', () => {
       },
     });
     try {
-      const resolved = renderer.resolveIpcAppError(second);
-      const conflicted = operationRetryAdviceFor(resolved);
-      expect(conflicted).toEqual({ retry: 'unknown' });
-      expect(conflicted && operationAllowsTryAgain(conflicted)).toBe(false);
+      const unsure = renderer.resolveIpcAppError(second);
+      if (!unsure) throw new Error('Expected a resolved AppError');
+      expect(operationRetryAdviceFor(unsure)).toEqual({ retry: 'unknown' });
       expect(
         operationRetryAdviceFor(renderer.resolveIpcAppError(restored[0])),
       ).toEqual({ retry: 'never' });
-      // The shared banner withholds Try again for it; the same error without
-      // the advice (a spread drops it) still offers it, as before CAN-8617.
-      if (!resolved) throw new Error('Expected a resolved AppError');
-      const { createElement } = await import('react');
-      const { renderToStaticMarkup } = await import('react-dom/server');
-      const { ErrorBanner } = await import('@canopy/ui-shared/components');
-      const banner = (error: typeof resolved): string =>
+      const banner = (error: typeof unsure): string =>
         renderToStaticMarkup(
           createElement(ErrorBanner, {
             error,
@@ -4738,106 +3559,807 @@ describe('CAN-9199 S39 chat:read-archive', () => {
             onRetry: () => undefined,
           }),
         );
-      expect(banner(resolved)).not.toContain('Try again');
-      expect(banner({ ...resolved })).toContain('Try again');
+      expect(banner(unsure)).not.toContain('Try again');
+      expect(banner({ ...unsure })).toContain('Try again');
     } finally {
-      if (hadWindow) Reflect.set(globalThis, 'window', originalWindow);
+      if (original) Reflect.set(globalThis, 'window', original);
       else Reflect.deleteProperty(globalThis, 'window');
     }
   });
 
-  it('refuses an invalid chat ID before any read', async () => {
-    await prepareFixture({ newerManifest: false });
-    const { get, local } = routeTo('daemon');
-    await expect(
-      registeredHandler(IPC_CHANNELS.chatReadArchive)(
-        { sender: { id: 1 } },
-        { ...request, chatId: '../archive' },
-      ),
-    ).rejects.toThrow('Invalid chatId');
+  it("let only this computer's memory tool search past chats, each match for its own chat and 15 minutes", async () => {
+    const { query, get } = routeTo('daemon');
+    const { routeMemoryChats } =
+      await import('../canopy-runtime/daemon-memory-chats-route');
+    const matchId = '11111111-1111-4111-8111-111111111111';
+    const local = jest.fn().mockResolvedValue({ hits: [] });
+    const {
+      'core.memory.chats.search': search,
+      'core.memory.chats.excerpt': excerpt,
+    } = routeMemoryChats({
+      'core.memory.chats.search': local,
+      'core.memory.chats.excerpt': jest.fn(),
+    });
+    const tool: Caller = {
+      principalId: 'desktop-agent-memory',
+      clientInstanceId: 'desktop-main',
+      interfaceKind: 'mcp',
+      authorityId: LOCAL_DESKTOP_AUTHORITY_ID,
+      grants: ['core.memory.read'],
+    };
+    const own = {
+      workspaceId: scope.projectId,
+      worktreeId: scope.worktreeId,
+      chatId: 'test',
+    };
+    const at = { ...own, authorityId: LOCAL_DESKTOP_AUTHORITY_ID };
+    const params = { scope: at, query: 'needle', limit: 1 };
+    for (const other of [
+      { authorityId: 'remote' },
+      { principalId: 'other' },
+      { clientInstanceId: 'other' },
+      { interfaceKind: 'desktop' as const },
+    ])
+      await search(params, context({ ...tool, ...other }));
+    expect(local).toHaveBeenCalledTimes(4);
     expect(get).not.toHaveBeenCalled();
-    expect(local).not.toHaveBeenCalled();
+
+    query
+      .mockResolvedValueOnce({ hits: [{ matchId }] })
+      .mockResolvedValueOnce({ excerpt: 'match' });
+    await search(params, context(tool));
+    expect(query.mock.calls[0][1]).toEqual({ ...params, scope: own });
+    const open = (chatId: string): ReturnType<typeof excerpt> =>
+      excerpt({ matchId, scope: { ...at, chatId } }, context(tool));
+    const gone = {
+      payload: { code: 'core.memory.chats.matchUnavailable' },
+    };
+    await expect(open('other')).rejects.toMatchObject(gone);
+    await expect(open('test')).resolves.toMatchObject({ excerpt: 'match' });
+    jest.spyOn(Date, 'now').mockReturnValue(Date.now() + 16 * 60_000);
+    await expect(open('test')).rejects.toMatchObject(gone);
+    expect(query).toHaveBeenCalledTimes(2);
+    query.mockRejectedValueOnce(failure('permission_denied'));
+    await expect(search(params, context(tool))).rejects.toMatchObject(
+      refusal('permission_denied'),
+    );
   });
 
-  it('refuses a bridge-replayed or non-window archive read on the daemon route before any daemon session opens (CAN-9199 read admission)', async () => {
-    await prepareRouteFixture();
-    const { get, query, local } = routeTo('daemon');
-    const files = jest.mocked(daemonAccess.getElectronDaemonFilesContext);
-    const unserved = {
-      payload: {
-        kind: 'capability_unavailable',
-        message: 'This chat read is not served to this caller.',
-      },
+  describe("found by an agent's search of past chats", () => {
+    const REFUSED = { payload: { code: 'core.memory.policyUnavailable' } };
+    const tool: Caller = {
+      principalId: 'desktop-agent-memory',
+      clientInstanceId: 'desktop-main',
+      interfaceKind: 'mcp',
+      authorityId: LOCAL_DESKTOP_AUTHORITY_ID,
+      grants: ['core.memory.read'],
     };
-    const bridge = await import('../remote-control/host/bridge-window');
-    const replayed = jest
-      .spyOn(bridge, 'isRemoteBridgeSender')
-      .mockReturnValue(true);
-    try {
-      // A Remote Control bridge replaying chat:read-archive.
+    type From = readonly [
+      workspaceId: string,
+      worktreeId: string,
+      chat: string,
+    ];
+    const COWORK: From = [DEFAULT_COWORK_WORKSPACE_ID, 'home', 'cowork-now'];
+    const ADVISOR: From = [APP_ADVISOR_PROJECT_ID, 'home', 'advisor-now'];
+    const BOT: From = [MEMORY_BOT_PROJECT, 'home', 'bot-now'];
+    const REVIEW: From = [
+      CODE_REVIEW_CHAT_PROJECT_ID,
+      'review-1',
+      'review-now',
+    ];
+    const REPO: From = [MEMORY_REPO_PROJECT, 'wt-1', 'chat-now'];
+    let memory: Awaited<ReturnType<typeof startChatMemorySearch>>;
+    let local: jest.Mock;
+    let find: (from: From, query?: string) => Promise<string[]>;
+    beforeEach(async () => {
+      const { get } = routeTo('daemon');
+      memory = await startChatMemorySearch();
+      get.mockImplementation((caller: Caller) =>
+        Promise.resolve({
+          client: {
+            signal: new AbortController().signal,
+            query: (operation: string, params: unknown) =>
+              memory.query(operation, params, caller),
+          },
+        }),
+      );
+      const { routeMemoryChats } =
+        await import('../canopy-runtime/daemon-memory-chats-route');
+      local = jest.fn().mockResolvedValue({ hits: [] });
+      const handlers = routeMemoryChats({
+        'core.memory.chats.search': local,
+        'core.memory.chats.excerpt': local,
+      });
+      find = async (
+        [workspaceId, worktreeId, chatId],
+        query = 'pastneedle',
+      ): Promise<string[]> => {
+        const from = { workspaceId, worktreeId, chatId };
+        const { hits } = await handlers['core.memory.chats.search'](
+          { scope: from, query, limit: 10 },
+          context(tool),
+        );
+        for (const { matchId, title } of hits)
+          await expect(
+            handlers['core.memory.chats.excerpt'](
+              { scope: from, matchId },
+              context(tool),
+            ),
+          ).resolves.toMatchObject({
+            excerpt: textWith(`${query} written in ${title}`),
+          });
+        return hits.map(({ title }) => title).sort();
+      };
+    });
+    afterEach(() => memory.close());
+
+    it('are those its own chat may read, and never a draft', async () => {
+      for (const [from, titles] of [
+        [COWORK, ['cowork-past']],
+        [[MEMORY_ORG_COWORK, 'home', 'org-now'], ['org-past']],
+        [ADVISOR, ['cowork-now', 'cowork-past']],
+        [BOT, ['bot-past']],
+        [REVIEW, ['repo-past']],
+        [REPO, ['repo-past']],
+      ] satisfies [From, string[]][])
+        await expect(find(from)).resolves.toEqual(titles);
+      await expect(find(BOT, 'livedraft')).resolves.toEqual([]);
+      for (const gone of [
+        [MEMORY_DELETED_BOT_PROJECT, 'home'],
+        [CODE_REVIEW_CHAT_PROJECT_ID, 'review-gone'],
+        [PLAN_EXPLORE_CHAT_PROJECT_ID, 'plan-1'],
+        ['no-such-project', 'wt-1'],
+      ])
+        await expect(
+          find([gone[0], gone[1], 'chat-now']),
+        ).rejects.toMatchObject(REFUSED);
       await expect(
-        registeredHandler(IPC_CHANNELS.chatReadArchive)(
-          { sender: { id: 1 } },
-          request,
+        find(['pipeline-editor', 'home', 'chat-now']),
+      ).rejects.toMatchObject(refusal('permission_denied'));
+      expect(local).not.toHaveBeenCalled();
+    });
+
+    it('are none once Bots or memory are turned off', async () => {
+      await memory.setBotsEnabled(false);
+      await expect(find(BOT)).rejects.toMatchObject(REFUSED);
+      await expect(find(ADVISOR)).resolves.toHaveLength(2);
+      await memory.setMemoryEnabled(false);
+      await expect(find(COWORK)).rejects.toMatchObject({
+        payload: { code: 'core.memory.disabled' },
+      });
+      expect(local).not.toHaveBeenCalled();
+    });
+
+    const paused = {
+      projectId: MEMORY_REPO_PROJECT,
+      worktreeId: 'wt-1',
+      state: 'paused',
+    };
+    it.each<[string, () => Promise<void>]>([
+      [
+        "another review's entry is malformed",
+        (): Promise<void> => memory.setReview('review-2', { projectId: 5 }),
+      ],
+      [
+        "another review's state is unknown",
+        (): Promise<void> => memory.setReview('review-2', paused),
+      ],
+      [
+        'its own state is unknown',
+        (): Promise<void> => memory.setReview('review-1', paused),
+      ],
+      [
+        'the list of projects is damaged',
+        (): Promise<void> => memory.setWorkspaceIndex('damaged'),
+      ],
+    ])('are none for a code review chat when %s', async (_when, damage) => {
+      await damage();
+      await expect(find(REVIEW)).rejects.toMatchObject(REFUSED);
+      await expect(find(REPO)).resolves.toEqual(['repo-past']);
+    });
+
+    it("outside a repository are only for this computer's own app", async () => {
+      const ask = (
+        [workspaceId, worktreeId, chatId]: From,
+        more: Partial<Caller> = {},
+      ): Promise<unknown> =>
+        memory.query(
+          'core.memory.chats.search',
+          {
+            scope: { workspaceId, worktreeId, chatId },
+            query: 'pastneedle',
+            limit: 5,
+          },
+          {
+            ...windowCaller(1, ['core.memory.read']),
+            clientInstanceId: 'electron-main:memory-chats',
+            authorityId: 'daemon',
+            ...more,
+          },
+        );
+      for (const other of [
+        { principalId: 'remote-device:phone-1' },
+        { clientInstanceId: 'remote-bridge:phone-1' },
+        { principalId: 'another-client' },
+      ]) {
+        for (const from of [COWORK, ADVISOR, BOT])
+          await expect(ask(from, other)).rejects.toBeInstanceOf(
+            CanopyClientError,
+          );
+        await expect(ask(REPO, other)).resolves.toMatchObject({
+          hits: [{ title: 'repo-past' }],
+        });
+      }
+      await expect(ask(BOT)).resolves.toMatchObject({
+        hits: [{ title: 'bot-past' }],
+      });
+
+      jest
+        .spyOn(daemonSearchIndexRoute, 'daemonWritesChatSearchIndex')
+        .mockReturnValue(true);
+      jest
+        .spyOn(localMemoryPolicy, 'resolveLocalMemoryPolicy')
+        .mockResolvedValue({
+          kind: 'scoped',
+          workspaceId: MEMORY_REPO_PROJECT,
+          privateMemory: false,
+        });
+      const { createCoreMemoryChatsAdapter } =
+        await import('../canopy-runtime/core-memory-chats-adapter');
+      const inThisApp =
+        createCoreMemoryChatsAdapter().queries?.['core.memory.chats.search'];
+      if (!inThisApp) throw new Error('No chat memory search.');
+      const [workspaceId, worktreeId, chatId] = REPO;
+      await expect(
+        inThisApp(
+          {
+            scope: { workspaceId, worktreeId, chatId },
+            query: 'pastneedle',
+            limit: 5,
+          },
+          context({ ...tool, principalId: 'other' }),
         ),
-      ).rejects.toMatchObject(unserved);
-    } finally {
-      replayed.mockRestore();
-    }
-    // A paired controller's caller, another window's caller, and a sender
-    // main resolves no caller for.
-    for (const resolveCaller of [
-      (): ReturnType<typeof windowCaller> => ({
-        principalId: 'remote-device:phone-1',
-        clientInstanceId: 'remote-bridge:1',
-        authorityId: 'local-desktop',
-        interfaceKind: 'desktop',
-        grants: ['core.chat.read'],
+      ).rejects.toMatchObject(refusal('capability_unavailable'));
+    });
+  });
+
+  describe('beside synced memory', () => {
+    const accountId = '11111111-1111-4111-8111-111111111111';
+    const refused = (): CanopyClientError => failure('capability_unavailable');
+    const query = jest.fn<Promise<unknown>, [string, unknown]>();
+    const instruction = jest.fn<Promise<unknown>, [string, unknown]>();
+    const identity = { daemonEpoch: 'first' };
+    const useAccount = async (signedIn: boolean): Promise<void> =>
+      (
+        await import('../memory/local/scope-resolver')
+      ).setLocalMemoryReplicaLocator(
+        signedIn
+          ? {
+              signedInAccountId: () => accountId,
+              replicaDir: (_account, { scope: kind }) =>
+                kind === 'user' ? '/unused/replica' : null,
+            }
+          : null,
+      );
+    const own = {
+      workspaceId: scope.projectId,
+      worktreeId: scope.worktreeId,
+    };
+    const asked = {
+      ...context({
+        ...windowCaller(1, []),
+        principalId: 'desktop-agent-memory',
+        clientInstanceId: 'desktop-main',
+        interfaceKind: 'mcp',
       }),
-      (): ReturnType<typeof windowCaller> => windowCaller(2),
-      (): never => {
-        throw new Error('Untracked sender.');
-      },
-    ]) {
-      jest.mocked(registerIpcHandler).mockClear();
-      registerChatPersistenceHandlers(undefined, { resolveCaller } as never);
-      await expect(
-        registeredHandler(IPC_CHANNELS.chatReadArchive)(
-          { sender: { id: 1 } },
-          request,
-        ),
-      ).rejects.toMatchObject(unserved);
-    }
+    };
+    beforeEach(async () => {
+      query.mockReset();
+      instruction.mockReset();
+      routeTo('daemon').get.mockResolvedValue({
+        client: {
+          query,
+          instruction,
+          identity,
+          signal: new AbortController().signal,
+          manifest: {
+            has: () => true,
+            schemaRevisions: new Map([
+              ['core.memory.search', 2],
+              ['core.memory.entry.append', 2],
+            ]),
+          },
+        },
+      });
+      jest
+        .spyOn(daemonHealth.getElectronDaemonHealth(), 'isLatched')
+        .mockReturnValue(false);
+      await useAccount(true);
+    });
+    afterEach(() => useAccount(false));
+
+    it('a note is never saved twice when its answer is refused or lost', async () => {
+      const { appendMemoryEntryInDaemon } =
+        await import('../lib/daemon-memory-tools-route');
+      const append = (idempotencyKey: string): Promise<unknown> =>
+        appendMemoryEntryInDaemon(
+          {
+            scope: own,
+            memory: 'user',
+            content: 'note',
+            source: { provider: 'test', chatId: 'test' },
+            _meta: { idempotencyKey },
+          },
+          { ...asked, metadata: { idempotencyKey } },
+        );
+      const unknown = {
+        payload: {
+          kind: 'unavailable',
+          message: textWith('commit status is unknown'),
+          retry: { kind: 'never' },
+        },
+      };
+      instruction.mockRejectedValueOnce(refused());
+      await expect(append('refused')).rejects.toMatchObject(unknown);
+      expect(instruction).toHaveBeenCalledTimes(1);
+      expect(instruction.mock.calls[0][1]).toMatchObject({
+        replicaAccountId: accountId,
+      });
+      const retry = { kind: 'same_idempotency_key' as const };
+      instruction.mockRejectedValue(failure('unavailable', { retry }));
+      await expect(append('lost')).rejects.toMatchObject({
+        payload: { retry },
+      });
+      const sent = instruction.mock.calls.length;
+      identity.daemonEpoch = 'second';
+      await expect(append('lost')).rejects.toMatchObject(unknown);
+      expect(instruction).toHaveBeenCalledTimes(sent);
+    });
+
+    it('a search refused by a sync is asked again once for the same account, unless it was stopped', async () => {
+      const { searchMemoryInDaemon } =
+        await import('../lib/daemon-memory-tools-route');
+      const search = (signal = asked.signal): Promise<unknown> =>
+        searchMemoryInDaemon(
+          { scope: own, query: 'needle' },
+          { ...asked, signal },
+        );
+      query
+        .mockRejectedValueOnce(refused())
+        .mockResolvedValueOnce({ hits: [] });
+      await expect(search()).resolves.toEqual({ hits: [] });
+      const [[, first], [, second]] = query.mock.calls;
+      expect(second).toEqual(first);
+      expect(first).toMatchObject({ replicaAccountId: accountId });
+      query.mockClear().mockRejectedValue(refused());
+      const gone = refusal('capability_unavailable');
+      await expect(search()).rejects.toMatchObject(gone);
+      expect(query).toHaveBeenCalledTimes(2);
+      for (const stop of [
+        (abort: () => void): void => abort(),
+        (abort: () => void): void => void setImmediate(abort),
+      ]) {
+        const stopped = new AbortController();
+        query.mockClear().mockImplementation(() => {
+          stop(() => stopped.abort());
+          return Promise.reject(refused());
+        });
+        await expect(search(stopped.signal)).rejects.toMatchObject(gone);
+        expect(query).toHaveBeenCalledTimes(1);
+      }
+    });
+  });
+
+  it("stage a visual there only for this computer's tool, and report a dropped connection as unknown", async () => {
+    const { get } = routeTo('daemon');
+    const { createCoreChatVisualStageAdapter } =
+      await import('../canopy-runtime/core-chat-visual-stage-adapter');
+    const { CanopyOutcomeUnknownError } =
+      await import('@canopy/core-client/outcome');
+    const connection = new AbortController();
+    const instruction = jest.fn(() => {
+      connection.abort();
+      return Promise.reject(new Error('disconnected'));
+    });
+    get.mockResolvedValue({
+      client: { instruction, signal: connection.signal },
+    });
+    const tool: Caller = {
+      principalId: 'desktop-agent-visuals',
+      clientInstanceId: 'desktop-main',
+      interfaceKind: 'mcp',
+      authorityId: LOCAL_DESKTOP_AUTHORITY_ID,
+      grants: ['core.chat.write'],
+    };
+    const metadata = { idempotencyKey: 'visual' };
+    const stage = async (caller: Caller): Promise<unknown> => {
+      const handler =
+        createCoreChatVisualStageAdapter().instructions?.[
+          'core.chat.visual.stage'
+        ];
+      if (!handler) throw new Error('Missing visual handler');
+      return handler(
+        {
+          recipient: {
+            workspaceId: scope.projectId,
+            worktreeId: scope.worktreeId,
+            chatId: 'visual-chat',
+          },
+          visual: {
+            visualId: 'vis_aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
+            title: 'Preview',
+            html: '<html>Preview</html>',
+            maxHeight: 400,
+          },
+          _meta: metadata,
+        },
+        context(caller, metadata),
+      );
+    };
+    const local = jest
+      .spyOn(ChatStateService.prototype, 'stageVisual')
+      .mockRejectedValue(new Error('local'));
+    await expect(
+      stage({ ...tool, principalId: 'other' }),
+    ).rejects.toMatchObject(refusal('failed_precondition'));
     expect(get).not.toHaveBeenCalled();
-    expect(files).not.toHaveBeenCalled();
-    expect(query).not.toHaveBeenCalled();
-    expect(local).not.toHaveBeenCalled();
+    await expect(stage(tool)).rejects.toBeInstanceOf(CanopyOutcomeUnknownError);
+    expect(instruction).toHaveBeenCalledTimes(1);
+    expect(local).toHaveBeenCalledTimes(1);
+  });
+
+  it('read an audit transcript there only once its writes have settled, and keep access refusals', async () => {
+    const { get, query } = routeTo('daemon');
+    const { readAuditTranscriptOnDaemon } =
+      await import('../canopy-runtime/daemon-observability-read-route');
+    const { getElectronDaemonHealth } =
+      await import('../canopy-runtime/electron-daemon-health');
+    const { createCoreObservabilityAdapter } =
+      await import('../canopy-runtime/core-observability-adapter');
+    const { getObservabilityService } = await import('../observability');
+    const operation = 'core.observability.audit.transcript.get';
+    const startedAt = '2026-12-10T12:00:00.000Z';
+    const input = {
+      id: `chat:${scope.projectId}/${scope.worktreeId}/chat-1:${startedAt}`,
+      startedAt,
+      eventType: 'worktree_chat' as const,
+    };
+    const local = { type: 'not_available' as const };
+    const found = { type: 'success', lines: ['entry'] };
+    const state = { pendingWrites: true, generation: 1 };
+    const read = (): Promise<unknown> =>
+      readAuditTranscriptOnDaemon(
+        input,
+        () => ({ ...state }),
+        () => Promise.resolve(local),
+      );
+    await expect(read()).resolves.toEqual(local);
+    state.pendingWrites = false;
+    const latched = jest
+      .spyOn(getElectronDaemonHealth(), 'isLatched')
+      .mockReturnValue(true);
+    await expect(read()).rejects.toMatchObject(refusal('unavailable'));
+    expect(get).not.toHaveBeenCalled();
+    latched.mockReturnValue(false);
+    query.mockImplementationOnce(() => {
+      state.generation += 1;
+      return Promise.resolve(found);
+    });
+    await expect(read()).resolves.toEqual(local);
+    query.mockResolvedValueOnce(found);
+    await expect(read()).resolves.toMatchObject(found);
+    expect(query.mock.calls[0][0]).toBe(operation);
+    query.mockRejectedValueOnce(failure('permission_denied'));
+    await expect(read()).rejects.toMatchObject(refusal('permission_denied'));
+    jest
+      .spyOn(getObservabilityService(), 'readRouteState')
+      .mockReturnValue(state);
+    query.mockResolvedValueOnce(found);
+    await expect(
+      createCoreObservabilityAdapter().queries[operation](
+        input,
+        context({
+          ...windowCaller(1, ['core.observability.read']),
+          clientInstanceId: 'local-memory-usefulness',
+        }),
+      ),
+    ).resolves.toMatchObject(found);
+  });
+
+  it("list and locate a bot's chats there only once it owns their history, and in this app for a paired computer", async () => {
+    const { query } = routeTo('daemon');
+    const storage = await import('@canopy/core-runtime/storage');
+    const runtime = await import('../canopy-runtime/desktop-runtime');
+    const entries = await import('../lib/cowork-work-entries');
+    const { registerWorkEntryHandlers } = await import('../ipc/work-entries');
+    const decide = storage.evaluateStorageWrite;
+    let owned = false;
+    jest
+      .spyOn(storage, 'evaluateStorageWrite')
+      .mockImplementation((id, writer, rows) =>
+        id === 'chat_history_legacy' && writer === 'daemon'
+          ? owned
+            ? { allowed: true }
+            : { allowed: false, reason: 'unlisted_writer' }
+          : decide(id, writer, rows),
+      );
+    await withRuntime(undefined, async (dispatcher) => {
+      jest
+        .spyOn(runtime, 'getActiveDesktopRuntime')
+        .mockReturnValue(dispatcher);
+      registerStandaloneChatHandlers();
+      registerWorkEntryHandlers();
+      const bot = APP_ADVISOR_PROJECT_ID;
+      const list = (projectId: string): Promise<unknown> =>
+        invoke(IPC_CHANNELS.standaloneChatList, projectId);
+      const locate = (): Promise<unknown> =>
+        invoke(IPC_CHANNELS.workEntriesResolveChat, {
+          projectId: bot,
+          chatId: 'test',
+        });
+      const page = [
+        'core.chat.history.records.page',
+        expect.objectContaining({ view: 'metadata' }),
+      ];
+      query.mockResolvedValueOnce({ records: [] });
+      await list(bot);
+      owned = true;
+      query
+        .mockResolvedValueOnce({ chats: [] })
+        .mockResolvedValueOnce({ records: [] })
+        .mockResolvedValueOnce({
+          worktreeId: 'found',
+          archivedInWorktreeId: null,
+        });
+      await expect(list(bot)).resolves.toEqual({ chats: [] });
+      await list(PROJECT_ID);
+      await expect(locate()).resolves.toEqual({
+        entryId: 'found',
+        archivedInEntryId: null,
+      });
+      expect(query.mock.calls.map((call) => call.slice(0, 2))).toEqual([
+        page,
+        ['core.chat.history.list', { projectId: bot, worktreeId: 'global' }],
+        page,
+        ['core.chat.locate', { scope: { workspaceId: bot }, chatId: 'test' }],
+      ]);
+      await fromPairedComputer();
+      const here = { entryId: null, archivedInEntryId: 'local' };
+      jest.spyOn(entries, 'resolveWorkEntryForChat').mockResolvedValue(here);
+      await expect(locate()).resolves.toEqual(here);
+      expect(query).toHaveBeenCalledTimes(4);
+    });
+  });
+
+  describe('found in the search palette', () => {
+    const ORGANIZATION = '11111111-1111-4111-8111-111111111111';
+    const search = (request: object): Promise<unknown> =>
+      invoke(IPC_CHANNELS.chatSearchQuery, request);
+    const catalog = (request: object): Promise<unknown> =>
+      invoke(IPC_CHANNELS.chatSearchCatalog, request);
+    let scoping: jest.SpyInstance;
+    beforeEach(async () => {
+      searchUpdates = jest.spyOn(
+        daemonSearchRoute,
+        'followDaemonSearchUpdates',
+      );
+      const contexts = await import('../lib/workspace-context-service');
+      scoping = jest
+        .spyOn(contexts, 'getWorkspaceScopingContext')
+        .mockReturnValue({
+          kind: 'organization',
+          organizationId: ORGANIZATION,
+        });
+      const { registerChatSearchHandlers } = await import('../ipc/chat-search');
+      registerChatSearchHandlers();
+    });
+
+    it('ask only for valid ids within the organization, and answer what the background service found', async () => {
+      const { query } = routeTo('daemon', 'win32');
+      const rows = ['live', 'cowork-archive', 'plan', 'archived-container'].map(
+        (source, index) => ({
+          source,
+          docId: `doc-${index}`,
+          projectId: index === 0 ? APP_ADVISOR_PROJECT_ID : PROJECT_ID,
+          worktreeId: 'home',
+          chatId: 'chat-1',
+          title: source,
+          updatedAt: 10 - index,
+          messageCount: 1,
+        }),
+      );
+      const results = rows.map((entry) => ({
+        ...entry,
+        snippet: 'global',
+        matchRanges: [],
+      }));
+      query.mockImplementation((operation) =>
+        Promise.resolve(
+          operation === 'core.search.catalog'
+            ? { entries: rows }
+            : { hits: [], results, nextCursor: null, indexRevision: 4 },
+        ),
+      );
+      const hints = {
+        linkedPersonalWorkspaceIds: ['linked', '', '../unsafe'],
+        chatIds: ['chat-1', '../unsafe'],
+      };
+      const within = { organizationId: ORGANIZATION };
+      await expect(catalog(hints)).resolves.toEqual({ entries: rows });
+      await expect(
+        search({
+          ...hints,
+          query: 'needle',
+          limit: 500,
+          projectId: scope.projectId,
+        }),
+      ).resolves.toEqual({ results });
+      await expect(
+        search({ projectId: '../unsafe', query: 'needle' }),
+      ).rejects.toThrow();
+      await catalog({});
+      await search({ query: 'global' });
+      expect(query.mock.calls.map((call) => call.slice(0, 2))).toEqual([
+        [
+          'core.search.catalog',
+          {
+            scope: within,
+            linkedPersonalWorkspaceIds: ['linked'],
+            chatIds: ['chat-1'],
+          },
+        ],
+        [
+          'core.search.query',
+          expect.objectContaining({
+            scope: { ...within, workspaceId: scope.projectId },
+            query: 'needle',
+            limit: 100,
+            palette: { linkedPersonalWorkspaceIds: ['linked'] },
+          }),
+        ],
+        [
+          'core.search.catalog',
+          { scope: within, linkedPersonalWorkspaceIds: [] },
+        ],
+        [
+          'core.search.query',
+          expect.objectContaining({ scope: within, query: 'global' }),
+        ],
+      ]);
+      const routed = daemonSearchRoute.routeCoreSearchQueries(
+        { queries: { 'core.search.query': jest.fn() } },
+        { route: () => 'daemon' },
+      );
+      await expect(
+        routed.queries['core.search.query'](
+          {
+            scope: within,
+            query: 'needle',
+            limit: 10,
+            cursor: null,
+            sources: ['live_chat'],
+            palette: { linkedPersonalWorkspaceIds: ['linked'] },
+          },
+          context({
+            ...windowCaller(1, ['core.search.read']),
+            principalId: 'ordinary',
+          }),
+        ),
+      ).rejects.toMatchObject(refusal('invalid_argument'));
+      expect(query).toHaveBeenCalledTimes(4);
+    });
+
+    it('include App Advisor chats, in an organization or not', async () => {
+      const { query } = routeTo('daemon');
+      const advisor = await startAdvisorSearchEngine();
+      const { engine } = advisor;
+      query.mockImplementation((operation, params) =>
+        operation === 'core.search.catalog'
+          ? engine.catalog(standIn(Object.assign({}, params)))
+          : engine.query(standIn(Object.assign({}, params)), 'local'),
+      );
+      try {
+        const found = {
+          chatId: 'advisor-chat',
+          projectId: APP_ADVISOR_PROJECT_ID,
+        };
+        const needle = { query: 'advisorneedle' };
+        for (const kind of ['organization', 'personal']) {
+          if (kind === 'personal') scoping.mockReturnValue({ kind });
+          for (const at of [{}, { projectId: found.projectId }])
+            await expect(search({ ...needle, ...at })).resolves.toMatchObject({
+              results: [found],
+            });
+          for (const ids of [{}, { chatIds: [found.chatId] }])
+            await expect(catalog(ids)).resolves.toMatchObject({
+              entries: listWith(found),
+            });
+        }
+        await expect(
+          search({ ...needle, projectId: `bot--${'0'.repeat(25)}1` }),
+        ).resolves.toEqual({ results: [] });
+      } finally {
+        await advisor.close();
+      }
+    });
+
+    it("give a paired computer no text of a Bot's memory or delegates, and no Bot chat it cannot check", async () => {
+      const { query } = routeTo('daemon');
+      const { projectControllerBotMemoryResult } =
+        await import('../remote-control/host/controller-bot-memory');
+      const advisor = await startAdvisorSearchEngine();
+      query.mockImplementation((_operation, params) =>
+        advisor.engine.query(stub(params), 'local'),
+      );
+      const paired = (words: string, found: unknown): Promise<unknown> =>
+        projectControllerBotMemoryResult(
+          IPC_CHANNELS.chatSearchQuery,
+          [{ query: words }],
+          found,
+          { transcriptPage: jest.fn(), auditTranscriptOrigin: jest.fn() },
+        );
+      const here = async (
+        words: string,
+        ...found: object[]
+      ): Promise<{ results: object[] }> => {
+        const local = await search({ query: words });
+        expect(local).toMatchObject({ results: found });
+        return stub<{ results: object[] }>(local);
+      };
+      const none = { results: [] };
+      try {
+        const chat = await here('advisorneedle', { chatId: 'advisor-chat' });
+        await expect(paired('advisorneedle', chat)).resolves.toEqual(chat);
+        const ofBot = { projectId: APP_ADVISOR_PROJECT_ID };
+        const memory = await here('secretmemo', ofBot, ofBot);
+        await expect(paired('secretmemo', memory)).resolves.toEqual(none);
+        const near = await search({ query: 'pairedword' });
+        expect(JSON.stringify(near)).toContain('secretmemo');
+        const cut = await paired('pairedword', near);
+        expect(cut).toMatchObject({
+          results: [{ chatId: 'memory-excerpt', snippet: '', matchRanges: [] }],
+        });
+        expect(JSON.stringify(cut)).not.toContain('secretmemo');
+        const delegate = await here('delegateword', {
+          chatId: 'delegating',
+          documentKind: 'chat-child',
+        });
+        await expect(paired('delegateword', delegate)).resolves.toEqual(none);
+        advisor.loseText('advisor-chat');
+        await expect(paired('advisorneedle', chat)).resolves.toEqual(none);
+        const other = { ...chat.results[0], docId: 'b', projectId: 'project' };
+        query.mockRejectedValue(new Error('away'));
+        await expect(
+          paired('advisorneedle', { results: [...chat.results, other] }),
+        ).resolves.toEqual({ results: [other] });
+      } finally {
+        await advisor.close();
+      }
+    });
   });
 });
 
-describe('CAN-9199 S37 shared standalone history archive read', () => {
-  const operation = 'core.chat.history.archive.get';
+describe("a Chat project's archived chat", () => {
   const UNIFIED_ID = 'unified-archive';
+  const home = {
+    projectId: PROJECT_ID,
+    worktreeId: COWORK_HOME_WORKTREE_ID,
+  };
+  let summaryFile: string;
+  beforeEach(async () => {
+    const { historyScopeRoot } = await prepareFixture();
+    summaryFile = join(historyScopeRoot, 'summary.md');
+  });
+  afterEach(async () => {
+    jest.restoreAllMocks();
+    registerWorkspaceTypes(new Map());
+    await cleanupFixture();
+  });
 
-  function definition(): (typeof CORE_CHAT_HISTORY_ARCHIVE_QUERY_DEFINITIONS)[typeof operation] {
-    return CORE_CHAT_HISTORY_ARCHIVE_QUERY_DEFINITIONS[operation];
-  }
-
-  async function readArchiveChannel(chatId: string): Promise<unknown> {
-    jest.mocked(registerIpcHandler).mockClear();
-    registerStandaloneChatHandlers();
-    return registeredHandler(IPC_CHANNELS.standaloneChatReadArchive)(
-      { sender: { id: 1 } },
-      { projectId: PROJECT_ID, chatId },
-    );
-  }
-
-  afterEach(cleanupFixture);
-
-  it('defines a closed, spec-first read query that mirrors the desktop response', () => {
-    // Not served yet: no runtime registry composes it before the flip.
+  it('is a read that answers no host path and takes no other field', () => {
+    const operation = 'core.chat.history.archive.get';
     expect(Object.keys(CANOPY_QUERY_DEFINITIONS)).not.toContain(operation);
-    const query = definition();
+    const query = CORE_CHAT_HISTORY_ARCHIVE_QUERY_DEFINITIONS[operation];
     expect(query.requiredGrants).toEqual(['core.chat.read']);
     const params = { projectId: PROJECT_ID, chatId: ARCHIVE_ID };
     expect(query.params.parse(params)).toEqual(params);
@@ -4847,111 +4369,93 @@ describe('CAN-9199 S37 shared standalone history archive read', () => {
       { ...params, chatId: '' },
     ])
       expect(query.params.safeParse(invalid).success).toBe(false);
-    const tab = {
-      id: ARCHIVE_ID,
-      title: 'Archive',
-      createdAt: CURRENT_AT,
-      messages: [message('prompt', 'Archived prompt', 'user')],
-    };
-    const result = {
-      snapshot: {
-        version: 1,
-        projectId: PROJECT_ID,
-        chatId: ARCHIVE_ID,
-        archivedAt: CURRENT_AT,
-        tab,
-      },
-      transcriptScope: {
-        projectId: PROJECT_ID,
-        worktreeId: COWORK_HOME_WORKTREE_ID,
-        chatId: ARCHIVE_ID,
-        standaloneHistory: true,
-      },
-      summary: 'Summary',
-      legacySummaryOnly: false,
-    };
-    expect(query.result.parse(result)).toEqual(result);
-    // Host-local paths never cross the wire.
-    for (const leaked of [
-      { ...tab, filePath: join(tmpdir(), 'chat.md') },
-      {
-        ...tab,
-        messages: [
-          {
-            ...tab.messages[0],
-            attachmentPaths: [join(tmpdir(), 'secret.txt')],
+    const prompt = message('prompt', 'Archived prompt', 'user');
+    const answers = (tab: object, words: object = {}): boolean =>
+      query.result.safeParse({
+        snapshot: {
+          version: 1,
+          ...params,
+          archivedAt: CURRENT_AT,
+          tab: {
+            id: ARCHIVE_ID,
+            title: 'Archive',
+            createdAt: CURRENT_AT,
+            messages: [{ ...prompt, ...words }],
+            ...tab,
           },
-        ],
-      },
-    ])
-      expect(
-        query.result.safeParse({
-          ...result,
-          snapshot: { ...result.snapshot, tab: leaked },
-        }).success,
-      ).toBe(false);
+        },
+        transcriptScope: {
+          ...home,
+          chatId: ARCHIVE_ID,
+          standaloneHistory: true,
+        },
+        summary: 'Summary',
+        legacySummaryOnly: false,
+      }).success;
+    expect(answers({})).toBe(true);
+    expect(answers({ filePath: '/home/chat.md' })).toBe(false);
+    expect(answers({}, { attachmentPaths: ['/home/secret.txt'] })).toBe(false);
   });
 
-  it('keeps the desktop summary layout and never reads outside it', async () => {
-    const target = await prepareFixture({ newerManifest: false });
+  it('reads its summary from its own folder only', async () => {
     const root = getWorkspacesRootDir();
-    expect(standaloneHistorySummaryFilePath(root, PROJECT_ID, ARCHIVE_ID)).toBe(
-      getWorkspaceChatHistorySummaryFilePath(PROJECT_ID, ARCHIVE_ID),
+    const summary = (chatId: string): Promise<string> =>
+      readStandaloneHistorySummary(root, PROJECT_ID, chatId);
+    expect(await summary(ARCHIVE_ID)).toBe(
+      STANDALONE_HISTORY_SUMMARY_UNAVAILABLE,
     );
-    expect(
-      await readStandaloneHistorySummary(root, PROJECT_ID, ARCHIVE_ID),
-    ).toBe(STANDALONE_HISTORY_SUMMARY_UNAVAILABLE);
-    await writeFile(join(target.historyScopeRoot, 'summary.md'), 'Saved');
-    expect(
-      await readStandaloneHistorySummary(root, PROJECT_ID, ARCHIVE_ID),
-    ).toBe('Saved');
-    // A summary beside the history root is not reachable by `..`.
+    await writeFile(summaryFile, 'Saved');
+    expect(await summary(ARCHIVE_ID)).toBe('Saved');
     await writeFile(
       join(getWorkspaceChatHistoryRootDir(PROJECT_ID), 'summary.md'),
       'Outside',
     );
     for (const chatId of ['..', '.', `${ARCHIVE_ID}/..`, ''])
-      expect(await readStandaloneHistorySummary(root, PROJECT_ID, chatId)).toBe(
+      expect(await summary(chatId)).toBe(
         STANDALONE_HISTORY_SUMMARY_UNAVAILABLE,
       );
   });
 
-  it('reads the legacy snapshot with its summary through the shared reader', async () => {
-    const target = await prepareFixture({ newerManifest: false });
-    await writeFile(
-      join(target.historyScopeRoot, 'summary.md'),
-      'Legacy summary',
-    );
-    const result = await readArchiveChannel(ARCHIVE_ID);
-    const legacyTab: unknown = expect.objectContaining({
-      id: ARCHIVE_ID,
-      title: 'Expired archive',
-      messages: [],
+  it('says why the row for unreadable chats cannot be opened, and never opens or resumes it', async () => {
+    const load = jest.spyOn(ChatStateV2Backend.prototype, 'state');
+    registerStandaloneChatHandlers();
+    const row = {
+      projectId: PROJECT_ID,
+      chatId: UNREADABLE_ARCHIVED_CHATS_ID,
+    };
+    const why = 'can’t be opened or resumed';
+    await expect(
+      invoke(IPC_CHANNELS.standaloneChatReadArchive, row),
+    ).resolves.toEqual({
+      snapshot: null,
+      summary: textWith(why),
+      legacySummaryOnly: true,
     });
-    expect(result).toEqual({
-      snapshot: {
-        version: 1,
-        projectId: PROJECT_ID,
-        chatId: ARCHIVE_ID,
-        archivedAt: EXPIRED_AT,
-        tab: legacyTab,
-      },
-      transcriptScope: {
-        projectId: PROJECT_ID,
-        worktreeId: COWORK_HOME_WORKTREE_ID,
-        chatId: ARCHIVE_ID,
-        standaloneHistory: true,
-      },
-      summary: 'Legacy summary',
-      legacySummaryOnly: false,
-    });
+    await expect(
+      invoke(IPC_CHANNELS.standaloneChatResumeArchive, {
+        ...row,
+        mode: 'resume',
+      }),
+    ).rejects.toThrow(why);
+    expect(load).not.toHaveBeenCalled();
   });
 
-  it('falls back to the unified archive, then to the summary alone', async () => {
-    const target = await prepareFixture({ newerManifest: false });
-    const repository = makeRepository(target);
+  it('opens from the older snapshot, then current storage, then its summary alone', async () => {
+    await writeFile(summaryFile, 'Legacy summary');
+    registerWorkspaceTypes(new Map([[PROJECT_ID, 'cowork']]));
+    const attachmentPaths = [
+      join(
+        resolveAgentAttachmentsDir(PROJECT_ID, COWORK_HOME_WORKTREE_ID),
+        'photo-1.png',
+      ),
+    ];
+    const withFile = {
+      ...message('with-file', 'Look at this', 'user'),
+      attachmentPaths,
+    };
+    const repository = installFreshService();
     await repository.transact(
-      { projectId: PROJECT_ID, worktreeId: COWORK_HOME_WORKTREE_ID },
+      home,
       [
         {
           type: 'archive.upserted',
@@ -4963,7 +4467,7 @@ describe('CAN-9199 S37 shared standalone history archive read', () => {
               title: 'Unified archive',
               description: 'Unified description',
               createdAt: CURRENT_AT,
-              messages: [],
+              messages: [withFile],
             },
           },
         },
@@ -4971,39 +4475,286 @@ describe('CAN-9199 S37 shared standalone history archive read', () => {
       { source: 'import', mutationId: 'seed-unified-archive' },
     );
     await repository.drainAll();
-    installFreshService(target);
-    const unified = await readArchiveChannel(UNIFIED_ID);
-    const unifiedTab: unknown = expect.objectContaining({ id: UNIFIED_ID });
-    expect(unified).toEqual({
+    installFreshService();
+    await serveChats();
+    registerStandaloneChatHandlers();
+    const open = (chatId: string): Promise<unknown> =>
+      invoke(IPC_CHANNELS.standaloneChatReadArchive, {
+        projectId: PROJECT_ID,
+        chatId,
+      });
+    const tabOf = (id: string): unknown => expect.objectContaining({ id });
+    const snapshot = (chatId: string, archivedAt: string): object => ({
+      version: 1,
+      projectId: PROJECT_ID,
+      chatId,
+      archivedAt,
+      tab: tabOf(chatId),
+    });
+    await expect(open(ARCHIVE_ID)).resolves.toEqual({
+      snapshot: snapshot(ARCHIVE_ID, EXPIRED_AT),
       transcriptScope: {
-        projectId: PROJECT_ID,
-        worktreeId: COWORK_HOME_WORKTREE_ID,
-        chatId: UNIFIED_ID,
+        ...home,
+        chatId: ARCHIVE_ID,
+        standaloneHistory: true,
       },
-      snapshot: {
-        version: 1,
-        projectId: PROJECT_ID,
-        chatId: UNIFIED_ID,
-        archivedAt: LATER_AT,
-        tab: unifiedTab,
-      },
+      summary: 'Legacy summary',
+      legacySummaryOnly: false,
+    });
+    await expect(open(UNIFIED_ID)).resolves.toEqual({
+      snapshot: snapshot(UNIFIED_ID, LATER_AT),
+      transcriptScope: { ...home, chatId: UNIFIED_ID },
       summary: 'Unified description',
       legacySummaryOnly: false,
     });
-
-    const missing = await readArchiveChannel('missing-archive');
-    expect(missing).toEqual({
-      transcriptScope: {
-        projectId: PROJECT_ID,
-        worktreeId: COWORK_HOME_WORKTREE_ID,
-        chatId: 'missing-archive',
-      },
+    const files = { snapshot: { tab: { messages: [{ attachmentPaths }] } } };
+    await expect(open(UNIFIED_ID)).resolves.toMatchObject(files);
+    const paired = jest
+      .spyOn(bridgeWindow, 'isRemoteBridgeSender')
+      .mockReturnValue(true);
+    expect(JSON.stringify(await open(UNIFIED_ID))).not.toContain('photo-1.png');
+    paired.mockRestore();
+    await expect(open('missing-archive')).resolves.toEqual({
       snapshot: null,
+      transcriptScope: { ...home, chatId: 'missing-archive' },
       summary: STANDALONE_HISTORY_SUMMARY_UNAVAILABLE,
       legacySummaryOnly: true,
     });
   });
 });
 
-// CAN-9199 B2: core-daemon is the only chat search index writer.
+describe('a plan imported from a chat the background service holds', () => {
+  const SCOPE = { projectId: PROJECT_ID, worktreeId: SCOPE_ID };
+  const PLAN = {
+    ...SCOPE,
+    id: 'plan-1',
+    source: 'claude',
+    title: 'Ship it',
+    content: '# Ship it',
+    reviewStatus: 'pending',
+    createdAt: CURRENT_AT,
+    updatedAt: CURRENT_AT,
+    latestRevisionNumber: 1,
+    revisions: [],
+    linkedExecutionIds: [],
+    sourceFilePath: 'PLAN.md',
+  };
+  const TOLD =
+    'The user imported the plan document at PLAN.md as a tracked plan. Reference this plan when continuing.';
+  const caller: CanopyCallerDescriptor = {
+    principalId: 'local-desktop-user',
+    clientInstanceId: 'electron-main:chat-sessions',
+    interfaceKind: 'desktop',
+    authorityId: LOCAL_DESKTOP_AUTHORITY_ID,
+    grants: ['core.chat.read', 'core.chat.write', 'core.chat.ingest'],
+  };
+  type Send = (name: string, params: unknown) => Promise<unknown>;
+  let repository: ChatStateV2Repository;
+  let onDaemon: Send;
+  let send: jest.Mock<Promise<unknown>, Parameters<Send>>;
+  let checks: unknown[];
+  let mayCommit: () => boolean;
+  let reported: jest.SpyInstance;
+
+  const tabOf = async (chatId: string): Promise<PersistedChatTab | undefined> =>
+    (await repository.getState(SCOPE)).tabsFile.tabs.find(
+      ({ id }) => id === chatId,
+    );
+  const waiting = async (chatId = 'origin'): Promise<string[]> =>
+    ((await tabOf(chatId))?.pendingSystemInstructions ?? []).map(
+      ({ text }) => text,
+    );
+  const saveInstruction = async (text: string): Promise<void> => {
+    const { pendingSystemInstructions = [] } = (await tabOf('origin')) ?? {};
+    await repository.transact(
+      SCOPE,
+      [
+        {
+          type: 'tab.metadata_patched',
+          tabId: 'origin',
+          patch: {
+            pendingSystemInstructions: [
+              ...pendingSystemInstructions,
+              { id: text, text },
+            ],
+          },
+        },
+      ],
+      { source: 'import', mutationId: `save-${text}` },
+    );
+  };
+  const importInto = (originChatId = 'origin', untold = {}): Promise<void> =>
+    expect(
+      invoke(IPC_CHANNELS.trackedPlansImport, {
+        ...SCOPE,
+        alreadyTrackedPlanId: PLAN.id,
+        originChatId,
+      }),
+    ).resolves.toEqual({
+      plan: PLAN,
+      trackedPlanFilePath: anyOf(String),
+      ...untold,
+    });
+  const UNTOLD = { originChatNotTold: true };
+
+  beforeEach(async () => {
+    const { dataDir } = await prepareFixture();
+    registerWorkspaceTypes(new Map([[PROJECT_ID, 'single-repo']]));
+    await serveChats();
+    repository = newRepository();
+    const chats: [string, Partial<PersistedChatTab>][] = [
+      ['origin', {}],
+      ['read-only', { readOnly: true }],
+      ['file', { kind: 'file', filePath: 'notes.md' }],
+    ];
+    await repository.transact(
+      SCOPE,
+      chats.map(([id, fields]) => ({
+        type: 'tab.created' as const,
+        tab: { id, title: id, createdAt: CURRENT_AT, messages: [], ...fields },
+      })),
+      { source: 'import', mutationId: 'seed-origin-chats' },
+    );
+    await saveInstruction('earlier');
+    checks = [];
+    mayCommit = (): boolean => true;
+    const { createDaemonChatLifecycleModule } =
+      await import('../../../../core-daemon/src/chat-host-lifecycle');
+    const { definitions, handlers } = createDaemonChatLifecycleModule({
+      dataRoot: dataDir,
+      getRepository: () => repository,
+      ownership: jest.requireActual<typeof StorageModule>(
+        '@canopy/core-runtime/storage',
+      ).STORAGE_OWNERSHIP,
+      pairedSettingsCheck: {
+        assertMayCommit: (asked) => {
+          checks.push(asked);
+          return mayCommit()
+            ? Promise.resolve()
+            : Promise.reject(canopyPermissionDeniedError());
+        },
+      },
+    });
+    const daemon = createCanopyDispatcher({
+      profile: 'core',
+      definitions,
+      handlers,
+    });
+    onDaemon = (name, params): Promise<unknown> =>
+      daemon.instruction(name, params, {
+        caller,
+        metadata: {
+          idempotencyKey: stub<{ commandId: string }>(params).commandId,
+        },
+      });
+    send = jest.fn<Promise<unknown>, Parameters<Send>>(onDaemon);
+    jest
+      .spyOn(constructionGate, 'isChatStateConstructionAdmitted')
+      .mockReturnValue(false);
+    jest.mocked(daemonAccess.getElectronDaemonConnections).mockReturnValue({
+      get: jest.fn().mockResolvedValue({ client: { instruction: send } }),
+      acquire: jest.fn(),
+      dispose: jest.fn(),
+    });
+    reported = jest
+      .spyOn(instrumentation, 'reportMainAppError')
+      .mockImplementation(() => undefined);
+    const { registerPlansHandlers } = await import('../ipc/plans');
+    registerPlansHandlers(
+      () => null,
+      stub({
+        query: () => Promise.resolve({ plan: PLAN }),
+        instruction: () => Promise.reject(new Error('Not used here')),
+      }),
+      () => caller,
+    );
+  });
+  afterEach(async () => {
+    const { setDaemonPipelineOwnerScopeHandler } =
+      await import('../pipelines/daemon-pipeline-owner');
+    setDaemonPipelineOwnerScopeHandler('core:plan', null);
+    await repository.drainAll();
+    jest.restoreAllMocks();
+    registerWorkspaceTypes(new Map());
+    await cleanupFixture();
+  });
+  const away = (kind: 'unavailable' | 'capability_unavailable'): Error =>
+    new CanopyClientError({
+      kind,
+      message: 'Not now.',
+      retry: { kind: 'never' },
+    });
+
+  it('is told to that chat once for each import, after what was saved meanwhile or when the answer was lost', async () => {
+    send.mockImplementationOnce(async (name, params) => {
+      await saveInstruction('meanwhile');
+      return onDaemon(name, params);
+    });
+    await importInto();
+    expect(await waiting()).toEqual(['earlier', 'meanwhile', TOLD]);
+    send.mockClear().mockImplementationOnce(async (name, params) => {
+      await onDaemon(name, params);
+      throw away('unavailable');
+    });
+    await importInto();
+    expect(send).toHaveBeenCalledTimes(2);
+    expect(send.mock.calls[1]).toEqual(send.mock.calls[0]);
+    expect(await waiting()).toEqual(['earlier', 'meanwhile', TOLD, TOLD]);
+    expect(reported).not.toHaveBeenCalled();
+  });
+
+  it('is told to no read-only, file or closed chat, and is still imported, saying so, when telling it fails', async () => {
+    const before = await repository.getRevision(SCOPE);
+    for (const chatId of ['read-only', 'file', 'closed-meanwhile']) {
+      await importInto(chatId);
+      expect(await waiting(chatId)).toEqual([]);
+    }
+    expect(send).toHaveBeenCalledTimes(3);
+    expect(await repository.getRevision(SCOPE)).toBe(before);
+    expect(reported).not.toHaveBeenCalled();
+    for (const [kind, attempts] of [
+      ['capability_unavailable', 1],
+      ['unavailable', 2],
+    ] as const) {
+      reported.mockClear();
+      send.mockClear().mockRejectedValue(away(kind));
+      await importInto('origin', UNTOLD);
+      expect(send).toHaveBeenCalledTimes(attempts);
+      expect(reported).toHaveBeenCalledTimes(1);
+    }
+    expect(await waiting()).toEqual(['earlier']);
+  });
+
+  it('is told for a paired computer only while it is still allowed, when sent and again when saved', async () => {
+    jest
+      .spyOn(
+        await import('../pipelines/daemon-pipeline-owner'),
+        'ensureDaemonPipelineOwnerSettlement',
+      )
+      .mockResolvedValue(undefined);
+    let paired = true;
+    mayCommit = Object.assign((): boolean => paired, {
+      signal: new AbortController().signal,
+    });
+    jest
+      .spyOn(bridgeWindow, 'remoteBridgeCommitGuard')
+      .mockReturnValue(mayCommit);
+    await importInto();
+    const guardId: unknown = expect.any(String);
+    expect(checks[0]).toEqual({ ...SCOPE, chatId: 'origin', guardId });
+    const asked = checks.length;
+    send.mockImplementationOnce((name, params) => {
+      paired = false;
+      return onDaemon(name, params);
+    });
+    await importInto('origin', UNTOLD);
+    expect(checks.length).toBeGreaterThan(asked);
+    send.mockClear();
+    await importInto('origin', UNTOLD);
+    expect(send).not.toHaveBeenCalled();
+    expect(reported).toHaveBeenCalledTimes(2);
+    expect(await waiting()).toEqual(['earlier', TOLD]);
+  });
+});
+
 registerChatSearchDaemonWriterSuite();

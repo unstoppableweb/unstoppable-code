@@ -12,22 +12,10 @@ import type {
 } from '../code/activity/pipeline/PipelineRunRows';
 import { formatRunDuration } from './workflow-time';
 
-/**
- * The Workflows Runs feed's row model (CAN-3981). Hosts project their own
- * sources into these rows: desktop from its execution, automation-run and
- * watcher stores, web from the paired desktop's pipeline runs. The feed never
- * infers one kind from another: an automation run is built from its own run
- * record even when it started a pipeline.
- */
 export type WorkflowRunKind = WorkflowKind;
 
-/** Where a run that belongs to no project shows it ran. */
 export const NO_PROJECT_LABEL = 'No project';
 
-/**
- * Which execution target a pipeline run ran on (CAN-6326): this computer or
- * the cloud, as the Run dialog's "Run on" names them.
- */
 export type WorkflowRunLocation = 'local' | 'cloud';
 
 export const WORKFLOW_RUN_LOCATION_LABELS: Readonly<
@@ -47,7 +35,6 @@ export const WORKFLOW_RUN_KIND_LABELS: Readonly<
   Record<WorkflowRunKind, string>
 > = WORKFLOW_KIND_LABELS;
 
-/** One automation run's outcome, normalized from the host's run status. */
 export type WorkflowAutomationRunStatus =
   | 'running'
   | 'success'
@@ -56,14 +43,12 @@ export type WorkflowAutomationRunStatus =
   | 'canceled'
   | 'missed';
 
-/** A watcher's place in its life, from data the hosts already hold. */
 export type WorkflowWatcherState =
   | 'watching'
   | 'firing'
   | 'fired'
   | 'delivery-failed';
 
-/** The one status vocabulary the feed filters, sorts and draws by. */
 export type WorkflowRunStatus =
   | 'queued'
   | 'running'
@@ -107,7 +92,6 @@ export const WORKFLOW_RUN_STATUS_LABELS: Readonly<
   'delivery-failed': 'Delivery failed',
 };
 
-/** What started a run. `by:` search tokens use these ids. */
 export type WorkflowRunStarter =
   | 'schedule'
   | 'catch-up'
@@ -145,8 +129,6 @@ export const WORKFLOW_RUN_STARTER_LABELS: Readonly<
   schedule: 'Schedule',
   'catch-up': 'Catch-up',
   'run-now': 'Run now',
-  // A pipeline run an automation started, when its summary doesn't say
-  // whether a schedule or Run now did (the automation run's own row does).
   automation: 'Scheduled workflow',
   manual: 'Manual',
   'plan-approved': 'Plan approved',
@@ -156,24 +138,22 @@ export const WORKFLOW_RUN_STARTER_LABELS: Readonly<
   'remote-control': 'Remote control',
   chat: 'Chat',
   hook: 'Hook',
-  // A workflow webhook binding's request (personal webhook workflows).
   webhook: 'Webhook',
 };
 
-/**
- * Actions a row can offer. `respond`, `cancel`, `edit-limit` and `retry` are
- * the row's button; the rest sit in its More menu. `edit-limit` opens the
- * setting that refused the run, so it comes before a retry that would fail
- * the same way. `hide` is offered only where the
- * host already keeps a per-run dismiss state. A host lists only what applies
- * to the row and what it can perform, so an action it cannot do is absent,
- * not disabled.
- */
+export function workflowRunStarterLabel(
+  starter: WorkflowRunStarter,
+  botsOn: boolean,
+): string {
+  return starter === 'app-advisor' && botsOn
+    ? 'Bot'
+    : WORKFLOW_RUN_STARTER_LABELS[starter];
+}
+
 export type WorkflowRunAction =
   | 'respond'
   | 'cancel'
   | 'edit-limit'
-  /** CAN-10162 R5: open the mode of the Bot that stopped the run. */
   | 'review-bot-mode'
   | 'retry'
   | 'rerun'
@@ -207,46 +187,27 @@ const PRIMARY_RUN_ACTIONS: readonly WorkflowRunAction[] = [
   'retry',
 ];
 
-/** Whether the row opens a result, and the reason shown when it cannot. */
 export type WorkflowRunResult =
   | { readonly available: true }
   | { readonly available: false; readonly reason?: string };
 
 interface WorkflowRunRowBase {
-  /** Stable across refreshes; unique in the feed. */
   readonly key: string;
   readonly name: string;
   readonly status: WorkflowRunStatus;
   readonly starter?: WorkflowRunStarter;
-  /**
-   * Where a pipeline run ran. Hosts set it only while the feed can list cloud
-   * runs, so a feed of one location doesn't say so on every row.
-   */
   readonly location?: WorkflowRunLocation;
-  /** Project and place, such as `storefront · new worktree`. */
   readonly where?: string;
-  /** Epoch milliseconds. */
   readonly startedAt?: number;
-  /** Epoch milliseconds; absent while the run is active. */
   readonly endedAt?: number;
-  /** What this run did, or why it has no result. */
   readonly detail?: string;
-  /**
-   * CAN-10162 R5: the run stopped because a Bot's mode needs the person's
-   * approval for a step, not because anything broke. It keeps its `failure`
-   * status, and shows as waiting on the person instead of as an error.
-   */
   readonly attention?: {
     readonly kind: 'bot-mode';
-    /** The Bot whose mode stopped it; null when none can be named. */
     readonly botId: string | null;
-    /** The step waits on the person's approval, not on a mode it never gets. */
     readonly needsApproval: boolean;
   };
-  /** Recorded output a row without a result expands to show. */
   readonly output?: string;
   readonly actions: readonly WorkflowRunAction[];
-  /** Key of this run's Library row, when it still has one. */
   readonly libraryRowKey?: string;
   readonly result: WorkflowRunResult;
 }
@@ -255,14 +216,12 @@ export interface WorkflowAutomationRunRow extends WorkflowRunRowBase {
   readonly kind: 'automation';
   readonly runId: string;
   readonly activityId: string;
-  /** The pipeline execution this run created and therefore owns. */
   readonly linkedExecutionId?: string;
   readonly cancellable: boolean;
 }
 
 export interface WorkflowPipelineRunRow extends WorkflowRunRowBase {
   readonly kind: 'pipeline';
-  /** The shared summary both hosts already build; never a second shape. */
   readonly summary: PipelineRunSummary;
 }
 
@@ -270,7 +229,6 @@ export interface WorkflowWatcherRunRow extends WorkflowRunRowBase {
   readonly kind: 'watcher';
   readonly watcherId: string;
   readonly state: WorkflowWatcherState;
-  /** The chat the watcher reports to. */
   readonly subscriberLabel?: string;
 }
 
@@ -279,7 +237,6 @@ export type WorkflowRunRow =
   | WorkflowPipelineRunRow
   | WorkflowWatcherRunRow;
 
-/** Pipeline execution status → feed status. */
 export function workflowRunStatusFromPipeline(
   status: PipelineRunStatus,
 ): WorkflowRunStatus {
@@ -299,10 +256,6 @@ export function workflowRunStatusFromPipeline(
   }
 }
 
-/**
- * Host automation run status → feed status. Unknown values read as a
- * failure so a status this build does not know never looks like a success.
- */
 export function normalizeAutomationRunStatus(
   status: string,
 ): WorkflowAutomationRunStatus {
@@ -342,10 +295,6 @@ export function workflowRunStatusFromWatcher(
   }
 }
 
-/**
- * A run's status in words. A Bot mode stop (CAN-10162 R5) keeps its
- * `failure` status but reads as waiting on the person.
- */
 export function workflowRunStatusLabel(
   status: WorkflowRunStatus,
   attention?: WorkflowRunRow['attention'],
@@ -356,7 +305,6 @@ export function workflowRunStatusLabel(
     : 'Stopped by Bot mode';
 }
 
-/** Running, waiting for a response, or watching: the rows pinned on top. */
 export function isActiveWorkflowRunStatus(status: WorkflowRunStatus): boolean {
   return (
     status === 'queued' ||
@@ -366,11 +314,6 @@ export function isActiveWorkflowRunStatus(status: WorkflowRunStatus): boolean {
   );
 }
 
-/**
- * Status → the shared status glyph. Waiting on the user is Needs you;
- * watching is still running; a fired watcher is done. A skipped, canceled or
- * missed run ended without an outcome and takes the Cancelled stop glyph.
- */
 export function workflowRunStatusGlyphState(
   status: WorkflowRunStatus,
 ): StatusGlyphState {
@@ -395,10 +338,6 @@ export function workflowRunStatusGlyphState(
   }
 }
 
-/**
- * The Duration cell: elapsed time for a finished run, otherwise the word for
- * where the run stands (`running`, `watching`, `skipped`).
- */
 export function workflowRunDurationLabel(row: WorkflowRunRow): string {
   switch (row.status) {
     case 'queued':
@@ -430,7 +369,6 @@ export function workflowRunDurationLabel(row: WorkflowRunRow): string {
   return '';
 }
 
-/** The Where cell: the run's location, then its project and place. */
 export function workflowRunWhereLabel(row: WorkflowRunRow): string {
   return [
     row.location === undefined
@@ -442,14 +380,12 @@ export function workflowRunWhereLabel(row: WorkflowRunRow): string {
     .join(' · ');
 }
 
-/** The action drawn as the row's button, if any. */
 export function primaryWorkflowRunAction(
   actions: readonly WorkflowRunAction[],
 ): WorkflowRunAction | undefined {
   return PRIMARY_RUN_ACTIONS.find((action) => actions.includes(action));
 }
 
-/** The actions left for the row's More menu, in menu order. */
 export function menuWorkflowRunActions(
   actions: readonly WorkflowRunAction[],
 ): readonly WorkflowRunAction[] {
@@ -472,10 +408,6 @@ export function menuWorkflowRunActions(
   );
 }
 
-/**
- * Active rows first, then newest first. Rows without a start time sort last
- * within their group; ties keep a stable order by key.
- */
 export function sortWorkflowRunRows(
   rows: readonly WorkflowRunRow[],
 ): readonly WorkflowRunRow[] {
@@ -490,14 +422,12 @@ export function sortWorkflowRunRows(
   });
 }
 
-/** The Runs tab count: rows that are running, waiting or watching. */
 export function countActiveWorkflowRuns(
   rows: readonly WorkflowRunRow[],
 ): number {
   return rows.filter((row) => isActiveWorkflowRunStatus(row.status)).length;
 }
 
-/** The run kinds this host can show, for the Kind filter's options. */
 export function availableWorkflowRunKinds(
   capabilities: CanopyCapabilities,
 ): readonly WorkflowRunKind[] {

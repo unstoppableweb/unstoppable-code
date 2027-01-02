@@ -19,6 +19,10 @@ import {
   CatalogOrganizationDefaultsGetResultSchema,
   OrganizationReceiptsSchema,
 } from '@canopy/protocol/canopy-core';
+import {
+  isBotProjectId,
+  PIPELINE_EDITOR_PROJECT_ID,
+} from '@canopy/protocol/chat-targets';
 import type { ChatTabPluginSelections } from '@canopy/protocol/plugins/selections';
 import type { DaemonCatalogMcpCuratedOptions } from './catalog-mcp-curated';
 import type { CapabilitySetupRelay } from './catalog-capability-setup';
@@ -40,17 +44,9 @@ export type OrganizationWorkspaceReader = (id: string) => Promise<{
   }>;
 }>;
 
-/**
- * A project's shared connections as the desktop shows and selects them
- * (CAN-6246): only available ones a ref can name. The hosted proxy decides
- * every call, so this copy never widens access.
- */
 function sharedConnectionsOf(
   setup: Pick<CatalogProjectSetupGetResult, 'connectors'>,
 ): OrganizationSharedConnection[] {
-  // A member not added to the project, directly or through a team, may not
-  // use its connections (CAN-6247), so their chats carry none. A server from
-  // before `canUse` sends none, and the proxy still decides every call.
   if (setup.connectors?.canUse === false) return [];
   return (setup.connectors?.effective ?? []).flatMap(({ item, source }) =>
     item.available && item.configId !== undefined && item.serverKey !== ''
@@ -70,12 +66,6 @@ function sharedConnectionsOf(
   );
 }
 
-/**
- * The organization's default pipelines a project switched off (phase 10b).
- * The server keeps `removed` as stored and lets an explicit addition win, so
- * a removed ref counts only while it is still an organization default and
- * the project's effective set does not hold it.
- */
 function switchedOffPipelines(
   setup: Pick<
     CatalogProjectSetupGetResult,
@@ -118,6 +108,87 @@ function sameScope(
           (b.kind === 'org-project' && a.orgProjectId === b.orgProjectId));
 }
 
+const receiptsPath = (dataRoot: string): string =>
+  join(dataRoot, 'organization-capabilities', 'cache.json');
+
+export async function readOrganizationReceipts(
+  dataRoot: string,
+): Promise<OrganizationReceipts> {
+  let text: string;
+  try {
+    text = await readFile(receiptsPath(dataRoot), 'utf8');
+  } catch (error) {
+    if (
+      typeof error === 'object' &&
+      error !== null &&
+      'code' in error &&
+      error.code === 'ENOENT'
+    )
+      return { version: 1, snapshots: [] };
+    throw unavailable();
+  }
+  try {
+    return OrganizationReceiptsSchema.parse(JSON.parse(text));
+  } catch {
+    throw unavailable();
+  }
+}
+
+const agentIdsIn = (
+  snapshots: readonly Snapshot[],
+  counts: (ref: { readonly createdByOrganization: boolean }) => boolean,
+): string[] =>
+  snapshots
+    .flatMap(({ items }) => items)
+    .flatMap((item) =>
+      item.status === 'installed' && item.agentRef && counts(item.agentRef)
+        ? [item.agentRef.agentId]
+        : [],
+    );
+
+export type OrganizationAgentCheck = (
+  projectId: string,
+  agentId: string,
+) => Promise<boolean>;
+
+export function createOrganizationAgentCheck(options: {
+  readonly dataRoot: string;
+  readonly workspace: () => OrganizationWorkspaceReader | undefined;
+  readonly accountId: () => Promise<string | undefined>;
+}): OrganizationAgentCheck {
+  return async (projectId, agentId) => {
+    const { snapshots, pendingAgentRemovals = [] } =
+      await readOrganizationReceipts(options.dataRoot);
+    if (
+      !pendingAgentRemovals.includes(agentId) &&
+      !agentIdsIn(snapshots, (ref) => ref.createdByOrganization).includes(
+        agentId,
+      )
+    )
+      return true;
+    if (projectId === PIPELINE_EDITOR_PROJECT_ID || isBotProjectId(projectId))
+      return false;
+    const [workspace, accountId] = await Promise.all([
+      options.workspace()?.(projectId),
+      options.accountId(),
+    ]);
+    if (!workspace || accountId === undefined) throw unavailable();
+    const { scope } = workspace;
+    if (scope.kind === 'personal') return false;
+    const orgProjectId =
+      scope.kind === 'org-project' ? scope.orgProjectId : null;
+    return agentIdsIn(
+      snapshots.filter(
+        (row) =>
+          row.accountId === accountId &&
+          row.scope.organizationId === scope.organizationId &&
+          row.scope.projectId === orgProjectId,
+      ),
+      () => true,
+    ).includes(agentId);
+  };
+}
+
 export function createOrganizationLayerHandlers(
   options: DaemonCatalogMcpCuratedOptions,
   peerGrant: string,
@@ -130,11 +201,7 @@ export function createOrganizationLayerHandlers(
     typeof CORE_CATALOG_ORGANIZATION_LAYER_INSTRUCTIONS
   >;
 } {
-  const path = join(
-    options.dataRoot,
-    'organization-capabilities',
-    'cache.json',
-  );
+  const path = receiptsPath(options.dataRoot);
   let revision = randomUUID();
   let loaded: Promise<OrganizationReceipts> | undefined;
   let writes: Promise<void> = Promise.resolve();
@@ -150,32 +217,12 @@ export function createOrganizationLayerHandlers(
         retry: { kind: 'never' },
       });
   }
-  async function load(): Promise<OrganizationReceipts> {
-    let text: string;
-    try {
-      text = await readFile(path, 'utf8');
-    } catch (error) {
-      if (
-        typeof error === 'object' &&
-        error !== null &&
-        'code' in error &&
-        error.code === 'ENOENT'
-      )
-        return { version: 1, snapshots: [] };
-      throw unavailable();
-    }
-    try {
-      return OrganizationReceiptsSchema.parse(JSON.parse(text));
-    } catch {
-      throw unavailable();
-    }
-  }
   async function current(): Promise<{
     revision: string;
     receipts: OrganizationReceipts;
   }> {
     await writes;
-    const pending = (loaded ??= load());
+    const pending = (loaded ??= readOrganizationReceipts(options.dataRoot));
     try {
       const receipts = await pending;
       if (pending !== loaded) return await current();
@@ -186,8 +233,6 @@ export function createOrganizationLayerHandlers(
     }
   }
 
-  // Hosted reads are account-bound, and the same relay keeps its credential
-  // fence through teardown. Only a live refusal invalidates a previous install.
   async function fetchSetup(
     organizationId: string,
     projectId: string | null,
@@ -261,7 +306,6 @@ export function createOrganizationLayerHandlers(
         context,
       ) => {
         peer(context);
-        // Only the installer needs the full document for cross-set pruning.
         if (!forWorkspace) return structuredClone(await current());
         const accountId = context.metadata.expectedCloudAccountId;
         if (!accountId || !options.organizationWorkspace) throw unavailable();
@@ -390,7 +434,6 @@ export function createOrganizationLayerHandlers(
             await unlink(temporary).catch(() => undefined);
             throw unavailable();
           }
-          // The rename committed even if the directory flush loses its reply.
           loaded = Promise.resolve(next);
           revision = randomUUID();
           access.clear();

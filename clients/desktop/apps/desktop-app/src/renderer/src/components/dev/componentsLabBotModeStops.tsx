@@ -50,10 +50,6 @@ const BLOCKS: readonly {
 
 const noop = (): void => undefined;
 
-/**
- * CAN-10162 R5: a run's step a Bot's mode stopped, and the schedules a
- * Bot's mode keeps from running alone.
- */
 export function BotModeStopsSpecimen(): JSX.Element {
   return (
     <SpecimenPanel>

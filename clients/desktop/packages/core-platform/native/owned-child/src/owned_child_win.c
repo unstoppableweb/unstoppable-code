@@ -1,25 +1,3 @@
-// Owned daemon root for startup rollback, owned jobs for execution
-// children, the host's power execution state, the token's default owner,
-// handle-confined W5 capture reads (confined_read_win.c) and Recycle Bin
-// moves (recycle_item_win.c) (Windows).
-//
-// The root is created suspended inside a job of its own
-// (PROC_THREAD_ATTRIBUTE_JOB_LIST) and resumed only once its membership is
-// confirmed. The job kills on close and permits no breakaway, so every
-// descendant stays in it, including those libuv lets break away silently from
-// its own jobs. The job handle is not inheritable and never leaves this addon:
-// a launcher crash closes it and the kernel ends the tree. commit() clears
-// kill-on-close; a process cannot leave its job, so a committed daemon and its
-// helpers stay in a job that no longer ends them.
-//
-// Execution children start the same way, suspended inside a job of their own
-// with the same limits, so no descendant can start outside it. Their stdio
-// are named pipes the host connects to; the child runs only once each pipe's
-// client is the host.
-//
-// The record holds the root's process handle, so its PID cannot name another
-// process while the record exists; every action goes through that handle or
-// the job, never a PID. Errors carry fixed text: no paths, arguments, or input.
 #ifndef _WIN32
 #error "core-owned-child (Windows) supports Windows only"
 #endif
@@ -53,19 +31,15 @@
 #include "owned_child_win_internal.h"
 #include "recycle_item_win.h"
 
-// Windows 10 headers only define it for _WIN32_WINNT >= 0x0A00.
 #ifndef PROC_THREAD_ATTRIBUTE_JOB_LIST
 #define PROC_THREAD_ATTRIBUTE_JOB_LIST \
   ProcThreadAttributeValue(13, FALSE, TRUE, FALSE)
 #endif
 
-// One argument or environment string, in UTF-16 code units.
 #define MAX_STRING_CHARS 32767
 #define MAX_VECTOR 4096
-// CreateProcessW's limit, including the terminating NUL.
 #define MAX_COMMAND_LINE 32767
 
-// Process-wide, so a serial never resolves in a load that did not issue it.
 static volatile LONG64 next_serial = 0;
 
 typedef struct {
@@ -100,9 +74,6 @@ static root_state inspect_root(const record *item) {
   }
 }
 
-// Live processes in the job, nested jobs included; -1 when the query fails.
-// A running root counts itself, and the hidden console host of a console root
-// is a member too, until it exits after its last client.
 static int64_t job_active(HANDLE job) {
   if (!job) return -1;
   JOBOBJECT_BASIC_ACCOUNTING_INFORMATION info;
@@ -112,8 +83,6 @@ static int64_t job_active(HANDLE job) {
   return (int64_t)info.ActiveProcesses;
 }
 
-// Ends every process in the job, nested jobs included. The root is also ended
-// through its own handle, which is safe because the handle pins its identity.
 static bool terminate_job(record *item) {
   if (!item) return false;
   item->terminated = true;
@@ -188,9 +157,6 @@ bool owned_child_unlink_record(instance *inst, record *target) {
   return removed;
 }
 
-// Synchronous rollback for paths that cannot wait on the event loop: host
-// exit, env teardown, and a failed start. Returns true once the root has
-// exited and the job holds no live process.
 bool owned_child_rollback_blocking(record *item) {
   if (!item || !item->process || !item->job) return false;
   ULONGLONG deadline = GetTickCount64() + DEADLINE_MS;
@@ -198,7 +164,6 @@ bool owned_child_rollback_blocking(record *item) {
     root_state root = inspect_root(item);
     if (root == ROOT_LOST) return false;
     if (root == ROOT_EXITED && job_active(item->job) == 0) return true;
-    // Repeated: a process created after the previous call is ended next.
     terminate_job(item);
     if (GetTickCount64() >= deadline) return false;
     Sleep(10);
@@ -218,10 +183,6 @@ typedef struct {
   HANDLE worker_copy;
 } helper_teardown_entry;
 
-// Env teardown: signal and cancel any in-flight helper workers first without
-// holding inst->lock, then roll back uncommitted daemons and helper jobs while
-// preserving committed daemons untouched. Per-record and instance refcounts
-// prevent freeing structs while an orphaned worker still holds a reference.
 static void env_cleanup(void *data) {
   instance *inst = data;
   if (!inst) return;
@@ -299,7 +260,6 @@ static void env_cleanup(void *data) {
     } else if (item->state == OWNED) {
       if (!owned_child_rollback_blocking(item)) report_teardown_failure();
     }
-    // Committed daemons (!helper_mode && state == COMMITTED) are left running.
     owned_child_record_release(item);
     item = next;
   }
@@ -312,9 +272,6 @@ static void finalize_token(napi_env env, void *data, void *hint) {
   free(data);
 }
 
-// Resolves a handle issued by this load's spawn and not yet released, returning
-// a retained record reference. Callers must call owned_child_record_release().
-// Helper-mode records are isolated from daemon/execution token lookups.
 static record *resolve_handle(napi_env env, instance *inst, napi_value value) {
   napi_valuetype type;
   bool tagged = false;
@@ -382,9 +339,6 @@ static napi_value make_state(napi_env env, const char *state) {
   return out;
 }
 
-// Copies a JS string as UTF-16, lone surrogates included, without embedded
-// NULs. Returns NULL with no exception pending; the caller throws one fixed
-// error.
 static wchar_t *copy_string(napi_env env, napi_value value) {
   napi_valuetype type;
   size_t size = 0;
@@ -434,8 +388,6 @@ static wchar_t **copy_vector(napi_env env, napi_value value, size_t minimum,
 
 static bool separator(wchar_t c) { return c == L'\\' || c == L'/'; }
 
-// A drive (`C:\`) or UNC (`\\server\share`) path. Drive-relative, rooted-only
-// and `\\?\` / `\\.\` device paths are refused, as in the TS path helpers.
 static bool fully_qualified(const wchar_t *path) {
   wchar_t drive = (wchar_t)(path[0] | 0x20);
   if (drive >= L'a' && drive <= L'z' && path[1] == L':' && separator(path[2]))
@@ -449,9 +401,6 @@ static bool fully_qualified(const wchar_t *path) {
   return path[at] != 0 && at > 3 && separator(path[at - 1]);
 }
 
-// libuv's quote_cmd_arg: the root parses its argv exactly as a child Node
-// spawns does (CommandLineToArgvW and the MSVC CRT agree on these rules).
-// Writes at most 2 * length + 2 characters and returns the new end.
 static wchar_t *quote_argument(const wchar_t *source, wchar_t *target) {
   size_t length = wcslen(source);
   if (length == 0) {
@@ -470,8 +419,6 @@ static wchar_t *quote_argument(const wchar_t *source, wchar_t *target) {
     *target++ = L'"';
     return target;
   }
-  // Backslashes double only before a quote or the closing quote; every
-  // embedded quote is escaped. Built back to front, then reversed.
   *target++ = L'"';
   wchar_t *start = target;
   bool quote_hit = true;
@@ -495,14 +442,12 @@ static wchar_t *quote_argument(const wchar_t *source, wchar_t *target) {
   return target;
 }
 
-// NULL when the quoted line would exceed CreateProcessW's limit.
 static wchar_t *command_line(wchar_t **args, size_t count) {
   size_t unquoted = 0, capacity = 1;
   for (size_t n = 0; n < count; n++) {
     unquoted += wcslen(args[n]) + 1;
     capacity += 2 * wcslen(args[n]) + 3;
   }
-  // Quoting never shortens the line.
   if (unquoted > MAX_COMMAND_LINE) return NULL;
   wchar_t *line = calloc(capacity, sizeof *line);
   if (!line) return NULL;
@@ -523,8 +468,6 @@ static size_t key_length(const wchar_t *entry) {
   return (size_t)(wcschr(entry, L'=') - entry);
 }
 
-// Windows orders an environment block by name, case-insensitively and
-// ordinally (CompareStringOrdinal), without regard to locale.
 static int compare_keys(const void *left, const void *right) {
   const wchar_t *a = *(wchar_t *const *)left;
   const wchar_t *b = *(wchar_t *const *)right;
@@ -533,9 +476,6 @@ static int compare_keys(const void *left, const void *right) {
          CSTR_EQUAL;
 }
 
-// The complete child environment, sorted, as one UTF-16 block. Each entry
-// needs a name before its `=`; names differing only in case are refused,
-// because Windows treats them as one variable. Nothing is inherited.
 static wchar_t *environment_block(wchar_t **entries, size_t count) {
   size_t chars = 2;
   for (size_t n = 0; n < count; n++) {
@@ -557,8 +497,6 @@ static wchar_t *environment_block(wchar_t **entries, size_t count) {
   return block;
 }
 
-// Roots take it non-inheritable and lend inheritance in create_root;
-// execution children take it inheritable for their own handle list.
 static HANDLE open_nul(DWORD access, BOOL inheritable) {
   SECURITY_ATTRIBUTES attributes = {(DWORD)sizeof attributes, NULL,
                                     inheritable};
@@ -566,9 +504,6 @@ static HANDLE open_nul(DWORD access, BOOL inheritable) {
                      &attributes, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
 }
 
-// Unnamed and not inheritable. No breakaway flag: a descendant that asks to
-// break away is refused, and silent breakaway from nested libuv jobs stops
-// here. Die-on-unhandled-exception keeps Windows Error Reporting dialogs off.
 bool owned_child_set_kill_on_close(HANDLE job, bool kill) {
   JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits;
   memset(&limits, 0, sizeof limits);
@@ -589,17 +524,10 @@ HANDLE owned_child_create_job(void) {
   return job;
 }
 
-// CAN-5865 Unit A: root custody. Hardened descriptors give SYSTEM full
-// access, the user only waits, limited queries and termination (so Task
-// Manager can still end it, Stage 0b R13), and OWNER RIGHTS READ_CONTROL
-// alone, which removes the owner's implicit WRITE_DAC and WRITE_OWNER.
 #define HARDENED_SYSTEM 0x1fffff
 #define HARDENED_PROCESS_USER \
   (SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE)
 #define HARDENED_THREAD_USER (SYNCHRONIZE | THREAD_QUERY_LIMITED_INFORMATION)
-// Retained root handles: every launcher-side operation works through these
-// (Stage 0b R7). Windows reports the shrunk thread handle as 0x1002: it adds
-// THREAD_RESUME (0x1000), which only resumes.
 #define RETAINED_PROCESS \
   (SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE)
 #define RETAINED_THREAD THREAD_SUSPEND_RESUME
@@ -620,7 +548,6 @@ static bool read_token_user(token_user *info) {
   return ok;
 }
 
-// LocalFree the result. The owner is the user, as on an ordinary root.
 static PSECURITY_DESCRIPTOR hardened_descriptor(PSID user, DWORD user_mask) {
   LPWSTR sid = NULL;
   wchar_t sddl[512];
@@ -637,7 +564,6 @@ static PSECURITY_DESCRIPTOR hardened_descriptor(PSID user, DWORD user_mask) {
   return descriptor;
 }
 
-// Exactly the three allow ACEs of hardened_descriptor, in any order.
 static bool hardened_dacl(PACL dacl, PSID user, DWORD user_mask) {
   BYTE system[SECURITY_MAX_SID_SIZE], owner_rights[SECURITY_MAX_SID_SIZE];
   DWORD system_size = sizeof system, owner_size = sizeof owner_rights;
@@ -669,7 +595,6 @@ static bool hardened_dacl(PACL dacl, PSID user, DWORD user_mask) {
   return true;
 }
 
-// `object` needs READ_CONTROL.
 static bool object_hardened(HANDLE object, PSID user, DWORD user_mask) {
   PACL dacl = NULL;
   PSECURITY_DESCRIPTOR descriptor = NULL;
@@ -684,7 +609,6 @@ static bool object_hardened(HANDLE object, PSID user, DWORD user_mask) {
 typedef NTSTATUS(NTAPI *query_object_fn)(HANDLE, OBJECT_INFORMATION_CLASS,
                                          PVOID, ULONG, PULONG);
 
-// The handle grants every `required` right and nothing outside `allowed`.
 static bool granted_within(HANDLE handle, ACCESS_MASK required,
                            ACCESS_MASK allowed) {
   HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
@@ -701,8 +625,6 @@ static bool granted_within(HANDLE handle, ACCESS_MASK required,
          (basic.GrantedAccess & ~allowed) == 0;
 }
 
-// Fresh READ_CONTROL opens: OWNER RIGHTS grants it. The caller's retained
-// handles keep the PID and TID from naming any other object meanwhile.
 static bool root_hardened(DWORD pid, DWORD tid, PSID user) {
   HANDLE process = OpenProcess(READ_CONTROL, FALSE, pid);
   HANDLE thread = OpenThread(READ_CONTROL, FALSE, tid);
@@ -727,8 +649,6 @@ static void throw_custody(napi_env env, DWORD win32) {
   napi_throw(env, error);
 }
 
-// The root's inherited handles and, on channel roots only, the hardened
-// process and primary-thread descriptors (NULL on plain roots).
 typedef struct {
   HANDLE in;
   HANDLE out;
@@ -736,27 +656,6 @@ typedef struct {
   SECURITY_ATTRIBUTES *thread;
 } root_launch;
 
-// Creates the root suspended, in `job`, inheriting only `in` and `out` (the
-// handle list), never any other inheritable handle of the launcher,
-// a hidden console of its own (its console children need no window either),
-// its own Ctrl+C group, and the Windows directory as working directory, so no
-// install or repository directory is held open or searched for DLLs.
-//
-// When the launcher is itself in a job, the root first asks to break away, so
-// a committed daemon outlives the launcher's job. Node and Electron join a
-// kill-on-close libuv job of their own on their first spawn, so this is the
-// usual case. A job that refuses explicit
-// breakaway fails the call; the root is then created nested inside it, and
-// that enclosing job bounds the daemon's lifetime.
-//
-// `in` (the read end of the private stdin pipe, CAN-5771, or NUL) and `out`
-// (NUL) are created not inheritable. Both are marked inheritable only for the
-// CreateProcessW calls below and cleared again on every path, so a
-// CreateProcessW with bInheritHandles=TRUE and no handle list on another
-// launcher thread can inherit them only inside that window. The launcher's JS
-// thread cannot interleave: this call is synchronous on it, as libuv's spawns
-// are. `launch_error` receives CreateProcessW's own error when it refuses the
-// image, such as 1260 (AppLocker), 4551 (App Control) or 225 (Defender).
 static bool create_root(const wchar_t *executable, wchar_t *line,
                         wchar_t *environment, HANDLE job,
                         const root_launch *launch,
@@ -807,8 +706,6 @@ static bool create_root(const wchar_t *executable, wchar_t *line,
                                       flags | CREATE_BREAKAWAY_FROM_JOB,
                                       environment, directory,
                                       &startup.StartupInfo, created);
-      // Any refusal of the breakaway attempt falls back to nesting; a request
-      // that cannot start at all fails the same way again.
       if (!ok) {
         ok = CreateProcessW(executable, line, launch->process, launch->thread,
                             TRUE, flags, environment, directory,
@@ -817,7 +714,6 @@ static bool create_root(const wchar_t *executable, wchar_t *line,
       }
     }
   }
-  // The caller closes both next; clearing the flags first shortens the window.
   SetHandleInformation(in, HANDLE_FLAG_INHERIT, 0);
   SetHandleInformation(out, HANDLE_FLAG_INHERIT, 0);
   if (initialized) DeleteProcThreadAttributeList(attributes);
@@ -825,8 +721,6 @@ static bool create_root(const wchar_t *executable, wchar_t *line,
   return ok;
 }
 
-// A record whose handle cannot be delivered: roll the child back here. Only
-// a confirmed rollback reports `code`.
 static napi_value fail_rolled_back(napi_env env, instance *inst, record *item,
                                    const char *code, const char *message) {
   bool cleaned = owned_child_rollback_blocking(item);
@@ -855,9 +749,6 @@ static bool set_text(napi_env env, napi_value object, const char *key,
          napi_set_named_property(env, object, key, value) == napi_ok;
 }
 
-// Wraps a fresh record, with the pipe names of an execution child when given;
-// on failure the child is rolled back here, since no handle can be returned
-// for it.
 static napi_value make_handle(napi_env env, instance *inst, record *item,
                               wchar_t *const *pipe_names) {
   napi_value handle, result;
@@ -901,21 +792,6 @@ static uint64_t creation_ticks(HANDLE process) {
   return ((uint64_t)created.dwHighDateTime << 32) | created.dwLowDateTime;
 }
 
-// The header locates the channel, not admission evidence. Only stdin and the
-// NUL output are inherited (create_root's handle list); neither the server,
-// the stdin writer nor any process, thread or job handle enters the child.
-//
-// stdin, on a plain spawn as on a channel spawn, is a private anonymous pipe
-// (CAN-5771): the payload (at most 4096 bytes, below the 8192-byte buffer, so
-// the write never blocks) is written and the writer closed before the root is
-// created. The root reads the payload, then EOF; no launcher handle remains.
-//
-// Every root's process and thread handles are shrunk to the retained rights
-// before it runs; a channel root is also created with hardened descriptors,
-// read back before it runs. Neither closes the window inside CreateProcessW,
-// where a racing same-user DuplicateHandle can still copy the full handles
-// (Stage 0b R4, R5): this bounds their lifetime after the call, and refuses
-// fresh opens of a channel root.
 static napi_value spawn_root(napi_env env, napi_callback_info info,
                               bool with_channel) {
   size_t argc = 5;
@@ -954,8 +830,6 @@ static napi_value spawn_root(napi_env env, napi_callback_info info,
   HANDLE in = INVALID_HANDLE_VALUE, writer = NULL;
   bool has_input = with_channel || stdin_type == napi_string;
   if (job && has_input) {
-    // Neither end is inheritable; create_root lends `in` inheritance, as
-    // it does the NUL handles', only for its own CreateProcessW.
     SECURITY_ATTRIBUTES attributes = {(DWORD)sizeof attributes, NULL, FALSE};
     if (!CreatePipe(&in, &writer, &attributes, 8192)) {
       in = INVALID_HANDLE_VALUE;
@@ -1039,8 +913,6 @@ static napi_value spawn_root(napi_env env, napi_callback_info info,
     if (job) CloseHandle(job);
     free(item);
     if (valid && launch_error != 0) {
-      // The launch error alone, as a number: a security policy that refused
-      // the image is told apart from an ordinary failure in JS.
       napi_value message, error, number;
       napi_create_string_utf8(env, "Owned child could not be started.",
                               NAPI_AUTO_LENGTH, &message);
@@ -1058,9 +930,6 @@ static napi_value spawn_root(napi_env env, napi_callback_info info,
                      : "Owned child call is invalid.");
     return NULL;
   }
-  // Each full handle closes only once its reduced copy exists. A failed
-  // process copy keeps the full handle so rollback can still confirm the
-  // never-resumed root's exit; custody then fails and nothing is resumed.
   HANDLE process = NULL, thread = NULL;
   bool shrunk = true;
   if (DuplicateHandle(GetCurrentProcess(), created.hProcess,
@@ -1094,7 +963,6 @@ static napi_value spawn_root(napi_env env, napi_callback_info info,
       (!with_channel || root_hardened(created.dwProcessId,
                                       created.dwThreadId,
                                       owner.user.User.Sid));
-  // Resumed only inside the job; otherwise it is ended before it ever runs.
   BOOL member = FALSE;
   bool contained = custody && IsProcessInJob(process, job, &member) &&
                    member && ResumeThread(thread) != (DWORD)-1;
@@ -1117,9 +985,6 @@ static napi_value spawn_channel(napi_env env, napi_callback_info info) {
   return spawn_root(env, info, true);
 }
 
-// observe(handle) -> { state: 'running' | 'lost' } | { state: 'exited', code, signal }
-// A root this addon terminated reports SIGKILL's number and no code; any other
-// exit reports its unsigned exit code.
 static napi_value observe(napi_env env, napi_callback_info info) {
   instance *inst;
   record *item = handle_arg(env, info, &inst);
@@ -1172,7 +1037,6 @@ static napi_value enumeration_failed(napi_env env) {
   return NULL;
 }
 
-// stopGroup(handle): terminates the owned job of a held root.
 static napi_value stop_group(napi_env env, napi_callback_info info) {
   instance *inst;
   record *item = handle_arg(env, info, &inst);
@@ -1191,8 +1055,6 @@ static napi_value stop_group(napi_env env, napi_callback_info info) {
   return out;
 }
 
-// members(handle) -> live job members other than the root, nested jobs and
-// the root's console host included.
 static napi_value members(napi_env env, napi_callback_info info) {
   instance *inst;
   record *item = handle_arg(env, info, &inst);
@@ -1212,8 +1074,6 @@ static napi_value members(napi_env env, napi_callback_info info) {
   return out;
 }
 
-// release(handle) -> true once the handles are closed; false while the root
-// runs or, for an uncommitted handle, while its job has a live process.
 static napi_value release(napi_env env, napi_callback_info info) {
   instance *inst;
   record *item = handle_arg(env, info, &inst);
@@ -1242,9 +1102,6 @@ static napi_value release(napi_env env, napi_callback_info info) {
   return out;
 }
 
-// commit(handle): clears kill-on-close, so neither the launcher's exit nor a
-// later rollback ends the daemon. An exited root is refused: its surviving
-// job must be rolled back, not disowned.
 static napi_value commit(napi_env env, napi_callback_info info) {
   instance *inst;
   record *item = handle_arg(env, info, &inst);
@@ -1259,7 +1116,6 @@ static napi_value commit(napi_env env, napi_callback_info info) {
       throw_code(env, "ERR_OWNED_CHILD_COMMIT",
                  "Owned child could not be committed.");
     } else if (inspect_root(item) != ROOT_RUNNING) {
-      // A root that exited meanwhile leaves its job to rollback, as above.
       if (!owned_child_set_kill_on_close(item->job, true)) {
         throw_code(env, "ERR_OWNED_CHILD_COMMIT",
                    "Owned child could not be committed.");
@@ -1278,8 +1134,6 @@ static napi_value commit(napi_env env, napi_callback_info info) {
   return out;
 }
 
-// rollbackSync(handle) -> true once the job is empty and the handles closed.
-// Blocks up to the deadline; for host exit, where no timer can run.
 static napi_value rollback_sync(napi_env env, napi_callback_info info) {
   instance *inst;
   record *item = handle_arg(env, info, &inst);
@@ -1297,9 +1151,6 @@ static napi_value rollback_sync(napi_env env, napi_callback_info info) {
   return out;
 }
 
-// Only failed daemon/execution handle constructions: never touches delivered
-// children, committed daemons, or helper_mode records. Traverses one record at
-// a time with zero heap allocation so OOM never skips rolling back live trees.
 bool owned_child_rollback_undelivered(instance *inst) {
   if (!inst) return false;
   AcquireSRWLockExclusive(&inst->lock);
@@ -1340,8 +1191,6 @@ static napi_value rollback_undelivered(napi_env env, napi_callback_info info) {
   return make_bool(env, owned_child_rollback_undelivered((instance *)data));
 }
 
-// The token user alone: owner, and the only allow ACE (generic read and
-// write), as the secured daemon pipe grants. LocalFree the result.
 PSECURITY_DESCRIPTOR owned_child_user_only_descriptor(void) {
   token_user info;
   LPWSTR sid = NULL;
@@ -1368,11 +1217,6 @@ static bool valid_nonce(const wchar_t *nonce) {
 
 #define PIPE_NAME_CHARS 96
 
-// One stdio pipe, named by this process, the caller's nonce and the stream.
-// FILE_FLAG_FIRST_PIPE_INSTANCE and a single instance mean nobody else can
-// have created or later serve it; the child keeps the synchronous server end,
-// as libuv gives a child the synchronous end of its pipes. stdin carries data
-// to the child, stdout and stderr from it.
 static HANDLE create_pipe(wchar_t *name, const wchar_t *nonce, size_t stream,
                           PSECURITY_DESCRIPTOR descriptor) {
   if (swprintf(name, PIPE_NAME_CHARS, L"\\\\.\\pipe\\canopy-execution-%lu-%ls-%u",
@@ -1391,7 +1235,6 @@ static HANDLE create_pipe(wchar_t *name, const wchar_t *nonce, size_t stream,
   return pipe == INVALID_HANDLE_VALUE ? NULL : pipe;
 }
 
-// An inheritable copy for the child alone; closed once the child exists.
 static HANDLE inheritable(HANDLE source) {
   HANDLE copy = NULL;
   if (!DuplicateHandle(GetCurrentProcess(), source, GetCurrentProcess(), &copy,
@@ -1400,11 +1243,6 @@ static HANDLE inheritable(HANDLE source) {
   return copy;
 }
 
-// Creates an execution child suspended, already in `job`, with exactly the
-// three stdio handles inherited, as Node would start it with windowsHide: a
-// hidden console of its own, the requested working directory, and no new
-// process group. No breakaway is attempted, so the child also stays in any
-// job of the host's that does not let it break away silently.
 static bool create_execution(const wchar_t *executable, wchar_t *line,
                              wchar_t *environment, const wchar_t *directory,
                              HANDLE job, HANDLE stdio[STDIO_COUNT],
@@ -1443,16 +1281,6 @@ static bool create_execution(const wchar_t *executable, wchar_t *line,
   return ok;
 }
 
-// launch(executable, argv, envPairs, cwd, nonce, stdinPipe)
-//   -> { handle, pid, stdin, stdout, stderr }
-// Creates an execution child suspended inside a job of its own with the root
-// limits above (kill on close, no breakaway), so it runs no instruction, and
-// creates no descendant, outside that job. Its stdout and stderr, and its
-// stdin when `stdinPipe` is set (NUL otherwise), are named pipes whose names
-// are returned: Node cannot hand pipes it owns to a child it did not start,
-// so the caller connects to them as their only client, then calls resume().
-// The record takes the same stop, release and rollback paths as roots and is
-// never committed; a child stopped before resume() never runs.
 static napi_value launch_child(napi_env env, napi_callback_info info) {
   size_t argc = 6;
   napi_value argv[6];
@@ -1540,11 +1368,6 @@ static napi_value launch_child(napi_env env, napi_callback_info info) {
   return out_value;
 }
 
-// resume(handle) -> true once the launched child runs. Each of its pipes must
-// be connected, and by this process: a pipe another process connected to
-// first is refused, and the caller then stops the job, which ends the child
-// before it ever ran. The server ends are closed here, so the child holds the
-// only ones and its exit ends the streams.
 static napi_value resume_child(napi_env env, napi_callback_info info) {
   instance *inst;
   record *item = handle_arg(env, info, &inst);
@@ -1576,9 +1399,6 @@ static napi_value resume_child(napi_env env, napi_callback_info info) {
   return out;
 }
 
-// Windows connection custody is deliberately not Darwin audit evidence.
-// A connection PID identifies the opener, not every future writer after a
-// hostile same-user DuplicateHandle; W2 must not interpret it as the latter.
 typedef struct {
   const instance *owner;
   HANDLE pipe;
@@ -1615,8 +1435,6 @@ static void throw_channel(napi_env env, const char *stage, DWORD win32) {
   napi_throw(env, error);
 }
 
-// Client-side connection: identity comes from GetNamedPipeServerProcessId,
-// never from bytes received on the pipe. The opened process stays held.
 static napi_value connect_launcher(napi_env env, napi_callback_info info) {
   size_t argc = 3;
   napi_value argv[3];
@@ -1726,8 +1544,6 @@ static bool channel_arg(napi_env env, napi_value handle, instance *inst,
   return true;
 }
 
-// A client owns its retained launcher handle only while the channel is live.
-// The server's process handle belongs to the launch record, not the channel.
 static void retire_channel(channel_view *view) {
   if (*view->pipe) CloseHandle(*view->pipe);
   *view->pipe = NULL;
@@ -1738,13 +1554,9 @@ static void retire_channel(channel_view *view) {
   }
 }
 
-// 0: waiting for the first connection, 1: exact peer, -1: retired.
-// A wrong first connector retires the name, never reconnects it.
 static int channel_connected(channel_view *view) {
   if (!*view->pipe) return -1;
   if (!view->process) goto retire;
-  // In nonblocking mode the listening transition is explicit. A PID query
-  // before a connection exists is not a peer observation.
   if (view->server && !*view->seen) {
     BOOL accepted = ConnectNamedPipe(*view->pipe, NULL);
     DWORD error = accepted ? ERROR_SUCCESS : GetLastError();
@@ -1752,7 +1564,6 @@ static int channel_connected(channel_view *view) {
       if (WaitForSingleObject(view->process, 0) != WAIT_TIMEOUT) goto retire;
       return 0;
     }
-    // A client may write and close before the server's first poll.
     if (error != ERROR_SUCCESS && error != ERROR_PIPE_CONNECTED &&
         error != ERROR_NO_DATA) goto retire;
   }
@@ -1779,8 +1590,6 @@ retire:
   return -1;
 }
 
-// Custody evidence for W2 qualification: whether this process, and the peer
-// `held` pins, carry the hardened process DACL. A fact, not admission.
 static napi_value custody_facts(napi_env env, HANDLE held, DWORD pid) {
   token_user owner;
   memset(&owner, 0, sizeof owner);
@@ -1804,10 +1613,6 @@ static napi_value custody_facts(napi_env env, HANDLE held, DWORD pid) {
   return out;
 }
 
-// hardenLauncher() -> true once this process carries the hardened process
-// DACL, read back, and a fresh same-user open gets nothing beyond it.
-// Repeatable. Handles opened before the call keep their rights, and one with
-// PROCESS_DUP_HANDLE still upgrades to full access (Stage 0b R6).
 static napi_value harden_launcher(napi_env env, napi_callback_info info) {
   size_t argc = 0;
   if (napi_get_cb_info(env, info, &argc, NULL, NULL, NULL) != napi_ok ||
@@ -1841,7 +1646,6 @@ static napi_value harden_launcher(napi_env env, napi_callback_info info) {
   }
   if (ok) {
     HANDLE self = OpenProcess(MAXIMUM_ALLOWED, FALSE, GetCurrentProcessId());
-    // An enabled SeDebugPrivilege would grant more; that refuses too.
     ok = self &&
          granted_within(self, 0, HARDENED_PROCESS_USER | READ_CONTROL);
     error = !self ? GetLastError() : ok ? ERROR_SUCCESS : ERROR_ACCESS_DENIED;
@@ -1869,8 +1673,6 @@ static napi_value channel_call(napi_env env, napi_callback_info info, int op) {
     out = make_bool(env, true);
     goto done;
   }
-  // Custody needs a live peer; EOF instead follows the pipe after queued bytes.
-  // A custody observation must not discard those bytes by retiring the pipe.
   if ((op == 2 || op == 4) && (!view.process ||
       WaitForSingleObject(view.process, 0) != WAIT_TIMEOUT)) {
     out = make_state(env, "refused");
@@ -1987,10 +1789,6 @@ static napi_value channel_close(napi_env env, napi_callback_info info) {
   return channel_call(env, info, 3);
 }
 
-// Power (CAN-5066): keeps the system out of idle sleep while the argument
-// is true. ES_CONTINUOUS holds the state on this, the host's main thread,
-// until it is changed, and Windows drops it when the thread ends, so a
-// crashed host never leaves the machine awake. No handle or process involved.
 static napi_value set_execution_state(napi_env env, napi_callback_info info) {
   size_t argc = 1;
   napi_value argv[1];
@@ -2004,14 +1802,6 @@ static napi_value set_execution_state(napi_env env, napi_callback_info info) {
   return make_bool(env, SetThreadExecutionState(flags) != 0);
 }
 
-// CAN-10357: an elevated administrator's token on Windows Server gives new
-// objects to BUILTIN\Administrators, which every owner-only check refuses.
-// Makes the token user the default owner, as client Windows and unelevated
-// tokens already have it, then reads it back. The user is always an
-// assignable owner, so no privilege is needed. Process-wide: every later
-// object and every child process started afterwards inherits it. The token
-// is opened for adjustment only when the owner differs, so a token that
-// already matches never reports a failure. Results carry no SID.
 static napi_value ensure_user_default_owner(napi_env env,
                                             napi_callback_info info) {
   size_t argc = 0;
@@ -2135,7 +1925,6 @@ NAPI_MODULE_INIT() {
        NULL, napi_enumerable, NULL},
       {"hardenLauncher", NULL, harden_launcher, NULL, NULL, NULL,
        napi_enumerable, NULL},
-      // Stateless, so it is safe in any thread's env (the W5 worker's too).
       {"migrationFilesystem", NULL, migration_filesystem, NULL, NULL, NULL, napi_enumerable, NULL},
       {"readConfinedFile", NULL, confined_read_file, NULL, NULL, NULL,
        napi_enumerable, NULL},
@@ -2158,7 +1947,6 @@ NAPI_MODULE_INIT() {
       {"recycleItem", NULL, recycle_item, NULL, NULL, NULL, napi_enumerable,
        NULL},
   };
-  // On failure the hook stays: it frees the empty instance at teardown.
   if (napi_define_properties(env, exports, sizeof methods / sizeof *methods,
                              methods) != napi_ok)
     return NULL;

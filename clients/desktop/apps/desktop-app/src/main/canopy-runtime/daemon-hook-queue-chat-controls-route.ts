@@ -7,18 +7,11 @@ import type {
 } from '@canopy/desktop-shared/types';
 import type { ElectronDaemonOwnerClient } from './electron-daemon-owner';
 import {
-  flushPendingQueuedHookChatWrites,
+  serializeQueuedHookChatInterfaceChange,
   waitForQueuedHookChatAdmission,
+  withQueuedHookApprovalRetry,
 } from '../lib/hook-chat';
 import { getHookQueue } from '../lib/hook-initiated-work';
-
-/*
- * CAN-9910: routes `chat:cancel-queued-hook-chat`, `chat:force-queued-hook-chat`
- * and `chat:set-queued-hook-chat-interface-mode` directly to `core-daemon` over
- * the proven owner session (`core.initiatedWork.queue.chat.*`). No in-process
- * fallback; `core-daemon` is the single owner of queued hook-chat state and
- * `<data>/initiated-work/hook-queue/{queueId}.json`.
- */
 
 export const DAEMON_HOOK_QUEUE_CHAT_CONTROLS_PLATFORMS: Readonly<
   Record<PlatformOperatingSystem, boolean>
@@ -42,29 +35,41 @@ export async function cancelQueuedHookChatInDaemon(
   });
 }
 
-export async function forceQueuedHookChatInDaemon(
+const openForces = new Map<string, Promise<ForceQueuedHookChatResponse>>();
+
+export function forceQueuedHookChatInDaemon(
+  queueId: string,
+): Promise<ForceQueuedHookChatResponse> {
+  const open = openForces.get(queueId);
+  if (open) return open;
+  const force = sendForce(queueId).finally(() => openForces.delete(queueId));
+  openForces.set(queueId, force);
+  return force;
+}
+
+async function sendForce(
   queueId: string,
 ): Promise<ForceQueuedHookChatResponse> {
   await waitForQueuedHookChatAdmission(queueId);
   const client = await attachedOwnerClient();
-  return client.instruction('core.initiatedWork.queue.chat.force', {
-    queueId,
-  });
+  return withQueuedHookApprovalRetry(queueId, () =>
+    client.instruction('core.initiatedWork.queue.chat.force', { queueId }),
+  );
 }
 
 export async function setQueuedHookChatInterfaceModeInDaemon(
   request: SetQueuedHookChatInterfaceModeRequest,
 ): Promise<SetQueuedHookChatInterfaceModeResponse> {
-  await flushPendingQueuedHookChatWrites({
-    projectId: request.projectId,
-    worktreeId: request.worktreeId,
-    chatId: request.chatId,
-  });
-  const client = await attachedOwnerClient();
-  return client.instruction('core.initiatedWork.queue.chat.setInterfaceMode', {
-    workspaceId: request.projectId,
-    worktreeId: request.worktreeId,
-    chatId: request.chatId,
-    interfaceMode: request.interfaceMode,
+  return serializeQueuedHookChatInterfaceChange(request, async () => {
+    const client = await attachedOwnerClient();
+    return client.instruction(
+      'core.initiatedWork.queue.chat.setInterfaceMode',
+      {
+        workspaceId: request.projectId,
+        worktreeId: request.worktreeId,
+        chatId: request.chatId,
+        interfaceMode: request.interfaceMode,
+      },
+    );
   });
 }

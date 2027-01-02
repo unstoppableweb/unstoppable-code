@@ -20,19 +20,10 @@ import { TitlebarIconButton } from './TitlebarIconButton';
 import { Heading } from '../primitives/Heading';
 import { ListRow } from '../primitives/ListRow';
 
-/**
- * Where the floating chat sits. `panel` fills a transparent native panel its
- * host places inside the app window (desktop App Advisor, whose host draws
- * the shadow behind it); it rounds its own corners and never drags the
- * window. `card` floats over a page in the bottom-right corner (web).
- */
 export type FloatingChatWindowSurface = 'panel' | 'card';
 
-/** The chats the title's menu switches between. */
 export interface FloatingChatSwitcher {
-  /** Every chat to switch to, newest first, the open one included. */
   items: readonly FloatingChatRecentItem[];
-  /** The open chat, checked in the menu. */
   activeId: string | null;
   onSelect: (id: string) => void;
 }
@@ -42,60 +33,33 @@ export interface FloatingChatWindowSize {
   height: number;
 }
 
-/**
- * Lets the user resize the window from its top and left edges and its
- * top-left corner, within these limits (CSS px). The window stays anchored
- * at its bottom-right; the host applies each size it reports.
- */
 export interface FloatingChatWindowResize {
   minWidth: number;
   minHeight: number;
   maxWidth: number;
   maxHeight: number;
   onResize: (size: FloatingChatWindowSize) => void;
-  /**
-   * The page's zoom (CSS px to screen px), read when a drag starts. Pointer
-   * screen coordinates are not page-zoomed, so drag distances are divided by
-   * it to stay under the pointer. Absent means 1.
-   */
   pageZoom?: () => number;
 }
 
 export interface FloatingChatWindowProps {
-  /** The chat's title, or a neutral label for a chat with no messages. */
   title: string;
   surface: FloatingChatWindowSurface;
-  /**
-   * Turns the title into a menu of chats to switch to. The title stays
-   * plain text when absent.
-   */
   switcher?: FloatingChatSwitcher;
-  /** Makes the window resizable. Absent keeps a fixed size. */
   resize?: FloatingChatWindowResize;
-  /** Starts a new chat. The control is omitted when absent. */
   onNewChat?: () => void;
-  /** Opens the full chat window on the same chat. */
   onExpand: () => void;
-  /** Hides the floating chat (the host may leave a way back, like a bubble). */
   onMinimize: () => void;
-  /** Closes the floating chat. The control is omitted when absent. */
   onClose?: () => void;
-  /** The chat: its transcript and composer. */
   children: ReactNode;
   dataTestId?: string;
 }
 
 const SURFACE_CLASS_NAMES: Record<FloatingChatWindowSurface, string> = {
   panel: 'h-full w-full rounded-2xl',
-  // Above page content, below dialogs; inset 16px from the viewport corner.
   card: 'fixed bottom-4 right-4 z-drawer h-160 max-h-[calc(100vh-32px)] w-100 max-w-[calc(100vw-32px)] rounded-2xl shadow-xl',
 };
 
-/**
- * A compact chat window: a quiet title, the window's controls, and the chat
- * below. Shared by the desktop App Advisor floating window and the web
- * Portal's App Advisor card.
- */
 export function FloatingChatWindow({
   title,
   surface,
@@ -113,23 +77,12 @@ export function FloatingChatWindow({
       aria-label={title}
       data-testid={dataTestId}
       data-surface={surface}
-      // The window's surface is `bg-tertiary`, and it is also the base surface
-      // for everything inside: the transcript paints `bg-base` wherever it
-      // covers what scrolls behind it (the pinned message's strip and
-      // backing, the edge fades), and those must match the window rather
-      // than the app behind it, or they read as dark bands. `--bg-raised` is
-      // the step above that base (the transcript's elevated controls, such
-      // as the agent steps banner), so they stay above the window instead
-      // of sinking below it. The composer, tertiary elsewhere, would vanish
-      // into the window, so it takes quaternary through `--bg-composer`.
       className={`relative flex min-h-0 flex-col overflow-hidden bg-tertiary [--bg-base:var(--bg-tertiary)] [--bg-raised:var(--bg-quaternary)] [--bg-composer:var(--bg-quaternary)] ${SURFACE_CLASS_NAMES[surface]}`}
     >
       <header
         data-testid={`${dataTestId}-header`}
         className="flex h-11 shrink-0 select-none items-center gap-1 pl-4 pr-2"
       >
-        {/* With no chat to switch to, the title is plain text: a menu
-            always has a row. */}
         {switcher && switcher.items.length > 0 ? (
           <div className="flex min-w-0 flex-1">
             <FloatingChatTitleMenu
@@ -180,21 +133,11 @@ export function FloatingChatWindow({
         )}
       </header>
       <div className="flex min-h-0 flex-1 flex-col">{children}</div>
-      {/* The header's background fades into the chat below it instead of
-          ending in a hard edge, so messages dissolve as they scroll under
-          it. `--bg-base` is this window's own surface (set above). It stops
-          short of the transcript's scrollbar rail, so the bar stays clear. */}
       <div
         aria-hidden="true"
         data-testid={`${dataTestId}-header-fade`}
         className="pointer-events-none absolute left-0 right-[var(--canopy-scrollbar-rail-size)] top-11 z-30 h-6 bg-gradient-to-b from-base to-transparent"
       />
-      {/* The desktop panel is a native view, which clips everything outside
-          its bounds. Its host draws `shadow-xl` behind it (the outer ring and
-          drop shadow, on the same 20px CSS corners as this frame); this draws
-          the same `shadow-xl` inside, where only its inner ring shows, so
-          together the panel wears the design system's whole shadow. The web
-          card wears `shadow-xl` on the frame itself. */}
       {surface === 'panel' && (
         <div
           aria-hidden="true"
@@ -217,12 +160,6 @@ const RESIZE_HANDLE_CLASS_NAMES: Record<ResizeEdge, string> = {
   'top-left': 'left-0 top-0 size-4 cursor-nwse-resize',
 };
 
-/**
- * Invisible drag strips along the window's top and left edges, plus its
- * top-left corner. Dragging reports a new size, measured from where the drag
- * started in screen coordinates: the window moves under the pointer as it
- * grows toward the top-left, so its own coordinates would drift.
- */
 function FloatingChatResizeHandles({
   resize,
   dataTestId,
@@ -318,13 +255,8 @@ function FloatingChatResizeHandles({
   );
 }
 
-/** The longest the chat menu grows before it scrolls, in CSS px. */
 const SWITCHER_MENU_MAX_HEIGHT = 360;
 
-/**
- * The window title as a menu button: the chat's title and a chevron, opening
- * every chat to switch to.
- */
 function FloatingChatTitleMenu({
   title,
   switcher,
@@ -342,9 +274,7 @@ function FloatingChatTitleMenu({
   };
   return (
     <>
-      <Heading level={2} variant="sidebar" className="flex min-w-0">
-        {/* `-ml-1.5` pulls the button's hover surface out to the left; its
-            8px left padding keeps the text clear of that surface's edge. */}
+      <Heading level={2} variant="sidebar" className="-ml-1.5 flex min-w-0">
         <ControlButton
           ref={triggerRef}
           type="button"
@@ -352,7 +282,8 @@ function FloatingChatTitleMenu({
           aria-haspopup="menu"
           aria-expanded={open}
           onClick={(): void => setOpen((wasOpen) => !wasOpen)}
-          presentation="floating-chat-menu"
+          presentation="bar-picker"
+          appearance={{}}
         >
           <span className="min-w-0 truncate">{title}</span>
           <PickerTriggerChevron open={open} />
@@ -397,7 +328,6 @@ function FloatingChatTitleMenu({
 export interface FloatingChatRecentItem {
   id: string;
   title: string;
-  /** Compact age of the chat's last activity, such as `2h`. */
   timeLabel: string;
 }
 
@@ -406,11 +336,6 @@ export interface FloatingChatRecentListProps {
   onSelect: (id: string) => void;
 }
 
-/**
- * The floating chat's empty state: the latest chats to pick up. The rest are
- * in the title menu. It sits above the composer, at the bottom of the empty
- * chat.
- */
 export function FloatingChatRecentList({
   items,
   onSelect,

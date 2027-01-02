@@ -9,11 +9,7 @@ import {
 import { tmpdir } from 'node:os';
 import * as path from 'node:path';
 import { buildSync } from 'esbuild';
-import { createExecutionProcessServices } from '../index';
-import type {
-  PlatformExecutionProcessServices,
-  PlatformOperatingSystem,
-} from '@canopy/core-runtime';
+import type { PlatformExecutionProcessServices } from '@canopy/core-runtime';
 import {
   EXECUTION_HOST_CHANNEL_ENV,
   EXECUTION_HOST_STDIO_CHANNEL,
@@ -22,109 +18,107 @@ import {
 import {
   createOwnedProcessHostPort,
   ExecutionHostEnvironmentAmbiguousError,
+  type OwnedExecutionHostPort,
+  type OwnedProcessHostPortOptions,
 } from '../execution-host/owned-process-host';
-import type {
-  ExecutionHostPort,
-  ExecutionHostProcess,
-} from '../execution-host/port';
+import { createExecutionProcessServices } from '../index';
 
-// Real hosts on the host OS under plain Node: the fixture is bundled with the
-// production channel and launched over the owned-process primitive. darwin
-// and linux need nothing native; win32 needs the prebuilt owned-child addon
-// (CANOPY_OWNED_CHILD_ADDON), which the PlatformServices job provides and,
-// with CANOPY_OWNED_CHILD_ACCEPTANCE=1, requires.
-
-const os = ((): PlatformOperatingSystem => {
-  const platform: string = process.platform;
-  if (platform === 'darwin' || platform === 'linux' || platform === 'win32')
-    return platform;
-  throw new Error(`unsupported test host ${platform}`);
-})();
-const ROOT = path.resolve(__dirname, '../../../..');
+const windows = process.platform === 'win32';
+const os = windows
+  ? 'win32'
+  : process.platform === 'darwin'
+    ? 'darwin'
+    : 'linux';
 const addon = process.env.CANOPY_OWNED_CHILD_ADDON
-  ? path.resolve(ROOT, process.env.CANOPY_OWNED_CHILD_ADDON)
+  ? path.resolve(__dirname, '../../../..', process.env.CANOPY_OWNED_CHILD_ADDON)
   : undefined;
-const available = os !== 'win32' || (addon !== undefined && existsSync(addon));
+const available = !windows || (addon !== undefined && existsSync(addon));
 if (!available && process.env.CANOPY_OWNED_CHILD_ACCEPTANCE === '1')
   throw new Error('Owned-child acceptance requires CANOPY_OWNED_CHILD_ADDON');
 const ENTRY = 'channel-host.js';
 
-// Real children under a loaded CI host can outlast the 5 s default.
 jest.setTimeout(30_000);
 
 let dir = '';
 let services: PlatformExecutionProcessServices;
-let port: ExecutionHostPort;
+let port: OwnedExecutionHostPort;
 let diagnostics: string[];
 const strays = new Set<number>();
 
+const field = (value: unknown, key: string): unknown =>
+  typeof value === 'object' && value !== null
+    ? Reflect.get(value, key)
+    : undefined;
+
 function present(pid: number): boolean {
   try {
-    process.kill(pid, 0);
-    return true;
+    return process.kill(pid, 0);
   } catch (error) {
     return field(error, 'code') === 'EPERM';
   }
 }
 
-async function until(check: () => boolean, timeoutMs = 10_000): Promise<void> {
-  const deadline = Date.now() + timeoutMs;
+async function until(check: () => boolean): Promise<void> {
+  const deadline = Date.now() + 10_000;
   while (!check()) {
     if (Date.now() > deadline) throw new Error('condition not met in time');
     await new Promise((resolve) => setTimeout(resolve, 25));
   }
 }
 
-function field(value: unknown, key: string): unknown {
-  return typeof value === 'object' && value !== null
-    ? Reflect.get(value, key)
-    : undefined;
-}
+const portWith = (
+  options: Partial<OwnedProcessHostPortOptions> = {},
+): OwnedExecutionHostPort =>
+  createOwnedProcessHostPort({
+    services,
+    nodeExecutable: process.execPath,
+    entryDirectory: dir,
+    cwd: dir,
+    environment: () => process.env,
+    ...options,
+  });
 
-/** Every event the host reports, in order. */
-function record(host: ExecutionHostProcess): {
+function launch(
+  from = port,
+  request: object = {},
+): {
+  host: ReturnType<OwnedExecutionHostPort['launch']>;
   events: string[];
   messages: unknown[];
   exit: Promise<number>;
   next: (type: string) => Promise<unknown>;
 } {
+  const host = from.launch({
+    entry: ENTRY,
+    serviceName: 'test-host',
+    ...request,
+  });
   const events: string[] = [];
   const messages: unknown[] = [];
-  const waiters: { type: string; resolve: (message: unknown) => void }[] = [];
   host.on('spawn', () => events.push('spawn'));
   host.on('message', (message) => {
     events.push('message');
     messages.push(message);
-    for (const waiter of waiters.splice(0))
-      if (field(message, 'type') === waiter.type) waiter.resolve(message);
-      else waiters.push(waiter);
   });
-  const exit = new Promise<number>((resolve) => {
+  const exit = new Promise<number>((resolve) =>
     host.on('exit', (code) => {
       events.push('exit');
       resolve(code);
-    });
-  });
+    }),
+  );
+  const of = (type: string): unknown =>
+    messages.find((message) => field(message, 'type') === type);
   return {
+    host,
     events,
     messages,
     exit,
-    next: (type) =>
-      new Promise((resolve) => {
-        const seen = messages.find(
-          (message) => field(message, 'type') === type,
-        );
-        if (seen !== undefined) resolve(seen);
-        else waiters.push({ type, resolve });
-      }),
+    next: async (type) => {
+      await until(() => of(type) !== undefined);
+      return of(type);
+    },
   };
 }
-
-function launch(): ExecutionHostProcess {
-  return port.launch({ entry: ENTRY, serviceName: 'test-host' });
-}
-
-const describeHosts = available ? describe : describe.skip;
 
 beforeAll(() => {
   dir = realpathSync.native(
@@ -141,211 +135,132 @@ beforeAll(() => {
     logLevel: 'silent',
   });
 });
-
 beforeEach(() => {
   diagnostics = [];
   services = createExecutionProcessServices({ os, nativePath: addon });
-  port = createOwnedProcessHostPort({
-    services,
-    nodeExecutable: process.execPath,
-    entryDirectory: dir,
-    cwd: dir,
-    environment: () => process.env,
+  port = portWith({
     diagnostics: (stream, bytes) =>
       diagnostics.push(`${stream}:${Buffer.from(bytes).toString('utf8')}`),
   });
 });
-
 afterEach(async () => {
   if (available) await services.shutdown();
-  for (const pid of Array.from(strays)) {
-    if (present(pid)) process.kill(pid, 'SIGKILL');
-  }
+  for (const pid of strays) if (present(pid)) process.kill(pid, 'SIGKILL');
   strays.clear();
 });
+afterAll(() => rmSync(dir, { recursive: true, force: true }));
 
-afterAll(() => {
-  rmSync(dir, { recursive: true, force: true });
-});
+const describeHosts = available ? describe : describe.skip;
 
-describeHosts('owned-process execution hosts', () => {
-  // Enter the owned port directly: the agent allowlist and its brand must
-  // not be the reason an ambiguous environment fails this check.
-  it('R7f-port refuses duplicate Windows spellings before process start', () => {
-    const start = jest.fn(services.start.bind(services));
-    const guarded = createOwnedProcessHostPort({
-      services: { start, shutdown: () => services.shutdown() },
-      nodeExecutable: process.execPath,
-      entryDirectory: dir,
-      cwd: dir,
-      environment: () => ({}),
-      refuseCaseAmbiguousKeys: true,
-    });
-    expect(() =>
-      guarded.launch({
-        entry: ENTRY,
-        serviceName: 'test-host',
-        env: { Path: 'a', PATH: 'b' },
-      }),
-    ).toThrow(ExecutionHostEnvironmentAmbiguousError);
-    expect(start).not.toHaveBeenCalled();
-  });
-
-  it('R7f-override removes every variant including budgeted Node options', async () => {
-    const starts: Readonly<Record<string, string>>[] = [];
-    const guarded = createOwnedProcessHostPort({
-      services: {
-        ...services,
-        start: (request) => {
-          starts.push(request.environment);
-          return Promise.reject(new Error('record only'));
-        },
-      },
-      shell: { executable: process.execPath, args: [] },
-      cwd: dir,
-      environment: () => ({ Path: 'old', PATH: 'old' }),
-      refuseCaseAmbiguousKeys: true,
-    });
-    const host = guarded.launch({
-      entry: ENTRY,
-      serviceName: 'test-host',
-      env: { path: 'new', Node_Options: 'override' },
-      budget: { heapMb: 128, rssMb: 256 },
-    });
-    await record(host).exit;
-    expect(
-      Object.keys(starts[0]).filter(
-        (key) => key.toUpperCase() === 'NODE_OPTIONS',
-      ),
-    ).toEqual([]);
-    expect(starts).toEqual([
-      {
-        path: 'new',
-        [EXECUTION_HOST_CHANNEL_ENV]: EXECUTION_HOST_STDIO_CHANNEL,
-      },
-    ]);
-  });
-
-  it('reports spawn once, delivers messages posted before it, and exits after the last message', async () => {
-    const host = launch();
-    const seen = record(host);
+describeHosts('a host in its own process', () => {
+  it('gets messages sent before it started, answers with rich values, and exits after its last one', async () => {
+    const { host, events, messages, next, exit } = launch();
     expect(host.pid).toBeUndefined();
-    host.postMessage({ type: 'echo', value: 'before spawn' });
-    expect(await seen.next('echo')).toEqual({
-      type: 'echo',
-      value: 'before spawn',
-    });
+    host.postMessage({ type: 'echo', value: 'early' });
+    expect(await next('echo')).toEqual({ type: 'echo', value: 'early' });
     expect(host.pid).toEqual(expect.any(Number));
+    host.postMessage({ type: 'structured' });
     host.postMessage({ type: 'exit', code: 3 });
-    expect(await seen.exit).toBe(3);
-    expect(seen.events).toEqual(['spawn', 'message', 'exit']);
+    expect(await exit).toBe(3);
+    const rich = messages[1];
+    expect(rich).toMatchObject({
+      map: new Map([['a', 1]]),
+      date: new Date(0),
+      big: 10n,
+    });
+    expect(rich).toHaveProperty('missing', undefined);
+    const bytes = field(rich, 'bytes');
+    expect(bytes instanceof Uint8Array && Array.from(bytes)).toEqual([0, 255]);
+    expect(events).toEqual(['spawn', 'message', 'message', 'exit']);
     expect(diagnostics).toContain('stdout:not a frame\n');
     expect(() => host.postMessage({ type: 'echo' })).toThrow();
     expect(host.kill()).toBe(false);
   });
 
-  it('keeps the structured-clone shapes a utility process gives messages', async () => {
-    const host = launch();
-    const seen = record(host);
-    host.postMessage({ type: 'structured' });
-    await until(() => seen.messages.length === 1);
-    const message = seen.messages[0];
-    expect(field(message, 'map')).toEqual(new Map([['a', 1]]));
-    expect(field(message, 'date')).toEqual(new Date(0));
-    const bytes = field(message, 'bytes');
-    expect(bytes).toBeInstanceOf(Uint8Array);
-    expect(
-      Buffer.from(bytes instanceof Uint8Array ? bytes : []).toJSON().data,
-    ).toEqual([0, 255]);
-    expect(field(message, 'big')).toBe(BigInt(10));
-    expect(message).toHaveProperty('missing', undefined);
-    expect(host.kill()).toBe(true);
-    await seen.exit;
-  });
-
-  it('never drops the terminal outcome under output pressure', async () => {
-    const host = launch();
-    const seen = record(host);
-    // 4 MiB through a 256 KiB credit window: the host blocks on its pipe.
+  it('loses nothing when it sends faster than it is read', async () => {
+    const { host, events, messages, exit } = launch();
     host.postMessage({ type: 'burst', count: 64, size: 64 * 1024 });
-    expect(await seen.exit).toBe(0);
-    const chunks = seen.messages.filter(
-      (message) => field(message, 'type') === 'chunk',
-    );
-    expect(chunks.map((chunk) => field(chunk, 'index'))).toEqual(
-      Array.from({ length: 64 }, (_, index) => index),
-    );
-    expect(seen.messages.at(-1)).toEqual({ type: 'done' });
-    expect(seen.events.at(-1)).toBe('exit');
-    expect(seen.events.filter((event) => event === 'exit')).toHaveLength(1);
+    expect(await exit).toBe(0);
+    expect(messages.map((message) => field(message, 'index'))).toEqual([
+      ...Array.from({ length: 64 }, (_, index) => index),
+      undefined,
+    ]);
+    expect(messages.at(-1)).toEqual({ type: 'done' });
+    expect(events.indexOf('exit')).toBe(events.length - 1);
   });
 
-  it('reports a crash once and refuses messages after it', async () => {
-    const host = launch();
-    const seen = record(host);
-    host.postMessage({ type: 'echo', value: 1 });
-    await seen.next('echo');
+  it('reports a crash once and takes no more messages', async () => {
+    const { host, events, exit } = launch();
     host.postMessage({ type: 'crash' });
-    const code = await seen.exit;
-    if (os === 'win32') expect(code).not.toBe(0);
+    const code = await exit;
+    if (windows) expect(code).not.toBe(0);
     else expect(code).toBe(137);
-    expect(seen.events.filter((event) => event === 'exit')).toHaveLength(1);
+    expect(events).toEqual(['spawn', 'exit']);
     expect(() => host.postMessage({ type: 'echo' })).toThrow();
   });
 
-  it('stops the whole owned tree when killed', async () => {
-    const host = launch();
-    const seen = record(host);
-    host.postMessage({ type: 'grandchild' });
-    const pid = Number(field(await seen.next('grandchild'), 'pid'));
-    strays.add(pid);
-    expect(present(pid)).toBe(true);
-    expect(host.kill()).toBe(true);
-    await seen.exit;
-    await until(() => !present(pid));
-    expect(seen.events.filter((event) => event === 'exit')).toHaveLength(1);
-  });
+  it.each(['is killed', 'is shut down with its port', 'is shut down with all'])(
+    'takes the processes it started with it when it %s',
+    async (how) => {
+      const { host, events, next, exit } = launch();
+      host.postMessage({ type: 'grandchild' });
+      const pid = Number(field(await next('grandchild'), 'pid'));
+      strays.add(pid);
+      expect(present(pid)).toBe(true);
+      if (how === 'is killed') expect(host.kill()).toBe(true);
+      else if (how.endsWith('port')) await port.shutdown();
+      else await services.shutdown();
+      await exit;
+      await until(() => !present(pid));
+      expect(events).toEqual(['spawn', 'message', 'exit']);
+      if (how.endsWith('port')) expect(() => launch()).toThrow('is shut down');
+    },
+  );
 
-  it('refuses a kill before the host starts, as a utility process does', async () => {
-    const host = launch();
-    const seen = record(host);
+  it('can be killed only once it has started', async () => {
+    const { host, events, exit } = launch();
     expect(host.kill()).toBe(false);
-    host.once('spawn', () => {
-      expect(host.kill()).toBe(true);
+    host.once('spawn', () => expect(host.kill()).toBe(true));
+    await exit;
+    expect(events).toEqual(['spawn', 'exit']);
+  });
+
+  it('is only ever a bundled program, and exits without starting if it cannot run', async () => {
+    expect(() => launch(port, { entry: `../${ENTRY}` })).toThrow(
+      'Unknown execution host entry.',
+    );
+    const { events, exit } = launch(portWith({ nodeExecutable: 'node' }));
+    expect(await exit).toBe(1);
+    expect(events).toEqual(['exit']);
+  });
+
+  it('on Windows replaces every spelling of a variable, and refuses two at once', async () => {
+    const started: unknown[] = [];
+    const guarded = portWith({
+      services: {
+        ...services,
+        start: ({ environment }) => {
+          started.push(environment);
+          return Promise.reject(new Error('record only'));
+        },
+      },
+      shell: { executable: process.execPath, args: [] },
+      environment: () => ({ Path: 'old', PATH: 'old' }),
+      refuseCaseAmbiguousKeys: true,
     });
-    await seen.exit;
-    expect(seen.events).toEqual(['spawn', 'exit']);
-  });
-
-  it('stops every host tree on shutdown', async () => {
-    const host = launch();
-    const seen = record(host);
-    host.postMessage({ type: 'grandchild' });
-    const pid = Number(field(await seen.next('grandchild'), 'pid'));
-    strays.add(pid);
-    await services.shutdown();
-    await seen.exit;
-    expect(present(pid)).toBe(false);
-  });
-
-  it('reports exit without spawn for a host that never started', async () => {
-    const unstartable = createOwnedProcessHostPort({
-      services,
-      nodeExecutable: 'node',
-      entryDirectory: dir,
-      cwd: dir,
-      environment: () => process.env,
-    });
-    const host = unstartable.launch({ entry: ENTRY, serviceName: 'test-host' });
-    const seen = record(host);
-    expect(await seen.exit).toBe(1);
-    expect(seen.events).toEqual(['exit']);
-  });
-
-  it('launches bundled entries only', () => {
-    expect(() =>
-      port.launch({ entry: '../channel-host.js', serviceName: 'test-host' }),
-    ).toThrow('Unknown execution host entry.');
+    expect(() => launch(guarded, { env: { Path: 'a', PATH: 'b' } })).toThrow(
+      ExecutionHostEnvironmentAmbiguousError,
+    );
+    await launch(guarded, {
+      env: { path: 'new', Node_Options: '--require=x' },
+      budget: { heapMb: 128, rssMb: 256 },
+    }).exit;
+    expect(started).toEqual([
+      {
+        path: 'new',
+        [EXECUTION_HOST_CHANNEL_ENV]: EXECUTION_HOST_STDIO_CHANNEL,
+      },
+    ]);
   });
 
   it('exits when its launcher goes away', async () => {
@@ -356,103 +271,84 @@ describeHosts('owned-process execution hosts', () => {
       },
       stdio: ['pipe', 'pipe', 'ignore'],
     });
-    const output: Buffer[] = [];
-    child.stdout.on('data', (chunk: Buffer) => output.push(chunk));
-    const closed = new Promise<number | null>((resolve) =>
-      child.once('close', resolve),
-    );
+    let output = '';
+    child.stdout.on('data', (chunk) => (output += String(chunk)));
+    const closed = new Promise((resolve) => child.once('close', resolve));
     child.stdin.write(encodeExecutionHostFrame({ type: 'echo', value: 'x' }));
-    await until(() => Buffer.concat(output).includes('canopy-host:'));
+    await until(() => output.includes('canopy-host:'));
     child.stdin.end();
     expect(await closed).toBe(0);
   });
 });
 
-describeHosts('execution probes', () => {
-  const node = (script: string): Parameters<ExecutionHostPort['probe']>[0] => ({
+describeHosts('a probe', () => {
+  const node = (
+    script: string,
+  ): Parameters<OwnedExecutionHostPort['probe']>[0] => ({
     executable: process.execPath,
     args: ['-e', script],
-    // This is the complete child environment, not an overlay. The primitive
-    // deliberately blanks omitted Windows runtime keys to prevent inheritance.
-    // Match the narrow Node environment in supervision-execution-process.test.ts;
-    // keep temporary files inside this fixture instead of inheriting host state.
-    environment:
-      os === 'win32'
+    environment: {
+      ...(windows
         ? {
             SystemRoot: process.env.SystemRoot ?? process.env.SYSTEMROOT ?? '',
             TEMP: dir,
             TMP: dir,
           }
-        : { PATH: process.env.PATH ?? '' },
+        : { PATH: process.env.PATH ?? '' }),
+      REQUESTED: 'requested',
+    },
     timeoutMs: 10_000,
     maxOutputBytes: 1024,
   });
 
-  it('returns stdout of a clean exit', async () => {
-    await expect(
-      port.probe(node('process.stdout.write("one\\ntwo")')),
-    ).resolves.toEqual({ ok: true, stdout: 'one\ntwo' });
-  });
-
-  it('fails a non-zero exit', async () => {
-    await expect(port.probe(node('process.exit(2)'))).resolves.toEqual({
-      ok: false,
-      reason: 'failed',
-    });
-  });
-
-  it('uses only the probe environment, without inheriting host variables', async () => {
-    const hostEnvironment = jest.replaceProperty(process, 'env', {
+  it.each<[string, string, object, object]>([
+    [
+      'returns its output, seeing only the variables it was given',
+      'process.stdout.write(`${process.env.HOST_ONLY}\\n${process.env.REQUESTED}`)',
+      {},
+      { ok: true, stdout: 'undefined\nrequested' },
+    ],
+    ['fails', 'process.exit(2)', {}, { ok: false, reason: 'failed' }],
+    [
+      'is stopped once it prints too much',
+      'process.stdout.write("x".repeat(4096)); setInterval(() => {}, 1e9)',
+      {},
+      { ok: false, reason: 'too-large' },
+    ],
+    [
+      'does not run a program without a full path',
+      '',
+      { executable: 'node' },
+      { ok: false, reason: 'not-started' },
+    ],
+  ])('%s', async (_case, script, request, expected) => {
+    const environment = jest.replaceProperty(process, 'env', {
       ...process.env,
-      CANOPY_EXECUTION_PROBE_HOST_ONLY: 'host-only',
+      HOST_ONLY: 'host-only',
     });
     try {
-      const request = node(
-        'process.stdout.write(JSON.stringify([process.env.CANOPY_EXECUTION_PROBE_HOST_ONLY ?? null, process.env.CANOPY_EXECUTION_PROBE_REQUEST_ONLY]))',
+      expect(await port.probe({ ...node(script), ...request })).toEqual(
+        expected,
       );
-      await expect(
-        port.probe({
-          ...request,
-          environment: {
-            ...request.environment,
-            CANOPY_EXECUTION_PROBE_REQUEST_ONLY: 'request-only',
-          },
-        }),
-      ).resolves.toEqual({ ok: true, stdout: '[null,"request-only"]' });
     } finally {
-      hostEnvironment.restore();
+      environment.restore();
     }
   });
 
-  it('stops the whole probe tree on timeout', async () => {
-    const pidFile = path.join(dir, `probe-${Date.now()}.pid`);
-    const script = `
-      const { spawn } = require('node:child_process');
-      const child = spawn(process.execPath, ['-e', 'setInterval(() => undefined, 1 << 30)'], { stdio: 'ignore', detached: process.platform === 'win32' });
-      require('node:fs').writeFileSync(${JSON.stringify(pidFile)}, String(child.pid));
-      setInterval(() => undefined, 1 << 30);
-    `;
-    const result = port.probe({ ...node(script), timeoutMs: 1_500 });
-    await until(() => existsSync(pidFile));
+  it('takes the processes it started with it when it times out', async () => {
+    const pidFile = path.join(dir, 'probe.pid');
+    const result = port.probe({
+      ...node(`
+        const { spawn } = require('node:child_process');
+        const child = spawn(process.execPath, ['-e', 'setInterval(() => undefined, 1 << 30)'], { stdio: 'ignore', detached: process.platform === 'win32' });
+        require('node:fs').writeFileSync(${JSON.stringify(pidFile)}, String(child.pid));
+        setInterval(() => undefined, 1 << 30);
+      `),
+      timeoutMs: 1_500,
+    });
+    expect(await result).toEqual({ ok: false, reason: 'timeout' });
     const pid = Number(readFileSync(pidFile, 'utf8'));
     strays.add(pid);
-    await expect(result).resolves.toEqual({ ok: false, reason: 'timeout' });
     await until(() => !present(pid));
-  });
-
-  it('stops a probe whose output exceeds its bound', async () => {
-    await expect(
-      port.probe(
-        node(
-          'process.stdout.write("x".repeat(4096)); setInterval(() => {}, 1e9)',
-        ),
-      ),
-    ).resolves.toEqual({ ok: false, reason: 'too-large' });
-  });
-
-  it('does not start an executable that is not fully qualified', async () => {
-    await expect(
-      port.probe({ ...node(''), executable: 'node' }),
-    ).resolves.toEqual({ ok: false, reason: 'not-started' });
   });
 });

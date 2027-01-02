@@ -71,18 +71,8 @@ function pumpedOutput(): PumpedOutput {
   };
 }
 
-/**
- * Script processes as owned-process children of the daemon (CAN-5087, D5):
- * each runs in its own tree through the CAN-4134 primitive, which starts
- * asynchronously, so a child's PID is known only once it runs.
- */
-/**
- * The owned-process services script shells run under: a graceful stop keeps
- * the in-process runner's SIGTERM-to-SIGKILL window.
- */
 export function createDaemonScriptProcessServices(
   os: PlatformOperatingSystem,
-  /** Windows only: the owned-child addon (CAN-5140). */
   nativePath?: string,
 ): PlatformExecutionProcessServices {
   return createExecutionProcessServices(
@@ -94,7 +84,6 @@ export function createDaemonScriptProcessServices(
 export function createDaemonScriptProcessHost(
   options: DaemonScriptProcessOptions,
 ): DaemonScriptProcessHost {
-  // The runner calls prepareLaunch and spawn back to back.
   let nextBackground = false;
   const running = new Map<number, PlatformExecutionProcess>();
 
@@ -118,15 +107,12 @@ export function createDaemonScriptProcessHost(
   };
 
   return {
-    // Electron main's launch (CAN-4737): utility QoS on macOS, so a setup run
-    // keeps its children below the app without the background disk throttle.
     prepareLaunch: (command, args, background) => {
       const launch = prepareBackgroundProcessLaunch(command, args, background);
       nextBackground = launch.lowerPriorityAfterSpawn;
       return { command: launch.command, args: launch.args };
     },
     lowerPriority: (pid) => lowerSpawnedProcessPriority(pid),
-    // The primitive never reports a PID at spawn; spawn accounts instead.
     registerProcess: () => undefined,
     drainOwnedProcess: async (pid, isOwned) => {
       const child = running.get(pid);
@@ -152,8 +138,6 @@ export function createDaemonScriptProcessHost(
           if (requested !== 'force') requested = mode;
           return;
         }
-        // A graceful stop keeps what the script prints while it exits, as
-        // the in-process runner does.
         const attempt = started.terminate({
           mode,
           keepOutput: mode === 'graceful',
@@ -183,12 +167,9 @@ export function createDaemonScriptProcessHost(
               stdout.pump(child.stdout),
               child.stderr ? stderr.pump(child.stderr) : Promise.resolve(),
             ]).catch(() => undefined);
-            // A run the runner gave up on before its start ends at once.
             if (requested !== null || stdout.destroyed)
               terminate(requested ?? 'force');
             void Promise.all([child.outcome, pumps]).then(async ([outcome]) => {
-              // A force-ended run (a drain or a stop's SIGKILL) closes once
-              // its whole tree has gone, not when its shell exits (CAN-5839).
               await forcing?.catch(() => undefined);
               running.delete(child.pid);
               release();
@@ -219,7 +200,6 @@ export function createDaemonScriptProcessHost(
         killGroup: (signal): void => {
           terminate(signal === 'SIGTERM' ? 'graceful' : 'force');
         },
-        // A drain of a run that had not started reads how its forced end went.
         forced: (): Promise<void> => forcing ?? Promise.resolve(),
       };
     },

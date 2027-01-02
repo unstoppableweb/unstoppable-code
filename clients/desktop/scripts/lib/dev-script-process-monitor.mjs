@@ -45,8 +45,6 @@ export function parseWindowsProcesses(output) {
 
 function windowsCreationTime(value) {
   if (typeof value !== 'string') return null;
-  // Windows PowerShell serializes DateTime as /Date(epoch milliseconds)/;
-  // newer PowerShell emits ISO. The optional offset does not change the epoch.
   const powershell = value.match(
     /^\/Date\((-?\d+)(?:[+-](?:[01]\d|2[0-3])[0-5]\d)?\)\/$/,
   );
@@ -66,7 +64,6 @@ function windowsCreationTime(value) {
     new Date(`${iso[1]}T00:00:00Z`).toISOString().slice(0, 10) !== iso[1]
   )
     return null;
-  // Keep DateTime's sub-millisecond precision when comparing ISO timestamps.
   return (
     BigInt(milliseconds) * 10000n +
     BigInt((iso[2] ?? '').padEnd(7, '0').slice(3))
@@ -87,8 +84,6 @@ function checkedPosixProcesses(output) {
   return rows;
 }
 
-// Only recognizable tooling, existing repository scripts, and known switches
-// are retained. Arbitrary argv values (including shell/eval payloads) never log.
 export function summarizeDevScriptArgv(argv, repoRoot = process.cwd()) {
   const tools = new Set([
     'node',
@@ -134,10 +129,6 @@ export function parseProcessTable(output) {
     const pid = Number(pidText);
     const ppid = Number(ppidText);
     const pgid = Number(pgidText);
-    // A row can become a signal or probe target, so its PID must be an
-    // integer in 2..2147483647 (never PID 0 or PID 1). The guard's own row
-    // stays as data; signal and probe boundaries refuse the guard's PID.
-    // PPID and PGID are data only, but must still be in range.
     if (!isProcessId(pid) || !isProcessTableId(ppid) || !isProcessTableId(pgid))
       return [];
     const dated = rest.match(
@@ -250,7 +241,6 @@ export function createHostMemorySampler({
   return async ({ signal } = {}) => {
     const totalMb = totalMemory() / 1024 ** 2;
     if (platform === 'darwin') {
-      // Neither probe blocks the event loop or the independent process budget.
       const [pressure, vm] = await Promise.allSettled([
         runCommand('memory_pressure', ['-Q'], {
           encoding: 'utf8',
@@ -305,8 +295,6 @@ export function createHostMemorySampler({
 
 export const readHostMemorySnapshot = createHostMemorySampler();
 
-// Independent loops ensure an unusually slow ps cannot defer a memory stop.
-// Each loop has only one probe in flight and all probes are aborted on stop.
 export function startDevScriptWatchdog({
   sampleProcesses,
   sampleMemory,
@@ -389,9 +377,7 @@ function readChildPids(parentPid, { timeoutMs }) {
             '-Command',
             `Get-CimInstance Win32_Process -Filter "ParentProcessId = ${parentPid}" | Select-Object -ExpandProperty ProcessId`,
           ]
-        : // macOS otherwise omits pgrep's own ancestors, including our caller.
-          // Linux's -a means argv output instead, so it must remain PID-only there.
-          [
+        : [
             ...(process.platform === 'darwin' ? ['-a'] : []),
             '-P',
             String(parentPid),
@@ -415,8 +401,6 @@ function readChildPids(parentPid, { timeoutMs }) {
   }
 }
 
-// An ancestry-only fallback avoids the argv-heavy global snapshot during a
-// probe outage, without trusting an unrelated process's inherited marker.
 export function hasProcessAncestorFallback(
   pid,
   ancestorPid,
@@ -454,9 +438,7 @@ export function hasProcessAncestorFallback(
         if (!seen.has(child)) queue.push(child);
       }
     }
-  } catch {
-    // If neither ancestry probe works, do not lend a live owner's lease.
-  }
+  } catch {}
   return false;
 }
 
@@ -491,8 +473,6 @@ export function ownedProcesses(
     (windows
       ? sameWindowsIdentity(previous.get(row.pid), row)
       : previous.get(row.pid).startedAt === row.startedAt);
-  // The spawned group remains ours after its leader exits, even if that
-  // happens before the first sample. A surviving group keeps its PGID reserved.
   const groupStillOwned = !rootReused;
   for (const row of processes) {
     if (
@@ -511,8 +491,6 @@ export function ownedProcesses(
             byPid.get(row.ppid)?.startedAt,
           );
           const childTime = windowsCreationTime(row.startedAt);
-          // Win32 retains stale parent PIDs: a recycled parent cannot have
-          // created an older child, and unknown chronology proves nothing.
           if (
             parentTime === null ||
             childTime === null ||
@@ -528,8 +506,6 @@ export function ownedProcesses(
   return processes.filter((row) => owned.has(row.pid));
 }
 
-// Called with a fresh snapshot: only still-matching process identities are
-// eligible, including survivors whose original leader has already exited.
 export function windowsCleanupTargets(processes, knownProcesses) {
   const previous = new Map(knownProcesses.map((row) => [row.pid, row]));
   return processes

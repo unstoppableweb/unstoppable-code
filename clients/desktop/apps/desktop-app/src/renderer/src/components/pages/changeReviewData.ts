@@ -1,5 +1,4 @@
-import type { ChatTabUsage, WakeLockState } from '@canopy/desktop-shared/types';
-import type { PipelineAdvisorSnapshot } from '@canopy/execution-engine/types/pipeline';
+import type { ChatTabUsage } from '@canopy/desktop-shared/types';
 import type {
   ChatPreviewRow,
   WorktreeRowProps,
@@ -8,20 +7,10 @@ import type { QueuedChatMessage } from '@/stores/chatStore';
 import { createSeededTabUsage } from '@canopy/desktop-shared/lib/chat-usage-normalization';
 import type { DisplayMessage } from '../chat/types';
 
-/**
- * Fixtures for the dev-only Change review page
- * ({@link ../pages/ChangeReviewPage}): one section per UI fix that landed in
- * the batch `601a4d1575..e4a26ccc52`, plus the seeded props each live
- * "After" rendering needs. Kept apart from the page so the section list reads
- * as data and the page test can iterate it without rendering. Mirrors how
- * `headerStateGalleryData` backs the Header States page.
- */
-
 export const CHANGE_REVIEW_SECTION_IDS = [
   'git-actions',
   'user-bubble',
   'activity-cards',
-  'sleep-paused-pill',
   'panel-min-width',
   'plan-updated-badge',
   'context-meter',
@@ -34,11 +23,8 @@ export type ChangeReviewSectionId = (typeof CHANGE_REVIEW_SECTION_IDS)[number];
 export interface ChangeReviewSection {
   id: ChangeReviewSectionId;
   title: string;
-  /** What changed, one or two sentences. */
   summary: string;
-  /** Who reported it and where. */
   reportedBy: string;
-  /** The old state, described in words — there is no live "before". */
   before: string;
 }
 
@@ -71,15 +57,6 @@ export const CHANGE_REVIEW_SECTIONS: readonly ChangeReviewSection[] = [
       'Notes and Prompts drew hand-rolled terminal-style glyphs. The + and import buttons were absolute overlays centered on the two-line title block, so they sat visibly lower than the Changed Files action. Drag used a 250ms press delay that cancelled any immediate press-and-drag, so cards could not be rearranged.',
   },
   {
-    id: 'sleep-paused-pill',
-    title: 'Sleep paused chip',
-    summary:
-      'The keep-awake indicator is an independent floating chip in the bottom-right corner of the main shell: a labeled pill on the quaternary surface with the house hairline ring, floating above whatever panel content is there like a quiet persistent toast. It appears while an agent turn or workflow runs and "Keep system awake" is enabled in Performance settings.',
-    reportedBy: 'Reported by Nick Shatilo in #design.',
-    before:
-      'The bottom status host became a floating overlay in the header redesign while the indicator was still mounted collapsed, so a bare alarm-clock glyph floated under the composer with no label. A first fix labeled it and centered it along the bottom edge, where it visually sat inside the collapsed terminal tab strip and read as one of its controls.',
-  },
-  {
     id: 'panel-min-width',
     title: 'Panel minimum width keeps card actions visible',
     summary:
@@ -92,11 +69,11 @@ export const CHANGE_REVIEW_SECTIONS: readonly ChangeReviewSection[] = [
     id: 'plan-updated-badge',
     title: 'Workflow row chips',
     summary:
-      'Every chip in a workflow run row is one of two shapes. Status badges (execution status, Plan updated, Input required, Advisor ETA) are the shared Badge: an 18px capsule with an 11px label, a subtle status fill and the tone’s strong ink, never bordered; muted completed-row badges keep the geometry and drop to the quiet colour set. Action buttons (Chat, Pipeline, Retry, Start over, Resume, Cancel) share a 24px rounded-md chip with a 2xs label on the same secondary surface as the header Open in pill — quaternary shell, shadow, hairline ring, subtle hover wash — and differ by ink only: neutral, warning, or destructive text on one shell, never a tinted fill. Both come from shared class builders so the row cannot drift again.',
+      'Every chip in a workflow run row is one of two shapes. Status badges (execution status, Plan updated, Input required) are the shared Badge: an 18px capsule with an 11px label, a subtle status fill and the tone’s strong ink, never bordered; muted completed-row badges keep the geometry and drop to the quiet colour set. Action buttons (Chat, Pipeline, Retry, Start over, Resume, Cancel) share a 24px rounded-md chip with a 2xs label on the same secondary surface as the header Open in pill — quaternary shell, shadow, hairline ring, subtle hover wash — and differ by ink only: neutral, warning, or destructive text on one shell, never a tinted fill. Both come from shared class builders so the row cannot drift again.',
     reportedBy:
-      'Follow-up to Torrey Jones’s light-mode pills report in #design (Jul 31) and the CAN-1911 advisor badge fix; the designer standardized the whole row.',
+      'Follow-up to Torrey Jones’s light-mode pills report in #design (Jul 31); the designer standardized the whole row.',
     before:
-      'One row mixed a py-1 status pill, a py-0.5 muted pill, a violet Plan updated literal, an Input required badge on an inert border utility, a bordered Advisor ETA badge, sky-tinted follow-up buttons, amber Retry, and bare-text report chips — no two shared a height, radius, or edge treatment.',
+      'One row mixed a py-1 status pill, a py-0.5 muted pill, a violet Plan updated literal, an Input required badge on an inert border utility, sky-tinted follow-up buttons, amber Retry, and bare-text report chips — no two shared a height, radius, or edge treatment.',
   },
   {
     id: 'context-meter',
@@ -127,12 +104,7 @@ export const CHANGE_REVIEW_SECTIONS: readonly ChangeReviewSection[] = [
   },
 ];
 
-// ---------------------------------------------------------------------------
-// Section 1: git actions — rows from the Header States gallery
-// ---------------------------------------------------------------------------
-
 export interface GitActionRow {
-  /** `HeaderGalleryState.id` in `headerStateGalleryData`. */
   worktreeId: string;
   caption: string;
 }
@@ -166,11 +138,6 @@ export const GIT_ACTION_ROWS: readonly GitActionRow[] = [
   },
 ];
 
-// ---------------------------------------------------------------------------
-// Section 2: user bubbles
-// ---------------------------------------------------------------------------
-
-/** Fixed epoch (2026-01-01T00:00:00Z) so rendered stamps are stable. */
 export const CHANGE_REVIEW_FIXED_NOW = 1_767_225_600_000;
 
 export interface UserBubbleFixture {
@@ -243,19 +210,13 @@ export const QUEUED_BUBBLE_FIXTURES: readonly QueuedBubbleFixture[] = [
   },
 ];
 
-// ---------------------------------------------------------------------------
-// Section 3: activity cards
-// ---------------------------------------------------------------------------
-
 export type ActivityCardIcon = 'notes' | 'prompts' | 'attachments' | 'plans';
 
 export interface ActivityCardFixture {
   id: ActivityCardIcon;
   title: string;
-  /** Header subtitle as the shipping chrome hook would compute it. */
   subtitle: string;
   actionLabel: string;
-  /** Static body rows standing in for the section's list. */
   rows: readonly string[];
 }
 
@@ -297,51 +258,12 @@ export const CHANGED_FILES_REFERENCE = {
   rows: [
     'src/renderer/src/components/sidebar/WorktreeRow.tsx',
     'packages/ui-shared/src/primitives/PanelSection.tsx',
-    'docs/sidebar-worktree-status.md',
+    'docs/design/interaction.md',
   ],
 } as const;
 
-// ---------------------------------------------------------------------------
-// Section 4: sleep paused pill
-// ---------------------------------------------------------------------------
-
-export const DEMO_WAKE_LOCK_STATE: WakeLockState = {
-  active: true,
-  enabled: true,
-  holderCount: 1,
-};
-
-// ---------------------------------------------------------------------------
-// Section 6: pipeline row chips — an advisor snapshot for the ETA badge
-// ---------------------------------------------------------------------------
-
-export const DEMO_ADVISOR_SNAPSHOT: PipelineAdvisorSnapshot = {
-  version: 1,
-  executionId: 'change-review-execution',
-  executionDataDir: '/demo/executions/change-review',
-  stateFilePath: '/demo/executions/change-review/advisor.json',
-  provider: 'claude',
-  model: 'opus',
-  thinkingLevel: 'medium',
-  status: 'running',
-  turnCount: 1,
-  backoffIndex: 0,
-  lastUpdatedAt: '2026-01-01T00:00:00.000Z',
-  reports: [],
-};
-
-// ---------------------------------------------------------------------------
-// Section 7: context meter
-// ---------------------------------------------------------------------------
-
-/** The Claude model the seeded meter is sized for. */
 export const CONTEXT_METER_MODEL = 'claude-sonnet-4-6';
 
-/**
- * Fallback for jsdom and any runtime where the model registry has not been
- * initialized: the same all-zero shape `createSeededTabUsage` produces, with
- * the model's published 200K window.
- */
 const FALLBACK_SEEDED_USAGE: ChatTabUsage = {
   contextTokens: 0,
   contextWindow: 200_000,
@@ -357,17 +279,9 @@ const FALLBACK_SEEDED_USAGE: ChatTabUsage = {
   model: CONTEXT_METER_MODEL,
 };
 
-/**
- * The zeroed usage a handed-off tab is seeded with (CAN-2799), computed by
- * the shipping helper when the model registry knows the window.
- */
 export function buildSeededContextMeterUsage(): ChatTabUsage {
   return createSeededTabUsage(CONTEXT_METER_MODEL) ?? FALLBACK_SEEDED_USAGE;
 }
-
-// ---------------------------------------------------------------------------
-// Sections 8 and 9: sidebar rows
-// ---------------------------------------------------------------------------
 
 export type SidebarRowFixtureProps = Omit<
   WorktreeRowProps,
@@ -379,16 +293,9 @@ export interface SidebarRowFixture {
   label: string;
   caption: string;
   props: SidebarRowFixtureProps;
-  /**
-   * Seeded chats behind the row's unread dot. When present, the page wires
-   * the dot to the same `ChatPreviewPopover` the sidebar opens on hover and
-   * focus (see `WorktreeItem`), so the dot never falls back to the plain
-   * "Unread messages" tooltip the bare `WorktreeRow` shows without a host.
-   */
   unreadPreviewRows?: readonly ChatPreviewRow[];
 }
 
-/** Static stand-ins for `buildChatPreviewRows(wtKey, 'unread')`. */
 const TOOLTIP_ROW_UNREAD_PREVIEWS: readonly ChatPreviewRow[] = [
   {
     chatId: 'change-review-unread-tooltip-1',
@@ -426,7 +333,6 @@ const ANSWERED_BEFORE_UNREAD_PREVIEWS: readonly ChatPreviewRow[] = [
   },
 ];
 
-/** A busy row for the tooltip strip: pipeline badge plus an unread dot. */
 export const TOOLTIP_SIDEBAR_ROW: SidebarRowFixture = {
   id: 'tooltip-row',
   label: 'Workflow running',

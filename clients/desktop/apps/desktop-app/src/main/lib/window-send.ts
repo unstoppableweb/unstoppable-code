@@ -2,6 +2,7 @@ import { BrowserWindow, type WebContents, type WebFrameMain } from 'electron';
 import {
   isOutboundMessageBlocked,
   sendToWebContents,
+  retryRendererDelivery,
 } from './web-contents-send';
 
 type SendableWebFrameMain = Pick<WebFrameMain, 'detached' | 'isDestroyed'>;
@@ -31,10 +32,6 @@ export type WindowSendResult =
   | { delivered: true }
   | { delivered: false; reason: WindowSendFailureReason };
 
-// The 'Render frame was disposed' message is confirmed in Electron 28–40.
-// If a future Electron upgrade changes this string the error will be rethrown
-// instead of silently swallowed — monitor for unexpected main-process crashes
-// after major Electron bumps.
 function isRendererUnavailableError(error: unknown): boolean {
   return (
     error instanceof Error &&
@@ -79,11 +76,6 @@ type MissingWindowSendObserver = (
 
 const missingWindowSendObservers: MissingWindowSendObserver[] = [];
 
-/**
- * Observes sends addressed to a window that is not there (null or
- * destroyed). Device remote control uses it to keep forwarding main-window
- * events to a controller while this computer's app window is closed.
- */
 export function observeMissingWindowSends(
   observer: MissingWindowSendObserver,
 ): () => void {
@@ -101,9 +93,7 @@ function notifyMissingWindowSend(
   for (const observer of missingWindowSendObservers.slice()) {
     try {
       observer(channel, args);
-    } catch {
-      // An observer cannot fail the send it watched.
-    }
+    } catch {}
   }
 }
 
@@ -112,9 +102,27 @@ export function sendToWindowDetailed(
   channel: string,
   ...args: unknown[]
 ): WindowSendResult {
+  return deliverToWindow(window, channel, args, false);
+}
+
+export function retryWindowDelivery(
+  window: SendableBrowserWindow,
+  channel: string,
+  ...args: unknown[]
+): boolean {
+  return deliverToWindow(window, channel, args, true).delivered;
+}
+
+function deliverToWindow(
+  window: SendableBrowserWindow | null,
+  channel: string,
+  args: unknown[],
+  retry: boolean,
+): WindowSendResult {
   const failureReason = getSendFailureReason(window);
   if (failureReason) {
     if (
+      !retry &&
       (failureReason === 'no_window' || failureReason === 'window_destroyed') &&
       !isOutboundMessageBlocked(channel, args)
     ) {
@@ -130,7 +138,8 @@ export function sendToWindowDetailed(
   }
 
   try {
-    sendToWebContents(window.webContents, channel, ...args);
+    const send = retry ? retryRendererDelivery : sendToWebContents;
+    send(window.webContents, channel, ...args);
     return { delivered: true };
   } catch (error) {
     if (isRendererUnavailableError(error)) {
@@ -148,10 +157,6 @@ export function sendToWindow(
   return sendToWindowDetailed(window, channel, ...args).delivered;
 }
 
-/**
- * Broadcast a target-keyed renderer event to every live Electron window.
- * Consumers are responsible for filtering by identifiers in the payload.
- */
 export function sendToAllWindows(channel: string, ...args: unknown[]): void {
   for (const window of BrowserWindow.getAllWindows()) {
     sendToWindow(window, channel, ...args);

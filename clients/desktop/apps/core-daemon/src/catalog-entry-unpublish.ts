@@ -47,19 +47,6 @@ import { CUSTOM_SKILL_SOURCE_ID } from '@canopy/protocol/skills';
 import { isSameWorkspaceContext } from '@canopy/protocol/workspace-context';
 import { createDaemonCollectionResourceContextGuard } from './resource-context-ports';
 
-/*
- * CAN-9911: `core.catalog.entry.unpublish` on core-daemon. Removes a private
- * cloud copy of a custom skill published from this desktop (CAN-6176 D10) and
- * clears its local cloud-copy consent and share link through the daemon's sole
- * `<data>/skills` writer.
- *
- * Cloud reads and the delete run through the CAN-6997 request port, pinned to
- * the account and credential generation read at the start of the call. Before
- * deleting, the remote copy is read twice (CAN-6337) to guard against a
- * concurrent share or edit. Local consent clears before the share link so a
- * failed consent write leaves the link intact for a retry.
- */
-
 const OP = 'core.catalog.entry.unpublish' as const;
 const STORED_SKILL_FILTER_PASSES = 3;
 const SKILLS_DIR = 'skills';
@@ -157,7 +144,6 @@ async function containedEntry(
   }
 }
 
-/** Custom skill localIds on disk whose share link matches `(publicationId, accountId)`. */
 async function findLinkedCustomSkillIds(options: {
   readonly dataRoot: string;
   readonly platform: NodeJS.Platform;
@@ -250,7 +236,6 @@ function stepDownVersion(body: unknown): number | null {
   return required;
 }
 
-/** Reads one hosted shared skill, stepping down package version once on 426. */
 async function fetchSharedSkill(
   requests: CloudAccountRequestPort,
   apiPrefix: string,
@@ -299,8 +284,6 @@ function assertRemovable(
   detail: RemoteSkillDetail,
   expectedRemoteVersion: string | null,
 ): void {
-  // A public link keeps the copy private, but deleting it would revoke a URL
-  // the person published on purpose: that stays with the share dialog.
   if (
     detail.shareScope !== 'private' ||
     !detail.canDelete ||
@@ -333,25 +316,19 @@ export interface DaemonCatalogEntryUnpublishOptions {
   readonly dataRoot: string;
   readonly operations: OperationServicePort;
   readonly platform?: NodeJS.Platform;
-  /** Cloud account custody + request port; absent in local-only / no-cloud builds. */
   readonly cloudAccount?: DaemonCloudAccountServices;
-  /** Cloud API prefix (e.g. `/api/v1/${cloud.apiNamespace}`); absent without Cloud. */
   readonly apiPrefix?: string;
-  /** Workspace context module for resource-context enforcement. */
   readonly workspaceContext?: RuntimeModule;
-  /** Clears the local cloud-copy consent through the daemon's sole skill writer. */
   readonly clearCloudCopyConsent: (
     remoteId: string,
     context: CanopyHandlerContext,
   ) => Promise<void>;
-  /** Clears the local skill remote metadata through the daemon's sole skill writer. */
   readonly clearSkillRemoteMetadata: (
     remoteId: string,
     context: CanopyHandlerContext,
   ) => Promise<void>;
 }
 
-/** `core.catalog.entry.unpublish` on core-daemon (CAN-9911). */
 export function createDaemonCatalogEntryUnpublish(
   options: DaemonCatalogEntryUnpublishOptions,
 ): RuntimeModule {
@@ -413,9 +390,6 @@ export function createDaemonCatalogEntryUnpublish(
             contextMoved = true;
             break;
           }
-          // Any other refusal (policy denial, missing/unreadable receipt,
-          // remote read failure) filters this candidate out, matching main's
-          // `filterStoredSkillContexts`.
         }
       }
       const after = await wsContext.get();
@@ -493,8 +467,6 @@ export function createDaemonCatalogEntryUnpublish(
       const current = await readChecked();
       if (current !== null) {
         assertRemovable(current, expectedRemoteVersion);
-        // The hosted delete is unconditional, so check again right before it:
-        // a share or an edit since the first read keeps the copy (CAN-6337).
         const latest = await readChecked();
         if (latest !== null) {
           assertRemovable(latest, expectedRemoteVersion);
@@ -519,7 +491,6 @@ export function createDaemonCatalogEntryUnpublish(
             throw refused('publish-remote-unavailable');
         }
       }
-      // Consent first: if its write fails, the link stays and a retry can finish.
       context.markDispatched?.();
       await options.clearCloudCopyConsent(publicationId, context);
       await options.clearSkillRemoteMetadata(publicationId, context);
@@ -528,7 +499,6 @@ export function createDaemonCatalogEntryUnpublish(
 
   const handlers = createCoreCatalogHandlers({
     host,
-    // Electron's ledger owner session registers the core.catalog domain.
     runs: new CatalogMutationRuns({
       operations: options.operations,
       ownerRegistered: true,

@@ -1,39 +1,65 @@
+import { isAbsolute } from 'node:path';
 import type { CanopyRuntimeMode } from '@canopy/protocol';
+import type {
+  CanopyAgentCustodyMode,
+  CanopyAgentCustodySide,
+} from '@canopy/protocol/canopy-core';
+import { EXIT_RECORD_FLAG } from './exit-record';
 
 export interface CanopyDaemonArguments {
   readonly dataRoot: string;
   readonly runtimeMode: CanopyRuntimeMode;
   readonly migrationChannel?: boolean;
-  /** Private one-use pre-serving maintenance invocation, never an activation switch. */
   readonly w5Recovery?: string;
-  /**
-   * A W5 qualification's `--w5-host v1`; no product launcher passes it yet.
-   * Every build honors it except on Windows (CAN-5529).
-   */
   readonly w5Host?: true;
-  /**
-   * A qualification's `--split-worker v1` (CAN-5073): the worker plane runs
-   * in a supervised `--profile worker` child. No product launcher passes it;
-   * POSIX only until CAN-5091.
-   */
   readonly splitWorker?: true;
+  readonly lifetime?: 'service';
+  readonly agentCustody?: CanopyAgentCustodyMode;
+}
+
+export type DaemonLifetimeMode = 'service' | 'session';
+
+export function daemonLifetimeMode(
+  options: Pick<CanopyDaemonArguments, 'lifetime'>,
+): DaemonLifetimeMode {
+  return options.lifetime ?? 'session';
+}
+
+export function agentCustodyMode(
+  options: Pick<CanopyDaemonArguments, 'agentCustody' | 'lifetime'>,
+): CanopyAgentCustodyMode {
+  if (options.lifetime === 'service' && options.agentCustody === 'desktop')
+    throw new CanopyDaemonUsageError(
+      '--lifetime service cannot combine with --agent-custody desktop.',
+    );
+  return (
+    options.agentCustody ??
+    (daemonLifetimeMode(options) === 'service' ? 'shared' : 'desktop')
+  );
+}
+
+export function custodySides(mode: CanopyAgentCustodyMode): {
+  readonly chats: CanopyAgentCustodySide;
+  readonly runs: CanopyAgentCustodySide;
+} {
+  return mode === 'shared'
+    ? { chats: 'desktop', runs: 'daemon' }
+    : { chats: mode, runs: mode };
 }
 
 export interface ParsedCanopyDaemonArguments extends CanopyDaemonArguments {
-  /** A Windows qualifier's `--closure-receipt v1`; no product launcher passes it. */
   readonly closureReceipt?: boolean;
-  /** A qualifier's `--git-receipt v1`, on any OS; no product launcher passes it. */
   readonly gitReceipt?: boolean;
-  /**
-   * `--profile worker`: this process is a split daemon's supervised worker,
-   * started by its core with a private stdin handoff, never by a launcher.
-   */
   readonly profile?: 'worker';
 }
 
 export class CanopyDaemonUsageError extends Error {}
 
 const RUNTIME_MODES: readonly string[] = ['prod', 'rc', 'dev'];
+const AGENT_CUSTODY_MODES: readonly CanopyAgentCustodyMode[] = [
+  'desktop',
+  'daemon',
+];
 const FLAGS: readonly string[] = [
   '--data-root',
   '--runtime-mode',
@@ -43,6 +69,9 @@ const FLAGS: readonly string[] = [
   '--w5-recovery',
   '--split-worker',
   '--profile',
+  '--lifetime',
+  '--agent-custody',
+  EXIT_RECORD_FLAG,
 ];
 const FLAG_NAME = /^--[a-z][a-z-]{0,31}$/;
 
@@ -50,7 +79,6 @@ function isRuntimeMode(value: string): value is CanopyRuntimeMode {
   return RUNTIME_MODES.includes(value);
 }
 
-/** A qualifier receipt flag: absent, or exactly `v1`. */
 function requestsReceipt(
   values: ReadonlyMap<string, string>,
   name: string,
@@ -61,20 +89,12 @@ function requestsReceipt(
   return value !== undefined;
 }
 
-/**
- * Accepts exactly the launcher's switches (`--data-root <path> --runtime-mode
- * <mode>`), each once. The daemon never infers a root or mode; publication
- * verifies the root is absolute and canonical. A qualification harness may
- * add `--closure-receipt v1`, `--git-receipt v1`, `--w5-host v1` and
- * `--split-worker v1`, and a split core starts its worker with `--profile
- * worker`; the usage text leaves them out.
- */
 export function parseCanopyDaemonArguments(
   argv: readonly string[],
 ): ParsedCanopyDaemonArguments {
   const values = new Map<string, string>();
   let migrationChannel = false;
-  for (let index = 0; index < argv.length; ) {
+  for (let index = 0; index < argv.length;) {
     if (argv[index] === '--migration-channel') {
       if (migrationChannel)
         throw new CanopyDaemonUsageError(
@@ -88,7 +108,6 @@ export function parseCanopyDaemonArguments(
     const value = argv[index + 1];
     if (name === undefined || !FLAGS.includes(name))
       throw new CanopyDaemonUsageError(
-        // Echo only flag-shaped tokens; a stray path or value stays off stderr.
         FLAG_NAME.test(name ?? '')
           ? `Unknown argument: ${name}`
           : 'Unknown argument.',
@@ -114,10 +133,37 @@ export function parseCanopyDaemonArguments(
   const splitWorker = requestsReceipt(values, '--split-worker');
   const profile = values.get('--profile');
   const w5Recovery = values.get('--w5-recovery');
+  const custody = values.get('--agent-custody');
+  const agentCustody = AGENT_CUSTODY_MODES.find((mode) => mode === custody);
+  if (custody !== undefined && agentCustody === undefined)
+    throw new CanopyDaemonUsageError(
+      '--agent-custody must be desktop or daemon.',
+    );
   if (w5Recovery !== undefined && !/^[a-f0-9]{24}$/.test(w5Recovery))
     throw new CanopyDaemonUsageError(
       '--w5-recovery requires a private invocation id.',
     );
+  const lifetime = values.get('--lifetime');
+  if (
+    lifetime !== undefined &&
+    lifetime !== 'service' &&
+    lifetime !== 'session'
+  )
+    throw new CanopyDaemonUsageError('--lifetime must be service or session.');
+  const service = lifetime === 'service';
+  const exitRecord = values.get(EXIT_RECORD_FLAG);
+  if (exitRecord !== undefined && !service)
+    throw new CanopyDaemonUsageError(
+      `${EXIT_RECORD_FLAG} requires --lifetime service.`,
+    );
+  if (exitRecord !== undefined && !isAbsolute(exitRecord))
+    throw new CanopyDaemonUsageError(
+      `${EXIT_RECORD_FLAG} must be an absolute path.`,
+    );
+  agentCustodyMode({
+    ...(service && { lifetime: 'service' }),
+    ...(agentCustody && { agentCustody }),
+  });
   if (
     w5Recovery &&
     (migrationChannel ||
@@ -125,7 +171,9 @@ export function parseCanopyDaemonArguments(
       gitReceipt ||
       w5Host ||
       splitWorker ||
-      profile)
+      profile ||
+      lifetime !== undefined ||
+      agentCustody !== undefined)
   )
     throw new CanopyDaemonUsageError(
       '--w5-recovery cannot combine with other modes.',
@@ -133,12 +181,22 @@ export function parseCanopyDaemonArguments(
   if (profile !== undefined && profile !== 'worker')
     throw new CanopyDaemonUsageError('--profile must be worker.');
   const qualified =
-    migrationChannel || closureReceipt || gitReceipt || w5Host || splitWorker;
+    migrationChannel ||
+    closureReceipt ||
+    gitReceipt ||
+    w5Host ||
+    splitWorker ||
+    lifetime !== undefined ||
+    agentCustody !== undefined;
   if (profile !== undefined && qualified)
     throw new CanopyDaemonUsageError('--profile worker takes no other flags.');
-  if (splitWorker && (w5Host || gitReceipt))
+  if (splitWorker && (w5Host || gitReceipt || service))
     throw new CanopyDaemonUsageError(
-      '--split-worker cannot combine with --w5-host or --git-receipt.',
+      '--split-worker cannot combine with --w5-host, --git-receipt, or --lifetime service.',
+    );
+  if (splitWorker && agentCustody === 'daemon')
+    throw new CanopyDaemonUsageError(
+      '--split-worker cannot combine with --agent-custody daemon.',
     );
   return {
     dataRoot,
@@ -150,5 +208,7 @@ export function parseCanopyDaemonArguments(
     ...(w5Host && { w5Host: true }),
     ...(splitWorker && { splitWorker: true }),
     ...(profile !== undefined && { profile }),
+    ...(service && { lifetime: 'service' }),
+    ...(agentCustody !== undefined && { agentCustody }),
   };
 }

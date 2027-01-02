@@ -1,14 +1,10 @@
 import {
-  MUTATION_FENCE_RESERVED_WORKSPACE_IDS,
-  type CORE_REPO_SHADOW_PIN_INSTRUCTION_DEFINITIONS,
-  type CoreRepoShadowPinErrorCode,
   type WORKER_GIT_REPO_SHADOW_INSTRUCTION_DEFINITIONS,
   type WorkerGitRecordedRepositoryScope,
   type WorkerGitRepoShadowEnsureResult,
   type WorkerGitRepoShadowErrorCode,
   type WorkerGitRepoShadowPurpose,
 } from '@canopy/protocol/canopy-core';
-import { WORKSPACE_ROOT_REPO_ID } from '@canopy/protocol/ui-labels';
 import {
   canopyCancelledError,
   CanopyOperationError,
@@ -22,11 +18,8 @@ import {
   RepoShadowContainmentError,
   RepoShadowFetchError,
   RepoShadowNoDefaultBranchError,
-  RepoShadowPinNotFoundError,
-  RepoShadowPinTimeoutError,
   type RepoShadowGit,
   type RepoShadowManager,
-  type RepoShadowPinHolder,
 } from './repo-shadow-manager';
 import { GitBranchWriteInterrupted } from '../branch-writes';
 import {
@@ -40,19 +33,8 @@ import {
   type WorkerGitServedSelection,
 } from '../worker-git-selection';
 
-/**
- * The daemon host for the repository shadow single writer (CAN-9912). It
- * maps a recorded repository scope to its canonical root from trusted
- * workspace records only, and supplies this request's non-interactive Git.
- */
 export interface WorkerGitRepoShadowHost extends WorkerGitServedSelection {
-  /** Absent where the host does not compose the shadow writer. */
   readonly manager: RepoShadowManager | undefined;
-  /**
-   * Refuses an unrecorded workspace or repository before any Git runs.
-   * `source` names the workspace's recorded source repository, as the
-   * reference-repository health check reads it, whatever the workspace type.
-   */
   resolveRepository(
     scope: WorkerGitRecordedRepositoryScope,
     context: CanopyHandlerContext,
@@ -65,18 +47,9 @@ export type WorkerGitRepoShadowHandlers = CanopyDispatcherInstructionHandlerMap<
   typeof WORKER_GIT_REPO_SHADOW_INSTRUCTION_DEFINITIONS
 >;
 
-export type CoreRepoShadowPinHandlers = CanopyDispatcherInstructionHandlerMap<
-  typeof CORE_REPO_SHADOW_PIN_INSTRUCTION_DEFINITIONS
->;
-
 function refusal(
-  kind:
-    | 'invalid_argument'
-    | 'failed_precondition'
-    | 'permission_denied'
-    | 'not_found'
-    | 'deadline_exceeded',
-  code: WorkerGitRepoShadowErrorCode | CoreRepoShadowPinErrorCode,
+  kind: 'invalid_argument' | 'failed_precondition' | 'permission_denied',
+  code: WorkerGitRepoShadowErrorCode,
   message: string,
   cause?: unknown,
 ): CanopyOperationError {
@@ -95,23 +68,19 @@ function assertCaller(context: CanopyHandlerContext): void {
     );
 }
 
-function mapError(error: unknown, plane: 'worker' | 'core'): never {
+function mapError(error: unknown): never {
   if (error instanceof CanopyOperationError) throw error;
   if (error instanceof RepoShadowCancelledError) throw canopyCancelledError();
-  const code = (
-    name: 'invalidScope' | 'scopeUnsupported' | 'noDefaultBranch',
-  ): WorkerGitRepoShadowErrorCode | CoreRepoShadowPinErrorCode =>
-    plane === 'core'
-      ? `core.repoShadow.${name}`
-      : `worker.git.repoShadow.${name}`;
   if (error instanceof WorkerGitScopeError)
     throw refusal(
       error.reason === 'invalid' ? 'invalid_argument' : 'failed_precondition',
-      code(error.reason === 'invalid' ? 'invalidScope' : 'scopeUnsupported'),
+      error.reason === 'invalid'
+        ? 'worker.git.repoShadow.invalidScope'
+        : 'worker.git.repoShadow.scopeUnsupported',
       error.message.slice(0, 4096),
       error.hostCause ?? error,
     );
-  if (error instanceof RepoShadowFetchError && plane === 'worker')
+  if (error instanceof RepoShadowFetchError)
     throw new CanopyOperationError(
       {
         kind: 'failed_precondition',
@@ -125,26 +94,16 @@ function mapError(error: unknown, plane: 'worker' | 'core'): never {
   if (error instanceof RepoShadowNoDefaultBranchError)
     throw refusal(
       'failed_precondition',
-      code('noDefaultBranch'),
+      'worker.git.repoShadow.noDefaultBranch',
       error.message,
       error,
     );
   if (error instanceof RepoShadowContainmentError)
     throw refusal(
       'failed_precondition',
-      code('scopeUnsupported'),
+      'worker.git.repoShadow.scopeUnsupported',
       error.message,
       error,
-    );
-  if (error instanceof RepoShadowPinNotFoundError)
-    throw refusal('not_found', 'core.repoShadow.pinNotFound', error.message);
-  if (error instanceof RepoShadowPinTimeoutError)
-    throw refusal(
-      'deadline_exceeded',
-      error.stage === 'queue'
-        ? 'core.repoShadow.queueTimeout'
-        : 'core.repoShadow.prepareTimeout',
-      error.message,
     );
   if (
     error instanceof GitBranchWriteInterrupted ||
@@ -200,8 +159,6 @@ async function ensureFor(
     return await ensure(false);
   } catch (error) {
     if (!(error instanceof RepoShadowNoDefaultBranchError)) throw error;
-    // A cached best-effort miss is not evidence that the remote has no HEAD:
-    // ask the remote once, and retry past the cache only when it answers.
     if ((await git.remoteHead(repoRoot)) === null)
       return { outcome: 'noDefaultBranch' };
     return ensure(true);
@@ -225,7 +182,7 @@ export function createWorkerGitRepoShadowHandlers(
       if (context.signal.aborted) throw canopyCancelledError();
       return await run(repoRoot);
     } catch (error) {
-      mapError(error, 'worker');
+      mapError(error);
     }
   }
 
@@ -235,14 +192,10 @@ export function createWorkerGitRepoShadowHandlers(
         params.scope,
         context,
         (repoRoot) => ensureFor(host, repoRoot, params.purpose, context),
-        // Health reads the workspace's recorded source repository.
         params.purpose === 'health',
       ),
     'worker.git.checkout.repoShadow.reconcile': async (params, context) => {
       assertCaller(context);
-      // An ended call starts no refresh or reap. A reap already under way
-      // runs to its bound; each removal is whole and changes no referenced
-      // shadow.
       if (context.signal.aborted) throw canopyCancelledError();
       if (params.reason === 'baselineRead') {
         managerOf(host).refreshSources();
@@ -251,85 +204,8 @@ export function createWorkerGitRepoShadowHandlers(
       try {
         return { reapedShadowKeys: await managerOf(host).reapUnreferenced() };
       } catch (error) {
-        mapError(error, 'worker');
+        mapError(error);
       }
     },
-  };
-}
-
-/**
- * The owner-only pin (CAN-9912): only the daemon's proven owner connection,
- * on a live transport lease, may hold a repository shadow for a Code Graph
- * build. Each pin is bound to that client instance and transport lease.
- */
-export function createCoreRepoShadowPinHandlers(
-  host: WorkerGitRepoShadowHost,
-  /** Whether the trusted caller is the daemon's proven owner. */
-  isOwner: (context: CanopyHandlerContext) => boolean,
-): CoreRepoShadowPinHandlers {
-  function holderOf(context: CanopyHandlerContext): RepoShadowPinHolder {
-    if (!isOwner(context) || context.lease === undefined)
-      throw refusal(
-        'permission_denied',
-        'core.repoShadow.callerRefused',
-        "Only this app's background service owner may pin a repository shadow.",
-      );
-    return {
-      clientInstanceId: context.caller.clientInstanceId,
-      transportLeaseId: context.lease.leaseId,
-    };
-  }
-  return {
-    'core.repoShadow.pin.acquire': async (params, context) => {
-      const holder = holderOf(context);
-      if (MUTATION_FENCE_RESERVED_WORKSPACE_IDS.has(params.workspaceId))
-        throw refusal(
-          'failed_precondition',
-          'core.repoShadow.scopeUnsupported',
-          'This workspace has no repository shadow.',
-        );
-      try {
-        const repoRoot = await host.resolveRepository(
-          params.repoId === WORKSPACE_ROOT_REPO_ID
-            ? { workspaceId: params.workspaceId }
-            : { workspaceId: params.workspaceId, repoId: params.repoId },
-          context,
-          false,
-        );
-        if (context.signal.aborted) throw canopyCancelledError();
-        const grant = await managerOf(host).acquirePin(
-          repoRoot,
-          host.git(context),
-          {
-            holder,
-            force: params.mode === 'force',
-            signal: context.signal,
-          },
-        );
-        const relative = grant.checkoutPath.split(/[\\/]/).slice(-3).join('/');
-        return {
-          leaseId: grant.leaseId,
-          path: relative,
-          headSha: grant.headSha,
-          expiresAt: grant.expiresAt,
-        };
-      } catch (error) {
-        mapError(error, 'core');
-      }
-    },
-    'core.repoShadow.pin.renew': (params, context) => {
-      const holder = holderOf(context);
-      try {
-        return Promise.resolve(
-          managerOf(host).renewPin(params.leaseId, holder),
-        );
-      } catch (error) {
-        mapError(error, 'core');
-      }
-    },
-    'core.repoShadow.pin.release': (params, context) =>
-      Promise.resolve({
-        released: managerOf(host).releasePin(params.leaseId, holderOf(context)),
-      }),
   };
 }

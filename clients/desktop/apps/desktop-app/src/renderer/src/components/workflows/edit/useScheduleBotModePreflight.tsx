@@ -19,20 +19,13 @@ import {
 import { botNameForId } from '@/stores/chat/bot-chat-names';
 
 export interface ScheduleBotModePreflight {
-  /** What the gate will meet when `activity`'s runs start, now. */
   readonly readinessOf: (
     activity: ScheduledActivity | null,
   ) => BotModeReadiness;
-  /**
-   * Whether turning `key` on waits for the person instead: its runs would
-   * stop at a step its Bot's mode needs approval for. The row stays paused
-   * and its notice offers the choices.
-   */
   readonly holdsTurnOn: (
     key: string,
     activity: ScheduledActivity | null,
   ) => boolean;
-  /** The row's notice, or null when its runs can go ahead. */
   readonly notice: (input: {
     readonly key: string;
     readonly activity: ScheduledActivity | null;
@@ -40,19 +33,9 @@ export interface ScheduleBotModePreflight {
     readonly workflowName: string;
     readonly onDuplicate?: () => void;
   }) => ReactNode;
-  /** The row was turned on anyway, or its draft went away. */
   readonly release: (key: string) => void;
 }
 
-/**
- * CAN-10162 R5: the Trigger tab's preflight. Each schedule a Bot wrote reads
- * the facts main projects (`botModeRun`) against its Bots' modes now, so a
- * mode changed after the schedule was saved shows at once. Turning such a
- * schedule on keeps it paused until the person chooses: Review Bot mode,
- * keep it paused, run the workflow as theirs (Duplicate), or turn it on
- * anyway. Nothing here changes a mode or decides a run; the gate still
- * decides each step when it runs.
- */
 export function useScheduleBotModePreflight(
   activities: readonly (ScheduledActivity | null)[],
   toggle: (key: string, enabled: boolean) => void,
@@ -165,7 +148,6 @@ export function useScheduleBotModePreflight(
             </>
           }
         >
-          {/* Names the person's Bot and the workflow's own steps. */}
           <span className={REPLAY_MASK_CLASS}>{copy.body}</span>{' '}
           {asked
             ? 'It stays paused until you choose.'

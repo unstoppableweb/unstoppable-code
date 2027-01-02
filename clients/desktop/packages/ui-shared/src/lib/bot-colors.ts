@@ -1,10 +1,9 @@
 import type { BotColor } from '@canopy/protocol/bot-glyph';
 import type { SidebarItemGroupColor } from '@canopy/protocol/sidebar';
+import { parseCssColor } from './color-names';
 
-/** Resolved semantic tokens of the surface hosting the glyph. Hex sRGB only. */
 export interface BotColorTheme {
   readonly surface: string;
-  /** Other semantic surfaces on which the bare identity ink may appear. */
   readonly backdrops?: readonly string[];
   readonly neutral: string;
   readonly palette: Readonly<Record<SidebarItemGroupColor, string>>;
@@ -16,6 +15,7 @@ export interface BotColors {
   readonly bubble: string;
   readonly bubbleInk: string;
   readonly swatch: string;
+  readonly swatchHue: number | null;
   readonly swatchInk: string;
   readonly adjusted: boolean;
   readonly valid: boolean;
@@ -25,7 +25,6 @@ type Rgb = readonly [number, number, number];
 const BLACK: Rgb = [0, 0, 0];
 const WHITE: Rgb = [255, 255, 255];
 
-/** Accept user color data, never a CSS expression, alpha channel or URL. */
 export function normalizeBotHex(value: string): string | null {
   const digits = /^#?([a-f\d]{3}|[a-f\d]{6})$/i.exec(value.trim())?.[1];
   if (!digits) return null;
@@ -55,6 +54,12 @@ function mix(a: Rgb, b: Rgb, amount: number): Rgb {
   ];
 }
 
+function avatarSwatch(hue: number | null): string {
+  if (hue === null) return 'oklch(62% 0 0)';
+  const lightness = 64 + 2 * Math.cos((hue * Math.PI) / 180);
+  return `oklch(${lightness}% 0.18 ${hue})`;
+}
+
 function luminance(color: Rgb): number {
   const linear = (value: number): number => {
     const c = value / 255;
@@ -73,22 +78,25 @@ function contrast(a: Rgb, b: Rgb): number {
   return (Math.max(left, right) + 0.05) / (Math.min(left, right) + 0.05);
 }
 
-/**
- * The only renderer of user-picked custom Bot colors (the bounded exception
- * in the Bot UX plan). Tint opaque semantic surface colors, then solve ink
- * against every resulting fill. Stored color data is never changed.
- */
+function customSwatch(source: Rgb): string {
+  let adjusted = source;
+  for (let step = 1; contrast(WHITE, adjusted) < 3; step += 1) {
+    adjusted = mix(source, BLACK, step / 100);
+  }
+  return hex(adjusted);
+}
+
 export function deriveBotColors(
   color: BotColor,
   theme: BotColorTheme,
 ): BotColors {
   const normalized =
     color.kind === 'custom' ? normalizeBotHex(color.hex) : null;
-  const source = rgb(
+  const sourceHex =
     color.kind === 'custom'
       ? (normalized ?? theme.neutral)
-      : theme.palette[color.key],
-  );
+      : theme.palette[color.key];
+  const source = rgb(sourceHex);
   const surface = rgb(theme.surface);
   const tile = mix(surface, source, 0.16);
   const bubble = mix(surface, source, 0.08);
@@ -102,38 +110,30 @@ export function deriveBotColors(
     ? BLACK
     : WHITE;
   let ink = source;
-  // Quantized output is tested, so rounding cannot drop below the target.
   for (let step = 0; step <= 100; step += 1) {
     ink = mix(source, target, step / 100);
     if (backgrounds.every((bg) => contrast(ink, bg) >= 4.5)) break;
   }
-  const swatchInk =
-    contrast(BLACK, ink) >= contrast(WHITE, ink) ? BLACK : WHITE;
+  const tone = parseCssColor(sourceHex);
+  const swatchHue = tone && tone.c >= 0.04 ? tone.h : null;
   return {
     ink: hex(ink),
     tile: hex(tile),
     bubble: hex(bubble),
     bubbleInk: hex(ink),
-    swatch: hex(ink),
-    swatchInk: hex(swatchInk),
+    swatch: normalized ? customSwatch(source) : avatarSwatch(swatchHue),
+    swatchHue,
+    swatchInk: hex(WHITE),
     adjusted: hex(ink) !== hex(source),
     valid: color.kind !== 'custom' || normalized !== null,
   };
 }
 
-/** The fills of a tile avatar (CAN-10440) drawn in one theme color. */
 export interface BotTileAvatarColors {
-  /** The theme color itself, for the mosaic's shapes. */
   readonly ink: string;
-  /** The rounded square behind them: the color at 20% over the surface. */
   readonly tint: string;
 }
 
-/**
- * Resolves a tile avatar's colors at draw time. The picture keeps them, as
- * an uploaded picture keeps its own: a later theme switch does not redraw a
- * saved avatar.
- */
 export function deriveBotTileAvatarColors(
   key: Exclude<SidebarItemGroupColor, 'neutral'>,
   theme: BotColorTheme,
@@ -205,7 +205,6 @@ export function botHsvFromHex(value: string): BotHsv {
   };
 }
 
-/** Raw color-area paint belongs to the same user-color boundary as tints. */
 export function botColorArea(hsv: BotHsv): BotColorArea {
   const hue = botHexFromHsv({ hue: hsv.hue, saturation: 1, value: 1 });
   return {

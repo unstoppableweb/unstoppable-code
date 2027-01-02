@@ -30,6 +30,8 @@ const preparationContext = new AsyncLocalStorage<{
   token: { valid: boolean };
 }>();
 
+export class WorkspaceTargetHoldError extends Error {}
+
 export class WorkspaceTargetAutoArchiveExcludedError extends Error {
   constructor(
     message = 'Workspace target activity changed before Auto Delete',
@@ -43,14 +45,8 @@ function key(projectId: string, worktreeId: string): string {
   return `${projectId}\0${worktreeId}`;
 }
 
-/** A hold other hosts enforce while an archive or Auto Delete runs. */
 export type WorkspaceTargetHold = 'archive' | 'autoDelete' | 'dataCleanup';
 
-/**
- * Confirms a hold where other hosts enforce it (CAN-4730 E2 2a: the daemon's
- * mutation fence). Resolves with its release once it holds there; rejects
- * otherwise.
- */
 export type WorkspaceTargetHoldConfirmer = (
   projectId: string,
   worktreeId: string,
@@ -59,7 +55,6 @@ export type WorkspaceTargetHoldConfirmer = (
 
 let holdConfirmer: WorkspaceTargetHoldConfirmer | undefined;
 
-/** Installs the hold confirmer; main startup wires it. Returns an undo. */
 export function setWorkspaceTargetHoldConfirmer(
   confirmer: WorkspaceTargetHoldConfirmer,
 ): () => void {
@@ -80,14 +75,16 @@ async function confirmWorkspaceTargetHold(
   try {
     return await confirm(projectId, worktreeId, hold);
   } catch (cause) {
-    if (hold === 'autoDelete')
-      throw new WorkspaceTargetAutoArchiveExcludedError();
-    throw Object.assign(
-      new Error(
-        "Couldn't archive this worktree because file changes couldn't be paused. Try again.",
+    const error = Object.assign(
+      new WorkspaceTargetHoldError(
+        "Couldn't archive or delete this worktree because file changes couldn't be paused. Try again.",
       ),
       { cause },
     );
+    if (hold !== 'autoDelete') throw error;
+    throw Object.assign(new WorkspaceTargetAutoArchiveExcludedError(), {
+      cause: error,
+    });
   }
 }
 
@@ -152,7 +149,6 @@ export function reserveWorkspaceTargetRuntimeStarts(
     new Set(targets.map((target) => key(target.projectId, target.worktreeId))),
   );
   for (const targetKey of targetKeys) {
-    // The target's state changed under the caller; that is no defect.
     if (archiveDrains.has(targetKey) && !isOwnedTeardown(targetKey)) {
       throw classifyError(
         new Error(
@@ -192,10 +188,6 @@ export function reserveWorkspaceTargetRuntimeStarts(
   };
 }
 
-/**
- * Whether a runtime start is reserved for the target. A browser state save
- * holds one while it waits for the project's archive operation lock.
- */
 export function isWorkspaceTargetRuntimeStartReserved(
   projectId: string,
   worktreeId: string,
@@ -223,10 +215,6 @@ export async function withWorkspaceTargetRuntimeStartReservation<T>(
   }
 }
 
-/**
- * Cancel the target's in-flight setup preparation: its remaining steps fail
- * their spawn checks instead of starting. A later preparation starts afresh.
- */
 export function cancelWorkspaceTargetRuntimePreparation(
   projectId: string,
   worktreeId: string,
@@ -238,7 +226,6 @@ export function cancelWorkspaceTargetRuntimePreparation(
   preparationTokens.delete(targetKey);
 }
 
-/** Fence late asynchronous preparation at the existing script/PTY spawn checks. */
 export async function withWorkspaceTargetArchiveDrain<T>(
   projectId: string,
   worktreeId: string,
@@ -264,12 +251,6 @@ export async function withWorkspaceTargetArchiveDrain<T>(
   }
 }
 
-/**
- * Marks a worktree whose removal has started. Projections leave a marked row
- * out, so the portal and the desktop session snapshot agree with a renderer
- * that already hid it. Unlike the archive drain, the mark is set before the
- * archive waits on anything. It is memory-only: a restart clears it.
- */
 export function markWorkspaceTargetRemovalPending(
   projectId: string,
   worktreeId: string,
@@ -279,9 +260,7 @@ export function markWorkspaceTargetRemovalPending(
   for (const listener of removalListeners) {
     try {
       listener(projectId, worktreeId);
-    } catch {
-      /* Retirement must still proceed. */
-    }
+    } catch {}
   }
   let released = false;
   return (): void => {
@@ -299,11 +278,6 @@ export function markWorkspaceTargetRemovalPending(
   };
 }
 
-/**
- * Resolves once no removal of the target is in progress: at once when it is
- * not marked, otherwise after its last mark is released. A removal that starts
- * as the last one ends is waited out too.
- */
 export async function whenWorkspaceTargetRemovalSettled(
   projectId: string,
   worktreeId: string,
@@ -328,7 +302,6 @@ export function isWorkspaceTargetRemovalPending(
   return pendingRemovals.has(key(projectId, worktreeId));
 }
 
-/** Carries cancellation through asynchronous setup resolution and PTY imports. */
 export async function withWorkspaceTargetRuntimePreparation<T>(
   projectId: string,
   worktreeId: string,
@@ -377,7 +350,6 @@ function isOwnedTeardown(targetKey: string): boolean {
   );
 }
 
-/** Main-only scope for the teardown belonging to an already leased deletion. */
 export async function withWorkspaceTargetAutoArchiveTeardown<T>(
   projectId: string,
   worktreeId: string,
@@ -420,12 +392,6 @@ export function resetWorkspaceTargetExclusionsForTests(): void {
   preparationTokens.clear();
 }
 
-/**
- * Holds a worktree's data (plans, review state, detected plans) on the daemon
- * and resolves with the release; rejects when the hold could not be
- * published. With no confirmer installed there is no daemon to hold it, and
- * the release does nothing.
- */
 export async function confirmWorktreeDataHold(
   projectId: string,
   worktreeId: string,

@@ -27,20 +27,10 @@ import {
   WorkspaceConfigUnreadableError,
 } from './workspace-persistence';
 
-/*
- * Desktop main's bindings for the core-runtime workspace metadata command
- * cores (CAN-5520). Each binding resolves at call time, so test injection and
- * spies still intercept.
- */
-
 function assertValidId(value: unknown, label: string): asserts value is string {
   validateId(value, label);
 }
 
-/**
- * The single-decision runner, revision check, commit, paths and id check.
- * The runner reruns a stale-file refusal as the hosted commands do (O-2).
- */
 export function desktopW5WorkspaceCommandHost<
   Source extends string,
 >(): W5WorkspaceCommandHost<Source> {
@@ -63,14 +53,6 @@ export function desktopW5WorkspaceCommandHost<
   };
 }
 
-/**
- * The same host for one wire call of a registered `core.workspace.*` command
- * (W7a): receipts name the authenticated principal with CAN-5522's
- * derivation (`daemon:<principalId>:<source>`), so W7a-3's daemon replays
- * them, and `admitAddress` runs only for a new key, after the receipt lookup
- * and before the reservation (RR5). A `CanopyOperationError` the decision
- * throws is a refusal before it.
- */
 export function desktopW5WireCommandHost<Source extends string>(
   principalId: string,
   admitAddress: () => Promise<void>,
@@ -105,7 +87,6 @@ export const DESKTOP_W5_WORKSPACE_COMMAND_STORAGE: W5WorkspaceCommandStorage = {
   manifest: WORKSPACE_MANIFEST_STORAGE,
 };
 
-/** Each change field's assignment; every field must have one. */
 const MANIFEST_CHANGE_FIELDS: {
   [K in keyof W5WorkspaceManifestChange]-?: (
     config: WorkspaceConfigFile,
@@ -120,6 +101,9 @@ const MANIFEST_CHANGE_FIELDS: {
   },
   startPage: (config, change) => {
     config.startPage = change.startPage;
+  },
+  issueTracker: (config, change) => {
+    config.issueTracker = change.issueTracker;
   },
   scripts: (config, change) => {
     config.scripts = change.scripts;
@@ -136,7 +120,6 @@ const MANIFEST_CHANGE_FIELDS: {
   repos: (config, change) => {
     if (change.repos) config.repos = change.repos;
   },
-  // Retention (CAN-9912): only the daemon's retention decision names these.
   archiveRetentionDays: (config, change) => {
     config.archiveRetentionDays = change.archiveRetentionDays;
   },
@@ -146,7 +129,6 @@ const MANIFEST_CHANGE_FIELDS: {
   autoArchiveDeleteBranch: (config, change) => {
     config.autoArchiveDeleteBranch = change.autoArchiveDeleteBranch;
   },
-  // Cowork settings (CAN-9912): only the daemon's Cowork decision names these.
   cowork: (config, change) => {
     config.cowork = change.cowork;
   },
@@ -161,11 +143,6 @@ function isManifestChangeField(
   return Object.prototype.hasOwnProperty.call(MANIFEST_CHANGE_FIELDS, key);
 }
 
-/**
- * One edit through the guarded config read-modify-write: the change lands on
- * the config read in the write queue, and the config write keeps its
- * normalization and post-commit effects. Nothing is written without a change.
- */
 async function editWorkspaceManifest<T>(
   workspaceId: string,
   apply: (

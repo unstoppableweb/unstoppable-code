@@ -63,11 +63,8 @@ export interface CoreConfigUpdateHandlers {
 export interface CoreConfigUpdateHandlersOptions {
   readonly preferences: DaemonPreferences;
   readonly events: ConfigCommitEvents;
-  /** The thinking levels offered for a model id (resolved alias). */
   readonly thinkingLevelsForModel: (model: string) => readonly ThinkingLevel[];
-  /** Keys an organization enforces; none by default. */
   readonly enforcedPaths?: () => readonly string[];
-  /** Write latch admission check run before committing a preference patch. */
   readonly admitWrite?: () => void;
 }
 
@@ -121,7 +118,6 @@ function operationError(error: unknown): unknown {
   return error;
 }
 
-/** A settled error a keyed retry replays; transient errors may run again. */
 function isFinal(error: unknown): boolean {
   return (
     error instanceof CanopyOperationError &&
@@ -139,12 +135,6 @@ function runtimeView(record: DaemonStoredPreferences): DomainPreferencesData {
 
 const recordOf = (value: object): Record<string, unknown> => ({ ...value });
 
-/**
- * Matches `catalogContentRevision` (52 safe bits of SHA-256 over
- * `stableStringify`), which main's in-process path uses; kept local so the
- * daemon's preferences closure doesn't pull in the catalog host. The daemon
- * golden builds every expected revision with `catalogContentRevision`.
- */
 function configNamespaceRevision(value: unknown): number {
   return Number.parseInt(
     createHash('sha256')
@@ -155,7 +145,6 @@ function configNamespaceRevision(value: unknown): number {
   );
 }
 
-/** Projects one writable preference namespace as `core.config.get` returns it. */
 function projectPreferenceNamespace(
   namespace: ConfigPreferenceNamespace,
   preferences: DomainPreferencesData,
@@ -203,7 +192,6 @@ function projectPreferenceNamespace(
   }
 }
 
-/** A model the Settings row offers, by id or alias; refused otherwise. */
 function offeredModel(model: string, setting: string): string {
   const facts = preferencesNormalizationEnvironment();
   const resolved = facts.resolveModelAlias(model);
@@ -214,7 +202,6 @@ function offeredModel(model: string, setting: string): string {
   return resolved;
 }
 
-/** The domain preferences patch a `core.config.update` writes, checked as Settings checks it. */
 function buildPreferencePatch(
   params: ConfigPreferenceUpdateParams,
   current: DomainPreferencesData,
@@ -307,8 +294,6 @@ function buildPreferencePatch(
       const { patch } = params;
       if (patch.roleDetail !== undefined && patch.role === undefined)
         throw invalid('Set roleDetail together with the role it describes.');
-      // The detail belongs to `other` only, as in Settings and onboarding:
-      // another role clears it; an omitted detail keeps the stored text.
       const detail: Partial<DomainPreferencesData> =
         patch.role === undefined
           ? {}
@@ -348,14 +333,6 @@ function buildPreferencePatch(
   }
 }
 
-/**
- * `core.config.update` over the daemon's preferences repository (CAN-9905).
- * Writes the 6 preference-backed namespaces (`agent`, `memory`, `ledger`,
- * `profile`, `navigation`, `accountProxy`) atomically with revision checking,
- * keyed idempotency, write-latch admission, and `core.config.committed` events.
- * `appAdvisor` stays on Electron main until its workspace settings file moves
- * to single-writer daemon ownership.
- */
 export function createCoreConfigUpdateHandlers(
   options: CoreConfigUpdateHandlersOptions,
 ): CoreConfigUpdateHandlers {

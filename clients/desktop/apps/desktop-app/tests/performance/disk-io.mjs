@@ -8,29 +8,6 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 
-/**
- * Per-process disk bytes for the app's whole process tree: Electron main and
- * its renderer, GPU and utility processes, and every native descendant (the
- * `claude` and `codex` CLIs, PTY shells, `git`). `app.getAppMetrics()` covers
- * only Electron's own processes and has no disk counters, so this reads the
- * kernel's per-process counters instead:
- *
- * - macOS: `proc_pid_rusage(RUSAGE_INFO_V2)` through a small C helper
- *   (`native/proc-disk-bytes.c`) the harness compiles on first use into a
- *   temporary cache. It is never part of the app.
- * - Windows: the `Win32_Process` read and write transfer counts, through a
- *   PowerShell CIM query. They include all I/O the process issued, not only
- *   disk, so compare Windows runs only with Windows runs.
- *
- * The sampler reads the tree when the measured window opens, every
- * `intervalMs` during it, and when it closes. A process's window bytes are its
- * last reading minus its reading at the open (zero for a process born during
- * the window), so a process that exits mid-window still counts up to its last
- * sample. A process living shorter than one interval can be missed. Nothing
- * here throws into a run: an unbuildable helper or a failed read is reported
- * as the result's `error`.
- */
-
 const execFileAsync = promisify(execFile);
 
 export const DISK_IO_SOURCE = 'disk';
@@ -48,7 +25,6 @@ function toCount(value) {
   return Number.isFinite(number) && number > 0 ? number : 0;
 }
 
-/** Parses the macOS helper's tab-separated output. */
 export function parseMacDiskIoOutput(stdout) {
   const lines = String(stdout).split('\n');
   if (lines[0] !== HELPER_HEADER) {
@@ -83,7 +59,6 @@ export function parseMacDiskIoOutput(stdout) {
   return { processes, errors, truncated };
 }
 
-/** The PowerShell CIM query the Windows sampler runs. */
 export function windowsDiskIoQuery() {
   return [
     'Get-CimInstance -ClassName Win32_Process',
@@ -92,7 +67,6 @@ export function windowsDiskIoQuery() {
   ].join(' ');
 }
 
-/** Parses `Win32_Process` rows serialized by `ConvertTo-Json`. */
 export function parseWindowsDiskIoOutput(stdout) {
   const parsed = JSON.parse(String(stdout));
   const rows = Array.isArray(parsed) ? parsed : [parsed];
@@ -114,7 +88,6 @@ export function parseWindowsDiskIoOutput(stdout) {
   return { processes, errors: [] };
 }
 
-/** The root and all of its descendants, in input order. */
 export function selectProcessTree(processes, rootPid) {
   const included = new Set([rootPid]);
   let changed = true;
@@ -144,10 +117,6 @@ const SHELL_NAMES = new Set([
   'zsh',
 ]);
 
-/**
- * The role a process plays: `main`, `renderer`, `gpu`, `utility`, `claude`,
- * `codex`, `git`, `shell`, or `other`.
- */
 export function classifyDiskIoProcess(row, rootPid) {
   if (row.pid === rootPid) return 'main';
   const commandLine = row.commandLine ?? '';
@@ -174,10 +143,6 @@ function processKey(row) {
   return `${row.pid}:${row.startId}`;
 }
 
-/**
- * Window counters from ordered tree samples: per class, the processes seen and
- * the bytes read and written since the first sample.
- */
 export function diffDiskIoSamples(samples, rootPid) {
   const [first = []] = samples;
   const baseline = new Map(first.map((row) => [processKey(row), row]));
@@ -225,10 +190,6 @@ async function compileWithHostCompiler({ sourcePath, outputPath }) {
   }
 }
 
-/**
- * Builds the macOS helper once per source revision into `cacheDir`. Returns
- * `{ path }`, or `{ unavailable }` with the reason it cannot be built.
- */
 export async function ensureMacDiskIoHelper({
   cacheDir = DEFAULT_HELPER_CACHE_DIR,
   compile = compileWithHostCompiler,
@@ -262,7 +223,6 @@ export async function ensureMacDiskIoHelper({
   }
 }
 
-/** The platform reader: `{ read(rootPid) }` or `{ unavailable }`. */
 export async function createDiskIoReader(platform = process.platform) {
   if (platform === 'darwin') {
     const helper = await ensureMacDiskIoHelper();
@@ -308,14 +268,6 @@ function errorText(error) {
   return error instanceof Error ? error.message.split('\n')[0] : String(error);
 }
 
-/**
- * Prepares sampling of the tree rooted at `rootPid` without reading it. The
- * platform reader, a native helper build on macOS, is created here, outside
- * any measured window. `start()` takes the baseline sample at the window
- * boundary and returns the running sampler, whose `stop()` takes the closing
- * sample and resolves to `{ counters, sampleCount }` or `{ error }`; it never
- * rejects. `reader` and `createReader` are injectable for tests.
- */
 export async function prepareDiskIoSampler({
   rootPid,
   intervalMs = DEFAULT_DISK_IO_INTERVAL_MS,
@@ -388,12 +340,6 @@ async function startWithReader(resolved, rootPid, intervalMs) {
   };
 }
 
-/** Prepares and starts sampling in one step. */
-export async function startDiskIoSampler(options = {}) {
-  return (await prepareDiskIoSampler(options)).start();
-}
-
-/** Prepares sampling of the tree rooted at the app's Electron main process. */
 export async function prepareAppDiskIoSampler(electronApp, options = {}) {
   let rootPid;
   try {
@@ -405,7 +351,6 @@ export async function prepareAppDiskIoSampler(electronApp, options = {}) {
   return prepareDiskIoSampler({ ...options, rootPid });
 }
 
-/** Adds a sampler result to a scenario's work, or records why it is missing. */
 export function mergeDiskIoWork(work, result) {
   if (result?.counters) return { ...work, [DISK_IO_SOURCE]: result.counters };
   return {

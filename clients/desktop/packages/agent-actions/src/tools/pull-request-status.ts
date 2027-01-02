@@ -42,11 +42,6 @@ export const GET_GITHUB_PULL_REQUEST_STATUS_JSON_SCHEMA: AgentJsonSchema = {
   additionalProperties: false,
 };
 
-/**
- * The GetGitHubPullRequestStatus description. A host with WatchGitHubItems
- * names it, so the read and the watcher steer to each other; one without
- * says not to wait by calling the read repeatedly.
- */
 export function getGitHubPullRequestStatusDescription(
   brand: AgentActionBrand,
   options: { watchGitHubItemsName?: string } = {},
@@ -111,11 +106,6 @@ function successPayload(
   };
 }
 
-/**
- * GetGitHubPullRequestStatus over a host port: validates the input, parses
- * the reference with the GitHub.com-only rules WatchGitHubItems uses, and
- * returns `{ ok: true, pullRequest }` or `{ ok: false, code, message }`.
- */
 export async function executeGetGitHubPullRequestStatus<H>(
   rawArgs: unknown,
   port: AgentPullRequestStatusPort<H>,

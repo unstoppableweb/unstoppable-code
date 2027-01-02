@@ -15,15 +15,6 @@ import {
   type CatalogPluginsCache,
 } from '@canopy/protocol/canopy-core';
 
-/*
- * CAN-9911 S-E3a: `core.catalog.entry.publish` for a plugin without a package,
- * as Electron main's catalog host did it: the plugin's public GitHub
- * marketplace is added to the signed-in account's own cloud marketplaces and
- * its first sync confirmed; nothing else leaves the desktop. Both requests go
- * through the CAN-6997 request port, the confirm pinned to the account and
- * credential generation the add presented.
- */
-
 const PATH = '/api/v1/plugin-marketplaces';
 
 const refused = (refusal: CatalogHostRefusal): CatalogHostRefusedError =>
@@ -32,7 +23,6 @@ const refused = (refusal: CatalogHostRefusal): CatalogHostRefusedError =>
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === 'object' && value !== null && !Array.isArray(value);
 
-/** A hosted sync answer, or null when it isn't one. */
 function readSync(
   value: unknown,
 ): { status: unknown; revision: string; pluginKeys: string[] } | null {
@@ -52,7 +42,6 @@ function readSync(
   return { status, revision, pluginKeys };
 }
 
-/** One POST through the port; a refusal or a non-2xx is main's refusal for it. */
 async function post(
   requests: CloudAccountRequestPort,
   path: string,
@@ -80,12 +69,10 @@ async function post(
   return result;
 }
 
-/** The daemon's plugin lookup and cloud publish behind `core.catalog.entry.publish`. */
 export function createDaemonCatalogPluginPublish(options: {
   readonly dataRoot: string;
   readonly requests: CloudAccountRequestPort;
 }): Required<Pick<CoreCatalogHost, 'findPlugin' | 'publishPlugin'>> {
-  // An unreadable or legacy cache finds nothing, as main's cache-only load.
   const marketplaces = async (): Promise<
     CatalogPluginsCache['marketplaces']
   > => {
@@ -100,7 +87,6 @@ export function createDaemonCatalogPluginPublish(options: {
         const { id } = marketplace;
         const prefix = pluginEntryId({ marketplaceId: id, pluginName: '' });
         if (!entryId.startsWith(prefix)) continue;
-        // Main's lookup: an exact name, else one case-insensitive match.
         const name = entryId.slice(prefix.length);
         const exact = marketplace.plugins.filter((p) => p.name === name);
         const matches = exact.length
@@ -114,7 +100,6 @@ export function createDaemonCatalogPluginPublish(options: {
             entryId: pluginEntryId({ marketplaceId: id, pluginName }),
             marketplaceId: id,
             pluginName,
-            // The publish reads only the ids; this host installs nothing.
             install: 'none',
           };
       }
@@ -125,7 +110,6 @@ export function createDaemonCatalogPluginPublish(options: {
         ({ id }) => id === target.marketplaceId,
       );
       if (marketplace === undefined) throw refused('plugin-not-found');
-      // Only a public GitHub marketplace is a source the cloud can fetch.
       const repository =
         marketplace.builtIn !== true &&
         marketplace.curated !== true &&

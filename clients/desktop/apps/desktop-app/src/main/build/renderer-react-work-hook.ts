@@ -2,17 +2,6 @@ import { dirname } from 'node:path';
 import { build } from 'esbuild';
 import type { HtmlTagDescriptor, Plugin } from 'vite';
 
-/**
- * Build wiring for the E2E-only React work hook
- * (`apps/desktop-app/src/renderer/src/lib/react-work-hook.ts`).
- *
- * E2E renderer builds inject the hook as a classic inline script. Classic
- * scripts run while the page is parsed, and module scripts only after it, so
- * the hook exists before the vendor chunk evaluates `react-dom`. Production
- * builds inject nothing, and their output is checked: a shipped script or page
- * that installs a DevTools hook fails the build.
- */
-
 const INSTALLATION_PATTERNS: ReadonlyArray<{ name: string; pattern: RegExp }> =
   [
     { name: 'work-counter query', pattern: /__CANOPY_REACT_WORK__/ },
@@ -26,7 +15,6 @@ const INSTALLATION_PATTERNS: ReadonlyArray<{ name: string; pattern: RegExp }> =
     },
   ];
 
-/** Hook installation evidence in `source`; React merely reading it is fine. */
 export function findReactWorkHookInstallation(source: string): string[] {
   return INSTALLATION_PATTERNS.filter(({ pattern }) =>
     pattern.test(source),
@@ -37,7 +25,6 @@ export type RendererBundleOutput =
   | { type: 'chunk'; fileName: string; code: string }
   | { type: 'asset'; fileName: string; source: string | Uint8Array };
 
-/** `<file>: <evidence>` for every shipped script or page that installs it. */
 export function findReactWorkHookInOutputs(
   outputs: readonly RendererBundleOutput[],
 ): string[] {
@@ -58,11 +45,6 @@ export function findReactWorkHookInOutputs(
   return findings;
 }
 
-/**
- * Compiles the hook module to a self-contained script that installs it on
- * the page's global object. `__CANOPY_E2E__` is true because only E2E builds
- * compile it.
- */
 export async function compileRendererReactWorkHook(
   hookModulePath: string,
 ): Promise<string> {
@@ -88,7 +70,6 @@ export async function compileRendererReactWorkHook(
   return output.text;
 }
 
-/** The inline script tag E2E pages receive; none for other builds. */
 export async function reactWorkHookHtmlTags(
   e2e: boolean,
   compileHook: () => Promise<string>,
@@ -98,7 +79,6 @@ export async function reactWorkHookHtmlTags(
   return [
     {
       tag: 'script',
-      // Classic, not `type="module"`: it must run before any module script.
       children: code.replace(/<\/script/gi, '<\\/script'),
       injectTo: 'head',
     },

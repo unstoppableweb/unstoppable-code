@@ -10,7 +10,6 @@ import {
 import { formatArchivedChatTime } from '@canopy/ui-shared/lib';
 import { getArchivedChatDisplayLabel } from '@/components/standalone-chat/chat-label';
 
-/** The sub-line facts: the model and the turn count. */
 function archivedChatMeta(summary: ArchivedChatSummary): string {
   const turns = `${summary.turnCount} ${
     summary.turnCount === 1 ? 'turn' : 'turns'
@@ -39,10 +38,6 @@ function toBaseItem(
   };
 }
 
-/**
- * A hover card row: the facts end with the archived time
- * ("Opus 5.5 · 1 turn · 12m ago"), left off while the time is unparseable.
- */
 export function toCardItem(
   summary: ArchivedChatSummary,
   summarizingIds: ReadonlySet<string>,
@@ -54,7 +49,6 @@ export function toCardItem(
   return time === '' ? base : { ...base, meta: `${base.meta ?? ''} · ${time}` };
 }
 
-/** A full-list row: the card's facts plus the times and turns it sorts on. */
 export function toArchivedChatsListItem(
   summary: ArchivedChatSummary,
   summarizingIds: ReadonlySet<string>,

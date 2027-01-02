@@ -51,36 +51,16 @@ interface PipelineJobViewProps {
   expandedChildSteps: Set<string>;
   onToggleChildStep: (stepInstanceKey: string) => void;
   renderChildExecution: (executionId: string) => JSX.Element;
-  /** Open the worker for a terminal-mode step. */
   onViewWorker?: (workerId: string) => void;
-  /** Drill into a child pipeline as a new breadcrumb level of the detail. */
   onDrillIntoChild?: (childExecutionId: string, label: string) => void;
-  /** Selected physical matrix variant, or undefined for the logical group. */
   selectedMatrixVariantId?: string;
   onSelectMatrixVariant?: (variantJobId: string | undefined) => void;
-  /**
-   * Read-only archived source. Step logs use the archive transport and the
-   * live-only matrix retry and cancel controls are hidden.
-   */
   archivedSource?: ArchivedPipelineSource;
-  /** The detail's visibility gate for live step log interests. */
   logsEnabled?: boolean;
-  /** Step costs for the run shown in this job view. */
   stepCosts?: readonly PipelineRunStepCost[];
-  /** Personal or organization owner of the run, for the billing line. */
   ownerKind?: PipelineStepBillingOwnerKind;
 }
 
-/**
- * GitHub-Actions-style job view: a job header followed by a step accordion. Each
- * step is collapsed by default except running steps (auto-expanded), and
- * expanding a step reveals its full detail (timing/config/inputs/outputs) plus
- * the live or persisted log output.
- *
- * Memoized so streaming output ticks do not re-render the whole job view or its
- * collapsed step rows. Only expanded `PipelineStepDetail`s, which each hold and
- * subscribe to their own step log interest, re-render on a pure output tick.
- */
 function PipelineJobViewComponent({
   state,
   jobId,
@@ -124,7 +104,6 @@ function PipelineJobViewComponent({
   const group = state.job_groups[jobId];
   if (group?.kind === 'matrix' && !selectedMatrixVariantId) {
     const logicalJob = state.pipeline_snapshot.jobs[jobId];
-    // Matrix retry and cancel mutate a live run; an archived run has none.
     const canRetryExpansion =
       !archived &&
       canRetryMatrixExpansion(
@@ -411,7 +390,6 @@ function PipelineJobViewComponent({
                     candidate.jobId === displayJobId &&
                     candidate.stepId === stepDef.id,
                 );
-                // A retried step's combined cost sits on its latest attempt.
                 const stepIsRenderedInALaterAttempt = attemptViews
                   .slice(attemptViewIndex + 1)
                   .some(

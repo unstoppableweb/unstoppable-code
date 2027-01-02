@@ -17,7 +17,11 @@ import {
 import { readWithStoredPreferenceSource } from '@canopy/core-runtime/node/preferences/daemon-document';
 import { normalizeAccountProxyConnection } from '@canopy/core-runtime/node/preferences/domain';
 import { isRecord } from '@canopy/core-runtime/node/type-guards';
-import { readPreferencesEnvelopeRecord } from '@canopy/protocol/preferences';
+import {
+  isReadablePreferencesEnvelopeVersion,
+  PREFERENCES_ENVELOPE_READ_VERSIONS,
+  readPreferencesEnvelopeRecord,
+} from '@canopy/protocol/preferences';
 import {
   cloudAccountSnapshotProvenance,
   type CloudAccountAuthority,
@@ -36,50 +40,15 @@ import type {
   WorkerAgentHelperConnectorReadCustody,
 } from '@canopy/protocol/canopy-core';
 import type { WorkOwner } from '@canopy/protocol/llm-gateway';
-import { canonicalModelRoutingModelId } from '@canopy/protocol/model-routing';
+import { canonicalGatewayModelId } from '@canopy/protocol/gateway-model-aliases';
 import { isNativeClaudeModel } from './agent-host-worker';
+import {
+  readDeviceWithLegacyFallback,
+  type DeviceReadWithFallback,
+} from './device-gateway-legacy-fallback';
 import { DAEMON_PREFERENCE_MODEL_PINS } from './preference-model-pins.generated';
+import { isReadFailure } from './telemetry-sync/data-root-readers';
 
-/*
- * Daemon-local policy and native-Claude route decisions for connector-read
- * helper kinds (`gmail_trigger_poll`, CAN-9909).
- *
- * Unlike non-connector portable helpers whose routes can fall back to main's
- * loopback proxy/gateway env, a connector read runs only on core-daemon on the
- * person's own native Claude sign-in and makes zero reverse callbacks over
- * `worker.agent.hostRequests` (no owner stream subscription required). Every
- * read fails closed:
- * - Cloud account authority is mandatory in every composition; missing or lost
- *   authority always refuses.
- * - Every request must carry reconciled `connectorRead.custody` (`signed_out`
- *   for positively confirmed empty/inactive custody, or `signed_in` with exact
- *   `routeIdentity` and `credentialGeneration`) plus a live desktop
- *   admission epoch and generation in both states. Missing or mismatched
- *   evidence is refused.
- * - One Cloud account snapshot (account identity, credential generation,
- *   provenance, and policy/gateway fingerprint) is pinned at policy admission,
- *   verified at route resolution, and revalidated again (together with
- *   preferences, gateway markers, device gateway, model-policy marker, and a
- *   final post-I/O authority + synchronous provider-auth/env check)
- *   immediately before posting to the serving agent host after cleanup, slot,
- *   and host-start waits.
- * - Organization work refuses any missing, empty, inactive, unverified, or
- *   non-member Cloud account.
- * - Personal work with positively bound `signed_out` custody works on fresh
- *   `inactive` profiles as well as cleared empty custody, while unreconciled
- *   or mismatched custody fails closed.
- * - Degraded list-bearing markers refuse unknown (`null`) owners and any
- *   organization absent from `ungovernedOrganizationIds`, matching Electron.
- * - Confirmed fresh native Claude sign-out (within
- *   `DAEMON_CONNECTOR_READ_CLAUDE_NEGATIVE_AUTH_MAX_AGE_MS` and without a
- *   user-supplied API key) refuses before launch; failed or stale negative
- *   observations defer to the live worker init probe.
- * - Windows environment variable lookups fold case-insensitively.
- * - Device-only `local-model-gateway.json` applies only when no account names
- *   a Personal organization.
- */
-
-/** Matches desktop's `CLAUDE_AUTH_STATUS_CACHE_TTL_MS` (30 seconds). */
 export const DAEMON_CONNECTOR_READ_CLAUDE_NEGATIVE_AUTH_MAX_AGE_MS = 30_000;
 
 export interface DaemonConnectorReadPreferences {
@@ -90,32 +59,32 @@ export interface DaemonConnectorReadPreferences {
 }
 
 export interface DaemonConnectorReadDecisionDeps {
-  /** Host operating system (used for case-insensitive Windows env folding). */
   readonly os: PlatformOperatingSystem;
-  /** Daemon-owned Cloud account authority (`cloudAccount?.authority`). */
   readonly cloudAccount: () =>
     | Pick<CloudAccountAuthority, 'read' | 'onAccountChanged'>
     | undefined;
-  /** Daemon-owned preferences document; throws or returns undefined when unreadable. */
   readonly readPreferences: () => Promise<
     DaemonConnectorReadPreferences | undefined
   >;
-  /** Daemon-owned native provider auth state machine (`providerAuthState.snapshot()`). */
   readonly providerAuth?: () => CoreProviderAuthSnapshot | undefined;
-  /** Daemon process environment (`() => options.environment`). */
+  readonly requireLiveClaudeLogin?: (
+    work: DaemonConnectorReadWork,
+    signal: AbortSignal,
+  ) => Promise<() => Promise<void>>;
   readonly environment: () => Readonly<Record<string, string | undefined>>;
-  /** Daemon data root (for fail-closed markers when cloud custody is unavailable). */
   readonly dataRoot: string;
-  /** Daemon secure data root (for read-only `local-model-gateway.json` check). */
   readonly secureDataRoot?: string;
-  /** Optional workspace owner resolver when `workOwner` is absent and `workspaceId` is set. */
+  readonly deviceGatewayOnlyMode?: DeviceGatewayOnlyModeSource;
   readonly resolveWorkspaceOwner?: (
     workspaceId: string,
   ) => Promise<WorkOwner | undefined>;
-  /** Whether owner-scoped organization policy enforcement is active (defaults to true). */
   readonly orgProjectsAvailable?: () => boolean;
-  /** Optional wall-clock source for bounding cached negative provider-auth age. */
   readonly now?: () => number;
+}
+
+export interface DaemonConnectorReadWork {
+  readonly owner?: WorkOwner | null;
+  readonly workspaceId?: string;
 }
 
 interface PinnedCloudAdmission {
@@ -129,12 +98,14 @@ interface ConnectorReadAdmissionStore {
   readonly expectedCustody: WorkerAgentHelperConnectorReadCustody | undefined;
   pinned?: PinnedCloudAdmission;
   invalidated?: boolean;
+  signal?: AbortSignal;
+  workspaceId?: string;
+  ownerNamed?: boolean;
   unsubscribe?: () => void;
 }
 
 const admissionStorage = new AsyncLocalStorage<ConnectorReadAdmissionStore>();
 
-/** Runs one connector-read helper request inside a bound, pinned admission scope. */
 export function withConnectorReadAdmission<T>(
   expectedCustody: WorkerAgentHelperConnectorReadCustody | undefined,
   run: () => Promise<T>,
@@ -149,10 +120,6 @@ export function withConnectorReadAdmission<T>(
   });
 }
 
-/**
- * Captures the current connector-read admission scope so a post-wait
- * revalidation callback keeps its exact pinned store across queue resumptions.
- */
 export function bindConnectorReadAdmission<T>(
   fn: () => Promise<T>,
 ): () => Promise<T> {
@@ -208,12 +175,12 @@ function hasNonEmptyEnvValue(
   return false;
 }
 
-function governedModelIdOf(model: string): string {
+export function governedModelIdOf(model: string): string {
   const { aliases } = DAEMON_PREFERENCE_MODEL_PINS;
   const canonical = Object.prototype.hasOwnProperty.call(aliases, model)
     ? aliases[model]
     : model;
-  return canonicalModelRoutingModelId(canonical ?? model);
+  return canonicalGatewayModelId(canonical ?? model);
 }
 
 function isClaudeAccountProxyActive(
@@ -226,14 +193,6 @@ function isClaudeAccountProxyActive(
   );
 }
 
-/**
- * Refuses only when the latest Claude auth cache entry is a fresh, confirmed
- * negative (`authenticated === false && probeFailed !== true`, aged within
- * `DAEMON_CONNECTOR_READ_CLAUDE_NEGATIVE_AUTH_MAX_AGE_MS`) with no
- * user-supplied API key. Never falls back to historical `lastConfirmedStatus`
- * on failed probes, and expires stale negatives so an external Claude sign-in
- * can succeed via the live worker init probe without an unrelated refresh.
- */
 function hasConfirmedClaudeSignOutWithoutUserKey(
   deps: DaemonConnectorReadDecisionDeps,
   env: Readonly<Record<string, string | undefined>>,
@@ -327,12 +286,6 @@ function hasVerifiedAccountPolicyProof(
   );
 }
 
-/**
- * Verifies the live daemon authority read matches the desktop-bound
- * `connectorRead.custody` snapshot (`signed_out` for empty/inactive custody,
- * or `signed_in` with matching `routeIdentity`, `credentialGeneration`, and
- * verified policy proof). Missing custody evidence always fails closed.
- */
 function matchesExpectedCustody(
   read: CloudAccountAuthorityRead,
   expectedCustody: WorkerAgentHelperConnectorReadCustody | undefined,
@@ -352,6 +305,21 @@ function matchesExpectedCustody(
   );
 }
 
+function accountReplaced(
+  read: CloudAccountAuthorityRead,
+  expected: WorkerAgentHelperConnectorReadCustody,
+): boolean {
+  if (read.kind === 'unavailable') return false;
+  const record = read.kind === 'ok' ? read.record : null;
+  if (expected.kind === 'signed_out') return record !== null;
+  return (
+    read.kind !== 'ok' ||
+    record === null ||
+    cloudAccountRouteIdentity(record) !== expected.routeIdentity ||
+    read.credentialGeneration !== expected.credentialGeneration
+  );
+}
+
 async function readAuthoritySettled(
   authority: Pick<CloudAccountAuthority, 'read'>,
 ): Promise<CloudAccountAuthorityRead> {
@@ -362,12 +330,14 @@ async function readAuthoritySettled(
   }
 }
 
+type GatewayRequirement = boolean | 'unread';
+
 async function readOptionalJsonFile(
   filePath: string,
 ): Promise<
   | { readonly kind: 'missing' }
   | { readonly kind: 'ok'; readonly value: unknown }
-  | { readonly kind: 'unreadable' }
+  | { readonly kind: 'unreadable'; readonly passing: boolean }
 > {
   try {
     const raw = await readFile(filePath, 'utf8');
@@ -375,19 +345,10 @@ async function readOptionalJsonFile(
     return { kind: 'ok', value };
   } catch (error) {
     if (isMissingFileError(error)) return { kind: 'missing' };
-    return { kind: 'unreadable' };
+    return { kind: 'unreadable', passing: isReadFailure(error) };
   }
 }
 
-/**
- * Matches Electron main's `degradedBlocked` (`model-policy-state.ts:220-234`):
- * - Personal work is unblocked under owner-scoped enforcement.
- * - Legacy flag-only markers (neither org list present) follow `orgEnforced`.
- * - List-bearing markers (the ordinary v1 writer format, even with empty
- *   lists) require positive organization owner evidence: unknown (`null`)
- *   owners, union scope, and any organization absent from
- *   `ungovernedOrganizationIds` are refused.
- */
 export async function readPolicyMarkerBlocked(
   dataRoot: string,
   owner: WorkOwner | null,
@@ -418,25 +379,16 @@ export async function readPolicyMarkerBlocked(
   );
 }
 
-/**
- * Matches Electron main's `requirementFromMarker`
- * (`model-gateway-state.ts:292-315`):
- * - Personal work follows `personalGatewayEnforced`.
- * - Legacy flag-only markers (neither org list present) follow `orgEnforced`.
- * - List-bearing markers (even with empty lists) refuse unknown (`null`)
- *   owners, union scope, and any organization not explicitly listed in
- *   `ungovernedOrganizationIds`.
- */
-export async function readGatewayMarkerRequiresGateway(
+export async function readGatewayMarkerRequirement(
   dataRoot: string,
   owner: WorkOwner | null,
   scope: 'owner' | 'union',
-): Promise<boolean> {
+): Promise<GatewayRequirement> {
   const read = await readOptionalJsonFile(
     join(dataRoot, MODEL_GATEWAY_MARKER_FILE),
   );
   if (read.kind === 'missing') return false;
-  if (read.kind === 'unreadable') return true;
+  if (read.kind === 'unreadable') return read.passing ? 'unread' : true;
   if (
     !isRecord(read.value) ||
     read.value.version !== 1 ||
@@ -458,26 +410,35 @@ export async function readGatewayMarkerRequiresGateway(
   );
 }
 
-/**
- * Matches `accountUsesDeviceModelGateway` (`org-model-gateway.ts:138-142`):
- * a retained `local-model-gateway.json` only applies while no active Cloud
- * account names a Personal organization.
- */
-function accountUsesDeviceModelGatewayRecord(
+export async function readGatewayMarkerRequiresGateway(
+  dataRoot: string,
+  owner: WorkOwner | null,
+  scope: 'owner' | 'union',
+): Promise<boolean> {
+  return (await readGatewayMarkerRequirement(dataRoot, owner, scope)) !== false;
+}
+
+export function accountUsesDeviceModelGatewayRecord(
   record: CloudAccountRecord | null,
 ): boolean {
   return normalizeOrgId(record?.personalOrganizationId) === null;
 }
 
-async function readLocalDeviceGatewayOnlyMode(
+export async function readLocalDeviceGatewayRequirement(
   secureDataRoot: string | undefined,
-): Promise<boolean> {
+): Promise<GatewayRequirement> {
+  return (await readLocalDeviceGatewayOnlyModeFile(secureDataRoot)) ?? false;
+}
+
+export async function readLocalDeviceGatewayOnlyModeFile(
+  secureDataRoot: string | undefined,
+): Promise<GatewayRequirement | null> {
   if (!secureDataRoot) return true;
   const read = await readOptionalJsonFile(
     join(secureDataRoot, LOCAL_MODEL_GATEWAY_FILE),
   );
-  if (read.kind === 'missing') return false;
-  if (read.kind === 'unreadable') return true;
+  if (read.kind === 'missing') return null;
+  if (read.kind === 'unreadable') return read.passing ? 'unread' : true;
   if (!isRecord(read.value) || read.value.version !== 1) return true;
   const config = read.value.config;
   if (config === undefined) return false;
@@ -490,6 +451,103 @@ async function readLocalDeviceGatewayOnlyMode(
   return config.enabled === true && config.onlyThisGateway === true;
 }
 
+export async function readLocalDeviceGatewayOnlyMode(
+  secureDataRoot: string | undefined,
+): Promise<boolean> {
+  return (await readLocalDeviceGatewayRequirement(secureDataRoot)) !== false;
+}
+
+export interface DeviceGatewayOnlyModeSource {
+  read(): Promise<boolean>;
+  readRequirement?(): Promise<GatewayRequirement>;
+  generation(): number;
+}
+
+type DeviceGatewayCustodyRead =
+  | {
+      readonly kind: 'ok';
+      readonly gateway: {
+        readonly enabled: boolean;
+        readonly onlyThisGateway: boolean;
+      } | null;
+    }
+  | { readonly kind: string };
+
+export function createDeviceGatewayOnlyModeSource(options: {
+  readonly readDevice: () => Promise<DeviceGatewayCustodyRead>;
+  readonly onDeviceChange: (listener: () => void) => () => void;
+  readonly readFile: () => Promise<GatewayRequirement | null>;
+  readonly importedConfigVerdict?: () => Promise<boolean | null>;
+}): DeviceGatewayOnlyModeSource {
+  let generation = 0;
+  let cached: Promise<GatewayRequirement> | undefined;
+  options.onDeviceChange(() => {
+    generation += 1;
+    cached = undefined;
+  });
+  async function load(): Promise<{
+    value: GatewayRequirement;
+    cache: boolean;
+  }> {
+    let read: DeviceReadWithFallback<
+      DeviceGatewayCustodyRead,
+      GatewayRequirement
+    >;
+    try {
+      read = await readDeviceWithLegacyFallback(
+        options.readDevice,
+        options.readFile,
+      );
+    } catch {
+      return { value: true, cache: false };
+    }
+    if (read.source === 'file')
+      return {
+        value: read.file ?? false,
+        cache: read.settled && read.file !== 'unread',
+      };
+    const { held } = read;
+    if ('gateway' in held) {
+      if (held.gateway === null && options.importedConfigVerdict) {
+        let verdict: boolean | null;
+        try {
+          verdict = await options.importedConfigVerdict();
+        } catch {
+          return { value: true, cache: false };
+        }
+        if (verdict !== null) return { value: verdict, cache: true };
+      }
+      return {
+        value:
+          held.gateway?.enabled === true &&
+          held.gateway.onlyThisGateway === true,
+        cache: true,
+      };
+    }
+    return { value: true, cache: false };
+  }
+  function readRequirement(): Promise<GatewayRequirement> {
+    if (cached) return cached;
+    const at = generation;
+    const loading: Promise<GatewayRequirement> = load().then(
+      ({ value, cache }) => {
+        if ((!cache || generation !== at) && cached === loading)
+          cached = undefined;
+        return value;
+      },
+    );
+    cached = loading;
+    return loading;
+  }
+  return {
+    generation: () => generation,
+    readRequirement,
+    async read(): Promise<boolean> {
+      return (await readRequirement()) !== false;
+    },
+  };
+}
+
 async function resolveEffectiveOwner(
   deps: DaemonConnectorReadDecisionDeps,
   request: {
@@ -497,8 +555,6 @@ async function resolveEffectiveOwner(
     readonly workOwner?: WorkOwner | null;
   },
 ): Promise<WorkOwner | null> {
-  // Property presence is significant: explicit `null` preserves an unknown
-  // bound owner instead of consulting workspace storage.
   if (request.workOwner !== undefined) return request.workOwner;
   if (request.workspaceId !== undefined && deps.resolveWorkspaceOwner) {
     try {
@@ -510,11 +566,6 @@ async function resolveEffectiveOwner(
   return null;
 }
 
-/**
- * Marker and device stores replace files atomically, outside the daemon
- * event loop. Pin identity and nanosecond metadata before their async reads.
- * Missing is a distinct revision. Any other stat failure refuses admission.
- */
 function fileRevision(path: string): string {
   try {
     const file = statSync(path, { bigint: true });
@@ -530,14 +581,26 @@ function fileRevision(path: string): string {
 
 function preferenceRevision(root: string): string {
   const primary = fileRevision(join(root, 'preferences.json'));
-  // Only an absent primary makes last-good relevant to readTyped.
   if (primary !== 'missing') return primary;
   const lastGood = fileRevision(join(root, 'preferences.last-good.json'));
   return lastGood === 'missing' ? 'absent' : 'last-good/' + lastGood;
 }
 
-// An absent mode defaults to off. A null connection explicitly disconnects
-// the proxy. Reject malformed values even if the typed view looks native.
+export function nativeRouteRevision({
+  dataRoot,
+  secureDataRoot,
+}: Pick<
+  DaemonConnectorReadDecisionDeps,
+  'dataRoot' | 'secureDataRoot'
+>): string {
+  return [
+    preferenceRevision(dataRoot),
+    fileRevision(join(dataRoot, MODEL_GATEWAY_MARKER_FILE)),
+    secureDataRoot &&
+      fileRevision(join(secureDataRoot, LOCAL_MODEL_GATEWAY_FILE)),
+  ].join('|');
+}
+
 function storedRouteIsNative(envelope: unknown): boolean {
   const source = readPreferencesEnvelopeRecord(envelope);
   if (!source) return false;
@@ -562,27 +625,83 @@ function storedRouteIsNative(envelope: unknown): boolean {
   );
 }
 
-async function verifyNativePreferences(
-  deps: DaemonConnectorReadDecisionDeps,
+export class ConnectorReadUncheckedError extends HelperConnectorReadRouteError {}
+export class ConnectorReadStaleError extends ConnectorReadUncheckedError {}
+export class NativePreferencesCorruptError extends HelperConnectorReadRouteError {}
+export const PREFERENCES_REPAIR = 'The preferences.json file needs repair.';
+export class NativePreferencesNewerError extends HelperConnectorReadRouteError {}
+export const PREFERENCES_NEWER =
+  'These preferences were saved by a newer version.';
+const NEWEST_PREFERENCES_VERSION = Math.max(
+  ...PREFERENCES_ENVELOPE_READ_VERSIONS,
+);
+
+export async function readNativePreferenceSource<T>(
+  read: () => Promise<T>,
+): Promise<{ value: T; primaryText: string | null }> {
+  const result = await readWithStoredPreferenceSource(read);
+  if (result.value === undefined && result.primaryText !== null) {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(result.primaryText);
+    } catch {
+      throw new NativePreferencesCorruptError();
+    }
+    if (
+      isRecord(parsed) &&
+      typeof parsed.version === 'number' &&
+      !isReadablePreferencesEnvelopeVersion(parsed.version)
+    ) {
+      if (parsed.version > NEWEST_PREFERENCES_VERSION)
+        throw new NativePreferencesNewerError();
+      return result;
+    }
+    if (!isRecord(parsed) || !isRecord(parsed.preferences))
+      throw new NativePreferencesCorruptError();
+  }
+  return result;
+}
+
+function uncheckedRoute(live: boolean): HelperConnectorReadRouteError {
+  return live
+    ? new ConnectorReadUncheckedError()
+    : new HelperConnectorReadRouteError();
+}
+
+function staleRoute(live: boolean): HelperConnectorReadRouteError {
+  return live
+    ? new ConnectorReadStaleError()
+    : new HelperConnectorReadRouteError();
+}
+
+export async function verifyNativePreferences(
+  deps: Pick<DaemonConnectorReadDecisionDeps, 'dataRoot' | 'readPreferences'>,
+  live: boolean,
 ): Promise<string> {
-  // readTyped waits for queued writes. Never attach a newer revision to
-  // an older decision. Retry only the read, before the final posting check.
+  let nonNative = false;
   try {
     for (let attempt = 0; attempt < 3; attempt++) {
       const revision = preferenceRevision(deps.dataRoot);
-      const { value: preferences, primaryText } =
-        await readWithStoredPreferenceSource(deps.readPreferences);
+      const { value: preferences, primaryText } = await (live
+        ? readNativePreferenceSource(deps.readPreferences)
+        : readWithStoredPreferenceSource(deps.readPreferences));
       if (!preferences) break;
       let validSource = revision === 'absent';
       if (primaryText !== null) {
-        validSource = storedRouteIsNative(JSON.parse(primaryText));
+        let parsed: unknown;
+        try {
+          parsed = JSON.parse(primaryText);
+        } catch {
+          if (live) throw new NativePreferencesCorruptError();
+          break;
+        }
+        validSource = storedRouteIsNative(parsed);
       } else if (!validSource) {
-        // Readers outside the daemon document still need positive evidence
-        // from the same revision. A last-good copy cannot authorize a poll.
         const file = await readOptionalJsonFile(
           join(deps.dataRoot, 'preferences.json'),
         );
-        validSource = file.kind === 'ok' && storedRouteIsNative(file.value);
+        if (file.kind !== 'ok') break;
+        validSource = storedRouteIsNative(file.value);
       }
       if (preferenceRevision(deps.dataRoot) !== revision) continue;
       if (
@@ -591,12 +710,18 @@ async function verifyNativePreferences(
         !isClaudeAccountProxyActive(preferences)
       )
         return revision;
+      nonNative = true;
       break;
     }
-  } catch {
-    // Unreadable source or authority cannot establish the native route.
+  } catch (error) {
+    if (
+      error instanceof NativePreferencesCorruptError ||
+      error instanceof NativePreferencesNewerError
+    )
+      throw error;
   }
-  throw new HelperConnectorReadRouteError();
+  if (nonNative) throw new HelperConnectorReadRouteError();
+  throw uncheckedRoute(live);
 }
 
 async function prepareDispatch(
@@ -604,23 +729,47 @@ async function prepareDispatch(
   store: ConnectorReadAdmissionStore | undefined,
 ): Promise<() => void> {
   const custody = store?.expectedCustody;
-  if (!store?.pinned || !custody || store.invalidated)
-    throw new HelperConnectorReadRouteError();
+  const live = deps.requireLiveClaudeLogin !== undefined;
+  if (!store?.pinned || !custody) throw new HelperConnectorReadRouteError();
+  if (store.invalidated) throw staleRoute(live);
   const { authority, effectiveOwner, scope, pin } = store.pinned;
-  if (deps.cloudAccount() !== authority)
-    throw new HelperConnectorReadRouteError();
+  if (deps.cloudAccount() !== authority) throw staleRoute(live);
+  let recheckOwner: (() => Promise<void>) | undefined;
+  if (deps.requireLiveClaudeLogin) {
+    if (!store.signal) throw new HelperConnectorReadRouteError();
+    const { workspaceId } = store;
+    const recordsDecide =
+      effectiveOwner === null &&
+      store.ownerNamed !== true &&
+      workspaceId !== undefined;
+    recheckOwner = await deps.requireLiveClaudeLogin(
+      {
+        ...(!recordsDecide && { owner: effectiveOwner }),
+        ...(workspaceId !== undefined && { workspaceId }),
+      },
+      store.signal,
+    );
+  }
   const files = new Map<string, string>();
-  const watch = (path: string): void => {
-    files.set(path, fileRevision(path));
+  const revisionOf = (path: string): string => {
+    try {
+      return fileRevision(path);
+    } catch {
+      throw uncheckedRoute(live);
+    }
   };
-  let preferencesRevision = await verifyNativePreferences(deps);
+  const watch = (path: string): void => {
+    files.set(path, revisionOf(path));
+  };
+  let preferencesRevision = await verifyNativePreferences(deps, live);
 
   const read = await readAuthoritySettled(authority);
   if (snapshotPinOf(read) !== pin) {
-    // Account, credential generation, provenance, or policy/gateway snapshot
-    // changed since admission: fail closed.
-    throw new HelperConnectorReadRouteError();
+    throw accountReplaced(read, custody)
+      ? staleRoute(live)
+      : uncheckedRoute(live);
   }
+  if (read.kind === 'unavailable') throw uncheckedRoute(live);
   if (!matchesExpectedCustody(read, store.expectedCustody)) {
     throw new HelperConnectorReadRouteError();
   }
@@ -654,11 +803,18 @@ async function prepareDispatch(
   const usesDeviceGateway =
     effectiveOwner?.kind !== 'organization' &&
     accountUsesDeviceModelGatewayRecord(activeAccountRecord);
+  let deviceGeneration: number | undefined;
   if (usesDeviceGateway) {
-    if (deps.secureDataRoot)
-      watch(join(deps.secureDataRoot, LOCAL_MODEL_GATEWAY_FILE));
-    if (await readLocalDeviceGatewayOnlyMode(deps.secureDataRoot)) {
-      throw new HelperConnectorReadRouteError();
+    const source = deps.deviceGatewayOnlyMode;
+    if (source) {
+      deviceGeneration = source.generation();
+      if (await source.read()) throw new HelperConnectorReadRouteError();
+    } else {
+      if (deps.secureDataRoot)
+        watch(join(deps.secureDataRoot, LOCAL_MODEL_GATEWAY_FILE));
+      if (await readLocalDeviceGatewayOnlyMode(deps.secureDataRoot)) {
+        throw new HelperConnectorReadRouteError();
+      }
     }
   }
   if (activeAccountRecord === null) {
@@ -670,61 +826,64 @@ async function prepareDispatch(
   }
   if (activeAccountRecord === null || usesDeviceGateway) {
     const latestAuthority = deps.cloudAccount();
-    if (latestAuthority !== authority) {
-      throw new HelperConnectorReadRouteError();
-    }
+    if (latestAuthority !== authority) throw staleRoute(live);
     const latestRead = await readAuthoritySettled(latestAuthority);
     if (
       snapshotPinOf(latestRead) !== pin ||
       !matchesExpectedCustody(latestRead, store.expectedCustody)
     ) {
-      throw new HelperConnectorReadRouteError();
+      throw accountReplaced(latestRead, custody)
+        ? staleRoute(live)
+        : uncheckedRoute(live);
     }
   }
-  // A concurrent save may change only unrelated settings. Refresh the typed
-  // route decision once. Any further revision at post needs a new poll.
-  if (preferenceRevision(deps.dataRoot) !== preferencesRevision)
-    preferencesRevision = await verifyNativePreferences(deps);
+  const preferencesChanged = (): boolean => {
+    try {
+      return preferenceRevision(deps.dataRoot) !== preferencesRevision;
+    } catch {
+      throw uncheckedRoute(live);
+    }
+  };
+  if (preferencesChanged())
+    preferencesRevision = await verifyNativePreferences(deps, live);
 
-  // The caller executes this synchronously after its final await, including
-  // any queue and host-start continuations. Never return an async callback.
+  if (recheckOwner) await recheckOwner();
+
   return (): void => {
     const env = deps.environment();
     if (
       hasNonEmptyEnvValue(env, 'ANTHROPIC_BASE_URL', deps.os) ||
-      hasConfirmedClaudeSignOutWithoutUserKey(deps, env) ||
-      deps.cloudAccount() !== authority
+      (!deps.requireLiveClaudeLogin &&
+        hasConfirmedClaudeSignOutWithoutUserKey(deps, env))
     )
       throw new HelperConnectorReadRouteError();
     for (const [path, revision] of files) {
-      if (fileRevision(path) === revision) continue;
+      if (revisionOf(path) === revision) continue;
       if (path === join(deps.dataRoot, MODEL_POLICY_MARKER_FILE))
         throw new HelperPolicyBlockedError(POLICY_MARKER_BLOCKED_MESSAGE);
-      throw new HelperConnectorReadRouteError();
+      throw uncheckedRoute(live);
     }
     if (
-      preferenceRevision(deps.dataRoot) !== preferencesRevision ||
+      deps.cloudAccount() !== authority ||
       !connectorReadAdmissionCurrent(deps.dataRoot, custody) ||
       store.invalidated
-    ) {
-      throw new HelperConnectorReadRouteError();
-    }
+    )
+      throw staleRoute(live);
+    if (
+      preferencesChanged() ||
+      (deviceGeneration !== undefined &&
+        deps.deviceGatewayOnlyMode?.generation() !== deviceGeneration)
+    )
+      throw uncheckedRoute(live);
   };
 }
 
 export interface DaemonConnectorReadPorts {
   readonly policy: HelperPolicyPreflight;
   readonly routes: HelperRouteHost;
-  /** Revalidates bound custody, preferences, markers, and auth right before worker post. */
   readonly revalidateBeforeDispatch: ConnectorReadDispatchGuard;
 }
 
-/**
- * Builds daemon-local policy, native-route, and pre-dispatch revalidation
- * ports for connector-read helper kinds (`gmail_trigger_poll`). Never raises a
- * host request to Electron main. When `deps` is absent or Cloud account
- * authority is missing, all ports fail closed.
- */
 export function createDaemonConnectorReadPorts(
   deps: DaemonConnectorReadDecisionDeps | undefined,
 ): DaemonConnectorReadPorts {
@@ -739,15 +898,11 @@ export function createDaemonConnectorReadPorts(
       const authority = deps.cloudAccount();
       const store = admissionStorage.getStore();
       if (!authority) {
-        // Missing Cloud account authority fails closed in every composition:
-        // org/unknown/union block here, and personal refuses in route resolution.
         if (scope === 'owner' && effectiveOwner?.kind === 'personal') {
           return false;
         }
         return true;
       }
-      // Cover changes during a settled read, including session rejection
-      // without a credential write. Timestamp-only confirmations emit no change.
       if (store && !store.unsubscribe) {
         store.unsubscribe = authority.onAccountChanged(() => {
           store.invalidated = true;
@@ -764,14 +919,10 @@ export function createDaemonConnectorReadPorts(
       }
       if (read.kind === 'ok') {
         if (read.record === null) {
-          // Organization work requires a signed-in account with verified
-          // membership: an empty/signed-out Cloud record is always refused.
           if (effectiveOwner?.kind === 'organization') return true;
           if (scope === 'owner' && effectiveOwner?.kind === 'personal') {
             return false;
           }
-          // Unknown owner or union scope: consult the degraded marker (which
-          // refuses list-bearing markers for null owners).
           return readPolicyMarkerBlocked(deps.dataRoot, effectiveOwner, scope);
         }
         if (scope === 'owner' && effectiveOwner?.kind === 'personal') {
@@ -790,9 +941,6 @@ export function createDaemonConnectorReadPorts(
             read.credentialGeneration !==
               store.expectedCustody.credentialGeneration)
         ) {
-          // Bound desktop account differs from the daemon's live custody:
-          // refuse as a custody/route mismatch rather than evaluating another
-          // account's policy.
           throw new HelperConnectorReadRouteError();
         }
         const answer = evaluateCloudModelPolicy({
@@ -810,8 +958,6 @@ export function createDaemonConnectorReadPorts(
         }
         return readPolicyMarkerBlocked(deps.dataRoot, effectiveOwner, scope);
       }
-      // Custody unavailable (locked / corrupt / busy / outcome_unknown): fail
-      // closed for organization, unknown, and union scopes.
       if (scope === 'owner' && effectiveOwner?.kind === 'personal') {
         return false;
       }
@@ -832,6 +978,11 @@ export function createDaemonConnectorReadPorts(
         throw new HelperConnectorReadRouteError();
       }
       const store = admissionStorage.getStore();
+      if (store) {
+        store.signal = signal;
+        store.workspaceId = request.workspaceId;
+        store.ownerNamed = request.workOwner !== undefined;
+      }
       const check = await prepareDispatch(deps, store);
       check();
       return {

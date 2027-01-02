@@ -15,64 +15,40 @@ import {
 import { z } from 'zod';
 import { selectionEntryIds } from '@canopy/protocol/canopy-core';
 
-/*
- * Effective capability snapshot (CAN-6684, CAP-09): what one harness turn
- * was actually given, persisted content-addressed and bound to the native
- * conversation it ran in.
- *
- * It is evidence, never authorization. A reader that inherits from it, such
- * as a delegated child or a resumed pipeline step, must re-derive and recheck
- * its own grants, revocation and owner at execution time. It stores entry
- * ids, digests and tool schemas only: no URLs, bearer tokens, environment
- * values, file contents or credentials.
- */
-
 const MAX_SNAPSHOT_BYTES = 8 * 1024 * 1024;
 const MAX_BINDING_BYTES = 4096;
 const DIGEST = /^[a-f0-9]{64}$/;
 
 export const EFFECTIVE_CAPABILITY_SNAPSHOT_VERSION = 1;
 
-/** Where a selected entry came from. */
 export type EffectiveCapabilityOrigin = 'chat' | 'default';
 
 export interface EffectiveCapabilitySelections {
-  /** The chat's own selections, as catalog entry ids. */
   readonly chat: readonly string[];
-  /** Every entry the turn resolved: chat ∪ inherited defaults − opt-outs. */
   readonly effective: readonly {
     readonly entryId: string;
     readonly origin: EffectiveCapabilityOrigin;
   }[];
-  /** Defaults the chat turned off. */
   readonly optedOut: readonly string[];
-  /** A workflow package overlay applied to the turn, by digest. */
   readonly packageOverlayDigest: string | null;
 }
 
-/** Which app capabilities the turn's route advertised, after every gate. */
 export interface EffectiveCapabilityGrants {
   readonly toolSurface: string;
-  /** Canonical injected tool keys the route could list. */
   readonly appTools: readonly string[];
-  readonly codeGraph: boolean;
+  readonly codeGraph?: boolean | undefined;
   readonly feed: boolean;
   readonly deferredTools: boolean;
   readonly delegation: boolean;
   readonly planMode: boolean;
   readonly approvalMode: string;
-  /** Children never inherit the parent's selections automatically. */
   readonly childInheritance: 'none';
 }
 
 export interface EffectiveCapabilityContent {
-  /** Skills whose text was delivered, by projection id. */
   readonly skills: readonly string[];
-  /** Commands the turn could expand, by projection id. */
   readonly commands: readonly string[];
-  /** sha256 of each delivered private copy, keyed by relative path. */
   readonly files: Readonly<Record<string, string>>;
-  /** sha256 over the delivered instructions and copies. */
   readonly fingerprint: string;
 }
 
@@ -80,15 +56,12 @@ export interface EffectiveCapabilityMcpServer {
   readonly name: string;
   readonly role: 'app' | 'selected';
   readonly transport: 'http' | 'stdio';
-  /** Catalog entry id, or a digest of the non-secret definition. */
   readonly identity: string;
-  /** The listed tools, or null when discovery failed. */
   readonly tools: readonly Tool[] | null;
   readonly unavailable?: string;
 }
 
 export interface EffectiveCapabilityOmission {
-  /** What was not delivered: a facet (hooks, agents) or a named entry. */
   readonly subject: string;
   readonly reason: string;
 }
@@ -102,39 +75,17 @@ export interface EffectiveCapabilitySnapshot {
   readonly content: EffectiveCapabilityContent;
   readonly mcp: readonly EffectiveCapabilityMcpServer[];
   readonly omitted: readonly EffectiveCapabilityOmission[];
-  /** False when any MCP catalog could not be read: never inherit from it. */
   readonly complete: boolean;
-  /**
-   * Set by the capture when each selected tool's `_meta` carries this host's
-   * source-schema record. A host-owned format marker, outside tool metadata a
-   * server can edit: snapshots saved before it are compared as recorded then.
-   */
   readonly sourceInputSchemas?: 1;
 }
 
-/** Binds a snapshot to one native conversation. */
 export interface EffectiveCapabilityBinding {
   readonly version: 1;
   readonly harness: string;
   readonly nativeSessionId: string;
   readonly digest: string;
-  /**
-   * Starts at 1; increments when the bound digest changes. A digest also
-   * changes when evidence is incomplete (a server's tools/list timed out), so
-   * a generation change alone is not a capability change: readers load the
-   * bound snapshot, require its `complete`, and compare digests of complete
-   * snapshots before relying on one.
-   */
   readonly generation: number;
-  /**
-   * The digest this generation replaced. It may name an incomplete snapshot,
-   * so it is not necessarily the last complete one.
-   */
   readonly previousDigest: string | null;
-  /**
-   * True when this binding replaced a damaged or unreadable one, so a reader
-   * can tell the reset from a new conversation.
-   */
   readonly reset?: true;
 }
 
@@ -154,7 +105,6 @@ function ids(value: SelectionRefs | null | undefined): string[] {
   });
 }
 
-/** The exact selection layers, as catalog entry ids. */
 export function effectiveCapabilitySelections(input: {
   chat: SelectionRefs | null | undefined;
   effective: SelectionRefs | null | undefined;
@@ -177,7 +127,6 @@ export function effectiveCapabilitySelections(input: {
   };
 }
 
-/** Canonical JSON: array order kept, record keys sorted, non-JSON refused. */
 export function canonicalEffectiveCapability(
   value: unknown,
   depth = 0,
@@ -185,11 +134,6 @@ export function canonicalEffectiveCapability(
   return canonicalJson(value, 64, depth);
 }
 
-/**
- * The canonical JSON snapshots are digested with, for any JSON value: array
- * order kept, record keys sorted at every depth, non-JSON refused. Values
- * nested deeper than `maxDepth` throw.
- */
 export function canonicalJson(
   value: unknown,
   maxDepth: number,
@@ -218,20 +162,8 @@ export function canonicalJson(
     .join(',')}}`;
 }
 
-/**
- * The `_meta` key a selected MCP tool's snapshot declaration carries: a
- * digest of the input schema the server listed, and whether the server's
- * declaration had a `_meta` of its own. The declaration itself keeps the
- * schema the runtime was advertised (projected for Antigravity), so a change
- * the projection drops still changes the snapshot's digest.
- */
 export const SOURCE_INPUT_SCHEMA_META = 'canopy/sourceInputSchema';
 
-/**
- * The value recorded under {@link SOURCE_INPUT_SCHEMA_META}. A value the
- * server itself sent under that key is kept as `upstreamValue`, so the
- * declaration as recorded before can be restored.
- */
 export function sourceInputSchemaMeta(
   inputSchemaDigest: string,
   upstreamMeta: boolean,
@@ -248,7 +180,6 @@ export function sourceInputSchemaMeta(
   };
 }
 
-/** True for a value this host recorded, not one a server sent. */
 function recordedSourceInputSchema(
   value: unknown,
 ): value is { inputSchema: string; upstreamMeta: boolean } {
@@ -260,27 +191,15 @@ function recordedSourceInputSchema(
   );
 }
 
-/**
- * True when the snapshot records its selected tools' source schemas, as its
- * host-owned format marker says. Tool metadata, which a server can edit, is
- * never read to decide it.
- */
 export function recordsSourceInputSchemas(
   snapshot: EffectiveCapabilitySnapshot,
 ): boolean {
   return snapshot.sourceInputSchemas === 1;
 }
 
-/**
- * The snapshot as one captured before source schemas were recorded would
- * read, so a binding saved then still compares. The declaration gets back
- * the `_meta` its server sent: kept, even empty, when the server sent one,
- * and dropped when it did not.
- */
 export function withoutSourceInputSchemas(
   snapshot: EffectiveCapabilitySnapshot,
 ): EffectiveCapabilitySnapshot {
-  // Only a snapshot this host marked carries its records.
   if (!recordsSourceInputSchemas(snapshot)) return snapshot;
   const { sourceInputSchemas: _marker, ...earlier } = snapshot;
   void _marker;
@@ -294,20 +213,17 @@ export function withoutSourceInputSchemas(
   };
 }
 
-/** Tool declarations as recorded before source schemas were recorded. */
 export function withoutSourceInputSchemaTools(tools: readonly Tool[]): Tool[] {
   return tools.map((tool): Tool => {
     const recorded = isRecord(tool._meta)
       ? tool._meta[SOURCE_INPUT_SCHEMA_META]
       : undefined;
-    // Only this host's record is removed; a value a server sent is data.
     if (!isRecord(tool._meta) || !recordedSourceInputSchema(recorded))
       return tool;
     const { [SOURCE_INPUT_SCHEMA_META]: _recorded, ...rest } = tool._meta;
     void _recorded;
     const { _meta: _dropped, ...declaration } = tool;
     void _dropped;
-    // A value the server sent under the key goes back where it was.
     const restored =
       isRecord(recorded) && 'upstreamValue' in recorded
         ? { ...rest, [SOURCE_INPUT_SCHEMA_META]: recorded.upstreamValue }
@@ -325,12 +241,6 @@ export function effectiveCapabilityDigest(value: unknown): string {
   return createHash('sha256').update(text).digest('hex');
 }
 
-/**
- * Whether a resumed step's capture matches the binding it resumes. A binding
- * saved before source schemas were recorded compares the capture as it would
- * have been recorded then, so it stays resumable; a newer one also refuses a
- * change to a source schema that the advertised projection drops.
- */
 export function matchesCapabilityBinding(
   prior: {
     readonly snapshot: EffectiveCapabilitySnapshot;
@@ -338,12 +248,17 @@ export function matchesCapabilityBinding(
   },
   captured: EffectiveCapabilitySnapshot,
 ): boolean {
+  const comparable = recordsSourceInputSchemas(prior.snapshot)
+    ? captured
+    : withoutSourceInputSchemas(captured);
   return (
-    effectiveCapabilityDigest(
-      recordsSourceInputSchemas(prior.snapshot)
-        ? captured
-        : withoutSourceInputSchemas(captured),
-    ) === prior.binding.digest
+    effectiveCapabilityDigest({
+      ...comparable,
+      grants: {
+        ...comparable.grants,
+        codeGraph: prior.snapshot.grants.codeGraph,
+      },
+    }) === prior.binding.digest
   );
 }
 
@@ -432,7 +347,6 @@ function parseBinding(
   };
 }
 
-/** The binding and verified snapshot for a native conversation, if any. */
 export async function readEffectiveCapabilitySnapshot(
   root: string,
   harness: string,
@@ -457,7 +371,6 @@ export async function readEffectiveCapabilitySnapshot(
   if (text === undefined)
     throw new Error('Capability snapshot is missing for its binding.');
   const raw: unknown = JSON.parse(text);
-  // Verify content against its address before any reader trusts it.
   if (effectiveCapabilityDigest(raw) !== binding.digest)
     throw new Error('Capability snapshot changed on disk.');
   const snapshot = parseEffectiveCapabilitySnapshot(raw);
@@ -487,7 +400,7 @@ const SnapshotSchema = z.strictObject({
   grants: z.strictObject({
     toolSurface: z.string().max(128),
     appTools: IdsSchema,
-    codeGraph: z.boolean(),
+    codeGraph: z.boolean().optional(),
     feed: z.boolean(),
     deferredTools: z.boolean(),
     delegation: z.boolean(),
@@ -525,7 +438,6 @@ const SnapshotSchema = z.strictObject({
   sourceInputSchemas: z.literal(1).optional(),
 });
 
-/** Validate a persisted snapshot, including each MCP tool against the SDK schema. */
 export function parseEffectiveCapabilitySnapshot(
   value: unknown,
 ): EffectiveCapabilitySnapshot {
@@ -542,12 +454,6 @@ export function parseEffectiveCapabilitySnapshot(
   return { ...parsed.data, mcp };
 }
 
-/**
- * Persist a turn's snapshot and bind it to its native conversation. The
- * generation advances only when the digest changes. A repeated turn with the
- * same complete evidence keeps its generation; a reader that needs to know
- * whether capabilities changed compares the digests of complete snapshots.
- */
 export function saveEffectiveCapabilitySnapshot(
   root: string,
   nativeSessionId: string,
@@ -558,8 +464,6 @@ export function saveEffectiveCapabilitySnapshot(
     return Promise.reject(
       new Error('A capability snapshot needs a native conversation.'),
     );
-  // One writer at a time per binding: a deferred restart can overlap the
-  // turn it replaced, and both must not derive the same next generation.
   const key = `${root}\0${bindingName(snapshot.harness, nativeSessionId)}`;
   const previousSave = pendingSaves.get(key) ?? Promise.resolve();
   const save = previousSave
@@ -584,7 +488,6 @@ async function writeSnapshot(
   snapshot: EffectiveCapabilitySnapshot,
   signal: AbortSignal,
 ): Promise<EffectiveCapabilityBinding> {
-  // Never persist a record this module's reader would reject.
   parseEffectiveCapabilitySnapshot(
     JSON.parse(canonicalEffectiveCapability(snapshot)),
   );
@@ -592,7 +495,6 @@ async function writeSnapshot(
   let previous: EffectiveCapabilityBinding | undefined;
   let reset = false;
   try {
-    // Only the binding is needed; readers verify the snapshot it names.
     const text = await readBounded(
       join(
         root,
@@ -606,8 +508,6 @@ async function writeSnapshot(
         ? undefined
         : parseBinding(text, snapshot.harness, nativeSessionId);
   } catch {
-    // A damaged record is replaced: the new turn's snapshot is the evidence,
-    // and the binding says it restarted the generation count.
     previous = undefined;
     reset = true;
   }

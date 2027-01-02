@@ -17,21 +17,8 @@ import {
   CORE_CATALOG_COLLECTION_STORE_QUERY_DEFINITIONS,
 } from '@canopy/protocol/canopy-core';
 
-/*
- * CAN-9911 T02: the daemon is the one writer of `<data>/collections`, the
- * local Collection index and configs, including the damaged-index copies,
- * the reconcile and repair a read can write, and the one-time conversion of
- * legacy `<data>/bundles` (read, never written). Electron main keeps every
- * authorization decision and its subscribers; it sends a store id and the
- * revision it decided on, never a path or credential.
- */
-
 const daemonPlatform: CollectionStoreDiskPlatform = { flushDirectory };
 
-/**
- * The daemon's one Collection store and queue. Hosted sharing (T04) changes
- * share links through this same instance, never a second queue.
- */
 export function createDaemonCollectionStore(options: {
   dataRoot: string;
   platform?: CollectionStoreDiskPlatform;
@@ -59,7 +46,6 @@ export function createDaemonCollectionStore(options: {
 export function createDaemonCatalogCollections(options: {
   dataRoot: string;
   platform?: CollectionStoreDiskPlatform;
-  /** The store this daemon already composed; one is made otherwise. */
   store?: CollectionStore;
 }): RuntimeModule {
   const handlers = createCoreCollectionStoreHandlers(

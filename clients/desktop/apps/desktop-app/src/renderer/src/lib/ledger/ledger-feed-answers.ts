@@ -1,3 +1,4 @@
+import { localSendOwner, ownsLocalSend } from '@/stores/chat/local-send-owner';
 import type {
   LedgerChatTarget,
   LedgerFeedAnswerActions,
@@ -44,7 +45,6 @@ export interface DesktopLedgerFeedAnswerDependencies {
     getState(): Pick<DesktopPipelineStoreState, 'retryExecution'>;
   };
   readonly navigator: Pick<LedgerNavigator, 'openSource'>;
-  /** Asks the plan's chat to open its workflow picker once it shows. */
   readonly planWorkflowRequests: {
     request(target: LedgerChatTarget): void;
     cancel(target: LedgerChatTarget): void;
@@ -143,8 +143,6 @@ function resolvePlanApprovalTarget(
     matchingPending?.requestId ?? (tabRequestMatches ? wait.id : '');
   if (requestId !== wait.id && !restoredTabWait) return null;
 
-  // approvePlanExit('') follows ChatInput's restored-tab fallback, which only
-  // targets the currently selected worktree's active tab.
   if (
     requestId.length === 0 &&
     (state.selectedWorktree?.projectId !== target.projectId ||
@@ -175,13 +173,10 @@ function resolvePlanApprovalTarget(
   };
 }
 
-/** The plan answers the chat offers, by the chat composer's own rules. */
 function planCapabilities(target: PlanApprovalTarget): {
   readonly planImplementation: boolean;
   readonly planPipeline: boolean;
 } {
-  // A paired computer's plan is read-only from this window, as on its card
-  // (CAN-8569, CAN-8694): opening it says where to approve.
   if (isPairedComputerId(target.target.projectId))
     return { planImplementation: false, planPipeline: false };
   return deriveChatWorkflowCapabilities({
@@ -274,7 +269,6 @@ function defaultDependencies(): DesktopLedgerFeedAnswerDependencies {
   };
 }
 
-/** A testable factory around the existing chat and pipeline actions. */
 export function createDesktopLedgerFeedAnswerActions(
   injected?: Partial<DesktopLedgerFeedAnswerDependencies>,
 ): LedgerFeedAnswerActions {
@@ -287,23 +281,27 @@ export function createDesktopLedgerFeedAnswerActions(
     target: LedgerChatTarget,
     text: string,
   ): Promise<LedgerViewOpenResult> => {
+    let uncertain = false;
     try {
+      const localAccountEpoch = localSendOwner(target.projectId);
       let state = deps.chatStore.getState();
       if (!isLoadedChat(state, target)) {
-        // Main offers persisted chats the renderer may not have opened yet.
         try {
           await state.loadTabsForTarget(target.projectId, target.worktreeId);
+          if (!ownsLocalSend(localAccountEpoch)) return { ok: true };
         } catch {
           return failed(CHAT_UNAVAILABLE);
         }
         state = deps.chatStore.getState();
         if (!isLoadedChat(state, target)) return failed(CHAT_UNAVAILABLE);
       }
-      // Some refusals return without throwing; they only report here.
       let refused = false;
       await state.sendMessage(text, undefined, target, undefined, {
+        localAccountEpoch,
         throwOnDispatchFailure: true,
-        // Only the Feed's text: the chat's staged files stay in its draft.
+        onDispatchUncertain: () => {
+          uncertain = true;
+        },
         composerAttachmentsReserved: true,
         onPreDispatchRejected: () => {
           refused = true;
@@ -311,6 +309,7 @@ export function createDesktopLedgerFeedAnswerActions(
       });
       return refused ? failed(SEND_FAILED) : { ok: true };
     } catch (error: unknown) {
+      if (uncertain) return { ok: true };
       return failed(errorMessage(error, SEND_FAILED));
     }
   };
@@ -401,8 +400,6 @@ export function createDesktopLedgerFeedAnswerActions(
         wait.kind === 'plan'
           ? resolvePlanApprovalTarget(deps.chatStore.getState(), wait)
           : null;
-      // An unresolved plan keeps the plain answers; approving it reports why
-      // it can't.
       if (target === null) return { implement: true, workflow: false };
       const capabilities = planCapabilities(target);
       return {
@@ -417,7 +414,6 @@ export function createDesktopLedgerFeedAnswerActions(
       if (target === null || !planCapabilities(target).planPipeline) {
         return failed(PLAN_UNAVAILABLE);
       }
-      // Asked before the chat opens, so its composer finds it on mount.
       deps.planWorkflowRequests.request(target.target);
       const opened = await openWait(wait);
       if (!opened.ok) deps.planWorkflowRequests.cancel(target.target);
@@ -463,6 +459,5 @@ export function createDesktopLedgerFeedAnswerActions(
   };
 }
 
-/** The renderer's in-place Feed answers share the chat and pipeline paths. */
 export const DESKTOP_LEDGER_FEED_ANSWERS: LedgerFeedAnswerActions =
   createDesktopLedgerFeedAnswerActions();

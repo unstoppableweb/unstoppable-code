@@ -59,7 +59,6 @@ export async function readStoredPipelineContext(
   if (!accountId || binding.accountId !== accountId) {
     throw new Error('Workflow unavailable (access-removed)');
   }
-  // An install receipt is provenance, never a grant: reauthorize the remote id.
   const detail = await (executionContext !== undefined
     ? getSharedPipelineForExecutionContext(binding.receipt.remoteId)
     : getSharedPipeline(binding.receipt.remoteId));
@@ -95,7 +94,6 @@ async function assertPipelineInstallAccount(
     throw new Error('Workflow unavailable (access-removed)');
 }
 
-/** A receipt about to be recorded, for an install's intent record. */
 export interface PipelineInstallReceiptEffect {
   accountId: string;
   receipt: InstallReceipt;
@@ -162,7 +160,6 @@ async function recordSharedPipelineInstallInContext(
 export async function copyPipelineInstallOrigin(
   source: string,
   destination: string,
-  onRollback?: (undo: () => Promise<void>) => void,
 ): Promise<void> {
   if (!pipelineResourceContextEnabled()) return;
   const snapshot = await pipelineContextSnapshot();
@@ -177,7 +174,6 @@ export async function copyPipelineInstallOrigin(
       destination,
       snapshot,
       id,
-      onRollback,
     );
     return;
   }
@@ -188,8 +184,6 @@ export async function copyPipelineInstallOrigin(
   if (binding) {
     const receipt = { ...binding.receipt, localResourceIds: [destination] };
     await assertPipelineInstallAccount(snapshot, id);
-    if (onRollback)
-      onRollback(() => store.rollbackInstall(receipt, binding.receipt));
     await store.record(receipt);
   }
 }
@@ -200,7 +194,6 @@ export async function filterStoredPipelineContexts<T extends { id: string }>(
 ): Promise<T[]> {
   if (!pipelineResourceContextEnabled()) return rows;
   const snapshot = await pipelineContextSnapshot();
-  // Every row is checked against the same project: read its target once.
   const resolveTarget = createPipelineContextTargetResolver();
   const allowed = await Promise.all(
     rows.map(async (row): Promise<boolean> => {
@@ -221,7 +214,6 @@ export async function filterStoredPipelineContexts<T extends { id: string }>(
   return rows.filter((_row, index) => allowed[index]);
 }
 
-/** Context-independent Personal inventory used by desktop cloud sync. */
 export async function filterPersonalStoredPipelines<T extends { id: string }>(
   rows: T[],
 ): Promise<T[]> {
@@ -231,7 +223,6 @@ export async function filterPersonalStoredPipelines<T extends { id: string }>(
   return rows.filter((_row, index) => origins[index] !== 'excluded');
 }
 
-/** An organization-origin copy must not be republished as a portable private copy. */
 export async function assertPipelineShareOrigin(
   localId: string,
   destinationOwner: unknown,
@@ -292,7 +283,6 @@ async function readSystemPipelineShareSource(
   return stored.data.rawContent;
 }
 
-/** Main-owned source lookup: caller YAML never overrides an existing definition. */
 export async function readPipelineShareSource(
   source: PipelineShareSource | string,
 ): Promise<string> {
@@ -300,7 +290,6 @@ export async function readPipelineShareSource(
     validateId(source.projectId, 'projectId');
     validateId(source.worktreeId, 'worktreeId');
     validateOptionalRepoId(source.repoId, 'repoId');
-    // Defer the worktree resolver's heavy workspace-persistence/Portal graph.
     const { resolveWorktreeCwd } = await import('../lib/resolve-worktree');
     const cwd = resolveWorktreeCwd(
       source.projectId,
@@ -352,13 +341,11 @@ export async function readPipelineShareSource(
   return stored.data;
 }
 
-/** Shared trusted owner lookup for project-file dispatch and share locators. */
 export async function readProjectPipelineOwner(
   projectId: string | undefined,
 ): Promise<{ type: 'organization' | 'user'; id: string; name: null }> {
   if (!projectId) throw new Error('Workflow unavailable (unknown-provenance)');
   validateId(projectId, 'projectId');
-  // Defer workspace persistence's heavy Portal graph, which reaches pipeline handlers.
   const { readWorkspaceConfigDetailed } =
     await import('../lib/workspace-persistence');
   const { config, authority, ownerMalformed } =
@@ -392,7 +379,6 @@ export async function assertPipelineShareSourceContext(
   validateId(source.projectId, 'projectId');
   validateId(source.worktreeId, 'worktreeId');
   validateOptionalRepoId(source.repoId, 'repoId');
-  // Defer the worktree resolver's workspace-persistence/Portal graph.
   const { resolveWorktreeCwd } = await import('../lib/resolve-worktree');
   const { owner, projectId } = await authorizeProjectPipelineRequest({
     id: 'project--share',
@@ -441,8 +427,6 @@ export async function assertNewPipelineShareContent(
   if (!stored.success || !stored.data)
     throw new Error('Workflow unavailable (unknown-provenance)');
   const pipeline = parsePipelineText(rawPipeline);
-  // A changed serialization is not evidence of authorship. Existing definitions
-  // must be shared through a trusted locator, including Advisor snapshots.
   if (
     stored.data.some(
       (row) =>
@@ -451,8 +435,6 @@ export async function assertNewPipelineShareContent(
     )
   )
     throw new Error('Workflow unavailable (context-mismatch)');
-  // Catalog names and receipt hashes may predate edits. Compare the current
-  // stored bytes too before treating source-less content as a new definition.
   for (const row of stored.data) {
     const content = await readPipelineShareSource({
       kind: 'stored',
@@ -464,9 +446,6 @@ export async function assertNewPipelineShareContent(
     if (content === rawPipeline)
       throw new Error('Workflow unavailable (context-mismatch)');
   }
-  // Project files have no install receipt or stored-catalog row. Search every
-  // host-known project root, including secondary repositories and worktrees.
-  // Defer the sidebar's workspace-persistence/Portal graph until this check.
   const { readAllSidebarItems } = await import('../lib/sidebar-items');
   const roots = new Set<string>();
   for (const item of (await readAllSidebarItems()).items) {
@@ -489,7 +468,6 @@ export async function assertNewPipelineShareContent(
 }
 
 async function projectPipelineRoots(item: SidebarItem): Promise<string[]> {
-  // Defer the resolver's workspace-persistence/Portal graph until project lookup.
   const { resolveWorktreeCwd } = await import('../lib/resolve-worktree');
   const roots: string[] = [];
   if (item.type === 'cowork') roots.push(getCoworkWorkspaceRootDir(item.id));
@@ -510,7 +488,6 @@ async function projectPipelineRoots(item: SidebarItem): Promise<string[]> {
         );
     }
   }
-  // Members sharing a repository share one checkout and one repoPath.
   return [...new Set(roots)];
 }
 
@@ -521,7 +498,6 @@ export async function authorizeProjectPipelineRequest(
   projectId: string;
   owner: Awaited<ReturnType<typeof readProjectPipelineOwner>>;
 }> {
-  // Defer the sidebar's heavy workspace-persistence/Portal graph until project lookup.
   const { readAllSidebarItems } = await import('../lib/sidebar-items');
   const cwd = await realpath(request.cwd).catch(() => undefined);
   if (!cwd) throw new Error('Workflow unavailable (unknown-provenance)');
@@ -556,13 +532,6 @@ export async function authorizeProjectPipelineRequest(
   return { projectId, owner };
 }
 
-/**
- * Whether the selected owner may see project `projectId`'s pipelines,
- * decided from the project's saved owner alone, before any checkout is read
- * (CAN-965): the context check {@link authorizeProjectPipelineRequest} makes
- * for each file. It reads only the project's own config, never the sidebar
- * projection, so it changes nothing. Always true without resource contexts.
- */
 export async function projectPipelinesVisible(
   projectId: string,
   executionContext?: string,
@@ -577,7 +546,6 @@ export async function projectPipelinesVisible(
   }
 }
 
-/** Discovery must not disclose project metadata before owner authorization. */
 export async function filterProjectPipelineContexts<
   T extends { id: string; filePath?: string },
 >(

@@ -1,7 +1,7 @@
-// Lookup/update helpers over ChatState worktree chat contexts.
 import type { WorktreeSelection } from '@canopy/desktop-shared/types';
 import type { ChatState } from './state';
 import type { ChatTab, WorktreeChatState } from './types';
+import { undeliveredMessage } from './stale-session-message';
 import { worktreeKey } from './utils';
 import { activeChatSelection } from './active-chat-selection';
 import { canDiscoverAntigravityDefault } from './defaults';
@@ -14,12 +14,6 @@ export interface ActiveStaleSessionContext {
   sel: WorktreeSelection;
   key: string;
   sourceTab: ChatTab;
-  /**
-   * Absent for read-only tabs without a dropped message — e.g. an archived
-   * chat restored from an archived container. Start New Session / Hand Off
-   * Session must tolerate `null` (nothing was dropped, so there is nothing to
-   * re-send).
-   */
   staleSession: NonNullable<ChatTab['staleSessionDetected']> | null;
 }
 
@@ -41,9 +35,7 @@ export function getActiveStaleSessionContext(
   if (!sourceTab) {
     return null;
   }
-  const staleSession = sourceTab.staleSessionDetected ?? null;
-  // Read-only tabs (restored archives) qualify even without a stale-session
-  // record; anything else needs a detected stale session.
+  const staleSession = undeliveredMessage(sourceTab);
   if (staleSession === null && sourceTab.readOnly !== true) {
     return null;
   }
@@ -78,14 +70,6 @@ export interface ActiveWorktreeChatContext {
   activeTab: ChatTab | undefined;
 }
 
-/**
- * Lookup helper: gather the currently-active worktree/tab context from the
- * given store state. Returns `null` when no worktree is selected or the
- * selected worktree has no chat state yet. Pure read — never mutates state.
- *
- * Pair with {@link updateCapturedChatTab} to mutate the captured tab inside
- * a `set(...)` reducer while preserving captured-tab semantics across awaits.
- */
 export function getActiveWorktreeChatContext(
   state: ChatState,
 ): ActiveWorktreeChatContext | null {
@@ -147,20 +131,6 @@ export function canRetryChatAntigravityDefault(
   );
 }
 
-/**
- * Mutation helper: updates the tab matched by `context.chatId` (the captured
- * id from {@link getActiveWorktreeChatContext}), NOT the live
- * `worktreeChat.activeTabId`. This preserves async-safe behavior — if the
- * user switches tabs while an awaited API call is in flight, the originally
- * captured tab is still the one that gets updated and persisted.
- *
- * Returns `Partial<ChatState>` for use inside zustand's
- * `set((state) => partial)` callback. Returns `{}` (a safe no-op) if the
- * worktree chat entry has been removed since context capture.
- *
- * Do NOT delegate to {@link updateActiveTabInWorktree}: that helper rereads
- * `wc.activeTabId` and would mis-target post-await mutations.
- */
 export function updateCapturedChatTab(
   state: ChatState,
   context: ActiveWorktreeChatContext,
@@ -169,10 +139,6 @@ export function updateCapturedChatTab(
   const currentWc = state.worktreeChats[context.key];
   if (!currentWc) return {};
 
-  // IMPORTANT: match against context.chatId (captured at function entry),
-  // never currentWc.activeTabId. This is what existing async actions like
-  // setModel rely on so the user switching tabs mid-await does not redirect
-  // the update to the new active tab.
   const updatedTabs = currentWc.tabs.map((tab) =>
     tab.id === context.chatId ? updater(tab) : tab,
   );
@@ -189,23 +155,6 @@ export function updateCapturedChatTab(
   };
 }
 
-// ---------------------------------------------------------------------------
-// SDK event parsing (minimal slice)
-// ---------------------------------------------------------------------------
-
-/**
- * Resolves the chat tab `sendMessage` should write to from an explicit target
- * (when one is supplied) or by walking the worktree's tab list for a
- * fallback. Pure resolution — the caller still owns side effects when a new
- * tab needs to be created (`kind: 'create'`).
- *
- * - `existing`: caller has a writable tab matching the explicit `target` or
- *   the active tab. Caller may need to switch the active tab when
- *   `shouldSwitchTab` is true.
- * - `create`: caller must create a fresh empty tab (no fallback existed).
- * - `abort`: the explicit target failed validation (tab missing, file kind,
- *   or read-only) — the caller should bail out without mutation.
- */
 export type SendMessageTabResolution =
   | { kind: 'existing'; chatId: string; tab: ChatTab; shouldSwitchTab: boolean }
   | { kind: 'create' }

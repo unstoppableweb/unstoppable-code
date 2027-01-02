@@ -9,10 +9,6 @@ import { MessageCodecError } from './message-codec';
 import { defaultScheduler, type SchedulerPort } from './scheduler';
 import type { SecureSession, SessionCloseReason } from './session-manager';
 
-/**
- * Request/response and event messaging over one secure session, with
- * keepalive; the message shapes match the desktop's `rpc-peer.ts`.
- */
 const RequestSchema = z.object({
   kind: z.literal('request'),
   id: z.number().int().nonnegative(),
@@ -52,7 +48,6 @@ const SessionMessageSchema = z.union([
   CloseSchema,
 ]);
 
-/** The peer answered with an error and optional curated operation advice. */
 export class RpcRemoteError extends Error {
   constructor(
     message: string,
@@ -64,7 +59,6 @@ export class RpcRemoteError extends Error {
   }
 }
 
-/** The session closed before the request was answered; outcome unknown. */
 export class RpcClosedError extends Error {
   constructor(readonly reason: SessionCloseReason) {
     super('The connection to the other computer closed.');
@@ -92,7 +86,6 @@ interface PendingRequest {
   reject: (error: Error) => void;
   timer: unknown;
   settled: (() => void) | undefined;
-  /** The scheduler time its deadline falls at; an answer then is late. */
   expiresAt: number | null;
 }
 
@@ -100,9 +93,7 @@ const KEEPALIVE_EVENT = 'rpc.keepalive';
 export const RPC_KEEPALIVE_INTERVAL_MS = 15_000;
 export const RPC_IDLE_TIMEOUT_MS = 45_000;
 export const RPC_REQUEST_TIMEOUT_MS = 120_000;
-/** Requests this side may have outstanding at once. */
 export const MAX_PENDING_RPC_REQUESTS = 1_024;
-/** Requests from the peer this side serves at once; more are refused. */
 export const MAX_CONCURRENT_RPC_SERVES = 64;
 
 function errorCode(error: unknown): string | undefined {
@@ -123,7 +114,6 @@ const tooLate = (): RpcRemoteError =>
 export class RpcPeer {
   private nextId = 1;
   private readonly pending = new Map<number, PendingRequest>();
-  /** Timed-out requests still out on the other side, by id. */
   private readonly late = new Map<number, (() => void) | undefined>();
   private keepalive: unknown = null;
   private lastInboundAt: number;
@@ -141,7 +131,6 @@ export class RpcPeer {
     this.scheduler = options.scheduler ?? defaultScheduler;
     this.lastInboundAt = this.scheduler.now();
     session.onMessage((value) => this.handleMessage(value));
-    // Runs at once for a session that is already closed.
     session.onClose((reason) => this.handleClosed(reason));
     if (this.closed) return;
     const interval = options.keepaliveIntervalMs ?? RPC_KEEPALIVE_INTERVAL_MS;
@@ -170,12 +159,10 @@ export class RpcPeer {
     return this.closed;
   }
 
-  /** Requests sent and not yet answered. */
   get pendingRequests(): number {
     return this.pending.size;
   }
 
-  /** Pending requests plus timed-out ones still out; the cap applies to these. */
   get outstandingRequests(): number {
     return this.pending.size + this.late.size;
   }
@@ -185,13 +172,6 @@ export class RpcPeer {
     return () => this.closeListeners.delete(listener);
   }
 
-  /**
-   * Sends a request. `timeoutMs: null` waits indefinitely (a closing session
-   * still rejects with `RpcClosedError`); `expiresAt`, a scheduler time, wins
-   * over `timeoutMs`. Never retried. `onSettled` runs once when the request
-   * itself ends: with its answer, or, after it timed out for the caller,
-   * with its late answer or the session closing (CAN-9494).
-   */
   request(
     method: string,
     params: unknown,
@@ -205,7 +185,6 @@ export class RpcPeer {
       options.onSettled?.();
       return Promise.reject(new RpcClosedError('closed'));
     }
-    // Timed-out requests still out count too, so the late map is bounded.
     if (this.outstandingRequests >= MAX_PENDING_RPC_REQUESTS) {
       options.onSettled?.();
       return Promise.reject(
@@ -231,7 +210,6 @@ export class RpcPeer {
           : this.scheduler.setTimeout(
               () => {
                 this.pending.delete(id);
-                // Out of the queue, but still owed: it counts until it ends.
                 this.late.set(id, options.onSettled);
                 reject(tooLate());
               },
@@ -249,7 +227,6 @@ export class RpcPeer {
         .catch((error: unknown) => {
           const pending = this.pending.get(id);
           if (pending === undefined) {
-            // Timed out before the send failed: it never went out, so end it.
             this.settleLate(id);
             return;
           }
@@ -257,7 +234,6 @@ export class RpcPeer {
             this.scheduler.clearTimeout(pending.timer);
           this.pending.delete(id);
           pending.settled?.();
-          // Parameters that cannot be serialized fail only this request.
           reject(
             error instanceof MessageCodecError ||
               (error instanceof RemoteSessionError &&
@@ -269,10 +245,10 @@ export class RpcPeer {
     });
   }
 
-  /** Fire-and-forget; returns false when the message could not be queued. */
-  notify(name: string, payload: unknown): boolean {
+  notify(name: string, payload: unknown, signal?: AbortSignal): boolean {
     if (this.closed) return false;
-    const queued = this.session.enqueue({ kind: 'event', name, payload });
+    const event = { kind: 'event', name, payload };
+    const queued = this.session.enqueue(event, signal);
     if (!queued.accepted) return false;
     queued.sent.catch(() => undefined);
     return true;
@@ -299,14 +275,12 @@ export class RpcPeer {
       case 'response': {
         const pending = this.pending.get(message.id);
         if (!pending) {
-          // A timed-out request's late answer settles it and goes nowhere.
           this.settleLate(message.id);
           return;
         }
         this.pending.delete(message.id);
         if (pending.timer !== null) this.scheduler.clearTimeout(pending.timer);
         pending.settled?.();
-        // Past its deadline but before its timer ran: still a timeout.
         if (
           pending.expiresAt !== null &&
           this.scheduler.now() >= pending.expiresAt

@@ -3,29 +3,17 @@ import { CORE_CHAT_LIVE_STREAM_DEFINITIONS } from '@canopy/protocol/canopy-core'
 import type { PersistedChatMessage } from '@canopy/desktop-shared/types';
 import { WebCoreTranslationError } from './translate';
 
-/**
- * A web core chat's provisional reply while its turn runs (CAN-5984), never
- * part of the transcript: the transcript shows it after the committed
- * messages until the reply itself commits (CAN-6175 R3).
- */
 export interface LiveReply {
   readonly turnId: string;
   readonly promptMessageId: string | null;
-  /** The committed message the web core named for it, once finished. */
   readonly messageId: string | null;
   readonly text: string;
   readonly reasoning: string;
   readonly finished: boolean;
   readonly createdAtMs: number;
-  /**
-   * The turn's own tool calls in the order they first came, each placed at
-   * the reply text's length when it came (live revision 2). A spawn call's
-   * card nests its subagent's rows, which commit before the reply does.
-   */
   readonly tools: readonly LiveTool[];
 }
 
-/** One tool call of a live reply, with its result once it arrives. */
 export interface LiveTool {
   readonly toolUseId: string;
   readonly toolName: string;
@@ -34,7 +22,6 @@ export interface LiveTool {
   readonly result?: { readonly output: string; readonly isError: boolean };
 }
 
-/** Replies a chat keeps at once, oldest dropped first. */
 export const LIVE_REPLY_LIMIT = 4;
 
 type LiveItem = ReturnType<
@@ -50,10 +37,6 @@ export function parseLiveItem(value: unknown): LiveItem {
   return parsed.data;
 }
 
-/**
- * The replies after one live item, oldest first, or null for an append cut
- * at lengths this client does not hold: the stream must be opened again.
- */
 export function applyLiveItem(
   replies: readonly LiveReply[],
   item: LiveItem,
@@ -63,10 +46,8 @@ export function applyLiveItem(
     return replies.map((reply) =>
       reply.finished ? reply : { ...reply, finished: true },
     );
-  // The web's mid-turn files refresh (revision 3); the reply does not change.
   if (item.kind === 'files') return replies;
   const held = replies.find((reply) => reply.turnId === item.turnId);
-  // A call comes again with its result; one for a turn not held is dropped.
   if (item.kind === 'tool') {
     if (held === undefined) return replies;
     const tool: LiveTool = {
@@ -97,7 +78,6 @@ export function applyLiveItem(
       reasoning: item.reasoning,
       finished: item.state === 'finished',
       createdAtMs: held?.createdAtMs ?? now,
-      // Every attach sends its streaming turn item before its tools.
       tools: item.state === 'streaming' ? [] : (held?.tools ?? []),
     };
     const others = replies.filter((reply) => reply.turnId !== item.turnId);
@@ -120,12 +100,6 @@ export function applyLiveItem(
   );
 }
 
-/**
- * Whether the transcript holds the reply: the committed message the web core
- * named, or, once its turn stopped and it named none, the turn's one reply
- * after its prompt. While the turn runs, another assistant message after the
- * prompt is never taken for its reply.
- */
 export function isLiveReplyCommitted(
   reply: LiveReply,
   messages: readonly PersistedChatMessage[],
@@ -144,7 +118,6 @@ export function isLiveReplyCommitted(
   );
 }
 
-/** The provisional rows to show after `messages`, as transcript messages. */
 export function presentLiveReplies(
   replies: readonly LiveReply[],
   messages: readonly PersistedChatMessage[],
@@ -173,7 +146,6 @@ export function presentLiveReplies(
 
 type ReplyBlock = PersistedChatMessage['blocks'][number];
 
-/** A reply's text with each tool call at the length it came at. */
 function replyBlocks(reply: LiveReply): ReplyBlock[] {
   const blocks: ReplyBlock[] = [];
   let at = 0;
@@ -203,7 +175,6 @@ function replyBlocks(reply: LiveReply): ReplyBlock[] {
   return blocks;
 }
 
-/** The store key of one chat: its qualified project, worktree and chat ids. */
 export function liveReplyKey(target: {
   readonly projectId: string;
   readonly worktreeId: string;
@@ -212,7 +183,6 @@ export function liveReplyKey(target: {
   return `${target.projectId}/${target.worktreeId}/${target.chatId}`;
 }
 
-/** One shown chat's live replies, and whether its turn runs. */
 export interface LiveChatState {
   readonly replies: readonly LiveReply[];
   readonly turnRuns: boolean;
@@ -244,7 +214,6 @@ export const useWebCoreLiveReplyStore = create<LiveReplyState>((set) => ({
   clear: (): void => set({ byChat: {} }),
 }));
 
-/** One chat's live state; the same empty state for a chat with none. */
 export function selectLiveChat(
   state: LiveReplyState,
   key: string | null,

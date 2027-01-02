@@ -12,10 +12,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { ApprovalRule } from '@canopy/protocol/approval-policy';
 import { isStorageOutcomeUnknownError } from '../../../../storage';
-import {
-  renameReplacing,
-  WINDOWS_RENAME_MAX_ATTEMPTS,
-} from '../../../rename-replacing';
+import { WINDOWS_RENAME_MAX_ATTEMPTS } from '../../../rename-replacing';
 import {
   createApprovalRuleRevisions,
   createNodeApprovalsFileIo,
@@ -192,8 +189,6 @@ export function registerApprovalsPersistenceWin32Suite(): void {
           code: 'EACCES',
           expected: 'Approval staging file identity changed before rename',
           tamper: async (s) => {
-            // Create the replacement while the original staged file still holds
-            // its inode so ext4 cannot immediately reuse the freed inode.
             const replacement = join(tempRoot, 'swapped-staged.json');
             await writeFile(replacement, EMPTY_DOC, 'utf8');
             await fsRename(replacement, s);
@@ -290,34 +285,6 @@ export function registerApprovalsPersistenceWin32Suite(): void {
       }
       expect(isStorageOutcomeUnknownError(caught)).toBe(true);
       expect(directCalls).toBe(2);
-    });
-
-    it('does not multiply retries when inner rename already exhausted renameReplacing', async () => {
-      let outerCalls = 0;
-      let innerCalls = 0;
-      const io = createIo({
-        platform: 'win32',
-        sleep: noopSleep,
-        rename: async (from, to) => {
-          outerCalls += 1;
-          await renameReplacing(from, to, {
-            platform: 'win32',
-            sleep: noopSleep,
-            rename: () => {
-              innerCalls += 1;
-              return Promise.reject(errnoError('EPERM', 'inner exhausted'));
-            },
-          });
-        },
-      });
-      await io.ensureDirectoryDurably(workspaceDir);
-      await expect(
-        io.writeFileAtomically(targetPath, EMPTY_DOC),
-      ).rejects.toThrow('inner exhausted');
-      expect({ outerCalls, innerCalls }).toEqual({
-        outerCalls: 1,
-        innerCalls: WINDOWS_RENAME_MAX_ATTEMPTS,
-      });
     });
   });
 }

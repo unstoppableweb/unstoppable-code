@@ -1,8 +1,3 @@
-/**
- * The data-root marker records that a scope may contain staged chat visuals.
- * Staging publishes the marker before writing its first entry; a clean sweep
- * removes it only if no staging write started while that sweep was running.
- */
 import { randomUUID } from 'node:crypto';
 import { mkdir, open, rename, rm, stat } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -65,7 +60,6 @@ async function writeMarker(path: string, dataDir: string): Promise<void> {
   }
 }
 
-/** Ensure the marker is durable before a stage writes its document. */
 export async function withChatVisualStagingScopesMarker<T>(
   stage: () => Promise<T>,
   dataDir: string = getDataDir(),
@@ -99,7 +93,6 @@ export async function withChatVisualStagingScopesMarker<T>(
   }
 }
 
-/** The sweep gate: one stat, with errors other than ENOENT treated as present. */
 export async function chatVisualStagingScopesMarkerExists(
   dataDir: string = getDataDir(),
 ): Promise<boolean> {
@@ -116,12 +109,10 @@ export async function chatVisualStagingScopesMarkerExists(
   }
 }
 
-/** Captured when a clean staging sweep starts. */
 export function chatVisualStagingPublicationGeneration(): number {
   return generation;
 }
 
-/** Remove the marker only after a complete clean pass with no concurrent stage. */
 export function removeChatVisualStagingScopesMarker(
   sweepGeneration: number,
   dataDir: string = getDataDir(),
@@ -141,7 +132,6 @@ export function removeChatVisualStagingScopesMarker(
   });
 }
 
-/** Test seam: forget marker state retained by this process. */
 export function resetChatVisualStagingScopesMarkerForTests(): void {
   durable.clear();
   known.clear();

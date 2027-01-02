@@ -11,7 +11,6 @@ import {
 const execute = promisify(execFile);
 const QUANTITIES = ['nettopTcpUdpReceivedBytes', 'nettopTcpUdpSentBytes'];
 
-/** One non-delta, process-summary TCP+UDP sample, not lifetime traffic or a rate. */
 export function parseNettopOutput(stdout) {
   const lines = String(stdout).replace(/\n$/, '').split('\n');
   if (lines.shift() !== ',bytes_in,bytes_out,')
@@ -95,10 +94,6 @@ export async function createNetworkResourceReader({
           nettopSha256 = createHash('sha256')
             .update(await readFile(nettopPath))
             .digest('hex');
-          // Qualification defaults to /usr/bin/nettop and records its hash to identify
-          // the macOS system observer, not an app override or login-PATH installation.
-          // This standalone collector bypasses app binary/environment helpers; revisit
-          // that choice if it moves into product runtime.
           const output = await run(nettopPath, args, {
             encoding: 'utf8',
             timeout: 10_000,

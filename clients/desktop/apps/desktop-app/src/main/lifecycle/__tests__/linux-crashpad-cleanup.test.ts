@@ -2,7 +2,10 @@ import { mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
 import { rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { registerBackgroundHelperQueueSuite } from '../../lib/__tests__/background-helper-queue-suite';
 import { stopLinuxCrashpadHandlers } from '../linux-crashpad-cleanup';
+
+registerBackgroundHelperQueueSuite();
 
 describe('Linux Crashpad shutdown', () => {
   it.each(['darwin', 'win32'] as const)(
@@ -20,8 +23,6 @@ describe('Linux Crashpad shutdown', () => {
     },
   );
 
-  // Windows has neither Unix uid ownership nor unprivileged procfs symlinks.
-  // The platform no-op contract above still runs there.
   const describeProcfs =
     process.platform === 'win32' ? describe.skip : describe;
   describeProcfs('procfs handler ownership', () => {

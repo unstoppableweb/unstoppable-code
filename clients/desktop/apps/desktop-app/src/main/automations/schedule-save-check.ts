@@ -1,10 +1,3 @@
-/**
- * CAN-5782: a save that changes how a workflow's schedules run checks them
- * first. The editor's save boundary (`saveEditorPipeline`) runs it under the
- * pipeline's schedule guard, before the write, when the pipeline has enabled
- * schedules and the save changes the event `scheduleRunEvent` picks for them
- * or removes Manual or Workflow.
- */
 import {
   scheduleRunEvent,
   scheduleTriggerStop,
@@ -22,31 +15,17 @@ import {
 } from '@canopy/execution-engine/types/pipeline';
 import type { ScheduledActivity } from '@canopy/desktop-shared/types';
 import { scheduleBotGroupConflict } from '@canopy/desktop-shared/lib/schedule-bot-group';
-import { ORCHESTRATOR_LABEL } from '@canopy/protocol/ui-labels';
 
-/** Why a save would stop or break its schedules, if it would. */
 export type ScheduleSaveRefusal =
   | { readonly kind: 'blocked'; readonly message: string }
   | {
       readonly kind: 'needs_confirmation';
       readonly message: string;
-      /** The schedules that would stop, sorted. */
       readonly scheduleIds: readonly string[];
     };
 
 const quoted = (activity: ScheduledActivity): string => `“${activity.name}”`;
 
-/**
- * The refusal for saving `next` over `previous`, or `null` when the save
- * leaves every enabled schedule running as it can. `confirmed` names the
- * schedules an agent created that the person confirmed may stop; it counts
- * only when it is exactly the set that would stop now.
- */
-/**
- * Whether saving `next` over `previous` changes how schedules run: the
- * event `scheduleRunEvent` picks, or Manual or Workflow removed. Only then
- * does the save need the schedules at all.
- */
 export function saveChangesScheduleTriggers(
   previous: Pipeline,
   next: Pipeline,
@@ -62,10 +41,6 @@ export function saveChangesScheduleTriggers(
   );
 }
 
-/**
- * An enabled sourceless schedule of `pipelineId` that runs in a project, whose
- * fire looks for a project workflow with that ID before the stored one.
- */
 export function isSourcelessProjectSchedule(
   activity: ScheduledActivity,
   pipelineId: string,
@@ -87,21 +62,9 @@ export function scheduleSaveRefusal(
   previous: Pipeline,
   next: Pipeline,
   confirmed: readonly string[] | undefined,
-  /**
-   * The page's unsaved schedule inputs, by schedule ID, which it writes
-   * right after this save: checked in place of the stored ones, so a
-   * trigger change and the inputs that fit it save together.
-   */
   pendingInputs: Readonly<Record<string, Record<string, string>>> = {},
-  /**
-   * Sourceless schedules whose fire finds a project workflow with this ID
-   * first ({@link isSourcelessProjectSchedule}), so they don't run this one.
-   */
   findsProjectPipeline: ReadonlySet<string> = new Set(),
 ): ScheduleSaveRefusal | null {
-  // Every enabled record the scheduler would run this stored pipeline for:
-  // its user source, or no source unless its fire finds a project workflow
-  // with this ID first.
   const enabled = activities.filter((activity) => {
     const { action } = activity;
     if (
@@ -120,9 +83,6 @@ export function scheduleSaveRefusal(
     );
   });
   if (enabled.length === 0) return null;
-  // CAN-7401: whatever else the save changes, a grouped Bot entry step never
-  // runs in a custom Bot. A Raw YAML edit that adds the group leaves the
-  // schedules alone, so each is checked here with the inputs it will run.
   const botGrouped = enabled.filter(
     (activity) =>
       activity.action.type === 'worktree_pipeline' &&
@@ -138,7 +98,7 @@ export function scheduleSaveRefusal(
   if (botGrouped.length > 0)
     return {
       kind: 'blocked',
-      message: `${listed(botGrouped)} ${botGrouped.length === 1 ? 'runs' : 'run'} in a custom Bot, but this workflow adds ${botGrouped.length === 1 ? 'its' : 'their'} tasks to a sidebar group, which only ${ORCHESTRATOR_LABEL} tasks can join. Pick ${ORCHESTRATOR_LABEL} as ${botGrouped.length === 1 ? 'its' : 'their'} Bot first.`,
+      message: `${listed(botGrouped)} ${botGrouped.length === 1 ? 'runs' : 'run'} in a custom Bot, but this workflow adds ${botGrouped.length === 1 ? 'its' : 'their'} tasks to a sidebar group, which only your default Bot's tasks can join. Pick your default Bot as ${botGrouped.length === 1 ? 'its' : 'their'} Bot first.`,
     };
   if (!saveChangesScheduleTriggers(previous, next)) return null;
   const after = getTriggerTypes(next.on);
@@ -148,11 +108,6 @@ export function scheduleSaveRefusal(
       kind: 'blocked',
       message: `This change leaves no Manual or Workflow trigger, so ${scheduleCount(enabled.length)} couldn't run. Keep one of them, or turn the schedules off first.`,
     };
-  // The executor's own view: its normalized definition (model aliases
-  // resolved) for the event the schedules would run as.
-  // An agent's schedules stop once Manual is gone (they need it to run), so
-  // the stop confirmation covers them, not this input check. The rule their
-  // fires apply, which the schedule lists show too (CAN-8150).
   const agentStops = enabled.filter(
     (activity) =>
       scheduleTriggerStop(after, activity.agentAuthor !== undefined) !==
@@ -195,7 +150,6 @@ export function scheduleSaveRefusal(
   return null;
 }
 
-/** A definition's inputs for `event` as the executor resolves them. */
 export function executorInputDefs(
   pipeline: Pipeline,
   event: 'dispatch' | 'workflow',
@@ -204,8 +158,6 @@ export function executorInputDefs(
   try {
     normalized = normalizePipeline(pipeline);
   } catch {
-    // A definition the executor can't normalize is refused by the save's
-    // own validation; its raw inputs stand in until then.
     return getTriggerInputDefs(pipeline.on, event) ?? {};
   }
   return getNormalizedTriggerInputDefs(normalized, event) ?? {};

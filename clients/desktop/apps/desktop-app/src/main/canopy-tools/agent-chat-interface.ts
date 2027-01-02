@@ -1,21 +1,22 @@
 import { randomUUID } from 'node:crypto';
 import { BRAND } from '@canopy/brand/current';
 import type { AppAdvisorAction } from '@canopy/desktop-shared/types';
-import { getSessionInterfaceToolRegistry } from '@canopy/desktop-shared/node/agent/interface-tool-binding';
+import {
+  getSessionInterfaceToolRegistry,
+  resolveSessionInterfaceTools,
+} from '@canopy/desktop-shared/node/agent/interface-tool-binding';
 import { routeRendererToolRequest } from '../ipc/app-advisor';
 
-/** The model-visible texts of the CAN-5830 interface guard (tests import them). */
 export const AGENT_CHAT_INTERFACE_TEXTS = Object.freeze({
   needsWindow: `Starting a chat in a new worktree needs the ${BRAND.displayName} window open. Open the app and try again.`,
 });
 
-/**
- * CAN-5830 D9: whether a person can see this chat's work, so an agent may
- * create a worktree or prompt a new agent from it. True while the main
- * window's interface lease serves its presentation tool, or while another
- * computer drives the chat. Headless, both refuse, as they did when they ran
- * in the renderer.
- */
+export function advisorInterfaceTools(
+  chatId: string,
+): ReturnType<typeof resolveSessionInterfaceTools> {
+  return resolveSessionInterfaceTools({ assistantMode: 'app-advisor', chatId });
+}
+
 export function agentChatInterfacePresent(chat: {
   projectId: string;
   worktreeId: string;

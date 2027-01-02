@@ -74,12 +74,6 @@ export const CoreCloneJobStatusSchema = z.enum([
 ]);
 export type CoreCloneJobStatus = z.output<typeof CoreCloneJobStatusSchema>;
 
-/**
- * In-memory snapshot of an Add-project clone job owned by core-daemon
- * (`clone-jobs:*`, CAN-9912). Served exclusively to the launching desktop's
- * proven peer; remote controllers receive the credential- and path-free
- * `PortableCloneJob` projection.
- */
 export const CoreCloneJobSnapshotSchema = z.strictObject({
   id: jobId,
   repoName: z.string().min(1).max(512),
@@ -256,7 +250,6 @@ const common = {
   idempotency: 'inherent' as const,
 };
 
-/** Daemon-only clone-job list query. */
 export const CORE_CLONE_JOB_QUERY_DEFINITIONS = defineCanopyQueryRegistry(
   'core',
   {
@@ -270,7 +263,6 @@ export const CORE_CLONE_JOB_QUERY_DEFINITIONS = defineCanopyQueryRegistry(
   },
 );
 
-/** Daemon-only clone-job control instructions. */
 export const CORE_CLONE_JOB_INSTRUCTION_DEFINITIONS =
   defineCanopyInstructionRegistry('core', {
     'core.cloneJob.background': defineCanopyInstruction({
@@ -303,7 +295,6 @@ export const CORE_CLONE_JOB_INSTRUCTION_DEFINITIONS =
     }),
   });
 
-/** Daemon-only event stream bridging `clone-jobs:changed`. */
 export const CORE_CLONE_JOB_STREAM_DEFINITIONS = defineCanopyStreamRegistry(
   'core',
   {

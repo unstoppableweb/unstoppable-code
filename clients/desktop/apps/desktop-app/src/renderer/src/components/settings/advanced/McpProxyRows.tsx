@@ -51,7 +51,6 @@ const AUTH_OPTIONS: readonly SettingsSelectOption<McpHttpAuthHandler>[] = [
   },
 ];
 
-/** Offered only while account connections are on. */
 const ACCOUNT_AUTH_OPTION: SettingsSelectOption<McpHttpAuthHandler> = {
   value: 'account',
   label: 'Account (via cloud)',
@@ -80,7 +79,6 @@ function statusLabel(status: McpProxyStatus): string {
   }
 }
 
-/** The local MCP proxy's state, kept current by main's broadcasts. */
 function useMcpProxyState(): McpProxyState | null {
   const [state, setState] = useState<McpProxyState | null>(null);
   useEffect(() => {
@@ -91,7 +89,6 @@ function useMcpProxyState(): McpProxyState | null {
         if (!cancelled) setState(next);
       })
       .catch((error: unknown): void => {
-        // Non-fatal: the rows keep their loading or saved values.
         reportClientAppError(error);
       });
     const unsubscribe = window.mcpServers.onProxyStatus(
@@ -108,19 +105,11 @@ function useMcpProxyState(): McpProxyState | null {
 }
 
 interface McpProxySettingsRowsProps {
-  /** The saved default auth path. */
   readonly authHandler: McpHttpAuthHandler;
-  /** The saved proxy port. */
   readonly port: number;
   readonly onAuthHandlerChange: (handler: McpHttpAuthHandler) => void;
 }
 
-/**
- * Settings › Advanced › MCP servers: the default auth path for HTTP MCP
- * servers and the local proxy's port. They wait here until Customize's MCP
- * servers page has a place for them. The auth path saves at once; a port
- * change restarts the proxy, so it applies only on Apply.
- */
 export function McpProxySettingsRows({
   authHandler,
   port,
@@ -300,10 +289,6 @@ export function McpProxySettingsRows({
   );
 }
 
-/**
- * Settings › Advanced › Diagnostics › MCP proxy: whether the local MCP proxy
- * runs, said in the row's subtitle, with when it last changed.
- */
 export function McpProxyStatusRow(): JSX.Element {
   const proxyState = useMcpProxyState();
   const refreshed =

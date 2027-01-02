@@ -1,5 +1,3 @@
-// Browser Lab interaction case `frames` (CAN-1570).
-
 const ENTRY_PATH = '/browser-lab/frames';
 const SAME_ORIGIN_FORM_PATH = `${ENTRY_PATH}/same-origin-form`;
 const CROSS_SITE_FORM_PATH = `${ENTRY_PATH}/cross-site-form`;
@@ -9,11 +7,6 @@ const NESTED_THREE_PATH = `${ENTRY_PATH}/nested/3`;
 const LATE_FRAME_PATH = `${ENTRY_PATH}/late`;
 const SUBMIT_PATH = `${ENTRY_PATH}/submit`;
 
-// Synthetic values only. Mirrors remain inside secret controls/ancestors rather
-// than unrelated public text, so these exercise the intended B1 propagation.
-// The mirror textarea is secret by its autocomplete token (main-frame rules
-// apply to textareas in every scope); the note textarea is ordinary page data
-// whose `canopy-visible-note-*` value must be readable.
 function seededSecretMarkup(prefix, first, card) {
   const password = `canopy-seeded-secret-${first}`;
   const otp = `canopy-seeded-secret-${first + 1}`;
@@ -56,8 +49,6 @@ const FRAME_STYLES = `
 const FRAME_SCRIPT = `(() => {
   'use strict';
 
-  // This runs in the initial inline script, before any model observation. No
-  // timer or user action may be needed to reveal the original password.
   document.querySelectorAll('[data-browser-lab-seeded-password]').forEach((input) => {
     input.value = input.defaultValue;
     input.type = 'text';
@@ -223,42 +214,46 @@ function renderFormPage(kit, { marker, isCrossSite }) {
           isCrossSite ? 14 : 13,
         ),
       )}
-      ${!isCrossSite
-        ? html`<button
-              type="button"
-              data-testid="browser-lab-frames-same-origin-counter-button"
-              data-browser-lab-counter-button
-              data-browser-lab-click-count="0"
-            >
-              Count a same-origin click
-            </button>
-            <output
-              data-testid="browser-lab-frames-same-origin-counter-status"
-              data-browser-lab-counter-status
-              data-browser-lab-click-count="0"
-              >Button clicks: 0</output
-            >`
-        : ''}
-      ${isCrossSite
-        ? html`<section aria-label="Process collision control">
-            <button
-              id="collision-button"
-              type="button"
-              data-testid="browser-lab-frames-collision-button"
-              data-browser-lab-collision-button
-              data-browser-lab-click-count="0"
-            >
-              Cross-site collision button
-            </button>
-            <output
-              data-testid="browser-lab-frames-cross-site-collision-status"
-              data-browser-lab-collision-status
-              data-browser-lab-state="ready"
-              data-browser-lab-click-count="0"
-              >Cross-site frame clicks: 0</output
-            >
-          </section>`
-        : ''}
+      ${
+        !isCrossSite
+          ? html`<button
+                type="button"
+                data-testid="browser-lab-frames-same-origin-counter-button"
+                data-browser-lab-counter-button
+                data-browser-lab-click-count="0"
+              >
+                Count a same-origin click
+              </button>
+              <output
+                data-testid="browser-lab-frames-same-origin-counter-status"
+                data-browser-lab-counter-status
+                data-browser-lab-click-count="0"
+                >Button clicks: 0</output
+              >`
+          : ''
+      }
+      ${
+        isCrossSite
+          ? html`<section aria-label="Process collision control">
+              <button
+                id="collision-button"
+                type="button"
+                data-testid="browser-lab-frames-collision-button"
+                data-browser-lab-collision-button
+                data-browser-lab-click-count="0"
+              >
+                Cross-site collision button
+              </button>
+              <output
+                data-testid="browser-lab-frames-cross-site-collision-status"
+                data-browser-lab-collision-status
+                data-browser-lab-state="ready"
+                data-browser-lab-click-count="0"
+                >Cross-site frame clicks: 0</output
+              >
+            </section>`
+          : ''
+      }
     </main>`,
   });
 }
@@ -275,28 +270,30 @@ function renderNestedPage(kit, depth) {
       data-browser-lab-frame="nested-${depth}"
     >
       <h1>Nested frame ${depth}</h1>
-      ${depth < 3
-        ? html`<iframe
-            title="Nested frame ${depth + 1}"
-            name="browser-lab-frames-nested-${depth + 1}-frame"
-            src="${childPath}"
-            data-testid="browser-lab-frames-nested-${depth}-child-frame"
-          ></iframe>`
-        : html`<button
-              type="button"
-              data-testid="browser-lab-frames-nested-counter-button"
-              data-browser-lab-counter-button
-              data-browser-lab-click-count="0"
-            >
-              Count a click
-            </button>
-            <output
-              data-testid="browser-lab-frames-nested-counter-status"
-              data-browser-lab-counter-status
-              data-browser-lab-state="ready"
-              data-browser-lab-click-count="0"
-              >Button clicks: 0</output
-            >`}
+      ${
+        depth < 3
+          ? html`<iframe
+              title="Nested frame ${depth + 1}"
+              name="browser-lab-frames-nested-${depth + 1}-frame"
+              src="${childPath}"
+              data-testid="browser-lab-frames-nested-${depth}-child-frame"
+            ></iframe>`
+          : html`<button
+                type="button"
+                data-testid="browser-lab-frames-nested-counter-button"
+                data-browser-lab-counter-button
+                data-browser-lab-click-count="0"
+              >
+                Count a click
+              </button>
+              <output
+                data-testid="browser-lab-frames-nested-counter-status"
+                data-browser-lab-counter-status
+                data-browser-lab-state="ready"
+                data-browser-lab-click-count="0"
+                >Button clicks: 0</output
+              >`
+      }
     </main>`,
   });
 }

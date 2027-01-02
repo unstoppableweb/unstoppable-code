@@ -10,7 +10,6 @@ import * as installContext from './skill-install-context';
 import * as proto from './skill-host-responder-protocol';
 import * as adm from './skill-remove-admissions';
 
-/* CAN-9911 (S2c): Context, uninstall, and receipt responder handlers (S2a+S2b). */
 export interface SkillHostContextDeps {
   readonly lanes?: Partial<typeof lanes>;
   readonly installContext?: Partial<typeof installContext>;
@@ -111,7 +110,6 @@ export async function handleSkillHostContextRequest(
     case 'prepareSkillUninstall': {
       live();
       const { localId, context, admission } = req.params;
-      // Proven-peer daemon assigns parentId server-side for the serialized remove.
       const snap = adm.bindSkillRemoveAdmissionParent(
         localId,
         parentId,

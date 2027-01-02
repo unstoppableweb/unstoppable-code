@@ -4,10 +4,6 @@ import {
   type ShareAccess,
 } from '@canopy/ui-app/sharing';
 
-/**
- * A team or organization share's access, from its stored ids and names. A
- * share stored without its id is still shared: it keeps a generic audience.
- */
 export function scopedShareAccess(share: {
   readonly scope: 'team' | 'organization' | 'private' | 'public';
   readonly teamId?: string;

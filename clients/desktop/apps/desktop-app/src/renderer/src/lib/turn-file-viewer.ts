@@ -9,7 +9,6 @@ import { useStandaloneChatStore } from '@/stores/standaloneChatStore';
 import { isCoworkChatTarget } from '@/lib/cowork';
 import { dismissPageLikeViewers } from '@/lib/dismissPageLikeViewers';
 
-/** User activation must reveal the owner, even when main is on another page. */
 export async function revealTurnFileTarget(
   target: ShowFilesWorkspaceTarget,
 ): Promise<void> {
@@ -37,7 +36,6 @@ export async function revealTurnFileTarget(
   }
 }
 
-/** Subscribe only while a viewer is open; remove the listener before notifying. */
 export function onTurnFileViewerClosed(
   target: ShowFilesWorkspaceTarget,
   opened: ShowFilesRendererFileResult | undefined,

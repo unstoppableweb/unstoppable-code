@@ -62,7 +62,6 @@ function diagnosticField(error: unknown, field: string): string | undefined {
 }
 
 function recoveryDiagnostic(error: unknown): string {
-  // Node/Jest errors can cross realms; read validated fields, not instanceof Error.
   const message =
     typeof error === 'string' ? error : diagnosticField(error, 'message');
   const limit = 1024;
@@ -102,25 +101,6 @@ function blockingFileIssues(issues: readonly W5FileIssue[]): W5FileIssue[] {
     );
 }
 
-/**
- * Transaction-qualified pre-Cut-B source recovery (no UI/flip gate or destination startup).
- * Preconditions: migration coordination and targeted cold proof are held by the
- * worker-issued qualification; source is the canonical private original root;
- * workerEntry is dist/core-daemon/w5-commit-log-worker.js built by
- * pnpm run dev:core-daemon, or its matching packaged equivalent.
- * Qualification is rechecked before/after recovery and at W5 worker admission,
- * and revoked before migration coordination releases;
- * W5 retains startup/lifetime/endpoint, cohort and recovery-writer exclusion.
- * Outcomes: settled, or nothing-to-settle for a root with no owned W5 history.
- * Refusals: recovery-required for lost qualification, aliased W5/workspaces,
- * history without a log, aliased/nonregular/foreign/linked log or SQLite sidecars,
- * missing worker, W5 exclusion/recovery failures, remaining
- * commits/reservations, owned-state file issues, unfinished/unreadable lifecycle journals or log issues.
- * unsupported-layout refuses nonprivate source permissions; investigate ownership
- * rather than blindly repairing permissions.
- * Recovery: preserve the ORIGINAL root and journal; use teammate-assisted offline
- * W5 diagnosis there, then retry migration while cold. Never rerun uncertain effects.
- */
 export async function settleInternalRootW5(
   source: string,
   workerEntry: string,
@@ -217,7 +197,6 @@ export async function settleInternalRootW5(
           `Internal-root migration: carrying inert archive ${JSON.stringify({ workspace: record.workspaceId, worktree: record.worktreeId, group, lastDone: record.steps.filter((step) => step.state === 'done').slice(-1)[0]?.phase ?? '(none)' })} unchanged except destination owner projection.\n`,
         );
     }
-    // A never-indexed root is valid; absent W5 infrastructure needs no worker.
     const fileIssues = blockingFileIssues([
       ...diagnosis.files,
       ...journals.issues,
@@ -249,11 +228,9 @@ export async function settleInternalRootW5(
         `W5 history exists without its log [${boundedDiagnostics(history.map((name) => `w5/${name}`))}]. Retain the original root and use W5 offline diagnosis.`,
       );
     await qualification.assertHeld();
-    return 'nothing-to-settle'; // No worker or W5 infrastructure for opaque files alone.
+    return 'nothing-to-settle';
   }
   try {
-    // Pre-Cut-A roots may contain W5 history but no daemon runtime yet. This is
-    // W5 settlement infrastructure, created only under B's cold qualification.
     await qualification.assertHeld();
     const runtime = join(source, 'runtime');
     if (!(await statIfPresent(runtime))) {
@@ -341,7 +318,6 @@ export async function settleInternalRootW5(
     );
     if (result.mode !== 'reopen') throw new Error('Unexpected recovery result');
     const diagnosis = result.diagnosis;
-    // Opaque artifacts are copied, never adopted as W5-owned state.
     warnUnindexedWorkspaceFolders(diagnosis);
     const journals = await inspectDestructiveJournals(source);
     const unfinished: Array<(typeof journals.records)[number]> = [];
@@ -384,7 +360,6 @@ export async function settleInternalRootW5(
     return 'settled';
   } catch (error) {
     if (error instanceof InternalRootMigrationRefused) throw error;
-    // Offline diagnosis needs the actual failure; exclusion still refuses closed.
     const detail =
       error instanceof W5MaintenanceRefusedError
         ? `W5 source maintenance refused (${error.reason})${error.operationError === undefined ? '' : `: ${recoveryDiagnostic(error.operationError)}`}`

@@ -1,59 +1,15 @@
-/**
- * Chat ⇄ panel sync bridge — keeps the panel grid's per-entity chat/file
- * panels in lockstep with the chat store's tab list for the SELECTED
- * worktree, in both directions.
- *
- * Like the persistence bridge, this deliberately lives OUTSIDE the stores:
- * `panelLayoutStore` stays a pure grid model and `chatStore` stays
- * panel-agnostic; the bridge subscribes to both and reconciles.
- *
- * chatStore → panels (selected worktree only):
- * - a chat/file tab with no bound panel (`findPanelByInstanceKey`) is
- *   materialized via `addTab` into the most-recently-used group that already
- *   holds a chat-kind panel (else the active group);
- * - a panel whose bound chat/file tab vanished is closed (`closeTab`);
- * - title drift is pushed through `updateTabInstanceTitle`;
- * - a chat tab that joins while another chat tab stays active (created in
- *   the background, e.g. by an agent with `preserveActiveTab`) is added
- *   without taking its group's selection;
- * - a chat-side `activeTabId` change selects AND focuses the matching panel;
- *   the FIRST sweep for a worktree (hydration) instead re-activates the
- *   chat-active tab within its group only (`selectTab` with `focus: false`),
- *   so a restored layout's persisted active group is never clobbered. A
- *   group whose restored selection is an unbound panel (a Browser, say) keeps
- *   it: the chat side cannot record that selection, so it must not undo it.
- *
- * panels → chatStore:
- * - the active panel of the active group being chat/file-bound and differing
- *   from the chat store's `activeTabId` switches the chat store's active tab
- *   (the same `switchTab` action ChatTabBar's tab click dispatches);
- * - sync-aware File-panel close controls begin the backing File-tab close
- *   before removing the panel, so a close cannot race the binding snapshot;
- * - a chat/file-bound panel REMOVED from a worktree's layout family while
- *   its chatStore tab still exists closes the chat tab via the same
- *   `closeTab` action ChatTabBar's close button dispatches (all of that
- *   action's guards — dirty-file save-then-close, streaming-chat protection —
- *   apply; a declined close re-materializes the panel on the next
- *   reconcile).
- *
- * Reconciliation model: both subscriptions schedule ONE microtask sweep
- * (never reconcile synchronously inside a store commit — multi-commit store
- * operations like pull-out/merge-back would otherwise be observed mid-move),
- * and a module-level `syncing` flag guards both directions against
- * recursion: mutations the sweep itself dispatches re-enter the
- * subscriptions synchronously and are ignored, with post-sweep snapshots
- * taken from the settled state so nothing echoes.
- *
- * Instance-less legacy chat/file panels are NOT bound to a chat tab and are
- * left alone in both directions. (The default layout no longer seeds one —
- * its chat group is seeded with the active chat tab's binding, or empty —
- * so these only exist transiently in pre-rework in-memory layouts.)
- */
 import { checkArchiveSchedules } from '@/lib/archive-schedule-warning';
+import { desktopFileSessionController } from '@/lib/file-viewer/desktop-file-session-controller';
 import { activeChatSelection } from '@/stores/chat/active-chat-selection';
+import { awaitingFirstDesktopChatList } from '@/stores/chat/slices/revisioned';
+import { onlyStreamedChatContentChanged } from '@/stores/chat/streamed-content-change';
+import { isPristineChatTab } from '@/stores/chat/tab-utils';
 import { useChatStore, type ChatTab } from '@/stores/chatStore';
 import { usePanelWindowsStore } from '@/stores/panelWindowsStore';
 import {
+  forgetClosedLayoutChoice,
+  getLayoutChoice,
+  hasAttentionLandingPanelTarget,
   hasPendingAttentionLanding,
   takeAttentionLandingPanelTarget,
 } from '@/stores/chat/attention-landing-intent';
@@ -78,6 +34,8 @@ import {
   type ChatTabPanelSeed,
 } from './chat-panel-binding';
 import { getWorkspaceLayoutMode } from '@/stores/workspaceLayoutModeStore';
+import { collapseHiddenWorkGroup } from './bot-work-panel';
+import { DEFAULT_CHAT_GROUP_ID } from './panel-group-ids';
 import {
   ensureMinimalDestination,
   removeMinimalDestinationProbe,
@@ -102,52 +60,20 @@ import {
 import { schedulePanelGroupFocus } from './panel-focus';
 import { subscribeFilePanelOpen } from './file-panel-open-intent';
 
-// ---------------------------------------------------------------------------
-// Module state
-// ---------------------------------------------------------------------------
-
-/** Loop guard: mutations dispatched by the sweep never re-schedule a sweep. */
 let syncing = false;
 let pendingSweep = false;
+let lastSweepSettled = false;
 let installed = false;
 let unsubscribeChat: (() => void) | null = null;
 let unsubscribePanels: (() => void) | null = null;
-/**
- * Per-worktree binding snapshot from the END of the last sweep:
- * `worktreeKey → (instanceKey → bound chat tab id)` across the layout
- * family. Panels present here but missing from the live layouts were closed
- * on the panel side and propagate to `chatStore.closeTab`.
- */
 let lastFamilyBindings = new Map<string, Map<string, string>>();
-/** Chat-side `activeTabId` per worktree at the end of the last sweep. */
 const lastChatActiveTabId = new Map<string, string | null>();
-/**
- * The last chat-kind tab (never a file) the chat side had active per
- * worktree. Opening a file makes the file the chat-side active tab before the
- * sweep runs, so this is what documents-group placement anchors beside.
- */
 const lastActiveChatKindTabId = new Map<string, string>();
 const pendingFileOpenIntents = new Map<string, string>();
 let unsubscribeFileOpen: (() => void) | null = null;
-/** Panel-side active bound tab id per worktree at the end of the last sweep. */
 const lastPanelActiveTabId = new Map<string, string | null>();
-/**
- * Chat tab ids whose panel was in a COLLAPSED group at the end of the last
- * sweep. Used to (1) feed `chatStore.setHiddenChatTabIds` for unread
- * eligibility and (2) detect reveal (collapsed → expanded) so the revealed,
- * still-active chat is marked read.
- */
+const lastActivePanelId = new Map<string, string | null>();
 let lastHiddenChatTabIds = new Set<string>();
-/**
- * One-shot placement hints for freshly opened file tabs:
- * - `beside-chat`: place in a chat panel's sibling group to the right
- *   (files opened from a chat: mentions, show_files, diff summaries);
- * - `file-sibling`: place in the SAME group as an existing file tab's
- *   panel, immediately after it (files opened from within a file tab's
- *   embedded tree or breadcrumb).
- * Existing files keep their panel identity. On documents-group surfaces an
- * activating hint also restores its chat anchor and repairs chat-group placement.
- */
 type FilePanelPlacementHint =
   | {
       readonly kind: 'beside-chat';
@@ -158,57 +84,12 @@ type FilePanelPlacementHint =
 
 const pendingFilePanelPlacements = new Map<string, FilePanelPlacementHint>();
 
-/** The chat that owns the content tab at `location` (see `panel-chat-scope`). */
-function panelChatScope(
-  location: { layoutKey: string; groupId: string; panelId: string } | null,
-): string | undefined {
-  if (location === null) return undefined;
-  return usePanelLayoutStore
-    .getState()
-    .layouts[
-      location.layoutKey
-    ]?.groups[location.groupId]?.tabs.find((tab) => tab.panelId === location.panelId)
-    ?.chatScope;
-}
-
-/**
- * The chat a file opened through `hint` belongs to: the chat it opened beside,
- * or the chat of the file it opened from. Every placement path, fallbacks
- * included, passes it on, so the file never lands in whichever chat happens
- * to be selected.
- */
-function filePlacementChatScope(
-  worktreeKey: string,
-  hint: FilePanelPlacementHint | undefined,
-): string | undefined {
-  if (hint?.kind === 'beside-chat') return hint.originChatTabId;
-  if (hint?.kind === 'file-sibling') {
-    return panelChatScope(
-      findPanelByInstanceKey(worktreeKey, `file-diff:${hint.originFileTabId}`),
-    );
-  }
-  return undefined;
-}
-/**
- * Chat tab ids whose panel was removed while their backing chat is still being
- * closed. `chatStore.closeTab` archives a chat with history over an async IPC
- * round-trip, so the old tab lingers in the chat list for a beat after its
- * panel is gone. Without this guard the reconcile sweep would re-materialize a
- * panel for that still-present, now-unbound chat until the archive resolves.
- * Each suppression is released when the chat leaves the store, becomes active
- * again, or a bounded timeout elapses after a failed async archive/cancel.
- */
 const REPLACEMENT_CLOSE_SUPPRESSION_MS = 10_000;
 const chatTabsAwaitingReplacementClose = new Map<
   string,
   ReturnType<typeof setTimeout>
 >();
 
-// ---------------------------------------------------------------------------
-// Helpers
-// ---------------------------------------------------------------------------
-
-/** Splits a `${projectId}/${worktreeId}` key (ids can't contain `/`). */
 function splitWorktreeKey(worktreeKey: string): {
   projectId: string;
   worktreeId: string;
@@ -220,7 +101,6 @@ function splitWorktreeKey(worktreeKey: string): {
   };
 }
 
-/** The chatStore tab id a panel descriptor is bound to, or `null`. */
 function boundChatTabId(
   tab: Pick<PanelTabDescriptor, 'kind' | 'instance'>,
 ): string | null {
@@ -233,7 +113,6 @@ function boundChatTabId(
   return null;
 }
 
-/** All live layout keys of `worktreeKey`'s family (main + aux layouts). */
 function familyLayoutKeys(
   layouts: Record<string, WorktreePanelLayout>,
   worktreeKey: string,
@@ -244,7 +123,6 @@ function familyLayoutKeys(
   );
 }
 
-/** `ownerWorktreeKey → (instanceKey → bound chat tab id)` for bound panels. */
 function collectBindingsByOwner(
   layouts: Record<string, WorktreePanelLayout>,
 ): Map<string, Map<string, string>> {
@@ -268,12 +146,6 @@ function collectBindingsByOwner(
   return byOwner;
 }
 
-/**
- * Why `chatStore.closeTab` would refuse to close this chat (its turn is active
- * or its delegates are live), or `null`. The same shared predicate the store
- * uses, so the panel bridge never removes or replaces a panel whose backing
- * chat cannot actually close.
- */
 function chatCloseBlocker(
   tab: ChatTab,
   ownerKey: string,
@@ -286,10 +158,28 @@ function isUncloseableActiveChat(tab: ChatTab, ownerKey: string): boolean {
   return chatCloseBlocker(tab, ownerKey) !== null;
 }
 
-/**
- * The close blocker for a chat-bound panel tab in `layoutKey`'s family, or
- * `null` for unbound/non-chat panels and closeable chats.
- */
+export function unplacedChatStarter(worktreeKey: string): ChatTab | undefined {
+  const state = useChatStore.getState();
+  const tabs = state.worktreeChats[worktreeKey]?.tabs;
+  if (tabs?.length !== 1) return undefined;
+  const tab = tabs[0];
+  const layout = usePanelLayoutStore.getState().layouts[worktreeKey];
+  if (
+    !layout ||
+    layout.groups[DEFAULT_CHAT_GROUP_ID] ||
+    getWorkspaceLayoutMode(worktreeKey) !== 'advanced' ||
+    !isPristineChatTab(tab, state) ||
+    tab.customTitle ||
+    isUncloseableActiveChat(tab, worktreeKey) ||
+    findPanelByInstanceKey(
+      worktreeKey,
+      getPanelInstanceKey(chatTabToPanelSeed(tab)),
+    ) !== null
+  )
+    return undefined;
+  return tab;
+}
+
 function panelChatCloseBlocker(
   layoutKey: string,
   panelTab: Pick<PanelTabModel, 'kind' | 'instance'>,
@@ -300,17 +190,12 @@ function panelChatCloseBlocker(
   const ownerKey = getAuxPanelLayoutOwnerKey(layoutKey) ?? layoutKey;
   const chatTab = useChatStore
     .getState()
-    .worktreeChats[
-      ownerKey
-    ]?.tabs.find((candidate) => candidate.id === chatTabId);
+    .worktreeChats[ownerKey]?.tabs.find(
+      (candidate) => candidate.id === chatTabId,
+    );
   return chatTab ? chatCloseBlocker(chatTab, ownerKey) : null;
 }
 
-/**
- * Refuses a panel close whose bound chat is busy, before anything is removed.
- * Returns true when the close must not proceed (and says why when delegates
- * are the reason).
- */
 function refuseBusyChatPanelClose(
   layoutKey: string,
   groupId: string,
@@ -318,9 +203,9 @@ function refuseBusyChatPanelClose(
 ): boolean {
   const panelTab = usePanelLayoutStore
     .getState()
-    .layouts[
-      layoutKey
-    ]?.groups[groupId]?.tabs.find((candidate) => candidate.panelId === panelId);
+    .layouts[layoutKey]?.groups[groupId]?.tabs.find(
+      (candidate) => candidate.panelId === panelId,
+    );
   if (!panelTab) return false;
   const blocker = panelChatCloseBlocker(layoutKey, panelTab);
   notifyCloseBlocked([blocker]);
@@ -344,11 +229,6 @@ function suppressReplacementClose(chatTabId: string): void {
   chatTabsAwaitingReplacementClose.set(chatTabId, timeout);
 }
 
-/**
- * Suppress every closeable chat panel targeted by a panel-side batch close.
- * This also covers Close Others/Left/Right, where an untargeted chat survives
- * and the final-chat replacement path intentionally has nothing to preserve.
- */
 function suppressClosingChatPanels(
   layoutKey: string,
   groupId: string,
@@ -372,10 +252,14 @@ function suppressClosingChatPanels(
   }
 }
 
-/**
- * Preserve chat panels that the chat store would refuse to close while still
- * allowing the rest of a panel-side batch close to proceed.
- */
+export function canBatchClosePanelTab(
+  tab: Pick<PanelTabModel, 'kind' | 'instance'>,
+): boolean {
+  if (tab.kind !== 'file-diff') return true;
+  const fileTabId = tab.instance?.fileTabId;
+  return !fileTabId || !desktopFileSessionController.isDirty(fileTabId);
+}
+
 function filterCloseablePanelIds(
   layoutKey: string,
   groupId: string,
@@ -391,6 +275,12 @@ function filterCloseablePanelIds(
   const protectedPanelIds = new Set<string>();
   const targetBlockers: ChatCloseBlocker[] = [];
   for (const panelTab of group.tabs) {
+    if (panelTab.kind === 'file-diff') {
+      if (!canBatchClosePanelTab(panelTab)) {
+        protectedPanelIds.add(panelTab.panelId);
+      }
+      continue;
+    }
     if (panelTab.kind !== 'chat') continue;
     const chatTabId = panelTab.instance?.chatTabId;
     if (!chatTabId) continue;
@@ -401,18 +291,11 @@ function filterCloseablePanelIds(
       if (targets.has(panelTab.panelId)) targetBlockers.push(blocker);
     }
   }
-  // One notice for the whole gesture.
   notifyCloseBlocked(targetBlockers);
 
   return panelIds.filter((panelId) => !protectedPanelIds.has(panelId));
 }
 
-/**
- * If this close would remove the final chat panel from an emptied group,
- * replace that panel descriptor in place with a fresh chat first. This keeps
- * the group's exact grid node (including collapse/maximize state) alive while
- * the normal panels → chat reconciliation closes the old chat tab.
- */
 function preserveGroupForLastChatClose(
   layoutKey: string,
   groupId: string,
@@ -442,8 +325,6 @@ function preserveGroupForLastChatClose(
         if (familyKey === layoutKey && targets.has(tab.panelId)) {
           closingChats.push(tab);
         } else {
-          // Another chat panel survives elsewhere in the layout family, so
-          // the normal close path cannot strand the worktree without one.
           return true;
         }
       }
@@ -467,17 +348,15 @@ function preserveGroupForLastChatClose(
   });
   if (closingChatTabs.length !== closingChatTabIds.length) return true;
 
-  // A streaming / queued / pending-plan-exit chat cannot be closed
-  // (`chatStore.closeTab` refuses it). Replacing its panel would spawn a fresh
-  // chat while the running one lingered invisibly, so leave everything in place
-  // and treat the close as a no-op — the same outcome the chat store enforces.
   if (closingChatTabs.some((tab) => isUncloseableActiveChat(tab, ownerKey))) {
     return false;
   }
 
   const tabsBefore = new Set(ownerTabs.map((tab) => tab.id));
 
-  useChatStore.getState().createTab({ projectId, worktreeId });
+  useChatStore
+    .getState()
+    .createTab({ projectId, worktreeId, automaticReplacement: true });
   const createdTab = (
     useChatStore.getState().worktreeChats[ownerKey]?.tabs ?? []
   ).find((tab) => tab.kind !== 'file' && !tabsBefore.has(tab.id));
@@ -489,34 +368,15 @@ function preserveGroupForLastChatClose(
     .getState()
     .replaceTab(layoutKey, groupId, replacementTarget.panelId, seed);
   if (!replaced) {
-    // Do not leave an unexpected extra chat behind if the layout changed
-    // between the snapshots above. The original panel remains untouched.
     useChatStore.getState().closeTab(createdTab.id, { projectId, worktreeId });
     return false;
   }
-  // The old chat's panel is gone; the reconcile sweep will close its backing
-  // chat tab (archiving it if it has history). Suppress re-materialization of
-  // that tab while the async close is in flight so it does not flash back into
-  // the layout beside the fresh chat.
   for (const closingChatTabId of closingChatTabIds) {
     suppressReplacementClose(closingChatTabId);
   }
   return true;
 }
 
-/**
- * Starts a bound file tab's authoritative close before its panel disappears.
- *
- * Panel-only closing normally relies on the previous reconciliation snapshot
- * to discover which backing tab vanished. A newly materialized file panel can
- * be closed before that snapshot settles, in which case the still-live file
- * tab is interpreted as missing a panel and gets appended again. Dispatching
- * the file-tab close first removes that ordering dependency.
- *
- * A dirty file (or an autosave still in flight) deliberately remains present
- * without a `closingChatTabs` marker. In that case leave the panel in place so
- * the save/discard guard owns the rest of the flow.
- */
 function startBoundFileTabClose(
   layoutKey: string,
   groupId: string,
@@ -524,9 +384,9 @@ function startBoundFileTabClose(
 ): boolean {
   const panelTab = usePanelLayoutStore
     .getState()
-    .layouts[
-      layoutKey
-    ]?.groups[groupId]?.tabs.find((candidate) => candidate.panelId === panelId);
+    .layouts[layoutKey]?.groups[groupId]?.tabs.find(
+      (candidate) => candidate.panelId === panelId,
+    );
   if (panelTab?.kind !== 'file-diff') return true;
 
   const fileTabId = panelTab.instance?.fileTabId;
@@ -571,7 +431,6 @@ function checkPanelArchiveSchedules(
       ? [tab.instance.chatTabId]
       : [],
   );
-  // A popped-out group's close shows its warning in that window.
   const auxWindow = Object.values(
     usePanelWindowsStore.getState().auxWindows,
   ).find((record) => record.layoutKey === layoutKey);
@@ -586,16 +445,12 @@ function checkPanelArchiveSchedules(
   );
 }
 
-/** Close one panel tab while preserving an emptied final-chat group in place. */
 export function closePanelTab(
   layoutKey: string,
   groupId: string,
   panelId: string,
   scheduleChecked = false,
 ): void {
-  // A busy chat (active turn or live delegates) stays open: refuse before the
-  // panel is removed rather than letting the sweep's refused close bring it
-  // back somewhere else.
   if (refuseBusyChatPanelClose(layoutKey, groupId, panelId)) return;
   if (
     !scheduleChecked &&
@@ -608,9 +463,9 @@ export function closePanelTab(
   if (!preserveGroupForLastChatClose(layoutKey, groupId, [panelId])) return;
   suppressClosingChatPanels(layoutKey, groupId, [panelId]);
   usePanelLayoutStore.getState().closeTab(layoutKey, groupId, panelId);
+  collapseHiddenWorkGroup(layoutKey, groupId);
 }
 
-/** Batch counterpart used by the panel tab context menu. */
 export function closePanelTabs(
   layoutKey: string,
   groupId: string,
@@ -636,25 +491,18 @@ export function closePanelTabs(
   usePanelLayoutStore
     .getState()
     .closeTabs(layoutKey, groupId, closeablePanelIds);
+  collapseHiddenWorkGroup(layoutKey, groupId);
 }
 
-/**
- * "Close group" for the desktop grids. A group holding a busy chat (active
- * turn or live delegates) stays: its other tabs close through
- * {@link closePanelTabs}, and the notice explains when delegates are why.
- */
 export function closePanelGroup(
   layoutKey: string,
   groupId: string,
-  /** The panels a schedule check already covered; absent: check them now. */
   checkedPanelIds?: readonly string[],
 ): void {
   const group =
     usePanelLayoutStore.getState().layouts[layoutKey]?.groups[groupId];
   if (!group) return;
   const panelIds = group.tabs.map((tab) => tab.panelId);
-  // A tab that joined the group during the check was never checked: close
-  // only the checked tabs, and leave it open.
   const checked =
     checkedPanelIds === undefined
       ? undefined
@@ -677,28 +525,16 @@ export function closePanelGroup(
     usePanelLayoutStore.getState().closeGroup(layoutKey, groupId);
     return;
   }
-  // `closePanelTabs` filters the busy chats out and raises the notice.
   if (checked === undefined) closePanelTabs(layoutKey, groupId, panelIds);
   else closePanelTabs(layoutKey, groupId, checked, true);
 }
 
-/**
- * Store-level backstop for group closes that do not route through
- * {@link closePanelGroup} (panel commands, App Advisor): busy chats keep their
- * group open.
- */
 function installPanelTabCloseGuard(): void {
   setPanelTabCloseGuard(
     (layoutKey, tab) => panelChatCloseBlocker(layoutKey, tab) !== null,
   );
 }
 
-/**
- * Chat-side closes (for example Cmd+W) replace the final panel during the
- * reconcile sweep. The chat store has already swapped its last tab for a
- * fresh fallback at this point, so pair that unbound fallback with the sole
- * stale chat panel instead of performing a topology-changing close + add.
- */
 function replaceOrphanedFinalChatPanel(
   worktreeKey: string,
   chatTabs: readonly ChatTab[],
@@ -748,12 +584,6 @@ function replaceOrphanedFinalChatPanel(
     );
 }
 
-/**
- * Where a chat/file panel that arrives on its own (a remote, delegated, or
- * forked chat, an opened file) goes, rather than from a gesture into a group:
- * the preferred group. `null` when the worktree has no layout or the
- * preferred group is unknown.
- */
 function placementGroupId(
   worktreeKey: string,
   preferredGroupId: string,
@@ -767,7 +597,6 @@ function placementGroupId(
     : null;
 }
 
-/** Chat tab ids bound to a panel that is currently in a COLLAPSED group. */
 function collectHiddenChatTabIds(
   layouts: Record<string, WorktreePanelLayout>,
 ): Set<string> {
@@ -788,10 +617,6 @@ function collectHiddenChatTabIds(
   return hidden;
 }
 
-/**
- * Places a fresh file panel in the same group as the origin file tab's
- * panel, directly after it — the `file-sibling` hint.
- */
 function materializeFilePanelAsSibling(
   worktreeKey: string,
   seed: ChatTabPanelSeed,
@@ -806,22 +631,17 @@ function materializeFilePanelAsSibling(
     return null;
   }
   const store = usePanelLayoutStore.getState();
-  // A sibling belongs to the same chat as the file it opened from.
-  const chatScope = panelChatScope(origin);
-  const scoped = chatScope === undefined ? {} : { chatScope };
   const panelId =
     store.addTab(origin.layoutKey, origin.groupId, seed.kind, {
       panelId: seed.panelId,
       title: seed.title,
       instance: seed.instance,
       ...(activate ? {} : { activate: false }),
-      ...scoped,
     }) ??
     store.addTab(origin.layoutKey, origin.groupId, seed.kind, {
       title: seed.title,
       instance: seed.instance,
       ...(activate ? {} : { activate: false }),
-      ...scoped,
     });
   if (panelId === null) {
     return null;
@@ -884,8 +704,6 @@ function materializeContentBesideChat(
     return null;
   }
 
-  // The panel belongs to the chat it opened beside, even while another chat
-  // is selected.
   const store = usePanelLayoutStore.getState();
   const layout = store.layouts[origin.layoutKey];
   if (!layout) {
@@ -901,7 +719,6 @@ function materializeContentBesideChat(
       panelId: seed.panelId,
       title: seed.title,
       instance: seed.instance,
-      chatScope: originChatTabId,
       ...(activate ? {} : { activate: false }),
     });
   }
@@ -911,7 +728,6 @@ function materializeContentBesideChat(
       panelId: seed.panelId,
       title: seed.title,
       instance: seed.instance,
-      chatScope: originChatTabId,
       activate: false,
     });
   }
@@ -928,7 +744,6 @@ function materializeContentBesideChat(
     panelId: seed.panelId,
     title: seed.title,
     instance: seed.instance,
-    chatScope: originChatTabId,
   });
   if (panelId === null) {
     rollbackCreatedChatSiblingGroup(origin.layoutKey, created);
@@ -937,14 +752,6 @@ function materializeContentBesideChat(
   return panelId;
 }
 
-// ---------------------------------------------------------------------------
-// Documents-group placement (Cowork Advanced layout)
-// ---------------------------------------------------------------------------
-
-/**
- * Whether `worktreeKey` opens files in a documents group beside its chat.
- * Minimal layout keeps routing files to its Side Panel.
- */
 function usesDocumentsGroup(worktreeKey: string): boolean {
   return (
     getWorkspaceLayoutMode(worktreeKey) !== 'minimal' &&
@@ -952,11 +759,6 @@ function usesDocumentsGroup(worktreeKey: string): boolean {
   );
 }
 
-/**
- * The chat a documents group opens beside: a live explicit origin first,
- * then the worktree's last active chat, then the layout's MRU chat panel.
- * An origin bound in an auxiliary layout of the family anchors there.
- */
 function resolveDocumentsAnchor(
   worktreeKey: string,
   originChatTabId: string | null,
@@ -985,7 +787,6 @@ function resolveDocumentsAnchor(
   return anchor === null ? null : { layoutKey: worktreeKey, anchor };
 }
 
-/** Focus the documents group in the window that actually renders it. */
 function focusDocumentsGroup(layoutKey: string, groupId: string): void {
   const auxiliary = findAuxWindowForLayout(layoutKey);
   if (auxiliary !== null && !auxiliary.childWindow.closed) {
@@ -996,11 +797,6 @@ function focusDocumentsGroup(layoutKey: string, groupId: string): void {
   }
 }
 
-/**
- * The reusable documents group beside `anchorGroupId`, else a new one split
- * to its right. A background open creates the group without taking the
- * focused group. `null` when no group can be created.
- */
 function ensureDocumentsGroup(
   layoutKey: string,
   anchorGroupId: string,
@@ -1026,10 +822,6 @@ function ensureDocumentsGroup(
   return { groupId: created.groupId, created };
 }
 
-/**
- * Re-selects the anchor chat in its own group without taking keyboard focus,
- * so a file or other chat selected there no longer covers the conversation.
- */
 function restoreAnchorChatSelection(
   layoutKey: string,
   anchor: ChatPanelAnchor,
@@ -1043,32 +835,21 @@ function restoreAnchorChatSelection(
   }
 }
 
-/** Whether a group holds a chat panel (the chat group, for placement). */
 function groupHoldsChat(layoutKey: string, groupId: string): boolean {
   return (
     usePanelLayoutStore
       .getState()
-      .layouts[
-        layoutKey
-      ]?.groups[groupId]?.tabs.some((tab) => tab.kind === 'chat') === true
+      .layouts[layoutKey]?.groups[groupId]?.tabs.some(
+        (tab) => tab.kind === 'chat',
+      ) === true
   );
 }
 
-/**
- * Outcome of placing a new file panel by the documents-group policy.
- * `failed` is a handled refusal: the caller must not fall back to the chat
- * group. `no-anchor` means the policy does not apply (no chat panel yet).
- */
 type DocumentsPlacement =
   | { readonly kind: 'placed'; readonly panelId: string }
   | { readonly kind: 'failed' }
   | { readonly kind: 'no-anchor' };
 
-/**
- * Places a new file panel beside its anchor chat. A `file-sibling` hint is
- * honored only while its origin file is outside every chat group; a stale
- * hint pointing into the chat group places by the documents rule instead.
- */
 function materializeFilePanelInDocumentsGroup(
   worktreeKey: string,
   seed: ChatTabPanelSeed,
@@ -1091,15 +872,7 @@ function materializeFilePanelInDocumentsGroup(
           seed,
           originFileTabId,
           activate,
-        )) ??
-    addFileTabToDocumentsGroup(
-      layoutKey,
-      anchor,
-      seed,
-      activate,
-      // Beside the chat it opened for, else the chat it is placed beside.
-      originChatTabId ?? anchor.chatTabId,
-    );
+        )) ?? addFileTabToDocumentsGroup(layoutKey, anchor, seed, activate);
   if (panelId === null) {
     return { kind: 'failed' };
   }
@@ -1109,7 +882,6 @@ function materializeFilePanelInDocumentsGroup(
   return { kind: 'placed', panelId };
 }
 
-/** The origin file of a `file-sibling` hint whose panel is outside chat groups. */
 function honoredSiblingOrigin(
   worktreeKey: string,
   hint: FilePanelPlacementHint | undefined,
@@ -1129,16 +901,11 @@ function honoredSiblingOrigin(
     : null;
 }
 
-/**
- * Adds the file tab to the documents group beside `anchor`, creating the
- * group when needed and rolling a created group back if the tab is refused.
- */
 function addFileTabToDocumentsGroup(
   layoutKey: string,
   anchor: ChatPanelAnchor,
   seed: ChatTabPanelSeed,
   activate: boolean,
-  chatScope: string,
 ): string | null {
   const destination = ensureDocumentsGroup(layoutKey, anchor.groupId, activate);
   if (destination === null) {
@@ -1149,7 +916,6 @@ function addFileTabToDocumentsGroup(
     title: seed.title,
     instance: seed.instance,
     ...(activate ? {} : { activate: false }),
-    chatScope,
   };
   const panelId =
     store.addTab(layoutKey, destination.groupId, seed.kind, {
@@ -1162,13 +928,6 @@ function addFileTabToDocumentsGroup(
   return panelId;
 }
 
-/**
- * Explicitly opening an already materialized file: a panel still in a chat
- * group moves to the documents group instead of covering the conversation,
- * and the anchor chat is re-selected in its own group. A refused move keeps
- * both groups' visible content and reports failure; it must not reveal the
- * file over the conversation. The caller activates only a successful repair.
- */
 function repairFilePanelPlacement(
   worktreeKey: string,
   fileTabId: string,
@@ -1336,7 +1095,13 @@ function materializeChatPanelFromForkPlacement(
   return panelId;
 }
 
-/** Bound chat tab id of the active panel of a layout's active group. */
+function activeGroupPanelId(
+  layout: WorktreePanelLayout | undefined,
+): string | null {
+  if (!layout || layout.activeGroupId === null) return null;
+  return layout.groups[layout.activeGroupId]?.activePanelId ?? null;
+}
+
 function activeBoundTabId(
   layout: WorktreePanelLayout | undefined,
 ): string | null {
@@ -1353,11 +1118,6 @@ function activeBoundTabId(
   return tab !== undefined ? boundChatTabId(tab) : null;
 }
 
-/**
- * Whether `group`'s selected tab is a panel the chat side cannot select, such
- * as a Browser or terminal. Instance-less legacy chat/file panels do not
- * count: they are transient placeholders, never a user's restored selection.
- */
 function restoredActiveTabIsUnbound(
   group: WorktreePanelLayout['groups'][string],
 ): boolean {
@@ -1372,26 +1132,20 @@ function restoredActiveTabIsUnbound(
   );
 }
 
-// ---------------------------------------------------------------------------
-// The sweep
-// ---------------------------------------------------------------------------
-
 function runSweep(): void {
   syncing = true;
+  lastSweepSettled = false;
+  let settled = true;
   try {
     const panelState = usePanelLayoutStore.getState();
     const chatState = useChatStore.getState();
 
-    // ---- panels → chat: bound panels removed since the last sweep close
-    // their chat tabs (ChatTabBar's close action, all guards included).
     const bindingsNow = collectBindingsByOwner(panelState.layouts);
     for (const [ownerKey, previous] of Array.from(
       lastFamilyBindings.entries(),
     )) {
       const current = bindingsNow.get(ownerKey);
       if (!current) {
-        // The whole family was disposed (worktree archived/deleted); that is
-        // layout teardown, not tab-by-tab closing — leave the chats alone.
         continue;
       }
       for (const [instanceKey, chatTabId] of Array.from(previous.entries())) {
@@ -1407,35 +1161,25 @@ function runSweep(): void {
       }
     }
 
-    // ---- mounted-owner reconcile (chat → panels) + active-tab sync.
-    // The selected worktree remains an implicit owner for callers that mount
-    // the bridge before their grid. A page-like overlay (a recipient share)
-    // also reconciles through its registration below, so its standard panels
-    // stay scoped without changing global navigation state. Other mounted
-    // grids reconcile only while they are the selected worktree.
     const selections = new Map<
       string,
       { projectId: string; worktreeId: string }
     >();
-    // A paired computer's task open in this window (CAN-8042) is shown
-    // as the selected task is.
     const selected = activeChatSelection(chatState);
     if (selected) {
       selections.set(`${selected.projectId}/${selected.worktreeId}`, selected);
     }
     for (const selection of Array.from(selections.values())) {
       const worktreeKey = `${selection.projectId}/${selection.worktreeId}`;
-      if (hasPendingAttentionLanding(worktreeKey)) continue;
+      if (hasPendingAttentionLanding(worktreeKey)) {
+        settled = false;
+        continue;
+      }
       const layoutBefore = panelState.layouts[worktreeKey];
-      // Both sides must be hydrated: reconciling against a not-yet-loaded
-      // chat list would treat every restored bound panel as orphaned and
-      // close it. The chat subscription re-schedules once tabs load.
       if (
         layoutBefore !== undefined &&
         chatState.worktreeChats[worktreeKey] !== undefined
       ) {
-        // Pre-mutation deltas for the bidirectional active-tab sync: which
-        // SIDE changed since the last settled sweep decides the direction.
         const chatActiveBefore =
           chatState.worktreeChats[worktreeKey]?.activeTabId ?? null;
         const landingDrive =
@@ -1451,11 +1195,21 @@ function runSweep(): void {
         const panelActiveChanged =
           seenBefore &&
           panelActiveBefore !== (lastPanelActiveTabId.get(worktreeKey) ?? null);
+        const lastActivePanel = lastActivePanelId.get(worktreeKey) ?? null;
+        const activePanelLeft =
+          lastActivePanel !== null &&
+          !Object.values(layoutBefore.groups).some((group) =>
+            group.tabs.some((tab) => tab.panelId === lastActivePanel),
+          );
 
-        // (a) panels whose bound chat/file tab vanished → close the panel.
         const chatTabs =
           useChatStore.getState().worktreeChats[worktreeKey]?.tabs ?? [];
-        replaceOrphanedFinalChatPanel(worktreeKey, chatTabs);
+        const awaitingFirstList = awaitingFirstDesktopChatList(
+          worktreeKey,
+          chatState.chatStateSync[worktreeKey],
+        );
+        if (!awaitingFirstList)
+          replaceOrphanedFinalChatPanel(worktreeKey, chatTabs);
         const chatTabIds = new Set(chatTabs.map((tab) => tab.id));
         for (const layoutKey of familyLayoutKeys(
           usePanelLayoutStore.getState().layouts,
@@ -1466,7 +1220,11 @@ function runSweep(): void {
           for (const [groupId, group] of Object.entries(layout.groups)) {
             for (const tab of group.tabs) {
               const bound = boundChatTabId(tab);
-              if (bound !== null && !chatTabIds.has(bound)) {
+              if (
+                !awaitingFirstList &&
+                bound !== null &&
+                !chatTabIds.has(bound)
+              ) {
                 usePanelLayoutStore
                   .getState()
                   .closeTab(layoutKey, groupId, tab.panelId);
@@ -1475,16 +1233,11 @@ function runSweep(): void {
           }
         }
 
-        // (b) chat/file tabs with no bound panel → materialize one.
         const addedInstanceKeys = new Set<string>();
         const documentsGroup = usesDocumentsGroup(worktreeKey);
         const requestedFileTabId = pendingFileOpenIntents.get(worktreeKey);
         pendingFileOpenIntents.delete(worktreeKey);
-        // Origins of already-open files explicitly reopened this sweep, read
-        // before their one-shot hints are dropped below.
         const reopenedFileOrigins = new Map<string, string | null>();
-        // Files open beside a chat, so a chat still awaiting its panel is
-        // materialized before the files that anchor beside it.
         const materializeOrder = documentsGroup
           ? [
               ...chatTabs.filter((tab) => tab.kind !== 'file'),
@@ -1492,26 +1245,13 @@ function runSweep(): void {
             ]
           : chatTabs;
         for (const tab of materializeOrder) {
-          // A panel-initiated close removes the panel before the chat store's
-          // authoritative archive/cancel request completes. Do not interpret
-          // that intentional gap as a missing panel to recreate: addTab would
-          // focus it, producing a visible close/reopen/unread/archive bounce.
-          // A failed request clears this marker while leaving the chat live,
-          // so the next sweep restores the panel for a safe retry.
           if (
             useChatStore.getState().closingChatTabs[worktreeKey]?.has(tab.id)
           ) {
             continue;
           }
 
-          // A chat replaced in place is intentionally panel-less until its
-          // async close removes it from the store; skip it so it is not shown
-          // again beside the fresh chat that took its slot.
           if (chatTabsAwaitingReplacementClose.has(tab.id)) {
-            // A queued placeholder can start, or another live-state transition
-            // can make the chat uncloseable, while cancellation is in flight.
-            // Restore its panel immediately so monitoring and stop controls are
-            // never hidden behind the pending replacement close.
             if (isUncloseableActiveChat(tab, worktreeKey)) {
               releaseReplacementCloseSuppression(tab.id);
             } else {
@@ -1520,10 +1260,6 @@ function runSweep(): void {
           }
           const seed = chatTabToPanelSeed(tab);
           const instanceKey = getPanelInstanceKey(seed);
-          // Only the chat-active tab is selected as its panel materializes. A
-          // chat that arrives on its own (a hook, automation, or agent) gets a
-          // place without moving the user's tab or focused group, including
-          // when the user comes back to a worktree it was added to.
           const activate =
             tab.id ===
             useChatStore.getState().worktreeChats[worktreeKey]?.activeTabId;
@@ -1545,6 +1281,8 @@ function runSweep(): void {
           }
           const layout = usePanelLayoutStore.getState().layouts[worktreeKey];
           if (!layout) break;
+          if (!landingDrive && tab === unplacedChatStarter(worktreeKey))
+            continue;
           if (tab.kind === 'file' && documentsGroup) {
             const placement = materializeFilePanelInDocumentsGroup(
               worktreeKey,
@@ -1560,16 +1298,12 @@ function runSweep(): void {
               continue;
             }
             if (placement.kind === 'failed') {
-              // Never fall back into the chat group. Close the file tab that
-              // found no place, so no panel-less tab retries placement on
-              // every sweep.
               useChatStore.getState().closeTab(tab.id, {
                 projectId: selection.projectId,
                 worktreeId: selection.worktreeId,
               });
               continue;
             }
-            // No chat to anchor beside: the existing placement applies.
           }
           const minimalDestination =
             getWorkspaceLayoutMode(worktreeKey) === 'minimal'
@@ -1581,24 +1315,6 @@ function runSweep(): void {
           const preferredGroupId =
             minimalDestination ?? pickContentTargetGroupId(layout);
           if (preferredGroupId === null) break;
-          // Read before the hint is dropped: a fallback placement still
-          // belongs to the chat the file opened for.
-          const fileChatScope =
-            tab.kind === 'file'
-              ? filePlacementChatScope(
-                  worktreeKey,
-                  pendingFilePanelPlacements.get(tab.id),
-                )
-              : undefined;
-          // Keep the origin on main-layout fallbacks too. Content of a
-          // popped-out chat shows until that chat returns to this window.
-          const scoped =
-            fileChatScope === undefined
-              ? {}
-              : {
-                  chatScope: fileChatScope,
-                };
-          // Resolved only when the placement hints below do not apply.
           const addToPlacementGroup = (): string | null => {
             const groupId = placementGroupId(worktreeKey, preferredGroupId);
             if (groupId === null) {
@@ -1612,7 +1328,6 @@ function runSweep(): void {
                   title: seed.title,
                   instance: seed.instance,
                   ...(activate ? {} : { activate: false }),
-                  ...scoped,
                 }) ??
               usePanelLayoutStore
                 .getState()
@@ -1620,13 +1335,9 @@ function runSweep(): void {
                   title: seed.title,
                   instance: seed.instance,
                   ...(activate ? {} : { activate: false }),
-                  ...scoped,
                 })
             );
           };
-          // Deterministic panel id (`panel-chat-<id>` / `panel-file-<id>`)
-          // so bound panels are addressable without discovery; fall back to
-          // a generated id if the derived id is somehow taken in the family.
           const panelId =
             materializeChatPanelFromForkPlacement(
               worktreeKey,
@@ -1653,7 +1364,6 @@ function runSweep(): void {
           }
         }
 
-        // (c) title drift → updateTabInstanceTitle.
         for (const layoutKey of familyLayoutKeys(
           usePanelLayoutStore.getState().layouts,
           worktreeKey,
@@ -1680,19 +1390,15 @@ function runSweep(): void {
           }
         }
 
-        // (d) active-tab sync. Panel-side user changes win when only the
-        // panel side moved; otherwise the chat side drives (explicit chat
-        // change, first sweep for this worktree, or a just-materialized
-        // panel for the chat-active tab).
         const chatActiveTab =
           useChatStore
             .getState()
-            .worktreeChats[
-              worktreeKey
-            ]?.tabs.find((tab) => tab.id === useChatStore.getState().worktreeChats[worktreeKey]?.activeTabId) ??
-          undefined;
+            .worktreeChats[worktreeKey]?.tabs.find(
+              (tab) =>
+                tab.id ===
+                useChatStore.getState().worktreeChats[worktreeKey]?.activeTabId,
+            ) ?? undefined;
         const explicitFileOpen =
-          documentsGroup &&
           chatActiveTab?.kind === 'file' &&
           (reopenedFileOrigins.has(chatActiveTab.id) ||
             requestedFileTabId === chatActiveTab.id);
@@ -1704,18 +1410,16 @@ function runSweep(): void {
           panelActiveBefore !== null &&
           panelActiveBefore !== chatActiveBefore
         ) {
+          const choice = getLayoutChoice(worktreeKey);
           useChatStore.getState().switchTab(panelActiveBefore, {
             projectId: selection.projectId,
             worktreeId: selection.worktreeId,
           });
+          if (activePanelLeft && choice !== panelActiveBefore)
+            forgetClosedLayoutChoice(worktreeKey, [panelActiveBefore]);
         } else if (chatActiveTab !== undefined) {
           const seed = chatTabToPanelSeed(chatActiveTab);
           const instanceKey = getPanelInstanceKey(seed);
-          // An explicit chat-side change or a just-materialized panel is user
-          // interaction → select AND focus. Ordinary worktrees preserve the
-          // historical first-sweep behavior of re-activating the chat-store
-          // tab within its group, unless the group restored an unbound panel
-          // (a Browser) as its selection.
           const interactionDrive =
             landingDrive ||
             chatActiveChanged ||
@@ -1745,10 +1449,6 @@ function runSweep(): void {
                 : usePanelLayoutStore.getState().layouts[location.layoutKey];
             const group =
               location === null ? undefined : layout?.groups[location.groupId];
-            // The chat side's active tab only tracks chat- and file-bound
-            // panels, so it cannot record that a Browser or another unbound
-            // panel was selected over it. Hydration keeps that restored
-            // selection instead of covering it with the chat-active tab.
             const keepsRestoredUnboundSelection =
               !interactionDrive &&
               location !== null &&
@@ -1762,11 +1462,6 @@ function runSweep(): void {
                 group.activePanelId === location.panelId &&
                 (!interactionDrive ||
                   layout.activeGroupId === location.groupId);
-              // Reveal (expand) runs even when the tab is already active —
-              // a persisted/current active tab can still live in a
-              // collapsed group (e.g. restored that way, or collapsed while
-              // active), and re-selecting it must still expand the group.
-              // Only the redundant reselect is skipped.
               usePanelLayoutStore
                 .getState()
                 .ensureGroupExpanded(location.layoutKey, location.groupId, {
@@ -1793,9 +1488,19 @@ function runSweep(): void {
           }
         }
 
-        // Settled snapshots for the next sweep's change detection.
         const settledChats = useChatStore.getState().worktreeChats[worktreeKey];
         const settledActiveTabId = settledChats?.activeTabId ?? null;
+        if (
+          awaitingFirstList ||
+          settledChats?.tabs.some(
+            (tab) =>
+              findPanelByInstanceKey(
+                worktreeKey,
+                getPanelInstanceKey(chatTabToPanelSeed(tab)),
+              ) === null,
+          ) === true
+        )
+          settled = false;
         lastChatActiveTabId.set(worktreeKey, settledActiveTabId);
         if (
           settledChats?.tabs.some(
@@ -1809,13 +1514,15 @@ function runSweep(): void {
           worktreeKey,
           activeBoundTabId(usePanelLayoutStore.getState().layouts[worktreeKey]),
         );
+        lastActivePanelId.set(
+          worktreeKey,
+          activeGroupPanelId(
+            usePanelLayoutStore.getState().layouts[worktreeKey],
+          ),
+        );
       }
     }
 
-    // ---- collapsed-chat unread bridge. Feed the chat store the chats hidden
-    // by a collapsed panel (so their completed turns accrue unread even as the
-    // active tab), and mark a chat read the instant its panel is revealed
-    // (collapsed → expanded) while it is still its worktree's active tab.
     const settledLayouts = usePanelLayoutStore.getState().layouts;
     const hiddenNow = collectHiddenChatTabIds(settledLayouts);
     const revealed = Array.from(lastHiddenChatTabIds).filter(
@@ -1841,8 +1548,6 @@ function runSweep(): void {
     useChatStore.getState().setHiddenChatTabIds(hiddenNow);
     lastHiddenChatTabIds = hiddenNow;
 
-    // Drop replacement-close suppressions whose chat has left the store (its
-    // async archive/close resolved), so the guard never outlives the tab.
     if (chatTabsAwaitingReplacementClose.size > 0) {
       const liveChatTabIds = new Set<string>();
       for (const wc of Object.values(useChatStore.getState().worktreeChats)) {
@@ -1859,10 +1564,10 @@ function runSweep(): void {
       }
     }
 
-    // Settled binding snapshot (post-mutation) so nothing echoes next sweep.
     lastFamilyBindings = collectBindingsByOwner(
       usePanelLayoutStore.getState().layouts,
     );
+    lastSweepSettled = settled;
   } finally {
     syncing = false;
   }
@@ -1882,15 +1587,23 @@ function scheduleSweep(): void {
   });
 }
 
-// ---------------------------------------------------------------------------
-// Public API
-// ---------------------------------------------------------------------------
+function canSkipSweepForStreamedContent(
+  selection: ReturnType<typeof activeChatSelection>,
+): boolean {
+  if (
+    !lastSweepSettled ||
+    chatTabsAwaitingReplacementClose.size > 0 ||
+    pendingFilePanelPlacements.size > 0 ||
+    pendingFileOpenIntents.size > 0
+  )
+    return false;
+  if (!selection) return true;
+  const key = `${selection.projectId}/${selection.worktreeId}`;
+  return (
+    !hasPendingAttentionLanding(key) && !hasAttentionLandingPanelTarget(key)
+  );
+}
 
-/**
- * Installs the bidirectional bridge (idempotent; called from WorktreePart
- * like the persistence bridge) and schedules the initial reconcile so the
- * hydrated selected worktree's per-tab panels materialize.
- */
 export function initChatPanelSync(): void {
   if (installed) {
     return;
@@ -1909,13 +1622,18 @@ export function initChatPanelSync(): void {
   let previousChatSelection = activeChatSelection(useChatStore.getState());
   let previousClosingChatTabs = useChatStore.getState().closingChatTabs;
   unsubscribeChat = useChatStore.subscribe((state) => {
-    const chatsChanged = state.worktreeChats !== previousChatChats;
-    const selectionChanged =
-      activeChatSelection(state) !== previousChatSelection;
+    const selection = activeChatSelection(state);
+    const chatsChanged =
+      state.worktreeChats !== previousChatChats &&
+      !(
+        canSkipSweepForStreamedContent(selection) &&
+        onlyStreamedChatContentChanged(previousChatChats, state.worktreeChats)
+      );
+    const selectionChanged = selection !== previousChatSelection;
     const closingTabsChanged =
       state.closingChatTabs !== previousClosingChatTabs;
     previousChatChats = state.worktreeChats;
-    previousChatSelection = activeChatSelection(state);
+    previousChatSelection = selection;
     previousClosingChatTabs = state.closingChatTabs;
     if (!syncing && (chatsChanged || selectionChanged || closingTabsChanged)) {
       scheduleSweep();
@@ -1934,12 +1652,6 @@ export function initChatPanelSync(): void {
   scheduleSweep();
 }
 
-/**
- * The worktree keys this bridge reconciles right now: the selected worktree.
- * An ordinary grid is keyed by the selected worktree, so it is swept through
- * the selection. Other bridges that reconcile panel content against a
- * worktree's data (plan panels) use the same owner set.
- */
 export function getChatPanelSyncOwnerKeys(): string[] {
   const selected = activeChatSelection(useChatStore.getState());
   return selected ? [`${selected.projectId}/${selected.worktreeId}`] : [];
@@ -1964,13 +1676,6 @@ export function requestFilePanelPlacementBesideChat(
   };
 }
 
-/**
- * One-shot hint: place `fileTabId`'s freshly materialized panel as a SIBLING
- * of `originFileTabId`'s panel (same group, directly after it). Used by
- * opens initiated from within a file tab — its embedded tree or breadcrumb.
- * Existing panels keep their identity. Cowork activating reopens also repair
- * a legacy chat-group placement before revealing the requested file.
- */
 export function requestFilePanelPlacementAsSibling(
   fileTabId: string,
   originFileTabId: string,
@@ -1985,12 +1690,6 @@ export function requestFilePanelPlacementAsSibling(
   scheduleSweep();
 }
 
-/**
- * Settles a file open before ShowFiles acknowledges it. A capacity refusal
- * may have removed the optimistic tab; an existing legacy file may still be
- * present but could not move out of the chat group. Neither is an opened file.
- * Surfaces without documents placement keep their existing acknowledgement.
- */
 export function settleFilePanelOpen(
   worktreeKey: string,
   fileTabId: string,
@@ -2007,8 +1706,6 @@ export function settleFilePanelOpen(
     return false;
   }
   if (resolveDocumentsAnchor(worktreeKey, null) === null) return true;
-  // Agent opens keep the chat active until creation is acknowledged, so
-  // active-tab reconciliation alone cannot repair an existing legacy panel.
   if (
     !repairFilePanelPlacement(
       worktreeKey,
@@ -2023,15 +1720,6 @@ export function settleFilePanelOpen(
   return panel !== null && !groupHoldsChat(panel.layoutKey, panel.groupId);
 }
 
-/**
- * Aggressively co-locates a batch of file tabs in one non-chat sibling group.
- * Unlike the one-shot decorated-file hint, this also moves already-open file
- * panels out of the originating chat group.
- *
- * `activate: false` (background agent presentation) keeps the selected panel
- * of every group and the focused group: no tab is selected, and a panel the
- * user is looking at is never moved out of view.
- */
 export function placeFilePanelsBesideChat(
   projectId: string,
   worktreeId: string,
@@ -2054,8 +1742,6 @@ export function placeFilePanelsBesideChat(
   }
 
   const worktreeKey = `${projectId}/${worktreeId}`;
-  // A documents-group surface anchors the batch to a live chat even when the
-  // origin chat is stale, then re-selects that chat in its own group.
   const documents = usesDocumentsGroup(worktreeKey)
     ? resolveDocumentsAnchor(worktreeKey, originChatTabId)
     : null;
@@ -2072,9 +1758,6 @@ export function placeFilePanelsBesideChat(
   if (!layoutKey) return null;
   const layout = store.layouts[layoutKey];
   if (!layout) return null;
-  // Background tabs are materialized non-activating by the sweep above.
-  // Existing panels stay where the user placed them: movePanel and splitGroup
-  // both publish activation and cannot be used then undone without flicker.
   if (!activate) return firstFile?.groupId ?? null;
 
   let targetGroupId = origin
@@ -2136,20 +1819,14 @@ export function placeFilePanelsBesideChat(
   return targetGroupId;
 }
 
-/**
- * Forgets a worktree's active-tab history, so its next sweep counts as a
- * first sweep and keeps the selection its restored layout carries. Called when
- * a worktree's layout is disposed: the next open loads a layout main may have
- * reset, and a remembered selection would override it.
- */
 export function forgetChatPanelSyncWorktree(worktreeKey: string): void {
   lastChatActiveTabId.delete(worktreeKey);
   lastActiveChatKindTabId.delete(worktreeKey);
   pendingFileOpenIntents.delete(worktreeKey);
   lastPanelActiveTabId.delete(worktreeKey);
+  lastActivePanelId.delete(worktreeKey);
 }
 
-/** Test-only: tears down subscriptions and clears all module state. */
 export function resetChatPanelSyncForTests(): void {
   unsubscribeChat?.();
   unsubscribePanels?.();
@@ -2166,6 +1843,7 @@ export function resetChatPanelSyncForTests(): void {
   lastChatActiveTabId.clear();
   lastActiveChatKindTabId.clear();
   lastPanelActiveTabId.clear();
+  lastActivePanelId.clear();
   lastHiddenChatTabIds = new Set();
   pendingFilePanelPlacements.clear();
   for (const chatTabId of Array.from(chatTabsAwaitingReplacementClose.keys())) {
@@ -2173,29 +1851,13 @@ export function resetChatPanelSyncForTests(): void {
   }
 }
 
-// ---------------------------------------------------------------------------
-// Content panels (Change Diagram and other non-chat content)
-// ---------------------------------------------------------------------------
-
-/** A content panel to open: kind, deterministic panel id, instance, title. */
 export type ContentPanelSeed = ChatTabPanelSeed;
 
-/**
- * Where an open was initiated. A file origin places the panel directly after
- * that file's panel; otherwise a chat origin places it in the chat's reusable
- * side group (or a new group to the chat's right). The file origin wins when
- * both are supplied.
- */
 export interface ContentPanelOrigin {
   readonly fileTabId?: string;
   readonly chatTabId?: string;
 }
 
-/**
- * `auto` runs the origin-driven placement policy; `group` places the panel in
- * one explicit group (Add Panel), in `layoutKey` (the worktree's main layout
- * when omitted), without any fallback.
- */
 export type ContentPanelIntent =
   | { readonly kind: 'auto' }
   | {
@@ -2209,11 +1871,6 @@ export interface OpenContentPanelOptions {
   readonly intent?: ContentPanelIntent;
 }
 
-/**
- * `revealed`: the panel was already open and was brought into view (never
- * moved). `placed`: a new panel was added and revealed. `unavailable`: the
- * worktree has no panel layout. `failed`: no group accepted the panel.
- */
 export type ContentPanelOpenResult =
   | {
       readonly status: 'revealed' | 'placed';
@@ -2223,7 +1880,6 @@ export type ContentPanelOpenResult =
 
 type GroupContentPanelIntent = Extract<ContentPanelIntent, { kind: 'group' }>;
 
-/** Reveals an already-open instance of the content panel, if one exists. */
 function revealExistingContentPanel(
   worktreeKey: string,
   instanceKey: string,
@@ -2238,15 +1894,10 @@ function hasMainPanelLayout(worktreeKey: string): boolean {
   return usePanelLayoutStore.getState().layouts[worktreeKey] !== undefined;
 }
 
-/**
- * Adds the content tab to one group with its deterministic id, retrying with
- * a generated id when that id is already taken in the layout family.
- */
 function addContentTab(
   layoutKey: string,
   groupId: string,
   seed: ContentPanelSeed,
-  chatScope?: string | null,
 ): string | null {
   const store = usePanelLayoutStore.getState();
   const options = {
@@ -2254,7 +1905,6 @@ function addContentTab(
     ...(Object.keys(seed.instance).length > 0
       ? { instance: seed.instance }
       : {}),
-    ...(chatScope === undefined ? {} : { chatScope }),
   };
   return (
     store.addTab(layoutKey, groupId, seed.kind, {
@@ -2264,7 +1914,6 @@ function addContentTab(
   );
 }
 
-/** File sibling first, else beside the origin chat; never both. */
 function placeContentPanelBesideOrigin(
   worktreeKey: string,
   seed: ContentPanelSeed,
@@ -2289,11 +1938,6 @@ function placeContentPanelBesideOrigin(
   return null;
 }
 
-/**
- * The `auto` policy: beside the origin, else the Minimal Side Panel or the
- * Advanced chat group chosen from the layout as it stands after any
- * rolled-back origin attempt.
- */
 function placeContentPanelAutomatically(
   worktreeKey: string,
   seed: ContentPanelSeed,
@@ -2307,20 +1951,9 @@ function placeContentPanelAutomatically(
     getWorkspaceLayoutMode(worktreeKey) === 'minimal'
       ? ensureMinimalDestination(worktreeKey, 'file-diff')
       : pickContentTargetGroupId(layout);
-  // A fallback still belongs to the chat it opened for.
-  const chatScope =
-    origin?.chatTabId ??
-    (origin?.fileTabId === undefined
-      ? undefined
-      : panelChatScope(
-          findPanelByInstanceKey(worktreeKey, `file-diff:${origin.fileTabId}`),
-        ));
-  return groupId === null
-    ? null
-    : addContentTab(worktreeKey, groupId, seed, chatScope);
+  return groupId === null ? null : addContentTab(worktreeKey, groupId, seed);
 }
 
-/** The `group` policy: exactly the requested group of the worktree's family. */
 function placeContentPanelInGroup(
   worktreeKey: string,
   seed: ContentPanelSeed,
@@ -2333,13 +1966,6 @@ function placeContentPanelInGroup(
   return inFamily ? addContentTab(layoutKey, intent.groupId, seed) : null;
 }
 
-/**
- * Opens a content panel in a worktree's panel grid. An already-open instance
- * (anywhere in the layout family) is revealed in place; otherwise the panel
- * is placed per `intent` (default `auto`) and revealed. Revealing exits a
- * maximize held by another group, expands a collapsed group, and focuses the
- * auxiliary window that hosts the panel.
- */
 export async function openContentPanel(
   worktreeKey: string,
   seed: ContentPanelSeed,
@@ -2367,15 +1993,9 @@ export async function openContentPanel(
 }
 
 export interface ContentPanelPlacementRequest {
-  /** The OWNING worktree layout key; the whole family is searched. */
   readonly worktreeKey: string;
-  /** The tab to create when none is open. Its instance key is the identity. */
   readonly seed: ContentPanelSeed;
   readonly origin?: ContentPanelOrigin;
-  /**
-   * Surfaces an already-open tab. Defaults to {@link revealPanel}. Whatever
-   * it does, the helper itself never moves an existing tab.
-   */
   readonly revealExisting?: (location: PanelInstanceLocation) => void;
 }
 
@@ -2384,13 +2004,6 @@ export type ContentPanelPlacementResult =
   | { readonly outcome: 'placed'; readonly location: PanelInstanceLocation }
   | { readonly outcome: 'unavailable' };
 
-/**
- * The `auto` placement of {@link openContentPanel} for callers that own the
- * reveal: an open tab anywhere in the owner's layout family is handed to
- * `revealExisting` (never moved), and a newly placed tab is returned
- * unrevealed. Pipeline runs use this so a superseded open never surfaces a
- * stale run. Nothing here reaches outside `worktreeKey`'s own family.
- */
 export async function placeOrRevealContentPanel(
   request: ContentPanelPlacementRequest,
 ): Promise<ContentPanelPlacementResult> {
@@ -2415,7 +2028,6 @@ export async function placeOrRevealContentPanel(
     : { outcome: 'placed', location };
 }
 
-/** Standalone review content uses precisely the same placement primitives as files. */
 export async function openChangeDiagram(
   worktreeKey: string,
   origin?: ContentPanelOrigin,

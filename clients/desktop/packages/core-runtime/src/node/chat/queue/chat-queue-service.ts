@@ -1,9 +1,14 @@
+import {
+  classifyTurnSource,
+  isDirectChatTurn,
+} from '@canopy/agent-transcript/chat-state/input-request-kind';
 import { isSlackAmbientMessageId } from '@canopy/protocol/remote-control/channels';
 import { isBotProjectId } from '@canopy/protocol/chat-targets';
 import { DELEGATION_NOTICE_KIND } from '@canopy/protocol/delegation';
 import { isBotTriggerWatcherKind } from '@canopy/protocol/bots/bot-triggers';
 import {
   isSteerTurnId,
+  queuedMessageStallAllowsStartNow,
   readAutoResumeMetadata,
   type ChatSteerBlockedReason,
   type QueuedMessageSteerRefusal,
@@ -29,13 +34,17 @@ import type {
 import type { ChatTabPluginSelections } from '@canopy/protocol/plugins/selections';
 import { isInternalChatRequest } from '@canopy/agent-transcript/chat-state/internal-chat-row';
 import type { AgentSenderContextError } from '../host/messaging/sender-context';
+import type { ChatStateV2Repository } from '../state/services/chat-state-v2-repository';
+import type { ChatTurnLaunchAttemptOwner } from '../storage/chat-turn-launch-attempts';
 import { randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import * as turnSessionReuse from '../host/turn-edges/turn-session-reuse';
 import type { TurnSessionReuseDecision } from '../host/turn-edges/turn-session-reuse';
 import type {
   ChatTurnPhase,
+  QueuedMessageQueueStall,
   QueuedMessageRetryBlockedReason,
+  QueuedMessageStallReason,
   SettingsHeldChange,
 } from '@canopy/protocol/remote-control/shell';
 import {
@@ -56,11 +65,20 @@ import {
   getChatDispatchAuthorization,
   getChatDispatchOutcomeAction,
   type AuthorizedChatDispatch,
+  confirmChatPairing,
   type ChatDispatchAuthorizationPort,
   type ChatDispatchOutcome,
   type ChatPairingCheck,
   type ChatSendBeforeCommitCheck,
 } from './chat-dispatch-authorization';
+
+export function isPersonalQueueInput(request: ChatSendMessageRequest): boolean {
+  return isDirectChatTurn(request) && classifyTurnSource(request) === 'person';
+}
+
+export function isSentByPerson(request: ChatSendMessageRequest): boolean {
+  return classifyTurnSource(request) === 'person';
+}
 
 function remoteEditRefused(): Error {
   return classifyError(
@@ -113,11 +131,6 @@ function isGeneratedInputRequest(
   return classifyInputRequest(request) !== 'ordinary';
 }
 
-/**
- * CAN-10217: generated input that steers into the running turn or merges
- * with other queued watcher rows. A Bot trigger event never does: each
- * event waits as its own row and runs as its own turn.
- */
 function steersAsGenerated(
   request: Parameters<typeof classifyInputRequest>[0],
 ): boolean {
@@ -181,6 +194,19 @@ export interface CodexTurnEvidence {
   terminal?: CodexTurnTerminalEvidence;
 }
 
+function completedCodexGateTurn(
+  evidence: CodexTurnEvidence | undefined,
+  entry: { readonly activeTurnUserMessageId?: string },
+): CodexTurnTerminalEvidence | undefined {
+  const terminal = evidence?.terminal;
+  return evidence?.holdsTurn !== true &&
+    terminal?.outcome === 'completed' &&
+    terminal.turnUserMessageId !== undefined &&
+    terminal.turnUserMessageId === entry.activeTurnUserMessageId
+    ? terminal
+    : undefined;
+}
+
 export interface ChatWaitOperation {
   phase(name: string, queueDepth?: number): void;
   claim(): void;
@@ -198,71 +224,64 @@ interface RestoreQueueInputOptions {
   waitForQueue?: boolean;
   allowUncertain?: true;
   continuation?: { attemptId: string; epoch: number };
-  /** An undispatched workflow steer can restore its original queue entry. */
   steerRetry?: {
     attemptId: string;
     queuedMessageId: string;
     revision: number;
     precedingQueueIds?: readonly string[];
   };
-  /** A remote sender's live pairing check, kept on the restored row (CAN-7947). */
   canCommit?: ChatPairingCheck;
-  /** Another computer's row with no live check: back in the queue held (CAN-8517). */
   held?: true;
-  /** The steer restore intent the row must still carry (CAN-8517). */
   intent?: string;
-  /** Why the provider refused this typed steer (CAN-9857). */
   steerRefusal?: QueuedMessageSteerRefusal;
+  rowRevision?: number;
 }
+
+export type RemotePairingDecision =
+  | 'paired'
+  | 'revoked'
+  | 'unavailable'
+  | 'unknown_connection';
+export type QueueLaunchWait =
+  | 'desktop_app'
+  | 'pairing_unavailable'
+  | 'policy_unavailable'
+  | 'approval_unavailable'
+  | 'settings_variables'
+  | 'gateway_settings'
+  | 'model_needed'
+  | 'terminal_view'
+  | 'terminal_turn'
+  | 'plan_mode'
+  | 'sign_in_check'
+  | 'worktree_setup'
+  | 'turn_limit'
+  | 'voice_approval';
 
 export type ChatQueueDispatchOptions = Pick<
   PersistedHostQueuedMessage,
   'requiredAccountProxyConnectionId'
 > & {
-  /** Host-only: explicit force of a confirmed funded credit hold. */
+  waitForLaunch?: (reason: QueueLaunchWait, leastMs?: number) => void;
+  checkRemotePairing?: () => Promise<boolean>;
   creditRetryAttemptId?: string;
-  /**
-   * Host-only: a Run now command receipt. It commits with the send's
-   * acceptance, never with the dequeue, so a dispatch that backs off leaves
-   * no receipt and the same command id can run again.
-   */
   acceptanceReceipt?: ChatQueueCommandResult;
-  /**
-   * Host-only: the dispatcher reports whether the provider received the
-   * prompt, `true` once it did and `false` when it ended the send first.
-   * Run now answers applied only for a send that was handed off.
-   */
   reportHandoff?: (handedOff: boolean) => void;
-  /** Host-only: whether a Stop cancelled this queued send (CAN-8630). */
+  mayClaim?: SenderClaimCheck;
+  runNow?: true;
   isStopped?: () => boolean;
-  /**
-   * Host-only: the request its caller queued, when the dispatch sends a
-   * copy; the caller's options are keyed by that request (CAN-8798).
-   */
   callerRequest?: ChatSendMessageRequest;
-  /**
-   * Host-only synchronous check run inside the commit boundary (for example an
-   * automation rollback hold). Never persisted or treated as remote pairing.
-   */
   beforeCommit?: ChatSendBeforeCommitCheck;
 };
 
-/**
- * A send's options at queue admission. `canCommit` is a remote sender's live
- * pairing check (CAN-7877): it stays on the row the send queues, in memory
- * only, and is never passed to the dispatcher.
- */
-export type ChatQueueSubmitOptions = ChatQueueDispatchOptions & {
+export type ChatQueueSubmitOptions = Omit<
+  ChatQueueDispatchOptions,
+  'checkRemotePairing'
+> & {
   canCommit?: ChatPairingCheck;
-  /**
-   * Host-only (CAN-8505): the send starts now or not at all. Until its
-   * admission is final, every place that would leave it in the queue instead
-   * refuses it with {@link ChatTurnBusyError} and keeps no row.
-   */
   startNowOnly?: true;
 };
 
-/** A start-now-only send found the chat busy; nothing was queued (CAN-8505). */
 export class ChatTurnBusyError extends Error {
   constructor() {
     super('This chat is busy with another turn.');
@@ -279,18 +298,44 @@ function withoutPairingCheck(
   return dispatchOptions;
 }
 
-/**
- * How one queue save takes its place in its chat's commit order (CAN-7877):
- * every save of a chat's queue commits in the order its snapshot was taken.
- */
 export interface ChatQueuePersistenceWrite {
-  /** Settles once the chat's previous queue save holds its commit position. */
+  readonly editLease?: true;
+  readonly onStoppedRestore?: () => void;
   readonly after: Promise<void>;
-  /** Called once this save holds its commit position. */
   readonly onQueued: () => void;
-  /** A remote action's pairing check, run at the write boundary. */
   readonly beforePublish?: () => void;
+  readonly preparePublish?: () => Promise<void>;
+  readonly movedMessages?: readonly MovedQueueMessage[];
 }
+
+export interface MovedQueueMessage {
+  readonly userMessageId: string;
+  readonly fromRowId: string;
+  readonly toRowId: string;
+}
+
+export type SenderClaimCheck = (
+  current: Awaited<ReturnType<ChatStateV2Repository['getState']>>,
+) => Promise<boolean>;
+
+export type SenderSelection =
+  | { readonly rowId: string; readonly mayClaim?: SenderClaimCheck }
+  | { readonly retry: boolean; readonly heldByChat?: true };
+
+type DispatchRestore = {
+  type: 'dispatch-restore';
+  mutation:
+    | Extract<ChatQueuePersistenceMutation, { type: 'return-prompt' }>
+    | undefined;
+  stopped: () => void;
+};
+type QueueSave = ChatQueuePersistenceMutation | 'edit-lease' | DispatchRestore;
+type RestartPlace = {
+  readonly signal: AbortSignal;
+  begin(): void;
+  restoring(): void;
+};
+type SenderRetry = (drain: (place: RestartPlace) => Promise<void>) => void;
 
 const SETTLED: Promise<void> = Promise.resolve();
 
@@ -302,7 +347,6 @@ function pairingCheckBeforePublish(
     : undefined;
 }
 
-/** What a dequeued dispatch did with its row; Run now answers from it. */
 type ChatQueueDispatchResult =
   | 'handed-off'
   | 'restored'
@@ -323,9 +367,11 @@ const QUEUE_COMMIT_FALLBACK_MAX_AUTOMATIC_RETRIES = 5;
 const QUEUE_COMMIT_FALLBACK_MAX_RETRY_MS = 30_000;
 const QUEUE_GATE_STALE_RECONCILE_MS = 5_000;
 const QUEUE_DRAIN_RETRY_MS = 1_000;
+const MEMORY_RELEASE_STAGGER_MS = 2_000;
 const QUEUE_RESTORE_WAIT_RETRY_MS = 50;
+const QUEUE_STALL_CHECK_MS = 5_000;
+const QUEUE_STALL_NOTICE_MS = 30_000;
 const QUEUE_RESTORE_WAIT_MAX_MS = 30_000;
-/** A restore found the queue held by another operation (CAN-8517). */
 export const QUEUE_BUSY_MESSAGE = 'Another message operation is in progress';
 
 type CommittedPluginSelections = Pick<
@@ -361,6 +407,23 @@ type QueueDrainWakeEvent =
   | 'native-background-work-ended'
   | 'turn-ownership-admits';
 
+class StoppedBeforeDispatch extends Error {}
+
+interface QueuePreparation {
+  readonly cancelled: boolean;
+  handedOff?: boolean;
+  waitForWithdrawal?: () => Promise<void>;
+  finish(): void;
+}
+
+const STOP_WRITE_TIMEOUT_MS = 15_000;
+const EDIT_LAUNCH_WAIT_MS = 10_000;
+function stopWriteFailure(): Error {
+  return new Error(
+    "Couldn't save the cancellation. Try stopping the message again.",
+  );
+}
+
 function isTurnPreparationCancelled(
   preparation: { readonly cancelled: boolean } | undefined,
 ): boolean {
@@ -373,37 +436,33 @@ export type ChatQueueMutationResult =
   | 'not_found'
   | 'busy'
   | 'conflict';
-export { QUEUE_ENTRY_REVISION_CONFLICT_REASON } from '../host/queue/receipt-reasons';
+export type ChatQueueSteerResult = ChatQueueMutationResult | 'requeued';
+export {
+  QUEUE_ENTRY_REVISION_CONFLICT_REASON,
+  STEER_REQUEUED_REASON,
+} from '../host/queue/receipt-reasons';
 export interface ChatQueueEntryGuard {
-  /** The revision the caller read; absent skips the check. */
+  readonly beforeEdit?: ChatSendBeforeCommitCheck;
   readonly entryRevision?: number;
-  /** Check compatibility before the final save drain and synchronous row claim. */
   readonly beforeSteer?: () => Promise<void>;
+  readonly prioritizeOnRestore?: (error: unknown) => boolean;
   readonly legacyCodexEffort?: true;
-  /** Pins the compatibility admission through Run now's interrupt and handoff. */
   readonly admitForce?: (
     request: ChatSendMessageRequest,
   ) => Promise<() => void>;
-  /** Runs at the provider interrupt boundary, with no intervening await. */
   readonly beforeInterrupt?: () => void;
+  readonly confirmInterrupt?: () => Promise<void>;
+  readonly pressStands?: () => boolean;
 }
 
-/** Ownership token for the queue side of an accepted provider-turn revival. */
 export interface ChatQueueRevivalLease {
   readonly rootId: string;
   readonly epoch: number;
 }
 
-/** An admitted host dispatch; undefined capability means an unbound queue. */
 export interface ChatDirectDispatchAdmission {
   readonly authorization: AuthorizedChatDispatch | undefined;
-  /** Release D when the dispatch did not start; idempotent. */
   release(): void;
-  /**
-   * Report that the dispatcher resolved, so the prompt is with its session.
-   * From here only a committed start, a terminal or that session's end settles
-   * D. Call it before acting on a later abort; a no-op after `release`.
-   */
   handedOff(): void;
 }
 
@@ -425,35 +484,42 @@ export type ChatQueuePersistenceMutation =
       rowId: string;
       steerAttemptId?: string;
       epoch: number;
-      /** The steer restore intent the row must still carry (CAN-8517). */
       intent?: string;
       ordinaryOnly?: true;
       allowUncertain?: true;
       continuation?: { attemptId: string; epoch: number };
-      /** Async question reopened because the user edited this answer. */
       restoredAsyncQuestionId?: string;
+      rowRevision?: number;
       commandResult?: ChatQueueCommandResult;
     }
   | {
       type: 'edit';
       request: ChatSendMessageRequest;
-      /** Async question reopened when this queued answer became ordinary text. */
+      custody?: {
+        entryId: string;
+        owner: ChatTurnLaunchAttemptOwner | undefined;
+      };
       restoredAsyncQuestionId?: string;
+      billing?: ChatQueueEditRequest['billing'];
       commandResult?: ChatQueueCommandResult;
     }
   | {
       type: 'cancel';
       request: ChatSendMessageRequest;
       lastErrorMessage?: string;
-      /** The row is retired, but its prompt stays as a failed turn. */
       keepPromptAsFailed?: true;
+      revokedPhoneRowId?: string;
       agentSendRefusalCode?: AgentSendRefusalCode;
       commandResult?: ChatQueueCommandResult;
     }
   | {
-      /** Order-only commit: the complete queue order is the runtime patch. */
       type: 'move';
       commandResult?: ChatQueueCommandResult;
+    }
+  | {
+      type: 'return-prompt';
+      request: ChatSendMessageRequest;
+      commandResult?: never;
     }
   | {
       type: 'consume-restored-input';
@@ -466,85 +532,43 @@ export type ChatQueuePersistenceMutation =
       commandResult?: ChatQueueCommandResult;
     }
   | {
-      /** Cancels a still-queued agent acceptance row; never touches the transcript. */
       type: 'settle-agent-input';
       request: ChatSendMessageRequest;
       reason: string;
       commandResult?: ChatQueueCommandResult;
     }
   | {
-      /**
-       * The sends taken off the queue, in order, because the worktree setup
-       * that held them ended `outcome`; their turns end that way in the
-       * commit that removes them.
-       */
       type: 'end-setup-held';
       requests: readonly ChatSendMessageRequest[];
       outcome: 'cancelled' | 'failed';
     };
 
-/**
- * A remote controller's Run now authority over one queued row (CAN-9227):
- * the controller's pairing check, and whether the row was parked before the
- * first press, which it returns to if that authority goes void.
- */
 interface RunNowGrant {
   readonly controllerCheck: ChatPairingCheck;
   readonly prePress: 'parked' | 'queued';
 }
 
 interface HostQueuedMessage extends PersistedHostQueuedMessage {
+  stopped?: true;
   ordinaryOnly?: boolean;
-  /** Runtime-only: why this typed send asked to steer but waits (CAN-8967). */
   typedSteerBlockedReason?: ChatSteerBlockedReason;
-  /**
-   * Runtime-only: the refusal of this typed steer, shown while the turn it
-   * named (`request.steerTurnId`) runs (CAN-9857).
-   */
   steerRefusal?: QueuedMessageSteerRefusal;
   editLocked?: boolean;
-  /** Runtime-only hold: retain the durable row, but do not stall later input. */
   watcherDeliveryHeld?: ChatWatcherHeldOutcome;
-  /** A committed user edit prevents later watcher deliveries coalescing here. */
   watcherConsolidationBoundary?: boolean;
-  /** Trusted source messages retained while adjacent watcher rows coalesce. */
   watcherParts?: QueuedWatcherPart[];
-  /** Transient: Run now on a held row sends with the live session's settings. */
+  movedFrom?: readonly Omit<MovedQueueMessage, 'toRowId'>[];
   liveSessionSettings?: true;
-  /**
-   * Transient: the provider accepted this prompt, then refused it for AI
-   * Credits. Every later send of the row is a new attempt; no other row
-   * gets one.
-   */
   creditRefused?: true;
-  /** Transient: what sending this row's saved request now would restart for. */
   restartHeldChanges?: readonly SettingsHeldChange[];
-  /**
-   * Transient: the pairing check of the remote send that queued this row,
-   * unchanged by edits, moves and locks. Never saved or shown; a row restored
-   * after a restart has none (CAN-7877).
-   */
   canCommit?: ChatPairingCheck;
-  /**
-   * Transient: local source commit guard (for example an automation rollback
-   * hold). Never saved, shown, or treated as remote pairing.
-   */
   beforeCommit?: ChatSendBeforeCommitCheck;
-  /**
-   * Transient: the Run now grant a remote controller's press attached to this
-   * row when its dequeue committed (CAN-9227). The row's next automatic send
-   * is held to it. Never saved, shown or taken from a request.
-   */
   runNowGrant?: RunNowGrant;
-  /**
-   * Host-only: read back from durable storage with #11341's remoteInput mark,
-   * so no live pairing check exists for its sender. Never saved or shown.
-   */
   heldRemote?: true;
-  /**
-   * Host-only: the remote controller session an edit hold belongs to, carried
-   * by any copy of the row (CAN-8548). Never saved, shown or sent.
-   */
+  launchWait?: { reason: QueueLaunchWait };
+  payerRefused?: true;
+  launchRetryMs?: number;
+  checkRemotePairing?: () => Promise<RemotePairingDecision>;
   editLockOwner?: string;
 }
 
@@ -557,159 +581,94 @@ interface QueuedWatcherPart {
   hiddenContextText?: string;
 }
 
+interface RowLaunch {
+  readonly row: HostQueuedMessage;
+  readonly ended: Promise<void>;
+  readonly end: () => void;
+}
+
 interface ChatQueueEntry {
-  /**
-   * Rows another operation owns until its durable write commits. Hydration
-   * leaves them alone. They are a pairing-checked send or restore, whose
-   * commit adds the one live row with its sender's check (CAN-8526), and a
-   * steered row between its splice and its claim's queue write (CAN-8498).
-   */
   reservedRowIds?: Set<string>;
-  /**
-   * The reserved rows that are arriving: a guarded send or restore whose
-   * durable save may have landed before its live row. A writer keeps such an
-   * id where the durable queue already has it, and never adds one. A steered
-   * row is leaving, and is never kept (CAN-8526).
-   */
   arrivingRowIds?: Set<string>;
-  /**
-   * A steered row between its splice and its claim. Every queue save keeps it
-   * where a refusal would put it back, so a restart before the claim recovers
-   * it; the claim's own write removes it (CAN-8967).
-   */
   steerPreclaimRow?: { message: HostQueuedMessage; index: number };
-  /** Chat identity for activity-driven phase refreshes; never a request payload. */
   readonly target: ChatQueueTarget;
   operationEpoch?: number;
-  /**
-   * Accepted dispatches published as canonical D owners. Each holds admission
-   * and wake from acquisition until its durable start, refusal, cancel or
-   * terminal; provider idle and elapsed time never release one.
-   */
   dispatchOwners?: Array<{
     readonly token: symbol;
     readonly operationEpoch: number;
     readonly userMessageId?: string;
-    /** Retained after its dispatcher handed the prompt to a provider session. */
     readonly handedOff?: true;
-    /** Started without a queue row, so nothing else gates or settles it. */
     readonly direct?: true;
+    readonly priorCodexEndMs?: number;
   }>;
-  /** A D with no message, held for the continuation its holder admits later. */
   directDispatchHold?: { readonly token: symbol; readonly holderId: string };
-  /** The gate was adopted from canonical evidence, not from host runtime. */
   gateFromCanonical?: boolean;
-  /** Untagged terminal releases (Stop/destroy) seen for this chat. */
-  untaggedTerminals?: number;
+  stopReleases?: number;
+  withdrawalWaiters?: Set<(error?: Error) => void>;
   queue: HostQueuedMessage[];
-  /** Dequeued user intent remains durable until its prompt transaction commits. */
   dispatching?: HostQueuedMessage;
+  wokenWhileDispatching?: Set<QueueLaunchWait>;
+  rowLaunches?: Map<string, RowLaunch>;
+  rowsLeaving?: Set<HostQueuedMessage>;
   persistedInputIds: Set<string>;
   turnActive: boolean;
   dispatchInFlight: boolean;
-  /** Serializes queue drains while asynchronous provider-event barriers settle. */
   drainInFlight?: boolean;
-  /** A wake arrived while a serialized drain was awaiting its event barrier. */
   drainRequested?: true;
   recoveryInFlight: boolean;
+  recoveryWaiters?: Set<() => void>;
   recoveryWait?: ChatWaitOperation;
-  /**
-   * Set with recoveryInFlight while a queue order commit persists. The order
-   * change keeps every row's payload, so published Steer actions stay
-   * available; steer() itself still refuses until the commit settles.
-   */
   reorderInFlight?: boolean;
-  /**
-   * Cancels whose removal is still persisting. A failed cancel puts its row
-   * back at the index it had, so moves wait until these settle.
-   */
   cancelsInFlight?: number;
-  /** Suppresses changed queue snapshots when concurrent persistence resolves out of order. */
   broadcastRevision?: number;
-  /** Serialized public queue shape associated with broadcastRevision. */
   broadcastQueueSignature?: string;
-  /** Current queue operation that owns an admission reservation, if any. */
   reservation?: ChatTurnReservation;
-  /** Identity token for the current provider-turn recovery operation. */
   recoveryOwner?: symbol;
-  /** Phase most recently published for the current queue snapshot. */
+  forceSettlement?: { rootId: string; completed: boolean };
   lastPublishedTurnPhase?: ChatTurnPhase;
-  /** Current durable broadcast is waiting before its event can be published. */
   broadcastPersistencePending?: boolean;
-  /** A phase refresh arrived while durable queue state was being written. */
   pendingPhaseBroadcast?: boolean;
   pendingBroadcastRevision?: number;
   pendingBroadcastCount?: number;
   pendingBroadcastSucceeded?: boolean;
-  /** Number of canonical queue writes that have not settled yet. */
   pendingQueuePersistenceCount?: number;
-  /** Settles once the latest queue save holds its commit position. */
   commitTail?: Promise<void>;
-  /**
-   * Settles once the latest pairing-checked save has committed or been
-   * refused. Saves asked for before then take their snapshot after it, so
-   * they never save a refused change.
-   */
   guardedSave?: Promise<void>;
-  /** Deferred automatic watcher-steering loop state. */
   steeringEligibilityRevision?: number;
   steeringPending?: boolean;
   steeringTimer?: ReturnType<typeof setTimeout>;
   steeringInFlight?: boolean;
-  /** Queue row an automatic steering attempt holds until it settles. */
   steeringRowId?: string;
-  /** Prevents a durable claim from being projected as still waiting during races. */
   claimedQueueRowIds?: Set<string>;
-  /** CAN-9908: a held delivery's save or cancel, by delivery id, until it settles. */
   hostDeliveryLocks?: Map<string, Set<Promise<void>>>;
-  /** CAN-9908: held deliveries this process withdrew; a replay never requeues one. */
   retiredHostDeliveries?: Set<string>;
-  /** By queue row id: the eligibility revision at which it was last refused. */
   steeringRefusalRevisions?: Map<string, number>;
   frozenForDeletion?: boolean;
-  /** Stop settlements a deletion freeze paused; its rollback resumes them. */
   pausedStopSettlements?: Array<{
     request: ChatSendMessageRequest;
     turnSettled: boolean;
   }>;
-  /** A Stop branch's saves a deletion freeze cut short; its rollback redoes them. */
   pausedStopSaves?: Array<{
     target: ChatSendMessageRequest;
     mutation?: ChatQueuePersistenceMutation;
   }>;
-  /** A refused steer's restore found the queue held; retry once it frees (CAN-8517). */
   heldSteerRestores?: true;
   authenticationPause?: string;
-  /**
-   * Set while the chat's worktree Git setup runs. `turnUserMessageId` is the
-   * turn the setup holds, which owns the gate meanwhile; once released for it
-   * as `firstUserMessageId`, only that send dispatches.
-   */
+  releasingAuthenticationPause?: { readonly attemptId: string };
+  endedAuthenticationPauses?: Set<string>;
   worktreeSetupHold?: {
     turnUserMessageId?: string;
     firstUserMessageId?: string;
   };
   discardedForDeletion?: boolean;
-  /** userMessageId of the currently dispatched turn, for stale-release checks. */
   activeTurnUserMessageId?: string;
-  /** In-memory automation origin of the dispatched root, including between its terminal and revival. */
   automationInputId?: string;
-  /** Root accepted by the current revival lease, if one is still current. */
   revivalLeaseRootId?: string;
-  /** A current revival lease whose own tagged terminal released the gate. */
   revivalTerminalReleaseRootId?: string;
-  /** Selection snapshot captured when the currently running turn was accepted. */
   activePluginSelections?: ChatTabPluginSelections;
-  /** Whether that turn allows deferred tools; unknown counts as allowed (CAN-8830). */
   activeDeferredToolsAllowed?: boolean;
-  /** The live session's last reported steer block reason (CAN-7356). */
   sessionSteerBlockedReason?: ChatSteerBlockedReason;
-  /**
-   * The reason the runtime acknowledged writing; unset until a write
-   * succeeds, so a failed one is written again (CAN-7356).
-   */
   shownSteerBlockedReason?: { readonly reason?: ChatSteerBlockedReason };
-  /** Pending re-read of `sessionSteerBlockedReason` (CAN-7356). */
   steerBlockedReasonTimer?: ReturnType<typeof setTimeout>;
   activeGlobalPluginDefaultsRevision?: number;
   currentGlobalPluginDefaultsRevision?: number;
@@ -717,16 +676,23 @@ interface ChatQueueEntry {
   drainTimerDueAtMs?: number;
   heldRetryTimer?: ReturnType<typeof setTimeout>;
   heldRetryDelayMs?: number;
-  /** A durably restored row waiting for a user or auth retry trigger. */
   externalRetryParked?: string;
-  /** Counts each time a dispatch parks the queue for an explicit retry. */
+  senderHold?: {
+    id: string;
+    delayMs: number;
+    retry?: SenderRetry;
+    heldByChat?: true;
+  };
   externalRetryParkGeneration?: number;
-  /** A refused queued turn waits until owner-scoped funding is confirmed. */
   creditHold?: { funded: boolean; refresh?: Promise<void> };
+  creditRefusals?: number;
+  creditHoldFreedAt?: number;
+  creditHoldFreedBy?: Set<string>;
+  creditHoldFreedInBackground?: true;
+  personStops?: number;
   creditRetryCandidate?: HostQueuedMessage;
-  /** Ephemeral native-work refusal; never restored from persisted queue state. */
   backgroundWorkHold?: Set<string>;
-  /** Latest best-effort projection of persisted chat settings onto live work. */
+  desktopAppWait?: Set<string>;
   restartHeldByBackgroundWork?: true;
   queueGateSource?: QueueGateSource;
   queueGateArmedAtMs?: number;
@@ -734,6 +700,11 @@ interface ChatQueueEntry {
   gateReconcileTimerOwner?: symbol;
   gateReconcileOwner?: symbol;
   diagnosedDrainDeclines?: Set<QueueDrainGuard>;
+  stallCheckTimer?: ReturnType<typeof setTimeout>;
+  stallCheckTimerOwner?: symbol;
+  stalledSinceMs?: number;
+  queueStall?: QueuedMessageQueueStall;
+  recordedStallReason?: QueuedMessageStallReason;
 }
 
 interface RestartHoldRefreshState {
@@ -746,13 +717,22 @@ export interface ChatQueueWorktreeDeletion {
 }
 
 export interface ChatQueueWorktreeDeletionRollbackOptions {
-  /** Every provider session in the scope was removed before deletion failed. */
   sessionsDestroyed?: boolean;
 }
 
+export interface ChatQueueMemoryHoldPort {
+  isHeld(): boolean;
+  subscribe(listener: () => void): () => void;
+}
+
 export interface ChatQueueServiceDependencies {
-  /** Read hosted funding for this work owner; never starts a turn. */
+  readonly memoryHold?: ChatQueueMemoryHoldPort;
+  readonly ownerAtEdit?: (
+    workspaceId: string,
+    chat: ChatQueueTarget,
+  ) => Promise<ChatTurnLaunchAttemptOwner | undefined>;
   readCreditFunding?(target: ChatQueueTarget): Promise<boolean>;
+  readonly pressReleasesCreditHold?: true;
   checkWatcherIngress?(
     request: ChatSendMessageRequest,
   ): ReturnType<WatcherDeliveryIngressCheck>;
@@ -762,19 +742,12 @@ export interface ChatQueueServiceDependencies {
     queuedIds: () => string[],
     allowSteering: boolean,
     canSteerNow?: () => boolean,
-    /** Runs once the input-delivery ledger durably owns the input. */
     claimed?: () => void,
   ): Promise<GeneratedSteeringResult>;
-  /**
-   * The host steers typed sends (CAN-8967): desktop main always does since
-   * CAN-10532 retired the Labs flag; a host without it queues them.
-   */
   typedSteeringEnabled?(): boolean;
-  /** Why the chat's live session can't steer now, when it can say (CAN-7356). */
   readSteerBlockedReason?(
     target: ChatQueueTarget,
   ): ChatSteerBlockedReason | undefined;
-  /** Shows the session's current steer block reason in the composer (CAN-7356). */
   publishSteerBlockedReason?(target: ChatQueueTarget): Promise<void> | void;
   steerQueuedGenerated?(
     request: ChatSendMessageRequest,
@@ -783,13 +756,11 @@ export interface ChatQueueServiceDependencies {
     canSteerNow: () => boolean,
     claimed: () => void,
   ): Promise<GeneratedSteeringResult>;
-  /** Retries refused steers' restores that found the queue held (CAN-8517). */
   retryHeldSteerRestores?(target: {
     projectId: string;
     worktreeId: string;
     chatId: string;
   }): Promise<void>;
-  /** Releases a refused steer's restore marker once the queue's restore settles (CAN-8550). */
   releaseSteerRestoration?(
     target: { projectId: string; worktreeId: string; chatId: string },
     rowId: string,
@@ -798,90 +769,66 @@ export interface ChatQueueServiceDependencies {
     request: ChatSendMessageRequest,
     origin: ChatQueueOrigin,
     fromQueue: boolean,
-    /** This admission's capability; the final dispatcher consumes it once. */
     authorization?: AuthorizedChatDispatch,
     options?: ChatQueueDispatchOptions,
   ): Promise<void | ChatDispatchOutcome>;
-  /**
-   * Register Stop ownership for a send the queue has accepted but not yet
-   * handed to the provider. The same send's turn preparation, begun inside
-   * `dispatch`, inherits a Stop that lands in between.
-   */
   beginTurnPreparation?(
     target: ChatQueueTarget & { readonly userMessageId?: string },
-  ): { readonly cancelled: boolean; finish(): void };
-  /**
-   * Interrupt the running turn. `beforeInterrupt` runs with no await before
-   * the provider is interrupted; a remote Run now passes its controller's
-   * pairing check (CAN-7877), and a throw leaves the turn running.
-   */
+  ): QueuePreparation;
   cancel(
     target: ChatQueueTarget,
-    options?: { readonly beforeInterrupt?: () => void },
+    options?: {
+      readonly beforeInterrupt?: () => void;
+      readonly confirmInterrupt?: () => Promise<void>;
+    },
   ): Promise<void>;
   settleCancelledTurn(
     target: ChatQueueTarget,
     turnUserMessageId?: string,
   ): void | Promise<void>;
-  /**
-   * Record that a send with no queue row failed before any provider had it,
-   * and why (CAN-9973). Resolves after the first save try; later ones run on
-   * their own.
-   */
   endUnsentTurn?(
     request: ChatSendMessageRequest,
     startedAt: number,
     reason: string,
   ): Promise<void>;
-  /**
-   * True when the provider session is already processing (or has internally
-   * accepted) a turn that did not originate through this queue service, such
-   * as a Claude background-task continuation waking an idle chat.
-   */
   hasActiveProviderTurn(target: ChatQueueTarget): boolean;
-  /**
-   * A host-only delivery with no launch intent yet (CAN-9908 B3q): the queue
-   * admits and keeps its row but never dispatches it (drain, immediate send,
-   * Run now) or merges it; a steer may still deliver it. Read from the
-   * request, so a row restored after a restart is held too. Absent, nothing
-   * is held. A host submits one through its hydrated path (the daemon's
-   * `submitHostDelivery`), so saved rows load ahead of it in durable order.
-   */
   holdsHostDelivery?(request: ChatSendMessageRequest): boolean;
-  /**
-   * Whether a provider session for the chat is registered, being created or
-   * prepared, or still tearing down (CAN-9948). An accepted prompt lives only
-   * in the session that took it, so with none of these it can never start.
-   * Absent, every accepted D keeps holding its gate.
-   */
+  readonly holdQueuedReply?: () => () => void;
+  drainHoldMs?(
+    target: ChatQueueTarget,
+  ): Promise<number | 'stopped' | undefined>;
+  readonly offersServed?: boolean;
+  isRefusedRow?(rowId: string): boolean;
+  onSenderHold?(target: ChatQueueTarget): SenderRetry | undefined;
+  onDequeue?(target: ChatQueueTarget): (() => void) | undefined;
+  onDrain?(target: ChatQueueTarget): (() => void) | undefined;
+  onNoDispatch?(target: ChatQueueTarget): void;
+  onRowsChanged?(): void;
+  selectAfterSenderHold?(
+    target: ChatQueueTarget,
+    rows: readonly PersistedHostQueuedMessage[],
+  ): Promise<SenderSelection | undefined> | undefined;
   hasLiveProviderSession?(target: ChatQueueTarget): boolean;
-  /** Selection snapshot of the active provider session, if one exists. */
   getActiveProviderPluginSelections?(
     target: ChatQueueTarget,
   ): ChatTabPluginSelections | undefined;
   getActiveProviderPluginDefaultsRevision?(
     target: ChatQueueTarget,
   ): number | undefined;
-  /** Whether the active provider session allows deferred tools (CAN-8830). */
   getActiveProviderDeferredToolsAllowed?(
     target: ChatQueueTarget,
   ): boolean | undefined;
   getCurrentPluginDefaultsRevision?(
     target: ChatQueueTarget,
   ): number | undefined;
-  /** Settle received events before a new dispatch replaces their route. */
   drainProviderEvents?(target: ChatQueueTarget): Promise<void>;
   endDiscardedTurns?(
     target: ChatQueueTarget,
     requests: readonly ChatSendMessageRequest[],
   ): Promise<void>;
-  /** True while a live Codex turn is paused for user input and can resume. */
   hasPendingProviderContinuation(target: ChatQueueTarget): boolean;
-  /** Live child/delegation work that remains after its root provider turn ends. */
   hasBackgroundWork?(target: ChatQueueTarget): boolean;
-  /** Native provider work that a session recycle would stop; excludes delegations. */
   hasNativeBackgroundWork?(target: ChatQueueTarget): boolean;
-  /** Injectable seams for session-reuse protection and force-send projection. */
   decideTurnSessionReuse?(
     request: ChatSendMessageRequest,
     options?: { deferRecreateMarkers?: boolean },
@@ -890,16 +837,16 @@ export interface ChatQueueServiceDependencies {
     target: ChatQueueTarget,
     decision: TurnSessionReuseDecision,
   ): boolean;
-  /** The chat tab's committed plugins; undefined without a tab (CAN-8630). */
   readCommittedPluginSelections?(
     target: ChatQueueTarget,
   ): Promise<CommittedPluginSelections | undefined>;
-  /** Persisted, user-editable tab options only; never transcript/generated metadata. */
   readPersistedTabOptions?(
     target: ChatQueueTarget,
   ): Promise<Partial<ChatSendMessageRequest>>;
-  /** A tool approval or a question for this chat is waiting on the user. */
   hasPendingUserDecision?(target: ChatQueueTarget): boolean;
+  pendingUserDecisionKind?(
+    target: ChatQueueTarget,
+  ): 'question' | 'approval' | undefined;
   persistRuntime(
     target: ChatQueueTarget,
     queuedMessageIds: readonly string[],
@@ -910,12 +857,10 @@ export interface ChatQueueServiceDependencies {
     inFlight?: PersistedHostQueuedMessage,
     write?: ChatQueuePersistenceWrite,
   ): void | Promise<void>;
-  /** Whether the provider prompt has already committed to the transcript. */
   hasCommittedMessage?(
     target: ChatQueueTarget,
     userMessageId: string,
   ): Promise<boolean>;
-  /** Whether the canonical chat runtime still has this tagged turn open. */
   isCanonicalTurnOpen?(
     target: ChatQueueTarget,
     turnUserMessageId: string,
@@ -927,104 +872,70 @@ export interface ChatQueueServiceDependencies {
     callback: () => void,
     delayMs: number,
   ): ReturnType<typeof setTimeout>;
-  /**
-   * Canonical turn ownership. The process queue passes the aggregate; without
-   * one, the provider inputs decide (isolated tests).
-   */
   ownership?: ChatQueueOwnershipPort;
-  /** Dispatch capabilities; defaults to the process registry. */
   authorization?: ChatDispatchAuthorizationPort;
-  /** Whether a project uses global (not per-tab) plugin defaults. */
   chatSurfaceUsesGlobalPluginDefaults?(projectId: string): boolean;
-  /** Whether a managed delegation delivery is still active (not yet settled). */
   isDelegationDeliveryActive?: (
     target: ChatQueueTarget,
     deliveryId: string,
   ) => boolean;
-  /** Whether typed sends in the project's chats may steer (CAN-10287). */
   checkTypedSteerWorkspace?: (projectId: string) => boolean;
-  /** Plugin selection equality, respecting MCP auth targets. */
   pluginSelectionsEqual?(
     a: ChatTabPluginSelections | undefined,
     b: ChatTabPluginSelections | undefined,
   ): boolean;
-  /** Normalize plugin selections to a canonical form. */
   normalizePluginSelections?(
     selections: ChatTabPluginSelections | undefined,
   ): ChatTabPluginSelections | undefined;
-  /** Why this chat scope is retired (read-only), or null if still active. */
   retiredChatScopeReason?(projectId: string, worktreeId: string): string | null;
-  /** Whether an error is a RetiredChatScopeError. */
   isRetiredChatScopeError?(error: unknown): boolean;
-  /** Whether an error is a turn auth preflight refusal. */
   isTurnAuthPreflightRefusal?(error: unknown): boolean;
-  /** Whether this request requires a commit-boundary hold guard (never steered). */
   hasBeforeCommitGuard?(request: ChatSendMessageRequest): boolean;
-  /** Reconstructs a commit-boundary hold guard for a recovered queued request. */
   resolveBeforeCommit?(
     request: ChatSendMessageRequest,
   ): Promise<ChatSendBeforeCommitCheck | undefined>;
-  /** Whether an error is a model gateway refusal. */
   isModelGatewayRefusal?(error: unknown): boolean;
-  /**
-   * The message of a refusal because the host hasn't read its model harness
-   * assignments (CAN-4706). The row is retired with it, its prompt kept as a
-   * failed turn, never parked, so later rows don't wait behind it.
-   */
+  isPayerRefusal?(error: unknown): boolean;
   modelHarnessAssignmentsRefusalMessage?(error: unknown): string | undefined;
-  /** Whether an error is an AgentSenderContextError. */
   isAgentSenderContextError?(error: unknown): boolean;
-  /** Create an agent send acceptance receipt for the request, if applicable. */
   agentSendAcceptanceReceipt?(
     request: ChatSendMessageRequest,
     acceptance: AgentSendAcceptanceFacts,
   ): ChatQueueCommandResult | undefined;
-  /** Report agent send accepted to the execution context; no-op when absent. */
   reportAgentSendAccepted?(
     request: ChatSendMessageRequest,
     acceptance: AgentSendAcceptanceFacts,
   ): void;
-  /** Revalidate agent steering actor authorization; no-op when absent. */
   revalidateAgentSteeringActor?(
     actor: NonNullable<ChatQueueCommandResult['agentSteeringActor']>,
     targetProjectId: string,
     rowProvenance?: unknown,
   ): Promise<void>;
-  /** Whether the workflow author lookup is unavailable; false when absent. */
   isWorkflowAuthorLookupUnavailable?(
     error: AgentSenderContextError,
     request: ChatSendMessageRequest,
   ): boolean;
-  /** Whether the request is an automation run input. */
   isAutomationRunInput?(request: ChatSendMessageRequest): boolean;
-  /** Whether an error means the background service is not running. */
   isBackgroundServiceNotRunning?(error: unknown): boolean;
-  /**
-   * Whether an error means the chat's settings are served by another host,
-   * so main may not read them (CAN-10147): the row waits, never re-drains.
-   */
+  onExternalRetryParked?(request: ChatSendMessageRequest, rowId: string): void;
+  onStoppedRestore?(rowId: string, revision: number): void;
+  isLiveRemoteRow?(rowId: string): boolean;
   isTaskChatSettingsUnserved?(error: unknown): boolean;
-  /** Whether an error means the chat scope is being deleted. */
+  isChatSessionLost?(error: unknown): boolean;
   isChatScopeDeletingError?(error: unknown): boolean;
-  /** Whether an error means a turn is held for background work. */
   isTurnHeldForBackgroundWorkError?(error: unknown): boolean;
-  /** Revalidates the agent sender context for a request; no-op when absent. */
   revalidateAgentSenderRequest?: (
     request: ChatSendMessageRequest,
   ) => Promise<void>;
-  /** Returns the readiness of an agent send target; 'ready' (proceed) when absent. */
   agentSendTargetReadiness?(
     request: ChatSendMessageRequest,
   ): Promise<'ready' | 'pending'>;
-  /** Wraps a dispatch in agent sender authority; calls handoff() directly when absent. */
   withAgentSenderAuthority?<Result>(
     request: ChatSendMessageRequest,
     handoff: () => Result | Promise<Result>,
     validate?: (request: ChatSendMessageRequest) => Promise<void>,
   ): Promise<Result>;
-  /** Record a session diagnostic; best-effort only. */
   recordSessionDiagnostic?(record: Record<string, unknown>): void;
-  /** Start a chat wait operation for recovery/backlog tracking. */
   startChatWaitOperation?(opts: {
     name: string;
     scope: { projectId?: string; worktreeId?: string; chatId?: string };
@@ -1037,44 +948,32 @@ export interface ChatQueueServiceDependencies {
     nativeTiming?: boolean;
     record?: (record: Record<string, unknown>) => void;
   }): ChatWaitOperation;
-  /** Whether a chat request uses terminal-backed (TUI) interface mode. */
   isTerminalBackedChatMode?(request: ChatSendMessageRequest): boolean;
-  /** Read Codex turn hold/terminal evidence for a session. */
   getCodexTurnEvidence?(sessionKey: string): CodexTurnEvidence;
-  /** Mark a Codex terminal as observed so it isn't replayed. */
   observeCodexTurnTerminal?(
     sessionKey: string,
     turnUserMessageId?: string,
   ): void;
-  /** Whether an error is an auto-model-routing apply error. */
-  isAutoModelRoutingApplyError?(error: unknown): boolean;
-  /** Whether an error is an auto-model-routing in-progress error. */
-  isAutoModelRoutingInProgressError?(
-    error: unknown,
-  ): error is { retryAfterMs: number };
-  /** Log a warning; no-op when absent. */
   logWarn?(message: string, ...args: unknown[]): void;
-  /** Cancel a retained terminal agent input that will never be delivered. */
   withdrawRetainedTerminalAgentInput?(
     request: ChatSendMessageRequest,
   ): Promise<void>;
-  /** Release a watcher's chat delivery authority (Electron-only). */
   releaseWatcherAuthority?(deliveryId: string): void | Promise<void>;
-  /** Edit a retained terminal agent input (Electron-only). */
   editRetainedTerminalAgentInput?(
-    request: Omit<ChatQueueEditRequest, 'remoteInput' | 'remoteSenderLabel'>,
+    request: Omit<
+      ChatQueueEditRequest,
+      'remoteInput' | 'remoteSenderLabel' | 'billing'
+    >,
     guard: ChatQueueEntryGuard | undefined,
     canCommit: ChatPairingCheck | undefined,
     remoteInput: boolean,
   ): Promise<ChatQueueMutationResult>;
-  /** Cancel a retained terminal agent input (Electron-only). */
   cancelRetainedTerminalAgentInput?(
     target: ChatQueueTarget,
     entryId: string,
     guard: ChatQueueEntryGuard | undefined,
     canCommit: ChatPairingCheck | undefined,
   ): Promise<ChatQueueMutationResult>;
-  /** Steer a queued input row through chat-state's input delivery (Electron-only). */
   steerQueued?(
     request: ChatSendMessageRequest,
     getQueuedIds: () => string[],
@@ -1082,20 +981,21 @@ export interface ChatQueueServiceDependencies {
     claim: () => void,
     origin: ChatQueueOrigin,
     deliveryType: 'restore',
-    pairingChecks: { actor?: ChatPairingCheck; row?: ChatPairingCheck },
+    pairingChecks: {
+      actor?: ChatPairingCheck;
+      row?: ChatPairingCheck;
+      held?: true;
+    },
     messageId: string,
     typed?:
       | { steerTurnId: string; stillAdmitted: () => boolean }
       | null
       | false,
   ): Promise<boolean | undefined>;
-  /** Recover the host runtime for a chat target (Electron-only). */
   recoverHostRuntime?(target: ChatQueueTarget): Promise<void>;
-  /** Whether a specific mutation has been committed (Electron-only). */
   hasMutation?(target: ChatQueueTarget, mutationId: string): Promise<boolean>;
 }
 
-/** The canonical ownership the queue reads and publishes its D owners into. */
 export type ChatQueueOwnershipPort = Pick<
   ChatTurnOwnershipSource,
   | 'getSnapshot'
@@ -1105,14 +1005,12 @@ export type ChatQueueOwnershipPort = Pick<
   | 'removeDispatchOwner'
 > & { isBound(): boolean };
 
-/** Retry delay after a failed canonical ownership read; admission stays closed. */
 const OWNERSHIP_HYDRATION_RETRY_MS = 1_000;
 
 function chatQueueKey(target: ChatQueueTarget): string {
   return `${target.projectId}/${target.worktreeId}/${target.chatId}`;
 }
 
-/** Requests carry more than identity; ownership is keyed by the bare scope. */
 function chatTurnScope(target: ChatQueueTarget): ChatQueueTarget {
   return {
     projectId: target.projectId,
@@ -1125,7 +1023,29 @@ function chatQueueRowKey(target: ChatQueueTarget, rowId: string): string {
   return `${chatQueueKey(target)}:${rowId}`;
 }
 
-/** The queue with `message` added where `insertQueuedMessage` puts it. */
+function hasProviderBlocker(
+  verdict: ReturnType<typeof evaluateTurnAdmission>,
+): boolean {
+  return (
+    verdict.kind === 'blocked' &&
+    verdict.blockers.some(
+      (blocker) => blocker.kind !== 'dispatch' && blocker.kind !== 'stop',
+    )
+  );
+}
+
+function captureRestoreIndex(
+  entry: ChatQueueEntry,
+  index: number,
+): () => number {
+  const ahead = new Set(entry.queue.slice(0, index).map((row) => row.id));
+  return () =>
+    entry.queue.reduce(
+      (position, row, i) => (ahead.has(row.id) ? i + 1 : position),
+      0,
+    );
+}
+
 function withQueuedMessage(
   queue: readonly HostQueuedMessage[],
   message: HostQueuedMessage,
@@ -1141,8 +1061,6 @@ function withQueuedMessage(
 }
 
 function prioritizeQueue(entry: ChatQueueEntry): void {
-  // Stable sorting keeps arrival order within both visible and internal rows.
-  // Hidden delegation deliveries always wait behind every visible queued row.
   entry.queue.sort(
     (left, right) =>
       Number(isInternalChatRequest(left.request)) -
@@ -1150,10 +1068,6 @@ function prioritizeQueue(entry: ChatQueueEntry): void {
   );
 }
 
-/**
- * Delegation provenance must be host-issued and still live before admission,
- * and a delegate is a message's sender only on its own delivery.
- */
 function validateDelegationDelivery(
   request: ChatSendMessageRequest,
   origin: ChatQueueOrigin,
@@ -1211,7 +1125,6 @@ function hasTrackedWatcherDelivery(
   );
 }
 
-/** A row an agent here sent, which runs with its sender's authority. */
 function agentSentRow(request: ChatSendMessageRequest): boolean {
   return (
     request.agentSent !== undefined ||
@@ -1328,7 +1241,6 @@ function watcherSharedFields(
   return shared;
 }
 
-/** Identity comes from the original part; shared settings remain current. */
 function requestWithWatcherPartIdentity(
   current: ChatSendMessageRequest,
   original: ChatSendMessageRequest,
@@ -1357,7 +1269,6 @@ function requestWithWatcherPartIdentity(
   };
 }
 
-/** A stale snapshot from an older writer must never be used to split a row. */
 function watcherPartsForMessage(
   message: HostQueuedMessage,
 ): QueuedWatcherPart[] | undefined {
@@ -1401,18 +1312,10 @@ function watcherPartsForMessage(
   return part ? [part] : undefined;
 }
 
-/**
- * The one test of a held remote row (CAN-7947): a row another computer
- * queued, read back from durable storage, has no live pairing check and its
- * sender can't be re-authorized from a later session. Every path that can
- * claim, send, steer or merge a queued row goes through this; the steer path
- * census lists them.
- */
 function isHeldRemoteRow(message: HostQueuedMessage): boolean {
   return message.heldRemote === true;
 }
 
-/** The same held delivery once saved: an omitted and an undefined field match. */
 export const sameDelivery = (
   saved: ChatSendMessageRequest,
   replay: ChatSendMessageRequest,
@@ -1422,10 +1325,6 @@ export const sameDelivery = (
     JSON.parse(JSON.stringify(replay)),
   );
 
-/**
- * Holds a held delivery's id until its save or cancel settles (CAN-9908). A
- * save and a cancel may hold it at once; a replay waits for every holder.
- */
 function lockHostDelivery(entry: ChatQueueEntry, id: string): () => void {
   let resolve = (): void => undefined;
   const promise = new Promise<void>((done) => (resolve = done));
@@ -1457,10 +1356,10 @@ function mergeableWatcherParts(
         row.editLocked ||
         row.watcherDeliveryHeld ||
         row.watcherConsolidationBoundary ||
-        // A remote send's row carries its own pairing check (CAN-7877): it
-        // never merges, so no row ever mixes input under different checks.
         row.canCommit !== undefined ||
+        row.checkRemotePairing !== undefined ||
         row.runNowGrant !== undefined ||
+        row.request.remoteInput === true ||
         isHeldRemoteRow(row),
     ) ||
     previous.origin !== next.origin ||
@@ -1480,8 +1379,6 @@ function mergeableWatcherParts(
   const opaque = parts.filter(
     (part) => part.request.consolidatedWatcherUserMessageIds !== undefined,
   );
-  // An opaque authority-bearing row cannot prove its composition. An opaque
-  // authority-free row behaves like a legacy no-id watcher, never a notice.
   if (opaque.some((part) => part.request.watcherDeliveryId !== undefined))
     return undefined;
   const watchers = parts.filter((part) => part.authority === 'watcher');
@@ -1504,7 +1401,6 @@ function combinedWatcherRequest(
       ? parts[0]
       : undefined;
   const combined = { ...request };
-  // Never inherit a head's identity, including stale snapshots, by spreading it.
   for (const field of WATCHER_IDENTITY_FIELDS) {
     if (field !== 'text' && field !== 'userMessageId') delete combined[field];
   }
@@ -1565,10 +1461,6 @@ function combinedWatcherRequest(
   };
 }
 
-/**
- * Another computer is never shown an internal row (a delegation's delivery),
- * so its actions find none: they answer as for a missing row (CAN-8626).
- */
 function hiddenFromPairedCaller(
   message: HostQueuedMessage | undefined,
   canCommit: ChatPairingCheck | undefined,
@@ -1580,10 +1472,6 @@ function hiddenFromPairedCaller(
   );
 }
 
-/**
- * A person's own Cowork, Code worktree or Bot send that asks to steer the
- * turn it names (CAN-8967, CAN-10286, CAN-10287, CAN-8542, CAN-10288).
- */
 function isTypedSteerRequest(
   request: ChatSendMessageRequest,
   checkTypedSteerWorkspace?: (projectId: string) => boolean,
@@ -1621,6 +1509,8 @@ function canSteerQueuedMessage(
     entry.creditHold !== undefined ||
     entry.worktreeSetupHold !== undefined ||
     entry.backgroundWorkHold?.has(message.id) === true ||
+    message.launchWait !== undefined ||
+    message.checkRemotePairing !== undefined ||
     message.ordinaryOnly === true ||
     isHeldRemoteRow(message) ||
     message.editLocked ||
@@ -1628,26 +1518,12 @@ function canSteerQueuedMessage(
     isGeneratedInputRequest(message.request) ||
     message.requiredAccountProxyConnectionId !== undefined ||
     steerBlockedByCapabilityChange(entry, message, turnPhase, deps) ||
-    // An ambient Slack message (CAN-9801) runs only as its own restricted
-    // turn, never joined to another, and nothing joins a running one.
     isSlackAmbientMessageId(message.request.userMessageId) ||
     isSlackAmbientMessageId(entry.activeTurnUserMessageId) ||
     entry.frozenForDeletion
   );
 }
 
-/**
- * Whether the chat's provider session allows deferred tools: the registered
- * session's own setting, which a revived session keeps without a turn-settings
- * overlay, else the overlay's (CAN-8830).
- */
-
-/**
- * The running turn can't take this row because settings changed: the row's
- * own (unknown or mismatched plugin snapshot), or the live session's, which
- * waits to apply new settings at its next turn and refuses every steer
- * (CAN-9876). The row's Steer is then disabled and says why.
- */
 function steerBlockedByCapabilityChange(
   entry: ChatQueueEntry,
   message: HostQueuedMessage,
@@ -1665,11 +1541,6 @@ function steerBlockedByCapabilityChange(
   );
 }
 
-/**
- * The row's settings differ from the running turn's known plugin snapshot.
- * An unknown snapshot proves nothing, so it is not a settings change
- * (CAN-7356).
- */
 function knownSettingsMismatch(
   entry: ChatQueueEntry,
   message: HostQueuedMessage,
@@ -1692,20 +1563,11 @@ function knownSettingsMismatch(
           normalizedSelections,
         ) ?? true
       ) ||
-      // A row with deferred tools off never joins a turn that allows them;
-      // unknown counts as allowed (CAN-8830).
       (message.request.deferredToolsAllowed === false &&
         entry.activeDeferredToolsAllowed !== false))
   );
 }
 
-/**
- * A typed send that can't steer because settings changed: its own (plugins,
- * tools) or the live session's (model, sign-in, routing). It waits for the
- * next turn, where the new settings apply (CAN-7356). Only the live
- * session's reason or a known mismatch says so; an unknown snapshot stays
- * `steer_unavailable`.
- */
 function typedSteerSettingsChange(
   entry: ChatQueueEntry,
   message: HostQueuedMessage,
@@ -1731,20 +1593,17 @@ function isStaleEntry(
   );
 }
 
-/**
- * Why a queued row waits, as live Remote Control session summaries carry it:
- * the reason and, on a held remote row, its sender's name (CAN-7947).
- */
 export function queuedMessageWaitingFields(
   view: Pick<
     HostQueuedMessageView,
-    'waitingReason' | 'heldRemoteSenderLabel' | 'steerRefusal'
+    'waitingReason' | 'heldRemoteSenderLabel' | 'steerRefusal' | 'queueStall'
   >,
 ): Pick<
   HostQueuedMessageView,
-  'waitingReason' | 'heldRemoteSenderLabel' | 'steerRefusal'
+  'waitingReason' | 'heldRemoteSenderLabel' | 'steerRefusal' | 'queueStall'
 > {
   return {
+    ...(view.queueStall ? { queueStall: view.queueStall } : {}),
     ...(view.steerRefusal ? { steerRefusal: view.steerRefusal } : {}),
     ...(view.waitingReason !== undefined
       ? { waitingReason: view.waitingReason }
@@ -1755,11 +1614,6 @@ export function queuedMessageWaitingFields(
   };
 }
 
-/**
- * A refused typed steer says why only while the turn that refused it runs and
- * nothing else holds the row (CAN-9857). Checked here, at read time, so a
- * turn ending or a settings change needs no cleanup.
- */
 function shownSteerRefusal(
   message: HostQueuedMessage,
   entry: ChatQueueEntry,
@@ -1781,15 +1635,24 @@ function shownSteerRefusal(
   );
 }
 
+interface MemoryHeldRows {
+  readonly rowIds: ReadonlySet<string>;
+  readonly oldestRowId: string;
+}
+
 function queuedMessageView(
   message: HostQueuedMessage,
   entry: ChatQueueEntry,
   turnPhase: ChatTurnPhase,
   deps?: Pick<
     ChatQueueServiceDependencies,
-    'pluginSelectionsEqual' | 'normalizePluginSelections'
+    | 'pluginSelectionsEqual'
+    | 'normalizePluginSelections'
+    | 'pressReleasesCreditHold'
   >,
+  memoryHeld?: MemoryHeldRows,
 ): HostQueuedMessageView {
+  const heldForMemory = memoryHeld?.rowIds.has(message.id) === true;
   const autoResume = readAutoResumeMetadata(message.request.autoResume);
   return {
     id: message.id,
@@ -1824,13 +1687,17 @@ function queuedMessageView(
           ...(!entry.creditHold.funded
             ? { retryBlockedReason: 'insufficient_credits' as const }
             : {}),
+          ...(deps?.pressReleasesCreditHold && !message.launchWait
+            ? { heldUntilRetry: true as const }
+            : {}),
         }
       : {}),
     ...(message.editLocked === true ? { editLocked: true } : {}),
-    // Nothing behind a worktree setup hold may run before the turn it holds.
-    ...(entry.worktreeSetupHold !== undefined
+    ...(entry.worktreeSetupHold !== undefined ||
+    (heldForMemory && memoryHeld?.oldestRowId !== message.id)
       ? { forceLocked: true as const }
       : {}),
+    ...(heldForMemory ? { waitingReason: 'memory' as const } : {}),
     ...(turnPhase === 'foreground' && steersAsGenerated(message.request)
       ? { waitingReason: 'steer_unavailable' }
       : {}),
@@ -1852,6 +1719,15 @@ function queuedMessageView(
     ...(canSteerQueuedMessage(entry, message, turnPhase, deps)
       ? { canSteer: true }
       : {}),
+    ...(turnPhase !== 'foreground' &&
+    (entry.desktopAppWait?.has(message.id) === true ||
+      (entry.senderHold?.id === message.id &&
+        entry.senderHold.heldByChat !== true))
+      ? { waitingReason: 'desktop_app' as const }
+      : {}),
+    ...(message.payerRefused === true
+      ? { waitingReason: 'billing_check' as const }
+      : {}),
     ...(entry.backgroundWorkHold?.has(message.id) === true
       ? {
           waitingReason: 'background_work',
@@ -1861,8 +1737,6 @@ function queuedMessageView(
     ...(steerBlockedByCapabilityChange(entry, message, turnPhase, deps)
       ? { steerBlockedByCapabilityChange: true }
       : {}),
-    // Sent from a paired computer before a restart: only a send from this
-    // computer releases it (CAN-7947). The name is display-only.
     ...(isHeldRemoteRow(message)
       ? {
           waitingReason: 'remote_held' as const,
@@ -1871,6 +1745,10 @@ function queuedMessageView(
             : {}),
         }
       : {}),
+    ...(message.launchWait && {
+      waitingReason: message.launchWait.reason,
+      forceLocked: true as const,
+    }),
     ...(message.restartHeldChanges
       ? { restartHeldChanges: message.restartHeldChanges }
       : {}),
@@ -1881,6 +1759,34 @@ function queuedMessageView(
       ? { watcherFired: message.request.watcherFired }
       : {}),
   };
+}
+
+function noteMovedMessages(
+  row: HostQueuedMessage,
+  source: Pick<HostQueuedMessage, 'id' | 'request' | 'movedFrom'>,
+): void {
+  const noted = [...(row.movedFrom ?? []), ...(source.movedFrom ?? [])];
+  const {
+    userMessageId: rowMessageId,
+    consolidatedWatcherUserMessageIds = [],
+  } = row.request;
+  row.movedFrom = Array.from(
+    new Set([rowMessageId, ...consolidatedWatcherUserMessageIds]),
+  ).flatMap((userMessageId) => {
+    const rowIds = new Set(
+      noted
+        .filter((move) => move.userMessageId === userMessageId)
+        .map(({ fromRowId }) => fromRowId),
+    );
+    const { request } = source;
+    if (
+      request.userMessageId === userMessageId ||
+      request.consolidatedWatcherUserMessageIds?.includes(userMessageId)
+    )
+      rowIds.add(source.id);
+    rowIds.delete(row.id);
+    return Array.from(rowIds, (fromRowId) => ({ userMessageId, fromRowId }));
+  });
 }
 
 function durableQueue(entry: ChatQueueEntry): readonly HostQueuedMessage[] {
@@ -1899,6 +1805,31 @@ function isEntryBeingDeleted(entry: ChatQueueEntry): boolean {
   );
 }
 
+export function returnedPlace(
+  before: readonly string[],
+  id: string,
+  queued: readonly string[],
+): number {
+  const place = before.indexOf(id);
+  const behind = queued.findIndex((other) => before.indexOf(other) > place);
+  if (behind >= 0) return behind;
+  return (
+    queued.reduce(
+      (last, other, index) => (before.includes(other) ? index : last),
+      -1,
+    ) + 1
+  );
+}
+
+function returnedToQueue(error: unknown): boolean {
+  return (
+    typeof error === 'object' &&
+    error !== null &&
+    'returnedToQueue' in error &&
+    error.returnedToQueue === true
+  );
+}
+
 function hasOrdinarySteerFallback(error: unknown): boolean {
   return (
     typeof error === 'object' &&
@@ -1908,12 +1839,6 @@ function hasOrdinarySteerFallback(error: unknown): boolean {
   );
 }
 
-/**
- * Whether a dispatched request is an automation run's input: a native
- * automation's own send, or a pipeline step of an automation's run (or its
- * watcher follow-up). Reads host-owned origin fields only, never step
- * inputs. Main's queue and core-daemon's share it (CAN-9910 row 35).
- */
 export function isAutomationRunInput(
   request: Pick<
     ChatSendMessageRequest,
@@ -1934,12 +1859,10 @@ export function isAutomationRunInput(
 
 export class ChatQueueService {
   private readonly entries = new Map<string, ChatQueueEntry>();
-  /** Normal leases are valid only for the exact entry that issued them. */
   private readonly revivalLeaseEntries = new WeakMap<
     ChatQueueRevivalLease,
     ChatQueueEntry
   >();
-  /** An accepted revival that had no entry yet, and can confirm one later. */
   private readonly pendingInertRevivalLeases = new Map<
     string,
     ChatQueueRevivalLease
@@ -1951,29 +1874,21 @@ export class ChatQueueService {
   private readonly committedMessageFallbackRetries = new Map<string, number>();
   private readonly editLockAttempts = new WeakMap<HostQueuedMessage, symbol>();
   private readonly editLockOwners = new WeakMap<HostQueuedMessage, string>();
-  /** Remote hold saves in flight, by attempt; `closed` once its session ends. */
   private readonly holdSaves = new Map<
     symbol,
     { owner: string; closed?: true }
   >();
-  /** Sessions that took holds and haven't ended (CAN-8548). */
   private readonly liveHoldOwners = new Set<string>();
   private readonly editLockSaves = new WeakMap<
     HostQueuedMessage,
     Promise<void>
   >();
-  /**
-   * A queued request's rewritten copies, each to the caller's own request:
-   * the caller's host-only options are keyed by it (CAN-8798). A pending
-   * save may still hold the earlier request, so it is never changed.
-   */
   private readonly callerRequests = new WeakMap<
     ChatSendMessageRequest,
     ChatSendMessageRequest
   >();
   private readonly activeInputHydrations = new Map<string, number>();
   private readonly generatedSubmissions = new Map<string, Promise<void>>();
-  /** Sends that start now or are refused, until admission is final (CAN-8505). */
   private readonly startNowOnlySubmissions =
     new WeakSet<ChatSendMessageRequest>();
   private readonly inputRestorations = new Map<string, Promise<void>>();
@@ -1987,24 +1902,38 @@ export class ChatQueueService {
     readonly dispose: () => void;
   };
   private startupDrainHeld = false;
+  private memoryReleaseAwaitingStartup = false;
 
-  // A true private field, so the minified main bundle shortens every access.
   readonly #dependencies: ChatQueueServiceDependencies;
+
+  readonly #memoryHoldUnsubscribe: (() => void) | undefined;
 
   public constructor(dependencies: ChatQueueServiceDependencies) {
     this.#dependencies = dependencies;
+    this.#memoryHoldUnsubscribe = dependencies.memoryHold?.subscribe(() =>
+      this.onMemoryHoldChanged(),
+    );
+  }
+
+  public dispose(): void {
+    this.#memoryHoldUnsubscribe?.();
+  }
+
+  public queueCounts(): { chats: number; queuedMessages: number } {
+    let queuedMessages = 0;
+    for (const entry of this.entries.values())
+      queuedMessages += entry.queue.length;
+    return { chats: this.entries.size, queuedMessages };
   }
 
   #warn(message: string, ...args: unknown[]): void {
     this.#dependencies.logWarn?.(message, ...args);
   }
 
-  /** A host-only delivery: queued and kept, never dispatched (CAN-9908). */
   private readonly holdsHostDelivery = (
     request: ChatSendMessageRequest,
   ): boolean => this.#dependencies.holdsHostDelivery?.(request) === true;
 
-  /** Queue an eligibility reread on the next turn of the configured scheduler. */
   public notifySteeringEligibility(sessionKey: string): void {
     const entry = this.entries.get(sessionKey);
     if (!entry) return;
@@ -2012,17 +1941,11 @@ export class ChatQueueService {
     this.scheduleSteerBlockedReasonRefresh(entry);
   }
 
-  /**
-   * Re-reads the session's steer block reason after the notifying change
-   * settles, and shows a new one on waiting rows and in the composer
-   * (CAN-7356). One read per burst of notifications.
-   */
   private scheduleSteerBlockedReasonRefresh(entry: ChatQueueEntry): void {
     if (entry.steerBlockedReasonTimer) return;
     entry.steerBlockedReasonTimer = this.#dependencies.schedule(() => {
       delete entry.steerBlockedReasonTimer;
       if (this.entries.get(chatQueueKey(entry.target)) !== entry) return;
-      // Every waiting row's Steer follows the session's reason.
       if (
         this.refreshSessionSteerBlockedReason(entry) &&
         entry.queue.length > 0
@@ -2032,12 +1955,6 @@ export class ChatQueueService {
     }, 0);
   }
 
-  /**
-   * Writes the session's reason to the runtime unless the runtime already
-   * acknowledged it. A host that doesn't steer typed sends writes nothing
-   * new and forgets the acknowledgement, because turn boundaries keep
-   * replacing the runtime's capabilities meanwhile.
-   */
   private publishSessionSteerBlockedReason(entry: ChatQueueEntry): void {
     if (this.#dependencies.typedSteeringEnabled?.() !== true) {
       delete entry.shownSteerBlockedReason;
@@ -2053,9 +1970,6 @@ export class ChatQueueService {
     void Promise.resolve()
       .then(() => this.#dependencies.publishSteerBlockedReason?.(entry.target))
       .then(() => {
-        // A newer reason is written by the notification that brought it,
-        // and a host that stopped steering meanwhile leaves nothing
-        // acknowledged.
         if (
           entry.sessionSteerBlockedReason === reason &&
           this.#dependencies.typedSteeringEnabled?.() === true
@@ -2070,7 +1984,6 @@ export class ChatQueueService {
       });
   }
 
-  /** Re-reads the session's steer block reason; true when it changed. */
   private refreshSessionSteerBlockedReason(entry: ChatQueueEntry): boolean {
     let reason: ChatSteerBlockedReason | undefined;
     try {
@@ -2103,14 +2016,73 @@ export class ChatQueueService {
     return true;
   }
 
-  private nextDispatchableRowIndex(entry: ChatQueueEntry): number {
-    return entry.queue.findIndex(
-      (message) =>
-        !message.watcherDeliveryHeld &&
-        !isHeldRemoteRow(message) &&
-        !this.holdsHostDelivery(message.request) &&
-        !entry.backgroundWorkHold?.has(message.id),
+  private dispatchable(
+    entry: ChatQueueEntry,
+    message: HostQueuedMessage,
+  ): boolean {
+    return (
+      !message.watcherDeliveryHeld &&
+      !isHeldRemoteRow(message) &&
+      !this.holdsHostDelivery(message.request) &&
+      !entry.backgroundWorkHold?.has(message.id) &&
+      message.launchWait?.reason !== 'voice_approval' &&
+      message.launchWait?.reason !== 'approval_unavailable'
     );
+  }
+
+  private nextDispatchableRowIndex(entry: ChatQueueEntry): number {
+    const index = entry.queue.findIndex((message) =>
+      this.dispatchable(entry, message),
+    );
+    return entry.queue[index]?.launchWait ? -1 : index;
+  }
+
+  private letsPass(head: HostQueuedMessage | undefined): boolean {
+    return (
+      this.#dependencies.offersServed === true ||
+      (head !== undefined &&
+        this.#dependencies.isRefusedRow?.(head.id) !== false)
+    );
+  }
+
+  private claimCheckOver(
+    target: ChatQueueTarget,
+    entry: ChatQueueEntry,
+    passed: readonly HostQueuedMessage[],
+    revisions: readonly (number | undefined)[],
+    check: SenderClaimCheck,
+  ): SenderClaimCheck {
+    return async (current) => {
+      if (!(await check(current))) return false;
+      if (this.entries.get(chatQueueKey(target)) !== entry) return false;
+      if (passed.length > 0 && !this.letsPass(passed[0])) return false;
+      const first = this.nextDispatchableRowIndex(entry);
+      return passed.every(
+        (row, at) =>
+          entry.queue[first + at] === row &&
+          row.revision === revisions[at] &&
+          this.dispatchable(entry, row) &&
+          !this.isEffectivelyLocked(row),
+      );
+    };
+  }
+
+  private onlyAfterEdit(entry: ChatQueueEntry, id: string): string | undefined {
+    return this.#dependencies.offersServed === true ||
+      entry.queue[this.nextDispatchableRowIndex(entry)]?.id === id
+      ? undefined
+      : id;
+  }
+
+  private mayDrainAfterEdit(entry: ChatQueueEntry, id: string): boolean {
+    const head = entry.queue[this.nextDispatchableRowIndex(entry)];
+    if (head?.id === id) return true;
+    const mayPass =
+      this.#dependencies.selectAfterSenderHold !== undefined &&
+      (this.#dependencies.offersServed === true ||
+        (head !== undefined &&
+          this.#dependencies.isRefusedRow?.(head.id) === true));
+    return mayPass && entry.queue.some((row) => row.id === id);
   }
 
   private clearExternalRetryPark(entry: ChatQueueEntry, rowId: string): void {
@@ -2120,7 +2092,6 @@ export class ChatQueueService {
   private isExternalRetryParkActive(entry: ChatQueueEntry): boolean {
     if (entry.externalRetryParked === undefined) return false;
     this.isBackgroundWorkHoldActive(entry.target, entry);
-    // A refusal on a later row cannot park an earlier row once it is eligible.
     return (
       entry.queue[this.nextDispatchableRowIndex(entry)]?.id ===
       entry.externalRetryParked
@@ -2142,8 +2113,6 @@ export class ChatQueueService {
       if (!entry.queue.some((message) => message.id === rowId))
         this.clearBackgroundWorkHold(entry, rowId);
     }
-    // A refusal protects that row's session requirements, not the whole chat.
-    // Later input still goes through the same admission and identity checks.
     return hold.size > 0 && this.nextDispatchableRowIndex(entry) < 0;
   }
 
@@ -2217,7 +2186,6 @@ export class ChatQueueService {
     }, 0);
   }
 
-  /** Queued watcher rows the provider has not refused since eligibility last changed. */
   private untriedQueuedGenerated(entry: ChatQueueEntry): HostQueuedMessage[] {
     const revision = entry.steeringEligibilityRevision ?? 0;
     const untried = entry.queue.filter((candidate) => {
@@ -2240,8 +2208,6 @@ export class ChatQueueService {
     );
     if (internalRows.length === 0) return untried;
 
-    // Generated visible rows retain their established watcher/automation
-    // behavior. A visible row of any kind otherwise outranks hidden work.
     const visibleGenerated = untried.filter(
       (candidate) => !isInternalChatRequest(candidate.request),
     );
@@ -2251,8 +2217,6 @@ export class ChatQueueService {
     )
       return [];
 
-    // Only the oldest internal row may be automatically steered. A refusal,
-    // settings mismatch, or missing capability holds every later delegation.
     const firstInternal = internalRows[0];
     return firstInternal && untried.includes(firstInternal)
       ? [firstInternal]
@@ -2273,8 +2237,6 @@ export class ChatQueueService {
       entry.steeringPending = false;
       return;
     }
-    // A row the user is editing, or whose settings no longer match the running
-    // session, does not hold the rows behind it.
     const message = untried.find((candidate) =>
       this.canStartQueuedGeneratedSteering(entry, candidate),
     );
@@ -2284,9 +2246,6 @@ export class ChatQueueService {
     const eligibilityRevision = entry.steeringEligibilityRevision ?? 0;
     const operationEpoch = entry.operationEpoch ?? 0;
     const originalIndex = entry.queue.indexOf(message);
-    // The provider is handed the request the row holds now. A change to the
-    // row while the attempt runs fails the guard, so a stale request is never
-    // claimed in place of the row.
     const steeredRequest = message.request;
     const owner = Symbol('chat-queue-generated-steering');
     entry.recoveryOwner = owner;
@@ -2329,10 +2288,6 @@ export class ChatQueueService {
       entry.claimedQueueRowIds ??= new Set<string>();
       entry.claimedQueueRowIds.add(message.id);
       if (!removeQueuedRow()) return;
-      // The durable claim wrote this queue without the candidate. Write it
-      // again from the live queue: a queue write computed before the claim
-      // and applied after it would otherwise bring the claimed row back for
-      // a reload to resend.
       this.broadcastBestEffort(target, entry);
     };
     const refuseUntilEligibilityChanges = (): void => {
@@ -2352,9 +2307,6 @@ export class ChatQueueService {
       );
       if (result?.status === 'handled') {
         this.releaseWatcherAuthority(steeredRequest);
-        // A durable, already-owned delivery can be reported as handled without
-        // a new claim callback. Retire its stale host projection only after
-        // that result arrives, never before coordinator settlement.
         if (!claimed && removeQueuedRow()) {
           wait.phase('queue_persistence');
           const persistence = this.broadcast(target, entry);
@@ -2379,37 +2331,25 @@ export class ChatQueueService {
       }
     } catch (error) {
       if (claimed) {
-        // Settlement after a durable claim is ambiguous: provider I/O may
-        // already have accepted this delivery. A rejected restore ends here
-        // too. Either way delivery keeps the input, and it is never turned
-        // back into resendable queue input.
         this.#warn(
           '[chat-queue] Watcher delivery settlement failed after its durable claim; retaining delivery ownership:',
           error,
         );
       } else {
-        // Nothing was claimed, so the row is still queued. Leave it until
-        // eligibility changes instead of trying it again in this pass.
         refuseUntilEligibilityChanges();
         throw error;
       }
     } finally {
-      // Its refused steer's restore marker, held until this restore settled.
       void this.#dependencies
         .releaseSteerRestoration?.(target, steeredRequest.userMessageId)
         .catch(() => undefined);
-      if (entry.recoveryOwner === owner) {
-        delete entry.recoveryOwner;
-        entry.recoveryInFlight = false;
-      }
+      this.releaseRecoveryGuard(entry, owner);
       this.finishRecoveryWait(entry, wait);
       entry.steeringInFlight = false;
       delete entry.steeringRowId;
       if (this.entries.get(chatQueueKey(target)) === entry) {
         if (this.getTurnPhase(target, entry) !== 'foreground')
           this.scheduleDrain(target, entry, 0);
-        // One trigger covers every queued watcher row: go on to the rows this
-        // pass has not tried yet.
         if (this.untriedQueuedGenerated(entry).length > 0)
           entry.steeringPending = true;
         this.schedulePendingGeneratedSteering(entry);
@@ -2443,11 +2383,8 @@ export class ChatQueueService {
       entry.frozenForDeletion !== true &&
       entry.discardedForDeletion !== true &&
       entry.authenticationPause === undefined &&
-      // Only a running turn can take it. A gate or an accepted prompt alone
-      // cannot, and retrying on every wake would loop for as long as it is held.
       this.readTurnActivity(target, entry).hasForegroundProviderWork &&
       !this.awaitsUserDecision(target) &&
-      // An overflow row waits for the next turn instead of retrying this one.
       !isCurrentTurnBindingFull(target) &&
       !steerBlockedByCapabilityChange(
         entry,
@@ -2468,8 +2405,6 @@ export class ChatQueueService {
     claimed: boolean,
   ): boolean {
     const queued = entry.queue.find((candidate) => candidate.id === message.id);
-    // Before the claim the row is still queued and still holds the request the
-    // provider is being handed. After it the queue no longer holds the row.
     const rowStateMatches = claimed
       ? queued === undefined
       : queued === message && message.request === steeredRequest;
@@ -2481,8 +2416,6 @@ export class ChatQueueService {
       entry.reservation === undefined &&
       (entry.operationEpoch ?? 0) === operationEpoch &&
       rowStateMatches &&
-      // Until its claim commits, an internal row yields to any visible row
-      // or older internal row that is now ahead of it.
       (claimed ||
         !isInternalChatRequest(message.request) ||
         entry.queue[0] === message) &&
@@ -2509,23 +2442,10 @@ export class ChatQueueService {
     );
   }
 
-  /**
-   * A turn blocked on a question or a tool approval reads steered input only
-   * after the person answers, and steered input that is pending when the app
-   * quits is left uncertain and never resent. Automatic steering therefore
-   * leaves generated input queued for the next turn. The person's own Steer
-   * is not gated here.
-   */
   private awaitsUserDecision(target: ChatQueueTarget): boolean {
     return this.#dependencies.hasPendingUserDecision?.(target) === true;
   }
 
-  /**
-   * Put a watcher row back in the queue after the provider proved it refused
-   * the delivery. The delivery ledger decides whether the input may be queued
-   * again: it rejects this write once Stop or Interrupt has superseded the
-   * delivery, and then the row is taken back out.
-   */
   private async restoreRefusedGenerated(
     target: ChatQueueTarget,
     entry: ChatQueueEntry,
@@ -2571,8 +2491,6 @@ export class ChatQueueService {
     }
     entry.persistedInputIds.add(message.id);
     if (watcherDeliveryHeld) {
-      // Restore the ledger claim with its epoch/attempt fence before splitting;
-      // a failed or superseded restore must never publish innocent parts.
       this.splitHeldWatcherRow(message, entry);
       await this.persistRestoredQueueUntilDurable(target, entry);
       this.armHeldWatcherRetry(target, entry);
@@ -2580,10 +2498,6 @@ export class ChatQueueService {
     }
   }
 
-  /**
-   * `ownTurnUserMessageId` names the turn the calling operation armed the
-   * host gate for, so its own gate does not read as another turn's.
-   */
   private readTurnActivity(
     target: ChatQueueTarget,
     entry?: ChatQueueEntry,
@@ -2610,8 +2524,6 @@ export class ChatQueueService {
       },
       operationOwner,
     );
-    // Another D/S owner or unknown ownership closes admission, but it is not
-    // provider work: it must never adopt the host gate.
     return canonical !== undefined &&
       (canonical.hostOwned || (canonical.waiting && unknownBlocks)) &&
       activity.turnPhase !== 'foreground'
@@ -2626,13 +2538,6 @@ export class ChatQueueService {
     return this.#dependencies.ownership;
   }
 
-  /**
-   * What canonical ownership says about admission. Provider foreground is
-   * receipt or committed `current` or unacknowledged lifecycle; host owners
-   * are other D/S owners; unknown or loading knowledge waits and starts a read.
-   * shortcut: with no state service bound there is no canonical state, so the
-   * provider inputs decide (undefined); production always binds one.
-   */
   private readCanonicalOwnership(
     target: ChatQueueTarget,
     callerToken: symbol | undefined,
@@ -2653,9 +2558,7 @@ export class ChatQueueService {
     }
     const blockers = verdict.kind === 'blocked' ? verdict.blockers : [];
     return {
-      providerForeground: blockers.some(
-        (blocker) => blocker.kind !== 'dispatch' && blocker.kind !== 'stop',
-      ),
+      providerForeground: hasProviderBlocker(verdict),
       hostOwned: blockers.some(
         (blocker) => blocker.kind === 'dispatch' || blocker.kind === 'stop',
       ),
@@ -2663,11 +2566,6 @@ export class ChatQueueService {
     };
   }
 
-  /**
-   * Follow canonical settlement: release a gate adopted from canonical
-   * provider evidence once that evidence settles, and re-drain as soon as
-   * ownership admits a queued row.
-   */
   private subscribeToOwnership(ownership: ChatQueueOwnershipPort): void {
     if (this.ownershipSubscription?.source === ownership) return;
     this.ownershipSubscription?.dispose();
@@ -2692,10 +2590,8 @@ export class ChatQueueService {
       }
       if (entry.queue.length === 0) return;
       if (verdict.kind === 'allow') this.scheduleDrain(entry.target, entry, 0);
-      // A drain that stood down on unknown ownership waits for this read.
       else if (verdict.kind === 'wait')
         this.requestOwnershipHydration(entry.target);
-      // Retries no refused row: the eligibility revision is unchanged.
       else if (!providerSettled) this.schedulePendingGeneratedSteering(entry);
     });
     this.ownershipSubscription = { source: ownership, dispose };
@@ -2708,8 +2604,6 @@ export class ChatQueueService {
     this.ownershipHydrations.add(key);
     void this.hydrateOwnership(scope).finally(() => {
       this.ownershipHydrations.delete(key);
-      // A failed or superseded read stays unknown, so admission stays closed;
-      // retry.
       const entry = this.entries.get(key);
       if (
         entry &&
@@ -2720,7 +2614,6 @@ export class ChatQueueService {
     });
   }
 
-  /** Whether an admission must first learn this chat's canonical ownership. */
   private needsOwnershipHydration(target: ChatQueueTarget): boolean {
     const ownership = this.ownership;
     return (
@@ -2729,22 +2622,12 @@ export class ChatQueueService {
     );
   }
 
-  /** Learn canonical ownership before an admission decision; never throws. */
   private async hydrateOwnership(target: ChatQueueTarget): Promise<void> {
     try {
       await this.ownership?.hydrate(chatTurnScope(target));
-    } catch {
-      // Unknown knowledge keeps admission closed at the next read.
-    }
+    } catch {}
   }
 
-  /**
-   * Ordinary admission for a host dispatch with no queue row (a direct
-   * launcher, Resume, the standalone direct path; contracts §6): install its
-   * D and issue its capability, or return undefined while admission is
-   * blocked. The caller hands the capability to the final dispatcher, then
-   * reports `handedOff`, or releases D when that dispatch does not start.
-   */
   public async admitDirectDispatch(
     target: ChatQueueTarget,
     userMessageId: string,
@@ -2754,8 +2637,6 @@ export class ChatQueueService {
       await this.hydrateOwnership(target);
     const ownership = this.ownership;
     const entry = this.getOrCreateEntry(target);
-    // Only the continuation a hold was taken for passes it, so it does not
-    // queue behind its own hold; every other dispatch stays blocked by it.
     const hold =
       holderId !== undefined && entry.directDispatchHold?.holderId === holderId
         ? entry.directDispatchHold
@@ -2801,11 +2682,6 @@ export class ChatQueueService {
     };
   }
 
-  /**
-   * Admission for a continuation whose predecessor may still be settling (its
-   * end commits after the reload asks to continue): wait for canonical
-   * ownership to admit it, or return undefined once `signal` aborts.
-   */
   public async admitDirectDispatchWhenAllowed(
     target: ChatQueueTarget,
     userMessageId: string,
@@ -2815,7 +2691,6 @@ export class ChatQueueService {
     const key = chatQueueKey(target);
     while (!signal.aborted) {
       let stopWaiting: (() => void) | undefined;
-      // Subscribe before checking, so a change between the two still wakes.
       const changed = new Promise<void>((resolve) => {
         const dispose = this.ownership?.subscribe((snapshot) => {
           if (chatQueueKey(snapshot.scope) === key) resolve();
@@ -2841,8 +2716,6 @@ export class ChatQueueService {
           }
           return admission;
         }
-        // A failed ownership read already resolved `changed`; retry it on a
-        // delay rather than at once.
         if (this.needsOwnershipHydration(target))
           await this.delayUnlessAborted(OWNERSHIP_HYDRATION_RETRY_MS, signal);
         else await changed;
@@ -2853,7 +2726,6 @@ export class ChatQueueService {
     return undefined;
   }
 
-  /** {@link runAdmittedDirectDispatch} for this queue. */
   public async runDirectDispatch(
     target: ChatQueueTarget,
     userMessageId: string,
@@ -2872,15 +2744,9 @@ export class ChatQueueService {
     }
   }
 
-  /**
-   * Hold admission for a continuation its holder admits later (a
-   * deferred-tools reload, from its interruption): a D with no message, so
-   * the predecessor's end cannot admit another send first. Idempotent.
-   */
   public holdDirectDispatch(target: ChatQueueTarget, holderId: string): void {
     const entry = this.getOrCreateEntry(target);
     const held = entry.directDispatchHold;
-    // An untagged Stop releases every D, this hold included.
     if (
       held?.holderId === holderId &&
       entry.dispatchOwners?.some((owner) => owner.token === held.token)
@@ -2917,16 +2783,11 @@ export class ChatQueueService {
     });
   }
 
-  /**
-   * Publish an acquired dispatch as a canonical D owner (which also holds
-   * wake) and issue its dispatch capability.
-   */
   private registerDispatchOwner(
     target: ChatQueueTarget,
     entry: ChatQueueEntry,
     token: symbol,
     userMessageId: string | undefined,
-    /** A queued remote row's pairing check (CAN-7877), held to the commit. */
     canDispatch?: ChatPairingCheck,
     direct?: true,
     beforeCommit?: ChatSendBeforeCommitCheck,
@@ -2934,6 +2795,9 @@ export class ChatQueueService {
     const ownership = this.ownership;
     if (!ownership?.isBound()) return undefined;
     const scope = chatTurnScope(target);
+    const priorEnd = direct
+      ? this.codexTurnEvidence(target)?.terminal
+      : undefined;
     const record = ownership.registerDispatchOwner(scope, {
       token,
       ...(userMessageId ? { userMessageId } : {}),
@@ -2945,6 +2809,10 @@ export class ChatQueueService {
         operationEpoch: record.operationEpoch,
         ...(userMessageId ? { userMessageId } : {}),
         ...(direct ? { direct } : {}),
+        ...(priorEnd?.outcome === 'completed' &&
+        priorEnd.turnUserMessageId === userMessageId
+          ? { priorCodexEndMs: priorEnd.endedAtMs }
+          : {}),
       },
     ];
     if (!userMessageId) return undefined;
@@ -2958,26 +2826,20 @@ export class ChatQueueService {
     );
   }
 
-  /**
-   * Apply a dispatcher's explicit outcome. Acceptance keeps D for its start;
-   * a refusal (already committed by the dispatcher) or a hand-back retires it.
-   * Returns false when D must be released, 'held' when a durable launch
-   * keeps it unsettled (D3); rethrows an undispatched failure.
-   */
   private async applyDispatchOutcome(
     target: ChatQueueTarget,
     entry: ChatQueueEntry,
     dispatchOwner: symbol,
     outcome: ChatDispatchOutcome,
     authorization: AuthorizedChatDispatch | undefined,
-    handBack: (committedRowId?: string) => Promise<void>,
+    handBack: (committedRowId?: string, rowUnsaved?: true) => Promise<void>,
   ): Promise<boolean | 'held'> {
     const owner = entry.dispatchOwners?.find(
       (candidate) => candidate.token === dispatchOwner,
     );
     const action = getChatDispatchOutcomeAction(
       outcome,
-      owner && { token: owner.token, operationEpoch: owner.operationEpoch },
+      owner ?? (authorization && outcome.kind === 'refused' ? null : undefined),
     );
     if (action.kind === 'ignore-stale') return true;
     if (
@@ -2998,9 +2860,8 @@ export class ChatQueueService {
       case 'recover-undispatched':
         throw action.error;
       case 'durable-hand-back':
-        // FIFO hand-back: the row returns first, durably, before D releases.
         this.releaseTurnGate(entry);
-        await handBack(action.committedRowId);
+        await handBack(action.committedRowId, action.rowUnsaved);
         return false;
       case 'retire-after-refusal-commit':
         this.releaseTurnGate(entry);
@@ -3009,7 +2870,6 @@ export class ChatQueueService {
     }
   }
 
-  /** Release D owners: one token, one root's, or (untagged) every one. */
   private removeDispatchOwners(
     target: ChatQueueTarget,
     entry: ChatQueueEntry,
@@ -3055,8 +2915,6 @@ export class ChatQueueService {
     const pendingInertLease = this.pendingInertRevivalLeases.get(
       chatQueueKey(target),
     );
-    // Adopting provider activity without a root is not a new owner; only a
-    // gate armed for a different root supersedes a pending inert lease.
     if (
       pendingInertLease &&
       turnUserMessageId !== undefined &&
@@ -3065,10 +2923,6 @@ export class ChatQueueService {
       this.pendingInertRevivalLeases.delete(chatQueueKey(target));
     }
     if (options.preserveRevivalLease !== true) {
-      // A regular queue operation that changes the gate supersedes a revival
-      // lease. Advance the existing operation epoch only when there was a
-      // revival owner to invalidate, so unrelated recovery/steering captures
-      // keep their established epoch behavior.
       if (
         options.advanceOperationEpoch ??
         entry.revivalLeaseRootId !== undefined
@@ -3078,9 +2932,8 @@ export class ChatQueueService {
       delete entry.revivalLeaseRootId;
       delete entry.revivalTerminalReleaseRootId;
     }
+    delete entry.forceSettlement;
     entry.turnActive = true;
-    // Adopting activity without a root cannot prove a successor has started.
-    // Only a confirmed revival can reuse the previous dispatch's origin.
     if (
       turnUserMessageId !== undefined &&
       (source !== 'revived-root' ||
@@ -3094,12 +2947,10 @@ export class ChatQueueService {
       entry.activeTurnUserMessageId = turnUserMessageId;
     }
     entry.queueGateSource = source;
-    // While bound, provider activity comes only from canonical ownership.
     if (source === 'adopted-provider-activity' && this.ownership?.isBound())
       entry.gateFromCanonical = true;
     else delete entry.gateFromCanonical;
     entry.queueGateArmedAtMs = this.#dependencies.now();
-    // A new arm supersedes any async check captured for the previous gate.
     delete entry.gateReconcileOwner;
     this.scheduleStaleGateReconciliation(
       target,
@@ -3125,8 +2976,6 @@ export class ChatQueueService {
   ): void {
     const key = chatQueueKey(entry.target);
     const pendingInertLease = this.pendingInertRevivalLeases.get(key);
-    // An inert lease is superseded only when its own root's gate is released
-    // by something other than that root's terminal (an untagged Stop, say).
     if (
       pendingInertLease &&
       entry.activeTurnUserMessageId === pendingInertLease.rootId &&
@@ -3142,8 +2991,6 @@ export class ChatQueueService {
     if (releasedByOwnTerminal) {
       entry.revivalTerminalReleaseRootId = terminalRootId;
     } else {
-      // Only an accepted revival owns this lease epoch. Normal terminal and
-      // recovery releases do not perturb unrelated operation captures.
       if (entry.revivalLeaseRootId !== undefined) {
         entry.operationEpoch = (entry.operationEpoch ?? 0) + 1;
       }
@@ -3161,12 +3008,6 @@ export class ChatQueueService {
     this.gateHandedOffDispatch(entry.target, entry);
   }
 
-  /**
-   * Arm the gate a handed-off direct prompt waits behind, so the stale-gate
-   * check can end it once its session is gone (CAN-9965). Runs at the hand-off
-   * and whenever a gate is released: a rolled-back revival, or another root's
-   * gate. A release meant for this prompt removed its D first.
-   */
   private gateHandedOffDispatch(
     target: ChatQueueTarget,
     entry: ChatQueueEntry,
@@ -3181,13 +3022,11 @@ export class ChatQueueService {
     if (owner?.handedOff !== true || owner.userMessageId === undefined) return;
     const { automationInputId } = entry;
     this.armTurnGate(target, entry, 'immediate-dispatch', owner.userMessageId);
-    // The same prompt keeps its origin: an unattended run stays one.
     if (automationInputId === owner.userMessageId)
       entry.automationInputId = automationInputId;
     this.readActiveProviderSettings(target, entry);
   }
 
-  /** The settings the live session runs with, which steering compares. */
   private readActiveProviderSettings(
     target: ChatQueueTarget,
     entry: ChatQueueEntry,
@@ -3197,7 +3036,6 @@ export class ChatQueueService {
     entry.activePluginSelections =
       this.#dependencies.getActiveProviderPluginSelections?.(target) ??
       entry.activePluginSelections;
-    // Never the stopped turn's: unknown counts as allowed (CAN-8830).
     entry.activeDeferredToolsAllowed =
       this.#dependencies.getActiveProviderDeferredToolsAllowed?.(target);
     entry.activeGlobalPluginDefaultsRevision =
@@ -3205,11 +3043,6 @@ export class ChatQueueService {
       entry.activeGlobalPluginDefaultsRevision;
   }
 
-  /**
-   * Release a gate without its turn's terminal, and its root's D with it. With
-   * the gate gone only that terminal could retire the D, and a dead prompt has
-   * none: the chat could never send again (CAN-9955).
-   */
   private retireTurnGate(entry: ChatQueueEntry): void {
     const rootId = entry.activeTurnUserMessageId;
     if (rootId !== undefined)
@@ -3217,7 +3050,11 @@ export class ChatQueueService {
     this.releaseTurnGate(entry);
   }
 
-  /** The D owners not yet bound to a turn. */
+  private retireTurnGateForForce(entry: ChatQueueEntry): number {
+    this.retireTurnGate(entry);
+    return entry.operationEpoch ?? 0;
+  }
+
   private unstartedDispatchOwners(
     target: ChatQueueTarget,
   ): readonly TurnOwnershipRecord[] {
@@ -3228,7 +3065,6 @@ export class ChatQueueService {
       .dispatchOwners.filter((owner) => owner.reason === 'awaiting-start');
   }
 
-  /** The direct D (of one root) that no committed turn names yet. */
   private unstartedDirectOwner(
     target: ChatQueueTarget,
     entry: ChatQueueEntry,
@@ -3246,11 +3082,6 @@ export class ChatQueueService {
     );
   }
 
-  /**
-   * Whether a root without its terminal is settled as cancelled. A hook, GitHub
-   * or rebase prompt shows no open turn until its first provider event, and
-   * would otherwise end without a trace (CAN-9965).
-   */
   private needsCancelledSettlement(
     target: ChatQueueTarget,
     entry: ChatQueueEntry,
@@ -3263,7 +3094,6 @@ export class ChatQueueService {
     );
   }
 
-  /** Whether an accepted prompt could still start, so it keeps its gate. */
   private awaitsLiveDispatchStart(
     target: ChatQueueTarget,
     entry: ChatQueueEntry,
@@ -3274,11 +3104,6 @@ export class ChatQueueService {
     );
   }
 
-  /**
-   * Before Send now releases an idle gate, durably cancel a root that was
-   * accepted and can no longer start. False keeps the gate, for its terminal or
-   * the stale-gate check to release.
-   */
   private async settleDeadRoot(
     target: ChatQueueTarget,
     entry: ChatQueueEntry,
@@ -3299,7 +3124,6 @@ export class ChatQueueService {
       !this.awaitsLiveDispatchStart(target, entry) &&
       !this.readTurnActivity(target, entry).hasForegroundProviderWork;
     try {
-      // A start or terminal already received decides before this does.
       await this.#dependencies.drainProviderEvents?.(target);
       if (!stillDead()) return false;
       const open =
@@ -3367,12 +3191,8 @@ export class ChatQueueService {
     entry: ChatQueueEntry,
     reconcileOwner?: symbol,
   ): boolean {
-    const sessionKey = buildChatSessionKey(
-      target.projectId,
-      target.worktreeId,
-      target.chatId,
-    );
-    const evidence = this.#dependencies.getCodexTurnEvidence?.(sessionKey);
+    const evidence = this.codexTurnEvidence(target);
+    const completed = completedCodexGateTurn(evidence, entry);
     return (
       entry.frozenForDeletion === true ||
       entry.discardedForDeletion === true ||
@@ -3382,31 +3202,36 @@ export class ChatQueueService {
         (reconcileOwner === undefined ||
           entry.recoveryOwner !== reconcileOwner)) ||
       entry.reservation !== undefined ||
-      // Provider idle and elapsed time never release an accepted, unstarted D;
-      // only the end of the session that took its prompt does (CAN-9948).
-      this.holdsLiveDispatchOwner(target, entry) ||
+      this.holdsLiveDispatchOwner(target, entry, completed) ||
       this.#dependencies.hasPendingUserDecision?.(target) === true ||
       evidence?.holdsTurn === true ||
-      evidence?.terminal !== undefined ||
+      (evidence?.terminal !== undefined && completed === undefined) ||
       this.readTurnActivity(target, entry).hasForegroundProviderWork
     );
   }
 
-  /**
-   * A D blocks stale-gate release unless it is the gate root's own handed-off
-   * prompt and no provider session remains that could ever start it.
-   */
+  private codexTurnEvidence(
+    target: ChatQueueTarget,
+  ): CodexTurnEvidence | undefined {
+    return this.#dependencies.getCodexTurnEvidence?.(
+      buildChatSessionKey(target.projectId, target.worktreeId, target.chatId),
+    );
+  }
+
   private holdsLiveDispatchOwner(
     target: ChatQueueTarget,
     entry: ChatQueueEntry,
+    completed?: CodexTurnTerminalEvidence,
   ): boolean {
     const held = this.ownership
       ?.getSnapshot(chatTurnScope(target))
       .dispatchOwners.map((owner) => owner.token);
-    // A direct D that ownership let go of started: its turn decides from there,
-    // so a lost terminal cannot hold the gate for the session's life.
     const owners = (entry.dispatchOwners ?? []).filter(
-      (owner) => owner.direct !== true || held?.includes(owner.token) === true,
+      (owner) =>
+        (owner.direct !== true || held?.includes(owner.token) === true) &&
+        (completed === undefined ||
+          owner.userMessageId !== completed.turnUserMessageId ||
+          owner.priorCodexEndMs === completed.endedAtMs),
     );
     if (owners.length === 0) return false;
     const rootId = entry.activeTurnUserMessageId;
@@ -3421,7 +3246,6 @@ export class ChatQueueService {
     try {
       return this.#dependencies.hasLiveProviderSession(target);
     } catch {
-      // An unreadable session registry is not evidence the prompt died.
       return true;
     }
   }
@@ -3455,9 +3279,6 @@ export class ChatQueueService {
     }
 
     if (entry.gateReconcileOwner !== undefined) {
-      // Keep the one-shot alive while a prior check waits for its finite event
-      // barrier. It will re-check after that owner settles without overlapping
-      // another canonical settlement attempt.
       this.scheduleStaleGateReconciliation(
         target,
         entry,
@@ -3501,8 +3322,6 @@ export class ChatQueueService {
       entry.recoveryOwner === reconcileOwner &&
       entry.recoveryInFlight === true;
 
-    // Keep a one-shot pending if any awaited check proves inconclusive or the
-    // event barrier is still settling. A successful release clears it.
     this.scheduleStaleGateReconciliation(
       target,
       entry,
@@ -3511,12 +3330,6 @@ export class ChatQueueService {
 
     try {
       try {
-        // Do not release a gate or dispatch a replacement across events already
-        // received for this chat. This dependency is a finite received-event
-        // barrier; it deliberately has no timeout or bypass. The armed gate
-        // holds dispatches back while it settles, so the recovery reservation
-        // is claimed only after it: a real terminal in this backlog releases
-        // the gate and ends the check without delaying the next send.
         wait.phase('provider_events');
         await this.#dependencies.drainProviderEvents?.(target);
       } catch (error) {
@@ -3544,16 +3357,8 @@ export class ChatQueueService {
         }
         return;
       }
-      // Revalidate after every await: an event can revive the same root (with
-      // a new operation epoch), replace its owner, release the gate, or remove
-      // this entry while the barrier is settling.
       if (!stillOwnsGateToken()) return;
       this.clearDrainDecline(entry, 'backlog-wait-failed');
-      // Claim the per-chat recovery reservation used by Codex recovery and
-      // queue mutations before canonical settlement; any in-flight reservation
-      // blocks the check first. The gate token only invalidates this
-      // reconciliation's result; the reservation keeps a competing recovery or
-      // dispatch out while settlement is pending.
       if (this.hasStaleGateBlocker(target, entry)) return;
       entry.recoveryOwner = reconcileOwner;
       entry.recoveryInFlight = true;
@@ -3561,9 +3366,6 @@ export class ChatQueueService {
       wait.claim();
 
       if (turnUserMessageId !== undefined) {
-        // An absent optional reader is not evidence that the canonical turn is
-        // closed. Match Codex recovery: conservatively assume open and require
-        // durable synthetic settlement before releasing a message-owned gate.
         let canonicalTurnOpen = true;
         if (this.#dependencies.isCanonicalTurnOpen) {
           try {
@@ -3593,8 +3395,6 @@ export class ChatQueueService {
           )
         ) {
           try {
-            // A message-owned canonical turn must be closed durably before its
-            // host gate can be released. A rejected settlement leaves it gated.
             wait.phase('settle_cancelled_turn');
             await this.#dependencies.settleCancelledTurn(
               target,
@@ -3619,9 +3419,17 @@ export class ChatQueueService {
       const currentAgeMs = Math.max(0, this.#dependencies.now() - armedAtMs);
       if (currentAgeMs < QUEUE_GATE_STALE_RECONCILE_MS) return;
 
-      // Past the blocker check, any D left is the root's own prompt whose
-      // session ended; retire it after settlement, as its terminal would.
       this.retireTurnGate(entry);
+      if (turnUserMessageId !== undefined) {
+        this.#dependencies.observeCodexTurnTerminal?.(
+          buildChatSessionKey(
+            target.projectId,
+            target.worktreeId,
+            target.chatId,
+          ),
+          turnUserMessageId,
+        );
+      }
       this.recordStaleGateRelease(
         target,
         source,
@@ -3634,8 +3442,6 @@ export class ChatQueueService {
       if (entry.gateReconcileOwner === reconcileOwner) {
         delete entry.gateReconcileOwner;
       }
-      // Revival invalidates the gate token/epoch but must not release this
-      // reservation until its awaited operation unwinds. Clear only our owner.
       this.releaseRecoveryReservation(entry, reconcileOwner);
       wait.finish('released');
       if (
@@ -3665,8 +3471,6 @@ export class ChatQueueService {
         entry.queue.length > 0 &&
         !entry.drainTimer
       ) {
-        // A real terminal can release the gate during an awaited barrier or
-        // settlement. Its drain may have stood down on this reservation.
         this.scheduleDrain(target, entry, 0);
       }
     }
@@ -3699,9 +3503,7 @@ export class ChatQueueService {
           : {}),
         queueGateAgeMs: ageMs,
       });
-    } catch {
-      // Queue progress must not depend on optional observability storage.
-    }
+    } catch {}
   }
 
   private foregroundDrainGuard(
@@ -3712,8 +3514,6 @@ export class ChatQueueService {
     if (activity.hasForegroundProviderWork) return 'provider-foreground';
     if (entry.reservation !== undefined) return 'reservation';
     if (entry.turnActive) return 'host-gate';
-    // Canonical ownership blocks admission, or is not known yet. Taking the row
-    // out now would only put it back; ownership wakes the drain once it admits.
     if (activity.turnPhase === 'foreground') return 'turn-ownership';
     return undefined;
   }
@@ -3852,6 +3652,180 @@ export class ChatQueueService {
     return entry.drainTimerDueAtMs;
   }
 
+  private armStallCheck(target: ChatQueueTarget, entry: ChatQueueEntry): void {
+    if (
+      entry.stallCheckTimer !== undefined ||
+      entry.queue.length === 0 ||
+      entry.frozenForDeletion === true ||
+      entry.discardedForDeletion === true ||
+      this.entries.get(chatQueueKey(target)) !== entry
+    )
+      return;
+    const timerOwner = Symbol('chat-queue-stall-check');
+    entry.stallCheckTimerOwner = timerOwner;
+    const timer = this.#dependencies.schedule((): void => {
+      if (entry.stallCheckTimerOwner !== timerOwner) return;
+      delete entry.stallCheckTimer;
+      delete entry.stallCheckTimerOwner;
+      this.checkStall(target, entry);
+    }, QUEUE_STALL_CHECK_MS);
+    if (
+      typeof timer === 'object' &&
+      timer !== null &&
+      'unref' in timer &&
+      typeof timer.unref === 'function'
+    ) {
+      timer.unref();
+    }
+    entry.stallCheckTimer = timer;
+  }
+
+  private clearStallCheckTimer(entry: ChatQueueEntry): void {
+    if (entry.stallCheckTimer !== undefined) {
+      clearTimeout(entry.stallCheckTimer);
+      delete entry.stallCheckTimer;
+    }
+    delete entry.stallCheckTimerOwner;
+  }
+
+  private checkStall(target: ChatQueueTarget, entry: ChatQueueEntry): void {
+    if (
+      this.entries.get(chatQueueKey(target)) !== entry ||
+      entry.frozenForDeletion === true ||
+      entry.discardedForDeletion === true
+    )
+      return;
+    if (entry.queue.length === 0) {
+      this.showQueueStall(target, entry, undefined);
+      return;
+    }
+    const guard = this.postBarrierDrainGuard(target, entry);
+    if (guard === undefined) {
+      this.showQueueStall(target, entry, undefined);
+      if (this.nextDispatchableRowIndex(entry) < 0 || this.isMemoryHeld())
+        return;
+      if (!this.startupDrainHeld) this.scheduleDrain(target, entry, 0);
+      this.armStallCheck(target, entry);
+      return;
+    }
+    const reason = this.stallReason(target, entry, guard);
+    if (reason === undefined) {
+      this.showQueueStall(target, entry, undefined);
+    } else {
+      const nowMs = this.#dependencies.now();
+      entry.stalledSinceMs ??= nowMs;
+      if (nowMs - entry.stalledSinceMs >= QUEUE_STALL_NOTICE_MS)
+        this.showQueueStall(target, entry, reason, guard);
+    }
+    this.armStallCheck(target, entry);
+  }
+
+  private stallReason(
+    target: ChatQueueTarget,
+    entry: ChatQueueEntry,
+    guard: QueueDrainGuard,
+  ): QueuedMessageStallReason | undefined {
+    if (
+      guard === 'provider-foreground' ||
+      guard === 'background-work' ||
+      guard === 'backlog-wait-failed'
+    )
+      return undefined;
+    const evidence = this.codexTurnEvidence(target);
+    if (evidence?.holdsTurn === true) return undefined;
+    const decision =
+      this.#dependencies.pendingUserDecisionKind?.(target) ??
+      (this.awaitsUserDecision(target) ? 'question' : undefined);
+    if (decision !== undefined) return decision;
+    if (guard === 'auth-pause') return 'login_required';
+    if (this.unstartedDispatchOwners(target).length > 0)
+      return 'dispatch_starting';
+    switch (guard) {
+      case 'reservation':
+      case 'dispatch-in-flight':
+      case 'recovery-in-flight':
+        return 'dispatch_starting';
+      case 'edit-locked-head':
+        return 'editing';
+      case 'turn-ownership':
+        return 'turn_saving';
+      case 'host-gate': {
+        const terminal = evidence?.terminal;
+        return terminal !== undefined &&
+          terminal.outcome !== 'completed' &&
+          terminal.turnUserMessageId !== undefined &&
+          terminal.turnUserMessageId === entry.activeTurnUserMessageId
+          ? 'turn_failed'
+          : 'turn_not_released';
+      }
+      default: {
+        const unhandled: never = guard;
+        return unhandled;
+      }
+    }
+  }
+
+  private showQueueStall(
+    target: ChatQueueTarget,
+    entry: ChatQueueEntry,
+    reason: QueuedMessageStallReason | undefined,
+    guard?: QueueDrainGuard,
+  ): void {
+    if (reason === undefined) {
+      delete entry.stalledSinceMs;
+      delete entry.recordedStallReason;
+      if (entry.queueStall === undefined) return;
+      delete entry.queueStall;
+      this.broadcastBestEffort(target, entry);
+      return;
+    }
+    const canStartNow = queuedMessageStallAllowsStartNow(reason);
+    if (
+      entry.queueStall?.reason !== reason ||
+      (entry.queueStall.canStartNow === true) !== canStartNow
+    ) {
+      entry.queueStall = { reason, ...(canStartNow ? { canStartNow } : {}) };
+      this.broadcastBestEffort(target, entry);
+    }
+    if (entry.recordedStallReason === reason) return;
+    entry.recordedStallReason = reason;
+    const nowMs = this.#dependencies.now();
+    try {
+      this.#dependencies.recordSessionDiagnostic?.({
+        version: 1,
+        timestamp: new Date(nowMs).toISOString(),
+        kind: 'chat_queue_stalled',
+        sessionKey: buildChatSessionKey(
+          target.projectId,
+          target.worktreeId,
+          target.chatId,
+        ),
+        projectId: target.projectId,
+        worktreeId: target.worktreeId,
+        chatId: target.chatId,
+        providerType: 'unknown',
+        ...(entry.turnActive && entry.queueGateSource !== undefined
+          ? { queueGateSource: entry.queueGateSource }
+          : {}),
+        ...(entry.activeTurnUserMessageId !== undefined
+          ? { queueGateOwnerId: entry.activeTurnUserMessageId }
+          : {}),
+        ...(guard !== undefined ? { queueDrainGuard: guard } : {}),
+        queueStallReason: reason,
+        pendingMessageCount: entry.queue.length,
+        ...(entry.stalledSinceMs !== undefined
+          ? { queueStalledMs: Math.max(0, nowMs - entry.stalledSinceMs) }
+          : {}),
+      });
+    } catch {}
+  }
+
+  private endQueueStall(entry: ChatQueueEntry): void {
+    delete entry.queueStall;
+    delete entry.stalledSinceMs;
+    delete entry.recordedStallReason;
+  }
+
   private recordDrainDecline(
     target: ChatQueueTarget,
     entry: ChatQueueEntry,
@@ -3868,10 +3842,9 @@ export class ChatQueueService {
       return;
     }
 
+    this.armStallCheck(target, entry);
     let retryAtMs = retryAtMsOverride;
     if (retry) retryAtMs = this.scheduleDrainRetry(target, entry);
-    // Authentication can pause the chat while its event barrier is awaiting.
-    // If that barrier rejects, the suppressed retry waits for auth resume.
     const effectiveWakeEvent =
       wakeEvent ??
       (retryAtMs === undefined && entry.authenticationPause !== undefined
@@ -3924,16 +3897,9 @@ export class ChatQueueService {
           ? { queueDrainWakeEvent: effectiveWakeEvent }
           : {}),
       });
-    } catch {
-      // Queue progress must not depend on optional observability storage.
-    }
+    } catch {}
   }
 
-  /**
-   * Drop a host gate nothing owns: one armed from provider activity, with no
-   * turn id, once the provider reports no foreground work. A gate armed for a
-   * dispatched turn stays until that turn's terminal, Stop or Send now.
-   */
   private releaseUnownedTurnGate(
     target: ChatQueueTarget,
     entry: ChatQueueEntry,
@@ -3961,6 +3927,26 @@ export class ChatQueueService {
     this.broadcastBestEffort(target, entry);
   }
 
+  private queueStallRow(
+    entry: ChatQueueEntry,
+    visibleQueue: readonly HostQueuedMessage[],
+  ):
+    | {
+        readonly message: HostQueuedMessage;
+        readonly stall: QueuedMessageQueueStall;
+      }
+    | undefined {
+    const stall = entry.queueStall;
+    if (stall === undefined) return undefined;
+    const next = entry.queue[this.nextDispatchableRowIndex(entry)];
+    if (next !== undefined && visibleQueue.includes(next))
+      return { message: next, stall };
+    const first = visibleQueue[0];
+    return first === undefined
+      ? undefined
+      : { message: first, stall: { reason: stall.reason } };
+  }
+
   private queueSnapshot(
     target: ChatQueueTarget,
     entry: ChatQueueEntry,
@@ -3982,25 +3968,147 @@ export class ChatQueueService {
       const delegationId = message.request.internalRow?.delegationId;
       return delegationId ? [delegationId] : [];
     });
+    const memoryHeld = this.memoryHeldRows(entry, turnPhase);
+    const visibleQueue = entry.queue.filter(
+      (message) => !isInternalChatRequest(message.request),
+    );
+    const stallRow = this.queueStallRow(entry, visibleQueue);
     return {
       projectId: target.projectId,
       worktreeId: target.worktreeId,
       chatId: target.chatId,
-      queue: entry.queue
-        .filter((message) => !isInternalChatRequest(message.request))
-        .map((message) =>
-          queuedMessageView(
-            this.withoutDeadHold(message),
-            entry,
-            turnPhase,
-            this.#dependencies,
-          ),
-        ),
+      queue: visibleQueue.map((message) => {
+        const view = queuedMessageView(
+          this.withoutDeadHold(message),
+          entry,
+          turnPhase,
+          this.#dependencies,
+          memoryHeld,
+        );
+        if (stallRow?.message !== message) return view;
+        const creditHeld =
+          view.retryable === true || view.retryBlockedReason !== undefined;
+        return {
+          ...view,
+          queueStall: creditHeld
+            ? { reason: stallRow.stall.reason }
+            : stallRow.stall,
+        };
+      }),
       waitingDelegationIds,
       ...(entry.restartHeldByBackgroundWork === true
         ? { restartHeldByBackgroundWork: true }
         : {}),
     };
+  }
+
+  private isMemoryHeld(): boolean {
+    return this.#dependencies.memoryHold?.isHeld() === true;
+  }
+
+  private memoryHeldRows(
+    entry: ChatQueueEntry,
+    turnPhase: ChatTurnPhase,
+  ): MemoryHeldRows | undefined {
+    return this.isMemoryHeld()
+      ? this.memoryHoldableRows(entry, turnPhase)
+      : undefined;
+  }
+
+  private memoryHoldableRows(
+    entry: ChatQueueEntry,
+    turnPhase: ChatTurnPhase,
+  ): MemoryHeldRows | undefined {
+    if (
+      turnPhase === 'foreground' ||
+      entry.creditHold !== undefined ||
+      entry.worktreeSetupHold !== undefined ||
+      entry.authenticationPause !== undefined
+    )
+      return undefined;
+    const rowIds = new Set<string>();
+    let oldestRowId: string | undefined;
+    for (const message of entry.queue) {
+      if (
+        isInternalChatRequest(message.request) ||
+        message.runNowGrant !== undefined ||
+        entry.backgroundWorkHold?.has(message.id) === true ||
+        isHeldRemoteRow(message) ||
+        this.holdsHostDelivery(message.request)
+      )
+        continue;
+      rowIds.add(message.id);
+      oldestRowId ??= message.id;
+    }
+    return oldestRowId === undefined ? undefined : { rowIds, oldestRowId };
+  }
+
+  private onMemoryHoldChanged(): void {
+    const withRows = [...this.entries.values()].filter(
+      (entry) => entry.queue.length > 0,
+    );
+    for (const entry of withRows)
+      this.broadcastBestEffort(entry.target, entry, false);
+    this.memoryReleaseAwaitingStartup =
+      !this.isMemoryHeld() && this.startupDrainHeld;
+    if (this.isMemoryHeld() || this.startupDrainHeld) return;
+    const waiting: Array<{ entry: ChatQueueEntry; heldSinceMs: number }> = [];
+    const internalWaiting: Array<{
+      entry: ChatQueueEntry;
+      heldSinceMs: number;
+    }> = [];
+    const unheld: ChatQueueEntry[] = [];
+    for (const entry of withRows) {
+      const turnPhase = this.getTurnPhase(entry.target, entry);
+      if (
+        turnPhase === 'foreground' ||
+        entry.creditHold !== undefined ||
+        entry.worktreeSetupHold !== undefined ||
+        entry.authenticationPause !== undefined
+      )
+        continue;
+      const oldestId = this.memoryHoldableRows(entry, turnPhase)?.oldestRowId;
+      const oldest = entry.queue.find((message) => message.id === oldestId);
+      const internal =
+        oldest === undefined
+          ? entry.queue.find(
+              (message) =>
+                isInternalChatRequest(message.request) &&
+                message.runNowGrant === undefined &&
+                entry.backgroundWorkHold?.has(message.id) !== true &&
+                !isHeldRemoteRow(message) &&
+                !this.holdsHostDelivery(message.request),
+            )
+          : undefined;
+      if (oldest !== undefined)
+        waiting.push({ entry, heldSinceMs: oldest.enqueuedAtMs ?? 0 });
+      else if (internal !== undefined)
+        internalWaiting.push({
+          entry,
+          heldSinceMs: internal.enqueuedAtMs ?? 0,
+        });
+      else unheld.push(entry);
+    }
+    waiting.sort((a, b) => a.heldSinceMs - b.heldSinceMs);
+    internalWaiting.sort((a, b) => a.heldSinceMs - b.heldSinceMs);
+    const now = this.#dependencies.now();
+    for (const entry of unheld) {
+      if (entry.drainTimer !== undefined) continue;
+      this.scheduleDrain(entry.target, entry, 0);
+    }
+    for (const [index, { entry }] of [
+      ...waiting,
+      ...internalWaiting,
+    ].entries()) {
+      const delayMs = index * MEMORY_RELEASE_STAGGER_MS;
+      if (
+        entry.drainTimer !== undefined &&
+        entry.drainTimerDueAtMs !== undefined &&
+        entry.drainTimerDueAtMs <= now + delayMs
+      )
+        continue;
+      this.scheduleDrain(entry.target, entry, delayMs);
+    }
   }
 
   private publishPhaseSnapshot(
@@ -4073,7 +4181,6 @@ export class ChatQueueService {
     }
   }
 
-  /** Retain consumed IDs only while a previously read worktree snapshot can hydrate. */
   public beginInputHydration(
     projectId: string,
     worktreeId: string,
@@ -4097,12 +4204,15 @@ export class ChatQueueService {
 
   private prunePersistedInputIds(entry: ChatQueueEntry): void {
     const liveIds = new Set(entry.queue.map(({ id }) => id));
-    // The durable queue keeps a dispatching row until its prompt commits, so
-    // a snapshot read in that window must not hydrate it a second time.
     if (entry.dispatching) liveIds.add(entry.dispatching.id);
     entry.persistedInputIds.forEach((id) => {
       if (!liveIds.has(id)) entry.persistedInputIds.delete(id);
     });
+    entry.desktopAppWait?.forEach((id) => {
+      if (!liveIds.has(id) && entry.steerPreclaimRow?.message.id !== id)
+        entry.desktopAppWait?.delete(id);
+    });
+    if (entry.desktopAppWait?.size === 0) delete entry.desktopAppWait;
   }
 
   private pruneInputIdsAfterPersistence(
@@ -4117,7 +4227,6 @@ export class ChatQueueService {
       this.prunePersistedInputIds(entry);
   }
 
-  /** Refresh the derived Steer state after global or project plugin defaults change. */
   public refreshGlobalPluginDefaults(): void {
     for (const entry of Array.from(this.entries.values())) {
       const queued = entry.queue[0];
@@ -4132,7 +4241,160 @@ export class ChatQueueService {
     }
   }
 
-  /** Refresh transient phase fields for queued chats without writing durable state. */
+  public wakeQueuedMessages(target: ChatQueueTarget): void {
+    const entry = this.entries.get(chatQueueKey(target));
+    if (entry && entry.queue.length > 0) this.scheduleDrain(target, entry, 0);
+  }
+
+  public holdsMessage(target: ChatQueueTarget, messageId: string): boolean {
+    const entry = this.entries.get(chatQueueKey(target));
+    if (!entry) return false;
+    return [
+      ...entry.queue,
+      ...[...(entry.rowLaunches?.values() ?? [])].map(({ row }) => row),
+      ...(entry.rowsLeaving ?? []),
+      ...(entry.steerPreclaimRow ? [entry.steerPreclaimRow.message] : []),
+    ].some(({ request }) => request.userMessageId === messageId);
+  }
+
+  private keepUntilSaved(
+    entry: ChatQueueEntry,
+    rows: readonly HostQueuedMessage[],
+  ): () => void {
+    const leaving = (entry.rowsLeaving ??= new Set());
+    for (const row of rows) leaving.add(row);
+    return () => {
+      for (const row of rows) leaving.delete(row);
+      this.#dependencies.onRowsChanged?.();
+    };
+  }
+
+  private wakeReturnedRows(
+    entry: ChatQueueEntry,
+    rows: readonly HostQueuedMessage[],
+  ): void {
+    for (const row of rows) {
+      delete row.launchWait;
+      this.clearExternalRetryPark(entry, row.id);
+    }
+    this.scheduleDrain(entry.target, entry, 0);
+  }
+
+  public holdsRowForMemory(target: ChatQueueTarget, rowId: string): boolean {
+    const entry = this.entries.get(chatQueueKey(target));
+    if (!entry) return false;
+    return (
+      this.memoryHeldRows(
+        entry,
+        this.getTurnPhase(entry.target, entry),
+      )?.rowIds.has(rowId) === true
+    );
+  }
+
+  public wakePastBackgroundWork(target: ChatQueueTarget, rowId: string): void {
+    const entry = this.entries.get(chatQueueKey(target));
+    if (
+      entry?.backgroundWorkHold &&
+      entry.queue[this.nextDispatchableRowIndex(entry)]?.id === rowId
+    )
+      this.scheduleDrain(target, entry, 0);
+  }
+
+  public holdForBackgroundWork(
+    target: ChatQueueTarget,
+    rowId: string,
+  ): boolean {
+    const entry = this.entries.get(chatQueueKey(target));
+    return (
+      entry !== undefined && this.markBackgroundWorkHold(target, entry, rowId)
+    );
+  }
+
+  public releaseBackgroundWorkHold(
+    target: ChatQueueTarget,
+    rowId: string,
+  ): void {
+    const entry = this.entries.get(chatQueueKey(target));
+    if (entry && this.clearBackgroundWorkHold(entry, rowId))
+      this.broadcastBestEffort(target, entry, false);
+  }
+
+  public parkedRetry(target: ChatQueueTarget): () => void {
+    const entry = this.entries.get(chatQueueKey(target));
+    const generation = entry?.externalRetryParkGeneration;
+    return () => {
+      if (
+        entry &&
+        entry === this.entries.get(chatQueueKey(target)) &&
+        entry.externalRetryParkGeneration === generation
+      )
+        this.retryParkedMessages(target);
+    };
+  }
+
+  public rowRevision(
+    target: ChatQueueTarget,
+    rowId: string,
+  ): number | undefined {
+    const entry = this.entries.get(chatQueueKey(target));
+    if (!entry || entry.discardedForDeletion) return undefined;
+    const message = entry.queue.find(({ id }) => id === rowId);
+    return message && (message.revision ?? 1);
+  }
+
+  public retryParkedRow(target: ChatQueueTarget, rowId: string): void {
+    const entry = this.entries.get(chatQueueKey(target));
+    if (!entry) return;
+    this.clearExternalRetryPark(entry, rowId);
+    this.wakeQueuedMessages(target);
+  }
+
+  public retryParkedMessages(target: ChatQueueTarget): void {
+    delete this.entries.get(chatQueueKey(target))?.externalRetryParked;
+  }
+
+  public heldRemoteRowIds(target: ChatQueueTarget): ReadonlySet<string> {
+    const entry = this.entries.get(chatQueueKey(target));
+    return new Set(
+      (entry?.queue ?? []).filter(isHeldRemoteRow).map(({ id }) => id),
+    );
+  }
+
+  public holdRemoteRow(target: ChatQueueTarget, rowId: string): boolean {
+    const entry = this.entries.get(chatQueueKey(target));
+    const message = entry?.queue.find(({ id }) => id === rowId);
+    if (!entry || !message) return false;
+    message.heldRemote = true;
+    this.clearExternalRetryPark(entry, rowId);
+    this.scheduleDrain(target, entry, 0);
+    return true;
+  }
+
+  public releaseRemoteRow(target: ChatQueueTarget, rowId: string): boolean {
+    const entry = this.entries.get(chatQueueKey(target));
+    const message = entry?.queue.find(({ id }) => id === rowId);
+    if (!entry || !message || message.heldRemote !== true) return false;
+    delete message.heldRemote;
+    delete entry.creditHoldFreedInBackground;
+    if (entry.creditHold) this.freeCreditHold(target, entry);
+    else this.scheduleDrain(target, entry, 0);
+    return true;
+  }
+
+  public showDesktopAppWait(
+    target: ChatQueueTarget,
+    rowId: string,
+    waiting: boolean,
+  ): void {
+    const entry = this.entries.get(chatQueueKey(target));
+    if (!entry || (entry.desktopAppWait?.has(rowId) === true) === waiting)
+      return;
+    if (waiting) (entry.desktopAppWait ??= new Set()).add(rowId);
+    else entry.desktopAppWait?.delete(rowId);
+    if (entry.desktopAppWait?.size === 0) delete entry.desktopAppWait;
+    this.broadcastBestEffort(target, entry, false);
+  }
+
   public refreshTurnPhases(): void {
     for (const entry of Array.from(this.entries.values())) {
       const { target } = entry;
@@ -4155,7 +4417,6 @@ export class ChatQueueService {
     }
   }
 
-  /** Reconcile idle/removal activity and promptly retry queued chats. */
   public reconcileSessionActivity(): void {
     this.refreshTurnPhases();
     for (const entry of Array.from(this.entries.values())) {
@@ -4182,10 +4443,6 @@ export class ChatQueueService {
     }
   }
 
-  /**
-   * The callback runs under the dispatch reservation after final admission,
-   * before provider I/O. It is never retained on a durable queued request.
-   */
   private releaseWatcherAuthority(request: ChatSendMessageRequest): void {
     if (!request.watcherDeliveryId) return;
     const deliveryId = request.watcherDeliveryId;
@@ -4230,34 +4487,17 @@ export class ChatQueueService {
     this.armHeldWatcherRetry(request, entry);
   }
 
-  /** Access-change wakeup for main-accepted watcher inputs whose outbox may be ACKed. */
-  public retryHeldWatcherDeliveries(): void {
-    for (const entry of Array.from(this.entries.values())) {
-      this.resetHeldWatcherRetry(entry);
-      const held = entry.queue.find((message) => message.watcherDeliveryHeld);
-      if (!held) continue;
-      for (const message of entry.queue) delete message.watcherDeliveryHeld;
-      this.scheduleDrain(held.request, entry, 0);
-    }
-  }
-
-  /**
-   * Hold every queue drain until the core accepts turns (CAN-4112). Startup
-   * recovery hydrates queued rows before the desktop runtime exists; edits,
-   * cancels, moves and locks still apply, only drains wait.
-   */
   public holdDrainsForStartup(): void {
     this.startupDrainHeld = true;
   }
 
-  /** End the startup hold and drain every chat that has queued rows. Idempotent. */
   public releaseStartupDrainHold(): void {
     if (!this.startupDrainHeld) return;
     this.startupDrainHeld = false;
+    if (this.memoryReleaseAwaitingStartup) this.onMemoryHoldChanged();
     this.reconcileSessionActivity();
   }
 
-  /** Whether queue drains wait for startup to finish. */
   public isStartupDrainHeld(): boolean {
     return this.startupDrainHeld;
   }
@@ -4278,8 +4518,6 @@ export class ChatQueueService {
         beforeImmediateDispatch,
         options,
       );
-    // insertQueuedMessage, the only row writer, refuses this request until
-    // dispatch's admission is final, so it is never left waiting in the queue.
     const { startNowOnly: _startNowOnly, ...submitOptions } = options;
     void _startNowOnly;
     this.startNowOnlySubmissions.add(request);
@@ -4291,8 +4529,6 @@ export class ChatQueueService {
         submitOptions,
       );
     } catch (error) {
-      // Refused behind rows whose gates are all idle: restart their drain,
-      // as a person's send would, so the chat isn't left busy.
       const entry = this.entries.get(chatQueueKey(request));
       if (
         error instanceof ChatTurnBusyError &&
@@ -4332,14 +4568,8 @@ export class ChatQueueService {
     }
     const key = chatQueueKey(request);
     const existingEntry = this.entries.get(key);
-    // A held delivery never runs, so it is no retry of a parked row.
     if (existingEntry && !this.holdsHostDelivery(request))
       delete existingEntry.externalRetryParked;
-    // A delegate's message steers on arrival like any generated row, but its
-    // delegate waits on it under a short response budget: while another
-    // generated row's provider handoff holds this chat, it queues as a hidden
-    // internal row instead, and the pending loop delivers it in order. A
-    // billing pin binds its continuation to its own turn, so it never steers.
     const internal = isInternalChatRequest(request);
     if (
       existingEntry?.creditHold !== undefined ||
@@ -4369,8 +4599,6 @@ export class ChatQueueService {
       )
         throw new Error('Chat is closing');
       if (hasTrackedWatcherDelivery(entry, request)) return;
-      // Authority may change while another watcher or provider event commits.
-      // Retain accepted input locally rather than steering stale source data.
       if (request.watcherDeliveryId) {
         const check = await this.#dependencies.checkWatcherIngress?.(request);
         if (check && !check.allowed) {
@@ -4429,7 +4657,6 @@ export class ChatQueueService {
           );
         }
         if (result?.status === 'handled') {
-          // The input is steered or already in the delivery ledger.
           this.releaseWatcherAuthority(request);
           return;
         }
@@ -4444,7 +4671,6 @@ export class ChatQueueService {
               origin,
               enqueuedAtMs: this.#dependencies.now(),
             },
-            // Internal rows queued during this attempt arrived after it.
             internal ? 0 : entry.queue.length,
             result.rowId,
             result.epoch,
@@ -4453,14 +4679,10 @@ export class ChatQueueService {
           );
         }
       } finally {
-        // Its refused steer's restore marker, held until this restore settled.
         void this.#dependencies
           .releaseSteerRestoration?.(request, request.userMessageId)
           .catch(() => undefined);
-        if (entry.recoveryOwner === owner) {
-          delete entry.recoveryOwner;
-          entry.recoveryInFlight = false;
-        }
+        this.releaseRecoveryGuard(entry, owner);
         this.finishRecoveryWait(entry, wait);
         if (this.getTurnPhase(request, entry) !== 'foreground')
           this.scheduleDrain(request, entry, 0);
@@ -4481,8 +4703,6 @@ export class ChatQueueService {
         internal,
       );
     };
-    // A delegate's message decides at once, so one that arrives after it
-    // cannot reach the queue ahead of it.
     const submission = internal
       ? run()
       : (this.generatedSubmissions.get(key) ?? Promise.resolve())
@@ -4499,9 +4719,6 @@ export class ChatQueueService {
       await settled;
       return;
     }
-    // The delegate's call returns once the input-delivery ledger owns its
-    // message. The provider handoff may take as long as the delegate's
-    // response budget, and its outcome is the ledger's from here on.
     if ((await Promise.race([settled, claimed])) === 'claimed')
       void settled.catch((error: unknown) => {
         this.#warn(
@@ -4581,15 +4798,9 @@ export class ChatQueueService {
     );
   }
 
-  /**
-   * Whether a send during live native background work could be held. Auto
-   * rows are routed only after admission, and a failed decision proves
-   * nothing, so both take the queue where the adapter decides again.
-   */
   private async mayHoldForBackgroundWork(
     request: ChatSendMessageRequest,
   ): Promise<boolean> {
-    if (request.modelSelectionMode === 'auto') return true;
     try {
       const decision = await (this.#dependencies.decideTurnSessionReuse?.(
         request,
@@ -4611,7 +4822,6 @@ export class ChatQueueService {
       cancelledBeforeDispatch: boolean;
       startsTurn: boolean;
     }) => Promise<void>,
-    /** Queue ahead of the internal rows that arrived during an arrival steer. */
     prepend = false,
   ): Promise<void> {
     if (
@@ -4639,20 +4849,11 @@ export class ChatQueueService {
     entry.currentGlobalPluginDefaultsRevision =
       this.#dependencies.getCurrentPluginDefaultsRevision?.(request);
     if (hasTrackedWatcherDelivery(entry, request)) return;
-    // A host-only delivery is queued, never dispatched: it has no launch
-    // intent until B5a, so the execution seam would refuse it as not_admitted
-    // and the delivery would be lost. It waits for B5a's intent or a steer.
-    // Accepted DEBT (CAN-9908 L2-R2): with its parent idle it stays held, not
-    // dropped, and a later send may run ahead of it.
     if (this.holdsHostDelivery(request)) {
       const id = request.userMessageId;
-      // It never starts now, so a start-now-only send keeps no row (submit
-      // moves that option into startNowOnlySubmissions).
       if (this.startNowOnlySubmissions.has(request))
         throw new ChatTurnBusyError();
       assertChatPairingAuthorized(options.canCommit);
-      // A replay waits for its delivery's save or cancel to settle, so it
-      // never acknowledges a row that save then loses.
       for (
         let busy = entry.hostDeliveryLocks?.get(id);
         busy?.size;
@@ -4661,9 +4862,7 @@ export class ChatQueueService {
         await Promise.all(busy);
       if (this.isQueueEntryClosing(request, entry))
         throw new Error('Chat is closing');
-      // Pairing may have moved while it waited.
       assertChatPairingAuthorized(options.canCommit);
-      // Withdrawn, being steered or dispatched: never a second queue id.
       if (
         entry.retiredHostDeliveries?.has(id) ||
         entry.steerPreclaimRow?.message.request.userMessageId === id ||
@@ -4675,7 +4874,6 @@ export class ChatQueueService {
         )
       )
         throw new Error('This host-only delivery was already taken');
-      // An exact replay adds no second row; a changed one is refused.
       const queued = entry.queue.find(
         (row) => row.request.userMessageId === id,
       );
@@ -4698,18 +4896,12 @@ export class ChatQueueService {
           prepend,
         );
       } catch (error) {
-        // Held until a rollback write settles: a replay's read taken before
-        // it (another write may have saved the row) never hydrates it back.
         this.broadcastBestEffort(request, entry, true, release);
         throw error;
       }
       release();
       return;
     }
-    // A send that could be held goes through the durable queue, where the
-    // dispatch adapter makes the authoritative post-routing decision. One
-    // that cannot keeps the direct path, so no queued row flashes (D3).
-    // Generated rows retain their existing delivery/steering path.
     if (
       !isGeneratedInputRequest(request) &&
       this.hasNativeBackgroundWork(request) &&
@@ -4725,8 +4917,6 @@ export class ChatQueueService {
       this.scheduleDrain(request, entry, 0);
       return;
     }
-    // Unknown ownership is settled under dispatch's reservation, so a cold
-    // chat's first send does not detour through the queue.
     let activity = this.readTurnActivity(
       request,
       entry,
@@ -4734,11 +4924,6 @@ export class ChatQueueService {
       undefined,
       false,
     );
-    // A start-now-only send recovers a stale gate as any send does, without
-    // a queue row, then starts now or is refused below (CAN-8505). The row
-    // write it skips also waited for a pending checked save, so behind one
-    // it skips the recovery: the queue branch waits for that save and then
-    // refuses it.
     const startNowOnly = this.startNowOnlySubmissions.has(request);
     if (
       request.executionHarness === 'codex' &&
@@ -4802,13 +4987,6 @@ export class ChatQueueService {
         );
       }
     }
-    // Provider sessions can resume without a new Canopy send (for example,
-    // when Claude reports a completed background task). In that case the
-    // session manager has already raised its active-turn state, but this
-    // queue's gate is still idle because it did not dispatch the continuation.
-    // Synchronize before deciding whether to dispatch so a renderer send made
-    // during that continuation remains a visible host-owned queue row instead
-    // of disappearing into the provider SDK's private pending-message queue.
     if (activity.hasForegroundProviderWork && !entry.turnActive) {
       this.armTurnGate(request, entry, 'adopted-provider-activity');
       entry.activePluginSelections =
@@ -4829,6 +5007,7 @@ export class ChatQueueService {
       }
       if (
         entry.authenticationPause ||
+        this.isMemoryHeld() ||
         this.getTurnPhase(request, entry) === 'foreground' ||
         entry.dispatchInFlight ||
         entry.recoveryInFlight
@@ -4853,7 +5032,6 @@ export class ChatQueueService {
           this.scheduleDrain(request, entry, 0);
         return;
       }
-      // The held turn takes the same admission and authorization as any send.
       await this.dispatch(
         request,
         origin,
@@ -4868,12 +5046,11 @@ export class ChatQueueService {
       entry.authenticationPause ||
       entry.creditHold !== undefined ||
       entry.worktreeSetupHold !== undefined ||
+      this.isMemoryHeld() ||
       activity.turnPhase === 'foreground' ||
       entry.dispatchInFlight ||
       entry.recoveryInFlight ||
       entry.queue.length > 0 ||
-      // A remote send waiting on its checked save is not in the queue yet;
-      // queue behind it (CAN-7877).
       entry.guardedSave !== undefined
     ) {
       const typed =
@@ -4888,15 +5065,10 @@ export class ChatQueueService {
         origin,
         enqueuedAtMs: this.#dependencies.now(),
         ...options,
-        // Shown until a steer takes the row; manual Steer still works.
         ...(typed ? { typedSteerBlockedReason: 'steer_unavailable' } : {}),
       };
       await this.enqueueDurably(request, entry, message, prepend);
       if (typed) this.steerTypedSendOnce(request, entry, message);
-      // A restored row can leave the host queue non-empty while every runtime
-      // gate is idle (for example after an auth-preflight refusal). A new send
-      // is the user's explicit retry trigger: preserve FIFO by enqueueing it,
-      // then restart the drain rather than leaving both rows stranded.
       if (
         this.getTurnPhase(request, entry) !== 'foreground' &&
         !entry.dispatchInFlight &&
@@ -4922,7 +5094,18 @@ export class ChatQueueService {
     attemptId: string,
   ): Promise<void> {
     const entry = this.getOrCreateEntry(target);
-    if (entry.authenticationPause === attemptId) return;
+    if (
+      entry.authenticationPause === attemptId &&
+      !entry.releasingAuthenticationPause
+    )
+      return;
+    delete entry.releasingAuthenticationPause;
+    if (
+      entry.authenticationPause !== undefined &&
+      entry.authenticationPause !== attemptId
+    )
+      this.noteAuthenticationPauseEnded(entry, entry.authenticationPause);
+    entry.endedAuthenticationPauses?.delete(attemptId);
     entry.authenticationPause = attemptId;
     if (entry.drainTimer) {
       clearTimeout(entry.drainTimer);
@@ -4932,7 +5115,37 @@ export class ChatQueueService {
     if (persistence) await persistence;
   }
 
-  /** Release only the matching attempt. Its resumed turn will drain follow-ups. */
+  public authenticationPauseOf(
+    target: ChatQueueTarget,
+    saved?: string,
+  ): string | undefined {
+    const entry = this.entries.get(chatQueueKey(target));
+    if (entry?.authenticationPause !== undefined)
+      return entry.authenticationPause;
+    return saved !== undefined &&
+      entry?.endedAuthenticationPauses?.has(saved) !== true
+      ? saved
+      : undefined;
+  }
+
+  public savedAuthenticationPauseOf(
+    target: ChatQueueTarget,
+    saved?: string,
+  ): string | undefined {
+    const pause = this.authenticationPauseOf(target, saved);
+    const releasing = this.entries.get(
+      chatQueueKey(target),
+    )?.releasingAuthenticationPause;
+    return pause === releasing?.attemptId ? undefined : pause;
+  }
+
+  private noteAuthenticationPauseEnded(
+    entry: ChatQueueEntry,
+    attemptId: string,
+  ): void {
+    (entry.endedAuthenticationPauses ??= new Set()).add(attemptId);
+  }
+
   public releaseAuthenticationPause(
     target: ChatQueueTarget,
     attemptId: string,
@@ -4940,21 +5153,63 @@ export class ChatQueueService {
     const entry = this.entries.get(chatQueueKey(target));
     if (entry?.authenticationPause === attemptId) {
       delete entry.authenticationPause;
+      this.noteAuthenticationPauseEnded(entry, attemptId);
       delete entry.externalRetryParked;
       this.broadcastBestEffort(target, entry);
       this.markSteeringEligibility(entry);
-      if (
-        entry.queue.length > 0 &&
-        this.getTurnPhase(target, entry) !== 'foreground' &&
-        !entry.dispatchInFlight &&
-        !entry.recoveryInFlight
-      ) {
-        this.scheduleDrain(target, entry, 0);
-      }
+      this.drainAfterAuthenticationPause(target, entry);
     }
   }
 
-  /** Manual Stop retires even a pause restored without an in-memory attempt. */
+  public forgetAuthenticationPause(target: ChatQueueTarget): void {
+    const entry = this.entries.get(chatQueueKey(target));
+    if (entry?.authenticationPause === undefined) return;
+    this.noteAuthenticationPauseEnded(entry, entry.authenticationPause);
+    delete entry.authenticationPause;
+  }
+
+  private drainAfterAuthenticationPause(
+    target: ChatQueueTarget,
+    entry: ChatQueueEntry,
+  ): void {
+    if (
+      entry.queue.length > 0 &&
+      this.getTurnPhase(target, entry) !== 'foreground' &&
+      !entry.dispatchInFlight &&
+      !entry.recoveryInFlight
+    ) {
+      this.scheduleDrain(target, entry, 0);
+    }
+  }
+
+  public async endAuthenticationPause(
+    target: ChatQueueTarget,
+    attemptId?: string,
+  ): Promise<string | undefined> {
+    const entry = this.entries.get(chatQueueKey(target));
+    const held = entry?.authenticationPause;
+    if (!entry || held === undefined) return undefined;
+    if (attemptId !== undefined && attemptId !== held) return undefined;
+    const releasing = { attemptId: held };
+    entry.releasingAuthenticationPause = releasing;
+    try {
+      await this.broadcast(target, entry);
+    } catch (error) {
+      if (entry.releasingAuthenticationPause === releasing)
+        delete entry.releasingAuthenticationPause;
+      throw error;
+    }
+    if (entry.releasingAuthenticationPause !== releasing) return held;
+    delete entry.releasingAuthenticationPause;
+    if (entry.authenticationPause === held) delete entry.authenticationPause;
+    this.noteAuthenticationPauseEnded(entry, held);
+    this.publishPhaseSnapshot(target, entry, this.getTurnPhase(target, entry));
+    delete entry.externalRetryParked;
+    this.markSteeringEligibility(entry);
+    this.drainAfterAuthenticationPause(target, entry);
+    return held;
+  }
+
   public releaseAuthenticationPauseForStop(
     target: ChatQueueTarget,
   ): string | undefined {
@@ -4962,18 +5217,13 @@ export class ChatQueueService {
     const attemptId = entry?.authenticationPause;
     if (!entry || !attemptId) return undefined;
     delete entry.authenticationPause;
+    this.noteAuthenticationPauseEnded(entry, attemptId);
     delete entry.externalRetryParked;
     this.broadcastBestEffort(target, entry);
     this.markSteeringEligibility(entry);
     return attemptId;
   }
 
-  /**
-   * Holds the chat's sends while its worktree's Git setup runs: a send queues
-   * instead of dispatching, and nothing drains, not even after a Stop, until
-   * the hold is released. `turnUserMessageId`, the turn the setup holds,
-   * owns the gate as the chat's active turn meanwhile.
-   */
   public holdForWorktreeSetup(
     target: ChatQueueTarget,
     turnUserMessageId?: string,
@@ -4995,16 +5245,10 @@ export class ChatQueueService {
       entry.activeTurnUserMessageId = turnUserMessageId;
       this.broadcastBestEffort(target, entry);
     } else if (entry.queue.length > 0) {
-      // Rows already queued project locked behind the hold.
       this.broadcastBestEffort(target, entry);
     }
   }
 
-  /**
-   * Releases the setup hold. With `firstUserMessageId`, the turn the setup
-   * held, only that send may dispatch, ahead of the sends queued behind it;
-   * the hold lifts when it is submitted. Otherwise the queue drains as usual.
-   */
   public releaseWorktreeSetupHold(
     target: ChatQueueTarget,
     options: { firstUserMessageId?: string } = {},
@@ -5029,7 +5273,6 @@ export class ChatQueueService {
       delete entry.activeTurnUserMessageId;
       this.broadcastBestEffort(target, entry);
     } else if (entry.queue.length > 0) {
-      // Rows queued behind the hold project unlocked again.
       this.broadcastBestEffort(target, entry);
     }
     if (
@@ -5041,18 +5284,10 @@ export class ChatQueueService {
       this.scheduleDrain(target, entry, 0);
   }
 
-  /**
-   * Removes the sends queued behind a worktree setup that ended `outcome`,
-   * in order, so their turns end that way without running. The commit that
-   * removes them records their ends; if it fails they stay queued.
-   */
   public async takeWorktreeSetupHeldSends(
     target: ChatQueueTarget,
     outcome: 'cancelled' | 'failed',
   ): Promise<ChatSendMessageRequest[]> {
-    // The ended sends become transcript messages: take them once a pending
-    // remote change has committed or been refused, so one that commits is
-    // in them (CAN-7877).
     for (
       let pending = this.pendingGuardedSave(target);
       pending;
@@ -5062,6 +5297,7 @@ export class ChatQueueService {
     const entry = this.entries.get(chatQueueKey(target));
     if (!entry?.worktreeSetupHold || entry.queue.length === 0) return [];
     const taken = entry.queue.splice(0);
+    const saved = this.keepUntilSaved(entry, taken);
     const requests = taken.map((message) => message.request);
     try {
       const persistence = this.broadcast(target, entry, {
@@ -5071,9 +5307,12 @@ export class ChatQueueService {
       });
       if (persistence) await persistence;
     } catch (error) {
-      entry.queue.unshift(...taken);
+      entry.queue.unshift(...taken.filter((row) => !row.stopped));
+      this.wakeReturnedRows(entry, taken);
       this.broadcastBestEffort(target, entry);
       throw error;
+    } finally {
+      saved();
     }
     return requests;
   }
@@ -5090,18 +5329,9 @@ export class ChatQueueService {
     );
     const entry = this.entries.get(chatQueueKey(target));
     if (!entry) return;
-    // A root's own terminal settles its D even when the gate moved on. A
-    // started D was already transferred at its durable start, and canonical
-    // lifecycle holds until the end commits; an unstarted one is orphaned.
-    // An untagged Stop/destroy release cannot outrun a newer D: Stop holds S.
     this.removeDispatchOwners(target, entry, {
       ...(turnUserMessageId ? { userMessageId: turnUserMessageId } : {}),
     });
-    // A terminal notification tagged with a superseded turn's id must not
-    // release the gate: after a cancel-release already drained the next
-    // message, the old turn's late provider terminal would otherwise clear
-    // turnActive mid-turn and overlap dispatches. Untagged releases (IPC
-    // cancel/destroy paths) are deliberate and always accepted.
     if (
       turnUserMessageId !== undefined &&
       entry.activeTurnUserMessageId !== undefined &&
@@ -5109,13 +5339,22 @@ export class ChatQueueService {
     ) {
       return;
     }
-    if (retryBlockedReason === 'insufficient_credits') {
+    const refused = retryBlockedReason === 'insufficient_credits';
+    if (refused) entry.creditRefusals = (entry.creditRefusals ?? 0) + 1;
+    if (this.#dependencies.pressReleasesCreditHold) {
+      if (refused && entry.queue.length > 0)
+        entry.creditHold = { funded: false };
+      else if (status === 'complete') {
+        delete entry.creditHold;
+        delete entry.creditHoldFreedInBackground;
+      }
+    } else if (refused) {
       entry.creditHold = { funded: false };
-      const refused = entry.creditRetryCandidate;
-      if (refused && refused.request.userMessageId === turnUserMessageId) {
-        const queued = entry.queue.find((row) => row.id === refused.id);
-        (queued ?? refused).creditRefused = true;
-        if (!queued) this.insertQueuedMessage(entry, refused, 0);
+      const candidate = entry.creditRetryCandidate;
+      if (candidate && candidate.request.userMessageId === turnUserMessageId) {
+        const queued = entry.queue.find((row) => row.id === candidate.id);
+        (queued ?? candidate).creditRefused = true;
+        if (!queued) this.insertQueuedMessage(entry, candidate, 0);
       }
     }
     if (
@@ -5124,7 +5363,7 @@ export class ChatQueueService {
     )
       delete entry.creditRetryCandidate;
     if (turnUserMessageId === undefined) {
-      entry.untaggedTerminals = (entry.untaggedTerminals ?? 0) + 1;
+      entry.stopReleases = (entry.stopReleases ?? 0) + 1;
     }
     if (
       turnUserMessageId === undefined ||
@@ -5142,28 +5381,39 @@ export class ChatQueueService {
       )
     )
       delete entry.externalRetryParked;
+    if (entry.forceSettlement) {
+      if (turnUserMessageId === undefined)
+        entry.forceSettlement.completed = false;
+      else if (
+        status === 'complete' &&
+        entry.forceSettlement.rootId === turnUserMessageId &&
+        entry.activeTurnUserMessageId === turnUserMessageId
+      )
+        entry.forceSettlement.completed = true;
+    }
     this.releaseTurnGate(entry, {
       ...(turnUserMessageId !== undefined
         ? { terminalRootId: turnUserMessageId }
         : {}),
-      // A tagged release may be repeated or arrive after its gate is idle.
-      // It cannot transfer origin, and only cancellation of that exact root
-      // (or an untagged Stop/destroy) retires it.
       preserveAutomationInput:
         turnUserMessageId !== undefined &&
         (status !== 'cancelled' ||
           entry.automationInputId !== turnUserMessageId),
     });
-    this.broadcastBestEffort(target, entry);
+    this.broadcastBestEffort(
+      target,
+      entry,
+      true,
+      undefined,
+      undefined,
+      status === 'cancelled' && entry.withdrawalWaiters?.size
+        ? (): void => this.finishWithdrawal(entry, stopWriteFailure())
+        : undefined,
+    );
     this.scheduleDrain(target, entry, status === 'complete' ? 0 : 500);
     this.refreshRestartHold(target);
   }
 
-  /**
-   * Reacquire the host queue gate when provider output revives a turn that
-   * had just emitted a terminal event. Returns false when another turn has
-   * already acquired the gate, so stale continuation output can be dropped.
-   */
   public onTurnRevived(
     target: ChatQueueTarget,
     turnUserMessageId: string,
@@ -5171,12 +5421,6 @@ export class ChatQueueService {
     return this.acceptTurnRevival(target, turnUserMessageId).accepted;
   }
 
-  /**
-   * Arbitrate and record a provider-turn revival. A missing queue entry keeps
-   * the historical acceptance behavior and returns an inert lease that can
-   * confirm only while no newer operation epoch or different active root has
-   * appeared.
-   */
   public acceptTurnRevival(
     target: ChatQueueTarget,
     turnUserMessageId: string,
@@ -5215,12 +5459,6 @@ export class ChatQueueService {
     };
   }
 
-  /**
-   * Apply a turn-root acceptance that was already arbitrated by the provider
-   * event router. This is deliberately not a second ownership decision: it
-   * makes the accepted stamp durable against an old root's concurrent terminal
-   * release while rejected stamps never call this path.
-   */
   public confirmTurnRevived(
     target: ChatQueueTarget,
     turnUserMessageId: string,
@@ -5229,17 +5467,10 @@ export class ChatQueueService {
     const entry = this.entries.get(key);
     if (!entry) return;
     this.pendingInertRevivalLeases.delete(key);
-    // A new accepted revival supersedes any older lease, including a
-    // same-root revival. Preserve the legacy one-step operation-epoch advance.
     entry.operationEpoch = (entry.operationEpoch ?? 0) + 1;
     this.applyConfirmedTurnRevival(target, entry, turnUserMessageId, false);
   }
 
-  /**
-   * Confirm only the revival represented by this lease. A normal lease can
-   * survive a release only when its own tagged terminal caused that release;
-   * untagged Stop and unrelated gate changes invalidate it.
-   */
   public confirmTurnRevival(
     target: ChatQueueTarget,
     lease: ChatQueueRevivalLease,
@@ -5255,8 +5486,6 @@ export class ChatQueueService {
       ) {
         return false;
       }
-      // An inert lease may bind to the first later entry, but never across an
-      // entry replacement. Its pending marker is removed by deletion/reset.
       if (!entry) return true;
       if (evidence.entry && evidence.entry !== entry) return false;
       if ((entry.operationEpoch ?? 0) !== 0) return false;
@@ -5266,7 +5495,6 @@ export class ChatQueueService {
       ) {
         return false;
       }
-      // Like acceptance, an active gate with no known root is adopted.
       if (
         entry.turnActive &&
         entry.activeTurnUserMessageId !== undefined &&
@@ -5296,11 +5524,6 @@ export class ChatQueueService {
     return true;
   }
 
-  /**
-   * Roll back only the gate represented by this live lease. The scheduled
-   * drain still passes through the queue's ordinary foreground, reservation,
-   * event-barrier, deletion and parked-input guards.
-   */
   public rollbackTurnRevival(
     target: ChatQueueTarget,
     lease: ChatQueueRevivalLease,
@@ -5318,14 +5541,10 @@ export class ChatQueueService {
     ) {
       return false;
     }
-    // A terminal may release a lease for a later confirm, but rollback only
-    // reports success when it itself releases the currently-owned gate.
     if (!entry.turnActive || entry.activeTurnUserMessageId !== lease.rootId) {
       return false;
     }
 
-    // The failed lease cannot confirm again. A fresh acceptance of the same
-    // root can still use the origin established by the original dispatch.
     this.releaseTurnGate(entry, { preserveAutomationInput: true });
     this.broadcastBestEffort(target, entry);
     if (entry.queue.length > 0) this.scheduleDrain(target, entry, 0);
@@ -5344,7 +5563,6 @@ export class ChatQueueService {
     }
     this.armTurnGate(target, entry, 'revived-root', turnUserMessageId, {
       preserveRevivalLease,
-      // Legacy confirmation advanced once immediately before this helper.
       advanceOperationEpoch: false,
     });
     entry.revivalLeaseRootId = turnUserMessageId;
@@ -5359,36 +5577,53 @@ export class ChatQueueService {
     commandResult?: ChatQueueCommandResult,
     attachmentMode: 'replace' | 'preserve' = 'replace',
     guard?: ChatQueueEntryGuard,
-    /** The acting remote controller's pairing check (CAN-7877). */
     canCommit?: ChatPairingCheck,
-    /** The acting remote controller's session (CAN-8548). */
     holdOwner?: string,
   ): Promise<ChatQueueMutationResult> {
-    for (
-      let pending = this.pendingGuardedSave(request);
-      pending;
-      pending = this.pendingGuardedSave(request)
-    )
-      await pending;
+    const { ownerAtEdit } = this.#dependencies;
+    const deadline = Date.now() + EDIT_LAUNCH_WAIT_MS;
+    let custody:
+      | { entryId: string; owner: ChatTurnLaunchAttemptOwner | undefined }
+      | undefined;
+    let launch: RowLaunch | undefined;
+    do {
+      if (launch && !(await this.waitForRowLaunch(request, launch, deadline))) {
+        assertChatPairingAuthorized(canCommit);
+        return 'busy';
+      }
+      custody = ownerAtEdit
+        ? {
+            entryId: request.entryId,
+            owner: await ownerAtEdit(request.projectId, request).catch(
+              () => undefined,
+            ),
+          }
+        : undefined;
+      for (
+        let pending = this.pendingGuardedSave(request);
+        pending;
+        pending = this.pendingGuardedSave(request)
+      )
+        await pending;
+      launch = this.visibleRowLaunch(request, request.entryId, canCommit);
+    } while (launch);
     const entry = this.entries.get(chatQueueKey(request));
     const found = entry?.queue.find(
       (candidate) => candidate.id === request.entryId,
     );
-    // Another computer's action finds no internal row (CAN-8626).
     const message = hiddenFromPairedCaller(found, canCommit)
       ? undefined
       : found;
     if (!entry || !message) {
-      // Existing-channel terminal-local edits are canonical input policy, not IPC policy.
-      // A terminal's retained input takes its origin in CAN-8335 PR B. The
-      // host-only fields stay out of its untrusted request (CAN-8585).
       const {
         remoteInput: _remoteInput,
         remoteSenderLabel: _remoteSenderLabel,
+        billing: _billing,
         ...terminalRequest
       } = request;
       void _remoteInput;
       void _remoteSenderLabel;
+      void _billing;
       return (
         this.#dependencies.editRetainedTerminalAgentInput?.(
           terminalRequest,
@@ -5401,18 +5636,12 @@ export class ChatQueueService {
     if (entry.recoveryInFlight) return 'busy';
     if (isStaleEntry(message, guard)) return 'conflict';
     assertChatPairingAuthorized(canCommit);
-    // Another computer edits a held row only under its own session's hold,
-    // never over someone else's unsaved edit (CAN-8548).
     if (
       canCommit &&
       this.isEffectivelyLocked(message) &&
       !this.holds(message, holdOwner)
     )
       return 'busy';
-    // An automation's write grant stays with its row, so another computer's
-    // text never runs under it (CAN-8585), and an agent's row keeps its
-    // sender's authority, so it never carries another computer's text
-    // (CAN-8824).
     if (
       request.remoteInput === true &&
       (carriesAutomationGrant(message.request.automationDispatch) ||
@@ -5422,12 +5651,9 @@ export class ChatQueueService {
     const restoredAsyncQuestionId = message.request.asyncQuestionId;
     const revision = (message.revision ?? 1) + 1;
     const applyEdit = (row: HostQueuedMessage): void => {
-      // An edit is its own action on the row: no earlier Run now grant
-      // carries over to the edited text (CAN-9227).
       delete row.runNowGrant;
-      // Nor the old text's steer refusal: its next send decides afresh
-      // (CAN-9857).
       delete row.steerRefusal;
+      delete row.payerRefused;
       const {
         asyncQuestionId: _asyncQuestionId,
         remoteSenderLabel: priorSenderLabel,
@@ -5445,11 +5671,10 @@ export class ChatQueueService {
               attachmentPromptContexts: request.attachmentPromptContexts,
             }
           : {}),
-        ...(request.inputMode ? { inputMode: request.inputMode } : {}),
-        // Another computer's edit marks the row (CAN-8335); an edit never
-        // unmarks one. It also names that computer, from this computer's
-        // pairing record set at IPC entry, or no one: never the earlier
-        // sender (CAN-7947).
+        ...(request.inputMode &&
+        (editableRequest.remoteInput !== true || request.inputMode === 'voice')
+          ? { inputMode: request.inputMode }
+          : {}),
         ...(request.remoteInput === true
           ? {
               remoteInput: true as const,
@@ -5472,10 +5697,13 @@ export class ChatQueueService {
     ): ChatQueuePersistenceMutation => ({
       type: 'edit',
       request: edited,
+      ...(custody && { custody }),
       ...(restoredAsyncQuestionId ? { restoredAsyncQuestionId } : {}),
+      ...(request.billing &&
+        request.remoteInput !== true && { billing: request.billing }),
       ...(commandResult ? { commandResult } : {}),
     });
-    if (canCommit) {
+    if (canCommit || custody || guard?.beforeEdit) {
       const edited: HostQueuedMessage = { ...message };
       applyEdit(edited);
       const persistence = this.commitGuarded(
@@ -5492,6 +5720,7 @@ export class ChatQueueService {
           );
           if (live) applyEdit(live);
         },
+        guard?.beforeEdit,
       );
       if (persistence) await persistence;
     } else {
@@ -5502,6 +5731,7 @@ export class ChatQueueService {
       const previousRevision = message.revision;
       const previousRunNowGrant = message.runNowGrant;
       const previousSteerRefusal = message.steerRefusal;
+      const previousPayerRefused = message.payerRefused;
       applyEdit(message);
       try {
         const persistence = this.broadcast(
@@ -5511,9 +5741,6 @@ export class ChatQueueService {
         );
         if (persistence) await persistence;
       } catch (error) {
-        // The edit never changes an ordinary row's plugin fields: keep them,
-        // so a plugin change made while this save was pending stays. Generated
-        // input takes no plugin change, so it gets its own back (CAN-8601).
         const {
           pluginSelections: _pluginSelections,
           deferredToolsAllowed: _deferredToolsAllowed,
@@ -5533,10 +5760,10 @@ export class ChatQueueService {
             };
         if (previousRevision === undefined) delete message.revision;
         else message.revision = previousRevision;
-        // The edit never happened, so neither did its drop of the grant.
         if (previousRunNowGrant && message.runNowGrant === undefined)
           message.runNowGrant = previousRunNowGrant;
         if (previousSteerRefusal) message.steerRefusal = previousSteerRefusal;
+        if (previousPayerRefused) message.payerRefused = true;
         if (previousWatcherParts) message.watcherParts = previousWatcherParts;
         else delete message.watcherParts;
         if (previousWatcherConsolidationBoundary) {
@@ -5544,7 +5771,7 @@ export class ChatQueueService {
         } else {
           delete message.watcherConsolidationBoundary;
         }
-        this.broadcastBestEffort(request, entry);
+        this.broadcastBestEffort(request, entry, true, undefined, 'edit-lease');
         throw error;
       }
     }
@@ -5556,29 +5783,25 @@ export class ChatQueueService {
     this.markSteeringEligibility(entry);
     if (
       this.getTurnPhase(request, entry) !== 'foreground' &&
-      entry.queue[this.nextDispatchableRowIndex(entry)]?.id === message.id
+      this.mayDrainAfterEdit(entry, message.id)
     ) {
-      void this.drain(request, entry);
+      void this.drain(
+        request,
+        entry,
+        undefined,
+        this.onlyAfterEdit(entry, message.id),
+      );
     }
-    // The edited request may carry different settings.
     this.refreshRestartHold(request);
     return 'applied';
   }
 
-  /**
-   * Places `entryId` before `beforeEntryId`, or at the tail when it is null.
-   * The complete canonical order commits (with the command receipt) before it
-   * is acknowledged or published; a failed commit restores the prior order.
-   * Internal delegation deliveries are not part of the public queue, so they
-   * can be neither moved nor used as an anchor.
-   */
   public async move(
     target: ChatQueueTarget,
     entryId: string,
     beforeEntryId: string | null,
     commandResult?: ChatQueueCommandResult,
     guard?: ChatQueueEntryGuard,
-    /** The acting remote controller's pairing check (CAN-7877). */
     canCommit?: ChatPairingCheck,
   ): Promise<ChatQueueMutationResult> {
     for (
@@ -5602,8 +5825,6 @@ export class ChatQueueService {
               candidate.id === beforeEntryId && isPublic(candidate),
           );
     if (beforeEntryId !== null && !anchor) return 'not_found';
-    // Moving while an edit is open would shift the row under the editor, and
-    // a dispatch or another queue operation owns the current order.
     if (
       entry.recoveryInFlight ||
       entry.dispatchInFlight ||
@@ -5614,8 +5835,6 @@ export class ChatQueueService {
       return 'busy';
     if (isStaleEntry(message, guard)) return 'conflict';
     assertChatPairingAuthorized(canCommit);
-    // By id, so a remote move made on commit still finds rows that were
-    // replaced (plugin approval) while its save was pending.
     const reorder = (): void => {
       const moving = entry.queue.find(
         (candidate) => candidate.id === entryId && isPublic(candidate),
@@ -5633,7 +5852,6 @@ export class ChatQueueService {
       const index = before ? reordered.indexOf(before) : reordered.length;
       reordered.splice(index, 0, moving);
       entry.queue = reordered;
-      // A tail move must not put a visible row behind hidden deliveries.
       prioritizeQueue(entry);
     };
     const previousOrder = entry.queue.map((candidate) => candidate.id);
@@ -5658,13 +5876,9 @@ export class ChatQueueService {
           )
         : this.broadcast(target, entry, mutation);
       if (persistence) await persistence;
-      // A reorder is a user action on the queue, like an edit or cancel.
       delete entry.externalRetryParked;
     } catch (error) {
-      // A remote move changed nothing before its save committed.
       if (!canCommit) {
-        // Restore by id: rows can be replaced (plugin approval) or appended
-        // while the commit is pending. Appended rows keep their tail order.
         const current = new Map(
           entry.queue.map((candidate) => [candidate.id, candidate]),
         );
@@ -5681,7 +5895,6 @@ export class ChatQueueService {
       this.releaseRecoveryGuard(entry, recoveryGuard);
       this.finishRecoveryWait(entry, wait);
       delete entry.reorderInFlight;
-      // A new head changes what can steer and what drains next.
       this.markSteeringEligibility(entry);
       if (this.getTurnPhase(target, entry) !== 'foreground')
         void this.drain(target, entry);
@@ -5694,21 +5907,23 @@ export class ChatQueueService {
     entryId: string,
     commandResult?: ChatQueueCommandResult,
     guard?: ChatQueueEntryGuard,
-    /** The acting remote controller's pairing check (CAN-7877). */
     canCommit?: ChatPairingCheck,
-    /**
-     * A one-window controller's cancel acts only on a live queued row,
-     * never a terminal's retained input (CAN-8532).
-     */
     liveRowsOnly = false,
   ): Promise<ChatQueueMutationResult> {
-    for (
-      let pending = this.pendingGuardedSave(target);
-      pending;
-      pending = this.pendingGuardedSave(target)
-    )
-      await pending;
-    const entry = this.entries.get(chatQueueKey(target));
+    const key = chatQueueKey(target);
+    const original = this.entries.get(key);
+    const originalRow = liveRowsOnly
+      ? original?.queue.find((row) => row.id === entryId)
+      : undefined;
+    while (original?.guardedSave) {
+      if (liveRowsOnly)
+        await this.waitForRecovery(original, original.guardedSave);
+      else await original.guardedSave;
+      if (this.entries.get(key) !== original) return 'not_found';
+    }
+    const entry = this.entries.get(key);
+    if (liveRowsOnly && (!originalRow || !entry?.queue.includes(originalRow)))
+      return 'not_found';
     const index =
       entry?.queue.findIndex((message) => message.id === entryId) ?? -1;
     if (!entry || index < 0) {
@@ -5735,9 +5950,9 @@ export class ChatQueueService {
       );
       if (at >= 0) entry.queue.splice(at, 1);
     };
+    const saved = this.keepUntilSaved(entry, [message]);
     if (!canCommit) entry.queue.splice(index, 1);
     entry.cancelsInFlight = (entry.cancelsInFlight ?? 0) + 1;
-    // A held delivery's replay waits for this cancel, then finds it retired.
     const hostId = this.holdsHostDelivery(message.request)
       ? message.request.userMessageId
       : undefined;
@@ -5761,20 +5976,18 @@ export class ChatQueueService {
       if (persistence) await persistence;
       if (hostId) (entry.retiredHostDeliveries ??= new Set()).add(hostId);
     } catch (error) {
-      // A remote cancel leaves its row in the queue until its save commits.
-      if (!canCommit) {
-        const released = this.dropClosedHold(message);
+      if (!canCommit && !message.stopped) {
+        this.dropClosedHold(message);
         this.insertQueuedMessage(entry, message, index);
+        this.wakeReturnedRows(entry, [message]);
         this.broadcastBestEffort(target, entry);
-        if (released) this.scheduleDrain(target, entry, 0);
       }
       throw error;
     } finally {
+      saved();
       entry.cancelsInFlight = (entry.cancelsInFlight ?? 1) - 1;
       if (releaseHost) releaseHost();
     }
-    // A cancelled agent row may hold the input a refused send kept for its
-    // retry (CAN-8931): withdraw it so it never stays sending.
     if (message.request.agentSenderProvenance)
       void this.#dependencies
         .withdrawRetainedTerminalAgentInput?.(message.request)
@@ -5789,7 +6002,10 @@ export class ChatQueueService {
       chatQueueRowKey(target, message.id),
     );
     this.clearBackgroundWorkHold(entry, message.id);
-    if (entry.queue.length === 0) delete entry.creditHold;
+    if (entry.queue.length === 0) {
+      delete entry.creditHold;
+      delete entry.creditHoldFreedInBackground;
+    }
     this.clearExternalRetryPark(entry, message.id);
     this.markSteeringEligibility(entry);
     if (this.getTurnPhase(target, entry) !== 'foreground')
@@ -5797,21 +6013,31 @@ export class ChatQueueService {
     return 'applied';
   }
 
+  private forceInterruptTarget(target: ChatQueueTarget): string | boolean {
+    const ownership = this.ownership;
+    if (!ownership?.isBound())
+      return this.readTurnActivity(target).hasForegroundProviderWork;
+    const snapshot = ownership.getSnapshot(chatTurnScope(target));
+    const turn =
+      snapshot.receipt?.state.current ?? snapshot.committed?.state.current;
+    return turn?.id ?? hasProviderBlocker(evaluateTurnAdmission(snapshot));
+  }
+
   public async force(
     target: ChatQueueTarget,
     entryId: string,
     commandResult?: ChatQueueCommandResult,
     guard?: ChatQueueEntryGuard,
-    /** The acting remote controller's pairing check (CAN-7877). */
     canCommit?: ChatPairingCheck,
-    /**
-     * Host-only: this force is a Run now pressed in this computer's window
-     * (CAN-7947), the only force that may release a held row.
-     */
     releaseHold?: true,
   ): Promise<ChatQueueMutationResult> {
-    // Like the other queue actions, Run now starts from the queue a pending
-    // pairing-checked save leaves (CAN-7877).
+    const key = chatQueueKey(target);
+    const entry = this.entries.get(key);
+    let epoch = entry?.operationEpoch ?? 0;
+    const gateRootAtStart = entry?.activeTurnUserMessageId;
+    const gateWasActive = entry?.turnActive;
+    const stopReleases = entry?.stopReleases;
+    const interruptTarget = entry && this.forceInterruptTarget(target);
     for (
       let pending = this.pendingGuardedSave(target);
       pending;
@@ -5819,17 +6045,11 @@ export class ChatQueueService {
     )
       await pending;
     assertChatPairingAuthorized(canCommit);
-    const entry = this.entries.get(chatQueueKey(target));
-    if (!entry) return 'not_found';
+    if (!entry || this.entries.get(key) !== entry) return 'not_found';
     const message = entry.queue.find((candidate) => candidate.id === entryId);
     if (!message || hiddenFromPairedCaller(message, canCommit))
       return 'not_found';
-    // Nothing re-authorizes a held remote row (CAN-7947). Only a Run now
-    // pressed here releases it, for the revision that person saw: a queue
-    // drain, another computer's Run now, or a row changed since is busy. A
-    // reconnect or re-pairing never releases it. The hold comes off only as
-    // the row leaves for dispatch; every exit that doesn't dispatch it
-    // leaves it held.
+    if (message.launchWait) return 'busy';
     const releasesHold = isHeldRemoteRow(message);
     if (
       releasesHold &&
@@ -5839,13 +6059,22 @@ export class ChatQueueService {
         isStaleEntry(message, guard))
     )
       return 'busy';
-    // A row behind a worktree setup hold is locked from Run now
-    // (`forceLocked`): its worktree has no checkout until setup ends.
     if (entry.worktreeSetupHold !== undefined) return 'busy';
+    if (this.isMemoryHeld()) {
+      const memoryHeld = this.memoryHeldRows(
+        entry,
+        this.getTurnPhase(target, entry),
+      );
+      if (
+        memoryHeld?.rowIds.has(message.id) === true &&
+        memoryHeld.oldestRowId !== message.id
+      )
+        return 'busy';
+    }
     if (this.holdsHostDelivery(message.request)) return 'busy';
-    if (entry.creditHold) {
+    if (entry.creditHold && !this.#dependencies.pressReleasesCreditHold) {
       await this.refreshCreditHold(entry);
-      if (this.entries.get(chatQueueKey(target)) !== entry) return 'not_found';
+      if (this.entries.get(key) !== entry) return 'not_found';
       if (!entry.creditHold?.funded) {
         this.scheduleDrain(target, entry, 5000);
         return 'busy';
@@ -5863,147 +6092,180 @@ export class ChatQueueService {
         'pending'
     )
       return 'busy';
-    // A pairing-checked save (a paired edit) that started during the awaits
-    // above lands first, so the checks below, another operation's recovery
-    // included, see the live queue and row, never one an edit is replacing.
-    // Nothing awaits between them and taking recovery.
     for (
       let pending = this.pendingGuardedSave(target);
       pending;
       pending = this.pendingGuardedSave(target)
     )
       await pending;
-    if (this.entries.get(chatQueueKey(target)) !== entry) return 'not_found';
-    // A terminal notification can release turnActive before the provider
-    // dispatch promise finishes unwinding. Leave the queued row intact until
-    // the existing completion path can drain it instead of overlapping a
-    // second dispatch (or a recovery operation) for the same chat.
+    if (this.entries.get(key) !== entry) return 'not_found';
     if (
       entry.dispatchInFlight ||
       entry.recoveryInFlight ||
       entry.reservation !== undefined
     )
       return 'busy';
-    // The awaits above can let a cancel or edit remove the row; never cancel
-    // the active turn for a forced row that no longer exists.
     if (!entry.queue.includes(message)) return 'not_found';
-    // Nor for a controller unpaired during them (CAN-7877).
     assertChatPairingAuthorized(canCommit);
-    // Another computer's Run now never sends a row someone is editing: a
-    // remote hold names no owner yet (CAN-8548), so only this computer's own
-    // Run now takes it out of the editor (CAN-8532).
     if (canCommit && this.isEffectivelyLocked(message)) return 'busy';
-    // Nor does any Run now stop the turn for a row its own sender can no
-    // longer send: dispatch would refuse it, leaving nothing in the turn's
-    // place (CAN-8532).
     if (message.canCommit && !message.canCommit()) return 'busy';
-    const key = chatQueueKey(target);
     const heldAtStart = entry.backgroundWorkHold?.has(message.id) === true;
     const creditHoldAtStart = entry.creditHold;
-    const epoch = entry.operationEpoch ?? 0;
+    delete entry.creditHoldFreedInBackground;
     const recoveryGuard = this.acquireRecoveryGuard(entry, 'chat_queue.force');
     const wait = this.beginRecoveryWait(entry, 'chat_queue.force');
+    const ownsPress = (): boolean =>
+      this.entries.get(key) === entry &&
+      (entry.operationEpoch ?? 0) === epoch &&
+      entry.recoveryOwner === recoveryGuard &&
+      entry.stopReleases === stopReleases &&
+      entry.reservation === undefined &&
+      !entry.dispatchInFlight &&
+      !isEntryBeingDeleted(entry) &&
+      entry.worktreeSetupHold === undefined &&
+      entry.authenticationPause === undefined;
+    const sameGate = (): boolean =>
+      entry.activeTurnUserMessageId === gateRootAtStart &&
+      (entry.turnActive === gateWasActive ||
+        (!gateWasActive &&
+          entry.queueGateSource === 'adopted-provider-activity' &&
+          typeof interruptTarget === 'string' &&
+          this.forceInterruptTarget(target) === interruptTarget));
+    const sameInterruptTarget = (): boolean =>
+      sameGate() && this.forceInterruptTarget(target) === interruptTarget;
     let releaseForceAdmission: (() => void) | undefined;
     try {
       if (guard?.admitForce)
         releaseForceAdmission = await guard.admitForce(message.request);
+      const stopsReply = (): boolean =>
+        this.readTurnActivity(target, entry).hasForegroundProviderWork ||
+        (entry.turnActive &&
+          this.#dependencies.hasPendingUserDecision?.(target) === true);
+      const phone = message.checkRemotePairing;
+      const checkedPhone = phone && stopsReply();
+      const pairing: RemotePairingDecision = checkedPhone
+        ? await phone().catch((error): RemotePairingDecision => {
+            this.#warn(
+              '[chat-queue] Unable to check pairing before interrupting',
+              error,
+            );
+            return 'unavailable';
+          })
+        : 'paired';
       if (this.entries.get(key) !== entry || !entry.queue.includes(message))
         return 'not_found';
+      if ((entry.operationEpoch ?? 0) !== epoch) return 'busy';
+      if (guard?.pressStands?.() === false) return 'busy';
       if (isStaleEntry(message, guard)) return 'conflict';
-      // An accepted prompt that may still start keeps the chat, so this row
-      // could not be sent. Answer before stopping or releasing anything.
+      if (!ownsPress() || (entry.turnActive && !sameGate())) return 'busy';
       if (this.awaitsLiveDispatchStart(target, entry)) return 'busy';
-      // Cancel a genuinely active provider turn BEFORE removing the row: if
-      // cancel rejects, the queued message stays intact and the turn gate is
-      // untouched, instead of the row being lost and turnActive wedged true.
-      const activity = this.readTurnActivity(target, entry);
-      // A turn this queue dispatched can sit idle in the provider while it
-      // waits on an approval or a question. Interrupt stops that turn too.
-      const pausedOnUserDecision =
-        entry.turnActive &&
-        this.#dependencies.hasPendingUserDecision?.(target) === true;
-      if (activity.hasForegroundProviderWork || pausedOnUserDecision) {
-        const interruptedTurnUserMessageId = entry.activeTurnUserMessageId;
+      assertChatPairingAuthorized(canCommit);
+      if (message.checkRemotePairing !== phone) return 'busy';
+      if (pairing !== 'paired')
+        return await this.keepReplyOverUnpairedRow(entry, message, pairing);
+      const needsInterrupt = stopsReply();
+      if (needsInterrupt && phone && !checkedPhone) return 'busy';
+      let interrupted = false;
+      if (needsInterrupt) {
+        if (!sameInterruptTarget()) return 'busy';
         assertChatPairingAuthorized(canCommit);
         wait.phase('cancel_provider');
-        // At Stop's commit point, both the controller and the row's own
-        // sender must still be paired, or the turn keeps running (CAN-8532).
         const rowCheck = message.canCommit;
-        await this.#dependencies.cancel(
-          target,
-          canCommit || rowCheck || guard?.beforeInterrupt
-            ? {
-                beforeInterrupt: (): void => {
-                  guard?.beforeInterrupt?.();
-                  assertChatPairingAuthorized(canCommit);
-                  if (
-                    rowCheck?.() === false ||
-                    !entry.queue.includes(message) ||
-                    isStaleEntry(message, guard)
-                  )
-                    throw classifyError(
-                      new Error(
-                        'The queued message changed. Refresh and try again.',
-                      ),
-                      'external.state_changed',
-                    );
-                },
-              }
-            : undefined,
-        );
-        if (
-          this.entries.get(key) !== entry ||
-          (entry.operationEpoch ?? 0) !== epoch ||
-          entry.reservation !== undefined
-        )
-          return 'busy';
+        const turnChanged = new ChatTurnBusyError();
+        try {
+          await this.#dependencies.cancel(target, {
+            ...((canCommit?.confirm || guard?.confirmInterrupt) && {
+              confirmInterrupt: async (): Promise<void> => {
+                await guard?.confirmInterrupt?.();
+                await confirmChatPairing(canCommit);
+              },
+            }),
+            beforeInterrupt: (): void => {
+              assertChatPairingAuthorized(canCommit);
+              if (
+                rowCheck?.() === false ||
+                !entry.queue.includes(message) ||
+                isStaleEntry(message, guard)
+              )
+                throw classifyError(
+                  new Error(
+                    'The queued message changed. Refresh and try again.',
+                  ),
+                  'external.state_changed',
+                );
+              if (
+                !ownsPress() ||
+                !sameInterruptTarget() ||
+                this.awaitsLiveDispatchStart(target, entry)
+              )
+                throw turnChanged;
+              guard?.beforeInterrupt?.();
+            },
+          });
+          interrupted = true;
+        } catch (error) {
+          if (error !== turnChanged) throw error;
+          if (
+            !ownsPress() ||
+            this.readTurnActivity(target, entry).hasForegroundProviderWork ||
+            this.awaitsLiveDispatchStart(target, entry)
+          )
+            return 'busy';
+          if (entry.turnActive ? !sameGate() : this.hasForegroundOwner(target))
+            return 'busy';
+        }
+      }
+      if (interrupted) {
+        const adoptedInterruptedTurn = (): boolean =>
+          !gateWasActive &&
+          entry.activeTurnUserMessageId === undefined &&
+          entry.queueGateSource === 'adopted-provider-activity' &&
+          this.getTurnPhase(target) !== 'foreground';
+        const canSettle = (): boolean =>
+          this.entries.get(key) === entry &&
+          (entry.operationEpoch ?? 0) === epoch &&
+          entry.reservation === undefined &&
+          (!entry.turnActive || sameGate() || adoptedInterruptedTurn());
+        if (!canSettle()) return 'busy';
         try {
           wait.phase('settle_cancelled_turn');
-          await this.#dependencies.settleCancelledTurn(
-            target,
-            interruptedTurnUserMessageId,
-          );
+          await this.#dependencies.settleCancelledTurn(target, gateRootAtStart);
         } catch (error) {
-          // UI settlement is best-effort. Once provider cancellation succeeds,
-          // a renderer notification failure must not wedge the host queue gate.
           this.#warn(
             '[chat-queue] Failed to settle cancelled turn before forced dispatch:',
             error,
           );
         }
-        if (
-          this.entries.get(key) !== entry ||
-          (entry.operationEpoch ?? 0) !== epoch ||
-          entry.reservation !== undefined
-        )
-          return 'busy';
-        this.retireTurnGate(entry);
-      } else {
-        // A reservation is an admission owner, not provider work to cancel.
-        // Leave the queue untouched until its owner releases or receives its
-        // terminal rather than force-dispatching across that owner.
-        if (entry.reservation) return 'busy';
-        // Background agent streams can outlive their root turn. A stale host
-        // gate must not sweep provider input and interrupt those agents.
-        if (entry.turnActive) {
-          const isCurrent = (): boolean =>
-            this.entries.get(key) === entry &&
-            (entry.operationEpoch ?? 0) === epoch &&
-            entry.reservation === undefined &&
-            entry.frozenForDeletion !== true;
-          if (!(await this.settleDeadRoot(target, entry, isCurrent)))
+        if (!canSettle()) return 'busy';
+        epoch = this.retireTurnGateForForce(entry);
+      } else if (entry.turnActive) {
+        const isCurrent = (): boolean =>
+          ownsPress() &&
+          sameGate() &&
+          !this.readTurnActivity(target, entry).hasForegroundProviderWork &&
+          !this.awaitsLiveDispatchStart(target, entry);
+        if (gateRootAtStart !== undefined)
+          entry.forceSettlement = { rootId: gateRootAtStart, completed: false };
+        try {
+          const settled = await this.settleDeadRoot(target, entry, isCurrent);
+          if (entry.turnActive) {
+            if (!settled || !isCurrent()) return 'busy';
+            epoch = this.retireTurnGateForForce(entry);
+            this.broadcastBestEffort(target, entry);
+          } else if (
+            !ownsPress() ||
+            (!needsInterrupt && !entry.forceSettlement?.completed) ||
+            this.hasForegroundOwner(target)
+          )
             return 'busy';
-          this.retireTurnGate(entry);
-          this.broadcastBestEffort(target, entry);
+        } finally {
+          delete entry.forceSettlement;
         }
       }
-      // Re-resolve after the await — a concurrent cancel/edit may have mutated
-      // the queue while the turn cancellation was in flight.
       const index = entry.queue.findIndex(
         (candidate) => candidate.id === entryId,
       );
       if (index < 0) {
-        // The row was removed concurrently; still drain the head we just freed.
         this.scheduleDrain(target, entry, 0);
         return 'not_found';
       }
@@ -6014,10 +6276,13 @@ export class ChatQueueService {
       ) {
         return 'busy';
       }
+      if (
+        entry.creditHold &&
+        entry.creditHold !== creditHoldAtStart &&
+        !entry.creditHold.funded
+      )
+        return 'busy';
       assertChatPairingAuthorized(canCommit);
-      // A remote Run now refused before its row is sent leaves the row as it
-      // was: no live-session override, the same background-work hold and
-      // retry count (CAN-7877).
       const rowKey = chatQueueRowKey(target, message.id);
       const liveSessionSettingsAtStart = message.liveSessionSettings;
       const fallbackRetriesAtStart =
@@ -6038,8 +6303,6 @@ export class ChatQueueService {
             fallbackRetriesAtStart,
           );
       };
-      // Run now on a held row sends it with the live session's settings. The
-      // saved request keeps the user's settings for a later turn.
       if (heldAtStart && !isGeneratedInputRequest(message.request)) {
         message.liveSessionSettings = true;
       }
@@ -6053,30 +6316,31 @@ export class ChatQueueService {
       if (guard?.legacyCodexEffort) {
         message.request = { ...message.request, legacyCodexEffort: true };
       }
+      const restoreIndex = captureRestoreIndex(entry, index);
       entry.queue.splice(index, 1);
-      // A remote Run now clears its row's explicit-retry park only once its
-      // dispatch returns, so a refusal leaves the park as a newer send left
-      // it (CAN-7877).
       const parkGenerationAtDispatch = entry.externalRetryParkGeneration;
       if (!canCommit) this.clearExternalRetryPark(entry, message.id);
       this.releaseRecoveryGuard(entry, recoveryGuard);
       this.finishRecoveryWait(entry, wait);
-      // Only the dispatch's own restore means nothing was sent. A row put
-      // back later (a credit refusal after handoff) was still applied.
       let restoredByDispatch = false;
       let controllerRefused = false;
       let dispatched: ChatQueueDispatchResult;
+      const launch = this.beginRowLaunch(entry, message);
       try {
         dispatched = await this.dispatchDequeued(
           message,
           entry,
-          (): void => {
+          (error?: unknown): void => {
             restoredByDispatch = true;
             if (guard?.legacyCodexEffort) message.request = requestBeforeForce;
             if (releasesHold) message.heldRemote = true;
             if (this.dropClosedHold(message))
               this.scheduleDrain(target, entry, 0);
-            this.insertQueuedMessage(entry, message, index);
+            this.insertQueuedMessage(
+              entry,
+              message,
+              guard?.prioritizeOnRestore?.(error) ? 0 : restoreIndex(),
+            );
           },
           { type: 'force', request: message.request },
           commandResult,
@@ -6085,16 +6349,11 @@ export class ChatQueueService {
                 canCommit,
                 undo: (): void => {
                   undo();
-                  // A refused press leaves no grant of its own: the row keeps
-                  // whatever grant it had before (CAN-9227).
                   if (earlierGrant) message.runNowGrant = earlierGrant;
                   else delete message.runNowGrant;
                 },
               }
             : undefined,
-          // A Run now's authority takes effect only once its dequeue commits
-          // (CAN-9227): it replaces an earlier grant then, and this computer's
-          // own Run now ends any.
           (): void => {
             if (canCommit)
               message.runNowGrant = { controllerCheck: canCommit, prePress };
@@ -6105,8 +6364,7 @@ export class ChatQueueService {
         controllerRefused = error instanceof ChatSendAuthorizationRevokedError;
         throw error;
       } finally {
-        // Unless the controller refused or this dispatch parked the queue
-        // again itself; a failure for another reason must not leave it parked.
+        launch.end();
         if (
           canCommit &&
           !controllerRefused &&
@@ -6117,12 +6375,7 @@ export class ChatQueueService {
       }
       if (entry.creditHold === creditHoldAtStart) delete entry.creditHold;
       this.markSteeringEligibility(entry);
-      // A dispatch that backed off put the row back: nothing was sent and no
-      // receipt was written, so answer busy rather than applied. A refused
-      // dispatch (a Stop that invalidated it before handoff) retired the row.
       if (restoredByDispatch || dispatched === 'restored') return 'busy';
-      // Applied only for a confirmed handoff: a refused or cancelled dispatch
-      // retired the row without sending it.
       return dispatched === 'handed-off' ? 'applied' : 'not_found';
     } finally {
       releaseForceAdmission?.();
@@ -6136,11 +6389,127 @@ export class ChatQueueService {
     }
   }
 
-  /**
-   * Recompute whether the chat's current settings would restart its session
-   * while native background work is live (`restartHeldByBackgroundWork`).
-   * Settings setters call this after persisting a change.
-   */
+  private holdForRunNow(message: HostQueuedMessage): void {
+    message.heldRemote = true;
+    delete message.checkRemotePairing;
+    delete message.launchWait;
+    delete message.launchRetryMs;
+  }
+
+  private async endRevokedRow(
+    entry: ChatQueueEntry,
+    message: HostQueuedMessage,
+    lastErrorMessage: string,
+  ): Promise<void> {
+    await this.persistStopSaveUntilDurable(
+      message.request,
+      entry,
+      message.creditRefused === true
+        ? undefined
+        : {
+            type: 'cancel',
+            request: message.request,
+            ...(message.checkRemotePairing && {
+              revokedPhoneRowId: message.id,
+            }),
+            lastErrorMessage,
+          },
+    );
+    this.releaseWatcherAuthority(message.request);
+  }
+
+  private async keepReplyOverUnpairedRow(
+    entry: ChatQueueEntry,
+    message: HostQueuedMessage,
+    pairing: Exclude<RemotePairingDecision, 'paired'>,
+  ): Promise<ChatQueueMutationResult> {
+    if (pairing === 'unavailable') return 'busy';
+    if (pairing === 'unknown_connection') {
+      this.holdForRunNow(message);
+      await this.persistRestoredQueueUntilDurable(entry.target, entry);
+      return 'busy';
+    }
+    entry.queue.splice(entry.queue.indexOf(message), 1);
+    this.clearBackgroundWorkHold(entry, message.id);
+    this.clearExternalRetryPark(entry, message.id);
+    this.committedMessageFallbackRetries.delete(
+      chatQueueRowKey(entry.target, message.id),
+    );
+    await this.endRevokedRow(
+      entry,
+      message,
+      new ChatSendAuthorizationRevokedError().message,
+    );
+    this.markSteeringEligibility(entry);
+    return 'not_found';
+  }
+
+  public creditHoldRelease(
+    target: ChatQueueTarget,
+    userMessageId: string,
+    fromPerson: boolean,
+  ): () => void {
+    const key = chatQueueKey(target);
+    const refusals = this.entries.get(key)?.creditRefusals;
+    return () => {
+      const entry = this.entries.get(key);
+      if (!entry || entry.creditRefusals !== refusals) return;
+      if (fromPerson && entry.creditHoldFreedInBackground) {
+        delete entry.creditHoldFreedInBackground;
+        this.scheduleDrain(target, entry, 0);
+      }
+      if (!entry.creditHold || entry.creditHoldFreedBy?.has(userMessageId))
+        return;
+      if (!fromPerson) {
+        if (this.personWaitsNext(entry)) return;
+        if (entry.queue.some(({ request }) => isSentByPerson(request)))
+          entry.creditHoldFreedInBackground = true;
+      }
+      (entry.creditHoldFreedBy ??= new Set()).add(userMessageId);
+      this.freeCreditHold(target, entry);
+    };
+  }
+
+  private personWaitsNext(entry: ChatQueueEntry): boolean {
+    const next = entry.queue[this.nextDispatchableRowIndex(entry)];
+    return next
+      ? isSentByPerson(next.request)
+      : entry.queue.some(({ request }) => isSentByPerson(request));
+  }
+
+  public noteDirectTurnCompleted(target: ChatQueueTarget): void {
+    const entry = this.entries.get(chatQueueKey(target));
+    if (!entry) return;
+    delete entry.creditHoldFreedInBackground;
+    if (entry.creditHold) this.freeCreditHold(target, entry);
+  }
+
+  public noteDirectTurnRefused(target: ChatQueueTarget): void {
+    const entry = this.entries.get(chatQueueKey(target));
+    if (!entry) return;
+    entry.creditRefusals = (entry.creditRefusals ?? 0) + 1;
+    if (entry.queue.length === 0) return;
+    entry.creditHold = { funded: false };
+    this.broadcastBestEffort(target, entry, false);
+  }
+
+  private freeCreditHold(target: ChatQueueTarget, entry: ChatQueueEntry): void {
+    delete entry.creditHold;
+    entry.creditHoldFreedAt = entry.creditRefusals ?? 0;
+    this.scheduleDrain(target, entry, 0);
+  }
+
+  public watchPress(target: ChatQueueTarget): () => boolean {
+    const key = chatQueueKey(target);
+    const pressed = this.entries.get(key);
+    const refusals = pressed?.creditRefusals;
+    const stops = pressed?.personStops;
+    return () => {
+      const entry = this.entries.get(key);
+      return entry?.creditRefusals === refusals && entry?.personStops === stops;
+    };
+  }
+
   public refreshRestartHold(target: ChatQueueTarget): void {
     const key = chatQueueKey(target);
     const existingEntry = this.entries.get(key);
@@ -6150,8 +6519,6 @@ export class ChatQueueService {
     ) {
       return;
     }
-    // A settings change can happen before a user has queued anything for this
-    // chat. Still publish its derived composer flag on the first refresh.
     this.getOrCreateEntry(target);
     const existing = this.restartHoldRefreshes.get(key);
     if (existing) {
@@ -6180,7 +6547,6 @@ export class ChatQueueService {
           return;
         }
         let restartHeld = false;
-        // Each row dispatches its own saved request, so each is judged on it.
         const rowChanges = new Map<string, SettingsHeldChange[]>();
         try {
           if (this.hasNativeBackgroundWork(target)) {
@@ -6200,9 +6566,6 @@ export class ChatQueueService {
               this.hasNativeBackgroundWork(target) &&
               (this.#dependencies.holdsForBackgroundWork?.(target, decision) ??
                 turnSessionReuse.holdsForBackgroundWork(target, decision));
-            // Mirrors dispatch: generated input runs on the live settings,
-            // and a refused row whose Plan/proposal restrictions match the
-            // live session runs on them too, so only a still-refused row waits.
             const decide = (
               request: ChatSendMessageRequest,
               options?: { deferRecreateMarkers?: boolean },
@@ -6249,8 +6612,6 @@ export class ChatQueueService {
             }
           }
         } catch (error) {
-          // This field is advisory only. Settings reads must never fail a send
-          // or the queue if the target was deleted or the tab is unavailable.
           this.#warn(
             '[chat-queue] Could not refresh native background-work restart hold:',
             error,
@@ -6258,7 +6619,6 @@ export class ChatQueueService {
           restartHeld = false;
         }
         if (state.revision !== revision) continue;
-        // Re-read after the awaits: deletion can start while settings load.
         if (
           this.entries.get(key) === entryAtStart &&
           !isEntryBeingDeleted(entryAtStart)
@@ -6280,7 +6640,6 @@ export class ChatQueueService {
         return;
       }
     } catch (error) {
-      // The refresh is deliberately best-effort and has no effect on dispatch.
       this.#warn(
         '[chat-queue] Could not refresh native background-work restart hold:',
         error,
@@ -6291,7 +6650,6 @@ export class ChatQueueService {
     }
   }
 
-  /** Live native-task notifications are queue wakeups, not managed delegation events. */
   public onNativeBackgroundWorkChanged(sessionKey: string): void {
     for (const entry of Array.from(this.entries.values())) {
       const target = entry.target;
@@ -6321,14 +6679,26 @@ export class ChatQueueService {
     }
   }
 
+  public notePersonStop(target: ChatQueueTarget, userMessageId?: string): void {
+    const entry = this.entries.get(chatQueueKey(target));
+    const running = entry?.activeTurnUserMessageId;
+    if (!entry) return;
+    if (
+      userMessageId !== undefined &&
+      running !== undefined &&
+      running !== userMessageId
+    )
+      return;
+    entry.personStops = (entry.personStops ?? 0) + 1;
+    this.invalidatePendingInputOperations(target);
+  }
+
   public invalidatePendingInputOperations(target: ChatQueueTarget): void {
     const key = chatQueueKey(target);
     const entry = this.getOrCreateEntry(target);
     entry.operationEpoch = (entry.operationEpoch ?? 0) + 1;
     delete entry.revivalLeaseRootId;
     delete entry.revivalTerminalReleaseRootId;
-    // Invalidate dormant origin without lifting the guard on a live turn
-    // while Stop or teardown is still in flight.
     if (entry.activeTurnUserMessageId !== entry.automationInputId)
       delete entry.automationInputId;
     this.pendingInertRevivalLeases.delete(key);
@@ -6363,13 +6733,9 @@ export class ChatQueueService {
     entryId: string,
     receipt: ChatQueueCommandResult & { commandAttempt?: number },
     guard?: ChatQueueEntryGuard,
-    /** The acting remote controller's pairing check (CAN-7947). */
     canCommit?: ChatPairingCheck,
-    /** An automatic steer of a typed send (CAN-8967). */
     typed?: TypedSteer,
-  ): Promise<ChatQueueMutationResult> {
-    // Like Run now, a steer starts from the queue a pending pairing-checked
-    // save leaves, and is refused once its controller is unpaired.
+  ): Promise<ChatQueueSteerResult> {
     for (
       let pending = this.pendingGuardedSave(target);
       pending;
@@ -6408,15 +6774,12 @@ export class ChatQueueService {
         message.request.agentSenderProvenance,
       );
     if (guard?.beforeSteer) await guard.beforeSteer();
-    // An edit whose save started during the awaits above lands first, as for
-    // Run now: the row is then claimed with no await in between (CAN-8532).
     for (
       let pending = this.pendingGuardedSave(target);
       pending;
       pending = this.pendingGuardedSave(target)
     )
       await pending;
-    // The awaits above let a cancel or drain move rows; re-find by identity.
     const current = entry.queue.indexOf(message);
     if (this.entries.get(chatQueueKey(target)) !== entry || current < 0)
       return 'not_found';
@@ -6437,15 +6800,12 @@ export class ChatQueueService {
       'chat_queue.steer_queued',
     );
     const wait = this.beginRecoveryWait(entry, 'chat_queue.steer_queued');
+    const before = entry.queue.map(({ id }) => id);
     entry.queue.splice(current, 1);
-    // Its durable copy remains until the claim's queue write commits, or
-    // until a refused steer puts the row back.
     entry.steerPreclaimRow = { message, index: current };
     (entry.reservedRowIds ??= new Set()).add(message.id);
     const releaseRow = (): void => {
       entry.reservedRowIds?.delete(message.id);
-      // A state read that captured the old queue may still be hydrating; the
-      // known id is pruned only after every overlapping read has ended.
       entry.persistedInputIds.add(message.id);
     };
     this.clearBackgroundWorkHold(entry, message.id);
@@ -6453,9 +6813,6 @@ export class ChatQueueService {
     let restoredDurably = false;
     let suppressDrain = false;
     try {
-      // Lazy by design: chat-state constructs and calls this queue singleton,
-      // so a static reverse import would create an initialization cycle. The
-      // packaged Electron main build exercises this local import path.
       wait.phase('steer_queued_input');
       const steered = await this.#dependencies.steerQueued?.(
         guard?.legacyCodexEffort
@@ -6480,22 +6837,18 @@ export class ChatQueueService {
           claimed = true;
           this.clearExternalRetryPark(entry, message.id);
           delete entry.steerPreclaimRow;
-          // Durable ownership has moved to input delivery. Release the queue
-          // operation before provider submission so a proven rejection can
-          // restore this same row as ordinary queued input.
           this.releaseRecoveryGuard(entry, recoveryGuard);
           this.finishRecoveryWait(entry, wait);
           this.broadcastBestEffort(target, entry, true, releaseRow);
         },
         message.origin,
         'restore',
-        // The controller steering now and the sender that queued the row:
-        // either one unpaired stops the steer (CAN-7947).
-        { actor: canCommit, row: message.canCommit },
-        // The claim takes this queue copy; no later save brings it back.
+        {
+          actor: canCommit,
+          row: message.canCommit,
+          ...(isHeldRemoteRow(message) && { held: true as const }),
+        },
         message.id,
-        // Until the claim, nothing else may be queued; rows that arrive
-        // after it queue behind a refused steer's restore at the head.
         typed && {
           steerTurnId: typed.steerTurnId,
           stillAdmitted: (): boolean =>
@@ -6548,16 +6901,27 @@ export class ChatQueueService {
             suppressDrain = true;
             return 'busy';
           }
-          // Only an authorized fallback is an explicit retry. A controller
-          // unpaired during the restore must leave the row parked (CAN-7947).
           assertChatPairingAuthorized(canCommit);
           this.clearExternalRetryPark(entry, message.id);
-          return 'applied';
+          return receipt.agentSteeringActor ? 'requeued' : 'applied';
         }
         if (hasOrdinarySteerFallback(error)) {
           suppressDrain = true;
           return 'busy';
         }
+      } else if (
+        returnedToQueue(error) &&
+        this.entries.get(chatQueueKey(target)) === entry &&
+        entry.discardedForDeletion !== true &&
+        !entry.queue.includes(message)
+      ) {
+        const place = returnedPlace(
+          before,
+          message.id,
+          entry.queue.map(({ id }) => id),
+        );
+        this.insertQueuedMessage(entry, message, place);
+        restoredDurably = true;
       }
       throw error;
     } finally {
@@ -6573,11 +6937,6 @@ export class ChatQueueService {
     }
   }
 
-  /**
-   * R1 (CAN-8967): a typed send that is the chat's only queued row, for the
-   * running turn it names, is steered once, as if Steer were pressed. Anything
-   * else leaves it queued with its reason. There is no automatic retry.
-   */
   private steerTypedSendOnce(
     target: ChatQueueTarget,
     entry: ChatQueueEntry,
@@ -6595,7 +6954,6 @@ export class ChatQueueService {
       entry.queue.length !== 1 ||
       entry.queue[0] !== message ||
       !canSteerQueuedMessage(entry, message, turnPhase, this.#dependencies) ||
-      // Changed settings apply on the next turn; never steer the old one.
       typedSteerSettingsChange(entry, message, turnPhase, this.#dependencies)
     )
       return;
@@ -6631,8 +6989,6 @@ export class ChatQueueService {
     restoredAsyncQuestionId?: string,
     options?: RestoreQueueInputOptions,
   ): Promise<void> {
-    // Each restore by its own receipt or intent: a stale retry's restore never
-    // decides a newer intent's (CAN-8517).
     const restorationKey = `${chatQueueKey(request)}:${rowId}:${receipt?.commandId ?? options?.intent ?? ''}`;
     const existing = this.inputRestorations.get(restorationKey);
     if (existing) {
@@ -6655,58 +7011,6 @@ export class ChatQueueService {
       if (this.inputRestorations.get(restorationKey) === restoration) {
         this.inputRestorations.delete(restorationKey);
       }
-    }
-  }
-
-  public async consumeRestoredInput(
-    target: ChatQueueTarget,
-    rowId: string,
-  ): Promise<void> {
-    const restorationPrefix = `${chatQueueKey(target)}:${rowId}:`;
-    const matchingRestorations = Array.from(this.inputRestorations.entries())
-      .filter(([key]) => key.startsWith(restorationPrefix))
-      .map(([, restoration]) => restoration);
-    await Promise.all(matchingRestorations);
-
-    const entry = this.entries.get(chatQueueKey(target));
-    if (!entry) return;
-    const index = entry.queue.findIndex((message) => message.id === rowId);
-    if (index < 0) {
-      entry.persistedInputIds.delete(rowId);
-      return;
-    }
-    if (entry.recoveryInFlight || entry.dispatchInFlight) {
-      throw new Error('Another message operation is in progress');
-    }
-    const [message] = entry.queue.splice(index, 1);
-    if (!message) return;
-    const recoveryGuard = this.acquireRecoveryGuard(
-      entry,
-      'chat_queue.consume_restored',
-    );
-    const wait = this.beginRecoveryWait(entry, 'chat_queue.consume_restored');
-    try {
-      wait.phase('queue_persistence');
-      const persistence = this.broadcast(target, entry, {
-        type: 'consume-restored-input',
-        request: message.request,
-      });
-      if (persistence) await persistence;
-      entry.persistedInputIds.delete(rowId);
-      this.releaseWatcherAuthority(message.request);
-      this.committedMessageFallbackRetries.delete(
-        chatQueueRowKey(target, rowId),
-      );
-      this.clearBackgroundWorkHold(entry, rowId);
-      this.clearExternalRetryPark(entry, rowId);
-    } catch (error) {
-      this.insertQueuedMessage(entry, message, index);
-      throw error;
-    } finally {
-      this.releaseRecoveryGuard(entry, recoveryGuard);
-      this.finishRecoveryWait(entry, wait);
-      this.broadcastBestEffort(target, entry);
-      this.schedulePendingGeneratedSteering(entry);
     }
   }
 
@@ -6755,7 +7059,6 @@ export class ChatQueueService {
       wait.finish('failed');
       throw new Error('Chat is closing');
     }
-    // Another restore of this row may have landed while this one waited.
     if (waits > 0 && entry.queue.some((message) => message.id === queueId)) {
       wait.finish('completed');
       return;
@@ -6766,8 +7069,6 @@ export class ChatQueueService {
     );
     entry.recoveryWait = wait;
     wait.claim();
-    // A refused typed steer goes back to the head: only rows that arrived
-    // after its claim can be in the queue (CAN-8967).
     const typedRestore =
       options?.intent !== undefined &&
       isTypedSteerRestoreIntent(options.intent);
@@ -6780,7 +7081,6 @@ export class ChatQueueService {
       ...(typedRestore
         ? { typedSteerBlockedReason: 'steer_unavailable' as const }
         : {}),
-      // Only the refusal funnel passes a code (CAN-9857).
       ...(typedRestore && options?.steerRefusal
         ? { steerRefusal: options.steerRefusal }
         : {}),
@@ -6800,11 +7100,6 @@ export class ChatQueueService {
         0,
       );
     };
-    // Every restored row joins the live queue only once its checked save
-    // commits, so no other save can write it first: a remote sender's
-    // (CAN-7947), a refused steer's (CAN-8517), and a local one the ledger
-    // may still refuse (CAN-8968). Until then hydration leaves its durable
-    // copy alone.
     (entry.reservedRowIds ??= new Set()).add(queueId);
     try {
       if (request.watcherFired && request.watcherDeliveryId) {
@@ -6829,6 +7124,9 @@ export class ChatQueueService {
         ...(options?.intent ? { intent: options.intent } : {}),
         ...(options?.ordinaryOnly === true ? { ordinaryOnly: true } : {}),
         ...(options?.allowUncertain === true ? { allowUncertain: true } : {}),
+        ...(options?.rowRevision !== undefined
+          ? { rowRevision: options.rowRevision }
+          : {}),
         ...(options?.continuation
           ? { continuation: options.continuation }
           : {}),
@@ -6845,7 +7143,6 @@ export class ChatQueueService {
           restoreMutation,
           canCommit,
           () => {
-            // Exactly one live row: the restored one.
             entry.queue = entry.queue.filter((r) => r.id !== queueId);
             this.insertQueuedMessage(entry, message, restoreIndex());
           },
@@ -6887,6 +7184,7 @@ export class ChatQueueService {
     requiredAccountProxyConnectionId?: string,
     options?: {
       atHead?: boolean;
+      ahead?: ReadonlySet<string>;
       ordinaryOnly?: boolean;
       creditRefused?: boolean;
       revision?: number;
@@ -6894,34 +7192,34 @@ export class ChatQueueService {
   ): void {
     assertValidQueueDispatchOptions({ requiredAccountProxyConnectionId });
     const entry = this.getOrCreateEntry(request);
-    if (authenticationAttemptId)
-      entry.authenticationPause = authenticationAttemptId;
-    if (options?.creditRefused && !entry.creditHold)
+    const pause = this.authenticationPauseOf(request, authenticationAttemptId);
+    if (pause !== undefined) entry.authenticationPause = pause;
+    if (
+      options?.creditRefused &&
+      !entry.creditHold &&
+      entry.creditHoldFreedAt !== (entry.creditRefusals ?? 0)
+    )
       entry.creditHold = { funded: false };
     if (
       entry.persistedInputIds.has(rowId) ||
       entry.reservedRowIds?.has(rowId) === true ||
       entry.dispatching?.id === rowId ||
       entry.queue.some((message) => message.id === rowId) ||
-      // A held delivery being cancelled, or withdrawn here, never comes back
-      // from a read taken before that cancel committed (CAN-9908).
       (this.holdsHostDelivery(request) &&
         (entry.retiredHostDeliveries?.has(request.userMessageId) === true ||
           (entry.hostDeliveryLocks?.get(request.userMessageId)?.size ?? 0) > 0))
     )
       return;
     entry.persistedInputIds.add(rowId);
-    // The saved refusal is per chat. Only a prompt it accepted needs a new
-    // attempt, and a restored row that was never sent sends normally either
-    // way, so mark each restored prompt but only one row of it: a replayed
-    // copy must not also skip the accepted-prompt check and send it twice.
     const creditRefused =
       options?.creditRefused === true &&
       entry.dispatching?.request.userMessageId !== request.userMessageId &&
       !entry.queue.some(
         (message) => message.request.userMessageId === request.userMessageId,
       );
-    // A row recovered mid-dispatch was already the head of the queue.
+    const firstBehind = options?.ahead
+      ? entry.queue.findIndex((message) => options.ahead?.has(message.id))
+      : -1;
     this.insertQueuedMessage(
       entry,
       {
@@ -6931,7 +7229,10 @@ export class ChatQueueService {
         enqueuedAtMs,
         ...(options?.ordinaryOnly === true ? { ordinaryOnly: true } : {}),
         ...(creditRefused ? { creditRefused: true } : {}),
-        ...(request.remoteInput === true ? { heldRemote: true } : {}),
+        ...(request.remoteInput === true &&
+        this.#dependencies.isLiveRemoteRow?.(rowId) !== true
+          ? { heldRemote: true }
+          : {}),
         ...(requiredAccountProxyConnectionId !== undefined
           ? { requiredAccountProxyConnectionId }
           : {}),
@@ -6941,10 +7242,74 @@ export class ChatQueueService {
           ? { revision: options.revision }
           : {}),
       },
-      options?.atHead ? 0 : undefined,
+      options?.atHead ? 0 : firstBehind < 0 ? undefined : firstBehind,
     );
     if (options?.ordinaryOnly !== true && steersAsGenerated(request))
       this.markSteeringEligibility(entry);
+    if (authenticationAttemptId && entry.authenticationPause === undefined)
+      this.drainAfterAuthenticationPause(request, entry);
+  }
+
+  private waitForLaunch(
+    entry: ChatQueueEntry,
+    message: HostQueuedMessage,
+    reason: QueueLaunchWait,
+    leastMs = 0,
+  ): void {
+    if (entry.wokenWhileDispatching?.has(reason)) {
+      delete message.launchRetryMs;
+      this.scheduleDrain(entry.target, entry, 0);
+      return;
+    }
+    const wait = { reason };
+    message.launchWait = wait;
+    message.launchRetryMs = Math.max(
+      leastMs,
+      Math.min((message.launchRetryMs ?? 250) * 2, 30_000),
+    );
+    this.#dependencies.schedule(() => {
+      const waiting = entry.queue.find((row) => row.launchWait === wait);
+      if (!waiting || this.entries.get(chatQueueKey(entry.target)) !== entry)
+        return;
+      delete waiting.launchWait;
+      this.scheduleDrain(entry.target, entry, 0);
+    }, message.launchRetryMs);
+  }
+
+  public wakeLaunchWaits(
+    reason: QueueLaunchWait,
+    target?: ChatQueueTarget,
+  ): void {
+    for (const entry of this.entries.values()) {
+      if (target && chatQueueKey(entry.target) !== chatQueueKey(target))
+        continue;
+      const { dispatching } = entry;
+      if (dispatching) (entry.wokenWhileDispatching ??= new Set()).add(reason);
+      for (const row of dispatching
+        ? [dispatching, ...entry.queue]
+        : entry.queue) {
+        if (row.launchWait?.reason !== reason) continue;
+        delete row.launchWait;
+        delete row.launchRetryMs;
+        this.scheduleDrain(entry.target, entry, 0);
+      }
+    }
+  }
+
+  public bindRemotePairing(
+    target: ChatQueueTarget,
+    rowId: string,
+    messageId: string,
+    check: () => Promise<RemotePairingDecision>,
+  ): void {
+    const entry = this.entries.get(chatQueueKey(target));
+    const message = entry?.queue.find(
+      (row) => row.id === rowId && row.request.userMessageId === messageId,
+    );
+    if (!entry || !message?.heldRemote || !message.request.remoteInput) return;
+    message.checkRemotePairing = check;
+    delete message.heldRemote;
+    this.scheduleDrain(target, entry, 0);
   }
 
   public async setEditLock(
@@ -6953,9 +7318,7 @@ export class ChatQueueService {
     locked: boolean,
     acquisitionId?: string,
     guard?: ChatQueueEntryGuard,
-    /** The acting remote controller's pairing check (CAN-7877). */
     canCommit?: ChatPairingCheck,
-    /** The acting remote controller's session (CAN-8548). */
     holdOwner?: string,
   ): Promise<ChatQueueMutationResult> {
     for (
@@ -6980,8 +7343,6 @@ export class ChatQueueService {
       this.editLockOwners.get(message) !== acquisitionId
     )
       return 'applied';
-    // Another computer, or a closed session's release, releases only that
-    // session's hold, checked against the live row (CAN-8548).
     if (
       !locked &&
       (canCommit !== undefined || holdOwner !== undefined) &&
@@ -6991,8 +7352,6 @@ export class ChatQueueService {
     if (entry.recoveryInFlight)
       throw new Error('Another message operation is in progress');
     if (locked && isStaleEntry(message, guard)) return 'conflict';
-    // Another computer never starts editing a row whose save would be
-    // refused, so no remote hold is left on it (CAN-8585).
     if (
       locked &&
       canCommit &&
@@ -7001,15 +7360,12 @@ export class ChatQueueService {
     )
       throw remoteEditRefused();
     if (locked && this.isEffectivelyLocked(message)) {
-      // Repeating a lock is safe for the acquisition that holds it (CAN-4112),
-      // and from another computer only for the session that holds it (CAN-8548).
       const repeats = (): boolean =>
         acquisitionId !== undefined &&
         this.editLockOwners.get(message) === acquisitionId &&
         ((canCommit === undefined && holdOwner === undefined) ||
           this.holds(message, holdOwner));
       if (repeats()) {
-        // A repeat answers only once the original acquisition is saved.
         await this.editLockSaves.get(message)?.catch(() => undefined);
         if (
           this.entries.get(chatQueueKey(target)) === entry &&
@@ -7048,8 +7404,6 @@ export class ChatQueueService {
         ? this.commitGuarded(
             target,
             entry,
-            // A lock saves the queue unchanged; an unlock saves the watcher
-            // row it folds in.
             this.proposedQueue(entry, () => {
               if (locked) return;
               const unlocked: HostQueuedMessage = { ...message };
@@ -7057,46 +7411,44 @@ export class ChatQueueService {
               entry.queue[entry.queue.indexOf(message)] = unlocked;
               this.consolidateNextWatcherRow(entry, unlocked);
             }),
-            undefined,
+            'edit-lease',
             canCommit,
             () => {
               const live = entry.queue.find(
                 (candidate) => candidate.id === entryId,
               );
-              // A hold whose session ended during the save is never applied.
               if (live && this.holdSaves.get(attempt)?.closed !== true)
                 applyLock(live);
             },
           )
-        : this.broadcast(target, entry);
+        : this.broadcast(target, entry, 'edit-lease');
       if (locked && persistence) this.editLockSaves.set(message, persistence);
       if (persistence) await persistence;
     } catch (error) {
-      // A remote lock or unlock changes nothing until its save commits.
       if (!canCommit) {
         if (locked && this.editLockAttempts.get(message) === attempt) {
           this.editLockAttempts.delete(message);
           this.editLockOwners.delete(message);
           delete message.editLockOwner;
           delete message.editLocked;
-          // A drain that ran while this lock was pending skipped the head.
           if (
             this.entries.get(chatQueueKey(target)) === entry &&
             this.getTurnPhase(target, entry) !== 'foreground' &&
-            entry.queue[this.nextDispatchableRowIndex(entry)] === message
-          )
-            this.scheduleDrain(target, entry, 0);
+            entry.queue.includes(message) &&
+            this.mayDrainAfterEdit(entry, message.id)
+          ) {
+            const only = this.onlyAfterEdit(entry, message.id);
+            if (only === undefined) this.scheduleDrain(target, entry, 0);
+            else void this.drain(target, entry, undefined, only);
+          }
         }
         undoConsolidation?.();
-        this.broadcastBestEffort(target, entry);
+        this.broadcastBestEffort(target, entry, true, undefined, 'edit-lease');
       }
       throw error;
     } finally {
       this.holdSaves.delete(attempt);
     }
-    // Persistence can finish after removal, an edit, or cancellation. A
-    // successful acquisition must still refer to a live, locked queue row. A
-    // remote lock is applied on commit to the row live then, found by id.
     const lockedRow = canCommit
       ? entry.queue.find((candidate) => candidate.id === entryId)
       : message;
@@ -7114,19 +7466,19 @@ export class ChatQueueService {
     if (
       !locked &&
       this.getTurnPhase(target, entry) !== 'foreground' &&
-      entry.queue[this.nextDispatchableRowIndex(entry)]?.id === message.id
+      this.mayDrainAfterEdit(entry, message.id)
     ) {
-      await this.drain(target, entry);
+      await this.drain(
+        target,
+        entry,
+        undefined,
+        this.onlyAfterEdit(entry, message.id),
+      );
     }
     if (!locked) this.markSteeringEligibility(entry);
     return 'applied';
   }
 
-  /**
-   * Whether `acquisitionId` still holds `entryId`'s live edit lock, read
-   * without changing it. A replayed acquisition answers success only while
-   * this holds (CAN-4112); an unattributed acquisition never proves itself.
-   */
   public holdsEditLock(
     target: ChatQueueTarget,
     entryId: string,
@@ -7143,7 +7495,6 @@ export class ChatQueueService {
     );
   }
 
-  /** Whether a remote session holds `row` (CAN-8548). */
   private holds(
     row: HostQueuedMessage,
     holdOwner: string | undefined,
@@ -7151,15 +7502,10 @@ export class ChatQueueService {
     return holdOwner !== undefined && row.editLockOwner === holdOwner;
   }
 
-  /**
-   * Releases every hold a remote controller's session took, once it ends or
-   * its pairing goes, and sends a released row that's due (CAN-8548).
-   */
   public async releaseRemoteHolds(holdOwner: string): Promise<void> {
     this.liveHoldOwners.delete(holdOwner);
     for (const save of this.holdSaves.values())
       if (save.owner === holdOwner) save.closed = true;
-    // Every chat at once: one chat's queue write never delays another's.
     const releases: Promise<unknown>[] = [];
     for (const entry of Array.from(this.entries.values()))
       for (const row of Array.from(entry.queue))
@@ -7174,8 +7520,6 @@ export class ChatQueueService {
               undefined,
               holdOwner,
             ).catch(() => {
-              // A release that can't land now leaves a dead hold, which no
-              // gate counts: show the row free and drain it (CAN-8548).
               this.broadcastBestEffort(entry.target, entry, false);
               this.scheduleDrain(entry.target, entry, 0);
             }),
@@ -7200,10 +7544,15 @@ export class ChatQueueService {
 
     const previousRequest = message.request;
     const previousParts = message.watcherParts;
+    const previousMoves = message.movedFrom;
     message.watcherParts = combinedParts;
     message.request = combinedWatcherRequest(message.request, combinedParts);
+    noteMovedMessages(message, next);
     entry.queue.splice(index + 1, 1);
     return (): void => {
+      noteMovedMessages(next, message);
+      if (previousMoves) message.movedFrom = previousMoves;
+      else delete message.movedFrom;
       message.request = previousRequest;
       if (previousParts) message.watcherParts = previousParts;
       else delete message.watcherParts;
@@ -7211,24 +7560,13 @@ export class ChatQueueService {
     };
   }
 
-  /**
-   * Keep host-owned queued sends aligned with a capability update. The
-   * in-flight turn retains its immutable snapshot, while every prompt that
-   * has not dispatched yet must use the newly approved selections.
-   */
-  /**
-   * The plugins and deferred-tools setting a routed or live-settings turn was
-   * sent with, for steering (CAN-8630, CAN-8830).
-   */
   public notePluginSelectionsSent(
     target: ChatQueueTarget,
     userMessageId: string,
-    /** `null`: unknown, so nothing steers into the turn. */
     pluginSelections: ChatSendMessageRequest['pluginSelections'] | null,
     deferredToolsAllowed: ChatSendMessageRequest['deferredToolsAllowed'],
   ): void {
     const entry = this.entries.get(chatQueueKey(target));
-    // A dequeued turn, or an immediate one while it holds the gate.
     if (
       !entry ||
       (entry.dispatching?.request.userMessageId !== userMessageId &&
@@ -7242,7 +7580,6 @@ export class ChatQueueService {
     entry.activeDeferredToolsAllowed = deferredToolsAllowed;
   }
 
-  /** A copy of `request` with `changes`, still naming its caller's request. */
   private rewriteRequest(
     request: ChatSendMessageRequest,
     changes: Partial<ChatSendMessageRequest>,
@@ -7259,9 +7596,6 @@ export class ChatQueueService {
   ): void {
     const entry = this.entries.get(chatQueueKey(target));
     if (!entry) return;
-    // A remote change joins the queue when its checked save commits
-    // (CAN-7877): apply after that, so a row queued then gets the new
-    // selections and rows keep their identity while a remote lock saves.
     const pending = entry.guardedSave;
     if (pending) {
       void pending.then(() => {
@@ -7274,8 +7608,6 @@ export class ChatQueueService {
       });
       return;
     }
-    // Rows in place: a row's edit-lock owner and saves are keyed by the row,
-    // so a copy could never be unlocked by the acquisition that locked it.
     for (const message of entry.queue) {
       if (isGeneratedInputRequest(message.request)) continue;
       message.request = this.rewriteRequest(message.request, {
@@ -7292,15 +7624,6 @@ export class ChatQueueService {
       void this.drain(target, entry);
   }
 
-  /**
-   * BOTS-56: the worktrees of `projectId` that hold a queue entry, for a
-   * caller that freezes each with {@link beginWorktreeDeletion}.
-   */
-  /**
-   * Per chat, the guarded sends and restores whose live rows are still
-   * arriving. Recovery keeps their ids where the durable queue has them
-   * (CAN-8526).
-   */
   public arrivingRowIds(
     projectId: string,
     worktreeId: string,
@@ -7317,11 +7640,6 @@ export class ChatQueueService {
     return arriving;
   }
 
-  /**
-   * Per chat, the queue ids live reconciliation records, in order: the
-   * listed rows and a steer's unclaimed row (CAN-8967). Internal rows stay
-   * out, as in the displayed queue this replaces.
-   */
   public reconciledQueueIds(
     projectId: string,
     worktreeId: string,
@@ -7354,7 +7672,6 @@ export class ChatQueueService {
     return [...ids];
   }
 
-  /** The chats of one worktree this queue holds in memory; no storage read. */
   public chatIdsWithEntries(projectId: string, worktreeId: string): string[] {
     const ids: string[] = [];
     this.entries.forEach((entry) => {
@@ -7365,22 +7682,6 @@ export class ChatQueueService {
         ids.push(entry.target.chatId);
     });
     return ids;
-  }
-
-  /**
-   * BOTS-56: messages still queued in `projectId` outside a deletion freeze,
-   * that is, ones that could still be sent.
-   */
-  public countUnfrozenQueuedMessages(projectId: string): number {
-    let count = 0;
-    this.entries.forEach((entry) => {
-      if (
-        entry.target.projectId === projectId &&
-        entry.frozenForDeletion !== true
-      )
-        count += entry.queue.length;
-    });
-    return count;
   }
 
   public beginWorktreeDeletion(
@@ -7396,6 +7697,7 @@ export class ChatQueueService {
     this.entries.forEach((entry, key) => {
       if (!key.startsWith(prefix)) return;
       entry.frozenForDeletion = true;
+      this.wakeRecoveryWaiters(entry);
       this.resetHeldWatcherRetry(entry);
       delete entry.backgroundWorkHold;
       delete entry.restartHeldByBackgroundWork;
@@ -7408,6 +7710,7 @@ export class ChatQueueService {
         delete entry.steeringTimer;
       }
       this.clearGateReconciliationTimer(entry);
+      this.clearStallCheckTimer(entry);
       frozen.push({ key, chatId: key.slice(prefix.length), entry });
     });
 
@@ -7431,6 +7734,8 @@ export class ChatQueueService {
           this.clearGateReconciliationTimer(entry);
           this.pendingInertRevivalLeases.delete(key);
           this.entries.delete(key);
+          this.wakeRecoveryWaiters(entry);
+          this.finishWithdrawal(entry);
           if (discarded.length > 0) {
             void this.#dependencies
               .endDiscardedTurns?.({ projectId, worktreeId, chatId }, discarded)
@@ -7442,6 +7747,7 @@ export class ChatQueueService {
               });
           }
         }
+        this.#dependencies.onRowsChanged?.();
       },
       rollback: (options?: ChatQueueWorktreeDeletionRollbackOptions): void => {
         if (settled) return;
@@ -7463,15 +7769,11 @@ export class ChatQueueService {
           for (const { target: saved, mutation } of saves)
             void this.persistStopSaveUntilDurable(saved, entry, mutation);
           const target = { projectId, worktreeId, chatId };
-          // Archiving a Bot reports every chat's sessions as destroyed once one
-          // is. A prompt that may still start keeps its gate and D.
           const releasesGate =
             options?.sessionsDestroyed === true &&
             !this.awaitsLiveDispatchStart(target, entry);
           if (releasesGate) this.retireTurnGate(entry);
           if (options?.sessionsDestroyed === true) {
-            // A destroyed session can no longer deliver the untagged terminal
-            // a Stop reservation waits for.
             if (entry.reservation?.kind === 'stop') delete entry.reservation;
           }
           this.armHeldWatcherRetry(target, entry);
@@ -7501,11 +7803,13 @@ export class ChatQueueService {
     };
   }
 
-  /** Test-only: drop all per-chat state and pending drain timers. */
   public resetForTests(): void {
     this.entries.forEach((entry) => {
+      this.wakeRecoveryWaiters(entry);
+      this.finishWithdrawal(entry, stopWriteFailure());
       if (entry.drainTimer) clearTimeout(entry.drainTimer);
       this.clearGateReconciliationTimer(entry);
+      this.clearStallCheckTimer(entry);
       if (entry.steeringTimer) clearTimeout(entry.steeringTimer);
       this.resetHeldWatcherRetry(entry);
     });
@@ -7519,9 +7823,9 @@ export class ChatQueueService {
     this.ownershipSubscription?.dispose();
     delete this.ownershipSubscription;
     this.startupDrainHeld = false;
+    this.memoryReleaseAwaitingStartup = false;
   }
 
-  /** Whether this message is the chat's dispatching turn or a queued row. */
   public holdsUserMessage(
     target: ChatQueueTarget,
     userMessageId: string,
@@ -7536,12 +7840,6 @@ export class ChatQueueService {
     );
   }
 
-  /**
-   * The user sends the chat queue has admitted (CAN-8555): every queued or
-   * held row and the running turn it dispatched, internal deliveries left
-   * out. A Stop that cancelled a send before its hand-off keeps the gate on
-   * that send's id; it is a Stop reservation, not an admitted send.
-   */
   public admittedUserMessageIds(target: ChatQueueTarget): ReadonlySet<string> {
     const entry = this.entries.get(chatQueueKey(target));
     const admitted = new Set<string>();
@@ -7558,23 +7856,13 @@ export class ChatQueueService {
     return admitted;
   }
 
-  /**
-   * `admittedUserMessageIds` once the chat's saved queue rows are restored,
-   * as after a restart (CAN-8555).
-   */
   public async recoveredAdmittedUserMessageIds(
     target: ChatQueueTarget,
   ): Promise<ReadonlySet<string>> {
-    // Keep the reverse dependency lazy, like persistence reconciliation.
     await this.#dependencies.recoverHostRuntime?.(target);
     return this.admittedUserMessageIds(target);
   }
 
-  /**
-   * Whether the chat admitted this send (CAN-8555): the queue holds it
-   * (`admittedUserMessageIds`), or its transcript has the send's `:accepted`
-   * receipt.
-   */
   public async hasAdmittedUserMessage(
     target: ChatQueueTarget,
     userMessageId: string,
@@ -7588,16 +7876,27 @@ export class ChatQueueService {
     );
   }
 
-  /** The queued send the chat is handing to its provider, if any. */
+  public releaseCancelledPreparation(
+    target: ChatQueueTarget,
+    userMessageId: string,
+  ): void {
+    const entry = this.entries.get(chatQueueKey(target));
+    if (
+      !entry?.dispatchInFlight ||
+      entry.activeTurnUserMessageId !== userMessageId
+    )
+      return;
+    entry.stopReleases = (entry.stopReleases ?? 0) + 1;
+    if (entry.dispatching?.request.userMessageId === userMessageId)
+      delete entry.dispatching;
+    this.onTurnTerminal(target, 'cancelled', userMessageId);
+  }
+
   public dispatchingUserMessageId(target: ChatQueueTarget): string | undefined {
     const entry = this.entries.get(chatQueueKey(target));
     return entry?.dispatchInFlight ? entry.activeTurnUserMessageId : undefined;
   }
 
-  /**
-   * The user message id of the turn the chat is running: set when that turn
-   * is dispatched, so a message queued behind it never changes it.
-   */
   public runningTurnUserMessageId(target: ChatQueueTarget): string | undefined {
     return this.entries.get(chatQueueKey(target))?.activeTurnUserMessageId;
   }
@@ -7610,24 +7909,25 @@ export class ChatQueueService {
     );
   }
 
+  private markAutomationInput(
+    entry: ChatQueueEntry,
+    request: ChatSendMessageRequest,
+  ): void {
+    if (entry.activeTurnUserMessageId !== request.userMessageId) return;
+    if (this.#dependencies.isAutomationRunInput?.(request))
+      entry.automationInputId = request.userMessageId;
+    else delete entry.automationInputId;
+  }
+
   private dispatchWithAutomationOrigin(
     entry: ChatQueueEntry,
     request: ChatSendMessageRequest,
     dispatch: () => ReturnType<ChatQueueServiceDependencies['dispatch']>,
   ): ReturnType<ChatQueueServiceDependencies['dispatch']> {
-    if (entry.activeTurnUserMessageId === request.userMessageId) {
-      if (this.#dependencies.isAutomationRunInput?.(request))
-        entry.automationInputId = request.userMessageId;
-      else delete entry.automationInputId;
-    }
+    this.markAutomationInput(entry, request);
     return dispatch();
   }
 
-  /**
-   * Host-runtime liveness only: provider sessions, host-owned gates and
-   * reservations. Restart reconciliation reads this, so hydrated canonical
-   * ownership cannot hide an orphaned turn from its settlement.
-   */
   public isTurnActive(target: ChatQueueTarget): boolean {
     const entry = this.entries.get(chatQueueKey(target));
     return (
@@ -7644,33 +7944,17 @@ export class ChatQueueService {
     );
   }
 
-  /**
-   * Whether a turn holds the chat's foreground, canonical ownership included
-   * (CAN-9908): a turn launched without the queue counts, and unknown
-   * ownership reads as held. Not for restart reconciliation (`isTurnActive`).
-   */
   public hasForegroundOwner(target: ChatQueueTarget): boolean {
     const entry = this.entries.get(chatQueueKey(target));
     return this.getTurnPhase(target, entry) === 'foreground';
   }
 
-  /**
-   * Whether nothing the chat admitted would go before this message (CAN-9908):
-   * no dispatch in flight, reserved or owned, no reservation of any kind, no
-   * reserved row (a steered row before its claim, a checked save), no pending
-   * save or cancel, and no queued row, internal ones included, but its one
-   * own row. It reads live rows only: ask after the chat's saved queue is
-   * hydrated (the daemon's `withHostDeliveryChat`).
-   */
   public hasNothingAhead(
     target: ChatQueueTarget,
     userMessageId: string,
   ): boolean {
     const entry = this.entries.get(chatQueueKey(target));
     if (!entry) return true;
-    // Only one own row, live and unreserved, is exempt. Any reservation (its
-    // own steer before the claim included), a pending save, cancel or checked
-    // save may still move rows, so it answers no.
     const own = entry.queue.filter(
       (row) => row.request.userMessageId === userMessageId,
     );
@@ -7689,7 +7973,43 @@ export class ChatQueueService {
     );
   }
 
-  /** Host-owned automatic messages can be withdrawn before native dispatch. */
+  public isNextToStart(
+    target: ChatQueueTarget,
+    userMessageId: string,
+  ): boolean {
+    const entry = this.entries.get(chatQueueKey(target));
+    if (!entry) return false;
+    if (entry.dispatchInFlight)
+      return entry.activeTurnUserMessageId === userMessageId;
+    return (
+      this.foregroundDrainGuard(target, entry) === undefined &&
+      entry.queue[this.nextDispatchableRowIndex(entry)]?.request
+        .userMessageId === userMessageId
+    );
+  }
+
+  public forgetStoppedRow(target: ChatQueueTarget, entryId: string): void {
+    const entry = this.entries.get(chatQueueKey(target));
+    const index = entry?.queue.findIndex(({ id }) => id === entryId) ?? -1;
+    if (!entry || index < 0) return;
+    const [message] = entry.queue.splice(index, 1);
+    if (!message) return;
+    this.releaseWatcherAuthority(message.request);
+    this.committedMessageFallbackRetries.delete(
+      chatQueueRowKey(target, message.id),
+    );
+    this.clearBackgroundWorkHold(entry, message.id);
+    if (entry.queue.length === 0) {
+      delete entry.creditHold;
+      delete entry.creditHoldFreedInBackground;
+    }
+    this.clearExternalRetryPark(entry, message.id);
+    this.markSteeringEligibility(entry);
+    this.broadcastBestEffort(target, entry, true, undefined, 'edit-lease');
+    if (this.getTurnPhase(target, entry) !== 'foreground')
+      void this.drain(target, entry);
+  }
+
   public async cancelUserMessages(
     target: ChatQueueTarget,
     userMessageIds: readonly string[],
@@ -7703,25 +8023,55 @@ export class ChatQueueService {
     for (const message of matches) await this.cancel(target, message.id);
   }
 
-  /** Withdraw one queued send before it starts, reporting the queue's result. */
   public async withdrawQueuedUserMessage(
     target: ChatQueueTarget,
     userMessageId: string,
   ): Promise<ChatQueueMutationResult> {
-    const queued = this.entries
-      .get(chatQueueKey(target))
-      ?.queue.find(
-        (message) => message.request.userMessageId === userMessageId,
+    const key = chatQueueKey(target);
+    const entry = this.entries.get(key);
+    const queued = entry?.queue.find(
+      (message) => message.request.userMessageId === userMessageId,
+    );
+    if (!entry || !queued) return 'not_found';
+    const deadline = Date.now() + STOP_WRITE_TIMEOUT_MS;
+    while (
+      this.entries.get(key) === entry &&
+      entry.queue.includes(queued) &&
+      queued.request.userMessageId === userMessageId
+    ) {
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) throw stopWriteFailure();
+      const cancellation = this.cancel(
+        target,
+        queued.id,
+        undefined,
+        undefined,
+        undefined,
+        true,
       );
-    return queued ? this.cancel(target, queued.id) : 'not_found';
+      const result = await new Promise<ChatQueueMutationResult>(
+        (resolve, reject) => {
+          const timer = setTimeout(() => reject(stopWriteFailure()), remaining);
+          void cancellation.then(
+            (value) => {
+              clearTimeout(timer);
+              resolve(value);
+            },
+            (error: unknown) => {
+              clearTimeout(timer);
+              reject(error instanceof Error ? error : stopWriteFailure());
+            },
+          );
+        },
+      );
+      if (result !== 'busy') return result;
+      if (this.entries.get(key) !== entry) return 'not_found';
+      if (entry.recoveryInFlight)
+        await this.waitForRecovery(entry, undefined, deadline);
+    }
+    return 'not_found';
   }
 
-  /**
-   * Race-free pull of the current queue snapshots for a worktree's chats.
-   * The renderer requests this during hydration (request/response), so a
-   * reloaded renderer recovers the live queue even though the push-based
-   * `chatQueueUpdated` broadcast can fire before its listener is attached.
-   */
   public getWorktreeSnapshots(
     projectId: string,
     worktreeId: string,
@@ -7743,6 +8093,7 @@ export class ChatQueueService {
     const key = chatQueueKey(target);
     const existing = this.entries.get(key);
     if (existing) return existing;
+    if (this.ownership?.isBound()) this.subscribeToOwnership(this.ownership);
     const entry: ChatQueueEntry = {
       target: {
         projectId: target.projectId,
@@ -7761,10 +8112,6 @@ export class ChatQueueService {
     return entry;
   }
 
-  /**
-   * Republishes funding for credit-held chats. The next drain releases a
-   * funded hold and resends the held prompt as a new attempt, as Run now does.
-   */
   public async refreshCreditHolds(): Promise<void> {
     await Promise.all(
       Array.from(this.entries.values()).map((entry) =>
@@ -7788,9 +8135,7 @@ export class ChatQueueService {
       try {
         funded =
           (await this.#dependencies.readCreditFunding?.(entry.target)) === true;
-      } catch {
-        /* Unknown funding retains the hold. */
-      }
+      } catch {}
       if (
         entry.creditHold !== hold ||
         this.entries.get(chatQueueKey(entry.target)) !== entry
@@ -7877,11 +8222,12 @@ export class ChatQueueService {
   private async drain(
     target: ChatQueueTarget,
     entry: ChatQueueEntry,
+    place?: RestartPlace,
+    onlyRow?: string,
+    retryHold?: ChatQueueEntry['senderHold'],
   ): Promise<void> {
-    // Startup recovery: drains wait for the core to accept (CAN-4112).
+    if (onlyRow !== undefined && entry.drainInFlight === true) return;
     if (this.startupDrainHeld) return;
-    // A retired scope takes nothing new: cancel any restored rows before
-    // authentication or credit holds can park or poll them.
     const retiredReason = this.#dependencies.retiredChatScopeReason?.(
       target.projectId,
       target.worktreeId,
@@ -7891,11 +8237,10 @@ export class ChatQueueService {
       return;
     }
     if (entry.creditHold) {
+      if (this.#dependencies.pressReleasesCreditHold) return;
       await this.refreshCreditHold(entry);
       if (this.entries.get(chatQueueKey(target)) !== entry) return;
       if (entry.creditHold?.funded === true) {
-        // Funding was confirmed for this work owner. Release only the credit
-        // hold; all existing serialized dispatch/setup/turn gates still apply.
         delete entry.creditHold;
         this.broadcastBestEffort(target, entry, false);
       } else if (entry.creditHold) {
@@ -7903,7 +8248,6 @@ export class ChatQueueService {
         return;
       }
     }
-    // Releasing the setup hold schedules the drain again.
     if (entry.worktreeSetupHold !== undefined) return;
     if (this.isExternalRetryParkActive(entry)) return;
     if (entry.drainInFlight === true) {
@@ -7923,7 +8267,10 @@ export class ChatQueueService {
       return;
     }
     entry.drainInFlight = true;
+    let releasePreparation: (() => void) | undefined;
+    let checked: (() => void) | undefined;
     try {
+      checked = this.#dependencies.onDrain?.(target);
       this.clearResolvedDrainDeclines(target, entry);
       const initialGuard = this.initialDrainGuard(target, entry);
       if (initialGuard !== undefined) {
@@ -7938,9 +8285,40 @@ export class ChatQueueService {
         );
         return;
       }
-      if (entry.queue.length === 0) return;
-      // Provider I/O can already be idle while its pickup/result events are
-      // awaiting the durable reducer. Preserve that route until ingress settles.
+      if (entry.queue.length === 0) {
+        this.#dependencies.onNoDispatch?.(target);
+        return;
+      }
+      const holdMs =
+        this.#dependencies.drainHoldMs &&
+        (await this.#dependencies.drainHoldMs(target));
+      if (holdMs === 'stopped') {
+        this.#dependencies.onNoDispatch?.(target);
+        return;
+      }
+      if (holdMs !== undefined) {
+        if (
+          onlyRow === undefined &&
+          !place?.signal.aborted &&
+          this.entries.get(chatQueueKey(target)) === entry &&
+          (!retryHold || entry.senderHold === retryHold)
+        )
+          this.scheduleDrain(target, entry, holdMs, retryHold);
+        return;
+      }
+      if (
+        this.#dependencies.holdQueuedReply &&
+        this.nextDispatchableRowIndex(entry) >= 0
+      )
+        releasePreparation = this.#dependencies.holdQueuedReply();
+      const start = this.#dependencies.selectAfterSenderHold
+        ? this.nextDispatchableRowIndex(entry)
+        : -1;
+      const before = start >= 0 ? entry.queue.slice(start) : undefined;
+      const revisions = before?.map(({ revision }) => revision) ?? [];
+      const selection =
+        before && this.#dependencies.selectAfterSenderHold?.(target, before);
+      let selected = selection && (await selection);
       try {
         await this.#dependencies.drainProviderEvents?.(target);
         if (this.entries.get(chatQueueKey(target)) !== entry) return;
@@ -7959,7 +8337,13 @@ export class ChatQueueService {
         );
         return;
       }
-      // A refusal committed inside the event barrier must fence this drain too.
+      if (before && selected && 'rowId' in selected) {
+        selected = await this.#dependencies.selectAfterSenderHold?.(
+          target,
+          before,
+        );
+        if (this.entries.get(chatQueueKey(target)) !== entry) return;
+      }
       if (entry.creditHold || this.isExternalRetryParkActive(entry)) return;
       this.clearDrainDecline(entry, 'backlog-wait-failed');
       this.clearResolvedDrainDeclines(target, entry);
@@ -7985,11 +8369,101 @@ export class ChatQueueService {
         return;
       }
       if (entry.worktreeSetupHold !== undefined) return;
-      // Held rows retain their order and durability without blocking input
-      // that can safely run on the live session.
-      const index = this.nextDispatchableRowIndex(entry);
+      const first = this.nextDispatchableRowIndex(entry);
+      if (
+        this.#dependencies.selectAfterSenderHold &&
+        (first !== start ||
+          (before &&
+            (before.length !== entry.queue.length - first ||
+              before.some(
+                (row, i) =>
+                  row !== entry.queue[first + i] ||
+                  row.revision !== revisions[i],
+              ))))
+      ) {
+        if (onlyRow === undefined) this.scheduleDrain(target, entry, 0);
+        return;
+      }
+      if (place?.signal.aborted) return;
+      const previous = entry.senderHold;
+      const head = entry.queue[first];
+      if (
+        entry.creditHoldFreedInBackground &&
+        selected &&
+        'rowId' in selected &&
+        selected.rowId !== head?.id
+      )
+        selected = { retry: this.#dependencies.offersServed === true };
+      if (selected && 'retry' in selected) {
+        if (!selected.retry || !head) {
+          delete entry.senderHold;
+          this.#dependencies.onNoDispatch?.(target);
+          return;
+        }
+        const delay = previous?.id === head.id ? previous.delayMs : 1000;
+        entry.senderHold = {
+          id: head.id,
+          delayMs: Math.min(delay * 2, 30_000),
+          ...(selected.heldByChat && { heldByChat: true as const }),
+        };
+        if (
+          previous?.id !== head.id ||
+          previous.heldByChat !== selected.heldByChat
+        )
+          this.broadcastBestEffort(target, entry, false);
+        const hold = entry.senderHold;
+        this.scheduleDrain(target, entry, delay, hold);
+        if (entry.drainTimer !== undefined) {
+          const retry =
+            this.#dependencies.onSenderHold?.(target) ??
+            (previous?.id === head.id ? previous.retry : undefined);
+          if (retry) hold.retry = retry;
+        }
+        return;
+      }
+      const index =
+        selected === undefined
+          ? first
+          : entry.queue.findIndex(({ id }) => id === selected.rowId);
       const message = entry.queue[index];
-      if (!message) return;
+      if (!message) {
+        this.#dependencies.onNoDispatch?.(target);
+        return;
+      }
+      if (this.isMemoryHeld() && message.runNowGrant === undefined) {
+        this.#dependencies.onNoDispatch?.(target);
+        return;
+      }
+      if (onlyRow !== undefined && message.id !== onlyRow) {
+        this.#dependencies.onNoDispatch?.(target);
+        return;
+      }
+      if (
+        selected &&
+        (index < first ||
+          (index > first && !this.letsPass(head)) ||
+          entry.queue
+            .slice(first, index + 1)
+            .some(
+              (row) =>
+                !this.dispatchable(entry, row) ||
+                row.launchWait !== undefined ||
+                this.isEffectivelyLocked(row) ||
+                entry.externalRetryParked === row.id,
+            ))
+      ) {
+        this.#dependencies.onNoDispatch?.(target);
+        return;
+      }
+      if (
+        entry.creditHoldFreedInBackground &&
+        isSentByPerson(message.request)
+      ) {
+        entry.creditHold = { funded: false };
+        this.broadcastBestEffort(target, entry, false);
+        this.#dependencies.onNoDispatch?.(target);
+        return;
+      }
       if (message.request.agentSendSetup) {
         try {
           await this.#dependencies.revalidateAgentSenderRequest?.(
@@ -8000,13 +8474,29 @@ export class ChatQueueService {
               message.request,
             )) === 'pending'
           ) {
-            this.scheduleDrain(target, entry, 1000);
+            if (onlyRow === undefined) this.scheduleDrain(target, entry, 1000);
             return;
           }
-        } catch {
-          /* Dequeue persists typed cancellation for unavailable targets. */
-        }
+        } catch {}
         if (
+          entry.creditHold !== undefined ||
+          this.isExternalRetryParkActive(entry) ||
+          this.postBarrierDrainGuard(target, entry) !== undefined
+        )
+          return;
+        if (
+          this.nextDispatchableRowIndex(entry) !== index ||
+          entry.queue[index] !== message
+        ) {
+          if (onlyRow === undefined) this.scheduleDrain(target, entry, 0);
+          return;
+        }
+      }
+      const grantCheck = message.runNowGrant?.controllerCheck;
+      if (grantCheck?.confirm) {
+        await grantCheck.confirm();
+        if (
+          this.entries.get(chatQueueKey(target)) !== entry ||
           entry.creditHold !== undefined ||
           this.isExternalRetryParkActive(entry) ||
           this.postBarrierDrainGuard(target, entry) !== undefined
@@ -8020,10 +8510,6 @@ export class ChatQueueService {
           return;
         }
       }
-      // The controller whose Run now grant holds this row has unpaired since
-      // (CAN-9227): its grant is void and nothing is sent on its behalf. The
-      // row returns to how it was before the press. A row whose own sender is
-      // revoked too is cancelled below, unsent.
       const grant = message.runNowGrant;
       if (
         grant &&
@@ -8038,67 +8524,130 @@ export class ChatQueueService {
           this.broadcastBestEffort(target, entry);
           return;
         }
+        if (this.isMemoryHeld()) {
+          this.broadcastBestEffort(target, entry);
+          return;
+        }
       }
       if (this.isEffectivelyLocked(message)) return;
-      // A remote change reaches the queue only once its pairing-checked save
-      // commits (CAN-7877): dequeue after that save settles, so a row it
-      // edits, moves or cancels is not sent as it was.
       const guarded = entry.guardedSave;
       if (guarded) {
+        if (onlyRow !== undefined) return;
         void guarded.then(() => {
           if (this.entries.get(chatQueueKey(target)) === entry)
             this.scheduleDrain(target, entry, 0);
         });
         return;
       }
-      // Passing the event barrier and dequeue guard is real queue progress; a
-      // later independent blocker may now be diagnosed again.
+      if (place?.signal.aborted) return;
+      place?.begin();
+      delete entry.senderHold;
       this.clearAllDrainDeclines(entry);
-      // Rows ahead of a row taken past a background hold can be removed while
-      // it dispatches, so a refusal restores it after the survivors of those
-      // rows rather than at its old index, which could put it behind a later row.
-      const rowIdsAhead = new Set(
-        entry.queue.slice(0, index).map((row) => row.id),
-      );
+      const restoreIndex = captureRestoreIndex(entry, index);
+      const mayClaim =
+        selected && 'rowId' in selected && selected.mayClaim
+          ? this.claimCheckOver(
+              target,
+              entry,
+              entry.queue.slice(first, index),
+              revisions,
+              selected.mayClaim,
+            )
+          : undefined;
       const [dequeued] = entry.queue.splice(index, 1);
       if (!dequeued) {
         this.broadcastBestEffort(target, entry);
         return;
       }
       const runNowCheck = dequeued.runNowGrant?.controllerCheck;
+      const over = place ? undefined : this.#dependencies.onDequeue?.(target);
+      const launch = this.beginRowLaunch(entry, dequeued);
       try {
         await this.dispatchDequeued(
           dequeued,
           entry,
           (): void => {
-            let restoreIndex = 0;
-            entry.queue.forEach((row, position) => {
-              if (rowIdsAhead.has(row.id)) restoreIndex = position + 1;
-            });
-            this.insertQueuedMessage(entry, dequeued, restoreIndex);
+            if (place) place.restoring();
+            else over?.();
+            this.insertQueuedMessage(entry, dequeued, restoreIndex());
           },
           undefined,
           undefined,
-          // That controller's check holds through the handoff, as its Run now's did.
           runNowCheck
             ? { canCommit: runNowCheck, undo: (): void => undefined }
             : undefined,
+          undefined,
+          mayClaim,
         );
       } catch {
-        // Dispatch failures already reset turnActive in dispatchDequeued();
-        // swallow so fire-and-forget drain callers never reject unhandled.
+      } finally {
+        launch.end();
+        over?.();
       }
     } finally {
-      const drainRequested = entry.drainRequested === true;
-      delete entry.drainRequested;
-      delete entry.drainInFlight;
-      if (drainRequested && entry.queue.length > 0) {
-        this.scheduleDrain(target, entry, 0);
+      try {
+        const drainRequested = entry.drainRequested === true;
+        delete entry.drainRequested;
+        delete entry.drainInFlight;
+        if (drainRequested) {
+          if (entry.queue.length > 0) this.scheduleDrain(target, entry, 0);
+          else this.#dependencies.onNoDispatch?.(target);
+        }
+      } finally {
+        releasePreparation?.();
+        checked?.();
       }
     }
   }
 
-  /** Restore innocent parts in source order; only the original watcher is held. */
+  private beginRowLaunch(
+    entry: ChatQueueEntry,
+    row: HostQueuedMessage,
+  ): RowLaunch {
+    let settle: () => void = () => undefined;
+    const ended = new Promise<void>((resolve) => {
+      settle = resolve;
+    });
+    const launches = (entry.rowLaunches ??= new Map<string, RowLaunch>());
+    const launch: RowLaunch = {
+      row,
+      ended,
+      end: () => {
+        if (launches.get(row.id) === launch) launches.delete(row.id);
+        settle();
+        this.#dependencies.onRowsChanged?.();
+      },
+    };
+    launches.set(row.id, launch);
+    return launch;
+  }
+
+  private visibleRowLaunch(
+    target: ChatQueueTarget,
+    entryId: string,
+    canCommit: ChatPairingCheck | undefined,
+  ): RowLaunch | undefined {
+    const launch = this.entries
+      .get(chatQueueKey(target))
+      ?.rowLaunches?.get(entryId);
+    return hiddenFromPairedCaller(launch?.row, canCommit) ? undefined : launch;
+  }
+
+  private async waitForRowLaunch(
+    target: ChatQueueTarget,
+    launch: RowLaunch,
+    deadline: number,
+  ): Promise<boolean> {
+    const entry = this.entries.get(chatQueueKey(target));
+    if (!entry) return true;
+    if (entry.frozenForDeletion === true || Date.now() >= deadline)
+      return false;
+    await this.waitForRecovery(entry, launch.ended, deadline).catch(
+      () => undefined,
+    );
+    return true;
+  }
+
   private splitHeldWatcherRow(
     message: HostQueuedMessage,
     entry: ChatQueueEntry,
@@ -8116,6 +8665,7 @@ export class ChatQueueService {
     const index = entry.queue.indexOf(message);
     if (!watcher || index < 0) return;
     const currentRequest = message.request;
+    const merged = { ...message };
     message.request = requestWithWatcherPartIdentity(
       currentRequest,
       watcher.request,
@@ -8132,42 +8682,37 @@ export class ChatQueueService {
         request: requestWithWatcherPartIdentity(currentRequest, part.request),
       };
       delete row.watcherDeliveryHeld;
+      delete row.movedFrom;
+      noteMovedMessages(row, merged);
       entry.persistedInputIds.add(row.id);
       return row;
     });
+    noteMovedMessages(message, merged);
     entry.queue.splice(index, 1, ...restored);
   }
 
-  /**
-   * Atomically move a host-owned queued row into the active-turn state before
-   * provider dispatch. If canonical persistence rejects, restore the row so a
-   * transient journal failure cannot silently discard an undispatched prompt.
-   */
   private async dispatchDequeued(
     message: HostQueuedMessage,
     entry: ChatQueueEntry,
-    restore: () => void,
+    restoreRow: (error?: unknown) => void,
     mutation?: ChatQueuePersistenceMutation,
     acceptanceReceipt?: ChatQueueCommandResult,
-    /**
-     * A remote Run now (CAN-7877): the acting controller's pairing check, which
-     * its dequeue save and its dispatch are held to, and what puts the row's
-     * Run now changes back when that check refuses.
-     */
     actor?: {
       readonly canCommit: ChatPairingCheck;
       readonly undo: () => void;
     },
-    /** Run once the dequeue save has committed (a Run now's grant, CAN-9227). */
     onDequeueCommit?: () => void,
+    mayClaim?: SenderClaimCheck,
   ): Promise<ChatQueueDispatchResult> {
+    let returned = false;
+    const restore = (error?: unknown): void => {
+      restoreRow(error);
+      returned = true;
+    };
     if (entry.reservation) {
       restore();
       return 'restored';
     }
-    // A retired scope (a legacy plan chat, or the legacy Pipeline Editor
-    // scope of phase 01g3) takes nothing new: its queued row is cancelled
-    // unsent, never written again as a dispatching row.
     const retiredReason = this.#dependencies.retiredChatScopeReason?.(
       message.request.projectId,
       message.request.worktreeId,
@@ -8185,26 +8730,21 @@ export class ChatQueueService {
       if (persisted) {
         this.releaseWatcherAuthority(message.request);
       }
-      // Every other row there settles the same way, without waiting for an
-      // unrelated wake.
       if (entry.queue.length > 0) this.scheduleDrain(message.request, entry, 0);
       return 'refused';
     }
-    // Set when the acting controller's check refuses, so the refusal puts the
-    // row back instead of retiring it: the row's own sender may still be
-    // paired. The row's check runs first, so a row whose own sender is gone
-    // is retired as in the drain.
     let actorRefused = false;
     const rowCheck = message.canCommit;
     const actorCheck: ChatPairingCheck | undefined = actor
-      ? (): boolean => {
-          // A row whose own sender is revoked is retired unsent below,
-          // whatever the actor's state: no actor refusal puts it back (CAN-9227).
-          if (rowCheck?.() === false) return false;
-          if (actor.canCommit()) return true;
-          actorRefused = true;
-          return false;
-        }
+      ? Object.assign(
+          (): boolean => {
+            if (rowCheck?.() === false) return false;
+            if (actor.canCommit()) return true;
+            actorRefused = true;
+            return false;
+          },
+          actor.canCommit.confirm && { confirm: actor.canCommit.confirm },
+        )
       : undefined;
     const canDispatch: ChatPairingCheck | undefined =
       rowCheck && actorCheck
@@ -8212,16 +8752,14 @@ export class ChatQueueService {
         : (rowCheck ?? actorCheck);
     let providerDispatchStarted = false;
     let dispatchSucceeded = false;
-    // Set for known pre-provider refusals below, and read by `finally` so it
-    // does not re-arm a drain the catch deliberately declined to schedule.
+    let stoppedRestore = false;
     let waitsForExternalRetryTrigger = false;
     const dispatchOwner = Symbol('chat-queue-dispatch');
     let handedOff = false;
     let handoffReported: boolean | undefined;
-    const untaggedTerminalsAtStart = entry.untaggedTerminals ?? 0;
+    const stopReleasesAtStart = entry.stopReleases ?? 0;
+    this.endQueueStall(entry);
     entry.reservation = { kind: 'dispatch', owner: dispatchOwner };
-    // The reservation keeps other dispatches out while watcher authority is
-    // rechecked; a held row never arms the turn gate.
     if (message.request.watcherFired && message.request.watcherDeliveryId) {
       let check: Awaited<ReturnType<WatcherDeliveryIngressCheck>> | undefined;
       try {
@@ -8243,7 +8781,6 @@ export class ChatQueueService {
         this.splitHeldWatcherRow(message, entry);
         this.armHeldWatcherRetry(message.request, entry);
         await this.persistRestoredQueueUntilDurable(message.request, entry);
-        // A held row never blocks the input behind it.
         if (entry.queue.some((queued) => !queued.watcherDeliveryHeld))
           this.scheduleDrain(message.request, entry, 0);
         return 'restored';
@@ -8269,6 +8806,7 @@ export class ChatQueueService {
       'queued-dispatch',
       message.request.userMessageId,
     );
+    this.markAutomationInput(entry, message.request);
     entry.currentGlobalPluginDefaultsRevision =
       this.#dependencies.getCurrentPluginDefaultsRevision?.(message.request);
     entry.activePluginSelections =
@@ -8280,16 +8818,12 @@ export class ChatQueueService {
       entry.currentGlobalPluginDefaultsRevision;
     entry.dispatchInFlight = true;
     entry.dispatching = message;
-    // Same Stop ownership as a direct send: it spans the durable dequeue.
+    delete entry.wokenWhileDispatching;
     const preparation = this.#dependencies.beginTurnPreparation?.(
       message.request,
     );
+    this.trackWithdrawal(entry, preparation, message.request, () => true);
     try {
-      // Persist queue removal and active-turn acquisition together. There must
-      // never be a durable idle state in which the queued row is already gone.
-      // A remote Run now saves it under the acting controller's check, taken
-      // once no other checked save is pending, so the snapshot keeps a row
-      // whose remote enqueue committed meanwhile (CAN-7877).
       let persistence: void | Promise<void>;
       if (actor && actorCheck) {
         while (entry.guardedSave) await entry.guardedSave;
@@ -8312,6 +8846,12 @@ export class ChatQueueService {
       }
       if (persistence) await persistence;
       onDequeueCommit?.();
+      if (this.entries.get(chatQueueKey(message.request)) !== entry) {
+        this.releaseWatcherAuthority(message.request);
+        return 'refused';
+      }
+      if (isTurnPreparationCancelled(preparation))
+        throw new Error('Stopped during queue removal');
       if (
         entry.authenticationPause !== undefined ||
         entry.worktreeSetupHold !== undefined ||
@@ -8320,19 +8860,10 @@ export class ChatQueueService {
         this.releaseTurnGate(entry);
         delete entry.dispatching;
         restore();
-        // The row is already back in memory. A journal failure here must not
-        // escape into the outer catch, whose pre-dispatch recovery would run
-        // `restore()` a second time and duplicate the same queued prompt.
         this.broadcastBestEffort(message.request, entry);
         return 'restored';
       }
-      if (entry.discardedForDeletion === true) {
-        this.releaseWatcherAuthority(message.request);
-        // The chat is being deleted: the row is gone and nothing was sent.
-        return 'refused';
-      }
-      // This dispatch armed the gate for its own turn above; only another
-      // turn's activity sends the row back.
+
       const activity = this.readTurnActivity(
         message.request,
         entry,
@@ -8371,8 +8902,6 @@ export class ChatQueueService {
             guard,
             this.wakeEventForDrainGuard(guard),
           );
-        // As above, the row is back in memory: a journal failure must not
-        // reach the outer catch and restore it a second time.
         this.broadcastBestEffort(message.request, entry);
         return 'restored';
       }
@@ -8386,21 +8915,43 @@ export class ChatQueueService {
         );
       if (message.request.watcherFired && message.request.watcherDeliveryId)
         await this.assertWatcherIngress(message.request);
-      // The chat's committed plugins, never the row's own: a lost rewrite, a
-      // restart or a Run now ahead of the rewrite can leave a removed plugin
-      // on the row (CAN-8630).
       const committed =
         isGeneratedInputRequest(message.request) ||
-        // A turn's own authorized plugins, applied before it was queued.
         message.request.turnOverride?.pluginSelections !== undefined
           ? undefined
           : await this.#dependencies.readCommittedPluginSelections?.(
               message.request,
             );
-      // A Stop during that read cancelled this send: settle it as stopped.
+      const phone = message.checkRemotePairing;
+      const pairing: { decision?: RemotePairingDecision } = {};
+      const checkPairing = async (): Promise<boolean> => {
+        if (!phone) return true;
+        if (pairing.decision && pairing.decision !== 'paired') return false;
+        pairing.decision = await phone().catch(() => 'unavailable' as const);
+        return pairing.decision === 'paired';
+      };
+      const settlePairing = (): void => {
+        if (pairing.decision === 'revoked')
+          throw new ChatSendAuthorizationRevokedError();
+        if (pairing.decision === 'unknown_connection')
+          this.holdForRunNow(message);
+        else if (pairing.decision === 'unavailable')
+          this.waitForLaunch(entry, message, 'pairing_unavailable');
+      };
+      if (
+        phone &&
+        !(await checkPairing()) &&
+        !isTurnPreparationCancelled(preparation)
+      ) {
+        settlePairing();
+        this.releaseTurnGate(entry);
+        delete entry.dispatching;
+        restore();
+        await this.persistRestoredQueueUntilDurable(message.request, entry);
+        return 'restored';
+      }
       if (isTurnPreparationCancelled(preparation))
         throw new Error('Stopped before the send reached the provider');
-      // Published only once admitted, so a blocked dequeue never flaps wake.
       const authorization = this.registerDispatchOwner(
         message.request,
         entry,
@@ -8410,7 +8961,6 @@ export class ChatQueueService {
         undefined,
         beforeCommit,
       );
-      // The running turn's plugin snapshot follows what is sent.
       if (committed) {
         message.request = this.rewriteRequest(message.request, committed);
         entry.activePluginSelections =
@@ -8427,12 +8977,10 @@ export class ChatQueueService {
           : message.request;
       const callerRequest =
         this.callerRequests.get(message.request) ?? message.request;
-      // The one place a credit-refused row gets its new-attempt key, for Run
-      // now and for the drain that released the hold alike. The prompt was
-      // accepted once, so without the key the send is taken as already done.
-      // Only the refused row carries the marker, so no other row skips that
-      // check.
       const dispatchOptions = {
+        waitForLaunch: (reason: QueueLaunchWait, leastMs?: number): void =>
+          this.waitForLaunch(entry, message, reason, leastMs),
+        ...(phone && { checkRemotePairing: checkPairing }),
         requiredAccountProxyConnectionId:
           message.requiredAccountProxyConnectionId,
         ...(message.creditRefused === true
@@ -8441,8 +8989,12 @@ export class ChatQueueService {
         ...(acceptanceReceipt ? { acceptanceReceipt } : {}),
         ...(beforeCommit ? { beforeCommit } : {}),
         isStopped: (): boolean => isTurnPreparationCancelled(preparation),
+        ...(mayClaim && { mayClaim }),
+        ...(mutation?.type === 'force' && { runNow: true as const }),
         reportHandoff: (reported: boolean): void => {
           handoffReported = reported;
+          if (preparation && reported) preparation.handedOff = true;
+          if (reported) entry.rowLaunches?.get(message.id)?.end();
         },
         ...(callerRequest === dispatchRequest ? {} : { callerRequest }),
       };
@@ -8467,6 +9019,12 @@ export class ChatQueueService {
               this.#dependencies.revalidateAgentSenderRequest,
             )
           : await dispatchNow();
+      if (
+        outcome &&
+        outcome.kind === 'parked' &&
+        isTurnPreparationCancelled(preparation)
+      )
+        throw new Error('Stopped before queue hand-back');
       const applied =
         !outcome ||
         (await this.applyDispatchOutcome(
@@ -8475,21 +9033,19 @@ export class ChatQueueService {
           dispatchOwner,
           outcome,
           authorization,
-          async (committedRowId): Promise<void> => {
+          async (committedRowId, rowUnsaved): Promise<void> => {
             delete entry.dispatching;
+            delete message.payerRefused;
+            settlePairing();
             restore();
-            // D3: a parker's row is durable already; nothing to write.
-            if (committedRowId !== undefined) return;
+            if (committedRowId !== undefined && !rowUnsaved) return;
             const persistence = this.broadcast(message.request, entry);
             if (persistence) await persistence;
           },
         ));
       handedOff = applied !== false;
       if (handedOff) this.markDispatchHandedOff(entry, dispatchOwner);
-      // D3: held keeps D for the durable launch; no restore, no success.
       if (applied === 'held') return 'restored';
-      // A refusal can follow a prompt this dispatch already committed: a
-      // Stop invalidated the capability mid-preparation. Settle it as below.
       const refused = Boolean(outcome && outcome.kind === 'refused');
       if (!handedOff && !refused) return 'restored';
       const currentEntry = this.entries.get(chatQueueKey(message.request));
@@ -8499,24 +9055,21 @@ export class ChatQueueService {
         currentEntry.frozenForDeletion !== true &&
         currentEntry.discardedForDeletion !== true
       ) {
-        if ((entry.untaggedTerminals ?? 0) === untaggedTerminalsAtStart) {
+        if ((entry.stopReleases ?? 0) === stopReleasesAtStart) {
           entry.reservation = {
             kind: 'stop',
             owner: Symbol('chat-queue-stop'),
           };
         }
-        // As with the initial send, acceptance can finish after Stop commits.
         await this.settleCancelledHandoffUntilDurable(
           message.request,
           entry,
           message.request.userMessageId,
         );
-        // Stop reached this send before it started; nothing will start it.
         this.removeDispatchOwners(message.request, entry, {
           token: dispatchOwner,
         });
       }
-      // The refusal retired the row: nothing reached the provider.
       if (refused) return 'refused';
       dispatchSucceeded = true;
       this.watcherDispatchSucceeded(message.request, entry);
@@ -8524,9 +9077,6 @@ export class ChatQueueService {
       this.committedMessageFallbackRetries.delete(
         chatQueueRowKey(message.request, message.id),
       );
-      // A dispatch that ended the send before the provider had it, or one a
-      // Stop cancelled during preparation without reporting a handoff, sent
-      // nothing.
       return handoffReported === false ||
         (handoffReported === undefined &&
           isTurnPreparationCancelled(preparation))
@@ -8536,26 +9086,36 @@ export class ChatQueueService {
       delete entry.dispatching;
       if (entry.reservation?.owner === dispatchOwner) {
         delete entry.reservation;
-        this.releaseTurnGate(entry);
-      } else if (entry.reservation?.kind !== 'stop') {
-        this.releaseTurnGate(entry);
+        if (
+          entry.queueGateSource === 'queued-dispatch' &&
+          entry.activeTurnUserMessageId === message.request.userMessageId
+        )
+          this.releaseTurnGate(entry);
       }
-      // The send-time auth preflight (CAN-1814) runs INSIDE
-      // `dependencies.dispatch`, i.e. after `providerDispatchStarted` is
-      // already true, so its refusal used to skip `restore()` entirely. The row
-      // had been durably enqueued by `enqueueDurably` and was then durably
-      // removed by the `broadcast(...)` above; `drain()`'s bare `catch {}`
-      // swallowed the error and the user watched their typed follow-up vanish
-      // with no card, no error, and no log (CAN-1814 review).
-      //
-      // The auth refusal and Auto model-application refusal are provably
-      // PRE-dispatch: both run before `ensureChatForTrustedSend`, before the
-      // user message is persisted, and before the session is created, so
-      // nothing was sent and the row is safe to put back. They join
-      // `isChatScopeDeletingError` for exactly that reason rather than widening
-      // the flag itself —
-      // `providerDispatchStarted` exists to stop a partially-sent prompt from
-      // being re-sent, and it keeps that job for every other error.
+      if (this.entries.get(chatQueueKey(message.request)) !== entry) {
+        if (!returned && handoffReported !== true)
+          this.releaseWatcherAuthority(message.request);
+        return 'refused';
+      }
+      if (
+        handoffReported !== true &&
+        isTurnPreparationCancelled(preparation) &&
+        entry.discardedForDeletion !== true
+      ) {
+        returned = false;
+        this.retireStoppedRow(entry, message);
+        const revoked =
+          error instanceof ChatSendAuthorizationRevokedError && actorRefused;
+        if (revoked) actor?.undo();
+        await this.settleStoppedDispatch(
+          message.request,
+          entry,
+          dispatchOwner,
+          stopReleasesAtStart,
+        );
+        if (revoked) throw error;
+        return 'cancelled';
+      }
       if (
         error instanceof WatcherDeliveryHeldError &&
         entry.discardedForDeletion !== true
@@ -8597,13 +9157,20 @@ export class ChatQueueService {
             message.request,
           )) === 'pending'
         ) {
+          if (isTurnPreparationCancelled(preparation)) {
+            await this.settleStoppedDispatch(
+              message.request,
+              entry,
+              dispatchOwner,
+              stopReleasesAtStart,
+            );
+            return 'cancelled';
+          }
           restore();
           await this.persistRestoredQueueUntilDurable(message.request, entry);
           this.scheduleDrain(message.request, entry, 1000);
           return 'restored';
         }
-        // Sender/target authorization refusals are permanent. Persist cancellation
-        // before releasing the next row; never restore this row to the FIFO head.
         await this.persistRestoredQueueUntilDurable(message.request, entry, {
           type: 'cancel',
           request: message.request,
@@ -8611,73 +9178,25 @@ export class ChatQueueService {
           lastErrorMessage: contextError.message,
         });
         this.releaseWatcherAuthority(message.request);
-        // A permanent sender or target refusal cancels the row unsent.
         return 'refused';
       }
-      // A remote Run now whose controller was unpaired before the row was
-      // sent (CAN-7877): the row is still good for its own sender, so it goes
-      // back where it was, and the refusal reaches the controller.
       if (
         error instanceof ChatSendAuthorizationRevokedError &&
         actorRefused &&
         entry.discardedForDeletion !== true
       ) {
         actor?.undo();
-        // A Stop came first: settle the send as stopped, which withdraws its
-        // retained input, and still report the refusal (CAN-8931).
-        if (isTurnPreparationCancelled(preparation)) {
-          if ((entry.untaggedTerminals ?? 0) === untaggedTerminalsAtStart)
-            entry.reservation = {
-              kind: 'stop',
-              owner: Symbol('chat-queue-stop'),
-            };
-          await this.settleCancelledHandoffUntilDurable(
-            message.request,
-            entry,
-            message.request.userMessageId,
-          );
-          // An agent's accepted input it ended unsent is settled too, so no
-          // sender waits on it as pending (CAN-8900).
-          if (message.request.agentSenderProvenance)
-            await this.persistStopSaveUntilDurable(message.request, entry, {
-              type: 'settle-agent-input',
-              request: message.request,
-              reason: 'Stopped before it was sent.',
-            });
-          this.removeDispatchOwners(message.request, entry, {
-            token: dispatchOwner,
-          });
-          // And save the queue without the stopped row, so recovery can't
-          // restore it.
-          await this.persistStopSaveUntilDurable(message.request, entry);
-          throw error;
-        }
         restore();
         await this.persistRestoredQueueUntilDurable(message.request, entry);
         throw error;
       }
-      // A remote row whose sender is no longer paired can never be sent
-      // (CAN-7877): retire it rather than put it back at the head of the
-      // queue, where it would only be refused again. A credit retry's prompt
-      // was already accepted, so only its row is dropped; any other row is
-      // cancelled unsent.
       if (
         error instanceof ChatSendAuthorizationRevokedError &&
-        message.canCommit !== undefined &&
+        (message.canCommit !== undefined ||
+          message.checkRemotePairing !== undefined) &&
         entry.discardedForDeletion !== true
       ) {
-        await this.persistRestoredQueueUntilDurable(
-          message.request,
-          entry,
-          message.creditRefused === true
-            ? undefined
-            : {
-                type: 'cancel',
-                request: message.request,
-                lastErrorMessage: error.message,
-              },
-        );
-        this.releaseWatcherAuthority(message.request);
+        await this.endRevokedRow(entry, message, error.message);
         return 'refused';
       }
       if (
@@ -8692,8 +9211,6 @@ export class ChatQueueService {
         this.releaseWatcherAuthority(message.request);
         return 'refused';
       }
-      // Delivery refused another computer's implementation (CAN-8775): retire
-      // the row, keeping its prompt as a failed turn with the reason.
       if (
         error instanceof TerminalDeliveryRefusedError &&
         entry.discardedForDeletion !== true
@@ -8707,8 +9224,6 @@ export class ChatQueueService {
           ? 'refused'
           : 'restored';
       }
-      // A replay of a send whose prompt was withdrawn can never be sent:
-      // cancel it with its message rather than retry and park it.
       if (
         error instanceof ChatSendPromptWithdrawnError &&
         entry.discardedForDeletion !== true
@@ -8725,10 +9240,6 @@ export class ChatQueueService {
         entry.discardedForDeletion === true
           ? undefined
           : this.#dependencies.modelHarnessAssignmentsRefusalMessage?.(error);
-      // Refused before anything was saved (CAN-4706): retire the row at once,
-      // so later sends to the chat are not held behind it, keeping its
-      // prompt as a failed turn with the refusal for the user to resend
-      // (CAN-10446).
       if (harnessAssignmentsRefusal !== undefined) {
         return (await this.retireKeepingPrompt(
           message,
@@ -8741,77 +9252,33 @@ export class ChatQueueService {
       }
       const refusedByAuthPreflight =
         this.#dependencies.isTurnAuthPreflightRefusal?.(error) ?? false;
-      const autoModelApplyFailed =
-        this.#dependencies.isAutoModelRoutingApplyError?.(error);
-      const autoModelRoutingInProgress =
-        this.#dependencies.isAutoModelRoutingInProgressError?.(error)
-          ? error
-          : undefined;
       const refusedByBackgroundWork =
-        this.#dependencies.isTurnHeldForBackgroundWorkError?.(error) ?? false;
+        handoffReported !== true &&
+        this.#dependencies.isTurnHeldForBackgroundWorkError?.(error) === true;
       const retiredChatScope =
         this.#dependencies.isRetiredChatScopeError?.(error) === true;
-      // Refused before anything was saved (CAN-6701). The row is kept once and
-      // parked with no retry loop; nothing re-drains it on its own, so it waits
-      // for the user to edit or remove it, and later rows wait behind it.
       const refusedByGateway =
         this.#dependencies.isModelGatewayRefusal?.(error) ?? false;
-      // CAN-6986: no background service admitted the turn; it waits the same way.
       const refusedByBackgroundService =
         this.#dependencies.isBackgroundServiceNotRunning?.(error);
-      // CAN-10147: a daemon-served chat's settings are not main's to read.
       const refusedBySettingsHost =
         this.#dependencies.isTaskChatSettingsUnserved?.(error) === true;
+      const refusedByLostSession =
+        this.#dependencies.isChatSessionLost?.(error) === true;
       waitsForExternalRetryTrigger =
+        refusedByLostSession ||
         refusedByAuthPreflight ||
         refusedByGateway ||
-        autoModelApplyFailed ||
         refusedByBackgroundService ||
         refusedBySettingsHost ||
         refusedByBackgroundWork;
-      // Stop cancelled this send before it reached the provider (CAN-8630).
-      if (
-        (autoModelRoutingInProgress !== undefined ||
-          !providerDispatchStarted) &&
-        isTurnPreparationCancelled(preparation) &&
-        entry.discardedForDeletion !== true
-      ) {
-        // As after a hand-off: Stop's own terminal releases the gate.
-        if ((entry.untaggedTerminals ?? 0) === untaggedTerminalsAtStart)
-          entry.reservation = {
-            kind: 'stop',
-            owner: Symbol('chat-queue-stop'),
-          };
-        await this.settleCancelledHandoffUntilDurable(
-          message.request,
-          entry,
-          message.request.userMessageId,
-        );
-        // An agent's accepted input it ended unsent is settled too, so no
-        // sender waits on it as pending (CAN-8900); a deletion freeze keeps
-        // the save for its rollback.
-        if (message.request.agentSenderProvenance)
-          await this.persistStopSaveUntilDurable(message.request, entry, {
-            type: 'settle-agent-input',
-            request: message.request,
-            reason: 'Stopped before it was sent.',
-          });
-        this.removeDispatchOwners(message.request, entry, {
-          token: dispatchOwner,
-        });
-        return 'cancelled';
-      }
       let shouldRestore =
         (!providerDispatchStarted ||
           waitsForExternalRetryTrigger ||
-          autoModelRoutingInProgress !== undefined ||
           this.#dependencies.isChatScopeDeletingError?.(error)) &&
         entry.discardedForDeletion !== true;
       let restoredByCommittedMessageFallback = false;
       let keepsUnsentPrompt = false;
-      // Every dispatcher reports its hand-off as it happens. From then on the
-      // provider has the prompt, whatever its receipt says: it is neither
-      // sent again nor recorded as unsent (CAN-9964).
       const providerHasPrompt = handoffReported === true;
       if (
         !shouldRestore &&
@@ -8826,22 +9293,28 @@ export class ChatQueueService {
             message.request,
             message.request.userMessageId,
           );
-        } catch {
-          // A failed transcript read cannot prove that the accepted prompt
-          // committed, so retain it for recovery rather than dropping it.
-        }
+        } catch {}
         if (!promptCommitted) {
           shouldRestore = true;
           restoredByCommittedMessageFallback = true;
         } else
           keepsUnsentPrompt =
-            // A credit retry's prompt was accepted once, and its turn ended.
             message.creditRefused !== true &&
             (await this.committedPromptIsUnsent(message.request, preparation));
       }
-      // A check failed after the prompt was saved and before it was sent
-      // (CAN-9964): the chat shows a failed turn with the reason. Never sent
-      // again here, since an error can't prove the provider has nothing.
+      if (this.entries.get(chatQueueKey(message.request)) !== entry) {
+        if (!providerHasPrompt) this.releaseWatcherAuthority(message.request);
+        return 'refused';
+      }
+      if (!providerHasPrompt && isTurnPreparationCancelled(preparation)) {
+        await this.settleStoppedDispatch(
+          message.request,
+          entry,
+          dispatchOwner,
+          stopReleasesAtStart,
+        );
+        return 'cancelled';
+      }
       if (keepsUnsentPrompt) {
         this.committedMessageFallbackRetries.delete(
           chatQueueRowKey(message.request, message.id),
@@ -8875,13 +9348,15 @@ export class ChatQueueService {
           );
         }
       } else if (!shouldRestore) {
-        // A committed prompt or a permanent refusal drops this row.
         this.committedMessageFallbackRetries.delete(
           chatQueueRowKey(message.request, message.id),
         );
       }
+      if (this.#dependencies.isPayerRefusal?.(error) === true)
+        message.payerRefused = true;
+      else delete message.payerRefused;
       if (shouldRestore) {
-        restore();
+        restore(error);
         this.#warn(
           refusedByAuthPreflight
             ? '[chat-queue] Retaining queued message refused by the authentication preflight:'
@@ -8891,25 +9366,44 @@ export class ChatQueueService {
                 ? '[chat-queue] Retaining queued message whose chat settings another host serves:'
                 : refusedByBackgroundWork
                   ? '[chat-queue] Retaining queued message while native background work is live:'
-                  : autoModelApplyFailed
-                    ? '[chat-queue] Retaining queued Auto message after its routed model could not be applied:'
-                    : autoModelRoutingInProgress
-                      ? '[chat-queue] Retaining queued Auto message while its routing decision is still in progress:'
-                      : !providerDispatchStarted
-                        ? '[chat-queue] Retaining queued message after dispatch failed before provider start:'
-                        : committedMessageFallbackRetryCapped
-                          ? '[chat-queue] Retaining queued message after dispatch failed before prompt commit; waiting for a retry trigger:'
-                          : '[chat-queue] Retaining queued message after dispatch failed before prompt commit:',
+                  : !providerDispatchStarted
+                    ? '[chat-queue] Retaining queued message after dispatch failed before provider start:'
+                    : committedMessageFallbackRetryCapped
+                      ? '[chat-queue] Retaining queued message after dispatch failed before prompt commit; waiting for a retry trigger:'
+                      : '[chat-queue] Retaining queued message after dispatch failed before prompt commit:',
           error,
         );
       }
       if (!shouldRestore) this.releaseWatcherAuthority(message.request);
       if (entry.discardedForDeletion !== true) {
+        const returnPrompt =
+          refusedByBackgroundWork &&
+          !canDispatch &&
+          !message.creditRefused &&
+          !message.request.agentSenderProvenance
+            ? { type: 'return-prompt' as const, request: message.request }
+            : undefined;
+        const restoredRevision = message.revision ?? 1;
         const restorationPersisted = shouldRestore
-          ? await this.persistRestoredQueueUntilDurable(message.request, entry)
+          ? await this.persistRestoredQueueUntilDurable(
+              message.request,
+              entry,
+              mutation?.type === 'force'
+                ? returnPrompt
+                : {
+                    type: 'dispatch-restore',
+                    mutation: returnPrompt,
+                    stopped: (): void => {
+                      stoppedRestore = true;
+                    },
+                  },
+            )
           : false;
+        if (stoppedRestore) {
+          this.#dependencies.onStoppedRestore?.(message.id, restoredRevision);
+          return 'restored';
+        }
         if (!shouldRestore) {
-          // The dropped row will never run; settle its agent acceptance row.
           if (message.request.agentSenderProvenance && !providerHasPrompt)
             await this.persistRestoredQueueUntilDurable(
               message.request,
@@ -8923,8 +9417,6 @@ export class ChatQueueService {
           else this.broadcastBestEffort(message.request, entry);
         }
         if (restorationPersisted && refusedByBackgroundWork) {
-          // A Run now that is still held (an account, owner or routing
-          // change) goes back to waiting; the user can choose again.
           delete message.liveSessionSettings;
           const held = this.markBackgroundWorkHold(
             message.request,
@@ -8947,30 +9439,22 @@ export class ChatQueueService {
             delete entry.drainTimer;
           }
           delete entry.drainTimerDueAtMs;
+          try {
+            this.#dependencies.onExternalRetryParked?.(
+              message.request,
+              message.id,
+            );
+          } catch (parkError) {
+            this.#warn('[chat-queue] A park listener failed:', parkError);
+          }
         }
         if (
           restorationPersisted &&
           refusedByBackgroundWork &&
           !waitsForExternalRetryTrigger
         ) {
-          // Work ended during the refusal, or another row can run safely.
-          // The next guarded dispatch skips rows still held by live work.
           this.scheduleDrain(message.request, entry, 0);
         }
-        // Authentication and model-application refusals wait for an external
-        // trigger because an immediate redrain would repeat the same failure.
-        // Commit-probe fallback restores retry with bounded exponential delays,
-        // then wait for an external trigger rather than retrying forever.
-        // An active routing decision is different: the server supplies a
-        // bounded retry delay and the same durable request ID replays safely.
-        //
-        // NOT on reconnect, despite the obvious guess. The OAuth settle
-        // listener reaches the queue only via `resumeChatsAfterMcpOAuthSuccess`
-        // -> `sendWorktreeChatMessage` -> `submit`, and that runs only for a
-        // chat that has a `PendingAuthResume` — i.e. one whose turn this
-        // failure actually stopped. A chat whose turn ended normally while the
-        // credential lapsed keeps its refused row until the user acts. Visible
-        // and user-actionable, so a stall rather than a loss (CAN-1814 review).
         if (
           restorationPersisted &&
           !waitsForExternalRetryTrigger &&
@@ -8979,67 +9463,87 @@ export class ChatQueueService {
           this.scheduleDrain(
             message.request,
             entry,
-            autoModelRoutingInProgress
-              ? autoModelRoutingInProgress.retryAfterMs
-              : (committedMessageFallbackRetryDelayMs ?? 500),
+            committedMessageFallbackRetryDelayMs ?? 500,
           );
         }
       }
       throw error;
     } finally {
       delete entry.dispatching;
-      if (entry.reservation?.owner === dispatchOwner) delete entry.reservation;
-      // Only an accepted hand-off keeps its D; it then waits for its start.
-      if (!handedOff)
-        this.removeDispatchOwners(message.request, entry, {
-          token: dispatchOwner,
-        });
-      preparation?.finish();
-      entry.dispatchInFlight = false;
-      this.retryHeldSteerRestoresWhenFree(entry);
-      this.schedulePendingGeneratedSteering(entry);
-      if (
-        this.entries.get(chatQueueKey(message.request)) === entry &&
-        entry.frozenForDeletion !== true &&
-        entry.discardedForDeletion !== true
-      ) {
-        this.broadcastBestEffort(message.request, entry, dispatchSucceeded);
+      let finalized = false;
+      try {
+        if (
+          this.entries.get(chatQueueKey(message.request)) === entry &&
+          !handedOff &&
+          handoffReported !== true &&
+          isTurnPreparationCancelled(preparation)
+        ) {
+          if (returned) {
+            this.retireStoppedRow(entry, message);
+            await this.settleStoppedDispatch(
+              message.request,
+              entry,
+              dispatchOwner,
+              stopReleasesAtStart,
+            );
+          }
+        }
+        if (entry.withdrawalWaiters?.size)
+          await this.persistStopSaveUntilDurable(message.request, entry);
+        finalized = true;
+      } finally {
+        if (entry.reservation?.owner === dispatchOwner)
+          delete entry.reservation;
+        if (!handedOff)
+          this.removeDispatchOwners(message.request, entry, {
+            token: dispatchOwner,
+          });
+        this.finishWithdrawal(
+          entry,
+          !finalized || entry.frozenForDeletion
+            ? stopWriteFailure()
+            : undefined,
+        );
+        preparation?.finish();
+        entry.dispatchInFlight = false;
+        this.retryHeldSteerRestoresWhenFree(entry);
+        this.schedulePendingGeneratedSteering(entry);
+        if (
+          this.entries.get(chatQueueKey(message.request)) === entry &&
+          entry.frozenForDeletion !== true &&
+          entry.discardedForDeletion !== true
+        ) {
+          this.broadcastBestEffort(message.request, entry, dispatchSucceeded);
+        }
+        if (
+          !stoppedRestore &&
+          (!waitsForExternalRetryTrigger ||
+            !this.isExternalRetryParkActive(entry)) &&
+          entry.frozenForDeletion !== true &&
+          entry.discardedForDeletion !== true &&
+          this.getTurnPhase(message.request, entry) !== 'foreground' &&
+          !entry.recoveryInFlight &&
+          this.nextDispatchableRowIndex(entry) >= 0 &&
+          !entry.drainTimer
+        ) {
+          this.scheduleDrain(message.request, entry, 0);
+        }
+        this.refreshRestartHold(message.request);
       }
-      if (
-        (!waitsForExternalRetryTrigger ||
-          !this.isExternalRetryParkActive(entry)) &&
-        entry.frozenForDeletion !== true &&
-        entry.discardedForDeletion !== true &&
-        this.getTurnPhase(message.request, entry) !== 'foreground' &&
-        !entry.recoveryInFlight &&
-        this.nextDispatchableRowIndex(entry) >= 0 &&
-        !entry.drainTimer
-      ) {
-        this.scheduleDrain(message.request, entry, 0);
-      }
-      this.refreshRestartHold(message.request);
     }
   }
 
-  /**
-   * Whether a failed dispatch's committed prompt is kept as a failed turn
-   * (CAN-9964), for a queued row and a direct send alike (CAN-9973). The
-   * caller has ruled out a reported hand-off.
-   */
   private async committedPromptIsUnsent(
     request: ChatSendMessageRequest,
     preparation: { readonly cancelled: boolean } | undefined,
   ): Promise<boolean> {
     return (
-      // An agent's input settles its own failed end.
       !request.agentSenderProvenance &&
       (await this.knownUnaccepted(request)) &&
-      // Stop settles the send it cancelled, during that read too.
       !isTurnPreparationCancelled(preparation)
     );
   }
 
-  /** Whether a send has no `:accepted` receipt; false when that is unknown. */
   private async knownUnaccepted(
     request: ChatSendMessageRequest,
   ): Promise<boolean> {
@@ -9055,18 +9559,12 @@ export class ChatQueueService {
     }
   }
 
-  /**
-   * Retire an unsent row and keep its prompt as a failed turn with `reason`.
-   * False when the row went back to the queue instead, to be dispatched again.
-   */
   private async retireKeepingPrompt(
     message: HostQueuedMessage,
     entry: ChatQueueEntry,
     restore: () => void,
     reason: string,
   ): Promise<boolean> {
-    // Until the keep saves, the row stays durable as in flight: a queue
-    // save in between must not drop it (the keep's own save retires it).
     entry.dispatching = message;
     const kept = await this.persistRestoredQueueUntilDurable(
       message.request,
@@ -9079,15 +9577,11 @@ export class ChatQueueService {
       },
       message.canCommit &&
         ((): void => {
-          // A revoked sender's row retires unkept: no later save holds it.
           if (message.canCommit?.() === false && entry.dispatching === message)
             delete entry.dispatching;
           assertChatPairingAuthorized(message.canCommit);
         }),
     );
-    // The keep didn't save (a chat deletion froze the queue, even if it
-    // has rolled back since) and the chat lives: the row goes back, to be
-    // dispatched again. A committed deletion has dropped the entry.
     const back =
       !kept && this.entries.get(chatQueueKey(message.request)) === entry;
     if (entry.dispatching === message) delete entry.dispatching;
@@ -9100,7 +9594,6 @@ export class ChatQueueService {
     return true;
   }
 
-  /** Keep a direct send's committed prompt as a failed turn (CAN-9973). */
   private async endUnsentDirectTurn(
     request: ChatSendMessageRequest,
     startedAt: number,
@@ -9117,9 +9610,106 @@ export class ChatQueueService {
       )
         await this.#dependencies.endUnsentTurn?.(request, startedAt, reason);
     } catch (error) {
-      // The sender still hears why its send failed.
       this.#warn('[chat-queue] Failed to record an unsent prompt:', error);
     }
+  }
+
+  private trackWithdrawal(
+    entry: ChatQueueEntry,
+    preparation: QueuePreparation | undefined,
+    request: ChatSendMessageRequest,
+    needsWrite: () => boolean,
+  ): void {
+    if (!preparation) return;
+    const releases = entry.stopReleases ?? 0;
+    preparation.waitForWithdrawal = (): Promise<void> => {
+      if (!needsWrite()) return Promise.resolve();
+      const waiters = (entry.withdrawalWaiters ??= new Set());
+      return new Promise<void>((resolve, reject) => {
+        const finish = (error?: Error): void => {
+          clearTimeout(timer);
+          waiters.delete(finish);
+          if (!error) {
+            resolve();
+            return;
+          }
+          if (
+            (entry.stopReleases ?? 0) === releases &&
+            this.entries.get(chatQueueKey(request)) === entry
+          ) {
+            if (entry.reservation?.kind === 'stop') delete entry.reservation;
+            if (entry.activeTurnUserMessageId === request.userMessageId)
+              this.releaseCancelledPreparation(request, request.userMessageId);
+            else entry.stopReleases = releases + 1;
+          }
+          reject(error);
+        };
+        const timer = setTimeout(
+          () => finish(stopWriteFailure()),
+          STOP_WRITE_TIMEOUT_MS,
+        );
+        waiters.add(finish);
+      });
+    };
+  }
+
+  private finishWithdrawal(entry: ChatQueueEntry, error?: Error): void {
+    for (const finish of entry.withdrawalWaiters ?? []) finish(error);
+    delete entry.withdrawalWaiters;
+  }
+
+  private retireStoppedRow(
+    entry: ChatQueueEntry,
+    row: HostQueuedMessage,
+  ): void {
+    row.stopped = true;
+    const index = entry.queue.findIndex((candidate) => candidate.id === row.id);
+    if (index >= 0) entry.queue.splice(index, 1);
+    this.clearBackgroundWorkHold(entry, row.id);
+    this.clearExternalRetryPark(entry, row.id);
+  }
+
+  private async settleStoppedDispatch(
+    request: ChatSendMessageRequest,
+    entry: ChatQueueEntry,
+    dispatchOwner: symbol,
+    stopReleasesAtStart: number,
+  ): Promise<void> {
+    if (
+      entry.discardedForDeletion ||
+      this.entries.get(chatQueueKey(request)) !== entry
+    )
+      return;
+    if (
+      (entry.turnActive || entry.withdrawalWaiters?.size) &&
+      (entry.stopReleases ?? 0) === stopReleasesAtStart &&
+      (!entry.reservation || entry.reservation.owner === dispatchOwner) &&
+      (!entry.turnActive ||
+        entry.activeTurnUserMessageId === request.userMessageId)
+    )
+      entry.reservation = { kind: 'stop', owner: Symbol('chat-queue-stop') };
+    await this.settleCancelledHandoffUntilDurable(
+      request,
+      entry,
+      request.userMessageId,
+    );
+    this.removeDispatchOwners(request, entry, { token: dispatchOwner });
+    this.releaseWatcherAuthority(request);
+    await this.persistStopSaveUntilDurable(
+      request,
+      entry,
+      request.agentSenderProvenance
+        ? {
+            type: 'settle-agent-input',
+            request,
+            reason: 'Stopped before it was sent.',
+          }
+        : undefined,
+    );
+    this.finishWithdrawal(
+      entry,
+      entry.frozenForDeletion ? stopWriteFailure() : undefined,
+    );
   }
 
   private async settleCancelledHandoffUntilDurable(
@@ -9143,12 +9733,11 @@ export class ChatQueueService {
           );
           turnSettled = true;
         }
-        // Every Stop exit lands here, so the stopped agent input never stays
-        // sending; a failed withdraw retries below and never undoes the Stop.
         if (target.agentSenderProvenance)
           await this.#dependencies.withdrawRetainedTerminalAgentInput?.(target);
         return;
       } catch (error) {
+        this.finishWithdrawal(entry, stopWriteFailure());
         this.#warn(
           '[chat-queue] Retrying stopped handoff settlement before next dispatch:',
           error,
@@ -9162,7 +9751,6 @@ export class ChatQueueService {
         );
       }
     }
-    // A deletion freeze paused it: a rollback resumes it, a commit drops it.
     if (
       this.entries.get(chatQueueKey(target)) === entry &&
       entry.frozenForDeletion === true
@@ -9173,7 +9761,6 @@ export class ChatQueueService {
       });
   }
 
-  /** A Stop branch's save; one a deletion freeze cuts short waits for its rollback. */
   private async persistStopSaveUntilDurable(
     target: ChatSendMessageRequest,
     entry: ChatQueueEntry,
@@ -9191,16 +9778,13 @@ export class ChatQueueService {
         (entry.pausedStopSaves ??= []).push({ target, mutation });
         return;
       }
-      // A rollback ran between the save giving up and here, so nothing kept
-      // it for that rollback: save again now (CAN-9164).
     }
   }
 
   private async persistRestoredQueueUntilDurable(
     target: ChatQueueTarget,
     entry: ChatQueueEntry,
-    mutation?: ChatQueuePersistenceMutation,
-    /** The sender's pairing check for a cancel that keeps its prompt. */
+    mutation?: ChatQueuePersistenceMutation | DispatchRestore,
     keptPromptPairing?: () => void,
   ): Promise<boolean> {
     let retryDelayMs = QUEUE_PERSISTENCE_RETRY_MIN_MS;
@@ -9216,8 +9800,7 @@ export class ChatQueueService {
         if (persistence) await persistence;
         return true;
       } catch (error) {
-        // A kept prompt is held to its sender's pairing (CAN-8775): once that
-        // is gone, the row retires without writing the prompt.
+        this.finishWithdrawal(entry, stopWriteFailure());
         if (
           beforePublish &&
           save?.type === 'cancel' &&
@@ -9253,6 +9836,7 @@ export class ChatQueueService {
     target: ChatQueueTarget,
     entry: ChatQueueEntry,
     delayMs: number,
+    hold?: ChatQueueEntry['senderHold'],
   ): void {
     const retired =
       this.#dependencies.retiredChatScopeReason?.(
@@ -9270,10 +9854,6 @@ export class ChatQueueService {
     ) {
       return;
     }
-    // Preserve delayed retry deadlines even while another drain is settling
-    // provider events. If the deadline expires before that drain finishes,
-    // `drain()` records the wake and the active drain's finalizer runs it once.
-    // Immediate wakes, on the other hand, can be coalesced directly.
     if (entry.drainInFlight === true && delayMs <= 0) {
       entry.drainRequested = true;
       return;
@@ -9296,11 +9876,19 @@ export class ChatQueueService {
       ) {
         return;
       }
-      void this.drain(target, entry);
+      if (hold?.retry) {
+        hold.retry(async (place) => {
+          if (
+            this.entries.get(chatQueueKey(target)) === entry &&
+            entry.senderHold === hold &&
+            entry.drainTimer === undefined
+          )
+            await this.drain(target, entry, place, undefined, hold);
+        });
+      } else void this.drain(target, entry);
     }, delayMs);
   }
 
-  /** Recheck after durable writes and other awaited preparation, at handoff. */
   private async assertWatcherIngress(
     request: ChatSendMessageRequest,
   ): Promise<void> {
@@ -9321,8 +9909,6 @@ export class ChatQueueService {
       startsTurn: boolean;
     }) => Promise<void>,
   ): Promise<void> {
-    // Unknown ownership is settled under the reservation below, so a cold
-    // chat's first send does not detour through the queue.
     let activity = this.readTurnActivity(
       request,
       entry,
@@ -9356,14 +9942,53 @@ export class ChatQueueService {
     entry.dispatchInFlight = true;
     const dispatchOwner = Symbol('chat-queue-dispatch');
     entry.reservation = { kind: 'dispatch', owner: dispatchOwner };
-    const untaggedTerminalsAtStart = entry.untaggedTerminals ?? 0;
-    // Take Stop ownership before the first await; the session may not exist
-    // yet, so a provider-level cancel alone would miss this send.
+    const stopReleasesAtStart = entry.stopReleases ?? 0;
     const preparation = this.#dependencies.beginTurnPreparation?.(request);
+    let returned: HostQueuedMessage | undefined;
+    const handBack = async (
+      row: HostQueuedMessage,
+      prepend = false,
+      returnPrompt = false,
+    ): Promise<void> => {
+      returned = row;
+      try {
+        await this.enqueueDurably(
+          request,
+          entry,
+          row,
+          prepend,
+          returnPrompt,
+          preparation,
+        );
+      } catch (error) {
+        returned = undefined;
+        this.finishWithdrawal(entry, stopWriteFailure());
+        throw error;
+      }
+    };
+    let promptPending = beforeImmediateDispatch !== undefined;
+    this.trackWithdrawal(
+      entry,
+      preparation,
+      request,
+      () => promptPending || returned !== undefined,
+    );
+    const commitPrompt = async (
+      cancelledBeforeDispatch: boolean,
+    ): Promise<void> => {
+      if (!beforeImmediateDispatch || !promptPending) return;
+      try {
+        await beforeImmediateDispatch({
+          cancelledBeforeDispatch,
+          startsTurn: !cancelledBeforeDispatch,
+        });
+      } catch (error) {
+        this.finishWithdrawal(entry, stopWriteFailure());
+        throw error;
+      }
+      promptPending = false;
+    };
     try {
-      // An idle composer can submit before already-received provider events
-      // finish committing. Reserve this submission's position without claiming
-      // a turn: the old route must still be allowed to revive during the drain.
       await this.#dependencies.drainProviderEvents?.(request);
       if (this.entries.get(chatQueueKey(request)) !== entry) return;
       if (this.needsOwnershipHydration(request)) {
@@ -9372,18 +9997,8 @@ export class ChatQueueService {
       }
       if (isTurnPreparationCancelled(preparation)) {
         this.releaseWatcherAuthority(request);
-        // Acceptance still owns the user-visible prompt. Stop prevented its
-        // provider hand-off, not the durable transcript row.
-        if (beforeImmediateDispatch)
-          await beforeImmediateDispatch({
-            cancelledBeforeDispatch: true,
-            startsTurn: false,
-          });
-        // Stop cancelled this send before it claimed the turn. While that Stop
-        // is still unwinding, hold the gate for it so no queued send starts
-        // first; Stop's own untagged terminal then releases and drains. If the
-        // terminal already ran, there is nothing left to wait for.
-        if ((entry.untaggedTerminals ?? 0) === untaggedTerminalsAtStart) {
+        await commitPrompt(true);
+        if ((entry.stopReleases ?? 0) === stopReleasesAtStart) {
           entry.reservation = {
             kind: 'stop',
             owner: Symbol('chat-queue-stop'),
@@ -9401,8 +10016,6 @@ export class ChatQueueService {
       activity = this.readTurnActivity(request, entry, dispatchOwner);
       if (activity.turnPhase === 'foreground') {
         if (activity.hasForegroundProviderWork) {
-          // An armed gate keeps its source, time and root (a revived root
-          // stays tied to its own terminal); only an unarmed gate is adopted.
           if (!entry.turnActive) {
             this.armTurnGate(
               request,
@@ -9420,9 +10033,7 @@ export class ChatQueueService {
               request,
             );
         }
-        await this.enqueueDurably(
-          request,
-          entry,
+        await handBack(
           {
             id: this.#dependencies.createId(),
             request,
@@ -9439,7 +10050,11 @@ export class ChatQueueService {
         (await this.#dependencies.agentSendTargetReadiness?.(request)) ===
           'pending'
       ) {
-        await this.enqueueDurably(request, entry, {
+        if (isTurnPreparationCancelled(preparation)) {
+          await commitPrompt(true);
+          throw new StoppedBeforeDispatch('Stopped during target setup');
+        }
+        await handBack({
           id: this.#dependencies.createId(),
           request,
           origin,
@@ -9483,6 +10098,14 @@ export class ChatQueueService {
         options.beforeCommit,
       );
       if (persistence) await persistence;
+      if (this.entries.get(chatQueueKey(request)) !== entry) {
+        this.releaseWatcherAuthority(request);
+        return;
+      }
+      if (isTurnPreparationCancelled(preparation)) {
+        await commitPrompt(true);
+        throw new StoppedBeforeDispatch('Stopped during send acceptance');
+      }
       if (acceptance)
         this.#dependencies.reportAgentSendAccepted?.(
           request,
@@ -9494,9 +10117,7 @@ export class ChatQueueService {
         entry.frozenForDeletion === true
       ) {
         this.releaseTurnGate(entry);
-        await this.enqueueDurably(
-          request,
-          entry,
+        await handBack(
           {
             id: this.#dependencies.createId(),
             request,
@@ -9508,11 +10129,7 @@ export class ChatQueueService {
         );
         return;
       }
-      if (entry.discardedForDeletion === true) {
-        this.releaseWatcherAuthority(request);
-        return;
-      }
-      // Recheck the sender and watcher authority before the prompt commits.
+
       if (
         request.agentSent ||
         request.agentSenderProvenance ||
@@ -9521,20 +10138,16 @@ export class ChatQueueService {
         await this.#dependencies.revalidateAgentSenderRequest?.(request);
       if (request.watcherFired && request.watcherDeliveryId)
         await this.assertWatcherIngress(request);
-      // A Stop after this claim is settled by that Stop's own gate release;
-      // the hand-off below inherits the cancel. Releasing here would let a
-      // queued send start before Stop finishes.
-      // Admission is now final: live events, auth and deletion gates have
-      // settled, and this dispatch owns the gate. Queued requests never run
-      // this callback; their prompt event is their first transcript write.
-      // A start-now-only send may write its prompt from here on, so a later
-      // hand-back queues it as any send (CAN-8505).
+      if (isTurnPreparationCancelled(preparation)) {
+        await commitPrompt(true);
+        throw new StoppedBeforeDispatch(
+          'Stopped before the send reached the provider',
+        );
+      }
       this.startNowOnlySubmissions.delete(request);
-      if (beforeImmediateDispatch)
-        await beforeImmediateDispatch({
-          cancelledBeforeDispatch: false,
-          startsTurn: true,
-        });
+      if (beforeImmediateDispatch) await commitPrompt(false);
+      if (isTurnPreparationCancelled(preparation))
+        throw new StoppedBeforeDispatch('Stopped while committing the prompt');
       const dispatchNow = (): ReturnType<
         ChatQueueServiceDependencies['dispatch']
       > =>
@@ -9544,12 +10157,12 @@ export class ChatQueueService {
             origin,
             fromQueue,
             authorization,
-            // Stop reaches a terminal send's last check before it is typed.
             {
               ...withoutPairingCheck(options),
               isStopped: (): boolean => isTurnPreparationCancelled(preparation),
               reportHandoff: (reported: boolean): void => {
                 handoffReported = reported;
+                if (preparation && reported) preparation.handedOff = true;
                 options.reportHandoff?.(reported);
               },
             },
@@ -9564,6 +10177,12 @@ export class ChatQueueService {
               this.#dependencies.revalidateAgentSenderRequest,
             )
           : await dispatchNow();
+      if (
+        outcome &&
+        outcome.kind === 'parked' &&
+        isTurnPreparationCancelled(preparation)
+      )
+        throw new StoppedBeforeDispatch('Stopped before queue hand-back');
       const applied =
         !outcome ||
         (await this.applyDispatchOutcome(
@@ -9573,18 +10192,14 @@ export class ChatQueueService {
           outcome,
           authorization,
           async (committedRowId): Promise<void> => {
-            this.insertQueuedMessage(
-              entry,
-              {
-                id: committedRowId ?? this.#dependencies.createId(),
-                request,
-                origin,
-                enqueuedAtMs: this.#dependencies.now(),
-                ...options,
-              },
-              0,
-            );
-            // D3: a parker's row is durable already; nothing to write.
+            returned = {
+              id: committedRowId ?? this.#dependencies.createId(),
+              request,
+              origin,
+              enqueuedAtMs: this.#dependencies.now(),
+              ...options,
+            };
+            this.insertQueuedMessage(entry, returned, 0);
             if (committedRowId !== undefined) return;
             const persistence = this.broadcast(request, entry);
             if (persistence) await persistence;
@@ -9592,9 +10207,7 @@ export class ChatQueueService {
         ));
       handedOff = applied !== false;
       if (handedOff) this.markDispatchHandedOff(entry, dispatchOwner);
-      // D3: held keeps D for the durable launch; no restore, no success.
       if (applied === 'held') return;
-      // As in a dequeued dispatch: settle a prompt committed before refusal.
       const refused = Boolean(outcome && outcome.kind === 'refused');
       if (!handedOff && !refused) return;
       if (handedOff) this.watcherDispatchSucceeded(request, entry);
@@ -9613,25 +10226,45 @@ export class ChatQueueService {
         currentEntry.frozenForDeletion !== true &&
         currentEntry.discardedForDeletion !== true
       ) {
-        if ((entry.untaggedTerminals ?? 0) === untaggedTerminalsAtStart) {
+        if ((entry.stopReleases ?? 0) === stopReleasesAtStart) {
           entry.reservation = {
             kind: 'stop',
             owner: Symbol('chat-queue-stop'),
           };
         }
-        // Stop can commit before an in-flight acceptance write finishes.
-        // Settle that late prefix while dispatch still owns the queue gate.
         await this.settleCancelledHandoffUntilDurable(
           request,
           entry,
           request.userMessageId,
         );
-        // Stop reached this send before it started; nothing will start it.
         this.removeDispatchOwners(request, entry, { token: dispatchOwner });
       }
     } catch (error) {
-      // A start-now-only send that would have waited (CAN-8505). It left no
-      // row, and a claimed gate was already released where it was refused.
+      if (this.entries.get(chatQueueKey(request)) !== entry) {
+        if (!returned && handoffReported !== true)
+          this.releaseWatcherAuthority(request);
+        throw error;
+      }
+      if (
+        handoffReported !== true &&
+        isTurnPreparationCancelled(preparation) &&
+        entry.discardedForDeletion !== true &&
+        (error instanceof StoppedBeforeDispatch ||
+          (!promptPending &&
+            this.#dependencies.isTurnHeldForBackgroundWorkError?.(error)))
+      ) {
+        if (returned) this.retireStoppedRow(entry, returned);
+        returned = undefined;
+        await this.settleStoppedDispatch(
+          request,
+          entry,
+          dispatchOwner,
+          stopReleasesAtStart,
+        );
+        return;
+      }
+      if (isTurnPreparationCancelled(preparation))
+        this.finishWithdrawal(entry, stopWriteFailure());
       if (error instanceof ChatTurnBusyError) {
         if (entry.discardedForDeletion !== true) {
           this.broadcastBestEffort(request, entry);
@@ -9645,9 +10278,7 @@ export class ChatQueueService {
       ) {
         if (acquiredTurn && entry.reservation?.kind !== 'stop')
           this.releaseTurnGate(entry);
-        await this.enqueueDurably(
-          request,
-          entry,
+        await handBack(
           {
             id: this.#dependencies.createId(),
             request,
@@ -9663,42 +10294,18 @@ export class ChatQueueService {
         this.armHeldWatcherRetry(request, entry);
         return;
       }
-      // Stop cancelled this send before it was typed (CAN-8826): settle it as
-      // a dequeued one would be, untyped and not failed.
+      const heldBeforeHandoff =
+        handoffReported !== true &&
+        this.#dependencies.isTurnHeldForBackgroundWorkError?.(error) === true;
       if (
-        this.#dependencies.isAutoModelRoutingInProgressError?.(error) &&
-        isTurnPreparationCancelled(preparation) &&
-        entry.discardedForDeletion !== true
-      ) {
-        if ((entry.untaggedTerminals ?? 0) === untaggedTerminalsAtStart)
-          entry.reservation = {
-            kind: 'stop',
-            owner: Symbol('chat-queue-stop'),
-          };
-        await this.settleCancelledHandoffUntilDurable(
-          request,
-          entry,
-          request.userMessageId,
-        );
-        this.removeDispatchOwners(request, entry, { token: dispatchOwner });
-        return;
-      }
-      // Generated input skips submit's pre-dispatch hold check, so a direct
-      // send can still be held here, before its turn starts: keep it queued
-      // until the native work ends, as a drained row would be. A send Stop
-      // cancelled during the reuse decision is not kept for a later retry.
-      if (
-        (this.#dependencies.isTurnHeldForBackgroundWorkError?.(error) ??
-          false) &&
+        heldBeforeHandoff &&
         !isTurnPreparationCancelled(preparation) &&
         entry.discardedForDeletion !== true
       ) {
         if (acquiredTurn && entry.reservation?.kind !== 'stop')
           this.releaseTurnGate(entry);
         const rowId = this.#dependencies.createId();
-        await this.enqueueDurably(
-          request,
-          entry,
+        await handBack(
           {
             id: rowId,
             request,
@@ -9707,8 +10314,8 @@ export class ChatQueueService {
             ...options,
           },
           true,
+          !options.canCommit && !request.agentSenderProvenance,
         );
-        // Work ended after the guard: run one fresh guarded dispatch.
         if (!this.markBackgroundWorkHold(request, entry, rowId))
           this.scheduleDrain(request, entry, 0);
         return;
@@ -9733,9 +10340,16 @@ export class ChatQueueService {
             (await this.#dependencies.agentSendTargetReadiness?.(request)) ===
               'pending')
         ) {
-          await this.enqueueDurably(
-            request,
-            entry,
+          if (isTurnPreparationCancelled(preparation)) {
+            await this.settleStoppedDispatch(
+              request,
+              entry,
+              dispatchOwner,
+              stopReleasesAtStart,
+            );
+            return;
+          }
+          await handBack(
             {
               id: this.#dependencies.createId(),
               request,
@@ -9757,15 +10371,11 @@ export class ChatQueueService {
         });
         return;
       }
-      // Rows enqueued while this dispatch was in flight must not strand:
-      // release the gate, publish the corrected state, and drain them.
       if (acquiredTurn && entry.reservation?.kind !== 'stop') {
         this.releaseTurnGate(entry);
       }
       if (entry.discardedForDeletion !== true) {
         const reason = error instanceof Error ? error.message : String(error);
-        // From a reported hand-off on, the provider has the prompt: nothing
-        // here records it as unsent (CAN-9964).
         const unsent = acquiredTurn && handoffReported !== true;
         if (unsent && request.agentSenderProvenance)
           await this.persistRestoredQueueUntilDurable(request, entry, {
@@ -9775,7 +10385,6 @@ export class ChatQueueService {
           });
         else {
           this.broadcastBestEffort(request, entry);
-          // A caller that commits the prompt itself also ends it (CAN-9973).
           if (
             unsent &&
             !beforeImmediateDispatch &&
@@ -9792,36 +10401,61 @@ export class ChatQueueService {
       }
       throw error;
     } finally {
-      if (entry.reservation?.owner === dispatchOwner) delete entry.reservation;
-      // Only an accepted hand-off keeps its D; it then waits for its start.
-      if (!handedOff)
-        this.removeDispatchOwners(request, entry, { token: dispatchOwner });
-      preparation?.finish();
-      entry.dispatchInFlight = false;
-      this.retryHeldSteerRestoresWhenFree(entry);
-      this.schedulePendingGeneratedSteering(entry);
-      // A different client can enqueue while the first send is handing off to
-      // the provider. Publish the released gate so its Steer control does not
-      // stay disabled until another queue mutation or a terminal event.
-      if (
-        this.entries.get(chatQueueKey(request)) === entry &&
-        entry.frozenForDeletion !== true &&
-        entry.discardedForDeletion !== true &&
-        entry.queue.length > 0
-      ) {
-        this.broadcastBestEffort(request, entry, false);
+      let finalized = false;
+      try {
+        if (
+          this.entries.get(chatQueueKey(request)) === entry &&
+          !handedOff &&
+          handoffReported !== true &&
+          isTurnPreparationCancelled(preparation)
+        ) {
+          if (returned) {
+            this.retireStoppedRow(entry, returned);
+            await commitPrompt(true);
+            await this.settleStoppedDispatch(
+              request,
+              entry,
+              dispatchOwner,
+              stopReleasesAtStart,
+            );
+          }
+        }
+        finalized = true;
+      } finally {
+        if (entry.reservation?.owner === dispatchOwner)
+          delete entry.reservation;
+        if (!handedOff)
+          this.removeDispatchOwners(request, entry, { token: dispatchOwner });
+        this.finishWithdrawal(
+          entry,
+          !finalized || entry.frozenForDeletion
+            ? stopWriteFailure()
+            : undefined,
+        );
+        preparation?.finish();
+        entry.dispatchInFlight = false;
+        this.retryHeldSteerRestoresWhenFree(entry);
+        this.schedulePendingGeneratedSteering(entry);
+        if (
+          this.entries.get(chatQueueKey(request)) === entry &&
+          entry.frozenForDeletion !== true &&
+          entry.discardedForDeletion !== true &&
+          entry.queue.length > 0
+        ) {
+          this.broadcastBestEffort(request, entry, false);
+        }
+        if (
+          entry.frozenForDeletion !== true &&
+          entry.discardedForDeletion !== true &&
+          this.getTurnPhase(request, entry) !== 'foreground' &&
+          !entry.recoveryInFlight &&
+          this.nextDispatchableRowIndex(entry) >= 0 &&
+          !entry.drainTimer
+        ) {
+          this.scheduleDrain(request, entry, 0);
+        }
+        this.refreshRestartHold(request);
       }
-      if (
-        entry.frozenForDeletion !== true &&
-        entry.discardedForDeletion !== true &&
-        this.getTurnPhase(request, entry) !== 'foreground' &&
-        !entry.recoveryInFlight &&
-        this.nextDispatchableRowIndex(entry) >= 0 &&
-        !entry.drainTimer
-      ) {
-        this.scheduleDrain(request, entry, 0);
-      }
-      this.refreshRestartHold(request);
     }
   }
 
@@ -9842,7 +10476,6 @@ export class ChatQueueService {
       entry.discardedForDeletion === true ||
       entry.authenticationPause !== undefined ||
       (entry.recoveryInFlight && entry.recoveryOwner !== recoveryOwner) ||
-      // A direct prompt that may still start is not a lost turn (CAN-9965).
       (this.unstartedDirectOwner(target, entry) !== undefined &&
         this.holdsLiveDispatchOwner(target, entry))
     ) {
@@ -9922,12 +10555,6 @@ export class ChatQueueService {
     );
   }
 
-  /**
-   * Takes the queue's recovery guard for one operation. Only the returned
-   * owner releases it: an operation that let go early (Steer at its claim,
-   * Run now before its dispatch) cannot later free a guard a newer operation
-   * took meanwhile (CAN-8967).
-   */
   private acquireRecoveryGuard(
     entry: ChatQueueEntry,
     operation: string,
@@ -9938,11 +10565,40 @@ export class ChatQueueService {
     return owner;
   }
 
-  /** Releases the recovery guard only while `owner` still holds it. */
   private releaseRecoveryGuard(entry: ChatQueueEntry, owner: symbol): void {
     if (entry.recoveryOwner !== owner) return;
     delete entry.recoveryOwner;
     entry.recoveryInFlight = false;
+    this.wakeRecoveryWaiters(entry);
+  }
+
+  private wakeRecoveryWaiters(entry: ChatQueueEntry): void {
+    for (const wake of entry.recoveryWaiters ?? []) wake();
+    delete entry.recoveryWaiters;
+  }
+
+  private waitForRecovery(
+    entry: ChatQueueEntry,
+    save?: Promise<void>,
+    deadline = Date.now() + STOP_WRITE_TIMEOUT_MS,
+  ): Promise<void> {
+    return new Promise<void>((resolve, reject) => {
+      const waiters = (entry.recoveryWaiters ??= new Set());
+      const wake = (): void => {
+        waiters.delete(wake);
+        clearTimeout(timer);
+        resolve();
+      };
+      const timer = setTimeout(
+        () => {
+          waiters.delete(wake);
+          reject(stopWriteFailure());
+        },
+        Math.max(0, deadline - Date.now()),
+      );
+      waiters.add(wake);
+      if (save) void save.then(wake, wake);
+    });
   }
 
   private releaseRecoveryReservation(
@@ -9950,8 +10606,7 @@ export class ChatQueueService {
     recoveryOwner: symbol,
   ): void {
     if (entry.recoveryOwner !== recoveryOwner) return;
-    delete entry.recoveryOwner;
-    entry.recoveryInFlight = false;
+    this.releaseRecoveryGuard(entry, recoveryOwner);
     this.finishRecoveryWait(entry);
     this.schedulePendingGeneratedSteering(entry);
   }
@@ -9994,10 +10649,6 @@ export class ChatQueueService {
     this.retryHeldSteerRestoresWhenFree(entry);
   }
 
-  /**
-   * Once nothing holds the queue, retries the refused steers' restores that
-   * found it held (CAN-8517). Deferred, so the operation ending finishes first.
-   */
   private retryHeldSteerRestoresWhenFree(entry: ChatQueueEntry): void {
     if (!entry.heldSteerRestores) return;
     this.#dependencies.schedule(() => {
@@ -10019,28 +10670,12 @@ export class ChatQueueService {
     }, 0);
   }
 
-  /**
-   * A refused steer's restore found the queue held (CAN-8517). `deferred`: a
-   * deletion fence refused it, so the rollback or the next queue event retries.
-   */
-  noteHeldSteerRestore(target: ChatQueueTarget, deferred = false): void {
-    const entry = this.getOrCreateEntry(target);
-    entry.heldSteerRestores = true;
-    if (!deferred) this.retryHeldSteerRestoresWhenFree(entry);
-  }
-
-  /**
-   * Whether a row's edit hold counts: a local hold always, a remote one only
-   * while its session is live, so a hold a session left can't hold a row
-   * after it ends, whatever path put the row back (CAN-8548).
-   */
   private isEffectivelyLocked(row: HostQueuedMessage | undefined): boolean {
     if (row?.editLocked !== true) return false;
     const owner = row.editLockOwner;
     return owner === undefined || this.liveHoldOwners.has(owner);
   }
 
-  /** The row as the gates and views see it, a dead remote hold left out. */
   private withoutDeadHold(row: HostQueuedMessage): HostQueuedMessage {
     if (row.editLocked !== true || this.isEffectivelyLocked(row)) return row;
     const { editLocked: _dead, ...live } = row;
@@ -10048,7 +10683,6 @@ export class ChatQueueService {
     return live;
   }
 
-  /** A row put back keeps a remote hold only while its session is live. */
   private dropClosedHold(row: HostQueuedMessage): boolean {
     const owner = row.editLockOwner;
     if (owner === undefined || this.liveHoldOwners.has(owner)) return false;
@@ -10064,7 +10698,6 @@ export class ChatQueueService {
     operationEpoch: number,
     recoveryOwner: symbol,
     options: ChatQueueSubmitOptions,
-    /** A start-now-only send writes no row (CAN-8505). */
     startNowOnly: boolean,
   ): Promise<void> {
     entry.recoveryInFlight = true;
@@ -10132,9 +10765,6 @@ export class ChatQueueService {
         this.getTurnPhase(request, entry) !== 'foreground' &&
         entry.queue.length > 0
       ) {
-        // Terminal ingress can release this formerly idless gate while the
-        // recovery reservation is held. A drain timer that ran in that window
-        // stood down, so restart FIFO once this owner has fully unwound.
         this.scheduleDrain(request, entry, 0);
       }
     }
@@ -10153,7 +10783,6 @@ export class ChatQueueService {
     operationEpoch: number,
     recoveryOwner: symbol,
     options: ChatQueueSubmitOptions,
-    /** A start-now-only send writes no row (CAN-8505). */
     startNowOnly: boolean,
   ): Promise<void> {
     if (
@@ -10205,9 +10834,6 @@ export class ChatQueueService {
             this.getTurnPhase(request, entry) !== 'foreground' &&
             entry.queue.length > 0
           ) {
-            // A matching provider terminal can release the gate while durable
-            // enqueue is pending. Its scheduled drain may have observed this
-            // reservation and exited, so re-arm FIFO after our failed enqueue.
             this.scheduleDrain(request, entry, 0);
           }
           throw error;
@@ -10320,8 +10946,6 @@ export class ChatQueueService {
         ) {
           return;
         }
-        // A synthetic terminal that failed to commit cannot release the queue
-        // gate. A later real provider terminal remains responsible for FIFO.
         this.#warn(
           '[chat-queue] Failed to settle interrupted Codex turn before recovery dispatch:',
           error,
@@ -10379,6 +11003,8 @@ export class ChatQueueService {
     entry: ChatQueueEntry,
     message: HostQueuedMessage,
     prepend = false,
+    returnPrompt = false,
+    preparation?: { readonly cancelled: boolean },
   ): Promise<void> {
     for (
       let pending = this.pendingGuardedSave(target);
@@ -10389,6 +11015,7 @@ export class ChatQueueService {
       if (this.entries.get(chatQueueKey(target)) !== entry)
         throw new Error('Chat is closing');
     }
+    if (isTurnPreparationCancelled(preparation)) return;
     const previous = entry.queue[entry.queue.length - 1];
     const combinedParts =
       !prepend && previous
@@ -10420,10 +11047,6 @@ export class ChatQueueService {
       this.markSteeringEligibility(entry);
       return;
     }
-    // A remote send's row is saved only while its pairing holds, and joins
-    // the live queue only once that save commits (CAN-7877). A local source
-    // hold guard (`beforeCommit`) shares the same pre-publish gate without
-    // setting remote-pairing flags on the row.
     const canCommit = message.canCommit;
     const beforeCommit = message.beforeCommit;
     assertChatPairingAuthorized(canCommit);
@@ -10432,18 +11055,17 @@ export class ChatQueueService {
     const insert = (): void =>
       this.insertQueuedMessage(entry, message, undefined, prepend);
     if (!guarded) insert();
-    // A snapshot loaded before dequeue/cancel can finish hydrating afterward.
-    // Remember locally accepted IDs as well as recovered IDs so that stale
-    // snapshot cannot reintroduce a row this live queue already consumed.
     entry.persistedInputIds.add(message.id);
     const acceptance = this.acceptanceMutation(
       message.request,
       'queued',
       message.id,
     );
-    // A guarded row goes live only once its save commits. Hydration leaves
-    // its durable copy to that commit meanwhile, even after a finished read
-    // prunes the id (CAN-8526).
+    const mutation: ChatQueuePersistenceMutation | undefined =
+      acceptance ??
+      (returnPrompt
+        ? { type: 'return-prompt', request: message.request }
+        : undefined);
     if (guarded) {
       (entry.reservedRowIds ??= new Set()).add(message.id);
       (entry.arrivingRowIds ??= new Set()).add(message.id);
@@ -10454,12 +11076,22 @@ export class ChatQueueService {
             target,
             entry,
             this.proposedQueue(entry, insert),
-            acceptance,
+            mutation,
             canCommit,
-            insert,
-            beforeCommit,
+            () => {
+              if (!isTurnPreparationCancelled(preparation)) insert();
+            },
+            preparation
+              ? (): void => {
+                  beforeCommit?.();
+                  if (isTurnPreparationCancelled(preparation))
+                    throw new StoppedBeforeDispatch(
+                      'Stopped before publishing a queued send',
+                    );
+                }
+              : beforeCommit,
           )
-        : this.broadcast(target, entry, acceptance);
+        : this.broadcast(target, entry, mutation);
       if (persistence) await persistence;
       if (acceptance)
         this.#dependencies.reportAgentSendAccepted?.(
@@ -10468,6 +11100,7 @@ export class ChatQueueService {
         );
     } catch (error) {
       entry.persistedInputIds.delete(message.id);
+      if (error instanceof StoppedBeforeDispatch) return;
       if (!guarded) {
         const index = entry.queue.findIndex(
           (candidate) => candidate.id === message.id,
@@ -10493,15 +11126,12 @@ export class ChatQueueService {
     index?: number,
     prepend = false,
   ): void {
-    // A start-now-only send never waits in the queue (CAN-8505).
     if (this.startNowOnlySubmissions.has(message.request))
       throw new ChatTurnBusyError();
     entry.claimedQueueRowIds?.delete(message.id);
     if (index !== undefined) {
       entry.queue.splice(Math.min(index, entry.queue.length), 0, message);
     } else if (prepend) {
-      // The stable sort below keeps a prepended internal row behind every
-      // visible row and ahead of the internal rows that arrived after it.
       entry.queue.unshift(message);
     } else {
       entry.queue.push(message);
@@ -10509,32 +11139,16 @@ export class ChatQueueService {
     prioritizeQueue(entry);
   }
 
-  /**
-   * The chat's pending pairing-checked save (CAN-7877). Queue actions, local
-   * ones included, read and change the queue only once none is pending, so
-   * they start from the queue that save leaves and keep their order behind
-   * it. Callers re-read this in the same tick as their change and wait again
-   * while one is pending: when several actions wait on one save, the first
-   * to resume may start the next checked save, and the others must wait for
-   * that one too. Nothing waits when no remote action is in flight.
-   */
   private pendingGuardedSave(
     target: ChatQueueTarget,
   ): Promise<void> | undefined {
     return this.entries.get(chatQueueKey(target))?.guardedSave;
   }
 
-  /**
-   * Save the chat's queue through its single FIFO writer, then publish it
-   * (CAN-7877). Saves commit in the order their snapshots are taken, so an
-   * older queue never overwrites a newer one. While a pairing-checked save is
-   * pending, a save asked for takes its snapshot once that one settles, so it
-   * includes the change if it committed. Saves keep their batching and count.
-   */
   private broadcast(
     target: ChatQueueTarget,
     entry: ChatQueueEntry,
-    mutation?: ChatQueuePersistenceMutation,
+    mutation?: QueueSave,
     beforePublish?: () => void,
   ): void | Promise<void> {
     return entry.guardedSave
@@ -10545,7 +11159,7 @@ export class ChatQueueService {
   private async saveAfterGuardedSaves(
     target: ChatQueueTarget,
     entry: ChatQueueEntry,
-    mutation: ChatQueuePersistenceMutation | undefined,
+    mutation: QueueSave | undefined,
     beforePublish?: () => void,
   ): Promise<void> {
     entry.pendingQueuePersistenceCount =
@@ -10558,19 +11172,11 @@ export class ChatQueueService {
     }
   }
 
-  /**
-   * Save a remote action's change through the queue writer (CAN-7877). The
-   * save is taken from `proposed`, a copy of the queue with the change made,
-   * and checks the pairing at the write boundary. `apply` makes the change in
-   * memory only once the save commits, before it settles. A refused or failed
-   * save leaves memory as it was, so nothing ever reads a change the check
-   * refuses. Callers must not change the live queue first.
-   */
   private commitGuarded(
     target: ChatQueueTarget,
     entry: ChatQueueEntry,
     proposed: HostQueuedMessage[],
-    mutation: ChatQueuePersistenceMutation | undefined,
+    mutation: QueueSave | undefined,
     canCommit: ChatPairingCheck | undefined,
     apply: () => void,
     beforeCommit?: ChatSendBeforeCommitCheck,
@@ -10591,7 +11197,6 @@ export class ChatQueueService {
         this.getTurnPhase(target, entry),
       );
     };
-    // The snapshot is taken synchronously, so no other code sees `proposed`.
     const live = entry.queue;
     entry.queue = proposed;
     const beforePublish =
@@ -10609,6 +11214,8 @@ export class ChatQueueService {
         mutation,
         beforePublish,
         committed,
+        canCommit?.confirm &&
+          ((): Promise<void> => confirmChatPairing(canCommit)),
       );
     } catch (error) {
       settle();
@@ -10621,13 +11228,10 @@ export class ChatQueueService {
       settle();
       return;
     }
-    // Registered before the caller awaits `save`, so the caller's own
-    // continuation runs before the actions waiting on this save resume.
     void save.then(settle, settle);
     return save;
   }
 
-  /** The queue as `change` would leave it, built on a copy (CAN-7877). */
   private proposedQueue(
     entry: ChatQueueEntry,
     change: () => void,
@@ -10645,27 +11249,33 @@ export class ChatQueueService {
   private saveSnapshot(
     target: ChatQueueTarget,
     entry: ChatQueueEntry,
-    mutation: ChatQueuePersistenceMutation | undefined,
+    save: QueueSave | undefined,
     beforePublish?: () => void,
-    /**
-     * Makes this a pairing-checked save of a proposed queue: it runs once the
-     * save commits, and publishes in place of the save's own publication.
-     */
     onCommitted?: () => void,
+    preparePublish?: () => Promise<void>,
   ): void | Promise<void> {
+    const mutation =
+      save === 'edit-lease'
+        ? undefined
+        : save?.type === 'dispatch-restore'
+          ? save.mutation
+          : save;
     let holdsPosition: () => void = () => undefined;
     const position = new Promise<void>((resolve) => {
       holdsPosition = resolve;
     });
     const write: ChatQueuePersistenceWrite = {
+      ...(save === 'edit-lease' && { editLease: true as const }),
+      ...(save !== 'edit-lease' &&
+        save?.type === 'dispatch-restore' && {
+          onStoppedRestore: save.stopped,
+        }),
       after: entry.commitTail ?? SETTLED,
       onQueued: holdsPosition,
       ...(beforePublish ? { beforePublish } : {}),
+      ...(preparePublish ? { preparePublish } : {}),
     };
     if (onCommitted) {
-      // A proposed queue leaves the published revision and its pending saves
-      // alone, so a refusal publishes nothing and drops no other save's
-      // publication (CAN-7877).
       entry.commitTail = position;
       let proposed: void | Promise<void>;
       try {
@@ -10752,7 +11362,6 @@ export class ChatQueueService {
     );
   }
 
-  /** The durable queue snapshot: ids, rows, a steer's unclaimed row and the in-flight row. */
   private persistSnapshot(
     target: ChatQueueTarget,
     entry: ChatQueueEntry,
@@ -10760,6 +11369,13 @@ export class ChatQueueService {
     write: ChatQueuePersistenceWrite,
   ): void | Promise<void> {
     const queue = durableQueue(entry);
+    const authenticationPause = this.savedAuthenticationPauseOf(target);
+    const movedMessages = [
+      ...queue,
+      ...(entry.dispatching ? [entry.dispatching] : []),
+    ].flatMap(({ id, movedFrom = [] }) =>
+      movedFrom.map((move) => ({ ...move, toRowId: id })),
+    );
     return this.#dependencies.persistRuntime(
       target,
       queue.map((message) => message.id),
@@ -10784,8 +11400,8 @@ export class ChatQueueService {
           ...(rowRevision !== undefined && rowRevision > 1
             ? { revision: rowRevision }
             : {}),
-          ...(entry.authenticationPause
-            ? { authenticationAttemptId: entry.authenticationPause }
+          ...(authenticationPause
+            ? { authenticationAttemptId: authenticationPause }
             : {}),
         }),
       ),
@@ -10806,12 +11422,12 @@ export class ChatQueueService {
             entry.dispatching.revision > 1
               ? { revision: entry.dispatching.revision }
               : {}),
-            ...(entry.authenticationPause
-              ? { authenticationAttemptId: entry.authenticationPause }
+            ...(authenticationPause
+              ? { authenticationAttemptId: authenticationPause }
               : {}),
           }
         : undefined,
-      write,
+      movedMessages.length > 0 ? { ...write, movedMessages } : write,
     );
   }
 
@@ -10819,8 +11435,9 @@ export class ChatQueueService {
     target: ChatQueueTarget,
     entry: ChatQueueEntry,
     persist = true,
-    /** Called once the write settles, whether it commits or fails. */
     settled?: () => void,
+    lease?: 'edit-lease',
+    failed?: () => void,
   ): void {
     let pending: Promise<void> | undefined;
     try {
@@ -10836,9 +11453,10 @@ export class ChatQueueService {
         );
         return;
       }
-      const persistence = this.broadcast(target, entry);
+      const persistence = this.broadcast(target, entry, lease);
       if (persistence) {
         pending = persistence.catch((error: unknown) => {
+          failed?.();
           this.#warn(
             '[chat-queue] Refusing to broadcast queue state before canonical persistence:',
             error,
@@ -10846,6 +11464,7 @@ export class ChatQueueService {
         });
       }
     } catch (error) {
+      failed?.();
       this.#warn(
         '[chat-queue] Refusing to broadcast queue state before canonical persistence:',
         error,

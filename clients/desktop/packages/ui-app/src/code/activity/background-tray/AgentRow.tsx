@@ -34,52 +34,32 @@ import { CappedRegion } from './drawer-layout';
 import { DrawerRow, InspectorOpenAction, InspectorSection } from './DrawerRow';
 import { DrawerRowPresentationContext } from './drawer-presentation';
 
-/** Which provider runs a background subagent. */
 export type BackgroundTrayAgentKind = 'claude' | 'codex' | 'delegate';
 
-/** One tool call of an agent, as its host recorded it. */
 export interface BackgroundTrayAgentStep {
   readonly id: string;
   readonly toolName: string;
   readonly input: string;
 }
 
-/** A background subagent, as the drawer lists it (D6). */
 export interface BackgroundTrayAgent {
-  /**
-   * Stable within a chat: `claude:<toolUseId>`, `codex:<agentBlockId>` or
-   * `managed:<delegationId>`.
-   */
   readonly id: string;
   readonly kind: BackgroundTrayAgentKind;
   readonly title: string;
   readonly status: SubagentStatus;
-  /** What it is doing now, when the host knows more than its last step. */
   readonly activity: string | null;
-  /** Epoch ms. */
   readonly startedAt: number | null;
-  /** Its tool calls, newest last, at most `AGENT_STEP_LIMIT`. */
   readonly steps: readonly BackgroundTrayAgentStep[];
   readonly prompt: string | null;
-  /** Harness and model, one quiet line. */
   readonly meta: string | null;
-  /**
-   * The background task the provider runs it as (a Claude background
-   * agent): the drawer lists the agent once, and stops it through that task.
-   */
   readonly taskId: string | null;
-  /** Whether the host stops it itself (`onStopAgent`); delegates only. */
   readonly canStop: boolean;
-  /** Where Open chat goes; absent where the host cannot open its chat. */
   readonly target: SubagentChatTarget | null;
-  /** A delegate whose Stop also ends live tasks it started. */
   readonly stopsDescendants?: boolean;
 }
 
-/** The most steps an agent row carries: the newest ones. */
 export const AGENT_STEP_LIMIT = 20;
 
-/** A live delegate's status: queued until it starts, then running or waiting on an approval. */
 export function delegateAgentStatus(
   snapshot: Pick<AgentDelegationSnapshot, 'status' | 'approvalPending'>,
 ): SubagentStatus {
@@ -87,7 +67,6 @@ export function delegateAgentStatus(
   return snapshot.approvalPending === true ? 'approval' : 'running';
 }
 
-/** A delegate's meta line, as both hosts show it: `Delegate · <model>`. */
 export function delegateAgentMeta(snapshot: AgentDelegationSnapshot): string {
   const route = snapshot.routeSnapshot;
   const model =
@@ -99,11 +78,6 @@ export function delegateAgentMeta(snapshot: AgentDelegationSnapshot): string {
   return model ? `Delegate · ${model}` : 'Delegate';
 }
 
-/**
- * A queued or running delegate as both hosts' drawers list it. Each host
- * passes what its transcript holds (when the delegate started and its
- * steps) and whether it stops delegates itself (`delegationStop`).
- */
 export function delegateTrayAgent(
   delegation: AgentDelegationSnapshot & {
     readonly description: string;
@@ -134,15 +108,10 @@ export function delegateTrayAgent(
   };
 }
 
-/** The step label hosts and rows share, from the transcript's tool display. */
 function stepLabel(step: BackgroundTrayAgentStep): ReactNode {
   return getToolDisplayInfo(step.toolName, step.input).label;
 }
 
-/**
- * What the agent is doing now: its activity, else its newest step; never a
- * repeat of its name (a task's first progress line is its description).
- */
 function agentActivity(agent: BackgroundTrayAgent): ReactNode {
   if (agent.activity && agent.activity !== agent.title) return agent.activity;
   const step = agent.steps[agent.steps.length - 1];
@@ -215,7 +184,6 @@ function AgentInspector({
   );
 }
 
-/** A delegate's Stop: `Stopping…` until the host settles the request. */
 function DelegateStop({
   agent,
   onStop,
@@ -225,7 +193,6 @@ function DelegateStop({
 }): JSX.Element {
   const presentation = useContext(DrawerRowPresentationContext);
   const [stopping, setStopping] = useState(false);
-  // Guards a second press before the first one re-renders the button.
   const sent = useRef(false);
   return (
     <TaskStopButton
@@ -234,8 +201,6 @@ function DelegateStop({
         if (sent.current) return;
         sent.current = true;
         setStopping(true);
-        // A refused stop lets the user try again; an accepted one waits for
-        // the delegate to leave the drawer.
         const settle = (accepted: boolean): void => {
           if (accepted) return;
           sent.current = false;
@@ -258,7 +223,6 @@ function DelegateStop({
 
 export interface AgentRowProps {
   readonly agent: BackgroundTrayAgent;
-  /** The agent's own background task, when the host merged one into it. */
   readonly task: BackgroundTask | undefined;
   readonly taskActions?: BackgroundTaskHostActions;
   readonly now: number;
@@ -270,11 +234,6 @@ export interface AgentRowProps {
   readonly topInset: number;
 }
 
-/**
- * A background subagent's row and inspector (D6): its status, what it is
- * doing now, elapsed time and Stop; the inspector adds its steps, harness and
- * model, and Open chat. Codex native children have no Stop (turn-state D10).
- */
 export function AgentRow({
   agent,
   task,
@@ -300,8 +259,6 @@ export function AgentRow({
   const target = agent.target;
   const action =
     taskStopTarget !== null ? (
-      // Generic: replay records attributes, and the title is conversation
-      // content (only its text element is blocked).
       <TaskStopAction
         target={taskStopTarget}
         live
@@ -339,8 +296,6 @@ export function AgentRow({
     <DrawerRow
       rowKey={`agent:${agent.id}`}
       testId="background-tray-agent"
-      // Running: the agent glyph and a shimmering name; queued or waiting on
-      // an approval, its status.
       glyph={
         agent.status === 'running' ? (
           <AgentIcon size={14} aria-hidden="true" />
@@ -349,7 +304,6 @@ export function AgentRow({
         )
       }
       running={agent.status === 'running'}
-      // Agent descriptions come from the conversation.
       name={<span className={REPLAY_BLOCK_CLASS}>{agent.title}</span>}
       detail={
         activity === null ? undefined : (

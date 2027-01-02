@@ -16,25 +16,12 @@ import {
 } from '@/lib/timeSlotOptions';
 
 interface ScheduleMessageModalProps {
-  /** When editing an existing schedule, the current ISO runAt to seed fields. */
   initialRunAt?: string;
   onCancel: () => void;
-  /** Receives the chosen one-time send time as an ISO 8601 string. */
   onSave: (runAtIso: string) => void;
-  /**
-   * Document the dialog opens in. Defaults to the ambient `document`. The composer
-   * passes the document that owns it so the modal opens in the correct window
-   * when the chat has been popped out to an aux panel window.
-   */
   ownerDocument?: Document;
 }
 
-/**
- * Minimal centered modal for staging a one-time scheduled send. Defaults to
- * the first quarter hour at least five minutes away. The composer owns
- * persistence; this modal only validates and hands back an ISO future-local
- * time.
- */
 export function ScheduleMessageModal({
   initialRunAt,
   onCancel,
@@ -53,15 +40,12 @@ export function ScheduleMessageModal({
 
   const [date, setDate] = useState(defaults.date);
   const [time, setTime] = useState(defaults.time);
-  // The validation message and the field it is about: an empty date is the
-  // date's problem; any other past or missing time shows under Time.
   const [error, setError] = useState<{
     readonly field: 'date' | 'time';
     readonly message: string;
   } | null>(null);
 
   const today = toIsoDateValue(new Date());
-  // Earlier today has passed: those slots stay listed but can't be chosen.
   const passed = passedTimeOn(date);
   const timeOptions = useMemo(
     (): SelectOption[] =>
@@ -88,8 +72,6 @@ export function ScheduleMessageModal({
     onSave(candidate.toISOString());
   }, [date, time, onSave]);
 
-  // DialogModal registers as an overlay while mounted, so it takes Escape
-  // ahead of the composer's cancel-turn shortcut.
   return (
     <DialogModal
       onClose={onCancel}

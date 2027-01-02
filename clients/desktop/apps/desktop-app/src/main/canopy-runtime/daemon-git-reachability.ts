@@ -5,9 +5,12 @@ import {
   DAEMON_LEASE_REQUIRED_MESSAGE,
 } from '@canopy/core-runtime/runtime/errors';
 import type { BackgroundServiceUnreachableReason } from '@canopy/desktop-shared/lib/background-service-status';
+import { classifyError } from '@canopy/protocol/app-errors/classification';
 import {
   BranchListRevisionMismatch,
+  branchListUnavailable,
   CHANGED_FILES,
+  daemonGitUnavailable,
   untilAborted,
   type DaemonGitQueryClient,
   type DaemonGitRoute,
@@ -20,26 +23,19 @@ import type {
   WorkerGitExecutableGetResult,
   WorkerGitRemoteGetResult,
 } from '@canopy/protocol/canopy-core';
+import { isReadLeaseLost } from './daemon-read-lease';
 import { daemonUnreachableReason } from './electron-daemon-connection';
 import type { DaemonRouteReason } from './daemon-route-telemetry';
 
-/**
- * A selected window Git read fails closed during a daemon outage (CAN-9913).
- * Watch the inputs before the route normalizes transport errors. Only a
- * reached daemon's revision or diff limitations can trigger a local retry.
- */
 export interface DaemonGitReachability {
-  /** Includes the W5 restart window. */
   readonly isLatched: () => boolean;
-  /** Report the loss to the shared health service without replaying the read. */
   readonly noteFallback: (reason: BackgroundServiceUnreachableReason) => void;
 }
 
-/** The route inputs this layer watches. */
 export interface DaemonGitRouteInputs {
   readonly hostContext: DaemonGitRouteOptions['hostContext'];
   readonly connections: DaemonGitRouteOptions['connections'];
-  readonly repositoryPath: NonNullable<DaemonGitRouteOptions['repositoryPath']>;
+  readonly repositoryPath: DaemonGitRouteOptions['repositoryPath'];
 }
 
 export interface ReachableDaemonGitRouteOptions {
@@ -47,16 +43,14 @@ export interface ReachableDaemonGitRouteOptions {
   readonly reachability: DaemonGitReachability;
   readonly createRoute: (inputs: DaemonGitRouteInputs) => DaemonGitRoute;
   readonly record: (reason: DaemonRouteReason<'git_reads'>) => void;
-  /** This app's build, compared with the attached daemon's `buildVersion`; unknown never skews. */
   readonly appVersion: string | undefined;
 }
 
 interface Attempt {
-  /** The route took its first daemon step: it selected the daemon. */
   selected: boolean;
   outage: BackgroundServiceUnreachableReason | 'latched' | 'lease' | null;
+  mayHaveWritten: boolean;
   client: { readonly signal: AbortSignal } | null;
-  /** A reached daemon answered with a refusal. */
   answered: boolean;
   result: boolean;
   compatibility:
@@ -67,27 +61,13 @@ interface Attempt {
     | null;
 }
 
-/** Only these reads support an older daemon refusing the requested revision. */
 const VERSIONED_READS: ReadonlySet<string> = new Set([
   'worker.git.diff.get',
   'worker.git.mergeBase.get',
   'worker.git.branch.publication.get',
-  // An older build refuses revision 2's `revision` (CAN-9905).
   'worker.git.executable.get',
 ]);
 
-function unavailable(): CanopyOperationError {
-  return new CanopyOperationError({
-    kind: 'unavailable',
-    code: 'worker.git.daemonUnavailable',
-    message:
-      "The app's background service is unavailable. Try again in a moment.",
-    retry: { kind: 'same_request' },
-    details: { effects: 'none' },
-  });
-}
-
-/** The caller, its document or a deadline ended it: never a fallback. */
 function endedByCaller(error: unknown): boolean {
   return (
     error instanceof CanopyOperationError &&
@@ -96,7 +76,6 @@ function endedByCaller(error: unknown): boolean {
   );
 }
 
-/** One daemon instance: a restarted daemon has a new epoch. */
 function instanceOf(client: DaemonGitQueryClient): string | null {
   return client.identity
     ? `${client.identity.runtimeId}\0${client.identity.daemonEpoch}`
@@ -119,7 +98,6 @@ function isLeaseRefusal(error: unknown): boolean {
   );
 }
 
-/** Revision 3's answer cap refusal (worker-git-diff.ts tooLarge), which has no code. */
 function overAnswerCap(error: unknown): boolean {
   const payload = payloadOf(error);
   return (
@@ -129,10 +107,6 @@ function overAnswerCap(error: unknown): boolean {
   );
 }
 
-/**
- * An older build rejects revision 3 at schema validation (`invalid_argument`)
- * or as unserved (`capability_unavailable`); the same build never does.
- */
 function refusesThisRevision(
   client: DaemonGitQueryClient,
   error: unknown,
@@ -143,12 +117,10 @@ function refusesThisRevision(
     (kind === 'invalid_argument' || kind === 'capability_unavailable') &&
     appVersion !== undefined &&
     client.identity !== undefined &&
-    // shortcut: builds with the same CANOPY_VERSION (dev builds) still match; compare a build id once CANOPY_BUILD_ID is set and carried in the handshake
     client.identity.buildVersion !== appVersion
   );
 }
 
-/** A revision-3 answer holding a read that ended with no exit code. */
 function hasUnfinishedRead(result: unknown): boolean {
   const reads: unknown = Reflect.get(Object(result), 'reads');
   return ['nameStatus', 'numstat', 'untracked', 'unmerged'].some((key) => {
@@ -165,12 +137,9 @@ export function createReachableDaemonGitRoute(
 ): DaemonGitRoute {
   const { inputs, reachability, record, appVersion } = options;
   const attempts = new AsyncLocalStorage<Attempt>();
-  // Cache revision refusals per operation until the daemon restarts.
   const skewedReads = new Set<string>();
 
   const watched: DaemonGitRouteInputs = {
-    // Resolving a checkout and its hint is still admission. A Windows list
-    // that needs interactive authentication can stay local before this point.
     repositoryPath: inputs.repositoryPath,
     hostContext: async () => {
       const attempt = attempts.getStore();
@@ -178,7 +147,7 @@ export function createReachableDaemonGitRoute(
         attempt.selected = true;
         if (reachability.isLatched()) {
           attempt.outage = 'latched';
-          throw unavailable();
+          throw daemonGitUnavailable();
         }
       }
       try {
@@ -193,8 +162,6 @@ export function createReachableDaemonGitRoute(
         const attempt = attempts.getStore();
         let client: DaemonGitQueryClient;
         try {
-          // A reconnecting session's getter throws while its lease is
-          // replaced: as unreachable as a failed attach.
           ({ client } = await inputs.connections().get(caller, owner));
         } catch (error) {
           const reason =
@@ -235,8 +202,10 @@ export function createReachableDaemonGitRoute(
               } catch (error) {
                 if (client.signal.aborted) throw error;
                 attempt.answered = true;
-                if (isLeaseRefusal(error)) {
+                if (isReadLeaseLost(error)) {
                   attempt.outage = 'lease';
+                  attempt.mayHaveWritten =
+                    name === 'worker.git.branch.list' && !isLeaseRefusal(error);
                 } else if (
                   key !== null &&
                   refusesThisRevision(client, error, appVersion)
@@ -268,6 +237,7 @@ export function createReachableDaemonGitRoute(
     const attempt: Attempt = {
       selected: false,
       outage: null,
+      mayHaveWritten: false,
       client: null,
       answered: false,
       result: false,
@@ -282,14 +252,17 @@ export function createReachableDaemonGitRoute(
         if (!attempt.selected) throw error;
         if (attempt.outage === 'latched' || attempt.outage === 'lease') {
           record(attempt.outage === 'latched' ? 'latched' : 'refused');
-          throw unavailable();
+          throw attempt.mayHaveWritten
+            ? classifyError(
+                branchListUnavailable(),
+                'external.service_unavailable',
+              )
+            : daemonGitUnavailable();
         }
         if (error instanceof BranchListRevisionMismatch) {
           record('version_skew');
           throw error;
         }
-        // A setup timeout is tagged. A caller deadline or cancellation
-        // must survive even if the session closes at the same time.
         const reason =
           attempt.outage ??
           (!attempt.result &&
@@ -301,7 +274,7 @@ export function createReachableDaemonGitRoute(
         if (reason) {
           reachability.noteFallback(reason);
           record(reason === 'host_unavailable' ? reason : 'unreachable');
-          throw unavailable();
+          throw daemonGitUnavailable();
         }
         if (compatibleRead && attempt.compatibility && !endedByCaller(error)) {
           record(attempt.compatibility);
@@ -314,9 +287,6 @@ export function createReachableDaemonGitRoute(
   };
 
   return {
-    // CAN-9912 (Ruling 18:45): an admitted branch list never reads in
-    // process; latch, W5 handoff, host or attach failure and an unanswered
-    // connection loss refuse typed and retryable.
     branchList: (params, context, request, direct) =>
       guarded(() => route.branchList(params, context, request, direct)),
     worktreeHealth: (params, context, request, direct, settle) =>
@@ -325,8 +295,6 @@ export function createReachableDaemonGitRoute(
       ),
     changeSet: (params, repoPath, context, request, direct) => {
       const owner = request.owner ?? route.ownerFor(request.sender);
-      // After a refusal the in-process read is bounded by navigation, not the
-      // deadline, as the unrouted read is: a slow large repository still lists.
       const ended = AbortSignal.any([
         owner,
         ...(context.signal ? [context.signal] : []),

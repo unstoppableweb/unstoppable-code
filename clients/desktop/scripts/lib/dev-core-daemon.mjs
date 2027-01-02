@@ -1,16 +1,6 @@
-/**
- * Keeps the development core daemon current for dev runs (GA5, CAN-5540).
- * Unpackaged Electron launches `dist/core-daemon/<name>` through the
- * owned-child addon under `.cache/native-owned-child/<platform>-<arch>/`
- * (`electron-daemon-host.ts`); neither exists until something builds it.
- * `build` mode rebuilds whichever one is missing or no longer matches its
- * source record (scripts/lib/core-daemon-sources.mjs) and refuses when a
- * build fails; `check` mode only reports. `watchDevCoreDaemon` reports
- * inputs edited while dev runs. Only macOS, Windows and Linux (CAN-4966) can
- * launch the daemon, so other hosts build nothing.
- */
 import {
   readCloudBaseUrlForBundle,
+  readLaunchDarklyClientSideIdForBundle,
   readLocalOnlyBuildEnv,
   readSelfHostBuildEnv,
 } from './local-only-build-env.mjs';
@@ -38,8 +28,12 @@ import { loadBrand } from '../brand/load-brand.mjs';
 import { acquireDirectoryLock } from './directory-lock.mjs';
 import { daemonBuildIdentity } from './check-migration-role-package.mjs';
 import {
-  CODE_GRAPH_RUNTIME_MODULES,
+  COPILOT_SDK_RUNTIME_MODULES,
   DAEMON_BUNDLED_PIPELINES_DIRECTORY,
+  NONO_BINARY_PATH,
+  SPEECH_RUNTIME_MODULES,
+  STAGED_RUNTIME_MODULES,
+  STAGED_RUNTIME_ROOTS,
 } from '../../packages/core-platform/src/execution-host/daemon-payload.ts';
 import {
   checkSourcesRecord,
@@ -49,7 +43,7 @@ import {
   writeSourcesRecord,
 } from './core-daemon-sources.mjs';
 import { walkOwnedReleaseTree } from './cli-release-paths.mjs';
-import { isSourceMapFile } from './code-graph-runtime-staging.mjs';
+import { stagedRuntimeFilter } from './staged-runtime-subset.mjs';
 import {
   formatPinnedDiagnostic,
   sanitizeDiagnosticText,
@@ -66,8 +60,6 @@ const OWNED_CHILD_NATIVE = join(
 );
 const OWNED_CHILD_SCRIPT = join('scripts', 'build-owned-child.mjs');
 const CORE_DAEMON_SCRIPT = join('scripts', 'build-core-daemon.mjs');
-// A build takes minutes; a lock held past the stale limit is a hung or
-// killed build whose pid was reused, and the wait gives up after that.
 const BUILD_LOCK_GRACE_MS = 30_000;
 const BUILD_LOCK_STALE_MS = 15 * 60_000;
 const BUILD_LOCK_TIMEOUT_MS = 20 * 60_000;
@@ -76,7 +68,6 @@ function daemonReleaseFlavor(env) {
   return env.CANOPY_RELEASE_FLAVOR ?? 'stable';
 }
 
-/** Secure-folder build selection is independent of migration eligibility. */
 export function daemonSecureDirectoryDefines({ brand, env = process.env }) {
   return {
     __CANOPY_DAEMON_DATA_DIR_NAMES__: JSON.stringify(
@@ -89,11 +80,6 @@ export function daemonSecureDirectoryDefines({ brand, env = process.env }) {
   };
 }
 
-/**
- * The Ollama build gate baked into the daemon bundle (CAN-9909): on unless
- * CANOPY_OLLAMA_ENABLED is set to something other than 1/true/yes/on. Keep in
- * step with the `__CANOPY_OLLAMA_ENABLED__` define in build-core-daemon.mjs.
- */
 function readDaemonOllamaEnabled(env = process.env) {
   return env.CANOPY_OLLAMA_ENABLED === undefined
     ? true
@@ -102,17 +88,25 @@ function readDaemonOllamaEnabled(env = process.env) {
       );
 }
 
-/** What a daemon build is for, beyond its inputs. */
+export function readDaemonLaunchDarklyClientSideId(env = process.env) {
+  return env.CANOPY_E2E_BUILD === '1'
+    ? ''
+    : readLaunchDarklyClientSideIdForBundle(env);
+}
+
 export function coreDaemonFacts({
   identity,
+  root,
   env = process.env,
   node = process.version,
   platform = process.platform,
   arch = process.arch,
   packageJson,
 }) {
+  if (!root) throw new TypeError('coreDaemonFacts requires a repository root');
   const cloud = readCloudBaseUrlForBundle(env);
   const pin = packageJson?.['cli-node'];
+  const launchDarkly = readDaemonLaunchDarklyClientSideId(env);
   return {
     node,
     platform,
@@ -120,16 +114,32 @@ export function coreDaemonFacts({
     identity: { ...identity },
     releaseFlavor: daemonReleaseFlavor(env),
     secureStorageLayout: 'nested-v1',
-    // Every profile bakes in its Cloud endpoint. In ordinary development
-    // builds fingerprint the input without recording a raw environment URL.
+    ...(platform === 'linux' || platform === 'darwin'
+      ? {
+          pinnedNono: existsSync(
+            join(
+              root,
+              '.cache',
+              'bin',
+              `${platform}-${arch}`,
+              NONO_BINARY_PATH,
+            ),
+          ),
+        }
+      : {}),
     ...(readLocalOnlyBuildEnv(env) ? { localOnlyBuild: true } : {}),
     ...(readSelfHostBuildEnv(env)
       ? { selfHostBuild: true, cloudOrigin: cloud }
       : cloud
         ? { cloudBaseUrlHash: createHash('sha256').update(cloud).digest('hex') }
         : {}),
-    // CAN-9909: the bundle bakes the Ollama gate into provider platform
-    // support, so turning it off must rebuild. Recorded only when off.
+    ...(launchDarkly
+      ? {
+          launchDarklyHash: createHash('sha256')
+            .update(launchDarkly)
+            .digest('hex'),
+        }
+      : {}),
     ...(readDaemonOllamaEnabled(env) ? {} : { ollamaEnabled: false }),
     ...(platform === 'win32' && arch === 'arm64' && packageJson
       ? {
@@ -150,8 +160,7 @@ const ARM64_RUNTIME_TREES = Object.freeze([
   PIPELINES_OUT,
   'node-pty',
   'execution-hosts',
-  'resources/code-graph',
-  ...CODE_GRAPH_RUNTIME_MODULES.map((mod) => `node_modules/${mod}`),
+  ...STAGED_RUNTIME_ROOTS,
 ]);
 
 function listPipelineFiles(anchorRoot, baseDir, label) {
@@ -161,15 +170,16 @@ function listPipelineFiles(anchorRoot, baseDir, label) {
     .sort();
 }
 
-function collectCodeGraphModuleFiles(root, mod) {
+function collectRuntimeModuleFiles(root, mod) {
   const pkgDir = join(root, 'node_modules', ...mod.split('/'));
   if (!existsSync(pkgDir)) return [];
   const realRoot = realpathSync(pkgDir);
+  const staged = stagedRuntimeFilter(mod, realRoot);
   const files = [];
   const walk = (cur) => {
     for (const entry of readdirSync(cur, { withFileTypes: true })) {
       const full = join(cur, entry.name);
-      if (isSourceMapFile(full)) continue;
+      if (!staged(full)) continue;
       if (entry.isDirectory()) walk(full);
       else if (entry.isFile())
         files.push(join(pkgDir, relative(realRoot, full)));
@@ -184,9 +194,7 @@ function sanitizeHostMsg(root, message) {
   let real = root;
   try {
     real = realpathSync(root);
-  } catch {
-    // Keep lexical root when realpath is unavailable.
-  }
+  } catch {}
   const prefixes = [
     ...new Set([root, real].flatMap((d) => [d, d.split(sep).join('/')])),
   ]
@@ -205,7 +213,6 @@ function sanitizeHostMsg(root, message) {
   return sanitizeDiagnosticText(out);
 }
 
-/** The non-bundled inputs a host daemon build stages or reads. */
 export function coreDaemonStaticInputs({
   root,
   brandId,
@@ -216,9 +223,7 @@ export function coreDaemonStaticInputs({
     filesUnder(join(root, 'packages', 'core-platform', 'native', name));
   return [
     join(root, 'brands', brandId, 'brand.json'),
-    ...filesUnder(
-      join(root, 'packages', 'desktop-shared', 'resources', 'code-graph'),
-    ),
+    ...(platform === 'linux' ? native('local-sandbox-exec') : []),
     ...(platform === 'win32' && arch === 'arm64'
       ? listPipelineFiles(
           root,
@@ -226,17 +231,15 @@ export function coreDaemonStaticInputs({
           'bundled pipeline sources',
         )
       : []),
-    // The packages the build copies or builds from, as it resolves them.
-    ...[...CODE_GRAPH_RUNTIME_MODULES, 'node-pty'].map((name) =>
+    ...[...STAGED_RUNTIME_MODULES, 'node-pty'].map((name) =>
       join(root, 'node_modules', name, 'package.json'),
     ),
-    // Staging copies this JavaScript without bundling it. Same-version pnpm
-    // patches must invalidate the daemon even when package.json is unchanged.
     ...filesUnder(join(root, 'node_modules', 'node-pty', 'lib')).filter(
       (path) => path.endsWith('.js') && !path.endsWith('.test.js'),
     ),
-    // Native node-pty rebuilds from binding.gyp, src/, and deps/ on Windows,
-    // stages LICENSE, and copies CODE_GRAPH_RUNTIME_MODULES without .map files.
+    ...[...COPILOT_SDK_RUNTIME_MODULES, ...SPEECH_RUNTIME_MODULES].flatMap(
+      (mod) => collectRuntimeModuleFiles(root, mod),
+    ),
     ...(platform === 'win32' && arch === 'arm64'
       ? [
           join(root, 'node_modules', 'node-pty', 'binding.gyp'),
@@ -247,12 +250,8 @@ export function coreDaemonStaticInputs({
           ...(existsSync(join(root, 'node_modules', 'node-pty', 'deps'))
             ? filesUnder(join(root, 'node_modules', 'node-pty', 'deps'))
             : []),
-          ...CODE_GRAPH_RUNTIME_MODULES.flatMap((mod) =>
-            collectCodeGraphModuleFiles(root, mod),
-          ),
         ]
       : []),
-    // Windows host builds also stage the W5 worker's owned-child addon.
     ...(platform === 'win32'
       ? [
           ...native('windows-pipe'),
@@ -274,7 +273,6 @@ function ownedChildInputs(root) {
   ];
 }
 
-/** The unpackaged lookup paths `createElectronDaemonHost` resolves. */
 export function devCoreDaemonPaths({ root, brand, platform, arch }) {
   return {
     executable: resolve(
@@ -293,6 +291,85 @@ export function devCoreDaemonPaths({ root, brand, platform, arch }) {
   };
 }
 
+function runtimeModuleMembershipReason(root, record, modules, label) {
+  for (const mod of modules) {
+    const prefix = `node_modules/${mod}/`;
+    const recMod = Object.keys(record?.inputs ?? {})
+      .filter((k) => k.startsWith(prefix))
+      .sort();
+    let curMod;
+    try {
+      curMod = collectRuntimeModuleFiles(root, mod)
+        .map((p) => relative(root, p).split(sep).join('/'))
+        .sort();
+    } catch (error) {
+      return sanitizeHostMsg(
+        root,
+        error instanceof Error ? error.message : String(error),
+      );
+    }
+    if (curMod.join('\0') !== recMod.join('\0'))
+      return `${label} in node_modules/${mod} changed membership`;
+  }
+  return null;
+}
+
+function runtimeOutputMembershipReason(root, dir, record, trees) {
+  const companionKeys = Object.keys(record?.companions ?? {});
+  for (const tree of trees) {
+    const recTree = companionKeys
+      .filter((k) => k.startsWith(`${tree}/`))
+      .sort();
+    if (!recTree.length) return `source record omits runtime outputs (${tree})`;
+    let curTree;
+    try {
+      curTree = listPipelineFiles(
+        root,
+        join(dir, ...tree.split('/')),
+        `runtime outputs (${tree})`,
+      )
+        .map((p) => relative(dir, p).split(sep).join('/'))
+        .sort();
+    } catch (error) {
+      return sanitizeHostMsg(
+        root,
+        error instanceof Error ? error.message : String(error),
+      );
+    }
+    if (curTree.join('\0') !== recTree.join('\0'))
+      return `runtime outputs in ${tree} changed membership`;
+  }
+  return null;
+}
+
+function checkStagedRuntimeFreshness(root, artifactPath, status, outputTrees) {
+  if (status.state !== 'fresh') return status;
+  let record;
+  try {
+    record = JSON.parse(readFileSync(sourcesRecordPath(artifactPath), 'utf8'));
+  } catch {
+    return {
+      ...status,
+      state: 'stale',
+      reason: 'has no readable source record',
+    };
+  }
+  const reason =
+    runtimeModuleMembershipReason(
+      root,
+      record,
+      COPILOT_SDK_RUNTIME_MODULES,
+      'staged runtime inputs',
+    ) ??
+    runtimeOutputMembershipReason(
+      root,
+      dirname(artifactPath),
+      record,
+      outputTrees,
+    );
+  return reason ? { ...status, state: 'stale', reason } : status;
+}
+
 function checkWin32Arm64RuntimeFreshness(root, artifactPath, status) {
   if (status.state !== 'fresh') return status;
   const stale = (reason) => ({ ...status, state: 'stale', reason });
@@ -309,7 +386,6 @@ function checkWin32Arm64RuntimeFreshness(root, artifactPath, status) {
     return stale(
       `source record omits bundled pipeline sources (${PIPELINES_SRC})`,
     );
-  const dir = dirname(artifactPath);
   const rels = (base, dirPath, label) =>
     listPipelineFiles(root, dirPath, label)
       .map((p) => relative(base, p).split(sep).join('/'))
@@ -339,58 +415,15 @@ function checkWin32Arm64RuntimeFreshness(root, artifactPath, status) {
     !Object.hasOwn(record?.inputs ?? {}, ptyLicenseKey)
   )
     return stale(`source record omits ${ptyLicenseKey}`);
-  for (const mod of CODE_GRAPH_RUNTIME_MODULES) {
-    const prefix = `node_modules/${mod}/`;
-    const recMod = Object.keys(record?.inputs ?? {})
-      .filter((k) => k.startsWith(prefix))
-      .sort();
-    let curMod;
-    try {
-      curMod = collectCodeGraphModuleFiles(root, mod)
-        .map((p) => relative(root, p).split(sep).join('/'))
-        .sort();
-    } catch (error) {
-      return stale(
-        sanitizeHostMsg(
-          root,
-          error instanceof Error ? error.message : String(error),
-        ),
-      );
-    }
-    if (curMod.join('\0') !== recMod.join('\0'))
-      return stale(
-        `code-graph runtime inputs in node_modules/${mod} changed membership`,
-      );
-  }
-  const companionKeys = Object.keys(record?.companions ?? {});
-  for (const tree of ARM64_RUNTIME_TREES) {
-    const recTree = companionKeys
-      .filter((k) => k.startsWith(`${tree}/`))
-      .sort();
-    if (!recTree.length)
-      return stale(`source record omits runtime outputs (${tree})`);
-    let curTree;
-    try {
-      curTree = rels(
-        dir,
-        join(dir, ...tree.split('/')),
-        `runtime outputs (${tree})`,
-      );
-    } catch (error) {
-      return stale(
-        sanitizeHostMsg(
-          root,
-          error instanceof Error ? error.message : String(error),
-        ),
-      );
-    }
-    if (curTree.join('\0') !== recTree.join('\0'))
-      return stale(`runtime outputs in ${tree} changed membership`);
-  }
-  return status;
+  const outputReason = runtimeOutputMembershipReason(
+    root,
+    dirname(artifactPath),
+    record,
+    ARM64_RUNTIME_TREES,
+  );
+  return outputReason ? stale(outputReason) : status;
 }
 
-/** Both artifacts' states; reads the checkout, never builds. */
 export function inspectDevCoreDaemon({
   root,
   env = process.env,
@@ -410,6 +443,7 @@ export function inspectDevCoreDaemon({
       artifactPath: paths.executable,
       facts: coreDaemonFacts({
         identity,
+        root,
         env,
         platform,
         arch,
@@ -417,6 +451,12 @@ export function inspectDevCoreDaemon({
       }),
     }),
   };
+  daemon = checkStagedRuntimeFreshness(
+    root,
+    paths.executable,
+    daemon,
+    isArm64 ? [] : STAGED_RUNTIME_ROOTS,
+  );
   if (isArm64) {
     daemon = checkWin32Arm64RuntimeFreshness(root, paths.executable, daemon);
     if (daemon.state === 'stale' && typeof daemon.reason === 'string')
@@ -446,12 +486,16 @@ function describe(root, status) {
 }
 
 function runNodeScript({ root, script, env }) {
-  const result = spawnSync(process.execPath, [join(root, script)], {
-    cwd: root,
-    env,
-    stdio: 'inherit',
-    windowsHide: true,
-  });
+  const result = spawnSync(
+    process.execPath,
+    ['--single-threaded', join(root, script)],
+    {
+      cwd: root,
+      env,
+      stdio: 'inherit',
+      windowsHide: true,
+    },
+  );
   if (result.error) throw result.error;
   return result.status ?? 1;
 }
@@ -464,10 +508,8 @@ function refuseFailedBuild(label, status) {
   );
 }
 
-// `ps` reports start times to the second.
 const START_TIME_SLACK_MS = 1_000;
 
-/** Running processes on macOS; other hosts report none. */
 export function listHostProcesses(platform = process.platform) {
   if (platform !== 'darwin') return [];
   const result = spawnSync('ps', ['-axww', '-o', 'pid=,lstart=,command='], {
@@ -476,7 +518,6 @@ export function listHostProcesses(platform = process.platform) {
   });
   if (result.status !== 0) return [];
   return result.stdout.split('\n').flatMap((line) => {
-    // `lstart` is fixed-width C-locale text: "Sun Nov  1 06:40:12 2026".
     const match = line.match(
       /^\s*(\d+)\s+(\w{3} \w{3} [ \d]\d \d\d:\d\d:\d\d \d{4})\s+(.+)$/,
     );
@@ -487,11 +528,6 @@ export function listHostProcesses(platform = process.platform) {
   });
 }
 
-/**
- * Daemons still running from `executable` that started before its current
- * build was written: a launcher attaches to them, so they serve older code
- * until they exit.
- */
 export function olderRunningDaemons({ executable, processes }) {
   let builtAtMs;
   try {
@@ -508,29 +544,20 @@ export function olderRunningDaemons({ executable, processes }) {
 
 const DATA_ROOT_SWITCH = ' --data-root ';
 
-/** The launch command before the launcher's switches, or `null` for a non-daemon. */
 function daemonLaunchPrefix(command, name) {
   const end = command.indexOf(DATA_ROOT_SWITCH);
   if (end < 0) return null;
   const prefix = command.slice(0, end);
-  // Launchers pass the executable path, with no extra arguments in dev.
   return basename(prefix) === name ? prefix : null;
 }
 
 const fromExecutable = (command, executable) =>
   command === executable || command.startsWith(`${executable} `);
 
-/**
- * The daemon a launcher for `dataRoot` attaches to: the live process its
- * descriptor (`<data root>/runtime/core.json`, read-only) names, launched for
- * that data root. `null` when none is registered or the descriptor is stale.
- */
 export function registeredDaemon({ dataRoot, processes, name }) {
   let canonical;
   let pid;
   try {
-    // Launchers serve the native realpath (local-authority.ts), which, unlike
-    // the JS one, also restores the on-disk letter case.
     canonical = realpathSync.native(dataRoot);
     ({ pid } = JSON.parse(
       readFileSync(join(canonical, 'runtime', 'core.json'), 'utf8'),
@@ -563,10 +590,6 @@ import(require('node:url').pathToFileURL(file).href).then((paths) => {
   process.stdout.write(JSON.stringify(resolve(mode).path));
 });`;
 
-/**
- * The data root dev Electron serves, from canopy-paths' own resolver (its
- * install-data checks decide between candidates), run through tsx.
- */
 export function resolveDevDataRoot({ root, env = process.env }) {
   const result = spawnSync(
     process.execPath,
@@ -591,11 +614,6 @@ export function resolveDevDataRoot({ root, env = process.env }) {
   return dataRoot;
 }
 
-/**
- * The daemon dev attaches to when another executable runs it, as from
- * another worktree or an installed app sharing the data root. Resolves the
- * data root only when such a daemon runs.
- */
 export function foreignRegisteredDaemon({
   executable,
   processes,
@@ -637,7 +655,6 @@ function warnRunningDaemons({
       `Warning: core daemon ${pid}${dataRoot ? ` (data root ${dataRoot})` : ''} started before ${relative(root, executable)} was last built and still runs the older build. ${advice}`,
     );
   }
-  // Launchers attach to a live compatible daemon without comparing executables.
   let foreign;
   try {
     foreign = foreignRegisteredDaemon({
@@ -664,16 +681,10 @@ function notFresh(state) {
   );
 }
 
-/** One build at a time per checkout; see `ensureDevCoreDaemon`. */
 function buildLockPath(root) {
   return join(root, '.cache', 'dev-core-daemon.lock');
 }
 
-/**
- * `build` mode brings both artifacts up to date before Electron starts and
- * throws when a build fails; `check` mode only reports. Both say why any
- * artifact is not current.
- */
 export function ensureDevCoreDaemon({
   root,
   mode = 'build',
@@ -728,9 +739,6 @@ export function ensureDevCoreDaemon({
     reportOlderDaemons();
     return { built: [] };
   }
-  // Two dev runs (or two test workers) building at once overwrite and
-  // re-sign the same files under each other; the second waits instead, then
-  // builds only what the first left stale.
   const lock = acquireDirectoryLock({
     lockPath: buildLockPath(root),
     timeoutMs: BUILD_LOCK_TIMEOUT_MS,
@@ -743,9 +751,6 @@ export function ensureDevCoreDaemon({
       ),
   });
   try {
-    // Another process may have built between the first look and taking
-    // the lock, with or without this one waiting, so only what is still
-    // stale gets built.
     const toBuild = notFresh(inspect());
     if (toBuild.length === 0) return upToDate();
     return buildPending({
@@ -790,7 +795,6 @@ function buildPending({
       script: isDaemon ? CORE_DAEMON_SCRIPT : OWNED_CHILD_SCRIPT,
     });
     if (exit !== 0) throw refuseFailedBuild(status.label, exit);
-    // A missing artifact is refused below, after every build.
     if (!isDaemon && existsSync(status.path)) {
       const record = writeSourcesRecord({
         root,
@@ -805,8 +809,6 @@ function buildPending({
         );
     }
     built.push(status.label);
-    // CAN-10418: macOS ties each data root's vault key to the ad-hoc
-    // signature of the daemon that created it, so a rebuilt one is refused.
     if (isDaemon && platform === 'darwin')
       warn(
         'Note: this daemon build has a new ad-hoc signature, so profiles whose vault an earlier build created cannot open it (Labs stays "unresolved", for example). See "Daemon rebuilds and the vault" in docs/development-workflow.md.',
@@ -830,15 +832,8 @@ function buildPending({
   return { built };
 }
 
-// Coalesces an editor's save burst into one check.
 const WATCH_DELAY_MS = 300;
 
-/**
- * Watches the directories of both artifacts' recorded inputs while dev runs.
- * The running daemon keeps its build, and Electron restarts reattach to it,
- * so each new reason an artifact is stale is reported once, and again only
- * after the artifact matches its sources and goes stale once more. Returns a handle whose `close` stops it.
- */
 export function watchDevCoreDaemon({
   root,
   env = process.env,
@@ -863,8 +858,6 @@ export function watchDevCoreDaemon({
     return [ownedChild, daemon];
   };
   const initial = inspect();
-  // Reasons already reported per artifact, startup's included, until it
-  // matches its sources again.
   const reported = new Map(
     initial
       .filter((status) => status.state !== 'fresh')
@@ -933,12 +926,9 @@ export function watchDevCoreDaemon({
         { persistent: false },
         schedule,
       );
-      // A removed directory ends its watcher; the importing file still changes.
       watcher.on('error', () => {});
       watchers.push(watcher);
-    } catch {
-      // A directory gone since the build changes a recorded file elsewhere.
-    }
+    } catch {}
   }
   const resolvedRoot = resolve(root);
   if (
@@ -957,9 +947,7 @@ export function watchDevCoreDaemon({
       );
       w.on('error', () => {});
       watchers.push(w);
-    } catch {
-      // Same non-fatal handling as recorded-input directories.
-    }
+    } catch {}
   }
   return {
     close() {

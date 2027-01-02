@@ -1,5 +1,3 @@
-// Browser Lab interaction case `editor` (CAN-1570).
-
 const ENTRY_PATH = '/browser-lab/editor';
 const SAVE_PATH = `${ENTRY_PATH}/submit`;
 
@@ -124,8 +122,6 @@ const SCRIPT = `(() => {
     const located = findLeaf(Number(leafNode.dataset.leafId));
     return located ? { ...located, offset: Math.min(offset, located.leaf.text.length) } : null;
   };
-  // Maps a DOM range boundary to a model position. Boundaries can sit in a
-  // leaf's text node, on a leaf, on a paragraph, or on the editor itself.
   const positionFor = (node, offset) => {
     if (node.nodeType === Node.TEXT_NODE) {
       const leafNode = node.parentElement?.closest('[data-editor-leaf]');
@@ -152,8 +148,6 @@ const SCRIPT = `(() => {
     if (!end || (end.leaf.id === start.leaf.id && end.offset === start.offset)) return { start, end: null };
     return { start, end };
   };
-  // Removes the text between two ordered model positions, joining paragraphs
-  // when the span crosses them.
   const deleteSpan = (start, end) => {
     if (start.leaf.id === end.leaf.id) {
       start.leaf.text = start.leaf.text.slice(0, start.offset) + start.leaf.text.slice(end.offset);
@@ -258,7 +252,6 @@ const SCRIPT = `(() => {
     if (!rendering) syncModelFromDom();
   });
 
-  // Save posts the leaf editor's model text; the server echoes what it got.
   const saved = byTestId('saved');
   byTestId('save').addEventListener('click', async () => {
     saved.dataset.browserLabState = 'saving';

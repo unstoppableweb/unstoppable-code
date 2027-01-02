@@ -1,7 +1,3 @@
-// Standalone daemon start/attach populations: fresh-root cold, reused-root
-// cold and retained-daemon warm attach, against the staged optimized daemon
-// and CLI host artifacts. Each measurement runs in a newly forked host
-// process, so every attach is a new connection; host startup is untimed.
 import { build } from 'esbuild';
 import { execFileSync, fork } from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -38,7 +34,6 @@ import { summarize } from './statistics.mjs';
 
 const HOST_ENV = 'CANOPY_DAEMON_POPULATION_HOST';
 const EXIT_POLL_MS = 500;
-// After a censoring stop, how long the stopped owner may take to disappear.
 const STOP_WAIT_MS = 10_000;
 const COMMAND_TIMEOUT_MS = 120_000;
 const driverPath = fileURLToPath(import.meta.url);
@@ -115,10 +110,8 @@ export async function runStandalonePopulations({
   populations = STANDALONE_POPULATIONS,
   output,
 }) {
-  // A repeated population would reuse its fresh roots.
   if (new Set(populations).size !== populations.length)
     throw new Error(`Duplicate population in ${populations.join(', ')}`);
-  // An aborted run must not leave an earlier run's result at this path.
   await rm(output, { force: true });
   const root = process.cwd();
   const sourceSha = execFileSync('git', ['rev-parse', 'HEAD'], {
@@ -187,7 +180,6 @@ export async function runStandalonePopulations({
     }
     return null;
   };
-  // Stops only the owner whose start identity is still the observed one.
   const stopOwner = async (dataRoot, identity) => {
     const state = await inspect(dataRoot, identity.pid);
     if (
@@ -198,8 +190,6 @@ export async function runStandalonePopulations({
     process.kill(identity.pid, 'SIGTERM');
     await exited(dataRoot, identity.pid, STOP_WAIT_MS);
   };
-  // Waits for the product's own idle exit; past the censoring bound the
-  // verified owner is stopped and the observation stays censored.
   const awaitExit = async (dataRoot, identity) => {
     const exitObservedMs = await exited(
       dataRoot,
@@ -210,7 +200,6 @@ export async function runStandalonePopulations({
     await stopOwner(dataRoot, identity);
     return { censored: true, exitObservedMs: null };
   };
-  // The daemon a failed attach may have left, by its publication.
   const publishedOwner = async (dataRoot) => {
     const state = await inspect(dataRoot);
     return state.ownerState === 'running'
@@ -242,8 +231,6 @@ export async function runStandalonePopulations({
       reasons: classified.reasons,
     });
   };
-  // Coldness is proven before each cold trial: the root's observed state, no
-  // publication in it and, on a reused root, the previous owner gone.
   const preflightFor = async (population, dataRoot, prior) => {
     if (population === 'retained-warm-attach') return null;
     const fresh = population === 'fresh-root-cold';
@@ -251,7 +238,6 @@ export async function runStandalonePopulations({
     return coldPreflight({ population, state, prior });
   };
   try {
-    // An unusable root fails every trial alike; stop before the first one.
     for (const dataRoot of standaloneDataRoots(work, {
       populations,
       warmups,
@@ -292,7 +278,6 @@ export async function runStandalonePopulations({
           });
         } catch (error) {
           record({ ...base, error: String(error?.message ?? error) });
-          // Never reuse a root while a failed attach's daemon may still run.
           const leftover = holder ? null : await publishedOwner(dataRoot);
           if (leftover) {
             await awaitExit(dataRoot, leftover);
@@ -307,7 +292,6 @@ export async function runStandalonePopulations({
       }
     }
   } finally {
-    // Stop verified leftovers before their roots are deleted.
     for (const dataRoot of roots) {
       const leftover = await publishedOwner(dataRoot).catch(() => null);
       if (leftover) await stopOwner(dataRoot, leftover).catch(() => undefined);
@@ -322,7 +306,6 @@ export async function runStandalonePopulations({
     platform: process.platform,
     arch: process.arch,
     node: process.version,
-    // The timed client is the bundled source host below, not the staged CLI.
     artifacts: {
       daemon: artifact.sha256,
       ownedChild: artifact.ownedChildSha256,

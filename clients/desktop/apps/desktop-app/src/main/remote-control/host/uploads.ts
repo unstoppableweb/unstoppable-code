@@ -7,16 +7,8 @@ import {
   REMOTE_UPLOAD_TOO_LARGE_MESSAGE,
 } from '@canopy/desktop-shared/types';
 
-/**
- * Files copied from another computer. On a host: files a controller sends
- * from its own disk, for example ones dropped onto a terminal; the controller
- * uploads them before the call that uses them and passes the returned paths,
- * so every path a call carries is already a path on this computer. On a
- * controller: copies of host files it opens in its own default apps.
- */
 const RETENTION_MS = 24 * 60 * 60 * 1000;
 
-// Characters Windows rejects in file names, plus path separators.
 const RESERVED_FILE_NAME_CHARACTERS = new Set([
   '\\',
   '/',
@@ -30,14 +22,12 @@ const RESERVED_FILE_NAME_CHARACTERS = new Set([
 ]);
 
 function isUnsafeFileNameCharacter(character: string): boolean {
-  // C0 control characters (U+0000 to U+001F).
   return (
     character.charCodeAt(0) <= 0x1f ||
     RESERVED_FILE_NAME_CHARACTERS.has(character)
   );
 }
 
-/** The name a stored file is written under. */
 export function safeFileName(name: string): string {
   const cleaned = name
     .split('')
@@ -52,13 +42,10 @@ export function safeFileName(name: string): string {
     : 'attachment';
 }
 
-/** A stored file whose bytes arrive in parts. */
 export interface RemoteStoredFile {
   readonly path: string;
   write: (bytes: Uint8Array) => Promise<void>;
-  /** Finishes the file; its path stays valid until the files expire. */
   close: () => Promise<void>;
-  /** Deletes the file and its directory. */
   discard: () => Promise<void>;
 }
 
@@ -76,7 +63,6 @@ export class RemoteUploadStore {
     },
   ) {}
 
-  /** Stores one file and returns its path on this computer. */
   async put(
     deviceId: string,
     fileName: string,
@@ -96,10 +82,7 @@ export class RemoteUploadStore {
     return file.path;
   }
 
-  /** Creates an empty file, readable only by this user, in its own directory. */
   async create(deviceId: string, fileName: string): Promise<RemoteStoredFile> {
-    // Each file gets its own directory, so files with the same name never
-    // overwrite each other.
     const directory = join(this.rootDir, deviceId, randomUUID());
     await mkdir(directory, { recursive: true, mode: 0o700 });
     const path = join(directory, safeFileName(fileName));
@@ -137,7 +120,6 @@ export class RemoteUploadStore {
     };
   }
 
-  /** Deletes a file this store created, with its directory. */
   async remove(path: string): Promise<void> {
     const directory = dirname(path);
     const segments = relative(this.rootDir, directory).split(sep);
@@ -147,7 +129,6 @@ export class RemoteUploadStore {
     await rm(directory, { recursive: true, force: true });
   }
 
-  /** Deletes uploads older than a day. */
   async pruneExpired(now = Date.now()): Promise<void> {
     let controllers: string[];
     try {
@@ -170,9 +151,7 @@ export class RemoteUploadStore {
           if (now - info.mtimeMs > RETENTION_MS) {
             await rm(uploadDir, { recursive: true, force: true });
           }
-        } catch {
-          // Removed concurrently.
-        }
+        } catch {}
       }
     }
   }

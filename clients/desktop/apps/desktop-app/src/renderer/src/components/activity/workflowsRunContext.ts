@@ -11,51 +11,32 @@ import {
 import { pipelineSupportsExecutionScope } from '@/lib/pipelineExecutionScope';
 import type { PipelineRunOwnerChoices } from './usePipelineRunOwnerChoices';
 
-/**
- * Where a Workflows run goes (CAN-4542). A run with no project names the
- * owner a person chose only for a pipeline without a saved owner.
- */
 export type PipelineRunDestination =
   | {
       kind: 'global';
       requestedOwner?: string;
-      /** Who owns the run, saved or chosen; a cloud run always names it. */
       owner: string;
-      /** The owner the run is filed under, for the started toast. */
       ownerLabel: string;
-      /** The owner differs from the selected navigation context. */
       outsideNavigation: boolean;
     }
   | {
       kind: 'current-task';
       projectId: string;
       worktreeId: string;
-      /**
-       * A cloud run's owner, saved or chosen (CAN-6869): the run goes to
-       * that owner's cloud worktree on the task's branch. Absent on this
-       * computer, where the task's project decides.
-       */
       cloudOwner?: string;
     };
 
 export interface ResolvedRunContext {
   location: PipelineRunLocation;
-  /** Shown when the pipeline can run with or without a project. */
   showLocation: boolean;
   currentTaskUnavailable: boolean;
   owner: PipelineRunOwnerField | null;
-  /** The owner a person chose; absent for a saved owner or a task run. */
   requestedOwner: string | undefined;
   ownerValue: string | null;
   runBlocked: boolean;
-  /** Why Run is off when no choice in the dialog can turn it on. */
   blockedReason?: string;
 }
 
-/**
- * The destination and owner of one pipeline in the Workflows dialog. Pure,
- * so the Run gating is unit-tested without the dialog.
- */
 export function resolveWorkflowsRunContext({
   pipeline,
   taskScope,
@@ -66,13 +47,8 @@ export function resolveWorkflowsRunContext({
   rereadPipeline,
 }: {
   pipeline: PipelineData;
-  /** The selected task's scope; absent with no selected task. */
   taskScope: PipelineExecutionScope | undefined;
   chosenLocation: PipelineRunLocation | undefined;
-  /**
-   * Where the run executes. A cloud run with the current task (CAN-6869)
-   * also names its owner, whose cloud worktree on the branch it runs in.
-   */
   runOn?: PipelineRunOn;
   choices: PipelineRunOwnerChoices;
   selection: {
@@ -80,10 +56,8 @@ export function resolveWorkflowsRunContext({
     stale: boolean;
     choose: (owner: string) => void;
   };
-  /** Reads the pipeline again, for Retry when its owner can't be read. */
   rereadPipeline?: () => void;
 }): ResolvedRunContext {
-  // A project file belongs to its checkout, so it only runs there.
   const supportsGlobal =
     pipeline.info.source !== 'project' &&
     pipelineSupportsExecutionScope(pipeline.info, 'global');
@@ -92,8 +66,6 @@ export function resolveWorkflowsRunContext({
     taskScope ?? 'worktree',
   );
   const currentTaskUnavailable = taskScope === undefined || !supportsTask;
-  // With a task selected that can run it, a run on this computer goes there
-  // unless the person picks No project (CAN-6406).
   const location: PipelineRunLocation = !supportsGlobal
     ? 'current-task'
     : currentTaskUnavailable
@@ -108,7 +80,6 @@ export function resolveWorkflowsRunContext({
     location === 'current-task' &&
     (runOn !== 'cloud' || currentTaskUnavailable)
   ) {
-    // A pipeline that only runs in a task waits for a compatible one.
     return {
       ...base,
       owner: null,
@@ -130,7 +101,6 @@ export function resolveWorkflowsRunContext({
     };
   }
   if (pipeline.localRunOwnerUnreadable === true) {
-    // Never shown as unowned: main refuses the run until the owner reads.
     return {
       ...base,
       owner: { kind: 'error', onRetry: rereadPipeline ?? ((): void => {}) },
@@ -158,8 +128,6 @@ export function resolveWorkflowsRunContext({
       runBlocked: false,
     };
   }
-  // Personal runs without asking only when it was all that was ever offered;
-  // a chosen organization that went away asks again.
   if (choices.personalOnly && !selection.stale) {
     const personal = choices.options[0]?.value ?? 'personal';
     return {

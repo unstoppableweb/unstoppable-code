@@ -23,18 +23,8 @@ import { type ExecutionTreeNode } from '@canopy/ui-shared/lib';
 
 const NO_QUEUE_ENTRIES: readonly never[] = [];
 
-function noop(): void {
-  // A host with no queue projection never renders a queue card to click.
-}
+function noop(): void {}
 
-/**
- * Queued and pending executions are a desktop-only projection: they come from
- * the `pipelines:list-queued-executions` channel, and a run only becomes
- * portal-visible once the executor has actually started it. Rather than make
- * every non-desktop host pass four empty arrays and four no-op callbacks, the
- * queue half of this contract is optional and defaults to "this host has no
- * queue" (CAN-2865). Desktop passes all eight and is unchanged.
- */
 export interface PipelineRunsSectionBodyProps {
   readonly layout: 'card' | 'frameless';
   readonly actionFeedback?: ReactNode;
@@ -57,7 +47,6 @@ export interface PipelineRunsSectionBodyProps {
 export function PipelineRunsSectionBody(
   props: PipelineRunsSectionBodyProps,
 ): JSX.Element | null {
-  // The Activity card lists runs as plain rows; the panel keeps its cards.
   return useInActivityCard() ? (
     <PipelineRunsCardBody {...props} />
   ) : (
@@ -86,9 +75,6 @@ function PipelineRunsStackBody({
   const frameless = layout === 'frameless';
   const bodyRef = useRef<HTMLDivElement>(null);
   const dismissedToggleRef = useRef<HTMLDivElement>(null);
-  // Dismiss and Show run move the card to the other list, unmounting the More
-  // button its menu would hand focus back to. Once the move lands, focus the
-  // card where it now is, or the Dismissed toggle when its group is closed.
   const pendingFocus = useRef<{ id: string; hidden: boolean } | null>(null);
   const onToggleHidden = runRowProps.onToggleHidden;
   const toggleHidden =
@@ -129,7 +115,9 @@ function PipelineRunsStackBody({
     <div
       ref={bodyRef}
       className={
-        frameless ? 'flex min-h-0 flex-1 flex-col gap-2' : 'flex flex-col gap-2'
+        frameless
+          ? 'focus-rings-inset flex min-h-0 flex-1 flex-col gap-2'
+          : 'focus-rings-inset flex flex-col gap-2'
       }
     >
       {actionFeedback}
@@ -197,9 +185,6 @@ function PipelineRunsStackBody({
       )}
 
       {hiddenRoots.length > 0 && (
-        // The chevron leads the toggle at its left edge, so it centers under
-        // the action card's 16px Dispatch glyph above it. The wrapper draws no
-        // box; it only lets a dismiss find the toggle to focus.
         <div ref={dismissedToggleRef} className="contents">
           <Disclosure
             label={`Dismissed (${hiddenRoots.length})`}
@@ -224,9 +209,6 @@ function PipelineRunsStackBody({
               viewportClassName="overflow-x-hidden"
               railClassName="-right-3"
               contentClassName="min-w-0 flex flex-col gap-2"
-              // The frameless cap is `FRAMELESS_HIDDEN_GROUP_MAX_H`, spelled
-              // out so the design-system lint can read it; the section test
-              // pins the literal to the shared constant.
               className={frameless ? 'max-h-60' : 'max-h-76'}
             >
               {hiddenRoots.map((node) => (

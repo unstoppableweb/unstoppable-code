@@ -15,21 +15,8 @@ import {
 import { getElectronDaemonHealth } from '../canopy-runtime/electron-daemon-health';
 import { getDataDir, isSameDataRoot } from './paths';
 
-/*
- * The PR watcher's refresh ledger (`github_refresh_ledger`, CAN-9912) lives
- * on core-daemon, its only reader and writer. The poller reads and records
- * entries through `core.pullRequest.watchLedger.*` as the launching
- * desktop's proven peer; main never opens the file.
- *
- * Unavailable daemon: every call rejects and the poller already tolerates
- * that, so a worktree re-polls at its steady interval with no schedule
- * hint. Latched removals also get one best-effort retry on recovery.
- * There is no in-process fallback.
- */
-
 export type GitHubRefreshLedgerEntry = CorePullRequestWatchLedgerEntry;
 
-/** Every desktop platform routes; nothing here is POSIX-only. */
 export const DAEMON_PR_WATCH_LEDGER_PLATFORMS: Readonly<
   Record<PlatformOperatingSystem, boolean>
 > = {
@@ -38,10 +25,6 @@ export const DAEMON_PR_WATCH_LEDGER_PLATFORMS: Readonly<
   win32: true,
 };
 
-/**
- * The poller awaits a record before each GitHub read, so a stalled daemon
- * delays one poll by at most this, then the poll goes ahead without it.
- */
 export const DAEMON_PR_WATCH_LEDGER_CALL_TIMEOUT_MS = 5_000;
 
 function hostPlatform(): PlatformOperatingSystem | null {
@@ -62,7 +45,6 @@ export function selectDaemonPrWatchLedger(
   );
 }
 
-/** One owner for every call, so calls share one session (see process PIDs). */
 const owner = new AbortController();
 
 function withinBound<T>(pending: Promise<T>, signal: AbortSignal): Promise<T> {
@@ -123,7 +105,6 @@ function record(
   args: { projectId: string; worktreeId: string; createdAt?: string },
   outcome: CorePullRequestWatchLedgerOutcome,
 ): Promise<GitHubRefreshLedgerEntry> {
-  // A new poll supersedes a queued removal, including during reconnect.
   forgetRemoval(removalKey(args.projectId, args.worktreeId));
   return onDaemon(async (client, signal) => {
     const result = await client.instruction(
@@ -144,14 +125,21 @@ export function readGitHubRefreshLedgerEntry(
   projectId: string,
   worktreeId: string,
   createdAt?: string,
+  hydration?: {
+    isCurrent: () => boolean;
+    onDispatch: (request: Promise<unknown>) => void;
+  },
 ): Promise<GitHubRefreshLedgerEntry | null> {
   return onDaemon(async (client, signal) => {
-    const result = await client.query(
+    signal.throwIfAborted();
+    if (hydration && !hydration.isCurrent()) return null;
+    const request = client.query(
       'core.pullRequest.watchLedger.read',
       { projectId, worktreeId, ...(createdAt ? { createdAt } : {}) },
-      { signal },
+      hydration ? undefined : { signal },
     );
-    return result.entry;
+    hydration?.onDispatch(request);
+    return (await request).entry;
   });
 }
 
@@ -196,7 +184,6 @@ interface PendingRemoval {
   dataRoot: string;
 }
 
-// Advisory only. Older hints can still age out under the daemon's size cap.
 const MAX_PENDING_REMOVALS = 128;
 const pendingRemovals = new Map<string, PendingRemoval>();
 let unsubscribe: (() => void) | undefined;
@@ -219,7 +206,6 @@ async function sendRemoval(
 ): Promise<void> {
   const { projectId, worktreeId: uuid, storageKey } = pending;
   await onDaemon(async (client, signal) => {
-    // After retirement the daemon can no longer resolve the old key from W5.
     for (const worktreeId of savedReferencesOfWorktreeRow({
       uuid,
       storageKey,
@@ -230,8 +216,6 @@ async function sendRemoval(
         (queued && pendingRemovals.get(removalKey(projectId, uuid)) !== pending)
       )
         return;
-      // A legacy key goes only when the list exists, was read in full, and
-      // names no worktree by it; otherwise it may be a live entry, so it stays.
       if (worktreeId !== uuid && !isUnlistedWorktreeId(projectId, worktreeId))
         continue;
       await client.instruction(

@@ -9,22 +9,25 @@ import type {
 import { cloudAccountCredentialDigest } from '@canopy/core-runtime/node/cloud-account/authority';
 import type { DiagnosticsLog } from '@canopy/core-runtime/node/observability/diagnostics-log';
 import type { DaemonPreferences } from '@canopy/core-runtime/node/preferences/daemon-document';
+import type { TranscriptMaskingRunner } from '@canopy/core-runtime/node/transcript-masking/runner';
 import { worktreePublishedId } from '@canopy/core-runtime/node/w5/worktree-publication';
 import {
   worktreeIdForSavedReference,
   worktreeSavedReferences,
 } from '@canopy/core-runtime/node/w5/worktree-storage-keys';
 import type { DaemonWorkspaceContextStore } from '@canopy/core-runtime/node/workspace/daemon-workspace-context';
+import { isCustomBotProject } from '@canopy/protocol/chat-targets';
 import {
+  DECISION_ALERT_BOT_NAME_MAX_CHARS,
   MAX_TELEMETRY_ATTENTION_PER_REQUEST,
   MAX_TELEMETRY_CLIENT_ID_LENGTH,
+  MAX_TELEMETRY_DECISION_ALERTS_PER_REQUEST,
   MAX_TELEMETRY_INGEST_BATCH_BYTES,
   MAX_TELEMETRY_LABEL_LENGTH,
   MAX_TELEMETRY_NAME_LENGTH,
   MAX_TELEMETRY_PIPELINE_RUNS_PER_WORKTREE,
   MAX_TELEMETRY_PLANS_PER_WORKTREE,
   MAX_TELEMETRY_PULL_REQUESTS_PER_WORKTREE,
-  MAX_TELEMETRY_SHARE_BODY_BYTES,
   MAX_TELEMETRY_SUMMARIES_PER_WORKTREE,
   RUN_SHARE_ID_SUFFIX,
   TELEMETRY_OWNER_SCOPE_CONFLICT_CODE,
@@ -36,6 +39,7 @@ import {
   type TelemetryAttention,
   type TelemetryAttentionReason,
   type TelemetryAttentionState,
+  type TelemetryDecisionAlert,
   type TelemetryIngestRequest,
   type TelemetryIngestResponse,
   type TelemetryPipelineRunPayload,
@@ -58,7 +62,9 @@ import type {
 import { isOrgTeamsLapsed } from '@canopy/protocol/canopy-server/org-billing-state-parsing';
 import { normalizeOrgEnforcedSettingsWithStatus } from '@canopy/protocol/canopy-server/org-enforced-parsing';
 import { MAX_TELEMETRY_TURNS_PER_WORKTREE } from '@canopy/protocol';
+import type { SharedRunMetadata } from '@canopy/protocol/runs';
 import { redactSecrets } from '@canopy/protocol/secret-redaction';
+import { redactSecretsForUpload } from '@canopy/protocol/secret-redaction/json';
 import { normalizeUuid } from '@canopy/protocol/workspace-owner';
 import {
   botMemoryOriginForAuditEntry,
@@ -103,9 +109,9 @@ import {
   isTelemetryTurnAuditEntry,
   isWorkflowAuditTranscriptLike,
   mapAuditEntryToTurnPayload,
-  mapTrackedPlanToPlanPayload,
   mapVisibilityToShareScope,
   prepareTelemetryBody,
+  prepareTelemetrySummary,
   PR_RECONCILIATION_WORKTREE_ID,
   prStateIsBehind,
   resolveEffectiveTelemetrySharing,
@@ -126,6 +132,15 @@ import {
   oldestQueuedTelemetryItemAt,
   type TelemetrySyncHealthSnapshot,
 } from './pause-monitor';
+import {
+  ShareAcknowledgements,
+  type PreparedShareTurn,
+} from './share-acknowledgements';
+import {
+  createShareMaskingRunner,
+  ShareMasking,
+  ShareMaskingError,
+} from './share-masking';
 
 export const TELEMETRY_SYNC_DEBOUNCE_MS = 60_000;
 export const TELEMETRY_SYNC_RETRY_DELAYS_MS: readonly number[] = [
@@ -136,21 +151,16 @@ export const MAX_TELEMETRY_CONSECUTIVE_SERVER_REJECTIONS = 10;
 const QUEUE_LINE_VERSION = 2;
 const SYNC_MAP_VERSION = 2;
 const PRIVATE_OWNER_CONFLICT_ID_VARIANT = 'private-owner-conflict-v1' as const;
+const CUSTOM_BOT_WORKSPACE_LABEL = 'Bot';
 const MAX_PENDING_WORKTREES = 256;
 const MAX_TOTAL_QUEUED_ITEMS = 5_000;
 const MAX_QUEUE_BYTES = 16 * 1024 * 1024;
-const MAX_QUEUE_RECOVERY_BYTES = 64 * 1024 * 1024;
+const MAX_QUEUE_RECOVERY_BYTES = 80 * 1024 * 1024;
 const MAX_SYNC_MAP_BYTES = 16 * 1024 * 1024;
 const MAX_DELETED_WORKTREES = 1_000;
 const MAX_USER_ACTIVITY_KEYS = 256;
 const MAX_SHARE_STAGED_BYTES = 64 * 1024 * 1024;
-/**
- * Most plans the shared-run viewer assembles for one run (the web's
- * `MAX_SHARED_RUN_PLANS`). A share with more would upload plans the viewer and
- * its download never show, so it reports `incomplete` instead.
- */
 const MAX_SHARE_RUN_PLANS = 200;
-/** Drain passes a deletion makes when policy refreshes interrupt it. */
 const MAX_DELETION_DRAIN_ATTEMPTS = 3;
 const WORST_CASE_REJECTION_COUNT = Math.max(
   MAX_TELEMETRY_CONSECUTIVE_SERVER_REJECTIONS,
@@ -173,6 +183,8 @@ interface PendingAttention {
   since: string;
   detail?: string;
 }
+
+type PendingDecisionAlert = Omit<TelemetryDecisionAlert, 'clientWorktreeId'>;
 
 interface PendingItem<T> {
   capturedAt?: string;
@@ -206,6 +218,7 @@ interface PendingWorktree extends WorktreeMeta {
   summaries: Map<string, PendingItem<string>>;
   summarySnapshots: Map<string, PendingItem<TelemetryWorktreeSummarySnapshot>>;
   attention: Map<string, PendingItem<PendingAttention>>;
+  decisionAlerts: Map<string, PendingItem<PendingDecisionAlert>>;
   metadata: Map<string, PendingItem<PendingMetadata>>;
   consecutiveServerRejections?: number;
   firstRejectionAt?: string;
@@ -321,6 +334,7 @@ interface FlushGroup {
   summaryCapturedAt?: string;
   summaries: TelemetryWorktreeSummarySnapshot[];
   attention?: TelemetryAttention[];
+  decisionAlerts: TelemetryDecisionAlert[];
 }
 
 type TelemetryCollection =
@@ -331,7 +345,8 @@ type TelemetryCollection =
   | 'pipelineRuns'
   | 'summaries'
   | 'summarySnapshots'
-  | 'attention';
+  | 'attention'
+  | 'decisionAlerts';
 
 interface ItemRoute {
   routeKey: string;
@@ -385,17 +400,12 @@ function parseIsoMs(value: string | undefined): number | null {
   return Number.isFinite(ms) ? ms : null;
 }
 
-/** One observed pull request state with the times that order it. */
 interface PrObservation {
   readonly state?: PrStateValue | undefined;
   readonly prUpdatedAt?: string | undefined;
   readonly lastCheckedAt?: string | undefined;
 }
 
-/**
- * Orders two observations by time: negative when `a` is older, positive when
- * newer, 0 when neither `prUpdatedAt` nor `lastCheckedAt` orders them.
- */
 function comparePrObservationTime(a: PrObservation, b: PrObservation): number {
   const aUpdated = parseIsoMs(a.prUpdatedAt);
   const bUpdated = parseIsoMs(b.prUpdatedAt);
@@ -410,13 +420,6 @@ function comparePrObservationTime(a: PrObservation, b: PrObservation): number {
   return 0;
 }
 
-/**
- * Whether `incoming` is older than `existing`. `merged` is the only terminal
- * state: a pull request can be reopened from `closed` or moved back to
- * `draft`, so every other transition is ordered by observation time. Without
- * comparable times, `rankFallback` orders by state rank so an unordered replay
- * cannot move a queued pull request backwards.
- */
 function isPrObservationOlder(
   incoming: PrObservation,
   existing: PrObservation | undefined,
@@ -433,7 +436,6 @@ function isPrObservationOlder(
   );
 }
 
-/** Whether an observation carries a time that can order it. */
 function hasPrObservationTime(observation: PrObservation): boolean {
   return (
     parseIsoMs(observation.prUpdatedAt) !== null ||
@@ -441,14 +443,6 @@ function hasPrObservationTime(observation: PrObservation): boolean {
   );
 }
 
-/**
- * The fresher of two recorded observations. `merged` is terminal. Otherwise
- * freshness decides, never state rank: a row with no times was recorded before
- * times were kept (live observations carry `lastCheckedAt`, and core-daemon
- * stamps reconcile observations on receipt), so any timed observation is
- * newer than it. Two timed or two untimed rows fall back to
- * {@link isPrObservationOlder}.
- */
 function prUrlsCompatible(
   candidateUrl: string | undefined,
   recordedUrl: string | undefined,
@@ -498,10 +492,6 @@ function newerIsoTimestamp(
   return nextMs >= currentMs ? next : current;
 }
 
-/**
- * Whether a recorded observation should be replaced by `incoming`: a state
- * change that is not older than what was recorded.
- */
 function prObservationAdvances(
   incoming: PrObservation,
   recorded: PrObservation | undefined,
@@ -509,19 +499,12 @@ function prObservationAdvances(
   if (recorded === undefined || recorded.state === undefined) return true;
   if (incoming.state === recorded.state) return false;
   if (recorded.state === 'merged') return false;
-  // `merged` is terminal: GitHub reporting it is never stale, whatever time
-  // a recorded pre-merge observation carries.
   if (incoming.state === 'merged') return true;
   const order = comparePrObservationTime(incoming, recorded);
   if (order !== 0) return order > 0;
-  // An untimed observation cannot displace a timed observation with a
-  // different non-merged state.
   if (hasPrObservationTime(recorded) && !hasPrObservationTime(incoming)) {
     return false;
   }
-  // Without comparable times (a row recorded before times were kept), a
-  // reconcile observation is GitHub's current state: accept a forward move
-  // by rank, and a reopen of a closed pull request.
   return (
     (incoming.state !== undefined &&
       prStateIsBehind(recorded.state, incoming.state)) ||
@@ -535,9 +518,6 @@ function isPullRequestObservationStale(
   existingQueued: TelemetryPullRequestPayload | undefined,
   synced: PrObservation | undefined,
 ): boolean {
-  // Acknowledged observations keep their times in the sync map, so a stale
-  // retry is still rejected after the queue drains. A synced row without
-  // times (written before they were recorded) only blocks after `merged`.
   if (isPrObservationOlder(incoming, synced, false)) return true;
   return isPrObservationOlder(incoming, existingQueued, true);
 }
@@ -760,9 +740,12 @@ function sanitizeTurnPayload(
       : undefined;
   const sanitized: TelemetryTurnPayload = {
     ...turn,
-    label: clampText(redactSecrets(labelText), MAX_TELEMETRY_LABEL_LENGTH),
+    label: clampText(
+      redactSecretsForUpload(labelText),
+      MAX_TELEMETRY_LABEL_LENGTH,
+    ),
     ...(summaryText !== undefined
-      ? { summary: redactSecrets(summaryText) }
+      ? { summary: prepareTelemetrySummary(summaryText) }
       : {}),
     ...(body !== undefined ? { body: prepareTelemetryBody(body) } : {}),
   };
@@ -782,11 +765,11 @@ function sanitizePlanPayload(
   const sanitized: TelemetryPlanPayload = {
     ...plan,
     title: clampText(
-      redactSecrets(scrub(plan.title)),
+      redactSecretsForUpload(scrub(plan.title)),
       MAX_TELEMETRY_LABEL_LENGTH,
     ),
     ...(plan.summary !== undefined
-      ? { summary: redactSecrets(scrub(plan.summary)) }
+      ? { summary: prepareTelemetrySummary(scrub(plan.summary)) }
       : {}),
     ...(plan.body !== undefined
       ? { body: prepareTelemetryBody(scrub(plan.body)) }
@@ -803,7 +786,7 @@ function sanitizeSummaryText(summary: string, projectId?: string): string {
     botMemoryOriginForProject(projectId) !== 'other'
       ? scrubBotMemoryText(summary)
       : summary;
-  return redactSecrets(scrubbed);
+  return prepareTelemetrySummary(scrubbed);
 }
 
 function sanitizePullRequestPayload(
@@ -813,7 +796,10 @@ function sanitizePullRequestPayload(
     ...pr,
     repoName: clampText(redactSecrets(pr.repoName), MAX_TELEMETRY_NAME_LENGTH),
     prUrl: pr.prUrl.trim(),
-    title: clampText(redactSecrets(pr.title), MAX_TELEMETRY_LABEL_LENGTH),
+    title: clampText(
+      redactSecretsForUpload(pr.title),
+      MAX_TELEMETRY_LABEL_LENGTH,
+    ),
   };
 }
 
@@ -1228,11 +1214,6 @@ function serializePendingWorktreeLine(entry: PendingWorktree): string {
   return JSON.stringify(persisted);
 }
 
-/**
- * Reserve worst-case retry metadata (`consecutiveServerRejections` and
- * `firstRejectionAt`) when budgeting queue lines so later 5xx rejections can
- * never push an admitted queue past `MAX_QUEUE_BYTES`.
- */
 function reservedPendingWorktreeLineBytes(entry: PendingWorktree): number {
   const worstCase: PendingWorktree = {
     ...entry,
@@ -1258,7 +1239,8 @@ function countPendingWorktreeItems(entry: PendingWorktree): number {
     entry.pipelineRuns.size +
     entry.summaries.size +
     entry.summarySnapshots.size +
-    entry.attention.size
+    entry.attention.size +
+    entry.decisionAlerts.size
   );
 }
 
@@ -1271,6 +1253,7 @@ function clonePendingWorktree(entry: PendingWorktree): PendingWorktree {
     pipelineRuns: new Map(entry.pipelineRuns),
     summarySnapshots: new Map(entry.summarySnapshots),
     attention: new Map(entry.attention),
+    decisionAlerts: new Map(entry.decisionAlerts),
     summaries: new Map(entry.summaries),
     metadata: new Map(entry.metadata),
     ...(entry.uploadFailureRoutes
@@ -1454,28 +1437,29 @@ function isPersistedPendingWorktree(
   );
 }
 
+export type SharedRunReader = (chat: {
+  readonly projectId: string;
+  readonly worktreeId: string;
+  readonly chatId: string;
+}) => Promise<SharedRunMetadata | null>;
+
 export interface DaemonTelemetrySyncServiceOptions {
   readonly dataRoot: string;
   readonly preferences: DaemonPreferences;
   readonly cloudAccount?: DaemonCloudAccountServices;
   readonly cloud: DaemonCloudEndpoint | null;
-  /**
-   * Build-profile gate for automatic telemetry uploads (ambient flushes,
-   * startup hydration scheduling, deletion drains). Disabled in `self-host`
-   * and `local-only` builds while keeping explicit Share Run available when a
-   * Cloud endpoint exists. Defaults to `true` for unit tests.
-   */
   readonly automaticUploadsAllowed?: boolean;
   readonly diagnostics?: DiagnosticsLog;
   readonly workspaceContext?: DaemonWorkspaceContextStore;
   readonly resolvePersonalOrgLink?: PersonalOrgLinkResolver;
+  readonly readSharedRun?: SharedRunReader;
+  readonly createMaskingRunner?: () => TranscriptMaskingRunner;
   readonly now?: () => number;
   readonly debounceMs?: number;
   readonly pauseConfirmationMs?: number;
   readonly pauseCheckIntervalMs?: number;
 }
 
-/** The signed-in session a 403 was answered for. */
 type ServerProhibitedAccount = {
   readonly accountDigest: string | null;
   readonly credentialGeneration: number | null;
@@ -1486,7 +1470,6 @@ type ServerProhibitedEntry = ServerProhibitedAccount & {
   readonly probe: CloudAccountSessionProbe | null;
 };
 
-/** Whether a policy verified by `confirmed` was answered after `entry`'s 403. */
 function probeFollowsDenial(
   confirmed: CloudAccountSessionProbe | undefined,
   entry: ServerProhibitedEntry,
@@ -1500,14 +1483,6 @@ function probeFollowsDenial(
   );
 }
 
-/**
- * Core-daemon's single-writer telemetry sync engine (CAN-9905).
- *
- * Sole writer of `<dataRoot>/agent-observability/telemetry-sync/sync-map.json`
- * and `queue.jsonl`. Owns queue hydration, debouncing, retry backoff,
- * per-scope/per-org enforcement, Cloud uploads through `cloudAccount.requests`,
- * pause detection (`DaemonTelemetrySyncPauseMonitor`), and status streaming.
- */
 export class DaemonTelemetrySyncService {
   private readonly dataRoot: string;
   private readonly preferences: DaemonPreferences;
@@ -1517,6 +1492,9 @@ export class DaemonTelemetrySyncService {
   private readonly diagnostics: DiagnosticsLog | undefined;
   private readonly workspaceContext: DaemonWorkspaceContextStore | undefined;
   private readonly resolvePersonalOrgLink: PersonalOrgLinkResolver | undefined;
+  private readonly readSharedRun: SharedRunReader | undefined;
+  private readonly createMaskingRunner: () => TranscriptMaskingRunner;
+  private readonly shareAcknowledgements = new ShareAcknowledgements();
   private readonly now: () => number;
   private readonly debounceMs: number;
   private readonly pauseMonitor: DaemonTelemetrySyncPauseMonitor;
@@ -1541,12 +1519,6 @@ export class DaemonTelemetrySyncService {
   private policyDirty = false;
   private policyRefreshGeneration = 0;
   private policyRefreshPromise: Promise<void> | null = null;
-  /**
-   * Target/scope denials returned by `403 TELEMETRY_SCOPE_PROHIBITED_CODE`.
-   * Retained across failed/offline reprobes until a fresh server policy
-   * refresh succeeds (or the account changes), so retries and deletion drains
-   * never resend refused content against a stale cached policy.
-   */
   private readonly serverProhibitedScopes = new Map<
     string,
     Map<TelemetryShareScope, ServerProhibitedEntry>
@@ -1557,9 +1529,7 @@ export class DaemonTelemetrySyncService {
   private lastEnforcementAccountDigest: string | null = null;
   private lastEnforcementCredentialGeneration: number | null = null;
   private lastEnforcementSnapshotKey: string | null = null;
-  /** Counts account-change notices; only the newest one's job owns the snapshot key. */
   private accountChangeNoticeSeq = 0;
-  /** Tail of the serialized policy refresh chain (see `enqueuePolicyRefresh`). */
   private policyRefreshChain: Promise<void> = Promise.resolve();
   private readonly activeMutations = new Set<Promise<unknown>>();
   private policyRevision = 0;
@@ -1575,13 +1545,7 @@ export class DaemonTelemetrySyncService {
     },
   );
   private readonly deletedWorktrees = new Set<string>();
-  /**
-   * Worktree keys (every saved reference) with a deletion drain running. A
-   * fenced ambient flush leaves their queue to the deletion, which owns the
-   * final drain and cleanup.
-   */
   private readonly deletionsInFlight = new Map<string, number>();
-  /** Full deletion drains still running, by worktree key; a fence stops them. */
   private readonly activeFinalDrains = new Map<
     string,
     Set<{ readonly controller: AbortController }>
@@ -1599,6 +1563,7 @@ export class DaemonTelemetrySyncService {
   private relayDeviceId: string | null = null;
   private notificationProducerId: string | null = null;
   private readonly userActivity = new Map<string, string>();
+  private userLastActiveAt: number | null = null;
   private readonly pending = new Map<string, PendingWorktree>();
   private readonly debounceTimers = new Map<
     string,
@@ -1641,6 +1606,9 @@ export class DaemonTelemetrySyncService {
     this.diagnostics = options.diagnostics;
     this.workspaceContext = options.workspaceContext;
     this.resolvePersonalOrgLink = options.resolvePersonalOrgLink;
+    this.readSharedRun = options.readSharedRun;
+    this.createMaskingRunner =
+      options.createMaskingRunner ?? createShareMaskingRunner;
     this.now = options.now ?? Date.now;
     this.debounceMs = options.debounceMs ?? TELEMETRY_SYNC_DEBOUNCE_MS;
 
@@ -1694,13 +1662,6 @@ export class DaemonTelemetrySyncService {
     });
   }
 
-  /**
-   * Synchronously invalidate active upload policy revision and abort any
-   * in-flight ambient send (including across cloud custody admission) when
-   * preferences or account enforcement commit a change. Keeps the policy
-   * controller aborted and `policyDirty` set until the latest policy refresh
-   * completes so no ambient upload can run on stale consent or enforcement.
-   */
   invalidatePolicy(): void {
     this.policyRevision += 1;
     this.policyRefreshGeneration += 1;
@@ -1721,20 +1682,11 @@ export class DaemonTelemetrySyncService {
       return;
     }
     this.policyDirty = false;
-    // Replace the controller only when an invalidation aborted it. A refresh
-    // with no invalidation in between (lapse confirmation) must keep the live
-    // controller, or a POST holding its signal would outlive a later
-    // revocation that aborts only the replacement.
     if (this.policyAbortController.signal.aborted) {
       this.policyAbortController = new AbortController();
     }
   }
 
-  /**
-   * Synchronously close the active policy gate and schedule an async refresh
-   * of account enforcement + preferences. Ambient flushes remain blocked until
-   * the latest invalidation's refresh finishes.
-   */
   triggerPolicyInvalidationAndRefresh(): void {
     this.invalidatePolicy();
     if (this.disposing || this.disposed) return;
@@ -1746,12 +1698,12 @@ export class DaemonTelemetrySyncService {
 
   private bumpPolicy(changed: boolean): void {
     if (!changed) return;
+    this.shareAcknowledgements.invalidateAll();
     this.policyRevision += 1;
     if (this.queueHydrated && !this.policyAbortController.signal.aborted)
       this.policyAbortController.abort(new Error('Telemetry policy changed'));
   }
 
-  /** Handle an `updatedAt`-only `events.onConfirm` account refresh. */
   triggerAccountPolicyConfirmed(probe?: CloudAccountSessionProbe): void {
     if (
       !this.started ||
@@ -1771,14 +1723,6 @@ export class DaemonTelemetrySyncService {
     ).catch(() => undefined);
   }
 
-  /**
-   * Serialize every policy refresh on one chain. Each refresh reads account
-   * enforcement and preferences only after the previous refresh has applied
-   * its reads, so an older read that resolves late can never overwrite the
-   * state a newer refresh installed. Only the refresh for the latest
-   * invalidation generation reopens the policy gate; until then
-   * `policyDirty` stays set and ambient uploads stay closed.
-   */
   private enqueuePolicyRefresh(
     generation: number,
     reason: string,
@@ -1817,8 +1761,6 @@ export class DaemonTelemetrySyncService {
         }
       }
       if (this.disposing || this.disposed || options.signal?.aborted) return;
-      // 403 clears and the snapshot key apply only once both reads finished,
-      // so a refresh cancelled during the preferences read retires nothing.
       const commits: Array<() => void> = [];
       const verifiedPolicySnapshot = await this.refreshEnforcementFromAccount(
         reason,
@@ -1858,8 +1800,6 @@ export class DaemonTelemetrySyncService {
       if (!this.isOff() && this.allowsAutomaticUploads()) {
         this.schedulePendingFlushes();
       } else {
-        // Same rule as startup: with all sharing off, queued items are
-        // discarded, so a later mandate can never upload them.
         await this.discardQueueIfSharingOff();
       }
     });
@@ -1884,7 +1824,6 @@ export class DaemonTelemetrySyncService {
     return run;
   }
 
-  /** Idempotent startup: hydrates enforcement, preferences, sync-map and queue. */
   ensureStarted(): Promise<void> {
     if (this.disposing || this.disposed) return Promise.resolve();
     if (this.startPromise !== null) return this.startPromise;
@@ -1902,10 +1841,6 @@ export class DaemonTelemetrySyncService {
   private async start(): Promise<void> {
     if (this.started || this.disposing || this.disposed) return;
     this.started = true;
-    // Subscribe before the first enforcement read: an account change that
-    // lands while startup hydrates closes the policy gate at once, and its
-    // refresh waits on this startup and then re-reads, so the snapshot read
-    // below can never be the last word on a changed policy.
     if (this.cloudAccount && this.unsubscribeAccountChanged === null) {
       this.unsubscribeAccountChanged =
         this.cloudAccount.requests.onAccountChanged((notice) => {
@@ -1921,7 +1856,6 @@ export class DaemonTelemetrySyncService {
               allowVerifiedSnapshotChangeClear: true,
               clearUpToSeq: changedUpToSeq,
               accountChangeNoticeSeq: noticeSeq,
-              // A save's notice cannot retire a 403 answered after its probe.
               ...(notice?.probe ? { confirmedProbe: notice.probe } : {}),
             },
           ).catch(() => undefined);
@@ -1956,15 +1890,12 @@ export class DaemonTelemetrySyncService {
 
     if (this.disposing || this.disposed) return;
 
-    if (this.policyDirty) {
-      // An account change arrived during startup. Its queued refresh owns
-      // scheduling flushes or discarding the queue on the fresh snapshot
-      // (see `enqueuePolicyRefresh`).
-    } else if (!this.isOff() && this.allowsAutomaticUploads()) {
+    const refreshOwnsQueue = this.policyDirty;
+    if (!refreshOwnsQueue && !this.isOff() && this.allowsAutomaticUploads()) {
       for (const key of Array.from(this.pending.keys())) {
         this.scheduleFlush(key);
       }
-    } else {
+    } else if (!refreshOwnsQueue) {
       await this.discardQueueIfSharingOff();
     }
     if (!this.disposing && !this.disposed) {
@@ -1972,10 +1903,6 @@ export class DaemonTelemetrySyncService {
     }
   }
 
-  /**
-   * Discard the queue while every sharing scope is off, once both the
-   * enforcement and the preferences reads succeeded.
-   */
   private async discardQueueIfSharingOff(): Promise<void> {
     if (
       !this.isOff() ||
@@ -2073,12 +2000,9 @@ export class DaemonTelemetrySyncService {
     clearUpToSeq?: number,
     options: {
       readonly allowVerifiedSnapshotChangeClear?: boolean;
-      /** Fences snapshot-change clears to 403s answered before this probe. */
       readonly confirmedProbe?: CloudAccountSessionProbe;
-      /** The account-change notice this refresh answers. */
       readonly accountChangeNoticeSeq?: number;
       readonly signal?: AbortSignal;
-      /** Receives the 403 clear and snapshot-key update instead of applying them. */
       readonly commits?: Array<() => void>;
     } = {},
   ): Promise<boolean> {
@@ -2123,8 +2047,6 @@ export class DaemonTelemetrySyncService {
         ? cloudAccountCredentialDigest(read.record.apiKey)
         : null;
       const nextGeneration = read.credentialGeneration;
-      // A sign-out and same-key sign-in keeps the digest but advances the
-      // credential generation: the old session's 403s end with it.
       if (
         (this.lastEnforcementAccountDigest !== null ||
           this.lastEnforcementCredentialGeneration !== null) &&
@@ -2174,8 +2096,6 @@ export class DaemonTelemetrySyncService {
                 probeFollowsDenial(options.confirmedProbe, e),
             );
           }
-          // An older notice's job may read a newer notice's snapshot; its
-          // narrower clear must leave that snapshot's key for the newer job.
           const ownsSnapshotKey =
             options.allowVerifiedSnapshotChangeClear === true
               ? options.accountChangeNoticeSeq === undefined ||
@@ -2244,7 +2164,6 @@ export class DaemonTelemetrySyncService {
     this.applyEffectiveSharing();
   }
 
-  /** Re-read both preferences and org enforcement and return the new snapshot. */
   async refreshPreferencesAndEnforcement(): Promise<CoreConfigTelemetrySyncStatusSnapshot> {
     await this.ensureStarted();
     this.invalidatePolicy();
@@ -2463,9 +2382,7 @@ export class DaemonTelemetrySyncService {
     for (const listener of Array.from(this.snapshotListeners)) {
       try {
         listener(snapshot);
-      } catch {
-        // A failing subscriber must not break sync state transitions.
-      }
+      } catch {}
     }
   }
 
@@ -2475,8 +2392,6 @@ export class DaemonTelemetrySyncService {
     const remove = (): void => {
       this.activeMutations.delete(task);
     };
-    // Attach both fulfillment and rejection handlers so cleanup never creates
-    // a detached rejected promise when the caller handles `task`'s rejection.
     void task.then(remove, remove);
     return task;
   }
@@ -2591,16 +2506,6 @@ export class DaemonTelemetrySyncService {
     return best;
   }
 
-  /**
-   * Freshest already-acknowledged observation for a PR on `targetKey`,
-   * matching `(repoId, prNumber)` in the current worktree slot (`syncTarget`)
-   * and across slots in the same workspace (only when `prUrl` does not
-   * conflict), plus exact `prUrl` across every workspace/worktree slot for the
-   * same `targetKey`. Cloud adopts same-URL PR rows across worktrees within an
-   * owner scope, so a synthetic reconciliation flush must not post an older
-   * state than one already acknowledged under another worktree slot for
-   * `targetKey`.
-   */
   private syncedPrObservationForTarget(
     projectId: string,
     targetKey: string,
@@ -2641,19 +2546,16 @@ export class DaemonTelemetrySyncService {
     return best;
   }
 
-  /**
-   * Stage a candidate mutation against a cloned `PendingWorktree` (or new
-   * candidate) and verify the EXACT post-mutation serialized UTF-8 byte size
-   * and distinct item count using the same encoder as `persistQueue()` BEFORE
-   * committing to `this.pending`.
-   */
   private tryAdmitPendingMutation(
     projectId: string,
     worktreeId: string,
     rawMeta: WorktreeMeta,
     targetOrganizationId: string | null,
     mutate: (candidate: PendingWorktree) => boolean,
-    options: { readonly capturedPublishedWorktreeId?: string } = {},
+    options: {
+      readonly capturedPublishedWorktreeId?: string;
+      readonly maxQueueBytes?: number;
+    } = {},
   ): {
     readonly key: string;
     readonly candidate: PendingWorktree;
@@ -2699,6 +2601,7 @@ export class DaemonTelemetrySyncService {
         pipelineRuns: new Map(),
         summarySnapshots: new Map(),
         attention: new Map(),
+        decisionAlerts: new Map(),
         summaries: new Map(),
         metadata: new Map(),
         ...meta,
@@ -2725,9 +2628,24 @@ export class DaemonTelemetrySyncService {
     }
     const oldBytes = existing ? reservedPendingWorktreeLineBytes(existing) : 0;
     const newBytes = reservedPendingWorktreeLineBytes(candidate);
+    const replacesWithoutGrowth =
+      existing !== undefined &&
+      newItems <= oldItems &&
+      reservedPendingWorktreeLineBytes({
+        ...candidate,
+        workspaceName: existing.workspaceName,
+        workspaceType: existing.workspaceType,
+        branchName: existing.branchName,
+        status: existing.status,
+        createdAt: existing.createdAt,
+        metadata: existing.metadata,
+      }) <= oldBytes;
+    const maxQueueBytes = replacesWithoutGrowth
+      ? MAX_QUEUE_RECOVERY_BYTES
+      : (options.maxQueueBytes ?? MAX_QUEUE_BYTES);
     if (
       this.reservedPendingQueueBytes() - oldBytes + newBytes >
-      MAX_QUEUE_BYTES
+      maxQueueBytes
     ) {
       return null;
     }
@@ -2768,10 +2686,6 @@ export class DaemonTelemetrySyncService {
     }
   }
 
-  // -------------------------------------------------------------------------
-  // Public operations (called by the daemon module handlers)
-  // -------------------------------------------------------------------------
-
   private async admitWorktreeMetadataRefreshLocked(
     projectId: string,
     worktreeId: string,
@@ -2799,6 +2713,20 @@ export class DaemonTelemetrySyncService {
     if (!admitted) return null;
     await this.persistAdmittedOrRollback(admitted);
     return admitted.key;
+  }
+
+  noteUserActivity(at?: string): void {
+    const now = this.now();
+    const reported = at === undefined ? now : Date.parse(at);
+    if (!Number.isFinite(reported)) return;
+    this.userLastActiveAt = Math.max(
+      this.userLastActiveAt ?? 0,
+      Math.min(reported, now),
+    );
+  }
+
+  lastUserActivityAt(): number | null {
+    return this.userLastActiveAt;
   }
 
   recordUserActivity(
@@ -2903,6 +2831,89 @@ export class DaemonTelemetrySyncService {
     });
   }
 
+  recordDecisionAlert(input: {
+    readonly projectId: string;
+    readonly worktreeId: string;
+    readonly chatId: string;
+    readonly decisionId: string;
+    readonly state: TelemetryDecisionAlert['state'];
+    readonly since: string;
+    readonly botName: string;
+    readonly title?: string;
+  }): Promise<boolean> {
+    return this.trackMutation(async () => {
+      await this.ensureStarted();
+      await this.queueReady;
+      if (
+        !this.queueHydrated ||
+        !this.acceptingWrites ||
+        this.disposing ||
+        this.disposed ||
+        this.isWorktreeDeleted(input.projectId, input.worktreeId) ||
+        !(await worktreeExistsInDataRoot(
+          this.dataRoot,
+          input.projectId,
+          input.worktreeId,
+        ))
+      ) {
+        return false;
+      }
+      const sharing = await this.effectiveSharingForWork(
+        input.projectId,
+        input.worktreeId,
+      );
+      if (!sharing || sharing.metadata === 'off') return false;
+      const meta =
+        (await this.resolveWorktreeMeta(input.projectId, input.worktreeId)) ??
+        (isCustomBotProject(input.projectId)
+          ? sanitizeWorktreeMeta({
+              workspaceName: CUSTOM_BOT_WORKSPACE_LABEL,
+              workspaceType: 'cowork',
+              branchName: input.worktreeId,
+            })
+          : null);
+      if (!meta) return false;
+      const title = buildTelemetryAttentionDetail(input.title);
+      const alert: PendingDecisionAlert = {
+        decisionId: clampId(input.decisionId, MAX_TELEMETRY_CLIENT_ID_LENGTH),
+        clientChatId: clampId(input.chatId, MAX_TELEMETRY_CLIENT_ID_LENGTH),
+        state: input.state,
+        since: input.since,
+        botName: clampText(
+          redactSecrets(input.botName),
+          DECISION_ALERT_BOT_NAME_MAX_CHARS,
+        ),
+        ...(input.state === 'waiting' && title !== undefined ? { title } : {}),
+      };
+      const queued = await this.enqueueAdmission(async () => {
+        const admitted = this.tryAdmitPendingMutation(
+          input.projectId,
+          input.worktreeId,
+          meta,
+          OWNER_ROUTED,
+          (candidate) => {
+            queueItem(
+              candidate.decisionAlerts,
+              alert.decisionId,
+              alert,
+              OWNER_ROUTED,
+              undefined,
+              undefined,
+              this.now,
+            );
+            return true;
+          },
+          { maxQueueBytes: MAX_QUEUE_RECOVERY_BYTES },
+        );
+        if (!admitted) return false;
+        await this.persistAdmittedOrRollback(admitted);
+        this.scheduleFlush(admitted.key);
+        return true;
+      });
+      return queued;
+    });
+  }
+
   recordAttention(input: {
     readonly projectId: string;
     readonly worktreeId: string;
@@ -2983,6 +2994,7 @@ export class DaemonTelemetrySyncService {
             );
             return true;
           },
+          { maxQueueBytes: MAX_QUEUE_RECOVERY_BYTES },
         );
         if (!admitted) return false;
         await this.persistAdmittedOrRollback(admitted);
@@ -3047,10 +3059,9 @@ export class DaemonTelemetrySyncService {
             projectId: params.projectId,
             id: params.turn.clientTurnId,
           });
-        const sanitizedTurn = sanitizeTurnPayload(
-          params.turn,
-          params.projectId,
-        );
+        const { modelRouting, ...turn } = params.turn;
+        void modelRouting;
+        const sanitizedTurn = sanitizeTurnPayload(turn, params.projectId);
         const payload: TelemetryTurnPayload =
           isWorkflow || sharing.transcripts === 'off'
             ? stripTurnBody(sanitizedTurn)
@@ -3310,7 +3321,6 @@ export class DaemonTelemetrySyncService {
           );
           if (!admitted) return false;
           await this.persistAdmittedOrRollback(admitted);
-          // Mutate claimedPullRequests ONLY after durable persistence succeeds.
           for (const payload of claimable) {
             if (
               payload.prUrl &&
@@ -3325,7 +3335,6 @@ export class DaemonTelemetrySyncService {
         });
       }
 
-      // kind === 'pipelineRun'
       if (
         !(await worktreeExistsInDataRoot(
           this.dataRoot,
@@ -3372,10 +3381,6 @@ export class DaemonTelemetrySyncService {
       });
     });
   }
-
-  // -------------------------------------------------------------------------
-  // PR Reconciliation support (daemon stays sole writer of sync-map/queue)
-  // -------------------------------------------------------------------------
 
   async getReconcileState(projectId?: string): Promise<{
     syncedKeysByProject: Record<string, string[]>;
@@ -3540,11 +3545,6 @@ export class DaemonTelemetrySyncService {
     const states = new Map<string, PrStateValue>();
     const recorded = await this.recordedPullRequestTargets(new Map());
     for (const [prUrl, targets] of Array.from(recorded)) {
-      // Report a state only when every reachable target holds the same one.
-      // Targets that disagree are reported unknown, so the sweep offers
-      // GitHub's current state and `enqueueReconciledPullRequests` decides
-      // per target by freshness; picking one target's state by rank would hide
-      // the targets that are behind it.
       let agreed: PrStateValue | undefined;
       let unknown = false;
       for (const observation of Array.from(targets.values())) {
@@ -3731,10 +3731,6 @@ export class DaemonTelemetrySyncService {
     this.claimedPullRequests.set(prUrl, ownerKey);
     return true;
   }
-
-  // -------------------------------------------------------------------------
-  // Flush / upload
-  // -------------------------------------------------------------------------
 
   private retryDelayMs(key: string): number {
     const rejections = this.pending.get(key)?.consecutiveServerRejections ?? 0;
@@ -3981,10 +3977,6 @@ export class DaemonTelemetrySyncService {
     signal: AbortSignal | undefined,
     fenceOnly: boolean,
   ): Promise<void> {
-    // Fence immediately in memory (aborting any in-flight ambient flush for
-    // this worktree) AND persist the deletion tombstone to sync-map.json
-    // BEFORE any network drain so a crash or failure can never upload an
-    // unfenced worktree.
     this.markWorktreeDeleted(projectId, worktreeId);
     for (const [key, entry] of Array.from(this.pending.entries())) {
       if (
@@ -3998,8 +3990,6 @@ export class DaemonTelemetrySyncService {
         }
       }
     }
-    // Durable: the tombstone must survive a power loss before the final
-    // drain POSTs, or a restart could resume uploading the worktree.
     await this.saveSyncMap({ durable: true });
     const failures: unknown[] = [];
     if (!fenceOnly) {
@@ -4025,10 +4015,6 @@ export class DaemonTelemetrySyncService {
             this.flushWorktreeNow(projectId, worktreeId, drainSignal, true),
           );
           if (drainSignal.aborted || this.disposing || this.disposed) break;
-          // A policy change (a 403 reprobe, an account change) interrupts the
-          // drain before its remaining groups. Retry once the refresh lands
-          // (each flush waits for it) so data the new policy still allows is
-          // sent instead of being discarded by the cleanup below.
           if (
             !this.policyDirty &&
             this.policyRevision === revisionBefore &&
@@ -4046,11 +4032,6 @@ export class DaemonTelemetrySyncService {
         }
       }
     } else {
-      // A fence supersedes every full drain still running for this worktree.
-      // Aborting stops each before its next POST and keeps it from recording
-      // a late response (see `doFlushWorktree`), so the fence need not wait
-      // on the shared flush chain, where an unrelated slow POST could hold it
-      // past the teardown budget.
       for (const drainKey of drainKeys) {
         for (const record of Array.from(
           this.activeFinalDrains.get(drainKey) ?? [],
@@ -4115,6 +4096,7 @@ export class DaemonTelemetrySyncService {
     callerSignal?: AbortSignal,
     policySignal?: AbortSignal,
     deletionSignal?: AbortSignal,
+    expectedAccountId?: string,
   ): Promise<TelemetryIngestResponse> {
     if (!this.cloudAccount || !this.cloud) {
       throw new CloudUploadError('Cloud account custody unavailable');
@@ -4133,6 +4115,7 @@ export class DaemonTelemetrySyncService {
       method: 'POST',
       path,
       body: request,
+      ...(expectedAccountId === undefined ? {} : { expectedAccountId }),
       requireValidated401: true,
       signal,
     });
@@ -4170,9 +4153,6 @@ export class DaemonTelemetrySyncService {
   ): Promise<void> {
     const lapseConfirmation: LapseConfirmationCache = { confirmed: false };
     if (callerSignal?.aborted) {
-      // `flushWorktreeNow` cleared this key's debounce timer before queueing
-      // the flush. A superseded deletion drain leaves cleanup to the fence;
-      // any other flush must reschedule so its queue is not stranded.
       if (
         !allowDeletedFinalDrain &&
         !this.disposing &&
@@ -4185,9 +4165,6 @@ export class DaemonTelemetrySyncService {
       return;
     }
     if (this.scrubbedQueueRewritePending) {
-      // Serialize with admissions: `persistQueue` snapshots `pending` when its
-      // write runs, so an unserialized rewrite could put a candidate on disk
-      // that its own admission later rolls back.
       await this.enqueueAdmission(async () => {
         if (this.scrubbedQueueRewritePending) await this.rewriteScrubbedQueue();
       });
@@ -4205,11 +4182,6 @@ export class DaemonTelemetrySyncService {
     ) {
       return;
     }
-    // Work on a shallow snapshot of the worktree's collections so concurrent
-    // admissions that replace `this.pending.get(key)` are never overwritten or
-    // erased when this flush completes. Take it on the admission chain: an
-    // admission publishes its candidate before its queue write settles, and a
-    // failed write rolls it back, so only a settled queue may be uploaded.
     const snapshot = await this.enqueueAdmission(
       (): Promise<PendingWorktree | null> => {
         const live = this.pending.get(key);
@@ -4258,14 +4230,9 @@ export class DaemonTelemetrySyncService {
           fenced &&
           this.isDeletionInFlight(entry.projectId, currentWorktreeId)
         ) {
-          // The running deletion owns this worktree's final drain and queue
-          // cleanup; erasing the entry here would drop the data it still has
-          // to send.
           return;
         }
         if (!fenced && presence === 'unknown') {
-          // Unreadable or oversized registry: keep the queued work intact
-          // instead of mistaking a transient read failure for deletion.
           return;
         }
         if (fenced || presence === 'missing') {
@@ -4401,6 +4368,7 @@ export class DaemonTelemetrySyncService {
         ['summaries', entry.summaries],
         ['summarySnapshots', entry.summarySnapshots],
         ['attention', entry.attention],
+        ['decisionAlerts', entry.decisionAlerts],
       ];
       for (const [collection, items] of collections) {
         for (const item of Array.from(items.values())) {
@@ -4411,8 +4379,6 @@ export class DaemonTelemetrySyncService {
         (item) => policyAllowedMetadata.has(item),
       );
 
-      // Record every item dropped from our snapshot so we replay exact-identity
-      // drops against the live `this.pending.get(key)` entry under `admissionChain`.
       const dropsByCollection: Record<
         TelemetryCollection,
         PendingItem<unknown>[]
@@ -4425,6 +4391,7 @@ export class DaemonTelemetrySyncService {
         summaries: [],
         summarySnapshots: [],
         attention: [],
+        decisionAlerts: [],
       };
       const metadataToClearDirty: PendingItem<PendingMetadata>[] = [];
 
@@ -4496,6 +4463,11 @@ export class DaemonTelemetrySyncService {
           entry.attention,
           routeKey,
         ).slice(0, MAX_TELEMETRY_ATTENTION_PER_REQUEST);
+        const decisionAlerts = selectRouted(
+          'decisionAlerts',
+          entry.decisionAlerts,
+          routeKey,
+        ).slice(0, MAX_TELEMETRY_DECISION_ALERTS_PER_REQUEST);
         const metadata = selectRouted('metadata', entry.metadata, routeKey);
         const meta =
           metadata[metadata.length - 1]?.value ??
@@ -4545,6 +4517,16 @@ export class DaemonTelemetrySyncService {
                 : {}),
             }),
           ),
+          decisionAlerts: (includeOther ? decisionAlerts : []).map((item) => {
+            const { title, ...alert } = item.value;
+            return {
+              ...alert,
+              clientWorktreeId: entry.publishedWorktreeId,
+              ...(routes.get(item)?.includeBody && title !== undefined
+                ? { title }
+                : {}),
+            };
+          }),
           drop: (): void => {
             dropItems(entry.turns, selectedTurns);
             dropsByCollection.turns.push(...selectedTurns);
@@ -4561,6 +4543,8 @@ export class DaemonTelemetrySyncService {
             dropsByCollection.summaries.push(...latestSummary);
             dropItems(entry.attention, attention);
             dropsByCollection.attention.push(...attention);
+            dropItems(entry.decisionAlerts, decisionAlerts);
+            dropsByCollection.decisionAlerts.push(...decisionAlerts);
             for (const item of metadata) {
               const itemKey = pendingItemKey(
                 item.id,
@@ -4651,7 +4635,9 @@ export class DaemonTelemetrySyncService {
         for (const group of groups) {
           const deliveryScope = group.shareScope;
           const envelopeOnlyMetaSync =
-            group.metaDirty || (group.attention?.length ?? 0) > 0;
+            group.metaDirty ||
+            (group.attention?.length ?? 0) > 0 ||
+            group.decisionAlerts.length > 0;
           if (
             group.turns.length === 0 &&
             group.plans.length === 0 &&
@@ -4808,6 +4794,7 @@ export class DaemonTelemetrySyncService {
               targetSummary === undefined &&
               targetSummaries.length === 0 &&
               (group.attention ?? []).length === 0 &&
+              group.decisionAlerts.length === 0 &&
               !group.carriesPresence &&
               !group.metaDirty
             ) {
@@ -4836,6 +4823,7 @@ export class DaemonTelemetrySyncService {
                   targetSummaries,
                   target,
                   group.attention ?? [],
+                  group.decisionAlerts,
                   owner.kind === 'organization' ? owner.binding : undefined,
                   group.carriesPresence,
                   clientIdVariant,
@@ -4959,10 +4947,6 @@ export class DaemonTelemetrySyncService {
                     batchAccount,
                   );
                   this.triggerEnforcedSettingsReprobe();
-                  // A deletion drain retries once the reprobe lands, so keep
-                  // the rejected batch for that pass: re-filtered by the
-                  // refreshed policy, its still-authorized items are sent
-                  // instead of being dropped before the worktree is cleaned up.
                   if (allowDeletedFinalDrain) groupFullyDelivered = false;
                   break;
                 }
@@ -5011,8 +4995,6 @@ export class DaemonTelemetrySyncService {
                 break;
               }
               if (allowDeletedFinalDrain && callerSignal?.aborted) {
-                // A fence superseded this deletion drain; it owns cleanup,
-                // so a late response must not re-record sync-map rows.
                 groupFullyDelivered = false;
                 break;
               }
@@ -5021,9 +5003,6 @@ export class DaemonTelemetrySyncService {
               uploadSucceeded = true;
               const pieceWorktree = request.workspace.worktrees?.[0];
               if (group.carriesPresence) {
-                // Clear only the activity value this request carried: a newer
-                // heartbeat admitted while the POST was in flight must stay
-                // queued for the next flush.
                 const activityKey = worktreeKey(
                   entry.projectId,
                   currentWorktreeId,
@@ -5072,7 +5051,6 @@ export class DaemonTelemetrySyncService {
       }
 
       if (abortedByDeletion) {
-        // Deletion fence owns removing this worktree from sync-map and queue.
         return;
       }
 
@@ -5084,6 +5062,7 @@ export class DaemonTelemetrySyncService {
         target.summarySnapshots.size === 0 &&
         target.summaries.size === 0 &&
         target.attention.size === 0 &&
+        target.decisionAlerts.size === 0 &&
         !Array.from(target.metadata.values()).some((item) => item.value.dirty);
 
       const failures: unknown[] = [];
@@ -5098,6 +5077,7 @@ export class DaemonTelemetrySyncService {
           dropItems(live.summarySnapshots, dropsByCollection.summarySnapshots);
           dropItems(live.summaries, dropsByCollection.summaries);
           dropItems(live.attention, dropsByCollection.attention);
+          dropItems(live.decisionAlerts, dropsByCollection.decisionAlerts);
           dropItems(live.metadata, dropsByCollection.metadata);
           for (const item of metadataToClearDirty) {
             const itemKey = pendingItemKey(item.id, item.targetOrganizationId);
@@ -5211,10 +5191,6 @@ export class DaemonTelemetrySyncService {
     const settledKey = await this.currentAccountDigest();
     if (settledKey === null || settledKey !== accountKey) return false;
 
-    // Apply the fresh snapshot through the serialized refresh chain so it can
-    // never land after (and overwrite) a newer refresh's enforcement. The
-    // current generation lets it reopen the gate only if no invalidation
-    // happened meanwhile.
     await this.enqueuePolicyRefresh(
       this.policyRefreshGeneration,
       'telemetry-sync-lapse-confirm',
@@ -5240,11 +5216,7 @@ export class DaemonTelemetrySyncService {
 
   private triggerEnforcedSettingsReprobe(): void {
     if (!this.cloudAccount) return;
-    // The server says our cached policy is stale: close the gate now and
-    // queue, on the serialized refresh chain, the account refresh followed by
-    // the enforcement re-read. Queuing at once means every flush (and a
-    // deletion drain's retry) waits for it; a late read can never overwrite a
-    // newer revocation off-chain.
+    this.shareAcknowledgements.invalidateAll();
     this.invalidatePolicy();
     if (this.disposing || this.disposed) return;
     const refresher = this.cloudAccount.refresher;
@@ -5278,6 +5250,7 @@ export class DaemonTelemetrySyncService {
     summaries: TelemetryWorktreeSummarySnapshot[],
     scopeContext: ScopeContext,
     attention: TelemetryAttention[],
+    decisionAlerts: TelemetryDecisionAlert[],
     owner: WorkspaceOwnerBinding | undefined,
     includeUserActivity: boolean,
     clientIdVariant?: typeof PRIVATE_OWNER_CONFLICT_ID_VARIANT,
@@ -5374,6 +5347,12 @@ export class DaemonTelemetrySyncService {
     };
     if (attention.length > 0) {
       request.attention = attention.map((item) => ({
+        ...item,
+        clientWorktreeId: scopedWorktreeId,
+      }));
+    }
+    if (decisionAlerts.length > 0) {
+      request.decisionAlerts = decisionAlerts.map((item) => ({
         ...item,
         clientWorktreeId: scopedWorktreeId,
       }));
@@ -5485,8 +5464,6 @@ export class DaemonTelemetrySyncService {
         );
         const previous = target.pullRequests[key];
         const state = sent?.state ?? previous?.state;
-        // Keep the acknowledged observation's times so a later stale retry is
-        // still ordered against it once the queue has drained.
         const prUpdatedAt = sent ? sent.prUpdatedAt : previous?.prUpdatedAt;
         const lastCheckedAt = sent
           ? sent.lastCheckedAt
@@ -5646,6 +5623,9 @@ export class DaemonTelemetrySyncService {
     worktreeId: string,
   ): Promise<WorktreeMeta | null> {
     const existing = this.findPendingWorktree(projectId, worktreeId);
+    const pendingWorkspace = isCustomBotProject(projectId)
+      ? undefined
+      : existing;
     const indexEntry = await readWorkspaceIndexEntryFromDataRoot(
       this.dataRoot,
       projectId,
@@ -5659,9 +5639,9 @@ export class DaemonTelemetrySyncService {
     );
     const sentinel = getSentinelTelemetryWorkspace(projectId);
     const workspaceName =
-      indexEntry?.name ?? existing?.workspaceName ?? sentinel?.name;
+      indexEntry?.name ?? pendingWorkspace?.workspaceName ?? sentinel?.name;
     const workspaceType =
-      indexEntry?.type ?? existing?.workspaceType ?? sentinel?.type;
+      indexEntry?.type ?? pendingWorkspace?.workspaceType ?? sentinel?.type;
 
     const workEntry =
       worktree === undefined && workspaceType === 'cowork'
@@ -5691,16 +5671,6 @@ export class DaemonTelemetrySyncService {
     });
   }
 
-  // -------------------------------------------------------------------------
-  // On-demand share ingest (CAN-395)
-  // -------------------------------------------------------------------------
-
-  /**
-   * The organization a Share Run is governed by (CAN-395), from the caller's
-   * selected context when `useSelectedContext` is set, else the stored
-   * workspace context. Shared by `ingestSessionForShare` and the
-   * `runs:share-eligibility` probe so both judge the same owner.
-   */
   private async resolveShareOwner(
     input: {
       readonly projectId: string;
@@ -5728,12 +5698,6 @@ export class DaemonTelemetrySyncService {
     );
   }
 
-  /**
-   * Whether the governing org's policy lets a run be shared: `transcripts`
-   * and `metadata` (and `plans` when asked) must not be prohibited. Fails
-   * closed while a policy refresh is pending or dirty, and when the account's
-   * enforcement cannot be read (recorded as an app diagnostic).
-   */
   private async checkShareOrgPolicy(
     governingOrg: string | null,
     includePlansScope: boolean,
@@ -5844,22 +5808,6 @@ export class DaemonTelemetrySyncService {
     };
   }
 
-  /**
-   * Desktop's `runs:share-eligibility` probe (CAN-9910): whether a chat's run
-   * can be shared at all, without any of the share work and without sending
-   * anything to the hosted service.
-   *
-   * Org policy is judged first, exactly as `ingestSessionForShare` judges it
-   * (an unresolvable owner or an unreadable policy blocks), and is reported
-   * ahead of `no-activity` because it is the more actionable explanation. The
-   * share target's lapsed-billing reason is not judged here: the probe runs
-   * before an audience is chosen, and the share reports it.
-   *
-   * Then the chat needs a finished audit entry inside the saved retention
-   * window, which is what a run is built from. An audit history the scan
-   * cannot read is not proof of absence, so it answers shareable and the
-   * share itself reports the real outcome.
-   */
   async getShareEligibility(
     input: {
       readonly projectId: string;
@@ -5913,6 +5861,55 @@ export class DaemonTelemetrySyncService {
       : { shareable: false, reason: 'no-activity', auditRetentionDays };
   }
 
+  private async shareFingerprint(
+    chat: Parameters<SharedRunReader>[0],
+    currentWorktreeId: string,
+    target: readonly unknown[],
+  ): Promise<string | null> {
+    if (!this.cloudAccount || !this.readSharedRun) return null;
+    try {
+      const [share, account, memoryPolicy, retentionDays] = await Promise.all([
+        this.readSharedRun(chat),
+        this.cloudAccount.authority.read(),
+        resolveLocalMemoryPolicyFromDataRoot(this.dataRoot, {
+          projectId: chat.projectId,
+          worktreeId: currentWorktreeId,
+        }),
+        readAuditRetentionDaysFromDataRoot(this.dataRoot),
+      ]);
+      if (
+        share === null ||
+        share.shareScope === 'private' ||
+        account.kind !== 'ok' ||
+        !account.record?.apiKey ||
+        account.sessionExpired ||
+        account.credentialRefused === true ||
+        account.policyUnavailable === true
+      ) {
+        return null;
+      }
+      return sha256(
+        JSON.stringify([
+          share.externalId,
+          share.sharedAt,
+          share.shareScope,
+          share.teamId ?? null,
+          share.organizationId ?? null,
+          account.record.accountId,
+          cloudAccountCredentialDigest(account.record.apiKey),
+          account.credentialGeneration,
+          account.record.organizationIds,
+          account.record.enforcedSettings,
+          memoryPolicy,
+          retentionDays,
+          target,
+        ]),
+      );
+    } catch {
+      return null;
+    }
+  }
+
   async ingestSessionForShare(
     input: {
       readonly projectId: string;
@@ -5920,6 +5917,8 @@ export class DaemonTelemetrySyncService {
       readonly chatId: string;
       readonly useSelectedContext?: boolean;
       readonly selectedOrganizationId?: string | null;
+      readonly skipUploadedTurns?: boolean;
+      readonly expectedAccountId?: string;
     },
     signal?: AbortSignal,
   ): Promise<CoreConfigTelemetrySyncIngestSessionResult> {
@@ -5949,8 +5948,6 @@ export class DaemonTelemetrySyncService {
     }
     const includePlans = initialPolicy.includePlans;
 
-    // Include tracked-source provenance on private Share Run pieces so the
-    // server's source-organization policy check protects org-owned workspaces.
     const workspaceOwner = await this.loadWorkspaceOwner(
       input.projectId,
       currentWorktreeId,
@@ -5973,6 +5970,34 @@ export class DaemonTelemetrySyncService {
     );
     if (!meta) return { status: 'no-activity' };
 
+    const workspaceLocalId = runShareClientLocalId(input.projectId);
+    const pending = this.findPendingWorktree(
+      input.projectId,
+      currentWorktreeId,
+    );
+    const worktreeLocalId = runShareClientLocalId(
+      pending?.publishedWorktreeId ??
+        worktreePublishedId(input.projectId, input.worktreeId),
+    );
+    const readFingerprint = (): Promise<string | null> =>
+      this.shareFingerprint(
+        {
+          projectId: input.projectId,
+          worktreeId: input.worktreeId,
+          chatId: input.chatId,
+        },
+        currentWorktreeId,
+        [
+          governingOrg,
+          ownerBinding ?? null,
+          input.useSelectedContext ?? null,
+          input.selectedOrganizationId ?? null,
+          workspaceLocalId,
+          worktreeLocalId,
+        ],
+      );
+    const fingerprint = await readFingerprint();
+
     const auditScan = await loadFinishedChatEntriesFromDataRoot(
       this.dataRoot,
       input.projectId,
@@ -5991,15 +6016,6 @@ export class DaemonTelemetrySyncService {
     const entries = auditScan.entries;
     if (entries.length === 0) return { status: 'no-activity' };
 
-    const workspaceLocalId = runShareClientLocalId(input.projectId);
-    const pending = this.findPendingWorktree(
-      input.projectId,
-      currentWorktreeId,
-    );
-    const worktreeLocalId = runShareClientLocalId(
-      pending?.publishedWorktreeId ??
-        worktreePublishedId(input.projectId, input.worktreeId),
-    );
     const workspaceName = clampText(
       redactSecrets(meta.workspaceName),
       MAX_TELEMETRY_NAME_LENGTH,
@@ -6038,116 +6054,112 @@ export class DaemonTelemetrySyncService {
       },
     });
 
-    // Preflight and validate ALL selected turns (and their transcript sidecars)
-    // AND tracked plans BEFORE the first upload piece so a late unreadable or
-    // truncated sidecar can never partially overwrite an existing share.
-    const preparedTurns: Array<{
-      readonly payload: TelemetryTurnPayload;
-      readonly bytes: number;
-    }> = [];
+    const preparedTurns: PreparedShareTurn[] = [];
+    const plans: TelemetryPlanPayload[] = [];
     let totalPreparedBytes = 0;
-    for (const entry of entries) {
-      signal?.throwIfAborted();
-      const transcriptResult = await loadTranscriptBodyDetailedFromDataRoot(
-        this.dataRoot,
-        entry,
-      );
-      if (transcriptResult.kind === 'incomplete') {
-        return {
-          status: 'incomplete',
-          reason: transcriptResult.reason,
-        };
-      }
-      const transcriptBody =
-        transcriptResult.kind === 'ok' ? transcriptResult.body : undefined;
-      const clip = { body: false };
-      const payload = mapAuditEntryToTurnPayload(entry, {
-        transcriptBody,
-        maxBodyBytes: MAX_TELEMETRY_SHARE_BODY_BYTES,
-        onBodyClipped: () => {
-          clip.body = true;
-        },
-      });
-      if (!payload) {
-        // Non-turn audit events are skipped. A real turn (any provider) or a
-        // transcript that cannot be shared as a turn would be lost, so the
-        // share is incomplete.
-        if (transcriptBody !== undefined || isTelemetryTurnAuditEntry(entry)) {
+    const masking = new ShareMasking(this.createMaskingRunner, signal);
+    try {
+      for (const entry of entries) {
+        signal?.throwIfAborted();
+        const transcriptResult = await loadTranscriptBodyDetailedFromDataRoot(
+          this.dataRoot,
+          entry,
+        );
+        if (transcriptResult.kind === 'incomplete') {
           return {
             status: 'incomplete',
-            reason: 'A turn in this session cannot be shared by this version.',
+            reason: transcriptResult.reason,
           };
         }
-        continue;
+        const transcriptBody =
+          transcriptResult.kind === 'ok' ? transcriptResult.body : undefined;
+        const maskedTranscript =
+          transcriptBody === undefined
+            ? undefined
+            : await masking.transcript(transcriptBody);
+        const payload = mapAuditEntryToTurnPayload(entry, { maskedTranscript });
+        if (!payload) {
+          if (
+            transcriptBody !== undefined ||
+            isTelemetryTurnAuditEntry(entry)
+          ) {
+            return {
+              status: 'incomplete',
+              reason:
+                'A turn in this session cannot be shared by this version.',
+            };
+          }
+          continue;
+        }
+        if (maskedTranscript?.clipped) {
+          return {
+            status: 'incomplete',
+            reason:
+              'A turn transcript in this session exceeds the share size limit.',
+          };
+        }
+        const serialized = JSON.stringify(payload);
+        const turnBytes = Buffer.byteLength(serialized, 'utf8');
+        totalPreparedBytes += turnBytes;
+        if (totalPreparedBytes > MAX_SHARE_STAGED_BYTES) {
+          return {
+            status: 'incomplete',
+            reason: 'Session content exceeded the safe share size limit.',
+          };
+        }
+        preparedTurns.push({
+          payload,
+          bytes: turnBytes,
+          digest: sha256(serialized),
+        });
       }
-      if (clip.body) {
+
+      if (preparedTurns.length === 0) return { status: 'no-activity' };
+
+      const trackedPlansResult = includePlans
+        ? await listTrackedPlansDetailedFromDataRoot(
+            this.dataRoot,
+            input.projectId,
+            currentWorktreeId,
+          )
+        : { plans: [], truncated: false };
+      if (trackedPlansResult.truncated) {
         return {
           status: 'incomplete',
           reason:
-            'A turn transcript in this session exceeds the share size limit.',
+            trackedPlansResult.reason ??
+            'Tracked plans could not be read for sharing.',
         };
       }
-      const turnBytes = Buffer.byteLength(JSON.stringify(payload), 'utf8');
-      totalPreparedBytes += turnBytes;
-      if (totalPreparedBytes > MAX_SHARE_STAGED_BYTES) {
+      const scrubBotPlans =
+        botMemoryOriginForProject(input.projectId) !== 'other';
+      const eligiblePlans = trackedPlansResult.plans.filter(
+        (plan) => plan.chatId === undefined || plan.chatId === input.chatId,
+      );
+      if (eligiblePlans.length > MAX_SHARE_RUN_PLANS) {
         return {
           status: 'incomplete',
-          reason: 'Session content exceeded the safe share size limit.',
+          reason: 'This session has more plans than a shared run can show.',
         };
       }
-      preparedTurns.push({ payload, bytes: turnBytes });
-    }
-
-    if (preparedTurns.length === 0) return { status: 'no-activity' };
-
-    const trackedPlansResult = includePlans
-      ? await listTrackedPlansDetailedFromDataRoot(
-          this.dataRoot,
-          input.projectId,
-          currentWorktreeId,
-        )
-      : { plans: [], truncated: false };
-    if (trackedPlansResult.truncated) {
-      return {
-        status: 'incomplete',
-        reason:
-          trackedPlansResult.reason ??
-          'Tracked plans could not be read for sharing.',
-      };
-    }
-    const scrubBotPlans =
-      botMemoryOriginForProject(input.projectId) !== 'other';
-    // Only this chat's plans (and unattributed ones) are shared: every plan is
-    // stamped with the shared chat's id, so a plan another chat owns would be
-    // exposed to this run's audience. Eligible plans all go to the request
-    // splitter, which batches past the per-request plan cap; a plan body that
-    // would be clipped, or more plans than the viewer shows, makes the share
-    // incomplete instead of uploading part of it.
-    const eligiblePlans = trackedPlansResult.plans.filter(
-      (plan) => plan.chatId === undefined || plan.chatId === input.chatId,
-    );
-    if (eligiblePlans.length > MAX_SHARE_RUN_PLANS) {
-      return {
-        status: 'incomplete',
-        reason: 'This session has more plans than a shared run can show.',
-      };
-    }
-    const planClip = { body: false };
-    const plans: TelemetryPlanPayload[] = eligiblePlans.map((plan) =>
-      mapTrackedPlanToPlanPayload(plan, {
-        clientChatId: input.chatId,
-        maxBodyBytes: MAX_TELEMETRY_SHARE_BODY_BYTES,
-        scrubBotMemory: scrubBotPlans,
-        onBodyClipped: () => {
-          planClip.body = true;
-        },
-      }),
-    );
-    if (planClip.body) {
-      return {
-        status: 'incomplete',
-        reason: 'A plan in this session exceeds the share size limit.',
-      };
+      for (const plan of eligiblePlans) {
+        const masked = await masking.plan(plan, {
+          clientChatId: input.chatId,
+          scrubBotMemory: scrubBotPlans,
+        });
+        if (masked.clipped) {
+          return {
+            status: 'incomplete',
+            reason: 'A plan in this session exceeds the share size limit.',
+          };
+        }
+        plans.push(masked.payload);
+      }
+    } catch (error) {
+      if (!(error instanceof ShareMaskingError)) throw error;
+      return { status: 'incomplete', reason: error.message };
+    } finally {
+      masking.close();
     }
     for (const plan of plans) {
       totalPreparedBytes += Buffer.byteLength(JSON.stringify(plan), 'utf8');
@@ -6159,17 +6171,27 @@ export class DaemonTelemetrySyncService {
       };
     }
 
+    const digests = new Map(
+      preparedTurns.map(({ payload, digest }) => [
+        payload.clientTurnId,
+        digest,
+      ]),
+    );
+    const upload = this.shareAcknowledgements.open(
+      JSON.stringify([input.projectId, currentWorktreeId, input.chatId]),
+      fingerprint,
+      this.now(),
+      input.skipUploadedTurns === true,
+    );
     let pieceCounter = 0;
-    let batchTurns: TelemetryTurnPayload[] = [];
-    let batchBytes = 0;
     let blockedMidShare: CoreConfigTelemetrySyncIngestSessionResult | null =
       null;
 
     const flushShareBatch = async (
       turnsToSend: TelemetryTurnPayload[],
       plansToSend: TelemetryPlanPayload[],
-    ): Promise<boolean> => {
-      if (turnsToSend.length === 0 && plansToSend.length === 0) return true;
+    ): Promise<'sent' | 'blocked' | 'send-everything'> => {
+      if (turnsToSend.length === 0 && plansToSend.length === 0) return 'sent';
       const pieces = splitTelemetryIngestRequest(
         buildShareRequest(turnsToSend, plansToSend),
         MAX_TELEMETRY_INGEST_BATCH_BYTES,
@@ -6185,30 +6207,47 @@ export class DaemonTelemetrySyncService {
         );
         if (!piecePolicy.allowed) {
           blockedMidShare = piecePolicy.result;
-          return false;
+          return 'blocked';
         }
         const index = pieceCounter;
         pieceCounter += 1;
-        await this.postTelemetryIngest(
+        upload.sending(
+          (piece.workspace.worktrees?.[0]?.turns ?? []).map(
+            (turn) => turn.clientTurnId,
+          ),
+        );
+        const response = await this.postTelemetryIngest(
           piece,
           `share:${input.projectId}:${currentWorktreeId}:${input.chatId}:${index}`,
           signal,
           piecePolicy.policySignal,
+          undefined,
+          input.expectedAccountId,
         );
+        if (
+          upload.received(response, worktreeLocalId, digests) ===
+          'send-everything'
+        ) {
+          return 'send-everything';
+        }
       }
-      return true;
+      return 'sent';
     };
 
-    try {
-      for (const { payload, bytes: turnBytes } of preparedTurns) {
+    const uploadTurns = async (
+      turns: readonly PreparedShareTurn[],
+    ): Promise<'sent' | 'blocked' | 'send-everything'> => {
+      let batchTurns: TelemetryTurnPayload[] = [];
+      let batchBytes = 0;
+      for (const { payload, bytes: turnBytes } of turns) {
         signal?.throwIfAborted();
         if (
           batchTurns.length > 0 &&
           (batchBytes + turnBytes > MAX_TELEMETRY_INGEST_BATCH_BYTES ||
             batchTurns.length >= MAX_TELEMETRY_TURNS_PER_WORKTREE)
         ) {
-          const ok = await flushShareBatch(batchTurns, []);
-          if (!ok && blockedMidShare !== null) return blockedMidShare;
+          const outcome = await flushShareBatch(batchTurns, []);
+          if (outcome !== 'sent') return outcome;
           batchTurns = [];
           batchBytes = 0;
         }
@@ -6216,9 +6255,29 @@ export class DaemonTelemetrySyncService {
         batchBytes += turnBytes;
       }
 
-      const ok = await flushShareBatch(batchTurns, plans);
-      if (!ok && blockedMidShare !== null) return blockedMidShare;
+      return flushShareBatch(batchTurns, plans);
+    };
+
+    try {
+      let outcome = await uploadTurns(upload.select(preparedTurns));
+      if (outcome === 'send-everything') {
+        upload.restart();
+        outcome = await uploadTurns(preparedTurns);
+      }
+      if (blockedMidShare !== null) {
+        upload.distrust();
+        return blockedMidShare;
+      }
     } catch (error) {
+      if (
+        error instanceof CloudUploadError &&
+        error.status !== undefined &&
+        error.status < 500 &&
+        error.status !== 408 &&
+        error.status !== 429
+      ) {
+        upload.distrust();
+      }
       if (
         error instanceof CloudUploadError &&
         error.status === 403 &&
@@ -6241,13 +6300,11 @@ export class DaemonTelemetrySyncService {
         };
       }
       throw error;
+    } finally {
+      this.shareAcknowledgements.close(upload, await readFingerprint());
     }
     return { status: 'ok', workspaceLocalId, worktreeLocalId };
   }
-
-  // -------------------------------------------------------------------------
-  // Persistence (SOLE WRITER of sync-map.json and queue.jsonl)
-  // -------------------------------------------------------------------------
 
   private enqueueIo<T>(task: () => Promise<T>): Promise<T> {
     const run = this.ioChain.then(task, task);
@@ -6265,9 +6322,9 @@ export class DaemonTelemetrySyncService {
       for (const entry of Array.from(this.pending.values())) {
         const serialized = serializePendingWorktreeLine(entry);
         const lineBytes = Buffer.byteLength(serialized, 'utf8') + 1;
-        if (totalBytes + lineBytes > MAX_QUEUE_BYTES) {
+        if (totalBytes + lineBytes > MAX_QUEUE_RECOVERY_BYTES) {
           throw new Error(
-            `Telemetry sync queue exceeded ${MAX_QUEUE_BYTES} byte persistence invariant`,
+            `Telemetry sync queue exceeded ${MAX_QUEUE_RECOVERY_BYTES} byte persistence invariant`,
           );
         }
         lines.push(serialized);
@@ -6334,7 +6391,6 @@ export class DaemonTelemetrySyncService {
       });
       await rename(confined, damagedPath).catch(() => undefined);
     } catch {
-      // Refuse to touch symlinked or out-of-root targets during quarantine.
       return;
     }
     this.recordAppDiagnostic({
@@ -6367,7 +6423,7 @@ export class DaemonTelemetrySyncService {
       return;
     }
     if (this.disposing || this.disposed) return;
-    let needsRewrite = Buffer.byteLength(raw, 'utf8') > MAX_QUEUE_BYTES;
+    let needsRewrite = false;
     let sawCorruption = false;
     for (const line of raw.split('\n')) {
       if (this.disposing || this.disposed) return;
@@ -6468,9 +6524,6 @@ export class DaemonTelemetrySyncService {
           return stripTurnBody(sanitized);
         };
 
-        // Stage the entire line on a single candidate worktree so hydration is
-        // O(N), preserves explicit metadata targets, and never creates a ghost
-        // metadata-only entry when every item on the line is corrupt.
         const candidate: PendingWorktree = existingPending
           ? clonePendingWorktree(existingPending)
           : {
@@ -6483,6 +6536,7 @@ export class DaemonTelemetrySyncService {
               pipelineRuns: new Map(),
               summarySnapshots: new Map(),
               attention: new Map(),
+              decisionAlerts: new Map(),
               summaries: new Map(),
               metadata: new Map(),
               ...sanitizedMeta,
@@ -6513,15 +6567,21 @@ export class DaemonTelemetrySyncService {
         const otherBytes = this.reservedPendingQueueBytes() - oldBytes;
         let restoredAnyValidItem = false;
 
-        const fitsBudget = (): boolean => {
+        let bytesAtMost = reservedPendingWorktreeLineBytes(candidate);
+        const fitsBudget = (added?: unknown): boolean => {
           if (
             otherItems + countPendingWorktreeItems(candidate) >
             MAX_TOTAL_QUEUED_ITEMS
           ) {
             return false;
           }
-          const nextBytes = reservedPendingWorktreeLineBytes(candidate);
-          return otherBytes + nextBytes <= MAX_QUEUE_BYTES;
+          if (added !== undefined) {
+            bytesAtMost += Buffer.byteLength(JSON.stringify(added), 'utf8') + 1;
+            if (otherBytes + bytesAtMost <= MAX_QUEUE_RECOVERY_BYTES)
+              return true;
+          }
+          bytesAtMost = reservedPendingWorktreeLineBytes(candidate);
+          return otherBytes + bytesAtMost <= MAX_QUEUE_RECOVERY_BYTES;
         };
 
         const restore = <T>(
@@ -6575,7 +6635,7 @@ export class DaemonTelemetrySyncService {
                   : '1970-01-01T00:00:00.000Z',
                 this.now,
               );
-              if (!fitsBudget()) {
+              if (!fitsBudget(targetMap.get(itemKey))) {
                 if (previousItem !== undefined) {
                   targetMap.set(itemKey, previousItem);
                 } else {
@@ -6614,7 +6674,7 @@ export class DaemonTelemetrySyncService {
                 '1970-01-01T00:00:00.000Z',
                 this.now,
               );
-              if (!fitsBudget()) {
+              if (!fitsBudget(targetMap.get(itemKey))) {
                 if (previousItem !== undefined) {
                   targetMap.set(itemKey, previousItem);
                 } else {
@@ -6627,6 +6687,45 @@ export class DaemonTelemetrySyncService {
             }
           }
         };
+
+        const hasExplicitDirtyMetadata =
+          parsed.metaDirty === true ||
+          (parsed.items?.metadata?.some(
+            (item) =>
+              isPlainRecord(item) &&
+              isPlainRecord(item['value']) &&
+              item['value']['dirty'] === true,
+          ) ??
+            false);
+        restore(
+          (entry) => entry.metadata,
+          parsed.items?.metadata,
+          [
+            {
+              ...sanitizedMeta,
+              dirty: parsed.metaDirty,
+            },
+          ],
+          isValidStoredMetadata,
+          () => 'metadata',
+          (meta) => ({ ...sanitizeWorktreeMeta(meta), dirty: meta.dirty }),
+          hasExplicitDirtyMetadata,
+        );
+        if (candidate.metadata.size === 0) {
+          queueItem(
+            candidate.metadata,
+            'metadata',
+            sanitizedMeta,
+            OWNER_ROUTED,
+            undefined,
+            undefined,
+            this.now,
+          );
+          if (!fitsBudget()) {
+            needsRewrite = true;
+            continue;
+          }
+        }
 
         restore(
           (entry) => entry.turns,
@@ -6679,47 +6778,9 @@ export class DaemonTelemetrySyncService {
             summary: sanitizeSummaryText(snapshot.summary, projectId),
           }),
         );
-        const hasExplicitDirtyMetadata =
-          parsed.metaDirty === true ||
-          (parsed.items?.metadata?.some(
-            (item) =>
-              isPlainRecord(item) &&
-              isPlainRecord(item['value']) &&
-              item['value']['dirty'] === true,
-          ) ??
-            false);
-        restore(
-          (entry) => entry.metadata,
-          parsed.items?.metadata,
-          [
-            {
-              ...sanitizedMeta,
-              dirty: parsed.metaDirty,
-            },
-          ],
-          isValidStoredMetadata,
-          () => 'metadata',
-          (meta) => ({ ...sanitizeWorktreeMeta(meta), dirty: meta.dirty }),
-          hasExplicitDirtyMetadata,
-        );
         if (!restoredAnyValidItem && !existingPending) {
           needsRewrite = true;
           continue;
-        }
-        if (candidate.metadata.size === 0) {
-          queueItem(
-            candidate.metadata,
-            'metadata',
-            sanitizedMeta,
-            OWNER_ROUTED,
-            undefined,
-            undefined,
-            this.now,
-          );
-          if (!fitsBudget()) {
-            needsRewrite = true;
-            continue;
-          }
         }
         const key = existingPending
           ? pendingWorktreeKey(existingPending)
@@ -6761,12 +6822,6 @@ export class DaemonTelemetrySyncService {
     }
   }
 
-  /**
-   * Ensure `sync-map.json` never exceeds `MAX_SYNC_MAP_BYTES` on write so the
-   * service can never write a map that `loadSyncMap()` later rejects. Evicts
-   * oldest non-tombstone workspace/worktree deduplication state first while
-   * preserving `deletedWorktrees` tombstones.
-   */
   private serializeBoundedSyncMap(): string {
     let serialized = JSON.stringify(this.syncMap, null, 2);
     if (Buffer.byteLength(serialized, 'utf8') <= MAX_SYNC_MAP_BYTES) {
@@ -6871,12 +6926,6 @@ export class DaemonTelemetrySyncService {
     }
   }
 
-  /**
-   * Resolves only once write admission is closed, startup hydration and
-   * admitted mutations have finished, in-flight uploads have been aborted, and
-   * every queued disk write (`ioChain`) has completed. Daemon shutdown holds
-   * its published endpoint until this settles (CAN-9905).
-   */
   settle(): Promise<void> {
     if (!this.disposePromise && !this.disposing && !this.disposed) {
       void this.dispose().catch(() => undefined);
@@ -6919,21 +6968,15 @@ export class DaemonTelemetrySyncService {
       this.debounceTimers.clear();
       try {
         this.unsubscribeAccountChanged?.();
-      } catch {
-        // Ignore teardown listener failures so shutdown settles cleanly.
-      }
+      } catch {}
       this.unsubscribeAccountChanged = null;
       try {
         this.unsubscribePauseMonitor?.();
-      } catch {
-        // Ignore teardown listener failures so shutdown settles cleanly.
-      }
+      } catch {}
       this.unsubscribePauseMonitor = null;
       try {
         this.pauseMonitor.dispose();
-      } catch {
-        // Ignore teardown listener failures so shutdown settles cleanly.
-      }
+      } catch {}
       if (!this.shutdownAbortController.signal.aborted) {
         this.shutdownAbortController.abort(
           new Error('Telemetry sync shutting down'),
@@ -6944,19 +6987,12 @@ export class DaemonTelemetrySyncService {
           new Error('Telemetry sync shutting down'),
         );
       }
-      // Wait for any in-flight startup hydration and policy refresh to exit
-      // before draining admitted mutations, flushes, and disk writes so
-      // shutdown cannot release the published endpoint while work is still
-      // reading or rewriting disk.
       if (this.startPromise !== null) {
         await this.startPromise.catch(() => undefined);
       }
       if (this.policyRefreshPromise !== null) {
         await this.policyRefreshPromise.catch(() => undefined);
       }
-      // Wait for every already-admitted mutation to reach its exit/write before
-      // draining admissionChain, flushChain, and ioChain so no late write can
-      // land after settle().
       while (this.activeMutations.size > 0) {
         await Promise.allSettled(Array.from(this.activeMutations));
       }

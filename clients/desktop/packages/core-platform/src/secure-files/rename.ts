@@ -24,19 +24,16 @@ export const NODE_OPERATIONS: SecureFileOperations = {
     open(target, constants.O_RDONLY | constants.O_DIRECTORY),
 };
 
-/** Windows opens directories as the shared D1 flush does. */
 export const WINDOWS_OPERATIONS: SecureFileOperations = {
   ...NODE_OPERATIONS,
   openDirectory: (target) => openDirectoryForFlush(target, 'win32'),
 };
 
-/** `attempts` counts total tries; 1 disables retry. */
 export interface RetryPolicy {
   readonly attempts: number;
   readonly delay: (ms: number) => Promise<void>;
 }
 
-// Windows scanners and indexers briefly hold new files open.
 const LOCK_CODES = new Set(['EPERM', 'EBUSY', 'EACCES']);
 const NO_LINK_CODES = new Set([
   'ENOTSUP',
@@ -85,12 +82,6 @@ function assertSource(stats: BigIntStats): void {
   }
 }
 
-/**
- * Singly-linked regular sources, inside caller-private parents. Identity re-checks
- * narrow, but do not eliminate, races with another local process there.
- * No-replace publishes by hard link, never by copy, and never touches an
- * existing target. `posixLinks` maps EPERM from link(2) to unsupported.
- */
 export async function renameRegularFile(
   { from, to, mode }: Request,
   operations: SecureFileOperations,
@@ -137,20 +128,16 @@ export async function renameRegularFile(
   }
   const [published, current] = [await node(to), await node(from)];
   if (published === null || !sameNode(source, published)) {
-    // Roll back only a link of the swapped source still at `from`; any other
-    // node at `to` is not ours to remove.
     if (published && current && sameNode(published, current)) {
       await operations.unlink(to);
     }
     throw secureFileError('source_changed', 'rename source changed');
   }
-  // A replaced or missing source is not ours to unlink after publication.
   if (current === null || !sameNode(source, current)) {
     return { kind: 'renamed', sourceState: 'changed-or-absent' };
   }
   try {
     await withRetry(async () => {
-      // A lock retry must not unlink a replacement that appeared while waiting.
       const remaining = await node(from);
       if (remaining === null || !sameNode(source, remaining)) {
         throw secureFileError('source_changed', 'rename source changed');
@@ -159,7 +146,6 @@ export async function renameRegularFile(
     }, policy);
     return RENAMED;
   } catch {
-    // Already published; retrying publication could clobber a newer target.
     try {
       const remaining = await node(from);
       return remaining && sameNode(source, remaining)

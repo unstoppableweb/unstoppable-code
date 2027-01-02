@@ -7,7 +7,6 @@ import { BrowserServerOrigin } from './BrowserServerOrigin';
 
 interface BrowserPrintRequestNoticeProps {
   browserId: string;
-  /** Masks the page's server in session replay (a paired computer's). */
   maskServer?: boolean;
 }
 
@@ -19,11 +18,6 @@ function originHost(origin: string): string | undefined {
   }
 }
 
-/**
- * A print the page asked for during an agent's action, waiting for the agent
- * or the user. Like the chooser notice, it sits under the browser bar in the
- * pane's flow, because the native page view covers anything layered over it.
- */
 export function BrowserPrintRequestNotice({
   browserId,
   maskServer = false,
@@ -74,7 +68,6 @@ export function BrowserPrintRequestNotice({
             title={request.frameOrigin}
             masked={maskServer}
           >
-            {/* A sandboxed frame's opaque origin has no host; name the page's. */}
             {`${
               originHost(request.frameOrigin) ??
               originHost(request.topOrigin) ??

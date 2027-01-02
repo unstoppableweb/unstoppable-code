@@ -8,10 +8,8 @@ import type { CanopyFramedConnection } from '@canopy/core-transport/types';
 
 export const PEER_SECRET = 'socket-peer-secret';
 export const PEER_AUTH = { secret: PEER_SECRET, dataRootHash: 'a'.repeat(64) };
-/** Set on both ends; fits the shared suite's 6 MiB stream frames. */
 export const PEER_MAX_FRAME_BYTES = 16 * 1024 * 1024;
 
-/** Bounded, so a missed settle fails an assertion instead of the Jest timeout. */
 export async function within<T>(promise: Promise<T>): Promise<T | 'timeout'> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   const late = new Promise<'timeout'>((resolve) => {
@@ -20,26 +18,20 @@ export async function within<T>(promise: Promise<T>): Promise<T | 'timeout'> {
   return Promise.race([promise, late]).finally(() => clearTimeout(timer));
 }
 
-/** `auth` runs the server handshake; `silent` never writes; `drop` hangs up. */
 export type PeerScript = 'auth' | 'silent' | 'drop';
 export interface SocketPeer {
   readonly kind: 'socket' | 'pipe';
   readonly path: string;
-  /** Raw sockets accepted so far, open or closed. */
   readonly accepted: readonly Socket[];
-  /** The next server connection to finish its handshake. */
   next(): Promise<CanopyFramedConnection>;
-  /** Waits for every accepted socket to close; bounded by the test timeout. */
   allClosed(): Promise<boolean>;
   close(): Promise<void>;
 }
 
-/** A scripted core on a short Unix socket path, or a named pipe on Windows. */
 export async function listenSocketPeer(
   script: PeerScript = 'auth',
 ): Promise<SocketPeer> {
   const kind = process.platform === 'win32' ? 'pipe' : 'socket';
-  // macOS caps socket paths near 104 bytes; the default tmpdir can exceed it.
   const dir = kind === 'socket' ? mkdtempSync('/tmp/ccn-') : undefined;
   const path = dir ? join(dir, 's') : `\\\\.\\pipe\\ccn-${randomUUID()}`;
   const accepted: Socket[] = [];
@@ -49,7 +41,6 @@ export async function listenSocketPeer(
     accepted.push(socket);
     socket.on('error', () => {});
     if (script === 'drop') socket.destroy();
-    // Drain writes so a silent peer can observe EOF without replying.
     if (script === 'silent') socket.resume();
     if (script !== 'auth') return;
     const connection = createCanopyFramedConnection(socket, {
@@ -85,7 +76,6 @@ export async function listenSocketPeer(
       return true;
     },
     async close(): Promise<void> {
-      // After a Jest timeout, report the sockets allClosed() was waiting for.
       const leaked = [...awaitingClose]
         .filter((socket) => !socket.closed)
         .map((socket) => ({

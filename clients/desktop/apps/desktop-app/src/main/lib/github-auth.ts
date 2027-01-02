@@ -1,12 +1,7 @@
 import { execFile } from 'node:child_process';
-import { mkdir, readFile } from 'node:fs/promises';
-import { dirname } from 'node:path';
+import { readFile } from 'node:fs/promises';
 import { promisify } from 'node:util';
-import {
-  getGitHubPatFilePath,
-  getInternalLegacySharedGitHubPatFilePath,
-  getLegacyGitHubPatFilePath,
-} from './paths';
+import { getGitHubPatFilePath, getLegacyGitHubPatFilePath } from './paths';
 import type {
   GitHubCliStatus,
   StoredSecretReadResult,
@@ -16,8 +11,8 @@ import {
   parseGitHubCliStatusOutput,
   type GitHubCliHostEntry,
   type GitHubCliObservation,
-  type GitHubCredentialDescription,
-} from '@canopy/core-runtime/node/github';
+} from '@canopy/core-runtime/node/github/github-cli-status';
+import { type GitHubCredentialDescription } from '@canopy/core-runtime/node/github/request-handle';
 import { hostOperatingSystem } from '@canopy/core-platform/host-platform';
 import {
   getSecretStoragePolicy,
@@ -43,16 +38,7 @@ let cachedToken: string | null = null;
 let cachedSource: GitHubTokenSource = 'none';
 let cachedAt = 0;
 let cachedBackend: string | null = null;
-/**
- * Whether the latest credential resolution found a token. Read
- * synchronously by the local-only egress guard (docs/local-only-build.md),
- * which allows the GitHub hosts only while GitHub is connected.
- */
 let lastResolutionHadToken = false;
-/**
- * Bumped by `invalidateTokenCache()`, so a resolution that was in flight when
- * GitHub was disconnected can't set `lastResolutionHadToken` back to true.
- */
 let credentialGeneration = 0;
 
 export function hasResolvedGitHubCredential(): boolean {
@@ -65,30 +51,9 @@ function noteResolution(generation: number, token: string): void {
   }
 }
 
-type StoredTokenRead = StoredSecretReadResult<string> & {
-  migrationDeferred?: boolean;
-};
+type StoredTokenRead = StoredSecretReadResult<string>;
 
-export async function readStoredPatWithStatus(): Promise<
-  StoredSecretReadResult<string>
-> {
-  const result = await readStoredPatResult();
-  if (result.status !== 'ok') return result;
-  return {
-    status: 'ok',
-    value: result.value,
-    ...(result.migrationWriteFailure
-      ? { migrationWriteFailure: result.migrationWriteFailure }
-      : {}),
-  };
-}
-
-/**
- * The PAT read returns a secure-storage failure as a result, so the user just
- * appears signed out of GitHub. Report it: the closed storage record for a
- * storage failure, and a static source (never the error) for an unreadable file.
- */
-async function readStoredPatResult(): Promise<StoredTokenRead> {
+export async function readStoredPatWithStatus(): Promise<StoredTokenRead> {
   const result = await readStoredPatUnreported();
   if (result.status === 'storage-error') {
     reportSecureStorageFailure('github-pat', result.failure);
@@ -104,33 +69,14 @@ async function readStoredPatResult(): Promise<StoredTokenRead> {
 
 async function readStoredPatUnreported(): Promise<StoredTokenRead> {
   const policy = getSecretStoragePolicy();
-  const filePath = getGitHubPatFilePath();
   try {
     const migration = await migrateSecureStorageFile<string>({
-      currentPath: filePath,
-      legacyPath: getInternalLegacySharedGitHubPatFilePath(),
+      currentPath: getGitHubPatFilePath(),
       decode: (raw) => policy.decrypt(raw),
-      encode: (token) => policy.encrypt(token),
-      storeKind: 'github-pat',
-      beforeWrite: async () => {
-        await mkdir(dirname(filePath), { recursive: true, mode: 0o700 });
-        policy.assertCanWrite();
-      },
-      writeOptions: { mode: 0o600 },
     });
     switch (migration.status) {
       case 'current':
-      case 'migrated':
         return { status: 'ok', value: migration.value };
-      case 'legacy-decoded-write-deferred':
-        return {
-          migrationDeferred: true,
-          status: 'ok',
-          value: migration.value,
-          ...(migration.secureStorageFailure
-            ? { migrationWriteFailure: migration.secureStorageFailure }
-            : {}),
-        };
       case 'storage-error':
         return {
           status: 'storage-error',
@@ -138,10 +84,6 @@ async function readStoredPatUnreported(): Promise<StoredTokenRead> {
         };
       case 'current-error':
         return { status: 'error', error: migration.error };
-      case 'foreign-legacy-skipped':
-        return migration.secureStorageFailure
-          ? { status: 'ok', value: null, migrationDeferred: true }
-          : { status: 'error', error: new Error('Secure store read failed') };
       case 'absent':
         try {
           return {
@@ -152,11 +94,6 @@ async function readStoredPatUnreported(): Promise<StoredTokenRead> {
           if (isMissingFileError(error)) return { status: 'ok', value: null };
           throw error;
         }
-      default:
-        return {
-          status: 'error',
-          error: new Error('Secure store read failed'),
-        };
     }
   } catch (error) {
     const failure = getSecureStorageFailure(error);
@@ -180,10 +117,6 @@ export async function loadStoredPat(): Promise<string> {
 
 export async function loadGhCliToken(): Promise<string> {
   try {
-    // Bypass the Canopy-managed PAT injection so this returns gh's own
-    // credential-store token, not whatever we injected as GH_TOKEN.
-    // Externally-set GH_TOKEN still passes through (we never strip
-    // user-provided env vars).
     const { stdout } = await execFileAsync(
       getBundledGhBinaryPath(),
       ['auth', 'token'],
@@ -215,14 +148,12 @@ function storedCredentialState(stored: StoredTokenRead): StoredCredentialState {
   return stored.value ? 'present' : 'absent';
 }
 
-/** One credential resolution, with what it saw of the secure store. */
 async function resolveGitHubCredential(): Promise<{
   token: string;
   source: GitHubTokenSource;
   storedCredential: StoredCredentialState;
 }> {
   if (cachedToken && Date.now() - cachedAt < TOKEN_TTL_MS) {
-    // Only a readable store's PAT, or its absence, is ever cached.
     if (cachedSource === 'gh-cli')
       return {
         token: cachedToken,
@@ -238,7 +169,6 @@ async function resolveGitHubCredential(): Promise<{
           storedCredential: 'present',
         };
     } catch (error) {
-      // The cached PAT is no longer readable: the user appears signed out.
       const failure = getSecureStorageFailure(error);
       if (failure) reportSecureStorageFailure('github-pat', failure);
       const token = await loadGhCliToken();
@@ -250,7 +180,7 @@ async function resolveGitHubCredential(): Promise<{
     }
   }
 
-  const stored = await readStoredPatResult();
+  const stored = await readStoredPatWithStatus();
   let token = stored.status === 'ok' ? (stored.value ?? '') : '';
   let source: GitHubTokenSource = token ? 'pat' : 'none';
 
@@ -261,7 +191,7 @@ async function resolveGitHubCredential(): Promise<{
     }
   }
 
-  if (token && stored.status === 'ok' && !stored.migrationDeferred) {
+  if (token && stored.status === 'ok') {
     cachedToken = token;
     cachedSource = source;
     cachedAt = Date.now();
@@ -283,10 +213,6 @@ export async function resolveGitHubTokenWithSource(): Promise<{
   return { token, source };
 }
 
-/**
- * The credential's source and the secure store's state, from the same
- * resolution and cache as `resolveGitHubToken`; the token is dropped here.
- */
 export async function describeGitHubCredential(): Promise<GitHubCredentialDescription> {
   const generation = credentialGeneration;
   const { token, source, storedCredential } = await resolveGitHubCredential();
@@ -307,12 +233,6 @@ const GH_ENV_TOKEN_SOURCES: ReadonlySet<string> = new Set(
   GITHUB_CLI_ENVIRONMENT_VARIABLES,
 );
 
-/**
- * Runs the bundled `gh auth status --json hosts` without Canopy secrets or the
- * user environment, so it reports gh's own credential store (or an externally
- * set GH_TOKEN/GITHUB_TOKEN), not whether Canopy injected a PAT. `signal`
- * stops gh and rejects with its reason; it is never read as an observation.
- */
 export async function observeGitHubCli(
   signal?: AbortSignal,
 ): Promise<GitHubCliObservation> {
@@ -383,7 +303,6 @@ function summarizeGhHostEntries(
   };
 }
 
-/** The `settings:github-cli-status` response for one observation. */
 export function legacyGitHubCliStatus(
   observation: GitHubCliObservation,
 ): GitHubCliStatus {
@@ -405,10 +324,6 @@ export function legacyGitHubCliStatus(
   }
 }
 
-/**
- * The GitHub CLI status, read directly. For retained direct callers only;
- * interfaces read `core.integration.get`.
- */
 export async function checkGitHubCliStatus(): Promise<GitHubCliStatus> {
   return legacyGitHubCliStatus(await observeGitHubCli());
 }

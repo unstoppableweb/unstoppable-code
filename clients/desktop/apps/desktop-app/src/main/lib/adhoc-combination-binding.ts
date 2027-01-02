@@ -11,12 +11,9 @@ import { listWorkspaceItems } from './workspace-service';
 function reportFailure(error: unknown): void {
   try {
     reportOrgProjectAutoConversionFailure(error);
-  } catch {
-    // Even a failing host reporter cannot affect a committed join or refresh.
-  }
+  } catch {}
 }
 
-/** Bind eligible combinations before replying; ownership always comes from disk. */
 export async function bindCombinationAfterJoin<
   T extends AdhocMultiRepoCombineResponse,
 >(response: T, mode: AdhocMultiRepoMode): Promise<T> {
@@ -33,8 +30,6 @@ export async function bindCombinationAfterJoin<
     reportFailure(error);
   }
 
-  // A refusal/null/error can still race a successful manual or queued binding.
-  // Refresh independently of conversion, and never synthesize an event's owner.
   try {
     const destination = (
       await listWorkspaceItems({ includeEmptyTemporary: true })

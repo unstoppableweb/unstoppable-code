@@ -1,50 +1,8 @@
-/**
- * CAN-9912 desktop daemon route golden suite for `core.worktree.create`
- * (`daemon-worktree-create-route.ts`, Path B flip, `win32: true`).
- *
- * Covers:
- * - Platform selection (`darwin`, `linux`, `win32`)
- * - Fail-closed unadvertised operation (no in-process creation or Git fallback)
- * - Keyed create / `receiptCaller`, absent caller, remote caller, and
- *   renderer-relay caller exclusion
- * - Deferred Git setup (`deferGitSetup: true`) excluded BEFORE daemon selection
- *   with failure and cancellation exercised through the registered route
- * - Populated workspace routing (`existingWorktreeIds` matching persisted rows)
- *   vs caller-only unpersisted name reservation fallback
- * - Real `CanopyClient` transport disconnect (`client.signal.aborted`),
- *   non-aborted transport rejection, result parse failure, and success-path
- *   `afterWrite` failure treated as uncertain outcome (`mayHaveCompleted`)
- *   carrying the exact transmitted idempotency key, plus `recoveryRequired`
- *   cache/list refresh
- * - Unresolved submission retention and same-key daemon replay after committed
- *   reply loss (asserting one worktree and one checkout), plus distinct stable
- *   IPC presentations for definite unavailable vs uncertain completion
- * - Desktop completion lifecycle (panel layout seeding, effective
- *   scripts/hooks, `beforeGitReady`, `onGitReady`, `publishWorktreeGitReady`,
- *   usage recording, `onGitSetupSettled`, `onGitFailed`, non-blocking detached
- *   post-create setup, and real membership delta)
- * - Authoritative committed row read (never fabricating `createdAt` or
- *   `displayName` on read failure or absence)
- * - Claimed UUID exclusion vs non-UUID name claim routing
- * - Per-request Git execution environment (`daemonGitRequestExecution`)
- * - Strict `CoreWorktreeCreateUnservedDetailsSchema` pre-effect refusal
- *   (`field-unserved: localSandbox` vs invented/incomplete details)
- * - End-to-end production registration (`registerDesktopDaemonWorktreeCreateRoute`)
- *   + `projectedWorkspaceLifecycleCommands.createWorktree` against a real
- *   framed `startCanopyDaemon` (Unix socket on POSIX, named pipe on `win32`
- *   with staged `pipeSecurityModule`, `windowsProcessPath`, and `ownedChildAddon`)
- */
+import { standIn } from '@canopy/core-runtime/platform/testing';
 import { execFileSync } from 'node:child_process';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { chmodSync, existsSync, readFileSync, realpathSync } from 'node:fs';
-import {
-  mkdir,
-  mkdtemp,
-  readdir,
-  readFile,
-  rm,
-  writeFile,
-} from 'node:fs/promises';
+import { mkdir, mkdtemp, readdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import * as path from 'node:path';
 import { CanopyClientError } from '@canopy/core-client';
@@ -52,27 +10,29 @@ import {
   connectCanopyClient,
   type CanopyClientEndpoint,
 } from '@canopy/core-client/node';
-import { CanopyOperationError } from '@canopy/core-runtime';
+import { operationLedgerPath } from '@canopy/core-runtime/node/operations/ledger-path';
 import { WorktreeCreationRefusedError } from '@canopy/core-runtime/node/worktree/create-orchestration';
 import {
   createCanopyDesktopPeerProof,
   createCanopyOwnerProof,
 } from '@canopy/core-transport';
 import { decodeIpcAppError } from '@canopy/desktop-shared/ipc/app-error-rejection';
+import { W5CommitRefusedError } from '@canopy/desktop-shared/node/w5-commit-log/errors';
 import { settleDetachedWork } from '@canopy/desktop-shared/node/lib/detached-work';
 import { IPC_CHANNELS } from '@canopy/desktop-shared/types';
-import { W5CommitRefusedError } from '@canopy/desktop-shared/node/w5-commit-log/errors';
 import {
   CORE_MUTATION_FENCE_INSTRUCTION_DEFINITIONS,
   CORE_MUTATION_FENCE_STREAM_DEFINITIONS,
   CORE_TRANSPORT_INSTRUCTION_DEFINITIONS,
   type CanopyCallerDescriptor,
+  type CanopyErrorPayload,
   type CanopyHostExecution,
   type CoreWorktreeCreateParams,
   type CoreWorktreeCreateResult,
 } from '@canopy/protocol/canopy-core';
 import { startCanopyDaemon } from '../../../../../core-daemon/src/daemon';
 import { DAEMON_W5_CONFINEMENT_ADDON_FILE } from '../../../../../core-daemon/src/w5-worker-file';
+import { createCoreOperationAdapter } from '../../../__tests__/local-core-operation-adapter';
 import { daemonGitRequestExecution } from '../../canopy-runtime/daemon-git-environment';
 import { createDesktopRuntime } from '../../canopy-runtime/desktop-runtime';
 import { LOCAL_DESKTOP_AUTHORITY_ID } from '../../canopy-runtime/desktop-runtime-identity';
@@ -91,16 +51,15 @@ import {
 } from '../../ipc/app-error-rejection';
 import {
   createDaemonWorktreeCreateRoute,
-  DAEMON_WORKTREE_CREATE_PLATFORMS,
+  DESKTOP_WORKTREE_CREATE_CLIENT_ID,
   registerDaemonWorktreeCreateRoute,
   runWithWorktreeCreateCaller,
-  selectDaemonWorktreeCreate,
   WORKTREE_CREATE_DAEMON_UNAVAILABLE_CODE,
   WORKTREE_CREATE_OUTCOME_UNKNOWN_CODE,
-  type DaemonWorktreeCreateAfterWriteContext,
   type DaemonWorktreeCreateClient,
+  type DaemonWorktreeCreateRoute,
+  type DaemonWorktreeCreateRouteOptions,
 } from '../daemon-worktree-create-route';
-import * as worktreeGit from '../git';
 import {
   getWorkspaceConfigPath,
   getWorkspaceIndexFilePath,
@@ -108,27 +67,17 @@ import {
   getWorktreeDir,
   installDesktopWorktreeRowSource,
 } from '../paths';
-import { startW5TestCommitLogHost } from '@canopy/desktop-shared/node/w5-routed-writes/__tests__/fixtures/w5-test-commit-log-host';
-import { __setDesktopW5FileStoreForTests } from '../w5-commit-log-file-store';
+import * as worktreeGit from '../git';
 import { readWorkspaceWorktrees } from '../workspace-persistence';
-import { installW5StoreSide } from './fixtures/w5-store-sides';
-import {
-  createWorktreeFromSelection,
-  type SingleRepoWorktreeCreationOutcome,
-} from '../worktree-creation';
-import {
-  registerWorktreeGitReadyHook,
-  type WorktreeGitReadyHookEvent,
-} from '../worktree-git-ready-hooks';
-import {
-  subscribeWorktreeLifecycleChanges,
-  type WorktreeLifecycleChange,
-} from '../worktree-lifecycle-signals';
+import { installRoutedW5GoldenStore } from './fixtures/w5-routed-golden-store';
+import { createWorktreeFromSelection } from '../worktree-creation';
+import { registerWorktreeGitReadyHook } from '../worktree-git-ready-hooks';
+import { subscribeWorktreeLifecycleChanges } from '../worktree-lifecycle-signals';
+import { isWorktreeGitSetupPending } from '../worktree-git-setup';
 import * as worktreeService from '../worktree-service';
+import { registerWorktreeSetupScriptClaims } from '../worktree-setup-script-claim';
+import { registerDeferredWorktreeSetupRouteSuite } from './deferred-worktree-setup-route-suite';
 
-// A real win32 daemon loads the staged pipe module, process identity helper,
-// and confinement addon before anything else (`pnpm run build:core-daemon`),
-// matching `windows-files-route.test.ts` and `windows-phase4.test.ts`.
 const STAGED_DAEMON_DIR = path.join(
   __dirname,
   '../../../../../../dist/core-daemon',
@@ -177,94 +126,126 @@ const REMOTE_CALLER: CanopyCallerDescriptor = {
 };
 
 interface SentInstruction {
-  readonly op: string;
   readonly params: CoreWorktreeCreateParams;
-  readonly callOpts:
-    | {
-        readonly signal?: AbortSignal;
-        readonly execution?: CanopyHostExecution;
-      }
-    | undefined;
+  readonly execution: CanopyHostExecution | undefined;
 }
+type RouteArguments = Parameters<DaemonWorktreeCreateRoute['createSingleRepo']>;
+type Created = ReturnType<DaemonWorktreeCreateRoute['createSingleRepo']>;
 
-function sentIdempotencyKey(
-  sent: readonly SentInstruction[],
-  index: number,
-): string {
-  const entry = sent[index];
-  if (!entry) throw new Error(`Expected sent instruction at index ${index}`);
-  return entry.params._meta.idempotencyKey;
-}
+const ROW = {
+  uuid: 'wt-daemon-1',
+  displayName: 'Daemon WT',
+  branchName: 'feat/daemon-branch',
+  createdAt: '2026-12-19T11:00:00.000Z',
+  setupPhase: 'git-ready',
+  trackedBaseBranch: 'main',
+} as const;
+const RESULT: CoreWorktreeCreateResult = {
+  operationId: 'op-create-1',
+  kind: 'core.worktree.create',
+  status: 'completed',
+  workspaceId: 'ws-1',
+  worktreeId: ROW.uuid,
+  branchName: ROW.branchName,
+  setupPhase: 'git-ready',
+};
+const DEFAULT_CREATE = {
+  workspaceId: 'ws-1',
+  workspaceKind: 'single-repo',
+  branch: { kind: 'default' },
+  base: { kind: 'repository-default' },
+} as const;
 
-function makeCreateClient(
-  options: {
-    readonly offered?: boolean;
-    readonly controller?: AbortController;
-    readonly reply?: (
-      op: 'core.worktree.create',
-      params: CoreWorktreeCreateParams,
-      callOpts?: {
-        readonly signal?: AbortSignal;
-        readonly execution?: CanopyHostExecution;
-      },
-    ) => Promise<CoreWorktreeCreateResult>;
-  } = {},
-): {
-  readonly client: DaemonWorktreeCreateClient;
-  readonly controller: AbortController;
-  readonly sent: SentInstruction[];
+function fakeDaemon({
+  offered = true,
+  reply = (): Promise<CoreWorktreeCreateResult> => Promise.resolve(RESULT),
+  controller = new AbortController(),
+  ...options
+}: Partial<DaemonWorktreeCreateRouteOptions> & {
+  offered?: boolean;
+  reply?: () => Promise<CoreWorktreeCreateResult>;
+  controller?: AbortController;
+} = {}): {
+  route: DaemonWorktreeCreateRoute;
+  sent: SentInstruction[];
+  key: (index: number) => string | undefined;
+  refreshed: string[];
+  create: (
+    request?: Partial<RouteArguments[0]>,
+    service?: Partial<RouteArguments[1]>,
+    caller?: CanopyCallerDescriptor | null,
+  ) => Created;
 } {
   const sent: SentInstruction[] = [];
-  const controller = options.controller ?? new AbortController();
+  const refreshed: string[] = [];
   const client: DaemonWorktreeCreateClient = {
     signal: controller.signal,
     manifest: {
-      has: (_kind, name) =>
-        (options.offered ?? true) && name === 'core.worktree.create',
+      has: (_kind, name) => offered && name === 'core.worktree.create',
     },
-    instruction: (op, params, callOpts) => {
-      const recordedOpts = callOpts;
-      sent.push({ op, params, callOpts: recordedOpts });
-      if (options.reply) return options.reply(op, params, recordedOpts);
-      return Promise.resolve({
-        operationId: 'op-create-1',
-        kind: 'core.worktree.create',
-        status: 'completed',
-        workspaceId: 'ws-1',
-        worktreeId: 'wt-daemon-1',
-        branchName: 'feat/daemon-branch',
-        setupPhase: 'git-ready',
-      });
+    instruction: (_op, params, call) => {
+      sent.push({ params, execution: call?.execution });
+      return reply();
     },
   };
-  return { client, controller, sent };
+  const route = createDaemonWorktreeCreateRoute({
+    platform: 'linux',
+    session: () => Promise.resolve(client),
+    unreachableReason: () => null,
+    afterWrite: (workspaceId) => {
+      refreshed.push(workspaceId);
+      return Promise.resolve();
+    },
+    readCreatedRow: () => Promise.resolve(ROW),
+    ...options,
+  });
+  return {
+    route,
+    sent,
+    refreshed,
+    key: (index) => sent[index]?.params._meta.idempotencyKey,
+    create: (request, service, caller = WINDOW_CALLER) =>
+      route.createSingleRepo(
+        { ...DEFAULT_CREATE, ...request },
+        { workspaceId: 'ws-1', ...service },
+        caller ?? undefined,
+      ),
+  };
 }
 
-function initGitRepo(repoPath: string): void {
-  const gitEnv = {
-    ...process.env,
-    GIT_AUTHOR_NAME: 'Canopy Test',
-    GIT_AUTHOR_EMAIL: 'test@canopy.local',
-    GIT_COMMITTER_NAME: 'Canopy Test',
-    GIT_COMMITTER_EMAIL: 'test@canopy.local',
-  };
-  execFileSync('git', ['init', '-b', 'main', repoPath], {
-    stdio: 'ignore',
-    env: gitEnv,
+const daemonError = (
+  payload: Partial<CanopyErrorPayload> & Pick<CanopyErrorPayload, 'kind'>,
+): CanopyClientError =>
+  new CanopyClientError({
+    message: 'The daemon refused.',
+    retry: { kind: 'never' },
+    ...payload,
   });
-  execFileSync(
-    'git',
-    ['-C', repoPath, 'commit', '--allow-empty', '-m', 'init'],
-    {
-      stdio: 'ignore',
-      env: gitEnv,
-    },
+const thrownBy = (pending: Promise<unknown>): Promise<unknown> =>
+  pending.then(
+    () => 'nothing',
+    (error: unknown) => error,
   );
+function shownError(error: unknown): ReturnType<typeof decodeIpcAppError> {
+  const raw = jest
+    .spyOn(appErrorPolicy, 'ipcShowsRawErrorDetail')
+    .mockReturnValue(false);
+  try {
+    const { name, message } = toIpcRejection(
+      IPC_CHANNELS.worktreeCreate,
+      error,
+    );
+    return decodeIpcAppError(
+      `Error invoking remote method '${IPC_CHANNELS.worktreeCreate}': ${name}: ${message}`,
+    );
+  } finally {
+    raw.mockRestore();
+  }
 }
 
 async function writeJson(filePath: string, value: unknown): Promise<void> {
   await mkdir(path.dirname(filePath), { recursive: true });
-  await writeFile(filePath, `${JSON.stringify(value, null, 2)}\n`, 'utf8');
+  await writeFile(filePath, JSON.stringify(value));
 }
 
 function daemonEndpointFor(
@@ -286,1538 +267,394 @@ function daemonEndpointFor(
 }
 
 export function registerDaemonWorktreeLifecycleRouteSuite(): void {
-  describe('core.worktree.create desktop daemon route (CAN-9912)', () => {
-    it('selects darwin, linux, and win32 (win32: true)', () => {
-      expect(DAEMON_WORKTREE_CREATE_PLATFORMS).toEqual({
-        darwin: true,
-        linux: true,
-        win32: true,
-      });
-      expect(selectDaemonWorktreeCreate('darwin')).toBe(true);
-      expect(selectDaemonWorktreeCreate('linux')).toBe(true);
-      expect(selectDaemonWorktreeCreate('win32')).toBe(true);
-      expect(selectDaemonWorktreeCreate(null)).toBe(false);
-    });
-
-    it('fails closed when selected daemon omits core.worktree.create without running local creation or Git', async () => {
-      const { client: unadvertised, sent } = makeCreateClient({
-        offered: false,
-      });
-      const localCreateSpy = jest.spyOn(
-        worktreeService,
-        'createSingleRepoWorktree',
-      );
-      const unregister = registerDaemonWorktreeCreateRoute(
-        createDaemonWorktreeCreateRoute({
-          platform: 'linux',
-          reachable: () => true,
-          session: () => Promise.resolve(unadvertised),
-          unreachableReason: () => null,
-          afterWrite: () => Promise.resolve(),
-          readCreatedRow: () => Promise.resolve(undefined),
-        }),
-      );
-      try {
-        await expect(
-          runWithWorktreeCreateCaller(WINDOW_CALLER, () =>
-            createWorktreeFromSelection({
-              workspaceId: 'ws-unadvertised',
-              workspaceKind: 'single-repo',
-              branch: { kind: 'default' },
-              base: { kind: 'repository-default' },
-            }),
-          ),
-        ).rejects.toMatchObject({
-          payload: {
-            kind: 'unavailable',
-            code: WORKTREE_CREATE_DAEMON_UNAVAILABLE_CODE,
-            details: {
-              reason: 'operation_unadvertised',
+  registerDeferredWorktreeSetupRouteSuite();
+  describe('creating a worktree through the background service', () => {
+    it.each<[string, Parameters<typeof fakeDaemon>[0]]>([
+      ['is too old to create worktrees', { offered: false }],
+      ['is latched as down', { reachable: (): false => false }],
+      [
+        'cannot be reached',
+        {
+          session: (): Promise<DaemonWorktreeCreateClient> =>
+            Promise.reject(new Error('no socket')),
+          unreachableReason: (): 'host_unavailable' => 'host_unavailable',
+        },
+      ],
+    ])(
+      'says the service is unavailable and creates nothing in the app when it %s',
+      async (_case, options) => {
+        const { route, sent } = fakeDaemon(options);
+        const local = jest.spyOn(worktreeService, 'createSingleRepoWorktree');
+        const unregister = registerDaemonWorktreeCreateRoute(route);
+        try {
+          const error = await thrownBy(
+            runWithWorktreeCreateCaller(WINDOW_CALLER, () =>
+              createWorktreeFromSelection(DEFAULT_CREATE),
+            ),
+          );
+          expect(shownError(error)).toMatchObject({
+            appError: {
+              code: 'external.background_service_unavailable',
+              kind: 'external',
+              recovery: 'fix_first',
+            },
+            operationFailure: {
+              status: 'unavailable',
+              code: WORKTREE_CREATE_DAEMON_UNAVAILABLE_CODE,
+              retry: { kind: 'same_idempotency_key' },
               effects: 'none',
             },
-            retry: { kind: 'same_idempotency_key' },
-          },
+          });
+          expect(sent).toEqual([]);
+          expect(local).not.toHaveBeenCalled();
+        } finally {
+          unregister();
+          local.mockRestore();
+        }
+      },
+    );
+
+    it('leaves to the app what the service may not or cannot create', async () => {
+      const { create, sent } = fakeDaemon({
+        readExistingWorktreeNames: () => Promise.resolve(new Set(['saved'])),
+      });
+      const uuid = randomUUID();
+      const keyed = { idempotencyKey: randomUUID() };
+      const calls: [string, ...Parameters<typeof create>][] = [
+        ['a peer', { ...keyed, receiptCaller: 'daemon-peer:a' }, {}, null],
+        ['a keyed create', keyed],
+        ['the renderer relay', {}, {}, RELAY_CALLER],
+        ['a remote caller', {}, {}, REMOTE_CALLER],
+        ['deferred setup', {}, { deferGitSetup: true }],
+        ['a claimed UUID', {}, { claimedWorktreeId: uuid }],
+        ['an unsaved name', {}, { existingWorktreeIds: ['saved', 'unsaved'] }],
+      ];
+      for (const [label, ...call] of calls)
+        expect([label, await create(...call)]).toEqual([label, undefined]);
+      expect(sent).toEqual([]);
+
+      const unserved = (details: Record<string, string>): Created =>
+        fakeDaemon({
+          reply: () =>
+            Promise.reject(
+              daemonError({ kind: 'capability_unavailable', details }),
+            ),
+        }).create();
+      expect(
+        await unserved({ reason: 'field-unserved', field: 'localSandbox' }),
+      ).toBeUndefined();
+      for (const reason of ['local-sandbox-unserved', 'field-unserved'])
+        await expect(unserved({ reason })).rejects.toMatchObject({
+          payload: { kind: 'capability_unavailable' },
         });
-        expect(sent).toHaveLength(0);
-        expect(localCreateSpy).not.toHaveBeenCalled();
-      } finally {
-        unregister();
-        localCreateSpy.mockRestore();
-      }
     });
 
-    it('fails closed on latched or unreachable daemon before send (no in-process fallback)', async () => {
-      const route = createDaemonWorktreeCreateRoute({
-        platform: 'darwin',
-        reachable: () => false,
-        session: () => Promise.reject(new Error('should not open session')),
-        unreachableReason: () => 'host_unavailable',
-        afterWrite: () => Promise.resolve(),
-        readCreatedRow: () => Promise.resolve(undefined),
-      });
-
-      await expect(
-        route.createSingleRepo(
-          {
-            workspaceId: 'ws-1',
-            workspaceKind: 'single-repo',
-            branch: { kind: 'default' },
-            base: { kind: 'repository-default' },
-          },
-          { workspaceId: 'ws-1' },
-          WINDOW_CALLER,
-        ),
-      ).rejects.toMatchObject({
-        payload: {
-          kind: 'unavailable',
-          code: WORKTREE_CREATE_DAEMON_UNAVAILABLE_CODE,
-          details: { reason: 'latched', effects: 'none' },
-          retry: { kind: 'same_idempotency_key' },
-        },
-      });
-    });
-
-    it('keeps keyed creates, receiptCaller wire calls, absent callers, remote callers, and renderer-relay callers on main boundary', async () => {
-      const { client, sent } = makeCreateClient();
-      const route = createDaemonWorktreeCreateRoute({
-        platform: 'win32',
-        reachable: () => true,
-        session: () => Promise.resolve(client),
-        unreachableReason: () => null,
-        afterWrite: () => Promise.resolve(),
-        readCreatedRow: () => Promise.resolve(undefined),
-      });
-
-      // Keyed wire call with receiptCaller and absent window caller
-      await expect(
-        route.createSingleRepo(
-          {
-            workspaceId: 'ws-1',
-            workspaceKind: 'single-repo',
-            branch: { kind: 'default' },
-            base: { kind: 'repository-default' },
-            idempotencyKey: randomUUID(),
-            receiptCaller: 'daemon-peer:principal-a:worktree-create',
-          },
-          { workspaceId: 'ws-1' },
-          undefined,
-        ),
-      ).resolves.toBeUndefined();
-
-      // Caller-keyed create even from a window caller stays on main's keyed boundary
-      await expect(
-        route.createSingleRepo(
-          {
-            workspaceId: 'ws-1',
-            workspaceKind: 'single-repo',
-            branch: { kind: 'default' },
-            base: { kind: 'repository-default' },
-            idempotencyKey: randomUUID(),
-          },
-          { workspaceId: 'ws-1' },
-          WINDOW_CALLER,
-        ),
-      ).resolves.toBeUndefined();
-
-      // Renderer-relay caller (rejected by lifecycle-commands.ts) does not route
-      await expect(
-        route.createSingleRepo(
-          {
-            workspaceId: 'ws-1',
-            workspaceKind: 'single-repo',
-            branch: { kind: 'default' },
-            base: { kind: 'repository-default' },
-          },
-          { workspaceId: 'ws-1' },
-          RELAY_CALLER,
-        ),
-      ).resolves.toBeUndefined();
-
-      // Remote caller does not route
-      await expect(
-        route.createSingleRepo(
-          {
-            workspaceId: 'ws-1',
-            workspaceKind: 'single-repo',
-            branch: { kind: 'default' },
-            base: { kind: 'repository-default' },
-          },
-          { workspaceId: 'ws-1' },
-          REMOTE_CALLER,
-        ),
-      ).resolves.toBeUndefined();
-
-      expect(sent).toHaveLength(0);
-    });
-
-    it('excludes claimed UUIDs to preserve desktop honor-when-clean semantics while routing non-UUID name claims', async () => {
-      const { client, sent } = makeCreateClient();
-      const route = createDaemonWorktreeCreateRoute({
-        platform: 'darwin',
-        reachable: () => true,
-        session: () => Promise.resolve(client),
-        unreachableReason: () => null,
-        afterWrite: () => Promise.resolve(),
-        readCreatedRow: () =>
-          Promise.resolve({
-            id: 'wt-daemon-1',
-            uuid: 'wt-daemon-1',
-            displayName: 'dev-otter',
-            branchName: 'feat/daemon-branch',
-            createdAt: '2026-12-19T11:00:00.000Z',
-            setupPhase: 'git-ready',
-            trackedBaseBranch: 'main',
-          }),
-      });
-
-      const claimedUuid = randomUUID();
-      await expect(
-        route.createSingleRepo(
-          {
-            workspaceId: 'ws-1',
-            workspaceKind: 'single-repo',
-            branch: { kind: 'default' },
-            base: { kind: 'repository-default' },
-            claimedWorktreeId: claimedUuid,
-          },
-          { workspaceId: 'ws-1', claimedWorktreeId: claimedUuid },
-          WINDOW_CALLER,
-        ),
-      ).resolves.toBeUndefined();
-      expect(sent).toHaveLength(0);
-
-      const outcome = await route.createSingleRepo(
-        {
-          workspaceId: 'ws-1',
-          workspaceKind: 'single-repo',
-          branch: { kind: 'default' },
-          base: { kind: 'repository-default' },
-          claimedWorktreeId: 'dev-otter',
-        },
-        { workspaceId: 'ws-1', claimedWorktreeId: 'dev-otter' },
-        WINDOW_CALLER,
-      );
-      expect(outcome?.record.worktreeId).toBe('wt-daemon-1');
-      expect(sent).toHaveLength(1);
-      expect(sent[0]?.params).toMatchObject({ worktreeId: 'dev-otter' });
-    });
-
-    it('forwards per-request repository-write Git execution environment on POSIX and Windows', async () => {
-      for (const targetPlatform of ['darwin', 'win32'] as const) {
-        const { client, sent } = makeCreateClient();
-        const route = createDaemonWorktreeCreateRoute({
-          platform: targetPlatform,
-          reachable: () => true,
-          session: () => Promise.resolve(client),
-          unreachableReason: () => null,
-          afterWrite: () => Promise.resolve(),
-          readCreatedRow: () =>
-            Promise.resolve({
-              id: 'wt-daemon-1',
-              uuid: 'wt-daemon-1',
-              displayName: 'Daemon WT',
-              branchName: 'feat/daemon-branch',
-              createdAt: '2026-12-19T11:00:00.000Z',
-              setupPhase: 'git-ready',
-              trackedBaseBranch: 'main',
-            }),
+    it.each(['darwin', 'win32'] as const)(
+      'sends the claimed name and a Git environment that never prompts on %s',
+      async (platform) => {
+        const { create, sent } = fakeDaemon({
+          platform,
+          readExistingWorktreeNames: () => Promise.resolve(new Set(['saved'])),
         });
-
-        await route.createSingleRepo(
+        const outcome = await create(
+          {},
           {
-            workspaceId: 'ws-1',
-            workspaceKind: 'single-repo',
-            branch: { kind: 'default' },
-            base: { kind: 'repository-default' },
+            claimedWorktreeId: 'dev-otter',
+            existingWorktreeIds: ['saved', randomUUID()],
           },
-          { workspaceId: 'ws-1' },
-          WINDOW_CALLER,
         );
-
-        expect(sent).toHaveLength(1);
-        const expectedEnv = daemonGitRequestExecution(
+        expect(outcome?.record.worktreeId).toBe(ROW.uuid);
+        expect(sent).toMatchObject([
+          {
+            params: { worktreeId: 'dev-otter' },
+            execution: { childEnvironment: { GIT_TERMINAL_PROMPT: '0' } },
+          },
+        ]);
+        const execution = daemonGitRequestExecution(
           'repository-write',
-          targetPlatform,
+          platform,
         );
-        expect(sent[0]?.callOpts?.execution).toEqual(expectedEnv);
-        expect(
-          sent[0]?.callOpts?.execution?.childEnvironment?.GIT_TERMINAL_PROMPT,
-        ).toBe('0');
-        expect(
-          sent[0]?.callOpts?.execution?.childEnvironment?.GCM_INTERACTIVE,
-        ).toBe(expectedEnv.childEnvironment?.GCM_INTERACTIVE);
+        expect(sent[0]?.execution).toEqual(execution);
+        expect(sent[0]?.execution?.childEnvironment?.GCM_INTERACTIVE).toBe(
+          execution.childEnvironment?.GCM_INTERACTIVE,
+        );
+      },
+    );
+
+    it('passes on why the service refused, and shows a create that needs recovery', async () => {
+      const refusal = (
+        payload: Parameters<typeof daemonError>[0],
+      ): ReturnType<typeof fakeDaemon> =>
+        fakeDaemon({ reply: () => Promise.reject(daemonError(payload)) });
+      const taken = refusal({
+        kind: 'conflict',
+        details: { reason: 'branch-reserved' },
+      });
+      const refused = await thrownBy(taken.create());
+      expect(refused).toBeInstanceOf(WorktreeCreationRefusedError);
+      expect(refused).toMatchObject({ reason: 'branch-reserved' });
+      expect(taken.refreshed).toEqual([]);
+      const stuck = refusal({
+        kind: 'failed_precondition',
+        code: 'core.worktree.recoveryRequired',
+      });
+      const recovery = await thrownBy(stuck.create());
+      expect(recovery).toBeInstanceOf(W5CommitRefusedError);
+      expect(recovery).toMatchObject({ reason: 'recovery-required' });
+      expect(stuck.refreshed).toEqual(['ws-1']);
+    });
+
+    const failOnce = <T>(
+      value: T,
+      fail: () => Promise<T>,
+    ): (() => Promise<T>) => {
+      let failed = false;
+      return () => {
+        if (failed) return Promise.resolve(value);
+        failed = true;
+        return fail();
+      };
+    };
+    const lost = (): Promise<never> => Promise.reject(new Error('ECONNRESET'));
+    const aborting = new AbortController();
+    it.each<[string, Parameters<typeof fakeDaemon>[0], string[]]>([
+      ['the reply is lost', { reply: failOnce(RESULT, lost) }, ['ws-1']],
+      [
+        'the connection closes',
+        {
+          controller: aborting,
+          reply: (): Promise<CoreWorktreeCreateResult> => {
+            aborting.abort();
+            return Promise.reject(daemonError({ kind: 'cancelled' }));
+          },
+        },
+        ['ws-1'],
+      ],
+      [
+        'the reply is malformed',
+        {
+          reply: failOnce(RESULT, () =>
+            Promise.resolve(standIn({ invalid: true })),
+          ),
+        },
+        ['ws-1'],
+      ],
+      [
+        'the list cannot be refreshed',
+        { afterWrite: failOnce(undefined, lost) },
+        [],
+      ],
+      [
+        'the new row cannot be read',
+        { readCreatedRow: failOnce(ROW, lost) },
+        ['ws-1'],
+      ],
+      [
+        'the new row is missing',
+        {
+          readCreatedRow: failOnce<typeof ROW | undefined>(ROW, () =>
+            Promise.resolve(undefined),
+          ),
+        },
+        ['ws-1'],
+      ],
+    ])(
+      'says the worktree may have been created when %s, and a retry never creates a second one',
+      async (_case, options, refreshed) => {
+        const startPostCreateSetup = jest.fn(() => true);
+        const daemon = fakeDaemon({ ...options, startPostCreateSetup });
+        const onGitReady = jest.fn();
+        const submissionId = randomUUID();
+        const create = (): Created =>
+          daemon.create(
+            { submissionId },
+            { startPostCreateSetup: true, onGitReady },
+          );
+        const error = await thrownBy(create());
+        expect(error).toMatchObject({
+          payload: {
+            code: WORKTREE_CREATE_OUTCOME_UNKNOWN_CODE,
+            details: { idempotencyKey: daemon.key(0), effects: 'unknown' },
+          },
+        });
+        expect(shownError(error)).toMatchObject({
+          appError: {
+            code: 'external.project_change_maybe_saved',
+            kind: 'external',
+            recovery: 'fix_first',
+            copy: WORKTREE_CREATE_UNCERTAIN_WRITE.copy,
+          },
+          operationFailure: {
+            status: 'unavailable',
+            code: WORKTREE_CREATE_OUTCOME_UNKNOWN_CODE,
+            retry: { kind: 'same_idempotency_key' },
+            effects: 'unknown',
+          },
+        });
+        expect(daemon.refreshed).toEqual(refreshed);
+        expect(onGitReady).not.toHaveBeenCalled();
+        expect(startPostCreateSetup).not.toHaveBeenCalled();
+
+        if (options?.controller)
+          await expect(create()).rejects.toMatchObject({
+            payload: {
+              code: WORKTREE_CREATE_OUTCOME_UNKNOWN_CODE,
+              details: { idempotencyKey: daemon.key(0), effects: 'unknown' },
+            },
+          });
+        else expect((await create())?.record.worktreeId).toBe(ROW.uuid);
+        expect(daemon.key(1)).toBe(daemon.key(0));
+      },
+    );
+
+    it('replays only an explicit retry, for an hour; every other click is a new worktree', async () => {
+      jest.useFakeTimers();
+      try {
+        const { create, key, sent } = fakeDaemon({ reply: lost });
+        const original = randomUUID();
+        const unknown = {
+          payload: { code: WORKTREE_CREATE_OUTCOME_UNKNOWN_CODE },
+        };
+        const click = (submissionId?: string): Promise<void> =>
+          expect(create({ submissionId })).rejects.toMatchObject(unknown);
+        await click(original);
+        jest.advanceTimersByTime(3_599_999);
+        await click(randomUUID());
+        await click();
+        await click();
+        await click(original);
+        expect(key(4)).toBe(key(0));
+        expect(new Set([0, 1, 2, 3].map(key)).size).toBe(4);
+        jest.advanceTimersByTime(1);
+        await expect(create({ submissionId: original })).rejects.toMatchObject({
+          payload: { ...unknown.payload, details: { idempotencyKey: key(0) } },
+        });
+        expect(sent).toHaveLength(5);
+      } finally {
+        jest.useRealTimers();
       }
     });
 
-    it('requires an authoritative row read and never fabricates createdAt or displayName', async () => {
-      const gitReadySpy = jest.fn();
-      const setupSpy = jest.fn(() => true);
-
-      // Rejecting row read
-      const { client: clientA } = makeCreateClient();
-      const rejectingRoute = createDaemonWorktreeCreateRoute({
-        platform: 'darwin',
-        reachable: () => true,
-        session: () => Promise.resolve(clientA),
-        unreachableReason: () => null,
-        afterWrite: () => Promise.resolve(),
-        readCreatedRow: () => Promise.reject(new Error('disk read failure')),
-        startPostCreateSetup: setupSpy,
-      });
-      await expect(
-        rejectingRoute.createSingleRepo(
-          {
-            workspaceId: 'ws-1',
-            workspaceKind: 'single-repo',
-            branch: { kind: 'default' },
-            base: { kind: 'repository-default' },
-            startPostCreateSetup: true,
-            onGitReady: gitReadySpy,
-          },
-          {
-            workspaceId: 'ws-1',
-            startPostCreateSetup: true,
-            onGitReady: gitReadySpy,
-          },
-          WINDOW_CALLER,
-        ),
-      ).rejects.toMatchObject({
-        payload: {
-          kind: 'unavailable',
-          code: WORKTREE_CREATE_OUTCOME_UNKNOWN_CODE,
-          details: { effects: 'unknown' },
-          retry: { kind: 'same_idempotency_key' },
-        },
-      });
-
-      // Missing row read
-      const { client: clientB } = makeCreateClient();
-      const missingRoute = createDaemonWorktreeCreateRoute({
-        platform: 'darwin',
-        reachable: () => true,
-        session: () => Promise.resolve(clientB),
-        unreachableReason: () => null,
-        afterWrite: () => Promise.resolve(),
-        readCreatedRow: () => Promise.resolve(undefined),
-        startPostCreateSetup: setupSpy,
-      });
-      await expect(
-        missingRoute.createSingleRepo(
-          {
-            workspaceId: 'ws-1',
-            workspaceKind: 'single-repo',
-            branch: { kind: 'default' },
-            base: { kind: 'repository-default' },
-            startPostCreateSetup: true,
-            onGitReady: gitReadySpy,
-          },
-          {
-            workspaceId: 'ws-1',
-            startPostCreateSetup: true,
-            onGitReady: gitReadySpy,
-          },
-          WINDOW_CALLER,
-        ),
-      ).rejects.toMatchObject({
-        payload: {
-          kind: 'unavailable',
-          code: WORKTREE_CREATE_OUTCOME_UNKNOWN_CODE,
-          details: { effects: 'unknown' },
-          retry: { kind: 'same_idempotency_key' },
-        },
-      });
-
-      expect(gitReadySpy).not.toHaveBeenCalled();
-      expect(setupSpy).not.toHaveBeenCalled();
-    });
-
-    it('runs desktop completion hooks without blocking on detached post-create setup and handles beforeGitReady failure', async () => {
+    it('opens the new worktree without waiting for its setup script, and reports a failed hook', async () => {
       const events: string[] = [];
-      let releaseGraphCount = 0;
-      let endProjectionCount = 0;
-      let finishSetup!: () => void;
-      const setupScriptPromise = new Promise<void>((resolve) => {
-        finishSetup = resolve;
-      });
-
-      const { client } = makeCreateClient();
-      const afterWriteContexts: Array<
-        DaemonWorktreeCreateAfterWriteContext | undefined
-      > = [];
-      const route = createDaemonWorktreeCreateRoute({
-        platform: 'win32',
-        reachable: () => true,
-        session: () => Promise.resolve(client),
-        unreachableReason: () => null,
-        readMembership: () => Promise.resolve([{ id: 'wt-existing' }]),
-        afterWrite: (_ws, ctx) => {
-          afterWriteContexts.push(ctx);
-          events.push('afterWrite');
+      const setup = Promise.withResolvers<void>();
+      const note = (event: string) => (): void => {
+        events.push(event);
+      };
+      const holds = {
+        beginReadyProjection: (): (() => void) => note('projection ended'),
+      };
+      const afterWrite = jest.fn((): Promise<void> => Promise.resolve());
+      const { create } = fakeDaemon({
+        ...holds,
+        readMembership: (): Promise<{ id: string }[]> =>
+          Promise.resolve([{ id: 'wt-existing' }]),
+        afterWrite,
+        recordCreatedUsage: (_workspaceId, id, createdAt): Promise<void> => {
+          events.push(`usage ${id} ${createdAt}`);
           return Promise.resolve();
         },
-        readCreatedRow: () =>
+        resolveWorktreeEffective: () =>
           Promise.resolve({
-            id: 'wt-daemon-1',
-            uuid: 'wt-daemon-1',
-            displayName: 'Daemon WT',
-            branchName: 'feat/daemon-branch',
-            createdAt: '2026-12-19T11:00:00.000Z',
-            setupPhase: 'git-ready',
-            trackedBaseBranch: 'main',
-          }),
-        seedPanelLayoutMode: () => {
-          events.push('seedPanelLayoutMode');
-          return Promise.resolve();
-        },
-        resolveWorktreeEffective: () => {
-          events.push('resolveWorktreeEffective');
-          return Promise.resolve({
             effectiveScripts: { setup: 'pnpm install' },
             effectiveHooks: { preCommit: null },
-          });
-        },
-        deferCodeGraphRefresh: () => {
-          events.push('deferCodeGraphRefresh');
-          return (): void => {
-            releaseGraphCount += 1;
-          };
-        },
-        beginReadyProjection: () => {
-          events.push('beginReadyProjection');
-          return (): void => {
-            endProjectionCount += 1;
-          };
-        },
-        publishGitReady: (ev) => {
-          events.push(`publishGitReady:${ev.workspaceKind}:${ev.worktreeId}`);
-        },
-        recordCreatedUsage: (_ws, wt, createdAt) => {
-          events.push(`recordUsage:${wt}:${createdAt}`);
-          return Promise.resolve();
-        },
-        startPostCreateSetup: ({ onFailure, onSettled }) => {
-          events.push('startPostCreateSetup');
-          void setupScriptPromise.catch(onFailure).finally(onSettled);
+          }),
+        publishGitReady: ({ workspaceKind }) =>
+          events.push(`published ${workspaceKind}`),
+        startPostCreateSetup: ({ onSettled }) => {
+          events.push('setup started');
+          void setup.promise.finally(onSettled);
           return true;
         },
       });
-
-      const settled: Array<{
-        projectId: string;
-        worktreeId: string;
-        outcome: string;
-      }> = [];
-      const outcome = await route.createSingleRepo(
+      const outcome = await create(
         {
-          workspaceId: 'ws-1',
-          workspaceKind: 'single-repo',
-          branch: { kind: 'new', branchName: 'feat/daemon-branch' },
+          branch: { kind: 'new', branchName: ROW.branchName },
           base: { kind: 'branch', baseBranch: 'main' },
-          deferGitSetup: false,
-          startPostCreateSetup: true,
-          beforeGitReady: () => {
-            events.push('beforeGitReady');
-          },
-          onGitReady: (ev) => {
-            const setupScript =
-              typeof ev.worktreeEffective?.effectiveScripts?.setup === 'string'
-                ? ev.worktreeEffective.effectiveScripts.setup
-                : 'none';
-            events.push(`onGitReady:${ev.worktreeId}:${setupScript}`);
-          },
-          onGitSetupSettled: (ev) => {
-            settled.push(ev);
-            events.push(`settled:${ev.outcome}`);
-          },
         },
         {
-          workspaceId: 'ws-1',
-          deferGitSetup: false,
           startPostCreateSetup: true,
-          beforeGitReady: () => {
-            events.push('beforeGitReady');
-          },
-          onGitReady: (ev) => {
-            const setupScript =
-              typeof ev.worktreeEffective?.effectiveScripts?.setup === 'string'
-                ? ev.worktreeEffective.effectiveScripts.setup
-                : 'none';
-            events.push(`onGitReady:${ev.worktreeId}:${setupScript}`);
-          },
-          onGitSetupSettled: (ev) => {
-            settled.push(ev);
-            events.push(`settled:${ev.outcome}`);
-          },
+          beforeGitReady: note('before ready'),
+          onGitReady: ({ worktreeEffective }) =>
+            events.push(
+              `ready ${JSON.stringify(worktreeEffective?.effectiveScripts)}`,
+            ),
+          onGitSetupSettled: (event) => events.push(event.outcome),
         },
-        WINDOW_CALLER,
       );
-
-      // Returned immediately while setupScriptPromise is still pending!
-      expect(endProjectionCount).toBe(0);
-      expect(releaseGraphCount).toBe(0);
       expect(outcome).toMatchObject({
-        status: 'created',
-        workspaceKind: 'single-repo',
-        record: {
-          worktreeId: 'wt-daemon-1',
-          createdAt: '2026-12-19T11:00:00.000Z',
-        },
+        record: { worktreeId: ROW.uuid, createdAt: ROW.createdAt },
         response: {
-          id: 'wt-daemon-1',
-          displayName: 'Daemon WT',
+          displayName: ROW.displayName,
           effectiveScripts: { setup: 'pnpm install' },
           effectiveHooks: { preCommit: null },
         },
       });
-      expect(afterWriteContexts).toEqual([
-        {
-          createdWorktreeId: 'wt-daemon-1',
-          previousMembership: [{ id: 'wt-existing' }],
-        },
-      ]);
-      expect(events).toEqual([
-        'afterWrite',
-        'seedPanelLayoutMode',
-        'resolveWorktreeEffective',
-        'deferCodeGraphRefresh',
-        'beginReadyProjection',
-        'beforeGitReady',
-        'onGitReady:wt-daemon-1:pnpm install',
-        'publishGitReady:single-repo:wt-daemon-1',
-        'recordUsage:wt-daemon-1:2026-12-19T11:00:00.000Z',
-        'startPostCreateSetup',
-        'settled:ready',
-      ]);
-      expect(settled).toEqual([
-        { projectId: 'ws-1', worktreeId: 'wt-daemon-1', outcome: 'ready' },
-      ]);
-
-      finishSetup();
-      await setupScriptPromise;
-      await Promise.resolve();
-      expect(endProjectionCount).toBe(1);
-
-      // beforeGitReady failure releases holds and fires onGitFailed + settled(failed)
-      let failReleaseGraph = 0;
-      let failEndProjection = 0;
-      const failedEvents: Array<{ worktreeId: string; error: string }> = [];
-      const failedSettled: string[] = [];
-      const { client: failClient } = makeCreateClient();
-      const failingHookRoute = createDaemonWorktreeCreateRoute({
-        platform: 'darwin',
-        reachable: () => true,
-        session: () => Promise.resolve(failClient),
-        unreachableReason: () => null,
-        afterWrite: () => Promise.resolve(),
-        readCreatedRow: () =>
-          Promise.resolve({
-            id: 'wt-daemon-1',
-            uuid: 'wt-daemon-1',
-            displayName: 'Daemon WT',
-            branchName: 'feat/daemon-branch',
-            createdAt: '2026-12-19T11:00:00.000Z',
-            setupPhase: 'git-ready',
-          }),
-        deferCodeGraphRefresh: () => (): void => {
-          failReleaseGraph += 1;
-        },
-        beginReadyProjection: () => (): void => {
-          failEndProjection += 1;
-        },
-      });
-      await expect(
-        failingHookRoute.createSingleRepo(
+      expect(afterWrite.mock.calls).toEqual([
+        [
+          'ws-1',
           {
-            workspaceId: 'ws-1',
-            workspaceKind: 'single-repo',
-            branch: { kind: 'default' },
-            base: { kind: 'repository-default' },
-          },
-          {
-            workspaceId: 'ws-1',
-            startPostCreateSetup: true,
-            beforeGitReady: () => Promise.reject(new Error('hook boom')),
-            onGitFailed: (ev) =>
-              failedEvents.push({ worktreeId: ev.worktreeId, error: ev.error }),
-            onGitSetupSettled: (ev) => failedSettled.push(ev.outcome),
-          },
-          WINDOW_CALLER,
-        ),
-      ).rejects.toThrow('hook boom');
-      expect(failReleaseGraph).toBe(1);
-      expect(failEndProjection).toBe(1);
-      expect(failedEvents).toEqual([
-        { worktreeId: 'wt-daemon-1', error: 'hook boom' },
-      ]);
-      expect(failedSettled).toEqual(['failed']);
-    });
-
-    it('parses CoreWorktreeCreateUnservedDetailsSchema strictly (accepts field-unserved localSandbox, rejects invented/incomplete reasons)', async () => {
-      // Canonical sandbox refusal -> falls back pre-effect (undefined)
-      const { client: sandboxClient } = makeCreateClient({
-        reply: () =>
-          Promise.reject(
-            new CanopyClientError({
-              kind: 'capability_unavailable',
-              message: 'Local sandbox is unserved on daemon.',
-              details: { reason: 'field-unserved', field: 'localSandbox' },
-              retry: { kind: 'never' },
-            }),
-          ),
-      });
-      const sandboxRoute = createDaemonWorktreeCreateRoute({
-        platform: 'darwin',
-        reachable: () => true,
-        session: () => Promise.resolve(sandboxClient),
-        unreachableReason: () => null,
-        afterWrite: () => Promise.resolve(),
-        readCreatedRow: () => Promise.resolve(undefined),
-      });
-      await expect(
-        sandboxRoute.createSingleRepo(
-          {
-            workspaceId: 'ws-1',
-            workspaceKind: 'single-repo',
-            branch: { kind: 'default' },
-            base: { kind: 'repository-default' },
-          },
-          { workspaceId: 'ws-1' },
-          WINDOW_CALLER,
-        ),
-      ).resolves.toBeUndefined();
-
-      // Invented reason (`local-sandbox-unserved`) or incomplete `field-unserved` -> NOT treated as pre-effect fallback
-      for (const badDetails of [
-        { reason: 'local-sandbox-unserved' },
-        { reason: 'field-unserved' },
-      ]) {
-        const { client: badClient } = makeCreateClient({
-          reply: () =>
-            Promise.reject(
-              new CanopyClientError({
-                kind: 'capability_unavailable',
-                message: 'Unexpected unserved details.',
-                details: badDetails,
-                retry: { kind: 'never' },
-              }),
-            ),
-        });
-        const badRoute = createDaemonWorktreeCreateRoute({
-          platform: 'darwin',
-          reachable: () => true,
-          session: () => Promise.resolve(badClient),
-          unreachableReason: () => null,
-          afterWrite: () => Promise.resolve(),
-          readCreatedRow: () => Promise.resolve(undefined),
-        });
-        await expect(
-          badRoute.createSingleRepo(
-            {
-              workspaceId: 'ws-1',
-              workspaceKind: 'single-repo',
-              branch: { kind: 'default' },
-              base: { kind: 'repository-default' },
-            },
-            { workspaceId: 'ws-1' },
-            WINDOW_CALLER,
-          ),
-        ).rejects.toMatchObject({
-          payload: { kind: 'capability_unavailable' },
-        });
-      }
-    });
-
-    it('maps definite daemon refusals, refreshes after recoveryRequired, and treats aborted client.signal as uncertain outcome', async () => {
-      // Definite refusal -> WorktreeCreationRefusedError, no afterWrite
-      const refusedAfterWrites: string[] = [];
-      const { client: refusedClient } = makeCreateClient({
-        reply: () =>
-          Promise.reject(
-            new CanopyOperationError({
-              kind: 'conflict',
-              message: 'Branch name "taken" is already in use',
-              details: { reason: 'branch-reserved' },
-              retry: { kind: 'never' },
-            }),
-          ),
-      });
-      const refusedRoute = createDaemonWorktreeCreateRoute({
-        platform: 'darwin',
-        reachable: () => true,
-        session: () => Promise.resolve(refusedClient),
-        unreachableReason: () => null,
-        afterWrite: (ws) => {
-          refusedAfterWrites.push(ws);
-          return Promise.resolve();
-        },
-        readCreatedRow: () => Promise.resolve(undefined),
-      });
-      await expect(
-        refusedRoute.createSingleRepo(
-          {
-            workspaceId: 'ws-1',
-            workspaceKind: 'single-repo',
-            branch: { kind: 'new', branchName: 'taken' },
-            base: { kind: 'repository-default' },
-          },
-          { workspaceId: 'ws-1' },
-          WINDOW_CALLER,
-        ),
-      ).rejects.toBeInstanceOf(WorktreeCreationRefusedError);
-      expect(refusedAfterWrites).toEqual([]);
-
-      // recoveryRequired -> refreshes via afterWrite BEFORE throwing W5CommitRefusedError('recovery-required')
-      const recoveryAfterWrites: string[] = [];
-      const { client: recoveryClient } = makeCreateClient({
-        reply: () =>
-          Promise.reject(
-            new CanopyClientError({
-              kind: 'failed_precondition',
-              code: 'core.worktree.recoveryRequired',
-              message: 'The operation failed.',
-              retry: { kind: 'never' },
-            }),
-          ),
-      });
-      const recoveryRoute = createDaemonWorktreeCreateRoute({
-        platform: 'darwin',
-        reachable: () => true,
-        session: () => Promise.resolve(recoveryClient),
-        unreachableReason: () => null,
-        afterWrite: (ws) => {
-          recoveryAfterWrites.push(ws);
-          return Promise.resolve();
-        },
-        readCreatedRow: () => Promise.resolve(undefined),
-      });
-      await expect(
-        recoveryRoute.createSingleRepo(
-          {
-            workspaceId: 'ws-1',
-            workspaceKind: 'single-repo',
-            branch: { kind: 'default' },
-            base: { kind: 'repository-default' },
-          },
-          { workspaceId: 'ws-1' },
-          WINDOW_CALLER,
-        ),
-      ).rejects.toMatchObject({
-        name: W5CommitRefusedError.name,
-        reason: 'recovery-required',
-      });
-      expect(recoveryAfterWrites).toEqual(['ws-1']);
-
-      // Transport disconnect that aborts client.signal and surfaces kind: 'cancelled' -> MUST be mayHaveCompleted + afterWrite
-      const disconnectAfterWrites: string[] = [];
-      const controller = new AbortController();
-      const { client: cancelledOnAbortClient, sent: abortSent } =
-        makeCreateClient({
-          controller,
-          reply: () => {
-            controller.abort(new Error('transport closed'));
-            return Promise.reject(
-              new CanopyClientError({
-                kind: 'cancelled',
-                message: 'Request cancelled by transport shutdown.',
-                retry: { kind: 'never' },
-              }),
-            );
-          },
-        });
-      const disconnectRoute = createDaemonWorktreeCreateRoute({
-        platform: 'darwin',
-        reachable: () => true,
-        session: () => Promise.resolve(cancelledOnAbortClient),
-        unreachableReason: () => 'connection_lost',
-        afterWrite: (ws) => {
-          disconnectAfterWrites.push(ws);
-          return Promise.resolve();
-        },
-        readCreatedRow: () => Promise.resolve(undefined),
-      });
-      let abortError: unknown;
-      try {
-        await disconnectRoute.createSingleRepo(
-          {
-            workspaceId: 'ws-1',
-            workspaceKind: 'single-repo',
-            branch: { kind: 'default' },
-            base: { kind: 'repository-default' },
-          },
-          { workspaceId: 'ws-1' },
-          WINDOW_CALLER,
-        );
-      } catch (error) {
-        abortError = error;
-      }
-      const abortTransmittedKey = sentIdempotencyKey(abortSent, 0);
-      expect(abortError).toMatchObject({
-        payload: {
-          kind: 'unavailable',
-          code: WORKTREE_CREATE_OUTCOME_UNKNOWN_CODE,
-          details: {
-            idempotencyKey: abortTransmittedKey,
-            effects: 'unknown',
-          },
-          retry: { kind: 'same_idempotency_key' },
-        },
-      });
-      expect(disconnectAfterWrites).toEqual(['ws-1']);
-
-      // Non-aborted transport rejection -> MUST also answer mayHaveCompleted
-      // with the exact transmitted key and retain it for same-key retry
-      const transportAfterWrites: string[] = [];
-      const { client: transportErrorClient, sent: transportSent } =
-        makeCreateClient({
-          reply: () => Promise.reject(new Error('ECONNRESET: socket hang up')),
-        });
-      const transportRoute = createDaemonWorktreeCreateRoute({
-        platform: 'darwin',
-        reachable: () => true,
-        session: () => Promise.resolve(transportErrorClient),
-        unreachableReason: () => 'connection_lost',
-        afterWrite: (ws) => {
-          transportAfterWrites.push(ws);
-          return Promise.resolve();
-        },
-        readCreatedRow: () => Promise.resolve(undefined),
-      });
-      const transportSubmission = randomUUID();
-      let transportError: unknown;
-      try {
-        await transportRoute.createSingleRepo(
-          {
-            workspaceId: 'ws-1',
-            submissionId: transportSubmission,
-            workspaceKind: 'single-repo',
-            branch: { kind: 'default' },
-            base: { kind: 'repository-default' },
-          },
-          { workspaceId: 'ws-1' },
-          WINDOW_CALLER,
-        );
-      } catch (error) {
-        transportError = error;
-      }
-      const transmittedKey = sentIdempotencyKey(transportSent, 0);
-      expect(transportErrorClient.signal.aborted).toBe(false);
-      expect(transportError).toMatchObject({
-        payload: {
-          kind: 'unavailable',
-          code: WORKTREE_CREATE_OUTCOME_UNKNOWN_CODE,
-          details: {
-            idempotencyKey: transmittedKey,
-            effects: 'unknown',
-          },
-          retry: { kind: 'same_idempotency_key' },
-        },
-      });
-      expect(transportAfterWrites).toEqual(['ws-1']);
-
-      // Retrying the same submission reuses the exact transmitted key
-      await expect(
-        transportRoute.createSingleRepo(
-          {
-            workspaceId: 'ws-1',
-            submissionId: transportSubmission,
-            workspaceKind: 'single-repo',
-            branch: { kind: 'default' },
-            base: { kind: 'repository-default' },
-          },
-          { workspaceId: 'ws-1' },
-          WINDOW_CALLER,
-        ),
-      ).rejects.toMatchObject({
-        payload: {
-          code: WORKTREE_CREATE_OUTCOME_UNKNOWN_CODE,
-          details: { idempotencyKey: transmittedKey, effects: 'unknown' },
-        },
-      });
-      expect(transportSent).toHaveLength(2);
-      expect(sentIdempotencyKey(transportSent, 1)).toBe(transmittedKey);
-    });
-
-    describe('default worktree submissions', () => {
-      beforeEach(() => {
-        jest.useFakeTimers();
-      });
-      afterEach(() => {
-        jest.useRealTimers();
-      });
-
-      type SubmissionResult = Promise<
-        SingleRepoWorktreeCreationOutcome | undefined
-      >;
-
-      function submissions(): {
-        sent: SentInstruction[];
-        create: (submissionId?: string) => SubmissionResult;
-      } {
-        let loseReply = true;
-        const { client, sent } = makeCreateClient({
-          reply: (_op, params) => {
-            if (loseReply) {
-              loseReply = false;
-              return Promise.reject(new Error('lost reply'));
-            }
-            return Promise.resolve({
-              operationId: 'op-create-1',
-              kind: 'core.worktree.create',
-              status: 'completed',
-              workspaceId: 'ws-1',
-              worktreeId: params._meta.idempotencyKey,
-              branchName: 'feature',
-              setupPhase: 'git-ready',
-            });
-          },
-        });
-        const route = createDaemonWorktreeCreateRoute({
-          platform: 'linux',
-          session: () => Promise.resolve(client),
-          unreachableReason: () => null,
-          afterWrite: () => Promise.resolve(),
-          readCreatedRow: (_workspaceId, id) =>
-            Promise.resolve({
-              id,
-              uuid: id,
-              displayName: 'Worktree',
-              branchName: 'feature',
-              createdAt: '2026-12-19T11:00:00.000Z',
-              setupPhase: 'git-ready',
-            }),
-        });
-        return {
-          sent,
-          create: (submissionId?: string): SubmissionResult =>
-            route.createSingleRepo(
-              {
-                workspaceId: 'ws-1',
-                workspaceKind: 'single-repo',
-                submissionId,
-                branch: { kind: 'default' },
-                base: { kind: 'repository-default' },
-              },
-              { workspaceId: 'ws-1' },
-              WINDOW_CALLER,
-            ),
-        };
-      }
-
-      it('replays only the explicit retry, even after a second identical click', async () => {
-        const { create, sent } = submissions();
-        const original = randomUUID();
-        await expect(create(original)).rejects.toMatchObject({
-          payload: { code: WORKTREE_CREATE_OUTCOME_UNKNOWN_CODE },
-        });
-        jest.advanceTimersByTime(3_599_999);
-        const second = await create(randomUUID());
-        const replay = await create(original);
-        expect(sentIdempotencyKey(sent, 1)).not.toBe(
-          sentIdempotencyKey(sent, 0),
-        );
-        expect(sentIdempotencyKey(sent, 2)).toBe(sentIdempotencyKey(sent, 0));
-        expect(replay?.record.worktreeId).not.toBe(second?.record.worktreeId);
-      });
-
-      it('reports an expired retry without resending and lets fresh default clicks proceed', async () => {
-        const { create, sent } = submissions();
-        const original = randomUUID();
-        await expect(create(original)).rejects.toMatchObject({
-          payload: { code: WORKTREE_CREATE_OUTCOME_UNKNOWN_CODE },
-        });
-        jest.advanceTimersByTime(3_600_000);
-        await expect(create(original)).rejects.toMatchObject({
-          payload: {
-            code: WORKTREE_CREATE_OUTCOME_UNKNOWN_CODE,
-            details: { idempotencyKey: sentIdempotencyKey(sent, 0) },
-          },
-        });
-        expect(sent).toHaveLength(1);
-        await expect(create(randomUUID())).resolves.toMatchObject({
-          status: 'created',
-        });
-        expect(sentIdempotencyKey(sent, 1)).not.toBe(
-          sentIdempotencyKey(sent, 0),
-        );
-      });
-
-      it('never infers retries for callers without a submission token', async () => {
-        const { create, sent } = submissions();
-        await expect(create()).rejects.toMatchObject({
-          payload: { code: WORKTREE_CREATE_OUTCOME_UNKNOWN_CODE },
-        });
-        await expect(create()).resolves.toMatchObject({ status: 'created' });
-        expect(sentIdempotencyKey(sent, 1)).not.toBe(
-          sentIdempotencyKey(sent, 0),
-        );
-      });
-    });
-
-    it('wraps result parse failure and success-path afterWrite failure in unknown-outcome handling while preserving the replay key', async () => {
-      // 1. Malformed daemon reply (fails CoreWorktreeCreateResultSchema)
-      let failMalformed = true;
-      const malformedAfterWrites: string[] = [];
-      const { client: malformedClient, sent: malformedSent } = makeCreateClient(
-        {
-          reply: () => {
-            if (failMalformed) {
-              return Promise.resolve({
-                invalid: true,
-              } as unknown as CoreWorktreeCreateResult);
-            }
-            return Promise.resolve({
-              operationId: 'op-create-1',
-              kind: 'core.worktree.create',
-              status: 'completed',
-              workspaceId: 'ws-1',
-              worktreeId: 'wt-daemon-1',
-              branchName: 'feat/daemon-branch',
-              setupPhase: 'git-ready',
-            });
-          },
-        },
-      );
-      const malformedRoute = createDaemonWorktreeCreateRoute({
-        platform: 'darwin',
-        reachable: () => true,
-        session: () => Promise.resolve(malformedClient),
-        unreachableReason: () => null,
-        afterWrite: (ws) => {
-          malformedAfterWrites.push(ws);
-          return Promise.resolve();
-        },
-        readCreatedRow: () =>
-          Promise.resolve({
-            id: 'wt-daemon-1',
-            uuid: 'wt-daemon-1',
-            displayName: 'Daemon WT',
-            branchName: 'feat/daemon-branch',
-            createdAt: '2026-12-19T11:00:00.000Z',
-            setupPhase: 'git-ready',
-          }),
-      });
-      const parseSubmission = randomUUID();
-      let parseErr: unknown;
-      try {
-        await malformedRoute.createSingleRepo(
-          {
-            workspaceId: 'ws-1',
-            submissionId: parseSubmission,
-            workspaceKind: 'single-repo',
-            branch: { kind: 'default' },
-            base: { kind: 'repository-default' },
-          },
-          { workspaceId: 'ws-1' },
-          WINDOW_CALLER,
-        );
-      } catch (error) {
-        parseErr = error;
-      }
-      const parseKey = sentIdempotencyKey(malformedSent, 0);
-      expect(parseErr).toMatchObject({
-        payload: {
-          kind: 'unavailable',
-          code: WORKTREE_CREATE_OUTCOME_UNKNOWN_CODE,
-          details: { idempotencyKey: parseKey, effects: 'unknown' },
-          retry: { kind: 'same_idempotency_key' },
-        },
-      });
-      expect(malformedAfterWrites).toEqual(['ws-1']);
-
-      // Retry replays exact same key and settles once valid
-      failMalformed = false;
-      const recoveredParse = await malformedRoute.createSingleRepo(
-        {
-          workspaceId: 'ws-1',
-          submissionId: parseSubmission,
-          workspaceKind: 'single-repo',
-          branch: { kind: 'default' },
-          base: { kind: 'repository-default' },
-        },
-        { workspaceId: 'ws-1' },
-        WINDOW_CALLER,
-      );
-      expect(recoveredParse?.record.worktreeId).toBe('wt-daemon-1');
-      expect(sentIdempotencyKey(malformedSent, 1)).toBe(parseKey);
-
-      // 2. Throwing success-path afterWrite
-      let failAfterWrite = true;
-      const { client: afterWriteClient, sent: afterWriteSent } =
-        makeCreateClient();
-      const afterWriteRoute = createDaemonWorktreeCreateRoute({
-        platform: 'darwin',
-        reachable: () => true,
-        session: () => Promise.resolve(afterWriteClient),
-        unreachableReason: () => null,
-        afterWrite: () =>
-          failAfterWrite
-            ? Promise.reject(new Error('cache invalidation boom'))
-            : Promise.resolve(),
-        readCreatedRow: () =>
-          Promise.resolve({
-            id: 'wt-daemon-1',
-            uuid: 'wt-daemon-1',
-            displayName: 'Daemon WT',
-            branchName: 'feat/daemon-branch',
-            createdAt: '2026-12-19T11:00:00.000Z',
-            setupPhase: 'git-ready',
-          }),
-      });
-      const afterWriteSubmission = randomUUID();
-      let afterWriteErr: unknown;
-      try {
-        await afterWriteRoute.createSingleRepo(
-          {
-            workspaceId: 'ws-1',
-            submissionId: afterWriteSubmission,
-            workspaceKind: 'single-repo',
-            branch: { kind: 'default' },
-            base: { kind: 'repository-default' },
-          },
-          { workspaceId: 'ws-1' },
-          WINDOW_CALLER,
-        );
-      } catch (error) {
-        afterWriteErr = error;
-      }
-      const afterWriteKey = sentIdempotencyKey(afterWriteSent, 0);
-      expect(afterWriteErr).toMatchObject({
-        payload: {
-          kind: 'unavailable',
-          code: WORKTREE_CREATE_OUTCOME_UNKNOWN_CODE,
-          details: { idempotencyKey: afterWriteKey, effects: 'unknown' },
-          retry: { kind: 'same_idempotency_key' },
-        },
-      });
-
-      // Retry replays exact same key and succeeds once afterWrite stops throwing
-      failAfterWrite = false;
-      const recoveredAfterWrite = await afterWriteRoute.createSingleRepo(
-        {
-          workspaceId: 'ws-1',
-          submissionId: afterWriteSubmission,
-          workspaceKind: 'single-repo',
-          branch: { kind: 'default' },
-          base: { kind: 'repository-default' },
-        },
-        { workspaceId: 'ws-1' },
-        WINDOW_CALLER,
-      );
-      expect(recoveredAfterWrite?.record.worktreeId).toBe('wt-daemon-1');
-      expect(sentIdempotencyKey(afterWriteSent, 1)).toBe(afterWriteKey);
-    });
-
-    it('routes populated workspaces when existingWorktreeIds match persisted rows and keeps unpersisted caller reservations on main', async () => {
-      const { client, sent } = makeCreateClient();
-      const route = createDaemonWorktreeCreateRoute({
-        platform: 'darwin',
-        reachable: () => true,
-        session: () => Promise.resolve(client),
-        unreachableReason: () => null,
-        readExistingWorktreeNames: () =>
-          Promise.resolve(new Set(['amber-otter', 'cedar-fox'])),
-        afterWrite: () => Promise.resolve(),
-        readCreatedRow: () =>
-          Promise.resolve({
-            id: 'wt-daemon-1',
-            uuid: 'wt-daemon-1',
-            displayName: 'maple-wren',
-            branchName: 'feat/daemon-branch',
-            createdAt: '2026-12-19T11:00:00.000Z',
-            setupPhase: 'git-ready',
-          }),
-      });
-
-      // Populated workspace (persisted names + UUID ignored as in reserveWorktreeCreation) -> routes
-      const outcome = await route.createSingleRepo(
-        {
-          workspaceId: 'ws-1',
-          workspaceKind: 'single-repo',
-          branch: { kind: 'default' },
-          base: { kind: 'repository-default' },
-          existingWorktreeIds: ['amber-otter', randomUUID()],
-        },
-        {
-          workspaceId: 'ws-1',
-          existingWorktreeIds: ['amber-otter', randomUUID()],
-        },
-        WINDOW_CALLER,
-      );
-      expect(outcome?.record.worktreeId).toBe('wt-daemon-1');
-      expect(sent).toHaveLength(1);
-
-      // Extra caller-only name not in persisted worktrees.json -> stays on main pre-effect
-      await expect(
-        route.createSingleRepo(
-          {
-            workspaceId: 'ws-1',
-            workspaceKind: 'single-repo',
-            branch: { kind: 'default' },
-            base: { kind: 'repository-default' },
-            existingWorktreeIds: ['amber-otter', 'unsaved-local-only'],
-          },
-          {
-            workspaceId: 'ws-1',
-            existingWorktreeIds: ['amber-otter', 'unsaved-local-only'],
-          },
-          WINDOW_CALLER,
-        ),
-      ).resolves.toBeUndefined();
-      expect(sent).toHaveLength(1);
-    });
-
-    it('presents definite daemon unavailability and uncertain completion distinctly on stable IPC instead of app.unexpected', async () => {
-      const rawSpy = jest
-        .spyOn(appErrorPolicy, 'ipcShowsRawErrorDetail')
-        .mockReturnValue(false);
-      try {
-        // 1. Definite unavailable (effects: 'none') -> external.background_service_unavailable
-        const latchedRoute = createDaemonWorktreeCreateRoute({
-          platform: 'darwin',
-          reachable: () => false,
-          session: () => Promise.reject(new Error('not called')),
-          unreachableReason: () => 'host_unavailable',
-          afterWrite: () => Promise.resolve(),
-          readCreatedRow: () => Promise.resolve(undefined),
-        });
-        let unavailableThrown: unknown;
-        try {
-          await latchedRoute.createSingleRepo(
-            {
-              workspaceId: 'ws-1',
-              workspaceKind: 'single-repo',
-              branch: { kind: 'default' },
-              base: { kind: 'repository-default' },
-            },
-            { workspaceId: 'ws-1' },
-            WINDOW_CALLER,
-          );
-        } catch (error) {
-          unavailableThrown = error;
-        }
-        const unavailableRejection = toIpcRejection(
-          IPC_CHANNELS.worktreeCreate,
-          unavailableThrown,
-        );
-        const decodedUnavailable = decodeIpcAppError(
-          `Error invoking remote method '${IPC_CHANNELS.worktreeCreate}': ${unavailableRejection.name}: ${unavailableRejection.message}`,
-        );
-        expect(decodedUnavailable?.appError).toMatchObject({
-          code: 'external.background_service_unavailable',
-          kind: 'external',
-          recovery: 'fix_first',
-        });
-        expect(decodedUnavailable?.operationFailure).toMatchObject({
-          status: 'unavailable',
-          code: WORKTREE_CREATE_DAEMON_UNAVAILABLE_CODE,
-          retry: { kind: 'same_idempotency_key' },
-          effects: 'none',
-        });
-
-        // 2. Uncertain completion (effects: 'unknown') -> external.project_change_maybe_saved with worktree copy
-        const { client: failClient } = makeCreateClient({
-          reply: () => Promise.reject(new Error('lost reply')),
-        });
-        const uncertainRoute = createDaemonWorktreeCreateRoute({
-          platform: 'darwin',
-          reachable: () => true,
-          session: () => Promise.resolve(failClient),
-          unreachableReason: () => 'connection_lost',
-          afterWrite: () => Promise.resolve(),
-          readCreatedRow: () => Promise.resolve(undefined),
-        });
-        let unknownThrown: unknown;
-        try {
-          await uncertainRoute.createSingleRepo(
-            {
-              workspaceId: 'ws-1',
-              workspaceKind: 'single-repo',
-              branch: { kind: 'default' },
-              base: { kind: 'repository-default' },
-            },
-            { workspaceId: 'ws-1' },
-            WINDOW_CALLER,
-          );
-        } catch (error) {
-          unknownThrown = error;
-        }
-        const unknownRejection = toIpcRejection(
-          IPC_CHANNELS.worktreeCreate,
-          unknownThrown,
-        );
-        const decodedUnknown = decodeIpcAppError(
-          `Error invoking remote method '${IPC_CHANNELS.worktreeCreate}': ${unknownRejection.name}: ${unknownRejection.message}`,
-        );
-        expect(decodedUnknown?.appError).toMatchObject({
-          code: 'external.project_change_maybe_saved',
-          kind: 'external',
-          recovery: 'fix_first',
-          copy: WORKTREE_CREATE_UNCERTAIN_WRITE.copy,
-        });
-        expect(decodedUnknown?.operationFailure).toMatchObject({
-          status: 'unavailable',
-          code: WORKTREE_CREATE_OUTCOME_UNKNOWN_CODE,
-          retry: { kind: 'same_idempotency_key' },
-          effects: 'unknown',
-        });
-      } finally {
-        rawSpy.mockRestore();
-      }
-    });
-
-    it('keeps deferGitSetup requests on main before daemon selection and preserves pending failure and cancellation through the registered route', async () => {
-      const originalDataDir = process.env.CANOPY_DATA_DIR;
-      const rootDir = realpathSync(
-        await mkdtemp(path.join(tmpdir(), 'canopy-corewt-deferred-')),
-      );
-      const dataDir = path.join(rootDir, 'data');
-      const repoPath = path.join(rootDir, 'repo');
-      const workspaceId = 'ws-deferred-route';
-      await mkdir(dataDir, { recursive: true });
-      if (process.platform !== 'win32') {
-        chmodSync(dataDir, 0o700);
-      }
-      initGitRepo(repoPath);
-
-      process.env.CANOPY_DATA_DIR = dataDir;
-      const w5Host = startW5TestCommitLogHost({
-        root: path.dirname(getWorkspaceIndexFilePath()),
-        logDirectory: path.join(dataDir, 'w5'),
-      });
-      const closeStoreSide = await installW5StoreSide('daemon', {
-        host: w5Host,
-        root: path.dirname(getWorkspaceIndexFilePath()),
-        setDaemonOwned: () => undefined,
-      });
-      await writeJson(getWorkspaceIndexFilePath(), {
-        version: 1,
-        workspaces: [
-          {
-            id: workspaceId,
-            name: 'Deferred Route',
-            type: 'single-repo',
-            color: 'blue',
-            collapsed: false,
-            order: 0,
+            createdWorktreeId: ROW.uuid,
+            previousMembership: [{ id: 'wt-existing' }],
           },
         ],
-      });
-      await writeJson(getWorkspaceConfigPath(workspaceId), {
-        version: 1,
-        type: 'single-repo',
-        repoPath,
-      });
-      await writeJson(getWorkspaceWorktreesFilePath(workspaceId), {
-        version: 2,
-        worktrees: [],
-      });
+      ]);
+      expect(events.splice(0)).toEqual([
+        'before ready',
+        'ready {"setup":"pnpm install"}',
+        'published single-repo',
+        `usage ${ROW.uuid} ${ROW.createdAt}`,
+        'setup started',
+        'ready',
+      ]);
+      setup.resolve();
+      await setup.promise;
+      await Promise.resolve();
+      expect(events.splice(0)).toEqual(['projection ended']);
 
-      const uninstallRowSource = installDesktopWorktreeRowSource();
-      const runtime = createDesktopRuntime();
-      // Register a LATCHED route (reachable: () => false) to prove deferGitSetup
-      // exits BEFORE daemon selection and never sends to or fails on the daemon.
-      const sessionSpy = jest.fn(() =>
-        Promise.reject(new Error('daemon session must not be opened')),
+      await fakeDaemon({ ...holds, startPostCreateSetup: () => false }).create(
+        {},
+        { startPostCreateSetup: true },
       );
-      const unregister = registerDaemonWorktreeCreateRoute(
-        createDaemonWorktreeCreateRoute({
-          platform: process.platform === 'win32' ? 'win32' : 'darwin',
-          reachable: () => false,
-          session: sessionSpy,
-          unreachableReason: () => 'host_unavailable',
-          afterWrite: () => Promise.resolve(),
-          readCreatedRow: () => Promise.resolve(undefined),
-        }),
-      );
+      expect(events.splice(0)).toEqual(['projection ended']);
 
-      const spies: jest.SpyInstance[] = [];
-      try {
-        // 1. Failure through the registered route: returns git-pending immediately,
-        // settles failed with healthIssue, starts no setup, keeps recovery row.
-        const failedEvents: unknown[] = [];
-        const failedSettled: string[] = [];
-        const setupStarts: unknown[] = [];
-        spies.push(
-          jest
-            .spyOn(worktreeGit, 'createWorktreeFromStartPoint')
-            .mockRejectedValueOnce(new Error('fatal: simulated worktree add')),
-          jest
-            .spyOn(worktreeGit, 'createWorktree')
-            .mockRejectedValueOnce(new Error('fatal: simulated worktree add')),
-        );
-
-        const failedOutcome = await projectedWorkspaceLifecycleCommands({
-          dispatcher: runtime,
-          caller: WINDOW_CALLER,
-        }).createWorktree(
+      await expect(
+        fakeDaemon(holds).create(
+          {},
           {
-            workspaceId,
-            branchName: 'feat/deferred-fail',
+            startPostCreateSetup: true,
+            beforeGitReady: () => Promise.reject(new Error('hook boom')),
+            onGitFailed: ({ error }) => events.push(error),
+            onGitSetupSettled: (event) => events.push(event.outcome),
           },
-          () =>
-            createWorktreeFromSelection({
-              workspaceId,
-              workspaceKind: 'single-repo',
-              branch: { kind: 'new', branchName: 'feat/deferred-fail' },
-              base: { kind: 'repository-default' },
-              deferGitSetup: true,
-              startPostCreateSetup: true,
-              startProjectPostCreateSetup: (args) => {
-                setupStarts.push(args);
-                return Promise.resolve();
-              },
-              onGitFailed: (ev) => failedEvents.push(ev),
-              onGitSetupSettled: (ev) => failedSettled.push(ev.outcome),
-            }),
-        );
+        ),
+      ).rejects.toThrow('hook boom');
+      expect(events).toEqual(['projection ended', 'hook boom', 'failed']);
+    });
 
-        expect(failedOutcome.record.setupPhase).toBe('git-pending');
-        await settleDetachedWork();
-        expect(sessionSpy).not.toHaveBeenCalled();
-        expect(failedSettled).toEqual(['failed']);
-        expect(failedEvents).toEqual([
-          expect.objectContaining({
-            projectId: workspaceId,
-            worktreeId: failedOutcome.record.worktreeId,
-            error: 'fatal: simulated worktree add',
-            healthIssue: expect.objectContaining({
-              code: 'git-error',
-              status: 'broken',
-              gitError: 'fatal: simulated worktree add',
-            }) as unknown,
-          }),
-        ]);
-        expect(setupStarts).toEqual([]);
-        const rowsAfterFailure = await readWorkspaceWorktrees(workspaceId);
-        expect(
-          rowsAfterFailure.find(
-            (r) => r.uuid === failedOutcome.record.worktreeId,
-          ),
-        ).toMatchObject({
-          uuid: failedOutcome.record.worktreeId,
-          branchName: 'feat/deferred-fail',
-          setupPhase: 'git-pending',
-          creation: { state: 'recovery-required', phase: 'git-setup' },
-        });
-
-        // 2. Cancellation through the registered route: returns git-pending,
-        // cancels while Git is in flight, cleans up row/checkout, settles cancelled.
-        for (const spy of spies.splice(0)) spy.mockRestore();
-        const realCreateWorktree = worktreeGit.createWorktree;
-        let markHeld!: () => void;
-        const holding = new Promise<void>((resolve) => {
-          markHeld = resolve;
-        });
-        let releaseGate!: () => void;
-        const gate = new Promise<void>((resolve) => {
-          releaseGate = resolve;
-        });
-        spies.push(
-          jest
-            .spyOn(worktreeGit, 'createWorktree')
-            .mockImplementation(async (...args) => {
-              markHeld();
-              await gate;
-              return realCreateWorktree(...args);
-            }),
-        );
-
-        const cancelledSettled: string[] = [];
-        const cancelledReady: unknown[] = [];
-        let cancelledDone!: () => void;
-        const cancelledOnce = new Promise<void>((resolve) => {
-          cancelledDone = resolve;
-        });
-        try {
-          const cancelledOutcome = await projectedWorkspaceLifecycleCommands({
-            dispatcher: runtime,
-            caller: WINDOW_CALLER,
-          }).createWorktree(
-            {
-              workspaceId,
-              branchName: 'feat/deferred-cancel',
-            },
-            () =>
-              createWorktreeFromSelection({
-                workspaceId,
-                workspaceKind: 'single-repo',
-                branch: { kind: 'new', branchName: 'feat/deferred-cancel' },
-                base: { kind: 'repository-default' },
-                deferGitSetup: true,
-                startPostCreateSetup: true,
-                startProjectPostCreateSetup: (args) => {
-                  setupStarts.push(args);
-                  return Promise.resolve();
-                },
-                onGitReady: (ev) => cancelledReady.push(ev),
-                onGitSetupSettled: (ev) => {
-                  cancelledSettled.push(ev.outcome);
-                  cancelledDone();
-                },
-              }),
-          );
-
-          expect(cancelledOutcome.record.setupPhase).toBe('git-pending');
-          await holding;
-          await worktreeService.archiveSingleRepoWorktree({
-            workspaceId,
-            worktreeId: cancelledOutcome.record.worktreeId,
-            retainAsArchivedContainer: false,
-          });
-          releaseGate();
-          await cancelledOnce;
-          await settleDetachedWork();
-
-          expect(sessionSpy).not.toHaveBeenCalled();
-          expect(cancelledSettled).toEqual(['cancelled']);
-          expect(cancelledReady).toEqual([]);
-          expect(setupStarts).toEqual([]);
-          expect(
-            existsSync(
-              getWorktreeDir(workspaceId, cancelledOutcome.record.worktreeId),
-            ),
-          ).toBe(false);
-          const rowsAfterCancel = await readWorkspaceWorktrees(workspaceId);
-          expect(
-            rowsAfterCancel.find(
-              (r) => r.uuid === cancelledOutcome.record.worktreeId,
-            ),
-          ).toBeUndefined();
-        } finally {
-          releaseGate();
-        }
-      } finally {
-        for (const spy of spies) spy.mockRestore();
-        unregister();
-        await runtime.shutdown().catch(() => undefined);
-        uninstallRowSource();
-        await closeStoreSide().catch(() => undefined);
-        __setDesktopW5FileStoreForTests(undefined);
-        await w5Host.shutdown().catch(() => undefined);
-        if (originalDataDir === undefined) delete process.env.CANOPY_DATA_DIR;
-        else process.env.CANOPY_DATA_DIR = originalDataDir;
-        await rm(rootDir, { recursive: true, force: true }).catch(
-          () => undefined,
-        );
-      }
-    }, 30_000);
-
-    it('routes end-to-end through production registration and projection against a real framed startCanopyDaemon (including disconnect)', async () => {
+    async function workspace(
+      workspaceId: string,
+      worktrees: object[],
+    ): Promise<{
+      rootDir: string;
+      dataDir: string;
+      restore: () => Promise<void>;
+    }> {
       const originalDataDir = process.env.CANOPY_DATA_DIR;
       const rootDir = realpathSync(
         await mkdtemp(path.join(tmpdir(), 'canopy-corewt-e2e-')),
       );
       const dataDir = path.join(rootDir, 'data');
       const repoPath = path.join(rootDir, 'repo');
-      const workspaceId = 'ws-framed-e2e';
       await mkdir(dataDir, { recursive: true });
-      if (process.platform !== 'win32') {
-        chmodSync(dataDir, 0o700);
-      }
-      initGitRepo(repoPath);
-
+      if (process.platform !== 'win32') chmodSync(dataDir, 0o700);
+      execFileSync('git', ['init', '-q', '-b', 'main', repoPath]);
+      execFileSync('git', [
+        ...['-C', repoPath, '-c', 'user.name=Test'],
+        ...['-c', 'user.email=test@canopy.local', '-c', 'commit.gpgsign=false'],
+        ...['commit', '-q', '--allow-empty', '-m', 'init'],
+      ]);
       process.env.CANOPY_DATA_DIR = dataDir;
-      // Canonical versioned W5 fixtures
       await writeJson(getWorkspaceIndexFilePath(), {
         version: 1,
         workspaces: [
@@ -1836,20 +673,191 @@ export function registerDaemonWorktreeLifecycleRouteSuite(): void {
         type: 'single-repo',
         repoPath,
       });
-      const existingWorktreeUuid = randomUUID();
       await writeJson(getWorkspaceWorktreesFilePath(workspaceId), {
         version: 2,
-        worktrees: [
-          {
-            uuid: existingWorktreeUuid,
-            displayName: 'amber-otter',
-            branchName: 'existing/work',
-            createdAt: '2026-12-19T10:00:00.000Z',
-            setupPhase: 'git-ready',
-          },
-        ],
+        worktrees,
       });
+      return {
+        rootDir,
+        dataDir,
+        restore: async (): Promise<void> => {
+          if (originalDataDir === undefined) delete process.env.CANOPY_DATA_DIR;
+          else process.env.CANOPY_DATA_DIR = originalDataDir;
+          await rm(rootDir, { recursive: true, force: true });
+        },
+      };
+    }
 
+    async function finish(cleanups: (() => unknown)[]): Promise<void> {
+      const errors: unknown[] = [];
+      for (const cleanup of cleanups) {
+        try {
+          await cleanup();
+        } catch (error) {
+          errors.push(error);
+        }
+      }
+      if (errors.length)
+        throw new AggregateError(errors, 'Worktree cleanup failed');
+    }
+
+    it.each(['failed', 'cancelled'] as const)(
+      'keeps deferred Git setup in the app and runs no setup script when %s',
+      async (outcome): Promise<void> => {
+        const { registerWorkspaceTypes } =
+          await import('../workspace-registry');
+        const { createChatScopeDeletion, setChatScopeDeletionForTests } =
+          await import('../../canopy-runtime/daemon-chat-scope-queue-deletion');
+        const { createChatScopeRoute } =
+          await import('../../canopy-runtime/daemon-chat-scope-route');
+        const { stubDaemonChatScopeWrite } =
+          await import('../../__tests__/helpers/chat-state-service-fixture');
+        const workspaceId = 'ws-deferred-route';
+        const { restore } = await workspace(workspaceId, []);
+        const cleanups: (() => unknown)[] = [restore];
+        const gate = Promise.withResolvers<void>();
+        try {
+          cleanups.push(await installRoutedW5GoldenStore());
+          registerWorkspaceTypes(new Map([[workspaceId, 'single-repo']]));
+          cleanups.push(() => registerWorkspaceTypes(new Map()));
+          setChatScopeDeletionForTests(
+            createChatScopeDeletion({
+              route: () =>
+                createChatScopeRoute({
+                  route: () => 'daemon',
+                  workspaceType: (id) =>
+                    id === workspaceId ? 'single-repo' : null,
+                  registryComplete: () => true,
+                  hasCodeReviewRow: () => false,
+                  daemon: stubDaemonChatScopeWrite,
+                }),
+              revokeScopeSecrets: () => Promise.resolve(),
+            }),
+          );
+          cleanups.push(
+            () => setChatScopeDeletionForTests(),
+            installDesktopWorktreeRowSource(),
+          );
+          const runtime = createDesktopRuntime();
+          cleanups.push(() => runtime.shutdown());
+          const session = jest.fn((): Promise<never> =>
+            Promise.reject(new Error('Unexpected daemon create')),
+          );
+          const { route } = fakeDaemon({ session });
+          cleanups.push(registerDaemonWorktreeCreateRoute(route));
+
+          const held = Promise.withResolvers<void>();
+          const gitError = 'fatal: simulated worktree add';
+          const add = worktreeGit.createWorktree;
+          const checkout = jest.spyOn(worktreeGit, 'createWorktree');
+          cleanups.push(() => checkout.mockRestore());
+          if (outcome === 'failed') {
+            checkout.mockRejectedValueOnce(new Error(gitError));
+            const fromBase = jest
+              .spyOn(worktreeGit, 'createWorktreeFromStartPoint')
+              .mockRejectedValueOnce(new Error(gitError));
+            cleanups.push(() => fromBase.mockRestore());
+          } else {
+            checkout.mockImplementationOnce(
+              async (...args): Promise<string> => {
+                held.resolve();
+                await gate.promise;
+                return add(...args);
+              },
+            );
+          }
+          const branchName = `feat/deferred-${outcome}`;
+          const settled: string[] = [];
+          const done = Promise.withResolvers<void>();
+          const failures: unknown[] = [];
+          const onGitReady = jest.fn();
+          const startProjectPostCreateSetup = jest.fn((): Promise<void> =>
+            Promise.resolve(),
+          );
+          const { record } = await projectedWorkspaceLifecycleCommands({
+            dispatcher: runtime,
+            caller: WINDOW_CALLER,
+          }).createWorktree({ workspaceId, branchName }, () =>
+            createWorktreeFromSelection({
+              workspaceId,
+              workspaceKind: 'single-repo',
+              branch: { kind: 'new', branchName },
+              base: { kind: 'repository-default' },
+              deferGitSetup: true,
+              startPostCreateSetup: true,
+              startProjectPostCreateSetup,
+              onGitReady,
+              onGitFailed: (event): void => {
+                failures.push(event);
+              },
+              onGitSetupSettled: (event): void => {
+                settled.push(event.outcome);
+                done.resolve();
+              },
+            }),
+          );
+          expect(record.setupPhase).toBe('git-pending');
+          const { worktreeId } = record;
+          if (outcome === 'cancelled') {
+            await Promise.race([held.promise, done.promise]);
+            expect(settled).toEqual([]);
+            await worktreeService.archiveSingleRepoWorktree({
+              workspaceId,
+              worktreeId,
+              retainAsArchivedContainer: false,
+            });
+            gate.resolve();
+          }
+          await settleDetachedWork();
+          expect(session).not.toHaveBeenCalled();
+          expect(settled).toEqual([outcome]);
+          expect(onGitReady).not.toHaveBeenCalled();
+          expect(startProjectPostCreateSetup).not.toHaveBeenCalled();
+          const rows = await readWorkspaceWorktrees(workspaceId);
+          if (outcome === 'failed') {
+            expect(failures).toMatchObject([
+              {
+                projectId: workspaceId,
+                worktreeId,
+                error: gitError,
+                healthIssue: { code: 'git-error', status: 'broken', gitError },
+              },
+            ]);
+            expect(rows).toMatchObject([
+              {
+                uuid: worktreeId,
+                branchName,
+                setupPhase: 'git-pending',
+                creation: { state: 'recovery-required', phase: 'git-setup' },
+              },
+            ]);
+          } else {
+            expect(failures).toEqual([]);
+            expect(existsSync(getWorktreeDir(workspaceId, worktreeId))).toBe(
+              false,
+            );
+            expect(rows).toEqual([]);
+          }
+        } finally {
+          gate.resolve();
+          await finish([settleDetachedWork, ...cleanups.reverse()]);
+        }
+      },
+      30_000,
+    );
+
+    it('creates in a real daemon from the window, and once when the reply is lost', async () => {
+      const workspaceId = 'ws-framed-e2e';
+      const existing = {
+        uuid: randomUUID(),
+        displayName: 'amber-otter',
+        branchName: 'existing/work',
+        createdAt: '2026-12-19T10:00:00.000Z',
+        setupPhase: 'git-ready',
+      };
+      const { rootDir, dataDir, restore } = await workspace(workspaceId, [
+        existing,
+      ]);
       const ownerSecret = randomBytes(32);
       const dataRootHash = createHash('sha256').update(dataDir).digest('hex');
       const daemon = await startCanopyDaemon({
@@ -1877,27 +885,33 @@ export function registerDaemonWorktreeLifecycleRouteSuite(): void {
               },
       });
 
-      let ownerClient:
-        | Awaited<ReturnType<typeof connectCanopyClient>>
-        | undefined;
-      let client: ElectronDaemonClient | undefined;
       const uninstallRowSource = installDesktopWorktreeRowSource();
       const runtime = createDesktopRuntime();
-      const spies: jest.SpyInstance[] = [];
-      let unregisterRoute: (() => void) | undefined;
-      const lifecycleChanges: WorktreeLifecycleChange[] = [];
-      const unsubscribeLifecycle = subscribeWorktreeLifecycleChanges((c) => {
-        lifecycleChanges.push(c);
+      const claims = createCoreOperationAdapter({
+        ledgerPath: () =>
+          operationLedgerPath(path.join(rootDir, 'desktop-claims')),
       });
-      const gitReadyHooks: WorktreeGitReadyHookEvent[] = [];
-      const unregisterGitReadyHook = registerWorktreeGitReadyHook((ev) => {
-        gitReadyHooks.push(ev);
-      });
-
+      const cleanups: (() => unknown)[] = [
+        () => claims.close(),
+        registerWorktreeSetupScriptClaims(claims.service),
+      ];
+      const lifecycleChanges: string[] = [];
+      cleanups.push(
+        subscribeWorktreeLifecycleChanges((c) => lifecycleChanges.push(c)),
+      );
+      const readyHooks: unknown[] = [];
+      cleanups.push(
+        registerWorktreeGitReadyHook((event) => {
+          readyHooks.push(event);
+        }),
+      );
       try {
         const endpoint = daemonEndpointFor(daemon, dataRootHash);
-        // Publish an empty desktop owner mutation-fence snapshot so the real
-        // daemon admits core.worktree.create on the proven peer connection.
+        const lease = {
+          interfaceKind: 'desktop',
+          label: 'desktop',
+          renewalIntervalMs: 15_000,
+        } as const;
         const owner = await connectCanopyClient({
           endpoint,
           clientName: 'corewt-e2e-owner',
@@ -1913,14 +927,12 @@ export function registerDaemonWorktreeLifecycleRouteSuite(): void {
           ownerProof: (connectionId) =>
             createCanopyOwnerProof(ownerSecret, connectionId, dataRootHash),
         });
-        ownerClient = owner;
+        cleanups.push(() => owner.close());
         await owner.instruction('core.client.lease.acquire', {
+          ...lease,
           clientInstanceId: 'electron-main:owner',
-          interfaceKind: 'desktop',
-          label: 'desktop',
           interactive: false,
           foreground: false,
-          renewalIntervalMs: 15_000,
           _meta: { idempotencyKey: randomUUID() },
         });
         await owner.openStream(
@@ -1934,8 +946,7 @@ export function registerDaemonWorktreeLifecycleRouteSuite(): void {
           fenced: [],
           revision: 2,
         });
-
-        client = await connectCanopyClient({
+        const client: ElectronDaemonClient = await connectCanopyClient({
           endpoint,
           clientName: 'corewt-e2e-proven-peer',
           clientVersion: '1.0.0',
@@ -1947,356 +958,174 @@ export function registerDaemonWorktreeLifecycleRouteSuite(): void {
               dataRootHash,
             ),
         });
-        for (const operation of [
-          'core.worktree.create',
-          'core.worktree.recovery.list',
-          'core.worktree.removalAdmission.check',
-          'core.worktree.branchNaming.run',
-          'core.worktree.repo.add',
-        ] as const) {
-          expect(client.manifest.has('operations', operation)).toBe(true);
-        }
+        cleanups.push(() => client.close());
         await client.instruction('core.client.lease.acquire', {
+          ...lease,
           clientInstanceId: 'electron-main:worktree-create',
-          interfaceKind: 'desktop',
-          label: 'Worktree Create E2E',
           interactive: true,
           foreground: true,
-          renewalIntervalMs: 15_000,
           _meta: { idempotencyKey: randomUUID() },
         });
-
-        const liveClient = client;
-        spies.push(
+        for (const spy of [
           jest
             .spyOn(electronDaemonAccess, 'getElectronDaemonConnections')
-            .mockReturnValue({
-              get: () => Promise.resolve({ client: liveClient }),
-            } as unknown as ReturnType<
-              typeof electronDaemonAccess.getElectronDaemonConnections
-            >),
+            .mockReturnValue(
+              standIn({
+                get: () => Promise.resolve({ client }),
+              }),
+            ),
           jest
             .spyOn(electronDaemonAccess, 'getElectronDaemonFilesContext')
-            .mockResolvedValue({
-              authorityId: LOCAL_DESKTOP_AUTHORITY_ID,
-            } as unknown as Awaited<
-              ReturnType<
-                typeof electronDaemonAccess.getElectronDaemonFilesContext
-              >
-            >),
+            .mockResolvedValue(
+              standIn({
+                authorityId: LOCAL_DESKTOP_AUTHORITY_ID,
+              }),
+            ),
           jest
             .spyOn(electronDaemonHealth, 'getElectronDaemonHealth')
-            .mockReturnValue({
-              isLatched: () => false,
-              setConsumerEnabled: jest.fn(),
-              noteFallback: jest.fn(),
-            } as unknown as ReturnType<
-              typeof electronDaemonHealth.getElectronDaemonHealth
-            >),
+            .mockReturnValue(
+              standIn({
+                isLatched: () => false,
+                setConsumerEnabled: jest.fn(),
+                noteFallback: jest.fn(),
+              }),
+            ),
+        ])
+          cleanups.push(() => spy.mockRestore());
+        cleanups.push(
+          registerDesktopDaemonWorktreeCreateRoute(() => undefined),
         );
 
-        const tracked: Promise<unknown>[] = [];
-        unregisterRoute = registerDesktopDaemonWorktreeCreateRoute(
-          (pending) => {
-            tracked.push(pending);
-          },
-        );
-
-        // Never-blocking deferred setup script
-        let resolveSetup!: () => void;
-        let setupFinished = false;
-        const setupDeferred = new Promise<void>((resolve) => {
-          resolveSetup = (): void => {
-            setupFinished = true;
-            resolve();
-          };
-        });
-        let setupStartedCount = 0;
-        const onGitReadyEvents: Array<{
-          projectId: string;
-          worktreeId: string;
-          branchName: string;
-        }> = [];
-        const onGitSetupSettledEvents: string[] = [];
-
-        // Populated workspace create using the real IPC request shape
-        // (`existingWorktreeIds` carrying the existing worktree's display name)
+        const setup = Promise.withResolvers<void>();
+        const startProjectPostCreateSetup = jest.fn(() => setup.promise);
+        const onGitReady = jest.fn();
+        const settled: string[] = [];
         const outcome = await projectedWorkspaceLifecycleCommands({
           dispatcher: runtime,
           caller: WINDOW_CALLER,
         }).createWorktree(
-          {
-            workspaceId,
-            branchName: 'feat/framed-e2e',
-            baseBranch: 'main',
-          },
+          { workspaceId, branchName: 'feat/framed-e2e', baseBranch: 'main' },
           () =>
             createWorktreeFromSelection({
               workspaceId,
               workspaceKind: 'single-repo',
               branch: { kind: 'new', branchName: 'feat/framed-e2e' },
               base: { kind: 'branch', baseBranch: 'main' },
-              existingWorktreeIds: ['amber-otter'],
+              existingWorktreeIds: [existing.displayName],
               deferGitSetupOnMain: true,
               startPostCreateSetup: true,
-              startProjectPostCreateSetup: () => {
-                setupStartedCount += 1;
-                return setupDeferred;
-              },
-              onGitReady: (ev) => {
-                onGitReadyEvents.push({
-                  projectId: ev.projectId,
-                  worktreeId: ev.worktreeId,
-                  branchName: ev.branchName,
-                });
-              },
-              onGitSetupSettled: (ev) => {
-                onGitSetupSettledEvents.push(ev.outcome);
-              },
+              startProjectPostCreateSetup,
+              onGitReady,
+              onGitSetupSettled: (event) => settled.push(event.outcome),
             }),
         );
-
-        // Response resolved while setupDeferred is still pending
-        expect(setupFinished).toBe(false);
-        expect(outcome.status).toBe('created');
-        expect(outcome.record.branchName).toBe('feat/framed-e2e');
-        expect(outcome.record.setupPhase).toBe('git-ready');
-        expect(tracked).toHaveLength(1);
-
-        // Persisted W5 row and real Git checkout match committed identity,
-        // preserving the existing worktree and avoiding its display name
-        const rawList = JSON.parse(
-          await readFile(getWorkspaceWorktreesFilePath(workspaceId), 'utf8'),
-        ) as {
-          version: number;
-          worktrees: Array<{
-            uuid: string;
-            displayName: string;
-            branchName: string;
-            createdAt: string;
-          }>;
-        };
-        expect(rawList.version).toBe(2);
-        expect(rawList.worktrees).toHaveLength(2);
-        const committedRow = rawList.worktrees.find(
-          (row) => row.uuid === outcome.record.worktreeId,
-        );
-        expect(committedRow).toBeDefined();
-        expect(committedRow?.uuid).not.toBe(existingWorktreeUuid);
-        expect(committedRow?.displayName).not.toBe('amber-otter');
-        expect(outcome.record.createdAt).toBe(committedRow?.createdAt);
-        expect(outcome.response.displayName).toBe(committedRow?.displayName);
-        expect(
-          existsSync(getWorktreeDir(workspaceId, outcome.record.worktreeId)),
-        ).toBe(true);
-
-        // Release the deferred setup script so settleDetachedWork() drains
-        // both detached setup and publishWorktreeGitReady.
-        resolveSetup();
+        const { worktreeId } = outcome.record;
+        expect(isWorktreeGitSetupPending(workspaceId, worktreeId)).toBe(true);
+        expect(startProjectPostCreateSetup).not.toHaveBeenCalled();
+        expect(settled).toEqual([]);
+        setup.resolve();
         await settleDetachedWork();
-        expect(setupStartedCount).toBe(1);
-        expect(lifecycleChanges).toContain('worktree-list-membership');
-        expect(onGitReadyEvents).toEqual([
-          {
-            projectId: workspaceId,
-            worktreeId: outcome.record.worktreeId,
+        expect(isWorktreeGitSetupPending(workspaceId, worktreeId)).toBe(false);
+        const rows = await readWorkspaceWorktrees(workspaceId);
+        const row = rows.find(({ uuid }) => uuid === worktreeId);
+        expect(rows).toHaveLength(2);
+        expect(outcome).toMatchObject({
+          status: 'created',
+          record: {
             branchName: 'feat/framed-e2e',
+            setupPhase: 'git-pending',
+            trackedBaseBranch: 'main',
+            createdAt: row?.createdAt,
+          },
+          response: { displayName: row?.displayName },
+        });
+        expect(row).toMatchObject({
+          setupPhase: 'git-ready',
+          creation: { state: 'complete' },
+        });
+        const setups = await client.query('core.operation.list', {
+          kinds: ['core.worktree.create.setup'],
+        });
+        expect(setups.items.map(({ origin }) => origin.context)).toEqual([
+          {
+            worktreeCreatedAt: row?.createdAt,
+            clientInstanceId: DESKTOP_WORKTREE_CREATE_CLIENT_ID,
           },
         ]);
-        expect(gitReadyHooks).toContainEqual(
-          expect.objectContaining({
-            projectId: workspaceId,
-            worktreeId: outcome.record.worktreeId,
-            branchName: 'feat/framed-e2e',
-            workspaceKind: 'single-repo',
-          }),
-        );
-        expect(onGitSetupSettledEvents).toEqual(['ready']);
-
-        // Committed reply loss followed by retry on a default-branch create:
-        // attempt 1 commits on the real framed daemon and loses its reply;
-        // attempt 2 replays the exact same idempotency key -> ONE worktree and ONE checkout.
-        const realInstruction = liveClient.instruction.bind(liveClient);
-        const replaySentKeys: string[] = [];
-        let dropReplyOnce = true;
-        const replyLossClient: DaemonWorktreeCreateClient = {
-          signal: liveClient.signal,
-          manifest: liveClient.manifest,
-          instruction: async (op, params, callOpts) => {
-            replaySentKeys.push(params._meta.idempotencyKey);
-            const result = await realInstruction(op, params, callOpts);
-            if (dropReplyOnce) {
-              dropReplyOnce = false;
-              throw new Error('simulated reply loss after daemon commit');
-            }
-            return result;
-          },
+        expect(row?.displayName).not.toBe(existing.displayName);
+        const checkout = getWorktreeDir(workspaceId, worktreeId);
+        expect(existsSync(checkout)).toBe(true);
+        expect(startProjectPostCreateSetup).toHaveBeenCalledTimes(1);
+        expect(settled).toEqual(['ready']);
+        expect(lifecycleChanges).toContain('worktree-list-membership');
+        const ready = {
+          projectId: workspaceId,
+          worktreeId,
+          branchName: 'feat/framed-e2e',
         };
-        const replayRoute = createDaemonWorktreeCreateRoute({
-          platform: process.platform === 'win32' ? 'win32' : 'darwin',
-          reachable: () => true,
-          session: () => Promise.resolve(replyLossClient),
+        expect(onGitReady.mock.calls).toMatchObject([[ready]]);
+        expect(readyHooks).toMatchObject([
+          { ...ready, workspaceKind: 'single-repo' },
+        ]);
+
+        const keys: string[] = [];
+        let dropReply = true;
+        const retrying = createDaemonWorktreeCreateRoute({
+          session: () =>
+            Promise.resolve({
+              signal: client.signal,
+              manifest: client.manifest,
+              instruction: async (op, params, call) => {
+                keys.push(params._meta.idempotencyKey);
+                const result = await client.instruction(op, params, call);
+                if (!dropReply) return result;
+                dropReply = false;
+                throw new Error('reply lost after the daemon saved');
+              },
+            }),
           unreachableReason: () => 'connection_lost',
-          readExistingWorktreeNames: async (wsId) =>
-            new Set(
-              (
-                await readWorkspaceWorktrees(wsId, {
-                  persistRemovalCleanup: false,
-                })
-              ).map((r) => r.displayName),
-            ),
           afterWrite: () => Promise.resolve(),
-          readCreatedRow: async (wsId, wtId) =>
-            (
-              await readWorkspaceWorktrees(wsId, {
-                persistRemovalCleanup: false,
-              })
-            ).find((r) => r.uuid === wtId),
+          readCreatedRow: async (id, created) =>
+            (await readWorkspaceWorktrees(id)).find(
+              ({ uuid }) => uuid === created,
+            ),
         });
-        const worktreesRoot = path.dirname(
-          getWorktreeDir(workspaceId, outcome.record.worktreeId),
-        );
-        const checkoutsBeforeReplay = (await readdir(worktreesRoot)).length;
-        const rowsBeforeReplay = (await readWorkspaceWorktrees(workspaceId))
-          .length;
-
-        const replaySubmission = randomUUID();
-        let lostReplyError: unknown;
-        try {
-          await replayRoute.createSingleRepo(
-            {
-              workspaceId,
-              submissionId: replaySubmission,
-              workspaceKind: 'single-repo',
-              branch: { kind: 'default' },
-              base: { kind: 'repository-default' },
-              existingWorktreeIds: [
-                'amber-otter',
-                outcome.response.displayName,
-              ],
-            },
-            {
-              workspaceId,
-              existingWorktreeIds: [
-                'amber-otter',
-                outcome.response.displayName,
-              ],
-            },
-            WINDOW_CALLER,
-          );
-        } catch (error) {
-          lostReplyError = error;
-        }
-        expect(replaySentKeys).toHaveLength(1);
-        expect(lostReplyError).toMatchObject({
-          payload: {
-            kind: 'unavailable',
-            code: WORKTREE_CREATE_OUTCOME_UNKNOWN_CODE,
-            details: {
-              idempotencyKey: replaySentKeys[0],
-              effects: 'unknown',
-            },
-            retry: { kind: 'same_idempotency_key' },
-          },
-        });
-        // Attempt 1 committed on the daemon before reply loss
-        const rowsAfterLoss = await readWorkspaceWorktrees(workspaceId);
-        expect(rowsAfterLoss).toHaveLength(rowsBeforeReplay + 1);
-        expect((await readdir(worktreesRoot)).length).toBe(
-          checkoutsBeforeReplay + 1,
-        );
-
-        // Retry the exact same default-branch submission: replays the held key
-        // and returns the single committed worktree with no second checkout.
-        const replayedOutcome = await replayRoute.createSingleRepo(
-          {
-            workspaceId,
-            submissionId: replaySubmission,
-            workspaceKind: 'single-repo',
-            branch: { kind: 'default' },
-            base: { kind: 'repository-default' },
-            existingWorktreeIds: ['amber-otter', outcome.response.displayName],
-          },
-          {
-            workspaceId,
-            existingWorktreeIds: ['amber-otter', outcome.response.displayName],
-          },
-          WINDOW_CALLER,
-        );
-        expect(replaySentKeys).toHaveLength(2);
-        expect(replaySentKeys[1]).toBe(replaySentKeys[0]);
-        expect(replayedOutcome?.status).toBe('created');
-        const rowsAfterRetry = await readWorkspaceWorktrees(workspaceId);
-        expect(rowsAfterRetry).toHaveLength(rowsBeforeReplay + 1);
-        expect((await readdir(worktreesRoot)).length).toBe(
-          checkoutsBeforeReplay + 1,
-        );
-        expect(
-          rowsAfterRetry.find(
-            (r) => r.uuid === replayedOutcome?.record.worktreeId,
-          ),
-        ).toBeDefined();
-
-        // Exercise actual CanopyClient transport disconnect while an instruction
-        // is genuinely pending (client.close() runs CanopyClient.shutdown(),
-        // aborting client.signal before failing pending calls).
-        const disconnectAfterWrites: string[] = [];
-        const disconnectingClient: DaemonWorktreeCreateClient = {
-          signal: liveClient.signal,
-          manifest: liveClient.manifest,
-          instruction: (op, params, callOpts) => {
-            const pending = realInstruction(op, params, callOpts);
-            void liveClient.close();
-            return pending;
-          },
-        };
-        const disconnectRoute = createDaemonWorktreeCreateRoute({
-          platform: process.platform === 'win32' ? 'win32' : 'darwin',
-          reachable: () => true,
-          session: () => Promise.resolve(disconnectingClient),
-          unreachableReason: () => 'connection_lost',
-          afterWrite: (ws) => {
-            disconnectAfterWrites.push(ws);
-            return Promise.resolve();
-          },
-          readCreatedRow: () => Promise.resolve(undefined),
-        });
-        await expect(
-          disconnectRoute.createSingleRepo(
-            {
-              workspaceId,
-              workspaceKind: 'single-repo',
-              branch: { kind: 'new', branchName: 'feat/disconnected-call' },
-              base: { kind: 'repository-default' },
-            },
+        const submissionId = randomUUID();
+        const create = (): Created =>
+          retrying.createSingleRepo(
+            { ...DEFAULT_CREATE, workspaceId, submissionId },
             { workspaceId },
             WINDOW_CALLER,
-          ),
-        ).rejects.toMatchObject({
+          );
+        const lostReply = await thrownBy(create());
+        expect(keys).toHaveLength(1);
+        expect(lostReply).toMatchObject({
           payload: {
             kind: 'unavailable',
             code: WORKTREE_CREATE_OUTCOME_UNKNOWN_CODE,
-            details: { effects: 'unknown' },
+            details: { idempotencyKey: keys[0], effects: 'unknown' },
             retry: { kind: 'same_idempotency_key' },
           },
         });
-        expect(liveClient.signal.aborted).toBe(true);
-        expect(disconnectAfterWrites).toEqual([workspaceId]);
-      } finally {
-        unregisterRoute?.();
-        unsubscribeLifecycle();
-        unregisterGitReadyHook();
-        for (const spy of spies) spy.mockRestore();
-        await client?.close().catch(() => undefined);
-        await ownerClient?.close().catch(() => undefined);
-        await daemon.stop('test').catch(() => undefined);
-        await runtime.shutdown().catch(() => undefined);
-        uninstallRowSource();
-        if (originalDataDir === undefined) delete process.env.CANOPY_DATA_DIR;
-        else process.env.CANOPY_DATA_DIR = originalDataDir;
-        await rm(rootDir, { recursive: true, force: true }).catch(
-          () => undefined,
+        expect(await readWorkspaceWorktrees(workspaceId)).toHaveLength(3);
+        expect(await readdir(path.dirname(checkout))).toHaveLength(2);
+        const replayed = await create();
+        expect(keys).toEqual([keys[0], keys[0]]);
+        expect(replayed?.status).toBe('created');
+        const after = await readWorkspaceWorktrees(workspaceId);
+        expect(after).toHaveLength(3);
+        expect(after.map(({ uuid }) => uuid)).toContain(
+          replayed?.record.worktreeId,
         );
+        expect(await readdir(path.dirname(checkout))).toHaveLength(2);
+      } finally {
+        await finish([
+          ...cleanups.reverse(),
+          (): unknown => daemon.stop('test'),
+          (): unknown => runtime.shutdown(),
+          uninstallRowSource,
+          restore,
+        ]);
       }
     }, 30_000);
   });

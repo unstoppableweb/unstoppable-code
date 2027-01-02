@@ -6,26 +6,10 @@ import { CHAT_HISTORY_PROFILE_FILE_KEY } from './chat-history-profile';
 import { memoryFileIdentity } from './topic-identity';
 import { findTopicReferences } from './topic-reference';
 
-/*
- * Title-only recall rendering. The `<local_memory>` block shows a MEMORY.md
- * entry whose description is long as just its link and title; the model
- * opens the topic for the detail. Entries are found with the Markdown parser
- * that reads topic references, so code, HTML and continuation lines are
- * never mistaken for an entry. Nothing is cut partway, every other byte of
- * the index is kept as written, and the files on disk are untouched.
- */
-
-/** A longer description, in plain text, is shown title-only. */
 const COMPACT_INDEX_DESCRIPTION_CHARS = 150;
 
 export interface CompactMemoryIndexOptions {
-  /**
-   * Topic file keys the scope's topics folder lists, such as
-   * `topics/build.md`. An entry whose topic is missing keeps its
-   * description, the only copy of its text.
-   */
   existingTopics: ReadonlySet<string>;
-  /** Whether ReadMemory opens a file key: its tool schema and the host read. */
   isReadableFileKey: (fileKey: string) => boolean;
 }
 
@@ -33,7 +17,6 @@ type MarkdownEvent = ReturnType<typeof postprocess>[number];
 
 const LISTS = new Set(['listOrdered', 'listUnordered']);
 const CONTAINERS = new Set([...LISTS, 'blockQuote', 'gfmFootnoteDefinition']);
-/** Tokens that may sit between a list item's marker and its first child. */
 const ITEM_GAP = new Set([
   'lineEnding',
   'lineEndingBlank',
@@ -41,7 +24,6 @@ const ITEM_GAP = new Set([
   'listItemIndent',
   'content',
 ]);
-/** Inline tokens whose source is their plain text. */
 const PLAIN_TEXT = new Set([
   'data',
   'codeTextData',
@@ -53,7 +35,6 @@ const PLAIN_TEXT = new Set([
   'literalAutolinkWww',
 ]);
 
-/** A token's source range; throws when the parser gave it no position. */
 function span(event: MarkdownEvent | undefined): {
   start: number;
   end: number;
@@ -65,7 +46,6 @@ function span(event: MarkdownEvent | undefined): {
   return { start: start ?? 0, end: end ?? 0 };
 }
 
-/** Index of the exit event of the token `events[enter]` opens, or -1. */
 function exitIndex(events: MarkdownEvent[], enter: number): number {
   const token = events[enter]?.[1];
   for (let index = enter + 1; index < events.length; index += 1) {
@@ -79,12 +59,6 @@ function isEnter(event: MarkdownEvent | undefined, type: string): boolean {
   return event?.[0] === 'enter' && event[1].type === type;
 }
 
-/**
- * The paragraph opened at `events[open]`, when it is an index entry: an
- * inline link first, then text starting with `:`. Returns where the link and
- * the paragraph end, the link's destination as written, and the plain text
- * of the description.
- */
 function readEntry(
   text: string,
   events: MarkdownEvent[],
@@ -101,7 +75,6 @@ function readEntry(
     return undefined;
   const close = exitIndex(events, open);
   const linkClose = exitIndex(events, open + 1);
-  // An inline link's resource follows its label; a reference link has none.
   const labelClose = exitIndex(events, open + 2);
   if (close === -1 || linkClose === -1 || labelClose === -1) return undefined;
   if (!isEnter(events[labelClose + 1], 'resource')) return undefined;
@@ -121,15 +94,12 @@ function readEntry(
     const event = events[index];
     if (event === undefined) continue;
     const [kind, token] = event;
-    // A reference-style link names its target in a definition elsewhere and
-    // may hide its identifier, so such an entry is kept whole.
     if (
       kind === 'exit' &&
       token.type === 'label' &&
       !isEnter(events[index + 1], 'resource')
     )
       return undefined;
-    // A later link's destination and title are not plain text.
     if (token.type === 'resource') resourceDepth += kind === 'enter' ? 1 : -1;
     if (kind !== 'enter' || resourceDepth > 0) continue;
     const { start, end } = span(event);
@@ -143,27 +113,10 @@ function readEntry(
     linkEnd: span(events[open + 1]).end,
     end: paragraph.end,
     destination: text.slice(target.start, target.end),
-    // Without the leading `:`.
     description: description.slice(1).replace(/\s+/g, ' ').trim(),
   };
 }
 
-/**
- * The index with each long entry shown title-only. An entry is a paragraph,
- * top-level or the first child of a top-level list item, whose first inline
- * is a `[label](topics/name.md)` link followed by `:` and a description. It
- * becomes its list marker and link exactly as written when all of these
- * hold:
- * - its plain-text description is longer than 150 characters;
- * - ReadMemory opens the link's destination as written;
- * - the scope lists that topic;
- * - it is not the generated chat-history profile, which every turn needs;
- * - the description names no other topic, whose usage would be lost, and
- *   holds no reference-style link.
- *
- * Every other byte is kept as written. If parsing fails or a token has no
- * source position, the whole index is kept.
- */
 export function compactMemoryIndexForRecall(
   text: string,
   options: CompactMemoryIndexOptions,
@@ -184,7 +137,6 @@ export function compactMemoryIndexForRecall(
       const [kind, token] = event;
       if (kind === 'exit') {
         if (CONTAINERS.has(token.type)) containers.pop();
-        // The next block of a top-level list item is its first child.
         if (token.type === 'listItemPrefix')
           firstChildPending =
             containers.length === 1 && LISTS.has(containers[0] ?? '');
@@ -216,7 +168,6 @@ export function compactMemoryIndexForRecall(
       removals.push({ start: linkEnd, end });
     }
   } catch {
-    // A parse failure or a token without a position keeps the index whole.
     return { text, truncated: false };
   }
   if (removals.length === 0) return { text, truncated: false };

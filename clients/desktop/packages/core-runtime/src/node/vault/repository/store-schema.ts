@@ -1,16 +1,5 @@
-/** The schema this build writes; a newer or foreign database is never opened. */
 export const VAULT_STORE_SCHEMA_VERSION = 1;
 
-/*
- * Plan r4 Q5 rule 3. Committed rows hold the authenticated fields plus the
- * ciphertext. Intents hold no secret and no key: a put carries its receipt
- * MAC, a delete its keyless receipt hash. One AUTOINCREMENT sequence orders
- * every intent and is never reused, even after retention removes rows.
- * Caller text that may hold a NUL (entry ID, label, idempotency key) is a
- * UTF-8 BLOB: node:sqlite cuts TEXT reads at the first NUL.
- * Open compares the stored SQL with this text exactly: any edit, whitespace
- * included, needs a new schema version.
- */
 export const VAULT_STORE_SCHEMA: readonly string[] = [
   `CREATE TABLE vault_meta (
     key TEXT PRIMARY KEY,
@@ -37,8 +26,6 @@ export const VAULT_STORE_SCHEMA: readonly string[] = [
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
   ) STRICT`,
-  // `outcome_revision` is the committed pin or tombstone revision, kept so
-  // an accepted key can replay its outcome.
   `CREATE TABLE vault_intents (
     sequence INTEGER PRIMARY KEY AUTOINCREMENT,
     kind TEXT NOT NULL CHECK (kind IN ('put', 'delete')),
@@ -55,7 +42,6 @@ export const VAULT_STORE_SCHEMA: readonly string[] = [
     UNIQUE (family, idempotency_key)
   ) STRICT`,
   `CREATE INDEX vault_intents_by_entry ON vault_intents (entry_id, sequence)`,
-  // `committed_at` starts the 30-day retention (2026-10-29 checkpoint).
   `CREATE TABLE vault_tombstones (
     entry_id BLOB PRIMARY KEY,
     family TEXT NOT NULL,
@@ -63,7 +49,6 @@ export const VAULT_STORE_SCHEMA: readonly string[] = [
     sequence INTEGER NOT NULL,
     committed_at TEXT NOT NULL
   ) STRICT`,
-  // A tombstoned entry ID is never written again.
   `CREATE TRIGGER vault_entries_not_tombstoned
     BEFORE INSERT ON vault_entries
     WHEN EXISTS (SELECT 1 FROM vault_tombstones WHERE entry_id = NEW.entry_id)

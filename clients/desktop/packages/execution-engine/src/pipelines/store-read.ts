@@ -20,13 +20,6 @@ function readOnly(): never {
   throw new Error('The pipeline definitions reader never writes.');
 }
 
-/**
- * The definitions store's reads over this process's data root, for code that
- * only reads definitions. It holds no writer: the writer lock, installs and
- * removals stay in `./store`, the definitions row's admitted writer, so a
- * reader never imports the module that writes. Reads are the same functions
- * the writer's store serves; each reads the index and documents from disk.
- */
 const pipelineDefinitionReader: PipelineDefinitionStore =
   createPipelineDefinitionStore({
     userPipelinesDir: () => getUserPipelinesDir(),

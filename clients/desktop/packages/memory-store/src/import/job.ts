@@ -13,24 +13,14 @@ import {
 } from './runner';
 import { discoverLocalMemoryImportFiles } from './sources';
 
-/*
- * CAN-9905: external memory import jobs (moved from Electron main's
- * memory/local/import/import-job.ts). One instance per data root is the one
- * writer: every job, automatic or confirmed, runs on its queue, one target
- * at a time, so two jobs never stage the same source at once; the second
- * finds it in the ledger.
- */
-
 const MEMORY_IMPORT_MIN_INTERVAL_MS = 24 * 60 * 60 * 1_000;
 
-/** One folder an import reads, and the memory it imports into. */
 export type LocalMemoryImportJobTarget =
   | {
       sourceTool: 'claude-code';
       scope: 'user';
       repoPath: string;
       repoId?: string;
-      /** The project it is imported from, kept on its ledger entry. */
       workspaceId?: string;
     }
   | {
@@ -47,30 +37,19 @@ export interface LocalMemoryImportBatchResult {
   staged: number;
   skipped: number;
   deferred: number;
-  /** As the importer reports them: they name host paths. */
   errors: string[];
-  /** Each scope the batch staged into, once. */
   changed: LocalMemoryImportScope[];
-  /** Each scope that holds staged imports no consolidation has taken yet. */
   rearm: LocalMemoryImportScope[];
 }
 
 export interface LocalMemoryImportJobsOptions {
   readonly ports: LocalMemoryImportPorts;
-  /** The tool homes a job reads, resolved when it starts. */
   readonly homes: () => LocalMemoryImportHomes;
-  /** The local memory preference: off, a job imports nothing. */
   readonly enabled: () => Promise<boolean>;
   readonly now?: () => number;
 }
 
 export interface LocalMemoryImportJobs {
-  /**
-   * Imports `targets`. Unforced, a source checked within the last day is
-   * left alone. `confirmedSourcePaths`, when given, are the only files the
-   * batch may read: a file discovered since a person confirmed the list is
-   * left alone.
-   */
   run(
     targets: readonly LocalMemoryImportJobTarget[],
     options: {

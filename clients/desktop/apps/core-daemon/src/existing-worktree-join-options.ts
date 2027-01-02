@@ -4,6 +4,7 @@ import type {
   PlatformOperatingSystem,
   RuntimeModule,
 } from '@canopy/core-runtime';
+import { isArchiveDeletionAside } from '@canopy/core-runtime/node/identifiers';
 import {
   GIT_CONVENTIONAL_DEFAULT_BRANCHES,
   isWorkerGitFactRef,
@@ -42,13 +43,11 @@ async function countCommittedArchivedContainersForWorkspace(
   }
   let count = 0;
   for (const entry of entries) {
-    if (!entry.isDirectory()) continue;
+    if (!entry.isDirectory() || isArchiveDeletionAside(entry.name)) continue;
     try {
       await access(join(dir, entry.name, 'container.json'));
       count += 1;
-    } catch {
-      // Uncommitted or absent manifest; skip.
-    }
+    } catch {}
   }
   return count;
 }
@@ -61,14 +60,6 @@ function withProbeTimeout(
   return signal ? AbortSignal.any([timeout, signal]) : timeout;
 }
 
-/**
- * Composes `core.workspace.existingWorktreeJoinOptions.list` on `core-daemon`
- * (CAN-9912).
- *
- * Strictly read-only: uses W5 workspace/worktree records, pipeline execution
- * summaries, and the daemon's trusted `GitRepositoryReader` for origin URL,
- * current branch, uncommitted working-tree changes, and commits-ahead checks.
- */
 export function createDaemonExistingWorktreeJoinOptionsModule(
   options: DaemonExistingWorktreeJoinOptionsModuleOptions,
 ): RuntimeModule {

@@ -13,7 +13,8 @@ type Blocker = WorkerPipelineSurvivalAssessment['blockers'][number]['code'];
 const EXPLANATIONS: Readonly<Record<Blocker, string>> = {
   policy:
     'Organization model policy could not be verified for running without the app.',
-  gateway: 'The model uses an AI gateway that still needs the app.',
+  gateway:
+    'The model uses an AI gateway that could not be confirmed for running without the app.',
   'account-proxy': 'The model uses the account proxy running in this app.',
   'ai-credits': 'AI Credits routing still needs the app.',
   'environment-route':
@@ -111,15 +112,12 @@ const SETUP_EXPLANATIONS: Readonly<Record<WorkerPipelineSetupFailure, string>> =
       'The background service could not independently validate this workflow’s start-time setup.',
   };
 
-/** The setup failure an owner-bound launch without a granted assessment pauses with. */
 export function unadmittedPipelineSetupFailure(
   launch: Pick<
     WorkerPipelineHostLaunch,
     'nativeSetupFailure' | 'nativeStartSetup' | 'nativeRouteEvidence'
   >,
 ): WorkerPipelineSetupFailure | undefined {
-  // Without route evidence the app's route blockers explain the pause, and
-  // this service never validated the setup.
   return (
     launch.nativeSetupFailure ??
     (launch.nativeStartSetup && launch.nativeRouteEvidence
@@ -128,7 +126,16 @@ export function unadmittedPipelineSetupFailure(
   );
 }
 
-/** A truthful persisted pause assessment, not an admission by negative inference. */
+export function assessedPipelineRoutes(
+  routes: WorkerPipelineNativeRouteEvidence['routes'],
+): WorkerPipelineSurvivalAssessment['routes'] {
+  return routes.map((route) => {
+    const { gateway: _gateway, ...observed } = route;
+    void _gateway;
+    return observed;
+  });
+}
+
 export function pausedPipelineSurvivalAssessment(input: {
   readonly identity: PipelineOwnerRunIdentity;
   readonly evidence?: WorkerPipelineNativeRouteEvidence;
@@ -138,7 +145,7 @@ export function pausedPipelineSurvivalAssessment(input: {
   const evidence = isDeepStrictEqual(input.evidence?.identity, input.identity)
     ? input.evidence
     : undefined;
-  const routes = evidence?.routes ?? [];
+  const routes = assessedPipelineRoutes(evidence?.routes ?? []);
   const blockers = [...new Set(input.blockers)];
   if (input.evidence && !evidence && !blockers.includes('unknown'))
     blockers.push('unknown');

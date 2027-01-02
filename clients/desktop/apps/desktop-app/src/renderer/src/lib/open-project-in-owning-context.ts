@@ -1,9 +1,3 @@
-/**
- * Opens a project in the workspace context that owns it (CAN-9810).
- *
- * Opens share one queue and guard generation, so an older open can never win
- * over a newer intent, an account change, or the user's own navigation.
- */
 import type {
   SidebarItem,
   WorkspaceContext,
@@ -29,7 +23,6 @@ import { useNavigationStore } from '@/stores/navigationStore';
 import { useProjectsStore } from '@/stores/projectsStore';
 import { useWorkspaceContextStore } from '@/stores/workspaceContextStore';
 
-/** One reload-and-select retry. */
 const MAX_ATTEMPTS = 2;
 
 let revealGeneration = 0;
@@ -39,13 +32,8 @@ const revealGuards = new Set<RevealGuard>();
 
 class RetryableRevealError extends Error {}
 
-/**
- * A newer reveal, an account change, or the user's own navigation replaced
- * this one. Callers stay silent: the reveal neither opened nor failed.
- */
 export class RevealSupersededError extends Error {}
 
-/** How long a reveal waits for the workspace context to hydrate. */
 const SCOPING_HYDRATION_TIMEOUT_MS = 10_000;
 
 interface RevealGuardOptions {
@@ -54,16 +42,10 @@ interface RevealGuardOptions {
 }
 
 interface RevealGuard {
-  /**
-   * Throws once a newer reveal, an account change, or another switch wins.
-   * `selection: false` skips the worktree selection check, for a step that
-   * may move it on the reveal's behalf.
-   */
   readonly assertCurrent: (options?: RevealGuardOptions) => void;
   readonly supersession: (
     options?: RevealGuardOptions,
   ) => RevealSupersededError | undefined;
-  /** Enter `context` as this reveal's own switch, then verify it applied. */
   readonly enter: (
     context: WorkspaceContext,
     settleRestoration?: boolean,
@@ -71,7 +53,6 @@ interface RevealGuard {
   readonly switchedTo: () => WorkspaceContext | null;
   readonly acceptContext: (context: WorkspaceContext) => void;
   readonly acceptSelection: () => void;
-  /** Adopt the context hydration supplied, when none was known at the start. */
   readonly acceptHydratedContext: () => void;
 }
 
@@ -88,8 +69,6 @@ function sameSelection(
 function createRevealGuard(): RevealGuard {
   const ticket = ++revealGeneration;
   const accountEpoch = useWorkspaceContextStore.getState().accountEpoch;
-  // The context this reveal expects. Its own switch moves it; any other
-  // change (a user switch, another window) makes the reveal stale.
   let expectedContext = getSidebarScopingContext();
   let expectedPage = useNavigationStore.getState().activePage;
   let expectedSelection = useChatStore.getState().selectedWorktree;
@@ -150,9 +129,6 @@ function createRevealGuard(): RevealGuard {
       let navigationChanged = false;
       let observedPage = expectedPage;
       let observedSelection = expectedSelection;
-      // Context selection sync runs synchronously with the applied context.
-      // Only that turn may change the route/selection on behalf of this reveal;
-      // user navigation while the IPC reply is pending must still cancel it.
       const observeContext = (): void => {
         const current = getSidebarScopingContext();
         if (
@@ -230,8 +206,6 @@ function createRevealGuard(): RevealGuard {
             'Navigation changed while opening the project.',
           );
         }
-        // A queued reveal must follow this owned transition even if it has
-        // superseded us. Independent changes never reach this adoption point.
         revealGuards.forEach((guard): void => guard.acceptContext(context));
       } catch (error) {
         assertCurrent({ intentOnly: true });
@@ -267,17 +241,12 @@ function createRevealGuard(): RevealGuard {
   };
 }
 
-/**
- * Runs one reveal behind every earlier one, so an older reveal can never win.
- */
 function enqueueReveal<T>(run: (guard: RevealGuard) => Promise<T>): Promise<T> {
   interruptProjectSelection?.();
   const guard = createRevealGuard();
   revealGuards.add(guard);
   const previous = pendingReveal;
   const reveal = async (): Promise<T> => {
-    // Selection itself can await Cowork initialization. Let it settle before
-    // another reveal starts, so an older completion cannot replace the winner.
     if (previous !== undefined) await previous;
     guard.assertCurrent();
     return run(guard);
@@ -299,36 +268,19 @@ function enqueueReveal<T>(run: (guard: RevealGuard) => Promise<T>): Promise<T> {
 }
 
 export interface OpenProjectInOwningContextResult {
-  /** The context entered to open the project; `null` when it opened in place. */
   readonly switchedTo: WorkspaceContext | null;
-  /** The project's owning context; `null` when scoping is off. */
   readonly owner: WorkspaceContext | null;
-  /** The project's live name. */
   readonly projectName: string;
 }
 
-/**
- * Opens a Cowork project's chat in the context that owns it (CAN-9810): an
- * installed template copy can belong to a context other than the one the
- * user is in, and the sidebar and switcher must never show its chat under a
- * context that excludes it.
- *
- * Rejects with {@link RevealSupersededError} when a newer intent replaced
- * this one, and with another error when the project could not be opened.
- */
 export function openProjectInOwningContext(
   projectId: string,
 ): Promise<OpenProjectInOwningContextResult> {
-  return enqueueReveal(
-    (guard): Promise<OpenProjectInOwningContextResult> =>
-      revealProject(projectId, guard),
+  return enqueueReveal((guard): Promise<OpenProjectInOwningContextResult> =>
+    revealProject(projectId, guard),
   );
 }
 
-/**
- * The sidebar scoping context once it is definitive: `undefined` only when
- * scoping is off. Pending hydration is waited for, never read as "off".
- */
 async function settledScopingContext(
   guard: RevealGuard,
 ): Promise<WorkspaceContext | undefined> {
@@ -338,7 +290,6 @@ async function settledScopingContext(
     void store
       .getState()
       .hydrate()
-      // The wait below times out on its own; record why hydration failed.
       .catch((error: unknown): void => {
         reportClientAppError(error);
       });
@@ -527,8 +478,6 @@ async function revealProject(
   projectId: string,
   guard: RevealGuard,
 ): Promise<OpenProjectInOwningContextResult> {
-  // Settle scoping first: hydration landing while the list reloads would
-  // otherwise read as a context change and supersede this reveal.
   const scoping = await settledScopingContext(guard);
   const project = await loadProject(projectId, guard);
   if (useProjectsStore.getState().hiddenWorkspaceIds.includes(projectId)) {

@@ -19,31 +19,18 @@ import {
 import { normalizeUuid } from '@canopy/execution-engine/lib/workspace-owner';
 import { findEquivalentModel, modelIdentityKey } from './model-identity';
 
-/**
- * One switched-on gateway of an owner (CAN-10012). `gatewayId` is absent
- * from older servers and for the device gateway; such an owner has only its
- * default.
- */
 export interface OwnerModelGatewayRoute {
   gatewayId?: string;
   displayName?: string;
   baseUrl: string;
-  /** The preset a custom URL belongs to, which picks discovery and adapter. */
   gatewayKind?: AiGatewayKind;
   models: readonly ModelGatewayModel[];
 }
 
-/**
- * An owner's AI gateways. The flat fields describe the default gateway, as
- * the account's single-gateway fields do; `gateways` lists every switched-on
- * gateway, the default first. Only-mode and prompt cache passthrough are
- * owner-level and apply to all of them.
- */
 export interface OrganizationModelGateway {
   organizationName: string;
   displayName?: string;
   baseUrl: string;
-  /** The preset a custom URL belongs to, which picks discovery and adapter. */
   gatewayKind?: AiGatewayKind;
   enforced: boolean;
   promptCachePassthrough: boolean;
@@ -52,7 +39,6 @@ export interface OrganizationModelGateway {
   gateways: readonly OwnerModelGatewayRoute[];
 }
 
-/** One gateway as a route, from the policy that carries it. */
 function gatewayRoute(policy: {
   gatewayId?: string;
   displayName?: string;
@@ -69,11 +55,6 @@ function gatewayRoute(policy: {
   };
 }
 
-/**
- * The owner's gateway that serves `modelGatewayId` (a saved model's `id`,
- * unique across the owner's gateways). Undefined when no switched-on gateway
- * lists it.
- */
 export function findOwnerGatewayForModel(
   gateway: OrganizationModelGateway | undefined,
   modelGatewayId: string,
@@ -81,16 +62,6 @@ export function findOwnerGatewayForModel(
   return gateway?.gateways.find((route) =>
     route.models.some((model) => model.id === modelGatewayId),
   );
-}
-
-/** The owner's gateway with this id; absent `gatewayId` names the default. */
-export function findOwnerGateway(
-  gateway: OrganizationModelGateway | undefined,
-  gatewayId: string | undefined,
-): OwnerModelGatewayRoute | undefined {
-  if (!gateway) return undefined;
-  if (gatewayId === undefined) return gateway.gateways[0];
-  return gateway.gateways.find((route) => route.gatewayId === gatewayId);
 }
 
 export interface ModelGatewayIndex {
@@ -126,22 +97,16 @@ export function soleEnforcingOrganizationId(
   return undefined;
 }
 
-/** The routable Personal gateway shape, shared by the account and the device. */
 export type PersonalModelGatewayProjection = NonNullable<
   CanopyCloudAccountPublicState['personalModelGateway']
 >;
 
-/**
- * The device AI gateway applies while the account names no Personal
- * organization: signed out, a guest, or before the Personal id arrives.
- */
 export function accountUsesDeviceModelGateway(
   account: { personalOrganizationId?: string | null } | null | undefined,
 ): boolean {
   return normalizeUuid(account?.personalOrganizationId) === null;
 }
 
-/** Project a device gateway config like the hosted account response does. */
 export function localModelGatewayProjection(
   config: PersonalAiGatewayConfig | null | undefined,
   gatewayKind?: AiGatewayKind | null,
@@ -160,18 +125,8 @@ export function localModelGatewayProjection(
   };
 }
 
-/**
- * Personal organizations whose account gateway this computer doesn't use
- * (CAN-7657), saved on each desktop. "Use only my AI gateway" applies
- * everywhere, so an enforced gateway ignores it.
- */
 export type ModelGatewayDeviceOptOuts = ReadonlySet<string>;
 
-/**
- * The Personal gateway that routes for this account: the account's own, or
- * the device gateway while the account names no Personal organization. The
- * account's own is left out while this computer opts out of it.
- */
 export function effectivePersonalModelGateway(
   account: Pick<
     CanopyCloudAccountPublicState,
@@ -221,8 +176,6 @@ export function resolveModelGatewayIndex(
   for (const setting of account?.enforcedSettings ?? []) {
     const organizationId = normalizeUuid(setting.organizationId);
     if (!organizationId) continue;
-    // One policy per offered and switched-on gateway, the default first
-    // (CAN-10011); an older server sends only the default.
     const policies = setting.policies.filter(
       (policy) => policy.kind === 'model-gateway',
     );
@@ -232,7 +185,6 @@ export function resolveModelGatewayIndex(
     const seen = new Set<string>();
     const gateways = policies.length
       ? policies
-          // A repeated gateway id is the same gateway; the first wins.
           .filter((policy) => {
             if (policy.gatewayId === undefined) return policy === gateway;
             if (seen.has(policy.gatewayId)) return false;
@@ -295,11 +247,6 @@ export function resolveModelGatewayIndex(
   };
 }
 
-/**
- * Every switched-on Personal gateway, the default first. Only the account's
- * own list counts, and only while it starts with the routed default: the
- * device gateway, an older server or a list that disagrees keeps one route.
- */
 function personalGatewayRoutes(
   account: Pick<CanopyCloudAccountPublicState, 'personalModelGateways'> | null,
   personalGateway: PersonalModelGatewayProjection,
@@ -398,20 +345,6 @@ export function isModelExcludedByGatewayRequirement(
   );
 }
 
-/**
- * The Personal gateway's models a new chat may default to, in default order
- * (CAN-6444). Empty unless the Personal gateway is saved, readable, and not
- * enforced (an enforced one already reaches the resolver as `orgGateway`).
- *
- * `catalogModels` is the credits-lane registry. Main adds a Personal model to
- * it only when this computer holds the gateway key, so filtering through it is
- * what limits this to models this device can actually run. Order comes from the
- * saved gateway config via `orderGatewayModelsForDefault`, matched on gateway
- * id because a registry id can carry an `@<organization>` suffix.
- *
- * The renderer seed and the main dispatch resolver both call this, so they
- * hand the shared resolver the same candidates.
- */
 export function listPersonalGatewayDefaultModels(
   index: ModelGatewayIndex,
   catalogModels: readonly string[],
@@ -425,9 +358,6 @@ export function listPersonalGatewayDefaultModels(
     organizationId,
   );
   const ordered: string[] = [];
-  // The default gateway first, then the others in list order (CAN-10010
-  // decision 9). Within a gateway, its own default order. Model ids are
-  // unique across the owner, so each saved model names one registry row.
   for (const route of gateway.gateways) {
     for (const saved of orderGatewayModelsForDefault(
       route.baseUrl,
@@ -458,40 +388,15 @@ export function listOrgGatewayModelsForOrganization(
   );
 }
 
-/**
- * A model's tier without its version: `anthropic/claude-haiku-4.5` and
- * `anthropic/claude-haiku-5.5` share `anthropic/claude-haiku`, and
- * `openai/gpt-6.1-sol` becomes `openai/gpt-sol`. Every numeric segment goes,
- * so ids that differ only by a number share a tier (`o1` and `o3`). That is
- * fine for a helper's fallback pick, which only wants a model of similar
- * size, and is never used to match a chat's model.
- */
 function modelTierKey(model: string): string | undefined {
   const key = modelIdentityKey(model, { stripVariant: true });
   return key?.replace(/[-.]?\d+(?:\.\d+)*/g, '');
 }
 
-/**
- * The Personal gateway model a background helper runs on when its configured
- * model has no way to pay (signed out, no AI Credits). `candidates` are the
- * gateway's models in default order (see `listPersonalGatewayDefaultModels`).
- *
- * Unlike a chat default this picks a different model when it must: a helper's
- * job matters more than its exact model. Models on the requested model's
- * harness qualify first; a gateway with none there (IBM Bob lists only
- * Codex-harness aliases) offers the models that can run on that harness
- * instead. Among those, closest first: the same model under the gateway's
- * id, then the same tier at another version (a Haiku title model stays a
- * Haiku), then the first in default order.
- */
 export function pickPersonalGatewayHelperModel(
   model: string,
   gatewayModels: readonly string[],
 ): string | undefined {
-  // Callers choose the Claude or Codex generator from the requested model, so
-  // the pick must run on that harness: `resolveHelperInvocation` keeps it
-  // there. With nothing that can, the helper is refused (and its pre-check
-  // skips it) rather than handed to the wrong generator.
   const harness = helperHarness(model);
   const onHarness = gatewayModels.filter((candidate) => {
     const candidateHarness = helperHarness(candidate);
@@ -512,7 +417,6 @@ export function pickPersonalGatewayHelperModel(
     candidates.map((id) => ({ id })),
   )?.id;
   if (same) return same;
-  // The newest version of the tier, as the Claude side models choose it.
   const tier = modelTierKey(model);
   const sameTier = tier
     ? candidates
@@ -524,7 +428,6 @@ export function pickPersonalGatewayHelperModel(
   return sameTier[0] ?? candidates[0];
 }
 
-/** The registry's harness, else the gateway route's own. */
 function helperHarness(model: string): string | undefined {
   return (
     getExecutionHarnessForModel(model) ??

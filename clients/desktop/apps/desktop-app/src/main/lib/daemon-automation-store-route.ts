@@ -37,10 +37,6 @@ export const DAEMON_AUTOMATION_STORE_PLATFORMS: Readonly<
 };
 const lifetime = new AbortController();
 
-/**
- * No connection was obtained, so nothing reached the daemon: a save that
- * fails this way certainly did not land and needs no read-back.
- */
 export class AutomationStoreNotSent extends CanopyOperationError {}
 
 async function storeClient(): Promise<ElectronDaemonClient> {
@@ -125,8 +121,6 @@ export async function migrateAutomationRuns(): Promise<void> {
   );
 }
 
-// Order dispatch too: acquiring a daemon connection can finish out of
-// order. A history read must wait even for appends still acquiring a lease.
 let tail = Promise.resolve();
 function enqueue<T>(
   send: (client: ElectronDaemonClient) => Promise<T>,
@@ -149,11 +143,6 @@ async function find(
   ).run;
 }
 
-/**
- * CAN-9910 A2-core: ends a run on core-daemon with main's decisions, in
- * order behind the history writes already sent. Main keeps no copy of an
- * end this refuses.
- */
 export function settleAutomationRun(
   params: AutomationRunSettle,
 ): Promise<AutomationRunSettled> {
@@ -206,11 +195,9 @@ export const automationArchive = {
   },
 };
 
-/** What a due pass answers core-daemon's scheduler (CAN-9910 A1). */
 export interface AutomationDuePassResult {
   status: 'done' | 'busy' | 'not_ready';
   unconfirmed: { activityId: string; runId: string }[];
-  /** Every run main holds in flight (CAN-9910 A2-core). */
   live?: string[];
 }
 export type AutomationDuePass = (request: {
@@ -218,12 +205,10 @@ export type AutomationDuePass = (request: {
   revision: string | null;
 }) => Promise<AutomationDuePassResult>;
 
-/** One Automations page request core-daemon admitted (CAN-9910 W611). */
 export type AutomationManageOwnerRequest = Extract<
   WorkerPipelineHostRequest['request'],
   { action: 'owner.automation.manage' }
 >;
-/** Main's answer to one, as JSON the daemon checks and returns. */
 export type AutomationManageOwner = (
   request: AutomationManageOwnerRequest,
 ) => Promise<Record<string, CanopyJsonValue>>;
@@ -242,11 +227,6 @@ function ownerFailure(message: string): DaemonPipelineOwnerAnswer {
   };
 }
 
-/**
- * The one `core:automation` scope handler: the due passes the daemon's clock
- * asks for, and the Automations page requests it admitted. A kind main has
- * no server for now fails, as an unserved scope does.
- */
 function serveAutomationOwnerScope(): void {
   setDaemonPipelineOwnerScopeHandler('core:automation', null);
   if (!duePass && !manageOwner) return;
@@ -277,20 +257,11 @@ function serveAutomationOwnerScope(): void {
   void ensureDaemonPipelineOwnerSettlement().catch(() => undefined);
 }
 
-/**
- * Serves `owner.automation.run.execute` (scope `core:automation`): the
- * daemon's clock names what is due and main runs it. No daemon, no runs:
- * main keeps no timer of its own.
- */
 export function serveAutomationDuePasses(pass: AutomationDuePass | null): void {
   duePass = pass;
   serveAutomationOwnerScope();
 }
 
-/**
- * Serves `owner.automation.manage` (scope `core:automation`, CAN-9910 W611):
- * the Automations page requests core-daemon admitted against its store.
- */
 export function serveAutomationManage(
   owner: AutomationManageOwner | null,
 ): void {

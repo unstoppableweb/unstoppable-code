@@ -65,11 +65,8 @@ export function useMcpServerList(): UseMcpServerListReturn {
       unsubscribeInstalled?.();
       window.removeEventListener('focus', refresh);
     };
-    // A live flag flip changes which rows the index reports, so reload then.
   }, [load, accountEnabled]);
 
-  // Consumers key effects on this list (PluginsPage refreshes statuses from
-  // it), so it must keep its identity between renders.
   const visibleServers = useMemo(
     (): McpServerIndexEntry[] =>
       accountEnabled

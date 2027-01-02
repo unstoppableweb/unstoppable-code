@@ -16,7 +16,6 @@ export interface ReadEvidenceJournal<T> {
   snapshot(after?: ReadEvidenceCursor | null): ReadEvidenceSnapshot<T>;
 }
 
-/** A bounded, process-local journal. Only its snapshot function is published. */
 export function createBoundedReadEvidence<
   T extends Readonly<Record<string, string | number | boolean>>,
 >(capacity = 256): ReadEvidenceJournal<T> {

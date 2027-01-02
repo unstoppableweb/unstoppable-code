@@ -15,47 +15,24 @@ import type {
   FeatureFlagTargetingContext,
 } from '@canopy/protocol/canopy-core';
 
-/*
- * The one feature flag evaluator (CAN-9905): core-daemon runs it, and Electron
- * main mirrors its state read-only. Ported from Electron main's
- * FeatureFlagService (CAN-3511 retry and outage diagnostics, CAN-4181 context
- * generations) with one change: the targeting context is published to it by
- * the launching desktop (interim, Ruling 19:45 Dec 11 R2) instead of probed in
- * process. Without a published context it never starts LaunchDarkly and serves
- * the enabled-but-unavailable fallbacks, so it fails closed.
- */
-
 type SnapshotListener = (snapshot: FeatureFlagSnapshot) => void;
 
 const LAUNCHDARKLY_INIT_TIMEOUT_SECONDS = 5;
 
-/**
- * Delays between LaunchDarkly start attempts after a failed or timed-out start
- * (CAN-3511). The last entry repeats until a start succeeds, so a long outage
- * costs one attempt every ten minutes. Each delay is jittered by up to 20
- * percent so installs that failed together do not retry together.
- */
 export const LAUNCHDARKLY_RETRY_DELAYS_MS: readonly number[] = [
   15_000, 30_000, 60_000, 120_000, 300_000, 600_000,
 ];
 const LAUNCHDARKLY_RETRY_JITTER_RATIO = 0.2;
 
-/**
- * Window focus and power resume retry early, but never within this long of the
- * previous attempt starting, so a burst of focus events cannot become a loop.
- */
 export const LAUNCHDARKLY_RETRY_TRIGGER_MIN_INTERVAL_MS = 10_000;
 
-/** Early-retry signals Electron main forwards (window focus, power resume). */
 export type FeatureFlagRetryTrigger = 'window_focus' | 'power_resume';
 
-/** What started the attempt that ended a LaunchDarkly outage. */
 export type FeatureFlagRecoveryTrigger =
   | FeatureFlagRetryTrigger
   | 'backoff'
   | 'context_refresh';
 
-/** Outage diagnostics, the records Electron main wrote to app-events. */
 export type FeatureFlagAppDiagnostic =
   | {
       version: 1;
@@ -75,7 +52,6 @@ export type FeatureFlagAppDiagnostic =
       featureFlagRecoveryTrigger: FeatureFlagRecoveryTrigger;
     };
 
-/** The LaunchDarkly Node client-side SDK client, as the evaluator uses it. */
 export interface FeatureFlagLaunchDarklyClient {
   variation(key: string, fallback: unknown): unknown;
   on(event: 'change', listener: () => void): void;
@@ -92,7 +68,6 @@ export interface FeatureFlagLaunchDarklyOptions {
   readonly eventsUrl?: string;
 }
 
-/** Starts one LaunchDarkly client; the host owns the SDK module. */
 export type FeatureFlagLaunchDarklyStart = (
   clientSideId: string,
   context: FeatureFlagTargetingContext,
@@ -100,16 +75,11 @@ export type FeatureFlagLaunchDarklyStart = (
 ) => FeatureFlagLaunchDarklyClient;
 
 export interface FeatureFlagEvaluatorOptions {
-  /** Local-only build: never contacts LaunchDarkly, serves local-only defaults. */
   readonly localOnly: boolean;
-  /** Self-host build: never contacts LaunchDarkly, whatever is published. */
   readonly selfHost: boolean;
   readonly startLaunchDarkly: FeatureFlagLaunchDarklyStart;
-  /** The SDK's offline cache directory, under the daemon's data root. */
   readonly localStoragePath: string;
-  /** E2E builds only: a static override snapshot's raw JSON object. */
   readonly e2eOverride?: () => unknown;
-  /** E2E builds only: a local LaunchDarkly fixture endpoint. */
   readonly e2eBaseUrl?: () => string | undefined;
   readonly random?: () => number;
   readonly diagnostic?: (record: FeatureFlagAppDiagnostic) => void;
@@ -121,18 +91,15 @@ interface LaunchDarklyOutage {
   failedAttempts: number;
 }
 
-/** A published targeting snapshot. */
 interface Targeting {
   readonly publisherId: string;
   readonly version: number;
   readonly clientSideId: string;
-  /** Null after an invalidation, until the next account's context arrives. */
   readonly context: FeatureFlagTargetingContext | null;
-  /** The custody account it was built for (null: none); never sent to LaunchDarkly. */
   readonly custodyAccountId?: string | null;
+  readonly custodyGuest?: boolean;
 }
 
-/** A refused targeting publish: no newer than the held one. */
 export class FeatureFlagTargetingStaleError extends Error {
   constructor(
     readonly held: number,
@@ -151,7 +118,8 @@ const REGISTERED_CLIENT_FEATURE_FLAG_KEYS = new Set<string>(
   Object.values(CLIENT_FEATURE_FLAGS).map(({ key }) => key),
 );
 
-/** The error the evaluator reports while no targeting context is published. */
+const ACCOUNT_TARGETING_PUBLISHER = 'core-daemon:account-targeting';
+
 export const FEATURE_FLAG_TARGETING_REQUIRED_ERROR =
   'No targeting snapshot has been published to the feature flag evaluator.';
 
@@ -180,10 +148,6 @@ function isClientFeatureFlagKey(key: string): key is ClientFeatureFlagKey {
   return REGISTERED_CLIENT_FEATURE_FLAG_KEYS.has(key);
 }
 
-/**
- * Hash of every targeting attribute (organizations, teams, provider identity,
- * version and OS). Object ordering cannot create aliases between contexts.
- */
 export function featureFlagContextIdentity(
   context: FeatureFlagTargetingContext,
 ): string {
@@ -231,7 +195,6 @@ function buildReadySnapshot(
   };
 }
 
-/** Every flag at its `localOnlyDefaultValue` (docs/local-only-build.md). */
 function buildLocalOnlySnapshot(): FeatureFlagSnapshot {
   return {
     ...getDefaultFeatureFlagSnapshot('not_configured'),
@@ -306,7 +269,6 @@ function buildErrorSnapshot(
   };
 }
 
-/** Only primitive live evaluations cross the wire (Labs reads strings). */
 function primitiveValues(
   values: Readonly<Record<string, unknown>>,
 ): Record<string, boolean | number | string> {
@@ -327,7 +289,6 @@ export class FeatureFlagEvaluator {
   private clientInitialized = false;
   private disposed = false;
   private listeners = new Set<SnapshotListener>();
-  /** The desktop state's readers: every snapshot change and backoff step. */
   private desktopListeners = new Set<() => void>();
   private refreshPromise: Promise<FeatureFlagSnapshot> | null = null;
   private changeListener: (() => void) | null = null;
@@ -347,7 +308,6 @@ export class FeatureFlagEvaluator {
   private readonly random: () => number;
   private readonly warn: (message: string) => void;
   private retryTimer: ReturnType<typeof setTimeout> | null = null;
-  /** When the pending backoff attempt starts; null with none pending. */
   private retryAt: number | null = null;
   private retryPromise: Promise<FeatureFlagSnapshot> | null = null;
   private lastAttemptStartedAt = 0;
@@ -356,11 +316,6 @@ export class FeatureFlagEvaluator {
   constructor(private readonly options: FeatureFlagEvaluatorOptions) {
     this.random = options.random ?? Math.random;
     this.warn = options.warn ?? ((): void => undefined);
-    // A local-only build serves its defaults from the first read, so hosted
-    // flags are never briefly on. Otherwise nothing is known until the
-    // launching desktop publishes targeting: the unavailable fallbacks.
-    // A self-host build never evaluates: its LaunchDarkly-disabled defaults
-    // from the first read too.
     this.snapshot = options.localOnly
       ? buildLocalOnlySnapshot()
       : options.selfHost
@@ -372,25 +327,18 @@ export class FeatureFlagEvaluator {
           );
   }
 
-  /** The published targeting version (0 before the first publish). */
   getTargetingVersion(): number {
     return this.targeting.version;
   }
 
-  /**
-   * Takes the launching desktop's newest targeting snapshot. A version no
-   * newer than the held one is refused, so a delayed publish never rolls the
-   * evaluator back to an older account. Applied at the next refresh.
-   */
   publishTargeting(input: {
     publisherId: string;
     version: number;
     clientSideId: string;
     context: FeatureFlagTargetingContext;
     custodyAccountId?: string | null;
+    custodyGuest?: boolean;
   }): number {
-    // A relaunched desktop is a new publisher with its own sequence; the
-    // launching peer is the only publisher, so the old one is gone.
     if (
       input.publisherId === this.targeting.publisherId &&
       input.version <= this.targeting.version
@@ -400,33 +348,86 @@ export class FeatureFlagEvaluator {
         input.version,
       );
     const custodyChanged =
-      input.custodyAccountId !== this.targeting.custodyAccountId;
+      input.custodyAccountId !== this.targeting.custodyAccountId ||
+      input.custodyGuest !== this.targeting.custodyGuest;
+    const clientSideId = this.options.selfHost ? '' : input.clientSideId.trim();
+    if (
+      this.targeting.version > 0 &&
+      clientSideId !== this.targeting.clientSideId &&
+      (input.publisherId === ACCOUNT_TARGETING_PUBLISHER) !==
+        (this.targeting.publisherId === ACCOUNT_TARGETING_PUBLISHER)
+    ) {
+      this.invalidateContext();
+      void this.closeClient();
+    }
     this.targeting = {
       publisherId: input.publisherId,
       version: input.version,
-      // Self-host chokepoint: no LaunchDarkly, whatever is published.
-      clientSideId: this.options.selfHost ? '' : input.clientSideId.trim(),
+      clientSideId,
       context: input.context,
       ...(input.custodyAccountId !== undefined && {
         custodyAccountId: input.custodyAccountId,
       }),
+      ...(input.custodyGuest !== undefined && {
+        custodyGuest: input.custodyGuest,
+      }),
     };
-    // Labs re-reads whom the live context answers, even with no refresh.
     if (custodyChanged) this.notifyDesktop();
     this.reconcileTargeting();
     return this.targeting.version;
   }
 
-  /**
-   * Applies published targeting the live client has not evaluated (Run 2
-   * F5). The desktop probes before each backoff attempt, and a slow probe
-   * can land after that attempt captured older targeting and recovered:
-   * nothing else would apply it until an unrelated refresh. Only a live
-   * client is refreshed here. An attempt or refresh in flight reconciles
-   * when it settles. During an outage the next attempt reads the newest
-   * targeting itself, so the backoff schedule is unchanged. A desktop
-   * refresh that follows its own publish joins this one.
-   */
+  holdsPublishedTargeting(
+    custodyAccountId: string | null,
+    identified: boolean,
+  ): boolean {
+    const { publisherId, context, custodyAccountId: held } = this.targeting;
+    return (
+      publisherId !== ACCOUNT_TARGETING_PUBLISHER &&
+      context !== null &&
+      held === custodyAccountId &&
+      (context.canopyUserIds !== undefined) === identified
+    );
+  }
+
+  publishAccountTargeting(input: {
+    clientSideId: string;
+    context: FeatureFlagTargetingContext;
+    custodyAccountId: string;
+    custodyGuest?: boolean;
+  }): void {
+    if (this.disposed) return;
+    const held = this.targeting;
+    const owned = held.publisherId === ACCOUNT_TARGETING_PUBLISHER;
+    if (
+      owned &&
+      held.context !== null &&
+      featureFlagContextIdentity(held.context) ===
+        featureFlagContextIdentity(input.context)
+    )
+      return;
+    if (
+      held.context !== null &&
+      held.custodyAccountId !== input.custodyAccountId
+    )
+      this.invalidateContext();
+    this.publishTargeting({
+      publisherId: ACCOUNT_TARGETING_PUBLISHER,
+      version: owned ? held.version + 1 : 1,
+      ...input,
+    });
+    void this.refreshContext();
+  }
+
+  async clearTargeting(): Promise<void> {
+    if (this.disposed || (this.targeting.context === null && !this.client))
+      return;
+    this.clearRetryTimer();
+    this.outage = null;
+    this.invalidateContext();
+    await this.closeClient();
+  }
+
   private reconcileTargeting(): void {
     const { context, clientSideId } = this.targeting;
     if (
@@ -444,14 +445,14 @@ export class FeatureFlagEvaluator {
     void this.refreshContext();
   }
 
+  getNamedAccount(): { id: string | null; guest?: boolean } | null {
+    const { custodyAccountId: id, custodyGuest: guest } = this.targeting;
+    return id === undefined ? null : { id, guest };
+  }
+
   getLabsState(): {
     contextIdentity: string | null;
     liveValues: Record<string, unknown>;
-    /**
-     * The custody account the live context was published for (null: none);
-     * absent when the live context is not the published one, or its publish
-     * named no custody.
-     */
     custodyAccountId?: string | null;
   } {
     const { context, custodyAccountId } = this.targeting;
@@ -466,7 +467,6 @@ export class FeatureFlagEvaluator {
     };
   }
 
-  /** The whole state Electron main mirrors (`desktop` scope). */
   getDesktopState(): FeatureFlagDesktopState {
     const snapshot = this.getSnapshot();
     return {
@@ -487,11 +487,6 @@ export class FeatureFlagEvaluator {
     };
   }
 
-  /**
-   * Runs on every desktop state change: each snapshot change, and each
-   * scheduled backoff attempt even when a quiet background failure leaves
-   * the snapshot as it was.
-   */
   onDesktopStateChanged(listener: () => void): () => void {
     this.desktopListeners.add(listener);
     return () => {
@@ -503,11 +498,6 @@ export class FeatureFlagEvaluator {
     for (const listener of Array.from(this.desktopListeners)) listener();
   }
 
-  /**
-   * Drops the current account's live values and targeting context before
-   * another account's state is published (account switch). The evaluator
-   * stays fail-closed until the next account's context is published.
-   */
   invalidateContext(): void {
     this.contextGeneration++;
     this.hasLiveLaunchDarklyValues = false;
@@ -518,8 +508,6 @@ export class FeatureFlagEvaluator {
       this.setSnapshot(buildLocalOnlySnapshot());
       return;
     }
-    // Static E2E flags and unconfigured defaults have no targeting context.
-    // Account activation must not transiently turn them into outage fallbacks.
     if (this.targeting.version > 0 && !this.targeting.clientSideId) {
       const override = this.e2eOverride();
       this.liveValues = override ? { ...override.values } : {};
@@ -538,18 +526,12 @@ export class FeatureFlagEvaluator {
   }
 
   async initialize(): Promise<FeatureFlagSnapshot> {
-    // Never run two starts at once: both would replace the same client.
     if (this.retryPromise) {
       await this.retryPromise;
     }
     return this.startLaunchDarkly('context_refresh', false);
   }
 
-  /**
-   * Retries a failed LaunchDarkly start early (window focus, power resume).
-   * Does nothing unless a backoff retry is already pending, and nothing within
-   * {@link LAUNCHDARKLY_RETRY_TRIGGER_MIN_INTERVAL_MS} of the last attempt.
-   */
   requestRetry(trigger: FeatureFlagRetryTrigger): void {
     if (this.disposed || !this.retryTimer || this.retryPromise) {
       return;
@@ -585,8 +567,6 @@ export class FeatureFlagEvaluator {
     if (this.disposed) return this.getSnapshot();
     this.clearRetryTimer();
 
-    // Local-only chokepoint: LaunchDarkly is never contacted and the
-    // local-only defaults apply, even in an E2E build that sets a client ID.
     if (this.options.localOnly) {
       this.outage = null;
       await this.closeClient();
@@ -596,7 +576,6 @@ export class FeatureFlagEvaluator {
       return this.snapshot;
     }
 
-    // Fail closed: nothing was published yet, so nothing is targeted.
     if (this.targeting.version === 0) {
       this.setSnapshot({
         ...getDefaultFeatureFlagSnapshot(
@@ -609,9 +588,6 @@ export class FeatureFlagEvaluator {
       return this.getSnapshot();
     }
 
-    // A configured client-side ID always takes precedence over the E2E
-    // override snapshot, so E2E specs that inject a (bogus) ID exercise the
-    // real start path and its enabled-but-unavailable fallback.
     const { clientSideId } = this.targeting;
     if (!clientSideId) {
       this.outage = null;
@@ -633,7 +609,6 @@ export class FeatureFlagEvaluator {
 
     const context = this.targeting.context;
     if (context === null) {
-      // Invalidated: the next account's context is not published yet.
       this.setSnapshot({
         ...getDefaultFeatureFlagSnapshot(
           'initializing',
@@ -651,8 +626,6 @@ export class FeatureFlagEvaluator {
     await this.closeClient();
     if (generation !== this.contextGeneration || this.disposed)
       return this.getSnapshot();
-    // Background retries stay quiet until they change something: consumers
-    // react to every broadcast, and an outage can last for hours.
     if (!background) {
       this.setSnapshot({
         ...(this.hasLiveLaunchDarklyValues
@@ -674,18 +647,10 @@ export class FeatureFlagEvaluator {
     try {
       const identity = featureFlagContextIdentity(context);
       const contextChanged = this.contextIdentity !== identity;
-      // A targeting change drops the previous context's Labs values but keeps
-      // publishing the last flag values, as a refresh does. Account switches
-      // already reset them through invalidateContext().
       if (contextChanged) this.liveValues = {};
-      // A start that replaces a known identity changes the targeting context
-      // for core's flag streams too (CAN-4181); the first identity after
-      // invalidateContext() was already counted there.
       if (contextChanged && this.contextIdentity !== null)
         this.restartIdentityChanges += 1;
       this.contextIdentity = identity;
-      // Publish the new context identity so its validated offline cache can
-      // be used even when SDK initialization fails.
       if (contextChanged) this.setSnapshot(this.getSnapshot());
       const e2eBaseUrl = this.options.e2eBaseUrl?.();
       const client = this.options.startLaunchDarkly(clientSideId, context, {
@@ -766,7 +731,6 @@ export class FeatureFlagEvaluator {
       this.runBackgroundRetry('backoff');
     }, delay);
     this.retryTimer.unref?.();
-    // The launching desktop re-probes its targeting before this attempt.
     this.retryAt = Date.now() + delay;
     this.revision += 1;
     this.notifyDesktop();
@@ -814,10 +778,6 @@ export class FeatureFlagEvaluator {
     };
   }
 
-  /**
-   * Bumps with every targeting context change, including a start that
-   * replaces the identity without fencing a generation; identifies no account.
-   */
   getContextGeneration(): number {
     return this.contextGeneration + this.restartIdentityChanges;
   }
@@ -826,7 +786,6 @@ export class FeatureFlagEvaluator {
     return (this.snapshot.values as Record<string, unknown>)[key] === true;
   }
 
-  /** A missing or invalid evaluation is distinct from a live boolean false. */
   getLiveBooleanValue(key: string): boolean | undefined {
     const value = this.liveValues[key];
     return typeof value === 'boolean' ? value : undefined;
@@ -886,11 +845,6 @@ export class FeatureFlagEvaluator {
     try {
       const identity = featureFlagContextIdentity(context);
       if (identity !== this.contextIdentity) {
-        // A targeting change fences callbacks from the previous context and
-        // drops its Labs values, but keeps publishing the last flag values
-        // until identify answers: unavailable defaults here flip rollout
-        // flags off mid-refresh. Account switches already reset them through
-        // invalidateContext().
         this.contextGeneration++;
         generation = this.contextGeneration;
         this.liveValues = {};
@@ -899,7 +853,6 @@ export class FeatureFlagEvaluator {
       }
       await client.identify(context);
       if (generation !== this.contextGeneration) return null;
-      // The old callback belongs to the old targeting context.
       if (this.changeListener) client.off('change', this.changeListener);
       this.changeListener = (): void => {
         if (

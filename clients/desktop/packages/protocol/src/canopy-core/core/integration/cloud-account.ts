@@ -1,4 +1,7 @@
-import { CLOUD_ACCOUNT_TRUSTED_CONNECTION_GRANT } from './cloud-account-custody';
+import {
+  CLOUD_ACCOUNT_CUSTODY_UNAVAILABLE_REASONS,
+  CLOUD_ACCOUNT_TRUSTED_CONNECTION_GRANT,
+} from './cloud-account-custody';
 import { z } from 'zod';
 import {
   defineCanopyInstruction,
@@ -24,10 +27,8 @@ import {
   CoreCloudAccountSignInStepResultSchema,
 } from './cloud-account-sign-in-step';
 
-/** Fixed id of the cloud account connection on `core.integration.get`. */
 export const CLOUD_ACCOUNT_INTEGRATION_ID = 'cloud-account';
 
-/** How the account is connected; `none` when signed out. */
 export const CLOUD_ACCOUNT_KINDS = [
   'guest',
   'apiKey',
@@ -48,12 +49,6 @@ const CloudAccountOrganizationSchema = z.strictObject({
   role: z.enum(['OWNER', 'ADMIN', 'MEMBER']).nullable(),
 });
 
-/**
- * `kind: 'cloud-account'` member of `core.integration.get`: the signed-in
- * account as clients may see it. Never a credential, a host path or a
- * secure-store backend name. Organizations are the membership snapshot in
- * the order the server sent it; no organization is chosen for the caller.
- */
 export const CloudAccountStatusSchema = z.strictObject({
   kind: z.enum(CLOUD_ACCOUNT_KINDS),
   read: z.enum(['ok', 'unavailable', 'error']),
@@ -71,24 +66,46 @@ export const CloudAccountStatusSchema = z.strictObject({
 export type CloudAccountSummary = z.output<typeof CloudAccountSummarySchema>;
 export type CloudAccountStatus = z.output<typeof CloudAccountStatusSchema>;
 
-export const CoreCloudAccountSignInStartParamsSchema = z.strictObject({});
+export const CLOUD_ACCOUNT_SIGN_IN_GRANT =
+  'core.integration.cloudAccount.signIn' as const;
+
+export const CLOUD_ACCOUNT_SIGN_IN_METHODS = ['browser'] as const;
+
+export const CoreCloudAccountSignInStartParamsSchema = z.strictObject({
+  method: z.enum(CLOUD_ACCOUNT_SIGN_IN_METHODS),
+  replace: z.boolean().optional(),
+});
 export const CoreCloudAccountSignInStartResultSchema = z.strictObject({
+  attemptId: OpaqueIdSchema,
+  url: z.string().min(1).max(8192),
+  expiresAt: z.iso.datetime({ offset: true }),
+});
+
+export const CoreCloudAccountSignInCompleteParamsSchema = z.strictObject({
+  attemptId: OpaqueIdSchema,
+  callbackUrl: z.string().min(1).max(8192).meta({ writeOnly: true }),
+});
+export const CoreCloudAccountSignInCompleteResultSchema = z.strictObject({
   account: CloudAccountSummarySchema,
   guestDataMerged: z.boolean().optional(),
 });
 
-export const CoreCloudAccountSignInCancelParamsSchema = z.strictObject({});
-export const CoreCloudAccountSignInCancelResultSchema = z.strictObject({});
+export const CoreCloudAccountSignInCancelParamsSchema = z.strictObject({
+  attemptId: OpaqueIdSchema,
+});
+export const CoreCloudAccountSignInCancelResultSchema = z.strictObject({
+  status: z.literal('ended'),
+});
 
 export const CoreCloudAccountConnectWithKeyParamsSchema = z.strictObject({
   apiKey: z.string().min(1).max(4096).meta({ writeOnly: true }),
+  replace: z.boolean().optional(),
 });
 export const CoreCloudAccountConnectWithKeyResultSchema = z.strictObject({
   account: CloudAccountSummarySchema,
 });
 
 export const CoreCloudAccountDisconnectParamsSchema = z.strictObject({
-  /** From custody.get; a disconnect without it is answered `fenceRequired`. */
   expectedCredentialGeneration: z.number().int().nonnegative().optional(),
 });
 export const CoreCloudAccountDisconnectResultSchema = z.strictObject({
@@ -108,23 +125,26 @@ export const CoreCloudAccountResetUnreadableResultSchema = z.strictObject({
 });
 
 export const CORE_CLOUD_ACCOUNT_SIGN_IN_START_ERROR_CODES = [
-  'core.integration.cloudAccount.signInCancelled',
-  'core.integration.cloudAccount.signInReplaced',
-  'core.integration.cloudAccount.signInTimedOut',
-  'core.integration.cloudAccount.callbackRejected',
-  'core.integration.cloudAccount.providerDenied',
-  'core.integration.cloudAccount.browserOpenFailed',
-  'core.integration.cloudAccount.exchangeFailed',
-  'core.integration.cloudAccount.commitQueueTimeout',
+  'core.integration.cloudAccount.accountHeld',
+  'core.integration.cloudAccount.guestProtected',
   'core.integration.cloudAccount.localOnly',
   'core.integration.cloudAccount.storageUnavailable',
 ] as const;
 
-export const CORE_CLOUD_ACCOUNT_SIGN_IN_CANCEL_ERROR_CODES = [
+export const CORE_CLOUD_ACCOUNT_SIGN_IN_COMPLETE_ERROR_CODES = [
+  'core.integration.cloudAccount.signInTimedOut',
+  'core.integration.cloudAccount.callbackRejected',
+  'core.integration.cloudAccount.providerDenied',
+  'core.integration.cloudAccount.exchangeFailed',
+  'core.integration.cloudAccount.accountHeld',
+  'core.integration.cloudAccount.guestProtected',
+  'core.integration.cloudAccount.superseded',
   'core.integration.cloudAccount.localOnly',
+  'core.integration.cloudAccount.storageUnavailable',
 ] as const;
 
 export const CORE_CLOUD_ACCOUNT_CONNECT_WITH_KEY_ERROR_CODES = [
+  'core.integration.cloudAccount.accountHeld',
   'core.integration.cloudAccount.keyRejected',
   'core.integration.cloudAccount.missingCapabilities',
   'core.integration.cloudAccount.providerUnreachable',
@@ -151,46 +171,61 @@ export type CoreCloudAccountConnectWithKeyParams = z.output<
 export type CoreCloudAccountSignInStartResult = z.output<
   typeof CoreCloudAccountSignInStartResultSchema
 >;
+export type CoreCloudAccountSignInCompleteResult = z.output<
+  typeof CoreCloudAccountSignInCompleteResultSchema
+>;
 export type CoreCloudAccountResetUnreadableResult = z.output<
   typeof CoreCloudAccountResetUnreadableResultSchema
 >;
 
-/**
- * The desktop cloud account (CAN-4168). The daemon serves `connectWithKey`,
- * `disconnect` and `resetUnreadable` over its own account record where
- * account authority is selected (CAN-6997), and `signIn.step` (CAN-9905):
- * every Cloud request of the desktop's sign-in, which the desktop commits to
- * its own record and then provisions the daemon from. `signIn.start` and
- * `signIn.cancel` stay defined, not served. On the web the account is the
- * hosted session, so the web core does not serve them.
- */
+const SIGN_IN_GRANTS = [
+  'core.integration.write',
+  CLOUD_ACCOUNT_SIGN_IN_GRANT,
+] as const;
+
+const CloudAccountUncodedErrorSchema = CanopyErrorPayloadSchema.extend({
+  code: z.never().optional(),
+  retry: CanopyQueryRetryDirectiveSchema,
+});
+
 export const CORE_CLOUD_ACCOUNT_INSTRUCTION_DEFINITIONS =
   defineCanopyInstructionRegistry('core', {
     'core.integration.cloudAccount.signIn.start': defineCanopyInstruction({
       plane: 'core',
       domain: 'integration',
-      version: 1,
+      version: 2,
       placement: 'core-only',
       params: CoreCloudAccountSignInStartParamsSchema,
       result: CoreCloudAccountSignInStartResultSchema,
-      error: keyedOperationErrorSchema(
+      error: inherentOperationErrorSchema(
         CORE_CLOUD_ACCOUNT_SIGN_IN_START_ERROR_CODES,
       ),
-      idempotency: 'keyed',
-      requiredGrants: ['core.integration.write'],
+      idempotency: 'none',
+      requiredGrants: SIGN_IN_GRANTS,
     }),
-    'core.integration.cloudAccount.signIn.cancel': defineCanopyInstruction({
+    'core.integration.cloudAccount.signIn.complete': defineCanopyInstruction({
       plane: 'core',
       domain: 'integration',
       version: 1,
       placement: 'core-only',
+      params: CoreCloudAccountSignInCompleteParamsSchema,
+      result: CoreCloudAccountSignInCompleteResultSchema,
+      error: inherentOperationErrorSchema(
+        CORE_CLOUD_ACCOUNT_SIGN_IN_COMPLETE_ERROR_CODES,
+      ),
+      idempotency: 'none',
+      requiredGrants: SIGN_IN_GRANTS,
+    }),
+    'core.integration.cloudAccount.signIn.cancel': defineCanopyInstruction({
+      plane: 'core',
+      domain: 'integration',
+      version: 2,
+      placement: 'core-only',
       params: CoreCloudAccountSignInCancelParamsSchema,
       result: CoreCloudAccountSignInCancelResultSchema,
-      error: inherentOperationErrorSchema(
-        CORE_CLOUD_ACCOUNT_SIGN_IN_CANCEL_ERROR_CODES,
-      ),
+      error: CloudAccountUncodedErrorSchema,
       idempotency: 'inherent',
-      requiredGrants: ['core.integration.write'],
+      requiredGrants: SIGN_IN_GRANTS,
     }),
     'core.integration.cloudAccount.connectWithKey': defineCanopyInstruction({
       plane: 'core',
@@ -203,10 +238,7 @@ export const CORE_CLOUD_ACCOUNT_INSTRUCTION_DEFINITIONS =
         CORE_CLOUD_ACCOUNT_CONNECT_WITH_KEY_ERROR_CODES,
       ),
       idempotency: 'keyed',
-      requiredGrants: [
-        'core.integration.write',
-        CLOUD_ACCOUNT_TRUSTED_CONNECTION_GRANT,
-      ],
+      requiredGrants: SIGN_IN_GRANTS,
     }),
     'core.integration.cloudAccount.disconnect': defineCanopyInstruction({
       plane: 'core',
@@ -218,13 +250,8 @@ export const CORE_CLOUD_ACCOUNT_INSTRUCTION_DEFINITIONS =
       error: inherentOperationErrorSchema(
         CORE_CLOUD_ACCOUNT_DISCONNECT_ERROR_CODES,
       ),
-      // A clear that may have committed is never replayed: without its
-      // generation fence, a replay would clear a later replacement (CAN-6997).
       idempotency: 'none',
-      requiredGrants: [
-        'core.integration.write',
-        CLOUD_ACCOUNT_TRUSTED_CONNECTION_GRANT,
-      ],
+      requiredGrants: SIGN_IN_GRANTS,
     }),
     'core.integration.cloudAccount.resetUnreadable': defineCanopyInstruction({
       plane: 'core',
@@ -242,9 +269,6 @@ export const CORE_CLOUD_ACCOUNT_INSTRUCTION_DEFINITIONS =
         CLOUD_ACCOUNT_TRUSTED_CONNECTION_GRANT,
       ],
     }),
-    // CAN-9905: the Cloud side of the desktop's sign-in, served by core-daemon
-    // (cloud-account-sign-in-step.ts). Each step is a single-use exchange with
-    // the Cloud (a code, a challenge), so none is ever replayed.
     'core.integration.cloudAccount.signIn.step': defineCanopyInstruction({
       plane: 'core',
       domain: 'integration',
@@ -265,16 +289,10 @@ export const CORE_CLOUD_ACCOUNT_INSTRUCTION_DEFINITIONS =
 
 export const CoreCloudAccountEndpointGetParamsSchema = z.strictObject({});
 export const CoreCloudAccountEndpointGetResultSchema = z.strictObject({
-  /** The build's Cloud origin, no trailing slash; null when it has no Cloud. */
   baseUrl: z.string().min(1).max(2048).nullable(),
 });
 
 export const CoreCloudAccountSignInMethodsGetParamsSchema = z.strictObject({});
-/**
- * What that Cloud offers the in-app account screen (CAN-10018). `legacy` is
- * a server without the capability, one that could not be reached, or no
- * Cloud at all; it keeps the browser login through the website.
- */
 export const CoreCloudAccountSignInMethodsGetResultSchema =
   z.discriminatedUnion('kind', [
     z.strictObject({
@@ -298,17 +316,32 @@ export type CoreCloudAccountSignInMethodsGetResult = z.output<
   typeof CoreCloudAccountSignInMethodsGetResultSchema
 >;
 
-/** Neither read names a failure: a server that cannot answer reads `legacy`. */
-const CloudAccountReadErrorSchema = CanopyErrorPayloadSchema.extend({
-  code: z.never().optional(),
-  retry: CanopyQueryRetryDirectiveSchema,
+const CloudAccountReadErrorSchema = CloudAccountUncodedErrorSchema;
+
+export const CoreCloudAccountStatusGetParamsSchema = z.strictObject({});
+export const CoreCloudAccountStatusGetResultSchema = z.strictObject({
+  baseUrl: z.string().min(1).max(2048).nullable(),
+  custody: z.strictObject({
+    state: z.enum(['active', 'inactive', 'unavailable']),
+    unavailableReason: z
+      .enum(CLOUD_ACCOUNT_CUSTODY_UNAVAILABLE_REASONS)
+      .optional(),
+  }),
+  kind: z.enum(CLOUD_ACCOUNT_KINDS),
+  credentialGeneration: z.number().int().min(0).nullable(),
+  sessionExpired: z.boolean(),
+  credentialRefused: z.boolean(),
+  accountId: OpaqueIdSchema.nullable(),
+  email: z.string().max(512).nullable(),
+  name: z.string().max(512).nullable(),
+  personalOrganizationId: OpaqueIdSchema.nullable(),
+  organizations: z.array(CloudAccountOrganizationSchema).max(500),
 });
 
-/**
- * Credential-free reads of the build's Cloud (CAN-9905): the endpoint the
- * daemon was built with, and that server's sign-in methods. Neither reads
- * the account or sends a credential, so any reader may ask.
- */
+export type CoreCloudAccountStatusGetResult = z.output<
+  typeof CoreCloudAccountStatusGetResultSchema
+>;
+
 export const CORE_CLOUD_ACCOUNT_QUERY_DEFINITIONS = defineCanopyQueryRegistry(
   'core',
   {
@@ -336,3 +369,18 @@ export const CORE_CLOUD_ACCOUNT_QUERY_DEFINITIONS = defineCanopyQueryRegistry(
     }),
   },
 );
+
+export const CORE_CLOUD_ACCOUNT_SIGN_IN_QUERY_DEFINITIONS =
+  defineCanopyQueryRegistry('core', {
+    'core.integration.cloudAccount.status.get': defineCanopyQuery({
+      plane: 'core',
+      domain: 'integration',
+      version: 1,
+      placement: 'core-only',
+      params: CoreCloudAccountStatusGetParamsSchema,
+      result: CoreCloudAccountStatusGetResultSchema,
+      error: CloudAccountReadErrorSchema,
+      idempotency: 'inherent',
+      requiredGrants: ['core.integration.read', CLOUD_ACCOUNT_SIGN_IN_GRANT],
+    }),
+  });

@@ -33,11 +33,6 @@ import {
   type ClaudeLaunchPlatform,
 } from '@canopy/core-runtime/node/agent/claude-worker-launch';
 
-/*
- * Packaged binary and private Node resolution for daemon Claude worker launches
- * (CAN-9909 B4 S-a). Zero Electron, desktop-shared, or execution-engine imports.
- */
-
 export type ClaudeWorkerLaunchBinaryErrorCode =
   | 'unsupported_target'
   | 'binary_missing'
@@ -69,20 +64,8 @@ export interface ResolveClaudeWorkerLaunchBinariesOptions {
   readonly pathExists?: (candidate: string) => boolean;
   readonly directoryExists?: (candidate: string) => boolean;
   readonly realpath?: (candidate: string) => string;
-  /**
-   * Dev-only hook Node search hint: the daemon's user-environment PATH
-   * entries (`UserEnvironmentPort`, login shell or registry). The launcher's
-   * minimal PATH drops version-manager and NVM_SYMLINK entries. Packaged
-   * builds ignore it.
-   */
   readonly userSearchPath?: readonly string[];
-  /** Directory listing test seam for versioned Node installs. */
   readonly readDirectory?: (dir: string) => readonly string[];
-  /**
-   * Whether a dev-discovered Node can run the staged hook wrappers. Defaults
-   * to running it with the wrappers' flags from a neutral directory; the
-   * resolver returns the canonical target it probed.
-   */
   readonly probeNodeInterpreter?: (nodePath: string) => Promise<boolean>;
   readonly verifyNodeRuntime?: (
     directory: string,
@@ -160,9 +143,7 @@ function sameExe(
       const sa = statSync(left);
       const sb = statSync(right);
       if (sa.ino !== 0 && sa.dev === sb.dev && sa.ino === sb.ino) return true;
-    } catch {
-      // Ignore stat errors; path comparison already ran.
-    }
+    } catch {}
   }
   return false;
 }
@@ -191,7 +172,6 @@ function isValidDevDir(platform: ClaudeLaunchPlatform, value: string): boolean {
 
 const NODE_VERSION_DIR = /^v?(\d+)\.(\d+)\.(\d+)$/;
 
-/** Versioned Node install directory names, newest first. */
 function newestNodeVersions(names: readonly string[]): string[] {
   const key = (name: string): number[] =>
     (NODE_VERSION_DIR.exec(name) ?? []).slice(1).map(Number);
@@ -206,15 +186,6 @@ function newestNodeVersions(names: readonly string[]): string[] {
     });
 }
 
-/**
- * Directories a headless dev SEA searches for a hook Node, in order: the
- * daemon's user-environment PATH (login shell / registry, so nvm-windows
- * NVM_SYMLINK and keg-only Homebrew exports survive the launcher's minimal
- * PATH), the launcher PATH, then versioned version-manager installs (newest
- * first) and standard install locations. Version-manager shim directories
- * are deliberately absent: a shim picks Node by the hook's working
- * directory, so the worker's project could run a different Node or none.
- */
 function devSeaNodeSearchDirs(
   platform: ClaudeLaunchPlatform,
   env: Readonly<Record<string, string | undefined>>,
@@ -232,7 +203,6 @@ function devSeaNodeSearchDirs(
     if (!base || !isValidDevDir(platform, base)) return undefined;
     return sub ? paths.join(base, sub) : base;
   };
-  // installs/<version>[/bin] under a version-manager root, newest first.
   const addVersions = (root: string | undefined, bin: string): void => {
     if (root === undefined) return;
     for (const version of newestNodeVersions(readDirectory(root))) {
@@ -279,7 +249,6 @@ function devSeaNodeSearchDirs(
       : ['/home/linuxbrew/.linuxbrew'];
   for (const prefix of brewPrefixes) {
     add(posix.join(prefix, 'bin'));
-    // Keg-only versioned formulae (node@24) are linked only under opt/.
     const kegs = readDirectory(posix.join(prefix, 'opt'))
       .filter((name) => /^node(@\d+)?$/.test(name))
       .sort((a, b) => Number(b.slice(5) || 0) - Number(a.slice(5) || 0));
@@ -291,11 +260,6 @@ function devSeaNodeSearchDirs(
   return dirs;
 }
 
-/**
- * A hook interpreter must be a real Node binary whose version does not
- * depend on the hook's working directory: not inside a `shims` directory,
- * not a symlink to another launcher (mise, volta-shim), and not a script.
- */
 function isCwdIndependentNode(
   candidate: string,
   platform: ClaudeLaunchPlatform,
@@ -304,9 +268,6 @@ function isCwdIndependentNode(
   const paths = platform === 'win32' ? win32 : posix;
   const fold = (s: string): string =>
     platform === 'win32' ? s.toLowerCase() : s;
-  // Volta's launchers (Windows MSI `Program Files\Volta\node.exe`, a native
-  // copy, and `~/.volta/bin/node`) live under a Volta directory; only its
-  // versioned `tools/image` installs are direct Node binaries.
   const isLauncherPath = (p: string): boolean => {
     const parts = p.split(platform === 'win32' ? /[\\/]/ : '/').map(fold);
     if (parts[parts.length - 2] === 'shims') return true;
@@ -328,26 +289,16 @@ function isCwdIndependentNode(
     if (readSync(fd, head, 0, 2, 0) === 2 && head.toString('latin1') === '#!')
       return false;
   } catch {
-    // Not readable on the real filesystem (virtual test seam): judged by path.
   } finally {
     if (fd !== undefined) closeSync(fd);
   }
   return true;
 }
 
-/** Flags every staged hook wrapper passes to Node (claude-worker-launch/hooks.ts). */
 const HOOK_NODE_FLAGS = ['--disable-sigusr1'] as const;
 const NODE_PROBE_TIMEOUT_MS = 5_000;
 const NODE_PROBE_TOKEN = 'canopy-hook-node-ok';
 
-/**
- * Runs a dev-discovered Node with the hook wrappers' flags from the
- * filesystem root, with an empty environment, and requires it to execute
- * JavaScript. An interpreter too old for those flags (Node 16 rejects
- * --disable-sigusr1), or a binary that exits without running anything, is
- * skipped up front instead of failing every PreToolUse hook later. Uses the
- * user-environment host runner: bounded output, timeout, own process group.
- */
 async function probeHookNode(
   nodePath: string,
   platform: ClaudeLaunchPlatform,
@@ -503,7 +454,6 @@ async function resolveTool(
   );
 }
 
-/** Resolves bundled `claude`, `rg`, `rtk`, private hook Node interpreter, RTK env, and Windows Git Bash. */
 export async function resolveClaudeWorkerLaunchBinaries(
   options: ResolveClaudeWorkerLaunchBinariesOptions,
 ): Promise<ClaudeLaunchBinaries> {
@@ -542,8 +492,6 @@ export async function resolveClaudeWorkerLaunchBinaries(
       return p;
     }
   };
-  // Pass `pathExists` into `location` ONLY when a virtual-FS test seam is
-  // supplied so production runs execute real `fs.promises.realpath(execPath)`.
   const location: PackagedRuntimeLocation = {
     isSea,
     execPath,
@@ -667,9 +615,6 @@ export async function resolveClaudeWorkerLaunchBinaries(
     if (resolvedNode !== null) {
       nodeExecutablePath = resolvedNode;
     } else if (layout.kind === 'dev-sea') {
-      // Headless dev SEA may lack `.cache/desktop-node` and runs under the
-      // launcher's minimal PATH; search the user's PATH, dev PATH, versioned
-      // installs and standard locations for a cwd-independent Node.
       const nodeExe = platform === 'win32' ? 'node.exe' : 'node';
       const readDirectory =
         options.readDirectory ??
@@ -684,7 +629,6 @@ export async function resolveClaudeWorkerLaunchBinaries(
       const probe =
         options.probeNodeInterpreter ??
         ((candidate: string): Promise<boolean> =>
-          // A virtual test filesystem has nothing to run: judged by path.
           customFs
             ? Promise.resolve(true)
             : probeHookNode(candidate, platform, options.environment));
@@ -703,9 +647,6 @@ export async function resolveClaudeWorkerLaunchBinaries(
         ) {
           continue;
         }
-        // Hand the hooks the canonical target that was probed, not the
-        // discovery alias: `nvm use` / a relinked NVM_SYMLINK would
-        // otherwise swap the interpreter mid-session.
         const target = canonicalize(p);
         if (
           isValidDevDir(platform, target) &&
@@ -822,10 +763,6 @@ export async function resolveClaudeWorkerLaunchBinaries(
   };
 }
 
-/**
- * Resolves only the bundled `claude` binary across macOS, Linux, and Windows
- * without requiring `rg`, `rtk`, or the private hook Node interpreter.
- */
 export async function resolveDaemonClaudeBinaryPath(
   options: Pick<
     ResolveClaudeWorkerLaunchBinariesOptions,

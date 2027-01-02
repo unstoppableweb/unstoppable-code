@@ -9,6 +9,7 @@ import {
   type OperationOwner,
   type OperationRecord,
   type WorkerAgentSubagentRunParams,
+  type WorkerAgentSubagentRunResult,
   type WorkerAgentTurnScope,
 } from '@canopy/protocol/canopy-core';
 
@@ -32,7 +33,6 @@ export interface SubagentRunRef {
   readonly delegationId: string;
   readonly runGeneration: number;
 }
-/** The delegated run a cancelled core.agent.subagent.run must stop (CAN-4112). */
 export interface SubagentNativeStopTarget {
   readonly subagentRunId: string;
   readonly delegationId: string;
@@ -45,9 +45,17 @@ export interface CoreSubagentBeginRequest {
   owner: OperationOwner;
   parentOperationId: string | null;
 }
+type SubagentOutput = NonNullable<
+  Extract<WorkerAgentSubagentRunResult, { status: 'completed' }>['output']
+>;
 export type CoreSubagentRunResult =
-  | { status: 'completed'; ref: SubagentRunRef }
-  | { status: 'failed'; ref: SubagentRunRef; error: CanopyErrorPayload }
+  | { status: 'completed'; ref: SubagentRunRef; output?: SubagentOutput }
+  | {
+      status: 'failed';
+      ref: SubagentRunRef;
+      error: CanopyErrorPayload;
+      output?: SubagentOutput;
+    }
   | { status: 'cancelled'; ref: SubagentRunRef };
 
 const SUBAGENT_FAILED: CanopyErrorPayload = {
@@ -81,12 +89,6 @@ function toErrorPayload(failure: OperationFailure): CanopyErrorPayload {
     : rest;
 }
 
-/**
- * Managed subagent generations as core operations (CAN-4115). Each run is one
- * `core.agent.subagent.run`, a child of the turn or subagent run that started
- * it, whose `worker.agent.subagent.run` child is dispatched through
- * `LocalWorkerExecution`. A finished lineage parent never refuses the run.
- */
 export class CoreSubagentRuns {
   private readonly live = new Map<string, SubagentRunRef>();
   private readonly reserved = new Set<string>();
@@ -166,7 +168,6 @@ export class CoreSubagentRuns {
     return this.live.get(`${delegationId}\u0000${runGeneration}`) ?? null;
   }
 
-  /** Whether the ledger records this operation as a core.agent.subagent.run (CAN-6000). */
   async isSubagentRun(operationId: string): Promise<boolean> {
     const operation = await this.options.operations
       .get(operationId)
@@ -220,8 +221,6 @@ export class CoreSubagentRuns {
         })
       ).operation.operationId;
     } catch (error) {
-      // Lineage alone never refuses a subagent run, but a parent that is
-      // still stopping keeps it inside its cancellation.
       if (!(error instanceof OperationLedgerRefusedError)) throw error;
       const parent = await operations
         .get(request.parentOperationId)
@@ -243,12 +242,23 @@ export class CoreSubagentRuns {
     const status =
       result?.status ??
       (dispatched.operation.status === 'cancelled' ? 'cancelled' : 'failed');
+    const output =
+      result?.status === 'completed' || result?.status === 'failed'
+        ? result.output
+        : undefined;
     if (status === 'completed') {
       await this.finish(ref.operationId, {
         status: 'completed',
-        ...(result ? { outcome: result } : {}),
+        ...(result
+          ? {
+              outcome: {
+                subagentRunId: result.subagentRunId,
+                status: result.status,
+              },
+            }
+          : {}),
       });
-      return { status: 'completed', ref };
+      return { status: 'completed', ref, ...(output && { output }) };
     }
     if (status === 'cancelled') {
       await this.finish(ref.operationId, { status: 'cancelled' });
@@ -261,7 +271,7 @@ export class CoreSubagentRuns {
           ? toErrorPayload(dispatched.operation.error)
           : OUTCOME_UNKNOWN;
     await this.finish(ref.operationId, { status: 'failed', error });
-    return { status: 'failed', ref, error };
+    return { status: 'failed', ref, error, ...(output && { output }) };
   }
 
   private async settleRefused(

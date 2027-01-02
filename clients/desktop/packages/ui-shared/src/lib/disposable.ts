@@ -8,17 +8,10 @@
  *  primitives (sash / splitview / gridview), adapted to Canopy lint rules.
  *--------------------------------------------------------------------------------------------*/
 
-/**
- * An object that performs a cleanup operation when `.dispose()` is called.
- */
 export interface IDisposable {
   dispose(): void;
 }
 
-/**
- * Turn a function into an {@link IDisposable}. The function is guaranteed to
- * run at most once.
- */
 export function toDisposable(fn: () => void): IDisposable {
   let disposed = false;
 
@@ -32,11 +25,6 @@ export function toDisposable(fn: () => void): IDisposable {
   };
 }
 
-/**
- * Disposes of all provided disposables. If any of the disposables throws, the
- * remaining disposables are still disposed and the first error is rethrown
- * afterwards.
- */
 export function dispose<T extends IDisposable>(disposables: T[]): T[] {
   const errors: unknown[] = [];
 
@@ -61,18 +49,12 @@ export function dispose<T extends IDisposable>(disposables: T[]): T[] {
   return disposables;
 }
 
-/**
- * Combine multiple disposable values into a single {@link IDisposable}.
- */
 export function combinedDisposable(...disposables: IDisposable[]): IDisposable {
   return toDisposable(() => {
     dispose(disposables);
   });
 }
 
-/**
- * Manages a collection of disposable values.
- */
 export class DisposableStore implements IDisposable {
   private readonly _toDispose = new Set<IDisposable>();
   private _isDisposed = false;
@@ -81,10 +63,6 @@ export class DisposableStore implements IDisposable {
     return this._isDisposed;
   }
 
-  /**
-   * Dispose of all registered disposables and mark this object as disposed.
-   * Any future disposables added to this object will be disposed immediately.
-   */
   dispose(): void {
     if (this._isDisposed) {
       return;
@@ -94,10 +72,6 @@ export class DisposableStore implements IDisposable {
     this.clear();
   }
 
-  /**
-   * Dispose of all registered disposables but do not mark this object as
-   * disposed.
-   */
   clear(): void {
     if (this._toDispose.size === 0) {
       return;
@@ -108,13 +82,6 @@ export class DisposableStore implements IDisposable {
     dispose(disposables);
   }
 
-  /**
-   * Add a new disposable to the collection.
-   *
-   * Deviation from upstream: adding to a disposed store disposes the incoming
-   * disposable immediately (upstream leaks it and warns via `console.warn`,
-   * which Canopy lint forbids).
-   */
   add<T extends IDisposable>(o: T): T {
     if (Object.is(o, this)) {
       throw new Error('Cannot register a disposable on itself!');
@@ -130,17 +97,9 @@ export class DisposableStore implements IDisposable {
   }
 }
 
-/**
- * Abstract base class for a source of disposables.
- */
 export abstract class Disposable implements IDisposable {
-  /**
-   * A disposable that does nothing when it is disposed of.
-   */
   static readonly None: IDisposable = Object.freeze<IDisposable>({
-    dispose(): void {
-      // noop
-    },
+    dispose(): void {},
   });
 
   private readonly _store = new DisposableStore();
@@ -149,9 +108,6 @@ export abstract class Disposable implements IDisposable {
     this._store.dispose();
   }
 
-  /**
-   * Adds `o` to the collection of disposables managed by this object.
-   */
   protected _register<T extends IDisposable>(o: T): T {
     if (Object.is(o, this)) {
       throw new Error('Cannot register a disposable on itself!');

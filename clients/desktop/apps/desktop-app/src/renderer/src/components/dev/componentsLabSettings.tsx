@@ -35,7 +35,6 @@ import {
 
 const noop = (): void => undefined;
 
-/** Every tone of a connection's dot after its name. */
 const CONNECTION_DOT_SPECIMENS: readonly {
   readonly tone: ProviderStatusDotTone;
   readonly title: string;
@@ -65,8 +64,6 @@ const CONNECTION_DOT_SPECIMENS: readonly {
   },
 ];
 
-/** Back button and button rows: the drill-in pieces of a Settings list. */
-/** Every state of a row's own failure (`SettingsRowFailure`). */
 const ROW_FAILURE_SPECIMENS: readonly {
   readonly label: string;
   readonly failure: SettingsRowFailure;
@@ -103,6 +100,15 @@ const ROW_FAILURE_SPECIMENS: readonly {
       details: 'ECONNRESET: the server closed the connection',
       onRetry: noop,
       retrying: false,
+    },
+  },
+  {
+    label: 'With an action that fixes it',
+    failure: {
+      message:
+        "Copilot isn't available while the CLI runs the background service.",
+      errorSource: 'components-lab-row-failure',
+      action: { label: 'Take over background service', onSelect: noop },
     },
   },
 ];
@@ -289,7 +295,6 @@ export function SettingsPagesSpecimen(): JSX.Element {
   );
 }
 
-/** The draft save bar in each state it has. */
 export function SettingsSaveBarSpecimen(): JSX.Element {
   const [saving, setSaving] = useState(false);
   return (
@@ -365,7 +370,6 @@ export function SettingsSaveBarSpecimen(): JSX.Element {
 
 const SOURCES: DiffSource[] = ['uncommitted', 'committed', 'combined'];
 
-/** The diff source selector with its default and a custom option list. */
 export function DiffSourceSpecimen(): JSX.Element {
   const [source, setSource] = useState<DiffSource>('uncommitted');
   const [custom, setCustom] = useState<DiffSource>('committed');
@@ -497,7 +501,6 @@ function LiveAgentAccess({
   );
 }
 
-/** The external-agent access editor: every row state, over the limit, disabled. */
 export function AgentAccessSpecimen(): JSX.Element {
   return (
     <div className="flex flex-col gap-6">
@@ -531,7 +534,6 @@ export function AgentAccessSpecimen(): JSX.Element {
   );
 }
 
-/** One sheet for the settings, diff and external-agent controls. */
 export function SettingsAndAgentsSpecimen(): JSX.Element {
   return (
     <div className="flex flex-col gap-8">
@@ -551,7 +553,6 @@ export function SettingsAndAgentsSpecimen(): JSX.Element {
   );
 }
 
-/** All connection, refresh and error combinations of the shared Google row. */
 export function GoogleSubscriptionSpecimen(): JSX.Element {
   const brandDisplayName = useContext(LabBrandDisplayNameContext);
   return (

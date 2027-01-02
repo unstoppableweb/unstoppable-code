@@ -14,31 +14,14 @@ import {
   type WorkerExecutorReceipt,
 } from './worker-executor-receipts';
 
-/**
- * The core's stable route to a local worker in a separate supervised
- * process. Each worker start attaches a new binding; while none is attached,
- * every call fails as `unavailable` (directed for instructions) and nothing
- * queues. Keyed instructions are remembered per worker, so a receipt for one
- * sent to a worker that has since gone answers `unavailable` rather than
- * "never arrived": its effect may have happened.
- */
 export interface SupervisedLocalWorker {
   readonly forwarders: InProcessWorkerBindingForwarders;
-  /** Dispatch records' transport (CAN-4132); unchanged across restarts. */
   readonly transport: LocalWorkerTransport;
-  /** Routes calls to `client` until its binding stops or another attaches. */
   attach(client: LocalWorkerBindingClient): void;
-  /** Whether a worker is attached and its binding has not stopped. */
   attached(): boolean;
-  /** How many worker processes this route has attached: 1 for the first. */
   incarnation(): number;
 }
 
-/**
- * Keyed instructions in send order, bounded like the worker's receipts.
- * `evicted` records that a key was dropped unreleased, so a key it no longer
- * holds may still have crossed.
- */
 interface SentKeys {
   readonly keys: Set<string>;
   evicted: boolean;
@@ -46,7 +29,6 @@ interface SentKeys {
 
 interface Attached {
   readonly client: LocalWorkerBindingClient;
-  /** Keyed instructions sent to this worker and not yet released. */
   readonly sent: SentKeys;
 }
 
@@ -57,7 +39,6 @@ function remember(sent: SentKeys, key: string): void {
   const { keys } = sent;
   keys.delete(key);
   keys.add(key);
-  // Insertion order: the oldest go first, like the worker's own receipts.
   for (const oldest of keys) {
     if (keys.size <= WORKER_EXECUTOR_RECEIPTS_MAX) break;
     keys.delete(oldest);
@@ -66,13 +47,11 @@ function remember(sent: SentKeys, key: string): void {
 }
 
 export function createSupervisedLocalWorker(options: {
-  /** Exactly the worker process's maps. */
   readonly definitions: WorkerBindingDefinitions;
 }): SupervisedLocalWorker {
   const { definitions } = options;
   let current: Attached | null = null;
   let attaches = 0;
-  /** Keyed instructions sent to a worker that has stopped. */
   const lost: SentKeys = { keys: new Set(), evicted: false };
   const retire = (attached: Attached): void => {
     if (current !== attached) return;
@@ -148,11 +127,8 @@ export function createSupervisedLocalWorker(options: {
     const attached = live();
     if (attached?.sent.keys.has(key))
       return attached.client.receipt(operation, idempotencyKey);
-    // The worker that received it is gone, or may be once keys were dropped;
-    // how it ended is unknowable.
     if (lost.keys.has(key) || lost.evicted)
       return Promise.reject(canopyUnavailableError());
-    // Only the attached worker can have received a dropped key; it knows.
     if (attached?.sent.evicted)
       return attached.client.receipt(operation, idempotencyKey);
     return Promise.resolve(null);
@@ -161,7 +137,6 @@ export function createSupervisedLocalWorker(options: {
     const key = keyOf(operation, idempotencyKey);
     lost.keys.delete(key);
     const attached = live();
-    // A dropped key may still be held by the attached worker, so it hears too.
     if (
       attached !== null &&
       (attached.sent.keys.delete(key) || attached.sent.evicted)

@@ -1,3 +1,10 @@
+import {
+  servesHistoryScope,
+  historyBackend,
+  type AdmitHistoryWrite,
+} from './chat-host-history-transcript';
+import { assertNoSymlinkChain } from './chat-host-reads';
+import { isValidId } from '@canopy/core-runtime/node/identifiers';
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import {
@@ -13,9 +20,14 @@ import {
   createCoreDelegationReadModule,
   DelegationActivityStore,
   type CoreDelegationTranscriptReader,
+  type CoreDelegationTurnReads,
   type DelegationLifetimeTracker,
 } from '@canopy/core-runtime/node/chat/delegation/reads';
 import type { ChatStateV2Repository } from '@canopy/core-runtime/node/chat/state/services/chat-state-v2-repository';
+import {
+  STORAGE_OWNERSHIP,
+  type StorageOwnershipRow,
+} from '@canopy/core-runtime/storage';
 import { createDelegationWorktreeReadWorker } from '@canopy/core-runtime/node/git/worker-delegation-worktree-reads';
 import { isErrnoException } from '@canopy/core-runtime/node/type-guards';
 import type { W5ConfinedFileReaderSource } from '@canopy/core-runtime/node/w5/commit-log/worker-contract';
@@ -27,7 +39,6 @@ import {
 import type { ManagedDelegationPolicyCatalog } from '@canopy/protocol/delegation/model-policy';
 import { createDaemonDelegationTranscriptReader } from './chat-host-delegation-transcripts';
 
-/** What a leased caller needs for the delegation reads and streams this module serves. */
 export const CORE_DELEGATION_READ_CALLER_GRANTS = [
   MANAGED_DELEGATION_GRANTS.read,
 ] as const;
@@ -42,26 +53,19 @@ export interface DaemonDelegationReadsOverrides {
     | ManagedDelegationPolicyCatalog
     | Promise<ManagedDelegationPolicyCatalog>;
   readonly lifetimeCap?: number;
-  /** Optional override for the format-v4 / stream-backed delegation transcript reader. */
   readonly transcriptReader?: CoreDelegationTranscriptReader;
 }
 
 export interface DaemonDelegationReadsOptions extends DaemonDelegationReadsOverrides {
-  /** The canonical data root the daemon serves. */
   readonly dataRoot: string;
-  /** Daemon process environment for API-key route visibility. */
   readonly environment?: Readonly<Record<string, string | undefined>>;
-  /** Resolves worktree scopes to verify worktree existence for lifetime status. */
   readonly resolveScope?: FilesystemScopeResolver;
-  /** Resolves the validated git executable for isolated worktree reads. */
   readonly gitExecutable?: (signal: AbortSignal) => Promise<string>;
-  /**
-   * Windows: the owned-child addon's handle-anchored file reader. Without it
-   * Windows worktree reads answer `capability_unavailable`.
-   */
   readonly confinedReader?: W5ConfinedFileReaderSource;
-  /** Supplies the daemon chat host's composed repository for format-v4 delegation reads. */
   readonly getChatRepository?: () => ChatStateV2Repository | undefined;
+  readonly ownership?: readonly StorageOwnershipRow[];
+  readonly admitScopeWrite?: AdmitHistoryWrite;
+  readonly turnReads?: CoreDelegationTurnReads;
 }
 
 function unconfiguredModelPolicyCatalog(): never {
@@ -90,11 +94,6 @@ async function readLifetimeLimitPreference(
   return { readable: true, value: record.managedDelegationLifetimeLimit };
 }
 
-/**
- * Composes `core.managedDelegation.*` read queries and change streams over the
- * daemon's data root. Installs the delegation host ports idempotently before
- * any `FileDelegationStorage` read runs.
- */
 export function createDaemonDelegationReadModule(
   options: DaemonDelegationReadsOptions,
 ): RuntimeModule {
@@ -157,7 +156,34 @@ export function createDaemonDelegationReadModule(
           getRepository: options.getChatRepository,
         })
       : undefined);
+  const ownershipRows = options.ownership ?? STORAGE_OWNERSHIP;
   return createCoreDelegationReadModule({
+    async readHistoryTranscript(params, context) {
+      const scope = {
+        workspaceId: params.projectId,
+        worktreeId: params.worktreeId,
+        chatId: params.chatId,
+      };
+      if (
+        !servesHistoryScope(scope, context) ||
+        !isValidId(params.delegationId)
+      )
+        throw canopyCapabilityUnavailableError(
+          'The archived delegation is unavailable.',
+        );
+      const backend = await historyBackend(
+        dataRoot,
+        scope,
+        assertNoSymlinkChain,
+        { ownershipRows, admitScopeWrite: options.admitScopeWrite },
+      );
+      return {
+        items: await backend.readDelegationItems(scope.chatId, {
+          delegationId: params.delegationId,
+          runGeneration: params.runGeneration,
+        }),
+      };
+    },
     delegationDirectory,
     worktreeReads,
     workspaceRoot: (projectId) => join(dataRoot, 'workspaces', projectId),
@@ -166,6 +192,7 @@ export function createDaemonDelegationReadModule(
     getModelPolicyCatalog:
       options.getModelPolicyCatalog ?? unconfiguredModelPolicyCatalog,
     activityStore,
+    ...(options.turnReads && { turnReads: options.turnReads }),
     ...(transcriptReader && { transcriptReader }),
     ...(options.lifetimeTracker && {
       lifetimeTracker: options.lifetimeTracker,

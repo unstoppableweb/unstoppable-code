@@ -1,4 +1,5 @@
 import { isAbsolute } from 'node:path';
+import { isIssueTrackerConnection } from '@canopy/protocol/canopy-core';
 import { isProjectStartPage } from '@canopy/protocol/start-page';
 import type {
   W5CaptureFile,
@@ -33,21 +34,9 @@ import {
   type CoreWorktreeRow,
 } from './core-workspace-projection';
 
-/*
- * The projection's read port over W5 record images alone (CAN-7239). It
- * decides what W5 data can: an unreadable manifest's direct-read fallback, a
- * workspace left out for an unreadable manifest or a single-repo without an
- * absolute `repoPath`, unreadable entries and rows. With checkout reads
- * (CAN-8809) it also applies the source overlay and leaves out a workspace
- * whose checkout configs the sidebar's resolution can't read, as Electron
- * main does. What only Electron main decides stays out: RR1 tombstones.
- */
-
-/** A manifest read as the desktop config read normalizes it. */
 export function w5CoreWorkspaceManifestRead(
   read: WorkspaceManifestRead,
 ): CoreWorkspaceManifestRead & { readonly repoPath?: string } {
-  // An absent or unreadable manifest reads as the default configuration.
   if (read.authority !== 'ok')
     return {
       authority: read.authority,
@@ -57,7 +46,7 @@ export function w5CoreWorkspaceManifestRead(
     };
   const { document } = read;
   const { view } = readW5ManifestView(document);
-  const { startPage } = document;
+  const { startPage, issueTracker } = document;
   return {
     authority: 'ok',
     type: view.type,
@@ -70,7 +59,6 @@ export function w5CoreWorkspaceManifestRead(
       organizationId: view.owner.organizationId,
     }),
     fields: {
-      // Only an explicit opt-in to recency is stored; manual is the default.
       itemSortMode:
         document.itemSortMode === 'last-updated' ? 'last-updated' : 'manual',
       alwaysShow:
@@ -82,19 +70,19 @@ export function w5CoreWorkspaceManifestRead(
       ...((startPage === null || isProjectStartPage(startPage)) && {
         startPage,
       }),
+      ...(isIssueTrackerConnection(issueTracker) && { issueTracker }),
     },
     stored: {
       itemSortMode: document.itemSortMode,
       alwaysShow: document.alwaysShow,
       startPage,
+      issueTracker,
     },
   };
 }
 
-/** A list row always has its display name; a stored outcome may not. */
 type CoreWorktreeListRow = CoreWorktreeRow & { readonly displayName: string };
 
-/** Optional fields of the wrong JSON type read as unset. */
 function readRow(row: W5WorktreeListReadRow): CoreWorktreeListRow {
   const { label, healthIssue, setupPhase, trackedBaseBranch } = row;
   return {
@@ -122,7 +110,6 @@ function worktreeListRead(
     : { rows: [], authority: read.authority, recentlyRemoved: false };
 }
 
-/** The list's overlay source, as the effective config read keeps it. */
 function overlaySource(
   manifest: CoreWorkspaceManifestRead,
 ): string | undefined {
@@ -131,11 +118,8 @@ function overlaySource(
     : manifest.sourceRepoPath;
 }
 
-/** The frozen images a read view serves, so a parse of one is made once. */
 export interface CoreWorkspaceW5ReadImages {
-  /** The frozen image a read of `file` returns; undefined reads it unmemoized. */
   image(file: W5CaptureFile): W5FileImage | undefined;
-  /** Each parse the memo could not answer. */
   onParse?(): void;
 }
 
@@ -143,8 +127,6 @@ type StoredIndex = WorkspaceIndexStoredSnapshot<
   WorkspaceIndexReadEntry<string>
 >;
 
-// Keyed by frozen image: a cache-served view serves the same images again.
-// The readers' policies are fixed in this module, so the image alone keys them.
 const indexMemo = new WeakMap<W5FileImage, Promise<StoredIndex>>();
 const manifestMemo = new WeakMap<W5FileImage, Promise<WorkspaceManifestRead>>();
 const worktreesMemo = new WeakMap<
@@ -152,7 +134,6 @@ const worktreesMemo = new WeakMap<
   Promise<WorktreeListRead<CoreWorktreeListRow>>
 >();
 
-/** Shared parses are read-only: a projection that edits one throws. */
 function deepFreeze(value: unknown): void {
   if (typeof value !== 'object' || value === null || Object.isFrozen(value))
     return;
@@ -181,7 +162,6 @@ async function memoized<T>(
   return value;
 }
 
-/** The fields of a read manifest the checkout reads use. */
 function checkoutConfig(
   document: Readonly<Record<string, unknown>>,
 ): CheckoutWorkspaceConfig {
@@ -198,14 +178,8 @@ function checkoutConfig(
   };
 }
 
-/** What the projection reads a workspace manifest and its checkouts with. */
 export interface CoreWorkspaceW5ReadSources {
-  /** The manifest normalizer Electron main reads with (CAN-8809); required, so a manifest it rejects is never projected. */
   readonly normalizer: WorkspaceConfigNormalizer;
-  /**
-   * The checkout reads, per call, uncached and read-only; without them the
-   * overlay and resolution are left to Electron main.
-   */
   readonly checkout?: WorkspaceCheckoutReads;
 }
 
@@ -230,7 +204,6 @@ export function createW5CoreWorkspaceProjectionReads(
     memoized(manifestMemo, images, { kind: 'manifest', workspaceId }, () =>
       manifests.read(workspaceId),
     );
-  /** The manifest with its overlay applied, and what the checkout reads used. */
   async function readCheckedManifest(workspaceId: string): Promise<{
     manifest: ReturnType<typeof w5CoreWorkspaceManifestRead>;
     checked?: {
@@ -239,7 +212,6 @@ export function createW5CoreWorkspaceProjectionReads(
     };
   }> {
     const stored = await readStoredManifest(workspaceId);
-    // A manifest the desktop normalizers reject reads as unreadable, as main reads it.
     const read: WorkspaceManifestRead =
       stored.authority === 'ok' &&
       normalizer.normalizeWorkspaceConfig(stored).authority === 'unreadable'
@@ -270,7 +242,6 @@ export function createW5CoreWorkspaceProjectionReads(
       ),
     );
 
-  /** Null for a workspace a listing leaves out. */
   async function sidebarWorkspace(
     entry: WorkspaceIndexReadEntry<string>,
     indexStored: Record<string, unknown> | undefined,
@@ -321,7 +292,6 @@ export function createW5CoreWorkspaceProjectionReads(
             );
             return workspace && { workspace, order: entry.order };
           } catch {
-            // A workspace whose reads fail is left out, as the sidebar does.
             return null;
           }
         }),
@@ -339,7 +309,6 @@ export function createW5CoreWorkspaceProjectionReads(
       const snapshot = await index.readStored();
       if (snapshot.authority === 'unreadable')
         throw workspaceStorageUnavailable(snapshot.unserved);
-      // The first entry with the id.
       const position = snapshot.entries.findIndex(
         (candidate) => candidate.id === workspaceId,
       );

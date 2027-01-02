@@ -81,10 +81,6 @@ function effectiveTimeoutMs(maxMs: number, deadlineAt?: string): number {
   return Math.min(maxMs, Math.max(1, Math.trunc(remaining)));
 }
 
-/**
- * CAN-9910: owner-channel adapter for `owner.plan.diagram.generate` under the
- * reserved `core:plan` scope.
- */
 export function createDaemonPlanDiagramHost(
   owner: PlanDiagramControlOwner,
   options: { readonly deadlineMs?: number } = {},

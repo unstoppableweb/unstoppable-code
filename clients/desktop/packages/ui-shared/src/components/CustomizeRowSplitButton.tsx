@@ -22,18 +22,15 @@ import { LoadingSpinner } from '../primitives/LoadingSpinner';
 import { SplitButton } from '../primitives/SplitButton';
 import { Tooltip } from '../primitives/Tooltip';
 
-/** One status a row's caret menu can switch, as the status picker offers it. */
 export interface CustomizeRowSplitStatus {
   readonly targetKey?: string;
   readonly current: InstalledItemStatus;
-  /** Names the listing when a row stands for several (a provider). */
   readonly heading?: string;
   readonly targetKind?: InstalledItemTarget['kind'];
   readonly busy?: boolean;
   readonly onChange: InstalledItemStatusChoice;
 }
 
-/** What a row's split control shows: one of the shared item states. */
 export type CustomizeRowSplitTone = Extract<
   ItemStateTone,
   | 'active'
@@ -46,45 +43,26 @@ export type CustomizeRowSplitTone = Extract<
   | 'sign-in'
 >;
 
-/**
- * A Customize row's one action control (CAN-6813): the main segment shows
- * the row's state (Add, Active, Available, Disabled, Run) and the caret
- * opens the row's existing actions. Sign-in and updates never replace the
- * state; the row says them on its own lines. Pure display: the host decides
- * the state and owns every action.
- */
 export interface CustomizeRowSplitAction {
   readonly label: string;
-  /** The main segment's accessible name. */
   readonly accessibleName: string;
-  /** A status glyph before the label; `tone` wins when both are set. */
   readonly glyph?: InstalledItemStatusGlyph;
-  /** The state's icon and label ink. */
   readonly tone?: CustomizeRowSplitTone;
   readonly busy?: boolean;
-  /** Runs the state's action; omitted, the main segment opens the menu. */
   readonly onPrimary?: () => void;
-  /** The action can't run right now; the caret's menu still opens. */
   readonly disabled?: boolean;
-  /** Why the state cannot change here; shown on hover and focus. */
   readonly reason?: string;
   readonly primaryTestId?: string;
-  /** Status choices, first in the menu. */
   readonly statuses?: readonly CustomizeRowSplitStatus[];
-  /** State-specific choices (Add from a provider), before the row's actions. */
   readonly leadingItems?: readonly CustomizeRowMenuItem[];
-  /** Row menu items the main segment already runs (Update, Connect). */
   readonly omitItemIds?: readonly string[];
 }
 
 export interface CustomizeRowSplitButtonProps {
   readonly entryName: string;
-  /** Section-qualified, so repeated entries keep unique identifiers. */
   readonly idPrefix: string;
   readonly action: CustomizeRowSplitAction;
-  /** The row's existing actions, as its ⋯ menu lists them. */
   readonly items: readonly CustomizeRowMenuItem[];
-  /** The caret's test id; menu rows extend it as the ⋯ menu's do. */
   readonly testId?: string;
 }
 
@@ -127,7 +105,6 @@ function MenuRow({
   );
 }
 
-/** The last resort for a disabled control whose caller gave no reason. */
 const NO_REASON = 'This can’t be changed here.';
 
 export function CustomizeRowSplitButton({
@@ -141,17 +118,11 @@ export function CustomizeRowSplitButton({
   const caretRef = useRef<HTMLButtonElement>(null);
   const statuses = action.statuses ?? [];
   const menuItems = [...(action.leadingItems ?? []), ...items];
-  // A status is the standard dropdown: it runs nothing. A row whose status
-  // cannot change keeps the control, off, and says why on hover and focus.
-  // An action with choices and no default (Add from one of two marketplaces,
-  // a workflow's Turn on) is not a status: its button opens the menu.
   const menuOnly =
     action.onPrimary === undefined &&
     statuses.length === 0 &&
     action.reason === undefined &&
     menuItems.length > 0;
-  // A status runs nothing, so the row's own actions (Test connection,
-  // Remove…) keep their ⋯ menu beside it, under the caret's test id.
   if (action.onPrimary === undefined && !menuOnly) {
     const statusControl = (
       <div className="flex shrink-0 flex-col items-end gap-1">
@@ -159,7 +130,6 @@ export function CustomizeRowSplitButton({
           <InstalledItemStatusUnavailable
             itemName={entryName}
             label={action.label}
-            // A disabled control always says why.
             reason={action.reason ?? NO_REASON}
             testId={action.primaryTestId}
           />
@@ -202,7 +172,6 @@ export function CustomizeRowSplitButton({
       </div>
     );
   }
-  // An action is a button; with a menu of related actions, a split button.
   const onPrimary = action.onPrimary;
   const label = action.busy ? (
     <LoadingSpinner sizePx={14} decorative />

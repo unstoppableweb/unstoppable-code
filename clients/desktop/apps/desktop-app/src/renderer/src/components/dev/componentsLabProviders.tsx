@@ -58,11 +58,6 @@ const AVAILABLE_CLIPBOARD: MermaidImageClipboard = {
 const DIAGRAM =
   '```mermaid\nflowchart LR\n  A[Write] --> B[Review] --> C[Ship]\n```';
 
-/**
- * The context providers that shared components read: the icon family, the
- * server-seeded layout tier and the Mermaid export services. Each is shown
- * through a live readout and the real component that consumes it.
- */
 export function ProvidersSpecimen(): JSX.Element {
   return (
     <div className="flex flex-col gap-6">

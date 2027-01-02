@@ -22,12 +22,6 @@ import { qualifyPairedId } from './translate';
 
 type ActivityLiveBgTask = ActivityLiveBgTasksChatState['liveTasks'][number];
 
-/*
- * A paired task's live background tasks from that computer (CAN-7777),
- * untrusted: each reply and push becomes a fresh record of its known fields,
- * bounded, or is dropped.
- */
-
 const TEXT_LIMIT = 512;
 const LIST_LIMIT = 200;
 
@@ -35,7 +29,6 @@ export function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-/** One of that computer's own plain ids, never another authority's. */
 export const isPairedLocalChatId = (id: string): boolean =>
   /^[^:/]{1,256}$/.test(id);
 
@@ -63,17 +56,11 @@ function pairedLiveTask(value: unknown): ActivityLiveBgTask[] {
   const { status, runId } = value;
   if (status === 'pending' || status === 'running' || status === 'paused')
     task.status = status;
-  // Only a run id, which this window reads the run by (CAN-9441).
   if (typeof runId === 'string' && /^wf_[A-Za-z0-9_-]{1,128}$/.test(runId))
     task.runId = runId;
   return [task];
 }
 
-/**
- * One chat's live background tasks, or null when malformed; marked
- * `truncated` once its list reaches the cap: this window may have dropped
- * some, or that computer may have stopped its own list there (CAN-8846).
- */
 export function pairedLiveChatState(
   value: unknown,
 ): LiveBgTasksChatRead | null {
@@ -90,9 +77,7 @@ export function pairedLiveChatState(
   };
 }
 
-/** A summary's prose crosses at most this long; its other text, TEXT_LIMIT. */
 const SUMMARY_TEXT_LIMIT = 4_000;
-/** As many highlights, and as many repos, as one summary carries. */
 const SUMMARY_LIST_LIMIT = 50;
 
 export const prose = (value: unknown): string | null =>
@@ -103,7 +88,6 @@ export const count = (value: unknown): number | null =>
     ? value
     : null;
 
-/** A task's summary from that computer, or null when malformed. */
 export function pairedWorktreeSummary(
   value: unknown,
 ): WorktreeSummaryData | null {
@@ -146,9 +130,7 @@ export function pairedWorktreeSummary(
   return summary;
 }
 
-/** As many of a task's plans as one read carries; the rest count as skipped. */
 const PLAN_LIMIT = 50;
-/** A plan's content crosses at most this long, or not at all. */
 const PLAN_CONTENT_LIMIT = 64_000;
 const PLAN_SOURCES: ReadonlySet<unknown> = new Set<TrackedPlanData['source']>([
   'copilot',
@@ -171,20 +153,10 @@ const isPlanReviewStatus = (
   value: unknown,
 ): value is TrackedPlanData['reviewStatus'] => PLAN_REVIEW_STATUSES.has(value);
 
-/**
- * A paired task's tracked plan: its content is dropped, not cut, when it
- * passes the limit, so the plan still lists (CAN-7777).
- */
 export type PairedTrackedPlan = TrackedPlanListEntry & {
   readonly contentOmitted?: true;
 };
 
-/**
- * One of that computer's tracked plans for its task `scope` (its own ids),
- * read only: a fresh record of the fields a plan card shows, its ids
- * qualified, or null when malformed or another task's. Its revisions,
- * diagrams, comments, share state and runs stay on that computer.
- */
 function pairedTrackedPlan(
   deviceId: string,
   scope: { readonly projectId: string; readonly worktreeId: string },
@@ -241,7 +213,6 @@ function pairedTrackedPlan(
       deviceId,
       value.latestProposalRequestId,
     );
-  // Where that computer keeps the plan file stays there (CAN-7777).
   if (
     typeof value.proposalChatId === 'string' &&
     isPairedLocalChatId(value.proposalChatId)
@@ -250,11 +221,6 @@ function pairedTrackedPlan(
   return plan;
 }
 
-/**
- * A task's tracked plans from that computer (CAN-7777), or null when the
- * reply isn't a list. A malformed plan, or one past the limit, is left out
- * and counted, as this computer's own list counts the records it skips.
- */
 export function pairedTrackedPlans(
   deviceId: string,
   scope: { readonly projectId: string; readonly worktreeId: string },
@@ -271,11 +237,6 @@ export function pairedTrackedPlans(
   return skipped > 0 ? { plans, skipped } : { plans };
 }
 
-/**
- * A task's live background tasks by chat, its chat ids qualified; a chat
- * that is malformed or names another authority is dropped. Marked
- * `truncatedChats` once its chats reach the cap, as a chat's tasks are.
- */
 export function pairedLiveBgTasks(
   deviceId: string,
   value: unknown,
@@ -285,7 +246,6 @@ export function pairedLiveBgTasks(
   const chats: Record<string, LiveBgTasksChatRead> = {};
   for (const [chatId, state] of entries.slice(0, LIST_LIMIT)) {
     const parsed = pairedLiveChatState(state);
-    // A key that can't be qualified drops alone.
     if (parsed !== null && isPairedLocalChatId(chatId))
       chats[qualifyPairedId(deviceId, chatId)] = parsed;
   }
@@ -295,9 +255,6 @@ export function pairedLiveBgTasks(
   };
 }
 
-// The host sends at most its tail of 20,000 lines, redacted, within the
-// characters a paired window takes (CAN-9785, CAN-9791). Each line is a
-// transcript record, kept whole: cut, it would no longer parse.
 const AGENT_TRANSCRIPT_LINE_LIMIT = 20_000;
 const pairedAgentTranscriptSchema = z.object({
   lines: z
@@ -316,10 +273,6 @@ const pairedAgentTranscriptSchema = z.object({
     .optional(),
 });
 
-/**
- * A workflow agent's transcript from that computer (CAN-9219), or no lines
- * outside its schema.
- */
 export function pairedWorkflowAgentTranscript(
   value: unknown,
 ): ActivityReadWorkflowAgentTranscriptResponse {
@@ -327,16 +280,10 @@ export function pairedWorkflowAgentTranscript(
   return parsed.success ? parsed.data : { lines: [] };
 }
 
-// The host sends at most its tail of 2,000 lines, redacted, within the
-// UTF-8 a paired window takes (CAN-9791).
 const TASK_OUTPUT_LINE_LIMIT = 2_000;
 const TASK_OUTPUT_BYTE_LIMIT = PAIRED_TASK_OUTPUT_BYTE_LIMIT;
 const utf8 = new TextEncoder();
 
-/**
- * Whether the lines fit in 1 MiB of UTF-8. A line never encodes to fewer
- * bytes than its length, so one longer than the cap isn't encoded at all.
- */
 function withinOutputBytes(lines: readonly string[]): boolean {
   let bytes = 0;
   for (const line of lines) {
@@ -366,10 +313,6 @@ const pairedTaskOutputSchema = z.union([
   z.object({ status: z.literal('not_found') }),
 ]);
 
-/**
- * A background task's output from that computer (CAN-8752), or not found
- * outside its schema.
- */
 export function pairedTaskOutput(
   value: unknown,
 ): ActivityReadTaskOutputResponse {
@@ -377,7 +320,6 @@ export function pairedTaskOutput(
   return parsed.success ? parsed.data : { status: 'not_found' };
 }
 
-/** A chat's workflow run from that computer (CAN-8572), or null. */
 export function pairedWorkflowRun(value: unknown): WorkflowRunState | null {
   return parseWorkflowRunReply(value);
 }

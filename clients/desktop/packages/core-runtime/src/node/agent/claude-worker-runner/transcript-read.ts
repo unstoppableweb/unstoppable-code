@@ -41,12 +41,6 @@ type Track = <T>(f: () => Promise<T>) => RP<T>;
 export interface TranscriptReadFs {
   readonly open?: (t: string, f: number) => Promise<FH>;
   readonly openAt?: (fd: number, n: string, f: number) => Promise<FH>;
-  /**
-   * fstatat(fd, name, AT_SYMLINK_NOFOLLOW): one name lookup in the directory
-   * behind `fd` plus the stat of what that name denotes, without following a
-   * final symlink. Required on Darwin; Linux defaults to an lstat through
-   * `/proc/self/fd/<fd>/<name>`, which has the same semantics.
-   */
   readonly statAt?: (fd: number, n: string) => Promise<TranscriptFileStat>;
   readonly openWin32Dir?: (t: string) => Promise<WinH>;
 }
@@ -67,7 +61,6 @@ const closeQ = (h: Cl): P0 => callP(() => h.close()).catch(() => undefined);
 const closeL = (h: Cl): void => void closeQ(h);
 const isPlat = (p: unknown): p is Plat =>
   p === 'darwin' || p === 'linux' || p === 'win32';
-/** Regular, non-link file with exactly one directory entry. */
 const singleLinkFile = (s: TranscriptFileStat): boolean =>
   !s.isSymbolicLink() && s.isFile() && s.ino !== 0n && s.nlink === 1n;
 const okLeaf = (s: TranscriptFileStat, m: number): boolean =>
@@ -94,12 +87,6 @@ export function releaseHandle(h: Cl, p: Promise<unknown> | null, s?: Sig): P0 {
   if (!s || s.aborted) return s ? (void done, Promise.resolve()) : done;
   return raceAbort(done, s).then(() => undefined);
 }
-/**
- * Runs `run` with `hs` open. `track` races each operation against the abort
- * signal and remembers the in-flight one, so cleanup closes every handle only
- * after that operation settles (no fd reuse under a pending syscall) without
- * making the caller wait for it.
- */
 async function withH<R>(hs: Cl[], s: Sig, run: (t: Track) => RP<R>): RP<R> {
   let pend: Promise<unknown> | null = null;
   let out: R | null = null;
@@ -112,8 +99,6 @@ async function withH<R>(hs: Cl[], s: Sig, run: (t: Track) => RP<R>): RP<R> {
     const p = pend;
     await Promise.all(hs.map((h) => releaseHandle(h, p, s)));
   }
-  // An abort that lands while close() is still pending must not release a
-  // result that was selected before cleanup started.
   return s?.aborted ? null : out;
 }
 function validSegs(p: Plat, rp: string, segs: Segs): boolean {
@@ -130,11 +115,6 @@ function validSegs(p: Plat, rp: string, segs: Segs): boolean {
   const c = tr.rawSegmentsUnder(p, rp, `${pre}${segs.join(sep)}`);
   return !!c && c.length === segs.length && c.every((s, i) => s === segs[i]);
 }
-/**
- * The opened leaf plus every directory handle from the pinned root down to
- * the leaf's parent (`dirs[i]` is the directory that contains `segs[i]`).
- * They stay open so the caller can re-check each entry fd-relative.
- */
 interface PosixChain {
   readonly dirs: readonly FH[];
   readonly leaf: FH;
@@ -148,8 +128,12 @@ async function openPosix(
   const { signal: sig, fs = DEF_FS } = o;
   const { open: op, openAt: oa } = fs;
   if (!op || (p === 'darwin' && !oa) || sig?.aborted) return null;
+  const parts = p === 'linux' ? r.realPath.split('/').filter(Boolean) : [];
   const f0 = p === 'darwin' ? r.realPath : '/';
-  const o0 = callP(() => op(f0, tr.posixDirOpenFlags(p)));
+  const fl0 = parts.length
+    ? tr.LINUX_ANCESTOR_DIR_OPEN_FLAGS
+    : tr.posixDirOpenFlags(p);
+  const o0 = callP(() => op(f0, fl0));
   const d0 = await raceAbort(o0, sig, closeL);
   if (!d0) return null;
   let dir: FH = d0;
@@ -167,10 +151,14 @@ async function openPosix(
   };
   let handedOff = false;
   try {
-    // Linux ancestors above the root are only a walk; drop them as we go.
-    const parts = p === 'linux' ? r.realPath.split('/').filter(Boolean) : [];
-    for (const s of parts) {
-      const nx = await step(s, POSIX_RELATIVE_DIR_OPEN_FLAGS);
+    for (const [i, s] of parts.entries()) {
+      const isRoot = i + 1 === parts.length;
+      const nx = await step(
+        s,
+        isRoot
+          ? POSIX_RELATIVE_DIR_OPEN_FLAGS
+          : tr.LINUX_ANCESTOR_DIR_OPEN_FLAGS,
+      );
       if (!nx) return null;
       const prev = dir;
       dir = nx;
@@ -182,7 +170,6 @@ async function openPosix(
     if (!rSt) return null;
     pend = null;
     if (sig?.aborted || !tr.sameRootStat(r, rSt)) return null;
-    // From the pinned root down, every directory handle is kept.
     for (let i = 0; i < segs.length; i += 1) {
       const seg = segs[i];
       const leaf = i === segs.length - 1;
@@ -204,21 +191,6 @@ async function openPosix(
     }
   }
 }
-/**
- * After the read, re-prove by name that the opened leaf is still confined.
- * `dirs[i]` must list `segs[i]` as the expected object: each kept directory
- * must still be the same non-link directory under its kept parent, and the
- * leaf entry must still be the same single-link regular file. Each check is
- * one fstatat-style lookup, so an unlinked in-root hard link or a directory
- * renamed out of the root fails here instead of returning bytes.
- *
- * The lookups are separate instants, not one snapshot. The leaf lookup is
- * bracketed by two complete top-down passes over the directory chain, so a
- * rename visible at any of those instants fails the read; only a rename
- * that is made and fully undone between two adjacent lookups stays
- * invisible (POSIX has no atomic multi-level lookup; openat2
- * RESOLVE_BENEATH would be the Linux upgrade path).
- */
 async function chainStillNamed(
   track: Track,
   statAt: StatAt,
@@ -232,7 +204,6 @@ async function chainStillNamed(
     const n = segs[i];
     return d && n ? track(() => statAt(d.fd, n)) : Promise.resolve(null);
   };
-  // Identity of every kept directory below the root, read from its handle.
   const own: TranscriptFileStat[] = [];
   for (let i = 1; i <= last; i += 1) {
     const d = dirs[i];
@@ -254,7 +225,6 @@ async function chainStillNamed(
   const named = await lookup(last);
   if (!named || !singleLinkFile(named)) return false;
   if (named.dev !== leafSt.dev || named.ino !== leafSt.ino) return false;
-  // A shrink seen by name is a truncation as well.
   if (named.size < leafSt.size) return false;
   return chainNamed();
 }
@@ -270,7 +240,6 @@ async function readWin32(r: Pin, segs: Segs, m: number, o: Opts): RP<string> {
   if (!wh) return null;
   return withH([wh], sig, async (track) => {
     const { dev, ino, birthtimeNs, fileId: fid } = wh;
-    // Normalize exactly as pinTranscriptRoot did (separators, trailing '\\').
     const rp = tr.normalizeTranscriptRootPath('win32', wh.realPath);
     const okW = typeof Reflect.get(wh, 'readRelativeFile') === 'function';
     if (!okW || typeof rp !== 'string' || typeof fid !== 'string' || !fid)
@@ -297,8 +266,6 @@ export async function readConfinedTranscriptUtf8(
   const okM = Number.isSafeInteger(max) && max >= 0;
   if (sig?.aborted || !isPlat(p) || !root || root.platform !== p || !okM)
     return null;
-  // Snapshot once: a caller-mutable array must not change between
-  // validation and the asynchronous handle-relative opens.
   const segs: Segs | null = Array.isArray(segments)
     ? Object.freeze(Array.from(segments))
     : null;
@@ -332,11 +299,7 @@ export async function readConfinedTranscriptUtf8(
     const st1 = await track(() => h.stat({ bigint: true }));
     const ok1 = !!st1 && okLeaf(st1, max) && st1.dev === st0.dev;
     if (!ok1 || st1.ino !== st0.ino || st1.size !== BigInt(total)) return null;
-    // Append-only transcripts may grow mid-read; a shrink means truncation.
     if (st1.size < st0.size) return null;
-    // nlink === 1 on the handle alone races an unlink-after-open of an
-    // in-root hard link, and kept handles alone race a rename of a directory
-    // out of the root. Re-prove membership by name before returning bytes.
     if (!(await chainStillNamed(track, statAt, dirs, segs, st1))) return null;
     return Buffer.concat(chunks, total).toString('utf8');
   });

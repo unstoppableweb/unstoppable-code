@@ -1,7 +1,6 @@
 import { constants } from 'node:fs';
 import { lstat, mkdir, open } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
-import { ORCHESTRATOR_LABEL } from '@canopy/protocol';
 import { MAX_ARCHIVE_RETENTION_DAYS } from '@canopy/protocol/archive-retention';
 import { APP_ADVISOR_PROJECT_ID } from '@canopy/protocol/chat-targets';
 import { catalogContentRevision } from '../catalog';
@@ -55,7 +54,6 @@ function resolveAutoArchiveDays(
     : null;
 }
 
-/** Normalizes `settings.json` identically to Electron main's `normalizeSettings`. */
 export function normalizeAppAdvisorWorkspaceSettings(
   value: unknown,
 ): AppAdvisorWorkspaceSettings {
@@ -89,33 +87,20 @@ export function normalizeAppAdvisorWorkspaceSettings(
 }
 
 export interface AppAdvisorSettingsStoreOptions {
-  /** Canonical daemon data root. */
   readonly dataRoot: string;
-  /** Host platform supplied by `PlatformServices.os`; defaults to `'linux'`. */
   readonly platform?: NodeJS.Platform;
-  /** Directory flush callback; defaults to platform `syncDirectory`. */
   readonly syncDirectory?: (directoryPath: string) => Promise<void>;
-  /** Best-effort warning sink for non-fatal directory flush failures. */
   readonly warn?: (message: string, error?: unknown) => void;
-  /**
-   * Stamps `lastTouchedAt` on every live Work Entry in `app-advisor` when a
-   * save turns Auto Delete from off to on (matching `touchAllWorkspaceTargets`).
-   * `options.assertCanCommit` runs inside the registry transaction after lock
-   * acquisition and at rename (including Windows retries) so an expired or
-   * cancelled request never mutates `work-entries.json`.
-   */
   readonly touchAllWorkEntries: (
     touchedAt: string,
     options?: { readonly assertCanCommit?: () => void },
   ) => Promise<void>;
-  /** Optional clock seam for deterministic baseline timestamps in tests. */
   readonly now?: () => number;
 }
 
 export interface AppAdvisorSettingsStore {
   readonly settingsFilePath: string;
   read(): Promise<AppAdvisorWorkspaceSettings>;
-  /** Serialize retention with settings saves so a newer interval cannot overtake the sweep. */
   load<T>(
     apply: (current: AppAdvisorWorkspaceSettings) => Promise<T>,
   ): Promise<T>;
@@ -125,10 +110,6 @@ export interface AppAdvisorSettingsStore {
   ): Promise<AppAdvisorWorkspaceSettings>;
 }
 
-/**
- * Single-writer store for `<data>/app-workspaces/app-advisor/settings.json`
- * (`app_advisor_settings`, CAN-9910).
- */
 export function createAppAdvisorSettingsStore(
   options: AppAdvisorSettingsStoreOptions,
 ): AppAdvisorSettingsStore {
@@ -145,12 +126,12 @@ export function createAppAdvisorSettingsStore(
       const linkInfo = await lstat(settingsFilePath);
       if (linkInfo.isSymbolicLink()) {
         throw new UnsupportedInstructionLayoutError(
-          `The ${ORCHESTRATOR_LABEL} settings file must not be a symbolic link.`,
+          'The settings file must not be a symbolic link.',
         );
       }
       if (!linkInfo.isFile()) {
         throw new UnsupportedInstructionLayoutError(
-          `The ${ORCHESTRATOR_LABEL} settings path must be a regular file.`,
+          'The settings path must be a regular file.',
         );
       }
       const handle = await open(
@@ -162,7 +143,7 @@ export function createAppAdvisorSettingsStore(
         const info = await handle.stat();
         if (!info.isFile()) {
           throw new UnsupportedInstructionLayoutError(
-            `The ${ORCHESTRATOR_LABEL} settings path must be a regular file.`,
+            'The settings path must be a regular file.',
           );
         }
         raw = await handle.readFile('utf8');
@@ -179,7 +160,7 @@ export function createAppAdvisorSettingsStore(
       }
       if (isErrnoException(error) && error.code === 'ELOOP') {
         throw new UnsupportedInstructionLayoutError(
-          `The ${ORCHESTRATOR_LABEL} settings file must not be a symbolic link.`,
+          'The settings file must not be a symbolic link.',
         );
       }
       throw error;

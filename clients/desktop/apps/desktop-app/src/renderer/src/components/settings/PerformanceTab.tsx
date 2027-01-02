@@ -59,39 +59,11 @@ const DIAGNOSTICS_TEST_ID = 'settings-tab-advanced-diagnostics';
 const SAVE_ERROR_MESSAGE = "Couldn't save this setting.";
 const LOAD_ERROR_MESSAGE = "Couldn't load these settings.";
 const MAX_ACTIVE_LIMIT = 100;
-/** The memory thresholds, in whole GiB as the fields take them. */
 const MIN_MEMORY_THRESHOLD_GIB = 1;
 const MAX_MEMORY_THRESHOLD_GIB = 1024;
 
 function bytesToWholeGib(bytes: number): number {
   return Math.max(MIN_MEMORY_THRESHOLD_GIB, Math.round(bytes / BYTES_PER_GIB));
-}
-
-/** A dependent on/off setting under its parent row. */
-function SwitchSubRow({
-  checked,
-  label,
-  description,
-  testId,
-  onChange,
-}: Omit<SwitchRowProps, 'children'>): JSX.Element {
-  const id = useId();
-  return (
-    <SettingsSubRow
-      label={label}
-      htmlFor={id}
-      description={description}
-      control={
-        <ToggleSwitch
-          id={id}
-          checked={checked}
-          label={label}
-          onChange={onChange}
-          dataTestId={testId}
-        />
-      }
-    />
-  );
 }
 
 interface MemoryThresholdSubRowProps {
@@ -104,12 +76,6 @@ interface MemoryThresholdSubRowProps {
   readonly onCommit: (bytes: number) => void;
 }
 
-/**
- * One memory threshold under the pause switch, in GiB (Hassan and Tommy,
- * 2026-11-30: the redesign had left them at their defaults, so a large
- * machine paused new work it could have run, with no way to raise the
- * limit).
- */
 function MemoryThresholdSubRow({
   label,
   description,
@@ -149,7 +115,6 @@ function viewForScrollTarget(target: string | undefined): AdvancedView | null {
   return DIAGNOSTICS_SCROLL_TARGETS.has(target) ? 'diagnostics' : 'tab';
 }
 
-/** The nearest scrolling ancestor of the element with this test id. */
 function scrollerOf(testId: string): HTMLElement | null {
   const page = document.querySelector(`[data-testid="${testId}"]`);
   for (
@@ -169,11 +134,9 @@ interface SwitchRowProps {
   readonly description: string;
   readonly testId: string;
   readonly onChange: (checked: boolean) => void;
-  /** Dependent settings, as sub-rows under the switch. */
   readonly children?: ReactNode;
 }
 
-/** One on/off setting: a switch on the row's trailing edge. */
 function SwitchRow({
   checked,
   label,
@@ -213,7 +176,6 @@ interface NumberRowProps {
   readonly onCommit: (value: number | null) => void;
 }
 
-/** A whole-number setting in the short field, saved when the field is left. */
 function NumberRow({
   label,
   description,
@@ -245,26 +207,10 @@ function NumberRow({
   );
 }
 
-/**
- * Settings › Advanced (redesign 2026-11-23): how much work runs at once and
- * how the app behaves on this computer, then one Diagnostics row that opens
- * the status and debugging tools. Every change saves at once.
- *
- * Merged here: the two "Limit active…" switches and their maximums (an empty
- * field is no limit), the Claude and Codex idle timeouts (one value), and the
- * memory guard's switch (its thresholds and idle-timeout bypass use their
- * defaults; the thresholds and the bypass came back as sub-rows on
- * 2026-11-30, since every setting the old Performance tab had must stay
- * available). Moved here: shell integration and log retention from General,
- * RTK from Models. Agent and MCP settings whose planned homes do not exist
- * yet wait in their own sections below.
- */
 export function PerformanceTab(): JSX.Element {
   const [prefs, setPrefs] = useState<PreferencesData | null>(null);
   const [loadFailed, setLoadFailed] = useState(false);
   const [saveError, setSaveError] = useState<InlineFailure | null>(null);
-  // Main turns memory diagnostics on only when the save commits, so a report
-  // requested before then would be refused as disabled.
   const [pendingMemoryDiagnosticsSaves, setPendingMemoryDiagnosticsSaves] =
     useState(0);
   const setWorktreeSummaryEnabled = useActivityStore(
@@ -276,13 +222,10 @@ export function PerformanceTab(): JSX.Element {
   const [view, setView] = useState<AdvancedView>(
     () => viewForScrollTarget(scrollTarget) ?? 'tab',
   );
-  // A search or deep link to a control opens the view that holds it.
   useEffect(() => {
     const next = viewForScrollTarget(scrollTarget);
     if (next !== null) setView(next);
   }, [scrollTarget]);
-  // Each view opens at its top: the Diagnostics row sits at the bottom of a
-  // long page, and the views share the Settings scroller.
   const firstView = useRef(true);
   useLayoutEffect(() => {
     if (firstView.current) {
@@ -401,7 +344,6 @@ export function PerformanceTab(): JSX.Element {
   }
 
   const saveErrorBanner = (
-    // Last, so a failed save never shifts the control just used.
     <DesktopErrorBanner
       errorSource="settings-advanced-save-error"
       className=""
@@ -467,57 +409,25 @@ export function PerformanceTab(): JSX.Element {
             }}
           />
           <SwitchRow
-            checked={prefs.memoryPressureGuardEnabled}
+            checked={prefs.memoryHoldEnabled}
             label="Pause new work when memory is low"
-            description="Stop new chat turns and workflow runs from starting until memory frees up."
-            testId="settings-memory-pressure-guard-enabled"
+            description="New chats, queued messages and scheduled runs wait while memory is high, then start on their own. Running chats keep going."
+            testId="settings-memory-hold-enabled"
             onChange={(next): void => {
-              void save({ memoryPressureGuardEnabled: next });
+              void save({ memoryHoldEnabled: next });
             }}
-          >
-            {/* The thresholds apply whether or not new work pauses: the
-                warning and the resource monitor use them too. The warning
-                stays at least 1 GiB under the pause point. */}
-            <MemoryThresholdSubRow
-              label="Warn at"
-              description="GiB of memory in use."
-              valueBytes={prefs.memoryPressureWarningThresholdBytes}
-              min={MIN_MEMORY_THRESHOLD_GIB}
-              max={
-                bytesToWholeGib(prefs.memoryPressureCriticalThresholdBytes) - 1
-              }
-              testId="settings-memory-pressure-warning-gib"
-              onCommit={(bytes): void => {
-                void save({ memoryPressureWarningThresholdBytes: bytes });
-              }}
-            />
-            <MemoryThresholdSubRow
-              label="Pause at"
-              description="GiB of memory in use."
-              valueBytes={prefs.memoryPressureCriticalThresholdBytes}
-              min={
-                bytesToWholeGib(prefs.memoryPressureWarningThresholdBytes) + 1
-              }
-              max={MAX_MEMORY_THRESHOLD_GIB}
-              testId="settings-memory-pressure-critical-gib"
-              onCommit={(bytes): void => {
-                void save({ memoryPressureCriticalThresholdBytes: bytes });
-              }}
-            />
-            <SwitchSubRow
-              checked={
-                prefs.bypassCodexAppServerIdleTimeoutUnderCriticalPressure
-              }
-              label="Close idle Codex servers early at the pause point"
-              description="Frees memory sooner instead of waiting for the idle timeout."
-              testId="settings-bypass-codex-idle-timeout-under-critical-pressure"
-              onChange={(next): void => {
-                void save({
-                  bypassCodexAppServerIdleTimeoutUnderCriticalPressure: next,
-                });
-              }}
-            />
-          </SwitchRow>
+          />
+          <SwitchRow
+            checked={prefs.bypassCodexAppServerIdleTimeoutUnderCriticalPressure}
+            label="Close idle Codex servers early when memory is high"
+            description="Frees memory sooner instead of waiting for the idle timeout. Memory counts as high at the High at amount under Resource monitor."
+            testId="settings-bypass-codex-idle-timeout-under-critical-pressure"
+            onChange={(next): void => {
+              void save({
+                bypassCodexAppServerIdleTimeoutUnderCriticalPressure: next,
+              });
+            }}
+          />
         </SettingsGroup>
       </SettingsSection>
 
@@ -543,11 +453,36 @@ export function PerformanceTab(): JSX.Element {
             onChange={(next): void => {
               void save({ showDiagnosticsPill: next }, emitPreferencesUpdated);
             }}
-          />
+          >
+            <MemoryThresholdSubRow
+              label="Warn at"
+              description="GiB of memory in use. The resource monitor shows a warning."
+              valueBytes={prefs.memoryPressureWarningThresholdBytes}
+              min={MIN_MEMORY_THRESHOLD_GIB}
+              max={
+                bytesToWholeGib(prefs.memoryPressureCriticalThresholdBytes) - 1
+              }
+              testId="settings-memory-pressure-warning-gib"
+              onCommit={(bytes): void => {
+                void save({ memoryPressureWarningThresholdBytes: bytes });
+              }}
+            />
+            <MemoryThresholdSubRow
+              label="High at"
+              description="GiB of memory in use. The resource monitor shows memory as high, and idle Codex servers can close early."
+              valueBytes={prefs.memoryPressureCriticalThresholdBytes}
+              min={
+                bytesToWholeGib(prefs.memoryPressureWarningThresholdBytes) + 1
+              }
+              max={MAX_MEMORY_THRESHOLD_GIB}
+              testId="settings-memory-pressure-critical-gib"
+              onCommit={(bytes): void => {
+                void save({ memoryPressureCriticalThresholdBytes: bytes });
+              }}
+            />
+          </SwitchRow>
           <SwitchRow
             checked={prefs.rtkEnabled}
-            // RTK is the bundled helper that does the rewriting; the row
-            // names what the person gets from it.
             label="Shorter command output"
             description="Rewrites shell commands in Claude and Cursor chats so they print less, which saves tokens."
             testId="settings-rtk-enabled"

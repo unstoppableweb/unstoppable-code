@@ -12,23 +12,17 @@ import { createHash } from 'node:crypto';
 import os from 'node:os';
 import path from 'node:path';
 import { expect, test } from '@playwright/test';
-import { CanopyAppDriver, revealRowActions } from './canopyApp.mjs';
+import {
+  CanopyAppDriver,
+  clickRowAction,
+  revealRowActions,
+} from './canopyApp.mjs';
 import { seedDemoWorkspaces } from './demoWorkspaces.mjs';
 import { closeCanopy, launchCanopy } from './launchCanopy.mjs';
 import { seedWorktreeChat } from './seeders/index.mjs';
 import { exerciseWorktreeNameReuse } from './worktreeNameReuse.mjs';
 import { seededWorktreeIdentity } from './seededWorktreeIdentity.mjs';
 
-// Boundary: worktree:archive, the current core.worktree.archive compatibility path.
-// Golden: archiving a worktree removes it for good. A late chat flush cannot
-// recreate its sidecars, a pre-teardown reload cannot resurrect its row, and a
-// failed teardown leaves it in place with the removal control usable again.
-//
-// Seed: a demo workspace with a default `demo-main` worktree. The deletion
-// fence tests use an E2E-only cleanup checkpoint to place a real renderer
-// flush or reload inside cleanup.
-
-// Linux tolerates device-only drift only with a real birth time; the fixtures live under tmpdir.
 const toleratesDeviceDrift =
   process.platform === 'darwin' ||
   (process.platform === 'linux' && statSync(os.tmpdir()).birthtimeMs !== 0);
@@ -44,7 +38,6 @@ test('Finish qualifies historical nonempty metadata after device renumbering', a
       path.join(os.tmpdir(), 'canopy-finish-identity-'),
     );
     seedDemoWorkspaces({ userDataDir, apps: ['ts-pnpm-vite'] });
-    // IPC names the worktree by its ID; its metadata stays under its name.
     const { id: worktreeId } = seededWorktreeIdentity(
       userDataDir,
       WORKSPACE_ID,
@@ -95,7 +88,6 @@ test('Finish qualifies historical nonempty metadata after device renumbering', a
       return fields.join(':');
     };
     const observed = lstatSync(metadata);
-    // Negative metadata cases must reach the metadata guard, not fail at the project guard.
     if (change === 'device')
       record.directoryIdentity = mutate(record.directoryIdentity);
     record.ownedPaths = record.ownedPaths.filter(
@@ -188,8 +180,6 @@ for (const action of ['keep', 'discard', 'aside-discard', 'retained-discard']) {
         path.join(os.tmpdir(), 'canopy-recorded-identity-'),
       );
       seedDemoWorkspaces({ userDataDir, apps: ['ts-pnpm-vite'] });
-      // A listed worktree is named by its ID; a retained archive by the
-      // container ID it was archived under, its old name.
       const worktreeId =
         action === 'retained-discard'
           ? WORKTREE_BRANCH
@@ -228,7 +218,6 @@ for (const action of ['keep', 'discard', 'aside-discard', 'retained-discard']) {
             checkout: entry.retained.checkout,
           };
           if (identityChange === 'exact') control = verdict;
-          // Keep binds project/staged evidence; explicit Discard independently binds the checkout.
           expect(entry.actions.discard.eligible).toBe(
             accepted || ['project', 'staged'].includes(scenario.identityScope),
           );
@@ -407,7 +396,6 @@ test('shared rail stays current during continuous snapshot invalidations', async
         return snapshot;
       };
       globalThis.__restoreRailFreshness?.();
-      // Electron has no public handler getter; retain real captures, delaying only replies.
       const original = ipcMain._invokeHandlers.get(channel);
       if (!original) throw new Error('Missing snapshot handler');
       const wrapped = (event, ...args) =>
@@ -444,8 +432,6 @@ test('shared rail stays current during continuous snapshot invalidations', async
     await expect
       .poll(() => window.evaluate(() => window.__railFreshness.stales))
       .toBeGreaterThanOrEqual(2);
-    // Recovery also queries this channel on staleness, so total invokes cannot
-    // attribute the rail's bounded rate; scratch coverage owns that assertion.
     for (let revision = 1; revision <= 3; revision += 1) {
       const stales = await window.evaluate(() => window.__railFreshness.stales);
       await setLabel(revision);
@@ -466,7 +452,6 @@ test('shared rail stays current during continuous snapshot invalidations', async
       window.__railFreshness.running = false;
       await window.api.invalidateDesktopSessionSnapshot();
     });
-    // The final stale signal must still refresh the rail after the stream stops.
     await expect(row).toContainText('Snapshot revision 4', { timeout: 5_000 });
     const errors = await window.evaluate(() => window.__railFreshness.errors);
     expect(errors).toEqual([]);
@@ -487,11 +472,6 @@ test('shared rail stays current during continuous snapshot invalidations', async
   }
 });
 
-/**
- * Whether main's desktop session snapshot lists the worktree. The portal
- * overview is built by the same enumerator, so this is what a paired browser
- * would be shown.
- */
 async function sessionSnapshotListsWorktree(window, workspaceId, worktreeName) {
   return window.evaluate(
     async ({ workspaceId, worktreeName }) => {
@@ -506,7 +486,6 @@ async function sessionSnapshotListsWorktree(window, workspaceId, worktreeName) {
   );
 }
 
-/** The persisted rows' names: a version 2 row's displayName, a version 1 row's id. */
 function persistedWorktreeNames(userDataDir, workspaceId) {
   return JSON.parse(
     readFileSync(
@@ -595,16 +574,8 @@ test.describe('worktree archive', () => {
       const row = window.locator(
         `[data-testid="worktree-row"][data-branch="${WORKTREE_BRANCH}"]`,
       );
-      const archiveButton = await revealRowActions(
-        window,
-        row.getByTestId('worktree-archive-button'),
-      );
-      await archiveButton.click();
+      await clickRowAction(window, row.getByTestId('worktree-archive-button'));
 
-      // Cleanup has removed the live sidecar but is paused before metadata
-      // teardown, so this renderer request is guaranteed to arrive while the
-      // scope-deletion fence is held. Before the fence fix, it recreated the
-      // just-deleted chat files.
       await expect
         .poll(() => existsSync(nativeScopePath), { timeout: 30_000 })
         .toBe(false);
@@ -615,7 +586,7 @@ test.describe('worktree archive', () => {
           },
           { projectId: WORKSPACE_ID, worktreeId: WORKTREE_BRANCH },
         ),
-      ).rejects.toThrow('Chat state repository is draining');
+      ).rejects.toThrow('The chat scope is being deleted.');
 
       await expect(row).toHaveCount(0, { timeout: 30_000 });
       await expect
@@ -676,17 +647,9 @@ test.describe('worktree archive', () => {
       await window.evaluate(() =>
         window.__canopyProjectsTestApi.waitForHeldLoad(),
       );
-      const archiveButton = await revealRowActions(
-        window,
-        row.getByTestId('worktree-archive-button'),
-      );
-      await archiveButton.click();
+      await clickRowAction(window, row.getByTestId('worktree-archive-button'));
       await expect(row).toContainText(/teardown/i);
       await expect(row).toHaveCount(0, { timeout: 30_000 });
-      // The sidebar hid the row optimistically; main must agree for as long as
-      // the removal runs, or a paired browser keeps a row the desktop dropped.
-      // The cleanup fence keeps the row persisted, so this reads the
-      // removal-pending mark and not the finished archive.
       await expect
         .poll(
           () => sessionSnapshotListsWorktree(window, workspace.id, 'demo-main'),
@@ -699,8 +662,6 @@ test.describe('worktree archive', () => {
       await window.evaluate(() =>
         window.__canopyProjectsTestApi.releaseHeldLoad(),
       );
-      // The response was read while the worktree existed. It must not resurrect
-      // the row during the real backend's deliberately held cleanup phase.
       expect(await row.count()).toBe(0);
       await expect
         .poll(
@@ -761,10 +722,6 @@ test.describe('worktree archive', () => {
         row.getByTestId('worktree-archive-button'),
       );
       await expect(archiveButton).toBeVisible();
-      // While removal cannot run (teardown in flight), the button is REMOVED
-      // from the hover rail rather than rendered greyed out. Observe the DOM
-      // before triggering the async action so the short-lived removal window
-      // cannot be missed by Playwright's next poll.
       const transition = await archiveButton.evaluate(
         (button) =>
           new Promise((resolve, reject) => {
@@ -800,15 +757,9 @@ test.describe('worktree archive', () => {
       await expect(
         window.getByRole('dialog', { name: 'Teardown failed' }),
       ).toBeVisible({ timeout: 15_000 });
-      // After the failure the action renders again (the failure dialog is
-      // still up, so assert DOM presence rather than hover-revealed
-      // visibility — hover would be intercepted by the dialog).
       await expect(archiveButton).toHaveCount(1, { timeout: 15_000 });
       await expect(archiveButton).toBeEnabled();
       await expect(row).toBeVisible();
-      // The teardown script runs in the renderer before the archive request,
-      // so a failed teardown never starts a removal in main: the snapshot
-      // keeps the row the sidebar is still showing.
       expect(
         await sessionSnapshotListsWorktree(window, workspace.id, 'demo-main'),
       ).toBe(true);
@@ -833,8 +784,6 @@ test.describe('worktree archive', () => {
   });
 });
 
-// Exercises the work-entries:delete compatibility boundary through its real
-// desktop control, durable archive, and restore flow (not just chat cleanup).
 test('work-entries:delete and archived-containers:restore retain the standalone transcript', async () => {
   const userDataDir = mkdtempSync(path.join(os.tmpdir(), 'canopy-we-'));
   seedChatsSectionFixture(userDataDir, { worktreeCount: 0, chatEntryCount: 1 });
@@ -893,11 +842,26 @@ test('work-entries:delete and archived-containers:restore retain the standalone 
     await window
       .getByTestId(`sidebar-cowork-project-${projectId}-archived-link`)
       .click();
-    // The chat project's More page: Open is in the card's actions menu.
+    const storageManifest = path.join(
+      workspaceRoot,
+      'archived-containers',
+      entryId,
+      'chat-storage-manifests',
+      `${entryId}.json`,
+    );
+    const storageManifestText = readFileSync(storageManifest, 'utf8');
+    writeFileSync(storageManifest, '{');
     await window.getByTestId(`more-worktrees-actions-${entryId}`).click();
     await window.getByTestId(`more-worktrees-open-action-${entryId}`).click();
     const viewer = window.getByTestId('cowork-archive-overlay');
     await expect(viewer).toBeVisible();
+    await expect(viewer.getByRole('alert')).toBeVisible();
+    await expect(viewer.getByTestId('archived-chats-empty')).toHaveCount(0);
+    writeFileSync(storageManifest, storageManifestText);
+    await viewer.getByRole('button', { name: 'Try again' }).click();
+    await expect(
+      viewer.getByTestId(`archived-chat-row-${chatId}`),
+    ).toBeVisible();
     await viewer.getByTestId('archived-restore').click();
     await expect(viewer).toHaveCount(0);
     const destination = await window.evaluate(
@@ -923,9 +887,6 @@ test('work-entries:delete and archived-containers:restore retain the standalone 
   }
 });
 
-// CAN-6390 boundaries: work-entry-auto-delete:list replays Auto Delete attention;
-// auto-archive:completed must never announce a refusal as successful removal.
-// startAutoArchiveScheduler and startWorkEntryAutoDeleteScheduler share that outcome.
 test('background removal attention remains reviewable across restart without another popup', async () => {
   const userDataDir = mkdtempSync(
     path.join(os.tmpdir(), 'canopy-auto-delete-attention-'),
@@ -1005,7 +966,6 @@ test('background removal attention remains reviewable across restart without ano
   }
 });
 
-// CAN-6389: the real main refusal reaches the shared host only after rollback.
 test('a stopped removal opens recovery without finalizing the worktree', async () => {
   const { seedWorktreeRecoveryFixture } =
     await import('./seeders/worktreeRecoveryFixture.mjs');
@@ -1022,9 +982,7 @@ test('a stopped removal opens recovery without finalizing the worktree', async (
       .locator('[data-testid="worktree-row"][data-worktree-name="demo-main"]')
       .first();
     await expect(row).toBeVisible();
-    await (
-      await revealRowActions(window, row.getByTestId('worktree-archive-button'))
-    ).click();
+    await clickRowAction(window, row.getByTestId('worktree-archive-button'));
     const recovery = window.getByTestId('worktree-recovery-dialog');
     await expect(recovery).toBeVisible();
     await expect(recovery).toBeFocused();

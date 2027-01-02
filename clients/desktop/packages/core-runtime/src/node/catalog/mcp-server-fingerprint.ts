@@ -1,8 +1,7 @@
-// Compatibility subpath; catalog hashing has one implementation.
 export {
   computeMcpAccountConnectionRevision,
   computeMcpToolsSourceFingerprint,
-  type ComputeMcpToolsSourceFingerprintInput,
+  withoutLegacyMcpToolsCacheEntries,
   type FindMcpAccountConnection,
   type McpAccountConnectionLookupTarget,
   type McpToolsSourceFingerprintAccountConnection,

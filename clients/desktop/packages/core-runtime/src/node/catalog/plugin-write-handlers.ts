@@ -19,6 +19,7 @@ import type {
 } from '../../runtime/types';
 import type {
   CoreCatalogPluginWriteHost,
+  PluginWriteExternalInstallHostRequest,
   PluginWriteOperationRef,
   PluginWriteOriginatingCaller,
 } from './plugin-write-host';
@@ -45,28 +46,12 @@ export type CoreCatalogPluginWriteHandlers =
   >;
 
 export interface CoreCatalogPluginWriteHandlerOptions {
-  /**
-   * Single-writer host that executes validated plugin/marketplace writes,
-   * scoped per operation (CAN-9911 T06 D2): only the methods it carries are
-   * attached. An operation whose method is absent (or every operation, with
-   * no host) still validates inputs and security invariants first, then
-   * refuses `capability_unavailable` with
-   * `core.catalog.pluginWrite.hostUnattached` before any side effect.
-   */
   readonly host?: Partial<CoreCatalogPluginWriteHost>;
-  /** Optional DNS lookup override for deterministic SSRF tests. */
   readonly dnsLookup?: PluginDnsLookup;
-  /** Maximum retained in-memory keyed idempotency entries. */
-  readonly maxIdempotencyEntries?: number;
-  /**
-   * Trusted build display name for protected-marketplace refusals, so they
-   * read the same as Electron main's. Supplied by daemon composition, never a
-   * peer.
-   */
   readonly productName?: string;
 }
 
-const DEFAULT_MAX_IDEMPOTENCY_ENTRIES = 512;
+const MAX_IDEMPOTENCY_ENTRIES = 512;
 const NEVER: CanopyRetryDirective = { kind: 'never' };
 
 function fail(
@@ -99,7 +84,6 @@ function invalidRequest(
   });
 }
 
-/** Refuses a write to a managed marketplace with the same rule main's in-process path uses. */
 function refuseProtectedMarketplace(
   id: string,
   write: 'remove' | 'update',
@@ -123,7 +107,6 @@ function hostUnattached(): CanopyOperationError {
 
 const WINDOW_CLIENT_INSTANCE = /^electron-web-contents:[1-9][0-9]{0,9}$/u;
 const BRIDGE_CLIENT_INSTANCE = /^remote-bridge:[1-9][0-9]{0,9}$/u;
-/** Printable ASCII without spaces: what a pairing mints as a device ID. */
 const DEVICE_ID = /^[\x21-\x7e]{1,256}$/u;
 const REMOTE_DEVICE_PRINCIPAL_PREFIX = 'remote-device:';
 
@@ -133,17 +116,6 @@ function originRejected(message: string): CanopyOperationError {
   });
 }
 
-/**
- * Resolves the wire `origin` of a caller-dependent plugin write (CAN-9911)
- * into the caller the host attributes the effect to, or declines pre-effect.
- * Only main's desktop session may relay an origin: the required grant already
- * limits these writes to the launching desktop's proven peer, and a session
- * that is itself a remote device, or not a desktop session, asserts nobody
- * else. A window origin names one of main's windows; a remote device origin
- * names a paired device on a bridge. `remote`, where the operation takes it,
- * must agree with the origin's kind, so a window can never be passed off as
- * a remote device (or the reverse) to change the install gate.
- */
 function resolveOrigin(
   origin: CatalogPluginInstallExternalParams['origin'],
   context: CanopyHandlerContext,
@@ -209,18 +181,12 @@ function canonicalJson(value: unknown): string {
   }
   const entries = Object.entries(value)
     .filter(([, entry]) => entry !== undefined)
-    // Code-unit order, not `localeCompare`: the fingerprint must not depend on
-    // the daemon's locale.
     .sort(([left], [right]) => (left < right ? -1 : left > right ? 1 : 0));
   return `{${entries
     .map(([key, entry]) => `${JSON.stringify(key)}:${canonicalJson(entry)}`)
     .join(',')}}`;
 }
 
-/**
- * The write a key names. `revision` only picks the reply's shape (CAN-9911
- * T07), so a same-key retry at another revision replays the same write.
- */
 function fingerprintParams(params: Record<string, unknown>): string {
   const withoutMeta: Record<string, unknown> = {};
   for (const [key, value] of Object.entries(params)) {
@@ -254,7 +220,6 @@ function createSerializedQueue(): <T>(task: () => Promise<T>) => Promise<T> {
   };
 }
 
-/** The write's progress key: its idempotency key, under its caller principal. */
 function operationRef(
   params: { readonly _meta: { readonly idempotencyKey: string } },
   context: CanopyHandlerContext,
@@ -268,14 +233,6 @@ function operationRef(
 type MarketplaceRowOperation =
   keyof typeof CATALOG_PLUGIN_MARKETPLACE_REVISION1_RESULT_SCHEMAS;
 
-/**
- * The reply a marketplace write's caller can read (protocol rule 5, CAN-9911
- * T07). A revision-2 caller gets the reply as committed. Any other caller
- * reads version 1, which bounds each row field at 32 KiB, so it gets the
- * whole reply only when version 1 accepts it. Otherwise the write has already
- * committed, so it gets the outcome without the rows instead of a reply it
- * would reject; it re-reads the catalog for them.
- */
 function marketplaceReply<T>(
   operation: MarketplaceRowOperation,
   revision: number | undefined,
@@ -313,7 +270,6 @@ function validateOrThrow<T>(fn: () => T): T {
   }
 }
 
-/** The checks an install or Try again applies to the item it names. */
 function validateHarnessItem(
   item:
     | { readonly kind: 'plugin'; marketplaceId: string; pluginName: string }
@@ -334,9 +290,6 @@ export function createCoreCatalogPluginWriteHandlers(
   options: CoreCatalogPluginWriteHandlerOptions = {},
 ): CoreCatalogPluginWriteHandlers {
   const enqueue = createSerializedQueue();
-  const maxEntries =
-    options.maxIdempotencyEntries ?? DEFAULT_MAX_IDEMPOTENCY_ENTRIES;
-  /** True when every named host method is attached. */
   const attached = (
     methods: readonly (keyof CoreCatalogPluginWriteHost)[],
   ): boolean =>
@@ -351,11 +304,9 @@ export function createCoreCatalogPluginWriteHandlers(
     const remember = (key: string, entry: RecordedOutcome<T>): void => {
       receipts.delete(key);
       receipts.set(key, entry);
-      if (receipts.size <= maxEntries) return;
-      // Evict oldest settled receipts only: dropping a `pending` one would let
-      // a same-key retry start a second concurrent write.
+      if (receipts.size <= MAX_IDEMPOTENCY_ENTRIES) return;
       for (const [candidate, recorded] of receipts) {
-        if (receipts.size <= maxEntries) break;
+        if (receipts.size <= MAX_IDEMPOTENCY_ENTRIES) break;
         if (recorded.status !== 'pending') receipts.delete(candidate);
       }
     };
@@ -389,23 +340,17 @@ export function createCoreCatalogPluginWriteHandlers(
         if (existing.status === 'rejected') {
           throw existing.error;
         }
-        // Resolved: replay the recorded outcome, even when it is `undefined`.
         return existing.value;
       }
       const { signal } = context;
       if (signal.aborted) throw canopyCancelledError();
       remember(receiptKey, { fingerprint, status: 'pending' });
-      // A call cancelled while it waits for an earlier write settles at once
-      // and never starts its own; one that has started finishes and records
-      // its outcome, so the host is never left with half a write.
       let started = false;
       const queued = enqueue(async () => {
         if (signal.aborted) throw canopyCancelledError();
         started = true;
-        // From here a cancel is answered as outcome unknown, not `cancelled`.
         context.markDispatched?.();
         try {
-          // Every method `execute` calls was checked above.
           const value = await execute(host as CoreCatalogPluginWriteHost);
           remember(receiptKey, { fingerprint, status: 'resolved', value });
           return value;
@@ -425,7 +370,6 @@ export function createCoreCatalogPluginWriteHandlers(
       return new Promise<T>((resolve, reject) => {
         const onAbort = (): void => {
           if (started) return;
-          // Frees the key: the skipped write records nothing.
           receipts.delete(receiptKey);
           reject(canopyCancelledError());
         };
@@ -569,12 +513,6 @@ export function createCoreCatalogPluginWriteHandlers(
       if (!params.remote && params.sourceUrl.trim() === '') {
         throw invalidRequest('External plugin install requires a sourceUrl.');
       }
-      // Defense-in-depth when no host is attached yet: a remote caller naming
-      // a non-empty URL that already violates the public-HTTPS / SSRF allowlist
-      // is refused immediately before falling through. Intentional and
-      // temporary: without a host the stored source cannot be read, so this
-      // fixed refusal can differ from the in-process MISMATCH text. With a
-      // host attached it is skipped and the stored-source gate below runs.
       if (
         !attached(['installExternalPlugin', 'readStoredPluginSource']) &&
         params.remote &&
@@ -589,92 +527,11 @@ export function createCoreCatalogPluginWriteHandlers(
         }
       }
       return runInstallExternal(params, context, async (host) => {
-        if (!params.remote) {
-          return host.installExternalPlugin({
-            marketplaceId,
-            pluginName,
-            sourceUrl: params.sourceUrl,
-            remote: false,
-            ...(params.asCompanion !== undefined
-              ? { asCompanion: params.asCompanion }
-              : {}),
-            origin,
-          });
-        }
-        // Remote principal gate (CAN-5764, CAN-7082, CAN-7442):
-        // Never clone caller-supplied URL directly; verify against stored
-        // source, pass public-HTTPS/SSRF check, disable redirects, and
-        // scrub credentials from any failure message.
-        //
-        // Invariant: `params.remote` is trusted because these writes require
-        // the dedicated `core.catalog.pluginWrite.local` grant (never the
-        // shared `core.catalog.write`), which the daemon grants only to the
-        // launching desktop's proven peer; it derives `remote` and `origin`
-        // from the bridge or main's import policy, never from a renderer, and
-        // `resolveOrigin` has checked that the two agree.
-        //
-        // Known limit (same as the in-process gate): the SSRF lookup and git's
-        // own resolution are separate, so DNS rebinding between them is not
-        // prevented here; `disableRedirects` and the https-only rule bound it.
-        const stored = await host.readStoredPluginSource(
-          marketplaceId,
-          pluginName,
-        );
-        const credentialFree = (value: string): string =>
-          host.credentialFreeGitUrl
-            ? host.credentialFreeGitUrl(value)
-            : stripUrlCredentialsForRemote(value);
-        if (
-          stored === undefined ||
-          (params.sourceUrl !== '' &&
-            params.sourceUrl !== stored &&
-            params.sourceUrl !== credentialFree(stored))
-        ) {
-          return { success: false, error: REMOTE_PLUGIN_SOURCE_MISMATCH };
-        }
-        const refusal = await restrictedPluginSourceRefusal(
-          stored,
+        return installCheckedExternalPlugin(
+          host,
+          { ...params, marketplaceId, pluginName, origin },
           options.dnsLookup,
         );
-        if (refusal !== undefined) {
-          return { success: false, error: refusal };
-        }
-        const result = await host.installExternalPlugin({
-          marketplaceId,
-          pluginName,
-          sourceUrl: stored,
-          remote: true,
-          ...(params.asCompanion !== undefined
-            ? { asCompanion: params.asCompanion }
-            : {}),
-          disableRedirects: true,
-          origin,
-        });
-        if (result.error === undefined) return result;
-        const scrub = (text: string, url: string): string =>
-          host.scrubRemoteErrorText
-            ? host.scrubRemoteErrorText(text, url)
-            : text.split(url).join(credentialFree(url));
-        const hasCredentialOrAt =
-          stored.includes('@') || credentialFree(stored) !== stored;
-        if (!hasCredentialOrAt) {
-          return { ...result, error: scrub(result.error, stored) };
-        }
-        const reason = remoteInstallFailureReason(result.error);
-        host.logRemoteCredentialedFailure?.({
-          marketplaceId,
-          pluginName,
-          reason,
-          error: scrub(result.error, stored),
-        });
-        return {
-          ...result,
-          error: remoteInstallCredentialedFailureMessage(
-            stored,
-            reason,
-            credentialFree,
-          ),
-        };
       });
     },
 
@@ -749,7 +606,6 @@ export function createCoreCatalogPluginWriteHandlers(
         host.retryHarnessInstall({
           item,
           harness: params.harness,
-          // Remote callers can re-check an install but never fetch/restore source.
           restore: !params.remote,
           ...(params.companionServed !== undefined && item.kind === 'plugin'
             ? { companionServed: params.companionServed }
@@ -762,9 +618,6 @@ export function createCoreCatalogPluginWriteHandlers(
       );
     },
 
-    // CAN-9911: the per-harness install records' other writes. Only main's
-    // proven peer holds the grant; every named item is checked as the
-    // install and Try again check theirs.
     'core.catalog.plugin.harnessRecords.update': async (params, context) => {
       const { change } = params;
       switch (change.kind) {
@@ -782,7 +635,6 @@ export function createCoreCatalogPluginWriteHandlers(
           break;
       }
       return runUpdateHarnessRecords(params, context, (host) => {
-        // Checked attached before the queue; kept for the optional type.
         if (host.updateHarnessRecords === undefined) throw hostUnattached();
         return host.updateHarnessRecords({ change });
       });
@@ -834,16 +686,99 @@ export function createCoreCatalogPluginWriteHandlers(
         params.clearOptOutKeys,
       );
       return runApplyRecommended(params, context, (host) =>
-        host.applyRecommendedPlugins({
-          workspaceId: params.workspaceId,
-          worktreeId: params.worktreeId,
-          ...(params.repoId !== undefined ? { repoId: params.repoId } : {}),
-          selectedKeys,
-          optOutKeys,
-          clearOptOutKeys,
-          origin,
-        }),
+        host.applyRecommendedPlugins(
+          {
+            workspaceId: params.workspaceId,
+            worktreeId: params.worktreeId,
+            ...(params.repoId !== undefined ? { repoId: params.repoId } : {}),
+            selectedKeys,
+            optOutKeys,
+            clearOptOutKeys,
+            origin,
+          },
+          context,
+        ),
       );
     },
+  };
+}
+
+export async function installCheckedExternalPlugin(
+  host: Pick<
+    CoreCatalogPluginWriteHost,
+    | 'installExternalPlugin'
+    | 'readStoredPluginSource'
+    | 'credentialFreeGitUrl'
+    | 'scrubRemoteErrorText'
+    | 'logRemoteCredentialedFailure'
+  >,
+  params: PluginWriteExternalInstallHostRequest,
+  dnsLookup?: PluginDnsLookup,
+): ReturnType<CoreCatalogPluginWriteHost['installExternalPlugin']> {
+  const { marketplaceId, pluginName, origin } = params;
+  if (!params.remote) {
+    return host.installExternalPlugin({
+      marketplaceId,
+      pluginName,
+      sourceUrl: params.sourceUrl,
+      remote: false,
+      ...(params.asCompanion !== undefined
+        ? { asCompanion: params.asCompanion }
+        : {}),
+      origin,
+    });
+  }
+  const stored = await host.readStoredPluginSource(marketplaceId, pluginName);
+  const credentialFree = (value: string): string =>
+    host.credentialFreeGitUrl
+      ? host.credentialFreeGitUrl(value)
+      : stripUrlCredentialsForRemote(value);
+  if (
+    stored === undefined ||
+    (params.sourceUrl !== '' &&
+      params.sourceUrl !== stored &&
+      params.sourceUrl !== credentialFree(stored))
+  ) {
+    return { success: false, error: REMOTE_PLUGIN_SOURCE_MISMATCH };
+  }
+  const refusal = await restrictedPluginSourceRefusal(stored, dnsLookup);
+  if (refusal !== undefined) {
+    return { success: false, error: refusal };
+  }
+  const result = await host.installExternalPlugin({
+    marketplaceId,
+    pluginName,
+    sourceUrl: stored,
+    remote: true,
+    ...(params.asCompanion !== undefined
+      ? { asCompanion: params.asCompanion }
+      : {}),
+    disableRedirects: true,
+    origin,
+  });
+  if (result.error === undefined) return result;
+  const scrub = (text: string, url: string): string =>
+    host.scrubRemoteErrorText
+      ? host.scrubRemoteErrorText(text, url)
+      : text.split(url).join(credentialFree(url));
+  const hasCredentialOrAt =
+    stored.includes('@') || credentialFree(stored) !== stored;
+  if (!hasCredentialOrAt) {
+    return { ...result, error: scrub(result.error, stored) };
+  }
+  const reason = remoteInstallFailureReason(result.error);
+  host.logRemoteCredentialedFailure?.({
+    marketplaceId,
+    pluginName,
+    reason,
+    error: scrub(result.error, stored),
+  });
+  return {
+    ...result,
+    error: remoteInstallCredentialedFailureMessage(
+      stored,
+      reason,
+      credentialFree,
+    ),
   };
 }

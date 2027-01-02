@@ -50,6 +50,7 @@ import {
   type CodexRuntimeStoppedDiagnostic,
   type CodexRuntimeThreadCloseWaitDiagnostic,
 } from './host-hooks';
+import { executionFailureCode } from '../pipelines/executor/execution-failure';
 import { sharedMarketplaceGuardArgs } from '../plugins/catalog-read-health';
 import {
   DEFAULT_LONG_STDOUT_HOLD_THRESHOLD_MS,
@@ -72,6 +73,7 @@ export type {
 } from './owner-admission-lanes';
 export { DEFAULT_INGESTION_LAG_THRESHOLD_MS } from './owner-admission-lanes';
 import { RequestDeadline } from './request-deadline';
+import { createCodexUsageLimitReset } from './usage-limit-reset';
 import { isJsonValue, normalizeCodexHistoryCallIds } from './rollout-seed';
 import type { CodexMcpToolCallContext } from './thread-handle';
 import type { CodexResolvedSpawnProfile } from './profile';
@@ -81,32 +83,12 @@ import { hostOperatingSystem } from '@canopy/core-platform/host-platform';
 type JsonRpcId = number | string;
 
 const CODEX_PROCESS_RECOVERY_HANDLER_QUIESCENCE_TIMEOUT_MS = 30_000;
-/** Counts every app-server started by any connection; see `beforeSend`. */
 let startedProcessCount = 0;
 const MAX_RETAINED_RESPONSES = 32;
 const RETAINED_RESPONSE_TIMEOUT_MS = 10 * 60_000;
 export const CODEX_APP_SERVER_MIN_LIFETIME_BEFORE_PRESSURE_SUSPEND_MS = 120_000;
-/**
- * Codex keeps each loaded thread, with the MCP subprocesses it started, after
- * unsubscribe, so a pooled worker that never goes idle grows without bound.
- * Recycle it once this many root threads have loaded and nothing is in flight.
- */
 export const CODEX_APP_SERVER_THREAD_LOAD_BUDGET = 32;
 const CODEX_PRESSURE_SUSPEND_BACKOFF_MS = [60_000, 5 * 60_000, 15 * 60_000];
-/**
- * How long a pool key must go without another pressure suspension before its
- * escalation resets. Without this, `consecutiveSuspensions` only ever resets on
- * a dispatched `turn/start` or on pool removal, so a connection that serves
- * only administrative traffic (marketplace ops, `plugin/list`, discovery) would
- * pin at the 15-minute cap permanently - long after the pressure episode that
- * produced it ended. Set to twice the longest backoff so a decay can only
- * happen once the largest step has fully elapsed unused.
- *
- * The deliberate trade in the other direction: under SUSTAINED critical
- * pressure this withholds suspension of a genuinely idle app-server for up to
- * 15 minutes. That is preferred to the kill/respawn churn the backoff exists to
- * stop, which is what leaked the staging checkouts in the first place.
- */
 const CODEX_PRESSURE_SUSPEND_BACKOFF_DECAY_MS =
   2 *
   CODEX_PRESSURE_SUSPEND_BACKOFF_MS[
@@ -161,19 +143,10 @@ export type AppServerRequestResponse<TMethod extends AppServerRequestMethod> =
                               : unknown;
 
 export interface CodexAppServerConnectionOwner {
+  readonly threadId?: string;
   hasActiveTurn(): boolean;
-  /**
-   * Reports live owner work that is not an active top-level Codex turn.
-   * Owners that do not track background work may omit this hook.
-   */
   hasLiveBackgroundWork?(): boolean;
-  /**
-   * Distinguishes work already sent toward the shared worker from a turn that
-   * is only preparing to dispatch. Owners without a preparation phase can
-   * rely on `hasActiveTurn()`.
-   */
   hasDispatchedTurn?(): boolean;
-  /** Thread creation, or a thread the owner cannot restore, that a worker restart would orphan. */
   hasInFlightOperation?(): boolean;
   getActiveTurnInterruptTarget(): {
     threadId: string;
@@ -187,31 +160,18 @@ export interface CodexAppServerConnectionOwner {
   markProcessSuspended(): void;
   markProcessFailed(): void;
   cancelPendingServerRequestsForRecovery?(): void;
-  /**
-   * Reconcile an active turn after the shared stdio worker disappears.
-   * Implementations must resume persisted state before deciding whether a
-   * mutating request is safe to replay.
-   */
   recoverAfterUnexpectedProcessExit?(
     error: CodexRecoverableProcessExitError,
   ): Promise<CodexProcessRecoveryResult>;
   handleConnectionNotification(
     method: string,
     notification: Record<string, unknown>,
-    /** Controls arrive now; transcript finalization may await this drain. */
     transcriptDrain?: Promise<void>,
   ): void | Promise<void>;
-  /**
-   * A notification method the lifecycle table lacks that no owner claims
-   * (turn-state phase 43b). Every attached owner hears it, so drift on a
-   * shared process is still reported per session.
-   */
   handleUnroutedUnknownNotification?(method: string): void;
-  /** Receives content-free admission lag transitions without delaying admission. */
   handleIngestionLagChange?(
     change: CodexIngestionLagChange,
   ): void | Promise<void>;
-  /** Receives periodic content-free ingestion lag samples without delaying admission. */
   handleIngestionLagSample?(
     sample: CodexIngestionLagSample,
   ): void | Promise<void>;
@@ -279,11 +239,6 @@ export function isCodexRecoverableProcessExitError(
   return error instanceof CodexRecoverableProcessExitError;
 }
 
-/**
- * A JSON-RPC error response from the app-server. The message is the server's
- * own, unchanged, so existing message checks keep working; the code and data
- * are retained for callers that can match on them.
- */
 export class CodexAppServerJsonRpcError extends Error {
   readonly method: string;
   readonly code: number | undefined;
@@ -303,16 +258,9 @@ export class CodexAppServerJsonRpcError extends Error {
   }
 }
 
-// The app-server's exact wording. It asks for the retry itself; no stable
-// JSON-RPC code distinguishes this rejection.
 const THREAD_CLOSING_ERROR_PATTERN =
   /\bis closing; retry thread\/resume after the thread is closed\b/;
 
-/**
- * A `thread/resume` rejected because the app-server is still shutting that
- * thread down. Nothing was resumed and no turn was started, so the same
- * request is safe to send again once the close finishes.
- */
 export function isCodexThreadClosingError(error: unknown): boolean {
   return (
     error instanceof Error && THREAD_CLOSING_ERROR_PATTERN.test(error.message)
@@ -321,11 +269,6 @@ export function isCodexThreadClosingError(error: unknown): boolean {
 
 const THREAD_WRITER_CONFLICT_ERROR_PATTERN = /\balready has an active writer\b/;
 
-/**
- * A `thread/resume` refused because another app-server process still holds
- * the thread's writer. `thread/unsubscribe` does not release it: the thread
- * stays loaded in that process until Codex unloads it or the process exits.
- */
 export function isCodexThreadWriterConflictError(error: unknown): boolean {
   return (
     error instanceof Error &&
@@ -333,7 +276,6 @@ export function isCodexThreadWriterConflictError(error: unknown): boolean {
   );
 }
 
-/** How the pool resolved a writer held by another of its workers. */
 export type CodexWriterHandoffOutcome =
   | 'released'
   | 'holder-busy'
@@ -345,18 +287,12 @@ interface PendingResponse {
   method: string;
   owner?: CodexAppServerConnectionOwner;
   rejectOnOwnerFailure: boolean;
-  /**
-   * Set once the response frame is read, before immediate delivery. The
-   * deadline is cancelled and routing no longer treats the RPC as pending.
-   */
   responseReceived: boolean;
   deadline: RequestDeadline | null;
   timeoutMs: number | undefined;
   softTimeout?: SoftRequestTimeout;
   retainedTimer: ReturnType<typeof setTimeout> | null;
-  /** `thread/resume` only: the thread it will subscribe this connection to. */
   resumeThreadId?: string;
-  /** `thread/fork` only: the source thread, never registered or reaped as its fork. */
   forkSourceThreadId?: string;
 }
 
@@ -374,6 +310,13 @@ interface QuarantinedOwner {
   turnId: string | null;
   retryTimer: ReturnType<typeof setTimeout> | null;
   cancelDeadline: (() => void) | null;
+  emptyIdInterrupt: 'usable' | 'unanswered' | 'refused';
+  ended: boolean;
+}
+
+interface OpenTurnStart {
+  readonly threadId: string;
+  requestId: JsonRpcId | null;
 }
 
 interface PendingDisposedTurnInterrupt {
@@ -417,15 +360,8 @@ const INTERRUPT_PROCESS_GRACE_MS = 1_000;
 const QUARANTINED_INTERRUPT_RETRY_DELAY_MS = 1_000;
 const QUARANTINED_INTERRUPT_DEADLINE_MS = 30_000;
 const DISPOSED_TURN_TERMINAL_GRACE_MS = 5_000;
-/**
- * The longest a terminal or quarantine deadline waits beyond its own length
- * while the frame it awaits may already sit in a stdout backlog. Byte-cap
- * pauses were observed to last minutes under heavy chat-storage load; past
- * this bound, process recovery takes precedence again.
- */
 const MAX_BACKLOG_DEADLINE_EXTENSION_MS = 5 * 60_000;
 const FORCE_KILL_PROCESS_GROUP_DELAY_MS = 5_000;
-/** How often a terminated app-server's process group is checked for members left behind. */
 const PROCESS_GROUP_DRAIN_POLL_MS = 25;
 const MAX_CAPTURED_STDERR_CHARS = 12 * 1024;
 const MAX_REPORTED_STDERR_CHARS = 4 * 1024;
@@ -434,25 +370,16 @@ const STARTUP_STATE_DB_MAX_RETRIES = 4;
 export const DEFAULT_CODEX_APP_SERVER_REQUEST_TIMEOUT_MS = 30_000;
 export const DEFAULT_CODEX_THREAD_MUTATION_TIMEOUT_MS = 2 * 60_000;
 export const DEFAULT_CODEX_TURN_START_TIMEOUT_MS = 10 * 60_000;
-// Waits between `thread/resume` attempts while the app-server finishes closing
-// the thread; the last delay repeats. A `thread/closed` notification ends a
-// wait early.
 const THREAD_CLOSING_RETRY_DELAYS_MS = [250, 500, 1_000, 2_000, 4_000] as const;
 const THREAD_CLOSING_RETRY_BUDGET_MS = 30_000;
-// Thread requests whose deadline passed, kept so a response that still arrives
-// can be cleaned up instead of leaving a thread loaded with no owner.
 const MAX_ABANDONED_THREAD_REQUESTS = 64;
+const MAX_UNNAMED_THREAD_TURNS = 64;
 const LATE_THREAD_CLEANUP_TIMEOUT_MS = 10_000;
 const UNRESPONSIVE_PROCESS_RECYCLE_ERROR =
   'Codex app-server was restarted because it stopped responding. Please retry this message.';
 const SHARED_INTERRUPT_RETRY_ERROR =
   'Codex app-server was restarted because another turn could not be interrupted cleanly. Please retry this message.';
 
-/**
- * Raised for an owner whose request or turn ended because the shared
- * app-server was terminated to stop a different owner's turn, and which could
- * not be recovered from its persisted thread.
- */
 export class CodexSharedRestartPeerError extends Error {
   constructor() {
     super(SHARED_INTERRUPT_RETRY_ERROR);
@@ -460,7 +387,13 @@ export class CodexSharedRestartPeerError extends Error {
   }
 }
 
-/** `assertThreadNotStopping` refused: a turn on the thread may still run. */
+function isNoActiveCodexTurnError(error: unknown): boolean {
+  return (
+    error instanceof CodexAppServerJsonRpcError &&
+    /no active turn/i.test(error.message)
+  );
+}
+
 export class CodexThreadStoppingError extends Error {
   constructor(readonly threadId: string) {
     super('Codex is still stopping this thread. Please retry this message.');
@@ -468,11 +401,6 @@ export class CodexThreadStoppingError extends Error {
   }
 }
 
-/**
- * A `turn/start` refused before its write: a shared restart is retiring the
- * app-server it would reach. Nothing was sent, so the turn can be retried;
- * once the old process is gone the retry reaches a fresh app-server.
- */
 export class CodexAppServerRetiringError extends Error {
   constructor() {
     super('Codex app-server is restarting. Please retry this message.');
@@ -480,7 +408,6 @@ export class CodexAppServerRetiringError extends Error {
   }
 }
 
-/** A `thread/resume` armed by `guardResumeWhileStopping`. */
 export interface CodexResumeGuard {
   stopSignal?: AbortSignal;
 }
@@ -491,11 +418,6 @@ export function isCodexSharedRestartPeerError(
   return error instanceof CodexSharedRestartPeerError;
 }
 
-/**
- * Recovery refused to continue or replay a turn because its persisted outcome
- * is unknown. Repeating the request could run it twice, so no layer may retry
- * it automatically.
- */
 export class CodexUnsafeRecoveryError extends Error {
   constructor(message: string) {
     super(message);
@@ -503,11 +425,6 @@ export class CodexUnsafeRecoveryError extends Error {
   }
 }
 
-/**
- * Whether a failed recovery must not be retried automatically: it refused an
- * unsafe replay, or a `turn/start` it sent went unanswered (that turn may
- * still be running). Follows a bounded, cycle-safe `Error.cause` chain.
- */
 function isUnsafeToRetryRecoveryFailure(error: unknown): boolean {
   const seen = new Set<unknown>();
   let current: unknown = error;
@@ -527,11 +444,6 @@ function isUnsafeToRetryRecoveryFailure(error: unknown): boolean {
   return false;
 }
 
-/**
- * A bystander of a shared restart whose persisted-thread recovery then failed.
- * It keeps the shared-restart marker so the chat can still retry, unless the
- * recovery refused an unsafe replay.
- */
 export class CodexSharedRestartRecoveryError extends Error {
   constructor(message: string) {
     super(message);
@@ -689,11 +601,6 @@ function failClosedFallbackMcpApprovalResult(
   };
 }
 
-/**
- * Deny-shaped response for each approval-family method, used when no owner
- * session can be resolved (or the owner is cancelling) so an approval
- * request never resolves to an allow by default.
- */
 function failClosedApprovalResult(method: string): Record<string, unknown> {
   switch (method) {
     case 'item/permissions/requestApproval':
@@ -778,17 +685,11 @@ function buildProcessFailureMessage(
 
   const header =
     details.length > 0 ? `${reason} (${details.join(', ')})` : reason;
-  const stderr = reportedStderrTail(stderrTail);
-  if (stderr.text.length === 0) {
-    return header;
-  }
-  const truncationNote = stderr.truncated
-    ? ' (older process output omitted)'
-    : '';
-  return `${header}\nrecent stderr${truncationNote}:\n${stderr.text}`;
+  return stderrTail.trim() && getCodexRuntimeHostHooks().recordsAppServerStderr
+    ? `${header}\nThe app's log has the details.`
+    : header;
 }
 
-/** The app-server did not answer a request within its deadline. */
 export class CodexAppServerRequestTimeoutError extends Error {
   readonly method: string;
   readonly timeoutMs: number;
@@ -815,8 +716,6 @@ function defaultRequestTimeoutMs(
   method: AppServerRequestMethod,
 ): number | undefined {
   if (method === 'initialize') {
-    // Initialization has a dedicated timeout that also terminates the wedged
-    // worker. A generic request timeout would win the race without killing it.
     return undefined;
   }
   if (method === 'turn/start') {
@@ -833,7 +732,6 @@ function defaultRequestTimeoutMs(
   return DEFAULT_CODEX_APP_SERVER_REQUEST_TIMEOUT_MS;
 }
 
-/** Retry only the two known transient Codex state DB startup failures. */
 function isRetryableStateDbStartupFailure(text: string): boolean {
   const normalized = text.toLowerCase();
   return (
@@ -843,10 +741,6 @@ function isRetryableStateDbStartupFailure(text: string): boolean {
   );
 }
 
-/**
- * Resolves after `ms`. The timer is unref'd unless `keepAlive` is set, for a
- * wait that must finish even when nothing else holds the event loop open.
- */
 function delay(ms: number, keepAlive = false): Promise<void> {
   return new Promise((resolve) => {
     const timer = setTimeout(resolve, ms);
@@ -877,7 +771,6 @@ function waitForProcessExit(
   });
 }
 
-/** Waits up to `timeoutMs` for the exited leader's group to empty; true once it has. */
 async function waitForProcessGroupDrain(
   pid: number,
   timeoutMs: number,
@@ -885,8 +778,6 @@ async function waitForProcessGroupDrain(
   const deadline = Date.now() + timeoutMs;
   while (hasExitedProcessGroupMembers(pid)) {
     if (Date.now() >= deadline) return false;
-    // Kept alive: with the leader and its stdio gone, nothing else may hold
-    // a short-lived host's event loop open until the caller's shutdown settles.
     await delay(PROCESS_GROUP_DRAIN_POLL_MS, true);
   }
   return true;
@@ -946,19 +837,12 @@ interface CodexAppServerConnectionOptions {
   allowOwnerlessStartup?: boolean;
   includeCanopySecrets?: boolean;
   environmentPolicy?: CodexSpawnEnvironmentPolicy;
+  commandLifetime?: AbortSignal;
   externalAuthTransitionBarrier?: () => Promise<unknown> | null;
-  /** Per-owner soft cap: begin snapshot coalescing (tests override). */
   stdoutQueueHighWaterBytes?: number;
-  /** Per-owner low water: stop coalescing/resume a hard-limit hold. */
   stdoutQueueLowWaterBytes?: number;
-  /** Last-resort per-owner shared-pipe OOM guard, after coalescing. */
   stdoutOwnerHardLimitBytes?: number;
-  /** Duration at which an admission hold or stdout pause is reported. */
   longStdoutHoldThresholdMs?: number;
-  /**
-   * Supplied by the pool: frees a thread's writer held by another of its
-   * workers, by stopping that worker when it has no live work.
-   */
   releaseThreadWriterElsewhere?: (
     threadId: string,
   ) => Promise<CodexWriterHandoffOutcome>;
@@ -1040,19 +924,10 @@ export class CodexAppServerConnection {
   private process: ChildProcessWithoutNullStreams | null = null;
   private processNumber = 0;
   private stdout: Transform | null = null;
-  /**
-   * Per-owner notification admission over the shared stdout: one owner's
-   * pending admission holds only that owner's later frames. See
-   * `owner-admission-lanes.ts` and docs/codex-app-server.md.
-   */
+  private lineOwner: CodexAppServerConnectionOwner | undefined;
   private readonly ownerLanes: OwnerAdmissionLanes<CodexAppServerConnectionOwner>;
   private nextId = 1;
   private initialized = false;
-  /**
-   * The user agent the current process reported to `initialize`. Each
-   * initialize replaces it; no notification arrives between an exit and the
-   * next initialize.
-   */
   private userAgent: string | undefined;
   private initializePromise: Promise<void> | null = null;
   private recoveryQuiescencePromise: Promise<void> | null = null;
@@ -1060,7 +935,7 @@ export class CodexAppServerConnection {
   private stderrTail = '';
   private processStartedAt: number | null = null;
   private dispatchedTurnCount = 0;
-  private pendingProcessFailureError: Error | null = null;
+  private pendingProcessFailureError: (() => Error) | null = null;
   private finalReleasePromise: Promise<void> | null = null;
   private pendingSharedRestartOwner: CodexAppServerConnectionOwner | null =
     null;
@@ -1075,6 +950,7 @@ export class CodexAppServerConnection {
   >();
   private pendingResponses = new Map<JsonRpcId, PendingResponse>();
   private readonly retainedResponses = new Map<JsonRpcId, PendingResponse>();
+  private readonly openTurnStarts = new Set<OpenTurnStart>();
   private readonly clients = new Set<CodexAppServerConnectionOwner>();
   private readonly processCallbacks = new Map<
     CodexAppServerConnectionOwner,
@@ -1092,21 +968,17 @@ export class CodexAppServerConnection {
     string,
     Map<string, Record<string, unknown>>
   >();
+  private readonly unnamedThreadTurns = new Map<
+    string,
+    { method: string; notification: Record<string, unknown>; line: string }[]
+  >();
   private readonly disposedThreadTombstones = new Set<string>();
   private readonly loadedRootThreadIds = new Set<string>();
   private threadBudgetRecycleScheduled = false;
-  /** `thread/resume` retries waiting for the app-server to close a thread. */
   private readonly threadClosedWaiters = new Map<string, Set<() => void>>();
-  /**
-   * Threads this worker unsubscribed and no owner has resumed since. Codex
-   * keeps them loaded, writer included, until it unloads them or the worker
-   * exits.
-   */
   private readonly idleRetainedThreads = new Set<string>();
-  // Configuration belongs to the worker, independently of its current owner.
   private readonly loadedThreadProviderRoutes = new Map<string, string>();
   private readonly closedProviderRouteThreads = new Set<string>();
-  /** Thread request ids that timed out on the current worker, by method. */
   private readonly abandonedThreadRequests = new Map<
     JsonRpcId,
     { method: string; forkSourceThreadId?: string }
@@ -1142,20 +1014,13 @@ export class CodexAppServerConnection {
     ChildProcessWithoutNullStreams,
     Promise<void>
   >();
-  /**
-   * Each process a shared restart retires, with the threads routed or
-   * stopping on it from when the restart began, until the process emits
-   * `exit`: the restart settles its owners at a grace timer, but their turns
-   * can run until the process is gone (on win32 the kill is an asynchronous
-   * taskkill).
-   */
-  /** Threads whose `thread/resume` refuses at the write while stopping. */
   private readonly guardedResumes = new Map<string, Set<CodexResumeGuard>>();
   private readonly retiringProcesses = new Map<
     ChildProcessWithoutNullStreams,
     Set<string>
   >();
   private externalAuthTransition: PendingExternalAuthTransition | null = null;
+  private readonly usageLimitReset = createCodexUsageLimitReset();
 
   constructor(
     private readonly poolKey: string,
@@ -1175,13 +1040,8 @@ export class CodexAppServerConnection {
         onSourcePauseChange: (paused): void => {
           this.setRequestDeadlinesSuspended(paused);
         },
-        onAdmissionFailure: (error): void => {
-          // Lanes are discarded whenever the worker changes, so a live lane
-          // always belongs to the current process.
-          this.failAllAndTerminate(error);
-        },
-        onDeliveryFailure: (error): void => {
-          this.failAllAndTerminate(error);
+        onAdmissionFailure: (error, owner): void => {
+          this.failAllAndTerminate(error, owner);
         },
         reportLongHold: (report): void => {
           this.recordStdoutHold(report);
@@ -1195,9 +1055,7 @@ export class CodexAppServerConnection {
             try {
               const report = owner.handleIngestionLagChange?.(change);
               if (report) void report.catch(() => undefined);
-            } catch {
-              // Lag reporting is observational and must not interrupt admission.
-            }
+            } catch {}
           });
         },
         onIngestionLagSample: (owner, sample): void => {
@@ -1205,9 +1063,7 @@ export class CodexAppServerConnection {
             try {
               const report = owner.handleIngestionLagSample?.(sample);
               if (report) void report.catch(() => undefined);
-            } catch {
-              // Lag samples are observational and must not interrupt admission.
-            }
+            } catch {}
           });
         },
       },
@@ -1226,8 +1082,6 @@ export class CodexAppServerConnection {
         longHoldThresholdMs:
           options.longStdoutHoldThresholdMs ??
           DEFAULT_LONG_STDOUT_HOLD_THRESHOLD_MS,
-        // The host decides, per delivery, whether an owner may have several
-        // admissions pending (the desktop app: while it group-commits).
         ownerInFlight: (): OwnerInFlightBudget | undefined =>
           getCodexRuntimeHostHooks().ownerAdmissionBudget?.(),
       },
@@ -1257,6 +1111,20 @@ export class CodexAppServerConnection {
 
   clientCount(): number {
     return this.clients.size;
+  }
+
+  liveProcessNumber(): number | undefined {
+    return this.process ? this.processNumber : undefined;
+  }
+
+  rootThreadOwnerOf(
+    threadId: string,
+  ): CodexAppServerConnectionOwner | undefined {
+    return this.rootThreadOwners.get(threadId);
+  }
+
+  hasClient(owner: CodexAppServerConnectionOwner): boolean {
+    return this.clients.has(owner);
   }
 
   activeTurnCount(): number {
@@ -1305,7 +1173,6 @@ export class CodexAppServerConnection {
       this.initializePromise === null &&
       this.pendingResponses.size === 0 &&
       !this.pendingSharedRestartOwner &&
-      // Evicting would forget a retiring process's threads before it exits.
       this.retiringProcesses.size === 0 &&
       !this.hasPendingServerRequests()
     );
@@ -1351,9 +1218,59 @@ export class CodexAppServerConnection {
     this.threadOwners.set(threadId, owner);
     this.noteRetiringThread(threadId);
     this.flushPendingMcpStartupNotifications(threadId, owner);
+    const turns = this.unnamedThreadTurns.get(threadId) ?? [];
+    this.unnamedThreadTurns.delete(threadId);
+    for (const { method, notification, line } of turns)
+      this.handleNotification(method, notification, line);
   }
 
-  /** A thread routed on a retiring process (a late resume reply) is held too. */
+  claimSubagentThread(
+    threadId: string,
+    owner: CodexAppServerConnectionOwner,
+  ): boolean {
+    if (this.loadedRootThreadIds.has(threadId)) return false;
+    const current = this.threadOwners.get(threadId);
+    if (current === owner) return true;
+    if (
+      current &&
+      (current.threadId === undefined ||
+        current.threadId !== owner.threadId ||
+        current.hasActiveTurn())
+    )
+      return false;
+    this.registerSubagentThread(threadId, owner);
+    return true;
+  }
+
+  subagentThreadsOf(
+    owner: CodexAppServerConnectionOwner,
+    rootThreadId: string,
+  ): string[] {
+    return [...this.threadOwners].flatMap(([threadId, known]) =>
+      known === owner && threadId !== rootThreadId ? [threadId] : [],
+    );
+  }
+
+  moveSubagentThreads(
+    from: CodexAppServerConnectionOwner,
+    to: CodexAppServerConnectionOwner,
+    rootThreadId: string,
+  ): void {
+    for (const [threadId, owner] of this.threadOwners)
+      if (owner === from && threadId !== rootThreadId)
+        this.threadOwners.set(threadId, to);
+    for (const [itemId, owner] of this.itemOwners)
+      if (owner === from) this.itemOwners.set(itemId, to);
+    const moving = this.pendingServerRequestsByOwner.get(from);
+    if (!moving) return;
+    const held =
+      this.pendingServerRequestsByOwner.get(to) ??
+      new Map<JsonRpcId, PendingServerRequest>();
+    for (const [requestId, pending] of moving) held.set(requestId, pending);
+    this.pendingServerRequestsByOwner.set(to, held);
+    this.pendingServerRequestsByOwner.delete(from);
+  }
+
   private noteRetiringThread(threadId: string): void {
     if (this.process) this.retiringProcesses.get(this.process)?.add(threadId);
   }
@@ -1364,18 +1281,11 @@ export class CodexAppServerConnection {
     this.accountUpdatedListeners.delete(owner);
     this.rateLimitsUpdatedListeners.delete(owner);
     this.pendingServerRequestsByOwner.delete(owner);
-    // Handler promises outlive owner routing when a tab/session is released
-    // while host-side work is still settling. Keep them tracked until their
-    // finally blocks remove them so process recovery cannot overlap those
-    // side effects with a replacement worker.
 
     if (
       this.quarantinedOwners.has(owner) ||
       this.pendingDisposedTurnInterrupts.has(owner)
     ) {
-      // Preserve routing while the disposal interrupt is pending or until a
-      // quarantined turn is terminal. Disposing the UI owner must not make a
-      // potentially still-running turn invisible.
       this.markActivity();
       this.updateResourceRegistration();
       this.tryCompleteExternalAuthTransition();
@@ -1416,9 +1326,6 @@ export class CodexAppServerConnection {
     threadId: string,
     owner: CodexAppServerConnectionOwner,
   ): void {
-    // A stopping owner keeps its routes, like unregisterOwner: the stopped
-    // turn's frames must reach its quarantine or disposal interrupt, which
-    // clears the routes once the turn is terminal.
     if (this.isOwnerCancelling(owner)) return;
     if (this.threadOwners.get(threadId) === owner) {
       this.disposedThreadTombstones.add(threadId);
@@ -1439,8 +1346,6 @@ export class CodexAppServerConnection {
       return;
     }
     this.threadBudgetRecycleScheduled = true;
-    // Owner release runs inside disposal paths; suspend afterwards so other
-    // owners are not notified re-entrantly.
     setImmediate(() => {
       this.threadBudgetRecycleScheduled = false;
       const proc = this.process;
@@ -1473,11 +1378,6 @@ export class CodexAppServerConnection {
     );
   }
 
-  /**
-   * Whether a stopped turn on `threadId` may still be running: its owner is
-   * quarantined or waiting on a disposal interrupt. The connection
-   * unsubscribes the thread once that turn is terminal.
-   */
   isThreadCancelling(threadId: string): boolean {
     return [
       ...Array.from(this.quarantinedOwners.values()),
@@ -1485,31 +1385,35 @@ export class CodexAppServerConnection {
     ].some((stopping) => stopping.threadId === threadId);
   }
 
-  /**
-   * Throws `CodexThreadStoppingError` while a turn on `threadId` may still
-   * run: its owner's turn is active (a Stop waits for its terminal) or
-   * cancelling, or a shared restart is pending, or the thread was routed on
-   * a process a shared restart retired that has not yet exited. Synchronous, so a caller can run it at the write (`beforeSend`).
-   */
-  assertThreadNotStopping(threadId: string): void {
-    if (
+  private isThreadStopping(threadId: string): boolean {
+    return (
       this.threadOwners.get(threadId)?.hasActiveTurn() === true ||
       this.isThreadCancelling(threadId) ||
       this.pendingSharedRestartOwner !== null ||
       Array.from(this.retiringProcesses.values()).some((threads) =>
         threads.has(threadId),
       )
-    )
+    );
+  }
+
+  assertThreadNotStopping(threadId: string): void {
+    if (this.isThreadStopping(threadId))
       throw new CodexThreadStoppingError(threadId);
   }
 
-  /**
-   * Refuses now (`assertThreadNotStopping`, or `stopSignal` aborted), and
-   * again at the write of every `thread/resume` of `threadId` until
-   * `release` runs, so a stopped run writes nothing. The resume that passes
-   * the returned `guard` as `resumeGuard` answers only to its own Stop; any
-   * other resume of the thread answers to every armed one.
-   */
+  async whenThreadStopped(threadId: string): Promise<void> {
+    for (let wait = 20; ; wait = Math.min(wait * 2, 250)) {
+      if (
+        !this.isThreadStopping(threadId) &&
+        this.processTerminations.size === 0
+      )
+        return;
+      await new Promise<void>((resolve) => {
+        setTimeout(resolve, wait).unref?.();
+      });
+    }
+  }
+
   guardResumeWhileStopping(
     threadId: string,
     stopSignal?: AbortSignal,
@@ -1529,11 +1433,6 @@ export class CodexAppServerConnection {
     };
   }
 
-  /**
-   * Throws `CodexAppServerRetiringError` while the current process is going
-   * away: a shared restart is pending or has not seen it exit, or its stdout
-   * closed and it was sent SIGTERM (it stays current until it exits).
-   */
   private assertProcessNotRetiring(): void {
     if (
       this.pendingSharedRestartOwner !== null ||
@@ -1570,7 +1469,6 @@ export class CodexAppServerConnection {
         }
       })
       .catch(() => {})
-      // A settling stop holds the release's budget recycle off; re-run it.
       .finally(() => this.scheduleThreadBudgetRecycle());
   }
 
@@ -1583,11 +1481,6 @@ export class CodexAppServerConnection {
     );
   }
 
-  /**
-   * Stops this worker if it still holds `threadId` idle and has no live work,
-   * so another worker can take the thread's writer. Resolves once the process
-   * has exited.
-   */
   async releaseIdleThreadWriter(
     threadId: string,
   ): Promise<Exclude<CodexWriterHandoffOutcome, 'no-local-holder'> | null> {
@@ -1636,6 +1529,10 @@ export class CodexAppServerConnection {
         this.accountUpdatedListeners.delete(owner);
       }
     };
+  }
+
+  usageLimitResetsAt(): number | undefined {
+    return this.usageLimitReset.at(Date.now());
   }
 
   onRateLimitsUpdated(
@@ -1772,6 +1669,8 @@ export class CodexAppServerConnection {
       softTimeout?: SoftRequestTimeout;
       beforeSend?: (processNumber: number) => void;
       resumeGuard?: CodexResumeGuard;
+      onSent?: (requestId: JsonRpcId) => void;
+      idleNeutral?: boolean;
     },
   ): Promise<AppServerRequestResponse<TMethod>>;
   async request<TMethod extends AppServerRequestMethod>(
@@ -1784,16 +1683,19 @@ export class CodexAppServerConnection {
       signal?: AbortSignal;
       cancelInFlight?: boolean;
       softTimeout?: SoftRequestTimeout;
-      /**
-       * Runs at the last synchronous point before the request is written,
-       * after any wait for initialization; throwing sends nothing. Only
-       * the process this number names gets the request and can answer it.
-       */
       beforeSend?: (processNumber: number) => void;
-      /** This `thread/resume`'s own `guardResumeWhileStopping` guard. */
       resumeGuard?: CodexResumeGuard;
+      onSent?: (requestId: JsonRpcId) => void;
+      idleNeutral?: boolean;
     } = {},
   ): Promise<unknown> {
+    if (method === 'turn/start') {
+      return this.requestTurnStart(
+        isRecord(params) ? (readString(params, 'threadId') ?? '') : '',
+        opts.onSent,
+        (onSent) => this.requestOnce(method, params, { ...opts, onSent }),
+      );
+    }
     if (method !== 'thread/resume') {
       return this.requestOnce(method, params, opts);
     }
@@ -1804,12 +1706,51 @@ export class CodexAppServerConnection {
     );
   }
 
-  /**
-   * Sends `thread/resume`, retrying while the app-server reports that it is
-   * still closing the thread. That rejection precedes any `turn/start`, so the
-   * request is repeated unchanged: after a `thread/closed` notification for
-   * the thread, or a short backoff, within a bounded budget.
-   */
+  private async requestTurnStart(
+    threadId: string,
+    onSent: ((requestId: JsonRpcId) => void) | undefined,
+    send: (onSent: (requestId: JsonRpcId) => void) => Promise<unknown>,
+  ): Promise<unknown> {
+    const earlier = this.openTurnStartOf(threadId);
+    if (earlier) this.openTurnStarts.delete(earlier);
+    const start: OpenTurnStart = { threadId, requestId: null };
+    this.openTurnStarts.add(start);
+    try {
+      return await send((requestId) => {
+        start.requestId = requestId;
+        onSent?.(requestId);
+      });
+    } finally {
+      if (start.requestId === null) this.openTurnStarts.delete(start);
+    }
+  }
+
+  private openTurnStartOf(threadId: string): OpenTurnStart | undefined {
+    return Array.from(this.openTurnStarts).find(
+      (start) => start.threadId === threadId,
+    );
+  }
+
+  private noteTurnStartAnswer(
+    responseId: JsonRpcId,
+    response: Record<string, unknown>,
+  ): void {
+    const start = Array.from(this.openTurnStarts).find(
+      ({ requestId }) => requestId === responseId,
+    );
+    if (!start) return;
+    this.openTurnStarts.delete(start);
+    const result = readRecord(response, 'result');
+    const turn = result ? readRecord(result, 'turn') : null;
+    const turnId = turn ? readString(turn, 'id') : undefined;
+    if (!turnId) return;
+    for (const [owner, quarantine] of Array.from(
+      this.quarantinedOwners.entries(),
+    ))
+      if (quarantine.threadId === start.threadId)
+        this.interruptLateTurn(owner, quarantine, turnId);
+  }
+
   private async resumeAfterThreadClose(
     threadId: string | undefined,
     opts: { owner?: CodexAppServerConnectionOwner; signal?: AbortSignal },
@@ -1852,9 +1793,6 @@ export class CodexAppServerConnection {
           this.canRetryForOwner(opts.owner) &&
           !opts.signal?.aborted
         ) {
-          // Another of this pool's workers may still hold the thread after
-          // unsubscribing it. Stopping that worker, when it is idle, is the
-          // only thing that frees the writer short of Codex's own unload.
           writerHandoffAttempted = true;
           if (
             (await this.handOffThreadWriter(threadId)) === 'released' &&
@@ -1927,17 +1865,12 @@ export class CodexAppServerConnection {
     return outcome;
   }
 
-  /** A released owner, or a closing connection, must not send again. */
   private canRetryForOwner(
     owner: CodexAppServerConnectionOwner | undefined,
   ): boolean {
     return !this.closing && (owner === undefined || this.clients.has(owner));
   }
 
-  /**
-   * Resolves when the app-server reports the thread closed or the delay
-   * elapses, whichever is first; rejects if the caller aborts.
-   */
   private waitForThreadClosed(
     threadId: string,
     delayMs: number,
@@ -1994,14 +1927,15 @@ export class CodexAppServerConnection {
       cancelInFlight?: boolean;
       beforeSend?: (processNumber: number) => void;
       resumeGuard?: CodexResumeGuard;
+      onSent?: (requestId: JsonRpcId) => void;
+      idleNeutral?: boolean;
     },
   ): Promise<unknown> {
+    if (opts.idleNeutral && !this.process)
+      throw new Error('The Codex app-server is not running.');
     if (opts.signal?.aborted) {
       throw abortSignalError(opts.signal);
     }
-    // A turn/start never reaches a retiring app-server: refused here and
-    // again at the write (after `beforeSend`), so every attempt (a retry or a
-    // recovery replay too) is checked. After the reset it reaches a fresh one.
     if (method === 'turn/start') this.assertProcessNotRetiring();
     const isCleanup =
       method === 'turn/interrupt' || method === 'thread/unsubscribe';
@@ -2010,8 +1944,6 @@ export class CodexAppServerConnection {
       isCleanup ||
       (opts.owner !== undefined &&
         this.externalAuthTransition?.activeOwners.has(opts.owner) === true);
-    // Cleanup for a retired process must not resurrect it or wait behind the
-    // sign-in that is waiting for this very owner to finish disposing.
     if (
       isCleanup &&
       this.getExternalAuthTransitionBarrier() &&
@@ -2025,8 +1957,6 @@ export class CodexAppServerConnection {
       if (method !== 'initialize' && !this.initialized) {
         await this.ensureInitialized({ signal: opts.signal });
       }
-      // Admission may have changed while initialization or recovery awaited.
-      // Recheck at the actual send boundary, without another async gap.
       if (canDrain() || !this.getExternalAuthTransitionBarrier()) break;
     }
     if (opts.signal?.aborted) {
@@ -2067,9 +1997,11 @@ export class CodexAppServerConnection {
       softTimeout?: SoftRequestTimeout;
       signal?: AbortSignal;
       cancelInFlight?: boolean;
+      onSent?: (requestId: JsonRpcId) => void;
+      idleNeutral?: boolean;
     },
   ): Promise<unknown> {
-    this.markActivity();
+    if (!opts.idleNeutral) this.markActivity();
     this.updateResourceRegistration();
     const id = this.nextId;
     this.nextId += 1;
@@ -2133,21 +2065,19 @@ export class CodexAppServerConnection {
           method === 'thread/inject_items' && params && 'items' in params
             ? { ...params, items: normalizeCodexHistoryCallIds(params.items) }
             : params;
-        // Serialized first (a toJSON or getter may run anything), then the
-        // retiring check after `beforeSend`, then the write of that frame.
         const frame = JSON.stringify({ id, method, params: outgoingParams });
         if (method === 'turn/start') this.assertProcessNotRetiring();
         this.writeFrame(frame);
         if (method === 'turn/start') {
           this.dispatchedTurnCount += 1;
         }
+        try {
+          opts.onSent?.(id);
+        } catch {}
         if (
           timeoutMs !== undefined &&
           this.pendingResponses.get(id) === pending
         ) {
-          // The deadline measures app-server responsiveness: it is cancelled
-          // as soon as the response frame is read, independent of transcript
-          // admission, and suspended during a last-resort hard-limit pause.
           const deadline = new RequestDeadline(timeoutMs, (): void => {
             if (this.pendingResponses.get(id) !== pending) {
               return;
@@ -2224,9 +2154,7 @@ export class CodexAppServerConnection {
     }
     try {
       pending.softTimeout?.onLateResponse(outcome);
-    } catch {
-      // A consumer callback must not break response routing for other owners.
-    }
+    } catch {}
   }
 
   private settleAllRetainedResponses(error: Error): void {
@@ -2278,13 +2206,6 @@ export class CodexAppServerConnection {
     });
   }
 
-  /**
-   * A thread request answered after its caller gave up. A thread created by a
-   * late `thread/start` or `thread/fork` was never returned to anyone, so it
-   * is deleted. A late `thread/resume` leaves this connection subscribed to a
-   * thread no owner routes, so it is unsubscribed unless an owner has resumed
-   * the thread since.
-   */
   private reapLateThreadResponse(
     responseId: JsonRpcId,
     response: Record<string, unknown>,
@@ -2297,9 +2218,6 @@ export class CodexAppServerConnection {
     const result = readRecord(response, 'result');
     const thread = result ? readRecord(result, 'thread') : null;
     const threadId = thread ? readString(thread, 'id') : undefined;
-    // A newer resume of the same thread will claim this subscription;
-    // unsubscribing now would drop that resume's notifications. A fork
-    // answered with its source never touches the source.
     if (
       !threadId ||
       this.isThreadClaimed(threadId) ||
@@ -2307,7 +2225,6 @@ export class CodexAppServerConnection {
     )
       return;
 
-    // Its notifications must not fall through to the sole-owner fallback.
     this.disposedThreadTombstones.add(threadId);
     if (method === 'thread/resume') {
       this.unsubscribeThreadBestEffort(threadId);
@@ -2322,12 +2239,6 @@ export class CodexAppServerConnection {
     });
   }
 
-  /**
-   * Replaces a worker that stopped answering `owner`'s thread request, but
-   * only when no other owner has live work on it: a turn, an in-flight
-   * request, or a pending server request. Returns whether the worker was
-   * stopped; the next request starts a fresh one.
-   */
   recycleUnresponsiveProcess(owner: CodexAppServerConnectionOwner): boolean {
     const proc = this.process;
     if (
@@ -2350,13 +2261,6 @@ export class CodexAppServerConnection {
     return true;
   }
 
-  /**
-   * Calls `onExpire` once `ms` pass without the frame `owner` awaits from the
-   * app-server. While stdout is paused at the retained-frame cap, or frames
-   * already read for `owner` wait in its lane, that frame may be among them:
-   * the deadline is extended, by at most
-   * {@link MAX_BACKLOG_DEADLINE_EXTENSION_MS} in total. Returns a cancel.
-   */
   scheduleBacklogAwareDeadline(
     owner: CodexAppServerConnectionOwner,
     ms: number,
@@ -2412,7 +2316,6 @@ export class CodexAppServerConnection {
           await this.waitForExternalAuthTransition();
         if (!this.shouldContinueStartupRetryLoop())
           throw new Error('Codex app-server startup cancelled');
-        // CAN-10040: read at every spawn, never cached; see the guard.
         const env = this.spawnEnvironment();
         const guardArgs = await sharedMarketplaceGuardArgs({
           environment: env,
@@ -2444,23 +2347,12 @@ export class CodexAppServerConnection {
     }
   }
 
-  /**
-   * The `initialize` handshake is the one request that can hang indefinitely
-   * when the app-server process comes up but wedges before serving JSON-RPC —
-   * typically because the shared Codex state DB is locked by an orphaned
-   * app-server from a previous app run or is mid-recovery. Without a bound,
-   * the first Codex chat turn after such a restart spins forever with no
-   * error and no process-exit diagnostic. Bound it, kill the wedged process,
-   * and surface a retryable failure instead.
-   */
   private async requestInitializeWithTimeout(): Promise<void> {
     const proc = this.process;
     const initializeRequest = this.request('initialize', {
       clientInfo: getCodexRuntimeHostHooks().clientInfo(),
       capabilities: { experimentalApi: true, requestAttestation: false },
     });
-    // The exit handler rejects the pending request after the timeout kill;
-    // the race below has already settled by then, so swallow that rejection.
     void initializeRequest.catch(() => {});
 
     let timer: NodeJS.Timeout | null = null;
@@ -2580,9 +2472,7 @@ export class CodexAppServerConnection {
             };
             this.send({ id: requestId, result });
           }
-        } catch {
-          // Best effort: local tracking still must be cleared below.
-        }
+        } catch {}
       }
     }
 
@@ -2646,14 +2536,6 @@ export class CodexAppServerConnection {
     return this.dispatchedTurnCount;
   }
 
-  /**
-   * Returns whether a diagnostic was actually recorded. Callers that dedupe
-   * (the pressure backoff stamps `reportedBackoffStep`) must only mark a step
-   * reported when this returns `true` - on the tick right after a suspension
-   * `this.process` is normally `null`, so stamping unconditionally would burn
-   * the step on a record that was never written and hide the skip if an
-   * app-server respawns later in the same backoff window.
-   */
   recordPressureSuspendSkipped(
     skippedReason: 'minimum-process-lifetime' | 'pressure-backoff',
     details: { processUptimeMs?: number; retryAfterMs?: number } = {},
@@ -2683,15 +2565,6 @@ export class CodexAppServerConnection {
       : Math.max(0, Date.now() - this.processStartedAt);
   }
 
-  /**
-   * Drop process-local provider state after an external `codex login` flow.
-   * Unlike memory-pressure suspension, stale administrative reads are
-   * deliberately rejected so they cannot keep the old account alive or race a
-   * fresh account probe. Active turns owned outside the interactive session
-   * manager (for example a pipeline worker) may finish, but the connection is
-   * marked stale immediately and cannot accept another request before it is
-   * retired.
-   */
   suspendProcessForExternalAuthChange(): Promise<boolean> {
     if (this.externalAuthTransition) {
       return this.externalAuthTransition.promise;
@@ -2904,8 +2777,6 @@ export class CodexAppServerConnection {
     );
     this.abandonedThreadRequests.clear();
     this.idleRetainedThreads.clear();
-    // Frames retained for held owners belong to the worker being suspended;
-    // like the unread pipe bytes they replace, they are dropped with it.
     this.ownerLanes.discardAll();
     this.loadedThreadProviderRoutes.clear();
     this.closedProviderRouteThreads.clear();
@@ -2986,10 +2857,6 @@ export class CodexAppServerConnection {
         if (this.pendingDisposedTurnInterrupts.get(owner) !== pending) {
           return;
         }
-        // Codex acknowledges turn/interrupt before emitting turn/completed.
-        // Retain routing until that terminal notification arrives so it cannot
-        // fall through to a surviving pooled owner. Bound the retained state in
-        // case the server never emits the terminal event.
         pending.cancelTerminalDeadline = this.scheduleBacklogAwareDeadline(
           owner,
           DISPOSED_TURN_TERMINAL_GRACE_MS,
@@ -3003,9 +2870,6 @@ export class CodexAppServerConnection {
           this.pendingDisposedTurnInterrupts.delete(owner);
           this.clearReleasedOwnerRouting(owner);
         }
-        // The shared process is the only enforceable execution boundary. Once
-        // a bounded interrupt fails, stop it immediately even if a peer is
-        // active so the disposed dangerFullAccess turn cannot keep running.
         this.triggerSharedRestart(owner, ownerError, target, true);
       });
   }
@@ -3020,8 +2884,6 @@ export class CodexAppServerConnection {
     pending.cancelTerminalDeadline?.();
     this.pendingDisposedTurnInterrupts.delete(owner);
     if (this.quarantinedOwners.has(owner)) {
-      // Quarantine still needs the thread route to observe the matching
-      // terminal notification. Its own completion path performs cleanup.
       this.markActivity();
       this.updateResourceRegistration();
       return;
@@ -3049,13 +2911,8 @@ export class CodexAppServerConnection {
           { owner, timeoutMs: attemptTimeoutMs },
         );
         return;
-      } catch {
-        // Retry once before falling back to owner-scoped or shared recovery.
-      }
+      } catch {}
     }
-    // A pooled process cannot revoke just one owner's native execution. After
-    // both bounded turn/interrupt attempts fail, terminate the shared process
-    // immediately rather than leaving a dangerFullAccess turn quarantined.
     this.triggerSharedRestart(owner, new Error('turn_cancelled'), target, true);
   }
 
@@ -3071,11 +2928,6 @@ export class CodexAppServerConnection {
     }
 
     if (!force && this.hasBusyPeer(owner)) {
-      // A pooled app-server is shared infrastructure. Restarting it to recover
-      // one owner's failed interrupt must never terminate another owner's live
-      // turn or in-flight request. Fail and reset only the requesting owner;
-      // its normal session lifecycle can dispose or recreate that client while
-      // peers continue using the existing process.
       this.flushPendingServerRequestsForOwner(owner, true);
       const existingQuarantine = this.quarantinedOwners.get(owner);
       if (existingQuarantine) {
@@ -3091,20 +2943,20 @@ export class CodexAppServerConnection {
 
       const target = recoveryTarget ?? owner.getActiveTurnInterruptTarget();
       if (target) {
-        // The process cannot be killed without disrupting the busy peer. Keep
-        // this turn quarantined and routed until Codex reports it terminal.
-        // A turn/start response can still be pending here, so preserve the
-        // owner's request until its turn ID is available for interruption.
-        const quarantine = {
+        const quarantine: QuarantinedOwner = {
           error: ownerError,
           threadId: target.threadId,
           turnId: target.turnId,
           retryTimer: null,
           cancelDeadline: null,
+          emptyIdInterrupt: 'usable',
+          ended: false,
         };
         this.quarantinedOwners.set(owner, quarantine);
         this.scheduleQuarantinedTurnDeadline(owner, quarantine);
-        this.scheduleQuarantinedTurnRecovery(owner, quarantine);
+        if (quarantine.turnId)
+          this.scheduleQuarantinedTurnRecovery(owner, quarantine);
+        else void this.recoverQuarantinedTurn(owner, quarantine);
       } else {
         this.rejectPendingRequestsForOwner(owner, ownerError);
         owner.rejectActiveTurn(ownerError);
@@ -3156,21 +3008,14 @@ export class CodexAppServerConnection {
         if (this.isProcessAlive(proc)) {
           this.terminateProcess(proc, 'SIGKILL');
         }
-      } catch {
-        // Best effort after the connection state has already been torn down.
-      }
+      } catch {}
     }, INTERRUPT_PROCESS_GRACE_MS);
   }
 
-  private hasBusyPeer(owner: CodexAppServerConnectionOwner): boolean {
+  hasBusyPeer(owner: CodexAppServerConnectionOwner): boolean {
     return this.busyPeers(owner).length > 0;
   }
 
-  /**
-   * Other owners with live work on this worker: an active turn, an in-flight
-   * request, or a pending server request. An owner whose own turn is being
-   * cancelled is not protected.
-   */
   private busyPeers(
     owner: CodexAppServerConnectionOwner | undefined,
   ): CodexAppServerConnectionOwner[] {
@@ -3208,6 +3053,7 @@ export class CodexAppServerConnection {
   ): void {
     if (
       this.quarantinedOwners.get(owner) !== quarantine ||
+      quarantine.ended ||
       quarantine.retryTimer !== null
     ) {
       return;
@@ -3231,9 +3077,6 @@ export class CodexAppServerConnection {
       return;
     }
 
-    // The interrupt acknowledgement or terminal frame may wait in a stdout
-    // backlog. A paused stdout also stalls the quarantined turn's own output,
-    // so waiting for it (boundedly) does not leave the turn running freely.
     quarantine.cancelDeadline = this.scheduleBacklogAwareDeadline(
       owner,
       QUARANTINED_INTERRUPT_DEADLINE_MS,
@@ -3248,10 +3091,6 @@ export class CodexAppServerConnection {
         }
         this.quarantinedOwners.delete(owner);
         this.clearReleasedOwnerRouting(owner);
-        // A failed interrupt must not leave a dangerFullAccess turn running
-        // indefinitely. Once the deadline expires, process-level recovery
-        // takes precedence over preserving a busy peer on the shared
-        // app-server. The target keeps its thread refused until exit.
         const { threadId, turnId } = quarantine;
         this.triggerSharedRestart(
           owner,
@@ -3267,7 +3106,7 @@ export class CodexAppServerConnection {
     owner: CodexAppServerConnectionOwner,
     quarantine: QuarantinedOwner,
   ): Promise<void> {
-    if (this.quarantinedOwners.get(owner) !== quarantine) {
+    if (this.quarantinedOwners.get(owner) !== quarantine || quarantine.ended) {
       return;
     }
 
@@ -3282,7 +3121,9 @@ export class CodexAppServerConnection {
         quarantine.threadId = target.threadId;
         quarantine.turnId = target.turnId;
       } else {
-        this.scheduleQuarantinedTurnRecovery(owner, quarantine);
+        await this.stopTurnWithoutId(owner, quarantine);
+        if (!quarantine.turnId)
+          this.scheduleQuarantinedTurnRecovery(owner, quarantine);
         return;
       }
     }
@@ -3296,11 +3137,121 @@ export class CodexAppServerConnection {
         },
         { owner, timeoutMs: INTERRUPT_REQUEST_TIMEOUT_MS / 2 },
       );
-    } catch {
-      // Keep retrying while a peer prevents process-level recovery.
-    }
+    } catch {}
 
     this.scheduleQuarantinedTurnRecovery(owner, quarantine);
+  }
+
+  private interruptLateTurn(
+    owner: CodexAppServerConnectionOwner,
+    quarantine: QuarantinedOwner,
+    turnId: string,
+  ): void {
+    if (
+      this.quarantinedOwners.get(owner) !== quarantine ||
+      quarantine.turnId ||
+      quarantine.ended
+    )
+      return;
+    quarantine.turnId = turnId;
+    if (quarantine.retryTimer !== null) {
+      clearTimeout(quarantine.retryTimer);
+      quarantine.retryTimer = null;
+    }
+    void this.recoverQuarantinedTurn(owner, quarantine);
+  }
+
+  private async stopTurnWithoutId(
+    owner: CodexAppServerConnectionOwner,
+    quarantine: QuarantinedOwner,
+  ): Promise<void> {
+    const { threadId } = quarantine;
+    const start = this.openTurnStartOf(threadId);
+    if (
+      start &&
+      start.requestId !== null &&
+      quarantine.emptyIdInterrupt === 'usable'
+    )
+      this.interruptWithEmptyId(owner, quarantine);
+    const options = { owner, timeoutMs: INTERRUPT_REQUEST_TIMEOUT_MS / 2 };
+    try {
+      if (start) {
+        const page: unknown = await this.request(
+          'thread/turns/list',
+          { threadId, limit: 1 },
+          options,
+        );
+        const turns: unknown = isRecord(page) ? page.data : undefined;
+        const newest: unknown = Array.isArray(turns) ? turns[0] : undefined;
+        const turnId = isRecord(newest) ? readString(newest, 'id') : undefined;
+        if (
+          turnId &&
+          isRecord(newest) &&
+          readString(newest, 'status') === 'inProgress'
+        )
+          this.interruptLateTurn(owner, quarantine, turnId);
+        return;
+      }
+      const response: unknown = await this.request(
+        'thread/read',
+        { threadId, includeTurns: false },
+        options,
+      );
+      const thread = isRecord(response) ? readRecord(response, 'thread') : null;
+      const status = thread ? readRecord(thread, 'status') : null;
+      const type = status ? readString(status, 'type') : undefined;
+      if (!quarantine.turnId && type !== undefined && type !== 'active')
+        this.endQuarantine(owner, quarantine);
+    } catch {}
+  }
+
+  private interruptWithEmptyId(
+    owner: CodexAppServerConnectionOwner,
+    quarantine: QuarantinedOwner,
+  ): void {
+    quarantine.emptyIdInterrupt = 'unanswered';
+    const answered = (next: 'usable' | 'refused'): void => {
+      quarantine.emptyIdInterrupt = next;
+      if (quarantine.ended) this.endQuarantine(owner, quarantine);
+    };
+    void this.request(
+      'turn/interrupt',
+      { threadId: quarantine.threadId, turnId: '' },
+      {
+        owner,
+        timeoutMs:
+          QUARANTINED_INTERRUPT_DEADLINE_MS +
+          MAX_BACKLOG_DEADLINE_EXTENSION_MS +
+          INTERRUPT_REQUEST_TIMEOUT_MS,
+      },
+    ).then(
+      () => answered('usable'),
+      (error: unknown) =>
+        answered(isNoActiveCodexTurnError(error) ? 'usable' : 'refused'),
+    );
+  }
+
+  private endQuarantine(
+    owner: CodexAppServerConnectionOwner,
+    quarantine: QuarantinedOwner,
+  ): void {
+    if (this.quarantinedOwners.get(owner) !== quarantine) return;
+    quarantine.ended = true;
+    if (quarantine.retryTimer !== null) {
+      clearTimeout(quarantine.retryTimer);
+      quarantine.retryTimer = null;
+    }
+    if (quarantine.emptyIdInterrupt === 'unanswered') return;
+    quarantine.cancelDeadline?.();
+    this.quarantinedOwners.delete(owner);
+    this.rejectPendingRequestsForOwner(owner, quarantine.error);
+    owner.rejectActiveTurn(quarantine.error);
+    owner.markProcessFailed();
+    this.clearOwnerRouting(owner);
+    this.unsubscribeThreadBestEffort(quarantine.threadId);
+    this.markActivity();
+    this.updateResourceRegistration();
+    this.tryCompleteExternalAuthTransition();
   }
 
   private isOwnerCancelling(owner: CodexAppServerConnectionOwner): boolean {
@@ -3319,6 +3270,7 @@ export class CodexAppServerConnection {
       quarantine.cancelDeadline?.();
     }
     this.quarantinedOwners.clear();
+    this.openTurnStarts.clear();
     owners.forEach((owner) => this.clearReleasedOwnerRouting(owner));
   }
 
@@ -3333,7 +3285,6 @@ export class CodexAppServerConnection {
     owners.forEach((owner) => this.clearReleasedOwnerRouting(owner));
   }
 
-  /** A released owner keeps its routes only while it is stopping a turn. */
   private clearReleasedOwnerRouting(
     owner: CodexAppServerConnectionOwner,
   ): void {
@@ -3485,20 +3436,14 @@ export class CodexAppServerConnection {
     this.idleTimer.unref();
   }
 
-  /** The environment the app-server is spawned with. */
   private spawnEnvironment(): NodeJS.ProcessEnv {
-    // A restricted or agent worker gets its profile's env and nothing else.
     return this.options.environmentPolicy !== undefined &&
       this.options.environmentPolicy !== 'inherit'
-      ? // The allowlist carries no proxy variables, but Codex still
-        // reads the system proxy, so loopback is bypassed here too.
-        applyLoopbackProxyBypass(
+      ? applyLoopbackProxyBypass(
           { ...this.extraEnv },
           { replaceWindowsBypassList: true },
         )
-      : // Codex reaches the gateway proxy over loopback; on Windows
-        // this also sets NO_PROXY when the user has none (CAN-9084).
-        applyLoopbackProxyBypass(
+      : applyLoopbackProxyBypass(
           {
             ...getEnhancedEnv({
               environment: false,
@@ -3516,6 +3461,7 @@ export class CodexAppServerConnection {
     env: NodeJS.ProcessEnv,
     guardArgs: readonly string[],
   ): void {
+    this.options.commandLifetime?.throwIfAborted();
     if (this.process) return;
     this.ownerLanes.discardAll();
     this.closing = false;
@@ -3529,11 +3475,8 @@ export class CodexAppServerConnection {
       getBundledCodexBinaryPath(),
       [
         'app-server',
-        // Canopy lists plugins itself, and keeps plugin skill descriptions.
-        // See app-server-features.ts.
         ...CODEX_APP_SERVER_FEATURE_CONFIG_ARGS,
         ...(this.configArgs ?? []),
-        // CAN-10040: after configArgs, since Codex applies `-c` in order.
         ...guardArgs,
       ],
       {
@@ -3545,6 +3488,7 @@ export class CodexAppServerConnection {
       },
     );
     this.process = proc;
+    this.usageLimitReset.clear();
     startedProcessCount += 1;
     this.processNumber = startedProcessCount;
     this.loadedRootThreadIds.clear();
@@ -3578,9 +3522,8 @@ export class CodexAppServerConnection {
     proc.stdout.setEncoding('utf8');
     proc.stderr.setEncoding('utf8');
     proc.stderr.on('data', (chunk: unknown) => {
+      if (this.options.commandLifetime) return;
       const rawText = String(chunk);
-      // A forgotten process can outlive its replacement; its output must not
-      // enter the replacement's failure messages.
       if (this.process === proc) {
         this.stderrTail = appendCapturedStderr(this.stderrTail, rawText);
       }
@@ -3592,10 +3535,6 @@ export class CodexAppServerConnection {
       else console.warn('[codex-app-server]', text);
     });
     const handleProcessError = (error: Error, transport = 'process'): void => {
-      // A failed kill also emits 'error'. A process that is still running
-      // stays in the PID registry until its `exit`, so the quit and launch
-      // sweeps can still kill it. A process that never spawned has no pid
-      // and never exits, so unregister it here.
       if (typeof proc.pid !== 'number' || !this.isProcessAlive(proc)) {
         getCodexRuntimeHostHooks().unregisterProcessOwner(proc);
       }
@@ -3635,8 +3574,6 @@ export class CodexAppServerConnection {
       this.terminateProcess(proc, 'SIGTERM');
     };
     proc.on('error', (error) => handleProcessError(error));
-    // ChildProcess 'error' does not cover Writable errors. Retain this
-    // listener on old pipes as well: late errors must not escape after restart.
     proc.stdin.on('error', (error) => handleProcessError(error, 'stdin'));
     proc.on('exit', (code, signal) => {
       getCodexRuntimeHostHooks().unregisterProcessOwner(proc);
@@ -3645,6 +3582,7 @@ export class CodexAppServerConnection {
       }
       this.unregisterResource();
       if (this.closing) return;
+      this.endCrashedProcessGroup(proc);
       if (this.pendingSharedRestartOwner) {
         this.notifyProcessExit(
           proc,
@@ -3677,7 +3615,7 @@ export class CodexAppServerConnection {
       }
       const outputStreamClosed = this.pendingProcessFailureError !== null;
       const processFailureError =
-        this.pendingProcessFailureError ??
+        this.pendingProcessFailureError?.() ??
         this.buildProcessFailureError('Codex app-server exited', code, signal);
       this.pendingProcessFailureError = null;
       const recoveryScheduled = this.shouldRecoverUnexpectedExit(
@@ -3706,10 +3644,8 @@ export class CodexAppServerConnection {
         );
         return;
       }
-      const processFailureError = this.buildProcessFailureError(
-        'Codex app-server output stream closed',
-      );
-      this.pendingProcessFailureError = processFailureError;
+      this.pendingProcessFailureError = (): Error =>
+        this.buildProcessFailureError('Codex app-server output stream closed');
       this.terminateProcess(proc, 'SIGTERM');
     });
 
@@ -3722,21 +3658,19 @@ export class CodexAppServerConnection {
       if (this.process !== proc || this.stdout !== stdout) return;
       if (!line.trim()) return;
       try {
+        this.lineOwner = undefined;
         this.handleLine(line);
       } catch (error) {
         this.failAllAndTerminate(
           error instanceof Error ? error : new Error(String(error)),
+          this.lineOwner,
         );
+      } finally {
+        this.lineOwner = undefined;
       }
     });
   }
 
-  /**
-   * Reads and routes one frame in pipe order. Connection-level routing state
-   * (thread and item owners, request bookkeeping) is updated here, before any
-   * later frame is read. Delivery to an owner goes through that owner's
-   * admission lane, so one owner's pending admission never delays another.
-   */
   private handleLine(line: string): void {
     let parsedValue: unknown;
     try {
@@ -3773,9 +3707,6 @@ export class CodexAppServerConnection {
     method: string,
     request: Record<string, unknown>,
   ): void {
-    // Server requests can await user approval or tool work, including RPCs
-    // whose responses arrive on this same shared stream. Track their failures
-    // independently; never hold an owner lane on that callback.
     const handle = (): void => {
       void this.handleServerRequest(requestId, method, request).catch(
         (error: unknown) =>
@@ -3792,6 +3723,7 @@ export class CodexAppServerConnection {
     if (typeof responseId === 'undefined') {
       return;
     }
+    this.noteTurnStartAnswer(responseId, response);
 
     const pending = this.pendingResponses.get(responseId);
     if (!pending) {
@@ -3834,8 +3766,6 @@ export class CodexAppServerConnection {
       return;
     }
     if (pending.responseReceived) return;
-    // The app-server has answered. Admission to the owner is Canopy-side work
-    // and must not count against the request's responsiveness deadline.
     pending.responseReceived = true;
     pending.deadline?.cancel();
 
@@ -3860,10 +3790,6 @@ export class CodexAppServerConnection {
     }
     const owner = pending.owner;
     if (owner && !error && threadId && isThreadMutationMethod(pending.method)) {
-      // Thread-scoped notifications can be emitted in the same stdout batch
-      // as the mutating response. Route them as soon as the response is
-      // read, before resolving the promise; the durable thread handle replaces this
-      // provisional owner.
       this.registerRootThread(threadId, owner);
     }
     this.deliverResponse(responseId, pending, response);
@@ -3875,7 +3801,6 @@ export class CodexAppServerConnection {
     pending: PendingResponse,
     response: Record<string, unknown>,
   ): void {
-    // Thread registration callbacks may have cancelled or rejected this RPC.
     if (this.pendingResponses.get(responseId) !== pending) return;
     this.pendingResponses.delete(responseId);
 
@@ -3924,7 +3849,6 @@ export class CodexAppServerConnection {
         return;
       }
       case 'currentTime/read': {
-        // Compatibility reply for older Codex binaries.
         this.send({
           id: requestId,
           result: { currentTimeAt: Math.floor(Date.now() / 1000) },
@@ -3984,7 +3908,6 @@ export class CodexAppServerConnection {
         controller: new AbortController(),
       };
       this.trackPendingServerRequest(owner, requestId, pending);
-      // The fallback approval looks up its MCP item, like a file change.
       await this.trackPendingServerRequestHandler(
         owner,
         this.afterOwnerTranscript(owner, requestId, pending, () =>
@@ -4014,26 +3937,12 @@ export class CodexAppServerConnection {
     );
   }
 
-  /**
-   * Routes an approval-shaped server request (`item/commandExecution/
-   * requestApproval`, `item/fileChange/requestApproval`,
-   * `item/permissions/requestApproval`, legacy `execCommandApproval` /
-   * `applyPatchApproval`, and `mcpServer/elicitation/request`) to the owning
-   * session's approval handle. Unlike `routeRequestUserInput`, a missing or
-   * cancelling owner does not error-reply with `-32000` — it fails closed
-   * with the method's deny-shaped response so an approval request can never
-   * silently hang or resolve to an allow.
-   */
   private async routeApprovalRequest(
     requestId: JsonRpcId,
     method: string,
     request: Record<string, unknown>,
   ): Promise<void> {
     const params = readRecord(request, 'params');
-    // Legacy `execCommandApproval` / `applyPatchApproval` params carry the
-    // thread under `conversationId` rather than `threadId`; `extractApproval
-    // ThreadId` falls back to it so legacy routing actually reaches an owner
-    // instead of always failing closed for those two methods.
     const threadId = extractApprovalThreadId(params);
     const owner = this.resolveOwnerForThread(threadId);
     if (
@@ -4053,8 +3962,6 @@ export class CodexAppServerConnection {
       controller: new AbortController(),
     };
     this.trackPendingServerRequest(owner, requestId, pending);
-    // A file-change approval names its item, whose changed paths arrive on
-    // that item's frames.
     await this.trackPendingServerRequestHandler(
       owner,
       method === 'item/fileChange/requestApproval'
@@ -4075,12 +3982,6 @@ export class CodexAppServerConnection {
     );
   }
 
-  /**
-   * Runs `decide` once the transcript read before this request is admitted.
-   * For approvals that look up their item, whose frames may still be waiting
-   * for admission when the request is read. If the worker goes away first,
-   * the worker-loss path answers or drops the request.
-   */
   private afterOwnerTranscript(
     owner: CodexAppServerConnectionOwner,
     requestId: JsonRpcId,
@@ -4089,16 +3990,13 @@ export class CodexAppServerConnection {
   ): Promise<void> {
     const transcript = this.ownerLanes.whenDrained(owner);
     if (!transcript) {
-      return this.isPendingServerRequest(owner, requestId, pending)
+      return this.isPendingServerRequest(requestId, pending)
         ? decide()
         : Promise.resolve();
     }
     return transcript.then(
       () =>
-        this.clients.has(owner) &&
-        this.isPendingServerRequest(owner, requestId, pending)
-          ? decide()
-          : undefined,
+        this.isPendingServerRequest(requestId, pending) ? decide() : undefined,
       () => undefined,
     );
   }
@@ -4187,15 +4085,6 @@ export class CodexAppServerConnection {
     const owner = this.resolveOwnerForThread(threadId);
 
     if (approvalKind !== 'mcp_tool_call') {
-      // A genuine MCP elicitation from the tool itself, not a
-      // Canopy-synthesized tool-call approval prompt. Forward it to the
-      // owner's approval dispatcher — same owner-resolution / pending-
-      // tracking / fail-closed-decline-when-no-owner pattern
-      // `routeApprovalRequest` uses, and deliberately no timeout race, since
-      // approval prompts (including the ask-user bridge this can trigger)
-      // never time out by default. The owner's `handleMcpElicitationRequest`
-      // bridges `form` mode to the ask-user UI and declines `url` /
-      // `openai/form` modes.
       if (
         !owner ||
         typeof threadId !== 'string' ||
@@ -4227,9 +4116,6 @@ export class CodexAppServerConnection {
       return;
     }
 
-    // Current Codex builds omit the call ID and tool name from synthesized
-    // approvals. Bind that form only to one still-active item in the exact
-    // thread, turn, server and arguments; never guess across concurrent calls.
     const candidates =
       !suppliedCallId && threadId && turnId && normalizedArguments !== undefined
         ? Array.from(this.mcpToolCalls.values()).filter(
@@ -4280,9 +4166,6 @@ export class CodexAppServerConnection {
       controller: new AbortController(),
     };
     this.trackPendingServerRequest(owner, requestId, pending);
-    // Interactive approval prompts are user-paced. Owner/session disposal
-    // remains responsible for declining and closing them; a fixed connection
-    // timeout would detach a still-visible prompt from its provider request.
     await this.trackPendingServerRequestHandler(
       owner,
       owner.handleMcpElicitation(
@@ -4320,13 +4203,12 @@ export class CodexAppServerConnection {
   }
 
   private isPendingServerRequest(
-    owner: CodexAppServerConnectionOwner,
     requestId: JsonRpcId,
     pending: PendingServerRequest,
   ): boolean {
-    return (
-      this.pendingServerRequestsByOwner.get(owner)?.get(requestId) === pending
-    );
+    for (const [owner, requests] of this.pendingServerRequestsByOwner)
+      if (requests.get(requestId) === pending) return this.clients.has(owner);
+    return false;
   }
 
   private cancelResolvedPromptRequest(params: Record<string, unknown>): void {
@@ -4420,9 +4302,7 @@ export class CodexAppServerConnection {
     for (const client of Array.from(this.clients)) {
       try {
         client.handleUnroutedUnknownNotification?.(method);
-      } catch {
-        // Diagnostics must never change notification routing.
-      }
+      } catch {}
     }
   }
 
@@ -4438,7 +4318,6 @@ export class CodexAppServerConnection {
     }
 
     if (method === 'serverRequest/resolved') {
-      // Apply prompt cancellation before this control frame reaches its owner.
       this.cancelResolvedPromptRequest(params);
     }
 
@@ -4448,6 +4327,7 @@ export class CodexAppServerConnection {
     ) {
       this.markActivity();
       this.updateResourceRegistration();
+      this.usageLimitReset.observe(method, params);
       this.fanOutAccountNotification(method, notification);
       return;
     }
@@ -4456,19 +4336,16 @@ export class CodexAppServerConnection {
       const closedThreadId = readString(params, 'threadId');
       if (closedThreadId) {
         this.loadedThreadProviderRoutes.delete(closedThreadId);
-        // Only root setup can commit a provider identity. Keep close guards
-        // bounded by those roots rather than retaining every child close.
         if (this.loadedRootThreadIds.has(closedThreadId)) {
           this.closedProviderRouteThreads.add(closedThreadId);
         }
         this.idleRetainedThreads.delete(closedThreadId);
+        this.unnamedThreadTurns.delete(closedThreadId);
         for (const wake of Array.from(
           this.threadClosedWaiters.get(closedThreadId) ?? [],
         )) {
           wake();
         }
-        // A closed thread that no owner routes (the usual case: its owner was
-        // released first) must not fall through to the sole-owner fallback.
         if (!this.resolveOwnerForThread(closedThreadId)) return;
       }
     }
@@ -4482,6 +4359,8 @@ export class CodexAppServerConnection {
       ) {
         return;
       }
+      if (this.holdUnnamedThreadTurn(method, params, notification, line))
+        return;
       this.reportUnroutedUnknownNotification(method);
       const threadId = this.extractNotificationThreadId(method, params);
       if (threadId && !this.disposedThreadTombstones.has(threadId)) {
@@ -4493,6 +4372,7 @@ export class CodexAppServerConnection {
       }
       return;
     }
+    this.lineOwner = owner;
 
     if (
       method === 'thread/started' &&
@@ -4501,7 +4381,7 @@ export class CodexAppServerConnection {
       const thread = readRecord(params, 'thread');
       const startedThreadId = thread ? readString(thread, 'id') : undefined;
       if (startedThreadId) {
-        this.registerSubagentThread(startedThreadId, owner);
+        this.claimSubagentThread(startedThreadId, owner);
       }
     }
 
@@ -4514,7 +4394,7 @@ export class CodexAppServerConnection {
       ) {
         const subagentThreadId = readString(item, 'agentThreadId');
         if (subagentThreadId) {
-          this.registerSubagentThread(subagentThreadId, owner);
+          this.claimSubagentThread(subagentThreadId, owner);
         }
       }
     }
@@ -4526,8 +4406,6 @@ export class CodexAppServerConnection {
     } else {
       this.trackItemOwner(itemId, owner);
     }
-    // Protocol control must never wait on transcript persistence. Observe a
-    // returned routing receipt independently rather than holding this lane.
     if (!this.isTranscriptNotification(method)) {
       const admission = this.deliverNotification(
         owner,
@@ -4544,10 +4422,6 @@ export class CodexAppServerConnection {
     this.ownerLanes.dispatch(owner, {
       kind: 'notification',
       producedAtMs: this.extractNotificationProducedAtMs(method, params),
-      // `turn/diff/updated` resends the turn's whole aggregated diff on every
-      // file change: it is the protocol's repeated full snapshot. Over the
-      // owner's soft cap only the newest diff of each turn is kept. Deltas,
-      // items and output are never coalesced.
       coalesceKey:
         method === 'turn/diff/updated'
           ? JSON.stringify([
@@ -4555,9 +4429,6 @@ export class CodexAppServerConnection {
               readString(params, 'turnId'),
             ])
           : undefined,
-      // Streamed item notifications are the volume of a turn and carry no
-      // turn or thread boundary: under a host budget they may be delivered
-      // while the owner's earlier admissions are pending.
       overlap: method.startsWith('item/'),
       measureBytes: (): number => Buffer.byteLength(line, 'utf8'),
       deliver: (): void | Promise<void> =>
@@ -4600,20 +4471,15 @@ export class CodexAppServerConnection {
     const proc = this.process;
     if (admission)
       void admission.catch((error: unknown) => {
-        // A drain the connection discarded with its worker is not a new
-        // failure: the restart or recovery that discarded it settles turns.
         if (error instanceof TranscriptAdmissionDiscardedError) return;
         if (this.process === proc && this.clients.has(owner))
           this.failAllAndTerminate(
             error instanceof Error ? error : new Error(String(error)),
+            owner,
           );
       });
   }
 
-  /**
-   * Delivers one routed notification to its owner, in that owner's pipe
-   * order. A returned promise is the owner's admission for the frame.
-   */
   private deliverNotification(
     owner: CodexAppServerConnectionOwner,
     method: string,
@@ -4646,26 +4512,18 @@ export class CodexAppServerConnection {
         readString(params, 'threadId') === quarantine.threadId
       ) {
         const turn = readRecord(params, 'turn');
-        quarantine.turnId = turn ? (readString(turn, 'id') ?? null) : null;
+        const turnId = turn ? readString(turn, 'id') : undefined;
+        if (turnId && method === 'turn/started')
+          this.interruptLateTurn(owner, quarantine, turnId);
+        else quarantine.turnId = turnId ?? null;
       }
-      if (this.isQuarantinedTurnTerminal(method, params, quarantine)) {
-        if (quarantine.retryTimer !== null) {
-          clearTimeout(quarantine.retryTimer);
-        }
-        quarantine.cancelDeadline?.();
-        this.quarantinedOwners.delete(owner);
-        owner.rejectActiveTurn(quarantine.error);
-        owner.markProcessFailed();
-        this.clearOwnerRouting(owner);
-        this.unsubscribeThreadBestEffort(quarantine.threadId);
-      }
+      if (this.isQuarantinedTurnTerminal(method, params, quarantine))
+        this.endQuarantine(owner, quarantine);
       this.markActivity();
       this.updateResourceRegistration();
       this.tryCompleteExternalAuthTransition();
       return;
     }
-    // Owners that do not finalize transcript content may ignore the drain;
-    // the lanes observe its rejection, so an owner never has to.
     const admission = owner.handleConnectionNotification(
       method,
       notification,
@@ -4675,9 +4533,6 @@ export class CodexAppServerConnection {
     this.updateResourceRegistration();
     this.tryCompleteExternalAuthTransition();
     if (this.externalAuthTransition) {
-      // RuntimeThreadHandle may clear activeTurn in a promise continuation
-      // scheduled by any terminal or failure notification. Recheck after that
-      // continuation so an auth cutover cannot remain parked.
       queueMicrotask(() => this.tryCompleteExternalAuthTransition());
     }
     return admission && typeof admission.then === 'function'
@@ -4709,6 +4564,37 @@ export class CodexAppServerConnection {
     return true;
   }
 
+  private holdUnnamedThreadTurn(
+    method: string,
+    params: Record<string, unknown>,
+    notification: Record<string, unknown>,
+    line: string,
+  ): boolean {
+    const threadId = this.extractNotificationThreadId(method, params);
+    if (
+      !threadId ||
+      this.disposedThreadTombstones.has(threadId) ||
+      this.loadedRootThreadIds.has(threadId)
+    )
+      return false;
+    const held = this.unnamedThreadTurns.get(threadId);
+    if (method === 'turn/completed' && held) {
+      this.unnamedThreadTurns.set(threadId, [
+        ...held.slice(0, 1),
+        { method, notification, line },
+      ]);
+      return true;
+    }
+    if (method !== 'turn/started') return false;
+    this.unnamedThreadTurns.delete(threadId);
+    this.unnamedThreadTurns.set(threadId, [{ method, notification, line }]);
+    for (const oldest of this.unnamedThreadTurns.keys()) {
+      if (this.unnamedThreadTurns.size <= MAX_UNNAMED_THREAD_TURNS) break;
+      this.unnamedThreadTurns.delete(oldest);
+    }
+    return true;
+  }
+
   private flushPendingMcpStartupNotifications(
     threadId: string,
     owner: CodexAppServerConnectionOwner,
@@ -4719,8 +4605,6 @@ export class CodexAppServerConnection {
     }
     this.pendingMcpStartupNotifications.delete(threadId);
     for (const notification of Array.from(notifications.values())) {
-      // Startup status is control, not transcript admission. Preserve the
-      // attempt-scoped failure observer without retaining this frame.
       const admission = owner.handleConnectionNotification(
         'mcpServer/startupStatus/updated',
         notification,
@@ -5026,10 +4910,6 @@ export class CodexAppServerConnection {
     );
   }
 
-  /**
-   * Resets the connection for a dead worker and resumes each given owner's
-   * persisted thread once in-flight host-side handlers have settled.
-   */
   private beginOwnerRecovery(
     activeOwners: readonly CodexAppServerConnectionOwner[],
     processFailureError: Error,
@@ -5121,11 +5001,19 @@ export class CodexAppServerConnection {
     }
   }
 
-  /** Fails every request and ends the process, which would otherwise keep
-   * running the requests it was sent with no one left to hear the answer. */
-  private failAllAndTerminate(error: Error): void {
+  private failAllAndTerminate(
+    error: Error,
+    source?: CodexAppServerConnectionOwner,
+  ): void {
     const proc = this.process;
-    this.failAll(error);
+    const { recordsAppServerStderr: keeps } = getCodexRuntimeHostHooks();
+    const written = keeps ? error : executionFailureCode(error);
+    // eslint-disable-next-line no-console
+    console.warn('[codex-app-server]', written);
+    if (source && this.clients.has(source)) source.rejectActiveTurn(error);
+    this.failAll(
+      new Error('Codex stopped. Check what finished before you try again.'),
+    );
     if (proc) this.terminateProcess(proc, 'SIGTERM');
   }
 
@@ -5138,12 +5026,6 @@ export class CodexAppServerConnection {
     this.resetAfterProcessFailure();
   }
 
-  /**
-   * Whether a shared restart on behalf of `restartOwner` can hand `candidate`
-   * to persisted-thread recovery. An owner whose own turn is being cancelled
-   * (quarantined, or disposed with its interrupt pending) must never be
-   * continued.
-   */
   private canRecoverAfterSharedRestart(
     restartOwner: CodexAppServerConnectionOwner,
     candidate: CodexAppServerConnectionOwner | undefined,
@@ -5167,20 +5049,12 @@ export class CodexAppServerConnection {
     );
   }
 
-  /**
-   * Tears down the worker that was terminated to stop `owner`'s turn. `owner`
-   * receives its own error. Other owners are bystanders: an active turn goes
-   * through the same persisted-thread recovery as an unexpected exit (which
-   * reconciles, continues, or replays only after confirming nothing was
-   * persisted), and only an owner that cannot recover is failed.
-   */
   private failAllForSharedRestart(
     owner: CodexAppServerConnectionOwner,
     ownerError: Error,
   ): void {
     const peerError = new CodexSharedRestartPeerError();
     const recoverableError = this.buildRecoverableExitError(peerError);
-    // Captured before the reset below clears quarantine state.
     const cancellationErrors = new Map<CodexAppServerConnectionOwner, Error>();
     for (const [quarantined, quarantine] of Array.from(
       this.quarantinedOwners.entries(),
@@ -5266,6 +5140,7 @@ export class CodexAppServerConnection {
     this.itemOwners.clear();
     this.mcpToolCalls.clear();
     this.pendingMcpStartupNotifications.clear();
+    this.unnamedThreadTurns.clear();
     this.abandonedThreadRequests.clear();
     this.idleRetainedThreads.clear();
     this.loadedThreadProviderRoutes.clear();
@@ -5284,7 +5159,7 @@ export class CodexAppServerConnection {
       return false;
     }
     const message = error instanceof Error ? error.message : String(error);
-    return isRetryableStateDbStartupFailure(message);
+    return isRetryableStateDbStartupFailure(`${message}\n${this.stderrTail}`);
   }
 
   private shouldContinueStartupRetryLoop(): boolean {
@@ -5332,9 +5207,6 @@ export class CodexAppServerConnection {
 
   private detachStdoutAdmission(): void {
     if (this.ownerLanes.discardAll()) {
-      // Frames retained for held owners are dropped because this worker is
-      // going away. As with the former whole-pipe hold, read nothing further
-      // from it, so no later frame overtakes a dropped one.
       this.stdout?.pause();
     }
   }
@@ -5352,9 +5224,7 @@ export class CodexAppServerConnection {
       if (this.isProcessAlive(proc)) {
         killChildProcessGroup(proc, signal);
       }
-    } catch {
-      // Best effort process termination.
-    }
+    } catch {}
   }
 
   private beginProcessTermination(
@@ -5364,9 +5234,6 @@ export class CodexAppServerConnection {
     if (existing) {
       return existing;
     }
-    // Both handlers run before any waiter of `tracked` resumes, so a start
-    // waiting on this termination observes the entry gone and, after a
-    // failure, the stuck process already forgotten.
     const forget = (): void => {
       if (this.processTerminations.get(proc) === tracked) {
         this.processTerminations.delete(proc);
@@ -5378,14 +5245,10 @@ export class CodexAppServerConnection {
         forget();
         try {
           this.recordProcessTerminationFailed(proc);
-        } catch {
-          // A diagnostic failure must not replace the termination error.
-        }
+        } catch {}
         try {
           this.abandonStuckProcess(proc);
         } catch (abandonError) {
-          // The termination error below is what callers need, but a failed
-          // abandon can leave the stuck process current, so say why.
           // eslint-disable-next-line no-console
           console.warn(
             '[codex-app-server] could not forget a stuck process',
@@ -5400,26 +5263,10 @@ export class CodexAppServerConnection {
     return tracked;
   }
 
-  /**
-   * A start only needs earlier terminations settled before it spawns. A failed
-   * termination is reported to its initiator and recorded as a diagnostic, and
-   * the stuck process has been forgotten, so the start proceeds.
-   */
   private async waitForPendingProcessTerminations(): Promise<void> {
     await Promise.allSettled(Array.from(this.processTerminations.values()));
   }
 
-  /**
-   * Forgets a process that survived termination while it was still the
-   * current process (an initialize timeout or an output stream close), the
-   * way its `exit` would have, so the next request spawns a replacement. The
-   * process stays in the PID registry until it exits or a sweep kills it.
-   * Unexpected-exit recovery does not run, because the stuck process may
-   * still hold thread writers. A pending shared restart still settles its
-   * peers, as the `exit` handler does. No process-exit callback fires, since
-   * the process has not exited; `codex_app_server_termination_failed` marks
-   * the end of its use.
-   */
   private abandonStuckProcess(proc: ChildProcessWithoutNullStreams): void {
     if (this.process !== proc || this.closing) {
       return;
@@ -5434,7 +5281,7 @@ export class CodexAppServerConnection {
       return;
     }
     const processFailureError =
-      this.pendingProcessFailureError ??
+      this.pendingProcessFailureError?.() ??
       this.buildProcessFailureError('Codex app-server did not terminate');
     this.settleAllRetainedResponses(
       new CodexRecoverableProcessExitError(processFailureError.message),
@@ -5450,9 +5297,7 @@ export class CodexAppServerConnection {
     }
     try {
       killChildProcessGroup(proc, 'SIGTERM');
-    } catch {
-      // Continue to the bounded wait and force-kill attempt.
-    }
+    } catch {}
     await waitForProcessExit(proc, FORCE_KILL_PROCESS_GROUP_DELAY_MS);
     if (!this.isProcessAlive(proc)) {
       await this.drainExitedProcessGroup(proc);
@@ -5460,9 +5305,7 @@ export class CodexAppServerConnection {
     }
     try {
       killChildProcessGroup(proc, 'SIGKILL');
-    } catch {
-      // The liveness check below produces the terminal shutdown error.
-    }
+    } catch {}
     await waitForProcessExit(proc, INTERRUPT_PROCESS_GRACE_MS);
     if (this.isProcessAlive(proc)) {
       throw new Error(
@@ -5472,13 +5315,6 @@ export class CodexAppServerConnection {
     await this.drainExitedProcessGroup(proc);
   }
 
-  /**
-   * The group signal above also reached the app-server's own children, such
-   * as its code-mode host, but they may still be exiting, and writing to
-   * the Codex home directory, after the leader has gone. Termination settles once they
-   * have exited too, killing any that outlast a grace period, so a caller
-   * that removes the runtime's directories after shutdown never races them.
-   */
   private async drainExitedProcessGroup(
     proc: ChildProcessWithoutNullStreams,
   ): Promise<void> {
@@ -5489,6 +5325,17 @@ export class CodexAppServerConnection {
     if (signalGroup) await signalGroup(proc, 'SIGKILL');
     else signalExitedProcessGroup(pid, 'SIGKILL');
     await waitForProcessGroupDrain(pid, INTERRUPT_PROCESS_GRACE_MS);
+  }
+
+  private endCrashedProcessGroup(proc: ChildProcessWithoutNullStreams): void {
+    const pid = proc.pid;
+    const signalGroup = getCodexRuntimeHostHooks().signalExitedAppServerGroup;
+    if (pid === undefined || !signalGroup) return;
+    void (async (): Promise<void> => {
+      if (await waitForProcessGroupDrain(pid, INTERRUPT_PROCESS_GRACE_MS))
+        return;
+      await signalGroup(proc, 'SIGKILL');
+    })().catch(() => undefined);
   }
 
   private buildProcessFailureError(
@@ -5519,18 +5366,16 @@ export function createCodexAuthenticationConnection(
 export interface CodexAppServerPoolAcquireOptions {
   profileKey: string;
   extraEnv?: Record<string, string>;
-  /** Extra `-c key=value` app-server config overrides (e.g. gateway provider). */
   configArgs?: string[];
   includeCanopySecrets?: boolean;
   environmentPolicy?: CodexSpawnEnvironmentPolicy;
+  commandLifetime?: AbortSignal;
   owner: CodexAppServerConnectionOwner;
   processCallbacks: CodexAppServerProcessCallbacks;
 }
 
 export interface CodexAuthenticationLease {
-  /** All pre-existing workers and detached process terminations have settled. */
   ready: Promise<void>;
-  /** Reopens admission once `ready` settles, whether it resolved or rejected. */
   close(): Promise<void>;
 }
 
@@ -5538,7 +5383,6 @@ export class CodexAppServerPool {
   private authenticationGate: Promise<void> | null = null;
   private releaseAuthenticationGate: (() => void) | null = null;
 
-  /** Reserve synchronously, before a host pauses work or awaits persistence. */
   beginAuthentication(): CodexAuthenticationLease {
     if (this.authenticationGate)
       throw new Error('Codex sign-in is already active.');
@@ -5554,9 +5398,6 @@ export class CodexAppServerPool {
     return {
       ready,
       close: async (): Promise<void> => {
-        // `ready` already reports a failed cutover, and that rejection is
-        // permanent. Rethrowing it here would make the lease impossible to
-        // close, so only wait for the cutover to settle.
         await ready.catch(() => undefined);
         if (this.authenticationGate === gate) {
           this.authenticationGate = null;
@@ -5577,14 +5418,6 @@ export class CodexAppServerPool {
       consecutiveSuspensions: number;
       lastSuspendedAt: number;
       dispatchedTurnCount: number;
-      /**
-       * Escalation step whose skip has already been reported. The monitor ticks
-       * every 60s, so recording on every skip would emit ~1400 diagnostics/day
-       * per pool key during a sustained pressure episode - substituting one
-       * high-volume record for the stop-event volume this backoff exists to
-       * reduce. Reporting once per escalation step keeps "why didn't this
-       * suspend?" answerable at a fraction of the volume.
-       */
       reportedBackoffStep?: number;
     }
   >();
@@ -5593,6 +5426,7 @@ export class CodexAppServerPool {
     const key = buildCodexAppServerPoolKey({
       profileKey: opts.profileKey,
     });
+    opts.commandLifetime?.throwIfAborted();
     let connection = this.connections.get(key);
     if (!connection) {
       connection = new CodexAppServerConnection(
@@ -5602,6 +5436,9 @@ export class CodexAppServerPool {
         {
           includeCanopySecrets: opts.includeCanopySecrets,
           environmentPolicy: opts.environmentPolicy,
+          ...(opts.commandLifetime && {
+            commandLifetime: opts.commandLifetime,
+          }),
           externalAuthTransitionBarrier: (): Promise<unknown> | null =>
             this.externalAuthTransition ?? this.authenticationGate,
           releaseThreadWriterElsewhere: (
@@ -5611,21 +5448,23 @@ export class CodexAppServerPool {
         },
       );
       const created = connection;
-      // Connections created after a preference change (or after startup
-      // seeding) must inherit the configured idle timeout — the broadcast in
-      // `updateIdleTimeoutMinutes` only reaches connections alive at that
-      // moment.
       connection.updateIdleTimeoutMinutes(this.idleTimeoutMinutes);
       this.connections.set(key, connection);
+      opts.commandLifetime?.addEventListener(
+        'abort',
+        () => {
+          if (this.connections.get(key) !== created) return;
+          this.connections.delete(key);
+          this.pressureSuspensionState.delete(key);
+          this.trackTermination(created.terminateForFinalRelease());
+        },
+        { once: true },
+      );
     }
     connection.registerOwner(opts.owner, opts.processCallbacks);
     return connection;
   }
 
-  /**
-   * Frees `threadId`'s writer when another of this pool's workers still holds
-   * it idle, by stopping that worker. A holder with live work is left alone.
-   */
   private async releaseThreadWriterHeldElsewhere(
     threadId: string,
     requester: CodexAppServerConnection,
@@ -5673,11 +5512,6 @@ export class CodexAppServerPool {
     );
   }
 
-  /**
-   * Tracks a final release until it settles. A failure stays on the tracked
-   * promise, so a sign-in or shutdown that gathered it reports it once, but it
-   * leaves the set: later sign-ins are not blocked by an old failure.
-   */
   private trackTermination(termination: Promise<void>): void {
     const tracked: Promise<void> = termination.then(
       () => {
@@ -5716,8 +5550,6 @@ export class CodexAppServerPool {
         now - pressureState.lastSuspendedAt >=
           CODEX_PRESSURE_SUSPEND_BACKOFF_DECAY_MS
       ) {
-        // The pressure episode has passed. Start the next one from the
-        // shortest backoff instead of inheriting a stale escalation.
         this.pressureSuspensionState.delete(key);
         pressureState = undefined;
       }

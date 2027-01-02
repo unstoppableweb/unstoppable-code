@@ -28,7 +28,6 @@ export const ARCHIVE_GRANTS = {
 const ID = z.string().min(1).max(512);
 const TIMESTAMP = z.string().min(1).max(64);
 
-// `workspace`, a whole retained project, is the web core's only (CAN-6109).
 export const ArchiveContainerKindSchema = z.enum([
   'worktree',
   'work-entry',
@@ -39,56 +38,35 @@ const REVISION = z.number().int().nonnegative();
 export const ArchiveContainerSummarySchema = z.strictObject({
   archiveId: ID,
   kind: ArchiveContainerKindSchema,
-  /** The project the container belongs to, or is (kind `workspace`). */
   workspaceId: ID,
   workspaceName: z.string(),
-  /** The container's own revision; null where the host keeps none. */
   revision: REVISION.nullable(),
   name: z.string(),
   branchName: z.string().nullable(),
   archivedAt: TIMESTAMP,
-  /**
-   * When the retention sweep removes it; a locked container is kept. Null
-   * where a locked container has no retention date (the web core).
-   */
   expiresAt: TIMESTAMP.nullable(),
   locked: z.boolean(),
   lockedAt: TIMESTAMP.nullable(),
   chatCount: z.number().int().nonnegative(),
   archivedChatCount: z.number().int().nonnegative(),
   executionCount: z.number().int().nonnegative(),
-  /** Some of it was restored; restoring again retries what is pending. */
   partiallyRestored: z.boolean(),
-  /** A worktree whose setup was cancelled, so nothing was saved. */
   checkpointUnavailable: z.boolean().optional(),
-  /**
-   * The container's own ids (its project, and its worktree or chat), as a
-   * restore's `restoredScope` names them, so a client never parses the
-   * opaque `archiveId`. The web core sets it; the desktop omits it.
-   */
   scope: CanopyWorkspaceScopeSchema.optional(),
 });
 export type ArchiveContainerSummary = z.output<
   typeof ArchiveContainerSummarySchema
 >;
 
-/**
- * Revision 2 of core.archive.container.list (CAN-6792): an untitled task's
- * container has an empty `name`, which each client labels as its sidebar
- * labels an untitled task. Without it the web core still names one
- * "Untitled chat".
- */
 export const CORE_ARCHIVE_CONTAINER_LIST_SCHEMA_REVISION = 2;
 
 export const ArchiveContainerListParamsSchema = z.strictObject({
-  /** Omitted: every project of the caller's (the web core only). */
   workspaceId: ID.optional(),
   revision: z.literal(CORE_ARCHIVE_CONTAINER_LIST_SCHEMA_REVISION).optional(),
   _meta: CanopyQueryRequestMetadataSchema.optional(),
 });
 
 export const ArchiveContainerListResultSchema = z.strictObject({
-  /** The project listed; null for an account-wide list. */
   workspaceId: ID.nullable(),
   containers: z.array(ArchiveContainerSummarySchema),
 });
@@ -96,7 +74,6 @@ export type ArchiveContainerListResult = z.output<
   typeof ArchiveContainerListResultSchema
 >;
 
-/** The most messages one read returns, from the end of the transcript. */
 export const ARCHIVE_CHAT_MESSAGE_LIMIT = 100;
 
 export const ArchiveChatMessageSchema = z.strictObject({
@@ -146,7 +123,6 @@ const QUEUE = {
   observedAt: TEXT,
 };
 
-/** A branch's pull request as GitHub reports it now: the desktop's `PrStatusData`. */
 export const ArchivePullRequestStatusSchema = z.strictObject({
   prNumber: z.number().int().positive(),
   prUrl: TEXT,
@@ -185,8 +161,6 @@ export const ArchivePullRequestStatusSchema = z.strictObject({
     .partial().shape,
 });
 
-// Only the desktop archive coordinator supplies this preimage. A host's
-// numeric revision (zero on desktop delete) cannot identify a reused ID.
 const ArchivePreparationSchema = z.strictObject({
   appManaged: z.boolean(),
   expectedCreatedAt: TIMESTAMP,
@@ -198,7 +172,6 @@ export const ArchiveContainerUpdateParamsSchema = z.strictObject({
   archiveId: ID,
   locked: z.boolean(),
   prepared: ArchivePreparationSchema.optional(),
-  /** The container's listed `revision`; a host that keeps none refuses it. */
   expectedRevision: REVISION.optional(),
   _meta: CanopyRequestMetadataSchema.extend({ idempotencyKey: ID }),
 });
@@ -232,7 +205,6 @@ export type ArchiveContainerDeleteResult = z.output<
   typeof ArchiveContainerDeleteResultSchema
 >;
 
-/** A caller of another authority: an archive answers only its own desktop. */
 const FOREIGN_AUTHORITY = 'core.archive.foreignAuthority';
 
 const NOT_FOUND_CODES = [
@@ -247,11 +219,6 @@ const BASE = {
   placement: 'core-only',
 } as const;
 
-// Served by the desktop dispatcher over Electron main's archived containers
-// (CAN-6007), and by the web core over its retained items (CAN-6109). Like the
-// restore, they stay out of the shared registries; the daemon serves
-// container.list (CAN-4098) and chat.get (CAN-9908) for Electron main's routed
-// reads.
 export const CORE_ARCHIVE_QUERY_DEFINITIONS = defineCanopyQueryRegistry(
   'core',
   {
@@ -281,10 +248,6 @@ export const CORE_ARCHIVE_QUERY_DEFINITIONS = defineCanopyQueryRegistry(
   },
 );
 
-// Daemon only (CAN-9912): an archived worktree's live pull requests, full
-// desktop archive summaries, and archived Git change/diff reads. The web core
-// keeps no local archive manifests or Git branches and answers
-// capability_unavailable.
 const ARCHIVE_DISK_USAGE_SCHEMA = z.strictObject({
   filesBytes: COUNT,
   gitBytes: COUNT,
@@ -573,7 +536,6 @@ export const CORE_ARCHIVE_INSTRUCTION_DEFINITIONS =
     }),
   });
 
-// Web retention and the desktop peer’s prepared archive deletion.
 export const CORE_ARCHIVE_DELETE_INSTRUCTION_DEFINITIONS =
   defineCanopyInstructionRegistry('core', {
     'core.archive.container.delete': defineCanopyInstruction({
@@ -593,8 +555,6 @@ export const CORE_ARCHIVE_DELETE_INSTRUCTION_DEFINITIONS =
     }),
   });
 
-// Storage commits under the launching desktop's archive operation lock. These
-// are deliberately separate from the public update/delete policy and grants.
 export const ARCHIVE_STORAGE_GRANT = 'core.archive.storage';
 const ArchiveStorageTargetSchema = z.strictObject({
   workspaceId: ID,

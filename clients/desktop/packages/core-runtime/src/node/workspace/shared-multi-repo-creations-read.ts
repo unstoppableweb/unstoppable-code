@@ -24,21 +24,11 @@ export interface SharedMultiRepoCreationIdentity {
 }
 
 export interface CoreSharedMultiRepoCreationsReadOptions {
-  /**
-   * Resolves the authenticated Cloud account, its organization memberships,
-   * and this desktop's install device id. Returns `null` when signed out.
-   */
   readonly readIdentity: (
     caller: CanopyCallerDescriptor,
     signal?: AbortSignal,
   ) => Promise<SharedMultiRepoCreationIdentity | null>;
-  /** Read-only journal store over `<dataRoot>/org-shared-multi-repo-creations`. */
   readonly journal: Pick<SharedMultiRepoJournalStore, 'read' | 'list'>;
-  /**
-   * Optional daemon authority id whose leased local desktop/portal callers
-   * (`CANOPY_DAEMON_LEASED_PRINCIPAL_ID`) are admitted alongside Electron
-   * main's in-process `'local-desktop'` caller.
-   */
   readonly trustedAuthorityId?: string;
 }
 
@@ -88,15 +78,6 @@ function assertDesktopOrPairedCaller(
   }
 }
 
-/**
- * Read-only core-runtime module serving
- * `core.workspace.sharedMultiRepo.getCreation` and
- * `core.workspace.sharedMultiRepo.listCreations` (CAN-9912).
- *
- * Reads the atomically written per-account creation journal directory without
- * writing any state. Enforces caller identity, desktop device ownership, and
- * organization membership parity with `createSharedMultiRepoCoordinator`.
- */
 export function createCoreSharedMultiRepoCreationsReadModule(
   options: CoreSharedMultiRepoCreationsReadOptions,
 ): RuntimeModule {

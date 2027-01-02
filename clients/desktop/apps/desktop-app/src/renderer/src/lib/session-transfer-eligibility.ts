@@ -14,7 +14,6 @@ const UNSUPPORTED_SESSION_TRANSFER_TARGETS = new Set([
   STANDALONE_CHAT_PROJECT_ID,
 ]);
 
-/** Real git-backed and Cowork workspaces can create private session exports. */
 export function canTransferChatSession(projectId: string): boolean {
   return (
     !isBotProjectId(projectId) &&

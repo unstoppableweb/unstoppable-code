@@ -21,10 +21,6 @@ export function useTodoHeaderChrome(scope?: {
   subtitleGap?: SpaceRole;
   collapsedIconColor: CollapsedIconColor;
 } {
-  // useShallow: the selector builds a fresh {completed,total} object per call;
-  // without it every chat-store tick re-renders and, mounted always-on in the
-  // shared panel chrome, that fed a setState loop (React #185) that took down
-  // the whole renderer window.
   const selectedWorktree = useChatStore((state) => state.selectedWorktree);
   const selection = scope ?? selectedWorktree;
   const counts = useActiveChatTabRenderState(
@@ -64,10 +60,6 @@ export function useTodoHeaderChrome(scope?: {
   };
 }
 
-/**
- * The section's own task: the panel's binding, which names a task on
- * another computer too (CAN-7777), never only the selected task.
- */
 export function TodoSection({
   projectId,
   worktreeId,

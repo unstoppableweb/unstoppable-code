@@ -1,5 +1,4 @@
 import type { SecretValueInput } from '@canopy/execution-engine/types/stored-secrets';
-import { useGitHubStore } from '@/stores/githubStore';
 import type { AccountMcpClientSetup } from '@canopy/protocol/mcp-servers';
 import {
   MCP_MANAGEMENT_REASONS,
@@ -48,6 +47,7 @@ import {
   loadSignedInAccountId,
   promoteCustomMcpServer,
   requireCapturedMcpAccount,
+  reportMcpFollowUpFailure,
 } from './mcpManagementOperations';
 import type { AccountMcpDetailSignIn } from './useAccountMcpActionRequests';
 import { Stack, ErrorBanner } from '@canopy/ui-shared/components';
@@ -56,7 +56,6 @@ function hostOf(url: string): string {
   return URL.canParse(url) ? new URL(url).host : url;
 }
 
-/** Host lifecycle stays here; both hosts render the same feature sections. */
 export function DesktopMcpManagementSections({
   server,
   status,
@@ -78,7 +77,6 @@ export function DesktopMcpManagementSections({
   connection?: AccountMcpConnection;
   row?: McpServerIndexEntry;
   actions: AccountMcpActions;
-  /** The page's sign-in when it owns this connection's Connect and Cancel. */
   accountSignIn?: AccountMcpDetailSignIn;
   accountEnabled: boolean;
   busy: boolean;
@@ -130,8 +128,6 @@ export function DesktopMcpManagementSections({
     null,
   );
   const [copying, setCopying] = useState<{ accountId: string } | null>(null);
-  // Add to cloud: the per-server action until the cloud chat picker (CAN-6175
-  // R5) makes its own Add to cloud the main entry point (CAN-6176 PR 4b).
   const { cloudCapabilityLinks } = useCapabilities();
   const cloudChatsEnabled = useCanopyDesktopCloudChatsEnabled();
   const newCustomize = useCustomizeDiscoveryEnabled();
@@ -201,10 +197,7 @@ export function DesktopMcpManagementSections({
       const message =
         'The action finished, but the server list could not refresh. Reopen the detail to try again.';
       if (mounted.current) setRefreshError(message);
-      else
-        useGitHubStore
-          .getState()
-          .addToast(message, 'error', undefined, { caught: error });
+      else reportMcpFollowUpFailure(message, error);
     }
   }, [onChanged]);
   useEffect(() => {
@@ -246,7 +239,6 @@ export function DesktopMcpManagementSections({
           ? CLOUD_SINGLE_CONFIG_REQUIRED
           : !isCloudReadyUrl(server.definition.url ?? '')
             ? (cloudUrlProblem(server.definition.url ?? '') ??
-              // New Customize names the configuration button Edit.
               (newCustomize
                 ? 'Choose Edit and enter an HTTPS URL first.'
                 : 'Enter an HTTPS URL in Advanced configuration first.'))
@@ -288,14 +280,10 @@ export function DesktopMcpManagementSections({
                 clearErrors();
                 const pageOwnedConnect =
                   connection.status === 'DISCONNECTED' && accountSignIn;
-                // The placement row reports pending while validating identity.
-                // That must not reserve the detail key against its own start.
                 if (pageOwnedConnect) setPageConnecting(true);
                 else onBusyChange(true);
                 try {
                   await requireCapturedMcpAccount(accountId);
-                  // Reconnect stays on the detail's primary; this slot ends a
-                  // connection that still holds or awaits a credential.
                   if (
                     connection.status === 'PENDING' &&
                     accountSignIn?.isConnectingConnection(connection)
@@ -423,7 +411,6 @@ export function DesktopMcpManagementSections({
               : undefined,
           account: accountAction
             ? {
-                // The Placement fact beside it already says "Cloud account".
                 label:
                   connection?.status === 'CONNECTED' ||
                   connection?.status === 'REAUTH_REQUIRED'
@@ -500,8 +487,6 @@ export function DesktopMcpManagementSections({
                     const expectedAccountId = await withIpcErrorMessage(
                       () => deleteAccount.current,
                     );
-                    // Refused before any delete is attempted, so thrown outside
-                    // the wrapper that rewraps failures: not a failed delete.
                     if (deleteConnection && !expectedAccountId)
                       throw new McpActionRefusedError(
                         'Sign in to delete this cloud connection.',
@@ -514,8 +499,6 @@ export function DesktopMcpManagementSections({
                             ? { connection: deleteConnection }
                             : {}),
                           ...(expectedAccountId ? { expectedAccountId } : {}),
-                          // New Customize hides Uninstall beside this Delete,
-                          // so Delete prunes saved selections as it would.
                           ...(newCustomize && server
                             ? {
                                 uninstallDeviceServer: {
@@ -525,14 +508,9 @@ export function DesktopMcpManagementSections({
                             : {}),
                         });
                       } catch (error) {
-                        // Older clouds can sign out while declining removal.
-                        // Reconcile that partial outcome, retaining the detail.
                         await refresh();
                         throw error;
                       }
-                      // Inventory can replace this management subtree before
-                      // the response arrives. Notify the detail from the
-                      // operation, not from the keyed confirmation dialog.
                       onDeleted?.();
                       void refresh();
                     });
@@ -575,7 +553,6 @@ export function DesktopMcpManagementSections({
             try {
               await requireCapturedMcpAccount(copying.accountId);
             } catch (error) {
-              // Checked before the copy starts: a refusal, not a failed copy.
               throw error instanceof AccountMcpConnectionError &&
                 error.code === 'account-changed'
                 ? new McpActionRefusedError(error.message)

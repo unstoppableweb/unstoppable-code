@@ -9,7 +9,6 @@ export interface CodeReviewTarget {
   worktreeId: string;
 }
 
-/** Compatibility navigation for existing actions and notifications. No chat host. */
 export const useCodeReviewStore = create<{
   openCodeReview: (
     scope: CodeReviewTarget,

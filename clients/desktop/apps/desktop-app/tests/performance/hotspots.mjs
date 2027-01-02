@@ -10,11 +10,7 @@ const IGNORED_FUNCTIONS = new Set([
   '(root)',
 ]);
 const ATTRIBUTED_RUNTIME_FUNCTIONS = new Set([
-  // Native child_process implementation.
   'spawn',
-  // node:sqlite StatementSync / DatabaseSync native implementations. Their
-  // generic names otherwise hide the store or analysis phase that issued the
-  // synchronous operation in Code Graph utility workers.
   'all',
   'exec',
   'get',
@@ -397,8 +393,6 @@ export function summarizeCpuProfile(
       normalizeFrame(node.callFrame, sourceMapper, generatedOutputRoot),
     ]),
   );
-  // A later lookup can invalidate a map used by an earlier node. Settle all
-  // map states before any frame contributes attribution or caller ancestry.
   for (const node of profile.nodes ?? []) {
     const tentative = normalizedNodes.get(node.id);
     const frame =

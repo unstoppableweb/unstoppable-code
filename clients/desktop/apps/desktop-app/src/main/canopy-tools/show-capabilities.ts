@@ -1,6 +1,10 @@
+import {
+  capabilityItemKinds,
+  SHOW_CAPABILITIES_DESCRIPTION,
+  showCapabilitiesJsonSchema,
+  showCapabilitiesSchema,
+} from './show-capabilities-definition';
 import type { WorktreeActionRuntime } from './worktree-actions';
-import { z } from 'zod';
-import type { JsonValue } from '@canopy/execution-engine/node/codex-runtime/generated/serde_json/JsonValue';
 import type {
   CapabilityItemKind,
   CapabilityReferenceArtifactReceiptV1,
@@ -11,32 +15,12 @@ import {
   mergeLatestAgentArtifacts,
 } from '@canopy/desktop-shared/lib/agent-artifacts';
 
-export const SHOW_CAPABILITIES_DESCRIPTION =
-  'Show capability recommendation tiles in this chat when recommending skills, pipelines, automations, agents, plugins, MCP servers or collections. Supply a source-qualified id (such as local:<id> or shared:<id>) or an unambiguous name. For installed skills use builtin:app/canopy-pipeline-writing (also accepted: builtin:app:canopy-pipeline-writing); for plugin skills use superpowers:writing-plans or the full plugin:<marketplaceId>/<pluginName>:<skillName> ID. IDs are case-sensitive, never fall back to names, and fail on misses or observed collisions; partial inventories cannot prove global uniqueness of short locators, so prefer full IDs for disambiguation. Names are case-insensitive, with exact matches before prefixes and installed entries preferred within that pool; same-tier duplicates are ambiguous. Installed exact names require a complete installed tier; available exact names and all prefixes require both tiers complete. HTTPS URLs are labelled External and are not fetched or verified. Returns partial success and unresolved items when relevant inventories are incomplete.';
-export const capabilityItemKinds = [
-  'skill',
-  'pipeline',
-  'automation',
-  'agent',
-  'plugin',
-  'mcp-server',
-  'collection',
-] as const;
-const itemSchema = z
-  .object({
-    kind: z.enum(capabilityItemKinds),
-    id: z.string().trim().min(1).max(512).optional(),
-    name: z.string().trim().min(1).max(200).optional(),
-    url: z.string().trim().min(1).max(512).optional(),
-    reason: z.string().trim().min(1).max(1000).optional(),
-  })
-  .strict();
-export const showCapabilitiesSchema = z
-  .object({ items: z.array(itemSchema).min(1).max(8) })
-  .strict();
-export const showCapabilitiesJsonSchema = z.toJSONSchema(
+export {
+  capabilityItemKinds,
+  SHOW_CAPABILITIES_DESCRIPTION,
+  showCapabilitiesJsonSchema,
   showCapabilitiesSchema,
-) as unknown as JsonValue;
+};
 export type CapabilityTier = 'installed' | 'available';
 export type CapabilityCandidate = Omit<
   CapabilityReferenceArtifactReceiptV1,
@@ -49,16 +33,12 @@ export type CapabilityCandidate = Omit<
   | 'relation'
   | 'reason'
 > & {
-  /** Exact source-qualified locator advertised to the agent. */
   id: string;
-  /** Lookup-only spellings; never receipt aliases or deduplication identities. */
   locators?: string[];
 };
 export interface CapabilityInventory {
   items: CapabilityCandidate[];
-  /** An inaccessible or bounded source means absence cannot prove not-found. */
   unavailable?: boolean;
-  /** Explicit tier completeness overrides the legacy coarse flag, including []. */
   partialTiers?: ReadonlyArray<CapabilityTier>;
 }
 export type CapabilityInventoryReader = (
@@ -95,14 +75,12 @@ export async function resolveCapabilities(
     if (!pending) {
       pending = Promise.resolve()
         .then(() => readInventory(kind))
-        .then(
-          (source): CapabilityInventory => ({
-            ...source,
-            partialTiers:
-              source.partialTiers ??
-              (source.unavailable ? ['installed', 'available'] : []),
-          }),
-        )
+        .then((source): CapabilityInventory => ({
+          ...source,
+          partialTiers:
+            source.partialTiers ??
+            (source.unavailable ? ['installed', 'available'] : []),
+        }))
         .catch(() => ({
           items: [],
           unavailable: true,
@@ -199,7 +177,6 @@ export async function resolveCapabilities(
           }),
         };
       } catch {
-        // A stale or malformed source row must not discard other recommendations.
         return unresolved('unavailable_source');
       }
     }),

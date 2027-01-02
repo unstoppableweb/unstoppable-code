@@ -12,7 +12,6 @@ interface ObservationMatchState {
   readonly trailingSpace: boolean;
 }
 
-/** Immediate observations cannot retract a prefix when a later completion arrives. */
 export class CopilotObservationTextRedactor {
   private readonly patterns: readonly {
     text: string;
@@ -59,8 +58,6 @@ export class CopilotObservationTextRedactor {
           end: match.index + match[0].length,
         }))
       : [];
-    // Fields can be mirrors OR successive fragments. Keep both interpretations,
-    // but discard the old frontier at the next event instead of retaining history.
     const sources: readonly ObservationMatchState[] = [
       { matched: this.patterns.map(() => new Set([0])), trailingSpace: false },
       ...this.previous,
@@ -106,7 +103,6 @@ export class CopilotObservationTextRedactor {
               matched = pattern.failure[matched - 1];
             }
           }
-          // No fragment floor: even one pending character can begin a protected value.
           span(Math.max(0, input.length - matched), input.length);
           next[index].add(matched);
         }
@@ -132,7 +128,6 @@ export class CopilotObservationTextRedactor {
   }
 }
 
-/** Mask decoded tool values before JSON escaping can hide reflowed secrets. */
 export function redactCopilotToolValue(
   value: unknown,
   secrets: readonly string[],
@@ -165,7 +160,6 @@ export function redactCopilotToolValue(
   return reflowed(redactStructuredValue(value, secrets));
 }
 
-/** Preserve block ownership while masking values split across message boundaries. */
 export function redactCopilotTextParts(
   parts: readonly string[],
   secrets: readonly string[],

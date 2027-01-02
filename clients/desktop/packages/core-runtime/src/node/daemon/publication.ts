@@ -19,35 +19,26 @@ import type {
 } from '../../platform/startup-claim';
 import { bindCanopyDaemonEndpoint } from './binding';
 
-/**
- * A startup claim the caller acquired before publishing, for a writer it
- * composed under the claim (W5b Q8(a)). Publication releases it only after
- * it succeeds; a failed publication keeps it held, so the caller releases it
- * once its writer has stopped. `current` follows a reclaim.
- */
 export interface CanopyDaemonHeldClaim {
   current: object;
-  /** The acquisition's departed-owner recovery, as `tryAcquire` reported it. */
   readonly recovered?: { readonly endpointBound: boolean };
   released: boolean;
 }
 
 export interface CanopyDaemonPublicationOptions {
-  /** Trusted startup stop; no later publication admission. */
   readonly signal?: AbortSignal;
-  /** Transfers a submitted publication to ordinary stop, bounded by this signal. */
   readonly admitPublication?: () => AbortSignal;
   readonly dataRoot: string;
   readonly runtimeMode: CanopyRuntimeMode;
   readonly platform: PlatformServices;
   readonly claims: DaemonStartupClaimPort;
   readonly claimHandle?: object;
-  /** Exclusive with `claimHandle`. */
   readonly heldClaim?: CanopyDaemonHeldClaim;
   readonly pid: number;
   readonly startIdentity: string;
   readonly buildVersion: string;
   readonly protocolRange: { readonly min: number; readonly max: number };
+  readonly lifetime?: 'service';
 }
 
 export interface CanopyDaemonPublication {
@@ -55,16 +46,10 @@ export interface CanopyDaemonPublication {
   readonly listener: PlatformEndpointListener<
     PlatformUnixSocketAddress | PlatformNamedPipeAddress
   >;
-  /** Trusted transport composition only; never serialize or log this object. */
   readonly auth: { readonly secret: string; readonly dataRootHash: string };
-  /** Endpoint close and step-8 descriptor removal, serialized against restart. */
   close(): Promise<void>;
 }
 
-/**
- * Every caller names the data root, `runtime/` or a file in it, so other
- * accounts' entries are admitted like the launching host admits them (CAN-7915).
- */
 async function privatePath(
   platform: PlatformServices,
   path: string,
@@ -82,10 +67,6 @@ async function privatePath(
     throw new Error('Runtime permissions are not private.');
 }
 
-/**
- * Creates the private `runtime/` directory the startup claim and publication
- * use, under a private data root. Returns its path.
- */
 export async function prepareCanopyDaemonRuntimeDirectory(
   dataRoot: string,
   platform: PlatformServices,
@@ -109,7 +90,6 @@ export async function prepareCanopyDaemonRuntimeDirectory(
   return directory;
 }
 
-/** Explicit roots/modes only. Windows additionally requires native pipe security in the platform endpoints. */
 export async function publishCanopyDaemon(
   options: CanopyDaemonPublicationOptions,
 ): Promise<CanopyDaemonPublication> {
@@ -140,6 +120,7 @@ export async function publishCanopyDaemon(
     protocolRange: { ...options.protocolRange },
     tokenRef: tokenPath,
     endpoint: { kind: 'socket', path: descriptorPath },
+    ...(options.lifetime === 'service' && { lifetime: 'service' }),
   });
   assertStorageWriteAllowed(
     'daemon_runtime_descriptor',
@@ -158,7 +139,6 @@ export async function publishCanopyDaemon(
   );
   options.signal?.throwIfAborted();
   await prepareCanopyDaemonRuntimeDirectory(dataRoot, platform);
-  // Verify inherited ACLs before writing secret bytes; POSIX creates with 0600.
   async function exclusiveFile(path: string, contents: string): Promise<void> {
     options.signal?.throwIfAborted();
     const file = await open(path, 'wx', 0o600);
@@ -200,7 +180,6 @@ export async function publishCanopyDaemon(
         throw error;
     }
   }
-  // Replacing discovery drops the only reference to a departed owner's token.
   async function removeDepartedToken(): Promise<void> {
     let previous: CanopyRuntimeDescriptor;
     try {
@@ -236,8 +215,6 @@ export async function publishCanopyDaemon(
       return;
     await unlinkIfPresent(previous.tokenRef);
   }
-  // A standalone start replaces a claim whose owner is proven departed (CAN-7672);
-  // a pipe leaves no file to unlink.
   const startup: DaemonStartupClaimAcquisition = heldClaim
     ? {
         kind: 'acquired',
@@ -269,7 +246,6 @@ export async function publishCanopyDaemon(
       kind: listener.address.kind === 'unix-socket' ? 'socket' : 'pipe',
       path: listener.address.path,
     };
-    // Stale-owner recovery (CAN-3932) fails closed without the bound socket's identity.
     if (binding.socketIdentity)
       descriptor.socketIdentity = { ...binding.socketIdentity };
     options.signal?.throwIfAborted();
@@ -287,7 +263,6 @@ export async function publishCanopyDaemon(
     if (renamed.kind !== 'renamed' || renamed.sourceState !== 'removed')
       throw new Error('Descriptor publication uncertain.');
     temporaryCreated = false;
-    // A submitted rename may outlive its deadline; roll it back under the claim.
     completionSignal?.throwIfAborted();
     await platform.secureFiles.syncDirectory(directory);
     completionSignal?.throwIfAborted();
@@ -301,11 +276,9 @@ export async function publishCanopyDaemon(
       try {
         await listener?.close();
       } catch (closeError) {
-        // A possibly live endpoint keeps attempted publication as stale-owner proof.
         if (publicationAttempted) throw closeError;
         failures.push(closeError);
       }
-      // Retire this attempt's unique files before the descriptor that references the token.
       for (const artifact of [
         { path: temporaryPath, created: temporaryCreated },
         { path: tokenPath, created: tokenCreated },
@@ -319,11 +292,9 @@ export async function publishCanopyDaemon(
       }
       if (publicationAttempted) {
         try {
-          // A release may have committed before its receipt failed. Reclaim before unlinking.
           if (!(await claims.identity(handle))) cleanupHandle = await acquire();
           await removeOwnDescriptor();
         } catch (reclaimError) {
-          // Shared discovery needs the claim; this attempt's unique files do not.
           failures.push(reclaimError);
         }
       }
@@ -331,7 +302,6 @@ export async function publishCanopyDaemon(
     } catch (cleanupError) {
       failures.push(cleanupError);
     } finally {
-      // A held claim stays with its caller until the caller's writer stops.
       if (heldClaim) heldClaim.current = cleanupHandle;
       else
         try {
@@ -375,30 +345,24 @@ export async function publishCanopyDaemon(
     }
   }
   async function shutdown(): Promise<void> {
-    // Compare-and-release by handle never removes a successor's claim.
     if (cleanupClaim && cleanupComplete) {
       await release(cleanupClaim, true);
       cleanupClaim = undefined;
       closed = true;
       return;
     }
-    // An uncertain release may have committed, but a null identity can also mean
-    // unverifiable ownership: keep the handle until a fresh claim replaces it.
     if (cleanupClaim && !(await claims.identity(cleanupClaim)))
       cleanupClaim = await acquire();
-    // Acquire before closing: a restart cannot replace discovery between close and unlink.
     const handle = (cleanupClaim ??= await acquire());
     try {
       if (!cleanupComplete) {
         await boundListener.close();
-        // The descriptor is the only reference to the token: retire the token first.
         await unlinkIfPresent(tokenPath);
         await removeOwnDescriptor();
         await platform.secureFiles.syncDirectory(directory);
         cleanupComplete = true;
       }
     } finally {
-      // A lost receipt may follow a successful release; never touch its new owner.
       await release(handle, cleanupComplete);
       cleanupClaim = undefined;
     }

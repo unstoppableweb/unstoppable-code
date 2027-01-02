@@ -7,19 +7,10 @@ import {
 import { isOllamaSupportedOnPlatform } from '@canopy/desktop-shared/platform-capabilities';
 import type { SettingsSelectGroup } from '@canopy/ui-shared/components';
 
-/**
- * The models Settings' model rows offer, by provider: the Models tab's rows
- * and the Voice tab's voice agent model (CAN-8635), so both offer the same
- * models. The lists hold only models this computer can pick now: hidden
- * models are left out, and Ollama lists the models it has installed.
- */
 export interface ModelGroupsInput {
   readonly includeOllama: boolean;
-  /** Cursor models, for Orchestrator only: its runs execute on Cursor. */
   readonly cursorModels?: readonly { id: string; label: string }[];
-  /** Names a provider group the person is not signed in to. */
   readonly signedOut?: ReadonlySet<'claude' | 'codex'>;
-  /** For the default model only: no task runs on an Antigravity model. */
   readonly antigravity?: SettingsSelectGroup;
 }
 
@@ -36,7 +27,6 @@ export function modelGroup(
   };
 }
 
-/** The models a row offers, grouped by provider. */
 export function modelGroups({
   includeOllama,
   cursorModels = [],
@@ -69,7 +59,6 @@ export function modelGroups({
   return groups;
 }
 
-/** Whether a group offers `model`. */
 export function groupsOffer(
   groups: readonly SettingsSelectGroup[],
   model: string,

@@ -75,24 +75,17 @@ function changeChatId(change: Record<string, unknown>): string | null {
   }
 }
 
-/** Counts only what this live controller was actually forwarded. */
 export class RemotePushSummaryAccumulator {
   private summary = emptySummary(WINDOW_MS);
   private windowStartedAt = Date.now();
   private readonly timer: ReturnType<typeof setInterval>;
   private closed = false;
-  /** The declaration `onScreen` was built from; rebuilt when it changes. */
   private interest: ChatInterestDeclaration | undefined;
   private onScreen = new Set<string>();
 
   constructor(
     private readonly getInterest: () => ChatInterestDeclaration | undefined,
     private readonly record: (summary: RemotePushSummary) => void,
-    /**
-     * Runs after each window, the last one at close included, so the
-     * session's other diagnostics share this window. `recorded` says whether
-     * this window wrote a record.
-     */
     private readonly onWindow?: (window: {
       closing: boolean;
       recorded: boolean;
@@ -134,8 +127,6 @@ export class RemotePushSummaryAccumulator {
           on = true;
         else off = true;
       }
-      // Scope-level changes have no chatId. Alone, they count as on screen;
-      // alongside chat changes, they do not turn a push into mixed.
       if (!off) {
         bucket.onScreenPushes += 1;
         bucket.onScreenBytes += bytes;
@@ -194,11 +185,6 @@ export class RemotePushSummaryAccumulator {
     this.flush();
   }
 
-  /**
-   * Read the bridge's current declaration on every push (a map lookup), so a
-   * chat switch mid-window is attributed at once; the on-screen set is only
-   * rebuilt when the controller declares again.
-   */
   private refreshInterest(interest: ChatInterestDeclaration | undefined): void {
     if (interest !== this.interest) {
       this.interest = interest;

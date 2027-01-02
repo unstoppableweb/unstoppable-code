@@ -1,4 +1,5 @@
-import { mkdir } from 'node:fs/promises';
+import { mkdir, readFile } from 'node:fs/promises';
+import { join } from 'node:path';
 import { hostPlatformOperatingSystem } from '@canopy/core-platform';
 import { renameWithRetry } from '@canopy/core-platform/rename-with-retry';
 import {
@@ -15,10 +16,13 @@ import {
   type RuntimeModule,
 } from '@canopy/core-runtime';
 import type { CoreMcpCuratedCatalogService } from '@canopy/core-runtime/node/catalog/mcp-curated-catalog';
+import type { McpServerSecretsStore } from '@canopy/core-runtime/node/vault';
 import { createMcpRemovalEvidenceDiskHost } from '@canopy/core-runtime/node/catalog/mcp-removal-evidence-disk';
+import { standaloneMcpTransportDigest } from '@canopy/core-runtime/node/catalog/mcp-transport-digest';
 import {
   createCoreMcpServerHandlers,
   createMcpDeleteProjectOwnerCheck,
+  McpConfigNotFoundError,
   McpConfigStateError,
   McpRemovalRefusedError,
   McpServerDiskRepository,
@@ -29,7 +33,13 @@ import {
   type McpAccountProbePort,
   type McpDeleteScopeGate,
   type McpDeleteWriteGuard,
+  type McpServerProbeOAuthPort,
 } from '@canopy/core-runtime/node/catalog/mcp-servers';
+import type {
+  McpOAuthDaemonCustody,
+  McpOAuthDaemonEvent,
+  McpOAuthDeviceVerifyOutcome,
+} from '@canopy/core-runtime/node/mcp-oauth';
 import type {
   DaemonWorkspaceContextHeld,
   DaemonWorkspaceContextStore,
@@ -39,26 +49,22 @@ import {
   type W5CommitLogHostPort,
 } from '@canopy/core-runtime/node/w5/commit-log-file-store';
 import type { McpServerData } from '@canopy/protocol/mcp-servers';
+import { readPreferencesEnvelopeRecord } from '@canopy/protocol/preferences';
 import {
   CATALOG_GRANTS,
   CORE_CATALOG_MCP_SERVER_INSTRUCTION_DEFINITIONS,
   CORE_CATALOG_MCP_SERVER_QUERY_DEFINITIONS,
   CORE_CATALOG_MCP_SERVER_SCHEMA_REVISIONS,
+  MCP_OAUTH_DECLARED_SERVER_ID_PATTERN,
   type CanopyCallerDescriptor,
   type CatalogMcpServerDeleteProjectOwner,
   type CatalogMcpServerDeleteScopeFence,
 } from '@canopy/protocol/canopy-core';
 
-/**
- * Grants required by MCP server write and probe operations (CAN-3166 S11a).
- * Granted on the daemon only to the launching desktop's proven peer, never to
- * renderer windows or untrusted peers.
- */
 export const DAEMON_MCP_SERVER_WRITE_CALLER_GRANTS: Readonly<
   CanopyCallerDescriptor['grants']
 > = [CATALOG_GRANTS.write];
 
-/** All S11a MCP server operations, bound to an active client lease. */
 export const DAEMON_MCP_SERVER_OPERATIONS: readonly string[] = [
   ...Object.keys(CORE_CATALOG_MCP_SERVER_QUERY_DEFINITIONS),
   ...Object.keys(CORE_CATALOG_MCP_SERVER_INSTRUCTION_DEFINITIONS),
@@ -79,10 +85,6 @@ function daemonWarn(message: string, error: unknown): void {
   );
 }
 
-/**
- * Logs a delete or plan failure that is not a refusal (CAN-10242): its reply
- * carries a fixed message, so the filesystem error is kept only here.
- */
 function logDeleteFailure(message: string): (error: unknown) => never {
   return (error: unknown): never => {
     if (
@@ -97,26 +99,128 @@ function logDeleteFailure(message: string): (error: unknown) => never {
   };
 }
 
-/**
- * The daemon's one MCP server store for a data root (CAN-3166 S11a). Its
- * locked repository also serves forced removal (CAN-10223), so removal, save
- * and delete serialize on one instance and one W5 lock.
- */
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function errorCode(error: unknown): string | undefined {
+  return typeof error === 'object' && error !== null && 'code' in error
+    ? String(error.code)
+    : undefined;
+}
+
+function extractPendingUninstallServerIds(raw: string): Set<string> | null {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return null;
+  }
+  const preferences = readPreferencesEnvelopeRecord(parsed);
+  if (preferences === null) return null;
+  const serverIds = new Set<string>();
+  if (Array.isArray(preferences.pendingInstalledItemUninstalls)) {
+    for (const intent of preferences.pendingInstalledItemUninstalls) {
+      if (
+        isRecord(intent) &&
+        isRecord(intent.target) &&
+        intent.target.kind === 'mcp-server' &&
+        typeof intent.target.serverId === 'string'
+      ) {
+        serverIds.add(intent.target.serverId);
+      }
+    }
+  }
+  return serverIds;
+}
+
+export function createDaemonPendingUninstallServerIdsReader(
+  dataRoot: string,
+): () => Promise<{
+  readonly serverIds: ReadonlySet<string>;
+  readonly incomplete: boolean;
+}> {
+  const readLastGoodHints = async (): Promise<{
+    readonly serverIds: ReadonlySet<string>;
+    readonly absent: boolean;
+  }> => {
+    try {
+      const lastGoodRaw = await readFile(
+        join(dataRoot, 'preferences.last-good.json'),
+        'utf8',
+      );
+      return {
+        serverIds: extractPendingUninstallServerIds(lastGoodRaw) ?? new Set(),
+        absent: false,
+      };
+    } catch (error) {
+      return {
+        serverIds: new Set(),
+        absent: errorCode(error) === 'ENOENT',
+      };
+    }
+  };
+  return async () => {
+    let primaryAbsent = false;
+    try {
+      const raw = await readFile(join(dataRoot, 'preferences.json'), 'utf8');
+      const serverIds = extractPendingUninstallServerIds(raw);
+      if (serverIds !== null) {
+        return { serverIds, incomplete: false };
+      }
+    } catch (error) {
+      primaryAbsent = errorCode(error) === 'ENOENT';
+    }
+    const lastGood = await readLastGoodHints();
+    if (primaryAbsent && lastGood.absent) {
+      return { serverIds: lastGood.serverIds, incomplete: false };
+    }
+    return { serverIds: lastGood.serverIds, incomplete: true };
+  };
+}
+
+export interface McpDeletedSignInClears {
+  clear(serverId: string, configId: string): Promise<unknown>;
+  clearServer(serverId: string): Promise<unknown>;
+}
+
+export function mcpOAuthDeletedSignInClears(
+  custody: Pick<McpOAuthDaemonCustody, 'authority' | 'clearServer'>,
+): McpDeletedSignInClears {
+  return {
+    clear: (serverId, configId) => custody.authority.clear(serverId, configId),
+    clearServer: (serverId) => custody.clearServer(serverId),
+  };
+}
+
+async function clearDeletedSignIns(
+  signIns: McpDeletedSignInClears,
+  serverId: string,
+  configIds: readonly string[],
+): Promise<void> {
+  try {
+    if (MCP_OAUTH_DECLARED_SERVER_ID_PATTERN.test(serverId)) {
+      for (const configId of configIds) await signIns.clear(serverId, configId);
+    } else {
+      await signIns.clearServer(serverId);
+    }
+  } catch (error) {
+    daemonWarn('MCP sign-in clear after a server delete failed', error);
+  }
+}
+
 export function createDaemonMcpServerRepository(
   dataRoot: string,
   options?: {
-    /** Private-folder checks for the removal evidence; without it, removal refuses. */
     secureFiles?: PlatformSecureFileServices;
-    /**
-     * The curated catalog a legacy curated server's provider-auth
-     * requirement is read from, refreshed when stale, as main's writer read
-     * it (CAN-10242). Without it, only the cached copy is read.
-     */
     curatedCatalog?: Pick<CoreMcpCuratedCatalogService, 'list'>;
+    secrets?: McpServerSecretsStore;
+    strip?: boolean;
   },
 ): McpServerDiskRepository {
   const secureFiles = options?.secureFiles;
   const curatedCatalog = options?.curatedCatalog;
+  const secrets = options?.secrets;
   const repository: McpServerDiskRepository = new McpServerDiskRepository(
     dataRoot,
     {
@@ -126,6 +230,13 @@ export function createDaemonMcpServerRepository(
       ...(curatedCatalog && {
         listCuratedCatalog: () => curatedCatalog.list(),
       }),
+      ...(secrets && { secrets }),
+      ...(secrets &&
+        options?.strip === true && {
+          strip: true,
+          pendingRemovalServerIds:
+            createDaemonPendingUninstallServerIdsReader(dataRoot),
+        }),
       ...(secureFiles && {
         removalEvidence: createMcpRemovalEvidenceDiskHost({
           dataRoot,
@@ -139,34 +250,20 @@ export function createDaemonMcpServerRepository(
   return repository;
 }
 
-/**
- * A device server as the daemon stores it, secret values included, read
- * strictly inside its server lease, for copying it to the cloud account
- * (CAN-10237). Null when it is not stored; a malformed file, another
- * server's identity or duplicate configuration ids throw, as main's reader
- * did. Never answered to any caller.
- */
 export function readDaemonMcpServerForCopy(
   repository: McpServerDiskRepository,
 ): (serverId: string) => Promise<McpServerData | null> {
   return async (serverId) => {
-    // Not an id the store can hold, as main's reader answered (CAN-6176).
     if (!SAFE_MCP_SERVER_ID_RE.test(serverId)) return null;
     return repository.withServerMutation(
       serverId,
       async () =>
-        (await repository.readServerForMutation(serverId))?.server ?? null,
+        (await repository.readServerWithSecrets(serverId))?.server ?? null,
     );
   };
 }
 
-/**
- * Whether a workspace context still holds the scope a delete was admitted
- * under (CAN-10242): the same context instance, account, account epoch and
- * context revision, and the requested scope still current (a membership, or
- * scoping still off).
- */
-function fenceHolds(
+export function fenceHolds(
   current: DaemonWorkspaceContextHeld,
   fence: CatalogMcpServerDeleteScopeFence,
 ): boolean {
@@ -189,17 +286,6 @@ function fenceHolds(
   );
 }
 
-/**
- * A delete's scope gate over this core's workspace context (CAN-10242): the
- * fence check and the writes run in one turn of the context's queue, so no
- * sync or switch lands between them. Main is the context's only writer and
- * syncs every account or workspace change here. No store holds no scope.
- * A fence's `project` is checked as the delete's write guard, inside the W5
- * host's final-decision queue, where every manifest commit (main's owner
- * changes included) is decided: no transfer commits between that check and
- * the delete's last write, so one arriving then lands after the delete. A
- * core serving without that host checks the owner right before the writes.
- */
 function workspaceScopeGate(
   store: Pick<DaemonWorkspaceContextStore, 'hold'> | undefined,
   fence: CatalogMcpServerDeleteScopeFence,
@@ -220,17 +306,9 @@ function workspaceScopeGate(
         await checkProjectOwner(project);
         await write();
       };
-      // Degraded (`writer_unavailable`), this core decides no manifest commit
-      // to hold off: the owner is checked right before the writes, unqueued.
       if (!manifestCommits) return commit(checkThenWrite);
       return commit((write) =>
-        // Held over the in-process W5 worker, local reads and the delete's
-        // own writes only: never another process or the network.
         runInW5CommitQueue(manifestCommits, async () => {
-          // As the record port's commits do: a change decided before a worker
-          // failure is applied before the manifest is read. A worker that
-          // can't report commits nothing either, so the manifest as read
-          // decides.
           await manifestCommits.recoveryReport().catch(() => undefined);
           await checkThenWrite(write);
         }),
@@ -241,25 +319,23 @@ function workspaceScopeGate(
 
 export interface DaemonMcpServers {
   readonly module: RuntimeModule;
-  /** The module's repository, shared with forced removal (CAN-10223). */
   readonly repository: McpServerDiskRepository;
-  /** Drops a removed server's cached health and tools. */
   readonly clearHealthForServer: (serverId: string) => void;
+  readonly noteSignInChange: (event: McpOAuthDaemonEvent) => void;
+  readonly healthStatus: (serverId: string) => string | undefined;
+  readonly verify: (
+    serverId: string,
+    configId: string,
+    signal: AbortSignal,
+    isCurrent: () => Promise<boolean>,
+  ) => Promise<McpOAuthDeviceVerifyOutcome>;
 }
 
-/**
- * The daemon's one user-environment resolver (resolver.ts: one per daemon
- * process). It captures only the user's PATH and locale ([SEC] capture.ts),
- * lazily on first use; MCP probes and repository Git reads share it
- * (CAN-10348).
- */
 export function createDaemonUserEnvironment(): UserEnvironmentPort {
   return createUserEnvironmentResolver({
     os: hostPlatformOperatingSystem(),
     daemonEnv: Object.freeze({ ...process.env }),
     io: createHostUserEnvironmentIo({
-      // Only a fallback is worth a stderr line: a resolved capture is the
-      // expected outcome of any daemon start, and a stop races it.
       diagnostic: (record) => {
         if (record.level !== 'info') writeUserEnvironmentDiagnostic(record);
       },
@@ -270,37 +346,18 @@ export function createDaemonUserEnvironment(): UserEnvironmentPort {
 export function createDaemonMcpServers(options: {
   dataRoot: string;
   findAccountConnection?: FindMcpAccountConnection;
-  /**
-   * The Cloud MCP proxy access account-handler probes, status and
-   * `accountTools.discover` use (CAN-10372). Absent (no Cloud custody, a
-   * local-only build), those servers are refused and listed not connected.
-   */
   accountMcpProbe?: McpAccountProbePort;
-  /** The daemon's shared resolver; absent, this module creates its own. */
   userEnvironment?: UserEnvironmentPort;
-  /**
-   * Shared with the account copy's reader and forced removal, so all use one
-   * server lease and one disk lock.
-   */
   repository?: McpServerDiskRepository;
-  /** The scope a delete's `scopeFence` is checked against at its commit. */
   workspaceContext?: DaemonWorkspaceContextStore;
-  /**
-   * The daemon's W5 host, whose final-decision queue a fenced project's
-   * owner check and the delete's writes run in. Absent, that check runs
-   * unqueued, right before the writes.
-   */
   manifestCommits?: W5CommitLogHostPort;
+  oauth?: McpServerProbeOAuthPort;
+  signIns?: McpDeletedSignInClears;
 }): DaemonMcpServers {
   const withProcessFileLock = daemonProcessFileLock(options.dataRoot);
   const repository =
     options.repository ?? createDaemonMcpServerRepository(options.dataRoot);
   const os = hostPlatformOperatingSystem();
-  // CAN-9905 (CAN-5920 q-27): the daemon's own PATH is system-only, so
-  // probes miss Homebrew/nvm/asdf npx, node and uvx. Probe spawns use the
-  // daemon's user-environment resolver, which captures the user's PATH
-  // lazily. The daemon's process env is read, never written, and is no
-  // longer spread into MCP servers.
   const daemonEnv = Object.freeze({ ...process.env });
   const userEnvironment = userEnvironmentMcpProbe({
     os,
@@ -317,15 +374,21 @@ export function createDaemonMcpServers(options: {
     ...(options.accountMcpProbe
       ? { accountMcpProbe: options.accountMcpProbe }
       : {}),
+    ...(options.oauth && { oauth: options.oauth }),
   });
   const checkProjectOwner = createMcpDeleteProjectOwnerCheck(options.dataRoot);
   const handlers = createCoreMcpServerHandlers({
-    listStatuses: (statusOptions) => probe.listStatuses(statusOptions),
+    listStatuses: () => probe.listStatuses(),
+    listStatusesForAccount: (statusOptions) =>
+      probe.listStatusesForAccount(statusOptions),
+    recordReportedHealth: (report, expectedAccountId) =>
+      probe.recordReportedHealth(report, expectedAccountId),
     loadIndex: () => repository.loadIndexWithUrlBackfill(),
     loadServer: (serverId) => repository.loadServerView(serverId),
     saveServer: (params, signal) => repository.saveServer(params, signal),
     deleteServer: async (serverId, signal, precondition, scopeFence) => {
       const workspaceContext = options.workspaceContext;
+      const signIns = options.signIns;
       await repository
         .deleteServer(
           serverId,
@@ -338,6 +401,9 @@ export function createDaemonMcpServers(options: {
               checkProjectOwner,
               options.manifestCommits,
             ),
+          signIns &&
+            ((configIds): Promise<void> =>
+              clearDeletedSignIns(signIns, serverId, configIds)),
         )
         .catch(logDeleteFailure('MCP server delete failed'));
       probe.clearHealthForServer(serverId);
@@ -356,9 +422,28 @@ export function createDaemonMcpServers(options: {
       probe.discoverAccountTools(connectionId, expectedAccountId, signal),
     getTools: (serverId, configId, oauthRevision, signal) =>
       probe.getTools(serverId, configId, oauthRevision, signal),
-    listDetected: (selections) => probe.listDetected(selections),
+    listDetected: (selections, signal) =>
+      probe.listDetected(selections, signal),
+    transportDigest: async (serverId, configId, collation) => {
+      const read = await repository.readServerForTransportDigest(serverId);
+      if (!read) throw new McpConfigNotFoundError('server');
+      const { file, revision } = read;
+      const config = file.server.configs.find((entry) => entry.id === configId);
+      if (!config) throw new McpConfigNotFoundError('config');
+      return {
+        digest: standaloneMcpTransportDigest(
+          serverId,
+          configId,
+          file.server.definition,
+          config,
+          collation,
+        ),
+        revision,
+      };
+    },
   });
 
+  let secretsImport: Promise<void> = Promise.resolve();
   const module = defineRuntimeModule({
     name: 'core.catalog.mcpServer',
     plane: 'core',
@@ -372,17 +457,12 @@ export function createDaemonMcpServers(options: {
       instructions: handlers.instructions,
       streams: {},
     },
-    // Revision 2: `index.list` and `get` carry every stored value (CAN-10371);
-    // `delete` takes a precondition and scope fence, and revision 3 the
-    // fence's project owner (CAN-10242).
     schemaRevisions: CORE_CATALOG_MCP_SERVER_SCHEMA_REVISIONS,
     services: [
       {
         name: 'core.catalog.mcpServer.publicationRecovery',
         plane: 'core',
         required: false,
-        // Awaited only while a journal exists; a failure keeps the journal
-        // for the next disk turn and never fails startup.
         start: async (signal: AbortSignal): Promise<void> => {
           try {
             await repository.recoverPendingPublication(signal);
@@ -391,12 +471,35 @@ export function createDaemonMcpServers(options: {
           }
         },
       },
+      {
+        name: 'core.catalog.mcpServer.secretsImport',
+        plane: 'core',
+        required: false,
+        start: (signal: AbortSignal): Promise<void> => {
+          secretsImport = repository
+            .importSecrets(signal)
+            .catch((error: unknown) => {
+              daemonWarn('MCP server secrets import failed', error);
+            });
+          return Promise.resolve();
+        },
+        stop: {
+          3: async (): Promise<void> => {
+            await secretsImport;
+            await repository.backgroundStripSettled();
+          },
+        },
+      },
     ],
   });
   return {
     module,
     repository,
     clearHealthForServer: (serverId) => probe.clearHealthForServer(serverId),
+    noteSignInChange: (event) => probe.noteSignInChange(event),
+    healthStatus: (serverId) => probe.healthStatus(serverId),
+    verify: (serverId, configId, signal, isCurrent) =>
+      probe.verifyConnection(serverId, configId, signal, isCurrent),
   };
 }
 

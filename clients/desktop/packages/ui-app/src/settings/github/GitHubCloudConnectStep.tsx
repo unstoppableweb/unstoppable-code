@@ -30,53 +30,6 @@ import {
   type StatusLine,
 } from './github-cloud-view-parts';
 
-// ---------------------------------------------------------------------------
-// The reusable "Connect GitHub" step (REG-3020).
-//
-// A pure view of the page's one controller (`useGitHubCloudConnection`): it
-// never calls the hook, requests, navigates or keeps a generation of its own,
-// so a page that also shows `GitHubCloudReauthNotice` mounts ONE controller
-// and passes it to both. Add project's repository sources mount it
-// (REG-3021, `AddWorkspaceCloudGitSource.tsx`); REG-3022 (repo-backed cloud
-// composer) and REG-3025 (pull request actions) are its other consumers; see
-// "Cloud Git Connect UI handoff" in docs/github-auth.md.
-//
-// `onReady` means adopted readiness after a fresh verification
-// (`isGitHubCloudReady`): the live check answered, the connection is ACTIVE,
-// `readyForProjects` is true (Core adopted a target for the current evidence
-// generation) and, when the consumer selects an account (by installation id or
-// by owner login), THAT account is ACTIVE too. It is called once per
-// transition to ready: when the step mounts over a controller that is already
-// ready, and again after the step became unready and recovered. A consumer
-// that needs it once per page guards in its own state. It is never called for
-// a stored snapshot, a failed or stale check, Core adoption pending, or an
-// unavailable selected account. It is not a repository write grant: the
-// consumer revalidates repository access before creating anything.
-//
-// Which condition the step shows when several hold (the first match wins):
-//
-//   1. no snapshot: loading, or the first-read failure with Try again;
-//   2. a running Connect, Install or live check: that process;
-//   3. DISCONNECTED: Connect GitHub;
-//   4. NEEDS_REAUTH: Reconnect GitHub (the stored accounts are not shown);
-//      likewise, Reconnect GitHub leads ahead of the actions below when the
-//      last action answered `github-cloud-needs-reauth` without persisting
-//      it (the stored state still reads ACTIVE or NEEDS_INSTALL);
-//   5. a selected account, when given: not installed or removed -> Install
-//      GitHub app; blocked on GitHub (permissions to approve, suspended) ->
-//      Check again; awaiting Core adoption -> Check again;
-//   6. NEEDS_INSTALL: nothing installed -> Install GitHub app; installed but
-//      blocked on GitHub -> Check again (Install stays a secondary action);
-//   7. ACTIVE, Core adoption pending (or unavailable): Finishing setup with
-//      Check again, never an invitation to reinstall;
-//   8. ACTIVE, ready but not freshly verified: Check again;
-//   9. ready: nothing left to do.
-//
-// The controller's failure and notice show alongside whichever state holds.
-// Accounts are listed only where they explain why the step is not ready; once
-// it is ready, which accounts are unavailable (and why) is the picker's job.
-// ---------------------------------------------------------------------------
-
 type StepAction = 'connect' | 'install' | 'check';
 
 interface StepPlan {
@@ -84,11 +37,6 @@ interface StepPlan {
   readonly primary: PrimaryAction;
 }
 
-/**
- * Whether installing the app, rather than checking again, is the way out.
- * Only asked while something is missing (NEEDS_INSTALL, or ACTIVE and not
- * ready).
- */
 function installIsTheFix(
   connection: GitHubCloudConnectionDto,
   selection: GitHubCloudSelection,
@@ -109,8 +57,6 @@ function planStateStep(
     case 'NEEDS_REAUTH':
       return { actions: ['connect'], primary: 'connect' };
     case 'NEEDS_INSTALL':
-      // One order whatever leads: only the emphasis moves, so a focused
-      // button is never reordered by the result of its own press.
       return {
         actions: ['install', 'check'],
         primary: installIsTheFix(connection, selection) ? 'install' : 'check',
@@ -123,10 +69,6 @@ function planStateStep(
   }
 }
 
-/**
- * The state's plan, led by Reconnect when the last action asked to sign in
- * again (`reconnect`) and the state has no Connect of its own.
- */
 function planStep(
   connection: GitHubCloudConnectionDto,
   selection: GitHubCloudSelection,
@@ -174,7 +116,6 @@ function describeStepStatus(
 ): StatusLine | null {
   const { connection } = controller;
   const shared = describeStatus(controller, brandName, 'cloud-project');
-  // Loading, a running Connect or a live check: that process is the status.
   if (connection === null || shared === null || shared.progress) return shared;
   const installable =
     connection.state === 'ACTIVE' || connection.state === 'NEEDS_INSTALL';
@@ -185,7 +126,6 @@ function describeStepStatus(
     return shared;
   }
   if (ready) return { title: 'GitHub connected' };
-  // A failed check: the error already says so beside the last known state.
   if (controller.stale && controller.error !== null) return null;
   return {
     title: 'Not confirmed',
@@ -193,10 +133,6 @@ function describeStepStatus(
   };
 }
 
-/**
- * The accounts that explain why the step is not ready. A ready step lists
- * none: which accounts are unavailable, and why, is then the picker's job.
- */
 function reasonTargets(
   connection: GitHubCloudConnectionDto,
   selection: GitHubCloudSelection,
@@ -205,24 +141,12 @@ function reasonTargets(
     return [];
   }
   if (selection.status === 'unselected') {
-    // Some account is usable (ready, or awaiting a fresh check): nothing to
-    // explain. Otherwise every account says why it cannot be used yet.
     return connection.readyForProjects ? [] : connection.targets;
   }
-  // A selected account that is active has nothing to explain.
   if (selection.status === 'active' || selection.target === null) return [];
   return [selection.target];
 }
 
-/**
- * Calls `onReady` once per transition to ready and re-arms when the step
- * becomes unready, so a recovery notifies again. The guard lives in this
- * mount's refs, so a step mounted anew over a controller that is already ready
- * notifies once too. The latest callback is
- * called, not the one from the render that became ready, and a Strict Mode
- * effect replay cannot double-notify (the guard is a ref, not an effect
- * cleanup).
- */
 function useReadyNotification(ready: boolean, onReady: () => void): void {
   const latest = useRef(onReady);
   const notified = useRef(false);
@@ -247,10 +171,6 @@ interface StepActionsProps {
   readonly press: SettleFocus;
 }
 
-/**
- * Each action is keyed by its own identity, so a button that disappears never
- * hands its DOM node (and focus) to an action with another meaning.
- */
 function StepActions({
   controller,
   connection,
@@ -308,22 +228,8 @@ function StepActions({
   );
 }
 
-/**
- * The selection form is `selectedInstallationId` OR `selectedAccountLogin`,
- * never both (see `GitHubCloudSelectedAccount`); neither means any usable
- * account will do.
- */
 export type GitHubCloudConnectStepProps = {
-  /** The page's one controller; the step never mounts its own. */
   readonly controller: GitHubCloudConnectionController;
-  /**
-   * Called once per transition to adopted readiness after fresh verification
-   * (see `isGitHubCloudReady`): also when the step mounts over a controller
-   * that is already ready, and again after the step became unready and
-   * recovered. Consumers that need it once per page guard in their own state.
-   * Never called for a stored snapshot, a failed or stale check, Core adoption
-   * pending, or an unavailable selected account.
-   */
   readonly onReady: () => void;
 } & GitHubCloudSelectedAccount;
 
@@ -334,8 +240,6 @@ export function GitHubCloudConnectStep(
   const brand = useSettingsBrand();
   const rootRef = useRef<HTMLDivElement | null>(null);
   const ready = isGitHubCloudReady(controller, props);
-  // Declared before the settle-focus effect: a consumer that moves focus in
-  // `onReady` does so first, and the step then leaves that focus alone.
   useReadyNotification(ready, onReady);
   const press = useSettleFocus(controller, rootRef);
 

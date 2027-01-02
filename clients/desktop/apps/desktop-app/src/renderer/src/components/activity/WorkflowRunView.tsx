@@ -10,6 +10,7 @@ import type {
   WorkflowRunState,
 } from '@canopy/desktop-shared/types';
 import {
+  WORKFLOW_DETAILS_ELSEWHERE_LABEL,
   WorkflowAgentTranscriptFallback,
   WorkflowRunView as SharedWorkflowRunView,
 } from '@canopy/ui-app/workflow-run';
@@ -23,11 +24,6 @@ import {
   usePairedWorkflowRunReads,
 } from './usePairedActivityReads';
 
-/**
- * Lazily loads and renders a workflow sub-agent's transcript. Used as the
- * `subBlocks` of `AgentBlockCard`, which only mounts its sub-blocks once the
- * card is expanded — so the transcript fetch happens on first expand.
- */
 export function WorkflowAgentTranscript({
   agentId,
   transcriptDir,
@@ -37,10 +33,6 @@ export function WorkflowAgentTranscript({
   agentId: string;
   transcriptDir: string | undefined;
   resultPreview: string | undefined;
-  /**
-   * Reads the agent's transcript elsewhere, such as a paired chat's computer
-   * by its ids (CAN-9219). Without it, this computer reads `transcriptDir`.
-   */
   readAgentTranscript?: (
     agentId: string,
   ) => Promise<ActivityReadWorkflowAgentTranscriptResponse>;
@@ -108,10 +100,6 @@ export function WorkflowAgentTranscript({
   );
 }
 
-/**
- * The shared run view, with each agent's transcript read from this computer,
- * or through `readAgentTranscript` where given.
- */
 export function WorkflowRunView({
   run,
   transcriptDir,
@@ -122,7 +110,6 @@ export function WorkflowRunView({
   run: WorkflowRunState | null;
   transcriptDir: string | undefined;
   loading: boolean;
-  /** How the result's Markdown renders, such as a chat's image checks. */
   markdownOptions?: ComponentProps<
     typeof SharedWorkflowRunView
   >['markdownOptions'];
@@ -147,13 +134,6 @@ export function WorkflowRunView({
   );
 }
 
-/**
- * A paired chat's workflow run, read on its computer by the chat's ids
- * (CAN-8572), with its agents' transcripts where that computer serves them
- * (CAN-9219). An older or offline computer leaves the run unread. Its result
- * renders with the chat's Markdown options under the paired target, so its
- * images get the paired chat's limits.
- */
 export function PairedWorkflowRunView({
   projectId,
   worktreeId,
@@ -194,6 +174,16 @@ export function PairedWorkflowRunView({
     () => ({ projectId, worktreeId }),
     [projectId, worktreeId],
   );
+  if (!runsServed)
+    return (
+      <div
+        role="status"
+        data-testid="paired-workflow-run-unavailable"
+        className="py-6 text-s fg-secondary"
+      >
+        {WORKFLOW_DETAILS_ELSEWHERE_LABEL}
+      </div>
+    );
   return (
     <ChatMarkdownFileTargetContext.Provider value={fileTarget}>
       <WorkflowRunView

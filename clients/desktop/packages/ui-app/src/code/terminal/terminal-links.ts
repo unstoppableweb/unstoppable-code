@@ -8,17 +8,13 @@ interface InstalledHandler {
   disposed: boolean;
 }
 
-// Retain disposed ancestors while a newer pane still points at them.
 const installedHandlers = new WeakMap<LinkHandler, InstalledHandler>();
 
-/** Wire both printed URLs and OSC 8 hyperlinks to the host's browser action. */
 export function installTerminalLinks(
   term: Terminal,
   openLink?: (url: string) => void,
 ): () => void {
   const activate = (url: string): void => {
-    // xterm's printed-link provider recognizes only HTTP(S) URLs, but OSC 8
-    // targets can be scheme-less. Restrict defaults to familiar web hosts.
     const normalized =
       /^(?:localhost|127\.0\.0\.1|\[::1\])(?::\d+)?(?:[/?#]|$)/i.test(url)
         ? `http://${url}`

@@ -150,16 +150,10 @@ export type TaskReceipt = z.infer<typeof taskReceiptSchema>;
 export const projectSummarySchema = z
   .strictObject({
     projectId: UUID,
-    // Null only for a remote project with no owner organization.
     organizationId: UUID.nullable(),
     remoteId: UUID.nullable(),
     name: z.string().min(1).max(160),
     status: z.enum(['active', 'archived']).nullable(),
-    /**
-     * Whether tasks run in repository worktrees or with no repository; null
-     * when unknown. It decides which task environments a project accepts.
-     * Results stored before the field existed parse as null.
-     */
     kind: z.enum(['repository', 'no_repository']).nullable().default(null),
     observedAt: IsoDateTime.nullable(),
     source: ReadSource,
@@ -194,9 +188,7 @@ export type RemoteConnection = z.infer<typeof remoteConnectionSchema>;
 
 export const remoteSummarySchema = z.strictObject({
   remoteId: UUID,
-  /** Omitted unless the person lets this agent see device names. */
   name: z.string().min(1).max(120).optional(),
-  /** Omitted unless the person lets this agent see device names. */
   hostname: z.string().max(255).nullable().optional(),
   appVersion: z.string().max(64).nullable(),
   connection: remoteConnectionSchema,
@@ -376,7 +368,6 @@ export type PullRequestSummary = z.infer<typeof pullRequestSummarySchema>;
 export const pullRequestResultSchema = z.strictObject({
   projectId: UUID,
   worktreeId: UUID,
-  // Null when the worktree has no pull request.
   pullRequest: pullRequestSummarySchema.nullable(),
   ...readMetadataShape,
 });
@@ -393,7 +384,6 @@ export type PipelineRunRef = z.infer<typeof pipelineRunRefSchema>;
 export const pipelineSummarySchema = z.strictObject({
   pipelineId: UUID,
   projectId: UUID,
-  // The worktree the desktop listed from, even when the caller named none.
   worktreeId: UUID,
   name: z.string().min(1).max(200),
   description: z.string().max(1000).nullable(),
@@ -401,7 +391,6 @@ export const pipelineSummarySchema = z.strictObject({
   triggerTypes: z
     .array(z.enum(API_PIPELINE_TRIGGER_TYPES))
     .max(API_PIPELINE_TRIGGER_TYPES.length),
-  // Only known when the call names a worktree.
   latestRun: pipelineRunRefSchema.nullable(),
 });
 export type PipelineSummary = z.infer<typeof pipelineSummarySchema>;
@@ -702,7 +691,6 @@ export type TaskSummary = z.infer<typeof taskSummarySchema>;
 
 export const chatSettingsSchema = z.strictObject({
   model: z.string().min(1).max(128).optional(),
-  auto: z.literal(true).optional(),
   providerType: z.string().min(1).max(64).optional(),
   thinkingLevel: z.enum(THINKING_LEVELS).optional(),
   speed: z.enum(['standard', 'fast', 'ultrafast']).optional(),
@@ -790,6 +778,7 @@ export const queueItemSchema = z.strictObject({
       'steer_unavailable',
       'background_work',
       'settings_change',
+      'memory',
     ])
     .optional(),
   enqueuedAt: IsoDateTime,
@@ -797,7 +786,6 @@ export const queueItemSchema = z.strictObject({
 export type QueueItem = z.infer<typeof queueItemSchema>;
 
 const groupInputSchema = z.strictObject({
-  // Hosts store normalized names, so a result can only echo a normalized one.
   name: z
     .string()
     .min(1)
@@ -818,9 +806,6 @@ const branchTargetSchema = z
 
 const EXPLICIT_BRANCH_TARGET_RE = /^(?:local|remote):(.*)$/u;
 
-// An explicit local:/remote: prefix names the namespace and does not count
-// toward the branch-name limit. Bare targets keep the legacy contract. `:`
-// cannot occur in a Git branch name, so a prefix needs a name after it.
 const createBranchTargetSchema = z.union([
   branchTargetSchema.refine(
     (target) => !EXPLICIT_BRANCH_TARGET_RE.test(target),
@@ -913,7 +898,6 @@ export const taskListInputSchema = z.strictObject({
 });
 export type TaskListInput = z.infer<typeof taskListInputSchema>;
 
-/** One chat that makes a listed task active or blocked. */
 export const taskActiveChatSchema = z.strictObject({
   chatId: ChatId,
   title: z.string().min(1).max(256),
@@ -923,7 +907,6 @@ export type TaskActiveChat = z.infer<typeof taskActiveChatSchema>;
 
 export const TASK_ACTIVE_CHATS_MAX = 10;
 
-/** Select the chats that make a task active, blocked ones first. */
 export function selectTaskActiveChats(
   chats: readonly Pick<ChatSummary, 'chatId' | 'title' | 'activity'>[],
 ): TaskActiveChat[] {
@@ -937,11 +920,6 @@ export function selectTaskActiveChats(
     .map(({ chatId, title, activity }) => ({ chatId, title, activity }));
 }
 
-/**
- * A `task_list` row: the task summary plus the chats that make it active.
- * `activeChats` lists up to 10 non-idle chats, blocked first; `chats.active`
- * and `chats.blocked` give the full counts.
- */
 export const taskListItemSchema = taskSummarySchema.safeExtend({
   activeChats: z.array(taskActiveChatSchema).max(TASK_ACTIVE_CHATS_MAX),
 });
@@ -1126,7 +1104,6 @@ export const taskUpdateResultSchema = z
   });
 export type TaskUpdateResult = z.infer<typeof taskUpdateResultSchema>;
 
-/** Use at the route boundary so fields name exactly the attempted task updates. */
 export const taskUpdateResultSchemaForInput = (
   input: TaskUpdateInput,
 ): typeof taskUpdateResultSchema =>
@@ -1285,7 +1262,6 @@ export const taskCreateResultSchema = z
   });
 export type TaskCreateResult = z.infer<typeof taskCreateResultSchema>;
 
-/** Bind create output to its request; routes must use this to validate group outcomes and receipt scope. */
 export const taskCreateResultSchemaForInput = (
   input: TaskCreateInput,
 ): typeof taskCreateResultSchema =>
@@ -1394,7 +1370,6 @@ export type TaskChatUpdateInput = z.infer<typeof taskChatUpdateInputSchema>;
 const taskChatUpdateFieldsSchema = z
   .strictObject({
     model: fieldResultStatusSchema.optional(),
-    auto: fieldResultStatusSchema.optional(),
     providerType: fieldResultStatusSchema.optional(),
     thinkingLevel: fieldResultStatusSchema.optional(),
     speed: fieldResultStatusSchema.optional(),
@@ -1428,7 +1403,6 @@ export const taskChatUpdateResultSchema = z
   });
 export type TaskChatUpdateResult = z.infer<typeof taskChatUpdateResultSchema>;
 
-/** Use at the route boundary so fields name exactly the attempted settings. */
 export const taskChatUpdateResultSchemaForInput = (
   input: TaskChatUpdateInput,
 ): typeof taskChatUpdateResultSchema =>

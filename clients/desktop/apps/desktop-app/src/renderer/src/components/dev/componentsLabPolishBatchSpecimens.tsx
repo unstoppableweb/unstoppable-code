@@ -1,4 +1,4 @@
-import type { JSX } from 'react';
+import { useState, type JSX } from 'react';
 import {
   ChatEmptyState,
   SettingsButtonRow,
@@ -6,15 +6,19 @@ import {
   SettingsRowsGroup,
 } from '@canopy/ui-shared/components';
 import { ChatTranscriptSkeleton } from '@canopy/ui-app/chat-panel';
-import { PanelTabLabelSkeleton } from '@canopy/ui-shared/components/panels';
+import {
+  PanelTabBar,
+  PanelTabLabelSkeleton,
+  type PanelTabBarProps,
+} from '@canopy/ui-shared/components/panels';
 import { ChatIcon } from '@canopy/ui-shared/icons';
+import { TaskIcon } from '@canopy/ui-shared/icons/AppIcons';
 import {
   SpecimenCell,
   SpecimenGrid,
   SpecimenPanel,
 } from './componentsLabParts';
 
-/** The empty chat: one state, words only, centered in its space. */
 export function ChatEmptyStateSpecimen(): JSX.Element {
   return (
     <SpecimenPanel
@@ -32,11 +36,6 @@ export function ChatEmptyStateSpecimen(): JSX.Element {
   );
 }
 
-/**
- * A chat whose transcript or chat list has not arrived: the measured message
- * rows, shown after the shared loading delay. The cell pads like the
- * transcript slot the skeleton steps back out of.
- */
 export function ChatTranscriptSkeletonSpecimen(): JSX.Element {
   return (
     <SpecimenPanel
@@ -54,7 +53,6 @@ export function ChatTranscriptSkeletonSpecimen(): JSX.Element {
   );
 }
 
-/** A panel tab whose chat is not known yet: a measured bar for its title. */
 export function PanelTabLabelSkeletonSpecimen(): JSX.Element {
   return (
     <SpecimenPanel
@@ -67,6 +65,88 @@ export function PanelTabLabelSkeletonSpecimen(): JSX.Element {
             <ChatIcon size="sm" aria-hidden="true" className="fg-secondary" />
             <PanelTabLabelSkeleton label="Loading chats" />
           </div>
+        </SpecimenCell>
+      </SpecimenGrid>
+    </SpecimenPanel>
+  );
+}
+
+const ACTION_TABS: PanelTabBarProps['tabs'] = [
+  { panelId: 'lab-primary', kind: 'chat', title: 'Project plan' },
+  { panelId: 'lab-second', kind: 'chat', title: 'Release notes' },
+];
+
+const PINNED_ACTION_TABS: PanelTabBarProps['tabs'] = ACTION_TABS.map((tab) =>
+  tab.panelId === 'lab-primary' ? { ...tab, pinned: true } : tab,
+);
+
+function TabsWithAction({
+  active,
+  attention,
+  pinned = false,
+}: {
+  readonly active: string;
+  readonly attention?: string;
+  readonly pinned?: boolean;
+}): JSX.Element {
+  const [activePanelId, setActivePanelId] = useState(active);
+  const [opened, setOpened] = useState(0);
+  return (
+    <div className="flex flex-col gap-2">
+      <PanelTabBar
+        groupId={`lab-tab-action-${active}-${attention ?? 'quiet'}-${pinned ? 'pinned' : 'open'}`}
+        tabs={pinned ? PINNED_ACTION_TABS : ACTION_TABS}
+        activePanelId={activePanelId}
+        draggable={false}
+        tabStyle="fill"
+        onSelectTab={(_groupId, panelId): void => setActivePanelId(panelId)}
+        onCloseTab={(): void => undefined}
+        canCloseTab={(tab): boolean => tab.panelId !== 'lab-primary'}
+        renderTabIcon={(): JSX.Element => (
+          <ChatIcon size="sm" aria-hidden="true" />
+        )}
+        getTabAction={(tab) =>
+          tab.panelId === 'lab-primary'
+            ? {
+                label: 'View tasks',
+                icon: <TaskIcon size={14} aria-hidden="true" />,
+                ...(attention === undefined ? {} : { attention }),
+                onSelect: (): void => setOpened((count) => count + 1),
+                testId: 'lab-tab-action',
+              }
+            : null
+        }
+      />
+      <span className="text-xs fg-tertiary">Opened {opened}</span>
+    </div>
+  );
+}
+
+export function PanelTabActionSpecimen(): JSX.Element {
+  return (
+    <SpecimenPanel
+      title="Every state"
+      hint="Hover for the tooltip. Pressing the icon never selects, drags or closes its tab."
+    >
+      <SpecimenGrid min={420}>
+        <SpecimenCell label="Active tab">
+          <TabsWithAction active="lab-primary" />
+        </SpecimenCell>
+        <SpecimenCell label="Needs attention">
+          <TabsWithAction
+            active="lab-primary"
+            attention="Something needs you"
+          />
+        </SpecimenCell>
+        <SpecimenCell label="Inactive tab">
+          <TabsWithAction active="lab-second" attention="Something needs you" />
+        </SpecimenCell>
+        <SpecimenCell label="Pinned tab">
+          <TabsWithAction
+            active="lab-primary"
+            attention="Something needs you"
+            pinned
+          />
         </SpecimenCell>
       </SpecimenGrid>
     </SpecimenPanel>
@@ -101,7 +181,6 @@ function ListWithLoadMore({
   );
 }
 
-/** A paged settings list's last row in each state. */
 export function SettingsLoadMoreRowSpecimen(): JSX.Element {
   return (
     <SpecimenPanel

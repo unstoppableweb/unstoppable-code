@@ -1,6 +1,5 @@
 import type { VaultIoClass, VaultMutationStep } from '../../vault/contracts';
 
-/** Core-internal port. Workers receive leases, never a vault or a writer. */
 export type GitHubCredentialPurpose =
   | 'git-push'
   | 'git-fetch'
@@ -14,7 +13,6 @@ export type GitHubCredentialReason =
   | 'unavailable'
   | 'key_missing'
   | 'unconfirmed';
-/** Content-free fence diagnostic: a validated errno or a fixed failure code. */
 export type GitHubCredentialFenceReadFailure =
   | `E${string}`
   | 'parse_failed'
@@ -33,22 +31,16 @@ export type GitHubCredentialUse<T> =
 export type GitHubCredentialResolution =
   | {
       readonly kind: 'available';
-      /** Owned by the recipient, which must zero it. */
       readonly material: Uint8Array;
-      /**
-       * The legacy generation the vault authority checked this copy against;
-       * absent where none binds it (owned custody, or another source).
-       */
       readonly legacyGeneration?: string;
-      /** Runs synchronously inside the authority's serialized admission. */
       admit<T>(use: () => T): Promise<GitHubCredentialUse<T>>;
     }
   | { readonly kind: 'absent'; readonly reason: 'absent' | 'stale' }
   | {
       readonly kind: 'blocked';
       readonly reason: Exclude<GitHubCredentialReason, 'absent' | 'stale'>;
+      readonly damaged?: true;
       readonly fenceReadFailure?: GitHubCredentialFenceReadFailure;
-      /** Closed vault diagnostic when a storage call threw; never a branch. */
       readonly storage?: {
         readonly step: VaultMutationStep;
         readonly io: VaultIoClass;
@@ -67,6 +59,8 @@ export interface GitHubCredentialAudience {
     | 'core.pullRequest.get'
     | 'core.pullRequest.list'
     | 'core.pullRequest.mergeQueue.get'
+    | 'core.pullRequest.picker.list'
+    | 'core.pullRequest.picker.resolve'
     | 'core.pullRequest.referencePreview.read'
     | 'core.pullRequest.poller.poll'
     | 'core.pullRequest.create'
@@ -76,19 +70,12 @@ export interface GitHubCredentialAudience {
     | 'core.pullRequest.reopen'
     | 'core.pullRequest.labels.replace'
     | 'core.pullRequest.reviewers.request';
-  /** One dispatch, matching ExecutionSecretAudience.key. */
   readonly key: string;
-  /**
-   * CAN-9912: set only on a pull request dispatch (read or write) that
-   * started while the desktop held no PAT, whoever the caller. The daemon's
-   * `gh` sign-in fallback serves no audience without it.
-   */
   readonly githubCliFallback?: true;
 }
 export interface GitHubCredentialLeaseRequest {
   readonly purpose: GitHubCredentialPurpose;
   readonly audience: GitHubCredentialAudience;
-  /** Monotonic milliseconds in the mint's clock. */
   readonly expiresAt: number;
 }
 export type GitHubCredentialLeaseRefusal = {
@@ -101,7 +88,6 @@ export type GitHubCredentialLeaseRefusal = {
     | 'purpose'
     | 'consumed'
     | 'revoked'
-    /** The credential source threw: distinct from an absent credential. */
     | 'source_failed';
 };
 export type GitHubCredentialDelivery<T> =
@@ -114,7 +100,6 @@ export interface GitHubCredentialLease {
   readonly purpose: GitHubCredentialPurpose;
   readonly audience: GitHubCredentialAudience;
   readonly expiresAt: number;
-  /** Spawn synchronously in the callback. No material may be retained. */
   deliver<T>(
     request: Pick<GitHubCredentialLeaseRequest, 'purpose' | 'audience'>,
     spawn: (material: Uint8Array) => T,
@@ -125,11 +110,6 @@ export interface GitHubCredentialLeasePort {
   mint(request: GitHubCredentialLeaseRequest): Promise<GitHubCredentialMint>;
 }
 
-/**
- * Git purposes stay bound to their worker Git operations. The GitHub API
- * purposes serve any GitHub operation but no Git one (CAN-9912, Ruling 13:12
- * Dec 15: no per-operation list for the daemon's GitHub calls).
- */
 function validPurpose(request: GitHubCredentialLeaseRequest): boolean {
   const { operation } = request.audience;
   switch (request.purpose) {
@@ -153,7 +133,6 @@ function validPurpose(request: GitHubCredentialLeaseRequest): boolean {
 
 export function createGitHubCredentialLeasePort(options: {
   readonly source: GitHubCredentialSource;
-  /** Trusted owner's lifetime; disposal revokes even abandoned leases. */
   readonly signal?: AbortSignal;
   readonly now?: () => number;
   readonly maxTtlMs?: number;
@@ -192,7 +171,6 @@ export function createGitHubCredentialLeasePort(options: {
       } catch {
         return { kind: 'refused', reason: 'source_failed' };
       }
-      // Copy known fields only: a source's extra properties must not leak.
       if (resolved.kind === 'absent')
         return { kind: 'refused', reason: resolved.reason };
       if (resolved.kind === 'blocked')
@@ -227,7 +205,6 @@ export function createGitHubCredentialLeasePort(options: {
         const refused = refusal();
         if (refused) return refused;
         revocations.add(revoke);
-        // Protect bytes while mint admission itself is pending, not only after mint.
         timer = setTimeout(
           () => {
             state = 'expired';
@@ -254,7 +231,6 @@ export function createGitHubCredentialLeasePort(options: {
             spawn: (bytes: Uint8Array) => T,
           ): Promise<GitHubCredentialDelivery<T>> {
             if (state !== 'ready') return { kind: 'refused', reason: state };
-            // Consume before awaiting admission: simultaneous deliveries cannot share bytes.
             state = 'consumed';
             try {
               if (recipient.purpose !== request.purpose)
@@ -268,14 +244,11 @@ export function createGitHubCredentialLeasePort(options: {
                 return { kind: 'refused', reason: 'expired' };
               const admitted = await resolved.admit(
                 (): GitHubCredentialDelivery<T> => {
-                  // This callback runs inside authority serialization, so a clear
-                  // cannot slip between final admission and synchronous spawn.
                   const stopped = refusal();
                   if (stopped) return stopped;
                   try {
                     return { kind: 'delivered', value: spawn(material) };
                   } finally {
-                    // Do not retain bytes until the asynchronous admission settles.
                     release();
                   }
                 },
@@ -291,7 +264,6 @@ export function createGitHubCredentialLeasePort(options: {
         retained = true;
         return { kind: 'minted', lease };
       } catch {
-        // The source's mint admission threw.
         return { kind: 'refused', reason: 'source_failed' };
       } finally {
         if (!retained) release();

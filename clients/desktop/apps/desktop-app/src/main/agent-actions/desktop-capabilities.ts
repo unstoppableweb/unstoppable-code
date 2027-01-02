@@ -13,6 +13,7 @@ import {
   PULL_REQUEST_REVIEW_ACTION_TYPES,
   SHARED_ARTIFACT_ACTION_TYPES,
   SHARED_RUN_COMMENT_ACTION_TYPES,
+  SLACK_MESSAGE_ACTION_TYPES,
   SEARCHABLE_WATCHER_TRIGGERS,
   SETTINGS_ACTION_TYPES,
   type AgentActionExecutionScope,
@@ -24,15 +25,11 @@ import {
   DESKTOP_WORKTREE_CHAT_PLACEMENTS,
 } from '../canopy-tools/definitions';
 import { DESKTOP_LEGACY_ACTION_TYPES } from '../canopy-tools/worktree-actions';
+import { isBotDecisionsEnabled } from '../bots/bot-decisions-rollout';
 import { isBotsExperimentEnabled } from '../bots/visibility';
 
-/**
- * Every action type a desktop chat surface can dispatch. Read lazily: the
- * legacy type list sits in an import cycle with the tool executor.
- */
 export function desktopActionTypes(): readonly string[] {
   return [
-    // The other environment actions are retired; projects.* replaces them.
     'models.list',
     ...TRANSCRIPT_READ_ACTION_TYPES,
     ...PROJECT_ACTION_TYPES,
@@ -47,18 +44,13 @@ export function desktopActionTypes(): readonly string[] {
     ...PIPELINE_EXECUTIONS_ACTION_TYPES,
     ...BROWSER_ACTION_TYPES,
     ...PULL_REQUEST_REVIEW_ACTION_TYPES,
-    // Every chat lists it; only an automation's own turn holds the grant
-    // (CAN-8019), so any other call answers grantRequired.
     ...SHARED_ARTIFACT_ACTION_TYPES,
     ...SHARED_RUN_COMMENT_ACTION_TYPES,
+    ...SLACK_MESSAGE_ACTION_TYPES,
     ...DESKTOP_LEGACY_ACTION_TYPES,
   ];
 }
 
-/**
- * Where a desktop chat may start another chat. Cowork chats have no
- * worktrees, so they start chats beside themselves only.
- */
 export function desktopChatCreatePlacements(
   executionScope: AgentActionExecutionScope,
 ): readonly AgentChatCreatePlacement[] {
@@ -67,11 +59,6 @@ export function desktopChatCreatePlacements(
     : DESKTOP_COWORK_CHAT_PLACEMENTS;
 }
 
-/**
- * Capabilities of a desktop chat. Directory-scoped (Cowork) chats cannot
- * branch or start chats in new worktrees; a restricted runtime dispatches
- * only its allowed action types.
- */
 export function desktopCapabilities(options: {
   executionScope: AgentActionExecutionScope;
   allowedActionTypes?: readonly string[];
@@ -82,6 +69,7 @@ export function desktopCapabilities(options: {
     executionScope,
     actionTypes,
     botsRegistry: isBotsExperimentEnabled(),
+    botDecisions: isBotDecisionsEnabled(),
     chatCreatePlacements: desktopChatCreatePlacements(executionScope),
     watcherTriggers: SEARCHABLE_WATCHER_TRIGGERS,
     watcherTargetScope: 'any',

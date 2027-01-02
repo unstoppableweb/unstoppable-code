@@ -7,11 +7,6 @@ import {
   isOllamaModel,
 } from '@canopy/desktop-shared/types';
 
-/**
- * Why `model` can't write a handoff summary on this computer now, from the
- * model list alone. Ollama models are listed only while Ollama answers, so a
- * missing one may just be stopped.
- */
 export function findHandoffModelProblem(
   model: string,
 ): HandoffModelUnavailableReason | undefined {
@@ -24,10 +19,6 @@ export function findHandoffModelProblem(
     : 'unsupported';
 }
 
-/**
- * The handoff model can't run. Never falls back on its own: another model may
- * send the conversation off this computer, so the caller asks first.
- */
 export class HandoffModelUnavailableError extends Error {
   public constructor(
     public readonly model: string,
@@ -42,7 +33,6 @@ export class HandoffModelUnavailableError extends Error {
   }
 }
 
-/** A model that can't run, with the default offered when it can run. */
 export function handoffModelUnavailableResponse(
   error: HandoffModelUnavailableError,
 ): GenerateHandoffSummaryResponse {
@@ -58,11 +48,6 @@ export function handoffModelUnavailableResponse(
   };
 }
 
-/**
- * The model a handoff summary runs on: the saved choice, or the built-in
- * default when the caller asked for it once. The caller can only ask, never
- * name a model.
- */
 export function resolveHandoffSummaryModel(
   useDefaultModel: unknown,
   savedModel: string | undefined,

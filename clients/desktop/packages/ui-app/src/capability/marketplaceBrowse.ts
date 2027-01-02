@@ -12,22 +12,8 @@ import {
   type RankedResults,
 } from './unifiedPluginEntries';
 
-/**
- * The Marketplace browse rules shared by the desktop Plugins page and the web
- * portal Plugins page: which entries a type tab and the pipeline filters keep,
- * and how the All tab groups them. Hosts own their data and actions; the page
- * each one renders follows from these functions, so a tab reads the same on both.
- */
-
-/** Browse sections show this many entries before their "See all" page. */
 export const MARKETPLACE_BROWSE_SECTION_LIMIT = 10;
 
-/**
- * A server an installed plugin bundles is listed as that plugin, not as a
- * standalone server beside it (CAN-3653), unless it needs attention: hiding
- * it then would also hide the only place to connect it or see its failure.
- * A bundled skill keeps its own row, which follows the plugin (CAN-4844).
- */
 export function listedAsItsPlugin(entry: UnifiedPluginEntry): boolean {
   return (
     entry.kind === 'app' &&
@@ -38,7 +24,6 @@ export function listedAsItsPlugin(entry: UnifiedPluginEntry): boolean {
 
 export interface MarketplaceEntryFilter {
   readonly kindFilter: MarketplaceKindFilter | null;
-  /** Narrows pipeline entries only; every other kind passes through. */
   readonly pipelineFilters: PipelineFilterValues;
 }
 
@@ -79,7 +64,6 @@ export interface MarketplaceBrowseGroup {
   readonly entries: UnifiedPluginEntry[];
 }
 
-/** The inventory and status snapshot agree on what still has an installation. */
 export function marketplaceEntryIsInstalled(
   entry: UnifiedPluginEntry,
   states?: InstalledEntryStatusStates,
@@ -92,7 +76,6 @@ export function marketplaceEntryIsInstalled(
   );
 }
 
-/** Keep the selected listing's identity for details and provider actions. */
 export function groupMarketplaceListings(
   entries: readonly UnifiedPluginEntry[],
   listings: readonly UnifiedPluginEntry[] = entries,
@@ -116,8 +99,6 @@ export function groupMarketplaceListings(
       groupListings.flatMap((listing) => listing.marketplaceProvider ?? []),
     );
     if (providers.size < 2) {
-      // After one provider is installed, Browse still offers the other
-      // listing directly and identifies which provider it will install for.
       const hasOtherProvider = entry.alsoAvailableFrom?.some(
         (alternative) => alternative.marketplaceVariant !== undefined,
       );
@@ -166,12 +147,10 @@ export function groupMarketplaceListings(
   });
 }
 
-/** One exclusion policy for section previews and standalone Browse pages. */
 export function marketplaceBrowseEntries(
   entries: readonly UnifiedPluginEntry[],
   installedKeys: ReadonlySet<string> = new Set(),
   states?: InstalledEntryStatusStates,
-  /** MCP search only: results that link to their plugin stay listed. */
   options: { readonly keepPluginProvided?: boolean } = {},
 ): UnifiedPluginEntry[] {
   return entries.filter(
@@ -185,11 +164,6 @@ export function marketplaceBrowseEntries(
   );
 }
 
-/**
- * The All tab's plugin and MCP groups: Suggested first (role picks when the
- * host knows the user's roles, the curated featured set otherwise), then one
- * group per catalog category.
- */
 export function buildMarketplaceBrowseGroups(
   results: RankedResults,
   options: {
@@ -227,8 +201,6 @@ export function buildMarketplaceBrowseGroups(
       }),
     ),
   ];
-  // Curation chooses the listing eligible for Suggested before we collapse
-  // its provider copies. Suggested claims that group before categories do.
   const groupedById = new Map(
     groupMarketplaceListings(
       sections.flatMap(({ entries }) => entries),
@@ -247,7 +219,6 @@ export function buildMarketplaceBrowseGroups(
     );
 }
 
-/** Every ranked band, in the order search results list them. */
 export function marketplaceResultEntries(
   results: RankedResults,
 ): UnifiedPluginEntry[] {
@@ -266,7 +237,6 @@ export function marketplaceResultEntries(
   ];
 }
 
-/** A browse group's "See all" page, narrowed by the page's own search. */
 export function marketplaceCategoryPageEntries(
   group: MarketplaceBrowseGroup,
   query: string,

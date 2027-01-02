@@ -18,7 +18,6 @@
     { "path": "../../packages/core-platform" },
     { "path": "../../packages/execution-engine" },
     { "path": "../../packages/plugin-interop" },
-    { "path": "../../packages/code-graph" },
     { "path": "../../packages/memory-store" },
     { "path": "../../packages/core-transport" }
   ]

@@ -16,6 +16,7 @@ import {
 } from '@canopy/protocol/remote-control';
 import { TUNNEL_INITIAL_WINDOW_BYTES } from '@canopy/protocol/remote-control';
 import type { DeviceKeyPair } from '../crypto/device-key';
+import { HandshakeError } from '../crypto/handshake';
 import type {
   RelayClientOptions,
   RemoteRelay,
@@ -25,30 +26,12 @@ import {
   RemoteSessionManager,
   type SecureSession,
 } from '../transport/session-manager';
-import { TunnelStreamMux } from '../tunnel/stream-mux';
+import { TunnelStreamMux } from '@canopy/core-runtime/node/loopback-tunnel';
 import { LIVE_SHARE_TUNNEL_MAX_STREAMS } from './host-transport';
 
-/*
- * A viewer's connection to one live share (CAN-10120): its own relay socket
- * on a live-share token for one grant, reaching only the host device the
- * grant names, and one secure session to that host. The host is verified by
- * its key: the handshake refuses a responder whose key does not derive the
- * grant's host device ID. Nothing here is a paired computer or a controller.
- */
-
-/** The first retry after a refused handshake, doubling up to a minute. */
 const RETRY_FIRST_MS = 2_000;
 const RETRY_MAX_MS = 60_000;
-/**
- * A session that lasted less than this before closing counts as a failed
- * attempt: the next one waits, so a stream that fails each time it opens
- * can't spin the two computers.
- */
 const STABLE_SESSION_MS = 30_000;
-/**
- * How often a connected view asks its host's hello again (CAN-10562), so
- * people who join later show with their names, and the count stays current.
- */
 export const LIVE_SHARE_HELLO_REFRESH_MS = 30_000;
 
 export class LiveShareTokenMismatchError extends Error {
@@ -58,11 +41,6 @@ export class LiveShareTokenMismatchError extends Error {
   }
 }
 
-/**
- * The minted token's claims, checked before connecting: version 2 and this
- * grant, host and device. A web that predates live share mints an ordinary
- * token, which this refuses (docs/live-share.md).
- */
 export function verifyLiveShareToken(
   response: DeviceRelayTokenResponse,
   expected: { grantId: string; hostDeviceId: string; deviceId: string },
@@ -91,9 +69,7 @@ export interface LiveShareViewerConnectionOptions {
   readonly hostDeviceId: string;
   readonly identity: DeviceKeyPair;
   readonly deviceInfo: () => DeviceRelayDeviceInfo;
-  /** Mints a live-share token for this grant; rejects when refused. */
   readonly fetchToken: () => Promise<DeviceRelayTokenResponse>;
-  /** Whether a token refusal means the grant is gone. */
   readonly isRemoval: (error: unknown) => boolean;
   readonly createRelay: (options: RelayClientOptions) => RemoteRelay;
   readonly onStatus: (
@@ -101,18 +77,12 @@ export interface LiveShareViewerConnectionOptions {
     hello?: LiveShareHelloResult,
   ) => void;
   readonly onOwnerOnline: (online: boolean) => void;
+  readonly onTokenRefused?: () => void;
   readonly onFrame: (subscriptionId: string, frame: unknown) => void;
-  /**
-   * What this viewer's hello asks the host for (CAN-10561); every feature
-   * this version knows by default. An empty list answers as an earlier
-   * viewer's hello did.
-   */
   readonly helloFeatures?: readonly string[];
-  /** The tunnel to the owner's dev servers opened or went (CAN-10565). */
   readonly onTunnelsChange?: () => void;
 }
 
-/** What this version's hello asks for by default. */
 export const LIVE_SHARE_VIEWER_HELLO_FEATURES: readonly string[] = [
   LIVE_SHARE_HELLO_FEATURES.entryName,
   LIVE_SHARE_HELLO_FEATURES.identity,
@@ -121,6 +91,7 @@ export const LIVE_SHARE_VIEWER_HELLO_FEATURES: readonly string[] = [
   LIVE_SHARE_HELLO_FEATURES.tunnel,
   LIVE_SHARE_HELLO_FEATURES.byteRange,
   LIVE_SHARE_HELLO_FEATURES.room,
+  LIVE_SHARE_HELLO_FEATURES.context,
 ];
 
 export class LiveShareViewerConnection {
@@ -130,25 +101,23 @@ export class LiveShareViewerConnection {
   private wanted = false;
   private connecting = false;
   private refused = false;
-  /** A retry after a refused or failed handshake, while still wanted. */
   private retryTimer: ReturnType<typeof setTimeout> | null = null;
   private retryDelayMs = RETRY_FIRST_MS;
   private connectedAt = 0;
   private removed = false;
+  private hostListed = false;
+  private refusedByHost = false;
+  private reportedOnline: boolean | null = null;
   private disposed = false;
   private everConnected = false;
   private helloTimer: ReturnType<typeof setInterval> | null = null;
-  /** The last hello the windows were told, for the refresh to compare. */
   private lastHello: string | null = null;
   private readonly subscriptions = new Map<
     string,
     { operation: string; params: Record<string, unknown> }
   >();
-  /** What the host serves this view, from its last hello (CAN-10565). */
   private served: ReadonlySet<string> = new Set();
-  /** Whether this view follows the owner, sent again after a reconnect. */
   private following: boolean | null = null;
-  /** Streams to the owner's dev servers over the open session. */
   private tunnelMux: TunnelStreamMux | null = null;
 
   constructor(private readonly options: LiveShareViewerConnectionOptions) {
@@ -159,9 +128,6 @@ export class LiveShareViewerConnection {
         try {
           response = await options.fetchToken();
         } catch (error) {
-          // The token route refuses both a removed grant and an owner whose
-          // live share is off: not proof of removal. Stop asking; the
-          // "Shared with you" list decides (a share gone from it is removed).
           if (options.isRemoval(error)) this.markTokenRefused();
           throw error;
         }
@@ -175,7 +141,9 @@ export class LiveShareViewerConnection {
       deviceInfo: options.deviceInfo,
       onPeersChange: (peers) => {
         const online = peers.some((peer) => peer.deviceId === hostDeviceId);
-        options.onOwnerOnline(online);
+        if (online && !this.hostListed) this.refusedByHost = false;
+        this.hostListed = online;
+        this.reportOnline();
         if (online) this.maybeConnect();
         else if (this.wanted && !this.removed)
           options.onStatus(this.everConnected ? 'reconnecting' : 'offline');
@@ -184,7 +152,6 @@ export class LiveShareViewerConnection {
     this.sessions = new RemoteSessionManager({
       transport: this.relay,
       identity: (): DeviceKeyPair => identity,
-      // A viewer never serves anything: every incoming handshake is refused.
       authorize: (): null => null,
       onIncomingSession: (session): void => session.close('revoked'),
     });
@@ -194,7 +161,6 @@ export class LiveShareViewerConnection {
     this.relay.start();
   }
 
-  /** Watch the share: connect now, and again after every drop. */
   open(): void {
     this.wanted = true;
     if (this.removed) {
@@ -205,7 +171,6 @@ export class LiveShareViewerConnection {
     this.maybeConnect();
   }
 
-  /** Stop watching; presence for the sidebar dot stays. */
   close(): void {
     this.wanted = false;
     this.stopHelloRefresh();
@@ -216,22 +181,16 @@ export class LiveShareViewerConnection {
     this.peer = null;
   }
 
-  /** The hello features the owner's computer serves this view now. */
   serves(): ReadonlySet<string> {
     return this.peer ? this.served : new Set();
   }
 
-  /**
-   * Tells the owner whether this view follows them (CAN-10565), now and
-   * after each reconnect. A host that doesn't serve it is never asked.
-   */
   async follow(following: boolean): Promise<void> {
     this.following = following;
     const peer = this.peer;
     if (peer) await this.sendFollow(peer);
   }
 
-  /** Streams to the owner's dev servers, while the session carries them. */
   tunnels(): TunnelStreamMux | null {
     return this.tunnelMux;
   }
@@ -312,7 +271,14 @@ export class LiveShareViewerConnection {
       .catch(() => undefined);
   }
 
-  /** Whether the relay refused this grant a token; the owner decides next. */
+  private reportOnline(): void {
+    const online =
+      this.hostListed && !this.refusedByHost && !this.refused && !this.removed;
+    if (this.reportedOnline === online) return;
+    this.reportedOnline = online;
+    this.options.onOwnerOnline(online);
+  }
+
   tokenRefused(): boolean {
     return this.refused;
   }
@@ -320,10 +286,11 @@ export class LiveShareViewerConnection {
   private markTokenRefused(): void {
     if (this.refused) return;
     this.refused = true;
+    this.reportOnline();
+    this.options.onTokenRefused?.();
     this.clearRetry();
     this.peer?.close('closed');
     this.peer = null;
-    // Asynchronously: this runs inside the relay's own token fetch.
     setImmediate(() => this.relay.stop());
     if (this.wanted && !this.removed) this.options.onStatus('offline');
   }
@@ -331,6 +298,7 @@ export class LiveShareViewerConnection {
   private markRemoved(): void {
     if (this.removed) return;
     this.removed = true;
+    this.reportOnline();
     this.peer?.close('revoked');
     this.peer = null;
     this.options.onStatus('removed');
@@ -387,10 +355,14 @@ export class LiveShareViewerConnection {
         purpose: 'control',
         pinnedPeerPublicKey: null,
       });
-    } catch {
-      // Refused (the host paused, or no longer admits this grant) or
-      // unreachable: try again later while the view is open. A removed
-      // grant stops at its token: the relay refuses to mint one.
+    } catch (error) {
+      if (
+        error instanceof HandshakeError &&
+        error.code === 'unauthorized_peer'
+      ) {
+        this.refusedByHost = true;
+        this.reportOnline();
+      }
       if (this.wanted && !this.removed) {
         this.options.onStatus(this.everConnected ? 'reconnecting' : 'offline');
         this.scheduleRetry();
@@ -435,6 +407,8 @@ export class LiveShareViewerConnection {
       return;
     }
     this.peer = peer;
+    this.refusedByHost = false;
+    this.reportOnline();
     this.served = new Set(hello.serves ?? []);
     this.everConnected = true;
     this.connectedAt = Date.now();
@@ -450,7 +424,6 @@ export class LiveShareViewerConnection {
 
   private async hello(peer: RpcPeer): Promise<LiveShareHelloResult> {
     return LiveShareHelloResultSchema.parse(
-      // An earlier host ignores what this asks for and answers as before.
       await peer.request(LIVE_SHARE_SESSION_METHODS.hello, {
         features: [
           ...(this.options.helloFeatures ?? LIVE_SHARE_VIEWER_HELLO_FEATURES),
@@ -466,11 +439,8 @@ export class LiveShareViewerConnection {
         this.stopHelloRefresh();
         return;
       }
-      // A failed refresh changes nothing: a host that's gone closes the
-      // session, which reconnects on its own.
       void this.hello(peer).then(
         (hello) => {
-          // Unchanged: nothing to tell the windows.
           const seen = JSON.stringify(hello);
           if (this.peer !== peer || seen === this.lastHello) return;
           this.lastHello = seen;

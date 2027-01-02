@@ -43,7 +43,6 @@ import {
   CONTEXT_MENU_POINTER_OFFSET,
   useContextMenuPlacement,
 } from '../primitives/context-menu-placement';
-import { SidebarRowAge } from './SidebarRowAge';
 import {
   AgentStateGlyph,
   HELD_TASK_GLYPH_LABEL,
@@ -53,6 +52,7 @@ import { ChoiceMark } from '../primitives/Choice';
 import { SidebarPinMenuItem } from './SidebarPinMenuItem';
 import { SidebarPinnedBadge } from './SidebarPinnedBadge';
 import { Tooltip } from '../primitives/Tooltip';
+import { StatusLabel } from '../primitives/StatusLabel';
 import { StatusGlyph } from '../primitives/StatusGlyph';
 import {
   ArchiveBoxIcon,
@@ -65,8 +65,10 @@ import {
   PinIcon,
   SettingsIcon,
   TrashIcon,
+  UserGroupIcon,
   type AppIcon,
 } from '../icons/AppIcons';
+import { LIVE_COLLABORATION_ACTION_LABEL } from '../lib/live-collaboration-label';
 import { REPLAY_MASK_CLASS } from '../lib/replay-privacy';
 import {
   resolveSelectionClick,
@@ -75,306 +77,131 @@ import {
   shiftMouseDownSuppressesTextSelection,
 } from '../lib/sidebar-row-selection-gestures';
 
-/** Surfaces that mount a visual copy of a selected row (CAN-3127). */
 export type WorkEntryRowPinnedSurface = 'pin-top' | 'pin-bottom';
 
-/** A Work Entry's user-driven completion state. */
 export type WorkEntryRowStatus = 'active' | 'done';
 
-/**
- * Marks a row that handles its own clicks for the bulk selection. Same value
- * as `@canopy/ui-app`'s `SIDEBAR_SELECTION_ROW_ATTR`, which this package
- * cannot import.
- */
 export const WORK_ENTRY_SELECTION_ROW_ATTR = 'data-worktree-selection-row';
 
-/**
- * The row's part in the rail's bulk selection (CAN-3975), with macOS Finder
- * rules. Command-click (Ctrl-click off macOS) toggles, Shift-click ranges
- * from the anchor, Shift+Up/Down extend the range, `x` toggles the focused
- * row, Cmd/Ctrl+A selects the list, and Esc clears. A plain click opens the
- * entry, ends an active selection, and anchors Shift ranges on this row.
- */
 export interface WorkEntryRowMultiSelect {
   readonly selectMode?: boolean;
   readonly onSelectItem?: () => void;
-  /** This row is in the selection: the open row's fill and an sr-only label. */
   readonly selected: boolean;
-  /** The row can join the selection. */
   readonly selectable: boolean;
-  /** The row's selection key, which Shift+Up/Down focus finds rows by. */
   readonly rowKey: string;
-  /** Any row in the rail is selected: a plain click opens and clears. */
   readonly active: boolean;
-  /** Esc clears the selection; off while a batch runs. */
   readonly escapeClears: boolean;
   readonly onToggle: () => void;
   readonly onSelectRange: () => void;
   readonly onSelectAll: () => void;
-  /** A plain click: clears the selection and anchors Shift ranges here. */
   readonly onAnchor: () => void;
-  /** Shift+Up/Down: moves the range's far end; the key of the row to focus. */
   readonly onExtend: (step: 1 | -1) => string | undefined;
   readonly onClear: () => void;
 }
 
-/** A viewport point, such as the position of a right-click. */
 export interface WorkEntryRowPoint {
   x: number;
   y: number;
 }
 
-/**
- * The host's drag-and-drop binding for a sortable row. Supplying it makes the
- * row a drag source: the row takes the ref, style, and attributes, and
- * forwards pointer-downs that do not start on one of its controls.
- */
 export interface WorkEntryRowDragBinding {
-  /** The sortable node ref (dnd-kit's `setNodeRef`). */
   ref?: Ref<HTMLDivElement>;
-  /** The drag transform and transition. */
   style?: CSSProperties;
-  /** Sortable ARIA attributes; the row keeps its own role and tab stop. */
   attributes?: HTMLAttributes<HTMLDivElement>;
-  /** Drag activator, called only for pointer-downs outside the controls. */
   onPointerDown?: (event: PointerEvent<HTMLDivElement>) => void;
-  /** Dims the row while it is being dragged. */
   isDragging?: boolean;
 }
 
-/** What a host needs to build the rows of a Work Entry's menu. */
 export interface WorkEntryRowMenuContext {
   readonly onSelectItem?: () => void;
-  /** Closes the menu. Call it before running the chosen command. */
   close: () => void;
-  /**
-   * The automation id for a menu row, e.g. `testIdFor('-rename')`. Carries
-   * the row's base id and, on a pinned copy, its surface suffix.
-   */
   testIdFor: (suffix: string) => string;
 }
 
-/** Everything a host needs to render the menu surface itself. */
 export interface WorkEntryRowMenuRenderProps extends WorkEntryRowMenuContext {
   open: boolean;
-  /** The ••• button: the anchor, and the element that toggles the menu. */
   anchorRef: RefObject<HTMLButtonElement | null>;
-  /**
-   * The right-click position or, opened from the keyboard, the row's
-   * bottom-left corner; `null` anchors under the ••• button.
-   */
   anchorPoint: WorkEntryRowPoint | null;
-  /** Where the menu returns focus: the row or button that opened it. */
   returnFocusRef: RefObject<HTMLElement | null>;
-  /** The automation id for the menu surface (`-menu-popover`). */
   popoverTestId: string;
-  /**
-   * Opened with the Context Menu key or Shift+F10: the menu should take focus
-   * so arrow keys and Enter operate it. Pointer opens keep focus in place.
-   */
   openedFromKeyboard: boolean;
 }
 
+export interface WorkEntryRowStatusDot {
+  readonly tone: 'attention' | 'unread';
+  readonly label: string;
+  readonly testIdSuffix: string;
+}
+
+export const WORK_ENTRY_QUESTION_DOT: WorkEntryRowStatusDot = {
+  tone: 'attention',
+  label: 'Waiting for you',
+  testIdSuffix: '-question',
+};
+
+export const WORK_ENTRY_UNREAD_DOT: WorkEntryRowStatusDot = {
+  tone: 'unread',
+  label: 'Unread messages',
+  testIdSuffix: '-unread',
+};
+
 export interface WorkEntryRowProps {
-  /** The Work Entry title. */
   title: string;
-  /**
-   * Base automation id, e.g. `sidebar-work-entry-${id}`. The row appends its
-   * part suffixes (`-menu`, `-status-slot`, …) and, on a pinned copy, the
-   * surface suffix after them.
-   */
   testId: string;
-  /** The Work Entry id, forwarded as `data-standalone-chat-id`. */
   entryId: string;
-  /** Identity glyph shown in place of the leading status or done mark. */
   leadingGlyph?: ReactNode;
-  /**
-   * `false`: a selected row stays selected (`aria-current`) but is not the
-   * sticky selected-item pin's flow row. For rows outside the workspace
-   * lists, such as the Bots section, so the active chat keeps its pin.
-   */
+  botTile?: boolean;
   stickySelection?: boolean;
-  /** `'done'` shows the leading checkmark and suppresses trailing status. */
   status?: WorkEntryRowStatus;
-  /**
-   * Where the row's status shows. `trailing` (default): the Working spinner
-   * and one attention dot on the right, the done check on the left.
-   * `leading` (desktop early access): one indicator in the leading slot,
-   * orange for a waiting question, a loader while a turn runs, blue for
-   * unread, grey otherwise, so the right side is left to the age.
-   */
   statusPlacement?: 'trailing' | 'leading';
-  /** Whether the row is the open Work Entry. */
   selected?: boolean;
-  /** A chat in the entry has a turn in flight: shows the Working spinner. */
   working?: boolean;
-  /**
-   * A Bot's task waiting for a free slot (CAN-10389): the hourglass takes the
-   * spinner's place, and the row never shows both.
-   */
   held?: boolean;
-  /**
-   * Live background tasks in the entry's chats: the neutral background
-   * spinner while no turn runs (turn-state D15). Hosts without the data omit
-   * it.
-   */
   backgroundTasks?: number;
-  /** An agent question waits for an answer: the orange dot. Beats unread. */
   hasPendingQuestion?: boolean;
-  /** A chat in the entry has output the user has not viewed: the blue dot. */
+  attentionStatus?: 'failed' | 'approval' | 'plan';
   hasUnread?: boolean;
-  /** Shows the shared-with-teammates badge. */
+  statusDot?: WorkEntryRowStatusDot;
   sharedWithTeammates?: boolean;
-  /**
-   * The user pinned the entry to the top of its list: shows the quiet pin
-   * left of the shared badge and any status. Unrelated to
-   * {@link pinnedSurface}, which marks a sticky copy of the selected row.
-   */
   pinnedToTop?: boolean;
-  /**
-   * The creator mark of an entry a Bot created (BOTS-21), right after the
-   * title, left of the pin and status. It stays left of the hover actions,
-   * inside the title's action reserve. Absent, the row renders as before.
-   */
   creatorSlot?: ReactNode;
-  /** Agent-armed removal intent, outside the live-status priority chain. */
   autoDelete?: WorkEntryAutoDeleteRowState;
   onAutoDeleteActivate?: () => void;
   autoDeleteReadOnly?: boolean;
-  /**
-   * When the entry last had activity (epoch ms or ISO string). Set, an idle
-   * row shows its compact age (`5m`, `3h`, `2d`) on the right. A live status
-   * takes that spot instead, and the hover actions replace it.
-   */
-  lastActivityAt?: string | number;
-  /**
-   * Renders the row as a pinned copy of the selected item. The copy suffixes
-   * its automation ids and never carries the entry id or the selected-item
-   * measurement mark, and ignores any drag binding.
-   */
   pinnedSurface?: WorkEntryRowPinnedSurface;
-  /**
-   * Keeps the row's selection but opts it out of the sticky selected-item
-   * pin, for a row whose owning header is not a workspace header (CAN-2363).
-   */
   disableSelectedPin?: boolean;
-  /**
-   * Where the sticky selected-item pin seats this row's copy, forwarded as
-   * `data-sidebar-selected-pin-seat`. Omit for a row under a workspace
-   * header; the header-less Chats rows seat under the Chats header.
-   */
   selectedPinSeat?: string;
-  /** A removal is in flight: the row fades and stops taking input. */
   removing?: boolean;
-  /**
-   * Raises the row to the 44px touch minimum, for a host that renders it in a
-   * touch drawer. The desktop rail leaves it off and keeps its 32px rows.
-   */
   touchTarget?: boolean;
-  /** Makes the row a drag source. Omit for a static row. */
   drag?: WorkEntryRowDragBinding;
-  /**
-   * The bulk selection (CAN-3975). Omit where the host offers none; a pinned
-   * copy ignores it.
-   */
   multiSelect?: WorkEntryRowMultiSelect;
-  /** Opens the Work Entry. Runs on click, Enter, and Space. */
   onOpen?: () => void;
-  /** Host-neutral intent to open this row; does not select or move focus. */
   onIntent?: (phase: 'start' | 'end', source: 'pointer' | 'focus') => void;
-  /**
-   * Shows the hover Delete button. The host confirms and removes; omit it on
-   * a surface that cannot delete.
-   */
   onDelete?: (event: MouseEvent<HTMLButtonElement>) => void;
-  /**
-   * Why the entry cannot be deleted right now. Set, it keeps the hover Delete
-   * button visible but disabled, with this reason as its tooltip.
-   */
   deleteDisabledReason?: string;
-  /**
-   * `classic` (default): hover shows Delete and •••. `compact` (desktop early
-   * access, as on focused worktree rows): hover shows Pin and Archive, the
-   * full menu opens on right-click (••• stays for touch only), and a pinned
-   * row shows a pin icon beside its age, exactly where the hover Pin lands.
-   */
   hoverActions?: 'classic' | 'compact';
-  /**
-   * The title's own tooltip. Off where a hover card beside the row already
-   * shows the full title, so the two never stack (CAN-10633).
-   */
   titleTooltip?: boolean;
-  /** Compact hover Pin / Unpin, called with the next pin state. */
   onTogglePin?: (pinned: boolean) => void;
-  /** Compact hover Archive. The host confirms and archives. */
   onArchive?: () => void;
-  /**
-   * Compact hover Settings cog, left of Pin, as a project row's header has.
-   * Pin and Archive keep their places; the title reserves a third slot.
-   */
   onOpenSettings?: () => void;
-  /** The cog's accessible name and tooltip. Defaults to Settings. */
   openSettingsLabel?: string;
-  /**
-   * Why the entry cannot be archived right now. Set, the compact Archive
-   * button stays in place, disabled, with this reason as its tooltip.
-   */
   archiveDisabledReason?: string;
-  /**
-   * Names the compact `onArchive` button for a row whose second hover action
-   * is not an archive, such as a Bot's Hide from sidebar, which hides the row
-   * only. Unset, the button is Archive with the archive box.
-   */
   archiveAction?: WorkEntryRowCompactAction;
-  /**
-   * Compact rows only: an action in the Pin slot of a row that has no Pin,
-   * such as a legacy Orchestrator task's Migrate into a Bot (CAN-9530).
-   * Ignored beside `onTogglePin`.
-   */
   leadingAction?: WorkEntryRowLeadingAction;
-  /**
-   * Compact rows only: with no `onArchive`, show ••• in the empty Archive
-   * slot on a mouse too, not only on touch, so a row whose menu holds its
-   * other actions (a Bot row) shows its menu button on hover.
-   */
   menuButtonOnHover?: boolean;
-  /**
-   * The rows of the entry's menu, shown in the shared menu surface under the
-   * ••• button or at a right-click. Supplying this (or `renderMenu`) shows
-   * the ••• button and enables the context menu.
-   */
   renderMenuItems?: (menu: WorkEntryRowMenuContext) => ReactNode;
-  /**
-   * Renders the whole menu surface instead of the shared one, for a host
-   * that owns its own anchored menu. Takes precedence over
-   * `renderMenuItems`, and is called whether or not the menu is open.
-   */
   renderMenu?: (menu: WorkEntryRowMenuRenderProps) => ReactNode;
-  /** Accessible name for the shared menu surface. */
   menuLabel?: string;
-  /**
-   * The unread-chats preview, shown while the attention dot is hovered or
-   * focused and the entry has unread chats. `anchorRect` is the row's rect.
-   */
   renderUnreadPreview?: (anchorRect: DOMRect) => ReactNode;
 }
 
-/** Controls whose pointer-downs and key presses belong to them, not the row. */
 const INTERACTIVE_TARGET_SELECTOR =
   'button, input, textarea, select, a, [contenteditable="true"]';
 
-/**
- * Whether an event started in the row's own DOM subtree. React bubbles
- * synthetic events through the component tree, so events from a portaled
- * descendant (the menu surface, the unread preview) reach the row's handlers
- * even though their targets sit under `document.body`; those are not the
- * row's to handle.
- */
 function isOwnTarget(target: EventTarget, row: HTMLDivElement): boolean {
   return target instanceof Node && row.contains(target);
 }
 
-/** Whether an event started on one of the row's own controls. */
 function isInteractiveTarget(
   target: EventTarget,
   row: HTMLDivElement,
@@ -384,10 +211,6 @@ function isInteractiveTarget(
   return control !== null && control !== row && row.contains(control);
 }
 
-/**
- * The automation id for a part of a Work Entry row: the base id, the part
- * suffix, then the pinned-copy surface suffix (CAN-3127's convention).
- */
 export function workEntryRowTestId(
   testId: string,
   suffix = '',
@@ -396,22 +219,12 @@ export function workEntryRowTestId(
   return `${testId}${suffix}${pinnedSurface ? `-${pinnedSurface}` : ''}`;
 }
 
-/**
- * One Work Entry row in a sidebar list: a leading done slot, the title, the
- * pin and shared badges, the trailing status (Working spinner plus one attention dot),
- * and hover Delete and ••• actions.
- *
- * Pure display, shared by the desktop rail and the web portal's Chats
- * section (CAN-3053). The host owns every command, dialog, store, and menu
- * row: it passes state in and callbacks and slots out. Actions the host
- * cannot perform are omitted by leaving their callback out, and the title
- * reserves room for exactly the actions that render.
- */
 function WorkEntryRowImpl({
   title,
   testId,
   entryId,
   leadingGlyph,
+  botTile = false,
   stickySelection = true,
   status = 'active',
   statusPlacement = 'trailing',
@@ -420,14 +233,15 @@ function WorkEntryRowImpl({
   held = false,
   backgroundTasks = 0,
   hasPendingQuestion = false,
+  attentionStatus,
   hasUnread = false,
+  statusDot,
   sharedWithTeammates = false,
   pinnedToTop = false,
   creatorSlot,
   autoDelete,
   onAutoDeleteActivate,
   autoDeleteReadOnly = false,
-  lastActivityAt,
   pinnedSurface,
   disableSelectedPin = false,
   selectedPinSeat,
@@ -468,34 +282,28 @@ function WorkEntryRowImpl({
     done: isDone,
     hasPendingQuestion,
     hasUnread,
+    statusDot,
   });
-  // A chat waiting on the person is blocked, not working: the orange dot
-  // replaces the spinner so a parked agent never reads as progress.
-  // A held task waits for a slot: its hourglass takes the spinner's place.
-  // A live turn wins, since a held read can be a moment behind it.
   const showWorking = !isDone && working && !hasPendingQuestion;
   const showHeld = !isDone && held && !hasPendingQuestion && !working;
   const shownBackgroundTasks =
     isDone || working || showHeld ? 0 : backgroundTasks;
   const statusLeads =
     leadingGlyph === undefined && statusPlacement === 'leading';
-  // The leading placement shows live state on finished entries too, as
-  // focused worktree rows do: question > running turn > unread > background
-  // > idle. Background ranks below unread: a long-running server would
-  // otherwise hide it for good.
-  const leadingStatus: WorkEntryRowLeadingStatus | null = !statusLeads
-    ? null
-    : hasPendingQuestion
-      ? 'needs-input'
-      : working
-        ? 'working'
-        : held
-          ? 'held'
-          : hasUnread
-            ? 'unread'
-            : backgroundTasks > 0
-              ? 'background'
-              : 'idle';
+  const leadingStatus: WorkEntryRowLeadingStatus | null =
+    !statusLeads || attentionStatus
+      ? null
+      : hasPendingQuestion
+        ? 'needs-input'
+        : working
+          ? 'working'
+          : held
+            ? 'held'
+            : hasUnread
+              ? 'unread'
+              : backgroundTasks > 0
+                ? 'background'
+                : 'idle';
   const hasTrailingStatus =
     !statusLeads &&
     (showWorking ||
@@ -504,6 +312,7 @@ function WorkEntryRowImpl({
       attentionDot !== null);
 
   const hasMenu = renderMenu !== undefined || renderMenuItems !== undefined;
+  const hoverDelete = autoDelete && hasMenu ? undefined : onDelete;
   const archiveYieldsToBadge =
     autoDelete !== undefined && archiveAction === undefined;
   const compactActions =
@@ -512,20 +321,12 @@ function WorkEntryRowImpl({
       leadingAction !== undefined ||
       onArchive !== undefined ||
       onOpenSettings !== undefined);
-  // Compact rows hold both Pin and Archive slots (an absent one stays empty)
-  // so Pin never moves, and Settings adds a slot left of Pin; ••• is
-  // touch-only there. The Archive slot leaves with an Archive that yields to
-  // the badge, unless ••• moves into it, so the title reserves only the
-  // slots the hover draws.
   const archiveSlotDrawn =
     !archiveYieldsToBadge || (menuButtonOnHover && hasMenu);
   const actionCount = compactActions
     ? (onOpenSettings !== undefined ? 1 : 0) + 1 + (archiveSlotDrawn ? 1 : 0)
-    : (onDelete ? 1 : 0) + (hasMenu ? 1 : 0);
+    : (hoverDelete ? 1 : 0) + (hasMenu ? 1 : 0);
   const coarseActionCount = compactActions ? (hasMenu ? 1 : 0) : actionCount;
-  // A status that opens no preview is not actionable, so on a fine pointer
-  // it yields the row's end to the revealed actions (CAN-10096). A spinner
-  // or hourglass with no dot beside it opens nothing either (CAN-10389).
   const trailingStatusYields =
     hasTrailingStatus &&
     actionCount > 0 &&
@@ -533,22 +334,12 @@ function WorkEntryRowImpl({
 
   const menuButtonRef = useRef<HTMLButtonElement>(null);
   const [menuOpen, setMenuOpen] = useState(false);
-  // Early access (pointer-placed menus): the row stays lit while its menu is
-  // open, so it is clear which row the menu acts on.
   const marksRowWhileMenuOpen = useContextMenuPlacement() === 'cursor';
-  /**
-   * Right-click or keyboard origin; null anchors the menu to the ••• button
-   * instead.
-   */
   const [menuAnchorPoint, setMenuAnchorPoint] =
     useState<WorkEntryRowPoint | null>(null);
   const [menuOpenedFromKeyboard, setMenuOpenedFromKeyboard] = useState(false);
-  /** The document body the right-click anchor portals into. */
   const [menuRemoteControlBody, setMenuPortalBody] =
     useState<HTMLElement | null>(null);
-  // Opened from the row, the menu cannot rely on the ••• button: on a compact
-  // row with a fine pointer it is display:none, so it has an all-zero rect and
-  // cannot take focus.
   const menuReturnFocusRef = useRef<HTMLElement | null>(null);
   const openMenuFromRow = (
     row: HTMLElement,
@@ -603,7 +394,6 @@ function WorkEntryRowImpl({
 
   const handleKeyDown = (event: KeyboardEvent<HTMLDivElement>): void => {
     if (!isOwnTarget(event.target, event.currentTarget)) return;
-    // Enter on the ••• or Delete button activates that button, not the row.
     if (isInteractiveTarget(event.target, event.currentTarget)) return;
     if (
       hasMenu &&
@@ -624,8 +414,6 @@ function WorkEntryRowImpl({
         multiSelect.onToggle();
         return;
       }
-      // Opening from the keyboard moves the anchor like a plain click, so a
-      // later Cmd-click never seeds a row that is no longer open.
       if (multiSelect !== undefined && !multiSelect.active) {
         if (multiSelect.selectable) multiSelect.onAnchor();
         else multiSelect.onClear();
@@ -633,7 +421,6 @@ function WorkEntryRowImpl({
       onOpen?.();
       return;
     }
-    // While the row's menu is open, Esc closes the menu, not the selection.
     if (multiSelect === undefined || menuOpen) return;
     const intent = resolveSelectionKey(event, multiSelect);
     if (intent === null) return;
@@ -658,7 +445,6 @@ function WorkEntryRowImpl({
       onOpen?.();
       return;
     }
-    // A modified click on the row's own controls keeps their behavior.
     if (isInteractiveTarget(event.target, event.currentTarget)) {
       onOpen?.();
       return;
@@ -683,8 +469,6 @@ function WorkEntryRowImpl({
   const handleContextMenu = (event: MouseEvent<HTMLDivElement>): void => {
     if (!hasMenu) return;
     if (!isOwnTarget(event.target, event.currentTarget)) return;
-    // Right-click opens the same menu the ••• button opens, anchored at the
-    // pointer position.
     event.preventDefault();
     openMenuFromRow(event.currentTarget, {
       x: event.clientX,
@@ -693,9 +477,6 @@ function WorkEntryRowImpl({
   };
 
   const pinnedSuffix = isPinnedCopy ? `-${pinnedSurface}` : '';
-  // Persistent metadata badges, in title-line order. The last one before the
-  // status (or the actions) carries the coarse-pointer action reserve.
-  // Compact rows draw the pin beside the age instead of as a badge.
   const pinnedBadge = pinnedToTop && !compactActions;
   const hasMetadataBadge = sharedWithTeammates || pinnedBadge;
   const titleReserve = compactActions
@@ -739,6 +520,96 @@ function WorkEntryRowImpl({
       }
     : undefined;
 
+  const menu = renderMenu
+    ? renderMenu({
+        ...menuContext,
+        open: menuOpen,
+        anchorRef: menuButtonRef,
+        anchorPoint: menuAnchorPoint,
+        returnFocusRef: menuReturnFocusRef,
+        popoverTestId: testIdFor('-menu-popover'),
+        openedFromKeyboard: menuOpenedFromKeyboard,
+      })
+    : renderMenuItems !== undefined &&
+      menuOpen &&
+      menuRemoteControlBody !== null && (
+        <WorkEntryRowMenu
+          anchorPoint={menuAnchorPoint}
+          menuButtonRef={menuButtonRef}
+          returnFocusRef={menuReturnFocusRef}
+          portalBody={menuRemoteControlBody}
+          onClose={closeMenu}
+          label={menuLabel}
+          testId={testIdFor('-menu-popover')}
+        >
+          {renderMenuItems(menuContext)}
+        </WorkEntryRowMenu>
+      );
+
+  if (botTile) {
+    return (
+      <CompositeListRow
+        presentation="work-entry"
+        appearance={{
+          tile: true,
+          touchTarget: !!touchTarget,
+          draggable: !!dragBinding,
+          dragging: dragBinding?.isDragging === true,
+          selected,
+          menuMarked: menuOpen,
+          removing: false,
+        }}
+        ref={dragBinding?.ref}
+        style={dragBinding?.style}
+        {...dragBinding?.attributes}
+        aria-current={selected ? 'page' : undefined}
+        data-testid={testIdFor('')}
+        data-standalone-chat-id={entryId}
+        data-entry-status="active"
+        onClick={handleClick}
+        onContextMenu={hasMenu ? handleContextMenu : undefined}
+        onPointerDown={dragBinding ? handlePointerDown : undefined}
+        onKeyDown={handleKeyDown}
+      >
+        <span className="relative inline-flex size-8 shrink-0 items-center justify-center">
+          {leadingGlyph}
+          {showWorking && (
+            <span className="sr-only" data-testid={testIdFor('-thinking')}>
+              Working
+            </span>
+          )}
+        </span>
+        <span className="canopy-bot-caption flex w-full min-w-0 items-center justify-center gap-1">
+          <span
+            className={`${REPLAY_MASK_CLASS} canopy-bot-label min-w-0 truncate-fade tracking-tight`}
+            data-length={title.length}
+          >
+            <span className="block w-max min-w-full">{title}</span>
+          </span>
+          {attentionDot && (
+            <Dot
+              size="small"
+              tone={attentionDot.tone}
+              label={attentionDot.label}
+              data-testid={testIdFor(attentionDot.testIdSuffix)}
+            />
+          )}
+        </span>
+        {creatorSlot}
+        {pinnedToTop && (
+          <span
+            className="absolute left-0.5 top-1 inline-flex"
+            role="img"
+            aria-label="Pinned"
+            data-testid={testIdFor('-pinned')}
+          >
+            <PinFilledIcon size={12} />
+          </span>
+        )}
+        {menu}
+      </CompositeListRow>
+    );
+  }
   return (
     <CompositeListRow
       ref={dragBinding?.ref}
@@ -776,8 +647,6 @@ function WorkEntryRowImpl({
         multiSelect === undefined
           ? undefined
           : (event): void => {
-              // The browser selects text on a Shift-click's mousedown,
-              // before the click that extends the selection.
               if (
                 shiftMouseDownSuppressesTextSelection(
                   event,
@@ -822,8 +691,6 @@ function WorkEntryRowImpl({
           onDotBlur={hideUnreadPreview}
         />
       )}
-      {/* Done titles keep full text color: the state lives in the leading
-          checkmark, matching code-worktree rows. */}
       {creatorSlot == null ? (
         <Tooltip
           label={title}
@@ -840,8 +707,6 @@ function WorkEntryRowImpl({
           </span>
         </Tooltip>
       ) : (
-        // The mark sits inside the title's action reserve, so the hover
-        // actions never cover it.
         <span
           className={`flex min-w-0 flex-1 items-center gap-1 ${titleReserve}`}
         >
@@ -867,8 +732,6 @@ function WorkEntryRowImpl({
           </span>
         </span>
       )}
-      {/* Persistent metadata, outside the leading slot's priority contest:
-          neither pinning nor shared-ness may hide the live status glyph. */}
       {pinnedBadge && (
         <span
           className={
@@ -891,16 +754,14 @@ function WorkEntryRowImpl({
           />
         </span>
       )}
-      {/* Beside the age or status, 7px off its 24px cell, so its center lands
-          on the hover Pin button's icon while Archive's takes that spot. A row
-          with neither (a Bot row) centers the pin in a 24px cell at the row's
-          end, under the section headers' "+" buttons. */}
       {compactActions && pinnedToTop && (
         <span
-          className={`ml-auto mr-0.25 ${
-            !hasTrailingStatus && lastActivityAt === undefined
-              ? 'w-6 justify-center '
-              : ''
+          className={`ml-auto ${
+            hasTrailingStatus
+              ? 'mr-0.25 '
+              : archiveSlotDrawn
+                ? 'box-content w-5 justify-center pr-7 '
+                : 'w-6 justify-center mr-0.25 '
           }inline-flex shrink-0 fg-secondary group-hover/sidebar-item:hidden group-focus-within/sidebar-item:hidden pointer-coarse:hidden`}
           role="img"
           aria-label="Pinned"
@@ -909,34 +770,37 @@ function WorkEntryRowImpl({
           <PinFilledIcon size={16} />
         </span>
       )}
-      {!hasTrailingStatus && lastActivityAt !== undefined && (
-        <SidebarRowAge
-          lastActivityAt={lastActivityAt}
-          hidesForActions={actionCount > 0}
-          testId={testIdFor('-age')}
-        />
+      {attentionStatus ? (
+        <StatusLabel
+          tone={attentionStatus === 'failed' ? 'destructive' : 'attention'}
+          className="shrink-0"
+          data-testid={testIdFor('-attention')}
+        >
+          {attentionStatus === 'failed'
+            ? 'Failed'
+            : attentionStatus === 'plan'
+              ? 'Plan review'
+              : 'Approval needed'}
+        </StatusLabel>
+      ) : (
+        hasTrailingStatus && (
+          <WorkEntryRowTrailingStatus
+            working={showWorking}
+            held={showHeld}
+            backgroundTasks={shownBackgroundTasks}
+            attentionDot={attentionDot}
+            actionCount={actionCount}
+            yieldsToActions={trailingStatusYields}
+            testIdFor={testIdFor}
+            {...(renderUnreadPreview === undefined
+              ? {}
+              : {
+                  onDotActivate: showUnreadPreview,
+                  onDotBlur: hideUnreadPreview,
+                })}
+          />
+        )
       )}
-      {hasTrailingStatus && (
-        <WorkEntryRowTrailingStatus
-          working={showWorking}
-          held={showHeld}
-          backgroundTasks={shownBackgroundTasks}
-          attentionDot={attentionDot}
-          actionCount={actionCount}
-          yieldsToActions={trailingStatusYields}
-          testIdFor={testIdFor}
-          {...(renderUnreadPreview === undefined
-            ? {}
-            : {
-                onDotActivate: showUnreadPreview,
-                onDotBlur: hideUnreadPreview,
-              })}
-        />
-      )}
-      {/* The auto-delete badge sits at the row's end, where the last action
-          usually does; this shifts the row's content, reserves included, one
-          badge-width in (the 6px gap makes up the rest of its 28px, or 44px
-          on touch). */}
       {autoDelete && (
         <span
           aria-hidden="true"
@@ -948,10 +812,6 @@ function WorkEntryRowImpl({
           besideBadge={autoDelete !== undefined}
           pinned={pinnedToTop}
           onTogglePin={onTogglePin}
-          // An armed auto-archive or auto-delete badge already holds the
-          // row's end with the removal, so the hover drops its own Archive
-          // (and that slot) instead of repeating it; the menu keeps it. A
-          // custom second action, such as Hide from sidebar, stays.
           onArchive={archiveYieldsToBadge ? undefined : onArchive}
           archiveSlot={!archiveYieldsToBadge}
           onOpenSettings={onOpenSettings}
@@ -969,7 +829,7 @@ function WorkEntryRowImpl({
       {!compactActions && actionCount > 0 && (
         <WorkEntryRowActions
           besideBadge={autoDelete !== undefined}
-          onDelete={onDelete}
+          onDelete={hoverDelete}
           deleteDisabledReason={deleteDisabledReason}
           menuButtonRef={hasMenu ? menuButtonRef : undefined}
           menuOpen={menuOpen}
@@ -977,9 +837,6 @@ function WorkEntryRowImpl({
           testIdFor={testIdFor}
         />
       )}
-      {/* Persistent removal intent at the row's end, at the actions' inset;
-          the actions sit left of it. It never moves between rest and hover,
-          so a click or tap aimed at it never lands on another action. */}
       {autoDelete && (
         <span className="absolute inset-y-0 right-0.5 flex items-center">
           <SidebarAutoDeleteBadge
@@ -989,31 +846,7 @@ function WorkEntryRowImpl({
           />
         </span>
       )}
-      {renderMenu
-        ? renderMenu({
-            ...menuContext,
-            open: menuOpen,
-            anchorRef: menuButtonRef,
-            anchorPoint: menuAnchorPoint,
-            returnFocusRef: menuReturnFocusRef,
-            popoverTestId: testIdFor('-menu-popover'),
-            openedFromKeyboard: menuOpenedFromKeyboard,
-          })
-        : renderMenuItems !== undefined &&
-          menuOpen &&
-          menuRemoteControlBody !== null && (
-            <WorkEntryRowMenu
-              anchorPoint={menuAnchorPoint}
-              menuButtonRef={menuButtonRef}
-              returnFocusRef={menuReturnFocusRef}
-              portalBody={menuRemoteControlBody}
-              onClose={closeMenu}
-              label={menuLabel}
-              testId={testIdFor('-menu-popover')}
-            >
-              {renderMenuItems(menuContext)}
-            </WorkEntryRowMenu>
-          )}
+      {menu}
       {unreadAnchorRect !== null &&
         hasUnread &&
         renderUnreadPreview?.(unreadAnchorRect)}
@@ -1021,16 +854,6 @@ function WorkEntryRowImpl({
   );
 }
 
-/**
- * The title's share of the action reserve, 28px per revealed rail button.
- * The title carries it only while no status renders; otherwise the status
- * slot's padding does, so the status slides left beside the revealed buttons.
- * On a coarse pointer a metadata badge (pin or shared) keeps its footprint
- * and carries the coarse reserve instead, so the title drops its own (two
- * would stack). A status that yields to the actions leaves the flow on a
- * fine pointer's hover, so the title carries the hover reserve there; the
- * slot keeps the coarse one.
- */
 function titleReserveClassName(
   actionCount: number,
   hasTrailingStatus: boolean,
@@ -1053,16 +876,6 @@ function titleReserveClassName(
     : 'group-hover/sidebar-item:pr-14 group-focus-within/sidebar-item:pr-14 pointer-coarse:pr-12';
 }
 
-/**
- * The compact title reserve: the two 28px hover buttons, side by side, and
- * their 2px inset (58px) on hover, three with the Settings cog (86px), or
- * Pin alone (30px) where Archive yields to the auto-delete badge, and the
- * touch-only ••• on a coarse pointer. As on regular rows, the title
- * carries it only while no status renders; otherwise the status slot's
- * padding does, and a second reserve here would clip the title (CAN-8922).
- * A status that yields to the actions leaves the flow on a fine pointer's
- * hover, so the title carries the hover reserve there.
- */
 function compactTitleReserveClassName(
   actionCount: number,
   coarseActionCount: number,
@@ -1100,11 +913,9 @@ type WorkEntryRowLeadingStatus =
 interface WorkEntryRowLeadingSlotProps {
   done: boolean;
   leadingGlyph?: ReactNode;
-  /** The leading status indicator, or null for the trailing placement. */
   status: WorkEntryRowLeadingStatus | null;
   backgroundTasks: number;
   testIdFor: (suffix: string) => string;
-  /** Opens the unread preview from a hovered or focused dot. */
   onDotActivate: (element: HTMLElement) => void;
   onDotBlur: () => void;
 }
@@ -1119,10 +930,6 @@ const LEADING_STATUS_LABELS: Record<WorkEntryRowLeadingStatus, string | null> =
     idle: null,
   };
 
-/**
- * The same w-5 leading column code-worktree rows reserve. It holds the done
- * checkmark (the shared Done status glyph); done titles keep full ink.
- */
 function WorkEntryRowLeadingSlot({
   done,
   status,
@@ -1165,8 +972,6 @@ function WorkEntryRowLeadingSlot({
         {status === 'working' ||
         status === 'background' ||
         status === 'held' ? (
-          // The span around it names the state. The working ring keeps the
-          // status slot's 12px.
           <AgentStateGlyph
             state={status}
             backgroundTasks={backgroundTasks}
@@ -1201,7 +1006,6 @@ function WorkEntryRowLeadingSlot({
         </span>
       ) : (
         <>
-          {/* Background work has no preview, so a tooltip names its count. */}
           {status === 'background' && label !== null ? (
             <Tooltip label={label}>{indicator}</Tooltip>
           ) : (
@@ -1225,48 +1029,30 @@ function WorkEntryRowLeadingSlot({
   );
 }
 
-/**
- * Done outranks every other state, as it does on code-worktree rows: a
- * finished entry shows only its leading checkmark. Otherwise the Working
- * spinner coexists with ONE attention dot, question (orange) over unread
- * (blue).
- */
 export function workEntryAttentionDot(state: {
   done: boolean;
   hasPendingQuestion?: boolean;
   hasUnread?: boolean;
-}): 'question' | 'unread' | null {
+  statusDot?: WorkEntryRowStatusDot;
+}): WorkEntryRowStatusDot | null {
   if (state.done) return null;
-  if (state.hasPendingQuestion) return 'question';
-  return state.hasUnread ? 'unread' : null;
+  if (state.statusDot) return state.statusDot;
+  if (state.hasPendingQuestion) return WORK_ENTRY_QUESTION_DOT;
+  return state.hasUnread ? WORK_ENTRY_UNREAD_DOT : null;
 }
 
 export interface WorkEntryRowTrailingStatusProps {
   working: boolean;
-  /** A held Bot task: the hourglass in the spinner's place (CAN-10389). */
   held?: boolean;
-  /** Live background tasks: the neutral spinner when nothing is working. */
   backgroundTasks?: number;
-  attentionDot: 'question' | 'unread' | null;
-  /** Hover-revealed action buttons the cluster yields to or parks beside (0–3). */
+  attentionDot: WorkEntryRowStatusDot | null;
   actionCount: number;
-  /** On a fine pointer, step aside (sr-only) while the row shows its actions. */
   yieldsToActions?: boolean;
   testIdFor: (suffix: string) => string;
-  /** Opens the unread preview from a hovered or focused dot. */
   onDotActivate?: (element: HTMLElement) => void;
   onDotBlur?: () => void;
 }
 
-/**
- * The status slot: the Working spinner beside at most one attention dot, in
- * action-button-sized w-6 slots whose last center sits under the right-most
- * 24px button (-mr-0.5). While a fine-pointer row is hovered or holds focus,
- * the cluster yields to the revealed buttons so only actions show (CAN-10096);
- * sr-only keeps its labels in the accessibility tree. A dot that opens a
- * preview is itself actionable, so that cluster parks beside the buttons
- * instead. Touch always shows the buttons, so the cluster parks there too.
- */
 export function WorkEntryRowTrailingStatus({
   working,
   held = false,
@@ -1278,7 +1064,6 @@ export function WorkEntryRowTrailingStatus({
   onDotActivate,
   onDotBlur,
 }: WorkEntryRowTrailingStatusProps): JSX.Element {
-  // A dot opens a preview only for a host that renders one.
   const dotProps = {
     className:
       'focus-ring pointer-events-auto relative inline-flex h-5 w-6 shrink-0 items-center justify-center rounded-sm outline-none',
@@ -1313,10 +1098,6 @@ export function WorkEntryRowTrailingStatus({
       }`}
       data-testid={testIdFor('-status-slot')}
     >
-      {/* The dots need no tooltip; they open the unread preview. While the
-          row shows its actions, the glyph steps aside (sr-only) even where a
-          dot parks beside the buttons, so only actions and dots show
-          (CAN-10389). */}
       {(held || working || backgroundTasks > 0) && (
         <span
           className={
@@ -1347,22 +1128,13 @@ export function WorkEntryRowTrailingStatus({
           )}
         </span>
       )}
-      {attentionDot === 'question' && (
+      {attentionDot && (
         <span
           {...dotProps}
-          aria-label="Waiting for you"
-          data-testid={testIdFor('-question')}
+          aria-label={attentionDot.label}
+          data-testid={testIdFor(attentionDot.testIdSuffix)}
         >
-          <Dot tone="attention" />
-        </span>
-      )}
-      {attentionDot === 'unread' && (
-        <span
-          {...dotProps}
-          aria-label="Unread messages"
-          data-testid={testIdFor('-unread')}
-        >
-          <Dot tone="unread" />
+          <Dot tone={attentionDot.tone} />
         </span>
       )}
     </span>
@@ -1370,18 +1142,15 @@ export function WorkEntryRowTrailingStatus({
 }
 
 interface WorkEntryRowActionsProps {
-  /** The auto-delete badge holds the row's end; sit left of it. */
   besideBadge?: boolean;
   onDelete?: (event: MouseEvent<HTMLButtonElement>) => void;
   deleteDisabledReason?: string;
-  /** The ••• button's ref; omitted when the row has no menu. */
   menuButtonRef?: RefObject<HTMLButtonElement | null>;
   menuOpen: boolean;
   onToggleMenu: (event: MouseEvent<HTMLButtonElement>) => void;
   testIdFor: (suffix: string) => string;
 }
 
-/** The hover-revealed Delete and ••• rail buttons at the row's end. */
 function WorkEntryRowActions({
   besideBadge = false,
   onDelete,
@@ -1400,8 +1169,6 @@ function WorkEntryRowActions({
       {onDelete && (
         <RailIconButton
           icon={TrashIcon}
-          tone="neutral"
-          hoverSurface
           revealOnItemHover
           coarsePointerTarget
           onClick={(event): void => {
@@ -1418,7 +1185,6 @@ function WorkEntryRowActions({
         <RailIconButton
           ref={menuButtonRef}
           icon={MoreHorizontalIcon}
-          hoverSurface
           revealOnItemHover
           coarsePointerTarget
           onClick={onToggleMenu}
@@ -1432,18 +1198,14 @@ function WorkEntryRowActions({
   );
 }
 
-/** The label, icon and automation suffix of a compact hover action. */
 export interface WorkEntryRowCompactAction {
   readonly label: string;
   readonly icon: AppIcon;
-  /** Appended to the row's automation id, as `-archive-button` is. */
   readonly testIdSuffix: string;
 }
 
-/** A compact hover action and what choosing it does. */
 export interface WorkEntryRowLeadingAction extends WorkEntryRowCompactAction {
   readonly onSelect: () => void;
-  /** Why it can't run now; the button stays, disabled, with this tooltip. */
   readonly disabledReason?: string;
 }
 
@@ -1454,7 +1216,6 @@ const ARCHIVE_ACTION: WorkEntryRowCompactAction = {
 };
 
 interface WorkEntryRowCompactActionsProps {
-  /** The auto-delete badge holds the row's end; sit left of it. */
   besideBadge?: boolean;
   pinned: boolean;
   onTogglePin?: (pinned: boolean) => void;
@@ -1463,27 +1224,15 @@ interface WorkEntryRowCompactActionsProps {
   openSettingsLabel?: string;
   archiveDisabledReason?: string;
   archiveAction?: WorkEntryRowCompactAction;
-  /** Off, a row with no Archive holds no empty slot for it. */
   archiveSlot?: boolean;
-  /** Takes the Pin slot when there is no Pin. */
   leadingAction?: WorkEntryRowLeadingAction;
-  /** Show ••• in the empty Archive slot on a mouse too. */
   menuButtonOnHover?: boolean;
-  /** The ••• button's ref; omitted when the row has no menu. */
   menuButtonRef?: RefObject<HTMLButtonElement | null>;
   menuOpen: boolean;
   onToggleMenu: (event: MouseEvent<HTMLButtonElement>) => void;
   testIdFor: (suffix: string) => string;
 }
 
-/**
- * The compact hover Pin and Archive buttons. They sit 2px from the row's
- * edges (`right-0.5`), as every sidebar row's controls do, so Archive's icon
- * lands on the resting status and age, and Pin's on the resting pin icon. A
- * missing action keeps its slot empty so the other never moves. Settings,
- * when set, sits left of Pin, so Pin and Archive stay put. ••• stays for
- * touch, which has no right-click.
- */
 function WorkEntryRowCompactActions({
   besideBadge = false,
   pinned,
@@ -1504,10 +1253,6 @@ function WorkEntryRowCompactActions({
   const slot = (
     <span aria-hidden="true" className="w-7 shrink-0 pointer-coarse:hidden" />
   );
-  // A pinned row whose host offers no Pin here keeps its pin mark on hover,
-  // read-only, in the Pin slot, so the pin never disappears while the
-  // other actions show (CAN-10099). The resting pin hides on hover, as it
-  // does under a Pin button.
   const pinSlot = pinned ? (
     <span
       className="invisible inline-flex w-7 shrink-0 items-center justify-center fg-secondary group-hover/sidebar-item:visible group-focus-within/sidebar-item:visible pointer-coarse:hidden"
@@ -1531,8 +1276,6 @@ function WorkEntryRowCompactActions({
       {onOpenSettings && (
         <RailIconButton
           icon={SettingsIcon}
-          tone="neutral"
-          hoverSurface
           revealOnItemHover
           visibility="fine-pointer"
           onClick={(event): void => {
@@ -1547,16 +1290,12 @@ function WorkEntryRowCompactActions({
       {onTogglePin ? (
         <RailIconButton
           icon={pinned ? PinFilledIcon : PinIcon}
-          tone="neutral"
-          hoverSurface
           revealOnItemHover
           visibility="fine-pointer"
           onClick={(event): void => {
             event.stopPropagation();
             onTogglePin(!pinned);
           }}
-          // The filled pin and the Unpin label carry the state; a pressed
-          // fill would make Pin read heavier than Archive beside it.
           aria-label={pinned ? 'Unpin' : 'Pin'}
           tooltipLabel={pinned ? 'Unpin' : 'Pin'}
           data-testid={testIdFor('-pin-button')}
@@ -1564,8 +1303,6 @@ function WorkEntryRowCompactActions({
       ) : leadingAction ? (
         <RailIconButton
           icon={leadingAction.icon}
-          tone="neutral"
-          hoverSurface
           revealOnItemHover
           visibility="fine-pointer"
           onClick={(event): void => {
@@ -1583,8 +1320,6 @@ function WorkEntryRowCompactActions({
       {onArchive ? (
         <RailIconButton
           icon={archiveAction.icon}
-          tone="neutral"
-          hoverSurface
           revealOnItemHover
           visibility="fine-pointer"
           onClick={(event): void => {
@@ -1599,10 +1334,6 @@ function WorkEntryRowCompactActions({
       ) : menuInArchiveSlot || !archiveSlot ? null : (
         slot
       )}
-      {/* RailIconButton sits in a tooltip wrapper, so the wrapper is what
-          leaves fine pointers, and no empty item stays in the cluster. With
-          menuButtonOnHover and no Archive, ••• takes the Archive slot for
-          every pointer instead, so one button carries the menu's anchor. */}
       {menuButtonRef && (
         <span
           className={menuInArchiveSlot ? 'flex' : 'flex pointer-fine:hidden'}
@@ -1610,7 +1341,6 @@ function WorkEntryRowCompactActions({
           <RailIconButton
             ref={menuButtonRef}
             icon={MoreHorizontalIcon}
-            hoverSurface
             revealOnItemHover
             coarsePointerTarget
             onClick={onToggleMenu}
@@ -1639,12 +1369,6 @@ interface WorkEntryRowMenuProps {
   children: ReactNode;
 }
 
-/**
- * The shared menu surface, anchored under the ••• button or, opened from the
- * row, at a zero-size point portaled to the body (so a transformed
- * or clipped row cannot displace it). No entry motion: this is a
- * high-frequency context menu.
- */
 function WorkEntryRowMenu({
   anchorPoint,
   menuButtonRef,
@@ -1656,8 +1380,6 @@ function WorkEntryRowMenu({
   children,
 }: WorkEntryRowMenuProps): JSX.Element {
   const pointAnchorRef = useRef<HTMLSpanElement>(null);
-  // Early access: a right-click menu sits 2px off the pointer on both axes,
-  // the cursor placement's offset, rather than the button menu's 4px gap.
   const contextMenuPlacement = useContextMenuPlacement();
   const atCursor = anchorPoint !== null && contextMenuPlacement === 'cursor';
   const menu = (
@@ -1681,7 +1403,6 @@ function WorkEntryRowMenu({
       data-testid={testId}
       onContextMenu={(event): void => event.preventDefault()}
     >
-      {/* Early access: quieter rows (small text, tertiary icons). */}
       <MenuRowStyleProvider
         value={
           contextMenuPlacement === 'cursor'
@@ -1707,62 +1428,29 @@ function WorkEntryRowMenu({
   );
 }
 
-/** Shared Work Entry row. Memoized: sidebars render many of them. */
 export const WorkEntryRow = memo(WorkEntryRowImpl);
 
 export interface WorkEntryRowMenuItemsProps {
-  /** The row's menu context, from `renderMenuItems` or `renderMenu`. */
   menu: WorkEntryRowMenuContext;
-  /** Whether the entry is pinned; drives Pin to top / Unpin. */
   pinned?: boolean;
-  /** Shows Pin to top / Unpin, called with the next pin state. */
   onTogglePin?: (pinned: boolean) => void;
-  /** Shows Rename. */
   onRename?: () => void;
-  /** Whether the entry is done; drives Mark done / Mark active. */
   done?: boolean;
-  /** Shows Mark done / Mark active, called with the next status. */
   onToggleDone?: (status: WorkEntryRowStatus) => void;
-  /**
-   * This entry's saved notification choice. Shows the Notifications choices
-   * when supplied together with `onNotificationChoice`.
-   */
+  onCollaborateLive?: () => void;
   notifications?: SpaceNotificationMenuState;
-  /** Saves a notification choice; `null` clears the override. Keeps the menu open. */
   onNotificationChoice?: (choice: SpaceNotificationMenuChoice) => void;
-  /** The mode of an agent-armed removal. */
   autoDelete?: WorkEntryAutoDeleteRowState;
   onAutoDeleteDisarm?: () => void;
-  /** Shows Archive. */
   onArchive?: () => void;
-  /** Hover explanation for Archive. */
   archiveTitle?: string;
-  /** Shows Delete. */
   onDelete?: () => void;
-  /** Hover explanation for Delete, such as its retention window. */
   deleteTitle?: string;
-  /**
-   * Why the entry cannot be archived or deleted right now. Set, Archive and
-   * Delete stay listed but disabled, with this reason as their explanation.
-   */
   removalDisabledReason?: string;
-  /** Organizing actions inserted directly after Pin. */
   afterPin?: ReactNode;
-  /**
-   * Rows inserted after the notifications and before the Archive and Delete
-   * group, such as the bulk selection's Select.
-   */
   beforeRemoval?: ReactNode;
 }
 
-/**
- * The standard rows of a Work Entry menu, in the order every sidebar item
- * menu uses: Pin first, then Rename, Mark done, Share, Notifications, and
- * Archive and Delete in their own last group. Each row renders only when its callback is supplied, so a
- * host lists exactly the commands it can run. Every row closes the menu
- * before its command, except a notification choice, which stays open to show
- * whether it saved.
- */
 export function WorkEntryRowMenuItems({
   menu,
   pinned = false,
@@ -1770,6 +1458,7 @@ export function WorkEntryRowMenuItems({
   onRename,
   done = false,
   onToggleDone,
+  onCollaborateLive,
   notifications,
   onNotificationChoice,
   autoDelete,
@@ -1784,7 +1473,7 @@ export function WorkEntryRowMenuItems({
 }: WorkEntryRowMenuItemsProps): JSX.Element {
   const removalDisabled = removalDisabledReason !== undefined;
   const hasActionRows = Boolean(
-    onTogglePin || afterPin || onRename || onToggleDone,
+    onTogglePin || afterPin || onRename || onToggleDone || onCollaborateLive,
   );
   const notificationsShown =
     notifications !== undefined &&
@@ -1798,7 +1487,6 @@ export function WorkEntryRowMenuItems({
       command();
     };
   return (
-    // The worktree menu's row style: quiet rows, tertiary icon ink.
     <ActionMenuRowStyle>
       {onTogglePin && (
         <SidebarPinMenuItem
@@ -1833,6 +1521,17 @@ export function WorkEntryRowMenuItems({
           {done ? 'Mark active' : 'Mark done'}
         </MenuItem>
       )}
+      {onCollaborateLive && (
+        <MenuItem
+          onClick={run(onCollaborateLive)}
+          data-testid={menu.testIdFor('-collaborate-live')}
+        >
+          <MenuItemIcon>
+            <UserGroupIcon />
+          </MenuItemIcon>
+          {LIVE_COLLABORATION_ACTION_LABEL}
+        </MenuItem>
+      )}
       {notifications && onNotificationChoice && (
         <SpaceNotificationMenuItems
           state={notifications}
@@ -1852,7 +1551,6 @@ export function WorkEntryRowMenuItems({
         </MenuItem>
       )}
       {beforeRemoval}
-      {/* Archive and Delete end the menu in their own group. */}
       {(hasActionRows || notificationsShown || beforeRemoval !== undefined) &&
         (onArchive || onDelete) && <MenuDivider />}
       {autoDelete && onAutoDeleteDisarm && (

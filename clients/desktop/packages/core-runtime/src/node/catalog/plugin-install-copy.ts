@@ -31,9 +31,6 @@ export interface DownloadedPlugin {
   readonly details: PluginDetails;
 }
 
-/** Worker effects only. A copy is a fresh, admitted descendant of plugin-cache,
- * outside codex-compatibility. Resolve symlinks before placement, confine a
- * subdirectory to the checkout outside .git and verify HEAD before returning. */
 export interface PluginPayloadPort {
   readonly platform: NodeJS.Platform;
   isManagedCopy(path: string): boolean;
@@ -44,7 +41,6 @@ export interface PluginPayloadPort {
     followRedirects: boolean;
     origin: PluginWriteOriginatingCaller | 'catalog';
   }): Promise<DownloadedPlugin>;
-  /** The existing plugin-copy source identity and provenance rules. */
   matchPluginSources(
     recorded: string,
     advertised: string,
@@ -80,8 +76,6 @@ function sourceOf(row: PluginInfo | undefined): string | undefined {
   return row?.facets.claude?.externalSource?.url ?? row?.externalSource?.url;
 }
 
-/** Resolve installed-name aliases without allowing a source reassignment to
- * transfer ownership. Only a registered manifest supplies a checkout pin. */
 export function selectPluginCopy(
   snapshot: CopySnapshot,
   marketplace: MarketplaceInfo,
@@ -169,6 +163,81 @@ export function selectPluginCopy(
   };
 }
 
+function bindsSource(
+  binding: PluginCopyIndex['entries'][string],
+  sourceUrl: string,
+  payload: PluginPayloadPort,
+): boolean {
+  const { provenance } = binding;
+  return (
+    binding.sourceUrl === sourceUrl ||
+    (provenance !== undefined &&
+      payload.matchPluginSources(
+        provenance.sourceUrl,
+        sourceUrl,
+        provenance.sourceIdentityComplete === true,
+      ) !== 'different')
+  );
+}
+
+export function automaticInstallRestricted(input: {
+  readonly index: PluginCopyIndex;
+  readonly marketplace: MarketplaceInfo;
+  readonly requestedName: string;
+  readonly selection: Selection;
+  readonly sourceUrl: string;
+  readonly payload: PluginPayloadPort;
+  readonly sharedKeys: readonly string[] | undefined;
+}): boolean {
+  const { index, marketplace, selection, sourceUrl, payload } = input;
+  const own = `${marketplace.id}/`;
+  const bindings = Object.entries(index.entries);
+  const shared = index.shared ?? {};
+  const isShared =
+    index.sharedUnknown === true ||
+    (input.sharedKeys
+      ? input.sharedKeys.some((key) => shared[key] !== undefined)
+      : Object.keys(shared).length > 0);
+  if (
+    isShared &&
+    !bindings.some(
+      ([key, binding]) =>
+        key.startsWith(own) &&
+        binding.sourceUrl === sourceUrl &&
+        binding.provenance?.remoteSourceRestricted !== true,
+    )
+  )
+    return true;
+  const requested = input.requestedName.toLowerCase();
+  const rows = [
+    selection.row,
+    marketplace.plugins.find((row) => row.name.toLowerCase() === requested),
+  ].filter((row): row is PluginInfo => row !== undefined);
+  if (
+    rows.some(
+      (row) =>
+        (row.facets.claude?.provenance ?? row.provenance)
+          ?.remoteSourceRestricted === true,
+    )
+  )
+    return true;
+  const keys = new Set([`${own}${selection.entryName}`]);
+  const copies = new Set([selection.previous?.cachePath]);
+  for (const row of rows) {
+    const entryName = recordedClaudeEntryName(row);
+    if (entryName !== undefined) keys.add(`${own}${entryName}`);
+    copies.add(row.facets.claude?.cachePath);
+    copies.add(row.cachePath);
+  }
+  return bindings.some(
+    ([key, binding]) =>
+      binding.provenance?.remoteSourceRestricted === true &&
+      (keys.has(key) ||
+        copies.has(binding.cachePath) ||
+        (key.startsWith(own) && bindsSource(binding, sourceUrl, payload))),
+  );
+}
+
 export function sameCheckout(before: Selection, after: Selection): boolean {
   return (
     before.entryName === after.entryName &&
@@ -185,8 +254,6 @@ export function sameCheckout(before: Selection, after: Selection): boolean {
   );
 }
 
-/** Replacement is by display name. A displaced native facet of the other
- * provider keeps its own row if the downloaded manifest renamed the plugin. */
 function mergeRows(
   marketplace: MarketplaceInfo,
   current: PluginInfo | undefined,

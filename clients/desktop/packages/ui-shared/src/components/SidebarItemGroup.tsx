@@ -84,7 +84,6 @@ export interface SidebarItemGroupActions {
   onToggle: () => void;
   onCreate: () => void;
   onUngroup: () => void;
-  /** A host that reports a failed update returns false so the draft stays open. */
   onSave: (patch: SidebarItemGroupSettings) => void | Promise<void | false>;
 }
 type ActivatorProps = Pick<
@@ -132,9 +131,6 @@ export function SidebarItemGroupRail({
           {...activatorProps}
           presentation="sidebar-group-rail"
         >
-          {/* Doubles 2px to 4px on hover and while expanded by `scale` on the
-              compositor, never by `width`; the doubled geometry lives with the
-              scrollbar's in `canopy-tokens-core.css`. */}
           <span
             aria-hidden="true"
             data-group-rail-line=""
@@ -167,13 +163,11 @@ export function SidebarItemGroupHeader({
   canCreate = true,
 }: {
   readOnly?: boolean;
-  /** Offer the header `+`. Default `true`; a host that cannot create withholds it. */
   canCreate?: boolean;
   group: GroupData;
   count: number;
   unitLabel: SidebarItemGroupUnitLabel;
   contentId: string;
-  /** `byKeyboard` is set when the disclosure was activated from the keyboard. */
   onToggle: (byKeyboard?: boolean) => void;
   onCreate: () => void;
   onMenu: () => void;
@@ -186,16 +180,12 @@ export function SidebarItemGroupHeader({
   testIdSuffix?: string;
 }): JSX.Element | null {
   const headerRest = useSidebarHeaderRest(group.collapsed, actionsActive);
-  // An empty group has no rows to identify it, so it always shows its name.
   const labelHidden = group.labelHidden === true && count > 0;
   if (labelHidden && !group.collapsed) return null;
   const countLabel = sidebarItemGroupCountLabel(count, unitLabel);
   const label = labelHidden ? countLabel : group.name;
   return (
     <div
-      // The header shows the person's own group name. Click autocapture
-      // copies a clicked button's text, so the mask sits on the header,
-      // which the disclosure button is inside, as a project header's does.
       className={`${REPLAY_MASK_CLASS} ${headerRest.resting ? '' : 'group/sidebar-item '}relative flex h-7 min-w-0 items-center gap-1 px-1.5 pointer-coarse:h-11`}
       data-sidebar-header-resting={headerRest.resting || undefined}
       onPointerEnter={headerRest.onPointerEnter}
@@ -222,7 +212,6 @@ export function SidebarItemGroupHeader({
         </span>
         <span
           id={`${contentId}-label`}
-          // A group's name is the person's own: replay masks it, and its title.
           className={`${REPLAY_MASK_CLASS} ${labelHidden ? 'sr-only' : 'truncate-fade'}`}
           title={labelHidden ? undefined : group.name}
         >
@@ -233,14 +222,11 @@ export function SidebarItemGroupHeader({
             className={`ml-auto inline-flex shrink-0 items-center gap-1 ${!readOnly ? 'group-hover/sidebar-item:hidden group-focus-within/sidebar-item:hidden' : ''}`}
           >
             {status && (
-              // A status that shows nothing right now takes no room.
               <span className="inline-flex h-6 w-6 items-center justify-center empty:hidden">
                 {status}
               </span>
             )}
             <span
-              // On touch the actions show at rest and take the count's place;
-              // the status stays, since it may say the group needs you.
               className={`${SIDEBAR_ROW_TRAILING_CELL_CLASSNAME} ${labelHidden ? 'w-auto' : ''} ${!readOnly ? 'pointer-coarse:hidden' : ''}`}
               data-testid={`sidebar-item-group-counter${testIdSuffix}`}
               aria-hidden={labelHidden ? true : undefined}
@@ -264,8 +250,6 @@ export function SidebarItemGroupHeader({
             revealOnItemHover={!menuOpen}
             coarsePointerTarget
             aria-label={`More actions for ${group.name}`}
-            // The tooltip portals outside the masked header, so the name in
-            // it carries the mask itself.
             tooltipLabel={
               <>
                 More actions for{' '}
@@ -295,10 +279,6 @@ export function SidebarItemGroupHeader({
 
 type SidebarItemGroupMenuKey = 'edit' | 'toggle' | 'create' | 'ungroup';
 
-/**
- * The group header's menu rows: Edit, Collapse (from the rail), New … in
- * group, then Ungroup on its own at the bottom, as the removal row.
- */
 function sidebarItemGroupMenuItems({
   group,
   unitLabel,
@@ -390,9 +370,7 @@ export function SidebarItemGroupMenu({
   onToggle: () => void;
   onCreate: () => void;
   onUngroup: () => void;
-  /** Offer "New … in group". Default `true`. */
   canCreate?: boolean;
-  /** Offer "Edit group…". Default `true`. */
   canEdit?: boolean;
 }): JSX.Element {
   return (
@@ -409,8 +387,6 @@ export function SidebarItemGroupMenu({
     >
       {fromRail && group.labelHidden && (
         <MenuLabel>
-          {/* The person's own group name: the menu sits outside the masked
-              sidebar, so it masks the name itself. */}
           <span className={REPLAY_MASK_CLASS}>{group.name}</span> ·{' '}
           {sidebarItemGroupCountLabel(count, unitLabel)}
         </MenuLabel>
@@ -425,7 +401,6 @@ export function SidebarItemGroupMenu({
             canEdit,
             onEdit: (): void => {
               onEdit();
-              // Hand focus back to the header, as a Menu pick does.
               returnFocusRef.current?.focus({ preventScroll: true });
             },
             onToggle: (): void => {
@@ -451,7 +426,6 @@ export function SidebarItemGroupMenu({
   );
 }
 
-/** A switch with its text; a click on the text flips it, as in a Settings row. */
 function EditorSwitchRow({
   label,
   children,
@@ -473,7 +447,6 @@ function EditorSwitchRow({
   );
 }
 
-/** Mount per open session so dismissing the editor discards its draft. */
 export function SidebarItemGroupEditor({
   group,
   groups,
@@ -531,7 +504,6 @@ export function SidebarItemGroupEditor({
   };
 
   const save = async (): Promise<void> => {
-    // A rejected field may still look saved in the optimistic projection.
     const retry = failedPatch.current;
     const label = resolveSidebarItemGroupLabel({
       name: draft.name,
@@ -545,8 +517,6 @@ export function SidebarItemGroupEditor({
       (retry.name !== undefined || label.name !== group.name)
     )
       patch.name = normalizedName;
-    // Only send the visibility field when the name alone won't produce the
-    // chosen visibility. Older Remote Control hosts derive it from the name.
     const derived = resolveSidebarItemGroupLabel({
       name: patch.name,
       previous: group,
@@ -575,7 +545,6 @@ export function SidebarItemGroupEditor({
 
     setSaving(true);
     const saved = await onSave(patch);
-    // Another editor may have opened, or saving may have removed this group.
     if (!dialogRef.current?.isConnected) return;
     setSaving(false);
     if (saved === false) {
@@ -631,9 +600,6 @@ export function SidebarItemGroupEditor({
         >
           <FormField label="Group name">
             {(control) => (
-              // The editor portals outside the masked sidebar, and the
-              // placeholder can carry a group's stored name: the field
-              // masks it itself (CAN-8400).
               <div className={REPLAY_MASK_CLASS}>
                 <TextInput
                   {...control}
@@ -644,7 +610,6 @@ export function SidebarItemGroupEditor({
                   data-testid="sidebar-item-group-name"
                   onChange={(event): void => {
                     const nextName = event.target.value;
-                    // The first custom name shows by default for an unnamed group.
                     edit({
                       name: nextName,
                       ...(!canShowName ? { labelHidden: false } : {}),
@@ -711,7 +676,6 @@ export function SidebarItemGroupEditor({
           >
             Cancel
           </Button>
-          {/* Creating the group from the row menu already adds its members. */}
           <Button
             size="compact"
             variant="primary"
@@ -743,14 +707,7 @@ export function SidebarItemGroup({
   canEdit = true,
 }: {
   readOnly?: boolean;
-  /**
-   * Offer "New … in group" in the header and group menu. Default `true`.
-   */
   canCreate?: boolean;
-  /**
-   * Offer "Edit group…" and its editor. Default `true`; a list whose owner
-   * takes membership changes only turns it off.
-   */
   canEdit?: boolean;
   group: GroupData;
   groups: readonly Pick<GroupData, 'id' | 'name'>[];
@@ -767,7 +724,6 @@ export function SidebarItemGroup({
   const headerRef = useRef<HTMLButtonElement | null>(null);
   const toggleRef = useRef<HTMLButtonElement | null>(null);
   const toggleFocusPending = useRef(false);
-  // A keyboard expand that hides the header hands focus to the rail.
   const railFocusPending = useRef(false);
   const railAnchorRef = useRef<HTMLSpanElement | null>(null);
   const [menu, setMenu] = useState<'header' | 'rail' | null>(null);
@@ -792,9 +748,6 @@ export function SidebarItemGroup({
       focusTarget.focus({ preventScroll: true });
   }, [editor, group.name, returnFocusRef]);
   const rootRef = useRef<HTMLDivElement | null>(null);
-  // An expanded group whose label is hidden has no header, so its rail is
-  // the one control that collapses it again: a list that doesn't drag gives
-  // it no activator, so it takes focus here instead.
   const headerHidden =
     group.labelHidden === true && count > 0 && !group.collapsed;
   useLayoutEffect((): void => {
@@ -805,7 +758,6 @@ export function SidebarItemGroup({
         ?.querySelector<HTMLElement>('[data-testid="sidebar-item-group-rail"]')
         ?.focus();
   }, [group.collapsed, headerHidden]);
-  // Viewport top of a stuck (sticky) header when a collapse was requested.
   const stuckHeaderTop = useRef<number | null>(null);
   const toggle = (): void => {
     const root = rootRef.current;
@@ -815,7 +767,6 @@ export function SidebarItemGroup({
     const topPadding = root
       ? Number.parseFloat(getComputedStyle(root).paddingTop) || 0
       : 0;
-    // A sticky header has moved down from the group's content edge.
     stuckHeaderTop.current =
       !group.collapsed &&
       root &&
@@ -826,8 +777,6 @@ export function SidebarItemGroup({
     actions.onToggle();
   };
   useLayoutEffect((): void => {
-    // Collapsing removes the rows a stuck header rides on, which would drop it
-    // above its seat out of view; scroll it back to where it was clicked.
     const top = stuckHeaderTop.current;
     stuckHeaderTop.current = null;
     const header = rootRef.current?.querySelector<HTMLElement>(
@@ -857,8 +806,6 @@ export function SidebarItemGroup({
       data-testid={`sidebar-item-group-${group.id}`}
     >
       {group.labelHidden && (
-        // The hidden label's name, kept out of replay: an aria-label
-        // attribute would carry it unmasked.
         <span
           id={`${contentId}-name`}
           className={`${REPLAY_MASK_CLASS} sr-only`}

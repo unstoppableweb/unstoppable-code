@@ -16,17 +16,6 @@ import type {
   UpdateTrackedPlanRequest,
 } from '../types';
 
-/*
- * The tracked- and detected-plan requests as core.plan params, shared by
- * main's IPC projections and the main window's relay writes (CAN-4165 PRs 7b
- * and 7c), so both send the same fields and refuse the same import paths with
- * the same words.
- */
-
-/**
- * The params without their undefined-valued keys: the relay carries them as
- * JSON, which has no undefined. A null stays, since it clears a value.
- */
 function defined<T extends Record<string, unknown>>(params: T): T {
   const copy = { ...params };
   for (const key of Object.keys(copy))
@@ -81,7 +70,6 @@ export function trackedPlanUpdateParams(
 
 interface ImportPathHost {
   isAbsolute(path: string): boolean;
-  /** To '/'-separated form; identity where the caller can't normalise. */
   normalize(path: string): string;
 }
 
@@ -90,11 +78,6 @@ const AS_GIVEN: ImportPathHost = {
   normalize: (path) => path,
 };
 
-/**
- * The core.plan.import params, or plan-import's own refusal of the path. Main
- * normalises the path first; the renderer sends it as given, so a path such as
- * `./plan.md` is refused there rather than normalised.
- */
 export function trackedPlanImportParams(
   scope: PlanScope,
   request: ImportTrackedPlanRequest & { filePath: string },
@@ -106,15 +89,11 @@ export function trackedPlanImportParams(
     );
   if (host.isAbsolute(request.filePath))
     throw new Error('Plan import paths must be relative to the worktree.');
-  // A portable path can't carry one, so a macOS name with a literal backslash
-  // is refused here with its own message rather than as invalid parameters.
   if (request.filePath.includes('\\'))
     throw new Error("Plan import paths can't contain a backslash.");
   const path = host.normalize(request.filePath);
   if (path === '..' || path.startsWith('../'))
     throw new Error('Plan import path must stay inside the worktree.');
-  // Any other shape core's portable path refuses (a drive-like prefix such as
-  // 'A: Plan.md', a trailing slash) gets a clear message, not invalid params.
   if (!isSafePortableRelativePath(path))
     throw new Error(
       'Plan import paths must be plain relative paths inside the worktree.',
@@ -127,10 +106,8 @@ export function trackedPlanImportParams(
   });
 }
 
-/** The scan's longest candidate path; a longer one can't match a rule. */
 const MAX_CANDIDATE_PATH = 4_096;
 
-/** Drops the paths no rule can match, which the scan would refuse whole. */
 export function detectedPlanScanParams(
   scope: PlanScope,
   request: DetectedPlansScanRequest,

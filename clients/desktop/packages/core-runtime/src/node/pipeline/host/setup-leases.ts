@@ -43,14 +43,12 @@ type SetupResult = Extract<
   { kind: 'claude.modAdmission' | 'model.agentAlias' | 'codex.pluginRefs' }
 >;
 
-/** A trusted producer's exact setup answer, never a worker-provided approval. */
 export interface PipelineOwnerSetupLease {
   readonly identity: PipelineOwnerRunIdentity;
   readonly jobId: string;
   readonly stepId: string;
   readonly request: SetupRequest;
   readonly result: SetupResult;
-  /** Versions cover configuration, identity/instructions and selected content. */
   readonly facts: readonly {
     readonly id: string;
     readonly version: string;
@@ -95,11 +93,6 @@ function validPair(
   }
 }
 
-/**
- * Start leases survive a client disconnect, not content/policy changes.
- * The producer must have applied installed-item and skill-context policy.
- * This port never answers model policy or makes a run survival-eligible.
- */
 export async function preparePipelineOwnerSetupLeases(
   identity: PipelineOwnerRunIdentity,
   snapshots: readonly PipelineOwnerSetupLease[],
@@ -197,7 +190,6 @@ export async function preparePipelineOwnerSetupLeases(
         );
         if (!lease || !(await current(lease)) || closed || signal.aborted)
           return undefined;
-        // Parse again: consumers must not mutate the leased snapshot.
         return {
           result: {
             status: 'owner',

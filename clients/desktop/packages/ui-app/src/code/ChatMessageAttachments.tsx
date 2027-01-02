@@ -26,11 +26,6 @@ import {
 } from '@canopy/ui-shared/components';
 import { VIDEO_FILENAME } from '@canopy/ui-shared/lib';
 
-/**
- * Host-owned behavior for the files a user attached to a message. ui-app stays
- * transport-neutral: the host decides how Open / Download / thumbnails resolve
- * (the web portal routes them through its cloud attachment endpoints).
- */
 export interface ChatMessageAttachmentInteraction {
   readonly downloadContext?: object;
   readonly onOpen?: (attachment: RemoteControlChatMessageAttachment) => void;
@@ -38,7 +33,6 @@ export interface ChatMessageAttachmentInteraction {
     attachment: RemoteControlChatMessageAttachment,
     signal?: AbortSignal,
   ) => Promise<void>;
-  /** Host-renderable URL for an image attachment, or null for no thumbnail. */
   readonly imageSrc: (
     attachment: RemoteControlChatMessageAttachment,
   ) => string | null;
@@ -157,7 +151,8 @@ export function ChatAssetImage({
     <div className="pt-1" data-testid="chat-asset-image">
       {image.src && (
         <ControlButton
-          presentation="attachment-image-open"
+          presentation="message-attachment-tile"
+          appearance={{ kind: 'picture' }}
           disabled={!interaction?.onOpenImage}
           onClick={() => interaction?.onOpenImage?.(reference)}
         >
@@ -207,12 +202,6 @@ export function useChatMessageAttachmentInteraction(): ChatMessageAttachmentInte
   return useContext(ChatMessageAttachmentInteractionContext);
 }
 
-/**
- * Whether an attachment is a video. A desktop chat projected to the Portal
- * knows its files by name only: it types anything outside the cloud
- * attachment allowlist, videos included, as `application/octet-stream`, so
- * there the file name decides.
- */
 function isChatMessageVideo(
   attachment: RemoteControlChatMessageAttachment,
 ): boolean {
@@ -223,61 +212,33 @@ function isChatMessageVideo(
   );
 }
 
-/** An image the hosts can preview, by its media type. */
 function isChatMessageImage(
   attachment: RemoteControlChatMessageAttachment,
 ): boolean {
   return isCloudImageAttachmentMediaType(attachment.mediaType);
 }
 
-/** One attachment shown as a tile in the bubble's media row. */
 export interface ChatMessageMediaItem {
   readonly attachment: RemoteControlChatMessageAttachment;
-  /** A picture (`image`, `video`) or a file shown by its type and name. */
   readonly kind: 'image' | 'video' | 'file';
-  /** The host's URL for an image; `null` for anything else or one to resolve. */
   readonly src: string | null;
-  /** An image without a URL that the tile reads through the host's resolver. */
   readonly resolve: boolean;
 }
 
-/** A sent message's attachments as tiles in its bubble, in attach order. */
 export interface ChatMessageAttachmentSplit {
   readonly media: readonly ChatMessageMediaItem[];
-  /**
-   * A picture tile has nothing to show (it failed to load, or the resolver
-   * found none): the attachment becomes its file tile.
-   */
   readonly onMediaFailed: (attachmentId: string) => void;
 }
 
-/**
- * Orders a sent message's attachments the way desktop's `useSentAttachments`
- * does. A video is always a picture tile, its play mark alone where no frame
- * is drawn. An image is a picture tile while its picture can show: the
- * host's URL, or a picture its resolver may return. Each tile reads its own
- * picture (`useChatAssetImage`), so one slow read never holds the others
- * back, and a tile that ends with nothing to show reports it through
- * `onMediaFailed`. An image with no source, or one that failed, is its file
- * tile, never a blank square, and so is everything else. An attachment id
- * that repeats is shown once.
- *
- * A failure belongs to the source that failed: if the host's URL or its
- * resolver changes (a reconnected session), the image is a picture again
- * and tries the new source.
- */
 export function useChatMessageAttachmentSplit(
   attachments: readonly RemoteControlChatMessageAttachment[],
 ): ChatMessageAttachmentSplit {
   const interaction = useChatMessageAttachmentInteraction();
-  // Only these two host functions take part, so a host rebuilding its
-  // interaction for an unrelated callback changes nothing here.
   const imageSrc = interaction?.imageSrc;
   const resolve = interaction?.resolveImage;
   const [failed, setFailed] = useState<ReadonlyMap<string, unknown>>(
     () => new Map(),
   );
-  // What each image's picture comes from now: its URL, or the resolver.
   const sources = useRef<ReadonlyMap<string, unknown>>(new Map());
   const split = useMemo(() => {
     const media: ChatMessageMediaItem[] = [];
@@ -339,13 +300,6 @@ export function useChatMessageAttachmentSplit(
   );
 }
 
-/**
- * A sent message's attachments inside its bubble: the shared media row
- * desktop uses, 64px tiles in attach order (seven and a “+N” past eight).
- * Images and videos show as pictures, a video with its play mark; other
- * files show their type and name. Takes the `media` of
- * `useChatMessageAttachmentSplit`.
- */
 export const ChatMessageMedia = memo(function ChatMessageMedia({
   media,
   onMediaFailed,
@@ -353,7 +307,6 @@ export const ChatMessageMedia = memo(function ChatMessageMedia({
 }: {
   readonly media: readonly ChatMessageMediaItem[];
   readonly onMediaFailed: (attachmentId: string) => void;
-  /** The message has no text under the row. */
   readonly alone?: boolean;
 }): JSX.Element | null {
   const interaction = useChatMessageAttachmentInteraction();
@@ -382,8 +335,6 @@ function ChatMessageMediaTile({
   onMediaFailed: (attachmentId: string) => void;
 }): JSX.Element {
   const { attachment } = item;
-  // This tile's own read: it aborts and disposes its picture when the tile
-  // goes or its source changes, whatever the other tiles are doing.
   const read = useChatAssetImage(
     item.resolve && attachment.assetId !== undefined
       ? {
@@ -400,8 +351,6 @@ function ChatMessageMediaTile({
   }, [settledEmpty, onMediaFailed, attachment.attachmentId]);
   const [downloadError, setDownloadError] = useState<string | null>(null);
   const onOpen = interaction?.onOpen;
-  // The tile opens the file; a host that cannot open files downloads it
-  // instead.
   const activate =
     onOpen !== undefined
       ? (): void => onOpen(attachment)

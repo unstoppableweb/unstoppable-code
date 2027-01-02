@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import { expect, test } from '@playwright/test';
@@ -7,37 +8,23 @@ import {
   launchCanopy,
 } from './launchCanopy.mjs';
 import { withBundledBinaryOverridesScrubbed } from './seeders/bundledBinaryOverrides.mjs';
+import {
+  clearScenario,
+  DEFAULT_MOCK_BASE_URL,
+  registerScenario,
+} from './seeders/registerScenario.mjs';
 
-/**
- * The E2E override snapshot hides Bots, and the suite defaults do not pin
- * it. These specs open the Orchestrator from the Bots-section row, so each
- * launch turns it on. Caller flags merge over the suite defaults.
- */
 const BOTS_ON_ENV = {
   CANOPY_E2E_CLIENT_FEATURE_FLAGS: JSON.stringify({
     'canopy-desktop-labs-bots': 'on',
   }),
 };
 
-/**
- * The Orchestrator opens from its row in the sidebar's Bots section as a page
- * in the main window, in the normal chat layout:
- * the main window reports its content area over
- * `app-advisor:window-set-dock` (IPC_CHANNELS.appAdvisorWindowSetDock), and
- * the Orchestrator's own page is placed there, docked. Go back closes the
- * docked page (CAN-9059): it sends a dock-only close over
- * `app-advisor:window-close` (IPC_CHANNELS.appAdvisorWindowClose), which main
- * honors only while the page is docked. Choosing another sidebar destination
- * also leaves the page.
- */
-/** Where main placed the Orchestrator's own page in the main window. */
 function dockedViewPlacement(electronApp) {
   return electronApp.evaluate(({ BrowserWindow, webContents }) => {
     const contents = webContents
       .getAllWebContents()
       .find((candidate) => candidate.getURL().includes('app-advisor'));
-    // The main window: the one whose own page is the app, not the
-    // Orchestrator's (blank) shell window.
     const main = BrowserWindow.getAllWindows().find((window) =>
       window.webContents.getURL().includes('index.html'),
     );
@@ -57,12 +44,64 @@ function dockedViewPlacement(electronApp) {
   });
 }
 
+function dragsWindowAt(target, points) {
+  return target.evaluate((_root, wanted) => {
+    const boxes = [...document.querySelectorAll('*')]
+      .map((element) => ({
+        mode: getComputedStyle(element).getPropertyValue('-webkit-app-region'),
+        rect: element.getBoundingClientRect(),
+        element,
+      }))
+      .filter(
+        ({ mode, rect, element }) =>
+          (mode === 'drag' || mode === 'no-drag') &&
+          rect.width > 0 &&
+          rect.height > 0 &&
+          element.checkVisibility({ visibilityProperty: true }),
+      );
+    return wanted.map(
+      ({ x, y }) =>
+        boxes.findLast(
+          ({ rect }) =>
+            x >= rect.left &&
+            x < rect.right &&
+            y >= rect.top &&
+            y < rect.bottom,
+        )?.mode === 'drag',
+    );
+  }, points);
+}
+
+async function controlsUnderDragRegion(page, advisor, strip) {
+  const slot = await page.getByTestId('app-advisor-dock-slot').boundingBox();
+  const controls = await strip
+    .locator('button:visible, [role="tab"]:visible')
+    .evaluateAll((elements) =>
+      elements.map((element) => {
+        const rect = element.getBoundingClientRect();
+        return {
+          name:
+            element.getAttribute('aria-label') ??
+            element.getAttribute('data-testid') ??
+            '',
+          x: rect.left + rect.width / 2,
+          y: rect.top + rect.height / 2,
+        };
+      }),
+    );
+  expect(controls.length).toBeGreaterThan(0);
+  const inDock = await dragsWindowAt(advisor.locator('html'), controls);
+  const inWindow = await dragsWindowAt(
+    page.locator('html'),
+    controls.map(({ x, y }) => ({ x: x + slot.x, y: y + slot.y })),
+  );
+  return controls
+    .filter((_control, index) => inDock[index] || inWindow[index])
+    .map(({ name }) => name);
+}
+
 const LIVE_SHARE_GRANT_ID = '6a1f3c52-8a0e-4d1c-9f43-2b7f0c1d9e11';
 
-/**
- * Shows one share in "Shared with you", with main's viewer service answered
- * here so the share stays connecting: no relay, no owner.
- */
 async function offerLiveShare(electronApp) {
   await electronApp.evaluate(({ BrowserWindow, ipcMain }, grantId) => {
     ipcMain.removeHandler('live-share:viewer');
@@ -101,7 +140,10 @@ test('the Orchestrator opens as a page docked in the main window', async () => {
     await page.waitForLoadState('domcontentloaded');
     await expect(page.getByTestId('app-sidebar')).toBeVisible();
 
-    await page.getByTestId('sidebar-bot-app_advisor').click();
+    const orchestrator = page
+      .getByTestId('sidebar-bots-section')
+      .getByTestId('sidebar-bot-app_advisor');
+    await orchestrator.click();
     const slot = page.getByTestId('app-advisor-dock-slot');
     await expect(slot).toBeVisible({ timeout: 30_000 });
 
@@ -123,7 +165,6 @@ test('the Orchestrator opens as a page docked in the main window', async () => {
       )
       .toBe('docked');
 
-    // The Orchestrator's page sits over the slot, in the main window.
     const box = await slot.boundingBox();
     await expect
       .poll(() => dockedViewPlacement(electronApp), { timeout: 15_000 })
@@ -135,7 +176,30 @@ test('the Orchestrator opens as a page docked in the main window', async () => {
       });
     await expect(advisor.getByTestId('app-advisor-nav')).toHaveCount(0);
 
-    // Opening the page was a history step: Go back closes it.
+    const strip = advisor.getByTestId('panel-group-title-group-chat');
+    await expect(
+      strip.getByRole('group', { name: 'Workspace controls' }),
+    ).toBeVisible();
+    await expect(strip.locator('[data-panel-grip]')).toHaveCount(0);
+    await strip.press('Enter');
+    await expect(
+      advisor.getByTestId('panel-group-split-group-chat-right'),
+    ).toBeVisible();
+    await advisor.keyboard.press('Escape');
+    await expect(advisor.getByTestId('panel-placement')).toHaveCount(0);
+    await expect(strip).toBeFocused();
+    await expect(
+      strip.getByTestId('worktree-activity-card-toggle'),
+    ).toBeVisible();
+    await expect(
+      strip.getByTestId('workspace-layout-side-panel-toggle'),
+    ).toBeVisible();
+    await expect(strip.getByTestId('panel-group-menu-group-chat')).toHaveCount(
+      0,
+    );
+    await expect(page.getByTestId('app-advisor-dock-title')).toHaveCount(0);
+    expect(await controlsUnderDragRegion(page, advisor, strip)).toEqual([]);
+
     const back = page.getByTestId('nav-history-back');
     await expect(back).toBeEnabled();
     await back.click();
@@ -144,14 +208,12 @@ test('the Orchestrator opens as a page docked in the main window', async () => {
       (await page.evaluate(() => window.api.appAdvisor.getWindowState())).open,
     ).toBe(false);
 
-    // The page is a history step: Go forward opens it again.
     const forward = page.getByTestId('nav-history-forward');
     await expect(forward).toBeEnabled();
     await forward.click();
     await expect(slot).toBeVisible({ timeout: 30_000 });
     await expect(forward).toBeDisabled();
 
-    // Another destination leaves the page.
     await page
       .getByTestId('app-sidebar')
       .getByRole('button', { name: 'Workflows' })
@@ -166,13 +228,93 @@ test('the Orchestrator opens as a page docked in the main window', async () => {
   }
 });
 
-/**
- * An open live share replaces the page in the content area (CAN-10474), the
- * docked Orchestrator page included: the pages under it stay mounted but are
- * hidden and inert, so nothing in them takes the pointer, focus or keys, and
- * main hides the Orchestrator's own page. Closing the share shows them again;
- * opening the Orchestrator page or another destination leaves the share.
- */
+test('closing a conversation tab on the docked Orchestrator page keeps the conversation', async () => {
+  test.setTimeout(180_000);
+  const { electronApp, userDataDir } = await launchCanopy({
+    env: BOTS_ON_ENV,
+  });
+  try {
+    const page = await electronApp.firstWindow();
+    await page.waitForLoadState('domcontentloaded');
+    await expect(page.getByTestId('app-sidebar')).toBeVisible();
+    await page.getByTestId('sidebar-bot-app_advisor').click();
+    await expect(page.getByTestId('app-advisor-dock-slot')).toBeVisible({
+      timeout: 30_000,
+    });
+    let advisor;
+    await expect
+      .poll(
+        async () => {
+          advisor = electronApp
+            .windows()
+            .find((window) => window.url().includes('app-advisor'));
+          return advisor
+            ? await advisor
+                .getByTestId('app-advisor-workspace-surface')
+                .getAttribute('data-layout')
+                .catch(() => null)
+            : null;
+        },
+        { timeout: 30_000 },
+      )
+      .toBe('docked');
+    const strip = advisor.getByTestId('panel-group-title-group-chat');
+    await expect(strip).toBeVisible({ timeout: 30_000 });
+    const chatTabIds = () =>
+      strip
+        .locator('[data-testid^="panel-tab-panel-chat-"]')
+        .evaluateAll((nodes) =>
+          nodes
+            .map((node) => node.getAttribute('data-testid') ?? '')
+            .map((id) => id.replace('panel-tab-panel-chat-', '')),
+        );
+    await expect
+      .poll(async () => (await chatTabIds()).length, { timeout: 30_000 })
+      .toBeGreaterThan(0);
+
+    const before = new Set(await chatTabIds());
+    await advisor.getByTestId('panel-add-tab-group-chat').click();
+    let chatId = null;
+    await expect
+      .poll(async () => {
+        chatId = (await chatTabIds()).find((id) => !before.has(id)) ?? null;
+        return chatId;
+      })
+      .not.toBeNull();
+    const tab = strip.getByTestId(`panel-tab-panel-chat-${chatId}`);
+    await expect(strip.getByTestId('bot-conversations-menu')).toHaveCount(0);
+    await expect(strip.getByTestId('panel-tab-list-group-chat')).toBeHidden();
+    const reopenChat = async () => {
+      await page
+        .getByTestId('sidebar-bot-app_advisor')
+        .click({ button: 'right' });
+      await page.getByTestId('sidebar-bot-app_advisor-search-history').click();
+      await page.getByTestId('command-palette-input').fill('New Chat');
+      await page
+        .getByTestId('command-palette-results')
+        .locator(`[data-palette-kind="chat"][id$="${chatId}"]`)
+        .click();
+      await expect(tab).toHaveAttribute('aria-selected', 'true', {
+        timeout: 15_000,
+      });
+    };
+
+    await tab.hover();
+    await strip.getByTestId(`panel-tab-close-panel-chat-${chatId}`).click();
+    await expect(tab).toHaveCount(0, { timeout: 15_000 });
+    await reopenChat();
+
+    await tab.click();
+    await advisor.keyboard.press(
+      process.platform === 'darwin' ? 'Meta+w' : 'Control+w',
+    );
+    await expect(tab).toHaveCount(0, { timeout: 15_000 });
+    await reopenChat();
+  } finally {
+    await closeCanopy(electronApp, userDataDir);
+  }
+});
+
 test('an open live share replaces the page, the Orchestrator page included', async () => {
   const { electronApp, userDataDir } = await launchCanopy({
     env: BOTS_ON_ENV,
@@ -199,7 +341,6 @@ test('an open live share replaces the page, the Orchestrator page included', asy
     await expect(pages).toBeHidden();
     await expect(pages).toHaveAttribute('inert', '');
     await expect(slot).toBeHidden();
-    // Main hides the Orchestrator's page: it would draw over the share.
     await expect
       .poll(async () => (await dockedViewPlacement(electronApp))?.visible, {
         timeout: 15_000,
@@ -215,7 +356,6 @@ test('an open live share replaces the page, the Orchestrator page included', asy
       })
       .toBe(true);
 
-    // Another destination leaves the share and the Orchestrator page.
     await page.getByText('Shared task', { exact: true }).click();
     await expect(share).toBeVisible();
     await page
@@ -226,7 +366,6 @@ test('an open live share replaces the page, the Orchestrator page included', asy
     await expect(share).toHaveCount(0, { timeout: 15_000 });
     await expect(slot).toHaveCount(0, { timeout: 15_000 });
 
-    // Opening the Orchestrator page leaves the share.
     await page.getByText('Shared task', { exact: true }).click();
     await expect(share).toBeVisible();
     await page.getByTestId('sidebar-bot-app_advisor').click();
@@ -237,12 +376,6 @@ test('an open live share replaces the page, the Orchestrator page included', asy
   }
 });
 
-/**
- * Records, from the Orchestrator page's first DOM on, each distinct state its
- * chat passes through: the Bot's empty-state card, the prompt, the starting
- * status and the live work header. Hooked in main before the page exists, so
- * a cold open is seen from its start.
- */
 function recordOrchestratorFrames(electronApp, prompt) {
   return electronApp.evaluate(({ app }, text) => {
     app.on('web-contents-created', (_event, contents) => {
@@ -255,7 +388,6 @@ function recordOrchestratorFrames(electronApp, prompt) {
             card: !!document.querySelector('[data-testid="bot-empty-state"]'),
             prompt: document.body.innerText.includes(prompt),
             starting: !!document.querySelector('[data-testid="turn-starting-status"]'),
-            // "Working for 0s" while the turn runs, "Worked for 1s" once done.
             header: (document.querySelector('[data-testid="turn-work-header"]')
               ?.textContent ?? '').trim().split(' ')[0],
           });
@@ -274,15 +406,31 @@ function recordOrchestratorFrames(electronApp, prompt) {
   }, prompt);
 }
 
-/**
- * A quick prompt, as the end of onboarding sends the first job (CAN-10444),
- * opens the Orchestrator docked on a new chat that shows the prompt from its
- * first frame: never the Bot's empty-state card while the tab commits, and a
- * starting turn that only moves forward, never back from Working to
- * Starting….
- */
+async function finishReply(key) {
+  const response = await fetch(`${DEFAULT_MOCK_BASE_URL}/__mock/barrier`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ key, name: 'finish' }),
+  });
+  expect(response.ok).toBe(true);
+}
+
 test('a quick prompt opens the docked Orchestrator on its prompt, without a flicker', async () => {
   test.setTimeout(180_000);
+  const marker = `Canopy-Cdocked-${randomUUID()}`;
+  await registerScenario(DEFAULT_MOCK_BASE_URL, marker, {
+    llm: {
+      steps: [
+        {
+          text: 'The answer is 8.',
+          chunkChars: 10,
+          waitAfterText: 'finish',
+          barrierTimeoutMs: 150_000,
+          stopReason: 'end_turn',
+        },
+      ],
+    },
+  });
   const { electronApp, userDataDir } = await withBundledBinaryOverridesScrubbed(
     () => launchCanopy({ env: BOTS_ON_ENV }),
   );
@@ -291,7 +439,7 @@ test('a quick prompt opens the docked Orchestrator on its prompt, without a flic
     await page.waitForLoadState('domcontentloaded');
     await expect(page.getByTestId('app-sidebar')).toBeVisible();
 
-    const prompt = 'What is 5 + 3?';
+    const prompt = `What is 5 + 3? [${marker}]`;
     await recordOrchestratorFrames(electronApp, prompt);
     await page.evaluate(
       (text) =>
@@ -321,41 +469,36 @@ test('a quick prompt opens the docked Orchestrator on its prompt, without a flic
       .toBe(true);
     const readFrames = () =>
       advisor.evaluate(() => window.__orchestratorFrames ?? null);
-    // The turn runs against the suite's mock model and finishes: the flicker
-    // this guards happens between the open and the turn's first output.
-    await expect
-      .poll(
-        async () => {
-          const seen = (await readFrames()) ?? [];
-          return seen.some((frame) => frame.header === 'Worked');
-        },
-        { timeout: 120_000 },
-      )
-      .toBe(true);
+    const expectHeader = (header, timeout) =>
+      expect
+        .poll(
+          async () => {
+            const seen = (await readFrames()) ?? [];
+            return seen.some((frame) => frame.header === header);
+          },
+          { timeout },
+        )
+        .toBe(true);
+    await expectHeader('Working', 90_000);
+    await finishReply(marker);
+    await expectHeader('Worked', 30_000);
 
     const frames = await readFrames();
-    // The sequence, for a failure's report.
     console.log(`Orchestrator frames: ${JSON.stringify(frames)}`);
     expect(frames.some((frame) => frame.prompt)).toBe(true);
-    // The new chat never paints as an empty Bot chat.
     expect(frames.filter((frame) => frame.card)).toEqual([]);
-    // Once the turn shows as working, it never goes back to Starting….
     const working = frames.findIndex((frame) => frame.header === 'Working');
     expect(working).toBeGreaterThanOrEqual(0);
     expect(frames.slice(working).filter((frame) => frame.starting)).toEqual([]);
   } finally {
-    await closeCanopy(electronApp, userDataDir);
+    try {
+      await closeCanopy(electronApp, userDataDir);
+    } finally {
+      await clearScenario(DEFAULT_MOCK_BASE_URL, marker);
+    }
   }
 });
 
-/**
- * Quit after a layout change in the Orchestrator's page exits at once
- * (CAN-10658). The page lives in a view, not in its window's own page, which
- * never loads: the quit-time panel-layout flush must ask the view, so it
- * confirms the change instead of waiting out a page that never answers and
- * holding Quit behind the unsaved-layout prompt. The change itself reaches
- * disk before the app exits.
- */
 test('Quit after a layout change in the Orchestrator page exits without a prompt', async () => {
   test.setTimeout(120_000);
   const { electronApp, userDataDir } = await launchCanopy({
@@ -382,7 +525,6 @@ test('Quit after a layout change in the Orchestrator page exits without a prompt
       )
       .toBe(true);
 
-    // A normal layout change: a new chat tab beside the Primary chat.
     const chatTabIds = () =>
       advisor
         .locator('[data-testid^="panel-tab-panel-chat-"]')
@@ -397,7 +539,6 @@ test('Quit after a layout change in the Orchestrator page exits without a prompt
       .toBeGreaterThan(0);
     const before = new Set(await chatTabIds());
     await advisor.getByTestId('panel-add-tab-group-chat').click();
-    await advisor.getByTestId('panel-add-menu-item-new-chat').click();
     let created = null;
     await expect
       .poll(async () => {
@@ -406,8 +547,6 @@ test('Quit after a layout change in the Orchestrator page exits without a prompt
       })
       .not.toBeNull();
 
-    // Any message box from here on is the quit prompt: record it and leave
-    // it unanswered, as a person who walked away would.
     await electronApp.evaluate(({ dialog }) => {
       globalThis.__quitPrompts = [];
       const record = (...args) => {
@@ -417,7 +556,6 @@ test('Quit after a layout change in the Orchestrator page exits without a prompt
       };
       dialog.showMessageBox = record;
     });
-    // This spec ends the app itself, so it records the daemon evidence first.
     await captureDaemonDryRunEvidence(electronApp);
     const exited = new Promise((resolve) => {
       electronApp.once('close', () => resolve('exited'));
@@ -447,10 +585,6 @@ test('Quit after a layout change in the Orchestrator page exits without a prompt
     clearTimeout(stillRunningTimer);
     expect(outcome).toBe('exited');
 
-    // The default Bot's Primary chat layout: core-daemon writes it under the
-    // app-managed container, `<data>/app-workspaces/<workspace>/worktree-data/
-    // <worktree>/panel-layout.json` (buildWorktreeTarget in
-    // packages/core-runtime/src/node/panels/daemon-panel-layout.ts).
     const layoutPath = path.join(
       userDataDir,
       'app-workspaces',

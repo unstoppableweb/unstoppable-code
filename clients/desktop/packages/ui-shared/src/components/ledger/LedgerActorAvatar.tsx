@@ -16,10 +16,8 @@ import {
   type DisplayAvatarSize,
 } from '../../primitives/DisplayAvatar';
 
-/** `large` beside a Feed row (32px); `small` in the panel and on replies. */
 export type LedgerActorAvatarSize = 'large' | 'small';
 
-/** The shared avatar step for each Ledger avatar size. */
 export const LEDGER_DISPLAY_AVATAR_SIZE: Readonly<
   Record<LedgerActorAvatarSize, DisplayAvatarSize>
 > = {
@@ -27,10 +25,6 @@ export const LEDGER_DISPLAY_AVATAR_SIZE: Readonly<
   small: 'md',
 };
 
-/**
- * One glyph per kind of actor. A delegate has none here: it takes the one
- * subagent glyph (`SubagentIcon`), as its agent card and its chat do.
- */
 const ACTOR_GLYPHS: Readonly<
   Record<Exclude<LedgerActorKind, 'managed_delegation'>, AppIcon>
 > = {
@@ -43,16 +37,10 @@ const ACTOR_GLYPHS: Readonly<
 
 export interface LedgerActorGlyphProps {
   readonly kind: LedgerActorKind;
-  /** Glyph size in pixels. */
   readonly size: number;
   readonly className?: string;
 }
 
-/**
- * The glyph of an actor's kind: a person, a chat, a pipeline agent, a
- * delegate, a Summary or the Ledger's own agent. By the kind of actor, never
- * its provider. Decorative: the actor's name always shows beside it.
- */
 export function LedgerActorGlyph({
   kind,
   size,
@@ -66,25 +54,12 @@ export function LedgerActorGlyph({
 }
 
 export interface LedgerActorAvatarProps {
-  /** What kind of actor it is; a person (`user`) gets initials, You a glyph. */
   readonly kind: LedgerActorKind;
-  /**
-   * The name the avatar stands for. A person's initials and color come from
-   * it, so on a teammate's row pass the teammate's name.
-   */
   readonly name: string;
   readonly size: LedgerActorAvatarSize;
-  /** True only for the semantic local user actor, never inferred from name. */
   readonly localUser?: boolean;
 }
 
-/**
- * Who wrote a reply or is writing an entry, at a glance: a person's initials
- * (the person glyph for You), or an agent's glyph, in the shared avatar. A
- * main entry's avatar is its type instead (`LedgerEntryTypeAvatar`), and its
- * author's glyph sits beside the author's name. Decorative: the name always
- * shows beside it.
- */
 export function LedgerActorAvatar({
   kind,
   name,
@@ -92,8 +67,6 @@ export function LedgerActorAvatar({
   localUser = false,
 }: LedgerActorAvatarProps): JSX.Element {
   const avatarSize = LEDGER_DISPLAY_AVATAR_SIZE[size];
-  // A teammate shows initials (blocked from replay); You and every agent
-  // show their kind's glyph, which replay records.
   const glyph =
     kind === 'user' && !localUser ? undefined : (
       <LedgerActorGlyph

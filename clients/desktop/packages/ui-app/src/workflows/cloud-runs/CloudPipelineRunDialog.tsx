@@ -13,31 +13,18 @@ import { CloudPipelineRunDetail } from './CloudPipelineRunDetail';
 import { useCloudPipelineRunSession } from './useCloudPipelineRunSession';
 
 export interface CloudPipelineRunDialogProps {
-  /** The host's web core carrier: the relay on desktop, the connection on web. */
   readonly invoker: CoreCoworkInvoker;
   readonly executionId: string;
   readonly initialJobId?: string;
   readonly onClose: () => void;
-  /** Opens another run in place of this one, such as a Start over's. */
   readonly onOpenRun?: (executionId: string) => void;
-  /** Every newer read of the run, for a list to follow. */
   readonly onView?: (view: WorkerPipelineExecutionView) => void;
   readonly onOpenPlan?: (planId: string) => void;
   readonly renderRunChat?: (view: WorkerPipelineExecutionView) => ReactNode;
-  /** The host's control keys, so a control sent again from a row replays. */
   readonly controlKeys?: CloudRunControlKeys;
-  /**
-   * Opens the Feed showing the entries this run's agents wrote, on a host
-   * that has one (CAN-6422). Without it the dialog offers no link.
-   */
   readonly onOpenFeed?: () => void;
 }
 
-/**
- * A cloud run's detail in a full-window dialog (CAN-6326), as the Portal
- * shows a run's: the log pane needs the window's width. Opening it follows
- * the run live; closing it stops.
- */
 export function CloudPipelineRunDialog({
   invoker,
   executionId,
@@ -56,7 +43,6 @@ export function CloudPipelineRunDialog({
     onView,
     controlKeys,
   );
-  // Close keeps the first focus, as before a host offered the Feed link.
   const closeRef = useRef<HTMLButtonElement>(null);
   return (
     <DialogModal
@@ -65,7 +51,6 @@ export function CloudPipelineRunDialog({
       onClose={onClose}
       maxWidth="full"
       maxHeight="100%"
-      // The log pane scrolls on its own; a scrolling body would defeat it.
       scrollableBody={false}
       showCloseButton={false}
       trapFocus

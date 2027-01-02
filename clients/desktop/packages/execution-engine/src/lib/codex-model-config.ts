@@ -45,14 +45,18 @@ export function mapThinkingToReasoningEffort(
   level: ThinkingLevel,
   model?: string,
   aiCreditsRouted = false,
+  supportedThinkingLevels?: readonly ThinkingLevel[],
 ): CodexReasoningEffort {
-  const clamped = clampThinkingLevelForModel(
-    level,
-    model,
-    'codex',
-    aiCreditsRouted,
-  );
-  switch (clamped) {
+  const clampTo = (wanted: ThinkingLevel): ThinkingLevel =>
+    clampThinkingLevelForModel(
+      wanted,
+      model,
+      'codex',
+      aiCreditsRouted,
+      supportedThinkingLevels,
+    );
+  const clamped = clampTo(level);
+  switch (clamped === 'ultra' ? clampTo('max') : clamped) {
     case 'off':
       return 'none';
     case 'low':
@@ -66,20 +70,14 @@ export function mapThinkingToReasoningEffort(
     case 'max':
       return 'max';
     case 'ultra':
-      return 'xhigh';
+      return 'max';
     default:
       return 'high';
   }
 }
 
-/** App-server service-tier request values for each Codex speed. */
 export type CodexServiceTier = 'default' | 'priority' | 'ultrafast';
 
-/**
- * Wire mapping: Regular → `default`, Fast → `priority`, Ultra fast →
- * `ultrafast`. Always explicit: `default` must clear a resumed thread's
- * inherited tier, so callers never translate Regular into an omitted field.
- */
 export function codexServiceTierForSpeed(speed: CodexSpeed): CodexServiceTier {
   switch (speed) {
     case 'fast':
@@ -91,11 +89,6 @@ export function codexServiceTierForSpeed(speed: CodexSpeed): CodexServiceTier {
   }
 }
 
-/**
- * Shared service-tier mapper for start, resume, fork, and each turn. Reads the
- * record with canonical precedence (`speed`, then legacy `fastMode`); a record
- * without speed information requests Regular explicitly.
- */
 export function codexServiceTierForModelConfig(
   config?: Pick<AgentModelConfig, 'speed' | 'fastMode'> | null,
 ): CodexServiceTier {

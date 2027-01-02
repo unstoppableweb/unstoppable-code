@@ -1,4 +1,3 @@
-/** Compatibility path: this module lives in `@canopy/core-runtime/node/preferences/domain`. */
 export {
   normalizeThinkingLevel,
   normalizeOptionalThinkingLevel,
@@ -10,10 +9,8 @@ export {
   normalizePersistableModelSelection,
   normalizePersistableModelSelectionOrDefault,
   normalizeUserSelectedModel,
-  normalizePersistablePipelineAdvisorModelOrDefault,
   normalizeFiniteNumber,
   clampNumber,
-  normalizeCodeGraphPreferences,
   normalizeLayoutPreferences,
   normalizeProviderDefaults,
   normalizeRuntimeLimits,

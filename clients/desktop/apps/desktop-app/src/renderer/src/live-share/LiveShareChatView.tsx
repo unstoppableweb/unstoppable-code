@@ -43,14 +43,6 @@ import { firstName, useViewerLiveShareRoom } from './useViewerLiveShareRoom';
 import { LIVE_SHARE_HELLO_FEATURES } from '@canopy/protocol/remote-control';
 import { useLiveShareView } from './live-share-view-context';
 
-/*
- * One of the owner's chats as a viewer sees it (CAN-10120, D6), read-only:
- * its latest page with live changes on top, viewers' messages (CAN-10119)
- * and the viewer composer. The page opens the share's live streams once;
- * every chat view takes the frames for its own chat. Used for the legacy
- * view and for each chat panel of the followed grid (CAN-10565).
- */
-
 export const LIVE_SHARE_TRANSCRIPT_SUBSCRIPTION = 'transcript';
 export const LIVE_SHARE_COMMENTS_SUBSCRIPTION = 'comments';
 
@@ -67,10 +59,6 @@ const CommentFrameSchema = z.object({
 });
 const CommentCreatedSchema = z.object({ comment: LiveShareCommentSchema });
 
-/**
- * The placeholder every viewer composer shows: a viewer's messages always
- * go to everyone in the chat (D25, CAN-10563).
- */
 const VIEWER_PLACEHOLDER = 'Message everyone';
 
 function upsertComment(
@@ -83,7 +71,6 @@ function upsertComment(
   ];
 }
 
-/** A message change for this chat, or null for any other change. */
 function toLiveChange(change: LiveShareTranscriptChange): LiveChange | null {
   switch (change.type) {
     case 'message.upserted': {
@@ -113,10 +100,7 @@ export function LiveShareChatView({
   const { grantId, status, subscribed, pageReload, ownerName, approvals } =
     useLiveShareView();
   const [messages, setMessages] = useState<ChatMessage[]>([]);
-  // Live changes that arrive while the page loads; they are newer than the
-  // page, so they are applied over it, in order.
   const duringLoad = useRef<LiveChange[] | null>(null);
-  /** The chat has older messages than its loaded page. */
   const [olderNotLoaded, setOlderNotLoaded] = useState(false);
   const [comments, setComments] = useState<readonly LiveShareComment[]>([]);
   const shareId = useLiveShareViewerStore(
@@ -140,18 +124,13 @@ export function LiveShareChatView({
     grantId,
     chatId,
     connected: status === 'connected',
-    // Only a host whose hello says it serves room mode (CAN-10563); an
-    // earlier host gets today's view.
     hostServesRoom: servesRoom,
     keyedPeople,
     ownerName,
     ownerImage,
   });
-  /** The message the viewer's next message replies to. */
   const [replyTo, setReplyTo] = useState<string | null>(null);
 
-  // The latest page, read once the live stream is open, with the changes
-  // that arrived while it loaded applied on top.
   useEffect(() => {
     if (status !== 'connected' || !subscribed) return undefined;
     let cancelled = false;
@@ -201,7 +180,6 @@ export function LiveShareChatView({
     [chatId, grantId],
   );
 
-  // Viewers' messages in this chat, then live ones.
   useEffect(() => {
     setComments([]);
     setReplyTo(null);
@@ -219,7 +197,6 @@ export function LiveShareChatView({
         const list = CommentListSchema.safeParse(result.value);
         if (list.success)
           setComments((current) =>
-            // A live message that arrived first stays.
             current.reduce(upsertComment, list.data.comments),
           );
       })
@@ -250,8 +227,6 @@ export function LiveShareChatView({
     [chatId, grantId],
   );
 
-  // A resend of the same message keeps its id, so one that landed before
-  // its answer was lost is written once and costs no second rate slot.
   const pendingSend = useRef<{ key: string; commentId: string } | null>(null);
 
   const sendMessage = async (body: string): Promise<void> => {
@@ -272,9 +247,6 @@ export function LiveShareChatView({
         anchorMessageId: replyTo,
       },
     });
-    // A refused message keeps the viewer's text in the composer. Only a
-    // send whose answer never came keeps its id: the host's own refusal
-    // wrote nothing, and a deleted id would refuse every resend.
     if (!result.ok) {
       if (result.code !== undefined) pendingSend.current = null;
       throw new Error(result.message);
@@ -314,7 +286,6 @@ export function LiveShareChatView({
       quotedAuthor: (commentId): string | null =>
         comments.find((comment) => comment.commentId === commentId)
           ?.authorName ?? null,
-      // The owner's room messages name the owner as their share row does.
       owner: { name: ownerName, image: ownerImage, reading: false },
       readerName: room.readerName,
     }),
@@ -354,10 +325,6 @@ export function LiveShareChatView({
         >
           <div className="flex min-h-0 flex-1 flex-col">
             <LiveShareCommentActionsContext.Provider value={commentActions}>
-              {/* Bubbles' names and avatars (CAN-10562). Avatars reach this
-                  page only from this account's own web's account-avatar
-                  prefix (checked in main), so the remote-image block above
-                  still holds for the chat. */}
               <LiveSharePeopleContext.Provider value={people}>
                 <ChatMessageList
                   detachedFromWorkspace
@@ -394,8 +361,6 @@ export function LiveShareChatView({
           </div>
         </WorkspaceAccessContext.Provider>
       </RemoteImagesBlockedContext.Provider>
-      {/* The standard composer box, in the owner's composer column, with
-          the line the owner's model and access take underneath. */}
       <div
         className="relative z-30 mx-auto w-full max-w-[var(--chat-composer-shell-width)] chat-width-transition shrink-0 px-4 pt-2 pb-2"
         data-testid="live-share-composer"

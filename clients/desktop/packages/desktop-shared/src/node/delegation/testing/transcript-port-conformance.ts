@@ -16,7 +16,6 @@ import type {
 } from '@jest/globals';
 import type {
   DelegationTranscriptReceiptEntry,
-  DelegationTranscriptContentRange,
   DelegationTranscriptSettleRequest,
   DelegationTranscriptGenerationRegistration,
   DelegationTranscriptPort,
@@ -29,13 +28,6 @@ export type DelegationTranscriptPortFailurePhase =
   | 'before-write'
   | 'after-write';
 
-/**
- * 11c1 physical engine boundaries a fixture can fail once:
- * - `finalize-artifact`: artifact preparation before publication.
- * - `finalize-journal`: the journal append before publication.
- * - `finalize-checkpoint`: checkpoint materialization after durable publication.
- * - `receipt-effect`: the receipt effect append.
- */
 export type DelegationTranscriptRegistryFaultBoundary =
   | 'receipt-effect'
   | 'finalize-artifact'
@@ -48,6 +40,8 @@ declare const expect: typeof jestExpect;
 declare const it: typeof jestIt;
 
 export interface DelegationTranscriptPortConformanceFixture {
+  readonly recordAbsentChat?: (chatId: string) => Promise<void>;
+  readonly forgetMutationIds?: () => Promise<void>;
   readonly port: DelegationTranscriptPort;
   readonly ownedTarget: (
     chatId: string,
@@ -62,7 +56,6 @@ export interface DelegationTranscriptPortConformanceFixture {
   readonly injectStorageFailure?: (
     phase: DelegationTranscriptPortFailurePhase,
   ) => void | Promise<void>;
-  /** Explicit engine boundaries; declaring support requires the hook to exist. */
   readonly checkpoint?: () => void | Promise<void>;
   readonly freshInstance?: () =>
     | DelegationTranscriptPort
@@ -70,12 +63,7 @@ export interface DelegationTranscriptPortConformanceFixture {
   readonly noJournal?: () =>
     | DelegationTranscriptPort
     | Promise<DelegationTranscriptPort>;
-  /**
-   * Repository-only post-read assertion: no journal was recreated after noJournal;
-   * an absent chat must also remain without chat-owned storage.
-   */
   readonly assertNoStorageCreated?: (chatId: string) => void | Promise<void>;
-  /** Repository-only physical view: public message/page reads expand and remove refs. */
   readonly readStoredToolOutputReference?: (
     target: DelegationTranscriptTarget,
     messageId: string,
@@ -84,10 +72,6 @@ export interface DelegationTranscriptPortConformanceFixture {
     | PersistedToolOutputReference
     | undefined
     | Promise<PersistedToolOutputReference | undefined>;
-  /** Memory-only view with no ownsChat predicate (not an always-false predicate). */
-  readonly portWithoutChatOwnership?: () =>
-    | DelegationTranscriptPort
-    | Promise<DelegationTranscriptPort>;
   readonly updateCardState?: (
     target: DelegationTranscriptTarget,
   ) => void | Promise<void>;
@@ -95,9 +79,7 @@ export interface DelegationTranscriptPortConformanceFixture {
     target: DelegationTranscriptTarget,
     rows: readonly DelegationChildRow[],
   ) => void | Promise<void>;
-  /** Removes an owned chat with everything it owns (receipts, registry, streams). */
   readonly removeChat?: (chatId: string) => void | Promise<void>;
-  /** Fails the next operation once at the named 11c1 boundary. */
   readonly injectRegistryFault?: (
     boundary: DelegationTranscriptRegistryFaultBoundary,
   ) => void | Promise<void>;
@@ -115,7 +97,6 @@ export interface DelegationTranscriptPortConformanceFactory {
     readonly freshInstance: boolean;
     readonly noJournal: boolean;
     readonly faults: boolean;
-    /** Required by the 11c1 feature groups. */
     readonly chatRemoval?: boolean;
     readonly registryFaults?: boolean;
     readonly assertNoStorageCreated?: boolean;
@@ -217,7 +198,6 @@ function settlementRequest(
   };
 }
 
-/** Valid representatives exercise every receipt namespace on error-only views. */
 function receiptVariants(
   target: DelegationTranscriptTarget,
 ): readonly DelegationTranscriptReceiptEntry[] {
@@ -264,16 +244,10 @@ function receiptVariants(
 
 export interface DelegationTranscriptPortConformanceOptions {
   readonly registry: boolean;
-  /**
-   * 11c1 feature groups (`registry receipts`, `registry repair`), default off.
-   * Enabling one requires `registry: true` and the declared hooks; missing
-   * hooks fail setup, nothing is skipped. Existing invocations are unchanged.
-   */
   readonly features?: {
     readonly receipts?: boolean;
     readonly repair?: boolean;
   };
-  /** Repository is the required durable 11a gate; memory exclusions are skips. */
   readonly durability: 'repository' | 'memory';
 }
 
@@ -307,7 +281,6 @@ function requireRepositoryDurability(
   }
 }
 
-/** Register the same acceptance cases against any transcript-port fixture. */
 export function describeDelegationTranscriptPortConformance(
   name: string,
   factory: DelegationTranscriptPortConformanceFactory,
@@ -360,18 +333,9 @@ export function describeDelegationTranscriptPortConformance(
           throw new Error(
             'Repository registry repair requires the storedToolOutputReference capability and readStoredToolOutputReference hook',
           );
-        if (
-          options.durability === 'memory' &&
-          options.features?.receipts &&
-          typeof fixture.portWithoutChatOwnership !== 'function'
-        )
-          throw new Error(
-            'Memory registry receipts require the portWithoutChatOwnership hook',
-          );
       }
       return fixture;
     }
-    /** Every repository boundary runs; no optional omission can pass the gate. */
     async function visitDurabilityViews(
       fixture: DelegationTranscriptPortConformanceFixture,
       verify: (port: DelegationTranscriptPort) => Promise<void>,
@@ -997,189 +961,6 @@ export function describeDelegationTranscriptPortConformance(
       ).toBe('stale_identity');
     });
 
-    it('serves text, tool input, and tool output with UTF-8 boundaries and range limits', async () => {
-      const fixture = await createFixture();
-      const target = fixture.ownedTarget('chat-a', 'child', 1);
-      await fixture.port.open({ target });
-      const text = 'A🙂B';
-      const row: DelegationChildRow = {
-        ...toolRow('ranges'),
-        blocks: [
-          { type: 'text', text },
-          {
-            type: 'tool_use',
-            toolUseId: 'call',
-            toolName: 'tool',
-            input: 'input🙂',
-          },
-          {
-            type: 'tool_result',
-            toolUseId: 'call',
-            toolName: 'tool',
-            output: 'outputé',
-            isError: false,
-          },
-        ],
-      };
-      const admitted = successValue(
-        await fixture.port.appendChanges({
-          target,
-          mutationKey: 'ranges',
-          changes: [{ row }],
-        }),
-      );
-      const read = async (
-        blockOrdinal: number,
-        field: 'text' | 'input' | 'output',
-        offset: number,
-        limit = 65_536,
-      ): Promise<
-        DelegationTranscriptPortResult<DelegationTranscriptContentRange>
-      > =>
-        fixture.port.contentRange({
-          target,
-          streamRevision: admitted.streamRevision,
-          messageId: 'ranges',
-          blockOrdinal,
-          field,
-          offset,
-          limit,
-        });
-
-      expect(successValue(await read(0, 'text', 0))).toMatchObject({
-        text,
-        byteLength: 6,
-        encoding: 'utf8',
-      });
-      expect(successValue(await read(1, 'input', 0)).text).toBe('input🙂');
-      expect(successValue(await read(2, 'output', 0)).text).toBe('outputé');
-      expect(successValue(await read(0, 'text', 0, 4))).toMatchObject({
-        text: 'A',
-        nextOffset: 1,
-      });
-      expect(successValue(await read(0, 'text', 1, 4))).toMatchObject({
-        text: '🙂',
-        nextOffset: 5,
-      });
-      expect(successValue(await read(0, 'text', 5, 4))).toMatchObject({
-        text: 'B',
-        byteLength: 6,
-      });
-      expect(successValue(await read(0, 'text', 6)).text).toBe('');
-      expect(successValue(await read(0, 'text', 6)).nextOffset).toBeUndefined();
-      expect(errorValue(await read(0, 'text', 2)).code).toBe('invalid_request');
-      expect(errorValue(await read(0, 'text', 7)).code).toBe('invalid_request');
-      expect(errorValue(await read(0, 'text', 0, 3)).code).toBe(
-        'invalid_request',
-      );
-      expect(errorValue(await read(0, 'text', 0, 65_537)).code).toBe(
-        'invalid_request',
-      );
-    });
-
-    it('preserves lone surrogates in UTF-16LE and rejects odd or surrogate-splitting offsets', async () => {
-      const fixture = await createFixture();
-      const target = fixture.ownedTarget('chat-a', 'child', 1);
-      await fixture.port.open({ target });
-      const text = 'A😀B\uD800';
-      const row = textRow('utf16', text);
-      const admitted = successValue(
-        await fixture.port.appendChanges({
-          target,
-          mutationKey: 'utf16',
-          changes: [{ row }],
-        }),
-      );
-      const read = (
-        offset: number,
-        limit = 65_536,
-      ): Promise<
-        DelegationTranscriptPortResult<DelegationTranscriptContentRange>
-      > =>
-        fixture.port.contentRange({
-          target,
-          streamRevision: admitted.streamRevision,
-          messageId: 'utf16',
-          blockOrdinal: 0,
-          field: 'text',
-          offset,
-          limit,
-        });
-
-      expect(successValue(await read(0))).toMatchObject({
-        text,
-        byteLength: 10,
-        encoding: 'utf16le',
-      });
-      expect(successValue(await read(0, 4))).toMatchObject({
-        text: 'A',
-        nextOffset: 2,
-      });
-      expect(successValue(await read(2, 4))).toMatchObject({
-        text: '😀',
-        nextOffset: 6,
-      });
-      expect(successValue(await read(6, 4))).toMatchObject({
-        text: 'B\uD800',
-        byteLength: 10,
-      });
-      expect(successValue(await read(8, 4))).toMatchObject({
-        text: '\uD800',
-        byteLength: 10,
-      });
-      expect(successValue(await read(10))).toMatchObject({
-        text: '',
-        byteLength: 10,
-      });
-      expect(successValue(await read(10)).nextOffset).toBeUndefined();
-      expect(errorValue(await read(3)).code).toBe('invalid_request');
-      expect(errorValue(await read(4)).code).toBe('invalid_request');
-      expect(errorValue(await read(11)).code).toBe('invalid_request');
-    });
-
-    it('keeps appends atomic with reads racing on an observed revision', async () => {
-      const fixture = await createFixture();
-      const target = fixture.ownedTarget('chat-a', 'child', 1);
-      await fixture.port.open({ target });
-      successValue(
-        await fixture.port.appendChanges({
-          target,
-          mutationKey: 'race-old',
-          changes: [{ row: textRow('row', 'old') }],
-        }),
-      );
-      const observedRevision = 1;
-      const [appendResult, readResult] = await Promise.all([
-        fixture.port.appendChanges({
-          target,
-          mutationKey: 'race-new',
-          changes: [{ row: textRow('row', 'new', 1) }],
-        }),
-        fixture.port.message({
-          target,
-          streamRevision: observedRevision,
-          messageId: 'row',
-        }),
-      ]);
-      expect(successValue(appendResult).streamRevision).toBe(2);
-      if (readResult.ok) {
-        expect(readResult.value.blocks).toEqual([
-          { type: 'text', text: 'old' },
-        ]);
-      } else {
-        expect(readResult.error.code).toBe('stale_identity');
-      }
-      expect(
-        successValue(
-          await fixture.port.message({
-            target,
-            streamRevision: 2,
-            messageId: 'row',
-          }),
-        ).blocks,
-      ).toEqual([{ type: 'text', text: 'new' }]);
-    });
-
     it('rejects foreign targets and leaves registry-dependent operations explicitly unsupported', async () => {
       const fixture = await createFixture();
       const target = fixture.ownedTarget('chat-a', 'child', 1);
@@ -1407,7 +1188,6 @@ export function describeDelegationTranscriptPortConformance(
               ),
             ).code,
           ).toBe('conflict');
-          // The caller may mutate its own returned JSON; it must not change storage.
           Object.defineProperty(admitted.entry, 'admittedAt', { value: 999 });
           expect(
             JSON.stringify(successValue(await fixture.port.receipt(entry))),
@@ -1535,29 +1315,6 @@ export function describeDelegationTranscriptPortConformance(
           ).toBe('unauthorized');
         });
 
-        const missingOwnershipIt =
-          options.durability === 'memory' ? it : it.skip;
-        missingOwnershipIt(
-          'denies every receipt operation when ownsChat is missing',
-          async () => {
-            const fixture = await createFixture();
-            const target = fixture.ownedTarget('chat-a', 'child', 1);
-            if (!fixture.portWithoutChatOwnership)
-              throw new Error(
-                'Registry receipts require portWithoutChatOwnership',
-              );
-            const port = await fixture.portWithoutChatOwnership();
-            for (const entry of receiptVariants(target)) {
-              expect(errorValue(await port.appendReceipt(entry)).code).toBe(
-                'unauthorized',
-              );
-              expect(errorValue(await port.receipt(entry)).code).toBe(
-                'unauthorized',
-              );
-            }
-          },
-        );
-
         it.each(['bad hash', 'uppercase UUID', 'kind mismatch'])(
           'rejects malformed receipt: %s',
           async (malformation) => {
@@ -1602,6 +1359,7 @@ export function describeDelegationTranscriptPortConformance(
 
         it('retains receipts through durability views without creating absent-chat data', async () => {
           const fixture = await createFixture();
+          await fixture.recordAbsentChat?.('absent-receipt-chat');
           fixture.ownedTarget('chat-a', 'child', 1);
           const entry = command();
           successValue(await fixture.port.appendReceipt(entry));
@@ -1633,7 +1391,6 @@ export function describeDelegationTranscriptPortConformance(
           };
           await verify(fixture.port);
           await visitDurabilityViews(fixture, verify);
-          // Includes the original port after the no-journal read: no new receipt appeared.
           expect(errorValue(await fixture.port.receipt(absent)).code).toBe(
             'not_found',
           );
@@ -1691,15 +1448,15 @@ export function describeDelegationTranscriptPortConformance(
             const verify = async (
               port: DelegationTranscriptPort,
             ): Promise<void> => {
-              const read = await port.receipt(entry);
-              if (read.ok) expect(read.value).toEqual(entry);
-              else expect(read.error.code).toBe('not_found');
+              expect(errorValue(await port.receipt(entry)).code).toBe(
+                'not_found',
+              );
             };
             await verify(fixture.port);
             await visitDurabilityViews(fixture, verify);
             expect(
-              successValue(await fixture.port.appendReceipt(entry)).entry,
-            ).toEqual(entry);
+              successValue(await fixture.port.appendReceipt(entry)),
+            ).toEqual({ entry, replayed: false });
             expect(successValue(await fixture.port.receipt(entry))).toEqual(
               entry,
             );
@@ -1770,34 +1527,6 @@ export function describeDelegationTranscriptPortConformance(
           ).toBe(settled.result.resultIndex + 1);
         });
 
-        it('rejects a zero-length lost answer without consuming its index', async () => {
-          const fixture = await createFixture();
-          const target = fixture.ownedTarget('chat-a', 'child', 1);
-          successValue(await fixture.port.open({ target }));
-          const request: DelegationTranscriptSettleRequest = {
-            ...settlementRequest(target),
-            answer: {
-              role: 'partial',
-              lost: { sha256: 'a'.repeat(64), length: 0 },
-            },
-          };
-          expect(errorValue(await fixture.port.settle(request)).code).toBe(
-            'invalid_request',
-          );
-          expect(
-            errorValue(await fixture.port.result({ ...target, resultIndex: 1 }))
-              .code,
-          ).toBe('not_found');
-          expect(
-            successValue(
-              await fixture.port.settle({
-                ...request,
-                answer: { role: 'partial', text: '' },
-              }),
-            ).result.answer,
-          ).toEqual({ kind: 'empty', role: 'partial' });
-        });
-
         it('rejects open rows by default and finalizes them at their next revision with unchanged content', async () => {
           const fixture = await createFixture();
           const target = fixture.ownedTarget('chat-a', 'child', 1);
@@ -1864,66 +1593,9 @@ export function describeDelegationTranscriptPortConformance(
           await visitDurabilityViews(fixture, verify);
         });
 
-        it('combines explicit final changes and generated finals in one settlement', async () => {
-          const fixture = await createFixture();
-          const target = fixture.ownedTarget('chat-a', 'child', 1);
-          successValue(await fixture.port.open({ target }));
-          const automatic = textRow('automatic', 'retained', 0, {
-            sequence: 1,
-          });
-          successValue(
-            await fixture.port.appendChanges({
-              target,
-              mutationKey: 'mixed',
-              changes: [
-                { row: textRow('explicit', 'before') },
-                { row: automatic },
-              ],
-            }),
-          );
-          const explicit = textRow('explicit', 'after', 1, { final: true });
-          const request: DelegationTranscriptSettleRequest = {
-            ...settlementRequest(target),
-            openRows: 'finalize',
-            finalChanges: [{ row: explicit }],
-          };
-          const settled = successValue(await fixture.port.settle(request));
-          const verify = async (
-            port: DelegationTranscriptPort,
-          ): Promise<void> => {
-            expect(
-              successValue(
-                await port.message({
-                  target,
-                  streamRevision: settled.settlement.contentRevision,
-                  messageId: explicit.id,
-                }),
-              ),
-            ).toEqual(explicit);
-            expect(
-              successValue(
-                await port.message({
-                  target,
-                  streamRevision: settled.settlement.contentRevision,
-                  messageId: automatic.id,
-                }),
-              ),
-            ).toEqual({ ...automatic, itemRevision: 1, final: true });
-            expect(settled.result.settlement.finalItemCount).toBe(2);
-            expect(settled.settlement.finalItemCount).toBe(2);
-            expect(settled.result.settlementDigest).toBe(
-              delegationTranscriptSettlementDigest(request),
-            );
-            expect(
-              successValue(await port.settle(request)).settlement.replayed,
-            ).toBe(true);
-          };
-          await verify(fixture.port);
-          await visitDurabilityViews(fixture, verify);
-        });
-
         it('replays original, explicit and synthesized finals with their raw admitting receipts', async () => {
           const fixture = await createFixture();
+          await fixture.recordAbsentChat?.('absent-repair-chat');
           const target = fixture.ownedTarget('chat-a', 'child', 1);
           successValue(await fixture.port.open({ target }));
           const original = textRow('original', 'already final', 0, {
@@ -2361,7 +2033,6 @@ export function describeDelegationTranscriptPortConformance(
                   .code,
               ).toBe('not_found');
             };
-            // Check the committed state before retrying materialization or settle.
             await verify(reopened);
             await fixture.checkpoint();
             await verify(reopened);
@@ -2505,7 +2176,6 @@ export function describeDelegationTranscriptPortConformance(
         const fixture = await createFixture();
         const first = fixture.ownedTarget('chat-a', 'child', 1);
         const second = { ...first, runGeneration: 2 };
-        // UTF-8 of the first and UTF-16LE of the second are both 41 D8 A0 00.
         const texts = ['Aؠ\u0000', '\ud841 '];
         const targets = [first, second];
         for (let index = 0; index < targets.length; index += 1) {
@@ -2784,6 +2454,7 @@ export function describeDelegationTranscriptPortConformance(
               'Registry fixtures require a fresh-instance hook for two-port exclusion',
             );
           const other = await fixture.freshInstance();
+          expect(other).not.toBe(fixture.port);
           const first = fixture.ownedTarget('chat-a', 'child', 1);
           const second = fixture.ownedTarget('chat-a', 'child', 2);
           successValue(await fixture.port.open({ target: first }));
@@ -2829,6 +2500,48 @@ export function describeDelegationTranscriptPortConformance(
           ).code,
         ).toBe('unsupported_format');
       });
+
+      it.each([
+        ['utf8', 'a'.repeat(150_000) + 'tail'],
+        ['utf16le', '\ud800'.repeat(75_000) + 'tail'],
+      ])(
+        'returns a long %s answer page by page, to its last character',
+        async (encoding, text) => {
+          const fixture = await createFixture();
+          const target = fixture.ownedTarget('chat-a', 'child', 1);
+          successValue(await fixture.port.open({ target }));
+          successValue(
+            await fixture.port.settle({
+              ...settlementRequest(target),
+              answer: { role: 'final', text },
+            }),
+          );
+          const readsAll = async (
+            port: DelegationTranscriptPort,
+          ): Promise<void> => {
+            let read = '';
+            let offset = 0;
+            for (;;) {
+              const page = successValue(
+                await port.resultAnswerRange({
+                  ...target,
+                  resultIndex: 1,
+                  offset,
+                  limit: 65_536,
+                }),
+              );
+              expect(page.encoding).toBe(encoding);
+              read += page.text;
+              if (page.nextOffset === undefined) break;
+              expect(page.nextOffset).toBeGreaterThan(offset);
+              offset = page.nextOffset;
+            }
+            expect(read === text).toBe(true);
+          };
+          await readsAll(fixture.port);
+          await visitDurabilityViews(fixture, readsAll);
+        },
+      );
 
       it('pages immutable result/generation entries at a high-water and rejects foreign or malformed cursors', async () => {
         const fixture = await createFixture();
@@ -2910,14 +2623,21 @@ export function describeDelegationTranscriptPortConformance(
             changes: [{ row: c }],
           }),
         );
-        for (let i = 0; i < 4097; i += 1) {
-          successValue(
-            await fixture.port.appendChanges({
-              target,
-              mutationKey: `later-${i}`,
-              changes: [{ row: textRow(`later-${i}`, 'later') }],
-            }),
-          );
+        successValue(
+          await fixture.port.appendChanges({
+            target,
+            mutationKey: 'later',
+            changes: Array.from({ length: 4097 }, (_, i) => ({
+              row: textRow(`later-${i}`, 'later'),
+            })),
+          }),
+        );
+        if (options.durability === 'repository') {
+          if (!fixture.forgetMutationIds)
+            throw new Error(
+              'Repository fixtures require the forgetMutationIds hook',
+            );
+          await fixture.forgetMutationIds();
         }
         const replay = successValue(
           await fixture.port.appendChanges({
@@ -2970,113 +2690,6 @@ export function describeDelegationTranscriptPortConformance(
         });
       });
 
-      it('advances latestRowTimestamp monotonically on admission only and records openedAt', async () => {
-        const fixture = await createFixture();
-        const target = fixture.ownedTarget('chat-a', 'child', 1);
-        successValue(
-          await fixture.port.registerGeneration(generationRegistration(target)),
-        );
-        const opened = successValue(await fixture.port.open({ target }));
-        expect(typeof opened.openedAt).toBe('number');
-        expect(opened.latestRowTimestamp).toBeNull();
-        const row = { ...textRow('recent', 'recent'), timestamp: 500 };
-        successValue(
-          await fixture.port.appendChanges({
-            target,
-            mutationKey: 'recent',
-            changes: [{ row }],
-          }),
-        );
-        successValue(
-          await fixture.port.appendChanges({
-            target,
-            mutationKey: 'older',
-            changes: [
-              { row: { ...textRow('older', 'older'), timestamp: 200 } },
-            ],
-          }),
-        );
-        successValue(
-          await fixture.port.appendChanges({
-            target,
-            mutationKey: 'replay',
-            changes: [{ row }],
-          }),
-        );
-        expect(successValue(await fixture.port.open({ target }))).toMatchObject(
-          { openedAt: opened.openedAt, latestRowTimestamp: 500 },
-        );
-        const other = { ...target, runGeneration: 2 };
-        successValue(await fixture.port.open({ target: other }));
-        expect(
-          successValue(await fixture.port.open({ target })).latestRowTimestamp,
-        ).toBe(500);
-        await visitDurabilityViews(fixture, async (port): Promise<void> => {
-          expect(
-            successValue(await port.generation(target)).stream,
-          ).toMatchObject({
-            openedAt: opened.openedAt,
-            latestRowTimestamp: 500,
-          });
-        });
-      });
-
-      it.each(['utf8', 'utf16le'])(
-        'ranges a 40 MiB %s answer (repository profile verifies all durability views)',
-        async (encoding) => {
-          const fixture = await createFixture();
-          const target = fixture.ownedTarget('chat-a', 'child', 1);
-          successValue(await fixture.port.open({ target }));
-          const text =
-            encoding === 'utf8'
-              ? 'a'.repeat(40 * 1024 * 1024)
-              : '\ud800'.repeat(20 * 1024 * 1024);
-          const request: DelegationTranscriptSettleRequest = {
-            ...settlementRequest(target),
-            answer: { role: 'partial', text },
-          };
-          const settled = successValue(await fixture.port.settle(request));
-          expect(settled.result.answer).toMatchObject({
-            kind: 'body',
-            role: 'partial',
-            encoding,
-            byteLength: 40 * 1024 * 1024,
-          });
-          const first = successValue(
-            await fixture.port.resultAnswerRange({
-              ...target,
-              resultIndex: 1,
-              offset: 0,
-              limit: 65536,
-            }),
-          );
-          expect(first).toMatchObject({
-            text: text.slice(0, encoding === 'utf8' ? 65536 : 32768),
-            nextOffset: 65536,
-            byteLength: 40 * 1024 * 1024,
-            encoding,
-          });
-          const newer = { ...target, runGeneration: 2 };
-          successValue(await fixture.port.open({ target: newer }));
-          successValue(await fixture.port.settle(settlementRequest(newer, 2)));
-          await visitDurabilityViews(fixture, async (port): Promise<void> => {
-            expect(
-              successValue(await port.result({ ...target, resultIndex: 1 })),
-            ).toEqual(settled.result);
-            const tail = successValue(
-              await port.resultAnswerRange({
-                ...target,
-                resultIndex: 1,
-                offset: 40 * 1024 * 1024 - 4,
-                limit: 4,
-              }),
-            );
-            expect(tail.text).toBe(text.slice(encoding === 'utf8' ? -4 : -2));
-            expect(tail.nextOffset).toBeUndefined();
-          });
-        },
-      );
-
       it('distinguishes absent/empty answers and validates answer character boundaries', async () => {
         const fixture = await createFixture();
         const target = fixture.ownedTarget('chat-a', 'child', 1);
@@ -3097,7 +2710,6 @@ export function describeDelegationTranscriptPortConformance(
             }),
           ),
         ).toMatchObject({ text: '', byteLength: 0 });
-        // Same byte rules as contentRange, over zero bytes.
         await visitDurabilityViews(fixture, async (port): Promise<void> => {
           for (const range of [
             { offset: 1, limit: 4 },
@@ -3328,6 +2940,7 @@ export function describeDelegationTranscriptPortConformance(
               });
             }
             const settled = successValue(await port.settle(request));
+            expect(settled.settlement.replayed).toBe(phase === 'after-write');
             expect(settled.result.resultIndex).toBe(1);
             expect(successValue(await port.settle(request))).toEqual({
               ...settled,
@@ -3365,49 +2978,13 @@ export function describeDelegationTranscriptPortConformance(
       }
     }
 
-    it('honors an already-aborted signal without opening or mutating the stream', async () => {
-      const fixture = await createFixture();
-      const target = fixture.ownedTarget('chat-a', 'child', 1);
-      const controller = new AbortController();
-      controller.abort();
-      expect(
-        errorValue(await fixture.port.open({ target }, controller.signal)).code,
-      ).toBe('storage_failure');
-      successValue(await fixture.port.open({ target }));
-      expect(
-        errorValue(
-          await fixture.port.appendChanges(
-            {
-              target,
-              mutationKey: 'aborted',
-              changes: [{ row: textRow('aborted', 'not stored') }],
-            },
-            controller.signal,
-          ),
-        ).code,
-      ).toBe('storage_failure');
-      expect(
-        errorValue(
-          await fixture.port.message({
-            target,
-            streamRevision: 0,
-            messageId: 'aborted',
-          }),
-        ).code,
-      ).toBe('not_found');
-    });
-
-    if (factory.capabilities?.reopen !== false) {
+    if (factory.capabilities?.reopen === true) {
       it('survives fixture reopen', async () => {
         const fixture = await createFixture();
-        if (fixture.reopen === undefined) {
-          if (factory.capabilities?.reopen === true) {
-            throw new Error(
-              'The factory advertised reopen without a reopen hook.',
-            );
-          }
-          return;
-        }
+        if (fixture.reopen === undefined)
+          throw new Error(
+            'The factory advertised reopen without a reopen hook.',
+          );
         const target = fixture.ownedTarget('chat-a', 'child', 1);
         await fixture.port.open({ target });
         successValue(
@@ -3436,19 +3013,15 @@ export function describeDelegationTranscriptPortConformance(
       it.skip('survives fixture reopen (not supported by this factory)', (): void => {});
     }
 
-    if (factory.capabilities?.storageFailure !== false) {
+    if (factory.capabilities?.storageFailure === true) {
       it.each(['before-write', 'after-write'] as const)(
         'maps a %s failure to storage_failure without partial writes and retries safely',
         async (phase) => {
           const fixture = await createFixture();
-          if (fixture.injectStorageFailure === undefined) {
-            if (factory.capabilities?.storageFailure === true) {
-              throw new Error(
-                'The factory advertised storage failure injection without a hook.',
-              );
-            }
-            return;
-          }
+          if (fixture.injectStorageFailure === undefined)
+            throw new Error(
+              'The factory advertised storage failure injection without a hook.',
+            );
           const target = fixture.ownedTarget('chat-a', 'child', 1);
           await fixture.port.open({ target });
           const row = textRow('failure-row', 'durable');

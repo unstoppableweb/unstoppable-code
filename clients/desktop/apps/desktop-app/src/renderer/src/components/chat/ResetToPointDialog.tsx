@@ -14,8 +14,6 @@ export function ResetToPointDialog({
 }: ResetToPointDialogProps): JSX.Element {
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  // Main already recorded that failure's IPC call, so the dialog does not
-  // record it again. Reset with `error`.
   const [errorRecorded, setErrorRecorded] = useState(false);
 
   const handleConfirm = async (): Promise<void> => {
@@ -41,8 +39,6 @@ export function ResetToPointDialog({
     onCancel();
   };
 
-  // Effect Events may only be called from Effects, so the buttons take the
-  // plain handlers and only the keydown listener goes through this.
   const handleKeyDown = useEffectEvent((event: KeyboardEvent): void => {
     if (event.key === 'Enter' && (event.metaKey || event.ctrlKey)) {
       event.preventDefault();
@@ -58,9 +54,6 @@ export function ResetToPointDialog({
     return (): void => {
       window.removeEventListener('keydown', handler);
     };
-    // Escape belongs to the dialog. handleKeyDown is useEffectEvent-stable;
-    // React's exhaustive-deps rule does not require it in deps, and listing it
-    // would falsely imply the effect should re-register on changes.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 

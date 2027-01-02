@@ -1,9 +1,3 @@
-/**
- * Delta-journal plumbing the chat state repository applies to every scope:
- * the backend's journal settings from the repository's options, and the
- * content-free session diagnostics it records. Pure; the repository owns
- * every effect.
- */
 import type { ChatStateV2BackendOptions } from './chat-state-v2-backend';
 import type {
   ChatScopeKey,
@@ -11,7 +5,6 @@ import type {
 } from './chat-state-contracts';
 import type { DeltaJournalDiagnostic } from '../../storage/chat-delta-journal/writer';
 
-/** The repository options that tune a scope's delta journal. */
 export interface DeltaJournalRepositorySettings {
   deltaJournalCheckpointBytes?: number;
   deltaJournalIncrementalStreamMetadata?: boolean;
@@ -42,7 +35,6 @@ export function deltaJournalBackendOptions(
   };
 }
 
-/** A promotion or demotion outcome, as a session-events storage record. */
 export function deltaJournalLifecycleDiagnostic(
   scope: ChatScopeKey,
   kind: ChatStateStorageDiagnostic['kind'],
@@ -56,7 +48,6 @@ export function deltaJournalLifecycleDiagnostic(
   };
 }
 
-/** A writer diagnostic, as a session-events storage record. */
 export function deltaJournalWriterDiagnostic(
   scope: ChatScopeKey,
   diagnostic: DeltaJournalDiagnostic,

@@ -15,7 +15,6 @@ function imageName(image: string): string | undefined {
   return image.split(/[\\/]/).pop()?.toLowerCase();
 }
 
-/** A successful exit alone is insufficient: every row and the final count are framed. */
 export function parseWindowsColdObservation(
   stdout: string,
 ): readonly NativeColdProcess[] {
@@ -221,7 +220,6 @@ export async function observeWindowsColdProcesses(
   return rows;
 }
 
-/** Target-only qualification, never whole-host admission. */
 export async function observeWindowsColdProcess(
   helperPath: string,
   pid: number,

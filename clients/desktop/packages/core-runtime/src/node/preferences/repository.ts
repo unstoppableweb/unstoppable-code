@@ -25,6 +25,7 @@ import {
 import {
   documentEnablementChain,
   documentGeneration,
+  isPreferencesCopyCurrent,
   readPreferencesGeneration,
   writePreferencesGeneration,
   nextPreferencesGeneration,
@@ -61,80 +62,34 @@ export type PreferencesGenerationStamp =
   | 'stopped';
 
 export interface PreferencesRepositoryHooks<T> {
-  /** Host durability prerequisites, before folder or generation bookkeeping. */
   beforeSave?(
     change: PreferencesChange<T>,
     document: PreferencesDocument,
   ): Promise<void>;
-  /** Recovery failed and latched; after the latch and load error are set. */
   onRecoveryLatched?(details: PreferencesLoadError): void;
-  /** Recovery restored last-good over the primary; before the load error is set. */
   onRecovered?(restored: T): void;
-  /**
-   * A read no longer serves a restore it could not write (`readMayRecover`),
-   * so what readers were served is proven or settled otherwise.
-   */
   onProvisionalResolved?(): void;
-  /** Called synchronously when a save starts (its record write is in flight); returns a promise settling with `save`. */
   trackSave?(save: Promise<void>, change: PreferencesChange<T>): Promise<void>;
-  /** Inside the save, when main's install has an unknown outcome, before the save rejects. */
   onSaveOutcomeUnknown?(change: PreferencesChange<T>): void;
-  /** Inside the save, after main is durable, before the save resolves. */
   onSaveDurable?(change: PreferencesChange<T>): void;
-  /** In the queue after the save, before the last-good refresh is scheduled. */
   afterSave?(change: PreferencesChange<T>): Promise<void>;
-  /** In the queue after the refresh is scheduled, before the caller's observer. */
   onCommitted?(committed: T): void;
 }
 
 export interface PreferencesRepositoryOptions<T extends object> {
-  /** Resolved at the start of every operation: the injected root. */
   readonly document: () => PreferencesDocument;
   readonly codec: PreferencesCodec<T>;
   readonly hooks?: PreferencesRepositoryHooks<T>;
   readonly log: PreferencesLog;
-  /** The envelope version saves write; a readable version (T23). */
   readonly writeVersion?: number;
-  /**
-   * The envelope version last-good is refreshed at, no newer than
-   * `writeVersion`; defaults to it (CAN-8422). Older builds that can't read the
-   * primary's version still serve a last-good they can read.
-   */
   readonly lastGoodWriteVersion?: number;
-  /**
-   * Persist `lastEnablementAwareGeneration` and `enablementChainSinceGeneration`
-   * in the envelope. Defaults to true when `codec.defaults` defines
-   * `disabledPipelineIds`.
-   */
   readonly trackEnablementChain?: boolean;
-  /**
-   * Whether a read may write the restore it finds due now. The daemon says
-   * no until its write latch admits writes, while another process may still
-   * write the family (CAN-8592). Such a read serves the last-good it would
-   * restore, in memory, with no backup, prune, primary or load error, and
-   * marks it provisional (`readServed`), never authority; a restore that is
-   * refused latches as before, which writes nothing. Saves never ask.
-   * Defaults to yes.
-   */
   readonly readMayRecover?: () => boolean;
-  /**
-   * Optional fence checked before every local preferences write (`update` and
-   * `stampGeneration`). When an external writer (such as a daemon global
-   * approval mutation) has an uncertain in-flight outcome, throwing here
-   * prevents local saves from reading or overwriting `preferences.json` until
-   * that external mutation settles.
-   */
   readonly assertExternalWritesSettled?: () => void;
 }
 
-/**
- * What a read served, judged inside that read (CAN-8592): `read`, a document
- * it accepted or restored; `missing`, defaults with neither file; `pending`,
- * a fallback, latched or provisional, that proves nothing.
- */
 export type PreferencesReadOutcome = 'read' | 'missing' | 'pending';
 
-/** A read as served: `provisional` when it is a restore not yet written. */
 export interface PreferencesServedRead<T> {
   readonly preferences: T;
   readonly provisional: boolean;
@@ -151,18 +106,12 @@ export type StoredPreferencesPayloadRead =
     };
 
 export interface PreferencesRepository<T extends object> {
-  /** The stored payload as written, no queue, no recovery, no refresh wait. */
   readStoredPayload(): Promise<StoredPreferencesPayloadRead>;
   read(view: PreferencesReadView): Promise<T>;
-  /** `read`, with whether it served a restore not yet written. */
   readServed(view: PreferencesReadView): Promise<PreferencesServedRead<T>>;
   readAuthority(options?: {
     readonly includeServed?: boolean;
   }): Promise<PreferencesAuthorityRead<T>>;
-  /**
-   * Read the current `preferences.json` generation and enablement-chain state
-   * without running recovery writes (CAN-8244 phase 01h3).
-   */
   readEnablementSnapshot(): Promise<PreferencesEnablementSnapshot>;
   hasPersistedState(): Promise<boolean>;
   update(
@@ -172,51 +121,29 @@ export interface PreferencesRepository<T extends object> {
   stampGeneration(
     isStopped?: () => boolean,
   ): Promise<PreferencesGenerationStamp>;
-  /**
-   * Serializes an external preferences write (such as a daemon-routed global
-   * approval rule mutation) on the repository's own mutation queue and waits
-   * for any in-flight last-good refreshes before running, so background
-   * generation stamps or recovery writes cannot interleave with or overwrite
-   * the external commit. Provides an unqueued authority reader valid inside
-   * the held queue slot.
-   */
   runSerialized<R>(
     operation: (
       readAuthorityDirect: (options?: {
         includeServed?: boolean;
       }) => Promise<PreferencesAuthorityRead<T>>,
       readCurrentDirect?: () => Promise<T>,
-      /**
-       * Where reads serve a cached copy (the daemon client), adopts the
-       * stored document before the slot releases; absent in process, where
-       * every read is from the file. Resolves false while saves queued over
-       * it are served instead. `readOnly`: a re-read after no new commit.
-       */
       adoptCommittedDirect?: (options?: {
         readOnly?: boolean;
       }) => Promise<boolean>,
     ) => Promise<R>,
   ): Promise<R>;
   flush(): Promise<void>;
-  /** The queue's current tail. */
   idle(): Promise<void>;
   isRecoveryLatched(): boolean;
   peekLoadError(): PreferencesLoadError | null;
   acknowledgeLoadError(): void;
   migrationTimestamp(): string;
-  /** Clears latches, the load error and migration timestamps. Not the queue or refreshes. */
   resetForTests(): void;
 }
 
-/** The repository itself, as its composing host holds it. */
 export interface PreferencesOwnerRepository<
   T extends object,
 > extends PreferencesRepository<T> {
-  /**
-   * Rewrites a last-good left at another envelope version, at the generation
-   * record's generation, at `lastGoodWriteVersion` with every other field as
-   * stored (CAN-8422). Resolves whether it scheduled the rewrite.
-   */
   refreshLastGoodVersion(): Promise<boolean>;
 }
 
@@ -263,22 +190,15 @@ export function createPreferencesRepository<T extends object>(
     enablementChainSinceGeneration?: number;
     preferences: T;
   }
-  /**
-   * Preferences as read for a save, with the generation they were stored at;
-   * null when main's `generation` is not a valid one.
-   */
   interface StoredPreferences {
     preferences: T;
     generation: number | null;
     persisted: boolean;
     lastEnablementAwareGeneration: number | null;
     enablementChainSinceGeneration: number | null;
-    /** A restore served in memory that `readMayRecover` kept from writing. */
     provisional?: true;
-    /** Defaults served because the read found neither file. */
     absent?: true;
   }
-  /** Documents whose latest read served a provisional restore. */
   const provisionalDocuments = new Set<string>();
 
   interface LastGoodPreferences extends StoredPreferences {
@@ -432,7 +352,6 @@ export function createPreferencesRepository<T extends object>(
     try {
       const parsed: unknown = JSON.parse(raw);
       const preferences = normalizeParsedPreferencesFile(parsed);
-      // Unknown generation: it could look current, or legacy, when it is not.
       const generation = isRecord(parsed) ? documentGeneration(parsed) : null;
       if (!preferences || generation === null) {
         return { status: 'unreadable' };
@@ -457,12 +376,6 @@ export function createPreferencesRepository<T extends object>(
     }
   }
 
-  /**
-   * Restores a supported last-good file, or latches failed recovery for this
-   * process. A supported last-good remains the in-memory display fallback either
-   * way, named by `restoredFromPath`; it never becomes authority. Unusable
-   * last-good falls back to defaults and is not named.
-   */
   async function recoverOrServeFallback(
     document: PreferencesDocument,
     error: PreferencesLoadError,
@@ -487,7 +400,6 @@ export function createPreferencesRepository<T extends object>(
         failure instanceof PreferencesRecoveryRequiredError
           ? failure.details
           : { ...error, backupPath: undefined };
-      // Latched, so this generation never reaches a save.
       if (lastGood.status !== 'ok') {
         recordFailedPreferencesRecovery(details);
         return {
@@ -512,33 +424,6 @@ export function createPreferencesRepository<T extends object>(
     }
   }
 
-  /**
-   * Last-good is current only when the generation record proves it: a save
-   * whose refresh failed or was lost leaves last-good behind the record, and
-   * restoring it would undo that save (Mike, CAN-4469 O5 and Q3). An unreadable
-   * record proves nothing, so recovery is refused.
-   *
-   * With no record file, a profile whose last-good and main carry no generation
-   * was saved only by builds before CAN-5154, and its last-good stays the
-   * starting point until a save writes the record (Mike, 2026-10-31). Saves
-   * write generation 1 or more, so a generation means a record was written and
-   * lost: refused. So is an invalid one, which may hide a generation.
-   */
-  async function isLastGoodCurrent(
-    document: PreferencesDocument,
-    lastGood: LastGoodPreferences,
-    parsedMain: unknown,
-  ): Promise<boolean> {
-    const recorded = await readPreferencesGeneration(document);
-    if (recorded.status === 'ok')
-      return lastGood.generation >= recorded.generation;
-    return (
-      recorded.status === 'absent' &&
-      lastGood.generation === 0 &&
-      !(isRecord(parsedMain) && documentGeneration(parsedMain) !== 0)
-    );
-  }
-
   async function recoverPreferencesFile(
     document: PreferencesDocument,
     error: PreferencesLoadError,
@@ -547,7 +432,6 @@ export function createPreferencesRepository<T extends object>(
     lastGood: LastGoodPreferencesRead,
     mayWrite: boolean,
   ): Promise<StoredPreferences> {
-    // Unreadable bytes and newer formats are not evidence we may replace.
     if (
       lastGood.status !== 'ok' ||
       error.reason === 'version' ||
@@ -558,14 +442,19 @@ export function createPreferencesRepository<T extends object>(
         backupPath: undefined,
       });
     }
-    if (!(await isLastGoodCurrent(document, lastGood, parsedContent))) {
+    if (
+      !(await isPreferencesCopyCurrent(
+        document,
+        lastGood.generation,
+        parsedContent,
+      ))
+    ) {
       throw new PreferencesRecoveryRequiredError({
         ...error,
         backupPath: undefined,
         message: `${error.message} The last known good preferences may be older than the latest save, so they were not restored.`,
       });
     }
-    // Due but not admitted: served as restored, written by a later read or save.
     if (!mayWrite)
       return {
         preferences: lastGood.preferences,
@@ -611,8 +500,6 @@ export function createPreferencesRepository<T extends object>(
         message: `Automatic preferences recovery failed: ${getErrorMessage(failure)}`,
       });
     }
-    // The source is already good. Rewriting it adds a destructive failure stage.
-    // Its own notice tells readers to re-read, so no provisional one follows.
     provisionalDocuments.delete(document.key);
     hooks.onRecovered?.(lastGood.preferences);
     loadError = recoveryError;
@@ -625,10 +512,6 @@ export function createPreferencesRepository<T extends object>(
     };
   }
 
-  /**
-   * The supported last-good (or latched) fallback `readPreferencesFile()` serves,
-   * read without recovery or writes. Never authority.
-   */
   async function readServedPreferencesFallback(
     document: PreferencesDocument,
   ): Promise<T> {
@@ -642,10 +525,6 @@ export function createPreferencesRepository<T extends object>(
     );
   }
 
-  /**
-   * Tracks whether the document's latest read served a provisional restore.
-   * Readers are told to re-read when one no longer does, whatever replaced it.
-   */
   async function readStoredPreferences(
     document: PreferencesDocument,
     validation: PreferencesReadView,
@@ -741,8 +620,6 @@ export function createPreferencesRepository<T extends object>(
             backupPath: undefined,
           });
         }
-        // Both missing: fresh install (Full Access, no global rules) whatever the
-        // generation record says; it is not existence proof (CAN-4469 T1, Mike).
         return projectRecovery(
           lastGood.status === 'absent' ? { ...fresh, absent: true } : fresh,
         );
@@ -829,11 +706,6 @@ export function createPreferencesRepository<T extends object>(
     };
   }
 
-  /**
-   * A save landed under the record: main carries the recorded generation. A
-   * record whose save failed before main, or that an older build left behind
-   * main, does not count.
-   */
   async function isPreferencesSaveRecorded(
     document: PreferencesDocument,
   ): Promise<boolean> {
@@ -847,11 +719,6 @@ export function createPreferencesRepository<T extends object>(
       return false;
     }
   }
-  /**
-   * Read authority without recovery writes, for decisions that can delete
-   * persisted state. `preferences` is defaults unless authority is `ok`;
-   * `includeServed` adds the served fallback for non-authority settings.
-   */
   async function readAuthorityUnqueued(
     options: { includeServed?: boolean } = {},
   ): Promise<PreferencesAuthorityRead<T>> {
@@ -877,13 +744,10 @@ export function createPreferencesRepository<T extends object>(
           (exists): boolean => !exists,
           (): boolean => false,
         ));
-      // T1: the generation record cannot turn absent into degraded; see
-      // readStoredPreferences.
       return absent && !failedPreferencesRecoveries.has(document.key)
         ? { preferences: codec.defaults, authority: 'absent' }
         : unreadable();
     }
-    // Recovery may have failed while this non-mutating read was in flight.
     if (failedPreferencesRecoveries.has(document.key)) {
       return unreadable();
     }
@@ -895,15 +759,12 @@ export function createPreferencesRepository<T extends object>(
           authority: 'ok',
         };
       }
-    } catch {
-      // Corrupt preferences cannot authorize destructive cleanup.
-    }
+    } catch {}
     return unreadable();
   }
   async function readAuthority(
     options: { includeServed?: boolean } = {},
   ): Promise<PreferencesAuthorityRead<T>> {
-    // Main's durability only; last-good is awaited only where it is read.
     await writePreferencesQueue;
     return readAuthorityUnqueued(options);
   }
@@ -996,10 +857,6 @@ export function createPreferencesRepository<T extends object>(
     return { kind: 'unreadable' };
   }
 
-  /**
-   * Inside the queued read, before the queue moves on: only a queued read
-   * latches, so a latch now is one whose fallback this read served.
-   */
   function readOutcome(
     document: PreferencesDocument,
     provisional: boolean,
@@ -1017,7 +874,6 @@ export function createPreferencesRepository<T extends object>(
       const { preferences, provisional, absent } = await readStoredPreferences(
         document,
         view,
-        // Asked when the read runs: the answer may change while it waits.
         readMayRecover(),
       );
       return {
@@ -1097,7 +953,6 @@ export function createPreferencesRepository<T extends object>(
         }
       : undefined;
     const content = serializePreferencesFile(next, generation, enablementChain);
-    // Last-good is the same confirmed envelope, at its own version.
     const lastGoodContent =
       lastGoodWriteVersion === writeVersion
         ? content
@@ -1133,14 +988,6 @@ export function createPreferencesRepository<T extends object>(
       updateDocument(resolveDocument(), updater, onCommitted),
     );
   }
-  /**
-   * One save of the stored preferences, unless a save already landed under the
-   * record. For a profile without a record, that save writes it and retires the
-   * legacy last-good as a starting point. Queued like any save; rechecked inside
-   * the queue, so a user save that got there first ends it. A latched recovery
-   * refuses it until restart. `isStopped` is checked with no await before the
-   * save is queued; a queued save completes like any save.
-   */
   async function stampGeneration(
     isStopped: () => boolean = (): boolean => false,
   ): Promise<PreferencesGenerationStamp> {
@@ -1154,10 +1001,8 @@ export function createPreferencesRepository<T extends object>(
     let outcome: PreferencesGenerationStamp = 'present';
     try {
       if (await isPreferencesSaveRecorded(document)) return 'present';
-      // Without main or last-good there is no legacy copy; any save records.
       if (!(await hasPersistedDocument(document))) return 'fresh';
       if (isStopped()) return 'stopped';
-      // Queued synchronously: from here quit's flush waits for this save.
       await enqueuePreferencesOperation(() =>
         updateDocument(document, async () => {
           if (await isPreferencesSaveRecorded(document)) return null;
@@ -1166,7 +1011,6 @@ export function createPreferencesRepository<T extends object>(
         }),
       );
     } catch (error) {
-      // Another owner keeps the row; a retry can't write it either.
       if (error instanceof StorageRowOwnerError) return 'refused';
       return error instanceof PreferencesRecoveryRequiredError
         ? 'degraded'
@@ -1174,13 +1018,6 @@ export function createPreferencesRepository<T extends object>(
     }
     return outcome;
   }
-  /**
-   * A profile last saved before last-good took its own version keeps a
-   * last-good at the saves' version until the next save; this brings it to
-   * `lastGoodWriteVersion` without one. Queued like a save and after its
-   * refresh lands, so it never rewrites bytes a newer refresh replaces; only a
-   * last-good at the record's own generation is the confirmed state.
-   */
   async function refreshLastGoodVersion(): Promise<boolean> {
     if (lastGoodWriteVersion === writeVersion) return false;
     const document = resolveDocument();
@@ -1189,8 +1026,6 @@ export function createPreferencesRepository<T extends object>(
       await refresher.wait(document);
       let lastGood: unknown;
       try {
-        // As stored: a read overlay, such as journaled denials, is not part
-        // of the confirmed state the rewrite keeps.
         lastGood = JSON.parse(
           await (document.readStoredText
             ? document.readStoredText('lastGood')
@@ -1220,10 +1055,6 @@ export function createPreferencesRepository<T extends object>(
       return true;
     });
   }
-  /**
-   * Waits for queued saves and the last-good refreshes they started, again for
-   * saves queued meanwhile. Bounded, so a steady writer cannot hold quit open.
-   */
   async function flush(): Promise<void> {
     for (let round = 0; round < 5; round += 1) {
       const queue = writePreferencesQueue;

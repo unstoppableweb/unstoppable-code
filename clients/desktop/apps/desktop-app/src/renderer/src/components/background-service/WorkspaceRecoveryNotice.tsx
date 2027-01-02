@@ -6,7 +6,11 @@ import {
 } from '@canopy/ui-app/worktree-discard';
 import type { W5RecoveryStatus } from '@canopy/protocol/remote-control/shell';
 import { backgroundServiceRepairCommand } from '@canopy/ui-shared/lib';
-import { useCanopyClient, useCapabilities } from '@canopy/app-state';
+import {
+  reuseEqualValue,
+  useCanopyClient,
+  useCapabilities,
+} from '@canopy/app-state';
 import { formatBrandText } from '@/lib/brand';
 import { useRemoteControlStore } from '@/stores/remoteControlStore';
 import { useRecoveryShellSnapshotStore } from '@/stores/recoveryShellSnapshotStore';
@@ -22,8 +26,6 @@ export function WorkspaceRecoveryNotice(): JSX.Element | null {
     remoteContext.mode === 'remote' ? remoteContext.deviceId : null;
   const capabilities = useCapabilities();
   const client = useCanopyClient();
-  // Keep dismissal across notice remounts for this CanopyClient only; renderer
-  // reload or app relaunch must restore access to Restart for recovery.
   const dismissalStore = useMemo(
     () => getWorkspaceRecoveryDismissalStore(client, remoteDeviceId),
     [client, remoteDeviceId],
@@ -62,9 +64,8 @@ export function WorkspaceRecoveryNotice(): JSX.Element | null {
       inFlight = true;
       try {
         const next = await api.getStatus();
-        if (active) setStatus(next);
+        if (active) setStatus((previous) => reuseEqualValue(previous, next));
       } catch {
-        /* Background service failures have their own notice. */
       } finally {
         inFlight = false;
       }

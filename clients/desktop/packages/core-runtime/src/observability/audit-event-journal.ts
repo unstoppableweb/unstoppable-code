@@ -1,9 +1,7 @@
 import type { ObservabilityAuditOverview } from '@canopy/protocol/canopy-core';
 
-/** One audit entry as the stream sends it. */
 type AgentAuditEntry = ObservabilityAuditOverview['recentEntries'][number];
 
-/** Audit changes since a cursor, or why the caller must start again. */
 export type AuditJournalReplay =
   | { kind: 'changes'; items: AuditJournalItem[] }
   | { kind: 'overview'; sequence: number }
@@ -14,11 +12,6 @@ export type AuditJournalItem =
   | { sequence: number; kind: 'retention'; retentionDays: number }
   | { sequence: number; kind: 'overview' };
 
-/**
- * The audit changes an ingest host publishes. `AgentObservabilityUpdateEvent`
- * is one; a core that journals changes published to it sends the same shape
- * without provider usage.
- */
 export type AuditFeedEvent =
   | { type: 'snapshot'; snapshot: { readonly retentionDays: number } }
   | { type: 'entries'; entries: AgentAuditEntry[] }
@@ -32,17 +25,6 @@ export interface AuditEventFeed {
 
 const DEFAULT_CAPACITY = 1_000;
 
-/**
- * Numbers every audit change one ingest host publishes, so a client that
- * reconnects with its last cursor receives each entry that changed since, in
- * its latest state, including terminal states it missed. Usage-overview
- * events are provider account state and are not journaled.
- *
- * The epoch names this journal; a cursor from another epoch cannot resume.
- * An overview (a purge, a retention change or a restart of the ingest) or an
- * evicted entry raises the floor, and a cursor below it resumes from a fresh
- * overview instead of a partial replay.
- */
 export class AuditEventJournal {
   readonly epoch: string;
   private sequence = 0;
@@ -70,7 +52,6 @@ export class AuditEventJournal {
     return this.sequence;
   }
 
-  /** Listens for each journaled change, in sequence order. */
   listen(listener: (item: AuditJournalItem) => void): () => void {
     this.listeners.add(listener);
     return (): void => {
@@ -172,9 +153,7 @@ export class AuditEventJournal {
     for (const listener of Array.from(this.listeners)) {
       try {
         listener(item);
-      } catch {
-        // One failing stream must not stop the ingest's other listeners.
-      }
+      } catch {}
     }
   }
 }

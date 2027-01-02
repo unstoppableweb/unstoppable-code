@@ -13,19 +13,13 @@ export interface EmptyTrashItem {
 export interface EmptyTrashDialogProps {
   readonly items: readonly EmptyTrashItem[];
   readonly summary?: ReactNode;
-  /** Quiet rows retain a supporting hierarchy alongside disk-size metadata. */
   readonly itemTone?: 'default' | 'quiet';
-  /** Workspace targets include every child chat and its retained history. */
   readonly includesWorkspaces?: boolean;
   readonly onCancel: () => void;
   readonly onConfirm: () => void;
   readonly busy?: boolean;
 }
 
-/**
- * The shared destructive confirmation with the items it deletes listed under
- * the sentence: focus starts on Cancel and the dialog cannot close while busy.
- */
 export function EmptyTrashDialog({
   items,
   summary,

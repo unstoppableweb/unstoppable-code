@@ -13,25 +13,9 @@ export type { TrendColorScheme };
 
 interface HeadlineCardsProps {
   cards: readonly TelemetryHeadlineCard[];
-  /**
-   * Per-key tooltip copy that overrides {@link CARD_DESCRIPTIONS}. Surfaces with
-   * a different audience (e.g. the individual public profile vs. a team) pass
-   * their own phrasing here; omitted keys fall back to the team-focused default.
-   */
   descriptions?: Record<string, string>;
-  /**
-   * Trend-chip color semantics. Defaults to `'cost'` so the shared team/org
-   * dashboards keep their attention-on-rising-cost signal; the public profile
-   * opts into `'flex'` for its more-is-better framing.
-   */
   trendColorScheme?: TrendColorScheme;
-  /**
-   * Per-key display overrides for cards that aren't a period-over-period
-   * metric (e.g. an estimate's "Saved" tile): a preformatted value, a value
-   * tone, and a caption that replaces the trend chip.
-   */
   cardDetails?: Record<string, HeadlineCardDetail>;
-  /** Grid test id; defaults to `usage-headline-cards`. */
   testId?: string;
 }
 
@@ -41,11 +25,6 @@ export interface HeadlineCardDetail {
   caption?: ReactNode;
 }
 
-/**
- * Plain-language explanation per card key, surfaced via an info tooltip on the
- * card header. Keyed by the stable `TelemetryHeadlineCard.key`; cards without an
- * entry render no tooltip.
- */
 const CARD_DESCRIPTIONS: Record<string, string> = {
   totalCostUsd:
     'Standard list-price cost of all AI interactions in this period.',
@@ -53,8 +32,6 @@ const CARD_DESCRIPTIONS: Record<string, string> = {
     'Estimated cost of the provider subscriptions your team used, amortized across this period.',
   savingsUsd:
     'Observed usage minus subscription cost — the estimated savings from using subscriptions instead of paying list price.',
-  autoRoutingSavingsUsd:
-    'What model routing saved by picking a cheaper model when it could, compared with always using your usual model. The small cost of picking is already taken out.',
   totalTokens: 'Total input and output tokens across all agent turns.',
   turns:
     'Agent turns completed — each turn is one prompt and the agent’s response.',
@@ -65,7 +42,6 @@ const CARD_DESCRIPTIONS: Record<string, string> = {
   pullRequests: 'Pull requests opened in this period.',
 };
 
-/** Grid of headline metric cards, each with a period-over-period trend chip. */
 export function HeadlineCards({
   cards,
   descriptions,
@@ -104,8 +80,6 @@ export function HeadlineCards({
                     size="compact"
                     iconOnly
                     aria-label={`What does ${card.label} mean?`}
-                    // The 28px circle overhangs the 16px label line rather
-                    // than growing the card's header.
                     className="-m-1.5"
                     data-testid={`usage-card-${card.key}-info`}
                   >
@@ -115,7 +89,7 @@ export function HeadlineCards({
               )}
             </div>
             <p
-              className={`pt-1 text-2xl font-semibold ${
+              className={`pt-1 text-2xl font-medium ${
                 detail?.tone === 'success' ? 'fg-success' : 'fg-primary'
               }`}
               data-testid={`usage-card-${card.key}-value`}
@@ -139,12 +113,6 @@ export function HeadlineCards({
   );
 }
 
-/**
- * Plain sample cards: the six every usage summary shows, each with a prior
- * value so its trend line holds the loaded card's height. A range with
- * attributed subscription accounts adds three billing cards (nine in all),
- * but only the usage response says so, and nothing cached knows it first.
- */
 const SAMPLE_HEADLINE_CARDS: readonly TelemetryHeadlineCard[] = [
   {
     key: 'totalCostUsd',
@@ -190,10 +158,6 @@ const SAMPLE_HEADLINE_CARDS: readonly TelemetryHeadlineCard[] = [
   },
 ];
 
-/**
- * The headline cards while usage loads: the real cards with sample values
- * inside `Skeleton`, so the loaded grid replaces them in place.
- */
 export function HeadlineCardsSkeleton({
   label = 'Loading statistics',
 }: {

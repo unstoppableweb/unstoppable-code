@@ -1,11 +1,5 @@
+import { ORCHESTRATOR_LABEL } from '@canopy/protocol/ui-labels';
 import { DUPLICATE_WORKFLOW_TO_RUN_AS_YOURS } from '@canopy/ui-shared/components';
-/**
- * A workflow page's schedules (CAN-5782): the automation records that run its
- * pipeline on a time, edited on its Trigger tab. Each is a draft of its
- * stored `worktree_pipeline` action (phase 03's drafts), so a save never
- * regenerates the steps; main enforces who may add, remove or edit one
- * (phase 04).
- */
 import {
   initializeInputValues,
   resolvePipelineTriggerInputs,
@@ -33,7 +27,8 @@ import {
   scheduleBotGroupConflict,
 } from '@canopy/desktop-shared/lib/schedule-bot-group';
 import { workflowBotInputs } from '@canopy/desktop-shared/lib/shared-workflow-inputs';
-import { usageWaitLabel } from '@canopy/desktop-shared/lib/automation-usage-wait';
+import { scheduleWaitLabel } from '@canopy/desktop-shared/lib/automation-memory-hold';
+import { creditsHoldLabel } from '@canopy/desktop-shared/lib/automation-credits-hold';
 import {
   WORKFLOW_SCHEDULE_STOP_TEXT,
   workflowScheduleAgentNotice,
@@ -56,6 +51,7 @@ import {
   type PipelineTriggerScheduleRow,
   type PipelineTriggerSchedules,
   type UnsavedChangesSaveResult,
+  useBotsOn,
 } from '@canopy/ui-app/workflows';
 import { Button, Notice, NoticeButton } from '@canopy/ui-shared/components';
 import { automationTrigger } from '@/lib/workflows/library-projection';
@@ -99,16 +95,18 @@ import {
 } from './useScheduleDrafts';
 import { scheduleRunsIn, type ScheduleRunsIn } from '@/lib/scheduleRunsIn';
 
-// A schedule's model alias that can't run (CAN-5782 follow-up). The row has
-// no model picker, so the fix is the workflow's default, or setting one in
-// its settings when it has none.
-
-export function scheduleInputDefaults(
+function scheduleDeclaredDefaults(
   pipeline: Pipeline | null,
 ): Record<string, string> {
-  return initializeInputValues(
-    resolvePipelineTriggerInputs(pipeline, scheduleInputTrigger(pipeline))
-      .inputDefs,
+  const { inputDefs } = resolvePipelineTriggerInputs(
+    pipeline,
+    scheduleInputTrigger(pipeline),
+  );
+  const values = initializeInputValues(inputDefs);
+  return Object.fromEntries(
+    Object.entries(values).filter(
+      ([name]) => inputDefs[name]?.default !== undefined,
+    ),
   );
 }
 
@@ -122,14 +120,9 @@ function scheduleFormInputs(state: FormState): Record<string, string> {
 
 const USE_WORKFLOW_DEFAULT = "Use the workflow's default";
 
-/**
- * The preferences a run uses: this computer's, then the schedule's own, keyed
- * by trimmed alias id as the executor reads them.
- */
 function runPreferences(
   ...layers: ReadonlyArray<Readonly<Record<string, unknown>> | undefined>
 ): Record<string, unknown> {
-  // Entries, so every alias id is an own key, `__proto__` included.
   const entries: Array<[string, unknown]> = layers.flatMap((layer) =>
     Object.entries(layer ?? {}).flatMap(
       ([aliasId, preference]): Array<[string, unknown]> => {
@@ -141,7 +134,6 @@ function runPreferences(
   return Object.fromEntries(entries);
 }
 
-/** What a schedule row says about a blocked model alias, and its fix. */
 function scheduleModelAliasError(block: ModelAliasBlock): {
   message: string;
   resetAliasId?: string;
@@ -155,7 +147,6 @@ function scheduleModelAliasError(block: ModelAliasBlock): {
     : { message: `${unusable} ${setDefault}` };
 }
 
-/** The model aliases a schedule of `ran` resolves, by trimmed ID. */
 function runAliases(
   ran: Pipeline | null | undefined,
 ): NonNullable<Pipeline['model_aliases']> {
@@ -165,14 +156,12 @@ function runAliases(
   });
 }
 
-/** The plugin collections `ran` declares, by trimmed ID. */
 function runCollectionIds(ran: Pipeline | null | undefined): Set<string> {
   return new Set(
     (ran?.plugin_collections ?? []).map((collection) => collection.id.trim()),
   );
 }
 
-// CAN-8149: which one the agent wrote, from what a run of it keeps now.
 const AGENT_ORIGIN_NOTICE = {
   workflow:
     "An agent created this workflow. Its runs keep the agent's restrictions.",
@@ -190,33 +179,21 @@ const MOVED_SCHEDULE_DRAFT_NOTICE =
 const RECOVERED_SCHEDULE_KEY_PREFIX = 'recovered-schedule-';
 const DELETED_SCHEDULE_DRAFT_NOTICE =
   'This schedule was deleted while it was being saved. Save your edits to create a new schedule.';
-// The Run on field (CAN-6917). Copy beside the strings: these are this
-// surface's reasons, not a UX writing rule.
 const RUN_ON_SAVE_FIRST = 'Save this schedule before choosing where it runs.';
-const RUN_ON_ORCHESTRATOR = 'Orchestrator workflows stay on this computer.';
-/** Shown in a cloud schedule's row, beside when it runs. */
 const RUNS_IN_CLOUD = 'Cloud';
 
-/** A move of one schedule, as the Run on field shows it. */
 interface ScheduleMove {
   readonly busy: boolean;
   readonly error: string | null;
-  /** The move asked where in the cloud it runs. */
   readonly place?: {
     readonly message: string;
     readonly candidates: readonly AutomationCloudDestinationCandidate[];
     readonly value: string | null;
   };
-  /** The move asked for cloud models for steps the cloud can't run. */
   readonly models?: CloudModelPreflightResult;
 }
 
-/**
- * A converted Orchestrator workflow stays on this computer (CAN-6917), as
- * main's ownsOrchestratorPromptPipeline decides; main refuses it either way.
- */
 function isOrchestratorSchedule(activity: ScheduledActivity): boolean {
-  // The stored action: a chat-editable owner shows its chat action instead.
   const { action } = storedAutomationActivity(activity);
   return (
     action.type === 'worktree_pipeline' &&
@@ -226,10 +203,8 @@ function isOrchestratorSchedule(activity: ScheduledActivity): boolean {
   );
 }
 const SAVING_SCHEDULE = 'Saving this schedule…';
-/** Weekdays at 9:00 AM, the schedule a new one starts with. */
 const NEW_SCHEDULE_CRON = '0 9 * * 1-5';
 
-/** The form a new schedule starts with, from another one's values. */
 function newScheduleState(
   info: PipelineInfo,
   from: ScheduledActivity | undefined,
@@ -239,7 +214,6 @@ function newScheduleState(
 ): FormState {
   const scheduleName = name.trim() || info.name;
   if (from !== undefined) {
-    // A copy of the first schedule, as the person's own new record.
     return {
       ...activityToFormState(storedAutomationActivity(from)),
       name: scheduleName,
@@ -251,12 +225,9 @@ function newScheduleState(
     };
   }
   const values = workflowPage?.lastScheduleValues;
-  // Without kept values, the declared input defaults.
   const inputs =
     values?.inputs ??
     (Object.keys(defaults).length > 0 ? { ...defaults } : undefined);
-  // A project-bound schedule keeps its project. Otherwise it runs with no
-  // project when the workflow can; one that can't waits for its project.
   const runsWithoutProject = (info.scopes ?? ['global']).includes('global');
   const target =
     values?.target ??
@@ -299,23 +270,11 @@ function newScheduleState(
 }
 
 export interface WorkflowSchedulesSaveOptions {
-  /**
-   * The name and pipeline the pipeline save just stored, which a Raw YAML
-   * edit sets without the editor having rendered them yet.
-   */
   readonly savedName?: string;
   readonly savedPipeline?: Pipeline;
-  /**
-   * The page's own check, run right before each schedule is written, on the
-   * drafts as they are then: a refusal stops the save with it.
-   */
   readonly check?: () => UnsavedChangesSaveResult | null;
 }
 
-/**
- * What a schedules Save came to. `onSchedule` marks a failure whose message
- * the refused schedule shows itself (CAN-8559), so the page doesn't repeat it.
- */
 export type WorkflowSchedulesSaveResult =
   | { readonly ok: true }
   | {
@@ -325,120 +284,60 @@ export type WorkflowSchedulesSaveResult =
     };
 
 export interface WorkflowSchedulesApi {
-  /**
-   * The pipeline is a user workflow, so it takes schedules: they replace the
-   * Automations section. Read-only workflows keep that list.
-   */
   readonly schedulable: boolean;
   readonly records: readonly ScheduledActivity[];
   readonly dirty: boolean;
   readonly saving: boolean;
-  /** An agent wrote the pipeline and main granted its runs (phase 04). */
   readonly agentGranted: boolean;
-  /**
-   * Saves each changed schedule; one that fails doesn't stop the others,
-   * and the first failure says why, on that schedule.
-   */
   readonly saveAll: (
     options?: WorkflowSchedulesSaveOptions,
   ) => Promise<WorkflowSchedulesSaveResult>;
-  /**
-   * CAN-5782: the inputs, by schedule ID, of each saved schedule Save would
-   * write right after the pipeline, which the pipeline save's schedule check
-   * reads in place of the stored ones.
-   */
   readonly pendingScheduleInputs: (
-    /** The definition the save sends, such as a Raw YAML candidate. */
     candidate?: Pipeline | null,
   ) => Promise<Record<string, Record<string, string>>>;
-  /**
-   * CAN-7401: why Save refuses `candidate` with this workflow's schedules,
-   * edited or not: one would run a grouped Bot entry step in a custom Bot.
-   * It shows the error on that schedule.
-   */
   readonly botGroupRefusal: (
     candidate: Pipeline | null | undefined,
   ) => string | undefined;
   readonly discard: () => void;
   readonly captureDiscardCheck: () => () => boolean;
   readonly triggers: PipelineTriggerSchedules | undefined;
-  /**
-   * Adds a new schedule row on a workflow page, recurring or once (the
-   * Designer's trigger card, CAN-4224); the Trigger tab adds recurring ones.
-   */
   readonly addSchedule: (kind: 'schedule' | 'once') => void;
-  /**
-   * One schedule's form, as the Trigger tab edits it, for the Designer's
-   * trigger Setup (CAN-7836 phase 07): its edits go to the same draft and
-   * save with the page.
-   */
   readonly scheduleForm: (key: string) =>
     | {
         readonly state: FormState;
         readonly saving: boolean;
         readonly change: (next: FormState) => void;
-        /** Where it runs, and a cloud schedule's zone once its record loads. */
         readonly runsIn: ScheduleRunsIn;
       }
     | undefined;
-  /**
-   * The run values of the first schedule, else the ones the workflow kept
-   * from its last (phase 08): what the steps' `inputs.*` stand for.
-   */
   readonly firstScheduleInputs: Readonly<Record<string, string>> | undefined;
   readonly readSavedSchedule: () => {
     snapshots: ReturnType<typeof workflowScheduleDiscardSnapshot>[];
     inputs: Readonly<Record<string, string>> | undefined;
   };
-  /**
-   * CAN-7186: the run values of the first schedule as edited, which Save
-   * stores, else `firstScheduleInputs`.
-   */
-  readonly editedFirstScheduleInputs:
-    | Readonly<Record<string, string>>
-    | undefined;
-  /**
-   * CAN-7186: the plugin collections each schedule keeps its own
-   * preferences for, as edited, by collection id: their runs use those.
-   */
+  readonly editedSendAsInputs: Readonly<Record<string, string>> | undefined;
+  readonly hasSendAsSchedule: boolean;
+  readonly sendAsOverriddenCollections: ReadonlySet<string>;
   readonly editedCollectionOverrides: ReadonlyMap<string, readonly string[]>;
 }
 
 export interface UseWorkflowSchedulesOptions {
   readonly info: PipelineInfo | null;
-  /**
-   * The workflow-page facts the pipeline list carries (phase 04): the
-   * editor's own pipeline info is read from `pipelines:get`, which has none.
-   */
   readonly workflowPage: PipelineWorkflowPageInfo | undefined;
-  /** The workflow's name as saved, which its schedules take (Decision 6). */
   readonly name: string;
-  /** The pipeline as edited, for its inputs and the ones its steps read. */
   readonly pipeline: Pipeline | null;
-  /** The Save candidate's input defaults, used only to check Send as. */
   readonly sendAsPipeline: Pipeline | null;
   readonly automations: AutomationsPageBodyApi;
   readonly pipelines: PipelinesPageListApi;
-  /** The page's Duplicate (phase 04), which opens the copy. */
   readonly onDuplicateWorkflow?: () => void;
-  /**
-   * Opens the page's Delete confirmation (CAN-6065): Remove on the last
-   * schedule of an installed workflow, which can't stay without it.
-   */
   readonly onDeleteWorkflow?: () => void;
-  /** The pipeline has unsaved edits, which a Duplicate wouldn't carry. */
   readonly pipelineDirty: boolean;
-  /** The schedule an opener asked for, shown expanded (phase 07). */
   readonly focusScheduleId?: string;
+  readonly sendAsActivityId?: string;
   readonly createError?: {
     readonly activityId: string;
     readonly message: string;
   };
-  /**
-   * Whether the Trigger section, where the schedule rows' forms are, is on
-   * screen. The shell keeps a visited section mounted, hidden: a hidden
-   * form doesn't scan its cron. Defaults to true.
-   */
   readonly triggerShown?: boolean;
 }
 
@@ -454,9 +353,11 @@ export function useWorkflowSchedules({
   onDeleteWorkflow,
   pipelineDirty,
   focusScheduleId,
+  sendAsActivityId,
   createError,
   triggerShown = true,
 }: UseWorkflowSchedulesOptions): WorkflowSchedulesApi {
+  const botsOn = useBotsOn();
   const projects = useProjectsStore((s) => s.projects);
   const pipelineId = info?.source === 'user' ? info.id : undefined;
   const records = useMemo(
@@ -468,19 +369,15 @@ export function useWorkflowSchedules({
           ),
     [automations.activities, pipelineId],
   );
-  // CAN-5782: every user workflow takes schedules, however it was made.
   const schedulable = pipelineId !== undefined;
-  // The grant is the pipeline's (CAN-6065), so it holds after its first
-  // schedule is removed.
+  const pageOffersTakeover = workflowPage?.agentTakeover !== undefined;
   const agentGranted =
     workflowPage?.agentGranted === true ||
     records.some((record) => record.ownedPipeline?.agentGranted === true);
 
-  // New rows not saved yet, keyed by their own key.
   const [newRows, setNewRows] = useState<readonly ScheduleDraftSource[]>([]);
   const nextKey = useRef(0);
   const rowEditRevisionRef = useRef(0);
-  // Transfer edits made during create and any refusal when the saved row arrives.
   const carriedRef = useRef(
     new Map<
       string,
@@ -490,7 +387,6 @@ export function useWorkflowSchedules({
       }
     >(),
   );
-  // Discard clears drafts, but a create receipt is saved until the list catches up.
   const createdReceiptsRef = useRef(
     new Map<
       string,
@@ -560,11 +456,11 @@ export function useWorkflowSchedules({
       }),
       ...newRows,
     ],
-    // A receipt can arrive while the schedule list still has the same snapshot.
     [awaitingKeys, newRows, records, createError],
   );
   const drafts = useScheduleDrafts({
     sources,
+    reviewedWorkflowText: info?.textChecksum,
     onCreateDeleted: (key, pending) => {
       const replacement = pending && recoveredSchedule(pending);
       setNewRows((rows) =>
@@ -588,9 +484,6 @@ export function useWorkflowSchedules({
       }
       if (pending !== undefined || refusal !== undefined)
         carriedRef.current.set(activity.id, { pending, refusal });
-      // The row stays, read-only, until its record is listed: until then
-      // the page still counts as unsaved and Save can't report its edits
-      // as written.
       awaitingRef.current.set(key, {
         id: activity.id,
         pending: pending !== undefined,
@@ -598,7 +491,6 @@ export function useWorkflowSchedules({
       setAwaitingKeys((keys) => new Set(keys).add(key));
     },
   });
-  // New rows created whose records aren't listed yet.
   const awaitingRef = useRef(
     new Map<string, { id: string; pending: boolean }>(),
   );
@@ -608,8 +500,6 @@ export function useWorkflowSchedules({
     [],
   );
   const { current: currentDrafts } = drafts;
-  // Listed records take their carried edits. An authoritative omission
-  // leaves those edits in a new draft.
   useEffect(() => {
     const listed = (id: string): boolean =>
       records.some((record) => record.id === id);
@@ -670,7 +560,6 @@ export function useWorkflowSchedules({
     records,
     recoveredSchedule,
   ]);
-  // A later open of another schedule on this page expands that one.
   const [focusedId, setFocusedId] = useState(focusScheduleId);
   if (focusScheduleId !== focusedId) {
     setFocusedId(focusScheduleId);
@@ -679,13 +568,10 @@ export function useWorkflowSchedules({
   const [rowError, setRowError] = useState<{
     key: string;
     message: string;
-    /** The model alias "Use the workflow's default" resets. */
     resetAliasId?: string;
   } | null>(null);
 
   const required = useMemo(() => scheduleRequiredInputs(pipeline), [pipeline]);
-  // CAN-7401: a saved Bot schedule's owned workflow takes its Bot as an
-  // input; its Trigger tab shows the Bot picker for it, never the raw id.
   const ownedChatWorkflow = records.some(
     (record) => record.ownedPipeline !== undefined,
   );
@@ -702,16 +588,12 @@ export function useWorkflowSchedules({
     [pipeline],
   );
   const declared = useMemo(() => Object.keys(definitions), [definitions]);
-  // The inputs that show a project or task picker in place of a text box.
   const pickerInputs = useMemo(() => {
     const { inputDefs } = resolvePipelineTriggerInputs(
       pipeline,
       scheduleInputTrigger(pipeline),
     );
     const inferred = inferPipelineInputPickers(pipeline);
-    // A task's place is read from the definition Save writes with the
-    // schedule (a pending Raw YAML edit's), so the picker lists that place's
-    // tasks, not the ones the saved definition named.
     const saving = sendAsPipeline ?? pipeline;
     const savingPlaces = inferPipelineInputPickers(saving);
     const savingDefs = resolvePipelineTriggerInputs(
@@ -731,8 +613,6 @@ export function useWorkflowSchedules({
       const saved = Object.prototype.hasOwnProperty.call(savingDefs, name)
         ? savingDefs[name]
         : undefined;
-      // A task picker lists the tasks of the place its steps post to, while
-      // the definition Save writes still takes the input as a free task id.
       if (
         picker === 'task' &&
         place !== undefined &&
@@ -755,7 +635,6 @@ export function useWorkflowSchedules({
     }
     return inputs;
   }, [pipeline, sendAsPipeline]);
-  // A run resolves a missing input to its declared default.
   const defaults = useMemo(
     () =>
       Object.fromEntries(
@@ -777,11 +656,7 @@ export function useWorkflowSchedules({
     [required],
   );
 
-  // Bumped by Discard, so a save waiting on preferences writes nothing the
-  // person discarded.
   const saveGenerationRef = useRef(0);
-  // A required input left empty under `candidate`, the definition the save
-  // sends, which differs from the loaded one after a Raw YAML edit.
   const missingInputUnder = useCallback(
     (state: FormState, candidate: Pipeline | null | undefined) => {
       if (candidate === undefined || candidate === null)
@@ -795,9 +670,6 @@ export function useWorkflowSchedules({
     },
     [missingInput],
   );
-  // The model preferences this computer stores for the pipeline, which a
-  // run layers under a schedule's own. A failed read checks the schedule's
-  // own choices alone.
   const loadMachinePreferences = useCallback(async (): Promise<
     Readonly<Record<string, unknown>>
   > => {
@@ -815,10 +687,6 @@ export function useWorkflowSchedules({
     }
     return {};
   }, [info]);
-  // Why Save refuses to write this draft for `ran` before it reaches the
-  // form's own checks: a required input left empty, or a model alias it
-  // can't resolve. The pending inputs and the write loop both ask it, so the
-  // check never reads inputs Save won't write (CAN-5782).
   const draftRefusal = useCallback(
     (
       state: FormState,
@@ -829,8 +697,6 @@ export function useWorkflowSchedules({
       const missing = missingInputUnder(state, ran);
       if (missing !== undefined)
         return { message: `Fill in ${missing} for this schedule.` };
-      // A cloud run takes only the workflow's defaults, never these
-      // preferences (CAN-6917): its models are checked when it moves.
       const aliases = runAliases(ran);
       if (aliases.length === 0 || runsInCloud) return undefined;
       const block = findModelAliasBlock(
@@ -842,12 +708,6 @@ export function useWorkflowSchedules({
     },
     [missingInputUnder],
   );
-  // CAN-7401: Save's one check that no schedule of this workflow would run
-  // a grouped Bot entry step in a custom Bot, against the definition it
-  // saves. Every schedule counts, edited or not: a Raw YAML edit that adds a
-  // group leaves the schedules' drafts clean. A clean draft's form is its
-  // stored inputs. Main checks the same rule at the pipeline save and at
-  // each schedule write.
   const botGroupRefusal = useCallback(
     (candidate: Pipeline | null | undefined): string | undefined => {
       const ran = candidate ?? pipeline;
@@ -883,9 +743,6 @@ export function useWorkflowSchedules({
         )
           continue;
         const state = drafts.latest(draft.key);
-        // A draft Save won't write (refused above, or a form its write
-        // rejects, such as an invalid cron) keeps its stored inputs for the
-        // check: they stay what the schedule runs with.
         if (
           state === undefined ||
           draftRefusal(
@@ -918,7 +775,6 @@ export function useWorkflowSchedules({
       const generation = saveGenerationRef.current;
       const startingKeys = new Set(drafts.current().map((draft) => draft.key));
       setRowError(null);
-      // The pipeline the schedules run.
       const ran = savedPipeline ?? pipeline;
       let stored: Readonly<Record<string, unknown>> | undefined;
       const storedPreferences = async (): Promise<
@@ -927,10 +783,6 @@ export function useWorkflowSchedules({
         stored ??= await loadMachinePreferences();
         return stored;
       };
-      // A draft that fails doesn't stop the others: each one the pipeline
-      // save's schedule check read is still written (CAN-5782). The first
-      // failure is shown on its schedule and returned once the rest are
-      // written.
       let firstFailure: WorkflowSchedulesSaveResult | undefined;
       const failed = new Set<string>();
       const fail = (
@@ -941,8 +793,6 @@ export function useWorkflowSchedules({
         failed.add(key);
         if (firstFailure !== undefined) return;
         if (rowError) setRowError({ key, ...rowError });
-        // The schedule shows `rowError`, or the error its own save left. A
-        // schedule removed meanwhile shows nothing, so the page reports it.
         const draft = drafts.current().find((entry) => entry.key === key);
         if (draft === undefined) {
           firstFailure = result;
@@ -955,18 +805,17 @@ export function useWorkflowSchedules({
             : result;
         setExpandedKey(key);
       };
-      // Read the drafts as they are now, again after each pass: a schedule
-      // edited while the pipeline saved is saved too, never skipped.
       for (let pass = 0; pass < 3; pass += 1) {
-        const pending = drafts.current().filter(
-          (draft) =>
-            (draft.dirty || draft.activity === null) &&
-            !createdReceiptsRef.current.has(draft.key) &&
-            // Recreating a deleted schedule takes a separate Save.
-            (!draft.key.startsWith(RECOVERED_SCHEDULE_KEY_PREFIX) ||
-              startingKeys.has(draft.key)) &&
-            !failed.has(draft.key),
-        );
+        const pending = drafts
+          .current()
+          .filter(
+            (draft) =>
+              (draft.dirty || draft.activity === null) &&
+              !createdReceiptsRef.current.has(draft.key) &&
+              (!draft.key.startsWith(RECOVERED_SCHEDULE_KEY_PREFIX) ||
+                startingKeys.has(draft.key)) &&
+              !failed.has(draft.key),
+          );
         if (pending.length === 0) break;
         for (const draft of pending) {
           if (draft.key.startsWith(MOVED_SCHEDULE_KEY_PREFIX)) {
@@ -976,22 +825,14 @@ export function useWorkflowSchedules({
             });
             continue;
           }
-          // A schedule takes the workflow's name; the Trigger tab never edits
-          // it, so a draft's copy may predate a rename saved just before.
-          // Only the name changes: edits made meanwhile stay.
           if (scheduleName.trim() !== '')
             drafts.setName(draft.key, scheduleName);
-          // Loaded first, so the checks below see the draft that is saved.
           const machine =
             runAliases(ran).length > 0 ? await storedPreferences() : {};
           const state = drafts.latest(draft.key);
           if (state === undefined) continue;
-          // Where it runs is read now, since another window may have moved it.
           const now = drafts.current().find((entry) => entry.key === draft.key);
-          // A saved schedule put back as it was meanwhile has nothing to save.
           if (now?.activity && !now.dirty) continue;
-          // Against the definition just saved, as the pipeline save's
-          // schedule check judged this draft (CAN-5782).
           const refusal = draftRefusal(
             state,
             ran,
@@ -1011,8 +852,6 @@ export function useWorkflowSchedules({
         }
       }
       if (firstFailure !== undefined) return firstFailure;
-      // Edits made during a create live on as its record, which isn't
-      // listed yet: they aren't written.
       const carriedUnlisted = [...awaitingRef.current.values()].some(
         (entry) => entry.pending,
       );
@@ -1054,12 +893,6 @@ export function useWorkflowSchedules({
     setRowError(null);
   }, [discardDrafts, records]);
 
-  /**
-   * Adds a schedule row. `copy` is the Trigger tab's Add: the first
-   * schedule's values as they are. The Designer asks for a kind: a
-   * recurring row always repeats, and a one-time row asks for its own date
-   * and time; neither copies the other kind's timing.
-   */
   const addRow = useCallback(
     (kind: 'copy' | 'schedule' | 'once'): void => {
       if (!info) return;
@@ -1101,19 +934,14 @@ export function useWorkflowSchedules({
   );
   const addRecurring = useCallback((): void => addRow('copy'), [addRow]);
 
-  // Another schedule of this workflow, from a row's stored action: never
-  // the chat action it shows as, which would make a workflow of its own.
   const createActivity = useAutomationsStore((s) => s.createActivity);
   const duplicateSchedule = useCallback(
     async (activity: ScheduledActivity): Promise<void> => {
       const stored = storedAutomationActivity(activity);
       const response = await createActivity({
-        // The saved record's name is the saved workflow's; an unsaved rename
-        // that Discard could undo never reaches a record created now.
         name: activity.name,
         schedule: stored.schedule,
         action: stored.action,
-        // Off, so it never fires on the original's time before it's reviewed.
         enabled: false,
         ...(stored.ifCommand !== undefined
           ? { ifCommand: stored.ifCommand }
@@ -1137,14 +965,9 @@ export function useWorkflowSchedules({
         return;
       }
       try {
-        // Main decides whether this was the last schedule: two removals in
-        // flight can't both think another one keeps the workflow.
         await drafts.remove(draft.key, { keepPipeline: true });
-        // The kept values live on the pipeline, which the list re-reads.
         await pipelines.refresh();
       } catch (error: unknown) {
-        // A refusal (`{ ok: false }`) is thrown with its message; anything
-        // else is recorded.
         if (!(error instanceof Error)) reportClientAppError(error);
         setRowError({
           key: draft.key,
@@ -1158,7 +981,6 @@ export function useWorkflowSchedules({
     [drafts, pipelines],
   );
 
-  // Where each schedule runs (CAN-6917): this computer or the cloud.
   const cloudRuns = usePipelineCloudRuns();
   const moveSchedule = useAutomationsStore((s) => s.moveSchedule);
   const [moves, setMoves] = useState<ReadonlyMap<string, ScheduleMove>>(
@@ -1174,7 +996,6 @@ export function useWorkflowSchedules({
       }),
     [],
   );
-  /** Changes a move, keeping the place or models it asked about. */
   const updateMove = useCallback(
     (id: string, change: Pick<ScheduleMove, 'busy' | 'error'>): void =>
       setMoves((current) => {
@@ -1189,7 +1010,6 @@ export function useWorkflowSchedules({
       id: string,
       request: Omit<AutomationScheduleMoveRequest, 'id'>,
     ): Promise<void> => {
-      // The dialog or picker that asked stays open while it is answered.
       updateMove(id, { busy: true, error: null });
       const response = await moveSchedule({ id, ...request });
       if (response.ok) {
@@ -1211,15 +1031,12 @@ export function useWorkflowSchedules({
               }
             : {
                 busy: false,
-                // Asked again after choosing: main says why (the workflow
-                // or its model rules changed).
                 error: request.models === undefined ? null : response.error,
                 models: response.preflight,
               },
         );
         return;
       }
-      // Refused: the dialog or picker that asked shows why, choices kept.
       updateMove(id, { busy: false, error: response.error });
     },
     [moveSchedule, setMove, updateMove],
@@ -1243,20 +1060,19 @@ export function useWorkflowSchedules({
             busy={moving?.busy === true}
             error={moving?.error ?? null}
             {...(activity !== null && isOrchestratorSchedule(activity)
-              ? { cloudUnavailableReason: RUN_ON_ORCHESTRATOR }
+              ? {
+                  cloudUnavailableReason: `${botsOn ? 'Bot' : ORCHESTRATOR_LABEL} workflows stay on this computer.`,
+                }
               : {})}
             {...(activity === null || draft.dirty
               ? { blockedReason: RUN_ON_SAVE_FIRST }
               : {})}
             onChange={(next): void => {
-              // A move would leave unsaved edits behind.
               if (activity !== null && !draft.dirty)
                 void move(activity.id, { to: next });
             }}
             {...(activity !== null &&
             activity.executionLocation === 'cloud' &&
-            // Held off for models, or never heard back about: moving again
-            // finishes it.
             (activity.cloudSchedule?.enabling === true ||
               activity.cloudSchedule?.scheduleId === undefined) &&
             moving?.models === undefined
@@ -1273,7 +1089,6 @@ export function useWorkflowSchedules({
                     options: place.candidates.map((candidate, index) => ({
                       value: String(index),
                       label: candidate.label,
-                      // Cloud project and task names are user-authored.
                       maskInReplay: true,
                     })),
                     value: place.value,
@@ -1308,8 +1123,6 @@ export function useWorkflowSchedules({
               error={moving?.error ?? null}
               onCancel={(): void => setMove(activity.id, null)}
               onConfirm={(choices): void => {
-                // Bound to the preflight the person chose for: main asks
-                // again if the workflow or model rules changed since.
                 void move(activity.id, {
                   to: 'cloud',
                   models: {
@@ -1323,7 +1136,6 @@ export function useWorkflowSchedules({
           ) : null}
         </>
       );
-      // Saved, and its record not listed yet: nothing to edit here.
       if (isAwaiting(draft.key))
         return <p className="text-xs fg-tertiary">{SAVING_SCHEDULE}</p>;
       const resetAliasId =
@@ -1355,9 +1167,6 @@ export function useWorkflowSchedules({
                     draft.key,
                     {
                       ...latest,
-                      // `reset` overrides a preference this computer stores.
-                      // Every key that reads as this alias goes, so none
-                      // of them outranks the reset.
                       modelAliasPreferences: {
                         ...Object.fromEntries(
                           Object.entries(
@@ -1394,9 +1203,6 @@ export function useWorkflowSchedules({
             if (draft.activity) void duplicateSchedule(draft.activity);
           }}
           onRemove={(): void => {
-            // An installed workflow can't stay without its last schedule,
-            // whose record holds the install: Remove deletes the workflow,
-            // after the page's own confirmation.
             if (
               onDeleteWorkflow !== undefined &&
               draft.activity?.installedFrom?.capabilityPackage !== undefined &&
@@ -1413,6 +1219,7 @@ export function useWorkflowSchedules({
     [
       automations,
       botInputs,
+      botsOn,
       cloudRuns,
       declared,
       drafts,
@@ -1433,10 +1240,7 @@ export function useWorkflowSchedules({
     ],
   );
 
-  // The page's Duplicate copies the saved workflow, never the draft.
   const unsaved = pipelineDirty || drafts.dirty || newRows.length > 0;
-  // Keep the saved draft under its record ID while the temporary row is
-  // visible. Discard drops the temporary row and reveals the saved record.
   const visibleDrafts = useMemo(
     () =>
       drafts.drafts.filter((draft) => {
@@ -1448,7 +1252,6 @@ export function useWorkflowSchedules({
       }),
     [drafts.drafts, newRows],
   );
-  // CAN-10162 R5: whether each schedule a Bot wrote can run on its own.
   const visibleActivities = useMemo(
     () => visibleDrafts.map((draft) => draft.activity),
     [visibleDrafts],
@@ -1473,13 +1276,10 @@ export function useWorkflowSchedules({
             ? { onDuplicate: onDuplicateWorkflow }
             : {}),
         });
-        // The Bot mode notice names the agent's limit and offers Duplicate.
         const agentOrigin =
           botModePreflight.readinessOf(activity).kind === 'needs-mode'
             ? undefined
             : workflowScheduleAgentNotice(activity?.workflowSchedule);
-        // CAN-8150: main projects why its fires are skipped; the stored
-        // switch stays as the person set it.
         const stop =
           activity === null ? undefined : workflowScheduleStop(activity);
         const agentNotice =
@@ -1487,7 +1287,10 @@ export function useWorkflowSchedules({
             <Notice
               intent="neutral"
               data-testid="workflow-schedule-agent-origin"
-              {...(!installed && onDuplicateWorkflow && !unsaved
+              {...(!installed &&
+              !pageOffersTakeover &&
+              onDuplicateWorkflow &&
+              !unsaved
                 ? {
                     actions: (
                       <NoticeButton onClick={onDuplicateWorkflow}>
@@ -1497,18 +1300,26 @@ export function useWorkflowSchedules({
                   }
                 : {})}
             >
-              {installed
+              {installed || pageOffersTakeover
                 ? AGENT_ORIGIN_NOTICE[agentOrigin]
                 : unsaved
                   ? `${AGENT_ORIGIN_NOTICE[agentOrigin]} ${AGENT_ORIGIN_SAVE_FIRST}`
                   : `${AGENT_ORIGIN_NOTICE[agentOrigin]} ${DUPLICATE_WORKFLOW_TO_RUN_AS_YOURS}`}
             </Notice>
           ) : null;
-        // CAN-9815: a routine held by its provider's usage limit.
+        const creditsLabel =
+          activity === null ? undefined : creditsHoldLabel(activity);
         const waitLabel =
-          activity === null ? undefined : usageWaitLabel(activity);
+          activity === null ? undefined : scheduleWaitLabel(activity);
         const waitNotice =
-          waitLabel !== undefined ? (
+          creditsLabel !== undefined ? (
+            <Notice
+              intent="attention"
+              data-testid="workflow-schedule-waiting-for-credits"
+            >
+              {`${creditsLabel}. Scheduled runs start again at their next time once there are credits.`}
+            </Notice>
+          ) : waitLabel !== undefined ? (
             <Notice intent="neutral" data-testid="workflow-schedule-waiting">
               {waitLabel}
             </Notice>
@@ -1572,6 +1383,7 @@ export function useWorkflowSchedules({
       visibleDrafts,
       moves,
       onDuplicateWorkflow,
+      pageOffersTakeover,
       rowError,
       unsaved,
       workflowName,
@@ -1589,8 +1401,6 @@ export function useWorkflowSchedules({
           const activity =
             visibleDrafts.find((draft) => draft.key === row.key)?.activity ??
             null;
-          // CAN-10162 R5: a schedule whose runs would stop stays paused
-          // until the person chooses, in its notice.
           if (next && botModePreflight.holdsTurnOn(row.key, activity)) return;
           botModePreflight.release(row.key);
           toggle(row.key, next);
@@ -1656,8 +1466,6 @@ export function useWorkflowSchedules({
     };
   };
 
-  // CAN-7186: what Save stores, kept by content so a re-render that copies
-  // the drafts unchanged reads nothing again.
   const draftStates = drafts.drafts
     .filter(
       (draft) =>
@@ -1665,31 +1473,71 @@ export function useWorkflowSchedules({
         !draft.key.startsWith(MOVED_SCHEDULE_KEY_PREFIX),
     )
     .map((draft) => draft.state);
+  const sendAsDraft =
+    (sendAsActivityId === undefined
+      ? undefined
+      : drafts.drafts.find((draft) => draft.key === sendAsActivityId)?.state) ??
+    draftStates[0];
+  const sendAsActivity = automations.activities.find((activity) => {
+    if (activity.id !== sendAsActivityId) return false;
+    const { action } = storedAutomationActivity(activity);
+    return (
+      action.type === 'worktree_pipeline' && action.pipelineId === info?.id
+    );
+  });
+  const sendAsAction = sendAsActivity
+    ? storedAutomationActivity(sendAsActivity).action
+    : undefined;
+  const sendAsInputs =
+    sendAsAction?.type === 'worktree_pipeline'
+      ? sendAsAction.inputs
+      : firstScheduleInputs;
+  const focusedCollectionIds =
+    sendAsActivityId === undefined
+      ? []
+      : Object.keys(
+          sendAsDraft !== undefined
+            ? (sendAsDraft.pluginCollectionPreferences ?? {})
+            : sendAsAction?.type === 'worktree_pipeline'
+              ? (sendAsAction.pluginCollectionPreferences ?? {})
+              : {},
+        );
   const editedKey = JSON.stringify([
-    draftStates[0]?.pipelineInputs ?? null,
+    sendAsDraft?.pipelineInputs ?? null,
+    focusedCollectionIds,
     draftStates.map((state) => [
       state.name,
       Object.keys(state.pluginCollectionPreferences ?? {}),
     ]),
   ]);
-  const [edited, setEdited] = useState({ key: editedKey, states: draftStates });
+  const [edited, setEdited] = useState({
+    key: editedKey,
+    states: draftStates,
+    sendAsDraft,
+    focusedCollectionIds,
+  });
   if (edited.key !== editedKey)
-    setEdited({ key: editedKey, states: draftStates });
-  // A schedule's run takes the workflow's declared defaults under the
-  // values it stores, so a draft that clears them reads the defaults.
+    setEdited({
+      key: editedKey,
+      states: draftStates,
+      sendAsDraft,
+      focusedCollectionIds,
+    });
   const declaredDefaults = useMemo(
-    () => scheduleInputDefaults(sendAsPipeline),
+    () => scheduleDeclaredDefaults(sendAsPipeline),
     [sendAsPipeline],
   );
-  const editedFirstScheduleInputs = useMemo(() => {
-    const first = edited.states[0];
+  const editedSendAsInputs = useMemo(() => {
+    const draft = edited.sendAsDraft;
     return {
       ...declaredDefaults,
-      ...(first === undefined
-        ? firstScheduleInputs
-        : scheduleFormInputs(first)),
+      ...(draft === undefined ? sendAsInputs : scheduleFormInputs(draft)),
     };
-  }, [edited, firstScheduleInputs, declaredDefaults]);
+  }, [edited.sendAsDraft, sendAsInputs, declaredDefaults]);
+  const sendAsOverriddenCollections = useMemo(
+    () => new Set(edited.focusedCollectionIds),
+    [edited],
+  );
   const editedCollectionOverrides = useMemo(() => {
     const byCollection = new Map<string, string[]>();
     for (const state of edited.states)
@@ -1706,7 +1554,6 @@ export function useWorkflowSchedules({
       return {
         state: draft.state,
         saving: draft.saving || isAwaiting(key),
-        // Where it runs, unknown while a move between them is in flight.
         runsIn: scheduleRunsIn(
           activity,
           activity !== null && moves.get(activity.id)?.busy === true,
@@ -1735,46 +1582,40 @@ export function useWorkflowSchedules({
     scheduleForm,
     firstScheduleInputs,
     readSavedSchedule,
-    editedFirstScheduleInputs,
+    editedSendAsInputs,
+    hasSendAsSchedule:
+      (sendAsActivityId !== undefined &&
+        (sendAsActivity !== undefined || automations.loading)) ||
+      sendAsDraft !== undefined ||
+      records.length > 0,
     editedCollectionOverrides,
+    sendAsOverriddenCollections,
   };
 }
 
 interface ScheduleBodyProps {
   readonly draft: ScheduleDraft;
-  /** Whether its section is on screen: a hidden form doesn't scan. */
   readonly active: boolean;
-  /** Where it runs: the Run on field (CAN-6917). */
   readonly runOn: ReactNode;
-  /**
-   * A move is in flight: the record shows off until it answers, so its
-   * fields are held rather than edited from that passing state.
-   */
   readonly moving: boolean;
-  /** It runs in the cloud: Run now starts it here, so it isn't offered. */
   readonly inCloud: boolean;
   readonly projects: ReturnType<typeof useProjectsStore.getState>['projects'];
-  /** Where the workflow declares it can run. */
   readonly scopes: readonly PipelineExecutionScope[];
   readonly scope: AutomationsPageBodyApi['scope'];
   readonly declaredInputs: readonly string[];
   readonly requiredInputs: ReadonlySet<string>;
-  /** The inputs the workflow's steps take as their Bot (CAN-7401). */
   readonly botInputs: ReadonlyMap<string, ScheduleBotInput>;
   readonly pickerInputs: ReadonlyMap<string, SchedulePickerInput> | undefined;
   readonly error: string | null;
-  /** Offered when a model alias choice blocks the save and has a default. */
   readonly onUseWorkflowDefault?: () => void;
   readonly running: boolean;
   readonly onChange: (next: FormState) => void;
   readonly onMount: (next: FormState) => void;
   readonly onRunNow: () => void;
-  /** Another schedule of this workflow, off until it's reviewed. */
   readonly onDuplicate: () => void;
   readonly onRemove: () => void;
 }
 
-/** One schedule's editor: when it runs, then what it runs with. */
 function ScheduleBody({
   draft,
   active,
@@ -1801,7 +1642,6 @@ function ScheduleBody({
   const values = new Map(
     state.pipelineInputs.map((entry) => [entry.key, entry.value]),
   );
-  // The declared inputs first, then any others this schedule already sets.
   const keys = [
     ...declaredInputs,
     ...state.pipelineInputs
@@ -1810,7 +1650,6 @@ function ScheduleBody({
   ];
   const setInput = (key: string, value: string): void => {
     const others = state.pipelineInputs.filter((entry) => entry.key !== key);
-    // A blank field is unset, so a run falls back to the declared default.
     onChange({
       ...state,
       pipelineInputs: value === '' ? others : [...others, { key, value }],
@@ -1827,11 +1666,9 @@ function ScheduleBody({
         fieldGroup="trigger"
         active={active}
         showEnabledField={false}
-        // CAN-8150: its fires are skipped, so no next run time shows.
         hideNextRun={
           activity !== null && workflowScheduleStop(activity) !== undefined
         }
-        // Its times are in the zone where it runs (CAN-10511).
         runsIn={scheduleRunsIn(activity, moving)}
         onChange={(next, meta): void =>
           meta.origin === 'mount' ? onMount(next) : onChange(next)
@@ -1908,7 +1745,6 @@ function ScheduleBody({
         <Button
           variant="ghost"
           size="compact"
-          // A new row's create can't be called back once sent.
           disabled={draft.deleting || draft.saving}
           onClick={onRemove}
           data-testid="workflow-schedule-remove"

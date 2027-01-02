@@ -174,7 +174,7 @@ const cases: readonly {
     props: { status: blocked, canRecover: true, onRecover: noop, busy: true },
   },
   {
-    label: 'Blocked: no diagnostic entries',
+    label: 'Blocked: no entries, so no count and no Copy details',
     props: {
       status: { ...blocked, entries: [] },
       canRecover: true,
@@ -182,7 +182,7 @@ const cases: readonly {
     },
   },
   {
-    label: 'Exactly five entries: no overflow summary',
+    label: 'Five entries: one count line, records only in Copy details',
     props: {
       status: { ...blocked, entries: fiveEntries },
       canRecover: true,
@@ -190,8 +190,7 @@ const cases: readonly {
     },
   },
   {
-    label:
-      'Six entries: first five shown, long detail truncated to 160 characters',
+    label: 'Six entries with long detail: counted, never printed',
     props: {
       status: {
         ...blocked,
@@ -216,7 +215,7 @@ const cases: readonly {
     props: { status: blocked, onRecover: noop },
   },
   {
-    label: 'Maximum diagnosis: 200 entries with unbroken operation and detail',
+    label: 'Maximum diagnosis: 200 entries, counted, never printed',
     props: {
       status: {
         ...blocked,

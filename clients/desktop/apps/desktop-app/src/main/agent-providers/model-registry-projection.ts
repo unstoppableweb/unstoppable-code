@@ -10,7 +10,6 @@ import {
 import type { ModelRegistrySnapshot } from '@canopy/desktop-shared/types';
 import { runWithModelRegistryCapture } from './desktop-provider-host';
 
-/** The dispatcher surface the model-registry projection uses. */
 export interface WorkerAgentProviderDispatcher {
   query(
     name: 'worker.agent.provider.list',
@@ -19,7 +18,6 @@ export interface WorkerAgentProviderDispatcher {
   ): Promise<WorkerAgentProviderListResult>;
 }
 
-/** The snapshot without one provider's model catalog. */
 function withoutCatalog(
   snapshot: ModelRegistrySnapshot,
   providerId: WorkerAgentProviderId,
@@ -42,11 +40,6 @@ function withoutCatalog(
   }
 }
 
-/**
- * The host's snapshot under the list that answered: a provider the host
- * listed but the answering list (core-daemon's registry, CAN-9909) withheld
- * loses its catalog. An in-process answer withholds nothing.
- */
 export function applyProviderList(
   snapshot: ModelRegistrySnapshot,
   listed: readonly WorkerAgentProviderId[] | undefined,
@@ -60,12 +53,6 @@ export function applyProviderList(
   return projected;
 }
 
-/**
- * `model-registry:get` (async) as a projection of `worker.agent.provider.list`
- * (CAN-4121 D13): dispatches the local scope with a per-call
- * `worker.agent.read` grant, and returns the registry snapshot the host built
- * inside the projection under the answering list's providers.
- */
 export async function getModelRegistryThroughWorker(
   dispatcher: WorkerAgentProviderDispatcher,
   caller: CanopyCallerDescriptor,

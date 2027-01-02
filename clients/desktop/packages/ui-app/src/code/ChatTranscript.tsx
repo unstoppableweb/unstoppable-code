@@ -1,6 +1,8 @@
 'use client';
 
 import {
+  AutomaticResumesProvider,
+  automaticProjectedResumes,
   CHAT_META_TEXT_CLASS,
   outputlessProjectedAutoResumes,
 } from '@canopy/ui-shared/components/chat';
@@ -42,13 +44,13 @@ import type {
 import {
   ChatToolStepGroup,
   ThinkingSpinner,
-  TurnWorkHeader,
   TurnFooterRow,
   isAskUserQuestionToolName,
   remoteControlAskUserQuestionRecordState,
   parseAskUserQuestionTexts,
   readToolCallResult,
   resolveTurnStartingStatus,
+  TurnStartingAnnouncement,
   StreamingTranscript,
   ErrorBanner,
 } from '@canopy/ui-shared/components';
@@ -78,114 +80,43 @@ import {
 } from './ChatPartView';
 import { summarizeTranscriptPrompts } from './sent-prompt-summary';
 import { REPLAY_BLOCK_CLASS } from '@canopy/ui-shared/lib/replay-privacy';
+import { turnMessagesByTurn, type TurnMessages } from './turn-messages';
 import { TurnNotices, type ChatTurnNotice } from './TurnNotices';
 
-/**
- * Presentational chat transcript: renders the turn groups (via
- * {@link TurnGroupView}) plus empty / streaming / error states, and keeps the
- * view scrolled to the newest message. It takes the thread's neutral data as
- * props; the store read happens one level up in `ChatPanel`, keeping this
- * component pure and directly `renderToString`-testable.
- */
 export interface ChatTranscriptProps {
-  /** Continuation and context maintenance keep their existing work status. */
   readonly firstSendStartingEnabled?: boolean;
-  /**
-   * The chat this transcript shows. A prompt the person sends re-arms
-   * bottom-follow only within the same chat.
-   */
   readonly chatId?: string;
-  /** False while the host is hydrating history, including an empty history. */
   readonly initialized?: boolean;
-  /** Affirmative host evidence that the snapshot contains every tool result. */
   readonly resultsComplete?: boolean;
   readonly messages: readonly RemoteControlChatMessage[];
   readonly turnGroups: readonly RemoteControlChatTurnGroup[];
-  /**
-   * Dedupe keys of the runs the host lists live elsewhere (the composer's
-   * background drawer): no turn lists them until they finish (CAN-4690).
-   */
   readonly liveRunKeys?: ReadonlySet<string>;
   readonly status: ChatThreadStatus;
   readonly error?: string | null;
+  readonly errorDetails?: string;
   readonly appIcon?: ReactNode;
-  /** Overrides the default empty-state placeholder. */
   readonly emptyState?: ReactNode;
   readonly forkContext?: RemoteControlChatSummaryEntity['forkContext'];
-  /**
-   * Renders the turn-level thumbs up/down control (CAN-1521) for one turn,
-   * keyed by the turn's `localMessageId` (the desktop renderer's per-turn
-   * `userMessageId`, which `RemoteControlChatMessage.localMessageId` already
-   * persists). Omitted by hosts without the `turnFeedback` capability.
-   */
   readonly renderTurnFeedback?: (localMessageId: string) => ReactNode;
-  /**
-   * The host's notes under each turn, by the turn's `userMessageId`
-   * (CAN-6176). Passed only by a host that keeps notes on its own turns.
-   */
   readonly turnNotices?: Readonly<Record<string, readonly ChatTurnNotice[]>>;
-  /** Host-owned action rendered beside the latest turn only. */
   readonly renderLatestTurnAction?: (context: {
     readonly disabled: boolean;
   }) => ReactNode;
-  /**
-   * Rendered as the last content inside the scroll container, above the
-   * autoscroll sentinel. Queued messages belong here: they are the tail of the
-   * conversation, so they must scroll WITH the transcript. Rendering them as a
-   * sibling below the scroll container (as the panel used to) let them grow as
-   * an unbounded flex item, squeezing the `flex-1` transcript until scroll-back
-   * was unreachable (CAN-2524).
-   */
   readonly footerSlot?: ReactNode;
-  /**
-   * Host status that belongs under the queue tail (a first send that has not
-   * produced a turn yet). Independent of `status`: a queued first send is not
-   * streaming, so the transcript's own working row does not cover it.
-   */
   readonly footerStatus?: ReactNode;
-  /**
-   * Messages the host is delivering to an idle agent now. They render as sent
-   * prompts after the transcript, with the working row under them, until the
-   * transcript itself carries them.
-   */
   readonly deliveringMessages?: readonly RemoteControlChatMessage[];
-  /**
-   * Prompts the person has queued in `footerSlot`, excluding host entries.
-   * Queuing a prompt is a send, so it re-arms bottom-follow.
-   */
   readonly queuedPromptCount?: number;
   readonly queuedPromptIds?: readonly string[];
-  /** Canonical user-message identities of those queued sends. */
   readonly queuedPromptMessageIds?: readonly string[];
-  /**
-   * Loads the next older page. A rejection shows the shared paging notice; a
-   * host that shows its own history notice (a session-v2 binding's, in the
-   * composer) resolves instead, so the transcript doesn't repeat it.
-   */
   readonly onLoadOlder?: () => Promise<void>;
-  /**
-   * Which transcript the older pages belong to, when it can be replaced
-   * without a remount (a web chat's transcript epoch): a failure shown for
-   * one transcript, or one arriving late from it, never shows for the next.
-   */
+  readonly hasOlderMessages?: boolean;
   readonly olderPagesKey?: string | number;
-  /**
-   * The chat's worktree, while the host knows it: a first turn starting
-   * while its Git setup is pending reads as that setup, with its clock.
-   */
   readonly worktreeSetup?: ChatTranscriptWorktreeSetup;
-  /**
-   * A custom Bot's transcript (BOTS-09): runs of finished turns it answered
-   * with silence to background input fold into one line, as on desktop.
-   */
   readonly foldSilentRuns?: boolean;
 }
 
-/** What a transcript needs to show a starting turn's worktree setup. */
 export interface ChatTranscriptWorktreeSetup {
-  /** The worktree's setup phase; only `git-pending` reads as setup. */
   readonly phase?: string;
-  /** ISO string on desktop and Portal rows, epoch ms on cloud worktrees. */
   readonly createdAt?: string | number;
   readonly projectName?: string;
 }
@@ -193,8 +124,6 @@ export interface ChatTranscriptWorktreeSetup {
 const EMPTY_DELIVERING_MESSAGES: readonly RemoteControlChatMessage[] = [];
 const NO_SILENT_RUNS: ReadonlyMap<string, BotSilentRun> = new Map();
 
-// Presentation memory follows the injected client, including keyed panel
-// remounts. It carries no transcript or execution state and is never persisted.
 const pendingFirstSendPresentations = new WeakMap<CanopyClient, Set<string>>();
 
 export function getLatestMessageSignal(
@@ -211,12 +140,9 @@ export function getLatestMessageSignal(
     : '';
 }
 
-/** How long a wake's link keeps the row it brought into view highlighted. */
 const CALL_FOCUS_HIGHLIGHT_MS = 2400;
-/** Frames a wake's link waits for its row to mount before giving up. */
 const CALL_FOCUS_MAX_FRAMES = 30;
 
-/** Use the same legacy Claude correlation as the interactive card itself. */
 function pendingQuestionToolUseId(
   messages: readonly RemoteControlChatMessage[],
   question: RemoteControlAskUserQuestionState,
@@ -258,7 +184,6 @@ function pendingQuestionToolUseId(
   return undefined;
 }
 
-/** Whether a turn holds the tool call (or Agent call) with this id. */
 function turnHoldsToolCall(
   turnGroup: RemoteControlChatTurnGroup,
   messagesById: Readonly<Record<string, RemoteControlChatMessage | undefined>>,
@@ -279,21 +204,10 @@ function turnHoldsToolCall(
   );
 }
 
-/** Virtualized transcript geometry before turns are measured. */
 const ESTIMATED_TURN_HEIGHT_PX = 200;
 const TURN_GAP_PX = 8;
 const INITIAL_VIEWPORT_HEIGHT_PX = 600;
 
-/**
- * Whether the latest turn already shows `error` in one of its final messages.
- * A failed provider frame is both a failed message and the thread error, so
- * the error line under the transcript would repeat the same text.
- *
- * Only final messages count: they always render, while a completed turn can
- * fold its intermediate messages away. Any status counts: persisted Portal
- * messages project as `complete`, and a message with the same text already
- * shows the error. Anything else keeps the error line.
- */
 function latestTurnShowsError(
   turnGroups: readonly RemoteControlChatTurnGroup[],
   messagesById: Readonly<Record<string, RemoteControlChatMessage | undefined>>,
@@ -322,6 +236,7 @@ export function ChatTranscript({
   liveRunKeys,
   status,
   error,
+  errorDetails,
   appIcon,
   emptyState,
   forkContext,
@@ -335,6 +250,7 @@ export function ChatTranscript({
   queuedPromptIds,
   queuedPromptMessageIds,
   onLoadOlder,
+  hasOlderMessages = false,
   olderPagesKey,
   resultsComplete = false,
   worktreeSetup,
@@ -348,14 +264,7 @@ export function ChatTranscript({
   const columnRef = useRef<HTMLDivElement>(null);
   const touchY = useRef<number | null>(null);
   const loadingOlder = useRef(false);
-  // An older page's failure shows the shared paging notice; its Try again
-  // asks again, and a scroll does not while it shows. The failure belongs to
-  // one transcript: a replaced one neither shows it nor takes a late answer.
   const olderKey = `${chatId ?? ''}\u0000${olderPagesKey ?? ''}`;
-  // It says loading older than the oldest row failed, so it is kept with that
-  // row: a history replaced under the same key (the web core thread resets
-  // without moving the host's epoch) drops it, and rows streamed in below
-  // keep it.
   const failureKey = `${olderKey}\u0000${inputMessages[0]?.messageId ?? ''}`;
   const olderRequest = useRef(0);
   const [olderFailure, setOlderFailure] = useState<{
@@ -364,8 +273,6 @@ export function ChatTranscript({
   } | null>(null);
   const olderError =
     olderFailure?.key === failureKey ? olderFailure.message : null;
-  // Try again keeps the notice's row, now loading, until the page answers, so
-  // keyboard focus stays in it (CAN-10261).
   const [olderRetry, setOlderRetry] = useState<string | null>(null);
   useEffect(() => {
     olderRequest.current += 1;
@@ -384,8 +291,6 @@ export function ChatTranscript({
       .then(
         () => {
           if (request !== olderRequest.current) return;
-          // The paging row that held focus through a retry goes away: keep
-          // keyboard focus in the transcript instead of the page body.
           const paging = viewport.querySelector(
             '[data-testid="chat-transcript-paging"]',
           );
@@ -397,7 +302,6 @@ export function ChatTranscript({
           });
         },
         () => {
-          // A stale page's failure would replace the newer one's.
           if (request !== olderRequest.current) return;
           setOlderRetry(null);
           setOlderFailure({ key, message: TRANSCRIPT_PAGE_LOAD_ERROR });
@@ -415,10 +319,10 @@ export function ChatTranscript({
     () => outputlessProjectedAutoResumes(inputMessages, status === 'streaming'),
     [inputMessages, status],
   );
-  // Live turns deliver a call and its result as separate messages; fold them
-  // as the shell and the persisted projection do, so the call card completes.
-  // The same pass classifies each credits refusal for its stop line
-  // (CAN-8894), keyed by `messageId` as `ChatMessageView` renders it.
+  const automaticResumes = useMemo(
+    () => automaticProjectedResumes(inputMessages),
+    [inputMessages],
+  );
   const creditHold = useMemo(
     () => partitionRecoveredCreditHoldArtifacts(inputMessages),
     [inputMessages],
@@ -427,8 +331,6 @@ export function ChatTranscript({
     () => foldToolResultsIntoToolUses(creditHold.messages),
     [creditHold.messages],
   );
-  // The Chat visuals panel lists what this transcript holds, so it needs no
-  // transcript of its own. Nothing is collected where the host has no panel.
   const visualHost = useChatVisualHost();
   const visualsSourceKey = visualHost?.sourceKey ?? null;
   const visualOwners = useMemo(
@@ -443,8 +345,6 @@ export function ChatTranscript({
     enabled: virtualized,
     getScrollElement: () => scrollRef.current,
     estimateSize: () => ESTIMATED_TURN_HEIGHT_PX,
-    // Matches the non-virtualized column's gap-2, which TurnGroupView's
-    // footer spacing relies on.
     gap: TURN_GAP_PX,
     getItemKey: (index) => turnGroups[index].userMessageId,
     overscan: 5,
@@ -479,7 +379,16 @@ export function ChatTranscript({
         : NO_SILENT_RUNS,
     [foldSilentRuns, turnGroups, messagesById],
   );
-  // The silent runs the person opened, by each run's first turn.
+  const turnMessagesRef = useRef<ReadonlyMap<string, TurnMessages>>(new Map());
+  const turnMessages = useMemo(() => {
+    const next = turnMessagesByTurn(
+      turnGroups,
+      messagesById,
+      turnMessagesRef.current,
+    );
+    turnMessagesRef.current = next;
+    return next;
+  }, [turnGroups, messagesById]);
   const [openSilentRuns, setOpenSilentRuns] = useState<ReadonlySet<string>>(
     () => new Set(),
   );
@@ -501,8 +410,6 @@ export function ChatTranscript({
   }, [client]);
   const pendingInThisChat =
     chatId !== undefined && pendingPresentations.has(chatId);
-  // A first turn held for its worktree's setup starts with no timer frame,
-  // so this view shows it starting even when another host sent it.
   const heldForSetup = isFirstTurnHeldForSetup(
     turnGroups,
     messagesById,
@@ -518,8 +425,6 @@ export function ChatTranscript({
       pendingInThisChat || heldForSetup,
     ) &&
     (status === 'streaming' || pendingInThisChat || heldForSetup);
-  // A user acknowledgement can precede the timer's streaming event. Once
-  // shown, retain this chat's presentation until output or a terminal state.
   useLayoutEffect(() => {
     const active =
       firstSendStartingEnabled &&
@@ -536,10 +441,8 @@ export function ChatTranscript({
     startingFirstTurn,
     status,
   ]);
-  // Resolved once for the first turn, whose starting status this transcript
-  // renders in its footer slot (the turn itself shows none).
   const startingStatus = resolveTurnStartingStatus({
-    starting: startingFirstTurn,
+    starting: startingFirstTurn || footerStatus != null,
     worktreeSetupPhase: worktreeSetup?.phase,
     worktreeCreatedAt: worktreeSetup?.createdAt,
     fallbackStartedAtMs:
@@ -547,71 +450,25 @@ export function ChatTranscript({
         ? messagesById[turnGroups[0].userMessageId]?.createdAtMs
         : undefined,
     projectName: worktreeSetup?.projectName,
-    // Only clamps a clock-skewed future origin, so the result stays stable
-    // across renders. A mount time would overstate a later origin.
     nowMs: Date.now(),
   });
-  // Keep the same live-region slot when an optimistic host footer becomes
-  // an acknowledged first turn. The turn suppresses its duplicate status.
-  const transcriptStatus =
-    footerStatus ??
-    (startingStatus !== null ? (
-      <TurnWorkHeader
-        starting
-        {...(startingStatus.kind === 'setup' ? { setup: startingStatus } : {})}
-        dataTestId="turn-starting-status"
-      />
-    ) : undefined);
-  const hasFooter = footerSlot != null || transcriptStatus != null;
-  // Each run renders once across the chat (CAN-4690): in its home turn,
-  // or, while live, where the host lists it.
+  const hasStatus = footerStatus != null || startingFirstTurn;
+  const hasFooter = footerSlot != null || hasStatus;
   const agentArtifactsByTurn = useChatAgentActivityPlacement(
     turnGroups,
     messagesById,
     liveRunKeys,
   );
   const latestMessageSignal = getLatestMessageSignal(messages);
-  // Shared predicate from @canopy/app-state (same shape rule as the turn-group
-  // float, aligned with the store's liveness rule): scoped to the current turn
-  // so an orphaned timer from an interrupted earlier turn cannot suppress the
-  // fallback spinner. The real cost win is the predicate's early break at the
-  // last user message; the useMemo only skips recomputes for renders that keep
-  // the same messages array (e.g. status/error changes).
   const liveTurnTimer = useMemo(() => hasLiveTurnTimer(messages), [messages]);
 
   const workingStatus = useTurnWorkingStatus();
   const delivering = deliveringMessages ?? EMPTY_DELIVERING_MESSAGES;
-  // Fallback feedback for the send→timer gap and for hosts that never emit turn
-  // timers; once a live timer row is on screen it owns the spinner (CAN-2342).
-  //
-  // Rendered INSIDE the last turn group (see `workingSlot`) so it occupies the
-  // same slot the turn's own `turn_timer` row will, rather than below the
-  // turn's action row — otherwise the indicator jumps up past the fork control
-  // the moment the real timer frame arrives. `px-3` is `ChatMessageView`'s
-  // bubble-text inset, which every in-group row including the timer sits on.
-  //
-  // `role="status"` ONLY when a host supplied a working label. The label is the
-  // sole announceable content: the spinner's `aria-label` sits on a roleless
-  // `<span>` that Chromium drops, so a region without a label announces nothing
-  // it should — while `role="status"` implies `aria-atomic="true"`, so any AT
-  // that DOES expose that name would read "Thinking" on every turn. Gating
-  // keeps the announcement on the one surface that populates it
-  // (`TurnWorkingStatusProvider`, mounted by the web portal's chat panel) and
-  // leaves every other caller's DOM unchanged. Chromium fires a live-region
-  // change when a populated `status` node is inserted, which is how this row
-  // always appears. It does NOT make every working label announceable: on a
-  // host that emits turn timers the `liveTurnTimer` guard hides this row
-  // mid-turn, and the `TurnTimer` row that then owns the label has no live
-  // region.
-  // Clean chat look: shimmering words in place of the spinner. A delivering
-  // prompt is the start of a turn, so it shows the same row under itself.
   const working =
-    transcriptStatus == null &&
+    !hasStatus &&
     (status === 'streaming' || delivering.length > 0) &&
     !liveTurnTimer;
   const workingRow = working ? (
-    // The same row, line and height as the turn's live timer row that
-    // takes over from it, so nothing moves when the timer arrives.
     <TurnFooterRow
       hostTurnGap
       {...(workingStatus === null ? {} : { role: 'status' })}
@@ -642,9 +499,6 @@ export function ChatTranscript({
     readerScrollTop.current = scrollRef.current?.scrollTop ?? 0;
   };
 
-  // A wake's boundary row brings the tool call that started its task into
-  // view, opening the turn that folds it away. Without the call loaded, it
-  // brings the prompt's bubble instead. Either way only that row highlights.
   const [revealedCall, setRevealedCall] = useState<{
     turnId: string;
     request: { toolUseId: string };
@@ -728,22 +582,20 @@ export function ChatTranscript({
         callFocusFrame.current = requestAnimationFrame(reveal);
       else if (showsCall) showSpawningCall({ userMessageId });
     };
-    // The call's turn renders it only after it opens.
     if (showsCall) callFocusFrame.current = requestAnimationFrame(reveal);
     else reveal();
   };
 
-  // A pending question may live in an older, collapsed/virtualized turn.
-  // Reuse the transcript's tool-call reveal path when this chat opens, waiting
-  // for hydration to supply its call instead of merely exposing the panel.
-  // Once revealed, streaming and question-state updates do not steal scroll.
   const questionInteraction = useAskUserQuestionInteraction();
   const revealedQuestionRef = useRef<string | undefined>(undefined);
-  const showPendingQuestionRef = useRef(showSpawningCall);
-  showPendingQuestionRef.current = showSpawningCall;
+  const showSpawningCallRef = useRef(showSpawningCall);
+  showSpawningCallRef.current = showSpawningCall;
+  const stableShowSpawningCall = useCallback(
+    (target: Parameters<typeof showSpawningCall>[0]): void =>
+      showSpawningCallRef.current(target),
+    [],
+  );
   useEffect(() => {
-    // Cached tails can precede authoritative history. Revealing the cached
-    // call early lets the later history load move the reader back to the tail.
     if (!initialized) return;
     const question = questionInteraction?.states.find(
       (state) => !state.answered,
@@ -759,9 +611,7 @@ export function ChatTranscript({
       )
     )
       return;
-    // Record success after the row is shown. StrictMode can cancel a queued
-    // frame during its effect cleanup, so scheduling alone cannot consume it.
-    showPendingQuestionRef.current({
+    showSpawningCallRef.current({
       toolUseId,
       onReveal: (): void => {
         revealedQuestionRef.current = identity;
@@ -794,10 +644,6 @@ export function ChatTranscript({
     status,
   ]);
 
-  // Sending is a request to be at the tail: a prompt the person sends or
-  // queues re-arms bottom-follow even when they had scrolled up, and the
-  // follow effects keep the reply in view until they scroll up again. Watcher
-  // and steering prompts arrive on their own and leave the reader in place.
   const transcriptPrompts = useMemo(
     () => summarizeTranscriptPrompts(messages),
     [messages],
@@ -837,8 +683,6 @@ export function ChatTranscript({
       seenQueuedIds,
       seenQueuedPromptIds,
     };
-    // A chat switch or a transcript that loads after mount adopts its
-    // prompts as already seen: they were sent before this visit.
     if (
       previous === null ||
       previous.chatId !== chatId ||
@@ -875,8 +719,6 @@ export function ChatTranscript({
         viewport.scrollTop = viewport.scrollHeight;
     });
     observer.observe(content);
-    // The column also holds the footer, so a growing queue tail keeps a
-    // pinned reader at the bottom.
     if (columnRef.current) observer.observe(columnRef.current);
     if (scrollRef.current) observer.observe(scrollRef.current);
     return (): void => observer.disconnect();
@@ -892,14 +734,12 @@ export function ChatTranscript({
     [],
   );
 
-  // A queued first send has no messages yet but is not an empty chat: desktop
-  // parity keeps the real transcript so the queue sits in the reading column.
   if (
     messages.length === 0 &&
     delivering.length === 0 &&
     (forkContext == null || emptyState != null) &&
     footerSlot == null &&
-    transcriptStatus == null
+    !hasStatus
   ) {
     return (
       <div
@@ -913,10 +753,6 @@ export function ChatTranscript({
 
   const transcript = (
     <TranscriptViewport
-      // `overscroll-contain` keeps a momentum scroll that reaches the top or
-      // bottom of the transcript from chaining to the page/body behind it on
-      // touch devices (CAN-1206). It has no effect on non-overscrolling
-      // desktop scroll, so the desktop transcript is unchanged.
       data-testid="chat-transcript"
       data-turn-count={turnGroups.length}
       ref={scrollRef}
@@ -973,9 +809,6 @@ export function ChatTranscript({
           64;
         if (viewport.scrollTop > readerScrollTop.current && nearBottom)
           pinned.current = true;
-        // A scroll up and away from the bottom without a gesture (find
-        // revealing an earlier match) also releases bottom-follow; layout
-        // growth never moves the reader up, and a shrink stays near bottom.
         else if (viewport.scrollTop < readerScrollTop.current && !nearBottom)
           pinned.current = false;
         readerScrollTop.current = viewport.scrollTop;
@@ -983,9 +816,6 @@ export function ChatTranscript({
           loadOlder();
       }}
     >
-      {/* Desktop parity: the desktop message list centers its content on the
-          shared `--chat-reading-width` token; the same column here keeps a
-          web chat at the desktop's measure instead of running edge to edge. */}
       <div
         ref={columnRef}
         className="mx-auto flex w-full max-w-[var(--chat-reading-width)] chat-width-transition shrink-0 flex-col gap-2"
@@ -1025,8 +855,6 @@ export function ChatTranscript({
               silentRun !== undefined && openSilentRuns.has(silentRun.headId);
             const showTurn = silentRun === undefined || silentRunOpen;
             const silentRunHead = silentRun?.headId === turnGroup.userMessageId;
-            // A folded turn leaves no slot, so the column keeps its rhythm;
-            // the virtual list keeps a measured empty one.
             if (!showTurn && !silentRunHead && !virtualized) return null;
             return (
               <div
@@ -1062,18 +890,29 @@ export function ChatTranscript({
                       turnGroup.userMessageId,
                     )}
                     resultsComplete={resultsComplete}
-                    messagesById={messagesById}
+                    messagesById={
+                      turnMessages.get(turnGroup.userMessageId) ?? messagesById
+                    }
                     agentArtifacts={
                       agentArtifactsByTurn[turnGroup.userMessageId]
                     }
                     appIcon={appIcon}
-                    onShowSpawningCall={showSpawningCall}
+                    onShowSpawningCall={stableShowSpawningCall}
                     {...(revealedCall?.turnId === turnGroup.userMessageId
                       ? { revealRequest: revealedCall.request }
                       : {})}
                     latest={index === turnGroups.length - 1}
+                    includeSubmissionTime={
+                      index === 0 &&
+                      !hasOlderMessages &&
+                      !creditHold.retriedPromptIds.has(turnGroup.userMessageId)
+                    }
                     starting={startingFirstTurn && index === 0}
-                    startingStatusSlot={false}
+                    startingSetup={
+                      startingStatus?.kind === 'setup'
+                        ? startingStatus
+                        : undefined
+                    }
                     {...(index === turnGroups.length - 1 &&
                     renderLatestTurnAction
                       ? {
@@ -1086,11 +925,6 @@ export function ChatTranscript({
                     turnWorkingRow !== null
                       ? { workingSlot: turnWorkingRow }
                       : {})}
-                    // `userMessageId` IS the renderer's per-turn `msg-{n}-{epochMs}`:
-                    // the persisted-chat projection maps `messageId: message.id`, so no
-                    // extra lookup is needed to reach the correlation key.
-                    // A host can rate every response independently, including
-                    // a background reply headed by a wake boundary.
                     {...(renderTurnFeedback
                       ? {
                           feedbackSlot: renderTurnFeedback(
@@ -1110,16 +944,10 @@ export function ChatTranscript({
           })}
         </div>
 
-        {/* Before the first turn group exists there is no slot to sit in, so
-            the row renders here instead. `-mt-1` trims the column's `gap-2`
-            back to the `space-y-1` rhythm the in-group placement gets. */}
         {turnGroups.length === 0 && turnWorkingRow !== null && (
           <div className="-mt-1">{turnWorkingRow}</div>
         )}
 
-        {/* A prompt on its way to an idle agent reads as the next turn's
-            prompt, as `TurnGroupView` lays one out; a host status replaces the
-            working row (a first send's own status). */}
         {delivering.length > 0 && (
           <div
             className="flex flex-col gap-2"
@@ -1132,20 +960,24 @@ export function ChatTranscript({
                 appIcon={appIcon}
               />
             ))}
-            <div aria-hidden="true" className="h-2.5" />
-            {transcriptStatus == null ? workingRow : null}
+            {!hasStatus && (
+              <>
+                <div aria-hidden="true" className="h-2.5" />
+                {workingRow}
+              </>
+            )}
           </div>
         )}
 
         {status === 'error' &&
           error &&
           !latestTurnShowsError(turnGroups, messagesById, error) && (
-            // An agent or server error can quote the conversation.
             <div className={REPLAY_BLOCK_CLASS}>
               <ErrorBanner
                 errorSource="chat-transcript-error"
                 className=""
                 error={error}
+                details={errorDetails}
                 testId="chat-transcript-error"
               />
             </div>
@@ -1153,7 +985,7 @@ export function ChatTranscript({
 
         {footerSlot}
 
-        {transcriptStatus}
+        {!startingFirstTurn && footerStatus}
 
         <div />
       </div>
@@ -1162,7 +994,11 @@ export function ChatTranscript({
   return (
     <StreamingTranscript id={chatId ?? ''} hasContent>
       <InterruptedCreditRefusalsProvider ids={creditHold.interruptedRefusalIds}>
-        {transcript}
+        <AutomaticResumesProvider ids={automaticResumes}>
+          <TurnStartingAnnouncement status={startingStatus}>
+            {transcript}
+          </TurnStartingAnnouncement>
+        </AutomaticResumesProvider>
       </InterruptedCreditRefusalsProvider>
     </StreamingTranscript>
   );

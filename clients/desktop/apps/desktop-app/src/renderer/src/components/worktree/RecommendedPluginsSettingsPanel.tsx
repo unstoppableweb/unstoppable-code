@@ -17,25 +17,10 @@ import { useProjectsStore } from '@/stores/projectsStore';
 
 interface RecommendedPluginsSettingsPanelProps {
   projectId: string;
-  /** Worktree to inspect for recommendations. May be undefined when no
-   * worktree is selected; the panel renders an idle state in that case. */
   worktreeId: string | undefined;
   repoId?: string;
-  /** Notifies the parent that a row action persisted new default plugin
-   * selections so it can resync any in-memory edit buffer (e.g. the workspace
-   * settings modal's pending plugins state) with the freshly persisted value.
-   * Without this, a subsequent "Save Local" would overwrite the recommendation
-   * with the parent's stale buffer. */
   onAppliedSelections?: (selections: ChatTabPluginSelections) => void;
-  /** When `true`, the panel renders nothing once a successful inspection
-   * returns zero actionable recommendations. Lets surfaces like the chat
-   * plugins modal include the panel opportunistically without adding empty
-   * real estate when the current branch's canopy.json has no useful local
-   * action. */
   hideWhenEmpty?: boolean;
-  /** `compact` renders a one-line summary strip for settings tabs whose
-   * remaining height belongs to the capability table: nothing until there are
-   * recommendations, and the rows only after the user expands it. */
   variant?: 'panel' | 'compact';
 }
 
@@ -45,10 +30,6 @@ type LoadState =
   | { kind: 'ready'; items: RecommendedPluginItem[] }
   | { kind: 'error'; message: string };
 
-/**
- * Plain recommendations the loading skeleton lays out: the row list itself,
- * one installed row and one missing row, so the bars sit where the rows will.
- */
 const SAMPLE_ITEMS: RecommendedPluginItem[] = [
   {
     key: 'skeleton-review',
@@ -138,11 +119,6 @@ function actionLabel(action: RowAction): string {
   }
 }
 
-/**
- * One-line summary of the recommendations for settings tabs that give their
- * height to the capability table. Renders nothing until there is something to
- * report; the rows open below the strip on Review.
- */
 function CompactRecommendationsStrip({
   loadState,
   renderRowList,
@@ -215,15 +191,6 @@ function CompactRecommendationsStrip({
   );
 }
 
-/**
- * Settings-panel surface for `canopy.json.plugins` recommendations. Renders
- * the inspector output for a given workspace/worktree (and optional child
- * repo) and exposes row-level install/select/opt-out actions. All mutations
- * route through `applyRecommendedPlugins` so the install + selection logic
- * stays single-sourced with the prompt dialog. The panel passes
- * `dismissPromptOnSuccess: false` so it does not interfere with the prompt
- * dialog when both surfaces are open simultaneously.
- */
 export function RecommendedPluginsSettingsPanel({
   projectId,
   worktreeId,
@@ -300,9 +267,6 @@ export function RecommendedPluginsSettingsPanel({
             return;
           }
         } else {
-          // Both `install-and-select` and `select` send the same payload —
-          // the backend applier looks at the install state and decides
-          // whether to install before selecting.
           response = await applyRecommendedPlugins({
             projectId,
             worktreeId,

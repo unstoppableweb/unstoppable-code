@@ -3,10 +3,16 @@
 import { Button, ControlButton } from '../primitives/Button';
 import { Toast } from '@base-ui/react/toast';
 import {
+  createContext,
+  useContext,
   useEffect,
+  useId,
+  useLayoutEffect,
+  useMemo,
   useRef,
   useState,
   useSyncExternalStore,
+  type ComponentProps,
   type CSSProperties,
   type JSX,
   type MouseEvent,
@@ -17,58 +23,26 @@ import { isPromiseLike } from '../lib/promise-like';
 import type { NoticeIntent } from '../primitives/Notice';
 import { attachToastSwipe, type ToastSwipe } from './toast-swipe';
 
-/**
- * Most toasts the stack shows at once. Older ones stay mounted but hidden
- * (Base UI's `data-limited`) and come back as newer ones leave.
- */
 export const TOAST_STACK_LIMIT = 3;
 
-/**
- * A toast card's floating surface. `ToastCardNotice` draws the same card for
- * a notice that stands in the notification corner outside the stack.
- */
 export const TOAST_CARD_SURFACE_CLASS = 'rounded-2xl bg-quaternary shadow-xl';
 
-/** What the stack needs to know about a host toast. */
 export interface ToastStackItem {
   readonly id: string;
   readonly intent: NoticeIntent;
-  /**
-   * How long the toast stays up, in ms. The clock holds while the stack is
-   * hovered or focused and while the window is in the background. `0` keeps
-   * the toast until it is dismissed.
-   */
   readonly timeoutMs: number;
 }
 
 export interface ToastActionButtonProps {
   readonly label: ReactNode;
-  /**
-   * The action. Return a promise for work that takes a while (`Try again`):
-   * the button spins inside its capsule until it settles, and only then does
-   * the toast close. A failed retry raises its own toast.
-   */
   readonly run: () => unknown;
-  /** Closes the toast once the action has run. */
   readonly onDone: () => void;
-  /** The label while the action runs. Defaults to `label`. */
   readonly busyLabel?: ReactNode;
-  /**
-   * Shared by every button that runs the same action, such as a toast's card
-   * and its details dialog (the toast's id): while the action runs, each of
-   * them spins and none starts it again.
-   */
   readonly actionKey?: string;
-  /**
-   * Work the host tracks itself is running, such as a pinned condition's
-   * retry whose probe reports its own progress: the button spins and takes
-   * no presses until it clears.
-   */
   readonly busy?: boolean;
   readonly 'data-testid'?: string;
 }
 
-/** Toast actions still running, by the `actionKey` their buttons share. */
 const runningToastActions = new Set<string>();
 const runningToastActionListeners = new Set<() => void>();
 
@@ -85,11 +59,6 @@ function subscribeToRunningToastActions(listener: () => void): () => void {
   };
 }
 
-/**
- * A toast's single action, such as `Try again` on a failed action. Presses
- * never reach the card behind it (which may open a destination), and a
- * second press while the action runs does nothing.
- */
 export function ToastActionButton({
   label,
   run,
@@ -144,15 +113,59 @@ export function ToastActionButton({
   );
 }
 
-interface ToastStackData<T extends ToastStackItem> {
-  readonly item: T;
+interface ToastStackNoticeCard extends ToastStackItem {
+  readonly dismiss: (() => void) | undefined;
+  readonly content: ReactNode;
 }
 
-/**
- * A host's own swipe input for the stack, such as the desktop's two-finger
- * trackpad swipe, driven through the stack's swipe controller so it feels
- * like a mouse drag. Returns its cleanup.
- */
+type ToastStackData<T extends ToastStackItem> =
+  | { readonly kind: 'toast'; readonly item: T }
+  | { readonly kind: 'notice'; readonly item: ToastStackNoticeCard };
+
+function toastData<T extends ToastStackItem>(item: T): ToastStackData<T> {
+  return { kind: 'toast', item };
+}
+
+function noticeData<T extends ToastStackItem>(
+  item: ToastStackNoticeCard,
+): ToastStackData<T> {
+  return { kind: 'notice', item };
+}
+
+interface ToastStackNoticeHost {
+  readonly show: (card: ToastStackNoticeCard) => void;
+  readonly hide: (id: string) => void;
+}
+
+const ToastStackNoticeContext = createContext<ToastStackNoticeHost | null>(
+  null,
+);
+
+const NO_NOTICE_CARDS: readonly ToastStackNoticeCard[] = [];
+
+const keepOpenOnEscape: NonNullable<
+  ComponentProps<typeof Toast.Root>['onKeyDown']
+> = (event) => {
+  if (event.key === 'Escape') event.preventBaseUIHandler();
+};
+
+export function useToastStackNotice(
+  intent: NoticeIntent,
+  dismiss: (() => void) | undefined,
+  content: ReactNode,
+): boolean {
+  const host = useContext(ToastStackNoticeContext);
+  const id = useId();
+  useLayoutEffect(() => {
+    host?.show({ id, intent, timeoutMs: 0, dismiss, content });
+  }, [host, id, intent, dismiss, content]);
+  useLayoutEffect(() => {
+    if (host === null) return undefined;
+    return (): void => host.hide(id);
+  }, [host, id]);
+  return host !== null;
+}
+
 export type ToastStackSwipeInput = (
   swipe: ToastSwipe,
   host: HTMLElement,
@@ -160,37 +173,22 @@ export type ToastStackSwipeInput = (
 ) => () => void;
 
 export interface ToastStackProps<T extends ToastStackItem> {
-  /** The host's live toasts, oldest first. */
   readonly toasts: readonly T[];
   readonly placement: InAppNotificationPlacement;
-  /**
-   * The stack closed a toast on its own: its time ran out, or the user swiped
-   * it away or pressed Escape. The host drops it from `toasts`. A host's own
-   * Dismiss button removes the toast from `toasts` directly instead.
-   */
   readonly onClose: (id: string) => void;
-  /**
-   * The card's content, usually a `Notice` with `surface="none"` and
-   * `shape="toast"`, whose controls nest in the card's 20px corners.
-   */
   readonly renderToast: (toast: T) => ReactNode;
-  /**
-   * Extra swipe input on top of the shared pointer swipe. Kept out of the
-   * shared stack so hosts that don't need it don't load it.
-   */
   readonly swipeInput?: ToastStackSwipeInput;
+  readonly notices?: ReactNode;
+  readonly noticesHidden?: boolean;
   readonly 'data-testid'?: string;
 }
 
-/** Base UI's own drag is off: the stack's swipe controller owns swiping. */
 const NO_BASE_UI_SWIPE: never[] = [];
 
-/** The screen edge the stack sits against: cards enter from and leave to it. */
 function sideOf(placement: InAppNotificationPlacement): ToastStackSide {
   return placement.endsWith('left') ? 'left' : 'right';
 }
 
-/** How far each toast behind the front one peeks out, in px. */
 const TOAST_PEEK_PX = 8;
 export type ToastStackSide = 'left' | 'right';
 
@@ -213,22 +211,18 @@ function isHTMLElementNode(active: Element | null): active is HTMLElement {
   );
 }
 
-/**
- * Mirrors the host's list into Base UI's toast manager: new ids are added,
- * changed toasts are updated in place, and ids the host dropped are closed
- * (with their exit animation). A toast Base UI closes itself is reported
- * once through `onClose`.
- */
-function ToastStackSync<T extends ToastStackItem>({
+function ToastStackSync<T extends ToastStackItem, I extends ToastStackItem>({
   toasts,
+  dataOf,
   onClose,
 }: {
-  readonly toasts: readonly T[];
+  readonly toasts: readonly I[];
+  readonly dataOf: (item: I) => ToastStackData<T>;
   readonly onClose: (id: string) => void;
 }): null {
   const manager = Toast.useToastManager<ToastStackData<T>>();
   const { add, close, update } = manager;
-  const shown = useRef(new Map<string, T>());
+  const shown = useRef(new Map<string, I>());
   const onCloseRef = useRef(onClose);
   useEffect(() => {
     onCloseRef.current = onClose;
@@ -238,7 +232,6 @@ function ToastStackSync<T extends ToastStackItem>({
     const liveIds = new Set(toasts.map((toast) => toast.id));
     for (const id of Array.from(shown.current.keys())) {
       if (liveIds.has(id)) continue;
-      // Forget it first so the close it triggers is not reported back.
       shown.current.delete(id);
       close(id);
     }
@@ -247,7 +240,7 @@ function ToastStackSync<T extends ToastStackItem>({
       if (previous === toast) continue;
       shown.current.set(toast.id, toast);
       if (previous !== undefined) {
-        update(toast.id, { data: { item: toast } });
+        update(toast.id, { data: dataOf(toast) });
         continue;
       }
       const { id } = toast;
@@ -255,23 +248,53 @@ function ToastStackSync<T extends ToastStackItem>({
         id,
         type: toast.intent,
         timeout: toast.timeoutMs,
-        // Every toast is announced politely, failures included. Base UI's
-        // urgent priority hides the card from assistive technology until the
-        // stack has focus, which would put a failure's actions out of reach.
         priority: 'low',
-        data: { item: toast },
+        data: dataOf(toast),
         onClose: (): void => {
           if (shown.current.delete(id)) onCloseRef.current(id);
         },
       });
     }
-  }, [toasts, add, close, update]);
+  }, [toasts, dataOf, add, close, update]);
 
   return null;
 }
 
 interface ToastStackCardStyle extends CSSProperties {
   readonly '--canopy-toast-offset-y': string;
+  readonly '--canopy-toast-index': number;
+}
+
+interface ToastStackSeat {
+  readonly index: number;
+  readonly offsetY: number;
+  readonly hidden: boolean;
+  readonly resting: boolean;
+}
+
+function seatToasts<T extends ToastStackItem>(
+  toasts: readonly Toast.Root.ToastObject<ToastStackData<T>>[],
+): ReadonlyMap<string, ToastStackSeat> {
+  const live = toasts.filter((toast) => toast.transitionStatus !== 'ending');
+  const conditions = live.filter(
+    (toast) => toast.data?.kind === 'notice',
+  ).length;
+  let slots = Math.max(1, TOAST_STACK_LIMIT - conditions);
+  const seats = new Map<string, ToastStackSeat>();
+  let index = 0;
+  let offsetY = 0;
+  for (const toast of toasts) {
+    const ending = toast.transitionStatus === 'ending';
+    const ordinary = toast.data?.kind !== 'notice';
+    const hidden = !ending && ordinary && slots === 0;
+    const resting = !ending && !hidden;
+    seats.set(toast.id, { index, offsetY, hidden, resting });
+    if (!resting) continue;
+    if (ordinary) slots -= 1;
+    index += 1;
+    offsetY += toast.height ?? 0;
+  }
+  return seats;
 }
 
 function ToastStackCards<T extends ToastStackItem>({
@@ -300,14 +323,10 @@ function ToastStackCards<T extends ToastStackItem>({
   useEffect(() => {
     const host = stackRef.current;
     if (host === null) return undefined;
-    // A swiped card is already leaving; closing it reports it to the host
-    // (through the toast's `onClose`) and lets the deck close up behind it.
     const swipe = attachToastSwipe(host, {
       side,
       edge,
       onDismiss: (id) => closeRef.current(id),
-      // A held card keeps its toast up: no timer while pressed, and a fresh
-      // one once let go.
       onHold: (id, held) => {
         const timeoutMs =
           toastsRef.current.find((toast) => toast.id === id)?.data?.item
@@ -323,28 +342,15 @@ function ToastStackCards<T extends ToastStackItem>({
       swipe.detach();
     };
   }, [side, edge]);
-  // The stack is out of flow (each card is absolute), so the viewport
-  // reserves the front card plus the edges peeking behind it. Anything the
-  // host stacks beside it in the same corner keeps its place.
+  const seats = seatToasts(toasts);
   const resting = toasts.filter(
-    (toast) => toast.transitionStatus !== 'ending' && toast.limited !== true,
+    (toast) => seats.get(toast.id)?.resting === true,
   );
   const frontHeight = resting[0]?.height ?? 0;
   const reservedHeight =
     resting.length === 0
       ? 0
       : frontHeight + (resting.length - 1) * TOAST_PEEK_PX;
-
-  // Base UI includes exiting cards in offsetY until they unmount. Exclude
-  // them immediately so the next live card fills the stationary cursor's slot.
-  const liveOffsets = new Map<string, number>();
-  let liveOffset = 0;
-  for (const toast of toasts) {
-    liveOffsets.set(toast.id, liveOffset);
-    if (toast.transitionStatus !== 'ending' && toast.limited !== true) {
-      liveOffset += toast.height ?? 0;
-    }
-  }
 
   return (
     <div
@@ -353,24 +359,35 @@ function ToastStackCards<T extends ToastStackItem>({
       style={{ height: `${String(reservedHeight)}px` }}
     >
       {toasts.map((toast) => {
+        const seat = seats.get(toast.id);
+        const { data } = toast;
+        if (data === undefined || seat === undefined) return null;
         const style: ToastStackCardStyle = {
-          '--canopy-toast-offset-y': `${String(liveOffsets.get(toast.id) ?? 0)}px`,
+          '--canopy-toast-offset-y': `${String(seat.offsetY)}px`,
+          '--canopy-toast-index': seat.index,
         };
-        return toast.data === undefined ? null : (
+        const closable =
+          data.kind === 'toast' || data.item.dismiss !== undefined;
+        return (
           <Toast.Root
             key={toast.id}
-            toast={toast}
+            toast={
+              (toast.limited === true) === seat.hidden
+                ? toast
+                : { ...toast, limited: seat.hidden }
+            }
             swipeDirection={NO_BASE_UI_SWIPE}
             data-testid="toast-stack-card"
-            data-toast-stack-id={toast.id}
-            data-toast-intent={toast.data.item.intent}
+            data-toast-stack-id={closable ? toast.id : undefined}
+            data-toast-intent={data.item.intent}
+            {...(closable ? {} : { onKeyDown: keepOpenOnEscape })}
             style={style}
-            // Base UI moves focus to the next card when one closes; keyboard
-            // focus shows the shared ring, never the browser default outline.
             className={`canopy-toast focus-ring pointer-events-auto ${TOAST_CARD_SURFACE_CLASS}`}
           >
             <Toast.Content className="canopy-toast-content">
-              {renderToast(toast.data.item)}
+              {data.kind === 'toast'
+                ? renderToast(data.item)
+                : data.item.content}
             </Toast.Content>
           </Toast.Root>
         );
@@ -379,31 +396,58 @@ function ToastStackCards<T extends ToastStackItem>({
   );
 }
 
-/**
- * The shared notification stack, built on Base UI's headless toast.
- *
- * Hosts keep their own toast list (what to show, history, preferences) and
- * draw each card's content; the stack owns timing, stacking, motion, swipe to
- * dismiss (`toast-swipe.ts`), and the polite live region. Cards slide in from
- * the stack's side of the screen and leave to it. Cards rest as a deck with
- * the newest in front and spread out while the stack is hovered or focused.
- * F6 moves focus into the stack.
- *
- * Render it inside the host's notification corner
- * (`getInAppNotificationContainerClasses`); it fills that corner's width and
- * grows away from the screen edge.
- */
 export function ToastStack<T extends ToastStackItem>({
   toasts,
   placement,
   onClose,
   renderToast,
   swipeInput,
+  notices,
+  noticesHidden = false,
   'data-testid': dataTestId,
 }: ToastStackProps<T>): JSX.Element {
+  const [noticeCards, setNoticeCards] = useState(NO_NOTICE_CARDS);
+  const noticeHost = useMemo(
+    (): ToastStackNoticeHost => ({
+      show: (card): void => {
+        setNoticeCards((cards) => {
+          const shown = cards.find((each) => each.id === card.id);
+          if (shown === undefined) return [...cards, card];
+          if (
+            shown.intent === card.intent &&
+            shown.dismiss === card.dismiss &&
+            shown.content === card.content
+          )
+            return cards;
+          return cards.map((each) => (each.id === card.id ? card : each));
+        });
+      },
+      hide: (id): void => {
+        setNoticeCards((cards) => cards.filter((shown) => shown.id !== id));
+      },
+    }),
+    [],
+  );
+  const closeNotice = (id: string): void => {
+    const dismiss = noticeCards.find((card) => card.id === id)?.dismiss;
+    if (dismiss === undefined) setNoticeCards((cards) => [...cards]);
+    else dismiss();
+  };
   return (
-    <Toast.Provider limit={TOAST_STACK_LIMIT}>
-      <ToastStackSync toasts={toasts} onClose={onClose} />
+    <Toast.Provider limit={Number.POSITIVE_INFINITY}>
+      <ToastStackSync<T, T>
+        toasts={toasts}
+        dataOf={toastData}
+        onClose={onClose}
+      />
+      <ToastStackSync<T, ToastStackNoticeCard>
+        toasts={noticesHidden ? NO_NOTICE_CARDS : noticeCards}
+        dataOf={noticeData}
+        onClose={closeNotice}
+      />
+      <ToastStackNoticeContext.Provider value={noticeHost}>
+        {notices}
+      </ToastStackNoticeContext.Provider>
       <Toast.Viewport
         data-testid={dataTestId}
         data-edge={placement.startsWith('top') ? 'top' : 'bottom'}
@@ -420,10 +464,6 @@ export function ToastStack<T extends ToastStackItem>({
   );
 }
 
-/**
- * Names the toast for assistive technology: wrap the toast's headline in it.
- * Renders a `<span>`, so it can sit inside a `Notice` title.
- */
 export function ToastStackTitle({
   children,
 }: {
@@ -432,13 +472,6 @@ export function ToastStackTitle({
   return <Toast.Title render={<span />}>{children}</Toast.Title>;
 }
 
-/**
- * Describes the toast for assistive technology: wrap the toast's message in
- * it. Renders a `<span>`, so it can sit inside a `Notice` message. The message
- * shows at most three lines. `onOverflowChange` reports whether the clamp
- * hides any of it, so the host can offer the rest in a details view even when
- * its own text preview kept the whole message.
- */
 export function ToastStackDescription({
   children,
   onOverflowChange,
@@ -451,15 +484,10 @@ export function ToastStackDescription({
   useEffect(() => {
     onOverflowChangeRef.current = onOverflowChange;
   });
-  // Measured once per card: hosts hand in a fresh message element on every
-  // render, so keying this on `children` rebuilt the observers and forced a
-  // layout read each time the stack updated. A resize re-measures, and so
-  // does new text, which a clamp already at three lines would not resize for.
   useEffect(() => {
     const element = clampRef.current;
     if (element === null || onOverflowChangeRef.current === undefined) return;
     const report = (): void => {
-      // A pixel of slack absorbs subpixel line-height rounding.
       onOverflowChangeRef.current?.(
         element.scrollHeight > element.clientHeight + 1,
       );
@@ -492,28 +520,13 @@ export function ToastStackDescription({
 }
 
 export interface ToastStackActivatableCardProps {
-  /**
-   * Runs when the card itself is clicked or its screen-reader button is
-   * pressed. Without it the card is plain and not clickable.
-   */
   readonly onActivate?: () => void;
-  /** Accessible name of the card's screen-reader activation button. */
   readonly activateLabel: string;
-  /**
-   * Hand focus off the card before activating, so the Escape that closes a
-   * dialog the card opens leaves the toast alone.
-   */
   readonly blurFocusBeforeActivate?: boolean;
-  /** The toast's type, exposed as `data-toast-type`. */
   readonly toastType: string;
   readonly children: ReactNode;
 }
 
-/**
- * A stacked toast's card. With `onActivate`, a click anywhere outside the
- * card's own buttons activates it, and a visually hidden button gives keyboard
- * and screen-reader users the same path.
- */
 export function ToastStackActivatableCard({
   onActivate,
   activateLabel,
@@ -529,7 +542,6 @@ export function ToastStackActivatableCard({
   }, []);
   const activateCard = (card: HTMLElement): void => {
     const active = card.ownerDocument.activeElement;
-    // Escape should close only the detail dialog, even if focus was in the card.
     if (
       blurFocusBeforeActivate &&
       isHTMLElementNode(active) &&
@@ -567,8 +579,6 @@ export function ToastStackActivatableCard({
                   controller.abort();
                   if (Math.hypot(up.clientX - startX, up.clientY - startY) > 8)
                     return;
-                  // A drag that started here may have captured the pointer
-                  // on Toast.Root, retargeting the click away from this card.
                   pointerActivated.current = true;
                   activateCard(card);
                   window.setTimeout(() => {
@@ -592,23 +602,15 @@ export function ToastStackActivatableCard({
         clickable
           ? (e): void => {
               if (pointerActivated.current) return;
-              // The card's own buttons (Dismiss, Copy, an action) never also
-              // activate the card.
               if (isElementNode(e.target) && e.target.closest('button')) {
                 return;
               }
-              // Escape inside a toast closes it. Hand focus off before a
-              // dialog opens, so the Escape that closes the dialog leaves
-              // the toast alone.
               activateCard(e.currentTarget);
             }
           : undefined
       }
       data-testid="toast-card"
       data-toast-type={toastType}
-      // Inset: the card clips its content, so an outside ring would be cut.
-      // Only the hidden open button rings the card; Dismiss and the actions
-      // draw their own ring, so the card stays plain while they have focus.
       className={`rounded-2xl ${clickable ? 'cursor-pointer has-[[data-toast-open]:focus-visible]:outline-2 has-[[data-toast-open]:focus-visible]:-outline-offset-2 has-[[data-toast-open]:focus-visible]:outline-line-focus' : ''}`}
     >
       {clickable && (

@@ -31,15 +31,6 @@ function isGitExecutablePlatform(): boolean {
   );
 }
 
-/**
- * Settings › Advanced › Diagnostics › Git executable: the Git the app runs,
- * with its version, and Redetect and Browse to change it. Main validates the
- * executable; this only shows the {@link GitExecutableStatus} it returns, the
- * same status and recheck startup uses. On Linux without Git, a second row
- * shows how to install it.
- *
- * A validated executable picker, not a general PATH editor.
- */
 export function GitExecutableRows(): JSX.Element | null {
   const supported = isGitExecutablePlatform();
   const executableName =
@@ -58,7 +49,6 @@ export function GitExecutableRows(): JSX.Element | null {
         if (!cancelled) setStatus(next);
       })
       .catch((error: unknown) => {
-        // Non-fatal: the row shows the "not detected" state.
         reportClientAppError(error);
       });
     return (): void => {

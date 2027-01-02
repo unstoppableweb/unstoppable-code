@@ -1,0 +1,425 @@
+import { useEffect, useRef, type JSX, type ReactNode } from 'react';
+import {
+  Badge,
+  type BadgeSize,
+  type BadgeTone,
+  Chip,
+  type ChipForcedState,
+  Count,
+  type CountTone,
+  Dot,
+  type DotSize,
+  type DotTone,
+  Heading,
+  StatusGlyph,
+  type StatusGlyphSize,
+  Surface,
+} from '@canopy/ui-shared/components';
+import { STATUS_GLYPH_STATES } from '@canopy/ui-shared/lib';
+import {
+  FileIcon,
+  SparkleIcon,
+  ScheduleIcon,
+} from '@canopy/ui-shared/icons/AppIcons';
+
+const BADGE_TONES: readonly BadgeTone[] = [
+  'neutral',
+  'info',
+  'success',
+  'warning',
+  'danger',
+  'special',
+];
+const BADGE_SIZES: readonly BadgeSize[] = ['regular', 'compact'];
+const COUNT_TONES: readonly CountTone[] = ['neutral', 'unread', 'attention'];
+const COUNT_VALUES: readonly number[] = [0, 1, 12, 240];
+const DOT_TONES: readonly { tone: DotTone; meaning: string }[] = [
+  { tone: 'unread', meaning: 'Unread' },
+  { tone: 'attention', meaning: 'Waiting on you' },
+  { tone: 'filter', meaning: 'Filter on' },
+  { tone: 'working', meaning: 'Working' },
+  { tone: 'success', meaning: 'Connected' },
+  { tone: 'danger', meaning: 'Offline' },
+  { tone: 'pending', meaning: 'Not started' },
+];
+const DOT_SIZES: readonly DotSize[] = ['regular', 'large'];
+const GLYPH_SIZES: readonly StatusGlyphSize[] = [12, 14, 20];
+
+const LONG_LABEL = 'Waiting for the deploy preview to finish building';
+
+function Panel({
+  id,
+  title,
+  children,
+}: {
+  readonly id: 'badge' | 'count' | 'dot' | 'glyph' | 'chip' | 'context';
+  readonly title: string;
+  readonly children: ReactNode;
+}): JSX.Element {
+  return (
+    <section
+      id={id}
+      data-testid={`markers-lab-${id}`}
+      className="flex flex-col gap-3"
+    >
+      <Heading level={3} variant="title" data-lab-toc="">
+        {title}
+      </Heading>
+      <Surface variant="subtle" padding="default" gap="item">
+        {children}
+      </Surface>
+    </section>
+  );
+}
+
+function Cell({
+  label,
+  children,
+}: {
+  readonly label: string;
+  readonly children: ReactNode;
+}): JSX.Element {
+  return (
+    <div className="flex min-w-0 flex-col gap-1.5">
+      <div className="flex h-6 min-w-0 items-center gap-2">{children}</div>
+      <span className="text-2xs fg-tertiary">{label}</span>
+    </div>
+  );
+}
+
+export function BadgeSection(): JSX.Element {
+  return (
+    <Panel id="badge" title="Badge">
+      {BADGE_SIZES.map((size) => (
+        <div key={size} className="flex flex-col gap-3">
+          <span className="text-xs font-medium fg-secondary">
+            {size === 'regular' ? 'Regular, 18px capsule' : 'Compact, 16px tag'}
+          </span>
+          <div className="grid grid-cols-3 gap-3">
+            {BADGE_TONES.map((tone) => (
+              <Cell key={tone} label={tone}>
+                <Badge tone={tone} size={size}>
+                  {size === 'compact' ? 'added' : 'Connected'}
+                </Badge>
+              </Cell>
+            ))}
+            {BADGE_TONES.map((tone) => (
+              <Cell key={`${tone}-icon`} label={`${tone}, icon`}>
+                <Badge tone={tone} size={size} icon={SparkleIcon}>
+                  {size === 'compact' ? 'new' : 'Update available'}
+                </Badge>
+              </Cell>
+            ))}
+            {BADGE_TONES.map((tone) => (
+              <Cell key={`${tone}-muted`} label={`${tone}, muted`}>
+                <Badge tone={tone} size={size} muted>
+                  {size === 'compact' ? 'PK' : 'Done'}
+                </Badge>
+              </Cell>
+            ))}
+          </div>
+          <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+            <Cell label="Long label">
+              <Badge size={size}>{LONG_LABEL}</Badge>
+            </Cell>
+            <Cell label="Long label in a 120px cell (clips)">
+              <div className="w-30 overflow-hidden">
+                <Badge size={size}>{LONG_LABEL}</Badge>
+              </div>
+            </Cell>
+          </div>
+        </div>
+      ))}
+    </Panel>
+  );
+}
+
+export function CountSection(): JSX.Element {
+  return (
+    <Panel id="count" title="Count">
+      <span className="text-xs font-medium fg-secondary">Next to a label</span>
+      <div className="flex flex-wrap gap-6">
+        {COUNT_VALUES.map((value) => (
+          <Cell key={value} label={String(value)}>
+            <span className="flex items-center gap-1.5 text-s fg-primary">
+              Jobs <Count value={value} />
+            </span>
+          </Cell>
+        ))}
+      </div>
+      <span className="text-xs font-medium fg-secondary">On an icon</span>
+      <div className="grid grid-cols-4 gap-3">
+        {COUNT_TONES.map((tone) =>
+          COUNT_VALUES.map((value) => (
+            <Cell key={`${tone}-${value}`} label={`${tone}, ${value}`}>
+              <Count value={value} placement="icon" tone={tone} />
+            </Cell>
+          )),
+        )}
+      </div>
+    </Panel>
+  );
+}
+
+export function DotSection(): JSX.Element {
+  return (
+    <Panel id="dot" title="Dot">
+      {DOT_SIZES.map((size) => (
+        <div key={size} className="flex flex-col gap-3">
+          <span className="text-xs font-medium fg-secondary">
+            {size === 'regular'
+              ? 'Regular, 6px'
+              : 'Large, 8px, in a leading icon slot'}
+          </span>
+          <div className="grid grid-cols-2 gap-3 md:grid-cols-6">
+            {DOT_TONES.map(({ tone, meaning }) => (
+              <Cell key={tone} label={tone}>
+                <span className="flex items-center gap-1.5 text-s fg-primary">
+                  <Dot tone={tone} size={size} /> {meaning}
+                </span>
+              </Cell>
+            ))}
+          </div>
+        </div>
+      ))}
+      <div className="flex flex-col gap-3">
+        <span className="text-xs font-medium fg-secondary">
+          Ring, 8px, a still live state under reduced motion
+        </span>
+        <div className="grid grid-cols-2 gap-3 md:grid-cols-6">
+          {DOT_TONES.map(({ tone, meaning }) => (
+            <Cell key={tone} label={tone}>
+              <span className="flex items-center gap-1.5 text-s fg-primary">
+                <Dot tone={tone} variant="ring" size="large" /> {meaning}
+              </span>
+            </Cell>
+          ))}
+        </div>
+      </div>
+    </Panel>
+  );
+}
+
+export function GlyphSection(): JSX.Element {
+  return (
+    <Panel id="glyph" title="StatusGlyph">
+      {GLYPH_SIZES.map((size) => (
+        <div key={size} className="flex flex-wrap items-center gap-4">
+          <span className="w-10 text-xs fg-tertiary">{size}px</span>
+          {STATUS_GLYPH_STATES.map((state) => (
+            <span
+              key={state}
+              className="flex items-center gap-1 text-xs fg-secondary"
+            >
+              <StatusGlyph state={state} size={size} />
+              {state}
+            </span>
+          ))}
+        </div>
+      ))}
+    </Panel>
+  );
+}
+
+const noop = (): void => {};
+
+function Focused({ children }: { readonly children: ReactNode }): JSX.Element {
+  const ref = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    ref.current
+      ?.querySelector<HTMLButtonElement>('button')
+      ?.focus({ preventScroll: true });
+  }, []);
+  return (
+    <div ref={ref} className="flex min-w-0">
+      {children}
+    </div>
+  );
+}
+
+export function ChipSection(): JSX.Element {
+  const forced: readonly { label: string; state: ChipForcedState }[] = [
+    { label: 'Hover', state: 'hover' },
+    { label: 'Pressed', state: 'pressed' },
+  ];
+  return (
+    <Panel id="chip" title="Chip">
+      <div className="grid grid-cols-2 gap-4 md:grid-cols-4">
+        <Cell label="Rest, not clickable">
+          <Chip>Fast</Chip>
+        </Cell>
+        <Cell label="Rest, clickable">
+          <Chip onClick={noop}>Fast</Chip>
+        </Cell>
+        {forced.map(({ label, state }) => (
+          <Cell key={state} label={label}>
+            <Chip onClick={noop} forcedState={state}>
+              Fast
+            </Chip>
+          </Cell>
+        ))}
+        <Cell label="Focus-visible">
+          <Focused>
+            <Chip onClick={noop}>Fast</Chip>
+          </Focused>
+        </Cell>
+        <Cell label="Disabled">
+          <Chip onClick={noop} onRemove={noop} disabled>
+            Fast
+          </Chip>
+        </Cell>
+        <Cell label="Icon">
+          <Chip icon={FileIcon} onClick={noop}>
+            README.md
+          </Chip>
+        </Cell>
+        <Cell label="Removable">
+          <Chip icon={FileIcon} onClick={noop} onRemove={noop}>
+            README.md
+          </Chip>
+        </Cell>
+        <Cell label="Remove only">
+          <Chip onRemove={noop}>design.png</Chip>
+        </Cell>
+        <Cell label="Remove button hover">
+          <Chip
+            icon={FileIcon}
+            onClick={noop}
+            onRemove={noop}
+            forcedState="remove-hover"
+          >
+            README.md
+          </Chip>
+        </Cell>
+        <Cell label="Truncated at 160px">
+          <Chip
+            icon={FileIcon}
+            onClick={noop}
+            onRemove={noop}
+            className="max-w-40"
+          >
+            a-very-long-file-name-that-keeps-going.tsx
+          </Chip>
+        </Cell>
+        <Cell label="Selected: no remove button, even with onRemove">
+          <Chip onClick={noop} onRemove={noop} selected>
+            From develop
+          </Chip>
+        </Cell>
+        <Cell label="Calendar event">
+          <Chip icon={ScheduleIcon} onClick={noop}>
+            Standup 10:00
+          </Chip>
+        </Cell>
+      </div>
+    </Panel>
+  );
+}
+
+function ContextRow({
+  label,
+  children,
+}: {
+  readonly label: ReactNode;
+  readonly children: ReactNode;
+}): JSX.Element {
+  return (
+    <Surface variant="section" boundary="between-rows">
+      <div className="flex min-h-8 items-center justify-between gap-3 px-3 py-1.5 text-s fg-primary">
+        <span className="min-w-0 truncate">{label}</span>
+        <span className="flex shrink-0 items-center gap-1.5">{children}</span>
+      </div>
+    </Surface>
+  );
+}
+
+export function ContextSection(): JSX.Element {
+  return (
+    <Panel id="context" title="In context">
+      <span className="text-xs font-medium fg-secondary">Schema diagram</span>
+      <Surface variant="subtle" corner="8" className="w-full max-w-90">
+        <Surface variant="section" boundary="bottom">
+          <div className="px-3 py-1.5 text-xs font-medium fg-primary">
+            users
+          </div>
+        </Surface>
+        <ContextRow label={<span className="font-mono text-xs">id uuid</span>}>
+          <Badge size="compact">PK</Badge>
+        </ContextRow>
+        <ContextRow
+          label={<span className="font-mono text-xs">org_id uuid</span>}
+        >
+          <Badge size="compact">FK</Badge>
+          <Badge size="compact" tone="success">
+            added
+          </Badge>
+        </ContextRow>
+        <ContextRow
+          label={<span className="font-mono text-xs">email text</span>}
+        >
+          <Badge size="compact" tone="warning">
+            changed
+          </Badge>
+        </ContextRow>
+      </Surface>
+
+      <span className="text-xs font-medium fg-secondary">Settings</span>
+      <Surface variant="subtle" corner="8" className="w-full max-w-160">
+        <ContextRow label="Linear plugin">
+          <Badge tone="info">Update available</Badge>
+        </ContextRow>
+        <ContextRow label="Model alias: fast">
+          <Badge>Customized</Badge>
+        </ContextRow>
+      </Surface>
+
+      <span className="text-xs font-medium fg-secondary">Cloud sync</span>
+      <Surface variant="subtle" corner="8" className="w-full max-w-160">
+        <ContextRow label="Cloud sync">
+          <Dot tone="success" />
+          <span className="text-xs fg-secondary">Connected</span>
+        </ContextRow>
+        <ContextRow label="Build worker">
+          <Dot tone="danger" />
+          <span className="text-xs fg-secondary">Offline</span>
+        </ContextRow>
+      </Surface>
+
+      <span className="text-xs font-medium fg-secondary">Terminals</span>
+      <Surface variant="subtle" corner="8" className="w-full max-w-160">
+        <ContextRow label="Terminal 1">
+          <Dot tone="working" />
+          <span className="text-xs fg-secondary">node</span>
+        </ContextRow>
+        <ContextRow label="Terminal 2">
+          <Dot tone="unread" />
+          <span className="text-xs fg-secondary">exit 0, not seen</span>
+        </ContextRow>
+      </Surface>
+
+      <span className="text-xs font-medium fg-secondary">Composer</span>
+      <Surface
+        variant="subtle"
+        padding="compact"
+        gap="inline"
+        className="w-full max-w-160"
+      >
+        <div className="flex flex-wrap gap-1.5">
+          <Chip icon={FileIcon} onClick={noop} onRemove={noop}>
+            README.md
+          </Chip>
+          <Chip icon={FileIcon} onClick={noop} onRemove={noop}>
+            screenshot-2026-10-30.png
+          </Chip>
+        </div>
+        <span className="text-s fg-tertiary">Ask anything…</span>
+        <div className="flex items-center gap-1.5">
+          <Chip onClick={noop}>Fast</Chip>
+          <Chip icon={SparkleIcon} onClick={noop} onRemove={noop}>
+            Plan
+          </Chip>
+        </div>
+      </Surface>
+    </Panel>
+  );
+}

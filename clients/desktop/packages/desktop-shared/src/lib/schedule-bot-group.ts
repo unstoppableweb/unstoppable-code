@@ -1,11 +1,3 @@
-/**
- * CAN-7401: a workflow step that starts a Bot task in a sidebar group
- * (`builtin/create-bot-entry` with `group`) runs only in the default Bot,
- * since a custom Bot's workspace has no sidebar groups. The run refuses a
- * custom Bot there, so every save that could pair the two checks this one
- * rule first: the workflow page's Save, the pipeline save in main and each
- * schedule write in main.
- */
 import { APP_ADVISOR_BOT_ID } from '@canopy/agent-actions/families/bots/actions';
 import {
   getTriggerInputDefs,
@@ -15,10 +7,8 @@ import {
 import { scheduleRunEvent } from './schedule-run-event';
 import { workflowBotInputs } from './shared-workflow-inputs';
 
-// One copy, shared with the shared Bot install gate (CAN-9550).
 export { SCHEDULE_BOT_GROUP_MESSAGE } from '@canopy/pipeline-interop/schedule-run-event';
 
-/** A declared input default as the text a schedule stores. */
 function defaultText(value: unknown): string {
   if (typeof value === 'string') return value;
   if (typeof value === 'number' || typeof value === 'boolean')
@@ -26,12 +16,6 @@ function defaultText(value: unknown): string {
   return '';
 }
 
-/**
- * The first Bot input that would run a grouped `builtin/create-bot-entry`
- * step of `pipeline` in a custom Bot, given a schedule's inputs, or
- * undefined. An empty value runs with the input's default, as the run
- * resolves it.
- */
 export function scheduleBotGroupConflict(
   pipeline: Pipeline | null | undefined,
   inputs: ReadonlyMap<string, string>,
@@ -53,7 +37,6 @@ export function scheduleBotGroupConflict(
   return undefined;
 }
 
-/** Whether any step of `pipeline` starts a Bot task in a sidebar group. */
 export function pipelineGroupsBotEntries(
   pipeline: Pipeline | null | undefined,
 ): boolean {

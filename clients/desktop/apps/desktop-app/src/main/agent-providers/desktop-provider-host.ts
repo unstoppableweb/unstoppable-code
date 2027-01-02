@@ -23,18 +23,11 @@ import {
 
 export const PROVIDER_STATUS_DEADLINE_MS = 25_000;
 
-/** Where the host reads; production values lazy-import their modules on first use. */
 export interface DesktopProviderSources {
   buildRegistry(): ModelRegistrySnapshot | Promise<ModelRegistrySnapshot>;
-  /** Platform support (platformSupported) narrowed by the rollout flags. */
   supported():
     | Readonly<Record<WorkerAgentProviderId, boolean>>
     | Promise<Readonly<Record<WorkerAgentProviderId, boolean>>>;
-  /**
-   * Which providers this platform can run, from pinned runtime artifacts and
-   * platform checks alone: no executable lookup, hashing, status read or
-   * rollout flag.
-   */
   platformSupported():
     | Readonly<Record<WorkerAgentProviderId, boolean>>
     | Promise<Readonly<Record<WorkerAgentProviderId, boolean>>>;
@@ -73,7 +66,6 @@ async function readNativeAuthState(
   return nativeAuthState(status, userSupplied);
 }
 
-/** Pinned runtime artifacts and platform checks only. */
 async function readPlatformSupport(): Promise<
   Readonly<Record<WorkerAgentProviderId, boolean>>
 > {
@@ -84,7 +76,6 @@ async function readPlatformSupport(): Promise<
     import('@canopy/desktop-shared/node/opencode/runtime-metadata'),
   ]);
   return {
-    // macOS and Linux, where a pinned CLI exists; Windows stays refused.
     antigravity: antigravity.getAntigravityRuntimeArtifact() !== undefined,
     claude: true,
     codex: true,
@@ -188,6 +179,7 @@ const productionSources = {
             ...(scope.chatId ? { chatId: scope.chatId } : {}),
           }
         : undefined,
+      { askOnce: true },
     );
   },
   async refreshPolicy(owner: WorkOwner | undefined): Promise<void> {
@@ -211,13 +203,11 @@ interface RegistryCapture {
   afterProbe?: () => Promise<void>;
   lateGoogleRejection?: () => Promise<ModelRegistrySnapshot | undefined>;
   isCurrentGoogleRejection?: () => boolean;
-  /** The providers the host's own list answered, in its order. */
   listed?: readonly WorkerAgentProviderId[];
 }
 
 const registryCapture = new AsyncLocalStorage<RegistryCapture>();
 
-/** Run `fn` with a capture slot; the host stores the registry snapshot it built there. */
 export async function runWithModelRegistryCapture<T>(
   fn: () => Promise<T>,
   recheck = false,
@@ -279,7 +269,6 @@ function errorName(error: unknown): string {
 
 class PolicyReadFailed extends Error {}
 
-/** The desktop host: local authority, the in-process worker target (D5). */
 export function createDesktopProviderHost(
   sources: DesktopProviderSources = desktopProviderSources,
 ): WorkerAgentProviderHost {
@@ -348,14 +337,10 @@ export function createDesktopProviderHost(
       ]);
 
       const capture = registryCapture.getStore();
-      // Setup facts can change while the controller waits. Build the reply
-      // after its notifications, outside the capture scope for any nested read.
       if (probe && capture?.afterProbe)
         await registryCapture.exit(capture.afterProbe);
       const registry = await sources.buildRegistry();
       if (capture) {
-        // A Connect request can return before its native session finishes.
-        // Only the rejection from that read may continue that user's action.
         if (
           capture.recheck &&
           googleRead &&
@@ -370,8 +355,6 @@ export function createDesktopProviderHost(
             return latest.antigravitySignIn === 'required' ? latest : undefined;
           };
         }
-        // The status deadline can expire before discovery even starts. A
-        // cached rejection cannot authorize a sign-in prompt for this probe.
         const snapshot: ModelRegistrySnapshot =
           probe &&
           registry.antigravitySignIn === 'required' &&

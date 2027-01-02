@@ -14,11 +14,6 @@ type CoworkProjectMenuKey =
   | 'import-session'
   | 'move-to-organization';
 
-/**
- * The Cowork project row's command rows: Pin first, as on every sidebar row
- * menu, then the project's own commands. The host closes the menu and hands
- * focus back before running the picked command.
- */
 export function coworkProjectMenuItems({
   pinned,
   onTogglePin,

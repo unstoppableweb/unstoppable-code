@@ -1,5 +1,3 @@
-// Deterministic archive/activity contention using the real lock and IPC handler.
-// Shared by the durable archived-container spec and its visual evidence.
 import { execFileSync } from 'node:child_process';
 import {
   mkdirSync,
@@ -60,7 +58,6 @@ export function seedArchiveActivityFixture({
   const worktreesPath = path.join(workspaceRoot, 'worktrees.json');
   const worktrees = JSON.parse(readFileSync(worktreesPath, 'utf8'));
   const original = worktrees.worktrees[0];
-  // Include local Git state in the retained container alongside the chat.
   const localPackagePath = path.join(workspace.worktreePath, 'package.json');
   writeFileSync(
     localPackagePath,
@@ -148,9 +145,6 @@ export async function launchArchiveActivityFixture(
     await app.waitForShell({ timeout: 30_000 });
     await app.openMainPage();
     if (preloadSibling) {
-      // Most archive regressions keep their original eager fixture behavior.
-      // Responsiveness coverage disables this so navigation also proves cold
-      // sibling hydration while archive capture remains held.
       await app.selectWorktree(otherId);
       await expect(chatPanelLocator(window)).toBeVisible();
     }
@@ -207,9 +201,7 @@ export async function launchArchiveActivityFixture(
               const fn = restores.pop();
               try {
                 fn?.();
-              } catch {
-                // Best-effort rollback of earlier overrides.
-              }
+              } catch {}
             }
           };
           const wrapInvoke = (channel, wrapper, { optional = false } = {}) => {
@@ -367,7 +359,6 @@ export async function launchArchiveActivityFixture(
                       });
                       for (const name of [
                         'flushScope',
-                        'flushScopeForArchivedContainerCaptureDuringDeletion',
                         'captureStorageScope',
                       ]) {
                         const originalFlush = service[name].bind(service);
@@ -558,8 +549,6 @@ export async function launchArchiveActivityFixture(
               const activity = localActivity;
               const { AsyncResource } =
                 process.getBuiltinModule('node:async_hooks');
-              // Construct outside the archive's AsyncLocalStorage context, just
-              // like terminal output arriving while an archive is in progress.
               const background = new AsyncResource(
                 'archive-background-activity',
               );
@@ -607,8 +596,6 @@ export async function launchArchiveActivityFixture(
                     commitReady();
                     await gate;
                   }
-                  // Exercise the real observer outside its minute-long coalescing
-                  // interval, without advancing the rest of the app's clock.
                   const realNow = Date.now;
                   let pending;
                   try {
@@ -619,11 +606,7 @@ export async function launchArchiveActivityFixture(
                   }
                   await pending;
                 });
-                for (const name of [
-                  'flushScope',
-                  'flushScopeForArchivedContainerCaptureDuringDeletion',
-                  'captureStorageScope',
-                ]) {
+                for (const name of ['flushScope', 'captureStorageScope']) {
                   const originalFlush = service[name].bind(service);
                   service[name] = (...flushArgs) => {
                     if (targetsScope(name, flushArgs) && observation.entered) {
@@ -677,10 +660,6 @@ export async function launchArchiveActivityFixture(
                 observation.entered = true;
                 const archive = invoke(event, ...args);
                 if (activityMode === 'settings-commit') {
-                  // Settings commands hold a runtime-start reservation until
-                  // their commit observer returns. Archive drains that
-                  // reservation before capture, so release this held commit
-                  // after the archive request enters, not from a capture hook.
                   await new Promise((resolve) => setImmediate(resolve));
                   releaseCommit();
                 }
@@ -696,9 +675,6 @@ export async function launchArchiveActivityFixture(
                 return result;
               }
               if (queueActivity) {
-                // Queue external activity once archive capture actually holds
-                // the project lock, rather than adding an artificial outer lock
-                // around the entire IPC handler (including admission drain).
                 const service = activity.getChatStateService();
                 let queued = false;
                 for (const name of ['flushScope', 'captureStorageScope']) {
@@ -929,9 +905,7 @@ export async function installArchiveCaptureBarrier(
           const fn = restores.pop();
           try {
             fn?.();
-          } catch {
-            // Best-effort rollback of earlier overrides.
-          }
+          } catch {}
         }
       };
       const wrapInvoke = (channel, wrapper, { optional = false } = {}) => {
@@ -1162,8 +1136,6 @@ export async function deleteArchiveActivityWorktree({
   await archiveRow.getByTestId('worktree-actions-menu-button').click();
   await window.getByTestId('worktree-actions-menu-delete').click();
   const dialog = window.getByRole('dialog', { name: /^Delete worktree/ });
-  // A known clean/done worktree can delete directly. Otherwise confirm its
-  // branch handling; only then check authoritative completion in the caller.
   await expect
     .poll(
       async () =>
@@ -1172,8 +1144,6 @@ export async function deleteArchiveActivityWorktree({
     .toBe(true);
   if (await dialog.isVisible()) {
     if (buildKind === 'production') {
-      // Automation-only test IDs are absent from the release bundle.
-      // The branch switch keeps the local branch by default.
       await dialog
         .getByRole('button', { name: 'Delete worktree', exact: true })
         .click();
@@ -1197,8 +1167,6 @@ export async function closeArchiveActivityFixture({
   userDataDir,
 }) {
   await releaseArchiveActivityBarrier(electronApp).catch(() => undefined);
-  // A red regression run intentionally wedges main's archive queue.
-  // Exit only this isolated harness process so cleanup cannot hang.
   const blocked = await electronApp
     .evaluate(
       () =>

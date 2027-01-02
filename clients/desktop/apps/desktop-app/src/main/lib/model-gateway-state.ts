@@ -13,7 +13,6 @@ import {
 } from '@canopy/desktop-shared/types';
 import {
   accountUsesDeviceModelGateway,
-  findOwnerGateway,
   gatewayRequirementForOwner,
   isModelExcludedByGatewayRequirement,
   isOrgGatewayRouteUsableByOwner,
@@ -36,12 +35,15 @@ import {
   toPublicCanopyCloudAccountState,
 } from './canopy-cloud-account-store';
 import { updateOrgGatewayModelCatalog } from './model-config';
-import { hasUsableModelGatewayCredential } from './model-gateway-credential-store';
 import { getModelGatewayMarkerFilePath } from './paths';
 import { writeFileAtomically } from './atomic-file';
+import { persistedMarkerMatches } from './persisted-marker';
 import { shouldRecordUnknownEnforcementOwner } from '../agents/work-owner';
 import { modelGatewayAccountFields } from '@canopy/desktop-shared/lib/org-enforced-parsing';
-import { readLocalModelGatewaySnapshot } from './local-model-gateway-store';
+import {
+  hasUsableModelGatewayCredentialInCustody,
+  readModelGatewayDeviceSnapshot,
+} from '../canopy-runtime/model-gateway-custody-callers';
 import { readModelGatewayDeviceOptOutsForRouting } from './model-gateway-device-use';
 import { setModelGatewayEgressOrigins } from '../local-only/gateway-egress-origin';
 
@@ -70,21 +72,15 @@ export type ModelGatewayAccountUpdate =
 
 let currentIndex: ModelGatewayIndex = resolveModelGatewayIndex(null);
 
-/** Log a device gateway read failure once until a read succeeds again. */
 let localProjectionFailureLogged = false;
 
 export type LocalModelGatewayProjectionRead =
   | { ok: true; projection: PersonalModelGatewayProjection | null }
   | { ok: false };
 
-/**
- * The device gateway's routable projection, or `ok: false` when the device
- * store can't be read. Policy callers keep the last known only-mode on
- * failure instead of reading it as no device gateway.
- */
 export async function readLocalModelGatewayProjectionStatus(): Promise<LocalModelGatewayProjectionRead> {
   try {
-    const { gateway, gatewayKind } = await readLocalModelGatewaySnapshot();
+    const { gateway, gatewayKind } = await readModelGatewayDeviceSnapshot();
     const projection = localModelGatewayProjection(gateway, gatewayKind);
     localProjectionFailureLogged = false;
     return { ok: true, projection };
@@ -98,22 +94,12 @@ export async function readLocalModelGatewayProjectionStatus(): Promise<LocalMode
   }
 }
 
-/**
- * The device gateway's routable projection, or null. For routing only: a
- * read failure is no device gateway, so it never grants a route.
- */
 export async function readLocalModelGatewayProjection(): Promise<PersonalModelGatewayProjection | null> {
   const read = await readLocalModelGatewayProjectionStatus();
   return read.ok ? read.projection : null;
 }
 let markerCache: ModelGatewayMarkerFile | null = null;
-/**
- * The Personal gateways this computer holds a key for, each as
- * `organizationId`, gateway and URL, when that key was saved for the
- * gateway's current URL.
- */
 let personalKeyEndpoints: ReadonlySet<string> = new Set();
-/** Latest key refresh; an older one that finishes later is dropped. */
 let personalKeyRefresh = 0;
 let markerWriteQueue: Promise<void> = Promise.resolve();
 const UNKNOWN_OWNER_DIAGNOSTIC_INTERVAL_MS = 5 * 60 * 1000;
@@ -209,7 +195,6 @@ function markerForAccount(
       (index.personalOrganizationId
         ? index.byOrganization.get(index.personalOrganizationId)?.enforced
         : false),
-    // Only while it routes here: this computer may opt out of it (CAN-7657).
     personalModelGateway:
       index.personalOrganizationId !== undefined &&
       index.byOrganization.has(index.personalOrganizationId)
@@ -221,7 +206,6 @@ function markerForAccount(
   };
 }
 
-/** Admission observes the persisted projection after its effective route read. */
 export function settleModelGatewayMarkerWrites(): Promise<void> {
   return markerWriteQueue;
 }
@@ -237,6 +221,7 @@ function writeMarker(marker: ModelGatewayMarkerFile): void {
   )}\n`;
   markerWriteQueue = markerWriteQueue
     .then(async () => {
+      if (await persistedMarkerMatches(path, marker)) return;
       await mkdir(dirname(path), { recursive: true });
       await writeFileAtomically(path, contents, {
         encoding: 'utf8',
@@ -267,9 +252,7 @@ function recordDiagnostic(
       reason,
       ...(errorMessage === undefined ? {} : { error: errorMessage }),
     });
-  } catch {
-    // Diagnostics are best effort and may never weaken the boundary.
-  }
+  } catch {}
 }
 
 function recordUnknownOwner(
@@ -327,11 +310,6 @@ function endpointKey(
   ]);
 }
 
-/**
- * The label a gateway's models show under: the default keeps the owner's
- * (its name, else the organization's or its host); another gateway uses its
- * own unique name, else its host.
- */
 function gatewayLabel(
   gateway: OrganizationModelGateway,
   route: OwnerModelGatewayRoute,
@@ -360,9 +338,6 @@ function catalogGateways(
     const personal = organizationId === index.personalOrganizationId;
     gateway.gateways.forEach((route, position) => {
       if (!route.baseUrl) return;
-      // Without a key for its current URL, a personal gateway can't send
-      // from this computer. "Use only my AI gateways" still blocks other
-      // models through the requirement; the picker offers adding the key.
       if (
         personal &&
         !personalKeyEndpoints.has(
@@ -398,13 +373,6 @@ type ModelGatewayAccountInput = Pick<
   | 'personalModelGatewayEnforcementUnavailable'
 >;
 
-/**
- * The gateway base URLs the account record itself names: every organization
- * `model-gateway` policy across all memberships, and the Personal gateway
- * while it is on. Reads the account argument only, never the resolved index,
- * so the device gateway and `localGateway` are excluded. A policy the parser
- * marked unavailable carries no policy entry and contributes nothing.
- */
 function accountModelGatewayBaseUrls(
   account: ModelGatewayAccountInput | null,
 ): string[] {
@@ -450,13 +418,11 @@ export function setCurrentModelGatewayAccount(
     gateway
       ? {
           baseUrl: gateway.baseUrl,
-          // A new kind changes the adapter the route needs.
           gatewayKind: gateway.gatewayKind,
           enforced: gateway.enforced,
           promptCachePassthrough: gateway.promptCachePassthrough,
           models: gateway.models,
           unavailable: gateway.unavailable,
-          // Every gateway's URL, kind and models route sessions too.
           gateways: gateway.gateways.map((route) => ({
             gatewayId: route.gatewayId,
             baseUrl: route.baseUrl,
@@ -477,8 +443,6 @@ export function setCurrentModelGatewayAccount(
     currentIndex.accountUnavailable !== next.accountUnavailable ||
     currentIndex.personalUnavailable !== next.personalUnavailable;
   currentIndex = next;
-  // Self-host egress: the origins this account record names (a no-op in
-  // other builds). Replaces the list, so a signed-out or null account clears.
   setModelGatewayEgressOrigins(accountModelGatewayBaseUrls(account));
   writeMarker(markerForAccount(account, next));
   if (accountChanged || catalogChanged) {
@@ -491,11 +455,6 @@ export function setCurrentModelGatewayAccount(
       : { changed: false, changedOrganizationIds: [], catalogChanged };
 }
 
-/**
- * Re-reads whether this computer has a key for the personal gateway's current
- * URL. Returns true when that changed, so the caller can republish the model
- * registry.
- */
 export async function refreshPersonalGatewayKey(): Promise<boolean> {
   const refresh = ++personalKeyRefresh;
   const organizationId = currentIndex.personalOrganizationId;
@@ -507,16 +466,14 @@ export async function refreshPersonalGatewayKey(): Promise<boolean> {
     if (!organizationId || !route.baseUrl) continue;
     try {
       if (
-        await hasUsableModelGatewayCredential(
+        await hasUsableModelGatewayCredentialInCustody(
           organizationId,
           route.baseUrl,
           route.gatewayId,
         )
       )
         next.add(endpointKey(organizationId, route.gatewayId, route.baseUrl));
-    } catch {
-      // Unreadable secure storage holds no usable key.
-    }
+    } catch {}
   }
   if (
     refresh !== personalKeyRefresh ||
@@ -539,18 +496,12 @@ export async function getModelGatewayRequirementForOwner(
   if (result.status === 'ok') {
     const account = toPublicCanopyCloudAccountState(result.entry);
     const local = await readLocalModelGatewayProjectionStatus();
-    // An unreadable device gateway matters only while it routes Personal
-    // work; then the marker's only-mode decides, and is not rewritten.
     if (local.ok || !accountUsesDeviceModelGateway(account)) {
-      // An unknown "Use on this computer" choice counts the optional hosted
-      // Personal gateway as off; every other policy is the current account's.
       const index = resolveModelGatewayIndex(
         account,
         local.ok ? local.projection : null,
         await readModelGatewayDeviceOptOutsForRouting(account),
       );
-      // Only the account applier advances the shared index: an admission read
-      // must not consume the diff before session invalidation processes it.
       writeMarker(markerForAccount(account, index));
       return gatewayRequirementForOwner(index, enforcementOwner);
     }
@@ -568,35 +519,8 @@ export async function getModelGatewayRequirementForOwner(
   return requirementFromMarker(marker, enforcementOwner);
 }
 
-/**
- * The gateway index the account applier last advanced. The default-model
- * resolver reads the Personal gateway's saved model order from it (CAN-6444).
- */
 export function getCurrentModelGatewayIndex(): ModelGatewayIndex {
   return currentIndex;
-}
-
-/**
- * The kind of the gateway this account routes for an organization at this
- * URL, for a key check. `gatewayId` names the gateway, since two can share a
- * URL; omitted means the default. Undefined when the gateway isn't routed
- * here or now sits at another URL.
- */
-export function currentModelGatewayKind(
-  organizationId: string,
-  baseUrl: string,
-  gatewayId?: string,
-): AiGatewayKind | undefined {
-  const id = normalizeUuid(organizationId);
-  const route = findOwnerGateway(
-    id ? currentIndex.byOrganization.get(id) : undefined,
-    gatewayId,
-  );
-  if (!route?.baseUrl) return undefined;
-  return normalizeModelGatewayBaseUrl(route.baseUrl) ===
-    normalizeModelGatewayBaseUrl(baseUrl)
-    ? route.gatewayKind
-    : undefined;
 }
 
 export function getCurrentModelGatewayRequirementForOwner(

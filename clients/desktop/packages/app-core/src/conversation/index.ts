@@ -3,11 +3,6 @@ import type {
   RemoteControlChatPart,
 } from '@canopy/protocol/remote-control/shell';
 
-/**
- * Host-neutral contract for a bound cloud conversation: what the client and
- * presentation layers read from a binding. Engine and wire state stay with
- * the host adapter, which extends these types.
- */
 export interface ConversationHostIdentity {
   readonly accountKey: string;
   readonly authGeneration: string;
@@ -42,7 +37,6 @@ export interface ConversationPresentationRow {
 
 export interface ConversationPresentationTurn {
   readonly turnId: string;
-  /** The canonical id of the user message that opened the turn. */
   readonly userMessageId: string;
   readonly startedAtMs: number | null;
 }
@@ -53,11 +47,9 @@ export interface ConversationPresentation {
   readonly sessionStatus: string;
   readonly transcript: readonly ConversationPresentationRow[];
   readonly activeExecution: ConversationPresentationTurn | null;
-  /** The state the host last read; null before its first read. Optional: a host may not track it. */
   readonly stateVersion?: string | null;
 }
 
-/** A binding the presentation layer opens, reads and closes. */
 export interface ConversationPresentationSource<
   View extends ConversationPresentation = ConversationPresentation,
 > {

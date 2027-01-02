@@ -1,9 +1,3 @@
-/**
- * The workflow designer's trigger card (CAN-4224 phase 04): how a workflow
- * starts, read from `on:`, and which steps run only for one entry. Its one
- * edit writes `on:` and nothing else, and never adds or removes `workflow`,
- * whose two-release rollout CAN-5782 owns.
- */
 import {
   getTriggerInputDefs,
   getTriggerTypes,
@@ -32,7 +26,6 @@ import {
   type ContextUse,
 } from './workflow-designer-conditions';
 
-/** A brand's internal name as the expression root it is read under. */
 export function toExpressionRoot(value: string): string {
   return value
     .split(/[-_]+/)
@@ -43,10 +36,6 @@ export function toExpressionRoot(value: string): string {
     .join('');
 }
 
-/**
- * The names the executor puts a run's context under, `event_name` with it:
- * `canopy`, the brand's internal name, and that name as an expression root.
- */
 export function runContextRoots(brandInternalName: string): readonly string[] {
   return [
     ...new Set([
@@ -57,7 +46,6 @@ export function runContextRoots(brandInternalName: string): readonly string[] {
   ];
 }
 
-/** The entries a person can start a workflow from by hand. */
 export type WorkflowManualEntry = 'run' | 'approved-plan' | 'new-task';
 
 export const WORKFLOW_MANUAL_ENTRIES: readonly WorkflowManualEntry[] = [
@@ -71,11 +59,6 @@ const CHILD_PARENT_EVENTS: readonly (WorkflowManualEntry | 'other')[] = [
   'other',
 ];
 
-/**
- * The `event_name` a child-callable workflow receives for a parent event,
- * matching `resolveChildEventName` in `step-runner.ts` (falling back to
- * `dispatch` while Run is declared, or `workflow` otherwise).
- */
 function childEventForParent(
   parent: WorkflowManualEntry | 'other',
   declared: ReadonlySet<WorkflowManualEntry>,
@@ -97,48 +80,23 @@ const ENTRY_OF: Readonly<Partial<Record<string, WorkflowManualEntry>>> = {
 };
 
 export interface WorkflowTrigger {
-  /** The manual entries `on:` turns on, in the card's order. */
   readonly entries: readonly WorkflowManualEntry[];
-  /** `on:` names `workflow`, which the card shows and never changes. */
   readonly fromWorkflow: boolean;
-  /**
-   * Steps that run for one entry only, keyed `step:<job>:<index>` like the
-   * stack's cards: their `if` is exactly an `event_name` test for it.
-   */
   readonly stepEntries: ReadonlyMap<string, WorkflowManualEntry>;
-  /** Jobs whose own `if` runs them for one entry only, by job ID. */
   readonly jobEntries: ReadonlyMap<string, WorkflowManualEntry>;
-  /**
-   * Steps and jobs whose `if` is an entry filter Settings writes (CAN-7836):
-   * two entries, or entries joined with another condition. Each runs only
-   * from `entries`. `stepIndex` is absent for a job.
-   */
   readonly entrySets: readonly {
     readonly jobId: string;
     readonly stepIndex?: number;
     readonly name?: string;
     readonly entries: readonly WorkflowManualEntry[];
-    /** The additional condition beside the entry filter, when present. */
     readonly rest?: string;
   }[];
-  /**
-   * Steps whose templates read an entry's event data (`<root>.event.<type>`):
-   * they need one of those entries, so turning the last of them off is
-   * refused, and so is turning on one that doesn't supply it.
-   */
   readonly entryData: readonly {
     readonly jobId: string;
     readonly stepIndex?: number;
     readonly name?: string;
     readonly entries: readonly WorkflowManualEntry[];
   }[];
-  /**
-   * Steps and jobs whose `if` reads the run context in a way Settings
-   * doesn't write (its entry or event data, in any other spelling), or whose
-   * templates read event data by a key worked out while they run: the card
-   * can't tell which entries they need, so it changes none while they exist
-   * (CAN-7836). `stepIndex` is absent for a job.
-   */
   readonly entryReaders: readonly {
     readonly jobId: string;
     readonly stepIndex?: number;
@@ -148,12 +106,6 @@ export interface WorkflowTrigger {
 
 const IDENTIFIER = /^[A-Za-z_][A-Za-z0-9_]*$/;
 
-/**
- * The trigger types a step condition tests for, when it is exactly
- * `<root>.event_name == '<type>'` (either quote, as the executor's tokenizer
- * reads both) on one of `expressionRoots`, the names the executor registers
- * the run context under. Anything else isn't read.
- */
 function entryOnly(
   condition: unknown,
   expressionRoots: ReadonlySet<string>,
@@ -172,10 +124,6 @@ function entryOnly(
     : null;
 }
 
-/**
- * How `pipeline` starts. `expressionRoots` are the identifiers the executor
- * puts the run context under (`canopy` and the brand's expression root).
- */
 export function projectWorkflowTrigger(
   pipeline: Pipeline,
   expressionRoots: readonly string[],
@@ -297,18 +245,10 @@ export function projectWorkflowTrigger(
 }
 
 export type WorkflowTriggerRefusal =
-  /** A workflow keeps at least one way to start. */
   | { readonly kind: 'no-entry' }
-  /** Schedules start the workflow as a run, so Run stays on. */
   | { readonly kind: 'scheduled' }
-  /** A worktree hook starts the workflow as a run, so Run stays on. */
   | { readonly kind: 'hooked' }
-  /** What starts the workflow isn't known yet, so Run stays on. */
   | { readonly kind: 'starters-unknown' }
-  /**
-   * A step or job's condition reads which entry started the workflow in a
-   * way the card can't follow, so no entry is turned off.
-   */
   | {
       readonly kind: 'entry-read';
       readonly entry: WorkflowManualEntry;
@@ -316,11 +256,6 @@ export type WorkflowTriggerRefusal =
       readonly stepIndex?: number;
       readonly name?: string;
     }
-  /**
-   * Turning `entry` on would run a job or step whose templates read the event
-   * data of `reads`, which `entry` doesn't supply (CAN-7836). `stepIndex` is
-   * absent for a job.
-   */
   | {
       readonly kind: 'entry-data';
       readonly entry: WorkflowManualEntry;
@@ -329,15 +264,7 @@ export type WorkflowTriggerRefusal =
       readonly stepIndex?: number;
       readonly name?: string;
     }
-  /**
-   * The entry has inputs, which turning it off would delete: turning it
-   * back on wouldn't bring them back.
-   */
   | { readonly kind: 'entry-inputs'; readonly entry: WorkflowManualEntry }
-  /**
-   * A step or a job runs only for this entry, so turning it off would leave
-   * it never running. `stepIndex` is absent for a job.
-   */
   | {
       readonly kind: 'entry-used';
       readonly entry: WorkflowManualEntry;
@@ -350,17 +277,6 @@ export type WorkflowTriggerEditResult =
   | { readonly ok: true; readonly pipeline: Pipeline }
   | { readonly ok: false; readonly refusal: WorkflowTriggerRefusal };
 
-/**
- * The entries each job can run from once `needs` is followed. The executor
- * skips a job with no `if:` when a job it needs didn't succeed, so such a
- * job runs only from entries every job it needs runs from too (CAN-7836).
- * Both sets also follow `needs` for standalone `success()`. An explicit
- * condition such as whitespace or `always() || success()` can bypass the
- * dependency gate. Refusals that keep an entry on read `sure`; checks on an
- * entry turning on read `maybe`. `unknown` names jobs below a job
- * whose condition the card can't follow.
- */
-/** Whether `condition` is `success()` alone, with balanced outer parentheses. */
 function isOnlySuccess(condition: string): boolean {
   let start = 0;
   let end = condition.length;
@@ -478,14 +394,6 @@ function inputOptionsDiffer(
   return false;
 }
 
-/**
- * Whether `prior` and `admitted` differ in any execution-relevant trigger input
- * definition: declared keys, `type`, `required`, `default`, choice `options`,
- * or numeric `min`/`max` bounds. Because the executor enforces each entry's
- * constraints and projects resolved inputs into `inputs.*` and `INPUT_*`, any
- * difference on either side invalidates inferring that `admitted` evaluates
- * safely from `prior`.
- */
 export function entryInputsDiffer(
   pipeline: Pipeline,
   prior: WorkflowManualEntry,
@@ -630,13 +538,6 @@ interface AncestorStopFrame {
   hitCycle: boolean;
 }
 
-/**
- * Whether any `needs` ancestor of `jobId` executes differently between `prior`
- * and `admitted` or can stop on `prior` without establishing equivalent
- * reachability for `admitted`—including differing job/step entry reachability,
- * plain guarded steps, context-shaped steps, and context-reading templates or
- * job expressions.
- */
 export function gatedAncestorCanStopOnEntry(
   pipeline: Pipeline,
   jobId: string,
@@ -647,8 +548,6 @@ export function gatedAncestorCanStopOnEntry(
 ): boolean {
   const root = pipeline.jobs[jobId];
   if (root === undefined) return false;
-  // The executor projects declared trigger inputs into every step as INPUT_*
-  // env vars, and top-level `pipeline.inputs` applies only to `dispatch`.
   const hasEntryInputs =
     entryInputCount(pipeline, prior) > 0 ||
     entryInputCount(pipeline, admitted) > 0;
@@ -740,11 +639,6 @@ export function gatedAncestorCanStopOnEntry(
   return false;
 }
 
-/**
- * The first event payload in `reads` that `entry` lacks when no single
- * reachable prior entry in `priorRuns` has the same availability for every
- * payload in `reads` (and no gated ancestor can stop `prior` differently).
- */
 export function firstUncoveredPayloadRead(
   reads: ReadonlySet<WorkflowManualEntry>,
   entry: WorkflowManualEntry,
@@ -836,7 +730,6 @@ export function workflowJobReach(
           : WORKFLOW_MANUAL_ENTRIES;
       let sureFrom = own;
       let maybeFrom = own;
-      // `success()` alone asks for what no condition gets by default.
       const onlySuccess =
         typeof condition === 'string' && isOnlySuccess(condition);
       const gated = !condition || onlySuccess;
@@ -873,12 +766,6 @@ export function workflowJobReach(
   return { sure, maybe, unknown, guarded };
 }
 
-/**
- * Sets the manual entries `pipeline` starts from, writing only `on:` and
- * keeping `workflow` as it is. `scheduled` says schedules or automations
- * start it, and `hooked` that worktree hooks do: both start it as a run,
- * and fail without one, so Run can't go while they exist.
- */
 export function setManualEntries(
   pipeline: Pipeline,
   entries: readonly WorkflowManualEntry[],
@@ -890,10 +777,6 @@ export function setManualEntries(
   }: {
     readonly scheduled: boolean;
     readonly hooked?: boolean;
-    /**
-     * Whether the schedules and hooks above are loaded: until they are, no
-     * edit can show that nothing needs Run.
-     */
     readonly startersKnown?: boolean;
     readonly expressionRoots: readonly string[];
   },
@@ -922,8 +805,6 @@ export function setManualEntries(
     const condition: unknown = 'if' in step ? step.if : undefined;
     return conditionNeverRuns(condition, expressionRoots);
   };
-  // A condition that reads the entry some other way may need any entry, or
-  // keep a step off one, so no entry turns on or off around it.
   const changedEntry = WORKFLOW_MANUAL_ENTRIES.find(
     (entry) =>
       dropped(entry) || (next.has(entry) && !current.entries.includes(entry)),
@@ -968,8 +849,6 @@ export function setManualEntries(
       },
     };
   }
-  // A step or job filtered to several entries keeps running while any of
-  // them stays on.
   for (const { entries: from, ...where } of current.entrySets) {
     const disabled =
       where.stepIndex === undefined
@@ -981,13 +860,6 @@ export function setManualEntries(
     if (entry === undefined) continue;
     return { ok: false, refusal: { kind: 'entry-used', entry, ...where } };
   }
-  // A job or step runs only from an entry that its job's filter, its own and
-  // the event data its templates read all allow (CAN-7836). Turning the last
-  // of those off leaves it never running; turning on an entry that reaches it
-  // must supply that data. In a child-callable workflow, nested runs forward
-  // the parent's event payload regardless of the child's declared triggers,
-  // while `event_name` only matches a trigger the child still declares—so
-  // turn-off enforces explicit entry-name filters, not event-payload reads.
   const entrySetByKey = new Map<string, readonly WorkflowManualEntry[]>();
   for (const set of current.entrySets) {
     const key =
@@ -1022,11 +894,6 @@ export function setManualEntries(
     },
   ): WorkflowTriggerRefusal | null => {
     const payloadData = use.data;
-    // In a child-callable workflow, `resolveChildEventName` forwards a parent
-    // event only while the child declares it, falling back to `dispatch` when
-    // Run is declared or `workflow` otherwise. Reject any trigger change that
-    // alters whether an explicit filter matches any parent invocation, or that
-    // remaps a parent event reaching a job/step that reads `event_name`.
     if (current.fromWorkflow) {
       const unfiltered = allowed.length === WORKFLOW_MANUAL_ENTRIES.length;
       for (const parent of CHILD_PARENT_EVENTS) {
@@ -1107,8 +974,6 @@ export function setManualEntries(
       jobId,
       ...(typeof jobName === 'string' ? { name: jobName } : {}),
     };
-    // When `job.if` references physical-job context (`job` or `matrix`), the
-    // executor expands `strategy.matrix` before evaluating `job.if`.
     if (jobConditionDefersMatrix(job.if)) {
       const jobMatrix = jobMatrixContextUse(job, expressionRoots);
       if (
@@ -1167,9 +1032,6 @@ export function setManualEntries(
     const jobMaybe = filters(jobId).filter(
       (entry) => reach.maybe.get(jobId)?.includes(entry) ?? true,
     );
-    // The executor evaluates job startup fields (`env`, `name`,
-    // `max_iterations`, `continue_on_error`, and `strategy.matrix`) before
-    // any step runs or `max_iterations === 0` skips them.
     const jobStartup = jobStartupContextUse(job, expressionRoots);
     const jobDropped = droppedLastEntry(jobSure, jobStartup, jobWhere);
     if (jobDropped !== null) return { ok: false, refusal: jobDropped };
@@ -1214,8 +1076,6 @@ export function setManualEntries(
         const condition: unknown = 'if' in step ? step.if : undefined;
         if (conditionNeverRuns(condition, expressionRoots)) continue;
         const stepFilter = filters(jobId, stepIndex);
-        // Entries it's sure to run from keep it running; any it may run from
-        // must give it what it reads.
         const reaches = stepFilter.filter((entry) => jobSure.includes(entry));
         const mayReach = stepFilter.filter((entry) => jobMaybe.includes(entry));
         const data = templateContextUse(step, expressionRoots, job.env);
@@ -1232,11 +1092,6 @@ export function setManualEntries(
             (entry) => next.has(entry) && !current.entries.includes(entry),
           );
           if (addedEntries.length > 0 && readsContext(data)) {
-            // A run carries only its own entry's event data. Where the step
-            // already runs unconditionally from an entry without some data (with
-            // no earlier step that can stop the job on that entry), it already
-            // meets that data missing, and another such entry changes nothing it
-            // reads.
             const runs =
               jobGuarded ||
               data.data.size === 0 ||
@@ -1341,12 +1196,6 @@ export function setManualEntries(
   };
 }
 
-/**
- * What a workflow's manual entries ask for (CAN-7836 phase 07, Asks for),
- * read from `on:`: one list while every entry asks exactly the same, a list
- * per entry once they differ, or held when Run's inputs are the top-level
- * `inputs` (which `on.dispatch.inputs` would replace), edited elsewhere.
- */
 export type WorkflowAsksFor =
   | { readonly kind: 'held' }
   | {
@@ -1373,7 +1222,6 @@ function manualEntriesOf(pipeline: Pipeline): WorkflowManualEntry[] {
   );
 }
 
-/** An entry's own `on.<type>.inputs`, as written. */
 function ownEntryInputs(
   pipeline: Pipeline,
   entry: WorkflowManualEntry,
@@ -1386,8 +1234,6 @@ function ownEntryInputs(
 
 export function readWorkflowAsksFor(pipeline: Pipeline): WorkflowAsksFor {
   const entries = manualEntriesOf(pipeline);
-  // Run's inputs from the top level: `entryInputDefs` reads them, and an
-  // `on.dispatch.inputs` written here would replace them.
   if (
     entries.includes('run') &&
     ownEntryInputs(pipeline, 'run') === undefined &&
@@ -1398,7 +1244,6 @@ export function readWorkflowAsksFor(pipeline: Pipeline): WorkflowAsksFor {
     entry,
     inputs: ownEntryInputs(pipeline, entry),
   }));
-  // Exactly the same, order included: equal lists are written alike.
   const [first] = lists;
   if (
     first !== undefined &&
@@ -1410,19 +1255,11 @@ export function readWorkflowAsksFor(pipeline: Pipeline): WorkflowAsksFor {
   return { kind: 'per-entry', lists };
 }
 
-/**
- * Writes what `target` asks for: one entry's `on.<type>.inputs`, or every
- * enabled entry's alike for `all`, through `setTriggerInputDefs`. Only
- * `on:` changes, and an unchanged list returns the workflow as it is.
- */
 export function setWorkflowAsksFor(
   pipeline: Pipeline,
   target: 'all' | WorkflowManualEntry,
   inputs: Readonly<Record<string, unknown>> | undefined,
 ): Pipeline {
-  // Setup writes each input's definition as an object; the definitions are
-  // checked as any `on:` is when the workflow is saved.
-  // Built from entries, so an input named `__proto__` stays an input.
   const defs: Record<string, PipelineInputDef> = Object.fromEntries(
     Object.entries(inputs ?? {}).filter(
       (entry): entry is [string, PipelineInputDef] =>

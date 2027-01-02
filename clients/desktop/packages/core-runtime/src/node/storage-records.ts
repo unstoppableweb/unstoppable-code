@@ -39,17 +39,10 @@ import type {
   StorageWriterPrincipal,
 } from '../storage/writer-authority';
 
-/*
- * The owner records of a storage row on disk (CAN-7690). Readers run in
- * every writer of a row before it writes. The two writers are dormant: the
- * activation that moves a row and the restore that returns it call them.
- */
-
 function hostPath(dataRoot: string, relative: string): string {
   return join(dataRoot, ...relative.split(posix.sep));
 }
 
-/** The host path of a row's owner_flip record under `dataRoot`. */
 export function ownerFlipRecordFile(
   dataRoot: string,
   namespaceId: string,
@@ -63,12 +56,6 @@ function errorCode(error: unknown): unknown {
     : undefined;
 }
 
-/**
- * The lstat of `relative` (a checked data-root-relative path) below
- * `dataRoot`, walking only what a record's writer makes: folders, then the
- * entry. A link on the way is `undefined`, so nothing elsewhere can stand
- * in. Throws what lstat does.
- */
 async function lstatBelow(
   dataRoot: string,
   relative: string,
@@ -83,7 +70,6 @@ async function lstatBelow(
   return stats;
 }
 
-/** A row's owner record; a missing file is `absent`, anything else fails closed. */
 export async function readOwnerFlipRecord(
   dataRoot: string,
   namespaceId: string,
@@ -113,12 +99,6 @@ export async function readOwnerFlipRecord(
 
 const checkedBackups = new Set<string>();
 
-/**
- * Logs, once per process, a record naming a non-legacy owner (the one an
- * activation writes; owner records carry no state field) whose cited backup
- * record, or the copy it names, is gone. The read is unchanged: the recorded
- * owner keeps writing (CAN-4735 gate 8b). Fixed text: no path or content.
- */
 async function warnIfCitedBackupMissing(
   dataRoot: string,
   record: OwnerFlipRecord,
@@ -151,8 +131,6 @@ async function citedBackupPresent(
     );
     const backupPath = field(backup, 'backupPath');
     const digest = field(field(backup, 'verifiedBy'), 'digest');
-    // The writer's own path check: no backslash, colon or dot segment, so
-    // the walk can't step out of the data root on any host.
     if (
       typeof backupPath !== 'string' ||
       typeof digest !== 'string' ||
@@ -170,11 +148,6 @@ async function citedBackupPresent(
   }
 }
 
-/**
- * Refuses, before any byte is written, a write by `writer` to a row whose
- * owner record names another owner or can't be read. The one check every
- * writer of a row that moves runs, the daemon's included.
- */
 export async function assertRowWritable(
   dataRoot: string,
   namespaceId: string,
@@ -204,13 +177,9 @@ export class OwnerRecordWriteError extends Error {
 }
 
 export interface OwnerRecordWriteOptions {
-  /** The host's folder flush: its secure-files port's `syncDirectory`. */
   readonly syncDirectory: (path: string) => Promise<'flushed' | 'unsupported'>;
-  /** Trusted host proof that a path is outside every checkout. */
   readonly isOutsideCheckouts: (dataRootRelativePath: string) => boolean;
-  /** The ownership rows records are checked against. */
   readonly ownership?: readonly StorageOwnershipRow[];
-  /** Host operating system for Windows transient rename retries. */
   readonly platform?: string | null;
 }
 
@@ -240,13 +209,6 @@ async function assertRecordPathLinkFree(
   }
 }
 
-/**
- * Installs `text` at `path` under `dataRoot` atomically and durably,
- * creating its folder. Every folder from the record's up to the data root is
- * flushed into its parent each time, created by this call or not, so a crash
- * can't lose the record with its folder, even after an earlier call failed
- * before its own flushes.
- */
 async function installDurably(
   dataRoot: string,
   path: string,
@@ -270,8 +232,6 @@ async function installDurably(
     throw error;
   }
   await handle.close();
-  // The caller names the host (from its injected platform); an unnamed host
-  // never retries, matching `writeAnnotationStateText`.
   const retryOptions = { platform: platform ?? null };
   let installed = false;
   try {
@@ -311,9 +271,7 @@ async function installDurably(
       try {
         await assertRecordPathLinkFree(dataRoot, folder);
         await rm(temporary, { force: true });
-      } catch {
-        // Ignore cleanup failure or a parent replaced by a symlink.
-      }
+      } catch {}
     }
     throw error;
   }
@@ -331,10 +289,6 @@ async function installDurably(
     await flush(dirname(at));
 }
 
-/**
- * Keeps a row's verified backup record at its fixed path, so an owner_flip
- * record can cite it. Dormant: the activation that moves a row calls it.
- */
 export async function persistNamespaceBackupRecord(
   dataRoot: string,
   record: NamespaceBackupRecord,
@@ -358,7 +312,6 @@ export interface OwnerFlipInput {
   readonly fromOwner: StorageTransitionOwner;
   readonly toOwner: StorageTransitionOwner;
   readonly workPackage: string;
-  /** The verifiedBy digest of the backup record this change was gated on. */
   readonly backupDigest: string;
   readonly flippedAt: string;
 }
@@ -398,12 +351,6 @@ async function persistedBackup(
   return result.record;
 }
 
-/**
- * Records a row's new owner, citing the verified backup record it was gated
- * on. Refuses, writing nothing, unless that row's persisted backup record is
- * valid and is the one `backupDigest` names. Dormant: the activation that
- * moves a row and the restore that returns it call it.
- */
 export async function writeOwnerFlipRecord(
   dataRoot: string,
   input: OwnerFlipInput,

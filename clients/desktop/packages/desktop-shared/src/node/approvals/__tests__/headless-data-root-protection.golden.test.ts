@@ -9,17 +9,29 @@ import {
 } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import {
+  configureCodexRuntimeHostHooks,
+  createCodexRuntimeService,
+  getCodexRuntimeHostHooks,
+  CodexCapabilityStore,
+  type CodexRuntimeService,
+  type CodexStartThreadRequest,
+} from '@canopy/execution-engine/node/codex-runtime';
+import { confineCodexThreadSandbox } from '@canopy/execution-engine/node/codex-runtime/confined-sandbox';
+import { registerClaudeDenyRulesSuite } from '@canopy/execution-engine/node/rtk/__tests__/claude-deny-rules-suite';
+import { registerClaudeTerminalDenyRulesSuite } from '@canopy/execution-engine/node/rtk/__tests__/claude-terminal-deny-rules-suite';
 import type { ApprovalCheck, ApprovalRule } from '../../../types';
 import { evaluateApproval } from '../../../lib/approval-engine';
 import { selectedCapabilityRoot } from '../../opencode/cli-capabilities';
 import {
+  configureCliCodexRuntime,
+  createCliExecutionRuntime,
+  shutdownCliCodexRuntimeService,
+} from '../../pipelines/cli-runtime';
+import {
   createHeadlessApprovalSession,
   type HeadlessApprovalSession,
 } from '../headless-session';
-
-// CAN-7981: unattended OpenCode and Antigravity steps treat every path under
-// the data root as protected, at any depth, except the working folders Canopy
-// hands the agent. Headless turns a protected prompt into a refusal.
 
 const REFUSED =
   'The saved approval policy does not allow this unattended action.';
@@ -33,7 +45,6 @@ const rule = (id: string, target: ApprovalRule['target']): ApprovalRule => ({
   origin: 'settings',
 });
 
-// A blanket file-write allow and a blanket command allow.
 const BLANKET_RULES = [
   rule('write-anything', { kind: 'file-write', path: '/**' }),
   rule('run-anything', { kind: 'command', pattern: '*' }),
@@ -51,7 +62,6 @@ describe('headless approvals protect the whole data root (CAN-7981)', () => {
   let profile = '';
 
   beforeEach(async () => {
-    // Not canonical on macOS (/var -> /private/var): the session must resolve.
     dataDir = await mkdtemp(join(tmpdir(), 'headless-data-root-'));
     outsideDir = await mkdtemp(join(tmpdir(), 'headless-outside-'));
     process.env.CANOPY_DATA_DIR = dataDir;
@@ -153,7 +163,6 @@ describe('headless approvals protect the whole data root (CAN-7981)', () => {
       join(dataDir, 'antigravity', 'approval-hook.sh'),
       join(dataDir, 'antigravity', 'config', 'hooks.json'),
       join(dataDir, 'storage-records', 'preferences', 'owner-flip.json'),
-      // The OpenCode profile's private config and hook plugins stay protected.
       join(profile, 'opencode.json'),
       join(profile, 'selected-hook-plugins', 'hooks.json'),
     ]) {
@@ -170,7 +179,6 @@ describe('headless approvals protect the whole data root (CAN-7981)', () => {
         read('Read', join(dataDir, 'workspaces', 'ws-other', 'approvals.json')),
       ),
     ).resolves.toEqual(refused);
-    // The folder holds an exempt worktree, but also the workspace's policy.
     await expect(
       decide(approval, read('Grep', join(dataDir, 'workspaces', 'ws-other'))),
     ).resolves.toEqual(refused);
@@ -198,7 +206,6 @@ describe('headless approvals protect the whole data root (CAN-7981)', () => {
       decide(approval, write(join(outsideDir, 'notes.txt'))),
     ).resolves.toEqual(allowed);
 
-    // The OpenCode host exempts the skills it staged for this step only.
     const skill = join(
       selectedCapabilityRoot(profile),
       'skills',
@@ -242,7 +249,6 @@ describe('headless approvals protect the whole data root (CAN-7981)', () => {
     ).resolves.toEqual(refused);
     await rm(link);
     await symlink(moved, link);
-    // The blanket rule allows a write there, outside the session's data root.
     await expect(
       decide(approval, write(join(moved, 'notes.txt'))),
     ).resolves.toEqual(allowed);
@@ -259,7 +265,6 @@ describe('headless approvals protect the whole data root (CAN-7981)', () => {
       join(dataDir, 'workspaces', 'ws-own', 'approvals.json'),
     );
     const approval = session();
-    // The worktree is exempt: the blanket allow rule allows a write there.
     await expect(
       decide(approval, write(join(worktree, 'src', 'index.ts'))),
     ).resolves.toEqual(allowed);
@@ -278,10 +283,8 @@ describe('headless approvals protect the whole data root (CAN-7981)', () => {
       join(dataDir, 'workspaces', 'ws-own', 'approvals.json'),
     );
     const approval = session();
-    // The worktree is exempt: the blanket allow rule allows a write beside it.
     await expect(decide(approval, write(beside))).resolves.toEqual(allowed);
     await expect(decide(approval, write(policy))).resolves.toEqual(refused);
-    // The folder holding it is protected too.
     await expect(
       decide(approval, {
         kind: 'command',
@@ -302,7 +305,6 @@ describe('headless approvals protect the whole data root (CAN-7981)', () => {
     ).resolves.toEqual(allowed);
     await rename(ws, `${ws}-renamed`);
     try {
-      // A readable workspace again at the old path, with no CLAUDE.md link.
       await mkdir(join(worktree, 'src'), { recursive: true });
       await writeFile(
         join(ws, 'workspace.json'),
@@ -343,4 +345,85 @@ describe('headless approvals protect the whole data root (CAN-7981)', () => {
       'allow',
     );
   });
+
+  (process.platform === 'win32' ? it.skip : it)(
+    'keeps the background service files out of the Codex sandbox of a workflow the CLI runs itself',
+    async () => {
+      const root = await realpath(dataDir);
+      const mcpLauncher = { command: process.execPath, args: [] };
+      const before = getCodexRuntimeHostHooks();
+      const savedSecureDir = process.env.CANOPY_SECURE_DATA_DIR;
+      delete process.env.CANOPY_SECURE_DATA_DIR;
+      const started: CodexStartThreadRequest['params'][] = [];
+      const service = Object.getPrototypeOf(
+        createCodexRuntimeService({
+          capabilityStore: new CodexCapabilityStore(dataDir),
+          mcpLauncher,
+        }),
+      ) as CodexRuntimeService;
+      const startThread = jest
+        .spyOn(service, 'startThread')
+        .mockImplementation(({ params }) => {
+          started.push(confineCodexThreadSandbox(params));
+          return Promise.reject(new Error('stopped before Codex starts'));
+        });
+      const denied = [
+        join(root, 'agent-secrets', 'ambient'),
+        join(root, 'runtime'),
+        ...(process.platform === 'linux'
+          ? [join(root, 'secure-storage', 'vault-key')]
+          : []),
+      ];
+      try {
+        configureCliCodexRuntime({ mcpLauncher });
+        const { codexPromptRunner } = createCliExecutionRuntime({
+          cwd: worktree,
+          bundledActionsDir: outsideDir,
+        });
+        if (!codexPromptRunner) throw new Error('no Codex runner');
+        for (const hooks of [
+          before,
+          { ...before, sharedPluginDataDir: (): string => dataDir },
+        ])
+          for (const [permissionPreset, profile] of [
+            ['none', 'canopy_workspace'],
+            ['read_only', 'canopy_read_only'],
+          ] as const) {
+            configureCodexRuntimeHostHooks(hooks);
+            await codexPromptRunner
+              .runCodexPrompt({
+                cwd: worktree,
+                prompt: 'Read the notes',
+                environment: {},
+                fastMode: false,
+                totalTimeoutMs: 30_000,
+                permissionPreset,
+                executionId: 'exec-1',
+                jobId: 'job-1',
+                stepId: 'step-1',
+                stepLabel: 'Review',
+                attempt: 1,
+              })
+              .catch(() => undefined);
+            const params = started.pop();
+            expect(params).toMatchObject({
+              sandbox: null,
+              permissions: profile,
+            });
+            const profiles = JSON.stringify(params?.config?.permissions);
+            for (const path of denied)
+              expect(profiles).toContain(JSON.stringify(path));
+          }
+      } finally {
+        startThread.mockRestore();
+        await shutdownCliCodexRuntimeService();
+        configureCodexRuntimeHostHooks(before);
+        if (savedSecureDir !== undefined)
+          process.env.CANOPY_SECURE_DATA_DIR = savedSecureDir;
+      }
+    },
+  );
 });
+
+registerClaudeDenyRulesSuite();
+registerClaudeTerminalDenyRulesSuite();

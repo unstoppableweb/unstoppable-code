@@ -3,6 +3,8 @@ import {
   createMemoryChatsHandlers,
   type CoreMemoryChatsHost,
 } from '@canopy/core-runtime/node/chat/search/query';
+import { canopyMemoryEnabled } from '../lib/canopy-memory-setting';
+import { canopyCapabilityUnavailableError } from '@canopy/core-runtime/runtime/errors';
 import type { DesktopDomainAdapter } from './desktop-runtime';
 import { LOCAL_DESKTOP_AUTHORITY_ID } from './desktop-runtime-identity';
 import { routeMemoryChats } from './daemon-memory-chats-route';
@@ -10,18 +12,17 @@ export type { CoreMemoryChatsHost } from '@canopy/core-runtime/node/chat/search/
 
 const desktopHost: CoreMemoryChatsHost = {
   enabled: async () =>
-    (await (await import('../lib/preferences-store')).readPreferencesFile())
-      .localMemoryEnabled,
+    canopyMemoryEnabled(
+      await (await import('../lib/preferences-store')).readPreferencesFile(),
+    ),
   policy: async (location) =>
     (await import('../memory/local/policy')).resolveLocalMemoryPolicy(location),
-  query: async (request, context, filter) => {
-    const service = (
-      await import('../chat-search/service')
-    ).getChatSearchService();
-    service.ensureInitialScan();
-    await service.waitForInitialScan();
-    return service.queryForAgent(request, context, filter);
-  },
+  query: () =>
+    Promise.reject(
+      canopyCapabilityUnavailableError(
+        'Only an agent in a chat can search past chats.',
+      ),
+    ),
   now: Date.now,
 };
 

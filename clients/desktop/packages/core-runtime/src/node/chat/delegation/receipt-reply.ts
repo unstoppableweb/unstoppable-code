@@ -25,13 +25,6 @@ import {
   type DelegationTranscriptReceiptOperation,
 } from './transcript-port';
 
-/**
- * Bounded, immutable receipt replies (11c1, C1). Fitted once: a command's
- * acknowledgement at first acknowledgement, leaving a fixed reservation for its
- * later `final`; nothing is re-truncated at rollover. The whole journal effect
- * `{kind: 'delegation-receipt', owner: {kind: 'chat_receipts', chatId}, entry}`
- * stays within the registry's 16 KiB bound.
- */
 export const DELEGATION_RECEIPT_FINAL_RESERVATION_BYTES = 4096;
 const PREVIEW_BUDGETS = [4096, 1024, 0] as const;
 const MESSAGE_BUDGETS = [4096, 1024, 256, 2] as const;
@@ -54,7 +47,6 @@ export interface DelegationReceiptError {
   readonly code: AgentDelegationErrorCode;
   readonly message: string;
   readonly retryable: boolean;
-  /** Failed-apply diagnostics reduced to their count; details are omitted. */
   readonly apply?: { readonly issueCount: number };
 }
 
@@ -64,7 +56,6 @@ export interface DelegationReceiptSnapshot {
   readonly resultIndex?: number;
   readonly status: AgentDelegationStatus;
   readonly phase?: AgentDelegationSnapshot['phase'];
-  /** Control identity survives every reduction so replay can project it. */
   readonly control?: {
     readonly operationId: string;
     readonly operation: (typeof CONTROL_OPERATIONS)[number];
@@ -77,11 +68,9 @@ export interface DelegationReceiptSnapshot {
   readonly stopReason?: AgentDelegationSnapshot['stopReason'];
   readonly stoppedBy?: AgentDelegationSnapshot['stoppedBy'];
   readonly cancelledByUser?: boolean;
-  /** At most 256 UTF-16 code units, as in 11b. */
   readonly requestedModelId?: string;
   readonly partialText?: string;
   readonly finalText?: string;
-  /** The launch-time workspace observation, a small fixed shape. */
   readonly workspaceObservation?: AgentDelegationWorkspaceObservation;
   readonly outputTruncated: boolean;
 }
@@ -108,7 +97,6 @@ export type DelegationReceiptReplyV1 =
   | {
       readonly kind: 'command';
       readonly ack: DelegationReceiptAck;
-      /** Null while unresolved, and for a terminal acknowledgement. */
       readonly final: DelegationReceiptFinal | null;
     }
   | {
@@ -124,7 +112,6 @@ export type DelegationReceiptReplyV1 =
       readonly error?: DelegationReceiptError;
     };
 
-/** Entry fields fixed before a reply is fitted. */
 export type DelegationReceiptDraft = Omit<
   DelegationTranscriptReceiptEntry,
   'version' | 'kind' | 'reply'
@@ -186,14 +173,14 @@ const receiptSnapshot = z.strictObject({
     })
     .optional(),
   stopReason: z
-    .custom<
-      NonNullable<AgentDelegationSnapshot['stopReason']>
-    >(isDelegationStopReason)
+    .custom<NonNullable<AgentDelegationSnapshot['stopReason']>>(
+      isDelegationStopReason,
+    )
     .optional(),
   stoppedBy: z
-    .custom<
-      NonNullable<AgentDelegationSnapshot['stoppedBy']>
-    >(isDelegationStoppedBy)
+    .custom<NonNullable<AgentDelegationSnapshot['stoppedBy']>>(
+      isDelegationStoppedBy,
+    )
     .optional(),
   cancelledByUser: z.boolean().optional(),
   requestedModelId: z
@@ -274,7 +261,6 @@ function draftProblem(value: DelegationReceiptDraft): string | undefined {
   return undefined;
 }
 
-/** The exact journal effect the 16 KiB bound measures. */
 export function delegationReceiptEffect(
   entry: DelegationTranscriptReceiptEntry,
 ): unknown {
@@ -294,7 +280,6 @@ export function delegationReceiptEffectBytes(
   );
 }
 
-/** Strict validation of a stored or submitted entry, including the bound. */
 export function validateDelegationReceiptEntry(
   value: unknown,
 ): DelegationReceiptFitResult {
@@ -342,7 +327,6 @@ function cutMessage(
   return cutJsonPreview(value, budget);
 }
 
-/** Issues retained plus omitted, saturating at the largest safe integer. */
 function issueCountOf(failure: {
   readonly issues: readonly unknown[];
   readonly omittedIssues?: number;
@@ -356,7 +340,6 @@ function issueCountOf(failure: {
   return Math.min(Number.MAX_SAFE_INTEGER, failure.issues.length + omitted);
 }
 
-/** Cut to at most `max` UTF-16 code units without splitting a surrogate pair. */
 function cutChars(value: string, max: number): { text: string; cut: boolean } {
   if (value.length <= max) return { text: value, cut: false };
   const code = value.charCodeAt(max - 1);
@@ -444,7 +427,6 @@ function boundSnapshot(
   if (previewBudget === 0)
     cut ||=
       snapshot.partialText !== undefined || snapshot.finalText !== undefined;
-  // Copied field by field, so the receipt holds only the bounded shape.
   const parsedObservation = workspaceObservation.safeParse(
     snapshot.workspaceObservation === undefined
       ? undefined
@@ -538,11 +520,6 @@ export type DelegationReceiptAckInput =
     }
   | { readonly ok: false; readonly error: AgentDelegationError };
 
-/**
- * Fit a command acknowledgement once, at first acknowledgement, leaving the
- * fixed reservation for `final`. Total over validated drafts: previews, then
- * messages, shrink by encoded bytes, then the minimal legal form applies.
- */
 export function fitDelegationReceiptAck(
   value: DelegationReceiptDraft,
   input: DelegationReceiptAckInput,
@@ -605,7 +582,6 @@ export interface DelegationReceiptFinalInput {
   readonly error?: AgentDelegationError;
 }
 
-/** Fit a resolved state within the reservation; independent of the ack. */
 export function fitDelegationReceiptFinal(
   input: DelegationReceiptFinalInput,
 ): DelegationReceiptFinal {
@@ -623,7 +599,6 @@ export function fitDelegationReceiptFinal(
   return { status: input.status };
 }
 
-/** Fill `final` on an accepted command at archival; the ack is unchanged. */
 export function completeDelegationCommandReceipt(
   entry: DelegationTranscriptReceiptEntry,
   resolved: DelegationReceiptFinal,
@@ -644,7 +619,6 @@ export function completeDelegationCommandReceipt(
   });
 }
 
-/** Stop alias receipts carry no snapshot. */
 export function fitDelegationStopReceipt(
   value: DelegationReceiptDraft,
   ackStatus: 'accepted' | 'completed' | 'failed',
@@ -671,7 +645,6 @@ export interface DelegationStopOutcomeInput {
   readonly error?: AgentDelegationError;
 }
 
-/** One stop operation's resolved state, keyed by its operationId. */
 export function fitDelegationStopOutcomeReceipt(
   value: DelegationReceiptDraft,
   input: DelegationStopOutcomeInput,
@@ -698,14 +671,6 @@ export function fitDelegationStopOutcomeReceipt(
   return { ok: false, reason: 'The receipt identity exceeds the entry bound' };
 }
 
-/**
- * The frozen command replay table (root plan C1, B2). Terminal acknowledgements,
- * every user acknowledgement and an unresolved agent acknowledgement replay as
- * the complete first acknowledgement, unchanged. A resolved agent command
- * copies that acknowledgement and replaces only its snapshot's control status
- * (and, on failure, its control error); `apply_failed` replays as today's
- * durable agent failure, without apply details.
- */
 export function projectDelegationCommandReplay(
   replyValue: Extract<DelegationReceiptReplyV1, { kind: 'command' }>,
   caller: 'user' | 'agent',
@@ -745,7 +710,6 @@ export function projectDelegationCommandReplay(
   };
 }
 
-/** Receipt kinds, re-exported for engine validators. */
 export const DELEGATION_RECEIPT_KINDS = [
   'command',
   'stop',

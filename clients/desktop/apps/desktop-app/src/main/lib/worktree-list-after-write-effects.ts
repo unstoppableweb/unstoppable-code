@@ -5,12 +5,6 @@ import {
   type WorktreeMembershipRow,
 } from './worktree-lifecycle-signals';
 
-/**
- * Main's effects after a durable worktree list write: the sidebar groups,
- * the desktop structure and the portal's list (CAN-1304). A list write the
- * daemon decided for main runs them here, since main's writer never saw it
- * (CAN-8885).
- */
 export async function runWorktreeListAfterWriteEffects(
   workspaceId: string,
   previous: readonly WorktreeMembershipRow[],

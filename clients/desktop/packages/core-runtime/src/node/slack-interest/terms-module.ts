@@ -1,16 +1,3 @@
-// ---------------------------------------------------------------------------
-// `core.slack.interestTerms.*` (CAN-9910): core-daemon's Slack interest
-// profile sync, Slack tab list/remove handlers, and non-blocking current
-// terms snapshot for relevance triage.
-//
-// Shares the daemon's single `SlackInterestBlockListService` instance with
-// `core.slack.interestBlockList.*`, so every block-list commit (whether from
-// `core.slack.interestTerms.remove` or `core.slack.interestBlockList.add`)
-// is serialized through one queue, increments the in-process generation,
-// invalidates cached relevance snapshots synchronously, and triggers a
-// bounded 1-minute reconciliation window until web core reflects the removal.
-// ---------------------------------------------------------------------------
-
 import {
   CORE_SLACK_INTEREST_TERMS_INSTRUCTION_DEFINITIONS,
   CORE_SLACK_INTEREST_TERMS_QUERY_DEFINITIONS,
@@ -53,41 +40,26 @@ import {
 export interface CoreSlackInterestTermsDeps {
   readonly blockList: SlackInterestBlockListService;
   readonly sources: SlackInterestSources;
-  /** Slack's feature flag is on here, whatever the listening setting. */
   readonly offered: () => boolean;
-  /** Slack listening: `on`, `off`, or `never`. */
   readonly listeningState: () => Promise<SlackInterestListening>;
-  /** The signed-in account id, null when signed out, undefined when unknown. */
   readonly account: () => Promise<string | null | undefined>;
-  /**
-   * Pushes `terms` to web-core `core.slack.interestProfile.put` for `account`.
-   * Must check `canShare()` immediately before dispatch for BOTH empty and
-   * nonempty profiles and honor `signal` on teardown.
-   */
   readonly push: (
     terms: readonly SlackInterestTerm[],
     account: string,
     canShare: () => boolean,
     signal: AbortSignal,
   ) => Promise<SlackInterestPushOutcome>;
-  /**
-   * Attaches source change listeners (preferences, feature flags, W5
-   * workspace/worktree commits, Bot registry commits, Cloud account changes)
-   * when the service starts; returns the unsubscribe callback.
-   */
   readonly subscribeSources?: (hooks: {
     readonly request: () => void;
     readonly accountChanged: () => void;
     readonly consentChanged: (immediate?: boolean) => void;
   }) => () => void;
-  /** Touches an admitting lease in the daemon registry before rename. */
   readonly touchLease?: (leaseId: string) => void;
   readonly now?: () => number;
   readonly setTimeout?: (
     callback: () => void,
     ms: number,
   ) => { cancel(): void };
-  /** Logs carry counts and outcomes only, never a term. */
   readonly log: (message: string, meta: Record<string, unknown>) => void;
 }
 
@@ -230,8 +202,6 @@ export function createCoreSlackInterestTermsModule(
           !signal?.aborted &&
           startAccountGen === accountGeneration &&
           startConsentGen === consentGeneration;
-        // Verify authoritative consent BEFORE reading the block list so an
-        // opted-out daemon never reads the block list or external sources.
         if (!stillAdmitted() || !(await isListeningOn()) || !stillAdmitted()) {
           return 'superseded';
         }
@@ -243,9 +213,6 @@ export function createCoreSlackInterestTermsModule(
           deps.blockList.generation() === read.generation &&
           deps.blockList.addsInFlight() === 0;
         if (!buildStillValid()) return 'superseded';
-        // Re-verify authoritative consent AFTER reading the block list and
-        // BEFORE querying external sources (Linear/workspaces/bots), then
-        // re-check synchronous generations with zero awaits left before buildFrom.
         if (!(await isListeningOn()) || !buildStillValid()) {
           return 'superseded';
         }
@@ -319,8 +286,6 @@ export function createCoreSlackInterestTermsModule(
     });
     sync = started;
     stopBlockListListener = deps.blockList.onAdded(() => {
-      // Synchronously invalidate cached relevance terms and arm the bounded
-      // 1-minute reconciliation window for the affected account.
       builtBlockListGeneration = null;
       started.invalidateLatest?.();
       pendingRemoval = {
@@ -422,7 +387,6 @@ export function createCoreSlackInterestTermsModule(
               builtAccountGeneration === accountGeneration &&
               builtConsentGeneration === consentGeneration;
             if (!snapshotFresh) {
-              // Trigger a bounded rebuild without exposing stale/removed terms.
               void sync.currentTerms();
               return { listening: true, terms: null };
             }

@@ -1,16 +1,5 @@
 'use client';
 
-/**
- * PanelAddTabMenuView — the presentational half of the panel `+` add-tab
- * menu, extracted from the desktop `PanelAddTabMenu` (which keeps the
- * catalog building and New-Chat/New-Browser choreography).
- *
- * Uses the shared floating action-menu layer for owner-document portals,
- * collision/available-height placement, entry motion, immediate dismissal,
- * roving focus, and focus return to the `+` button. This component owns the
- * grouped list structure and fixed icon/text row geometry; its rows take the
- * shared action-menu row style (small text, tertiary icons).
- */
 import {
   Fragment,
   useMemo,
@@ -30,22 +19,16 @@ import { NestedMenuFlyout } from '../../primitives/NestedMenuFlyout';
 import { Tooltip } from '../../primitives/Tooltip';
 
 export interface PanelAddTabMenuViewEntry {
-  /** Optional React key when multiple rows intentionally share one test id. */
   readonly key?: string;
   readonly testId: string;
-  /** Text, or text with a replay-blocked name in it. */
   readonly label: ReactNode;
-  /** The label is user content (a plan's title): session replay masks it. */
   readonly labelPrivate?: boolean;
   readonly icon: ReactNode;
-  /** Optional content rendered after the label, such as a compact badge. */
   readonly accessory?: ReactNode;
-  /** Optional tooltip applied to the full menu row. */
   readonly tooltip?: ReactNode;
   readonly onActivate: () => void;
   readonly disabled?: boolean;
   readonly ariaBusy?: boolean;
-  /** Keep the menu open while an activation completes asynchronously. */
   readonly keepOpenOnActivate?: boolean;
 }
 
@@ -56,37 +39,13 @@ export interface PanelAddTabMenuViewSubsection {
 }
 
 export interface PanelAddTabMenuViewSection {
-  /**
-   * `'inline'` (default) renders a divider, a label, and the entries in the
-   * main list. `'submenu'` renders ONE row that opens the entries in a nested
-   * flyout anchored to it. `'row'` renders the entries (normally one) directly
-   * after the divider, with no label, group wrapper, or flyout — a section of
-   * its own that a single click acts on.
-   */
   readonly presentation?: 'inline' | 'submenu' | 'row';
-  /** Leading icon for the `'submenu'` row. */
   readonly icon?: ReactNode;
-  /**
-   * Stable section key — the caller's domain, not this component's. Used for
-   * the React `key` and the `data-testid="panel-add-menu-${id}-divider"` /
-   * `"panel-add-menu-${id}-group"` attributes (desktop passes `usage` and
-   * `activity`; those testids are pinned by Electron specs).
-   */
   readonly id: string;
   readonly label: string;
-  /**
-   * The section's rows. A section with no entry (and, for a submenu, no
-   * subsection, header, or footer entry) is omitted with its divider.
-   */
   readonly entries: readonly PanelAddTabMenuViewEntry[];
-  /** Optional labeled groups rendered inside a submenu in the given order. */
   readonly subsections?: readonly PanelAddTabMenuViewSubsection[];
-  /**
-   * Actions pinned before submenu content, separated from it by a divider
-   * (mirrors {@link footerEntries}). Without other content, no divider.
-   */
   readonly headerEntries?: readonly PanelAddTabMenuViewEntry[];
-  /** Divider-separated actions pinned after submenu content. */
   readonly footerEntries?: readonly PanelAddTabMenuViewEntry[];
 }
 
@@ -126,8 +85,6 @@ function MenuEntry({
       {entry.accessory}
     </MenuItem>
   );
-  // Click autocapture reads a row's text past the label's mask, so a
-  // private row sits in an ignored wrapper, as user-authored menu rows do.
   const item =
     entry.labelPrivate === true ? (
       <div role="none" className={`contents ${AUTOCAPTURE_IGNORE_CLASS}`}>
@@ -145,10 +102,6 @@ function MenuEntry({
   );
 }
 
-/**
- * One collapsed section: a row that opens its entries in a nested flyout
- * anchored to itself (kept open while the pointer is inside either surface).
- */
 interface MenuSubmenuProps {
   readonly section: PanelAddTabMenuViewSection;
 }
@@ -208,11 +161,6 @@ function MenuSubmenu({ section }: MenuSubmenuProps): JSX.Element {
   );
 }
 
-/**
- * Whether a section renders at all: an entry, or — for a submenu, the only
- * presentation that shows them — a non-empty subsection or a pinned
- * header/footer entry. An empty section drops its divider too.
- */
 function hasSectionContent(section: PanelAddTabMenuViewSection): boolean {
   if (section.entries.length > 0) return true;
   if (section.presentation !== 'submenu') return false;
@@ -244,8 +192,6 @@ export function PanelAddTabMenuView({
     }),
     [anchor],
   );
-  // 60% of the viewport, less 216px so the catalog never dominates the
-  // window; floored so a short window still shows a usable list.
   const heightLimit = Math.max(
     240,
     Math.floor((anchor.ownerDocument.defaultView?.innerHeight ?? 0) * 0.6) -
@@ -266,7 +212,6 @@ export function PanelAddTabMenuView({
       data-group-id={groupId}
       className="w-56 max-w-[calc(100vw-16px)]"
     >
-      {/* The quiet action-menu rows: small text, tertiary catalog glyphs. */}
       <ActionMenuRowStyle>
         {entries.map((entry) => (
           <MenuEntry key={entry.key ?? entry.testId} entry={entry} />

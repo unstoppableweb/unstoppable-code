@@ -13,22 +13,17 @@ export type SurfacedErrorChokePoint = z.infer<typeof ChokePointSchema>;
 
 export interface SurfacedErrorInput {
   chokePoint: SurfacedErrorChokePoint;
-  /** Trusted static identifier only. Formatting does not establish provenance. */
   identifier?: string;
   surface?: AppErrorSurface;
   text?: string;
-  /** An existing classification supported by the display call site. */
   displayErrorCode?: AppErrorCode;
-  /** Missing or uncertain sensitivity fails closed. */
   textIsSensitive?: boolean;
-  /** Presence selects caught-value classification, even for null/undefined. */
   error?: unknown;
   thrownType?: AppErrorThrownType | undefined;
 }
 
 export interface SurfacedErrorRecorderOptions {
   report: AppErrorHandler['report'];
-  /** Host permission from the existing raw-detail policy, not a build guess. */
   recordsMessageText: boolean;
   clock?: () => number;
   windowMs?: number;
@@ -41,7 +36,6 @@ export interface SurfacedErrorRecorder {
   dispose(): void;
 }
 
-/** Formatting only: never pass error text, paths or user-derived identifiers. */
 export function surfacedErrorSource(
   chokePoint: SurfacedErrorChokePoint,
   identifier?: string,
@@ -63,10 +57,6 @@ const ConfigSchema = z.object({
   maxEntries: z.number().int().positive().max(256),
 });
 
-/**
- * Samples display sightings before the handler can count structural duplicates.
- * Sensitive text exists only in this instance's bounded cache, never in reports.
- */
 export function createSurfacedErrorRecorder(
   options: SurfacedErrorRecorderOptions,
 ): SurfacedErrorRecorder {
@@ -102,7 +92,6 @@ export function createSurfacedErrorRecorder(
 
       const text = (input.text ?? '').replace(/\s+/g, ' ').trim();
       const code = input.displayErrorCode ?? 'app.unexpected';
-      // Notices and banners can share copy across distinct operations.
       const textSource =
         input.chokePoint === 'notice' || input.chokePoint === 'banner'
           ? source
@@ -133,12 +122,10 @@ export function createSurfacedErrorRecorder(
         });
         return report(error, presentation);
       } catch {
-        // A reentrant reset/report may have replaced this particular claim.
         if (sightings.get(key) === claim) sightings.delete(key);
         return undefined;
       }
     } catch {
-      // Best-effort adapters never throw into the product or report themselves.
       return undefined;
     }
   }

@@ -48,13 +48,6 @@ interface TeamBotModesSectionProps {
   readonly detail: OrganizationDetail;
 }
 
-/**
- * Organization settings › Policies › Bot modes (CAN-10158): the default mode
- * for members' Bots in this organization and the highest mode they can use.
- * Owners and admins only (the Policies block it sits in); members read the
- * values in their own Settings › Permissions. Shown while Bot modes are
- * rolled out for the host.
- */
 export function TeamBotModesSection({
   detail,
 }: TeamBotModesSectionProps): JSX.Element | null {
@@ -62,7 +55,6 @@ export function TeamBotModesSection({
   return <TeamBotModesCard key={detail.id} detail={detail} />;
 }
 
-/** The change waiting for the typed Autopilot confirmation. */
 type PendingMax = { readonly max: BotMode } | null;
 
 function TeamBotModesCard({ detail }: TeamBotModesSectionProps): JSX.Element {
@@ -99,7 +91,6 @@ function TeamBotModesCard({ detail }: TeamBotModesSectionProps): JSX.Element {
         readonly botDefaultMode?: BotMode | null;
         readonly botMaxMode?: BotMode | null;
       },
-      /** The default this write lowers to fit the maximum, if any. */
       lowersDefaultTo: BotMode | null = null,
     ): Promise<void> => {
       setSaving(true);
@@ -111,7 +102,6 @@ function TeamBotModesCard({ detail }: TeamBotModesSectionProps): JSX.Element {
         setLoweredDefault(lowersDefaultTo);
       } catch (err) {
         setError(errorCopy.actionFailure(err, { action: 'save Bot modes' }));
-        // What is saved decides what shows, including after a lost reply.
         setLoadAttempt((attempt) => attempt + 1);
       } finally {
         setSaving(false);
@@ -120,7 +110,6 @@ function TeamBotModesCard({ detail }: TeamBotModesSectionProps): JSX.Element {
     [client, orgId, errorCopy],
   );
 
-  // An unset maximum allows every mode.
   const max = policy?.maxMode ?? HIGHEST_MODE;
 
   const chooseMax = (next: BotMode): void => {
@@ -139,8 +128,6 @@ function TeamBotModesCard({ detail }: TeamBotModesSectionProps): JSX.Element {
 
   const applyMax = (next: BotMode): void => {
     const current = policy?.defaultMode ?? null;
-    // The server refuses a default above the maximum: lowering the maximum
-    // below the default lowers the default with it, in the same write.
     const lowers = current !== null && isBotModeAbove(current, next);
     void save(
       lowers

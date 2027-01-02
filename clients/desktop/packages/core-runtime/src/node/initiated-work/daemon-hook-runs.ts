@@ -18,6 +18,7 @@ import {
   isHookTriggerName,
 } from '@canopy/protocol/hook-triggers';
 import {
+  CANOPY_HOST_EXECUTION_LIMITS,
   CORE_HOOK_RUN_GRANTS,
   CORE_HOOK_RUN_INSTRUCTION_DEFINITIONS,
   CORE_HOOK_RUN_OUTPUT_LINE_MAX_LENGTH,
@@ -50,6 +51,7 @@ import {
   type CoreHookRunStopResult,
   type CoreHookRunTarget,
   type CoreHookSourceTarget,
+  type CoreHookSourceOrigin,
   type InitiatedWorkGateOutcome,
 } from '@canopy/protocol/canopy-core';
 import { CanopyOperationError } from '../../runtime/errors';
@@ -106,28 +108,11 @@ import {
   type HookSourceLayer,
 } from './hook-sources';
 
-/*
- * CAN-3166: Daemon-hosted hook runner (`core.initiatedWork.hookRun.*`).
- *
- * Runs manual hook command actions, and automatic firings Electron main
- * already admitted (CAN-9909 H1), as child processes in `core-daemon`, except
- * interactive ones. A firing's chat, workflow and interactive terminal actions
- * are launched by main when the daemon asks with a `hookAction` step on the
- * hook queue (CAN-9913 H1, H2b), carrying the planned action (H3a),
- * persists run logs to `worktree-data/<key>/hook-invocations/<runId>/` via
- * `HookInvocationStore`, streams live `started`, `output` and `complete`
- * events over `core.initiatedWork.hookRun.events`, stops active runs cleanly
- * via process-group teardown, lists latest worktree hook runs, and inspects
- * missing chat plugin dependencies from source-authored hook layers.
- */
-
-/** Grants required for daemon hook run operations (proven desktop peer only). */
 export const CORE_HOOK_RUN_CALLER_GRANTS = [
   CORE_HOOK_RUN_GRANTS.read,
   CORE_HOOK_RUN_GRANTS.execute,
 ] as const;
 
-/** Every operation served by the daemon hook runs module (all lease-bound). */
 export const CORE_HOOK_RUN_OPERATIONS: readonly string[] = Object.freeze([
   ...Object.keys(CORE_HOOK_RUN_QUERY_DEFINITIONS),
   ...Object.keys(CORE_HOOK_RUN_INSTRUCTION_DEFINITIONS),
@@ -170,8 +155,24 @@ export interface DaemonHookRunsOptions {
   readonly envPrefixes?: readonly string[];
   readonly defaultTimeoutSeconds?: number | null;
   readonly onProcessShutdown?: () => Promise<void>;
-  /** The owner's chat and workflow launches (CAN-9913 H1). */
   readonly hostActions?: DaemonHookHostActions;
+  readonly onStop?: (params: CoreHookRunStopParams) => Promise<void>;
+  readonly onShutdown?: () => Promise<void>;
+}
+
+export interface DaemonHookEnvironment {
+  readonly childEnvironment: Readonly<Record<string, string>>;
+  readonly leftOut?: readonly string[];
+}
+
+export type DaemonHookAdmission =
+  | { readonly refused: string }
+  | DaemonHookEnvironment;
+
+export interface DaemonHookOwnedRun {
+  readonly signal: AbortSignal;
+  readonly admit: () => Promise<DaemonHookAdmission>;
+  readonly onStarted: () => void;
 }
 
 interface PersistedPrSnapshotSummary {
@@ -319,12 +320,19 @@ function lightDescriptor(hook: CoreHookDescriptor): CoreHookDescriptor {
   };
 }
 
+function leftOutLines(names: readonly string[]): string[] {
+  const { entries, bytes } = CANOPY_HOST_EXECUTION_LIMITS;
+  return [
+    `This hook runs without these variables, because the app's environment is over the limit of ${entries} variables or ${bytes / 1024} KB:`,
+    ...names.map((name) => `  ${name.replace(/\p{Cc}/gu, '?')}`),
+  ];
+}
+
 function commandActionLogLabel(command: string): string {
   const firstLine = command.split(/\r?\n/, 1)[0]?.trim() ?? '';
   return firstLine.length > 0 ? firstLine : command;
 }
 
-/** Main's run log label for a chat or workflow action. */
 function hostActionLogLabel(action: CoreHookAction): string {
   const text = (key: string): string | undefined =>
     typeof action[key] === 'string' ? action[key] : undefined;
@@ -364,7 +372,7 @@ function validShell(value: unknown): ScriptCommandShell | undefined {
   return parsed.success ? parsed.data : undefined;
 }
 
-function setPrefixedEnv(
+export function setPrefixedEnv(
   env: Record<string, string>,
   prefixes: readonly string[],
   suffix: string,
@@ -446,10 +454,6 @@ function isCommandHookAction(
   );
 }
 
-/**
- * What main launches on the daemon's ask: a chat or workflow (CAN-9913 H1)
- * or an interactive terminal (H2b); the daemon runs anything else.
- */
 function hostLaunchKind(
   action: CoreHookAction,
 ): DaemonHookActionRequest['kind'] | undefined {
@@ -461,7 +465,6 @@ function hostLaunchKind(
     : undefined;
 }
 
-/** As main's run of an action that threw: failed with exit code 1. */
 function hookRunFailure(output: string): CoreHookRunResult {
   return {
     success: false,
@@ -473,7 +476,6 @@ function hookRunFailure(output: string): CoreHookRunResult {
   };
 }
 
-/** As main plans it (H3a); an action with no valid type keeps its type. */
 function toPlannedHookAction(action: HookAction): PlannedHookAction {
   try {
     return planHookAction(action);
@@ -489,7 +491,6 @@ function buildHookEnv(args: {
   worktreeId: string;
   worktreeDataDir: string;
   hook: CoreHookDescriptor;
-  /** Absent for a firing that carries no PR (CAN-9909 H1). */
   pullRequest?: {
     snapshot: PersistedPrSnapshotSummary;
     currentSnapshotPath: string;
@@ -635,7 +636,6 @@ function isRefMatchedInCatalog(
         ),
     );
   }
-  // 'plugin' or 'claude_plugin'
   const pluginName = ref.plugin_name.trim().toLowerCase();
   if (ref.marketplace.type === 'builtin') {
     return catalog.marketplaces.some(
@@ -687,9 +687,7 @@ function collectChatPluginsFromLayer(
     for (const candidate of action.plugins) {
       try {
         refs.push(normalizeShareablePluginRef(candidate));
-      } catch {
-        // Skip invalid plugin refs, matching desktop behavior.
-      }
+      } catch {}
     }
   }
   return refs;
@@ -764,12 +762,15 @@ export interface DaemonHookRunsService {
     params: CoreHookRunStartParams,
     context: CanopyHandlerContext,
   ): Promise<CoreHookRunStartResult>;
+  startOwned(
+    params: CoreHookRunStartParams,
+    owned: DaemonHookOwnedRun,
+  ): Promise<CoreHookRunStartResult>;
   stop(
     params: CoreHookRunStopParams,
     context?: CanopyHandlerContext,
   ): Promise<CoreHookRunStopResult>;
   list(params: CoreHookRunListParams): Promise<CoreHookRunListResult>;
-  /** Kept run records with their ids (CAN-9909: main's only read of the store). */
   history(params: CoreHookRunHistoryParams): Promise<CoreHookRunHistoryResult>;
   inspectChatPluginDependencies(
     params: CoreHookInspectChatPluginDependenciesParams,
@@ -838,14 +839,10 @@ export function createDaemonHookRunsService(
   });
   const scriptRegistry = new ScriptRunRegistry();
 
-  // Per-target FIFO serialization queues.
   const targetQueues = new Map<string, Promise<void>>();
-  // Active (queued or running) hook runs keyed by `${workspaceId}\0${worktreeId}\0${hookKey}`.
   const activeRuns = new Map<string, ActiveDaemonHookRun[]>();
-  // Bounded replay buffer per runId so events emitted before stream open aren't missed.
   const runBuffers = new Map<string, RunEventBuffer>();
   const subscribers = new Set<EventSubscriber>();
-  // Bounded keyed idempotency cache for start/stop instructions.
   const startIdempotency = new Map<string, Promise<CoreHookRunStartResult>>();
   const stopIdempotency = new Map<string, Promise<CoreHookRunStopResult>>();
 
@@ -1010,7 +1007,7 @@ export function createDaemonHookRunsService(
     cwd: string;
     repoStorageKey: string;
     digests?: ReadonlyArray<string | undefined>;
-    /** Each chat's full if-command; the wire plan may drop an oversized one. */
+    definitionSources?: ReadonlyArray<CoreHookSourceOrigin | undefined>;
     ifCommands?: ReadonlyArray<string | undefined>;
   }> {
     let config: WorkspaceConfigFile;
@@ -1094,20 +1091,30 @@ export function createDaemonHookRunsService(
       mapValidationError(error);
     }
 
-    // Resolved as main resolves it, local overlays applied, so the action
-    // planned at each index is the one main holds there (H3a).
-    const effective = (
+    const definition = (
       await resolveLayeredHookSources(
         layerRead.layers,
         layerRead.bindLocalHooks,
       )
-    )[triggerName]?.actions;
+    )[triggerName];
+    const effective = definition?.actions;
     if (!effective || effective.length === 0) {
       return { hook: null, cwd, repoStorageKey };
+    }
+    const counts = new Map<string, number>();
+    for (const action of effective) {
+      if (action.type !== 'chat') continue;
+      const template = action.prompt.trim();
+      counts.set(template, (counts.get(template) ?? 0) + 1);
     }
     const planned = effective.map(toPlannedHookAction);
     const actions = planned.map(({ action }) => action);
     return {
+      definitionSources: effective.map((action) =>
+        action.type === 'chat' && counts.get(action.prompt.trim()) === 1
+          ? definition.source
+          : undefined,
+      ),
       digests: planned.map(({ actionDigest }) => actionDigest),
       ifCommands: effective.map((action) =>
         action.type === 'chat' && typeof action['if-command'] === 'string'
@@ -1144,14 +1151,13 @@ export function createDaemonHookRunsService(
 
   async function executeStart(
     params: CoreHookRunStartParams,
-    context: CanopyHandlerContext,
+    context: Pick<CanopyHandlerContext, 'execution'>,
+    owned?: DaemonHookOwnedRun,
   ): Promise<CoreHookRunStartResult> {
     const { target, triggerName, firing } = params;
-    // A firing without a PR (a pre-commit failure) neither reads nor needs one.
     const needsPullRequest =
       firing?.invocation !== 'automatic' || firing.pullRequest;
     let manualRun: DaemonHookManualRun | undefined;
-    // Its command gates, in order; the last one ends the run unless passed.
     const gates: InitiatedWorkGateOutcome[] = [];
     try {
       validateId(target.workspaceId, 'projectId');
@@ -1198,9 +1204,14 @@ export function createDaemonHookRunsService(
       controller: runController,
       waitForExit,
     };
-    // Register BEFORE any async preparation so a Stop arriving while config or
-    // PR snapshots are being read cancels this firing before any log or spawn.
-    const unregister = registerActiveRun(activeRun);
+    const unregisterRun = registerActiveRun(activeRun);
+    const stopOwned = (): void => runController.abort();
+    if (owned?.signal.aborted) stopOwned();
+    owned?.signal.addEventListener('abort', stopOwned, { once: true });
+    const unregister = (): void => {
+      owned?.signal.removeEventListener('abort', stopOwned);
+      unregisterRun();
+    };
 
     const cancelledBeforeStart: CoreHookRunResult = {
       success: false,
@@ -1226,11 +1237,6 @@ export function createDaemonHookRunsService(
         return { runId: null, result: NOOP_SUCCESS };
       }
 
-      // Refuse before creating any log or spawning any process if any action
-      // needs Electron main's host and main cannot launch it here: a chat,
-      // workflow or interactive terminal outside a firing (an automatic one
-      // main holds the run of, or a manual one this daemon records, CAN-9913
-      // H1b), or with no owner that launches them (terminals: revision 3).
       const hostLaunch =
         firing !== undefined &&
         options.hostActions?.available() === true &&
@@ -1277,7 +1283,6 @@ export function createDaemonHookRunsService(
           retry: { kind: 'never' },
         });
       }
-      // The run main launches a manual run's chats, workflows and terminals under.
       if (
         firing?.invocation === 'manual' &&
         plan.hook.actions.some((action) => hostLaunchKind(action))
@@ -1341,6 +1346,7 @@ export function createDaemonHookRunsService(
         ? firing.operationId
         : manualRun?.operationId;
     let finalOutcome: CoreHookRunResult = cancelledBeforeStart;
+    let ownedEnvironment: DaemonHookEnvironment | undefined;
     let stoppedBy: 'commandGate' | undefined;
     const runPromise = (async (): Promise<CoreHookRunResult> => {
       try {
@@ -1359,6 +1365,18 @@ export function createDaemonHookRunsService(
         if (runController.signal.aborted) {
           finalOutcome = cancelledBeforeStart;
           return finalOutcome;
+        }
+        if (owned) {
+          const admission = await owned.admit();
+          if ('refused' in admission || runController.signal.aborted) {
+            finalOutcome =
+              'refused' in admission
+                ? { ...cancelledBeforeStart, output: admission.refused }
+                : cancelledBeforeStart;
+            return finalOutcome;
+          }
+          ownedEnvironment = admission;
+          owned.onStarted();
         }
 
         const logRef = await invocationStore.start({
@@ -1391,8 +1409,11 @@ export function createDaemonHookRunsService(
             hook,
           });
 
-          const baseEnv = context.execution?.childEnvironment
-            ? { ...context.execution.childEnvironment }
+          const childEnvironment =
+            ownedEnvironment?.childEnvironment ??
+            context.execution?.childEnvironment;
+          const baseEnv = childEnvironment
+            ? { ...childEnvironment }
             : stringEntries(options.environment);
           const env = buildHookEnv({
             baseEnv,
@@ -1428,7 +1449,6 @@ export function createDaemonHookRunsService(
           }
 
           const totalActions = hook.actions.length;
-          // A terminal's lines (`strict`) fail its ask if they can't be written.
           const log = async (
             lines: string[],
             index: number,
@@ -1449,7 +1469,6 @@ export function createDaemonHookRunsService(
               activeActionIndex: index,
             });
           };
-          // Main's chat gate: exit 0 runs the chat, exit 2 stops the hook.
           const runChatGate = async (
             script: string,
             index: number,
@@ -1513,8 +1532,6 @@ export function createDaemonHookRunsService(
               durationMs: gate.durationMs,
             };
           };
-          // Main launches the chat, workflow or terminal under the run it
-          // holds; a missing or departed owner fails it typed, never in process.
           const launchOnHost = async (
             host: DaemonHookHostActions,
             runOperationId: string,
@@ -1536,12 +1553,11 @@ export function createDaemonHookRunsService(
                     workspaceId: target.workspaceId,
                     worktreeId: target.worktreeId,
                   },
-                  // Main launches only this action (H3a).
                   action: hook.actions[index],
                   actionDigest: plan.digests?.[index],
+                  definitionSource: plan.definitionSources?.[index],
                 },
                 runController.signal,
-                // A terminal's lines go to the log in order, before its exit.
                 (lines) => log([...lines], index, true),
               );
             } catch (error) {
@@ -1552,7 +1568,6 @@ export function createDaemonHookRunsService(
               await log([message], index);
               return hookRunFailure(message);
             }
-            // A Stop that won is a cancel, whatever main answered.
             if (answer.status !== 'finished' && runController.signal.aborted)
               return { ...NOOP_SUCCESS, ...CANCELLED_ACTION };
             if (answer.status !== 'finished') {
@@ -1566,7 +1581,6 @@ export function createDaemonHookRunsService(
             if (answer.lines.length > 0) await log(answer.lines, index);
             if (kind !== 'terminal')
               return { ...answer.result, stopped: false, output: '' };
-            // A Stop wins over an exit it raced with; a close is cancelled.
             const { success, exitCode, timedOut, output = '' } = answer.result;
             const stopped =
               runController.signal.aborted || (exitCode === null && !timedOut);
@@ -1577,6 +1591,8 @@ export function createDaemonHookRunsService(
               output,
             };
           };
+          if (ownedEnvironment?.leftOut?.length)
+            await log(leftOutLines(ownedEnvironment.leftOut), 0);
           for (let index = 0; index < totalActions; index++) {
             const action = hook.actions[index];
             const kind = hostLaunchKind(action);
@@ -1586,7 +1602,6 @@ export function createDaemonHookRunsService(
                   ? commandActionLogLabel(action.command as string)
                   : hostActionLogLabel(action);
               await log([`$ [${index + 1}/${totalActions}] ${label}`], index);
-              // The full gate, never the wire copy: dropped, it would not run.
               const ifCommand = plan.ifCommands?.[index];
               const gate =
                 action.type === 'chat' && ifCommand !== undefined
@@ -1753,7 +1768,6 @@ export function createDaemonHookRunsService(
     return {
       runId,
       result,
-      // Asked for only by a caller that reads it (revision 4, H3a).
       ...(params.gateOutcome &&
         ended &&
         ended.decision !== 'passed' && {
@@ -1782,7 +1796,6 @@ export function createDaemonHookRunsService(
       const existing = startIdempotency.get(key);
       if (existing) return existing;
       const pending = executeStart(params, context);
-      // Do not pin pre-start validation/precondition refusals in idempotency memory.
       const guarded = pending.catch((error) => {
         if (startIdempotency.get(key) === guarded) {
           startIdempotency.delete(key);
@@ -1792,6 +1805,8 @@ export function createDaemonHookRunsService(
       rememberBounded(startIdempotency, key, guarded, MAX_IDEMPOTENCY_ENTRIES);
       return guarded;
     },
+
+    startOwned: (params, owned) => executeStart(params, {}, owned),
 
     async stop(params, context) {
       try {
@@ -1824,22 +1839,22 @@ export function createDaemonHookRunsService(
                 (params.repoId === undefined || run.repoId === params.repoId),
             );
         }
-        if (runs.length === 0) return { result: null };
+        const stopped = options.onStop?.(params);
         for (const run of runs) {
           run.controller.abort();
         }
+        await stopped;
+        if (runs.length === 0) return { result: null };
         const settled = await Promise.all(
           runs.map((run) =>
-            run.waitForExit.catch(
-              (): CoreHookRunResult => ({
-                success: false,
-                stopped: true,
-                exitCode: null,
-                output: 'Hook run cancelled.',
-                timedOut: false,
-                durationMs: 0,
-              }),
-            ),
+            run.waitForExit.catch((): CoreHookRunResult => ({
+              success: false,
+              stopped: true,
+              exitCode: null,
+              output: 'Hook run cancelled.',
+              timedOut: false,
+              durationMs: 0,
+            })),
           ),
         );
         return { result: settled[settled.length - 1] ?? null };
@@ -1915,9 +1930,6 @@ export function createDaemonHookRunsService(
         });
         entries = one.meta ? [{ meta: one.meta, lines: one.lines }] : [];
       } else if (params.operationId !== undefined) {
-        // Restart recovery's lookup (CAN-9909): the status as persisted, so a
-        // run a crash left `running` stays `running` (lost, interrupted) and
-        // is never reported as a user's cancellation.
         const meta = await invocationStore.findByOperation({
           projectId: params.workspaceId,
           worktreeId: params.worktreeId,
@@ -1948,33 +1960,31 @@ export function createDaemonHookRunsService(
             params.operationId === undefined ||
             meta.operationId === params.operationId,
         )
-        .map(
-          ({ meta, lines }): CoreHookRunRecord => ({
-            runId: meta.runId,
-            invocation: meta.invocation,
-            ...(meta.operationId !== undefined
-              ? { operationId: meta.operationId }
-              : {}),
-            ...(meta.stoppedBy !== undefined
-              ? { stoppedBy: meta.stoppedBy }
-              : {}),
-            projectId: params.workspaceId,
-            worktreeId: params.worktreeId,
-            hook: meta.hook,
-            status: meta.status,
-            outputLines: lines,
-            exitCode: meta.exitCode,
-            timedOut: meta.timedOut,
-            durationMs: meta.durationMs,
-            startedAt: meta.startedAt,
-            ...(meta.activeActionIndex !== undefined
-              ? { activeActionIndex: meta.activeActionIndex }
-              : {}),
-            ...(meta.completedAt !== undefined
-              ? { completedAt: meta.completedAt }
-              : {}),
-          }),
-        )
+        .map(({ meta, lines }): CoreHookRunRecord => ({
+          runId: meta.runId,
+          invocation: meta.invocation,
+          ...(meta.operationId !== undefined
+            ? { operationId: meta.operationId }
+            : {}),
+          ...(meta.stoppedBy !== undefined
+            ? { stoppedBy: meta.stoppedBy }
+            : {}),
+          projectId: params.workspaceId,
+          worktreeId: params.worktreeId,
+          hook: meta.hook,
+          status: meta.status,
+          outputLines: lines,
+          exitCode: meta.exitCode,
+          timedOut: meta.timedOut,
+          durationMs: meta.durationMs,
+          startedAt: meta.startedAt,
+          ...(meta.activeActionIndex !== undefined
+            ? { activeActionIndex: meta.activeActionIndex }
+            : {}),
+          ...(meta.completedAt !== undefined
+            ? { completedAt: meta.completedAt }
+            : {}),
+        }))
         .sort(
           (left, right) =>
             left.startedAt.localeCompare(right.startedAt) ||
@@ -2117,7 +2127,6 @@ export function createDaemonHookRunsService(
           event.kind === 'output' &&
           (sink.buffered?.() ?? 0) >= HOOK_EVENTS_BACKLOG
         ) {
-          // Drop excess live output under backpressure; never drop started/complete.
           return;
         }
         if (sink.emit(event) === null) {
@@ -2138,7 +2147,6 @@ export function createDaemonHookRunsService(
       };
       subscribers.add(subscriber);
 
-      // Replay buffered events if the run already started before openStream landed.
       if (params.runId !== undefined) {
         const buffer = runBuffers.get(params.runId);
         if (
@@ -2159,6 +2167,7 @@ export function createDaemonHookRunsService(
     },
 
     async shutdown() {
+      await options.onShutdown?.();
       const runs = Array.from(activeRuns.values()).flat();
       for (const run of runs) {
         run.controller.abort();
@@ -2169,11 +2178,10 @@ export function createDaemonHookRunsService(
   };
 }
 
-/** `core.initiatedWork.hookRun.*` module for `core-daemon`. */
 export function createCoreInitiatedWorkHookRunModule(
   options: DaemonHookRunsOptions,
+  service: DaemonHookRunsService = createDaemonHookRunsService(options),
 ): RuntimeModule {
-  const service = createDaemonHookRunsService(options);
   return defineRuntimeModule({
     name: 'core.initiatedWork.hookRuns',
     plane: 'core',
@@ -2194,7 +2202,6 @@ export function createCoreInitiatedWorkHookRunModule(
       instructions: CORE_HOOK_RUN_INSTRUCTION_DEFINITIONS,
       streams: CORE_HOOK_RUN_STREAM_DEFINITIONS,
     },
-    // CAN-9909 H1: `hookRun.start` accepts an admitted automatic `firing`.
     schemaRevisions: CORE_HOOK_RUN_SCHEMA_REVISIONS,
     handlers: {
       queries: {

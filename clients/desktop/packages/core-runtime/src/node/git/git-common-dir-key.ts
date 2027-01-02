@@ -12,14 +12,8 @@ function isMissing(error: unknown): boolean {
   );
 }
 
-// A HEAD as Git's discovery accepts it: a symbolic ref under refs/ or an
-// object name.
 const GIT_HEAD = /^(?:ref: refs\/\S+|[0-9a-f]{40}|[0-9a-f]{64})\s*$/;
 
-/**
- * Whether `path` is itself a Git directory, as Git's discovery checks for a
- * bare repository: an `objects` and a `refs` folder and a valid `HEAD`.
- */
 async function isGitDirectory(
   path: string,
   files: Pick<WorkerGitRecordFiles, 'stat' | 'readText'>,
@@ -40,14 +34,10 @@ async function isGitDirectory(
   }
 }
 
-/**
- * The Git directory of the nearest repository at or above `start`, in Git's
- * discovery order at each folder: its `.git` directory, the directory its
- * `.git` file names, or the folder itself when it is a bare repository.
- */
 async function nearestGitDirectory(
   start: string,
   files: Pick<WorkerGitRecordFiles, 'stat' | 'readText'>,
+  checkoutOnly = false,
 ): Promise<string> {
   for (let top = start; ; top = dirname(top)) {
     const dotGit = join(top, '.git');
@@ -66,31 +56,17 @@ async function nearestGitDirectory(
     }
     if (kind !== undefined)
       throw new Error('The .git entry is not a file or folder.');
+    if (checkoutOnly) throw new Error('The checkout has no .git entry.');
     if (await isGitDirectory(top, files)) return top;
     if (dirname(top) === top)
       throw new Error('No Git repository is at or above the location.');
   }
 }
 
-/**
- * The resolved Git common directory of the repository at `repository`, a
- * recorded location that may be a folder inside it: the nearest repository
- * at or above its real path, as Git discovers it, then its `.git` directory,
- * the directory a linked checkout's `.git` file names, or a bare repository
- * itself, followed through `commondir`. Every checkout of one repository
- * resolves to the same path. Reads files only, never runs Git, so Git's
- * discovery limits (`GIT_CEILING_DIRECTORIES`, `GIT_DIR`, filesystem
- * boundaries) don't apply; no repository up to the filesystem root, or any
- * other layout, rejects.
- */
-export async function gitCommonDirKey(
-  repository: string,
-  files: Pick<WorkerGitRecordFiles, 'stat' | 'readText' | 'realpath'>,
+async function commonDirectory(
+  gitDir: string,
+  files: Pick<WorkerGitRecordFiles, 'readText' | 'realpath'>,
 ): Promise<string> {
-  const gitDir = await nearestGitDirectory(
-    await files.realpath(repository),
-    files,
-  );
   let common = gitDir;
   try {
     const named = (await files.readText(join(gitDir, 'commondir'))).trim();
@@ -99,4 +75,33 @@ export async function gitCommonDirKey(
     if (!isMissing(error)) throw error;
   }
   return await files.realpath(common);
+}
+
+export async function gitCommonDirKey(
+  repository: string,
+  files: Pick<WorkerGitRecordFiles, 'stat' | 'readText' | 'realpath'>,
+): Promise<string> {
+  return commonDirectory(
+    await nearestGitDirectory(await files.realpath(repository), files),
+    files,
+  );
+}
+
+export interface GitCheckoutDirectories {
+  readonly workTree: string;
+  readonly gitDir: string;
+  readonly commonDir: string;
+}
+
+export async function gitCheckoutDirectories(
+  checkout: string,
+  files: Pick<WorkerGitRecordFiles, 'stat' | 'readText' | 'realpath'>,
+): Promise<GitCheckoutDirectories> {
+  const workTree = await files.realpath(checkout);
+  const gitDir = await files.realpath(
+    await nearestGitDirectory(workTree, files, true),
+  );
+  if (!(await files.stat(gitDir)).isDirectory())
+    throw new Error('The checkout has no Git directory.');
+  return { workTree, gitDir, commonDir: await commonDirectory(gitDir, files) };
 }

@@ -1,16 +1,5 @@
-/**
- * The More page for a code project on desktop: its hidden, archived and
- * deleted worktrees in one place, opened from the project's More row.
- *
- * The page itself is the shared `MoreWorktreesPage`; this host supplies the
- * items. Hidden worktrees come from the shared sidebar (which still owns
- * their Open, Unhide, Archive and Delete); archived and deleted ones come from
- * `useArchivedContainersStore`, whose actions and Empty trash run unchanged.
- * A chat project opens the same page: its Earlier chats (the ones past the
- * sidebar's list cap, which the sidebar row publishes) and its legacy
- * archived chats join the archived and deleted ones. App Advisor keeps
- * `ArchivedContainersOverviewPage`.
- */
+import { ActionFailureBanner } from '@/components/shared/ActionFailureBanner';
+import { archiveFailurePlace } from '@/stores/actionFailureStore';
 import { useEffect, useMemo, useState, type JSX } from 'react';
 import type { ArchivedContainerSummary } from '@canopy/desktop-shared/types';
 import {
@@ -61,7 +50,6 @@ import { useArchivedContainerBatchActions } from './useArchivedContainerActions'
 
 export interface MoreWorktreesOverviewPageProps {
   readonly workspaceId: string;
-  /** Leaves the page for the live surface beneath it. */
   readonly onClose: () => void;
 }
 
@@ -126,8 +114,6 @@ export function MoreWorktreesOverviewPage({
       s.projects.find((project) => project.id === workspaceId)?.type ===
       'cowork',
   );
-  // A chat project's live chats past the sidebar's cap, and its legacy
-  // (pre-entry) archived chats, which open the legacy archive overlay.
   const archiveRetentionDays = useProjectsStore(
     (s) =>
       s.projects.find((project) => project.id === workspaceId)
@@ -153,7 +139,6 @@ export function MoreWorktreesOverviewPage({
   );
   useEffect(() => {
     if (isChatProject && !legacyLoaded) {
-      // Best-effort: on failure legacy chats simply don't list.
       loadLegacyArchivedChats(workspaceId).catch(reportClientAppError);
     }
   }, [isChatProject, legacyLoaded, loadLegacyArchivedChats, workspaceId]);
@@ -162,8 +147,6 @@ export function MoreWorktreesOverviewPage({
   const [confirmingPurge, setConfirmingPurge] =
     useState<ArchivedContainerSummary | null>(null);
 
-  // Archived and deleted worktrees load on their own; hidden ones never wait
-  // for them. A failed load says so, with a way to try again.
   const [archiveLoadFailed, setArchiveLoadFailed] = useState(false);
   const [loadAttempt, setLoadAttempt] = useState(0);
   useEffect(() => {
@@ -204,7 +187,6 @@ export function MoreWorktreesOverviewPage({
   );
 
   const items = useMemo((): readonly MoreWorktreeItem[] | null => {
-    // Nothing to show yet: the page's own loading state, not an empty one.
     if (
       !loaded &&
       !archiveLoadFailed &&
@@ -213,31 +195,27 @@ export function MoreWorktreesOverviewPage({
     ) {
       return null;
     }
-    const pending = pendingContainers.map(
-      (entry): MoreWorktreeItem => ({
-        id: entry.containerId,
-        state: entry.state,
-        title: getArchivedContainerDisplayName(
-          {
-            id: entry.containerId,
-            kind: entry.kind,
-            name: entry.name,
-            ...(entry.branchName !== undefined
-              ? { branchName: entry.branchName }
-              : {}),
-          },
-          getBranchDisplayName,
-        ),
-        ...(entry.branchName !== undefined ? { branch: entry.branchName } : {}),
-        date: '',
-        progressLabel: entry.state === 'archived' ? 'Archiving…' : 'Deleting…',
-      }),
-    );
+    const pending = pendingContainers.map((entry): MoreWorktreeItem => ({
+      id: entry.containerId,
+      state: entry.state,
+      title: getArchivedContainerDisplayName(
+        {
+          id: entry.containerId,
+          kind: entry.kind,
+          name: entry.name,
+          ...(entry.branchName !== undefined
+            ? { branchName: entry.branchName }
+            : {}),
+        },
+        getBranchDisplayName,
+      ),
+      ...(entry.branchName !== undefined ? { branch: entry.branchName } : {}),
+      date: '',
+      progressLabel: entry.state === 'archived' ? 'Archiving…' : 'Deleting…',
+    }));
     const retained = summaries.map((container): MoreWorktreeItem => {
       const state = getArchivedContainerState(container);
       const changes = getArchivedGitChangesBadge(container);
-      // The shared card shows any supplied label, so absent and zero totals
-      // both stay omitted, as on the archived overview rows.
       const observedCostUsd = container.observedCostUsd;
       const costLabel =
         observedCostUsd !== undefined &&
@@ -259,9 +237,6 @@ export function MoreWorktreesOverviewPage({
               deletions: changes.deletions,
             }),
         ...(costLabel === undefined ? {} : { costLabel }),
-        // As on the archived overview rows: a measured total, a lower bound
-        // while Git objects are still being counted, or a placeholder until
-        // the background measurement lands.
         sizeLabel: archivedSizeLabel(container),
         date: formatMoreWorktreeDate(
           state === 'archived'
@@ -278,34 +253,28 @@ export function MoreWorktreesOverviewPage({
         testIdPrefix: TEST_ID,
       });
     });
-    // A hidden worktree being archived or deleted is still in the sidebar
-    // until its removal lands; it shows once, as the change in progress.
     const removing = new Set([
       ...pendingContainers.map((entry) => entry.containerId),
       ...summaries.map((container) => container.id),
     ]);
-    const legacy = legacyChats.map(
-      (chat): MoreWorktreeItem => ({
-        id: chat.id,
-        state: 'archived',
-        title: getStandaloneRowLabel(chat),
-        date: formatMoreWorktreeDate(
-          chat.archivedAt ?? chat.lastMessageAt ?? chat.createdAt,
-        ),
-        primaryAction: {
-          label: 'Open',
-          onClick: (): void =>
-            void useStandaloneChatStore
-              .getState()
-              .openArchivedChatFromSidebar(workspaceId, chat.id),
-          testId: `${TEST_ID}-open-${chat.id}`,
-        },
-        testId: `${TEST_ID}-legacy-${chat.id}`,
-      }),
-    );
+    const legacy = legacyChats.map((chat): MoreWorktreeItem => ({
+      id: chat.id,
+      state: 'archived',
+      title: getStandaloneRowLabel(chat),
+      date: formatMoreWorktreeDate(
+        chat.archivedAt ?? chat.lastMessageAt ?? chat.createdAt,
+      ),
+      primaryAction: {
+        label: 'Open',
+        onClick: (): void =>
+          void useStandaloneChatStore
+            .getState()
+            .openArchivedChatFromSidebar(workspaceId, chat.id),
+        testId: `${TEST_ID}-open-${chat.id}`,
+      },
+      testId: `${TEST_ID}-legacy-${chat.id}`,
+    }));
     return [
-      // An earlier chat being archived or deleted shows once too, as the
-      // change in progress, with no actions of its own.
       ...earlierChats.items.filter((item) => !removing.has(item.id)),
       ...hiddenItems.filter((item) => !removing.has(item.id)),
       ...pending,
@@ -338,8 +307,6 @@ export function MoreWorktreesOverviewPage({
     emptyTrashConfirmationOpen: confirmingEmptyTrash,
   });
 
-  // Confirm closes the preview at once; the run continues in the store and
-  // the Empty trash button becomes its Stop control.
   const startEmptyTrash = (): void => {
     dismissEmptyTrashConfirmation();
     startArchivedEmptyTrash(workspaceId, emptyTrash, addToast);
@@ -382,7 +349,15 @@ export function MoreWorktreesOverviewPage({
   return (
     <>
       <MoreWorktreesPage
-        topBar={<MorePageTopBar />}
+        topBar={
+          <>
+            <MorePageTopBar />
+            <ActionFailureBanner
+              place={archiveFailurePlace(workspaceId)}
+              inset="page"
+            />
+          </>
+        }
         projectName={sidebarWorkspace?.name ?? projectName ?? 'project'}
         {...(sidebarWorkspace !== undefined
           ? { unitLabelPlural: sidebarWorkspace.unitLabelPlural }
@@ -430,8 +405,6 @@ export function MoreWorktreesOverviewPage({
             </>
           ) : undefined
         }
-        // No Back button (Daniil, 2026-11-30): the page is left by opening
-        // something in the sidebar, like every other page.
         {...(emptyTrashButton === undefined
           ? {}
           : { actions: emptyTrashButton })}
@@ -486,10 +459,6 @@ interface DesktopEmptyTrashDialogProps {
   readonly onConfirm: () => void;
 }
 
-/**
- * Every Deleted worktree Empty trash removes, with the count and a
- * conservative lower bound for the disk space that comes back.
- */
 function DesktopEmptyTrashDialog({
   items,
   displayNames,

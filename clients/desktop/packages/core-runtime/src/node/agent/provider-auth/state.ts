@@ -9,14 +9,6 @@ import type {
   CoreProviderAuthTransition,
 } from '@canopy/protocol/canopy-core';
 
-// ---------------------------------------------------------------------------
-// The native provider auth state machine (CAN-9909 A3), moved from Electron
-// main's provider-auth-state.ts. The core daemon holds the one instance and is
-// its one writer. It never probes and never touches a session: it records what
-// main observed and answers what changed, and main acts on its own sessions.
-// ---------------------------------------------------------------------------
-
-/** The fingerprint main's Claude path uses; Codex sends its own. */
 export function fingerprintProviderAuthStatus(
   status: CoreProviderAuthStatus,
 ): string {
@@ -44,11 +36,6 @@ function emptyProviderState(): CoreProviderAuthProviderState {
 export interface ProviderAuthStateMachine {
   snapshot(): CoreProviderAuthSnapshot;
   observe(params: CoreProviderAuthObserveParams): CoreProviderAuthObserveResult;
-  /**
-   * Monotonic counter incremented whenever a confirmed positive sign-in lands
-   * on the state machine for `provider`. Daemon-initiated probes capture this
-   * before spawning so a slower probe cannot overwrite a newer sign-in.
-   */
   signInSequence(provider: CoreProviderAuthProvider): number;
 }
 
@@ -67,15 +54,10 @@ export function createProviderAuthStateMachine(options: {
     CoreProviderAuthProviderState
   > = { claude: emptyProviderState(), codex: emptyProviderState() };
 
-  // One proven desktop peer sends observations. Its sequence restarts with
-  // main, independently of the daemon epoch. Baseline reports carry no probe.
   const lastOrder = new Map<
     CoreProviderAuthProvider,
     NonNullable<CoreProviderAuthObserveParams['order']>
   >();
-  // A failure does not fence older observations: an earlier sign-in that
-  // lands after it still records its identity, but not over the newer failure.
-  // The watermark is monotonic per source.
   const lastFailure = new Map<
     CoreProviderAuthProvider,
     NonNullable<CoreProviderAuthObserveParams['order']>
@@ -89,7 +71,6 @@ export function createProviderAuthStateMachine(options: {
     },
   });
 
-  /** A confirmed sign-in to report, or the cleared replay on a sign-out. */
   const signIn = (
     state: CoreProviderAuthProviderState,
     status: CoreProviderAuthStatus,
@@ -111,7 +92,6 @@ export function createProviderAuthStateMachine(options: {
 
   type Decision = Omit<CoreProviderAuthTransition, 'provider' | 'reason'>;
 
-  /** Main's former `observeProviderAuthStatus`, without the side effects. */
   const applyObservation = (
     state: CoreProviderAuthProviderState,
     status: CoreProviderAuthStatus,
@@ -130,7 +110,6 @@ export function createProviderAuthStateMachine(options: {
     if (previous === null) {
       state.confirmedFingerprint = fingerprint;
       state.pendingFingerprint = null;
-      // An in-app sign-in can be the first confirmed check of this run.
       const event = signIn(
         state,
         status,
@@ -212,12 +191,13 @@ export function createProviderAuthStateMachine(options: {
           !indeterminate && params.forceInvalidation,
           params.explicitInvalidationApplied,
         );
+        if (decision.outcome === 'pending' && !status.authenticated)
+          return decision;
         state.cache = { status, checkedAtMs: now() };
         if (!indeterminate) state.lastConfirmedStatus = status;
         return decision;
       }
       case 'probe_failed': {
-        // A thrown probe is never a confirmed answer, whatever it was sent as.
         const failure = { ...requireStatus(params), probeFailed: true };
         const decision = applyObservation(
           state,
@@ -227,7 +207,6 @@ export function createProviderAuthStateMachine(options: {
           false,
           false,
         );
-        // Keep the last confirmed identity across any run of failures.
         const retained = state.lastConfirmedStatus;
         state.cache = {
           status: retained ? { ...retained, probeFailed: true } : failure,
@@ -247,7 +226,6 @@ export function createProviderAuthStateMachine(options: {
           false,
         );
         if (indeterminate) {
-          // Recorded nothing, so a later real sign-in must still invalidate.
           markUnknownBaseline(state);
           state.indeterminateBaselineAtMs = now();
         } else {
@@ -260,7 +238,6 @@ export function createProviderAuthStateMachine(options: {
         return { outcome: 'recorded', invalidate: null, signIn: null };
       case 'managed_commit': {
         const status = requireStatus(params);
-        // Only a verified, signed-in account is ever committed this way.
         if (!status.authenticated || status.probeFailed === true)
           throw new Error(
             'core.providerAuth.observe managed_commit needs a verified sign-in.',
@@ -275,7 +252,6 @@ export function createProviderAuthStateMachine(options: {
         state.lastConfirmedStatus = status;
         return {
           outcome: 'explicit',
-          // The managed lease already interrupted the old sessions.
           invalidate: null,
           signIn:
             previous !== fingerprint
@@ -316,7 +292,6 @@ export function createProviderAuthStateMachine(options: {
       const failure = lastFailure.get(provider);
       const cache = providers[provider].cache;
       if (params.kind === 'probe_failed') {
-        // Only ever forward: an older failure arriving late keeps the newest.
         if (
           order &&
           !(

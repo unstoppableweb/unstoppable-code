@@ -1,5 +1,3 @@
-# Shared only by the owned Windows credential test fixtures and the CI process
-# identity harness launcher (scripts/windows-process-identity-harness.ps1).
 Add-Type -TypeDefinition @'
 using System;
 using System.Runtime.InteropServices;
@@ -17,7 +15,6 @@ public static class ProfileCredentialChild {
       Marshal.Copy(descriptor,0,security,descriptor.Length);
       var attributes = new SECURITY_ATTRIBUTES();
       attributes.length = Marshal.SizeOf(attributes); attributes.descriptor = security;
-      // Refuse existing directories, including leftovers; never reuse or repair their ACLs.
       if (!CreateDirectoryW(path,ref attributes)) throw new Exception("profile-staging-create-refused:" + Marshal.GetLastWin32Error());
     } finally { Marshal.FreeHGlobal(security); }
   }
@@ -40,7 +37,6 @@ public static class ProfileCredentialChild {
       if (!ImpersonateLoggedOnUser(token)) throw new Exception("profile-preflight-impersonate:" + Marshal.GetLastWin32Error());
       impersonated = true;
       Trace("preflight-inputs:start");
-      // Node realpaths its entry and addon; readable leaf files alone are insufficient.
       for (string directory = System.IO.Path.GetDirectoryName(paths[0]); directory != null; directory = System.IO.Path.GetDirectoryName(directory)) {
         IntPtr ancestor = CreateFileW(directory,0x80,7,IntPtr.Zero,3,0x02000000,IntPtr.Zero);
         if (ancestor == new IntPtr(-1)) throw new Exception("profile-ancestor-unreadable:" + directory + ":win32=" + Marshal.GetLastWin32Error());
@@ -99,10 +95,8 @@ public static class ProfileCredentialChild {
     Run(user,password,node,command,root,systemRoot,budgetMilliseconds,maximumWaitMilliseconds,root,null);
   }
   public static void Run(string user,string password,string node,string command,string root,string systemRoot,int budgetMilliseconds,int maximumWaitMilliseconds,string temporaryRoot,string hostDiagnostic) {
-    // Private credential fixture material is never inherited by the child.
     Launch(user,password,node,command,root,"SystemRoot=" + systemRoot + "\0TEMP=" + temporaryRoot + "\0TMP=" + temporaryRoot + "\0\0",budgetMilliseconds,maximumWaitMilliseconds,hostDiagnostic);
   }
-  // A null block makes CreateProcessWithLogonW build the user's own profile environment, never this host's.
   public static void RunWithProfileEnvironment(string user,string password,string application,string command,string cwd,int budgetMilliseconds,int maximumWaitMilliseconds,string hostDiagnostic) {
     Launch(user,password,application,command,cwd,null,budgetMilliseconds,maximumWaitMilliseconds,hostDiagnostic);
   }
@@ -114,7 +108,6 @@ public static class ProfileCredentialChild {
     try {
       if (hostDiagnostic != null) {
         var attributes = new SECURITY_ATTRIBUTES(); attributes.length = Marshal.SizeOf(attributes); attributes.inherit = 1;
-        // Files, not pipes: startup errors must survive a stalled host without a drain thread.
         output = CreateFileW(hostDiagnostic,0x40000000,7,ref attributes,3,0,IntPtr.Zero);
         if (output == new IntPtr(-1)) throw new Exception("profile-host-output-refused:" + Marshal.GetLastWin32Error());
         input = CreateFileW("NUL",0x80000000,7,ref attributes,3,0,IntPtr.Zero);
@@ -196,7 +189,6 @@ public static class ProfileCredentialChild {
   }
   static void TerminateAndWait(IntPtr process,IntPtr job,IntPtr completion,bool admitted) {
     long deadline = clock.ElapsedMilliseconds + 5000;
-    // Closing a job kills asynchronously; confirm the whole tree before profile cleanup.
     bool jobTerminated = TerminateJobObject(job,1);
     int jobError = jobTerminated ? 0 : Marshal.GetLastWin32Error();
     Trace("job-terminate:done","success=" + jobTerminated + " win32=" + jobError);
@@ -214,7 +206,6 @@ public static class ProfileCredentialChild {
     if (!jobTerminated) throw new Exception("profile-job-termination-refused:win32=" + jobError);
     if (!admitted) return;
     Trace("job-empty:start");
-    // Notifications can be dropped; only accounting confirms the job is empty.
     while (true) {
       BASIC_ACCOUNTING accounting;
       if (!QueryInformationJobObject(job,1,out accounting,Marshal.SizeOf(typeof(BASIC_ACCOUNTING)),IntPtr.Zero)) {

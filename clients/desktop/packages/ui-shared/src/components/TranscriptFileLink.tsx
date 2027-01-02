@@ -8,8 +8,6 @@ import { ControlButton } from '../primitives/Button';
 import { ControlLabel } from '../primitives/FormField';
 import { Tooltip } from '../primitives/Tooltip';
 
-// Use the destination, never the authored label. Unknown targets keep the
-// generic document glyph. This is purely visual and never decides how to open.
 const SOURCE_FILE =
   /\.(?:[cm]?[jt]sx?|html?|css|scss|less|vue|svelte|py|rb|php|go|rs|java|kt|swift|dart|c|cc|cpp|h|hpp|cs|sh|bash|zsh|ps1|sql|lua|xml|json|ya?ml|toml)$/i;
 
@@ -22,11 +20,6 @@ interface TranscriptFileLinkProps {
   readonly children: ReactNode;
 }
 
-/**
- * A workspace path is an action, never a browser navigation. Show the
- * original target in a replay-protected tooltip even for a custom label.
- * The caller owns resolution, file access and opening the viewer.
- */
 export function TranscriptFileLink({
   href,
   location,
@@ -49,8 +42,6 @@ export function TranscriptFileLink({
       contentClassName="max-w-96 break-all"
       replayBlock
     >
-      {/* Native buttons wrap as a single box. A linked label keeps the text
-          in the sentence and delegates activation to the same button. */}
       <span className="canopy-transcript-file-link">
         <ControlButton
           id={buttonId}
@@ -71,7 +62,6 @@ export function TranscriptFileLink({
         >
           <Icon size="sm" aria-hidden="true" />
         </ControlButton>
-        {/* aria-labelledby already announces the text as the button name. */}
         <ControlLabel
           id={labelId}
           htmlFor={buttonId}

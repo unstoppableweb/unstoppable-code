@@ -10,11 +10,6 @@ import { SpecimenCell, SpecimenPanel } from './componentsLabParts';
 
 const noop = (): void => undefined;
 
-/**
- * CAN-10290: a held Bot task's Waiting line and row status, and the Work at
- * once control its Change opens. CAN-10389: the row's hourglass in the
- * spinner's place, and the held first message greyed as queued.
- */
 export function BotHeldTaskSpecimen(): JSX.Element {
   const [changes, setChanges] = useState(0);
   const [value, setValue] = useState<BotWorkAtOnceValue>(1);
@@ -72,10 +67,6 @@ export function BotHeldTaskSpecimen(): JSX.Element {
           <div data-testid="lab-bot-held-task-change-target">
             <BotWorkAtOnceSetting
               value={value}
-              saving={false}
-              failure={null}
-              loadFailed={false}
-              onRetry={(): void => undefined}
               onChange={setValue}
               focusRequest={changes}
             />

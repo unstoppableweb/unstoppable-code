@@ -20,11 +20,8 @@ function terminalStatusDisplayLabel(status: WorktreeTerminalStatus): string {
 export interface TerminalPopoverRow {
   terminalId: string;
   label: string;
-  /** Status text rendered on the right of the row. */
   statusText: string;
-  /** Tailwind text-* class applied to `statusText`. */
   statusClass: string;
-  /** The leading dot's tone. */
   dotTone: DotTone;
 }
 
@@ -32,7 +29,6 @@ export interface TerminalStatusPopoverProps {
   anchorRect: DOMRect;
   rows: TerminalPopoverRow[];
   status: WorktreeTerminalStatus;
-  /** Lets the badge that opened it name it in `aria-describedby`. */
   id?: string;
 }
 
@@ -70,7 +66,6 @@ export function TerminalStatusPopover({
                 >
                   <div className="flex items-center gap-1.5 text-xs">
                     <Dot tone={row.dotTone} />
-                    {/* The label can be a user-assigned terminal or group name. */}
                     <span
                       className={`truncate fg-primary ${REPLAY_MASK_CLASS}`}
                       title={row.label}

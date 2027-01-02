@@ -1,4 +1,10 @@
-import type { PersistedChatMessage, FileReference } from '../types';
+import {
+  isVisibleReadMessage,
+  projectVisibleMessageText,
+  visibleMessageRawText,
+} from '@canopy/core-runtime/voice';
+export { isVisibleReadMessage, visibleMessageRawText };
+import type { PersistedChatMessage } from '../types';
 import { parseChatAgentSentInfo } from '@canopy/protocol/remote-control/shell';
 import { sanitizePersistedChatMessages } from '@canopy/agent-transcript/lib/message-sanitization';
 import { PROJECT_READ_MESSAGE_MAX_CHARS } from '@canopy/agent-actions/families/projects/actions';
@@ -12,7 +18,6 @@ export type LegacyChatHistoryMessage = {
   truncated: boolean;
 };
 
-// Compatibility policy: preserve the renderer's legacy output byte-for-byte.
 export function legacyChatHistoryMessageText(message: PersistedChatMessage): {
   text: string;
   truncated: boolean;
@@ -36,6 +41,8 @@ export function legacyChatHistoryMessageText(message: PersistedChatMessage): {
           return `[hook ${block.triggerName}]`;
         case 'claude_terminal_sync_warning':
           return `[claude terminal sync warning] ${block.message ?? ''}`.trim();
+        case 'session_restart_info':
+          return '[new provider session]';
         case 'turn_timer':
           return '';
         case 'pending_setup_info':
@@ -81,76 +88,13 @@ export function serializeLegacyChatHistoryMessage(
   };
 }
 
-/** Eligibility only; empty projected rows are rejected by the serializer. */
-export function isVisibleReadMessage(
-  message: PersistedChatMessage,
-): message is PersistedChatMessage & { role: 'user' | 'assistant' } {
-  return (
-    (message.role === 'user' || message.role === 'assistant') &&
-    message.hidden !== true &&
-    message.parentBlockId === undefined &&
-    message.parentToolUseId === undefined
-  );
-}
-
-function referenceBasename(reference: FileReference): string {
-  // Infer the host spelling from the absolute locator, not this process:
-  // persisted Windows references are also read in browsers and on POSIX.
-  const separator =
-    reference.absolutePath.startsWith('/') &&
-    !reference.absolutePath.startsWith('//')
-      ? /\//
-      : /[\\/]/;
-  for (const path of [reference.displayPath, reference.absolutePath]) {
-    const name = path?.trim().split(separator).pop()?.trim();
-    if (name && name !== '.' && name !== '..' && !/^[A-Za-z]:$/.test(name)) {
-      return name;
-    }
-  }
-  return '';
-}
-
-/** Uncapped visible projection: query matching must precede output truncation. */
-export function visibleMessageRawText(message: PersistedChatMessage): string {
-  if (!isVisibleReadMessage(message)) return '';
-  return message.blocks
-    .map((block) => {
-      switch (block.type) {
-        case 'text':
-          return block.text;
-        case 'file_references':
-          return block.references
-            .map((reference) => {
-              const name = referenceBasename(reference);
-              return name ? `[file] ${name}` : '';
-            })
-            .filter(Boolean)
-            .join('\n');
-        default:
-          return '';
-      }
-    })
-    .filter(Boolean)
-    .join('\n\n')
-    .trim();
-}
-
 export function visibleMessageText(message: PersistedChatMessage): {
   text: string;
   truncated: boolean;
 } {
-  const raw = visibleMessageRawText(message);
-  if (raw.length <= PROJECT_READ_MESSAGE_MAX_CHARS) {
-    return { text: raw, truncated: false };
-  }
-  const suffix = `\n\n[truncated ${raw.length - PROJECT_READ_MESSAGE_MAX_CHARS} chars]`;
-  return {
-    text: `${raw.slice(0, Math.max(0, PROJECT_READ_MESSAGE_MAX_CHARS - suffix.length))}${suffix}`,
-    truncated: true,
-  };
+  return projectVisibleMessageText(message, PROJECT_READ_MESSAGE_MAX_CHARS);
 }
 
-/** Explicit DTO allowlist; never expose orchestration, attachments or children. */
 export function serializeVisibleReadMessage(
   message: PersistedChatMessage,
   turnId?: string,
@@ -176,11 +120,6 @@ export function serializeVisibleReadMessage(
   };
 }
 
-/**
- * `core.archive.chat.get`'s page of an archived chat (CAN-6007): its visible
- * messages, the newest `limit` of them. Electron main and core-daemon both
- * answer with it (CAN-9908), so the two payloads cannot drift.
- */
 export function archivedChatPage(
   tab: {
     readonly title?: string | null;

@@ -20,13 +20,16 @@ import {
 import { getDocument } from '@canopy/ui-shared/panels';
 import { useChatShareData } from '@/hooks/useChatShareData';
 import { shareTargetForInstalledSkill } from '@/lib/invocableShareTarget';
-import { useGitHubStore } from '@/stores/githubStore';
+import { chatFailurePlace } from '@/stores/actionFailureStore';
 import {
   requestShare,
   useShareHostAvailable,
 } from '@/stores/shareRequestStore';
 import { AgentArtifactTooltip } from './AgentArtifactTooltip';
-import { openAgentArtifactNavigation } from './agent-artifact-navigation';
+import {
+  openAgentArtifactNavigation,
+  raiseCardFailure,
+} from './agent-artifact-navigation';
 import {
   readAgentArtifactAvailability,
   useAgentArtifactLiveState,
@@ -34,10 +37,12 @@ import {
 
 interface AgentArtifactCardProps {
   receipt: CapabilityTileReceipt;
+  chatTarget?: { projectId: string; worktreeId: string; chatId: string };
 }
 
 export const AgentArtifactCard = memo(function AgentArtifactCard({
   receipt,
+  chatTarget,
 }: AgentArtifactCardProps): JSX.Element {
   const wrapperRef = useRef<HTMLDivElement | null>(null);
   const liveState = useAgentArtifactLiveState(receipt);
@@ -45,22 +50,21 @@ export const AgentArtifactCard = memo(function AgentArtifactCard({
     () => capabilityTileModel(receipt, liveState),
     [liveState, receipt],
   );
-  // Recheck on activation: the item may have been deleted after this render.
   const activate = useCallback((): void => {
+    const origin = chatTarget && chatFailurePlace(chatTarget);
     if (readAgentArtifactAvailability(receipt) === 'removed') {
-      useGitHubStore
-        .getState()
-        .addToast(`${receipt.name} is no longer available.`, 'error');
+      raiseCardFailure(origin, {
+        source: 'chat-card-removed',
+        message: `${receipt.name} is no longer available.`,
+      });
       return;
     }
-    void openAgentArtifactNavigation(receipt.navigationTarget);
-  }, [receipt]);
+    void openAgentArtifactNavigation(receipt.navigationTarget, origin);
+  }, [chatTarget, receipt]);
   const action = useMemo(
     (): CapabilityTileAction => ({ kind: 'action', onActivate: activate }),
     [activate],
   );
-  // Only an installed standalone skill can be shared from its card. A shared
-  // skill's receipt is already the result of sharing and gets no button.
   const installedSkill =
     receipt.kind === 'skill' &&
     receipt.source === 'installed' &&
@@ -72,8 +76,6 @@ export const AgentArtifactCard = memo(function AgentArtifactCard({
   const shareData = useChatShareData(installedSkill !== null && hostAvailable);
   const installedSourceId = installedSkill?.sourceId;
   const installedName = installedSkill?.name;
-  // A saved pipeline's receipt carries the locator of the item it describes,
-  // so Share reopens that item's dialog, resolved as it is when clicked.
   const pipelineShareTarget =
     receipt.kind === 'pipeline' ? (receipt.shareTarget ?? null) : null;
   const shareTarget = useMemo(
@@ -97,15 +99,11 @@ export const AgentArtifactCard = memo(function AgentArtifactCard({
       shareData.installedSkills,
     ],
   );
-  // Inside a turn's Agent activity the tile is a row (AA1); a card elsewhere.
   const row = useCapabilityTileLayout() === 'row';
   const wrapTrigger = useCallback(
     (trigger: ReactElement<HoverCardTriggerProps>): JSX.Element => (
       <HoverCard
         content={<AgentArtifactTooltip receipt={receipt} model={model} />}
-        // A row's trigger fills the row; a card's fills its grid cell
-        // (CAPABILITY_TILE_CELL_CLASS, spelled out: this prop takes only a
-        // static class string).
         triggerWrapperClassName={
           row
             ? 'flex min-w-0 flex-1'
@@ -118,8 +116,6 @@ export const AgentArtifactCard = memo(function AgentArtifactCard({
     [model, receipt, row],
   );
   return (
-    // A card fills the grid cell and passes its rows through, so cards in a
-    // row share a height and a footer line; a row is one line of the list.
     <div
       ref={wrapperRef}
       className={row ? 'min-w-0' : CAPABILITY_TILE_CELL_CLASS}
@@ -129,8 +125,6 @@ export const AgentArtifactCard = memo(function AgentArtifactCard({
         action={action}
         testId={`agent-artifact-${receipt.kind}`}
         wrapTrigger={wrapTrigger}
-        // The rich card already names the status; a second tooltip on the
-        // glyph would open two surfaces on one hover.
         statusTooltip={false}
         accessory={
           shareTarget && !model.removed ? (

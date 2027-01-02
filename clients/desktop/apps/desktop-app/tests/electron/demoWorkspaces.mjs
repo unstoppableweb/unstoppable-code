@@ -40,9 +40,6 @@ export function seedDemoWorkspaces(options = {}) {
   if (createWorktrees) {
     args.push('--create-worktrees');
   } else {
-    // The seed script's own default is create-worktrees ON; without the
-    // explicit negative flag, `createWorktrees: false` was a silent no-op
-    // that seeded a demo-main worktree anyway (Task G1 finding).
     args.push('--no-create-worktrees');
   }
   if (checkRuntimes) {
@@ -61,9 +58,6 @@ export function seedDemoWorkspaces(options = {}) {
   return summary;
 }
 
-// Fail fast (with a readable message) if a fixture didn't actually
-// git-init/commit — otherwise a partial seed only surfaces later as an opaque
-// worktree error masked by a Playwright timeout.
 function validateSeededWorkspaces(summary) {
   if (!summary?.ok) {
     throw new Error(

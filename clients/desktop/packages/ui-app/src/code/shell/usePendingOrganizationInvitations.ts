@@ -11,49 +11,32 @@ import {
   SETTINGS_UNCERTAIN_ERROR_COPY,
 } from '../../settings/errors/settings-error-copy';
 
-/** Copy for an invitation the server no longer offers (404). */
 export const INVITATION_UNAVAILABLE_COPY =
   'This invitation is no longer available.';
 
-/** Follow-up copy when a host's follow-up rejects instead of resolving. */
 export const ACCEPTED_FOLLOW_UP_FALLBACK_COPY =
   "You joined the organization, but it couldn't open. Open Organizations to continue.";
 
-/** How a switcher invitation response ended. */
 export type PendingInvitationResponse =
   | { readonly kind: 'accepted' }
   | { readonly kind: 'declined' }
-  /** The server no longer offers it: removed, never treated as accepted. */
   | { readonly kind: 'unavailable' }
   | { readonly kind: 'failed'; readonly message: string }
-  /** Another response was in flight, or the account changed meanwhile. */
   | { readonly kind: 'cancelled' };
 
 export interface PendingInvitationError {
   readonly message: string;
-  /**
-   * `follow-up`: the invitation was accepted but its organization could not
-   * open; the surface offers Settings > Organizations instead of a retry.
-   */
   readonly kind: 'action' | 'follow-up';
 }
 
-/**
- * The switcher's pending organization invitations (CAN-3672): what
- * {@link SidebarContextRow} renders and the actions it calls.
- */
 export interface SidebarContextInvitations {
-  /** In server order; empty when there are none or none are readable. */
   readonly items: readonly IncomingTeamInvitation[];
-  /** Opaque account/client generation for pending dialogs. */
   readonly scope?: object | null;
-  /** The response in flight, through the accept follow-up. */
   readonly pending: {
     readonly inviteId: string;
     readonly action: 'accept' | 'decline';
   } | null;
   readonly error: PendingInvitationError | null;
-  /** Re-reads the list; the row calls it each time the menu opens. */
   readonly refresh: () => void;
   readonly accept: (
     invite: IncomingTeamInvitation,
@@ -62,48 +45,30 @@ export interface SidebarContextInvitations {
   readonly decline: (
     invite: IncomingTeamInvitation,
   ) => Promise<PendingInvitationResponse>;
-  /** Opens the consent flow for an invitation with enforced settings. */
   readonly review: () => void;
   readonly dismissError: () => void;
-  /** A newer explicit context choice cancels destination work, never the write. */
   readonly cancelFollowUp?: () => void;
 }
 
 export interface AcceptedInvitationFollowUp {
   readonly invitation: IncomingTeamInvitation;
-  /** Memberships just before the accept write, for older payloads. */
   readonly before: readonly WorkspaceContextOrganization[];
-  /** Aborted when the account or client changes, or the host unmounts. */
   readonly signal: AbortSignal;
 }
 
 export interface PendingOrganizationInvitationsOptions {
-  /** The host's settings client; `null` reads and shows nothing. */
   readonly client: AccountOrganizationSettingsClient | null;
-  /** The signed-in, non-guest account; `null` reads and shows nothing. */
   readonly accountKey: string | null;
-  /** An authenticated first list for this account; only used on mount. */
   readonly initialSnapshot?: {
     readonly accountKey: string;
     readonly items: readonly IncomingTeamInvitation[];
   };
-  /**
-   * Changes once per completed host account refresh, including one that
-   * left memberships unchanged. Not read on mount.
-   */
   readonly refreshSignal: unknown;
-  /** The memberships right now, snapshotted before an accept write. */
   readonly readMemberships: () => readonly WorkspaceContextOrganization[];
-  /**
-   * Selects the joined organization and opens its Projects. Resolves `null`
-   * on success, or copy saying the invitation was accepted but the
-   * organization could not open.
-   */
   readonly onAccepted: (
     followUp: AcceptedInvitationFollowUp,
   ) => Promise<string | null>;
   readonly onReview: () => void;
-  /** Refresh account membership after an unavailable or uncertain response. */
   readonly reconcileAccount?: () => Promise<void>;
 }
 
@@ -111,15 +76,12 @@ interface Scope {
   readonly client: AccountOrganizationSettingsClient;
   readonly accountKey: string;
   readonly abort: AbortController;
-  /** Invitations this scope answered; a late read never brings them back. */
   readonly consumed: Set<string>;
   readSequence: number;
-  /** Reads started at or before this sequence are discarded. */
   staleThrough: number;
   reading: Promise<void> | null;
   followUp: AbortController | null;
   trailing: boolean;
-  /** Synchronous guard: one response (and its follow-up) at a time. */
   responding: boolean;
 }
 
@@ -148,15 +110,6 @@ function createScope(
   };
 }
 
-/**
- * Reads and answers the signed-in account's pending organization invitations
- * for the context switcher (CAN-3672), on desktop and web alike. Reads on
- * activation, on each host account refresh, and on each menu open; never
- * polls. Everything is keyed to the account and client: a change hides the
- * list at once and drops late results, including follow-ups. Within one
- * account only the newest read applies, and a read that started before a
- * response never restores the invitation it answered.
- */
 export function usePendingOrganizationInvitations({
   client,
   accountKey,
@@ -167,8 +120,6 @@ export function usePendingOrganizationInvitations({
   onReview,
   reconcileAccount,
 }: PendingOrganizationInvitationsOptions): SidebarContextInvitations {
-  // A server-provided list must be visible on the first paint. Bind it to the
-  // same account/client scope as later reads, so an account swap hides it.
   const [initialState] = useState(() => {
     const scope =
       client !== null &&
@@ -227,9 +178,7 @@ export function usePendingOrganizationInvitations({
               ),
             });
           }
-        } catch {
-          // Keep the last successful list and any useful action feedback.
-        }
+        } catch {}
       } while (target.trailing && scopeRef.current === target);
     };
     target.reading = run().finally((): void => {
@@ -258,7 +207,6 @@ export function usePendingOrganizationInvitations({
     };
   }, [accountKey, client, initialState.scope, read]);
 
-  // A host refresh after mount; the activation read covers the first value.
   const lastSignal = useRef(refreshSignal);
   useEffect(() => {
     if (Object.is(lastSignal.current, refreshSignal)) return;
@@ -272,7 +220,6 @@ export function usePendingOrganizationInvitations({
     if (current !== null) void read(current);
   }, [read]);
 
-  /** Drops an answered invitation now and outdates reads already running. */
   const consume = useCallback(
     (target: Scope, inviteId: string): void => {
       target.consumed.add(inviteId);
@@ -309,8 +256,6 @@ export function usePendingOrganizationInvitations({
       setError({ scope: target, value: null });
       try {
         try {
-          // Preserve the client's `uncertain` write code, including on a 5xx.
-          // The Settings panel's TeamApiError adapter keeps only HTTP facts.
           await target.client.write('organization.invitations.respond', {
             inviteId: invite.id,
             action,
@@ -335,8 +280,6 @@ export function usePendingOrganizationInvitations({
                 : 'decline the invitation',
           });
           setError({ scope: target, value: { kind: 'action', message } });
-          // Re-read before anyone retries: an unanswered write may have
-          // landed, and the server decides expiry and revocation.
           await read(target);
           if (!live()) return { kind: 'cancelled' };
           await callbacks.current.reconcileAccount?.().catch(() => undefined);
@@ -345,8 +288,6 @@ export function usePendingOrganizationInvitations({
         if (!live()) return { kind: 'cancelled' };
         consume(target, invite.id);
         if (action === 'decline') return { kind: 'declined' };
-        // The accept stands even when its follow-up fails: it is reported,
-        // never retried as a second write.
         if (followUp === null || followUp.signal.aborted)
           return { kind: 'cancelled' };
         onAcknowledged?.();
@@ -412,7 +353,6 @@ export function usePendingOrganizationInvitations({
     );
   }, []);
 
-  // Keyed by account and client, so a change hides the old values at once.
   const current = (state: ScopedState<unknown>): boolean =>
     state.scope !== null &&
     state.scope === scopeRef.current &&

@@ -2,7 +2,6 @@ import path from 'node:path';
 import { createHash } from 'node:crypto';
 import type { Readable, Writable } from 'node:stream';
 
-/** The desktop supplies its off-main process host; this module never spawns. */
 export interface DelegationFileProcess {
   readonly stdin: Pick<Writable, 'write' | 'end'>;
   readonly stdout: Pick<Readable, 'on' | 'off'>;
@@ -15,7 +14,6 @@ export interface DelegationFileEntry {
   readonly directory: boolean;
 }
 
-/** Host operating system the desktop supplies; this module never reads it. */
 export type DelegationHostOperatingSystem = 'darwin' | 'win32' | 'linux';
 
 export interface NativeAssetFileSnapshot {
@@ -32,7 +30,6 @@ function assetFileSnapshot(
   hostOs: DelegationHostOperatingSystem,
 ): NativeAssetFileSnapshot {
   const fields = version.split(':');
-  // The broker's identity format follows the host it was compiled for.
   if (hostOs === 'win32') {
     if (
       fields.length !== 6 ||
@@ -127,26 +124,14 @@ export interface DelegationSearchResult {
   readonly filesRead: number;
 }
 
-/** Largest file a default session reads or writes, and the listing bound. */
 export const DELEGATION_FILE_DEFAULT_BYTES = 65_536;
-/** Largest per-file bound a session may request (isolated apply uses it). */
 export const DELEGATION_FILE_MAX_BYTES = 33_554_432;
 
-/** Per-session limits. The native helper receives the same file bound. */
 export interface DelegationFileLimits {
-  /** Largest file read, compared or written; defaults to 64 KiB. */
   readonly fileBytes?: number;
-  /** Bytes all responses may return; defaults to 32 MiB. */
   readonly totalBytes?: number;
 }
 
-/**
- * - `refused`: the native boundary refused the request. It does not say why:
- *   missing, protected, linked, not a regular file, over the session's file
- *   bound, or (for a write) content other than the expected text.
- * - `not_text`: the file is binary or not UTF-8.
- * - `closed`: the helper stopped, timed out, or was cancelled.
- */
 export type DelegationFileErrorKind = 'refused' | 'not_text' | 'closed';
 
 export class DelegationFileAccessError extends Error {
@@ -162,19 +147,12 @@ export class DelegationFileAccessError extends Error {
 const WINDOWS_DEVICE_NAME =
   /^(?:con|prn|aux|nul|conin\$|conout\$|com[1-9¹²³]|lpt[1-9¹²³])(?:\..*)?$/i;
 
-/** Win32 resolves these names to a different file than the one written:
- * trailing dots and spaces are stripped (`.env ` opens `.env`), `~N` is an 8.3
- * short-name alias for an arbitrary long name, and device names ignore their
- * directory and extension. The native broker checks the real long name; the
- * Node-side checks reject the aliases instead. */
 export function windowsNameAlias(part: string): boolean {
   return (
     /[. ]$/.test(part) || /~[0-9]/.test(part) || WINDOWS_DEVICE_NAME.test(part)
   );
 }
 
-/** A `/`-separated relative path from root to file, for the POSIX-form
- * validators and persisted change records, on every platform. */
 export function delegationRelativePath(
   root: string,
   file: string,
@@ -183,7 +161,6 @@ export function delegationRelativePath(
   return pathApi.relative(root, file).split(pathApi.sep).join('/');
 }
 
-/** Validation is repeated by the native boundary, including every component. */
 export function validDelegationPath(
   value: unknown,
   directory = false,
@@ -226,7 +203,6 @@ export function validDelegationPath(
   });
 }
 
-/** Whether a requested per-file bound is one the native helper accepts. */
 export function validDelegationFileBytes(value: number | undefined): boolean {
   return (
     value === undefined ||
@@ -236,7 +212,6 @@ export function validDelegationFileBytes(value: number | undefined): boolean {
   );
 }
 
-/** One fixed helper, one pinned root, serialized bounded requests, no shell. */
 export class NativeDelegationFiles {
   private buffer: Buffer = Buffer.alloc(0);
   private pending?: {
@@ -328,11 +303,6 @@ export class NativeDelegationFiles {
     );
   }
 
-  /**
-   * `limits.fileBytes` must match the bound the helper was started with.
-   * `hostOs` is the host the helper runs on; original asset reads need it to
-   * decode the helper's file identity.
-   */
   static async open(
     process: DelegationFileProcess,
     signal: AbortSignal,
@@ -379,8 +349,6 @@ export class NativeDelegationFiles {
     version: string;
     snapshot: NativeAssetFileSnapshot;
   }> {
-    // ':' names a drive or an alternate data stream only on Windows; on POSIX
-    // hosts it is an ordinary name character. Fail closed for unknown hosts.
     const colonAllowed = this.hostOs === 'darwin' || this.hostOs === 'linux';
     if (
       !relativePath ||
@@ -440,7 +408,6 @@ export class NativeDelegationFiles {
     };
   }
 
-  /** Compare against exact previously read content; null means create/delete. */
   async write(
     relativePath: string,
     expected: string | null,
@@ -658,13 +625,9 @@ export class NativeDelegationFiles {
     this.closed = true;
     try {
       this.process.stdin.end();
-    } catch {
-      /* A disconnected pipe must not skip native termination. */
-    }
+    } catch {}
     try {
       this.process.terminate();
-    } catch {
-      /* close still awaits native exit; the runner enforces its cleanup deadline. */
-    }
+    } catch {}
   }
 }

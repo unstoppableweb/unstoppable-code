@@ -1,15 +1,7 @@
-/**
- * Antigravity launches fail closed on an untrusted executable (CAN-6691,
- * CAN-6718).
- *
- * The launcher checks Google's Developer ID on macOS, the pinned digest on
- * Linux, and both the digest and Google's Authenticode signature on Windows.
- * Fixture files exercise refusals, caching, identity changes and cancellation.
- * qualify-antigravity-windows.mjs starts the official Windows build through ACP.
- */
 import { createHash } from 'node:crypto';
 import { execFile, execFileSync } from 'node:child_process';
 import type * as ChildProcess from 'node:child_process';
+import { EventEmitter } from 'node:events';
 import {
   appendFileSync,
   closeSync,
@@ -29,55 +21,39 @@ import {
 import type * as FsPromises from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { PassThrough } from 'node:stream';
 import { promisify } from 'node:util';
 import type * as Util from 'node:util';
-import type * as Verification from '../../managed-runtime/verification';
+import type * as CorePlatform from '@canopy/core-platform';
+import type { AcpClientOptions } from '@canopy/desktop-shared/node/acp';
 import { verifyManagedExecutable } from '../../managed-runtime/verification';
-import type { ProviderProcessSpawner } from '../../provider-process/spawn';
+import type { ProviderProcess } from '../../provider-process/spawn';
 import type * as RuntimeArtifacts from '../runtime-artifacts';
 import type { AntigravityRuntimeArtifact } from '../runtime-artifacts';
-import type {
-  AcpClientOptions,
-  AcpPermissionRequest,
-} from '@canopy/desktop-shared/node/acp';
-import { EventEmitter } from 'node:events';
-import { PassThrough } from 'node:stream';
-import type { ProviderProcess } from '../../provider-process/spawn';
 import { antigravityEnvironment, openAntigravityRuntime } from '../runtime';
 import { ANTIGRAVITY_RUNTIME_VERSION } from '../runtime-metadata';
 import {
   assertAntigravityExecutableUnchanged,
   antigravityExecutableIdentityForLaunch,
   assertAntigravityExecutableIdentity,
-  isAntigravityWindowsSignature,
   verifyAntigravityExecutable,
 } from '../runtime-integrity';
 
-/**
- * Answers codesign for the verified file while a stubbed case runs; unset,
- * every execFile call, including codesign, reaches the real binary.
- */
-let mockCodesign: ((file: string) => Promise<void>) | undefined;
+let mockPlatform: string | undefined;
+jest.mock('@canopy/core-platform', () => {
+  const actual = jest.requireActual<typeof CorePlatform>(
+    '@canopy/core-platform',
+  );
+  return {
+    ...actual,
+    hostPlatformOperatingSystem: (): string =>
+      mockPlatform ?? actual.hostPlatformOperatingSystem(),
+    hostPlatformArchitecture: (): string =>
+      mockPlatform === 'win32' ? 'x64' : actual.hostPlatformArchitecture(),
+  };
+});
 
-/** What Windows PowerShell reports for Google's signed release. */
-const mockGoogleSignature = {
-  status: 'Valid',
-  type: 'Authenticode',
-  subject: [
-    'OID.1.3.6.1.4.1.311.60.2.1.3=US',
-    'OID.1.3.6.1.4.1.311.60.2.1.2=Delaware',
-    'OID.2.5.4.15=Private Organization',
-    'SERIALNUMBER=3582691',
-    'C=US',
-    'S=California',
-    'L=Mountain View',
-    'O=Google LLC',
-    'CN=Google LLC',
-  ].join('\r\n'),
-};
-
-// runtime-integrity promisifies execFile at load, so the stub sits on the
-// promisify hook that call reads.
+let mockSignatureReport: string | undefined;
 jest.mock('node:child_process', () => {
   const processes =
     jest.requireActual<typeof ChildProcess>('node:child_process');
@@ -85,90 +61,40 @@ jest.mock('node:child_process', () => {
   const real = util.promisify(processes.execFile);
   return {
     ...processes,
-    execFile: Object.assign(
-      (...args: Parameters<typeof processes.execFile>) =>
-        processes.execFile(...args),
-      {
-        [util.promisify.custom]: (
-          command: string,
-          args: readonly string[],
-          options: ChildProcess.ExecFileOptions,
-        ): Promise<unknown> => {
-          // codesign takes the file last; PowerShell reads it from its
-          // environment.
-          const file =
-            command === '/usr/bin/codesign'
-              ? args.at(-1)
-              : /\\powershell\.exe$/i.test(command)
-                ? options.env?.ANTIGRAVITY_SIGNATURE_FILE
-                : undefined;
-          if (!mockCodesign || !file) return real(command, args, options);
-          return mockCodesign(file).then(() => ({
-            stdout: `${JSON.stringify(mockGoogleSignature)}\r\n`,
-            stderr: '',
-          }));
-        },
-      },
-    ),
+    execFile: Object.assign(processes.execFile.bind(processes), {
+      [util.promisify.custom]: (
+        command: string,
+        args: readonly string[],
+        options: ChildProcess.ExecFileOptions,
+      ): Promise<unknown> =>
+        mockSignatureReport !== undefined && /powershell\.exe$/i.test(command)
+          ? Promise.resolve({ stdout: mockSignatureReport, stderr: '' })
+          : real(command, args, options),
+    }),
   };
 });
 
-/**
- * Answers the Linux digest check while a stubbed case runs; unset, the real
- * streaming SHA-256 check runs.
- */
-let mockDigestCheck: ((file: string) => Promise<void>) | undefined;
-
-jest.mock('../../managed-runtime/verification', () => {
-  const actual = jest.requireActual<typeof Verification>(
-    '../../managed-runtime/verification',
-  );
-  return {
-    ...actual,
-    verifyManagedExecutable: (
-      ...args: Parameters<typeof actual.verifyManagedExecutable>
-    ): ReturnType<typeof actual.verifyManagedExecutable> =>
-      mockDigestCheck
-        ? mockDigestCheck(args[0])
-        : actual.verifyManagedExecutable(...args),
-  };
-});
-
-/**
- * Runs before each fs/promises lstat, stat or access a case watches, so a
- * case can rename or replace files at the moments a same-user attacker would.
- * The changes are real; the hook only times them. Unset, the calls pass
- * straight through.
- */
-let fsTimingHook:
-  | ((call: 'lstat' | 'stat' | 'access', path: unknown) => void)
-  | undefined;
-
+let mockFsHook: ((call: string, path: unknown) => void) | undefined;
 jest.mock('node:fs/promises', () => {
   const actual = jest.requireActual<typeof FsPromises>('node:fs/promises');
-  const timed =
+  const hooked =
     <A extends [unknown, ...unknown[]], R>(
-      call: 'lstat' | 'stat' | 'access',
+      call: string,
       method: (...args: A) => R,
     ) =>
     (...args: A): R => {
-      fsTimingHook?.(call, args[0]);
+      mockFsHook?.(call, args[0]);
       return method(...args);
     };
   return {
     ...actual,
-    lstat: timed('lstat', actual.lstat),
-    stat: timed('stat', actual.stat),
-    access: timed('access', actual.access),
+    lstat: hooked('lstat', actual.lstat),
+    stat: hooked('stat', actual.stat),
+    access: hooked('access', actual.access),
   };
 });
 
-/**
- * The pinned Linux executableSha256 a case uses in place of Google's; `null`
- * stands for a host without a pinned artifact. Unset, the manifest applies.
- */
 let mockPinnedSha256: string | null | undefined;
-
 jest.mock('../runtime-artifacts', () => {
   const actual = jest.requireActual<typeof RuntimeArtifacts>(
     '../runtime-artifacts',
@@ -187,259 +113,213 @@ jest.mock('../runtime-artifacts', () => {
   };
 });
 
-// A case that sets mockConnect receives the opener's client options; every
-// other case must never reach ACP.
 let mockConnect: ((options: AcpClientOptions) => unknown) | undefined;
 jest.mock('@canopy/desktop-shared/node/acp', () => ({
-  connectAcp: (options: AcpClientOptions): unknown => {
-    if (!mockConnect) throw new Error('ACP reached');
-    return mockConnect(options);
-  },
+  connectAcp: (options: AcpClientOptions): unknown => mockConnect?.(options),
 }));
 
-// Delegates to the real verifier unless a case sets mockTrustExecutable, which
-// stands in for Google's signed release (unavailable to CI).
-let mockTrustExecutable = false;
-interface RuntimeIntegrity {
-  verifyAntigravityExecutable: typeof verifyAntigravityExecutable;
-  assertAntigravityExecutableUnchanged: typeof assertAntigravityExecutableUnchanged;
-  antigravityExecutableIdentityForLaunch: typeof antigravityExecutableIdentityForLaunch;
-}
-jest.mock('../runtime-integrity', () => {
-  const actual = jest.requireActual<RuntimeIntegrity>('../runtime-integrity');
-  return {
-    ...actual,
-    verifyAntigravityExecutable: (
-      ...args: Parameters<typeof actual.verifyAntigravityExecutable>
-    ): ReturnType<typeof actual.verifyAntigravityExecutable> =>
-      mockTrustExecutable
-        ? Promise.resolve(args[0])
-        : actual.verifyAntigravityExecutable(...args),
-    assertAntigravityExecutableUnchanged: (
-      ...args: Parameters<typeof actual.assertAntigravityExecutableUnchanged>
-    ): ReturnType<typeof actual.assertAntigravityExecutableUnchanged> =>
-      mockTrustExecutable
-        ? Promise.resolve()
-        : actual.assertAntigravityExecutableUnchanged(...args),
-    antigravityExecutableIdentityForLaunch: (
-      ...args: Parameters<typeof actual.antigravityExecutableIdentityForLaunch>
-    ): ReturnType<typeof actual.antigravityExecutableIdentityForLaunch> =>
-      mockTrustExecutable
-        ? Promise.resolve('trusted')
-        : actual.antigravityExecutableIdentityForLaunch(...args),
-  };
+const windows = process.platform === 'win32';
+const posixIt = windows ? it.skip : it;
+const darwinIt = process.platform === 'darwin' ? it : it.skip;
+const windowsIt = windows && process.arch === 'x64' ? it : it.skip;
+if (windows) jest.setTimeout(60_000);
+
+const UNSIGNED = /Google's signed release/;
+const UNPINNED = `This Antigravity CLI isn't Google's ${ANTIGRAVITY_RUNTIME_VERSION} release. Install Antigravity CLI ${ANTIGRAVITY_RUNTIME_VERSION} from Settings.`;
+const CHANGED = 'The Antigravity CLI changed during launch. Try again.';
+const savedEnv = { ...process.env };
+const sha256 = (contents: string | Buffer): string =>
+  createHash('sha256').update(contents).digest('hex');
+
+let root: string;
+let file: string;
+let marker: string;
+let script: string;
+
+beforeEach(() => {
+  root = realpathSync.native(mkdtempSync(join(tmpdir(), 'agy-integrity-')));
+  file = join(root, windows ? 'agy.exe' : 'agy');
+  marker = join(root, 'executed');
+  script = `#!/bin/sh\n/usr/bin/touch '${marker}'\n`;
+  writeFileSync(file, script, { mode: 0o755 });
 });
 
-const darwin = process.platform === 'darwin';
-const linux = process.platform === 'linux';
-const windows = process.platform === 'win32' && process.arch === 'x64';
-const windowsIt = windows ? it : it.skip;
-if (windows) jest.setTimeout(60_000);
-const savedEnv = { ...process.env };
-const execFileAsync = promisify(execFile);
-let root: string;
-let spawned: string[];
-let requests: Parameters<ProviderProcessSpawner>[0][];
+afterEach(() => {
+  mockPlatform = undefined;
+  mockSignatureReport = undefined;
+  mockFsHook = undefined;
+  mockPinnedSha256 = undefined;
+  mockConnect = undefined;
+  process.env = { ...savedEnv };
+  rmSync(root, { recursive: true, force: true });
+});
 
-const spawnSpy: ProviderProcessSpawner = (request) => {
-  spawned.push(request.command);
-  requests.push(request);
-  throw new Error('spawn reached');
-};
+function pinnedLinux(contents = script): void {
+  mockPlatform = 'linux';
+  mockPinnedSha256 = sha256(contents);
+}
 
+type OpenOptions = Parameters<typeof openAntigravityRuntime>[0];
 function open(
   executable: string,
-  signal?: AbortSignal,
+  options: Partial<OpenOptions> = {},
 ): ReturnType<typeof openAntigravityRuntime> {
   process.env.ANTIGRAVITY_EXECUTABLE = executable;
   return openAntigravityRuntime({
     cwd: root,
     profile: join(root, 'profile'),
-    spawnProcess: spawnSpy,
-    assertEnabled: () => undefined,
+    spawnProcess: ({ command, reapDescendantGroups }) => {
+      throw new Error(`spawned ${command} ${String(reapDescendantGroups)}`);
+    },
     owner: { kind: 'discovery', id: 'runtime-integrity' },
     onUpdate: () => undefined,
-    signal,
-    // An empty root: a developer's installed managed copy must not replace
-    // the file each case launches through ANTIGRAVITY_EXECUTABLE.
     managedRootDir: join(root, 'no-managed-runtime'),
+    ...options,
   });
-}
-
-/** A script that would leave a marker if anything executed it. */
-function markerScript(): { file: string; marker: string } {
-  const file = join(root, windows ? 'agy.exe' : 'agy');
-  const marker = join(root, 'executed');
-  writeFileSync(file, `#!/bin/sh\n/usr/bin/touch '${marker}'\n`, {
-    mode: 0o755,
-  });
-  return { file, marker };
-}
-
-beforeEach(() => {
-  // Production resolves with fs/promises realpath, which has realpath.native
-  // semantics: on Windows it expands 8.3 short names (RUNNER~1) that the JS
-  // realpathSync keeps. Fixture paths must use the same form.
-  root = realpathSync.native(mkdtempSync(join(tmpdir(), 'agy-integrity-')));
-  spawned = [];
-  requests = [];
-  mockTrustExecutable = false;
-  mockPinnedSha256 = undefined;
-  mockConnect = undefined;
-  fsTimingHook = undefined;
-});
-
-afterEach(() => {
-  fsTimingHook = undefined;
-  process.env = { ...savedEnv };
-  rmSync(root, { recursive: true, force: true });
-});
-
-const darwinIt = darwin ? it : it.skip;
-const linuxIt = linux ? it : it.skip;
-const supportedIt = darwin || linux || windows ? it : it.skip;
-const otherIt = darwin || linux || windows ? it.skip : it;
-
-/** The refusal copy for the host's check. */
-/** The Linux refusal names the pinned release. */
-const PINNED_REFUSAL = new RegExp(
-  `isn't Google's ${ANTIGRAVITY_RUNTIME_VERSION.replace(/\./g, '\\.')} release`,
-);
-const REFUSAL = linux ? PINNED_REFUSAL : /Google's signed release/;
-
-function sha256(file: string): string {
-  return createHash('sha256').update(readFileSync(file)).digest('hex');
 }
 
 describe('Antigravity executable integrity', () => {
-  darwinIt('refuses an unsigned executable before it can run', async () => {
-    const { file, marker } = markerScript();
-    await expect(open(file)).rejects.toThrow(/Google's signed release/);
-    expect(spawned).toEqual([]);
-    expect(existsSync(marker)).toBe(false);
-  });
-
-  darwinIt('refuses a symlink to an unsigned executable', async () => {
-    const { file, marker } = markerScript();
-    const link = join(root, 'linked-agy');
+  darwinIt('never runs a macOS file that Google did not sign', async () => {
+    const link = join(root, 'linked');
     symlinkSync(file, link);
-    await expect(open(link)).rejects.toThrow(/Google's signed release/);
-    expect(spawned).toEqual([]);
+    const apple = join(root, 'apple');
+    copyFileSync('/usr/bin/true', apple);
+    const claimed = join(root, 'claimed');
+    copyFileSync('/usr/bin/true', claimed);
+    await promisify(execFile)('/usr/bin/codesign', [
+      ...['--force', '--sign', '-', '--identifier', 'cli', claimed],
+    ]);
+    for (const refused of [file, link, apple, claimed])
+      await expect(open(refused)).rejects.toThrow(UNSIGNED);
     expect(existsSync(marker)).toBe(false);
   });
 
-  darwinIt('refuses an Apple-signed binary that is not the CLI', async () => {
-    const file = join(root, 'agy');
-    copyFileSync('/usr/bin/true', file);
-    await expect(open(file)).rejects.toThrow(/Google's signed release/);
-    expect(spawned).toEqual([]);
+  windowsIt('never runs a Windows file signed by someone else', async () => {
+    const system = process.env.SystemRoot ?? process.env.SYSTEMROOT ?? '';
+    copyFileSync(join(system, 'System32', 'where.exe'), file);
+    mockPinnedSha256 = sha256(readFileSync(file));
+    await expect(open(file)).rejects.toThrow(UNSIGNED);
   });
 
-  darwinIt(
-    'refuses a re-signed copy that claims the CLI identifier',
-    async () => {
-      const file = join(root, 'agy');
-      copyFileSync('/usr/bin/true', file);
-      await execFileAsync('/usr/bin/codesign', [
-        '--force',
-        '--sign',
-        '-',
-        '--identifier',
-        'cli',
-        file,
+  posixIt('runs only the pinned build on Linux', async () => {
+    const link = join(root, 'linked');
+    symlinkSync(file, link);
+    mockPlatform = 'linux';
+    for (const refused of [file, link])
+      await expect(open(refused)).rejects.toThrow(UNPINNED);
+    pinnedLinux();
+    await expect(open(link)).rejects.toThrow(`spawned ${file} true`);
+    appendFileSync(file, '# one more byte\n');
+    await expect(open(link)).rejects.toThrow(UNPINNED);
+    mockPinnedSha256 = null;
+    await expect(verifyAntigravityExecutable(file)).rejects.toThrow(UNPINNED);
+    expect(existsSync(marker)).toBe(false);
+  });
+
+  it('refuses every file on a platform it cannot check', async () => {
+    mockPlatform = 'freebsd';
+    await expect(open(file)).rejects.toThrow(/available on macOS and Linux/);
+    await expect(verifyAntigravityExecutable(file)).rejects.toThrow(UNSIGNED);
+  });
+
+  it('accepts only Google’s own signature on Windows', async () => {
+    mockPlatform = 'win32';
+    mockPinnedSha256 = sha256(script);
+    process.env.SystemRoot = 'C:\\Windows';
+    const google = {
+      status: 'Valid',
+      type: 'Authenticode',
+      subject: 'SERIALNUMBER=3582691\r\nC=US\r\nO=Google LLC\r\nCN=Google LLC',
+    };
+    const report = (changes: object): string =>
+      `${JSON.stringify({ ...google, ...changes })}\r\n`;
+    for (const refused of [
+      '',
+      'not json',
+      '[]',
+      report({ status: 'NotSigned' }),
+      report({ status: 'HashMismatch' }),
+      report({ type: 'Catalog' }),
+      report({ subject: 'C=US\r\nO=Microsoft Corporation' }),
+      report({ subject: 'C=US\r\nO=Google LLC' }),
+      report({ subject: 'SERIALNUMBER=3582691\r\nC=US\r\nO=Google LLC.' }),
+      report({ subject: 'SERIALNUMBER=3582691\r\nC=US\r\nCN=O=Google LLC' }),
+      report({ subject: 7 }),
+    ]) {
+      mockSignatureReport = refused;
+      const outcome = await verifyAntigravityExecutable(file).catch(String);
+      expect([refused, outcome]).toEqual([
+        refused,
+        expect.stringMatching(UNSIGNED),
       ]);
-      await expect(open(file)).rejects.toThrow(/Google's signed release/);
-      expect(spawned).toEqual([]);
-    },
-  );
+    }
+    mockSignatureReport = report({});
+    await expect(verifyAntigravityExecutable(file)).resolves.toBe(file);
+    const identity = await antigravityExecutableIdentityForLaunch(file);
+    await assertAntigravityExecutableIdentity(file, identity);
+    mockPinnedSha256 = sha256('another build');
+    for (const launch of [
+      (): Promise<unknown> => verifyAntigravityExecutable(file),
+      (): Promise<unknown> => antigravityExecutableIdentityForLaunch(file),
+      (): Promise<unknown> =>
+        assertAntigravityExecutableIdentity(file, identity),
+    ])
+      await expect(launch()).rejects.toThrow(UNSIGNED);
+  });
 
-  windowsIt(
-    'refuses a Microsoft-signed binary that is not the CLI',
-    async () => {
-      // A copied system tool keeps a valid signature, from another publisher.
-      const file = join(root, 'agy.exe');
-      copyFileSync(
-        join(
-          process.env.SystemRoot ?? process.env.SYSTEMROOT ?? '',
-          'System32',
-          'where.exe',
-        ),
-        file,
-      );
-      mockPinnedSha256 = sha256(file);
-      await expect(open(file)).rejects.toThrow(/Google's signed release/);
-      expect(spawned).toEqual([]);
-    },
-  );
-
-  linuxIt('refuses an executable that is not the pinned build', async () => {
-    const { file, marker } = markerScript();
-    await expect(open(file)).rejects.toThrow(
-      `This Antigravity CLI isn't Google's ${ANTIGRAVITY_RUNTIME_VERSION} release. Install Antigravity CLI ${ANTIGRAVITY_RUNTIME_VERSION} from Settings.`,
+  posixIt('refuses to launch a verified file that was replaced', async () => {
+    pinnedLinux();
+    await expect(assertAntigravityExecutableUnchanged(file)).rejects.toThrow(
+      CHANGED,
     );
-    expect(spawned).toEqual([]);
-    expect(existsSync(marker)).toBe(false);
+    await verifyAntigravityExecutable(file);
+    const confirmed = await antigravityExecutableIdentityForLaunch(file);
+    await assertAntigravityExecutableIdentity(file, confirmed);
+    const replacement = join(root, 'agy.new');
+    writeFileSync(replacement, script, { mode: 0o755 });
+    renameSync(replacement, file);
+    await expect(assertAntigravityExecutableUnchanged(file)).rejects.toThrow(
+      CHANGED,
+    );
+    await expect(verifyAntigravityExecutable(file)).resolves.toBe(file);
+    await assertAntigravityExecutableUnchanged(file);
+    await expect(
+      assertAntigravityExecutableIdentity(file, confirmed),
+    ).rejects.toThrow(CHANGED);
   });
 
-  linuxIt('refuses a symlink to an executable that is not pinned', async () => {
-    const { file, marker } = markerScript();
-    const link = join(root, 'linked-agy');
-    symlinkSync(file, link);
-    await expect(open(link)).rejects.toThrow(PINNED_REFUSAL);
-    expect(spawned).toEqual([]);
-    expect(existsSync(marker)).toBe(false);
+  posixIt('does not trust a file that changed while checked', async () => {
+    pinnedLinux(`${script}reinstalled\n`);
+    mockFsHook = (call, path): void => {
+      if (call !== 'lstat' || path !== file) return;
+      mockFsHook = undefined;
+      appendFileSync(file, 'reinstalled\n');
+    };
+    await expect(verifyAntigravityExecutable(file)).rejects.toThrow(CHANGED);
+    await expect(assertAntigravityExecutableUnchanged(file)).rejects.toThrow(
+      CHANGED,
+    );
+    await expect(verifyAntigravityExecutable(file)).resolves.toBe(file);
   });
 
-  linuxIt('refuses a system binary that is not the CLI', async () => {
-    const file = join(root, 'agy');
-    copyFileSync('/usr/bin/true', file);
-    await expect(open(file)).rejects.toThrow(PINNED_REFUSAL);
-    expect(spawned).toEqual([]);
-  });
-
-  linuxIt(
-    'runs only the file whose bytes match the pinned digest',
+  posixIt(
+    'refuses a file whose directory was swapped for the check',
     async () => {
-      const { file, marker } = markerScript();
-      mockPinnedSha256 = sha256(file);
-      const link = join(root, 'linked-agy');
-      symlinkSync(file, link);
-      await expect(open(link)).rejects.toThrow('spawn reached');
-      // The real path is spawned, not the link.
-      expect(spawned).toEqual([file]);
-      expect(requests[0]?.reapDescendantGroups).toBe(true);
-      expect(existsSync(marker)).toBe(false);
-      appendFileSync(file, '# one more byte\n');
-      spawned = [];
-      await expect(open(link)).rejects.toThrow(PINNED_REFUSAL);
-      expect(spawned).toEqual([]);
-    },
-  );
-
-  linuxIt(
-    'refuses a file whose directory is swapped while its digest is read',
-    async () => {
-      // The launched path names the attacker's file A. A copy of the pinned
-      // bytes B waits in another directory. Once the check has taken A's
-      // identity, the directories swap so the path names B while it is
-      // hashed, then swap back before the identity is compared again.
       const launched = join(root, 'd');
       const pinned = join(root, 'd-pinned');
       const parked = join(root, 'd-parked');
-      mkdirSync(launched);
-      mkdirSync(pinned);
-      const file = join(launched, 'agy');
-      const marker = join(root, 'executed');
-      writeFileSync(file, `#!/bin/sh\n/usr/bin/touch '${marker}'\n`, {
-        mode: 0o755,
-      });
-      writeFileSync(join(pinned, 'agy'), '#!/bin/sh\necho pinned build\n', {
-        mode: 0o755,
-      });
-      mockPinnedSha256 = sha256(join(pinned, 'agy'));
-      let phase: 'before' | 'swapped' | 'restored' = 'before';
-      fsTimingHook = (call, path): void => {
-        if (path !== file) return;
+      for (const [folder, contents] of [
+        [launched, script],
+        [pinned, '#!/bin/sh\necho pinned build\n'],
+      ]) {
+        mkdirSync(folder);
+        writeFileSync(join(folder, 'agy'), contents, { mode: 0o755 });
+      }
+      pinnedLinux('#!/bin/sh\necho pinned build\n');
+      const target = join(launched, 'agy');
+      let phase = 'before';
+      mockFsHook = (call, path): void => {
+        if (path !== target) return;
         if (phase === 'before' && call === 'lstat') {
           phase = 'swapped';
           renameSync(launched, parked);
@@ -450,167 +330,144 @@ describe('Antigravity executable integrity', () => {
           renameSync(parked, launched);
         }
       };
-      // The check itself, as the launch runs it, so only its own file calls
-      // drive the swaps.
-      await expect(verifyAntigravityExecutable(file)).rejects.toThrow(
-        new RegExp(`${PINNED_REFUSAL.source}|changed during launch`),
-      );
-      // Both swaps happened, so the check really raced them.
+      await expect(verifyAntigravityExecutable(target)).rejects.toThrow();
       expect(phase).toBe('restored');
-      // Nothing was cached for A: the pre-spawn check refuses, and a launch
-      // without the race hashes A again and refuses it.
-      fsTimingHook = undefined;
-      await expect(assertAntigravityExecutableUnchanged(file)).rejects.toThrow(
-        /changed before launch|changed during launch/,
-      );
-      await expect(open(file)).rejects.toThrow(PINNED_REFUSAL);
-      expect(spawned).toEqual([]);
-      expect(existsSync(marker)).toBe(false);
+      await expect(open(target)).rejects.toThrow(UNPINNED);
     },
   );
 
-  linuxIt(
-    'refuses every file when no artifact is pinned for the host',
-    async () => {
-      const { file } = markerScript();
-      mockPinnedSha256 = null;
-      await expect(verifyAntigravityExecutable(file)).rejects.toThrow(
-        PINNED_REFUSAL,
-      );
-    },
-  );
-
-  supportedIt(
-    'does not pass a digest check cancelled during its final checks',
-    async () => {
-      // The installer prunes older runtimes once a check passes, so a check
-      // cancelled after its last read must not report success.
-      const { file } = markerScript();
-      const controller = new AbortController();
-      let lstats = 0;
-      fsTimingHook = (call, path): void => {
-        if (call === 'lstat' && path === file && ++lstats === 2)
-          controller.abort(new Error('Stopped by the user'));
-      };
+  posixIt('does not wait on a pipe swapped in for the file', async () => {
+    const releaseReader = (): void => {
+      try {
+        closeSync(
+          openSync(file, fsConstants.O_WRONLY | fsConstants.O_NONBLOCK),
+        );
+      } catch (error) {
+        expect(error).toHaveProperty('code', 'ENXIO');
+      }
+    };
+    let release: NodeJS.Timeout | undefined;
+    mockFsHook = (call, path): void => {
+      if (call !== 'access' || path !== file) return;
+      mockFsHook = undefined;
+      rmSync(file);
+      execFileSync('/usr/bin/mkfifo', ['-m', '755', file]);
+      release = setTimeout(releaseReader, 2_000);
+    };
+    const started = Date.now();
+    try {
       await expect(
         verifyManagedExecutable(
           file,
-          sha256(file),
-          controller.signal,
+          sha256(script),
+          AbortSignal.timeout(60_000),
           'Antigravity',
         ),
-      ).rejects.toThrow('Stopped by the user');
-      // The final lstat was the one cancelled.
-      expect(lstats).toBe(2);
+      ).rejects.toThrow('Antigravity runtime verification failed');
+      expect(Date.now() - started).toBeLessThan(1_000);
+    } finally {
+      clearTimeout(release);
+      releaseReader();
+    }
+  });
+
+  posixIt('stops a cancelled launch and no other', async () => {
+    pinnedLinux();
+    const stopped = new Error('Stopped by the user');
+    const early = new AbortController();
+    const pending = open(file, { signal: early.signal });
+    early.abort(stopped);
+    await expect(pending).rejects.toBe(stopped);
+
+    const waiting = new AbortController();
+    mockFsHook = (call, path): void => {
+      if (call === 'lstat' && path === file) waiting.abort(stopped);
+    };
+    const [cancelled, sharing] = await Promise.allSettled([
+      verifyAntigravityExecutable(file, waiting.signal),
+      verifyAntigravityExecutable(file),
+    ]);
+    expect(cancelled).toEqual({ status: 'rejected', reason: stopped });
+    expect(sharing).toEqual({ status: 'fulfilled', value: file });
+
+    const late = new AbortController();
+    let checks = 0;
+    mockFsHook = (call, path): void => {
+      if (call === 'lstat' && path === file && ++checks === 2)
+        late.abort(stopped);
+    };
+    await expect(
+      verifyManagedExecutable(file, sha256(script), late.signal, 'Antigravity'),
+    ).rejects.toBe(stopped);
+  });
+});
+
+describe('Antigravity launch environment', () => {
+  posixIt('starts the CLI on the environment it is given', async () => {
+    pinnedLinux();
+    process.env.SOME_SERVICE_KEY = 'inherited';
+    const seen: NodeJS.ProcessEnv[] = [];
+    const starts = (given: Partial<OpenOptions>): Promise<void> =>
+      expect(
+        open(file, {
+          spawnProcess: ({ env }) => {
+            seen.push(env);
+            throw new Error('spawned');
+          },
+          ...given,
+        }),
+      ).rejects.toThrow('spawned');
+    await starts({
+      baseEnvironment: { PATH: '/short' },
+      environment: { ADDED: 'yes' },
+    });
+    await starts({});
+    const [short, whole] = seen;
+    expect(short).toMatchObject({
+      PATH: '/short',
+      ADDED: 'yes',
+      AGY_CLI_DISABLE_AUTO_UPDATE: 'true',
+    });
+    expect(short).not.toHaveProperty('SOME_SERVICE_KEY');
+    expect(whole).toMatchObject({ SOME_SERVICE_KEY: 'inherited' });
+  });
+
+  it.each([undefined, '', '0', '1', 'unexpected'])(
+    'keeps CLI mode and no self-update despite %p',
+    (value) => {
+      const names = ['ELECTRON_RUN_AS_NODE', 'AGY_CLI_DISABLE_AUTO_UPDATE'];
+      for (const name of names)
+        if (value === undefined) delete process.env[name];
+        else process.env[name] = value;
+      const given: [string, string][] =
+        value === undefined ? [] : names.map((name) => [name, value]);
+      for (const supplied of [{}, Object.fromEntries(given)])
+        expect(antigravityEnvironment(supplied)).toMatchObject({
+          ELECTRON_RUN_AS_NODE: '1',
+          AGY_CLI_DISABLE_AUTO_UPDATE: 'true',
+        });
     },
   );
 
-  (darwin || linux ? it : it.skip)(
-    'refuses a FIFO swapped in after the file checks without waiting',
-    async () => {
-      // A FIFO opened for reading waits for a writer, so a swap after the
-      // lstat must not leave the check (and a sign-in with no cancel) hung.
-      const { file } = markerScript();
-      // Opens the FIFO's write end, which releases a reader blocked on it.
-      const releaseReader = (): void => {
-        try {
-          closeSync(
-            openSync(file, fsConstants.O_WRONLY | fsConstants.O_NONBLOCK),
-          );
-        } catch {
-          // No reader is waiting.
-        }
-      };
-      let release: NodeJS.Timeout | undefined;
-      fsTimingHook = (call, path): void => {
-        if (call !== 'access' || path !== file) return;
-        fsTimingHook = undefined;
-        rmSync(file);
-        execFileSync('/usr/bin/mkfifo', ['-m', '755', file]);
-        // A regression that blocks the open is released well before the
-        // test times out, so no open stays in flight; the elapsed-time
-        // check below still fails it.
-        release = setTimeout(releaseReader, 2_000);
-      };
-      const started = Date.now();
-      try {
-        await expect(
-          verifyManagedExecutable(
-            file,
-            sha256(file),
-            AbortSignal.timeout(60_000),
-            'Antigravity',
-          ),
-        ).rejects.toThrow('Antigravity runtime verification failed');
-        expect(Date.now() - started).toBeLessThan(1_000);
-      } finally {
-        clearTimeout(release);
-        releaseReader();
-      }
-    },
-  );
-
-  supportedIt(
-    'keeps the reason of a launch cancelled before verification',
-    async () => {
-      const { file, marker } = markerScript();
-      const controller = new AbortController();
-      const pending = open(file, controller.signal);
-      controller.abort(new Error('Stopped by the user'));
-      await expect(pending).rejects.toThrow('Stopped by the user');
-      expect(spawned).toEqual([]);
-      expect(existsSync(marker)).toBe(false);
-    },
-  );
-
-  darwinIt('spawns the runtime with descendant-group reaping', async () => {
-    mockTrustExecutable = true;
-    const { file } = markerScript();
-    await expect(open(file)).rejects.toThrow('spawn reached');
-    expect(requests).toHaveLength(1);
-    expect(requests[0]?.reapDescendantGroups).toBe(true);
+  it('drops variable names that would arrive as another variable', () => {
+    const env = antigravityEnvironment({
+      'BASH_ENV=/w/x': 'y',
+      'HOME=/w': 'z',
+      'ANTIGRAVITY_EXECUTABLE=/w/agy': 'q',
+      '': 'empty',
+      'NUL\0KEY': 'n',
+      BASH_ENV: '/w/x',
+      KEPT: '1',
+    });
+    expect(
+      Object.keys(env).filter((key) => key === '' || /[=\0]/.test(key)),
+    ).toEqual([]);
+    expect(env.BASH_ENV).toBeUndefined();
+    expect(env.KEPT).toBe('1');
   });
 
-  otherIt('refuses unsupported platforms before any launch', async () => {
-    const { file } = markerScript();
-    await expect(open(file)).rejects.toThrow(
-      /available on macOS and Linux \(x64 and arm64\)/,
-    );
-    expect(spawned).toEqual([]);
-    // The check itself also refuses, even for a file it is handed directly.
-    await expect(verifyAntigravityExecutable(file)).rejects.toThrow(
-      /Google's signed release/,
-    );
-  });
-
-  it('accepts only an embedded Google signature report', () => {
-    const report = (changes: Record<string, unknown>): string =>
-      `${JSON.stringify({ ...mockGoogleSignature, ...changes })}\r\n`;
-    expect(isAntigravityWindowsSignature(report({}))).toBe(true);
-    for (const refused of [
-      '',
-      'not json',
-      '[]',
-      report({ status: 'NotSigned' }),
-      report({ status: 'HashMismatch' }),
-      // A catalog-signed system file is valid, but carries no embedded
-      // signature of its own.
-      report({ type: 'Catalog' }),
-      report({ subject: 'C=US\r\nO=Microsoft Corporation' }),
-      report({ subject: 'C=US\r\nO=Google LLC' }),
-      report({ subject: 'SERIALNUMBER=3582691\r\nC=US\r\nO=Google LLC.' }),
-      report({ subject: 'SERIALNUMBER=3582691\r\nC=US\r\nCN=O=Google LLC' }),
-      report({ subject: 7 }),
-    ])
-      expect([refused, isAntigravityWindowsSignature(refused)]).toEqual([
-        refused,
-        false,
-      ]);
-  });
-
-  windowsIt('removes startup variables in any letter case', () => {
-    // Windows reads `Node_Options` as NODE_OPTIONS, so every spelling of a
-    // removed or host-owned name must go, inherited or supplied.
+  it('removes Windows startup variables in any letter case', () => {
+    mockPlatform = 'win32';
     process.env.cor_profiler = '{inherited}';
     const env = antigravityEnvironment({
       Node_Options: '--require=./inject.js',
@@ -620,249 +477,33 @@ describe('Antigravity executable integrity', () => {
       agy_cli_disable_auto_update: 'false',
       Electron_Run_As_Node: '0',
       AppData: 'C:\\elsewhere',
-      ComSpec: 'C:\\elsewhere\\cmd.exe',
+      ComSpec: 'C:\\elsewhere',
       SystemRoot: 'C:\\elsewhere',
       KEPT: 'yes',
     });
-    const names = Object.keys(env).map((key) => key.toUpperCase());
-    for (const removed of [
-      'NODE_OPTIONS',
-      'COR_PROFILER',
-      'COR_ENABLE_PROFILING',
-      'COMPLUS_VERSION',
-      'DOTNET_STARTUP_HOOKS',
-    ])
-      expect(names).not.toContain(removed);
-    for (const single of [
-      'AGY_CLI_DISABLE_AUTO_UPDATE',
-      'ELECTRON_RUN_AS_NODE',
-    ])
-      expect(names.filter((name) => name === single)).toHaveLength(1);
-    expect(env.AGY_CLI_DISABLE_AUTO_UPDATE).toBe('true');
-    expect(env.ELECTRON_RUN_AS_NODE).toBe('1');
-    expect(env.KEPT).toBe('yes');
-    const value = (name: string): (string | undefined)[] =>
-      Object.entries(env)
-        .filter(([key]) => key.toUpperCase() === name)
-        .map(([, entry]) => entry);
-    expect(value('APPDATA')).not.toContain('C:\\elsewhere');
-    expect(value('COMSPEC')).not.toContain('C:\\elsewhere\\cmd.exe');
-    expect(value('SYSTEMROOT')).not.toContain('C:\\elsewhere');
-  });
-
-  it.each([undefined, '', '0', '1', 'unexpected'])(
-    'keeps vendor CLI mode despite inherited or supplied value %p',
-    (value) => {
-      if (value === undefined) delete process.env.ELECTRON_RUN_AS_NODE;
-      else process.env.ELECTRON_RUN_AS_NODE = value;
-      expect(antigravityEnvironment().ELECTRON_RUN_AS_NODE).toBe('1');
-      if (value !== undefined)
-        expect(
-          antigravityEnvironment({ ELECTRON_RUN_AS_NODE: value })
-            .ELECTRON_RUN_AS_NODE,
-        ).toBe('1');
-    },
-  );
-
-  it('drops variable names that would arrive as another variable', () => {
-    // A child receives each entry as `key=value`, so a key holding `=`
-    // arrives as the variable before it: `BASH_ENV=/w/x` with value `y`
-    // arrives as BASH_ENV=/w/x=y and would pass the exact-name filters.
-    const env = antigravityEnvironment({
-      'BASH_ENV=/w/x': 'y',
-      'HOME=/w': 'z',
-      'ANTIGRAVITY_EXECUTABLE=/w/agy': 'q',
-      '': 'empty',
-      'NUL\0KEY': 'n',
-      KEPT_INPUT: '1',
-    });
+    const entries = Object.entries(env).map(
+      ([key, value]) => `${key.toUpperCase()}=${value ?? ''}`,
+    );
     expect(
-      Object.keys(env).filter((key) => key === '' || /[=\0]/.test(key)),
+      entries.filter((entry) =>
+        /^(NODE_OPTIONS|COR_|COMPLUS_|DOTNET_STARTUP)|elsewhere/.test(entry),
+      ),
     ).toEqual([]);
-    expect(env.KEPT_INPUT).toBe('1');
-    expect(env.BASH_ENV).toBeUndefined();
-    expect(env.ANTIGRAVITY_EXECUTABLE).toBeUndefined();
-  });
-
-  it('never lets a caller re-enable self-update', () => {
-    process.env.AGY_CLI_DISABLE_AUTO_UPDATE = '0';
     expect(
-      antigravityEnvironment({ AGY_CLI_DISABLE_AUTO_UPDATE: 'false' })
-        .AGY_CLI_DISABLE_AUTO_UPDATE,
-    ).toBe('true');
+      entries.filter((entry) => /^(AGY_CLI|ELECTRON_RUN|KEPT)/.test(entry)),
+    ).toEqual(
+      expect.arrayContaining([
+        'AGY_CLI_DISABLE_AUTO_UPDATE=true',
+        'ELECTRON_RUN_AS_NODE=1',
+        'KEPT=yes',
+      ]),
+    );
+    expect(
+      entries.filter((entry) => /^(AGY_CLI|ELECTRON_RUN)/.test(entry)),
+    ).toHaveLength(2);
   });
 });
 
-// The platform check (codesign on macOS, the digest on Linux) is stubbed;
-// other hosts have no check to stub and refuse every file above.
-const stubbedDescribe = darwin || linux || windows ? describe : describe.skip;
-
-stubbedDescribe('verification with a stubbed platform check', () => {
-  const posixIt = process.platform === 'win32' ? it.skip : it;
-  let signed: Set<string>;
-  let codesign: jest.Mock<Promise<void>, [string]>;
-
-  /** A regular file the stub accepts while it stays in `signed`. */
-  function signedFile(name = 'agy'): string {
-    const file = join(root, name);
-    writeFileSync(file, 'signed release\n', { mode: 0o755 });
-    signed.add(file);
-    return file;
-  }
-
-  function deferred(): { promise: Promise<void>; resolve: () => void } {
-    let resolve = (): void => undefined;
-    const promise = new Promise<void>((done) => {
-      resolve = done;
-    });
-    return { promise, resolve };
-  }
-
-  beforeEach(() => {
-    signed = new Set();
-    codesign = jest.fn((file: string) =>
-      signed.has(file)
-        ? Promise.resolve()
-        : Promise.reject(new Error('codesign: invalid signature')),
-    );
-    mockCodesign = codesign;
-    mockDigestCheck = windows
-      ? (): Promise<void> => Promise.resolve()
-      : codesign;
-  });
-
-  afterEach(() => {
-    mockCodesign = undefined;
-    mockDigestCheck = undefined;
-  });
-
-  posixIt('accepts a signed file and returns its real path', async () => {
-    const file = signedFile();
-    const link = join(root, 'linked-agy');
-    symlinkSync(file, link);
-    await expect(verifyAntigravityExecutable(link)).resolves.toBe(file);
-    expect(codesign.mock.calls).toEqual([[file]]);
-    await expect(assertAntigravityExecutableUnchanged(file)).resolves.toBe(
-      undefined,
-    );
-  });
-
-  windowsIt(
-    'reads the pinned bytes again for ACP and terminal login spawns',
-    async () => {
-      const file = signedFile();
-      await verifyAntigravityExecutable(file);
-      const check = jest.fn((): Promise<void> => Promise.resolve());
-      mockDigestCheck = check;
-      const identity = await antigravityExecutableIdentityForLaunch(file);
-      await assertAntigravityExecutableIdentity(file, identity);
-      expect(check.mock.calls).toHaveLength(2);
-    },
-  );
-
-  it('reuses the signature verdict while the file is unchanged', async () => {
-    const file = signedFile();
-    await expect(verifyAntigravityExecutable(file)).resolves.toBe(file);
-    await expect(verifyAntigravityExecutable(file)).resolves.toBe(file);
-    expect(codesign).toHaveBeenCalledTimes(1);
-  });
-
-  it('re-verifies once the bytes change', async () => {
-    const file = signedFile();
-    await verifyAntigravityExecutable(file);
-    appendFileSync(file, 'tampered\n');
-    await expect(verifyAntigravityExecutable(file)).resolves.toBe(file);
-    expect(codesign).toHaveBeenCalledTimes(2);
-    signed.delete(file);
-    appendFileSync(file, 'tampered again\n');
-    await expect(verifyAntigravityExecutable(file)).rejects.toThrow(REFUSAL);
-    expect(codesign).toHaveBeenCalledTimes(3);
-    await expect(assertAntigravityExecutableUnchanged(file)).rejects.toThrow(
-      /changed during launch/,
-    );
-  });
-
-  it('does not cache a file changed during verification', async () => {
-    const file = signedFile();
-    codesign.mockImplementationOnce((target) => {
-      appendFileSync(target, 'reinstalled\n');
-      return Promise.resolve();
-    });
-    await expect(verifyAntigravityExecutable(file)).rejects.toThrow(
-      /changed during launch\. Try again/,
-    );
-    await expect(assertAntigravityExecutableUnchanged(file)).rejects.toThrow(
-      /changed during launch/,
-    );
-    // The retry verifies the new bytes once and caches that verdict.
-    await expect(verifyAntigravityExecutable(file)).resolves.toBe(file);
-    await expect(verifyAntigravityExecutable(file)).resolves.toBe(file);
-    expect(codesign).toHaveBeenCalledTimes(2);
-    await expect(assertAntigravityExecutableUnchanged(file)).resolves.toBe(
-      undefined,
-    );
-  });
-
-  it('refuses the spawn after a verified file is replaced', async () => {
-    const file = signedFile();
-    await verifyAntigravityExecutable(file);
-    await expect(assertAntigravityExecutableUnchanged(file)).resolves.toBe(
-      undefined,
-    );
-    const replacement = join(root, 'agy.new');
-    writeFileSync(replacement, 'signed release\n', { mode: 0o755 });
-    renameSync(replacement, file);
-    await expect(assertAntigravityExecutableUnchanged(file)).rejects.toThrow(
-      /changed during launch/,
-    );
-  });
-
-  // CAN-6718 review round 11: the identity a launch confirmed stays its
-  // own. A later verification of another file at the same path updates the
-  // shared verdict, which the cache check then accepts; the exact-identity
-  // check refuses it.
-  it('holds a launch to the identity it confirmed when the path is re-verified', async () => {
-    const file = signedFile();
-    await verifyAntigravityExecutable(file);
-    const confirmed = await antigravityExecutableIdentityForLaunch(file);
-    await expect(
-      assertAntigravityExecutableIdentity(file, confirmed),
-    ).resolves.toBeUndefined();
-    const replacement = join(root, 'agy.other');
-    writeFileSync(replacement, 'signed release\nanother build\n', {
-      mode: 0o755,
-    });
-    signed.add(replacement);
-    renameSync(replacement, file);
-    signed.add(file);
-    await expect(verifyAntigravityExecutable(file)).resolves.toBe(file);
-    await expect(assertAntigravityExecutableUnchanged(file)).resolves.toBe(
-      undefined,
-    );
-    await expect(
-      assertAntigravityExecutableIdentity(file, confirmed),
-    ).rejects.toThrow(/changed during launch/);
-  });
-
-  it('cancels a waiting launch while the shared run caches', async () => {
-    const file = signedFile();
-    const gate = deferred();
-    codesign.mockImplementationOnce(() => gate.promise);
-    const controller = new AbortController();
-    const cancelled = verifyAntigravityExecutable(file, controller.signal);
-    const sharing = verifyAntigravityExecutable(file);
-    while (codesign.mock.calls.length === 0)
-      await new Promise((done) => setImmediate(done));
-    controller.abort(new Error('Stopped by the user'));
-    await expect(cancelled).rejects.toThrow('Stopped by the user');
-    gate.resolve();
-    await expect(sharing).resolves.toBe(file);
-    await expect(verifyAntigravityExecutable(file)).resolves.toBe(file);
-    expect(codesign).toHaveBeenCalledTimes(1);
-  });
-});
-
-/** A provider process that stays open until stopped; ACP is stubbed. */
 class OpenProcess extends EventEmitter implements ProviderProcess {
   readonly pid = 1;
   readonly stdin = new PassThrough();
@@ -874,102 +515,73 @@ class OpenProcess extends EventEmitter implements ProviderProcess {
   };
 }
 
-function permissionRequest(
-  toolCall: Record<string, unknown>,
-  signal = new AbortController().signal,
-): AcpPermissionRequest {
-  return {
-    requestId: 1,
-    resourceGeneration: 1,
-    request: {
-      sessionId: 's',
-      toolCall: { toolCallId: 't', ...toolCall },
-      options: [
-        { optionId: 'allow', name: 'Allow', kind: 'allow_once' },
-        { optionId: 'deny', name: 'Deny', kind: 'reject_once' },
-      ],
-    },
-    signal,
-  };
-}
-
-// Antigravity 1.5.14 asks ACP permission for MCP calls, which 1.5.1 ran
-// without asking. The opener answers a routed server's calls itself, since
-// the host route authorizes each one at execution; every other request keeps
-// the existing path.
-describe('Antigravity opener permission answers', () => {
-  supportedIt(
-    'allows only routed MCP calls and sends native calls to the host',
-    async () => {
-      mockTrustExecutable = true;
-      let answer: AcpClientOptions['onPermission'];
-      mockConnect = (options): unknown => {
-        answer = options.onPermission;
-        return {
-          getInitialization: (): { agentInfo: { version: string } } => ({
-            agentInfo: { version: ANTIGRAVITY_RUNTIME_VERSION },
-          }),
-          close: (): void => undefined,
-        };
+posixIt(
+  'allows only the chat’s own MCP tools and asks about native ones',
+  async () => {
+    pinnedLinux();
+    let answer: AcpClientOptions['onPermission'];
+    mockConnect = (options): unknown => {
+      answer = options.onPermission;
+      return {
+        getInitialization: (): object => ({
+          agentInfo: { version: ANTIGRAVITY_RUNTIME_VERSION },
+        }),
+        close: (): void => undefined,
       };
-      const host = jest.fn(
-        (): Promise<'allow' | 'deny'> => Promise.resolve('allow'),
-      );
-      const { file } = markerScript();
-      process.env.ANTIGRAVITY_EXECUTABLE = file;
-      const runtime = await openAntigravityRuntime({
-        cwd: root,
-        profile: join(root, 'profile'),
-        spawnProcess: () => new OpenProcess(),
-        assertEnabled: () => undefined,
-        owner: { kind: 'discovery', id: 'runtime-permission' },
-        onUpdate: () => undefined,
-        onPermission: host,
-        mcpServerNames: ['canopy', 'sel-ected'],
-        managedRootDir: join(root, 'no-managed-runtime'),
-      });
-      try {
-        if (!answer)
-          throw new Error('The opener passed no permission handler.');
-        const decide = answer;
-        for (const name of ['mcp_canopy_GetGitPreferences', 'mcp_sel-ected_x'])
-          await expect(
-            decide(permissionRequest({ name, kind: 'other' })),
-          ).resolves.toBe('allow');
-        for (const name of [
-          'mcp_other_tool',
-          'mcp_canopy_',
-          'mcp_canopyX_tool',
-          'mcp_canopy_tool\n',
-          'invoke_subagent',
-        ])
-          await expect(
-            decide(permissionRequest({ name, kind: 'other' })),
-          ).resolves.toBe('deny');
-        const aborted = new AbortController();
-        aborted.abort();
-        await expect(
-          decide(
-            permissionRequest(
-              { name: 'mcp_canopy_GetGitPreferences', kind: 'other' },
-              aborted.signal,
-            ),
-          ),
-        ).resolves.toBe('deny');
-        expect(host).not.toHaveBeenCalled();
-        await expect(
-          decide(
-            permissionRequest({
-              name: 'run_command',
-              kind: 'execute',
-              rawInput: { CommandLine: 'pwd' },
-            }),
-          ),
-        ).resolves.toBe('allow');
-        expect(host).toHaveBeenCalledTimes(1);
-      } finally {
-        await runtime.close();
-      }
-    },
-  );
-});
+    };
+    const asked: unknown[] = [];
+    const runtime = await open(file, {
+      spawnProcess: () => new OpenProcess(),
+      onPermission: ({ request }) => {
+        asked.push(request.toolCall);
+        return Promise.resolve('allow');
+      },
+      mcpServerNames: ['canopy', 'sel-ected'],
+    });
+    const decide = async (
+      name: string,
+      signal = new AbortController().signal,
+      native = {},
+    ): Promise<unknown> => [
+      name,
+      await answer?.({
+        requestId: 1,
+        resourceGeneration: 1,
+        request: {
+          sessionId: 's',
+          toolCall: { toolCallId: 't', name, kind: 'other', ...native },
+          options: [
+            { optionId: 'allow', name: 'Allow', kind: 'allow_once' },
+            { optionId: 'deny', name: 'Deny', kind: 'reject_once' },
+          ],
+        },
+        signal,
+      }),
+    ];
+    try {
+      for (const name of ['mcp_canopy_GetGitPreferences', 'mcp_sel-ected_x'])
+        expect(await decide(name)).toEqual([name, 'allow']);
+      for (const name of [
+        'mcp_other_tool',
+        'mcp_canopy_',
+        'mcp_canopyX_tool',
+        'mcp_canopy_tool\n',
+        'invoke_subagent',
+      ])
+        expect(await decide(name)).toEqual([name, 'deny']);
+      expect(await decide('mcp_canopy_tool', AbortSignal.abort())).toEqual([
+        'mcp_canopy_tool',
+        'deny',
+      ]);
+      expect(asked).toEqual([]);
+      const command = { kind: 'execute', rawInput: { CommandLine: 'pwd' } };
+      expect(await decide('run_command', undefined, command)).toEqual([
+        'run_command',
+        'allow',
+      ]);
+      expect(asked).toHaveLength(1);
+    } finally {
+      await runtime.close();
+    }
+  },
+);

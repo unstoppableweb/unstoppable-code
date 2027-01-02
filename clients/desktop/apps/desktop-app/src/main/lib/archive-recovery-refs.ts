@@ -36,7 +36,6 @@ export async function readArchiveRecoveryHolds(
   return archiveRecoveryStore().list(workspaceId);
 }
 
-/** Cancellation leaves protection with the source journal until its completion is proved. */
 export async function isArchiveRecoveryRefProtectionActive(
   receipt: ArchiveRecoveryReceipt,
 ): Promise<boolean> {
@@ -52,7 +51,7 @@ export async function isArchiveRecoveryRefProtectionActive(
   const source = scan.operations.find(
     (operation) => operation.record.operationId === receipt.operationId,
   );
-  if (!source) return true; // Missing evidence is not permission to release the source refs.
+  if (!source) return true;
   if (!source.consistent)
     throw new ArchiveRecoveryRefusedError(
       'Cancelled source-journal copies conflict.',
@@ -62,7 +61,6 @@ export async function isArchiveRecoveryRefProtectionActive(
   );
 }
 
-/** Every ordinary release path uses this guard, including recapture, expiry and purge. */
 export async function isArchiveRecoveryRefHeld(
   repoPath: string,
   refName: string,
@@ -104,7 +102,6 @@ export async function isArchiveRecoveryRefHeld(
   return false;
 }
 
-/** Workspace-wide or worktree-scoped; the fence filters by worktree. Never throws. */
 export type UnfinishedSetAsideReader = () => Promise<
   readonly SetAsideRecordFolder[]
 >;
@@ -131,7 +128,6 @@ export async function assertNoArchiveResolution(
     throw new ArchiveRecoveryRefusedError(
       `Archive resolution ${pending.operationId} at ${pending.stage} must be resumed before another removal.`,
     );
-  // CAN-7284: project deletion and its children are not fenced; the hold leaks rather than blocks.
   if (!worktreeId || parentOperation === 'workspace-delete') return;
   const setAside = (await readUnfinishedSetAside()).find((folder) =>
     isSavedWorktreeReference(workspaceId, worktreeId, folder.record.worktreeId),
@@ -142,7 +138,6 @@ export async function assertNoArchiveResolution(
     );
 }
 
-/** Shared receipt fence for read-only action admission and lifecycle writers. */
 export function findBlockingArchiveResolution(
   holds: readonly ArchiveRecoveryReceipt[],
   worktreeId?: string,

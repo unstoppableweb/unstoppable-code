@@ -16,10 +16,6 @@ export type {
   TransientAgentRetryOptions,
 } from '../types/agent-failures';
 
-/**
- * Matched by its `name` and `originalError` in lib/helper-error-usage.ts,
- * which must not import this module; keep both when renaming.
- */
 export class TransientAgentRetryExhaustedError extends Error {
   readonly classification: AgentFailureClassification;
   readonly originalError: unknown;
@@ -79,10 +75,6 @@ async function waitForRetry(
   throwIfAborted(signal);
 }
 
-/**
- * Run background agent work with the same transient-failure classifier and
- * retry cadence used by interactive chats.
- */
 export async function runWithTransientAgentRetry<T>(
   options: TransientAgentRetryOptions<T>,
 ): Promise<T> {

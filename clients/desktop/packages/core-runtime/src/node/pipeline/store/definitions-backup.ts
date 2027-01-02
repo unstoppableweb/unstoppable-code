@@ -49,33 +49,19 @@ import {
 } from './definitions-backup-members';
 import { INTENT_FILE } from './install-journal';
 
-/*
- * Backup and restore of the pipeline definitions family (CAN-5340): the
- * definitions folder, the definition write receipts and the per-pipeline
- * data, each one storage row with its own namespace_backup record, taken and
- * restored together while the family's writers are stopped. Dormant: no
- * production code calls it, and it issues records only for rows that are
- * required_before_flip.
- */
-
 export { PIPELINE_DEFINITIONS_BACKUP_MEMBERS };
 
-/** The rollback migration each record names: {@link restorePipelineDefinitionsBackup}. */
 export const PIPELINE_DEFINITIONS_ROLLBACK_MIGRATION =
   'restorePipelineDefinitionsBackup';
 
 const INSTALL_INTENTS_DIR = 'pipeline-install-intents';
 const COPY_NAME = 'data';
-/** A restore's staging folder in the data root, named `<prefix><uuid>`. */
 const STAGING_PREFIX = '.pipeline-definitions-restore-';
-/** In the backup folder while a restore from it is unfinished. */
 const RESTORE_JOURNAL = 'restore-journal.json';
-/** The definitions store's writer lock, the one every host takes. */
 const WRITER_LOCK_DIR = 'locks/pipeline-definitions';
 const WRITER_LOCK_MAX_WAIT_MS = 5_000;
 const WRITER_LOCK_TIMEOUT = 'The workflow definitions are being written.';
 
-/** core-platform's owner lock over a lock file, as the host supplies it. */
 export interface PipelineDefinitionsWriterLock {
   ensurePrivateLockDirectory(directory: string): Promise<void>;
   withOwnerLockFile<T>(
@@ -89,68 +75,36 @@ export interface PipelineDefinitionsWriterLock {
 }
 
 interface FamilyOptions {
-  /** The data root every path is relative to. */
   readonly dataRoot: string;
-  /** Trusted host proof that a path is outside every checkout. */
   readonly isOutsideCheckouts: (dataRootRelativePath: string) => boolean;
-  /**
-   * The host's folder flush: its secure-files port's `syncDirectory`. Any
-   * answer but `flushed` refuses the backup or the restore.
-   */
   readonly syncDirectory: (path: string) => Promise<'flushed' | 'unsupported'>;
-  /**
-   * Host fact: a file flush needs a handle opened for writing, as Windows
-   * `FlushFileBuffers` does.
-   */
   readonly flushRequiresWriteHandle: boolean;
-  /**
-   * Runs `operation` with every writer of the family stopped and resolves
-   * with its result. The backup and the restore touch nothing outside it.
-   */
   readonly quiesce: <T>(operation: () => Promise<T>) => Promise<T>;
-  /** Held for the whole backup or restore, inside `quiesce`. */
   readonly lock: PipelineDefinitionsWriterLock;
-  /** The ownership rows records are checked against. */
   readonly ownership?: readonly StorageOwnershipRow[];
   readonly clock?: () => number;
 }
 
 export interface PipelineDefinitionsBackupOptions extends FamilyOptions {
-  /** Data-root-relative folder to create; one subfolder per row. */
   readonly backupPath: string;
 }
 
-/** What a confirmed restore is about to replace, logged before any change. */
 export interface PipelineDefinitionsNewerLoss {
   readonly backupPath: string;
-  /** Rows changed since the backup, whose contents will be set aside. */
   readonly rows: readonly string[];
 }
 
 export interface PipelineDefinitionsRestoreOptions extends FamilyOptions {
-  /**
-   * Restores over rows changed since the backup, setting their current
-   * contents aside. Only a person's explicit confirmation sets it; never
-   * choose it automatically. `log` records the loss before anything changes.
-   */
   readonly acceptNewerLoss?: {
     readonly confirmedBy: 'person';
     readonly log: (loss: PipelineDefinitionsNewerLoss) => void;
   };
-  /**
-   * The owner the rows had when the backup was taken. A row whose owner
-   * record names another owner is returned to it; without `owner`, any
-   * owner record refuses the restore.
-   */
   readonly owner?: StorageTransitionOwner;
 }
 
 export interface PipelineDefinitionsRestoreResult {
-  /** Rows replaced from the backup. */
   readonly restored: readonly string[];
-  /** Rows that already held the backup's contents. */
   readonly unchanged: readonly string[];
-  /** Data-root-relative paths of contents the restore set aside. */
   readonly setAside: readonly string[];
 }
 
@@ -158,25 +112,19 @@ interface RowPlan {
   readonly member: PipelineDefinitionsBackupMember;
   readonly copy: string;
   readonly manifest: FileSetManifest;
-  /** Where an interrupted restore of the row stopped, when it resumes. */
   readonly resume?: {
-    /** The set-aside path that restore chose. */
     readonly aside: string;
-    /** The top-level entries it placed, in order. */
     readonly placed: readonly string[];
   };
 }
 
-/** Called as a row starts, before each entry is placed, and as it finishes. */
 interface RowProgress {
   started(namespaceId: string, aside: string): Promise<void>;
   placing(namespaceId: string, name: string): Promise<void>;
-  /** A further set-aside path for the row, named before anything moves in. */
   asideAdded(namespaceId: string, aside: string): Promise<void>;
   finished(namespaceId: string): Promise<void>;
 }
 
-/** A set-aside path beside `path` that nothing occupies yet. */
 async function freshAside(
   root: string,
   path: string,
@@ -195,7 +143,6 @@ function unverified(message: string): FileSetBackupError {
 
 type Flush = (folder: string) => Promise<void>;
 
-/** The host's folder flush, refusing unless it confirms the flush. */
 function confirmedFlush(syncDirectory: FamilyOptions['syncDirectory']): Flush {
   return async (folder) => {
     if ((await syncDirectory(folder)) !== 'flushed')
@@ -213,22 +160,12 @@ function hostPath(root: string, relative: string): string {
   return join(root, ...relative.split(posix.sep));
 }
 
-/**
- * A rename, mkdir or rmdir by folder: the folder it took an entry from, the
- * one it added an entry to or removed one from, and a folder it created.
- */
 interface Move {
   readonly from?: string;
   readonly to: string;
   readonly created?: string;
 }
 
-/**
- * The folders the moves changed, ordered so each move's destination is
- * flushed before its source and a created folder's parent before the
- * folder, so no crash between two flushes loses an entry from both places.
- * Ties keep the order the folders were first named in.
- */
 function flushOrder(moves: readonly Move[]): string[] {
   const folders = new Set<string>();
   const edges: (readonly [earlier: string, then: string])[] = [];
@@ -255,10 +192,8 @@ function flushOrder(moves: readonly Move[]): string[] {
   return order;
 }
 
-/** The moves not yet flushed, and the one way to flush them. */
 interface MovePlan {
   record(...moves: readonly Move[]): void;
-  /** Flushes every recorded move's folders in `flushOrder`, then forgets them. */
   flush(): Promise<void>;
 }
 
@@ -269,8 +204,6 @@ function movePlan(flush: Flush): MovePlan {
       pending.push(...moves);
     },
     flush: async () => {
-      // A folder a later move removed has nothing left to flush; its removal
-      // is in its parent.
       for (const folder of flushOrder(pending))
         if (await isFolder(folder)) await flush(folder);
       pending.length = 0;
@@ -278,11 +211,6 @@ function movePlan(flush: Flush): MovePlan {
   };
 }
 
-/**
- * The moves earlier attempts may have made for a row and lost the flushes
- * of: the row's entries into each set-aside path, and the staged copy, from
- * the staging folder the journal names, into the row.
- */
 function rowMoves(
   root: string,
   member: PipelineDefinitionsBackupMember,
@@ -290,7 +218,6 @@ function rowMoves(
   staging: string | undefined,
 ): Move[] {
   const live = hostPath(root, member.path);
-  // A file row and its set-aside copies are entries of the data root.
   if (member.kind === 'file')
     return [{ from: staging && hostPath(root, staging), to: dirname(live) }];
   const moves: Move[] = [{ to: live, created: live }];
@@ -315,10 +242,6 @@ function isEmpty(manifest: FileSetManifest): boolean {
   );
 }
 
-/**
- * Whether a row holds its backup's contents. A folder row that is absent and
- * one holding only other rows' excluded entries are the same empty row.
- */
 function holdsBackup(
   member: PipelineDefinitionsBackupMember,
   current: FileSetManifest,
@@ -330,10 +253,8 @@ function holdsBackup(
   );
 }
 
-/** The owners a restore returns a row to, and moves one away from. */
 const RETURNABLE: readonly StorageTransitionOwner[] = ['legacy', 'daemon'];
 
-/** A row the restore returns to `owner` from `from`, the owner it moved to. */
 interface OwnerReturn {
   readonly from: StorageTransitionOwner;
   readonly owner: StorageTransitionOwner;
@@ -347,14 +268,6 @@ function ownerRefused(namespaceId: string, why: string): FileSetBackupError {
   );
 }
 
-/**
- * What a restore does with a row's owner record (CAN-7842): nothing when
- * there is none or it already names `owner` (`returned` when it is this
- * backup's own return, whose flushes the restore repeats), or a return to
- * `owner` from the owner the row moved to since the backup, or from this
- * backup's own `offline` fence. Anything else refuses, before anything
- * changes.
- */
 function ownerReturn(
   namespaceId: string,
   read: OwnerFlipRecordRead,
@@ -399,7 +312,6 @@ function assertRequiredBeforeFlip(rows: readonly StorageOwnershipRow[]): void {
   }
 }
 
-/** An install in flight changes definitions and data under the copy. */
 async function assertNoInstallInFlight(root: string): Promise<void> {
   const names = await readdir(join(root, INSTALL_INTENTS_DIR)).catch(
     whenMissing<string[]>([]),
@@ -411,10 +323,6 @@ async function assertNoInstallInFlight(root: string): Promise<void> {
     );
 }
 
-/**
- * Runs `operation` holding the definitions store's writer lock, so no
- * store write on any host interleaves with the backup or the restore.
- */
 async function underWriterLock<T>(
   options: Pick<FamilyOptions, 'dataRoot' | 'lock'>,
   operation: () => Promise<T>,
@@ -437,7 +345,6 @@ async function underWriterLock<T>(
   }
 }
 
-/** The row's own top-level entries, leaving names of other rows out. */
 async function ownEntries(
   live: string,
   member: PipelineDefinitionsBackupMember,
@@ -446,19 +353,6 @@ async function ownEntries(
   return names.filter((name) => !member.exclude.includes(name)).sort();
 }
 
-/**
- * Puts each row's copy in place under `root`. A file row is renamed in; a
- * folder row's entries are moved in one by one, `commitLast` last, and the
- * entries of other rows in the folder are never touched. A row's earlier
- * contents are set aside beside it, never deleted. A row that resumes keeps
- * the entries its interrupted restore placed and the set-aside path it
- * chose, and moves and places only what is left.
- *
- * A restore passes `progress` and its data-root-relative `staging` folder,
- * which stays until the restore finishes so a retry can tell an entry that
- * was never placed from one placed and then removed. Without them the
- * staging folder is removed at the end.
- */
 async function putInPlace(
   root: string,
   plans: readonly RowPlan[],
@@ -478,9 +372,6 @@ async function putInPlace(
     root,
     restore?.staging ?? `${STAGING_PREFIX}${randomUUID()}`,
   );
-  // Every rename, mkdir and rmdir is recorded with the folders it changed.
-  // The journal records no step until all of them are flushed, so it never
-  // claims a change a crash could still lose.
   const moves = restore?.moves ?? movePlan(flush);
   const flushDirty = (): Promise<void> => moves.flush();
   const journal = async (step: () => Promise<void>): Promise<void> => {
@@ -500,8 +391,6 @@ async function putInPlace(
     moves.record({ to: dirname(folder) });
   };
   await mkdir(staging);
-  // The journal names the staging folder, so its entry in the data root is
-  // durable before anything is named from it.
   if (restore !== undefined) await flush(dirname(staging));
   try {
     for (const { member, copy, manifest, resume } of plans) {
@@ -541,7 +430,6 @@ async function putInPlace(
         if (manifest.kind !== 'absent' && !(await isOccupied(live)))
           await place(staged, live, '');
       } else {
-        // Anything but a folder at the row's path is set aside whole.
         const occupant = await lstat(live).catch(whenMissing(undefined));
         if (occupant !== undefined && !occupant.isDirectory())
           await move(live, asidePath);
@@ -554,9 +442,6 @@ async function putInPlace(
           await makeFolder(asidePath);
           let extra: string | undefined;
           for (const name of current) {
-            // A resumed attempt's earlier move may be durable in the set-aside
-            // copy and the row alike; the row's copy then goes to a further
-            // one the journal names first, never over the first.
             let target = asidePath;
             if (
               resume !== undefined &&
@@ -573,8 +458,6 @@ async function putInPlace(
               target = hostPath(root, extra);
             }
             await move(join(live, name), join(target, name));
-            // The index leaves first, so no index names a document already
-            // gone; it is durable in the set-aside folder before it leaves.
             if (name === member.commitLast) await flushDirty();
           }
           await flushDirty();
@@ -587,7 +470,6 @@ async function putInPlace(
           for (const name of incoming) {
             if (placed.has(name) && (await isOccupied(join(live, name))))
               continue;
-            // Every document is durable before the index that names it.
             if (name === member.commitLast) await flush(live);
             await place(join(staged, name), join(live, name), name);
           }
@@ -597,10 +479,7 @@ async function putInPlace(
           await removeFolder(live);
       }
       if (await isFolder(live)) await flush(live);
-      // The entries of the row and of its set-aside copy are in the parent.
       await flush(dirname(live));
-      // The row is read back before it is recorded done, so no misstep that
-      // didn't throw becomes a claim.
       if (
         !holdsBackup(
           member,
@@ -621,14 +500,6 @@ async function putInPlace(
   }
 }
 
-/**
- * Take a verified backup of the pipeline definitions family and return one
- * `namespace_backup` record per row (`storage-backup-restore.schema.yaml`).
- * With the family's writers stopped, each row is copied, flushed, checked
- * unchanged since the copy began, checked against its copy, digested, and
- * restore-tested into an empty root before any record is issued. A failed
- * backup removes what it wrote.
- */
 export async function backupPipelineDefinitions(
   options: PipelineDefinitionsBackupOptions,
 ): Promise<readonly NamespaceBackupRecord[]> {
@@ -652,7 +523,6 @@ export async function backupPipelineDefinitions(
     underWriterLock(options, async () => {
       const root = options.dataRoot;
       const base = await resolveInsideDataRoot(root, options.backupPath);
-      // A backup never replaces a file: not an earlier copy, and never a row.
       if (await isOccupied(base))
         throw unverified('The backup path already exists.');
       await assertNoInstallInFlight(root);
@@ -684,9 +554,6 @@ export async function backupPipelineDefinitions(
         }
         for (const folder of folders) await flush(folder);
         await flush(base);
-        // Each folder's entry is in its parent, up to the data root. All of
-        // them are flushed, not only the ones this backup created, so a folder
-        // an earlier failed backup left is made durable too.
         for (
           let folder = base;
           folder !== realRoot && folder !== dirname(folder);
@@ -758,7 +625,6 @@ export async function backupPipelineDefinitions(
   );
 }
 
-/** The rows a restore puts back, as the journal names them. */
 function journalRows(
   records: readonly NamespaceBackupRecord[],
 ): readonly (readonly string[])[] {
@@ -767,40 +633,28 @@ function journalRows(
     .sort();
 }
 
-/** How far an interrupted restore got with one row. */
 type RowJournal =
   | {
       readonly status: 'pending';
-      /** The row's contents before the restore. */
       readonly before: FileSetManifest;
-      /** Set-aside paths earlier restores of the row used. */
       readonly asides: readonly string[];
     }
   | {
       readonly status: 'in_progress';
       readonly before: FileSetManifest;
       readonly asides: readonly string[];
-      /** The set-aside path the row's earlier contents go to. */
       readonly aside: string;
-      /** The staging folder the row's entries are placed from. */
       readonly staging: string;
-      /** Top-level entries named before each was placed, in order. */
       readonly placed: readonly string[];
-      /**
-       * The entry named from this `staging` folder and maybe not yet moved:
-       * the only named entry that may be missing from the row.
-       */
       readonly moving: string | null;
     }
   | {
       readonly status: 'done';
-      /** The digest of the row's contents once it was in place. */
       readonly digest: string;
       readonly asides: readonly string[];
     };
 
 interface Journal {
-  /** Every staging folder the restore created, removed when it finishes. */
   readonly staging: readonly string[];
   readonly rows: ReadonlyMap<string, RowJournal>;
 }
@@ -851,7 +705,6 @@ function stringsOf(value: unknown): readonly string[] | undefined {
 
 const STAGING_NAME = /^\.pipeline-definitions-restore-[0-9a-f-]{36}$/;
 
-/** Whether `aside` is a set-aside path the restore could have chosen for `member`. */
 function isAsideOf(
   aside: string,
   member: PipelineDefinitionsBackupMember,
@@ -904,11 +757,6 @@ function rowJournalOf(
     : undefined;
 }
 
-/**
- * The journal of an interrupted restore from these records: where each row
- * got to. A journal for other records, or one this build can't read,
- * refuses the restore with a typed error; it is never resumed or rewritten.
- */
 async function readJournal(
   path: string,
   rows: readonly (readonly string[])[],
@@ -946,10 +794,6 @@ async function readJournal(
   return { staging, rows: journal };
 }
 
-/**
- * A manifest's contents by top-level entry: each entry's files and folders
- * in canonical form. A file row is one entry named ''.
- */
 function topLevelEntries(manifest: FileSetManifest): Map<string, string> {
   if (manifest.kind === 'absent') return new Map();
   if (manifest.kind === 'file') return new Map([['', manifest.sha256]]);
@@ -966,18 +810,6 @@ function topLevelEntries(manifest: FileSetManifest): Map<string, string> {
   );
 }
 
-/**
- * Whether a row an interrupted restore had started holds exactly that
- * restore's work. The restore first moves each earlier top-level entry to
- * the set-aside folder, then names each entry of the backup in the journal
- * and moves it in. So every entry the row holds must be whole: as it was
- * before, or, once named, as it is in the backup. The set-aside folder holds
- * only whole earlier entries, every earlier entry is in one of the two, and
- * every named entry is in the row, except the one named from the journal's
- * staging folder and maybe not yet moved, while its staged copy is whole. Anything deleted, added or changed since the
- * restore began fails it, except inside a further set-aside copy, which holds
- * only entries the first one also holds and which it doesn't read.
- */
 function isRestoreProgress(progress: {
   readonly current: FileSetManifest;
   readonly aside: FileSetManifest;
@@ -1028,15 +860,6 @@ async function writeJournal(
   await flush(dirname(path));
 }
 
-/**
- * The rollback migration the family's records name. With the family's
- * writers stopped, it checks every row's copy against its record and every
- * row against its current contents before changing anything: a row changed
- * since the backup is refused unless a person confirmed the loss, and its
- * contents are then set aside, never deleted. A journal in the backup folder
- * marks the restore unfinished until every row is in place, so an
- * interrupted restore completes when it is run again.
- */
 export async function restorePipelineDefinitionsBackup(
   records: readonly NamespaceBackupRecord[],
   options: PipelineDefinitionsRestoreOptions,
@@ -1079,15 +902,11 @@ export async function restorePipelineDefinitionsBackup(
       const journal = join(base, RESTORE_JOURNAL);
       const rows = journalRows(verified);
       const journalled = await readJournal(journal, rows);
-      // An earlier attempt's journaled moves, and this attempt's, are flushed
-      // in one order before any journal write, so no write records or forgets
-      // a move whose destination isn't durable.
       const moves = movePlan(flush);
       const state = new Map<string, RowJournal>();
       const plans: RowPlan[] = [];
       const unchanged: string[] = [];
       const newer: string[] = [];
-      /** The entries each resumed row has placed and still holds. */
       const resumed = new Map<string, readonly string[]>();
       for (const member of PIPELINE_DEFINITIONS_BACKUP_MEMBERS) {
         const record = byRow.get(member.namespaceId);
@@ -1122,9 +941,6 @@ export async function restorePipelineDefinitionsBackup(
           state.set(member.namespaceId, { status: 'done', digest, asides });
           continue;
         }
-        // A row resumes without a person's confirmation only while it holds
-        // exactly what the interrupted restore left; any other difference is
-        // newer state.
         if (row?.status === 'in_progress') {
           const progress = {
             current,
@@ -1138,8 +954,6 @@ export async function restorePipelineDefinitionsBackup(
             moving: row.moving,
           };
           if (isRestoreProgress(progress)) {
-            // An entry named but missing from the row was never moved, so
-            // it isn't placed; every name kept is in the row from here on.
             const live = topLevelEntries(current);
             const placed = row.placed.filter(
               (name) => name !== row.moving || live.has(name),
@@ -1162,8 +976,6 @@ export async function restorePipelineDefinitionsBackup(
           plans.push({ member, copy, manifest });
           continue;
         }
-        // Restoring over an empty row loses nothing, unless a restore had
-        // already begun and the row was emptied since.
         if (row !== undefined || !isEmpty(current))
           newer.push(member.namespaceId);
         state.set(member.namespaceId, {
@@ -1219,9 +1031,6 @@ export async function restorePipelineDefinitionsBackup(
           recordOptions,
         );
       };
-      // An offline record keeps every writer out of a row whose owner moved,
-      // from before anything changes until the row is back in place. A fence
-      // an earlier attempt left is written again, so it is flushed too.
       for (const record of verified) {
         const back = returns.get(record.namespaceId);
         if (back === undefined) continue;
@@ -1234,7 +1043,6 @@ export async function restorePipelineDefinitionsBackup(
           if (back !== undefined)
             await flip(record, back, 'offline', back.owner);
         }
-        // An earlier attempt's return may not have been flushed.
         for (const namespaceId of returned) {
           const folder = hostPath(root, storageRecordsFolder(namespaceId));
           await flush(folder);
@@ -1269,7 +1077,6 @@ export async function restorePipelineDefinitionsBackup(
       if (plans.length > 0) {
         const current = `${STAGING_PREFIX}${randomUUID()}`;
         staging.push(current);
-        // The journal names the staging folder before it exists.
         await save();
         await putInPlace(root, plans, options, {
           staging: current,
@@ -1290,8 +1097,6 @@ export async function restorePipelineDefinitionsBackup(
                   moving: null,
                 };
               }),
-            // The entry is named last before it moves, so a retry finds it
-            // either in the row or still whole in the staging folder.
             placing: (namespaceId, name) =>
               update(namespaceId, (row) => {
                 if (row.status !== 'in_progress')
@@ -1327,9 +1132,6 @@ export async function restorePipelineDefinitionsBackup(
         for (const aside of state.get(member.namespaceId)?.asides ?? [])
           if (await isOccupied(hostPath(root, aside))) setAside.push(aside);
       if (journalled !== undefined || plans.length > 0) {
-        // Every row's flushes run again before the journal goes, whether this
-        // attempt touched the row or not: an earlier attempt may have put a row
-        // in place and then failed to flush it.
         for (const member of PIPELINE_DEFINITIONS_BACKUP_MEMBERS) {
           const row = journalled?.rows.get(member.namespaceId);
           moves.record(
@@ -1343,12 +1145,9 @@ export async function restorePipelineDefinitionsBackup(
         }
         await moves.flush();
         await flush(root);
-        // Every row is in place and durable before its owner returns.
         await returnOwners();
         for (const name of staging)
           await rm(hostPath(root, name), { recursive: true, force: true });
-        // The staging folders' removal is durable before the journal that
-        // names them goes, so none can come back unnamed.
         if (staging.length > 0) await flush(root);
         await rm(journal, { force: true });
         await flush(base);

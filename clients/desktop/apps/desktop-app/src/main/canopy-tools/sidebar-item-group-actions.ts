@@ -40,7 +40,6 @@ function jsonValue(value: unknown): AppAdvisorJson {
   throw new Error('Group action returned an unsupported value.');
 }
 
-/** Trusted chat context supplies both the project and the current sidebar item. */
 export async function dispatchSidebarItemGroupAction(
   action: ScopedSidebarItemGroupAction,
   runtime: Pick<WorktreeActionRuntime, 'projectId' | 'worktreeId'>,

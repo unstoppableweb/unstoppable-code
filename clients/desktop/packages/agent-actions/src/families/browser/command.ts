@@ -303,7 +303,6 @@ function fileInputTarget(action: {
     : elementTarget(action);
 }
 
-/** Project validated cross-field shapes into the exclusive command contract. */
 export function projectBrowserPointerViewportAction(
   action: Extract<
     RawAdvisorBrowserAction,
@@ -345,7 +344,6 @@ export function projectBrowserPointerViewportAction(
   }
 }
 
-/** Each upload source as exactly one of a path, a download id, or an attachment id. */
 function uploadSources(
   files: ReadonlyArray<{
     path?: string;
@@ -362,7 +360,6 @@ function uploadSources(
   );
 }
 
-/** Project validated control actions into the exclusive command contract. */
 export function projectBrowserControlAction(
   action: Extract<
     RawAdvisorBrowserAction,

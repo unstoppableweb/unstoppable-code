@@ -9,14 +9,13 @@ import {
 } from '../../../storage';
 import { validateId } from '../../identifiers';
 import { startupStreamRepairHostPorts } from './host-ports';
+import {
+  CHECKPOINT_MAX_SCOPES,
+  CHECKPOINT_MAX_BYTES,
+} from './checkpoint-limits';
 
-// A full successful pass covers everything observed before it began. Keep a
-// margin for filesystem timestamp granularity and writes concurrent with reads.
 const CHECKPOINT_SAFETY_MARGIN_MS = 60_000;
-// Version 2 keeps a bounded set of per-scope counts for the zero-count guard.
-const CHECKPOINT_MAX_SCOPES = 4096;
 const CHECKPOINT_MAX_KEY_LENGTH = 512;
-const CHECKPOINT_MAX_BYTES = 1024 * 1024;
 
 function checkpointPath(): string {
   return startupStreamRepairHostPorts().checkpointPath();
@@ -34,20 +33,11 @@ function writeFileAtomically(
   );
 }
 
-/** One validated read of the checkpoint: the cutoff, and the v2 counts. */
 export interface StartupStreamRepairCheckpointState {
   readonly cutoff: number;
-  /**
-   * Version 2 only: per `<projectId>/<worktreeId>`, the version 3 records
-   * that the pass audited and covered. A missing scope needs a full audit.
-   */
   readonly scopes?: Readonly<Record<string, number>>;
 }
 
-/**
- * A scope key is exactly `<projectId>/<worktreeId>`, each part a valid id
- * (the same validateId that discovery applies).
- */
 function isValidScopeKey(key: string): boolean {
   const parts = key.split('/');
   if (parts.length !== 2) return false;
@@ -82,36 +72,6 @@ function validScopeCounts(
   return scopes;
 }
 
-/** Pick a stable prefix of audited scopes that fits both writer limits. */
-export function boundStartupStreamRepairCheckpointScopes(
-  covered: [string, number][],
-): Readonly<Record<string, number>> {
-  covered.sort(([left], [right]): number => {
-    if (left === right) return 0;
-    return left < right ? -1 : 1;
-  });
-  // Budget for the longest valid cutoff so the selected scopes fit either
-  // when keeping the old cutoff or advancing it.
-  let bytesLeft =
-    CHECKPOINT_MAX_BYTES -
-    JSON.stringify({ version: 2, cutoff: Number.MAX_SAFE_INTEGER, scopes: {} })
-      .length;
-  const scopes: Record<string, number> = {};
-  for (const [key, count] of covered.slice(0, CHECKPOINT_MAX_SCOPES)) {
-    // Valid scope keys contain only unescaped ASCII. Include both quotes,
-    // the colon, and a comma (even for the first entry).
-    bytesLeft -= key.length + String(count).length + 4;
-    if (bytesLeft < 0) break;
-    scopes[key] = count;
-  }
-  return scopes;
-}
-
-/**
- * One open, one bounded read and one parse: the job takes the cutoff and the
- * per-scope counts from this single result. Unusable
- * checkpoints force a full audit; observing never creates anything.
- */
 export async function readStartupStreamRepairState(
   now: number,
 ): Promise<StartupStreamRepairCheckpointState | undefined> {
@@ -128,9 +88,6 @@ export async function readStartupStreamRepairState(
         info.nlink !== 1
       )
         return undefined;
-      // Read at most the checked size + 1 bytes (so at most 1 MiB + 1): a
-      // file that grew after the size check is not read past the bound and
-      // gives no checkpoint.
       const buffer = Buffer.alloc(info.size + 1);
       let length = 0;
       while (length < buffer.length) {
@@ -170,14 +127,8 @@ export async function readStartupStreamRepairState(
   }
 }
 
-/** The principals that write the checkpoint (CAN-9909 S4 R1). */
 export type StartupStreamRepairCheckpointWriter = 'daemon' | 'electron_main';
 
-/**
- * The checkpoint writer for one principal: each write checks the row before
- * any file effect. With no compiled row Electron main writes and the daemon
- * is refused (`rows`: the compiled table; tests inject).
- */
 export function startupStreamRepairCheckpointWriter(
   writer: StartupStreamRepairCheckpointWriter,
   rows: readonly StorageOwnershipRow[] = STORAGE_OWNERSHIP,
@@ -188,10 +139,7 @@ export function startupStreamRepairCheckpointWriter(
       writer,
       rows,
     );
-    if (
-      !decision.allowed &&
-      (decision.reason !== 'unknown_namespace' || writer !== 'electron_main')
-    )
+    if (!decision.allowed)
       throw new StorageWriteRefusedError(
         'delegation_startup_stream_repair_checkpoint',
         writer,
@@ -201,13 +149,6 @@ export function startupStreamRepairCheckpointWriter(
   };
 }
 
-/**
- * Called only after every scope completed; failures must retain the old file.
- * With details it writes version 2: per scope, the version 3 records that
- * the pass audited and covered, and, when
- * `keepCutoff` is set (the zero-count guard), that earlier cutoff instead of
- * a new one. An older build reads version 2 as no checkpoint (a full audit).
- */
 function writeStartupStreamRepairCheckpoint(
   passStartedAt: number,
   details?: {
@@ -229,8 +170,6 @@ function writeStartupStreamRepairCheckpoint(
       ? { version: 2, cutoff, scopes: details.scopes }
       : { version: 1, cutoff },
   );
-  // The reader refuses a file above this bound, so the writer never writes
-  // one: the old file stays, and the job counts the pass as failed.
   if (Buffer.byteLength(body, 'utf8') > CHECKPOINT_MAX_BYTES)
     return Promise.reject(new Error('Invalid stream repair checkpoint size'));
   return writeFileAtomically(checkpointPath(), body, {
@@ -245,10 +184,6 @@ interface StreamRepairAuditRecord {
   readonly readMetadata: { readonly lastActivityAt: number };
 }
 
-/**
- * Record-local repair flags bypass this audit gate in the broker. A restored
- * or imported old record has a new file mtime even when its activity is old.
- */
 export async function shouldAuditTerminalStreamRecord(
   record: StreamRepairAuditRecord,
   directory: string,
@@ -264,7 +199,6 @@ export async function shouldAuditTerminalStreamRecord(
       !info.isFile() || !Number.isFinite(info.mtimeMs) || info.mtimeMs >= cutoff
     );
   } catch {
-    // Missing/unreadable metadata is never evidence of convergence.
     return true;
   }
 }

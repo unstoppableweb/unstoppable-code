@@ -23,13 +23,6 @@ import {
 import { isRecord } from './type-guards';
 import { getClientPreferencesFilePath } from './paths';
 
-/**
- * What the domain preferences document can seed this client's document from,
- * by the domain's own recovery verdict (CAN-4472): `read` only when its read
- * accepted the document, `missing` when there is none, and `pending` when it
- * is latched, on an unsupported version or unreadable. `pending` serves its
- * fallback values for this session and persists nothing.
- */
 export type LegacyClientLocalRead =
   | { kind: 'read'; values: Record<string, unknown> }
   | { kind: 'missing' }
@@ -39,17 +32,10 @@ export interface LegacyClientLocalSource {
   read(): Promise<LegacyClientLocalRead>;
 }
 
-/**
- * Window geometry, appearance and pure view state, in a document of its own
- * beside `preferences.json`. Never refuses: whatever can't be read or written
- * falls back to the last values that were readable, kept in memory.
- */
 export interface ClientLocalPreferencesStore {
-  /** Seeds or rebuilds once per process; never rejects. */
   ready(): Promise<void>;
   isReady(): boolean;
   current(): ClientLocalPreferences;
-  /** Applies `patch` in memory, then persists the whole document; never rejects. */
   write(
     patch: Partial<ClientLocalPreferences>,
   ): Promise<ClientLocalPreferences>;
@@ -96,7 +82,6 @@ async function writeTextFileAtomically(
   });
 }
 
-/** The engine's document port, resolved per operation like the domain's. */
 function createClientPreferencesDocument(): PreferencesDocument {
   const filePath = getClientPreferencesFilePath();
   return {
@@ -164,12 +149,9 @@ async function readSlot(
       : { kind: 'unreadable', text: null };
   }
   try {
-    // The engine's own envelope rule, so this verdict matches its reads.
     const payload = readPreferencesEnvelopeRecord(JSON.parse(text));
     if (payload) return { kind: 'readable', payload };
-  } catch {
-    // Unparseable: moved aside below.
-  }
+  } catch {}
   return { kind: 'unreadable', text };
 }
 
@@ -190,15 +172,12 @@ export function createClientLocalPreferencesStore(options: {
   });
   let currentValue: ClientLocalPreferences =
     CLIENT_LOCAL_PREFERENCES_CODEC.defaults;
-  // False while the domain is `pending`: this session's values stay in memory.
   let persisting = false;
   let prepared = false;
   let preparation: Promise<void> | null = null;
 
   async function persist(value: ClientLocalPreferences): Promise<void> {
     try {
-      // The whole document: the engine merges over what is on disk, which
-      // may not hold the seed yet.
       await repository.update(() => value);
     } catch (error) {
       options.warn(
@@ -220,7 +199,6 @@ export function createClientLocalPreferencesStore(options: {
     }
   }
 
-  /** Seeds from the domain's verdict; persists only what the domain accepted. */
   async function seed(source: LegacyClientLocalRead): Promise<void> {
     if (source.kind === 'pending') {
       serveInMemory(source.served);
@@ -229,23 +207,14 @@ export function createClientLocalPreferencesStore(options: {
     const values = source.kind === 'read' ? source.values : {};
     currentValue = normalizeClientLocalPreferences(values);
     persisting = true;
-    // A fresh profile writes nothing until a client-local save.
     if (hasAnyValue(values)) await persist(currentValue);
   }
 
-  /** Serves `values` for this session only; the next launch retries. */
   function serveInMemory(values: Record<string, unknown>): void {
     currentValue = normalizeClientLocalPreferences(values);
     persisting = false;
   }
 
-  /**
-   * Replaces an unreadable document with `values`, in an order that loses
-   * nothing at any crash point: damaged bytes are backed up first, the
-   * rebuilt primary is durable before any slot is removed, and the stale
-   * last-good and generation go last so the engine starts from the rebuilt
-   * primary. A failed backup or install replaces nothing.
-   */
   async function rebuild(
     document: PreferencesDocument,
     damaged: readonly SlotRead[],
@@ -288,7 +257,6 @@ export function createClientLocalPreferencesStore(options: {
         error,
       );
     }
-    // Records a generation and refreshes last-good through the engine.
     await persist(rebuilt);
   }
 
@@ -296,7 +264,6 @@ export function createClientLocalPreferencesStore(options: {
     const document = resolveDocument();
     const primary = await readSlot(document, 'primary');
     if (primary.kind === 'readable') {
-      // Client wins once seeded.
       currentValue = await repository.read('persisted');
       persisting = true;
       return;
@@ -306,22 +273,16 @@ export function createClientLocalPreferencesStore(options: {
       await seed(await legacyRead());
       return;
     }
-    // Seeded before, unreadable now: rebuild from the client's last-good,
-    // else the domain's copy, never defaults while either exists. View state
-    // carries no authority, so an unproven last-good is acceptable here.
     const source: LegacyClientLocalRead =
       lastGood.kind === 'readable'
         ? { kind: 'read', values: lastGood.payload }
         : await legacyRead();
     if (source.kind === 'pending') {
-      // The domain gave no verdict: replace nothing, retry next launch.
       serveInMemory(source.served);
       return;
     }
     const values = source.kind === 'read' ? source.values : {};
     if (primary.kind === 'unreadable' && primary.text === null) {
-      // Bytes that couldn't be read are no evidence to replace: serve the
-      // source in memory and leave the file for the next launch.
       serveInMemory(values);
       return;
     }

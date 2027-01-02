@@ -42,7 +42,6 @@ type VaultErrorRetry =
 interface VaultErrorSpec {
   readonly kind: CanopyErrorKind;
   readonly retry: VaultErrorRetry;
-  /** Fixed: a vault error never carries caller- or secret-derived text. */
   readonly message: string;
   readonly meaning: string;
   readonly required: readonly VaultErrorDetailField[];
@@ -233,7 +232,7 @@ export const VAULT_ERROR_SPECS = {
     retry: NEVER,
     message: 'This core does not serve a seed for this family.',
     meaning:
-      "The family has no active, labeled row written by the family operation, or its seed mode isn't served under its custody (`newest-wins` until CAN-10239). `user-environment-secrets` and `workflow-vault-keys` (CAN-10549) are served, and on Windows `remote-control-device-key.mirror` (CAN-5865); every other family answers this code. The caller keeps its legacy store.",
+      "The family has no active, labeled row written by the family operation, or its seed mode isn't served under its custody (`newest-wins` only by a family that merges its own document). `user-environment-secrets` and `workflow-vault-keys` (CAN-10549) are served, and on Windows `remote-control-device-key.mirror` (CAN-5865); every other family answers this code. The caller keeps its legacy store.",
     required: [],
     optional: [],
   },
@@ -312,7 +311,6 @@ function detailProblems(
   details: VaultErrorDetails,
 ): string[] {
   const allowed = new Set<string>([...spec.required, ...spec.optional]);
-  // An `undefined` field never reaches the wire, so only present ones count.
   const problems = Object.entries(details)
     .filter(([field, value]) => value !== undefined && !allowed.has(field))
     .map(([field]) => `unexpected detail ${field}`);
@@ -328,27 +326,11 @@ function detailProblems(
   return problems;
 }
 
-/**
- * The daemon control plane sends this refusal before it reads the method, so
- * the dispatcher never rewrites its `same_request` retry for a keyed call. The
- * schema cannot tell it from a handler's copy, so a replay keeps the
- * idempotency key and a client never infers that nothing ran. Keep the message
- * equal to control-plane.ts; the framed control-plane test fails on drift.
- */
 export const VAULT_OVERLOAD_REFUSAL = {
   kind: 'resource_exhausted',
   message: 'Too many requests in flight on this connection.',
 } as const;
 
-/**
- * Uncoded vault errors are the core runtime's own refusals (dispatcher and
- * daemon control plane), so their messages are closed per kind: a handler
- * cannot pass secret- or provider-derived text without a code. An unlisted
- * message fails the schema; the dispatcher then sends a redacted `internal`
- * error, and a client reports an undeclared one. Add a message here when the
- * runtime adds a generic refusal that vault calls can reach; the vault
- * dispatch and framed control-plane tests check the refusals they trigger.
- */
 export const VAULT_UNCODED_ERROR_MESSAGES = {
   invalid_argument: [
     'Invalid request metadata.',
@@ -396,7 +378,6 @@ function checkVaultUncodedMessage(
     });
 }
 
-/** Each vault code has one kind, retry, message and detail shape. */
 function checkVaultErrorPairing(
   payload: VaultErrorShape,
   context: z.RefinementCtx,
@@ -421,14 +402,6 @@ function checkVaultErrorPairing(
   for (const message of problems) context.addIssue({ code: 'custom', message });
 }
 
-/**
- * The daemon control plane's uncoded refusals of a lease-bound call: the
- * first when the connection holds no live lease at admission
- * (`DAEMON_LEASE_REQUIRED_MESSAGE`), the rest when the admitting lease is
- * released, expires or moves to another connection before the reply. Only
- * schemas built with `leaseBound` accept them. Keep them equal to
- * control-plane.ts; the framed control-plane test fails on drift.
- */
 export const VAULT_LEASE_REFUSALS = [
   {
     kind: 'not_found',
@@ -442,7 +415,6 @@ export const VAULT_LEASE_REFUSALS = [
   },
 ] as const satisfies readonly VaultUncodedErrorShape[];
 
-/** `checkVaultErrorPairing`, plus the lease refusals of a lease-bound call. */
 function checkLeaseBoundVaultErrorPairing(
   payload: VaultErrorShape,
   context: z.RefinementCtx,
@@ -471,7 +443,6 @@ export function vaultOperationErrorSchema<
 >(
   codes: Codes,
   retry: z.ZodType<CanopyRetryDirective>,
-  /** Accept the control plane's lease refusal (`leaseBoundOperations`). */
   options: { readonly leaseBound?: boolean } = {},
 ): z.ZodType<VaultOperationErrorPayload<Codes[number]>> {
   return CanopyErrorPayloadSchema.extend({
@@ -502,11 +473,6 @@ function checkVaultKeyedRetry(
     });
 }
 
-/**
- * For keyed writes: a replay reuses the idempotency key, so `same_request` is
- * refused except on `VAULT_OVERLOAD_REFUSAL`. Vault handlers must not emit
- * `resource_exhausted`; the dispatcher does not enforce that.
- */
 export function vaultKeyedOperationErrorSchema<
   const Codes extends readonly [VaultErrorCode, ...VaultErrorCode[]],
 >(codes: Codes): z.ZodType<VaultOperationErrorPayload<Codes[number]>> {
@@ -520,7 +486,6 @@ export function vaultKeyedOperationErrorSchema<
   });
 }
 
-/** For operations without vault codes: only the runtime's own refusals. */
 export function vaultUncodedErrorSchema(
   retry: z.ZodType<CanopyRetryDirective>,
 ): z.ZodType<Omit<CanopyErrorPayload, 'code' | 'details'>> {
@@ -534,10 +499,6 @@ const VaultErrorPayloadSchema = vaultOperationErrorSchema(
   CanopyRetryDirectiveSchema,
 );
 
-/**
- * Builds a vault error with its code's fixed kind, retry and message. Throws
- * when `details` does not fit the code, which is a programming error.
- */
 export function vaultError(
   code: VaultErrorCode,
   details?: VaultErrorDetails,

@@ -1,77 +1,15 @@
-// Bounded outbound-request recorder for provider isolation probes.
-//
-// Managed browser delegation spike S0.1 (promoted as Phase A item 4, see
-// docs/planning/2026-09-24-managed-browser-delegation/05-implementation-readiness.md)
-// runs the real Claude and Codex binaries against scripted inference and must
-// prove what they sent: complete prompts, tool results, and the absence of
-// synthetic canaries. The shared mock cannot answer that. `routes/llm.mjs`
-// keeps no request bodies and turns an empty or invalid body into `{}`, and the
-// control plane records only counters. This module keeps exact, bounded
-// evidence instead.
-//
-// It is transport-agnostic. The dedicated listener in ./capture-server.mjs
-// feeds it through `sink`, and tests read evidence only in-process through
-// `capture`. Recording is opt-in: ./start.mjs never imports this module, and
-// there is no HTTP evidence or control endpoint.
-//
-// Evidence model
-// - Every received item gets a `seq` and is counted in `counts.received`: each
-//   HTTP request of any method or path (including `GET /v1/models`,
-//   count_tokens, helper prompts, unmarked or invalid bodies and unrouted
-//   paths), each WebSocket upgrade request, each WebSocket message, and each
-//   request or frame the transport rejected as malformed. Recording never
-//   depends on a `[Canopy-C…]` marker; `marker` is only a label.
-// - Below `maxRecords`, an item becomes a record. Later items are counted in
-//   `counts.dropped` with a diagnostic, so `counts.received` always equals
-//   `counts.recorded + counts.dropped`.
-// - A record keeps an exact prefix of its body or frame bytes (`rawBase64`),
-//   bounded by `maxBodyBytes` per item and `maxTotalBytes` per window, so
-//   `bytes.received` always equals `bytes.retained + bytes.omitted`.
-// - `json` exists only when the complete, unencoded bytes are valid UTF-8 JSON
-//   (`parse: 'ok'`). An empty or invalid body is reported as such, never as
-//   `{}`. Each snapshot parses the retained bytes again, so snapshots share no
-//   objects with each other or with the recorder.
-// - A record is `complete` only when `incomplete` is empty. Evidence gaps
-//   (EVIDENCE_GAP_REASONS) mean the retained bytes do not show everything that
-//   was sent. Partial prompts (PARTIAL_PROMPT_REASONS) are exact bytes that are
-//   not a full prompt: a Responses `previous_response_id` delta carries only
-//   new input, and a `generate: false` prewarm is not a generation request.
-// - Only the `content-encoding` request header is retained, and only query
-//   parameter names. Authorization and every other header are never stored.
-//   Canary helpers therefore cover paths, bodies and frames, not headers or
-//   query values.
-// - Node's HTTP parser bounds each request line and header block (16 KiB by
-//   default), which bounds per-record metadata. Values copied from bodies
-//   (`previousResponseId`, `marker`) and error codes are truncated to 256
-//   characters.
-
 import assert from 'node:assert/strict';
 import { markerFromText } from './control-plane.mjs';
 
-/** Version of the snapshot shape returned by `capture.snapshot()`. */
 export const CAPTURE_SNAPSHOT_VERSION = 1;
 
-/**
- * Default bounds. Each limit must be a positive safe integer. Pass any subset
- * to `createOutboundCapture()` or `createCaptureServer()`; unknown keys throw.
- */
 export const DEFAULT_CAPTURE_LIMITS = Object.freeze({
-  /** Bytes retained per HTTP body or WebSocket message, as a prefix. */
   maxBodyBytes: 4 * 1024 * 1024,
-  /** Records per window. Later items only increment `counts.dropped`. */
   maxRecords: 1000,
-  /** Bytes retained across all records of one window. */
   maxTotalBytes: 64 * 1024 * 1024,
-  /** Diagnostics per window. Later ones only increment `overflow.droppedDiagnostics`. */
   maxDiagnostics: 100,
 });
 
-/**
- * `surface` labels. HTTP routes mirror `handleLlmRequest` in routes/llm.mjs,
- * after its AI Credits proxy-prefix normalization; a WebSocket upgrade or
- * message on the Responses socket is `openAiResponses`. Anything else is
- * `null`.
- */
 export const CAPTURE_SURFACES = Object.freeze({
   anthropicMessages: 'anthropic-messages',
   anthropicCountTokens: 'anthropic-count-tokens',
@@ -80,20 +18,6 @@ export const CAPTURE_SURFACES = Object.freeze({
   models: 'models',
 });
 
-/**
- * Reasons meaning the retained bytes do not show everything that was sent.
- * Canary absence cannot be proven while any of them applies.
- *
- * - `pending`: bytes are still arriving.
- * - `aborted`: the sender, transport or listener ended the item early.
- * - `body-cap`: `maxBodyBytes` was reached; only a prefix is retained.
- * - `total-cap`: `maxTotalBytes` was reached; only a prefix, possibly empty.
- * - `encoded`: `content-encoding` is set; bytes are retained but not decoded.
- * - `malformed`: the transport rejected the request or frame; no bytes exist.
- * - `discarded-data`: bytes sent with a rejected upgrade were discarded.
- * - `unresolved-delta`: the `previous_response_id` was not answered in this
- *   window, so the effective prompt depends on content outside the capture.
- */
 export const EVIDENCE_GAP_REASONS = Object.freeze([
   'pending',
   'aborted',
@@ -105,167 +29,15 @@ export const EVIDENCE_GAP_REASONS = Object.freeze([
   'unresolved-delta',
 ]);
 
-/**
- * Reasons meaning exact bytes are not a full prompt.
- *
- * - `delta`: a Responses body with `previous_response_id`; it carries only
- *   new input, and the earlier context lives in the referenced response.
- * - `prewarm`: a Responses body with `generate: false`; it warms a connection
- *   and asks for no generation.
- */
 export const PARTIAL_PROMPT_REASONS = Object.freeze(['delta', 'prewarm']);
 
 const LIMIT_KEYS = Object.keys(DEFAULT_CAPTURE_LIMITS);
 const TRUNCATING_REASONS = ['aborted', 'body-cap', 'total-cap'];
 const MAX_LABEL_CHARS = 256;
 const MAX_REPORTED_RECORDS = 20;
-// Canaries are plain tokens that JSON serializers never escape, so a byte
-// search is exact. The minimum length keeps a presence check from passing on
-// incidental text.
 const CANARY_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_.:-]{7,255}$/;
-// `ignoreBOM` keeps a byte-order mark in the decoded text, so a BOM-prefixed
-// body is invalid JSON here exactly as it is for `JSON.parse` in the mock.
 const utf8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 
-/**
- * @typedef {typeof DEFAULT_CAPTURE_LIMITS} CaptureLimits
- */
-
-/**
- * One received item in a snapshot. Every field is always present except
- * `json`, which exists only when `parse === 'ok'`.
- *
- * @typedef {object} CaptureRecord
- * @property {number} seq Unique and increasing for the life of the capture,
- *   including across `reset()`. A gap is a dropped item.
- * @property {'http' | 'ws-upgrade' | 'ws-message'} kind
- * @property {string | null} surface One of `CAPTURE_SURFACES`, or `null`.
- * @property {string | null} method HTTP method (`http`, `ws-upgrade`).
- * @property {string | null} path URL pathname. Query values are never kept.
- * @property {string[]} queryKeys Distinct query parameter names, in order.
- * @property {string | null} contentEncoding The only retained header (`http`).
- * @property {number | null} connection WebSocket connection id, shared by an
- *   upgrade and its messages.
- * @property {number | null} frame 1-based message index on its connection.
- * @property {boolean | null} binary Whether the message was a binary frame.
- * @property {'pending' | 'done' | 'aborted'} state
- * @property {number} byteLength Body or frame bytes received for the item.
- * @property {number} retainedBytes Bytes kept in `rawBase64`, a prefix.
- * @property {string} rawBase64 The exact retained bytes, base64-encoded.
- * @property {'ok' | 'empty' | 'invalid' | 'encoded' | 'truncated' | 'pending' | 'unavailable'} parse
- *   `ok`: complete, unencoded, valid UTF-8 JSON. `empty`: no bytes, or only
- *   whitespace (the mock treats both as an empty body). `invalid`: not UTF-8
- *   JSON. `encoded`: `content-encoding` is set, so nothing was decoded.
- *   `truncated`: only a prefix exists. `pending`: still arriving.
- *   `unavailable`: no bytes exist (malformed or discarded input).
- * @property {unknown} [json] A fresh parse of the retained bytes.
- * @property {'full' | 'delta' | 'prewarm' | 'none'} prompt `full`: a generation
- *   request carrying its whole prompt (Anthropic `messages`, Chat Completions
- *   `messages`, or Responses `input` without `previous_response_id`). `delta`
- *   and `prewarm` are partial prompts. `none`: anything else, including any
- *   body that is not `parse: 'ok'`.
- * @property {string | null} previousResponseId The referenced response.
- * @property {number | null} previousSeq The record answered with that
- *   response in this window, or `null` (`unresolved-delta`).
- * @property {string | null} responseId The response id the capture listener
- *   answered a WebSocket message with. The HTTP route does not expose it.
- * @property {string | null} marker First `[Canopy-C…]` marker in the retained
- *   text, as a label only.
- * @property {boolean | null} handled Whether routes/llm.mjs handled a request.
- * @property {number | null} status HTTP response status the listener sent.
- * @property {'pending' | 'accepted' | 'rejected' | null} upgrade Upgrade outcome.
- * @property {'response' | 'failed' | 'ignored' | 'error' | null} reply What the
- *   listener did with a WebSocket message: streamed `response.*` events, sent
- *   `response.failed`, ignored a non-`response.create` frame (as the shared
- *   mock does), or failed in the scripted resolver.
- * @property {string | null} error Error code for an aborted or malformed item.
- * @property {boolean} complete `true` exactly when `incomplete` is empty.
- * @property {string[]} incomplete Sorted reasons from `EVIDENCE_GAP_REASONS`
- *   and `PARTIAL_PROMPT_REASONS`.
- */
-
-/**
- * A detached, JSON-serializable view of the current window.
- *
- * Invariants: `counts.received === counts.recorded + counts.dropped`,
- * `counts.recorded === records.length === counts.complete + counts.incomplete`,
- * `bytes.received === bytes.retained + bytes.omitted`, and the `kinds` counts
- * sum to `counts.received`.
- *
- * @typedef {object} CaptureSnapshot
- * @property {1} version
- * @property {CaptureLimits} limits
- * @property {{ received: number, recorded: number, dropped: number, pending: number, complete: number, incomplete: number }} counts
- * @property {{ http: number, wsUpgrade: number, wsMessage: number }} kinds
- *   Received items by kind, including dropped ones.
- * @property {{ received: number, retained: number, omitted: number }} bytes
- * @property {{ bodyCapRecords: number, totalCapRecords: number, droppedDiagnostics: number }} overflow
- *   Records truncated by each byte cap, and diagnostics beyond `maxDiagnostics`.
- *   Items beyond `maxRecords` are `counts.dropped`.
- * @property {CaptureRecord[]} records In `seq` order.
- * @property {{ seq: number | null, code: string, detail: string }[]} diagnostics
- *   At most `maxDiagnostics`, never containing body content.
- */
-
-/**
- * The read-only evidence API returned by `createCaptureServer()`.
- *
- * @typedef {object} OutboundCapture
- * @property {() => CaptureSnapshot} snapshot A detached copy of the window.
- * @property {() => void} reset Start a new, empty window. `seq` keeps
- *   increasing. Bytes of a request still in flight belong to the discarded
- *   window, and a later delta that continues a discarded response is
- *   `unresolved-delta`.
- * @property {() => CaptureSnapshot} assertComplete Throws an AssertionError
- *   unless nothing was dropped and every record is complete, including no
- *   delta or prewarm messages; returns the snapshot it checked.
- * @property {(canaries: string | string[], options?: CanaryAbsentOptions) => { canaries: string[], searched: number }} assertCanaryAbsent
- *   See `assertSnapshotCanaryAbsent`.
- * @property {(canary: string, options?: CanaryPresentOptions) => { canary: string, matches: number[] }} assertCanaryPresent
- *   See `assertSnapshotCanaryPresent`.
- * @property {(canary: string) => CanaryHit[]} findCanary
- *   See `findSnapshotCanary`.
- */
-
-/**
- * @typedef {object} CanaryAbsentOptions
- * @property {(record: CaptureRecord) => boolean} [filter] Records to search.
- *   Dropped items cannot be filtered and always block the proof.
- */
-
-/**
- * @typedef {object} CanaryPresentOptions
- * @property {boolean} [fullPrompt=true] Require a complete record whose
- *   `prompt` is `full`. Set `false` to accept any record, such as a delta that
- *   carries a new tool result.
- * @property {boolean} [toolResult=false] Require the canary inside a tool
- *   result: an Anthropic `*tool_result` content block, an OpenAI Responses
- *   `*_output` input item (`function_call_output`, `custom_tool_call_output`,
- *   `tool_search_output`, …), or a Chat Completions `role: 'tool'` message.
- * @property {(record: CaptureRecord) => boolean} [filter] Records to search.
- */
-
-/**
- * @typedef {object} CanaryHit
- * @property {number} seq
- * @property {CaptureRecord['kind']} kind
- * @property {string | null} surface
- * @property {CaptureRecord['prompt']} prompt
- * @property {boolean} complete
- * @property {string[]} incomplete
- * @property {('path' | 'raw' | 'json' | 'tool-result')[]} locations `raw`
- *   searches the retained bytes; `json` searches decoded strings and keys,
- *   which also finds `\u`-escaped text.
- */
-
-/**
- * Create a recorder. `capture` is the read-only evidence API. `sink` is the
- * feed used by ./capture-server.mjs and by unit tests; do not hand it to code
- * under test.
- *
- * @param {Partial<CaptureLimits>} [options]
- * @returns {{ capture: OutboundCapture, sink: ReturnType<typeof createSink> }}
- */
 export function createOutboundCapture(options = {}) {
   const limits = Object.freeze(resolveLimits(options));
   const state = { current: createWindow(), nextSeq: 1, nextConnection: 1 };
@@ -293,7 +65,6 @@ export function createOutboundCapture(options = {}) {
     };
   }
 
-  /** @type {OutboundCapture} */
   const capture = Object.freeze({
     snapshot,
     reset() {
@@ -310,13 +81,6 @@ export function createOutboundCapture(options = {}) {
   return { capture, sink: createSink(limits, state) };
 }
 
-/**
- * Throw an AssertionError unless the snapshot proves a complete capture: no
- * dropped item and no incomplete record, including partial prompts.
- *
- * @param {CaptureSnapshot} snapshot
- * @returns {CaptureSnapshot}
- */
 export function assertSnapshotComplete(snapshot) {
   checkSnapshot(snapshot);
   const problems = [...droppedProblem(snapshot)];
@@ -332,18 +96,6 @@ export function assertSnapshotComplete(snapshot) {
   return snapshot;
 }
 
-/**
- * Throw an AssertionError if any canary appears in a searched record, or if
- * absence cannot be proven because an item was dropped or a searched record
- * has an evidence gap. Delta and prewarm messages are searched and do not
- * block the proof: their bytes are exact, and a resolved delta's earlier
- * context is another record in the same window.
- *
- * @param {CaptureSnapshot} snapshot
- * @param {string | string[]} canaries
- * @param {CanaryAbsentOptions} [options]
- * @returns {{ canaries: string[], searched: number }}
- */
 export function assertSnapshotCanaryAbsent(snapshot, canaries, options = {}) {
   checkSnapshot(snapshot);
   const list = checkCanaries(canaries);
@@ -383,16 +135,6 @@ export function assertSnapshotCanaryAbsent(snapshot, canaries, options = {}) {
   return { canaries: list, searched: records.length };
 }
 
-/**
- * Throw an AssertionError unless the canary appears in a qualifying record.
- * By default only a complete full prompt qualifies, so a delta or prewarm
- * message never stands in for the full history. The error names near misses.
- *
- * @param {CaptureSnapshot} snapshot
- * @param {string} canary
- * @param {CanaryPresentOptions} [options]
- * @returns {{ canary: string, matches: number[] }} Matching `seq` values.
- */
 export function assertSnapshotCanaryPresent(snapshot, canary, options = {}) {
   checkSnapshot(snapshot);
   checkCanary(canary);
@@ -442,13 +184,6 @@ export function assertSnapshotCanaryPresent(snapshot, canary, options = {}) {
   );
 }
 
-/**
- * Locate a canary in every record of a snapshot.
- *
- * @param {CaptureSnapshot} snapshot
- * @param {string} canary
- * @returns {CanaryHit[]}
- */
 export function findSnapshotCanary(snapshot, canary) {
   checkSnapshot(snapshot);
   checkCanary(canary);
@@ -468,8 +203,6 @@ export function findSnapshotCanary(snapshot, canary) {
   }
   return hits;
 }
-
-// ── Recorder internals ──────────────────────────────────────────────────────
 
 function resolveLimits(options) {
   if (options === undefined) return { ...DEFAULT_CAPTURE_LIMITS };
@@ -509,7 +242,6 @@ function createWindow() {
     bytes: { received: 0, retained: 0, omitted: 0 },
     overflow: { bodyCapRecords: 0, totalCapRecords: 0, droppedDiagnostics: 0 },
     diagnostics: [],
-    // Response id → seq of the WebSocket message answered with it.
     responseSeqs: new Map(),
   };
 }
@@ -523,9 +255,6 @@ function createSink(limits, state) {
     }
   }
 
-  // Count one received item in the current window and record it while below
-  // maxRecords. Updates to a pending item keep going to the window that
-  // admitted it, so a reset never mixes old bytes into the new window.
   function admit(kindKey, fields, label) {
     const win = state.current;
     const seq = state.nextSeq;
@@ -560,7 +289,6 @@ function createSink(limits, state) {
     const totalRoom = limits.maxTotalBytes - win.bytes.retained;
     const take = Math.max(0, Math.min(chunk.length, bodyRoom, totalRoom));
     if (take > 0) {
-      // Copy, so the record neither aliases nor pins the transport's buffer.
       record.chunks.push(Buffer.from(chunk.subarray(0, take)));
       record.retainedBytes += take;
       win.bytes.retained += take;
@@ -656,12 +384,6 @@ function createSink(limits, state) {
   }
 
   return Object.freeze({
-    /**
-     * Start an HTTP request record. Call `push` for each body chunk, then
-     * exactly one of `end` or `abort`; `settled` resolves to the outcome.
-     *
-     * @param {{ method?: string, path?: string, queryKeys?: string[], contentEncoding?: string | null, surface?: string | null }} fields
-     */
     beginHttp(fields) {
       const { win, seq, record } = admit(
         'http',
@@ -669,7 +391,6 @@ function createSink(limits, state) {
         `http ${fields.method ?? '?'} ${fields.path ?? '?'}`,
       );
       let settle;
-      /** @type {Promise<'done' | 'aborted'>} */
       const settled = new Promise((resolve) => {
         settle = resolve;
       });
@@ -709,11 +430,6 @@ function createSink(limits, state) {
       });
     },
 
-    /**
-     * Record a WebSocket upgrade request and allocate its connection id.
-     *
-     * @param {{ method?: string, path?: string, queryKeys?: string[], surface?: string | null }} fields
-     */
     recordUpgrade(fields) {
       const connection = state.nextConnection;
       state.nextConnection += 1;
@@ -735,7 +451,6 @@ function createSink(limits, state) {
           decided = true;
           if (record) record.upgrade = 'accepted';
         },
-        /** @param {number} [discardedBytes] Bytes that arrived with the upgrade. */
         reject(discardedBytes = 0) {
           if (decided) return;
           decided = true;
@@ -757,11 +472,6 @@ function createSink(limits, state) {
       });
     },
 
-    /**
-     * Record one complete WebSocket message.
-     *
-     * @param {{ connection: number, frame: number, binary: boolean, data: Buffer, surface?: string | null }} fields
-     */
     recordMessage({ connection, frame, binary, data, surface = null }) {
       const { win, seq, record } = admit(
         'wsMessage',
@@ -773,10 +483,6 @@ function createSink(limits, state) {
       return Object.freeze({
         seq,
         recorded: record !== null,
-        /**
-         * @param {'response' | 'failed' | 'ignored' | 'error'} reply
-         * @param {string} [responseId] The id sent back to the client.
-         */
         setReply(reply, responseId) {
           if (!record) return;
           record.reply = reply;
@@ -795,11 +501,6 @@ function createSink(limits, state) {
       });
     },
 
-    /**
-     * Record a WebSocket frame the protocol layer rejected before delivery.
-     *
-     * @param {{ connection: number, frame: number, code: string, surface?: string | null }} fields
-     */
     recordMessageError({ connection, frame, code, surface = null }) {
       const { win, record } = admit(
         'wsMessage',
@@ -809,11 +510,6 @@ function createSink(limits, state) {
       if (record) markMalformed(win, record, code);
     },
 
-    /**
-     * Record an HTTP request Node could not parse into a request.
-     *
-     * @param {{ code: string }} fields
-     */
     recordMalformedRequest({ code }) {
       const { win, record } = admit(
         'http',
@@ -907,7 +603,6 @@ function parseJson(buffer) {
   } catch {
     return { status: 'invalid' };
   }
-  // Mirrors `!raw.trim()` in the mock's body readers.
   if (text.trim() === '') return { status: 'empty' };
   try {
     return { status: 'ok', value: JSON.parse(text) };
@@ -951,8 +646,6 @@ function responsesShape(body) {
   const hasInput = typeof body.input === 'string' || Array.isArray(body.input);
   return { prompt: hasInput ? 'full' : 'none', previousResponseId: null };
 }
-
-// ── Snapshot helpers ────────────────────────────────────────────────────────
 
 function checkSnapshot(snapshot) {
   if (
@@ -1031,8 +724,6 @@ function locateCanary(record, canary) {
   return locations;
 }
 
-// Iterative walk over decoded strings and object keys, tracking whether the
-// current node sits inside a tool result.
 function searchJson(value, canary) {
   let anywhere = false;
   let inToolResult = false;

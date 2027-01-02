@@ -63,33 +63,15 @@ export interface SkillReadFileContent {
   binary: boolean;
 }
 
-/**
- * The page header an installed skill detail shows (CAN-4264): title, the
- * one-line description, and quiet facts. With it the detail owns its actions
- * and notice; without it (dialogs, shared copies) the legacy layout stays.
- */
 export interface SkillReadDetailHeader {
   title: string;
-  /** The heading's id, for a page shell's `aria-labelledby`. */
   titleId?: string;
-  /** From SKILL.md: shown under session replay's block. */
   description?: string;
-  /** From SKILL.md: the first meta fact, under session replay's block. */
   version?: string;
   meta?: readonly ReactNode[];
-  /**
-   * New Customize's fact rows: where the skill came from (the meta's
-   * source, or a shared copy's attribution and status) and when it changed.
-   */
   facts?: { source?: readonly ReactNode[]; updated?: string };
-  /** New Customize: the tile's 40px logo. */
   logo?: ReactNode;
-  /** New Customize: the tile's publisher line. */
   publisher?: ReactNode;
-  /**
-   * A shared copy whose source a live read found changed, whether or not the
-   * host can open its update: the Version row says so without an icon.
-   */
   sourceChanged?: boolean;
 }
 
@@ -99,7 +81,6 @@ const UPDATED_DATE_FORMAT = new Intl.DateTimeFormat(undefined, {
   year: 'numeric',
 });
 
-/** The first of the timestamps that parses, formatted for the header. */
 function headerDate(
   ...timestamps: readonly (string | undefined)[]
 ): string | undefined {
@@ -112,16 +93,6 @@ function headerDate(
   return undefined;
 }
 
-/**
- * The installed skill page's header on every host (CAN-4264): the list's
- * title, the frontmatter description, then where it came from, its version
- * and when it last changed. Facts the host does not know are left out.
- *
- * A receipted shared install names its source instead of `Custom`
- * (CAN-5018): its attribution, `One-time copy`, then one status fact with
- * any live `Update available` and when the current copy was installed
- * (CAN-5306), then `View shared skill` from `provenance.source`.
- */
 export function installedSkillDetailHeader(
   name: string,
   content: SkillContentResponse | null,
@@ -138,7 +109,6 @@ export function installedSkillDetailHeader(
       >
     | undefined,
   titleId?: string,
-  /** The list's display name, so title, list row and breadcrumb match. */
   displayName?: string,
   provenance?: InstalledShareProvenanceOptions,
 ): SkillReadDetailHeader {
@@ -183,8 +153,6 @@ export function installedSkillDetailHeader(
           (fact): fact is string => typeof fact === 'string' && fact !== '',
         ),
     facts: {
-      // New Customize says an available update on the Version row only, so
-      // the Source row keeps just when the copy was installed.
       source: shared
         ? [
             ...shared.facts,
@@ -202,29 +170,11 @@ export function installedSkillDetailHeader(
 
 export interface SkillReadDetailProps {
   skill: Pick<InstalledSkillInfo, 'sourceId' | 'name'>;
-  /**
-   * The side and bottom inset: 20px on a page or panel (the default), 24px in
-   * a flush dialog so the body lines up with the dialog header.
-   */
   inset?: 'page' | 'dialog';
   header?: SkillReadDetailHeader;
-  /**
-   * The host page already shows this title and description above the body
-   * (a share page's own header). The body drops what repeats them, as under
-   * `header`, without rendering a second header.
-   */
   hostHeader?: Pick<SkillReadDetailHeader, 'title' | 'description'>;
-  /**
-   * The host's own failure for the page (a removal or Edit with AI error).
-   * It takes the header's one notice slot, ahead of any update notice.
-   */
   notice?: ReactNode;
   content: SkillContentResponse | null;
-  /**
-   * Host-supplied notice shown above the content when the host's transport
-   * truncated the main document (e.g. the portal transfer limit). Hosts with
-   * untruncated reads simply omit it.
-   */
   contentTruncatedNotice?: string;
   files: string[];
   filesTruncated?: boolean;
@@ -233,62 +183,21 @@ export interface SkillReadDetailProps {
   readFile: (path: string) => Promise<SkillReadFileContent>;
   initialFilePath?: string;
   onEdit?: () => void;
-  /**
-   * "Edit with AI" (CAN-1259): opens a chat to change the skill. Omit when the
-   * host cannot start one (the portal) or the skill's record is unresolved.
-   */
   editWithAI?: SkillEditWithAIState;
   onAdd?: () => void;
-  /**
-   * Host-owned primary action, such as the shared Try it / Install CTA. When
-   * present it replaces the internal Add primary so the header keeps exactly
-   * one accent action.
-   */
   primaryAction?: ReactNode;
-  /**
-   * Host-owned ⋯ menu items placed first, ahead of the detail's own, such
-   * as Try it when an Update takes the primary slot (CAN-5306).
-   */
   leadingMenuItems?: readonly DetailMoreMenuItem[];
-  /**
-   * Share, first in the top-right actions row beside the leading Back: the
-   * host's share flow, or the reason sharing is unavailable. Omit when the
-   * host has no sharing capability or places Share in its own page chrome.
-   */
   shareAction?: MarketplaceShareAction;
-  /** Opens the host's delete/remove confirmation; omit when not removable. */
   onRemove?: () => void;
-  /**
-   * `delete` for skills the user authored (permanent), `remove` for installed
-   * skills that can be reinstalled. Defaults to `remove`.
-   */
   removeKind?: 'delete' | 'remove';
-  /** Disables the remove action while the host's removal is in flight. */
   removePending?: boolean;
-  /**
-   * Check for and apply updates (CAN-4264): the host's runnable callbacks,
-   * or cached availability with the reason the host cannot act. Omit when
-   * the skill is not updatable.
-   */
   updateAction?: SkillUpdateAction;
-  /** Leading chrome, such as Back, sharing one row with the actions. */
   leadingContent?: ReactNode;
   relatedContent?: ReactNode;
-  /**
-   * New Customize: the installed item's Status row, the first fact under the
-   * header (elsewhere hosts show it with the related content).
-   */
   statusContent?: ReactNode;
-  /** New Customize: a failure after an update, on the Version row. */
   versionError?: string;
-  /** New Customize: the Works with table, as the tile's chips read it. */
   worksWith?: ReactNode;
-  /**
-   * New Customize: a shared copy whose source changed, updated from the
-   * Version row (Try it stays the primary).
-   */
   shareUpdate?: { run: () => void };
-  /** New Customize: a ⋯ action's failure, beside the header actions. */
   actionsNotice?: ReactNode;
   onViewStateChange?: (state: SkillReadDetailViewState) => void;
 }
@@ -311,9 +220,6 @@ const HEADER_FRONTMATTER_KEYS: ReadonlySet<string> = new Set([
   'version',
 ]);
 
-// Under a page header the skill body's headings rank below the page title:
-// an H1 becomes an H2, and none is larger than body-size text, so the
-// header's title stays the page's dominant heading.
 const BODY_HEADING_CLASS = 'text-m font-semibold';
 const BODY_SUBHEADING_CLASS = 'text-s font-semibold';
 export const HEADER_BODY_MARKDOWN_OPTIONS: MarkdownOptions = {
@@ -331,11 +237,6 @@ function headingKey(text: string): string {
   return text.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, '');
 }
 
-/**
- * The body without a leading `# Title` that repeats the page title or the
- * skill's name (ignoring case, punctuation and spacing): the header already
- * shows it.
- */
 function withoutRepeatedTitle(body: string, names: readonly string[]): string {
   const match =
     /^(?:[ \t]*\r?\n)*[ \t]{0,3}#[ \t]+(.+?)[ \t]*#*[ \t]*(?:\r?\n|$)/.exec(
@@ -346,20 +247,11 @@ function withoutRepeatedTitle(body: string, names: readonly string[]): string {
   return keys.has(headingKey(match[1])) ? body.slice(match[0].length) : body;
 }
 
-/**
- * The body without a leading paragraph that repeats the header's description
- * (ignoring case, punctuation and spacing), after any repeated title: the
- * header already shows it. Same rule as `withoutRepeatedTitle`.
- */
 function withoutRepeatedDescription(
   body: string,
   description: string | undefined,
 ): string {
   if (!description) return body;
-  // Only a whole paragraph: no line of it may be indented code or start
-  // another block (a fence, heading, quote, list item, rule or HTML), and a
-  // blank line or the end of the text must close it, so removing it never
-  // changes how the rest parses (an opening fence or half a code span).
   const match =
     /^(?:[ \t]*\r?\n)*[ \t]{0,3}((?![ \t`~#>*+\-=_<|]|\d+[.)])[^\n]+(?:\r?\n(?!\s*\r?\n)(?![ \t]*(?:[`~#>*+\-=_<|]|\d+[.)]))[^\n]+)*)(?:\r?\n(?=[ \t]*(?:\r?\n|$))|$)/.exec(
       body,
@@ -371,14 +263,6 @@ function withoutRepeatedDescription(
     : body;
 }
 
-/**
- * A skill's SKILL.md under a page header that already shows its title and
- * description (CAN-4261): without the name, description and version
- * frontmatter (the outlined Name/Description card), a leading `# Title` that
- * repeats the name, or a leading paragraph that repeats the description.
- * Render the body with `HEADER_BODY_MARKDOWN_OPTIONS` so its headings rank
- * below the page title.
- */
 export function skillContentUnderHeader<
   T extends { frontmatter: Record<string, unknown>; body: string },
 >(
@@ -386,7 +270,6 @@ export function skillContentUnderHeader<
   header: { title: string; description?: string },
   names: readonly string[] = [],
 ): T {
-  // Strip on the line breaks markdown reads: a lone `\r` ends a line too.
   const lines = content.body.replace(/\r\n?/g, '\n');
   const body = withoutRepeatedDescription(
     withoutRepeatedTitle(lines, [header.title, ...names]),
@@ -403,7 +286,6 @@ export function skillContentUnderHeader<
   };
 }
 
-/** Edit with AI as a ⋯ menu item, keeping its unavailable reason. */
 function editWithAIMenuItem(state: SkillEditWithAIState): DetailMoreMenuItem {
   return state.available
     ? {
@@ -460,7 +342,6 @@ export function SkillReadDetail({
   shareUpdate,
   onViewStateChange,
 }: SkillReadDetailProps): JSX.Element {
-  // New Customize draws the header and facts through the shared layout.
   const layout = useItemStateMarks();
   const [openTabs, setOpenTabs] = useState<string[]>([]);
   const [activeFile, setActiveFile] = useState<string | null>(null);
@@ -523,7 +404,6 @@ export function SkillReadDetail({
   useEffect(() => {
     if (!initialFilePath || !files.includes(initialFilePath)) return;
     openFile(initialFilePath);
-    // Preview state changes must not restart a deep-link request.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [files, initialFilePath, skill.sourceId, skill.name]);
 
@@ -582,11 +462,6 @@ export function SkillReadDetail({
 
   let topRow: ReactNode;
   if (header) {
-    // The page header (CAN-4264, CAN-4261): [⋯ More] [Edit] [Share]
-    // [Primary] beside the title, at most three visible actions. Edit with
-    // AI and the rarer actions sit in the menu with the destructive one
-    // last, and one notice sits under it where the host's own failure wins
-    // over the update state.
     const menuItems: DetailMoreMenuItem[] = [
       ...leadingMenuItems,
       ...(checkItem ? [checkItem] : []),
@@ -648,8 +523,6 @@ export function SkillReadDetail({
                     </span>
                   </DetailFact>
                 ) : undefined,
-              // No Plugin row: a skill a plugin bundles has no page of its
-              // own and opens its plugin on both hosts (CAN-4844).
               updated: header.facts?.updated ? (
                 <DetailFact label="Updated" testId="skill-detail-updated">
                   {header.facts.updated}
@@ -679,8 +552,6 @@ export function SkillReadDetail({
             dataTestId="skill-read-detail-header"
             title={header.title}
             titleId={header.titleId}
-            // SKILL.md frontmatter is file content: session replay keeps a
-            // placeholder for it, as it does for the body (CAN-3119).
             description={
               header.description ? (
                 <span className={REPLAY_BLOCK_CLASS}>{header.description}</span>
@@ -710,10 +581,6 @@ export function SkillReadDetail({
       </>
     );
   } else {
-    // The standard action bar: [⋯ host items, Check for updates] [Delete or
-    // Remove] [Edit with AI] [Edit] [Share] [Primary]. Inside a page shell or
-    // dialog that opens action slots they render in its top right; elsewhere
-    // they share the Back row below.
     const dialogMenuItems: DetailMoreMenuItem[] = [
       ...leadingMenuItems,
       ...(checkItem ? [checkItem] : []),
@@ -756,7 +623,6 @@ export function SkillReadDetail({
         <SkillUpdateNotice action={updateAction} onRemove={onRemove} />
       </div>
     ) : null;
-    // Back and the actions share one row when no shell hosts the action bar.
     topRow = (
       <>
         {leadingContent || actions ? (
@@ -770,8 +636,6 @@ export function SkillReadDetail({
     );
   }
 
-  // The header (ours or the host's) already shows the name, description and
-  // version, and its title is the page heading.
   const pageHeader = header ?? hostHeader;
   const shownContent =
     pageHeader && content
@@ -780,8 +644,6 @@ export function SkillReadDetail({
   const bodyMarkdownOptions = pageHeader
     ? HEADER_BODY_MARKDOWN_OPTIONS
     : undefined;
-  // A body that only repeated the header's title and description has
-  // nothing left to show: the header says it all, so no "no content" note.
   const bodyRepeatsHeader =
     pageHeader !== undefined &&
     content !== null &&
@@ -806,8 +668,8 @@ export function SkillReadDetail({
 
   const rootClass =
     inset === 'dialog'
-      ? 'flex min-h-0 flex-1 flex-col overflow-hidden px-6 pb-6'
-      : 'flex min-h-0 flex-1 flex-col overflow-hidden px-5 pb-5';
+      ? 'flex min-h-0 flex-1 flex-col overflow-hidden px-6 pb-6 focus-rings-inset'
+      : 'flex min-h-0 flex-1 flex-col overflow-hidden px-5 pb-5 focus-rings-inset';
 
   if (!isMultiFile) {
     return (
@@ -815,10 +677,6 @@ export function SkillReadDetail({
         {topRow}
         {truncationNotice}
         <div className="min-w-0 flex-1 overflow-y-auto">
-          {/* SKILL.md is file content: session replay keeps a placeholder.
-              MarkdownFrontmatterContent renders a fragment, so an unstyled
-              block-level wrapper carries the block; related content after
-              it stays recorded. */}
           {bodyRepeatsHeader && !loading && !error ? null : (
             <div className={REPLAY_BLOCK_CLASS}>
               <MarkdownFrontmatterContent
@@ -841,8 +699,6 @@ export function SkillReadDetail({
     <div data-testid="skill-read-detail" className={rootClass}>
       {topRow}
       {truncationNotice}
-      {/* Under a header the name, description and version move up; an
-          otherwise empty block would leave a blank band above the tabs. */}
       {loading ||
       error ||
       !shownContent ||
@@ -864,7 +720,7 @@ export function SkillReadDetail({
       ) : null}
       {filesTruncated && (
         <p className="pb-2 text-xs fg-secondary italic">
-          The file list is incomplete because the skill contains many files.
+          Hidden files, links, and files over the limit aren&apos;t listed.
         </p>
       )}
       <SkillFileTabBar
@@ -883,7 +739,6 @@ export function SkillReadDetail({
         treeToggle={{
           open: showTree,
           onToggle: () => setShowTree((open) => !open),
-          presentation: 'detail',
         }}
       />
       <div className="flex min-h-0 flex-1 gap-3 overflow-hidden">
@@ -910,9 +765,6 @@ export function SkillReadDetail({
             </div>
           </Surface>
         )}
-        {/* Skill files are file content: session replay keeps a placeholder
-            for the open file and for the SKILL.md body. Related content after
-            the body stays recorded. */}
         <div
           className={`${activeFile === null ? '' : `${REPLAY_BLOCK_CLASS} `}min-w-0 flex-1 overflow-y-auto`}
         >

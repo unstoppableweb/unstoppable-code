@@ -16,29 +16,13 @@ import { logMainProcessWarn } from './main-process-logging';
 export interface StaleGatewayEndpoint {
   accountId: string;
   organizationId: string;
-  /** Fingerprint of the URL the gateway left; see {@link gatewayUrlFingerprint}. */
   baseUrlFingerprint: string;
-  /**
-   * The gateway that left it, from a server that lists gateways
-   * (CAN-10012): only its keys go, never another gateway's at that URL.
-   */
   gatewayId?: string;
-  /** That gateway was the owner's default before the change. */
   wasDefault?: boolean;
-  /**
-   * The account lists only switched-on Personal gateways, so a gateway
-   * missing from it may only be off: the clear first confirms the owner's
-   * gateway list no longer has it at that URL.
-   */
   confirmRemoval?: boolean;
-  /**
-   * The gateway holds keys here but the account doesn't list it switched
-   * on: once its owner's list confirms it is gone, every key of it goes.
-   */
   removedGateway?: boolean;
 }
 
-/** The owner's Personal gateways, as `account.settings.ai-gateways.list` reads. */
 export interface PersonalGatewayList {
   readonly organizationId: string;
   readonly gateways: readonly { gatewayId: string; baseUrl: string }[];
@@ -56,10 +40,6 @@ type GatewayEntry = Pick<
   | 'organizationModelGatewayConfigs'
 >;
 
-/**
- * The fingerprint the account reports for an organization gateway's URL: the
- * lowercase hex SHA-256 of the normalized URL, or null for an unusable URL.
- */
 export function gatewayUrlFingerprint(baseUrl: string): string | null {
   const normalized = normalizeModelGatewayBaseUrl(baseUrl);
   return normalized === null
@@ -75,18 +55,10 @@ interface SavedFingerprint {
   confirmRemoval?: boolean;
 }
 
-/** Whether the server lists several gateways per owner (CAN-10011). */
 function listsGateways(entry: GatewayEntry): boolean {
   return entry.capabilities?.includes(AI_GATEWAY_LIST_CAPABILITY) === true;
 }
 
-/**
- * Each gateway's saved URL fingerprint, as the configuration fields of
- * `entry` report it. An organization that lists its gateways reports each
- * one; otherwise the default stands for the owner. An entry cached before
- * those fields reports none, so the first refresh after an upgrade deletes
- * nothing.
- */
 function savedFingerprints(entry: GatewayEntry): SavedFingerprint[] {
   const fingerprints: SavedFingerprint[] = [];
   const personal = entry.personalModelGatewayConfig;
@@ -99,7 +71,6 @@ function savedFingerprints(entry: GatewayEntry): SavedFingerprint[] {
       organizationId: personalId,
       baseUrlFingerprint: personalFingerprint,
     });
-  // A server that lists gateways reports every switched-on Personal one.
   if (personalId && listsGateways(entry))
     entry.personalModelGateways?.forEach((route, position) => {
       const fingerprint = gatewayUrlFingerprint(route.baseUrl);
@@ -134,11 +105,6 @@ function savedFingerprints(entry: GatewayEntry): SavedFingerprint[] {
   return fingerprints;
 }
 
-/**
- * The URL fingerprint `next` reports for an organization's gateway: a
- * string, `null` when it reports no such gateway, or `undefined` when it
- * cannot say (an older server). Without `gatewayId` it is the default's.
- */
 export function reportedGatewayFingerprint(
   next: GatewayEntry,
   organizationId: string,
@@ -149,19 +115,14 @@ export function reportedGatewayFingerprint(
     if (!config) return undefined;
     if (gatewayId !== undefined) {
       if (!listsGateways(next)) return undefined;
-      // A routed default without its list means the list was dropped as
-      // malformed: that says nothing about the other gateways.
       if (!next.personalModelGateways && next.personalModelGateway)
         return undefined;
-      // Missing means off or removed; the clear confirms which.
       const route = next.personalModelGateways?.find(
         (candidate) => candidate.gatewayId === gatewayId,
       );
       return route ? gatewayUrlFingerprint(route.baseUrl) : null;
     }
     if (!config.baseUrl) return null;
-    // Personal reports only its default, which changes when another gateway
-    // becomes the default; only "no gateway left" is a removal to act on.
     if (listsGateways(next)) return undefined;
     return gatewayUrlFingerprint(config.baseUrl);
   }
@@ -179,13 +140,6 @@ export function reportedGatewayFingerprint(
   );
 }
 
-/**
- * Keys this computer should delete when the account moves from `previous` to
- * `next`: for each gateway the account reports as removed or moved, the keys
- * saved for the URL it left. Turning a gateway off keeps its URL, and so its
- * keys. Only an observed move counts, so a key saved for a gateway that is
- * still being set up, before its URL reaches the account, is never deleted.
- */
 export function planStaleGatewayKeyCleanup(
   previous: GatewayEntry | null,
   next: GatewayEntry | null,
@@ -202,19 +156,12 @@ export function planStaleGatewayKeyCleanup(
     );
     if (reported === undefined || reported === saved.baseUrlFingerprint)
       continue;
-    // A Personal gateway gone from the switched-on list is off or removed;
-    // the slot reconciliation confirms which, with every key of it at once.
     if (saved.confirmRemoval && reported === null) continue;
     stale.push({ accountId, ...saved });
   }
   return stale;
 }
 
-/**
- * Personal gateways this computer holds keys for that `entry` doesn't list
- * switched on: each is off or removed, which its owner's list decides. Also
- * covers a gateway removed while off, which no account update shows.
- */
 export async function planPersonalGatewayKeyReconciliation(
   entry: GatewayEntry | null,
   heldGatewayIds: (
@@ -226,7 +173,6 @@ export async function planPersonalGatewayKeyReconciliation(
   const organizationId = normalizeUuid(entry?.personalOrganizationId);
   if (!entry || !accountId || !organizationId || !listsGateways(entry))
     return [];
-  // A dropped list says nothing about the other gateways.
   if (!entry.personalModelGateways && entry.personalModelGateway) return [];
   const switchedOn = new Set(
     (entry.personalModelGateways ?? []).flatMap((route) =>
@@ -245,7 +191,6 @@ export async function planPersonalGatewayKeyReconciliation(
     }));
 }
 
-/** The signed-in owner's Personal gateway list. A failed read throws. */
 async function readPersonalGatewayList(
   accountId: string,
 ): Promise<PersonalGatewayList> {
@@ -265,22 +210,77 @@ async function readPersonalGatewayList(
   );
 }
 
-/**
- * What a clear does with an endpoint: `cleared` deletes its keys; `kept` is
- * the owner's list keeping them (a removed gateway that is only switched
- * off, or a moved one back at the URL it left); `settled` keeps them without
- * the list saying anything of the gateway.
- */
-type StaleKeyClearOutcome = 'kept' | 'cleared' | 'settled';
+type StaleKeyClearOutcome = 'kept' | 'cleared' | 'settled' | 'blocked';
 
-/** What the owner's list says of this endpoint's keys; `clear` deletes them. */
+const MAX_BLOCKED_CLEAR_RETRIES = 3;
+
+function subscribeDaemonCatchUp(listener: () => void): () => void {
+  let live = true;
+  const stops: (() => void)[] = [];
+  void Promise.all([
+    import('../canopy-runtime/electron-daemon-model-gateway-custody-access'),
+    import('../canopy-cloud/daemon-account-provisioning'),
+  ]).then(
+    ([
+      { subscribeModelGatewayCustodyChanges },
+      { subscribeDaemonCloudAccountReconciled },
+    ]) => {
+      if (!live) return;
+      stops.push(
+        subscribeDaemonCloudAccountReconciled(listener),
+        subscribeModelGatewayCustodyChanges((event) => {
+          if (event.family !== 'local-model-gateway') listener();
+        }),
+      );
+    },
+    () => undefined,
+  );
+  return (): void => {
+    live = false;
+    for (const stop of stops.splice(0)) stop();
+  };
+}
+
+function staleIn(
+  current: GatewayEntry | null,
+  endpoint: StaleGatewayEndpoint,
+): boolean {
+  if (!current || current.account?.id.trim() !== endpoint.accountId)
+    return false;
+  if (endpoint.removedGateway) {
+    if (
+      normalizeUuid(current.personalOrganizationId) !== endpoint.organizationId
+    )
+      return true;
+    const routes = current.personalModelGateways?.length
+      ? current.personalModelGateways
+      : current.personalModelGateway
+        ? [current.personalModelGateway]
+        : [];
+    const removed = normalizeUuid(endpoint.gatewayId) ?? endpoint.gatewayId;
+    return !routes.some(
+      (route) =>
+        (normalizeUuid(route.gatewayId) ?? route.gatewayId) === removed,
+    );
+  }
+  const reported = reportedGatewayFingerprint(
+    current,
+    endpoint.organizationId,
+    endpoint.gatewayId,
+  );
+  return reported !== undefined && reported !== endpoint.baseUrlFingerprint;
+}
+
+async function staleNow(endpoint: StaleGatewayEndpoint): Promise<boolean> {
+  const read = await readCanopyCloudAccountWithStatus();
+  if (read.status !== 'ok') throw new Error('The account could not be read');
+  return staleIn(read.entry, endpoint);
+}
+
 function listVerdict(
   list: PersonalGatewayList,
   endpoint: StaleGatewayEndpoint,
 ): 'kept' | 'settled' | 'clear' {
-  // Another Personal organization now: this endpoint is no longer the
-  // owner's to judge, so it is settled without deleting anything. The list
-  // never confirmed the gateway off, so it isn't remembered as off.
   if (normalizeUuid(list.organizationId) !== endpoint.organizationId)
     return 'settled';
   const listed = list.gateways.find(
@@ -293,7 +293,6 @@ function listVerdict(
     : 'clear';
 }
 
-/** Clears an endpoint, unless the owner's list keeps or settles it. */
 async function clearStaleEndpoint(
   endpoint: StaleGatewayEndpoint,
   readList: (accountId: string) => Promise<PersonalGatewayList>,
@@ -302,9 +301,8 @@ async function clearStaleEndpoint(
     const verdict = listVerdict(await readList(endpoint.accountId), endpoint);
     if (verdict !== 'clear') return verdict;
   }
-  const { clearModelGatewayCredentialForRemovedGateway } =
-    await import('../ipc/settings');
-  await clearModelGatewayCredentialForRemovedGateway(
+  const { clearRemovedModelGatewayKeys } = await import('../ipc/settings');
+  const outcome = await clearRemovedModelGatewayKeys(
     endpoint.organizationId,
     endpoint.accountId,
     endpoint.removedGateway ? undefined : endpoint.baseUrlFingerprint,
@@ -315,24 +313,45 @@ async function clearStaleEndpoint(
           wasDefault: endpoint.wasDefault,
           ...(endpoint.removedGateway ? { removed: true } : {}),
         },
+    () => staleNow(endpoint),
   );
-  return 'cleared';
+  if (outcome === 'current') return 'settled';
+  return outcome === 'kept' && (await staleNow(endpoint))
+    ? 'blocked'
+    : 'cleared';
 }
 
 async function heldPersonalGatewayIds(
   accountId: string,
   organizationId: string,
 ): Promise<readonly string[]> {
-  const { listModelGatewayCredentialGatewayIds } =
-    await import('./model-gateway-credential-store');
-  return listModelGatewayCredentialGatewayIds(accountId, organizationId);
+  const { listModelGatewayCredentialGatewayIdsInDaemon } =
+    await import('../canopy-runtime/electron-daemon-model-gateway-custody-access');
+  return (
+    await listModelGatewayCredentialGatewayIdsInDaemon({
+      accountId,
+      organizationId,
+    })
+  ).gatewayIds;
 }
 
 async function claimLegacyKeys(entry: GatewayEntry | null): Promise<void> {
   if (!entry || !listsGateways(entry)) return;
-  const { claimLegacyModelGatewayCredentials } =
-    await import('./model-gateway-credential-store');
-  await claimLegacyModelGatewayCredentials(entry);
+  const accountId = entry.account?.id.trim();
+  if (!accountId) return;
+  const [
+    { claimLegacyModelGatewayCredentialsInDaemon },
+    { legacyClaimDefaults },
+  ] = await Promise.all([
+    import('../canopy-runtime/electron-daemon-model-gateway-custody-access'),
+    import('./model-gateway-credential-store'),
+  ]);
+  await claimLegacyModelGatewayCredentialsInDaemon({
+    expectedAccountId: accountId,
+    defaults: legacyClaimDefaults(entry).filter((named) =>
+      /^[a-f0-9]{64}$/.test(named.baseUrlFingerprint),
+    ),
+  });
 }
 
 async function initialEntry(): Promise<CanopyCloudAccountEntry | null> {
@@ -341,15 +360,6 @@ async function initialEntry(): Promise<CanopyCloudAccountEntry | null> {
   return read.status === 'ok' ? read.entry : null;
 }
 
-/**
- * Delete keys for gateways the account stops reporting at their saved URL,
- * whichever device or the web made the change. Compares each account update
- * with the one before it, starting from the stored account: the account cache
- * persists the last configuration it saw, so a change made while the app was
- * closed is seen at the first refresh. A clear that fails is tried again at
- * the next account update or confirmed refresh; the clear itself keeps the key
- * if the gateway has come back to that URL by then.
- */
 export function startModelGatewayStaleKeyCleanup(
   options: {
     readonly clear?: (
@@ -357,25 +367,23 @@ export function startModelGatewayStaleKeyCleanup(
       readList: (accountId: string) => Promise<PersonalGatewayList>,
     ) => Promise<StaleKeyClearOutcome>;
     readonly claim?: (entry: GatewayEntry | null) => Promise<void>;
-    /** The owner's Personal gateway list; read at most once per pass. */
     readonly readPersonalGatewayList?: (
       accountId: string,
     ) => Promise<PersonalGatewayList>;
-    /** Gateway ids this computer holds keys for under an owner. */
     readonly heldGatewayIds?: (
       accountId: string,
       organizationId: string,
     ) => Promise<readonly string[]>;
-    /** Runs after each pass, once its claims and clears have finished. */
     readonly onPassSettled?: () => void;
+    readonly subscribeCustodyChanges?: (listener: () => void) => () => void;
   } = {},
 ): () => void {
   const clear = options.clear ?? clearStaleEndpoint;
   const claim = options.claim ?? claimLegacyKeys;
   const readList = options.readPersonalGatewayList ?? readPersonalGatewayList;
   const held = options.heldGatewayIds ?? heldPersonalGatewayIds;
-  // Gateways the owner's list showed switched off, keys kept: checked once
-  // per launch, and again only after they are switched on (CAN-10012).
+  const subscribeCustody =
+    options.subscribeCustodyChanges ?? subscribeDaemonCatchUp;
   const keptOff = new Set<string>();
   const offKey = (accountId: string, gatewayId: string): string =>
     JSON.stringify([accountId, gatewayId]);
@@ -397,6 +405,7 @@ export function startModelGatewayStaleKeyCleanup(
     );
   };
   const pending = new Map<string, StaleGatewayEndpoint>();
+  const blockedRetries = new Map<string, number>();
   const endpointKey = (endpoint: StaleGatewayEndpoint): string =>
     JSON.stringify([
       endpoint.accountId,
@@ -405,12 +414,16 @@ export function startModelGatewayStaleKeyCleanup(
       endpoint.gatewayId ?? null,
       endpoint.removedGateway === true,
     ]);
+  const parked = (key: string): boolean =>
+    (blockedRetries.get(key) ?? 0) > MAX_BLOCKED_CLEAR_RETRIES;
+  let custodyWatch: (() => void) | null = null;
+  let custodyPassQueued = false;
+  let stopped = false;
   const attempt = async (
     endpoints: readonly StaleGatewayEndpoint[],
-    /** The signed-in account; another account's endpoints are dropped. */
     accountId: string | undefined,
+    confirmation = false,
   ): Promise<void> => {
-    // One list read serves every endpoint of this pass.
     const lists = new Map<string, Promise<PersonalGatewayList>>();
     const readOnce = (owner: string): Promise<PersonalGatewayList> => {
       const read = lists.get(owner) ?? readList(owner);
@@ -423,10 +436,18 @@ export function startModelGatewayStaleKeyCleanup(
     for (const [key, endpoint] of unique) {
       if (endpoint.accountId !== accountId) {
         pending.delete(key);
+        blockedRetries.delete(key);
         continue;
       }
+      if (confirmation && parked(key)) continue;
       try {
         const outcome = await clear(endpoint, readOnce);
+        if (outcome === 'blocked') {
+          blockedRetries.set(key, (blockedRetries.get(key) ?? 0) + 1);
+          pending.set(key, endpoint);
+          continue;
+        }
+        blockedRetries.delete(key);
         if (outcome === 'kept' && endpoint.removedGateway && endpoint.gatewayId)
           keptOff.add(offKey(endpoint.accountId, endpoint.gatewayId));
         pending.delete(key);
@@ -439,7 +460,30 @@ export function startModelGatewayStaleKeyCleanup(
         });
       }
     }
+    watchCustodyWhileParked();
   };
+  const retryParked = (): void => {
+    if (custodyPassQueued) return;
+    custodyPassQueued = true;
+    latest = latest.then(async (previous) => {
+      custodyPassQueued = false;
+      const endpoints = [...pending].flatMap(([key, endpoint]) =>
+        parked(key) ? [endpoint] : [],
+      );
+      if (endpoints.length === 0) return previous;
+      await attempt(endpoints, previous?.account?.id.trim());
+      return settled(previous);
+    });
+  };
+  function watchCustodyWhileParked(): void {
+    const any = [...pending.keys()].some(parked);
+    if (any && !custodyWatch && !stopped)
+      custodyWatch = subscribeCustody(retryParked);
+    else if (!any && custodyWatch) {
+      custodyWatch();
+      custodyWatch = null;
+    }
+  }
   const settled = <T>(value: T): T => {
     options.onPassSettled?.();
     return value;
@@ -447,7 +491,6 @@ export function startModelGatewayStaleKeyCleanup(
   let latest: Promise<GatewayEntry | null> = initialEntry()
     .then(async (entry) => {
       await claim(entry).catch(() => undefined);
-      // A gateway removed while the app was closed, or while it was off.
       await attempt(await reconcile(entry), entry?.account?.id.trim());
       return entry;
     })
@@ -455,9 +498,6 @@ export function startModelGatewayStaleKeyCleanup(
     .then(settled);
   const unsubscribeChanges = subscribeCanopyCloudAccountChanges((next) => {
     latest = latest.then(async (previous) => {
-      // Name the default on legacy keys while the earlier account still
-      // says which gateway it was, before a new default can take them; then
-      // file the keys by the current account, whose default may be new.
       await claim(previous).catch(() => undefined);
       await claim(next).catch(() => undefined);
       await attempt(
@@ -473,15 +513,22 @@ export function startModelGatewayStaleKeyCleanup(
   });
   const unsubscribeConfirmations = subscribeCanopyCloudAccountConfirmations(
     () => {
-      if (pending.size === 0) return;
+      if (![...pending.keys()].some((key) => !parked(key))) return;
       latest = latest.then(async (previous) => {
-        await attempt([...pending.values()], previous?.account?.id.trim());
+        await attempt(
+          [...pending.values()],
+          previous?.account?.id.trim(),
+          true,
+        );
         return settled(previous);
       });
     },
   );
   return (): void => {
+    stopped = true;
     unsubscribeChanges();
     unsubscribeConfirmations();
+    custodyWatch?.();
+    custodyWatch = null;
   };
 }

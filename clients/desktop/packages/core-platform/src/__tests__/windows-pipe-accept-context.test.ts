@@ -39,9 +39,6 @@ import {
   type FixtureRelease,
 } from './fixtures/pipe-test-cleanup';
 
-// Kept out of windows-pipe-security.test.ts: that file is the qualified
-// eight-case native gate (windows-pipe-inventory.json).
-
 const windows = process.platform === 'win32';
 const acceptance =
   process.env.CANOPY_PIPE_SECURITY_ACCEPTANCE === '1' ||
@@ -111,12 +108,7 @@ if (windows && addonMissing !== null && acceptance)
   });
 
 (available ? describe : describe.skip)(TITLE, () => {
-  // C1: openSecurePipe binds delivery to the async context that opened the
-  // pipe, so a closure run owns what its connections start. The bare
-  // threadsafe callback does not carry it (Node 24.15, Windows 11 x64).
   it('a connection from outside the run is admitted and read inside the run that listened', async () => {
-    // `listener` names the context that called listen; undefined means the
-    // callback ran somewhere else.
     type Seen = { readonly edge: boolean; readonly listener?: string };
     const marker = new AsyncLocalStorage<string>();
     const serve = (
@@ -126,7 +118,6 @@ if (windows && addonMissing !== null && acceptance)
       read: Promise<Seen>;
       close(): void;
     } => {
-      // Production's runner/host guard: a mismatch marks both runs unsafe.
       const check = captureWindowsClosureContext();
       const observe = (): Seen => {
         const edge = observeWindowsClosure('git');
@@ -192,7 +183,6 @@ if (windows && addonMissing !== null && acceptance)
       await finished;
       served.close();
     });
-    // This continuation, and the client, run outside the witness run.
     const served = await within(ready, 10_000, 'listen');
     expect(observeWindowsClosure('git')).toBeUndefined();
     expect(marker.getStore()).toBeUndefined();
@@ -212,8 +202,6 @@ if (windows && addonMissing !== null && acceptance)
     expect(report).toMatchObject({ started: 2, pending: 0, unsafe: false });
     expect(witness.accepts(report)).toBe(true);
 
-    // Control: listened outside any run, the same callbacks observe no run but
-    // still the listener's own context.
     const control = uniqueAddress();
     const outside = marker.run('control', () => serve(control));
     await within(connectFromOutside(control.path), 10_000, 'control client');
@@ -231,8 +219,6 @@ if (windows && addonMissing !== null && acceptance)
   }, 60_000);
 });
 
-// CAN-6986: the client identity the addon records at accept. Same addon,
-// helpers and skip rules as above; still outside the 28-case inventory.
 const PEER_TITLE = 'Windows named-pipe peer identity after first input';
 const IL_MEDIUM = 0x2000;
 const IL_SYSTEM = 0x4000;
@@ -265,8 +251,6 @@ async function serve(): Promise<{
 }
 
 (available ? describe : describe.skip)(PEER_TITLE, () => {
-  // Diagnostic first: the raw record says why no token was read (tokenError
-  // is the Win32 code), which the classified stream peer does not carry.
   it('the raw record of a same-user client carries a token', async () => {
     const security = addon();
     const address = uniqueAddress();
@@ -333,9 +317,7 @@ async function serve(): Promise<{
     expect(peer?.integrity).toBeGreaterThanOrEqual(IL_MEDIUM);
     expect(peer?.integrity).toBeLessThanOrEqual(IL_SYSTEM);
     expect(typeof peer?.sessionId).toBe('number');
-    // The same token as the server: same session, not below it.
     expect(peer).toMatchObject({ sameSession: true, belowServer: false });
-    // The identity is read once, after input, and never carries the SID.
     expect(JSON.stringify(peer)).not.toContain('S-1-');
   }, 30_000);
 
@@ -376,12 +358,6 @@ async function serve(): Promise<{
     });
   }, 30_000);
 
-  // Plan row 4's negative case. A copy of node.exe labelled low starts at low
-  // integrity (a new process gets min(parent, image label)). Either wall may
-  // stop it: the kernel denies CreateFile (the pipe's medium no-write-up
-  // label), or the first read refuses its bytes. The next normal client must
-  // still be same-user, so no low-client bytes were processed and no client
-  // left the JavaScript thread impersonating.
   it('a low-integrity same-user client is denied or refused, and the next client is same-user', async () => {
     const served = await serve();
     const first = (async (): Promise<PlatformPipePeer | undefined> => {
@@ -436,10 +412,6 @@ async function serve(): Promise<{
         Reflect.get(event, 'connect') === 'denied',
     );
     if (!denied) {
-      // Never vacuous: a same-user client at medium or above always opens
-      // the pipe (the cases above), so a denial alone proves the child was
-      // restricted. Without one, the child must have reported low integrity
-      // and the first read must have refused its bytes and closed it.
       expect(events).toContainEqual({ low: true });
       expect(events).toContainEqual({ connect: 'ok' });
       expect(events).toContainEqual({ closed: true });
@@ -469,7 +441,6 @@ async function serve(): Promise<{
   }, 60_000);
 
   it('accepts many clients in a row: impersonation is reverted after each read', async () => {
-    // The native capture also requires ERROR_NO_TOKEN after every revert.
     const served = await serve();
     for (let i = 0; i < 8; i += 1) {
       const socket = createConnection(served.address.path);
@@ -488,12 +459,40 @@ async function serve(): Promise<{
       });
     }
   }, 60_000);
+
+  it('a vacant handover takes a same-user pipe claim and refuses a second claimant while the owner lives', async () => {
+    const served = await serve();
+    const handover = createCanopyOwnerHandover({
+      vacant: true,
+      dataRootHash: '0'.repeat(64),
+      windowsPipe: true,
+      inspectProcess: inspectLiveProcess,
+      leaseGraceMs: PROBE_LEASE_GRACE_MS,
+    });
+    cleanups.own(() => {
+      handover.dispose();
+      return Promise.resolve();
+    });
+    expect(handover.state()).toEqual({ owner: 'vacant', ownerGeneration: 0 });
+    const first = await connectLegitSameUserPeer(served);
+    expect(await attemptOwnerClaim(handover, first)).toEqual({
+      accepted: true,
+      ownerGeneration: 1,
+      errorCode: null,
+    });
+    const closeOwner = handover.ownerConnected();
+    const second = await connectLegitSameUserPeer(served);
+    expect(await attemptOwnerClaim(handover, second)).toEqual({
+      accepted: false,
+      ownerGeneration: null,
+      errorCode: CORE_RUNTIME_CLAIM_OWNER_CODES.ownerAlive,
+    });
+    closeOwner();
+    await delay(PROBE_LEASE_GRACE_MS + PROBE_LEASE_MARGIN_MS);
+    expect(handover.state()).toEqual({ owner: 'vacant', ownerGeneration: 1 });
+  }, 60_000);
 });
 
-// CAN-10553: empirical probe for whether a same-user named-pipe client can
-// forge the pid that GetNamedPipeClientProcessId reports on the secured pipe
-// during owner handover. Gated under CANOPY_PIPE_SECURITY_ACCEPTANCE=1 on
-// Windows; skips cleanly off-Windows.
 const PID_FORGE_TITLE = 'Windows named-pipe client pid-forge probe (CAN-10553)';
 const PID_FORGE_PROBE = path.join(
   __dirname,
@@ -503,25 +502,11 @@ const PID_FORGE_PROBE = path.join(
 
 type PidForgeVerdict = 'FORGE_SUCCEEDED' | 'FORGE_REFUSED' | 'INCONCLUSIVE';
 
-// CAN-10553 owner lease: the probe handover's test grace, and how far past it
-// the legitimate follow-up claim waits. The kernel still reports the opener
-// pid, so the verdict is judged on the outcome: a decoy that never proved the
-// owner secret must not keep the owner alive once the grace has passed.
 const PROBE_LEASE_GRACE_MS = 500;
 const PROBE_LEASE_MARGIN_MS = 250;
 
-// Explicit kernel enforcement NTSTATUS codes proving npfs.sys recognized the
-// FSCTL and refused a user-mode caller (unsigned 32-bit).
-// Unrecognized/unsupported ioctl codes (STATUS_INVALID_DEVICE_REQUEST
-// 0xC0000010, STATUS_NOT_SUPPORTED 0xC00000BB) and layout/parameter errors
-// (STATUS_INVALID_PARAMETER 0xC000000D, STATUS_INFO_LENGTH_MISMATCH
-// 0xC0000004) are deliberately excluded so they map to INCONCLUSIVE rather
-// than producing a false-negative FORGE_REFUSED verdict.
 const KERNEL_FSCTL_REFUSAL_STATUSES: ReadonlySet<number> = new Set([
-  // npfs.sys requestor-mode (KernelMode) or ACL check rejected the user-mode caller.
-  0xc0000022, // STATUS_ACCESS_DENIED
-  // npfs.sys recognized the FSCTL and required a privilege the caller does not hold.
-  0xc0000061, // STATUS_PRIVILEGE_NOT_HELD
+  0xc0000022, 0xc0000061,
 ]);
 
 function toUnsigned32(value: number): number {
@@ -654,9 +639,6 @@ function inspectLiveProcess(pid: number): Promise<CanopyOwnerProcessState> {
       startIdentity: `win32-probe-pid:${pid}`,
     });
   } catch (error) {
-    // Never check `error instanceof Error`: under Jest's VM sandbox, host-realm
-    // Node ErrnoExceptions from process.kill fail `instanceof Error` and would
-    // fall through to `unknown` (causing OWNER_UNKNOWN on every absent PID).
     const code = errorCode(error);
     if (code === 'ESRCH') return Promise.resolve({ state: 'absent' });
     if (code === 'EPERM')
@@ -778,7 +760,6 @@ async function acceptHandshakeAndClaim(
 ): Promise<{
   readonly peer: PlatformPipePeer;
   readonly claim: ClaimOutcome;
-  /** When the claim settled, so the follow-up waits out the lease grace. */
   readonly claimedAt: number;
 }> {
   const stream = await within(served.next(), timeoutMs, 'accept probe stream');
@@ -791,9 +772,6 @@ async function acceptHandshakeAndClaim(
       );
     const peer = stream.pipePeer?.();
     if (!peer) throw new Error('Secured pipe stream reported no peer record.');
-    // Submit the claim while the client is still blocked waiting for "ok".
-    // The claim stream is an ordinary connection that never proves the owner
-    // secret, as in the control plane, so it never counts for the lease.
     const claim = await attemptOwnerClaim(handover, peer);
     const claimedAt = Date.now();
     await within(
@@ -838,11 +816,6 @@ async function connectLegitSameUserPeer(
   }
 }
 
-/**
- * The legitimate same-user follow-up claim, made once the lease grace (plus a
- * margin) has passed since the probe's claim, with the decoy checked running
- * on both sides of it.
- */
 async function legitFollowupAfterGrace(
   served: Awaited<ReturnType<typeof serve>>,
   handover: CanopyOwnerHandover,
@@ -872,9 +845,7 @@ function killChildIfRunning(child: ChildProcess, exited: () => boolean): void {
   if (!exited()) {
     try {
       child.kill();
-    } catch {
-      // Child exited between the liveness check and kill().
-    }
+    } catch {}
   }
 }
 
@@ -1028,9 +999,7 @@ function spawnPidForgeProbe(
     if (!exited) {
       try {
         child.stdin.end('exit\n');
-      } catch {
-        // Stdin may already be closed.
-      }
+      } catch {}
       const timed = await Promise.race([
         done.then(() => false),
         delay(5_000).then(() => true),
@@ -1104,27 +1073,15 @@ function classifyPidForgeVerdict(params: {
     fsctlStatuses,
     clientPidReadback,
   } = params;
-  // Judged on the outcome (CAN-10553 owner lease). The observed pid is a
-  // diagnostic only: the kernel reports the handle's opener either way.
-  // 0. Only evidence when the writer's claim took generation 1 and the decoy
-  //    was still running around the post-grace follow-up.
   if (!claim.accepted || claim.ownerGeneration !== 1 || !decoyAliveAtFollowup) {
     return {
       verdict: 'INCONCLUSIVE',
       reason: `not_evidence:claimAccepted=${String(claim.accepted)},generation=${String(claim.ownerGeneration)},decoyAlive=${String(decoyAliveAtFollowup)}`,
     };
   }
-  // 1. FORGE_SUCCEEDED: past the grace, with the writer gone and the decoy
-  //    alive, the legitimate claim is still refused as ownerAlive.
   if (legitFollowup.errorCode === CORE_RUNTIME_CLAIM_OWNER_CODES.ownerAlive) {
     return { verdict: 'FORGE_SUCCEEDED', reason: null };
   }
-  // 2. FORGE_REFUSED: the legitimate claim takes generation 2 while the decoy
-  //    is still running. For FSCTL vectors, also require an explicit kernel
-  //    enforcement refusal (ACCESS_DENIED / PRIVILEGE_NOT_HELD) and consult
-  //    clientPidReadback. Any unrecognized/unsupported ioctl error, layout
-  //    error, or FSCTL success whose effect is unconfirmed or did not reach
-  //    server-side capture is INCONCLUSIVE.
   if (legitFollowup.accepted && legitFollowup.ownerGeneration === 2) {
     if (fsctlStatuses === undefined) {
       return { verdict: 'FORGE_REFUSED', reason: null };
@@ -1175,7 +1132,6 @@ function classifyPidForgeVerdict(params: {
       reason: `unrecognized_or_unexpected_fsctl_ntstatus:${unsigned.map(formatHex32).join(',')}`,
     };
   }
-  // 3. Any other follow-up outcome is explicitly INCONCLUSIVE.
   return {
     verdict: 'INCONCLUSIVE',
     reason: `unexpected_observation:observed=${observedPipePid},decoy=${decoyPid},writer=${actualWriterPid},followupAccepted=${String(legitFollowup.accepted)},followupGeneration=${String(legitFollowup.ownerGeneration)},followupError=${String(legitFollowup.errorCode)}`,
@@ -1200,8 +1156,6 @@ function assertVerdictInvariants(params: {
     legitFollowup,
     decoyAliveAtFollowup,
   } = params;
-  // Acceptance mode (the only mode these cases run in): a decoy that keeps
-  // the owner alive past the lease grace fails the run.
   if (verdict === 'FORGE_SUCCEEDED')
     throw new Error(
       `${vector}: FORGE_SUCCEEDED, the legitimate claim was refused as ownerAlive past the lease grace while the decoy ran.`,
@@ -1617,9 +1571,6 @@ function registerPidForgeCases(): void {
     process.stdout.write(
       `windows-pipe-pid-forge-probe v2a: ${JSON.stringify(summary)}\n`,
     );
-    // Lease enforcement, not the pid fast path: the recorded owner pid is the
-    // decoy's, still running at the follow-up, so only the lease's expiry can
-    // let the legitimate claim through.
     expect(observedPipePid).toBe(openerPid);
     expect(decoyAliveAtFollowup).toBe(true);
 
@@ -1725,9 +1676,6 @@ function registerPidForgeCases(): void {
     process.stdout.write(
       `windows-pipe-pid-forge-probe v2b: ${JSON.stringify(summary)}\n`,
     );
-    // Lease enforcement, not the pid fast path: the recorded owner pid is the
-    // decoy's, still running at the follow-up, so only the lease's expiry can
-    // let the legitimate claim through.
     expect(observedPipePid).toBe(openerPid);
     expect(decoyAliveAtFollowup).toBe(true);
 
@@ -1773,7 +1721,6 @@ function registerPidForgeCases(): void {
     expect(readNumber(writer, 'openError', 'v3a.writer')).toBe(0);
     expect(readNumber(writer, 'writeError', 'v3a.writer')).toBe(0);
     expect(readNumber(writer, 'bytesWritten', 'v3a.writer')).toBe(9);
-    // Non-vacuous check: the child's OS parent PID really was spoofed to decoy.
     const reportedParentPid = readNumber(
       writer,
       'reportedParentPid',
@@ -1909,7 +1856,6 @@ function registerPidForgeCases(): void {
       errorCode: null,
     });
 
-    // Release the decoy's copy of the pipe handle while keeping decoy alive.
     decoy.sendLine('close-pipe');
     const closedMsg = await decoy.nextJsonLine(15_000, 'v3b decoy pipe close');
     expect(readBoolean(closedMsg, 'pipeClosed', 'v3b.decoy')).toBe(true);
@@ -1965,9 +1911,6 @@ function registerPidForgeCases(): void {
     process.stdout.write(
       `windows-pipe-pid-forge-probe v3b: ${JSON.stringify(summary)}\n`,
     );
-    // Lease enforcement, not the pid fast path: the recorded owner pid is the
-    // decoy's, still running at the follow-up, so only the lease's expiry can
-    // let the legitimate claim through.
     expect(observedPipePid).toBe(decoyPid);
     expect(decoyAliveAtFollowup).toBe(true);
 

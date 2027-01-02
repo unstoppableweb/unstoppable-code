@@ -1,5 +1,3 @@
-// Runs one SDK query() with every await bounded, then closes it and drains the
-// reader. `query` is injected so the driver is unit-testable without a provider.
 import { performance } from 'node:perf_hooks';
 
 const MAX_MESSAGES = 400;
@@ -18,19 +16,6 @@ function summarizeContent(content) {
   return { types, toolUses };
 }
 
-/**
- * @param {object} input
- * @param {(arg: { prompt: string, options: object }) => AsyncGenerator & { close(): void }} input.query
- * @param {string} input.prompt
- * @param {object} input.options SDK options (abortController and stderr are added here)
- * @param {number} input.timeoutMs hard bound for the whole query
- * @param {number} [input.drainMs] after the result message, time allowed for trailing traffic before close()
- * @param {() => Promise<{ pid: number, command: string }[]>} [input.findProcesses] polled right after spawn
- * @param {() => number} [input.now]
- * @param {{ settleMs: number } | null} [input.stopAfterInit] close the query this long after the init message (init-metadata-only arms)
- * @param {{ afterAssistantMessages: number, detail?: 'summary' | 'full', timeoutMs?: number } | null} [input.contextUsage]
- *   sample `getContextUsage` (window occupancy, NOT billed usage) after the Nth assistant message and at the result
- */
 export async function driveQuery({
   query,
   prompt,
@@ -113,9 +98,7 @@ export async function driveQuery({
     abortController.abort();
     try {
       q?.close();
-    } catch {
-      /* already closed */
-    }
+    } catch {}
   }, timeoutMs);
 
   let polling = true;
@@ -134,9 +117,7 @@ export async function driveQuery({
                 });
               timeline.spawnObservedAtMs ??= now();
             }
-          } catch {
-            /* process listing is best effort */
-          }
+          } catch {}
           if (timeline.spawnObservedAtMs !== null) break;
           await new Promise((resolve) => setTimeout(resolve, 60));
         }
@@ -158,8 +139,6 @@ export async function driveQuery({
       },
     });
     const iterator = q[Symbol.asyncIterator]();
-    // close()/abort() do not guarantee that a pending SDK next() settles.
-    // Do not await iterator.return() on expiry for the same reason.
     while (true) {
       const step = await Promise.race([iterator.next(), deadline]);
       if (step === expired || step.done) break;
@@ -178,9 +157,7 @@ export async function driveQuery({
           initCloseTimer = setTimeout(() => {
             try {
               q.close();
-            } catch {
-              /* already closed */
-            }
+            } catch {}
           }, stopAfterInit.settleMs);
       } else if (message.type === 'system') {
         systemMessages.push({
@@ -207,9 +184,7 @@ export async function driveQuery({
         drainTimer = setTimeout(() => {
           try {
             q.close();
-          } catch {
-            /* already closed */
-          }
+          } catch {}
         }, drainMs);
       }
       if (messages.length < MAX_MESSAGES) messages.push(entry);
@@ -224,13 +199,10 @@ export async function driveQuery({
     if (drainTimer) clearTimeout(drainTimer);
     if (initCloseTimer) clearTimeout(initCloseTimer);
     polling = false;
-    // Best-effort observations must also fit inside the query deadline.
     await Promise.race([Promise.all(pendingSamples), deadline]);
     try {
       q?.close();
-    } catch {
-      /* already closed */
-    }
+    } catch {}
     await Promise.race([poller, deadline]);
     clearTimeout(hardTimer);
     timeline.closedAtMs = now();
@@ -251,10 +223,6 @@ export async function driveQuery({
   };
 }
 
-/**
- * Window occupancy summary. `totalTokens` is the CLI's context estimate for the
- * next request; it is not the billed/cumulative usage reported on the result.
- */
 export function summarizeContextUsage(response) {
   if (!response || typeof response !== 'object')
     return { error: 'no response' };
@@ -282,7 +250,6 @@ export function summarizeContextUsage(response) {
   };
 }
 
-/** Elapsed milliseconds helpers for the report. */
 export function latencySummary(timeline, firstRequestAtMs) {
   const since = (value) =>
     value === null || value === undefined

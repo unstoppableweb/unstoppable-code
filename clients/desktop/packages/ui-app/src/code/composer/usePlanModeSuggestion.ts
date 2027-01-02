@@ -23,48 +23,26 @@ import {
 } from '../../suggestions/useSuggestionClaim';
 
 export interface UsePlanModeSuggestionOptions {
-  /** Null for an unsupported target, even within a supporting session. */
   suggestionsClaimApi?: SuggestionsClaimApi | null;
-  /** The composer's current draft text. Attachments do not contribute. */
   text: string;
-  /**
-   * Identifies the draft session: the composer and its conversation or
-   * target. A new key, an accepted send, or clearing the text starts a new
-   * session; editing the same draft does not.
-   */
   draftKey: string;
-  /** Effective enable target/provider; changes cancel stale activation without replacing the draft. */
   activationKey?: string;
   planMode: boolean;
-  /** The host's effective capability: Plan is offered in this composer. */
   planAvailable: boolean;
-  /** The provider exposes Plan only as a read-only mode. */
   planReadOnly: boolean;
-  /** Pipeline or terminal mode. */
   pipelineMode: boolean;
-  /** This is the active, visible composer. */
   active: boolean;
-  /** IME composition in progress. */
   composing: boolean;
-  /** Null while the host's persistence scope is not available. */
   store: PlanModeHintStore | null;
-  /**
-   * Turn plan mode on in this composer without touching the draft. Resolve
-   * whether it actually turned on, including asynchronous failure.
-   */
   onEnablePlanMode: () => boolean | Promise<boolean>;
-  /** Host telemetry, once per actual presentation. */
   onShown?: () => void;
-  /** Host telemetry, only after plan mode turned on. */
   onAccepted?: () => void;
   onDismissed?: () => void;
-  /** Return focus to the composer when an action removes the notice. */
   focusComposer?: () => void;
 }
 
 export interface PlanModeSuggestion {
   visible: boolean;
-  /** Plan mode is being turned on: further activation is disabled. */
   pending: boolean;
   accept: () => Promise<void>;
   dismiss: () => void;
@@ -73,19 +51,12 @@ export interface PlanModeSuggestion {
 interface DraftSession {
   key: string;
   scope: PlanModeHintStore | null;
-  /** Presented and then hidden: it does not reappear in this session. */
   done: boolean;
   presented: boolean;
 }
 
 const NO_STORE_SUBSCRIPTION = (): (() => void) => () => undefined;
 
-/**
- * Suggest plan mode for a long, multi-step draft (CAN-4008). Evaluates
- * after the debounce, at most once per draft session, and never intercepts
- * or delays sending. Retirement in any composer sharing the store hides it
- * everywhere.
- */
 export function usePlanModeSuggestion({
   suggestionsClaimApi,
   text,
@@ -133,9 +104,6 @@ export function usePlanModeSuggestion({
   });
   const activationAllowed =
     active && planAvailable && !planReadOnly && !pipelineMode && !composing;
-  // Hosts may project Plan optimistically before its acknowledgement. Keep
-  // this existing notice disabled through that request so rejection restores
-  // it; every other capability/visibility gate still hides it immediately.
   const awaitingActivation = pending && available && activationAllowed;
   const presentationGate = gate || awaitingActivation;
   const wantsTip =
@@ -144,20 +112,10 @@ export function usePlanModeSuggestion({
       session.current.scope !== store ||
       !session.current.done) &&
     isLongMultiStepPrompt(text);
-  // The shared suggestions slot (CAN-4343) is asked for only once this
-  // composer's own arbiter granted the tip, and the local slot only while the
-  // category is eligible, so neither gate waits on the other or reserves a
-  // slot for a hint that cannot show. Losing the shared slot retires the
-  // hint for the rest of this draft session (see below). Without a claim API
-  // (cloud, older Portal) the hint behaves as before.
   const sharedEligible = useSuggestionEligible(
     'plan-mode-hint',
     suggestionsClaimApi,
   );
-  // The composer's one-notice slot comes first (inside the local claim), the
-  // shared slot second. A hint the shared slot refuses lets go of the
-  // composer slot for the rest of this draft session, so it neither holds
-  // that slot with nothing on screen nor asks again in a loop.
   const [composerSlotReleasedFor, setComposerSlotReleasedFor] = useState<
     string | null
   >(null);
@@ -258,11 +216,6 @@ export function usePlanModeSuggestion({
       if (!tipAllowed) setVisible(false);
       return undefined;
     }
-    // Arbitration pauses presentation without retiring this draft session.
-    // A hidden hint is left alone: this runs on every keystroke, and even a
-    // same-value write schedules one more render after each key's own. Keys
-    // that arrive faster than those renders run stack them up until React
-    // stops the composer with #185 (CAN-6649).
     if (!tipAllowed) {
       if (visible) setVisible(false);
       return undefined;
@@ -339,7 +292,6 @@ export function usePlanModeSuggestion({
     activating.current = false;
     if (!mounted.current) return;
     setPending(false);
-    // A failed enable keeps the suggestion; a stale target never retires it.
     if (
       !enabled ||
       !isTipAllowed() ||
@@ -365,8 +317,6 @@ export function usePlanModeSuggestion({
     session.current.done = true;
     setVisible(false);
     void store?.getState().markDismissed();
-    // Dismissing the lesson also retires the category through the shared
-    // suggestions path, so every surface reading it agrees.
     dismissShared();
     callbacks.current.onDismissed?.();
     callbacks.current.focusComposer?.();

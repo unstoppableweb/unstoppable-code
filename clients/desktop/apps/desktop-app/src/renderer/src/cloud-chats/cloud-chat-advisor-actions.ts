@@ -4,6 +4,12 @@ import type {
   AppAdvisorActionError,
   AppAdvisorJson,
 } from '@canopy/desktop-shared/types';
+import { reportClientAppError } from '@canopy/desktop-instrumentation/client';
+import {
+  cloudChatsNeedAccount,
+  readCanopyCloudAccountPresence,
+  type CanopyCloudAccountPresence,
+} from '@/hooks/useCanopyCloudConnected';
 import { useFeatureFlagsStore } from '@/stores/featureFlagsStore';
 import { getSidebarScopingContext } from '@/components/sidebar/useSidebarScopingContext';
 import { webCoreScopeId } from '@/lib/chat-authority';
@@ -11,6 +17,7 @@ import { openCoworkWorkEntryFromSidebar } from '@/lib/openCoworkWorkEntryFromSid
 import {
   cloudCoworkStore,
   cloudProjectsForContext,
+  cloudProjectsLastListed,
 } from './useCloudCoworkSidebar';
 
 type AdvisorFailure = { ok: false; error: AppAdvisorActionError };
@@ -21,13 +28,28 @@ const unavailable = (message: string): AdvisorFailure => ({
   error: { code: 'surface_unavailable', message, retryable: true },
 });
 
-/**
- * CAN-5974: the cloud chats the sidebar shows, in the selected context, as
- * ids and titles. Answers from the window's store; never reads the web core.
- */
-function sidebarCloudChats():
-  | { ok: true; chats: readonly CloudChatListEntry[] }
-  | AdvisorFailure {
+async function offlineFailure(): Promise<AdvisorFailure> {
+  const listed = cloudProjectsForContext(
+    cloudProjectsLastListed(),
+    {},
+    getSidebarScopingContext(),
+  ).length;
+  const presence = await readCanopyCloudAccountPresence().catch(
+    (error: unknown): CanopyCloudAccountPresence => {
+      reportClientAppError(error);
+      return 'unknown';
+    },
+  );
+  return unavailable(
+    cloudChatsNeedAccount(presence, listed)
+      ? 'Cloud chats need an account. The member can log in from the account menu in the sidebar.'
+      : 'Cloud chats are offline. The member can reconnect from the sidebar.',
+  );
+}
+
+async function sidebarCloudChats(): Promise<
+  { ok: true; chats: readonly CloudChatListEntry[] } | AdvisorFailure
+> {
   if (
     !useFeatureFlagsStore
       .getState()
@@ -37,10 +59,7 @@ function sidebarCloudChats():
   const { status, projects, tasksByProject } = cloudCoworkStore.getState();
   if (status === 'disabled')
     return unavailable('Cloud chats are not loaded in the main window.');
-  if (status === 'offline')
-    return unavailable(
-      'Cloud chats are offline. The member can reconnect from the sidebar.',
-    );
+  if (status === 'offline') return offlineFailure();
   const chats = cloudProjectsForContext(
     projects,
     tasksByProject,
@@ -56,8 +75,8 @@ function sidebarCloudChats():
   return { ok: true, chats };
 }
 
-export function listCloudChatsForAdvisor(): AdvisorOutcome {
-  const listed = sidebarCloudChats();
+export async function listCloudChatsForAdvisor(): Promise<AdvisorOutcome> {
+  const listed = await sidebarCloudChats();
   if (!listed.ok) return listed;
   return {
     ok: true,
@@ -72,8 +91,10 @@ export function listCloudChatsForAdvisor(): AdvisorOutcome {
   };
 }
 
-export function openCloudChatForAdvisor(chatId: string): AdvisorOutcome {
-  const listed = sidebarCloudChats();
+export async function openCloudChatForAdvisor(
+  chatId: string,
+): Promise<AdvisorOutcome> {
+  const listed = await sidebarCloudChats();
   if (!listed.ok) return listed;
   const chat = listed.chats.find((each) => each.chatId === chatId);
   if (chat === undefined)

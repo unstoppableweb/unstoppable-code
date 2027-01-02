@@ -21,12 +21,6 @@ interface BrowserTransferRowProps {
   transfer: BrowserTransfer;
 }
 
-/**
- * One download or copy in the Files panel: name, progress while it runs,
- * status and size, and the actions its state allows. Cancel and Resume while
- * a download can still finish; Show in folder, Save a copy, and Attach to
- * chat once it has. A copy can only be cancelled while it runs.
- */
 export function BrowserTransferRow({
   browserId,
   transfer,
@@ -36,7 +30,6 @@ export function BrowserTransferRow({
   const [pending, setPending] = useState(false);
   const nameId = useId();
 
-  // A new state supersedes the outcome of the last command.
   useEffect(() => {
     setError(null);
   }, [transfer.status]);
@@ -55,9 +48,9 @@ export function BrowserTransferRow({
             setError(transferCommandErrorMessage(command, result.error?.code));
             return;
           }
-          // Staging reports its own outcome in a toast.
           if (command === 'attach' && result.attachPath)
             await stageBrowserDownload(
+              browserId,
               result.attachPath,
               transferName(transfer),
             );
@@ -146,7 +139,6 @@ export function BrowserTransferRow({
         {details}
       </div>
       {finishedDownload && (
-        // Their own line, so the name keeps its width in a narrow inspector.
         <div className="flex flex-wrap gap-1.5">
           <RowButton
             testId={`browser-transfer-show-${transfer.id}`}
@@ -198,7 +190,6 @@ function RowButton({
   onClick,
   children,
 }: RowButtonProps): JSX.Element {
-  // The accessible name is the visible label; the file name describes it.
   return (
     <Button
       variant="ghost"

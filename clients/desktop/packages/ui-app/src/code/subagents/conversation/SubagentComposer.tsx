@@ -65,30 +65,20 @@ import {
 } from '@canopy/ui-shared/components';
 
 export interface SubagentComposerProps {
-  /** Root chat whose tree owns this subagent. */
   readonly rootChatId: string;
-  /** Complete or partial root-chat subagent tree. */
   readonly tree: SubagentTree;
-  /** Selected subagent node. */
   readonly node: SubagentNode;
-  /** Host-derived capability gates for this shared composer. */
   readonly capabilities: SubagentViewerCapabilities;
-  /** Recipient order already memoized by the panel for this tree. */
   readonly recipients?: readonly SubagentRecipient[];
-  /** Root chat busy state shown by its recipient option. */
   readonly rootChatBusy?: boolean;
-  /** Deliver follow-up, steer, and interrupt operations to this managed node. */
   readonly onMessageSubagent?: (
     request: SubagentMessageRequest,
   ) => Promise<SubagentMessageResult>;
-  /** Interrupt a provider-native Claude or Codex subagent. */
   readonly onInterruptNative?: () => Promise<SubagentNativeInterruptResultType>;
-  /** Send to a parent/root recipient and open or focus that chat. */
   readonly onSendToRecipient?: (
     recipient: SubagentRecipient,
     text: string,
   ) => Promise<SubagentCommandResult>;
-  /** Inject a deterministic operation identifier generator in tests. */
   readonly createOperationId?: () => string;
 }
 
@@ -103,7 +93,6 @@ function queuedStateLabel(state: string): string | undefined {
   return undefined;
 }
 
-/** Composer, To picker and persistent local queue for one subagent chat. */
 export function SubagentComposer({
   rootChatId,
   tree,
@@ -149,9 +138,6 @@ export function SubagentComposer({
     [key],
   );
 
-  // A parent delegate is messaged through the delegation messaging the host
-  // gates with `messaging`; the root chat is the ordinary chat send and only
-  // needs `onSendToRecipient`.
   const otherRecipientSendable = useCallback(
     (recipient: SubagentRecipient): boolean =>
       recipient.kind !== 'self' &&
@@ -164,8 +150,6 @@ export function SubagentComposer({
   const canSelectRecipient = useCallback(
     (recipient: SubagentRecipient): boolean => {
       if (recipient.kind === 'self') {
-        // A native subagent takes no messages, but choosing it reaches
-        // Interrupt; its input stays disabled.
         return node.kind === 'managed'
           ? capabilities.messaging && onMessageSubagent !== undefined
           : capabilities.nativeInterrupt && onInterruptNative !== undefined;
@@ -247,8 +231,6 @@ export function SubagentComposer({
       )
         return;
       const store = useSubagentComposerStore.getState();
-      // One delivery at a time: a second Send before this one settles must
-      // not deliver the same message again.
       if (!store.beginOperation(key)) return;
       store.setError(key, null);
       const attachedText = withSubagentReference(
@@ -342,8 +324,6 @@ export function SubagentComposer({
     [send],
   );
 
-  // A native subagent takes no messages, so a kept draft (typed for another
-  // recipient) must not hide its only action.
   const interruptVisible =
     selfRecipient &&
     live &&
@@ -360,15 +340,12 @@ export function SubagentComposer({
   ) : selfRecipient ? (
     SUBAGENT_COMPOSER_SEND_LABEL
   ) : selectedRecipient ? (
-    // The tooltip names the recipient, so it stays out of session
-    // replay (CAN-9507).
     <span className={REPLAY_MASK_CLASS}>
       {subagentComposerSendAndOpenLabel(selectedRecipient.title)}
     </span>
   ) : (
     SUBAGENT_COMPOSER_SEND_LABEL
   );
-  // Self sends queue behind an in-flight command; other recipients wait.
   const buttonDisabled = interruptVisible
     ? !interruptEnabled
     : !canSendToSelected ||

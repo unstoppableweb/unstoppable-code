@@ -22,9 +22,3 @@ export function formatAskUserAnswers(answers: McpQuestionAnswer[]): string {
 export function appendSentAsMessageFallbackMarker(output: string): string {
   return `${output}${SENT_AS_MESSAGE_FALLBACK_SUFFIX}`;
 }
-
-export function stripSentAsMessageFallbackMarker(output: string): string {
-  return output.endsWith(SENT_AS_MESSAGE_FALLBACK_SUFFIX)
-    ? output.slice(0, -SENT_AS_MESSAGE_FALLBACK_SUFFIX.length)
-    : output;
-}

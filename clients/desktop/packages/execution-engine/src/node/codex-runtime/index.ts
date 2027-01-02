@@ -6,6 +6,12 @@ export * from './capability-store';
 export * from './capability-root';
 export * from './capability-fingerprint';
 export * from './dynamic-tool-fingerprint';
+export {
+  CodexConfinedWritesError,
+  type CodexConfinedWrites,
+  type EndCodexConfinedWrites,
+  type NoteCodexConfinedWrites,
+} from './confined-writes';
 export * from './host-hooks';
 export * from './http-mcp-proxy';
 export * from './mcp-secret-broker';
@@ -21,6 +27,7 @@ export * from './structured-turn';
 export * from './thread-config';
 export * from './thread-handle';
 export * from './thread-item-projection';
+export { CodexThreadPermissionsError } from './thread-opening';
 export * from './transport-errors';
 export type {
   AppServerRequestMethod,
@@ -48,3 +55,10 @@ export type {
   CodexManagedLogin,
   CodexLoginCompletion,
 } from './managed-auth';
+export {
+  type CheckCodexSettings,
+  type CodexSettingsAsk,
+  type CodexSettingsHooks,
+  CodexSettingsNotAgreedError,
+  openCodexOnceAgreed,
+} from './settings-check';

@@ -1,21 +1,9 @@
-/**
- * Main's wiring for adding a shared Bot (CAN-9527): the cloud reads, the
- * install gate, this computer's cached plugin catalog, the shared-ref
- * installer (CAN-9774) and Bot settings behind `import-shared-bot.ts`.
- * Loaded on first use, off the startup path.
- */
-import { createFilePendingImportStore } from '@canopy/core-runtime/node/bots';
-import { checkSharedBotDocumentInstallable } from '@canopy/pipeline-interop/shared-bot-installable';
-import { APP_ADVISOR_BOT_ID, type BotId } from '@canopy/protocol/chat-targets';
+import { APP_ADVISOR_BOT_ID } from '@canopy/protocol/chat-targets';
 import type { SharedBotSource } from '@canopy/protocol/bots/share-desktop';
 import { CanopyCloudClientError } from '../../canopy-cloud/client';
 import { readPersonCredential } from '../../canopy-cloud/person-credential';
 import { getPublicBotShareSnapshot } from '../../canopy-cloud/public-share-client';
-import { reportShareHandoffEvent } from '../../canopy-cloud/share-handoff-events';
-import { withCanopyCloudAccountFence } from '../../lib/canopy-cloud-account-store';
-import { writeStoreFileDurably } from '../../lib/durable-store-write';
-import { getBotImportsPendingFilePath } from '../../lib/paths';
-import { readBotSettingsForArchive, updateBotSettings } from '../bot-settings';
+import { readBotSettingsForArchive } from '../bot-settings';
 import { isBotsExperimentEnabled } from '../gate';
 import { validateAutomationCreateRequest } from '@canopy/desktop-shared/lib/automations';
 import type {
@@ -26,16 +14,15 @@ import { PERSON_WORKFLOW_ACTOR } from '@canopy/protocol/pipelines';
 import type {
   SharedBotRoutineCreate,
   SharedBotRoutineKey,
-} from './bot-routines-install';
-import { SHARED_WORKFLOW_OWNER } from './bot-workflow-routine-install';
+} from '@canopy/core-runtime/node/bots/share/routine-install';
+import {
+  SHARED_WORKFLOW_OWNER,
+  type SharedBotWorkflowRoutineDependencies,
+} from './bot-workflow-routine-install';
 import { readVisibleBots } from '../visibility';
 import { botShareClient } from './bot-share-client';
 import {
-  createSharedBotImporter,
   type FetchedSharedBot,
-  type PendingImportStore,
-  type SharedBotImportDependencies,
-  type SharedBotImporter,
   type SharedBotPluginsOnComputer,
   sharedBotCloudId,
 } from './import-shared-bot';
@@ -45,13 +32,6 @@ import {
 } from '@canopy/protocol/plugins';
 import type { SharedBotPluginOutcome } from '@canopy/protocol/bots/share-desktop';
 
-/**
- * CAN-9774 Rule M: the shared refs against the cached catalog only: the
- * marketplace cache as last refreshed and the installed skills (lock and
- * folders, with no hosted reads). Nothing is refreshed, added or written.
- * Unknown (null) when the skill lock is damaged or refused, or when a
- * plugin is shared and the marketplace catalog was never refreshed here.
- */
 export async function resolveSharedBotPluginsCacheOnly(
   refs: readonly ShareablePluginRef[],
 ): Promise<SharedBotPluginsOnComputer | null> {
@@ -97,24 +77,17 @@ export async function resolveSharedBotPluginsCacheOnly(
   };
 }
 
-/**
- * CAN-9774 Rule N: installs through the window's own install paths, keeping
- * a skill already in its folder. Never rejects: what didn't install is a
- * `failed` outcome.
- */
 export async function installSharedBotPlugins(
   refs: readonly ShareablePluginRef[],
   signal?: AbortSignal,
 ): Promise<readonly SharedBotPluginOutcome[]> {
   if (refs.length === 0) return [];
   if (signal?.aborted) {
-    return refs.map(
-      (ref): SharedBotPluginOutcome => ({
-        key: getShareablePluginRefKey(ref),
-        outcome: 'failed',
-        reason: 'install_failed',
-      }),
-    );
+    return refs.map((ref): SharedBotPluginOutcome => ({
+      key: getShareablePluginRefKey(ref),
+      outcome: 'failed',
+      reason: 'install_failed',
+    }));
   }
   const [prepare, handlers, plugins, skills, inventory, skillEvents] =
     await Promise.all([
@@ -126,13 +99,11 @@ export async function installSharedBotPlugins(
       import('../../skills/skill-change-events'),
     ]);
   if (signal?.aborted) {
-    return refs.map(
-      (ref): SharedBotPluginOutcome => ({
-        key: getShareablePluginRefKey(ref),
-        outcome: 'failed',
-        reason: 'install_failed',
-      }),
-    );
+    return refs.map((ref): SharedBotPluginOutcome => ({
+      key: getShareablePluginRefKey(ref),
+      outcome: 'failed',
+      reason: 'install_failed',
+    }));
   }
   const abortError = (): Error => new Error('Plugin installation cancelled.');
   const outcomes: readonly SharedBotPluginOutcome[] = await prepare
@@ -150,8 +121,6 @@ export async function installSharedBotPlugins(
             pluginName,
             sourceUrl,
             revision,
-            // The sharer chose the marketplace, and its manifest the
-            // address: hold it to the strict source rule (CAN-9924).
             remote: true,
           });
         },
@@ -169,16 +138,12 @@ export async function installSharedBotPlugins(
     .catch((error: unknown) =>
       error instanceof prepare.SharedRefInstallError
         ? error.outcomes
-        : refs.map(
-            (ref): SharedBotPluginOutcome => ({
-              key: getShareablePluginRefKey(ref),
-              outcome: 'failed',
-              reason: 'install_failed',
-            }),
-          ),
+        : refs.map((ref): SharedBotPluginOutcome => ({
+            key: getShareablePluginRefKey(ref),
+            outcome: 'failed',
+            reason: 'install_failed',
+          })),
     );
-  // Installed outside any window, as agent skill actions are: refresh the
-  // inventory and tell open windows, so Plugins and Skills list them.
   if (outcomes.some((row) => row.outcome === 'installed')) {
     inventory.refreshInvocableInventoryAfterMutation('bots:share:import');
     skillEvents.notifyRenderersSkillsChanged();
@@ -190,42 +155,13 @@ export async function currentPersonAccount(): Promise<string | null> {
   return (await readPersonCredential())?.account ?? null;
 }
 
-/**
- * Rule O and Rule I: the install beacon goes out with the credential of the
- * account the Add started as, and only while that account is signed in.
- * After a switch nothing is counted: the Bot and its access are unaffected.
- */
-const reportInstalled: SharedBotImportDependencies['reportInstalled'] = async ({
-  source,
-  audience,
-  account,
-}) => {
-  const credential = await readPersonCredential();
-  if (credential === null || credential.account !== account) return;
-  await reportShareHandoffEvent(
-    {
-      entity: 'bot',
-      // Rule K: the cloud Bot's one id, whichever link or audience.
-      externalId: sharedBotCloudId(source),
-      eventType: 'INSTALLED',
-      audience,
-    },
-    credential.context,
-  );
-};
-
 export async function fetchSharedBot(
   source: SharedBotSource,
 ): Promise<FetchedSharedBot> {
   if (source.kind === 'public') {
-    // CAN-9780: a public Bot is read only through its link. A request names
-    // it in `externalId`; a saved copy keeps it in `linkId` (a copy saved
-    // before then has only its Bot's id, which no longer opens it).
     const linkId = source.linkId ?? source.externalId;
     const snapshot = await getPublicBotShareSnapshot(linkId);
     return {
-      // Rule K: the snapshot names the Bot's id; the link it was read
-      // through is kept for its updates.
       source: { kind: 'public', externalId: snapshot.externalId, linkId },
       document: snapshot.bot,
       contentHash: snapshot.contentHash,
@@ -233,22 +169,17 @@ export async function fetchSharedBot(
       reader: null,
     };
   }
-  // Rule I: the credential captured here makes the read, and its account is
-  // the reader the importer checks; a switch meanwhile can't swap it.
   const credential = await readPersonCredential();
   if (credential === null)
     throw new CanopyCloudClientError(
       'missing-api-key',
       'Log in to read this shared Bot.',
     );
-  // A Team or Organization share names its creator, not a public profile.
   const detail = await botShareClient.get(
     source.sharedBotId,
     credential.context,
   );
   return {
-    // Rule K: the cloud reads a Team or Organization share by its Bot id
-    // only, so the link's id already is the canonical cloud Bot id.
     source,
     document: detail.bot,
     contentHash: detail.contentHash,
@@ -257,61 +188,6 @@ export async function fetchSharedBot(
   };
 }
 
-/** Rule P/R: `bot-imports-pending.json`, owner-only, one writer. */
-const pendingImports = createFilePendingImportStore({
-  filePath: getBotImportsPendingFilePath,
-  writeAtomically: writeStoreFileDurably,
-}) satisfies PendingImportStore;
-
-/**
- * Rule P: an archived Bot is not resumed. Its writes would throw, so the
- * import starts over under a new key instead of failing on every Add.
- */
-async function botResumable(botId: BotId): Promise<boolean> {
-  return (await readVisibleBots()).some(
-    (bot) => bot.botId === botId && bot.archive === undefined,
-  );
-}
-
-/**
- * Rule A: archived copies too, read with the archive-safe reader. A Bot
- * whose provenance can't be read rejects the whole check: it may be a copy.
- * The read is strict, so a malformed settings file or `installedFrom`
- * rejects too instead of reading as no provenance; a missing file is still
- * defaults.
- */
-export async function listInstalledFrom(): Promise<
-  Array<{ botId: BotId; source: SharedBotSource; archived: boolean }>
-> {
-  const copies: Array<{
-    botId: BotId;
-    source: SharedBotSource;
-    archived: boolean;
-  }> = [];
-  for (const bot of await readVisibleBots()) {
-    if (bot.kind !== 'custom' || bot.botId === APP_ADVISOR_BOT_ID) continue;
-    const { installedFrom } = await readBotSettingsForArchive(bot.botId, {
-      strictRead: true,
-      strictProvenance: true,
-    });
-    if (installedFrom !== null)
-      copies.push({
-        botId: bot.botId,
-        source: installedFrom.source,
-        archived: bot.archive !== undefined,
-      });
-  }
-  return copies;
-}
-
-/**
- * CAN-9818 rule D: the cloud Bots the Bots on this computer, live or
- * archived, already are: the one a copy was added from, and the one a Bot
- * was shared as from here, so its sharer is not suggested it back. Settings
- * that can't be read, or a malformed `installedFrom`, reject the read as in
- * `listInstalledFrom`; a malformed share record reads as not shared, as it
- * does everywhere else, so at worst the sharer sees their own suggestion.
- */
 export async function listCloudBotIdsHere(): Promise<string[]> {
   const ids: string[] = [];
   for (const bot of await readVisibleBots()) {
@@ -327,7 +203,6 @@ export async function listCloudBotIdsHere(): Promise<string[]> {
   return ids;
 }
 
-/** CAN-9550 slice 3: the routine an Add wrote under `key`, if any. */
 async function findSharedBotRoutine(key: SharedBotRoutineKey): Promise<{
   readonly routine: ScheduledActivity | undefined;
   readonly activities: readonly ScheduledActivity[];
@@ -344,118 +219,78 @@ async function findSharedBotRoutine(key: SharedBotRoutineKey): Promise<{
   };
 }
 
-/**
- * CAN-9550 slice 3: where a shared workflow routine's pipeline is written,
- * as the person, owned by Personal from its save (the routine's create
- * refuses a pipeline with another owner), with no approval stamp.
- */
-export const sharedWorkflowStores: SharedBotImportDependencies['workflowRoutines'] =
-  {
-    hasRoutine: async (key) =>
-      (await findSharedBotRoutine(key)).routine !== undefined,
-    readPipeline: async (pipelineId) => {
-      const [{ getStoredPipelineBySource }, { readUserPipelineMetadata }] =
-        await Promise.all([
-          import('../../pipelines/pipeline-service'),
-          import('../../pipelines/pipeline-local-metadata-store'),
-        ]);
-      // Owners that can't be read are no answer: never read as another owner.
-      const metadata = await readUserPipelineMetadata(pipelineId, 'ownership');
-      if (!metadata) throw new Error('Workflow owners are unreadable.');
-      const stored = getStoredPipelineBySource('user', pipelineId);
-      if (!stored.success || !stored.data) return null;
-      return {
-        rawContent: stored.data.rawContent,
-        owner: metadata.owner,
-      };
-    },
-    savePipeline: async ({ pipelineId, name, rawContent }) => {
-      const [
-        { parsePipelineText },
-        { saveUserPipeline },
-        { AUTOMATION_PIPELINE_CALLER },
-      ] = await Promise.all([
-        import('@canopy/execution-engine/pipelines/parse-pipeline'),
-        import('../../canopy-runtime/pipeline-definition-dispatch'),
-        import('../../automations/chat-automation-conversion'),
+export const sharedWorkflowStores: Omit<
+  SharedBotWorkflowRoutineDependencies,
+  'createRoutine'
+> = {
+  hasRoutine: async (key) =>
+    (await findSharedBotRoutine(key)).routine !== undefined,
+  readPipeline: async (pipelineId) => {
+    const [{ getStoredPipelineBySource }, { readUserPipelineMetadata }] =
+      await Promise.all([
+        import('../../pipelines/pipeline-service'),
+        import('../../pipelines/pipeline-local-metadata-store'),
       ]);
-      // Its outcome is read back by the installer, not taken from here.
-      await saveUserPipeline(
-        {
-          createId: pipelineId,
-          name,
-          description: '',
-          icon: '',
-          content: parsePipelineText(rawContent),
-          rawContent,
-          owner: { owner: SHARED_WORKFLOW_OWNER, agentAuthor: null },
-        },
-        AUTOMATION_PIPELINE_CALLER,
-        {
-          author: null,
-          owner: SHARED_WORKFLOW_OWNER,
-          provenance: { actor: PERSON_WORKFLOW_ACTOR, via: 'desktop' },
-        },
-      );
-    },
-    claimPipeline: async (key, pipelineId) => {
-      const { routine, activities } = await findSharedBotRoutine(key);
-      await claimSharedWorkflow(activities, routine, pipelineId);
-    },
-  };
+    const metadata = await readUserPipelineMetadata(pipelineId, 'ownership');
+    if (!metadata) throw new Error('Workflow owners are unreadable.');
+    const stored = getStoredPipelineBySource('user', pipelineId);
+    if (!stored.success || !stored.data) return null;
+    return {
+      rawContent: stored.data.rawContent,
+      owner: metadata.owner,
+    };
+  },
+  savePipeline: async ({ pipelineId, name, rawContent }) => {
+    const [
+      { parsePipelineText },
+      { saveUserPipeline },
+      { AUTOMATION_PIPELINE_CALLER },
+      { markUserPipelineInstalledCopy },
+    ] = await Promise.all([
+      import('@canopy/execution-engine/pipelines/parse-pipeline'),
+      import('../../canopy-runtime/pipeline-definition-dispatch'),
+      import('../../automations/chat-automation-conversion'),
+      import('../../pipelines/pipeline-local-metadata-store'),
+    ]);
+    if (!(await markUserPipelineInstalledCopy(pipelineId)))
+      throw new Error("A shared workflow couldn't be marked as installed.");
+    await saveUserPipeline(
+      {
+        createId: pipelineId,
+        name,
+        description: '',
+        icon: '',
+        content: parsePipelineText(rawContent),
+        rawContent,
+        owner: { owner: SHARED_WORKFLOW_OWNER, agentAuthor: null },
+      },
+      AUTOMATION_PIPELINE_CALLER,
+      {
+        author: null,
+        owner: SHARED_WORKFLOW_OWNER,
+        provenance: { actor: PERSON_WORKFLOW_ACTOR, via: 'desktop' },
+      },
+    );
+  },
+  claimPipeline: async (key, pipelineId) => {
+    const { routine, activities } = await findSharedBotRoutine(key);
+    await claimSharedWorkflow(activities, routine, pipelineId);
+  },
+};
 
-/** I6: `routine` claims `pipelineId` by the one claim rule, or it throws. */
 export async function claimSharedWorkflow(
   activities: readonly ScheduledActivity[],
   routine: ScheduledActivity | undefined,
   pipelineId: string,
 ): Promise<void> {
-  // Asked only once the routine exists: not finding it is no outcome.
   if (routine === undefined) throw new Error('No shared routine to claim.');
   const { claimPipelineForSchedule } =
     await import('../../automations/workflow-schedules');
-  // A marker write that didn't read back is no outcome: the next attempt
-  // claims again. The rule's own exclusions finish without one.
   if (
     (await claimPipelineForSchedule(activities, routine, pipelineId)) ===
     'failed'
   )
     throw new Error("The routine's claim on its workflow wasn't recorded.");
-}
-
-export function createMainSharedBotImporter(
-  person: Pick<
-    SharedBotImportDependencies,
-    'createBot' | 'readInstructions' | 'saveInstructions' | 'flushInstructions'
-  >,
-): SharedBotImporter {
-  return createSharedBotImporter({
-    isEnabled: isBotsExperimentEnabled,
-    currentAccount: currentPersonAccount,
-    withAccountFence: withCanopyCloudAccountFence,
-    pendingImports,
-    botResumable,
-    fetch: fetchSharedBot,
-    // The one install gate (CAN-9523): every inspect, Add and changed
-    // re-read goes through `load`, which calls it.
-    checkInstallable: checkSharedBotDocumentInstallable,
-    listInstalledFrom,
-    ...person,
-    // Durable (file and folder synced): the pending import is removed only
-    // after provenance is on disk, so a power failure can't lose both.
-    updateSettings: (botId, patch) =>
-      updateBotSettings(botId, patch, { durable: true }),
-    createRoutine: createSharedBotRoutine,
-    workflowRoutines: sharedWorkflowStores,
-    reportInstalled,
-    now: () => new Date(),
-    resolvePlugins: resolveSharedBotPluginsCacheOnly,
-    recordSharedRefs: async (refs) =>
-      (await import('../../plugins/plugin-service')).recordSharedPluginRefs(
-        refs,
-      ),
-    installPlugins: installSharedBotPlugins,
-  });
 }
 
 function isValidatedAutomationCreateRequest(
@@ -464,11 +299,6 @@ function isValidatedAutomationCreateRequest(
   return validateAutomationCreateRequest(value) === null;
 }
 
-/**
- * Validates a wire routine create request from `core-daemon`
- * (`owner.bots.shareImport.createRoutine`) before passing it to
- * `createSharedBotRoutine`.
- */
 export async function createSharedBotRoutineFromWire(
   rawRequest: unknown,
   key: SharedBotRoutineKey,
@@ -479,28 +309,18 @@ export async function createSharedBotRoutineFromWire(
   return createSharedBotRoutine(rawRequest, key, signal);
 }
 
-/**
- * CAN-9833: one routine of an Add, saved as the person (no agent author),
- * off and held under its key; Bots in Labs is checked again inside the
- * queued write. CAN-9819: with `key.turnOn` (the person's consent) it is
- * saved on and not held, then converted as the form's create does.
- */
 export async function createSharedBotRoutine(
   request: AutomationCreateRequest,
   key: SharedBotRoutineKey,
   signal?: AbortSignal,
 ): Promise<SharedBotRoutineCreate> {
   if (signal?.aborted) return 'refused';
-  // Loaded on use, as the other Bot hosts do: the service's module graph
-  // imports this one's.
   const { getAutomationsService } = await import('../../automations/service');
   if (signal?.aborted) return 'refused';
   let labsOff = false;
   const created = await getAutomationsService().create(request, {
     agentAuthor: null,
     sharedBotImport: key,
-    // Inside the service's queued write: abort/withdrawal or Bots off refuses
-    // before committing.
     authorize: () => {
       if (signal?.aborted) return Promise.resolve(false);
       labsOff = !isBotsExperimentEnabled();
@@ -511,7 +331,6 @@ export async function createSharedBotRoutine(
   if (key.turnOn === true && !signal?.aborted) {
     const { convertCreatedSharedBotRoutine } =
       await import('../../automations/chat-automation-save');
-    // A failed conversion keeps the saved routine, as the form's does.
     await convertCreatedSharedBotRoutine(created);
   }
   return 'saved';

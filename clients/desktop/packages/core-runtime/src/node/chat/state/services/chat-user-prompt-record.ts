@@ -3,16 +3,34 @@ import type {
   ChatSendMessageRequest,
   PersistedChatMessage,
 } from '@canopy/agent-transcript/chat-state/types';
+import { isRootUserTurnBoundary } from '@canopy/agent-transcript/lib/turn-boundary';
+import { USAGE_LIMIT_RESUME_CONTINUE_PROMPT } from '@canopy/agent-transcript/lib/usage-limit-resume-prompt';
+import { FAILED_TURN_RETRY_PREFIX } from '@canopy/protocol/remote-control';
 import { readAutoResumeMetadata } from '@canopy/protocol/remote-control/shell';
 import { chatAgentSent } from '@canopy/protocol/remote-control/shell/external-agent-sender';
 import { unionStoredBotModeOrigins } from '@canopy/protocol/bots/bot-mode-origins';
+import { isUnrecordedSender } from './chat-input-bot-origins';
 
-/** The sha256 of a text, as a stored body reference records it. */
 export function textDigest(text: string): string {
   return createHash('sha256').update(text).digest('hex');
 }
 
-/** The request fields a stored user prompt is built from. */
+export function shouldCancelSplitRefusedPrompt(
+  messages: readonly PersistedChatMessage[],
+  messageId: string,
+): boolean {
+  const prompt = messages.find(
+    (message) => message.id === messageId && message.role === 'user',
+  );
+  if (!prompt) return false;
+  if (prompt.userMessageSource !== 'hook') return true;
+  const first = messages[0];
+  const banner = first?.role === 'system' ? first.blocks[0]?.type : undefined;
+  return (
+    banner === 'builtin_gh_chat_info' || banner === 'rebase_resolution_info'
+  );
+}
+
 export type UserPromptSource = Pick<
   ChatSendMessageRequest,
   'userMessageId' | 'text'
@@ -24,6 +42,7 @@ export type UserPromptSource = Pick<
       | 'agentSent'
       | 'agentSenderProvenance'
       | 'botModeOrigins'
+      | 'botModeOriginsUnrecorded'
       | 'remoteInput'
       | 'fileReferences'
       | 'attachmentPaths'
@@ -32,39 +51,156 @@ export type UserPromptSource = Pick<
       | 'initiationSource'
       | 'watcherFired'
       | 'contextProjectId'
+      | 'writtenByPerson'
     >
   >;
 
-/**
- * The Bot mode origins an input carried (CAN-10162 C2a), kept on its message
- * for an input without an input-delivery row: an agent's request's set, the
- * set main gives an automation run's native send, and the set of the turn
- * that armed a watcher delivery or a fork's first message (C3). A garbled set is kept
- * as the floor marker, never dropped.
- */
-function agentBotModeOrigins(
-  command: UserPromptSource,
-): Pick<PersistedChatMessage, 'botModeOrigins'> {
+type RowBotRecord = Pick<
+  PersistedChatMessage,
+  'botModeOrigins' | 'botModeOriginsUnrecorded'
+>;
+
+export function rowBotRecord(
+  {
+    agentSenderProvenance: provenance,
+    botModeOriginsUnrecorded,
+  }: {
+    readonly agentSenderProvenance?: unknown;
+    readonly botModeOriginsUnrecorded?: true;
+  },
+  ...stored: readonly unknown[]
+): RowBotRecord {
+  const botModeOrigins = unionStoredBotModeOrigins(
+    typeof provenance === 'object' && provenance !== null
+      ? Reflect.get(provenance, 'botModeOrigins')
+      : undefined,
+    ...stored,
+  );
+  if (botModeOriginsUnrecorded && !botModeOrigins?.length)
+    return { botModeOriginsUnrecorded };
+  if (botModeOrigins !== undefined) return { botModeOrigins };
+  return isUnrecordedSender(provenance)
+    ? { botModeOriginsUnrecorded: true }
+    : {};
+}
+
+export function mergedBotRecord(
+  existing: RowBotRecord,
+  candidate: RowBotRecord,
+): RowBotRecord {
+  const { botModeOrigins } = candidate;
+  if (
+    existing.botModeOriginsUnrecorded &&
+    (botModeOrigins === undefined || botModeOrigins.length === 0)
+  )
+    return { botModeOriginsUnrecorded: true };
+  const union = unionStoredBotModeOrigins(
+    existing.botModeOrigins,
+    botModeOrigins,
+  );
+  if (union !== undefined) return { botModeOrigins: union };
+  return candidate.botModeOriginsUnrecorded
+    ? { botModeOriginsUnrecorded: true }
+    : {};
+}
+
+function agentBotModeOrigins(command: UserPromptSource): RowBotRecord {
   const provenance: unknown =
     'agentSent' in command &&
     chatAgentSent(command.agentSent) &&
     'agentSenderProvenance' in command
       ? command.agentSenderProvenance
       : undefined;
-  const botModeOrigins = unionStoredBotModeOrigins(
-    typeof provenance === 'object' && provenance !== null
-      ? Reflect.get(provenance, 'botModeOrigins')
-      : undefined,
+  return rowBotRecord(
+    {
+      agentSenderProvenance: provenance,
+      botModeOriginsUnrecorded: command.botModeOriginsUnrecorded,
+    },
     'botModeOrigins' in command ? command.botModeOrigins : undefined,
   );
-  return botModeOrigins === undefined ? {} : { botModeOrigins };
 }
 
-/**
- * The one persisted record of a user prompt: every writer (a send, a queue
- * edit, a Bot dispatch) stores the same record for the same request, so a
- * same-id replay can be compared with what the chat shows (CAN-8459).
- */
+const messageText = (message: PersistedChatMessage): string =>
+  message.blocks
+    .flatMap((block) => (block.type === 'text' ? [block.text] : []))
+    .join('\n')
+    .trim();
+
+const holdsOnlyToolResults = (message: PersistedChatMessage): boolean =>
+  message.blocks.length > 0 &&
+  message.blocks.every((block) => block.type === 'tool_result');
+
+function lastTurnWrittenByPerson(
+  messages: readonly PersistedChatMessage[],
+  text: string,
+  delegateSent: (messageId: string) => boolean,
+): boolean {
+  const inputs = messages.filter(
+    (message) =>
+      message.role === 'user' &&
+      !message.parentBlockId &&
+      !message.parentToolUseId &&
+      !holdsOnlyToolResults(message),
+  );
+  const said = inputs[inputs.map(messageText).lastIndexOf(text)];
+  if (
+    said &&
+    text !== USAGE_LIMIT_RESUME_CONTINUE_PROMPT &&
+    said.userMessageSource !== 'auto_resume' &&
+    said.writtenByPerson !== true
+  )
+    return false;
+  const seen = new Set<string>();
+  let last = inputs.length - 1;
+  for (;;) {
+    const start = inputs
+      .slice(0, last + 1)
+      .map(isRootUserTurnBoundary)
+      .lastIndexOf(true);
+    const root = inputs[start];
+    if (!root || root.hidden || seen.has(root.id)) return false;
+    seen.add(root.id);
+    const resumes = root.userMessageSource === 'auto_resume';
+    if (
+      !inputs
+        .slice(resumes ? start + 1 : start, last + 1)
+        .every(
+          (message) =>
+            message.writtenByPerson === true ||
+            (message.id !== root.id && delegateSent(message.id)),
+        )
+    )
+      return false;
+    if (!resumes) return true;
+    const resumed = readAutoResumeMetadata(
+      root.autoResume,
+    )?.resumesUserMessageId;
+    last = inputs.findIndex((message) => message.id === resumed);
+    if (last < 0) return false;
+  }
+}
+
+export function sentAsWrittenByPerson(
+  messages: readonly PersistedChatMessage[],
+  send: UserPromptSource,
+  delegateSent: (messageId: string) => boolean = () => false,
+): boolean {
+  const { initiationSource } = send;
+  if (
+    send.autoResume !== undefined ||
+    send.agentSent !== undefined ||
+    send.agentSenderProvenance !== undefined ||
+    send.watcherFired !== undefined ||
+    (initiationSource !== undefined &&
+      initiationSource !== 'user' &&
+      initiationSource !== 'portal')
+  )
+    return false;
+  return send.userMessageId.startsWith(`${FAILED_TURN_RETRY_PREFIX}-`)
+    ? lastTurnWrittenByPerson(messages, send.text.trim(), delegateSent)
+    : send.writtenByPerson === true || send.remoteInput === true;
+}
+
 export function buildUserMessage(
   command: UserPromptSource,
   timestamp: number,
@@ -72,20 +208,23 @@ export function buildUserMessage(
   const autoResume = readAutoResumeMetadata(
     'autoResume' in command ? command.autoResume : undefined,
   );
+  const userMessageSource = autoResume
+    ? 'auto_resume'
+    : 'agentSent' in command && chatAgentSent(command.agentSent)
+      ? 'agent'
+      : 'watcherFired' in command && command.watcherFired
+        ? 'watcher'
+        : 'initiationSource' in command && command.initiationSource === 'hook'
+          ? 'hook'
+          : 'human';
   return {
     id: command.userMessageId,
     role: 'user',
-    // A message an external MCP agent sent stays the person's own.
     ...(autoResume ? { autoResume } : {}),
-    userMessageSource: autoResume
-      ? 'auto_resume'
-      : 'agentSent' in command && chatAgentSent(command.agentSent)
-        ? 'agent'
-        : 'watcherFired' in command && command.watcherFired
-          ? 'watcher'
-          : 'initiationSource' in command && command.initiationSource === 'hook'
-            ? 'hook'
-            : 'human',
+    userMessageSource,
+    ...(command.writtenByPerson === true && userMessageSource === 'human'
+      ? { writtenByPerson: true }
+      : {}),
     ...('agentSent' in command && command.agentSent
       ? { agentSent: command.agentSent }
       : {}),

@@ -1,3 +1,10 @@
+import { WorkingBranch } from '@canopy/ui-app';
+import {
+  ActivityCardItem,
+  ActivityCardShowMore,
+  ActivityCardIconAction,
+} from '@canopy/ui-shared/components';
+import { ChevronDownIcon } from '@canopy/ui-shared/icons/AppIcons';
 import { BaseBranchOptions } from '../worktree/BaseBranchOptions';
 import { ControlButton } from '@canopy/ui-shared/components';
 import { Surface } from '@canopy/ui-shared/components';
@@ -21,8 +28,10 @@ import {
   useMemo,
   useRef,
   useState,
+  type ComponentProps,
   type JSX,
   type ReactElement,
+  type ReactNode,
   type RefObject,
 } from 'react';
 import { useShallow } from 'zustand/shallow';
@@ -139,10 +148,6 @@ import { PrMergeMultiRepoModal } from './PrMergeMultiRepoModal';
 import { POSTHOG_REPLAY_MASK_CLASS } from '@canopy/desktop-instrumentation/posthog-replay-privacy';
 import { useWorktreeEffective } from '@/hooks/useWorktreeEffective';
 
-// ---------------------------------------------------------------------------
-// Helper functions
-// ---------------------------------------------------------------------------
-
 function resolveBaseBranchLabel(
   isMultiRepo: boolean,
   baseBranch: string | null | undefined,
@@ -190,19 +195,6 @@ interface PendingPrBaseUpdate {
   targetBaseBranch: string;
 }
 
-/**
- * A base-branch mismatch split by whether the worktree has an *explicitly
- * persisted* tracked base branch.
- *
- * `conflicting` drifts are the ones the user chose (or a main-process
- * retarget wrote) and that now disagree with the PR — those keep the warning
- * and the confirmation modal, because silently overwriting a deliberate
- * choice is not ours to make.
- *
- * `adoptable` drifts have no persisted tracked value at all: the displayed
- * base is a derived guess (repo default / `main` fallback). The PR itself is
- * the better answer, so the bar adopts it automatically instead of nagging.
- */
 interface BaseBranchDriftPartition {
   conflicting: BaseBranchDrift[];
   adoptable: BaseBranchDrift[];
@@ -225,11 +217,6 @@ function hasExplicitTrackedBase(
   return typeof tracked === 'string' && tracked.trim().length > 0;
 }
 
-/**
- * False while a user-approved PR-base update is still settling: the local base
- * already moved to the new target and GitHub has not caught up yet, so the
- * "mismatch" is the update in flight, not real drift.
- */
 function isBaseBranchDriftLive(
   drift: BaseBranchDrift,
   pendingPrBaseUpdate: PendingPrBaseUpdate | null,
@@ -258,9 +245,6 @@ function resolveBaseBranchDrifts({
   isMultiRepo: boolean;
   baseBranch: string | null | undefined;
   repoBranches: RepoBranchInfo[] | undefined;
-  // The *raw persisted* values, not the derived `baseBranches[key]` the bar
-  // displays. The derived value already folded in the repo-default/`main`
-  // fallback, so it cannot tell "never set" from "explicitly set to main".
   trackedBaseBranch: string | null | undefined;
   trackedRepoBaseBranches: Record<string, string> | undefined;
 }): BaseBranchDriftPartition {
@@ -316,7 +300,6 @@ function resolveBaseBranchDrifts({
   return { conflicting, adoptable };
 }
 
-/** Header pill name for a worktree still on its generated default branch. */
 const NEW_BRANCH_DISPLAY_NAME = 'New branch';
 
 function resolveBranchLabel(
@@ -353,10 +336,6 @@ function resolveBranchLabel(
   };
 }
 
-// ---------------------------------------------------------------------------
-// Hover card – shows branch → base per repo (multi-repo)
-// ---------------------------------------------------------------------------
-
 function RepoBranchesCard({
   repoBranches,
 }: {
@@ -364,7 +343,7 @@ function RepoBranchesCard({
 }): JSX.Element {
   return (
     <div className="flex flex-col gap-1.5 min-w-60 max-w-120">
-      <div className="text-3xs font-semibold fg-secondary">Repo branches</div>
+      <div className="text-3xs font-medium fg-secondary">Repo branches</div>
       <Stack gap="tight">
         {repoBranches.map((rb) => (
           <div
@@ -390,15 +369,10 @@ function RepoBranchesCard({
   );
 }
 
-/** The `contents` trigger wrapper has no box, so the card follows the label. */
 function branchLabelInsideTrigger(trigger: HTMLElement): Element | null {
   return trigger.firstElementChild;
 }
 
-/**
- * The multi-repo branch label's hover card: each repo's branch and base.
- * `contents` keeps the label's own box, so it still truncates in the bar.
- */
 function RepoBranchesHoverCard({
   repoBranches,
   children,
@@ -421,10 +395,6 @@ function RepoBranchesHoverCard({
   );
 }
 
-// ---------------------------------------------------------------------------
-// Popover – shows per-repo PR link + check status (multi-repo "X PRs" hover)
-// ---------------------------------------------------------------------------
-
 function toPrBadgeTooltipStatus(status: PrStatusData): WorktreeRowPrStatus {
   return {
     state: status.state,
@@ -442,14 +412,9 @@ function toPrBadgeTooltipStatus(status: PrStatusData): WorktreeRowPrStatus {
   };
 }
 
-/**
- * Fix, Resolve conflicts and Triage start agent chats on desktop: read from
- * the host's capabilities like other renderer gates outside the provider.
- */
 const DESKTOP_PR_AGENT_HELPERS =
   ipcCanopyClient.capabilities.worktreePrAgentHelpers === true;
 
-/** One PR as the shared header actions read it (REG-3025). */
 function toHeaderPr(
   status: PrStatusData,
   mergeRoute: PrMergeRoute,
@@ -474,16 +439,6 @@ function toHeaderPr(
   };
 }
 
-// ---------------------------------------------------------------------------
-// Base branch dropdown (portal-based, for single-repo)
-// ---------------------------------------------------------------------------
-
-/**
- * Stale-while-revalidate cache for the base-branch picker: reopening the
- * dropdown paints the previous list instantly while a fresh fetch replaces
- * it in the background, so the "Loading..." state only appears on the very
- * first open per worktree.
- */
 const branchListCache = new Map<string, BranchEntry[]>();
 
 function BaseBranchDropdownPortal({
@@ -575,10 +530,6 @@ function BaseBranchDropdownPortal({
   );
 }
 
-// ---------------------------------------------------------------------------
-// PR base branch update confirmation dialog
-// ---------------------------------------------------------------------------
-
 function UpdatePrBaseConfirmation({
   newBaseBranch,
   onConfirm,
@@ -608,11 +559,22 @@ function UpdatePrBaseConfirmation({
   );
 }
 
-// ---------------------------------------------------------------------------
-// Constants
-// ---------------------------------------------------------------------------
-
 interface PrStatusBarProps {
+  renderWorkspace?: (parts: {
+    projectSettings: ReactNode;
+    branchControl: ReactNode;
+    baseBranch?: {
+      label: ReactNode;
+      accessory: ReactNode;
+      onClick?: () => void;
+      triggerRef?: RefObject<HTMLButtonElement | null>;
+      expanded?: boolean;
+    };
+    pullRequestActions: ReactNode;
+    gitActions: ReactNode;
+    branch: string;
+    branches?: readonly RepoBranchInfo[];
+  }) => ReactNode;
   projectId: string;
   worktreeId: string;
   viewModeReady: boolean;
@@ -624,51 +586,12 @@ function repoHasOpenPr(repo: WorktreePrStatus['repos'][number]): boolean {
   return repo.status?.state === 'open' || repo.status?.state === 'draft';
 }
 
-/**
- * Breadcrumb label sizing.
- *
- * These were capped at a fixed FRACTION of the bar (`max-w-[25cqw]`, or
- * `50cqw` without PR actions), so a label truncated whether or not the room
- * was needed: measured at a 1600px window, the branch name was cut 4px short
- * while 533px of the row sat unused. The cap is gone — labels now take their
- * natural width and truncate only under real pressure, because `min-w-0`
- * lets them shrink below content.
- *
- * The breadcrumb must NOT be `flex-1`: it carries the row's `mr-auto`, and
- * auto margins absorb positive free space BEFORE `flex-grow` is distributed,
- * so a `flex-basis: 0` breadcrumb would collapse to nothing. Natural width
- * plus `min-w-0` gives the wanted behavior on both sides.
- */
 const BRANCH_LABEL = 'min-w-0 truncate';
 
-/**
- * The base branch yields space several times faster than the branch itself:
- * under pressure the worktree's own branch is the identifier worth keeping
- * legible.
- *
- * It keeps a small FLOOR so it degrades to an ellipsis instead of vanishing:
- * with `min-w-0` it collapsed to its 16px padding — zero characters — while
- * the chevron separator stayed, leaving an arrow pointing at nothing. The
- * branch pill itself still carries no min-width (a floor padded a short name
- * like `work` out past its label).
- */
 const BASE_BRANCH_ITEM = 'min-w-14';
 
-/**
- * Chevron + base branch travel together: hiding the label alone would strand
- * the separator. Below this width the pair drops entirely, one tier before
- * `Open in` goes.
- */
 const BASE_BRANCH_GROUP =
-  // The floor lives on the WRAPPER, not just the inner button: with
-  // `min-w-0` here the wrapper collapsed to zero width and its content —
-  // chevron plus the button's own 3.5rem floor — overflowed the wrapper and
-  // painted over the action cluster. Chevron (1rem) + button floor.
   'hidden @[420px]/topbar:inline-flex min-w-18 items-center gap-1.5 shrink-6';
-
-// ---------------------------------------------------------------------------
-// SVG icon helpers
-// ---------------------------------------------------------------------------
 
 function isPrMergeWarningSurfaceVisible(
   projectId: string,
@@ -678,14 +601,11 @@ function isPrMergeWarningSurfaceVisible(
   return isMounted && isWorktreeSurfaceVisible(projectId, worktreeId);
 }
 
-// ---------------------------------------------------------------------------
-// PrStatusBar – main component
-// ---------------------------------------------------------------------------
-
 export const PrStatusBar = memo(function PrStatusBar({
   projectId,
   worktreeId,
   viewModeReady,
+  renderWorkspace,
 }: PrStatusBarProps): JSX.Element {
   useWorktreeEffective(projectId, worktreeId);
   const key = `${projectId}/${worktreeId}`;
@@ -699,7 +619,6 @@ export const PrStatusBar = memo(function PrStatusBar({
     (state) => state.selectedWorktree?.worktreeId,
   );
 
-  // ---- GitHub store ----
   const {
     prStatus,
     creatingPr,
@@ -738,7 +657,6 @@ export const PrStatusBar = memo(function PrStatusBar({
     })),
   );
 
-  // ---- Projects store ----
   const {
     projectName,
     worktreeName,
@@ -782,18 +700,12 @@ export const PrStatusBar = memo(function PrStatusBar({
         repoBranches: state.repoBranches[key],
         uncommittedChanges: state.uncommittedChanges[key] ?? false,
         hasRemoteTracking: state.hasRemoteTracking[key] ?? false,
-        // Default to true so unknown/legacy entries keep the existing
-        // remote-backed behavior. The backend stamps `false` only when origin
-        // is missing.
         hasOriginRemote: state.hasOriginRemote[key] ?? true,
         hasUnpushedCommits: state.hasUnpushedCommits[key] ?? false,
         hasUnpulledCommits: state.hasUnpulledCommits[key] ?? false,
         hasBranchBeenPushed: state.hasBranchBeenPushed[key] ?? false,
         baseBranchExistsLocally: state.baseBranchExistsLocally[key] ?? false,
         baseBranchExistsInRemote: state.baseBranchExistsInRemote[key] ?? false,
-        // Raw persisted tracked values. Used only to tell an explicit user
-        // choice apart from a never-set base, which decides whether a PR
-        // mismatch warns or is adopted silently.
         trackedBaseBranch: trackedWorktree?.trackedBaseBranch,
         trackedRepoBaseBranches: trackedWorktree?.trackedRepoBaseBranches,
       };
@@ -821,12 +733,6 @@ export const PrStatusBar = memo(function PrStatusBar({
       state.projects.find((project) => project.id === projectId)?.type ===
       'single-repo',
   );
-  // Blocker-only readiness (uncommitted changes / unpushed commits / merge
-  // conflicts / active pipelines / active chats) plus overall eligibility
-  // (threshold/toggle/open-PR/single-repo), shared with the worktree-row menu
-  // item and PR activity panel button via `useSplitPrReadiness`. An eligible
-  // but blocked worktree shows Split disabled with its blockers, as the PR
-  // card's Split does.
   const splitPrReadiness = useSplitPrReadiness(
     projectId,
     worktreeId,
@@ -846,7 +752,6 @@ export const PrStatusBar = memo(function PrStatusBar({
     [splitPrReadiness],
   );
 
-  // ---- Activity store ----
   const openSplitPreflight = useActivityStore(
     (state) => state.openSplitPreflight,
   );
@@ -857,8 +762,6 @@ export const PrStatusBar = memo(function PrStatusBar({
     })),
   );
 
-  // ---- Derived state ----
-  // Multi-repo detection
   const isMultiRepo =
     projectType === 'multi-repo' ||
     (prStatus
@@ -867,9 +770,6 @@ export const PrStatusBar = memo(function PrStatusBar({
         ? repoBranches.length > 1
         : false);
 
-  // Settings > Git decides whether Merge on a merge queue PR starts an agent
-  // chat. By default that depends on whether a "PR Removed From Merge Queue"
-  // hook would run for the PR's repository, so read the worktree's hooks.
   const mergeQueueAgentHandling = useMergeQueueAgentHandling();
   const { hookProject, appliedProjectWorktreeHooks, pausedHookKeys } =
     useProjectsStore(
@@ -911,11 +811,6 @@ export const PrStatusBar = memo(function PrStatusBar({
     [mergeQueueAgentHandling, hookEntries, pausedHookKeys, isMultiRepo],
   );
 
-  // Synthetic single-repo `RepoBranchInfo` built from the worktree-level
-  // aggregate fields. The plan requires populating every field consumed by
-  // the helpers (`repoIsLocalOnly`, `repoRequiresCommitOnly`,
-  // `repoCanMergeLocalBranch`, …) so the single-repo and multi-repo decision
-  // paths can share the same logic.
   const singleRepoSyntheticBranch = useMemo<RepoBranchInfo | undefined>(() => {
     if (isMultiRepo) return undefined;
     const resolvedRepo = prStatus?.repos[0];
@@ -952,7 +847,6 @@ export const PrStatusBar = memo(function PrStatusBar({
     baseBranchExistsInRemote,
   ]);
 
-  // Branch display
   const branchInfo = useMemo(
     () =>
       resolveBranchLabel(
@@ -967,20 +861,16 @@ export const PrStatusBar = memo(function PrStatusBar({
   const currentBranchRawLabel = branchInfo.rawLabel;
   const hasMultipleBranches = branchInfo.hasMultiple;
 
-  // Base branch display
   const baseBranchDisplay = useMemo(
     () => resolveBaseBranchLabel(isMultiRepo, baseBranch, repoBranches),
     [isMultiRepo, baseBranch, repoBranches],
   );
   const hasMultipleBases = baseBranchDisplay === 'Multiple bases';
 
-  // PR aggregation
   const openPrRepos = useMemo(
     () => (prStatus ? prStatus.repos.filter(repoHasOpenPr) : []),
     [prStatus],
   );
-  // The queued PRs the merge queue status describes (its estimate and the
-  // popover listing the queue), in place of Merge.
   const queuedPullRequests = useMemo(
     (): QueuedPullRequest[] =>
       openPrRepos.flatMap((repo) =>
@@ -1023,10 +913,6 @@ export const PrStatusBar = memo(function PrStatusBar({
   );
   const baseBranchDrifts = baseBranchDriftPartition.conflicting;
   const adoptableBaseBranchDrifts = baseBranchDriftPartition.adoptable;
-  // Open PRs that GitHub currently considers mergeable. Drafts are excluded
-  // because `isPrReadyToMerge` requires an `open` state. Declared here (rather
-  // than with the other merge-button derivations below) so the merge click
-  // handler can depend on it.
   const mergeableOpenPrRepos = useMemo(
     () =>
       openPrRepos.filter(
@@ -1034,15 +920,10 @@ export const PrStatusBar = memo(function PrStatusBar({
       ),
     [openPrRepos],
   );
-  // Open PRs GitHub reports as conflicting. Declared here (alongside
-  // mergeableOpenPrRepos) so the conflict-resolution click handler can depend
-  // on it without a use-before-declaration error.
   const conflictingOpenPrRepos = useMemo(
     () => openPrRepos.filter((repo) => repo.status?.hasConflicts === true),
     [openPrRepos],
   );
-  // The first open-PR repo with a failing CI check, used as the CI-fix target.
-  // Declared here so the CI-fix click handler can depend on it.
   const ciFailingRepo = useMemo(
     () =>
       openPrRepos.find((repo) =>
@@ -1050,11 +931,6 @@ export const PrStatusBar = memo(function PrStatusBar({
       ),
     [openPrRepos],
   );
-  // Local-only commit/merge candidates.
-  // - `localOnlyCommitRepoIds`: repos that need a local commit (no push).
-  // - `localOnlyMergeCandidates`: repos eligible to merge into their default branch.
-  // For single-repo worktrees these derive from the synthetic branch info; for
-  // multi-repo workspaces they iterate `repoBranches`.
   const localOnlyCommitRepoIds = useMemo<string[]>(() => {
     if (isMultiRepo) {
       return (
@@ -1080,12 +956,9 @@ export const PrStatusBar = memo(function PrStatusBar({
       : [];
   }, [isMultiRepo, repoBranches, singleRepoSyntheticBranch]);
 
-  // ---- UI state ----
   const { copied: copiedBranch, copy: copyBranch } = useClipboardCopy();
   const [baseBranchDropdownOpen, setBaseBranchDropdownOpen] = useState(false);
   const baseBranchTriggerRef = useRef<HTMLButtonElement>(null);
-  // ••• branch-actions menu (rename / change / copy / branch info) after the branch
-  // name in the breadcrumb.
   const [branchMenuOpen, setBranchMenuOpen] = useState(false);
   const branchMenuTriggerRef = useRef<HTMLButtonElement>(null);
   const branchChange = useWorktreeBranchChange({
@@ -1094,56 +967,36 @@ export const PrStatusBar = memo(function PrStatusBar({
     currentBranch: worktreeBranchName,
     baseBranch,
   });
-  // The menu anchors to a zero-size marker positioned at the click's x
-  // offset inside the branch pill, so it opens under the cursor.
   const branchMenuAnchorRef = useRef<HTMLSpanElement>(null);
   const [branchMenuAnchorX, setBranchMenuAnchorX] = useState(0);
   const branchMenuId = useId();
-  // Inline branch rename (double-click on the branch pill). `null` = at rest.
   const [branchEditValue, setBranchEditValue] = useState<string | null>(null);
-  /** Trimmed new name awaiting the pushed-branch confirmation, or null. */
   const [branchRenameRemoteConfirm, setBranchRenameRemoteConfirm] = useState<
     string | null
   >(null);
 
-  // Pill width captured when the edit begins — the input's FLOOR, so
-  // flipping into rename causes no jump; from there the input grows with the
-  // typed name up to the 40cqw cap.
   const [branchEditWidth, setBranchEditWidth] = useState<number | null>(null);
-  // Navigation resets the editor, but Git keeps running for its worktree.
-  // The ref guards submissions synchronously; state publishes its snapshot.
   const pendingBranchRenamesRef = useRef(new Set<string>());
   const [pendingBranchRenames, setPendingBranchRenames] = useState<
     ReadonlySet<string>
   >(new Set());
   const branchRenameKey = worktreeKey(projectId, worktreeId);
   const branchRenamePending = pendingBranchRenames.has(branchRenameKey);
-  // Set by the input's commit so the blur that follows keeps the edit open.
   const branchEditCommittedRef = useRef(false);
   const branchEditInputRef = useRef<HTMLInputElement | null>(null);
-  // A refused name (CAN-7293) keeps the edit open with the typed text, marks
-  // the field, and says why in the git action banner under the top bar. The
-  // banner's `seq` lets the next attempt, or Escape, take that reason down.
-  // The bar has no room for a field error, so the field's description repeats
-  // the banner's sentence for screen readers that read the focused field.
   const [branchRenameRefusal, setBranchRenameRefusal] = useState<string | null>(
     null,
   );
   const branchRenameRefusalId = useId();
   const branchRenameRefusalSeqRef = useRef<number | null>(null);
-  // Navigation invalidates pending replies, even if the person returns to
-  // the same worktree before Git settles.
   const branchRenameScopeRef = useRef({});
 
-  // PR base branch update confirmation
   const [pendingBaseChange, setPendingBaseChange] = useState<{
     projectId: string;
     worktreeId: string;
     branchName: string;
     resolve: (choice: BaseBranchChangeChoice | null) => void;
   } | null>(null);
-  // This bar is reused across worktrees, so the question only shows while its
-  // own worktree is selected and on screen.
   const baseChangeConfirmationVisible =
     useIsWorktreeSurfaceVisible(pendingBaseChange);
   useEffect(() => {
@@ -1217,9 +1070,6 @@ export const PrStatusBar = memo(function PrStatusBar({
   const visibleBaseBranchDriftsRef = useRef(visibleBaseBranchDrifts);
   visibleBaseBranchDriftsRef.current = visibleBaseBranchDrifts;
 
-  // Auto-adopt the PR's base when nothing was ever explicitly tracked. The
-  // displayed base in that case is a derived guess, and the PR is the better
-  // source of truth, so there is nothing for the user to decide.
   const autoAdoptedBaseBranchesRef = useRef<Set<string>>(new Set<string>());
   useEffect((): void => {
     for (const drift of adoptableBaseBranchDrifts) {
@@ -1233,8 +1083,6 @@ export const PrStatusBar = memo(function PrStatusBar({
       ) {
         continue;
       }
-      // One attempt per (repo, PR, target) so the effect cannot re-fire while
-      // the write and the following stats refresh are still in flight.
       const token = `${projectId}/${worktreeId}/${drift.repoId}/${drift.prNumber}/${drift.prBaseBranch}`;
       if (autoAdoptedBaseBranchesRef.current.has(token)) continue;
       autoAdoptedBaseBranchesRef.current.add(token);
@@ -1244,8 +1092,6 @@ export const PrStatusBar = memo(function PrStatusBar({
         drift.prBaseBranch,
         isMultiRepo ? drift.repoId : undefined,
       ).catch((error: unknown) => {
-        // Silent by design: the user never asked for this write, so a failure
-        // must not show. Record it; clearing the token lets the next poll retry.
         reportClientAppError(error);
         autoAdoptedBaseBranchesRef.current.delete(token);
       });
@@ -1299,33 +1145,22 @@ export const PrStatusBar = memo(function PrStatusBar({
     worktreeId,
   ]);
 
-  // Branch not renamed warning
   const [pendingPushAction, setPendingPushAction] = useState<
     (() => void) | null
   >(null);
 
-  // Local-only merge confirmation modal state. The actual list of candidates
-  // is captured at open time so a refresh mid-flow can't shift the dialog.
   const [mergeModalCandidates, setMergeModalCandidates] = useState<
     RepoBranchInfo[] | null
   >(null);
 
-  // PR merge (GitHub API) modal state. The single-PR unresolved-comments
-  // warning lives in the store so a toast can safely hand it to the original
-  // worktree after this reused top bar has navigated elsewhere.
-  // `prMergeMultiRepo` is the per-repo picker for worktrees with >1 PR.
   const [prMergeMultiRepo, setPrMergeMultiRepo] = useState<{
     repos: MergePrVerifiedRepo[];
     isChecking: boolean;
     checkFailed: boolean;
   } | null>(null);
-  // Invalidates a pending dry run when the modal closes or a newer retry starts.
   const prMergeCheckRequestRef = useRef(0);
   const prMergeWarningSurfaceMountedRef = useRef(true);
 
-  // Once a warning is actually presented, leaving its worktree dismisses it.
-  // A later return should require another Merge click unless the user follows
-  // the warning toast, which opens a fresh store entry after navigation.
   useEffect(() => {
     prMergeWarningSurfaceMountedRef.current = true;
     return (): void => {
@@ -1354,12 +1189,9 @@ export const PrStatusBar = memo(function PrStatusBar({
     worktreeId,
   ]);
 
-  // In-flight flag for the "Resolve, Commit & Push" conflict-resolution chat.
   const [startingConflictResolution, setStartingConflictResolution] =
     useState(false);
-  // In-flight flag for the warning modal's "Triage review comments" chat.
   const [startingTriage, setStartingTriage] = useState(false);
-  // In-flight flag for the CI badge's "Fix" chat.
   const [startingCiFix, setStartingCiFix] = useState(false);
 
   const warnResult = shouldWarnBranchNotRenamed({
@@ -1374,7 +1206,6 @@ export const PrStatusBar = memo(function PrStatusBar({
       ? warnResult.unrenamedRepos.map((repo) => repo.branchName)
       : [worktreeBranchName];
 
-  // ---- Callbacks ----
   const expandActivityPanel = useCallback((): void => {
     if (!panelExpanded) {
       setPanelExpanded(true);
@@ -1418,22 +1249,10 @@ export const PrStatusBar = memo(function PrStatusBar({
     requestBranchRename(projectId, worktreeId);
   }, [requestBranchRename, projectId, worktreeId]);
 
-  // Quick-copy reveal: the pill's rest width, captured on mouse enter and
-  // LOCKED for the duration of the hover, so revealing the in-flow copy
-  // button cannot grow the pill — the label shrinks instead and `truncate`
-  // renders a real ellipsis. Driven from React state rather than CSS
-  // group-hover because the measurement must happen while the button is
-  // still unmounted; a CSS reveal applies :hover before the handler runs,
-  // so the width read would already include the button.
   const [branchPillLockedWidth, setBranchPillLockedWidth] = useState<
     number | null
   >(null);
 
-  // Inline branch rename, entered ONLY through the branch menu's explicit
-  // "Rename branch" item (single-repo). The double-click shortcut that used
-  // to open this was cut on review: renaming a git branch is consequential
-  // enough that the entry must be deliberate and labelled, not a gesture you
-  // can hit while aiming for the menu.
   const dismissBranchRenameRefusal = useCallback((): void => {
     setBranchRenameRefusal(null);
     const seq = branchRenameRefusalSeqRef.current;
@@ -1444,9 +1263,6 @@ export const PrStatusBar = memo(function PrStatusBar({
         .dismissGitActionFailure(projectId, worktreeId, seq);
   }, [projectId, worktreeId]);
 
-  // The bar stays mounted across worktree selection. Cleanup owns the old
-  // scope's ids, so it dismisses only that rename's banner before resetting
-  // the editor. A newer Git failure is protected by its distinct sequence.
   useEffect(() => {
     setBranchEditValue(null);
     setBranchRenameRemoteConfirm(null);
@@ -1464,7 +1280,6 @@ export const PrStatusBar = memo(function PrStatusBar({
     ): void => {
       branchRenameRefusalSeqRef.current = raiseFailure(inputFailure(reason));
       setBranchRenameRefusal(reason);
-      // Enter left the field; put the person back in it to fix the name.
       requestAnimationFrame(() => branchEditInputRef.current?.focus());
     },
     [],
@@ -1536,7 +1351,6 @@ export const PrStatusBar = memo(function PrStatusBar({
         setBranchEditValue(null);
         return;
       }
-      // The input shows the committed name while it renames or asks.
       setBranchEditValue(value);
       const problem = branchNameProblem(trimmed);
       if (problem !== null) {
@@ -1546,9 +1360,6 @@ export const PrStatusBar = memo(function PrStatusBar({
         );
         return;
       }
-      // Same gate as the branch dialog's rename: a pushed branch only renames
-      // after an explicit confirmation, since the old remote branch and any
-      // associated PRs survive a local rename.
       if (hasBranchBeenPushed) {
         setBranchRenameRemoteConfirm(trimmed);
         return;
@@ -1704,18 +1515,12 @@ export const PrStatusBar = memo(function PrStatusBar({
     projectType,
   ]);
 
-  // Local-only Commit / Merge handlers.
-  // A running header action cancels itself: its icon slot swaps the spinner
-  // for an ✕ on hover, and the button's own click is what that ✕ promises.
   const handleCancelGitAction = useCallback((): void => {
     void useGitHubStore.getState().cancelGitAction(projectId, worktreeId);
   }, [projectId, worktreeId]);
 
   const handleLocalOnlyCommit = useCallback((): void => {
     if (localOnlyCommitRepoIds.length === 0) return;
-    // Single-repo worktrees pass `undefined` for repoIds; multi-repo passes the
-    // explicit local-only subset. The push-rename warning is push-specific and
-    // is intentionally not surfaced here.
     const repoIdsArg = isMultiRepo ? localOnlyCommitRepoIds : undefined;
     void useGitHubStore
       .getState()
@@ -1757,13 +1562,9 @@ export const PrStatusBar = memo(function PrStatusBar({
       .mergeLocalBranches(projectId, worktreeId, repoIdsArg);
   }, [isMultiRepo, mergeModalCandidates, projectId, worktreeId]);
 
-  // PR merge (GitHub API) handlers.
   const handleMergePrClick = useCallback((): void => {
     if (prMergeMultiRepo?.isChecking) return;
     void (async (): Promise<void> => {
-      // More than one open PR → always open the per-repo modal. A fresh dry-run
-      // re-verifies state against GitHub. Open the modal first so the user gets
-      // immediate feedback while that network work is in flight.
       if (openPrRepos.length > 1) {
         const requestId = ++prMergeCheckRequestRef.current;
         setPrMergeMultiRepo({
@@ -1796,7 +1597,6 @@ export const PrStatusBar = memo(function PrStatusBar({
         }
         return;
       }
-      // Exactly one open PR (single-repo, or multi-repo with a single PR).
       const target = mergeableOpenPrRepos[0] ?? openPrRepos[0];
       const repoIds =
         isMultiRepo && target?.repoId !== undefined
@@ -1860,10 +1660,6 @@ export const PrStatusBar = memo(function PrStatusBar({
             repoId: refreshedPending.repoId,
             repoName: refreshedPending.repoName,
           };
-          // The toast may belong to an unmounted PrStatusBar instance, so its
-          // mounted ref cannot represent the surface created by the navigation
-          // handoff above. Re-check the shared navigation context instead to
-          // discard a result when the user navigates away during the dry run.
           if (!isWorktreeSurfaceVisible(projectId, worktreeId)) {
             return;
           }
@@ -2036,11 +1832,6 @@ export const PrStatusBar = memo(function PrStatusBar({
     worktreeBranchName,
   ]);
 
-  // Multi-repo PR badge data
-  // ---- Header PR actions ----
-  // The status run and Create PR are the shared `PullRequestActions`
-  // (REG-3025): this bar samples its stores into facts and runs what the
-  // user asks for; the shared plan decides which controls apply.
   const headerRepos = useMemo(
     (): readonly PullRequestActionsRepo[] | null =>
       prStatus
@@ -2141,7 +1932,6 @@ export const PrStatusBar = memo(function PrStatusBar({
               void store.commitAndPush(projectId, worktreeId);
             }
           };
-          // Pull never pushes, so it skips the push-rename warning.
           if (request.action !== 'pull' && checkBranchWarning(run)) return;
           run();
           return;
@@ -2290,47 +2080,267 @@ export const PrStatusBar = memo(function PrStatusBar({
       : null,
   );
 
-  // ---- Render ----
-  return (
+  const openProjectSettings = (): void => {
+    useNavigationStore
+      .getState()
+      .openWorkspaceSettings({ workspaceId: projectId, worktreeId });
+  };
+
+  const branchEditor =
+    branchEditValue !== null ? (
+      <span
+        className={
+          renderWorkspace
+            ? 'relative flex h-8 min-w-0 items-center px-2.5 text-xs'
+            : 'electron-no-drag relative inline-flex max-w-[40cqw]'
+        }
+      >
+        <InlineTextInput
+          ref={branchEditInputRef}
+          data-testid="pr-status-bar-branch-rename-input"
+          aria-invalid={branchRenameRefusal !== null ? true : undefined}
+          aria-describedby={
+            branchRenameRefusal !== null ? branchRenameRefusalId : undefined
+          }
+          onDraftChange={(): void => setBranchRenameRefusal(null)}
+          grow
+          size="inherit"
+          className={renderWorkspace ? 'min-w-0 max-w-full' : '-ml-1.5'}
+          style={
+            !renderWorkspace && branchEditWidth !== null
+              ? { minWidth: `${branchEditWidth}px` }
+              : undefined
+          }
+          value={branchEditValue}
+          disabled={branchRenamePending}
+          readOnly={branchRenameRemoteConfirm !== null}
+          autoFocus
+          spellCheck={false}
+          aria-label="Rename branch"
+          onFocus={(e): void => e.currentTarget.select()}
+          onCommit={(next): void => {
+            branchEditCommittedRef.current = true;
+            void commitBranchRename(next);
+          }}
+          onCancel={(): void => {
+            setBranchRenameRemoteConfirm(null);
+            setBranchEditValue(null);
+            dismissBranchRenameRefusal();
+          }}
+          onBlur={(): void => {
+            if (branchEditCommittedRef.current) {
+              branchEditCommittedRef.current = false;
+              return;
+            }
+            if (branchRenameRemoteConfirm === null) {
+              setBranchEditValue(null);
+              dismissBranchRenameRefusal();
+            }
+          }}
+        />
+        {branchRenameRefusal !== null && (
+          <span id={branchRenameRefusalId} className="sr-only">
+            {branchRenameRefusal}
+          </span>
+        )}
+        {branchRenameRemoteConfirm !== null && (
+          <ConfirmDialog
+            title="Rename pushed branch?"
+            message="This branch has already been pushed to remote. Renaming will only change the local branch name — the old remote branch and any associated PRs will still exist."
+            confirmLabel="Rename anyway"
+            dataTestId="pr-status-bar-branch-rename-remote-confirm"
+            restoreFocusRef={branchMenuTriggerRef}
+            onCancel={(): void => {
+              setBranchRenameRemoteConfirm(null);
+              setBranchEditValue(null);
+            }}
+            onConfirm={(): void => {
+              void performBranchRename(
+                branchEditValue?.trim() !== ''
+                  ? (branchEditValue?.trim() ?? branchRenameRemoteConfirm)
+                  : branchRenameRemoteConfirm,
+              );
+            }}
+          />
+        )}
+      </span>
+    ) : null;
+  const branchMenu = (
+    <>
+      <Menu
+        id={branchMenuId}
+        open={branchMenuOpen}
+        onOpenChange={setBranchMenuOpen}
+        anchorRef={renderWorkspace ? branchMenuTriggerRef : branchMenuAnchorRef}
+        returnFocusRef={branchMenuTriggerRef}
+        placement={
+          renderWorkspace
+            ? hasMultipleBranches
+              ? 'bottom-left'
+              : 'bottom-right'
+            : 'bottom-center'
+        }
+        aria-label="Branch actions"
+        data-testid="pr-status-bar-branch-menu"
+        className="w-max max-w-[calc(100vw-16px)]"
+      >
+        <ActionMenuRowStyle>
+          <MenuItem
+            data-testid="branch-menu-rename"
+            onClick={
+              hasMultipleBranches ? handleEditBranch : beginInlineBranchRename
+            }
+          >
+            <MenuItemIcon>
+              <PencilIcon />
+            </MenuItemIcon>
+            Rename branch
+          </MenuItem>
+          {isSingleRepoWorkspace && (
+            <MenuItem
+              data-testid="branch-menu-change"
+              onClick={branchChange.openPicker}
+            >
+              <MenuItemIcon>
+                <BranchIcon size="md" />
+              </MenuItemIcon>
+              Change branch
+            </MenuItem>
+          )}
+          {!hasMultipleBranches && (
+            <MenuItem
+              data-testid="branch-menu-copy"
+              onClick={(event): void => {
+                event.preventDefault();
+                handleCopyBranch();
+              }}
+            >
+              <MenuItemIcon>
+                {copiedBranch ? (
+                  <CheckIcon size={16} />
+                ) : (
+                  <CopyIcon size={16} />
+                )}
+              </MenuItemIcon>
+              <span className="grid">
+                <span
+                  aria-hidden="true"
+                  className="invisible col-start-1 row-start-1 whitespace-nowrap"
+                >
+                  Copy branch name
+                </span>
+                <span className="col-start-1 row-start-1 whitespace-nowrap">
+                  {copiedBranch ? 'Copied' : 'Copy branch name'}
+                </span>
+              </span>
+            </MenuItem>
+          )}
+          <MenuItem
+            data-testid="branch-menu-info"
+            onClick={(): void => {
+              setBranchMenuOpen(false);
+              handleOpenBranchInfo();
+            }}
+          >
+            <MenuItemIcon>
+              <InfoIcon />
+            </MenuItemIcon>
+            Branch info
+          </MenuItem>
+        </ActionMenuRowStyle>
+      </Menu>
+      {branchChange.open && (
+        <WorktreeBranchTargetPicker
+          workspaceId={projectId}
+          currentBranch={worktreeBranchName}
+          branchTargets={branchChange.targets}
+          onSelect={branchChange.selectTarget}
+          open={branchChange.open}
+          onOpenChange={branchChange.setOpen}
+          anchorRef={branchMenuTriggerRef}
+          data-testid="pr-status-bar-change-branch-menu"
+        />
+      )}
+    </>
+  );
+  const driftWarning = visibleBaseBranchDrifts.length > 0 &&
+    !baseBranchDriftConfirmationOpen && (
+      <BaseBranchDriftWarning
+        drifts={visibleBaseBranchDrifts}
+        onAlign={handleOpenBaseBranchAlignment}
+      />
+    );
+  const basePicker = baseBranchDropdownOpen && (
+    <BaseBranchDropdownPortal
+      anchorRef={baseBranchTriggerRef}
+      projectId={projectId}
+      worktreeId={worktreeId}
+      currentValue={baseBranchDisplay}
+      onSelect={handleBaseBranchSelect}
+      onClose={handleBaseBranchClose}
+    />
+  );
+  const git = {
+    plan: headerPlan,
+    activity: headerActivity,
+    onAction: handleHeaderAction,
+    onCancel: handleCancelGitAction,
+    renderProgress: renderHeaderProgress,
+    renderMergeQueueStatus,
+  };
+  const branchTrigger = {
+    testId: 'pr-status-bar-branch-menu-trigger',
+    buttonProps: {
+      ref: branchMenuTriggerRef,
+      'aria-haspopup': 'menu',
+      'aria-expanded': branchMenuOpen,
+      'aria-controls': branchMenuOpen ? branchMenuId : undefined,
+    },
+    onClick: (): void => setBranchMenuOpen(!branchMenuOpen),
+  } satisfies Pick<
+    ComponentProps<typeof ActivityCardItem>,
+    'testId' | 'buttonProps' | 'onClick'
+  >;
+  const branchControl = (
+    <>
+      {branchEditor ??
+        (hasMultipleBranches ? (
+          <ActivityCardItem
+            {...branchTrigger}
+            icon={<BranchIcon />}
+            label={
+              <span className="flex items-center gap-1">
+                <span className={`truncate-fade ${POSTHOG_REPLAY_MASK_CLASS}`}>
+                  {currentBranchRawLabel}
+                </span>
+                <ChevronDownIcon size="xs" className="shrink-0 fg-tertiary" />
+              </span>
+            }
+            title={currentBranchRawLabel}
+          />
+        ) : (
+          <WorkingBranch
+            branch={currentBranchRawLabel}
+            testId="pr-status-bar-branch-copy"
+            actions={
+              <ActivityCardIconAction {...branchTrigger} label="Branch actions">
+                <ChevronDownIcon size="xs" />
+              </ActivityCardIconAction>
+            }
+          />
+        ))}
+      {branchMenu}
+      {basePicker}
+    </>
+  );
+  const controls = (
     <div
       data-testid="pr-status-bar"
-      // 9px on every edge. The right edge used to be `pr-2` (8px) while the
-      // panel tab strip below inset its trailing controls by 9px, so each
-      // header control sat exactly 1px off from the one stacked beneath it.
-      // The left edge lines up with the first tab in the inset layout (see
-      // `useTopBarLeadingInsetClassName`).
       className={`@container/prbar electron-drag min-h-11.5 cursor-default py-2.25 pr-2.25 ${leadingInsetClassName}`}
     >
-      {/* Two rhythms, by weight. The ghost status controls (CI, the PR badge,
-          Merge / Commit & Push / Fix) sit on 4px — they read as one run of
-          status, so tighter spacing groups them. The solid action cluster
-          then stands off by the outer row's 8px gap, which
-          is what Create PR keeps from its neighbors, so the gap
-          before the buttons is ONE value in every state regardless of which
-          controls that state happens to show. */}
       <div className="flex min-h-6.5 items-center gap-2 text-xs">
         <div className="flex min-w-0 flex-1 items-center gap-1">
-          {/* ---- Breadcrumb: [icon + project] > [branch] > [base branch] ----
-            Sidebar-matched typography (text-s font-normal fg-primary), 16px
-            medium chevrons, and every segment is a clickable 28px hover-pill:
-            project opens project settings, branch opens the branch actions
-            menu, base branch opens the base-branch selector. The bar's
-            `pl-[5px]` plus the project pill's own 4px padding keeps the
-            at-rest icon at the 9px edge inset. */}
-          {/* `min-w-0` lets the breadcrumb shrink below its content so the
-            labels truncate under pressure; without it a flex item's
-            `min-width: auto` floor would push the overflow onto the action
-            cluster instead. */}
-          {/* `mr-auto` here — NOT `ml-auto` on the action cluster — is what
-            right-aligns the row. All the slack is taken immediately after the
-            breadcrumb, so every status item packs against the buttons on the
-            row's own 8px gap. With the slack sitting at the cluster instead,
-            the status items stayed pinned to the breadcrumb and their distance
-            from the buttons changed with whatever copy the state happened to
-            have (measured 8px to 66px across states). */}
           <div className="group/branch electron-no-drag mr-auto flex min-w-0 items-center gap-1.5 text-s font-normal fg-primary">
-            {/* Icon-only project segment: the workspace name lives in the
-              tooltip; clicking opens workspace settings. */}
             <Tooltip
               label={
                 <span className={POSTHOG_REPLAY_MASK_CLASS}>{projectName}</span>
@@ -2341,18 +2351,7 @@ export const PrStatusBar = memo(function PrStatusBar({
                 size="compact"
                 iconOnly
                 data-testid="pr-status-bar-project-button"
-                onClick={(): void => {
-                  useNavigationStore
-                    .getState()
-                    // The worktree context seeds the settings modal's
-                    // source-worktree picker, so "Default branch" starts on
-                    // the branch this header is showing (review ask: match
-                    // the scripts/hooks gear behavior).
-                    .openWorkspaceSettings({
-                      workspaceId: projectId,
-                      worktreeId,
-                    });
-                }}
+                onClick={openProjectSettings}
                 aria-label={`${projectName} project settings`}
               >
                 <ProjectIcon
@@ -2365,109 +2364,9 @@ export const PrStatusBar = memo(function PrStatusBar({
               </Button>
             </Tooltip>
 
-            {/* Current branch: click opens the branch actions menu;
-              double-click flips into inline rename (single-repo). */}
             {branchEditValue !== null ? (
-              // 40cqw of the bar is the ceiling: past that the text scrolls,
-              // mirroring how the read-only label truncates rather than
-              // starving its neighbours.
-              <span className="electron-no-drag relative inline-flex max-w-[40cqw]">
-                <InlineTextInput
-                  ref={branchEditInputRef}
-                  data-testid="pr-status-bar-branch-rename-input"
-                  aria-invalid={branchRenameRefusal !== null ? true : undefined}
-                  aria-describedby={
-                    branchRenameRefusal !== null
-                      ? branchRenameRefusalId
-                      : undefined
-                  }
-                  onDraftChange={(): void => setBranchRenameRefusal(null)}
-                  // Grows with what is typed. The pill's width is the floor, so
-                  // entering edit mode causes no jump, and its 8px inset keeps
-                  // the text where the read-only label had it.
-                  grow
-                  // The pill's 13px type, not the 14px row edit, so the name
-                  // keeps its size when editing starts.
-                  size="inherit"
-                  className="-ml-1.5"
-                  style={
-                    branchEditWidth !== null
-                      ? { minWidth: `${branchEditWidth}px` }
-                      : undefined
-                  }
-                  value={branchEditValue}
-                  disabled={branchRenamePending}
-                  // Frozen while the remote confirmation is up: an edit after
-                  // arming it would let "Rename anyway" commit the stale
-                  // snapshot while the input shows a different name.
-                  readOnly={branchRenameRemoteConfirm !== null}
-                  autoFocus
-                  spellCheck={false}
-                  aria-label="Rename branch"
-                  onFocus={(e): void => e.currentTarget.select()}
-                  onCommit={(next): void => {
-                    branchEditCommittedRef.current = true;
-                    void commitBranchRename(next);
-                  }}
-                  onCancel={(): void => {
-                    // Abandon any pending remote confirmation too: leaving it
-                    // set would make the `commitBranchRename` guard swallow
-                    // every later rename, and re-arming would seed the popover
-                    // with this abandoned name.
-                    setBranchRenameRemoteConfirm(null);
-                    setBranchEditValue(null);
-                    dismissBranchRenameRefusal();
-                  }}
-                  onBlur={(): void => {
-                    // Leaving with the name unchanged ends the edit; a changed
-                    // name went through `onCommit` (which may hold the edit open
-                    // for the pushed-branch confirmation).
-                    if (branchEditCommittedRef.current) {
-                      branchEditCommittedRef.current = false;
-                      return;
-                    }
-                    if (branchRenameRemoteConfirm === null) {
-                      setBranchEditValue(null);
-                      dismissBranchRenameRefusal();
-                    }
-                  }}
-                />
-                {branchRenameRefusal !== null && (
-                  <span id={branchRenameRefusalId} className="sr-only">
-                    {branchRenameRefusal}
-                  </span>
-                )}
-                {branchRenameRemoteConfirm !== null && (
-                  <ConfirmDialog
-                    title="Rename pushed branch?"
-                    message="This branch has already been pushed to remote. Renaming will only change the local branch name — the old remote branch and any associated PRs will still exist."
-                    confirmLabel="Rename anyway"
-                    dataTestId="pr-status-bar-branch-rename-remote-confirm"
-                    // The input this opened from leaves with the edit, so focus
-                    // returns to the branch pill that replaces it.
-                    restoreFocusRef={branchMenuTriggerRef}
-                    onCancel={(): void => {
-                      setBranchRenameRemoteConfirm(null);
-                      setBranchEditValue(null);
-                    }}
-                    onConfirm={(): void => {
-                      // Belt and braces with the input's readOnly freeze:
-                      // commit whatever the input SHOWS, never a stale
-                      // snapshot.
-                      void performBranchRename(
-                        branchEditValue?.trim() !== ''
-                          ? (branchEditValue?.trim() ??
-                              branchRenameRemoteConfirm)
-                          : branchRenameRemoteConfirm,
-                      );
-                    }}
-                  />
-                )}
-              </span>
+              branchEditor
             ) : (
-              // Wrapper so the hover copy button can overlay the pill's right
-              // end as a SIBLING (a button inside the trigger <button> would be
-              // invalid markup). `min-w-0` keeps the truncation shrink chain.
               <Surface
                 as="span"
                 variant="branch-control"
@@ -2491,12 +2390,10 @@ export const PrStatusBar = memo(function PrStatusBar({
                   aria-haspopup="menu"
                   aria-expanded={branchMenuOpen}
                   aria-controls={branchMenuOpen ? branchMenuId : undefined}
-                  // While the copy is revealed, the trigger's right padding
-                  // drops from 8px to 4px: that 4px IS the text-to-copy gap,
-                  // and the label gets the reclaimed 4px back, so it truncates
-                  // less.
-                  presentation="branch-picker"
-                  appearance={branchPillLockedWidth !== null}
+                  presentation="bar-picker"
+                  appearance={{
+                    pill: branchPillLockedWidth === null ? 'rest' : 'revealed',
+                  }}
                 >
                   <span
                     ref={branchMenuAnchorRef}
@@ -2521,149 +2418,36 @@ export const PrStatusBar = memo(function PrStatusBar({
                     </span>
                   )}
                 </ControlButton>
-                {/* Quick copy, revealed on pill hover INSIDE the pill, in-flow
-                  after the label. The wrapper's width is locked to its rest
-                  measurement for the whole hover (see onMouseEnter), so the
-                  pill NEVER grows: the label yields exactly the button's
-                  width and `truncate` renders a real ellipsis — no overlap,
-                  no fade. Insets are an equal 2px (24px in a 28px pill; the
-                  trailing pr matches), and the radius follows the
-                  nested-radius rule: wrapper 8px − 2px inset = 6px, same as
-                  the running-action ✕. Copy is ALSO in the branch menu. */}
                 {!hasMultipleBranches && branchPillLockedWidth !== null && (
-                  <span className="inline-flex shrink-0 pr-0.5">
+                  <span className="inline-flex shrink-0">
                     <Tooltip
                       label={copiedBranch ? 'Copied' : 'Copy branch name'}
                     >
-                      <ControlButton
-                        type="button"
+                      <Button
+                        variant="ghost"
+                        size="sm"
+                        iconOnly
+                        iconShape="nested"
+                        touchArea="contained"
+                        className="electron-no-drag"
                         onClick={handleCopyBranch}
                         data-testid="pr-status-bar-branch-copy"
                         aria-label={
                           copiedBranch ? 'Copied' : 'Copy branch name'
                         }
-                        // Nested corner: the 24px control sits 2px inside the
-                        // 28px rounded-md branch pill, so its radius is the 8px
-                        // of that pill less the inset, keeping the arcs
-                        // concentric.
-                        presentation="branch-copy"
                       >
                         {copiedBranch ? (
                           <CheckIcon size={16} />
                         ) : (
                           <CopyIcon size={16} />
                         )}
-                      </ControlButton>
+                      </Button>
                     </Tooltip>
                   </span>
                 )}
               </Surface>
             )}
-            <Menu
-              id={branchMenuId}
-              open={branchMenuOpen}
-              onOpenChange={setBranchMenuOpen}
-              anchorRef={branchMenuAnchorRef}
-              // The anchor is a zero-size cursor-positioning marker; focus must
-              // return to the actual branch button on Escape/selection, not the
-              // aria-hidden span.
-              returnFocusRef={branchMenuTriggerRef}
-              placement="bottom-center"
-              aria-label="Branch actions"
-              data-testid="pr-status-bar-branch-menu"
-              className="w-max max-w-[calc(100vw-16px)]"
-            >
-              <ActionMenuRowStyle>
-                <MenuItem
-                  data-testid="branch-menu-rename"
-                  // Single-repo flips the pill into the inline input; multi-repo
-                  // (several branches, no single inline target) opens the branch
-                  // dialog's seeded rename. Both are the deliberate, labelled
-                  // path — the double-click shortcut was cut on review.
-                  onClick={
-                    hasMultipleBranches
-                      ? handleEditBranch
-                      : beginInlineBranchRename
-                  }
-                >
-                  <MenuItemIcon>
-                    <PencilIcon />
-                  </MenuItemIcon>
-                  Rename branch
-                </MenuItem>
-                {isSingleRepoWorkspace && (
-                  <MenuItem
-                    data-testid="branch-menu-change"
-                    onClick={branchChange.openPicker}
-                  >
-                    <MenuItemIcon>
-                      <BranchIcon size="md" />
-                    </MenuItemIcon>
-                    Change branch
-                  </MenuItem>
-                )}
-                {!hasMultipleBranches && (
-                  <MenuItem
-                    data-testid="branch-menu-copy"
-                    onClick={(event): void => {
-                      // preventDefault suppresses Menu's close-on-select
-                      // so the row stays mounted to show the Copied confirmation
-                      // (the pre-redesign inline copy button behaved this way).
-                      event.preventDefault();
-                      handleCopyBranch();
-                    }}
-                  >
-                    <MenuItemIcon>
-                      {copiedBranch ? (
-                        <CheckIcon size={16} />
-                      ) : (
-                        <CopyIcon size={16} />
-                      )}
-                    </MenuItemIcon>
-                    {/* Stacked-label trick: an invisible copy of the LONGER
-                    label always occupies the cell, so the visible swap to
-                    "Copied" cannot narrow the `w-max` menu. */}
-                    <span className="grid">
-                      <span
-                        aria-hidden="true"
-                        className="invisible col-start-1 row-start-1 whitespace-nowrap"
-                      >
-                        Copy branch name
-                      </span>
-                      <span className="col-start-1 row-start-1 whitespace-nowrap">
-                        {copiedBranch ? 'Copied' : 'Copy branch name'}
-                      </span>
-                    </span>
-                  </MenuItem>
-                )}
-                <MenuItem
-                  data-testid="branch-menu-info"
-                  onClick={(): void => {
-                    setBranchMenuOpen(false);
-                    handleOpenBranchInfo();
-                  }}
-                >
-                  <MenuItemIcon>
-                    <InfoIcon />
-                  </MenuItemIcon>
-                  Branch info
-                </MenuItem>
-              </ActionMenuRowStyle>
-            </Menu>
-            {branchChange.open && (
-              <WorktreeBranchTargetPicker
-                workspaceId={projectId}
-                currentBranch={worktreeBranchName}
-                branchTargets={branchChange.targets}
-                onSelect={branchChange.selectTarget}
-                open={branchChange.open}
-                onOpenChange={branchChange.setOpen}
-                anchorRef={branchMenuTriggerRef}
-                data-testid="pr-status-bar-change-branch-menu"
-              />
-            )}
-
-            {/* Chevron separator */}
+            {branchMenu}
             {baseBranchDisplay && (
               <span
                 className={BASE_BRANCH_GROUP}
@@ -2673,18 +2457,11 @@ export const PrStatusBar = memo(function PrStatusBar({
                     : undefined
                 }
               >
-                {/* `-mx-[7px]` against the container's 6px gap pulls each
-                  neighbouring control 1px PAST the chevron, so the visible
-                  text-to-glyph gap is the buttons' own 8px padding less 1px.
-                  Tightening here rather than on the container's gap keeps the
-                  project icon → branch pill spacing untouched. */}
                 <span className="-mx-1.75 shrink-0 fg-quaternary">
                   <ChevronRightMediumIcon size={16} />
                 </span>
 
-                {/* Base branch */}
                 {isMultiRepo ? (
-                  // Multi-repo: readonly text with hover popover
                   hasMultipleBases && repoBranches ? (
                     <RepoBranchesHoverCard repoBranches={repoBranches}>
                       <span
@@ -2702,11 +2479,6 @@ export const PrStatusBar = memo(function PrStatusBar({
                     </span>
                   )
                 ) : (
-                  // Single-repo: clickable dropdown trigger. HoverCard
-                  // (not Tooltip): its wrapper carries no `shrink-0`, so with
-                  // the button's floor moved onto it the trigger still yields
-                  // space and the label truncates instead of overflowing the
-                  // bar. The full branch name lives in the tooltip.
                   <HoverCard
                     triggerWrapperClassName={BASE_BRANCH_ITEM}
                     surfaceClassName="w-max max-w-72"
@@ -2724,83 +2496,73 @@ export const PrStatusBar = memo(function PrStatusBar({
                       data-testid="pr-status-bar-base-branch"
                       aria-haspopup="dialog"
                       aria-expanded={baseBranchDropdownOpen}
-                      presentation="base-branch-picker"
+                      presentation="bar-picker"
+                      appearance={{ extent: 'fill' }}
                     >
                       <span className={BRANCH_LABEL}>{baseBranchDisplay}</span>
                     </ControlButton>
                   </HoverCard>
                 )}
-                {visibleBaseBranchDrifts.length > 0 &&
-                  !baseBranchDriftConfirmationOpen && (
-                    <BaseBranchDriftWarning
-                      drifts={visibleBaseBranchDrifts}
-                      onAlign={handleOpenBaseBranchAlignment}
-                    />
-                  )}
+                {driftWarning}
               </span>
             )}
           </div>
 
-          {/* ---- Base branch dropdown (single-repo) ---- */}
-          {baseBranchDropdownOpen && (
-            <BaseBranchDropdownPortal
-              anchorRef={baseBranchTriggerRef}
-              projectId={projectId}
-              worktreeId={worktreeId}
-              currentValue={baseBranchDisplay}
-              onSelect={handleBaseBranchSelect}
-              onClose={handleBaseBranchClose}
-            />
-          )}
-
-          {/* ---- PR badges and git/PR actions (shared, REG-3025) ---- */}
-          <PullRequestActions
-            plan={headerPlan}
-            activity={headerActivity}
-            onAction={handleHeaderAction}
-            onCancel={handleCancelGitAction}
-            renderProgress={renderHeaderProgress}
-            renderMergeQueueStatus={renderMergeQueueStatus}
-          />
+          {basePicker}
+          <PullRequestActions {...git} />
         </div>
-        {/* ---- Right-aligned actions ---- */}
-        {/* Create PR sits in this cluster rather than in the status flow: it
-            is a header-level action on this worktree. `Open in` follows in
-            the top bar's own cluster, after Share and before Launch
-            (CAN-10561). */}
-        {/* `shrink-0` is load-bearing: every control inside is itself rigid
-            (`shrink-0`), so a shrinkable cluster would be squeezed narrower
-            than its contents and they would SPILL out of it — an `Open in`
-            pill here once measured 912px inside an 882px wrapper and painted
-            over the Launch button. Keeping the cluster rigid puts all the pressure on
-            the breadcrumb, which truncates, and then on the priority tiers,
-            which drop controls outright. */}
         <div className="flex shrink-0 items-center gap-2 electron-no-drag">
-          {/* Archived chats: a worktree-level action, so it rides the header
-              cluster rather than a single panel group's tab strip (which
-              also made it move around as groups were split or popped out).
-              This is the app's PRIMARY archive surface — one PrStatusBar is
-              mounted at a time, for the selected worktree. */}
-          {/* The tier class goes ON the control, not on a wrapper: it renders
-              nothing when the worktree has no archived chats, and an empty
-              wrapper still consumes one of the cluster's 8px gaps. */}
           <ArchivedChatsControl
             scope={{ projectId, worktreeId }}
             primarySurface
             className={HEADER_PRIORITY.archive}
           />
-          {/* ---- Create PR button ---- */}
-          <PullRequestCreateAction
-            plan={headerPlan}
-            activity={headerActivity}
-            onAction={handleHeaderAction}
-            onCancel={handleCancelGitAction}
-            renderProgress={renderHeaderProgress}
-          />
+          <PullRequestCreateAction {...git} />
         </div>
       </div>
-
-      {/* ---- Modals ---- */}
+    </div>
+  );
+  return (
+    <>
+      {renderWorkspace
+        ? renderWorkspace({
+            projectSettings: (
+              <ActivityCardShowMore
+                testId="pr-status-bar-project-button"
+                onClick={openProjectSettings}
+              >
+                Project settings
+              </ActivityCardShowMore>
+            ),
+            branch: branchInfo.rawLabel,
+            branches: branchInfo.hasMultiple ? repoBranches : undefined,
+            branchControl,
+            baseBranch: baseBranchDisplay
+              ? {
+                  label:
+                    hasMultipleBases && repoBranches ? (
+                      <RepoBranchesHoverCard repoBranches={repoBranches}>
+                        <span>{baseBranchDisplay}</span>
+                      </RepoBranchesHoverCard>
+                    ) : (
+                      baseBranchDisplay
+                    ),
+                  accessory: driftWarning,
+                  ...(!isMultiRepo
+                    ? {
+                        triggerRef: baseBranchTriggerRef,
+                        expanded: baseBranchDropdownOpen,
+                        onClick: handleBaseBranchClick,
+                      }
+                    : {}),
+                }
+              : undefined,
+            gitActions: <PullRequestActions {...git} section="actions" />,
+            pullRequestActions: (
+              <PullRequestActions {...git} section="pull-request" />
+            ),
+          })
+        : controls}
       {pendingPushAction !== null && (
         <BranchNotRenamedWarning
           isMultiRepo={prStatus ? prStatus.repos.length > 1 : false}
@@ -2859,6 +2621,6 @@ export const PrStatusBar = memo(function PrStatusBar({
           onClose={handleMergePrMultiClose}
         />
       )}
-    </div>
+    </>
   );
 });

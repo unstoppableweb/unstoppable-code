@@ -118,6 +118,7 @@ export {
   getGitHubPullRequestStatusInputSchema,
   GENERIC_UI_ONLY_ACTION_FIELDS,
   invalidAgentActionArguments,
+  agentActionIssueMessages,
   isCanonicalSetupWatcherEntry,
   MAX_ACTIVE_WATCHER_PAGE_SIZE,
   MAX_ACTIVE_WATCHER_QUERY_LENGTH,
@@ -555,6 +556,7 @@ export {
   type PipelineRunLocation,
   type PipelineRunWatcher,
 } from './families/pipelines';
+export { pipelineInputsSchema } from './families/pipelines/inputs';
 export {
   CLOUD_PIPELINE_EXECUTION_TYPES,
   CLOUD_RUN_CHAIN_UNSUPPORTED,
@@ -641,10 +643,13 @@ export {
   sharedArtifactActionCatalog,
   sharedArtifactDispatchJsonSchema,
   sharedArtifactActionSchema,
+  LIVE_ARTIFACT_PUBLISH_REFUSALS,
   SHARED_ARTIFACT_ACTION_TYPES,
   SHARED_ARTIFACT_PUBLISH_REFUSALS,
   SHARED_ARTIFACT_REPUBLISH_REFUSALS,
   type AppAdvisorSharedArtifactAction,
+  type AgentLiveArtifactPublishRequest,
+  type AgentLiveArtifactSource,
   type AgentSharedArtifactAudience,
   type AgentSharedArtifactPublishRequest,
   type AgentSharedArtifactRepublishRequest,
@@ -652,6 +657,8 @@ export {
   type AgentSharedArtifactsPort,
   type SharedArtifactAction,
   type SharedArtifactAudienceOption,
+  type LiveArtifactPublishOutcome,
+  type LiveArtifactPublishRefusal,
   type SharedArtifactListAudiencesOutcome,
   type SharedArtifactPublishedAccess,
   type SharedArtifactPublishOutcome,
@@ -669,6 +676,19 @@ export {
   type SharedRunCommentChat,
   type SharedRunCommentWrite,
 } from './families/shared-run-comments';
+
+export {
+  createSlackMessageActionFamily,
+  slackMessageActionCatalog,
+  slackMessageActionSchema,
+  slackMessageDispatchJsonSchema,
+  SLACK_MESSAGE_ACTION_TYPES,
+  type AgentSlackMessagePort,
+  type AgentSlackMessageRequest,
+  type SlackMessageAction,
+  type SlackMessageOutcome,
+  type SlackMessageRefusal,
+} from './families/slack-message';
 
 export {
   CAPABILITY_PACKAGE_ACTION_TYPES,
@@ -704,6 +724,4 @@ export {
   MEMORY_WRITE_ACTION_TYPES,
 } from './families/memory';
 
-// RequestSecrets, RunWithSecrets and WriteSecretsFile: schemas, results and
-// fixed texts. No surface offers them yet.
 export * from './tools/secrets';

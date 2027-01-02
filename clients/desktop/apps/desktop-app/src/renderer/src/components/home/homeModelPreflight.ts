@@ -47,17 +47,6 @@ import { homeModelDisplayLabel } from './homeModelFailureCopy';
 import { getHomeScope } from './homeScope';
 import { organizationProjectsAvailable } from '@/hooks/useCanopyOrgProjectsEnabled';
 
-/**
- * CAN-5021 — refuse a Home send before it creates anything when the client
- * already knows main will refuse its model.
- *
- * Conservative by construction: `{ ok: true }` means "no established
- * client-side blocker", never approval. Every fact is optional, and an absent
- * fact disables only the checks that depend on it; main stays authoritative.
- * The decision itself is the model picker's row gate, so Home cannot refuse a
- * row the picker offers as selectable or accept one it hides.
- */
-
 export type HomeModelRefusalReason =
   | 'needs-account'
   | 'needs-purchase'
@@ -70,46 +59,23 @@ export type HomeModelPreflightResult =
   | { ok: true }
   | { ok: false; reason: HomeModelRefusalReason; modelLabel: string };
 
-/** What the client knows about the selected work context. Absent = unknown. */
 export interface HomeModelEligibilityFacts {
-  /** The saved credential is a guest. Absent when the account was unreadable. */
   readonly isGuest?: boolean;
-  /**
-   * Model-library access for the owner of the selected work. Absent when the
-   * read has not landed, failed, or describes another account.
-   */
   readonly libraryAccess?: ModelLibraryAccess;
-  /** Billing seed a Home-created chat starts with (`resolveBillingSeed`). */
   readonly billingSeed?: ChatBillingFramework;
-  /**
-   * Organization model policy for the selected work's owner. Absent until an
-   * account read has produced a policy, or when the owner is not known.
-   */
   readonly modelPolicy?: ReadonlySet<string>;
-  /** That owner's organization makes its gateway the only route. */
   readonly modelGatewayEnforced?: boolean;
-  /**
-   * The model registries and the gateway catalog have both hydrated, so a
-   * model missing from them is absent rather than not loaded yet.
-   */
   readonly catalogLoaded?: boolean;
 }
 
 export interface HomeModelSelection {
-  /** The effective, pinned model (`resolveHomeEffectiveModelSettings`). */
   model: string;
   executionHarness?: ModelHarness;
-  /** The accepted destination route when retrying an existing chat. */
   aiCreditsRouted?: boolean;
 }
 
 const NO_POLICY: ReadonlySet<string> = new Set<string>();
 
-/**
- * Billing-source availability is hook-only (`useProviderAvailability`), so the
- * gate receives it as still loading: the same optimistic treatment the picker
- * gives an in-flight probe. A missing subscription or balance is left to main.
- */
 const UNKNOWN_AVAILABILITY: ProviderModelAvailability = {
   selectable: true,
   nativeAuth: true,
@@ -155,9 +121,6 @@ function refusalReason(
   facts: HomeModelEligibilityFacts,
 ): HomeModelRefusalReason | null {
   const { model, executionHarness } = selection;
-  // Judged before the gate with the tri-state readiness guard: a gateway id
-  // the cold route catalog cannot translate yet is unknown, not blocked. No
-  // account fact is consulted, so an unreadable account cannot bypass it.
   if (
     facts.modelPolicy !== undefined &&
     isModelBlockedTriState(
@@ -168,8 +131,6 @@ function refusalReason(
   )
     return 'org-policy';
   const provider = selectionProvider(selection);
-  // Main refuses an unresolved id only in its Claude and Codex sessions;
-  // Cursor, Copilot, OpenCode, and local Ollama keep their own catalogs.
   const nativeOrGateway = provider === 'claude' || provider === 'codex';
   const catalog = getCurrentModelHarnessCatalog();
   const catalogHasModels =
@@ -181,16 +142,12 @@ function refusalReason(
     catalogHasModels &&
     nativeOrGateway &&
     isUnavailableModelSelection(model, provider);
-  // The route a Home-created tab bills, as `resolveHomeAiCreditsRouted`
-  // derives it. Without a seed only a gateway-only model is credits-routed.
   const aiCreditsRouted =
     selection.aiCreditsRouted ??
     isTabAiCreditsRouted({
       ...billingSeedFields(facts.billingSeed),
       model,
     });
-  // The library lock folds guest-ness and access together
-  // (`resolveModelLibraryLock`), so an unreadable account applies no lock.
   const library =
     facts.isGuest === undefined
       ? { isGuest: false }
@@ -204,9 +161,6 @@ function refusalReason(
       gatingEnabled: true,
       availability: UNKNOWN_AVAILABILITY,
       billingValue: aiCreditsRouted ? 'ai-credits' : 'subscription',
-      // The picker's credits funding row: only Claude and Codex models bill
-      // AI Credits; the gate keeps its own Ollama/Cursor/Copilot/OpenCode
-      // carve-outs for routability.
       requireCredits: aiCreditsRouted && nativeOrGateway,
       lockedProvider: undefined,
       lockedProviderBehavior: 'disabled',
@@ -215,8 +169,6 @@ function refusalReason(
       canStartNewChat: false,
       modelPolicy: NO_POLICY,
       staleAgent: unknownModel,
-      // A cold route table makes every model look like a non-org route, so
-      // enforcement is applied only once routes exist (the gate's own guard).
       modelGatewayEnforced:
         facts.modelGatewayEnforced === true && hasGatewayModelRoutes(),
       ...library,
@@ -224,7 +176,6 @@ function refusalReason(
   );
 }
 
-/** Pure, synchronous. Unknown facts disable only the checks that need them. */
 export function evaluateHomeModelEligibility(
   selection: HomeModelSelection,
   facts: HomeModelEligibilityFacts,
@@ -239,7 +190,6 @@ export function evaluateHomeModelEligibility(
       };
 }
 
-/** Mirrors `useGuestCredentialState`: an unreadable account is unknown. */
 async function readIsGuest(): Promise<boolean | undefined> {
   const loadAccount = window.api?.loadCanopyCloudAccount;
   if (typeof loadAccount !== 'function') return undefined;
@@ -249,16 +199,11 @@ async function readIsGuest(): Promise<boolean | undefined> {
       ? undefined
       : isGuestAccount(account);
   } catch (error) {
-    // Unknown disables only the checks that need it; record the failed read.
     reportClientAppError(error);
     return undefined;
   }
 }
 
-/**
- * Mirrors `useWorkModelLibraryAccess`: the selected work's own owner scope,
- * bound to the account the personal read describes.
- */
 async function readLibraryAccess(
   workspaceId: string | null,
 ): Promise<ModelLibraryAccess | undefined> {
@@ -274,18 +219,11 @@ async function readLibraryAccess(
       ? read.access
       : undefined;
   } catch (error) {
-    // Unknown disables only the checks that need it; record the failed read.
     reportClientAppError(error);
     return undefined;
   }
 }
 
-/**
- * Policy and gateway facts for the selected work's owner. Home only targets
- * work in the selected context, whose owner the catalog store already tracks
- * as the active owner; a target outside that scope, or a context that has not
- * hydrated, has no owner the client can name.
- */
 function readOwnerPolicyFacts(
   workspaceId: string | null,
 ): Pick<HomeModelEligibilityFacts, 'modelPolicy' | 'modelGatewayEnforced'> {
@@ -314,7 +252,6 @@ let lastLoaded: LoadedHomeModelFacts | null = null;
 let loadSequence = 0;
 let lastLoadedSequence = 0;
 
-/** Never throws; a rejected read becomes an unknown fact. */
 export async function loadHomeModelEligibilityFacts(
   workspaceId: string | null,
 ): Promise<HomeModelEligibilityFacts> {
@@ -336,7 +273,6 @@ export async function loadHomeModelEligibilityFacts(
     ...readOwnerPolicyFacts(workspaceId),
     catalogLoaded: hasHydratedModelRegistry() && hasHydratedGatewayCatalog(),
   };
-  // Keep only the newest load, and never one that straddled an account change.
   if (
     sequence > lastLoadedSequence &&
     useWorkspaceContextStore.getState().accountEpoch === accountEpoch
@@ -364,11 +300,6 @@ export async function preflightHomeModel(
   );
 }
 
-/**
- * The most recently loaded facts for this work context and account, evaluated
- * again. Lets a late refusal name a specific cause it can still establish;
- * otherwise `{ ok: true }` and the caller uses generic copy.
- */
 export function cachedHomeModelRefusal(
   workspaceId: string | null,
   selection: HomeModelSelection,

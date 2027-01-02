@@ -18,7 +18,6 @@ import {
 import type { LedgerEntryRowDetails } from './ledger-entry-attribution';
 import type { LedgerEntrySlots, LedgerOpenEntry } from './ledger-entry-slots';
 
-/** Inputs for one entry thread in a Ledger list. */
 export interface LedgerEntryThreadProps {
   readonly thread: LedgerThread<LedgerEntrySearchItem>;
   readonly context: LedgerEntryPostContext;
@@ -27,9 +26,7 @@ export interface LedgerEntryThreadProps {
     entry: LedgerEntrySearchItem,
   ) => LedgerEntrySlots | undefined;
   readonly openEntry: LedgerOpenEntry | null;
-  /** The correction box under this thread's replies, when correcting it. */
   readonly correctionBox?: ReactNode;
-  /** Marks a pinned entry shown above the ordinary thread list. */
   readonly pinned?: boolean;
 }
 
@@ -54,24 +51,20 @@ function orderedThreadLines(
   corrections: readonly LedgerEntrySearchItem[],
 ): ThreadLine[] {
   const lines: ThreadLine[] = [
-    ...activities.map(
-      (item, order): ThreadLine => ({
-        kind: 'activity',
-        key: `activity:${item.key}`,
-        occurredAt: item.occurredAt,
-        item,
-        order,
-      }),
-    ),
-    ...corrections.map(
-      (entry, index): ThreadLine => ({
-        kind: 'correction',
-        key: `correction:${entry.entryId}`,
-        occurredAt: entry.createdAt,
-        entry,
-        order: activities.length + index,
-      }),
-    ),
+    ...activities.map((item, order): ThreadLine => ({
+      kind: 'activity',
+      key: `activity:${item.key}`,
+      occurredAt: item.occurredAt,
+      item,
+      order,
+    })),
+    ...corrections.map((entry, index): ThreadLine => ({
+      kind: 'correction',
+      key: `correction:${entry.entryId}`,
+      occurredAt: entry.createdAt,
+      entry,
+      order: activities.length + index,
+    })),
   ];
   return lines.sort((left, right) => {
     const leftTime = Date.parse(left.occurredAt);
@@ -87,7 +80,6 @@ function orderedThreadLines(
   });
 }
 
-/** Shows a root entry, its corrections, changes and correction box. */
 export const LedgerEntryThread = memo(function LedgerEntryThread({
   thread,
   context,

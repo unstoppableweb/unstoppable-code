@@ -10,16 +10,10 @@ import {
   type AgentModelConfig,
   type ChatTabPluginSelections,
   hasAnySelections,
-  THINKING_LEVELS,
-  THINKING_UI_LEVELS,
   type ThinkingLevel,
-  type ThinkingUiLevel,
 } from '@canopy/desktop-shared/types';
 import { normalizePluginSelections } from '@canopy/execution-engine/lib/plugin-selections-normalization';
-import {
-  getShareablePluginRefKey,
-  type ShareablePluginRef,
-} from '@canopy/execution-engine/plugin-refs';
+import type { ShareablePluginRef } from '@canopy/execution-engine/plugin-refs';
 import type { PipelineInputDef } from '@canopy/execution-engine/types/pipeline';
 import type {
   EditableHookAction,
@@ -76,17 +70,6 @@ export function getHookEnvVarDefinitionsForTrigger(
     }
     return true;
   });
-}
-
-/**
- * Returns the UI-selectable thinking levels for the editor dropdown.
- *
- * The provider distinction was removed alongside the unified UI cycle (see
- * `THINKING_UI_LEVELS` in `@canopy/desktop-shared/types`), so the dropdown is now uniform
- * across providers.
- */
-export function getThinkingOptions(): ThinkingUiLevel[] {
-  return [...THINKING_UI_LEVELS];
 }
 
 export function buildCommandAction(
@@ -225,14 +208,7 @@ export function updateChatAction(
     ifCommand?: string;
     plugins?: ShareablePluginRef[];
     pluginSelections?: ChatTabPluginSelections;
-    /**
-     * Tri-state on update: `true` writes the field, `undefined` removes it,
-     * and an absent key leaves any existing value untouched. We never write
-     * the literal `false` — see the "omit absent/false values" decision in
-     * the frontend plan.
-     */
     allowChatConcurrency?: boolean;
-    /** Tri-state, same contract as `allowChatConcurrency`. */
     autoArchive?: boolean;
   },
 ): HookActionFormAction {
@@ -355,12 +331,6 @@ export function updatePipelineAction(
     source?: PipelineHookSource;
     id?: string;
     inputs?: Record<string, string>;
-    /**
-     * Tri-state on update: `true` writes the field, `undefined` removes it,
-     * and an absent key leaves any existing value untouched. We never write
-     * the literal `false` — see the "omit absent/false values" decision in
-     * the frontend plan.
-     */
     allowPipelineConcurrency?: boolean;
   },
 ): HookActionFormAction {
@@ -456,114 +426,6 @@ export function parseActionType(value: string): EditableHookAction['type'] {
   return 'command';
 }
 
-function parseThinkingLevel(value: string): ThinkingLevel | undefined {
-  const normalized = THINKING_LEVELS.find((level) => level === value);
-  return normalized;
-}
-
-function withoutThinkingLevel(config: AgentModelConfig): AgentModelConfig {
-  const next = { ...config };
-  delete next.thinkingLevel;
-  return next;
-}
-
-function withoutFastMode(config: AgentModelConfig): AgentModelConfig {
-  const next = { ...config };
-  delete next.fastMode;
-  return next;
-}
-
-export function applyChatModelSelection(
-  action: HookActionFormAction,
-  nextModelValue: string,
-): HookActionFormAction {
-  if (action.type !== 'chat') {
-    return action;
-  }
-
-  const nextModel = nextModelValue.trim();
-  const resolvedModel = nextModel.length > 0 ? nextModel : undefined;
-  return preserveLocalPluginSelectionOverlay(
-    action,
-    buildChatAction(
-      action.prompt,
-      resolvedModel,
-      action.modelConfig?.thinkingLevel ?? action.thinking,
-      getActionUiId(action),
-      action['if-command'],
-      action.plugins,
-      action.allowChatConcurrency,
-      action.modelConfig,
-      action.autoArchive,
-      action.pluginSelections,
-    ),
-  );
-}
-
-export function applyChatThinkingSelection(
-  action: HookActionFormAction,
-  nextThinkingValue: string,
-): HookActionFormAction {
-  if (action.type !== 'chat') {
-    return action;
-  }
-
-  const parsed = parseThinkingLevel(nextThinkingValue.trim());
-  const nextThinking = parsed ?? undefined;
-  const restModelConfig = withoutThinkingLevel(action.modelConfig ?? {});
-  const nextModelConfig = {
-    ...restModelConfig,
-    ...(nextThinking ? { thinkingLevel: nextThinking } : {}),
-  };
-
-  return preserveLocalPluginSelectionOverlay(
-    action,
-    buildChatAction(
-      action.prompt,
-      action.model,
-      nextThinking,
-      getActionUiId(action),
-      action['if-command'],
-      action.plugins,
-      action.allowChatConcurrency,
-      nextModelConfig,
-      action.autoArchive,
-      action.pluginSelections,
-    ),
-  );
-}
-
-export function applyChatFastModeSelection(
-  action: HookActionFormAction,
-  nextFastMode: boolean | undefined,
-): HookActionFormAction {
-  if (action.type !== 'chat') {
-    return action;
-  }
-
-  const restModelConfig = withoutFastMode(action.modelConfig ?? {});
-  const nextModelConfig = {
-    ...restModelConfig,
-    ...(typeof nextFastMode === 'boolean' ? { fastMode: nextFastMode } : {}),
-  };
-
-  return preserveLocalPluginSelectionOverlay(
-    action,
-    buildChatAction(
-      action.prompt,
-      action.model,
-      nextModelConfig.thinkingLevel ?? action.thinking,
-      getActionUiId(action),
-      action['if-command'],
-      action.plugins,
-      action.allowChatConcurrency,
-      nextModelConfig,
-      action.autoArchive,
-      action.pluginSelections,
-    ),
-  );
-}
-
 export function applyPipelineFastModeSelection(
   action: HookActionFormAction,
   nextFastMode: boolean | undefined,
@@ -580,55 +442,6 @@ export function applyPipelineFastModeSelection(
     action.allowPipelineConcurrency,
     typeof nextFastMode === 'boolean' ? { fastMode: nextFastMode } : undefined,
   );
-}
-
-/**
- * Replace the `plugins` array on a chat action with a new (already-validated)
- * portable ref list, deduplicated by canonical key. Drops the field entirely
- * when the resulting list is empty so editor state does not carry empty
- * arrays around.
- */
-export function applyChatPlugins(
-  action: HookActionFormAction,
-  nextPlugins: ShareablePluginRef[],
-): HookActionFormAction {
-  if (action.type !== 'chat') {
-    return action;
-  }
-
-  const seen = new Set<string>();
-  const deduped: ShareablePluginRef[] = [];
-  for (const ref of nextPlugins) {
-    try {
-      const key = getShareablePluginRefKey(ref);
-      if (seen.has(key)) {
-        continue;
-      }
-      seen.add(key);
-      deduped.push(ref);
-    } catch {
-      // Skip malformed refs — they would fail strict canopy.json validation
-      // anyway, so silently dropping here is safe.
-    }
-  }
-
-  return updateChatAction(action, {
-    plugins: deduped.length > 0 ? deduped : undefined,
-  });
-}
-
-/** Replace the full runtime plugin selection set on a hook chat action. */
-export function applyChatPluginSelections(
-  action: HookActionFormAction,
-  nextSelections: ChatTabPluginSelections,
-): HookActionFormAction {
-  if (action.type !== 'chat') {
-    return action;
-  }
-  const normalized = normalizePluginSelections(nextSelections);
-  return updateChatAction(action, {
-    pluginSelections: hasAnySelections(normalized) ? normalized : undefined,
-  });
 }
 
 const PIPELINE_HOOK_SOURCES: ReadonlySet<PipelineHookSource> =
@@ -670,8 +483,6 @@ export function trimHookActionDraft(
       id: action.id.trim(),
     };
     if (action.inputs && Object.keys(action.inputs).length > 0) {
-      // Trim keys, drop blanks. Non-empty values are passed through as-is so
-      // authors can preserve trailing/leading whitespace inside templates.
       const trimmedInputs: Record<string, string> = {};
       for (const [rawKey, rawValue] of Object.entries(action.inputs)) {
         if (typeof rawKey !== 'string') {
@@ -742,8 +553,6 @@ export function trimHookActionDraft(
       action.pluginSelections,
     );
   }
-  // Only the literal `true` survives trimming — absent and `false` are
-  // dropped so persisted JSON never carries a redundant `false`.
   if (action.allowChatConcurrency === true) {
     nextAction.allowChatConcurrency = true;
   }

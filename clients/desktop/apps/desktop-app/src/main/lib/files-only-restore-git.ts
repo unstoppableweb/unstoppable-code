@@ -17,13 +17,6 @@ async function hasGitPointer(checkoutPath: string): Promise<boolean> {
   }
 }
 
-/**
- * Whether a checkout restored from a files-only archive is still Git-less: no
- * `.git` pointer at its root nor, for multi-repo, in any `repos/` entry. Its
- * archive then keeps the files through the files-only recovery; an installed
- * pointer takes the Git capture. Shared by that archive and project deletion's
- * admission (CAN-4985).
- */
 export async function isFilesOnlyRestoreGitless(
   checkoutPath: string,
   workspaceType: 'single-repo' | 'multi-repo',

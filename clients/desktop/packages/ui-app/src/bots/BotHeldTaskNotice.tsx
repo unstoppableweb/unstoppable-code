@@ -7,18 +7,11 @@ import { REPLAY_BLOCK_CLASS } from '@canopy/ui-shared/lib/replay-privacy';
 import { BOT_HELD_TASK_COPY } from './bots-copy';
 
 export interface BotHeldTaskNoticeProps {
-  /** The Bot's Work at once now: how many tasks it runs at a time. */
   readonly workAtOnce: number;
-  /** Opens the Bot's settings at Work at once. Absent: no Change button. */
   readonly onChange?: () => void;
   readonly testId?: string;
 }
 
-/**
- * The one quiet line in a held Bot task's chat (CAN-10290): the task waits
- * for a free slot and starts by itself, so it reads as a state, with no
- * icon and no warning ink. Change opens the Bot's Work at once.
- */
 export function BotHeldTaskNotice({
   workAtOnce,
   onChange,
@@ -49,11 +42,6 @@ export function BotHeldTaskNotice({
   );
 }
 
-/**
- * A held task's first message, greyed as queued in its chat until a slot
- * frees (CAN-10389). It takes the empty chat's place, so the chat reads as
- * waiting to start rather than empty. Display only: main sends it.
- */
 export function BotHeldTaskQueuedMessage({
   text,
   testId = 'bot-held-task-queued-message',

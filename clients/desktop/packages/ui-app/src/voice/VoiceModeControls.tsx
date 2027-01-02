@@ -41,41 +41,25 @@ import { useOptionalCanopyClient } from '@canopy/app-state/CanopyClientProvider'
 
 const noSubscription = (): (() => void) => () => undefined;
 
-/** The composer key voice mode uses for a chat. */
 export function voiceModeComposerKey(target: VoiceChatTarget | null): string {
   return target === null
     ? 'home'
     : JSON.stringify([target.projectId, target.worktreeId, target.chatId]);
 }
 
-/** A focusable element slot that its owner fills through a callback ref. */
 interface FocusSlot {
   current: HTMLElement | null;
 }
 
-/** Voice mode's state, as one composer sees it. */
 export interface ComposerVoiceMode {
   readonly client: VoiceModeClient;
   readonly composer: VoiceModeComposer;
-  /** Voice mode runs in this composer now. */
   readonly active: boolean;
   readonly snapshot: VoiceModeSnapshot;
-  /** Why voice mode last ended early here, or null. */
   readonly failure: string | null;
-  /**
-   * The composer's voice mode button, where focus returns when the voice
-   * view closes with the call.
-   */
   readonly button: FocusSlot;
 }
 
-/**
- * The host's voice mode while it offers it in a composer for `target`, or
- * null: a host without the `voiceMode` capability, one that doesn't offer it
- * there now (its flag is off, or the chat's computer can't take a call), or
- * a composer that doesn't offer it (`offered`: false). Follows the host as
- * that changes.
- */
 function useOfferedVoiceMode(
   target: VoiceChatTarget | null,
   offered: boolean,
@@ -96,13 +80,6 @@ function useOfferedVoiceMode(
   return offers ? client : null;
 }
 
-/**
- * Voice mode for one composer (CAN-8468), or null where the host doesn't
- * offer it (see `useOfferedVoiceMode`) or the composer doesn't
- * (`offered`: false).
- * `target` is the composer's chat, or null on Home. Keeps the composer's
- * session alive while it shows, and ends it on Esc.
- */
 export function useComposerVoiceMode(
   target: VoiceChatTarget | null,
   offered = true,
@@ -136,12 +113,6 @@ export function useComposerVoiceMode(
   );
   const [button] = useState<FocusSlot>(() => ({ current: null }));
   const active = client !== null && snapshot.key === composer.key;
-  // Esc ends voice mode from anywhere in the window. It joins the shared
-  // Escape stack on the page layer, below any dialog, sheet or drawer, so
-  // those still take Esc first; and Esc-Esc cancelling the chat's turn waits
-  // until voice mode has ended. Like any page-level Escape, starting or
-  // stopping voice mode counts as an Escape-stack change for surfaces that
-  // watch it.
   useOverlayEscape(active, () => client?.stop(), undefined, {
     layer: 'page',
   });
@@ -156,12 +127,6 @@ export function useComposerVoiceMode(
   };
 }
 
-/**
- * The voice mode button beside the dictation microphone, for one composer:
- * starts voice mode there, or ends it. Why it last ended early shows in
- * {@link ComposerVoiceModeFailure} above the composer, so the button keeps
- * its normal look.
- */
 export function ComposerVoiceModeButton({
   voiceMode,
   disabled = false,
@@ -170,7 +135,6 @@ export function ComposerVoiceModeButton({
 }: {
   readonly voiceMode: ComposerVoiceMode;
   readonly disabled?: boolean;
-  /** Takes Send's place and look while the draft is empty. */
   readonly primary?: boolean;
   readonly tapTarget?: ComposerSendButtonTapTarget;
 }): JSX.Element {
@@ -198,11 +162,6 @@ export function ComposerVoiceModeButton({
   );
 }
 
-/**
- * Why voice mode last ended early in this composer, as a notice above it,
- * with Try again and a dismiss. Only the composer whose chat the failed
- * call was for shows it.
- */
 export function ComposerVoiceModeFailure({
   voiceMode,
 }: {
@@ -224,7 +183,6 @@ export function ComposerVoiceModeFailure({
           variant="primary"
           data-testid="voice-mode-failure-retry"
           onClick={() => {
-            // A start already on its way clears the failure itself.
             if (client.snapshot().key !== null) return;
             client.start(composer);
           }}
@@ -238,18 +196,10 @@ export function ComposerVoiceModeFailure({
   );
 }
 
-/** What a host panel gives the voice view it covers. */
 export interface VoiceModeViewHostValue {
-  /**
-   * The panel the view covers: positioned, and not the scroll container.
-   * Null until it mounts; the view then covers the window.
-   */
   readonly element: HTMLElement | null;
-  /** The chat's title, for the view's header; none on Home. */
   readonly title?: string | null;
-  /** The computer the call connects to; none for this computer. */
   readonly computerName?: string | null;
-  /** Draws the active brand's mark at `size` px, for chats with no Bot. */
   readonly renderProductMark?: (size: number) => ReactNode;
 }
 
@@ -257,13 +207,6 @@ const VoiceModeViewHostContext = createContext<VoiceModeViewHostValue | null>(
   null,
 );
 
-/**
- * Names the panel a composer's voice view covers (the chat pane, or Home's
- * main pane), so the view never covers the sidebar and can't be trapped by
- * a transformed ancestor. Without one the view covers the window. The view
- * stacks above the panel's own content and below dialogs, toasts and
- * menus, which portal outside it.
- */
 export function VoiceModeViewHost({
   children,
   element,
@@ -282,20 +225,11 @@ export function VoiceModeViewHost({
   );
 }
 
-/** How a running voice mode shows: covering the chat, or as a bar. */
 export type VoiceModePresentation = 'view' | 'bar';
 
-/** Below this host width voice mode opens its view. */
 export const VOICE_MODE_VIEW_BELOW_PX = 640;
-/** From this width it shows the bar; between the two it keeps the last. */
 export const VOICE_MODE_BAR_FROM_PX = 672;
 
-/**
- * The presentation for a host `width`, given the last one (null before the
- * first measurement). Inside the band between the thresholds the last one
- * holds, so a width that wobbles there never flips it; a first measurement
- * there starts as the bar.
- */
 export function nextVoiceModePresentation(
   previous: VoiceModePresentation | null,
   width: number,
@@ -305,28 +239,17 @@ export function nextVoiceModePresentation(
   return previous ?? 'bar';
 }
 
-/**
- * Whether a running voice mode shows its view or its bar, from the width of
- * the panel the view would cover (or the window, without one), measured
- * before the first paint so a phone never flashes the bar. Expand and
- * Minimize (`choose`) override the width until the call ends, through
- * resizes and rotation. The width decides alone, never the host's identity:
- * a narrow desktop chat pane opens the view too.
- */
 export function useVoiceModePresentation(
   hostElement: HTMLElement | null,
   active: boolean,
 ): {
   readonly presentation: VoiceModePresentation;
-  /** Narrow enough for the view, or expanded; Minimize doesn't clear it. */
   readonly wantsView: boolean;
-  /** Expand was pressed here, so this mount takes the view. */
   readonly expanded: boolean;
   readonly choose: (presentation: VoiceModePresentation) => void;
 } {
   const [measured, setMeasured] = useState<VoiceModePresentation | null>(null);
   const [chosen, setChosen] = useState<VoiceModePresentation | null>(null);
-  // A new call starts from the width again.
   const [wasActive, setWasActive] = useState(active);
   if (wasActive !== active) {
     setWasActive(active);
@@ -364,31 +287,25 @@ export function useVoiceModePresentation(
   };
 }
 
-/**
- * Who voice mode in `target` talks to: the chat's Bot glyph, or the
- * product mark on Home, in a chat without a Bot, or for a Bot the host
- * can't name. The Orchestrator's default glyph falls back to the product
- * mark, as `OrchestratorGlyph` falls back to the surface's own mark.
- */
 export function useVoiceModeIdentity(
   target: VoiceChatTarget | null,
   renderProductMark?: (size: number) => ReactNode,
 ): VoiceModeIdentity {
   const botId = target === null ? null : botIdForProjectId(target.projectId);
   const identity = useBotIdentity(botId ?? undefined);
-  if (
-    identity === null ||
-    (botId === APP_ADVISOR_BOT_ID && identity.glyph.kind === 'default')
-  ) {
-    return renderProductMark
-      ? { kind: 'product', renderMark: renderProductMark }
-      : { kind: 'product' };
-  }
-  return { kind: 'bot', glyph: identity.glyph };
+  const product = {
+    kind: 'product',
+    ...(renderProductMark ? { renderMark: renderProductMark } : {}),
+  } as const;
+  if (identity === null) return product;
+  return {
+    kind: 'bot',
+    glyph: identity.glyph,
+    botId: identity.botId,
+    ...(botId === APP_ADVISOR_BOT_ID ? { unset: product } : {}),
+  };
 }
 
-// Which composer shows the view for a chat mounted twice (web has two chat
-// panel mounts): the first to claim it, per client and composer key.
 const viewClaims = new WeakMap<VoiceModeClient, Map<string, symbol[]>>();
 const claimListeners = new Set<() => void>();
 let claimVersion = 0;
@@ -409,12 +326,6 @@ function readClaimVersion(): number {
   return claimVersion;
 }
 
-/**
- * Whether this composer owns the voice view for its chat. Becoming
- * `preferred` (an explicit Expand) moves its claim to the front, so the
- * view moves to that mount; turning `preferred` off later leaves the
- * claim's place unchanged.
- */
 function useVoiceModeViewClaim(
   client: VoiceModeClient,
   key: string,
@@ -451,12 +362,6 @@ function useVoiceModeViewClaim(
   return viewClaims.get(client)?.get(key)?.[0] === token;
 }
 
-/**
- * The view in its host panel (or, without one, in the page's body, so it
- * covers the window), as a labelled modal region: focus moves into it as
- * it opens, what it covers is inert while it shows, and focus returns as it
- * closes (`onClosed`).
- */
 function VoiceModeViewPortal({
   host,
   onClosed,
@@ -482,8 +387,6 @@ function VoiceModeViewPortal({
       covered.push(element);
     };
     for (const child of Array.from(target.children)) cover(child);
-    // Inside a host panel, content it adds later is covered too. Over the
-    // window, a dialog opened later stays usable above the view.
     const observer =
       host !== null && typeof MutationObserver !== 'undefined'
         ? new MutationObserver((records) => {
@@ -507,17 +410,6 @@ function VoiceModeViewPortal({
   return createPortal(children(setView), target);
 }
 
-/**
- * Voice mode in a composer while it runs there (CAN-8468): its view over
- * the chat in a narrow panel (or after Expand), otherwise its bar in the
- * composer. If the same chat shows in two composers, only one shows the
- * view; the other shows the bar. Renders nothing while voice mode is off
- * here.
- *
- * `promptKey` names the prompt that waits on the person in this composer
- * now (a tool approval, a question, a plan to approve), or null. The view
- * would cover it, so each new prompt minimizes the view to the bar.
- */
 export function ComposerVoiceModeSurface({
   voiceMode,
   promptKey = null,
@@ -530,20 +422,12 @@ export function ComposerVoiceModeSurface({
   const { client, composer, active, snapshot, button } = voiceMode;
   const { presentation, wantsView, expanded, choose } =
     useVoiceModePresentation(hostElement, active);
-  // Only a mount narrow enough for the view (or expanded) claims it, so a
-  // wide or hidden mount of the same chat never keeps it from a narrow one.
-  // Expand moves the view here. Minimize in a narrow mount keeps its claim,
-  // so the view doesn't jump to another mount; Minimize in a wide mount
-  // that was expanded drops the claim, handing the view back to a narrow
-  // mount of the same chat if one wants it.
   const owner = useVoiceModeViewClaim(
     client,
     composer.key,
     active && wantsView,
     expanded,
   );
-  // Tracked only during a call, so a prompt already waiting when the call
-  // starts opens it as the bar too. Expand still shows the view after.
   const callPromptKey = active ? promptKey : null;
   const [seenPromptKey, setSeenPromptKey] = useState<string | null>(null);
   if (seenPromptKey !== callPromptKey) {
@@ -564,8 +448,6 @@ export function ComposerVoiceModeSurface({
     },
     [expand],
   );
-  // Focus goes back where the person was: the bar's Expand while the call
-  // goes on, the voice mode button once it has ended (or failed).
   const returnFocus = useCallback((): void => {
     const next =
       client.snapshot().key === composer.key ? expand.current : button.current;
@@ -610,8 +492,6 @@ export function ComposerVoiceModeSurface({
               if (proposal === null) return;
               const { handoffId } = proposal;
               setAnsweredId(handoffId);
-              // A refused tap (answered by voice, or an older computer)
-              // leaves the card answerable again.
               void client.answerProposal(send).then((taken) => {
                 if (!taken)
                   setAnsweredId((id) => (id === handoffId ? null : id));

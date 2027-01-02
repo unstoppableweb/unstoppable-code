@@ -19,19 +19,10 @@ export interface PendingImport {
   entry: ImportStateStagedEntry;
 }
 
-/**
- * The sources consolidation can consume, in the one definition shared by the
- * consolidation input reader and rebuild's drain loop. Staged files the
- * ledger does not describe are listed separately: consolidation skips them
- * until the next import run restages them and heals the ledger.
- */
 export interface PendingSources {
-  /** Top-level `inbox/*.md` filenames, oldest first. */
   inboxFiles: string[];
   imports: PendingImport[];
-  /** Staged `imported/*.md` files consolidation cannot use yet. */
   unusableImports: string[];
-  /** The import ledger could not be read, so no staged file is usable. */
   ledgerUnreadable: boolean;
 }
 
@@ -44,7 +35,6 @@ function isNodeError(error: unknown, code: string): boolean {
   );
 }
 
-/** Markdown files directly in `directory`, sorted; missing means none. */
 async function listMarkdownFiles(
   scopeDir: string,
   directory: string,
@@ -62,10 +52,6 @@ async function listMarkdownFiles(
   }
 }
 
-/**
- * Pending inbox notes. Filenames are ISO-timestamp-prefixed, so the
- * lexicographic sort is chronological (oldest first).
- */
 export function listPendingInboxNotes(scopeDir: string): Promise<string[]> {
   return listMarkdownFiles(scopeDir, join(scopeDir, 'inbox'));
 }
@@ -122,10 +108,4 @@ export async function listPendingSources(
     else unusableImports.push(filename);
   }
   return { inboxFiles, imports, unusableImports, ledgerUnreadable: false };
-}
-
-/** Sources consolidation can still consume: inbox notes plus usable imports. */
-export async function countPendingSources(scopeDir: string): Promise<number> {
-  const pending = await listPendingSources(scopeDir);
-  return pending.inboxFiles.length + pending.imports.length;
 }

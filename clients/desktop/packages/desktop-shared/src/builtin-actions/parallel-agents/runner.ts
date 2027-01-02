@@ -107,13 +107,6 @@ async function runSinglePrompt(
   index: number,
   env: NodeJS.ProcessEnv,
 ): Promise<AgentResult> {
-  // Each agent invokes the Claude SDK directly in this subprocess, which
-  // inherits `secretEnv` alongside every other env var — it CAN read a
-  // pipeline secret, and if it echoes one back (including into an SDK
-  // error message, e.g. by quoting a failing prompt or tool result), every
-  // one of these outputs writes straight to disk, bypassing the parent
-  // process's stdout-level `SecretValueRedactor` entirely. Computed before
-  // the try block so it's available to redact the failure path too.
   const secretValues = parseAgentSecretValuesEnv(
     getBrandEnv(env, 'AGENT_SECRET_VALUES'),
   );
@@ -138,7 +131,6 @@ async function runSinglePrompt(
         permissionPreset,
         systemPrompt: descriptor.system_prompt,
         schema,
-        // Every child speaks for the step's one agent session.
         ledgerTools: readPipelineLedgerTools(env),
       }),
     });
@@ -153,11 +145,6 @@ async function runSinglePrompt(
     }
 
     const result = extractFinalResult(events, schema !== undefined);
-    // `text_response` uses `redactNormalizedText` (see its doc comment in
-    // agent-prompt/logic.ts): a multi-line secret echoed verbatim only
-    // exact-matches before normalizing collapses its internal newlines,
-    // while a secret whose internal whitespace the agent reformatted only
-    // exact-matches after normalizing reconstitutes it.
     const redactedRawText = redactNormalizedPreservingFormat(
       result.rawText,
       secretValues,
@@ -208,14 +195,6 @@ async function runSinglePrompt(
     return {
       index,
       status: 'failure',
-      // `redactNormalizedText`, not plain `redactValues`: a secret whose
-      // internal whitespace got reformatted (or a multi-line secret echoed
-      // verbatim) into this SDK failure message needs the same protection
-      // as every other free-text output field (see its doc comment in
-      // agent-prompt/logic.ts).
-      // Formatting preserved: this lands in the durable `parallel-results.json`,
-      // where a provider's multi-line error was being flattened whether a secret
-      // matched or not. Same matching strength, no reformatting.
       error: redactNormalizedPreservingFormat(message, secretValues),
     };
   }

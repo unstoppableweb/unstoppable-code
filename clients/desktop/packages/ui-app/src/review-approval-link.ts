@@ -1,5 +1,3 @@
-// Dedicated entry for the review approval "Link GitHub" notice and its hooks
-// (CAN-7162), so host activity surfaces don't import the package barrel.
 export {
   ReviewApprovalLinkNotice,
   PullRequestReviewApprovalNotice,

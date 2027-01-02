@@ -10,7 +10,6 @@ import { CapabilityGate } from './CapabilityGate';
 import { SKILL_SUGGESTION_COPY } from './SkillSuggestionBanner';
 import { Surface } from '@canopy/ui-shared/components';
 
-/** One open suggestion as the list shows it; hosts map their own shape. */
 export interface SkillSuggestionListItem {
   readonly id: string;
   readonly kind: 'prompt' | 'chain';
@@ -18,7 +17,6 @@ export interface SkillSuggestionListItem {
   readonly summary: string;
   readonly occurrenceCount: number;
   readonly chainSkills: readonly string[];
-  /** Redacted example requests; hosts pass none for private work. */
   readonly examples: readonly string[];
   readonly ownerLabel: string;
   readonly lastSeenAt: number;
@@ -28,7 +26,6 @@ export interface SkillSuggestionsListProps {
   readonly suggestions: readonly SkillSuggestionListItem[];
   readonly onCreate: (id: string) => void;
   readonly onDismiss: (id: string) => void;
-  /** Suggestions with a resolution in flight; their actions are disabled. */
   readonly busyIds?: ReadonlySet<string>;
 }
 
@@ -59,7 +56,6 @@ function SkillSuggestionRow({
     >
       <div className="flex items-start gap-3">
         <div className="min-w-0 flex-1">
-          {/* Title and summary are drafted from the user's own requests. */}
           <div className="text-s font-medium fg-primary">
             <span id={titleId} className={REPLAY_MASK_CLASS}>
               {suggestion.title}
@@ -104,8 +100,6 @@ function SkillSuggestionRow({
             size="sm"
             data-testid="skill-suggestions-row-dismiss"
             id={dismissId}
-            // Replay records attributes verbatim; the name comes from the
-            // masked title element instead of copying it into aria-label.
             aria-labelledby={`${dismissId} ${titleId}`}
             disabled={busy}
             onClick={() => onDismiss(suggestion.id)}
@@ -162,10 +156,6 @@ function SkillSuggestionRow({
   );
 }
 
-/**
- * Every open repeat-task skill suggestion (CAN-385), with Create skill and
- * Dismiss on each row. Unthrottled, unlike the composer banner.
- */
 export function SkillSuggestionsList({
   suggestions,
   onCreate,

@@ -16,6 +16,10 @@ import type {
   PlatformOwnedChildServices,
 } from '@canopy/core-runtime';
 import type { CanopyErrorKind } from '@canopy/protocol/canopy-core';
+import {
+  backgroundServiceStartReason,
+  type BackgroundServiceStartReason,
+} from '@canopy/protocol/remote-control/shell/background-service';
 import { redactSecrets } from '@canopy/protocol/secret-redaction';
 import type { W5HandoffStage } from '../lib/w5-handoff-store';
 
@@ -27,6 +31,8 @@ interface EndpointFacts {
 }
 interface AttemptFacts extends LaunchFacts {
   readonly attemptId: string;
+  readonly startReason?: BackgroundServiceStartReason;
+  readonly systemExitCode?: number;
   readonly loadDiagnostic?: string;
   readonly stderrTail?: string;
   readonly stderrEnd?:
@@ -36,20 +42,13 @@ interface AttemptFacts extends LaunchFacts {
     | 'unavailable'
     | 'migration_declined';
   readonly daemonPid?: number;
-  /** A kept launch whose migration failed: its closed stage and reason (CAN-9055). */
   readonly migrationStage?: string;
   readonly migrationReason?: string;
 }
-/** How a kept launch's migration ended, closed codes only (CAN-9055). */
 export interface DeclinedMigrationFacts {
   readonly stage: string;
   readonly reason?: string;
 }
-/**
- * How long a kept launch's stderr is still read after its migration ended:
- * the daemon logs why it declined as it closes the channel, so its line can
- * arrive just after the launcher sees the channel end.
- */
 const MIGRATION_DECLINE_GRACE_MS = 1000;
 export interface DaemonHandoffFacts extends LaunchFacts {
   readonly stage?: W5HandoffStage;
@@ -57,8 +56,7 @@ export interface DaemonHandoffFacts extends LaunchFacts {
   readonly refusal?: string;
 }
 interface Options {
-  /** The hosts whose owned-child addon captures the daemon's stderr. */
-  readonly os: 'darwin' | 'linux';
+  readonly os: 'darwin' | 'linux' | 'win32';
   readonly directory: string;
   readonly appVersion: string;
   readonly home: string;
@@ -84,7 +82,9 @@ const field = (value: unknown, name: string): unknown =>
 const sameNode = (a: Stats, b: Stats): boolean =>
   a.dev === b.dev && a.ino === b.ino;
 const privateFile = (stats: Stats): boolean =>
-  stats.isFile() && stats.uid === process.getuid?.() && stats.nlink === 1;
+  stats.isFile() &&
+  (process.getuid === undefined || stats.uid === process.getuid()) &&
+  stats.nlink === 1;
 
 async function checkedFile(path: string): Promise<FileHandle> {
   const before = await lstat(path).catch((error: unknown) => {
@@ -93,7 +93,6 @@ async function checkedFile(path: string): Promise<FileHandle> {
   });
   if (before && !privateFile(before))
     throw new Error('Unsafe diagnostic file.');
-  // Node opens file descriptors close-on-exec. EXCL protects an absent path.
   const flags =
     constants.O_WRONLY |
     constants.O_APPEND |
@@ -117,11 +116,6 @@ async function checkedFile(path: string): Promise<FileHandle> {
   }
 }
 
-/**
- * Whether the open log ends a line; true for an empty one. A partial append
- * that failed leaves a fragment, and the next record must not join it
- * (CAN-10397 R3).
- */
 async function endsLine(path: string, log: FileHandle): Promise<boolean> {
   const opened = await log.stat();
   if (opened.size === 0) return true;
@@ -140,13 +134,10 @@ async function endsLine(path: string, log: FileHandle): Promise<boolean> {
   }
 }
 
-/** The app version the role-off migration probe last ran for (CAN-10397). */
 const MIGRATION_PROBE_MARKER = 'migration-probe.json';
 const MARKER_LIMIT = 1024;
 
-/** The marker's app version: a private regular file's `appVersion`, else none. */
 async function readProbeMarker(path: string): Promise<string | undefined> {
-  // Non-blocking: a FIFO here opens at once and fails the regular-file check.
   const handle = await open(
     path,
     constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
@@ -162,7 +153,6 @@ async function readProbeMarker(path: string): Promise<string | undefined> {
   }
 }
 
-/** Replaces the marker whole: a fresh private file renamed over it. */
 async function writeProbeMarker(
   path: string,
   appVersion: string,
@@ -176,7 +166,6 @@ async function writeProbeMarker(
       constants.O_NOFOLLOW,
     0o600,
   );
-  // Any failure after the open removes the temporary file (CAN-10397 R2).
   try {
     try {
       await handle.writeFile(JSON.stringify({ v: 1, appVersion }) + '\n');
@@ -198,30 +187,19 @@ export function createDaemonStartDiagnostics(options: Options): {
   handoff(
     facts: DaemonHandoffFacts,
   ): DaemonHandoffFacts & Partial<EndpointFacts>;
-  /**
-   * CAN-9055: the latest spawn's launch is kept though its migration failed.
-   * Its stderr tail, which names the daemon's side of the decline, is kept
-   * briefly and recorded instead of being dropped at commit.
-   */
   migrationDeclined(facts: DeclinedMigrationFacts): void;
-  /**
-   * CAN-10397: whether the role-off migration probe already ran for
-   * `appVersion`. A missing, unsafe, unreadable or corrupt marker is false.
-   * Never throws.
-   */
   migrationProbed(appVersion: string): Promise<boolean>;
-  /** Records the probe ran for `appVersion`. A failed write warns; never throws. */
   recordMigrationProbe(appVersion: string): Promise<void>;
-  /**
-   * CAN-10397: appends what the probe found to background-service.log.
-   * Whether it was written; never throws.
-   */
   migrationProbe(found: object): Promise<boolean>;
   dispose(): void;
   flush(): Promise<void>;
 } {
   const file = join(options.directory, 'background-service.log');
   const probeMarker = join(options.directory, MIGRATION_PROBE_MARKER);
+  const homePath = new RegExp(
+    options.home.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'),
+    options.os === 'win32' ? 'gi' : 'g',
+  );
   let endpoint: EndpointFacts | undefined;
   let writes = Promise.resolve();
   let latestAttemptId: string | undefined;
@@ -239,15 +217,13 @@ export function createDaemonStartDiagnostics(options: Options): {
       .replace(/[A-Za-z0-9+/_-]{40,}={0,2}/g, '[redacted]')
       .split('<user-home>')
       .join('~')
-      .split(options.home)
-      .join('~');
+      .replace(homePath, () => '~');
     if (tail) return utf8Tail(redacted, limit);
     const bytes = Buffer.from(redacted);
     let end = Math.min(bytes.length, limit);
     while (end < bytes.length && (bytes[end] & 0xc0) === 0x80) end--;
     return bytes.subarray(0, end).toString('utf8');
   }
-  /** Appends one line; whether it was written. */
   async function write(
     kind: 'attempt' | 'handoff' | 'migration_probe',
     facts: object,
@@ -299,7 +275,6 @@ export function createDaemonStartDiagnostics(options: Options): {
         } finally {
           await handle.close();
         }
-        // Only once close() reported no deferred write error (CAN-10397 R2).
         written = true;
       })
       .catch(() => {
@@ -423,21 +398,24 @@ export function createDaemonStartDiagnostics(options: Options): {
           ): void {
             if (finished || (!exit && stderrEnd !== 'migration_declined'))
               return;
-            // Eviction may remove NAME= and the opening quote of a multiline value.
             let start = 0;
             while (ringStartsMidRecord && start < ring.length) {
               discard(ring.subarray(start, start + 1));
               start++;
             }
             const stderrTail = ring.subarray(start).toString('utf8');
+            const ended =
+              exit &&
+              canopyLaunchDetails({ exitCode: exit.code, signal: exit.signal });
             const facts = {
               attemptId,
               daemonPid: child.pid,
-              ...(exit &&
-                canopyLaunchDetails({
-                  exitCode: exit.code,
-                  signal: exit.signal,
-                })),
+              ...(ended && {
+                ...ended,
+                startReason: backgroundServiceStartReason(ended),
+              }),
+              ...(exit?.code &&
+                exit.code > 255 && { systemExitCode: exit.code }),
               ...(declined && {
                 migrationStage: declined.stage,
                 ...(declined.reason !== undefined && {
@@ -507,7 +485,6 @@ export function createDaemonStartDiagnostics(options: Options): {
             commit(signal): void {
               child.commit(signal);
               if (latestAttemptId === attemptId) latestAttemptId = undefined;
-              // A declined migration's tail is recorded once its grace ends.
               if (!declined) dispose();
             },
             terminate(signal): Promise<void> {

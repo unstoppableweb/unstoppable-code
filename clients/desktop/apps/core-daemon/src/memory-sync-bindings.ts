@@ -1,4 +1,4 @@
-import type { CloudProjectBinding } from '@canopy/protocol/memory-sync';
+import type { CloudProjectBinding } from '@canopy/protocol/project-identity';
 import { isNodeError } from '@canopy/memory-store/memory-files';
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -9,15 +9,6 @@ import {
 } from '@canopy/core-runtime/node/workspace/read-formats';
 import type { WorkspaceConfigNormalizer } from '@canopy/core-runtime/node/workspace/workspace-config-normalizer';
 import type { WorkspaceMemoryBinding } from '@canopy/memory-store/sync/project-scopes';
-
-/*
- * The project memory facts of each workspace, read from its `workspace.json`
- * (design §21.8, §22): the cloud project its binding names and for which
- * account, whether that binding was detached or its project moved, and
- * whether the project keeps private memory. A config that cannot be read, or
- * whose memory settings are malformed, reads as unreadable, which maps to no
- * project scope.
- */
 
 function hasText(value: unknown): boolean {
   return typeof value === 'string' && value.length > 0;
@@ -81,7 +72,6 @@ async function readWorkspaceMemoryBinding(
   }
 }
 
-/** Every workspace in the index, as its file stands now. */
 export async function readWorkspaceMemoryBindings(
   dataRoot: string,
   normalizer: WorkspaceConfigNormalizer,

@@ -26,17 +26,6 @@ import {
   pipelineLibraryKey,
 } from './library-projection';
 
-/**
- * A pipeline's Trigger and Runs sections in the edit shell (CAN-4072): pure
- * projections over what the Library and the Runs feed already load. An
- * automation runs a pipeline exactly when the Library says so, through the
- * same `findTargetPipeline` lookup, so the two never disagree.
- */
-
-/**
- * The triggers a pipeline declares, as its Trigger section lists them. No
- * declared trigger means it is started by hand, as the engine reads it.
- */
 export function pipelineStartKinds(
   types: readonly PipelineTriggerType[] | undefined,
 ): readonly PipelineStartKind[] {
@@ -50,9 +39,7 @@ export function pipelineStartKinds(
   return kinds;
 }
 
-/** One hook listed in a pipeline's Trigger section. */
 export interface PipelineHookRow extends PipelineTriggerHookRow {
-  /** The project whose settings hold the hook. */
   readonly projectId: string;
 }
 
@@ -60,11 +47,6 @@ function trimRelativePath(path: string): string {
   return path.replace(/^\.\//, '');
 }
 
-/**
- * Whether a hook action runs `pipeline`. A hook names its pipeline by source
- * and id, as the hook editor's picker writes it: a local pipeline is the
- * user's, and a project pipeline is its path under `.canopy/pipelines/`.
- */
 function hookActionRunsPipeline(
   action: HookAction,
   pipeline: PipelineInfo,
@@ -85,7 +67,6 @@ function hookActionRunsPipeline(
   }
 }
 
-/** Checkouts a project's own pipelines can be read from. */
 function projectRoots(project: SidebarItem): readonly string[] {
   switch (project.type) {
     case 'single-repo':
@@ -108,7 +89,6 @@ function underRoot(filePath: string, root: string): boolean {
 interface HookScopeSource {
   readonly scope: string;
   readonly repoName?: string;
-  /** The project's hooks, then each worktree's, which can differ by branch. */
   readonly overrides: readonly (HookOverrides | undefined)[];
 }
 
@@ -149,13 +129,6 @@ function hookScopes(project: SidebarItem): readonly HookScopeSource[] {
   }
 }
 
-/**
- * The hooks that run `pipeline`, one row per project, scope and event. A
- * project pipeline is read from one project's checkout; when its path names
- * that project, only that project's hooks count. Otherwise every project
- * with a hook for the same path is listed, named so the two can be told
- * apart.
- */
 export function hooksRunningPipeline(
   projects: readonly SidebarItem[],
   pipeline: PipelineInfo,
@@ -204,24 +177,17 @@ export function hooksRunningPipeline(
   );
 }
 
-/** One automation listed in a pipeline's Trigger section. */
 export interface PipelineAutomationRow {
   readonly activity: ScheduledActivity;
-  /** The schedule as the automation's Library row shows it. */
   readonly scheduleText: string;
   readonly enabled: boolean;
 }
 
 export interface PipelineAutomationsOptions {
-  /**
-   * Every pipeline the Library lists. Ids are unique per source only, so an
-   * automation that recorded no source runs the first listed match.
-   */
   readonly pipelines: readonly PipelineInfo[];
   readonly locale?: string;
 }
 
-/** The listed pipeline `activity` runs, when its action runs one. */
 function targetOf(
   activity: ScheduledActivity,
   pipelines: readonly PipelineInfo[],
@@ -240,7 +206,6 @@ function runsPipeline(
   return target !== undefined && pipelineLibraryKey(target) === pipelineKey;
 }
 
-/** The automations that run `pipeline`, by name. */
 export function automationsRunningPipeline(
   activities: readonly ScheduledActivity[],
   pipeline: PipelineInfo,
@@ -262,26 +227,12 @@ export function automationsRunningPipeline(
 }
 
 export interface PipelineRunsOptions {
-  /** Every pipeline the Library lists, as for the Trigger section. */
   readonly pipelines: readonly PipelineInfo[];
-  /** The activities the rows were built from. */
   readonly activities: readonly ScheduledActivity[];
-  /** The executions the rows were built from. */
   readonly executions: readonly ExecutionSummary[];
-  /**
-   * CAN-5782: a workflow page's schedule records. Every run of theirs is
-   * listed, also one that started nothing (skipped or missed).
-   */
   readonly scheduleIds?: ReadonlySet<string>;
 }
 
-/**
- * Whether an automation run's execution is one of `pipeline`'s. A retained
- * execution names its pipeline id; when the automation still runs that id,
- * its action also decides the source, since executions carry none. Once the
- * execution is no longer kept, the automation's current target is all that
- * is known.
- */
 function linkedExecutionRunsPipeline(
   executionId: string,
   activity: ScheduledActivity | undefined,
@@ -303,13 +254,6 @@ function linkedExecutionRunsPipeline(
   );
 }
 
-/**
- * A pipeline's Runs section: the Runs feed rows for its executions plus the
- * automation runs that started one, in the feed's order. An automation run
- * that started nothing (skipped, missed, or not a pipeline run) is left out,
- * as are watchers, except a workflow page's schedule runs, which are all
- * listed (CAN-5782).
- */
 export function runsForPipeline(
   rows: readonly WorkflowRunRow[],
   pipeline: PipelineInfo,
@@ -324,8 +268,6 @@ export function runsForPipeline(
   return rows.filter((row) => {
     switch (row.kind) {
       case 'pipeline':
-        // Executions carry the pipeline id but not its source, as in the
-        // Library's Last run.
         return row.summary.pipeline_id === pipeline.id;
       case 'automation':
         if (scheduleIds?.has(row.activityId) === true) return true;
@@ -345,12 +287,6 @@ export function runsForPipeline(
   });
 }
 
-/**
- * How many workflows use `pipeline` (CAN-5782 phase 09): each automation
- * that runs it directly, each hook that runs it, each other workflow page
- * that calls it through `builtin/run-pipeline` (`workflowCallers`), and its
- * own workflow page once, however many schedules that page has.
- */
 export function pipelineUserCount(
   pipeline: PipelineInfo,
   {
@@ -363,9 +299,6 @@ export function pipelineUserCount(
     readonly hookCount: number;
   },
 ): number {
-  // A converted owner's action is projected to its chat action, so the
-  // page's own schedules are found by `workflowSchedule`, as the Library and
-  // the Trigger section find them, not by the action they run.
   const own = new Set(
     pipeline.source === 'user'
       ? activities.flatMap((activity) =>
@@ -386,12 +319,6 @@ export function pipelineUserCount(
   );
 }
 
-/**
- * Whether the shared-pipeline notice offers Duplicate (CAN-4224 phase 07):
- * only where main would accept the copy. Main refuses a workflow page that
- * an install with a capability package owns, and that owner is among the
- * page's schedules, so the offer waits until the automations have loaded.
- */
 export function sharedPipelineDuplicateOffered(
   pipeline: PipelineInfo,
   {

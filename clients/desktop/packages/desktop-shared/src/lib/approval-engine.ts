@@ -1,11 +1,9 @@
-// ---------------------------------------------------------------------------
-// Pure policy engine for the tool-approval subsystem.
-//
-// This module is intentionally framework-free: no Node/Electron imports, no
-// IO. It is consumed by both the desktop main process and (transitively)
-// browser-safe code, so it must stay a pure data transform.
-// ---------------------------------------------------------------------------
-
+import {
+  grantedFolder,
+  holdsProjectRunFiles,
+  isProjectRunPath,
+  projectRunFileMessage,
+} from './project-run-files';
 import { currentNameOfRenamedTool } from './renamed-tool-names';
 import type {
   ApprovalCheck,
@@ -15,19 +13,13 @@ import type {
   ApprovalRuleTarget,
   SafetyDenyReason,
 } from '@canopy/execution-engine/types/approvals';
+import type { ApprovalPathReading } from '@canopy/protocol/approval-policy';
 
 export {
   isApprovalMode,
   normalizeApprovalRules,
 } from '@canopy/protocol/approval-policy';
 
-/**
- * Hardcoded safety-deny command patterns. These are checked before any user
- * or project rule and cannot be overridden except by switching the approval
- * mode to `'full-access'`. Unlike user rules, safety patterns use PREFIX
- * token matching (extra trailing command tokens are allowed) with
- * slash-aware wildcards; see `safetySegmentMatches`.
- */
 export const SAFETY_DENY_COMMAND_PATTERNS: readonly string[] = [
   'rm -rf /',
   'rm -rf /*',
@@ -42,12 +34,6 @@ export const SAFETY_DENY_COMMAND_PATTERNS: readonly string[] = [
   'git push --force origin master',
 ];
 
-/**
- * Splits a shell command string into its individual chained segments,
- * splitting on `&&`, `||`, `;`, `|&`, `|`, `&`, and newlines. Segments are
- * trimmed and empty segments are dropped. Quoted and escaped operators remain
- * part of their containing command instead of becoming execution boundaries.
- */
 export function splitCommandChain(
   command: string,
   shellPlatform: 'posix' | 'windows' = 'posix',
@@ -112,12 +98,6 @@ function commandChainSegments(
   return segments;
 }
 
-/**
- * Detects shell syntax that can execute a nested command outside the flat
- * command-chain model. The approval engine deliberately fails closed for
- * these forms instead of pretending that a lightweight tokenizer can safely
- * model a complete shell grammar.
- */
 export function containsNestedShellExecution(
   command: string,
   shellPlatform: 'posix' | 'windows' = 'posix',
@@ -156,11 +136,6 @@ export function containsNestedShellExecution(
   return false;
 }
 
-/**
- * Detects shell-active line continuations. POSIX-like shells remove a
- * backslash followed by a newline outside single quotes before tokenization,
- * so splitting the raw text first can hide the command ultimately executed.
- */
 export function containsShellLineContinuation(command: string): boolean {
   let quote: "'" | '"' | null = null;
   for (let i = 0; i < command.length; i++) {
@@ -187,12 +162,6 @@ export function containsShellLineContinuation(command: string): boolean {
   return false;
 }
 
-/**
- * Detects shell parameter expansion that can change the approved command at
- * execution time. Single-quoted and escaped dollar signs are literals; other
- * standard parameter forms fail closed because this policy layer does not
- * attempt to reproduce shell environment expansion.
- */
 export function containsShellParameterExpansion(
   command: string,
   shellPlatform: 'posix' | 'windows' = 'posix',
@@ -237,13 +206,6 @@ export function containsShellParameterExpansion(
   return false;
 }
 
-/**
- * Detects unquoted shell pathname expansion (`*`, `?`, and bracket
- * expressions). The policy engine cannot safely predict the filesystem paths
- * produced by the user's shell, so these forms fail closed before remembered
- * command rules are considered. Quoted and escaped metacharacters remain
- * literal.
- */
 export function containsShellPathnameExpansion(
   command: string,
   shellPlatform: 'posix' | 'windows' = 'posix',
@@ -284,11 +246,6 @@ export function containsShellPathnameExpansion(
   return false;
 }
 
-/**
- * Detects ANSI-C shell quoting (`$'...'`). Escape processing inside this form
- * can turn an apparently harmless token into a protected path, so the policy
- * engine fails closed instead of attempting to reproduce the shell grammar.
- */
 export function containsAnsiCQuoting(command: string): boolean {
   let quote: "'" | '"' | null = null;
   for (let i = 0; i < command.length; i++) {
@@ -312,11 +269,6 @@ export function containsAnsiCQuoting(command: string): boolean {
   return false;
 }
 
-/**
- * Detects shell redirection syntax outside quoted or escaped literals. The
- * policy engine cannot safely determine the filesystem effect of arbitrary
- * redirections, so these forms fail closed before remembered allow rules.
- */
 export function containsShellRedirection(
   command: string,
   shellPlatform: 'posix' | 'windows' = 'posix',
@@ -343,11 +295,6 @@ export function containsShellRedirection(
   return false;
 }
 
-/**
- * Detects unquoted shell brace expansion such as `{a,b}` or `{1..3}`. The
- * expansion happens before command execution and can turn an apparently safe
- * operand into a protected path, so remembered command rules must fail closed.
- */
 export function containsShellBraceExpansion(command: string): boolean {
   let quote: "'" | '"' | null = null;
   let braceDepth = 0;
@@ -688,11 +635,6 @@ function containsMutableGitConfigSelector(command: string): boolean {
   });
 }
 
-/**
- * Returns true when a command invokes an interpreter's inline-code option.
- * The payload is a second command language and cannot be evaluated safely by
- * this module's intentionally small shell tokenizer.
- */
 export function containsInterpreterPayload(command: string): boolean {
   return splitCommandChain(command).some((segment) => {
     const originalTokens = tokenize(segment);
@@ -709,10 +651,6 @@ export function containsInterpreterPayload(command: string): boolean {
         ) {
           return true;
         }
-        // AWK's executable program is positional rather than introduced by a
-        // dedicated inline-code flag. Conservatively retain the complete
-        // command for every AWK invocation with arguments so approving one
-        // program cannot mint a wildcard rule for a different program.
         if (AWK_INTERPRETERS.has(commandName) && i < tokens.length - 1) {
           return true;
         }
@@ -731,11 +669,6 @@ export function containsInterpreterPayload(command: string): boolean {
   });
 }
 
-/**
- * Builds the persistent rule suggested after a command approval. Inline
- * interpreter payloads retain the complete command so one approval never
- * becomes a wildcard grant for arbitrary later code.
- */
 export function suggestedCommandPattern(command: string): string {
   const trimmed = command.trim();
   const tokens = tokenize(trimmed);
@@ -763,19 +696,9 @@ export function suggestedCommandPattern(command: string): string {
   if (tokens.length <= 1) {
     return `${tokens[0] ?? ''} *`;
   }
-  // A leading option can shift the command's actual operation beyond the
-  // second token (for example, `git -C /repo status`). Wildcarding from the
-  // option would grant every operation accepted after that global option, so
-  // retain the exact command whenever the operation cannot be identified from
-  // the first two tokens.
   if (tokens[1]?.startsWith('-') && tokens[1] !== '-') {
     return trimmed;
   }
-  // Some multi-level command families dispatch again after the second token.
-  // Wildcarding `git submodule status` as `git submodule *`, for example,
-  // would also authorize `git submodule foreach <shell payload>`. Keep these
-  // nested dispatchers exact so shell-bearing subcommands require a fresh
-  // approval.
   if (
     /(?:^|[\\/])git(?:\.exe)?$/i.test(tokens[0] ?? '') &&
     tokens[1]?.toLowerCase() === 'submodule'
@@ -846,11 +769,6 @@ function tokenize(value: string): string[] {
   return tokens;
 }
 
-/**
- * Canonicalizes path-like shell tokens before applying the hardcoded safety
- * deny list. Shells treat redundant separators in absolute and home-relative
- * paths as equivalent, so spellings such as `~//` must not evade `~/*`.
- */
 function normalizeSafetyToken(token: string): string {
   let normalizedToken = token;
   if (/^~[A-Za-z0-9_][A-Za-z0-9._-]*(?:\/|$)/.test(normalizedToken)) {
@@ -880,20 +798,6 @@ function normalizeSafetyToken(token: string): string {
   return `${prefix}${segments.join('/')}`;
 }
 
-/**
- * Linear-time wildcard matcher for a single token: `*` matches any run of
- * characters. Implemented as greedy literal-part scanning (split on `*`,
- * anchor the first part as a prefix and the last as a suffix, locate middle
- * parts left-to-right), so pathological patterns like repeated `a*` cannot
- * cause exponential backtracking. No `RegExp` is ever built from rule or
- * pattern content.
- *
- * When `slashAware` is true (used only by the hardcoded safety-deny check),
- * a `*` whose preceding literal ends with `/` is restricted to a single
- * path segment (it will not match across `/`). This keeps `rm -rf /*`
- * matching `rm -rf /tmp` but not `rm -rf /tmp/foo`, while `dd if=*` still
- * matches `if=/dev/zero` and a standalone `*` still matches any token.
- */
 function tokenWildcardMatches(
   pattern: string,
   text: string,
@@ -931,19 +835,9 @@ function tokenWildcardMatches(
     }
     pos = idx + part.length;
   }
-  // Unreachable: a pattern containing '*' always has >= 2 parts, and the
-  // loop returns on the final part.
   return true;
 }
 
-/**
- * Matches a space-separated command pattern against a single command
- * segment. Tokens must match exactly, except that a pattern token of `*`
- * (whole token) as the final token matches zero or more remaining command
- * tokens, and a `*` embedded within a token matches any run of characters
- * within that token only. Matching is token/word-boundary based — there is
- * no regex exposed to callers.
- */
 export function commandPatternMatches(
   pattern: string,
   command: string,
@@ -991,15 +885,6 @@ function commandPatternMatchesTokens(
   return patternTokens.length === commandTokens.length;
 }
 
-/**
- * Matches a hardcoded safety-deny pattern against one command segment using
- * PREFIX semantics: every pattern token must match the corresponding leading
- * command token (slash-aware wildcard matching per token), and any extra
- * trailing command tokens are allowed. This intentionally differs from the
- * exact-token-count semantics of {@link commandPatternMatches} so commands
- * like `dd if=/dev/zero of=/dev/sda bs=1M` cannot escape the safety net by
- * appending arguments.
- */
 function safetySegmentMatches(pattern: string, segment: string): boolean {
   const patternTokens = tokenize(pattern).map(normalizeSafetyToken);
   const originalCommandTokens = tokenize(segment).map(normalizeSafetyToken);
@@ -1176,11 +1061,6 @@ function isEnvironmentAssignment(token: string): boolean {
   return /^[A-Za-z_][A-Za-z0-9_]*$/.test(name);
 }
 
-/**
- * Removes common command wrappers before applying hard safety patterns. This
- * is intentionally limited to wrappers whose next non-option token is the
- * executable they invoke; user approval rules still match the original text.
- */
 interface SafetyCommandUnwrapResult {
   tokens: string[];
   complete: boolean;
@@ -1245,10 +1125,6 @@ function unwrapSafetyCommandTokensDetailed(
             (equalsIndex >= 0
               ? token.slice(equalsIndex + 1)
               : current[index + 1]);
-          // GNU env's split-string mode has its own escape language (including
-          // `\_` as a word separator). The shell tokenizer below deliberately
-          // does not emulate that second grammar, so escaped payloads must fail
-          // closed instead of being analyzed as a different command.
           if (payload === undefined || payload.includes('\\')) {
             return { tokens: current, complete: false };
           }
@@ -1265,17 +1141,9 @@ function unwrapSafetyCommandTokensDetailed(
             optionName === '--chdir' ||
             (token.startsWith('-C') && token.length > 2))
         ) {
-          // `env` changes cwd before executing its nested command. This parser
-          // cannot carry that cwd through every wrapper form, so fail closed
-          // instead of checking destructive relative paths against the
-          // provider's original cwd.
           return { tokens: current, complete: false };
         }
         if (wrapper === 'env' && /^-[^-]*[CS]/.test(token)) {
-          // GNU env permits value-taking -C/-S options inside short-option
-          // clusters (for example -iC and -iS). This lightweight parser does
-          // not split those clusters or emulate split-string's second shell
-          // grammar, so fail closed instead of discarding their payload.
           return { tokens: current, complete: false };
         }
         const clusteredOptionConsumesNext = clusteredWrapperOptionConsumesNext(
@@ -1301,8 +1169,6 @@ function unwrapSafetyCommandTokensDetailed(
       break;
     }
     if (wrapper === 'timeout' || wrapper === 'gtimeout') {
-      // GNU timeout places a required duration between its options and the
-      // executable. Skip it so hard safety checks inspect the nested command.
       index++;
     }
     current = current.slice(index);
@@ -1338,7 +1204,6 @@ function hasIncompleteSafetyWrapperUnwrap(command: string): boolean {
 const RECURSIVE_FORCED_REMOVE_EXECUTABLES = new Set([
   'rm',
   'remove-item',
-  // Standard PowerShell aliases for Remove-Item.
   'ri',
   'rmdir',
   'rd',
@@ -1396,9 +1261,6 @@ function recursiveForcedRemoveOperandsFromTokens(
             pathResolutionFailed = true;
           }
         } else {
-          // PowerShell supports attached values for many parameters. If this
-          // lightweight parser cannot prove their meaning, fail closed rather
-          // than silently discarding a possible destructive path operand.
           pathResolutionFailed = true;
         }
         continue;
@@ -1406,8 +1268,6 @@ function recursiveForcedRemoveOperandsFromTokens(
       if (token === '--recursive') recursive = true;
       if (token === '--force') force = true;
       if (!token.startsWith('--')) {
-        // PowerShell parameters are case-insensitive, including the common
-        // `-Recurse -Force` spelling used by its `rm` alias.
         const flags = token.slice(1).toLowerCase();
         recursive ||= flags.includes('r');
         force ||= flags.includes('f');
@@ -1421,26 +1281,12 @@ function recursiveForcedRemoveOperandsFromTokens(
     ) {
       const flags = token.toLowerCase().replace(/\//g, '');
       recursive ||= flags.includes('s');
-      // cmd.exe's /q suppresses confirmation for a recursive directory
-      // removal, so it is the Windows equivalent of the force signal this
-      // safety parser requires before canonicalizing destructive operands.
       force ||= flags.includes('q');
       continue;
     }
     operands.push(token);
   }
   return recursive && force ? { operands, pathResolutionFailed } : undefined;
-}
-
-/**
- * Returns operands from recursive, forced `rm` commands after unwrapping
- * supported execution wrappers. The main process canonicalizes these paths so
- * symlinks cannot disguise a protected root from the pure safety matcher.
- */
-export function recursiveForcedRemoveOperands(command: string): string[] {
-  return recursiveForcedRemoveOperations(command).flatMap(
-    (operation) => operation.operands,
-  );
 }
 
 export interface RecursiveForcedRemoveOperation {
@@ -1456,11 +1302,6 @@ export interface CommandPathOperation {
   cwdResolutionFailed: boolean;
 }
 
-/**
- * Returns command operands together with preceding provable directory changes.
- * Main-process approval handling canonicalizes these candidates so remembered
- * command rules cannot disguise a protected policy-file target.
- */
 export function commandPathOperations(command: string): CommandPathOperation[] {
   const operations: CommandPathOperation[] = [];
   const cwdChanges: string[] = [];
@@ -1516,12 +1357,6 @@ export function commandPathOperations(command: string): CommandPathOperation[] {
   return operations;
 }
 
-/**
- * Associates destructive operands with preceding provable `cd ... &&` and
- * `pushd ... &&` segments. Unsupported directory-stack mutations fail closed
- * because their effective directory depends on shell execution state this
- * lightweight parser cannot prove.
- */
 export function recursiveForcedRemoveOperations(
   command: string,
 ): RecursiveForcedRemoveOperation[] {
@@ -1716,13 +1551,6 @@ function isDangerousDdWrite(segment: string): boolean {
   });
 }
 
-/**
- * Linear-time path glob matcher: `*` matches within a single path segment,
- * `**` (as a whole segment) matches zero or more segments. Implemented as a
- * two-pointer walk over `/`-split segments with backtracking only to the
- * last `**`, and greedy literal-part scanning within segments — no regex,
- * no exponential backtracking.
- */
 function filePatternMatches(pattern: string, path: string): boolean {
   const patternSegments = pattern.split('/');
   const pathSegments = path.split('/');
@@ -1755,7 +1583,6 @@ function filePatternMatches(pattern: string, path: string): boolean {
   return p === patternSegments.length;
 }
 
-/** A workspace path glob, without case where the filesystem has none. */
 function uploadPathMatches(
   pattern: string,
   path: string,
@@ -1787,11 +1614,6 @@ function networkHostMatches(pattern: string, host: string): boolean {
   return false;
 }
 
-/**
- * The absolute path a file-write rule or check names, as rule matching
- * resolves it: an absolute path as is, a relative one against the chat's
- * workspace root. Null when it is relative and there is no root.
- */
 export function resolveFileRulePath(
   path: string,
   workspaceRoot: string | undefined,
@@ -1842,16 +1664,12 @@ function fileGrantMayContainTarget(
   const grantScope = literalPathScope(grant);
   const targetScope = literalPathScope(target);
 
-  // Permission paths represent roots/globs rather than concrete writes.
-  // Conservatively treat overlapping literal scopes as intersecting so a
-  // broad grant can never leapfrog a narrower deny.
   return (
     isPathWithinScope(targetScope, grantScope) ||
     isPathWithinScope(grantScope, targetScope)
   );
 }
 
-/** The wildcard-free folder (or path) a normalized file pattern starts with. */
 function literalPathScope(value: string): string {
   const wildcard = value.search(/[*?]/);
   const literal = wildcard < 0 ? value : value.slice(0, wildcard);
@@ -1871,11 +1689,6 @@ function isPathWithinScope(candidate: string, parent: string): boolean {
   );
 }
 
-/**
- * Whether a write grant may reach a protected file. A protected file-name
- * glob only names files directly in its folder, so unlike a deny pattern it
- * stays clear of a grant scoped below that folder.
- */
 function fileGrantMayContainProtectedFile(
   grantPath: string,
   protectedPath: string,
@@ -1913,25 +1726,12 @@ function fileGrantMayContainProtectedFile(
   );
 }
 
-/**
- * True when two tool names are one of the app's own tools before and after a
- * rename. A rule keeps the name it was saved with, so without this a deny
- * saved before a rename would stop blocking the tool.
- */
 function sameToolAcrossRename(ruleName: string, checkName: string): boolean {
   return (
     currentNameOfRenamedTool(ruleName) === currentNameOfRenamedTool(checkName)
   );
 }
 
-/**
- * Tool checks that extend another tool's action under their own identity: a
- * denial saved for the base name also blocks the check, while allows never
- * cross. An agent's
- * uninstall that also removes linked copies (CAN-9864) has its own identity
- * so an allow for the plain uninstall never grants removing copies, but a
- * person who denied the plain uninstall denied this one too.
- */
 const DENIALS_ALSO_BLOCKING: ReadonlyMap<string, readonly string[]> = new Map([
   ['installed_items.uninstall_with_copies', ['installed_items.uninstall']],
 ]);
@@ -2004,7 +1804,6 @@ function targetMatchesCheck(
   }
   if (target.kind === 'browser-upload') {
     const path = target.path;
-    // An allow covers the upload only when it covers every file.
     return (
       check.kind === 'browser-upload' &&
       uploadOriginMatches(target.origin, check.origin) &&
@@ -2040,13 +1839,20 @@ function fileTargetMatchesPath(
   return filePatternMatches(normalizedPattern, normalizedCandidate);
 }
 
-/**
- * Answers whether a single rule, on its own, fully covers the given check.
- * For `command` checks this requires every chained segment (per
- * {@link splitCommandChain}) to match the rule's pattern — combining
- * multiple rules to jointly cover a command chain is handled by
- * {@link evaluateApproval}, not by this function.
- */
+export function browserUploadTargetMatchesCheck(
+  target: { readonly origin: string; readonly path?: string },
+  check: ApprovalCheck,
+): boolean {
+  return targetMatchesCheck(
+    {
+      kind: 'browser-upload',
+      origin: target.origin,
+      ...(target.path === undefined ? {} : { path: target.path }),
+    },
+    check,
+  );
+}
+
 export function ruleMatchesCheck(
   rule: ApprovalRule,
   check: ApprovalCheck,
@@ -2128,7 +1934,6 @@ function findDenyMatch(
     return denyRules.find((rule) => rule.target.kind === 'network');
   }
   if (check.kind === 'browser-upload') {
-    // A deny covers the upload when it covers any one of its files.
     return denyRules.find((rule) => {
       const target = rule.target;
       if (
@@ -2366,8 +2171,6 @@ function safetyDeniedCommandReason(
   command: string,
   shellPlatform: 'posix' | 'windows' = 'posix',
 ): SafetyDenyReason | undefined {
-  // PowerShell and cmd.exe do not use backslash to escape command
-  // separators. Fail closed if POSIX parsing would hide a Windows boundary.
   if (
     shellPlatform === 'windows' &&
     splitCommandChain(command, 'windows').length !==
@@ -2408,7 +2211,6 @@ function safetyDeniedCommandReason(
         safetySegmentMatches(pattern, segment) ||
         safetySegmentMatches(pattern, effectiveSegment)
       ) {
-        // Preserve the original pattern iteration order and prefix matching.
         if (pattern.startsWith('git ')) return 'force-push';
         if (pattern.startsWith('mkfs ') || pattern.startsWith('dd '))
           return 'disk-write';
@@ -2493,7 +2295,6 @@ function commandTargetsProtectedFile(
   );
 }
 
-/** Every entry a write, write grant or command must not touch silently. */
 function writeProtectedPaths(ctx: ApprovalEvaluationContext): string[] {
   return [
     ...(ctx.protectedFileWritePaths ?? []),
@@ -2501,14 +2302,6 @@ function writeProtectedPaths(ctx: ApprovalEvaluationContext): string[] {
   ];
 }
 
-/**
- * How the absolute `path` relates to the context's protected entries: one it
- * names (`exact`) beats a folder above one (`ancestor`). At or below a
- * `protectedFileExemptPaths` folder, entries are compared as written, with no
- * glob matching: a glob such as the data root's `**` relaxes there, but an
- * entry naming that path or a path below it, whatever its characters, still
- * relates (CAN-8920). A read skips the write-only entries.
- */
 function protectedPathRelation(
   path: string,
   ctx: ApprovalEvaluationContext,
@@ -2531,7 +2324,6 @@ function protectedPathRelation(
   return relation;
 }
 
-/** `protectedFileRelation` with every segment compared as written. */
 function literalFileRelation(
   path: string,
   protectedPath: string,
@@ -2573,11 +2365,6 @@ function isPathAtOrBelowPattern(
   );
 }
 
-/**
- * Whether the absolute `path` is a file the protected entry names, or a
- * folder above one. Entry segments match as `*` wildcards, and a final `**`
- * segment names the folder before it and everything below it.
- */
 function protectedFileRelation(
   path: string,
   protectedPath: string,
@@ -2698,46 +2485,132 @@ function isPathInsideWorkspace(
   );
 }
 
-/**
- * Whether a canonical read target is a protected policy file, or, for Glob
- * and Grep, a directory whose traversal would read one.
- */
+type FileWriteCheck = Extract<ApprovalCheck, { kind: 'file-write' }>;
+type WorkspacePlace = Pick<
+  ApprovalEvaluationContext,
+  'workspaceRoot' | 'pathCaseInsensitive'
+>;
+
+function changesProjectRunFile(
+  check: FileWriteCheck,
+  { workspaceRoot, pathCaseInsensitive = false }: WorkspacePlace,
+): boolean {
+  if (workspaceRoot === undefined) return false;
+  const workspace = normalizeAbsolutePath(workspaceRoot, pathCaseInsensitive);
+  if (!workspace) return false;
+  return [
+    check.path,
+    check.resolvedPath,
+    check.resolvedNamePath,
+    ...(check.readings ?? []).flatMap((reading) => [
+      reading.path,
+      reading.resolvedPath,
+      reading.resolvedNamePath,
+    ]),
+  ].some((path) => {
+    if (path === undefined) return false;
+    const absolute = resolveFileRulePath(
+      check.isGrant ? grantedFolder(path) : path,
+      workspaceRoot,
+      pathCaseInsensitive,
+    );
+    const place =
+      absolute === null
+        ? null
+        : normalizeAbsolutePath(absolute, pathCaseInsensitive);
+    if (!place) return true;
+    return check.isGrant
+      ? holdsProjectRunFiles(place, workspace)
+      : isProjectRunPath(place, workspace);
+  });
+}
+
+export function projectRunFileRefusal(
+  check: ApprovalCheck,
+  context: WorkspacePlace & Pick<ApprovalEvaluationContext, 'mode'>,
+): string | undefined {
+  if (
+    context.mode !== 'auto' ||
+    check.kind !== 'file-write' ||
+    !changesProjectRunFile(check, context)
+  )
+    return undefined;
+  const root = context.workspaceRoot?.replace(/[\\/]$/, '');
+  const inside =
+    root !== undefined && check.path.startsWith(root)
+      ? check.path.slice(root.length + 1)
+      : '';
+  return projectRunFileMessage(inside || check.path);
+}
+
 function readTargetsProtectedFile(
   check: Extract<ApprovalCheck, { kind: 'tool' }>,
   ctx: ApprovalEvaluationContext,
 ): boolean {
-  const target = check.resolvedReadPath;
-  if (target === undefined) return false;
   const traverses = check.toolName === 'Glob' || check.toolName === 'Grep';
-  const relation = protectedPathRelation(target, ctx, 'read');
-  return relation === 'exact' || (traverses && relation === 'ancestor');
+  return [
+    check.resolvedReadPath,
+    ...(check.readings ?? []).map((reading) => reading.resolvedPath),
+  ].some((target) => {
+    if (target === undefined) return false;
+    const relation = protectedPathRelation(target, ctx, 'read');
+    return relation === 'exact' || (traverses && relation === 'ancestor');
+  });
 }
 
-/**
- * Evaluates a single approval check against the current mode and rule sets.
- *
- * Order of precedence:
- *   1. Hardcoded safety denies (skipped entirely in `'full-access'` mode).
- *   2. Deny rules, across all three tiers (session/project/global).
- *   3. Protected policy files prompt (writes, commands, and canonical read
- *      targets, including a Glob/Grep directory that contains one), then
- *      allow rules, across all three tiers.
- *   4. Mode-based fallback: `'full-access'` allows everything; `'auto'`
- *      allows `file-write` checks resolved inside `ctx.workspaceRoot`, and
- *      read `tool` checks whose canonical `resolvedReadPath` is inside it.
- *   5. Otherwise, prompt the user.
- */
+function leadToOneTarget(readings: readonly ApprovalPathReading[]): boolean {
+  return readings.every(
+    ({ resolvedPath }) =>
+      resolvedPath !== undefined && resolvedPath === readings[0].resolvedPath,
+  );
+}
+
+function evaluateEachReading(
+  check: Extract<ApprovalCheck, { kind: 'file-write' | 'tool' }>,
+  readings: readonly ApprovalPathReading[],
+  ctx: ApprovalEvaluationContext,
+): ApprovalEvaluation[] {
+  if (check.kind === 'tool') return [evaluateCheck(check, ctx)];
+  const { isGrant } = check;
+  return readings.map((reading) =>
+    evaluateCheck(
+      {
+        kind: 'file-write',
+        ...reading,
+        ...(isGrant === undefined ? {} : { isGrant }),
+      },
+      ctx,
+    ),
+  );
+}
+
 export function evaluateApproval(
   check: ApprovalCheck,
   ctx: ApprovalEvaluationContext,
 ): ApprovalEvaluation {
-  // The user picks the files: no rule or mode answers a file request.
+  if (
+    (check.kind !== 'file-write' && check.kind !== 'tool') ||
+    !check.readings?.length
+  )
+    return evaluateCheck(check, ctx);
+  const { readings } = check;
+  const evaluations = evaluateEachReading(check, readings, ctx);
+  const denied = evaluations.find(({ outcome }) => outcome === 'deny');
+  if (denied) return denied;
+  if (ctx.mode !== 'full-access' && !leadToOneTarget(readings))
+    return { outcome: 'prompt' };
+  return (
+    evaluations.find(({ outcome }) => outcome === 'prompt') ?? evaluations[0]
+  );
+}
+
+function evaluateCheck(
+  check: ApprovalCheck,
+  ctx: ApprovalEvaluationContext,
+): ApprovalEvaluation {
   if (check.kind === 'browser-file-request') {
     return { outcome: 'prompt' };
   }
-  // Handing secrets to a command or file: Full Access allows it, every other
-  // mode asks each time, and no rule answers it, so an "always allow" never
-  // skips it.
   if (check.kind === 'agent-secret-use') {
     return ctx.mode === 'full-access'
       ? { outcome: 'allow' }
@@ -2812,8 +2685,6 @@ export function evaluateApproval(
     }
   }
 
-  // An upload sends workspace bytes to a site, so no mode approves one
-  // without a rule.
   if (check.kind === 'browser-upload') {
     return { outcome: 'prompt' };
   }
@@ -2830,13 +2701,12 @@ export function evaluateApproval(
       check.resolvedPath ?? check.path,
       ctx.workspaceRoot,
       ctx.pathCaseInsensitive,
-    )
+    ) &&
+    !changesProjectRunFile(check, ctx)
   ) {
     return { outcome: 'allow' };
   }
 
-  // Only the canonical target qualifies: an unresolved `readPath` never
-  // auto-allows, unlike the write fallback above.
   if (
     ctx.mode === 'auto' &&
     check.kind === 'tool' &&
@@ -2855,7 +2725,6 @@ export function evaluateApproval(
   return { outcome: 'prompt' };
 }
 
-/** The only tools whose canonical target Auto may allow without a prompt. */
 const READ_TOOL_NAMES: ReadonlySet<string> = new Set([
   'Read',
   'NotebookRead',

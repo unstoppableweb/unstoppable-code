@@ -68,7 +68,3 @@ export function getOrgCoworkCreator(): OrgCoworkCreator {
   });
   return creator;
 }
-
-export function resetOrgCoworkCreatorForTests(): void {
-  creator = undefined;
-}

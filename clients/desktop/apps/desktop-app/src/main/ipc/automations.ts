@@ -1,4 +1,5 @@
 import {
+  PAIRED_DEVICE_AUTHOR,
   PERSON_WORKFLOW_ACTOR,
   type WorkflowProvenanceAuthor,
 } from '@canopy/protocol/pipelines';
@@ -6,6 +7,7 @@ import {
   remoteBridgeCommitGuard,
   resolveRemoteBridgeSender,
 } from '../remote-control/host/bridge-window';
+import { remoteBridgeRemovalCheck } from '../remote-control/host/removal-authorization';
 import { app } from 'electron';
 import { createHash } from 'node:crypto';
 import { automationRunHoldsActivity } from '@canopy/desktop-shared/lib/automation-run-phase';
@@ -107,6 +109,8 @@ import {
 } from '../automations/chat-automation-save';
 import {
   installSharedAutomation,
+  SHARED_UPDATE_COPY_CHANGED,
+  sharedUpdateCopyChanged,
   type SharedAutomationInstaller,
 } from '../automations/shared-automation-install';
 import {
@@ -122,6 +126,8 @@ import { DESKTOP_CLOUD_SCHEDULE_HOST } from '../automations/cloud-schedule-host'
 import {
   CloudModelChoicesSchema,
   PipelineScheduleDestinationSchema,
+  type AutomationManageRemoteCaller,
+  type AutomationManageRemoteCreator,
 } from '@canopy/protocol/canopy-core';
 import { z } from 'zod';
 import {
@@ -130,7 +136,6 @@ import {
   type ArchiveScheduleImpact,
 } from '@canopy/protocol/automations';
 
-/** A move's confirmed models, with the preflight they were chosen for. */
 const MoveModelsSchema = z.strictObject({
   definitionHash: z.string().length(64),
   policyFingerprint: z.string().length(64),
@@ -138,10 +143,15 @@ const MoveModelsSchema = z.strictObject({
 });
 import { desktopWebCoreBindingOptions, signedInAccountId } from './cloud-chats';
 import { getAutomationsService } from '../automations/service';
-import { automationManageDaemon } from '../automations/daemon-automation-manage-route';
+import {
+  automationManageDaemon,
+  watchAutomationManageChanges,
+} from '../automations/daemon-automation-manage-route';
 import {
   automationManageOwnerFailure,
+  runAutomationManageUpdate,
   takeAutomationManageCaller,
+  type AutomationManageTicketOp,
   toAutomationCapabilityPackageAnswer,
   toAutomationManageAnswer,
 } from '../automations/automation-manage-route-core';
@@ -183,6 +193,7 @@ import {
 } from '../pipelines/pipeline-package-service';
 import {
   installAutomationPipelines,
+  pipelinesOtherSchedulesRun,
   pipelinesRecordedByAutomations,
   previewAutomationPipelines,
 } from '../pipelines/automation-pipeline-install';
@@ -201,11 +212,6 @@ async function assertSharedAutomationsSupported(): Promise<void> {
   await assertCanopyCloudCapability(AUTOMATIONS_CAPABILITY);
 }
 
-/**
- * The stored `worktree_pipeline` action pipeline an analysis packages as the
- * `action` pipeline: only a user or project pipeline travels that way.
- * Derived from the saved activity, never from the request.
- */
 function automationActionPipeline(
   activity: ScheduledActivity | undefined,
 ): AnalyzeAutomationCapabilityPackageOptions['actionPipeline'] {
@@ -228,11 +234,6 @@ function validateCreateRequest(request: unknown): string | null {
   return validateAutomationCreateRequest(request);
 }
 
-/**
- * The person writing through a renderer's automations IPC, for the history
- * (CAN-7409). A call the Remote Control bridge replays is the controller's.
- * The same test as `formSaveCaller`'s, so the two never classify apart.
- */
 function automationIpcAuthor(sender: { id: number }): WorkflowProvenanceAuthor {
   return {
     actor: PERSON_WORKFLOW_ACTOR,
@@ -265,6 +266,12 @@ function validateUpdateRequest(request: unknown): string | null {
   ) {
     return 'Automation reviewed revision must be a string.';
   }
+  if (
+    request.reviewedWorkflowText !== undefined &&
+    typeof request.reviewedWorkflowText !== 'string'
+  ) {
+    return 'Automation reviewed workflow text must be a string.';
+  }
   if (request.schedule !== undefined) {
     const scheduleError = validateAutomationTrigger(request.schedule);
     if (scheduleError) return scheduleError;
@@ -290,7 +297,6 @@ const INSTALL_SOURCES: ReadonlySet<unknown> = new Set([
   'curated',
 ]);
 
-/** The install request's shape; its share is built and checked in main. */
 function validateInstallSharedRequest(request: unknown): string | null {
   if (
     !isRecord(request) ||
@@ -300,6 +306,9 @@ function validateInstallSharedRequest(request: unknown): string | null {
     !isRecord(request.bindings) ||
     typeof request.installedAt !== 'string' ||
     !INSTALL_SOURCES.has(request.source) ||
+    (request.reviewedConfiguration !== undefined &&
+      (typeof request.reviewedConfiguration !== 'string' ||
+        request.existingAutomationId === undefined)) ||
     (request.leaveDisabled !== undefined &&
       typeof request.leaveDisabled !== 'boolean')
   )
@@ -420,7 +429,6 @@ function validateGenerateIfCommandRequest(request: unknown): string | null {
   return null;
 }
 
-/** The window accessors the automations service drives. */
 type AutomationsWindowAccessors = Pick<
   WindowAccessors,
   | 'getMainWindow'
@@ -430,21 +438,6 @@ type AutomationsWindowAccessors = Pick<
   | 'sendAppAdvisorWindowCommand'
 >;
 
-/*
- * The window's automation listing and sharing calls as owners, so App
- * Advisor's automation sharing in Electron main makes the same ones
- * (CAN-6003).
- */
-
-/**
- * The hash of what the automation's shared copy is built from, read as soon
- * as a share request arrives so an edit made meanwhile still reads as
- * unpublished (CAN-8242). It hashes the automation as the window lists it (an owned
- * chat's projection), the same one the share panel hashes.
- *
- * The hash only feeds that label, so a failed read keeps no hash and the
- * share still goes out; the label then stays unknown (CAN-8252).
- */
 async function automationLocalContentHash(
   activityId: string,
 ): Promise<string | undefined> {
@@ -481,8 +474,6 @@ async function writeRemoteMetadataFromDetail(
       contentHash: detail.contentHash,
       ...(localContentHash === undefined ? {} : { localContentHash }),
       shareScope: detail.shareScope,
-      // Server-canonical share/update time — the local clock can drift from
-      // the timestamps the server reports in list/detail responses.
       sharedAt: detail.updatedAt,
     },
     expectedRemote,
@@ -503,8 +494,6 @@ export async function listAutomationsForCaller(
     await service.list(),
     await service.allActivities(),
   );
-  // App Advisor lists what the Automations page shows; everything else
-  // reads the full snapshot.
   const scoped =
     isRecord(request) && request.scope === 'selected-context'
       ? await scopeAutomationsToSelectedContext(snapshot)
@@ -539,7 +528,6 @@ export async function createSharedAutomationForCaller(
   const { activityId, ...createRequest } = request;
   validateId(activityId, 'automation id');
   return toShareOperationResult(async () => {
-    // Read first, nearest the snapshot the caller built the document from.
     const localContentHash = await automationLocalContentHash(activityId);
     await withShareStage('access', async () => {
       await assertSharedAutomationsSupported();
@@ -599,10 +587,11 @@ export async function updateSharedAutomationForCaller(
 
 export async function deleteSharedAutomationForCaller(
   request: DeleteSharedAutomationIpcRequest,
+  assertCanRemove?: () => void,
 ): Promise<void> {
   validateId(request.automationId, 'shared automation id');
   await assertSharedAutomationsSupported();
-  await deleteSharedAutomation(request);
+  await deleteSharedAutomation(request, assertCanRemove);
   await getAutomationsService().clearActivityRemoteMetadataByRemoteId(
     request.automationId,
   );
@@ -614,7 +603,6 @@ export async function resolveSharedPipelinePinForCaller(
   return getSharedPipelineAutomationInstallPin(request.remoteId);
 }
 
-/** The windows' list; a failed projection is logged and not sent. */
 function projectPublishedAutomations(
   stored: AutomationsListResponse,
   activities: readonly ScheduledActivity[],
@@ -628,15 +616,6 @@ function projectPublishedAutomations(
   }
 }
 
-/**
- * The one caller value of a form save, from one reading of its sender: the
- * history's author (CAN-7409) and, CAN-8019 (A11), whether it is the
- * person's own automation editor, which may manage a standing republish
- * grant. A Remote Control controller's call reaches these handlers through
- * the hidden bridge renderer and is not that editor, so it never does. Invariant: the bridge is
- * the only renderer that relays someone other than this computer's person; a
- * new one must be excluded here too.
- */
 function formSaveCaller(sender: { id: number }): SharedAutomationInstaller {
   const provenance = automationIpcAuthor(sender);
   return provenance.via === 'desktop'
@@ -644,13 +623,74 @@ function formSaveCaller(sender: { id: number }): SharedAutomationInstaller {
     : { provenance };
 }
 
-/** A ticket the owner can't take: the window's call already ended. */
 const AUTOMATION_MANAGE_EXPIRED = 'This request expired. Try again.';
+
+function automationManageCaller(
+  op: AutomationManageTicketOp,
+  callerTicket: string | undefined,
+  remote:
+    | AutomationManageRemoteCaller
+    | AutomationManageRemoteCreator
+    | undefined,
+): SharedAutomationInstaller | undefined {
+  if (remote === undefined) return takeAutomationManageCaller(op, callerTicket);
+  return callerTicket === undefined ? remoteManageCaller(remote) : undefined;
+}
+
+function remoteManageCaller(
+  remote: AutomationManageRemoteCaller | AutomationManageRemoteCreator,
+): SharedAutomationInstaller {
+  return {
+    provenance: PAIRED_DEVICE_AUTHOR,
+    ...('accountId' in remote &&
+      remote.accountId !== undefined && {
+        createdByAccountId: remote.accountId,
+      }),
+    ...('deviceId' in remote &&
+      remote.deviceId !== undefined && {
+        createdByDeviceId: remote.deviceId,
+      }),
+  };
+}
+
+function isAutomationSwitch(
+  request: AutomationUpdateRequest,
+): request is AutomationUpdateRequest & { enabled: boolean } {
+  return (
+    typeof request.enabled === 'boolean' &&
+    Object.keys(request).every((key) => key === 'id' || key === 'enabled')
+  );
+}
 
 function isAutomationCreateRequest(
   request: unknown,
 ): request is AutomationCreateRequest {
   return validateCreateRequest(request) === null;
+}
+
+function isAutomationUpdateRequest(
+  request: unknown,
+): request is AutomationUpdateRequest {
+  return validateUpdateRequest(request) === null;
+}
+
+async function updateAsOwner(
+  update: unknown,
+  service: ReturnType<typeof getAutomationsService>,
+  caller: SharedAutomationInstaller,
+): Promise<AutomationMutationResponse> {
+  if (!isAutomationUpdateRequest(update))
+    return {
+      ok: false,
+      error:
+        validateUpdateRequest(update) ??
+        'Automation update request must be an object.',
+    };
+  try {
+    return await updateAutomationFromForm(update, service, caller);
+  } catch (error) {
+    return { ok: false, error: errorMessage(error) };
+  }
 }
 
 function isInstallSharedRequest(
@@ -666,11 +706,6 @@ const CAPABILITY_PACKAGE_SOURCES: ReadonlySet<unknown> = new Set([
   'curated',
 ]);
 
-/**
- * CAN-9910 (W622): a capability package install stage as the daemon carried
- * it: Stage A (or its preview) names the package, Stage B also names its
- * automation, and a removal only the automation.
- */
 function isCapabilityPackageInstallRequest(
   request: unknown,
 ): request is InstallAutomationCapabilityPackageRequest {
@@ -702,11 +737,6 @@ function isCapabilityPackageInstallRequest(
   );
 }
 
-/**
- * A capability package install stage's work in main (CAN-9910 W622): what
- * the IPC handler did before the daemon admitted it. The account check for
- * a curated package runs in the handler, before the request is sent.
- */
 async function installCapabilityPackageStage(
   service: ReturnType<typeof getAutomationsService>,
   request: InstallAutomationCapabilityPackageRequest,
@@ -715,19 +745,59 @@ async function installCapabilityPackageStage(
   | PreviewAutomationPipelinesResponse
   | undefined
 > {
-  // Stage A: materialize the package's pipelines before the automation
-  // exists; its preview is the update review's dry run. Stage B (below)
-  // records the automation-owner install.
   if (request.stage === 'pipelines' || request.stage === 'pipelines-preview') {
-    // Each installed copy keeps its own pipelines.
+    const { activities } = await service.list();
+    const { localAutomationId, existingPipelines, ...stageRequest } = request;
+    const reviewedConfiguration =
+      stageRequest.stage === 'pipelines'
+        ? stageRequest.reviewedConfiguration
+        : undefined;
+    if (stageRequest.stage === 'pipelines')
+      delete stageRequest.reviewedConfiguration;
+    const updateUnavailable =
+      'Couldn’t update this automation. Reopen it from your schedules and try again.';
+    let installedFrom: ScheduledActivity['installedFrom'];
+    if (localAutomationId !== undefined) {
+      validateId(localAutomationId, 'automation id');
+      installedFrom = activities.find(
+        (activity) => activity.id === localAutomationId,
+      )?.installedFrom;
+      const source =
+        request.source ?? (request.publicShare ? 'public' : 'shared');
+      if (
+        installedFrom?.remoteId !== request.remoteId ||
+        (installedFrom?.sourceKind ?? 'shared') !== source
+      )
+        throw new Error(updateUnavailable);
+    } else if (existingPipelines?.length) {
+      throw new Error(updateUnavailable);
+    }
+    if (reviewedConfiguration !== undefined) {
+      if (
+        typeof reviewedConfiguration !== 'string' ||
+        localAutomationId === undefined
+      )
+        throw new Error(updateUnavailable);
+      if (
+        await sharedUpdateCopyChanged(
+          localAutomationId,
+          reviewedConfiguration,
+          service,
+        )
+      )
+        throw new Error(SHARED_UPDATE_COPY_CHANGED);
+    }
     const options = {
-      recordedPipelineIds: pipelinesRecordedByAutomations(
-        (await service.list()).activities,
+      recordedPipelineIds: pipelinesRecordedByAutomations(activities),
+      installedFrom,
+      otherScheduledPipelineIds: pipelinesOtherSchedulesRun(
+        activities,
+        localAutomationId,
       ),
     };
-    return request.stage === 'pipelines'
-      ? installAutomationPipelines(request, options)
-      : previewAutomationPipelines(request, options);
+    return stageRequest.stage === 'pipelines'
+      ? installAutomationPipelines(stageRequest, options)
+      : previewAutomationPipelines(stageRequest, options);
   }
   validateId(request.localAutomationId, 'automation id');
   if (request.remove === true) {
@@ -738,7 +808,6 @@ async function installCapabilityPackageStage(
   return undefined;
 }
 
-/** The pin a review approval names, or the action check's own refusal. */
 function approvalPinError(installPin: unknown): string | null {
   return validateAutomationAction({
     type: 'worktree_pipeline',
@@ -753,17 +822,9 @@ function approvalPinError(installPin: unknown): string | null {
   });
 }
 
-/** Every pin the action check accepts, but strict; a missing pin refuses. */
 const INVALID_APPROVAL_PIN =
   'Worktree pipeline action sharedPipeline.installPin must be a valid pipeline install pin.';
 
-/**
- * CAN-9910 (W611): main's side of `core.automation.manage.*`. core-daemon
- * admitted the request against its automation store at `revision`, and
- * answered an unknown schedule itself; main reloads a cache read at another
- * revision, then applies the person's policy exactly as the windows' IPC
- * did. Failures answer the page as they always have, never by throwing.
- */
 function automationManageOwner(
   service: ReturnType<typeof getAutomationsService>,
 ): AutomationManageOwner {
@@ -772,7 +833,6 @@ function automationManageOwner(
   ): Promise<unknown> => {
     switch (request.op) {
       case 'list':
-        // CAN-7409: only the windows' list names who added each schedule.
         return service.withAddedBy(
           await listAutomationsForCaller({
             ...(request.scope && { scope: request.scope }),
@@ -782,11 +842,17 @@ function automationManageOwner(
           }),
         );
       case 'create': {
-        const caller = takeAutomationManageCaller(
+        const caller = automationManageCaller(
           'create',
           request.callerTicket,
+          request.caller,
         );
-        if (!caller) return { ok: false, error: AUTOMATION_MANAGE_EXPIRED };
+        const unnamedCreator =
+          request.caller !== undefined &&
+          (caller?.createdByAccountId === undefined ||
+            caller.createdByDeviceId === undefined);
+        if (!caller || unnamedCreator)
+          return { ok: false, error: AUTOMATION_MANAGE_EXPIRED };
         const form = request.request;
         if (!isAutomationCreateRequest(form))
           return {
@@ -796,7 +862,11 @@ function automationManageOwner(
               'Automation request must be an object.',
           };
         try {
-          return await createAutomationFromForm(form, service, caller);
+          return await createAutomationFromForm(
+            { ...form, composerOwner: caller.composerOwner },
+            service,
+            caller,
+          );
         } catch (error) {
           const coworkFolderMissing = readCoworkFolderMissing(error);
           return {
@@ -807,9 +877,10 @@ function automationManageOwner(
         }
       }
       case 'delete': {
-        const caller = takeAutomationManageCaller(
+        const caller = automationManageCaller(
           'delete',
           request.callerTicket,
+          request.caller,
         );
         if (!caller) return { ok: false, error: AUTOMATION_MANAGE_EXPIRED };
         try {
@@ -834,6 +905,35 @@ function automationManageOwner(
         } catch (error) {
           return { ok: false, error: errorMessage(error) };
         }
+      }
+      case 'setEnabled': {
+        const caller = automationManageCaller(
+          'setEnabled',
+          request.callerTicket,
+          request.caller,
+        );
+        if (!caller) return { ok: false, error: AUTOMATION_MANAGE_EXPIRED };
+        return updateAsOwner(
+          { id: request.id, enabled: request.enabled },
+          service,
+          caller,
+        );
+      }
+      case 'update': {
+        const { id, patch, callerTicket } = request;
+        const answer = runAutomationManageUpdate(id, callerTicket, (caller) =>
+          updateAsOwner(
+            {
+              ...patch,
+              id,
+              composerOwner: caller.composerOwner,
+              expectedUpdatedAt: caller.expectedUpdatedAt,
+            },
+            service,
+            caller,
+          ),
+        );
+        return answer ?? { ok: false, error: AUTOMATION_MANAGE_EXPIRED };
       }
       case 'runNow':
         try {
@@ -867,7 +967,6 @@ function automationManageOwner(
           return { ok: false, error: errorMessage(error) };
         }
       }
-      // CAN-9910 (W622): the install dialog's one step (CAN-8147).
       case 'installShared': {
         const caller = takeAutomationManageCaller(
           'installShared',
@@ -885,13 +984,16 @@ function automationManageOwner(
               validateInstallSharedRequest(form) ??
               'The shared workflow install request is invalid.',
           };
+        const install = (): Promise<InstallSharedAutomationResponse> =>
+          installSharedAutomation(form, caller, service);
         try {
-          return await installSharedAutomation(form, caller, service);
+          return await (form.existingAutomationId === undefined
+            ? install()
+            : service.whileEditingSchedule(form.existingAutomationId, install));
         } catch (error) {
           return { ok: false, error: errorMessage(error) };
         }
       }
-      // A failed stage throws its message to the window, as the IPC did.
       case 'installCapabilityPackage': {
         if (!isCapabilityPackageInstallRequest(request.request))
           throw new Error('The capability package install request is invalid.');
@@ -923,7 +1025,6 @@ function automationManageOwner(
       await service.syncStoreRevision(revision);
       return toAutomationManageAnswer(await answer(request));
     } catch (error) {
-      // The list (and any step that throws) answers its own message.
       return automationManageOwnerFailure(error);
     }
   };
@@ -933,11 +1034,8 @@ export function registerAutomationsHandlers(
   accessors: AutomationsWindowAccessors,
 ): void {
   const service = getAutomationsService();
-  // CAN-6183: cloud schedules are stored through main's web core connection.
   service.setCloudScheduleRemote(
     createWebCoreCloudScheduleRemote(
-      // Not behind the cloud chats flag (CAN-6917): the web core serves
-      // schedules behind its own rollout flag, as it does cloud runs.
       { ...desktopWebCoreBindingOptions(), isEnabled: () => true },
       app.getVersion(),
       signedInAccountId,
@@ -950,11 +1048,9 @@ export function registerAutomationsHandlers(
     openAppAdvisorWindow: accessors.openAppAdvisorWindow,
     ensureAppAdvisorWindow: accessors.ensureAppAdvisorWindow,
     sendAppAdvisorWindowCommand: accessors.sendAppAdvisorWindowCommand,
+    watchStoreChanges: watchAutomationManageChanges,
     onChange: (stored: AutomationsListResponse) => {
       const activities = service.loadedActivities();
-      // CAN-7087: one synchronous pass projects the target keys and the list,
-      // reading each owned pipeline once. The projector caches what it read,
-      // so it must not outlive the pass.
       const project = ownedChatProjector();
       const { keys, snapshot } = withOwnedChatProjectionPass(() => ({
         keys: collectScheduledAutomationTargetKeys(
@@ -966,8 +1062,6 @@ export function registerAutomationsHandlers(
           ),
           project,
         ),
-        // Windows edit a converted automation as its chat action (CAN-4551),
-        // with its workflow-page facts counted across every context (CAN-5782).
         snapshot:
           activities === undefined
             ? undefined
@@ -975,7 +1069,6 @@ export function registerAutomationsHandlers(
       }));
       publishAutoDeleteActivity('automations', keys);
       if (activities === undefined) {
-        // The file isn't read yet; republishing reads it and lands here again.
         void service.republish().catch((error: unknown) => {
           logMainProcessError('Failed to publish the automations list', error);
         });
@@ -996,8 +1089,6 @@ export function registerAutomationsHandlers(
     },
   });
 
-  // CAN-9910 (W611): the page's list and writes below go to core-daemon,
-  // which reaches this service back as the automation store's owner host.
   serveAutomationManage(automationManageOwner(service));
 
   registerIpcHandler<
@@ -1034,7 +1125,13 @@ export function registerAutomationsHandlers(
       const schedules = await service.listArchiveImpact(target);
       if (stillAuthorized?.() === false)
         throw new Error('Remote Control authorization ended.');
-      return schedules;
+      return stillAuthorized === undefined
+        ? schedules
+        : schedules.map((schedule) => {
+            const forRemote = { ...schedule };
+            delete forRemote.takeover;
+            return forRemote;
+          });
     },
   );
 
@@ -1053,12 +1150,6 @@ export function registerAutomationsHandlers(
       try {
         const validationError = validateCreateRequest(request);
         if (validationError) return { ok: false, error: validationError };
-        // A person writing the automation clears any agent marker, and may
-        // save a chat automation as a pipeline (CAN-4551).
-        // CAN-8019 (A11): the person's own editor is the one caller that
-        // manages `artifactRepublish`. A Remote Control controller's call,
-        // replayed by the bridge renderer, is not that person's editor.
-        // CAN-9910 (W611): through core-daemon; the caller stays in main.
         return await automationManageDaemon.create(
           request,
           formSaveCaller(event.sender),
@@ -1080,10 +1171,11 @@ export function registerAutomationsHandlers(
       try {
         const validationError = validateUpdateRequest(request);
         if (validationError) return { ok: false, error: validationError };
-        return await updateAutomationFromForm(
-          request,
-          service,
-          formSaveCaller(event.sender),
+        const caller = formSaveCaller(event.sender);
+        if (isAutomationSwitch(request))
+          return await automationManageDaemon.setEnabled(request, caller);
+        return await service.whileEditingSchedule(request.id, () =>
+          automationManageDaemon.update(request, caller),
         );
       } catch (error) {
         return { ok: false, error: errorMessage(error) };
@@ -1091,11 +1183,6 @@ export function registerAutomationsHandlers(
     },
   );
 
-  // CAN-8147: the install dialog's one step. Main saves the bundled
-  // workflow, the schedule and its capability package, turns a fresh copy
-  // on, and puts everything back, history included, when a step fails.
-  // CAN-9910 (W622): through core-daemon, which admits an update only for an
-  // installed copy its store holds; the installer stays in main.
   registerIpcHandler<
     [InstallSharedAutomationRequest],
     InstallSharedAutomationResponse
@@ -1103,10 +1190,14 @@ export function registerAutomationsHandlers(
     try {
       const validationError = validateInstallSharedRequest(request);
       if (validationError) return { ok: false, error: validationError };
-      return await automationManageDaemon.installShared(
-        request,
-        formSaveCaller(event.sender),
-      );
+      const install = (): Promise<InstallSharedAutomationResponse> =>
+        automationManageDaemon.installShared(
+          request,
+          formSaveCaller(event.sender),
+        );
+      return await (request.existingAutomationId === undefined
+        ? install()
+        : service.whileEditingSchedule(request.existingAutomationId, install));
     } catch (error) {
       return { ok: false, error: errorMessage(error) };
     }
@@ -1115,6 +1206,7 @@ export function registerAutomationsHandlers(
   registerIpcHandler<[AutomationDeleteRequest], AutomationMutationResponse>(
     IPC_CHANNELS.automationsDelete,
     async (event, request) => {
+      const assertCanRemove = remoteBridgeRemovalCheck(event.sender);
       try {
         const validationError = validateIdRequest(request);
         if (validationError) return { ok: false, error: validationError };
@@ -1133,10 +1225,11 @@ export function registerAutomationsHandlers(
             typeof request.workflow !== 'boolean')
         )
           return { ok: false, error: 'Invalid delete request.' };
-        // CAN-9910 (W611): through core-daemon; the author stays in main.
+        assertCanRemove?.();
         return await automationManageDaemon.delete(
           request,
           formSaveCaller(event.sender),
+          assertCanRemove,
         );
       } catch (error) {
         return { ok: false, error: errorMessage(error) };
@@ -1157,8 +1250,6 @@ export function registerAutomationsHandlers(
     },
   );
 
-  // The Run in control (CAN-6917): a workflow schedule moves to the cloud or
-  // back; a move to the cloud may ask for a destination or models first.
   registerIpcHandler<
     [AutomationScheduleMoveRequest],
     AutomationScheduleMoveResponse
@@ -1223,7 +1314,6 @@ export function registerAutomationsHandlers(
           error: `No execution harness is available for model "${model}".`,
         };
       }
-      // CAN-9910: core-daemon runs the model call (cron-generator.ts).
       const result = await generateCronExpression({
         description: request.description,
         model,
@@ -1257,10 +1347,6 @@ export function registerAutomationsHandlers(
     }
   });
 
-  // Shared-Automation cloud CRUD (CAN-1581). These mirror the shared-Agent
-  // handlers: they throw (rejecting the invoke) rather than returning the
-  // local mutation envelope, and every one is gated on the server capability.
-
   registerIpcHandler<
     [ListSharedAutomationsIpcRequest],
     ListSharedAutomationsResponse
@@ -1277,7 +1363,6 @@ export function registerAutomationsHandlers(
     [ListCuratedAutomationsRequest?],
     ListCuratedAutomationsResult
   >(IPC_CHANNELS.automationsCuratedList, async (_event, request = {}) => {
-    // CAN-9910: one account for the capability check and the read.
     return listCuratedAutomations(request, await curatedCatalogContext());
   });
 
@@ -1307,7 +1392,11 @@ export function registerAutomationsHandlers(
 
   registerIpcHandler<[DeleteSharedAutomationIpcRequest], void>(
     IPC_CHANNELS.automationsSharedDelete,
-    async (_event, request) => deleteSharedAutomationForCaller(request),
+    async (event, request) => {
+      const assertCanRemove = remoteBridgeRemovalCheck(event.sender);
+      assertCanRemove?.();
+      await deleteSharedAutomationForCaller(request, assertCanRemove);
+    },
   );
   registerIpcHandler<[string, string?], SharedAutomationPublicShareInfo>(
     IPC_CHANNELS.automationsPublicSharePublish,
@@ -1371,8 +1460,6 @@ export function registerAutomationsHandlers(
           );
       }
       if ('reboundWorkflow' in request) {
-        // CAN-6455: a packaged install shared as its workflow. The workflow
-        // comes from the saved automation, as the renderer lists it.
         const { activities } = await service.list();
         const saved = activities.find(
           (activity) => activity.id === request.localAutomationId,
@@ -1424,16 +1511,12 @@ export function registerAutomationsHandlers(
     async (_event, request) => {
       if (!isCapabilityPackageInstallRequest(request))
         throw new Error('The capability package install request is invalid.');
-      // The account check stays with main's signed-in Cloud account; a
-      // removal names no package, so it has none.
       if (request.stage === undefined) {
         validateId(request.localAutomationId, 'automation id');
         if (request.remove !== true && request.source === 'curated')
           await assertCanopyCloudCapability(AUTOMATION_CATALOG_CAPABILITY);
       } else if (request.source === 'curated')
         await assertCanopyCloudCapability(AUTOMATION_CATALOG_CAPABILITY);
-      // CAN-9910 (W622): every stage goes through core-daemon; main does the
-      // stage's work as the automation store's owner host.
       return automationManageDaemon.installCapabilityPackage(request);
     },
   );
@@ -1476,8 +1559,6 @@ export function registerAutomationsHandlers(
       );
       if (!installPin.success)
         return { ok: false, error: INVALID_APPROVAL_PIN };
-      // CAN-9910 (W622): through core-daemon, which admits it only for a
-      // schedule its store holds; the approver stays in main.
       try {
         return await automationManageDaemon.approveSharedPipelineReview(
           {

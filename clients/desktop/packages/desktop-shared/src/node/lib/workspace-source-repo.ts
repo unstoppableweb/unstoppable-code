@@ -1,7 +1,6 @@
 import {
   copyFile,
   link,
-  mkdir,
   readFile,
   stat,
   symlink,
@@ -11,12 +10,7 @@ import { basename, join } from 'node:path';
 import {
   gitignoreTextHasReposEntry,
   gitignoreTextWithReposEntry,
-  WORKSPACE_ROOT_GITIGNORE_REPOS_ENTRY,
 } from '@canopy/core-runtime/node/workspace/root-files';
-
-/** Member repositories live under `repos/` and are never tracked. */
-export const WORKSPACE_SOURCE_REPO_GITIGNORE_ENTRY =
-  WORKSPACE_ROOT_GITIGNORE_REPOS_ENTRY;
 
 export const WORKSPACE_SOURCE_REPO_INITIAL_COMMIT_MESSAGE =
   'Initialize project source repo';
@@ -44,7 +38,6 @@ export function sanitizeWorkspaceSourceRepoName(name: string): string {
   );
 }
 
-/** Returns `<baseDir>/<preferredName>`, suffixed `-2`, `-3`, … until free. */
 export async function findAvailableWorkspaceSourceRepoPath(
   baseDir: string,
   preferredName: string,
@@ -60,42 +53,6 @@ export async function findAvailableWorkspaceSourceRepoPath(
   return candidate;
 }
 
-/**
- * Creates `<baseDir>/<preferredName>`, suffixed `-2`, `-3`, … past any entry
- * that already exists (including a dangling symlink), so a concurrent writer
- * in another process cannot claim the same path.
- */
-export async function reserveWorkspaceSourceRepoPath(
-  baseDir: string,
-  preferredName: string,
-): Promise<string> {
-  await mkdir(baseDir, { recursive: true });
-  for (let suffix = 1; ; suffix += 1) {
-    const candidate = join(
-      baseDir,
-      suffix === 1 ? preferredName : `${preferredName}-${suffix}`,
-    );
-    try {
-      await mkdir(candidate);
-      return candidate;
-    } catch (error) {
-      if (
-        typeof error !== 'object' ||
-        error === null ||
-        Reflect.get(error, 'code') !== 'EEXIST'
-      ) {
-        throw error;
-      }
-    }
-  }
-}
-
-/**
- * Adds `AGENTS.md` beside a new `CLAUDE.md` in an empty source repo: a
- * relative symlink, or a hard link or copy where symlinks are not permitted.
- * The desktop's `ensureAgentsMdSymlink` also prefers the hard link on Windows;
- * both converge on the PlatformServices link method.
- */
 export async function linkAgentsMdToClaudeMd(dir: string): Promise<void> {
   const agentsMdPath = join(dir, 'AGENTS.md');
   try {

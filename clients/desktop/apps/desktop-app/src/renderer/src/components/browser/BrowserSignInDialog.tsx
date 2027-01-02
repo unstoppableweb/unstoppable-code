@@ -23,18 +23,10 @@ function authRequestHost(origin: string): string {
 interface BrowserSignInDialogProps {
   browserId: string;
   request: BrowserAuthRequest;
-  /** Closes the dialog; the sign-in stays pending on the notice. */
   onClose: () => void;
-  /** Masks the server's host and realm in session replay (a paired computer's). */
   maskServer?: boolean;
 }
 
-/**
- * The app-owned credentials dialog for an HTTP sign-in. The user's username
- * and password go straight to the page's request and are never kept or shown
- * to agents. Like the JavaScript dialog, it carries the native-overlay marker
- * so the page's native view cannot paint over it.
- */
 export function BrowserSignInDialog({
   browserId,
   request,
@@ -76,8 +68,6 @@ export function BrowserSignInDialog({
   };
 
   const formId = `${titleId}-form`;
-  // The shared dialog over the browser pane only: Tab stays inside while
-  // focus is in the pane, Escape closes it, the scrim does not.
   return (
     <DialogModal
       containment="parent"

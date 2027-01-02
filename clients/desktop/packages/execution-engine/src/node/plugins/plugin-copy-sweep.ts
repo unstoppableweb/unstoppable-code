@@ -61,7 +61,6 @@ export async function sweepPluginCache(options: {
   }
 
   try {
-    // Never open a network cache root for destructive maintenance.
     if (/^[\\/]{2}/.test(managedRoot)) return;
     const cacheRoot = pathIdentity(managedRoot);
     if (!cacheRoot) return;
@@ -113,8 +112,6 @@ export async function sweepPluginCache(options: {
       },
     );
     if ('listCodexPlugins' in provider) {
-      // Only a fresh, complete response admits the daemon. A missing CLI or
-      // failed probe is unknown, never an affirmative empty registration.
       const listing = await provider.listCodexPlugins();
       if (
         !(await judgesCodexListingComplete(
@@ -152,7 +149,6 @@ export async function sweepPluginCache(options: {
       return;
     const preimages = await damagedPreimageNames();
     for (const name of preimages) {
-      // An unreadable preimage might own any copy: leak rather than guess.
       const evidence = await readPluginCopyJson(
         path.join(dataRoot, name),
         (value) =>
@@ -162,7 +158,6 @@ export async function sweepPluginCache(options: {
             : Array.isArray(value.marketplaces)),
         stamps,
       );
-      // A listed preimage disappearing is not an affirmative empty inventory.
       if (evidence.state !== 'present') return;
     }
     if (references.uncertain) return;

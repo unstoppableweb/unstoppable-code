@@ -11,14 +11,11 @@ import { useSettingsErrorCopy, type SettingsFailure } from '../errors';
 
 const ERROR_SCOPE = 'discord-link-settings';
 
-/** How often the section reads again while sign-in finishes in a browser. */
 export const DISCORD_CONNECT_POLL_MS = 3_000;
-/** How long it keeps reading: the sign-in link lasts 10 minutes. */
 export const DISCORD_CONNECT_POLL_LIMIT_MS = 10 * 60_000;
 
 export type DiscordConnectState =
   | { readonly kind: 'idle' }
-  /** Discord sign-in is open in a browser; the section reads until it lands. */
   | { readonly kind: 'continue_in_browser' }
   | {
       readonly kind: 'start_refused';
@@ -37,34 +34,19 @@ export interface DiscordLinksController {
   readonly movingLinkId: string | null;
   readonly actionError: SettingsFailure | null;
   readonly clearActionError: () => void;
-  /** Resolves true once the link is gone. */
   readonly remove: (linkId: string) => Promise<boolean>;
   readonly setPaused: (linkId: string, paused: boolean) => Promise<void>;
-  /**
-   * Starts Discord sign-in for one computer and opens it in the browser.
-   * Resolves true once it is open.
-   */
   readonly connect: (remoteId: string) => Promise<boolean>;
   readonly connecting: boolean;
-  /** Resolves `gone` when the link ended meanwhile. */
   readonly move: (
     linkId: string,
     remoteId: string,
   ) => Promise<'moved' | 'gone' | 'refused'>;
   readonly connectState: DiscordConnectState;
   readonly dismissConnectNotice: () => void;
-  /** Counts the links that landed while sign-in finished in a browser. */
   readonly connectedCount: number;
 }
 
-/**
- * Discord's link controller for the Connections page (CAN-9007). It reads
- * the person's link through the settings client, runs Disconnect, Pause,
- * Resume and Change computer, and starts Connect: the settings write
- * returns Discord's sign-in URL for the picked computer, which the host
- * opens in the browser, and the section reads again every few seconds (and
- * when the window regains focus) until the link lands.
- */
 export function useDiscordLinks({
   userId,
 }: {
@@ -249,7 +231,6 @@ export function useDiscordLinks({
         setConnectState({ kind: 'continue_in_browser' });
         return true;
       } catch (error: unknown) {
-        // Logged with its raw reason; the section shows our copy.
         errorCopy.actionFailure(error, { action: 'connect Discord' });
         setConnectState({ kind: 'start_refused', reason: 'failed' });
         return false;

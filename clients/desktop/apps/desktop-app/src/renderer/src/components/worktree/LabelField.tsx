@@ -17,33 +17,14 @@ import { DesktopErrorBanner } from '@/components/shared/DesktopErrorBanner';
 import { inlineFailure, type InlineFailure } from '@/lib/inline-app-error';
 
 export interface LabelFieldProps {
-  /** Current custom label, or undefined/empty when none is set. */
   label: string | undefined;
-  /**
-   * Generated value shown (muted) in the non-edit display when no custom label
-   * is set. Restored as the effective name whenever the label is cleared.
-   */
   fallback: string;
-  /**
-   * Persist a new label. An empty string clears the custom label so the
-   * fallback is used again.
-   */
   onSubmit: (label: string) => void | Promise<void>;
-  /** When true, open directly into edit mode with the input focused. */
   startInEdit?: boolean;
-  /** Called once the `startInEdit` request has been consumed. */
   onEditConsumed?: () => void;
-  /** Placeholder shown in the edit input (defaults to the fallback). */
   placeholder?: string;
 }
 
-/**
- * Inline editable display-label field used by the Branch Info and Chat Info
- * modals. The non-edit display shows the custom label when set, otherwise the
- * generated fallback (muted). The edit input always starts from the custom
- * label (empty when only a fallback is in use); saving an empty value clears
- * the label so the fallback is restored. Mirrors the branch-rename edit flow.
- */
 export function LabelField({
   label,
   fallback,
@@ -66,9 +47,6 @@ export function LabelField({
     setEditing(true);
   };
 
-  // Focus (and select) the input as soon as it mounts on entering edit mode.
-  // A layout effect keyed on `editing` is more reliable than a post-render
-  // timeout, which can miss the freshly-committed input node.
   useLayoutEffect(() => {
     if (!editing) return;
     const input = inputRef.current;
@@ -104,8 +82,6 @@ export function LabelField({
         await onSubmit(next);
         setEditing(false);
       } catch (cause) {
-        // A save failure is the server's, not the input's: a banner under
-        // the field, keeping the typed value for another try.
         const appError = toAppError(resolveClientAppError(cause));
         if (appError)
           setError(inlineFailure(appError, "Couldn't save the label."));

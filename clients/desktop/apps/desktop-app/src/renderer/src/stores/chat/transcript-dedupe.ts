@@ -1,5 +1,3 @@
-// Transcript fingerprinting and replayed-message dedupe helpers used when
-// merging live/persisted/terminal-synced chat transcripts.
 import type {
   AgentArtifactCarryByTurn,
   ClaudeTerminalTranscriptSyncEventData,
@@ -15,9 +13,6 @@ import { isRecord } from './utils';
 import { isTurnDiffsRecord } from './turn-diffs';
 import type { ChatMessage } from './types';
 
-// Fingerprinting and the layout-block set live in `@canopy/agent-transcript`
-// so main and the renderer cannot drift (CAN-3083). Re-exported here because
-// this module has always been their renderer-side import path.
 export { blockFingerprint, normalizeFingerprintText };
 
 export function isPersistedChatMessage(
@@ -135,7 +130,6 @@ export function appendUniqueMessages(
   return next;
 }
 
-/** Keep optional carry metadata aligned with the transcript after replay dedupe. */
 export function dedupeAgentArtifactCarryForTranscript(
   carry: unknown,
   messages: readonly PersistedChatMessage[],
@@ -150,12 +144,6 @@ export function dedupeAgentArtifactCarryForTranscript(
   );
 }
 
-/**
- * Remove transcript-synchronized timer blocks while a deferred-tools reload is
- * replacing the provider session. The interrupted segment may report a
- * completed fallback timer, but the renderer-owned logical timer must remain
- * open until the resumed segment actually completes.
- */
 export function omitTurnTimerBlocks(
   messages: PersistedChatMessage[],
 ): PersistedChatMessage[] {

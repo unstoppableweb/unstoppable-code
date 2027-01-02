@@ -13,6 +13,7 @@ import {
   type UpdateTrackedPlanRequest,
   type UsageInitiationSource,
 } from '@canopy/desktop-shared/types';
+import { PLAN_EXPLORE_CHAT_PROJECT_ID } from '@canopy/protocol/chat-targets';
 import {
   PLAN_ERROR_CODES,
   type CanopyCallerDescriptor,
@@ -31,20 +32,9 @@ import { resolveTrackedPlansFilePath } from '../lib/resolve-worktree';
 import { validateId } from '../lib/validation';
 import { isCoworkWorkspace } from '../lib/workspace-registry';
 
-/*
- * The tracked-plan lifecycle as desktop serves it (CAN-4165): scope policy,
- * and the plan engine behind plan-persistence. `core.plan.*` on the desktop dispatcher runs these, and so
- * do the in-process callers that have not moved onto the dispatcher yet.
- * The detected-plan list reads the daemon; the daemon is the only writer
- * of the detected plans (CAN-9910).
- */
-
 export type UpdateTrackedPlanInput = UpdateTrackedPlanRequest & {
-  /** With it, a write against another revision is refused. */
   expectedRevision?: number;
-  /** With it, a write against a plan from another source is refused. */
   expectedSource?: TrackedPlanData['source'];
-  /** With it, a write against a plan in another review status is refused. */
   expectedReviewStatus?: TrackedPlanData['reviewStatus'];
 };
 
@@ -52,7 +42,6 @@ export interface ImportTrackedPlanInput {
   projectId: string;
   worktreeId: string;
   repoId: string;
-  /** Relative to the repository's checkout in the worktree. */
   filePath: string;
   initiationSource?: UsageInitiationSource;
 }
@@ -71,22 +60,15 @@ export interface DesktopPlanOperations {
   get(request: TrackedPlanGetRequest): Promise<TrackedPlanData | null>;
   create(request: CreateTrackedPlanRequest): Promise<TrackedPlanData>;
   update(request: UpdateTrackedPlanInput): Promise<TrackedPlanData | null>;
-  /** False when the worktree did not have the plan. */
   delete(request: DeleteTrackedPlanRequest): Promise<boolean>;
-  /** A new plan from a plan document in the worktree, every time. */
   import(
     request: ImportTrackedPlanInput,
     options?: ImportTrackedPlanOptions,
   ): Promise<TrackedPlanData>;
-  /**
-   * A scope with no detected plans, or a file that can't be read, has none.
-   * Aborting `signal` drops the daemon request still pending (CAN-9910).
-   */
   detectedList(
     request: DetectedPlansListRequest,
     options?: { signal?: AbortSignal },
   ): Promise<DetectedPlanEntry[]>;
-  /** The plan diagrams are generated for, under the write scope rules. */
   diagramPlan(request: TrackedPlanGetRequest): Promise<TrackedPlanData | null>;
 }
 
@@ -95,7 +77,6 @@ function validateScope(request: TrackedPlanListRequest): void {
   validateId(request.worktreeId, 'worktreeId');
 }
 
-/** Shared-container recipient scopes stay read-only for every caller. */
 function assertWritable(projectId: string): void {
   if (isWritableScope(projectId)) return;
   const cause = new Error(READ_ONLY_SCOPE_ERROR);
@@ -110,7 +91,6 @@ function assertWritable(projectId: string): void {
   );
 }
 
-/** Cowork, plan-explore, code-review and standalone chat scopes have no plans. */
 function assertPlanScope(request: TrackedPlanListRequest): void {
   try {
     resolveTrackedPlansFilePath(request.projectId, request.worktreeId);
@@ -130,11 +110,6 @@ function assertPlanScope(request: TrackedPlanListRequest): void {
   }
 }
 
-/**
- * plan-import refuses a path it won't read with a plain Error; an errno or
- * typed failure is the store's and passes as it is. The refusal names no
- * host path; its cause keeps plan-import's message for the IPC projection.
- */
 function importPathError(cause: unknown): unknown {
   if (
     cause instanceof CanopyOperationError ||
@@ -154,36 +129,67 @@ function importPathError(cause: unknown): unknown {
   );
 }
 
-/**
- * Delete the plan row, then reclaim its plan-explore state on behalf of the
- * owning worktree: the scoped plan file, and, only when the takeover registry
- * row is absent or owned by this worktree, the sentinel chat scope. The
- * explore cleanup never blocks the deletion: on failure the registry row stays
- * behind so the owning worktree's cleanup sweep reclaims it later.
- */
+function isReason(details: unknown, reason: string): boolean {
+  return (
+    details !== null &&
+    typeof details === 'object' &&
+    (details as { reason?: unknown }).reason === reason
+  );
+}
+
 async function deleteTrackedPlanWithExploreChat(
   request: DeleteTrackedPlanRequest,
 ): Promise<boolean> {
-  const deleted = await deleteTrackedPlan(
+  const { assertPlanExploreChatDeletable, removePlanExploreChat } =
+    await import('../lib/plan-explore-cleanup');
+  const owner = {
+    projectId: request.projectId,
+    worktreeId: request.worktreeId,
+  };
+  try {
+    await assertPlanExploreChatDeletable(request.planId, owner);
+  } catch (error) {
+    const { CHAT_SCOPE_WRITES_UNSERVED_REASON } =
+      await import('./daemon-chat-scope-owner');
+    if (
+      !(error instanceof CanopyOperationError) ||
+      !isReason(error.payload.details, CHAT_SCOPE_WRITES_UNSERVED_REASON)
+    )
+      throw error;
+    const { readPlanExploreTargetStrict } =
+      await import('../lib/plan-explore-registry');
+    if ((await readPlanExploreTargetStrict(request.planId)).status !== 'ok')
+      throw error;
+    const { legacyPlanExploreScopeFiles } =
+      await import('../lib/plan-explore-legacy-scope');
+    const files = await legacyPlanExploreScopeFiles({
+      projectId: PLAN_EXPLORE_CHAT_PROJECT_ID,
+      worktreeId: request.planId,
+    });
+    if (files === null) throw error;
+  }
+  const kept: string[] = [];
+  await removePlanExploreChat(request.planId, owner, (warning) =>
+    kept.push(warning),
+  );
+  if (kept.length > 0)
+    throw new CanopyOperationError(
+      {
+        kind: 'unavailable',
+        message:
+          "Couldn't delete this plan's chat, so the plan was kept. Delete the plan again.",
+        details: { reason: 'plan_chat_kept' },
+        retry: { kind: 'same_request' },
+      },
+      new Error(kept.join(' ')),
+    );
+  return deleteTrackedPlan(
     request.projectId,
     request.worktreeId,
     request.planId,
   );
-  // Deferred on purpose: the explore cleanup pulls in the chat-state, search,
-  // and live session teardown services, which importing this module alone
-  // must not initialize.
-  const { removePlanExploreChat } = await import('../lib/plan-explore-cleanup');
-  await removePlanExploreChat(request.planId, {
-    projectId: request.projectId,
-    worktreeId: request.worktreeId,
-  }).catch(() => undefined);
-  return deleted;
 }
 
-/**
- * A plan saved before UUID worktree IDs names its worktree by the old id;
- * callers get the worktree's current ID. The saved record is not rewritten.
- */
 function withCurrentTrackedPlanOwner(plan: TrackedPlanData): TrackedPlanData {
   return {
     ...plan,
@@ -249,7 +255,6 @@ export const desktopPlanOperations: DesktopPlanOperations = {
 
   async import(request, options) {
     validateScope(request);
-    // Before the file is read: a scope that refuses the write never reads it.
     assertWritable(request.projectId);
     assertPlanScope(request);
     try {

@@ -5,15 +5,6 @@ import {
 import { marketplaceShareLinkPath } from '@canopy/protocol/marketplace';
 import { isUuid } from '@canopy/protocol/uuid';
 import { resolveCloudOrigin } from './cloud-origin';
-/**
- * Renderer helpers for turning a shared resource's server id into a shareable
- * Canopy Cloud URL. The cloud base URL lives main-side (`getCanopyCloudBaseUrl`,
- * bundled at build time) and is exposed to the renderer through
- * `window.api.getCanopyCloudBaseUrl`. Each resolver is best-effort: when the
- * base URL is not configured (e.g. an unconfigured local build) it returns
- * `null` so callers simply omit the "Copy link" affordance rather than
- * surfacing a broken link.
- */
 
 import type { ShareDialogLink } from '@canopy/ui-app/sharing';
 
@@ -29,7 +20,6 @@ async function resolveCloudBaseUrl(): Promise<string | null> {
     if (!base) {
       return null;
     }
-    // Strip any trailing slashes so the joined path never doubles up.
     const trimmed = base.replace(/\/+$/, '');
     return trimmed.length > 0 ? trimmed : null;
   } catch {
@@ -37,10 +27,6 @@ async function resolveCloudBaseUrl(): Promise<string | null> {
   }
 }
 
-/**
- * Shareable web URL for a shared run (session). `externalId` is the
- * server-minted `SharedRun.externalId`; the web route is `/runs/{externalId}`.
- */
 export async function resolveSharedRunUrl(
   externalId: string,
 ): Promise<string | null> {
@@ -48,11 +34,6 @@ export async function resolveSharedRunUrl(
   return base ? `${base}/runs/${encodeURIComponent(externalId)}` : null;
 }
 
-/**
- * Shareable web URL for a shared plan. `remoteId` is the server-generated
- * external id of the shared-plan copy (`TrackedPlanShareState.remoteId`); the
- * web route is `/plans/{remoteId}`.
- */
 export async function resolveSharedPlanUrl(
   remoteId: string,
 ): Promise<string | null> {
@@ -60,10 +41,6 @@ export async function resolveSharedPlanUrl(
   return base ? `${base}/plans/${encodeURIComponent(remoteId)}` : null;
 }
 
-/**
- * Shareable web URL for a public shared skill. `sharePath` is the server-minted
- * path returned with `SharedSkillPublicShareInfo`.
- */
 export async function resolveSharedSkillUrl(
   sharePath: string,
 ): Promise<string | null> {
@@ -102,7 +79,6 @@ export async function resolveSharedAutomationUrl(
   return resolveSharedSkillUrl(sharePath);
 }
 
-/** Where a shared resource's link points, before URL resolution. */
 export type ShareLinkSource =
   | {
       readonly kind: 'public';
@@ -111,35 +87,19 @@ export type ShareLinkSource =
     }
   | { readonly kind: 'scoped'; readonly id: string };
 
-/** The fields of a shared-resource detail that decide its current link. */
 export interface ShareLinkDetail {
   readonly id: string;
   readonly shareScope?: string;
   readonly publicShare?: { readonly sharePath: string } | null;
 }
 
-/** Per-resource link derivation shared by a host's `share()` and its dialog. */
 export interface ShareLinkResolver {
-  /**
-   * The link a share just produced. Falls back to the server-minted path when
-   * the cloud base URL is not configured, so the link is still copyable.
-   */
   readonly resolveLink: (source: ShareLinkSource) => Promise<ShareDialogLink>;
-  /**
-   * The resource's current link, for the share dialog's Copy link: the public
-   * link when there is one (anyone can open it), else the member-only link of
-   * a team or organization share, else none.
-   */
   readonly linkFromDetail: (
     detail: ShareLinkDetail,
   ) => Promise<ShareDialogLink | null>;
 }
 
-/**
- * Builds a resource's {@link ShareLinkResolver} from its scoped share path and
- * URL resolver. A host's `share()` and its existing-share link both go through
- * it, so the link the toast carries and the one Copy link copies can't drift.
- */
 export function createShareLinkResolver(
   scopedSharePath: (id: string) => string,
   resolveUrl: (sharePath: string) => Promise<string | null>,
@@ -151,7 +111,6 @@ export function createShareLinkResolver(
     const path =
       source.kind === 'public' ? source.sharePath : scopedSharePath(source.id);
     if (marketplaceKind) {
-      // Snapshot URLs remain valid legacy inputs, but never identify the item.
       const id = source.id;
       if (!id || !isUuid(id)) return { url: '', kind: 'item' };
       return resolveMarketplaceDialogLink(marketplaceKind, id);
@@ -177,16 +136,12 @@ export function createShareLinkResolver(
     }
     const path =
       source.kind === 'public' ? source.sharePath : scopedSharePath(source.id);
-    // Existing-share controls appear only once an absolute browser URL is
-    // resolved. A just-created share may safely carry the server path as a
-    // fallback, but reopening must never flash a path-only Copy link.
     const url = await resolveUrl(path);
     return url ? { url, kind: source.kind } : null;
   };
   return { resolveLink, linkFromDetail };
 }
 
-/** Immediate completion alone preserves the historical missing-origin path exception. */
 export async function resolveMarketplaceDialogLink(
   kind: SharedLinkKind,
   itemId: string,

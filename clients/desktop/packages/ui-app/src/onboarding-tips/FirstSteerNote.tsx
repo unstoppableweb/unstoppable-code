@@ -16,49 +16,26 @@ import { SteerIcon } from '@canopy/ui-shared/icons/AppIcons';
 import { CHAT_META_TEXT_CLASS } from '@canopy/ui-shared/components/chat';
 import { ONBOARDING_TIP_COPY } from './tip-copy';
 
-/** The shared onboarding tip that records the note was seen (CAN-7355). */
 const TIP_ID = 'steer-by-default' satisfies OnboardingTipId;
 
-/** The message carrying the first-steer note (CAN-10306). */
 export interface FirstSteerNoteAnchor {
   readonly messageId: string;
-  /** Mounted notes drawing it now: its waiting row or its "Steered" title. */
   readonly onScreen: number;
-  /** Change was pressed: the picker stays open as the row becomes a bubble. */
   readonly choosing: boolean;
-  /**
-   * The note saved the `steer-by-default` record: it reached the message's
-   * "Steered" title (the turn took it as a steer), or Change was pressed.
-   */
   readonly saved: boolean;
 }
 
 export type FirstSteerNoteEvent =
-  /** Enter steered a send; its message id. */
   | { readonly kind: 'steered-send'; readonly messageId: string }
-  /** A note for the message mounted, or unmounted. */
   | { readonly kind: 'drawn'; readonly messageId: string }
   | { readonly kind: 'undrawn'; readonly messageId: string }
-  /** The note saved the record (title placement, or Change). */
   | {
       readonly kind: 'saved';
       readonly messageId: string;
       readonly choosing: boolean;
     }
-  /**
-   * The note lets go of its message: a saved note found the record cleared
-   * (Show tips again), or another window saved it first.
-   */
   | { readonly kind: 'reset'; readonly messageId: string };
 
-/**
- * Every change to the note's message, in one place (CAN-10306). A new steer
- * takes the note unless the current one saved the record or is on screen.
- * Whatever else became of a message (withdrawn, refused, queued, edited,
- * unconfirmed, or picked up as a new turn rather than a steer) leaves its
- * note unmounted and unsaved, so the next steer gets it. Only this renderer's
- * memory holds the anchor; a restart keeps just the saved record.
- */
 export function nextFirstSteerNoteAnchor(
   anchor: FirstSteerNoteAnchor | null,
   event: FirstSteerNoteEvent,
@@ -105,11 +82,6 @@ const useFirstSteerNoteStore = create<FirstSteerNoteState>()((set) => ({
 
 const ignoreSteeredSend = (): void => {};
 
-/**
- * The composer's call for a send Enter steered, with its message id. It
- * arms only while the host keeps tips, they have been read and the person
- * has not seen the note (or dismissed the banner it replaces).
- */
 export function useFirstSteerNoteArming(): (messageId: string) => void {
   const keepsTips = useCapabilities().onboardingTips === true;
   const ready = useOnboardingTipsStore((state) => state.status === 'ready');
@@ -129,25 +101,15 @@ export function useFirstSteerNoteArming(): (messageId: string) => void {
   }, [eligible]);
 }
 
-/**
- * Where the note draws: the picked-up message's title row, or the status line
- * of the row still waiting for the turn to take it.
- */
 export type FirstSteerNotePlacement = 'title' | 'pending-row';
 
 export interface FirstSteerNoteViewProps {
   readonly placement: FirstSteerNotePlacement;
-  /** The "When a turn is running" picker, bound to the host's setting. */
   readonly toggle: ReactNode;
-  /** The picker shows in place of Change. */
   readonly choosing: boolean;
   readonly onChange: () => void;
 }
 
-/**
- * The line a steered message wears the first time a send steers: what
- * changed, and Change, which opens the same picker Settings shows in place.
- */
 export function FirstSteerNoteView({
   placement,
   toggle,
@@ -169,8 +131,6 @@ export function FirstSteerNoteView({
       {placement === 'title' ? (
         <span>{ONBOARDING_TIP_COPY[TIP_ID].title({})}</span>
       ) : (
-        // The waiting row's status announces; Change and the picker stay
-        // out of the live region.
         <span role="status" aria-live="polite">
           {ONBOARDING_TIP_COPY[TIP_ID].title({})}
         </span>
@@ -183,9 +143,6 @@ export function FirstSteerNoteView({
           data-testid="first-steer-note-change"
           onClick={onChange}
         >
-          {/* "Change", not "Edit": it opens the "When a turn is running"
-              setting's picker rather than editing content (Sergii's
-              CAN-10306 wording). */}
           Change
         </Button>
       )}
@@ -195,11 +152,6 @@ export function FirstSteerNoteView({
 
 const FirstSteerNoteToggleContext = createContext<ReactNode>(null);
 
-/**
- * Supplies the "When a turn is running" picker to every note below it, for a
- * host whose picker lives with its chat view rather than its bubbles (web
- * Remote Control's account choice).
- */
 export function FirstSteerNoteToggleProvider({
   toggle,
   children,
@@ -215,24 +167,12 @@ export function FirstSteerNoteToggleProvider({
 }
 
 export interface FirstSteerNoteOrProps {
-  /** The message this badge belongs to. */
   readonly messageId: string;
-  /**
-   * `title` is the "Steered" title of a message the turn took as a steer,
-   * so drawing the note there saves the record; the waiting row does not.
-   */
   readonly placement: FirstSteerNotePlacement;
-  /** The picker; defaults to the nearest `FirstSteerNoteToggleProvider`'s. */
   readonly toggle?: ReactNode;
-  /** The ordinary steering badge, for every other message. */
   readonly children: ReactNode;
 }
 
-/**
- * The first-steer note on its own message, else the ordinary badge. Only the
- * anchored message reads the tips store, so a bubble pays nothing and needs
- * no client otherwise; arming happens only under a client.
- */
 export function FirstSteerNoteOr({
   messageId,
   placement,
@@ -272,12 +212,7 @@ function AnchoredFirstSteerNote({
     (state) => state.dismissed[TIP_ID] !== undefined,
   );
   const dismiss = useOnboardingTipsStore((state) => state.dismiss);
-  // While tips reload (a new source) the record is unknown: decide nothing.
   const ready = useOnboardingTipsStore((state) => state.status === 'ready');
-  // The record is written synchronously before the note is marked saved, so
-  // a saved note without it means Show tips again cleared it, and an unsaved
-  // note with it means another window saw the note first. Either way this
-  // note lets go of its message.
   const visible = ready && saved === dismissed;
   const released = ready && saved !== dismissed;
   useEffect(() => {

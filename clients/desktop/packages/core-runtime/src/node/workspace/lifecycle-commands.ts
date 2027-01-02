@@ -8,6 +8,7 @@ import {
   type CanopyCallerDescriptor,
   type CanopyWorkspaceScope,
   type CoreWorkspaceCreateParams,
+  type CoreWorkspaceDeleteParams,
   type CoreWorkspaceCreateResult,
   type CoreWorktreeCommandResult,
   type CoreWorktreeCreateParams,
@@ -24,22 +25,6 @@ import {
   type CoreLifecycleWireProfile,
 } from './lifecycle-wire-errors';
 
-/*
- * The lifecycle commands, over a host port: the creates (W7b-3, CAN-5551)
- * #1 `core.workspace.create`, #2 `core.workspace.import` and #21
- * `core.worktree.create`, and (W7b-2a, CAN-5550) #24 `core.worktree.archive`
- * (inherent), #5 `core.workspace.delete` and #28
- * `core.archive.container.restore`, plus #25 `core.worktree.delete`
- * (W7b-2b, CAN-5575). Core admits the caller (Q8), maps the
- * wire request to what the host can serve (A5), refuses params the desktop
- * cannot honour before the host runs, derives the operation references
- * (DP-3) and answers the pages' results; the host resolves addressing, runs
- * the typed desktop boundaries and derives every owner, kind, path, source
- * and receipt scope (B7). Params never carry an owner, organization or host
- * path.
- */
-
-/** Existing web-owned commands, plus #2 (W7b-3) and #28 (W7b-2a). */
 export const CORE_WORKSPACE_LIFECYCLE_COMMAND_DEFINITIONS =
   composeCanopyInstructionRegistries(
     {
@@ -66,22 +51,16 @@ export type CoreWorkspaceLifecycleCommandName = Extract<
 export type CoreWorkspaceLifecycleHandlers =
   CanopyDispatcherInstructionHandlerMap<Definitions>;
 
-/** One keyed wire call: the authenticated caller and the request's key. */
 export interface CoreWorkspaceLifecycleCall {
   readonly caller: CanopyCallerDescriptor;
   readonly idempotencyKey: string;
 }
 
-/** One call of the inherent archive, which carries no key. */
 export type CoreWorkspaceLifecycleInherentCall = Pick<
   CoreWorkspaceLifecycleCall,
   'caller'
 >;
 
-/**
- * A request this host does not serve: the host answers `refusal` unless the
- * call is an in-process projection, which carries its own host request.
- */
 export interface CoreLifecycleUnserved {
   readonly kind: 'unserved';
   readonly refusal: CanopyOperationError;
@@ -95,7 +74,6 @@ export type CoreWorkspaceCreateRequest =
     }
   | CoreLifecycleUnserved;
 
-/** No import form is served until a selection service and a named clone exist. */
 export type CoreWorkspaceImportRequest = CoreLifecycleUnserved;
 
 export interface CoreWorktreeCreateRequest {
@@ -108,11 +86,6 @@ export interface CoreWorktreeCreateRequest {
   readonly baseWorktreeId?: string;
   readonly includedRepositoryIds?: readonly string[];
   readonly sidebarItemGroupId?: string;
-  /**
-   * The caller's claimed worktree id. The host honors it when it is free and
-   * has the host's generated-id shape, and otherwise names the worktree; the
-   * result's `worktreeId` is authoritative.
-   */
   readonly worktreeId?: string;
 }
 
@@ -127,7 +100,6 @@ export interface CoreWorktreeCreated {
   readonly worktreeId: string;
   readonly branchName: string;
   readonly setupPhase: 'git-pending' | 'git-ready';
-  /** `failed` when the workspace root needs repair before the worktree is usable. */
   readonly status: 'completed' | 'failed';
 }
 
@@ -144,10 +116,6 @@ export interface CoreWorkspaceLifecycleHost {
     request: CoreWorktreeCreateRequest | CoreLifecycleUnserved,
     call: CoreWorkspaceLifecycleCall,
   ): Promise<CoreWorktreeCreated>;
-  /**
-   * The archived worktree, projected from the row read before the effect
-   * with `state: 'archived'`, or from the retained container on a repeat.
-   */
   archiveWorktree(
     input: {
       worktreeId: string;
@@ -161,7 +129,6 @@ export interface CoreWorkspaceLifecycleHost {
     input: { workspaceId: string; expectedRevision: number },
     call: CoreWorkspaceLifecycleCall,
   ): Promise<void>;
-  /** P-1(i): the desktop Delete button's retained, unlocked lifecycle. */
   deleteWorktree(
     input: {
       worktreeId: string;
@@ -171,20 +138,12 @@ export interface CoreWorkspaceLifecycleHost {
     },
     call: CoreWorkspaceLifecycleCall,
   ): Promise<void>;
-  /** Restores into the archive's own workspace, named by `workspaceId`. */
   restoreArchive(
     input: { archiveId: string; workspaceId: string; expectedRevision: number },
     call: CoreWorkspaceLifecycleCall,
   ): Promise<{ restoredScope: CanopyWorkspaceScope }>;
 }
 
-/**
- * Who may run the lifecycle commands (OD-4, Q8): the trusted core, and
- * desktop IPC callers (the local desktop user, and a paired controller whose
- * calls the IPC bridge tunnels, B5). Renderer relay surfaces
- * (`local-desktop-renderer:*`), Portal sessions and every other principal are
- * refused until W9, whatever their grants.
- */
 export function isCoreWorkspaceLifecycleCaller(
   caller: Pick<
     CanopyCallerDescriptor,
@@ -200,16 +159,6 @@ export function isCoreWorkspaceLifecycleCaller(
   );
 }
 
-/**
- * CAN-8697: a Bot or the Orchestrator running an App Advisor action in this
- * desktop's main process for the local desktop user. Only main builds this
- * caller (`advisorWorkspaceCaller`): a paired controller carries a
- * `remote-device:` principal, a renderer relay a `local-desktop-renderer:`
- * one, a Portal session its own client and interface, and no web or cloud
- * caller reaches the desktop lifecycle. It is admitted to project create and
- * import only (`admitsLocalAgentAction`), never to a worktree create,
- * archive, delete or restore.
- */
 export function isLocalDesktopAgentActionCaller(
   caller: Pick<
     CanopyCallerDescriptor,
@@ -223,14 +172,6 @@ export function isLocalDesktopAgentActionCaller(
   );
 }
 
-/**
- * Authenticated leased desktop peer on core-daemon (CAN-9912): core-daemon
- * assigns leased connections `CANOPY_DAEMON_LEASED_PRINCIPAL_ID` (`local-user`)
- * and stamps `DESKTOP_DISPATCH_TAG_PRINCIPAL` only on the launching desktop's
- * proven peer (never windows, ordinary same-user connections, CLI, or Portal).
- * Only daemon-hosted modules opt into this predicate; the in-process desktop
- * dispatcher keeps its stricter Electron-principal admission unchanged.
- */
 export function isDaemonDesktopPeerLifecycleCaller(
   context: Pick<CanopyHandlerContext, 'caller' | 'lease'>,
 ): boolean {
@@ -246,19 +187,15 @@ export function isDaemonDesktopPeerLifecycleCaller(
 export const CORE_WORKSPACE_LIFECYCLE_CALLER_REFUSED_MESSAGE =
   'Projects and worktrees can be created only from the desktop app on this machine.';
 
-/** The refusal of archive, archive restore and workspace delete. */
 export const CORE_LIFECYCLE_ARCHIVE_CALLER_REFUSED_MESSAGE =
   'This caller cannot archive, restore or delete here.';
 
-/** CAN-9275: the refusal of a caller of another authority, for every command. */
 export const CORE_LIFECYCLE_FOREIGN_AUTHORITY_MESSAGE =
   'Projects, worktrees and archives here answer only this desktop.';
 
 interface CoreLifecyclePage extends CoreLifecycleWireProfile {
   readonly callerRefusedMessage: string;
-  /** The page's code for a caller of another authority, when it has one. */
   readonly foreignAuthorityCode?: `core.${string}.${string}`;
-  /** Also admits {@link isLocalDesktopAgentActionCaller} (CAN-8697). */
   readonly admitsLocalAgentAction?: true;
 }
 
@@ -270,7 +207,6 @@ const ARCHIVES = {
   withholdStoredRevision: true,
 };
 
-/** Each operation's A7 page (`lifecycle-wire-errors.ts`) and caller refusal. */
 const PAGES: Readonly<
   Record<CoreWorkspaceLifecycleCommandName, CoreLifecyclePage>
 > = {
@@ -301,7 +237,6 @@ const PAGES: Readonly<
     namespace: 'core.worktree',
     refreshResource: 'core.worktree.get',
   },
-  // The destination worktrees collection carries the checked revision.
   'core.archive.container.restore': {
     ...ARCHIVES,
     namespace: 'core.archive',
@@ -310,11 +245,6 @@ const PAGES: Readonly<
   },
 };
 
-/**
- * The operation id of a keyed create, from the principal, the operation and
- * the key, shaped as the web core derives its own (a version-5 UUID), so a
- * retry answers the same reference (DP-3).
- */
 export function deriveCoreLifecycleOperationId(
   principalId: string,
   operation: string,
@@ -342,7 +272,23 @@ function refused(
   });
 }
 
-/** The only destination this host restores into: the archive's workspace. */
+export function assertDesktopDeleteOptions(
+  params: CoreWorkspaceDeleteParams,
+): void {
+  if (params.deleteRemoteBranches === true)
+    throw refused(
+      'capability_unavailable',
+      "This host can't delete remote branches.",
+      'delete-remote-branches-unavailable',
+    );
+  if (params.mode === 'archive')
+    throw refused(
+      'capability_unavailable',
+      "This host can't keep a project archived.",
+      'archive-mode-unavailable',
+    );
+}
+
 function destinationWorkspace(
   scope: CanopyWorkspaceScope,
   caller: CanopyCallerDescriptor,
@@ -381,7 +327,6 @@ function unserved(
   };
 }
 
-/** A5 for #1: only an empty single- or multi-repository project is served. */
 function createRequest(
   params: CoreWorkspaceCreateParams,
 ): CoreWorkspaceCreateRequest {
@@ -390,7 +335,6 @@ function createRequest(
       ['temporary'],
       'Temporary projects are unavailable on this host.',
     );
-  // The web core's REST fields (CAN-6114): a desktop project is personal.
   if (params.ownerOrganizationId !== undefined)
     return unserved(
       ['ownerOrganizationId'],
@@ -401,8 +345,6 @@ function createRequest(
       ['firstWorkspaceOnly'],
       'The first-project create is unavailable on this host.',
     );
-  // Revision 3's creation token (CAN-9912): only core-daemon's Cowork create
-  // keeps one.
   if (params.creationToken !== undefined)
     return unserved(
       params.revision === undefined
@@ -410,8 +352,6 @@ function createRequest(
         : ['creationToken', 'revision'],
       'A creation token is unavailable on this host.',
     );
-  // Revision 2's project id claim (CAN-6093): a desktop project's id is
-  // derived, so neither the revision nor the claim is served.
   const claimFields = (['workspaceId', 'revision'] as const).filter(
     (field) => params[field] !== undefined,
   );
@@ -420,7 +360,6 @@ function createRequest(
       claimFields,
       'Choosing the project id is unavailable on this host.',
     );
-  // The web core's project template seed (CAN-6111).
   const blueprintFields = (
     ['blueprintExternalId', 'blueprintContentHash', 'blueprintSeed'] as const
   ).filter((field) => params[field] !== undefined);
@@ -443,13 +382,11 @@ function createRequest(
             name: params.name,
           };
     case 'local_repository':
-      // No portable-root grant service exists yet (CAN-7908).
       return unserved(
         ['source.rootGrantId'],
         'Choosing a local folder is unavailable on this host.',
       );
     case 'remote_repositories':
-      // The desktop clone names the project after its repository.
       return unserved(
         ['source.repositories'],
         'Cloning a project under a chosen name is unavailable on this host.',
@@ -462,7 +399,6 @@ function createRequest(
   }
 }
 
-/** A5 for #2: no source kind is served yet. */
 function importRequest(
   params: Parameters<
     CoreWorkspaceLifecycleHandlers['core.workspace.import']
@@ -492,7 +428,6 @@ function importRequest(
   }
 }
 
-/** A5 for #21: an exact base head and a target are not served (B6). */
 function worktreeRequest(
   params: CoreWorktreeCreateParams,
 ): CoreWorktreeCreateRequest | CoreLifecycleUnserved {
@@ -505,14 +440,16 @@ function worktreeRequest(
       fields,
       'An exact base commit or a target is unavailable on this host.',
     );
-  // The web core's first-chat REST fields (CAN-6114): this host starts no
-  // chat with the worktree. A claimed `worktreeId` is served: the host honors
-  // it when free and otherwise names the worktree itself.
   const web = (['firstChat', 'firstMessage'] as const).filter(
     (field) => params[field] !== undefined,
   );
   if (web.length > 0)
     return unserved(web, 'A first chat is unavailable on this host.');
+  if (params.setup !== undefined)
+    return unserved(
+      ['setup', 'revision'],
+      'A deferred setup is unavailable on this host.',
+    );
   return {
     kind: 'worktree',
     workspaceId: params.workspaceId,
@@ -539,12 +476,10 @@ function worktreeRequest(
 
 function call(context: CanopyHandlerContext): CoreWorkspaceLifecycleCall {
   const key = context.metadata.idempotencyKey;
-  // The dispatcher refuses a keyed instruction without a key first.
   if (!key) throw new Error('An idempotency key is required.');
   return { caller: context.caller, idempotencyKey: key };
 }
 
-/** Runs `command` after authority (CAN-9275) and caller (Q8/CAN-8697) admission. */
 async function runAdmittedLifecycle<Result>(
   operation: CoreWorkspaceLifecycleCommandName,
   authorityId: string,
@@ -590,7 +525,6 @@ async function runAdmittedLifecycle<Result>(
   }
 }
 
-/** The workspace import lifecycle no desktop host serves yet: a typed refusal. */
 export const CORE_WORKSPACE_IMPORT_REFUSAL_OPERATIONS = [
   'core.workspace.import',
 ] as const;
@@ -603,16 +537,6 @@ export type CoreWorkspaceImportRefusalHandlers = Pick<
   CoreWorkspaceImportRefusalOperation
 >;
 
-/**
- * `core.workspace.import` for non-projected wire calls, which need no host:
- * authority and caller admission, then the refusal each source kind documents
- * on a desktop host (CAN-5551, CAN-9912). Main's dispatcher and core-daemon
- * answer wire calls with this same handler; core-daemon passes
- * `admitDaemonDesktopPeer: true` so the launching desktop's authenticated
- * leased peer (`local-user` with desktop peer proof) receives the documented
- * `capability_unavailable` refusal while in-process callers keep Q8/CAN-8697
- * admission unchanged.
- */
 export function createCoreWorkspaceImportRefusalHandler({
   authorityId,
   admitDaemonDesktopPeer = false,
@@ -633,11 +557,6 @@ export function createCoreWorkspaceImportRefusalHandler({
     );
 }
 
-/**
- * The lifecycle handlers over `host`; register them only where `host` runs.
- * `authorityId` is the authority `host` acts for: a caller of any other is
- * refused before anything runs (CAN-9275).
- */
 export function createCoreWorkspaceLifecycleHandlers(
   host: CoreWorkspaceLifecycleHost,
   { authorityId }: { readonly authorityId: string },
@@ -681,8 +600,6 @@ export function createCoreWorkspaceLifecycleHandlers(
             createRequest(params),
             wireCall,
           );
-          // Revisions and times follow the read, which has none here (D-2);
-          // a new desktop project records no remote, so it lists none.
           return {
             workspace: {
               workspaceId: created.workspaceId,
@@ -726,7 +643,6 @@ export function createCoreWorkspaceLifecycleHandlers(
       ),
     'core.worktree.archive': (params, context) =>
       admitted('core.worktree.archive', context, () => {
-        // The cloud lifecycle route's archive bodies are the web core's (CAN-6110).
         if (
           [
             params.wake,
@@ -741,7 +657,6 @@ export function createCoreWorkspaceLifecycleHandlers(
             "This host can't wake, cancel or continue a cloud archive.",
             'cloud-lifecycle-unavailable',
           );
-        // D-6(1): the desktop restores through the keyed container restore.
         if (!params.archived)
           throw refused(
             'invalid_argument',
@@ -784,20 +699,7 @@ export function createCoreWorkspaceLifecycleHandlers(
       }),
     'core.workspace.delete': (params, context) =>
       admitted('core.workspace.delete', context, async () => {
-        // B6: `false` is a no-op; the desktop keeps every remote branch.
-        if (params.deleteRemoteBranches === true)
-          throw refused(
-            'capability_unavailable',
-            "This host can't delete remote branches.",
-            'delete-remote-branches-unavailable',
-          );
-        // CAN-6109: only the web core keeps a whole project archived.
-        if (params.mode === 'archive')
-          throw refused(
-            'capability_unavailable',
-            "This host can't keep a project archived.",
-            'archive-mode-unavailable',
-          );
+        assertDesktopDeleteOptions(params);
         const wireCall = call(context);
         await host.deleteWorkspace(
           {
@@ -814,7 +716,6 @@ export function createCoreWorkspaceLifecycleHandlers(
           params.destinationScope,
           context.caller,
         );
-        // The desktop never merges into or renames over an existing worktree.
         if (params.conflictPolicy !== 'fail')
           throw refused(
             'capability_unavailable',

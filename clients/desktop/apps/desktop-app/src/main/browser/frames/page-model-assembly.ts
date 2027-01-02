@@ -25,12 +25,10 @@ import type { StyleOutcome } from './page-model-styles';
 
 const REDACTED_VALUE = REDACTED_ATTRIBUTE_VALUE;
 const TEXT_LIMIT = MODEL_TEXT_LIMIT;
-/** Enough collapsed text that trimming cannot change the first 120 units. */
 const TEXT_PREFIX_LIMIT = 130;
 const WHITESPACE = /\s/;
 const ASCII_WHITESPACE = /[\t\n\f\r ]+/g;
 
-/** A whitespace-collapsed prefix of `textContent`, bounded for linear cost. */
 interface BoundedText {
   value: string;
   truncated: boolean;
@@ -70,7 +68,6 @@ function concatText(left: BoundedText, right: BoundedText): BoundedText {
   return { value, truncated: right.truncated };
 }
 
-/** Equals the preload's `compactText(textContent)` for the full text. */
 function finishText(text: BoundedText): string {
   return text.truncated
     ? text.value.trimStart().slice(0, TEXT_LIMIT)
@@ -81,24 +78,11 @@ interface NodeFacts {
   scopeNodeId: number;
   inShadowRoot: boolean;
   shadowRootType?: 'open' | 'closed';
-  /** The one effective secret predicate (R2), for elements. */
   secret: boolean;
   insideSecretSelect: boolean;
-  /**
-   * The root of a subtree whose content is all secret: an ARIA listbox with
-   * secret options, or another secret element that is not a form control,
-   * such as a secret editing host or ARIA combobox.
-   */
   secretSubtreeRoot: boolean;
-  /** This node is below such a root. */
   insideSecretSubtree: boolean;
-  /** Below a secret element, e.g. a secret textarea's default text. */
   insideSecretContent: boolean;
-  /**
-   * The node is, or is inside, a `<label>` in a shadow root or child frame
-   * that wraps a form control that is, or was, secret, or whose history is
-   * unknown (see `markControlLabels`).
-   */
   inControlLabel: boolean;
   hasSecretDescendant: boolean;
   ownHidden: boolean;
@@ -106,39 +90,24 @@ interface NodeFacts {
   computedStyles: Record<string, string>;
   styleUnknown: boolean;
   snapshot?: SnapshotNodeInfo;
-  /** `textContent`. */
   full: BoundedText;
-  /** Children's text without secret elements (labelledby with secrets). */
   safeChildren: BoundedText;
-  /** Children's text without secret elements or form controls (labels). */
   omitChildren: BoundedText;
   ownText: BoundedText;
 }
 
 export interface FrameFacts {
   context: FrameContext;
-  isRootFrame: boolean;
   facts: Map<DomTreeNode, NodeFacts>;
-  /** Open and closed shadow roots, in document order. */
   shadowRoots: DomTreeNode[];
   hasSecrets: boolean;
 }
 
 export interface AssemblyInput {
-  /** Root first, then by depth. */
   contexts: FrameContext[];
   rootFrameId: string;
-  /**
-   * Password history by input: the preload's in main-frame light DOM, the
-   * trackers' elsewhere. An input without an entry is unknown: secret.
-   */
   history: Map<DomTreeNode, ControlHistory>;
   styles: Map<DomTreeNode, StyleOutcome>;
-  /**
-   * Every input, textarea and select is secret, in every frame and scope.
-   * For a capture whose page changed while it was taken: structure and
-   * values may come from different instants.
-   */
   allControlsSecret?: boolean;
 }
 
@@ -167,7 +136,6 @@ function hasInlineHiddenStyle(read: AttributeReader): boolean {
   );
 }
 
-/** Visual hiding, used for viewport state and frame-owner visibility. */
 export function isVisuallyHidden(
   read: AttributeReader,
   computedStyles: Record<string, string>,
@@ -215,18 +183,11 @@ interface WalkState {
   scopeNodeId: number;
   inShadowRoot: boolean;
   shadowRootType?: 'open' | 'closed';
-  /** Whether the nearest `select` ancestor in this tree is secret. */
   selectSecret?: boolean;
   insideSecretContent: boolean;
   hiddenAncestor: boolean;
 }
 
-/**
- * Computes structure-derived facts for one frame's own nodes. Top-down: scope,
- * shadow state, the effective secret predicate and hiding. Bottom-up over the
- * light tree: the three `textContent` variants the preload's name and label
- * rules use, and secret form-control descendants.
- */
 export function computeFrameFacts(
   context: FrameContext,
   isRootFrame: boolean,
@@ -280,7 +241,6 @@ export function computeFrameFacts(
         role === 'combobox' &&
         (isSecretAutocomplete(read('autocomplete')) ||
           isSecretAutocomplete(info?.autocomplete));
-      // An editing host takes typed text like a field does.
       const editable = read('contenteditable')?.toLowerCase();
       const secretEditingHostToken =
         (editable === '' ||
@@ -294,12 +254,8 @@ export function computeFrameFacts(
           type: read('type') ?? null,
           autocomplete: read('autocomplete') ?? null,
           insideSecretSelect,
-          // Missing or unknown history fails closed: a password (D3).
           everPassword: tagName === 'input' && history.get(node) !== 'never',
         }) ||
-        // The snapshot is taken at another instant; a control that either
-        // capture shows as secret is secret, so a value that became secret
-        // between the two is never read as ordinary.
         (info !== undefined &&
           classifySecretField({
             tagName,
@@ -406,8 +362,6 @@ export function computeFrameFacts(
     const byId = elementsByScope.get(reference.scopeNodeId);
     if (!byId) continue;
     for (const id of reference.ids) {
-      // The named element can be a container around the list, as the
-      // select_option page check reads it.
       const subtree = [...(byId.get(id) ?? [])];
       while (subtree.length > 0) {
         const element = subtree.pop();
@@ -417,9 +371,6 @@ export function computeFrameFacts(
       }
     }
   }
-  // Whatever is inside a secret element that is not a form control is part
-  // of what it holds: a control or list there is redacted like the options
-  // of a secret list.
   for (const root of [
     ...Array.from(secretAriaListboxes),
     ...secretContentRoots,
@@ -433,13 +384,11 @@ export function computeFrameFacts(
 
   markControlLabels(order, facts, isRootFrame);
 
-  // Reverse preorder visits every node after all of its descendants.
   for (let index = order.length - 1; index >= 0; index -= 1) {
     const node = order[index];
     const nodeFacts = facts.get(node);
     if (!nodeFacts) continue;
     if (isTextNode(node)) {
-      // Text inside a control label contributes nothing, here or upward.
       nodeFacts.full = nodeFacts.inControlLabel
         ? EMPTY_TEXT
         : collapseText(node.nodeValue);
@@ -493,21 +442,9 @@ export function computeFrameFacts(
     nodeFacts.omitChildren = omitChildren;
     nodeFacts.ownText = ownText;
   }
-  return { context, isRootFrame, facts, shadowRoots, hasSecrets };
+  return { context, facts, shadowRoots, hasSecrets };
 }
 
-/**
- * D3 text boundary. Pages mirror a field's value into the text of the
- * `<label>` that wraps it. In a shadow root or child frame, a `<label>` that
- * wraps a form control that is, or was, secret, or whose history is unknown,
- * therefore exposes no text at all: not its own, not any descendant's
- * (nested elements included, so `aria-labelledby` pointing inside it finds
- * nothing), and none to its ancestors' text. The rule stops at that label.
- * A label whose wrapped controls are all known never to have been secret
- * uses the preload's rule, as does other text in the scope, including an
- * ancestor that contains a control (a form, `<body>`) and `for=` labels that
- * do not wrap one. The main frame's light DOM keeps the preload's rule (D1).
- */
 function markControlLabels(
   order: DomTreeNode[],
   facts: Map<DomTreeNode, NodeFacts>,
@@ -549,7 +486,6 @@ function markControlLabels(
   }
 }
 
-/** The preload's `attributes()`, including `[redacted]` for secret values. */
 function exposedAttributes(
   node: DomTreeNode,
   tagName: string,
@@ -572,15 +508,8 @@ function exposedAttributes(
   return attributes;
 }
 
-/** A text-derived option value longer than this is not kept whole. */
 const OPTION_VALUE_LIMIT = 241;
 
-/**
- * `HTMLOptionElement.value`: the attribute, else the text with ASCII
- * whitespace stripped and collapsed. Other whitespace, such as a no-break
- * space, is kept, as the browser keeps it. With `limit`, reading stops once
- * the text is longer than that.
- */
 function optionValue(option: DomTreeNode, limit?: number): string {
   const attribute = attributeReader(option.attributes)('value');
   if (attribute !== undefined) return attribute;
@@ -608,12 +537,6 @@ function optionValue(option: DomTreeNode, limit?: number): string {
   return limit === undefined ? value : value.slice(0, limit);
 }
 
-/**
- * `HTMLSelectElement.value`: the first option in tree order whose live
- * selectedness (`optionSelected`) is set, else the empty string. Undefined
- * when an option has no snapshot entry (the options changed between the two
- * captures), since its selectedness is then unknown.
- */
 function selectValue(
   select: DomTreeNode,
   snapshotNodes: Map<number, SnapshotNodeInfo>,
@@ -644,7 +567,6 @@ interface LiveState {
   checked?: boolean;
 }
 
-/** Live value and checked state; never read for secret controls. */
 function liveState(
   node: DomTreeNode,
   tagName: string,
@@ -662,7 +584,6 @@ function liveState(
   const withChecked = (state: LiveState): LiveState =>
     checked === undefined ? state : { ...state, checked };
   if (nodeFacts.secret) return withChecked({});
-  // Not in the flat tree (an unslotted light child): the value is unknown.
   if (!info) return withChecked({ valueUnknown: true });
   if (tagName === 'input') {
     return withChecked(
@@ -699,7 +620,6 @@ function isDocumentElement(node: DomTreeNode): boolean {
   return node.parent?.nodeType === 9;
 }
 
-/** A rectangle in the frame's viewport, in top-level viewport coordinates. */
 export function toTopLevel(
   context: FrameContext,
   local: BrowserRectangle,
@@ -721,7 +641,6 @@ function createNode(
   const context = frame.context;
   const tagName = node.nodeName.toLowerCase();
   const textNode = isTextNode(node);
-  // Control labels in shadow roots and child frames: see markControlLabels.
   const blocked =
     nodeFacts.secret ||
     nodeFacts.insideSecretContent ||
@@ -791,7 +710,6 @@ function createNode(
     ...(nodeFacts.styleUnknown ? { styleUnknown: true } : {}),
     hidden: nodeFacts.ownHidden,
     bounds,
-    frameLocalBounds: local,
     inViewport:
       !nodeFacts.hiddenWithAncestors && visible.width > 0 && visible.height > 0,
     ...(live.value === undefined ? {} : { value: live.value }),
@@ -819,15 +737,13 @@ function createNode(
     labelText,
     nameText,
     ownText: textNode ? text : ownText,
-    // Only text with a layout box: title, style, script, and display: none
-    // text is in the tree but never drawn, and has no styles to say so.
     ...(textNode &&
     !blocked &&
     !nodeFacts.insideSecretSelect &&
     !nodeFacts.hiddenWithAncestors &&
     local.width > 0 &&
     local.height > 0
-      ? { fullText: node.nodeValue.replace(/\s+/g, ' ').trim() }
+      ? { fullText: node.nodeValue.replace(/\s+/g, ' ') }
       : {}),
     secret:
       nodeFacts.secret ||
@@ -856,11 +772,6 @@ interface EmitItem {
   ordinary: boolean;
 }
 
-/**
- * Emits every frame's nodes in document order. A shadow tree follows its
- * host, before the host's light children; a child frame's document follows
- * its owner element. Child documents are roots (no parent index).
- */
 export function assemblePageModel(input: AssemblyInput): AssemblyResult {
   const frameFacts = input.contexts.map((context) =>
     computeFrameFacts(
@@ -940,11 +851,13 @@ export function assemblePageModel(input: AssemblyInput): AssemblyResult {
       url: safeCoverageURL(
         context.snapshotDocument?.documentURL || context.registered.url,
       ),
+      ...(context.snapshotDocument?.baseURL === undefined
+        ? {}
+        : { baseURL: context.snapshotDocument.baseURL }),
       ...(context.registered.parentId === undefined
         ? {}
         : { parentFrameId: context.registered.parentId }),
       ...(ownerIndex === undefined ? {} : { ownerNodeIndex: ownerIndex }),
-      documentNodeId: context.document.nodeId,
       queryRootNodeIds: [
         context.document.nodeId,
         ...frame.shadowRoots.map((root) => root.nodeId),

@@ -9,21 +9,12 @@ import path from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { RENDERER_GONE_MARKER } from '../electron/renderer-gone-marker.mjs';
 
-/*
- * CAN-5642: a renderer crash in a performance sample names its cause. Main
- * relays `render-process-gone` through the launcher's console marker; this
- * module keeps those events for the sample record and copies the launch's
- * Crashpad dumps into the run's diagnostics directory before the isolated
- * data root is deleted.
- */
-
 export const MAX_RETAINED_CRASH_DUMP_FILES = 5;
 export const MAX_RETAINED_CRASH_DUMP_BYTES = 64 * 1024 * 1024;
 const MAX_RENDERER_GONE_EVENTS = 12;
 const CRASH_SETTLE_MS = 2_000;
 const CRASH_SETTLE_POLL_MS = 100;
 
-/** Parses one relayed main-process console line, or returns null. */
 export function parseRendererGoneMessage(text) {
   if (typeof text !== 'string' || !text.startsWith(RENDERER_GONE_MARKER))
     return null;
@@ -40,10 +31,6 @@ export function parseRendererGoneMessage(text) {
   }
 }
 
-/**
- * Starts collecting renderer exits for one launch and resolves its Crashpad
- * directory. Never throws: evidence collection must not fail a sample.
- */
 export async function observeRendererCrashes(electronApp) {
   const events = [];
   electronApp.on('console', (message) => {
@@ -57,13 +44,11 @@ export async function observeRendererCrashes(electronApp) {
   return { events, crashDumpsDir };
 }
 
-/** True for the Playwright failures a renderer exit produces. */
 export function isRendererCrashError(error) {
   const message = error instanceof Error ? error.message : String(error ?? '');
   return /Page crashed|Target crashed|render process gone/i.test(message);
 }
 
-/** Waits briefly for main's relay after a crash error, so the record has it. */
 export async function settleRendererCrashEvidence(observed, error) {
   if (
     !observed ||
@@ -92,15 +77,9 @@ function dumpFiles(directory) {
     }
   };
   visit(directory);
-  // Newest first: the dump nearest the failure matters most.
   return files.sort((left, right) => right.modifiedMs - left.modifiedMs);
 }
 
-/**
- * Copies at most `maxFiles` dumps and `maxBytes` from the launch's Crashpad
- * directory into `destination`, which the caller places under the run's
- * diagnostics output, never inside the checkout.
- */
 export function retainCrashDumps({
   source,
   destination,
@@ -130,10 +109,6 @@ export function retainCrashDumps({
   };
 }
 
-/**
- * The record fields for a launch's renderer exits: absent when none was seen
- * and none was retained, so a clean sample keeps its earlier shape.
- */
 export function rendererCrashRecordFields(observed, crashDumps) {
   return {
     ...(observed?.events.length
@@ -143,7 +118,6 @@ export function rendererCrashRecordFields(observed, crashDumps) {
   };
 }
 
-/** Retains dumps when this launch saw a renderer exit or a crash error. */
 export function retainLaunchCrashDumps(observed, error, destination) {
   if (!observed) return undefined;
   if (observed.events.length === 0 && !isRendererCrashError(error))

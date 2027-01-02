@@ -4,5 +4,6 @@ export * from './antigravity-resolution';
 export * from './antigravity-runtime';
 export * from './antigravity-models';
 export * from './provider-usage-snapshot';
+export * from './copilot-connection-admission';
 export * from './usage-limits-snapshot';
 export * from './usage-lock';

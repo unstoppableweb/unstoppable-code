@@ -17,6 +17,10 @@ import {
 } from '@canopy/protocol/browser-profiles';
 import { getBrowserProfileService } from './browser-profile-service';
 import type { BrowserService } from './browser-service';
+import {
+  createSharedProfileCommands,
+  desktopSharedProfilePreferenceStore,
+} from './shared-profile-preference';
 
 const fingerprint = (usage: BrowserProfileUsage): string =>
   createHash('sha256')
@@ -43,7 +47,6 @@ function isUsageTab(
   );
 }
 
-/** Trusted app renderer configuration; this object is never exposed to embedded pages or agent dispatch. */
 export function createBrowserProfileCommands(
   browser: BrowserService,
 ): BrowserProfilesApi {
@@ -114,7 +117,18 @@ export function createBrowserProfileCommands(
       defaults: value.preview.defaults,
     };
   };
+  const shared = createSharedProfileCommands({
+    service: getBrowserProfileService(),
+    store: desktopSharedProfilePreferenceStore,
+    refreshProfileMetadata: (profile) =>
+      browser.refreshProfileMetadata(profile),
+    assertProfileAvailable: (profileId) =>
+      browser.assertProfileAvailable(profileId),
+  });
   return {
+    sharedState: () => shared.sharedState(),
+    keepForAllTasks: (request) => shared.keepForAllTasks(request),
+    setSharedForNewTasks: (request) => shared.setSharedForNewTasks(request),
     inventoryStart: (request) =>
       browser.profileData.userCommands().inventoryStart(request),
     inventoryGet: (request) =>
@@ -133,6 +147,10 @@ export function createBrowserProfileCommands(
       request = {},
     ): Promise<Awaited<ReturnType<BrowserProfilesApi['list']>>> {
       const service = getBrowserProfileService();
+      if (request.named) {
+        await service.ensureReady();
+        return { profiles: await service.repository.listNamed() };
+      }
       const scope =
         request.projectId && request.worktreeId
           ? (await service.taskContext(request.projectId, request.worktreeId))
@@ -221,8 +239,10 @@ export function createBrowserProfileCommands(
           'Profile settings changed. Refresh before deleting.',
         );
       const usage = await browser.profileUsage(profileId);
+      const bots = await service.botsNamingProfile(profileId);
       const preview: BrowserProfileDeletePreview = {
         ...usage,
+        ...(bots.length > 0 ? { bots } : {}),
         token: randomUUID(),
         profileId,
         metadataRevision: profile.metadataRevision,
@@ -240,8 +260,6 @@ export function createBrowserProfileCommands(
       token,
     }): Promise<Awaited<ReturnType<BrowserProfilesApi['delete']>>> {
       const path = recordPath('delete', operationId);
-      // A durable intent links the operation ID to its exact preview, including
-      // retries after catalog retirement but before the final response is saved.
       return withProfileWriter(`${path}.lock-dir`, async () => {
         const saved = await readProfileJson(path);
         if (saved !== undefined) {
@@ -306,8 +324,6 @@ export function createBrowserProfileCommands(
               saved === undefined
             )
               throw cause;
-            // Only the repository's matching durable receipt can authorize this
-            // replay. A deletion performed by another operation still rejects.
             await service.repository.deleteNamed(
               operationId,
               preview.profileId,

@@ -41,14 +41,6 @@ async function resolveReviewRepoRef(params: {
   };
 }
 
-/**
- * Enumerate the repos to review for a worktree. This must mirror exactly
- * what the Changed Files activity panel shows (`getWorkspaceChangedFiles` /
- * `activityChangedFiles` handler in `../ipc/activity-panel.ts`): multi-repo
- * workspaces enumerate child repos plus the synthetic workspace-root repo
- * (when the workspace root itself is a git repo), single-repo projects are
- * just the one worktree directory.
- */
 export async function listReviewRepos(
   projectId: string,
   worktreeId: string,
@@ -137,9 +129,6 @@ export function truncateUnifiedDiff(
       ? [...section.slice(0, maxFileLines), '[diff truncated]']
       : section;
 
-    // Check against the remaining budget (not just whether the cap was
-    // already hit) so a section that would push the running total past
-    // maxTotalLines is omitted rather than appended in full.
     const remainingBudget = maxTotalLines - out.length;
     if (remainingBudget <= 0 || cappedSection.length > remainingBudget) {
       out.push('[remaining file diffs omitted]');

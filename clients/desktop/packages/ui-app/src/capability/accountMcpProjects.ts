@@ -12,60 +12,32 @@ import {
   type McpServerSelectionRef,
 } from './accountMcpRows';
 
-// ---------------------------------------------------------------------------
-// The Projects editor's model (CAN-8553, CAN-7661 slice 5), shared by the
-// desktop and the web. Pure: the host reads its projects and the person's
-// "All projects" claim; this decides what each row shows and what a save
-// writes, from the draft alone. What a row says "All projects" will do is
-// what the fills do: both ask `decideScopeAccountFill`.
-// ---------------------------------------------------------------------------
-
-/** Default plugin selections as far as this editor reads and writes them. */
 export interface McpAccountProjectDefaults {
   readonly mcpServerRefs?: readonly McpServerSelectionRef[];
 }
 
-/** One project of the selected scope, as the host read it. */
 export interface McpAccountProjectInput<
   D extends McpAccountProjectDefaults = McpAccountProjectDefaults,
 > {
   readonly id: string;
   readonly name: string;
-  /** The stored default plugins; null when they couldn't be read. */
   readonly defaults: D | null;
-  /** The read's revision, sent with a write so a newer project is refused. */
   readonly revision: number | null;
-  /** What the project recorded for the connector's claims, unparsed. */
   readonly storedFill: unknown;
-  /** Holds a chat shared with someone: All projects leaves it out. */
   readonly sharedChat: boolean;
-  /**
-   * A choice the defaults don't show, as the fill counts it: a desktop
-   * project turned off a global default of the connector.
-   */
   readonly otherChoice?: boolean;
 }
 
-/** The account being placed, and the scope it may be used for. */
 export interface McpAccountProjectsTarget {
   readonly ref: McpServerSelectionRef;
-  /** Its account connection; null for a server with no account. */
   readonly connectionId: string | null;
-  /** The configurations of the person's other accounts of the connector. */
   readonly otherAccountConfigIds: readonly string[];
 }
 
-/**
- * The scope's "All projects" state for the connector, when the host can
- * read and change it: signed in, with a cloud that lists claims.
- */
 export interface McpAccountProjectsScope {
   readonly scopeKey: string;
-  /** The scope's claim of the connector, whichever account it names. */
   readonly claim: McpScopeClaim | null;
-  /** False when the claim's account is turned off or signed out: it fills nothing. */
   readonly claimUsable?: boolean;
-  /** Every account of the person's that still exists. */
   readonly liveConnectionIds: ReadonlySet<string>;
 }
 
@@ -79,17 +51,12 @@ export type McpAccountProjectLabel =
 export interface McpAccountProjectRow {
   readonly id: string;
   readonly name: string;
-  /** The stored defaults pick this account. */
   readonly uses: boolean;
-  /** They pick another of the person's accounts of the connector. */
   readonly otherAccount: boolean;
-  /** "All projects" with this account would give it this account now. */
   readonly wouldFill: boolean;
-  /** This account's claim hasn't reached it yet, and will give it the account. */
   readonly pendingFill: boolean;
   readonly sharedChat: boolean;
   readonly label: McpAccountProjectLabel;
-  /** Its defaults can be written: read, with a revision. */
   readonly writable: boolean;
 }
 
@@ -109,7 +76,6 @@ function claimOf(
       };
 }
 
-/** Whether the scope's claim is this account's. */
 export function mcpAccountHoldsScope(
   target: McpAccountProjectsTarget,
   scope: McpAccountProjectsScope | null,
@@ -121,10 +87,6 @@ export function mcpAccountHoldsScope(
   );
 }
 
-/**
- * One row of the editor. `newClaimId` is the id this account's claim would
- * take: what the row would do under it is what a fill would do.
- */
 export function mcpAccountProjectRow(
   project: McpAccountProjectInput,
   target: McpAccountProjectsTarget,
@@ -141,7 +103,6 @@ export function mcpAccountProjectRow(
         candidate.serverId === ref.serverId &&
         candidate.configId !== ref.configId,
     );
-  // A claim whose account is gone or unusable reaches nothing, as the fills.
   const decide = (claim: McpScopeClaim | null): string =>
     claim === null ||
     scope === null ||
@@ -195,24 +156,16 @@ export function mcpAccountProjectRow(
   };
 }
 
-/**
- * What the person staged, with the read it was staged against. Everything a
- * save does is decided from this value, never from a newer read: a write
- * that no longer matches the stored project is refused by its revision.
- */
 export interface McpAccountProjectsDraft<
   D extends McpAccountProjectDefaults = McpAccountProjectDefaults,
 > {
   readonly scope: McpAccountProjectsScope | null;
   readonly projects: readonly McpAccountProjectInput<D>[];
-  /** The id a claim made from this draft takes, so a retry repeats it. */
   readonly newClaimId: string;
   readonly allProjects: boolean;
-  /** Rows the person ticked or unticked, by project id. */
   readonly checked: Readonly<Record<string, boolean>>;
 }
 
-/** A fresh draft of a read: nothing staged. */
 export function mcpAccountProjectsDraft<D extends McpAccountProjectDefaults>(
   target: McpAccountProjectsTarget,
   scope: McpAccountProjectsScope | null,
@@ -228,13 +181,6 @@ export function mcpAccountProjectsDraft<D extends McpAccountProjectDefaults>(
   };
 }
 
-/**
- * The draft over a newer read, keeping what the person staged: after a save
- * refused part way, the rest is planned again from what is stored now. Its
- * claim keeps its id, so a retry replays it under the same key, until the
- * read shows that claim landed or another one: a claim then names the one it
- * replaces, so it takes `freshClaimId`.
- */
 export function rebaseMcpAccountProjectsDraft<
   D extends McpAccountProjectDefaults,
 >(
@@ -250,7 +196,6 @@ export function rebaseMcpAccountProjectsDraft<
   return { ...draft, scope, projects, newClaimId };
 }
 
-/** A project's refs of one connector, comparable; null when its defaults weren't read. */
 function connectorRefs(
   project: McpAccountProjectInput,
   serverKey: string,
@@ -264,13 +209,6 @@ function connectorRefs(
       );
 }
 
-/**
- * Whether a project's newer read differs, for this connector, only by what
- * the scope's claim of this account fills: its refs of the connector are the
- * same, or are what `decideScopeAccountFill` gives it (the fill runners ask
- * the same). Its stored fill may move otherwise: the person never wrote it,
- * and a save is checked against the stored one.
- */
 function changedOnlyByFill(
   staged: McpAccountProjectInput,
   fresh: McpAccountProjectInput,
@@ -312,14 +250,6 @@ function changedOnlyByFill(
   );
 }
 
-/**
- * The draft a save plans from, given the read made just before it
- * (CAN-10136): what the person staged over that read when the only changes
- * since are fills of this account's claim, so a project filled meanwhile
- * saves at its new revision and stored fill. Anything else changed since
- * (the scope's claim, this connector on a project) keeps the staged read,
- * whose writes carry its revisions and claim as before.
- */
 export function mcpAccountProjectsDraftForSave<
   D extends McpAccountProjectDefaults,
 >(
@@ -358,7 +288,6 @@ export function mcpAccountProjectsDraftForSave<
     : draft;
 }
 
-/** The draft's rows, from its own read. */
 export function mcpAccountProjectsDraftRows(
   draft: McpAccountProjectsDraft,
   target: McpAccountProjectsTarget,
@@ -368,7 +297,6 @@ export function mcpAccountProjectsDraftRows(
   );
 }
 
-/** Whether a row shows ticked, with nothing staged for it. */
 function defaultChecked(
   row: McpAccountProjectRow,
   allProjects: boolean,
@@ -376,7 +304,6 @@ function defaultChecked(
   return row.uses || (allProjects && row.wouldFill);
 }
 
-/** Whether a row shows ticked in the draft. */
 export function mcpAccountProjectChecked(
   row: McpAccountProjectRow,
   draft: Pick<McpAccountProjectsDraft, 'allProjects' | 'checked'>,
@@ -401,22 +328,10 @@ export type McpAccountProjectEffect<
       readonly connectionId: string;
       readonly claimId: string;
       readonly expectedClaimId: string | null;
-      /** Projects the claim would fill that the person left unticked. */
       readonly excludedProjectIds: readonly string[];
-      /**
-       * Each left-out project's stored fill as the draft read it: a host that
-       * records them first refuses a project whose fill moved since.
-       */
       readonly excludedFills: Readonly<Record<string, unknown>>;
     };
 
-/**
- * The writes a save makes, in order: ending this account's claim, then each
- * row's own change, then a claim. A release goes first so no fill lands on
- * a row being unticked; rows go before a claim so the fill it starts finds
- * them as the person left them; the claim names every unticked project it
- * would otherwise fill. A row that can't be written plans nothing.
- */
 export function planMcpAccountProjectsSave<D extends McpAccountProjectDefaults>(
   draft: McpAccountProjectsDraft<D>,
   target: McpAccountProjectsTarget,
@@ -450,8 +365,6 @@ export function planMcpAccountProjectsSave<D extends McpAccountProjectDefaults>(
           : withoutMcpServerRef(project.defaults, ref),
         revision: project.revision,
       });
-    // Unticked, and the claim would give it this account: leave it out. A
-    // new claim would also reach a row whose account this save removes.
     const reached = held
       ? row.pendingFill
       : row.wouldFill || (row.uses && !row.sharedChat);
@@ -478,7 +391,6 @@ export function planMcpAccountProjectsSave<D extends McpAccountProjectDefaults>(
   return effects;
 }
 
-/** How many changes Save would make, for its label. */
 export function mcpAccountProjectsChangeCount(
   draft: McpAccountProjectsDraft,
   target: McpAccountProjectsTarget,
@@ -494,21 +406,14 @@ export function mcpAccountProjectsChangeCount(
   return policy + rows;
 }
 
-/** What the person staged, and the scope they staged it in. */
 export interface McpAccountProjectsStaged<
   D extends McpAccountProjectDefaults = McpAccountProjectDefaults,
 > {
   readonly scopeKey: string | null;
   readonly draft: McpAccountProjectsDraft<D>;
-  /** A save was refused: the draft follows each read until edited again. */
   readonly rebase: boolean;
 }
 
-/**
- * The draft the editor shows: what the person staged in this scope, planned
- * against the read it was staged on, or after a refused save against each
- * new read; else a fresh draft of `live`. Another scope starts fresh.
- */
 export function mcpAccountProjectsCurrentDraft<
   D extends McpAccountProjectDefaults,
 >(
@@ -527,7 +432,6 @@ export function mcpAccountProjectsCurrentDraft<
     : staged.draft;
 }
 
-/** The host's writes, each refused by throwing. */
 export interface McpAccountProjectsEffects<
   D extends McpAccountProjectDefaults = McpAccountProjectDefaults,
 > {
@@ -542,10 +446,6 @@ export interface McpAccountProjectsEffects<
   readonly release: (claimId: string) => Promise<void>;
 }
 
-/**
- * Makes a save's writes in plan order and stops at the first refusal: what
- * landed stays, and the rest is planned again from the next read.
- */
 export async function runMcpAccountProjectsSave<
   D extends McpAccountProjectDefaults,
 >(
@@ -564,10 +464,6 @@ export async function runMcpAccountProjectsSave<
   }
 }
 
-/**
- * A host's read of "All projects" for one connector and scope (CAN-8553):
- * the scope's claim and its projects' records, for the signed-in account.
- */
 export interface McpAccountProjectsScopeRead {
   readonly scopeKey: string;
   readonly claim: (McpScopeClaim & { readonly usable?: boolean }) | null;
@@ -580,11 +476,6 @@ export interface McpAccountProjectsScopeRead {
   }[];
 }
 
-/**
- * The editor's rows and scope from the host's projects and its scope read:
- * only the read's projects, each with its record. Without a read, every
- * project and no "All projects".
- */
 export function mcpAccountProjectsInScope<D extends McpAccountProjectDefaults>(
   inputs: readonly McpAccountProjectInput<D>[],
   read: McpAccountProjectsScopeRead | null,
@@ -619,7 +510,6 @@ export function mcpAccountProjectsInScope<D extends McpAccountProjectDefaults>(
   };
 }
 
-/** `Personal`, or the organization's name. */
 export function mcpAccountProjectsScopeLabel(
   scopeKey: string,
   organizations: readonly { readonly id: string; readonly name: string }[],
@@ -632,7 +522,6 @@ export function mcpAccountProjectsScopeLabel(
   return name && name.length > 0 ? name : 'your organization';
 }
 
-/** The web core claim a save makes, keyed by its claim id so a retry replays. */
 export function mcpAccountScopeClaimRequest(
   effect: Extract<McpAccountProjectEffect, { kind: 'claim' }>,
   cloudExclusions: boolean,
@@ -652,7 +541,6 @@ export function mcpAccountScopeClaimRequest(
   };
 }
 
-/** The web core end of a claim, keyed by that claim's id. */
 export function mcpAccountScopeReleaseRequest(
   serverKey: string,
   scopeKey: string,
@@ -669,7 +557,6 @@ export function mcpAccountScopeReleaseRequest(
   };
 }
 
-/** A web core refusal, kept for the editor's error and the host's next step. */
 export class McpAccountScopeRefusal extends Error {
   constructor(
     readonly kind: string,
@@ -683,7 +570,6 @@ export class McpAccountScopeRefusal extends Error {
     this.name = 'McpAccountScopeRefusal';
   }
 
-  /** Nothing was saved, and a retry with the same key won't save it either. */
   get definite(): boolean {
     return [
       'conflict',

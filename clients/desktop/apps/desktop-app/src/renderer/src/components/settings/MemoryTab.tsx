@@ -47,10 +47,8 @@ import {
 
 const PAGE_TITLE = 'Local memory';
 const MEMORIES_TITLE = 'Your memories';
-// Kept from when Memory was a section of Personalization.
 const MEMORIES_ROW_TEST_ID = 'settings-personalization-memories';
 
-/** The nearest scrolling ancestor, which Settings shares between its pages. */
 function scrollParent(element: HTMLElement | null): HTMLElement | null {
   let node = element?.parentElement ?? null;
   while (node) {
@@ -66,7 +64,6 @@ function memoryCountLabel(count: number): string {
   return count === 1 ? '1 memory' : `${count} memories`;
 }
 
-/** How many memories are saved for every project, kept current. */
 function useUserMemoryCount(): number | null {
   const client = useDesktopLocalMemoryClient();
   const [count, setCount] = useState<number | null>(null);
@@ -79,7 +76,6 @@ function useUserMemoryCount(): number | null {
           if (!cancelled) setCount(files.length);
         })
         .catch((error: unknown) => {
-          // The row opens the list either way; it just shows no count.
           reportClientAppError(error);
           if (!cancelled) setCount(null);
         });
@@ -99,10 +95,6 @@ interface MainPageProps {
   readonly onSyncUiChange: (state: MemorySyncSettingsUiState | null) => void;
 }
 
-/**
- * Memory: whether agents remember what they learn on this computer, how it
- * syncs, the organization's memory, and the way to the memories themselves.
- */
 function MemoryMainPage({
   onOpenMemories,
   onSyncUiChange,
@@ -153,26 +145,16 @@ interface MemoriesPageProps {
   readonly onSyncViewChange: (view: MemorySyncPanelUiState | null) => void;
 }
 
-/**
- * "Your memories", one click below Memory: the memories saved for
- * every project, where they live on this computer, and the sync actions
- * that act on them (status, review merge, restore, delete from the cloud).
- */
 function YourMemoriesPage({
   onBack,
   onSyncUiChange,
   onSyncViewChange,
 }: MemoriesPageProps): JSX.Element {
   const client = useDesktopLocalMemoryClient();
-  // With Bots on, a picker above the list shows one Bot's memories
-  // instead; a Bot that is deleted or turned off falls back to your own.
-  // Which Bots comes from main's scope list (core.memory.scopes.list).
   const scopeBots = useMemoryScopeBots(client);
   const choices = memoryScopeChoices(USER_MEMORY_SCOPE, scopeBots);
   const [scopeValue, setScopeValue] = useState(choices.user.value);
   const chosen = chosenMemoryScope(choices, scopeValue);
-  // Settings keeps this page alive between visits, so forget a Bot that is
-  // gone: turning Bots back on shows your own memories, not that Bot's.
   if (chosen.value !== scopeValue) setScopeValue(chosen.value);
   const openMemoryFolder = useCallback((): void => {
     void window.api.openMemoryDir();
@@ -185,13 +167,6 @@ function YourMemoriesPage({
       dataTestId="settings-personalization-memories-page"
     >
       <SettingsSection dataTestId="user-memory-settings">
-        {/* The search and the list in one box with the settings box's look,
-            6px inside it: with the panel's own 10px row inset that puts a
-            row's mark on the 16px edge the rows of the box below start on
-            (a settings group would inset the rows a second time). The box
-            grows with the list and the page scrolls. A memory opens in
-            a dialog over the list; the page already has its title and its
-            back. */}
         <Surface variant="subtle" padding="none">
           <div className="flex flex-col gap-2 p-1.5">
             <MemoryScopePicker
@@ -200,8 +175,6 @@ function YourMemoriesPage({
               onValueChange={setScopeValue}
               userLabel="Your memories"
             />
-            {/* A new panel per scope, so an open memory or a pending
-                delete never carries over to another scope's list. */}
             <MemoryPanel
               key={chosen.value}
               client={client}
@@ -243,10 +216,6 @@ function YourMemoriesPage({
 
 type MemoryView = 'main' | 'memories';
 
-/**
- * Settings › Memory (section `memory`). "Your memories" opens in place, with
- * a back control to the tab.
- */
 export function MemoryTab(): JSX.Element {
   const [view, setView] = useState<MemoryView>('main');
   const [syncUi, setSyncUi] = useState<MemorySyncSettingsUiState | null>(null);
@@ -262,8 +231,6 @@ export function MemoryTab(): JSX.Element {
     memorySyncViewSlice(syncView),
   );
 
-  // The scroller is shared with the page this one replaces: the memories open
-  // at their top, and going back returns to the row that opened them.
   useLayoutEffect(() => {
     if (previousView.current === view) return;
     previousView.current = view;

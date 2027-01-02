@@ -1,4 +1,3 @@
-// Turn-diff event guards and structural equality helpers.
 import type {
   ChangedFileInfo,
   ChatTurnDiffEvent,

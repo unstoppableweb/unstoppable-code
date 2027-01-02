@@ -24,12 +24,13 @@ import {
   useEffect,
   useId,
   useLayoutEffect,
+  useMemo,
   useRef,
   useState,
 } from 'react';
 import { isWorktreeUuid } from '@canopy/protocol/uuid';
 import { LoadingSpinner } from '../primitives/LoadingSpinner';
-import { ControlButton, Button } from '../primitives/Button';
+import { Button } from '../primitives/Button';
 import { GroupedDiffStats } from './GroupedDiffStats';
 import {
   ITEM_PREVIEW_OPEN_DELAY_MS,
@@ -48,7 +49,6 @@ import {
 } from './pr-status-glyph';
 import { SharedWithTeammatesBadge } from './SharedWithTeammatesBadge';
 import { SidebarPinnedBadge } from './SidebarPinnedBadge';
-import { SidebarRowAge } from './SidebarRowAge';
 import {
   formatCompactAge,
   formatRelativeTime,
@@ -79,10 +79,10 @@ import {
   PinFilledIcon,
   GitPullRequestClosedIcon,
   GitPullRequestIcon,
-  GraphIcon,
   HookIcon,
   PipelineIcon,
   QuestionMarkIcon,
+  RaisedHandIcon,
   RocketLaunchIcon,
   SplitPrIcon,
   TerminalIcon,
@@ -116,34 +116,10 @@ export type WorktreePipelineStatus =
 
 export type WorktreeTerminalStatus = 'running' | 'unseen' | 'unseen-failure';
 
-/**
- * Script-row badge state. Scripts only surface a single `running` state in the
- * sidebar (setup, launch, teardown, and ad-hoc run scripts all collapse into
- * one rocket badge); completion/failure is communicated through the activity
- * panel and toasts rather than a lingering row badge.
- */
 export type WorktreeScriptStatus = 'running';
 
-/**
- * Hook-row badge state. Like scripts, hook executions only surface a single
- * `running` state in the sidebar; completion/failure is reported through the
- * activity panel and toasts rather than a lingering row badge.
- */
 export type WorktreeHookStatus = 'running';
 
-/**
- * Graph-build-row badge state. `'building'` shows a neutral hub icon in the
- * leading metadata slot and an activity loader in the right rail while a
- * code-graph build is in flight. There is no separate completion/failure
- * state; the indicator disappears once the build settles.
- */
-export type WorktreeGraphBuildStatus = 'building';
-
-/**
- * Split-PR-row badge state. The leading page-break glyph stays neutral in
- * every state. `'active'` drives the right-rail loader; `'review'` and `'done'`
- * drive the right-rail attention dot.
- */
 export type WorktreeSplitStatus = 'active' | 'review' | 'done';
 
 export type WorktreeSetupPhase =
@@ -151,36 +127,15 @@ export type WorktreeSetupPhase =
   | 'git-pending'
   | 'running-setup'
   | 'running-teardown'
-  /**
-   * A server-run archive (cloud repository worktrees): shown like teardown,
-   * worded as archiving. The desktop's teardown keeps its own copy.
-   */
   | 'running-archive'
-  /**
-   * A cloud task this window opened before the web core created it
-   * (CAN-6098): shown like setup, worded as creating the task.
-   */
   | 'creating';
 
-/**
- * Whether `phase` is the local worktree setup lifecycle: the Git checkout
- * (`git-pending`) through the post-create setup (`running-setup`). The row
- * presents both as "Running setup…", so a new worktree keeps one look from
- * the click until its setup settles (CAN-6957). `creating` (a cloud task)
- * keeps its own words; teardown and archive are not setup.
- */
 export function isSetupLifecyclePhase(
   phase: WorktreeSetupPhase | undefined,
 ): phase is 'git-pending' | 'running-setup' {
   return phase === 'git-pending' || phase === 'running-setup';
 }
 
-/**
- * A failed checkout keeps its `git-pending` reservation and records a broken
- * health issue; main never records one for a checkout still in progress. That
- * issue outranks the setup look, so a broken worktree never reads as running
- * setup indefinitely.
- */
 function presentedSetupPhase(
   setupPhase: WorktreeSetupPhase | undefined,
   healthIssue: WorktreeRowHealthIssue | undefined,
@@ -190,16 +145,9 @@ function presentedSetupPhase(
     : setupPhase;
 }
 
-/** A cloud task the web core refused to create, and how to try again. */
 export interface WorktreeCreationFailure {
-  /** Why the task does not exist, as the web core said. */
   readonly reason: string;
-  /** Creates the task again under the same id; absent offers no retry. */
   readonly onRetry?: () => void;
-  /**
-   * Discards what the row still keeps, such as the draft of a task deleted
-   * on another device (CAN-6614); absent offers no Discard.
-   */
   readonly onDiscard?: () => void;
 }
 
@@ -211,21 +159,13 @@ export type {
   WorktreeRowPrStatus,
 } from './pr-status-glyph';
 
-/** Appends a row's disambiguating suffix to a base test id, when it has one. */
 function withTestIdSuffix(testId: string, suffix?: string): string {
   return suffix ? `${testId}${suffix}` : testId;
 }
 
-/** Host-supplied facts for the row's hover preview card. */
 export interface WorktreeRowHoverPreview {
-  /** The project the worktree belongs to. */
   projectName?: string;
-  /**
-   * The project's 16px identity glyph, as its sidebar header draws it (the
-   * avatar or kind badge). Without one the line shows a folder.
-   */
   projectIcon?: ReactNode;
-  /** The branch the worktree was created from. */
   baseBranch?: string;
 }
 
@@ -239,34 +179,18 @@ export interface WorktreeRowHealthIssue {
   reason?: string;
 }
 
-/** Depth-badge data for a worktree nested under a base-branch ancestor. */
 export interface WorktreeRowDepthBadge {
-  /** Hops below the top-most base-branch ancestor (always >= 1 when present). */
   depth: number;
-  /** The top-most base-branch ancestor's branch and generated worktree name. */
   topMost: { branchName: string; animalName: string };
-  /**
-   * The direct parent's branch and generated worktree name. Present only when
-   * the direct parent differs from the top-most ancestor (i.e. `depth >= 2`).
-   */
   directParent?: { branchName: string; animalName: string };
 }
 
-/**
- * Bulk selection on a sidebar row (CAN-3975), separate from the navigation
- * `selected`. Rows join a selection from the section's modifier clicks, keys,
- * and row menu; the row only shows that it is in one.
- */
 export interface WorktreeRowMultiSelect {
   readonly selectMode?: boolean;
   readonly selectable?: boolean;
   readonly selected: boolean;
 }
 
-/**
- * The row surface: a multi-selected row takes the open row's fill, as a
- * Finder list draws every selected row alike; null keeps the resting look.
- */
 function rowHighlightClassName(
   selected: boolean,
   multiSelected: boolean,
@@ -276,416 +200,155 @@ function rowHighlightClassName(
 }
 
 export interface WorktreeRowProps {
-  /** Display label to show. */
   branchLabel: string;
-  /** Raw branch name used as the tooltip on the label, when the row has one. */
   branchName?: string;
-  /** Worktree id used as the sub-label after status badges. */
   worktreeId?: string;
-  /** Suffix applied to descendant automation ids for mounted visual copies. */
   testIdSuffix?: string;
-  /** Coarse-grained UI status driving the leading dot. */
   uiStatus: WorktreeRowUiStatus;
-  /**
-   * How a sidebar list row presents its status. `classic` (default) is the
-   * full subject chain in `docs/sidebar-worktree-status.md`. `focused`
-   * answers two questions only: the leading glyph appears only when the row
-   * needs the user (question, tool approval, plan review, paused pipeline,
-   * split review), and the trailing slot shows one spinner (work running) or
-   * one dot (red failed, blue unseen), never both. Terminals, scripts, hooks,
-   * code graph, watchers, scheduled messages, and discovery stay out of the
-   * row, and routine metadata (PR label, diff stats, Done) is plain.
-   */
   statusModel?: 'classic' | 'focused';
-  /** Whether the row is currently the selected target. */
   selected?: boolean;
-  /** Bulk selection; omitted where the host offers none. */
   multiSelect?: WorktreeRowMultiSelect;
-  /** True when chat is actively streaming. Drives the thinking spinner. */
   isStreaming?: boolean;
-  /**
-   * A Bot's task waiting for a free slot (CAN-10389): the hourglass takes the
-   * place of every running loader (setup included), so the row never shows a
-   * spinner beside it. A question, an approval, a failure or a teardown still
-   * outranks it.
-   */
   held?: boolean;
-  /**
-   * Live background tasks in the worktree's chats: the pulsing grey
-   * background dot while no turn runs (turn-state D15). Hosts without the data omit
-   * it.
-   */
   backgroundTasks?: number;
-  /** True when a pipeline run is currently executing. */
   isRunningRun?: boolean;
-  /** True when desktop is mid-discovery; shows a small spinner. */
   isDiscovering?: boolean;
-  /** Pipeline-row badge state. */
   pipelineStatus?: WorktreePipelineStatus;
-  /** Terminal-row badge state. */
   terminalStatus?: WorktreeTerminalStatus;
-  /** Script-row badge state. `'running'` shows the rocket badge. */
   scriptStatus?: WorktreeScriptStatus;
-  /** Hook-row badge state. `'running'` shows the hook badge. */
   hookStatus?: WorktreeHookStatus;
-  /** Graph-build-row badge state. `'building'` shows a neutral hub icon on the
-   * left and an activity loader in the right rail. */
-  graphBuildStatus?: WorktreeGraphBuildStatus;
-  /** Split-PR-row badge state. The left icon stays neutral; status is shown by
-   * the loader or attention dot in the right rail. */
   splitStatus?: WorktreeSplitStatus;
-  /** Optional one-line status detail rendered under the split badge tooltip
-   * header (e.g. the current phase — "Carving child branch (2/4)"). */
   splitStatusMessage?: string;
-  /**
-   * True when the agent has proposed a plan and is waiting for the user to
-   * approve it. Every producer feeds this from `pendingPlanExit`, and the row
-   * labels it "Review plan" — it is NOT the tool-approval prompt, which is
-   * {@link WorktreeRowProps.hasPendingToolApproval}.
-   */
   awaitingApproval?: boolean;
-  /**
-   * True when a Canopy tool-approval prompt (shell command, file write,
-   * network fetch, MCP call) is blocking a chat in this worktree. Renders the
-   * needs-input orange dot; outranked only by a pending question.
-   *
-   * Dot-only by design: the leading slot names what the row is *doing*, and an
-   * approval adds no icon vocabulary the severity colour does not already
-   * carry. See `docs/sidebar-worktree-status.md`.
-   */
   hasPendingToolApproval?: boolean;
-  /** True when an agent question (interactive ask-user prompt) is waiting for
-   * an answer. Renders the orange question dot; outranked only by the
-   * plan-approval shield. */
   hasPendingQuestion?: boolean;
-  /** True when the worktree has at least one unread chat update. */
+  hasWaitingDecision?: boolean;
   hasUnread?: boolean;
-  /** True when the worktree has an idle chat that owns active watchers. */
   hasIdleWatcherChats?: boolean;
-  /** True when the worktree has at least one scheduled chat message. */
   hasScheduledMessages?: boolean;
-  /** Health issue indicator. */
   healthIssue?: WorktreeRowHealthIssue;
-  /** Worktree health: mismatch detected (multi-repo). */
   hasMismatch?: boolean;
-  /** Coarse-grained setup phase. */
   setupPhase?: WorktreeSetupPhase;
-  /**
-   * A cloud task the web core refused to create (CAN-6098), or one deleted
-   * on another device whose draft the host keeps (CAN-6614): the status
-   * line reads why, with Try again or Discard when the host offers it.
-   */
   creationFailure?: WorktreeCreationFailure;
-  /**
-   * The row waits in a bulk removal queue for this removal. A host setup
-   * phase (teardown included) takes precedence once its own removal starts.
-   */
   queuedRemoval?: 'archive' | 'delete';
-  /** PR status, if any. */
   lastKnownPrStatus?: WorktreeRowPrStatus;
-  /**
-   * True when this worktree is published to teammates through a shared
-   * container. Persistent metadata, not an activity subject: it renders as a
-   * subtitle badge alongside the PR badge and deliberately never competes for
-   * the single leading-icon slot (see `docs/sidebar-worktree-status.md`).
-   */
   sharedWithTeammates?: boolean;
-  /**
-   * True when the user pinned this worktree to the top of its project. Like
-   * {@link sharedWithTeammates} it is persistent metadata, not an activity
-   * subject: the classic sidebar row shows a quiet pin at the trailing edge of
-   * its title line, left of the shared badge and any live status, and the
-   * leading slot keeps its priority chain. Other layouts ignore it.
-   */
   pinnedToTop?: boolean;
-  /** Agent-armed removal intent, outside the live-status priority chain. */
   autoDelete?: WorkEntryAutoDeleteRowState;
   onAutoDeleteActivate?: () => void;
   autoDeleteReadOnly?: boolean;
-  /**
-   * When the worktree last had activity (epoch ms or ISO string). Set, an
-   * idle sidebar row shows its compact age (`5m`, `3h`, `2d`) on the right of
-   * the title line; a live status takes that spot, and the hover actions
-   * replace it.
-   */
   lastActivityAt?: string | number;
-  /**
-   * Set, a short hover opens a preview card beside the row with what the
-   * truncated row cannot show: the full title, age, project, branch, worktree
-   * id, and pull request. The project name is the one fact the row lacks.
-   */
   hoverPreview?: WorktreeRowHoverPreview;
-  /** True when a PR creation is in flight. */
   isCreatingPr?: boolean;
-  /**
-   * Optional replacement for the default `PR <spinner>` creating indicator.
-   * Hosts mount a tooltip-wrapped spinner (with the create-PR progress
-   * checklist) here. Only rendered while `isCreatingPr` is true; falls back to
-   * the plain inline indicator when not provided.
-   */
   prCreatingSlot?: ReactNode;
-  /**
-   * Optional slot rendered immediately after the PR badge while a PR merge is
-   * in flight. Hosts mount a purple merge spinner (with the merge-progress
-   * tooltip) here so it sits next to `PR #123`.
-   */
   prMergingSlot?: ReactNode;
-  /** Latest diff stats. */
   diffStats?: WorktreeRowDiffStats;
-  /** Number formatting for left-nav diff stats. Defaults to `short`. */
   diffStatsStyle?: 'short' | 'complete';
-  /** Runtime state. `'done'` mutes the row; `'archived'` hides badges. */
   runtimeState?: WorktreeRowRuntimeState;
-  /** Label for the done runtime state. Defaults to `"Done"`. */
   doneLabel?: string;
-  /** Restrict visible rail typography to the sidebar's sm/xs scale. */
   textScale?: 'default' | 'sidebar';
-  /** Collapse an empty subtitle track in quiet cloud sidebar rows. */
   compact?: boolean;
-  /** Indent row content while keeping the interactive surface full-width. */
   nested?: boolean;
-  /** Branch-ancestry depth when rendered as a nested child. */
   nestedChildDepth?: number;
-  /** When true, render with `opacity-60` to indicate an active drag. */
   isDragging?: boolean;
-  /** Show full-row drag cursors on fine pointers. */
   dragCursor?: boolean;
-  /**
-   * Preserve the default cursor and prevent text selection for a selectable
-   * row that intentionally has no pointer-down drag binding.
-   */
   nonSortableInteraction?: boolean;
-  /**
-   * When true, disable interaction and fade the row content while keeping the
-   * operational status rail at full opacity.
-   */
   isTearingDownVisual?: boolean;
-  /**
-   * The row's work can't be reached right now, such as a task on a paired
-   * computer that is connecting or needs an update (CAN-7766). Its title and
-   * second line fade, as an unavailable picker option does; the row stays
-   * clickable and keeps its place. Say why in text the row already carries,
-   * such as the trailing icon's label. Sidebar rows only.
-   */
   unavailable?: boolean;
-  /** Host-neutral intent to open this row; does not select or move focus. */
   onIntent?: (phase: 'start' | 'end', source: 'pointer' | 'focus') => void;
-  /** Click handler for selecting this worktree. */
   onClick?: (event: MouseEvent<HTMLDivElement>) => void;
-  /** Right-click handler — hosts open the same menu the ••• button opens. */
   onContextMenu?: (event: MouseEvent<HTMLDivElement>) => void;
-  /** Pointer-down activator for full-row drag reordering. */
   onDragPointerDown?: (event: PointerEvent<HTMLDivElement>) => void;
-  /**
-   * Optional host-owned leading slot used only as a drag activator. Keep its
-   * visual content empty; operational status is rendered in the right rail.
-   */
   dragHandleSlot?: ReactNode;
-  /** Optional action chip slot rendered at the row tail (delete, etc.). */
   actionChipSlot?: ReactNode;
-  /** Number of compact action buttons rendered inside `actionChipSlot`. */
   actionChipButtonCount?: number;
-  /**
-   * Preserve resting space and hide the overlapping status rail when the
-   * action chip contains a control that is visible without hover or focus.
-   */
+  archiveAfterPin?: boolean;
   actionChipAlwaysVisible?: boolean;
-  /** Optional slot rendered to the right of the pipeline icon. Hosts mount
-   * popovers anchored to the icon here. */
   pipelinePopoverSlot?: ReactNode;
-  /** Id of the pipeline popover controlled by the pipeline badge. */
   pipelinePopoverListId?: string;
-  /** Optional slot rendered to the right of the terminal icon. */
   terminalPopoverSlot?: ReactNode;
-  /** Optional slot hosting a popover anchored to the script (rocket) icon. */
   scriptPopoverSlot?: ReactNode;
-  /** Optional slot hosting a popover anchored to the hook icon. */
   hookPopoverSlot?: ReactNode;
-  /** Optional slot hosting a popover anchored to the awaiting-approval icon. */
   approvalPopoverSlot?: ReactNode;
-  /** Optional slot hosting a popover anchored to the unread icon. */
   unreadPopoverSlot?: ReactNode;
-  /** Optional slot hosting a popover anchored to the tool-approval dot. */
   toolApprovalPopoverSlot?: ReactNode;
-  /** Optional slot hosting a popover anchored to the watcher icon. */
   watcherPopoverSlot?: ReactNode;
-  /** Optional slot hosting a popover anchored to the scheduled-message icon. */
   scheduledMessagesPopoverSlot?: ReactNode;
-  /** Focusable depth indicator shown inline before the sub-text identity. */
   depthBadge?: WorktreeRowDepthBadge;
-  /** Custom rendering for the worktree id chunk; e.g. desktop renders a
-   * host-specific identifier label there. */
   worktreeIdSlot?: ReactNode;
-  /** Optional host-owned operational status control shown in the right rail. */
   runStatusSlot?: ReactNode;
-  /** Optional host-owned persistent status shown in the title-line status rail. */
   statusSlot?: ReactNode;
-  /**
-   * One 16px icon at the title line's trailing edge, after the status and in
-   * both status models, that says where the row's work lives, such as the
-   * computer a paired computer's task runs on (CAN-7766). The host's element
-   * carries its own accessible name and tooltip. Sidebar rows only.
-   */
   trailingIconSlot?: ReactNode;
-  /**
-   * The creator mark of a worktree a Bot created (BOTS-21), right after the
-   * title, left of the pin and status. The row reserves the hover action
-   * width at rest too, so the mark never moves on hover (CAN-10133). Pass it
-   * only when it renders something: an empty slot still costs that reserve.
-   * Absent, the row renders as before.
-   */
   creatorSlot?: ReactNode;
-  /** Click handler on the warning button (e.g. open branch info modal). */
   onWarningClick?: (event: MouseEvent<HTMLButtonElement>) => void;
-  /**
-   * Mouse-enter handler on the pipeline icon (popover trigger).
-   *
-   * Contract for this and every sibling `on*IconMouseEnter` below: supplying
-   * the handler declares that the host owns the badge's hover surface (a rich
-   * popover mounted via the matching `*PopoverSlot`), which suppresses the
-   * shared fallback tooltip. Leave it undefined to get the built-in tooltip
-   * showing the badge's accessible label.
-   */
   onPipelineIconMouseEnter?: (event: MouseEvent<HTMLSpanElement>) => void;
-  /** Mouse-leave handler on the pipeline icon. */
   onPipelineIconMouseLeave?: (event: MouseEvent<HTMLSpanElement>) => void;
-  /** Focus handler on the pipeline icon. */
   onPipelineIconFocus?: (event: FocusEvent<HTMLSpanElement>) => void;
-  /** Blur handler on the pipeline icon. */
   onPipelineIconBlur?: (event: FocusEvent<HTMLSpanElement>) => void;
-  /** Click handler on an interactive pipeline disclosure. */
   onPipelineIconClick?: (event: MouseEvent<HTMLSpanElement>) => void;
-  /** Keyboard handler on the pipeline icon. */
   onPipelineIconKeyDown?: (event: KeyboardEvent<HTMLSpanElement>) => void;
-  /** Mouse-enter handler on the terminal icon. */
   onTerminalIconMouseEnter?: (event: MouseEvent<HTMLSpanElement>) => void;
-  /** Mouse-leave handler on the terminal icon. */
   onTerminalIconMouseLeave?: (event: MouseEvent<HTMLSpanElement>) => void;
-  /** Focus handler on the terminal icon. */
   onTerminalIconFocus?: (event: FocusEvent<HTMLSpanElement>) => void;
-  /** Blur handler on the terminal icon. */
   onTerminalIconBlur?: (event: FocusEvent<HTMLSpanElement>) => void;
-  /** Keyboard handler on the terminal icon. */
   onTerminalIconKeyDown?: (event: KeyboardEvent<HTMLSpanElement>) => void;
-  /** Mouse-enter handler on the script (rocket) icon (popover trigger). */
   onScriptIconMouseEnter?: (event: MouseEvent<HTMLSpanElement>) => void;
-  /** Mouse-leave handler on the script icon. */
   onScriptIconMouseLeave?: (event: MouseEvent<HTMLSpanElement>) => void;
-  /** Focus handler on the script icon. */
   onScriptIconFocus?: (event: FocusEvent<HTMLSpanElement>) => void;
-  /** Blur handler on the script icon. */
   onScriptIconBlur?: (event: FocusEvent<HTMLSpanElement>) => void;
-  /** Keyboard handler on the script icon. */
   onScriptIconKeyDown?: (event: KeyboardEvent<HTMLSpanElement>) => void;
-  /** Mouse-enter handler on the hook icon (popover trigger). */
   onHookIconMouseEnter?: (event: MouseEvent<HTMLSpanElement>) => void;
-  /** Mouse-leave handler on the hook icon. */
   onHookIconMouseLeave?: (event: MouseEvent<HTMLSpanElement>) => void;
-  /** Focus handler on the hook icon. */
   onHookIconFocus?: (event: FocusEvent<HTMLSpanElement>) => void;
-  /** Blur handler on the hook icon. */
   onHookIconBlur?: (event: FocusEvent<HTMLSpanElement>) => void;
-  /** Keyboard handler on the hook icon. */
   onHookIconKeyDown?: (event: KeyboardEvent<HTMLSpanElement>) => void;
-  /** Mouse-enter handler on the awaiting-approval icon (popover trigger). */
   onApprovalIconMouseEnter?: (event: MouseEvent<HTMLSpanElement>) => void;
-  /** Mouse-leave handler on the awaiting-approval icon. */
   onApprovalIconMouseLeave?: (event: MouseEvent<HTMLSpanElement>) => void;
-  /** Focus handler on the awaiting-approval icon. */
   onApprovalIconFocus?: (event: FocusEvent<HTMLSpanElement>) => void;
-  /** Blur handler on the awaiting-approval icon. */
   onApprovalIconBlur?: (event: FocusEvent<HTMLSpanElement>) => void;
-  /** Keyboard handler on the awaiting-approval icon. */
   onApprovalIconKeyDown?: (event: KeyboardEvent<HTMLSpanElement>) => void;
-  /** Mouse-enter handler on the unread icon (popover trigger). */
   onToolApprovalIconMouseEnter?: (event: MouseEvent<HTMLSpanElement>) => void;
   onToolApprovalIconMouseLeave?: (event: MouseEvent<HTMLSpanElement>) => void;
   onToolApprovalIconFocus?: (event: FocusEvent<HTMLSpanElement>) => void;
   onToolApprovalIconBlur?: (event: FocusEvent<HTMLSpanElement>) => void;
   onToolApprovalIconKeyDown?: (event: KeyboardEvent<HTMLSpanElement>) => void;
   onUnreadIconMouseEnter?: (event: MouseEvent<HTMLSpanElement>) => void;
-  /** Mouse-leave handler on the unread icon. */
   onUnreadIconMouseLeave?: (event: MouseEvent<HTMLSpanElement>) => void;
-  /** Focus handler on the unread icon. */
   onUnreadIconFocus?: (event: FocusEvent<HTMLSpanElement>) => void;
-  /** Blur handler on the unread icon. */
   onUnreadIconBlur?: (event: FocusEvent<HTMLSpanElement>) => void;
-  /** Keyboard handler on the unread icon. */
   onUnreadIconKeyDown?: (event: KeyboardEvent<HTMLSpanElement>) => void;
-  /** Mouse-enter handler on the idle watcher-chat icon. */
   onWatcherIconMouseEnter?: (event: MouseEvent<HTMLSpanElement>) => void;
-  /** Mouse-leave handler on the idle watcher-chat icon. */
   onWatcherIconMouseLeave?: (event: MouseEvent<HTMLSpanElement>) => void;
-  /** Focus handler on the idle watcher-chat icon. */
   onWatcherIconFocus?: (event: FocusEvent<HTMLSpanElement>) => void;
-  /** Blur handler on the idle watcher-chat icon. */
   onWatcherIconBlur?: (event: FocusEvent<HTMLSpanElement>) => void;
-  /** Keyboard handler on the idle watcher-chat icon. */
   onWatcherIconKeyDown?: (event: KeyboardEvent<HTMLSpanElement>) => void;
-  /** Mouse-enter handler on the scheduled-message icon (popover trigger). */
   onScheduledMessagesIconMouseEnter?: (
     event: MouseEvent<HTMLSpanElement>,
   ) => void;
-  /** Mouse-leave handler on the scheduled-message icon. */
   onScheduledMessagesIconMouseLeave?: (
     event: MouseEvent<HTMLSpanElement>,
   ) => void;
-  /** Focus handler on the scheduled-message icon. */
   onScheduledMessagesIconFocus?: (event: FocusEvent<HTMLSpanElement>) => void;
-  /** Blur handler on the scheduled-message icon. */
   onScheduledMessagesIconBlur?: (event: FocusEvent<HTMLSpanElement>) => void;
-  /** Keyboard handler on the scheduled-message icon. */
   onScheduledMessagesIconKeyDown?: (
     event: KeyboardEvent<HTMLSpanElement>,
   ) => void;
-  /** Data-worktree-id forwarded for automation. */
   dataWorktreeId?: string;
-  /**
-   * The worktree's generated name for automation; omitted when the host has
-   * none.
-   */
   dataWorktreeName?: string;
-  /** Data-project-id forwarded so worktree rows are uniquely addressable. */
   dataProjectId?: string;
-  /** Data-branch forwarded for automation row selection by branch name. */
   dataBranch?: string;
-  /** Stable testid hook for automation on the outer wrapper. */
   dataTestId?: string;
-  /** Inline style forwarded to the outer wrapper (dnd-kit transforms). */
   style?: CSSProperties;
-  /**
-   * Enforce a ≥44px touch target on the row (CAN-1206). Opt-in so the desktop
-   * rail stays pixel-identical; the web portal passes it only for the
-   * mobile-drawer variant. Two-line rows already exceed 44px, so this is a
-   * floor for the compact single-line cases.
-   */
   touchTarget?: boolean;
 }
 
-/**
- * Optical sizes of a focused row's subtitle PR glyph. The branch-style glyphs
- * (open, draft, merged, closed, conflicts, merge queue) put their nodes in
- * the corners of the box, so at the check circle's size they read larger
- * than it; one step smaller (12px beside the 14px circle) evens them out, as
- * 14px beside 16px did on the title line. Named steps, so the 12px glyphs
- * draw at their own size instead of snapping to the 14px artwork.
- */
-const SUBTITLE_PR_GLYPH_SIZE: IconSize = 'xs';
-const SUBTITLE_PR_CHECK_SIZE: IconSize = 'sm';
+const TRAILING_PR_GLYPH_SIZE: IconSize = 'sm';
+const TRAILING_PR_CHECK_SIZE: IconSize = 'md';
 const CLASSIC_LEADING_GLYPH_CLASS =
   'relative inline-flex h-6 w-6 items-center justify-center rounded-sm';
 const CLASSIC_TRAILING_DOT_CLASS =
   'relative inline-flex h-5 w-6 shrink-0 items-center justify-center rounded-sm';
-/**
- * Grows a warning button to a 24px-tall touch target on coarse pointers. It
- * grows only into the gap beside it: a taller area would cover the title line
- * above and send taps meant for the row to the warning.
- */
 
-/**
- * Grows a 12px subtitle badge's hover and click target to 16x20 without moving
- * its neighbours; the badges' 6px gap keeps the grown areas apart.
- */
 const SUBTITLE_BADGE_HIT_AREA =
   "relative before:absolute before:-inset-x-0.5 before:-inset-y-1 before:content-['']";
 const TRAILING_GLYPH_SLOT_CLASS =
@@ -703,14 +366,12 @@ export function WorktreeRowDragCursorProvider({
   isDragging: boolean;
   children: ReactNode;
 }): JSX.Element {
-  // Rows keep the plain arrow cursor at rest and on hover — a hand/grab
-  // cursor on every row makes the whole rail look draggable-only instead of
-  // clickable (CAN-3053 regression). The grabbing cursor is reserved for a
-  // drag that is actually in progress, matching the legacy desktop rail.
+  const value = useMemo(
+    () => ({ enabled: isDragging, isDragging }),
+    [isDragging],
+  );
   return (
-    <WorktreeRowDragCursorContext.Provider
-      value={{ enabled: isDragging, isDragging }}
-    >
+    <WorktreeRowDragCursorContext.Provider value={value}>
       {children}
     </WorktreeRowDragCursorContext.Provider>
   );
@@ -750,11 +411,6 @@ function statusDotTokens(status: WorktreeRowUiStatus): {
   }
 }
 
-/**
- * Canonical right-rail status: active setup phases use one loader; idle
- * attention states use one solid 8px dot. The wrapper stays 24px so its center
- * exactly matches the right-most compact action button.
- */
 export function WorktreeRowPrimaryIndicator({
   uiStatus,
   setupPhase,
@@ -767,12 +423,7 @@ export function WorktreeRowPrimaryIndicator({
   uiStatus: WorktreeRowUiStatus;
   setupPhase?: WorktreeSetupPhase;
   doneLabel?: string;
-  /**
-   * The done worktree's pull request merged: Done then draws the shared
-   * Merged glyph, not the finished check.
-   */
   merged?: boolean;
-  /** Tooltip/aria for the planning shield, naming what is waiting. */
   planningLabel?: string;
   layout?: 'classic' | 'compact';
   testIdSuffix?: string;
@@ -816,8 +467,6 @@ export function WorktreeRowPrimaryIndicator({
   }
 
   if (uiStatus === 'done') {
-    // Done is the shared status glyph: the green circled check, the same
-    // mark a finished run or subagent wears, or Merged when its PR merged.
     return withStatusTooltip(
       doneLabel,
       <span
@@ -835,8 +484,6 @@ export function WorktreeRowPrimaryIndicator({
   }
 
   if (uiStatus === 'idle') {
-    // Idle is deliberately empty space, not a dot. The classic placeholder
-    // keeps the old dot footprint so the drag-handle overlay stays hittable.
     return (
       <span
         className={
@@ -852,9 +499,6 @@ export function WorktreeRowPrimaryIndicator({
   }
 
   if (uiStatus === 'planning') {
-    // Planning means a plan/pipeline is waiting on the user, so the
-    // indicator promotes the approval shield — in the planning orange —
-    // over an anonymous dot. The label names the trigger.
     return withStatusTooltip(
       planningLabel,
       <span
@@ -875,10 +519,6 @@ export function WorktreeRowPrimaryIndicator({
   }
 
   if (uiStatus === 'working') {
-    // Working means a workflow is running in the background (a streaming
-    // chat shows the accent spinner instead, upstream of this branch), so the
-    // indicator is the shared Running glyph: a neutral spinner, never the
-    // accent.
     return withStatusTooltip(
       'Working',
       <span
@@ -912,6 +552,8 @@ export function WorktreeRowPrimaryIndicator({
     </span>,
   );
 }
+
+const WAITING_DECISION_LABEL = 'Decision waiting';
 
 interface OperationalStatusDotProps {
   label: string;
@@ -1002,7 +644,6 @@ function PrBadgeContent({
   );
 }
 
-/** Classic subtitle glyph for an open PR waiting in its merge queue. */
 function ClassicMergeQueueIndicator({
   status,
   testIdSuffix,
@@ -1033,7 +674,6 @@ function ClassicReviewApprovalIndicator({
 }: {
   isMergeReady: boolean;
   hasUnresolvedComments: boolean;
-  /** Focused rows keep the check's shape and drop its tint. */
   plain?: boolean;
   testIdSuffix?: string;
 }): JSX.Element {
@@ -1109,8 +749,6 @@ export function PrBadgeTooltipContent({
     : undefined;
   const unresolved = pr.unresolvedCommentCount ?? 0;
   const readyToMerge = pr.isMergeReady === true;
-  // "Yes" is green when clean, yellow when there are unresolved comments;
-  // "No" stays the default/neutral value color.
   const readyToMergeColorClass = !readyToMerge
     ? ''
     : unresolved > 0
@@ -1190,12 +828,6 @@ function pipelineStatusAriaLabel(status: WorktreePipelineStatus): string {
   return 'Workflow paused';
 }
 
-/**
- * Leading pipeline glyph color: running keeps the neutral sidebar grey (the
- * running state itself carries the activity signal); paused takes the
- * needs-input orange; unseen results carry their outcome — green completed,
- * red failed.
- */
 function pipelineGlyphColorClass(status: WorktreePipelineStatus): string {
   if (status === 'paused') return SIDEBAR_INDICATOR_COLORS.warning;
   if (status === 'unseen') return SIDEBAR_INDICATOR_COLORS.success;
@@ -1209,12 +841,6 @@ function terminalStatusAriaLabel(status: WorktreeTerminalStatus): string {
   return 'Terminal completed';
 }
 
-/**
- * Terminal glyph tint. Running and unseen share the info blue in the status
- * rail, where a spinner and a dot tell them apart; the glyph has no shape cue,
- * so a running terminal stays neutral and only its result is tinted, like
- * pipelines.
- */
 function terminalStatusColorClass(status: WorktreeTerminalStatus): string {
   if (status === 'running') return 'fg-secondary';
   if (status === 'unseen-failure') {
@@ -1237,22 +863,16 @@ function splitStatusAriaLabel(status: WorktreeSplitStatus): string {
   return 'Split PR complete';
 }
 
-/** Header suffix for the split badge tooltip, mirroring the pipeline tooltip's
- * `Pipelines {statusLabel}` header. */
 function splitStatusHeaderLabel(status: WorktreeSplitStatus): string {
   if (status === 'active') return 'in progress';
   if (status === 'review') return 'in review';
   return 'complete';
 }
 
-/** Status-dot color for the tooltip's detail row. */
 function splitStatusDotTone(status: WorktreeSplitStatus): DotTone {
   return status === 'review' ? 'attention' : 'unread';
 }
 
-/** Split badge tint: an active run stays neutral (the rail spinner marks it),
- * review needs-input orange, complete results the unread blue until looked
- * at. */
 function splitStatusColorClass(status: WorktreeSplitStatus): string {
   if (status === 'active') return 'fg-secondary';
   if (status === 'review') return 'fg-warning';
@@ -1271,17 +891,12 @@ function mergeQueueTooltipLabel(status: WorktreeRowPrStatus): string {
     : `In merge queue (#${status.mergeQueuePosition})`;
 }
 
-/** Focused rows color the PR label only when it needs action. */
 function focusedPrStatusColor(status: WorktreeRowPrStatus): WorktreePrLinkTone {
   return status.checkStatus === 'failing' || status.hasConflicts === true
     ? 'fg-destructive'
     : '';
 }
 
-/**
- * Tooltip copy for a queued PR's entry phase; none for `unknown` or an older
- * snapshot without a phase. Never says "merged": only the PR state proves that.
- */
 function mergeQueuePhaseLabel(
   phase: WorktreeRowMergeQueuePhase | undefined,
 ): { label: string; colorClass: string } | undefined {
@@ -1301,17 +916,12 @@ function mergeQueuePhaseLabel(
   }
 }
 
-/**
- * The focused queue glyph's name: the classic name plus the known phase, which
- * the row otherwise shows only in its pointer-hover card.
- */
 function focusedMergeQueueAriaLabel(status: WorktreeRowPrStatus): string {
   const phase = mergeQueuePhaseLabel(status.mergeQueuePhase);
   const queue = mergeQueueAriaLabel(status);
   return phase ? `${queue}. ${phase.label}` : queue;
 }
 
-/** The preview card's queue line: the tooltip's position copy and phase. */
 function previewMergeQueueDetail(
   status: WorktreeRowPrStatus,
 ): string | undefined {
@@ -1321,7 +931,6 @@ function previewMergeQueueDetail(
   return phase ? `${queue} · ${phase.label}` : queue;
 }
 
-/** PR facts stay with their PR, beneath its title rather than in the activity list. */
 function previewPrDetail(
   pr: WorktreeRowPrStatus,
   row: WorktreeRowProps,
@@ -1368,7 +977,6 @@ function previewPrDetail(
 }
 
 function classicPrStatusColor(status: WorktreeRowPrStatus): WorktreePrLinkTone {
-  // Queued: GitHub is running the queue's checks, so it reads as pending.
   if (status.hasConflicts !== true && isPrStatusInMergeQueue(status)) {
     return 'fg-warning';
   }
@@ -1378,9 +986,83 @@ function classicPrStatusColor(status: WorktreeRowPrStatus): WorktreePrLinkTone {
   return 'fg-secondary';
 }
 
+export function WorktreePrMetadata({
+  status,
+  textScale = 'default',
+  focused = false,
+  testIdSuffix,
+}: {
+  status: WorktreeRowPrStatus;
+  textScale?: 'default' | 'sidebar';
+  focused?: boolean;
+  testIdSuffix?: string;
+}): JSX.Element {
+  const label = status.label ?? 'PR';
+  const tone = focused
+    ? focusedPrStatusColor(status)
+    : classicPrStatusColor(status);
+  const showMergeQueue =
+    status.hasConflicts !== true && isPrStatusInMergeQueue(status);
+  const showApproval =
+    status.reviewStatus === 'approved' &&
+    status.state === 'open' &&
+    !showMergeQueue;
+  const content = (
+    <>
+      <span
+        data-testid={withTestIdSuffix('worktree-row-pr-label', testIdSuffix)}
+      >
+        {label}
+      </span>
+      {showMergeQueue && (
+        <ClassicMergeQueueIndicator
+          status={status}
+          testIdSuffix={testIdSuffix}
+        />
+      )}
+      {showApproval && (
+        <ClassicReviewApprovalIndicator
+          testIdSuffix={testIdSuffix}
+          plain={focused}
+          isMergeReady={status.isMergeReady === true}
+          hasUnresolvedComments={(status.unresolvedCommentCount ?? 0) > 0}
+        />
+      )}
+    </>
+  );
+  return (
+    <HoverCard
+      surfaceClassName="min-w-65 max-w-85"
+      surfacePadding="card"
+      preferRightPlacement
+      content={<PrBadgeTooltipContent pr={status} textScale={textScale} />}
+    >
+      {status.url ? (
+        <TextLink
+          href={status.url}
+          target="_blank"
+          rel="noopener noreferrer"
+          onClick={(event) => event.stopPropagation()}
+          variant="worktree-pr-metadata"
+          tone={tone}
+          data-testid={withTestIdSuffix('worktree-row-pr-badge', testIdSuffix)}
+        >
+          {content}
+        </TextLink>
+      ) : (
+        <span
+          className={`inline-flex h-4 items-center gap-1 whitespace-nowrap align-bottom font-normal leading-4 ${tone}`}
+          data-testid={withTestIdSuffix('worktree-row-pr-badge', testIdSuffix)}
+        >
+          {content}
+        </span>
+      )}
+    </HoverCard>
+  );
+}
+
 function prStatusAriaLabel(status: WorktreeRowPrStatus): string {
   const prLabel = status.label ?? 'Pull request';
-  // The name carries the state the glyph draws.
   if (status.hasConflicts === true) return `${prLabel}, has merge conflicts`;
   if (isPrStatusInMergeQueue(status)) return mergeQueueAriaLabel(status);
   if (status.state === 'merged') return `${prLabel}, merged`;
@@ -1395,31 +1077,12 @@ function prStatusAriaLabel(status: WorktreeRowPrStatus): string {
     : 'Approved and ready to merge';
 }
 
-/** One shared formatter: constructing an `Intl.NumberFormat` per cell was the
- * hottest renderer frame in the capability-picker profile, and the sidebar
- * renders this badge once per worktree row. */
 const GROUPED_COUNT_FORMAT = new Intl.NumberFormat('en-US');
 
 export interface DiffStatsBadgeProps {
   stats: WorktreeRowDiffStats;
-  /**
-   * `default` prints every digit. `condensed` shortens counts of 1,000 or more
-   * to a truncated bracket label (`1234` -> `1k`, `999999` -> `999k`,
-   * `1234567` -> `1M`) and moves the exact totals into the hover title. Use it
-   * only where horizontal space is scarce, such as the sidebar worktree row.
-   */
   variant?: 'default' | 'condensed';
-  /**
-   * `semantic` (default) tints insertions success and deletions destructive.
-   * `plain` inherits the surrounding ink, for routine metadata on a focused
-   * sidebar row.
-   */
   tone?: 'semantic' | 'plain';
-  /**
-   * Whether condensed counts expose their exact totals in a native hover
-   * title. Off where another surface (the row's hover preview card) already
-   * owns the hover.
-   */
   exactTitle?: boolean;
 }
 
@@ -1440,10 +1103,6 @@ export function DiffStatsBadge({
     ? formatCondensedCount(stats.deletions)
     : String(stats.deletions);
 
-  // Only offer the hover title when a rendered side actually lost digits;
-  // repeating an already-exact label as a tooltip is noise. Building the title
-  // lazily keeps the shared `Intl.NumberFormat` off the render path of every
-  // sidebar row that has nothing to condense.
   const abbreviated =
     (hasInsertions && insertionsLabel !== String(stats.insertions)) ||
     (hasDeletions && deletionsLabel !== String(stats.deletions));
@@ -1482,12 +1141,6 @@ export function DiffStatsBadge({
   );
 }
 
-/**
- * Class for a button inside {@link WorktreeRowActionChip}. When
- * `hoverRevealed` is true the button rests invisible and appears on row
- * hover/focus — except on coarse pointers (touch), where there is no hover so
- * the button is always visible.
- */
 export function worktreeRowActionButtonClass(hoverRevealed: boolean): string {
   return hoverRevealed
     ? 'focus-ring inline-flex shrink-0 items-center justify-center rounded-md p-1.5 fg-secondary opacity-0 transition-opacity hover:fg-primary focus:opacity-100 group-hover:opacity-100 group-focus-within:opacity-100 pointer-coarse:min-h-11 pointer-coarse:min-w-11 pointer-coarse:opacity-100'
@@ -1495,43 +1148,17 @@ export function worktreeRowActionButtonClass(hoverRevealed: boolean): string {
 }
 
 export interface WorktreeRowActionChipProps {
-  /** True while the host's actions dropdown is open: lifts the chip above
-   * sibling rows and keeps its surface visible. */
   menuOpen?: boolean;
-  /**
-   * While the menu is open, keep the row on its hover surface, the way Finder
-   * outlines the item a context menu acts on, so the user can still tell which
-   * row the menu is for once it covers the row.
-   */
   marksRowWhileOpen?: boolean;
-  /** Marks that the chip contains a control visible without hover or focus.
-   * Pair with `WorktreeRow.actionChipAlwaysVisible` so the row reserves space. */
   alwaysVisible?: boolean;
-  /** Suffix applied when the chip belongs to a mounted visual copy. */
   testIdSuffix?: string;
   children: ReactNode;
 }
 
-/**
- * Shared action host mounted into {@link WorktreeRow}'s `actionChipSlot`. It is
- * an absolutely-positioned overlay at the row's right edge, so it consumes no
- * layout width. Individual actions own their hover treatment; the host
- * deliberately adds no surface, border, or shadow.
- */
-/**
- * True when the row draws its auto-delete badge at the chip's usual end
- * inset: the chip then sits one badge-width further in, left of the badge.
- */
 type WorktreeRowEndBadges = 'none' | 'creator' | 'auto-delete' | 'both';
 
 const WorktreeRowChipBesideBadge = createContext<WorktreeRowEndBadges>('none');
 
-/**
- * The chip's inset beside the row's end badges. The Bot mark is 28px on
- * every pointer; the auto-delete badge is 28px, or 44px on touch. One-line
- * rows hold the badges 4px in instead of 2px; each pointer gets its own
- * one-line offset, since the group rule outranks a bare pointer one.
- */
 const CHIP_INSET_BESIDE_BADGES: Readonly<Record<WorktreeRowEndBadges, string>> =
   {
     none: 'right-0.5 group-data-[worktree-single-line=true]:right-1',
@@ -1542,10 +1169,6 @@ const CHIP_INSET_BESIDE_BADGES: Readonly<Record<WorktreeRowEndBadges, string>> =
     both: 'right-14.5 pointer-fine:group-data-[worktree-single-line=true]:right-15 pointer-coarse:right-18.5 pointer-coarse:group-data-[worktree-single-line=true]:right-19',
   };
 
-/**
- * Touch reserve on the row's text for the always-visible 44px chip and the
- * end badges (4px inset + 44px chip, + 44px auto-delete, + 28px Bot mark).
- */
 const COARSE_END_RESERVE: Readonly<
   Record<'chip' | 'none', Readonly<Record<WorktreeRowEndBadges, string>>>
 > = {
@@ -1577,39 +1200,15 @@ export function WorktreeRowActionChip({
       data-row-menu-open={menuOpen && marksRowWhileOpen ? 'true' : undefined}
       data-row-menu-active={menuOpen ? 'true' : undefined}
       data-always-visible={alwaysVisible || undefined}
-      className={
-        // The controls sit as far from the row's right edge as from its
-        // top: 2px beside the label line, 4px centered in a one-line row.
-        // Fine-pointer controls align with the label line: the subtitle
-        // block below it is a fixed mt-0.5 + h-4 = 1.125rem. Coarse
-        // pointers instead center the 44px hitbox in the 44px row; lifting
-        // that full hitbox overlaps the workspace-header actions above it.
-        `absolute top-[calc(50%-0.5625rem)] flex -translate-y-1/2 items-center justify-end group-data-[worktree-single-line=true]:top-1/2 pointer-coarse:top-1/2 ${
-          CHIP_INSET_BESIDE_BADGES[endBadges]
-        } ${
-          // While the row's own menu is open the actions are hidden: the
-          // menu already identifies its row, and its trigger holds focus,
-          // so `group-focus-within` would otherwise keep the whole cluster
-          // lit for as long as the menu is up. Opacity on the chip beats
-          // the children's own reveal classes, and every control stays
-          // mounted and focusable — the trigger is the menu's anchor.
-          // The old z-40 lift (so a hovered sibling row could not paint
-          // over these) is redundant once they are invisible.
-          menuOpen ? 'opacity-0' : ''
-        }`
-      }
+      className={`absolute top-[calc(50%-0.5625rem)] flex -translate-y-1/2 items-center justify-end group-data-[worktree-single-line=true]:top-1/2 pointer-coarse:top-1/2 ${
+        CHIP_INSET_BESIDE_BADGES[endBadges]
+      } ${menuOpen ? 'opacity-0' : ''}`}
     >
       {children}
     </div>
   );
 }
 
-/**
- * Wrap a status indicator in the shared rich hover tooltip carrying its
- * accessible label. Status glyphs used to rely on a native `title`, which
- * lags noticeably on macOS (CAN-2799); the rich tooltip opens on
- * mouseenter/focus. Returns the badge bare when there is no label to show.
- */
 function withStatusTooltip(
   label: string | undefined,
   badge: JSX.Element,
@@ -1626,7 +1225,6 @@ function withStatusTooltip(
   );
 }
 
-/** The pull request state a focused row shows on its subtitle. */
 type FocusedPrKind =
   | 'merged'
   | 'closed'
@@ -1636,14 +1234,6 @@ type FocusedPrKind =
   | 'passing'
   | 'open';
 
-/**
- * A focused row's pull request state: one glyph on the subtitle, after the
- * worktree name and its line changes (`ocelot +104 −4 ⟨icon⟩`), in the
- * state's ink, named for keyboard and screen readers and in its tooltip.
- * A merged PR says how long ago (`Merged 11h ago`): the row has no merge
- * time of its own, so the age is its last activity, the age it no longer
- * shows on the title line.
- */
 function FocusedPrBadge({
   kind,
   pr,
@@ -1669,38 +1259,37 @@ function FocusedPrBadge({
             lastActivityAt === undefined
               ? 'Merged'
               : `Merged ${formatRelativeTime(lastActivityAt, now)}`,
-          // The special (purple) ink, the merged state's color.
           ink: 'fg-special',
           testId: 'worktree-row-merged',
-          glyph: <GitMergeIcon size={SUBTITLE_PR_GLYPH_SIZE} />,
+          glyph: <GitMergeIcon size={TRAILING_PR_GLYPH_SIZE} />,
         }
       : kind === 'closed'
         ? {
             label: 'PR closed',
             ink: 'fg-destructive',
             testId: 'worktree-row-closed',
-            glyph: <GitPullRequestClosedIcon size={SUBTITLE_PR_GLYPH_SIZE} />,
+            glyph: <GitPullRequestClosedIcon size={TRAILING_PR_GLYPH_SIZE} />,
           }
         : kind === 'draft'
           ? {
               label: 'PR draft',
               ink: 'fg-quaternary',
               testId: 'worktree-row-draft',
-              glyph: <GitDraftIcon size={SUBTITLE_PR_GLYPH_SIZE} />,
+              glyph: <GitDraftIcon size={TRAILING_PR_GLYPH_SIZE} />,
             }
           : kind === 'conflicts'
             ? {
                 label: 'PR has merge conflicts',
                 ink: 'fg-destructive',
                 testId: 'worktree-row-conflicts',
-                glyph: <GitMergeConflictIcon size={SUBTITLE_PR_GLYPH_SIZE} />,
+                glyph: <GitMergeConflictIcon size={TRAILING_PR_GLYPH_SIZE} />,
               }
             : kind === 'queue'
               ? {
                   label: `PR ${lowerFirst(focusedMergeQueueAriaLabel(pr))}`,
                   ink: 'fg-warning',
                   testId: 'worktree-row-merge-queue',
-                  glyph: <GitMergeQueueIcon size={SUBTITLE_PR_GLYPH_SIZE} />,
+                  glyph: <GitMergeQueueIcon size={TRAILING_PR_GLYPH_SIZE} />,
                 }
               : kind === 'passing'
                 ? {
@@ -1712,7 +1301,7 @@ function FocusedPrBadge({
                           : 'PR ready to merge',
                     ink: 'fg-success',
                     testId: 'worktree-row-checks-passing',
-                    glyph: <CircleCheckIcon size={SUBTITLE_PR_CHECK_SIZE} />,
+                    glyph: <CircleCheckIcon size={TRAILING_PR_CHECK_SIZE} />,
                   }
                 : {
                     label:
@@ -1727,16 +1316,17 @@ function FocusedPrBadge({
                         ? 'fg-destructive'
                         : 'fg-quaternary',
                     testId: 'worktree-row-open-pr',
-                    glyph: <GitPullRequestIcon size={SUBTITLE_PR_GLYPH_SIZE} />,
+                    glyph: <GitPullRequestIcon size={TRAILING_PR_GLYPH_SIZE} />,
                   };
   return (
-    <RowStatusBadge
-      label={badge.label}
-      className={`shrink-0 rounded-sm ${SUBTITLE_BADGE_HIT_AREA} ${badge.ink}`}
-      testId={withTestIdSuffix(badge.testId, testIdSuffix)}
+    <span
+      className={`${TRAILING_GLYPH_SLOT_CLASS} ${badge.ink}`}
+      role="img"
+      aria-label={badge.label}
+      data-testid={withTestIdSuffix(badge.testId, testIdSuffix)}
     >
       {badge.glyph}
-    </RowStatusBadge>
+    </span>
   );
 }
 
@@ -1744,7 +1334,6 @@ function lowerFirst(text: string): string {
   return text.charAt(0).toLowerCase() + text.slice(1);
 }
 
-/** A host's hover, focus, and key handlers for a badge's own popover. */
 interface RowStatusBadgeHostHandlers {
   onMouseEnter?: (event: MouseEvent<HTMLSpanElement>) => void;
   onMouseLeave?: (event: MouseEvent<HTMLSpanElement>) => void;
@@ -1763,33 +1352,14 @@ interface RowStatusBadgeProps {
   className: string;
   testId?: string;
   data?: RowStatusBadgeData;
-  /**
-   * Supplying `onMouseEnter` declares that the host owns the badge's hover
-   * surface, so the badge renders bare and always takes focus.
-   */
   host?: RowStatusBadgeHostHandlers;
-  /** The open host popover's id: it describes the badge while it shows. */
   describedBy?: string;
-  /**
-   * The pipeline badge is a real disclosure: Enter toggles its popover and
-   * ArrowDown moves into the list it controls.
-   */
   disclosure?: { readonly expanded: boolean; readonly listId?: string };
-  /**
-   * Whether a badge with only a tooltip takes focus. Loaders pass false: they
-   * only report progress, so there is nothing to read or open.
-   */
   tooltipFocusable?: boolean;
-  /** Rich tooltip content; the label alone by default. */
   tooltip?: ReactNode;
   children: ReactNode;
 }
 
-/**
- * Every row status badge: a labelled glyph that either hosts its own popover
- * (desktop wires `on*IconMouseEnter` + `*PopoverSlot`) or explains itself in a
- * shared tooltip.
- */
 function RowStatusBadge({
   label,
   className,
@@ -1816,7 +1386,6 @@ function RowStatusBadge({
           ? 0
           : undefined
       }
-      // A press must not focus a disclosure: focus would pin its popover open.
       onMouseDown={
         disclosure ? (event): void => event.preventDefault() : undefined
       }
@@ -1840,7 +1409,6 @@ function RowStatusBadge({
   );
 }
 
-/** Gives a host popover the id its badge names in `aria-describedby`. */
 function withPopoverId(slot: ReactNode, id: string): ReactNode {
   return isValidElement<{ id?: string }>(slot)
     ? cloneElement(slot, { id })
@@ -1872,10 +1440,6 @@ function SplitStatusTooltip({
     </div>
   );
 }
-
-const GRAPH_TOOLTIP = (
-  <div className="text-xs fg-primary">Updating project graph…</div>
-);
 
 export function buildDepthBadgeAriaLabel(badge: WorktreeRowDepthBadge): string {
   return `Depth ${badge.depth} under top-most parent ${badge.topMost.branchName}`;
@@ -1928,8 +1492,6 @@ function DepthBadgeTrigger({
         role="img"
         tabIndex={0}
         aria-label={buildDepthBadgeAriaLabel(badge)}
-        // Inherits the subtitle's font size, weight, and gray so the depth
-        // number reads with the same optical weight as its neighbors.
         className="focus-ring -mx-2.25 inline-flex h-4 min-w-6 items-center justify-center rounded-sm px-2.25 outline-none"
       >
         {value}
@@ -1938,13 +1500,6 @@ function DepthBadgeTrigger({
   );
 }
 
-/**
- * Shared worktree row visual primitive. Renders the leading status column,
- * the truncated label, and the conditional badge row (warning, pipeline,
- * terminal, busy spinner, setup/teardown, PR, awaiting approval, unread,
- * discovering, diff stats). The host owns stateful concerns: drag handles,
- * popovers, action chips. They mount via the slot props.
- */
 function WorktreeRowImpl(
   {
     branchLabel,
@@ -1965,11 +1520,11 @@ function WorktreeRowImpl(
     terminalStatus: terminalStatusProp,
     scriptStatus: scriptStatusProp,
     hookStatus: hookStatusProp,
-    graphBuildStatus: graphBuildStatusProp,
     splitStatus: splitStatusProp,
     splitStatusMessage,
     awaitingApproval = false,
     hasPendingQuestion = false,
+    hasWaitingDecision = false,
     hasPendingToolApproval = false,
     hasUnread = false,
     hasIdleWatcherChats: hasIdleWatcherChatsProp = false,
@@ -2009,6 +1564,7 @@ function WorktreeRowImpl(
     dragHandleSlot,
     actionChipSlot,
     actionChipButtonCount = 2,
+    archiveAfterPin = false,
     actionChipAlwaysVisible = false,
     pipelinePopoverSlot,
     pipelinePopoverListId,
@@ -2086,7 +1642,6 @@ function WorktreeRowImpl(
   const dragCursorContext = useContext(WorktreeRowDragCursorContext);
   const showsDragCursor = dragCursor || dragCursorContext.enabled;
   const rowIsDragging = isDragging || dragCursorContext.isDragging;
-  // Focus on nested status/menu controls is not intent to open the row.
   const intentHandlers = onIntent
     ? {
         onPointerEnter: (): void => onIntent('start', 'pointer'),
@@ -2101,36 +1656,24 @@ function WorktreeRowImpl(
     : undefined;
   const [isRightStatusFocused, setIsRightStatusFocused] = useState(false);
   const isDone = runtimeState === 'done';
-  // Sidebar rows use the classic hierarchy; the second render path below
-  // serves default-text-scale rows.
   const isClassicSidebar = textScale === 'sidebar';
   const multiSelected = multiSelect?.selected === true;
   const highlightClassName = rowHighlightClassName(selected, multiSelected);
-  // The focused model keeps housekeeping subjects out of the row entirely, so
-  // they are dropped here and no badge, promotion, or subtitle line sees them.
-  // A finished split leaves the row too; a carving split shows as the working
-  // spinner and a split in review keeps its glyph.
   const focusedStatus = isClassicSidebar && statusModel === 'focused';
   const isDiscovering = focusedStatus ? false : isDiscoveringProp;
   const terminalStatus = focusedStatus ? undefined : terminalStatusProp;
   const scriptStatus = focusedStatus ? undefined : scriptStatusProp;
   const hookStatus = focusedStatus ? undefined : hookStatusProp;
-  const graphBuildStatus = focusedStatus ? undefined : graphBuildStatusProp;
   const splitStatus =
     focusedStatus && splitStatusProp === 'done' ? undefined : splitStatusProp;
   const hasIdleWatcherChats = focusedStatus ? false : hasIdleWatcherChatsProp;
   const hasScheduledMessages = focusedStatus ? false : hasScheduledMessagesProp;
   const setupPhase = presentedSetupPhase(setupPhaseProp, healthIssue);
-  // A task still being created reads as setup, in its own words (CAN-6098).
   const isCreating = setupPhase === 'creating';
-  // Git checkout through post-create setup reads as one state (CAN-6957).
   const isRunningSetup = isSetupLifecyclePhase(setupPhase) || isCreating;
   const setupLabel = isCreating ? 'Creating task' : 'Running setup';
   const isArchiving = setupPhase === 'running-archive';
   const isTearingDown = setupPhase === 'running-teardown' || isArchiving;
-  // CAN-10389: a held Bot task shows the hourglass in place of any loader.
-  // A live turn, a question or an approval (tool or plan) wins: a held read can be a
-  // moment behind the task starting, and the person's turn comes first.
   const heldShown =
     held &&
     !isDone &&
@@ -2138,8 +1681,8 @@ function WorktreeRowImpl(
     !isStreaming &&
     !hasPendingQuestion &&
     !hasPendingToolApproval &&
+    !hasWaitingDecision &&
     !awaitingApproval;
-  // Waiting, not working: read still, with no loader.
   const queuedRemovalLabel =
     queuedRemoval === undefined || isTearingDown || isRunningSetup
       ? null
@@ -2149,9 +1692,6 @@ function WorktreeRowImpl(
   const hasLineChanges =
     diffStats !== undefined &&
     (diffStats.insertions > 0 || diffStats.deletions > 0);
-  // Setup can temporarily leave a checkout incomplete. Keep the setup
-  // indicator authoritative until creation finishes, then surface real health
-  // failures if the worktree remains broken.
   const showHealthWarning =
     !isRunningSetup && (hasMismatch || healthIssue?.status === 'broken');
   const actionChipRestingPadding =
@@ -2182,16 +1722,6 @@ function WorktreeRowImpl(
     : 'pull-request';
   const PrStatusIcon = PR_STATUS_ICONS[prIconKind];
   const isPrApproved = lastKnownPrStatus?.reviewStatus === 'approved';
-  // A queued PR swaps the approval check for the merge queue glyph: it is
-  // past approval, and "not ready to merge" would misdescribe it.
-  const showClassicMergeQueueIcon =
-    lastKnownPrStatus !== undefined &&
-    lastKnownPrStatus.hasConflicts !== true &&
-    isPrStatusInMergeQueue(lastKnownPrStatus);
-  const showClassicApprovalIcon =
-    isPrApproved &&
-    lastKnownPrStatus?.state === 'open' &&
-    !showClassicMergeQueueIcon;
   const pipelineDisclosureEnabled =
     onPipelineIconMouseEnter !== undefined ||
     onPipelineIconClick !== undefined ||
@@ -2203,8 +1733,6 @@ function WorktreeRowImpl(
         listId: pipelinePopoverListId,
       }
     : undefined;
-  // A badge names its host popover while it shows; `popoverSlots` gives each
-  // popover the matching id.
   const popoverIdBase = useId();
   const popoverId = (kind: string): string => `${popoverIdBase}${kind}`;
   const describedByPopover = (
@@ -2315,14 +1843,18 @@ function WorktreeRowImpl(
   const leadingMetadataIndicator = showHealthWarning ? (
     withStatusTooltip(
       healthIssue?.reason ?? 'Worktree issue',
-      <ControlButton
-        type="button"
+      <Button
+        variant="ghost"
+        size="2xs"
+        iconOnly
+        ink="warning"
+        touchArea="contained"
+        className="-m-0.5"
         onClick={onWarningClick}
-        presentation="worktree-health-badge"
         aria-label="Worktree issue - click for details"
       >
         <WarningIcon size="xs" />
-      </ControlButton>,
+      </Button>,
     )
   ) : showPrBadge ? (
     <span
@@ -2387,15 +1919,6 @@ function WorktreeRowImpl(
     >
       <SplitPrIcon size={16} />
     </RowStatusBadge>
-  ) : graphBuildStatus === 'building' ? (
-    <RowStatusBadge
-      label="Updating project graph…"
-      className="shrink-0 rounded-sm"
-      testId={withTestIdSuffix('worktree-row-graph-badge', testIdSuffix)}
-      tooltip={GRAPH_TOOLTIP}
-    >
-      <GraphIcon size={16} />
-    </RowStatusBadge>
   ) : null;
 
   const prNeedsAttention =
@@ -2405,9 +1928,6 @@ function WorktreeRowImpl(
       lastKnownPrStatus?.hasConflicts === true);
   const rightStatusIndicator =
     hasPendingQuestion && !isDone ? (
-      // A pending question outranks the streaming loader: question chats are
-      // excluded from streaming derivation, so isStreaming means a DIFFERENT
-      // tab is working while this one still needs the user.
       <OperationalStatusDot
         label="Question waiting"
         tone="attention"
@@ -2415,13 +1935,17 @@ function WorktreeRowImpl(
         {...unreadBadge}
       />
     ) : hasPendingToolApproval && !isDone ? (
-      // Same reasoning as the question above: an approval-blocked chat is
-      // parked on the user, so the loader would misreport it as healthy.
       <OperationalStatusDot
         label="Approval needed"
         tone="attention"
         testId="worktree-row-tool-approval"
         {...toolApprovalBadge}
+      />
+    ) : hasWaitingDecision && !isDone ? (
+      <OperationalStatusDot
+        label={WAITING_DECISION_LABEL}
+        tone="attention"
+        testId={withTestIdSuffix('worktree-row-decision', testIdSuffix)}
       />
     ) : heldShown ? (
       <span
@@ -2466,8 +1990,6 @@ function WorktreeRowImpl(
       <OperationalStatusLoader label={scriptStatusAriaLabel()} />
     ) : hookStatus === 'running' ? (
       <OperationalStatusLoader label={hookStatusAriaLabel()} />
-    ) : graphBuildStatus === 'building' ? (
-      <OperationalStatusLoader label="Updating project graph" />
     ) : splitStatus === 'active' ? (
       <OperationalStatusLoader label={splitStatusAriaLabel(splitStatus)} />
     ) : isDiscovering ? (
@@ -2553,14 +2075,6 @@ function WorktreeRowImpl(
     actionChipAlwaysVisible && actionChipSlot !== undefined;
   const renderRightStatusIndicator =
     hasRightStatusIndicator && !hasAlwaysVisibleActionChip;
-  // The creator badge (the Bot mark) must hold still between rest and hover
-  // (CAN-10133). The sidebar layout pins it to the row's end with the
-  // auto-delete badge, where the hover actions sit beside it and the age
-  // rests right next to it (CAN-10416). The other layout keeps it after the
-  // title and holds it still by reserving the action width at rest too: its
-  // title line rests at the hover padding (less the wrapper's resting `pr-7`
-  // when the status rail shows), then drops to zero on hover, when the
-  // wrapper itself takes the hover padding.
   const endBadges: WorktreeRowEndBadges =
     isClassicSidebar && creatorSlot != null
       ? autoDelete
@@ -2592,15 +2106,13 @@ function WorktreeRowImpl(
                   : 'pointer-fine:pr-29'
         } pointer-fine:group-hover:pr-0 pointer-fine:group-focus-within:pr-0`;
 
-  // First match wins. Lifecycle phases come first; then a question or tool
-  // approval, which outrank work in progress exactly as the status rail's
-  // dot does, so the label never names a different state than the dot.
   const specialStatusLabel = (
     [
       [isTearingDown, isArchiving ? 'Archiving' : 'Running teardown'],
       [isRunningSetup, setupLabel],
       [hasPendingQuestion && !isDone, 'Question waiting'],
       [hasPendingToolApproval && !isDone, 'Approval needed'],
+      [hasWaitingDecision && !isDone, WAITING_DECISION_LABEL],
       [isStreaming, 'Working'],
       [isRunningRun, 'Running'],
       [prMergingSlot !== undefined && showPrBadge, 'Merging PR'],
@@ -2616,7 +2128,6 @@ function WorktreeRowImpl(
       ],
       [scriptStatus !== undefined, scriptStatusAriaLabel()],
       [hookStatus !== undefined, hookStatusAriaLabel()],
-      [graphBuildStatus === 'building', 'Updating project graph'],
       [
         splitStatus !== undefined,
         splitStatusMessage ??
@@ -2668,16 +2179,6 @@ function WorktreeRowImpl(
         </span>
       )
     ) : null;
-  // Persistent metadata, not an activity subject: it never enters the
-  // leading-icon priority chain, so a shared worktree still shows its live
-  // status glyph.
-  //
-  // Two placements, one component. The classic sidebar row puts it at the
-  // trailing edge of the title line — the same slot the Cowork row uses, so
-  // the two row types read alike — and fades it out while that row reveals
-  // its hover actions over those pixels. The default-text-scale path has
-  // different rail geometry and keeps it on the subtitle line beside the PR
-  // badge, where nothing is revealed on top of it.
   const sharedTitleBadge = sharedWithTeammates ? (
     <SharedWithTeammatesBadge fadeOnRowHover testIdSuffix={testIdSuffix} />
   ) : null;
@@ -2738,14 +2239,8 @@ function WorktreeRowImpl(
           'worktree-row-trailing-diff',
           testIdSuffix,
         )}
-        // Stays visible on hover: the +x/−x counters live on the subtitle
-        // line, which the hover action chips never cover. 3px inset from the
-        // row edge.
         className="pointer-events-auto ml-auto inline-flex shrink-0 pr-0.75"
       >
-        {/* Condensed: the sidebar rail is narrow and the subtitle line already
-            competes with the branch label, so large counts collapse to
-            `1k`/`1M`/`1B` and expose their exact totals on hover. */}
         <DiffStatsBadge
           stats={diffStats}
           variant={diffStatsStyle === 'short' ? 'condensed' : 'default'}
@@ -2753,8 +2248,6 @@ function WorktreeRowImpl(
         />
       </span>
     ) : null;
-  // Focused rows keep the line changes beside the worktree name instead of
-  // pinning them to the row edge, so they read as part of the identity line.
   const focusedDiffMetadata =
     focusedStatus && hasLineChanges && !isDone && diffStats ? (
       <span
@@ -2767,17 +2260,10 @@ function WorktreeRowImpl(
         <DiffStatsBadge
           stats={diffStats}
           variant={diffStatsStyle === 'short' ? 'condensed' : 'default'}
-          // The hover preview card is the row's one tooltip.
           exactTitle={hoverPreview === undefined}
         />
       </span>
     ) : null;
-  // `null` is the host's explicit "this row has no identity line" — a repoless
-  // chat row, whose id is an unreadable `cloud:task:<uuid>` and which has no
-  // branch, PR, or diff to put there instead. `undefined` still means "not
-  // supplied", which falls back to the raw id exactly as before.
-  // The hover card shows the full title, branch, and worktree id, so a row
-  // with one leaves its text without the OS tooltip.
   const nativeTitles = hoverPreview === undefined;
   const nativeSubtitleTitle =
     (specialStatusLabel?.trim() ? specialStatusLabel : undefined) ??
@@ -2793,7 +2279,6 @@ function WorktreeRowImpl(
       : (worktreeIdSlot ?? (worktreeId !== undefined ? worktreeId : null));
   const subtitleBody =
     specialStatusLabel === 'Question waiting' ? (
-      // The pending-question state carries its orange dot inline with the label.
       <span
         className="inline-flex items-center gap-1"
         data-testid={withTestIdSuffix(
@@ -2824,193 +2309,64 @@ function WorktreeRowImpl(
       subtitleBody
     );
 
-  const prMetadataColor: WorktreePrLinkTone =
-    lastKnownPrStatus === undefined
-      ? ''
-      : focusedStatus
-        ? focusedPrStatusColor(lastKnownPrStatus)
-        : classicPrStatusColor(lastKnownPrStatus);
   const classicPrMetadata =
     isClassicSidebar &&
     showPrBadge &&
     prLabel !== undefined &&
     lastKnownPrStatus !== undefined ? (
-      <HoverCard
-        surfaceClassName="min-w-65 max-w-85"
-        surfacePadding="card"
-        preferRightPlacement
-        content={
-          <PrBadgeTooltipContent pr={lastKnownPrStatus} textScale={textScale} />
-        }
-      >
-        {lastKnownPrStatus.url ? (
-          <TextLink
-            href={lastKnownPrStatus.url}
-            target="_blank"
-            rel="noopener noreferrer"
-            onClick={(event) => event.stopPropagation()}
-            variant="worktree-pr-metadata"
-            tone={prMetadataColor}
-            data-testid={withTestIdSuffix(
-              'worktree-row-pr-badge',
-              testIdSuffix,
-            )}
-          >
-            <span
-              data-testid={withTestIdSuffix(
-                'worktree-row-pr-label',
-                testIdSuffix,
-              )}
-            >
-              {prLabel}
-            </span>
-            {showClassicMergeQueueIcon && (
-              <ClassicMergeQueueIndicator
-                status={lastKnownPrStatus}
-                testIdSuffix={testIdSuffix}
-              />
-            )}
-            {showClassicApprovalIcon && (
-              <ClassicReviewApprovalIndicator
-                testIdSuffix={testIdSuffix}
-                plain={focusedStatus}
-                isMergeReady={lastKnownPrStatus.isMergeReady === true}
-                hasUnresolvedComments={
-                  (lastKnownPrStatus.unresolvedCommentCount ?? 0) > 0
-                }
-              />
-            )}
-          </TextLink>
-        ) : (
-          <span
-            className={`inline-flex h-4 items-center gap-1 whitespace-nowrap align-bottom font-normal leading-4 ${prMetadataColor}`}
-            data-testid={withTestIdSuffix(
-              'worktree-row-pr-badge',
-              testIdSuffix,
-            )}
-          >
-            <span
-              data-testid={withTestIdSuffix(
-                'worktree-row-pr-label',
-                testIdSuffix,
-              )}
-            >
-              {prLabel}
-            </span>
-            {showClassicMergeQueueIcon && (
-              <ClassicMergeQueueIndicator
-                status={lastKnownPrStatus}
-                testIdSuffix={testIdSuffix}
-              />
-            )}
-            {showClassicApprovalIcon && (
-              <ClassicReviewApprovalIndicator
-                testIdSuffix={testIdSuffix}
-                plain={focusedStatus}
-                isMergeReady={lastKnownPrStatus.isMergeReady === true}
-                hasUnresolvedComments={
-                  (lastKnownPrStatus.unresolvedCommentCount ?? 0) > 0
-                }
-              />
-            )}
-          </span>
-        )}
-      </HoverCard>
+      <WorktreePrMetadata
+        status={lastKnownPrStatus}
+        textScale={textScale}
+        focused={focusedStatus}
+        testIdSuffix={testIdSuffix}
+      />
     ) : null;
 
   if (isClassicSidebar) {
-    // Setup-phase loaders keep priority: while the worktree itself is being
-    // created or torn down, chat states cannot meaningfully exist yet, so
-    // the lifecycle spinner is the only trailing indicator.
     const classicHasSetupLoader =
       (isRunningSetup && !heldShown) || isTearingDown;
-    // The live spinner covers chat streaming AND generic non-pipeline working
-    // (portal `busy` / `isRunningRun`): the pipeline glyph below is reserved
-    // for an actually running pipeline. Done does not mute it — a completed
-    // row with a chat still streaming keeps the working spinner.
     const classicStreamingSpinner =
       !classicHasSetupLoader &&
       !heldShown &&
       (isStreaming || (uiStatus === 'working' && pipelineStatus !== 'running'));
-    // Background work alone draws the pulsing grey dot in the same slot.
     const classicBackgroundSpinner =
       !classicHasSetupLoader &&
       !classicStreamingSpinner &&
       !heldShown &&
       backgroundTasks > 0;
-    // Classic has no unread subtitle badge; the blue unread dot itself hosts
-    // the chat-preview popover (hover/focus), so the wrapper around the
-    // indicator + drag overlay becomes the interactive target.
-    // LEADING (glyphs) and TRAILING (loader/dot) are independent slots and
-    // may show simultaneously — a paused pipeline glyph next to an unread
-    // dot, the plan shield next to the question dot, and so on. Each side
-    // keys off its own facts rather than the winner-takes-all uiStatus, so
-    // the two slots never fight.
-    //
-    // The working spinner coexists with ONE attention dot, picked by
-    // priority: needs-input (question, orange) > pipeline failure (red) >
-    // unread chat (blue) > unseen pipeline success (blue). Lower-priority
-    // states defer to the dot's tooltip/popover and, for pipeline results,
-    // to the state-colored leading glyph.
     const classicAttentionDot = classicHasSetupLoader
       ? null
       : hasPendingQuestion
         ? 'question'
         : hasPendingToolApproval
           ? 'tool-approval'
-          : pipelineStatus === 'unseen-failure'
-            ? 'pipeline'
-            : hasUnread
-              ? 'unread'
-              : pipelineStatus === 'unseen'
-                ? 'pipeline'
-                : null;
+          : hasWaitingDecision && !isDone
+            ? 'decision'
+            : pipelineStatus === 'unseen-failure'
+              ? 'pipeline'
+              : hasUnread
+                ? 'unread'
+                : pipelineStatus === 'unseen'
+                  ? 'pipeline'
+                  : null;
     const classicUnreadPreviewDot = classicAttentionDot === 'unread';
     const classicToolApprovalDot = classicAttentionDot === 'tool-approval';
+    const classicDecisionDot = classicAttentionDot === 'decision';
     const classicPipelineAttentionDot = classicAttentionDot === 'pipeline';
-    // Leading pipeline glyphs key off the pipeline state alone — done no
-    // longer gates them; the checkmark is only the fallback when nothing
-    // else claims the slot. Unseen results also show the glyph — it names
-    // the source of the trailing severity dot and hosts the pipeline
-    // popover.
     const classicWorkingPipeline = pipelineStatus === 'running';
     const classicPausedPipelineShield = pipelineStatus === 'paused';
     const classicPipelineAttentionGlyph =
       pipelineStatus === 'unseen' || pipelineStatus === 'unseen-failure';
-    // Awaiting plan approval outranks the pipeline glyphs in the leading
-    // slot (chain order below).
     const classicApprovalShield = awaitingApproval;
     const classicQuestionDot = classicAttentionDot === 'question';
-    // A pending question also names the leading slot with the question-mark
-    // glyph — outranked only by the plan-review shield, and outranking the
-    // pipeline glyphs (a turn blocked on the user is more actionable than a
-    // running pipeline). The trailing orange dot keeps carrying the state.
     const classicQuestionGlyph = classicQuestionDot;
     const classicPlanningLabel = awaitingApproval
       ? 'Review plan'
       : pipelineStatus === 'paused'
         ? 'Workflow paused'
         : 'Planning';
-    // The leading slot shows only glyph states (shield, pipeline glyphs,
-    // done check, setup loaders); the working spinner and the attention dots
-    // (question, unread, pipeline results) render at the RIGHT end of the
-    // label line instead. Dot-bearing uiStatuses therefore resolve to the
-    // idle placeholder on the left.
     const classicLeadingUiStatus =
       uiStatus === 'unread' || uiStatus === 'working' ? 'idle' : uiStatus;
-    // Fallback leading subjects: when nothing higher claims the slot
-    // (pipeline glyphs, question, plan shield, planning), the top-priority
-    // remaining subject icon is promoted out of the subtitle. Every subject
-    // is promotable; the full chain is: pipeline paused > pipeline result
-    // (unseen) > pipeline running > question > plan review > planning >
-    // split PR > watchers > scheduled > script > hook > terminal > code
-    // graph > done check. Done is the final fallback — the checkmark only
-    // shows when no other subject is active. The promoted subject's
-    // subtitle badge is suppressed; overlapping lower subjects keep theirs.
-    // The setup lifecycle (Git checkout through setup, not a cloud task's
-    // creation or teardown) promotes the rocket, so a new worktree shows the
-    // final setup row from the click (CAN-6957). The focused status model
-    // keeps no rocket; only its text unifies.
     const classicSetupRocket =
       !focusedStatus && !isTearingDown && isSetupLifecyclePhase(setupPhase);
     const classicLeadingFallback:
@@ -3020,7 +2376,6 @@ function WorktreeRowImpl(
       | 'script'
       | 'hook'
       | 'terminal'
-      | 'graph'
       | null =
       classicApprovalShield ||
       classicQuestionGlyph ||
@@ -3041,15 +2396,11 @@ function WorktreeRowImpl(
                   ? 'hook'
                   : terminalStatus !== undefined
                     ? 'terminal'
-                    : graphBuildStatus === 'building'
-                      ? 'graph'
-                      : null;
+                    : null;
     const classicIndicator = (
       <WorktreeRowPrimaryIndicator
         testIdSuffix={testIdSuffix}
         uiStatus={classicLeadingUiStatus}
-        // Setup-phase loaders render in the trailing slot with the other
-        // spinners; the leading indicator never shows them.
         setupPhase={undefined}
         doneLabel={doneLabel}
         merged={lastKnownPrStatus?.state === 'merged'}
@@ -3057,8 +2408,6 @@ function WorktreeRowImpl(
         layout="classic"
       />
     );
-    // Setup/teardown loaders share the trailing slot and keep priority over
-    // every other trailing status, mirroring the old leading-slot rule.
     const classicSetupStatusTitle = isTearingDown
       ? isArchiving
         ? 'Archiving worktree…'
@@ -3066,15 +2415,6 @@ function WorktreeRowImpl(
       : isRunningSetup && !heldShown
         ? `${setupLabel}…`
         : null;
-    // Right-side status: the working spinner and the attention dot render
-    // at the end of the label line (inside the hover-padding reserve, so
-    // they shift left with the title when the action chips appear and their
-    // hover popovers stay reachable). Every slot shares the action-button
-    // 24px slot (gap-0.5) and the row reserves 28px per hover action button, so the cluster lines up with the
-    // hover action column; the dot keeps the anchor (right-most) slot.
-    // CAN-10389: while the row shows its actions, a progress glyph (setup
-    // loader, spinner, background dot or hourglass) steps aside (sr-only),
-    // so only the actions and the dots that open a preview show.
     const classicGlyphClass =
       actionChipSlot === undefined
         ? 'inline-flex'
@@ -3165,6 +2505,15 @@ function WorktreeRowImpl(
               <Dot tone="attention" />
             </RowStatusBadge>
           )}
+          {classicDecisionDot && (
+            <RowStatusBadge
+              label={WAITING_DECISION_LABEL}
+              className={CLASSIC_TRAILING_DOT_CLASS}
+              testId={withTestIdSuffix('worktree-row-decision', testIdSuffix)}
+            >
+              <Dot tone="attention" />
+            </RowStatusBadge>
+          )}
           {classicUnreadPreviewDot && (
             <RowStatusBadge
               label="Unread messages"
@@ -3186,8 +2535,6 @@ function WorktreeRowImpl(
               host={pipelineHost}
               disclosure={pipelineDisclosure}
             >
-              {/* Failure paints destructive (matching the leading glyph);
-                  a successful unseen run keeps the calm blue. */}
               <Dot
                 tone={pipelineStatus === 'unseen-failure' ? 'danger' : 'unread'}
               />
@@ -3204,7 +2551,6 @@ function WorktreeRowImpl(
       ) : null;
     const classicDragOverlay =
       dragHandleSlot != null && typeof dragHandleSlot !== 'boolean' ? (
-        // Intentionally overlays the visible status indicator and captures its pointer events for dragging.
         <span
           className="absolute inset-0 inline-flex items-center justify-center"
           data-testid={withTestIdSuffix(
@@ -3215,31 +2561,27 @@ function WorktreeRowImpl(
           {dragHandleSlot}
         </span>
       ) : null;
-    // Focused rows carry their whole status in one leading indicator, so the
-    // trailing side is left to the age and the hover actions. Priority:
-    // setup or teardown (loader), needs-you (orange: question > tool approval
-    // > plan review > paused pipeline > split review), an unseen failure
-    // (red), anything else running (loader), unread (blue), idle (grey).
     const focusedNeedsInput: string | null = !focusedStatus
       ? null
       : hasPendingQuestion
         ? 'Question waiting'
         : hasPendingToolApproval
           ? 'Approval needed'
-          : awaitingApproval
-            ? 'Review plan'
-            : pipelineStatus === 'paused'
-              ? 'Workflow paused'
-              : splitStatus === 'review'
-                ? 'Split ready for review'
-                : null;
+          : hasWaitingDecision
+            ? WAITING_DECISION_LABEL
+            : awaitingApproval
+              ? 'Review plan'
+              : pipelineStatus === 'paused'
+                ? 'Workflow paused'
+                : splitStatus === 'review'
+                  ? 'Split ready for review'
+                  : null;
     const focusedRunning =
       isStreaming ||
       uiStatus === 'working' ||
       pipelineStatus === 'running' ||
       splitStatus === 'active' ||
       hookStatusProp === 'running' ||
-      graphBuildStatusProp === 'building' ||
       isCreatingPr;
     const focusedRowStatus:
       | 'needs-input'
@@ -3263,8 +2605,7 @@ function WorktreeRowImpl(
                 ? 'working'
                 : hasUnread || pipelineStatus === 'unseen'
                   ? 'unread'
-                  : // Below unread: a long-running server would hide it.
-                    backgroundTasks > 0
+                  : backgroundTasks > 0
                     ? 'background'
                     : 'idle';
     const focusedLabel =
@@ -3296,8 +2637,6 @@ function WorktreeRowImpl(
       focusedRowStatus === 'working' ||
       focusedRowStatus === 'held' ||
       focusedRowStatus === 'background' ? (
-        // The badge around it names the state. The working ring keeps the
-        // status slot's 12px.
         <AgentStateGlyph
           state={focusedRowStatus}
           backgroundTasks={backgroundTasks}
@@ -3309,9 +2648,6 @@ function WorktreeRowImpl(
       );
     const focusedIndicatorClassName =
       'relative inline-flex h-6 w-6 items-center justify-center rounded-sm';
-    // The row's hover preview card is a focused row's only tooltip, so the
-    // indicator names its state for assistive tech without a tooltip, popover,
-    // or Tab stop of its own.
     const focusedIndicator =
       focusedRowStatus === null ? null : (
         <span
@@ -3326,8 +2662,6 @@ function WorktreeRowImpl(
           {classicDragOverlay}
         </span>
       );
-    // Quiet cloud rows hide their identity subtitle. Retain the second line
-    // only when it carries actual metadata, and keep popovers mounted below.
     const classicHasSubtitle = Boolean(
       worktreeIdentity != null ||
       (!focusedStatus && inlineDepthBadge != null) ||
@@ -3337,7 +2671,6 @@ function WorktreeRowImpl(
       (scriptStatus && classicLeadingFallback !== 'script') ||
       (hookStatus && classicLeadingFallback !== 'hook') ||
       (splitStatus && classicLeadingFallback !== 'split' && !focusedStatus) ||
-      (graphBuildStatus === 'building' && classicLeadingFallback !== 'graph') ||
       (!focusedStatus && runStatusSlot) ||
       (hasIdleWatcherChats && classicLeadingFallback !== 'watchers') ||
       (hasScheduledMessages && classicLeadingFallback !== 'scheduled') ||
@@ -3347,21 +2680,14 @@ function WorktreeRowImpl(
       isRunningSetup ||
       creationFailure !== undefined ||
       queuedRemovalLabel !== null ||
-      (focusedStatus && lastKnownPrStatus !== undefined) ||
       (!focusedStatus &&
         (isDone || classicPrMetadata || isCreatingPr || trailingDiffMetadata)),
     );
-    // The subtitle's PR glyph reflects the PR's actual state, independently
-    // of worktree completion. The pin and age leave while hover actions
-    // appear.
     const focusedPinned = focusedStatus && pinnedToTop;
     const focusedClosed =
       focusedStatus && lastKnownPrStatus?.state === 'closed';
     const focusedMerged =
       focusedStatus && lastKnownPrStatus?.state === 'merged';
-    // A merged row says so on the subtitle, with the age in that glyph's
-    // tooltip, so the title keeps the age's width.
-    const showsTrailingAge = lastActivityAt !== undefined && !focusedMerged;
     const focusedDraft =
       focusedStatus && !focusedMerged && lastKnownPrStatus?.state === 'draft';
     const focusedPrConflicts =
@@ -3369,8 +2695,6 @@ function WorktreeRowImpl(
       !focusedMerged &&
       lastKnownPrStatus?.state === 'open' &&
       lastKnownPrStatus.hasConflicts === true;
-    // A queued PR is still pending the queue's checks, whatever its own CI
-    // says. Conflicts outrank the queue, as in the classic badge.
     const focusedPrQueued =
       focusedStatus &&
       !focusedMerged &&
@@ -3378,8 +2702,6 @@ function WorktreeRowImpl(
       isPrStatusInMergeQueue(lastKnownPrStatus);
     const focusedMergeQueue =
       focusedPrQueued && lastKnownPrStatus?.hasConflicts !== true;
-    // Use the same success rule as the preview, including review blockers
-    // and authoritative CI status when the summary is stale.
     const focusedChecksPassing =
       focusedStatus && prHasSuccessIndicator(lastKnownPrStatus);
     const focusedOpenPr =
@@ -3404,14 +2726,21 @@ function WorktreeRowImpl(
                 : focusedOpenPr
                   ? 'open'
                   : null;
-    // The PR state lives on the subtitle, so the title line keeps only the
-    // pin and the age before the end badges.
-    const hasTrailingMeta =
-      classicTrailingStatus === null && (focusedPinned || showsTrailingAge);
+    const focusedPrBadge =
+      focusedPrKind !== null && lastKnownPrStatus !== undefined ? (
+        <FocusedPrBadge
+          kind={focusedPrKind}
+          pr={lastKnownPrStatus}
+          lastActivityAt={lastActivityAt}
+          testIdSuffix={testIdSuffix}
+        />
+      ) : null;
+    const focusedMetaSpacing = !archiveAfterPin
+      ? 'gap-1.5 pr-0.5'
+      : focusedPrBadge === null
+        ? 'pr-7.5'
+        : 'gap-3 pr-0.5';
     const classicSingleLine = compact && !classicHasSubtitle;
-    // Focused rows give the second line to a live status instead of the
-    // branch. Work in progress shimmers; a split waiting on the user (or
-    // finished) reads still.
     const focusedSubtitleStatus: { text: string; shimmer: boolean } | null =
       !focusedStatus
         ? null
@@ -3452,8 +2781,6 @@ function WorktreeRowImpl(
         } flex items-center gap-1.5 ${touchTarget ? 'min-h-11' : classicSingleLine ? 'min-h-9 pointer-coarse:min-h-11' : ''} ${rowIsDragging ? 'opacity-60' : ''} ${isTearingDownVisual ? 'pointer-events-none' : ''} ${highlightClassName ?? 'fg-secondary hover:bg-subtle has-[[data-row-menu-open]]:bg-subtle'}`}
       >
         <div
-          // Only two-line rows lift the indicator to the title. Keep the
-          // same horizontal slot in compact rows as status icons change.
           className={`flex w-5 shrink-0 ${classicSingleLine ? '' : '-translate-y-2.25'} items-center justify-center ${
             nested ? '-translate-x-3' : ''
           }`}
@@ -3482,12 +2809,6 @@ function WorktreeRowImpl(
               host={pipelineHost}
               disclosure={pipelineDisclosure}
             >
-              {/* The pipeline glyph carries its state in its color — paused
-                  orange (waiting on input), completed green, failed red.
-                  Pipeline states outrank the question/plan glyphs in the
-                  finalized chain. This glyph also hosts the pipeline
-                  popover, which stays mouse-reachable (the leading slot
-                  does not hide on hover). */}
               <span
                 className={`inline-flex h-4 w-4 items-center justify-center ${pipelineGlyphColorClass(pipelineStatus ?? 'paused')}`}
               >
@@ -3502,12 +2823,7 @@ function WorktreeRowImpl(
               host={pipelineHost}
               disclosure={pipelineDisclosure}
             >
-              {/* Explicit glyph: dot-bearing uiStatuses resolve the shared
-                  indicator to the idle placeholder now. */}
               <span
-                // fg-secondary: the pipeline glyph keeps the neutral
-                // sidebar-icon grey in classic rows; the running state
-                // itself carries the activity signal.
                 className="inline-flex h-4 w-4 items-center justify-center fg-secondary"
                 data-testid={withTestIdSuffix(
                   'worktree-row-working-pipeline',
@@ -3528,10 +2844,6 @@ function WorktreeRowImpl(
               )}
               {...unreadBadge}
             >
-              {/* Needs-input orange, matching the plan shield and the
-                  trailing question dot. Hosts the chat-preview popover,
-                  which stays mouse-reachable (the leading slot does not
-                  hide on hover). */}
               <span className="inline-flex h-4 w-4 items-center justify-center fg-warning">
                 <QuestionMarkIcon size="sm" aria-hidden="true" />
               </span>
@@ -3547,8 +2859,6 @@ function WorktreeRowImpl(
               )}
               {...approvalBadge}
             >
-              {/* Explicit shield: uiStatus may have been won by unread /
-                  working, so the shared indicator cannot be reused here. */}
               <span className="inline-flex h-4 w-4 items-center justify-center fg-warning">
                 <PlanMapIcon size="sm" aria-hidden="true" />
               </span>
@@ -3604,9 +2914,6 @@ function WorktreeRowImpl(
               {classicDragOverlay}
             </RowStatusBadge>
           ) : classicLeadingFallback === 'script' ? (
-            // With no script running yet (Git checkout, or a project with no
-            // setup script), the rocket names the setup and explains itself
-            // in the shared tooltip instead of opening an empty script popover.
             <RowStatusBadge
               label={
                 scriptStatus === 'running'
@@ -3657,23 +2964,6 @@ function WorktreeRowImpl(
               </span>
               {classicDragOverlay}
             </RowStatusBadge>
-          ) : classicLeadingFallback === 'graph' ? (
-            <RowStatusBadge
-              label="Updating project graph…"
-              className={CLASSIC_LEADING_GLYPH_CLASS}
-              testId={withTestIdSuffix(
-                'worktree-row-graph-badge',
-                testIdSuffix,
-              )}
-              tooltip={GRAPH_TOOLTIP}
-            >
-              {/* Still: the glyph only shows while the graph builds, and a
-                  pulse in a list of rows is noise. */}
-              <span className="inline-flex h-4 w-4 items-center justify-center">
-                <GraphIcon size="sm" aria-hidden="true" />
-              </span>
-              {classicDragOverlay}
-            </RowStatusBadge>
           ) : (
             <span className="relative inline-flex items-center justify-center">
               {classicIndicator}
@@ -3684,28 +2974,16 @@ function WorktreeRowImpl(
 
         <div
           className={`min-w-0 flex-1 self-center ${isTearingDownVisual || unavailable ? 'opacity-50' : ''} ${
-            // Coarse pointers center the always-visible 44px chip hitbox over
-            // the whole two-line block, so its reserve stays on the wrapper.
-            // The auto-delete badge adds its own 44px.
             COARSE_END_RESERVE[actionChipSlot !== undefined ? 'chip' : 'none'][
               endBadges
             ]
           }`}
         >
-          {/* Fine-pointer hover chips align with the label line only, so the
-              hover padding reserve lives on this row alone — the subtitle
-              keeps its full width instead of truncating under a reserve it
-              never needs. */}
           <div
-            // min-h-5 pins the label line to the status slot's height, so
-            // the row never changes height when the slot appears, empties,
-            // or hides under the hover action chips.
             className={`flex min-h-5 items-center gap-1 ${
               actionChipSlot !== undefined ? actionChipHoverPadding : ''
             }`}
           >
-            {/* Done titles keep the same text color as every other row — the
-                done state is carried by the checkmark, not by dimming. */}
             <p
               title={nativeTitles ? branchName || undefined : undefined}
               data-testid="worktree-row-title"
@@ -3713,12 +2991,6 @@ function WorktreeRowImpl(
             >
               {branchLabel}
             </p>
-            {/* The pin is persistent metadata like the shared badge, so it
-                takes the same lane, first in line: a pinned idle row shows it
-                where the ••• appears, and a shared or busy row steps it left
-                of the share glyph and the spinner/dot. It fades with the
-                row's hover reveal, so it never sits under the actions.
-                Focused rows draw their pin beside the age instead. */}
             {pinnedToTop && !focusedStatus && (
               <SidebarPinnedBadge
                 testId={withTestIdSuffix(
@@ -3729,70 +3001,43 @@ function WorktreeRowImpl(
                 className="group-data-[worktree-single-line=true]:mr-0.5"
               />
             )}
-            {/* Last element before the status cluster, so an idle row lands
-                it exactly where the ••• appears and a busy row sits it just
-                left of the spinner/dot. The coarse reserve already lives on
-                the wrapper above and the fine-pointer reserve lives on the
-                label line (`actionChipHoverPadding`), so no extra reserve is
-                needed here. */}
             {!focusedStatus && sharedTitleBadge}
-            {hasTrailingMeta && (
-              <span
-                className={`ml-auto inline-flex h-5 shrink-0 items-center gap-1.5 group-data-[worktree-single-line=true]:mr-0.5 ${
-                  actionChipSlot !== undefined
-                    ? 'group-hover/sidebar-item:hidden group-focus-within/sidebar-item:hidden pointer-coarse:hidden'
-                    : ''
-                }`}
-                data-testid={withTestIdSuffix(
-                  'worktree-row-trailing-meta',
-                  testIdSuffix,
-                )}
-              >
-                {/* Pinned sits last, beside the age, so its center lands on
-                    the hover Pin button's icon while the age sits under
-                    Archive's. */}
-                {focusedPinned && (
-                  <span
-                    className={`${TRAILING_GLYPH_SLOT_CLASS} fg-secondary ${
-                      !showsTrailingAge ? 'pr-0.5' : ''
-                    }`}
-                    role="img"
-                    aria-label="Pinned"
-                    data-testid={withTestIdSuffix(
-                      'worktree-row-pinned',
-                      testIdSuffix,
-                    )}
-                  >
-                    <PinFilledIcon size={16} />
-                  </span>
-                )}
-                {showsTrailingAge && lastActivityAt !== undefined && (
-                  <SidebarRowAge
-                    lastActivityAt={lastActivityAt}
-                    hidesForActions={false}
-                    testId={withTestIdSuffix('worktree-row-age', testIdSuffix)}
-                  />
-                )}
-              </span>
-            )}
-            {/* Status cluster, rendered only while occupied: each chat-state
-                badge keeps a h-5 w-5 footprint whose height matches the
-                title's 20px line, so row height and the title↔subtitle gap
-                never shift between states — while an empty slot never steals
-                title width. The cluster grows leftward as states stack; the
-                right-most badge's center lines up with the hover action
-                buttons (row px-1.5 + w-5/2 = right-1 + w-6/2 = 16px from
-                the row edge). */}
+            {classicTrailingStatus === null &&
+              (focusedPinned || focusedPrBadge !== null) && (
+                <span
+                  className={`ml-auto inline-flex h-5 shrink-0 items-center group-data-[worktree-single-line=true]:mr-0.5 ${focusedMetaSpacing} ${
+                    actionChipSlot !== undefined
+                      ? `pointer-fine:group-hover/sidebar-item:hidden pointer-fine:group-focus-within/sidebar-item:hidden ${focusedPrBadge === null ? 'pointer-coarse:hidden' : ''}`
+                      : ''
+                  }`}
+                  data-testid={withTestIdSuffix(
+                    'worktree-row-trailing-meta',
+                    testIdSuffix,
+                  )}
+                >
+                  {!archiveAfterPin && focusedPrBadge}
+                  {focusedPinned && (
+                    <span
+                      className={`${TRAILING_GLYPH_SLOT_CLASS} fg-secondary ${
+                        actionChipSlot !== undefined
+                          ? 'pointer-coarse:hidden'
+                          : ''
+                      }`}
+                      role="img"
+                      aria-label="Pinned"
+                      data-testid={withTestIdSuffix(
+                        'worktree-row-pinned',
+                        testIdSuffix,
+                      )}
+                    >
+                      <PinFilledIcon size={16} />
+                    </span>
+                  )}
+                  {archiveAfterPin && focusedPrBadge}
+                </span>
+              )}
             {classicTrailingStatus !== null && (
               <span
-                // The cluster stays visible while the row is hovered or
-                // focused: the label line's chip reserve insets this last
-                // flex child, so the badges slide left and sit beside the
-                // revealed action buttons instead of hiding under them. The
-                // title pays the badge width on top of the chip reserve —
-                // status visibility wins over those extra characters.
-                // A one-line row centers its buttons 4px from the edge, so
-                // its status sits 2px further in to stay under their icons.
                 className="inline-flex h-5 shrink-0 items-center justify-end gap-0.5 -mr-0.5 group-data-[worktree-single-line=true]:mr-0"
                 data-testid={withTestIdSuffix(
                   'worktree-row-trailing-slot',
@@ -3813,10 +3058,6 @@ function WorktreeRowImpl(
                 {trailingIconSlot}
               </span>
             )}
-            {/* The end badges (the Bot mark and the auto-delete badge) sit
-                at the row's end, where the last hover button usually does;
-                last in the line, this shifts all of its content (status
-                included) and its hover reserve their width in. */}
             {endBadges !== 'none' && (
               <span
                 aria-hidden="true"
@@ -3832,37 +3073,26 @@ function WorktreeRowImpl(
               'worktree-row-subtitle',
               testIdSuffix,
             )}
-            // Hidden through the root's single-line mark, like the action
-            // chip's placement.
             className="relative mt-0.5 flex h-4 min-w-0 items-center gap-1.5 text-2xs font-normal leading-4 fg-tertiary group-data-[worktree-single-line=true]:hidden"
           >
-            {/* No overflow-hidden here: the text child truncates on its own,
-                and clipping would cut the warning button's hover background
-                (its click padding extends 2px past the track via -m-0.5). */}
             <span className="flex min-w-0 flex-1 items-center gap-1.5 whitespace-nowrap">
               {showHealthWarning &&
                 withStatusTooltip(
                   healthIssue?.reason ?? 'Worktree issue',
-                  <ControlButton
-                    type="button"
+                  <Button
+                    variant="ghost"
+                    size="2xs"
+                    iconOnly
+                    ink="warning"
+                    touchArea="contained"
+                    className="-m-1"
                     onClick={onWarningClick}
-                    // fg-warning: the fallback triangle must still read as a
-                    // warning instead of blending into the fg-tertiary subtitle.
-                    // -m-0.5 cancels the click padding visually, so the glyph
-                    // sits exactly in the shared subtitle icon column with the
-                    // plain-span badges (terminal, script, hook, …).
-                    presentation="worktree-health-warning"
                     aria-label="Worktree issue - click for details"
                   >
                     <WarningIcon size="xs" />
-                  </ControlButton>,
+                  </Button>,
                 )}
 
-              {/* Subject badges: one glyph per subsystem, tinted by its
-                  collapsed state (running neutral, unseen blue, failed red).
-                  Badges co-exist so overlapping subjects all stay visible;
-                  hover popovers / tooltips enumerate the per-run detail.
-                  Pipeline state stays in the leading slot + trailing dot. */}
               {terminalStatus && classicLeadingFallback !== 'terminal' && (
                 <RowStatusBadge
                   label={terminalStatusAriaLabel(terminalStatus)}
@@ -3929,21 +3159,6 @@ function WorktreeRowImpl(
                   </RowStatusBadge>
                 )}
 
-              {graphBuildStatus === 'building' &&
-                classicLeadingFallback !== 'graph' && (
-                  <RowStatusBadge
-                    label="Updating project graph…"
-                    className={`shrink-0 rounded-sm ${SUBTITLE_BADGE_HIT_AREA}`}
-                    testId={withTestIdSuffix(
-                      'worktree-row-graph-badge',
-                      testIdSuffix,
-                    )}
-                    tooltip={GRAPH_TOOLTIP}
-                  >
-                    <GraphIcon size={12} />
-                  </RowStatusBadge>
-                )}
-
               {!focusedStatus && runStatusSlot}
               {hasIdleWatcherChats && classicLeadingFallback !== 'watchers' && (
                 <RowStatusBadge
@@ -3983,14 +3198,7 @@ function WorktreeRowImpl(
                     <LoadingSpinner tone="accent" />
                   </span>,
                 )}
-              {/* With a PR glyph after it, the text takes only its own width
-                  so the glyph follows the line changes; it still truncates
-                  first when the line runs out. */}
-              <span
-                className={`block min-w-0 truncate-fade ${
-                  focusedPrKind === null ? 'flex-1' : ''
-                }`}
-              >
+              <span className="block min-w-0 flex-1 truncate-fade focus-rings-inset">
                 {creationFailure ? (
                   <span className="inline-flex min-w-0 max-w-full items-center gap-2">
                     <Tooltip
@@ -4004,7 +3212,7 @@ function WorktreeRowImpl(
                       <span
                         tabIndex={0}
                         role="status"
-                        className="min-w-0 truncate-fade fg-secondary"
+                        className="focus-ring min-w-0 truncate-fade rounded-sm fg-secondary"
                         data-testid={withTestIdSuffix(
                           'worktree-row-creation-failure',
                           testIdSuffix,
@@ -4022,7 +3230,6 @@ function WorktreeRowImpl(
                           testIdSuffix,
                         )}
                         onClick={(event): void => {
-                          // The row opens the task; this only retries it.
                           event.stopPropagation();
                           creationFailure.onRetry?.();
                         }}
@@ -4039,7 +3246,6 @@ function WorktreeRowImpl(
                           testIdSuffix,
                         )}
                         onClick={(event): void => {
-                          // The row opens the task; this only discards it.
                           event.stopPropagation();
                           creationFailure.onDiscard?.();
                         }}
@@ -4116,7 +3322,6 @@ function WorktreeRowImpl(
                     )}
                     {!isTearingDown && isRunningSetup && (
                       <>
-                        {/* A cloud task being created has no branch before it. */}
                         {((worktreeIdentity !== null &&
                           worktreeIdentity !== undefined) ||
                           splitStatusMessage ||
@@ -4167,14 +3372,6 @@ function WorktreeRowImpl(
                             <span className="px-1" aria-hidden="true">
                               ·
                             </span>
-                            {/* The merge spinner shares one flex line with the PR
-                            label so it is cross-axis centered against the
-                            text. Left as a standalone inline box it would
-                            instead baseline-align, and LoadingSpinner's
-                            inline-grid reports its baseline from the first row
-                            of dots, dropping the spinner ~7px below the label.
-                            The `Creating` indicator below already groups this
-                            way, which is why only merging looked low. */}
                             <span className="inline-flex h-4 items-center gap-1 align-bottom">
                               {classicPrMetadata}
                               {prMergingSlot !== undefined &&
@@ -4214,14 +3411,6 @@ function WorktreeRowImpl(
                   </>
                 )}
               </span>
-              {focusedPrKind !== null && lastKnownPrStatus !== undefined && (
-                <FocusedPrBadge
-                  kind={focusedPrKind}
-                  pr={lastKnownPrStatus}
-                  lastActivityAt={lastActivityAt}
-                  testIdSuffix={testIdSuffix}
-                />
-              )}
             </span>
 
             {!focusedStatus && trailingDiffMetadata}
@@ -4232,11 +3421,6 @@ function WorktreeRowImpl(
         <WorktreeRowChipBesideBadge.Provider value={endBadges}>
           {actionChipSlot}
         </WorktreeRowChipBesideBadge.Provider>
-        {/* The Bot mark and persistent removal intent at the row's end, at
-            the action chip's inset; the chip sits left of them. They never
-            move between rest and hover (CAN-10133), so a click aimed at one
-            never lands on another action, and the age and status rest right
-            beside them with no gap (CAN-10416). */}
         {endBadges !== 'none' && (
           <span className="absolute right-0.5 top-[calc(50%-0.5625rem)] flex -translate-y-1/2 items-center group-data-[worktree-single-line=true]:right-1 group-data-[worktree-single-line=true]:top-1/2 pointer-coarse:top-1/2">
             {creatorSlot != null && (
@@ -4281,8 +3465,6 @@ function WorktreeRowImpl(
       className={`group group/sidebar-item relative ${showsDragCursor ? (rowIsDragging ? 'pointer-fine:cursor-grabbing' : 'cursor-default pointer-fine:hover:cursor-grab') : onDragPointerDown ? 'cursor-default touch-none select-none' : nonSortableInteraction ? 'cursor-default select-none' : onClick ? 'cursor-pointer' : 'cursor-default'} rounded-md transition-colors px-2 py-1.5 flex items-start gap-2 w-full min-w-0 ${touchTarget ? 'min-h-11' : ''} ${rowIsDragging ? 'opacity-60' : ''} ${isTearingDownVisual ? 'pointer-events-none' : ''} ${highlightClassName !== null ? highlightClassName : 'fg-primary/80 hover:bg-subtle has-[[data-row-menu-open]]:bg-subtle'}`}
     >
       <div
-        // -translate-y centers the indicator on the label line instead of
-        // the two-line block: half the subtitle block (mt-0.5 + h-4) / 2.
         className={`flex shrink-0 self-center -translate-y-2.25 items-center justify-center h-4 w-4 ${nested ? '-translate-x-3' : ''} ${
           isTearingDownVisual ? 'opacity-50' : ''
         }`}
@@ -4304,12 +3486,6 @@ function WorktreeRowImpl(
 
       <div
         className={`min-w-0 flex-1 ${isTearingDownVisual ? 'opacity-50' : ''} ${
-          // Reserve the 28px status footprint only when the right rail has a
-          // visible dot, loader, or control. Idle rows use the full resting
-          // width. Persistent actions keep their footprint; hover-revealed
-          // actions reserve it only while revealed.
-          // Coarse pointers always reserve 48px when an action exists:
-          // 4px right inset + 44px action target.
           actionChipSlot !== undefined
             ? `${
                 hasAlwaysVisibleActionChip
@@ -4321,32 +3497,25 @@ function WorktreeRowImpl(
               : ''
         }`}
       >
-        {/* A creator row tops this line up to the hover reserve at rest,
-            so the creator badge holds still when the wrapper's padding
-            grows on hover (CAN-10133). */}
         <div className={`flex items-center gap-1 ${creatorTitleLineReserve}`}>
           <p
             title={nativeTitles ? branchName || undefined : undefined}
             data-testid="worktree-row-title"
-            className={`${REPLAY_MASK_CLASS} min-w-0 flex-1 truncate-fade text-s leading-snug ${
-              // Selection changes ink, never weight: weight would
-              // re-wrap the title (DESIGN typography).
-              `${
-                isDone
-                  ? 'font-medium'
+            className={`${REPLAY_MASK_CLASS} min-w-0 flex-1 truncate-fade text-s leading-snug ${`${
+              isDone
+                ? 'font-medium'
+                : hasUnread || awaitingApproval
+                  ? 'font-semibold'
+                  : 'font-normal'
+            } ${
+              selected
+                ? 'fg-primary'
+                : isDone
+                  ? 'fg-primary/80 opacity-70'
                   : hasUnread || awaitingApproval
-                    ? 'font-semibold'
-                    : 'font-normal'
-              } ${
-                selected
-                  ? 'fg-primary'
-                  : isDone
-                    ? 'fg-primary/80 opacity-70'
-                    : hasUnread || awaitingApproval
-                      ? 'fg-primary'
-                      : 'fg-primary/80'
-              }`
-            }`}
+                    ? 'fg-primary'
+                    : 'fg-primary/80'
+            }`}`}
           >
             {branchLabel}
           </p>
@@ -4368,7 +3537,7 @@ function WorktreeRowImpl(
         >
           <span className="flex min-w-0 flex-1 items-center gap-1.5">
             <span
-              className="block min-w-0 truncate-fade"
+              className="block min-w-0 truncate-fade focus-rings-inset"
               title={nativeTitles ? nativeSubtitleTitle : undefined}
             >
               {subtitleContent}
@@ -4398,8 +3567,6 @@ function WorktreeRowImpl(
 
       {renderRightStatusIndicator && (
         <span
-          // top-[calc(...)] centers the rail on the label line: the label's
-          // center sits half the subtitle block (0.5625rem) above row center.
           className={`pointer-events-auto absolute right-1 top-[calc(50%-0.5625rem)] inline-flex h-6 w-6 -translate-y-1/2 items-center justify-center ${
             isRightStatusFocused
               ? 'z-10 opacity-100'
@@ -4449,7 +3616,6 @@ function WorktreeRowPreviewLine({
   label: string;
   detail?: string;
   testId: string;
-  /** The label is a user-authored project or branch name. */
   maskLabel?: boolean;
   wrapLabel?: boolean;
   iconColorClass?: string;
@@ -4465,8 +3631,6 @@ function WorktreeRowPreviewLine({
         >
           {label}
         </span>
-        {/* A status line, not an identifier: it wraps rather than hide the
-            end of the queue phase. */}
         {detail && (
           <span className="break-words text-2xs leading-4 fg-tertiary">
             {detail}
@@ -4477,18 +3641,16 @@ function WorktreeRowPreviewLine({
   );
 }
 
-/** Every active row fact, including subjects hidden by its icon priority. */
 function WorktreeRowPreviewIndicators({
   row,
 }: {
   row: WorktreeRowProps;
 }): JSX.Element | null {
   const focused = row.statusModel === 'focused';
-  // Keep each fact's glyph on the same token as its sidebar indicator,
-  // including facts hidden there by the leading indicator's priority.
   const iconColors: Readonly<Record<string, string>> = {
     question: SIDEBAR_INDICATOR_COLORS.warning,
     approval: SIDEBAR_INDICATOR_COLORS.warning,
+    decision: SIDEBAR_INDICATOR_COLORS.warning,
     plan: focused
       ? SIDEBAR_INDICATOR_COLORS.warning
       : SIDEBAR_INDICATOR_COLORS.blue,
@@ -4531,6 +3693,8 @@ function WorktreeRowPreviewIndicators({
     add('question', 'Question waiting', <QuestionMarkIcon size={14} />);
   if (row.hasPendingToolApproval)
     add('approval', 'Approval needed', <PlanMapIcon size="sm" />);
+  if (row.hasWaitingDecision)
+    add('decision', WAITING_DECISION_LABEL, <RaisedHandIcon size="sm" />);
   if (row.awaitingApproval)
     add('plan', 'Review plan', <PlanMapIcon size="sm" />);
   else if (row.uiStatus === 'planning' && row.pipelineStatus !== 'paused')
@@ -4538,7 +3702,6 @@ function WorktreeRowPreviewIndicators({
   const setupPhase = presentedSetupPhase(row.setupPhase, row.healthIssue);
   if (setupPhase && setupPhase !== 'idle') {
     const labels: Record<Exclude<WorktreeSetupPhase, 'idle'>, string> = {
-      // One setup state from Git checkout through setup (CAN-6957).
       'git-pending': 'Running setup',
       'running-setup': 'Running setup',
       'running-teardown': 'Running teardown',
@@ -4569,8 +3732,6 @@ function WorktreeRowPreviewIndicators({
     add('scripts', scriptStatusAriaLabel(), <RocketLaunchIcon size={14} />);
   if (row.hookStatus)
     add('hooks', hookStatusAriaLabel(), <HookIcon size={14} />);
-  if (row.graphBuildStatus)
-    add('graph', 'Updating project graph', <GraphIcon size={14} />);
   if (row.splitStatus)
     add(
       'split',
@@ -4630,11 +3791,6 @@ function WorktreeRowPreviewIndicators({
   );
 }
 
-/**
- * The hover preview card's content: the full title with its age and unread
- * dot, the line changes under it, a divider, then one line each for the project, the
- * branch, the branch it was created from, and the pull request.
- */
 function WorktreeRowPreviewCard({
   title,
   branchName,
@@ -4699,9 +3855,6 @@ function WorktreeRowPreviewCard({
           >
             {title}
           </span>
-          {/* The worktree's uncommitted line changes, on their own line so
-              a long title keeps the card's width, in full (the card has the
-              room the row's condensed badge lacks). */}
           {hasChanges && (
             <GroupedDiffStats
               insertions={insertions}
@@ -4716,9 +3869,6 @@ function WorktreeRowPreviewCard({
           </span>
         )}
       </div>
-      {/* Sets the title apart from the details under it: one device pixel
-          in the quietest line role, inset with the text like the other
-          popover dividers. */}
       {(projectName || branch || (pr && PrIcon && prText)) && (
         <div
           aria-hidden="true"
@@ -4742,7 +3892,6 @@ function WorktreeRowPreviewCard({
           maskLabel
         />
       )}
-      {/* The branch it was created from, its own line under the fork. */}
       {base && base !== branch && (
         <WorktreeRowPreviewLine
           icon={<GitForkIcon size={14} />}
@@ -4807,19 +3956,11 @@ function WorktreeRowWithPreview(
   props: WorktreeRowProps,
   ref: ForwardedRef<HTMLDivElement>,
 ): JSX.Element {
-  // The card stays up while the pointer is on the row's own controls (Pin,
-  // Archive show their tooltips beside it). Pressing the row, which can open
-  // its menu, hides the card until the pointer leaves the row, so it never
-  // stacks over a menu. While the row's menu is open the card stays hidden
-  // even when the pointer comes back over the row.
   const [pressed, setPressed] = useState(false);
   const [menuActive, setMenuActive] = useState(false);
   const wrapperRef = useRef<HTMLDivElement | null>(null);
   const { hoverPreview } = props;
   const hasPreview = hoverPreview !== undefined;
-  // The menu's open state lives in the chip, which the host may re-render
-  // without re-rendering the row: read it after every commit, and watch the
-  // chip for changes made from inside it.
   useLayoutEffect(() => {
     const node = wrapperRef.current;
     setMenuActive(node?.querySelector('[data-row-menu-active]') != null);
@@ -4838,11 +3979,6 @@ function WorktreeRowWithPreview(
     });
     return (): void => observer.disconnect();
   }, [hasPreview]);
-  // Hosts may make the row's `SidebarRowFrame` focusable, outside the card's
-  // own trigger, so keyboard focus on that frame opens the card after the
-  // hover delay. Only a focusable frame receives `focus`, so a frame that
-  // gains or loses its tabIndex after mount (web, during removal) needs no
-  // re-wiring.
   const [frameFocused, setFrameFocused] = useState(false);
   useEffect(() => {
     const frame = wrapperRef.current?.closest<HTMLElement>(
@@ -4872,8 +4008,6 @@ function WorktreeRowWithPreview(
     };
   }, [hasPreview]);
   if (!hoverPreview) return <WorktreeRowBase {...props} ref={ref} />;
-  // A status badge's own popover replaces the card: hosts mount a slot only
-  // while its popover is open (web renders null while closed).
   const badgePopoverOpen = [
     props.pipelinePopoverSlot,
     props.terminalPopoverSlot,
@@ -4911,15 +4045,9 @@ function WorktreeRowWithPreview(
       suppressed={pressed || menuActive || badgePopoverOpen}
       preferRightPlacement
       rightPlacementAlign="start"
-      // The pointer can move onto the card to select and copy its text;
-      // Enter on the row still opens the row.
       interactive
-      // Selecting the card's text must not drag, open, or open the menu of
-      // the row the card is portaled out of.
       containEvents
       openOnTriggerKey={false}
-      // The row's right-click menu's corners and shadow: the card and the
-      // menu are the two surfaces that sit beside a row.
       {...PREVIEW_CARD_SURFACE}
       surfaceClassName="max-h-[calc(100vh-2rem)] overflow-y-auto"
       triggerWrapperClassName="w-full min-w-0 align-top"

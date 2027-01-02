@@ -10,9 +10,14 @@ import {
   type AgentProviderType,
   type AutomationAction,
   type AutomationFailureReason,
+  type ChatSendMessageRequest,
   type ProjectOwnerContext,
   type ScheduledActivity,
 } from '@canopy/desktop-shared/types';
+import type {
+  PipelineAgentAuthor,
+  PipelineTurnOrigin,
+} from '@canopy/execution-engine/types/pipeline';
 import type { ModelHarness } from '@canopy/execution-engine/types/model-harnesses';
 import type {
   AgentSendFixedIds,
@@ -27,15 +32,14 @@ import {
   unionStoredBotModeOrigins,
   type StoredBotModeOrigins,
 } from '@canopy/protocol/bots/bot-mode-origins';
+import { isPersonsSchedule, type MadeSchedule } from './schedule-maker';
 import { scheduleRunAgentAuthor } from './workflow-schedules';
 
 type AutomationSendCaller = Extract<TrustedSendCaller, { kind: 'pipeline' }>;
 
-/** Run history text when the automation's owner cannot reach its target. */
 export const AUTOMATION_OWNER_MISMATCH_MESSAGE =
   'This workflow can no longer reach that chat. Edit this workflow and pick another destination.';
 
-/** A run refused for a known cause the Runs list can point to a fix for. */
 export class AutomationRunFailure extends Error {
   constructor(
     message: string,
@@ -46,30 +50,82 @@ export class AutomationRunFailure extends Error {
   }
 }
 
-/** Run history text for a Work Entry that is gone, as the native Cowork send said it. */
 export const AUTOMATION_WORK_ENTRY_UNAVAILABLE_MESSAGE =
   'The selected work entry is no longer available. Choose another work entry and try again.';
 
-/** Run history text for a refusal no automation produced before the shared port. */
 export const AUTOMATION_SEND_REFUSED_MESSAGE =
   'The workflow could not send its message.';
 
-/**
- * The trusted caller for an automation's own send (CAN-4549). Owner: the
- * automation's bound context when background contexts are on and it is set,
- * otherwise the target project's saved owner; Personal for an Orchestrator
- * target. An unknown owner refuses with the owner-mismatch text. Agent
- * admission (D11) is not applied yet, so `agentOrigin` stays unset. The send
- * carries the schedule author's Bot mode origins, as its run would, plus a
- * Bot's Run now's (CAN-10162 R3 f).
- */
+export interface AgentRunNow {
+  readonly botModeOrigins?: StoredBotModeOrigins;
+  readonly starterRecorded?: true;
+  readonly turnOrigin?: PipelineTurnOrigin;
+}
+
+function provesNoBot(
+  agent: Pick<AgentRunNow, 'botModeOrigins' | 'starterRecorded'> | undefined,
+): boolean {
+  return agent?.botModeOrigins !== undefined && agent.starterRecorded === true;
+}
+
+type RunBotRecord = Pick<
+  ChatSendMessageRequest,
+  'botModeOrigins' | 'botModeOriginsUnrecorded'
+>;
+
+export function agentRunBotRecord(
+  author: PipelineAgentAuthor | undefined,
+  agentRunNow?: AgentRunNow,
+): RunBotRecord {
+  const botModeOrigins = unionStoredBotModeOrigins(
+    authorBotModeOrigins(author),
+    agentRunNow?.botModeOrigins,
+  );
+  if (botModeOrigins === undefined) return {};
+  const checked =
+    provesNoBot(author) &&
+    (agentRunNow === undefined || provesNoBot(agentRunNow));
+  return checked || botModeOrigins.length > 0
+    ? { botModeOrigins }
+    : { botModeOriginsUnrecorded: true };
+}
+
+export function isScheduleStarterProven(
+  activity: MadeSchedule,
+  agentRunNow?: AgentRunNow,
+): boolean {
+  const author = scheduleRunAgentAuthor(activity);
+  return (
+    (author === undefined
+      ? isPersonsSchedule(activity)
+      : provesNoBot(author)) &&
+    (agentRunNow === undefined || provesNoBot(agentRunNow))
+  );
+}
+
+export function scheduleRunBotRecord(
+  activity: MadeSchedule,
+  agentRunNow?: AgentRunNow,
+): RunBotRecord {
+  const record = agentRunBotRecord(
+    scheduleRunAgentAuthor(activity),
+    agentRunNow,
+  );
+  if (record.botModeOrigins !== undefined) return record;
+  if (isScheduleStarterProven(activity, agentRunNow))
+    return { botModeOrigins: [] };
+  return Object.keys(record).length === 0 &&
+    agentRunNow &&
+    activity.agentScheduledSend
+    ? { botModeOriginsUnrecorded: true }
+    : record;
+}
+
 export async function automationSendCaller(
-  activity: Pick<
-    ScheduledActivity,
-    'id' | 'name' | 'executionContext' | 'action' | 'agentAuthor'
-  >,
+  activity: MadeSchedule &
+    Pick<ScheduledActivity, 'id' | 'name' | 'executionContext'>,
   target: { projectId: string; worktreeId?: string },
-  runNowBotModeOrigins?: StoredBotModeOrigins,
+  agentRunNow?: AgentRunNow,
 ): Promise<AutomationSendCaller> {
   return {
     kind: 'pipeline',
@@ -78,10 +134,8 @@ export async function automationSendCaller(
       automationId: activity.id,
       automationName: activity.name,
       owner: await automationSendOwner(activity.executionContext, target),
-      botModeOrigins: unionStoredBotModeOrigins(
-        authorBotModeOrigins(scheduleRunAgentAuthor(activity)),
-        runNowBotModeOrigins,
-      ),
+      botModeOrigins: scheduleRunBotRecord(activity, agentRunNow)
+        .botModeOrigins,
     },
   };
 }
@@ -93,25 +147,20 @@ async function automationSendOwner(
   const bound = backgroundExecutionContextEnabled()
     ? executionContext
     : undefined;
-  // A bound context is not second-guessed: a target outside it reads as an
-  // owner mismatch when the send is authorized.
   const owner =
     bound !== undefined
       ? pipelineHostCallerOwner(bound)
       : await resolveProjectSavedOwner(target);
-  // Not access_removed: the resolver also returns unknown when it fails.
   if (owner.kind === 'unknown')
     throw new Error(AUTOMATION_OWNER_MISMATCH_MESSAGE);
   return owner.kind === 'none' ? { kind: 'personal' } : owner;
 }
 
-// Fixed, so an automation run's IDs are the same in every build.
 const AUTOMATION_SEND_NAMESPACE = Buffer.from(
   '6f1d8a52c3b94e07a5d2e4b19c7f3a60',
   'hex',
 );
 
-/** An RFC 4122 version-5 UUID of `name` in the automation send namespace. */
 function automationSendUuid(name: string): string {
   const bytes = createHash('sha1')
     .update(AUTOMATION_SEND_NAMESPACE)
@@ -124,16 +173,14 @@ function automationSendUuid(name: string): string {
   return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
 }
 
-/**
- * Deterministic per-run IDs, so a resend within the same run finds its
- * receipt; a new run is a new message. A session send keeps today's message
- * ID (`automation-<runId>`, or `runId` for OpenCode, which needs a UUID).
- */
 export function automationSendIds(
   runId: string,
   kind: 'session' | 'create',
   harness: ModelHarness | AgentProviderType | undefined,
-): AgentSendFixedIds & { taskId: string } {
+): AgentSendFixedIds &
+  Required<Pick<AgentSendFixedIds, 'tabId' | 'createTabCommandId'>> & {
+    taskId: string;
+  } {
   const id = (purpose: string): string =>
     automationSendUuid(`${runId}\n${kind}\n${purpose}`);
   return {
@@ -158,11 +205,6 @@ const OWNER_MISMATCH_CODES: ReadonlySet<AgentSendRefusalCode> =
     'authorization_conflict',
   ]);
 
-/**
- * Run history text for a port refusal. The service checks that its target
- * exists before dispatch, so a missing target here means the automation's
- * owner cannot reach it. Other refusals keep their name-free reason.
- */
 export function automationRefusalError(
   _action: AutomationAction['type'],
   refusal: { code: AgentSendRefusalCode; message: string },
@@ -178,14 +220,6 @@ export function automationRefusalError(
     : new Error(message);
 }
 
-/**
- * D4: sends a person or agent composed for later keep the native path. That
- * is usage-limit resumes, composer, Orchestrator and agent scheduled sends,
- * and the Home composer's deferred `scheduled_task` prompt. A session prompt
- * saved against a legacy standalone chat project also stays: the shared port
- * resolves only indexed projects. A person's scheduled send keeps this path
- * only until it converts to a pipeline (CAN-5479).
- */
 export function staysNativeAutomationSend(
   activity: Pick<ScheduledActivity, 'action' | 'agentScheduledSend'>,
 ): boolean {
@@ -201,10 +235,6 @@ export function staysNativeAutomationSend(
   return false;
 }
 
-/**
- * Dispatch one canonical action for an automation and return its receipt,
- * or throw `automationRefusalError`. Anything else rethrows unchanged.
- */
 export async function dispatchAutomationAction(
   action: ProjectAction | BotAction,
   caller: AutomationSendCaller,
@@ -232,10 +262,6 @@ export async function dispatchAutomationAction(
   return receipt;
 }
 
-/**
- * An automation's own task or chat creation with its first message
- * (CAN-5379, CAN-5380): the creation receipt, whose input is the run's message.
- */
 export async function dispatchAutomationCreation(
   action:
     | Extract<

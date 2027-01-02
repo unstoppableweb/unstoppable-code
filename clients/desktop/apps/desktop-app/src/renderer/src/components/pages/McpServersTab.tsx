@@ -26,6 +26,7 @@ import {
   sameHeaders,
   clearDeviceSignIns,
   keepsStoredSecrets,
+  moveMcpServerRefs,
 } from '../mcp/mcpManagementOperations';
 import {
   isStoredSecretValue,
@@ -62,7 +63,6 @@ import {
   type CreatedCustomItem,
 } from '@canopy/ui-app/capability';
 import { extractIpcErrorMessage } from '@/lib/errors';
-import { pointRefsAt } from '@/lib/mcpServerRefs';
 import {
   presentMcpRewriteFailure,
   type McpRewriteFailure,
@@ -152,21 +152,12 @@ import {
   TerminalIcon as AppCatalogTerminalIcon,
 } from '@canopy/ui-shared/icons/AppIcons';
 
-// ---------------------------------------------------------------------------
-// OAuth helpers
-// ---------------------------------------------------------------------------
-
 interface OAuthFormState {
   enabled: boolean;
   advancedOpen: boolean;
   usePkce: boolean;
   clientId: string;
   callbackPort?: number;
-  /**
-   * The pinned port came from a curated catalog entry, so the redirect URI is
-   * the vendor's to define. Never set from user input: a hand-authored port
-   * keeps Canopy's own redirect shape, which is what its provider has on file.
-   */
   vendorRegisteredRedirect?: boolean;
   authorizationUrl: string;
   tokenUrl: string;
@@ -213,7 +204,6 @@ export function oauthFromDefinition(
   };
 }
 
-/** Build an OAuth form from a curated entry's non-secret hint subset. */
 export function oauthFromCuratedHints(
   entry: CuratedMcpServerEntry,
 ): OAuthFormState {
@@ -253,7 +243,6 @@ export function oauthFromCuratedHints(
   };
 }
 
-/** Extract the non-secret curated metadata persisted on a server definition. */
 export function curatedMetadataFromEntry(
   entry: CuratedMcpServerEntry,
 ): McpServerCuratedMetadata {
@@ -271,7 +260,6 @@ export function curatedMetadataFromEntry(
   };
 }
 
-/** Curated catalog metadata is valid only for HTTP server definitions. */
 export function curatedMetadataForServerType(
   serverType: McpServerDataView['definition']['type'],
   curated: McpServerCuratedMetadata | undefined,
@@ -347,8 +335,6 @@ export function validateOAuthForm(form: OAuthFormState): OAuthValidationResult {
     ...(form.callbackPort !== undefined
       ? { callbackPort: form.callbackPort }
       : {}),
-    // Persisted so the redirect shape survives a reload. Only a curated entry
-    // sets it; a port the user typed keeps Canopy's own shape.
     ...(form.vendorRegisteredRedirect === true &&
     form.callbackPort !== undefined
       ? { vendorRegisteredRedirect: true }
@@ -432,30 +418,24 @@ function McpScopeControl({
       aria-label="Scope"
       data-testid="mcp-server-scope"
     >
-      {options.map(
-        (option): JSX.Element => (
-          <Button
-            variant={value === option.scope ? 'primary' : 'ghost'}
-            size="compact"
-            key={option.scope}
-            role="radio"
-            aria-checked={value === option.scope}
-            disabled={option.scope === 'cloud' && cloudDisabled}
-            onClick={(): void => onChange(option.scope)}
-            data-testid={`mcp-server-scope-${option.scope}`}
-          >
-            {option.label}
-          </Button>
-        ),
-      )}
+      {options.map((option): JSX.Element => (
+        <Button
+          variant={value === option.scope ? 'primary' : 'ghost'}
+          size="compact"
+          key={option.scope}
+          role="radio"
+          aria-checked={value === option.scope}
+          disabled={option.scope === 'cloud' && cloudDisabled}
+          onClick={(): void => onChange(option.scope)}
+          data-testid={`mcp-server-scope-${option.scope}`}
+        >
+          {option.label}
+        </Button>
+      ))}
     </McpScopeControlFrame>
   );
 }
 
-/**
- * What a Connect that opened no browser means: a saved token, or a server that
- * needs no sign-in. Only the first is connected; a failed read rejects.
- */
 async function completedConnectMessage(
   serverId: string,
   configId: string | undefined,
@@ -497,12 +477,7 @@ function ignoreAccountRefresh(): Promise<void> {
   return Promise.resolve();
 }
 
-// ---------------------------------------------------------------------------
-// KeyValueEditor
-// ---------------------------------------------------------------------------
-
 interface KeyValueEditorProps {
-  /** Saved values arrive as stored-secret values and are shown as saved. */
   entries: Record<string, SecretValueInput>;
   onChange: (entries: Record<string, SecretValueInput>) => void;
   keyPlaceholder?: string;
@@ -594,10 +569,6 @@ function KeyValueEditor({
   );
 }
 
-// ---------------------------------------------------------------------------
-// ConfigEditor
-// ---------------------------------------------------------------------------
-
 interface ConfigEditorProps {
   config: McpServerConfigView;
   onChange: (config: McpServerConfigView) => void;
@@ -620,7 +591,6 @@ function ConfigEditor({
 
   return (
     <Surface variant="subtle">
-      {/* Header row */}
       <div className="flex items-center gap-3 px-3 py-2">
         <Checkbox
           checked={config.enabled}
@@ -646,10 +616,8 @@ function ConfigEditor({
         </Button>
       </div>
 
-      {/* Expanded content */}
       {expanded && (
         <Surface variant="section" boundary="top" padding="compact" gap="item">
-          {/* Name */}
           <FormField label="Name" id={`${fieldId}-name`}>
             <TextInput
               id={`${fieldId}-name`}
@@ -661,7 +629,6 @@ function ConfigEditor({
             />
           </FormField>
 
-          {/* Description */}
           <FormField
             label="Description (optional)"
             id={`${fieldId}-description`}
@@ -676,7 +643,6 @@ function ConfigEditor({
             />
           </FormField>
 
-          {/* Env vars */}
           <div className="flex flex-col text-xs gap-1">
             <span className="block fg-secondary">Environment variables</span>
             <KeyValueEditor
@@ -689,7 +655,6 @@ function ConfigEditor({
             />
           </div>
 
-          {/* Extra args */}
           <FormField label="Extra arguments" id={`${fieldId}-args`}>
             <TextInput
               id={`${fieldId}-args`}
@@ -706,7 +671,6 @@ function ConfigEditor({
             />
           </FormField>
 
-          {/* Extra headers */}
           <div className="flex flex-col text-xs gap-1">
             <span className="block fg-secondary">Extra headers</span>
             <KeyValueEditor
@@ -719,7 +683,6 @@ function ConfigEditor({
             />
           </div>
 
-          {/* Auth token */}
           <FormField label="Auth token" id={`${fieldId}-token`}>
             <TextInput
               id={`${fieldId}-token`}
@@ -730,7 +693,6 @@ function ConfigEditor({
               onChange={(e: React.ChangeEvent<HTMLInputElement>) =>
                 onChange({
                   ...config,
-                  // Clearing a replacement keeps the saved token.
                   authToken: e.target.value || keptToken,
                 })
               }
@@ -755,7 +717,6 @@ function ConfigEditor({
             </Button>
           )}
 
-          {/* Delete config */}
           <div className="pt-1">
             {!confirmDelete ? (
               <Button
@@ -783,29 +744,13 @@ function ConfigEditor({
   );
 }
 
-// ---------------------------------------------------------------------------
-// McpServerDialog
-// ---------------------------------------------------------------------------
-
 interface McpServerDialogProps {
   serverId: string | null;
   onClose: () => void;
   onSaved: (isCurrent: () => boolean) => Promise<void>;
-  /**
-   * Names the server a create-mode save added, so the Customize page can open
-   * its detail. Not called for edits, moves or a sign-in still in progress.
-   */
   onCreated?: (server: CreatedCustomItem) => void;
-  /** Skip the modal enter animation, e.g. when swapping in for another modal. */
   noEnterAnimation?: boolean;
-  /**
-   * Curated catalog entry used to pre-fill a create-mode dialog (name,
-   * description, url, HTTP transport, OAuth hints). Curated adds attach the
-   * catalog metadata and default to the Canopy proxy (`httpAuthHandler`).
-   * Ignored in edit mode.
-   */
   initialCurated?: CuratedMcpServerEntry;
-  /** Current catalog used to rehydrate constraints for installed entries. */
   curatedEntries?: CuratedMcpServerEntry[];
   mode?: 'device' | 'account';
   entryAction?: 'move-to-device';
@@ -814,26 +759,12 @@ interface McpServerDialogProps {
     oauthClient?: AccountMcpOAuthClientCredentials;
     endpointUrl?: string;
   }) => void;
-  /**
-   * A cloud connection with no copy on this device. With `serverId` null the
-   * dialog edits it in place, or moves it to this device.
-   */
   accountConnection?: AccountMcpConnection;
-  /**
-   * Account setup for a catalog server that registers no OAuth clients
-   * itself: the dialog collects the user's own app, and shows the redirect
-   * URI to register when the cloud sent `clientSetup`.
-   */
   requiresOAuthClient?: boolean;
   clientSetup?: AccountMcpClientSetup;
-  /**
-   * The catalog endpoint account setup starts on, when it reopens for the one
-   * `clientSetup` describes. Ignored unless it is one of the entry's options.
-   */
   initialEndpointUrl?: string;
 }
 
-/** Auth Handling selector value; `''` means "use the global default". */
 type AuthHandlerChoice = '' | McpHttpAuthHandler;
 
 function isAuthHandlerChoice(value: string): value is AuthHandlerChoice {
@@ -845,7 +776,6 @@ function isAuthHandlerChoice(value: string): value is AuthHandlerChoice {
   );
 }
 
-/** Why the cloud account is never offered for a desktop-only catalog server. */
 const CURATED_DESKTOP_ONLY_REASON =
   'Desktop only. This server signs in on this device.';
 
@@ -866,12 +796,10 @@ export function McpServerDialog(props: McpServerDialogProps): JSX.Element {
     (accountOpeningChanged && accountOpening.accountId !== undefined ? 1 : 0);
   if (accountOpeningChanged)
     setAccountOpening({ accountId: cloudAccountId, generation });
-  // Kept above the opening, which a refresh after a failed move can remount.
   const [moveFailure, setMoveFailure] = useState<{
     readonly error: McpMoveFailure;
     readonly generation: number;
   }>();
-  // An editor opening owns its form, pending operations and completion callbacks.
   const openingKey = JSON.stringify([
     props.serverId,
     props.accountConnection?.id,
@@ -932,13 +860,10 @@ function McpServerDialogOpening({
   );
   const accountConnectionsEnabled = useCloudAccountAvailable();
 
-  // Form state
   const [serverType, setServerType] = useState<'command' | 'http'>('http');
   const [name, setName] = useState('');
   const [description, setDescription] = useState('');
   const [command, setCommand] = useState('');
-  // Whether the person has finished with the Command field, by leaving it or
-  // pressing Save: only then does it say why a command can't be used.
   const [commandChecked, setCommandChecked] = useState(false);
   const [args, setArgs] = useState('');
   const [url, setUrl] = useState('');
@@ -947,7 +872,6 @@ function McpServerDialogOpening({
   const [oauthForm, setOauthForm] = useState<OAuthFormState>({
     ...EMPTY_OAUTH_FORM,
   });
-  // HTTP-only Auth Handling preference ('' = global default).
   const [authHandler, setAuthHandler] = useState<AuthHandlerChoice>('');
   const [globalAuthHandler, setGlobalAuthHandler] =
     useState<McpHttpAuthHandler>();
@@ -960,14 +884,11 @@ function McpServerDialogOpening({
   const [accountConnectionsError, setAccountConnectionsError] = useState<
     string | AppError
   >('');
-  // Where the failure is a line of text (a save refusal, the scope reason).
   const accountConnectionsErrorText =
     typeof accountConnectionsError === 'string'
       ? accountConnectionsError
       : accountConnectionsError.copy.title;
   const [accountConnectionsRetry, setAccountConnectionsRetry] = useState(0);
-  // Non-secret curated metadata carried through save (create-from-catalog or
-  // an already-curated server being edited).
   const [curatedMeta, setCuratedMeta] = useState<
     McpServerCuratedMetadata | undefined
   >(undefined);
@@ -980,32 +901,25 @@ function McpServerDialogOpening({
   );
 
   const accountActions = useAccountMcpActions(ignoreAccountRefresh);
-  // Where the server lives when the dialog opened, and the user's choice.
   const [initialScope, setInitialScope] = useState<McpServerScope>('device');
   const [scope, setScope] = useState<McpServerScope>('device');
   const [scopeTouched, setScopeTouched] = useState(false);
-  // The cloud connection an existing server lives in, when it has one.
   const [boundConnection, setBoundConnection] = useState<
     AccountMcpConnectionSummary | undefined
   >(accountConnection);
-  // Write-only in the cloud; blank keeps what the cloud stores.
   const [cloudToken, setCloudToken] = useState('');
-  // A device token moving to the cloud, which this window never sees.
   const [savedCloudToken, setSavedCloudToken] = useState<StoredSecretValue>();
   const [clearStoredHeaders, setClearStoredHeaders] = useState(false);
   const [confirmMoveToDevice, setConfirmMoveToDevice] = useState(false);
   const [confirmMoveToCloud, setConfirmMoveToCloud] = useState(false);
   const [moveWithoutStoredHeaders, setMoveWithoutStoredHeaders] =
     useState(false);
-  // A server moved off the cloud keeps one id across retries.
   const movedDeviceId = useRef<string | null>(null);
   const pendingMoveData = useRef<
     ((deviceId: string) => SaveMcpServerRequest) | null
   >(null);
   const pendingMoveToCloud = useRef<(() => Promise<void>) | null>(null);
   const isCustomHttp = serverType === 'http' && !curatedMeta?.key;
-  // A hand-entered server on this device or account; never a catalog add,
-  // an edit, or account setup, which keep their own layouts.
   const customCreate = isCreate && !initialCurated && mode === 'device';
   const [nameTouched, setNameTouched] = useState(false);
   const [advancedOpen, setAdvancedOpen] = useState(false);
@@ -1025,8 +939,6 @@ function McpServerDialogOpening({
     headersCloudProblem === undefined &&
     moveConfigProblem === undefined;
   const scopeAvailable = accountConnectionsEnabled && serverType === 'http';
-  // New custom HTTP servers go to the cloud account until the user picks a
-  // scope; ineligible input keeps them on this device as it is typed.
   const effectiveScope: McpServerScope = !scopeAvailable
     ? 'device'
     : isCreate && isCustomHttp && !scopeTouched
@@ -1038,8 +950,6 @@ function McpServerDialogOpening({
     !isCreate && initialScope === 'device' && effectiveScope === 'cloud';
   const movingToDevice =
     initialScope === 'cloud' && effectiveScope === 'device';
-  // A device server can't inherit an account default: there is no connection
-  // behind it, so "Use default" resolves to the local proxy instead.
   const deviceHandler: AuthHandlerChoice = curatedRequiresProvider
     ? 'provider'
     : authHandler === 'account' ||
@@ -1052,16 +962,13 @@ function McpServerDialogOpening({
   const usesAccountAuth =
     accountConnectionsEnabled && effectiveAuthHandler === 'account';
 
-  // UI state
   const [loading, setLoading] = useState(false);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState('');
   const [confirmDelete, setConfirmDelete] = useState(false);
 
-  // Track IDs of newly added configs so they start expanded
   const [expandedNewIds, setExpandedNewIds] = useState<Set<string>>(new Set());
 
-  // Health/test state
   const [healthResult, setHealthResult] =
     useState<McpServerHealthCheckResult | null>(null);
   const [healthChecking, setHealthChecking] = useState(false);
@@ -1069,12 +976,9 @@ function McpServerDialogOpening({
     useState<McpServerTestConnectionResult | null>(null);
   const [testRunning, setTestRunning] = useState(false);
   const [selectedConfigId, setSelectedConfigId] = useState('');
-  // OAuth "Connect" state (HTTP + OAuth servers). Curated adds do NOT
-  // auto-launch OAuth on save; the user connects here after saving.
   const [connecting, setConnecting] = useState(false);
   const [connectMessage, setConnectMessage] = useState('');
 
-  // Loaded server data for edit mode
   const [loadedServer, setLoadedServer] = useState<McpServerDataView | null>(
     null,
   );
@@ -1141,7 +1045,6 @@ function McpServerDialogOpening({
       setAdvancedOpen(true);
   }, [customCreate, error, createFlow.error]);
   const savedCreateId = createFlow.savedServerId;
-  // A saved device server stays one: retrying never creates a cloud copy.
   useEffect((): void => {
     if (savedCreateId === null) return;
     setScope('device');
@@ -1172,7 +1075,6 @@ function McpServerDialogOpening({
     };
   }, []);
 
-  // Load server data when editing
   useEffect(() => {
     setScopeTouched(false);
     setCloudToken('');
@@ -1229,8 +1131,6 @@ function McpServerDialogOpening({
           ? oauthFromCuratedHints(curated)
           : { ...EMPTY_OAUTH_FORM },
       );
-      // Curated adds default to the Canopy proxy; hand-entered adds inherit the
-      // global default.
       setAuthHandler(
         curated ? (curatedRequiresProvider ? 'provider' : 'canopy') : '',
       );
@@ -1259,8 +1159,6 @@ function McpServerDialogOpening({
           (entry?.scope === 'account' ? 'account' : undefined);
         const inCloud =
           server.definition.type === 'http' && handler === 'account';
-        // The bound connection comes from the merged list, which lists a
-        // device copy under its account row.
         const bound = index.servers.find(
           (row): boolean =>
             row.accountConnection !== undefined &&
@@ -1340,8 +1238,6 @@ function McpServerDialogOpening({
       })
       .catch((error: unknown): void => {
         reportClientAppError(error);
-        // Main's service outage (CAN-9913 7.11ap) presents as itself, never
-        // as a cloud login problem.
         const appError = toAppError(resolveClientAppError(error));
         if (!cancelled)
           setAccountConnectionsError(
@@ -1380,9 +1276,6 @@ function McpServerDialogOpening({
         (connection): boolean => connection.id === accountConnectionId,
       );
 
-  // ---- Handlers ----
-
-  // The account list stands in when the merged index could not be read.
   const cloudConnection: AccountMcpConnectionSummary | undefined =
     boundConnection ??
     (isCustomHttp && accountConnectionId
@@ -1395,9 +1288,6 @@ function McpServerDialogOpening({
     accountLoading &&
     (effectiveScope === 'cloud' || (movingToDevice && cloudOwned));
   const storedHeadersNote = cloudOnly && cloudConnection?.hasExtraHeaders;
-  // The cloud never returns its stored headers, so a move carries only the
-  // ones on this device's copy or typed here. A connection that doesn't say
-  // whether it stores any is treated as if it does.
   const storedHeadersKnown = cloudConnection?.hasExtraHeaders === true;
   const headersLeftInCloud =
     movingToDevice &&
@@ -1413,16 +1303,12 @@ function McpServerDialogOpening({
   const urlChanged = cloudOnly
     ? url.trim().length > 0
     : url.trim() !== (loadedServer?.definition.url ?? '').trim();
-  // The cloud answers a new address by asking for sign-in again unless the
-  // same save brings a token.
   const cloudUrlWarning =
     effectiveScope === 'cloud' &&
     cloudOwned &&
     !movingToCloud &&
     urlChanged &&
     !cloudToken.trim();
-  // Require sign-in up front for a new cloud server. Edits check the
-  // captured account when the user saves.
   const cloudBlockedReason =
     effectiveScope === 'cloud' && isCustomHttp
       ? (urlCloudProblem ??
@@ -1540,16 +1426,14 @@ function McpServerDialogOpening({
           createdAt: loadedServer?.definition.createdAt ?? now,
           updatedAt: now,
         },
-        // A cloud server's token lives in the cloud account, never here.
         configs:
           inCloud && !curatedToPersist?.key
             ? withoutAuthTokens(configs)
             : movingToDevice && cloudToken.trim()
-              ? moveConfigs.map(
-                  (config): McpServerConfigView =>
-                    config.id === defaultId
-                      ? { ...config, authToken: cloudToken }
-                      : config,
+              ? moveConfigs.map((config): McpServerConfigView =>
+                  config.id === defaultId
+                    ? { ...config, authToken: cloudToken }
+                    : config,
                 )
               : moveConfigs,
         ...(serverType !== 'http' || movingToDevice
@@ -1611,8 +1495,6 @@ function McpServerDialogOpening({
       setConfirmMoveToDevice(true);
       return;
     }
-    // Only a server this desktop signs in to can be checked before closing;
-    // a command or provider-handled server closes as soon as it is saved.
     if (
       customCreate &&
       serverType === 'http' &&
@@ -1647,7 +1529,6 @@ function McpServerDialogOpening({
     );
   };
 
-  // A device save in create mode added this server; an edit reports nothing.
   const reportCreatedDeviceServer = (saved: McpServerFileView): void => {
     if (serverId !== null || cloudConnection || createdReported.current) return;
     createdReported.current = true;
@@ -1659,8 +1540,6 @@ function McpServerDialogOpening({
     });
   };
 
-  // Edits the cloud connection in place and keeps the device copy, when there
-  // is one, in step with it.
   const saveCloudEdit = async (
     connection: AccountMcpConnectionSummary,
     buildServerData: (boundConnectionId: string) => SaveMcpServerRequest,
@@ -1673,8 +1552,6 @@ function McpServerDialogOpening({
     const request: UpdateAccountMcpConnectionRequest = {};
     const displayName = name.trim().slice(0, CLOUD_DISPLAY_NAME_MAX);
     if (connection.kind === 'CUSTOM') {
-      // Only what changed here reaches the cloud; a device copy may carry
-      // its own name.
       if (
         displayName !==
         (loadedServer?.definition.name ?? connection.displayName)
@@ -1686,8 +1563,6 @@ function McpServerDialogOpening({
         else if (clearStoredHeaders) request.headers = {};
       } else if (
         loadedServer &&
-        // A new address drops the cloud's stored headers unless the same
-        // save sends them again.
         ((urlChanged && hasAccountHeaders) ||
           !sameHeaders(
             accountHeaders,
@@ -1699,15 +1574,11 @@ function McpServerDialogOpening({
       )
         request.headers = accountHeaders;
     }
-    // Only a token typed here replaces the cloud's sign-in; an older device
-    // copy may still hold a stale one, which the save below drops.
     if (cloudToken.trim()) request.bearerToken = cloudToken.trim();
     if (
       loadedServer &&
       keepsStoredSecrets(Object.values(request.headers ?? {}))
     ) {
-      // Main sends saved headers only with the connection pinned to this
-      // server's own URL in the same edit.
       request.secretSource = { serverId: loadedServer.definition.id };
       request.customUrl ??= loadedServer.definition.url;
     }
@@ -1731,8 +1602,6 @@ function McpServerDialogOpening({
     }, editOperationOptions(isCurrent));
   };
 
-  // Moves a cloud server here: the device server is saved first, desktop
-  // references follow it, and only then does the cloud connection go.
   const moveToDevice = async (): Promise<void> => {
     const connection = cloudConnection;
     const build = pendingMoveData.current;
@@ -1782,10 +1651,6 @@ function McpServerDialogOpening({
   };
   const typedMoveFailure = error === '' ? moveFailure : undefined;
 
-  // Creates the cloud connection first and binds the device row to it. A
-  // browser sign-in keeps settling after the dialog closes; the table follows
-  // the connection's status from there. Moving an existing device server
-  // also points its references at the connection and drops its own sign-ins.
   const createAccountServer = async (
     buildServerData: (boundConnectionId: string) => SaveMcpServerRequest,
     expectedAccountId: string,
@@ -1797,8 +1662,6 @@ function McpServerDialogOpening({
     let bound = false;
     let saveError: string | undefined;
     let failure: string | undefined;
-    // A move sends a token typed here, or else the device's saved one unless
-    // the user chose not to move it.
     const bearerToken =
       cloudToken.trim() ||
       (movingToCloud ? savedCloudToken : defaultConfigAuthToken(configs));
@@ -1813,8 +1676,6 @@ function McpServerDialogOpening({
       ...(hasAccountHeaders ? { headers: accountHeaders } : {}),
       expectedAccountId,
       ...(moving ? { pendingKey: moving.definition.id } : {}),
-      // Saved headers and tokens go by reference, resolved against this
-      // device server and its own URL only.
       ...(loadedServer &&
       keepsStoredSecrets([...Object.values(accountHeaders), bearerToken])
         ? { secretSource: { serverId: loadedServer.definition.id } }
@@ -1837,22 +1698,21 @@ function McpServerDialogOpening({
         bound = true;
         if (moving) {
           await clearDeviceSignIns(moving);
-          // The bound device copy still routes through the cloud, so a
-          // reference left behind keeps working on this device.
-          await pointRefsAt(
-            [
+          await moveMcpServerRefs({
+            deviceServerId: moving.definition.id,
+            from: [
               {
                 serverId: moving.definition.id,
                 configId: getDefaultConfigId(configs),
               },
             ],
-            { serverId: connection.serverKey, configId: connection.configId },
-          ).catch((error: unknown): void => {
-            reportClientAppError(error);
+            to: {
+              serverId: connection.serverKey,
+              configId: connection.configId,
+            },
+            toAccount: true,
           });
         }
-        // The row now points at the connection; a failed list refresh must
-        // not throw, or the connection would be rolled back under it.
         if (!isCurrent()) return;
         await refreshAfterSave(isCurrent);
         if (!isCurrent()) return;
@@ -1881,8 +1741,6 @@ function McpServerDialogOpening({
     );
   };
 
-  // The device copy goes first, so a failure there leaves the cloud server in
-  // place; once it is gone, a cloud failure closes the editor with a toast.
   const handleDelete = async (): Promise<void> => {
     const connection = connectionToDelete;
     if (
@@ -2036,7 +1894,6 @@ function McpServerDialogOpening({
   const editsCloudConnection =
     effectiveScope === 'cloud' && cloudConnection !== undefined;
   const cloudOnlyInCloud = cloudOnly && effectiveScope === 'cloud';
-  // Why "Cloud account" can't be chosen for a custom HTTP server.
   const cloudLocalReason =
     accountConnectionsEnabled && isCustomHttp && !cloudEligible
       ? (urlCloudProblem ??
@@ -2046,8 +1903,6 @@ function McpServerDialogOpening({
           ? `${CLOUD_SIGN_IN_REQUIRED} It stays on this device for now.`
           : undefined))
       : undefined;
-  // A catalog server joins the cloud only through its existing connection,
-  // and a desktop-only one never does (REG-3035).
   const curatedDesktopOnly =
     curatedEntry !== undefined && curatedMcpDesktopOnly(curatedEntry);
   const curatedCloudReason =
@@ -2076,7 +1931,6 @@ function McpServerDialogOpening({
     setScopeTouched(true);
     setScope(next);
     setError('');
-    // A device server's token travels with it; a cloud one is write-only.
     if (next === 'cloud' && initialScope === 'device') {
       const token = defaultConfigAuthToken(configs);
       setSavedCloudToken(isStoredSecretValue(token) ? token : undefined);
@@ -2119,7 +1973,6 @@ function McpServerDialogOpening({
       setScopeTouched(true);
       return;
     }
-    // Reuse validation and the captured move request; never save unrelated edits.
     entryMoveOpened.current = true;
     void handleSave();
   });
@@ -2130,8 +1983,6 @@ function McpServerDialogOpening({
     : cloudConnection && serverId
       ? mcpDeleteImpact('device-retaining-cloud')
       : undefined;
-  // Leaving after a save keeps that server, so the list behind has to catch up.
-  // Nothing here says it connected.
   const closeDialog = (): void => {
     if (!openingActive.current) return;
     createFlow.cancel();
@@ -2195,9 +2046,6 @@ function McpServerDialogOpening({
 
   if (accountSetup) {
     const declaredFields = initialCurated.requiredConfigFields ?? [];
-    // A server without client registration needs the user's own app: its
-    // client ID, and its secret when the server takes only confidential
-    // clients and the account can store one for this server.
     const clientFields: CuratedMcpRequiredConfigField[] =
       requiresOAuthClient || clientSetup
         ? [
@@ -2217,8 +2065,6 @@ function McpServerDialogOpening({
           ),
       ),
     ];
-    // A client secret always needs an accompanying client ID, even when the
-    // catalog only marks the secret as a required input.
     const requiredFields =
       setupFields.some(
         (field): boolean => field.kind === 'oauth-client-secret',
@@ -2226,7 +2072,6 @@ function McpServerDialogOpening({
       !setupFields.some((field): boolean => field.kind === 'oauth-client-id')
         ? [{ kind: 'oauth-client-id' as const }, ...setupFields]
         : setupFields;
-    // An optional secret the account can store rides along when typed.
     const optionalSecret =
       clientSetup?.clientSecretAccepted === true &&
       !requiredFields.some(
@@ -2316,37 +2161,35 @@ function McpServerDialogOpening({
             </FormField>
           ) : null}
           {supportedFields ? (
-            formFields.map(
-              (field): JSX.Element => (
-                <FormField
-                  key={field.kind}
-                  label={
-                    field.kind === 'oauth-client-id'
-                      ? 'OAuth client ID'
-                      : optionalSecret
-                        ? 'OAuth client secret (optional)'
-                        : 'OAuth client secret'
-                  }
+            formFields.map((field): JSX.Element => (
+              <FormField
+                key={field.kind}
+                label={
+                  field.kind === 'oauth-client-id'
+                    ? 'OAuth client ID'
+                    : optionalSecret
+                      ? 'OAuth client secret (optional)'
+                      : 'OAuth client secret'
+                }
+                id={`${fieldId}-${field.kind}`}
+              >
+                <TextInput
                   id={`${fieldId}-${field.kind}`}
-                >
-                  <TextInput
-                    id={`${fieldId}-${field.kind}`}
-                    type={
-                      field.kind === 'oauth-client-secret' ? 'password' : 'text'
-                    }
-                    autoComplete="off"
-                    value={accountFields[field.kind] ?? ''}
-                    onChange={(event): void =>
-                      setAccountFields({
-                        ...accountFields,
-                        [field.kind]: event.target.value,
-                      })
-                    }
-                    data-testid={`mcp-account-${field.kind}`}
-                  />
-                </FormField>
-              ),
-            )
+                  type={
+                    field.kind === 'oauth-client-secret' ? 'password' : 'text'
+                  }
+                  autoComplete="off"
+                  value={accountFields[field.kind] ?? ''}
+                  onChange={(event): void =>
+                    setAccountFields({
+                      ...accountFields,
+                      [field.kind]: event.target.value,
+                    })
+                  }
+                  data-testid={`mcp-account-${field.kind}`}
+                />
+              </FormField>
+            ))
           ) : (
             <p className="text-s fg-secondary">{unsupportedMessage}</p>
           )}
@@ -2712,7 +2555,6 @@ function McpServerDialogOpening({
         </Surface>
       )}
 
-      {/* OAuth section (HTTP only, for locally managed public clients) */}
       {!curatedRequiresProvider && !cloudOnlyInCloud && (
         <Surface variant="subtle" padding="compact">
           <div className="flex flex-col gap-3">
@@ -2817,13 +2659,6 @@ function McpServerDialogOpening({
                             <>
                               Uses a dedicated loopback listener instead of the
                               shared MCP proxy port. Register{' '}
-                              {/* The shape depends on who owns the OAuth
-                                  client. A catalog entry pins a port because
-                                  the vendor registered the redirect; anything
-                                  typed here is the user's own client, and
-                                  Canopy keeps its own shape for it. Stating
-                                  one unconditionally sent half the users to
-                                  register a URI Canopy would never send. */}
                               <code>
                                 {oauthForm.vendorRegisteredRedirect === true
                                   ? 'http://localhost:<port>/callback'
@@ -3044,9 +2879,6 @@ function McpServerDialogOpening({
           {isCreate &&
             initialCurated &&
             curatedMcpProviderOnly(initialCurated) && (
-              // A provider connector never signs in from this editor; say
-              // where it does here, where the modal keeps the user's focus.
-              // A server the catalog marks desktop only does sign in here.
               <Notice
                 intent="neutral"
                 role="status"
@@ -3073,7 +2905,6 @@ function McpServerDialogOpening({
             </Notice>
           )}
 
-          {/* Health / Test buttons for existing servers */}
           {serverId && (
             <div className="flex flex-wrap items-end gap-3">
               <div className="min-w-55">
@@ -3127,7 +2958,6 @@ function McpServerDialogOpening({
             </div>
           )}
 
-          {/* Connect (OAuth) result */}
           {connectMessage && (
             <Surface variant="subtle">
               <div className="px-3 py-2 text-xs fg-secondary">
@@ -3136,7 +2966,6 @@ function McpServerDialogOpening({
             </Surface>
           )}
 
-          {/* Health check result */}
           {healthResult && (
             <Notice
               errorSource="mcp-server-dialog"
@@ -3160,7 +2989,6 @@ function McpServerDialogOpening({
             </Notice>
           )}
 
-          {/* Test connection result */}
           {testResult && (
             <Stack gap="inline">
               <Notice
@@ -3197,7 +3025,6 @@ function McpServerDialogOpening({
 
           {!customCreate && serverTypeField}
 
-          {/* Name, the host's own fields, and the URL */}
           <CustomMcpServerFields
             name={{
               id: `${fieldId}-name`,
@@ -3268,7 +3095,6 @@ function McpServerDialogOpening({
             }
           />
 
-          {/* HTTP fields */}
           {serverType === 'http' && (
             <>
               {initialCurated?.urlOptions?.length && isCreate ? (
@@ -3428,10 +3254,6 @@ function McpServerDialogOpening({
   );
 }
 
-// ---------------------------------------------------------------------------
-// McpServerDetailOverlay (read-only detail view for UnifiedTable "View" action)
-// ---------------------------------------------------------------------------
-
 export function McpServerDetailOverlay({
   shareAction,
   serverId,
@@ -3440,10 +3262,6 @@ export function McpServerDetailOverlay({
 }: {
   shareAction?: MarketplaceShareAction;
   serverId: string;
-  /**
-   * Which configuration of an account server to open. Account rows for one
-   * key share the server id, so without it the default connection opens.
-   */
   configId?: string;
   onBack: () => void;
 }): JSX.Element {
@@ -3463,8 +3281,6 @@ export function McpServerDetailOverlay({
 
     void runCancellableModalLoad(
       async (): Promise<void> => {
-        // Account rows are keyed by server key, so only the merged index
-        // tells an account row from a device server.
         const accountConnectionId = accountEnabled
           ? findAccountMcpRow(
               (await window.mcpServers.loadIndex()).servers,
@@ -3539,12 +3355,10 @@ export function McpServerDetailOverlay({
             }}
             onUninstalled={onBack}
           />
-          {/* Description */}
           {def.description && (
             <p className="text-s fg-secondary">{def.description}</p>
           )}
 
-          {/* Connection details */}
           <Surface variant="subtle">
             <div className="px-4 py-3">
               <McpConnectionFacts
@@ -3564,7 +3378,6 @@ export function McpServerDetailOverlay({
             </div>
           </Surface>
 
-          {/* Configurations */}
           <StandaloneConfigsSection
             loading={false}
             error={null}

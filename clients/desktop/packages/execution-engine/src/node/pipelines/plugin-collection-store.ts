@@ -37,7 +37,6 @@ interface PipelinePreferencesFile {
   entries: Record<string, PipelinePreferenceEntry>;
 }
 
-/** The processes that write pipeline preferences: desktop, CLI and daemon. */
 export type PipelinePreferenceWriter = Extract<
   AdmittedWriterTarget['writer'],
   'electron_main' | 'desktop_cli' | 'daemon'
@@ -55,7 +54,6 @@ interface PreferencesFileRead {
   file: PipelinePreferencesFile;
 }
 
-/** A preference write that would destroy a file this process cannot read. */
 export class PipelinePreferencesWriteRefusedError extends Error {
   public constructor(
     public readonly reason: 'newer' | 'unreadable' | 'damaged-copy-failed',
@@ -96,7 +94,6 @@ function warnOnce(status: PreferencesFileStatus, message: string): void {
   warn(message);
 }
 
-/** `<data>/pipeline-plugin-preferences.json`, the only preference file. */
 export function getPipelinePluginPreferencesFilePath(): string {
   return path.join(getCanopyDataDir(), 'pipeline-plugin-preferences.json');
 }
@@ -202,8 +199,6 @@ function normalizeExtraSelections(value: unknown): ChatTabPluginSelections {
     return { ...EMPTY_SELECTIONS };
   }
 
-  // Migrate legacy `bundleIds` into the canonical `collectionIds` field on
-  // every read so older persisted preference files round-trip cleanly.
   const collectionIds = normalizeCollectionIds(value.collectionIds);
   const legacyBundleIds = normalizeCollectionIds(value.bundleIds);
   const seen = new Set<string>();
@@ -213,8 +208,6 @@ function normalizeExtraSelections(value: unknown): ChatTabPluginSelections {
     seen.add(id);
     merged.push(id);
   }
-  // A chat automation's local MCP servers, their sign-in choices and its
-  // not-yet-installed capabilities convert as these preferences (CAN-5479).
   const { mcpServerRefs, mcpHttpAuthPreferences, unresolvedCapabilities } =
     normalizePluginSelections({
       mcpServerRefs: value.mcpServerRefs ?? [],
@@ -390,7 +383,6 @@ function errorCode(error: unknown): unknown {
 function readableWorkflowSelections(value: unknown): boolean {
   if (!isRecord(value)) return false;
   const { skillRefs, ...otherSelections } = value;
-  // Workflow preferences keep hosted skill sources such as github:owner/repo.
   return (
     (skillRefs === undefined ||
       (Array.isArray(skillRefs) &&
@@ -436,7 +428,6 @@ function parsePreferencesFile(
   if (!isRecord(parsed)) {
     return { status: 'damaged', file: emptyFile() };
   }
-  // A newer version may change the whole layout, so check it before shape.
   if (
     typeof parsed.version === 'number' &&
     parsed.version > PREFERENCES_FILE_VERSION
@@ -483,7 +474,6 @@ function parsePreferencesFile(
   return { status: 'ok', file: { version: 2, entries } };
 }
 
-/** Reads have no side effects; a write installs a whole file atomically. */
 function readPreferencesFile(
   strictLocator?: PipelinePreferenceLocator,
 ): PreferencesFileRead {
@@ -536,11 +526,6 @@ function serializePreferencesFile(file: PipelinePreferencesFile): string {
 
 let pendingMutation: Promise<unknown> = Promise.resolve();
 
-/**
- * The one write path: a read-modify-write that holds this process's queue
- * and the cross-process writer lock, so desktop and CLI writes never
- * interleave, then installs the result durably before it resolves.
- */
 function mutatePreferencesFile(
   writer: PipelinePreferenceWriter,
   mutate: (file: PipelinePreferencesFile) => boolean | void,
@@ -578,7 +563,6 @@ async function applyMutation(
     return;
   }
   if (read.status === 'damaged') {
-    // The damaged file stays in place until its replacement is installed.
     try {
       await copyFile(
         filePath,
@@ -639,7 +623,6 @@ function storedEntry(
   return (legacyKey ? file.entries[legacyKey] : undefined) ?? {};
 }
 
-/** Replaces one field of the locator's entry, folding in its legacy key. */
 function replaceEntryField(
   file: PipelinePreferencesFile,
   locator: PipelinePreferenceLocator,
@@ -684,25 +667,12 @@ export function loadPipelinePluginCollectionPreferences(
   return storedEntry(read.file, locator).plugin_collections ?? {};
 }
 
-/** What a whole-field save installed. */
 export interface PipelinePreferenceSaveResult<T> {
-  /** The field as saved. */
   preferences: Record<string, T>;
-  /**
-   * The stored field had changed since the caller's `base`, so the caller's
-   * changes were merged into it entry by entry.
-   */
   merged: boolean;
 }
 
 export interface PipelinePreferenceSaveOptions<T> {
-  /**
-   * The stored field the caller's view started from: a compare-and-set base.
-   * When the stored field still matches it, the save replaces the field. When
-   * another writer changed it since, only the entries the caller changed
-   * from `base` are applied; the others keep their stored values. Without a
-   * base the save replaces the field.
-   */
   base?: Record<string, T>;
 }
 
@@ -724,7 +694,6 @@ function sameValue(a: unknown, b: unknown): boolean {
   return canonicalJson(a) === canonicalJson(b);
 }
 
-/** A three-way merge of one normalized field; see {@link PipelinePreferenceSaveOptions}. */
 function applyFieldSave<T>(
   stored: Record<string, T>,
   next: Record<string, T>,
@@ -737,7 +706,6 @@ function applyFieldSave<T>(
   const preferences = { ...stored };
   const keys = [...Object.keys(base), ...Object.keys(next), ...explicit];
   for (const key of new Set(keys)) {
-    // Explicit edits include resets and choices paired with a reset.
     if (!explicit.has(key) && sameValue(next[key], base[key])) continue;
     if (Object.prototype.hasOwnProperty.call(next, key)) {
       preferences[key] = next[key];
@@ -774,7 +742,6 @@ export async function savePipelinePluginCollectionPreferences(
   return result;
 }
 
-/** Saves `preferences` over the stored ones collection by collection. */
 export function mergePipelinePluginCollectionPreferences(
   locator: PipelinePreferenceLocator,
   preferences: Record<string, PipelinePluginCollectionPreference>,
@@ -800,14 +767,20 @@ export function deletePipelinePluginCollectionPreferences(
 
 export function loadPipelineModelAliasPreferences(
   locator: PipelinePreferenceLocator,
+  options?: { readonly requireReadable?: boolean },
 ): Record<string, PipelineModelAliasPreference> {
-  return storedEntry(readPreferencesForDisplay(), locator).model_aliases ?? {};
+  if (!options?.requireReadable)
+    return (
+      storedEntry(readPreferencesForDisplay(), locator).model_aliases ?? {}
+    );
+  const read = readPreferencesFile(locator);
+  if (read.status !== 'ok' && read.status !== 'missing')
+    throw new Error("Couldn't read the saved workflow preferences.");
+  return storedEntry(read.file, locator).model_aliases ?? {};
 }
 
 export interface PipelineModelAliasSaveOptions extends PipelinePreferenceSaveOptions<PipelineModelAliasPreference> {
-  /** When non-empty, only these aliases are kept in the saved field. */
   aliasIds?: readonly string[];
-  /** A submitted choice paired with a reset wins even if it matches the base. */
   explicitAliasIds?: readonly string[];
 }
 
@@ -821,10 +794,6 @@ function keepAliases<T>(
   );
 }
 
-/**
- * Saves the locator's model aliases; a `reset` entry removes its stored
- * alias. See {@link PipelinePreferenceSaveOptions} for `base`.
- */
 export async function savePipelineModelAliasPreferences(
   locator: PipelinePreferenceLocator,
   preferences: Record<string, PipelineModelAliasPreference>,
@@ -846,8 +815,6 @@ export async function savePipelineModelAliasPreferences(
         (aliasId) => aliasId && (aliasIds.size === 0 || aliasIds.has(aliasId)),
       ),
   );
-  // Only a retained value can be marked explicit. An absent or filtered
-  // alias must never turn into an extra deletion.
   for (const raw of options.explicitAliasIds ?? []) {
     const id = raw.trim();
     if (Object.prototype.hasOwnProperty.call(normalized, id)) explicit.add(id);
@@ -880,10 +847,6 @@ export async function savePipelineModelAliasPreferences(
   return result;
 }
 
-/**
- * Saves `preferences` over the stored ones alias by alias; a `reset` entry
- * removes its stored alias.
- */
 export function mergePipelineModelAliasPreferences(
   locator: PipelinePreferenceLocator,
   preferences: Record<string, PipelineModelAliasPreference>,
@@ -900,21 +863,6 @@ export function mergePipelineModelAliasPreferences(
   );
 }
 
-export function deletePipelineModelAliasPreferences(
-  locator: PipelinePreferenceLocator,
-  writer: PipelinePreferenceWriter,
-): Promise<void> {
-  return mutatePreferencesFile(writer, (file) =>
-    deleteEntryField(file, locator, 'model_aliases'),
-  );
-}
-
-/**
- * Removes saved selections that name a deleted plugin, skill or marketplace.
- * `prune` edits the stored entries in place and reports whether it changed
- * anything; nothing is written when it did not. A file from a newer version,
- * or one that cannot be read, is left alone rather than failing the removal.
- */
 export async function prunePipelinePreferenceSelections(
   prune: (entries: Record<string, unknown>) => boolean,
   writer: PipelinePreferenceWriter,

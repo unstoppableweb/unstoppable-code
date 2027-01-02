@@ -1,11 +1,5 @@
 'use client';
 
-/**
- * The project picker for a workflow input whose `hint-picker` is `project`:
- * the desktop Run dialog and the shared `PipelineInputField` (web Remote
- * Control's New Task and Plans forms) both mount it. The value stays the
- * project's local id, the id a workflow's `project_id` takes.
- */
 import { useCallback, useSyncExternalStore, type JSX } from 'react';
 import { useOptionalCanopyClient } from '@canopy/app-state';
 import type { CanopyClient, SessionViewModel } from '@canopy/app-core';
@@ -16,7 +10,6 @@ import {
   type PipelineIdSelectProps,
 } from './PipelineIdSelect';
 
-/** The project kind a creation step needs. */
 export type PipelineProjectKind = 'code' | 'cowork';
 
 export interface PipelineProjectChoice {
@@ -25,26 +18,13 @@ export interface PipelineProjectChoice {
   readonly kind: PipelineProjectKind;
 }
 
-/** The label a project input gets when its author wrote no description. */
 export const PIPELINE_PROJECT_INPUT_LABEL = 'Project';
 const PROJECT_PLACEHOLDER = 'Choose a project';
 const LOADING_PLACEHOLDER = 'Loading projects…';
-// Shown for a saved value the list doesn't hold, in place of the raw id,
-// which can carry a project name and would reach click capture as button
-// text. The value itself is kept and submitted unchanged.
 const UNLISTED_PROJECT_LABEL = 'Unlisted project';
 
-/** Cloud rows a web client merges in carry this prefix; a local run can't take them. */
 const CLOUD_ID_PREFIX = 'cloud:';
 
-/**
- * The projects a workflow input can name, from a session snapshot: no
- * catalog placeholders (their ids aren't runnable) and no cloud projects.
- * The flat Cowork workspace that holds standalone chats ("Chats") stays: a
- * chat automation converted to a workflow names it as its project. Hidden
- * projects follow the visible ones, since hiding is only a sidebar
- * preference.
- */
 export function pipelineProjectChoices(
   workspaces: SessionViewModel['workspaces'],
 ): PipelineProjectChoice[] {
@@ -63,15 +43,8 @@ export function pipelineProjectChoices(
   }));
 }
 
-/** One row of the picker. */
 export type PipelineProjectEntry = PipelineIdEntry;
 
-/**
- * The picker's rows, or `null` when the field should stay a text box
- * because no project fits. See {@link pipelineIdEntries}: projects that share
- * a name are numbered, and a value that isn't listed stays selected as
- * "Unlisted project".
- */
 export function pipelineProjectEntries(
   choices: readonly PipelineProjectChoice[],
   {
@@ -94,29 +67,17 @@ export function pipelineProjectEntries(
 
 type ProjectChoicesState = readonly PipelineProjectChoice[] | null | undefined;
 
-/**
- * One client's project list, shared by every project field reading it: one
- * `session.snapshot` read in flight and one stale subscription however many
- * fields are mounted, so a workflow with several project inputs costs the
- * host no more than one.
- */
 interface ProjectChoicesLoader {
   choices: ProjectChoicesState;
   readonly listeners: Set<() => void>;
   unsubscribe: (() => void) | null;
   reading: boolean;
   readAgain: boolean;
-  /** Bumped when the last field leaves, so a reply from before never lands after. */
   generation: number;
 }
 
 const loaders = new WeakMap<CanopyClient, ProjectChoicesLoader>();
 
-/**
- * The least time between a read and the follow-up read that stale events
- * during it ask for. Chat activity marks the snapshot stale often, and each
- * read builds a whole snapshot on the host.
- */
 const FOLLOW_UP_READ_GAP_MS = 1000;
 
 function loaderFor(client: CanopyClient): ProjectChoicesLoader {
@@ -143,12 +104,6 @@ function publish(
   for (const listener of loader.listeners) listener();
 }
 
-/**
- * One read at a time: a stale event during a read asks for one more read
- * after it, so a burst of events can't keep the list away. A failed read
- * falls back to the text box (with the field's value kept), so a project id
- * can always be typed when the list can't be refreshed.
- */
 function readChoices(client: CanopyClient, loader: ProjectChoicesLoader): void {
   if (loader.reading) {
     loader.readAgain = true;
@@ -175,7 +130,6 @@ function readChoices(client: CanopyClient, loader: ProjectChoicesLoader): void {
         loader.reading = false;
         return;
       }
-      // Still "reading" through the gap, so events meanwhile fold into it.
       setTimeout(() => {
         if (loader.generation !== generation) return;
         loader.reading = false;
@@ -200,21 +154,12 @@ function watchChoices(client: CanopyClient, listener: () => void): () => void {
     loader.unsubscribe?.();
     loader.unsubscribe = null;
     loader.readAgain = false;
-    // A read still running belongs to the fields that left; the next field
-    // to mount starts its own.
     loader.generation += 1;
     loader.reading = false;
-    // The next field to mount reads afresh.
     loader.choices = undefined;
   };
 }
 
-/**
- * This host's projects: `undefined` while loading, `null` when the host
- * can't list them (no client, or the read fails), so the field stays a text
- * box. Reads again whenever the host marks its session snapshot stale (a
- * project added, renamed or removed). Reads nothing while `enabled` is false.
- */
 export function usePipelineProjectChoices(
   enabled: boolean,
 ): ProjectChoicesState {
@@ -234,11 +179,6 @@ export function usePipelineProjectChoices(
   return active === null ? null : choices;
 }
 
-/**
- * The picker's rows for one input: `undefined` while loading, `null` to
- * keep the text box (the host can't list projects, or none fits), else the
- * rows from {@link pipelineProjectEntries}.
- */
 export function usePipelineProjectEntries(
   enabled: boolean,
   settings: {
@@ -254,7 +194,6 @@ export function usePipelineProjectEntries(
 
 export type PipelineProjectSelectProps = PipelineIdSelectProps;
 
-/** The project dropdown. */
 export function PipelineProjectSelect(
   props: PipelineProjectSelectProps,
 ): JSX.Element {

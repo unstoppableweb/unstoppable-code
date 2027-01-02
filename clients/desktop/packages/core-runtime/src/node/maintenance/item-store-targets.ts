@@ -28,7 +28,6 @@ import type {
   OfflineReadPort,
 } from './exclusive-window';
 
-/** The `storage-ownership.yaml` rows that have a maintenance descriptor. */
 export type ItemStoreRowId =
   | 'file_annotations'
   | 'workspace_notes'
@@ -38,17 +37,8 @@ export type ItemStoreRowId =
   | 'cowork_managed_dir'
   | 'preferences';
 
-/**
- * Inside the window `op` may set a store file aside but never delete it: it
- * renames the file to a sibling inside the same root. Existing `.damaged-*`
- * copies stay byte-identical.
- */
 export interface ItemStoreSetAsideRule {
   readonly marker: '.damaged-';
-  /**
-   * The stores' own damaged-copy name: the next unused one, never a taken
-   * one. Throws for a path the store does not let `op` set aside.
-   */
   copyPath(path: string, now?: number): string;
 }
 
@@ -58,103 +48,67 @@ const SET_ASIDE: ItemStoreSetAsideRule = Object.freeze({
 });
 
 export interface ItemStoreFileDiagnosis {
-  /** Relative to the root, `/`-separated. */
   readonly path: string;
   readonly size: number;
   readonly sha256: string;
-  /** A set-aside copy, or a file inside a set-aside folder. */
   readonly damaged: boolean;
-  /** JSON whose `version` is newer than the store's schema. */
   readonly newer: boolean;
 }
 
-/** Typed only; never persisted (D4). */
 export interface ItemStoreDiagnosis {
   readonly row: ItemStoreRowId;
   readonly root: string;
   readonly status: 'present' | 'absent' | 'unreadable';
   readonly files: readonly ItemStoreFileDiagnosis[];
-  /** Relative paths that could not be read. */
   readonly unreadable: readonly string[];
-  /** A folder deeper than the walk bound, or files past the file bound, were left out. */
   readonly truncated: boolean;
-  /** The `preferences` row only. */
   readonly preferences?: PreferencesStoreDiagnosis;
 }
 
-/** A generation, or why there is none. */
 export type PreferencesGenerationState = number | 'absent' | 'unreadable';
 
-/** A document's generation against the generation record's. */
 export type PreferencesGenerationRelation =
   | 'current'
-  /** Stale: last-good is never restored from behind the record. */
   | 'behind'
-  /** The record never trails a saved document; this one is ahead of it. */
   | 'ahead'
   | 'unknown';
 
-/** G's (CAN-7924) last verified backup record, `namespace-backup.json`. */
 export type PreferencesNamespaceBackupState =
   | { readonly kind: 'absent' }
   | { readonly kind: 'unreadable'; readonly reason: string }
   | {
       readonly kind: 'record';
-      /** Data-root-relative, under `backups/preferences`. */
       readonly backupPath: string;
-      /** The record's `verifiedBy` sha256; not checked against the copy. */
       readonly digest: string;
       readonly folder: 'present' | 'absent' | 'unreadable';
     };
 
-/** What the flip still lacks (CAN-5722 r4): G's backup, R's owner-flip record. */
 export type PreferencesMissingRecord = 'namespace-backup' | 'owner-flip-record';
 
 export interface PreferencesStoreDiagnosis {
-  /**
-   * The top-level `version` of each JSON file in `files` (a document's
-   * envelope version), by path; null when it has none.
-   */
   readonly versions: Readonly<Record<string, number | null>>;
   readonly generation: {
-    /** `preferences.generation.json`. */
     readonly record: PreferencesGenerationState;
-    /** `preferences.json`; 0 when it predates generations. */
     readonly primary: PreferencesGenerationState;
-    /** `preferences.last-good.json`; 0 when it predates generations. */
     readonly lastGood: PreferencesGenerationState;
     readonly primaryVersusRecord: PreferencesGenerationRelation;
     readonly lastGoodVersusRecord: PreferencesGenerationRelation;
   };
-  /** `storage-records/preferences/owner-flip.json`; absent until the flip. */
   readonly ownerFlip: OwnerFlipRecordRead;
   readonly namespaceBackup: PreferencesNamespaceBackupState;
-  /** Backup folder names under `backups/preferences`, dotted ones left out. */
   readonly namespaceBackups: readonly string[];
-  /** Absent only; an unreadable record shows in its own field. */
   readonly missing: readonly PreferencesMissingRecord[];
 }
 
-/** One store's maintenance descriptor; the port stays separate (D13). */
 export interface ItemStoreMaintenanceTarget extends ExclusiveMaintenanceTarget {
   readonly key: {
     readonly row: ItemStoreRowId;
     readonly subpaths?: readonly string[];
   };
-  /** The row's manifest path patterns, verbatim; no resolver import (D7). */
   readonly patterns: readonly string[];
-  /**
-   * Writers no lock sees, accepted as residuals by whoever exposes a caller;
-   * the window checks `principals` only.
-   */
   readonly residualWriters: readonly StorageWriterPrincipal[];
-  /** Store paths under a root, `/`-separated; `{}` is one path component. */
   entries(rootPath: string): readonly string[];
   readonly setAside: ItemStoreSetAsideRule;
-  /**
-   * Read-only, through the same port the window enumerates roots with. Pass
-   * `window.signal`: the walk stops with its reason once it aborts.
-   */
   diagnose(
     read: OfflineReadPort,
     root: HeldTargetRoot,
@@ -163,14 +117,10 @@ export interface ItemStoreMaintenanceTarget extends ExclusiveMaintenanceTarget {
 }
 
 export interface ItemStoreTargetOptions {
-  /** Canonical data root. */
   readonly dataRoot: string;
-  /** The brand's Cowork folder names, primary first (`.canopy`). */
   readonly coworkDirNames: readonly string[];
 }
 
-// Notes and prompts are flat. The port follows symlinks, so both bounds keep
-// a link out of the store (or a loop) from walking a whole tree.
 const WALK_DEPTH = 4;
 const WALK_FILES = 20_000;
 
@@ -187,7 +137,6 @@ function isPathComponent(name: string): boolean {
   return name !== '' && !name.startsWith('.') && !/[/\\\0]/.test(name);
 }
 
-/** Each pattern's container under `<data>` is a root; the rest an entry. */
 function dataLayout(
   dataRoot: string,
   patterns: readonly string[],
@@ -206,7 +155,6 @@ function dataLayout(
   return layout;
 }
 
-/** `store` or a set-aside copy of it; a `{}` inside `store` is a nonempty part. */
 function isStoreName(store: string, name: string): boolean {
   if (name === store || name.startsWith(`${store}${SET_ASIDE.marker}`))
     return true;
@@ -242,7 +190,6 @@ function isNewer(
   }
 }
 
-/** What the walk read, for a descriptor that reports more than its files. */
 interface DiagnosisObserver {
   file(path: string, bytes: Uint8Array): void;
   folder(path: string): void;
@@ -260,7 +207,6 @@ async function diagnoseRoot(
   const files: ItemStoreFileDiagnosis[] = [];
   const unreadable: string[] = [];
   let truncated = false;
-  // Per store path, so one linked tree cannot crowd out the other stores.
   let budget = WALK_FILES;
   const at = (relative: string): string =>
     relative === '' ? root.path : join(root.path, ...relative.split('/'));
@@ -403,7 +349,6 @@ function descriptor(options: {
   });
 }
 
-// The row's manifest patterns: `<data>`'s own files, so `<data>` is the root.
 const PREFERENCES_PATTERNS = [
   '<data>/preferences.json',
   '<data>/preferences.backup-{}.json',
@@ -423,12 +368,6 @@ const ENVELOPE_READ_VERSION = Math.max(...PREFERENCES_ENVELOPE_READ_VERSIONS);
 const GENERATION_RECORD_VERSION = 1;
 const SHA256 = /^[0-9a-f]{64}$/;
 
-/**
- * Only the four live files, spelled exactly as `<data>/<file>`: a `.` or a
- * `..` through a link may name another file. Never the store's own
- * `preferences.backup-*` copies, which it prunes to the newest five, so a
- * set-aside copy takes the `.damaged-` name instead.
- */
 function preferencesSetAside(dataRoot: string): ItemStoreSetAsideRule {
   const live = new Set<string>(
     PREFERENCES_FAMILY_FILES.map((name) => join(dataRoot, name)),
@@ -443,7 +382,6 @@ function preferencesSetAside(dataRoot: string): ItemStoreSetAsideRule {
   });
 }
 
-/** The highest `version` a reader accepts at `path`, if it has one. */
 function readableVersion(path: string): number | undefined {
   const name = path.slice(path.lastIndexOf('/') + 1);
   if (
@@ -470,12 +408,6 @@ function relation(
       : 'ahead';
 }
 
-/**
- * The generic walk over the row's files, G's backups and the row's owner
- * records, plus what each says: envelope versions, the generation against
- * its record, the owner-flip and backup records, and which of them is
- * missing. Reads only through `read`.
- */
 async function diagnosePreferences(
   read: OfflineReadPort,
   root: HeldTargetRoot,
@@ -505,9 +437,7 @@ async function diagnosePreferences(
         let value: unknown = null;
         try {
           value = JSON.parse(text);
-        } catch {
-          // Not JSON: no version, and no record or generation either.
-        }
+        } catch {}
         parsed.set(path, value);
         versions.set(
           path,
@@ -519,7 +449,6 @@ async function diagnosePreferences(
     },
   );
   const unreadable = [...base.unreadable];
-  // A folder where a file belongs, or a path below an unreadable folder.
   const blocked = (path: string): boolean =>
     folders.has(path) ||
     unreadable.some(
@@ -536,8 +465,6 @@ async function diagnosePreferences(
     if (found !== 'present') return found;
     const value = parsed.get(path);
     if (!isRecord(value)) return 'unreadable';
-    // The record needs its own version and a generation; a document
-    // without one predates generations (0).
     if (
       isRecordFile &&
       (value.version !== GENERATION_RECORD_VERSION ||
@@ -566,7 +493,6 @@ async function diagnosePreferences(
       const names = await read.readDirectory(
         join(root.path, ...PREFERENCES_BACKUPS_FOLDER.split('/')),
       );
-      // G's backup names have no dot; what sits beside a backup does.
       namespaceBackups = [...(names ?? [])]
         .filter((name) => !name.includes('.'))
         .sort();
@@ -627,8 +553,6 @@ async function diagnosePreferences(
     files: base.files.map((file) => {
       const limit = readableVersion(file.path);
       const version = versions.get(file.path) ?? null;
-      // The store's copies of a damaged document, and the live files a
-      // restore set aside beside its backup (`<backup>.pre-restore-*`).
       const damaged =
         file.damaged ||
         (!file.path.includes('/') &&
@@ -678,19 +602,6 @@ function dataDescriptor(
   });
 }
 
-/**
- * Every Cowork folder this data root knows: each Cowork `workspace.json`'s
- * `externalPath`, else its managed `home/`, plus the App Advisor home. Reads
- * each on-disk `workspace.json` image as is, without the W5 commit log, and
- * every workspace folder whether indexed or not, so no bound folder is
- * missed. Entries whose names are not W5 workspace IDs (`index.json` and
- * its siblings) are skipped: no W5 record path can address such a name, so
- * it holds no Cowork binding the window could miss. Keep this filter at the
- * schema; a looser one hands `index.json` to `w5ManifestImagePath`, which
- * throws and refuses every window. An unreadable manifest
- * throws: the window refuses `root-unavailable` and never treats the set as
- * empty.
- */
 async function coworkRoots(
   dataRoot: string,
   read: OfflineReadPort,
@@ -724,11 +635,6 @@ async function coworkRoots(
   return [...roots.values()];
 }
 
-/**
- * CAN-4498: the item-store descriptors for one data root, and the
- * preferences one (CAN-7995). Adding a store adds a descriptor and a golden
- * case; the window does not change.
- */
 export function createItemStoreMaintenanceTargets(
   options: ItemStoreTargetOptions,
 ): readonly ItemStoreMaintenanceTarget[] {
@@ -739,7 +645,6 @@ export function createItemStoreMaintenanceTargets(
   )
     throw new Error('Cowork folder names must be brand config folder names.');
   const coworkSubpaths = ['notes', 'prompts'] as const;
-  // Attachments and artifacts-index.json stay outside the target (D10).
   const coworkEntries = coworkDirNames.flatMap((dir) =>
     coworkSubpaths.map((subpath) => `${dir}/${subpath}`),
   );
@@ -747,34 +652,28 @@ export function createItemStoreMaintenanceTargets(
     dataDescriptor(dataRoot, {
       row: 'file_annotations',
       patterns: FILE_ANNOTATIONS_PATTERNS,
-      // desktop_cli: the routed delete, outside Electron's delete gate (W6).
       principals: ['electron_main', 'desktop_cli'],
       schemaVersion: 1,
     }),
-    // The daemon is the one writer of a code workspace's notes (CAN-9912).
     dataDescriptor(dataRoot, {
       row: 'workspace_notes',
       patterns: ['<data>/workspaces/{}/notes'],
       principals: ['daemon'],
       schemaVersion: 1,
     }),
-    // The daemon is the one writer of a code workspace's prompts (CAN-9912).
     dataDescriptor(dataRoot, {
       row: 'workspace_prompts',
       patterns: ['<data>/workspaces/{}/prompts'],
       principals: ['daemon'],
       schemaVersion: 1,
     }),
-    // Local-only workspaces; source-backed ones write to the repository.
     dataDescriptor(dataRoot, {
       row: 'workspace_claude_md',
       patterns: [
         '<data>/workspaces/{}/CLAUDE.md',
         '<data>/workspaces/{}/AGENTS.md',
       ],
-      // desktop_cli: multi-repo create writes the workspace CLAUDE.md.
       principals: ['electron_main', 'desktop_cli'],
-      // Agents' own file tools; a write asks under Auto (CAN-4735).
       residualWriters: ['provider_native'],
     }),
     dataDescriptor(dataRoot, {
@@ -783,24 +682,19 @@ export function createItemStoreMaintenanceTargets(
       principals: ['electron_main'],
       schemaVersion: 1,
     }),
-    // The manifest row's `{}/{}` patterns narrowed by the subpaths (D18).
     descriptor({
       row: 'cowork_managed_dir',
       subpaths: coworkSubpaths,
       patterns: coworkEntries.map((entry) => `{}/${entry}`),
       principals: ['electron_main'],
-      // Agents run in the folder with their own file tools (W9).
       residualWriters: ['provider_native'],
       schemaVersion: 1,
       roots: (read) => coworkRoots(dataRoot, read),
       entries: () => coworkEntries,
     }),
-    // Restore before the flip and diagnosis only; not the flip backup (D22).
-    // The client_preferences row stays with the client.
     descriptor({
       row: 'preferences',
       patterns: PREFERENCES_PATTERNS,
-      // daemon: the admitted daemon document (CAN-7956).
       principals: ['electron_main', 'daemon'],
       roots: () => Promise.resolve([{ path: dataRoot, placement: 'data' }]),
       entries: () => PREFERENCES_ENTRIES,

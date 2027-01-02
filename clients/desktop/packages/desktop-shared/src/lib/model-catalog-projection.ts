@@ -1,21 +1,3 @@
-// ---------------------------------------------------------------------------
-// Shared per-row projection of the desktop model registry onto the
-// browser-safe `ModelCatalogOption` wire contract (CAN-1218 / CAN-2540).
-//
-// Two independent projections used to exist — the renderer picker's
-// `rowToCatalogOption` and the main-process portal projection — and they had
-// drifted: the renderer omitted `isDefault`/`harness`/`source`/
-// `supportedThinkingLevels`/`thinkingLevels`/`contextWindow`, the portal
-// omitted the gateway-only extra-charge marker and the Agent rows' declared
-// thinking set. This module is the single field-level source of truth; both
-// surfaces call it per row and only differ in which rows they enumerate and
-// which policy/ordering they apply.
-//
-// Browser-safe on purpose: only registry helpers from `../types`,
-// `../model-config`, and the pure gateway-availability helper — no Node,
-// Electron, React, or app imports — so the renderer may import it directly.
-// ---------------------------------------------------------------------------
-
 import type {
   ModelCatalogOption,
   ModelCatalogHarnessChoice,
@@ -50,18 +32,9 @@ import {
 } from '@canopy/execution-engine/lib/gateway-model-availability';
 import { isOpenCodeGatewayRouteSupported } from './opencode-gateway-models';
 
-// Stale Agents still need a stable catalog section for display. This explicit
-// grouping default is not used to select a provider for runtime dispatch.
 const STALE_AGENT_DISPLAY_PROVIDER: Exclude<ModelCatalogProvider, 'unknown'> =
   'claude';
 
-/**
- * Per-model thinking efforts for composer cycles, in ascending order.
- *
- * Reuses the exact helper the desktop picker uses, so a model offers the same
- * tiers on both surfaces. `ThinkingUiLevel` and `ModelCatalogThinkingLevel` are
- * the same closed set of strings declared in two dependency-isolated modules.
- */
 function projectedThinkingLevels(
   id: string,
   provider: Exclude<ModelCatalogProvider, 'unknown'>,
@@ -87,14 +60,11 @@ function normalizedModelSource(
         : modelSource;
 }
 
-/** Runtime choices that preserve this row's model identity. */
 export function getModelCatalogHarnessChoices(
   id: string,
 ): ModelCatalogHarnessChoice[] {
   return getChatHarnessOptions(id).flatMap(
     (harness): ModelCatalogHarnessChoice[] => {
-      // Cursor admission requires its opaque managed ID. Those models have
-      // their own catalog rows; this choice retains the current row's ID.
       if (harness === 'cursor' && getModelSource(id) !== 'cursor-managed')
         return [];
       if (harness !== 'opencode') return [{ harness, provider: harness }];
@@ -125,11 +95,6 @@ function harnessChoiceFields(
     : {};
 }
 
-/**
- * A row served by a user's or organization's own gateway says so, so no
- * surface bills or labels it as hosted AI Credits. Hosted rows stay unset;
- * their source already says where they run.
- */
 function gatewayFundingField(
   id: string,
 ): Pick<
@@ -138,12 +103,10 @@ function gatewayFundingField(
 > & { funding?: 'org-gateway' } {
   const entry = resolveGatewayModelEntry(id);
   if (entry?.origin !== 'org-gateway') return {};
-  // CAN-6444: which preset gateway serves it, for the picker's gateway tab.
   const presetId = resolveAiGatewayPreset(entry.baseUrl, entry.gatewayKind)?.id;
   return {
     funding: 'org-gateway',
     ...(presetId ? { gatewayPresetId: presetId } : {}),
-    // CAN-10012: which of the owner's gateways, for one tab per gateway.
     ...(entry.aiGatewayId ? { aiGatewayId: entry.aiGatewayId } : {}),
     ...(entry.defaultAiGateway === false ? { defaultAiGateway: false } : {}),
   };
@@ -162,7 +125,6 @@ function providerModelOption(
   };
 }
 
-/** Registry metadata before destination, availability and default selection. */
 export function providerModelMetadata(
   id: string,
   input: BuildModelCatalogOptionInput,
@@ -237,13 +199,8 @@ function agentModelOption(
 ): ModelCatalogOption | undefined {
   const named = resolveAgentModelDefinition(id);
   if (!named) return undefined;
-  // An Agent that inherits the default is described by the route it would
-  // run on here; the row keeps the bare id so selecting it sends the Agent.
   const routeId = pinInheritingAgentModel(id, input.agentDefaultModel);
   const entry = resolveAgentModelDefinition(routeId) ?? named;
-  // `getProviderForModel` resolves an available Agent to its base-model
-  // provider and falls back to `claude` for a stale base; either way the row
-  // groups under a real provider section and gates on `available`.
   const provider =
     getProviderForModel(entry.baseModel) ?? STALE_AGENT_DISPLAY_PROVIDER;
   const executionHarness = getExecutionHarnessForModel(routeId);
@@ -266,11 +223,6 @@ function agentModelOption(
     kind: 'agent',
     available: entry.available,
     ...(id === input.defaultModel ? { isDefault: true } : {}),
-    // The base model's effective declared set (CAN-2540 §1): an available
-    // Agent inherits its base model's real capability data so clients resolve
-    // the same tiers desktop does. A STALE Agent has no base set — the field
-    // stays absent so clients fall back to their provider cycle instead of
-    // reading the fallback as a declaration.
     ...(entry.available
       ? {
           supportedThinkingLevels: getEffectiveSupportedThinkingLevelsForModel(
@@ -290,10 +242,6 @@ function agentModelOption(
   };
 }
 
-/**
- * Project one registry model (or custom Agent) onto its catalog row. Returns
- * `undefined` only for an Agent-prefixed id with no registry entry.
- */
 export function buildModelCatalogOption(
   id: string,
   input: BuildModelCatalogOptionInput,

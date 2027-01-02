@@ -1,5 +1,3 @@
-// Re-exports exactly what this path exported from `github-workflows` before
-// the watcher leaves moved to protocol, so the graph caps stay off it.
 export {
   GITHUB_WORKFLOW_JOB_CONCLUSIONS,
   GITHUB_WORKFLOW_RUN_CONCLUSIONS,

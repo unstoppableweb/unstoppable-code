@@ -18,14 +18,6 @@ import {
 } from '../lib/preferences-store';
 import { registerIpcHandler } from './register';
 
-/**
- * IPC surface for the OS focus shortcut (CAN-1963). `update` is
- * try-then-save for the chord: a new chord is registered with the OS first
- * and persisted only once that succeeded, so a refused chord never becomes
- * the saved one and the previously working binding stays active. The
- * `enabled` flag is the user's intent and always persists.
- */
-
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
@@ -61,7 +53,6 @@ interface GlobalFocusShortcutConfig {
   accelerator: string;
 }
 
-/** The config on disk right now, falling back to `fallback` if it cannot be read. */
 async function readPersistedConfig(
   fallback: GlobalFocusShortcutConfig,
 ): Promise<GlobalFocusShortcutConfig> {
@@ -86,10 +77,6 @@ export async function handleUpdateGlobalFocusShortcut(
   const request = normalizeUpdateRequest(value);
   const service = getGlobalFocusShortcutService();
   if (request.accelerator !== undefined) {
-    // Refuse an explicitly supplied chord the validator rejects regardless of
-    // `enabled`: the service's disabled branch would otherwise substitute the
-    // default, and persisting that under `ok: true` would silently replace a
-    // good saved chord.
     const validation = validateGlobalShortcut(
       request.accelerator,
       toShortcutPlatform(process.platform),
@@ -117,10 +104,6 @@ export async function handleUpdateGlobalFocusShortcut(
     request.accelerator !== undefined &&
     next.accelerator !== savedConfig.accelerator;
   if (!result.ok && chordChanged) {
-    // A refused NEW chord never replaces the saved one. The service already
-    // restored the previous OS registration; re-applying the config that is
-    // on disk NOW (not the pre-await snapshot, which an overlapping accepted
-    // update may have superseded) makes the reported status describe it.
     const restored = service.apply(await readPersistedConfig(savedConfig));
     return {
       ok: false,
@@ -129,15 +112,6 @@ export async function handleUpdateGlobalFocusShortcut(
       status: restored.status,
     };
   }
-  // Either the OS accepted the config, or only `enabled` changed and the
-  // saved chord itself was refused. The latter still persists: there is no
-  // prior working binding to protect, and saving the user's intent keeps the
-  // status (and the checklist row) in the recoverable "blocked" state instead
-  // of silently snapping the toggle back to off.
-  //
-  // Fields the request did not name are read from the store's `current`
-  // inside the updater, not from the earlier snapshot, so an overlapping
-  // update that landed in between is not clobbered.
   let normalized: PreferencesData;
   try {
     normalized = await updatePreferencesFile((current) => ({
@@ -148,23 +122,13 @@ export async function handleUpdateGlobalFocusShortcut(
         : current.globalFocusShortcut,
     }));
   } catch (error) {
-    // The OS already holds the new registration. Put the persisted config
-    // back before surfacing the write failure, or this process would run an
-    // unsaved chord while the next launch re-applies the old one.
     service.apply(await readPersistedConfig(savedConfig));
     throw error;
   }
-  // `updatePreferencesFile` does not broadcast; renderer preference mirrors
-  // (Settings, the checklist) must see the new value without a reload.
   broadcastPreferencesSynced(normalized, projectPreferencesForRuntime);
   return result;
 }
 
-/**
- * The corrective write after a committed chord was refused: puts the working
- * chord back only while the refused one is still stored, so a newer choice
- * that landed meanwhile wins. Resolves true when it wrote.
- */
 export async function correctRefusedFocusShortcut(
   refused: string,
   restored: string,
@@ -179,8 +143,6 @@ export async function correctRefusedFocusShortcut(
       corrected = true;
     },
   );
-  // The corrective broadcast follows the save's optimistic one, which
-  // renderer mirrors tolerate.
   if (corrected)
     broadcastPreferencesSynced(persisted, projectPreferencesForRuntime);
   return corrected;

@@ -17,6 +17,7 @@ import type { RunShareScope } from '@canopy/protocol/runs';
 import { formatOrgNameList } from '@canopy/ui-shared/lib/org-lapse-sentence';
 import { reportClientAppError } from '@canopy/desktop-instrumentation/client';
 import {
+  ShareCompletionRolledBackError,
   SHARE_PANEL_COPY,
   type ShareAccess,
   type ShareAccessChoice,
@@ -103,7 +104,7 @@ function unavailableBody(state: ShareUnavailableState): JSX.Element {
       : [];
   return (
     <div className="flex flex-col text-center gap-2">
-      <p className="text-m font-semibold fg-primary">
+      <p className="text-m font-medium fg-primary">
         {state.reason === 'no-activity'
           ? 'This session can no longer be shared'
           : state.reason === 'blocked-by-org-billing'
@@ -147,11 +148,8 @@ interface ShareRunModalProps {
   onShared?: (result: ShareRunSuccess) => void | Promise<void>;
   checkEligibility?: () => Promise<ShareRunEligibilityResponse>;
   existingShare?: SharedRunMetadata;
-  /** Stops sharing the session (Stop sharing in ⚙). */
   onUnshare?: () => Promise<void>;
-  /** The Share button the panel anchors to. */
   anchorRef?: RefObject<HTMLElement | null>;
-  /** Session actions in ⚙, e.g. Comments. */
   menuItems?: readonly SharePanelMenuItem[];
 }
 
@@ -172,12 +170,6 @@ function runShareAccess(share: SharedRunMetadata | undefined): ShareAccess {
   });
 }
 
-/**
- * The session share, as the General access panel (CAN-8226): picking a team or organization
- * shares (or moves) the redacted session at once. A session whose activity
- * aged out, or that an organization's policy or billing blocks, shows why in
- * place of General access.
- */
 export function ShareRunModal({
   runTitle,
   ownerDocument,
@@ -199,8 +191,6 @@ export function ShareRunModal({
   );
   const externalId = share?.externalId;
 
-  // Another surface stopped or moved the share while the panel was open:
-  // follow it, unless this panel is the one changing it.
   const applyingRef = useRef(false);
   const liveShare =
     existingShare?.shareScope === 'private' ? undefined : existingShare;
@@ -229,7 +219,6 @@ export function ShareRunModal({
         if (cancelled || result.shareable) return;
         setUnavailable(unavailableFromRefusal(result));
       })
-      // The share itself reports the truth; record why the check failed.
       .catch((error: unknown) => {
         reportClientAppError(error);
       });
@@ -242,7 +231,11 @@ export function ShareRunModal({
     async (
       next: ShareAccessChoice,
     ): Promise<{ readonly link: string | null }> => {
-      if (next.kind === 'public')
+      if (
+        next.kind === 'public' ||
+        next.kind === 'private' ||
+        next.kind === 'invited'
+      )
         throw new Error('Choose a team or organization for this session.');
       const result = await onShare({
         shareScope: next.kind,
@@ -273,7 +266,6 @@ export function ShareRunModal({
               organizationName: next.target.name,
             }),
       };
-      // The cloud share landed: show it even if saving it locally fails.
       setShare({
         ...shared,
         ...(next.kind === 'team' && next.target.organizationId !== undefined
@@ -286,12 +278,15 @@ export function ShareRunModal({
       });
       try {
         await onShared?.(shared);
+      } catch (error) {
+        if (error instanceof ShareCompletionRolledBackError) setShare(share);
+        throw error;
       } finally {
         applyingRef.current = false;
       }
       return { link: await resolveSharedRunUrl(result.externalId) };
     },
-    [onShare, onShared],
+    [onShare, onShared, share],
   );
 
   const access = useMemo(() => runShareAccess(share), [share]);
@@ -326,6 +321,7 @@ export function ShareRunModal({
         ? {}
         : { blocked: unavailableBody(unavailable) })}
       onChangeAccess={onChangeAccess}
+      resendsShownAccess
       {...(stopSharing === undefined ? {} : { stopSharing })}
       {...(menuItems === undefined || share === undefined ? {} : { menuItems })}
       {...(anchorRef === undefined ? {} : { anchorRef })}

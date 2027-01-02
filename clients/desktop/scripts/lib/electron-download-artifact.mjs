@@ -3,8 +3,6 @@ import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { pathToFileURL } from 'node:url';
 
-// Keep these options aligned with the resolved Electron package's install.js.
-// Its own downloader retains mirror/proxy environment and cache/checksum policy.
 export async function downloadElectronArtifact(
   electronPackageJsonPath,
   {
@@ -33,9 +31,7 @@ export async function downloadElectronArtifact(
       });
       if (!result.error && result.status === 0 && result.stdout.trim() === '1')
         arch = 'arm64';
-    } catch {
-      // Match install.js: failed Rosetta detection retains the requested arch.
-    }
+    } catch {}
   }
   const downloader =
     downloadArtifact ??
@@ -57,7 +53,6 @@ export async function downloadElectronArtifact(
 }
 
 if (import.meta.main) {
-  // Reserve stdout for exactly one structured result, even if a dependency logs.
   console.log = console.error;
   try {
     const archivePath = await downloadElectronArtifact(process.argv[2]);

@@ -13,7 +13,7 @@ import type {
   ExecutionSummary,
 } from '@canopy/execution-engine/node/pipelines/executor/types';
 import { settleDiscardedPipelineRun } from '../automations/pipeline-run-chat-sends';
-import type { ArchiveIoOperationRequest } from '../archive/archive-io-protocol';
+import type { ArchiveIoOperationRequest } from '@canopy/core-runtime/node/archive/io/archive-io-protocol';
 import { logMainProcessWarn } from '../lib/main-process-logging';
 import { relocateExecutionStateArtifactPaths } from './execution-state-relocation';
 import { notifyDurablePausedPipelinesChanged } from './paused-pipeline-cache-signal';
@@ -37,7 +37,6 @@ const UNREADABLE_FILE_LOG_SAMPLE_SIZE = 20;
 
 interface CleanupResult {
   warnings: string[];
-  relocatedCount: number;
   failedRelocationIds: string[];
 }
 
@@ -72,15 +71,11 @@ function isCleanableStatus(status: ExecutionSummary['status']): boolean {
 async function cancelRunningExecutions(
   running: ExecutionSummary[],
 ): Promise<PromiseSettledResult<ExecutionSummary>[]> {
-  // Local import: the dispatch path reaches back into the desktop runtime.
   const { drainPipelineThroughLocalWorker } =
     await import('./pipeline-worker-dispatch');
   return Promise.allSettled(
     running.map(async (summary) => {
       try {
-        // The worker's drain waits a bounded time and never force-writes a
-        // terminal state, so a run still stopping keeps its cancellation
-        // marker and running state for a later archive retry.
         await drainPipelineThroughLocalWorker(summary.id);
         return summary;
       } catch {
@@ -90,7 +85,6 @@ async function cancelRunningExecutions(
   );
 }
 
-/** Stop live pipeline processes while retaining their state for archival. */
 export async function drainWorktreePipelines(
   projectId: string,
   worktreeId: string,
@@ -132,16 +126,6 @@ export async function cleanupWorktreePipelines(
       );
       summaries = listed.summaries;
       if (listed.unreadableFiles.length > 0) {
-        // Unreadable state files cannot be attributed to any worktree, so
-        // this cleanup never deletes them — leaving them in place loses
-        // nothing, and failing the archive here would brick every worktree
-        // deletion over a single foreign file in the shared executions dir.
-        // They are not this worktree's runs and the person archiving cannot
-        // act on them, so they go to the main log rather than the archive's
-        // user-facing warnings (records left by a pre-CAN-6551 root
-        // migration otherwise surface as a toast on every archive). Every
-        // archive repeats this entry while the files remain, so only a
-        // bounded sample of names is logged to keep the capped log useful.
         logMainProcessWarn(
           `[worktree-cleanup] Skipped ${listed.unreadableFiles.length} unreadable workflow execution state file(s) left in place`,
           {
@@ -162,7 +146,6 @@ export async function cleanupWorktreePipelines(
     }
     return {
       warnings: ['Failed to list workflow executions for cleanup'],
-      relocatedCount: 0,
       failedRelocationIds: [],
     };
   }
@@ -172,7 +155,7 @@ export async function cleanupWorktreePipelines(
   );
 
   if (worktreeExecutions.length === 0) {
-    return { warnings, relocatedCount: 0, failedRelocationIds: [] };
+    return { warnings, failedRelocationIds: [] };
   }
 
   const running = worktreeExecutions.filter((s) => s.status === 'running');
@@ -180,12 +163,10 @@ export async function cleanupWorktreePipelines(
     isCleanableStatus(s.status),
   );
 
-  // Cancel running executions concurrently, each with a 10s timeout
   const cancelResults = await cancelRunningExecutions(running);
 
   for (const result of cancelResults) {
     if (result.status === 'fulfilled') {
-      // Successfully cancelled — add to cleanable set
       cleanable.push(result.value);
     } else {
       const failedId =
@@ -198,7 +179,6 @@ export async function cleanupWorktreePipelines(
     }
   }
 
-  let relocatedCount = 0;
   const failedRelocationIds: string[] = [];
   const deletedStateIds: string[] = [];
   const artifactResults = await Promise.allSettled(
@@ -241,7 +221,6 @@ export async function cleanupWorktreePipelines(
                 throw error;
               });
           }
-          // The live artifacts are deleted next; the copy must survive power loss.
           if (await pathExists(destination)) await syncTreeDurably(destination);
           await saveExecutionState(
             relocateExecutionStateArtifactPaths(
@@ -253,12 +232,7 @@ export async function cleanupWorktreePipelines(
             destinationRoot,
             { durable: true },
           );
-          relocatedCount += 1;
         } catch {
-          // A manifest may still be committed for other successfully copied
-          // executions. Do not leave a partial state file or artifact tree in
-          // that visible container: the live copy remains authoritative and a
-          // later delete attempt can retry the relocation from scratch.
           await deleteExecutionArtifacts(summary.id, destinationRoot).catch(
             () => undefined,
           );
@@ -267,7 +241,6 @@ export async function cleanupWorktreePipelines(
       }
       await deleteExecutionState(summary.id, runtime.executionsDir);
       deletedStateIds.push(summary.id);
-      // Deleting one that had not ended reports no event (CAN-9951).
       if (summary.status === 'paused' || summary.status === 'pending')
         settleDiscardedPipelineRun(summary.id);
       await fs.rm(path.join(runtime.executionsDir, summary.id), {
@@ -300,5 +273,5 @@ export async function cleanupWorktreePipelines(
   if (deletedStateIds.length > 0) {
     notifyDurablePausedPipelinesChanged(deletedStateIds);
   }
-  return { warnings, relocatedCount, failedRelocationIds };
+  return { warnings, failedRelocationIds };
 }

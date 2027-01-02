@@ -63,15 +63,6 @@ const OPEN_LABEL = 'Open';
 
 function noop(): void {}
 
-/**
- * Copy/open actions for a shareable link attached to a toast. Rendered inside
- * both the compact toast and its detail modal so a "shared" notification always
- * hands the user the link. Both are the standard 28px toast action button,
- * each with a leading glyph, so they read as one set of peer actions
- * (CAN-3510). Copy is the shared `CopyLinkButton` in its `notice` variant, so
- * its copy behavior and `Copied` confirmation stay in one place. Clicks stop propagation so they
- * never trigger the toast's own navigate-and-dismiss behavior.
- */
 function ToastLinkActions({ link }: { link: ToastLink }): JSX.Element {
   const handleOpen = (e: MouseEvent<HTMLButtonElement>): void => {
     e.stopPropagation();
@@ -129,10 +120,6 @@ function modalTitle(type: Toast['type']): string {
   }
 }
 
-/**
- * Opens where a background failure happened. A failure naming a worktree stays
- * up unless that worktree's context opens, so a refused switch loses nothing.
- */
 function openToastFailureOrigin(toast: Toast, onOpened: () => void): void {
   const origin = toast.failure?.origin;
   if (origin === undefined) return;
@@ -150,12 +137,10 @@ function openToastFailureOrigin(toast: Toast, onOpened: () => void): void {
   });
 }
 
-/** The error a toast's reference row and `Report this` describe. */
 function reportedError(toast: PinnedToast): AppError | undefined {
   return toast.failure?.error ?? toast.reference;
 }
 
-/** Runs a defect's card or details under the account's report capability. */
 function WithToastReportEligibility({
   toast,
   children,
@@ -189,8 +174,7 @@ function ModalMetaDetails({
         <span>
           <span className="fg-secondary/60">Title</span>{' '}
           <span
-            // A custom Bot's chat toast is titled with the Bot's name.
-            className={`font-semibold fg-primary/80 ${POSTHOG_REPLAY_MASK_CLASS}`}
+            className={`font-medium fg-primary/80 ${POSTHOG_REPLAY_MASK_CLASS}`}
             data-testid="toast-detail-title"
           >
             {meta.title}
@@ -201,7 +185,7 @@ function ModalMetaDetails({
         <span>
           <span className="fg-secondary/60">Category</span>{' '}
           <span
-            className="font-semibold fg-primary/80"
+            className="font-medium fg-primary/80"
             data-testid="toast-detail-category"
           >
             {toastCategoryLabel(meta.category)}
@@ -275,7 +259,6 @@ function ToastDetailModal({
   const handleNavigate =
     projectId !== undefined && worktreeId !== undefined && canNavigateToWorktree
       ? (): void => {
-          // A worktree in another organization opens once its context does.
           openInWorkspaceContext(projectId, (): void => {
             if (
               navigateToToastWorktree(
@@ -300,8 +283,6 @@ function ToastDetailModal({
       }
       titleId="toast-detail-modal-title"
       slotGap="item"
-      // Error, chat, and hook messages can quote output or replies, so their
-      // detail body is blocked; the card around it is recorded.
       blockFromReplay={
         toastMessageReplayClass(
           toast.type,
@@ -331,7 +312,18 @@ function ToastDetailModal({
             </div>
           )}
           {toast.meta?.action && (
-            <div className="flex justify-end">
+            <div className="flex justify-end gap-2">
+              {toast.meta.secondaryAction !== undefined && (
+                <ToastActionButton
+                  data-testid={
+                    toast.meta.secondaryAction.testId ??
+                    'toast-secondary-action'
+                  }
+                  label={toast.meta.secondaryAction.label}
+                  run={toast.meta.secondaryAction.onClick}
+                  onDone={onActionDone}
+                />
+              )}
               <ToastActionButton
                 data-testid="toast-action"
                 label={toast.meta.action.label}
@@ -385,8 +377,6 @@ interface StackedToast extends ToastStackItem {
   readonly toast: PinnedToast;
 }
 
-// One stack item per store toast, so an unchanged toast keeps its identity
-// across store updates and the stack leaves it alone.
 const stackedToasts = new WeakMap<PinnedToast, StackedToast>();
 
 function stacked(toast: PinnedToast): StackedToast {
@@ -402,12 +392,6 @@ function stacked(toast: PinnedToast): StackedToast {
   return item;
 }
 
-/**
- * One toast in the early-access stack: the shared `Notice` on the stack's
- * floating card. A toast with an `onClick` or a live worktree opens its
- * destination when the card itself is clicked; its buttons do only their own
- * job.
- */
 function StackToastCard(props: {
   toast: PinnedToast;
   onExpand: () => void;
@@ -454,8 +438,6 @@ function StackToastCardBody({
       worktreeId,
       hasHydratedProjects,
     );
-  // As in notification history, a toast naming a worktree opens it even when
-  // it carries no click handler of its own (script, hook and git failures).
   const hasDestination = hasWorktreeTarget
     ? canNavigateToWorktree
     : !!toast.onClick;
@@ -482,23 +464,16 @@ function StackToastCardBody({
       return;
     }
     if (projectId === undefined || worktreeId === undefined) return;
-    // The toast stays up unless its worktree's context opens and it shows.
     openInWorkspaceContext(projectId, (): void => {
-      if (navigateToToastWorktree(projectId, worktreeId)) onDismiss();
+      if (navigateToToastWorktree(projectId, worktreeId) && !toast.pinned)
+        onDismiss();
     });
   };
-  // An ordinary update from a project wears that project's icon in place of
-  // the neutral info glyph. A failure, warning, or success keeps its own
-  // glyph, whose shape and ink carry the outcome.
   const knownProject =
     projectId === undefined
       ? undefined
       : projects.find((entry) => entry.id === projectId);
   const project = toast.type === 'info' ? knownProject : undefined;
-  // The headline names the project, then, muted, the worktree's animal name
-  // or the Cowork entry's name. The toast's own title leads otherwise, then
-  // its category. A title the headline displaces opens the message instead,
-  // so it is never lost.
   const worktree =
     knownProject && knownProject.type !== 'cowork'
       ? knownProject.worktrees.find((entry) => entry.uuid === worktreeId)
@@ -511,7 +486,6 @@ function StackToastCardBody({
         : worktree
           ? worktreeNameOf(worktree)
           : undefined;
-  // The live project names itself; some producers send no workspaceName.
   const projectName = knownProject?.name || meta?.workspaceName || undefined;
   const contextName =
     projectName !== undefined && worktreeName !== undefined
@@ -533,15 +507,9 @@ function StackToastCardBody({
       ? message.slice(0, message.length - messageContext.length).trimEnd()
       : message,
   );
-  // The text preview can keep a message that still wraps past the three-line
-  // clamp; the clamp reports that, and the card then opens the full message.
   const [clampOverflow, setClampOverflow] = useState(false);
   const truncated =
     preview.truncated || clampOverflow || preview.text !== message;
-  // The card opens the destination the toast names. A cut-off toast that only
-  // has its worktree opens its message in full instead (the dialog links the
-  // worktree), so a click never discards text the card could not show.
-  // A failure's message always wins: its details link the origin too.
   const activate =
     hasDestination &&
     (toast.failure === undefined
@@ -554,6 +522,7 @@ function StackToastCardBody({
   const opensDestination = activate === openDestination;
   const link = meta?.link;
   const action = meta?.action;
+  const secondaryAction = meta?.secondaryAction;
   const copyDetails = meta?.copyDetails;
   const failure = toast.failure;
   const reported = reportedError(toast);
@@ -580,6 +549,14 @@ function StackToastCardBody({
               ? {}
               : { telemetry: reportedTelemetry })}
             onReport={onReport}
+          />
+        )}
+        {secondaryAction !== undefined && (
+          <ToastActionButton
+            data-testid={secondaryAction.testId ?? 'toast-secondary-action'}
+            label={secondaryAction.label}
+            run={secondaryAction.onClick}
+            onDone={secondaryAction.keepOpen === true ? noop : onDismiss}
           />
         )}
         {action !== undefined && (
@@ -628,13 +605,11 @@ function StackToastCardBody({
           headline === undefined ? undefined : (
             <span
               data-testid="toast-meta-title"
-              // The headline names the worktree or project when it has one.
               className={
                 headline === contextName ? POSTHOG_REPLAY_MASK_CLASS : undefined
               }
             >
               {projectName !== undefined && worktreeName !== undefined ? (
-                // A long entry name truncates; the project stays whole.
                 <span className="flex min-w-0">
                   <span className="shrink-0">{projectName}</span>
                   <span
@@ -654,8 +629,6 @@ function StackToastCardBody({
           )
         }
         text={preview.text}
-        // A message that names a person, such as an invite, opts out of
-        // session replay.
         blockTextFromReplay={
           toastMessageReplayClass(
             toast.type,
@@ -668,8 +641,6 @@ function StackToastCardBody({
           : { textContext: messageContext })}
         onOverflowChange={setClampOverflow}
         footer={
-          // A card that leaves the row off relies on Report this for the
-          // reference; without Report this (a guest) the row stays.
           reported === undefined ||
           (toast.hideReference === true && canReport) ? undefined : (
             <ToastFailureReference error={reported} />
@@ -682,17 +653,14 @@ function StackToastCardBody({
   );
 }
 
-/**
- * The early-access toast stack: the shared `ToastStack` over this window's
- * toasts. Expiry and swipes hide a toast (it stays in notification history);
- * Dismiss removes it, as in the original list.
- */
 function ToastStackHost({
   placement,
   urgentOnly,
+  notices,
 }: {
   placement: InAppNotificationPlacement;
   urgentOnly: boolean;
+  notices: ReactNode;
 }): JSX.Element {
   const all = useSyncExternalStore(
     toastStack.subscribe,
@@ -706,8 +674,6 @@ function ToastStackHost({
   const dismissToast = useToastStore((state) => state.dismissToast);
   const expireToast = useToastStore((state) => state.expireToast);
   const [expandedToast, setExpandedToast] = useState<Toast | null>(null);
-  // Its own copy of the toast: closed when a paired computer's teardown
-  // revokes it (CAN-8042).
   useEffect(
     () =>
       subscribeToastRevocations((revoked) => {
@@ -717,8 +683,6 @@ function ToastStackHost({
       }),
     [],
   );
-  // Here, not on the card: the form outlives a toast that is cleared, replaced
-  // or dismissed while it is open.
   const [report, setReport] = useState<ToastFailureReport | null>(null);
   const openReport = (next: ToastFailureReport): void => {
     setExpandedToast(null);
@@ -729,10 +693,6 @@ function ToastStackHost({
     <>
       <div
         data-testid="toast-stack-host"
-        // The in-app browser is a native view that paints over the page
-        // whatever the z-index; it steps aside for anything carrying this
-        // attribute. Cards move by transform, which nothing reports, so this
-        // still box around the resting stack speaks for them.
         data-canopy-browser-native-overlay={
           toasts.length > 0 ? 'true' : undefined
         }
@@ -742,9 +702,9 @@ function ToastStackHost({
           placement={placement}
           toasts={toasts.map(stacked)}
           onClose={expireToast}
-          // A two-finger trackpad swipe toward the stack's side hides a
-          // toast, as dragging it away does.
           swipeInput={toastTrackpadSwipe}
+          notices={notices}
+          noticesHidden={urgentOnly}
           renderToast={(item): JSX.Element => (
             <div data-toast-id={item.toast.id} data-testid={item.toast.testId}>
               <StackToastCard
@@ -762,10 +722,8 @@ function ToastStackHost({
           toast={expandedToast}
           onClose={(): void => setExpandedToast(null)}
           onActionDone={(): void => {
-            // A slow action can finish after its dialog closed and another
-            // toast's opened: close only the dialog it was started from.
-            const { id } = expandedToast;
-            dismissToast(id);
+            const { id, meta } = expandedToast;
+            if (meta?.action?.keepOpen !== true) dismissToast(id);
             setExpandedToast((current) =>
               current?.id === id ? null : current,
             );
@@ -797,22 +755,21 @@ function ToastStackHost({
 }
 
 export interface ToastContainerProps {
-  /** The corner the surrounding notification container is pinned to. */
   placement?: InAppNotificationPlacement;
-  /**
-   * Only the toasts that must be seen whatever the settings (`forceInApp`),
-   * such as another device taking control: while first-run onboarding
-   * covers the window, the rest wait.
-   */
   urgentOnly?: boolean;
+  notices?: ReactNode;
 }
 
-/**
- * The window's shared notification stack.
- */
 export function ToastContainer({
   placement = DEFAULT_IN_APP_NOTIFICATION_PLACEMENT,
   urgentOnly = false,
+  notices,
 }: ToastContainerProps): JSX.Element {
-  return <ToastStackHost placement={placement} urgentOnly={urgentOnly} />;
+  return (
+    <ToastStackHost
+      placement={placement}
+      urgentOnly={urgentOnly}
+      notices={notices}
+    />
+  );
 }

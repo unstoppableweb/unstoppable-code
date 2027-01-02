@@ -1,26 +1,3 @@
-// ---------------------------------------------------------------------------
-// Pipeline dependency manifest wire contracts (CAN-1314).
-//
-// A pipeline may declare the capabilities it depends on — plugins, skills,
-// MCP servers, connectors, local runtimes, and local packages — so install
-// surfaces can show a readiness menu before the first run and the executor
-// can degrade gracefully when optional dependencies are absent.
-//
-// These shapes are the single source of truth for every surface that
-// serializes dependencies across the desktop/web boundary (pipeline YAML,
-// shared-pipeline payloads, pinned public-share snapshots). Structural
-// normalization lives here so web and desktop parse identically; pipeline-
-// context validation (step references, duplicate ids, projection from
-// `plugin_collections`) lives in `@canopy/desktop-shared`.
-//
-// The manifest must never carry credentials or machine-specific private
-// values: the schema has no credential fields and free-text fields are
-// rejected when they contain secret-like content.
-//
-// This module must remain pure: no Node, Electron, React, Prisma, Next.js,
-// or app imports. It runs in the renderer, the main process, and the web app.
-// ---------------------------------------------------------------------------
-
 import {
   normalizeShareablePluginRef,
   type ShareablePluginRef,
@@ -38,17 +15,6 @@ export const PIPELINE_DEPENDENCY_KINDS = [
 
 export type PipelineDependencyKind = (typeof PIPELINE_DEPENDENCY_KINDS)[number];
 
-/**
- * Declared behavior when a dependency is missing, denied, or unhealthy.
- *
- * - `block` — affected steps cannot run (default for required dependencies).
- * - `skip` — affected steps are skipped (default for optional dependencies).
- * - `reduced` — affected steps are skipped and the run is labeled
- *   reduced-capability.
- * - `queue` — reserved: declared on the wire but not yet executable.
- * - `alternative` — a compatible alternative from `alternatives` can satisfy
- *   the dependency.
- */
 export const PIPELINE_DEPENDENCY_FALLBACKS = [
   'block',
   'skip',
@@ -69,10 +35,6 @@ export const PIPELINE_DEPENDENCY_HEALTH_CHECKS = [
 export type PipelineDependencyHealthCheck =
   (typeof PIPELINE_DEPENDENCY_HEALTH_CHECKS)[number];
 
-/**
- * Live readiness of a dependency on the local machine. `installed` and
- * `connected` are the satisfied states; everything else needs attention.
- */
 export const PIPELINE_DEPENDENCY_STATUSES = [
   'installed',
   'connected',
@@ -104,38 +66,21 @@ export const PIPELINE_DEPENDENCY_ACTIONS = [
 export type PipelineDependencyAction =
   (typeof PIPELINE_DEPENDENCY_ACTIONS)[number];
 
-/**
- * How a missing dependency can be prepared.
- *
- * - `guided` — the app can install it after explicit user approval.
- * - `instructions` — the app only shows the declared manual instructions;
- *   nothing is executed on the user's behalf.
- */
 export interface PipelineDependencyInstall {
   mode: 'guided' | 'instructions';
   instructions?: string;
 }
 
 interface PipelineDependencyBase {
-  /** Stable manifest-unique id, referenced by `alternatives`. */
   id: string;
   required: boolean;
-  /** Human-readable capability this dependency enables. */
   capability?: string;
-  /**
-   * Step ids affected when the dependency is missing. Omitted means the
-   * dependency affects the whole pipeline unless desktop normalization merges
-   * a matching plugin-collection default with non-empty inferred step reach.
-   */
   steps?: string[];
-  /** Supported version range (free-form range expression, e.g. ">=2.40"). */
   version?: string;
   fallback: PipelineDependencyFallback;
   config_deferrable?: boolean;
   health_check?: PipelineDependencyHealthCheck;
-  /** Data-access boundary shown to the user; never credentials. */
   privacy?: string;
-  /** Sibling dependency ids that can satisfy the same capability. */
   alternatives?: string[];
   install?: PipelineDependencyInstall;
 }
@@ -152,32 +97,23 @@ export interface PipelinePluginDependency extends PipelineDependencyBase {
 
 export interface PipelineMcpDependency extends PipelineDependencyBase {
   kind: 'mcp';
-  /**
-   * Portable MCP target. Raw serverId/configId refs are machine-local and
-   * must never appear in a manifest; the curated-catalog id is the portable
-   * identity importers resolve locally.
-   */
   server: { catalog_id: string };
 }
 
 export interface PipelineConnectorDependency extends PipelineDependencyBase {
   kind: 'connector';
-  /** Connector identity, e.g. `github`. */
   connector: string;
 }
 
 export interface PipelineLocalRuntimeDependency extends PipelineDependencyBase {
   kind: 'local_runtime';
-  /** Runtime identity, e.g. `ollama`. */
   runtime: string;
 }
 
 export interface PipelineLocalPackageDependency extends PipelineDependencyBase {
   kind: 'local_package';
   package: {
-    /** Executable probed on PATH, e.g. `gh`. */
     probe: string;
-    /** Flag that prints the version, e.g. `--version`. */
     version_flag?: string;
   };
 }
@@ -190,13 +126,6 @@ export type PipelineDependency =
   | PipelineLocalRuntimeDependency
   | PipelineLocalPackageDependency;
 
-/**
- * Raw manifest input variant of a dependency: `required` and `fallback` may
- * be omitted, in which case normalization applies the documented defaults
- * (`required: false`; `fallback: block` for required entries, `skip`
- * otherwise). `Pipeline.dependencies` uses this shape; every normalized
- * surface uses the strict {@link PipelineDependency}.
- */
 type AsDependencyInput<T extends PipelineDependency> = Omit<
   T,
   'required' | 'fallback'
@@ -212,12 +141,6 @@ export type PipelineDependencyInput =
   | AsDependencyInput<PipelineConnectorDependency>
   | AsDependencyInput<PipelineLocalRuntimeDependency>
   | AsDependencyInput<PipelineLocalPackageDependency>;
-
-// ---------------------------------------------------------------------------
-// Structural normalization. Throws on invalid input with `${context} ...`
-// messages so desktop normalization and web pinned-snapshot parsing report
-// identical errors.
-// ---------------------------------------------------------------------------
 
 const SECRET_LIKE_PATTERNS: readonly RegExp[] = [
   /\bcsk_[A-Za-z0-9_-]{43}(?![A-Za-z0-9_-])/,
@@ -235,11 +158,6 @@ const SECRET_LIKE_PATTERNS: readonly RegExp[] = [
   /\b(?:api[_-]?key|access[_-]?key|token|secret|password|passwd|credentials?)\b\s*[:=]\s*['"]?[A-Za-z0-9_\-/.+]{8,}/i,
 ];
 
-/**
- * Return `true` when free-form text looks like it embeds a credential.
- * Deliberately pattern-based and conservative: manifests describe
- * capabilities and instructions, never secret values.
- */
 export function containsSecretLikeContent(text: string): boolean {
   return SECRET_LIKE_PATTERNS.some((pattern) => pattern.test(text));
 }
@@ -284,16 +202,6 @@ function readOptionalText(
   return readRequiredString(value, context, field);
 }
 
-/**
- * Recursively reject secret-like content in EVERY string of a raw manifest
- * entry — ids, kind targets, nested refs, and free text alike — before any
- * field-specific normalization runs. This is the no-credentials contract's
- * single enforcement point; per-field readers do not re-check.
- *
- * Exported so consumers that assemble dependency rows from other declared
- * sources (e.g. `plugin_collections` defaults projected into dependency
- * rows) enforce the same contract on those inputs.
- */
 const MAX_SECRET_SCAN_DEPTH = 32;
 
 export function assertNoSecretLikeContent(
@@ -301,9 +209,6 @@ export function assertNoSecretLikeContent(
   context: string,
   path: readonly string[] = [],
 ): void {
-  // YAML aliases can produce shared or cyclic references in parsed input;
-  // the visited set and depth cap bound the traversal so an untrusted
-  // manifest cannot stack-overflow or wedge normalization.
   const visited = new WeakSet<object>();
   const visit = (
     entry: unknown,
@@ -449,14 +354,6 @@ function readEnumField<T extends string>(
   return match;
 }
 
-/**
- * Reject unknown keys in a raw shareable-ref object and its nested
- * source/marketplace before delegating to `normalizeShareablePluginRef`
- * (which builds a clean object but tolerates extra input fields). Manifest
- * refs must not smuggle credential-named fields through raw-YAML
- * persistence. Unknown `type` discriminators are left for the ref
- * normalizer's own error.
- */
 function assertShareableRefOnlyKeys(
   ref: Record<string, unknown>,
   context: string,
@@ -574,13 +471,6 @@ function readDependencyBase(
   return { base, record: value };
 }
 
-/**
- * Structurally normalize one manifest entry. Throws on invalid input.
- *
- * Pipeline-context rules (duplicate ids across the manifest, `steps`
- * referencing real step ids, `alternatives` referencing sibling ids,
- * unsupported-at-runtime fallbacks) are the caller's responsibility.
- */
 export function normalizePipelineDependency(
   value: unknown,
   context: string,

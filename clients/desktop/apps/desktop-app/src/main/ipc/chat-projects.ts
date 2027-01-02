@@ -1,3 +1,4 @@
+import { ConfirmedRepositoriesSchema } from '@canopy/protocol/remote-control/shell/project-deletion-discard-schemas';
 import { revealCoworkFolderLocation } from '../lib/cowork-folder-location';
 import { shell } from 'electron';
 import type {
@@ -76,6 +77,7 @@ import {
 import { resolveCoworkWorkspaceId } from '../lib/cowork-migration-map';
 import { partlySaved } from '../lib/daemon-workspace-metadata-route';
 import { deleteWorkspace } from '../lib/workspace-deletion';
+import { remoteBridgeRemovalCheck } from '../remote-control/host/removal-authorization';
 import { getCoworkWorkspaceRootDir } from '../lib/paths';
 import { validateId } from '../lib/validation';
 import { recordStandaloneProjectCrudTelemetry } from '../lib/desktop-telemetry';
@@ -156,14 +158,9 @@ function isRemoteNotFound(error: unknown): boolean {
 
 type ChatProjectListStep = 'sidebar_read' | 'default_provision';
 
-/** Keys already recorded; capped so a varied failure cannot grow it. */
 const recordedChatProjectListFailures = new Set<string>();
 const MAX_RECORDED_CHAT_PROJECT_LIST_FAILURES = 20;
 
-/**
- * Records a failed list once per process for each step and error, since the
- * renderer retries the list (CAN-7316). Best effort; the message is dropped.
- */
 function recordChatProjectListFailed(
   step: ChatProjectListStep,
   thrown: unknown,
@@ -185,9 +182,7 @@ function recordChatProjectListFailed(
       reason: step,
       error,
     });
-  } catch {
-    // Diagnostics are best effort; the caller still gets the original error.
-  }
+  } catch {}
 }
 
 export async function listChatProjects(): Promise<ChatProjectListResponse> {
@@ -220,11 +215,6 @@ async function requireChatProject(
   return project;
 }
 
-/**
- * CAN-9908: the empty workspace a template or Blueprint install seeds,
- * created as chat-project:create creates one: `core.workspace.create` for a
- * daemon-routable caller, else in process.
- */
 async function createTemplateCoworkProject(
   name: string,
   caller: CanopyCallerDescriptor,
@@ -241,25 +231,11 @@ async function createTemplateCoworkProject(
     throw coworkCreatesClosedError();
   const project =
     routed?.created ??
-    (await createCoworkWorkspace(
-      name,
-      undefined,
-      undefined,
-      undefined,
-      admission.signal,
-    ));
+    (await createCoworkWorkspace(name, undefined, admission.signal));
   if (admission.signal.aborted) throw coworkCreatesClosedError();
   return project;
 }
 
-/**
- * A local window's create is decided by the daemon's `core.workspace.create`
- * (CAN-9912 L6 S2), which writes only the index entry and manifest. Main then
- * runs its own post-commit effects: the managed home scaffold (main-owned
- * storage) and the Work Entry activation; the route's `afterSave` already
- * scheduled the sidebar refresh. Anything the route keeps in process is
- * created as before.
- */
 async function createChatProject(
   req: CreateChatProjectRequest,
   caller: CanopyCallerDescriptor,
@@ -282,13 +258,7 @@ async function createChatProject(
   }
   const project =
     routed?.created ??
-    (await createCoworkWorkspace(
-      req.name,
-      undefined,
-      undefined,
-      undefined,
-      admission.signal,
-    ));
+    (await createCoworkWorkspace(req.name, undefined, admission.signal));
   if (admission.signal.aborted) {
     throw coworkCreatesClosedError();
   }
@@ -299,17 +269,6 @@ async function createChatProject(
   return { project };
 }
 
-/**
- * A save splits by owner (A28'(a)), each part its own write, in order: its
- * Cowork settings project `core.workspace.cowork.update`, whose boundary
- * retries a stale-file refusal (W5d2 P2); its name, color and Always show are
- * `core.workspace.update` (CAN-10226), and its explicit default plugins are
- * `core.workspace.plugins.update` (CAN-10263), both decided only by the
- * daemon. The whole save is admitted first, so a refusal writes no part. The
- * settings land first, so explicit default plugins win over a preset chosen
- * in the same save (CAN-7661). A part failing after an earlier one committed
- * is "may have been saved".
- */
 async function updateChatProject(
   req: UpdateChatProjectRequest,
   commands: Pick<
@@ -341,7 +300,6 @@ async function updateChatProject(
   };
   const hasPresentation = Object.keys(presentation).length > 0;
   const parts: (() => Promise<unknown>)[] = [];
-  // An empty save still applies the selected preset again, as before.
   if (
     Object.values(settings).some((value) => value !== undefined) ||
     (!hasPresentation && defaultPluginSelections === undefined)
@@ -376,23 +334,24 @@ async function updateChatProject(
 async function deleteChatProject(
   req: DeleteChatProjectRequest,
   lifecycle: Pick<ProjectedWorkspaceLifecycleCommands, 'deleteWorkspace'>,
+  assertCanRemove: (() => void) | undefined,
 ): Promise<void> {
   validateId(req.projectId, 'projectId');
   if (req.chatDisposition !== 'move' && req.chatDisposition !== 'delete') {
     throw new Error('Invalid chatDisposition');
   }
+  const confirmedRepositories = ConfirmedRepositoriesSchema.optional().parse(
+    req.confirmedRepositories,
+  );
 
   const workspaceId = req.projectId;
-  // The canonical deletion (W6c2) runs the delegate and background-work
-  // admission in the workspace and sentinel scopes, tears down sessions and
-  // removes the project. `coworkProject` refuses a code project or an
-  // unindexed id as "Chat project not found" before any effect.
-  // Projected as core.workspace.delete (W7b-2a), running this request.
   await lifecycle.deleteWorkspace({ workspaceId }, () =>
     deleteWorkspace({
       workspaceId,
       source: 'chat_project_delete',
       coworkProject: true,
+      ...(confirmedRepositories && { confirmedRepositories }),
+      ...(assertCanRemove && { assertCanRemove }),
     }),
   );
   recordStandaloneProjectCrudTelemetry({
@@ -444,15 +403,9 @@ async function getChatProjectTemplateShare(
     const externalId = project.sharedTemplateExternalId;
     let snapshot;
     let summary;
-    // Set when the share is found at reader 1 only.
     let pinsUnreadable = false;
     try {
       [snapshot, summary] = await Promise.all([
-        // CAN-10044 rule U2: read as a reader of pins, so a plugin the
-        // sharer updated reads as a change. A web that can't read the stored
-        // pins answers not found at reader 2 only (U4): ask again at reader 1
-        // before treating the share as gone, and offer the Update that
-        // stores a document it can read.
         getWorkspaceTemplateShareSnapshot(externalId, undefined, {
           readPluginPins: true,
         }).catch(async (error: unknown) => {
@@ -491,11 +444,6 @@ async function getChatProjectTemplateShare(
 async function publishChatProjectTemplateShare(
   req: ChatProjectTemplateShareRequest,
 ): Promise<ChatProjectTemplateShareInfo> {
-  // Nothing is published until the template share request, so a failed
-  // check before it is definite.
-  // CAN-10044 rule W3: the renderer's document is read unpinned; the pins
-  // come from this computer's own catalog. A pin is extra: a catalog that
-  // can't be read publishes the document without pins, as before.
   const document = await withShareStage('access', () =>
     Promise.resolve()
       .then(() => validatedTemplateShareRequest(req))
@@ -559,10 +507,6 @@ async function publishChatProjectTemplateShare(
         };
       } catch (error) {
         if (!isRemoteNotFound(error)) throw error;
-        // A public snapshot is not ownership proof. After an account switch,
-        // the old share still resolves anonymously but authenticated republish
-        // correctly returns 404. Clear that identity, keep the durable retry
-        // key, and publish a current-account share through the idempotent path.
         await clearCoworkWorkspaceTemplateShare(
           project.id,
           'template_share_publish',
@@ -748,8 +692,6 @@ export function registerChatProjectHandlers(runtime: {
             { readPluginPins: true },
           )
         : null;
-    // CAN-10044 rule W5: plugin pins are read only from main's own fetch of
-    // the reviewed share, never from a renderer's template.
     const parsed = sharedSnapshot
       ? validateSharedWorkspaceTemplateDocument(sharedSnapshot.template, {
           keepPluginPins: true,
@@ -768,8 +710,6 @@ export function registerChatProjectHandlers(runtime: {
             : {}),
         }
       : req.sourceTemplate;
-    // CAN-9908: the empty workspace is `core.workspace.create` for this
-    // caller, as chat-project:create's; core-daemon then seeds it.
     const caller = runtime.resolveCaller(event);
     return admitCoworkCreate((admission) =>
       serializeChatProjectOperation(async () => {
@@ -998,7 +938,6 @@ export function registerChatProjectHandlers(runtime: {
   registerIpcHandler<[UpdateChatProjectRequest], void>(
     IPC_CHANNELS.chatProjectUpdate,
     async (event, req) => {
-      // Resolved before any write, so an untrusted sender changes nothing.
       const target = {
         dispatcher: runtime.dispatcher,
         caller: runtime.resolveCaller(event),
@@ -1021,13 +960,13 @@ export function registerChatProjectHandlers(runtime: {
   registerIpcHandler<[DeleteChatProjectRequest], void>(
     IPC_CHANNELS.chatProjectDelete,
     async (event, req) => {
+      const assertCanRemove = remoteBridgeRemovalCheck(event.sender);
+      assertCanRemove?.();
       const lifecycle = projectedWorkspaceLifecycleCommands({
         dispatcher: runtime.dispatcher,
         caller: runtime.resolveCaller(event),
       });
-      await serializeChatProjectOperation(() =>
-        deleteChatProject(req, lifecycle),
-      );
+      await deleteChatProject(req, lifecycle, assertCanRemove);
     },
   );
 

@@ -45,6 +45,7 @@ import {
   type DesignerFocusRequest,
   type DesignerOutlineRow,
 } from './designer-outline';
+import { useBotsOn } from '../use-bots-on';
 
 export const OUTLINE_ROW_BATCH = 150;
 
@@ -72,11 +73,6 @@ const COLUMN_RANK: Readonly<Record<WorkflowDesignerOutlineColumns, number>> = {
   full: 2,
 };
 
-/**
- * The columns the outline can show at its own width, never more than the
- * host asked for: Step always keeps room for a readable name. An unmeasured
- * outline (0px, as in tests) shows what the host asked for.
- */
 export function fitDesignerOutlineColumns(
   requested: WorkflowDesignerOutlineColumns,
   width: number,
@@ -105,18 +101,12 @@ export interface WorkflowDesignerOutlineProps {
   readonly onClearSelection?: () => void;
   readonly onEditInYaml?: () => void;
   readonly onAddFirstStep?: (choice: WorkflowStepChoice) => void;
-  /** Why the host refused the last edit, shown above the outline as in Tree. */
   readonly notice?: WorkflowDesignerProps['notice'];
   readonly dataTestId?: string;
-  /**
-   * Collapsed groups by row `stateKey`, when the host keeps them, so the
-   * List and the drill-in rail share them across placements.
-   */
   readonly collapsed?: ReadonlySet<string>;
   readonly onCollapsedChange?: (collapsed: ReadonlySet<string>) => void;
 }
 
-/** Action cards retain their own activation path, just as on the canvas. */
 function actionCards(
   nodes: readonly WorkflowDesignerNode[],
   out = new Map<string, Extract<WorkflowDesignerNode, { kind: 'action' }>>(),
@@ -148,7 +138,6 @@ const OutlineEntry = memo(function OutlineEntry({
   readonly prefix: string;
   readonly collapsed: boolean;
   readonly selected: boolean;
-  /** Its own warning, then the hidden-step notice when collapsed. */
   readonly hiddenWarning: boolean;
   readonly activation: (row: DesignerOutlineRow) => (() => void) | undefined;
   readonly toggle: (row: DesignerOutlineRow) => void;
@@ -195,14 +184,14 @@ const OutlineEntry = memo(function OutlineEntry({
         ) : null}
         <ControlButton
           ref={registerControl}
-          presentation="subagent-workflow-row"
+          presentation="table-row-press"
           disabled={activate === undefined}
           aria-pressed={selected}
           data-outline-select=""
           data-testid={`${prefix}-select-${row.id}`}
           onClick={activate}
         >
-          <span id={titleId} className={REPLAY_BLOCK_CLASS}>
+          <span id={titleId} className={`font-medium ${REPLAY_BLOCK_CLASS}`}>
             {row.label}
           </span>
         </ControlButton>
@@ -214,7 +203,6 @@ const OutlineEntry = memo(function OutlineEntry({
       ) : null}
       {columns === 'full' ? (
         <DataTableCell overflow="truncate">
-          {/* A group's reason shows whole in Status instead. */}
           {row.unsupportedReason === undefined ? (
             <span
               className={`${REPLAY_BLOCK_CLASS}${row.detail?.mono ? ' font-mono' : ''}`}
@@ -226,7 +214,6 @@ const OutlineEntry = memo(function OutlineEntry({
       ) : null}
       <DataTableCell overflow="wrap">
         {row.after !== undefined ? (
-          // Whole, wrapping, as on Tree: a read-only row opens nothing else.
           <span
             className={`block break-words text-xs fg-tertiary ${REPLAY_BLOCK_CLASS}`}
             data-testid={`${prefix}-after-${row.id}`}
@@ -251,9 +238,6 @@ const OutlineEntry = memo(function OutlineEntry({
             {row.entryNote}
           </span>
         ) : null}
-        {/* A group's reason has its own wrapping line at every width: a
-            group opens no panel to show the rest, and a rolled-up warning
-            can't hide it. */}
         {row.unsupportedReason !== undefined &&
         row.detail !== undefined &&
         !warnings.includes(row.detail.text) ? (
@@ -294,7 +278,6 @@ const OutlineEntry = memo(function OutlineEntry({
   );
 });
 
-/** Shared read-and-select view of exactly the stack the canvas draws. */
 export function WorkflowDesignerOutline(
   props: WorkflowDesignerOutlineProps,
 ): JSX.Element {
@@ -316,9 +299,10 @@ export function WorkflowDesignerOutline(
     onCollapsedChange,
     dataTestId = 'workflow-designer-outline',
   } = props;
+  const botsOn = useBotsOn();
   const rows = useMemo(
-    () => designerOutlineRows(stack, { trigger, cardLines }),
-    [stack, trigger, cardLines],
+    () => designerOutlineRows(stack, { trigger, cardLines, botsOn }),
+    [stack, trigger, cardLines, botsOn],
   );
   const actions = useMemo(() => actionCards(stack.nodes), [stack.nodes]);
   const [ownCollapsed, setOwnCollapsed] = useState<ReadonlySet<string>>(
@@ -374,15 +358,12 @@ export function WorkflowDesignerOutline(
     () => new Map(rows.map((row) => [row.id, row.parentId])),
     [rows],
   );
-  // A job with steps has no row of its own: its settings return focus to its
-  // first step, as on the canvas. That row isn't shown as selected.
   const focusId =
     selectedId ??
     (selection.type === 'job'
       ? (rows.find((row) => row.cardKey === `step:${selection.jobId}:0`)?.id ??
         null)
       : null);
-  // Expand only on a new selection, so a later manual collapse stays closed.
   const selectedTarget =
     rows.find((row) => row.id === selectedId)?.stateKey ?? null;
   const previousTarget = useRef<string | null>(null);
@@ -400,8 +381,6 @@ export function WorkflowDesignerOutline(
       return next;
     });
   }, [selectedTarget, rows, setCollapsed]);
-  // Rows with a warning somewhere below them, apart from their own: reverse
-  // propagation visits each parent edge once, including hidden subtrees.
   const warnedBelow = useMemo(() => {
     const result = new Set<string>();
     for (let i = rows.length - 1; i >= 0; i -= 1) {
@@ -420,7 +399,6 @@ export function WorkflowDesignerOutline(
       return true;
     });
   }, [rows, collapsed]);
-  // Keep identities, not a prefix: expanding a middle group inserts rows.
   const [mounts, setMounts] = useState(() => ({
     visible: visibleRows,
     keys: nextMountedRows(visibleRows, new Set<string>()),
@@ -497,8 +475,6 @@ export function WorkflowDesignerOutline(
     },
     [dataTestId],
   );
-  // A row to focus once its batch mounts, and where focus was when it was
-  // queued: if the person moves focus meanwhile, the queued target is dropped.
   const pendingFocus = useRef<{
     readonly key: string;
     readonly from: Element | null;
@@ -515,8 +491,6 @@ export function WorkflowDesignerOutline(
         stop.focus();
         return;
       }
-      // Mount the target now, out of batch order, and focus it in that
-      // commit's layout effect, so a key press can't land in between.
       pendingFocus.current = {
         key: row.stateKey,
         from: document.activeElement,
@@ -564,7 +538,6 @@ export function WorkflowDesignerOutline(
       !active.isConnected ||
       active.matches(':disabled');
     if (focusId === null && previousSelection.current !== null && lost) {
-      // Hidden selections return to the nearest visible ancestor's toggle.
       let id: string | null | undefined = previousSelection.current;
       let row: DesignerOutlineRow | undefined;
       while (id !== null && id !== undefined && !row) {
@@ -585,9 +558,7 @@ export function WorkflowDesignerOutline(
   useLayoutEffect(() => {
     if (previousRequest.current === focusRequest) return;
     previousRequest.current = focusRequest;
-    // The host clearing its one-shot request keeps a target still queued.
     if (!focusRequest) return;
-    // Resolve against the projection, not the partially mounted controls.
     let target = visibleRows.find(
       (row) =>
         row.cardKey === focusRequest.key && activation(row) !== undefined,
@@ -630,19 +601,15 @@ export function WorkflowDesignerOutline(
   return (
     <div
       ref={frameRef}
-      // Focusable only by script, for focus that has nowhere else to go.
       tabIndex={-1}
       data-testid={dataTestId}
       onKeyDown={(event) => {
-        // Portaled menus and nested editors must own their keys.
         const target = event.target;
         if (
           !(target instanceof HTMLElement) ||
           !event.currentTarget.contains(target)
         )
           return;
-        // A row, its select control, its collapse toggle (which keeps focus
-        // after collapsing the selected step's parent) or its Edit in YAML.
         if (
           !target.matches(
             `tr, [data-outline-select], [data-testid^="${dataTestId}-toggle-"], [data-testid^="${dataTestId}-edit-in-yaml-"]`,
@@ -734,9 +701,6 @@ export function WorkflowDesignerOutline(
               .filter((row) => mountedKeys.has(row.stateKey))
               .map((row) => (
                 <OutlineEntry
-                  // The stack node's key, as the canvas keys its cards, so an
-                  // edit elsewhere that renumbers rows doesn't hand this row's
-                  // button (and its focus) to another step.
                   key={row.stateKey}
                   row={row}
                   columns={columns}

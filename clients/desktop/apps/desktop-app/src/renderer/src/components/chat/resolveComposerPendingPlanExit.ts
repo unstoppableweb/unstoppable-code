@@ -11,14 +11,12 @@ const PROVIDER_TYPES: ReadonlySet<string> = new Set<AgentProviderType>([
   'antigravity',
 ]);
 
-/** A restored proposal keeps the harness that produced it; anything else reads as Claude. */
 function restoredPlanSource(value: unknown): AgentProviderType {
   return typeof value === 'string' && PROVIDER_TYPES.has(value)
     ? (value as AgentProviderType)
     : 'claude';
 }
 
-/** Resolve live or restored approval state for this composer's own scope. */
 export function resolveComposerPendingPlanExit(
   tab:
     | Pick<ChatTab, 'id' | 'pendingPlanExit' | 'pendingPlanExitRequestId'>

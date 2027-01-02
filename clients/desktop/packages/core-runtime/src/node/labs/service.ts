@@ -37,8 +37,6 @@ const availabilityFileSchema = z.strictObject({
     z.record(z.string(), z.enum(['hidden', 'offered', 'on'])),
   ),
 });
-// Signed-in choices committed locally but not yet confirmed by the account
-// service. The value to send is always the account's current local choice.
 const pendingSyncFileSchema = z.strictObject({
   version: z.literal(1),
   accounts: z.record(z.string(), z.array(z.string())),
@@ -49,7 +47,6 @@ export interface LabsAccountSession {
   scope: string;
   signedIn: boolean;
   ready: boolean;
-  /** A signed-in session's cloud account id, once custody has named it. */
   accountId?: string;
 }
 export interface LabsExperimentsDependencies {
@@ -72,9 +69,7 @@ export interface LabsExperimentsDependencies {
   ): Promise<unknown>;
   diagnostic(error: unknown): void;
   mirror(enabled: boolean): void;
-  /** A PUT refusal the account service will repeat, such as the choice cap. */
   isPermanentRejection?(error: unknown): boolean;
-  /** Checks the injected registry (the desktop registry's validator). */
   validateRegistry?(entries: readonly LabsRegistryEntry[]): void;
 }
 export class LabsExperimentError extends Error {
@@ -89,7 +84,6 @@ export class LabsExperimentError extends Error {
   }
 }
 
-/** Core-daemon's one Labs evaluator and writer (CAN-9905); main mirrors it. */
 export class LabsExperimentsService {
   private accounts: ChoicesFile['accounts'];
   private pendingSync: Record<string, string[]>;
@@ -99,8 +93,6 @@ export class LabsExperimentsService {
   private loadTicket = 0;
   private revision = 0;
   private choicesReady = false;
-  // A local save can make a partial map ready, even across restarts. Only
-  // a complete server response establishes what an absent choice means.
   private readonly completeChoiceScopes = new Set<string>();
   private listeners = new Set<(snapshot: LabsSnapshot) => void>();
   private writes = new Map<string, Promise<unknown>>();
@@ -138,8 +130,6 @@ export class LabsExperimentsService {
       localLabsChoicesFileSchema.omit({ desktop: true }).safeParse(rawChoices)
         .data?.accounts ??
       {};
-    // The old choice is already durable. Materialize the same preference in
-    // its own scope before any later mutation of Early access can change it.
     this.accounts = Object.fromEntries(
       Object.entries(cachedAccounts).map(([scope, choices]) => [
         scope,
@@ -182,8 +172,6 @@ export class LabsExperimentsService {
       (parsedChoices.success || rawChoices === undefined) &&
       JSON.stringify(cachedAccounts) !== JSON.stringify(this.accounts)
     ) {
-      // Serialize this durable upgrade ahead of normal saves. The initial
-      // effective value is unchanged from the already durable old preference.
       void this.persistChoices().catch((error) => deps.diagnostic(error));
     }
   }
@@ -198,13 +186,6 @@ export class LabsExperimentsService {
       )
     );
   }
-  /**
-   * Whether an experiment is on for exactly this account, with its choices
-   * known (CAN-9910). `accountId` is the signed-in cloud account an effect
-   * acts as, or null for the device's local (signed-out or guest) choices.
-   * Explicit choices can come from the local cache. A signed-in rollout
-   * default requires a full GET or PUT map for this scope in this process.
-   */
   isExperimentEnabledForAccount(id: string, accountId: string | null): boolean {
     const session = this.session;
     const scope = session.scope;
@@ -253,7 +234,6 @@ export class LabsExperimentsService {
         this.loads.delete(load);
         if (this.currentLoad !== load) return;
         this.currentLoad = undefined;
-        // A local save can supersede the first GET without supplying a map.
         if (
           this.session.signedIn &&
           this.session.ready &&
@@ -272,10 +252,8 @@ export class LabsExperimentsService {
     ];
     if (!session.signedIn || !session.ready) return;
     await this.writes.get(session.scope)?.catch(() => undefined);
-    // Offer unsynced local choices first so the GET can reflect them.
     await this.syncPending(session);
     const version = this.writeVersions.get(session.scope) ?? 0;
-    // A newer load (a new credential), account or committed write wins.
     const current = (): boolean =>
       generation === this.generation &&
       ticket === this.loadTicket &&
@@ -395,8 +373,6 @@ export class LabsExperimentsService {
             'missing_capability',
             'Experiment is unavailable.',
           );
-        // The local commit is the save for every scope; the account service
-        // is synchronized in the background and never gates the switch.
         if (deviceLocal) {
           await this.queuePersistence(async (): Promise<void> => {
             await this.writeChoices(this.accounts, enabled, !enabled);
@@ -409,9 +385,6 @@ export class LabsExperimentsService {
           this.assertGeneration(generation);
           this.assertReadableChoices();
           if (session.signedIn)
-            // Mark it pending on disk before the choice lands: a spare pending
-            // id only re-sends the current value, while a choice without one
-            // would be replaced by the next GET.
             await this.deps.write(
               this.deps.pendingSyncPath,
               JSON.stringify({
@@ -431,7 +404,6 @@ export class LabsExperimentsService {
               this.localSandboxChoice,
             );
           } catch (error) {
-            // A failed save must not leave its id to re-send the old value.
             if (session.signedIn)
               await this.deps
                 .write(
@@ -441,9 +413,6 @@ export class LabsExperimentsService {
                 .catch((cleanupError) => this.deps.diagnostic(cleanupError));
             throw error;
           }
-          // Apply both in one step, from current state: a sync pass that ran
-          // during the writes may have merged a server map or cleared this id
-          // after sending the previous value.
           this.accounts = {
             ...this.accounts,
             [session.scope]: {
@@ -471,13 +440,11 @@ export class LabsExperimentsService {
       .catch(() => undefined);
     return write;
   }
-  /** A send can join or bring forward the daemon's next retry for this account. */
   retryChoiceLoadForAccount(accountId: string): Promise<void> | undefined {
     if (!this.loadRetryPending || this.session.accountId !== accountId)
       return undefined;
     return this.currentLoad ?? this.refreshChoices();
   }
-  /** The daemon's existing bounded backoff covers failed GETs as well as PUTs. */
   retryPendingSync(): Promise<void> {
     if (this.loadRetryPending) return this.currentLoad ?? this.refreshChoices();
     if (this.currentLoad && !this.hasPendingChoiceWrites())
@@ -485,8 +452,6 @@ export class LabsExperimentsService {
     return this.syncPending(this.session);
   }
   hasPendingSync(): boolean {
-    // The active load's completion schedules its own retry. Don't advance
-    // the backoff twice when it publishes a snapshot before settling.
     return (
       this.hasPendingChoiceWrites() ||
       (this.loadRetryPending && !this.currentLoad)
@@ -495,7 +460,6 @@ export class LabsExperimentsService {
   hasPendingChoiceWrites(): boolean {
     return (this.pendingSync[this.session.scope]?.length ?? 0) > 0;
   }
-  /** Settles local work; background syncs are already durable as pending ids. */
   async flush(): Promise<void> {
     await Promise.allSettled([
       ...Array.from(this.writes.values()),
@@ -526,7 +490,6 @@ export class LabsExperimentsService {
       ),
     );
   }
-  /** Server choices with this account's unsynced local choices on top. */
   private withPendingChoices(
     scope: string,
     server: Record<string, boolean>,
@@ -538,11 +501,9 @@ export class LabsExperimentsService {
         merged[id] = local[id] ?? false;
     return merged;
   }
-  /** Best effort and never rejects; at most one pass waits per account. */
   private syncPending(session: LabsAccountSession): Promise<void> {
     if (!session.signedIn || !session.ready) return Promise.resolve();
     const scope = session.scope;
-    // The newest credentials win; a waiting pass reads every id at its start.
     this.syncSessions.set(scope, session);
     const queued = this.queuedSyncs.get(scope);
     if (queued) return queued;
@@ -591,14 +552,9 @@ export class LabsExperimentsService {
           sent = true;
         } catch (error) {
           this.deps.diagnostic(error);
-          // Offline or transient: keep it pending for the next attempt. A
-          // refusal the server will repeat drops the id so it cannot hold back
-          // the account's other choices; the local choice then lasts until
-          // the next account refresh replaces it.
           if (!this.deps.isPermanentRejection?.(error)) return;
         }
       }
-      // A newer local change to the same id stays pending for the next pass.
       if (this.accountChoices(scope)[experimentId] === enabled) {
         const rest = (this.pendingSync[scope] ?? []).filter(
           (id) => id !== experimentId,
@@ -608,7 +564,6 @@ export class LabsExperimentsService {
         else delete pendingSync[scope];
         this.pendingSync = pendingSync;
       }
-      // A GET issued before this commit must not replace it.
       if (sent)
         this.writeVersions.set(scope, (this.writeVersions.get(scope) ?? 0) + 1);
       if (committed) {
@@ -727,7 +682,6 @@ export class LabsExperimentsService {
     void pending.then(
       () => {
         this.sandboxAvailabilityWrite = undefined;
-        // Readers of choices.json (main's sandbox gate) re-read on a snapshot.
         this.publish();
       },
       (error: unknown) => {
@@ -800,8 +754,6 @@ export class LabsExperimentsService {
       updatedAt: new Date().toISOString(),
       experiments: this.entries.map((entry) => {
         const resolved = availability(entry);
-        // Prerequisites are single level (validateLabsExperiments), so the
-        // target's own resolution is its effective state.
         const prerequisite = this.entries.find(
           (candidate) => candidate.id === entry.requiresExperiment,
         );
@@ -837,7 +789,6 @@ export class LabsExperimentsService {
     this.revision++;
     this.snapshot = this.evaluate();
     if (save) this.syncSandboxAvailability();
-    // Main's sandbox gate waits while choices.json is being written.
     if (this.sandboxAvailabilityWrite) this.snapshot.sandboxWritePending = true;
     try {
       this.deps.mirror(this.snapshot.earlyAccessEnabled);

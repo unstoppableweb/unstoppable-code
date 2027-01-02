@@ -1,7 +1,3 @@
-// The header's git action decisions now live in `@canopy/ui-app` so the
-// shared PR actions decide the same way on desktop and web (REG-3025).
-// Re-exported here to keep existing `@/lib/githubBranchActions` imports
-// stable.
 export {
   getMultiRepoBranchSyncVisibility,
   getSingleRepoBranchSyncVisibility,

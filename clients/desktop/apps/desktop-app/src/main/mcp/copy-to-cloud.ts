@@ -15,22 +15,6 @@ import type {
   SecretsLeaveRequest,
 } from './confirm-secrets-leave';
 
-/**
- * `core.integration.mcpAccount.connect` on the desktop core (CAN-6176 PR 4a,
- * D15 to D17). The daemon starts the connection with its own cloud
- * credential. A typed header, bearer token or OAuth client secret travels
- * once in the local request. For a device server only consented slot names
- * travel. The daemon resolves them against its own store and the exact URL.
- *
- * Before any secret leaves, main asks the person itself with a native dialog
- * that names each secret, the destination origin and the cloud account
- * (`confirmSecretsLeave`). The renderer's consent screen comes first, but
- * only this answer lets a secret go, so a renderer can't consent for them,
- * and only to the account the dialog named: the start refuses to send under
- * any other. Neither start has an in-process path. While the daemon is down
- * nothing is sent.
- */
-
 export type McpAccountHandoff = Pick<
   CanopyHandlerContext,
   'signal' | 'markDispatched'
@@ -38,45 +22,28 @@ export type McpAccountHandoff = Pick<
 
 export interface CopyToCloudDeps {
   readonly accountEnabled: () => boolean;
-  /**
-   * The daemon's copy (`core.catalog.mcpAccount.copyDeviceServer`), bound to
-   * `expectedCloudAccountId`; it refuses while the daemon is down.
-   */
   readonly copyOnDaemon: (
     params: Omit<McpAccountCopyDeviceServerParams, '_meta'>,
     expectedCloudAccountId: string,
     handoff: McpAccountHandoff,
   ) => Promise<McpAccountCopyDeviceServerResult>;
-  /** The signed-in account the daemon must hold for this start. */
   readonly signedInAccountId: () => Promise<string | null>;
-  /** Opens the connection's OAuth sign-in in the browser for `accountId`. */
   readonly openSignIn: (
     answer: { authorizationUrl: string; signInPath?: string },
     accountId: string,
   ) => Promise<void>;
-  /** Drops main's cached account connections after a start. */
   readonly connectionsChanged: () => void;
   readonly connectOnDaemon: (
     params: DaemonMcpAccountConnectParams,
     expectedCloudAccountId: string,
     handoff: McpAccountHandoff,
   ) => Promise<DaemonMcpAccountConnectResult>;
-  /**
-   * A curated server as main's own catalog lists it: its name, its fixed
-   * endpoint and the endpoints a person may choose. Null when the catalog
-   * doesn't list it.
-   */
   readonly curatedServer: (serverKey: string) => Promise<{
     name: string;
     url: string;
     urlOptions: readonly string[];
-    /** The token endpoint the catalog pins for a supplied client secret. */
     tokenUrl?: string;
   } | null>;
-  /**
-   * Main's own native confirmation: the account, origin and secrets the
-   * person agreed to, or null, and then nothing is sent.
-   */
   readonly confirmSecretsLeave: (
     request: SecretsLeaveRequest,
   ) => Promise<SecretsLeaveApproval | null>;
@@ -120,18 +87,6 @@ function origin(url: string | undefined): string | null {
   }
 }
 
-/**
- * Where a secret-bearing connect sends its secrets, and the server's name, as
- * main's own records give them: a custom server's URL, or the endpoint the
- * cloud will use for a curated server. That is the chosen one (an option its
- * catalog lists), else its only option, else, with no options, its fixed URL.
- * The cloud never falls back to the fixed URL for a server with options, and
- * with several and none chosen it may keep one an earlier connection used, so
- * main can't name it then. The endpoint named is always sent as
- * `endpointUrl`: the cloud accepts only that exact URL, so a catalog that
- * changed since main read it refuses the start instead of storing the secret
- * elsewhere. Null when main can't name it.
- */
 async function secretDestination(
   deps: CopyToCloudDeps,
   params: McpAccountConnectParams,
@@ -139,8 +94,6 @@ async function secretDestination(
   const destination = await serverDestination(deps, params);
   if (destination === null || params.oauthClient?.clientSecret === undefined)
     return destination;
-  // A client secret goes to the token endpoint the catalog pins, which can be
-  // on another origin; a server with no pin can't take one at all.
   const tokenUrl = destination.tokenUrl;
   const tokenOrigin = origin(tokenUrl);
   return tokenUrl === undefined || tokenOrigin === null
@@ -157,7 +110,6 @@ interface SecretDestination {
   readonly origin: string;
   readonly endpointUrl?: string;
   readonly tokenUrl?: string;
-  /** Where a client secret goes, and its origin as the dialog shows it. */
   readonly tokenEndpoint?: string;
   readonly tokenEndpointOrigin?: string;
 }
@@ -180,8 +132,6 @@ async function serverDestination(
     params.endpointUrl ??
     (curated.urlOptions.length === 1 ? curated.urlOptions[0] : undefined);
   if (endpointUrl !== undefined) {
-    // As the cloud's acceptsPinnedEndpoint: one of its options, or its fixed
-    // URL when it has none.
     const accepted =
       curated.urlOptions.length > 0
         ? curated.urlOptions.includes(endpointUrl)
@@ -204,7 +154,6 @@ async function serverDestination(
       };
 }
 
-/** The secrets a connect would send, and their names as the dialog shows them. */
 function outgoing(params: McpAccountConnectParams): {
   headers: Record<string, string> | undefined;
   bearerToken: string | undefined;
@@ -231,7 +180,6 @@ const sameNames = (
   left.length === right.length &&
   [...left].sort().every((name, index) => name === [...right].sort()[index]);
 
-/** A start's typed daemon refusals under this operation's own codes. */
 const COPY_CODES: Readonly<
   Record<
     string,
@@ -268,10 +216,6 @@ const COPY_CODES: Readonly<
   },
 };
 
-/**
- * Either start may have reached the cloud. Invalidate once and keep the
- * refresh-first message even when main lost the reply.
- */
 const UNCERTAIN_START_CODES: ReadonlySet<string> = new Set([
   'core.catalog.mcpAccount.outcomeUnknown',
   'core.catalog.mcpAccount.daemonUnavailable',
@@ -285,14 +229,6 @@ function unreachable(): CanopyOperationError {
   });
 }
 
-/**
- * The daemon's refusal as this operation's: a start's typed refusals keep
- * their meaning and fixed copy under this operation's codes, an uncertain
- * outcome keeps its kind and fixed copy, and the outage passes as is
- * (code-free and classified). Any other refusal is worded as main's own start
- * answered it, since the renderer shows the message and the daemon's own
- * wording is not written for people. Never a secret.
- */
 function startFailure(
   deps: CopyToCloudDeps,
   error: unknown,
@@ -330,19 +266,12 @@ function startFailure(
     : refused(mapped.kind, mapped.code, message);
 }
 
-/**
- * Copies a device server on the daemon (CAN-10237). Main asks the person
- * itself with the secret names the slots send, toward the URL the person saw;
- * the daemon then refuses, before sending anything, a server that no longer
- * connects there or no longer holds a named slot.
- */
 async function copyDeviceServer(
   deps: CopyToCloudDeps,
   params: McpAccountConnectParams,
   copy: NonNullable<McpAccountConnectParams['fromDeviceServer']>,
   handoff: McpAccountHandoff,
 ): Promise<McpAccountConnectResult> {
-  // The secrets are the connection's own config's, never another's.
   if (copy.configId !== params.configId)
     throw refused(
       'invalid_argument',
@@ -399,7 +328,6 @@ async function copyDeviceServer(
         CODES.secretSlotRefused,
         'Nothing was sent: this server changed while you were asked. Try again.',
       );
-    // Secrets go only to the account the person agreed to in the dialog.
     accountId = approved.accountId;
   }
   if (!accountId) throw unreachable();
@@ -426,10 +354,6 @@ async function copyDeviceServer(
     return 'connectionId' in answer.connection
       ? { connection: answer.connection }
       : mcpAccountConnectionSummary(answer.connection);
-  // D16: an OAuth server signs in on the cloud's own page, through an auth
-  // link for the account the copy ran under. No token is copied.
-  // A browser that can't be opened answers as main's own start did: a fixed
-  // failure, never the raw error.
   await deps.openSignIn(answer, accountId).catch(() => {
     throw unreachable();
   });
@@ -454,10 +378,6 @@ export async function connectMcpAccount(
   let endpointUrl = params.endpointUrl;
   let tokenEndpoint: string | undefined;
   if (secretNames.length > 0) {
-    // The person must see where a secret goes, named from main's own
-    // records: a custom server's URL, or a curated server's endpoint from
-    // main's catalog. One whose destination can't be named never asks and
-    // never leaves.
     const destination = await secretDestination(deps, params);
     if (destination === null)
       throw refused(
@@ -492,8 +412,6 @@ export async function connectMcpAccount(
         CODES.accountChanged,
         'Nothing was sent: the cloud account changed. Try again.',
       );
-    // Read what leaves again: a server edited while the person was asked
-    // sends nothing unless it still goes where, and holds what, they saw.
     ({ headers, bearerToken, secretNames } = outgoing(params));
     const after = await secretDestination(deps, params);
     if (
@@ -509,8 +427,6 @@ export async function connectMcpAccount(
         CODES.secretSlotRefused,
         'Nothing was sent: this server changed while you were asked. Try again.',
       );
-    // Secrets go only to the account the person agreed to in the dialog,
-    // and only to the endpoint it showed.
     expectedAccountId = approved.accountId;
     endpointUrl = destination.endpointUrl;
     tokenEndpoint = destination.tokenEndpoint;
@@ -552,7 +468,6 @@ export async function connectMcpAccount(
           : {
               oauthClient: {
                 ...params.oauthClient,
-                // The token endpoint the dialog showed for the client secret.
                 ...(tokenEndpoint === undefined ? {} : { tokenEndpoint }),
               },
             }),

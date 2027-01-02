@@ -8,12 +8,10 @@ import {
   isChatLearningFlagEnabled,
   onChatLearningFlagChanged,
 } from '@canopy/core-runtime/node/memory/transcript-learning/gate';
-import {
-  createChatLearningCoordinator,
-  type ChatLearningEvidenceOutcome,
-  type ChatLearningFactsOutcome,
-  type ChatLearningHostState,
-  type ChatLearningResult,
+import type {
+  ChatLearningEvidenceOutcome,
+  ChatLearningFactsOutcome,
+  ChatLearningHostState,
 } from '@canopy/core-runtime/node/memory/transcript-learning/learn';
 import { createChatLearningWorkerRunner } from '@canopy/core-runtime/node/memory/transcript-learning/runner';
 import { getStructuredHelperQueryErrorUsage } from '@canopy/desktop-shared/lib/structured-helper-query';
@@ -22,39 +20,29 @@ import type { LocalMemoryScopeRequest } from '@canopy/desktop-shared/types';
 import {
   CHAT_EXTRACTION_SCHEMA,
   TRANSCRIPT_EXTRACTION_SYSTEM_PROMPT,
-  groundedChatFacts,
   isChatExtraction,
 } from '@canopy/memory-consolidation/transcript-extraction';
-import { prepareInboxNote } from '@canopy/memory-store/store';
 import type { WorkOwner } from '@canopy/protocol/llm-gateway';
 import { subscribeCanopyCloudAccountChanges } from '../../lib/canopy-cloud-account-store';
 import {
   finalizeObservedHelperTask,
   startObservedHelperTask,
 } from '../../lib/helper-observed-task';
-import { getDataDir } from '../../lib/paths';
 import { readPreferencesFile } from '../../lib/preferences-store';
-import { broadcastLocalMemoryChanged } from './change-events';
 import { resolveLocalMemoryRunModel } from './helper-model';
-import { localMemoryStore } from './memory-store';
-import { resolveLocalMemoryPolicy } from './policy';
 import { resolveLocalMemoryScope } from './scope-resolver';
 import { runLocalMemoryStructuredHelper } from './structured-helper';
 import {
   chatLearningAccountId,
   chatLearningEnabled,
-  desktopLearningStateStorage,
   onChatLearningDisabled,
 } from './transcript-learning-recorder';
 import { readLearningTranscript } from './transcript-learning-source';
-
-export type { ChatLearningResult };
 
 const runChatLearningWorker = createChatLearningWorkerRunner(() =>
   join(__dirname, 'local-memory-chat-learning-worker.js'),
 );
 
-/** Global idle is deliberately stricter than project idle for this initial rollout. */
 export function chatsAreIdle(): boolean {
   return !getAllActiveSessionInfos().some(
     (session) => session.turnActive || session.pendingMessageCount > 0,
@@ -177,9 +165,6 @@ async function withHostLearningGuards<T>(
   ) {
     return denied;
   }
-  // Install cancellation fences before any async preference/model resolution so
-  // opt-out, activity, flag-off, account switch, or scope-binding change during
-  // admission aborts before provider dispatch.
   const controller = new AbortController();
   const runSignal = controller.signal;
   const stopGuards = watchLearningGuards(
@@ -363,53 +348,4 @@ export function extractChatLearningFactsOnHost(
     },
     extraAdmitted,
   );
-}
-
-let desktopCoordinator: ReturnType<
-  typeof createChatLearningCoordinator
-> | null = null;
-
-function getDesktopCoordinator(): ReturnType<
-  typeof createChatLearningCoordinator
-> {
-  return (desktopCoordinator ??= createChatLearningCoordinator({
-    get budgetDataRoot(): string {
-      return getDataDir();
-    },
-    storage: desktopLearningStateStorage,
-    resolveScopeBinding: resolveLocalMemoryScope,
-    readHostState: readChatLearningHostState,
-    isLearningPreferenceEnabled: chatLearningEnabled,
-    resolveLocalMemoryPolicy,
-    checkModel: checkChatLearningModelOnHost,
-    extractEvidence: extractChatLearningEvidenceOnHost,
-    extractFacts: extractChatLearningFactsOnHost,
-    renderNotes: ({ evidence, extraction, source, origin }, signal) =>
-      groundedChatFacts(extraction, evidence).flatMap((text) => {
-        if (signal.aborted) throw new Error('Chat learning deadline exceeded');
-        const note = prepareInboxNote({
-          text,
-          source,
-          ...(origin ? { origin } : {}),
-        });
-        return note ? [note] : [];
-      }),
-    savePreparedNote: (s, n, m) => localMemoryStore.savePreparedNote(s, n, m),
-    seedUsage: (s, k) => localMemoryStore.seedUsage(s, k),
-    // The daemon's folder watch re-arms consolidation (CAN-9910 O6).
-    onNotesPublished: (scope) => {
-      broadcastLocalMemoryChanged(scope);
-    },
-    isSyncReady: () => isChatLearningFlagEnabled() && chatsAreIdle(),
-    subscribeAbort: ({ scope, initialBinding, initialAccountId }, abort) =>
-      watchScopeLearningGuards(scope, initialBinding, initialAccountId, abort),
-  }));
-}
-
-/** In-process desktop fallback for account replicas and non-daemon runs. */
-export function learnFromChats(
-  scope: LocalMemoryScopeRequest,
-  signal?: AbortSignal,
-): Promise<ChatLearningResult> {
-  return getDesktopCoordinator().learn(scope, signal);
 }

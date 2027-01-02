@@ -1,8 +1,8 @@
 import {
-  CONFIG_DOCUMENT_DAEMON_OWNED_KEYS,
   ConfigDocumentGetResultSchema,
   ConfigDocumentLoadErrorSchema,
   applyPreferenceSaveRules,
+  changedDaemonOwnedPreferenceKey,
   mergeUsageDataPatch,
   type ConfigDocumentExpectedEnablement,
   type ConfigDocumentGetResult,
@@ -41,19 +41,6 @@ import {
   legacyClientLocalOf,
   readLegacyClientLocal,
 } from './legacy-client-local';
-
-/*
- * The preferences document operations on the daemon's module (CAN-7956).
- * The daemon composes them only where the rows make it the preferences
- * writer (CAN-8106), including the compiled rows (CAN-8422). The open write
- * runs the shared save rules (K) on the caller's raw patch, then the codec; the
- * owner write runs only the codec.
- * Both check `expectedRevision` and `expectedEnablement` and merge
- * `usageData` per key inside the serialized commit. A write whose merge leaves the revision unchanged
- * writes nothing, so a keyed retry after a restart, which `KeyedOutcomes`
- * (in memory) cannot replay, either changes nothing or, when it names the
- * revision it read, answers `revisionConflict`.
- */
 
 const DOCUMENT_RESOURCE = 'core.config.document';
 
@@ -96,9 +83,7 @@ export interface CoreConfigDocumentHandlers {
 export interface CoreConfigDocumentHandlersOptions {
   readonly preferences: DaemonPreferences;
   readonly events: ConfigCommitEvents;
-  /** Keys an organization enforces; none by default. */
   readonly enforcedPaths?: () => readonly string[];
-  /** Called before a conditional migration writes to disk (write-latch check). */
   readonly admitWrite?: () => void;
 }
 
@@ -106,7 +91,6 @@ function projectLoadError(
   error: PreferencesLoadError | null,
 ): ConfigDocumentLoadError | null {
   if (error === null) return null;
-  // Path-free: whether a copy was set aside or restored, never where.
   const required = {
     timestamp: error.timestamp,
     reason: error.reason,
@@ -128,22 +112,6 @@ function projectLoadError(
   return full.success
     ? full.data
     : ConfigDocumentLoadErrorSchema.parse(required);
-}
-
-/**
- * The first daemon-owned key `patch` would change (CAN-9909): each is a
- * boolean only its core-daemon module writes, so a missing value reads false
- * and a patch carrying the stored value unchanged is not a change.
- */
-function changedDaemonOwnedKey(
-  patch: Record<string, unknown>,
-  latest: object,
-): string | undefined {
-  return CONFIG_DOCUMENT_DAEMON_OWNED_KEYS.find(
-    (key) =>
-      Object.prototype.hasOwnProperty.call(patch, key) &&
-      (patch[key] === true) !== (Reflect.get(latest, key) === true),
-  );
 }
 
 function refusal(
@@ -176,7 +144,6 @@ const notKeptHere = (message: string, cause: Error): CanopyOperationError =>
     cause,
   );
 
-/** Typed answers for the repository's and the storage gate's failures. */
 function operationError(
   error: unknown,
   unknownRetry:
@@ -190,7 +157,6 @@ function operationError(
       'Preferences could not be read, so nothing was saved.',
       { code: 'core.config.invalidState', retry: 'after_refresh' },
     );
-  // The kind desktop's `core.config.update` gives a row owned elsewhere.
   if (error instanceof StorageRowOwnerError)
     return notKeptHere(error.message, error);
   if (error instanceof StorageWriteRefusedError)
@@ -206,11 +172,6 @@ function operationError(
   return error;
 }
 
-/**
- * A `usageData` patch is a record of switches. The codec turns anything
- * else into on, and the consent journal then lifts the stored opt-out
- * (CAN-8592), so it is refused before any byte.
- */
 function assertUsageDataPatch(patch: Record<string, unknown>): void {
   if (!('usageData' in patch)) return;
   const { usageData } = patch;
@@ -225,7 +186,6 @@ function assertUsageDataPatch(patch: Record<string, unknown>): void {
   );
 }
 
-/** A settled answer a keyed retry replays; anything else may run again. */
 function isFinal(error: unknown): boolean {
   return (
     error instanceof CanopyOperationError &&
@@ -252,12 +212,6 @@ export function createCoreConfigDocumentHandlers(
   const updates = keyed<ConfigDocumentUpdateResult>();
   const ownerUpdates = keyed<ConfigDocumentGetResult>();
 
-  /**
-   * Every answer: the stored record and its projection (CAN-8045). Whole,
-   * `gitExecutablePath` included: it is this machine's document, and main
-   * reads the member's Git choice back from it (`git-executable.ts`, the
-   * pipeline environment, Settings). Stripped, it would read as cleared.
-   */
   const documentOf = (
     stored: DaemonStoredPreferences,
   ): ConfigDocumentGetResult => {
@@ -272,12 +226,6 @@ export function createCoreConfigDocumentHandlers(
     });
   };
 
-  /**
-   * One serialized commit: the revision and enablement-chain checks, the
-   * usage-data merge, the codec. The chain is judged on the generation the
-   * repository read inside this commit (CAN-8422), so a Disable another
-   * client committed after the caller's read always wins.
-   */
   const commit = async (
     patch: Record<string, unknown>,
     expected: {
@@ -313,8 +261,7 @@ export function createCoreConfigDocumentHandlers(
               'Workflow enablement changed since it was read.',
               { code: 'core.config.enablementChainBroken' },
             );
-          // Neither the open nor the owner path writes a daemon-owned key.
-          const owned = changedDaemonOwnedKey(patch, latest);
+          const owned = changedDaemonOwnedPreferenceKey(patch, latest);
           if (owned !== undefined)
             throw refusal(
               'invalid_argument',
@@ -336,7 +283,6 @@ export function createCoreConfigDocumentHandlers(
               migrationTimestamp: () => repository.migrationTimestamp(),
             });
           } catch (refused) {
-            // The codec refuses a save by throwing; its message says why.
             throw refusal(
               'invalid_argument',
               (refused instanceof Error ? refused.message : '').slice(
@@ -367,15 +313,11 @@ export function createCoreConfigDocumentHandlers(
   const buildDocumentResult = async (
     served: Awaited<ReturnType<typeof repository.readServed>>,
   ): Promise<ConfigDocumentGetResult> => {
-    // Judged on this same read: authority never comes from another one.
     const document = {
       ...documentOf(served.preferences),
       ...(served.provisional && { restoreHeld: true as const }),
       legacyClientLocal: legacyClientLocalOf(served),
     };
-    // After the read, so a recovery it latched reads as unconfirmed. A
-    // choice that can't be proven never fails the document read: the
-    // field is left out, which the client reads as `unconfirmed`.
     const storedUsageData = await options.preferences
       .readStoredUsageData()
       .catch(() => undefined);

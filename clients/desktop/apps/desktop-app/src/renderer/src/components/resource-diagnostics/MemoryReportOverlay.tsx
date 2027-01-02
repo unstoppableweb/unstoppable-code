@@ -30,12 +30,6 @@ function freezeWarning(estimate: string | null): string {
     : `${brandText.appName} will stop responding for ${estimate} while it saves the report.`;
 }
 
-/**
- * The memory report confirmation and its progress overlay. The overlay sits a
- * tier above Settings: its dialog is portaled into a `z-dropdown` stacking
- * context. Like Settings, the dialog marks itself as a native Browser view
- * overlay, so open Browser tabs step aside while it shows.
- */
 export function MemoryReportOverlay(): JSX.Element | null {
   const flow = useMemoryReportStore((state) => state.flow);
   const confirm = useMemoryReportStore((state) => state.confirm);
@@ -47,7 +41,6 @@ export function MemoryReportOverlay(): JSX.Element | null {
 
   const settled = flow.phase === 'saved' || flow.phase === 'failed';
   useEffect(() => {
-    // The dialog opened with nothing to focus; its outcome brings Done.
     if (settled) doneRef.current?.focus();
   }, [settled]);
 
@@ -93,7 +86,6 @@ export function MemoryReportOverlay(): JSX.Element | null {
           showCloseButton={settled}
           closeOnBackdrop={false}
           closeOnEscape={settled}
-          // Closing returns focus to the control that opened the report.
           trapFocus
           onClose={dismiss}
         >

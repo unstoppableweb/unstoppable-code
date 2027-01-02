@@ -19,26 +19,13 @@ const LOGO_INPUT_ACCEPT = ALLOWED_AVATAR_MIME_TYPES.join(',');
 interface OrganizationLogoEditorProps {
   name: string;
   logoUrl: string | null;
-  /** A shared avatar step; defaults to the 72px profile size. */
   size?: DisplayAvatarSize;
   busy: boolean;
   error: SettingsFailure | null;
   onPick: (file: File) => void;
-  /**
-   * Remove handler. When omitted, the "Remove logo" affordance is hidden — used
-   * by the compact header editor, where removal lives only on the full settings
-   * page. When provided, the affordance renders whenever a logo is set.
-   */
   onRemove?: () => void;
 }
 
-/**
- * Rounded-square logo with a hover/focus "change logo" overlay that opens a
- * file picker, a dashed empty-state button when unset, and (when `onRemove` is
- * provided) a "Remove logo" affordance when a logo is set. The square analog of
- * `AvatarEditor`; presentational — the parent owns the upload state and feeds
- * `busy`/`error` back in.
- */
 export function OrganizationLogoEditor({
   name,
   logoUrl,
@@ -53,7 +40,6 @@ export function OrganizationLogoEditor({
 
   const handleChange = (event: ChangeEvent<HTMLInputElement>): void => {
     const file = event.target.files?.[0];
-    // Reset so re-picking the same file re-triggers `onChange`.
     event.target.value = '';
     if (file) {
       onPick(file);
@@ -70,7 +56,8 @@ export function OrganizationLogoEditor({
           disabled={busy}
           aria-busy={busy || undefined}
           aria-label="Change organization logo"
-          presentation="organization-logo-replace"
+          presentation="message-attachment-tile"
+          appearance={{ kind: 'picture' }}
           style={{ width: px, height: px }}
         >
           <OrganizationLogo name={name} logoUrl={logoUrl} size={size} />

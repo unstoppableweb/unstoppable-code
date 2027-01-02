@@ -5,7 +5,6 @@ import { join } from 'node:path';
 
 const MAX_CAPABILITY_BYTES = 100 * 1024 * 1024;
 
-/** Hash the delivered private copies, not source mtimes or selection labels. */
 export async function capabilityFiles(
   roots: readonly string[],
   signal: AbortSignal,
@@ -62,15 +61,12 @@ export async function capabilityFiles(
   return files;
 }
 
-/** Normalize only trusted private-copy paths, preserving literal text as separate segments. */
 export function capabilityInstructionIdentity(
   text: string,
   roots: readonly string[],
 ): Array<string | { retainedRoot: number }> {
   if (roots.some((root) => !root))
     throw new Error('Retained capability path is empty.');
-  // Preserve the instruction text and its path references as separate segments.
-  // A literal placeholder in Agent prose cannot collide with a path reference.
   const references = roots
     .flatMap((root, index) => [
       { path: root, index },

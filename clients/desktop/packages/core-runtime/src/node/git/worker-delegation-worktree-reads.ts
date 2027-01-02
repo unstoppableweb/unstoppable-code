@@ -29,24 +29,16 @@ const CHANGE_LISTING_BYTES = 16 * 1024 * 1024;
 const CHANGE_DIFF_BYTES = 64 * 1024;
 const CHANGE_LISTING_DIFF_BYTES = 512 * 1024;
 const MAX_READ_FILE_BYTES = 1024 * 1024;
-/**
- * The changes dialog diffs a file up to Electron main's per-file limit
- * (32 MiB), within per-listing budgets for starting copies and checkout reads
- * (16 MiB each, as Electron main's reader); past them a file is list-only.
- */
 const CHANGE_FILE_BYTES = 32 * 1024 * 1024;
 const CHANGE_BASE_BYTES = 16 * 1024 * 1024;
 const CHANGE_CHECKOUT_BYTES = 16 * 1024 * 1024;
-/** Flagged (assume-unchanged or skip-worktree) files verified per read. */
 const FLAGGED_SCAN_MAX_FILES = 256;
 const FLAGGED_SCAN_MAX_BYTES = 8 * 1024 * 1024;
 const SUMMARY_ANALYZED_FILES = 200;
-/** Baseline plus checkout bytes the summary lets Git count in one read. */
 const SUMMARY_CONTENT_BYTES = 16 * 1024 * 1024;
 const SUMMARY_TOP_FILES = 10;
 const SUMMARY_SUBJECT_MAX_CHARS = 160;
 const INDEX_LISTING_BYTES = 64 * 1024 * 1024;
-/** Upper bound on `.git`, `gitdir`, and `commondir` pointer files. */
 const MAX_GIT_POINTER_BYTES = 16 * 1024;
 
 const PROTECTED_SEGMENTS = new Set([
@@ -76,10 +68,6 @@ function isWindowsNameAlias(segment: string): boolean {
   );
 }
 
-/**
- * Validates that a relative worktree path is clean, normalized, non-escaping,
- * and never enters Git internals or protected secret/config files.
- */
 export function validIsolatedDelegationPath(value: unknown): value is string {
   if (
     typeof value !== 'string' ||
@@ -132,11 +120,6 @@ function sameStatIdentity(a: StatIdentity, b: StatIdentity): boolean {
   return a.ino !== 0n && a.dev === b.dev && a.ino === b.ino;
 }
 
-/**
- * Strips Windows' standard extended-length drive (`\\?\C:\...`) and UNC
- * (`\\?\UNC\server\share\...`) prefixes while refusing device namespaces
- * (`\\.\...`) and volume GUID paths (`\\?\Volume{...}\`) by returning null.
- */
 function normalizeCanonicalPath(raw: string, isWin32: boolean): string | null {
   if (!isWin32) {
     if (raw.length > 1 && raw.endsWith(path.sep)) return raw.slice(0, -1);
@@ -172,10 +155,6 @@ function canonicalPathsEqual(
   return isWin32 ? a.toUpperCase() === b.toUpperCase() : a === b;
 }
 
-/**
- * Returns true when `candidate` equals or lies inside `root`, or when either
- * canonical path cannot be normalized (fail closed for outside-worktree checks).
- */
 function isCanonicalPathEqualOrInside(
   root: string,
   candidate: string,
@@ -199,11 +178,6 @@ function isCanonicalPathEqualOrInside(
   );
 }
 
-/**
- * Confirms `actualReal` resolves strictly beneath `realRoot` with the exact
- * expected relative path `segments` (no symlink, junction, mount-point,
- * volume-GUID, or shortname redirection).
- */
 function isExpectedConfinedRealPath(
   realRoot: string,
   segments: readonly string[],
@@ -249,11 +223,6 @@ function isExpectedConfinedRealPath(
   return true;
 }
 
-/**
- * The on-disk names of `actualReal` below `realRoot` (Windows spelling), or
- * null when it is not strictly beneath it. Only called after
- * `isExpectedConfinedRealPath` has matched the expected segments.
- */
 function confinedRealPathSegments(
   realRoot: string,
   actualReal: string,
@@ -272,13 +241,6 @@ function confinedRealPathSegments(
   return tail.split(path.sep);
 }
 
-/**
- * Probes `candidatePath` with `readlink` to refuse symlinks, NTFS junctions,
- * and other reparse points. On a regular non-reparse file or directory,
- * `readlink` fails with `EINVAL` (`ERROR_NOT_A_REPARSE_POINT` on Windows);
- * any resolved link target or any other error code (such as `UNKNOWN` for
- * unsupported reparse tags, `EACCES`, or `ENOENT`) fails closed.
- */
 async function assertNotReparsePointWindows(
   candidatePath: string,
 ): Promise<boolean> {
@@ -294,14 +256,9 @@ interface VerifiedWorktree {
   readonly cwd: string;
   readonly gitDir: string;
   readonly commonDir: string;
-  /** Windows only: the handle-anchored reader every file read goes through. */
   readonly windowsReader: W5ConfinedFileReader | null;
 }
 
-/**
- * Reads a small regular (non-symlink, non-reparse-point) metadata file through
- * an open descriptor with an enforced byte bound and cancellation checks.
- */
 async function readBoundedSmallFile(
   filePath: string,
   maxBytes: number,
@@ -429,13 +386,6 @@ async function readBoundedSmallFile(
   }
 }
 
-/**
- * Verifies that the worktree's `.git` file is a plain (non-symlink) pointer
- * to a linked worktree gitdir outside the worktree itself (supporting both
- * absolute and relative `worktree.useRelativePaths=true` pointers), and
- * returns the canonical `gitDir` and `commonDir` so every subsequent Git
- * invocation pins them explicitly and never re-reads `<cwd>/.git`.
- */
 async function verifyWorktreeGitPointer(
   cwd: string,
   signal: AbortSignal,
@@ -461,9 +411,6 @@ async function verifyWorktreeGitPointer(
   const gitDir = path.isAbsolute(rawGitDir)
     ? rawGitDir
     : path.resolve(cwd, rawGitDir);
-  // Canonicalize gitDir before the containment check: an intermediate symlink
-  // in the raw gitdir path (e.g. /tmp/evil → inside the worktree) would let a
-  // plain string comparison pass while git is directed into the sandbox.
   let realGitDir: string;
   try {
     realGitDir = await fs.realpath(gitDir);
@@ -539,12 +486,6 @@ async function verifyWorktreeGitPointer(
   }
 }
 
-/**
- * Verifies the delegation directory, its `worktrees` container, and the
- * target worktree are all real directories (no symlinks, junctions, or other
- * reparse points) and that the canonical worktree path stays strictly inside
- * `worktrees/<delegationId>`.
- */
 async function canonicalDelegationRoot(
   delegationDirectory: string,
   delegationId: string,
@@ -610,14 +551,6 @@ function yieldEventLoop(): Promise<void> {
   });
 }
 
-/**
- * Opens `segments` beneath `root` without ever following a symlink on POSIX,
- * so the resolution cannot be redirected outside the worktree while it is
- * mutated. macOS refuses a symlink in any path component with `O_NOFOLLOW_ANY`.
- * Linux walks one component at a time from a held directory descriptor, opening
- * each name through `/proc/self/fd/<dirfd>` with `O_NOFOLLOW`. Windows uses
- * {@link readConfinedFileWindows} instead.
- */
 async function openConfinedNoFollow(
   root: string,
   segments: readonly string[],
@@ -654,13 +587,6 @@ async function openConfinedNoFollow(
   throw new Error('Confined no-follow file reads require macOS or Linux.');
 }
 
-/**
- * Walks and verifies `root` plus every intermediate directory component on
- * Windows, refusing symlinks, junctions, mount points, and other reparse
- * points via `lstat`, `readlink`, `stat` identity equality, and `realpath`
- * containment against `realRoot`. It classifies entries only; the read itself
- * is handle-anchored (see `readConfinedFileWindows`).
- */
 async function verifyWindowsAnchorChain(
   root: string,
   realRoot: string,
@@ -735,16 +661,6 @@ async function verifyWindowsAnchorChain(
   return { kind: 'ok', parentPath: current };
 }
 
-/**
- * Windows confined worktree file read. Pathname checks (`lstat`, `readlink`,
- * `stat` identity and `realpath` containment across `root` and every
- * component) classify the entry and refuse symlinks, junctions, mount points,
- * hard links and other reparse points. Pathname checks alone cannot bind an
- * opened file to the verified chain while a component is swapped, so the
- * bytes are read only through `reader`, the owned-child addon's
- * handle-anchored walk (`confined_read_win.c`). Fails closed on anything it
- * cannot prove.
- */
 async function readConfinedFileWindows(
   root: string,
   segments: readonly string[],
@@ -810,11 +726,6 @@ async function readConfinedFileWindows(
   ) {
     return { kind: 'unsafe' };
   }
-  // NTFS names are case-insensitive, so Git's index spelling (`segments`)
-  // can differ in case from the names on disk; the native walk compares the
-  // handle's final path exactly, so it gets the on-disk spelling that
-  // `realpath` reports and the containment check below has verified. Callers
-  // keep Git's path for what they return.
   let diskSegments: readonly string[];
   try {
     const realTargetBefore = await fs.realpath(target);
@@ -832,12 +743,6 @@ async function readConfinedFileWindows(
     return { kind: 'unsafe' };
   }
 
-  // The bytes come only from the handle-anchored native walk: each component
-  // opens relative to its parent's handle without following any reparse
-  // point, and the file handle must have exactly one link on the root's
-  // volume, keep its identity across the read and still name the intended
-  // in-root path (a hard link, or a swap to one, is `unsafe-path`). The
-  // pathname checks above only classify the entry.
   const read = await reader.read(realRoot, diskSegments, maxBytes);
   if (read.state === 'absent') return { kind: 'absent' };
   if (read.state !== 'present') return { kind: 'unsafe' };
@@ -845,13 +750,6 @@ async function readConfinedFileWindows(
   return { kind: 'file', bytes: Buffer.from(read.bytes) };
 }
 
-/**
- * Opens a confined regular file under `root` without following any symlink,
- * junction, or other reparse point in its path (see `openConfinedNoFollow` on
- * POSIX and `readConfinedFileWindows` on Windows), verifies on the opened file
- * descriptor that it is a non-hard-linked regular file within `maxBytes`, and
- * returns its bounded content without letting Git reopen the path.
- */
 async function readConfinedFileSafely(
   worktree: VerifiedWorktree,
   relativePath: string,
@@ -865,7 +763,6 @@ async function readConfinedFileSafely(
   const root = worktree.cwd;
   const segments = relativePath.split('/');
   if (delegationHostOperatingSystem() === 'win32') {
-    // Without the handle-anchored reader no Windows read is confined.
     if (!worktree.windowsReader) return { kind: 'unsafe' };
     return readConfinedFileWindows(
       root,
@@ -874,8 +771,6 @@ async function readConfinedFileSafely(
       worktree.windowsReader,
     );
   }
-  // Classification only: a missing or non-directory component reads as absent
-  // and a symlink as unsafe. Confinement comes from the no-follow open below.
   let current = root;
   for (let index = 0; index < segments.length - 1; index += 1) {
     current = path.join(current, segments[index]);
@@ -894,8 +789,6 @@ async function readConfinedFileSafely(
   try {
     handle = await openConfinedNoFollow(root, segments);
   } catch (error) {
-    // A component swapped for a symlink since the check above fails the open
-    // (ELOOP or ENOTDIR); only a plain miss is absent.
     if (errorCode(error) === 'ENOENT') return { kind: 'absent' };
     return { kind: 'unsafe' };
   }
@@ -976,19 +869,12 @@ function buildDeletedUnifiedDiff(relativePath: string, bytes: Buffer): string {
 }
 
 const DIFF_CONTEXT_LINES = 3;
-/** Largest edit script the line diff searches for before falling back. */
 const DIFF_MAX_EDITS = 500;
-/** Largest combined changed middle (lines) Myers diffs synchronously on the daemon. */
 const DIFF_MAX_MIDDLE_LINES = 8_000;
 const NO_NEWLINE_MARK = '\u0001';
 
 type DiffOp = '=' | '-' | '+';
 
-/**
- * Myers' O(ND) line diff. Returns one op per aligned line, or undefined when
- * the edit script is longer than `maxEdits` (the caller then falls back to one
- * replaced block).
- */
 function myersDiff(
   a: readonly string[],
   b: readonly string[],
@@ -1115,13 +1001,6 @@ function countDiffLines(
   return { additions, deletions };
 }
 
-/**
- * Builds contextual unified-diff hunks for a modified file from the safely
- * read buffers. Common leading and trailing lines are trimmed and the middle
- * is diffed with Myers' algorithm, so distant edits become separate hunks and
- * a bounded response starts at the first edit. A final line without a newline
- * carries a marker so it compares as different from the same text with one.
- */
 function buildReplacedUnifiedDiff(
   relativePath: string,
   beforeBytes: Buffer,
@@ -1149,7 +1028,6 @@ function buildReplacedUnifiedDiff(
     ...middle,
     ...Array.from({ length: suffix }, (): DiffOp => '='),
   ];
-  // oldAt[i] and newAt[i] count the lines of each side before op i.
   const oldAt = new Int32Array(ops.length + 1);
   const newAt = new Int32Array(ops.length + 1);
   const changes: number[] = [];
@@ -1202,13 +1080,6 @@ function buildReplacedUnifiedDiff(
   return `${out.join('\n')}\n`;
 }
 
-/**
- * Returns true when `relativePath` is a non-escaping relative path whose
- * target is absent under `root` without crossing any symlink, junction, or
- * other reparse point. Used to skip absent `skip-worktree` entries (e.g.
- * out-of-cone sparse-checkout paths) before charging the flagged-file scan
- * budget.
- */
 async function isConfinedPathAbsent(
   root: string,
   relativePath: string,
@@ -1314,11 +1185,6 @@ function lineSimilarityScore(beforeBytes: Buffer, afterBytes: Buffer): number {
   return (2 * sharedBytes) / (beforeBytes.length + afterBytes.length);
 }
 
-/**
- * Git's diff trusts index entries marked `assume-unchanged` or `skip-worktree`
- * and skips reading them from disk. Compare each such entry safely against its
- * index blob hash using `readConfinedFileSafely` so edits are never hidden.
- */
 async function flaggedIndexChanges(
   worktree: VerifiedWorktree,
   disabled: readonly string[],
@@ -1363,10 +1229,6 @@ async function flaggedIndexChanges(
     const skipWorktree = tag === 'S' || tag === 's';
     if (!skipWorktree && tag === tag.toUpperCase()) continue;
     if (mode === '160000') continue;
-    // In a sparse checkout (`core.sparseCheckout=true`), out-of-cone entries
-    // are marked skip-worktree and absent on disk; skip them before charging
-    // the flagged-scan budget so sparse repos never emit false changes. Outside
-    // sparse checkouts, deleting a skip-worktree file is reported as deleted.
     if (
       skipWorktree &&
       sparseCheckout &&
@@ -1461,8 +1323,6 @@ async function flaggedIndexChanges(
       }
       continue;
     }
-    // A delegate controls how many files it flags, so bound the scan: past the
-    // budget a flagged file is reported as modified without being read.
     if (
       scannedFiles >= FLAGGED_SCAN_MAX_FILES ||
       scannedBytes >= FLAGGED_SCAN_MAX_BYTES
@@ -1485,14 +1345,10 @@ async function flaggedIndexChanges(
       continue;
     }
     if (read.kind === 'unsafe') {
-      // Protected, hard-linked, symlinked, or oversized flagged file: report
-      // list-only modification without disclosing its content.
       changed.push({ path: file, status: 'modified' });
       continue;
     }
     if (blobId(id, read.bytes) !== id) {
-      // The checkout may hold built-in conversions (for example eol=crlf) of
-      // the index blob; only a difference from the converted baseline counts.
       if (!(await matchesConvertedIndexBlob(id, file, read.bytes))) {
         changed.push({ path: file, status: 'modified' });
       }
@@ -1541,8 +1397,6 @@ function sanitizedGitEnv(worktree: VerifiedWorktree): NodeJS.ProcessEnv {
     GIT_OPTIONAL_LOCKS: '0',
     GIT_NO_REPLACE_OBJECTS: '1',
     GIT_NO_LAZY_FETCH: '1',
-    // Pin verified canonical gitdir, work-tree, and commondir so Git never
-    // re-reads `<cwd>/.git` after verification (eliminating .git swap TOCTOU).
     GIT_DIR: worktree.gitDir,
     GIT_WORK_TREE: worktree.cwd,
     GIT_COMMON_DIR: worktree.commonDir,
@@ -1563,14 +1417,6 @@ function sanitizedGitEnv(worktree: VerifiedWorktree): NodeJS.ProcessEnv {
   return env;
 }
 
-/**
- * The full argv for one isolated delegation Git read: pinned config overrides
- * (system and global config are disabled by `sanitizedGitEnv`) ahead of
- * `args`. On Windows it also sets `core.longpaths=true`, as the retained
- * desktop reader does (isolated-worktree.ts): delegated checkouts sit deep
- * under app data, and without it Git for Windows fails or misses changes on
- * paths past MAX_PATH.
- */
 export function isolatedDelegationGitArgs(args: readonly string[]): string[] {
   const nullDevice = gitNullDevice();
   return [
@@ -1615,13 +1461,10 @@ function gitOutput(
     }
     const child = spawn(gitExecutable, isolatedDelegationGitArgs(args), {
       cwd: worktree.cwd,
-      // Ignore stderr so Git warnings (e.g. CRLF/safecrlf) can never fill
-      // the pipe buffer and deadlock the child.
       stdio: ['pipe', 'pipe', 'ignore'],
       windowsHide: true,
       env: sanitizedGitEnv(worktree),
     });
-    // Git reads no input unless the caller supplies it; close stdin either way.
     child.stdin.on('error', () => undefined);
     child.stdin.end(input);
     const chunks: Buffer[] = [];
@@ -1662,11 +1505,6 @@ function gitOutput(
   });
 }
 
-/**
- * Splits NUL-delimited Git output. Decoding is fatal, as in Electron main's
- * reader: a path that is not UTF-8 fails the read instead of turning into a
- * replacement-character path that names a different file.
- */
 function nulFields(buffer: Buffer): string[] {
   if (buffer.length === 0) return [];
   const text = new TextDecoder('utf-8', { fatal: true }).decode(buffer);
@@ -1703,8 +1541,6 @@ async function readRepositoryReadConfig(
   );
   const filterNames = new Set<string>();
   let sparseCheckout = false;
-  // Config values may hold any bytes, so they decode leniently; a key that is
-  // not UTF-8 could name a filter this read cannot disable, so it refuses.
   for (const entry of raw.toString('utf8').split('\0')) {
     if (entry === '') continue;
     const newline = entry.indexOf('\n');
@@ -1742,14 +1578,6 @@ async function readRepositoryReadConfig(
   };
 }
 
-/**
- * Reads a blob with Git's built-in checkout conversions (custom filter drivers
- * are disabled). Git loads the whole blob before it writes, so the output cap
- * alone cannot bound memory: refuse blobs over the read limit by size first.
- * When `filterPath` is given, `spec` is an immutable object ID and `--path`
- * selects its `.gitattributes` rules so concurrent index restaging cannot swap
- * the blob between the size check and the read.
- */
 async function convertedBlob(
   worktree: VerifiedWorktree,
   spec: string,
@@ -1800,11 +1628,6 @@ async function convertedBlob(
   );
 }
 
-/**
- * Reads the starting revision's blob size for each path (undefined when the
- * revision has no such blob), so the summary can refuse oversized baselines
- * before Git reads them.
- */
 async function baselineBlobSizes(
   worktree: VerifiedWorktree,
   revision: string,
@@ -1934,8 +1757,6 @@ async function listIsolatedChanges(
   for (const file of untrackedFields) {
     const existing = byPath.get(file);
     if (existing?.status === 'deleted' && !existing.submodule) {
-      // Removed from the index but recreated on disk: the starting copy and
-      // the checkout both have it, so it is a modification, diffed as one.
       byPath.set(file, {
         path: file,
         status: 'modified',
@@ -1963,11 +1784,6 @@ async function listIsolatedChanges(
   const all = Array.from(byPath.values()).sort((left, right) =>
     left.path < right.path ? -1 : left.path > right.path ? 1 : 0,
   );
-  // Git's deletion describes the index, while review and Apply describe the
-  // checkout. Ignored files never appear in the untracked listing. Probe every
-  // displayed deletion through the confined reader before choosing its status.
-  // A zero-byte limit checks presence without spending either content budget;
-  // unsafe/oversized entries remain list-only rather than claiming deletion.
   for (
     let index = 0;
     index < Math.max(CHANGE_LIST_FILES, SUMMARY_ANALYZED_FILES);
@@ -2028,10 +1844,6 @@ function emptyWorktreeSummary(
   };
 }
 
-/**
- * Reads bounded, content-free summary statistics from a retained isolated
- * delegate checkout under `directory/worktrees/<delegationId>`.
- */
 export async function readIsolatedDelegationWorktreeSummary(options: {
   readonly directory: string;
   readonly delegationId: string;
@@ -2039,7 +1851,6 @@ export async function readIsolatedDelegationWorktreeSummary(options: {
   readonly applyState: ManagedDelegationWorktreeSummary['applyState'];
   readonly signal: AbortSignal;
   readonly gitExecutable: string;
-  /** Windows: the handle-anchored reader; without it no file bytes are read. */
   readonly confinedReader?: W5ConfinedFileReaderSource;
 }): Promise<ManagedDelegationWorktreeSummary> {
   const { directory, delegationId, revision, applyState, signal } = options;
@@ -2110,9 +1921,6 @@ export async function readIsolatedDelegationWorktreeSummary(options: {
       candidates.push(entry);
     }
 
-    // Pair exact staged/committed renames (deleted beforeId === added afterId)
-    // before reading file content so unchanged renames report 1 renamed file
-    // with 0 additions/deletions and consume zero content budget.
     const exactRenamedPaths = new Set<string>();
     const deletedByOid = new Map<string, string[]>();
     for (const entry of candidates) {
@@ -2149,8 +1957,6 @@ export async function readIsolatedDelegationWorktreeSummary(options: {
       (entry) => !exactRenamedPaths.has(entry.path),
     );
 
-    // Preflight baseline blob sizes once so oversized or non-blob baselines
-    // (such as a directory replaced by a file) are never opened by Git.
     const baselineTargets = remainingCandidates
       .filter((entry) => !untracked.has(entry.path) && entry.status !== 'added')
       .map((entry) => entry.path);
@@ -2166,9 +1972,6 @@ export async function readIsolatedDelegationWorktreeSummary(options: {
           )
         : new Map<string, number | undefined>();
 
-    // Compute all summary statistics directly from confined descriptor reads
-    // and size-bounded baseline blobs under one aggregate byte budget, never
-    // asking Git to reopen checkout paths or expand pathspecs recursively.
     let remaining = SUMMARY_CONTENT_BYTES;
     let additions = 0;
     let deletions = 0;
@@ -2295,8 +2098,6 @@ export async function readIsolatedDelegationWorktreeSummary(options: {
       });
     }
 
-    // Pair remaining deleted + added buffers as renames (exact content first,
-    // then bounded >=50% line-similarity match) within the already-read budget.
     const matchedDeleted = new Set<number>();
     const matchedAdded = new Set<number>();
     const deletedByHash = new Map<string, number[]>();
@@ -2450,9 +2251,7 @@ export async function readIsolatedDelegationWorktreeSummary(options: {
             ? `${subject.slice(0, SUMMARY_SUBJECT_MAX_CHARS - 1)}…`
             : subject;
       }
-    } catch {
-      // Optional metadata; omit when unavailable.
-    }
+    } catch {}
 
     return {
       delegationId,
@@ -2473,17 +2272,12 @@ export async function readIsolatedDelegationWorktreeSummary(options: {
   }
 }
 
-/**
- * Reads an isolated delegate's changed files and bounded unified diffs from its
- * retained worktree relative to its recorded starting revision.
- */
 export async function readIsolatedDelegationChanges(options: {
   readonly directory: string;
   readonly delegationId: string;
   readonly revision: string;
   readonly signal: AbortSignal;
   readonly gitExecutable: string;
-  /** Windows: the handle-anchored reader; without it no file bytes are read. */
   readonly confinedReader?: W5ConfinedFileReaderSource;
 }): Promise<DelegationWorkspaceChanges> {
   if (
@@ -2543,7 +2337,6 @@ export async function readIsolatedDelegationChanges(options: {
       result.push({ path: entry.path, change: entry.submodule });
       continue;
     }
-    // Preserve list-only entries for protected paths without reading or diffing.
     if (!validIsolatedDelegationPath(entry.path) || budget <= 0) {
       result.push({ path: entry.path, change: entry.status });
       continue;
@@ -2583,9 +2376,6 @@ export async function readIsolatedDelegationChanges(options: {
             : buildReplacedUnifiedDiff(entry.path, beforeBytes, afterBytes);
       }
     } else {
-      // Build the diff from a safe confined read + git-object bytes to prevent
-      // the TOCTOU race where git would reopen the working-tree file by path
-      // after the nlink check, allowing a hard-link swap to expose a secret.
       if (entry.status === 'deleted') {
         let beforeBytes: Buffer = Buffer.alloc(0);
         try {
@@ -2642,11 +2432,6 @@ export async function readIsolatedDelegationChanges(options: {
   };
 }
 
-/** Private typed boundary to the bundled in-process worker. Core validates the
- * retained record/revision and owns apply policy; the worker owns Git and file
- * inspection. Trusted host projection supplies paths only on the worker side.
- * This port is not a separate-process or remotely selectable worker route.
- */
 export interface DelegationWorktreeReadWorker {
   summary(
     params: DelegationRevisionParams,
@@ -2659,12 +2444,6 @@ export interface DelegationWorktreeReadWorker {
   ): Promise<DelegationWorkspaceChanges>;
 }
 
-/**
- * The worker's delegation worktree reads; missing validated Git fails closed. On Windows every file read goes
- * through `confinedReader`, the owned-child addon's handle-anchored walk; a
- * host without it answers `capability_unavailable`, so the caller keeps its
- * in-process reader rather than read through pathname checks alone.
- */
 export function createDelegationWorktreeReadWorker(host: {
   readonly directory: (scope: DelegationScopeParams) => string;
   readonly gitExecutable: (signal: AbortSignal) => Promise<string>;

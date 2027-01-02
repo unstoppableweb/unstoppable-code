@@ -1,28 +1,3 @@
-/**
- * Split PR — Phase A planner (the feature's single LLM step).
- *
- * `planPrSplit` runs the read-only planning phase from
- * `docs/planning/2026-06-30-pr-splits/03-executor-prompts.md`: it refuses
- * unsupported topologies with typed errors, locates the worktree's open PR,
- * detects the PR's real base branch (never assumed `main`), gates on
- * freshness/ancestry, gathers the hunk-level diff snapshot plus repo context,
- * and asks the configured planner model for a structured `SplitPlan`. The plan
- * is validated deterministically; on validation errors the model is retried
- * exactly once with the issues appended, then the issues are surfaced.
- *
- * The daemon can refresh remote tracking refs. PR changes and branch
- * creation stay in Phase B after the human gate.
- *
- * CAN-9912 (L6 row 22): `pr_split_planning` is in `HELPER_DAEMON_KINDS`, so
- * core-daemon gathers the PR, Git and worktree inputs and runs the model.
- * Main reads preferences and resolves the work owner,
- * sends the prompts, schema and model choices as one plain-data
- * `worker.agent.helper.request` per attempt, and validates the answer here.
- * Proxy routes use a single-use ticket for the selected billing route.
- * Main keeps the observed task (its route and usage) but no prompt or
- * transcript, which stay with the helper host.
- */
-
 import { readFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { join } from 'node:path';
@@ -57,11 +32,6 @@ import {
 import type * as PrSplitPlannerPromptModule from './pr-split-planner-prompt';
 import type { SplitPlannerRepoContext } from './pr-split-planner-prompt';
 
-/**
- * The planner's prompt text and JSON schema: a stateless leaf with only type
- * imports, built as its own file (electron.vite.config.ts) and loaded on the
- * first plan, so it stays out of Electron main's bundle.
- */
 function plannerPrompt(): typeof PrSplitPlannerPromptModule {
   return createRequire(__filename)(
     join(__dirname, 'pr-split-planner-prompt'),
@@ -74,17 +44,10 @@ export interface PlanPrSplitOptions {
   worktreeId: string;
 }
 
-/**
- * Typed refusal/failure codes so the IPC layer can relay a stable machine-
- * readable reason alongside the user-facing message. The union itself lives
- * in `@canopy/desktop-shared/types/github` as `SplitPrPlanRefusalCode` so the
- * IPC boundary and renderer can depend on the same source of truth.
- */
 export type PrSplitPlanningErrorCode = SplitPrPlanRefusalCode;
 
 export class PrSplitPlanningError extends Error {
   readonly code: PrSplitPlanningErrorCode;
-  /** Deterministic-validation issues; populated for `invalid_plan` failures. */
   readonly issues: SplitPlanIssue[];
 
   constructor(
@@ -100,19 +63,8 @@ export class PrSplitPlanningError extends Error {
 }
 
 const MAX_PLANNER_TURNS = 4;
-/** How long one planner attempt may take on the helper host. */
 const PLANNER_ATTEMPT_TIMEOUT_MS = 600_000;
 
-// ---------------------------------------------------------------------------
-// E2E fixture seam
-// ---------------------------------------------------------------------------
-
-/**
- * E2E-only fixture seam (Doc 11 build-time gating principle; same pattern as
- * `github-octokit-options.ts`). Production builds fold `__CANOPY_E2E__` to
- * `false` and dead-code-eliminate the env read, so the fixture path is
- * unreachable outside `CANOPY_E2E_BUILD=1` builds.
- */
 function resolveSplitPlanFixturePath(): string | undefined {
   if (__CANOPY_E2E__) {
     return process.env.CANOPY_TEST_SPLIT_PLAN_FIXTURE;
@@ -131,10 +83,6 @@ async function readSplitPlanFixture(fixturePath: string): Promise<SplitPlan> {
   }
   return parsed;
 }
-
-// ---------------------------------------------------------------------------
-// Usage aggregation across the validation-retry attempts
-// ---------------------------------------------------------------------------
 
 function addCounters(a?: number, b?: number): number | undefined {
   if (a === undefined && b === undefined) {
@@ -172,10 +120,6 @@ function hasUsageData(usage: HelperUsage): boolean {
   return Object.values(usage).some((value) => value !== undefined);
 }
 
-// ---------------------------------------------------------------------------
-// LLM query on core-daemon
-// ---------------------------------------------------------------------------
-
 interface PlannerQueryArgs {
   projectId: string;
   model: string;
@@ -191,10 +135,6 @@ interface PlannerQueryResult {
   usage: HelperUsage;
 }
 
-/**
- * The request carries at most this many characters of prompt. A PR whose
- * hunk snapshot does not fit fails before anything is sent.
- */
 function assertPlannerPromptFits(text: string): void {
   if (text.length > WORKER_AGENT_HELPER_REQUEST_TEXT_MAX) {
     throw new Error(
@@ -237,10 +177,6 @@ async function runPlannerQuery(
   return { plan, usage };
 }
 
-// ---------------------------------------------------------------------------
-// Steps 1–4 — refusals, PR lookup, base detection, gates, gathering
-// ---------------------------------------------------------------------------
-
 interface PlanningInputs {
   snapshot: PrDiffSnapshot;
   repoContext: SplitPlannerRepoContext;
@@ -274,10 +210,6 @@ async function gatherPlanningInputs(
   };
 }
 
-// ---------------------------------------------------------------------------
-// Step 7 — E2E fixture path (steps 1–4 already ran)
-// ---------------------------------------------------------------------------
-
 async function buildFixturePlanResponse(
   fixturePath: string,
   inputs: PlanningInputs,
@@ -302,42 +234,6 @@ async function buildFixturePlanResponse(
     originalPr: inputs.originalPr,
   };
 }
-
-// ---------------------------------------------------------------------------
-// Steps 5–6 — the observed LLM query with a single shared retry
-// ---------------------------------------------------------------------------
-//
-// The loop below is bounded at 2 LLM calls total, shared between two
-// DIFFERENT kinds of provider failure:
-//
-//  1. STRUCTURAL failure — `runPlannerQuery` returns `{ plan: null }` because
-//     `isSplitPlan` rejected the parsed output (wrong shape entirely: missing
-//     keys, a `pr` wrapper, `files` instead of `changes`, etc. — see the
-//     2026-07-02 dogfood failure). This is checked FIRST each attempt.
-//  2. VALIDATION failure — the plan parsed into the right shape but
-//     `validateSplitPlan` found deterministic issues (unassigned hunks, bad
-//     topology, etc.). This is checked SECOND, only once a plan exists.
-//
-// Both kinds retry with a feedback addendum appended to the base prompt, but
-// they share the SAME two-attempt budget — there is no separate "structural
-// retry budget" on top of "validation retry budget". Concretely: attempt 1
-// structural-fail -> attempt 2 with the structural addendum. If attempt 2
-// also structurally fails, we throw the "no structured Split Plan" error
-// (unchanged behavior, just reached one attempt later than before). If
-// attempt 2 produces a plan that passes `isSplitPlan` but then FAILS
-// `validateSplitPlan`, we do NOT spend a third call retrying validation — we
-// go straight to surfacing the validation issues, because the loop has
-// already exhausted its 2-call budget. This mirrors the pre-existing
-// behavior where two validation failures in a row (with no structural issue)
-// also stop after attempt 2 with issues surfaced rather than looping again.
-//
-// This single seam covers every provider: each attempt is one portable
-// helper request (`runPlannerQuery`), and the helper host picks the provider.
-// A Codex helper conveys the schema only as prose, so a wrong-shape answer is
-// plausible there and comes back as no candidate `isSplitPlan` accepts;
-// Claude gets a real JSON schema output format, so a structural miss is rare
-// but still possible (e.g. a truncated structured-output tool call). The
-// same generic retry handles both without provider-specific code.
 
 interface ObservedPlanningLoopArgs {
   projectId: string;
@@ -394,8 +290,6 @@ async function runPlanningLoop(
         workOwner,
       });
     } catch (error) {
-      // Wrap provider failures so usage accrued on an earlier attempt is not
-      // lost when finalizing the observed task.
       const cause = error instanceof Error ? error : new Error(String(error));
       throw new PlanningLoopError(
         cause,
@@ -405,8 +299,6 @@ async function runPlanningLoop(
     totalUsage = mergeUsage(totalUsage, result.usage);
     const isLastAttempt = attempt === totalAttempts - 1;
     if (!result.plan) {
-      // Structural failure. Retry once with shape feedback if a call remains
-      // in the shared budget; otherwise surface the existing error.
       if (!isLastAttempt) {
         userMessage = `${baseUserPrompt}\n\n${buildSplitPlanStructuralRetryAddendum()}`;
         continue;
@@ -451,9 +343,7 @@ async function runPlanningLoop(
   );
 }
 
-/** Internal wrapper carrying the accumulated usage across a failed loop. */
 class PlanningLoopError extends Error {
-  // `declare`: only some programs' libs (via type-fest) give Error a `cause`.
   declare readonly cause: Error;
   readonly usage: HelperUsage;
 
@@ -465,25 +355,17 @@ class PlanningLoopError extends Error {
   }
 }
 
-// ---------------------------------------------------------------------------
-// planPrSplit
-// ---------------------------------------------------------------------------
-
 export async function planPrSplit(
   options: PlanPrSplitOptions,
 ): Promise<SplitPrPlanResponse> {
   const { projectId, worktreeId } = options;
   const inputs = await gatherPlanningInputs(options);
 
-  // Step 7 — E2E fixture hook: replaces only the LLM call (the refusals and
-  // gathering above still ran); unreachable in production builds.
   const fixturePath = resolveSplitPlanFixturePath();
   if (fixturePath) {
     return buildFixturePlanResponse(fixturePath, inputs);
   }
 
-  // Steps 5–6 — the observed LLM query with a single validation retry. The
-  // observed task starts only here so pre-LLM refusals never create one.
   const preferences = await readPreferencesFile();
   const model = preferences.splitPrPlannerModel;
   const taskKey = `helper:pr-split-planning:${projectId}:${worktreeId}:${Date.now()}`;

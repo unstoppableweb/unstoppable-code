@@ -10,18 +10,13 @@ import {
 } from '../lib/provider-connection-events';
 import type { CopilotAccountUsage } from '@canopy/desktop-shared/types/copilot-connection';
 import { notifyCopilotUsageChanged } from './usage-events';
-import { buildDelegationCursorEnvironment } from '@canopy/desktop-shared/node/delegation/environment';
-import { withoutStepStartupInjection } from '@canopy/desktop-shared/node/provider-process/step-environment';
 import type {
   CopilotAccount,
   CopilotConnectionStatus,
   CopilotModelEntry,
 } from '@canopy/desktop-shared/types';
 import { initCopilotModels } from '@canopy/desktop-shared/types';
-import {
-  isCopilotModel,
-  copilotModelsFromSdk,
-} from '@canopy/execution-engine/lib/copilot-models';
+import { copilotModelsFromSdk } from '@canopy/execution-engine/lib/copilot-models';
 import {
   getCopilotRuntimeRootDir,
   getCopilotRuntimeReceiptsDir,
@@ -57,7 +52,7 @@ import {
 } from '@canopy/desktop-shared/node/copilot/device-flow';
 import { sameCopilotAccount } from '@canopy/desktop-shared/node/copilot/auth';
 import { BRAND } from '@canopy/brand/current';
-import { getEnhancedEnv } from '../pipelines/config-paths';
+import { copilotLaunchEnvironment } from './launch-environment';
 import { isE2eBuild } from '../lib/e2e-gate';
 import { loadOctokitConstructor } from '../lib/github-octokit-loader';
 import { resolveOctokitClientOptions } from '../lib/github-octokit-options';
@@ -89,6 +84,7 @@ import {
 import {
   CopilotSignInChangedError,
   CopilotSignInExpiredError,
+  CopilotSignInMovingError,
   untilAborted,
 } from './credential-broker';
 import {
@@ -105,19 +101,10 @@ import {
 } from './service-errors';
 
 const GITHUB_HOST = 'https://github.com';
-/**
- * Setup covers the runtime download plus GitHub's device code, which lives
- * for 15 minutes; the cap must outlast the code so an expiry is reported as
- * such rather than as a cut-off.
- */
-export const COPILOT_SETUP_TIMEOUT_MS = 30 * 60_000;
-/** The runtime download has its own cap so it cannot eat into the code's lifetime. */
-export const COPILOT_INSTALL_TIMEOUT_MS = 10 * 60_000;
+const COPILOT_INSTALL_TIMEOUT_MS = 10 * 60_000;
 
 let generation = 0;
-/** Status reads also span sign-out inside setup, which keeps its runtime epoch. */
 let observationGeneration = 0;
-/** Quit is terminal: no runtime may start once teardown has chosen its live set. */
 let shutDown = false;
 function assertCopilotAdmissionOpen(): void {
   if (shutDown) throw new Error('Copilot is shutting down.');
@@ -125,7 +112,6 @@ function assertCopilotAdmissionOpen(): void {
 let recovery: Promise<void> | undefined;
 export function recoverCopilotAtStartup(): Promise<void> {
   recovery ??= (async (): Promise<void> => {
-    // Presence is evidence of an uncertain exchange, never a reason to alter a grant.
     if ((await probeCopilotRotationAttempt()) === 'present')
       process.emitWarning(
         'A Copilot rotation was interrupted; the stored grant is unchanged.',
@@ -136,8 +122,6 @@ export function recoverCopilotAtStartup(): Promise<void> {
       copilotReceiptStorage,
     );
   })().catch((error: unknown): never => {
-    // Retry on the next demand after an inspection/cleanup failure, but never
-    // re-run a successful pass against receipts admitted during this boot.
     recovery = undefined;
     throw error;
   });
@@ -241,7 +225,6 @@ function installer(): CopilotRuntimeInstaller {
   });
 }
 
-/** The brand's GitHub App; its client id is public and never a secret. */
 function deviceFlowOptions(): DeviceFlowOptions {
   const clientId = BRAND.copilot?.gitHubAppClientId;
   if (!clientId)
@@ -254,19 +237,12 @@ function deviceFlowOptions(): DeviceFlowOptions {
   return { clientId, baseUrl: override || undefined };
 }
 
-/**
- * Every consumer in this process, in every runtime generation, shares the
- * account epoch's one grant authority, so a refresh is single-flight across
- * chats, discovery, usage reads and handles kept past a revoke.
- */
 function grantAuthority(pin: CopilotAccount | undefined): CopilotGrantHandle {
   const options = deviceFlowOptions();
   return copilotGrantAuthority(pin, {
     refresh: (refreshToken, signal) =>
       refreshDeviceGrant(options, refreshToken, signal),
     onCleared: () => {
-      // A rejected refresh signs the user out mid-session; the UI must learn
-      // it now rather than at the next status probe.
       observationGeneration++;
       invalidateCopilotRuntimeAvailability();
       cachedModels = undefined;
@@ -298,7 +274,6 @@ async function resolveGitHubIdentity(
   return { login: data.login, id: String(data.id) };
 }
 
-/** The credential and the pin are both app-owned; only a matching pair counts. */
 async function signedInAccount(preferences: {
   copilotAccount?: CopilotAccount;
 }): Promise<CopilotAccount | null> {
@@ -306,7 +281,6 @@ async function signedInAccount(preferences: {
   if (!pin) return null;
   const read = await readCopilotCredential();
   if (read.status !== 'present') return null;
-  // A refresh token that has lapsed cannot be renewed; the sign-in is over.
   if (Date.parse(read.credential.refreshTokenExpiresAt) <= Date.now())
     return null;
   return sameCopilotAccount(
@@ -317,11 +291,6 @@ async function signedInAccount(preferences: {
     : null;
 }
 
-/**
- * What a failed create left installed, such as an entry whose directory sync
- * failed after its rename. GitHub issues each refresh token once, so only that
- * create can have stored this one; an unreadable store could hold either.
- */
 async function entryLeftByFailedCreate(
   grant: CopilotGrant,
 ): Promise<
@@ -337,13 +306,6 @@ async function entryLeftByFailedCreate(
     : { status: 'none' };
 }
 
-/**
- * Copilot is still chosen in Settings but its sign-in is gone: a rejected
- * refresh cleared the credential (often during the startup quota probe), or
- * the refresh token lapsed. Status reads that as not connected; model
- * requests report the expiry, as the broker does whenever it finds no
- * credential, until the user reconnects or disconnects.
- */
 async function signInExpired(): Promise<boolean> {
   if (activeSetup) return false;
   const preferences = await readPreferencesFile();
@@ -384,8 +346,6 @@ export async function copilotConnectionStatus(options?: {
       preferences.copilotEnabled === true &&
       account !== null;
     cache(!!artifact && installed && enabled);
-    // A missing public account can also mean an unreadable credential. Only
-    // positive reads establish a baseline; committed sign-out clears it below.
     if (!activeSetup && enabled && installed && account)
       observeProviderConnection({
         provider: 'copilot',
@@ -420,10 +380,6 @@ export interface ManagedCopilotRuntimeOptions {
   environment?: Record<string, string>;
 }
 
-/**
- * All managed consumers share revocation and carry the app-held identity.
- * They receive results only; the client and its leases stay in this module.
- */
 export async function openManagedCopilotRuntime(
   options: ManagedCopilotRuntimeOptions,
 ): Promise<CopilotRecipientHandle> {
@@ -432,7 +388,6 @@ export async function openManagedCopilotRuntime(
 
 interface OpenedCopilotRecipient {
   handle: CopilotRecipientHandle;
-  /** Setup only: proves catalog access; discovery validates the catalog. */
   probeAccess(signal: AbortSignal): Promise<void>;
 }
 
@@ -483,7 +438,6 @@ async function openCopilotRuntime(
     const requireAccount = options.requireAccount !== false;
     if (requireAccount && !preferences.copilotEnabled)
       throw new Error('Connect GitHub Copilot in Settings.');
-    // Capability admission precedes both lease minting and grant presentation.
     const executable = await verifiedInstaller.verify(signal);
     const source = requireAccount
       ? grantAuthority(preferences.copilotAccount)
@@ -499,15 +453,6 @@ async function openCopilotRuntime(
     assertCopilotAdmissionOpen();
     if (epoch !== generation)
       throw new Error('Copilot connection changed. Try again.');
-    const baseEnvironment = getEnhancedEnv({
-      includeCanopySecrets: false,
-      environment: options.workspaceId
-        ? {
-            runtime: options.executionKind ?? 'agent',
-            workspaceId: options.workspaceId,
-          }
-        : false,
-    });
     runtime = await startCopilotRuntime({
       spawnProcess: spawnProviderProcess,
       owner: options.owner,
@@ -517,31 +462,9 @@ async function openCopilotRuntime(
       stateDirectory: getCopilotRuntimeStateDir(),
       receiptDirectory: getCopilotRuntimeReceiptsDir(),
       receiptStorage: copilotReceiptStorage,
-      env: {
-        ...(options.restrictedEnvironment
-          ? buildDelegationCursorEnvironment(baseEnvironment)
-          : baseEnvironment),
-        // A pipeline step's own loader or shell-startup variables would run
-        // code in the runtime before any tool approval; never pass them on.
-        ...Object.fromEntries(
-          Object.entries(
-            withoutStepStartupInjection(options.environment ?? {}),
-          ).filter(
-            ([key]) =>
-              ![
-                'HOME',
-                'USERPROFILE',
-                'HOMEDRIVE',
-                'HOMEPATH',
-                'HOMESHARE',
-              ].includes(key.toUpperCase()),
-          ),
-        ),
-      },
+      env: copilotLaunchEnvironment(options),
       signal,
     });
-    // Parent exit is only the beginning of cleanup: tools can outlive it.
-    // Keep the ownership record until the runtime reaps those descendants.
     signal.addEventListener('abort', onAbort, { once: true });
     void runtime.exited.then(close, close).catch(() => undefined);
     signal.throwIfAborted();
@@ -575,7 +498,6 @@ async function openCopilotRuntime(
     const admittedRecipient = recipient;
     const purpose = options.purpose ?? 'session';
     const auth = admittedRecipient.issue(purpose);
-    // Session preflight is inside the verified recipient, never before capability.
     if (purpose === 'session') await auth.token(signal);
     const notAdmitted = (): Error =>
       new Error('Copilot lease purpose is not admitted.');
@@ -583,12 +505,10 @@ async function openCopilotRuntime(
     const tokenProviderForSession = (
       sessionId?: string,
     ): GitHubTokenProvider => {
-      // Resume recovery gets a fresh lease, not a relaxed old audience.
       if (sessionLease) admittedRecipient.revokeLease(sessionLease);
       sessionLease = admittedRecipient.issue('session', sessionId);
       return sessionLease.tokenProvider;
     };
-    /** One push RPC: deliver the lease's token, then admit the result. */
     const pushOperation = async <T>(
       lease: CopilotRecipientLease,
       requestSignal: AbortSignal,
@@ -623,7 +543,6 @@ async function openCopilotRuntime(
         });
       },
       listModels: async (requestSignal) => {
-        // A session reads thinking-levels metadata on its own one-shot lease.
         const lease =
           purpose === 'session'
             ? admittedRecipient.issue('thinking-levels')
@@ -654,7 +573,57 @@ async function openCopilotRuntime(
   }
 }
 
-export function assertCopilotConnectionGeneration(expected: number): void {
+export interface CopilotLentAccess {
+  readonly accessToken: string;
+  readonly expiresAt: number;
+  readonly account: {
+    readonly host: string;
+    readonly id: string;
+    readonly login: string;
+  };
+}
+
+export async function lendCopilotAccess(
+  signal: AbortSignal,
+): Promise<CopilotLentAccess | null> {
+  assertCopilotAdmissionOpen();
+  if (activeSetup) throw new CopilotSignInMovingError();
+  const epoch = generation;
+  const preferences = await readPreferencesFile();
+  const pin = preferences.copilotAccount;
+  if (preferences.copilotEnabled !== true || !pin) return null;
+  const source = grantAuthority(pin);
+  const binding = await untilAborted(source.binding(), signal);
+  const admit = async (): Promise<void> => {
+    assertCopilotAdmissionOpen();
+    if (activeSetup) throw new CopilotSignInMovingError();
+    assertCopilotConnectionGeneration(epoch);
+    if (!sameAccountEpoch(await source.binding(), binding))
+      throw new CopilotSignInChangedError();
+  };
+  const { accessToken, expiresAt } = await source.access(signal, admit);
+  await admit();
+  signal.throwIfAborted();
+  return {
+    accessToken,
+    expiresAt,
+    account: { host: binding.host, id: binding.id, login: pin.login },
+  };
+}
+
+export async function copilotLendState(): Promise<
+  'ready' | 'moving' | 'expired' | 'signed_out'
+> {
+  assertCopilotAdmissionOpen();
+  if (activeSetup) return 'moving';
+  const preferences = await readPreferencesFile();
+  if (preferences.copilotEnabled !== true || !preferences.copilotAccount)
+    return 'signed_out';
+  if (await signedInAccount(preferences)) return 'ready';
+  return (await signInExpired()) ? 'expired' : 'signed_out';
+}
+
+function assertCopilotConnectionGeneration(expected: number): void {
   if (expected !== generation)
     throw new Error('Copilot connection was revoked.');
 }
@@ -681,10 +650,6 @@ async function revokeRuntimes(preserveSetup?: symbol): Promise<void> {
   ]);
 }
 
-export async function readCopilotAccount(): Promise<CopilotAccount | null> {
-  return (await copilotConnectionStatus()).account ?? null;
-}
-
 async function writeDisconnectedPreferences(): Promise<void> {
   try {
     await updatePreferencesFile(() => ({
@@ -700,7 +665,6 @@ async function writeDisconnectedPreferences(): Promise<void> {
 async function signOut(): Promise<void> {
   await drainCopilotGrant();
   await writeDisconnectedPreferences();
-  // The pin is revoked even if removing its encrypted grant later fails.
   observationGeneration++;
   await clearCopilotGrant();
   observeProviderConnection({
@@ -796,7 +760,6 @@ async function connectCopilotImpl(
         try {
           outcome = await pollDeviceFlow(flow, start, signal);
         } catch (error) {
-          // A cut-off after the code's lifetime is an expiry, not a cancellation.
           if (Date.now() >= Date.parse(start.expiresAt))
             throw copilotSignInCodeExpiredError();
           throw error;
@@ -810,8 +773,6 @@ async function connectCopilotImpl(
         resolveGitHubIdentity(grant.accessToken, signal),
       );
       signal.throwIfAborted();
-      // Prove Copilot access before anything is saved; the user may have a
-      // GitHub account without a Copilot plan.
       await atCopilotSetupStep('copilot-access', async () => {
         const probe = await openCopilotRuntime(
           {
@@ -838,7 +799,6 @@ async function connectCopilotImpl(
               error,
               isCopilotNetworkFailure(error),
             );
-          // A seat that exists but is policy-blocked must not read as no seat.
           const refusal = describeCopilotServiceRefusal(error);
           throw refusal
             ? copilotPolicyBlockedError(refusal)
@@ -865,7 +825,6 @@ async function connectCopilotImpl(
           commitCopilotGrant(saving),
         );
       signal.throwIfAborted();
-      // A disconnect that ran while the grant was saved ends this setup.
       if (generation !== epoch) throw new CopilotSetupCancelledError();
       await atCopilotSetupStep('sign-in-save', () =>
         updatePreferencesFile(() => ({
@@ -876,18 +835,12 @@ async function connectCopilotImpl(
       if (signal.aborted || generation !== epoch)
         throw new CopilotSetupCancelledError();
     } catch (error) {
-      // The grant and the pin are one setup. A grant this setup created must
-      // not outlive a pin that never landed; a reused grant is left alone.
       if (pending && !created) {
         const left = await entryLeftByFailedCreate(pending);
-        // Nothing this setup saved landed, so the earlier state stands.
         if (left.status === 'none') throw error;
-        // An unreadable store may predate this setup: keep it, but disabled.
         if (left.status === 'installed') created = left.credential;
       }
       try {
-        // Nothing else creates an entry during setup, so a grant it cannot
-        // read back is still the one it created.
         if (created) {
           const rollback = await deleteCopilotGrant({
             entryId: created.entryId,
@@ -895,7 +848,6 @@ async function connectCopilotImpl(
           if (rollback.status === 'unreadable') await clearCopilotGrant();
         }
       } finally {
-        // The removal can fail as the save did; the setup is undone regardless.
         await updatePreferencesFile(() => ({
           copilotEnabled: false,
           ...(created ? { copilotAccount: undefined } : {}),
@@ -903,11 +855,8 @@ async function connectCopilotImpl(
       }
       throw error;
     }
-    // Publish a fresh account generation before admitting any managed consumer.
     await revokeRuntimes(setup.token);
     signal.throwIfAborted();
-    // A newly authorized grant is a real reconnection, including an expired
-    // grant replaced by the same account. Failed reads alone never clear it.
     if (pending)
       observeProviderConnection({
         provider: 'copilot',
@@ -938,7 +887,6 @@ export function resetCopilotShutdownForTests(): void {
 }
 
 export async function shutdownCopilotRuntimes(): Promise<void> {
-  // Latched before the live snapshot: a later open can never join teardown.
   shutDown = true;
   const teardown = revokeCopilotRuntimes();
   await Promise.allSettled([drainCopilotGrant(true), teardown]);
@@ -948,7 +896,6 @@ export async function disconnectCopilot(): Promise<void> {
   installer();
   const teardown = revokeCopilotRuntimes();
   try {
-    // Disconnect deletes the native sign-in, just as Change account does.
     await signOut();
   } finally {
     await teardown;
@@ -993,8 +940,6 @@ export async function listCopilotModels(
   ) {
     const epoch = generation;
     const operation = (async (): Promise<CopilotModelEntry[]> => {
-      // Discovery is shared across callers. Its runtime is owned by the
-      // account generation and timeout, never by one caller's cancellation.
       const timeout = AbortSignal.timeout(45_000);
       const runtime = await openManagedCopilotRuntime({
         signal: timeout,
@@ -1074,28 +1019,6 @@ function waitForModelDiscovery(
   });
 }
 
-/** Validate against this account's policy-filtered catalog before a durable send. */
-export async function assertCopilotModelAvailable(
-  model: string | undefined,
-  signal: AbortSignal = AbortSignal.timeout(45_000),
-): Promise<CopilotModelEntry> {
-  const epoch = generation;
-  const unavailable = (): Error =>
-    new Error(
-      'This Copilot model is unavailable. Choose another Copilot model and try again.',
-    );
-  if (!isCopilotModel(model)) throw unavailable();
-  const models = await listCopilotModels(signal);
-  assertCopilotConnectionGeneration(epoch);
-  const selected = models.find((entry) => entry.id === model);
-  if (!selected) throw unavailable();
-  return selected;
-}
-
-export function getCopilotAccountGeneration(): number {
-  return generation;
-}
-
 export async function readCopilotAccountUsage(
   signal: AbortSignal,
 ): Promise<CopilotAccountUsage> {
@@ -1141,7 +1064,6 @@ export async function readCopilotAccountUsage(
   }
 }
 
-/** Installer-only projection: selected vault callers must never inspect legacy custody. */
 export async function copilotInstallationStatus(): Promise<CopilotConnectionStatus> {
   const artifact = runtimeArtifact();
   return {
@@ -1155,7 +1077,6 @@ export async function copilotInstallationStatus(): Promise<CopilotConnectionStat
   };
 }
 
-/** Trusted device/identity ingress, not a consumer result or a grant-read bridge. */
 export async function authorizeCopilotDevice(
   signal: AbortSignal,
   progress: (status: CopilotConnectionStatus) => void,

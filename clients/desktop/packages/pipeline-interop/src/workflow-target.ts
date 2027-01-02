@@ -21,8 +21,6 @@ export type WorkflowTarget =
 
 type Place = Extract<WorkflowTarget, { kind: 'bot' | 'project' }>;
 
-// Keep projected IDs within the portable pipeline detail contract. This
-// bounds the listing projection without changing step execution.
 const MAX_TARGET_ID_LENGTH = 512;
 
 const destinationSteps = new Set([
@@ -82,8 +80,6 @@ function stepPlace(
       if (projectValues.length > 0) return undefined;
       if (botId === '') return { kind: 'bot', botId: APP_ADVISOR_BOT_ID };
     }
-    // Send and reply treat known blank destinations as absent. An unresolved
-    // expression can still supply a conflicting destination.
     if (botId !== '') {
       if (projectValues.some((key) => resolve(values[key]) !== ''))
         return undefined;
@@ -127,7 +123,6 @@ function unwrapExpressionGroups(expression: string): string | undefined {
   return expression.slice(left, right);
 }
 
-// Resolve only static dot keys and quoted bracket keys, optionally grouped.
 function staticInputKey(expression: string): string | undefined {
   const unwrapped = unwrapExpressionGroups(expression);
   if (unwrapped === undefined) return undefined;
@@ -149,8 +144,6 @@ function resolveTargetString(
   let start = value.indexOf('${{');
   if (start === -1)
     return value.length <= MAX_TARGET_ID_LENGTH ? value : undefined;
-  // Scan each span once. An unresolved expression makes the entire
-  // destination ambiguous, so there is no need to search past it.
   const parts: string[] = [];
   let remaining = MAX_TARGET_ID_LENGTH;
   let offset = 0;
@@ -191,7 +184,6 @@ function resolveTargetString(
   return resolved.includes('${{') ? undefined : resolved.trim();
 }
 
-/** Derive a definition-wide target, or restrict it to a schedule's actual trigger. */
 export function deriveWorkflowTarget(
   pipeline: Pipeline,
   options: {
@@ -211,7 +203,6 @@ export function deriveWorkflowTarget(
   let target: Place | undefined;
   let namedTaskId: string | undefined;
   for (const job of Object.values(pipeline.jobs)) {
-    // Persisted documents can still hydrate with a malformed job or step.
     if (!Array.isArray(job?.steps)) return { kind: 'several' };
     for (const step of job.steps) {
       if (!step || typeof step !== 'object' || Array.isArray(step))

@@ -22,28 +22,10 @@ const REASON_LABELS: Record<TurnFeedbackReason, string> = {
 
 export interface TurnFeedbackDialogProps {
   onClose: () => void;
-  /**
-   * Submit the reason and/or comment. The rating itself is already recorded,
-   * so this only ever amends it — skipping simply never calls this.
-   */
   onSubmit: (detail: { reason?: TurnFeedbackReason; comment?: string }) => void;
-  /**
-   * Opens the app-level "Report a bug / Share an idea" modal for anyone who
-   * does want to send logs. Omitted on Portal, which has no such modal.
-   */
   onOpenAppFeedback?: () => void;
 }
 
-/**
- * Thumbs-down detail dialog (CAN-1521). The rating is already saved by the
- * time this opens, so Escape / Skip close it without undoing anything.
- *
- * Nothing is collected beyond what the user types: no screenshots, no file
- * picker, no diagnostics bundle. That is what the dialog already looks like,
- * so it is not spelled out in copy — the only escape hatch that needs a
- * control is the full feedback form, which is the one path that does attach
- * logs.
- */
 export function TurnFeedbackDialog({
   onClose,
   onSubmit,
@@ -56,9 +38,6 @@ export function TurnFeedbackDialog({
   const commentRef = useRef<HTMLTextAreaElement | null>(null);
 
   const trimmed = comment.trim();
-  // Submitting with neither a reason nor a comment would post an empty detail
-  // that the IPC handler short-circuits into a no-op, so the button reads as
-  // working while doing nothing. "Skip" is the affordance for sending nothing.
   const hasDetail = reason !== undefined || trimmed.length > 0;
   const submit = (): void => {
     onSubmit({
@@ -79,18 +58,10 @@ export function TurnFeedbackDialog({
       dataTestId="turn-feedback-dialog"
     >
       <div className="flex flex-col gap-3">
-        {/*
-          A toggle group, not a radio group: clicking the selected chip clears
-          it. ARIA radios cannot be deselected and form a single tab stop with
-          arrow-key navigation, so `role="radio"` would announce semantics this
-          control does not implement. `aria-pressed` toggle buttons describe the
-          actual behaviour and each chip stays independently tabbable.
-        */}
         <div
           role="group"
           aria-label="Reason"
           data-testid="turn-feedback-reasons"
-          // On touch each chip's hit area reaches 10px above and below.
           className="flex flex-wrap gap-1.5 pointer-coarse:gap-y-5"
         >
           {TURN_FEEDBACK_REASONS.map((code) => {
@@ -110,12 +81,6 @@ export function TurnFeedbackDialog({
           })}
         </div>
 
-        {/*
-          The prompt lives in the placeholder rather than a label above the
-          field: it is the only field in the dialog, so a separate label row
-          adds height without adding meaning. `aria-label` keeps the accessible
-          name once the placeholder disappears on the first keystroke.
-        */}
         <TextArea
           id="turn-feedback-comment"
           ref={commentRef}

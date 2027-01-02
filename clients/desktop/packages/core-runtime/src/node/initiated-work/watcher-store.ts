@@ -37,7 +37,9 @@ import {
   type WatcherStoreReadParams,
   type WatcherStoreReadResult,
   type WatcherStoreReadScope,
+  type WatcherStoreRowChanges,
 } from '@canopy/protocol/canopy-core';
+import { isBotProjectId } from '@canopy/protocol/chat-targets';
 import {
   defineRuntimeModule,
   type RuntimeModule,
@@ -58,6 +60,16 @@ import {
   isMissingFileError,
   parseLegacyWatcherFile,
 } from './watcher-store-codec';
+import {
+  UnattendedCommandWatchers,
+  type CommandWatcherHost,
+  type UnattendedCommandWatchersOptions,
+} from './unattended-command-watchers';
+import {
+  applyWatcherRowChanges,
+  isWatcherRow,
+  WatcherRowChanges,
+} from './watcher-row-changes';
 
 export const WATCHER_STORE_ADMITTED_MODULE =
   'packages/core-runtime/src/node/initiated-work/watcher-store.ts';
@@ -100,7 +112,6 @@ export interface WatcherControlHost {
     params: WatcherDeliveryAcknowledgeParams,
     signal: AbortSignal,
   ): Promise<{ readonly acknowledged: boolean }>;
-  /** Optional hook called when the desktop owner disconnects so transient hold/delivery caches reset. */
   onOwnerDetach?: (fn: () => void) => () => void;
 }
 
@@ -175,31 +186,23 @@ export interface WatcherSchedulerOptions {
 }
 export interface WatcherStoreOptions {
   readonly dataRoot: string;
-  /** Host operating system supplied by `PlatformServices.os`; only `'win32'` uses Windows link-check and rename-retry behavior. */
   readonly platform: string | null;
   readonly flushDirectory: (directoryPath: string) => Promise<void>;
-  /**
-   * Cross-process Q2 Bot fence verifier wrapped in the Bot registry file lock.
-   * Invoked on every atomic rename attempt (including every Windows sharing-
-   * violation retry) so all fences are checked against one snapshot and the
-   * lock is held through the rename. Defaults to fail-closed (`unavailable`).
-   */
   readonly withBotFenceLock?: WithWatcherBotFenceLock;
-  /**
-   * Live desktop-owner admission confirmation invoked inside the Bot registry
-   * lock right before every fenced rename attempt (CAN-9910 advwatch S2).
-   * Defaults to fail-closed (`unavailable`).
-   */
   readonly confirmAdmission?: ConfirmWatcherAdmission;
   readonly scheduler?: {
     readonly host: WatcherSchedulerHost;
     readonly options?: WatcherSchedulerOptions;
   };
-  /**
-   * Owner-channel host for `core.initiatedWork.watcher.{list,create,delete}`,
-   * `firingHold.{set,release}`, and `delivery.acknowledge` (CAN-9910).
-   */
   readonly controlHost?: WatcherControlHost;
+  readonly commandWatchers?: {
+    readonly host: CommandWatcherHost;
+    readonly presence: Pick<
+      WatcherSchedulerHost,
+      'presence' | 'onPresenceChange'
+    >;
+    readonly options?: UnattendedCommandWatchersOptions;
+  };
   readonly now?: () => Date;
   readonly rename?: (from: string, to: string) => Promise<void>;
   readonly sleep?: (ms: number) => Promise<void>;
@@ -286,13 +289,6 @@ async function entryOf(
   }
 }
 
-/**
- * Opens `filePath` once with no-follow and non-blocking semantics, validates
- * that the opened descriptor is a regular unlinked-safe file (`nlink === 1`)
- * within {@link WATCHER_STORE_MAX_FILE_BYTES}, and reads bounded chunks
- * directly from that descriptor so a path swap cannot follow a link or bypass
- * the byte cap.
- */
 async function readBoundedRegularFile(
   filePath: string,
   label: string,
@@ -448,14 +444,6 @@ function isPromotedRowMatch(
   return false;
 }
 
-/**
- * Verifies that Stage 3 (`promotedCanonicalRows`) only unwraps staged rows
- * witnessed by `legacy.watchers`, transitions unreleased
- * `chat_delivery_authority` receipts to released, and/or prunes already-released
- * receipts that are expired or evicted by the receipt retention cap. Rejects
- * arbitrary injected, altered, or omitted rows (including unreleased or
- * retained receipts) fail-closed before Stage 1 begins.
- */
 function assertPromotedCanonicalDerived(
   canonicalRows: readonly unknown[],
   legacyWatchers: readonly unknown[],
@@ -525,6 +513,20 @@ function assertPromotedCanonicalDerived(
   }
 }
 
+function rowsFromChanges(
+  changes: WatcherStoreRowChanges,
+  stored: readonly unknown[],
+): unknown[] {
+  const rows = applyWatcherRowChanges(changes, stored);
+  if (rows) return rows;
+  throw new CanopyOperationError({
+    kind: 'invalid_argument',
+    message:
+      'Watcher row changes keep a row twice, or rows that the store does not have.',
+    retry: { kind: 'never' },
+  });
+}
+
 function assertSerializedWithinLimit(serialized: string): number {
   const bytes = Buffer.byteLength(serialized, 'utf8');
   if (
@@ -540,20 +542,12 @@ function assertSerializedWithinLimit(serialized: string): number {
   return bytes;
 }
 
-/**
- * Sole writer of `<dataRoot>/app-advisor-watchers.json` and
- * `<dataRoot>/app-advisor-watchers-canonical.json` inside `core-daemon`
- * (CAN-9910 advwatch S2). Serializes all reads and commits on one queue,
- * validates envelopes fail-closed (CAN-4492), enforces aggregate size bounds
- * and CAS revisions before the first rename, and re-verifies Q2 Bot fences
- * plus live desktop-owner admission inside the Bot registry lock on every
- * atomic rename attempt.
- */
 export class WatcherStore {
   private tail: Promise<void> = Promise.resolve();
   private queuedCommits = 0;
   private queuedCommitBytes = 0;
   private readonly commitListeners = new Set<(legacy: boolean) => void>();
+  private readonly rowChanges = new WatcherRowChanges();
   private readonly legacyPath: string;
   private readonly canonicalPath: string;
   private readonly withBotFenceLock: WithWatcherBotFenceLock;
@@ -607,7 +601,6 @@ export class WatcherStore {
     const revision = sha256(raw);
     if (revision === known) return null;
     try {
-      // Fail closed on malformed JSON or unsupported legacy envelopes (CAN-4492).
       parseLegacyWatcherFile(raw);
     } catch (error) {
       throw unreadableError(
@@ -881,6 +874,50 @@ export class WatcherStore {
     });
   }
 
+  private published(legacy: boolean): void {
+    for (const fn of [...this.commitListeners])
+      try {
+        fn(legacy);
+      } catch {}
+  }
+
+  changeRow(
+    id: string,
+    change: (row: Record<string, unknown>) => Record<string, unknown> | null,
+    signal: AbortSignal,
+  ): Promise<boolean> {
+    return this.enqueue(signal, async () => {
+      assertAdmittedWriter(
+        'app_advisor_watchers',
+        'daemon',
+        WATCHER_STORE_ADMITTED_MODULE,
+        STORAGE_OWNERSHIP,
+      );
+      const { revision, raw } = await this.readLegacyFile();
+      if (revision === null || raw === null) return false;
+      const { watchers } = parseLegacyWatcherFile(raw);
+      const matches = watchers.filter((row) => isWatcherRow(row, id));
+      const before = matches[0];
+      if (matches.length !== 1 || !isWatcherRow(before, id)) return false;
+      const after = change(before);
+      if (after === null) return false;
+      const serialized = `${JSON.stringify({
+        version: 1,
+        updatedAt: this.now().toISOString(),
+        watchers: watchers.map((row) => (row === before ? after : row)),
+      })}\n`;
+      assertSerializedWithinLimit(serialized);
+      const to = await this.writeAtomicFile(
+        this.legacyPath,
+        serialized,
+        signal,
+      );
+      this.rowChanges.add({ from: revision, to, id, before, after });
+      this.published(true);
+      return true;
+    });
+  }
+
   commit(
     params: WatcherStoreCommitParams,
     signal: AbortSignal,
@@ -895,6 +932,16 @@ export class WatcherStore {
       if (params.canonicalRows !== undefined) {
         preQueuedBytes += assertSerializedWithinLimit(
           JSON.stringify(params.canonicalRows),
+        );
+      }
+      if (params.canonicalRowChanges !== undefined) {
+        preQueuedBytes += assertSerializedWithinLimit(
+          JSON.stringify(params.canonicalRowChanges),
+        );
+      }
+      if (params.legacyRowChanges !== undefined) {
+        preQueuedBytes += assertSerializedWithinLimit(
+          JSON.stringify(params.legacyRowChanges),
         );
       }
       if (params.legacy !== undefined) {
@@ -954,9 +1001,13 @@ export class WatcherStore {
         this.queuedCommitBytes - preQueuedBytes,
       );
     };
+    const { legacyRowChanges, canonicalRowChanges } = params;
+    const sendsLegacy =
+      params.legacy !== undefined || legacyRowChanges !== undefined;
+    const sendsCanonical =
+      params.canonicalRows !== undefined || canonicalRowChanges !== undefined;
     return this.enqueue(signal, async () => {
-      // Paired preflight: refuse unlisted/unadmitted writers before any disk I/O (CAN-4492).
-      if (params.legacy !== undefined) {
+      if (sendsLegacy) {
         assertAdmittedWriter(
           'app_advisor_watchers',
           'daemon',
@@ -964,7 +1015,7 @@ export class WatcherStore {
           STORAGE_OWNERSHIP,
         );
       }
-      if (params.canonicalRows !== undefined) {
+      if (sendsCanonical) {
         assertAdmittedWriter(
           'app_advisor_watchers_canonical',
           'daemon',
@@ -973,12 +1024,12 @@ export class WatcherStore {
         );
       }
 
-      const currentCanonical =
-        params.canonicalRows !== undefined
-          ? await this.readCanonicalFile()
-          : undefined;
-      const currentLegacy =
-        params.legacy !== undefined ? await this.readLegacyFile() : undefined;
+      const currentCanonical = sendsCanonical
+        ? await this.readCanonicalFile()
+        : undefined;
+      const currentLegacy = sendsLegacy
+        ? await this.readLegacyFile()
+        : undefined;
 
       if (
         currentCanonical &&
@@ -992,10 +1043,33 @@ export class WatcherStore {
           retry: { kind: 'never' },
         });
       }
-      if (
+      const canonicalRows =
+        canonicalRowChanges && currentCanonical
+          ? rowsFromChanges(canonicalRowChanges, currentCanonical.rows)
+          : params.canonicalRows;
+      const legacyBase =
+        legacyRowChanges &&
         currentLegacy &&
-        currentLegacy.revision !== params.expectedLegacyRevision
-      ) {
+        this.rowChanges.rowsAt(
+          params.expectedLegacyRevision,
+          currentLegacy.revision,
+          currentLegacy.raw === null
+            ? []
+            : parseLegacyWatcherFile(currentLegacy.raw).watchers,
+        );
+      const sentLegacyRows =
+        legacyRowChanges && legacyBase
+          ? rowsFromChanges(legacyRowChanges.rows, legacyBase)
+          : params.legacy?.watchers;
+      const legacyWatchers =
+        sentLegacyRows && currentLegacy
+          ? this.rowChanges.onto(
+              sentLegacyRows,
+              params.expectedLegacyRevision,
+              currentLegacy.revision,
+            )
+          : undefined;
+      if (legacyWatchers === null || legacyBase === null) {
         throw new CanopyOperationError({
           kind: 'conflict',
           code: WATCHER_STORE_ERROR_CODES.revisionChanged,
@@ -1005,23 +1079,23 @@ export class WatcherStore {
         });
       }
 
-      // Pre-serialize and validate aggregate bounds for EVERY stage BEFORE the
-      // first rename, so we can never publish a file our own read API rejects.
       const canonicalSerialized =
-        params.canonicalRows !== undefined && currentCanonical
+        canonicalRows !== undefined && currentCanonical
           ? `${JSON.stringify({
               ...currentCanonical.envelope,
               version: 1,
               updatedAt: this.now().toISOString(),
-              watchers: params.canonicalRows,
+              watchers: canonicalRows,
             })}\n`
           : undefined;
+      const legacyUpdatedAt =
+        params.legacy?.updatedAt ?? legacyRowChanges?.updatedAt;
       const legacySerialized =
-        params.legacy !== undefined
+        legacyWatchers !== undefined
           ? `${JSON.stringify({
               version: 1,
-              updatedAt: params.legacy.updatedAt,
-              watchers: params.legacy.watchers,
+              updatedAt: legacyUpdatedAt,
+              watchers: legacyWatchers,
             })}\n`
           : undefined;
       const promotedSerialized =
@@ -1084,10 +1158,6 @@ export class WatcherStore {
       }
 
       if (promotedSerialized !== undefined) {
-        // Stage 3 finalizes an already-committed legacy witness and/or receipt
-        // release. Re-verify fences and live admission before the third rename
-        // so revocation never lands an unguarded promotion; preserve the
-        // already-committed legacy outcome if finalization fails or is refused.
         try {
           canonicalRevision = await this.writeAtomicFile(
             this.canonicalPath,
@@ -1107,12 +1177,7 @@ export class WatcherStore {
       }
 
       if (legacyPublished || canonicalPublished)
-        for (const fn of [...this.commitListeners])
-          try {
-            fn(legacyPublished);
-          } catch {
-            /* ignore */
-          }
+        this.published(legacyPublished);
       return {
         legacyRevision,
         canonicalRevision,
@@ -1147,14 +1212,12 @@ function scanLocalWatchers(
   const dueIds = [...due].sort((a, b) => a[1] - b[1]).map(([id]) => id);
   return { dueIds, nextAtMs };
 }
-/** Active or firing `local_watcher` IDs due at `nowMs`, earliest first. */
 export const dueLocalWatcherIds = (raw: string | null, now: number): string[] =>
   scanLocalWatchers(raw, now).dueIds;
 const clampMs = (v?: number, fb = 1, hi = 2_147_483_647): number =>
   v !== undefined && Number.isFinite(v)
     ? Math.min(hi, Math.max(1, Math.trunc(v)))
     : fb;
-/** Core-daemon clock for local watchers (CAN-9910 advwatch S3); never writes. */
 export class WatcherScheduler {
   private cancelTimer: (() => void) | null = null;
   private passCtrl: AbortController | null = null;
@@ -1358,6 +1421,14 @@ export function createWatcherStoreModule(options: WatcherStoreOptions): {
   });
   const s = options.scheduler;
   const scheduler = s && new WatcherScheduler(store, s.host, s.options);
+  const commandWatchers =
+    options.commandWatchers &&
+    new UnattendedCommandWatchers(
+      store,
+      options.commandWatchers.presence,
+      options.commandWatchers.host,
+      options.commandWatchers.options,
+    );
   const controlHost = options.controlHost;
   const confirmedHeldSeqByKey = new Map<string, number>();
   const pendingHoldSetCounts = new Map<string, number>();
@@ -1467,21 +1538,61 @@ export function createWatcherStoreModule(options: WatcherStoreOptions): {
   };
 
   const svc =
-    scheduler || detachOwnerListener
+    scheduler || detachOwnerListener || commandWatchers
       ? {
           name: 'core.initiatedWork.watcherScheduler',
           plane: 'core' as const,
-          start: (): void => scheduler?.start(),
+          start: (): void => {
+            scheduler?.start();
+            commandWatchers?.start();
+          },
           stop: {
-            3: (): void => {
+            3: async (): Promise<void> => {
               scheduler?.stop();
               detachOwnerListener?.();
               detachOwnerListener = undefined;
               resetTransientControlState();
+              await commandWatchers?.stop();
             },
           },
         }
       : undefined;
+
+  const requireBotRecipient = ({
+    recipient,
+    botTurn,
+  }: Pick<WatcherCreateParams, 'recipient'> & {
+    readonly botTurn?: unknown;
+  }): void => {
+    if (
+      botTurn !== undefined &&
+      (recipient.delegation !== undefined ||
+        !isBotProjectId(recipient.workspaceId))
+    )
+      throw new CanopyOperationError({
+        kind: 'invalid_argument',
+        message: "Only a Bot's own chat names a Bot turn.",
+        retry: { kind: 'never' },
+      });
+  };
+
+  const requireNamedBots = ({
+    recipient,
+    botTurn,
+  }: Pick<WatcherCreateParams, 'recipient' | 'botTurn'>): void => {
+    if (
+      botTurn &&
+      (recipient.delegation !== undefined ||
+        botTurn.target !== undefined ||
+        botTurn.origins.kind !== 'set' ||
+        botTurn.origins.origins.length === 0)
+    )
+      throw new CanopyOperationError({
+        kind: 'invalid_argument',
+        message: 'The Bots behind this turn are not known.',
+        retry: { kind: 'never' },
+      });
+  };
 
   const requireDesktopPeer = (caller: {
     readonly dispatchTagPrincipal?: string;
@@ -1494,6 +1605,7 @@ export function createWatcherStoreModule(options: WatcherStoreOptions): {
         retry: { kind: 'never' },
       });
     }
+    commandWatchers?.noteApp();
   };
 
   const module = defineRuntimeModule({
@@ -1521,6 +1633,7 @@ export function createWatcherStoreModule(options: WatcherStoreOptions): {
         },
         'core.initiatedWork.watcher.list': (params, ctx) => {
           requireDesktopPeer(ctx.caller);
+          requireBotRecipient(params);
           return requireControlHost().listWatchers(params, ctx.signal);
         },
       },
@@ -1552,6 +1665,9 @@ export function createWatcherStoreModule(options: WatcherStoreOptions): {
         },
         'core.initiatedWork.watcher.create': (params, ctx) => {
           requireDesktopPeer(ctx.caller);
+          if (isBotProjectId(params.recipient.workspaceId))
+            requireBotRecipient(params);
+          else requireNamedBots(params);
           if (
             (params.request.kind === 'command' ||
               params.request.kind === 'wakeup') &&

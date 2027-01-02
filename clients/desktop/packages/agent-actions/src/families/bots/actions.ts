@@ -5,9 +5,18 @@ import {
   BOT_THEME_COLORS,
   BotDescriptionSchema,
   BotAgentGlyphSchema,
+  BOT_DECISION_LIMITS,
+  BotBrowserProfileChoiceSchema,
+  BotDecisionContentSchema,
+  BotDecisionIdSchema,
+  BotDecisionPatchSchema,
   BotNameSchema,
 } from '@canopy/protocol/canopy-core';
-import { BOT_ICON_NAMES, isWritableBotGlyph } from '@canopy/protocol/bot-glyph';
+import {
+  BOT_ICON_NAMES,
+  BOT_PORTRAIT_NAMES,
+  isWritableBotGlyph,
+} from '@canopy/protocol/bot-glyph';
 import {
   projectsGetLastAgentResponseActionSchema,
   projectsGetLastUserMessageActionSchema,
@@ -22,7 +31,6 @@ import {
   botsSendMessageActionSchema,
 } from '../projects/messages';
 
-/** The discovery and read subset of {@link BOT_ACTION_TYPES}. */
 export const BOT_READ_TYPES = [
   'bots.list',
   'bots.get',
@@ -32,25 +40,17 @@ export const BOT_READ_TYPES = [
   'bots.get_last_agent_response',
   'bots.read_history',
 ] as const;
-/** The write subset of {@link BOT_ACTION_TYPES}. */
-export const BOT_WRITE_TYPES = [
-  'bots.send_message',
-  'bots.create_task',
-  'bots.create_task_chat',
-] as const;
-/**
- * Proposals: a Bot change the person accepts or declines later. Proposing
- * changes no Bot.
- */
-export const BOT_PROPOSE_TYPES = ['bots.propose'] as const;
-/**
- * Monitors (BOTS-21): the calling Bot's own monitors of project tasks, whose
- * updates reach its Primary chat. Bot agents only.
- */
 export const BOT_MONITOR_TYPES = [
   'bots.monitor.list',
   'bots.monitor.start',
   'bots.monitor.stop',
+] as const;
+export const BOT_DECISION_TYPES = [
+  'bots.decision.list',
+  'bots.decision.open',
+  'bots.decision.update',
+  'bots.decision.withdraw',
+  'bots.decision.replace',
 ] as const;
 export const BOT_ACTION_TYPES = [
   'bots.list',
@@ -64,18 +64,21 @@ export const BOT_ACTION_TYPES = [
   'bots.create_task',
   'bots.create_task_chat',
   'bots.propose',
-  // BOT_MONITOR_TYPES, spelled out: the census reads literals only.
   'bots.monitor.list',
   'bots.monitor.start',
   'bots.monitor.stop',
+  'bots.decision.list',
+  'bots.decision.open',
+  'bots.decision.update',
+  'bots.decision.withdraw',
+  'bots.decision.replace',
 ] as const;
 
 export type BotActionType = (typeof BOT_ACTION_TYPES)[number];
+export type BotDecisionType = (typeof BOT_DECISION_TYPES)[number];
 
-/** Public bot ID. The internal `app-advisor` workspace ID is not a bot ID. */
 export { APP_ADVISOR_BOT_ID } from '@canopy/protocol/chat-targets';
 
-// Bot IDs share the public opaque-ID validation of project discovery.
 const botIdSchema = projectsListTaskChatsActionSchema.shape.projectId;
 const uniqueValues = <T>(values: T[]): boolean =>
   new Set(values).size === values.length;
@@ -107,7 +110,6 @@ export const botsGetActionSchema = z.strictObject({
   botId: botIdSchema,
 });
 
-// Bot tasks are App Advisor Work Entries: no code branch filter.
 export const botsListTasksActionSchema = projectsListTasksActionSchema
   .omit({ type: true, projectId: true, branchName: true })
   .extend({ type: z.literal('bots.list_tasks'), botId: botIdSchema });
@@ -143,7 +145,6 @@ const proposalProjectIdsSchema = z
 
 export { BOT_INSTRUCTIONS_MAX_LENGTH };
 
-/** CAN-9952: the most characters a new Bot's brief may hold. */
 export const BOT_PROPOSAL_BRIEF_MAX_LENGTH = 20_000;
 
 const instructionsTextSchema = z
@@ -151,10 +152,6 @@ const instructionsTextSchema = z
   .max(BOT_INSTRUCTIONS_MAX_LENGTH)
   .refine((text) => text.trim().length > 0, 'Text must not be blank.');
 
-/**
- * A proposed new Bot: only the fields a person sets in New Bot today. No
- * approval mode, delegation, schedules or other security-bearing settings.
- */
 export const botProposalDraftSchema = z.strictObject({
   name: BotNameSchema,
   description: BotDescriptionSchema.nullable().optional(),
@@ -162,14 +159,7 @@ export const botProposalDraftSchema = z.strictObject({
   pins: proposalProjectIdsSchema.optional(),
   showInSidebar: z.boolean().optional(),
   pinnedToTop: z.boolean().optional(),
-  /** Starting instructions, as the New Bot dialog's instructions field. */
   instructions: z.string().max(BOT_INSTRUCTIONS_MAX_LENGTH).optional(),
-  /**
-   * CAN-9952: the handoff prompt for the new Bot's first job. The card shows
-   * it, and once the person accepts it is sent as a message from the
-   * proposing chat to the Bot's Primary chat. Optional so proposals stored
-   * before it still parse; agents are told to always include it.
-   */
   brief: z
     .string()
     .max(BOT_PROPOSAL_BRIEF_MAX_LENGTH)
@@ -177,12 +167,6 @@ export const botProposalDraftSchema = z.strictObject({
     .optional(),
 });
 
-/**
- * One change to a Bot's instructions (CAN-8696), applied to the text as it is
- * when the change is saved: add text at the end, or replace or remove text
- * that appears exactly once. Never a whole-file overwrite, so an edit made
- * meanwhile in Bot settings is kept.
- */
 export const botInstructionsEditSchema = z.discriminatedUnion('op', [
   z.strictObject({ op: z.literal('append'), text: instructionsTextSchema }),
   z.strictObject({
@@ -193,14 +177,12 @@ export const botInstructionsEditSchema = z.discriminatedUnion('op', [
   z.strictObject({ op: z.literal('remove'), find: instructionsTextSchema }),
 ]);
 
-/** The ID a saved instructions change returns, for its undo. */
 export const botInstructionsChangeIdSchema = z
   .string()
   .regex(
     /^bot_instructions_change_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/,
   );
 
-/** Pins a proposal adds or removes; pins it does not name stay as they are. */
 const botProposalPinChangeSchema = z
   .strictObject({
     add: proposalProjectIdsSchema.optional(),
@@ -230,19 +212,13 @@ const patchHasField = (patch: object): boolean =>
   Object.values(patch).some((value) => value !== undefined);
 const PATCH_IS_EMPTY = 'A Bot patch names at least one field.';
 
-/** A proposed change to an existing Bot: at least one field. */
 export const botProposalPatchSchema = patchFieldsSchema.refine(
   patchHasField,
   PATCH_IS_EMPTY,
 );
 
-/**
- * CAN-9816: a routine's wake check (its If Command) is at most this long,
- * the routine's own limit (`MAX_AUTOMATION_IF_COMMAND_CHARS`).
- */
 export const BOT_WAKE_CHECK_MAX_LENGTH = 20_000;
 
-/** A proposed wake check, kept verbatim: never trimmed or rewritten. */
 export const botWakeCheckCommandSchema = z
   .string()
   .max(BOT_WAKE_CHECK_MAX_LENGTH)
@@ -251,18 +227,12 @@ export const botWakeCheckCommandSchema = z
     'A wake check is a command; use null to remove one.',
   );
 
-/** A routine ID as automation.list returns it. */
 export const botWakeCheckAutomationIdSchema = z.string().min(1).max(200);
 
-/**
- * CAN-9971: how an agent writes an avatar. The action's notes and every
- * refusal below say it in these words, built from the lists the schema
- * checks; a refusal is fixed text, so it never repeats what was sent.
- */
 export const BOT_GLYPH_FORMAT = {
   glyph:
     'glyph must be { kind: icon, name, color }, { kind: emoji, emoji, color } or { kind: default }, with no other fields.',
-  name: `glyph.name must be one of the icon names, such as ${BOT_ICON_NAMES.slice(0, 3).join(', ')}. SearchActions for bots.propose lists them all in its notes.`,
+  name: `glyph.name must be an icon or portrait name, such as ${BOT_ICON_NAMES.slice(0, 3).join(', ')}. SearchActions for bots.propose lists them all in its notes.`,
   emoji: 'glyph.emoji must be a single emoji, such as \u{1F680}.',
   color: `glyph.color must be { kind: theme, key } with key one of ${BOT_THEME_COLORS.join(', ')}, or { kind: custom, hex } with hex as # and six lowercase hex digits, such as #3366cc.`,
 } as const;
@@ -290,11 +260,6 @@ const newGlyphColorSchema = z.discriminatedUnion(
   colorError,
 );
 
-/**
- * The avatar of a new proposal. The stored draft and patch schemas keep the
- * lenient `BotAgentGlyphSchema`: the proposals file holds proposals made
- * before these rules, and one refused record would set the file aside.
- */
 const newGlyphSchema = z.discriminatedUnion(
   'kind',
   [
@@ -302,7 +267,9 @@ const newGlyphSchema = z.discriminatedUnion(
     z.strictObject(
       {
         kind: z.literal('icon'),
-        name: z.enum(BOT_ICON_NAMES, { error: BOT_GLYPH_FORMAT.name }),
+        name: z.enum([...BOT_ICON_NAMES, ...BOT_PORTRAIT_NAMES], {
+          error: BOT_GLYPH_FORMAT.name,
+        }),
         color: newGlyphColorSchema,
       },
       glyphError,
@@ -356,22 +323,23 @@ export const botsProposeActionSchema = z.discriminatedUnion('kind', [
     botId: botIdSchema,
     changeId: botInstructionsChangeIdSchema,
   }),
-  /**
-   * CAN-9816: add, change or remove (null) the wake check of a routine the
-   * calling Bot owns. The Bot is the calling chat's, never the payload's.
-   */
   z.strictObject({
     type: z.literal('bots.propose'),
     kind: z.literal('wake_check'),
     automationId: botWakeCheckAutomationIdSchema,
     ifCommand: botWakeCheckCommandSchema.nullable(),
   }),
+  z.strictObject({
+    type: z.literal('bots.propose'),
+    kind: z.literal('browser_profile'),
+    botId: botIdSchema,
+    browserProfile: BotBrowserProfileChoiceSchema,
+  }),
 ]);
 
 export const botsMonitorListActionSchema = z.strictObject({
   type: z.literal('bots.monitor.list'),
 });
-/** A project task, by the canonical IDs projects.list_tasks returns. */
 const monitorTarget = {
   projectId: botIdSchema,
   taskId: botIdSchema,
@@ -390,7 +358,43 @@ export const botMonitorActionSchema = z.discriminatedUnion('type', [
   botsMonitorStopActionSchema,
 ]);
 
-/** The discovery and read actions: the bot service's own vocabulary. */
+export const botsDecisionListActionSchema = z.strictObject({
+  type: z.literal('bots.decision.list'),
+  status: z.enum(['open', 'closed', 'all']).default('open'),
+});
+export const botsDecisionOpenActionSchema = z.strictObject({
+  type: z.literal('bots.decision.open'),
+  decision: BotDecisionContentSchema,
+});
+export const botsDecisionUpdateActionSchema = z.strictObject({
+  type: z.literal('bots.decision.update'),
+  decisionId: BotDecisionIdSchema,
+  expectedRevision: z.int().min(1).optional(),
+  patch: BotDecisionPatchSchema,
+});
+export const botsDecisionWithdrawActionSchema = z.strictObject({
+  type: z.literal('bots.decision.withdraw'),
+  decisionId: BotDecisionIdSchema,
+  reason: z
+    .string()
+    .trim()
+    .min(1)
+    .max(BOT_DECISION_LIMITS.withdrawReasonChars)
+    .optional(),
+});
+export const botsDecisionReplaceActionSchema = z.strictObject({
+  type: z.literal('bots.decision.replace'),
+  decisionId: BotDecisionIdSchema,
+  decision: BotDecisionContentSchema,
+});
+export const botDecisionActionSchema = z.discriminatedUnion('type', [
+  botsDecisionListActionSchema,
+  botsDecisionOpenActionSchema,
+  botsDecisionUpdateActionSchema,
+  botsDecisionWithdrawActionSchema,
+  botsDecisionReplaceActionSchema,
+]);
+
 export const botReadActionSchema = z.discriminatedUnion('type', [
   botsListActionSchema,
   botsGetActionSchema,
@@ -410,6 +414,7 @@ export const botActionSchema = z.discriminatedUnion('type', [
   ...botWriteActionSchema.options,
   botsProposeActionSchema,
   ...botMonitorActionSchema.options,
+  ...botDecisionActionSchema.options,
 ]);
 
 export type BotsListAction = z.output<typeof botsListActionSchema>;
@@ -432,6 +437,7 @@ export type BotProposalPatch = z.output<typeof botProposalPatchSchema>;
 export type BotInstructionsEdit = z.output<typeof botInstructionsEditSchema>;
 export type BotsProposeAction = z.output<typeof botsProposeActionSchema>;
 export type BotMonitorAction = z.output<typeof botMonitorActionSchema>;
+export type BotDecisionAction = z.output<typeof botDecisionActionSchema>;
 export type BotReadAction = z.output<typeof botReadActionSchema>;
 export type BotWriteAction = z.output<typeof botWriteActionSchema>;
 export type BotAction = z.output<typeof botActionSchema>;

@@ -1,23 +1,14 @@
 'use client';
 
-/**
- * The New Bot setup's "How should I start working?" step (CAN-10622): one
- * block of three choices. Messages are always on; On a schedule uses the
- * Schedules tab's preset picker and shows the routine Turn on would start;
- * When something happens shows the Triggers tab's sources and events, with a
- * source's setup in place of its events while it needs one. Telegram sits
- * with them (CAN-10623): its one event is Answer Telegram messages, and its
- * setup is the Triggers tab's Telegram step. Nothing turns on
- * until Turn on, and the host does the writing: this only shows the choice,
- * what the host read, and each part's last result.
- */
-import { useState, type JSX, type ReactNode } from 'react';
+import { useEffect, useRef, useState, type JSX, type ReactNode } from 'react';
 import { BOT_TRIGGER_EVENT_KINDS } from '@canopy/protocol/bots/bot-triggers';
 import {
   Button,
   ChoiceField,
   EmptyState,
+  FormField,
   Surface,
+  TextInput,
   type SelectOption,
 } from '@canopy/ui-shared/components';
 import { TranscriptCard } from '@canopy/ui-shared/components/chat';
@@ -29,6 +20,7 @@ import {
   type BotStartSource,
 } from './bot-starts-when';
 import {
+  BOT_SCHEDULES_COPY,
   BOT_START_COPY,
   BOT_TRIGGERS_COPY,
   NEW_BOT_SETUP_COPY,
@@ -37,8 +29,8 @@ import { BotSchedulePresetPicker } from './schedules/BotSchedulePresetPicker';
 import { SOURCE_GLYPHS } from './triggers/BotTriggersPanel';
 
 const COPY = BOT_START_COPY;
+const PICKER_COPY = BOT_SCHEDULES_COPY.picker;
 
-/** The sources step 4 offers, in the chips' order. */
 export const BOT_START_SOURCES: readonly BotStartSource[] = [
   'github',
   'linear',
@@ -47,10 +39,8 @@ export const BOT_START_SOURCES: readonly BotStartSource[] = [
   'webhook',
 ];
 
-/** Telegram's one event: Answer Telegram messages. */
 const TELEGRAM_EVENT = 'messages';
 
-/** The events ticked for a source. */
 export function botStartTicked(
   value: BotStartChoice,
   source: BotStartSource,
@@ -70,10 +60,8 @@ function withTicked(
     : { ...value, triggers: { ...value.triggers, [source]: events } };
 }
 
-/** The preset a newly ticked schedule starts from. */
 export const BOT_START_DEFAULT_SCHEDULE = '0 9 * * 1-5';
 
-/** A source's events, with the Triggers tab's labels. */
 export function botStartEvents(
   source: BotStartSource,
 ): readonly { readonly id: string; readonly label: string }[] {
@@ -84,50 +72,39 @@ export function botStartEvents(
   return kinds.map((kind) => ({ id: kind, label: labels[kind] ?? kind }));
 }
 
-/** A source that can't start the Bot yet, and its one setup step. */
 export interface BotStartSetup {
-  /** Telegram's names a computer, inside the replay mask. */
   readonly title: ReactNode;
   readonly line: ReactNode;
-  /** The setup's control: a button or the host's picker. */
   readonly action?: ReactNode;
 }
 
-/** The routine Turn on would start, as the host read it. */
 export type BotStartRoutine =
   | { readonly kind: 'loading' }
   | { readonly kind: 'unreadable' }
   | {
-      /** `held`: the template's routine, off until Turn on. `new`: added. */
       readonly kind: 'held' | 'new';
       readonly name: string;
       readonly prompt: string;
     };
 
-/** A part of the last Turn on that failed. */
 export interface BotStartPartFailure {
   readonly part: keyof typeof BOT_START_COPY.parts;
   readonly reason: keyof typeof BOT_START_COPY.failed;
-  /** Main's own words, when it gave any. */
   readonly message?: string;
 }
 
 export interface BotStartOptionsProps {
   readonly value: BotStartChoice;
   readonly onChange: (next: BotStartChoice) => void;
-  /** Whether Bot triggers are released here; off, there is no trigger row. */
   readonly triggersShown: boolean;
-  /** The sources offered here, in the chips' order; all by default. */
   readonly sources?: readonly BotStartSource[];
   readonly timeOptions: (keep: string) => readonly SelectOption[];
   readonly timeZoneNote: string;
-  /** Null when the source can start the Bot now. */
+  readonly cronProblem: (expression: string) => Promise<string | null>;
   readonly setupFor: (source: BotStartSource) => BotStartSetup | null;
-  /** A line under a ready source's events (Gmail's connector). */
   readonly noteFor?: (source: BotStartSource) => ReactNode;
   readonly routine: BotStartRoutine;
   readonly failures: readonly BotStartPartFailure[];
-  /** Try again: only the failed parts, as sent. Null when it can't. */
   readonly onRetry: (() => void) | null;
   readonly busy: boolean;
   readonly onTurnOn: () => void;
@@ -146,7 +123,6 @@ function sourceName(source: BotStartSource): string {
     : BOT_TRIGGERS_COPY.sources[source];
 }
 
-/** The first ticked source that still needs its setup, if any. */
 export function botStartBlockedBy(
   value: BotStartChoice,
   triggersShown: boolean,
@@ -191,7 +167,10 @@ function RoutinePreview({
       <span className="text-xs fg-tertiary">{COPY.routineHeading}</span>
       <span className="text-s fg-primary" data-testid="bot-start-routine-name">
         <span className={REPLAY_BLOCK_CLASS}>{routine.name}</span>
-        <span className="fg-tertiary"> · {scheduleWords(expression)}</span>
+        <span className={`fg-tertiary ${REPLAY_BLOCK_CLASS}`}>
+          {' '}
+          · {scheduleWords(expression)}
+        </span>
       </span>
       <p
         className={`whitespace-pre-wrap text-s fg-secondary ${REPLAY_BLOCK_CLASS}`}
@@ -209,6 +188,12 @@ function RoutinePreview({
   );
 }
 
+function routineShown(routine: BotStartRoutine): string {
+  return routine.kind === 'loading' || routine.kind === 'unreadable'
+    ? routine.kind
+    : JSON.stringify([routine.kind, routine.name, routine.prompt]);
+}
+
 export function BotStartOptions({
   value,
   onChange,
@@ -216,6 +201,7 @@ export function BotStartOptions({
   sources = BOT_START_SOURCES,
   timeOptions,
   timeZoneNote,
+  cronProblem,
   setupFor,
   noteFor,
   routine,
@@ -227,9 +213,6 @@ export function BotStartOptions({
   const firstTicked =
     sources.find((source) => botStartTicked(value, source).length > 0) ??
     'github';
-  // Follows the first ticked source (a later prefill included) until the
-  // person picks a source or ticks one of its events. A picked source that
-  // is no longer offered (Telegram's read changed) falls back.
   const [picked, setShown] = useState<BotStartSource | null>(null);
   const shown =
     picked !== null && sources.includes(picked) ? picked : firstTicked;
@@ -243,6 +226,51 @@ export function BotStartOptions({
     onChange(withTicked(value, shown, next));
   };
   const expression = value.schedule ?? BOT_START_DEFAULT_SCHEDULE;
+  const [cronError, setCronError] = useState<{
+    readonly expression: string;
+    readonly message: string;
+  } | null>(null);
+  const [checking, setChecking] = useState(false);
+  const shownCronError =
+    cronError?.expression === expression ? cronError.message : null;
+  const shownRoutine = routineShown(routine);
+  const latest = useRef({ value, shownRoutine });
+  latest.current = { value, shownRoutine };
+  const pending = useRef<symbol | null>(null);
+  useEffect(
+    () => (): void => {
+      pending.current = null;
+    },
+    [],
+  );
+  const turnOn = (): void => {
+    if (!value.scheduleOn) {
+      onTurnOn();
+      return;
+    }
+    const press = Symbol('turn-on');
+    pending.current = press;
+    const pressed = value;
+    const pressedRoutine = shownRoutine;
+    const send = onTurnOn;
+    const checked = expression;
+    setChecking(true);
+    void cronProblem(checked)
+      .then((problem): void => {
+        if (
+          pending.current !== press ||
+          latest.current.value !== pressed ||
+          latest.current.shownRoutine !== pressedRoutine
+        )
+          return;
+        if (problem === null) send();
+        else setCronError({ expression: checked, message: problem });
+      })
+      .finally((): void => {
+        if (pending.current === press) pending.current = null;
+        setChecking(false);
+      });
+  };
   const routineReady =
     !value.scheduleOn ||
     (routine.kind !== 'loading' && routine.kind !== 'unreadable');
@@ -286,7 +314,34 @@ export function BotStartOptions({
                 }
                 timeOptions={timeOptions}
                 timeZoneNote={timeZoneNote}
-                custom={null}
+                custom={
+                  <FormField
+                    label={PICKER_COPY.cron}
+                    description={PICKER_COPY.cronHint}
+                    error={
+                      shownCronError === null ? null : (
+                        <span className={REPLAY_BLOCK_CLASS}>
+                          {shownCronError}
+                        </span>
+                      )
+                    }
+                    announce
+                  >
+                    {(control) => (
+                      <TextInput
+                        {...control}
+                        type="text"
+                        mono
+                        value={expression}
+                        spellCheck={false}
+                        onChange={(event): void =>
+                          onChange({ ...value, schedule: event.target.value })
+                        }
+                        data-testid="bot-start-schedule-cron"
+                      />
+                    )}
+                  </FormField>
+                }
                 testIdPrefix="bot-start-schedule-preset"
               />
               <RoutinePreview routine={routine} expression={expression} />
@@ -367,8 +422,6 @@ export function BotStartOptions({
                     ticked.length === 0 ? (
                       setup.action
                     ) : (
-                      // A prefilled source that can't start the Bot here
-                      // can be dropped without finishing its setup.
                       <div className="flex flex-wrap items-center justify-center gap-2">
                         {setup.action}
                         <Button
@@ -438,8 +491,8 @@ export function BotStartOptions({
           variant="primary"
           loading={busy}
           loadingLabel={COPY.turningOn}
-          disabled={busy || !routineReady || blockedBy !== null}
-          onClick={onTurnOn}
+          disabled={busy || checking || !routineReady || blockedBy !== null}
+          onClick={turnOn}
           data-testid="bot-start-turn-on"
         >
           {COPY.turnOn}

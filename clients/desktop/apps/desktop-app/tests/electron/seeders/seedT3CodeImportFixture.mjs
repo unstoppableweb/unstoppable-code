@@ -9,35 +9,12 @@ import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 
-/**
- * Seeds a T3 Code store for the project import flow under the harness's
- * isolated provider state: `T3CODE_HOME` is `<userDataDir>/provider-state/t3`
- * (see `env` in the result), and the Codex rollout one thread is backed by
- * sits in the isolated `CODEX_HOME` (`<userDataDir>/provider-state/codex`).
- *
- * The database is a real `statev2.sqlite` built from T3 Code 0.1.7's own DDL,
- * the tables the import reads, as the main-process fixture helper
- * (`src/main/__tests__/helpers/external-store-fixtures.ts`) builds it. One
- * plain folder (`t3-review-app`, a Cowork project) holds three threads:
- *
- * - `Review the pull request`: run on Codex, backed by a rollout, so it
- *   imports as a chat that can continue;
- * - `Sketch the layout`: run on Grok, which Canopy cannot read, so it imports
- *   from T3's own text copy as read-only history with no provider;
- * - `Plan the release`: the same, archived in T3.
- *
- * The folder lives under the OS temp dir, which production discovery
- * excludes; `CANOPY_E2E_ALLOW_TEMP_PROJECT_IMPORT` in `env` lifts that.
- * Call the returned `cleanup()` in the spec's `finally`.
- */
-
 export const T3_FIXTURE_PROJECT = 't3-review-app';
 export const T3_FIXTURE_CODEX_ID = '01a16b49-4d4b-7460-aee8-869cae2029a5';
 export const T3_FIXTURE_CODEX_TITLE = 'Review the pull request';
 export const T3_FIXTURE_HISTORY_TITLE = 'Sketch the layout';
 export const T3_FIXTURE_ARCHIVED_TITLE = 'Plan the release';
 
-/** DDL captured verbatim from T3 Code 0.1.7; only the tables the import reads. */
 const T3_DDL = [
   `CREATE TABLE "effect_sql_migrations" (migration_id integer PRIMARY KEY NOT NULL, created_at datetime NOT NULL DEFAULT current_timestamp, name VARCHAR(255) NOT NULL)`,
   `CREATE TABLE projection_projects (project_id TEXT PRIMARY KEY, title TEXT NOT NULL, workspace_root TEXT NOT NULL, scripts_json TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, deleted_at TEXT, default_model_selection_json TEXT, default_thread_env_mode TEXT, favicon_path TEXT, auto_pull INTEGER NOT NULL DEFAULT 0, project_icon_json TEXT, pinned_at TEXT, archived_at TEXT)`,
@@ -132,7 +109,6 @@ function buildT3Database(dbPath, workspaceRoot) {
         }),
         t.driver,
       );
-      // T3's own text copy: what a thread without a readable record imports.
       const asked = Date.parse(t.updatedAt) - 60_000;
       message.run(
         `${t.threadId}-u1`,
@@ -206,10 +182,6 @@ function writeCodexRollout(codexHome, cwd) {
   );
 }
 
-/**
- * @param {object} options
- * @param {string} options.userDataDir
- */
 export function seedT3CodeImportFixture({ userDataDir }) {
   const fixturesRoot = realpathSync(
     mkdtempSync(path.join(os.tmpdir(), 't3code-fixtures-')),

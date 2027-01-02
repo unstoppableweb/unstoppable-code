@@ -6,13 +6,6 @@ import {
 } from '../types';
 import { getWorkspaceDisplayName } from './workspace-display-name';
 
-/**
- * The project and worktree summaries App Advisor's worktree actions answer
- * with, shared by the renderer dispatcher and Electron main (CAN-5997) so a
- * moved action answers exactly as the renderer did. CAN-5998 adds the
- * project settings capabilities its workspace reads answer with.
- */
-
 export function workspaceSummary(item: SidebarItem): AppAdvisorJson {
   const temporary = item.type === 'multi-repo' && item.temporary === true;
   const repos =

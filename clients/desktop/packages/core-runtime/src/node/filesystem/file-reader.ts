@@ -20,7 +20,6 @@ export type FilesystemFileReadFailure =
   | 'invalidState'
   | 'tooLarge';
 
-// The desktop reader's messages, kept so its IPC projection reads the same.
 const FAILURES: Readonly<
   Record<
     FilesystemFileReadFailure,
@@ -46,11 +45,6 @@ const FAILURES: Readonly<
   },
 };
 
-/**
- * A typed `worker.filesystem.file.*` failure. Its runtime cause is the
- * original error, or an error carrying the same message, so an in-process
- * projection can rethrow the text its callers already handle.
- */
 export function filesystemFileReadError(
   reason: FilesystemFileReadFailure,
   runtimeCause?: unknown,
@@ -67,7 +61,6 @@ export function filesystemFileReadError(
   );
 }
 
-/** Test seam for the filesystem calls whose ordering the read depends on. */
 export interface FilesystemFileReadIo {
   realpath(path: string): Promise<string>;
   lstat(path: string): Promise<Stats>;
@@ -81,7 +74,6 @@ const NODE_IO: FilesystemFileReadIo = {
 };
 
 export interface FilesystemFileReadInput {
-  /** Every root of the scope: the resolved file may lie in any of them. */
   readonly roots: readonly Pick<FilesystemRoot, 'id' | 'absolutePath'>[];
   readonly fileRootId: string;
   readonly relativePath: string;
@@ -90,9 +82,7 @@ export interface FilesystemFileReadInput {
 }
 
 export interface FilesystemFileRead {
-  /** The canonical result, without a catalog revision. */
   readonly result: WorkerFilesystemFileReadResult;
-  /** The verified handle's exact `mtimeMs`, for in-process projections. */
   readonly modifiedAtMs: number;
 }
 
@@ -114,7 +104,6 @@ function inside(path: string, root: string): boolean {
   );
 }
 
-/** A missing path is `notFound`; any other failure keeps its cause. */
 function readFailure(error: unknown): unknown {
   if (error instanceof CanopyOperationError) return error;
   return isMissing(error) ? filesystemFileReadError('notFound', error) : error;
@@ -128,21 +117,11 @@ async function resolveRoots(
   for (const root of roots) {
     try {
       resolved.push(await io.realpath(root.absolutePath));
-    } catch {
-      // A missing optional root contains nothing.
-    }
+    } catch {}
   }
   return resolved;
 }
 
-/**
- * Non-blocking, identity-checked open of a regular file inside any of the
- * resolved roots (`openRegularFileForRead` semantics). The caller closes the
- * returned handle.
- *
- * No network/device-path refusal: the path is a trusted root plus a safe
- * relative path, and a root on a UNC share keeps reading as it always did.
- */
 export async function openContainedRegularFile(
   joinedPath: string,
   roots: FilesystemFileReadInput['roots'],
@@ -154,7 +133,6 @@ export async function openContainedRegularFile(
   if (containing === undefined) throw filesystemFileReadError('outsideRoots');
   const pathStats = await io.lstat(canonical);
   if (!pathStats.isFile()) throw filesystemFileReadError('notRegularFile');
-  // O_NONBLOCK is undefined on Windows, where the OR leaves O_RDONLY.
   const handle = await io.open(
     canonical,
     constants.O_RDONLY | constants.O_NONBLOCK,
@@ -181,10 +159,6 @@ export async function openContainedRegularFile(
   }
 }
 
-/**
- * Reads from the start of the handle until `limit` bytes or end of file. The
- * first read covers the `fstat` size, so a stable file takes one read.
- */
 async function readFromStart(
   handle: FileHandle,
   limit: number,
@@ -229,7 +203,6 @@ const UNSUPPORTED_CONTENT: FileContentPart = {
   truncated: false,
 };
 
-/** Classifies the verified file by its resolved name and reads its content. */
 async function readContentPart(
   handle: FileHandle,
   name: string,
@@ -242,7 +215,6 @@ async function readContentPart(
   if (mediaType !== undefined) {
     if (size > maxBytes) return UNSUPPORTED_CONTENT;
     const bytes = await readFromStart(handle, maxBytes + 1, size);
-    // A file that grew past the cap after its stat is still too large.
     if (bytes.length > maxBytes) return UNSUPPORTED_CONTENT;
     return {
       contentKind: 'image',
@@ -253,11 +225,10 @@ async function readContentPart(
       truncated: false,
     };
   }
-  // Every image extension has a media type, so only text kinds reach here.
   const textKind = contentKind === 'image' ? 'text' : contentKind;
-  const bytes = await readFromStart(handle, maxBytes, size);
-  // A NUL byte marks a binary file; an empty read of a non-empty file is
-  // treated the same way, as the desktop reader always did.
+  const read = await readFromStart(handle, maxBytes + 1, size);
+  const bytes = read.subarray(0, maxBytes);
+  const truncated = read.length > maxBytes || size > bytes.length;
   const binary = bytes.includes(0);
   const content = binary ? '' : bytes.toString('utf8');
   if (content === '' && size > 0) return UNSUPPORTED_CONTENT;
@@ -266,15 +237,10 @@ async function readContentPart(
     encoding: 'utf8',
     content,
     returnedBytes: binary ? 0 : bytes.length,
-    truncated: size > maxBytes,
+    truncated,
   };
 }
 
-/**
- * The path a root identity and a path inside it name, spelled under the root:
- * a safe root-relative path, then the root by id, then the join. Lexical
- * only; callers check real-path containment before reading.
- */
 export function resolveFilesystemRootRelativePath(
   roots: readonly Pick<FilesystemRoot, 'id' | 'absolutePath'>[],
   fileRootId: string,
@@ -290,11 +256,6 @@ export function resolveFilesystemRootRelativePath(
   return join(root.absolutePath, ...relativePath.split('/'));
 }
 
-/**
- * Reads one contained regular file as `worker.filesystem.file.read`
- * specifies: classification by the resolved name, bounded content, size,
- * truncation, timestamp and version.
- */
 export async function readFilesystemFile(
   input: FilesystemFileReadInput,
 ): Promise<FilesystemFileRead> {
@@ -334,6 +295,38 @@ export async function readFilesystemFile(
   }
 }
 
+export interface FilesystemFileIdentity {
+  readonly canonical: string;
+  readonly dev: number;
+  readonly ino: number;
+}
+
+export async function resolveFilesystemFileIdentity(
+  input: Omit<FilesystemFileReadInput, 'maxBytes'>,
+): Promise<FilesystemFileIdentity> {
+  const candidate = resolveFilesystemRootRelativePath(
+    input.roots,
+    input.fileRootId,
+    input.relativePath,
+  );
+  let opened: Awaited<ReturnType<typeof openContainedRegularFile>>;
+  try {
+    opened = await openContainedRegularFile(
+      candidate,
+      input.roots,
+      input.io ?? NODE_IO,
+    );
+  } catch (error) {
+    throw readFailure(error);
+  }
+  await opened.handle.close();
+  return {
+    canonical: opened.canonical,
+    dev: opened.stats.dev,
+    ino: opened.stats.ino,
+  };
+}
+
 export interface FilesystemFileRangeReadInput {
   readonly roots: readonly Pick<FilesystemRoot, 'id' | 'absolutePath'>[];
   readonly fileRootId: string;
@@ -344,21 +337,12 @@ export interface FilesystemFileRangeReadInput {
 }
 
 export interface FilesystemFileRangeRead {
-  /** The verified file's resolved name, for its classification. */
   readonly name: string;
   readonly sizeBytes: number;
   readonly mtimeMs: number;
-  /** Up to `length` bytes from `offset`; fewer at the end of the file. */
   readonly bytes: Buffer;
 }
 
-/**
- * Reads one byte range of a contained regular file, with the same
- * containment and handle checks as {@link readFilesystemFile}: the bytes and
- * the `fstat` come from one verified handle, so a caller that compares
- * `sizeBytes` and `mtimeMs` with an earlier chunk's never joins two versions
- * of a file it can tell apart.
- */
 export async function readFilesystemFileRange(
   input: FilesystemFileRangeReadInput,
 ): Promise<FilesystemFileRangeRead> {
@@ -405,7 +389,6 @@ export async function readFilesystemFileRange(
   }
 }
 
-/** The JSON-encoded size of a result, for a framed binding's budget. */
 export function encodedFileReadResultBytes(
   result: WorkerFilesystemFileReadResult,
 ): number {

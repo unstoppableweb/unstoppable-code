@@ -1,6 +1,7 @@
 import type { CanopyCloudCredentialContext } from '../canopy-cloud/client';
 import { hostPlatformOperatingSystem } from '@canopy/core-platform';
 import { WorkspaceIdentityInUseError } from './workspace-service';
+import { isBoundCreateIdentityInUse } from './daemon-workspace-bound-create-route';
 import { isRetiredTemporaryWorkspace } from '@canopy/desktop-shared/lib/workspace-visibility';
 import { createHash, randomUUID } from 'node:crypto';
 import {
@@ -13,6 +14,7 @@ import {
   rm,
   stat,
 } from 'node:fs/promises';
+import { homedir } from 'node:os';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import {
   ORG_PROJECT_LIMITS,
@@ -36,8 +38,6 @@ import type {
   OrgProjectConvertCoworkWorkspaceRequest,
   OrgProjectConvertMultiRepoWorkspaceRequest,
   OrgProjectConvertWorkspaceRequest,
-  OrgProjectMoveBackResult,
-  OrgProjectMoveBackToPersonalRequest,
   OrgProjectOwnershipChangedEvent,
   PreferencesData,
   SidebarItem,
@@ -70,8 +70,10 @@ import {
   hasManifestRepos,
 } from './canopy-json';
 import { CanopyCloudClientError } from '../canopy-cloud/client';
+import { CanopyCloudConfigError } from '../canopy-cloud/config';
 import type { WorkspaceOwnershipChange } from '../services/background-execution-rebinding';
 import { writeFileAtomically } from './atomic-file';
+import { isSameDataRoot } from './paths';
 import {
   multiRepoSetupRepositories,
   writeMultiRepoSetupManifest,
@@ -83,7 +85,6 @@ import {
 import { buildOrgProjectCloneUrl } from './org-project-clone-url';
 import { classifyGitHubAuthFailure } from './github-push-auth-failure';
 import {
-  isPersistableSetupJournal,
   normalizeSetupJournal,
   serializeSetupJournal,
   setupOwner,
@@ -94,16 +95,7 @@ import {
   type MultiRepoSetupRepository,
   type SetupPhase,
 } from './org-project-setup-journal';
-import type { W5CommitOptions } from './w5-commit-scope';
-import {
-  isForkCopyRootReferenced,
-  readForkCopyRootMarker,
-} from './fork-copy-root-marker';
 
-/**
- * What the server answered a request to move a checkout's uploaded activity
- * to its organization, or why the request failed (CAN-3601).
- */
 export type ActivityMoveReport = { projectId: string } & (
   | {
       result: 'answered';
@@ -153,51 +145,23 @@ export interface OrgProjectMaterializationDeps {
         'operationId' | 'fencingGeneration'
       >,
     ): Promise<unknown>;
-    /**
-     * Create, or on a retry for the same local project reuse, the member's
-     * private multi-repo organization project (CAN-3532).
-     */
     createMemberMultiRepoProject(
       request: CreateMemberMultiRepoOrgProjectRequest,
       credentialContext?: CanopyCloudCredentialContext,
     ): Promise<OrgProjectSummary>;
-    /**
-     * Create the member's private Cowork organization project for a Personal
-     * Cowork project being moved. Idempotent per `creationKey`: the server
-     * returns the definition it already made for that key.
-     */
     createMemberCoworkProject(
       request: Extract<CreateMemberOrgProjectRequest, { kind: 'COWORK' }>,
     ): Promise<OrgProjectSummary>;
-    /**
-     * Move the checkout's already-uploaded Personal activity to the
-     * project's organization (CAN-3418). Idempotent on the server.
-     */
     moveActivity(
       projectId: string,
       request: OrgProjectActivityTransferRequest,
       credentialContext?: CanopyCloudCredentialContext,
     ): Promise<unknown>;
-    /** Return that activity to Personal. Idempotent on the server. */
-    returnActivity(
-      projectId: string,
-      request: OrgProjectActivityTransferRequest,
-      credentialContext?: CanopyCloudCredentialContext,
-    ): Promise<unknown>;
-    /**
-     * Return a Personal checkout's activity that was uploaded to an
-     * organization before CAN-3515 (CAN-3517). Idempotent on the server.
-     */
     returnPersonalActivity(
       request: PersonalActivityReturnRequest,
     ): Promise<unknown>;
   };
-  /** Repair of activity filed under the wrong scope (CAN-3517). */
   activityRepair: {
-    /**
-     * The member's effective sharing for work this organization governs, or
-     * `null` when it cannot be read now (the next launch tries again).
-     */
     sharingFor(
       organizationId: string,
     ): Promise<TelemetrySharingPreferences | null>;
@@ -216,10 +180,6 @@ export interface OrgProjectMaterializationDeps {
     ): Promise<void>;
   };
   workspace: {
-    /**
-     * Injected rather than imported: `workspace-service` reaches Electron, and
-     * this module is the pure, testable half of materialization.
-     */
     buildLocalWorkspaceId(repoName: string, items: SidebarItem[]): string;
     createBoundWorkspace(
       path: string,
@@ -234,78 +194,46 @@ export interface OrgProjectMaterializationDeps {
       name: string;
       repositories: MultiRepoSetupRepository[];
     }): Promise<void>;
-    /**
-     * Index a new organization copy's staged root (CAN-4856) as a workspace
-     * bound to its project, inside the copy's own W5 boundary: no key of its
-     * own, so no nested reservation. Nothing Personal ever exists.
-     */
-    createBoundCopyWorkspace?(
-      input: {
-        path: string;
-        localWorkspaceId: string;
-        owner: WorkspaceOwnerBinding;
-        name: string;
-        copyRepositories: BoundCopyRepository[];
-      },
-      commit?: W5CommitOptions,
-    ): Promise<void>;
-    /**
-     * Delete a copy's whole workspace (index entry and workspace directory)
-     * while it is still bound to `instanceId`. `true` when it is gone or was
-     * never indexed; `false` when it is bound elsewhere or unreadable.
-     */
-    removeBoundCopyWorkspace?(
-      localWorkspaceId: string,
-      instanceId: string,
-    ): Promise<boolean>;
+    createBoundCopyWorkspace?(input: {
+      path: string;
+      localWorkspaceId: string;
+      owner: WorkspaceOwnerBinding;
+      name: string;
+      copyRepositories: BoundCopyRepository[];
+    }): Promise<void>;
     applyManagedPrivateMemory(input: {
       workspaceId: string;
       organizationId: string;
       projectId: string;
       privateMemory: boolean;
     }): Promise<void>;
-    /** Remove only an adopted workspace's index entry when this instance still owns it. */
     removeBoundWorkspace(
       localWorkspaceId: string,
       instanceId: string,
     ): Promise<boolean>;
-    /** Authoritative ownership of an existing workspace (conversion). */
     readOwnership(workspaceId: string): Promise<WorkspaceOwnershipRead>;
-    /** Compare-and-set of an existing workspace's ownership (conversion). */
     updateOwnership(
       workspaceId: string,
       update: (
         current: Extract<WorkspaceOwnershipRead, { authority: 'ok' }>,
       ) => WorkspaceOwnership | null,
     ): Promise<WorkspaceOwnershipUpdate>;
-    /** The checkout's `origin`; `null` without one, throws when unknowable. */
     readRemoteUrl(repoPath: string): Promise<string | null>;
   };
   backgroundExecution: {
-    /**
-     * Move the workspace's automations, watchers and hook actions to its new
-     * owner (CAN-3543), after the ownership write. Best effort: it never
-     * fails the conversion or move back that already happened.
-     */
     ownershipChanged(change: WorkspaceOwnershipChange): Promise<void>;
   };
-  /**
-   * Make a move's answer or refusal visible (CAN-3601). Best effort: a
-   * report that throws never fails the move or the sweep.
-   */
   reportActivityMove(report: ActivityMoveReport): void;
   resolveDeviceId(): Promise<string>;
   readInstallationGeneration(deviceId: string): Promise<number>;
   now(): string;
   paths: {
     setupsDir(): string;
-    /** A Cowork project's folder: its external folder, or its managed home. */
     coworkRootDir(
       workspaceId: string,
       externalPath: string | undefined,
     ): string;
   };
-  /** Fresh server exclusion check immediately before automatic mutations. */
   automaticConversionAllowed?(
     organizationId: string,
     accountId: string,
@@ -323,23 +251,17 @@ export interface OrgProjectMaterializationDeps {
     >
   >;
   readItems(): Promise<SidebarItem[]>;
-  /**
-   * The items with the authority of the reads they came from. Only `ok` or
-   * `absent` proves that no workspace is bound to a project.
-   */
+  readAttachedRepositories(
+    items: readonly SidebarItem[],
+  ): Promise<ReadonlyArray<{ repoPath: string }>>;
   readItemsSnapshot(): Promise<{
     items: SidebarItem[];
+    warnings?: ReadonlyArray<{ workspaceId: string }>;
     authority: WorkspaceIndexAuthority;
   }>;
   hasPersonalRelationship(projectId: string): Promise<boolean>;
   resolveTokenSource(): Promise<'pat' | 'gh-cli' | 'none'>;
   cloneBase?: string;
-  /**
-   * Called after each journal checkpoint is durable. Production logs the
-   * phase and, in unpackaged builds only, can hold the run there so a phase
-   * can be interrupted on purpose (see the QA notes in the materialization
-   * reference).
-   */
   checkpointed?(
     journal: Pick<SetupJournal, 'journalId' | 'projectId'>,
     phase: SetupPhase,
@@ -370,146 +292,34 @@ export interface OrgProjectMaterialization {
     projectId: string,
     path: string,
   ): Promise<OrgProjectSetupProgress>;
-  /**
-   * Bind an existing Personal checkout to the organization project for its
-   * repository, in place (CAN-3415). The same claim, binding and fenced
-   * completion as setup; the checkout, worktrees and chats keep their ids.
-   */
   convertWorkspace(
     request: OrgProjectConvertWorkspaceRequest,
     options?: OrgProjectConversionOptions,
   ): Promise<OrgProjectConversionResult>;
-  /**
-   * Bind an existing Personal multi-repo project in place (CAN-3532) when
-   * every repository in it is one of the organization's projects: the
-   * member's private multi-repo organization project is created (or reused)
-   * for it, then claimed, bound and completed exactly as `convertWorkspace`
-   * does.
-   */
   convertMultiRepoWorkspace(
     request: OrgProjectConvertMultiRepoWorkspaceRequest,
     options?: OrgProjectConversionOptions,
   ): Promise<OrgProjectConversionResult>;
-  /**
-   * Bind an existing Personal Cowork project in place to a new private Cowork
-   * project of the organization, with the same claim, binding and fenced
-   * completion as `convertWorkspace`. Default Chats spaces never convert.
-   */
   convertCoworkWorkspace(
     request: OrgProjectConvertCoworkWorkspaceRequest,
-    options?: OrgProjectConversionOptions,
+    options?: Pick<OrgProjectConversionOptions, 'assertCanStart'>,
   ): Promise<OrgProjectConversionResult>;
-  /**
-   * Publish a new organization copy of a multi-repo share (CAN-4856) bound
-   * from the start: create (or, for this subject, replay) the member's
-   * multi-repo project, stage the checkout through `prepare`, then claim,
-   * bind and complete. Nothing Personal is ever indexed.
-   */
-  publishMemberMultiRepoCopy(
-    request: MemberMultiRepoCopyRequest,
-    options: MemberMultiRepoCopyOptions,
-  ): Promise<MemberMultiRepoCopyResult>;
-  /**
-   * Hand back a published copy's instance when its fork fails afterwards
-   * (CAN-4856). A 404 or 403 means the server no longer holds it for us.
-   */
-  releaseMemberMultiRepoCopyInstance(instanceId: string): Promise<void>;
-  /** Undo a conversion: release the instance and restore Personal. */
-  moveBackToPersonal(
-    request: OrgProjectMoveBackToPersonalRequest,
-  ): Promise<OrgProjectMoveBackResult>;
   onOwnershipChanged(
     listener: (event: OrgProjectOwnershipChangedEvent) => void,
   ): () => void;
-  /**
-   * Finish setups the app exited during after promotion (CAN-3130), reclaim
-   * lapsed claims (CAN-3129), and retire every other leftover journal.
-   */
   sweepInterruptedSetups(): Promise<void>;
   hasPendingSetup(workspaceId: string): Promise<boolean>;
-  getProgress(
-    projectId: string,
-    scope?: OrgProjectSetupScope,
-  ): OrgProjectSetupProgress | null;
   subscribe(listener: (progress: OrgProjectSetupProgress) => void): () => void;
 }
 export interface OrgProjectConversionOptions {
   credentialContext?: CanopyCloudCredentialContext;
   beforeMutation?: () => Promise<void>;
+  assertCanStart?: () => void;
   onMemberCreated?: (projectId: string) => Promise<void>;
-  /** New member-owned multi-repo definition only; the server owns the value. */
   privateMemory?: boolean;
-  /**
-   * Automatic conversion (CAN-3416): refuse, as `previously-converted`, a
-   * workspace that already carries an `ownershipTransfer`. Moving back to
-   * Personal is permanent for automatic conversion, and the precondition is
-   * re-checked inside the ownership write, so a move back that lands while a
-   * run is deciding cannot be undone by it.
-   */
   automatic?: boolean;
-  /** The member's own fresh private definition may not have a repository yet. */
   memberCreated?: boolean;
-  /**
-   * Cowork conversion only: the server creation key, for a caller whose retry
-   * converts a different local workspace for the same intent (a shared-container
-   * fork, CAN-4781). It must cover the name and private memory the server
-   * compares on replay. Defaults to a key over this workspace's move.
-   */
-  creationKey?: string;
-  /**
-   * Cowork conversion only: the error the organization's project creation
-   * failed with, before it is reduced to a conversion code. A 403 and a 404
-   * both read as `project-unavailable`; a caller that walks creation keys
-   * stops on one and moves on from the other.
-   */
-  onCreateRefused?: (error: unknown) => void;
 }
-
-export interface MemberMultiRepoCopyRequest {
-  organizationId: string;
-  /** The project and workspace name; non-blank, at most 256 characters. */
-  name: string;
-  /**
-   * Sent as the create's `localWorkspaceId` only: never in a claim or a
-   * journal. A retry with the same subject replays the same project.
-   */
-  creationSubject: string;
-  /** The 64-hex creation key; ties the journal to its staged root. */
-  creationKey: string;
-  /** The holder projects, de-duplicated in layout order; empty for snapshots. */
-  repositoryProjectIds: string[];
-}
-
-export type MemberMultiRepoCopyPrepareRefusal = 'root-in-use' | 'root-unowned';
-
-export interface MemberMultiRepoCopyOptions {
-  /** Stage the checkout once the project is known and unbound. */
-  prepare(project: OrgProjectSummary): Promise<
-    | {
-        ok: true;
-        /** Realpath'd and absolute. */
-        path: string;
-        repositories: BoundCopyRepository[];
-      }
-    | { ok: false; reason: MemberMultiRepoCopyPrepareRefusal }
-  >;
-  commit?: W5CommitOptions;
-  onCreateRefused?(error: unknown): void;
-}
-
-export type MemberMultiRepoCopyResult =
-  | { ok: true; workspaceId: string; owner: WorkspaceOwnerBinding }
-  | {
-      ok: false;
-      code: OrgProjectConversionErrorCode;
-      organizationProjectId?: string;
-      /** A workspace bound to the project already exists here. */
-      boundWorkspaceId?: string;
-      /** Why `prepare` refused, when it did. */
-      prepareRefusal?: MemberMultiRepoCopyPrepareRefusal;
-      /** Part of the attempt is still bound and could not be removed. */
-      cleanupPending?: boolean;
-    };
 
 export class OrgProjectAdoptionError extends Error {
   constructor(
@@ -520,7 +330,6 @@ export class OrgProjectAdoptionError extends Error {
     this.name = 'OrgProjectAdoptionError';
   }
 }
-/** The server's outcome for a repair call, for the ledger. */
 function repairOutcome(response: unknown): string {
   return typeof response === 'object' &&
     response !== null &&
@@ -578,10 +387,6 @@ function answeredMove(
     counts: transferCounts(isObject(response) ? response.counts : undefined),
   };
 }
-/**
- * A detach the server answers 404 `not_found` or 403 `forbidden`: it no
- * longer holds the instance for us, so it is already released.
- */
 function isInstanceAlreadyReleased(error: unknown): boolean {
   return (
     error instanceof CanopyCloudClientError &&
@@ -599,7 +404,6 @@ function failedMove(projectId: string, error: unknown): ActivityMoveReport {
     error: error instanceof Error ? error.message : String(error),
   };
 }
-/** Remember a refusal no later launch can change; leave the rest to retry. */
 async function recordFailure(
   error: unknown,
   record: (outcome: string) => Promise<void>,
@@ -621,7 +425,6 @@ const COPY = {
   credentials: 'Cloning with your Git credentials',
   ready: 'Ready',
   'needs-credentials': 'GitHub access is needed to clone this repository',
-  // Same copy; the code tells the renderer that a GitHub sign-in can recover.
   'github-not-authenticated':
     'GitHub access is needed to clone this repository',
   'unsupported-topology':
@@ -643,7 +446,6 @@ const COPY = {
 function fail(code: keyof typeof COPY): never {
   throw new SetupError(code, COPY[code]);
 }
-/** A conversion precondition that did not hold; nothing was changed for it. */
 class ConversionRefusal extends Error {
   constructor(readonly code: OrgProjectConversionErrorCode) {
     super(code);
@@ -652,7 +454,6 @@ class ConversionRefusal extends Error {
 function refuse(code: OrgProjectConversionErrorCode): never {
   throw new ConversionRefusal(code);
 }
-/** The code a conversion that got as far as a claim reports for a failure. */
 function conversionFailureCode(
   error: unknown,
   setupCode: string,
@@ -666,7 +467,6 @@ function conversionFailureCode(
     return 'offline';
   return 'conversion-failed';
 }
-/** Why the organization would not create a member's multi-repo project. */
 function memberProjectRefusal(error: unknown): OrgProjectConversionErrorCode {
   if (!(error instanceof CanopyCloudClientError)) return 'conversion-failed';
   if (error.code === 'network-error') return 'offline';
@@ -674,12 +474,10 @@ function memberProjectRefusal(error: unknown): OrgProjectConversionErrorCode {
     return 'member-project-limit';
   if (error.status === 409 && error.serverCode === 'repository_mismatch')
     return 'repository-mismatch';
-  // 404 is also a server that predates the route.
   if (error.status === 404 || error.status === 403)
     return 'project-unavailable';
   return 'conversion-failed';
 }
-/** Every checkout of a multi-repo project: its root when it has one, then each child. */
 function multiRepoCheckouts(
   item: Extract<SidebarItem, { type: 'multi-repo' }>,
 ): string[] {
@@ -717,15 +515,6 @@ async function exists(path: string): Promise<boolean> {
     throw error;
   }
 }
-/**
- * The claim's idempotency key. The attempt nonce is what makes a retry
- * possible: the server refuses to reuse a key whose operation is failed,
- * cancelled or detached ("start a new claim"), so a key derived only from
- * account, device and project would make one terminal attempt the last one
- * this device can ever make for that project. The nonce is rotated exactly
- * when an attempt ends terminally, so an interrupted attempt still resumes
- * under the key it claimed with.
- */
 function key(
   accountId: string,
   deviceId: string,
@@ -736,20 +525,8 @@ function key(
     .update(`${accountId}:${deviceId}:${projectId}:${attemptNonce}`)
     .digest('hex');
 }
-/**
- * The clone is repository-controlled content, and the shared manifest reader
- * follows symlinks and reads without a bound. A committed `canopy.json`
- * pointing at an endless device would otherwise be buffered into the main
- * process until it dies, so the manifest has to be an ordinary, small file
- * inside the checkout before anything reads it.
- */
 const MAX_MANIFEST_BYTES = 1024 * 1024;
 
-/**
- * A server that can verify a reclaim (CAN-3129). An older one would take the
- * reclaim for a fresh claim, which can revive a superseded instance, so it is
- * never asked.
- */
 const RECLAIM_CAPABILITY = 'org-project-reclaim-v1';
 
 export async function rejectUnsafeManifest(stagingPath: string): Promise<void> {
@@ -767,24 +544,11 @@ export async function rejectUnsafeManifest(stagingPath: string): Promise<void> {
 
 const NONCES = 'attempt-nonces.json';
 
-/** What a retained attempt claimed under, so a retry can present it again. */
 interface AttemptIdentity {
   nonce: string;
-  /** The workspace id the claim body carried. */
   localWorkspaceId: string;
 }
 
-/**
- * Per-project attempt identities, kept beside the journals they authorize and
- * versioned like every other persisted file. Unreadable, corrupt and unknown
- * versions fail closed so an uncertain claim can never acquire a new key.
- *
- * The workspace id belongs here with the nonce: the key is an idempotency key
- * over a *request*, and a retry that recomputes the id from a sidebar which
- * has moved would present the same key with a different body, which the server
- * rejects as a digest conflict.
- */
-/** An entry is only usable if it names both halves of what was claimed. */
 function normalizeAttemptIdentity(value: unknown): AttemptIdentity | null {
   if (typeof value !== 'object' || value === null || Array.isArray(value))
     return null;
@@ -824,7 +588,6 @@ async function readAttemptNonces(
     }
     return Object.fromEntries(entries);
   } catch (error) {
-    // Losing a nonce is not evidence that its claim never committed.
     if (error instanceof SyntaxError)
       throw new Error('Corrupt setup identity store');
     if (
@@ -848,34 +611,14 @@ interface Attempt {
   credentialContext?: CanopyCloudCredentialContext;
   beforeMutation?: () => Promise<void>;
   controller: AbortController;
-  /** Set before the claim leaves, so an unanswered one is not mistaken for one that never went. */
   claimSent?: boolean;
   first: OrgProjectSetupProgress;
   done: Promise<void>;
   journal?: SetupJournal;
   promoted: boolean;
-  /** A completion request went out, so its outcome is not knowable locally. */
   completionSent?: boolean;
-  /**
-   * The instance a claim actually returned, held from the moment the response
-   * arrives until the journal that records it exists. Everything between those
-   * two points touches the filesystem and can throw, and a claim nobody wrote
-   * down is still a claim the server is holding.
-   */
   claimed?: string;
-  /**
-   * The rename actually happened, so the final path holds this attempt's
-   * checkout. `promoted` is the *intent* — it locks cancellation before the
-   * rename — and a rename that throws leaves whatever is at that path alone.
-   */
   renamed?: boolean;
-  /**
-   * Binding was *started*. `createBoundWorkspace` persists the workspace index
-   * before it writes the rest of a workspace's metadata, so a failure part-way
-   * through still leaves durable state pointing at the checkout. Deleting it
-   * then would strand that state, which makes the attempt — not its success —
-   * the thing worth recording.
-   */
   bindStarted?: boolean;
   ownsStaging: boolean;
   sharedClaim?: Pick<
@@ -884,22 +627,8 @@ interface Attempt {
   >;
   scope?: OrgProjectSetupScope;
   observationScope?: OrgProjectSetupScope;
-  /** Converting an existing workspace in place: no staging, no setup progress. */
   conversion?: boolean;
-  /** Binding a checkout that was not previously in the workspace index. */
   adoption?: boolean;
-  /**
-   * A new organization copy of a multi-repo share (CAN-4856). The fork owns
-   * its staged root, so nothing here ever removes it; a failure before the
-   * completion deletes the bound workspace instead.
-   */
-  copy?: true;
-  /** A copy's bound workspace could not be removed, or must be kept. */
-  copyCleanupPending?: boolean;
-  /**
-   * Started by the startup sweep, before any window can be listening: it
-   * reports nothing until a start from the renderer joins it.
-   */
   quiet?: boolean;
 }
 
@@ -907,8 +636,6 @@ export function createOrgProjectMaterialization(
   deps: OrgProjectMaterializationDeps,
 ): OrgProjectMaterialization {
   const attempts = new Map<string, Attempt>();
-  const latestProgress = new Map<string, OrgProjectSetupProgress>();
-  const progressScopes = new Map<string, OrgProjectSetupScope>();
   function matchesScope(
     actual: OrgProjectSetupScope | undefined,
     expected: OrgProjectSetupScope,
@@ -923,9 +650,7 @@ export function createOrgProjectMaterialization(
   const ownershipListeners = new Set<
     (event: OrgProjectOwnershipChangedEvent) => void
   >();
-  /** Workspaces a conversion or move back is changing right now. */
   const changingWorkspaces = new Set<string>();
-  /** The dep already logs; a rejection must still never undo the move. */
   async function rebindBackgroundExecution(
     change: WorkspaceOwnershipChange,
   ): Promise<void> {
@@ -937,13 +662,10 @@ export function createOrgProjectMaterialization(
     for (const listener of Array.from(ownershipListeners)) {
       try {
         listener(event);
-      } catch {
-        /* A renderer listener cannot interrupt ownership changes. */
-      }
+      } catch {}
     }
   }
   let sweeping: Promise<void> | undefined;
-  let sweepingJournals: Promise<void> | undefined;
   function emit(
     projectId: string,
     state: OrgProjectSetupProgress['state'],
@@ -961,25 +683,14 @@ export function createOrgProjectMaterialization(
       updatedAt: deps.now(),
       ...(errorCode ? { errorCode } : {}),
     };
-    latestProgress.set(projectId, progress);
     if (attempts.get(projectId)?.quiet === true) return progress;
     for (const listener of Array.from(listeners)) {
       try {
         listener(progress);
-      } catch {
-        /* A renderer listener cannot interrupt persistence. */
-      }
+      } catch {}
     }
     return progress;
   }
-  /**
-   * The nonce an attempt claims under. It is created once per project and
-   * rotated only when an attempt ends terminally, so a crash between the claim
-   * and the journal write resumes under the same key rather than orphaning the
-   * server-side claim behind a key nobody will present again.
-   */
-  // The store is one file shared by every project, so read-modify-write has to
-  // be serialized: atomic replacement stops a torn file, not a lost update.
   let nonceWrites: Promise<unknown> = Promise.resolve();
   function serializeNonceWrite<T>(work: () => Promise<T>): Promise<T> {
     const next = nonceWrites.then(work, work);
@@ -1003,8 +714,6 @@ export function createOrgProjectMaterialization(
   ): Promise<AttemptIdentity> {
     const dir = deps.paths.setupsDir();
     const nonces = await readAttemptNonces(dir);
-    // A retained identity is replayed whole. Recomputing the workspace id from
-    // a sidebar that has moved would send the same key over a different body.
     const current = nonces[projectId];
     if (current) return current;
     const next: AttemptIdentity = { nonce: randomUUID(), localWorkspaceId };
@@ -1026,8 +735,6 @@ export function createOrgProjectMaterialization(
     const rest = Object.fromEntries(
       Object.entries(nonces).filter(([id]) => id !== projectId),
     );
-    // An empty store leaves no file behind: this directory means "setups in
-    // flight", and a stray bookkeeping file would say otherwise.
     if (Object.keys(rest).length === 0) {
       await rm(join(dir, NONCES), { force: true });
       return;
@@ -1052,9 +759,6 @@ export function createOrgProjectMaterialization(
       { mode: 0o600 },
     );
     await deps.checkpointed?.(journal, phase);
-    // A conversion has no row of its own to show progress on: the project's
-    // setup offer must not flash while an existing checkout is being bound.
-    // Nor does a new organization copy (CAN-4856): its dialog reports it.
     if (
       journal.conversion === undefined &&
       !(journal.version === 1 && journal.copy !== undefined) &&
@@ -1062,12 +766,6 @@ export function createOrgProjectMaterialization(
     )
       emit(journal.projectId, 'materializing', COPY.materializing, journal);
   }
-  /**
-   * Undo an unfinished conversion's binding. Only the binding this journal
-   * wrote is undone, and the conversion record the workspace had before comes
-   * back with it. `false` means the workspace could not be read, so nothing
-   * was restored and the journal must stay in flight.
-   */
   async function restorePersonal(journal: SetupJournal): Promise<boolean> {
     const outcome = await deps.workspace.updateOwnership(
       journal.localWorkspaceId,
@@ -1080,8 +778,6 @@ export function createOrgProjectMaterialization(
             }
           : null,
     );
-    // The binding may already have been read by the renderer (or anything
-    // else listening), so undoing it is announced like any other change.
     if (outcome === 'written')
       emitOwnership({
         workspaceId: journal.localWorkspaceId,
@@ -1102,22 +798,29 @@ export function createOrgProjectMaterialization(
         'Choose an existing absolute destination folder',
       );
     const canonical = await realpath(root);
-    for (const item of await deps.readItems()) {
-      const paths =
-        item.type === 'single-repo'
-          ? [item.repoPath]
-          : item.type === 'multi-repo'
-            ? [item.sourceRepoPath, ...item.repos.map((repo) => repo.repoPath)]
-            : [];
-      for (const path of paths) {
-        if (!path) continue;
-        const checkout = await realpath(path).catch(() => null);
-        if (checkout && inside(checkout, canonical))
-          throw new SetupError(
-            'invalid-destination',
-            'Choose a destination outside existing workspaces',
-          );
-      }
+    if (await isSameDataRoot(homedir(), canonical))
+      throw new SetupError(
+        'invalid-destination',
+        'Couldn\'t use your home folder for projects. Choose or create a folder in it, for example "code".',
+      );
+    const items = await deps.readItems();
+    const paths = items.flatMap((item) =>
+      item.type === 'single-repo'
+        ? [item.repoPath]
+        : item.type === 'multi-repo'
+          ? [item.sourceRepoPath, ...item.repos.map((repo) => repo.repoPath)]
+          : [],
+    );
+    for (const { repoPath } of await deps.readAttachedRepositories(items))
+      paths.push(repoPath);
+    for (const path of paths) {
+      if (!path) continue;
+      const checkout = await realpath(path).catch(() => null);
+      if (checkout && inside(checkout, canonical))
+        throw new SetupError(
+          'invalid-destination',
+          'Choose a destination outside existing workspaces',
+        );
     }
     return canonical;
   }
@@ -1263,22 +966,11 @@ export function createOrgProjectMaterialization(
       fail('access-removed');
     return context;
   }
-  /**
-   * The id was chosen from a sidebar snapshot taken before the claim and the
-   * clone; an ordinary project created in between can have taken it. Re-derive
-   * against the current list and persist the result, so a promoted checkout is
-   * never stuck behind a name someone else now owns.
-   */
   async function bindCheckout(
     journal: SetupJournal,
     path: string,
     preferredName?: string,
-    commit?: W5CommitOptions,
   ): Promise<void> {
-    // The id is the one the server recorded with the claim, and the one a
-    // reclaim has to present again (CAN-3129). Another workspace already bound
-    // to the project is a refusal, never a reason to re-point the journal at
-    // it: that would bind under an id the claim does not carry.
     const bound = (await deps.readItems()).find(
       (item) =>
         item.owner?.type === 'organization' &&
@@ -1292,21 +984,15 @@ export function createOrgProjectMaterialization(
       );
     const owner = setupOwner(journal);
     if (journal.version === 1 && journal.copy !== undefined) {
-      // A new organization copy (CAN-4856). Re-entrant: a resumed or
-      // reclaimed copy finds its workspace indexed and only refreshes the
-      // owner, with no parent commit.
       if (!deps.workspace.createBoundCopyWorkspace)
         fail('unsupported-multi-repo');
-      await deps.workspace.createBoundCopyWorkspace(
-        {
-          path,
-          localWorkspaceId: journal.localWorkspaceId,
-          owner,
-          name: journal.copy.name,
-          copyRepositories: journal.copy.repositories,
-        },
-        commit,
-      );
+      await deps.workspace.createBoundCopyWorkspace({
+        path,
+        localWorkspaceId: journal.localWorkspaceId,
+        owner,
+        name: journal.copy.name,
+        copyRepositories: journal.copy.repositories,
+      });
     } else if (journal.version === 2) {
       if (
         !deps.workspace.createBoundMultiRepoWorkspace ||
@@ -1341,6 +1027,8 @@ export function createOrgProjectMaterialization(
     const project = summary.projects.find(
       (row) => row.id === journal.projectId,
     );
+    if (!project && (summary.stale || !summary.revision))
+      fail('completion-pending');
     if (!project) fail('access-removed');
     if (typeof project.privateMemory === 'boolean') {
       await deps.workspace.applyManagedPrivateMemory({
@@ -1352,40 +1040,22 @@ export function createOrgProjectMaterialization(
     }
   }
 
-  /**
-   * A setup (not a conversion or adoption) that got as far as promoting its
-   * checkout: resumed rather than retired (CAN-3130). Every earlier phase
-   * still retires, as does every conversion and adoption.
-   */
   function resumable(journal: SetupJournal): boolean {
-    // A copy (CAN-4856) is resumed only once its completion was requested;
-    // earlier, its bound workspace is removed instead.
-    if (journal.version === 1 && journal.copy !== undefined)
-      return ['completing', 'reclaiming'].includes(journal.phase);
+    if (journal.copy !== undefined || journal.adoption !== undefined)
+      return ['bound', 'completing', 'reclaiming'].includes(journal.phase);
     return (
       journal.conversion === undefined &&
-      journal.adoption === undefined &&
       ['promoted', 'bound', 'completing', 'reclaiming'].includes(journal.phase)
     );
   }
-  /** The phase as it is now; `checkpoint` changes it under a narrowed read. */
   function phaseOf(journal: SetupJournal): SetupPhase {
     return journal.phase;
   }
-  /** A real directory holding a Git repository, never a symlink. */
   async function repositoryAt(path: string): Promise<boolean> {
     const info = await lstat(path).catch((): null => null);
     if (!info?.isDirectory()) return false;
     return (await lstat(join(path, '.git')).catch((): null => null)) !== null;
   }
-  /**
-   * Where a promoted journal's checkout is, decided only from the paths the
-   * journal itself recorded: its own staging directory, whose name no other
-   * run uses, and the final path it checked was free before recording
-   * `promoted`. The rename between them is atomic, so exactly one of the two
-   * holds the checkout. Both or neither means something else touched them,
-   * and nothing is adopted on a guess.
-   */
   async function promotedCheckout(
     journal: SetupJournal,
   ): Promise<'staged' | 'renamed' | null> {
@@ -1413,13 +1083,8 @@ export function createOrgProjectMaterialization(
       return 'renamed';
     return null;
   }
-  /**
-   * Whether an interrupted setup can be finished from what is on disk. A
-   * journal that cannot is retired like any other interrupted run, leaving
-   * the disk as it is.
-   */
   async function canResume(journal: SetupJournal): Promise<boolean> {
-    if (journal.version === 1 && journal.copy !== undefined)
+    if (journal.copy !== undefined || journal.adoption !== undefined)
       return copyBoundTo(journal);
     if (journal.version === 2) {
       if (journal.phase === 'promoted')
@@ -1435,15 +1100,8 @@ export function createOrgProjectMaterialization(
         (await promotedCheckout(journal)) === 'renamed' ||
         ((await boundTo(journal)) && (await repositoryAt(journal.finalPath)))
       );
-    // `completing` and `reclaiming` bound the workspace before they were
-    // written; a user who has since removed it has nothing left to finish.
     return boundTo(journal);
   }
-  /**
-   * The journal's checkout is still the workspace it bound: same id, same
-   * organization project, same instance. The fence is not compared — moving
-   * it forward is exactly what a reclaim does.
-   */
   async function boundTo(
     journal: SetupJournal,
     items?: readonly SidebarItem[],
@@ -1457,24 +1115,15 @@ export function createOrgProjectMaterialization(
         item.owner.instanceId === journal.instanceId,
     );
   }
-  /**
-   * {@link boundTo} for a new organization copy (CAN-4856), from an
-   * authoritative read only: a copy found unbound has its instance handed
-   * back and its journal dropped, so a workspace whose entry or manifest
-   * could not be read must not count as gone. Throws otherwise, which keeps
-   * the journal for a later launch.
-   */
   async function copyBoundTo(journal: SetupJournal): Promise<boolean> {
     const index = await deps.readItemsSnapshot();
     if (index.authority !== 'ok' && index.authority !== 'absent')
       throw new Error('copy binding could not be read');
+    const { localWorkspaceId: id } = journal;
+    if (index.warnings?.some((row) => row.workspaceId === id))
+      fail('completion-pending');
     return boundTo(journal, index.items);
   }
-  /**
-   * Whether this account, device and server can finish the journal now. The
-   * startup sweep keeps anything else for a later launch rather than
-   * terminalizing it on a transient startup state.
-   */
   function canFinishNow(
     access: Awaited<ReturnType<OrgProjectMaterializationDeps['access']>>,
     deviceId: string,
@@ -1495,22 +1144,11 @@ export function createOrgProjectMaterialization(
       ) === journal.idempotencyKey
     );
   }
-  /**
-   * Replace the lapsed claim a promoted, bound checkout was set up under
-   * (CAN-3129), then bind and complete under the new fence. Nothing is
-   * cloned. The request names the exact claim being replaced and the
-   * workspace id the claim carried, and the server refuses anything that is
-   * not still that claim — its 409 is a supersede, final, and nothing is
-   * taken back. The reclaim key is derived from the fence being replaced, so
-   * a request whose answer was lost is presented again unchanged.
-   */
   async function reclaimAndFinish(
     journal: SetupJournal,
     attempt: Attempt,
   ): Promise<void> {
     attempt.journal = journal;
-    // Past promotion and binding: Cancel is refused, and the checkout is a
-    // workspace the user can see, so a failure never removes it.
     attempt.promoted = true;
     attempt.renamed = true;
     attempt.bindStarted = true;
@@ -1527,7 +1165,6 @@ export function createOrgProjectMaterialization(
       ) !== journal.idempotencyKey
     )
       fail('access-removed');
-    // A server that cannot verify a reclaim keeps the journal for one that can.
     if (!access.capabilities.includes(RECLAIM_CAPABILITY))
       fail('claim-expired');
     const installationGeneration =
@@ -1571,22 +1208,12 @@ export function createOrgProjectMaterialization(
       claim.fencingGeneration < journal.fencingGeneration
     )
       throw new Error('Invalid reclaim');
-    // Still `reclaiming` until the completion goes out: an exit before then
-    // presents this claim again, which the server confirms unchanged while
-    // its lease holds and replaces once it lapsed.
     journal.operationId = claim.operationId;
     journal.fencingGeneration = claim.fencingGeneration;
     await checkpoint(journal, 'reclaiming', 'claim-expired');
     await bindCheckout(journal, journal.finalPath);
     await finish(journal, attempt);
   }
-  /**
-   * Finish a setup the app exited during after it promoted its checkout
-   * (CAN-3130), from the phase its journal recorded, without cloning again:
-   * complete the rename, bind, and complete the fenced claim. A claim whose
-   * lease lapsed meanwhile is reclaimed exactly as Retry would (CAN-3129).
-   * Callers have checked `canResume`.
-   */
   async function resumeSetup(
     journal: SetupJournal,
     attempt: Attempt,
@@ -1623,15 +1250,10 @@ export function createOrgProjectMaterialization(
     )
       await rename(journal.stagingPath, journal.finalPath);
     attempt.renamed = true;
-    if (journal.phase === 'promoted') await checkpoint(journal, 'bound');
-    // From here the checkout is, or may be, in the workspace index: a
-    // failure never removes it.
     attempt.bindStarted = true;
+    if (journal.phase === 'promoted') await checkpoint(journal, 'bound');
     if (binds) {
       await bindCheckout(journal, journal.finalPath);
-      // The workspace may be new to the index; the renderer re-reads its
-      // projects on an ownership change, whether or not it was there to hear
-      // any progress.
       emitOwnership({
         workspaceId: journal.localWorkspaceId,
         organizationId: journal.organizationId,
@@ -1642,11 +1264,9 @@ export function createOrgProjectMaterialization(
     try {
       await finish(journal, attempt);
     } catch (error) {
-      // The lease ran out while the app was closed: reclaim, as Retry would.
       if (
         error instanceof SetupError &&
         error.code === 'claim-expired' &&
-        // `finish` moved the phase on; read it fresh.
         phaseOf(journal) === 'reclaiming'
       ) {
         await reclaimAndFinish(journal, attempt);
@@ -1655,18 +1275,13 @@ export function createOrgProjectMaterialization(
       throw error;
     }
   }
-  /**
-   * The startup sweep's half of resuming: the same routine Set up and Retry
-   * run, as an attempt that reports nothing (no window exists to hear it
-   * yet). The row follows the catalog, which `finish` refreshes. A journal
-   * this account, device or server cannot finish yet is kept for a later
-   * launch; one whose checkout cannot be accounted for is retired.
-   */
   async function resumeInterrupted(journal: SetupJournal): Promise<void> {
     if (!(await canResume(journal))) {
       await retire(journal);
       return;
     }
+    if (journal.copy !== undefined && journal.phase === 'bound')
+      await checkpoint(journal, 'completing');
     const access = await deps.access();
     if (!canFinishNow(access, await deps.resolveDeviceId(), journal)) return;
     const attempt: Attempt = {
@@ -1722,12 +1337,6 @@ export function createOrgProjectMaterialization(
         error.status === 409 &&
         error.serverCode === 'conflict'
       ) {
-        // The claim is gone — superseded, or simply lapsed: its lease is 15
-        // minutes and an offline stretch outlives it. The answer is the same
-        // for both, so a checkout this attempt promoted and bound keeps its
-        // binding and its instance, and a reclaim asks the server which it
-        // was (CAN-3129). Without a server that can verify one, either
-        // reading spends the key as before.
         attempt.completionSent = false;
         if (
           attempt.renamed === true &&
@@ -1753,17 +1362,7 @@ export function createOrgProjectMaterialization(
       }
       throw error;
     }
-    // The instance is READY on the server from here. What follows is local
-    // bookkeeping, and a failure in it must not reach `reportFailure` — that
-    // would detach a completed instance whose workspace is already bound. The
-    // sweep clears a `done` journal on the next launch.
     await checkpoint(journal, 'done').catch((): void => {});
-    // Retire the spent claim BEFORE dropping the journal: a crash in between
-    // must not leave the key live with no local record that it was used.
-    // Order matters more than tidiness here: the journal is what tells the
-    // sweep the key still needs spending. Removing it after a failed rotation
-    // would leave a live key with no record of it, and the next setup would
-    // present one the server has already retired.
     const rotated = await rotateAttemptNonce(journal.projectId).then(
       (): boolean => true,
       (): boolean => false,
@@ -1791,9 +1390,6 @@ export function createOrgProjectMaterialization(
         (error instanceof SetupError && error.code === 'cancelled')) &&
       !attempt.promoted;
     let code = error instanceof SetupError ? error.code : 'setup-failed';
-    // Only `SetupError` carries copy meant for a person; everything else is an
-    // internal message ("Unsafe staging path", a Node errno) that the row must
-    // not display. The detail still reaches the log through the thrown error.
     let message =
       error instanceof SetupError ? error.message : 'Project setup failed';
     if (error instanceof CanopyCloudClientError) {
@@ -1807,12 +1403,14 @@ export function createOrgProjectMaterialization(
         message = COPY['access-removed'];
       }
     }
+    if (isBoundCreateIdentityInUse(error)) {
+      code = 'project-already-bound';
+      message = 'This folder is a project of its own now. Set up again.';
+    }
     if (cancelled) {
       code = 'cancelled';
       message = COPY.cancelled;
     }
-    // A v2 promotion is irreversible from setup's perspective. Preserve its
-    // journal and binding even on access loss or a failed binding write.
     if (journal?.version === 2 && attempt.promoted) {
       emit(projectId, 'failed', message, journal, null, code);
       return code;
@@ -1821,35 +1419,19 @@ export function createOrgProjectMaterialization(
       cancelled ||
       code === 'superseded' ||
       code === 'access-removed' ||
-      // The server rejected the claim outright. That key is spent whether or
-      // not a journal was ever written.
-      code === 'claim-conflict';
-    // A lapsed claim's checkout stays bound and its instance stays this
-    // device's (CAN-3129), and so does one whose completion went unanswered
-    // (CAN-3130). Short of the server's own definitive answer, nothing is
-    // retired: Retry or the next launch reclaims the first, the next launch
-    // completes the second.
+      code === 'claim-conflict' ||
+      code === 'project-already-bound' ||
+      error instanceof WorkspaceIdentityInUseError;
     if (
       journal !== undefined &&
       journal.conversion === undefined &&
-      journal.adoption === undefined &&
-      // A live copy knows whether its completion went out (CAN-4856): one
-      // that never sent it is removed below, whatever the journal recorded.
-      (attempt.copy !== true ||
-        journal.phase === 'reclaiming' ||
-        attempt.completionSent === true) &&
+      attempt.adoption !== true &&
       (journal.phase === 'reclaiming' ||
-        // A claim gone with no server able to reclaim it is final.
+        (journal.phase === 'bound' && attempt.bindStarted === true) ||
         (journal.phase === 'completing' && code !== 'claim-expired')) &&
       !definitive
     ) {
       const kept = journal.phase === 'reclaiming' ? 'claim-expired' : code;
-      // A copy's bound workspace stays for the next launch to finish; its
-      // caller reports it instead of the project's setup row.
-      if (attempt.copy === true) {
-        attempt.copyCleanupPending = true;
-        return kept;
-      }
       emit(
         projectId,
         'failed',
@@ -1860,11 +1442,6 @@ export function createOrgProjectMaterialization(
       );
       return kept;
     }
-    // A conversion that bound the workspace goes back to Personal first. Once
-    // it has, the instance is released even if a completion went out: the
-    // checkout is Personal again, and a READY instance would hide the project
-    // from the organization. A binding that cannot be undone keeps the claim
-    // and the journal for the next launch's sweep to finish.
     const restoredConversion =
       attempt.conversion === true && journal && attempt.bindStarted
         ? await restorePersonal(journal).catch((): boolean => false)
@@ -1880,33 +1457,9 @@ export function createOrgProjectMaterialization(
               )
               .catch((): boolean => false)
         : undefined;
-    // A new organization copy (CAN-4856) had nothing Personal to go back to:
-    // short of a completion, its whole bound workspace goes, never its staged
-    // root (the fork's rollback owns that). One that cannot be removed keeps
-    // the claim and the journal for the next launch's sweep.
-    const removedCopy =
-      attempt.copy === true && journal && attempt.bindStarted
-        ? attempt.completionSent
-          ? false
-          : await (
-              deps.workspace.removeBoundCopyWorkspace?.(
-                journal.localWorkspaceId,
-                journal.instanceId,
-              ) ?? Promise.resolve(false)
-            ).catch((): boolean => false)
-        : undefined;
-    if (removedCopy === false) attempt.copyCleanupPending = true;
     const localBindingRetired =
-      restoredConversion !== false &&
-      removedAdoption !== false &&
-      removedCopy !== false;
+      restoredConversion !== false && removedAdoption !== false;
     if (journal && localBindingRetired) {
-      // Each step stands alone, and terminalizing is last. An unreadable nonce
-      // store or a destination that moved must not stop the claim being handed
-      // back, and a journal marked failed is one the sweep skips — so the
-      // journal is only terminalized once the key really was spent. Anything
-      // short of that stays readable as in-flight for the next launch to
-      // finish.
       let retired =
         journal.version === 2
           ? false
@@ -1914,21 +1467,9 @@ export function createOrgProjectMaterialization(
               (): boolean => true,
               (): boolean => false,
             );
-      // Remove what this attempt put on disk. Provenance is not in question
-      // here: the same run created the staging directory, renamed it, and is
-      // now unwinding it, so there is nothing to infer from the filesystem.
-      // A checkout the workspace index knows about is left alone: it is either
-      // a workspace the user can see, or half-written metadata that a delete
-      // here would strand.
       const cleanup = async (): Promise<void> => {
-        if (
-          !(attempt.ownsStaging || attempt.renamed) ||
-          attempt.bindStarted ||
-          attempt.copy === true
-        )
+        if (!(attempt.ownsStaging || attempt.renamed) || attempt.bindStarted)
           return;
-        // A destination that cannot be resolved is a reason to leave the disk
-        // alone, not a reason to skip handing the claim back.
         const root = await realpath(journal.destinationRoot).catch(
           (): null => null,
         );
@@ -1943,10 +1484,6 @@ export function createOrgProjectMaterialization(
           }).catch((): void => {});
       };
       if (journal.version === 1) await cleanup();
-      // Same rule as the sweep, read from the attempt instead of the journal:
-      // once a completion has gone out, its answer may have been lost rather
-      // than never given, so the instance is not ours to detach.
-      // A superseded instance belongs to whichever claim replaced this one.
       let released = true;
       if (
         code !== 'superseded' &&
@@ -1989,10 +1526,6 @@ export function createOrgProjectMaterialization(
         ).catch((): void => {});
     }
     if (!journal && attempt.claimed !== undefined) {
-      // The claim landed but nothing wrote it down: the destination checks
-      // between the response and the journal touch the filesystem and can
-      // throw. The instance is known, so hand it back and spend the key rather
-      // than leaving the server holding a claim this device cannot name.
       let released = true;
       if (attempt.sharedClaim) {
         released = await deps.cloud
@@ -2014,14 +1547,8 @@ export function createOrgProjectMaterialization(
           .catch((): void => {});
       if (released) await rotateAttemptNonce(projectId);
     } else if (!journal && (!attempt.claimSent || definitive))
-      // A claim whose response was *lost* may well have committed, and
-      // presenting the same key again is exactly what idempotency is for. A
-      // claim the server definitively rejected is the opposite case: that key
-      // is spent, and reusing it only replays the rejection.
       await rotateAttemptNonce(projectId);
-    // A conversion or a copy answers its caller instead of the project's
-    // setup row.
-    if (attempt.conversion !== true && attempt.copy !== true)
+    if (attempt.conversion !== true)
       emit(
         projectId,
         cancelled ? 'cancelled' : 'failed',
@@ -2066,7 +1593,6 @@ export function createOrgProjectMaterialization(
         accountId: access.accountId,
         deviceId: await deps.resolveDeviceId(),
       };
-      progressScopes.set(projectId, attempt.observationScope);
       const { found: saved, unreadable } = await journals();
       if (unreadable.length > 0)
         throw new Error('Setup recovery records are unreadable');
@@ -2090,17 +1616,10 @@ export function createOrgProjectMaterialization(
         );
         return;
       }
-      // A setup that promoted its checkout before it stopped is finished
-      // rather than replaced: Retry reclaims a lapsed claim (CAN-3129), and an
-      // interrupted one resumes where it was (CAN-3130), never cloning again.
       if (pending && resumable(pending) && (await canResume(pending))) {
         await resumeSetup(pending, attempt);
         return;
       }
-      // Any other journal that never reached a terminal phase belongs to a run
-      // the app exited before it promoted anything. Retire it here: the user
-      // asked for a setup now, and a fresh attempt is the thing they are
-      // watching.
       if (pending?.version === 2) {
         if (resumable(pending))
           throw new Error('Shared setup recovery requires inspection');
@@ -2200,8 +1719,6 @@ export function createOrgProjectMaterialization(
         });
         return;
       }
-      // A member's converted multi-repo project (CAN-3532) exists only on the
-      // device that converted it; its first repository alone is not it.
       const multiRepo = project.topology === 'multi-repo';
       if (
         multiRepo &&
@@ -2210,20 +1727,13 @@ export function createOrgProjectMaterialization(
           !deps.workspace.createBoundMultiRepoWorkspace)
       )
         fail('unsupported-multi-repo');
-      // Only a local code project has a checkout to make here. Anything else is
-      // rejected before a claim, not at a server boundary after a clone.
       if (
         project.kind !== 'CODE' ||
         project.location !== 'LOCAL' ||
         !project.repository
       )
         fail('unsupported-location');
-      // Removing a bound workspace leaves its instance READY on the server.
-      // With nothing bound here it is stale: it is released just before the
-      // claim, which the server refuses beside a READY instance (CAN-3592).
       let staleReadyInstanceId: string | undefined;
-      // Only an authoritative read proves nothing is bound. An unreadable
-      // workspace could be the bound one, so it keeps the instance.
       const provenUnbound = async (): Promise<boolean> => {
         const index = await deps.readItemsSnapshot();
         return (
@@ -2245,10 +1755,6 @@ export function createOrgProjectMaterialization(
         }
         staleReadyInstanceId = project.instance.id;
       }
-      // Short of ready, a workspace already bound to this project means an
-      // earlier attempt got as far as binding one. Cloning a second checkout
-      // would leave the user with two; the index is the record of what was
-      // bound, rather than a guess about a directory on disk.
       const already = (await deps.readItems()).find(
         (item) =>
           item.owner?.type === 'organization' &&
@@ -2269,8 +1775,6 @@ export function createOrgProjectMaterialization(
             : 'This project is already a workspace',
           previous,
           null,
-          // Not the previous attempt's own code: a lapsed claim's code is the
-          // one the row offers Retry for, and nothing can finish this one.
           previous?.errorCode === 'superseded'
             ? 'superseded'
             : 'project-already-bound',
@@ -2282,7 +1786,7 @@ export function createOrgProjectMaterialization(
       abort();
       const repoName = multiRepo
         ? `shared-project-${project.id.replace(/-/g, '').slice(0, 12)}`
-        : project.repository.name;
+        : project.repository.name.replace(/^\./, '_');
       const separate = await deps.hasPersonalRelationship(projectId);
       abort();
       const url = buildOrgProjectCloneUrl(
@@ -2312,19 +1816,15 @@ export function createOrgProjectMaterialization(
         fail('access-removed');
       abort();
       if (staleReadyInstanceId !== undefined) {
-        // Checked again here: a workspace bound since the check above keeps
-        // the instance.
         if (!(await provenUnbound())) {
           emit(projectId, 'ready', COPY.ready, {
             instanceId: staleReadyInstanceId,
           });
           return;
         }
-        // A 404 or 403 means the server no longer holds it for us.
         await deps.cloud.detach(staleReadyInstanceId).catch((error): void => {
           if (!isInstanceAlreadyReleased(error)) throw error;
         });
-        // The catalog still shows it READY, which hides the setup row.
         await deps.catalog
           .refresh(access.context, { force: true })
           .catch((): void => {});
@@ -2396,8 +1896,6 @@ export function createOrgProjectMaterialization(
       if (!normalizeSetupJournal(journal))
         throw new Error('Invalid setup claim');
       attempt.journal = journal;
-      // The journal now names the instance, so the pre-journal safety net above
-      // is no longer the thing keeping track of it.
       attempt.claimed = undefined;
       await checkpoint(journal, 'claimed');
       if (destinationEscapes)
@@ -2496,11 +1994,7 @@ export function createOrgProjectMaterialization(
           'invalid-destination',
           'The setup destination changed',
         );
-      // Those checks await the filesystem, so a cancellation can be accepted
-      // inside them. Re-read the signal here, in the same turn as the promotion
-      // flag: past this line Cancel is refused and the checkout is kept.
       abort();
-      // Past this line Cancel is refused and the checkout is kept.
       attempt.promoted = true;
       await checkpoint(journal, 'promoted');
       await rename(journal.stagingPath, finalPath);
@@ -2510,11 +2004,6 @@ export function createOrgProjectMaterialization(
       try {
         await bindCheckout(journal, finalPath);
       } catch (error) {
-        // An id taken by something else while this attempt was cloning, or a
-        // project another workspace was bound to meanwhile, are the bind
-        // failures that wrote nothing, so the checkout is still this attempt's
-        // alone and goes with it rather than being left for the user to find
-        // and delete.
         if (
           error instanceof WorkspaceIdentityInUseError ||
           (error instanceof SetupError &&
@@ -2696,12 +2185,6 @@ export function createOrgProjectMaterialization(
     return { localWorkspaceId: journal.localWorkspaceId };
   }
 
-  /**
-   * Convert an existing Personal workspace in place. Preconditions refuse
-   * before anything is claimed; after the claim the setup path's own journal,
-   * binding and fenced completion run, with the workspace's current id as the
-   * claim's local workspace id and its checkout as the final path.
-   */
   async function convert(
     request: OrgProjectConvertWorkspaceRequest,
     attempt: Attempt,
@@ -2735,8 +2218,6 @@ export function createOrgProjectMaterialization(
     const items = await deps.readItems();
     const item = items.find((candidate) => candidate.id === workspaceId);
     if (!item) refuse('workspace-not-found');
-    // Binding is defined for one checkout only; setup refuses multi-project
-    // repositories for the same reason.
     if (item.type !== 'single-repo') refuse('unsupported-workspace');
     const read = await deps.workspace.readOwnership(workspaceId);
     if (read.authority === 'absent') refuse('workspace-not-found');
@@ -2789,8 +2270,6 @@ export function createOrgProjectMaterialization(
     } catch {
       refuse('repository-unavailable');
     }
-    // The same decision the "same repository" relationship makes: provider
-    // identity when verified, otherwise one unambiguous remote URL match.
     if (project.repository) {
       if (
         !computeRelationships(catalog, [
@@ -2821,20 +2300,10 @@ export function createOrgProjectMaterialization(
       previousTransfer: read.ownershipTransfer,
       memberCreated: options.memberCreated,
       beforeMutation: attempt.beforeMutation,
+      assertCanStart: options.assertCanStart,
       privateMemory: project.privateMemory,
     });
   }
-  /**
-   * Convert an existing Personal multi-repo project or temporary combination in
-   * place (CAN-3532), projecting only checkouts held by usable organization
-   * projects into the definition. Unheld checkouts remain local.
-   * Add project and newly gained settings repositories remain strict.
-   * The organization then creates
-   * (or, for a retry, returns) the member's private multi-repo project with
-   * those repositories, and the same claim, binding and fenced completion as
-   * `convert` follow. `claimProject` reserves the project for this attempt once
-   * its id is known.
-   */
   async function convertMulti(
     request: OrgProjectConvertMultiRepoWorkspaceRequest,
     attempt: Attempt,
@@ -2867,7 +2336,6 @@ export function createOrgProjectMaterialization(
     const items = await deps.readItems();
     const item = items.find((candidate) => candidate.id === workspaceId);
     if (!item) refuse('workspace-not-found');
-    // Temporary combinations bind in place just like permanent multi-repo workspaces.
     if (item.type !== 'multi-repo') refuse('unsupported-workspace');
     const read = await deps.workspace.readOwnership(workspaceId);
     if (read.authority === 'absent') refuse('workspace-not-found');
@@ -2876,15 +2344,10 @@ export function createOrgProjectMaterialization(
     if (read.owner !== undefined) refuse('not-personal');
     if (options.automatic === true && read.ownershipTransfer !== undefined)
       refuse('previously-converted');
-    // The selector's raw snapshot may predate retirement. Recheck this fresh
-    // item before remote creation or binding; unsupported-workspace is cached
-    // for the session even if the combination later revives. Manual conversion
-    // remains allowed. Changes after this read are not protected atomically.
     if (options.automatic === true && isRetiredTemporaryWorkspace(item))
       refuse('unsupported-workspace');
     const checkouts = multiRepoCheckouts(item);
     const [firstCheckout] = checkouts;
-    // No repository, nothing that could belong to an organization.
     if (firstCheckout === undefined) refuse('unsupported-workspace');
     const remoteUrls: string[] = [];
     for (const checkout of checkouts) {
@@ -2896,8 +2359,6 @@ export function createOrgProjectMaterialization(
       }
       if (remoteUrl !== null) remoteUrls.push(remoteUrl);
     }
-    // A member's Create new multi-repo project (CAN-3546) starts with only
-    // its remote-less root; its settings add the repositories afterwards.
     const memberCreatedEmpty =
       options.memberCreated === true && remoteUrls.length === 0;
     if (remoteUrls.length === 0 && !memberCreatedEmpty)
@@ -2910,16 +2371,12 @@ export function createOrgProjectMaterialization(
           { force: true },
         );
     if (snapshot?.error === 'offline') refuse('offline');
-    // A catalog that could not be refreshed proves nothing about the
-    // repositories; a mismatch would stop automatic conversion for the session.
     if (snapshot && (snapshot.stale || snapshot.error))
       refuse('project-unavailable');
     const catalog = (snapshot?.projects ?? []).filter(
       (row) => row.organizationId === organizationId,
     );
     for (const remoteUrl of remoteUrls) {
-      // The single-repo rule for each checkout: provider identity when
-      // verified, otherwise one unambiguous remote URL match.
       const [holder] = computeRelationships(catalog, [
         { id: workspaceId, type: 'single-repo', remoteUrl },
       ])
@@ -2949,6 +2406,7 @@ export function createOrgProjectMaterialization(
       !(await deps.automaticConversionAllowed(organizationId, access.accountId))
     )
       refuse('disabled');
+    options.assertCanStart?.();
     try {
       project = await deps.cloud.createMemberMultiRepoProject(
         {
@@ -3009,20 +2467,12 @@ export function createOrgProjectMaterialization(
       beforeMutation: attempt.beforeMutation,
     });
   }
-  /**
-   * Convert an existing Personal Cowork project in place. The organization
-   * creates a new private Cowork project for it, then the same claim, binding
-   * and fenced completion as `convert` follow, with the Cowork folder as the
-   * journal's final path. Every failure after the create carries the created
-   * project's id. The create's key is stable per workspace, prior transfer
-   * and name, so a retry reuses that definition instead of making another.
-   */
   async function convertCowork(
     request: OrgProjectConvertCoworkWorkspaceRequest,
     attempt: Attempt,
-    options: OrgProjectConversionOptions,
     claimProject: (projectId: string) => void,
     created: (projectId: string) => void,
+    assertCanStart?: () => void,
   ): Promise<Extract<OrgProjectConversionResult, { ok: true }>> {
     const { workspaceId } = request;
     const organizationId = request.organizationId.toLowerCase();
@@ -3043,40 +2493,28 @@ export function createOrgProjectMaterialization(
     if (read.authority !== 'ok') refuse('workspace-unreadable');
     if (read.type !== 'cowork') refuse('unsupported-workspace');
     if (read.owner !== undefined) refuse('not-personal');
-    if (options.automatic === true && read.ownershipTransfer !== undefined)
-      refuse('previously-converted');
     const name =
       item.name.trim().slice(0, ORG_PROJECT_LIMITS.nameLength) || workspaceId;
     let project: OrgProjectSummary;
+    assertCanStart?.();
     try {
       project = await deps.cloud.createMemberCoworkProject({
         organizationId,
-        // The server replays the definition it made for this key, so a retry
-        // after a later failure binds that one. The key covers what the server
-        // compares on replay (name, private memory), so a rename makes a new
-        // definition instead of a permanent conflict; a move back to Personal
-        // records a new transfer, so a later move creates a fresh one too.
-        creationKey:
-          options.creationKey ??
-          createHash('sha256')
-            .update(
-              JSON.stringify([
-                'cowork-move',
-                workspaceId,
-                read.ownershipTransfer?.convertedAt ?? '',
-                name,
-                options.privateMemory ?? false,
-              ]),
-            )
-            .digest('hex'),
+        creationKey: createHash('sha256')
+          .update(
+            JSON.stringify([
+              'cowork-move',
+              workspaceId,
+              read.ownershipTransfer?.convertedAt ?? '',
+              name,
+              false,
+            ]),
+          )
+          .digest('hex'),
         kind: 'COWORK',
         name,
-        ...(options.privateMemory !== undefined
-          ? { privateMemory: options.privateMemory }
-          : {}),
       });
     } catch (error) {
-      options.onCreateRefused?.(error);
       refuse(memberProjectRefusal(error));
     }
     const projectId = project.id;
@@ -3112,13 +2550,6 @@ export function createOrgProjectMaterialization(
       privateMemory: project.privateMemory,
     });
   }
-  /**
-   * The in-place half of a conversion, once its preconditions held: claim
-   * the project's instance under the workspace's own id, journal it, write
-   * the owner and the conversion record in one compare-and-set, and complete
-   * the fenced claim. The journal's final path is a checkout of the
-   * workspace; nothing is staged, cloned or moved.
-   */
   async function bindInPlace(input: {
     attempt: Attempt;
     accountId: string;
@@ -3126,27 +2557,30 @@ export function createOrgProjectMaterialization(
     organizationId: string;
     projectId: string;
     type: 'single-repo' | 'multi-repo' | 'cowork';
-    /** The workspace's folder: a checkout, or a Cowork project's folder. */
     checkoutPath: string;
     previousTransfer: WorkspaceOwnershipTransfer | undefined;
     memberCreated?: boolean;
     privateMemory?: boolean;
     beforeMutation?: () => Promise<void>;
+    assertCanStart?: () => void;
   }): Promise<Extract<OrgProjectConversionResult, { ok: true }>> {
     const { attempt, workspaceId, organizationId, projectId } = input;
+    let { assertCanStart } = input;
     const { found } = await journals();
     const pending = found.find(
       (journal) =>
         journal.projectId === projectId &&
         !['failed', 'cancelled'].includes(journal.phase),
     );
-    if (pending) await retire(pending);
+    if (pending) {
+      assertCanStart?.();
+      assertCanStart = undefined;
+      await retire(pending);
+    }
     const deviceId = await deps.resolveDeviceId();
     const installationGeneration =
       await deps.readInstallationGeneration(deviceId);
     let identity = await attemptNonce(projectId, workspaceId);
-    // A retained identity claims for whatever workspace id it was minted
-    // for; this claim is for the existing workspace.
     if (identity.localWorkspaceId !== workspaceId) {
       await rotateAttemptNonce(projectId);
       identity = await attemptNonce(projectId, workspaceId);
@@ -3167,6 +2601,7 @@ export function createOrgProjectMaterialization(
     )
       refuse('disabled');
     await input.beforeMutation?.();
+    assertCanStart?.();
     attempt.claimSent = true;
     const claimed = await deps.cloud.claim(
       projectId,
@@ -3195,7 +2630,6 @@ export function createOrgProjectMaterialization(
       localWorkspaceId: workspaceId,
       destinationRoot,
       finalPath,
-      // Never created: the checkout is already where it belongs.
       stagingPath: join(destinationRoot, `.canopy-setup-${journalId}`),
       phase: 'claimed',
       updatedAt: deps.now(),
@@ -3230,7 +2664,6 @@ export function createOrgProjectMaterialization(
           : null,
     );
     if (bound !== 'written') {
-      // Nothing was written, so there is no binding to undo.
       attempt.bindStarted = false;
       refuse(
         bound === 'declined'
@@ -3251,91 +2684,6 @@ export function createOrgProjectMaterialization(
     await finish(journal, attempt);
     return { ok: true, workspaceId, owner, ownershipTransfer };
   }
-  async function moveBack(
-    workspaceId: string,
-  ): Promise<OrgProjectMoveBackResult> {
-    const read = await deps.workspace.readOwnership(workspaceId);
-    if (read.authority === 'absent')
-      return { ok: false, code: 'workspace-not-found' };
-    if (read.authority !== 'ok')
-      return { ok: false, code: 'workspace-unreadable' };
-    const { owner, ownershipTransfer: transfer } = read;
-    if (
-      owner === undefined ||
-      transfer === undefined ||
-      transfer.movedBackAt !== undefined ||
-      transfer.organizationId !== owner.organizationId ||
-      transfer.projectId !== owner.projectId
-    )
-      return { ok: false, code: 'not-converted' };
-    if (attempts.has(owner.projectId)) return { ok: false, code: 'busy' };
-    // Hand the moved activity back first, while the organization still
-    // holds the instance: if the server cannot take it back, nothing changes.
-    // A 404 is a server without the route, or nothing to return.
-    try {
-      await deps.cloud.returnActivity(owner.projectId, {
-        localWorkspaceId: workspaceId,
-      });
-    } catch (error) {
-      if (!(error instanceof CanopyCloudClientError && error.status === 404))
-        return { ok: false, code: 'activity-return-failed' };
-    }
-    // Release first: a Personal checkout next to a READY instance would hide
-    // the project from the organization, so nothing changes locally unless
-    // the organization let go of the instance (or no longer holds it).
-    try {
-      await deps.cloud.detach(owner.instanceId);
-    } catch (error) {
-      if (!isInstanceAlreadyReleased(error))
-        return { ok: false, code: 'release-failed' };
-    }
-    const movedBack: WorkspaceOwnershipTransfer = {
-      ...transfer,
-      movedBackAt: deps.now(),
-    };
-    const outcome = await deps.workspace.updateOwnership(
-      workspaceId,
-      (current): WorkspaceOwnership | null =>
-        current.owner?.instanceId === owner.instanceId &&
-        sameTransfer(current.ownershipTransfer, transfer)
-          ? { owner: undefined, ownershipTransfer: movedBack }
-          : null,
-    );
-    if (outcome !== 'written')
-      return {
-        ok: false,
-        code:
-          outcome === 'declined'
-            ? 'not-converted'
-            : outcome === 'absent'
-              ? 'workspace-not-found'
-              : 'workspace-unreadable',
-      };
-    await deps.catalog
-      .refresh(
-        { kind: 'organization', organizationId: owner.organizationId },
-        { force: true },
-      )
-      .catch((): void => {});
-    emitOwnership({
-      workspaceId,
-      organizationId: owner.organizationId,
-      projectId: owner.projectId,
-      owner: 'personal',
-    });
-    await rebindBackgroundExecution({
-      workspaceId,
-      from: { kind: 'organization', organizationId: owner.organizationId },
-      to: { kind: 'personal' },
-    });
-    return { ok: true, workspaceId, ownershipTransfer: movedBack };
-  }
-  /**
-   * The journals on disk, and what could not be read. Malformed content is not
-   * a journal and is simply absent from the list; a directory or file that
-   * could not be *read* is different — answering "no journals" there would let
-   * the sweep report success while stale claims and keys sit unretired.
-   */
   async function journals(): Promise<{
     found: SetupJournal[];
     unreadable: string[];
@@ -3365,7 +2713,6 @@ export function createOrgProjectMaterialization(
         }
         text = await readFile(path, 'utf8');
       } catch {
-        // Could not be read at all: it may still be authorizing a live claim.
         unreadable.push(file);
         continue;
       }
@@ -3380,161 +2727,38 @@ export function createOrgProjectMaterialization(
     }
     return { found, unreadable };
   }
-  /**
-   * A setup that did not finish before the app exited and cannot be resumed
-   * (anything before promotion, a conversion or adoption, or a promoted
-   * checkout that cannot be accounted for). The claim's 15-minute lease
-   * expires on its own, so this only retires this device's side: terminalize
-   * the journal and spend its key, so the row goes back to "Set up". Anything
-   * the attempt left on disk is deliberately left alone — deleting a checkout
-   * on the strength of a journal is a guess.
-   *
-   * Dispose of a journal left behind by a run that is no longer going. Both the
-   * startup sweep and a fresh `startSetup` come through here, so the rules
-   * cannot drift apart between them.
-   */
   async function retire(journal: SetupJournal): Promise<void> {
     if (journal.version === 2) return;
     if (journal.copy !== undefined && journal.phase !== 'done') {
-      await retireCopy(journal, journal.copy);
+      await retireCopy(journal);
       return;
     }
-    // `checkpoint` overwrites `phase` in place, so read it first.
     const reached = journal.phase;
-    // An unfinished conversion is rolled back to Personal before anything
-    // else, so a workspace that cannot be read keeps its journal in flight.
     const converting = journal.conversion !== undefined && reached !== 'done';
     const adopting = journal.adoption !== undefined && reached !== 'done';
-    // `completing` is written before the request goes out. For an adopted
-    // checkout, preserving the binding but discarding this record would leave
-    // no durable evidence that the server may already have accepted it. Keep
-    // both until a later reconciliation can establish the server outcome.
     if (adopting && reached === 'completing') return;
-    const adoptionNeedsRollback = adopting && reached !== 'completing';
     if (converting && !(await restorePersonal(journal)))
       throw new Error('conversion could not be rolled back');
-    if (
-      adoptionNeedsRollback &&
-      !(await deps.workspace.removeBoundWorkspace(
-        journal.localWorkspaceId,
-        journal.instanceId,
-      ))
-    )
-      throw new Error('adoption could not be rolled back');
-    // Spend the key before recording that the journal is finished with, for the
-    // same reason the failure path does: a journal marked terminal is one the
-    // sweep skips, so terminalizing first would strand a live key and the setup
-    // it belongs to. `done` means the server accepted the completion and only
-    // the local cleanup was interrupted — nothing to fail, nothing to hand back.
     await rotateAttemptNonce(journal.projectId);
     if (reached !== 'done') await checkpoint(journal, 'failed', 'interrupted');
-    // Detaching frees the claim immediately instead of waiting out its
-    // 15-minute lease, which is what the user wants before a retry. Once a
-    // completion has been *requested* it stops being safe: `completing` is
-    // written before the request goes out, so it may describe an instance the
-    // server already made READY, and `done` says it certainly did. Detaching
-    // either would undo a completion the server accepted. Every earlier phase
-    // asked for no completion, so nothing can have committed.
-    if (
-      converting ||
-      adoptionNeedsRollback ||
-      !['completing', 'done'].includes(reached)
-    )
+    if (converting || !['completing', 'done'].includes(reached))
       await deps.cloud.detach(journal.instanceId).catch((): void => {});
     await rm(join(deps.paths.setupsDir(), `${journal.journalId}.json`), {
       force: true,
     });
   }
-  /**
-   * Remove a new organization copy's staged root (CAN-4856) on its journal's
-   * behalf, only when the journal can prove the fork made it: the destination
-   * resolves as recorded, the root's marker carries this journal's creation
-   * key, and no indexed workspace references the root or anything under it.
-   * Anything else is left alone. A root already gone counts as removed.
-   */
-  async function removeCopyRoot(
-    journal: SetupJournalV1,
-    copy: NonNullable<SetupJournalV1['copy']>,
-  ): Promise<void> {
-    const root = await realpath(journal.destinationRoot).catch(
-      (): null => null,
-    );
-    if (root !== journal.destinationRoot) return;
-    if (!(await exists(journal.finalPath))) return;
-    const marker = await readForkCopyRootMarker(journal.finalPath);
-    if (
-      marker === 'absent' ||
-      marker === null ||
-      marker.creationKey !== copy.creationKey ||
-      marker.published === true
-    )
-      return;
-    const index = await deps.readItemsSnapshot();
-    if (index.authority !== 'ok' && index.authority !== 'absent')
-      throw new Error('copy root references could not be read');
-    if (await isForkCopyRootReferenced(journal.finalPath, index.items)) return;
-    await rm(journal.finalPath, { recursive: true, force: true });
-  }
-  /**
-   * Retire a new organization copy's journal (CAN-4856). Before its
-   * completion was requested, the copy's bound workspace and its proven
-   * staged root go, and the claim is handed back. Once it was requested, a
-   * still-bound workspace is resumed elsewhere and never removed here; one
-   * that is gone (the fork's rollback or the user removed it) leaves only
-   * bookkeeping. No generic setup path ever removes a copy's `finalPath`.
-   */
-  async function retireCopy(
-    journal: SetupJournalV1,
-    copy: NonNullable<SetupJournalV1['copy']>,
-  ): Promise<void> {
-    const reached = journal.phase;
-    const bound = await copyBoundTo(journal);
-    const journalPath = join(
-      deps.paths.setupsDir(),
-      `${journal.journalId}.json`,
-    );
-    if (reached === 'completing' || reached === 'reclaiming') {
-      if (bound) return;
-      await rotateAttemptNonce(journal.projectId);
-      await checkpoint(journal, 'failed', 'interrupted');
-      await deps.cloud.detach(journal.instanceId).catch((): void => {});
-      await rm(journalPath, { force: true });
-      return;
-    }
-    // A removal that cannot be proven keeps the journal in flight.
-    if (
-      bound &&
-      !(await (deps.workspace.removeBoundCopyWorkspace?.(
-        journal.localWorkspaceId,
-        journal.instanceId,
-      ) ?? Promise.resolve(false)))
-    )
-      throw new Error('copy could not be rolled back');
-    await removeCopyRoot(journal, copy);
+  async function retireCopy(journal: SetupJournalV1): Promise<void> {
+    if (await copyBoundTo(journal)) return;
     await rotateAttemptNonce(journal.projectId);
     await checkpoint(journal, 'failed', 'interrupted');
     await deps.cloud.detach(journal.instanceId).catch((): void => {});
-    await rm(journalPath, { force: true });
+    await dropCopyRecord(journal);
   }
-  /**
-   * A copy journal marked failed whose process stopped before the fork's
-   * rollback ran (CAN-4856): remove the proven staged root, then the
-   * journal. Never a workspace.
-   */
-  async function sweepFailedCopy(
-    journal: SetupJournalV1,
-    copy: NonNullable<SetupJournalV1['copy']>,
-  ): Promise<void> {
-    await removeCopyRoot(journal, copy);
+  async function dropCopyRecord(journal: SetupJournalV1): Promise<void> {
     await rm(join(deps.paths.setupsDir(), `${journal.journalId}.json`), {
       force: true,
     });
   }
-  /**
-   * Ask the server to move a converted checkout's uploaded Personal activity
-   * to the organization. Best effort: the server re-checks everything, a
-   * replay is a no-op, and `sweep` retries it on every launch.
-   */
   async function moveActivity(
     projectId: string,
     workspaceId: string,
@@ -3554,27 +2778,8 @@ export function createOrgProjectMaterialization(
   function report(move: ActivityMoveReport): void {
     try {
       deps.reportActivityMove(move);
-    } catch {
-      // Visibility only; the move itself is already settled.
-    }
+    } catch {}
   }
-  /**
-   * Put every workspace's already-uploaded activity where it belongs.
-   *
-   * - Converted, still bound to the project it was converted into: retry the
-   *   CAN-3418 move on every launch; the server answers a replay with
-   *   `already-moved`.
-   * - Otherwise bound to an organization project (set up from the catalog,
-   *   org Cowork, default Chats): once, move the member's private rows for
-   *   the checkout to the organization, unless the member keeps activity for
-   *   that organization private (CAN-3517).
-   * - Personal, never converted: once, return the member's rows for the
-   *   checkout that were filed in an organization (CAN-3517).
-   *
-   * "Once" is per workspace and ownership, recorded in the repair ledger when
-   * the server answers or refuses for good; anything else is retried on the
-   * next launch. The server verifies every move before it changes anything.
-   */
   async function reconcileActivityOwnership(): Promise<void> {
     const access = await deps.access();
     if (
@@ -3644,15 +2849,7 @@ export function createOrgProjectMaterialization(
   }
   async function sweep(): Promise<void> {
     const failures: unknown[] = [];
-    const journalsSwept = sweepJournals(failures);
-    sweepingJournals = journalsSwept;
-    try {
-      await journalsSwept;
-    } finally {
-      if (sweepingJournals === journalsSwept) sweepingJournals = undefined;
-    }
-    // After the journals, so a slow server cannot hold interrupted setups
-    // back. Best effort: every workspace it skips is retried next launch.
+    await sweepJournals(failures);
     await reconcileActivityOwnership().catch((): void => {});
     if (failures.length > 0)
       throw new Error(
@@ -3661,40 +2858,30 @@ export function createOrgProjectMaterialization(
           .join('; ')}`,
       );
   }
-  /**
-   * The sweep's journal phase, the only part of it that can remove a copy's
-   * staged root (CAN-4856); a new copy waits for this phase alone.
-   */
   async function sweepJournals(failures: unknown[]): Promise<void> {
     const { found, unreadable } = await journals();
     for (const file of unreadable)
       failures.push(new Error(`journal ${file} could not be read`));
     for (const journal of found) {
       if (attempts.has(journal.projectId)) continue;
-      // The generic v1 handling never applies to a copy's failed journal: only
-      // the marker-proven removal may touch its staged root.
       if (
         journal.version === 1 &&
         journal.copy !== undefined &&
         journal.phase === 'failed'
       ) {
-        await sweepFailedCopy(journal, journal.copy).catch(
-          (error: unknown): void => {
-            failures.push(error);
-          },
-        );
+        await dropCopyRecord(journal).catch((error: unknown): void => {
+          failures.push(error);
+        });
         continue;
       }
       if (['failed', 'cancelled'].includes(journal.phase)) continue;
-      // One unreadable store or unwritable file must not stop the rest: the
-      // journals left here are independent, and the next launch sweeps again.
-      // The failures are still worth surfacing, so they are collected rather
-      // than swallowed — a sweep that quietly did nothing is indistinguishable
-      // from one with nothing to do.
       await (
         resumable(journal) ? resumeInterrupted(journal) : retire(journal)
       ).catch((error: unknown): void => {
-        failures.push(error);
+        const isWaiting =
+          error instanceof SetupError ||
+          error instanceof CanopyCloudConfigError;
+        if (!isWaiting) failures.push(error);
       });
     }
   }
@@ -3703,7 +2890,6 @@ export function createOrgProjectMaterialization(
       controller: new AbortController(),
       first,
       done: Promise.resolve(),
-      // There is no clone to cancel, and the checkout must never be removed.
       promoted: true,
       ownsStaging: false,
       adoption: true,
@@ -3731,275 +2917,6 @@ export function createOrgProjectMaterialization(
     }
   }
 
-  /**
-   * A new organization copy of a multi-repo share (CAN-4856), published bound
-   * from the start. The server create keys the member's project on the copy's
-   * creation subject, so a retry replays it; the project is reserved before
-   * the bound check, so a concurrent call answers `busy`; the checkout is
-   * staged before the claim, so the copy cannot outlive the claim's lease; and
-   * the workspace is indexed only once it is bound. A failure before the
-   * completion removes the bound workspace and hands the claim back. The
-   * staged root is the fork's: nothing here removes it on a live failure.
-   */
-  async function publishCopy(
-    request: MemberMultiRepoCopyRequest,
-    options: MemberMultiRepoCopyOptions,
-  ): Promise<MemberMultiRepoCopyResult> {
-    const organizationId = request.organizationId.toLowerCase();
-    const attempt: Attempt = {
-      controller: new AbortController(),
-      // What a setup started meanwhile joins; never broadcast.
-      first: {
-        projectId: '',
-        instanceId: null,
-        state: 'claiming',
-        message: COPY.claiming,
-        percent: null,
-        updatedAt: deps.now(),
-      },
-      done: Promise.resolve(),
-      // No clone to cancel; the fork owns the staged root.
-      promoted: true,
-      ownsStaging: false,
-      copy: true,
-    };
-    let projectId: string | undefined;
-    let reserved = false;
-    const refused = (
-      code: OrgProjectConversionErrorCode,
-      extra: Omit<
-        Extract<MemberMultiRepoCopyResult, { ok: false }>,
-        'ok' | 'code' | 'organizationProjectId'
-      > = {},
-    ): MemberMultiRepoCopyResult => ({
-      ok: false,
-      code,
-      ...(projectId === undefined ? {} : { organizationProjectId: projectId }),
-      ...extra,
-    });
-    const hasAccess = (
-      access: Awaited<ReturnType<OrgProjectMaterializationDeps['access']>>,
-    ): boolean =>
-      access.enabled &&
-      !!access.accountId &&
-      access.capabilities.includes('org-projects-v1') &&
-      access.capabilities.includes('org-member-code-projects-v1');
-    try {
-      const access = await deps.access();
-      if (!hasAccess(access)) return refused('disabled');
-      let project: OrgProjectSummary;
-      try {
-        project = await deps.cloud.createMemberMultiRepoProject({
-          organizationId,
-          name: request.name,
-          // The creation subject, never a workspace id (see the request).
-          localWorkspaceId: request.creationSubject,
-          repositoryProjectIds: request.repositoryProjectIds,
-        });
-      } catch (error) {
-        options.onCreateRefused?.(error);
-        return refused(memberProjectRefusal(error));
-      }
-      projectId = project.id;
-      if (
-        project.organizationId?.toLowerCase() !== organizationId ||
-        project.kind !== 'CODE' ||
-        project.location !== 'LOCAL' ||
-        project.topology !== 'multi-repo' ||
-        project.state !== 'ACTIVE' ||
-        !project.capabilities.use
-      )
-        return refused('project-unavailable');
-      // A running sweep checked the reservations before it awaited, so its
-      // journal phase could still remove the root this copy is about to
-      // re-stage; reserve only once that phase is over, with no await between
-      // that and the reservation.
-      while (sweepingJournals) await sweepingJournals.catch((): void => {});
-      // Reserved before the bound check: a second caller waiting behind the
-      // check could otherwise claim a second workspace for the same project.
-      // Keep this synchronous with the wait above: an await in between would
-      // let a new sweep start and remove the root this copy re-stages.
-      if (attempts.has(project.id)) return refused('busy');
-      attempts.set(project.id, attempt);
-      reserved = true;
-      attempt.first = { ...attempt.first, projectId: project.id };
-      const context: WorkspaceContext = {
-        kind: 'organization',
-        organizationId,
-      };
-      const snapshot = await deps.catalog.refresh(context, { force: true });
-      if (snapshot.error === 'offline') return refused('offline');
-      if (snapshot.stale || snapshot.error)
-        return refused('project-unavailable');
-      const row = snapshot.projects.find((entry) => entry.id === project.id);
-      if (!row) return refused('project-unavailable');
-      const index = await deps.readItemsSnapshot();
-      if (index.authority !== 'ok' && index.authority !== 'absent')
-        return refused('workspace-unreadable');
-      const { found } = await journals();
-      const boundItem = index.items.find(
-        (item) =>
-          item.owner?.type === 'organization' &&
-          item.owner.organizationId === organizationId &&
-          item.owner.projectId === project.id,
-      );
-      if (boundItem) {
-        const copyJournal = found.find(
-          (journal) =>
-            journal.version === 1 &&
-            journal.copy !== undefined &&
-            journal.projectId === project.id &&
-            journal.localWorkspaceId === boundItem.id,
-        );
-        // One `completing` or `reclaiming` has a sent completion the next
-        // launch's sweep finishes; nothing was left to remove, so it answers
-        // busy (try again) rather than cleanup pending, and nothing continues
-        // inside it, or the copy would report success before it is complete.
-        if (
-          copyJournal !== undefined &&
-          ['completing', 'reclaiming'].includes(copyJournal.phase)
-        )
-          return refused('busy');
-        // One still `claimed` or `bound` is removed by that sweep.
-        const unfinished =
-          copyJournal !== undefined &&
-          ['claimed', 'bound'].includes(copyJournal.phase);
-        return refused('project-already-bound', {
-          boundWorkspaceId: boundItem.id,
-          ...(unfinished ? { cleanupPending: true } : {}),
-        });
-      }
-      const pending = found.find(
-        (journal) =>
-          journal.projectId === project.id &&
-          !['failed', 'cancelled'].includes(journal.phase),
-      );
-      if (pending) await retire(pending);
-      // Nothing is bound here, so a READY instance is stale: release it
-      // before the claim, which the server refuses beside one (CAN-3592).
-      if (row.instance?.state === 'READY') {
-        await deps.cloud.detach(row.instance.id).catch((error): void => {
-          if (!isInstanceAlreadyReleased(error)) throw error;
-        });
-        await deps.catalog.refresh(context, { force: true }).catch(() => {});
-      }
-      // Staged before the claim, so the tree copy cannot lapse its lease. A
-      // refusal or a throw here leaves no claim and no journal.
-      const prepared = await options.prepare(project);
-      if (!prepared.ok)
-        return refused('conversion-failed', {
-          prepareRefusal: prepared.reason,
-        });
-      const proposedWorkspaceId = deps.workspace.buildLocalWorkspaceId(
-        request.name,
-        await deps.readItems(),
-      );
-      let identity = await attemptNonce(project.id, proposedWorkspaceId);
-      if (identity.localWorkspaceId !== proposedWorkspaceId) {
-        await rotateAttemptNonce(project.id);
-        identity = await attemptNonce(project.id, proposedWorkspaceId);
-      }
-      const deviceId = await deps.resolveDeviceId();
-      const installationGeneration =
-        await deps.readInstallationGeneration(deviceId);
-      const idempotencyKey = key(
-        access.accountId,
-        deviceId,
-        project.id,
-        identity.nonce,
-      );
-      const current = await deps.access();
-      if (current.accountId !== access.accountId || !hasAccess(current))
-        return refused('disabled');
-      // A plain claim under the real workspace id, as a member's private
-      // project takes; the creation subject never appears here. Like
-      // adoption and conversion, the claim precedes the journal: an exit in
-      // between leaves the retained identity, so a retry for the same id
-      // replays this claim, and any other claim lapses with its lease.
-      attempt.claimSent = true;
-      const claimed = await deps.cloud.claim(project.id, {
-        deviceId,
-        installationGeneration,
-        localWorkspaceId: identity.localWorkspaceId,
-        idempotencyKey,
-      });
-      attempt.claimed = claimed.instanceId;
-      const finalPath = resolve(prepared.path);
-      const destinationRoot = dirname(finalPath);
-      const journalId = randomUUID();
-      const journal: SetupJournal = {
-        version: 1,
-        journalId,
-        projectId: project.id,
-        organizationId,
-        instanceId: claimed.instanceId,
-        operationId: claimed.operationId,
-        idempotencyKey,
-        attemptNonce: identity.nonce,
-        fencingGeneration: claimed.fencingGeneration,
-        localWorkspaceId: identity.localWorkspaceId,
-        destinationRoot,
-        finalPath,
-        // Never created: the fork staged the checkout where it belongs.
-        stagingPath: join(destinationRoot, `.canopy-setup-${journalId}`),
-        phase: 'claimed',
-        updatedAt: deps.now(),
-        copy: {
-          creationKey: request.creationKey,
-          name: request.name,
-          repositories: prepared.repositories,
-        },
-      };
-      if (!isPersistableSetupJournal(journal))
-        throw new Error('Invalid organization copy claim');
-      attempt.journal = journal;
-      attempt.claimed = undefined;
-      await checkpoint(journal, 'claimed');
-      await checkpoint(journal, 'bound');
-      attempt.bindStarted = true;
-      await bindCheckout(journal, finalPath, undefined, options.commit);
-      // Bound: a lapsed claim at completion is reclaimed, never destroyed.
-      attempt.renamed = true;
-      emitOwnership({
-        workspaceId: journal.localWorkspaceId,
-        organizationId,
-        projectId: project.id,
-        owner: 'organization',
-      });
-      await finish(journal, attempt);
-      return {
-        ok: true,
-        workspaceId: journal.localWorkspaceId,
-        owner: setupOwner(journal),
-      };
-    } catch (error) {
-      const setupCode =
-        attempt.claimSent && projectId !== undefined
-          ? await reportFailure(projectId, attempt, error)
-          : '';
-      const code =
-        error instanceof SetupError && error.code === 'project-already-bound'
-          ? 'project-already-bound'
-          : conversionFailureCode(error, setupCode);
-      return refused(
-        code,
-        attempt.copyCleanupPending === true ? { cleanupPending: true } : {},
-      );
-    } finally {
-      if (
-        reserved &&
-        projectId !== undefined &&
-        attempts.get(projectId) === attempt
-      )
-        attempts.delete(projectId);
-    }
-  }
-  /**
-   * One conversion of a workspace, single-repo or multi-repo. The workspace
-   * is reserved for the whole attempt, and the project from the moment
-   * `work` names it (a multi-repo conversion learns it from the server), so
-   * a setup, conversion or move back of either answers `busy` meanwhile.
-   */
   async function runConversion(
     workspaceId: string,
     work: (
@@ -4010,7 +2927,6 @@ export function createOrgProjectMaterialization(
   ): Promise<OrgProjectConversionResult> {
     const attempt: Attempt = {
       controller: new AbortController(),
-      // What a setup started meanwhile joins; never broadcast.
       first: {
         projectId: '',
         instanceId: null,
@@ -4020,7 +2936,6 @@ export function createOrgProjectMaterialization(
         updatedAt: deps.now(),
       },
       done: Promise.resolve(),
-      // Nothing to cancel: there is no clone, and the checkout is the user's.
       promoted: true,
       ownsStaging: false,
       conversion: true,
@@ -4052,9 +2967,6 @@ export function createOrgProjectMaterialization(
           organizationId: result.owner.organizationId,
         },
       });
-      // The conversion is complete on the server, so it can now vouch for
-      // moving the Personal activity uploaded from this checkout. A failure
-      // here does not undo the conversion; the next launch retries it.
       try {
         await attempt.beforeMutation?.();
       } catch {
@@ -4067,7 +2979,6 @@ export function createOrgProjectMaterialization(
       );
       return result;
     } catch (error) {
-      // A refusal before the claim changed nothing and has nothing to undo.
       const setupCode =
         attempt.claimSent && reserved.projectId !== undefined
           ? await reportFailure(reserved.projectId, attempt, error)
@@ -4100,8 +3011,6 @@ export function createOrgProjectMaterialization(
           return Promise.reject(
             new Error('An attempt is active for another account or desktop'),
           );
-        // A renderer start joining the startup sweep's reclaim is someone to
-        // report to: from here on that attempt reports like any other.
         if (existing.quiet === true) {
           existing.quiet = false;
           emit(
@@ -4113,8 +3022,6 @@ export function createOrgProjectMaterialization(
         }
         return Promise.resolve(existing.first);
       }
-      if (scope) progressScopes.set(projectId, scope);
-      else progressScopes.delete(projectId);
       const first = emit(projectId, 'claiming', COPY.claiming);
       const attempt: Attempt = {
         scope,
@@ -4215,37 +3122,20 @@ export function createOrgProjectMaterialization(
     },
     async convertCoworkWorkspace(
       request,
-      options = {},
+      options,
     ): Promise<OrgProjectConversionResult> {
       const { workspaceId } = request;
       if (changingWorkspaces.has(workspaceId))
         return { ok: false, code: 'busy' };
       return runConversion(workspaceId, (attempt, claimProject, created) =>
-        convertCowork(request, attempt, options, claimProject, created),
+        convertCowork(
+          request,
+          attempt,
+          claimProject,
+          created,
+          options?.assertCanStart,
+        ),
       );
-    },
-    publishMemberMultiRepoCopy(
-      request,
-      options,
-    ): Promise<MemberMultiRepoCopyResult> {
-      return publishCopy(request, options);
-    },
-    async releaseMemberMultiRepoCopyInstance(instanceId): Promise<void> {
-      await deps.cloud.detach(instanceId).catch((error: unknown): void => {
-        if (!isInstanceAlreadyReleased(error)) throw error;
-      });
-    },
-    async moveBackToPersonal({
-      workspaceId,
-    }): Promise<OrgProjectMoveBackResult> {
-      if (changingWorkspaces.has(workspaceId))
-        return { ok: false, code: 'busy' };
-      changingWorkspaces.add(workspaceId);
-      try {
-        return await moveBack(workspaceId);
-      } finally {
-        changingWorkspaces.delete(workspaceId);
-      }
     },
     onOwnershipChanged(listener): () => void {
       ownershipListeners.add(listener);
@@ -4282,11 +3172,6 @@ export function createOrgProjectMaterialization(
           journal.localWorkspaceId === workspaceId &&
           !['done', 'failed', 'cancelled'].includes(journal.phase),
       );
-    },
-    getProgress(projectId, scope): OrgProjectSetupProgress | null {
-      if (scope && !matchesScope(progressScopes.get(projectId), scope))
-        return null;
-      return latestProgress.get(projectId) ?? null;
     },
     subscribe(listener): () => void {
       listeners.add(listener);

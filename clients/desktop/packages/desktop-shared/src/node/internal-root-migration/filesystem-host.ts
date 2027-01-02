@@ -32,7 +32,6 @@ export async function internalRootCopySpace(
 ): Promise<InternalRootSpace> {
   const volume = await statfs(dirname(destination));
   return {
-    // APFS clones share payload blocks; reserve 64 MiB for construction metadata.
     requiredBytes:
       hostOperatingSystem() === 'darwin' && volume.type === 26
         ? 64 * 1024 * 1024
@@ -77,7 +76,6 @@ export function windowsFilesystem(
     );
   return host.windows;
 }
-// Keep Darwin's numeric identity unchanged; Windows NTFS IDs exceed 2^53.
 export async function migrationNodeIdentity(
   path: string,
   stat: Stats,
@@ -158,7 +156,6 @@ export async function createPrivateMigrationDirectory(
   else await mkdir(path, { mode: 0o700 });
 }
 
-/** Explicitly qualified local Linux formats, not a generic network/ACL promise. */
 export async function qualifyCopyVolume(
   source: string,
   destination: string,
@@ -177,7 +174,6 @@ export async function qualifyCopyVolume(
     );
 }
 
-/** Non-following construction, never a backup; source metadata is never changed. */
 export async function copyInternalRootTree(
   source: string,
   destination: string,
@@ -235,7 +231,6 @@ export async function copyInternalRootTree(
                 join(anchoredTarget, name),
                 join(relative, name),
               );
-            // chown can clear setuid/setgid; restore modes and times afterwards.
             await restoreMigrationGroup(to, before.gid, () =>
               targetHandle.chown(-1, before.gid),
             );
@@ -269,7 +264,6 @@ export async function copyInternalRootTree(
             !opened.isFile()
           )
             refuse(`Source replaced during copy: ${from}`);
-          // /proc binds the copy to the no-follow fd, not a second pathname open.
           await copyFile(
             `/proc/self/fd/${handle.fd}`,
             to,
@@ -306,7 +300,6 @@ export async function copyInternalRootTree(
       }
     } else if (!windows && before.isSymbolicLink()) {
       await symlink(await readlink(from), to);
-      // to is anchored to the open parent directory; lchown never follows the leaf.
       await restoreMigrationGroup(to, before.gid, () =>
         lchown(to, -1, before.gid),
       );
@@ -348,6 +341,5 @@ export async function copyInternalRootTree(
 }
 
 function manifestTimestamp(milliseconds: number): number {
-  // The manifest records milliseconds; stay inside that bucket after utimes rounding.
   return Math.floor(milliseconds) / 1000 + 0.000001;
 }

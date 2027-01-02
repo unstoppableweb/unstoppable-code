@@ -24,12 +24,6 @@ export type KeyDefinition = {
   windowsVirtualKeyCode: number;
   text?: string;
 };
-/**
- * No `nativeVirtualKeyCode`: Chromium turns a nonzero one into a real OS key
- * event that macOS offers to the app menu when the page leaves it unhandled,
- * so agent typing could run app menu items. Without it the key stays in the
- * page, as in Playwright.
- */
 export type KeyEvent = KeyDefinition & {
   type: 'rawKeyDown' | 'keyDown' | 'keyUp';
   modifiers: number;
@@ -44,7 +38,6 @@ const modifierBits: Record<KeyModifier, number> = {
   Shift: 8,
 };
 
-// Browser-use's named get_key_info keys, with the corresponding Windows VK values.
 const namedCodes: Record<string, [string, number, string?]> = {
   Alt: ['AltLeft', 18],
   Control: ['ControlLeft', 17],
@@ -281,7 +274,6 @@ export function keyDefinition(key: string): KeyDefinition {
   };
 }
 
-// Chromium selectors from Playwright's macEditingCommands, without trailing colons.
 const macEditingCommands: Record<string, string[]> = {
   Backspace: ['deleteBackward'],
   Delete: ['deleteForward'],
@@ -389,9 +381,6 @@ export function buildKeyEventSequence(
   ].join('+');
   const commands =
     platform === 'darwin' ? macEditingCommands[shortcut] : undefined;
-  // The text rides on the keyDown, not a separate char event: Chromium then
-  // inserts it only when the page does not cancel the keydown, so an editor
-  // that handles Enter itself gets one line break, not two.
   const typed = main.text !== undefined && !hasCommandModifier;
   events.push(
     event(

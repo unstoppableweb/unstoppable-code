@@ -23,7 +23,6 @@ export function isInertArchiveCandidate(
   );
 }
 
-/** Cold classification only: never replay or finish the stranded archive. */
 export async function inertArchiveGroup(
   root: string,
   record: DestructiveRecoveryRecord,

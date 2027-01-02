@@ -9,39 +9,19 @@ import { resolveSharedResourceErrorMessage } from '@/lib/sharedResourceErrors';
 import { useWorkspaceContextStore } from '@/stores/workspaceContextStore';
 
 const PAGE_SIZE = 25;
-/**
- * Shared agents read up to this many pages (500 agents). Shares fold into
- * their local copies, so a first page alone can leave the tab empty while
- * uninstalled agents sit on a later page. Search reaches anything past it.
- */
 const MAX_SHARED_AGENT_PAGES = 20;
-/** Dispatched on `window` after a plugin share is created or its audience changes. */
 export const SHARED_PLUGINS_CHANGED_EVENT = 'canopy:shared-plugins-changed';
-/** Dispatched on `window` after an agent share is unshared from Marketplace. */
 export const SHARED_AGENTS_CHANGED_EVENT = 'canopy:shared-agents-changed';
 const AGENTS_CRUD_CAPABILITY = 'agents-crud-v1';
 const PLUGINS_CRUD_CAPABILITY = 'plugins-crud-v1';
 const TEMPLATES_CRUD_CAPABILITY = 'workspace-templates-v1';
 
 export interface SharedMarketplaceSharesOptions {
-  /**
-   * The cloud account another Marketplace list already loaded. This hook
-   * never reads the account itself, so listing two more kinds adds no account
-   * read at mount.
-   */
   account: CanopyCloudAccountPublicState | null;
-  /** List shared agents: the Agents flag is on and the tab shows them. */
   agents: boolean;
-  /** List shared plugins: the tab shows them. */
   plugins: boolean;
-  /** List project templates shared with a team or organization. */
   templates?: boolean;
-  /** Narrows the agents page on the server; plugins are filtered locally. */
   query?: string;
-  /**
-   * `'me'` lists only the viewer's own shares, filtered on the server
-   * ("Shared by me", CAN-4263). Unset lists every share in reach.
-   */
   createdBy?: 'me';
 }
 
@@ -53,7 +33,6 @@ export interface SharedMarketplaceShares {
   agentsError: string | null;
   pluginsError: string | null;
   templatesError: string | null;
-  /** Reload the shared agents page, after a share or public-link change. */
   refreshAgents: () => void;
 }
 
@@ -78,16 +57,6 @@ function canLoad(
   );
 }
 
-/**
- * Agents and plugin references shared with the viewer, for the Marketplace.
- *
- * Read-only and deliberately small: the first page of each kind, loaded only
- * while its tab (or All) is showing, and reloaded when the account, the
- * sidebar context, or the search changes, or a plugin share changes here. A kind that is disabled, or that
- * the account cannot read, holds no rows and makes no call. Shared agents
- * follow their cursor up to {@link MAX_SHARED_AGENT_PAGES} pages, since local
- * copies fold their shares away; search reaches the rest on the server.
- */
 export function useSharedMarketplaceShares({
   account,
   agents,
@@ -115,8 +84,6 @@ export function useSharedMarketplaceShares({
     templates && canLoad(account, TEMPLATES_CRUD_CAPABILITY);
   const normalizedQuery = query?.trim() || undefined;
 
-  // An agent unshared in this window drops from the list without a remount;
-  // the new read retires any older one still in flight.
   const [agentRefresh, setAgentRefresh] = useState(0);
   const refreshAgents = useCallback(
     (): void => setAgentRefresh((count) => count + 1),
@@ -188,7 +155,6 @@ export function useSharedMarketplaceShares({
     createdBy,
   ]);
 
-  // A plugin share made in this window lists without waiting for a remount.
   const [pluginRefresh, setPluginRefresh] = useState(0);
   useEffect(() => {
     const refresh = (): void => setPluginRefresh((count) => count + 1);

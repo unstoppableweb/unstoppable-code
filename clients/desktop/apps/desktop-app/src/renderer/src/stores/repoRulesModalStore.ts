@@ -10,34 +10,15 @@ import {
 } from '@/components/repo-rules/editorSetupCompletionGate';
 
 export interface RepoRulesModalTarget {
-  /** Where the review was opened from; reported in the UI snapshot. */
   source: AppAdvisorRepoRulesModalSource;
-  /**
-   * The workspace to review. Omit it when the entry point has no workspace
-   * context; the review then asks the user to choose one rather than picking
-   * one from collection order.
-   */
   workspaceId?: string;
-  /**
-   * Opens a multi-project offer (CAN-4980) for these workspaces, for example
-   * the new projects an import found Cursor rules in. The review then lists
-   * only them and stays open until each is applied or skipped. Ignored with
-   * `workspaceId`.
-   */
   workspaceIds?: readonly string[];
 }
 
 interface RepoRulesModalStore {
   target: RepoRulesModalTarget | null;
-  /** Bumps on every open so the host remounts the review and refetches. */
   openCount: number;
-  /**
-   * The session's multi-project offer and its decisions. It outlives the
-   * remounting modal so dismissing the review can't skip the remaining
-   * projects; an app restart discards it.
-   */
   offer: RepoRulesOffer | null;
-  /** Frozen eligible membership for each session offer, including old toasts. */
   offerMemberships: Readonly<Record<string, readonly string[]>>;
   open: (target: RepoRulesModalTarget) => void;
   close: () => void;
@@ -47,11 +28,6 @@ interface RepoRulesModalStore {
   ) => void;
 }
 
-/**
- * App-wide host state for the Cursor rules review (CAN-2053). Settings, the
- * Getting started checklist, Project Settings, import results, and App
- * Advisor all open the same flow through {@link openRepoRulesModal}.
- */
 export const useRepoRulesModalStore = create<RepoRulesModalStore>((set) => ({
   target: null,
   openCount: 0,
@@ -101,7 +77,6 @@ export const useRepoRulesModalStore = create<RepoRulesModalStore>((set) => ({
     ),
 }));
 
-/** A failed/unfinished workspace load is not evidence of project removal. */
 export function repoRulesOfferEligibleIds(
   codeIds: ReadonlySet<string>,
 ): ReadonlySet<string> {
@@ -114,8 +89,4 @@ export function repoRulesOfferEligibleIds(
 
 export function openRepoRulesModal(target: RepoRulesModalTarget): void {
   useRepoRulesModalStore.getState().open(target);
-}
-
-export function closeRepoRulesModal(): void {
-  useRepoRulesModalStore.getState().close();
 }

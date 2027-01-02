@@ -44,7 +44,6 @@ function totals(value: unknown): value is BrowserInventoryTotals {
   );
 }
 
-/** A result message or a kill request never frees a still-live worker's slot. */
 export class BrowserInventoryQueue {
   private readonly queued: RecordState[] = [];
   private readonly active = new Set<RecordState>();
@@ -147,9 +146,7 @@ export class BrowserInventoryQueue {
     }
     try {
       record.worker.kill();
-    } catch {
-      // Keep the slot occupied. The caller may retry cancellation or restart.
-    }
+    } catch {}
   }
   private pump(): void {
     if (this.shuttingDown) return;

@@ -1,6 +1,3 @@
-// The in-process browser gateway: the 22 derived tools as an SDK MCP server.
-// Handlers validate arguments with the portable schema and return synthetic
-// observations carrying a per-epoch page sentinel.
 import { randomBytes } from 'node:crypto';
 import {
   buildSyntheticObservation,
@@ -14,7 +11,6 @@ import {
 } from '../shared/tool-schemas.mjs';
 import { browserToolName } from './scripts.mjs';
 
-/** Tools whose result is a full-size observation. */
 export const OBSERVATION_TOOLS = Object.freeze(
   new Set(['observe', 'read_text', 'scroll', 'search_text']),
 );
@@ -23,10 +19,6 @@ export function newSentinel(epoch) {
   return pageSentinel(epoch, randomBytes(6).toString('hex'));
 }
 
-/**
- * @param {{ createSdkMcpServer: Function, tool: Function }} sdk
- * @param {{ epoch: number, sentinel: string, now?: () => number }} options
- */
 export function createBrowserGateway(
   sdk,
   { epoch, sentinel, now = () => Date.now() },

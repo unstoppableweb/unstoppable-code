@@ -35,10 +35,8 @@ export interface ChatTarget {
   chatId: string;
 }
 
-/** The main owners App Advisor's pipeline actions use (CAN-6001). */
 export interface AdvisorPipelineActionHost {
   loadExecution(executionId: string): Promise<ExecutionState | null>;
-  /** The report or plan, only from the path the state records and inside its allowed directories. */
   readArtifact(
     state: ExecutionState,
     artifact: { kind: 'report'; format?: 'text' | 'json' } | { kind: 'plan' },
@@ -46,9 +44,7 @@ export interface AdvisorPipelineActionHost {
   statFile(
     filePath: string,
   ): Promise<{ sizeBytes: number; modifiedAtMs: number } | null>;
-  /** Reruns the execution from the start through main's pipeline handlers. */
   rerun(executionId: string): Promise<AppAdvisorJson>;
-  /** The worktree's stored chat tabs, with its stored active tab. */
   readTabs(
     projectId: string,
     worktreeId: string,
@@ -56,13 +52,9 @@ export interface AdvisorPipelineActionHost {
     activeTabId?: string;
     tabs: ReadonlyArray<{ id: string; kind?: string }>;
   } | null>;
-  /** Sends to the chat through the owner behind worktree-chat.send_message. */
   sendToChat(target: ChatTarget, text: string): Promise<void>;
-  /** Best effort: shows the chat in the main window when its lease is live. */
   revealChat(target: ChatTarget): Promise<void>;
-  /** The failure debug prompt main builds for a failed execution. */
   debugPrompt(executionId: string): Promise<string>;
-  /** Creates an App Advisor work entry and chat that receives `text` first. */
   createAdvisorChat(request: {
     title: string;
     text: string;
@@ -71,7 +63,6 @@ export interface AdvisorPipelineActionHost {
 
 type Response = Omit<AppAdvisorActionResponse, 'requestId'>;
 
-/** The renderer dispatcher's read limits, which App Advisor answered with before. */
 const PIPELINE_CONTENT_DEFAULT_MAX_CHARS = 60_000;
 const PIPELINE_CONTENT_MAX_CHARS = 500_000;
 
@@ -183,7 +174,6 @@ async function run(
     }
     case 'pipeline.execution_start_over': {
       const rerun = await host.rerun(state.id);
-      // The rerun owner reports a refusal as success: false, never by throwing.
       if (!isRecord(rerun) || rerun.success !== true)
         return failure(
           'execution_failed',
@@ -208,7 +198,6 @@ async function run(
           return failure('invalid_target', 'Invalid chat id.');
         }
       }
-      // Only the path main read for this execution reaches the chat.
       const artifact = await host.readArtifact(
         state,
         report ? { kind: 'report' } : { kind: 'plan' },
@@ -273,13 +262,6 @@ async function run(
   }
 }
 
-/**
- * App Advisor's remaining pipeline actions in Electron main (CAN-6001). Each
- * reads only the execution main resolves by id: its report and plan come
- * from the paths its state records, inside its directories; a send names
- * only that path; start over reruns only that execution; a debug run's
- * prompt and title come only from it, in a new App Advisor chat.
- */
 export async function dispatchAdvisorPipelineAction(
   action: AdvisorPipelineAction,
   host: AdvisorPipelineActionHost,

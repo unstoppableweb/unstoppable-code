@@ -23,9 +23,6 @@
   ],
   "references": [
     {
-      "path": "../code-graph"
-    },
-    {
       "path": "../execution-engine"
     },
     {

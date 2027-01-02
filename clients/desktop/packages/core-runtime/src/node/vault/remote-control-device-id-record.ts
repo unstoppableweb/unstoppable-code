@@ -7,14 +7,11 @@ import type {
   MigrationSnapshotPort,
 } from './migration-ports';
 
-/** Electron's Remote Control key file, in the data root the daemon runs with (CAN-8407). */
 export const REMOTE_CONTROL_DEVICE_KEY_FILE = 'remote-control-identity.key';
-/** Electron's public record of that key: no private bytes. */
 export const REMOTE_CONTROL_DEVICE_ID_FILE = 'remote-control-identity.pub';
 const RECORD_MAX_BYTES = 1024;
 const RAW_PUBLIC_KEY = /^[A-Za-z0-9_-]{43}$/;
 
-/** Electron's device ID rule over a raw 32-byte Ed25519 public key. */
 export function remoteControlDeviceIdForPublicKey(
   raw: Uint8Array,
 ): string | null {
@@ -37,7 +34,6 @@ export function formatRemoteControlDeviceIdRecord(record: {
   })}\n`;
 }
 
-/** The record's device ID, only when it is exactly v1 and derives from its public key. */
 export function parseRemoteControlDeviceIdRecord(text: string): string | null {
   let parsed: unknown;
   try {
@@ -94,7 +90,6 @@ async function observeSource(
 ): Promise<MigrationObservation> {
   let before: Stats;
   try {
-    // Only presence: the key file is ciphertext the daemon never opens.
     if (!(await lstat(keyPath)).isFile()) return { kind: 'malformed' };
     before = await lstat(recordPath);
   } catch (error) {
@@ -141,11 +136,6 @@ async function observeSource(
   }
 }
 
-/**
- * One reading of the device key's source, as {@link createRemoteControlDeviceKeySnapshot}
- * observes it: the device ID in Electron's public record while the key file
- * exists. The Windows mirror family (CAN-5865) checks a seed against it.
- */
 export function observeRemoteControlDeviceKeySource(options: {
   readonly dataRoot: string;
 }): Promise<MigrationObservation> {
@@ -155,13 +145,6 @@ export function observeRemoteControlDeviceKeySource(options: {
   );
 }
 
-/**
- * The device key's source as the daemon sees it: its generation is the device
- * ID in Electron's public record. A forged or stale record fails closed: the
- * importer refuses a key that doesn't derive it. The daemon can't hold
- * Electron's writer queue, so `withGeneration` re-reads instead. `dataRoot` is
- * the daemon's own --data-root, which is already per flavor.
- */
 export function createRemoteControlDeviceKeySnapshot(options: {
   readonly dataRoot: string;
 }): MigrationSnapshotPort {

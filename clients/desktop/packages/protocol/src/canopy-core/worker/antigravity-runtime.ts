@@ -18,8 +18,6 @@ import {
   CanopyQueryRetryDirectiveSchema,
 } from '../errors';
 
-// Only the launching desktop peer holds this grant. The daemon chooses the
-// root and artifact. The peer generates a fresh opaque id for each waiter.
 export const ANTIGRAVITY_RUNTIME_GRANT =
   'worker.agent.antigravityRuntime' as const;
 const phase = z.enum(['downloading', 'verifying']);

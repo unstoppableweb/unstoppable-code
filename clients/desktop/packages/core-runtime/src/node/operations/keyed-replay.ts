@@ -4,16 +4,8 @@ import { CanopyOperationError } from '../../runtime/errors';
 import type { CanopyHandlerContext } from '../../runtime/types';
 import { KeyedOutcomes } from './keyed-outcomes';
 
-/** An operation family whose keyed writes share this replay contract. */
 export type KeyedReplayFamily = 'core.workEntry' | 'core.sidebar';
 
-/**
- * Keyed replay for a family's writes (CAN-4727), kept in memory for the
- * process lifetime: a same-key repeat with the same params gets the first
- * outcome, other params `<family>.idempotencyKeyReused`, and a repeat while
- * the first attempt runs `<family>.requestInProgress`. A failure before any
- * persisted change records nothing, so the same key runs again.
- */
 export class CoreKeyedReplay<T> {
   private readonly unrecorded = new WeakSet<object>();
   private readonly running = new Map<string, string>();

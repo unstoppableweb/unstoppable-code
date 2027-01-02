@@ -32,42 +32,14 @@ import { ProfileDigestsSection } from './ProfileDigestsSection';
 export interface MemberProfilePageProps {
   org: { id: string; name: string };
   member: MemberProfileHeader;
-  /** Whether the viewer clears the org's usage-stats role threshold. */
   viewerCanViewStats: boolean;
-  /**
-   * An owner with the transcript browser on: session rows link to their
-   * shared transcripts. Absent from older servers.
-   */
   viewerCanViewTranscripts?: boolean;
-  /**
-   * Non-null when the viewer may edit this profile's name/PFP, carrying which
-   * transport to use: `{ mode: 'self' }` for the viewer's own global identity,
-   * `{ mode: 'org-member', … }` for an admin editing this member's org-scoped
-   * override. `null` renders a read-only header.
-   */
   editContext: ProfileEditTarget | null;
-  /**
-   * Whether the contextual Digests tab is offered. Resolved server-side: the
-   * subject always gets it (behind the digest flag), and any other viewer gets
-   * it only when the subject has at least one READY digest featured for THIS
-   * organization — otherwise every profile in the org would grow an empty tab.
-   */
   showDigestsTab?: boolean;
-  /** The viewer is the profile subject. Drives headings and row links. */
   isOwnProfile?: boolean;
-  /**
-   * Server-derived from the request user agent. Mobile browsers cannot open
-   * the desktop app, so the own-profile data-sharing hint gives text guidance.
-   */
   mobileBrowser: boolean;
 }
 
-/**
- * Read-only member profile shell. One route with client-side tabs
- * (Overview / Runs / Plans / Pipelines) sharing a single member resolution;
- * the active tab lives in `?tab=` for deep-linkability. Each tab fetches its
- * own data lazily so a slow section never blocks the others.
- */
 export function MemberProfilePage({
   org,
   member,
@@ -85,26 +57,15 @@ export function MemberProfilePage({
   const requestedTab: ProfileTab = isProfileTab(tabParam)
     ? tabParam
     : 'overview';
-  // `?tab=digests` on a profile without the tab falls back to Overview rather
-  // than rendering a pane whose fetch is guaranteed to 404. Visibility can go
-  // stale between renders (another member unfeaturing their last digest), so a
-  // shared deep link outliving the feature is a normal case, not an edge one.
   const activeTab: ProfileTab =
     requestedTab === 'digests' && !showDigestsTab ? 'overview' : requestedTab;
 
-  // Converge the URL on what was actually rendered. Without this the address
-  // bar keeps `?tab=digests` while Overview is showing, so `aria-current`
-  // disagrees with the URL, and a refresh or a re-share carries the dead param
-  // forward indefinitely. `replace` rather than `push` so the fallback does not
-  // add a history entry the Back button would bounce off.
   useEffect(() => {
     if (requestedTab === 'digests' && !showDigestsTab) {
       router.replace(pathname);
     }
   }, [requestedTab, showDigestsTab, router, pathname]);
 
-  // The subject as an OrganizationMember so the activity feed can resolve the
-  // actor avatar (all items on this profile are authored by this member).
   const subject = useMemo<OrganizationMember>(
     () => ({
       id: member.id,
@@ -117,8 +78,6 @@ export function MemberProfilePage({
     [member.id, member.name, member.email, member.image, member.role],
   );
 
-  // CAN-3383: only the viewer's own profile may explain missing work, and
-  // never another member's.
   const showSharingHint = isOwnProfile;
   const viewerSharing = useViewerDataSharing(
     showSharingHint ? org.id : null,
@@ -134,8 +93,6 @@ export function MemberProfilePage({
   );
 
   return (
-    // The shared settings column, wide because a member's profile holds
-    // activity charts; the back link leads the page in place of a header.
     <SettingsPageColumn width="wide">
       <div className="flex flex-col gap-6" data-testid="member-profile-page">
         <ProfileBackLink orgId={org.id} orgName={org.name} />

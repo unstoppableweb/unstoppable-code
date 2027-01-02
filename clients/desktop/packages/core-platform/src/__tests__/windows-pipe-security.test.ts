@@ -67,11 +67,6 @@ import {
 import { createPublishedDaemonCleanup } from './fixtures/published-daemon-cleanup';
 import { ownProber, type ProberExit } from './fixtures/prober-completion';
 
-// Native Windows evidence for the pipe-security addon. Off Windows nothing
-// runs. On Windows, missing prerequisites skip with a visible reason unless
-// CANOPY_PIPE_SECURITY_ACCEPTANCE=1, where they fail: the acceptance job must
-// never pass on skipped evidence. Credentials are never printed.
-
 const windows = process.platform === 'win32';
 const acceptance = process.env.CANOPY_PIPE_SECURITY_ACCEPTANCE === '1';
 const ADDON =
@@ -83,11 +78,9 @@ const ADDON =
 const PROBER = path.join(__dirname, 'fixtures', 'windows-pipe-prober.ps1');
 const PROBE_USER = process.env.CANOPY_PIPE_PROBE_USER ?? '';
 const PROBE_PASSWORD = process.env.CANOPY_PIPE_PROBE_PASSWORD ?? '';
-// Empty counts as unset so an unresolved CI expression cannot redirect into the checkout.
 const ownedFixtureRoot = process.env.CANOPY_PIPE_FIXTURE_ROOT || undefined;
 const fixtureRoot = ownedFixtureRoot ?? tmpdir();
 const evidencePath = process.env.CANOPY_PIPE_NATIVE_EVIDENCE;
-// Opt-in CI cleanup rehearsal; adds one case that fails on purpose.
 const rehearsal = acceptance ? process.env.CANOPY_PIPE_REHEARSAL : undefined;
 const evidence: Record<string, unknown> = {
   ...(acceptance && windows
@@ -167,17 +160,14 @@ function recordEvidence(key: string, value: unknown): void {
     writeFileSync(evidencePath, JSON.stringify(evidence));
   } catch (error) {
     evidenceWriteFailed = true;
-    // Never leave a previously passing receipt after a failed invalidation.
     try {
       rmSync(evidencePath, { force: true });
     } finally {
-      // Late reporters outlive Jest's hooks; a caught error must not pass the stage.
       if (evidenceFinalized) process.exit(1);
     }
     throw error;
   }
 }
-// Persist only fields produced by the credential-free native prober.
 function recordProbe(key: string, raw: string): void {
   const report: unknown = JSON.parse(raw);
   if (!isRecord(report)) throw new Error('Malformed native evidence');
@@ -200,7 +190,6 @@ function recordProbe(key: string, raw: string): void {
 }
 const OWNER_PIPE_ACCESS = 0x0012019f;
 const ERROR_ACCESS_DENIED = 5;
-// Expected while the name is unbound, busy, or mid-teardown.
 const BENIGN_LOOP_CODES = new Set(['5', '2', '231', '232', '233']);
 const ATTEMPTS = [
   'rw',
@@ -219,7 +208,6 @@ const credentialsMissing =
     ? null
     : 'CANOPY_PIPE_PROBE_USER and CANOPY_PIPE_PROBE_PASSWORD are not set';
 
-/** Runs, skips with a visible reason, or (under acceptance) fails on a missing prerequisite. */
 function suite(title: string, missing: string | null, body: () => void): void {
   if (!windows) {
     describe.skip(
@@ -240,7 +228,6 @@ function suite(title: string, missing: string | null, body: () => void): void {
     });
     return;
   }
-  // Jest prints no titles for a fully skipped file, so state the reason.
   process.stdout.write(`${title}: skipped because ${missing}.\n`);
   describe.skip(`${title} (skipped: ${missing})`, body);
 }
@@ -365,8 +352,6 @@ async function bindListener(
 > {
   const { value: listener, release } = await scope.acquire(
     async () => {
-      // Back-to-back rebinds: the last handle of the previous instance may still
-      // be closing on the client side when close() resolves.
       for (let attempt = 0; ; attempt += 1) {
         const result = await port.bind(address);
         if (result.kind === 'bound') {
@@ -471,7 +456,6 @@ suite('Windows named-pipe security addon', addonMissing, () => {
     const address = uniqueAddress();
     expect(await port.probe(address)).toEqual({ state: 'absent' });
     const listener = await bindListener(port, address);
-    // Connects before connections() is called; it must still be delivered.
     const early = client(address.path);
     await connected(early);
     const incoming = listener.connections()[Symbol.asyncIterator]();
@@ -515,7 +499,6 @@ suite('Windows named-pipe security addon', addonMissing, () => {
       30_000,
       'the excess clients to close',
     );
-    // Let any further (wrong) admissions or closes settle before counting.
     await delay(500);
     const kept = clients.length - closedCount();
     expect(kept).toBeLessThanOrEqual(32);
@@ -544,14 +527,12 @@ suite('Windows named-pipe security addon', addonMissing, () => {
       if (typeof text !== 'string') throw new Error('Receipt is not text.');
       const user = security.userSid();
       expect(typeof user).toBe('string');
-      // Arrays in toMatchObject must match in length: exactly one ACE.
       expect(JSON.parse(text)).toMatchObject({
         user,
         owner: user,
         protected: true,
         aces: [{ type: 0, flags: 0, mask: OWNER_PIPE_ACCESS, sid: user }],
       });
-      // The name is held: a second first instance is refused.
       expect(security.createServer(pipePath)).toBeNull();
     } finally {
       security.close(server);
@@ -564,7 +545,6 @@ suite('Windows named-pipe security addon', addonMissing, () => {
     await bindListener(port, address);
     expect(await port.bind(address)).toEqual({ kind: 'in-use' });
     const squatter = defaultNodeServer();
-    // Node's errors come from another realm under Jest; assert presence, not class.
     expect(await listen(squatter, address.path)).not.toBeNull();
     expect(squatter.listening).toBe(false);
 
@@ -632,7 +612,6 @@ suite('Windows named-pipe security addon', addonMissing, () => {
       path: descriptor.endpoint.path,
     };
     const token = await readFile(descriptor.tokenRef, 'utf8');
-    // Built the way a client reads the descriptor: pipe path, token file, root hash.
     const endpoint = (secret: string): CanopyClientEndpoint => ({
       kind: 'pipe',
       path: descriptor.endpoint.path,
@@ -695,7 +674,6 @@ type Kernel = CanopyRuntime<
   >
 >;
 
-/** Minimal kernel, as in control-plane.test.ts: runtime queries plus one instruction. */
 async function startedKernel(
   scope: FixtureCleanup,
   files?: FixtureRelease,
@@ -732,14 +710,11 @@ async function startedKernel(
   });
 }
 
-// ---- Second-user evidence -------------------------------------------------
-
 interface Prober {
   readonly done: Promise<ProberExit>;
   exited(): boolean;
 }
 
-/** Inputs go through the environment only; output is redacted before use. */
 function startProber(
   env: Readonly<Record<string, string>>,
   timeoutMs: number,
@@ -873,16 +848,10 @@ suite(
         read: ERROR_ACCESS_DENIED,
         createInstance: ERROR_ACCESS_DENIED,
       });
-      // Pairs name each attempt in a failure; 0 would mean it succeeded.
       for (const name of ATTEMPTS)
         expect([name, results[name]]).not.toEqual([name, 0]);
     }, 60_000);
 
-    // The positive control shows a default-DACL pipe is readable by the second
-    // user, so a loop hammering opens would observe any instant where one of
-    // our instances (first or later) existed with a default descriptor. Zero
-    // successes across 15 create/close cycles and 32 new instances is evidence
-    // that the owner-only descriptor applies from creation, with no window.
     it('churn: a second user hammering opens never gets in across rebinds and new instances', async () => {
       requireControl();
       const { scratch, files } = await scratchDirectory('pipe-churn-');
@@ -935,7 +904,6 @@ suite(
       const unexpected = Object.keys(codes).filter(
         (code) => !BENIGN_LOOP_CODES.has(code),
       );
-      // The security assertion comes first so no other check can mask it.
       if (successes !== 0)
         throw new Error(
           `The second user opened the pipe ${successes} time(s); unexpected codes: ${unexpected.join(', ') || 'none'}. ${raw}`,
@@ -958,8 +926,6 @@ suite(
   },
 );
 
-// Source-fixture Lane J: the shared kits use the production platform-stream
-// adapter, not a second handshake implementation or the packaged daemon host.
 const AUTH = { secret: 'secured-pipe-fixture', dataRootHash: '0'.repeat(64) };
 async function framedClient(
   scope: FixtureCleanup,
@@ -1016,7 +982,6 @@ async function pipePair(
       await listener.close();
       await acceptor.done;
     });
-    // Authentication failures reject here, not at the authenticated-only callback.
     const opened = await framedClient(scope, listener.address.path, options);
     return { ...opened, server: await server.promise };
   });
@@ -1085,8 +1050,6 @@ async function pipeControlPlane(): Promise<CanopyChannelConformanceInstance> {
   });
 }
 
-// Registration is checked even off Windows; missing prerequisites cannot turn
-// a required case into a passing placeholder in an acceptance run.
 const registration = pipeConformanceRegistration(
   (title, body) => suite(title, addonMissing, body),
   (title, body) => {
@@ -1136,14 +1099,11 @@ runCanopyChannelConformance({
 });
 registration.complete();
 
-// Rehearsals are deliberately registered after the complete normal inventory.
 if (rehearsal === 'test-failure' || rehearsal === 'cancellation')
   suite(
     'Windows named-pipe cleanup rehearsal',
     addonMissing ?? credentialsMissing,
     () => {
-      // Fails, or holds up to 8 minutes for a GitHub cancellation, while a
-      // second-user prober runs, so the job's fixture cleanup meets live state.
       if (rehearsal === 'test-failure' || rehearsal === 'cancellation')
         it(`rehearsal: ${rehearsal} while a second-user prober runs`, async () => {
           requireControl();

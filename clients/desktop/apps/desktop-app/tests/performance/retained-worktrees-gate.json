@@ -24,13 +24,13 @@
     }
   ],
   "matched": {
-    "$comment": "CAN-7148, decision 2 approved by Mike on 2026-11-17: a change to a path in pathsFile passes only if a matched before/after run at the 170 tier is not REGRESSED in any signal. Inconclusive passes. gate 'report' is the rollback: it judges and never fails. The effect floors are first estimates; revisit them with the develop baseline.",
+    "$comment": "CAN-7148, decision 2 approved by Mike on 2026-11-17: a change to a path in pathsFile passes only if a matched before/after run at the 170 tier is not REGRESSED in any signal. Inconclusive passes. gate 'report' is the rollback: it judges and never fails. The effect floors are first estimates; revisit them with the develop baseline. Temporary blitz setting approved by Nick 2026-12-21, CAN-7148 owner to confirm; revert or keep after the cutover.",
     "gate": "block",
     "pathsFile": ".github/filters/workspace-state.yml",
     "profile": "stress",
     "retainedWorktrees": 170,
     "repeat": 5,
-    "warmup": 1,
+    "warmup": 0,
     "alpha": 0.05,
     "minEffectPercent": 10,
     "signals": [

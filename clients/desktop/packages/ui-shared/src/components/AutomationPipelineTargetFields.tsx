@@ -5,13 +5,8 @@ import { Notice, NoticeButton } from '../primitives/Notice';
 import { TRY_AGAIN_LABEL } from '../primitives/useRetry';
 import { Select, type SelectOption, FieldError } from '../primitives/Field';
 
-/**
- * Where a pipeline automation on a project runs. A pipeline with no project
- * has no "Run in" choice, so `global` is not one of these.
- */
 export type AutomationPipelineRunIn = 'new_worktree' | 'task' | 'project';
 
-/** `code` covers single- and multi-repo projects. */
 export type AutomationPipelineProjectKind = 'code' | 'cowork';
 
 export interface AutomationPipelineTaskOption {
@@ -19,11 +14,9 @@ export interface AutomationPipelineTaskOption {
   readonly label: string;
 }
 
-/** The host's task listing for the selected project. */
 export type AutomationPipelineTaskList =
   | { readonly status: 'loading' }
   | { readonly status: 'error' }
-  /** The host cannot list tasks here; `message` says why. */
   | { readonly status: 'unavailable'; readonly message: string }
   | {
       readonly status: 'ready';
@@ -35,7 +28,6 @@ export const AUTOMATION_PIPELINE_PROJECT_FOLDER_HELPER =
 export const AUTOMATION_PIPELINE_TASK_LOADING = 'Loading tasks…';
 export const AUTOMATION_PIPELINE_TASK_LOAD_ERROR =
   'Couldn’t load tasks. Try again.';
-/** The same failure beside its own Try again button. */
 export const AUTOMATION_PIPELINE_TASK_LOAD_ERROR_BESIDE_RETRY =
   'Couldn’t load tasks.';
 export const AUTOMATION_PIPELINE_TASK_STALE =
@@ -43,7 +35,6 @@ export const AUTOMATION_PIPELINE_TASK_STALE =
 
 const UNAVAILABLE_TASK_LABEL = 'Unavailable task';
 
-/** The "Run in" choices a project kind offers, in display order. */
 export function automationPipelineRunInOptions(
   projectKind: AutomationPipelineProjectKind,
 ): ReadonlyArray<{ value: AutomationPipelineRunIn; label: string }> {
@@ -59,10 +50,6 @@ export function automationPipelineRunInOptions(
       ];
 }
 
-/**
- * Whether a selected task is missing from a loaded listing. A stale task
- * stays selected so the user sees what to correct; nothing picks another.
- */
 export function isAutomationPipelineTaskStale(
   taskId: string,
   tasks: AutomationPipelineTaskList,
@@ -76,22 +63,14 @@ export function isAutomationPipelineTaskStale(
 
 export interface AutomationPipelineTaskFieldProps {
   readonly projectKind: AutomationPipelineProjectKind;
-  /** '' while no task is chosen. */
   readonly taskId: string;
   readonly tasks: AutomationPipelineTaskList;
   readonly onTaskChange: (taskId: string) => void;
-  /** Reloads the task listing after an error. */
   readonly onRetryTasks?: () => void;
   readonly disabled?: boolean;
-  /** Prefix for test ids, such as `automations-form`. */
   readonly testIdPrefix: string;
 }
 
-/**
- * The existing task a pipeline automation runs in, with loading, error,
- * unavailable, and stale-selection states. Mounted alone where the
- * destination kind is fixed, such as installing a shared automation.
- */
 export function AutomationPipelineTaskField({
   projectKind,
   taskId,
@@ -190,11 +169,6 @@ export interface AutomationPipelineTargetFieldsProps extends AutomationPipelineT
   readonly onChange: (next: AutomationPipelineRunIn) => void;
 }
 
-/**
- * "Run in" choice and task picker for a pipeline automation on a project.
- * Pure display: hosts supply the project kind, the task listing and its
- * state, and the callbacks. Validation and authorization stay with the host.
- */
 export function AutomationPipelineTargetFields({
   value,
   onChange,

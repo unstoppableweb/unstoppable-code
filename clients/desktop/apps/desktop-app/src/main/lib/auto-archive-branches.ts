@@ -13,7 +13,6 @@ import { readEffectiveWorkspaceConfig } from './workspace-source';
 
 export interface AutoArchiveBranchPin {
   repoId: string;
-  /** Null pins detached HEAD. Undefined means Git metadata could not be read. */
   branchName: string | null | undefined;
 }
 
@@ -34,8 +33,6 @@ export async function readAutoArchiveBranches(
     checkout: string,
     referenceRepoPath: string,
   ): Promise<void> => {
-    // Missing and files-only checkouts still go through archive's existing
-    // recovery admission. Git must never discover an enclosing checkout here.
     const dotGit = join(checkout, '.git');
     const entry = await lstat(dotGit).catch((error: unknown) => {
       if (

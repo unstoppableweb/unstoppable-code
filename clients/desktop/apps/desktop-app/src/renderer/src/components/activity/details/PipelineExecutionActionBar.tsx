@@ -1,4 +1,3 @@
-import { ORCHESTRATOR_LABEL } from '@canopy/protocol';
 import type { JSX, ReactNode } from 'react';
 import type { AppAdvisorWatcherSummary } from '@canopy/desktop-shared/types';
 import type {
@@ -23,22 +22,8 @@ import { isPipelineExecutionActiveStatus } from '../utils';
 import type { PipelineExecutionActions } from '../usePipelineExecutionActions';
 import type { PipelineDetailDestination } from './pipelineDetailTypes';
 import { Surface, Button } from '@canopy/ui-shared/components';
+import { OrchestratorNamedControl } from '@canopy/ui-app/workflows';
 
-/**
- * Live run actions above the detail body: watchers, retry, start over,
- * debug, plan and report follow-ups, and cancel. Every command goes through
- * the shared execution-action controller for the run shown. Opening another
- * surface reports it through `onNavigatedAway`; closing is the host's call.
- * A host that shows the report inline handles View Report itself
- * (`onViewReport`), so it neither opens the dialog nor navigates away.
- * Archived runs never render this bar.
- *
- * `leading` is a full-height cell before the actions (a panel's job-list
- * toggle). With it, the bar always renders so the cell keeps its place, and
- * the actions wrap beside it at narrow widths. The leading cell draws its own
- * share of the bar's bottom rule, so a hover target it owns reaches the edge
- * of the content below with no gap.
- */
 export function PipelineExecutionActionBar({
   executionId,
   state,
@@ -55,11 +40,6 @@ export function PipelineExecutionActionBar({
   actions: PipelineExecutionActions;
   watchers: AppAdvisorWatcherSummary[];
   onNavigatedAway?: (destination: PipelineDetailDestination) => void;
-  /**
-   * Shows the report in place of opening the report dialog. Hosts that
-   * render the report inline (a panel's Summary) supply it; without it,
-   * View Report opens the dialog through the controller.
-   */
   onViewReport?: () => void;
   leading?: ReactNode;
 }): JSX.Element | null {
@@ -86,8 +66,6 @@ export function PipelineExecutionActionBar({
     canReportFollowUp ||
     cancelVisible;
   const hasWatcherIndicator = watchers.length > 0;
-  // Watchers count as a reason to render the bar so the watcher icon has a
-  // stable far-left anchor even on watched executions with no other actions.
   if (!hasFollowUpActions && !hasWatcherIndicator && leading === undefined) {
     return null;
   }
@@ -95,8 +73,6 @@ export function PipelineExecutionActionBar({
   const content = (
     <>
       {hasWatcherIndicator && (
-        // Watcher indicator stays anchored far-left; `mr-auto` pushes the
-        // follow-up action buttons to the right.
         <div className="mr-auto">
           <WatcherManagementButton
             watchers={watchers}
@@ -131,20 +107,26 @@ export function PipelineExecutionActionBar({
         </Button>
       )}
       {debugVisible && (
-        <Button
-          size="compact"
-          data-testid={`pipeline-detail-debug-failure-${executionId}`}
-          aria-label={`Debug failed workflow with ${ORCHESTRATOR_LABEL}`}
-          onClick={() => {
-            void actions.debugFailure(executionId).then((opened) => {
-              if (opened) onNavigatedAway?.('debug');
-            });
-          }}
-          disabled={actions.debuggingFailureId !== null}
-        >
-          <ChatIcon size="sm" />
-          {actions.debuggingFailureId === executionId ? 'Opening…' : 'Debug'}
-        </Button>
+        <OrchestratorNamedControl>
+          {(name) => (
+            <Button
+              size="compact"
+              data-testid={`pipeline-detail-debug-failure-${executionId}`}
+              aria-label={`Debug failed workflow with ${name}`}
+              onClick={() => {
+                void actions.debugFailure(executionId).then((opened) => {
+                  if (opened) onNavigatedAway?.('debug');
+                });
+              }}
+              disabled={actions.debuggingFailureId !== null}
+            >
+              <ChatIcon size="sm" />
+              {actions.debuggingFailureId === executionId
+                ? 'Opening…'
+                : 'Debug'}
+            </Button>
+          )}
+        </OrchestratorNamedControl>
       )}
       {canPlanFollowUp && (
         <div className="flex flex-wrap items-center gap-2">
@@ -244,8 +226,6 @@ export function PipelineExecutionActionBar({
       </Surface>
     );
   }
-  // The row's bottom rule is drawn by each cell rather than the row, so the
-  // leading cell owns the rule beneath it (see `leading`).
   return (
     <div
       className="flex shrink-0 items-stretch"

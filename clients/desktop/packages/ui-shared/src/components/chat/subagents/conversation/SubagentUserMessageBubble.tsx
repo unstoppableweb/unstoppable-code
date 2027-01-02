@@ -1,6 +1,7 @@
 import { REPLAY_BLOCK_CLASS } from '../../../../lib/replay-privacy';
 import type { JSX, ReactNode } from 'react';
 import type { AgentSentInfo } from '@canopy/protocol/remote-control/shell/external-agent-sender';
+import { TRANSCRIPT_PROSE_CLASS } from '../../../transcript-prose';
 import { UserBubble } from '../../../UserBubble';
 import { SteeringTitle } from '../../SteeringTitle';
 import {
@@ -17,7 +18,6 @@ export interface SubagentUserMessageBubbleProps {
   readonly receivingContext?: AgentSentReceivingContext;
 }
 
-/** An ordinary user message, titled Steering after a run picks it up. */
 export function SubagentUserMessageBubble({
   children,
   copyText,
@@ -47,7 +47,9 @@ export function SubagentUserMessageBubble({
             ) : undefined
           }
         >
-          <div className={`${REPLAY_BLOCK_CLASS} text-s`}>{children}</div>
+          <div className={`${REPLAY_BLOCK_CLASS} ${TRANSCRIPT_PROSE_CLASS}`}>
+            {children}
+          </div>
         </UserBubble>
       </div>
     </div>

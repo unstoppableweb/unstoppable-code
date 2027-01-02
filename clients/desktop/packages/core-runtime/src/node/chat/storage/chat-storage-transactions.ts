@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
+import { finalizeAdhocCopy } from './adhoc-copy-baseline';
 import {
   admitChatStorageWriter,
   type ChatStorageWriterAdmission,
@@ -6,12 +7,10 @@ import {
 import {
   copyFile,
   link,
-  mkdir,
+  mkdir as makeScratch,
   mkdtemp,
-  readdir,
-  rename,
-  rm,
-  stat,
+  rm as removeScratch,
+  stat as statScratch,
 } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
@@ -62,6 +61,16 @@ import {
 } from '../chat-storage-activity';
 import { iterateAsync, writeJsonValuesCooperatively } from './cooperative-json';
 import { fsyncDirectory } from './directory-sync';
+import {
+  assertPathConfined,
+  lstat,
+  mkdir,
+  readdir,
+  rename,
+  rm,
+  stat,
+} from './confined-fs';
+import { ChatScopePathEscapeError } from '../host/workspace/chat-scope-paths';
 import { isErrnoException, isRecord } from '../../type-guards';
 import {
   chatIndexRecord,
@@ -87,8 +96,8 @@ import {
 } from './chat-delta-journal/delegation-registry-store';
 import { delegationTranscriptPaths } from './transcript-stream-paths';
 
-/** Metadata only: maintenance scans the streams' rows in bounded slices. */
 export interface ChildArtifactSnapshot {
+  publication: string;
   identity: string;
   streams: readonly {
     target: TranscriptStreamRegistration['target'];
@@ -114,15 +123,7 @@ export interface ChatTranscriptWrite {
   messages?:
     | Iterable<PersistedChatMessage>
     | AsyncIterable<PersistedChatMessage>;
-  /**
-   * A `replace` keeps its last `activeTailCount` rows active. For `append`:
-   * absent uses the legacy sidecar-prefix append; explicit zero commits every
-   * payload row with an empty resulting active set; positive keeps the last
-   * `activeTailCount` rows as the complete resulting active set, in that order.
-   * In either complete-active-set append, preceding rows commit in payload order.
-   */
   activeTailCount?: number;
-  /** Record-level anchors persisted as JSON-safe [messageId, anchor] tuples. */
   anchors?: [string, ActiveRowAnchor][];
 }
 interface PreparedWrite {
@@ -132,12 +133,6 @@ interface PreparedWrite {
   count: number;
   sha256: string;
   activeTailCount?: number;
-  /**
-   * New append-with-active-suffix intent encoded as the old, known
-   * `active-replace` effect. Older transaction readers ignore this optional
-   * field and keep every payload row active; new readers split the payload
-   * into the committed append prefix and complete active suffix.
-   */
   appendCommittedCount?: number;
   anchors?: [string, ActiveRowAnchor][];
 }
@@ -158,24 +153,23 @@ function decodeAnchors(value: unknown): Map<string, ActiveRowAnchor> {
   return result.anchors;
 }
 
-/**
- * Payload bytes a commit may keep parsed between validating its payloads and
- * applying them, so each payload is read once. A payload beyond the budget is
- * not held in memory: it is read again for the admission checks of an
- * existing chat's append or active write, and again when it is applied.
- */
 const RETAINED_PAYLOAD_BYTES = 8 * 1024 * 1024;
 
-/** Validated payload rows by write index, kept for the rest of one commit. */
 type ValidatedPayloads = ReadonlyMap<number, readonly PersistedChatMessage[]>;
 type UncommittedIdsByWrite = ReadonlyMap<number, readonly string[]>;
 
 export interface ChatStorageTransactionsOptions extends ChatStorageWriterAdmission {
-  /** Overrides {@link RETAINED_PAYLOAD_BYTES}; tests use it to force rereads. */
   retainedPayloadBytes?: number;
+  readOnly?: boolean;
 }
 
-/** The entry of `chatId`, live or archived, if the indexes hold it. */
+export class ChatStorageUnsettledError extends Error {
+  public constructor() {
+    super('Chat storage has changes its writer has not applied yet');
+    this.name = 'ChatStorageUnsettledError';
+  }
+}
+
 function indexedTab(
   indexes: ChatStorageIndexes,
   chatId: string,
@@ -186,21 +180,17 @@ function indexedTab(
   );
 }
 
-/**
- * Copy-on-write: returns indexes whose entry for `chatId` carries
- * `descriptor`, sharing every untouched object with `indexes`, which is left
- * unchanged. Keys keep their positions, so the serialized bytes are those an
- * in-place assignment would produce.
- */
 export function withTranscriptDescriptor(
   indexes: ChatStorageIndexes,
   chatId: string,
   descriptor: TranscriptDescriptor,
+  creating = false,
 ): ChatStorageIndexes {
   const liveIndex = indexes.live.tabs.findIndex((tab) => tab.id === chatId);
   if (liveIndex !== -1) {
     const tabs = indexes.live.tabs.slice();
     tabs[liveIndex] = { ...tabs[liveIndex], transcript: descriptor };
+    if (creating) finalizeAdhocCopy(tabs[liveIndex]);
     return { ...indexes, live: { ...indexes.live, tabs } };
   }
   const archiveIndex = indexes.archive.archived.findIndex(
@@ -239,9 +229,6 @@ async function atomicValues(
       trailingSeparator: jsonl,
     });
     await preparePublish?.();
-    // Keep the authorization decision at the exact publication boundary. The
-    // callback is deliberately synchronous: no other approval transition can
-    // interleave between the check and starting the atomic rename.
     beforePublish?.();
     await rename(temporary, path);
     renamed = true;
@@ -249,13 +236,10 @@ async function atomicValues(
     onPublished?.();
     if (syncParent) await fsyncDirectory(dirname(path));
   } finally {
-    // After the rename the temporary path no longer exists; removing it again
-    // only cost a failed lstat and an ENOENT error on every commit.
     if (!renamed) await rm(temporary, { force: true });
   }
 }
 
-/** Publish a synced index file; the caller syncs their shared parent once. */
 async function atomicIndex(
   scope: ChatScopeSealing,
   path: string,
@@ -277,8 +261,6 @@ async function atomicIndex(
 function assertIndexes(
   indexes: unknown,
 ): asserts indexes is ChatStorageIndexes {
-  // New chat descriptors are filled from the prepared transcript during
-  // apply; validate that final format with the disk contract after apply.
   assertChatStorageIndexes(indexes, {
     allowPendingTranscriptDescriptors: true,
   });
@@ -308,7 +290,6 @@ function isPreparedWrite(value: unknown): value is PreparedWrite {
   );
 }
 
-/** The active suffix length of an append effect, including its WAL encoding. */
 function appendActiveTailCount(write: PreparedWrite): number {
   if (write.appendCommittedCount !== undefined)
     return write.count - write.appendCommittedCount;
@@ -319,14 +300,6 @@ function isSemanticAppend(write: PreparedWrite): boolean {
   return write.kind === 'append' || write.appendCommittedCount !== undefined;
 }
 
-/**
- * A complete-active-set append (including an explicitly empty suffix) cannot
- * use the legacy WAL `append`: older readers require physical sidecar order
- * and reject a positive `activeTailCount` on that kind. Encode it as the already
- * known `active-replace` effect and retain its semantic split in an ignored
- * extension. This bounded payload is safe on downgrade: the old effect keeps
- * all rows active instead of losing any append rows.
- */
 function normalizeAppendActiveTails(pending: PendingCommit): PendingCommit {
   const writes: PreparedWrite[] = pending.writes.map((write) => {
     if (write.kind !== 'append' || write.activeTailCount === undefined)
@@ -345,11 +318,6 @@ function normalizeAppendActiveTails(pending: PendingCommit): PendingCommit {
     : pending;
 }
 
-/**
- * One metadata-only write-ahead record selects synced per-chat payloads. Its
- * atomic replacement avoids partial WAL tails. Recovery finishes all effects
- * before exposing new indexes; payloads remain until every index is synced.
- */
 export class ChatStorageTransactions {
   public readonly transcripts: ChatTranscriptLog;
   private readonly journalPath: string;
@@ -357,26 +325,39 @@ export class ChatStorageTransactions {
   private readonly journalRecord: ChatScopeRecord;
   private readonly retainedPayloadBytes: number;
   private readonly admission: ChatStorageWriterAdmission;
+  private readonly readOnly: boolean;
   private deltaJournalClear?: () => boolean;
-  /** Registered format-4 children share their parent chat's artifact owner. */
   public async childArtifactSnapshot(
     chatId: string,
+    previous?: ChildArtifactSnapshot,
   ): Promise<ChildArtifactSnapshot> {
     if ((await this.store.format()) !== 'v4')
-      return { identity: 'no-child-streams', streams: [], identityInputs: [] };
+      return {
+        publication: 'no-child-streams',
+        identity: 'no-child-streams',
+        streams: [],
+        identityInputs: [],
+      };
     const root = join(this.store.directory, 'transcripts');
     const catalog = await loadStreamCatalog(root);
     const parent = catalog.parents[chatId];
+    const registryDigest = await registrySnapshotDigest(root, chatId);
+    const publication = JSON.stringify([
+      catalog.checkpointRevision,
+      parent?.registrySha256 ?? null,
+      registryDigest,
+    ]);
+    if (previous?.publication === publication) return previous;
     if (!parent) {
-      const digest = await registrySnapshotDigest(root, chatId);
       return {
-        identity: `${catalog.checkpointRevision}:no-parent:${digest}`,
+        publication,
+        identity: `${catalog.checkpointRevision}:no-parent:${registryDigest}`,
         streams: [],
         identityInputs: [
           {
             streamKey: 'delegation-result-registry',
             streamRevision: 0,
-            committedSha256: digest,
+            committedSha256: registryDigest,
             committedByteLength: 0,
           },
         ],
@@ -416,7 +397,6 @@ export class ChatStorageTransactions {
         committedByteLength: descriptor.committedByteLength,
       });
     }
-    const registryDigest = await registrySnapshotDigest(root, chatId);
     identities.push(registryDigest);
     identityInputs.push({
       streamKey: 'delegation-result-registry',
@@ -425,6 +405,7 @@ export class ChatStorageTransactions {
       committedByteLength: 0,
     });
     return {
+      publication,
       identity: createHash('sha256')
         .update(identities.join('\n'))
         .digest('hex'),
@@ -433,10 +414,6 @@ export class ChatStorageTransactions {
     };
   }
 
-  /**
-   * Result-registry and descriptor answer references are canonical roots
-   * even when no row contains them. Nulls charge records without answers.
-   */
   public async *registryAnswerReferences(
     chatId: string,
   ): AsyncGenerator<PersistedToolOutputReference | null> {
@@ -464,7 +441,6 @@ export class ChatStorageTransactions {
     }
   }
 
-  /** A read-only child store for bounded maintenance slices. */
   public childArtifactStore(
     target: TranscriptStreamRegistration['target'],
   ): TranscriptStreamStore {
@@ -485,10 +461,11 @@ export class ChatStorageTransactions {
     ) => Promise<void> = (): Promise<void> => Promise.resolve(),
     options: ChatStorageTransactionsOptions = {},
   ) {
+    this.readOnly = options.readOnly === true;
     this.transcripts = new ChatTranscriptLog(
       join(store.directory, 'transcripts'),
       undefined,
-      { sealing: store.sealing },
+      { sealing: store.sealing, readOnly: this.readOnly },
     );
     this.journalPath = join(store.directory, 'metadata-journal.jsonl');
     this.sealing = store.sealing;
@@ -508,30 +485,16 @@ export class ChatStorageTransactions {
     };
   }
 
-  /**
-   * A delta-journal scope's records may reference any artifact. Its owner
-   * reports whether the journal holds none after the last checkpoint; only
-   * then do the files hold every reference.
-   */
   public setDeltaJournalClear(clear: (() => boolean) | undefined): void {
     this.deltaJournalClear = clear;
   }
 
-  /**
-   * A maintenance deletion is forbidden while durable replay is pending. A
-   * delta-journal scope authorizes one only while its owner reports an empty
-   * journal, right after a checkpoint; otherwise never.
-   */
   public async journalIsClear(): Promise<boolean> {
     return (
       (await isChatScopeRecordEmpty(this.journalRecord, this.journalPath)) &&
       (!(await this.store.journalFile()) || this.deltaJournalClear?.() === true)
     );
   }
-  /**
-   * The field mode of the manifest this transaction selected; read inside
-   * the serialized scope transaction, never cached across it.
-   */
   private async fieldMode(): Promise<TranscriptFieldMode> {
     return (await this.store.format()) === 'v4' ? 'format4' : 'legacy';
   }
@@ -557,11 +520,6 @@ export class ChatStorageTransactions {
       `${index}.jsonl`,
     );
   }
-  /**
-   * The row codec of one staged payload for a sealed scope, whose AAD names
-   * the payload file, `pending-transcripts/<txId>/<index>.jsonl`, and each
-   * row's offset in it. `undefined` for every other scope.
-   */
   private payloadCodec(
     transactionId: string,
     index: number,
@@ -574,7 +532,6 @@ export class ChatStorageTransactions {
       `pending-transcripts/${transactionId}/${index}.jsonl`,
     );
   }
-  /** Read and parse one staged payload from disk. */
   private async *readPayload(
     transactionId: string,
     index: number,
@@ -589,17 +546,14 @@ export class ChatStorageTransactions {
   }
   public async load(): Promise<ChatStorageIndexes> {
     return this.serial(async () => {
-      await this.recover();
+      if (!this.readOnly) await this.recover();
+      else if (!(await this.journalIsClear()))
+        throw new ChatStorageUnsettledError();
       const indexes = await this.store.indexes();
       await this.assertTranscriptExtents(indexes);
       return indexes;
     });
   }
-  /**
-   * Each index descriptor commits in the same transaction as its transcript
-   * bytes, so a log shorter than its descriptor is truncation, never history.
-   * A missing log stays a per-chat read error so unrelated chats remain usable.
-   */
   private async assertTranscriptExtents(
     indexes: ChatStorageIndexes,
   ): Promise<void> {
@@ -625,9 +579,6 @@ export class ChatStorageTransactions {
     }
   }
   private async recover(): Promise<void> {
-    // Admission refuses a delta-journal (version 3) scope with
-    // ChatStorageNewerFormatError: version 2 transactions never write into
-    // one (its journal writer does), so loading or committing fails closed.
     await this.store.migrate(
       () =>
         Promise.reject(
@@ -641,10 +592,8 @@ export class ChatStorageTransactions {
       this.journalPath,
     );
     if (!text.trim()) return;
-    // Rolling a pending record forward writes the scope (CAN-6995).
     await admitChatStorageWriter(this.store.directory, this.admission);
     const parsed: unknown = JSON.parse(text);
-    // The pending record carries the live, archive, and recovery indexes.
     recordChatStorageIndexParses(3);
     if (
       !isRecord(parsed) ||
@@ -681,8 +630,6 @@ export class ChatStorageTransactions {
           .map((write) => write.chatId),
       ),
     });
-    // Each atomic index rename can be on either side of this transaction.
-    // An independently restored stale WAL must never roll newer state back.
     for (const name of ['live-index.json', 'archive-index.json']) {
       const current: unknown = JSON.parse(
         await readChatScopeRecordText(
@@ -703,8 +650,6 @@ export class ChatStorageTransactions {
     const validated = await this.validatePrepared(pending);
     await this.validateAnchorProjections(pending, validated, new Map(), true);
     await this.apply(pending, validated);
-    // Older metadata-only commits staged an empty payload directory. Recover
-    // that legacy shape without adding a directory operation to new hot commits.
     if (pending.writes.length === 0)
       await rm(dirname(this.payloadPath(pending.transactionId, 0)), {
         recursive: true,
@@ -712,12 +657,6 @@ export class ChatStorageTransactions {
       });
   }
 
-  /**
-   * `created` collects artifact files this transaction publishes, including
-   * any the caller externalized while preparing its writes. A failure before
-   * the journal record publishes removes exactly those files; artifacts found
-   * already in place belong to earlier transactions and are never touched.
-   */
   public async commit(
     expectedRevision: number,
     next: ChatStorageIndexes,
@@ -728,13 +667,10 @@ export class ChatStorageTransactions {
     onPublished?: () => void,
     onJournalDurable?: () => void,
   ): Promise<ChatStorageIndexes> {
-    // Local diagnostics time the commit from queue admission; timing never
-    // changes what or when the transaction writes.
+    if (this.readOnly) throw new Error('Chat storage is read-only');
     const requestedAt = performance.now();
     return this.serial(async () => {
       const startedAt = performance.now();
-      // Before recovery or any write: the rows admit this process and it
-      // holds the scope's cross-process writer lock (CAN-6995).
       await admitChatStorageWriter(this.store.directory, this.admission);
       await this.recover();
       const current = await this.store.committedIndexSummary();
@@ -742,8 +678,6 @@ export class ChatStorageTransactions {
         throw new Error(
           `V2 revision conflict: expected ${expectedRevision}, current ${current.revision}`,
         );
-      // The commit never modifies `next`: publication applies transcript
-      // descriptors copy-on-write, so the caller's indexes need no clone.
       const indexes = next;
       assertIndexes(indexes);
       if (indexes.live.revision !== expectedRevision + 1)
@@ -763,7 +697,6 @@ export class ChatStorageTransactions {
       const transactionId = randomUUID();
       const directory = dirname(this.payloadPath(transactionId, 0));
       const hasPayloads = writes.length > 0;
-      // Metadata-only commits prepare no rows and need no manifest read.
       const fields: TranscriptFieldMode = hasPayloads
         ? await this.fieldMode()
         : 'legacy';
@@ -810,7 +743,6 @@ export class ChatStorageTransactions {
           const input:
             | Iterable<PersistedChatMessage>
             | AsyncIterable<PersistedChatMessage> = write.messages ?? [];
-          // Committed rows are final; active writes and an active suffix are open.
           const activeTailCount =
             write.kind === 'replace'
               ? (write.activeTailCount ?? 0)
@@ -841,8 +773,6 @@ export class ChatStorageTransactions {
               yield json;
             }
           })();
-          // The hash stays over each row's JSON; a sealed scope stores the
-          // rows sealed under the payload file's AAD.
           const bytes = await writeJsonValuesCooperatively(
             this.payloadPath(transactionId, index),
             codec ? sealTranscriptLines(codec, rows) : rows,
@@ -918,6 +848,7 @@ export class ChatStorageTransactions {
           activeSnapshots.messages,
           false,
         );
+        await this.assertTranscriptTargets(prepared);
         const journalPending = normalizeAppendActiveTails(pending);
         await atomicValues(
           this.journalRecord,
@@ -925,18 +856,13 @@ export class ChatStorageTransactions {
           [journalPending],
           true,
           () => {
-            // A directory-sync error after rename still leaves a journal that
-            // recovery can observe. Its referenced payloads must remain intact.
             published = true;
             onPublished?.();
           },
           preparePublish,
           beforePublish,
         );
-        // atomicValues completed fsyncDirectory(dirname(this.journalPath));
-        // durability of the journal rename is now confirmed before apply().
         onJournalDurable?.();
-        // The journal record carries the live, archive, and recovery indexes.
         recordChatStorageIndexSerializations(3);
         await this.checkpoint('journal');
         const committed = await this.apply(journalPending, validated, fields);
@@ -945,7 +871,6 @@ export class ChatStorageTransactions {
           durationMs: performance.now() - requestedAt,
           queueWaitMs: startedAt - requestedAt,
         });
-        // Nothing else holds `committed`: the store keeps only a summary.
         return committed;
       } finally {
         if (!published) {
@@ -957,6 +882,26 @@ export class ChatStorageTransactions {
     });
   }
 
+  private async assertTranscriptTargets(
+    writes: readonly PreparedWrite[],
+  ): Promise<void> {
+    const root = join(this.store.directory, 'transcripts');
+    for (const { chatId } of writes)
+      for (const name of [
+        `${chatId}.jsonl`,
+        `${chatId}.index.json`,
+        `${chatId}.turns.json`,
+        `${chatId}.active.json`,
+        join('message-index', chatId),
+      ])
+        try {
+          await lstat(join(root, name));
+        } catch (error) {
+          if (!(isErrnoException(error) && error.code === 'ENOENT'))
+            throw error;
+        }
+  }
+
   private async validateAdmission(
     pending: PendingCommit,
     validated: ValidatedPayloads,
@@ -966,9 +911,6 @@ export class ChatStorageTransactions {
       ReadonlyMap<string, ActiveRowAnchor>
     >,
   ): Promise<UncommittedIdsByWrite> {
-    // Admission checks run against the pre-transaction state. Recovery uses
-    // the committed payload and the log's idempotent replay, so these checks
-    // must not be repeated against a partially applied transaction.
     const uncommittedIds = new Map<number, readonly string[]>();
     for (const [index, write] of Array.from(pending.writes.entries())) {
       if (
@@ -1098,12 +1040,6 @@ export class ChatStorageTransactions {
     return { messages: snapshots, anchors };
   }
 
-  /**
-   * Freeze the current sidecar anchors into the prepared WAL payload before
-   * an ordered replacement can delete that sidecar. Only anchors whose rows
-   * survive as active rows (or whose append rows are being finalized) are
-   * encoded; an empty effective map keeps the legacy WAL shape byte-for-byte.
-   */
   private async capturePreparedAnchors(
     pending: PendingCommit,
     validated: ValidatedPayloads,
@@ -1118,7 +1054,6 @@ export class ChatStorageTransactions {
       for (const [id, anchor] of Array.from(explicit.get(index) ?? []))
         candidates.set(id, anchor);
       if (candidates.size === 0) continue;
-      // Reuse admission's membership results; finalized active rows carry no anchors.
       const eligibleIds = new Set(uncommittedIds.get(index) ?? []);
 
       const hasCompleteAppendSuffix =
@@ -1162,12 +1097,6 @@ export class ChatStorageTransactions {
     }
   }
 
-  /**
-   * Validate every persisted anchor projection before WAL publication or
-   * recovery effects. The message list passed to the log's read-only validator
-   * is a bounded context closure: anchored rows plus payload/active rows they
-   * reference, not a materialization of a potentially large transcript.
-   */
   private async validateAnchorProjections(
     pending: PendingCommit,
     validated: ValidatedPayloads,
@@ -1281,12 +1210,6 @@ export class ChatStorageTransactions {
     }
   }
 
-  /**
-   * Validate the complete closure before changing any canonical file. A
-   * commit passes the byte length of each payload it just wrote; rows of
-   * payloads within the retention budget are returned parsed, so admission
-   * and publication do not read them again.
-   */
   private async validatePrepared(
     pending: PendingCommit,
     payloadBytes?: readonly number[],
@@ -1353,7 +1276,6 @@ export class ChatStorageTransactions {
           message,
         ))
           await this.transcripts.artifacts.verify(write.chatId, reference);
-        // The closure covers tool output; visuals live on the logical blocks.
         const logical = await this.transcripts.artifacts.expandBlocks(
           write.chatId,
           message,
@@ -1385,19 +1307,12 @@ export class ChatStorageTransactions {
     return validated;
   }
 
-  /**
-   * Apply a durable transaction and return the published indexes. A commit
-   * passes the payloads it validated in this same serialized transaction,
-   * after they were synced; recovery validates what it finds on disk.
-   */
   private async apply(
     pending: PendingCommit,
     validated?: ValidatedPayloads,
     selected?: TranscriptFieldMode,
   ): Promise<ChatStorageIndexes> {
     if (!validated) await this.validatePrepared(pending);
-    // Payload rows were prepared before the record published: re-applying
-    // them (now or in recovery) verifies and never publishes.
     const fields: TranscriptFieldMode =
       (selected ?? (await this.fieldMode())) === 'format4'
         ? 'format4-verify'
@@ -1493,15 +1408,15 @@ export class ChatStorageTransactions {
           );
       }
       const descriptor = await this.transcripts.descriptor(write.chatId);
-      indexes = withTranscriptDescriptor(indexes, write.chatId, descriptor);
+      indexes = withTranscriptDescriptor(
+        indexes,
+        write.chatId,
+        descriptor,
+        write.create,
+      );
     }
-    // Transcript descriptors are final now. Validate the exact disk-read
-    // contract before any canonical index rename or journal clearance.
     assertChatStorageIndexes(indexes);
     await this.checkpoint('transcripts');
-    // The durable journal can replay any subset of these atomic renames. Each
-    // index file is synced before publication; one parent-directory sync then
-    // makes all three names durable before the journal is cleared.
     await atomicIndex(
       this.sealing,
       join(this.store.directory, 'live-index.json'),
@@ -1519,8 +1434,6 @@ export class ChatStorageTransactions {
     );
     await fsyncDirectory(this.store.directory);
     await this.store.recordPublishedIndexes(indexes);
-    // Re-open child delete fences only after canonical indexes are published,
-    // covering both direct commits and in-process journal recovery replays.
     for (const write of pending.writes)
       if (write.kind !== 'delete' && write.create)
         this.transcripts.childDeleteFence.restoreIfDeleted(write.chatId);
@@ -1549,6 +1462,7 @@ async function listOptionalDirectoryNames(
 }
 
 async function copyOptionalFile(source: string, target: string): Promise<void> {
+  await assertPathConfined(source);
   try {
     await copyFile(source, target);
   } catch (error) {
@@ -1561,6 +1475,7 @@ async function linkOrCopyOptionalFile(
   source: string,
   target: string,
 ): Promise<void> {
+  await assertPathConfined(source);
   try {
     await link(source, target);
   } catch (error) {
@@ -1581,12 +1496,13 @@ async function copyOptionalTree(
     if (isErrnoException(error) && error.code === 'ENOENT') return;
     throw error;
   }
-  await mkdir(target, { recursive: true });
+  await makeScratch(target, { recursive: true });
   for (const entry of entries) {
     const from = join(source, entry.name);
     const to = join(target, entry.name);
     if (entry.isDirectory()) await copyOptionalTree(from, to, copyEntry);
     else if (entry.isFile()) await copyEntry(from, to);
+    else if (entry.isSymbolicLink()) throw new ChatScopePathEscapeError();
   }
 }
 
@@ -1686,12 +1602,6 @@ async function parsePendingTransaction(
   return pending;
 }
 
-/**
- * Read-only view of an unapplied v2 transaction journal's committed indexes.
- * Takes no writer lock: if a writer selected `metadata-journal.jsonl` and
- * exited before `apply()` finished, callers can still observe the selected
- * chat and archive counts without opening a writer on the scope.
- */
 export async function readPendingTransactionIndexes(
   store: ChatStorageV2,
 ): Promise<ChatStorageIndexes | undefined> {
@@ -1704,15 +1614,6 @@ export interface PendingTransactionView {
   dispose(): Promise<void>;
 }
 
-/**
- * Read-only projection of an unapplied v2 `metadata-journal.jsonl` transaction
- * and its staged `pending-transcripts/<txId>` payloads. Metadata-only reads
- * (`chatIds` absent or empty) return the validated pending indexes directly
- * without touching scratch disk; selected chat reads materialize ONLY the
- * requested chats in a disposable scratch directory and stream replacement
- * payloads with bounded memory, never mutating the canonical scope or
- * acquiring a writer lock.
- */
 export async function openPendingTransactionView(
   store: ChatStorageV2,
   chatIds?: readonly string[],
@@ -1741,7 +1642,7 @@ export async function openPendingTransactionView(
   const scratch = await mkdtemp(join(tmpdir(), 'chat-v2-pending-'));
   try {
     const scratchRoot = join(scratch, 'transcripts');
-    await mkdir(scratchRoot, { recursive: true });
+    await makeScratch(scratchRoot, { recursive: true });
     const rootNames = await listOptionalDirectoryNames(canonicalRoot);
     const materialized = new Set<string>();
     for (const { write } of transcriptWrites) {
@@ -1812,7 +1713,7 @@ export async function openPendingTransactionView(
       }
       const transcriptPath = join(scratchRoot, `${write.chatId}.jsonl`);
       try {
-        await stat(transcriptPath);
+        await statScratch(transcriptPath);
       } catch (error) {
         if (
           !write.create ||
@@ -1883,7 +1784,12 @@ export async function openPendingTransactionView(
         }
       }
       const descriptor = await writable.descriptor(write.chatId);
-      indexes = withTranscriptDescriptor(indexes, write.chatId, descriptor);
+      indexes = withTranscriptDescriptor(
+        indexes,
+        write.chatId,
+        descriptor,
+        write.create,
+      );
     }
     assertChatStorageIndexes(indexes, {
       pendingTranscriptChatIds: new Set(
@@ -1901,11 +1807,13 @@ export async function openPendingTransactionView(
       transcript: (chatId) =>
         materialized.has(chatId) ? scratchLog : canonical,
       dispose: async () => {
-        await rm(scratch, { recursive: true, force: true });
+        await removeScratch(scratch, { recursive: true, force: true });
       },
     };
   } catch (error) {
-    await rm(scratch, { recursive: true, force: true }).catch(() => undefined);
+    await removeScratch(scratch, { recursive: true, force: true }).catch(
+      () => undefined,
+    );
     throw error;
   }
 }

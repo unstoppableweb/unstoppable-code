@@ -1,9 +1,3 @@
-/**
- * An agent's Slack interest terms over `slack-interest:list-terms` and
- * `slack-interest:remove-term` (CAN-9847), for the agent's Slack tab. The
- * requests carry only the agent and a listed term's text; replies are
- * validated against the protocol's schemas. Calls resolve and never reject.
- */
 import type {
   SlackInterestTermRemoveOutcome,
   SlackInterestTermsClient,
@@ -21,7 +15,6 @@ import {
 } from './channel-client';
 import { anyReply } from './decoders';
 
-/** The channel was refused: by this controller's list or by the host. */
 function isRefused(error: unknown): boolean {
   if (typeof error !== 'object' || error === null || !('code' in error))
     return false;
@@ -33,7 +26,6 @@ function isRefused(error: unknown): boolean {
 
 export function createChannelSlackInterestTermsClient(
   channels: ChannelClient,
-  /** Whether the computer serves the terms, at call time. */
   supported: () => boolean,
 ): SlackInterestTermsClient {
   return {

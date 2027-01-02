@@ -1,8 +1,8 @@
 import { BrowserWindow } from 'electron';
 import {
-  MemoryProjectIdSchema,
-  MemoryUuidSchema,
-} from '@canopy/protocol/memory-sync';
+  CloudProjectIdSchema,
+  LowercaseUuidSchema,
+} from '@canopy/protocol/project-identity';
 import {
   IPC_CHANNELS,
   type CloudProjectLinkOptions,
@@ -40,7 +40,7 @@ function parseLinkRequest(value: unknown): CloudProjectLinkRequest {
   if (isRecord(target) && target.kind === 'new')
     return { workspaceId, target: { kind: 'new' } };
   const projectId = isRecord(target)
-    ? MemoryProjectIdSchema.safeParse(target.projectId)
+    ? CloudProjectIdSchema.safeParse(target.projectId)
     : null;
   if (isRecord(target) && target.kind === 'existing' && projectId?.success)
     return {
@@ -51,24 +51,16 @@ function parseLinkRequest(value: unknown): CloudProjectLinkRequest {
 }
 
 function parseProjectId(value: unknown): string {
-  const parsed = MemoryProjectIdSchema.safeParse(value);
+  const parsed = CloudProjectIdSchema.safeParse(value);
   if (!parsed.success) throw new Error('Invalid cloud project id');
   return parsed.data;
 }
 
-/**
- * The request, or the selection it cannot set up: a repository list the
- * schema refuses is the user's to correct, so it comes back as
- * `invalid-selection` and the picker says so, rather than as a thrown error
- * the renderer can only report as a client failure (CAN-5192 round 6). A
- * malformed project id or destination is not a choice the picker offers, and
- * still throws.
- */
 function parseSetupRequest(
   value: unknown,
 ): { ok: true; request: CloudProjectSetupRequest } | { ok: false } {
   if (!isRecord(value)) throw new Error('Invalid cloud project setup request');
-  const repositoryIds = MemoryUuidSchema.array()
+  const repositoryIds = LowercaseUuidSchema.array()
     .min(1)
     .max(100)
     .safeParse(value.repositoryIds);
@@ -91,10 +83,6 @@ function parseSetupRequest(
   };
 }
 
-/**
- * Linking a local workspace to its cloud project identity (CAN-5190), and
- * setting a cloud project up on this device (CAN-5192).
- */
 export function registerCloudProjectsHandlers(): void {
   registerIpcHandler<[unknown], CloudProjectLinkOptions>(
     IPC_CHANNELS.cloudProjectsFindLink,

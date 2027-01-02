@@ -30,13 +30,6 @@ import {
   type W5WorkspaceManifestEditor,
 } from './ports';
 
-/**
- * The preset a Chat project's settings save gives its default plugins: the
- * default preset after the save, only when its plugins differ from the
- * stored default preset's (CAN-7661). Undefined leaves the defaults as they
- * are, so saving other settings keeps defaults set by hand or by "All
- * projects". Every writer of Cowork settings decides with this.
- */
 export function changedDefaultPreset(
   stored: Pick<CoworkWorkspaceSettings, 'defaultPresetId' | 'presets'>,
   next: Pick<CoworkWorkspaceSettings, 'defaultPresetId' | 'presets'>,
@@ -54,23 +47,6 @@ export function changedDefaultPreset(
     ? undefined
     : preset;
 }
-
-/*
- * The daemon's decision of `core.workspace.cowork.update` (CAN-4719, A28′(a);
- * CAN-9912): Cowork settings and their preset-derived `defaultPluginSelections`,
- * over the daemon's own W5 binding. Electron main's boundary
- * (`cowork-workspace-crud.ts` / `cowork-workspace-records.ts`) decides the same
- * manifest fields; this runs the decision in the daemon so main sends the
- * operation and the daemon reads, decides and commits `workspace.json`.
- *
- * With `workEntryBaseline` (revision 3, CAN-10387) the daemon also stamps the
- * Work Entry Auto Delete baseline on `work-entries.json` before deciding.
- * With `accountMcpRefs` (revision 4, CAN-10590) it resolves legacy account
- * refs in the incoming presets from the caller's account list, under the
- * reservation, so main no longer canonicalizes them. Legacy-chat
- * plugin-defaults normalization still runs in Electron main before the send:
- * no daemon operation writes those chats yet (CAN-7085).
- */
 
 const COWORK_FIELDS: ReadonlySet<string> = new Set([
   'createdAt',
@@ -95,7 +71,6 @@ export type W5CoworkSettingsRefusal =
   | 'configuration-unavailable'
   | 'activity-unavailable';
 
-/** A refusal before anything was written. */
 export class W5CoworkSettingsRefusedError extends Error {
   constructor(
     readonly reason: W5CoworkSettingsRefusal,
@@ -124,10 +99,6 @@ export interface W5CoworkSettingsPatch {
 export interface W5CoworkSettingsUpdateRequest extends W5BoundaryOptions {
   workspaceId: string;
   settings: W5CoworkSettingsPatch;
-  /**
-   * The account main is signed in as (CAN-10590): legacy account refs in the
-   * incoming presets are resolved from its list. Absent, none are.
-   */
   expectedCloudAccountId?: string;
 }
 
@@ -145,13 +116,10 @@ export interface W5CoworkSettingsIndexReader {
   }>;
 }
 
-/** The Work Entry stamp a save that turns Auto Delete on makes first. */
 export interface W5CoworkWorkEntryBaseline {
-  /** The stored manifest, read without a lock. */
   readManifest(
     workspaceId: string,
   ): Promise<{ authority: string; document?: Record<string, unknown> }>;
-  /** Stamps every Work Entry's `lastTouchedAt`, under the registry lock. */
   touchAll(workspaceId: string, touchedAt: string): Promise<void>;
 }
 
@@ -159,17 +127,10 @@ export interface W5CoworkSettingsCommandHost extends W5WorkspaceCommandHost<'cha
   index: W5CoworkSettingsIndexReader;
   manifest: W5WorkspaceManifestEditor;
   storage: { manifest: W5StorageTarget };
-  /**
-   * Normalizes a selected preset's plugin selections using the desktop read's
-   * normalizer; absent when the daemon was constructed without one, in which
-   * case a preset-derived plugin default write is refused as unavailable.
-   */
   normalizePluginSelections: (
     selections: ChatTabPluginSelections,
   ) => ChatTabPluginSelections;
-  /** Absent, nothing is stamped: the client stamps before sending. */
   workEntryBaseline?: W5CoworkWorkEntryBaseline;
-  /** Absent, incoming presets keep their legacy account refs (CAN-10590). */
   accountMcpRefs?: W5AccountMcpRefs;
 }
 
@@ -188,7 +149,6 @@ function isDayCount(value: unknown, minimum: number): boolean {
   );
 }
 
-/** Main's `admitSettings` rules for the A28′(a) Cowork settings fields. */
 function admitCoworkSettingsPatch(
   patch: W5CoworkSettingsPatch,
 ): W5CoworkSettingsPatch {
@@ -247,7 +207,6 @@ function admitCoworkSettingsPatch(
   };
 }
 
-/** Keeps unknown nested Cowork fields while dropping malformed known ones. */
 function preserveUnknownCoworkFields(
   rawCowork: Readonly<Record<string, unknown>> | undefined,
   normalized: CoworkWorkspaceSettings | undefined,
@@ -278,16 +237,10 @@ function isRefusal(error: unknown): boolean {
   return error instanceof W5CoworkSettingsRefusedError;
 }
 
-/** Main's `resolveAutoArchiveDays`: on for an in-range whole day count. */
 function autoDeleteOn(autoArchiveDays: unknown): boolean {
   return isDayCount(autoArchiveDays, 1);
 }
 
-/**
- * Stamps every Work Entry when the patch turns Auto Delete on against the
- * stored manifest, as main's `prepareCoworkSettingsDaemonSave` did. A manifest
- * that isn't a readable Cowork one stamps nothing: the decision refuses it.
- */
 async function stampAutoDeleteBaseline(
   baseline: W5CoworkWorkEntryBaseline,
   workspaceId: string,
@@ -315,7 +268,6 @@ async function stampAutoDeleteBaseline(
   }
 }
 
-/** `core.workspace.cowork.update` over `host`, for one wire call's principal. */
 export function createW5CoworkSettingsCommands(
   host: W5CoworkSettingsCommandHost,
 ): W5CoworkSettingsCommands {
@@ -335,9 +287,6 @@ export function createW5CoworkSettingsCommands(
     const outcome: W5CoworkSettingsUpdateOutcome = { workspaceId };
     const baseline = host.workEntryBaseline;
     const accountMcpRefs = host.accountMcpRefs;
-    // The presets the decision writes: the admitted ones, with legacy
-    // account refs resolved when the caller named its account. The keyed
-    // parameters stay as admitted, so a same-key retry replays.
     let presets = settings.presets;
     const mapPresets = async (): Promise<void> => {
       const incoming = settings.presets;
@@ -365,10 +314,6 @@ export function createW5CoworkSettingsCommands(
         idempotencyKey: request.idempotencyKey,
         parameters: () => ({ workspaceId, settings }),
         storage: [host.storage.manifest],
-        // Under the reservation, outside the commit's locks (the registry
-        // lock may wait 30 s, the account list 1 s); a replay never stamps
-        // or reads the list. A refused decision can still leave fresher
-        // recency, as main's stamp did.
         ...((baseline || accountMcpRefs) && {
           reservedAdmit: async (): Promise<void> => {
             if (baseline)

@@ -17,10 +17,6 @@ interface Waiter {
   timer: ReturnType<typeof setTimeout>;
 }
 
-/**
- * Serializes account operations. A waiter that cannot start within the
- * timeout rejects; a release hands the queue straight to the next waiter.
- */
 export class CloudAccountOperationQueue {
   readonly #timeoutMs: number;
   #locked = false;
@@ -74,10 +70,6 @@ export class CloudAccountOperationQueue {
   }
 }
 
-/**
- * The last good read, kept for a short TTL and only for the storage backend
- * it was read under. Every value in or out is a clone.
- */
 export class CloudAccountReadCache<
   TRecord,
 > implements CloudCredentialReadCache<TRecord> {
@@ -117,12 +109,10 @@ export class CloudAccountReadCache<
     this.#backend = backendKey;
   }
 
-  /** The held snapshot without IO or TTL; `null` when nothing is held. */
   peek(): TRecord | null {
     return this.#entry === undefined ? null : this.#copy(this.#entry);
   }
 
-  /** The held snapshot as-is for a read-only projection; never mutate it. */
   peekHeld(): TRecord | null | undefined {
     return this.#entry;
   }
@@ -134,10 +124,6 @@ export class CloudAccountReadCache<
   }
 }
 
-/**
- * Account change and confirmation subscribers. A subscriber failure never
- * fails the write that notified it, except through {@link notifyOrThrow}.
- */
 export class CloudAccountPublisher<TRecord> {
   readonly #clone: (record: TRecord) => TRecord;
   readonly #changes = new Set<(record: TRecord | null) => void>();
@@ -169,9 +155,7 @@ export class CloudAccountPublisher<TRecord> {
     this.#changes.forEach((listener) => {
       try {
         listener(this.#copy(record));
-      } catch {
-        // Account persistence must never fail because a subscriber failed.
-      }
+      } catch {}
     });
   }
 
@@ -195,24 +179,16 @@ export class CloudAccountPublisher<TRecord> {
     this.#confirmations.forEach((listener) => {
       try {
         listener();
-      } catch {
-        // Account persistence must never fail because a subscriber failed.
-      }
+      } catch {}
     });
   }
 }
 
-/** Process-local probe fence; neither the token nor the credential crosses IPC. */
 export interface CloudAccountSessionProbe {
   readonly generation: number;
   readonly sequence: number;
 }
 
-/**
- * Tracks the credential generation, the latest probe result and a rejected
- * credential. `identify` returns the comparable credential for a record that
- * can be probed, or `null` for one that cannot (no key, or a guest).
- */
 export class CloudAccountSessionStatus<TRecord, TCredential> {
   readonly #identify: (record: TRecord) => TCredential | null;
   readonly #same: (left: TCredential, right: TCredential) => boolean;
@@ -240,9 +216,7 @@ export class CloudAccountSessionStatus<TRecord, TCredential> {
     this.#listeners.forEach((listener): void => {
       try {
         listener();
-      } catch {
-        // A window or subscriber failure must not fail a credential write.
-      }
+      } catch {}
     });
   }
 
@@ -262,7 +236,6 @@ export class CloudAccountSessionStatus<TRecord, TCredential> {
     );
   }
 
-  /** Called only inside the account operation queue. */
   record(
     probe: CloudAccountSessionProbe,
     record: TRecord,
@@ -280,16 +253,10 @@ export class CloudAccountSessionStatus<TRecord, TCredential> {
     if (wasExpired !== this.#matches(record)) this.#notify();
   }
 
-  /**
-   * Orders an outcome that neither accepts nor rejects the credential (403,
-   * an unidentifiable snapshot): older probes are superseded, newer ones stay
-   * current. Called only inside the account operation queue.
-   */
   observe(probe: CloudAccountSessionProbe): void {
     if (this.isCurrent(probe)) this.#lastResult = probe.sequence;
   }
 
-  /** After readable credential state changes, including same-key replacement. */
   resetCredential(): void {
     this.#generation++;
     const changed = this.#rejected !== null;
@@ -297,7 +264,6 @@ export class CloudAccountSessionStatus<TRecord, TCredential> {
     if (changed) this.#notify();
   }
 
-  /** An uncertain write retires probes, not a known credential rejection. */
   invalidateProbes(): void {
     this.#generation++;
   }

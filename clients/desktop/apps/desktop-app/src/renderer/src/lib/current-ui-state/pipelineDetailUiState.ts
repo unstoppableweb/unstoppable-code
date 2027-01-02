@@ -25,17 +25,9 @@ interface PipelineDetailState {
   status_reasons?: readonly PipelineDetailStatusReason[];
 }
 
-/**
- * Current-UI slice key prefix for shown `pipeline-execution` panels. Each
- * panel reports under its own `${prefix}${ownerKey}::${panelId}` key, so
- * several visible panels never overwrite or clear each other; a hidden panel
- * reports nothing. The snapshot builder aggregates every key with this
- * prefix into `pipelineRunDetails`.
- */
 export const PIPELINE_DETAIL_PANEL_UI_STATE_KEY_PREFIX =
   'pipelineRuns.detailPanel.';
 
-/** The current-UI slice the ownerless compatibility modal reports under. */
 export const PIPELINE_DETAIL_MODAL_UI_STATE_KEY = 'pipelineRuns.detailModal';
 
 export function pipelineDetailPanelUiStateKey(panelUiKey: string): string {

@@ -1,5 +1,9 @@
 import { Buffer } from 'node:buffer';
 import type {
+  ExecutionSecretBinding,
+  ExecutionSecretIntegration,
+} from '@canopy/protocol/canopy-core';
+import type {
   ExecutionSecretRead,
   ExecutionSecretReader,
 } from '../execution-secrets/types';
@@ -20,33 +24,33 @@ import {
 import type { VaultFamilyAuthority } from './github-credential-authority';
 import type { UserEnvironmentExecutionSource } from './user-environment-copy';
 
-/**
- * Which credential kind each integration token is. The composed row of that
- * kind holds it: the Linear mirror today, `linear-token.owned` once L-3b
- * activates it (CAN-10593), so the reader follows the custody switch.
- */
-const INTEGRATION_TOKEN_KINDS = Object.freeze({
+export const EXECUTION_SECRET_INTEGRATION_KINDS = Object.freeze({
   'github-pat': 'github.pat',
   linear: 'linear.apiToken',
-} as const satisfies Record<string, VaultCredentialKind>);
+} as const satisfies Readonly<Record<string, VaultCredentialKind>>);
+
+export type ExecutionSecretServedIntegration =
+  keyof typeof EXECUTION_SECRET_INTEGRATION_KINDS;
+
+export function executionSecretIntegrationServed(
+  provider: ExecutionSecretIntegration,
+): provider is ExecutionSecretServedIntegration {
+  return Object.keys(EXECUTION_SECRET_INTEGRATION_KINDS).includes(provider);
+}
 
 export interface VaultFamilyExecutionSource {
   readonly row: DaemonVaultFamilyRow;
   readonly authority: VaultFamilyAuthority;
 }
 
-/** The daemon's MCP server files; only the strict read is used. */
 export type McpServerExecutionSecretFiles = Pick<
   McpServerDiskRepository,
-  'readServerForMutation'
+  'readServersWithSecrets'
 >;
 
 export interface DaemonExecutionSecretReaderOptions {
-  /** `integration-token` sources, read from vault family copies. */
   readonly families?: readonly VaultFamilyExecutionSource[];
-  /** `stored-secret` `mcp.server` sources, read from the plaintext server files. */
   readonly mcpServers?: McpServerExecutionSecretFiles;
-  /** `stored-secret` `environment` sources, read from the family's vault copy. */
   readonly environment?: UserEnvironmentExecutionSource;
 }
 
@@ -67,47 +71,41 @@ async function readFamily(
   }
 }
 
-/**
- * One server's values by reference, as main's `desktopExecutionSecretReader`
- * maps them (CAN-4125 D9): absent reads as no values, a damaged file throws,
- * and the OAuth client secret is never mapped.
- */
-async function readMcpServer(
+async function readMcpServers(
   files: McpServerExecutionSecretFiles,
-  record: string,
-): Promise<ReadonlyMap<string, string>> {
-  const values = new Map<string, string>();
-  const document = await files.readServerForMutation(record);
-  if (document === undefined) return values;
-  for (const { slot, value } of mcpServerStoredSecretSlots(document.server))
-    if (slot !== MCP_OAUTH_CLIENT_SECRET_SLOT)
-      values.set(storedSecretRef('mcp.server', record, slot), value);
-  return values;
+  requested: ReadonlyMap<string, ReadonlySet<string>>,
+  signal: AbortSignal,
+): Promise<ReadonlyMap<string, ReadonlyMap<string, string>>> {
+  const servers = new Map<string, ReadonlyMap<string, string>>();
+  for (const [record, document] of await files.readServersWithSecrets(
+    requested.keys(),
+    signal,
+    (id, slot) =>
+      requested.get(id)?.has(storedSecretRef('mcp.server', id, slot)) === true,
+  )) {
+    const values = new Map<string, string>();
+    servers.set(record, values);
+    if (document === undefined) continue;
+    for (const { slot, value } of mcpServerStoredSecretSlots(document.server))
+      if (slot !== MCP_OAUTH_CLIENT_SECRET_SLOT)
+        values.set(storedSecretRef('mcp.server', record, slot), value);
+  }
+  return servers;
 }
 
-/**
- * The daemon's in-process `ExecutionSecretReader` (CAN-10238, r6 §7.1 part
- * 1), for consumers hosted in the daemon: Lane 4's pipelines and scripts
- * (CAN-9910), Lane 3's `harness.spawnEnv` (CAN-9909) and Lane 5. Nothing
- * crosses the wire. Each source kind has its own branch:
- *
- * - `integration-token`: through the family's authority, so a mirror copy is
- *   fence- and generation-checked per read, as the PAT's resolve is. A
- *   family serves only while its row is active and lists
- *   {@link VAULT_FAMILY_EXECUTION_PURPOSE}.
- * - `stored-secret` `mcp.server` (CAN-10294): the server's file, read
- *   strictly under the repository's disk lock, with references computed as
- *   main computes them. No vault family holds these.
- * - `stored-secret` `environment` (CAN-10295): the `user-environment-secrets`
- *   family's copy, admitted as `families` are. A record other than
- *   `config` is `missing` with no read, as in main; with no file every
- *   reference is `missing`, and an unseeded or stale copy throws.
- *
- * Any other source, and every `agent.chat` secret (q-7), is `unsupported`.
- * Each source is read once per call; a blocked copy or damaged file throws,
- * which the grants report as unavailable; values are never cached across
- * reads.
- */
+function mcpServerRecords(
+  bindings: readonly ExecutionSecretBinding[],
+): ReadonlyMap<string, ReadonlySet<string>> {
+  const records = new Map<string, Set<string>>();
+  for (const { source } of bindings)
+    if (source.kind === 'stored-secret' && source.family === 'mcp.server') {
+      const refs = records.get(source.record) ?? new Set<string>();
+      refs.add(source.ref);
+      records.set(source.record, refs);
+    }
+  return records;
+}
+
 export function createDaemonExecutionSecretReader(
   options: DaemonExecutionSecretReaderOptions,
 ): ExecutionSecretReader {
@@ -133,13 +131,19 @@ export function createDaemonExecutionSecretReader(
         VaultCredentialKind,
         Promise<ExecutionSecretRead>
       >();
-      const servers = new Map<string, Promise<ReadonlyMap<string, string>>>();
+      let serverValues:
+        | Promise<ReadonlyMap<string, ReadonlyMap<string, string>>>
+        | undefined;
       let environmentValues: Promise<ReadonlyMap<string, string>> | undefined;
       const results: ExecutionSecretRead[] = [];
       for (const { source } of bindings) {
         signal.throwIfAborted();
         if (source.kind === 'integration-token') {
-          const family = INTEGRATION_TOKEN_KINDS[source.provider];
+          if (!executionSecretIntegrationServed(source.provider)) {
+            results.push({ status: 'notGranted' });
+            continue;
+          }
+          const family = EXECUTION_SECRET_INTEGRATION_KINDS[source.provider];
           const authority = families.get(family);
           if (!authority) {
             results.push({ status: 'unsupported' });
@@ -179,12 +183,12 @@ export function createDaemonExecutionSecretReader(
           results.push({ status: 'unsupported' });
           continue;
         }
-        let values = servers.get(source.record);
-        if (!values) {
-          values = readMcpServer(mcpServers, source.record);
-          servers.set(source.record, values);
-        }
-        const value = (await values).get(source.ref);
+        serverValues ??= readMcpServers(
+          mcpServers,
+          mcpServerRecords(bindings),
+          signal,
+        );
+        const value = (await serverValues).get(source.record)?.get(source.ref);
         results.push(
           value === undefined ? { status: 'missing' } : { status: 'ok', value },
         );

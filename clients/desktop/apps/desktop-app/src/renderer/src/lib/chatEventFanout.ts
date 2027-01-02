@@ -7,17 +7,8 @@ import {
 
 type ChatEventSubscribe = (listener: (event: ChatEvent) => void) => () => void;
 
-// Keyed by bridge object: one per backend per page in production, one per
-// mock in tests.
 const fanouts = new WeakMap<ChatBackendChatApi, ChatEventSubscribe>();
 
-/**
- * Subscribe to `chat:event` with page-side fan-out: every subscriber in this
- * page shares one `onChatEvent` subscription per chat backend, so each event
- * crosses the context bridge (a structured clone) once, not once per
- * subscriber. Delivery order is subscription order, as with separate
- * subscriptions.
- */
 export function subscribeToChatEvents(
   listener: (event: ChatEvent) => void,
 ): () => void {

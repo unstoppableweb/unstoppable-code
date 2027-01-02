@@ -4,13 +4,6 @@ import {
 } from '@anthropic-ai/claude-agent-sdk';
 import { claudeNativeMemoryOptions } from '@canopy/execution-engine/node/lib/native-memory';
 
-/*
- * CAN-9912: worker-plane leaf module for Claude SDK environment discovery on
- * core-daemon. Keeps `@anthropic-ai/claude-agent-sdk` and its native-memory
- * launch options out of the core-plane import graph, mirroring
- * `agent-claude-turn-harness.ts`.
- */
-
 export type ClaudeDiscoveryQueryFn = typeof claudeQuery;
 export type ClaudeDiscoverySettingSource = SettingSource;
 

@@ -1,7 +1,6 @@
 import { isDeviceId } from '../device-relay';
 import { decodeCanonicalBase64url } from './security';
 
-/** Web page a scanned pairing QR code opens. */
 export const REMOTE_CONTROL_PAIRING_PATH = '/portal/pair';
 
 export interface PairingFragment {

@@ -14,17 +14,9 @@ import { defaultScheduler, type SchedulerPort } from './scheduler';
 import type { RemoteSessionManager } from './session-manager';
 import { hmacSha256 } from './web-crypto';
 
-/** Pairing link secrets are 32 bytes (`#device=…&secret=…`). */
 export const PAIR_PROOF_SECRET_BYTES = 32;
-/** How long the desktop waits for its user to answer a pairing request. */
 export const PAIRING_DECISION_TIMEOUT_MS = 3 * 60_000;
 
-/**
- * The pairing proof a link holder sends in `pair.request`:
- * HMAC-SHA256(secret, UTF-8 `canopy-pair-proof-v1` || transcriptHash),
- * canonical unpadded base64url. Binding the handshake transcript means a
- * proof is useless on any other session.
- */
 export async function computePairProof(
   secret: Uint8Array,
   transcriptHash: Uint8Array,
@@ -44,18 +36,10 @@ export interface PairWithHostOptions {
   sessions: RemoteSessionManager;
   hostDeviceId: string;
   controller: ControllerProfile;
-  /** Shown on the host. `kind` is taken from `controller.kind`. */
   request: { name: string; platform: DevicePlatform };
-  /**
-   * The 32-byte secret from a pairing link. With it, the host approves on
-   * the proof alone and requires `features.pairingProof`; without it, the
-   * host asks its user to compare the short authentication string.
-   */
   proofSecret?: Uint8Array;
-  /** Called with the six-digit code once the handshake finishes. */
   onShortAuthenticationString?: (code: string) => void;
   signal?: AbortSignal;
-  /** Defaults to the desktop decision timeout plus 10 s. */
   timeoutMs?: number;
   scheduler?: SchedulerPort;
 }
@@ -63,7 +47,6 @@ export interface PairWithHostOptions {
 export interface PairingResult {
   approved: boolean;
   hostDeviceId: string;
-  /** Pin this key for later control sessions (only when approved). */
   hostPublicKey: string;
   hostName: string;
   hostPlatform: DevicePlatform;
@@ -76,16 +59,6 @@ function isAborted(signal: AbortSignal | undefined): boolean {
   return signal?.aborted === true;
 }
 
-/**
- * Pairs with a host over a `pair` session: handshake (no pin; the host key
- * must hash to its device ID), `session.hello` to confirm the host supports
- * this controller (and proof pairing when a secret is given), then
- * `pair.request` with an optional transcript-bound proof. Nothing is retried;
- * the caller persists the pin only when `approved` is true.
- *
- * Legacy desktop controllers (`kind: 'desktop'`) skip `session.hello`, as the
- * desktop's own pairing does.
- */
 export async function pairWithHost(
   options: PairWithHostOptions,
 ): Promise<PairingResult> {

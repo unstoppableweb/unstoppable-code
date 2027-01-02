@@ -1,4 +1,5 @@
 import { createAccountProxyPinStore } from './pin-state';
+export { readChatUsesOwnClaudeLogin } from './pin-state';
 import { randomUUID } from 'node:crypto';
 import {
   ACCOUNT_PROXY_DESKTOP_QUERY_DEFINITIONS,

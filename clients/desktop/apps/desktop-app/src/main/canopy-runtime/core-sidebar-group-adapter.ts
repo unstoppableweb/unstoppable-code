@@ -11,23 +11,12 @@ import type * as SidebarItemGroupsServiceModule from '../services/sidebar-item-g
 import type { SidebarItemGroupCommitOptions } from '../services/sidebar-item-groups-service';
 import type { DesktopDomainAdapter } from './desktop-runtime';
 
-/*
- * `core.sidebar.group` writes on the in-process desktop dispatcher (CAN-4727
- * L7c). The sidebar group service stays the writer and loads on first use,
- * so composing the dispatcher keeps it off Electron startup.
- */
 let serviceModule: typeof SidebarItemGroupsServiceModule | undefined;
 async function loadService(): Promise<typeof SidebarItemGroupsServiceModule> {
   serviceModule ??= await import('../services/sidebar-item-groups-service');
   return serviceModule;
 }
 
-/**
- * A paired remote session's pairing check (CAN-8093), captured by the
- * sidebar-item-groups channel at entry from the sending window. Only that
- * channel sets it; every other caller of these operations is an in-process
- * desktop caller and commits as this computer.
- */
 const commitCapture = new AsyncLocalStorage<SidebarItemGroupCommitOptions>();
 
 export function runWithSidebarGroupCommitOptions<T>(
@@ -49,11 +38,6 @@ const REFUSAL_CODES: Partial<Record<string, SidebarGroupRefusal>> = {
   group_not_found: 'groupNotFound',
 };
 
-/**
- * The refusals the service raises before it installs either file, by class
- * or by the exact text it throws. Anything else stays untyped: it may follow
- * an install, so its key is kept.
- */
 async function refusalOf(
   error: Error,
 ): Promise<SidebarGroupRefusal | undefined> {
@@ -82,8 +66,6 @@ async function refusalOf(
     error.message === SIDEBAR_CHANGE_AUTHORIZATION_REVOKED_MESSAGE
   )
     return 'callerRefused';
-  // Only the inventory pre-check before any install; the same class after
-  // the group file lands (a code project's worktree list commit) is kept.
   if (
     error instanceof W5CommitRefusedError &&
     error.reason === 'unapplied-change' &&

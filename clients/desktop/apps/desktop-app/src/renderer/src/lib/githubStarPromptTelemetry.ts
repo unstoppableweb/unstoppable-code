@@ -3,11 +3,6 @@ import {
   succeedClientOperation,
 } from '@canopy/desktop-instrumentation/client';
 
-/**
- * Bounded GitHub star prompt funnel (CAN-5604). `fallback` marks a browser
- * open after an in-app star failed. Never includes the GitHub login or any
- * prompt content.
- */
 export function trackGitHubStarPromptAction(
   action: 'shown' | 'starred' | 'opened' | 'dismissed',
   extra?: { fallback: boolean },

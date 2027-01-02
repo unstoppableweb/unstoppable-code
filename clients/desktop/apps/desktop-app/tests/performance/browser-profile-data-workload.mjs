@@ -1,7 +1,3 @@
-/** Release-like Phase 3 workload, invoked by browser-profiles-release-run.mjs.
- * All owners, files, pages, cookies, and downloads are synthetic and isolated.
- * Filesystem fixture preparation runs in the driver, never Electron main.
- */
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import { createHash } from 'node:crypto';
@@ -90,8 +86,6 @@ export async function runBrowserProfileDataWorkload({
   const profileRow = page.getByTestId(
     `browser-profile-row-${profile.profileId}`,
   );
-  // The release fixture includes 1,000 lazy profiles. Reach the new profile
-  // through the ordinary paginated Settings list before measuring its data.
   for (
     let nextPage = 0;
     nextPage < 11 && (await profileRow.count()) === 0;
@@ -99,22 +93,15 @@ export async function runBrowserProfileDataWorkload({
   ) {
     const rows = page.locator('[data-testid^="browser-profile-row-"]');
     const previousCount = await rows.count();
-    // The same driver runs against the baseline and the candidate, and the
-    // pagination button is `Load more profiles` on one and `Load more` on the
-    // other. The pattern is anchored, so it matches those two names only.
     await page
       .getByTestId('browser-profiles-settings')
       .getByRole('button', { name: /^Load more( profiles)?$/ })
       .click();
     await expect.poll(() => rows.count()).toBeGreaterThan(previousCount);
   }
-  // Picking the row shows the profile's settings and data under the same test
-  // id in both layouts: inline under the list, or in a dialog over Settings.
   await profileRow.click();
   const profileDetails = page.getByTestId('browser-profile-details');
   await expect(profileDetails).toBeVisible();
-  // The details are on screen by now, so one read tells the layouts apart
-  // without waiting for a control only one of them has.
   const profileDetailsDialog = page.locator(
     '[role="dialog"][data-testid="browser-profile-details"]',
   );
@@ -145,8 +132,6 @@ export async function runBrowserProfileDataWorkload({
   });
   await task('inventory_1gib_10000_files', async () => {
     await profileDetails.getByTestId('browser-profile-measure').click();
-    // Measure real keyboard input in the open profile's own name field.
-    // Nothing submits the rename, so the profile keeps its name.
     await page.evaluate(() => {
       window.__CANOPY_DESKTOP_PERF__.typingProbeActive = true;
     });
@@ -242,8 +227,6 @@ export async function runBrowserProfileDataWorkload({
         { timeout: 90000 },
       )
       .toBe(20);
-    // Join in-flight restoration through the ordinary existing-tab admission
-    // path; a title alone can become ready before create() has fully settled.
     await page.evaluate(async (tabs) => {
       const response = await window.api.browser.loadWorktreeState({
         projectId: tabs[0].projectId,
@@ -269,8 +252,6 @@ export async function runBrowserProfileDataWorkload({
     }, tabs);
     return readJob(job.jobId);
   };
-  // A dialog covers the Settings rail, so close it before leaving Settings.
-  // Inline details have nothing to close.
   if (detailsOpenInDialog) {
     await profileDetailsDialog
       .getByRole('button', { name: 'Close', exact: true })
@@ -278,8 +259,6 @@ export async function runBrowserProfileDataWorkload({
     await expect(profileDetailsDialog).toBeHidden();
   }
   await app.closeSettings();
-  // The local service worker writes independently of page JavaScript. Clearing
-  // must quiesce it and every shared view before validating empty storage.
   const seedWriters = async () =>
     electronApp.evaluate(async ({ webContents }, fixtureUrl) => {
       const contents = webContents
@@ -407,7 +386,6 @@ export async function runBrowserProfileDataWorkload({
         owners.push(entry.id);
         if (index % 2 === 0)
           retiredProfiles.push(tab.profile.resolvedProfileId);
-        // Keep every saved binding, with four live views spread through the batch.
         if (index % 25 !== 0)
           await page.evaluate(
             (browserId) => window.api.browser.disposeLiveView({ browserId }),

@@ -37,9 +37,17 @@ import {
   validateSharedAgentDocument,
 } from '@canopy/protocol/agents';
 import { assertCanopyCloudCapability } from '../canopy-cloud/client';
+import { remoteBridgeRemovalCheck } from '../remote-control/host/removal-authorization';
 import { registerIpcHandler } from './register';
 import { validateAgentModelId, validateId } from '../lib/validation';
-import { refreshAgentModelsFromStore } from '../lib/agent-models';
+import {
+  agentAnswerOwner,
+  dropRemovedAgent,
+  noteAgentAccount,
+  refreshAgentModelsOrRecover,
+  refuseSharedAgent,
+  type AgentModelsRefresh,
+} from '../lib/agent-models';
 import { broadcastModelRegistryUpdated } from '../models/model-registry';
 import { matchSharedImportRefs } from '../plugins/shareable-plugin-resolution';
 import {
@@ -91,16 +99,46 @@ async function assertAgentsSupported(): Promise<void> {
   await assertCanopyCloudCapability(AGENTS_CAPABILITY);
 }
 
-async function refreshAfterAgentMutation(
-  getWindow: () => BrowserWindow | null,
-): Promise<void> {
-  invalidateAgentCatalogCompatibility();
-  await refreshAgentModelsFromStore();
+function announceAgentsChanged(
+  getWindow: () => BrowserWindow | null = getMainWindow,
+): void {
   const win = getWindow();
   if (win && !win.isDestroyed()) {
     sendToWebContents(win.webContents, IPC_CHANNELS.agentsChanged);
   }
-  broadcastModelRegistryUpdated();
+}
+
+const announceRecoveredAgents = (): void => announceAgentsChanged();
+
+async function refreshAfterAgentMutation(
+  getWindow: () => BrowserWindow | null,
+): Promise<AgentModelsRefresh> {
+  invalidateAgentCatalogCompatibility();
+  const refreshed = await refreshAgentModelsOrRecover(
+    [announceRecoveredAgents, broadcastModelRegistryUpdated],
+    undefined,
+    { publishes: true },
+  );
+  try {
+    try {
+      announceAgentsChanged(getWindow);
+    } finally {
+      broadcastModelRegistryUpdated();
+    }
+  } catch (thrown) {
+    const error = thrown instanceof Error ? thrown : new Error(String(thrown));
+    logMainProcessWarn('[agents] an Agent change was not announced', {
+      error: error.message,
+    });
+    return refreshed.ok ? { ok: false, error } : refreshed;
+  }
+  return refreshed;
+}
+
+function agentAnswerFor<T>(owner: string, answer: T): T {
+  if (owner !== agentAnswerOwner())
+    throw new Error('Agent unavailable (context-mismatch)');
+  return answer;
 }
 
 function emptySelections(): ChatTabPluginSelections {
@@ -125,10 +163,6 @@ async function localSelectionsFromShareableRefs(
   detail: Pick<SharedAgentDetail, 'agent'>,
 ): Promise<ChatTabPluginSelections> {
   const resolved = await resolveAgentShareableRefs(refs, detail, 'preview');
-  // Only `agents:detect-public` asks (CAN-10090): a plugin missing here is an
-  // expected answer, not a defect. It still rejects, so the landing keeps
-  // treating the preset as possibly installed elsewhere and never
-  // auto-installs; the fixed text names no plugin.
   if (resolved.unmatchedRefs.length > 0) {
     throw classifyError(
       new Error(
@@ -140,10 +174,6 @@ async function localSelectionsFromShareableRefs(
   return resolved.selections;
 }
 
-/**
- * Matches (and with `install`, installs) a shared Agent's refs. Only the
- * public import passes pinned refs, read by main itself (CAN-10044 P4).
- */
 async function resolveAgentShareableRefs(
   refs: readonly PinnedShareablePluginRef[],
   detail: Pick<SharedAgentDetail, 'agent'>,
@@ -160,7 +190,6 @@ async function resolveAgentShareableRefs(
   const matches = await matchSharedImportRefs(refs, {
     preview: purpose === 'preview',
     pinnedKeys: pinnedRefKeys(refs),
-    // An inheriting Agent's provider is unknown until a chat starts.
     ...(isAgentDefaultBaseModel(detail.agent.baseModel)
       ? {}
       : { providerType: requireProviderForModel(detail.agent.baseModel) }),
@@ -193,14 +222,6 @@ async function resolveAgentShareableRefs(
   return { selections, matchedRefs, unmatchedRefs };
 }
 
-/**
- * Imports an organization's shared Agent for the organization capabilities
- * layer (CAN-6237, phase 10a): persisted through core-daemon's single
- * `AgentDefinitionsStore` with no missing installs. It only saves the copy:
- * the layer records the copy first and then publishes it
- * (`publishOrganizationAgentChanges`), so a publication that fails never
- * hides a copy it made.
- */
 export async function importSharedAgentForOrganization(
   detail: SharedAgentDetail,
 ): Promise<ImportSharedAgentResponse> {
@@ -213,14 +234,6 @@ export async function importSharedAgentForOrganization(
   }
 }
 
-/**
- * Updates the Agent copy the organization capabilities layer made for
- * `detail` in place when the share changed (CAN-6237, phase 10a), with the
- * share's skills and plugins resolved as an import resolves them. True when
- * the copy was updated; false when it can't be (gone, changed by the person,
- * or the share unchanged), and the layer imports as usual. Like the import,
- * it only saves: the layer publishes the change.
- */
 export async function updateOrganizationAgentFromShare(
   agentId: string,
   detail: SharedAgentDetail,
@@ -236,14 +249,8 @@ export async function updateOrganizationAgentFromShare(
   }
 }
 
-/**
- * Publishes Agent copies the organization capabilities layer added or
- * removed (CAN-6237, phase 10a), as every Agent change is: the registry is
- * read again, the main window is told, and the model registry update is
- * broadcast, so the pickers offer exactly the copies on this computer.
- */
-export function publishOrganizationAgentChanges(): Promise<void> {
-  return refreshAfterAgentMutation(getMainWindow);
+export async function publishOrganizationAgentChanges(): Promise<void> {
+  await refreshAfterAgentMutation(getMainWindow);
 }
 
 async function resolveAgentPackageMcpRefs(
@@ -290,8 +297,6 @@ function validatedPublicAgent(request: unknown): SharedAgentDocument {
       : undefined;
   const validation = validateSharedAgentDocument(value);
   if (!validation.ok) throw new Error(validation.error);
-  // CAN-10044 S1: a pin is read only from a source main checks itself, never
-  // from a document the renderer sends.
   const { document } = validation;
   return document.plugins.some((ref) => 'revision' in ref)
     ? {
@@ -313,61 +318,62 @@ function validatePublicAgentProvenance(request: {
   }
 }
 
-/** The window's agent save, which App Advisor's agents.create and .update share (CAN-6002). */
 export async function saveAgentForWindow(
   request: SaveAgentModelRequest,
   getWindow: () => BrowserWindow | null,
 ): Promise<AgentModelDefinition> {
   validateSaveAgentRequest(request);
+  const owner = agentAnswerOwner();
   const agent = await saveAgentModel(request);
   await refreshAfterAgentMutation(getWindow);
-  return agent;
+  return agentAnswerFor(owner, agent);
 }
 
-/**
- * The window's agent delete, which App Advisor's agents.delete shares
- * (CAN-6002): the store refuses what it refuses for the window. Answers
- * whether an agent was removed.
- */
 export async function deleteAgentForWindow(
   request: DeleteAgentModelRequest,
   getWindow: () => BrowserWindow | null,
+  assertCanRemove?: () => void,
 ): Promise<boolean> {
   validateAgentModelId(request.id, 'agent id');
-  const changed =
-    request.importedShare === undefined
-      ? await deleteAgentModel(request.id)
-      : await deleteAgentModel(request.id, request.importedShare);
+  const changed = await deleteAgentModel(
+    request.id,
+    request.importedShare,
+    undefined,
+    assertCanRemove,
+  );
   if (changed) await refreshAfterAgentMutation(getWindow);
   return changed;
 }
 
-/** The window's shared agent import, which App Advisor's agents.import_shared shares (CAN-6003, CAN-9909). */
 export async function importSharedAgentForWindow(
   request: ImportSharedAgentRequest,
   getWindow: () => BrowserWindow | null,
 ): Promise<ImportSharedAgentResponse> {
   validateId(request.agentId, 'shared agent id');
+  const owner = agentAnswerOwner();
   try {
     const response = await getDaemonAgentSharingRoute().importShared(request);
     await refreshAfterAgentMutation(getWindow);
-    return response;
+    return agentAnswerFor(owner, response);
   } catch (error) {
     unwrapAgentSharingError(error);
   }
 }
 
-/** The window's shared agent delete, which App Advisor's agents.delete_shared shares (CAN-6003, CAN-9909). */
 export async function deleteSharedAgentForWindow(
   request: DeleteSharedAgentRequest,
   getWindow: () => BrowserWindow | null,
+  assertCanRemove?: () => void,
 ): Promise<void> {
   validateId(request.agentId, 'shared agent id');
   try {
-    const { clearedCount } = await getDaemonAgentSharingRoute().delete({
-      agentId: request.agentId,
-    });
-    if (clearedCount > 0) {
+    const { clearedCount } = await getDaemonAgentSharingRoute().delete(
+      { agentId: request.agentId },
+      undefined,
+      assertCanRemove,
+    );
+    const dropped = refuseSharedAgent(request.agentId);
+    if (dropped || clearedCount > 0) {
       await refreshAfterAgentMutation(getWindow);
     }
   } catch (error) {
@@ -375,7 +381,6 @@ export async function deleteSharedAgentForWindow(
   }
 }
 
-/** The window's public agent link publish (CAN-6003, CAN-9909). */
 export async function publishAgentPublicShareForWindow(
   agentId: string,
 ): Promise<SharedAgentPublicShareInfo> {
@@ -389,7 +394,6 @@ export async function publishAgentPublicShareForWindow(
   }
 }
 
-/** The window's public agent link revoke (CAN-6003, CAN-9909). */
 export async function revokeAgentPublicShareForWindow(
   agentId: string,
 ): Promise<void> {
@@ -406,12 +410,12 @@ let unsubscribeAgentDefinitionEvents: (() => void) | undefined;
 export function registerAgentModelHandlers(
   getWindow: () => BrowserWindow | null,
 ): void {
-  // Follow `core.agentDefinitions.events` from core-daemon so changes from
-  // any caller refresh the model registry and notify renderer windows.
-  // Registration is idempotent: a second call replaces the subscription.
   unsubscribeAgentDefinitionEvents?.();
   unsubscribeAgentDefinitionEvents =
-    getDaemonAgentDefinitionsRoute().subscribeEvents(() => {
+    getDaemonAgentDefinitionsRoute().subscribeEvents((event) => {
+      const removed =
+        event.reason === 'deleted' || event.reason === 'uninstalled_public';
+      if (removed && event.agentId !== null) dropRemovedAgent(event.agentId);
       void refreshAfterAgentMutation(getWindow).catch((error: unknown) => {
         logMainProcessWarn('[agents] refresh after an Agent change failed', {
           error: error instanceof Error ? error.message : String(error),
@@ -421,15 +425,14 @@ export function registerAgentModelHandlers(
     });
 
   getWorkspaceContextService().subscribe(() => {
+    noteAgentAccount();
     invalidateAgentCatalogCompatibility();
     if (!agentResourceContextEnabled()) return;
-    // Clear the old projection immediately; asynchronous hydration is fenced.
     broadcastModelRegistryUpdated();
     const win = getWindow();
     if (win && !win.isDestroyed())
       sendToWebContents(win.webContents, IPC_CHANNELS.agentsChanged);
     void refreshAfterAgentMutation(getWindow).catch(() => {
-      // A changed account/context invalidates the synchronous projection too.
       broadcastModelRegistryUpdated();
     });
   });
@@ -450,8 +453,10 @@ export function registerAgentModelHandlers(
 
   registerIpcHandler(
     IPC_CHANNELS.agentsDelete,
-    async (_event, request: DeleteAgentModelRequest) => {
-      await deleteAgentForWindow(request, getWindow);
+    async (event, request: DeleteAgentModelRequest) => {
+      const assertCanRemove = remoteBridgeRemovalCheck(event.sender);
+      assertCanRemove?.();
+      await deleteAgentForWindow(request, getWindow, assertCanRemove);
     },
   );
 
@@ -592,8 +597,8 @@ export function registerAgentModelHandlers(
     IPC_CHANNELS.agentsImportPublic,
     async (_event, request: ImportPublicAgentRequest) => {
       validatePublicAgentProvenance(request);
+      const owner = agentAnswerOwner();
       const agent = validatedPublicAgent(request);
-      // Before any plugin install, so a refused MCP read writes nothing.
       const mcpServerRefs =
         request.installMissing && request.package
           ? await resolveAgentPackageMcpRefs(request.package)
@@ -631,7 +636,7 @@ export function registerAgentModelHandlers(
         }
         if (alreadyInstalled) {
           registerPublicAgentImport(alreadyInstalled);
-          return alreadyInstalled;
+          return agentAnswerFor(owner, alreadyInstalled);
         }
       }
       const packageDownload =
@@ -666,7 +671,7 @@ export function registerAgentModelHandlers(
       }
       if (importResult.alreadyInstalled) {
         registerPublicAgentImport(importResult.agent);
-        return importResult.agent;
+        return agentAnswerFor(owner, importResult.agent);
       }
       let imported = importResult.agent;
       const existing = importResult.existingBeforeImport;
@@ -738,19 +743,22 @@ export function registerAgentModelHandlers(
         });
       }
       await refreshAfterAgentMutation(getWindow);
-      return imported;
+      return agentAnswerFor(owner, imported);
     },
   );
 
   registerIpcHandler(
     IPC_CHANNELS.agentsUninstallPublic,
-    async (_event, request: UninstallPublicAgentRequest) => {
+    async (event, request: UninstallPublicAgentRequest) => {
+      const assertCanRemove = remoteBridgeRemovalCheck(event.sender);
+      assertCanRemove?.();
       validateAgentModelId(request.agentId, 'agent id');
       validatePublicAgentProvenance(request);
       const changed = await uninstallPublicAgent(
         request.agentId,
         request.externalId,
         request.contentHash,
+        assertCanRemove,
       );
       if (changed) await refreshAfterAgentMutation(getWindow);
     },
@@ -770,14 +778,7 @@ export function registerAgentModelHandlers(
     IPC_CHANNELS.agentsSharedGet,
     async (_event, id: string) => {
       validateId(id, 'shared agent id');
-      try {
-        const { agent } = await getDaemonAgentSharingRoute().get({
-          agentId: id,
-        });
-        return agent;
-      } catch (error) {
-        unwrapAgentSharingError(error);
-      }
+      return getSharedAgent(id);
     },
   );
   registerIpcHandler(
@@ -798,12 +799,11 @@ export function registerAgentModelHandlers(
         };
       }
       if (result.ok) {
-        try {
-          await refreshAfterAgentMutation(getWindow);
-        } catch (error) {
+        const refreshed = await refreshAfterAgentMutation(getWindow);
+        if (!refreshed.ok) {
           return {
             ok: false,
-            failure: shareFailureFromError(error, 'finish', {
+            failure: shareFailureFromError(refreshed.error, 'finish', {
               writeSent: true,
             }),
           };
@@ -831,12 +831,11 @@ export function registerAgentModelHandlers(
         };
       }
       if (result.ok) {
-        try {
-          await refreshAfterAgentMutation(getWindow);
-        } catch (error) {
+        const refreshed = await refreshAfterAgentMutation(getWindow);
+        if (!refreshed.ok) {
           return {
             ok: false,
-            failure: shareFailureFromError(error, 'finish', {
+            failure: shareFailureFromError(refreshed.error, 'finish', {
               writeSent: true,
             }),
           };
@@ -847,8 +846,10 @@ export function registerAgentModelHandlers(
   );
   registerIpcHandler(
     IPC_CHANNELS.agentsSharedDelete,
-    async (_event, request: DeleteSharedAgentRequest) => {
-      await deleteSharedAgentForWindow(request, getWindow);
+    async (event, request: DeleteSharedAgentRequest) => {
+      const assertCanRemove = remoteBridgeRemovalCheck(event.sender);
+      assertCanRemove?.();
+      await deleteSharedAgentForWindow(request, getWindow, assertCanRemove);
     },
   );
   registerIpcHandler(

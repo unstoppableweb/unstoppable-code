@@ -6,7 +6,6 @@ import type {
   PlanGraphNodeKind,
 } from '@canopy/desktop-shared/types/plan-diagrams';
 
-/** Rendered footprint of a single node, used by the layout and the custom node. */
 export const PLAN_NODE_WIDTH = 220;
 export const PLAN_NODE_HEIGHT = 72;
 
@@ -14,14 +13,9 @@ const COLUMN_GAP = 72;
 const ROW_GAP = 40;
 const PHASE_TO_TASKS_GAP = 56;
 
-// dagre fallback (used only when the graph has no phase structure)
 const RANK_SEP = 56;
 const NODE_SEP = 36;
 
-/**
- * Data carried on each React Flow node. Constrained to a string-keyed record so
- * it satisfies React Flow's `Node<NodeData>` generic without casts.
- */
 export interface PlanFlowNodeData extends Record<string, unknown> {
   kind: PlanGraphNodeKind;
   title: string;
@@ -31,11 +25,9 @@ export interface PlanFlowNodeData extends Record<string, unknown> {
   headingPath?: string[];
   quote?: string;
   parentId?: string;
-  /** Search outline state merged in by the diagram search handle. */
   searchState?: 'match' | 'active';
 }
 
-/** Concrete React Flow node/edge types for the plan sequence diagram. */
 export type PlanFlowNode = Node<PlanFlowNodeData, 'plan'>;
 export type PlanFlowEdge = Edge;
 
@@ -70,23 +62,6 @@ function makeNode(node: PlanGraphNode, x: number, y: number): PlanFlowNode {
   };
 }
 
-/**
- * Layout for a `ParsedPlanGraph`:
- *
- *   [Phase 1] ── [Phase 2] ── [Phase 3]
- *      │            │            │
- *   [task 1.1]   [task 2.1]   [task 3.1]
- *      │            │
- *   [task 1.2]   [task 2.2]
- *
- * Phases form a horizontal header row in document order; each phase's tasks
- * (grouped by `parentId`, in document order) stack vertically beneath it. Phase
- * order and task membership come from the node list + `parentId` — NOT from
- * edges — so the structure is stable regardless of how the model wired edges.
- *
- * When the graph has no phases, falls back to a plain dagre top-to-bottom DAG so
- * unstructured plans still render. Returns empty arrays for an empty graph.
- */
 export function computePlanGraphLayout(
   graph: ParsedPlanGraph | null | undefined,
 ): PlanGraphLayoutResult {
@@ -120,7 +95,6 @@ export function computePlanGraphLayout(
     }
   }
 
-  // Each phase is one column; trailing column holds any unparented tasks.
   const columns: { phase: PlanGraphNode | null; tasks: PlanGraphNode[] }[] =
     phases.map((phase) => ({
       phase,
@@ -144,7 +118,6 @@ export function computePlanGraphLayout(
       nodes.push(makeNode(column.phase, x, 0));
       tasksTop = PLAN_NODE_HEIGHT + PHASE_TO_TASKS_GAP;
 
-      // Horizontal connector between consecutive phases (the header row).
       if (previousPhaseId) {
         edges.push({
           id: `phase-row:${previousPhaseId}->${column.phase.id}`,
@@ -158,7 +131,6 @@ export function computePlanGraphLayout(
       previousPhaseId = column.phase.id;
     }
 
-    // Tasks stack downward; connect phase → first task and task → next task.
     let previousInColumn: string | null = column.phase ? column.phase.id : null;
     column.tasks.forEach((task, taskIndex) => {
       const y = tasksTop + taskIndex * rowStep;
@@ -181,7 +153,6 @@ export function computePlanGraphLayout(
   return { nodes, edges };
 }
 
-/** Plain dagre top-to-bottom layout for graphs without phase structure. */
 function dagreFallbackLayout(graph: ParsedPlanGraph): PlanGraphLayoutResult {
   const known = new Set(graph.nodes.map((node) => node.id));
 

@@ -6,11 +6,6 @@ import {
 
 export type { ChatStorageDirectorySync } from './directory-sync-state';
 
-/**
- * The chat store flushes directories only through the flush its host
- * installed. With none installed every flush refuses, so no manifest or rename
- * is ever reported durable without one.
- */
 export class ChatStorageDirectorySyncUnavailableError extends Error {
   readonly code = 'chat_storage_directory_sync_unavailable';
 
@@ -29,7 +24,6 @@ export class ChatStorageDirectorySyncConflictError extends Error {
   }
 }
 
-/** Installs the host's flush once, as `installIntoChatSlot` does; returns its uninstall handle. */
 export function installChatStorageDirectorySync(
   sync: ChatStorageDirectorySync,
 ): () => void {

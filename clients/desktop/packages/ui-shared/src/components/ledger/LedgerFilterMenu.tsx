@@ -47,7 +47,6 @@ const TYPE_OPTIONS: readonly LedgerEntryType[] = [
   'SUMMARY',
 ];
 
-/** Open statuses first: they are the ones someone acts on. */
 const STATUS_OPTIONS: readonly LedgerStatus[] = [
   'TODO',
   'IN_PROGRESS',
@@ -75,17 +74,10 @@ function toggled<Value>(values: readonly Value[], value: Value): Value[] {
 export interface LedgerFilterMenuProps<Filters extends LedgerViewFilters> {
   filters: Filters;
   onChange: (filters: Filters) => void;
-  /** Whether a filter is on; the panel's filters decide by default. */
   active?: boolean;
-  /** Sections after Owner, for a view with more filters. */
   children?: ReactNode;
 }
 
-/**
- * The Ledger's filter control: entry types, statuses and owner, as checkbox
- * rows that stay open while the person picks. A dot on the trigger shows a
- * filter is on.
- */
 export function LedgerFilterMenu<Filters extends LedgerViewFilters>({
   filters,
   onChange,
@@ -94,8 +86,6 @@ export function LedgerFilterMenu<Filters extends LedgerViewFilters>({
 }: LedgerFilterMenuProps<Filters>): JSX.Element {
   const [open, setOpen] = useState(false);
   const triggerRef = useRef<HTMLButtonElement>(null);
-  // Opening focuses the first option, not the first checked one ("Anyone"
-  // under Owner), so the menu starts at the top and reads in order.
   const firstOptionRef = useRef<HTMLButtonElement>(null);
   return (
     <div className="relative shrink-0">
@@ -107,14 +97,12 @@ export function LedgerFilterMenu<Filters extends LedgerViewFilters>({
           event.stopPropagation();
           setOpen((previous) => !previous);
         }}
-        // The dot is visual only, so the name says a filter is on.
         aria-label={active ? 'Filter entries, filters on' : 'Filter entries'}
         aria-expanded={open}
         aria-haspopup="true"
         title="Filter entries"
         data-testid="ledger-filter-trigger"
         data-active={active ? 'true' : 'false'}
-        hoverSurface
       />
       {active && (
         <Dot
@@ -244,18 +232,9 @@ export interface LedgerFeedFilterMenuProps {
     readonly checked: boolean;
     readonly onChange: (checked: boolean) => void;
   };
-  /**
-   * `icon` is the panel's filter glyph with a dot while a filter is on;
-   * `page` is the quiet `Filter · 2` dropdown after a page's search, a row
-   * per filter group, each opening its choices.
-   */
   trigger?: 'icon' | 'page';
 }
 
-/**
- * The Feed's filter control: the Ledger's, plus who added an entry, when it
- * last changed, and whether archived work shows.
- */
 export function LedgerFeedFilterMenu({
   filters,
   onChange,
@@ -361,7 +340,6 @@ export function LedgerFeedFilterMenu({
 
 const OWNER_OPTIONS = [{ value: 'you', label: 'You' }] as const;
 
-/** The Feed's filters with nothing on. */
 const LEDGER_FEED_NO_FILTERS: LedgerFeedFilters = {
   types: [],
   statuses: [],
@@ -371,11 +349,6 @@ const LEDGER_FEED_NO_FILTERS: LedgerFeedFilters = {
   includeArchived: false,
 };
 
-/**
- * The Feed's filters after its search: one quiet Filter dropdown with a row
- * per group (Type, Status, Owner, Added by, Last changed, Archived), each
- * naming its value and opening its choices as a submenu.
- */
 function LedgerFeedPageFilter({
   filters,
   onChange,

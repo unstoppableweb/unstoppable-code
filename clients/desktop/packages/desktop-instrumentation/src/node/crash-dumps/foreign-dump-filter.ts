@@ -4,7 +4,6 @@ import { readMinidumpExecutablePath } from './minidump';
 
 export type CrashDumpVerdict = 'process' | 'discard';
 
-/** Why the filter returned its verdict; one value per exit of the filter. */
 export type CrashDumpVerdictReason =
   | 'unqualified_root'
   | 'outside_crash_dumps'
@@ -22,12 +21,7 @@ export type CrashDumpVerdictReason =
 export interface CrashDumpClassification {
   readonly verdict: CrashDumpVerdict;
   readonly reason: CrashDumpVerdictReason;
-  /**
-   * Report-only: what a rule that discards every executable outside the app
-   * root would return. It never changes `verdict`.
-   */
   readonly locationVerdict: CrashDumpVerdict;
-  /** The executable's base name, only when either verdict discards. */
   readonly executableName?: string;
 }
 
@@ -36,7 +30,6 @@ export interface ForeignCrashDumpFilterOptions {
   readonly getExePath: () => string;
   readonly platform: NodeJS.Platform;
   readonly readExecutablePath?: typeof readMinidumpExecutablePath;
-  /** Receives every classification. A throwing listener never changes it. */
   readonly onClassified?: (classification: CrashDumpClassification) => void;
 }
 
@@ -107,11 +100,6 @@ function hasDarwinAppBundleComponent(executablePath: string): boolean {
     .some((component) => component.toLowerCase().endsWith('.app'));
 }
 
-/**
- * A deliberately broad heuristic for a Windows 8.3 short-name component: it
- * also matches long names such as `build~2`. Treat a match as "cannot be
- * compared with the app root".
- */
 export function hasWin32ShortNameComponent(executablePath: string): boolean {
   return executablePath
     .split(/[\\/]/)
@@ -163,10 +151,6 @@ async function realpathOrUndefined(value: string): Promise<string | undefined> {
   }
 }
 
-/**
- * Resolves the nearest existing ancestor and rejoins the rest, so an
- * executable deleted since its crash still compares by its resolved parents.
- */
 async function resolveExistingPrefix(
   value: string,
   pathModule: PlatformPath,
@@ -185,11 +169,6 @@ async function resolveExistingPrefix(
   }
 }
 
-/**
- * The location rule: discard only when the recorded executable, and its
- * resolved path when it resolves, are outside the app root and outside its
- * resolved path. Resolution can only add reasons to keep.
- */
 async function getLocationVerdict(
   executablePath: string,
   appRoots: readonly string[],
@@ -222,7 +201,6 @@ function toExecutableName(
     .slice(0, MAX_EXECUTABLE_NAME_LENGTH);
 }
 
-/** The enforced rule: discard only a foreign `node` outside the app root. */
 function getNodeRuleVerdict(
   executablePath: string,
   appRoot: string,
@@ -349,9 +327,7 @@ export function createForeignCrashDumpFilter(
     }
     try {
       options.onClassified?.(classification);
-    } catch {
-      // Reporting is best-effort and must not change the verdict.
-    }
+    } catch {}
     return classification.verdict;
   };
 }

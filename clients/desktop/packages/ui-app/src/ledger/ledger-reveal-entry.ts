@@ -1,6 +1,5 @@
 import { useCallback, useEffect, useRef } from 'react';
 
-/** Frames to wait for an opened entry's row before settling for `fallback`. */
 const REVEAL_FRAMES_MAX = 30;
 
 function nextFrame(callback: () => void): void {
@@ -11,12 +10,6 @@ function nextFrame(callback: () => void): void {
   }
 }
 
-/**
- * Scrolls an Activity entry's row to the top of view once it renders, after a
- * control such as Open entry opens it there, so the jump always lands on the
- * entry. Falls back to `fallback` (the Activity section) when the row never
- * appears. Returns a cancel that stops a reveal still waiting for its row.
- */
 export function revealLedgerEntryRow(
   container: HTMLElement | null,
   entryId: string,
@@ -52,11 +45,6 @@ export type LedgerEntryReveal = (
   fallback: HTMLElement | null,
 ) => void;
 
-/**
- * Reveals entries one at a time: opening another entry drops a reveal still
- * waiting for its row, so its fallback never scrolls the newer entry away, and
- * unmounting drops it too.
- */
 export function useLedgerEntryReveal(): LedgerEntryReveal {
   const cancelRef = useRef<(() => void) | null>(null);
   useEffect(

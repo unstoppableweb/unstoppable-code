@@ -1,18 +1,3 @@
-// ---------------------------------------------------------------------------
-// The helper model's relevance score of an untagged Slack post to the owner
-// of this computer (CAN-9803), for the web's competition between the linked
-// people the post's topic matched.
-//
-// It runs on the computer's background helper model, the one branch naming
-// uses (`preferences.branchNamingModel`), under the organization's model
-// policy exactly as branch naming does: a blocked model scores nothing and
-// no other model is tried, so this computer never answers the post. The
-// post is data for the score only; the call has no tools. The owner's own
-// interest terms (`slack-interest/`) say what they work on.
-//
-// Logs carry the outcome only: never the post or a term.
-// ---------------------------------------------------------------------------
-
 import { APP_ADVISOR_PROJECT_ID } from '@canopy/protocol/chat-targets';
 import type { SlackInterestTerm } from '@canopy/protocol/canopy-core';
 import type { JsonValue } from '@canopy/execution-engine/node/codex-runtime/generated/serde_json/JsonValue';
@@ -26,16 +11,10 @@ import { isRecord } from '../lib/type-guards';
 import { runPortableHelper } from '../lib/daemon-helper-request-route';
 import { resolveHelperWorkOwner } from '../ollama/helper-invocation';
 
-/**
- * How long a score may take. The web waits 15 seconds for every asked
- * computer, reaching them included, so the score ends well inside that.
- */
 const SLACK_RELEVANCE_TIMEOUT_MS = 10_000;
 
-/** The most of the post the helper reads. */
 const SLACK_RELEVANCE_TEXT_MAX = 4_000;
 
-/** The most of the owner's terms the helper reads. */
 const SLACK_RELEVANCE_TERMS_MAX = 200;
 
 const SCORE_SCHEMA: Record<string, JsonValue> = {
@@ -51,10 +30,6 @@ interface ScoreResponse {
   readonly score: number;
 }
 
-/**
- * The helper's answer, held to the schema even when a provider doesn't
- * enforce it: anything but a whole number from 0 to 100 is no score.
- */
 function isScoreResponse(value: unknown): value is ScoreResponse {
   return (
     isRecord(value) &&
@@ -83,7 +58,6 @@ function userPrompt(post: string, terms: readonly SlackInterestTerm[]): string {
       .map((term) => `- ${term.text}`),
     '',
     '<slack_post>',
-    // The post can't close its own tag.
     cut(post, SLACK_RELEVANCE_TEXT_MAX).replace(
       /<\/?\s*slack_post\s*>/gi,
       '[slack_post]',
@@ -92,11 +66,6 @@ function userPrompt(post: string, terms: readonly SlackInterestTerm[]): string {
   ].join('\n');
 }
 
-/**
- * How relevant `post` is to the owner whose work `terms` describe, or null
- * when the helper model can't score it: blocked by the organization's model
- * policy, failed or timed out.
- */
 export async function scoreSlackRelevance(
   post: string,
   terms: readonly SlackInterestTerm[],
@@ -113,16 +82,12 @@ export async function scoreSlackRelevance(
     );
     return null;
   }
-  // The whole score, retries included, ends at the bound.
   const abortController = new AbortController();
   const deadline = AbortSignal.timeout(SLACK_RELEVANCE_TIMEOUT_MS);
   deadline.addEventListener('abort', () => abortController.abort(), {
     once: true,
   });
   try {
-    // `slack_relevance` is in HELPER_DAEMON_KINDS (CAN-9909 H): it runs on
-    // core-daemon, or in main on a route only main can run, unless the
-    // daemon advertises its brokered run (`worker.agent.helper.run`).
     const response = await runPortableHelper(
       {
         kind: 'slack_relevance',
@@ -144,7 +109,6 @@ export async function scoreSlackRelevance(
     );
     return response === null ? null : response.score;
   } catch {
-    // runPortableHelper logs a failure; the only cancel here is the deadline.
     if (abortController.signal.aborted)
       logMainProcessWarn('Slack relevance score timed out');
     return null;

@@ -5,12 +5,12 @@ import {
   Button,
   ConfirmDialog,
   Notice,
-  ProviderStatusDot,
   type ProviderStatusDotTone,
-  SettingsMarkLabel,
   StatusLabel,
   TextLink,
 } from '@canopy/ui-shared/components';
+import { LINEAR_ISSUE_TRACKER } from '@canopy/protocol/issue-trackers';
+import { IssueTrackerKeyRowView } from '@canopy/ui-app/issue-trackers';
 import {
   type JSX,
   type ReactNode,
@@ -25,32 +25,12 @@ import {
   useSavedLinearStatus,
 } from '@/hooks/useLinearStatus';
 import { notifyLinearConnectionChanged } from '@/lib/integrationConnectionEvents';
-import {
-  EyeIcon,
-  EyeOffIcon,
-  LinearIcon,
-} from '@canopy/ui-shared/icons/AppIcons';
 import { POSTHOG_REPLAY_BLOCK_CLASS } from '@canopy/desktop-instrumentation/posthog-replay-privacy';
-import { SettingsRow, SettingsTextField } from './SettingsLayout';
 
 const TOKEN_SAVE_DEBOUNCE_MS = 600;
 
-// Shared by every Linear key row: a remounted row's Linear read and saves wait
-// behind the unmount flush of the row it replaced, so that write cannot land
-// after a newer edit or leave a stale key on screen.
 let linearTokenWriteQueue: Promise<void> = Promise.resolve();
 
-/**
- * The Linear API key row: the Linear mark, name and status dot over its
- * state in words, the key field, and the secure-storage notices. Returns a
- * bare `SettingsRow`, so the caller places it in a group (the Linear tab).
- *
- * CAN-10582: the saved key never reaches the renderer. With no key saved, a
- * typed key saves itself and stays in the field until focus leaves the field
- * and its reveal button, so a pause while typing can't split it; once one is
- * saved, the empty field replaces it only on Save (a stray keystroke must not
- * replace a key the user can't see), and Remove asks first.
- */
 export function LinearKeyRow(): JSX.Element {
   const [draft, setDraft] = useState('');
   const [stored, setStored] = useState(false);
@@ -61,7 +41,6 @@ export function LinearKeyRow(): JSX.Element {
   const [linearError, setLinearError] = useState<string | null>(null);
   const [linearSaving, setLinearSaving] = useState(false);
   const [removeOpen, setRemoveOpen] = useState(false);
-  // Typing a first key: it autosaves and stays visible until the field blurs.
   const [entering, setEntering] = useState(false);
   const enteringRef = useRef(false);
   const focusedRef = useRef(false);
@@ -72,8 +51,6 @@ export function LinearKeyRow(): JSX.Element {
   const linearSaveTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const latestDraftRef = useRef(draft);
   const lastWriteRef = useRef('');
-  // The edit the last write was made for; Retry repeats it only while the
-  // user hasn't edited or canceled since.
   const lastWriteRevisionRef = useRef(0);
   const linearEditRevisionRef = useRef(0);
   const linearReadRequestRef = useRef(0);
@@ -108,7 +85,7 @@ export function LinearKeyRow(): JSX.Element {
       setLinearStorageFailure(null);
       setLinearError(null);
       setStored(presence.stored);
-      if (recoveredFailedRead) notifyLinearConnectionChanged();
+      if (recoveredFailedRead) notifyLinearConnectionChanged(presence.stored);
     } catch {
       if (
         request !== linearReadRequestRef.current ||
@@ -127,8 +104,6 @@ export function LinearKeyRow(): JSX.Element {
     void loadLinearCredential();
   }, [loadLinearCredential]);
 
-  // Ends first-key entry once what the field shows is saved: the field
-  // empties into the saved state, where only Save replaces the key.
   const settleEntry = useCallback((): void => {
     if (
       !enteringRef.current ||
@@ -143,7 +118,6 @@ export function LinearKeyRow(): JSX.Element {
     setDraftVisible(false);
   }, []);
 
-  /** Writes `token` (empty removes the key); true once it is written. */
   const commitLinearCredential = useCallback(
     async (token: string): Promise<boolean> => {
       const editRevision = linearEditRevisionRef.current;
@@ -170,7 +144,7 @@ export function LinearKeyRow(): JSX.Element {
         if (result.success) {
           lastSavedRef.current = token;
           if (isLatestWrite()) setStored(token.trim().length > 0);
-          notifyLinearConnectionChanged();
+          notifyLinearConnectionChanged(token.trim().length > 0);
         }
         if (!isLatestWrite()) return result.success;
         if (!result.success) {
@@ -224,10 +198,6 @@ export function LinearKeyRow(): JSX.Element {
       if (linearSaveTimer.current) {
         clearTimeout(linearSaveTimer.current);
         linearSaveTimer.current = null;
-        // The same save the timer would have made: it joins the write queue
-        // before this returns, and settles the row (which a hidden Settings
-        // page keeps) when it answers. A replacement typed over a saved key
-        // never schedules one, so it is dropped unsaved.
         void commitLinearCredential(latestDraftRef.current);
       }
     };
@@ -240,8 +210,6 @@ export function LinearKeyRow(): JSX.Element {
     latestDraftRef.current = next;
     setDraft(next);
     if (stored && !enteringRef.current) return;
-    // No key was saved when typing began: the typed key saves itself, as
-    // before, and clearing it removes what it saved.
     enteringRef.current = true;
     setEntering(true);
     if (!next.trim() && !stored && !lastWriteRef.current.trim()) {
@@ -269,9 +237,6 @@ export function LinearKeyRow(): JSX.Element {
     focusedRef.current = true;
   }
 
-  // The field and its reveal button are one focus group: revealing the typed
-  // key keeps it, and leaving both ends entry, so a later clear can't remove
-  // the saved key without Remove's confirmation.
   function handleEntryBlur(event: React.FocusEvent): void {
     const next = event.relatedTarget;
     if (
@@ -286,9 +251,6 @@ export function LinearKeyRow(): JSX.Element {
   const savedState = stored && !entering;
   const replacing = savedState && draft.length > 0;
 
-  // One status line for the Linear row, like the provider rows beside it:
-  // the signed-in account, the key's error, or where to get a key.
-  // The dot waits for the saved key, so it never flashes Not connected.
   let linearHint: ReactNode;
   let linearTone: ProviderStatusDotTone | null;
   if (linearError) {
@@ -308,7 +270,6 @@ export function LinearKeyRow(): JSX.Element {
     linearTone = 'pending';
   } else if (linearStatus.authenticated) {
     linearTone = 'connected';
-    // Session replay blocks the account name, not the copy around it.
     linearHint = linearStatus.displayName ? (
       <>
         Signed in as{' '}
@@ -349,116 +310,43 @@ export function LinearKeyRow(): JSX.Element {
   }
 
   return (
-    <SettingsRow
-      dataTestId="settings-linear"
-      htmlFor={linearInputId}
-      label={
-        <SettingsMarkLabel
-          mark={<LinearIcon size="md" className="shrink-0" aria-hidden />}
-          title="Linear"
-          status={
-            linearTone ? (
-              <ProviderStatusDot
-                tone={linearTone}
-                data-testid="settings-linear-status"
-              />
-            ) : undefined
-          }
-          subtitle={linearHint}
-        />
+    <IssueTrackerKeyRowView
+      provider={LINEAR_ISSUE_TRACKER}
+      inputId={linearInputId}
+      tone={linearTone}
+      hint={linearHint}
+      state={replacing ? 'replacing' : savedState ? 'saved' : 'empty'}
+      saving={linearSaving}
+      loaded={linearLoaded}
+      draft={draft}
+      draftVisible={draftVisible}
+      placeholder={
+        savedState ? 'Saved. Type to replace' : 'lin_api_xxxxxxxxxxxxxxxxxxxx'
       }
-      control={
-        <>
-          <SettingsTextField
-            ref={linearInputRef}
-            id={linearInputId}
-            width="wide"
-            aria-label={
-              savedState ? 'Replace saved Linear API key' : 'Linear API key'
-            }
-            type={draftVisible ? 'text' : 'password'}
-            autoComplete="off"
-            spellCheck={false}
-            value={draft}
-            onChange={handleDraftChange}
-            onFocus={handleEntryFocus}
-            onBlur={handleEntryBlur}
-            onKeyDown={(event): void => {
-              if (event.key === 'Enter' && replacing) {
-                event.preventDefault();
-                saveReplacement();
-              } else if (event.key === 'Escape' && replacing) {
-                event.preventDefault();
-                // Like the disabled Cancel: a running save still lands.
-                if (!linearSaving) cancelReplacement();
-              }
-            }}
-            disabled={!linearLoaded}
-            placeholder={
-              savedState
-                ? 'Saved. Type to replace'
-                : 'lin_api_xxxxxxxxxxxxxxxxxxxx'
-            }
-            data-testid="settings-linear-token-input"
-          />
-          <Button
-            ref={eyeButtonRef}
-            size="compact"
-            variant="ghost"
-            iconOnly
-            aria-label={draftVisible ? 'Hide token' : 'Show token'}
-            onFocus={handleEntryFocus}
-            onBlur={handleEntryBlur}
-            onClick={() => setDraftVisible((prev) => !prev)}
-          >
-            {draftVisible ? (
-              <EyeOffIcon size="sm" aria-hidden />
-            ) : (
-              <EyeIcon size="sm" aria-hidden />
-            )}
-          </Button>
-          {replacing ? (
-            <>
-              <Button
-                size="compact"
-                variant="ghost"
-                disabled={linearSaving}
-                data-testid="settings-linear-token-cancel"
-                onClick={cancelReplacement}
-              >
-                Cancel
-              </Button>
-              <Button
-                size="compact"
-                variant="primary"
-                disabled={linearSaving || !draft.trim()}
-                data-testid="settings-linear-token-save"
-                onClick={saveReplacement}
-              >
-                {linearSaving ? 'Saving…' : 'Save'}
-              </Button>
-            </>
-          ) : savedState ? (
-            <Button
-              ref={removeButtonRef}
-              size="compact"
-              variant="ghost-destructive"
-              disabled={linearSaving}
-              data-testid="settings-linear-token-remove"
-              onClick={() => setRemoveOpen(true)}
-            >
-              Remove
-            </Button>
-          ) : null}
-        </>
-      }
+      inputRef={linearInputRef}
+      eyeButtonRef={eyeButtonRef}
+      removeButtonRef={removeButtonRef}
+      onDraftChange={handleDraftChange}
+      onEntryFocus={handleEntryFocus}
+      onEntryBlur={handleEntryBlur}
+      onKeyDown={(event): void => {
+        if (event.key === 'Enter' && replacing) {
+          event.preventDefault();
+          saveReplacement();
+        } else if (event.key === 'Escape' && replacing) {
+          event.preventDefault();
+          if (!linearSaving) cancelReplacement();
+        }
+      }}
+      onToggleVisible={() => setDraftVisible((prev) => !prev)}
+      onCancel={cancelReplacement}
+      onSave={saveReplacement}
+      onRemove={() => setRemoveOpen(true)}
     >
       <SecureStorageNotice
         failure={linearStorageFailure}
         retrying={linearSaving}
         onRetry={(): void => {
-          // A write the user has since edited over or canceled is not
-          // repeated; Retry re-reads storage instead.
           if (
             linearReadFailedRef.current ||
             lastWriteRevisionRef.current !== linearEditRevisionRef.current
@@ -483,11 +371,10 @@ export function LinearKeyRow(): JSX.Element {
           onCancel={() => setRemoveOpen(false)}
           onConfirm={() => {
             cancelReplacement();
-            // A failed removal shows on the row, like a failed save.
             void commitLinearCredential('').then(() => setRemoveOpen(false));
           }}
         />
       ) : null}
-    </SettingsRow>
+    </IssueTrackerKeyRowView>
   );
 }

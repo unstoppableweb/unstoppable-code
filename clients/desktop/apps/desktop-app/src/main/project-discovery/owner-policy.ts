@@ -16,6 +16,7 @@ import {
 } from '@canopy/protocol/ui-labels';
 import {
   decideSameOwnerAccess,
+  isMissingProjectTarget,
   resolveProjectSavedOwner,
   type ResolvedProjectOwner,
 } from '../lib/project-owner';
@@ -23,7 +24,8 @@ import {
   isOrgCoworkOperationEligible,
   isOrgMemberCodeOperationEligible,
 } from '../lib/org-cowork-binding-deps';
-import { DiscoveryError } from './errors';
+import { getWorkspaceContextService } from '../lib/workspace-context-service';
+import { DiscoveryError, UnreadProjectError } from './errors';
 import {
   getOrganizationMemberships,
   organizationChatsReadiness,
@@ -58,7 +60,6 @@ export interface AuthorizedProject {
   readiness: ProjectReadiness;
   synthetic: boolean;
   inventoryAuthority: LegacyReadAuthority;
-  inventoryOwnerMalformed: boolean;
   config?: WorkspaceConfigFile;
   configAuthority?: LegacyReadAuthority;
 }
@@ -76,7 +77,6 @@ export type AuthorizedProjectIdentity = Pick<
 
 export interface AuthorizedProjectInventory {
   projects: AuthorizedProject[];
-  /** Authority of the index, not of unrelated project manifests. */
   authority: LegacyReadAuthority;
 }
 
@@ -97,7 +97,6 @@ export async function getCallerOwner(
   caller: ProjectDiscoveryCaller,
 ): Promise<ProjectOwnerContext | null> {
   if (caller.kind === 'app_advisor') return null;
-  // A pipeline run reads as its own recorded owner, even when an agent started it.
   if (caller.kind === 'pipeline') return caller.owner;
   const resolved = await resolveProjectSavedOwner({
     projectId: caller.projectId,
@@ -229,7 +228,6 @@ function makeAuthorizedProject(
       ? { lastActivityAt: latestWorktreeActivity(item) }
       : {}),
     isDefault,
-    inventoryOwnerMalformed: inventory.ownerMalformed,
     ...(configSnapshot ? { config: configSnapshot.config } : {}),
     ...(configSnapshot ? { configAuthority: configSnapshot.authority } : {}),
   };
@@ -376,19 +374,28 @@ async function authorizeOwner(
   return decision.kind === 'allowed';
 }
 
+interface UnreadProjects {
+  readonly ids: Set<string>;
+  readonly memberships: boolean;
+}
+
 async function resolveEligibleOwner(
   item: ProjectIdentityItem,
   callerOwner: ProjectOwnerContext | null,
   memberships: ReadonlyMap<string, { id: string; name?: string }>,
+  unread?: UnreadProjects,
 ): Promise<ProjectOwnerContext | null> {
   if (isBotProjectId(item.id)) return null;
   if (
     item.type === 'cowork' &&
     isOrgDefaultCoworkWorkspaceId(item.id) &&
     !memberships.has(organizationIdFromChatsId(item.id))
-  )
+  ) {
+    if (unread?.memberships) unread.ids.add(item.id);
     return null;
+  }
   const resolved = await resolveProjectSavedOwner({ projectId: item.id });
+  if (resolved.kind === 'unknown') unread?.ids.add(item.id);
   if (resolved.kind === 'unknown' || resolved.kind === 'none') return null;
   if (
     item.type === 'cowork' &&
@@ -402,8 +409,10 @@ async function resolveEligibleOwner(
   if (
     resolved.kind === 'organization' &&
     !memberships.has(resolved.organizationId.toLowerCase())
-  )
+  ) {
+    if (unread?.memberships) unread.ids.add(item.id);
     return null;
+  }
   return (await authorizeOwner(callerOwner, resolved, item.id))
     ? resolved
     : null;
@@ -412,14 +421,31 @@ async function resolveEligibleOwner(
 export async function listAuthorizedProjectInventory(
   caller: ProjectDiscoveryCaller,
 ): Promise<AuthorizedProjectInventory> {
+  const { projects, authority } = await readAuthorizedInventory(caller);
+  return { projects, authority };
+}
+
+async function readAuthorizedInventory(
+  caller: ProjectDiscoveryCaller,
+): Promise<
+  AuthorizedProjectInventory & { readonly unreadIds: ReadonlySet<string> }
+> {
   const callerOwner = await getCallerOwner(caller);
   const inventory = await readProjectInventory();
-  // An absent index is a fresh-install empty success, not evidence that Chats
-  // was missing and should be represented with a synthetic descriptor.
   if (inventory.indexAuthority === 'absent') {
-    return { projects: [], authority: inventory.indexAuthority };
+    return {
+      projects: [],
+      authority: inventory.indexAuthority,
+      unreadIds: new Set(),
+    };
   }
+  const accountWasUnread = getWorkspaceContextService().accountUnavailable();
   const organizations = await getOrganizationMemberships();
+  const unread: UnreadProjects = {
+    ids: new Set(inventory.unloadedIds),
+    memberships:
+      accountWasUnread || getWorkspaceContextService().accountUnavailable(),
+  };
   const memberships = membershipsById(organizations);
   const organizationDependencies: OrganizationReadinessDependencies = {
     getOrganizations: () => Promise.resolve(organizations),
@@ -431,7 +457,12 @@ export async function listAuthorizedProjectInventory(
   const indexedIds = new Set(inventory.items.map((item) => item.id));
 
   for (const item of inventory.items) {
-    const owner = await resolveEligibleOwner(item, callerOwner, memberships);
+    const owner = await resolveEligibleOwner(
+      item,
+      callerOwner,
+      memberships,
+      unread,
+    );
     if (!owner) continue;
 
     const configSnapshot = await readConfigForReadiness(item.id);
@@ -480,8 +511,6 @@ export async function listAuthorizedProjectInventory(
     );
   }
 
-  // Saved origin ownership may outlive account membership. Advertise only an
-  // unavailable missing-Chats descriptor, never task contents or a fallback.
   const chatsOrganizations = [...organizations];
   if (
     callerOwner?.kind === 'organization' &&
@@ -507,10 +536,13 @@ export async function listAuthorizedProjectInventory(
     );
   }
 
-  return { projects, authority: inventory.indexAuthority };
+  return {
+    projects,
+    authority: inventory.indexAuthority,
+    unreadIds: unread.ids,
+  };
 }
 
-/** Authorize one indexed project without sidebar, script or hook projection. */
 export async function requireAuthorizedProjectIdentity(
   projectId: string,
   caller: ProjectDiscoveryCaller,
@@ -587,11 +619,20 @@ export async function listAuthorizedProjects(
   return (await listAuthorizedProjectInventory(caller)).projects;
 }
 
+async function projectNotFound(
+  projectId: string,
+  unread: boolean,
+): Promise<DiscoveryError> {
+  return unread && !(await isMissingProjectTarget({ projectId }))
+    ? new UnreadProjectError()
+    : new DiscoveryError('not_found', 'Project was not found.');
+}
+
 export async function requireAuthorizedProject(
   projectId: string,
   caller: ProjectDiscoveryCaller,
 ): Promise<AuthorizedProject> {
-  const inventory = await listAuthorizedProjectInventory(caller);
+  const inventory = await readAuthorizedInventory(caller);
   if (inventory.authority === 'partial') {
     throw new DiscoveryError(
       'execution_failed',
@@ -601,12 +642,8 @@ export async function requireAuthorizedProject(
   const project = inventory.projects.find(
     (candidate) => candidate.projectId === projectId,
   );
-  if (!project) {
-    throw new DiscoveryError('not_found', 'Project was not found.');
-  }
-  if (project.synthetic) {
-    throw new DiscoveryError('not_found', 'Project was not found.');
-  }
+  if (!project || project.synthetic)
+    throw await projectNotFound(projectId, inventory.unreadIds.has(projectId));
 
   const callerOwner = await getCallerOwner(caller);
   const targetOwner: ResolvedProjectOwner = await resolveProjectSavedOwner({
@@ -615,9 +652,8 @@ export async function requireAuthorizedProject(
       ? { worktreeId: caller.worktreeId }
       : {}),
   });
-  if (targetOwner.kind === 'unknown' || targetOwner.kind === 'none') {
-    throw new DiscoveryError('not_found', 'Project was not found.');
-  }
+  if (targetOwner.kind === 'unknown' || targetOwner.kind === 'none')
+    throw await projectNotFound(projectId, targetOwner.kind === 'unknown');
   const decision = await decideSameOwnerAccess(
     callerOwner ?? appAdvisorOwner,
     { projectId },

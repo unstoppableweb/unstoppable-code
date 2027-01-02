@@ -23,12 +23,10 @@ import {
   Surface,
 } from '@canopy/ui-shared/components';
 
-/** Max event chips shown per cell before collapsing into a "+N more" button. */
 export const MAX_CHIPS_PER_CELL = 3;
 
 interface MonthGridProps {
   anchorDate: Date;
-  /** Condensed fire groups (one chip per group). */
   groups: CalendarEventGroup[];
   now: Date;
   selectedActivityId: string | null;
@@ -98,11 +96,6 @@ function MonthGridEvent({
   );
 }
 
-/**
- * Six-row (6×7) month grid. Out-of-month days are dimmed; today's date carries
- * a red marker. Each cell shows up to `MAX_CHIPS_PER_CELL` condensed chips, then
- * a "+N more" button that jumps to that day's Day view.
- */
 export function MonthGrid({
   anchorDate,
   groups,
@@ -189,8 +182,6 @@ export function MonthGrid({
                     />
                   ))}
                   {moreCount > 0 && (
-                    // The link takes the cell's 3xs copy size; the inset lines it
-                    // up with the chips' labels.
                     <div className="px-1 py-0.5 text-3xs">
                       <Button
                         variant="link"

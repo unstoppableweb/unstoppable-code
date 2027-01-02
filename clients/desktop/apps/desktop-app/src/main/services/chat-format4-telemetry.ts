@@ -1,17 +1,9 @@
-import { AsyncLocalStorage } from 'node:async_hooks';
 import { createDesktopInstrumentationOperationKey } from '@canopy/desktop-instrumentation';
 import {
   startDesktopOperation,
   succeedDesktopOperation,
 } from '@canopy/desktop-instrumentation/node';
 import { ChatDeltaJournalIntegrityError } from '../lib/chat-delta-journal/format';
-
-/**
- * Field evidence for chat storage format 4 promotion (CAN-6217): one
- * `chat:storage_format4_update` event per outcome, carrying only the fixed
- * codes below. Never a chat, worktree, scope or path identifier, a file name,
- * or an error message.
- */
 
 export const CHAT_FORMAT4_EVENTS = [
   'promoted',
@@ -28,7 +20,6 @@ export const CHAT_FORMAT4_EVENTS = [
 ] as const;
 export type ChatFormat4Event = (typeof CHAT_FORMAT4_EVENTS)[number];
 
-/** Why a promotion attempt failed, from the error's class and code only. */
 export const CHAT_FORMAT4_REASONS = [
   'none',
   'disk_full',
@@ -41,7 +32,6 @@ export const CHAT_FORMAT4_REASONS = [
 ] as const;
 export type ChatFormat4Reason = (typeof CHAT_FORMAT4_REASONS)[number];
 
-/** Why the background sweep (CAN-7178) is waiting, from its own checks only. */
 export const CHAT_FORMAT4_PAUSE_REASONS = [
   'none',
   'activity',
@@ -55,15 +45,9 @@ export type ChatFormat4PauseReason = Exclude<
   'none'
 >;
 
-/**
- * What started the work an event reports (CAN-7178): the background sweep,
- * an ordinary load, or the flip build's pre-handoff pass (CAN-7178 PR 3).
- * Exactly these three values; never an identifier.
- */
 export const CHAT_FORMAT4_TRIGGERS = ['sweep', 'load', 'pre-handoff'] as const;
 export type ChatFormat4Trigger = (typeof CHAT_FORMAT4_TRIGGERS)[number];
 
-/** Scopes a sweep pass left below format 4, bucketed; never a count or name. */
 export const CHAT_FORMAT4_REMAINING_BUCKETS = [
   'none',
   '0',
@@ -75,7 +59,6 @@ export const CHAT_FORMAT4_REMAINING_BUCKETS = [
 export type ChatFormat4RemainingBucket =
   (typeof CHAT_FORMAT4_REMAINING_BUCKETS)[number];
 
-/** Format 4 checkpoints faster than the first bucket are not sent. */
 export const CHAT_FORMAT4_SLOW_CHECKPOINT_MS = 1_000;
 export const CHAT_FORMAT4_DURATION_BUCKETS = [
   'none',
@@ -86,7 +69,6 @@ export const CHAT_FORMAT4_DURATION_BUCKETS = [
 export type ChatFormat4DurationBucket =
   (typeof CHAT_FORMAT4_DURATION_BUCKETS)[number];
 
-/** Attempts are numbered 1 to 6 (an initial attempt and five retries). */
 export const CHAT_FORMAT4_MAX_ATTEMPT = 6;
 
 export type ChatFormat4Outcome = (
@@ -105,20 +87,13 @@ export type ChatFormat4Outcome = (
       readonly event: 'sweep_scope_backed_off';
       readonly reason: ChatFormat4Reason;
     }
-  /**
-   * Unrecoverable legacy snapshots were set aside and the scope promoted;
-   * `lostRecords` journal records referred to chats only they held, and
-   * migration skipped them (CAN-8009).
-   */
   | { readonly event: 'sweep_scope_quarantined'; readonly lostRecords: number }
   | {
       readonly event: 'prehandoff_completed' | 'prehandoff_bound_exceeded';
       readonly durationMs: number;
-      /** Unknown when the pass abandoned its scan; sent as `none`. */
       readonly remaining: number | undefined;
     }
 ) & {
-  /** Set by whoever reports the outcome; see `chatFormat4TriggerLabel`. */
   readonly trigger?: ChatFormat4Trigger;
 };
 
@@ -129,14 +104,12 @@ export type ChatFormat4Labels = {
   readonly format4_duration_bucket: ChatFormat4DurationBucket;
   readonly format4_remaining_bucket: ChatFormat4RemainingBucket;
   readonly format4_pause_reason: (typeof CHAT_FORMAT4_PAUSE_REASONS)[number];
-  /** `sweep_scope_quarantined` only: journal records skipped (CAN-8009). */
   readonly format4_lost_records_bucket: ChatFormat4RemainingBucket;
   readonly format4_trigger: ChatFormat4Trigger;
 };
 
 const OPERATION = 'canopy.chat_storage_format4';
 
-/** The failure class of a promotion error: its type and code, never its text. */
 export function chatFormat4FailureReason(error: unknown): ChatFormat4Reason {
   if (error instanceof ChatDeltaJournalIntegrityError) return 'integrity';
   const code: unknown =
@@ -180,11 +153,6 @@ function attemptLabel(attempt: number): number {
   return Math.min(attempt, CHAT_FORMAT4_MAX_ATTEMPT);
 }
 
-/**
- * The trigger an outcome is labelled with: its own when it is one of the
- * three fixed values, else the sweep for the sweep's own events and a load
- * for everything else.
- */
 export function chatFormat4TriggerLabel(
   outcome: ChatFormat4Outcome,
 ): ChatFormat4Trigger {
@@ -196,10 +164,6 @@ export function chatFormat4TriggerLabel(
   return outcome.event.startsWith('sweep_') ? 'sweep' : 'load';
 }
 
-/**
- * The labels one outcome sends: exactly the eight declared keys, each a
- * fixed code or a bounded number, whatever the caller passed.
- */
 export function chatFormat4Labels(
   outcome: ChatFormat4Outcome,
 ): ChatFormat4Labels {
@@ -277,8 +241,6 @@ function outcomeLabels(
         format4_lost_records_bucket: 'none',
       };
     case 'sweep_scope_quarantined': {
-      // Records for chats only the set-aside files held were skipped; a
-      // count the caller didn't pass as a whole number is sent as `none`.
       const lost = Number.isInteger(outcome.lostRecords)
         ? Math.max(0, outcome.lostRecords)
         : undefined;
@@ -323,42 +285,20 @@ function reasonLabel(reason: unknown): ChatFormat4Reason {
   return CHAT_FORMAT4_REASONS.find((value) => value === reason) ?? 'other';
 }
 
-const preHandoffWork = new AsyncLocalStorage<true>();
-
-/**
- * Runs `work` so every format 4 outcome recorded while it runs, the
- * repository's own promotion outcomes included, is labelled `pre-handoff`.
- */
-export function withChatFormat4PreHandoffTrigger<T>(
-  work: () => Promise<T>,
-): Promise<T> {
-  return preHandoffWork.run(true, work);
-}
-
-/**
- * Records one format 4 outcome after the current task, so it never delays or
- * changes the storage work. Checkpoints under one second are not sent.
- */
 export function recordChatFormat4Outcome(outcome: ChatFormat4Outcome): void {
   if (
     outcome.event === 'slow_checkpoint' &&
     !(outcome.durationMs >= CHAT_FORMAT4_SLOW_CHECKPOINT_MS)
   )
     return;
-  const recorded: ChatFormat4Outcome =
-    preHandoffWork.getStore() === true
-      ? { ...outcome, trigger: 'pre-handoff' }
-      : outcome;
   setImmediate(() => {
     try {
-      const context = chatFormat4Labels(recorded);
+      const context = chatFormat4Labels(outcome);
       const operationKey = createDesktopInstrumentationOperationKey(
         `${OPERATION}:${context.format4_event}:${Date.now()}`,
       );
       startDesktopOperation(OPERATION, { operationKey, context });
       succeedDesktopOperation(OPERATION, { operationKey, context });
-    } catch {
-      // Telemetry never affects chat storage.
-    }
+    } catch {}
   });
 }

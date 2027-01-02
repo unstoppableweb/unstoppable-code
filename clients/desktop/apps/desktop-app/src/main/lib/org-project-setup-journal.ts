@@ -20,12 +20,6 @@ export type SetupPhase =
   | 'promoted'
   | 'bound'
   | 'completing'
-  /**
-   * The claim lapsed before completion landed (CAN-3129). The journal's
-   * operation and fence are the latest claim this device holds; the next step
-   * asks the server to reclaim exactly that claim, re-binds under the answer
-   * and completes. Never detached: the instance is still this checkout's.
-   */
   | 'reclaiming'
   | 'done'
   | 'failed'
@@ -33,19 +27,12 @@ export type SetupPhase =
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 export interface SetupJournalV1 {
   version: 1;
-  /**
-   * The journal's own identity: its file name and its staging directory are
-   * derived from it. A reclaim replaces `operationId`, so nothing local may be
-   * keyed by the server's operation. Journals written before this field read
-   * with `journalId === operationId`, which is how they were named.
-   */
   journalId: string;
   projectId: string;
   organizationId: string;
   instanceId: string;
   operationId: string;
   idempotencyKey: string;
-  /** The per-attempt nonce the idempotency key was derived from. */
   attemptNonce: string;
   fencingGeneration: number;
   localWorkspaceId: string;
@@ -55,50 +42,27 @@ export interface SetupJournalV1 {
   phase: SetupPhase;
   errorCode?: string;
   updatedAt: string;
-  /**
-   * Present when this attempt converts the existing workspace
-   * `localWorkspaceId` in place (CAN-3415) instead of cloning a new one. Its
-   * `finalPath` is that workspace's checkout and nothing is staged. An
-   * attempt that does not finish is rolled back to Personal, restoring the
-   * conversion record the workspace had before.
-   */
   conversion?: { previousOwnershipTransfer?: WorkspaceOwnershipTransfer };
-  /** Existing checkout adoption: nothing at `finalPath` was created by setup. */
   adoption?: { createdRepo?: true };
-  /**
-   * A new organization copy of a multi-repo share (CAN-4856). `finalPath` is
-   * the root the fork staged, unindexed; the bind registers it as a bound
-   * workspace with these repositories. The fork owns the staged root: only the
-   * marker-proven sweep removal ever deletes it on this journal's behalf.
-   */
   copy?: SetupJournalCopy;
 }
 
-/** A copy repository: `repository` is `null` for a snapshot (no holder). */
 export interface SetupJournalCopyRepository {
   relativePath: string;
   name: string;
   repository: OrgProjectRepository | null;
 }
 
-/** A repository a bound copy registers (CAN-4856); the marker's own entry. */
 export type BoundCopyRepository = SetupJournalCopyRepository;
 
 export interface SetupJournalCopy {
-  /** The 64-hex creation key; ties the journal to its staged root. */
   creationKey: string;
   name: string;
   repositories: SetupJournalCopyRepository[];
 }
 
-/**
- * A multi-repo root's child path, as `multiRepoSetupRelativePath` writes it.
- * Every reader validates against this one pattern.
- */
-export const MULTI_REPO_CHILD_RELATIVE_PATH =
-  /^repos\/r[0-9]{2}-[a-z0-9_-]{1,64}$/;
+const MULTI_REPO_CHILD_RELATIVE_PATH = /^repos\/r[0-9]{2}-[a-z0-9_-]{1,64}$/;
 
-/** A malformed marker rejects the whole journal; it never reads as plain v1. */
 function normalizeSetupJournalCopy(value: unknown): SetupJournalCopy | null {
   if (typeof value !== 'object' || value === null || Array.isArray(value))
     return null;
@@ -131,8 +95,6 @@ function normalizeSetupJournalCopy(value: unknown): SetupJournalCopy | null {
       typeof entry.name !== 'string' ||
       !entry.name.trim() ||
       !('repository' in entry) ||
-      // Identities need not be unique: two share repositories can resolve to
-      // one holder project.
       (entry.repository !== null && !isOrgProjectRepository(entry.repository))
     )
       return null;
@@ -152,7 +114,6 @@ export interface MultiRepoSetupRepository {
   validated: boolean;
 }
 
-/** Fresh setup only: a v2 journal cannot authorize adoption or conversion. */
 export interface SetupJournalV2 extends Omit<
   SetupJournalV1,
   'version' | 'conversion' | 'adoption' | 'copy'
@@ -200,15 +161,8 @@ export function isSetupPhase(value: unknown): value is SetupPhase {
     'cancelled',
   ].some((phase) => phase === value);
 }
-/**
- * A new organization copy's journal (CAN-4856) is written as version 3 and
- * read back as a v1 journal carrying `copy`. A build without CAN-4856 accepts
- * only versions 1 and 2, so it keeps the file as unreadable instead of
- * dropping `copy` and resuming the copy as plain single-repo setup.
- */
 const COPY_JOURNAL_FILE_VERSION = 3;
 
-/** Corrupt journals never authorize filesystem mutations. */
 export function normalizeSetupJournal(value: unknown): SetupJournal | null {
   if (
     typeof value === 'object' &&
@@ -309,19 +263,12 @@ export function normalizeSetupJournal(value: unknown): SetupJournal | null {
   return normalizeSetupJournalV1(value, false);
 }
 
-/** A journal as it is written to disk; see {@link COPY_JOURNAL_FILE_VERSION}. */
 export function serializeSetupJournal(journal: SetupJournal): string {
   return JSON.stringify(
     journal.version === 1 && journal.copy !== undefined
       ? { ...journal, version: COPY_JOURNAL_FILE_VERSION }
       : journal,
   );
-}
-
-/** Whether `journal`, as written to disk, reads back as a valid journal. */
-export function isPersistableSetupJournal(journal: SetupJournal): boolean {
-  const written: unknown = JSON.parse(serializeSetupJournal(journal));
-  return normalizeSetupJournal(written) !== null;
 }
 
 function normalizeSetupJournalV1(
@@ -390,9 +337,6 @@ function normalizeSetupJournalV1(
     typeof destinationRoot !== 'string' ||
     !isAbsolute(destinationRoot) ||
     typeof finalPath !== 'string' ||
-    // `dirname` answers lexically, so `<root>/..` looks like a child of the
-    // root while the filesystem resolves it to the root's parent. The checkout
-    // has to be a real name inside the destination, not a way back out of it.
     finalPath !== normalize(finalPath) ||
     dirname(finalPath) !== destinationRoot ||
     basename(finalPath) === '.' ||
@@ -408,7 +352,6 @@ function normalizeSetupJournalV1(
     (adoption !== undefined && adoptionRecord === undefined) ||
     (conversionRecord !== undefined && adoptionRecord !== undefined) ||
     copyMarker === null ||
-    // Only a copy file carries the marker, and it always does.
     (copyMarker !== undefined) !== copyFile ||
     (copyMarker !== undefined &&
       (conversionRecord !== undefined || adoptionRecord !== undefined)) ||
@@ -460,15 +403,6 @@ function normalizeSetupJournalV1(
   return journal;
 }
 
-/**
- * QA lever for interrupting a setup at a known point (CAN-3129):
- *
- *   CANOPY_DEV_ORG_PROJECT_SETUP_PAUSE=completing:120 npm run dev
- *
- * holds every setup for that many seconds right after its journal records
- * that phase, before the mutation the phase announces. Packaged builds never
- * read it. Anything malformed is ignored.
- */
 export function parseOrgProjectSetupPause(
   value: string | undefined,
 ): { phase: SetupPhase; ms: number } | null {

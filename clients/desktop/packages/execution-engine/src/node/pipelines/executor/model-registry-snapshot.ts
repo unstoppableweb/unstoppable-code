@@ -10,11 +10,6 @@ import {
 import { getModelHarnessAssignmentSnapshot } from '../../../model-harnesses';
 import type { ModelRegistrySnapshot } from '../../../builtin-actions/_lib/model-registry';
 
-/**
- * This process's model registry, as action subprocesses receive it in their
- * branded environment and a daemon launch carries it (CAN-5095). Parsed by
- * `hydrateModelRegistryFromEnv` and `applyModelRegistrySnapshot`.
- */
 export function buildModelRegistrySnapshot(): ModelRegistrySnapshot & {
   readonly MODEL_CATALOG: string;
   readonly MODEL_HARNESS_ASSIGNMENTS: string;
@@ -39,7 +34,6 @@ export function buildModelRegistrySnapshot(): ModelRegistrySnapshot & {
       version: 1,
       claudeModels: [...CLAUDE_MODELS],
       codexModels: [...CODEX_MODELS],
-      // Policy identity must not depend on a live inference gateway route.
       policyModelIds: Object.fromEntries(
         [...CLAUDE_MODELS, ...CODEX_MODELS].map((model) => [
           model,

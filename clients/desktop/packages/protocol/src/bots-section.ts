@@ -1,6 +1,5 @@
 import { isBotLive, type BotLivenessSource } from './bot-liveness';
 
-/** The registry fields the Bots section reads; `BotRecord` fits. */
 export interface BotsSectionSource extends BotLivenessSource {
   readonly botId: string;
   readonly kind: 'default' | 'custom';
@@ -9,7 +8,6 @@ export interface BotsSectionSource extends BotLivenessSource {
   readonly pinnedToTop: boolean;
 }
 
-/** Bots by name, case-insensitively, then by ID. */
 export function compareBotsByName(
   a: Pick<BotsSectionSource, 'botId' | 'name'>,
   b: Pick<BotsSectionSource, 'botId' | 'name'>,
@@ -20,15 +18,6 @@ export function compareBotsByName(
   );
 }
 
-/**
- * The Bots section's rows (decisions D1, N8), the one rule for every surface
- * that lists them: live Bots listed in the section (`showInSidebar`), the
- * Bots the person pinned to the top first in registry order, then the
- * default Bot, then the rest by name; the person's dragged order
- * (`orderBotsSectionRows`) then rearranges each of those two groups. Hide
- * from sidebar hides only that row (`showInSidebar: false`; the Bot keeps
- * running), so a hidden default Bot is not listed. An archived or deleted Bot is not listed (BOTS-56).
- */
 export function botsSectionRows<T extends BotsSectionSource>(
   bots: readonly T[],
 ): T[] {
@@ -43,14 +32,6 @@ export function botsSectionRows<T extends BotsSectionSource>(
   return [...seated, ...(defaultBot ? [defaultBot] : []), ...rest];
 }
 
-/**
- * The Bots section rows in the order the person dragged them into
- * (CAN-10632). `rows` come from `botsSectionRows`; the Bots pinned to the top
- * stay a group above the rest. Inside each group, Bots named in `order` come
- * first in that order, then the others in their usual order, so a Bot added
- * since lands last. Ids in `order` that no row has are ignored; an empty
- * order changes nothing.
- */
 export function orderBotsSectionRows<T extends BotsSectionSource>(
   rows: readonly T[],
   order: readonly string[],
@@ -75,14 +56,6 @@ export function orderBotsSectionRows<T extends BotsSectionSource>(
   ];
 }
 
-/**
- * The order to store after the person drops the Bot `activeId` on the Bot
- * `overId` (CAN-10632): `rows` (as shown, from `orderBotsSectionRows`) with
- * the dragged Bot moved to the other's place, then the stored ids no row has
- * now (another computer's Bots, hidden ones), so those keep their order.
- * `null` when the drop moves nothing: either Bot is missing, they are the
- * same, or only one of them is pinned to the top.
- */
 export function reorderBotsSection(
   rows: readonly Pick<BotsSectionSource, 'botId' | 'pinnedToTop'>[],
   order: readonly string[],

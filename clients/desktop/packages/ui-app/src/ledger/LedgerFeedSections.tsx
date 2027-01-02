@@ -57,9 +57,7 @@ type ActivityProps = Omit<
 >;
 
 export interface LedgerFeedSectionsProps extends ActivityProps {
-  /** This device's Ledger; the sections need a host that holds one. */
   readonly local: LedgerFeedLocal;
-  /** The client's Activity reads; retained stores may be supplied by a host. */
   readonly feedClient: LedgerFeedClient;
   readonly activityStore?: LedgerFeedStore;
   readonly workStore?: LedgerFeedWorkStore;
@@ -69,11 +67,9 @@ export interface LedgerFeedSectionsProps extends ActivityProps {
   readonly personActorId?: string | null;
   readonly scopeNames: LedgerScopeNamesFor;
   readonly onOpenScope?: (scope: LedgerViewScope) => void;
-  /** The page's heading, which scrolls with the sections. */
   readonly heading?: ReactNode;
 }
 
-/** The Feed page's shared Needs you, Operations and Activity sections. */
 export function LedgerFeedSections({
   local,
   feedClient,
@@ -159,13 +155,11 @@ export function LedgerFeedSections({
   useEffect(() => {
     const state = workStore.getState();
     const disconnect = state.connect();
-    // A retained store refreshes on each visit; an idle one loads below.
     if (state.work.status !== 'idle') void state.load();
     if (state.reviews.status !== 'idle') void state.loadReviews();
     return disconnect;
   }, [workStore]);
 
-  // An account change resets the retained store to idle while the page is open.
   useEffect(() => {
     if (workListStatus === 'idle') void workStore.getState().load();
   }, [workListStatus, workStore]);
@@ -206,7 +200,6 @@ export function LedgerFeedSections({
       workStore.getState().resolveCloseIntent(choice),
     [workStore],
   );
-  // Open entry opens it in Activity and scrolls to its row.
   const revealEntry = useLedgerEntryReveal();
   const onOpenEntry = useCallback(
     (scope: LedgerViewScope, entryId: string): void => {
@@ -222,12 +215,6 @@ export function LedgerFeedSections({
     [revealEntry],
   );
 
-  // The page scrolls as one, its scrollbar at the page's edge: the heading
-  // and sections move together in the Feed's page column, as wide as
-  // Workflows so the Operations table has room. The scroller is positioned so a row's visually hidden actions lay out in it,
-  // not in the page around it, which would then scroll past the Feed. Its
-  // gutter is reserved on both edges, as the desktop's pages reserve theirs,
-  // so the centered content keeps its place whether or not it overflows.
   return (
     <div
       ref={scrollRef}
@@ -237,8 +224,6 @@ export function LedgerFeedSections({
       style={{ scrollbarGutter: 'stable both-edges' }}
     >
       <PageColumn width="wide" data-testid="ledger-feed-page-column">
-        {/* The heading introduces the sections, 16px above them, as it does
-            the Feed's list. */}
         <Stack gap="group">
           {heading}
           <div className="flex min-w-0 flex-col gap-8 pb-8">

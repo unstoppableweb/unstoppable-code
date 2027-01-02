@@ -5,7 +5,6 @@ export interface SubagentReferenceAttachmentProps {
   readonly title: string;
 }
 
-/** Right-aligned attachment row that sits above a message bubble. */
 export function SubagentReferenceAttachment({
   title,
 }: SubagentReferenceAttachmentProps): JSX.Element {

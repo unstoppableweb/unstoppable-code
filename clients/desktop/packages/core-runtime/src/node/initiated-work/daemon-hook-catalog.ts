@@ -22,11 +22,6 @@ async function pathExists(path: string): Promise<boolean> {
   }
 }
 
-/**
- * Validates a logical skill source ID (e.g. `github:owner:repo`, `local:...`,
- * `builtin:...`). Colons are valid and expected; path separators, traversal
- * segments, and control characters are rejected.
- */
 function isSafeSkillSourceId(sourceId: string): boolean {
   if (sourceId.length === 0 || sourceId.length > 256) return false;
   if (sourceId === '.' || sourceId === '..') return false;
@@ -38,10 +33,6 @@ function isSafeSkillSourceId(sourceId: string): boolean {
   return true;
 }
 
-/**
- * Converts a logical skill source ID into its Windows percent-encoded on-disk
- * directory segment, matching `getSkillSourceDirectoryName` on `win32`.
- */
 function encodeWindowsSkillSourceDirectoryName(sourceId: string): string {
   const escaped = Array.from(sourceId, (character) => {
     const codePoint = character.charCodeAt(0);
@@ -114,11 +105,6 @@ export function parseGitHubRepoFromUrl(sourceUrl: string): string | undefined {
   }
 }
 
-/**
- * Read-only summary of installed skills and marketplaces under `dataRoot`.
- * Used when `core.initiatedWork.hookRun.inspectChatPluginDependencies` is
- * called without an explicit `installedCatalog` snapshot; never writes.
- */
 export async function readDaemonHookDiskCatalogSummary(
   dataRoot: string,
 ): Promise<CoreHookInstalledCatalogSummary> {
@@ -162,9 +148,7 @@ export async function readDaemonHookDiskCatalogSummary(
         });
       }
     }
-  } catch {
-    // Missing or unreadable lock file yields no disk skills.
-  }
+  } catch {}
 
   try {
     const cacheRaw = await readFile(
@@ -182,9 +166,6 @@ export async function readDaemonHookDiskCatalogSummary(
           continue;
         }
         const plugins: CoreHookInstalledMarketplaceSummary['plugins'] = [];
-        // The same rows again under a differing listed name, which a share
-        // names a plugin by (CAN-10032); appended last, so the cap drops
-        // these first.
         const listed: CoreHookInstalledMarketplaceSummary['plugins'] = [];
         if (Array.isArray(entry.plugins)) {
           for (const plugin of entry.plugins) {
@@ -233,9 +214,7 @@ export async function readDaemonHookDiskCatalogSummary(
         });
       }
     }
-  } catch {
-    // Missing or unreadable plugins cache yields no disk marketplaces.
-  }
+  } catch {}
 
   return { skills, marketplaces };
 }

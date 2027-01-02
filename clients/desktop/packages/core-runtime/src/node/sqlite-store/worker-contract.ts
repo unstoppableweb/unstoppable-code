@@ -1,7 +1,10 @@
 import { Buffer } from 'node:buffer';
 import { basename } from 'node:path';
 import { types } from 'node:util';
+import { isPlatformOperatingSystem } from '../../platform/operating-system';
 import type { PlatformOperatingSystem } from '../../platform/platform-services';
+import type { CoverageOutcomes } from './coverage';
+import type { SqliteStoreWriteMode } from './definition';
 import {
   SqliteStoreError,
   isPortableSqliteStoreError,
@@ -10,9 +13,7 @@ import {
   type SqliteStoreErrorReason,
 } from './errors';
 import { isLosslessAbsolutePath } from './path-identity';
-import { isPlatformOperatingSystem } from './platform-gate';
 
-/** The host and its worker use the same monotonic deadline scale. */
 export function monotonicNow(): number {
   return performance.timeOrigin + performance.now();
 }
@@ -28,8 +29,8 @@ export function callTimeout(): SqliteStoreError {
 }
 
 export interface SqliteStoreWorkerData {
+  readonly writeModeKind?: SqliteStoreWriteMode['kind'];
   readonly storeId: string;
-  /** The worker refuses to start unless its store definition has this namespace. */
   readonly namespaceId: string;
   readonly dataRoot: string;
   readonly platform: PlatformOperatingSystem;
@@ -41,11 +42,9 @@ export interface SqliteStoreWorkerData {
 export interface SqliteStoreDatabaseRef {
   readonly key: string;
   readonly path: string;
-  /** The folded registration identity and the exact canonical path. */
   readonly identity: string;
   readonly exactIdentity: string;
   readonly shared: boolean;
-  /** The host admits exclusive creation for this registered key. */
   readonly claimFreshFile: boolean;
   readonly folderDatabaseNames: readonly string[];
 }
@@ -63,15 +62,35 @@ export type SqliteStoreDatabaseRequest =
       readonly method: string;
       readonly args: unknown;
       readonly idempotencyKey?: string;
+      readonly sequence?: number;
+      readonly durable?: boolean;
     })
+  | (DatabaseRequest & { readonly type: 'flush'; readonly durable: boolean })
   | (DatabaseRequest & { readonly type: 'info' });
 
 export type SqliteStoreWorkerRequest =
   | SqliteStoreDatabaseRequest
   | { readonly type: 'stats'; readonly id: number }
-  | { readonly type: 'close'; readonly id: number };
+  | {
+      readonly type: 'close';
+      readonly id: number;
+      readonly reason?: 'idle' | 'shutdown';
+    };
 
-/** An accepted identity grant stays held until worker exit, even if open fails. */
+export type SqliteStoreReopenAnswer =
+  | {
+      readonly type: 'reopenAnswer';
+      readonly id: number;
+      readonly ok: true;
+      readonly database: SqliteStoreDatabaseRef;
+    }
+  | {
+      readonly type: 'reopenAnswer';
+      readonly id: number;
+      readonly ok: false;
+      readonly error: PortableSqliteStoreError;
+    };
+
 export type SqliteStoreWorkerControl =
   | {
       readonly type: 'identity_grant' | 'image_grant' | 'retire';
@@ -84,6 +103,11 @@ export type SqliteStoreWorkerControl =
     };
 
 export type SqliteStoreWorkerMessage =
+  | (CoverageOutcomes & {
+      readonly type: 'outcomes';
+      readonly incarnation: string;
+    })
+  | { readonly type: 'reopen'; readonly id: number; readonly key: string }
   | { readonly type: 'ready' }
   | { readonly type: 'startFailed'; readonly error: PortableSqliteStoreError }
   | {
@@ -99,10 +123,17 @@ export type SqliteStoreWorkerMessage =
       readonly ok: false;
       readonly error: PortableSqliteStoreError;
       readonly opened?: true;
+      readonly incarnation?: string;
     }
   | {
-      readonly type: 'closed' | 'image_grant_request' | 'image_grant_released';
+      readonly type: 'image_grant_request' | 'image_grant_released';
       readonly id: number;
+    }
+  | {
+      readonly type: 'closed';
+      readonly id: number;
+      readonly kept?: true;
+      readonly keptFor?: 'buffer';
     }
   | {
       readonly type: 'identity_grant_request';
@@ -118,6 +149,11 @@ export type SqliteStoreWorkerMessage =
     };
 
 export interface SqliteStoreStats {
+  readonly bufferedCalls?: number;
+  readonly buffersAwaitingCommit?: number;
+  readonly carriedBuffers?: number;
+  readonly openDatabases?: number;
+  readonly maxOpenDatabases?: number;
   readonly copyFolders: number;
   readonly checkpointIncomplete: number;
   readonly activeCalls: number;
@@ -125,7 +161,11 @@ export interface SqliteStoreStats {
 }
 
 export type SqliteStoreDatabaseInfo =
-  | { readonly schemaVersion: number; readonly readOnly: false }
+  | {
+      readonly schemaVersion: number;
+      readonly readOnly: false;
+      readonly incarnation?: string;
+    }
   | {
       readonly schemaVersion: number;
       readonly readOnly: true;
@@ -137,6 +177,23 @@ export interface SqliteStoreWriteResult {
   readonly result: unknown;
   readonly replayed: boolean;
 }
+
+export type SqliteStoreBatchedWriteResult =
+  | { readonly status: 'accepted'; readonly incarnation: string }
+  | {
+      readonly status: 'committed';
+      readonly incarnation: string;
+      readonly result: unknown;
+      readonly replayed: false;
+    };
+
+export type SqliteStoreFlushResult =
+  | {
+      readonly committed: number;
+      readonly failed: number;
+      readonly incarnation: string;
+    }
+  | { readonly committed: 0; readonly failed: 0; readonly readOnly: true };
 
 export interface SqliteStoreCoverageWindow {
   readonly from: number;
@@ -168,12 +225,14 @@ function isRecord(value: unknown): value is object {
   return prototype === Object.prototype || prototype === null;
 }
 
+const ACCESSOR = Symbol('accessor');
+
 function field(value: object, key: string): unknown {
   const descriptor = Object.getOwnPropertyDescriptor(value, key);
-  return descriptor !== undefined &&
-    Object.prototype.hasOwnProperty.call(descriptor, 'value')
+  if (descriptor === undefined) return undefined;
+  return Object.prototype.hasOwnProperty.call(descriptor, 'value')
     ? descriptor.value
-    : undefined;
+    : ACCESSOR;
 }
 
 function hasField(value: object, key: string): boolean {
@@ -213,8 +272,10 @@ export function readRequestId(value: unknown): number | undefined {
 export function isSqliteStoreWorkerData(
   value: unknown,
 ): value is SqliteStoreWorkerData {
+  if (!isRecord(value)) return false;
+  const mode = field(value, 'writeModeKind');
   return (
-    isRecord(value) &&
+    (mode === undefined || mode === 'full' || mode === 'batched') &&
     isText(field(value, 'storeId')) &&
     isText(field(value, 'namespaceId')) &&
     isPath(field(value, 'dataRoot')) &&
@@ -262,7 +323,6 @@ function isDatabaseRef(value: unknown): value is SqliteStoreDatabaseRef {
   );
 }
 
-// setTimeout runs a longer delay at once, so a deadline must fit one timer.
 const MAX_TIMER_MS = 2_147_483_647;
 
 function isDeadline(value: unknown): boolean {
@@ -278,9 +338,18 @@ export function isSqliteStoreWorkerRequest(
 ): value is SqliteStoreWorkerRequest {
   if (!isRecord(value) || readRequestId(value) === undefined) return false;
   switch (field(value, 'type')) {
-    case 'close':
+    case 'close': {
+      const reason = field(value, 'reason');
+      return reason === undefined || reason === 'idle' || reason === 'shutdown';
+    }
     case 'stats':
       return true;
+    case 'flush':
+      return (
+        isDatabaseRef(field(value, 'database')) &&
+        isDeadline(field(value, 'deadline')) &&
+        typeof field(value, 'durable') === 'boolean'
+      );
     case 'info':
       return (
         isDatabaseRef(field(value, 'database')) &&
@@ -289,18 +358,90 @@ export function isSqliteStoreWorkerRequest(
     case 'call': {
       const kind = field(value, 'kind');
       const key = field(value, 'idempotencyKey');
+      const sequence = field(value, 'sequence');
+      const durable = field(value, 'durable');
       return (
         isDatabaseRef(field(value, 'database')) &&
         isDeadline(field(value, 'deadline')) &&
         isText(field(value, 'method')) &&
         (kind === 'write' || kind === 'read') &&
         hasField(value, 'args') &&
+        (sequence === undefined ||
+          (kind === 'write' &&
+            key === undefined &&
+            isPositiveInteger(sequence))) &&
+        (durable === undefined ||
+          (kind === 'write' && typeof durable === 'boolean')) &&
         (key === undefined || (kind === 'write' && typeof key === 'string'))
       );
     }
     default:
       return false;
   }
+}
+
+export function isReopenReply(value: unknown): boolean {
+  return isRecord(value) && field(value, 'type') === 'reopenAnswer';
+}
+
+export function isSqliteStoreReopenAnswer(
+  value: unknown,
+): value is SqliteStoreReopenAnswer {
+  if (
+    !isRecord(value) ||
+    !isReopenReply(value) ||
+    readRequestId(value) === undefined
+  )
+    return false;
+  const ok = field(value, 'ok');
+  return ok === true
+    ? isDatabaseRef(field(value, 'database')) &&
+        field(value, 'error') === undefined
+    : ok === false &&
+        isPortableSqliteStoreError(field(value, 'error')) &&
+        field(value, 'database') === undefined;
+}
+
+function isIncarnation(value: unknown): value is string {
+  return typeof value === 'string' && /^[0-9a-f]{32}$/.test(value);
+}
+
+function isOutcomeList(
+  value: unknown,
+  seen: Set<number>,
+  failures: boolean,
+): boolean {
+  if (types.isProxy(value) || !Array.isArray(value)) return false;
+  for (let index = 0; index < value.length; index++) {
+    const item = field(value, String(index));
+    let sequence = item;
+    if (failures) {
+      if (
+        types.isProxy(item) ||
+        !Array.isArray(item) ||
+        item.length !== 2 ||
+        !isSqliteStoreErrorReason(field(item, '1'))
+      )
+        return false;
+      sequence = field(item, '0');
+    }
+    if (!isPositiveInteger(sequence) || seen.has(sequence)) return false;
+    seen.add(sequence);
+  }
+  return true;
+}
+
+function isOutcomes(value: object): boolean {
+  const seen = new Set<number>();
+  return (
+    isText(field(value, 'key')) &&
+    isIncarnation(field(value, 'incarnation')) &&
+    typeof field(value, 'synced') === 'boolean' &&
+    isOutcomeList(field(value, 'committed'), seen, false) &&
+    isOutcomeList(field(value, 'superseded'), seen, false) &&
+    isOutcomeList(field(value, 'holes'), seen, false) &&
+    isOutcomeList(field(value, 'failed'), seen, true)
+  );
 }
 
 export function isSqliteStoreWorkerControl(
@@ -326,13 +467,21 @@ export function isSqliteStoreWorkerMessage(
 ): value is SqliteStoreWorkerMessage {
   if (!isRecord(value)) return false;
   const type = field(value, 'type');
+  if (type === 'outcomes') return isOutcomes(value);
   if (type === 'ready') return true;
   if (type === 'startFailed') {
     return isPortableSqliteStoreError(field(value, 'error'));
   }
   if (readRequestId(value) === undefined) return false;
   switch (type) {
-    case 'closed':
+    case 'closed': {
+      const kept = field(value, 'kept');
+      return kept === undefined
+        ? field(value, 'keptFor') === undefined
+        : kept === true && field(value, 'keptFor') === 'buffer';
+    }
+    case 'reopen':
+      return isText(field(value, 'key'));
     case 'image_grant_request':
     case 'image_grant_released':
       return true;
@@ -348,6 +497,12 @@ export function isSqliteStoreWorkerMessage(
       const opened = field(value, 'opened');
       if (opened !== undefined && opened !== true) return false;
       const ok = field(value, 'ok');
+      const incarnation = field(value, 'incarnation');
+      if (
+        incarnation !== undefined &&
+        (ok !== false || !opened || !isIncarnation(incarnation))
+      )
+        return false;
       return ok === true
         ? hasField(value, 'value')
         : ok === false && isPortableSqliteStoreError(field(value, 'error'));
@@ -363,7 +518,23 @@ export function isSqliteStoreStats(value: unknown): value is SqliteStoreStats {
     isCount(field(value, 'copyFolders')) &&
     isCount(field(value, 'checkpointIncomplete')) &&
     isCount(field(value, 'activeCalls')) &&
+    validBufferCounts(value) &&
     isCount(field(value, 'queuedCalls'))
+  );
+}
+
+function validBufferCounts(value: object): boolean {
+  const counts = [
+    'bufferedCalls',
+    'buffersAwaitingCommit',
+    'carriedBuffers',
+    'openDatabases',
+    'maxOpenDatabases',
+  ];
+  if (counts.every((key) => field(value, key) === undefined)) return true;
+  return (
+    counts.every((key) => isCount(field(value, key))) &&
+    isPositiveInteger(field(value, 'maxOpenDatabases'))
   );
 }
 
@@ -374,6 +545,12 @@ export function isSqliteStoreDatabaseInfo(
   const version = field(value, 'schemaVersion');
   const readOnly = field(value, 'readOnly');
   const reason = field(value, 'readOnlyReason');
+  const incarnation = field(value, 'incarnation');
+  if (
+    incarnation !== undefined &&
+    (readOnly !== false || !isIncarnation(incarnation))
+  )
+    return false;
   return (
     (readOnly === false &&
       isPositiveInteger(version) &&
@@ -387,9 +564,43 @@ export function isSqliteStoreWriteResult(
 ): value is SqliteStoreWriteResult {
   return (
     isRecord(value) &&
+    field(value, 'incarnation') === undefined &&
     field(value, 'status') === 'committed' &&
     hasField(value, 'result') &&
     typeof field(value, 'replayed') === 'boolean'
+  );
+}
+
+export function isSqliteStoreBatchedWriteResult(
+  value: unknown,
+): value is SqliteStoreBatchedWriteResult {
+  if (!isRecord(value) || !isIncarnation(field(value, 'incarnation')))
+    return false;
+  const status = field(value, 'status');
+  if (status === 'accepted')
+    return !hasField(value, 'result') && field(value, 'replayed') === undefined;
+  return (
+    status === 'committed' &&
+    hasField(value, 'result') &&
+    field(value, 'replayed') === false
+  );
+}
+
+export function isSqliteStoreFlushResult(
+  value: unknown,
+): value is SqliteStoreFlushResult {
+  if (!isRecord(value)) return false;
+  const committed = field(value, 'committed');
+  const failed = field(value, 'failed');
+  const incarnation = field(value, 'incarnation');
+  const readOnly = field(value, 'readOnly');
+  if (readOnly === true)
+    return incarnation === undefined && committed === 0 && failed === 0;
+  return (
+    readOnly === undefined &&
+    isIncarnation(incarnation) &&
+    isCount(committed) &&
+    isCount(failed)
   );
 }
 

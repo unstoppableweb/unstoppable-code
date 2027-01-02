@@ -1,781 +1,56 @@
 import {
   CORE_APPROVAL_PENDING_INSTRUCTION_DEFINITIONS,
   CORE_APPROVAL_PENDING_QUERY_DEFINITIONS,
-  type CanopySchemaOutput,
   type CoreApprovalPendingEventItem,
-  type CoreApprovalPendingOpenResult,
-  type CoreClientLeaseAcquireParamsSchema,
 } from '@canopy/protocol/canopy-core';
 import { CanopyOperationError } from '../../../../runtime/errors';
-import type { CanopyHandlerContext } from '../../../../runtime/types';
 import {
   createCanopyLeaseRegistry,
   type CanopyDaemonClock,
 } from '../../../daemon/leases';
-import { ChatWaitLifecycle, type ChatWaitScope } from '../../waits';
+import {
+  AgentHostRequestBroker,
+  APPROVAL_UNAVAILABLE_MESSAGE,
+  APPROVAL_UNAVAILABLE_REASON,
+  createClaudeWorkerToolApprovalPort,
+} from '../../host-requests';
+import { ChatWaitLifecycle } from '../../waits';
 import {
   APPROVAL_LEASE_ENDED_REASON,
+  APPROVAL_PENDING_HELD_MAX,
+  APPROVAL_PENDING_HELD_MAX_REASON,
+  APPROVAL_PENDING_STOPPING_REASON,
   CoreApprovalRequests,
   cancelApprovalsOnLeaseEnd,
+  createApprovalPendingHandlers,
+  createDaemonApprovalPendingModule,
   leaseApprovalPort,
   leaseChatWaitPresence,
-  type ApprovalAuthorityRevisions,
   type ApprovalClientPort,
-  type ApprovalDeliveryPresence,
   type ApprovalRequestHandle,
   type ApprovalResponse,
   type ApprovalRevalidation,
-  type ApprovalSettlement,
-  type DeliveredApprovalRequest,
-  type LeaseApprovalSink,
   type OpenApprovalRequest,
-  createDaemonApprovalPendingModule,
 } from '..';
+import { portableRulesForList } from '../approval-rules-handlers';
+import {
+  createApprovalRuleRevisions,
+  createWorkspaceApprovalsManifestReader,
+  resolveApprovalMode,
+  type WorkspaceApprovalsManifestHost,
+} from '../approvals-persistence';
 import { registerApprovalsPersistenceWin32Suite } from './approvals-persistence-win32-suite';
 import { registerClaudeWorkerSchemaConfigSuite } from './claude-worker-schema-config-suite';
-import { registerClaudeWorkerSlotIdempotencySuite } from './claude-worker-slot-idempotency-suite';
 
-const SCOPE: ChatWaitScope = {
-  workspaceId: 'workspace-1',
-  worktreeId: 'worktree-1',
-  chatId: 'chat-1',
-};
 const OWNER = 'session-1';
-const ALLOW_ONCE = { behavior: 'allow', scope: 'once' } as const;
-const DENY_ONCE = { behavior: 'deny', scope: 'once' } as const;
-
-class DeliveryPresenceDouble implements ApprovalDeliveryPresence {
-  private readonly attachWaiters = new Set<() => void>();
-  private readonly detachWaiters = new Set<() => void>();
-  private readonly failWaiters = new Set<(error: Error) => void>();
-  throws = false;
-
-  constructor(private isAttached: boolean) {}
-
-  attached(): boolean {
-    if (this.throws) throw new Error('presence failed');
-    return this.isAttached;
-  }
-
-  whenAttached(signal: AbortSignal): Promise<void> {
-    if (this.throws) return Promise.reject(new Error('presence failed'));
-    return this.waitFor(this.isAttached, this.attachWaiters, signal);
-  }
-
-  whenDetached(signal: AbortSignal): Promise<void> {
-    if (this.throws) return Promise.reject(new Error('presence failed'));
-    return this.waitFor(!this.isAttached, this.detachWaiters, signal);
-  }
-
-  attach(): void {
-    this.isAttached = true;
-    for (const done of Array.from(this.attachWaiters)) done();
-  }
-
-  detach(): void {
-    this.isAttached = false;
-    for (const done of Array.from(this.detachWaiters)) done();
-  }
-
-  /** Rejects every pending presence wait, as a broken presence source would. */
-  fail(): void {
-    for (const reject of Array.from(this.failWaiters)) {
-      reject(new Error('presence failed'));
-    }
-  }
-
-  private waitFor(
-    already: boolean,
-    waiters: Set<() => void>,
-    signal: AbortSignal,
-  ): Promise<void> {
-    if (already || signal.aborted) return Promise.resolve();
-    return new Promise((resolve, reject) => {
-      const cleanup = (): void => {
-        waiters.delete(done);
-        this.failWaiters.delete(fail);
-        signal.removeEventListener('abort', done);
-      };
-      const done = (): void => {
-        cleanup();
-        resolve();
-      };
-      const fail = (error: Error): void => {
-        cleanup();
-        reject(error);
-      };
-      waiters.add(done);
-      this.failWaiters.add(fail);
-      signal.addEventListener('abort', done, { once: true });
-    });
-  }
-}
-
-interface PortDouble extends ApprovalClientPort<string> {
-  readonly presence: DeliveryPresenceDouble;
-  readonly delivered: DeliveredApprovalRequest<string>[];
-  readonly withdrawn: string[];
-  currentResponder: unknown;
-  throwOn: Set<'deliver' | 'withdraw' | 'accepts'>;
-}
-
-function portDouble(attached = true): PortDouble {
-  const port: PortDouble = {
-    presence: new DeliveryPresenceDouble(attached),
-    delivered: [],
-    withdrawn: [],
-    currentResponder: 'A',
-    throwOn: new Set(),
-    deliver: (request): void => {
-      if (port.throwOn.has('deliver')) throw new Error('deliver failed');
-      port.delivered.push(request);
-    },
-    withdraw: (requestId): void => {
-      if (port.throwOn.has('withdraw')) throw new Error('withdraw failed');
-      port.withdrawn.push(requestId);
-    },
-    accepts: (responder): boolean => {
-      if (port.throwOn.has('accepts')) throw new Error('accepts failed');
-      return responder === port.currentResponder;
-    },
-  };
-  return port;
-}
-
-interface RevisionDouble extends ApprovalAuthorityRevisions {
-  advance(): void;
-}
-
-function revisionDouble(): RevisionDouble {
-  let value = 1;
-  const listeners = new Set<(revision: number) => void>();
-  return {
-    current: (): number => value,
-    subscribe: (listener): (() => void) => {
-      listeners.add(listener);
-      return (): void => {
-        listeners.delete(listener);
-      };
-    },
-    advance: (): void => {
-      value += 1;
-      void Promise.resolve().then(() => {
-        for (const listener of Array.from(listeners)) listener(value);
-      });
-    },
-  };
-}
-
-function attachedLifecycle(): ChatWaitLifecycle {
-  return new ChatWaitLifecycle({
-    presence: { attached: (): boolean => true },
-  });
-}
-
-function setup(waits: ChatWaitLifecycle = attachedLifecycle()): {
-  waits: ChatWaitLifecycle;
-  revisions: RevisionDouble;
-  broker: CoreApprovalRequests<string>;
-  errors: string[];
-} {
-  const revisions = revisionDouble();
-  const errors: string[] = [];
-  let next = 0;
-  const broker = new CoreApprovalRequests<string>({
-    waits,
-    revisions,
-    newId: (): string => `req-${++next}`,
-    onError: (_error, context): void => {
-      errors.push(context);
-    },
-  });
-  return { waits, revisions, broker, errors };
-}
-
-function openRequest(
-  broker: CoreApprovalRequests<string>,
-  port: PortDouble,
-  overrides: Partial<OpenApprovalRequest<string>> = {},
-): ApprovalRequestHandle {
-  return broker.open({
-    owner: OWNER,
-    scope: SCOPE,
-    presentation: (requestId): string => `card:${requestId}`,
-    port,
-    timeoutMs: null,
-    revalidate: (): Promise<ApprovalRevalidation> => Promise.resolve('prompt'),
-    ...overrides,
-  });
-}
-
-function response(
-  requestId: string,
-  decision: ApprovalResponse['decision'],
-  policyRevision: number | null,
-  responder = 'A',
-): ApprovalResponse {
-  return {
-    requestId,
-    scope: SCOPE,
-    responderId: responder,
-    responder,
-    policyRevision,
-    decision,
-  };
-}
-
-interface Deferred<T> {
-  promise: Promise<T>;
-  resolve(value: T): void;
-  reject(error: unknown): void;
-}
-
-function deferred<T>(): Deferred<T> {
-  let resolve: (value: T) => void = () => undefined;
-  let reject: (error: unknown) => void = () => undefined;
-  const promise = new Promise<T>((res, rej) => {
-    resolve = res;
-    reject = rej;
-  });
-  return { promise, resolve, reject };
-}
-
-async function flush(): Promise<void> {
-  for (let i = 0; i < 10; i += 1) await Promise.resolve();
-}
-
-describe('CoreApprovalRequests', () => {
-  afterEach(() => {
-    jest.useRealTimers();
+const ALLOW = { behavior: 'allow', scope: 'once' } as const;
+const DENY = { behavior: 'deny', scope: 'once' } as const;
+const settle = (): Promise<void> =>
+  new Promise((resolve) => {
+    setImmediate(resolve);
   });
 
-  it('an approval is one approval wait on the shared lifecycle', () => {
-    const { waits, broker } = setup();
-    const opened: unknown[] = [];
-    waits.observe({
-      opened: (wait): void => {
-        opened.push(wait);
-      },
-      settled: (): void => undefined,
-    });
-
-    const handle = openRequest(broker, portDouble());
-
-    expect(handle.requestId).toBe('req-1');
-    expect(waits.isOpen('req-1')).toBe(true);
-    expect(waits.hasOpenForSession(OWNER, 'approval')).toBe(true);
-    expect(broker.hasPendingForOwner(OWNER)).toBe(true);
-    expect(opened).toEqual([
-      { waitId: 'req-1', kind: 'approval', scope: SCOPE, clientAttached: true },
-    ]);
-  });
-
-  it('a request is owned by the broker, not by the client it was delivered to', async () => {
-    const { waits, broker } = setup();
-    const port = portDouble();
-    const handle = openRequest(broker, port);
-    expect(port.delivered).toHaveLength(1);
-
-    port.presence.detach();
-    await flush();
-    port.currentResponder = 'B';
-    port.presence.attach();
-    await flush();
-
-    expect(port.delivered).toHaveLength(2);
-    expect(port.delivered[1]).toEqual({
-      requestId: 'req-1',
-      scope: SCOPE,
-      policyRevision: 1,
-      presentation: 'card:req-1',
-    });
-    expect(broker.respond(response('req-1', ALLOW_ONCE, 1, 'A'))).toEqual({
-      status: 'refused',
-      reason: 'not_eligible',
-    });
-    expect(broker.respond(response('req-1', ALLOW_ONCE, 1, 'B'))).toEqual({
-      status: 'accepted',
-    });
-    await expect(handle.settled).resolves.toEqual({
-      state: 'allowed',
-      by: 'client',
-      decision: ALLOW_ONCE,
-    });
-    expect(waits.isOpen('req-1')).toBe(false);
-  });
-
-  it('the first valid response wins and a late one gets conflict', async () => {
-    const { broker } = setup();
-    const port = portDouble();
-    const handle = openRequest(broker, port);
-
-    expect(broker.respond(response('req-1', ALLOW_ONCE, 1, 'A'))).toEqual({
-      status: 'accepted',
-    });
-    expect(broker.respond(response('req-1', ALLOW_ONCE, 1, 'B'))).toEqual({
-      status: 'refused',
-      reason: 'already_settled',
-    });
-    await expect(handle.settled).resolves.toMatchObject({ state: 'allowed' });
-  });
-
-  it('a duplicate of the accepted response replays as accepted', async () => {
-    const { broker } = setup();
-    const port = portDouble();
-    const handle = openRequest(broker, port);
-
-    expect(broker.respond(response('req-1', ALLOW_ONCE, 1))).toEqual({
-      status: 'accepted',
-    });
-    await handle.settled;
-    await flush();
-
-    expect(broker.respond(response('req-1', ALLOW_ONCE, 1))).toEqual({
-      status: 'replayed',
-    });
-    expect(broker.respond(response('req-1', DENY_ONCE, 1))).toEqual({
-      status: 'refused',
-      reason: 'already_settled',
-    });
-  });
-
-  it('an allow with a stale revision is refused and the request stays pending', () => {
-    const { waits, revisions, broker } = setup();
-    const port = portDouble();
-    openRequest(broker, port);
-
-    expect(broker.respond(response('req-1', ALLOW_ONCE, 0))).toEqual({
-      status: 'refused',
-      reason: 'stale_revision',
-    });
-    expect(waits.isOpen('req-1')).toBe(true);
-    expect(port.delivered).toHaveLength(2);
-    expect(port.delivered[1]?.policyRevision).toBe(1);
-
-    revisions.advance();
-    expect(broker.respond(response('req-1', ALLOW_ONCE, 1))).toEqual({
-      status: 'refused',
-      reason: 'stale_revision',
-    });
-    expect(waits.isOpen('req-1')).toBe(true);
-  });
-
-  it('a deny is accepted at any revision and before delivery', async () => {
-    const { broker } = setup();
-    const port = portDouble(false);
-    const handle = openRequest(broker, port);
-    expect(port.delivered).toHaveLength(0);
-
-    expect(broker.respond(response('req-1', DENY_ONCE, null))).toEqual({
-      status: 'accepted',
-    });
-    await expect(handle.settled).resolves.toEqual({
-      state: 'denied',
-      by: 'client',
-      decision: DENY_ONCE,
-    });
-  });
-
-  it('an allow after a failed delivery is refused not_delivered', async () => {
-    const { broker, errors } = setup();
-    const port = portDouble();
-    port.throwOn.add('deliver');
-    const handle = openRequest(broker, port);
-
-    expect(errors).toEqual(['approval delivery']);
-    expect(broker.pending()).toMatchObject([{ phase: 'waiting' }]);
-    expect(broker.respond(response('req-1', ALLOW_ONCE, 1))).toEqual({
-      status: 'refused',
-      reason: 'not_delivered',
-    });
-
-    port.throwOn.delete('deliver');
-    expect(broker.respond(response('req-1', ALLOW_ONCE, 1))).toEqual({
-      status: 'refused',
-      reason: 'not_delivered',
-    });
-    expect(port.delivered).toHaveLength(1);
-    expect(broker.pending()).toMatchObject([{ phase: 'delivered' }]);
-    expect(broker.respond(response('req-1', ALLOW_ONCE, 1))).toEqual({
-      status: 'accepted',
-    });
-    await expect(handle.settled).resolves.toMatchObject({ state: 'allowed' });
-  });
-
-  it('a failed delivery to a returning client is not a delivery', async () => {
-    const { waits, broker } = setup();
-    const port = portDouble();
-    openRequest(broker, port);
-
-    port.presence.detach();
-    await flush();
-    port.throwOn.add('deliver');
-    port.presence.attach();
-    await flush();
-
-    expect(broker.pending()).toMatchObject([{ phase: 'waiting' }]);
-    expect(broker.respond(response('req-1', ALLOW_ONCE, 1))).toEqual({
-      status: 'refused',
-      reason: 'not_delivered',
-    });
-    expect(waits.isOpen('req-1')).toBe(true);
-  });
-
-  it('a presence failure stops counting the request as delivered', async () => {
-    const { waits, broker, errors } = setup();
-    const port = portDouble();
-    openRequest(broker, port);
-    expect(broker.pending()).toMatchObject([{ phase: 'delivered' }]);
-
-    port.presence.fail();
-    await flush();
-
-    expect(errors).toEqual(['approval presence']);
-    expect(broker.pending()).toMatchObject([{ phase: 'waiting' }]);
-    expect(broker.respond(response('req-1', ALLOW_ONCE, 1))).toEqual({
-      status: 'refused',
-      reason: 'not_delivered',
-    });
-    expect(broker.respond(response('req-1', DENY_ONCE, 1))).toEqual({
-      status: 'accepted',
-    });
-    expect(waits.isOpen('req-1')).toBe(false);
-  });
-
-  describe('a revision change revalidates the request', () => {
-    it('a deny settles the request denied by policy and withdraws it', async () => {
-      const { revisions, broker } = setup();
-      const port = portDouble();
-      const handle = openRequest(broker, port, {
-        revalidate: (): Promise<ApprovalRevalidation> =>
-          Promise.resolve('deny'),
-      });
-
-      revisions.advance();
-
-      await expect(handle.settled).resolves.toEqual({
-        state: 'denied',
-        by: 'policy',
-        reason: 'policy_denied',
-      });
-      await flush();
-      expect(port.withdrawn).toEqual(['req-1']);
-    });
-
-    it('a prompt re-stamps the request and delivers it again', async () => {
-      const { revisions, broker } = setup();
-      const port = portDouble();
-      const handle = openRequest(broker, port);
-
-      revisions.advance();
-      await flush();
-
-      expect(port.delivered.map((d) => d.policyRevision)).toEqual([1, 2]);
-      expect(broker.pending()).toMatchObject([
-        { requestId: 'req-1', phase: 'delivered', policyRevision: 2 },
-      ]);
-      expect(broker.respond(response('req-1', ALLOW_ONCE, 2))).toEqual({
-        status: 'accepted',
-      });
-      await expect(handle.settled).resolves.toMatchObject({
-        state: 'allowed',
-      });
-    });
-
-    it('a rejecting revalidation settles revalidation_failed', async () => {
-      const { revisions, broker } = setup();
-      const handle = openRequest(broker, portDouble(), {
-        revalidate: (): Promise<ApprovalRevalidation> =>
-          Promise.reject(new Error('policy unreadable')),
-      });
-
-      revisions.advance();
-
-      await expect(handle.settled).resolves.toEqual({
-        state: 'denied',
-        by: 'policy',
-        reason: 'revalidation_failed',
-      });
-    });
-
-    it('while revalidating an allow is refused and a deny accepted', async () => {
-      const { revisions, broker } = setup();
-      const pendingResult = deferred<ApprovalRevalidation>();
-      const handle = openRequest(broker, portDouble(), {
-        revalidate: (): Promise<ApprovalRevalidation> => pendingResult.promise,
-      });
-
-      revisions.advance();
-      await flush();
-
-      expect(broker.pending()).toMatchObject([{ phase: 'revalidating' }]);
-      expect(broker.respond(response('req-1', ALLOW_ONCE, 2))).toEqual({
-        status: 'refused',
-        reason: 'revalidating',
-      });
-      expect(broker.respond(response('req-1', DENY_ONCE, 1))).toEqual({
-        status: 'accepted',
-      });
-      pendingResult.resolve('deny');
-      await expect(handle.settled).resolves.toEqual({
-        state: 'denied',
-        by: 'client',
-        decision: DENY_ONCE,
-      });
-    });
-  });
-
-  it('a request that times out settles expired', async () => {
-    jest.useFakeTimers();
-    const { waits, broker } = setup();
-    const port = portDouble();
-    const timed = openRequest(broker, port, { timeoutMs: 5000 });
-    openRequest(broker, port, { timeoutMs: null });
-
-    jest.advanceTimersByTime(5000);
-
-    await expect(timed.settled).resolves.toEqual({ state: 'expired' });
-    await flush();
-    expect(port.withdrawn).toEqual(['req-1']);
-
-    jest.advanceTimersByTime(24 * 60 * 60 * 1000);
-    expect(waits.isOpen('req-2')).toBe(true);
-  });
-
-  it('cancellation withdraws the request and ends the wait', async () => {
-    const { waits, broker } = setup();
-    const port = portDouble();
-    const first = openRequest(broker, port);
-    const second = openRequest(broker, port);
-    const third = openRequest(broker, port, { owner: 'session-2' });
-    waits.open({
-      waitId: 'question-1',
-      kind: 'question',
-      scope: SCOPE,
-      sessionKey: OWNER,
-    });
-
-    expect(broker.cancel('question-1', 'turn_cancelled')).toBe(false);
-    expect(broker.cancel('req-1', 'turn_cancelled')).toBe(true);
-    expect(broker.cancelForOwner(OWNER, 'session_destroyed')).toBe(1);
-    broker.dispose();
-
-    await expect(first.settled).resolves.toEqual({
-      state: 'cancelled',
-      reason: 'turn_cancelled',
-    });
-    await expect(second.settled).resolves.toEqual({
-      state: 'cancelled',
-      reason: 'session_destroyed',
-    });
-    await expect(third.settled).resolves.toEqual({
-      state: 'cancelled',
-      reason: 'broker_disposed',
-    });
-    await flush();
-    expect(port.withdrawn).toEqual(['req-1', 'req-2', 'req-3']);
-    expect(waits.isOpen('question-1')).toBe(true);
-    await expect(openRequest(broker, port).settled).resolves.toEqual({
-      state: 'cancelled',
-      reason: 'broker_disposed',
-    });
-  });
-
-  it('with no eligible client in fail mode the request fails at once and is never delivered', async () => {
-    const { broker } = setup(
-      new ChatWaitLifecycle({
-        presence: { attached: (): boolean => false },
-        noClientMode: 'fail',
-      }),
-    );
-    const port = portDouble();
-
-    const handle = openRequest(broker, port);
-
-    await expect(handle.settled).resolves.toEqual({
-      state: 'failed',
-      reason: 'no_client',
-    });
-    expect(port.delivered).toHaveLength(0);
-    expect(broker.pending()).toEqual([]);
-  });
-
-  it('no path other than a valid response or a host release yields allow', async () => {
-    jest.useFakeTimers();
-    type Row = (
-      context: ReturnType<typeof setup>,
-      port: PortDouble,
-    ) => ApprovalRequestHandle;
-    const revalidatedAs =
-      (result: ApprovalRevalidation | 'throw'): Row =>
-      ({ broker, revisions }, port): ApprovalRequestHandle => {
-        const handle = openRequest(broker, port, {
-          revalidate: (): Promise<ApprovalRevalidation> =>
-            result === 'throw'
-              ? Promise.reject(new Error('unreadable'))
-              : Promise.resolve(result),
-        });
-        revisions.advance();
-        return handle;
-      };
-    const rows: Record<string, Row> = {
-      expiry: ({ broker }, port) => {
-        const handle = openRequest(broker, port, { timeoutMs: 1000 });
-        jest.advanceTimersByTime(1000);
-        return handle;
-      },
-      cancel: ({ broker }, port) => {
-        const handle = openRequest(broker, port);
-        broker.cancel('req-1', 'turn_cancelled');
-        return handle;
-      },
-      cancelForOwner: ({ broker }, port) => {
-        const handle = openRequest(broker, port);
-        broker.cancelForOwner(OWNER, 'session_destroyed');
-        return handle;
-      },
-      dispose: ({ broker }, port) => {
-        const handle = openRequest(broker, port);
-        broker.dispose();
-        return handle;
-      },
-      'revalidation deny': revalidatedAs('deny'),
-      'revalidation failed': revalidatedAs('throw'),
-      'revalidation allow': revalidatedAs('allow'),
-      'throwing deliver': ({ broker }, port) => {
-        port.throwOn.add('deliver');
-        const handle = openRequest(broker, port);
-        broker.respond(response('req-1', ALLOW_ONCE, 1));
-        return handle;
-      },
-      'throwing withdraw': ({ broker }, port) => {
-        port.throwOn.add('withdraw');
-        const handle = openRequest(broker, port);
-        broker.cancel('req-1', 'turn_cancelled');
-        return handle;
-      },
-      'throwing accepts': ({ broker }, port) => {
-        port.throwOn.add('accepts');
-        const handle = openRequest(broker, port);
-        broker.respond(response('req-1', ALLOW_ONCE, 1));
-        return handle;
-      },
-      'throwing presence': ({ broker }, port) => {
-        port.presence.throws = true;
-        const handle = openRequest(broker, port);
-        broker.respond(response('req-1', ALLOW_ONCE, 1));
-        return handle;
-      },
-      'allow before delivery': ({ broker }, port) => {
-        port.presence.detach();
-        const handle = openRequest(broker, port);
-        broker.respond(response('req-1', ALLOW_ONCE, 1));
-        return handle;
-      },
-      'allow at a stale revision': ({ broker }, port) => {
-        const handle = openRequest(broker, port);
-        broker.respond(response('req-1', ALLOW_ONCE, 0));
-        return handle;
-      },
-    };
-
-    const outcomes: Record<string, string> = {};
-    const settlements: ApprovalSettlement[] = [];
-    for (const [name, row] of Object.entries(rows)) {
-      const context = setup();
-      const port = portDouble();
-      const handle = row(context, port);
-      await flush();
-      if (context.waits.isOpen(handle.requestId)) {
-        outcomes[name] = 'pending';
-        context.broker.cancel(handle.requestId, 'row_finished');
-      }
-      const settlement = await handle.settled;
-      settlements.push(settlement);
-      outcomes[name] ??= settlement.state;
-    }
-
-    const failMode = setup(
-      new ChatWaitLifecycle({
-        presence: { attached: (): boolean => false },
-        noClientMode: 'fail',
-      }),
-    );
-    const noClient = await openRequest(failMode.broker, portDouble()).settled;
-    settlements.push(noClient);
-    outcomes['fail-mode no client'] = noClient.state;
-    const throwingPresentation = await openRequest(
-      setup().broker,
-      portDouble(),
-      {
-        presentation: (): string => {
-          throw new Error('no card');
-        },
-      },
-    ).settled;
-    settlements.push(throwingPresentation);
-    outcomes['throwing presentation'] = throwingPresentation.state;
-
-    expect(outcomes).toEqual({
-      expiry: 'expired',
-      cancel: 'cancelled',
-      cancelForOwner: 'cancelled',
-      dispose: 'cancelled',
-      'revalidation deny': 'denied',
-      'revalidation failed': 'denied',
-      'revalidation allow': 'pending',
-      'throwing deliver': 'pending',
-      'throwing withdraw': 'cancelled',
-      'throwing accepts': 'pending',
-      'throwing presence': 'pending',
-      'allow before delivery': 'pending',
-      'allow at a stale revision': 'pending',
-      'fail-mode no client': 'failed',
-      'throwing presentation': 'failed',
-    });
-    expect(settlements.filter((s) => s.state === 'allowed')).toEqual([]);
-  });
-
-  it('a host release settles without withdrawing', async () => {
-    const { broker } = setup();
-    const port = portDouble();
-    const handle = openRequest(broker, port);
-
-    expect(broker.resolveFromHost('req-1', 'session-2', ALLOW_ONCE)).toBe(
-      false,
-    );
-    expect(broker.resolveFromHost('req-1', OWNER, ALLOW_ONCE)).toBe(true);
-
-    await expect(handle.settled).resolves.toEqual({
-      state: 'allowed',
-      by: 'host',
-      decision: ALLOW_ONCE,
-    });
-    await flush();
-    expect(port.withdrawn).toEqual([]);
-  });
-
-  it('a new broker knows no request from a previous one', async () => {
-    const before = setup();
-    const handle = openRequest(before.broker, portDouble());
-    expect(before.broker.respond(response('req-1', ALLOW_ONCE, 1))).toEqual({
-      status: 'accepted',
-    });
-    await handle.settled;
-
-    const after = setup();
-    expect(after.broker.respond(response('req-1', ALLOW_ONCE, 1))).toEqual({
-      status: 'refused',
-      reason: 'not_found',
-    });
-  });
-});
-
-type LeaseAcquireParams = CanopySchemaOutput<
-  typeof CoreClientLeaseAcquireParamsSchema
->;
-
-function leaseClock(): CanopyDaemonClock & { advance(ms: number): void } {
+function manualClock(): CanopyDaemonClock & { advance(ms: number): void } {
   let now = 0;
   const timers = new Set<{ at: number; run: () => void }>();
   return {
@@ -793,317 +68,481 @@ function leaseClock(): CanopyDaemonClock & { advance(ms: number): void } {
   };
 }
 
-let leaseKey = 0;
-function leaseParams(
-  overrides: Partial<LeaseAcquireParams> = {},
-): LeaseAcquireParams {
-  return {
-    clientInstanceId: 'client-1',
-    interfaceKind: 'desktop',
-    label: 'Desktop',
-    interactive: true,
-    foreground: true,
-    renewalIntervalMs: 15_000,
-    _meta: { idempotencyKey: `key-${(leaseKey += 1)}` },
-    ...overrides,
-  };
+interface Approvals {
+  readonly leases: ReturnType<typeof createCanopyLeaseRegistry>;
+  readonly clock: ReturnType<typeof manualClock>;
+  readonly broker: CoreApprovalRequests<string>;
+  readonly shown: string[];
+  readonly takenDown: string[];
+  readonly failing: Set<'accepts' | 'deliver' | 'presence' | 'withdraw'>;
+  leaseId: string;
+  verdict: () => Promise<ApprovalRevalidation>;
+  connect(connection: string, client?: string): void;
+  move(connection: string): void;
+  rulesChange(): void;
+  open(overrides?: Partial<OpenApprovalRequest<string>>): ApprovalRequestHandle;
+  answer(
+    decision?: ApprovalResponse['decision'],
+    policyRevision?: number | null,
+    connection?: string,
+    requestId?: string,
+  ): string;
 }
 
-interface LeaseSinkDouble extends LeaseApprovalSink<string> {
-  readonly delivered: string[];
-  readonly withdrawn: string[];
-}
-
-function leaseSinkDouble(): LeaseSinkDouble {
-  const sink: LeaseSinkDouble = {
-    delivered: [],
-    withdrawn: [],
-    deliver: (connectionId, request): boolean => {
-      sink.delivered.push(`${connectionId}:${request.requestId}`);
-      return true;
-    },
-    withdraw: (connectionId, requestId): void => {
-      sink.withdrawn.push(`${connectionId}:${requestId}`);
-    },
-  };
-  return sink;
-}
-
-function leaseSetup(
-  options: {
-    revisions?: ApprovalAuthorityRevisions;
-    revalidate?: () => Promise<ApprovalRevalidation>;
-    port?: (port: ApprovalClientPort<string>) => ApprovalClientPort<string>;
-  } = {},
-): {
-  clock: ReturnType<typeof leaseClock>;
-  leases: ReturnType<typeof createCanopyLeaseRegistry>;
-  broker: CoreApprovalRequests<string>;
-  sink: LeaseSinkDouble;
-  chatLease: { id: string | null };
-  open: () => ApprovalRequestHandle;
-} {
-  const clock = leaseClock();
+function approvals(waitsForClient = false): Approvals {
+  const clock = manualClock();
   const leases = createCanopyLeaseRegistry({}, clock);
-  const chatLease: { id: string | null } = { id: null };
-  const waits = new ChatWaitLifecycle({
-    presence: leaseChatWaitPresence(leases, () => chatLease.id),
-  });
-  let next = 0;
+  const shown: string[] = [];
+  const takenDown: string[] = [];
+  const failing: Approvals['failing'] = new Set();
+  const failIf = (point: 'accepts' | 'deliver' | 'withdraw'): void => {
+    if (failing.has(point)) throw new Error(`${point} failed`);
+  };
+  let revision = 1;
+  const listeners = new Set<(revision: number) => void>();
+  let requests = 0;
+  let keys = 0;
   const broker = new CoreApprovalRequests<string>({
-    waits,
-    revisions: options.revisions ?? {
-      current: (): number => 1,
-      subscribe: (): (() => void) => (): void => undefined,
+    waits: new ChatWaitLifecycle({
+      presence: waitsForClient
+        ? { attached: (): boolean => true }
+        : leaseChatWaitPresence(leases, () => state.leaseId),
+    }),
+    revisions: {
+      current: (): number => revision,
+      subscribe: (listener) => {
+        listeners.add(listener);
+        return (): void => {
+          listeners.delete(listener);
+        };
+      },
     },
-    newId: (): string => `req-${(next += 1)}`,
+    newId: (): string => `req-${(requests += 1)}`,
   });
   cancelApprovalsOnLeaseEnd(leases, broker);
-  const sink = leaseSinkDouble();
-  const open = (): ApprovalRequestHandle => {
-    const leaseId = chatLease.id;
-    if (leaseId === null) throw new Error('No lease serves the chat.');
-    return broker.open({
-      owner: 'session-1',
-      scope: SCOPE,
-      presentation: (requestId): string => `card:${requestId}`,
-      port: (options.port ?? ((port): ApprovalClientPort<string> => port))(
-        leaseApprovalPort(leases, leaseId, sink),
-      ),
-      timeoutMs: null,
-      revalidate:
-        options.revalidate ??
-        ((): Promise<ApprovalRevalidation> => Promise.resolve('prompt')),
+  const acquire = (
+    connection: string,
+    clientInstanceId: string,
+    previousLeaseId?: string,
+  ): void => {
+    state.leaseId = leases.acquire(connection, {
+      clientInstanceId,
+      interfaceKind: 'desktop',
+      label: 'Desktop',
+      interactive: true,
+      foreground: true,
+      renewalIntervalMs: 15_000,
+      ...(previousLeaseId !== undefined && { previousLeaseId }),
+      _meta: { idempotencyKey: `key-${(keys += 1)}` },
+    }).leaseId;
+  };
+  const port = (): ApprovalClientPort<string> => {
+    const leased = leaseApprovalPort<string>(leases, state.leaseId, {
+      deliver: (connection, request) => {
+        if (failing.has('deliver')) return false;
+        shown.push(
+          `${request.requestId} on ${connection} at ${request.policyRevision}`,
+        );
+        return true;
+      },
+      withdraw: (connection, requestId) => {
+        failIf('withdraw');
+        takenDown.push(`${requestId} on ${connection}`);
+      },
+    });
+    const { presence } = leased;
+    const accepts = leased.accepts.bind(leased);
+    return Object.assign(leased, {
+      accepts: (responder: unknown): boolean => {
+        failIf('accepts');
+        return accepts(responder);
+      },
+      presence: {
+        ...presence,
+        whenDetached: async (signal: AbortSignal): Promise<void> => {
+          await presence.whenDetached(signal);
+          if (failing.has('presence')) throw new Error('presence failed');
+        },
+      },
     });
   };
-  return { clock, leases, broker, sink, chatLease, open };
-}
-
-function leaseAnswer(
-  requestId: string,
-  decision: ApprovalResponse['decision'],
-  connectionId: string,
-): ApprovalResponse {
-  return {
-    requestId,
-    scope: SCOPE,
-    responderId: connectionId,
-    responder: connectionId,
-    policyRevision: 1,
-    decision,
+  const state: Approvals = {
+    leases,
+    clock,
+    broker,
+    shown,
+    takenDown,
+    failing,
+    leaseId: '',
+    verdict: () => Promise.resolve('prompt'),
+    connect: (connection, client = 'client-1') => acquire(connection, client),
+    move: (connection) => acquire(connection, 'client-1', state.leaseId),
+    rulesChange: () => {
+      revision += 1;
+      for (const listener of listeners) listener(revision);
+    },
+    open: (overrides) =>
+      broker.open({
+        owner: OWNER,
+        scope: { workspaceId: 'ws-1', worktreeId: 'wt-1', chatId: 'chat-1' },
+        presentation: (requestId) => `card:${requestId}`,
+        port: port(),
+        timeoutMs: null,
+        revalidate: () => state.verdict(),
+        ...overrides,
+      }),
+    answer: (
+      decision = ALLOW,
+      policyRevision = 1,
+      connection = 'conn-1',
+      requestId = 'req-1',
+    ) => {
+      const result = broker.respond({
+        requestId,
+        scope: { workspaceId: 'ws-1', worktreeId: 'wt-1', chatId: 'chat-1' },
+        responderId: connection,
+        responder: connection,
+        policyRevision,
+        decision,
+      });
+      return result.status === 'refused' ? result.reason : result.status;
+    },
   };
+  acquire('conn-1', 'client-1');
+  return state;
 }
 
-describe('approvals served through an interface lease (ADR 22a rule 4)', () => {
-  it('an open approval waits through the reconnect grace and is answered by its client after it reconnects', async () => {
-    const { clock, leases, broker, sink, chatLease, open } = leaseSetup();
-    const lease = leases.acquire('conn-1', leaseParams());
-    chatLease.id = lease.leaseId;
-    const handle = open();
-    expect(sink.delivered).toEqual(['conn-1:req-1']);
+describe('an approval waiting for an answer', () => {
+  afterEach(() => {
+    jest.useRealTimers();
+  });
 
-    leases.detach('conn-1');
-    await flush();
-    clock.advance(9_000);
-    expect(broker.respond(leaseAnswer('req-1', ALLOW_ONCE, 'conn-1'))).toEqual({
-      status: 'refused',
-      reason: 'not_eligible',
+  it("takes one answer, from the chat's own client and chat", async () => {
+    const a = approvals();
+    a.leases.acquire('conn-b', {
+      clientInstanceId: 'client-2',
+      interfaceKind: 'desktop',
+      label: 'Desktop',
+      interactive: true,
+      foreground: true,
+      renewalIntervalMs: 15_000,
+      _meta: { idempotencyKey: 'other' },
     });
-
-    leases.acquire('conn-2', leaseParams({ previousLeaseId: lease.leaseId }));
-    await flush();
-    expect(sink.delivered).toEqual(['conn-1:req-1', 'conn-2:req-1']);
-    expect(broker.respond(leaseAnswer('req-1', ALLOW_ONCE, 'conn-2'))).toEqual({
-      status: 'accepted',
-    });
-    await expect(handle.settled).resolves.toEqual({
+    const { settled } = a.open();
+    expect(a.broker.hasPendingForOwner(OWNER)).toBe(true);
+    expect(a.answer(ALLOW, 1, 'conn-b')).toBe('not_eligible');
+    expect(
+      a.broker.respond({
+        requestId: 'req-1',
+        scope: { workspaceId: 'ws-1', worktreeId: 'wt-1', chatId: 'chat-2' },
+        responderId: 'conn-1',
+        responder: 'conn-1',
+        policyRevision: 1,
+        decision: ALLOW,
+      }),
+    ).toEqual({ status: 'refused', reason: 'not_found' });
+    expect(a.answer()).toBe('accepted');
+    expect(a.answer(ALLOW, 1, 'conn-b')).toBe('already_settled');
+    expect(await settled).toEqual({
       state: 'allowed',
       by: 'client',
-      decision: ALLOW_ONCE,
+      decision: ALLOW,
     });
-    await flush();
-    expect(sink.withdrawn).toEqual(['conn-1:req-1', 'conn-2:req-1']);
+    expect(a.answer()).toBe('replayed');
+    expect(a.answer(DENY)).toBe('already_settled');
+    expect(a.takenDown).toEqual(['req-1 on conn-1']);
+    expect(approvals().answer()).toBe('not_found');
   });
 
-  it('a lease that moves straight to a new connection shows the open approval there, and only there it may be answered', async () => {
-    const { leases, broker, sink, chatLease, open } = leaseSetup();
-    const lease = leases.acquire('conn-1', leaseParams());
-    chatLease.id = lease.leaseId;
-    const handle = open();
-
-    leases.acquire('conn-2', leaseParams({ previousLeaseId: lease.leaseId }));
-    await flush();
-    expect(sink.delivered).toEqual(['conn-1:req-1', 'conn-2:req-1']);
-    expect(broker.respond(leaseAnswer('req-1', ALLOW_ONCE, 'conn-1'))).toEqual({
-      status: 'refused',
-      reason: 'not_eligible',
-    });
-    expect(broker.respond(leaseAnswer('req-1', ALLOW_ONCE, 'conn-2'))).toEqual({
-      status: 'accepted',
-    });
-    await expect(handle.settled).resolves.toMatchObject({ state: 'allowed' });
-  });
-
-  it('when its lease is evicted after the grace or released, an open approval is denied and taken down where it was shown', async () => {
-    const { clock, leases, sink, chatLease, open } = leaseSetup();
-    const evicted = leases.acquire('conn-1', leaseParams());
-    chatLease.id = evicted.leaseId;
-    const first = open();
-    leases.detach('conn-1');
-    await flush();
-    clock.advance(10_000);
-    await expect(first.settled).resolves.toEqual({
-      state: 'cancelled',
-      reason: APPROVAL_LEASE_ENDED_REASON,
-    });
-    await flush();
-    expect(sink.withdrawn).toEqual(['conn-1:req-1']);
-
-    const released = leases.acquire(
-      'conn-2',
-      leaseParams({ clientInstanceId: 'client-2' }),
+  it('refuses to stop the turn after a plain denial, and repeats a denial that stopped it', async () => {
+    const a = approvals();
+    const stop = { ...DENY, stopTurn: true };
+    const plain = a.open();
+    expect(a.answer(DENY)).toBe('accepted');
+    await plain.settled;
+    expect(a.answer(stop)).toBe('already_settled');
+    const stopped = a.open();
+    const answers = [stop, stop, DENY].map((decision) =>
+      a.answer(decision, 1, 'conn-1', 'req-2'),
     );
-    chatLease.id = released.leaseId;
-    const second = open();
-    leases.release('conn-2');
-    await expect(second.settled).resolves.toEqual({
+    expect(answers).toEqual(['accepted', 'replayed', 'replayed']);
+    expect(await stopped.settled).toMatchObject({ decision: stop });
+  });
+
+  it.each([
+    ['after a dropped connection', true],
+    ['straight to a new connection', false],
+  ])(
+    'follows its client %s, and only the new connection may answer',
+    async (_case, dropped) => {
+      const a = approvals();
+      const { settled } = a.open();
+      if (dropped) {
+        a.leases.detach('conn-1');
+        await settle();
+        a.clock.advance(9_000);
+        expect(a.answer()).toBe('not_eligible');
+      }
+      a.move('conn-2');
+      await settle();
+      expect(a.shown).toEqual(['req-1 on conn-1 at 1', 'req-1 on conn-2 at 1']);
+      expect(a.answer()).toBe('not_eligible');
+      expect(a.answer(ALLOW, 1, 'conn-2')).toBe('accepted');
+      expect(await settled).toMatchObject({ state: 'allowed' });
+      await settle();
+      expect(a.takenDown).toEqual(['req-1 on conn-1', 'req-1 on conn-2']);
+    },
+  );
+
+  it.each<[string, (a: Approvals) => unknown]>([
+    [
+      'stays away too long',
+      async (a): Promise<void> => {
+        a.leases.detach('conn-1');
+        await settle();
+        a.clock.advance(10_000);
+      },
+    ],
+    ['quits', (a): unknown => a.leases.release('conn-1')],
+  ])('ends without permission when its client %s', async (_case, leave) => {
+    const a = approvals();
+    const { settled } = a.open();
+    await leave(a);
+    expect(await settled).toEqual({
       state: 'cancelled',
       reason: APPROVAL_LEASE_ENDED_REASON,
     });
-    await flush();
-    expect(sink.delivered).toEqual(['conn-1:req-1', 'conn-2:req-2']);
-    expect(sink.withdrawn).toEqual(['conn-1:req-1', 'conn-2:req-2']);
+    await settle();
+    expect(a.takenDown).toEqual(['req-1 on conn-1']);
   });
 
-  it('a new approval while its lease is inside the grace fails at once with no client', async () => {
-    const { leases, sink, chatLease, open } = leaseSetup();
-    const lease = leases.acquire('conn-1', leaseParams());
-    chatLease.id = lease.leaseId;
-    leases.detach('conn-1');
-    const handle = open();
-    await expect(handle.settled).resolves.toEqual({
+  it('fails at once when no client is connected to show it', async () => {
+    const a = approvals();
+    a.leases.detach('conn-1');
+    expect(await a.open().settled).toEqual({
       state: 'failed',
       reason: 'no_client',
     });
-    expect(sink.delivered).toEqual([]);
+    expect(a.shown).toEqual([]);
   });
 
-  it("an answer from another lease's connection is refused and the request stays open", async () => {
-    const { leases, broker, chatLease, open } = leaseSetup();
-    const lease = leases.acquire('conn-1', leaseParams());
-    leases.acquire('conn-b', leaseParams({ clientInstanceId: 'client-2' }));
-    chatLease.id = lease.leaseId;
-    const handle = open();
-    expect(broker.respond(leaseAnswer('req-1', ALLOW_ONCE, 'conn-b'))).toEqual({
-      status: 'refused',
-      reason: 'not_eligible',
-    });
-    expect(broker.pending().map((request) => request.requestId)).toEqual([
-      'req-1',
-    ]);
-    expect(broker.respond(leaseAnswer('req-1', DENY_ONCE, 'conn-1'))).toEqual({
-      status: 'accepted',
-    });
-    await expect(handle.settled).resolves.toEqual({
+  it('refuses an allow given under older rules, and accepts a deny at any time', async () => {
+    const a = approvals();
+    const { settled } = a.open();
+    expect(a.answer(ALLOW, 0)).toBe('stale_revision');
+    expect(a.shown).toHaveLength(2);
+    expect(a.answer(DENY, null)).toBe('accepted');
+    expect(await settled).toEqual({
       state: 'denied',
       by: 'client',
-      decision: DENY_ONCE,
+      decision: DENY,
     });
   });
 
-  it('a lease that moves while its approval revalidates shows it on the new connection once revalidation settles', async () => {
-    let revision = 1;
-    const onRevision = new Set<(revision: number) => void>();
-    let detachWaits = 0;
-    const { leases, broker, sink, chatLease, open } = leaseSetup({
-      revisions: {
-        current: (): number => revision,
-        subscribe: (listener): (() => void) => {
-          onRevision.add(listener);
-          return (): void => {
-            onRevision.delete(listener);
-          };
-        },
-      },
-      // Revalidation settles on a timer, which only runs if presence yields.
-      revalidate: (): Promise<ApprovalRevalidation> =>
+  it.each<[string, () => Promise<ApprovalRevalidation>, string]>([
+    [
+      'now deny it',
+      (): Promise<ApprovalRevalidation> => Promise.resolve('deny'),
+      'policy_denied',
+    ],
+    [
+      'cannot be read',
+      (): Promise<never> => Promise.reject(new Error('unreadable')),
+      'revalidation_failed',
+    ],
+  ])(
+    'is denied when the rules change and %s',
+    async (_case, verdict, reason) => {
+      const a = approvals();
+      a.verdict = verdict;
+      const { settled } = a.open();
+      a.rulesChange();
+      expect(await settled).toEqual({ state: 'denied', by: 'policy', reason });
+      await settle();
+      expect(a.takenDown).toEqual(['req-1 on conn-1']);
+    },
+  );
+
+  it.each(['prompt', 'allow'] as const)(
+    'still needs a person when the rules change to %s, on the card for the new rules',
+    async (verdict) => {
+      const a = approvals();
+      let finish: (verdict: ApprovalRevalidation) => void = () => undefined;
+      a.verdict = (): Promise<ApprovalRevalidation> =>
         new Promise((resolve) => {
-          setTimeout(() => resolve('prompt'), 0);
-        }),
-      port: (port): ApprovalClientPort<string> => ({
-        ...port,
-        presence: {
-          ...port.presence,
-          whenDetached: (signal): Promise<void> => {
-            detachWaits += 1;
-            if (detachWaits > 20) throw new Error('presence never yields');
-            return port.presence.whenDetached(signal);
-          },
-        },
-      }),
-    });
-    const lease = leases.acquire('conn-1', leaseParams());
-    chatLease.id = lease.leaseId;
-    const handle = open();
-    expect(sink.delivered).toEqual(['conn-1:req-1']);
+          finish = resolve;
+        });
+      const { settled } = a.open();
+      a.rulesChange();
+      expect(a.answer(ALLOW, 2)).toBe('revalidating');
+      a.move('conn-2');
+      await settle();
+      finish(verdict);
+      await settle();
+      expect(a.shown).toEqual(['req-1 on conn-1 at 1', 'req-1 on conn-2 at 2']);
+      expect(a.answer(ALLOW, 2, 'conn-1')).toBe('not_eligible');
+      expect(a.answer(ALLOW, 1, 'conn-2')).toBe('stale_revision');
+      expect(a.answer(ALLOW, 2, 'conn-2')).toBe('accepted');
+      expect(await settled).toMatchObject({ state: 'allowed', by: 'client' });
+    },
+  );
 
-    revision = 2;
-    for (const listener of onRevision) listener(revision);
-    leases.acquire('conn-2', leaseParams({ previousLeaseId: lease.leaseId }));
-    await new Promise((resolve) => {
-      setTimeout(resolve, 10);
-    });
-    await flush();
+  it('can be denied while the rules are being checked', async () => {
+    const a = approvals();
+    a.verdict = (): Promise<ApprovalRevalidation> =>
+      new Promise(() => undefined);
+    const { settled } = a.open();
+    a.rulesChange();
+    expect(a.answer(DENY)).toBe('accepted');
+    expect(await settled).toMatchObject({ state: 'denied', by: 'client' });
+  });
 
-    expect(detachWaits).toBeLessThanOrEqual(3);
-    expect(sink.delivered).toEqual(['conn-1:req-1', 'conn-2:req-1']);
-    const answer = (responder: string): ApprovalResponse => ({
-      ...leaseAnswer('req-1', ALLOW_ONCE, responder),
-      policyRevision: 2,
+  it('cannot be allowed until its card was really shown', async () => {
+    const a = approvals(true);
+    a.failing.add('deliver');
+    const { settled } = a.open();
+    expect(a.answer()).toBe('not_delivered');
+    expect(a.broker.pending()).toMatchObject([{ phase: 'waiting' }]);
+    a.failing.delete('deliver');
+    expect(a.answer()).toBe('not_delivered');
+    expect(a.shown).toHaveLength(1);
+    expect(a.broker.pending()).toMatchObject([{ phase: 'delivered' }]);
+    a.leases.detach('conn-1');
+    await settle();
+    a.failing.add('deliver');
+    a.move('conn-1');
+    await settle();
+    expect(a.answer()).toBe('not_delivered');
+    a.failing.delete('deliver');
+    expect(a.answer()).toBe('not_delivered');
+    expect(a.answer()).toBe('accepted');
+    expect(await settled).toMatchObject({ state: 'allowed' });
+  });
+
+  it('cannot be allowed once its client can no longer be followed', async () => {
+    const a = approvals();
+    const { settled } = a.open();
+    a.failing.add('presence');
+    a.move('conn-2');
+    await settle();
+    expect(a.answer(ALLOW, 1, 'conn-2')).toBe('not_delivered');
+    expect(a.answer(DENY, 1, 'conn-2')).toBe('accepted');
+    expect(await settled).toMatchObject({ state: 'denied' });
+  });
+
+  it('expires after its time limit, and never without one', async () => {
+    jest.useFakeTimers({ doNotFake: ['setImmediate'] });
+    const a = approvals();
+    const timed = a.open({ timeoutMs: 5_000 });
+    a.open();
+    jest.advanceTimersByTime(24 * 60 * 60 * 1000);
+    expect(await timed.settled).toEqual({ state: 'expired' });
+    await settle();
+    expect(a.takenDown).toEqual(['req-1 on conn-1']);
+    expect(a.broker.pending()).toMatchObject([{ requestId: 'req-2' }]);
+  });
+
+  it('ends without permission when its turn, session or daemon ends', async () => {
+    const a = approvals();
+    const [turn, session, daemon] = [
+      a.open(),
+      a.open(),
+      a.open({ owner: 'session-2' }),
+    ];
+    expect(a.broker.cancel('someone-else', 'turn_cancelled')).toBe(false);
+    a.failing.add('withdraw');
+    expect(a.broker.cancel('req-1', 'turn_cancelled')).toBe(true);
+    await settle();
+    a.failing.clear();
+    expect(a.broker.cancelForOwner(OWNER, 'session_destroyed')).toBe(1);
+    a.broker.dispose();
+    for (const [handle, reason] of [
+      [turn, 'turn_cancelled'],
+      [session, 'session_destroyed'],
+      [daemon, 'broker_disposed'],
+      [a.open(), 'broker_disposed'],
+    ] as const)
+      expect(await handle.settled).toEqual({ state: 'cancelled', reason });
+    await settle();
+    expect(a.takenDown).toEqual(['req-2 on conn-1', 'req-3 on conn-1']);
+  });
+
+  it('is never allowed by an error', async () => {
+    const a = approvals();
+    a.failing.add('accepts');
+    a.open();
+    expect(a.answer()).toBe('not_eligible');
+    expect(a.broker.pending()).toHaveLength(1);
+    const { settled } = a.open({
+      presentation: () => {
+        throw new Error('no card');
+      },
     });
-    expect(broker.respond(answer('conn-1'))).toEqual({
-      status: 'refused',
-      reason: 'not_eligible',
+    expect(await settled).toEqual({
+      state: 'failed',
+      reason: 'presentation_failed',
     });
-    expect(broker.respond(answer('conn-2'))).toEqual({ status: 'accepted' });
-    await expect(handle.settled).resolves.toMatchObject({ state: 'allowed' });
+  });
+
+  it('can be released by the app for its own session only', async () => {
+    const a = approvals();
+    const { settled } = a.open();
+    expect(a.broker.resolveFromHost('req-1', 'session-2', ALLOW)).toBe(false);
+    expect(a.broker.resolveFromHost('req-1', OWNER, ALLOW)).toBe(true);
+    expect(await settled).toEqual({
+      state: 'allowed',
+      by: 'host',
+      decision: ALLOW,
+    });
+    await settle();
+    expect(a.takenDown).toEqual([]);
   });
 });
 
-// The daemon's pending approval module (CAN-9909), called as the host would:
-// main opens, revises with its verdicts, answers and releases.
-describe('core-daemon pending approval module', () => {
+describe('approvals over the daemon connection', () => {
+  const CHAT = { projectId: 'ws-1', worktreeId: 'wt-1', chatId: 'chat-1' };
   const PRESENTATION = {
     provider: 'claude',
     title: 'Run ls',
-    details: { kind: 'tool' as const, toolName: 'Bash' },
-    projectId: SCOPE.workspaceId,
-    worktreeId: SCOPE.worktreeId,
-    chatId: SCOPE.chatId,
+    details: { kind: 'tool', toolName: 'Bash' },
+    ...CHAT,
   };
-  const IDS = {
-    projectId: SCOPE.workspaceId,
-    worktreeId: SCOPE.worktreeId,
-    chatId: SCOPE.chatId,
-  };
+  const DENIED = { state: 'denied', by: 'policy', reason: 'policy_denied' };
 
-  function harness(): {
-    instruction: (op: string, params: unknown, signal?: AbortSignal) => unknown;
-    open: (
+  const LIST =
+    CORE_APPROVAL_PENDING_QUERY_DEFINITIONS['core.approval.pending.list'];
+
+  function daemon(
+    options?: Parameters<typeof createDaemonApprovalPendingModule>[0],
+  ): {
+    call(name: string, params: object, signal?: AbortSignal): Promise<unknown>;
+    open(requestId: string, extra?: object): Promise<unknown>;
+    respond(
       requestId: string,
-      presentation?: object,
-    ) => Promise<CoreApprovalPendingOpenResult>;
-    events: CoreApprovalPendingEventItem[];
-    closeStream: () => Promise<void>;
-    pendingIds: () => string[];
+      policyRevision: number,
+      decision?: object,
+      idempotencyKey?: string,
+    ): Promise<unknown>;
+    pending(query?: object): Promise<string[]>;
+    shown(requestId: string): number[];
+    readonly events: CoreApprovalPendingEventItem[];
+    stopListening(): Promise<void>;
+    listen(asks: object): Promise<unknown[]>;
+    cards(asks: object): Promise<unknown[]>;
   } {
-    const module = createDaemonApprovalPendingModule();
+    const { handlers, schemaRevisions } =
+      createDaemonApprovalPendingModule(options);
+    expect(schemaRevisions).toEqual({
+      'core.approval.pending.events': 2,
+      'core.approval.pending.list': 3,
+      'core.approval.pending.open': 3,
+    });
     const definitions: Readonly<
       Record<string, { params: { parse(value: unknown): unknown } }>
     > = CORE_APPROVAL_PENDING_INSTRUCTION_DEFINITIONS;
     const context = (
-      signal: AbortSignal = new AbortController().signal,
-    ): CanopyHandlerContext => ({
+      signal = new AbortController().signal,
+    ): Parameters<NonNullable<(typeof handlers.instructions)[string]>>[1] => ({
       requestId: 'call',
       caller: {
         principalId: 'local-desktop-user',
@@ -1115,553 +554,722 @@ describe('core-daemon pending approval module', () => {
       metadata: {},
       signal,
     });
-    const instruction = (
-      op: string,
-      params: unknown,
-      signal?: AbortSignal,
-    ): unknown => {
-      const handler = module.handlers.instructions[op];
-      const definition = definitions[op];
-      if (!handler || !definition) throw new Error(op);
-      return handler(definition.params.parse(params), context(signal));
-    };
-    const pendingIds = (): string[] => {
-      const list = module.handlers.queries['core.approval.pending.list'];
-      if (!list) throw new Error('no list query');
-      const result = CORE_APPROVAL_PENDING_QUERY_DEFINITIONS[
-        'core.approval.pending.list'
-      ].result.parse(list({ ...IDS, chatId: null }, context()));
-      return result.pending.map(({ requestId }) => requestId);
-    };
     const events: CoreApprovalPendingEventItem[] = [];
-    const stream = module.handlers.streams['core.approval.pending.events'];
-    if (!stream) throw new Error('no events stream');
-    const cleanup = stream({ ...IDS, cursor: null }, context(), {
-      emit: (item) => {
-        events.push(item as CoreApprovalPendingEventItem);
-        return null;
-      },
-      emitAt: () => null,
-      end: () => undefined,
-      endAt: () => undefined,
-    });
+    const listenTo = (
+      asks: object,
+      seen: (item: CoreApprovalPendingEventItem) => unknown,
+    ): ReturnType<NonNullable<(typeof handlers.streams)[string]>> | undefined =>
+      handlers.streams['core.approval.pending.events']?.(
+        { ...CHAT, cursor: null, ...asks },
+        context(),
+        {
+          emit: (item: CoreApprovalPendingEventItem) => {
+            seen(item);
+            return null;
+          },
+          emitAt: () => null,
+          end: () => undefined,
+          endAt: () => undefined,
+        },
+      );
+    const listening = listenTo({}, (item) => events.push(item));
+    const listed = async (
+      query?: object,
+    ): Promise<ReturnType<typeof LIST.result.parse>['pending']> =>
+      LIST.result.parse(
+        await handlers.queries['core.approval.pending.list']?.(
+          LIST.params.parse({ ...CHAT, chatId: null, ...query }),
+          context(),
+        ),
+      ).pending;
+    const call = async (
+      name: string,
+      params: object,
+      signal?: AbortSignal,
+    ): Promise<unknown> => {
+      const operation = `core.approval.pending.${name}`;
+      const parsed = definitions[operation]?.params.parse(params);
+      return await handlers.instructions[operation]?.(parsed, context(signal));
+    };
+    let answers = 0;
     return {
-      instruction,
       events,
-      closeStream: async () => {
-        (await cleanup)?.();
-      },
-      pendingIds,
-      open: (requestId, presentation = PRESENTATION) =>
-        instruction('core.approval.pending.open', {
+      call,
+      open: (requestId, extra) =>
+        call('open', {
           requestId,
-          presentation,
+          presentation: PRESENTATION,
           sessionKey: OWNER,
           timeoutMs: null,
-        }) as Promise<CoreApprovalPendingOpenResult>,
+          ...extra,
+        }),
+      respond: (
+        requestId,
+        policyRevision,
+        decision = ALLOW,
+        idempotencyKey = `answer-${(answers += 1)}`,
+      ) =>
+        call('respond', {
+          requestId,
+          ...CHAT,
+          decision,
+          policyRevision,
+          _meta: { idempotencyKey },
+        }),
+      pending: async (query) =>
+        (await listed(query)).map(({ requestId }) => requestId),
+      cards: async (asks) =>
+        (await listed(asks)).map(({ presentation }) => presentation.details),
+      listen: async (asks) => {
+        const cards: unknown[] = [];
+        await listenTo(asks, (item) => {
+          if (item.kind === 'deliver') cards.push(item.presentation.details);
+        });
+        return cards;
+      },
+      shown: (requestId) =>
+        events.flatMap((event) =>
+          event.kind === 'deliver' && event.requestId === requestId
+            ? [event.policyRevision]
+            : [],
+        ),
+      stopListening: async () => {
+        (await listening)?.();
+      },
     };
   }
+  const EVENTS = { delivery: 'events' };
 
-  const flush = async (): Promise<void> => {
-    for (let i = 0; i < 10; i += 1) await Promise.resolve();
-  };
-  const delivered = (
-    events: CoreApprovalPendingEventItem[],
-    requestId: string,
-  ): number[] =>
-    events.flatMap((event) =>
-      event.kind === 'deliver' && event.requestId === requestId
-        ? [event.policyRevision]
-        : [],
-    );
-
-  it('settles a deny verdict from revise as policy_denied and refuses a later allow', async () => {
-    const { instruction, open, events } = harness();
-    const settled = open('req-deny');
-    await flush();
-    const [revision] = delivered(events, 'req-deny');
-    instruction('core.approval.pending.revise', {
-      verdicts: [{ requestId: 'req-deny', result: 'deny' }],
-    });
-    await expect(settled).resolves.toEqual({
-      state: 'denied',
-      by: 'policy',
-      reason: 'policy_denied',
-    });
-    expect(
-      instruction('core.approval.pending.respond', {
-        requestId: 'req-deny',
-        ...IDS,
-        decision: ALLOW_ONCE,
-        policyRevision: revision,
-        _meta: { idempotencyKey: 'late' },
-      }),
-    ).toEqual({ settled: false });
-  });
-
-  it('settles a failed verdict as revalidation_failed and re-delivers a request with none', async () => {
-    const { instruction, open, events } = harness();
-    const failed = open('req-failed');
-    const kept = open('req-kept');
-    await flush();
-    instruction('core.approval.pending.revise', {
-      verdicts: [{ requestId: 'req-failed', result: 'failed' }],
-    });
-    await expect(failed).resolves.toEqual({
-      state: 'denied',
-      by: 'policy',
-      reason: 'revalidation_failed',
-    });
-    await flush();
-    const revisions = delivered(events, 'req-kept');
-    expect(revisions).toEqual([0, 1]);
-    expect(
-      instruction('core.approval.pending.respond', {
-        requestId: 'req-kept',
-        ...IDS,
-        decision: ALLOW_ONCE,
-        policyRevision: 0,
-        _meta: { idempotencyKey: 'stale' },
-      }),
-    ).toEqual({ settled: false });
-    expect(
-      instruction('core.approval.pending.respond', {
-        requestId: 'req-kept',
-        ...IDS,
-        decision: {
-          ...ALLOW_ONCE,
-          scope: 'session',
-          target: { kind: 'command', pattern: 'ls' },
-        },
-        policyRevision: 1,
-        _meta: { idempotencyKey: 'current' },
-      }),
-    ).toEqual({ settled: true });
-    // The answer's protocol rule target comes back with the settlement.
-    await expect(kept).resolves.toEqual({
-      state: 'allowed',
-      by: 'client',
-      secret: null,
-      decision: {
+  it.each([
+    ['deny', 'policy_denied'],
+    ['failed', 'revalidation_failed'],
+  ])(
+    'denies a request whose rules check says %s, whether it opened before or after',
+    async (result, reason) => {
+      const d = daemon();
+      const before = d.open('before');
+      const other = d.open('other');
+      await settle();
+      const verdicts = ['before', 'after'].map((requestId) => ({
+        requestId,
+        result,
+      }));
+      await d.call('revise', { verdicts, authorityRevision: 2 });
+      const denied = { state: 'denied', by: 'policy', reason };
+      expect(await before).toEqual(denied);
+      expect(await d.open('after', EVENTS)).toEqual(denied);
+      for (const requestId of ['before', 'after'])
+        expect(await d.respond(requestId, 1)).toEqual({ settled: false });
+      expect(d.shown('after')).toEqual([]);
+      expect(await d.pending()).toEqual(['other']);
+      expect(d.shown('other')).toEqual([0, 1]);
+      expect(await d.respond('other', 0)).toEqual({ settled: false });
+      const decision = {
         behavior: 'allow',
         scope: 'session',
         target: { kind: 'command', pattern: 'ls' },
-      },
-    });
-  });
-
-  it('refuses a host release decided under an older host authority revision', async () => {
-    const { instruction, open } = harness();
-    const settled = open('req-release');
-    await flush();
-    instruction('core.approval.pending.revise', { authorityRevision: 7 });
-    await flush();
-    expect(
-      instruction('core.approval.pending.hostRelease', {
-        requestId: 'req-release',
-        sessionKey: OWNER,
-        decision: ALLOW_ONCE,
-        authorityRevision: 6,
-      }),
-    ).toEqual({ settled: false });
-    expect(
-      instruction('core.approval.pending.hostRelease', {
-        requestId: 'req-release',
-        sessionKey: 'another-session',
-        decision: ALLOW_ONCE,
-        authorityRevision: 7,
-      }),
-    ).toEqual({ settled: false });
-    expect(
-      instruction('core.approval.pending.hostRelease', {
-        requestId: 'req-release',
-        sessionKey: OWNER,
-        decision: ALLOW_ONCE,
-        authorityRevision: 7,
-      }),
-    ).toEqual({ settled: true });
-    await expect(settled).resolves.toMatchObject({
-      state: 'allowed',
-      by: 'host',
-    });
-  });
-
-  it('events delivery returns at once, reports the settlement on the stream, and is cancelled once no subscription covers it', async () => {
-    const { instruction, events, closeStream, pendingIds } = harness();
-    const opened = await (instruction('core.approval.pending.open', {
-      requestId: 'req-events',
-      presentation: PRESENTATION,
-      sessionKey: OWNER,
-      timeoutMs: null,
-      delivery: 'events',
-    }) as Promise<CoreApprovalPendingOpenResult>);
-    expect(opened).toEqual({ state: 'open' });
-    await flush();
-    expect(delivered(events, 'req-events')).toEqual([0]);
-    expect(
-      instruction('core.approval.pending.respond', {
-        requestId: 'req-events',
-        ...IDS,
-        decision: ALLOW_ONCE,
-        policyRevision: 0,
-        _meta: { idempotencyKey: 'events-allow' },
-      }),
-    ).toEqual({ settled: true });
-    await flush();
-    expect(
-      events.find(
-        (event) => event.kind === 'settled' && event.requestId === 'req-events',
-      ),
-    ).toMatchObject({ settlement: { state: 'allowed', by: 'client' } });
-
-    await instruction('core.approval.pending.open', {
-      requestId: 'req-orphan',
-      presentation: PRESENTATION,
-      sessionKey: OWNER,
-      timeoutMs: null,
-      delivery: 'events',
-    });
-    await flush();
-    expect(pendingIds()).toEqual(['req-orphan']);
-    await closeStream();
-    await flush();
-    expect(pendingIds()).toEqual([]);
-  });
-
-  it('replays a keyed respond and refuses the same key with other params', async () => {
-    const { instruction, open } = harness();
-    const settled = open('req-keyed');
-    await flush();
-    const respond = (decision: object, key: string): unknown =>
-      instruction('core.approval.pending.respond', {
-        requestId: 'req-keyed',
-        ...IDS,
+      };
+      expect(await d.respond('other', 1, decision)).toEqual({ settled: true });
+      expect(await other).toEqual({
+        state: 'allowed',
+        by: 'client',
+        secret: null,
         decision,
-        policyRevision: 0,
-        _meta: { idempotencyKey: key },
       });
-    expect(respond(ALLOW_ONCE, 'key-1')).toEqual({ settled: true });
-    // The same answer again replays its first outcome.
-    expect(respond(ALLOW_ONCE, 'key-1')).toEqual({ settled: true });
-    // The same key with a different answer is a conflict, never a settle.
-    let conflict: unknown;
-    try {
-      respond(DENY_ONCE, 'key-1');
-    } catch (error) {
-      conflict = error;
-    }
-    expect(conflict).toBeInstanceOf(CanopyOperationError);
-    expect(
-      conflict instanceof CanopyOperationError ? conflict.payload.kind : null,
-    ).toBe('conflict');
-    // A new key for a settled request refuses.
-    expect(respond(DENY_ONCE, 'key-2')).toEqual({ settled: false });
-    await expect(settled).resolves.toMatchObject({ state: 'allowed' });
+    },
+  );
+
+  it('refuses a release the app decided under older rules or for another session', async () => {
+    const d = daemon();
+    const settled = d.open('req');
+    await d.call('revise', { authorityRevision: 7 });
+    await settle();
+    for (const [authorityRevision, sessionKey, released] of [
+      [6, OWNER, false],
+      [7, 'another-session', false],
+      [7, OWNER, true],
+    ] as const)
+      expect(
+        await d.call('hostRelease', {
+          requestId: 'req',
+          sessionKey,
+          decision: ALLOW,
+          authorityRevision,
+        }),
+      ).toEqual({ settled: released });
+    expect(await settled).toMatchObject({ state: 'allowed', by: 'host' });
   });
 
-  it("takes a secret only through secretInput, at the card's own revision", async () => {
-    const { instruction, open, events } = harness();
-    const bindingId = 'binding-1';
-    const settled = open('req-secret', {
-      ...PRESENTATION,
-      secretInput: { kind: 'secret-input', bindingId, label: 'API key' },
+  it('reports an answer to a listening app, and ends requests nobody listens for', async () => {
+    const d = daemon();
+    expect(await d.open('req', EVENTS)).toEqual({ state: 'open' });
+    expect(await d.respond('req', 0)).toEqual({ settled: true });
+    await settle();
+    expect(d.events.at(-1)).toMatchObject({
+      kind: 'settled',
+      requestId: 'req',
+      settlement: { state: 'allowed', by: 'client' },
     });
-    await flush();
-    const secret = (policyRevision: number | null): unknown =>
-      instruction('core.approval.pending.secretInput', {
-        requestId: 'req-secret',
-        bindingId,
-        ...IDS,
-        secret: 'sk-test',
-        policyRevision,
+    expect(
+      await d.call('cancel', { requestId: 'req', reason: 'too late' }),
+    ).toEqual({ cancelled: false });
+    await d.open('orphan', EVENTS);
+    expect(await d.pending()).toEqual(['orphan']);
+    await d.stopListening();
+    await settle();
+    expect(await d.pending()).toEqual([]);
+  });
+
+  it('repeats the result of a repeated answer, and refuses its key for a different one', async () => {
+    const d = daemon();
+    const settled = d.open('req');
+    await settle();
+    for (let answers = 0; answers < 2; answers += 1)
+      expect(await d.respond('req', 0, ALLOW, 'key')).toEqual({
+        settled: true,
       });
+    const conflict = await d
+      .respond('req', 0, DENY, 'key')
+      .catch((error: unknown) => error);
+    expect(conflict).toBeInstanceOf(CanopyOperationError);
+    expect(conflict).toMatchObject({ payload: { kind: 'conflict' } });
+    expect(await d.respond('req', 0, DENY)).toEqual({ settled: false });
+    expect(await settled).toMatchObject({ state: 'allowed' });
+  });
+
+  it('lists the open requests of every project at once, for a phone without those of a workflow', async () => {
+    const d = daemon({ holdsWithoutClient: () => true });
+    const ending = new AbortController();
+    const everywhere = { projectId: null, worktreeId: null };
+    const settled = Object.entries({
+      here: {},
+      elsewhere: { projectId: 'ws-2', worktreeId: 'wt-2' },
+      workflow: { worktreeId: 'WF-0f8a3c1e-5b2d-4e6f-9a7b-1c2d3e4f5a6b' },
+      archived: { worktreeId: 'wf-legacy-quarantine-v1' },
+    }).map(([requestId, scope]) =>
+      d.call(
+        'open',
+        {
+          requestId,
+          presentation: { ...PRESENTATION, ...scope },
+          sessionKey: OWNER,
+          timeoutMs: 60_000,
+        },
+        ending.signal,
+      ),
+    );
+    try {
+      await settle();
+      expect(await d.pending(everywhere)).toEqual([
+        'here',
+        'elsewhere',
+        'workflow',
+        'archived',
+      ]);
+      expect(await d.pending({ ...everywhere, forPairedDevice: true })).toEqual(
+        ['here', 'elsewhere'],
+      );
+      expect(await d.pending()).toEqual(['here']);
+      for (const half of ['projectId', 'worktreeId'])
+        await expect(d.pending({ [half]: null })).rejects.toThrow();
+      await expect(
+        d.pending({ ...everywhere, chatId: CHAT.chatId }),
+      ).rejects.toThrow();
+    } finally {
+      ending.abort();
+      await Promise.all(settled);
+    }
+  });
+
+  it('takes a secret only through its own card, never a plain allow', async () => {
+    const d = daemon();
+    const secretInput = {
+      kind: 'secret-input',
+      bindingId: 'binding-1',
+      label: 'API key',
+    };
+    const settled = d.open('req', {
+      presentation: { ...PRESENTATION, secretInput },
+    });
+    await settle();
     expect(
-      instruction('core.approval.pending.hostRelease', {
-        requestId: 'req-secret',
+      await d.call('hostRelease', {
+        requestId: 'req',
         sessionKey: OWNER,
-        decision: ALLOW_ONCE,
+        decision: ALLOW,
       }),
     ).toEqual({ settled: false });
-    expect(
-      instruction('core.approval.pending.respond', {
-        requestId: 'req-secret',
-        ...IDS,
-        decision: ALLOW_ONCE,
-        policyRevision: 0,
-        _meta: { idempotencyKey: 'plain-allow' },
-      }),
-    ).toEqual({ settled: false });
-    instruction('core.approval.pending.revise', {});
-    await flush();
-    expect(delivered(events, 'req-secret')).toEqual([0, 1]);
-    expect(secret(0)).toEqual({ settled: false });
-    expect(secret(null)).toEqual({ settled: false });
-    expect(secret(1)).toEqual({ settled: true });
-    await expect(settled).resolves.toMatchObject({
+    expect(await d.respond('req', 0)).toEqual({ settled: false });
+    await d.call('revise', {});
+    await settle();
+    for (const [policyRevision, bindingId, taken] of [
+      [0, 'binding-1', false],
+      [null, 'binding-1', false],
+      [1, 'binding-2', false],
+      [1, 'binding-1', true],
+    ] as const)
+      expect(
+        await d.call('secretInput', {
+          requestId: 'req',
+          bindingId,
+          ...CHAT,
+          secret: 'sk-test',
+          policyRevision,
+        }),
+      ).toEqual({ settled: taken });
+    expect(await settled).toMatchObject({
       state: 'allowed',
       by: 'client',
       secret: 'sk-test',
     });
   });
 
-  it('applies a revise deny or failed verdict that arrives before open, preventing a later allow', async () => {
-    const { instruction, events, pendingIds } = harness();
-    instruction('core.approval.pending.revise', {
-      verdicts: [
-        { requestId: 'req-early-deny', result: 'deny' },
-        { requestId: 'req-early-failed', result: 'failed' },
-      ],
-      authorityRevision: 2,
-    });
-
-    const denied = await (instruction('core.approval.pending.open', {
-      requestId: 'req-early-deny',
-      presentation: PRESENTATION,
-      sessionKey: OWNER,
-      timeoutMs: null,
-      delivery: 'events',
-    }) as Promise<CoreApprovalPendingOpenResult>);
-    expect(denied).toEqual({
-      state: 'denied',
-      by: 'policy',
-      reason: 'policy_denied',
-    });
-
-    const failed = await (instruction('core.approval.pending.open', {
-      requestId: 'req-early-failed',
-      presentation: PRESENTATION,
-      sessionKey: OWNER,
-      timeoutMs: null,
-      delivery: 'wait',
-    }) as Promise<CoreApprovalPendingOpenResult>);
-    expect(failed).toEqual({
-      state: 'denied',
-      by: 'policy',
-      reason: 'revalidation_failed',
-    });
-
-    expect(pendingIds()).toEqual([]);
-    expect(delivered(events, 'req-early-deny')).toEqual([]);
-    expect(delivered(events, 'req-early-failed')).toEqual([]);
-    expect(
-      instruction('core.approval.pending.respond', {
-        requestId: 'req-early-deny',
-        ...IDS,
-        decision: ALLOW_ONCE,
-        policyRevision: 1,
-        _meta: { idempotencyKey: 'late-allow' },
-      }),
-    ).toEqual({ settled: false });
-  });
-
-  it('remembers a cancel that arrives before an events-mode open and leaves no orphan', async () => {
-    const { instruction, events, pendingIds } = harness();
-    // A sibling approval keeps the worktree subscription alive.
-    await instruction('core.approval.pending.open', {
-      requestId: 'req-sibling',
-      presentation: PRESENTATION,
-      sessionKey: OWNER,
-      timeoutMs: null,
-      delivery: 'events',
-    });
-    expect(
-      instruction('core.approval.pending.cancel', {
-        requestId: 'req-early-cancel',
+  it('keeps a cancel or a denial that arrives before its request, for a minute and through a flood of others', async () => {
+    jest.useFakeTimers({ doNotFake: ['setImmediate'] });
+    try {
+      const d = daemon();
+      const cancel = (requestId: string): Promise<unknown> =>
+        d.call('cancel', { requestId, reason: 'turn_cancelled' });
+      expect(await cancel('early')).toEqual({ cancelled: false });
+      expect(await d.open('early', EVENTS)).toEqual({
+        state: 'cancelled',
         reason: 'turn_cancelled',
-      }),
-    ).toEqual({ cancelled: false });
-
-    const opened = await (instruction('core.approval.pending.open', {
-      requestId: 'req-early-cancel',
-      presentation: PRESENTATION,
-      sessionKey: OWNER,
-      timeoutMs: null,
-      delivery: 'events',
-    }) as Promise<CoreApprovalPendingOpenResult>);
-    expect(opened).toEqual({ state: 'cancelled', reason: 'turn_cancelled' });
-    expect(delivered(events, 'req-early-cancel')).toEqual([]);
-    expect(pendingIds()).toEqual(['req-sibling']);
-
-    // An events-mode open whose signal is already aborted also leaves no orphan.
-    const aborted = new AbortController();
-    aborted.abort('cancelled');
-    const abortedOpen = await (instruction(
-      'core.approval.pending.open',
-      {
-        requestId: 'req-aborted-open',
-        presentation: PRESENTATION,
-        sessionKey: OWNER,
-        timeoutMs: null,
-        delivery: 'events',
-      },
-      aborted.signal,
-    ) as Promise<CoreApprovalPendingOpenResult>);
-    expect(abortedOpen).toEqual({
-      state: 'cancelled',
-      reason: 'host_disconnected',
-    });
-    expect(pendingIds()).toEqual(['req-sibling']);
+      });
+      expect(d.shown('early')).toEqual([]);
+      await d.call('revise', {
+        verdicts: [{ requestId: 'denied', result: 'deny' }],
+      });
+      for (let index = 0; index < 1_100; index += 1)
+        await cancel(`noise-${index}`);
+      expect(await d.open('denied', EVENTS)).toEqual(DENIED);
+      await cancel('late');
+      jest.advanceTimersByTime(61_000);
+      expect(await d.open('late', EVENTS)).toEqual({ state: 'open' });
+      expect(
+        await d.call(
+          'open',
+          {
+            requestId: 'gone',
+            presentation: PRESENTATION,
+            sessionKey: OWNER,
+            timeoutMs: null,
+            ...EVENTS,
+          },
+          AbortSignal.abort(),
+        ),
+      ).toEqual({ state: 'cancelled', reason: 'host_disconnected' });
+      expect(await d.pending()).toEqual(['late']);
+      expect(await cancel('late')).toEqual({ cancelled: true });
+    } finally {
+      jest.useRealTimers();
+    }
   });
 
-  it('rejects host filesystem paths in the pending presentation schema', () => {
-    const schema =
+  it('never sends a path on this computer to a client', () => {
+    const accepts = (details: object): boolean =>
       CORE_APPROVAL_PENDING_INSTRUCTION_DEFINITIONS[
         'core.approval.pending.open'
-      ].params;
-    const withDetails = (details: object): boolean =>
-      schema.safeParse({
-        requestId: 'req-paths',
+      ].params.safeParse({
+        requestId: 'req',
         sessionKey: OWNER,
         timeoutMs: null,
         presentation: { ...PRESENTATION, details },
       }).success;
-
-    expect(withDetails({ kind: 'command', command: 'ls', cwd: '/tmp' })).toBe(
-      false,
-    );
-    expect(
-      withDetails({ kind: 'file-write', path: '/tmp/a.ts', displayPath: 'a' }),
-    ).toBe(false);
-    expect(
-      withDetails({ kind: 'tool', toolName: 'Read', path: '/tmp/a.ts' }),
-    ).toBe(false);
-    expect(
-      withDetails({
-        kind: 'agent-secret-use',
-        tool: 'RunWithSecrets',
-        cwd: '/tmp',
-        secretNames: ['API_KEY'],
-      }),
-    ).toBe(false);
-    expect(
-      withDetails({
-        kind: 'agent-secret-use',
-        tool: 'WriteSecretsFile',
-        path: '/tmp/.env',
-        secretNames: ['API_KEY'],
-      }),
-    ).toBe(false);
-    expect(
-      withDetails({
-        kind: 'agent-secret-use',
-        tool: 'RunWithSecrets',
-        command: 'echo ok',
-        secretNames: ['API_KEY'],
-      }),
-    ).toBe(true);
+    const secret = {
+      kind: 'agent-secret-use',
+      tool: 'RunWithSecrets',
+      secretNames: ['API_KEY'],
+    };
+    for (const details of [
+      { kind: 'command', command: 'ls', cwd: '/tmp' },
+      { kind: 'file-write', path: '/tmp/a.ts', displayPath: 'a' },
+      { kind: 'tool', toolName: 'Read', path: '/tmp/a.ts' },
+      { ...secret, cwd: '/tmp' },
+      { ...secret, tool: 'WriteSecretsFile', path: '/tmp/.env' },
+    ])
+      expect(accepts(details)).toBe(false);
+    expect(accepts({ ...secret, command: 'echo ok' })).toBe(true);
+    for (const field of ['displayPath', 'displayFolder'])
+      expect(
+        ['config/.env.local', '/tmp/.env', 'C:/tmp/.env', '../.env'].filter(
+          (path) =>
+            accepts({ ...secret, tool: 'WriteSecretsFile', [field]: path }),
+        ),
+      ).toEqual(['config/.env.local']);
   });
 
-  it('keeps early policy denies across unknown cancel floods, ignores late cancels after settle, and expires stale entries', async () => {
+  it('names the file a secret goes to only to an app that can read that', async () => {
+    const d = daemon();
+    const older = {
+      kind: 'agent-secret-use',
+      tool: 'WriteSecretsFile',
+      secretNames: ['API_KEY'],
+    };
+    const newer = { ...older, displayPath: 'config/.env.local' };
+    const early = [await d.listen({}), await d.listen({ secretPlaces: true })];
+    const settled = d.open('req', {
+      presentation: { ...PRESENTATION, details: newer },
+    });
+    await settle();
+    const late = [await d.listen({}), await d.listen({ secretPlaces: true })];
+    for (const cards of [
+      early,
+      late,
+      [await d.cards({}), await d.cards({ secretPlaces: true })],
+    ])
+      expect(cards).toEqual([[older], [newer]]);
+    expect(await d.respond('req', 0)).toEqual({ settled: true });
+    await settled;
+  });
+});
+
+describe('approvals that wait for an app to connect', () => {
+  const CORE = 'core-turns';
+  const CHAT = { projectId: 'ws-1', worktreeId: 'wt-1', chatId: 'chat-1' };
+  const LIST =
+    CORE_APPROVAL_PENDING_QUERY_DEFINITIONS['core.approval.pending.list'];
+  const YES = { settled: true };
+  const NO = { settled: false };
+
+  beforeEach(() => {
     jest.useFakeTimers();
-    try {
-      const { instruction, pendingIds } = harness();
+  });
+  afterEach(() => {
+    jest.useRealTimers();
+  });
 
-      // Open and settle a request, then verify a late cancel for it does not
-      // poison a subsequent entry or occupy early-settlement capacity.
-      await instruction('core.approval.pending.open', {
-        requestId: 'req-done',
-        presentation: PRESENTATION,
-        sessionKey: OWNER,
-        timeoutMs: null,
-        delivery: 'events',
-      });
-      expect(
-        instruction('core.approval.pending.respond', {
-          requestId: 'req-done',
-          ...IDS,
-          decision: ALLOW_ONCE,
-          policyRevision: 0,
-          _meta: { idempotencyKey: 'done-allow' },
-        }),
-      ).toEqual({ settled: true });
-      await flush();
-      expect(
-        instruction('core.approval.pending.cancel', {
-          requestId: 'req-done',
-          reason: 'late_cancel',
-        }),
-      ).toEqual({ cancelled: false });
+  async function stateOf(settled: Promise<unknown>): Promise<unknown> {
+    let state: unknown = 'open';
+    void settled.then((value) => {
+      state = value;
+    });
+    await jest.advanceTimersByTimeAsync(60);
+    return state;
+  }
 
-      // Record an early deny, then flood >1024 unknown cancels: cancels must be
-      // evicted before the pending policy deny.
-      instruction('core.approval.pending.revise', {
-        verdicts: [{ requestId: 'req-protected-deny', result: 'deny' }],
-        authorityRevision: 3,
-      });
-      for (let i = 0; i < 1100; i += 1) {
-        instruction('core.approval.pending.cancel', {
-          requestId: `req-noise-${i}`,
-          reason: 'noise',
-        });
-      }
-      const denied = await (instruction('core.approval.pending.open', {
-        requestId: 'req-protected-deny',
-        presentation: PRESENTATION,
-        sessionKey: OWNER,
-        timeoutMs: null,
-        delivery: 'events',
-      }) as Promise<CoreApprovalPendingOpenResult>);
-      expect(denied).toEqual({
-        state: 'denied',
-        by: 'policy',
-        reason: 'policy_denied',
-      });
+  function core(): {
+    stopping: AbortController;
+    open(
+      requestId: string,
+      options?: { chatId?: string; signal?: AbortSignal },
+    ): Promise<unknown>;
+    connect(
+      client: string,
+      chatId?: string,
+    ): Promise<{ shown: string[]; leave(): void }>;
+    answer(requestId: string, client: string, decision?: object): unknown;
+    pending(): string[];
+  } {
+    const stopping = new AbortController();
+    const handlers = createApprovalPendingHandlers({
+      holdsWithoutClient: ({ clientInstanceId }) => clientInstanceId === CORE,
+      stopping: stopping.signal,
+    });
+    const context = (
+      clientInstanceId: string,
+      signal = new AbortController().signal,
+    ): Parameters<
+      (typeof handlers.queries)['core.approval.pending.list']
+    >[1] => ({
+      requestId: 'call',
+      caller: {
+        principalId: 'local-user',
+        clientInstanceId,
+        authorityId: 'authority',
+        interfaceKind: 'desktop',
+        grants: [],
+      },
+      metadata: {},
+      signal,
+    });
+    let answers = 0;
+    return {
+      stopping,
+      open: async (requestId, { chatId = CHAT.chatId, signal } = {}) =>
+        handlers.instructions['core.approval.pending.open'](
+          {
+            requestId,
+            presentation: {
+              provider: 'claude',
+              title: 'Run ls',
+              details: { kind: 'tool', toolName: 'Bash' },
+              ...CHAT,
+              chatId,
+            },
+            sessionKey: OWNER,
+            timeoutMs: 600_000,
+            delivery: 'wait',
+          },
+          context(CORE, signal),
+        ),
+      connect: async (client, chatId) => {
+        const shown: string[] = [];
+        const leave = await handlers.streams['core.approval.pending.events'](
+          { ...CHAT, chatId: chatId ?? null, cursor: null },
+          context(client),
+          {
+            emit: (item) => {
+              if (item.kind === 'deliver') shown.push(item.requestId);
+              return null;
+            },
+            emitAt: () => null,
+            end: () => undefined,
+            endAt: () => undefined,
+          },
+        );
+        return { shown, leave: () => leave?.() };
+      },
+      answer: (requestId, client, decision = ALLOW) =>
+        handlers.instructions['core.approval.pending.respond'](
+          CORE_APPROVAL_PENDING_INSTRUCTION_DEFINITIONS[
+            'core.approval.pending.respond'
+          ].params.parse({
+            requestId,
+            ...CHAT,
+            decision,
+            policyRevision: 0,
+            _meta: { idempotencyKey: `answer-${(answers += 1)}` },
+          }),
+          context(client),
+        ),
+      pending: () =>
+        LIST.result
+          .parse(
+            handlers.queries['core.approval.pending.list'](
+              { ...CHAT, chatId: null },
+              context('reader'),
+            ),
+          )
+          .pending.map(({ requestId }) => requestId),
+    };
+  }
 
-      // An unconsumed early settlement expires after the TTL so a reused ID
-      // later is not affected by stale state.
-      instruction('core.approval.pending.cancel', {
-        requestId: 'req-ttl',
-        reason: 'stale_cancel',
+  it('waits with no app, then through a change of app, and counts one answer from the app that shows it', async () => {
+    const c = core();
+    const held = c.open('held');
+    await jest.advanceTimersByTimeAsync(60_000);
+    expect(await stateOf(held)).toBe('open');
+    expect(c.pending()).toEqual(['held']);
+    expect(c.answer('held', 'first')).toEqual(NO);
+
+    const first = await c.connect('first');
+    expect(first.shown).toEqual(['held']);
+    first.leave();
+    expect(await stateOf(held)).toBe('open');
+    expect(c.answer('held', 'first')).toEqual(NO);
+
+    const second = await c.connect('second');
+    expect(second.shown).toEqual(['held']);
+    const other = c.open('other');
+    expect(await stateOf(held)).toBe('open');
+    expect(c.answer('held', 'second', DENY)).toEqual(YES);
+    expect(c.answer('held', 'first')).toEqual(NO);
+    expect(c.answer('held', 'second')).toEqual(NO);
+    expect(await stateOf(held)).toMatchObject({ state: 'denied' });
+    expect(await stateOf(other)).toBe('open');
+    expect(c.pending()).toEqual(['other']);
+    expect(c.answer('other', 'second')).toEqual(YES);
+    expect(await stateOf(other)).toMatchObject({
+      state: 'allowed',
+      by: 'client',
+    });
+  });
+
+  it('is withdrawn when its turn stops, so a later app neither sees nor answers it', async () => {
+    const c = core();
+    const turn = new AbortController();
+    const held = c.open('held', { signal: turn.signal });
+    expect(await stateOf(held)).toBe('open');
+    turn.abort();
+    expect(await stateOf(held)).toEqual({
+      state: 'cancelled',
+      reason: 'host_disconnected',
+    });
+    const app = await c.connect('app');
+    expect(app.shown).toEqual([]);
+    expect(c.answer('held', 'app')).toEqual(NO);
+  });
+
+  it('ends with the daemon, held or shown, and none opens after that', async () => {
+    const c = core();
+    const app = await c.connect('app', 'chat-shown');
+    const held = c.open('held');
+    const shown = c.open('shown', { chatId: 'chat-shown' });
+    expect(app.shown).toEqual(['shown']);
+    c.stopping.abort();
+    for (const request of [held, shown, c.open('late')])
+      expect(await stateOf(request)).toEqual({
+        state: 'cancelled',
+        reason: APPROVAL_PENDING_STOPPING_REASON,
       });
-      jest.advanceTimersByTime(61_000);
-      const openedAfterTtl = await (instruction('core.approval.pending.open', {
-        requestId: 'req-ttl',
-        presentation: PRESENTATION,
-        sessionKey: OWNER,
-        timeoutMs: null,
-        delivery: 'events',
-      }) as Promise<CoreApprovalPendingOpenResult>);
-      expect(openedAfterTtl).toEqual({ state: 'open' });
-      expect(pendingIds()).toEqual(['req-ttl']);
-      instruction('core.approval.pending.cancel', {
-        requestId: 'req-ttl',
-        reason: 'cleanup',
-      });
-    } finally {
-      jest.useRealTimers();
-    }
+    expect(c.pending()).toEqual([]);
+  });
+
+  it('is denied once too many wait, except where an app is connected', async () => {
+    const c = core();
+    const turn = new AbortController();
+    const first = c.open('held-0', { signal: turn.signal });
+    for (let index = 1; index < APPROVAL_PENDING_HELD_MAX; index += 1)
+      void c.open(`held-${index}`);
+    expect(await stateOf(c.open('over'))).toEqual({
+      state: 'failed',
+      reason: APPROVAL_PENDING_HELD_MAX_REASON,
+    });
+    expect(c.pending()).toHaveLength(256);
+    const app = await c.connect('app', 'chat-shown');
+    expect(await stateOf(c.open('shown', { chatId: 'chat-shown' }))).toBe(
+      'open',
+    );
+    expect(app.shown).toEqual(['shown']);
+    turn.abort();
+    expect(await stateOf(first)).toMatchObject({ state: 'cancelled' });
+    expect(await stateOf(c.open('next'))).toBe('open');
+    c.stopping.abort();
+  });
+
+  it('never keeps an unattended worker waiting: a check whose app leaves is denied, and no later app is asked', async () => {
+    const broker = new AgentHostRequestBroker();
+    const port = createClaudeWorkerToolApprovalPort(broker);
+    const asked: string[] = [];
+    const leave = broker.subscribe(
+      (item) => {
+        if ('withdrawn' in item) return;
+        asked.push(item.request.kind);
+        if (item.request.kind === 'claudeWorker.approval.open')
+          broker.respond(item.requestId, {
+            status: 'claudeWorker.approval.opened',
+          });
+      },
+      () => undefined,
+    );
+    const worker = await port.open({
+      workerSessionId: 'worker-1',
+      cwd: '/work',
+      mode: 'ask',
+      planMode: false,
+      allowances: [],
+    });
+    const decide = (): Promise<unknown> =>
+      worker.decide({ toolName: 'Bash', toolInput: { command: 'ls' } });
+    const denied = {
+      decision: 'deny',
+      message: APPROVAL_UNAVAILABLE_MESSAGE,
+      reason: APPROVAL_UNAVAILABLE_REASON,
+    };
+    const check = decide();
+    expect(await stateOf(check)).toBe('open');
+    leave();
+    expect(await stateOf(check)).toEqual(denied);
+    expect(await stateOf(decide())).toEqual(denied);
+    const later = jest.fn();
+    broker.subscribe(later, () => undefined);
+    expect(await stateOf(decide())).toEqual(denied);
+    expect(later).not.toHaveBeenCalled();
+    expect(asked).toEqual([
+      'claudeWorker.approval.open',
+      'claudeWorker.approval.check',
+    ]);
+    port.close();
+    broker.close();
   });
 });
 
 registerApprovalsPersistenceWin32Suite();
 registerClaudeWorkerSchemaConfigSuite();
-registerClaudeWorkerSlotIdempotencySuite();
 
-describe('approval rules list projection (CAN-9909)', () => {
-  it('lists an oversized stored pattern cut to the protocol bound, so the row stays removable, instead of failing the list', async () => {
-    const { portableRulesForList } = await import('../approval-rules-handlers');
-    const createdAt = '2026-12-19T00:00:00.000Z';
-    const listed = portableRulesForList([
+describe('saved approval rules', () => {
+  it('lists a rule too long to show in full, so it can still be removed', () => {
+    const saved = {
+      createdAt: '2026-12-19T00:00:00.000Z',
+      origin: 'settings',
+    } as const;
+    expect(
+      portableRulesForList([
+        {
+          ...saved,
+          id: 'oversized',
+          behavior: 'allow',
+          target: { kind: 'command', pattern: 'x'.repeat(16_385) },
+        },
+        {
+          ...saved,
+          id: 'kept',
+          behavior: 'deny',
+          target: { kind: 'command', pattern: 'rm -rf *' },
+        },
+      ]),
+    ).toMatchObject([
       {
         id: 'oversized',
-        behavior: 'allow',
-        target: { kind: 'command', pattern: 'x'.repeat(16385) },
-        createdAt,
-        origin: 'settings',
+        target: { kind: 'command', pattern: `${'x'.repeat(16_383)}\u2026` },
       },
-      {
-        id: 'kept',
-        behavior: 'deny',
-        target: { kind: 'command', pattern: 'rm -rf *' },
-        createdAt,
-        origin: 'settings',
-      },
+      { id: 'kept' },
     ]);
-    expect(listed.map((rule) => rule.id)).toEqual(['oversized', 'kept']);
-    const [oversized] = listed;
-    expect(oversized?.target).toEqual({
-      kind: 'command',
-      pattern: `${'x'.repeat(16383)}\u2026`,
-    });
   });
+
+  type Verdict = Awaited<
+    ReturnType<WorkspaceApprovalsManifestHost['canopyJson']['read']>
+  >;
+  const root = (): Promise<string> => Promise.resolve('/nonexistent/repo');
+  const unreadable: Verdict = {
+    kind: 'invalid',
+    path: '/nonexistent/repo/canopy.json',
+    message: 'EACCES',
+  };
+  it.each<[string, string, () => Promise<string | undefined>, Verdict, string]>(
+    [
+      ['asks', 'the file cannot be read', root, unreadable, 'ask'],
+      [
+        'asks',
+        'the repository cannot be found',
+        (): Promise<never> => Promise.reject(new Error('EIO')),
+        { kind: 'missing' },
+        'ask',
+      ],
+      [
+        'adds nothing',
+        'there is no file',
+        root,
+        { kind: 'missing' },
+        'full-access',
+      ],
+      [
+        'adds nothing',
+        'there is no repository',
+        (): Promise<undefined> => Promise.resolve(undefined),
+        { kind: 'missing' },
+        'full-access',
+      ],
+    ],
+  )(
+    "%s before each action under a repository's approval rules when %s",
+    async (_what, _when, resolveRepoRoot, verdict, mode) => {
+      const reader = createWorkspaceApprovalsManifestReader({
+        resolveRepoRoot,
+        canopyJson: {
+          candidates: () => [],
+          read: () => Promise.resolve(verdict),
+        },
+        revisions: createApprovalRuleRevisions(),
+      });
+      try {
+        const manifest = await reader.readWorkspaceApprovalsManifest('ws-1');
+        expect(manifest.status).toBe(mode === 'ask' ? 'unreadable' : 'missing');
+        expect(
+          resolveApprovalMode({
+            hookMode: 'full-access',
+            canopyJsonDefault: manifest.defaultMode,
+            surface: 'worktree',
+            defaults: {
+              worktree: 'full-access',
+              cowork: 'full-access',
+              appAdvisor: 'full-access',
+            },
+          }),
+        ).toBe(mode);
+      } finally {
+        reader.stopWatchers();
+      }
+    },
+  );
 });

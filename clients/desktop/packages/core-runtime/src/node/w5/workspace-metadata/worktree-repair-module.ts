@@ -50,7 +50,10 @@ import {
   type DaemonWorktreeLifecycleHostOptions,
   type DaemonWorktreeRow,
 } from '../../worktree/daemon-lifecycle-host';
-import type { WorktreeCreateTarget } from '../../worktree/create-orchestration';
+import {
+  WorktreeOriginUncheckedError,
+  type WorktreeCreateTarget,
+} from '../../worktree/create-orchestration';
 import {
   isRetainedWorktreeCreation,
   repairWorktree,
@@ -68,38 +71,6 @@ import {
 import { w5DaemonReceiptCaller } from './receipt-caller';
 import type { W5WorktreeLifecycleRow } from './worktree-row-update';
 
-/*
- * `core.worktree.repair` on the daemon's W5 host (CAN-10303): the desktop's
- * worktree repair, run by `repairWorktree` over the daemon's lifecycle host.
- * It serves the launching desktop's proven peer only. A keyed attempt is
- * admitted (read-only scope, the workspace once in the index, the row in a
- * readable list) and fenced before its key is used; the first effect is the
- * worktree's metadata directory. The checkouts' Git work runs as the caller,
- * each row decision is its own W5 commit, and the receipt rides a last one.
- * A checkout folder no configured member owns is refused at admission, since
- * the daemon's add places a member checkout by its configured id only;
- * a retained creation completes under the same list lock and in the same
- * commit as the receipt that supplies the desktop's ready event.
- *
- * The keyed contract (main's route keeps the other half):
- * - Created: the caller names the key. It is reserved only once admission
- *   passes; an admission refusal is typed and reserves nothing.
- * - Freed (not started): a refusal before the first effect, or a call already
- *   cancelled or past its deadline when it reaches the first effect, releases
- *   the reservation, so the same key runs anew.
- * - Kept (started): from the first effect the call is marked dispatched, so a
- *   later cancel or deadline is an unknown outcome to the caller. It ends in
- *   a saved answer, or in recovery-required, which the key keeps answering.
- * - Unknown: a receipt-carrying commit that fails after its work, other than
- *   a W5 refusal, answers `unavailable` with `same_idempotency_key`; the key
- *   then replays the answer if it landed, or answers recovery-required.
- * - Overlap: the key while its attempt runs answers in-progress
- *   (`unavailable`, `same_idempotency_key`).
- * - Deadline: the dispatcher's signal or `metadata.deadlineAt`, whichever
- *   comes first; the signal's deadline timer may not have fired yet.
- */
-
-/** The daemon-hosted worktree repair operation (CAN-10303). */
 export const W5_HOSTED_WORKTREE_REPAIR_OPERATIONS: readonly string[] = [
   'core.worktree.repair',
 ];
@@ -107,49 +78,27 @@ export const W5_HOSTED_WORKTREE_REPAIR_OPERATIONS: readonly string[] = [
 const REPAIR = 'core.worktree.repair';
 
 export interface W5HostedWorktreeRepairModuleOptions extends W5DaemonMetadataBindingOptions {
-  /** The daemon's instruction guard, acquired once a new key is admitted. */
   readonly guard?: RuntimeInstructionGuard;
-  /**
-   * The lifecycle host's daemon reach; the row update, the receipts and the
-   * root files are this module's.
-   */
   readonly lifecycle: Omit<
     DaemonWorktreeLifecycleHostOptions,
     'updateRow' | 'getReceiptStore' | 'rootFiles'
   >;
-  /** The workspace settings read, as the desktop normalizes `workspace.json`. */
   readonly normalizeWorkspaceConfig: WorkspaceConfigNormalizer['normalizeWorkspaceConfig'];
-  /**
-   * The source repository's reference checkout; its Git read runs with
-   * the call's forwarded execution.
-   */
   resolveReferenceRepoPath(
     sourceRepoPath: string,
     context: CanopyHandlerContext,
   ): Promise<string>;
-  /** A directory's project config, `null` when absent; throws an invalid one. */
   readProjectConfig(dir: string): Promise<Record<string, unknown> | null>;
   writeProjectConfig(dir: string, file: Record<string, unknown>): Promise<void>;
-  /** The brand's project config file name at `root` (CAN-9604). */
   configFileName(root: string): string;
-  /** The host's platform, for instruction file aliases. */
   readonly platform: NodeJS.Platform;
-  /**
-   * Admits making the worktree's metadata directory through the worktree's
-   * data fence: refused while its data is held for deletion, or, when the
-   * directory is missing, once the worktree is gone. The returned release
-   * runs once the directory is made.
-   */
   admitDataDir(
     workspaceId: string,
     worktreeId: string,
     storageKey: string,
   ): Promise<() => void>;
-  /** Makes the worktree's metadata directory for its storage key. */
   ensureDataDir(workspaceId: string, storageKey: string): Promise<void>;
-  /** Whether a checkout folder exists, as the desktop reads one. */
   folderExists(path: string): Promise<boolean>;
-  /** Whether `path` is a registered worktree of the target's repository. */
   checkoutRegistered(
     target: WorktreeCreateTarget,
     path: string,
@@ -163,7 +112,6 @@ const text = (value: unknown): string | undefined =>
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === 'object' && value !== null && !Array.isArray(value);
 
-/** The source's member entries, as its validated project config lists them. */
 function manifestReposOf(
   file: Record<string, unknown>,
 ): { id: string; url?: string }[] {
@@ -179,14 +127,12 @@ function manifestReposOf(
   return entries;
 }
 
-/** A repository repair restores a checkout from. */
 interface MemberRepository {
   readonly id: string;
   readonly name: string;
   readonly repoPath: string;
 }
 
-/** The row as the lifecycle decisions read it; unknown creation fields ride along. */
 function daemonRowOf(row: W5WorktreeLifecycleRow): DaemonWorktreeRow {
   const setupPhase = text(row.setupPhase);
   const creation = isRecord(row.creation) ? row.creation : undefined;
@@ -209,7 +155,6 @@ function daemonRowOf(row: W5WorktreeLifecycleRow): DaemonWorktreeRow {
   };
 }
 
-/** `row` with a decision's lifecycle fields; the row itself when unchanged. */
 function withDaemonRow(
   row: W5WorktreeLifecycleRow,
   read: DaemonWorktreeRow,
@@ -238,10 +183,6 @@ function repairRowOf(row: W5WorktreeLifecycleRow): RepairRow {
   };
 }
 
-/**
- * A receipt-carrying commit that failed without a refusal may have landed:
- * unknown, so the caller resends under the same key to read its answer.
- */
 const unknownCompletions = new WeakSet<object>();
 function completionOutcomeUnknown(cause: unknown): CanopyOperationError {
   const error = new CanopyOperationError(
@@ -257,8 +198,6 @@ function completionOutcomeUnknown(cause: unknown): CanopyOperationError {
   return error;
 }
 
-/** A failure the repair names, kept for the wire with its message. */
-/** A promise with its settle functions, as `Promise.withResolvers` gives. */
 function settleable(): {
   readonly promise: Promise<void>;
   readonly resolve: () => void;
@@ -273,16 +212,8 @@ function settleable(): {
   return { promise, resolve, reject };
 }
 
-/** `setTimeout` runs any delay above this after 1 ms; a longer wait re-arms. */
 const MAX_TIMER_MS = 2 ** 31 - 1;
 
-/**
- * Runs `run` at wall-clock time `at` (milliseconds since the epoch), however
- * far away, re-arming past {@link MAX_TIMER_MS}; returns a cancel function.
- * Every timer this repair sets from a request's deadline goes through it
- * (core-platform's git-read runner has the monotonic twin, which core-runtime
- * does not import).
- */
 function timerAt(at: number, run: () => void): () => void {
   let timer: ReturnType<typeof setTimeout> | undefined;
   const arm = (): void => {
@@ -296,10 +227,6 @@ function timerAt(at: number, run: () => void): () => void {
   return () => clearTimeout(timer);
 }
 
-/**
- * Waits for `previous` to settle, or rejects once `signal` aborts or
- * `deadlineAt` passes, whichever comes first.
- */
 function waitForTurn(
   previous: Promise<void>,
   signal: AbortSignal,
@@ -330,6 +257,12 @@ function repairFailure(error: unknown): unknown {
       unknownCompletions.has(error))
   )
     return error;
+  if (error instanceof WorktreeOriginUncheckedError)
+    return new CoreLifecycleRefusedError(
+      'origin-unchecked',
+      error.message,
+      error,
+    );
   const message =
     error instanceof CanopyOperationError
       ? error.payload.message
@@ -348,8 +281,6 @@ async function admitRow(
 ): Promise<W5WorktreeLifecycleRow> {
   let row: W5WorktreeLifecycleRow | undefined;
   try {
-    // The whole list: the daemon's Git add refuses a list with rows it can't
-    // read, so a repair that may add a checkout is refused before any effect.
     row = await binding.worktreeRows.read(workspaceId, worktreeId, {
       complete: true,
     });
@@ -368,22 +299,10 @@ async function admitRow(
   return row;
 }
 
-/** `core.worktree.repair` on the daemon's W5 host (CAN-10303). */
 export function createW5HostedWorktreeRepairModule(
   options: W5HostedWorktreeRepairModuleOptions,
 ): RuntimeModule {
   const binding = createW5DaemonMetadataBinding(options);
-  /*
-   * One repair of a worktree at a time (CAN-10303 R14). Repairs under
-   * different keys may name the same worktree, and its root files are read,
-   * changed and written back, so each waits for the one before it, from its
-   * row read to its receipt. A waiter that is cancelled or passes its
-   * deadline leaves without starting; one after it still waits for the
-   * repair that is running. Every exit releases the turn.
-   *
-   * Invariant: the map entry always points at the newest tail; only that
-   * tail's settlement removes it, and a waiter leaving never shortens the chain.
-   */
   const turns = new Map<string, Promise<void>>();
   const takeTurn = async (
     params: CoreWorktreeRepairParams,
@@ -406,16 +325,10 @@ export function createW5HostedWorktreeRepairModule(
     }
     return leave;
   };
-  /** The worktree list's lock, which every row decision takes. */
   const worktreeListLock = (workspaceId: string): W5RepositoryLock => ({
     kind: 'list',
     path: w5RecordPathFor(binding.root, { kind: 'worktrees', workspaceId }),
   });
-  /**
-   * A commit that carries the receipt (a completion's, or the last one). A
-   * failure after its work, other than a W5 refusal, may have landed it: the
-   * outcome is unknown, answered `unavailable` with `same_idempotency_key`.
-   */
   const receiptCommit = async <T>(
     commitOptions: W5CommitOptions,
     work: () => Promise<T>,
@@ -438,7 +351,6 @@ export function createW5HostedWorktreeRepairModule(
       throw completionOutcomeUnknown(error);
     }
   };
-  /** The workspace's own settings; an unreadable file refuses the repair. */
   const readConfig = async (
     workspaceId: string,
   ): Promise<WorkspaceConfigFile> => {
@@ -452,11 +364,6 @@ export function createW5HostedWorktreeRepairModule(
       );
     return detail.config;
   };
-  /**
-   * The configured members and the repositories the workspace serves, as the
-   * desktop's `readEffectiveWorkspaceConfig` overlays the source's project
-   * config.
-   */
   const members = async (
     workspaceId: string,
     context: CanopyHandlerContext,
@@ -508,11 +415,6 @@ export function createW5HostedWorktreeRepairModule(
     readReferenceManifest: (referenceRepoPath: string) =>
       options.readProjectConfig(referenceRepoPath).catch(() => null),
   });
-  /**
-   * Best-effort (TOCTOU) admission check: a root `.gitignore` or project
-   * config the root-file repair would refuse is refused before any effect;
-   * that repair's own refusal stays the real guard.
-   */
   const refuseUnrepairableRootFiles = async (
     params: CoreWorktreeRepairParams,
     context: CanopyHandlerContext,
@@ -567,10 +469,6 @@ export function createW5HostedWorktreeRepairModule(
   });
   const definition = CORE_WORKTREE_REPAIR_INSTRUCTION_DEFINITIONS[REPAIR];
 
-  /**
-   * The folders repair restores and the configured members, as `checkouts`
-   * hands them to core; admission checks the daemon places each one.
-   */
   const repairTargets = async (
     workspaceId: string,
     row: RepairRow | undefined,
@@ -613,8 +511,6 @@ export function createW5HostedWorktreeRepairModule(
       );
     const ports = host.forCall(context);
     const record = { workspaceId, worktreeId };
-    // Each checkout's configured repository, by the target objects
-    // `checkouts` hands core (as the desktop's binding keeps them).
     const repositories = new Map<WorktreeCreateTarget, string>();
     const repositoryOf = (target: WorktreeCreateTarget): string => {
       const repository = repositories.get(target);
@@ -623,11 +519,6 @@ export function createW5HostedWorktreeRepairModule(
     };
     const path = async (target: WorktreeCreateTarget): Promise<string> =>
       (await ports.locate(target)).path;
-    // The add and the registration read find a checkout's repository by its
-    // configured id, as the records hold it when Git runs; the desktop hands
-    // Git the path it saved. So each is followed by a check that the id still
-    // names the repository repair saved, else nothing is recorded (repair's
-    // checkouts all fail before any provenance is written).
     const sameRepository = async <T>(
       target: WorktreeCreateTarget,
       value: T,
@@ -664,8 +555,6 @@ export function createW5HostedWorktreeRepairModule(
         },
         ensureDataDir: async () => {
           const storageKey = lastRow?.storageKey ?? worktreeId;
-          // Before any effect: a worktree whose data was removed since core's
-          // read is refused, so repair never makes its directory again.
           const release = await options
             .admitDataDir(workspaceId, worktreeId, storageKey)
             .catch((error: unknown) => {
@@ -687,8 +576,6 @@ export function createW5HostedWorktreeRepairModule(
         rootFiles: {
           repair: (target, restore) => ports.rootFiles.repair(target, restore),
         },
-        // Placement was admitted before any effect; the settings may have
-        // changed since, so what repair restores now is placed again.
         checkouts: async (row): Promise<WorktreeRepairCheckout[]> => {
           const { configured, targets } = await repairTargets(
             workspaceId,
@@ -733,8 +620,6 @@ export function createW5HostedWorktreeRepairModule(
         dirs: { prepareParent: (target) => ports.dirs.prepareParent(target) },
         branchFacts: ports.branchFacts,
         git: {
-          // Before too: an id already reassigned never reaches Git. Only a
-          // reassignment during the worker's own resolve remains (Known limits).
           add: async (target, branch, mode) => {
             await sameRepository(target, undefined);
             return sameRepository(
@@ -754,9 +639,6 @@ export function createW5HostedWorktreeRepairModule(
                 repositoryPath: repositoryOf(checkout.target),
               },
             );
-            // The row was removed or replaced (another incarnation) during
-            // the repair: no success is saved, so the key needs recovery
-            // instead of replaying one (the desktop discards this status).
             if (outcome.status === 'not-found')
               throw new CoreLifecycleRefusedError(
                 'not-found',
@@ -764,8 +646,6 @@ export function createW5HostedWorktreeRepairModule(
               );
           },
           completeSourceRootRepair: async (createdAt, operationId) => {
-            // The unkeyed row decision joins the receipt's W5 scope. A lost
-            // reply must replay the same ready event, never a plain repair.
             let row: DaemonWorktreeRow | null = null;
             completed = await finish(async () => {
               const outcome = await ports.decisions.applyRecoveryDecision(
@@ -872,9 +752,6 @@ export function createW5HostedWorktreeRepairModule(
                     params.workspaceId,
                     params.worktreeId,
                   );
-                  // The daemon's add places a member checkout by its
-                  // configured id only: a folder no configured member owns
-                  // is refused before any effect, never after root files.
                   const { configured, targets } = await repairTargets(
                     params.workspaceId,
                     repairRowOf(row),
@@ -917,10 +794,6 @@ export function createW5HostedWorktreeRepairModule(
                 });
                 try {
                   return await repair(params, context, commitOptions, () => {
-                    // A call already answered (cancelled or past its
-                    // deadline) starts nothing; once started, its answer is
-                    // an unknown outcome, never a definite failure. The
-                    // deadline is read too: its timer may not have fired.
                     const { deadlineAt } = context.metadata;
                     if (
                       context.signal.aborted ||

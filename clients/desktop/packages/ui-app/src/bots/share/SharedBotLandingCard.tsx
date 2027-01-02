@@ -26,7 +26,6 @@ import { SharedBotPluginList } from './SharedBotPluginList';
 import { sharedBotNeededPlugins } from './SharedBotPreview';
 import { SharedBotWorkflowRoutineList } from './SharedBotWorkflowRoutineList';
 
-/** One part of what a shared Bot carries: a chip, and the dialog it opens. */
 export type SharedBotLandingChip =
   | {
       readonly kind: 'instructions';
@@ -44,11 +43,6 @@ export type SharedBotLandingChip =
       readonly routines: SharedBotDocument['routines'];
     };
 
-/**
- * The chips line, and the one place a shared Bot is split into parts: each
- * chip carries the rows its dialog lists, so a chip's count and its dialog
- * can't disagree. Empty parts are left out.
- */
 export function sharedBotLandingChips(
   document: SharedBotDocument,
 ): SharedBotLandingChip[] {
@@ -101,8 +95,6 @@ function ChipDetails({
 }): JSX.Element {
   switch (chip.kind) {
     case 'instructions':
-      // Instructions are the Bot's prompt. The dialog body scrolls, so the
-      // Markdown doesn't scroll again inside it.
       return (
         <div className={REPLAY_BLOCK_CLASS}>
           <AgentInstructionsMarkdown
@@ -173,29 +165,13 @@ function ChipDetails({
 
 export interface SharedBotLandingCardProps {
   readonly document: SharedBotDocument;
-  /** Under the name: "by @sam" for a public link, or who it's shared with. */
   readonly byline?: ReactNode;
-  /** Add, as one big button; the host brings its deep link. */
   readonly action?: ReactNode;
-  /** Add's label, quoted in the consent line above it. */
   readonly actionLabel?: string;
-  /** A note about Add, said under it. */
   readonly actionNotice?: ReactNode;
-  /** The host's terms page, linked from the consent line. */
   readonly termsHref?: string;
 }
 
-/**
- * A shared Bot's public landing card (CAN-10052): its glyph, name, byline and
- * description, and one chips line; each chip opens a dialog with that part in
- * full (instructions, plugins, skills, routines). What never travels is one
- * line by the consent text, and Add sits at the bottom as one button.
- *
- * Presentational only: the host loads the document and brings Add.
- * Session replay: the host's page root hides everything on the web; each Bot
- * field here is blocked for the desktop recorder too. The dialog portals out
- * of the page root, so its body hides itself from web replay again.
- */
 export function SharedBotLandingCard({
   document,
   byline,
@@ -233,7 +209,6 @@ export function SharedBotLandingCard({
             <span className={REPLAY_BLOCK_CLASS}>{document.name}</span>
           </Heading>
           {byline !== undefined && (
-            // The sharer's username is a person's name: blocked.
             <div
               className={`${REPLAY_BLOCK_CLASS} text-s fg-secondary`}
               data-testid="shared-bot-landing-byline"
@@ -306,9 +281,6 @@ export function SharedBotLandingCard({
           trapFocus
           dataTestId={`shared-bot-landing-dialog-${open.kind}`}
         >
-          {/* The dialog portals out of the page's root, so its body hides
-              itself from web replay again, as the root does; each Bot field
-              inside is blocked for the desktop recorder, not the headings. */}
           <div data-dd-privacy="hidden">
             <ChipDetails chip={open} />
           </div>

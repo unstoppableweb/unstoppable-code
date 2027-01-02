@@ -1,10 +1,3 @@
-/**
- * Organization-loss handoff rules shared by the Electron account store and the
- * daemon account authority (CAN-6997). Pending records are carried as the
- * writer stored them; only the membership diff is decided here, so detaching
- * workspaces stays with the host that owns them.
- */
-
 export interface OrganizationMembershipSnapshot {
   account?: { id: string };
   organizations?: readonly { id: string }[];
@@ -30,16 +23,9 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-/** A pending handoff as stored, including host-owned fields such as workspaces. */
 export type StoredOrganizationLossRecord = OrganizationLossPendingRecord &
   Readonly<Record<string, unknown>>;
 
-/**
- * The app normalizer's acceptance rules for a stored handoff: another
- * account's state is dropped, and any other malformed state is refused rather
- * than dropped, because dropping it would silently abandon a pending
- * workspace detach. Host-owned workspace entries are kept verbatim.
- */
 export function readOrganizationLossState(
   value: unknown,
   accountId: string | null,
@@ -103,7 +89,6 @@ export function readOrganizationLossState(
   };
 }
 
-/** Lower-cased unique ids, or null when any member is malformed. */
 export function organizationMembershipIds(value: unknown): string[] | null {
   if (!Array.isArray(value)) return null;
   const ids = new Set<string>();
@@ -190,8 +175,6 @@ export function prepareOrganizationLossState<
   return {
     version: 1,
     accountId,
-    // A same-account login can confirm restoration but cannot consume a loss
-    // diff: only the refresh hook creates the corresponding durable handoff.
     organizationIds: recordLosses
       ? organizationIds
       : [

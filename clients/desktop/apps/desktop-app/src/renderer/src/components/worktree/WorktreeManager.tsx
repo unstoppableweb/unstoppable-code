@@ -1,3 +1,4 @@
+import { localSendOwner, ownsLocalSend } from '@/stores/chat/local-send-owner';
 import { Surface } from '@canopy/ui-shared/components';
 import {
   reportClientAppError,
@@ -138,7 +139,6 @@ import { useGitHubStore } from '@/stores/githubStore';
 import { hasActiveSetupRun, useScriptsStore } from '@/stores/scriptsStore';
 import { useScriptEventSubscriptions } from '@/hooks/useScriptEventSubscriptions';
 import { useHookEventSubscriptions } from '@/hooks/useHookEventSubscriptions';
-import { useCodeGraphBuildEventSubscriptions } from '@/hooks/useCodeGraphBuildEventSubscriptions';
 import { usePipelineRunsBridge } from '@/hooks/usePipelineRunsBridge';
 import {
   isOpenWorktreeSettingsEventDetail,
@@ -155,19 +155,12 @@ interface PipelinePluginCollectionContext {
 const SELECTED_WORKTREE_POLL_INTERVAL_MS = 10_000;
 const GLOBAL_DIFF_STATS_POLL_INTERVAL_MS = 30_000;
 
-/**
- * A failed archive or delete, started from a worktree row (the sidebar, the
- * board or the teardown dialog), in the worktree error notice alongside
- * create, repair and join failures. The notice sits over whichever page is
- * open, so a sidebar archive that fails on Home still shows there.
- */
 function showWorktreeLifecycleFailure(appError: AppError, copy: string): void {
   useProjectsStore.setState({ worktreeError: inlineFailure(appError, copy) });
 }
 export function WorktreeManager(): JSX.Element {
   useScriptEventSubscriptions();
   useHookEventSubscriptions();
-  useCodeGraphBuildEventSubscriptions();
   useEffect(() => {
     const store = useAutomationsStore.getState();
     const unsubscribe = store.subscribeBridge();
@@ -234,9 +227,6 @@ export function WorktreeManager(): JSX.Element {
   const summaryHydratedKeysRef = useRef<Set<string>>(new Set());
   const summaryHydratingKeysRef = useRef<Set<string>>(new Set());
 
-  // Runtime workspace-add detection now lives in `projectsStore` so the sidebar
-  // list renders the highlight pulse from a single source. This component only
-  // drives the detection on `projects` changes and clears timers on unmount.
   const detectRecentlyAddedProjects = useProjectsStore(
     (state) => state.detectRecentlyAddedProjects,
   );
@@ -244,12 +234,6 @@ export function WorktreeManager(): JSX.Element {
     (state) => state.clearRecentlyAddedProjectTimers,
   );
 
-  // Archived-worktree viewer overlay (plan: Archive & Retention). Only
-  // code-workspace containers render here — work-entry containers are shown
-  // by the cowork/App Advisor archive overlay instead. Gate on the OWNING
-  // WORKSPACE (synchronously known), never on the loaded summary: waiting for
-  // summaries delays the open, and a consumed summary mid-restore would drop
-  // the overlay early and flash the previously selected worktree.
   const archivedWorktreeViewer = useArchivedContainersStore(
     useShallow((state) => {
       const viewer = state.viewer;
@@ -263,9 +247,6 @@ export function WorktreeManager(): JSX.Element {
       return viewer;
     }),
   );
-  // "Archived and deleted" overview page for a code workspace (same overlay
-  // slot as the viewer; the viewer stacks on top of it and its Back returns
-  // here). Cowork / App Advisor overviews render in their own overlay.
   const archivedOverviewWorkspaceId = useArchivedContainersStore((state) => {
     const overview = state.overview;
     if (
@@ -314,26 +295,11 @@ export function WorktreeManager(): JSX.Element {
     : null;
   const selectedWorktreeProjectId = selectedWorktree?.projectId ?? null;
   const selectedWorktreeId = selectedWorktree?.worktreeId ?? null;
-  // The standalone-chat pseudo-project is not a worktree selection; the panel
-  // grid (like ChatPanel before it) must treat it as "nothing selected".
   const worktreeChatSelection = getWorktreeChatSelection(selectedWorktree);
-  // A paired computer's task open in this window (CAN-8042). It reaches
-  // WorktreePart alone: every effect here reads the local selection.
   const pairedChatSelection = useChatStore(
     (state) => state.pairedChatSelection,
   );
   const shownChatSelection = worktreeChatSelection ?? pairedChatSelection;
-  // Split PR workflow presentation: when the selected worktree is under
-  // lockdown OR has an open renderer-side workflow session, the normal
-  // WorktreePart surface is hidden and SplitWorkflowView takes over. Hidden via
-  // className, not unmounted, so the panel grid keeps its subscriptions and
-  // layout state.
-  //
-  // Keying on `session OR locked` (not the lock alone) is what holds the
-  // workflow through a COMPLETED settle: the lock releases on settle, but the
-  // session persists so the Finalize finished page stays mounted until the user
-  // clicks Done. The session ends on explicit exit, failure settle, or
-  // cancellation settle (see githubStore), collapsing this back to normal UX.
   const selectedWorktreeSplitLocked = useGitHubStore((state) =>
     selectedWorktreeKey
       ? state.splitLockedWorktrees.has(selectedWorktreeKey) ||
@@ -379,10 +345,6 @@ export function WorktreeManager(): JSX.Element {
     (state) => state.consumeArchiveWorktreeRequest,
   );
 
-  // When navigating back to main with a worktree already selected, request a
-  // scroll-into-view so the selected card isn't lost when the user returns
-  // from another page. The pending-scroll consumer uses `nearest`, so it
-  // doesn't move the scroll if the card is already visible.
   const previousActivePageRef = useRef(activePage);
   useEffect(() => {
     const previous = previousActivePageRef.current;
@@ -395,15 +357,12 @@ export function WorktreeManager(): JSX.Element {
     }
   }, [activePage, selectedWorktree, requestScrollToWorktree]);
 
-  // Mark terminal status as seen when a worktree is selected.
   useEffect(() => {
     if (activePage === 'main' && selectedWorktreeKey) {
       markWorktreeTerminalSeen(selectedWorktreeKey);
     }
   }, [activePage, selectedWorktreeKey, markWorktreeTerminalSeen]);
 
-  // Mark pipeline status as seen only once the activity panel is open. Also
-  // fires when the panel is opened later for an already-selected worktree.
   useEffect(() => {
     if (activePage === 'main' && selectedWorktreeKey && activityPanelExpanded) {
       markWorktreePipelineSeen(selectedWorktreeKey);
@@ -418,20 +377,10 @@ export function WorktreeManager(): JSX.Element {
   const [teardownError, setTeardownError] =
     useState<TeardownFailedError | null>(null);
   const [isTeardownRetrying, setIsTeardownRetrying] = useState(false);
-  /**
-   * Open `AddRepoToWorktreeModal` for a specific source worktree. Set by the
-   * worktree action menu's "Add repo" request, cleared on modal close or
-   * after a successful combine.
-   */
   const [addRepoAdhocContext, setAddRepoAdhocContext] = useState<{
     workspaceId: string;
     worktreeId: string;
   } | null>(null);
-  /**
-   * Open `SplitWorkspaceModal` for a specific temporary multi-repo worktree.
-   * Set by the worktree action menu's "Split workspace" request, cleared on
-   * modal close or after a successful split.
-   */
   const [splitWorkspaceContext, setSplitWorkspaceContext] = useState<{
     workspaceId: string;
     worktreeId: string;
@@ -453,8 +402,6 @@ export function WorktreeManager(): JSX.Element {
   const [taskPipelineRunError, setTaskPipelineRunError] = useState<
     string | null
   >(null);
-  // Task pipelines run against a freshly created worktree, so only App Advisor
-  // chats are available as watcher recipients (the new worktree has no chats).
   const taskWatcherGroups = useWatcherRecipientGroups();
   const [taskWatcherSelection, setTaskWatcherSelection] =
     useState<PipelineWatcherSelection | null>(null);
@@ -492,23 +439,16 @@ export function WorktreeManager(): JSX.Element {
   );
 
   const splitLayoutRef = useRef<HTMLDivElement | null>(null);
-  // Detect runtime workspace additions and trigger the highlight pulse. The
-  // detection/timers live in `projectsStore` (so sidebar rows can render the
-  // pulse); this effect just drives it on `projects`/hydration changes.
   useEffect(() => {
     detectRecentlyAddedProjects();
   }, [projects, hasHydratedProjects, detectRecentlyAddedProjects]);
 
-  // Clear any outstanding highlight timers on unmount only.
   useEffect(() => {
     return (): void => {
       clearRecentlyAddedProjectTimers();
     };
   }, [clearRecentlyAddedProjectTimers]);
 
-  // When a worktree becomes selected (e.g. via toast notification or restored
-  // selection), ensure its workspace is not filtered out. Otherwise the active
-  // worktree would be invisible in the sidebar.
   useEffect(() => {
     if (!selectedWorktree) {
       return;
@@ -522,8 +462,6 @@ export function WorktreeManager(): JSX.Element {
     setHiddenWorkspaceIds(next);
   }, [selectedWorktree, hiddenWorkspaceIds, setHiddenWorkspaceIds]);
 
-  // CAN-1074: same pin + recency ordering the shared sidebar applies, so both
-  // surfaces render the workspace list in one order.
   const projectSortMode = useDesktopSidebarSections(
     (state) => state.rendered.sort.projects,
   );
@@ -532,11 +470,6 @@ export function WorktreeManager(): JSX.Element {
     [projects, projectSortMode],
   );
 
-  // Code-tab-specific: a Cowork workspace (always present — see
-  // `ensureDefaultCoworkWorkspace`) does not count as a "repository", so the
-  // Code tab's empty state (single centered Home surface instead of the
-  // worktree layout) is still keyed on having zero
-  // single-repo/multi-repo workspaces, not zero sidebar entries overall.
   const hasAnyCodeWorkspaces = sortedProjects.some((p) => p.type !== 'cowork');
   const showEmptyState =
     !isLoading && !hasAnyCodeWorkspaces && pairedChatSelection === null;
@@ -564,7 +497,6 @@ export function WorktreeManager(): JSX.Element {
         kind: 'automatic',
       });
     } catch (error) {
-      // A background refresh: the next one retries.
       reportClientAppError(error);
     }
   }, []);
@@ -583,8 +515,6 @@ export function WorktreeManager(): JSX.Element {
           hydrateHiddenWorkspaceIds(
             preferences.worktreeFilterHiddenWorkspaceIds,
           );
-          // Seed model defaults immediately from the already-loaded preferences
-          // so that tabs created during initialization use the configured defaults.
           useChatStore.setState({
             modelDefaults: {
               chatProvider: preferences.defaultChatProvider,
@@ -603,8 +533,6 @@ export function WorktreeManager(): JSX.Element {
                 preferences.providerModelConfigDefaults,
             },
           });
-          // Captured for the post-loadProjects resume-offer decision below —
-          // see resolveStartupResumeTarget for the MRU/legacy rules.
           resumePreferences = {
             lastActiveContext: preferences.lastActiveContext,
             lastSelectedWorktreeProjectId:
@@ -613,7 +541,6 @@ export function WorktreeManager(): JSX.Element {
           };
         }
       } catch (error) {
-        // Startup continues with the default layout.
         reportClientAppError(error);
       }
 
@@ -623,14 +550,6 @@ export function WorktreeManager(): JSX.Element {
 
       await loadProjects();
       if (!canceled) {
-        // Startup no longer auto-selects the MRU worktree. Instead, once the
-        // project list has hydrated, publish a dismissible Resume offer for
-        // the Home surface when the MRU context still resolves to a live
-        // target. The decision logic (unified lastActiveContext vs
-        // migration-only legacy fields, cowork vs worktree) lives in the
-        // pure helper so it stays unit-testable. Skip the offer entirely if
-        // the user already navigated into a worktree or cowork chat while
-        // hydration was in flight — the offer would be stale on arrival.
         const resumeTarget = resumePreferences
           ? resolveStartupResumeTarget(
               resumePreferences,
@@ -645,18 +564,9 @@ export function WorktreeManager(): JSX.Element {
           useStartupResumeStore.getState().setOffer(resumeTarget);
         }
 
-        // App-level history starts after the page restore. Nothing is
-        // auto-selected anymore, but hydration may still have raced a user
-        // navigation — replace the untouched initial entry with the final
-        // landing location, preserving any real history the user created
-        // while hydration was in flight.
         useNavigationHistoryStore.getState().replaceInitialLocation();
 
         await loadGlobalPipelineStatuses();
-        // A full first pass fans several git reads out across every worktree.
-        // Seed the foreground plus a bounded background batch at startup; the
-        // adaptive scheduler drains the remaining fleet on later ticks. A
-        // hidden or unfocused launch catches up through the focus handler.
         if (
           shouldPollSidebarStats({
             visibilityState: document.visibilityState,
@@ -685,10 +595,6 @@ export function WorktreeManager(): JSX.Element {
     setWorktreeSummaryEnabled,
   ]);
 
-  // Batch worktree-summary hydration for the activity panel. Main bounds the
-  // asynchronous file-read concurrency; one atomic store merge avoids the old
-  // one-IPC-per-worktree renderer update tail. (Eager chat tab hydration for
-  // sidebar badges runs independently from App.tsx startup.)
   useEffect(() => {
     const readCodeWorktrees = (): Array<{
       projectId: string;
@@ -731,9 +637,6 @@ export function WorktreeManager(): JSX.Element {
     };
   }, [subscribeToDiscoveryEvents, subscribeToWorkspaceReferenceRepoEvents]);
 
-  // The renderer's single pipeline IPC bridge: global status tracking, the
-  // selected run list, leased detail, and step-log interests. Always active
-  // regardless of worktree selection or which panels are open.
   usePipelineRunsBridge({ trackGlobalStatus: true });
 
   useEffect(() => {
@@ -873,10 +776,6 @@ export function WorktreeManager(): JSX.Element {
       return;
     }
 
-    // The startup cache is intentionally allowed to paint before background
-    // Git polling catches up. Promote a newly selected worktree to an
-    // immediate targeted local refresh so stale commit/push actions cannot
-    // remain visible until the next 30-second scheduler tick.
     if (
       shouldPollSidebarStats({
         visibilityState: document.visibilityState,
@@ -907,8 +806,6 @@ export function WorktreeManager(): JSX.Element {
     [],
   );
 
-  // Reads the selection at call time: a stable identity keeps this callback,
-  // held by a window listener, from pinning an old render and its projects.
   const handleOpenSettingsTab = useCallback(
     (tab: 'scripts' | 'hooks' | 'environment'): void => {
       const wt = useChatStore.getState().selectedWorktree;
@@ -951,10 +848,6 @@ export function WorktreeManager(): JSX.Element {
     };
   }, []);
 
-  // Sidebar worktree-row action requests. Each opens the matching
-  // WorktreeManager-hosted modal, mirroring the `pendingWorkspaceSettings`
-  // consume pattern above. WorktreeManager is always mounted under MainPage,
-  // so these work regardless of which page the sidebar row was clicked from.
   useEffect(() => {
     if (!pendingDispatchPipeline) return;
     openDispatchPipelineModal({
@@ -1028,8 +921,6 @@ export function WorktreeManager(): JSX.Element {
       worktreeId: string,
       options?: ArchiveWorktreeOptions,
     ): Promise<void> => {
-      // Read at call time, not captured, so this callback keeps a stable
-      // identity and never pins an old projects list (see handleOpenSettingsTab).
       const project = useProjectsStore
         .getState()
         .projects.find((p) => p.id === projectId);
@@ -1087,13 +978,11 @@ export function WorktreeManager(): JSX.Element {
     },
     [archiveWorktree],
   );
-  // A discard offer's Retry runs the latest request, not this render's.
   const requestArchiveWorktreeRef = useRef(requestArchiveWorktree);
   useEffect(() => {
     requestArchiveWorktreeRef.current = requestArchiveWorktree;
   }, [requestArchiveWorktree]);
 
-  // The teardown failure dialog's "Delete without teardown".
   const requestArchiveWithoutTeardown = useCallback(
     function retryWithoutTeardown(
       projectId: string,
@@ -1138,10 +1027,6 @@ export function WorktreeManager(): JSX.Element {
     [forceArchiveWorktree, projects],
   );
 
-  // Sidebar-initiated archive requests. Routes through
-  // `requestArchiveWorktree` so a teardown failure surfaces the retry/without-teardown `TeardownFailureDialog` instead of
-  // the sidebar's toast-only fallback. Mirrors the other pending-request
-  // consume effects above.
   useEffect(() => {
     if (!pendingArchiveWorktree) return;
     void requestArchiveWorktree(
@@ -1168,6 +1053,7 @@ export function WorktreeManager(): JSX.Element {
       taskText: string,
       createOptions?: CreateFromOptions,
     ): Promise<void> => {
+      const localAccountEpoch = localSendOwner(workspaceId);
       setCreateTaskOpen(false);
       useNavigationStore.getState().navigate('main');
 
@@ -1177,11 +1063,8 @@ export function WorktreeManager(): JSX.Element {
           ...createOptions,
           suppressStartPage: taskText.trim().length > 0,
         });
-      if (!created) return;
+      if (!created || !ownsLocalSend(localAccountEpoch)) return;
 
-      // Explicit targeting: do not rely on `selectedWorktree` between awaits.
-      // A rapid second Create Task in another workspace can flip the
-      // selection before sendMessage runs.
       await useChatStore
         .getState()
         .loadAllWorktreeTabs([
@@ -1191,15 +1074,20 @@ export function WorktreeManager(): JSX.Element {
       const wcKey = `${workspaceId}/${created.id}`;
       const wc = useChatStore.getState().worktreeChats[wcKey];
       const chatId = wc?.activeTabId;
-      if (!chatId) return;
-      // Branch/PR mode may create-and-open with no task text: nothing to send.
+      if (!chatId || !ownsLocalSend(localAccountEpoch)) return;
       if (taskText.trim().length === 0) return;
 
-      await useChatStore.getState().sendMessage(taskText, undefined, {
-        projectId: workspaceId,
-        worktreeId: created.id,
-        chatId,
-      });
+      await useChatStore.getState().sendMessage(
+        taskText,
+        undefined,
+        {
+          projectId: workspaceId,
+          worktreeId: created.id,
+          chatId,
+        },
+        undefined,
+        { localAccountEpoch, writtenByPerson: true },
+      );
     },
     [],
   );
@@ -1210,6 +1098,7 @@ export function WorktreeManager(): JSX.Element {
       taskText: string,
       createOptions?: CreateFromOptions,
     ): Promise<void> => {
+      const localAccountEpoch = localSendOwner(workspaceId);
       setCreateTaskOpen(false);
       useNavigationStore.getState().navigate('main');
 
@@ -1219,7 +1108,7 @@ export function WorktreeManager(): JSX.Element {
           ...createOptions,
           suppressStartPage: taskText.trim().length > 0,
         });
-      if (!created) return;
+      if (!created || !ownsLocalSend(localAccountEpoch)) return;
 
       await useChatStore
         .getState()
@@ -1230,24 +1119,25 @@ export function WorktreeManager(): JSX.Element {
       const wcKey = `${workspaceId}/${created.id}`;
       const wc = useChatStore.getState().worktreeChats[wcKey];
       const chatId = wc?.activeTabId;
-      if (!chatId) return;
-      // Branch/PR mode may create-and-open with no task text: no message means
-      // no plan-mode toggle either.
+      if (!chatId || !ownsLocalSend(localAccountEpoch)) return;
       if (taskText.trim().length === 0) return;
 
-      // A freshly created worktree's active tab has planMode === false by
-      // default, so this flips it to true. The toggle must run before
-      // sendMessage so the queued/sent message goes out under plan mode.
       useChatStore.getState().togglePlanMode({
         projectId: workspaceId,
         worktreeId: created.id,
         chatId,
       });
-      await useChatStore.getState().sendMessage(taskText, undefined, {
-        projectId: workspaceId,
-        worktreeId: created.id,
-        chatId,
-      });
+      await useChatStore.getState().sendMessage(
+        taskText,
+        undefined,
+        {
+          projectId: workspaceId,
+          worktreeId: created.id,
+          chatId,
+        },
+        undefined,
+        { localAccountEpoch, writtenByPerson: true },
+      );
     },
     [],
   );
@@ -1328,10 +1218,6 @@ export function WorktreeManager(): JSX.Element {
           return;
         }
 
-        // Phase A returned a `git-pending` worktree row. Defer both the
-        // task-branch naming and the pipeline execution until the
-        // `worktree:git-ready` event arrives — the worktree directory does
-        // not exist on disk yet so probing it would fail.
         useProjectsStore
           .getState()
           .enqueuePendingTaskBranchNaming(
@@ -1394,8 +1280,6 @@ export function WorktreeManager(): JSX.Element {
       } catch (err: unknown) {
         setTaskPipelineRunning(false);
         const appError = toAppError(resolveClientAppError(err));
-        // The modal's run error is text: our sentence leads, and a
-        // classified failure shows its catalog title.
         if (appError)
           setTaskPipelineRunError(
             inlineFailureText(
@@ -1544,7 +1428,6 @@ export function WorktreeManager(): JSX.Element {
                 settingsContext?.initialTab === 'scripts' ||
                 settingsContext?.initialTab === 'hooks' ||
                 settingsContext?.initialTab === 'environment' ||
-                settingsContext?.initialTab === 'code-graph' ||
                 settingsContext?.initialTab === 'start-page'
                   ? settingsContext.initialTab
                   : undefined
@@ -1685,6 +1568,9 @@ export function WorktreeManager(): JSX.Element {
         >
           <div
             className={selectedWorktreeSplitLocked ? 'hidden' : 'contents'}
+            data-main-page-hidden={
+              selectedWorktreeSplitLocked ? 'true' : undefined
+            }
             data-testid="worktree-central-panels"
           >
             <WorktreePart
@@ -1718,14 +1604,6 @@ export function WorktreeManager(): JSX.Element {
         </div>
       )}
 
-      {/* Archived-worktree viewer: absolute z-30 overlay above WorktreePart
-          (grid content stays mounted behind it, mirroring the cowork archive
-          overlay), below app modals at z-modal. `electron-no-drag` is
-          load-bearing: on Windows WorktreePart paints an `electron-drag` rect
-          over the top 40px of this same area, and app-region hit testing ignores
-          z-order — without the hole, the viewer's header buttons receive
-          window-drag instead of clicks (real mice only; Playwright's
-          synthetic clicks bypass app-region, so E2E cannot catch it). */}
       {archivedWorktreeViewer !== null ? (
         <Surface
           variant="pane"
@@ -1745,7 +1623,6 @@ export function WorktreeManager(): JSX.Element {
           className="absolute inset-0 z-30"
         >
           <MoreWorktreesOverviewPage
-            // One page per project: its load state never carries over.
             key={archivedOverviewWorkspaceId}
             workspaceId={archivedOverviewWorkspaceId}
             onClose={closeArchivedOverview}

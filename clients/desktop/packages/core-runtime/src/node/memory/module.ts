@@ -19,7 +19,6 @@ import {
 } from './tools-handlers';
 import type { MemoryScopeWatchRegistry } from './watch';
 
-/** Grants a leased caller needs for memory agent tools and scope events. */
 export const CORE_MEMORY_TOOLS_CALLER_GRANTS = [
   MEMORY_GRANTS.read,
   MEMORY_GRANTS.write,
@@ -29,21 +28,14 @@ export interface CoreMemoryModuleOptions {
   readonly policy: CoreMemoryPolicyPort;
   readonly store: CoreMemoryStorePort;
   readonly watchRegistry: MemoryScopeWatchRegistry;
-  /** The daemon/host authority ID accepted for `agent-action:<chatId>` callers. */
   readonly trustedAuthorityId: string;
-  /**
-   * Checks that a workspace target is known before opening `core.memory.scope.events`.
-   * Absent, workspace scope streams are refused `capability_unavailable`.
-   */
   readonly workspaceKnown?: (
     workspaceId: string,
     context: CanopyHandlerContext,
   ) => Promise<boolean>;
-  /** Optional containment/admission check for Bot scope streams before opening. */
   readonly assertBotStreamAdmitted?: (
     target: Extract<ExplorerMemoryTarget, { scope: 'bot' }>,
   ) => Promise<void>;
-  /** Called during stop phase 3 (e.g. flushing pending usage). */
   readonly onStop?: () => Promise<void> | void;
   readonly schemaRevisions?: Readonly<Record<string, number>>;
 }
@@ -82,11 +74,6 @@ function botScopeUnavailable(): CanopyOperationError {
   });
 }
 
-/**
- * Runtime module serving the memory agent tools (`core.memory.search`,
- * `core.memory.entry.get`, `core.memory.entry.append`, `core.memory.scopes.list`)
- * and scope watch stream (`core.memory.scope.events`) (CAN-9910 M1b).
- */
 export function createCoreMemoryModule(
   options: CoreMemoryModuleOptions,
 ): RuntimeModule {

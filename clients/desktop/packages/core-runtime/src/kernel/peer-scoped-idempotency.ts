@@ -7,12 +7,6 @@ type ForwardedInstruction = (
   context: CanopyHandlerContext,
 ) => unknown;
 
-/**
- * The worker-side idempotency key for one interface caller's keyed request
- * (CAN-5629). The bundled worker sees every interface caller as the owning
- * core, so the core keeps their keys apart: one caller and key always give
- * the same value, two callers never share one.
- */
 export function peerScopedIdempotencyKey(
   caller: Pick<CanopyCallerDescriptor, 'principalId' | 'clientInstanceId'>,
   idempotencyKey: string,
@@ -28,7 +22,6 @@ export function peerScopedIdempotencyKey(
     .digest('base64url')}`;
 }
 
-/** The forwarded instructions in `names` with each keyed request's key scoped to its caller. */
 export function scopeForwardedIdempotency(
   instructions: Readonly<Record<string, ForwardedInstruction>>,
   names: ReadonlySet<string>,

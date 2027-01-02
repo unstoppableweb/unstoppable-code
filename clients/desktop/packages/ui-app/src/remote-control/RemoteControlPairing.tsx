@@ -12,132 +12,87 @@ import {
 } from '@canopy/ui-shared/components';
 import { RemoteControlPairingCode } from '@canopy/ui-shared/components/RemoteControlPairingCode';
 import { MacbookIcon } from '@canopy/ui-shared/icons/AppIcons';
+import {
+  AUTOCAPTURE_IGNORE_CLASS,
+  REPLAY_MASK_CLASS,
+} from '@canopy/ui-shared/lib/replay-privacy';
 import { platformLabel } from './remote-control-display';
 
-/**
- * How the flow sits in its host:
- *
- * - `dialog`: the flow owns the whole dialog body. Steps stack with the
- *   centered code, an error line and a trailing footer of large actions.
- * - `inline`: the flow is one part of a larger body (the web connect dialog,
- *   with its manual code entry and app offer). Compact actions follow the
- *   step they belong to.
- *
- * The two presentations keep each host's existing layout; converging them is
- * a deliberate design change, not part of sharing the flow.
- */
 export type RemoteControlPairingPresentation = 'dialog' | 'inline';
 
-/** A computer this device can pair with. */
 export interface RemoteControlPairingComputer {
   readonly deviceId: string;
   readonly name: string;
   readonly platform: DevicePlatform;
 }
 
-/** A computer on the account, listed with its own Connect action. */
 export interface RemoteControlComputerChoice {
   readonly deviceId: string;
   readonly name: string;
-  /** Offline computers are listed but cannot be chosen. */
   readonly online: boolean;
 }
 
 export interface RemoteControlPairingAction {
   readonly label: ReactNode;
   readonly onSelect: () => void;
-  /** The step's main way forward. At most one action per step. */
   readonly primary?: boolean;
   readonly disabled?: boolean;
   readonly testId?: string;
 }
 
-/**
- * One step of the controller-side pairing flow. Hosts derive the step from
- * their own transport state (desktop IPC, Portal, the direct relay) and pass
- * its copy; the flow draws it the same way everywhere.
- */
 export type RemoteControlPairingStep =
-  /** Work in progress: looking for a scanned code, connecting. */
   | {
       readonly kind: 'progress';
       readonly message: ReactNode;
       readonly testId?: string;
     }
-  /** Choose the computer to pair with. */
   | {
       readonly kind: 'choose';
       readonly computers: readonly RemoteControlPairingComputer[];
-      /** Still looking: shown instead of the empty state while no computer is listed. */
       readonly searching: boolean;
-      /** The empty state's explanation of how to make a computer pairable. */
       readonly emptyHint: string;
       readonly relayUnavailable: boolean;
       readonly disabled: boolean;
       readonly onChoose: (computer: RemoteControlPairingComputer) => void;
     }
-  /**
-   * The account's computers, online or not, each with a Connect action:
-   * a controller that discovers computers itself rather than pairing with
-   * whichever one is ready.
-   */
   | {
       readonly kind: 'computers';
       readonly description: ReactNode;
       readonly computers: readonly RemoteControlComputerChoice[];
-      /** Still looking: shown instead of the hint while none is listed. */
       readonly searching: boolean;
-      /** How to make a missing computer appear; shown under the list. */
       readonly hint: ReactNode;
       readonly connectLabel: string;
       readonly disabled?: boolean;
       readonly onConnect: (computer: RemoteControlComputerChoice) => void;
     }
-  /** Compare the six-digit code both devices show. */
   | {
       readonly kind: 'compare';
       readonly heading?: string;
       readonly instruction: ReactNode;
-      /** Null until the handshake has produced it. */
       readonly code: string | null;
-      /** What the flow is waiting for, such as approval on the other device. */
       readonly waiting?: ReactNode;
       readonly testId?: string;
     }
-  /** A finished attempt: paired, declined. */
   | {
       readonly kind: 'outcome';
       readonly message: ReactNode;
       readonly testId?: string;
     }
-  /** A failed attempt. */
   | {
       readonly kind: 'failed';
       readonly message: string;
       readonly testId?: string;
     }
-  /**
-   * A host-owned step the flow does not draw itself, such as the sign-in
-   * prompt or the Portal's manual code entry.
-   */
   | { readonly kind: 'content'; readonly content: ReactNode };
 
 export interface RemoteControlPairingProps {
   readonly step: RemoteControlPairingStep;
   readonly presentation: RemoteControlPairingPresentation;
-  /** The step's actions, in reading order. */
   readonly actions?: readonly RemoteControlPairingAction[];
-  /** A failed action that leaves the step in place (dialog presentation). */
   readonly error?: string | null;
-  /** Prefix for the flow's derived test ids (`<prefix>-status`, `-code`, ...). */
   readonly testIdPrefix: string;
 }
 
-/**
- * The controller side of Remote Control pairing: choose a computer, compare
- * the code both devices show, wait for the other device, then the outcome.
- * Shared by the desktop's Add a computer dialog and the web connect dialog.
- */
 export function RemoteControlPairing({
   step,
   presentation,
@@ -159,8 +114,6 @@ export function RemoteControlPairing({
         error={error}
         testId={`${testIdPrefix}-error`}
       />
-      {/* No actions, no row: an empty row would still take the stack's gap
-          and leave more space under the step than over it. */}
       {actions.length === 0 ? null : (
         <div className="flex items-center justify-end gap-2">
           {actions.map((action, index) => (
@@ -309,7 +262,11 @@ function ChooseComputer({
                   icon={<MacbookIcon size={16} aria-hidden="true" />}
                   trailing={platformLabel(computer.platform)}
                 >
-                  {computer.name}
+                  <span
+                    className={`${REPLAY_MASK_CLASS} ${AUTOCAPTURE_IGNORE_CLASS}`}
+                  >
+                    {computer.name}
+                  </span>
                 </ListRow>
               </li>
             ))}
@@ -318,8 +275,6 @@ function ChooseComputer({
       ) : step.searching ? (
         <StatusLine testId={statusTestId}>Looking for computers…</StatusLine>
       ) : (
-        // Room above and below the message, so it sits in the dialog
-        // rather than against its header (Daniil, 2026-11-30).
         <div className="py-8">
           <EmptyState
             testId={`${testIdPrefix}-empty`}

@@ -3,12 +3,15 @@ import { type ChatComposerToolbarChipConfig } from '@canopy/ui-shared';
 import {
   AutoIcon,
   ChatIcon,
-  FastModeIcon,
   PlanModeIcon,
   PluginsIcon,
   ScheduleIcon,
   TerminalBorderedIcon,
 } from '@canopy/ui-shared/icons/AppIcons';
+import {
+  buildStashMenuItem,
+  type ComposerStashMenuOptions,
+} from '@canopy/ui-app';
 import type { ChatInterfaceMode } from '@canopy/desktop-shared/types';
 import type { ComposerPlusMenuItem } from '@/components/shared/ComposerPlusMenu';
 import {
@@ -22,25 +25,17 @@ import type { ComposerAction } from '@/lib/composerCommands';
 export * from '@canopy/ui-shared/components/ComposerLayout';
 
 export interface ChatComposerPlusItemsOptions {
-  /** Opens the plugins dialog, when the chat's selections can change. */
   onOpenPlugins?: () => void;
   hasPluginSelections: boolean;
-  /** Recommendations the chat doesn't turn on yet; the Plugins row counts them. */
   recommendedOff?: number;
-  /** Plan mode, when the chat's harness supports it. */
   plan?: {
     on: boolean;
-    /** Cursor calls it read-only mode. */
     readOnly: boolean;
     disabled: boolean;
     onToggle: () => void;
   };
-  /** Opens the schedule dialog, when scheduled sends are available. */
   onSchedule?: () => void;
-  /**
-   * A Claude chat's interface modes, as exclusive choices under View: the
-   * app's chat, Auto, or the Claude Code terminal.
-   */
+  stash?: Omit<ComposerStashMenuOptions, 'dataTestId'>;
   interfaceModes?: {
     options: readonly ChatInterfaceModeOption[];
     onSelect: (mode: ChatInterfaceMode) => void;
@@ -53,13 +48,13 @@ const CHAT_INTERFACE_MODE_ICONS: Record<ChatInterfaceMode, JSX.Element> = {
   'claude-code': <TerminalBorderedIcon size="sm" />,
 };
 
-/** The chat composer's own rows in the + menu, after the attachment rows. */
 export function buildChatComposerPlusItems({
   onOpenPlugins,
   hasPluginSelections,
   recommendedOff = 0,
   plan,
   onSchedule,
+  stash,
   interfaceModes,
 }: ChatComposerPlusItemsOptions): ComposerPlusMenuItem[] {
   const items: ComposerPlusMenuItem[] = [];
@@ -70,7 +65,6 @@ export function buildChatComposerPlusItems({
       icon: <PluginsIcon size="sm" />,
       onSelect: onOpenPlugins,
       ariaChecked: hasPluginSelections,
-      // Recommended tools this chat doesn't turn on yet (CAN-8460 phase 05a).
       ...(recommendedOff > 0
         ? {
             description:
@@ -105,6 +99,10 @@ export function buildChatComposerPlusItems({
       dataTestId: 'chat-input-schedule-button',
     });
   }
+  const stashItem = stash
+    ? buildStashMenuItem({ ...stash, dataTestId: 'chat-input-stash-button' })
+    : null;
+  if (stashItem) items.push(stashItem);
   for (const option of interfaceModes?.options ?? []) {
     const name = CHAT_INTERFACE_MODE_NAMES[option.mode];
     items.push({
@@ -128,11 +126,6 @@ export function buildChatComposerPlusItems({
   return items;
 }
 
-/**
- * Plan's chip once the plan-approval prompt is closed while the plan still
- * waits: it names the state and reopens the prompt. Approving, running it as
- * a pipeline, or telling the agent what to change all happen there.
- */
 export function buildPlanReadyChip({
   onOpen,
   compact = false,
@@ -153,17 +146,10 @@ export function buildPlanReadyChip({
   };
 }
 
-/** What each composer action does in a given host; unsupported ones are absent. */
 export type ComposerActionHandlers = Partial<
   Record<ComposerAction, () => void>
 >;
 
-/**
- * Runs a composer action picked from the / or + menu. `help` and
- * `commands` reopen the menu on the full command list; every other action
- * clears the typed trigger, syncs the draft, and runs the host's handler.
- * An action this host cannot perform reports back instead of doing nothing.
- */
 export function runComposerAction(
   action: ComposerAction,
   {
@@ -192,50 +178,4 @@ export function runComposerAction(
   controller.consumeTrigger();
   syncDraft();
   handler();
-}
-
-/**
- * The fast-mode toggle in the settings row under the composer, beside
- * effort, for models that offer it. The label names the on state only (like
- * the Plan chip) and drops away in a compact row.
- */
-export function buildFastModeChip({
-  on,
-  disabled,
-  compact,
-  onToggle,
-}: {
-  on: boolean;
-  disabled: boolean;
-  compact: boolean;
-  onToggle: () => void;
-}): ChatComposerToolbarChipConfig {
-  return {
-    onClick: onToggle,
-    disabled,
-    active: on,
-    ariaPressed: on,
-    activeStyle: {
-      backgroundColor: 'var(--codex-fast-mode-background)',
-      color: 'var(--codex-fast-mode-foreground)',
-    },
-    ariaLabel: 'Toggle fast mode',
-    title: 'Fast mode consumes 2x usage.',
-    tooltipDelay: 'long',
-    icon: (
-      // The bolt spans almost its whole 24 grid, so at 16px it stood about
-      // 1px taller than the effort glyph beside it, and at 14px it read too
-      // small (it is narrow). 15px in the same 16px slot splits the
-      // difference; the stroke scales up by 16/15 to keep the composer's
-      // rendered weight.
-      <span className="inline-flex h-4 w-4 shrink-0 items-center justify-center">
-        <FastModeIcon size="sm" active={on} />
-      </span>
-    ),
-    // The label folds in and out with the toggle, and away in compact rows.
-    label: 'Fast',
-    labelCollapsed: !on || compact,
-    variant: 'capsule',
-    dataTestId: 'chat-input-fast-mode-button',
-  };
 }

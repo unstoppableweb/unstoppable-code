@@ -20,6 +20,7 @@ import {
 } from '@canopy/desktop-shared/types';
 import { setOutput, writeOutputFile } from '../_lib/output';
 import { runWithActionEnvironment } from '../_lib/action-env';
+import { takeAgentSecretValues } from '../_lib/agent-secret-values';
 import { parseThinkingLevelInput } from '@canopy/execution-engine/builtin-actions/_lib/thinking';
 import {
   hydrateModelRegistryFromEnv,
@@ -29,7 +30,6 @@ import { getBrandEnv } from '@canopy/execution-engine/brand/env';
 import { redactValues } from '@canopy/execution-engine/lib/redaction';
 import {
   redactNormalizedPreservingFormat,
-  parseAgentSecretValuesEnv,
   redactNormalizedText,
 } from '@canopy/execution-engine/builtin-actions/agent-prompt/logic';
 import {
@@ -192,13 +192,6 @@ function renderSummary(results: CommitPushRepoResult[]): string {
   ].join('\n');
 }
 
-/**
- * The commit message for a repository with uncommitted changes. Inline, the
- * action calls the model. Preparing, it records the request and returns
- * null, so the caller stops before any commit or push. Applying, it uses the
- * host's result for the request rebuilt from the current state (CAN-6702),
- * and returns the identity the staged content must match.
- */
 async function resolveCommitMessage(
   repo: DiscoveredRepo,
   config: CommitPushConfig,
@@ -216,11 +209,6 @@ async function resolveCommitMessage(
       diff,
       model: config.model,
       thinkingLevel: config.thinkingLevel,
-      // Builtin actions are plain Node subprocesses: the desktop step
-      // runner projects the opt-in local memory preference into the
-      // branded `PREF_LOCAL_MEMORY_ENABLED` env var; absent (CLI-native
-      // runs) means OFF, keeping provider-native memory defaults
-      // (CAN-1969).
       localMemoryEnabled: localMemoryEnabledFromEnv(),
       instructions: buildCommitInstructions(config),
       instructionMode: 'replace',
@@ -238,12 +226,7 @@ async function resolveCommitMessage(
     instructions: buildCommitInstructions(config),
     instructionMode: 'replace',
   });
-  // The target (HEAD, branch, push URLs) and what `git add -A` would stage,
-  // path by path, so a change the diff text does not show (for example past
-  // its size cap) still counts.
   const { identity, target } = await workingTreeIdentity(repo.repoPath);
-  // Checked before any request or change, so prepare records no request for
-  // such a repository and apply reports why.
   if (identityHasUnsupportedEntry(identity))
     throw new Error(
       'The changes include a submodule or another entry that is not a file or symlink, so a host-run helper cannot check them. Nothing was committed or pushed for it.',
@@ -284,8 +267,6 @@ async function processRepo(
     if (hasTracking) {
       hadUnpushedCommits = await hasUnpushedCommits(repo.repoPath);
     } else {
-      // No upstream tracking branch — always attempt a push.
-      // git push -u origin HEAD is a no-op if origin is already up-to-date.
       hadUnpushedCommits = true;
     }
 
@@ -308,9 +289,6 @@ async function processRepo(
     }
 
     if (mode.kind === 'prepare' && !hadUncommittedChanges) {
-      // Preparing makes no commit or push. A repository with nothing to
-      // commit records where it would push, so apply pushes it only while
-      // HEAD, the branch and the push URL are still what prepare saw.
       const target = await repoTarget(repo.repoPath);
       assertPushableTarget(target);
       recordPreparedTarget(mode, repo.repoPath, target);
@@ -327,26 +305,11 @@ async function processRepo(
         diff,
       );
       if (generatedMessage === null) return null;
-      // Redacted BEFORE it becomes the actual commit, not just before it's
-      // reported: the model generating this message inherits `secretEnv`
-      // in its own process and can read a pipeline secret, and a secret
-      // baked into a real commit that then gets pushed is permanent, public
-      // history — reporting a redacted copy while committing the raw
-      // message would leave that exfiltration wide open one step earlier
-      // than this fix's own local-output redaction.
-      // `redactNormalizedPreservingFormat`, not `redactNormalizedText`: a
-      // commit message conventionally has a multi-line subject/body
-      // structure, and `redactNormalizedText` collapses ALL whitespace in the
-      // whole text. This matches the same whitespace-reformatted values but
-      // splices the mask in at the original offsets, so the structure is
-      // kept.
       commitMessage = redactNormalizedPreservingFormat(
         generatedMessage.message,
         secretValues,
       );
       if (generatedMessage.checked) {
-        // Host-run turn: commit exactly the checked content on the checked
-        // branch, then push exactly that commit (CAN-6702).
         const { identity, target } = generatedMessage.checked;
         try {
           commitHash = await commitCheckedContent({
@@ -424,13 +387,6 @@ async function processRepo(
           commitMessage,
           commitHash,
           pushed,
-          // `redactNormalizedText` (see its doc comment in
-          // agent-prompt/logic.ts): a pre-commit hook's stderr can echo a
-          // multi-line configured secret (e.g. a PEM key) verbatim, and a
-          // single redact-then-normalize pass alone misses it — normalizing
-          // first would collapse the secret's own newlines and break the
-          // exact-string match, while redacting first alone misses a
-          // secret whose internal whitespace differs from the raw echo.
           error: redactNormalizedText(message, secretValues),
           failurePhase: 'commit',
           precommitFailureError,
@@ -441,11 +397,6 @@ async function processRepo(
 
     if (hadUnpushedCommits) {
       if (mode.kind === 'apply') {
-        // Only a worktree that was already clean at prepare reaches here
-        // with a prepared target. One that was dirty then and is clean now
-        // had its changes committed by something else meanwhile; it has
-        // no prepared target and is refused rather than pushed as whatever
-        // HEAD and the branch are now (CAN-6702).
         const target = await repoTarget(repo.repoPath);
         assertPushableTarget(target);
         requirePreparedTarget(mode, repo.repoPath, target);
@@ -476,8 +427,6 @@ async function processRepo(
       error: '',
     };
   } catch (error) {
-    // A repository that cannot be read yet records no request; apply reads
-    // it again and reports the failure.
     if (mode.kind === 'prepare') return null;
     const message = error instanceof Error ? error.message : String(error);
     return {
@@ -493,8 +442,6 @@ async function processRepo(
       commitMessage,
       commitHash,
       pushed,
-      // `redactNormalizedText` — see the comment on the other `error:`
-      // assignment above for why.
       error: redactNormalizedText(message, secretValues),
       failurePhase: 'other',
     };
@@ -505,21 +452,11 @@ export async function runGitCommitPushAction(
   env: NodeJS.ProcessEnv = process.env,
 ): Promise<void> {
   await runWithActionEnvironment(env, async () => {
+    const secretValues = takeAgentSecretValues(env);
     hydrateModelRegistryFromEnv();
     const config = resolveCommitConfig(env);
     const repos = await discoverWorkspaceRepos();
     const results: CommitPushRepoResult[] = [];
-    // `generateCommitMessageWithUsage` invokes the configured model with
-    // this subprocess's own env, which inherits `secretEnv` alongside
-    // every other var — the model CAN read a pipeline secret, and if it
-    // echoes one into the generated commit message, these outputs write
-    // straight to disk, bypassing the parent process's stdout-level
-    // `SecretValueRedactor` entirely. Threaded into `processRepo` so the
-    // commit message is redacted BEFORE it becomes the actual commit that
-    // gets pushed, not just before it's reported (see the comment there).
-    const secretValues = parseAgentSecretValuesEnv(
-      getBrandEnv(env, 'AGENT_SECRET_VALUES'),
-    );
 
     const mode = readHostHelperBatchMode(env);
 
@@ -527,8 +464,6 @@ export async function runGitCommitPushAction(
       const result = await processRepo(repo, config, secretValues, mode);
       if (result) results.push(result);
     }
-    // A preparing run only hands its requests to the host; it reports no
-    // outputs, and the step's outputs come from the apply run.
     if (mode.kind === 'prepare') {
       writeHostHelperBatchRequests(mode);
       return;
@@ -554,17 +489,6 @@ export async function runGitCommitPushAction(
         secretValues,
       ),
       error: redactValues(result.error, secretValues),
-      // `redactNormalizedPreservingFormat`, not `redactNormalizedText`:
-      // it matches the same whitespace-reformatted values but splices at the
-      // ORIGINAL offsets, so it gets the stronger matching without the
-      // flattening. Unlike `error` (already whitespace-collapsed before this
-      // pass), `precommitFailureError` preserves the pre-commit hook's raw,
-      // newline-structured stderr verbatim on purpose — it is exported as
-      // `CANOPY_WORKTREE_PRECOMMIT_FAILURE_ERROR` for user-authored hook
-      // scripts and agent prompts (`execution-runtime-hooks.ts`), which can
-      // depend on that structure (e.g. a multi-line lint report). Whole-text
-      // normalization would silently collapse that structure on every run,
-      // secrets or not; this keeps it and still masks reflowed values.
       precommitFailureError:
         result.precommitFailureError === undefined
           ? undefined
@@ -591,8 +515,6 @@ export async function runGitCommitPushAction(
     setOutput('noop_count', String(noopCount));
     setOutput('failed_count', String(failedCount));
     setOutput('has_failures', failedCount > 0 ? 'true' : 'false');
-    // A committed change with an unreconciled index needs human repair. Fail
-    // the step so its normal successors cannot push it or open a PR for it.
     if (
       mode.kind === 'apply' &&
       results.some(

@@ -1,9 +1,3 @@
-/**
- * Shared fixtures for the delta-journal suites: a seeded PRNG, version 2
- * scopes, byte-level tree snapshots, and a recorder that captures the exact
- * storage transactions the version 2 backend commits so the same inputs can
- * be journaled.
- */
 import { createHash } from 'node:crypto';
 import { cp, mkdir, readFile, readdir, writeFile } from 'node:fs/promises';
 import { dirname, join, relative, sep } from 'node:path';
@@ -18,13 +12,13 @@ import type {
   ChatStorageTransactions,
   ChatStorageIndexes,
   ChatTranscriptWrite,
-} from '../../lib/chat-storage-transactions';
-import { iterateAsync } from '../../lib/cooperative-json';
+} from '@canopy/core-runtime/node/chat/storage/chat-storage-transactions';
+import { iterateAsync } from '@canopy/core-runtime/node/chat/storage/cooperative-json';
 import { ChatTranscriptLog } from '../../lib/chat-transcript-log';
-import { openReplayedChatScope } from '../../lib/chat-delta-journal/reader';
-import type { DeltaJournalCommitInput } from '../../lib/chat-delta-journal/writer';
+import '../../lib/chat-storage-host-ports';
+import { openReplayedChatScope } from '@canopy/core-runtime/node/chat/storage/chat-delta-journal/reader';
+import type { DeltaJournalCommitInput } from '@canopy/core-runtime/node/chat/storage/chat-delta-journal/writer';
 
-/** Deterministic PRNG (mulberry32); every property test names its seed. */
 export function seededRandom(seed: number): () => number {
   let state = seed >>> 0;
   return (): number => {
@@ -106,13 +100,17 @@ export async function createV2Scope(
   root: string,
   scopeId: string,
   chats: Array<{ id: string; messages: PersistedChatMessage[] }>,
+  writerPrincipal?: 'daemon',
 ): Promise<ChatStorageV2> {
   const store = new ChatStorageV2(root, scopeId);
-  await store.migrate(scopeSource(chats));
+  await store.migrate(
+    scopeSource(chats),
+    undefined,
+    writerPrincipal ? { writerPrincipal } : {},
+  );
   return store;
 }
 
-/** Copy a scope directory and its manifest under another root. */
 export async function cloneScope(
   source: ChatStorageV2,
   root: string,
@@ -149,7 +147,6 @@ async function* files(root: string): AsyncGenerator<string> {
   }
 }
 
-/** Every file under `root` by relative path, as a SHA-256 of its bytes. */
 export async function treeDigests(
   root: string,
   exclude: (relativePath: string) => boolean = () => false,
@@ -165,17 +162,10 @@ export async function treeDigests(
   return result;
 }
 
-/**
- * `<chat>.turns.json` is a derived cache that version 2 also writes on read
- * paths (turn-view pages), so its bytes depend on read history, not on the
- * commit path. Suites that read between commits compare its projection
- * (`ScopeState.chats[*].turnPage`) instead of its bytes.
- */
 export function readPopulatedCache(relativePath: string): boolean {
   return relativePath.endsWith('.turns.json');
 }
 
-/** Files the journal adds to a scope; everything else must match v2. */
 export function journalOnlyFile(relativePath: string): boolean {
   return (
     relativePath === 'delta-journal.log' ||
@@ -212,14 +202,12 @@ async function logState(
     active: (await log.activeMessages(chatId)).map((row) =>
       JSON.stringify(row),
     ),
-    // The derived turn index, as a reader sees it (read-only: not cached).
     turnPage: JSON.stringify(
       await log.page(chatId, undefined, { view: 'turns' }),
     ),
   };
 }
 
-/** Committed state of a version 2 scope, read from its files. */
 export async function v2ScopeState(store: ChatStorageV2): Promise<ScopeState> {
   const indexes = await store.indexes();
   const log = new ChatTranscriptLog(
@@ -236,7 +224,6 @@ export async function v2ScopeState(store: ChatStorageV2): Promise<ScopeState> {
   };
 }
 
-/** Committed state of a delta-journal scope, through the replay helper. */
 export async function replayedScopeState(
   store: ChatStorageV2,
 ): Promise<ScopeState> {
@@ -258,15 +245,8 @@ export async function replayedScopeState(
   }
 }
 
-/** A version 2 transaction's inputs, with every message stream drained. */
 export type RecordedCommit = DeltaJournalCommitInput;
 
-/**
- * Record every commit `transactions` makes while the returned stop function
- * has not run. Message streams are drained once, and the drained rows are
- * what both the version 2 commit and the recording see. `mutationIds` are
- * the ids each commit adds to the retained window.
- */
 export function recordV2Commits(
   transactions: ChatStorageTransactions,
   initialMutationIds: readonly string[],
@@ -316,10 +296,6 @@ export function recordV2Commits(
   return { commits, stop: (): void => spy.mockRestore() };
 }
 
-/**
- * Publish every tool output the version 2 scope holds into the journal
- * scope, as a caller does before committing a record that references them.
- */
 export async function publishArtifacts(
   from: ChatStorageV2,
   to: ChatStorageV2,

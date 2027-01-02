@@ -1,3 +1,7 @@
+import { randomUUID } from 'node:crypto';
+
+export const desktopRunId = randomUUID();
+
 export interface WorkspaceStartupBarrier {
   wait: () => Promise<void>;
   complete: () => void;
@@ -5,7 +9,6 @@ export interface WorkspaceStartupBarrier {
   refuse: (error: Error) => void;
 }
 
-/** A window may paint before migrations, but its workspace consumers may not. */
 export function createWorkspaceStartupBarrier(): WorkspaceStartupBarrier {
   let cancelled = false;
   let complete = (): void => undefined;
@@ -14,14 +17,12 @@ export function createWorkspaceStartupBarrier(): WorkspaceStartupBarrier {
     complete = resolve;
     refuse = reject;
   });
-  // Startup failure can precede the first renderer's subscription.
   void ready.catch(() => undefined);
   return {
     wait: () => ready,
     complete: (): void => {
       if (!cancelled) complete();
     },
-    // Keep the loading screen during normal quit, not a spurious root error.
     cancel: (): void => {
       cancelled = true;
     },

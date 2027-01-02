@@ -57,37 +57,42 @@ import {
   type TerminalHostSupervisor,
 } from './supervisor';
 
+export interface TerminalRootCreate {
+  readonly caller: CanopyHandlerContext['caller'];
+  readonly kind: string;
+  readonly env: Readonly<Record<string, unknown>> | undefined;
+  readonly cwdRelativePath: string;
+}
+
 export interface WorkerTerminalHandlerOptions {
   readonly supervisor: TerminalHostSupervisor;
-  /**
-   * The host directory of one root of a scope this worker serves. Throws a
-   * typed error for a scope or root it does not serve.
-   */
   readonly resolveRoot: (
     scope: CanopyWorkspaceScope,
     rootId: string,
+    create?: TerminalRootCreate,
   ) => Promise<string>;
-  /** The shortest interval between an attachment's deliveries of output. */
   readonly flushIntervalMs?: number;
-  /**
-   * The worktree terminal record (CAN-7051): attributes revision 2 creates
-   * and restores, and supplies a restore's history and close veto. Absent,
-   * revision 2 attribution is ignored and explicit record history restores
-   * empty.
-   */
   readonly record?: WorkerTerminalRecordPort;
-  /** Pure record-path validation, shared with the daemon's record operations. */
   readonly validateRecordTarget?: (client: WorkerTerminalRecordClient) => void;
-  /** An attributed lifetime's source offset before any newly appended bytes. */
   readonly onOutputStart?: (
     terminal: TerminalHostTerminal,
     fromOffset: number,
     registration: TerminalRecordRegistration,
   ) => void;
   readonly log?: (message: string, details: Record<string, unknown>) => void;
+  readonly launchEnvironment?: (
+    caller: CanopyHandlerContext['caller'],
+    create: {
+      readonly projectId: string;
+      readonly worktreeId: string;
+      readonly kind: string;
+      readonly env: Readonly<Record<string, unknown>> | undefined;
+    },
+  ) => Readonly<Record<string, string>> | undefined;
+  readonly onInterrupted?: (terminalId: string) => void;
+  readonly interruptPending?: (terminalId: string) => boolean;
 }
 
-/** What the handlers need of the record authority. */
 export interface WorkerTerminalRecordPort {
   attribute(
     attribution: TerminalRecordAttribution,
@@ -99,7 +104,6 @@ export interface WorkerTerminalRecordPort {
   ): { scrollback: string; signal: string | null } | null;
 }
 
-/** The newest output a recreated terminal replays: its restore window. */
 const RESTORE_HISTORY_MAX_CHARS = 1024 * 1024;
 
 type Handler<P, R> = (params: P, context: CanopyHandlerContext) => Promise<R>;
@@ -149,7 +153,6 @@ export interface WorkerTerminalHandlers {
   };
 }
 
-/** What the worker knows of a live terminal beyond its host's record. */
 interface Descriptor {
   kind: 'interactive' | 'managed';
   scope: CanopyWorkspaceScope;
@@ -157,16 +160,9 @@ interface Descriptor {
   cwdRelativePath: string;
   profileId: WorkerTerminalCreateParams['profileId'] | null;
   initialCommand: string | null;
-  /**
-   * The host PTY lifetime it describes. Progress of an earlier lifetime of
-   * the same id, such as an attachment still draining it, never applies.
-   */
   readonly lifetimeId: number | undefined;
-  /** The furthest output offset reported for its lifetime (CAN-7051). */
   outputOffset: number;
-  /** When it first wrote live output (CAN-7051); never set by a replay. */
   firstOutputAt?: number;
-  /** Its foreground process, as the host last reported it (CAN-8038). */
   running: boolean;
   processName: string | null;
   readonly createdAt: number;
@@ -178,14 +174,9 @@ interface RecentExit {
   readonly exitCode: number | null;
   readonly signal: string | null;
   readonly outputOffset: number;
-  /** The host's own PTY exit carried its final output offset. */
   readonly confirmed: boolean;
 }
 
-/**
- * A terminal's output offset: its host reply's, or further progress reported
- * for the same lifetime since that reply was taken.
- */
 function outputOffsetOf(
   terminal: TerminalHostTerminal,
   descriptor: Descriptor | undefined,
@@ -202,7 +193,6 @@ function outputOffsetOf(
   );
 }
 
-/** The client session a revision 2 call attributes, under the client's ids. */
 function attributedSession(
   terminalId: string,
   client: WorkerTerminalRecordClient,
@@ -216,27 +206,12 @@ function attributedSession(
   };
 }
 
-/**
- * Attachment pacing. Every hop of a stream holds at most 1,024 frames, and
- * the client's own consumption is not visible here, so output reaches the
- * stream at most once per interval, in items of at most 64 KiB, and only
- * while this hop holds fewer than {@link STREAM_HIGH_WATER_ITEMS}. Output a
- * slow client could not take is dropped oldest first beyond
- * {@link PENDING_MAX_BYTES}, and the next item says so (`truncatedBefore`).
- */
 const FLUSH_INTERVAL_MS = 16;
 const ITEM_MAX_BYTES = 64 * 1024;
 const PENDING_MAX_BYTES = 1024 * 1024;
 const STREAM_HIGH_WATER_ITEMS = 32;
 const MAX_RECENT_EXITS = WORKER_TERMINAL_EVENTS_MAX_RECENT_EXITS;
-/**
- * Events stream pacing (CAN-8038): past {@link STREAM_HIGH_WATER_ITEMS}
- * unsent frames, output offsets keep only each terminal's latest; past this
- * many, the stream ends with `worker.terminal.snapshotRequired`, well before
- * the stream's own 1,024-frame bound.
- */
 const EVENTS_SNAPSHOT_REQUIRED_ITEMS = 512;
-/** A refused attachment's retry: a slot frees when another stream ends. */
 const ATTACH_CAPACITY_RETRY_MS = 250;
 
 function terminalError(
@@ -262,7 +237,6 @@ function notFound(): CanopyOperationError {
   );
 }
 
-/** A revision 2 kill or release's exit reason (CAN-7051). */
 function exitSignalOf(params: {
   readonly revision?: number;
   readonly exitSignal?: string;
@@ -272,10 +246,6 @@ function exitSignalOf(params: {
     : undefined;
 }
 
-/**
- * A revision 2 Claude terminal, whose host reads its output for the
- * user-interrupted status line (Q-D, CAN-8038).
- */
 function watchesInterrupt(params: {
   readonly revision?: number;
   readonly session?: WorkerTerminalRecordAttribution;
@@ -287,7 +257,6 @@ function watchesInterrupt(params: {
   );
 }
 
-/** Host failures as the operation's typed errors; host details stay here. */
 function translate(error: unknown): unknown {
   if (!(error instanceof TerminalHostRequestError)) return error;
   switch (error.error.code) {
@@ -316,7 +285,6 @@ function translate(error: unknown): unknown {
   }
 }
 
-/** `signal`: the caller's abort, answered as a cancellation (CAN-9910). */
 async function hosted<T>(
   run: () => Promise<T>,
   signal?: AbortSignal,
@@ -329,7 +297,6 @@ async function hosted<T>(
   }
 }
 
-/** The scope's workspace and worktree, which every terminal belongs to. */
 function worktreeOf(scope: CanopyWorkspaceScope | undefined): {
   workspaceId: string;
   worktreeId: string;
@@ -363,15 +330,12 @@ function environmentOf(
 
 type RunningState = NonNullable<WorkerTerminalAttachItem['running']>;
 
-/** One attachment's deliveries to its stream; see {@link FLUSH_INTERVAL_MS}. */
 class AttachmentPacer {
   private chunks: Buffer[] = [];
   private bytes = 0;
-  /** Offset of the first pending byte. */
   private from: number;
   private truncated = false;
   private exit: WorkerTerminalAttachItem['exit'] = null;
-  /** The exit follows output this attachment never received. */
   private exitTruncated = false;
   private ending: 'completed' | 'cancelled' | null = null;
   private timer: ReturnType<typeof setTimeout> | undefined;
@@ -391,7 +355,6 @@ class AttachmentPacer {
     if (item.data.length > 0) {
       if (this.bytes === 0) this.from = item.fromOffset;
       else if (item.fromOffset !== this.from + this.bytes) {
-        // The host skipped ahead; deliver what came before the gap first.
         this.flush(true);
         this.from = item.fromOffset;
       }
@@ -475,7 +438,6 @@ class AttachmentPacer {
     return this.sink.buffered?.() ?? 0;
   }
 
-  /** Delivers everything pending, then the exit and end once reached. */
   private flush(beforeMore: boolean): void {
     if (this.closed) return;
     this.lastFlush = Date.now();
@@ -538,12 +500,6 @@ function inScope(filter: EventsScope, scope: CanopyWorkspaceScope): boolean {
   );
 }
 
-/**
- * One `worker.terminal.events` stream's deliveries (CAN-8038). Behind a slow
- * client, output offsets keep each terminal's latest until the next delivery
- * finds room; other items still go out, until the backlog reaches
- * {@link EVENTS_SNAPSHOT_REQUIRED_ITEMS} and the client must reopen.
- */
 class EventsSubscriber {
   private readonly heldOffsets = new Map<string, number>();
   private closed = false;
@@ -578,7 +534,6 @@ class EventsSubscriber {
       });
       return;
     }
-    // An exit carries its terminal's final offset.
     if (item.type === 'exit') this.heldOffsets.delete(item.terminalId);
     this.emit(item);
   }
@@ -597,13 +552,6 @@ class EventsSubscriber {
   }
 }
 
-/**
- * `worker.terminal.*` over a supervised terminal host (CAN-5088). The worker
- * serves interactive terminals only, started in a directory it resolves from
- * the scope's root, with the shell and environment its client selected. It
- * keeps no terminal state: a live terminal is the host's, and its client
- * persists sessions and output, supplying the record to recreate one.
- */
 export function createWorkerTerminalHandlers(
   options: WorkerTerminalHandlerOptions,
 ): WorkerTerminalHandlers {
@@ -625,7 +573,6 @@ export function createWorkerTerminalHandlers(
     restore: () => Promise<WorkerTerminalRestoreResult>,
   ): Promise<WorkerTerminalRestoreResult> => {
     const previous = pendingRestores.get(terminalId);
-    // Read history only after the previous restore has applied its reports.
     const outcome = previous ? previous.then(restore, restore) : restore();
     pendingRestores.set(terminalId, outcome);
     const finished = (): void => {
@@ -646,7 +593,6 @@ export function createWorkerTerminalHandlers(
   ): void => {
     for (const subscriber of subscribers) subscriber.deliver(scope, item);
   };
-  /** The live descriptor of exactly this lifetime of `terminalId`. */
   const descriptorOf = (
     terminalId: string,
     lifetimeId: number | undefined,
@@ -663,13 +609,17 @@ export function createWorkerTerminalHandlers(
     if (descriptor)
       descriptor.outputOffset = Math.max(descriptor.outputOffset, offset);
   };
-  // Output progress reaches the handlers outside any attachment (CAN-7051).
+  const noteInterrupted = (
+    terminalId: string,
+    descriptor: Descriptor,
+  ): void => {
+    if (descriptor.kind === 'managed') options.onInterrupted?.(terminalId);
+  };
   supervisor.onReport((report) => {
     const descriptor = descriptorOf(report.terminalId, report.lifetimeId);
     switch (report.type) {
       case 'offset':
         noteOffset(report.terminalId, report.lifetimeId, report.outputOffset);
-        // At most about once a second: the host coalesces offsets.
         if (descriptor)
           publish(descriptor.scope, {
             type: 'output',
@@ -695,15 +645,16 @@ export function createWorkerTerminalHandlers(
         });
         return;
       case 'interruptText':
-        if (descriptor)
+        if (descriptor) {
+          noteInterrupted(report.terminalId, descriptor);
           publish(descriptor.scope, {
             type: 'interruptHint',
             terminalId: report.terminalId,
           });
+        }
         return;
     }
   });
-  /** A new lifetime, ahead of its held reports and exit (CAN-8038). */
   const announceAdded = (terminalId: string, descriptor: Descriptor): void => {
     publish(descriptor.scope, {
       type: 'added',
@@ -732,7 +683,6 @@ export function createWorkerTerminalHandlers(
     try {
       return options.record?.attribute(attribution);
     } catch (error) {
-      // The terminal runs either way; its record catches up on next use.
       options.log?.('Could not attribute a terminal to its record', {
         name: error instanceof Error ? error.name : 'error',
       });
@@ -758,14 +708,12 @@ export function createWorkerTerminalHandlers(
       options.validateRecordTarget?.(params.client);
       return { client: params.client, session: params.session };
     } catch (error) {
-      // An impossible record target must not block a shell or accrue retry debt.
       options.log?.('Starting a terminal without record attribution', {
         name: error instanceof Error ? error.name : 'error',
       });
       return null;
     }
   };
-  // An unreadable record never blocks a restore: no history, no close veto.
   const recordRestoreHistory = (
     client: WorkerTerminalRecordClient,
     terminalId: string,
@@ -804,6 +752,8 @@ export function createWorkerTerminalHandlers(
       if (!descriptor) return;
       descriptor.running = event.running;
       descriptor.processName = event.processName;
+      if (!event.running && event.interruptedByUser === true)
+        noteInterrupted(event.terminalId, descriptor);
       publish(descriptor.scope, {
         type: 'running',
         terminalId: event.terminalId,
@@ -822,14 +772,12 @@ export function createWorkerTerminalHandlers(
     if (!descriptor) return;
     descriptors.delete(event.terminalId);
     revision += 1;
-    // Reinserted, so the map stays oldest first for eviction and snapshots.
     recentExits.delete(event.terminalId);
     const exit: RecentExit = {
       descriptor,
       lifetimeId: event.lifetimeId,
       exitCode: event.exitCode,
       signal: event.signal,
-      // Output written while no client was attached counts too.
       outputOffset: Math.max(
         event.outputOffset ?? 0,
         descriptor.lifetimeId === event.lifetimeId
@@ -850,10 +798,6 @@ export function createWorkerTerminalHandlers(
     });
   });
 
-  /**
-   * The first item of every events stream, from this worker's own state: no
-   * host round trip, so no host event can fall between it and the stream.
-   */
   const snapshot = (filter: EventsScope): WorkerTerminalEventsItem => ({
     type: 'snapshot',
     terminals: Array.from(descriptors)
@@ -881,11 +825,6 @@ export function createWorkerTerminalHandlers(
     revision,
   });
 
-  /**
-   * A terminal as get, list, kill and resize describe it. `known` is its
-   * descriptor as of the call: an exit that arrives with the host's reply
-   * removes the descriptor first, and the terminal then reads as ended.
-   */
   const wire = (
     terminal: TerminalHostTerminal,
     known?: Descriptor,
@@ -989,16 +928,25 @@ export function createWorkerTerminalHandlers(
               'capability_unavailable',
               'This worker starts the shell its client selected.',
             );
-          // Only the web core picks a waking shell's root (CAN-6924); a local
-          // terminal never sleeps, so its client names where it starts.
           const { cwdRootId } = params;
           if (cwdRootId === undefined)
             throw terminalError(
               'invalid_argument',
               'A local terminal starts in the root its client names.',
             );
-          const root = await options.resolveRoot(params.scope, cwdRootId);
+          const root = await options.resolveRoot(params.scope, cwdRootId, {
+            caller: context.caller,
+            kind,
+            env: params.env,
+            cwdRelativePath: params.cwdRelativePath,
+          });
           const cwd = directoryIn(root, params.cwdRelativePath);
+          const injected = options.launchEnvironment?.(context.caller, {
+            projectId: workspaceId,
+            worktreeId,
+            kind,
+            env: params.env,
+          });
           const recorded = recordAttribution(params);
           const persist =
             recorded !== null && isDrawerOwnedTerminal(recorded.session);
@@ -1010,7 +958,7 @@ export function createWorkerTerminalHandlers(
                 worktreeId,
                 root,
                 cwd,
-                environment: environmentOf(params.env),
+                environment: { ...environmentOf(params.env), ...injected },
                 shell: {
                   shell: params.shell ?? '',
                   args: params.args ?? [],
@@ -1082,13 +1030,11 @@ export function createWorkerTerminalHandlers(
                 'Record history requires a terminal record client.',
               ),
             );
-          // Without recreation data, absent targets need no root-lookup barrier.
           if (
             (params.restoreMode !== 'recreate_if_exited' || !params.snapshot) &&
             !supervisor.isLive(params.terminalId)
           )
             return Promise.reject(notFound());
-          // Only queued restores gain cancellation points; keep the fast path.
           const queued = pendingRestores.has(params.terminalId);
           return serializeRestore(params.terminalId, async () => {
             if (queued && context.signal.aborted) throw canopyCancelledError();
@@ -1124,7 +1070,6 @@ export function createWorkerTerminalHandlers(
                   !snapshot
                 )
                   throw translate(error);
-                // The host queues notFound behind that lifetime's final reports.
               }
             }
             if (params.restoreMode !== 'recreate_if_exited' || !snapshot)
@@ -1132,16 +1077,13 @@ export function createWorkerTerminalHandlers(
             const recorded = recordAttribution(params);
             const persist =
               recorded !== null && isDrawerOwnedTerminal(recorded.session);
-            // Only recreation needs a worktree scope; live reattach does not.
             const { workspaceId, worktreeId } = worktreeOf(params.scope);
             const scope = params.scope ?? { workspaceId, worktreeId };
             const root = await options.resolveRoot(scope, snapshot.cwdRootId);
             if (queued && context.signal.aborted) throw canopyCancelledError();
-            // A directory that left the root restarts in the root, as in process.
             const cwd = isSafePortableRelativePath(snapshot.cwdRelativePath)
               ? directoryIn(root, snapshot.cwdRelativePath)
               : root;
-            // Read in either replay mode: the record also carries the close veto.
             const history =
               revision2 && params.client
                 ? recordRestoreHistory(params.client, terminalId)
@@ -1149,7 +1091,6 @@ export function createWorkerTerminalHandlers(
             const scrollback = recordHistory
               ? (history?.scrollback ?? '')
               : snapshot.scrollback;
-            // Only deliberate closes veto recreation; crashed shells stay restorable.
             if (
               history?.signal === TERMINAL_USER_CLOSE_SIGNAL ||
               history?.signal === TERMINAL_WORKTREE_CLEANUP_SIGNAL
@@ -1159,7 +1100,6 @@ export function createWorkerTerminalHandlers(
                 "Couldn't restore this terminal because it was closed. Open a new terminal.",
                 'worker.terminal.invalidState',
               );
-            // Keep the shell if retirement races dispatch; revisit at slice 3's attribution/retire cutover.
             const { terminal, recreated } = await hosted(() =>
               supervisor.restore(
                 {
@@ -1187,10 +1127,7 @@ export function createWorkerTerminalHandlers(
                   },
                 },
                 (restoredTerminal, wasRecreated) => {
-                  // Another restore may already have registered and exited it.
                   if (!wasRecreated && !supervisor.isLive(terminalId)) return;
-                  // A concurrent restore may have recreated it first: this one
-                  // adopts the live terminal without changing its snapshot.
                   if (wasRecreated || !descriptors.has(terminalId)) {
                     const restoredDescriptor: Descriptor = {
                       kind: 'interactive',
@@ -1200,7 +1137,6 @@ export function createWorkerTerminalHandlers(
                       profileId: null,
                       initialCommand: snapshot.initialCommand ?? null,
                       lifetimeId: restoredTerminal.lifetimeId,
-                      // A replay sends no offset report: start past it.
                       outputOffset: restoredTerminal.outputOffset,
                       running: restoredTerminal.running,
                       processName: restoredTerminal.processName,
@@ -1238,7 +1174,6 @@ export function createWorkerTerminalHandlers(
               state: supervisor.isLive(terminalId) ? 'running' : 'exited',
               restored: true,
               recreated,
-              // Only legacy recreations seed locally; live restores replay from zero.
               outputOffset:
                 recreated &&
                 params.revision !== WORKER_TERMINAL_RECORD_SCHEMA_REVISION
@@ -1290,8 +1225,6 @@ export function createWorkerTerminalHandlers(
       'worker.terminal.kill': async (params) => {
         const known = descriptors.get(params.terminalId);
         if (!known) throw notFound();
-        // The host force-kills the process tree, as the in-process engine
-        // does; another signal or a grace period is refused, not dropped.
         if (params.signal !== undefined && params.signal !== 'SIGKILL')
           throw terminalError(
             'capability_unavailable',
@@ -1309,7 +1242,6 @@ export function createWorkerTerminalHandlers(
           known,
         );
       },
-      // A sent release finishes, so its own failure is reported as is.
       'worker.terminal.release': async (params, { signal }) => {
         if (signal.aborted) throw canopyCancelledError();
         return {
@@ -1324,9 +1256,6 @@ export function createWorkerTerminalHandlers(
         const descriptor = descriptors.get(params.terminalId);
         const recent = recentExits.get(params.terminalId);
         const complete = (exited: NonNullable<typeof recent>): (() => void) => {
-          // Exited while this client was away: report the exit, flagging
-          // the output it can no longer read. An unconfirmed end may have
-          // lost output past any offset the host showed.
           sink.emit({
             terminalId: params.terminalId,
             fromOffset: params.fromOffset,
@@ -1348,8 +1277,6 @@ export function createWorkerTerminalHandlers(
           options.flushIntervalMs ?? FLUSH_INTERVAL_MS,
         );
         let attachmentId: string | undefined;
-        // A refused attach ends with its refusal alone (CAN-8038), so running
-        // updates wait for the host's admission; only the latest is kept.
         let admitted = false;
         let heldRunning: RunningState | undefined;
         const unsubscribe = supervisor.onEvent((event) => {
@@ -1367,8 +1294,6 @@ export function createWorkerTerminalHandlers(
             }),
           };
           if (admitted) pacer.running(state);
-          // A re-sent idle state (`engine.list()`) never carries the interrupt
-          // hint, so it must not erase a held one.
           else
             heldRunning =
               heldRunning?.interruptedByUser === true &&
@@ -1395,8 +1320,6 @@ export function createWorkerTerminalHandlers(
                 attachmentId = id;
                 if (descriptors.get(params.terminalId) === descriptor)
                   noteOffset(params.terminalId, item.lifetimeId, item.toOffset);
-                // The host is never held back: pacing and truncation for
-                // a slow client happen here, where the stream's bound is.
                 supervisor.acknowledge(id, item.toOffset);
                 pacer.push(item);
               },
@@ -1408,10 +1331,6 @@ export function createWorkerTerminalHandlers(
           );
           attachmentId = opened.attachmentId;
           admitted = true;
-          // The foreground process as of this attachment, ahead of any
-          // later change, so a client that was away does not keep a stale one.
-          // A held update repeats that state (the host's reply re-sends every
-          // terminal's first) or, delivered just after the reply, advances it.
           if (descriptors.get(params.terminalId) === descriptor) {
             pacer.running({
               running: opened.terminal.running,
@@ -1429,8 +1348,6 @@ export function createWorkerTerminalHandlers(
             exited?.descriptor === descriptor
           )
             return complete(exited);
-          // Only attach may retry the same request: a slot frees when another
-          // attachment or terminal ends (CAN-8038).
           if (
             error instanceof TerminalHostRequestError &&
             error.error.code === 'capacity'
@@ -1455,10 +1372,19 @@ export function createWorkerTerminalHandlers(
         const subscriber = new EventsSubscriber(params.scope, sink, () => {
           subscribers.delete(subscriber);
         });
-        // Snapshot and subscription in one turn: nothing falls between them.
         if (sink.emit(snapshot(params.scope)) === null)
           return Promise.resolve(() => undefined);
         subscribers.add(subscriber);
+        for (const [terminalId, { kind, scope }] of descriptors)
+          if (
+            kind === 'managed' &&
+            options.interruptPending?.(terminalId) === true
+          )
+            subscriber.deliver(scope, {
+              type: 'interruptHint',
+              terminalId,
+              repeated: true,
+            });
         return Promise.resolve(() => subscriber.close());
       },
     },

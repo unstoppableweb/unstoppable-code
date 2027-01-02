@@ -13,20 +13,12 @@ import { BOT_PAUSE_COPY } from './bots-copy';
 
 export interface HideBotDialogProps {
   readonly botName: string;
-  /** `pause`: Hide and pause (the default); otherwise Hide only. */
   readonly onConfirm: (pause: boolean) => void;
   readonly onClose: () => void;
-  /** While the choice is being carried out. */
   readonly busy?: boolean;
-  /** Why the last try didn't go through, shown above the buttons. */
   readonly error?: string | null;
 }
 
-/**
- * CAN-10682: Hide from sidebar asks what happens to the Bot's work. Hidden,
- * its routines and triggers keep running unless the person pauses them too
- * (the default). A pause is undone with Resume in the Bot's settings.
- */
 export function HideBotDialog({
   botName,
   onConfirm,
@@ -102,16 +94,13 @@ export function HideBotDialog({
 }
 
 export interface BotPausedNoticeProps {
-  /** `false` while a pause hasn't finished turning schedules off. */
   readonly complete: boolean;
   readonly onResume: () => void;
-  /** Try again for an unfinished pause. */
   readonly onPauseAgain: () => void;
   readonly busy?: boolean;
   readonly error?: string | null;
 }
 
-/** CAN-10682: a paused Bot's settings say so and offer Resume. */
 export function BotPausedNotice({
   complete,
   onResume,

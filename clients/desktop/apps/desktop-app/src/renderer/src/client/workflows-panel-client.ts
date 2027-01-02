@@ -68,7 +68,6 @@ import {
   type AutomationsPanelScope,
 } from '@/components/panels/automations/automations-panel-data';
 
-/** Host-owned watcher management remains beside the desktop's management dialog. */
 export const useWorkflowsPanelWatcherStore = create<{
   readonly selected: Readonly<Record<string, string | undefined>>;
   readonly select: (panelId: string, watcherId: string | undefined) => void;
@@ -94,10 +93,6 @@ function scopeKey(scope: WorkflowsPanelScope): string {
   ]);
 }
 
-/**
- * A row's target for the panel (BOTS-19): left out when it is the panel's
- * own workspace, or unknown.
- */
 function panelTarget(
   target: WorkflowTarget | undefined,
   ownProjectId: string,
@@ -118,7 +113,6 @@ function panelTarget(
   };
 }
 
-/** A schedule's "Added by" line (CAN-7409), as the Library words it. */
 function scheduleMaker(
   addedBy: ScheduledActivityAddedBy | undefined,
   projectName: (projectId: string) => string | undefined,
@@ -137,7 +131,6 @@ function scheduleMaker(
   };
 }
 
-/** A workflow's "Made by" line (BOTS-17), as the Library words it. */
 function pipelineMaker(
   madeBy: WorkflowCreatedByRow | undefined,
   projectName: (projectId: string) => string | undefined,
@@ -168,11 +161,6 @@ function rowPlace(
 const NO_WORKFLOW_TARGETS: ReadonlyMap<string, WorkflowTarget> = new Map();
 const NO_WORKFLOW_MAKERS: ReadonlyMap<string, WorkflowCreatedByRow> = new Map();
 
-/**
- * Who made a workflow, as the scope rules read a schedule's "added by"
- * (CAN-7371): an agent's chat names its project; the app itself, or an
- * unknown maker, places it nowhere.
- */
 function workflowMakerAddedBy(
   madeBy: WorkflowCreatedByRow | undefined,
 ): ScheduledActivityAddedBy | undefined {
@@ -186,13 +174,7 @@ function workflowMakerAddedBy(
     : { kind: 'agent', projectId };
 }
 
-/**
- * Existing renderer stores/IPC only, plus the Orchestrator window's route to
- * the main window for a new Bot workflow draft (CAN-7371).
- */
 export function createDesktopWorkflowsPanelClient(): WorkflowsPanelClient {
-  // A scope-toggle resubscription retains the same checkout read, as the old
-  // hook did. A genuine unmount releases it; reopening discovers afresh.
   const checkouts = new Map<
     string,
     {
@@ -232,7 +214,6 @@ export function createDesktopWorkflowsPanelClient(): WorkflowsPanelClient {
                 result.success && result.data ? result.data : [];
             }
           } catch (error) {
-            // Failed discovery still lists no project workflows, as before.
             reportClientAppError(error);
           }
           source.listeners.forEach((notify) => notify());
@@ -241,14 +222,8 @@ export function createDesktopWorkflowsPanelClient(): WorkflowsPanelClient {
       const projectPipelines = checkout;
       let now = new Date();
       let botsEnabled = getLabsFeatureEnabled(BOTS_EXPERIMENT_ID);
-      // Where each schedule runs (CAN-8107), read as the Library reads it:
-      // the store lists without targets, so one `automations.list` per list
-      // change. A failed read shows no targets rather than stale ones.
       let workflowTargets = NO_WORKFLOW_TARGETS;
       let targetsFor: ScheduledActivity[] | undefined;
-      // Who made each user workflow, by pipeline ID (CAN-7371), read as the
-      // Library reads its "Made by" line: a workflow's schedule carries no
-      // maker of its own. A failed read knows no makers rather than stale ones.
       let workflowMakers = NO_WORKFLOW_MAKERS;
       const readWorkflowMakers = (activities: ScheduledActivity[]): void => {
         if (
@@ -312,7 +287,6 @@ export function createDesktopWorkflowsPanelClient(): WorkflowsPanelClient {
           },
         );
       };
-      // Portable opaque keys: the desktop file locator never leaves this adapter.
       const pipelineKeys = new Map<string, string>();
       const pipelineKey = (pipeline: PipelineInfo): string => {
         const locator = pipelineLibraryKey(pipeline);
@@ -343,7 +317,6 @@ export function createDesktopWorkflowsPanelClient(): WorkflowsPanelClient {
           projectId: request.projectId,
           worktreeId: request.worktreeId,
           worktreeOnly: isCowork ? false : request.worktreeOnly,
-          // BOTS-19: Bot workflows join the scope only with the experiment on.
           ...(botsEnabled
             ? {
                 bots: {
@@ -365,8 +338,6 @@ export function createDesktopWorkflowsPanelClient(): WorkflowsPanelClient {
               request.projectId,
               projectName,
             ),
-            // A workflow's schedule names who made the workflow, as its
-            // Library row does.
             scheduleMaker(activity.addedBy, projectName) ??
               pipelineMaker(workflowMakerOf(activity), projectName),
           );
@@ -431,8 +402,6 @@ export function createDesktopWorkflowsPanelClient(): WorkflowsPanelClient {
             executionFeed.error === null,
           watchers: allWatchers,
           ...panelRunFeedPredicates(scope, automations.activities),
-          // The panel renders no row actions or destinations. The row builder's
-          // status/folding/name/sort logic is still the page's existing projection.
           executionActions: () => [],
           automationRunResult: () => ({ available: true }),
           names: {
@@ -459,8 +428,6 @@ export function createDesktopWorkflowsPanelClient(): WorkflowsPanelClient {
               })
             : request.worktreeId,
           hasWorktrees: !isCowork,
-          // BOTS-19: New workflow in a Bot workspace comes with the Bots
-          // experiment; every other workspace always had it.
           canCreate: ownBotId === null || botsEnabled,
           workspace:
             ownBotId !== null
@@ -537,10 +504,7 @@ export function createDesktopWorkflowsPanelClient(): WorkflowsPanelClient {
               name: row.watcher.label,
               searchName: row.watcher.label,
               trigger: triggerTitle(row.watcher.trigger),
-              status: watcherStatusLabelWithFailure(
-                row.watcher.status,
-                row.watcher.failureKind,
-              ),
+              status: watcherStatusLabelWithFailure(row.watcher),
               title: `${target.title} — ${target.subtitle}`,
             };
           }),
@@ -571,9 +535,6 @@ export function createDesktopWorkflowsPanelClient(): WorkflowsPanelClient {
           runsLoading: !executionFeed.loaded || !automations.hydrated,
           runsError: executionFeed.error,
         };
-        // The Orchestrator window is its own renderer with no Workflows
-        // editor: its panel opens the editor and drafts in the main window
-        // (CAN-7371). Pop-outs share the main renderer and stay local.
         const inOrchestratorWindow = detectChatStoreSurface() === 'app-advisor';
         const openActivity = (id: string): void => {
           if (inOrchestratorWindow) {

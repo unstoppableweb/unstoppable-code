@@ -35,8 +35,6 @@ import { Divider } from '@canopy/ui-shared/components';
 const DETAIL_FADE_MASK =
   'linear-gradient(to right, black calc(100% - 24px), transparent)';
 
-/** A detail too long for the row (a long job strip) fades out at its end
- * instead of cutting a glyph in half. */
 function RowDetail({
   children,
   compact = false,
@@ -55,7 +53,6 @@ function RowDetail({
     if (typeof ResizeObserver !== 'function') return;
     const observer = new ResizeObserver(measure);
     observer.observe(node);
-    // The strip grows inside its wrapper without resizing the row.
     for (const child of node.querySelectorAll(':scope > *, :scope > * > *'))
       observer.observe(child);
     return (): void => observer.disconnect();
@@ -113,69 +110,33 @@ function InspectorReveal({
 export interface DrawerRowInspector {
   readonly open: boolean;
   readonly onToggle: () => void;
-  /** Rendered only while open. */
   readonly render: () => ReactNode;
   readonly footer?: ReactNode;
 }
 
 export interface DrawerRowProps {
-  /** `data-tray-row`: the row's kind and id. */
   readonly rowKey: string;
   readonly testId: string;
   readonly glyph: ReactNode;
   readonly name: ReactNode;
-  /** What the item is doing now; hidden while its inspector is open. */
   readonly detail?: ReactNode;
-  /** State follows the subtitle and precedes watcher indicators. */
   readonly status?: ReactNode;
-  /**
-   * After the name and its details with a plain gap, no separator: a pull
-   * request's diff statistics, a run's job dots, or legacy elapsed time.
-   */
   readonly trailing?: ReactNode;
-  /**
-   * How `trailing` meets a narrow row. `keep` (the default) holds its width,
-   * for text such as a diff; `clip` takes only the room the name and status
-   * leave and clips what does not fit, for a strip as long as its content,
-   * such as a run's job dots.
-   */
   readonly trailingOverflow?: 'keep' | 'clip';
-  /** The row's one action, outside its toggle. */
   readonly action?: ReactNode;
-  /** Navigation uses the header unless a primary action already occupies it. */
   readonly openAction?: {
     readonly label: string;
     readonly onClick: () => void;
-    /**
-     * Opens outside the app (a run or pull request on GitHub): a link row
-     * ends in the diagonal arrow instead of the chevron.
-     */
     readonly external?: boolean;
   };
-  /** Independent header control before the timestamp, outside the disclosure button. */
   readonly headerAccessory?: ReactNode;
   readonly attention?: boolean;
-  /**
-   * Work in progress: the glyph is the work's kind and the name shimmers,
-   * instead of a spinner.
-   */
   readonly running?: boolean;
-  /** Present when the row opens an inspector in place. */
   readonly inspector?: DrawerRowInspector;
   readonly listRef: RefObject<HTMLDivElement | null>;
   readonly topInset: number;
 }
 
-/**
- * One row of the background drawer (D6), in the compact queue row's style so
- * both drawer tabs read as one list: 36px, the name in the primary ink, what
- * it is doing now and its time one step down in the tertiary ink, and one
- * action in a column every row shares, so the times line up. The leading
- * slot shows where the work stands; on hover a row with an inspector shows
- * the disclosure chevron there instead, and an open row keeps it pointing
- * down. Rows nest in the drawer's 4px inset with 16px corners; the drag
- * handle's 11px start inset puts every glyph on one centre line.
- */
 export function DrawerRow({
   rowKey,
   testId,
@@ -221,9 +182,6 @@ export function DrawerRow({
   const actionGroup =
     redesigned && navigation && action ? (
       <span className="flex items-center">
-        {/* The same icon button as a row with no other action: its label
-            (Open run, Open on GitHub) is the accessible name and tooltip,
-            never text in the row. */}
         <Tooltip label={navigation.label}>
           <Button
             variant="ghost"
@@ -247,21 +205,16 @@ export function DrawerRow({
   const hasFooter = Boolean(
     inspector?.footer || (navigation && !navigationInHeader && !redesigned),
   );
-  // The clean chat look's live-step shimmer, in step with every other row.
   const shimmering = running && !open;
   const shimmerStyle = useShimmerPhase(shimmering);
-  // A row's own controls show on hover, focus or touch; a row waiting on the
-  // user keeps its answer in view, and an open row its actions.
   const revealClass =
     modal || attention || open ? '' : DRAWER_ITEM_ACTIONS_CLASS;
-  // A separator only joins two parts: with no name it would lead the row.
   const hasName = name !== null && name !== undefined && name !== '';
   useEffect(() => {
     const list = listRef.current;
     const row = ref.current;
     if (modal || !open || !list || !row) return;
     revealInList(list, row, topInset);
-    // An inspector that grows later (workflow progress arriving) stays whole.
     if (typeof ResizeObserver === 'undefined') return;
     const observer = new ResizeObserver(() =>
       revealInList(list, row, topInset),
@@ -270,8 +223,6 @@ export function DrawerRow({
     return (): void => observer.disconnect();
   }, [listRef, open, topInset, modal]);
   const leading = open ? (
-    // Open, the row already has the fill, so hovering the header (it closes
-    // the row) lifts its ink instead.
     <ChevronDownIcon aria-hidden="true" className="fg-tertiary" />
   ) : inspector ? (
     <>
@@ -294,25 +245,22 @@ export function DrawerRow({
         {leading}
       </span>
       <span
+        id={nameId}
         className={`min-w-0 truncate ${
-          modal || detail === undefined ? 'flex-1' : 'max-w-1/2 shrink-0'
+          detail === undefined ? 'flex-1' : 'max-w-1/2 shrink-0'
         } ${
-          modal
-            ? 'fg-primary'
-            : open
-              ? 'fg-secondary group-hover/header:fg-primary'
-              : shimmering
-                ? 'canopy-text-shimmer-strong'
-                : 'fg-primary'
+          open
+            ? 'fg-secondary group-hover/row:fg-primary'
+            : shimmering
+              ? 'canopy-text-shimmer-strong'
+              : 'fg-primary'
         }`}
         style={shimmerStyle}
       >
         {name}
-        {!modal && !open && shimmering && <ShimmerCopies>{name}</ShimmerCopies>}
+        {!open && shimmering && <ShimmerCopies>{name}</ShimmerCopies>}
       </span>
-      {!modal &&
-        detail !== undefined &&
-        // The open inspector shows it in full.
+      {detail !== undefined &&
         (open ? (
           <span className="min-w-0 flex-1" />
         ) : (
@@ -343,28 +291,20 @@ export function DrawerRow({
           {!open && shimmering && <ShimmerCopies>{name}</ShimmerCopies>}
         </span>
         {detail !== undefined && (
-          // 6px from the name, as a separator's dot sits from its text.
           <span className="flex min-w-0 pl-1.5">
             <RowDetail compact>{detail}</RowDetail>
           </span>
         )}
         {status !== undefined && (
           <span
-            // A status is a state word or a time ("Running · 1m 35s");
-            // tabular digits keep a ticking time from shifting.
             className="inline-flex min-w-0 shrink-0 items-center text-s tabular-nums fg-tertiary"
             style={{ WebkitTextFillColor: 'currentColor' }}
             data-testid="background-tray-inline-status"
           >
-            {/* The same dot, with the same 6px each side, as inside the
-                status ("Running · 1m 35s"). */}
             {hasName && <DetailSeparator />}
             <span className="truncate">{status}</span>
           </span>
         )}
-        {/* Beside the name and its details with a plain gap. A pull
-            request's diff is never pushed out (the name truncates first);
-            a run's job dots take what the name and status leave, and clip. */}
         {trailing !== undefined && (
           <span
             className={`${trailingOverflow === 'clip' ? 'flex min-w-0 flex-1 overflow-hidden' : 'shrink-0'} pl-2.5 text-s tabular-nums fg-tertiary`}
@@ -377,8 +317,6 @@ export function DrawerRow({
   ) : (
     legacyContent
   );
-  // A row waiting on the user rests like any other (its glyph carries the
-  // attention ink); hover and an open row take the fill.
   return (
     <TrayRowSurface
       ref={ref}
@@ -388,7 +326,6 @@ export function DrawerRow({
       data-tray-row={rowKey}
       data-testid={testId}
     >
-      {/* The action ends 4px from the row's end, as from its top and bottom. */}
       <TrayRowHeader
         modalClosed={modal && !open}
         layout={
@@ -401,18 +338,10 @@ export function DrawerRow({
       >
         {inspector || linkRow ? (
           <>
-            {/* With nothing to unfold, the whole row is its way out (a pull
-                request opens on GitHub): the button lies under the row's
-                content, and controls in the row sit above it. */}
             <ControlButton
-              presentation={
-                inspector && !redesigned
-                  ? modal
-                    ? 'work-row-modal-header'
-                    : 'work-row-drawer-header'
-                  : 'work-row-open-overlay'
-              }
-              aria-labelledby={redesigned ? nameId : undefined}
+              presentation="card-open"
+              appearance={{}}
+              aria-labelledby={nameId}
               aria-expanded={inspector ? open : undefined}
               aria-controls={inspector && open ? inspectorId : undefined}
               onClick={(event): void => {
@@ -428,20 +357,10 @@ export function DrawerRow({
                   ? 'background-tray-row-toggle'
                   : 'background-tray-row-open'
               }
-            >
-              {inspector && !redesigned ? (
-                content
-              ) : !redesigned ? (
-                <span className="sr-only">
-                  {name}, {navigation?.label}
-                </span>
-              ) : null}
-            </ControlButton>
-            {(!inspector || redesigned) && (
-              <div className="pointer-events-none flex h-9 min-w-0 flex-1 items-center gap-2.5 pl-2.75">
-                {content}
-              </div>
-            )}
+            />
+            <div className="pointer-events-none flex h-9 min-w-0 flex-1 items-center gap-2.5 pl-2.75">
+              {content}
+            </div>
           </>
         ) : (
           <div className="flex h-9 min-w-0 flex-1 items-center gap-2.5 pl-2.75">
@@ -458,11 +377,6 @@ export function DrawerRow({
             )}
           </>
         )}
-        {/* One action column, so the times line up whichever icon action a
-            row has, or none; a labeled action (Resume) widens its own row. */}
-        {/* A row's own controls (Manage watching, a watcher) sit at its
-            end with its actions, flush like the actions themselves: a ghost
-            button's padding is its space. A filled action keeps its own. */}
         <span className="flex shrink-0 items-center">
           {redesigned && headerAccessory && (
             <span
@@ -476,9 +390,6 @@ export function DrawerRow({
               aria-hidden="true"
               className={`pointer-events-none flex w-7 shrink-0 justify-center fg-tertiary ${revealClass}`}
             >
-              {/* The whole row is the link, as View completed's is: the
-                  diagonal arrow when it leaves the app, the chevron when it
-                  opens in place. It shows with the row's other controls. */}
               {navigation?.external === true ? (
                 <ArrowUpRightIcon />
               ) : (
@@ -499,7 +410,6 @@ export function DrawerRow({
       {open && inspector && (
         <div
           id={inspectorId}
-          // Indented to the name: 11px inset, 14px glyph, 10px gap.
           className={`flex flex-col gap-2 text-s fg-tertiary ${modal ? 'px-3 pb-2' : `pl-8.75 pr-1 ${presentation === 'legacy' ? 'pb-1' : 'pb-2'}`}`}
           data-testid="background-tray-inspector"
         >
@@ -524,7 +434,6 @@ export function DrawerRow({
   );
 }
 
-/** Expanded metadata sits below the title, before any separated detail content. */
 export function InspectorSubtitle({
   children,
 }: {
@@ -541,7 +450,6 @@ export function InspectorSubtitle({
   );
 }
 
-/** Only actual lists or output get a divider; metadata-only cards do not. */
 export function InspectorSection({
   children,
 }: {
@@ -559,7 +467,6 @@ export function InspectorSection({
   );
 }
 
-/** One footer layout for agent, run and PR actions on both hosts. */
 export function InspectorFooter({
   children,
   action,
@@ -568,8 +475,6 @@ export function InspectorFooter({
   readonly action?: { readonly label: string; readonly onClick: () => void };
 }): JSX.Element {
   const modal = useContext(DrawerRowPresentationContext) === 'modal';
-  // Beside footer text the action ends at the time column; alone, it sits
-  // under the names above it rather than floating at the row's end.
   const leading = modal || children == null;
   return (
     <div
@@ -587,7 +492,6 @@ export function InspectorFooter({
   );
 }
 
-/** An inspector's way into the detail both hosts have (output, run, details). */
 export function InspectorOpenAction({
   label,
   onClick,
@@ -597,7 +501,6 @@ export function InspectorOpenAction({
   readonly label: string;
   readonly onClick: () => void;
 }): JSX.Element {
-  // The rows' quiet capsule, its label lined up with the text above it.
   return (
     <div className="flex flex-wrap items-center">
       <DrawerInspectorAction

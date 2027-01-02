@@ -18,21 +18,11 @@ export {
   type W5BoundaryOptions,
 } from '@canopy/core-runtime/node/w5/boundary-operation';
 
-/**
- * A registered wire call of a keyed lifecycle boundary (W7b-2a): its
- * principal-scoped receipt caller (A13), and its addressing, which runs for a
- * new key only, before the reservation (RR5). In-process callers pass none
- * and keep their `desktop-host:*` receipts.
- */
 export interface W5WireCall {
   readonly caller: string;
   readonly admit?: () => Promise<void>;
 }
 
-/**
- * The core preflight over desktop main's revision reads, resolved at call
- * time so test injection and spies still intercept.
- */
 export function checkW5ExpectedRevision(
   resource: W5Resource,
   expected?: number,
@@ -43,11 +33,6 @@ export function checkW5ExpectedRevision(
   );
 }
 
-/**
- * The core boundary runner bound to desktop main's keyed runner and commit,
- * with an invalid identifier as a pre-effect refusal. A hoisted declaration
- * with no module-level runner, so import cycles cannot reach it uninitialized.
- */
 export function runW5BoundaryOperation<T>(
   input: W5BoundaryOperationInput,
   decode: (outcome: unknown) => T,

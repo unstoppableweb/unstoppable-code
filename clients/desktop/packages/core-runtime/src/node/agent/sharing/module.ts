@@ -50,6 +50,7 @@ import {
   type RuntimeModule,
 } from '../../../kernel/runtime-profile-graph';
 import type { AgentDefinitionsStore } from '../definitions/store';
+import type { DaemonResourceContextGuard } from '../../workspace/resource-context-guard';
 import {
   createAgentSharingHostBridge,
   unpinnedPluginRef,
@@ -63,20 +64,22 @@ import {
   toAgentSharingOperationError,
   withAgentShareStage,
 } from './share-errors';
+import {
+  createStoredAgentAccess,
+  type StoredAgentAccess,
+} from './stored-access';
 
 const AGENTS_CAPABILITY = 'agents-crud-v1';
 const SAFE_ID_PATTERN = /^[a-zA-Z0-9._:-]+$/;
 const DEFAULT_ANALYSIS_TTL_MS = 10 * 60_000;
 const PACKAGE_API_PREFIX = '/api/v1';
 
-/** Every `core.agentSharing.*` operation served by the module. */
 export const CORE_AGENT_SHARING_OPERATIONS: readonly string[] = [
   ...Object.keys(CORE_AGENT_SHARING_QUERY_DEFINITIONS),
   ...Object.keys(CORE_AGENT_SHARING_INSTRUCTION_DEFINITIONS),
   ...Object.keys(CORE_AGENT_SHARING_STREAM_DEFINITIONS),
 ];
 
-/** Grants held by non-window desktop callers for Agent sharing + host bridge. */
 export const CORE_AGENT_SHARING_CALLER_GRANTS: Readonly<
   CanopyCallerDescriptor['grants']
 > = [
@@ -86,19 +89,13 @@ export const CORE_AGENT_SHARING_CALLER_GRANTS: Readonly<
 ];
 
 export interface CoreAgentSharingModuleOptions {
-  /** Single shared `AgentDefinitionsStore` owning `<dataRoot>/agent-models.json`. */
   readonly store: AgentDefinitionsStore;
-  /** Cloud API namespace segment (e.g. `desktop-app` -> `/api/v1/desktop-app/agents`). */
   readonly apiNamespace?: string;
-  /** Brand internal name kept for compatibility with daemon composition options. */
   readonly brandInternalName?: string;
-  /** User-facing cloud display name for structured share failure copy. */
   readonly cloudDisplayName?: string;
-  /** Optional direct host port (used in tests when no hostRequests stream is attached). */
+  readonly guard?: DaemonResourceContextGuard;
   readonly hostPort?: AgentSharingHostPort;
-  /** Timeout for individual host requests in ms. */
   readonly hostRequestTimeoutMs?: number;
-  /** TTL for cached package analysis handles in ms. */
   readonly analysisTtlMs?: number;
 }
 
@@ -106,7 +103,6 @@ type SharingQueries = typeof CORE_AGENT_SHARING_QUERY_DEFINITIONS;
 type SharingInstructions = typeof CORE_AGENT_SHARING_INSTRUCTION_DEFINITIONS;
 type SharingStreams = typeof CORE_AGENT_SHARING_STREAM_DEFINITIONS;
 
-/** The module's typed handlers, for an in-process dispatcher over them. */
 export interface CoreAgentSharingHandlers {
   readonly queries: CanopyDispatcherHandlerMap<SharingQueries>;
   readonly instructions: CanopyDispatcherInstructionHandlerMap<SharingInstructions>;
@@ -115,10 +111,10 @@ export interface CoreAgentSharingHandlers {
 
 export interface CoreAgentSharingModuleResult {
   readonly module: RuntimeModule;
-  /** The same handlers as `module`, typed for `createCanopyDispatcher`. */
   readonly handlers: CoreAgentSharingHandlers;
   readonly store: AgentDefinitionsStore;
   readonly hostBridge: AgentSharingHostBridge;
+  readonly storedAccess: StoredAgentAccess | undefined;
 }
 
 function assertSafeId(value: string, label: string): void {
@@ -167,8 +163,6 @@ function sharedAgentQuery(
 function packageHeaders(version: number): Record<string, string> {
   return {
     [PIPELINE_PACKAGE_VERSION_HEADER]: String(version),
-    // CAN-10044: ask for plugin pins; the host bridge drops this for a host
-    // that doesn't read them.
     [SHARED_AGENT_READER_VERSION_HEADER]: String(SHARED_AGENT_READER_VERSION),
   };
 }
@@ -217,12 +211,6 @@ function parseCloudDetailResponse(raw: unknown): CoreAgentSharingCloudDetail {
   return parsed.data;
 }
 
-/**
- * CAN-10044 rule G3: a shared Agent as every caller receives it, without
- * plugin pins. When a pin was removed, its hash is the projection's own, the
- * hash the Cloud serves a reader that doesn't read pins, so every hash a
- * caller compares names what it was shown.
- */
 function unpinnedDetail(
   detail: CoreAgentSharingCloudDetail,
 ): CoreAgentSharingDetail {
@@ -289,13 +277,10 @@ export function createCoreAgentSharingModule(
 
   interface PendingPackageImport {
     readonly agentId: string;
+    readonly remoteId: string;
     readonly existingBeforeImport: CoreAgentSharingLocalDefinition | null;
     readonly resourceContextEnabled: boolean;
     readonly expectedSubscriberClientInstanceId: string | null;
-    /**
-     * Applies only once the host install has settled: while it runs (up to
-     * the bridge's package transfer deadline) the token is never pruned.
-     */
     expiresAtMs: number;
     hostInstallActive: boolean;
     rollbackContentHash: string;
@@ -365,12 +350,10 @@ export function createCoreAgentSharingModule(
     return unpinnedDetail(await fetchPinnedSharedAgent(agentId, signal));
   }
 
-  /** The shared Agent with its plugin pins, for an install only (CAN-10044). */
-  async function fetchPinnedSharedAgent(
+  async function readCloudSharedAgent(
     agentId: string,
     signal?: AbortSignal,
   ): Promise<CoreAgentSharingCloudDetail> {
-    const state = await host.getContextState(signal);
     const raw = await withPackageVersionNegotiation((headers) =>
       host.cloudHttpJson(
         {
@@ -381,7 +364,46 @@ export function createCoreAgentSharingModule(
         signal,
       ),
     );
-    const detail = parseCloudDetailResponse(raw);
+    return parseCloudDetailResponse(raw);
+  }
+
+  const storedAccess = options.guard
+    ? createStoredAgentAccess({
+        store,
+        guard: options.guard,
+        readShared: async (remoteId, signal) => {
+          assertSafeId(remoteId, 'shared agent id');
+          await host.assertCapability(AGENTS_CAPABILITY, signal);
+          return unpinnedDetail(await readCloudSharedAgent(remoteId, signal));
+        },
+        recordInstall: (input, signal) => host.recordInstall(input, signal),
+      })
+    : undefined;
+
+  async function assertStoredAgent(
+    localId: string,
+    remoteId: string | undefined,
+    signal?: AbortSignal,
+  ): Promise<void> {
+    if (!storedAccess)
+      throw new CanopyOperationError({
+        kind: 'unavailable',
+        code: 'core.agentSharing.unavailable',
+        message: 'Agent access cannot be checked on this host.',
+        retry: { kind: 'never' },
+      });
+    await storedAccess.assert(
+      { localId, ...(remoteId !== undefined ? { remoteId } : {}) },
+      signal,
+    );
+  }
+
+  async function fetchPinnedSharedAgent(
+    agentId: string,
+    signal?: AbortSignal,
+  ): Promise<CoreAgentSharingCloudDetail> {
+    const state = await host.getContextState(signal);
+    const detail = await readCloudSharedAgent(agentId, signal);
     if (state.enabled) {
       await host.assertContextOwner(detail.owner, signal);
       if (state.snapshot !== undefined) {
@@ -398,13 +420,7 @@ export function createCoreAgentSharingModule(
   ): Promise<CoreAgentSharingLocalDefinition> {
     const agent = await store.get(id, { resourceContextEnabled: true });
     const remoteId = agent?.importedFromRemoteId ?? agent?.remoteId;
-    await host.assertStoredAgentContext(
-      {
-        localId: id,
-        ...(remoteId !== undefined ? { remoteId } : {}),
-      },
-      signal,
-    );
+    await assertStoredAgent(id, remoteId, signal);
     if (!agent) throw new Error('Agent not found');
     await host.assertShareOrigin(
       { localId: id, destinationOwner: owner },
@@ -462,11 +478,6 @@ export function createCoreAgentSharingModule(
     };
   }
 
-  /**
-   * CAN-10044 rule R8: each plugin named at the commit the host reports its
-   * copy was reviewed at. The pinned normalizer refuses a pin anywhere but on
-   * a GitHub marketplace's plugin.
-   */
   function pinnedPlugins(
     plugins: readonly CoreAgentSharingPinnedPluginRef[],
     revisions: Readonly<Record<string, string>> | undefined,
@@ -785,7 +796,6 @@ export function createCoreAgentSharingModule(
           }
           const state = await host.getContextState(context.signal);
           let detail = params.reviewedAgent;
-          // CAN-10044: the refs to install, pinned when the Cloud served pins.
           let installRefs: CoreAgentSharingPinnedPluginRef[] | undefined;
           if (!detail || state.enabled) {
             const pinned = await fetchPinnedSharedAgent(
@@ -823,8 +833,6 @@ export function createCoreAgentSharingModule(
           }
           const installMissing = params.installMissing === true;
           await host.assertBaseModel(detail.agent.baseModel, context.signal);
-          // Before resolvePluginRefs, which installs: a refused device MCP
-          // read then leaves nothing installed (CAN-10595).
           const mcpServerRefs =
             installMissing && detail.package
               ? await host.resolvePackageMcpRefs(detail.package, context.signal)
@@ -890,6 +898,7 @@ export function createCoreAgentSharingModule(
             const importToken = randomUUID();
             const pending: PendingPackageImport = {
               agentId: outcome.finalId,
+              remoteId: detail.id,
               existingBeforeImport: outcome.existingBeforeImport,
               resourceContextEnabled: state.enabled,
               expectedSubscriberClientInstanceId:
@@ -921,12 +930,6 @@ export function createCoreAgentSharingModule(
               if (pending.finalizedAgent) {
                 finalAgent = pending.finalizedAgent;
               } else if (installed.installedSkillNames.length > 0) {
-                // Every host port must finalize through
-                // `core.agentSharing.package.finalizeImport` inside its own
-                // install rollback boundary, so a finalization failure also
-                // removes the host's skills and receipts. Finalizing here,
-                // after the host committed, could not undo them: fail closed
-                // and roll back the store import instead.
                 throw new CanopyOperationError({
                   kind: 'internal',
                   code: 'core.agentSharing.unavailable',
@@ -942,24 +945,16 @@ export function createCoreAgentSharingModule(
                 pending.finalizedAgent !== undefined &&
                 !hostSettledWithFailure
               ) {
-                // Finalization already committed `agent-models.json` while
-                // Electron is still persisting (or just finished persisting)
-                // the package receipt. Preserve the finalized Agent and keep
-                // `importToken` alive until TTL so a failing receipt write on
-                // the host can still invoke `package.rollbackImport`.
                 retainTokenForHostSettlement = true;
               } else if (!pending.rolledBack) {
                 try {
                   await runPendingImportRollback(pending);
                 } catch {
-                  // Retain the token until TTL so a subsequent rollback retry
-                  // can still recover after a transient store failure.
                   retainTokenForHostSettlement = true;
                 }
               }
               throw installError;
             } finally {
-              // Bounded retention starts when the host install settles.
               pending.hostInstallActive = false;
               pending.expiresAtMs = Date.now() + PENDING_PACKAGE_IMPORT_TTL_MS;
               if (!retainTokenForHostSettlement) {
@@ -1114,11 +1109,9 @@ export function createCoreAgentSharingModule(
           });
           if (state.enabled) {
             const remoteId = agent?.importedFromRemoteId ?? agent?.remoteId;
-            await host.assertStoredAgentContext(
-              {
-                localId: params.agentModelId,
-                ...(remoteId !== undefined ? { remoteId } : {}),
-              },
+            await assertStoredAgent(
+              params.agentModelId,
+              remoteId,
               context.signal,
             );
           }
@@ -1227,9 +1220,6 @@ export function createCoreAgentSharingModule(
             },
             context.signal,
           );
-          // Retain `activeAnalyses` entry until TTL expiry or explicit
-          // `package.cancelAnalysis` so a failed publication (e.g., auth or
-          // permission error) can be retried cleanly without re-analyzing.
           return { ok: true, value: committed };
         } catch (error) {
           return {
@@ -1266,6 +1256,12 @@ export function createCoreAgentSharingModule(
           });
         }
         try {
+          if (pending.resourceContextEnabled)
+            await assertStoredAgent(
+              pending.agentId,
+              pending.remoteId,
+              context.signal,
+            );
           const finalized = await store.finalizePackagedImport({
             agentId: pending.agentId,
             installedSkillNames: params.installedSkillNames,
@@ -1335,8 +1331,10 @@ export function createCoreAgentSharingModule(
           hostBridge.subscribe(
             context.caller.clientInstanceId,
             (item) => sink.emit(item),
-            // Revision 2 (CAN-10044): this host reads plugin pins.
-            { readsPluginPins: params.pinnedPluginRefs === true },
+            {
+              readsPluginPins: params.pinnedPluginRefs === true,
+              bindsCheckedInstalls: params.checkedInstalls === true,
+            },
           ),
         ),
     },
@@ -1351,7 +1349,6 @@ export function createCoreAgentSharingModule(
       streams: CORE_AGENT_SHARING_STREAM_DEFINITIONS,
     },
     handlers,
-    // Revision 2: a host opts in to plugin pins (CAN-10044).
     schemaRevisions: CORE_AGENT_SHARING_SCHEMA_REVISIONS,
     services: [
       {
@@ -1369,5 +1366,5 @@ export function createCoreAgentSharingModule(
     ],
   });
 
-  return { module, handlers, store, hostBridge };
+  return { module, handlers, store, hostBridge, storedAccess };
 }

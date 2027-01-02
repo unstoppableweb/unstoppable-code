@@ -36,20 +36,10 @@ import {
 } from '../workflow-run-model';
 import { workflowRunStarterOf } from '../workflow-run-starter';
 
-/*
- * Cloud workflow runs in the shared run views (CAN-6326, plan CP-38): the
- * web core's execution and detail projection (CAN-6214) in the snake_case
- * shapes `PipelineRunRows` and `PipelineRunDetail` already draw, so a cloud
- * run renders and gates its controls exactly as a run on this computer does.
- * Desktop and web (CP-39) both read through these.
- */
-
-/** A cloud run's key in the Runs feed; never a local execution's. */
 export function cloudWorkflowRunKey(executionId: string): string {
   return `cloud-run:${executionId}`;
 }
 
-/** The run's active blockers, in the shared reason shape. */
 export function cloudRunStatusReasons(
   detail: WorkerPipelineExecutionDetail | undefined,
 ): readonly PipelineStatusReason[] {
@@ -59,10 +49,12 @@ export function cloudRunStatusReasons(
     code: reason.code,
     ...(reason.provider === undefined ? {} : { provider: reason.provider }),
     ...(reason.resetsAt === undefined ? {} : { resets_at: reason.resetsAt }),
+    ...(reason.accountScope === undefined
+      ? {}
+      : { account_scope: reason.accountScope }),
   }));
 }
 
-/** The run's own report: a report its whole run saved, or else a step's. */
 export function cloudRunReport(
   detail: WorkerPipelineExecutionDetail | undefined,
 ): WorkerPipelineArtifact | undefined {
@@ -105,18 +97,12 @@ function stepResults(
   );
 }
 
-/** The steps a logical job declares: its first physical run's. */
 function declaredSteps(
   job: WorkerPipelineJobDetail,
 ): readonly WorkerPipelineStepDetail[] {
   return job.variants[0]?.steps ?? [];
 }
 
-/**
- * The execution state the DAG bar and the rerun gate read. The detail says
- * only whether a plan's or task's text was kept for a rerun, not the text;
- * the gate asks no more than that, so a kept text reads as present.
- */
 export function cloudRunExecutionState(
   view: WorkerPipelineExecutionView,
 ): PipelineRunExecutionState | undefined {
@@ -182,7 +168,6 @@ export function cloudRunExecutionState(
   };
 }
 
-/** A step's statuses after which it starts no child. */
 const STEP_ENDED: ReadonlySet<string> = new Set([
   'success',
   'failure',
@@ -200,9 +185,6 @@ function detailStepOf(
     step_id: step.stepId,
     name: step.name,
     status: step.status,
-    // A child run this step started (CAN-6868), named once it was read. An
-    // ended step whose child was never read started none (its child was
-    // refused, so the id names no run) and shows no child row.
     ...(childId !== null &&
       (child !== undefined || !STEP_ENDED.has(step.status)) && {
         child: {
@@ -214,7 +196,6 @@ function detailStepOf(
   };
 }
 
-/** The checkpoints a resume may answer, in the shared pause form's shape. */
 export function cloudRunPendingPauses(
   detail: WorkerPipelineExecutionDetail | undefined,
 ): readonly PipelineRunDetailPauseCheckpoint[] {
@@ -243,10 +224,8 @@ export function cloudRunPendingPauses(
   }));
 }
 
-/** The job tree the shared detail draws: a matrix job lists its variants. */
 export function cloudRunDetailView(
   view: WorkerPipelineExecutionView,
-  /** The child runs its steps started, as the session last read them. */
   children: Readonly<Record<string, WorkerPipelineExecution>> = {},
 ): PipelineRunDetailView {
   const detailStep = (step: WorkerPipelineStepDetail): PipelineRunDetailStep =>
@@ -266,8 +245,6 @@ export function cloudRunDetailView(
           })),
         }
       : {
-          // A single job's one physical run has its own id, which its log
-          // reads name.
           job_id: job.variants[0]?.jobId ?? job.jobId,
           name: job.name,
           status: job.status,
@@ -282,18 +259,8 @@ export function cloudRunDetailView(
   };
 }
 
-/**
- * Whether a cloud run can be tried again in place. The web core refuses an
- * ended run's in-place retry, and matrix retries with it, until the run
- * supervisor can bring it back (CP-19); Start over is the retry until then.
- * In-place retry needs an ended run, so it is never offered yet.
- */
 export const CLOUD_RUN_RETRIES_IN_PLACE = false;
 
-/**
- * What a cloud run row can do, by the same gates a local run uses, less the
- * in-place retry the web core refuses (see `CLOUD_RUN_RETRIES_IN_PLACE`).
- */
 export function cloudRunActions(
   view: WorkerPipelineExecutionView,
 ): readonly WorkflowRunAction[] {
@@ -311,7 +278,6 @@ export function cloudRunActions(
   return actions;
 }
 
-/** Why a run stopped, or what it is waiting for, in one line. */
 function cloudRunRowDetail(
   view: WorkerPipelineExecutionView,
 ): string | undefined {
@@ -329,10 +295,6 @@ const time = (value: string | null): number | undefined => {
   return Number.isFinite(parsed) ? parsed : undefined;
 };
 
-/**
- * One cloud run as a Runs feed row. It ran in the cloud and, for now, in no
- * project: cloud runs start with No project only (CAN-6187).
- */
 export function cloudWorkflowRunRow(
   view: WorkerPipelineExecutionView,
 ): WorkflowPipelineRunRow {
@@ -360,18 +322,12 @@ export function cloudWorkflowRunRow(
   };
 }
 
-/** The cloud run a Runs feed row shows, or undefined for any other row. */
 export function cloudExecutionIdOfRow(row: WorkflowRunRow): string | undefined {
   return row.kind === 'pipeline' && row.location === 'cloud'
     ? row.summary.id
     : undefined;
 }
 
-/**
- * Whether a cloud run has its own Runs feed row: a child run is listed
- * under its parent's detail, as a local one is, and a hidden run was
- * dismissed.
- */
 export function isListedCloudRun(view: WorkerPipelineExecutionView): boolean {
   return (
     view.execution.parentExecutionId === null && view.detail?.hidden !== true

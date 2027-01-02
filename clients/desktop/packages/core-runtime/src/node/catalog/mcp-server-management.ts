@@ -34,8 +34,6 @@ async function managementCall<T>(run: () => Promise<T>): Promise<T> {
   try {
     return await run();
   } catch (error) {
-    // Account discovery can raise an mcpAccount-specific code. This family
-    // exposes only its own refusal code and generic transport errors.
     if (
       error instanceof CanopyOperationError &&
       (!error.payload.code ||
@@ -46,8 +44,6 @@ async function managementCall<T>(run: () => Promise<T>): Promise<T> {
   }
 }
 
-// Discovery alone cannot override a tools challenge or turn Reconnect into
-// a no-op. A keyed verification, on the other hand, tested the actual tools.
 function startLogin({ probe }: McpOAuthLogin): McpOAuthLoginResult {
   if (probe.kind === 'failed') return { status: 'failed' };
   if (probe.kind === 'verified')
@@ -59,7 +55,6 @@ function startLogin({ probe }: McpOAuthLogin): McpOAuthLoginResult {
     };
   if (probe.kind === 'open' && !probe.needsAuth && !probe.hasStoredToken)
     return { status: 'completed' };
-  // Main binds this single-use state to its presentation and credential lease.
   return { status: 'authorize', state: randomBytes(16).toString('base64url') };
 }
 
@@ -91,7 +86,6 @@ export function createMcpServerManagement(
       signal.throwIfAborted();
       const { authority, ownerMalformed, config } =
         normalizer.normalizeWorkspaceConfig(await manifests.read(projectId));
-      // Leave unreadable projects visible for manual choice, as the fill runner does.
       if (authority !== 'ok' || ownerMalformed) {
         projects.push({ projectId, unreadable: true, otherChoice: true });
         continue;

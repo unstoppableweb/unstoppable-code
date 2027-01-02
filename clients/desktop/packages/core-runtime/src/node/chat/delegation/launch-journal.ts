@@ -25,11 +25,9 @@ export type DelegationNativeReconciliation =
     };
 
 export interface DelegationLaunchPersistence {
-  /** Private per-run record, with a single host writer; resolve only after sync. */
   commit(record: DelegationLaunchRecord): Promise<void>;
 }
 
-/** Durable ordering seam. It never launches, resumes, or retries a provider. */
 export class DelegationLaunchJournal {
   private tail: Promise<void> = Promise.resolve();
   private constructor(
@@ -69,7 +67,6 @@ export class DelegationLaunchJournal {
     return this.record;
   }
 
-  /** Commit the paid-call boundary before touching the native runtime. */
   beforeStart(): Promise<boolean> {
     return this.serial(async () => {
       if (this.record.phase !== 'reserved') return false;
@@ -78,7 +75,6 @@ export class DelegationLaunchJournal {
     });
   }
 
-  /** Await this as soon as a native ID is returned or emitted. */
   identify(nativeSessionId: string): Promise<void> {
     return this.serial(async () => {
       if (
@@ -98,11 +94,6 @@ export class DelegationLaunchJournal {
     });
   }
 
-  /**
-   * Record that an identified run moved to a new native session mid-run (a
-   * capability reload re-seeds a Codex child on a fresh thread). Only an
-   * identified run can rebind; reconciliation then probes the latest identity.
-   */
   rebind(nativeSessionId: string): Promise<void> {
     return this.serial(async () => {
       if (!validId(nativeSessionId) || this.record.phase !== 'identified')
@@ -119,7 +110,6 @@ export class DelegationLaunchJournal {
     });
   }
 
-  /** Active leftovers must be stopped by their owning adapter, never respawned. */
   reconcile(
     probe: (
       record: DelegationLaunchRecord,

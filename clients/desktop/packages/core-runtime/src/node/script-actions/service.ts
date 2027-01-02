@@ -54,11 +54,8 @@ import {
 } from '../rename-replacing';
 
 export interface ScriptActionsCallOptions {
-  /** Request abort signal (lease expiry, disconnect, or caller cancel). */
   readonly signal?: AbortSignal;
-  /** Optional ISO-8601 absolute deadline from request metadata. */
   readonly deadlineAt?: string;
-  /** Validated terminal shell family resolved by the launching desktop host. */
   readonly shell?: ScriptTerminalShell;
 }
 
@@ -168,21 +165,12 @@ export class ScriptActionsError extends Error {
 }
 
 export interface ScriptActionCheckout {
-  /** The configured member that runs this checkout's actions. */
   repoId: string;
   repoName: string;
-  /** The physical checkout's identity, embedded in detected action ids. */
   checkoutId: string;
   root: string;
 }
 
-/**
- * Native handle-relative atomic writer (`confinedWriteAtomic`): creates the
- * temp file, writes, syncs and renames strictly relative to directory handles
- * opened under an identity-verified root, so a replaced parent directory can
- * never redirect a save. It never publishes after reporting cancellation or
- * deadline expiry.
- */
 export type ScriptActionsConfinedAtomicWrite = (
   rootAnchor: string,
   rootIdentity: string,
@@ -194,10 +182,8 @@ export type ScriptActionsConfinedAtomicWrite = (
   cancelFlag?: Uint8Array<SharedArrayBuffer>,
 ) => Promise<void>;
 
-/** Largest store either writer accepts; the native writer's cap matches it. */
 export const SCRIPT_ACTIONS_STORE_MAX_BYTES = 32 * 1024 * 1024;
 
-/** The module the two script-actions storage rows admit as their one writer. */
 const SCRIPT_ACTIONS_WRITER_MODULE =
   'packages/core-runtime/src/node/script-actions/service.ts';
 
@@ -236,32 +222,21 @@ function assertScriptActionsWriterAdmitted(
 }
 
 export interface ScriptActionsServicePorts {
-  /** Canonical app data root confining state reads and atomic saves. */
   dataRoot?: string;
-  /**
-   * Native identity-bound atomic writer under `dataRoot`. When present every
-   * save goes through it; the path-based writer is only for hosts without it.
-   */
   confinedWriteAtomic?: ScriptActionsConfinedAtomicWrite;
-  /** Optional diagnostic warning sink (e.g. once when falling back to path-based writes). */
   warn?: (message: string) => void;
-  /** Optional storage-ownership rows override for runtime admission checks (defaults to STORAGE_OWNERSHIP). */
   storageOwnership?: readonly StorageOwnershipRow[];
   workspacePath(projectId: string): string;
   aliasPath(): string;
   home(): string;
   shell(): ScriptTerminalShell;
   platform: ShortcutPlatform;
-  /** Optional directory sync after atomic rename. */
   flushDirectory?: (directory: string) => Promise<void>;
-  /** Optional state read metering hook. */
   meterRead?: <T>(
     read: (recordBytes: (bytes: number) => void) => Promise<T>,
   ) => Promise<T>;
-  /** Typed worker read ports for bounded repository and shell-alias scanning. */
   detectRepository: DetectRepositoryScriptsFn;
   detectAliases: DetectShellAliasesFn;
-  /** Must authorize workspace/worktree membership before projecting host paths. */
   resolve(context: ScriptActionsContext): Promise<ScriptActionCheckout[]>;
   resolveRepositorySources?(projectId: string): Promise<ScriptActionCheckout[]>;
   tracked(context: ScriptActionsContext): Promise<ScriptAction[]>;
@@ -446,14 +421,8 @@ async function saveState(
 
   options?.onPathBasedFallback?.();
 
-  // Path-based fallback for hosts without the native writer: component-walked
-  // `ensureContainedDirectory`, `lstat` link checks, exclusive 0600 temp files
-  // and bounded `renameReplacing` retries.
   const directory = dirname(file);
   const temp = `${file}.${randomUUID()}.tmp`;
-  // A failed rename never replaces the store, so until a rename resolves a
-  // cancellation or deadline (including during Windows retry backoff) stays
-  // typed instead of turning into a storage error.
   let published = false;
   try {
     await ensureContainedDirectory(dataRoot, directory);
@@ -511,13 +480,6 @@ function confinedWriteCode(error: unknown): string | undefined {
   return typeof error.code === 'string' ? error.code : undefined;
 }
 
-/**
- * Saves through the native identity-bound writer. Windows sharing violations
- * (EBUSY/EPERM/EACCES) retry with the same bounded backoff as
- * `renameReplacing`, re-checking cancellation, deadline and the target fence
- * before every attempt. The native writer never publishes after reporting
- * cancellation or expiry, so those stay typed.
- */
 async function saveStateConfined(
   dataRoot: string,
   file: string,
@@ -587,10 +549,6 @@ async function saveStateConfined(
         if (signal?.aborted) {
           onAbort();
         }
-        // Final synchronous fence inside the commit boundary: register the
-        // native cancel flag, verify call/target liveness, and dispatch the
-        // native writer (which re-checks cancelFlag right before rename) with
-        // no awaited work in between.
         assertCallActive(callOptions);
         options.beforeCommit?.();
         if (Atomics.load(cancelFlag, 0) !== 0) {
@@ -618,7 +576,6 @@ async function saveStateConfined(
           code === 'ERR_OPERATION_CANCELLED' ||
           code === 'ERR_DEADLINE_EXCEEDED'
         ) {
-          // Not published: surface the typed cancellation, target closure, or expiry.
           assertCallActive(callOptions);
           options.beforeCommit?.();
           throw error;
@@ -699,12 +656,6 @@ function reconcile(
 const contextKey = (context: ScriptActionsContext): string =>
   JSON.stringify([context.projectId, context.worktreeId]);
 
-/**
- * Single writer for script review metadata (`script-actions.json` and
- * `script-aliases.json`). All cross-file operations use the same serialized
- * queue. Review batches must target one store; callers split alias/workspace
- * submissions explicitly.
- */
 export class ScriptActionsService {
   private tail: Promise<unknown> = Promise.resolve();
   private readonly scans = new Map<string, Promise<ScriptActionsSnapshot>>();
@@ -737,9 +688,6 @@ export class ScriptActionsService {
     readonly root: string;
     readonly identity: string;
   } | null = null;
-  // Writer admission is evaluated once at construction because STORAGE_OWNERSHIP
-  // rows are static per build; re-evaluate on demand if rows ever become
-  // live-reloadable.
   private readonly admissionError: StorageWriteRefusedError | null;
   private readonly initialRootPin: Promise<void>;
   private warnedPathBasedFallback = false;
@@ -786,9 +734,7 @@ export class ScriptActionsService {
           identity: `${String(info.dev)}:${String(info.ino)}`,
         };
       }
-    } catch {
-      // Data root may not exist yet before the first save; pin it on first verified use.
-    }
+    } catch {}
   }
 
   private hasPinnedRoot(resolvedRoot: string): boolean {
@@ -898,9 +844,7 @@ export class ScriptActionsService {
                   this.ports.warn?.(
                     'Confined atomic writer unavailable; script-actions will use path-based atomic writes.',
                   );
-                } catch {
-                  // Best-effort diagnostic warning; never abort a state save.
-                }
+                } catch {}
               },
             }),
         ...(commitFence?.beforeCommit
@@ -1102,12 +1046,6 @@ export class ScriptActionsService {
     return this.rescanAt(context, callOptions);
   }
 
-  /**
-   * Rescans under `entryGeneration` when a multi-phase request (alias opt-in,
-   * review) captured the target generation at its entry, so a close that lands
-   * between phases fences every later phase instead of letting it run under
-   * the next generation.
-   */
   private rescanAt(
     context: ScriptActionsContext,
     callOptions?: ScriptActionsCallOptions,
@@ -1130,8 +1068,6 @@ export class ScriptActionsService {
     }
     const existing = this.scans.get(key);
     if (existing && callOptions?.shell === undefined) {
-      // A running scan may already have read sources that changed before this
-      // request. Only requests queued before scanning starts can share it.
       return this.activeScans.has(key)
         ? existing.then(() =>
             this.rescanAt(context, callOptions, entryGeneration),
@@ -1179,7 +1115,6 @@ export class ScriptActionsService {
         [...tracked, ...detected],
         complete,
       );
-      // Separate store commits: never report a mixed review as one atomic success.
       if (aliases.enabled) {
         const scan = await this.ports.detectAliases({
           home: this.ports.home(),
@@ -1368,7 +1303,6 @@ export class ScriptActionsService {
             row.reviewedRevision =
               request.decision === 'reset' ? null : row.action.revision;
           }
-          // Reapproving multiple retained bindings must not reactivate a duplicate chord.
           const chords = new Set<string>();
           for (const row of rows)
             if (
@@ -1614,8 +1548,6 @@ export class ScriptActionsService {
     operationId: string,
     shellOverride?: ScriptTerminalShell,
   ): Promise<ScriptActionsAddReceipt> {
-    // core.scriptActions.repositoryAdded asserts admission synchronously before
-    // scheduling this detached scan; keep this guard for direct service callers.
     if (this.admissionError !== null) {
       return Promise.reject(this.admissionError);
     }
@@ -1628,9 +1560,6 @@ export class ScriptActionsService {
     const shell = this.resolveShell(
       shellOverride ? { shell: shellOverride } : undefined,
     );
-    // Register the initial 'scanning' receipt synchronously before yielding so
-    // `core.scriptActions.repositoryAdded` never acknowledges prior to a
-    // queryable receipt existing on the daemon.
     const receipt: ScriptActionsAddReceipt = {
       projectId,
       worktreeId: null,
@@ -1695,7 +1624,6 @@ export class ScriptActionsService {
         'invalid_target',
         'Script action service is closed.',
       );
-    // Receipt reads must stay responsive while scans occupy the mutation queue.
     if (request.worktreeId !== undefined)
       await this.authorize({
         projectId: request.projectId,
@@ -1758,9 +1686,7 @@ export class ScriptActionsService {
           scheduleRescan();
         });
         slot.watchers.push(watcher);
-      } catch {
-        /* Missing directories recover on root rename events or explicit rescan. */
-      }
+      } catch {}
     }
   }
 
@@ -1784,10 +1710,6 @@ export class ScriptActionsService {
     this.cancelTargetCommits(key);
   }
 
-  /**
-   * Closes the target (fencing all queued/staged saves immediately) and drains
-   * any atomic commit/rename that had already started before acknowledging.
-   */
   public async closeTargetAndDrain(
     context: ScriptActionsContext,
   ): Promise<void> {

@@ -34,12 +34,6 @@ import {
   stripHttpEquivMetaTags,
 } from './shared-artifact-source-html';
 
-/**
- * Site-folder preparation for `worker.sharedArtifact.source.*` in `core-daemon`
- * (CAN-9907). Mirrors Electron main's `shared-artifacts/prepare-site.ts` with
- * identical bounds, inlining rules, and deterministic refusal ordering.
- */
-
 export const MAX_SHARED_ARTIFACT_SITE_FOLDER_ENTRIES = 2000;
 export const MAX_SHARED_ARTIFACT_SITE_FOLDER_DEPTH = 8;
 export const MAX_SHARED_ARTIFACT_SITE_ASSET_BYTES = 2 * 1024 * 1024;
@@ -153,13 +147,6 @@ export interface ResolvedSourceTarget {
 
 const MAX_SYMLINK_HOPS = 16;
 
-/**
- * Walks `relativePath` segment-by-segment from `confinedRoot` (already
- * canonical) using `lstat` and `readlink` BEFORE following any symlink.
- * Rejects Windows network/device targets (`\\server\share`, `\\?\`, `\\.\`,
- * `\??\`, `\GLOBALROOT\`) and symlink escapes (including intermediate
- * directories and chained symlinks) without traversing them.
- */
 async function resolveLinkAwareInsideRoot(
   confinedRoot: string,
   relativePath: string,
@@ -257,10 +244,6 @@ async function resolveLinkAwareInsideRoot(
   return { state: 'ok', path: current, stat: lastStat };
 }
 
-/**
- * Validates that a resolved target is a directory strictly inside its root
- * (never the root itself, never escaping via symlink).
- */
 export async function resolveDaemonWorkspaceFolder(
   target: ResolvedSourceTarget,
 ): Promise<ResolvedDaemonWorkspaceFolder> {
@@ -299,19 +282,12 @@ export async function resolveDaemonWorkspaceFolder(
   };
 }
 
-/** The folder's path inside its root with symlinks resolved, `/`-separated. */
 export function canonicalDaemonFolderRelativePath(
   folder: ResolvedDaemonWorkspaceFolder,
 ): string {
   return relative(folder.rootReal, folder.folderReal).split(sep).join('/');
 }
 
-/**
- * Confirms top-level `index.html` is a regular file strictly inside
- * `folderReal`, using link-aware `lstat`/`readlink` validation before
- * following anything so symlink escapes and Windows network/device targets
- * are refused without traversing them.
- */
 export async function requireDaemonFolderEntry(
   folder: ResolvedDaemonWorkspaceFolder,
   canonicalDataRoot: string,
@@ -353,8 +329,6 @@ export async function requireDaemonFolderEntry(
   }
   await opened.fileHandle.close();
 }
-
-// ---------------------------------------------------------------- the walk
 
 interface WalkEntry {
   readonly name: string;
@@ -419,8 +393,6 @@ function checkPagePaths(found: readonly string[]): string[] {
   }
   return paths.sort(compareCodeUnits);
 }
-
-// ------------------------------------------------------------ confined reads
 
 type ConfinedReadFailure = SharedArtifactSiteRefusalReason | 'tooLarge';
 
@@ -488,8 +460,6 @@ async function readConfined(
     await opened.fileHandle.close();
   }
 }
-
-// -------------------------------------------------------------- references
 
 function isRelativeReference(value: string): boolean {
   const trimmed = value.trim();
@@ -590,8 +560,6 @@ async function replaceAsync(
   return parts.join('');
 }
 
-// --------------------------------------------------------------------- CSS
-
 const CSS_STRING_OR_COMMENT =
   /("(?:[^"\\\n]|\\[\s\S])*"|'(?:[^'\\\n]|\\[\s\S])*')|\/\*[\s\S]*?(?:\*\/|$)/g;
 
@@ -674,8 +642,6 @@ async function inlineCss(
   });
 }
 
-// ----------------------------------------------------------------- scripts
-
 const STATIC_IMPORT_FROM =
   /(?:^|[^.\w$])(?:import|export)\b[^;'"`]*?\bfrom\s*(["'])([^"'\n]+)\1/g;
 const BARE_IMPORT = /(?:^|[^.\w$])import\s*(["'])([^"'\n]+)\1/g;
@@ -736,8 +702,6 @@ function escapeScript(text: string): string {
 function escapeStyle(text: string): string {
   return text.replace(/<\/style/gi, '<\\/style');
 }
-
-// ------------------------------------------------------------ tag scanning
 
 const TAG =
   /<!--[\s\S]*?(?:-->|$)|<(\/?)([a-zA-Z][a-zA-Z0-9-]*)((?:[^>"']|"[^"]*"|'[^']*')*)>/g;
@@ -1010,8 +974,6 @@ async function preparePage(
   return stripHttpEquivMetaTags(prepared);
 }
 
-// ------------------------------------------------------------------- entry
-
 export interface PreparedDaemonSiteArtifact {
   readonly kind: 'site';
   readonly mediaType: typeof SHARED_ARTIFACT_SITE_MEDIA_TYPE;
@@ -1020,9 +982,6 @@ export interface PreparedDaemonSiteArtifact {
   readonly entryPageHtml?: string;
 }
 
-/**
- * Prepares a confirmed folder as a deterministic `site` bundle.
- */
 export async function prepareDaemonWorkspaceFolder(
   folder: ResolvedDaemonWorkspaceFolder,
   canonicalDataRoot: string,

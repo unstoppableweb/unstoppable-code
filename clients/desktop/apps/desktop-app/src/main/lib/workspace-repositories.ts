@@ -12,7 +12,7 @@ import {
 } from '@canopy/core-runtime/node/w5/workspace-metadata/repositories';
 import type { W5WorkspaceCommandHost } from '@canopy/core-runtime/node/w5/workspace-metadata/ports';
 import type { WorkspaceRepoData } from '@canopy/desktop-shared/types';
-import { notifyScriptActionsRepositoryAdd } from '../services/script-actions-lifecycle';
+import { notifyScriptActionsRepositoryAdd } from '@canopy/core-runtime/node/workspace/script-actions-lifecycle';
 import { isGitRepo } from './git';
 import { getWorkspaceWorktreesRootDir } from './paths';
 import { afterW5Commit, type W5CommitOptions } from './w5-commit-scope';
@@ -32,7 +32,6 @@ export {
 } from '@canopy/core-runtime/node/w5/workspace-metadata/repositories';
 
 export interface WorkspaceRepositoryRemoveOutcome {
-  /** The removed repository, or `null` when the workspace did not have it. */
   removed: WorkspaceRepoData | null;
 }
 
@@ -50,10 +49,6 @@ const removeOutcomeSchema = z.object({
   removed: repositoryOutcomeSchema.nullable(),
 });
 
-/**
- * Repository folders of this workspace's worktree checkouts, so a new id
- * never names an existing checkout.
- */
 async function checkoutRepoIds(workspaceId: string): Promise<string[]> {
   const taken: string[] = [];
   const worktreesRoot = getWorkspaceWorktreesRootDir(workspaceId);
@@ -74,16 +69,10 @@ async function checkoutRepoIds(workspaceId: string): Promise<string[]> {
         }
       }
     }
-  } catch {
-    // The worktrees directory may not exist yet.
-  }
+  } catch {}
   return taken;
 }
 
-/**
- * The desktop's repository commands, under `host`'s decisions and receipts;
- * `admitManifestRead` checks the read inside the manifest write queue.
- */
 export function createDesktopWorkspaceRepositoryCommands(
   host: W5WorkspaceCommandHost<WorkspaceRepositoryCommandSource>,
   admitManifestRead?: WorkspaceRepositoryCommandHost['admitManifestRead'],
@@ -120,17 +109,6 @@ function workspaceRepositoryCommands(): WorkspaceRepositoryCommands {
   return commands;
 }
 
-/**
- * The typed in-process `core.workspace.repository.add` boundary (CAN-3819):
- * adds a Git repository to a multi-repo workspace, from the renderer's
- * project settings (`workspace:add-repo`), a temporary combine, a
- * shared-container fork, or the organization multi-repo sync putting back a
- * repository it could not remove. The core-runtime command decides it.
- * Source control is not changed here: a repository enters `canopy.json`
- * through `core.workspace.sourceChanges.apply`. Parent compositions carry
- * their own retry identity; `workspace:add-repo` reaches it through the
- * registered operation (W7a).
- */
 export async function addWorkspaceRepository(
   request: WorkspaceRepositoryAddRequest,
   commit?: W5CommitOptions,
@@ -138,16 +116,15 @@ export async function addWorkspaceRepository(
   return workspaceRepositoryCommands().add(request, commit);
 }
 
-/**
- * The typed in-process `core.workspace.repository.remove` boundary
- * (CAN-3819): removes one repository from a workspace's configuration, from
- * the renderer's project settings (`workspace:remove-repo`) or the
- * organization multi-repo sync undoing an add it could not sync. Worktree
- * checkouts are left for the user to clean up, as before.
- */
 export async function removeWorkspaceRepository(
   request: WorkspaceRepositoryRemoveRequest,
-  commit?: W5CommitOptions,
+  assertCanRemove?: () => void,
 ): Promise<WorkspaceRepositoryRemoveOutcome> {
-  return workspaceRepositoryCommands().remove(request, commit);
+  const removal = assertCanRemove
+    ? createDesktopWorkspaceRepositoryCommands(
+        desktopW5WorkspaceCommandHost<WorkspaceRepositoryCommandSource>(),
+        assertCanRemove,
+      )
+    : workspaceRepositoryCommands();
+  return removal.remove(request);
 }

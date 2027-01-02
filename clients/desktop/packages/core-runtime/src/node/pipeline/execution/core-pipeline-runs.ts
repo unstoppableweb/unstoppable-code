@@ -33,24 +33,15 @@ import {
   type PipelineExecutionWorker,
 } from './worker-pipelines';
 
-/** One pipeline run; its worker requests are its children. */
 export const CORE_PIPELINE_RUN_KIND = 'core.pipeline.run';
-/** A cancel of a run this process did not start, such as a resumed one. */
 export const CORE_PIPELINE_CANCEL_KIND = 'core.pipeline.cancel';
-/**
- * One recovery control (CAN-4141), receipted by its request id: a child of
- * the run it acts in, whose worker dispatch is its own child.
- */
 export const CORE_PIPELINE_CONTROL_KIND = 'core.pipeline.control';
-/** The startup orphan sweep or the shutdown checkpoint (CAN-4141). */
 export const CORE_PIPELINE_RECOVERY_KIND = 'core.pipeline.recovery';
 const WORKER_SWEEP = 'worker.pipeline.recovery.sweep';
 const WORKER_CHECKPOINT = 'worker.pipeline.recovery.checkpoint';
 const SYSTEM = 'local-desktop-runtime';
 const WORKER_START = 'worker.pipeline.execution.start';
-/** Whose receipts a sweep's or checkpoint's operation records. */
 const RECOVERY_RECEIPT_CALLER = 'core.pipeline.recovery';
-/** Whose receipts a control's own operation records. */
 const CONTROL_RECEIPT_CALLER = 'core.pipeline.control';
 
 function digest(value: unknown): string {
@@ -83,7 +74,6 @@ function isPlaneQualifiedCode(
   return /^(core|worker)\.[^.]+\..+$/.test(code);
 }
 
-/** A recorded failure as an error payload, keeping a plane-qualified code. */
 function toErrorPayload(failure: OperationFailure | null): CanopyErrorPayload {
   if (!failure) return OUTCOME_UNKNOWN;
   const { code, ...rest } = failure;
@@ -94,7 +84,6 @@ function toErrorPayload(failure: OperationFailure | null): CanopyErrorPayload {
 
 export interface CorePipelineStartRequest {
   params: WorkerPipelineExecutionStartParams;
-  /** What started the run: a client, a hook or an automation. */
   origin: OperationOrigin;
   owner: OperationOwner;
 }
@@ -114,7 +103,6 @@ export type CorePipelineRequestResult =
 interface AdmittedControl {
   controlId: string;
   runId: string;
-  /** The request id was seen before; its recorded control is replayed. */
   replayed: boolean;
 }
 
@@ -134,7 +122,6 @@ export type CorePipelineRecoveryResult<T> =
 
 export interface CorePipelineControlRequest {
   control: PipelineControlRequest;
-  /** Who asked: a client, a hook, an automation or a transient retry. */
   origin: OperationOrigin;
   owner: OperationOwner;
 }
@@ -144,7 +131,6 @@ export type CorePipelineControlResult =
       status: 'completed';
       operationId: string;
       outcome: WorkerPipelineControlOutcome;
-      /** The execution the control acted on; a start over's new one. */
       execution: WorkerPipelineExecution;
     }
   | {
@@ -153,7 +139,6 @@ export type CorePipelineControlResult =
       error: CanopyErrorPayload | null;
     };
 
-/** The execution a control runs: a start over runs a new one. */
 export function pipelineControlTarget(control: PipelineControlRequest): string {
   return control.operation === 'worker.pipeline.execution.retry' &&
     control.params.mode === 'from_start' &&
@@ -194,35 +179,14 @@ function requestResult(
     : { status: 'failed', operationId, error: toErrorPayload(child.error) };
 }
 
-/**
- * Core-side pipeline runs (CAN-4140). A run is a `core.pipeline.run`
- * operation recorded before anything starts. Its `worker.pipeline.execution.*`
- * requests are children dispatched to the local worker, each recorded with
- * its target and lease first (CAN-4132):
- *
- * - The run is `paused` while its execution waits and finishes with the
- *   execution's terminal status.
- * - Any client cancels it through `core.operation.cancel`; the cancellation
- *   is a worker cancel dispatched under the run.
- * - Runs are `lost` across a restart. The execution store keeps a paused
- *   execution resumable; the run record is never started again.
- */
 export class CorePipelineRuns {
-  /** Unfinished runs this process started, by execution id. */
   private readonly runs = new Map<string, string>();
-  /** The live subscription of each run whose execution is watched. */
   private readonly following = new Map<string, () => void>();
-  /** Runs recorded as paused. */
   private readonly paused = new Set<string>();
-  /** Starts in flight; a cancel waits for its run to exist. */
   private readonly starting = new Map<string, Promise<unknown>>();
-  /** Control admissions in flight by execution; one at a time each. */
   private readonly admitting = new Map<string, Promise<AdmittedControl>>();
-  /** Controls in flight under each run. */
   private readonly controlling = new Map<string, number>();
-  /** Runs a control recorded that have not run their execution yet. */
   private readonly idle = new Set<string>();
-  /** In-flight worker cancels by parent operation and mode; a repeat joins one. */
   private readonly cancels = new Map<
     string,
     Promise<CorePipelineRequestResult>
@@ -248,8 +212,6 @@ export class CorePipelineRuns {
         const { executionId } = operation.scope;
         if (operation.kind !== CORE_PIPELINE_RUN_KIND || !executionId)
           return Promise.resolve('cancelled');
-        // A run being cancelled takes no more children, so the worker cancel
-        // has its own operation; its reply finishes the run.
         void this.afterStart(executionId)
           .then(() =>
             this.cancelSeparately(executionId, request.requestedBy, 'finalize'),
@@ -260,10 +222,6 @@ export class CorePipelineRuns {
     });
   }
 
-  /**
-   * Record a run and start it on the local worker. `completed` once the
-   * worker has started the execution; the run itself stays unfinished.
-   */
   async start(
     request: CorePipelineStartRequest,
   ): Promise<CorePipelineRequestResult> {
@@ -278,7 +236,6 @@ export class CorePipelineRuns {
     }
   }
 
-  /** Resolves once any start of this execution has settled. */
   private async afterStart(executionId: string): Promise<void> {
     await this.starting.get(executionId)?.catch(() => undefined);
   }
@@ -341,14 +298,6 @@ export class CorePipelineRuns {
     return result;
   }
 
-  /**
-   * Run a recovery control (CAN-4141) on the local worker and resolve with
-   * its outcome. A control of an execution whose run this process holds is
-   * a child of that run; any other gets a new `core.pipeline.run`, which
-   * follows the execution once the control runs it and otherwise finishes
-   * with the control's outcome. The dispatch is keyed by the control's
-   * `requestId`, so an unanswered control is never sent twice.
-   */
   async control(
     request: CorePipelineControlRequest,
   ): Promise<CorePipelineControlResult> {
@@ -360,14 +309,6 @@ export class CorePipelineRuns {
     return this.dispatchControl(admitted, target, request);
   }
 
-  /**
-   * A control's own operation, receipted by its request id, and the run it
-   * acts in, counted as in flight before another control of the same
-   * execution may look. A request id seen before, in this process or an
-   * earlier one, returns its recorded control so the worker replays it;
-   * otherwise the control joins the execution's live run, or records a new
-   * run.
-   */
   private admitControl(
     target: string,
     request: CorePipelineControlRequest,
@@ -440,10 +381,6 @@ export class CorePipelineRuns {
     });
   }
 
-  /**
-   * A run a new one replaced while it was being cancelled: nothing follows
-   * its execution for it any more, so it finishes cancelled now.
-   */
   private retire(executionId: string, runId: string): void {
     this.following.get(executionId)?.();
     this.paused.delete(executionId);
@@ -451,10 +388,6 @@ export class CorePipelineRuns {
     void this.options.operations.finishOrRecord(runId, { status: 'cancelled' });
   }
 
-  /**
-   * Record a new run that follows an execution no run holds, unless it has
-   * ended: the reply may predate the end its own run already recorded.
-   */
   private async adopt(
     target: string,
     request: CorePipelineControlRequest,
@@ -481,12 +414,6 @@ export class CorePipelineRuns {
     this.follow(target);
   }
 
-  /**
-   * The startup orphan sweep through the local worker: a
-   * `core.pipeline.recovery` operation whose child pauses the executions a
-   * process left running when it exited. Their runs were `lost` with that
-   * process; they resume through a recovery control.
-   */
   async sweep(
     executionIds: readonly string[],
     requestId: string = randomUUID(),
@@ -503,10 +430,6 @@ export class CorePipelineRuns {
     return this.finishRecovery(recorded, reply.success ? reply.data : null);
   }
 
-  /**
-   * The shutdown checkpoint through the local worker: every live execution
-   * pauses so it can resume after the restart.
-   */
   async checkpoint(
     requestId: string = randomUUID(),
   ): Promise<
@@ -533,8 +456,6 @@ export class CorePipelineRuns {
     dispatched: LocalWorkerDispatchResult;
   }> {
     const { operations, localWorker } = this.options;
-    // Receipted by the request id, so a repeat replays the recorded sweep or
-    // checkpoint instead of running it again.
     const admitted = await operations.admit({
       kind: CORE_PIPELINE_RECOVERY_KIND,
       status: 'running',
@@ -602,7 +523,6 @@ export class CorePipelineRuns {
     return result;
   }
 
-  /** The unfinished run this process holds for an execution, if any. */
   private async liveRun(executionId: string): Promise<string | undefined> {
     const runId = this.runs.get(executionId);
     if (runId === undefined) return undefined;
@@ -658,10 +578,6 @@ export class CorePipelineRuns {
     if (result.status === 'completed' && result.outcome === 'started') {
       this.idle.delete(runId);
       this.afterControl(runId, target, null);
-      // A replay under an older run reports what that run started; only the
-      // run that holds the execution now follows it. When none does, as when
-      // a concurrent control already finished their shared run, a new run
-      // follows what this control started.
       const holder = this.runs.get(target);
       if (
         !replayed &&
@@ -677,8 +593,6 @@ export class CorePipelineRuns {
       else this.follow(target);
       return result;
     }
-    // A control that ran nothing may still end the execution, as cancelling
-    // its last paused matrix variant does.
     if (
       result.status === 'completed' &&
       !this.idle.has(runId) &&
@@ -698,10 +612,6 @@ export class CorePipelineRuns {
     return result;
   }
 
-  /**
-   * A control has settled. A run that only controls recorded, none of which
-   * ran its execution, finishes with the last one's outcome.
-   */
   private afterControl(
     runId: string,
     target: string,
@@ -719,26 +629,15 @@ export class CorePipelineRuns {
     void this.options.operations.finishOrRecord(runId, terminal);
   }
 
-  /**
-   * Watch a run's execution again after it resumed on a new handle. A
-   * no-op for executions this process did not start.
-   */
   reattach(executionId: string): void {
     if (this.runs.has(executionId)) this.follow(executionId);
   }
 
-  /**
-   * Cancel an execution and resolve with the worker's answer. The worker
-   * cancel of a run this process started is a child of that run; any other
-   * execution gets a `core.pipeline.cancel` operation of its own. A `drain`
-   * never settles a run that is still stopping; it fails instead.
-   */
   async cancel(
     executionId: string,
     requestedBy: string,
     mode: WorkerPipelineCancelMode = 'finalize',
   ): Promise<CorePipelineRequestResult> {
-    // A cancel that arrives while its run starts cancels the started run.
     await this.afterStart(executionId);
     const runId = this.runs.get(executionId);
     if (runId !== undefined) {
@@ -756,8 +655,6 @@ export class CorePipelineRuns {
             mode,
           );
         } catch (error) {
-          // The run finished or began cancelling after that read, so it
-          // takes no more children; cancel the execution on its own.
           const after = await this.options.operations.get(runId);
           if (
             !after ||
@@ -771,11 +668,6 @@ export class CorePipelineRuns {
     return this.cancelSeparately(executionId, requestedBy, mode);
   }
 
-  /**
-   * Finish a run from an execution that has ended, whether its handle
-   * reported it or a cancel reply did, as for a paused run whose handle has
-   * already settled.
-   */
   private settle(
     executionId: string,
     execution: WorkerPipelineExecution,
@@ -840,7 +732,6 @@ export class CorePipelineRuns {
     requestedBy: string,
     mode: WorkerPipelineCancelMode,
   ): Promise<CorePipelineRequestResult> {
-    // A finalize never joins a drain, which may end with the run still going.
     const key = `${parentOperationId}:${mode}`;
     const existing = this.cancels.get(key);
     if (existing) return existing;
@@ -862,7 +753,6 @@ export class CorePipelineRuns {
     return pending;
   }
 
-  /** Mirror the execution's pauses and terminal status onto its run. */
   private follow(executionId: string): void {
     const { operations, worker } = this.options;
     this.following.get(executionId)?.();
@@ -901,8 +791,6 @@ export class CorePipelineRuns {
       onOutput: () => undefined,
     });
     if (stop === null) {
-      // Not running here any more: record where it stopped. A paused run
-      // that resumes on a new handle is watched again through `reattach`.
       void worker
         .get(executionId)
         .then((execution) => {
@@ -916,8 +804,6 @@ export class CorePipelineRuns {
       return;
     }
     this.following.set(executionId, release);
-    // It may have paused or ended before the subscription; an event the
-    // subscription already saw is newer than this read.
     void worker
       .get(executionId)
       .then((execution) => {

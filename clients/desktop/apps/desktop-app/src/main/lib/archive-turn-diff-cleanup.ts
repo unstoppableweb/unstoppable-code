@@ -39,7 +39,6 @@ import { isWritableScope } from './read-only-scope';
 const TURN_DIFF_WARNING =
   'Failed to remove persisted turn diff tree refs for this worktree.';
 
-/** Classification only; execution also requires absent occupants and current repositories. */
 export function isCompletedTurnDiffCleanup(
   record: DestructiveRecoveryRecord,
 ): boolean {
@@ -77,7 +76,6 @@ type CleanupInspection =
   | { eligible: true; repositories: Repository[] }
   | { eligible: false; check: ArchiveCleanupCheck; error?: unknown };
 
-/** No historical Git authority: this repairs only the app-owned worktree-id namespace. */
 export async function inspectCompletedTurnDiffCleanup(
   operation: ArchiveJournalOperation,
   readReceipts: () => Promise<ArchiveRecoveryReceipt[]> = () =>
@@ -191,7 +189,6 @@ export async function inspectCompletedTurnDiffCleanup(
   }
 }
 
-/** Caller holds the workspace mutation queue and archive lock. Missing refs are success. */
 export async function finishCompletedTurnDiffCleanup(
   operation: ArchiveJournalOperation,
 ): Promise<void> {

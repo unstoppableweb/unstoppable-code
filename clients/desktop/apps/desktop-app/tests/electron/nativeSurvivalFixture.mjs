@@ -57,7 +57,6 @@ export async function launch(userDataDir, options = {}, beforeNavigation) {
   }
 }
 
-/** The daemon serving this data root, from its descriptor. */
 export function daemonPid(userDataDir) {
   const descriptor = path.join(
     realpathSync(userDataDir),
@@ -69,10 +68,6 @@ export function daemonPid(userDataDir) {
     : undefined;
 }
 
-/**
- * The E2E daemon's own shutdown receipt (`apps/core-daemon/src/main.ts`):
- * its pid, stop reason and phase statuses. Throws when it wrote none.
- */
 function daemonShutdownReceipt(userDataDir, pid) {
   const receipt = path.join(
     realpathSync(userDataDir),
@@ -93,7 +88,6 @@ export function isAlive(pid) {
   }
 }
 
-/** Stops a daemon the app left running, then removes the data roots. */
 export async function cleanup(userDataDir) {
   const pid = daemonPid(userDataDir);
   if (pid !== undefined && isAlive(pid)) {
@@ -123,7 +117,6 @@ export async function dispatch(window, name = PIPELINE_NAME) {
     await expect(runButton).toBeEnabled();
   }
   await runButton.click();
-  // The new run's card, not one an earlier run left in the list.
   let testId;
   await expect
     .poll(
@@ -143,8 +136,6 @@ export async function dispatch(window, name = PIPELINE_NAME) {
   };
 }
 
-// Production client TTL: 4 * 15s; idle grace: 30s. retainDaemon exempts only
-// harness cleanup. It acquires no lease or execution obligation.
 const LEASE_FREE_INTERVAL_MS = 95_000;
 
 async function mockControlPlaneQuery(endpoint) {
@@ -160,7 +151,6 @@ async function mockControlPlaneQuery(endpoint) {
       return await response.json();
     } catch (error) {
       const code = error?.cause?.code ?? error?.code;
-      // Retry only this test-side, read-only query, never provider traffic.
       if (
         attempt === 0 &&
         !signal.aborted &&
@@ -179,9 +169,6 @@ export async function mockState(endpoint, key) {
   return mockControlPlaneQuery(`${endpoint}?key=${encodeURIComponent(key)}`);
 }
 
-// Every inference request the mock serves while open, keyed by neither prompt
-// nor credential, so an unmarked request still reaches the fault assertions.
-// The mock refuses a second live journal; this worker's pid owns this one.
 async function inferenceJournal(method, name) {
   const response = await fetch(
     `${DEFAULT_MOCK_BASE_URL}/__mock/inference-journal${method === 'POST' ? '' : `?name=${encodeURIComponent(name)}`}`,
@@ -221,8 +208,6 @@ export async function waitingAt(key, name, execution) {
   await expect
     .poll(
       async () => {
-        // Return terminal failure immediately as an impossible barrier result.
-        // Waiting a minute hid launch/config errors behind a transport timeout.
         const state = await execution?.();
         if (
           state &&
@@ -252,8 +237,6 @@ export async function waitingAt(key, name, execution) {
 async function nativeFailureExecution(observer, userDataDir, executionId) {
   let diagnosticObserver;
   try {
-    // Failure can occur in the deliberately client-free interval. Attach only
-    // now; never keep a diagnostic lease alive during the lifetime proof.
     const current =
       observer ?? (diagnosticObserver = await openNativeObserver(userDataDir));
     return await current.client.query('worker.pipeline.execution.get', {
@@ -275,6 +258,46 @@ const MANAGED_ADVERSE_CASES = [
   'revoked',
   'disconnected',
 ];
+
+export const GATEWAY_MODES = [
+  'org-gateway',
+  'account-gateway',
+  'device-gateway',
+];
+export const GATEWAY_FAULTS = {
+  'org-gateway': ['key-rotated', 'key-rejected', 'endpoint-changed'],
+  'account-gateway': ['signed-out'],
+  'device-gateway': ['account-device-separation'],
+};
+const SAME_STEP_FAULTS = new Set(['key-rotated', 'endpoint-changed']);
+const SURVIVAL_GATEWAY_URL = 'https://survival-gateway.example.test';
+const MOVED_GATEWAY_URL = 'https://survival-gateway-moved.example.test';
+const ORG_GATEWAY_ID = 'c6997000-0000-4000-8000-000000000004';
+const PERSONAL_ORG_ID = 'c6997000-0000-4000-8000-000000000005';
+const PERSONAL_GATEWAY_ID = 'c6997000-0000-4000-8000-000000000006';
+const GATEWAY_MODELS = [
+  {
+    id: 'survival-gateway-claude',
+    gatewayId: 'anthropic/claude-sonnet-5.6',
+    label: 'Survival gateway Claude',
+    harness: 'claude',
+    contextWindow: 200_000,
+    supportedThinkingLevels: [],
+    toolSchemaProfile: 'standard',
+  },
+  {
+    id: 'survival-gateway-codex',
+    gatewayId: 'openai/gpt-6.1-terra',
+    label: 'Survival gateway Codex',
+    harness: 'codex',
+    contextWindow: 200_000,
+    supportedThinkingLevels: [],
+    toolSchemaProfile: 'standard',
+  },
+];
+function gatewayModel(provider) {
+  return GATEWAY_MODELS.find((entry) => entry.harness === provider);
+}
 
 const packageModels = JSON.parse(
   readFileSync(new URL('../../../../package.json', import.meta.url), 'utf8'),
@@ -323,16 +346,132 @@ function managedCloud(model, overrides = {}) {
   };
 }
 
-// Account probes the desktop's own sign-in makes (measured locally).
+function gatewayCloud(
+  mode,
+  model,
+  { baseUrl = SURVIVAL_GATEWAY_URL, ...overrides } = {},
+) {
+  const route = (organizationId, gatewayId, enforced) => ({
+    kind: 'model-gateway',
+    ...(mode === 'account-gateway' && { organizationId }),
+    gatewayId,
+    baseUrl,
+    models: GATEWAY_MODELS,
+    enforced,
+    promptCachePassthrough: true,
+  });
+  if (mode === 'org-gateway') {
+    const slug = GATEWAY_MODELS.find((entry) => entry.id === model).gatewayId;
+    return managedCloud(model, {
+      enforcedSettings: [
+        {
+          organizationId: MANAGED_ORG_ID,
+          organizationName: 'Survival organization',
+          policies: [
+            {
+              kind: 'model-policy',
+              blockedModelIds: [],
+              reviewedModelIds: [model, `${model}@${MANAGED_ORG_ID}`, slug],
+            },
+            route(MANAGED_ORG_ID, ORG_GATEWAY_ID, true),
+          ],
+        },
+      ],
+      ...overrides,
+    });
+  }
+  const personal = route(PERSONAL_ORG_ID, PERSONAL_GATEWAY_ID, false);
+  return managedCloud(model, {
+    extraCapabilities: [],
+    organizations: [],
+    enforcedSettings: [],
+    orgBillingStates: [],
+    orgSpendableById: {},
+    personalOrganizationId: PERSONAL_ORG_ID,
+    ...(mode === 'account-gateway' && {
+      personalModelGateway: personal,
+      personalModelGateways: [personal],
+      personalModelGatewayConfig: {
+        organizationId: PERSONAL_ORG_ID,
+        enabled: true,
+        baseUrl,
+      },
+    }),
+    ...overrides,
+  });
+}
+
+async function saveGatewayKey(window, mode, apiKey, publicIsolated) {
+  if (mode === 'device-gateway') {
+    const saved = publicIsolated(
+      await window.evaluate(
+        async ({ baseUrl, models, apiKey: key }) => {
+          const { organizationId } = await window.api.localModelGateway.read();
+          const update = await window.api.localModelGateway.update({
+            expectedOrganizationId: organizationId,
+            expectedRevision: 'absent',
+            baseUrl,
+            enabled: true,
+            models,
+          });
+          const connect = await window.api.localModelGateway.connect({
+            expectedOrganizationId: organizationId,
+            baseUrl,
+            apiKey: key,
+          });
+          return { organizationId, update, connect };
+        },
+        { baseUrl: SURVIVAL_GATEWAY_URL, models: GATEWAY_MODELS, apiKey },
+      ),
+    );
+    expect(saved.update.ok, JSON.stringify(saved)).toBe(true);
+    expect(saved.connect.value?.status, JSON.stringify(saved)).toBe(
+      'connected',
+    );
+    return saved.organizationId;
+  }
+  const [organizationId, gatewayId] =
+    mode === 'org-gateway'
+      ? [MANAGED_ORG_ID, ORG_GATEWAY_ID]
+      : [PERSONAL_ORG_ID, PERSONAL_GATEWAY_ID];
+  let last;
+  await expect
+    .poll(
+      async () => {
+        last = publicIsolated(
+          await window.evaluate(
+            (input) => window.api.saveModelGatewayCredential(input),
+            {
+              organizationId,
+              baseUrl: SURVIVAL_GATEWAY_URL,
+              apiKey,
+              gatewayId,
+            },
+          ),
+        );
+        return last.valid === true;
+      },
+      {
+        timeout: 30_000,
+        intervals: [1000],
+        message: `gateway key save: ${JSON.stringify(last)}`,
+      },
+    )
+    .toBe(true);
+  return organizationId;
+}
+
+function gatewayMarker(userDataDir) {
+  const file = path.join(userDataDir, 'model-gateway-marker.json');
+  if (!existsSync(file)) return null;
+  const { updatedAt: _stamp, ...marker } = JSON.parse(
+    readFileSync(file, 'utf8'),
+  );
+  return marker;
+}
+
 const DESKTOP_SIGN_IN_PROBES = 2;
 
-/**
- * Signs the desktop in with `cloudKey` through its real account API and
- * checks every public reply for fixture keys. Only a save the desktop's own
- * startup account refresh superseded is retried; any other failure,
- * including a key in a reply, ends the case. `beforeAttempt` runs before
- * each try.
- */
 async function signInDesktop(window, cloudKey, publicIsolated, beforeAttempt) {
   for (let attempt = 1; ; attempt++) {
     await beforeAttempt?.();
@@ -356,7 +495,6 @@ async function signInDesktop(window, cloudKey, publicIsolated, beforeAttempt) {
       )
     )
       continue;
-    // As connectMockCloudAccount checks, on this one save.
     expect(result.status, result.status?.error).toMatchObject({
       authenticated: true,
     });
@@ -378,13 +516,6 @@ async function signInDesktop(window, cloudKey, publicIsolated, beforeAttempt) {
   }
 }
 
-/**
- * Signs the desktop in with a new key, then waits for one account probe more
- * than the desktop's own sign-in makes: the daemon verifies a provisioned
- * credential with a probe, so this lets the custody write settle before the
- * desktop quits. The mock cannot tell the two processes apart, so this is a
- * settle wait, not proof; the post-quit outcome is the evidence.
- */
 async function signInThenAwaitDaemonProbe(window, cloudKey, publicIsolated) {
   const probes = async () =>
     (await mockControlPlaneQuery(`activity/${encodeURIComponent(cloudKey)}`))
@@ -409,10 +540,6 @@ async function signInThenAwaitDaemonProbe(window, cloudKey, publicIsolated) {
   return { connected, probes: { before, afterSignIn, total } };
 }
 
-/**
- * Signs the desktop in to the managed account and selects its organization,
- * so its org-owned worktree is listed.
- */
 async function signInManagedDesktop(window, cloudKey, publicIsolated) {
   await signInDesktop(window, cloudKey, publicIsolated);
   await expect
@@ -435,29 +562,32 @@ async function signInManagedDesktop(window, cloudKey, publicIsolated) {
   );
 }
 
+function isOrgOwned(mode) {
+  return ['governed-native', 'ai-credits', 'org-gateway'].includes(mode);
+}
+
 export function nativeFixture(
   provider,
   withResources = false,
   mode = 'native',
   adverseConditions = MANAGED_ADVERSE_CASES,
 ) {
-  // Vendor config/read and the daemon use physical paths. In particular,
-  // macOS /var is an alias of /private/var, not a distinct profile scope.
   const userDataDir = realpathSync(
     mkdtempSync(path.join(os.tmpdir(), 'c6996-native-')),
   );
   const seeded = seedDemoWorkspaces({ userDataDir, apps: ['ts-pnpm-vite'] });
   const home = path.join(userDataDir, 'native-home');
   mkdirSync(home, { recursive: true });
-  const model =
-    provider === 'claude'
+  const model = GATEWAY_MODES.includes(mode)
+    ? gatewayModel(provider).id
+    : provider === 'claude'
       ? 'sonnet'
       : mode === 'native'
         ? 'gpt-6-sol'
         : 'gpt-6.1-terra';
   const key = `Canopy-C6996${provider}${path.basename(userDataDir).replaceAll('-', '')}`;
   const name = `${mode === 'native' ? 'Native' : mode} ${provider} survival`;
-  if (mode !== 'native') {
+  if (isOrgOwned(mode)) {
     const workspaceFile = path.join(
       userDataDir,
       'workspaces',
@@ -478,8 +608,6 @@ export function nativeFixture(
         },
       }),
     );
-    // The dispatch can target the current task or no project; bind both to
-    // the organization whose membership the adverse case removes.
     writeFileSync(
       path.join(userDataDir, 'pipeline-local-metadata.json'),
       JSON.stringify({
@@ -629,9 +757,6 @@ export function nativeFixture(
           '        uses: builtin/agent-prompt',
           '        with:',
           `          model: ${withResources ? 'worker' : model}`,
-          // dangerous_all is mocked-E2E-only: it offers Claude's native Skill
-          // listing. Scripted calls are Ledger-only, with no shell. Survival
-          // admission/blockers do not read the preset value (native-survival.ts:129).
           ...(withResources
             ? [
                 `          permission_preset: ${provider === 'claude' ? 'dangerous_all' : 'read_only'}`,
@@ -647,9 +772,6 @@ export function nativeFixture(
 }
 
 export function nativeLaunchEnvironment(home, key) {
-  // This fixture models a clean native profile, not the coding agent's own
-  // provider connection. Empty values suppress inheritance without changing
-  // the production admission allowlist. launchCanopy supplies isolated roots.
   const environment = Object.fromEntries(
     Object.keys(process.env)
       .filter((name) =>
@@ -663,15 +785,12 @@ export function nativeLaunchEnvironment(home, key) {
     ...environment,
     HOME: home,
     CANOPY_MOCK_API_KEY: key,
-    // E2E starts with enabled-but-unavailable flag defaults (Ledger off).
-    // This case needs an actual open Ledger session before owner loss.
     CANOPY_E2E_CLIENT_FEATURE_FLAGS: JSON.stringify({
       'canopy-ledger-enabled': true,
     }),
   };
 }
 
-/** Inspect only this fixture daemon's descendants, never another test's env. */
 function assertManagedChildIsolation(
   pid,
   provider,
@@ -694,7 +813,6 @@ function assertManagedChildIsolation(
     expect(descendants.size, 'live owned children').toBeGreaterThan(0);
   let providerSeen = false;
   for (const child of descendants) {
-    // Cooperative exits may race the census. A still-live provider is required.
     if (!isAlive(child)) continue;
     let command;
     try {
@@ -723,6 +841,8 @@ function assertManagedFileIsolation(userDataDir, keys, sinks, executionId) {
   let files = 0;
   let auditFiles = 0;
   let attributedAuditRecords = 0;
+  const needles = keys.map((key) => Buffer.from(key));
+  const leaks = new Set();
   function scan(directory, audit = false) {
     let entries;
     try {
@@ -739,7 +859,6 @@ function assertManagedFileIsolation(userDataDir, keys, sinks, executionId) {
         try {
           body = readFileSync(file);
         } catch (error) {
-          // Live provider session files and SQLite sidecars can disappear.
           if (error.code === 'ENOENT' && !audit) continue;
           throw error;
         }
@@ -755,24 +874,26 @@ function assertManagedFileIsolation(userDataDir, keys, sinks, executionId) {
               attributedAuditRecords++;
           }
         }
-        for (const key of keys)
-          expect(
-            body.includes(Buffer.from(key)),
-            `upstream key in ${path.relative(userDataDir, file)}`,
-          ).toBe(false);
+        for (const needle of needles)
+          if (body.includes(needle))
+            leaks.add(path.relative(userDataDir, file));
       }
     }
   }
-  for (const folder of [
-    'logs',
-    'pipeline-executions',
-    'native-home',
-    'provider-state',
-    'runtime',
-  ])
-    scan(path.join(userDataDir, folder));
-  for (const [sink, directory] of Object.entries(sinks))
-    scan(directory, sink === 'audit');
+  try {
+    for (const folder of [
+      'logs',
+      'pipeline-executions',
+      'native-home',
+      'provider-state',
+      'runtime',
+    ])
+      scan(path.join(userDataDir, folder));
+    for (const [sink, directory] of Object.entries(sinks))
+      scan(directory, sink === 'audit');
+  } finally {
+    expect([...leaks], 'files holding an upstream key').toEqual([]);
+  }
   expect(auditFiles, 'persisted audit files inspected').toBeGreaterThan(0);
   expect(
     attributedAuditRecords,
@@ -793,7 +914,6 @@ function isSessionTitleRequest(request) {
       : Array.isArray(system)
         ? system.map((block) => block.text ?? '').join('\n')
         : '';
-  // The SDK title helper echoes the workflow tag; match the mock's fingerprint.
   return /You are naming a coding session/i.test(text);
 }
 
@@ -801,26 +921,38 @@ export async function runNativeSurvivalBatch(
   { mode, provider, adverseConditions, qualifyLease },
   testInfo,
 ) {
-  // One account fault per case: no post-quit writer restores custody after
-  // one (CAN-10189), and combined faults could mask each other.
   expect(adverseConditions.length).toBeLessThanOrEqual(1);
+  const gateway = GATEWAY_MODES.includes(mode);
+  const withResources = !gateway;
   const { userDataDir, home, key, name, model } = nativeFixture(
     provider,
-    true,
+    withResources,
     mode,
     adverseConditions,
   );
-  const managed = mode !== 'native';
+  const managed = mode === 'governed-native' || mode === 'ai-credits';
   const credits = mode === 'ai-credits';
-  // The account key is intentionally not the prompt/transport scenario key.
-  // A child seeing `key` says nothing about account-key isolation.
-  // `fault` is the key a reopened desktop switches to for a fault case.
+  const custodied = managed || gateway;
+  const orgOwned = isOrgOwned(mode);
+  const signedIn = custodied && mode !== 'device-gateway';
+  const gatewaySlug = gateway ? gatewayModel(provider).gatewayId : undefined;
   const cloudLabels = ['initial', 'replacement', 'fault'];
-  const cloudKeys = managed
+  const cloudKeys = custodied
     ? cloudLabels.map((label) => `csk_${path.basename(userDataDir)}_${label}`)
     : [];
+  const gatewayLabels = ['gateway-initial', 'gateway-rotated'];
+  const gatewayKeys = gateway
+    ? gatewayLabels.map(
+        (label) => `sk-gw-${path.basename(userDataDir)}-${label}`,
+      )
+    : [];
+  const secrets = [...cloudKeys, ...gatewayKeys];
+  const accountCloud = (overrides) =>
+    gateway
+      ? gatewayCloud(mode, model, overrides)
+      : managedCloud(model, overrides);
   const publicIsolated = (value) => {
-    for (const secret of cloudKeys)
+    for (const secret of secrets)
       expect(
         JSON.stringify(value).includes(secret),
         'upstream key in a public result/event',
@@ -869,17 +1001,18 @@ export async function runNativeSurvivalBatch(
       arch: process.arch,
     });
     evidence.artifact = manifest;
-    if (managed) {
-      // Any other spec's model traffic would land in this run's journal.
+    if (custodied) {
       expect(
         testInfo.config.workers,
         'inference-journal specs run on one worker (the survival lane)',
       ).toBe(1);
       for (const [index, cloudKey] of cloudKeys.entries())
         await registerScenario(DEFAULT_MOCK_BASE_URL, cloudKey, {
-          cloud: managedCloud(model, {
-            credentialLabel: cloudLabels[index],
-          }),
+          cloud: accountCloud({ credentialLabel: cloudLabels[index] }),
+        });
+      for (const [index, gatewayKey] of gatewayKeys.entries())
+        await registerScenario(DEFAULT_MOCK_BASE_URL, gatewayKey, {
+          gatewayCredential: { label: gatewayLabels[index] },
         });
       await inferenceJournal('POST', key);
     }
@@ -888,12 +1021,12 @@ export async function runNativeSurvivalBatch(
       llm: {
         steps: [{ text: 'UNEXPECTED-REQUEST-TAG', stopReason: 'end_turn' }],
         captureRequestBodies: true,
-        captureBrokerAuthentication: managed,
-        // Claude appends Agent instructions to system; Codex's production
-        // buildCodexPrompt prepends them to the user task instead.
-        [provider === 'claude' ? 'requiredSystemText' : 'requiredUserText']: [
-          'You are now a user defined agent with these additional instructions: Keep accurate notes while continuing the workflow.',
-        ],
+        captureBrokerAuthentication: custodied,
+        ...(withResources && {
+          [provider === 'claude' ? 'requiredSystemText' : 'requiredUserText']: [
+            'You are now a user defined agent with these additional instructions: Keep accurate notes while continuing the workflow.',
+          ],
+        }),
         openAiStepCursor: 'completed-scenario-tool-calls',
         stepsByRequestTag: {
           before: {
@@ -910,26 +1043,50 @@ export async function runNativeSurvivalBatch(
               { text: 'BEFORE-FINISHED' },
             ],
           },
-          after: {
-            waitFor: 'finish',
-            barrierTimeoutMs: 300_000,
-            text: 'AFTER-FINISHED',
-          },
+          after: signedIn
+            ? {
+                stepId: 'ledger-next-step-turns',
+                attempts: [
+                  { toolCalls: [ledgerCall('ledger-next-step')] },
+                  {
+                    waitFor: 'finish',
+                    barrierTimeoutMs: 300_000,
+                    text: 'AFTER-FINISHED',
+                  },
+                ],
+              }
+            : {
+                waitFor: 'finish',
+                barrierTimeoutMs: 300_000,
+                text: 'AFTER-FINISHED',
+              },
           cancel: {
             waitFor: 'cancel',
             barrierTimeoutMs: 300_000,
             text: 'MUST-NOT-FINISH',
           },
-          ...(managed
+          ...(custodied
             ? Object.fromEntries(
                 adverseConditions.flatMap((condition) => [
                   [
                     `before-${condition}`,
-                    {
-                      waitFor: condition,
-                      barrierTimeoutMs: 600_000,
-                      text: 'FIRST-STEP-FINISHED',
-                    },
+                    SAME_STEP_FAULTS.has(condition)
+                      ? {
+                          stepId: `${condition}-turns`,
+                          attempts: [
+                            {
+                              waitFor: condition,
+                              barrierTimeoutMs: 600_000,
+                              toolCalls: [ledgerCall(`ledger-${condition}`)],
+                            },
+                            { text: 'FIRST-STEP-FINISHED' },
+                          ],
+                        }
+                      : {
+                          waitFor: condition,
+                          barrierTimeoutMs: 600_000,
+                          text: 'FIRST-STEP-FINISHED',
+                        },
                   ],
                   [`after-${condition}`, { text: 'ADVERSE-STEP-EXECUTED' }],
                 ]),
@@ -941,22 +1098,22 @@ export async function runNativeSurvivalBatch(
             key: `ledger-declarations-${requestTag}`,
             requestTag,
             scope: 'tools',
-            // Codex declares Ledger inside functions.exec's description,
-            // not as a top-level tool name. Inspect the current catalog.
             text: tool,
           })),
-          ...['before', 'after'].flatMap((requestTag) => [
-            {
-              key: `agent-instructions-${requestTag}`,
-              requestTag,
-              text: 'Keep accurate notes while continuing the workflow.',
-            },
-            {
-              key: `agent-resource-${requestTag}`,
-              requestTag,
-              text: 'Preserve the native survival notes resource.',
-            },
-          ]),
+          ...(withResources ? ['before', 'after'] : []).flatMap(
+            (requestTag) => [
+              {
+                key: `agent-instructions-${requestTag}`,
+                requestTag,
+                text: 'Keep accurate notes while continuing the workflow.',
+              },
+              {
+                key: `agent-resource-${requestTag}`,
+                requestTag,
+                text: 'Preserve the native survival notes resource.',
+              },
+            ],
+          ),
           {
             key: 'ledger-open',
             lastMessageContaining: 'ledger-before-quit',
@@ -967,6 +1124,11 @@ export async function runNativeSurvivalBatch(
             lastMessageContaining: 'ledger-after-quit',
             text: 'ledger_runtime_unavailable',
           },
+          {
+            key: 'ledger-reopened',
+            lastMessageContaining: 'ledger-next-step',
+            text: 'entries',
+          },
         ],
       },
     });
@@ -974,25 +1136,36 @@ export async function runNativeSurvivalBatch(
       retainDaemon: true,
       env: {
         ...nativeLaunchEnvironment(home, key),
-        ...(managed && {
+        ...(custodied && {
           CANOPY_E2E_DAEMON_CLOUD_ACCOUNT: '1',
           CANOPY_E2E_CLOUD_BASE_URL: DEFAULT_MOCK_BASE_URL,
         }),
-        // Do not let Codex's native mock provider replace the daemon broker.
-        ...(credits && { CANOPY_E2E_CODEX_REAL_ROUTING: '1' }),
+        ...((credits || gateway) && { CANOPY_E2E_CODEX_REAL_ROUTING: '1' }),
       },
     };
     const first = await launch(
       userDataDir,
       options,
-      managed
+      custodied
         ? async (window) => {
-            await connectMockCloudAccount(window, cloudKeys[0], {
-              expectedAccount: {
-                account: { id: 'managed-survival-account' },
-              },
-            });
-            evidence.desktopAccountConnected = true;
+            if (signedIn) {
+              await connectMockCloudAccount(window, cloudKeys[0], {
+                expectedAccount: {
+                  account: { id: 'managed-survival-account' },
+                },
+              });
+              evidence.desktopAccountConnected = true;
+            }
+            if (gateway) {
+              evidence.gatewayOrganizationId = await saveGatewayKey(
+                window,
+                mode,
+                gatewayKeys[0],
+                publicIsolated,
+              );
+              evidence.gatewayKeySaved = 'gateway-initial';
+            }
+            if (!orgOwned) return;
             await expect
               .poll(
                 async () => {
@@ -1021,10 +1194,9 @@ export async function runNativeSurvivalBatch(
         : undefined,
     );
     electronApp = first.electronApp;
-    // Playwright's process() is the retained-process launcher, not Electron.
     const electronPid = await electronApp.evaluate(() => process.pid);
     evidence.electronPid = electronPid;
-    if (managed) {
+    if (custodied) {
       const receiptPath = path.join(
         userDataDir,
         'runtime/e2e-cloud-composition.json',
@@ -1067,7 +1239,7 @@ export async function runNativeSurvivalBatch(
     evidence.ownerDependency = admitted.execution.survival?.blockers;
     evidence.workOwner = admitted.execution.owner;
     expect(admitted.execution.owner).toBe(
-      managed ? `org:${MANAGED_ORG_ID}` : 'personal',
+      orgOwned ? `org:${MANAGED_ORG_ID}` : 'personal',
     );
     expect(
       admitted.execution.survival?.disposition,
@@ -1079,18 +1251,17 @@ export async function runNativeSurvivalBatch(
         detail: true,
       });
     await waitingAt(key, 'quit', finishState);
-    // Reaching this response requires the real pre-quit Ledger attempt and
-    // tools, not a test-side store read or injected owner reply.
     const activity = await mockControlPlaneQuery(
       `activity/${encodeURIComponent(key)}`,
     );
     evidence.preQuitActivity = activity;
     expect(activity.activity?.['llmObserved:ledger-open']).toBeGreaterThan(0);
-    // Positive control for the same declaration probe used after quit.
     expect(
       activity.activity?.['llmObserved:ledger-declarations-before'],
     ).toBeGreaterThan(0);
-    for (const fact of ['agent-instructions', 'agent-resource'])
+    for (const fact of withResources
+      ? ['agent-instructions', 'agent-resource']
+      : [])
       expect(
         activity.activity?.[`llmObserved:${fact}-before`],
         fact,
@@ -1111,6 +1282,23 @@ export async function runNativeSurvivalBatch(
       evidence.preQuitBrokerCredential = 'initial';
       evidence.preQuitInferenceRequests = beforeRequests.length;
     }
+    if (gateway) {
+      const beforeRequests = (await mockState('requests', key)).requests.filter(
+        (request) =>
+          request.tag === 'before' && !isSessionTitleRequest(request),
+      );
+      expect(
+        beforeRequests.length,
+        'pre-quit inference reached the gateway',
+      ).toBeGreaterThan(0);
+      for (const request of beforeRequests) {
+        expect(request.brokerAuthenticated).toBe(false);
+        expect(request.fixtureCredentialLabel).toBe('gateway-initial');
+        expect(request.model).toBe(gatewaySlug);
+      }
+      evidence.preQuitGatewayCredential = 'gateway-initial';
+      evidence.preQuitInferenceRequests = beforeRequests.length;
+    }
     const cancel = await dispatch(first.window, `${name} cancel`);
     await waitingAt(key, 'cancel', () =>
       observer.client.query('worker.pipeline.execution.get', {
@@ -1119,27 +1307,7 @@ export async function runNativeSurvivalBatch(
       }),
     );
     const adverseRuns = new Map();
-    // This is the optional desktop Advisor, not the daemon run status.
-    // Keep its failure reason in the evidence before the app quits.
-    evidence.workflowAdvisors = await first.window.evaluate(
-      async (executionIds) =>
-        Promise.all(
-          executionIds.map(async (executionId) => {
-            const result =
-              await window.pipelines.getAdvisorSnapshot(executionId);
-            const snapshot = result.success ? result.data : null;
-            return {
-              executionId,
-              readSucceeded: result.success,
-              status: snapshot?.status,
-              model: snapshot?.model,
-              lastError: snapshot?.lastError?.message,
-            };
-          }),
-        ),
-      [finish.executionId, cancel.executionId],
-    );
-    if (managed) {
+    if (custodied) {
       for (const condition of adverseConditions) {
         const run = await dispatch(first.window, `${name} ${condition}`);
         adverseRuns.set(condition, run);
@@ -1149,7 +1317,7 @@ export async function runNativeSurvivalBatch(
           }),
         );
         expect(admittedAdverse.execution.owner, condition).toBe(
-          `org:${MANAGED_ORG_ID}`,
+          orgOwned ? `org:${MANAGED_ORG_ID}` : 'personal',
         );
         evidence.adverseOwners ??= {};
         evidence.adverseOwners[condition] = admittedAdverse.execution.owner;
@@ -1163,7 +1331,7 @@ export async function runNativeSurvivalBatch(
       evidence.childrenBeforeQuit = assertManagedChildIsolation(
         observer.identity.pid,
         provider,
-        cloudKeys,
+        secrets,
       );
     }
     expect(evidence.build).toBeTruthy();
@@ -1175,7 +1343,7 @@ export async function runNativeSurvivalBatch(
       evidence.ownerDependency =
         before.execution.survival?.blockers ?? 'no assessment';
       expect(before.execution.owner).toBe(
-        managed ? `org:${MANAGED_ORG_ID}` : 'personal',
+        orgOwned ? `org:${MANAGED_ORG_ID}` : 'personal',
       );
       expect(
         before.execution.survival?.disposition,
@@ -1183,16 +1351,28 @@ export async function runNativeSurvivalBatch(
       ).toBe('continues');
       expect(before.execution.survival.routes).toEqual(
         expect.arrayContaining([
-          expect.objectContaining({
-            harness: provider,
-            selection: model,
-            requestModel: model,
-            runtimeModel: credits ? expect.any(String) : model,
-            effectiveRoute: credits ? 'ai-credits' : 'native',
-            authentication: 'vendor-profile',
-          }),
+          expect.objectContaining(
+            gateway
+              ? {
+                  harness: provider,
+                  selection: model,
+                  requestModel: `${model}@${evidence.gatewayOrganizationId}`,
+                  runtimeModel: gatewaySlug,
+                  effectiveRoute: 'gateway',
+                  authentication: 'vendor-profile',
+                }
+              : {
+                  harness: provider,
+                  selection: model,
+                  requestModel: model,
+                  runtimeModel: credits ? expect.any(String) : model,
+                  effectiveRoute: credits ? 'ai-credits' : 'native',
+                  authentication: 'vendor-profile',
+                },
+          ),
         ]),
       );
+      if (custodied) publicIsolated(before);
       if (managed) {
         expect(before.execution.survival.epochs).toContainEqual(
           expect.objectContaining({ authority: 'cloud-account-credential' }),
@@ -1200,20 +1380,16 @@ export async function runNativeSurvivalBatch(
         expect(before.execution.survival.credentialFamilies).not.toContain(
           'cloud-account',
         );
-        publicIsolated(before);
       }
       evidence.admittedRoutes ??= {};
       evidence.admittedRoutes[executionId] = before.execution.survival.routes;
     }
     Object.assign(evidence, {
-      effectiveRoute: credits ? 'ai-credits' : 'native',
+      effectiveRoute: credits ? 'ai-credits' : gateway ? 'gateway' : 'native',
       authentication: 'vendor-profile',
       ownerDependency: 'none',
     });
     if (managed && !qualifyLease) {
-      // CAN-10189 (CAN-7703 option A): only the launching desktop's proven
-      // peer writes custody (CAN-6997), so the account refresh and the key
-      // replacement happen here, before quit, while every model turn is held.
       await registerScenario(DEFAULT_MOCK_BASE_URL, cloudKeys[0], {
         cloud: managedCloud(model, {
           credentialLabel: 'initial',
@@ -1231,8 +1407,6 @@ export async function runNativeSurvivalBatch(
       expect(refreshed.accountProbeApplied).toBe(true);
       expect(refreshed.account?.name).toBe('Refreshed by the desktop');
       evidence.refreshWithDesktop = 'applied';
-      // A new credential is a sign-in change, which the desktop provisions
-      // into custody. AI Credits then bill the post-quit step with it.
       evidence.replacementProbes = (
         await signInThenAwaitDaemonProbe(
           first.window,
@@ -1259,7 +1433,6 @@ export async function runNativeSurvivalBatch(
     const quitAt = Date.now();
     evidence.quitAt = new Date(quitAt).toISOString();
     if (qualifyLease) {
-      // PID/time only: no socket, observer or lease in this entire interval.
       await expect
         .poll(
           () => {
@@ -1272,7 +1445,6 @@ export async function runNativeSurvivalBatch(
       evidence.leaseFreeMs = Date.now() - quitAt;
     }
     if (managed && credits && qualifyLease) {
-      // Only billing requests made by the next post-lease step count.
       const activity = await mockControlPlaneQuery(
         `activity/${encodeURIComponent(cloudKeys[0])}`,
       );
@@ -1287,11 +1459,25 @@ export async function runNativeSurvivalBatch(
     expect(lostActivity.activity?.['llmObserved:ledger-lost']).toBeGreaterThan(
       0,
     );
-    expect(
-      lostActivity.activity?.['llmObserved:ledger-declarations-after'] ?? 0,
-      'New post-quit steps must not offer Ledger, including inside code-mode descriptions',
-    ).toBe(0);
-    for (const fact of ['agent-instructions', 'agent-resource'])
+    const offeredAfterQuit =
+      lostActivity.activity?.['llmObserved:ledger-declarations-after'] ?? 0;
+    if (signedIn) {
+      expect(
+        offeredAfterQuit,
+        'New post-quit steps must offer the Ledger that core-daemon serves',
+      ).toBeGreaterThan(0);
+      expect(
+        lostActivity.activity?.['llmObserved:ledger-reopened'],
+        'A new post-quit step must read Ledger entries without the app',
+      ).toBeGreaterThan(0);
+    } else
+      expect(
+        offeredAfterQuit,
+        'New post-quit steps must not offer Ledger without an account, including inside code-mode descriptions',
+      ).toBe(0);
+    for (const fact of withResources
+      ? ['agent-instructions', 'agent-resource']
+      : [])
       expect(
         lostActivity.activity?.[`llmObserved:${fact}-after`],
         `post-quit ${fact}`,
@@ -1310,8 +1496,11 @@ export async function runNativeSurvivalBatch(
         );
         expect(request.brokerAuthenticated).toBe(credits);
       }
-      // Claude's native CLI expands its managed selector on the wire.
-      if (credits)
+      if (gateway) {
+        expect(request.fixtureCredentialLabel).toBe('gateway-initial');
+        expect(request.brokerAuthenticated).toBe(false);
+        expect(request.model).toBe(gatewaySlug);
+      } else if (credits)
         expect(request.model).toBe(
           evidence.admittedRoutes[finish.executionId][0].runtimeModel,
         );
@@ -1319,8 +1508,6 @@ export async function runNativeSurvivalBatch(
         expect(request.model).toMatch(/^(?:sonnet|claude-sonnet-)/);
       else expect(request.model).toBe(model);
     }
-    // Fast form of the no-client proof: the post-quit step ran with neither
-    // Electron nor any observer attached, and the same daemon kept the run.
     expect(isAlive(identity.pid), JSON.stringify(evidence)).toBe(true);
     evidence.noClientPostQuitMs = Date.now() - noClientSince;
     if (managed && credits && qualifyLease) {
@@ -1335,6 +1522,31 @@ export async function runNativeSurvivalBatch(
     }
     observer = await openNativeObserver(userDataDir);
     expect(observer.identity).toEqual(identity);
+    if (gateway) {
+      evidence.childrenAfterQuit = assertManagedChildIsolation(
+        identity.pid,
+        provider,
+        secrets,
+      );
+      for (const cloudKey of cloudKeys)
+        expect(
+          (
+            await mockControlPlaneQuery(
+              `activity/${encodeURIComponent(cloudKey)}`,
+            )
+          ).activity?.managedProxyAuthenticated ?? 0,
+        ).toBe(0);
+      for (const request of await inferenceJournalRequests(key)) {
+        const where = `gateway ${request.helper ? `${request.helper} ` : ''}request #${request.index} tagged ${request.tag ?? 'none'}`;
+        expect(cloudLabels, where).not.toContain(
+          request.fixtureCredentialLabel,
+        );
+        expect(request.brokerAuthenticated, where).toBe(false);
+        if (request.tag !== null)
+          expect(request.fixtureCredentialLabel, where).toBe('gateway-initial');
+      }
+      evidence.availabilityWhileAbsent = 'gateway custody; no credits traffic';
+    }
     if (managed) {
       evidence.childrenAfterQuit = assertManagedChildIsolation(
         identity.pid,
@@ -1361,7 +1573,6 @@ export async function runNativeSurvivalBatch(
       } else {
         for (const response of [activity, initialActivity])
           expect(response.activity?.managedProxyAuthenticated ?? 0).toBe(0);
-        // Unmarked requests too: no account key reaches any model request.
         for (const request of await inferenceJournalRequests(key)) {
           const where = `native ${request.helper ? `${request.helper} ` : ''}request #${request.index} tagged ${request.tag ?? 'none'}`;
           expect(request.fixtureCredentialLabel, where).toBe(null);
@@ -1440,6 +1651,229 @@ export async function runNativeSurvivalBatch(
         { timeout: 60_000 },
       )
       .toEqual({ status: 'cancelled', steps: ['cancelled'] });
+    if (gateway) {
+      evidence.adverse = {};
+      for (const [condition, run] of adverseRuns) {
+        evidence.adverseExecutionId = run.executionId;
+        const state = () =>
+          observer.client.query('worker.pipeline.execution.get', {
+            executionId: run.executionId,
+            detail: true,
+          });
+        await waitingAt(key, condition, state);
+        const beforeFault = publicIsolated(await state());
+        expect(beforeFault.execution.status, condition).toBe('running');
+        expect(beforeFault.execution.survival?.disposition, condition).toBe(
+          'continues',
+        );
+        const heldTurn = (await mockState('requests', key)).requests.filter(
+          (request) =>
+            request.tag === `before-${condition}` &&
+            !isSessionTitleRequest(request),
+        );
+        expect(heldTurn.length, `${condition}: in-flight turn`).toBeGreaterThan(
+          0,
+        );
+        for (const request of heldTurn) {
+          expect(request.brokerAuthenticated, condition).toBe(false);
+          expect(request.fixtureCredentialLabel, condition).toBe(
+            'gateway-initial',
+          );
+        }
+        const faultBaseline = (await inferenceJournalRequests(key)).length;
+        const markerBeforeFault = gatewayMarker(userDataDir);
+        evidence.markerBeforeFault = markerBeforeFault;
+        if (condition === 'key-rejected') {
+          await registerScenario(DEFAULT_MOCK_BASE_URL, gatewayKeys[0], {
+            gatewayCredential: { label: 'gateway-initial', rejected: true },
+          });
+        } else {
+          if (condition === 'endpoint-changed')
+            await registerScenario(DEFAULT_MOCK_BASE_URL, cloudKeys[2], {
+              cloud: accountCloud({
+                credentialLabel: 'fault',
+                baseUrl: MOVED_GATEWAY_URL,
+              }),
+            });
+          const reopened = await launch(userDataDir, options);
+          electronApp = reopened.electronApp;
+          const reopenedPid = await electronApp.evaluate(() => process.pid);
+          expect(daemonPid(userDataDir), 'reopened on the same daemon').toBe(
+            identity.pid,
+          );
+          if (condition === 'key-rotated') {
+            await saveGatewayKey(
+              reopened.window,
+              mode,
+              gatewayKeys[1],
+              publicIsolated,
+            );
+            evidence.gatewayKeySaved = 'gateway-rotated';
+          } else if (condition === 'endpoint-changed') {
+            const switched = await signInThenAwaitDaemonProbe(
+              reopened.window,
+              cloudKeys[2],
+              publicIsolated,
+            );
+            evidence.faultProbes = switched.probes;
+            expect(switched.connected.account.enforcedSettings).toEqual([
+              expect.objectContaining({
+                organizationId: MANAGED_ORG_ID,
+                policies: expect.arrayContaining([
+                  expect.objectContaining({
+                    kind: 'model-gateway',
+                    baseUrl: MOVED_GATEWAY_URL,
+                  }),
+                ]),
+              }),
+            ]);
+          } else if (condition === 'signed-out') {
+            const account = publicIsolated(
+              await reopened.window.evaluate(() =>
+                window.api.disconnectCanopyCloudAccount(),
+              ),
+            );
+            expect(account.hasApiKey, condition).toBe(false);
+          } else {
+            evidence.faultProbes = (
+              await signInThenAwaitDaemonProbe(
+                reopened.window,
+                cloudKeys[2],
+                publicIsolated,
+              )
+            ).probes;
+          }
+          await closeCanopy(electronApp, userDataDir, {
+            keepUserData: true,
+            retainDaemon: true,
+          });
+          electronApp = undefined;
+          await expect
+            .poll(() => isAlive(reopenedPid), { timeout: 15_000 })
+            .toBe(false);
+          evidence.adverseThroughDesktop = 'applied, desktop quit';
+        }
+        const markerAfterFault = gatewayMarker(userDataDir);
+        evidence.markerAfterFault = markerAfterFault;
+        if (condition === 'endpoint-changed')
+          for (const marker of [markerBeforeFault, markerAfterFault])
+            expect(JSON.stringify(marker ?? {}), condition).not.toMatch(
+              /survival-gateway/,
+            );
+        if (
+          condition === 'signed-out' ||
+          condition === 'account-device-separation'
+        )
+          expect(markerAfterFault, condition).not.toEqual(markerBeforeFault);
+        evidence.childrenAfterFault = assertManagedChildIsolation(
+          identity.pid,
+          provider,
+          secrets,
+          { requireProvider: false },
+        );
+        await releaseMockBarrier(key, condition);
+        const rotated = condition === 'key-rotated';
+        let result;
+        await expect
+          .poll(
+            async () => {
+              result = publicIsolated(await state());
+              return result.execution.status;
+            },
+            {
+              timeout: 60_000,
+              message: `${mode} ${condition}: no step on a gateway route it no longer holds`,
+            },
+          )
+          .toBe(rotated ? 'success' : 'paused');
+        evidence.adverse[condition] = result.execution.status;
+        const postFault = (await inferenceJournalRequests(key)).filter(
+          (request) => request.index >= faultBaseline,
+        );
+        evidence.adversePostFaultRequests ??= {};
+        evidence.adversePostFaultRequests[condition] = postFault.map(
+          (request) => ({
+            index: request.index,
+            tag: request.tag,
+            sessionTitle: request.helper === 'session-title',
+            brokerAuthenticated: request.brokerAuthenticated,
+            fixtureCredentialLabel: request.fixtureCredentialLabel,
+          }),
+        );
+        if (rotated) {
+          const tags = new Set(postFault.map((request) => request.tag));
+          expect([...tags], condition).toEqual(
+            expect.arrayContaining([
+              `before-${condition}`,
+              `after-${condition}`,
+            ]),
+          );
+          for (const request of postFault) {
+            const where = `${condition}: request #${request.index} tagged ${request.tag ?? 'none'}`;
+            expect(request.brokerAuthenticated, where).toBe(false);
+            if (request.tag !== null)
+              expect(request.fixtureCredentialLabel, where).toBe(
+                'gateway-rotated',
+              );
+          }
+          const nextStep = (await mockState('requests', key)).requests.filter(
+            (request) =>
+              request.tag === `after-${condition}` &&
+              !isSessionTitleRequest(request),
+          );
+          expect(nextStep, condition).toHaveLength(1);
+          continue;
+        }
+        expect(
+          evidence.adversePostFaultRequests[condition],
+          `${condition}: no inference request after the fault`,
+        ).toEqual([]);
+        expect(result.execution.survival?.disposition, condition).toBe(
+          'pauses',
+        );
+        const blockers = result.execution.survival.blockers.map(
+          (blocker) => blocker.code,
+        );
+        evidence.adverseBlockers ??= {};
+        evidence.adverseBlockers[condition] = blockers;
+        evidence.adversePause = {
+          blockers: result.execution.survival.blockers,
+          statusReasons: result.detail.statusReasons,
+          steps: result.detail.jobs.flatMap((job) =>
+            job.variants.flatMap((variant) =>
+              variant.steps.map(({ stepId, status, error }) => ({
+                stepId,
+                status,
+                error,
+              })),
+            ),
+          ),
+        };
+        if (['key-rejected', 'endpoint-changed'].includes(condition))
+          expect(blockers, condition).toEqual(['gateway']);
+        else {
+          expect(blockers.length, condition).toBeGreaterThan(0);
+          for (const code of blockers)
+            expect(['gateway', 'setup-lease'], condition).toContain(code);
+        }
+        await observer.client.instruction(
+          'worker.pipeline.execution.cancel',
+          { executionId: run.executionId, mode: 'finalize' },
+          { metadata: { idempotencyKey: `settle-${run.executionId}` } },
+        );
+        await expect
+          .poll(
+            () =>
+              observer.client
+                .query('worker.pipeline.execution.get', {
+                  executionId: run.executionId,
+                })
+                .then((r) => r.execution.status),
+            { timeout: 60_000 },
+          )
+          .toBe('cancelled');
+      }
+    }
     if (managed) {
       evidence.adverse = {};
       for (const [condition, run] of adverseRuns) {
@@ -1455,8 +1889,6 @@ export async function runNativeSurvivalBatch(
         expect(beforeFault.execution.survival?.disposition, condition).toBe(
           'continues',
         );
-        // The held turn was dispatched before the key replacement, so it
-        // carries the initial credential on the run's own route.
         const preFaultRequests = (await mockState('requests', key)).requests;
         const heldTurn = preFaultRequests.filter(
           (request) =>
@@ -1490,12 +1922,6 @@ export async function runNativeSurvivalBatch(
                 : condition === 'revoked'
                   ? { accountHttpStatus: 401 }
                   : {};
-        // CAN-10189 (CAN-7703 option A): no client writes custody after quit.
-        // The daemon reads the AI Credits balance itself, so exhaustion stays
-        // on the current key. Policy and membership live in custody: the
-        // reopened desktop switches to a key whose account carries them, and
-        // the replacement stays healthy. Revocation and disconnect act on
-        // the desktop's current key.
         const faultBaseline = (await inferenceJournalRequests(key)).length;
         const viaFaultKey =
           condition === 'unknown-policy' || condition === 'organization-loss';
@@ -1510,9 +1936,6 @@ export async function runNativeSurvivalBatch(
           },
         );
         if (condition !== 'exhausted') {
-          // A reopened desktop takes the daemon over as its peer (CAN-6986),
-          // carries the change through its own account path, and quits again
-          // before the held step is released.
           const reopened = await launch(userDataDir, options);
           electronApp = reopened.electronApp;
           const reopenedPid = await electronApp.evaluate(() => process.pid);
@@ -1527,7 +1950,6 @@ export async function runNativeSurvivalBatch(
             );
             expect(account.hasApiKey, condition).toBe(false);
           } else if (condition === 'revoked') {
-            // The desktop's 401 marks its session rejected, which it relays.
             const account = publicIsolated(
               await reopened.window.evaluate(() =>
                 window.api.refreshCanopyCloudEnforcedSettings(),
@@ -1541,14 +1963,12 @@ export async function runNativeSurvivalBatch(
               publicIsolated,
             );
             evidence.faultProbes = switched.probes;
-            // The desktop received the named fault before it quits.
             if (condition === 'organization-loss')
               expect(switched.connected.account.organizations).toEqual([]);
             else
               expect(switched.connected.account.enforcedSettings).toEqual([
                 expect.objectContaining({
                   organizationId: MANAGED_ORG_ID,
-                  // An unknown policy normalizes to nothing reviewed.
                   policies: [
                     expect.objectContaining({
                       kind: 'model-policy',
@@ -1568,9 +1988,6 @@ export async function runNativeSurvivalBatch(
             .toBe(false);
           evidence.adverseThroughDesktop = 'applied, desktop quit';
         }
-        // Children still alive with the faulted account current hold no key.
-        // A fault may already have checkpointed the run and stopped its
-        // provider, so none has to be alive here.
         evidence.childrenAfterFault = assertManagedChildIsolation(
           identity.pid,
           provider,
@@ -1621,17 +2038,12 @@ export async function runNativeSurvivalBatch(
           const blockers = result.execution.survival.blockers.map(
             (blocker) => blocker.code,
           );
-          // Active broker revocation and a denied next-step owner answer
-          // reach different checkpoints; neither is a generic owner loss.
           expect(blockers.length, condition).toBeGreaterThan(0);
           for (const code of blockers)
             expect(['ai-credits', 'setup-lease'], condition).toContain(code);
           evidence.adverseBlockers ??= {};
           evidence.adverseBlockers[condition] = blockers;
           if (condition === 'exhausted') {
-            // The daemon itself read the depleted balance. Registering the
-            // depleted scenario reset its counters, so any read counted now
-            // was of the depleted balance.
             const balanceReads =
               (
                 await mockControlPlaneQuery(
@@ -1659,9 +2071,6 @@ export async function runNativeSurvivalBatch(
             )
             .toBe('cancelled');
         }
-        // Every model request since the fault, on any tag or none (including a
-        // retry of the in-flight turn), keeps the run's route; a credits
-        // request must carry a credential the fault left current.
         const postFault = (await inferenceJournalRequests(key)).filter(
           (request) => request.index >= faultBaseline,
         );
@@ -1693,7 +2102,6 @@ export async function runNativeSurvivalBatch(
             credits ? currentCredential : null,
           );
         }
-        // Mock only: custody keeps the fault (one condition per case).
         await registerScenario(DEFAULT_MOCK_BASE_URL, cloudKeys[1], {
           cloud: managedCloud(model, { credentialLabel: 'replacement' }),
         });
@@ -1703,8 +2111,6 @@ export async function runNativeSurvivalBatch(
     observer = undefined;
     let expectedStopReasons = ['idle'];
     if (qualifyLease) {
-      // No harness kill may stand in for releasing the execution obligations.
-      // retainDaemon exempts cleanup only; terminal runs must permit idle exit.
       await expect
         .poll(() => isAlive(identity.pid), {
           timeout: LEASE_FREE_INTERVAL_MS + 15_000,
@@ -1713,9 +2119,6 @@ export async function runNativeSurvivalBatch(
         .toBe(false);
       evidence.cleanup = 'natural idle shutdown';
     } else {
-      // Preserve the durable-reopen proof without another production idle wait.
-      // A daemon already gone was not stopped here, so it must have idled.
-      // One that idles out as the signal lands keeps its idle reason.
       if (isAlive(identity.pid)) {
         process.kill(identity.pid, 'SIGTERM');
         expectedStopReasons = ['signal SIGTERM', 'idle'];
@@ -1728,8 +2131,6 @@ export async function runNativeSurvivalBatch(
         .toBe(false);
       evidence.cleanup = 'explicit teardown after non-lease check';
     }
-    // The exited PID proves only an exit; the daemon's own receipt proves
-    // why it stopped and that every shutdown phase completed.
     evidence.daemonShutdown = daemonShutdownReceipt(userDataDir, identity.pid);
     expect(evidence.daemonShutdown.pid).toBe(identity.pid);
     expect(
@@ -1740,15 +2141,19 @@ export async function runNativeSurvivalBatch(
     for (const phase of evidence.daemonShutdown.phases)
       expect(phase.status, `shutdown phase ${phase.id}`).toBe('completed');
     evidence.phase = 'read mock requests before reopen';
-    const requestCountBeforeReopen = (await mockState('requests', key)).requests
-      .length;
+    const requestsBeforeReopen = (await mockState('requests', key)).requests;
+    const requestCountBeforeReopen = requestsBeforeReopen.length;
+    expect(
+      requestsBeforeReopen
+        .filter(isSessionTitleRequest)
+        .map(({ index, tag }) => ({ index, tag })),
+      'session title requests',
+    ).toEqual([]);
     evidence.phase = 'reopen desktop';
-    // A fault case left the desktop signed out, rejected or on the faulted
-    // key; sign in to the healthy replacement to list the org's worktree.
     const second = await launch(
       userDataDir,
       { env: options.env },
-      managed && adverseConditions.length > 0
+      orgOwned && custodied && adverseConditions.length > 0
         ? (window) => signInManagedDesktop(window, cloudKeys[1], publicIsolated)
         : undefined,
     );
@@ -1785,7 +2190,7 @@ export async function runNativeSurvivalBatch(
       publicIsolated(recovered);
       expect(recovered.execution.status).toBe(status);
     }
-    if (managed) {
+    if (custodied) {
       const publicAccount = await second.window.evaluate(() =>
         window.api.loadCanopyCloudAccount(),
       );
@@ -1795,7 +2200,9 @@ export async function runNativeSurvivalBatch(
           runsSection.getByTestId(`pipeline-run-card-${run.executionId}`),
         ).toHaveAttribute(
           'data-run-status',
-          condition === 'exhausted' && !credits ? 'success' : 'cancelled',
+          (condition === 'exhausted' && !credits) || condition === 'key-rotated'
+            ? 'success'
+            : 'cancelled',
           { timeout: 30_000 },
         );
     }
@@ -1817,7 +2224,7 @@ export async function runNativeSurvivalBatch(
         (request) => request.tag === 'after',
       ),
     ).toHaveLength(afterRequests.length);
-    if (managed) {
+    if (custodied) {
       const sinks = await second.electronApp.evaluate(async () => {
         const flush = Reflect.get(
           globalThis,
@@ -1829,7 +2236,7 @@ export async function runNativeSurvivalBatch(
       });
       evidence.isolationFiles = assertManagedFileIsolation(
         userDataDir,
-        cloudKeys,
+        secrets,
         sinks,
         finish.executionId,
       );
@@ -1838,13 +2245,13 @@ export async function runNativeSurvivalBatch(
       'finish success; separate run durably cancelled; reopened without duplicate';
   } catch (error) {
     evidence.error = error instanceof Error ? error.message : String(error);
-    for (const secret of cloudKeys)
+    for (const secret of secrets)
       evidence.error = evidence.error.replaceAll(
         secret,
-        '[redacted fixture account key]',
+        '[redacted fixture key]',
       );
     evidence.mockRequests = await mockState('requests', key).catch(String);
-    if (managed) {
+    if (custodied) {
       evidence.inferenceJournal =
         await inferenceJournalRequests(key).catch(String);
       evidence.mockCloudActivity = {};
@@ -1868,7 +2275,6 @@ export async function runNativeSurvivalBatch(
       { cause: error },
     );
   } finally {
-    // Attempt every cleanup, but never replace the original test failure.
     const cleanups = [
       ['streamCleanupError', () => stream?.close()],
       ['observerCleanupError', () => observer?.close()],
@@ -1887,10 +2293,13 @@ export async function runNativeSurvivalBatch(
         },
       ],
       ['mockCleanupError', () => clearScenario(DEFAULT_MOCK_BASE_URL, key)],
-      ['journalCleanupError', () => managed && inferenceJournal('DELETE', key)],
-      ...cloudKeys.map((cloudKey, index) => [
+      [
+        'journalCleanupError',
+        () => custodied && inferenceJournal('DELETE', key),
+      ],
+      ...secrets.map((secret, index) => [
         `cloudCleanupError${index}`,
-        () => clearScenario(DEFAULT_MOCK_BASE_URL, cloudKey),
+        () => clearScenario(DEFAULT_MOCK_BASE_URL, secret),
       ]),
       [
         'attachmentError',

@@ -7,13 +7,7 @@ import {
 import type { ScriptRunState } from '@/stores/scriptsStore';
 
 export interface FileSetupRetryPlan {
-  /** The last relevant script whose terminal event makes a final read useful. */
   completionScriptKey: string;
-  /**
-   * A failed workspace before-setup prevents repo/after-setup scripts from
-   * starting. Treat that failure as terminal so a missing tab cannot spin
-   * forever waiting for an event that will never arrive.
-   */
   prerequisiteScriptKey?: string;
 }
 
@@ -26,12 +20,6 @@ function hasRunnableScript(
   return Boolean(getScriptDefinition(scripts, scriptName)?.command.trim());
 }
 
-/**
- * Resolve the last automatic setup script that may create a restored file.
- * Worktree-specific effective scripts win because they include checked-out
- * canopy.json overrides; the workspace-level effective/configured maps are
- * fallbacks for legacy rows.
- */
 export function resolveFileSetupRetryPlan(
   project: SidebarItem | undefined,
   worktreeId: string,
@@ -79,9 +67,6 @@ export function resolveFileSetupRetryPlan(
     repo?.scripts;
   const repoSetupKey = `workspace-repo:${fileRootLocalId}:setup`;
 
-  // after-setup is the final workspace setup stage and may generate files in
-  // any checkout. Otherwise wait for this repo's own setup, then fall back to
-  // the root before-setup when it is the only relevant configured stage.
   const completionScriptKey = hasAfterSetup
     ? 'workspace-root:after-setup'
     : hasRunnableScript(repoScripts, 'setup')
@@ -99,7 +84,6 @@ export function resolveFileSetupRetryPlan(
   };
 }
 
-/** Resolve whether the configured retry point is still running or pending. */
 export function resolveFileSetupRetryState(
   plan: FileSetupRetryPlan | null,
   runs: Readonly<Record<string, ScriptRunState>> | undefined,

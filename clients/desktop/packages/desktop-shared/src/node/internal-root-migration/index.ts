@@ -102,8 +102,6 @@ export function assertInternalRootColdProcesses(
     )
       return false;
     const name = basename(row.executable);
-    // Product names/channels follow generate-electron-builder-config.mjs;
-    // Electron derives Helper names from productName. No arguments are read.
     return brands.some(
       (brand) =>
         name === brand.cliName ||
@@ -164,22 +162,18 @@ function canonicalOpenFilePath(path: string): string {
         parent === ancestor
       )
         throw error;
-      // lsof can name protected or deleted mappings; retain ancestor aliases.
       remainder.unshift(basename(ancestor));
       ancestor = parent;
     }
   }
 }
 
-/** NUL-delimited lsof fields preserve whitespace/newlines in file names. */
 export function assertInternalRootColdOpenFiles(
   stdout: string,
   stderr: string,
   roots: readonly string[],
   exemptPids: ReadonlySet<number>,
 ): void {
-  // Only a specifically identified skipped mount outside every affected tree
-  // is harmless. Permission/process-table errors and unknown diagnostics refuse.
   let skippedMount = false;
   for (const line of stderr.trim().split('\n').filter(Boolean)) {
     const warning =
@@ -192,12 +186,9 @@ export function assertInternalRootColdOpenFiles(
           'Affected mount inspection incomplete. Stop processes using the affected trees and restore inspection access before retrying.',
         );
       skippedMount = true;
-    } else if (
-      !(
-        skippedMount &&
-        /^\s*Output information may be incomplete\.?$/.test(line)
-      )
-    )
+    } else if (!(
+      skippedMount && /^\s*Output information may be incomplete\.?$/.test(line)
+    ))
       throw new Error('Incomplete open-file inspection');
   }
   let pid = 0;
@@ -236,7 +227,6 @@ export function assertInternalRootColdOpenFiles(
         throw new Error('Unrecognized lsof field');
     }
   } catch (error) {
-    // A known writer still takes precedence over a later inspection failure.
     if (!blockers.size) throw error;
   }
   if (blockers.size)
@@ -250,7 +240,6 @@ export function assertInternalRootColdOpenFiles(
 export async function assertInternalRootDaemonStopped(
   root: string,
 ): Promise<void> {
-  // The platform probe reaches a long root's socket through its alias (CAN-5694).
   const endpoints = createPlatformEndpointServices(
     hostPlatformOperatingSystem(),
   );
@@ -268,7 +257,6 @@ export async function assertInternalRootDaemonStopped(
     throw new Error('Daemon socket inspection incomplete');
 }
 
-/** Read-only targeted snapshot, not an exclusion guarantee against old writers. */
 export async function proveInternalRootCold(
   identity: InternalRootIdentity,
   externalFiles: readonly string[],
@@ -331,7 +319,6 @@ export async function proveInternalRootCold(
           services.supervision.inspectProcess({ pid, signal }),
         secureFiles: services.secureFiles,
       };
-      // Existing read-only cohort/maintenance parsers retain PID-reuse rules.
       if (
         (await listW5HostPeers(options)).length ||
         (await inspectW5MaintenanceOwner(options))
@@ -341,8 +328,6 @@ export async function proveInternalRootCold(
           'A W5 cohort or maintenance owner is live or unprovable. Use W5 offline diagnosis before retrying.',
         );
     }
-    // Held W5 SQLite process locks have open files under runtime/locks and were
-    // covered by the same user-scoped lsof pass; never create locks in inventory.
     await assertInternalRootDaemonStopped(identity.source);
     await assertInternalRootDaemonStopped(identity.destination);
   } catch (error) {
@@ -368,11 +353,6 @@ function handleBlockedCause(
   return undefined;
 }
 
-/**
- * Inactive until a trusted offline host supplies the complete native composition.
- * CAN-10350 (q-81(2)): a handle-blocked snapshot is retried once per call; a
- * second failure is the repair step and is thrown unchanged.
- */
 async function proveNativeCold(
   ...args: Parameters<typeof proveNativeColdOnce>
 ): Promise<void> {
@@ -457,7 +437,6 @@ async function proveNativeColdOnce(
           native.services.supervision.inspectProcess({ pid, signal }),
         secureFiles: native.services.secureFiles,
       };
-      // W5 validates its own held record/claim, never the other root's owner.
       if (
         (await listW5HostPeers(options)).length ||
         (dataRoot !== maintenanceRoot &&
@@ -480,7 +459,6 @@ async function proveNativeColdOnce(
   }
 }
 
-/** SQLite's OS lock is outside both resolver candidates and released on crash. */
 export async function coordinateInternalRootMigration(
   identity: InternalRootIdentity,
   host: InternalRootFilesystemHost,
@@ -551,19 +529,15 @@ export async function coordinateInternalRootMigration(
 
 export function createInternalRootMigrationWorker(options: {
   readonly diagnose?: (source: string) => Promise<readonly string[]>;
-  /** Trusted offline host only; required for Windows custody and Linux publication. */
   readonly ownedChildPath?: string;
   readonly filesystemHost?: InternalRootFilesystemHost;
-  /** Explicit trusted selection, never inferred by the unpublished bootstrap. */
   readonly nativeColdHost?: Parameters<typeof internalRootColdHost>[1];
   readonly executableBrands?: readonly ExecutableBrand[];
-  /** Test-only substitute; Darwin production still requires APFS clonefile. */
   readonly cloneTree?: (source: string, destination: string) => Promise<void>;
   readonly recoverW5: (
     source: string,
     qualification: InternalRootColdRecovery,
   ) => Promise<void>;
-  /** Test-only substitute: the installed composition always uses native proof. */
   readonly proveCold?: (
     identity: InternalRootIdentity,
     externalFiles?: readonly string[],
@@ -627,7 +601,6 @@ export function createInternalRootMigrationWorker(options: {
       (async (identity, externalFiles = []) => {
         if (native) {
           const admitted = capacityAdmitted.get(identity.coordination);
-          // W5 settlement/preparation can add roots after the prepared journal.
           const predictApplyPeak =
             !journaled.has(identity.coordination) ||
             !admitted ||
@@ -750,8 +723,6 @@ export function createInternalRootMigrationWorker(options: {
         assertCold: () =>
           worker.proveCold(journal.identity, journal.externalFiles),
       });
-      // A rename can precede the journal write. Sync both parents; resume also
-      // syncs a previously moved destination before recording secure completion.
       await flush(journal.identity.destination);
       await flush(dirname(journal.identity.destination));
     },

@@ -17,7 +17,6 @@ type SetupRequest = Extract<
   { action: 'owner.multiRepo.setup' }
 >;
 
-/** The materializer can clone several repositories under a 15 minute claim. */
 const SETUP_TIMEOUT_MS = 30 * 60_000;
 
 async function raise(
@@ -36,7 +35,6 @@ async function raise(
   ) {
     throw new Error('The project setup owner is unavailable.');
   }
-  // An outstanding mutation must never be replayed to a replacement owner.
   const lost = new AbortController();
   const unsubscribe = owner.onOwnerEpochEnd(() => lost.abort());
   try {

@@ -21,18 +21,8 @@ import {
 import { isGlobalPipelineAutomationAction } from '@canopy/desktop-shared/lib/automation-pipeline-target';
 import { automationActionWorkspaceId } from '@/components/panels/automations/automations-panel-data';
 
-/**
- * Personal/organization scoping for automation surfaces (CAN-3448). Every
- * predicate follows the sidebar's rule and treats an `undefined` context
- * (org projects off, or the context not hydrated yet) as "no scoping".
- */
-
 type ScopedWorkspace = Pick<SidebarItem, 'id' | 'owner'>;
 
-/**
- * The sidebar's rule: the workspace's owner matches the context, and an
- * organization also admits Personal checkouts linked to its catalog.
- */
 export function isWorkspaceInContext(
   workspace: ScopedWorkspace,
   context: WorkspaceContext | undefined,
@@ -46,11 +36,6 @@ export function isWorkspaceInContext(
   );
 }
 
-/**
- * Whether a workspace-targeted item belongs in the selected context. Bot
- * targets show everywhere, and a target that no longer exists stays visible
- * so the user can still reach and delete it.
- */
 function isTargetWorkspaceInContext(
   workspaceId: string | undefined,
   projectsById: ReadonlyMap<string, ScopedWorkspace>,
@@ -64,12 +49,6 @@ function isTargetWorkspaceInContext(
   return isWorkspaceInContext(workspace, context, linkedPersonalIds);
 }
 
-/**
- * Whether an automation belongs in the selected context. A pipeline with no
- * project is filed under its saved owner (absent reads as Personal), never by
- * its inert `workspaceId` or the App Advisor "show everywhere" rule; main's
- * `automationInContext` applies the same rule.
- */
 export function isAutomationInContext(
   activity: { action: AutomationAction; executionContext?: string },
   projectsById: ReadonlyMap<string, ScopedWorkspace>,
@@ -104,11 +83,6 @@ export function isWatcherInContext(
   );
 }
 
-/**
- * Shared automations by publisher: system shares show everywhere, a person's
- * shares across contexts, the current Personal organization under Personal,
- * and other organization or team shares under their organization.
- */
 export function isSharedAutomationInContext(
   summary: Pick<SharedAutomationSummary, 'owner'>,
   context: WorkspaceContext | undefined,
@@ -121,7 +95,6 @@ export function isSharedAutomationInContext(
   );
 }
 
-/** `Personal`, or the organization's name (`your organization` when unknown). */
 export function workspaceContextLabel(
   context: WorkspaceContext,
   organizations: readonly Pick<WorkspaceContextOrganization, 'id' | 'name'>[],
@@ -134,12 +107,6 @@ export function workspaceContextLabel(
   );
 }
 
-/**
- * Where an automation runs, for its row (CAN-3543): the context it is bound
- * to, which can differ from where its project is now. An automation on with
- * no binding predates them and runs as Personal; one that is off and was
- * never bound has no context until it is turned on.
- */
 export function automationRunsInLabel(
   activity: Pick<ScheduledActivity, 'enabled' | 'executionContext'>,
   organizations: readonly Pick<WorkspaceContextOrganization, 'id' | 'name'>[],
@@ -155,7 +122,6 @@ export function automationRunsInLabel(
     : null;
 }
 
-/** Whether the account may run in the context that owns `workspace`. */
 export function isAccountInWorkspaceContext(
   workspace: ScopedWorkspace,
   organizations: readonly Pick<WorkspaceContextOrganization, 'id'>[],
@@ -169,10 +135,6 @@ export function isAccountInWorkspaceContext(
   );
 }
 
-/**
- * The context a workspace belongs to, for naming it in copy. A Personal
- * checkout is Personal even when it's linked to an organization's catalog.
- */
 export function workspaceOwnerContext(
   workspace: ScopedWorkspace,
 ): WorkspaceContext {

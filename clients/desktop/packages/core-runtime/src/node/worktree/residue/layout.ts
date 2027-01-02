@@ -41,10 +41,6 @@ function projectToPlatform(
   return win32.join(dataRoot, ...rel.split(sep).filter(Boolean));
 }
 
-/**
- * The folder that holds this workspace's worktree checkouts: `checkoutRoot`,
- * the directory its manifest names, inside the workspace directory.
- */
 export function residueCheckoutsRoot(
   dataRoot: string,
   workspaceId: string,

@@ -12,11 +12,6 @@ import {
 const CONNECTIONS = '/api/cloud/core/connections';
 const INITIALIZE = 'core.runtime.initialize';
 
-/**
- * As `CANOPY_JSON_RPC_ERROR_CODES` in @canopy/protocol's wire.ts. The client
- * refuses an error frame whose code is not its kind's, and closes the
- * connection, so a refusal must carry its kind's code.
- */
 const ERROR_CODES = {
   invalid_argument: -32602,
   unauthenticated: -32001,
@@ -33,39 +28,15 @@ const ERROR_CODES = {
   internal: -32603,
 };
 
-/**
- * Per-test Cloud for desktop cloud chats (CAN-6280): the seeded world of
- * `cloudChatsWorld.js` served over the web core's real POST + SSE binding,
- * and the suite's Cloud routes for everything else. Launch the app with
- * `CANOPY_E2E_CLOUD_BASE_URL: cloud.baseUrl` and the cloud chats flag on,
- * then connect the mock account; the sidebar then lists the seeded project.
- *
- * Each connection gets its own push stream. A stream item goes to the
- * connection that opened its subscription, numbered so a reopened stream
- * resumes after the last event id it received.
- */
-/**
- * @param {object} [options]
- * @param {{ scopeView: object, chatView?: object }} [options.cost] Serve
- *   `core.runtime.manifest.get` and a cloud task's `core.cost.scope.get` and
- *   `core.cost.chat.get` with these views, for CAN-6180's captures. The scope
- *   echoes each request's. Off by default: the fake then serves no cost, as a
- *   web core before CAN-6180, and the desktop offers no Cost.
- */
 export async function startCloudChatsWebCore({
   cost,
   extraTasks = 0,
   latencyMs = {},
 } = {}) {
-  const world = createCloudChatsWorld({
+  const world = await createCloudChatsWorld({
     accountId: CLOUD_ACCOUNT.id,
     extraTasks,
   });
-  /**
-   * Each answered call's method, task and timing, for a perf scenario
-   * (CAN-6838). `latencyMs` delays a method's answer, as a loaded web core
-   * does, so calls that compete for it show.
-   */
   const calls = [];
   const costMethods =
     cost === undefined
@@ -75,7 +46,6 @@ export async function startCloudChatsWebCore({
           'core.cost.scope.get',
           'core.cost.chat.get',
         ];
-  /** The cost option's answer for `method`, or undefined to ask the world. */
   const costAnswer = (method, params) => {
     if (cost === undefined) return undefined;
     if (method === 'core.runtime.manifest.get')
@@ -101,13 +71,8 @@ export async function startCloudChatsWebCore({
       return { result: cost.chatView };
     return undefined;
   };
-  /**
-   * @type {Map<string, { events: { id: number, data: string }[], streams: Set<import('node:http').ServerResponse> }>}
-   */
   const connections = new Map();
-  /** Which connection opened each subscription. */
   const subscriptionOwners = new Map();
-  /** POSTs the gateway answers 503 before the web core sees them, by method. */
   const gatewayFailures = new Map();
 
   const push = (connectionId, message) => {
@@ -195,7 +160,6 @@ export async function startCloudChatsWebCore({
     return { jsonrpc: '2.0', id, result: answer.result };
   };
 
-  /** The SSE leg: replays what followed `last-event-id`, then stays open. */
   const openEvents = (request, response, connectionId) => {
     const connection = connections.get(connectionId);
     if (connection === undefined) {
@@ -248,8 +212,6 @@ export async function startCloudChatsWebCore({
       return;
     }
     const message = await readBody(request);
-    // As staging's load balancer answers a request whose pod a deploy
-    // closed mid-request: 503, no JSON-RPC body (CAN-6394).
     const failures = gatewayFailures.get(message?.method) ?? 0;
     if (failures > 0) {
       gatewayFailures.set(message.method, failures - 1);
@@ -264,9 +226,7 @@ export async function startCloudChatsWebCore({
     const call = {
       method: message.method,
       worktreeId: params.scope?.worktreeId,
-      // The client capabilities the request announced (agent secret requests).
       capabilities: request.headers['x-agent-conversation-capabilities'],
-      // The whole message, so a spec can check where a value travelled.
       body: JSON.stringify(message),
       startedAt: Date.now(),
       endedAt: null,
@@ -274,7 +234,6 @@ export async function startCloudChatsWebCore({
     calls.push(call);
     const delay = latencyMs[message.method] ?? 0;
     if (delay > 0) await new Promise((resolve) => setTimeout(resolve, delay));
-    // An extra answer may settle later, as a slow web core does.
     const answer =
       message.method === INITIALIZE
         ? { result: initialize() }
@@ -302,11 +261,8 @@ export async function startCloudChatsWebCore({
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
   return {
     baseUrl: `http://127.0.0.1:${server.address().port}`,
-    /** The seeded world: its `state` records sends and answers. */
     world,
-    /** Every answered call, in arrival order (CAN-6838). */
     calls,
-    /** The gateway answers the next `count` POSTs of `method` 503. */
     failWithGateway: (method, count = 1) =>
       gatewayFailures.set(method, (gatewayFailures.get(method) ?? 0) + count),
     close: () =>

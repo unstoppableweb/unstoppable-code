@@ -6,13 +6,8 @@ import {
   WorktreeArchiveRefusalError,
   WorktreeRemovalRefusedError,
 } from '@/lib/worktreeRemovalAdmission';
+import { showRefusalNotice } from './DesktopWorktreeDiscardHost';
 
-/**
- * CAN-5336: hands a single-row removal refusal to the discard host instead
- * of a toast. The source pre-check's refusal carries no description, so the
- * host describes it and falls back to the refusal's toast when nothing can be
- * discarded. Returns whether the error was such a refusal.
- */
 export function offerDiscardForRefusal(
   error: unknown,
   target: {
@@ -37,7 +32,11 @@ export function offerDiscardForRefusal(
     );
     return true;
   }
-  offerWorktreeDiscard({
+  const isPlain =
+    error instanceof WorktreeArchiveRefusalError &&
+    !error.recovery &&
+    error.discard.status !== 'discardable';
+  (isPlain ? showRefusalNotice : offerWorktreeDiscard)({
     workspaceId: target.projectId,
     worktreeId: target.worktreeId,
     worktreeName: target.worktreeName,

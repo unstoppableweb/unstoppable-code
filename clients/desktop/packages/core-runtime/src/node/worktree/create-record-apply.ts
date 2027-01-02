@@ -5,14 +5,6 @@ import type {
   WorktreeCreationReservationOutcome,
 } from '../w5/lifecycle-ports';
 
-/*
- * W6b (CAN-4947): the pure worktree creation record apply (CAN-3810), moved
- * from desktop-shared (CAN-10304) so the daemon applies the same records. A
- * refusal is returned for the port to throw inside its locked update, before
- * it writes. Generic over the host's row, which keeps the fields these read.
- */
-
-/** The row fields the creation records read; a host row keeps its others. */
 export interface CreatedWorktreeRow {
   readonly uuid: string;
   readonly createdAt: string;
@@ -25,7 +17,6 @@ export interface CreatedWorktreeRow {
   };
 }
 
-/** A reserved row's incarnation. */
 export interface CreatedWorktreeIncarnation {
   readonly uuid: string;
   readonly createdAt: string;
@@ -72,8 +63,6 @@ export function applyWorktreeCreationReservationTo<
     )
   )
     return { refusal: { reason: 'checkout-reserved' } };
-  // New worktrees lead the manual order, so the one just created sits at the
-  // top of its project without recency reordering the rest.
   return { worktrees: [worktree, ...rows], status: 'reserved' };
 }
 
@@ -121,10 +110,6 @@ export function applyWorktreeCreationSetupTo<R extends CreatedWorktreeRow>(
   }
 }
 
-/**
- * Applies a setup record to the reserved incarnation only, keeping every other
- * row. A changed branch another row holds is refused.
- */
 export function applyReservedWorktreeRecordTo<R extends CreatedWorktreeRow>(
   rows: R[],
   reserved: CreatedWorktreeIncarnation,
@@ -133,7 +118,6 @@ export function applyReservedWorktreeRecordTo<R extends CreatedWorktreeRow>(
   | { worktrees: R[]; updated: boolean }
   | { refusal: WorktreeCreationRecordRefusal } {
   let updated = false;
-  // Always a new list: the record writes even when its incarnation is gone.
   const worktrees: R[] = [];
   for (const row of rows) {
     if (row.uuid !== reserved.uuid || row.createdAt !== reserved.createdAt) {
@@ -157,11 +141,6 @@ export function applyReservedWorktreeRecordTo<R extends CreatedWorktreeRow>(
   return { worktrees, updated };
 }
 
-/**
- * A setup record as one list write, to the reserved incarnation only: no
- * write (`rows: null`) when the list has none. A row restored under the same
- * id is another incarnation, left as a missing row is.
- */
 export function applySetupToReservedRow<R extends CreatedWorktreeRow>(
   rows: R[],
   reserved: CreatedWorktreeIncarnation,

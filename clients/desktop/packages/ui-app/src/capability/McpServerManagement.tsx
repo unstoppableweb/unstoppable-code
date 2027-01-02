@@ -57,17 +57,8 @@ import { formatRelativeTime } from '@canopy/ui-shared/lib/format-relative-time';
 import { REPLAY_BLOCK_CLASS } from '@canopy/ui-shared/lib/replay-privacy';
 import type { HostAction } from '@canopy/ui-shared/lib/host-action';
 
-/**
- * A host port for one MCP action. An omitted port means the action does not
- * apply to this server; an unavailable port renders disabled with its reason.
- */
 export type McpAction<F> = HostAction<F>;
 
-/**
- * A host action's refusal, thrown before the operation was attempted (signed
- * out, account changed). Its message is shown but is not an operation failure,
- * so the confirmation does not record it.
- */
 export class McpActionRefusedError extends Error {
   constructor(message: string) {
     super(message);
@@ -75,7 +66,6 @@ export class McpActionRefusedError extends Error {
   }
 }
 
-/** Cached status, structurally satisfied by desktop entries and the Portal projection. */
 export interface McpHealthStatusInput extends McpConnectionStatusSource {
   readonly configs: ReadonlyArray<{
     readonly configId: string;
@@ -125,7 +115,6 @@ function errorText(error: unknown, fallback: string): string {
   return error instanceof Error && error.message ? error.message : fallback;
 }
 
-/** A disabled control's reason, read inline and by assistive technology. */
 function UnavailableReason({
   id,
   testId,
@@ -142,7 +131,6 @@ function UnavailableReason({
   );
 }
 
-/** Says why a button is disabled on hover; the button itself can't take focus. */
 function UnavailableTooltip({
   reason,
   children,
@@ -166,32 +154,19 @@ function UnavailableTooltip({
 }
 
 export interface McpServerHealthSectionProps {
-  /** Canonical identity; results and pending work never outlive it. */
   readonly targetKey: string;
   readonly status?: McpHealthStatusInput;
-  /** Cloud connection state, used only when no cached status exists. */
   readonly accountConnectionStatus?: string;
   readonly configs: readonly McpHealthConfigOption[];
-  /** Configurations the host can test; defaults to every configuration. */
   readonly testableConfigIds?: readonly string[];
-  /** Omitted when testing does not apply to this server. */
   readonly testConnection?: McpAction<
     (configId: string) => Promise<McpTestConnectionOutcome>
   >;
-  /** Disables testing while another action on this server runs. */
   readonly busy?: boolean;
   readonly onPendingChange?: (pending: boolean) => void;
-  /** Called after a finished test so the host can refetch status. */
   readonly onTested?: () => void;
   readonly formatTimestamp?: (iso: string) => string;
-  /**
-   * `section` (default) is the MCP server page's titled Health section;
-   * `inline` drops the heading and fits one table row: health on the left,
-   * Test connection on the right (the plugin detail's MCP servers rows);
-   * `row` is the Health row of {@link McpServerManagementCard}.
-   */
   readonly presentation?: 'section' | 'inline' | 'row';
-  /** The inline group's accessible name; defaults to "Health". */
   readonly label?: string;
 }
 
@@ -200,10 +175,6 @@ interface KeyedOutcome {
   readonly outcome: McpTestConnectionOutcome;
 }
 
-/**
- * Cached health, per-configuration auth, and Test connection for one MCP
- * server. Shows the recorded check time and never infers freshness.
- */
 export function McpServerHealthSection(
   props: McpServerHealthSectionProps,
 ): JSX.Element {
@@ -225,8 +196,6 @@ function McpServerHealthSectionForTarget({
   label = 'Health',
 }: McpServerHealthSectionProps): JSX.Element {
   const reasonId = useId();
-  // New Customize: auth states as a colored icon and plain text, and the
-  // Health row on one or two lines.
   const newCustomize = useItemStateMarks();
   const rowSlots = useAccountRowSlots();
   const inAccountRow = rowSlots !== null;
@@ -239,7 +208,6 @@ function McpServerHealthSectionForTarget({
   const [selectedConfigId, setSelectedConfigId] = useState<string | undefined>(
     testable[0]?.id,
   );
-  // Repair a selection the configuration list no longer offers.
   const effectiveConfigId = testable.some(
     (config) => config.id === selectedConfigId,
   )
@@ -274,8 +242,6 @@ function McpServerHealthSectionForTarget({
 
   const shownResult =
     result !== null && result.key === resultKey ? result.outcome : null;
-  // For an account's status line: this page's test, else the last recorded
-  // check, as relative time; nothing before any check.
   const checkFailed = shownResult !== null && !shownResult.success;
   const checkNote = checkFailed
     ? 'Test failed just now'
@@ -284,7 +250,6 @@ function McpServerHealthSectionForTarget({
       : lastCheckedAt !== undefined
         ? ` · tested ${formatRelativeTime(lastCheckedAt)}`
         : null;
-  // In an account's row, a failed test turns its status dot red.
   const setRowCheckFailed = rowSlots?.setCheckFailed;
   useEffect(() => {
     if (setRowCheckFailed === undefined) return undefined;
@@ -430,8 +395,6 @@ function McpServerHealthSectionForTarget({
       </UnavailableTooltip>
     </div>
   );
-  // In an account's row, the test is an icon after the status, as usage's
-  // "Updated 4 min ago" and its refresh button (CAN-8552).
   const rowTestButton = (
     <div className="flex items-center gap-2">
       {configSelect}
@@ -474,19 +437,12 @@ function McpServerHealthSectionForTarget({
   );
 
   if (presentation === 'row') {
-    // One configuration's "Connected" under a Connected badge repeats it, and
-    // its "No auth" repeats the Connection row. Other statuses add something.
     const onlyRow =
       configs.length === 1 && authRows.length === 1 ? authRows[0] : undefined;
     const repeatsBadge =
       onlyRow?.authStatus === 'not_configured' ||
       (onlyRow?.authStatus === 'connected' && badge.status === 'connected');
     if (inAccountRow)
-      // In an account's row: one line, no label; the row already says
-      // Connected, so only another status shows (CAN-8552).
-      // The last check joins the row's status ("Connected · tested 4h ago")
-      // and Test connection is an icon after it; only a status the row
-      // doesn't say, and the test's result, stay here.
       return (
         <>
           {rowSlots.status &&
@@ -528,9 +484,6 @@ function McpServerHealthSectionForTarget({
         <DetailFactList>
           <DetailFact label="Health">
             {newCustomize ? (
-              // One or two lines: the status and check time together, the
-              // test button on the trailing edge, wrapping under on a narrow
-              // page.
               <span className="flex min-w-0 flex-1 flex-wrap items-center gap-x-3 gap-y-1.5">
                 <span className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-0.5">
                   {badgeNode}
@@ -570,8 +523,6 @@ function McpServerHealthSectionForTarget({
   );
 
   if (presentation === 'inline') {
-    // Inline renders once per server row, so it is a group rather than a
-    // repeated "Health" landmark.
     return (
       <div
         role="group"
@@ -664,7 +615,6 @@ function TestResultPanel({
         ) : undefined
       }
     >
-      {/* Server output can carry credentials; keep it out of session replay. */}
       <span className={REPLAY_BLOCK_CLASS}>{outcome.message}</span>
     </Notice>
   );
@@ -684,19 +634,14 @@ export interface McpServerManagementActionsProps {
     | McpServerPlacement
     | 'device-and-cloud'
     | 'device-retaining-cloud';
-  /** Connect or disconnect the cloud account connection. */
   readonly account?: McpAccountActionPort;
-  /** Copies the server to the cloud account; it stays on this device. */
   readonly copyToCloud?: McpAction<() => Promise<void>>;
   readonly moveToCloud?: McpAction<() => Promise<void>>;
   readonly moveToDevice?: McpAction<() => Promise<void>>;
   readonly deleteServer?: McpAction<() => Promise<void>>;
-  /** Called once after a confirmed deletion succeeds. */
   readonly onDeleted?: () => void;
-  /** Disables every action while other work on this server runs. */
   readonly busy?: boolean;
   readonly onPendingChange?: (pending: boolean) => void;
-  /** Joins the owning surface's synchronous action-error reset. */
   readonly registerErrorClearer?: (clear: () => void) => () => void;
 }
 
@@ -714,12 +659,6 @@ interface ActionRowSpec {
   readonly action: McpAction<() => void | Promise<void>>;
 }
 
-/**
- * The Placement row of {@link McpServerManagementCard}: account and move
- * actions on the row, and Delete in the page's ⋯ More menu. Actions the server
- * does not support are omitted; supported-but-unavailable actions stay
- * visible, disabled, with their reason.
- */
 export function McpServerManagementActions(
   props: McpServerManagementActionsProps,
 ): JSX.Element {
@@ -745,18 +684,12 @@ function McpServerManagementActionsForTarget({
 }: McpServerManagementActionsProps): JSX.Element {
   const idPrefix = useId();
   const inlineError = useItemStateMarks();
-  // In an account's row the list says it is a cloud account: its actions go
-  // in the row's menu (CAN-8552).
   const rowSlots = useAccountRowSlots();
   const inAccountRow = rowSlots !== null;
   const [pending, setPending] = useState<ManagementActionId | null>(null);
   const pendingRef = useRef<ManagementActionId | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [confirmingDelete, setConfirmingDelete] = useState(false);
-  // `failed` is false for a refusal checked before the delete runs (including
-  // one the host's action throws as an `McpActionRefusedError`), which is
-  // shown but not recorded as a failure. `recorded` is a failure the host
-  // already recorded, shown without recording it again.
   const [deleteError, setDeleteError] = useState<{
     readonly text: string;
     readonly failed: boolean;
@@ -817,7 +750,6 @@ function McpServerManagementActionsForTarget({
   };
 
   const confirmDelete = async (): Promise<void> => {
-    // Recheck at submission: capability or target may have changed.
     const current = deleteRef.current;
     if (current?.available !== true) {
       setDeleteError({
@@ -879,8 +811,6 @@ function McpServerManagementActionsForTarget({
       action: moveToDevice,
     });
 
-  // In an account's row these are its menu's items; a blocked one says why
-  // in the menu. Republished only when what they show changes.
   const runLatest = useRef(runAction);
   runLatest.current = runAction;
   const menuRows = rows.map((row) => ({
@@ -917,7 +847,6 @@ function McpServerManagementActionsForTarget({
     );
   }, [idPrefix, menuShape, rowSlots]);
 
-  // Controls blocked for the same reason share one line, read by each of them.
   const reasonIds = new Map<string, string>();
   const reasonLines = rows.flatMap((row) => {
     if (row.action.available || reasonIds.has(row.action.reason)) return [];
@@ -935,7 +864,6 @@ function McpServerManagementActionsForTarget({
   });
 
   const openDeleteConfirmation = (): void => {
-    // Recheck at selection: an open menu can outlive the state it drew.
     if (
       deleteRef.current?.available !== true ||
       pendingRef.current !== null ||
@@ -1023,7 +951,6 @@ function McpServerManagementActionsForTarget({
         className={`${inAccountRow ? '' : `${DETAIL_FACT_VALUE_OFFSET_CLASS} `}flex flex-col gap-2 empty:hidden`}
       >
         {inAccountRow ? null : reasonLines}
-        {/* New Customize: the failure on this row, not a banner. */}
         {inlineError ? (
           error && (
             <DetailFactError error={error} testId="mcp-management-error" />
@@ -1087,33 +1014,21 @@ function McpServerManagementActionsForTarget({
   );
 }
 
-/**
- * New Customize: where the card's Placement row goes, so the page lists it
- * with the entity's rows (after Website, Updated and Connection) while the
- * card keeps one instance and its state. Absent, Placement follows Health.
- */
 const McpPlacementSlotContext = createContext<HTMLElement | null>(null);
 
 export const McpPlacementSlotProvider = McpPlacementSlotContext.Provider;
 
 export interface McpServerManagementCardProps {
-  /** Each section's host wiring, unchanged; the card owns the presentation. */
   readonly health: Omit<McpServerHealthSectionProps, 'presentation' | 'label'>;
   readonly management: McpServerManagementActionsProps;
 }
 
-/**
- * Health and Placement as facts for one MCP server. The MCP server page on
- * desktop and web both mount it.
- */
 export function McpServerManagementCard({
   health,
   management,
 }: McpServerManagementCardProps): JSX.Element {
   const placementSlot = useContext(McpPlacementSlotContext);
   const inAccountRow = useInAccountRow();
-  // In an account's row: Health, then the actions' errors and dialogs;
-  // their buttons are in the row (CAN-8552).
   if (inAccountRow)
     return (
       <Stack

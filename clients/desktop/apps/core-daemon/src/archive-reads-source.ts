@@ -1,3 +1,4 @@
+// eslint-disable-next-line admitted-writers/no-unadmitted-write -- runs Git to read archived repositories, never writes remote-control/chats.json; remove when the archived container's chats.json is read outside this module.
 import { execFile, spawn } from 'node:child_process';
 import type { Dirent } from 'node:fs';
 import { lstat, readdir, readFile } from 'node:fs/promises';
@@ -63,7 +64,6 @@ import { portableDaemonArchivedTab } from './chat-host-transcript-projection';
 
 const APPEND_INTENT_FILENAME = '.append-intent.json';
 
-// Keep the daemon archive reader and writer on one disk contract.
 export { isArchivedContainerManifest } from '@canopy/desktop-shared/node/archive/archived-container-manifest-reader';
 
 function parseAppendIntent(value: unknown):
@@ -112,6 +112,35 @@ function parseAppendIntent(value: unknown):
     });
   }
   return { createdAt: value.createdAt, projectMcpServers };
+}
+
+export async function readArchivedContainerManifestsStrict(
+  containers: string,
+  projectId: string,
+): Promise<{
+  readonly manifests: readonly Awaited<
+    ReturnType<typeof readArchivedContainerManifestFile>
+  >[];
+  readonly unfinished: readonly string[];
+}> {
+  const manifests = [];
+  const unfinished: string[] = [];
+  for (const entry of await readdir(containers, { withFileTypes: true })) {
+    if (!entry.isDirectory() || !isValidId(entry.name)) continue;
+    const files = await readdir(join(containers, entry.name));
+    if (!files.includes('container.json')) {
+      unfinished.push(entry.name);
+      continue;
+    }
+    manifests.push(
+      await readArchivedContainerManifestFile(
+        projectId,
+        entry.name,
+        join(containers, entry.name, 'container.json'),
+      ),
+    );
+  }
+  return { manifests, unfinished };
 }
 
 async function listReconciledArchiveManifests(
@@ -178,27 +207,15 @@ async function listReconciledArchiveManifests(
           archivedChatCount: counts.archivedChatCount,
         };
       } catch {
-        // Missing or unreadable intent falls back to raw container.json.
         return manifest;
       }
     },
   );
 }
 
-/**
- * The archive Electron main writes, read under the same data root with the
- * manifest reader main uses (CAN-4098). It writes nothing: an expired
- * container is left for main's retention sweep and no disk usage is measured.
- * When `.append-intent.json` remains from an interrupted retry append, counts
- * and MCP defaults are reconciled read-only against committed chat storage so
- * `core.archive.container.list` matches `core.archive.chat.summaries.list`.
- */
 export function createDaemonArchiveListHost(options: {
-  /** The canonical data root the daemon serves. */
   readonly dataRoot: string;
-  /** The clock the expiry filter reads; `Date.now` by default. */
   readonly now?: () => number;
-  /** Storage ownership rows for read-only committed count projection. */
   readonly ownership?: readonly StorageOwnershipRow[];
 }): CoreArchiveHost {
   const { dataRoot } = options;
@@ -232,14 +249,6 @@ function notFound(
   });
 }
 
-/**
- * `core.archive.chat.get` over the archive main writes (CAN-9908), with main's
- * answers: the container must be listed (unexpired), its chat is read from
- * its live tabs or archived chats, and the page is main's. The chats are read
- * from committed v2 storage through the lease-free view: nothing is migrated,
- * leased or repaired. A legacy archive is main's to migrate; main reads one
- * in process and never routes it here, so one is refused as unavailable.
- */
 export function createDaemonArchiveChatGet(
   options: ArchiveChatSource,
 ): CoreArchiveChatGetHandler {
@@ -264,10 +273,6 @@ type CommittedChatState = NonNullable<
 >;
 type ChatSelection = Parameters<typeof readCommittedChatStateOfDirectory>[4];
 
-/**
- * A listed container's committed v2 chat state, read lease-free (nothing is
- * migrated, leased or repaired); a legacy one is main's, refused unavailable.
- */
 interface ArchiveChatSource {
   readonly dataRoot: string;
   readonly host: Pick<CoreArchiveHost, 'list'>;
@@ -298,7 +303,6 @@ function committedArchiveChatReader(
         'core.archive.container.notFound',
         `Archived container ${archiveId} was not found in project ${workspaceId}.`,
       );
-    // Main's reader refuses a restored container the same way (internal).
     if (container.restoredTo)
       throw new Error('Archived chat payloads have already been restored');
     validateId(archiveId, 'containerId');
@@ -330,7 +334,6 @@ function committedArchiveChatReader(
   };
 }
 
-/** The chat as a live tab or an archived chat of the container. */
 function chatTabOf(state: CommittedChatState, chatId: string): ChatTab {
   const tab =
     state.tabsFile.tabs.find((entry) => entry.id === chatId) ??
@@ -347,7 +350,6 @@ type ChatTab = CommittedChatState['tabsFile']['tabs'][number];
 const PROVIDER =
   ArchiveChatSummariesListResultSchema.shape.chats.element.shape.providerType;
 
-/** Main's last activity: the newest message timestamp, else the creation time. */
 function lastActivityOf(tab: ChatTab): number {
   const created = Date.parse(tab.createdAt);
   const latest = Number.isFinite(created) ? Math.max(created, 0) : 0;
@@ -382,10 +384,6 @@ function summaryOf(
   };
 }
 
-/**
- * The archived container chat list and viewer tab (CAN-9912) over the same
- * committed read, with main's answers; the tab is projected to portable fields.
- */
 export function createDaemonArchiveChatReads(
   options: ArchiveChatSource,
 ): CoreArchiveChatReadHandlers {
@@ -407,7 +405,6 @@ export function createDaemonArchiveChatReads(
       return { tab };
     },
     'core.archive.chat.summaries.list': async (params) => {
-      // Index metadata only, as main lists them: no transcript is read.
       const { container, state } = await read(params, {});
       const summaries = new Map<string, ArchiveChatSummaryEntry>(
         state.archivesFile.archived.map((entry) => [
@@ -421,7 +418,6 @@ export function createDaemonArchiveChatReads(
           tab.id,
           summaryOf(tab, {
             archivedAt: container.archivedAt,
-            // Main's count: the transcript's user messages, else the stored ones.
             turnCount:
               tab.transcript?.userMessageCount ??
               tab.messages.filter((row) => row.role === 'user').length,
@@ -439,14 +435,12 @@ export function createDaemonArchiveChatReads(
   };
 }
 
-/** work-entries:list-archived's tunnel frame budget (main's ARCHIVED_WORK_ENTRIES_MAX_BYTES). */
 export const ARCHIVED_WORK_ENTRIES_MAX_BYTES = 256 * 1024;
 
 type WorkEntryListHandler =
   CoreArchiveChatReadHandlers['core.archive.workEntry.list'];
 type ArchivedWorkEntry = ArchiveWorkEntryListResult['items'][number];
 
-/** A legacy chat's history metadata, as main's listChats keeps it. */
 interface LegacyChatRow {
   readonly id: string;
   readonly title?: string;
@@ -462,11 +456,6 @@ function optionalText(value: unknown): string | undefined {
   return typeof value === 'string' ? value : undefined;
 }
 
-/**
- * The cowork project's `chat-history/<chatId>/meta.json` rows, as main's
- * listChats reads them: an unreadable or malformed file is skipped. A
- * symbolic link is never followed (main has no reason to write one).
- */
 async function readLegacyHistoryMetas(
   dataRoot: string,
   workspaceId: string,
@@ -502,9 +491,7 @@ async function readLegacyHistoryMetas(
         ...(meta.archived === true ? { archived: true } : {}),
         ...(archivedAt ? { archivedAt } : {}),
       });
-    } catch {
-      // Main's listChats skips an invalid meta file the same way.
-    }
+    } catch {}
   }
   return rows;
 }
@@ -518,12 +505,6 @@ function legacyChatsUnread(): CanopyOperationError {
   });
 }
 
-/**
- * The cowork home scope's archived chats from its committed v2 indexes,
- * read lease-free as main's readChatArchiveMetadata reads them. A scope
- * still on legacy (v1) files whose archive file exists is main's to read,
- * refused as legacyChats; a v1 scope with no archive file has none.
- */
 async function readHomeArchivedChats(
   dataRoot: string,
   workspaceId: string,
@@ -546,7 +527,6 @@ async function readHomeArchivedChats(
     throw legacyChatsUnread();
   }
   return read.archive.archived.map(({ tab, archivedAt }) => {
-    // Main's metadata read drops the messages, so only a transcript dates it.
     const lastMessageAt = tab.transcript
       ? tab.transcript.lastMessageAt
       : undefined;
@@ -567,19 +547,12 @@ async function readHomeArchivedChats(
   });
 }
 
-/** Main's listChats order: newest archive, last message or creation first. */
 function newestFirst(left: LegacyChatRow, right: LegacyChatRow): number {
   const a = left.archivedAt ?? left.lastMessageAt ?? left.createdAt;
   const b = right.archivedAt ?? right.lastMessageAt ?? right.createdAt;
   return new Date(b).getTime() - new Date(a).getTime();
 }
 
-/**
- * `core.archive.workEntry.list` (CAN-9912, work-entries:list-archived): a
- * cowork project's unexpired Work Entry containers and its archived legacy
- * chats, with main's answers. The project must be a cowork project in the
- * W5 index, else projectNotFound. Nothing is written, leased or migrated.
- */
 export function createDaemonArchivedWorkEntryList(
   options: ArchiveChatSource,
 ): WorkEntryListHandler {
@@ -1491,8 +1464,6 @@ function createDaemonArchiveChangesHandlers(options: {
     if (active) return awaitWithSignal(active.promise, signal);
 
     const token = Symbol(key);
-    // Use a detached controller so one aborted caller never fails concurrent
-    // callers sharing the same immutable archive generation.
     const generationController = new AbortController();
     const promise = (async (): Promise<CachedArchiveChanges> => {
       const repositories = [...manifest.gitState.repositories].sort(
@@ -1775,7 +1746,6 @@ const noGitHub = (): CanopyOperationError =>
     retry: { kind: 'never' },
   });
 
-/** Where the project records `repoId` now (the reader checked its folder). */
 function recordedRepoPath(
   doc: Record<string, unknown>,
   type: string,
@@ -1790,12 +1760,6 @@ function recordedRepoPath(
   return isRecord(member) ? text(member.repoPath) : null;
 }
 
-/**
- * `module` with `core.archive.container.pullRequests.refresh` (CAN-9912), read
- * live by S2c's tracking reader on the daemon broker. As main: expired is not
- * found, v1 has none, a repository is read only where the project still records
- * its checkout (else null) and a failed lookup is null. No broker: unavailable.
- */
 export function withDaemonArchivePullRequestRefresh(
   module: RuntimeModule,
   options: {
@@ -1860,7 +1824,6 @@ export function withDaemonArchivePullRequestRefresh(
       manifest.gitState.repositories.map(async (repo) => ({
         repoId: repo.repoId,
         repoName: repo.repoName,
-        // A failed lookup reads as none: the renderer shows the capture.
         status: repo.branchName
           ? await lookup(repo, repo.branchName).catch((error: unknown) => {
               if (isGitHubBrokerError(error) && CREDENTIAL.test(error.code))

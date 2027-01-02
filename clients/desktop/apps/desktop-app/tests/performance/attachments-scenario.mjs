@@ -17,35 +17,10 @@ import { expect } from '@playwright/test';
 import { openActivitySectionTab } from '../electron/workflowRunsSection.mjs';
 import { signInRealCloudAccount } from './cloud-sign-in.mjs';
 
-/*
- * A Cowork project's Attachments section over a large folder (PR #10104).
- *
- * Opt-in. Two Cowork projects: a small one that is open at the start, and one
- * whose attachments folder holds ATTACHMENTS_PICTURES pictures of mixed sizes
- * and ATTACHMENTS_FILES other files. The measured window opens the large
- * project's work entry from the small one with its Attachments section tab
- * showing, waits until the section settles, then
- * wheel-scrolls the section to its end and back at a fixed step and cadence.
- * The section lists rows and reads no file's picture; the scenario counts
- * the `file:read-preview` calls main receives meanwhile, failed ones too,
- * which stay at none unless something starts drawing pictures. The harness's
- * own monitor reports frames, long tasks and memory for the window; this
- * scenario adds the open and settle times, the scroll windows for the frame
- * report and the preview calls main received.
- *
- * The fixture is generated once per fixture version under the system temp
- * folder: PNG pictures from a seeded generator, so a baseline and a candidate
- * read byte-identical files. Seeding goes through the on-disk workspace files
- * both sides of a comparison read, not through either build's own API.
- */
-
 const FIXTURE_VERSION = 1;
 export const ATTACHMENTS_PICTURES = 200;
 export const ATTACHMENTS_FILES = 50;
 const PICTURE_SIZES = Object.freeze([
-  // Most pictures are screen-sized; three in ten are camera-sized. The
-  // largest (1800x1200, a tenth of them) encode just over the preview's 5 MB
-  // cap, so the folder also holds pictures that get no preview.
   ...Array.from({ length: 6 }, () => [800, 600]),
   ...Array.from({ length: 3 }, () => [1600, 1000]),
   [1800, 1200],
@@ -90,7 +65,6 @@ function pngChunk(type, data) {
   return Buffer.concat([head, data, crc]);
 }
 
-/** A gradient with grain: compresses about as poorly as a photo export. */
 function encodePicture(width, height, seed) {
   const random = mulberry32(seed);
   const hue = random() * 255;
@@ -143,16 +117,12 @@ function fillerText(random, bytes) {
   return text.slice(0, bytes);
 }
 
-/** The large folder's files, generated once and reused across launches. */
 function ensureAttachmentsFixture() {
   const dir = path.join(
     os.tmpdir(),
     `canopy-perf-attachments-v${FIXTURE_VERSION}`,
   );
   const manifestPath = path.join(dir, 'manifest.json');
-  // The cache sits at a fixed path in the temporary folder, which may be
-  // shared: use it only when it is this user's own private directory, and
-  // write into it only files this run creates.
   const existing = lstatSync(dir, { throwIfNoEntry: false });
   if (existing !== undefined) {
     if (
@@ -171,7 +141,6 @@ function ensureAttachmentsFixture() {
         files: JSON.parse(readFileSync(manifestPath, 'utf8')).files,
       };
     }
-    // A generation that stopped part way: start again.
     rmSync(dir, { recursive: true, force: true });
   }
   mkdirSync(dir, { mode: 0o700 });
@@ -197,7 +166,6 @@ function ensureAttachmentsFixture() {
     writeFileSync(path.join(dir, name), content, { flag: 'wx' });
     files.push({ name, kind: 'file' });
   }
-  // The folder lists newest first; mix the kinds once.
   const ordered = files
     .map((file) => ({ file, key: random() }))
     .sort((a, b) => a.key - b.key)
@@ -228,7 +196,6 @@ function seedProject(userDataDir, project, order, files) {
       { id: project.entry, title: project.name, createdAt: CREATED_AT },
     ],
   });
-  // The Canopy brand's managed folder; reads accept either brand's name.
   const attachmentsDir = path.join(
     workspaceDir,
     'home',
@@ -314,7 +281,6 @@ async function expandProject(page, project) {
     .waitFor({ state: 'visible', timeout: 15_000 });
 }
 
-/** The Attachments section open as its own tab, its items showing. */
 async function showAttachments(page) {
   const section = await openActivitySectionTab(page, 'attachments');
   try {
@@ -331,10 +297,6 @@ async function showAttachments(page) {
   }
 }
 
-/**
- * A signed-in account, which the Attachments section needs (a guest's asks to
- * sign in instead of listing); see `signInRealCloudAccount`.
- */
 function signInForAttachments(page, electronApp) {
   return signInRealCloudAccount(page, electronApp, {
     scenario: 'attachments-list-scroll',
@@ -342,10 +304,6 @@ function signInForAttachments(page, electronApp) {
   });
 }
 
-/**
- * Counts `file:read-preview` calls on main's own handler: every call when it
- * starts, so a read that fails still counts, and the failures on their own.
- */
 async function countPreviewReads(electronApp) {
   const wrapped = await electronApp.evaluate(({ ipcMain }) => {
     const channel = 'file:read-preview';
@@ -396,7 +354,6 @@ function previewState(electronApp) {
   }));
 }
 
-/** Listed, no preview read in flight, and the section unchanged for a while. */
 async function waitUntilSettled(page, electronApp, expectedItems) {
   const deadline = Date.now() + SETTLE_TIMEOUT_MS;
   for (;;) {
@@ -424,10 +381,6 @@ async function waitUntilSettled(page, electronApp, expectedItems) {
   }
 }
 
-/**
- * Definitions with the harness helpers injected, so this file never imports
- * `scenarios.mjs`, which imports it.
- */
 export function attachmentsScenarios({
   recordTask,
   recordFrameWindow,
@@ -436,18 +389,12 @@ export function attachmentsScenarios({
   return {
     'attachments-list-scroll': {
       prepare: prepareAttachmentsListScroll,
-      // Not timed: a signed-in account (a production bundle can come up as a
-      // guest), the small project open with its Attachments section showing,
-      // and main's preview reads counted.
       beforeCapture: async ({ page, electronApp }) => {
         await signInForAttachments(page, electronApp);
         await openMainPage(page);
         await expandProject(page, SMALL);
         await expandProject(page, LARGE);
         await countPreviewReads(electronApp);
-        // Each work entry keeps its own panel layout: open the Attachments
-        // tab in the large one too, as a returning user's layout would have
-        // it, so the measured open shows the section without opening it.
         await page.getByTestId(`sidebar-work-entry-${LARGE.entry}`).click();
         await page
           .getByText(LARGE.text)
@@ -480,21 +427,13 @@ export function attachmentsScenarios({
             characterData: true,
           });
         }, SECTION);
-        // Anything the large entry's first open read ends before the window.
         await waitUntilSettled(page, electronApp, 3);
       },
       run: async ({ page, electronApp, tasks, fixture }) => {
-        // The peak of reads in flight counts the measured window only, as
-        // the reply and byte totals do, not the setup's reads.
         await electronApp.evaluate(() => {
           globalThis.__attachmentsPreviewReads.maxInFlight = 0;
         });
         const readsAtStart = await previewState(electronApp);
-        // The open runs as one task, `attachments_open`, which brackets the
-        // harness's work and renderer marks. Its milestones are timed inside
-        // it, from just before the click to the moment each is seen, so no
-        // instrumentation lands between them: listed, then settled, and the
-        // whole open (`attachments_open_to_settled`).
         const marks = await recordTask(tasks, 'attachments_open', async () => {
           const clickedAt = performance.now();
           await page.getByTestId(`sidebar-work-entry-${LARGE.entry}`).click();
@@ -525,9 +464,6 @@ export function attachmentsScenarios({
         );
         const readsAfterOpen = await previewState(electronApp);
 
-        // The scroll container, and a point inside it that is on no item: a
-        // row under a resting pointer opens its hover preview, which would
-        // take the wheel.
         const target = await page.evaluate((selector) => {
           const first = document.querySelector(selector);
           let scroller = first?.parentElement ?? null;
@@ -554,9 +490,6 @@ export function attachmentsScenarios({
           }
           scroller.setAttribute('data-perf-attachments-scroller', '');
           const rect = scroller.getBoundingClientRect();
-          // A fixed point on no item, checked with one hit test each, so the
-          // lookup costs nothing next to the measured work: the gap between
-          // the first two rows, else the scroller's bottom or left edge.
           const items = scroller.querySelectorAll(selector);
           const firstBox = items[0]?.getBoundingClientRect();
           const secondBox = items[1]?.getBoundingClientRect();
@@ -605,7 +538,6 @@ export function attachmentsScenarios({
               startedAt + (steps + 1) * SCROLL_INTERVAL_MS - performance.now();
             if (wait > 0) await delay(wait);
             const top = await scrollTop();
-            // A missing scroller is a failed pass, never a top reached.
             if (top < 0) {
               throw new Error(
                 'attachments-list-scroll: the scroll container went away mid-scroll',
@@ -653,8 +585,6 @@ export function attachmentsScenarios({
           attachmentsPreviewReads: readsAtEnd.calls - readsAtStart.calls,
           attachmentsPreviewReadFailures:
             readsAtEnd.failures - readsAtStart.failures,
-          // The replies' encoded size (data URL characters), not bytes read
-          // from disk.
           attachmentsPreviewReplyChars: readsAtEnd.bytes - readsAtStart.bytes,
           attachmentsPreviewMaxInFlight: readsAtEnd.maxInFlight,
         };

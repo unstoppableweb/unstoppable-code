@@ -3,7 +3,6 @@ import {
   type ShareablePluginRef,
 } from '../plugins';
 
-/** A durable occurrence in a configured prompt. Offsets count UTF-16 code units. */
 export type ConfiguredPromptReference = {
   textStart: number;
   displayText: string;
@@ -63,7 +62,6 @@ function validRelativePath(value: unknown): value is string {
     .every((part) => part !== '' && part !== '.' && part !== '..');
 }
 
-/** Validate the serialized prompt and exact pill occurrences without filesystem access. */
 export function validateConfiguredPromptReferences(
   prompt: string,
   references: unknown,
@@ -172,7 +170,6 @@ export function validateConfiguredPromptReferences(
   return null;
 }
 
-/** Narrow serialized references only after the complete wire validation succeeds. */
 export function isValidatedConfiguredPromptReferences(
   prompt: string,
   references: unknown,
@@ -184,7 +181,6 @@ export function isValidatedConfiguredPromptReferences(
   );
 }
 
-/** Trim once and shift structured offsets by the exact removed prefix. */
 export function normalizeConfiguredPrompt(
   prompt: string,
   references: readonly ConfiguredPromptReference[] | undefined,
@@ -208,7 +204,6 @@ export function normalizeConfiguredPrompt(
   };
 }
 
-/** Apply variable expansion only to plain-text segments, preserving pill identity. */
 export function mapConfiguredPromptText(
   prompt: string,
   references: readonly ConfiguredPromptReference[] | undefined,

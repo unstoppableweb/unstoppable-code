@@ -15,26 +15,12 @@ import {
 import { logMainProcessWarn } from '../lib/main-process-logging';
 import { isRecord } from '../lib/type-guards';
 
-/**
- * The source index (CAN-8018, T5): which artifact a source in a worktree was
- * last published as, per account, so Share on an already-shared source
- * opens that artifact instead of creating a duplicate.
- *
- * One file per worktree under its `worktree-data`, never in the checkout, so
- * it is removed with the worktree's app data. Entries are keyed by account
- * id and only the calling account's entries are ever read or written;
- * signing out keeps them (they hold artifact ids, not content), and another
- * account never sees them. A missing or corrupt file reads as empty and only
- * costs the republish shortcut. Writes are atomic and serialized per file.
- */
-
 export interface SharedArtifactSourceIndexEntry {
   readonly artifactId: string;
   readonly kind: SharedArtifactKind;
 }
 
 interface StoredEntry extends SharedArtifactSourceIndexEntry {
-  /** Milliseconds since the epoch; the oldest entries go past the cap. */
   readonly updatedAt: number;
 }
 
@@ -45,7 +31,6 @@ interface IndexFile {
   >;
 }
 
-/** Per account and worktree; the oldest entries are dropped past it. */
 const MAX_ENTRIES_PER_ACCOUNT = 1000;
 const MAX_INDEX_FILE_BYTES = 4 * 1024 * 1024;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -152,7 +137,6 @@ async function updateIndex(
   });
 }
 
-/** This account's entry for `sourceKey`, or undefined. Never throws. */
 export async function readSharedArtifactSourceEntry(
   scope: SharedArtifactSourceIndexScope,
   accountId: string,
@@ -162,7 +146,6 @@ export async function readSharedArtifactSourceEntry(
     scope.projectId,
     scope.worktreeId,
   );
-  // Reads wait for pending writes so a lookup after a publish sees it.
   const index = await serialized(path, () => readIndex(path)).catch(
     () => EMPTY,
   );
@@ -170,14 +153,13 @@ export async function readSharedArtifactSourceEntry(
   return entry ? { artifactId: entry.artifactId, kind: entry.kind } : undefined;
 }
 
-/** Records `sourceKey` as published as `entry` for this account. */
 export async function writeSharedArtifactSourceEntry(
   scope: SharedArtifactSourceIndexScope,
   accountId: string,
   sourceKey: string,
   entry: SharedArtifactSourceIndexEntry,
-  now: number = Date.now(),
 ): Promise<void> {
+  const now = Date.now();
   await updateIndex(scope, accountId, (entries) => {
     entries[sourceKey] = { ...entry, updatedAt: now };
     const keys = Object.keys(entries);
@@ -196,10 +178,6 @@ export async function writeSharedArtifactSourceEntry(
   });
 }
 
-/**
- * Drops this account's entry for `sourceKey`, or every one of its entries
- * that names `artifactId` (after an unshare from this app).
- */
 export async function dropSharedArtifactSourceEntries(
   scope: SharedArtifactSourceIndexScope,
   accountId: string,
@@ -221,17 +199,14 @@ export async function dropSharedArtifactSourceEntries(
   });
 }
 
-/** An entry found by artifact rather than by source (CAN-8227). */
 export interface SharedArtifactSourceIndexMatch {
   readonly scope: SharedArtifactSourceIndexScope;
   readonly sourceKey: string;
   readonly kind: SharedArtifactKind;
 }
 
-/** Index files read at once while searching by artifact. */
 const FIND_READ_CONCURRENCY = 8;
 
-/** The child directory names of `path`; none when it can't be read. */
 async function childDirectories(path: string): Promise<readonly string[]> {
   try {
     const entries = await readdir(path, { withFileTypes: true });
@@ -243,13 +218,6 @@ async function childDirectories(path: string): Promise<readonly string[]> {
   }
 }
 
-/**
- * Every worktree that may hold a source index, once each: each project's and
- * each app-managed chat workspace's `worktree-data` children. A child is
- * named by its worktree's storage key (a pre-UUID worktree's name), so each
- * is mapped back to its worktree ID. Names the path helpers refuse are
- * skipped; a root that can't be listed adds none.
- */
 async function sourceIndexScopes(): Promise<SharedArtifactSourceIndexScope[]> {
   const projectIds = new Set<string>();
   for (const root of [getWorkspacesRootDir, getAppWorkspacesRootDir]) {
@@ -279,7 +247,6 @@ async function sourceIndexScopes(): Promise<SharedArtifactSourceIndexScope[]> {
   return scopes;
 }
 
-/** This account's entries naming `artifactId` in one worktree's index. */
 async function matchesIn(
   scope: SharedArtifactSourceIndexScope,
   accountId: string,
@@ -307,14 +274,6 @@ async function matchesIn(
     }));
 }
 
-/**
- * This account's entries that name `artifactId`, in any worktree on this
- * computer, most recently written first. The reverse of
- * `readSharedArtifactSourceEntry`, for the Artifacts gallery's "Update from
- * file or folder", which has the artifact but not its source; the caller
- * takes the first that still resolves. Each index file is read once, a few
- * at a time, through the same serialized reader. Never throws.
- */
 export async function findSharedArtifactSourceEntries(
   accountId: string,
   artifactId: string,

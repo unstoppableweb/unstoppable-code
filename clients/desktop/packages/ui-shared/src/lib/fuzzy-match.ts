@@ -1,10 +1,3 @@
-/**
- * Fuzzy subsequence matching for search fields: every query character must
- * appear in order. Consecutive runs, segment starts (after `/`, `.`, `-` and
- * `_`), prefixes and exact matches score higher; longer targets score lower.
- * Shared by the desktop file search and both hosts' search palette.
- */
-
 export interface FuzzyMatch {
   score: number;
   indices: number[];
@@ -25,15 +18,11 @@ export function fuzzyMatch(query: string, target: string): FuzzyMatch | null {
   const first = normalizedTarget.indexOf(normalizedQuery[0]);
   if (first === -1) return null;
 
-  // A contiguous run beats the leftmost scattered letters: "dodo" in
-  // "dev-dodo" is the word, not the "d" of "dev" plus "odo" (CAN-6405).
   let start = normalizedTarget.indexOf(normalizedQuery);
   let score = 0;
   if (start === 0) {
     score = normalizedTarget === normalizedQuery ? 1000 : 400;
   } else if (start > 0) {
-    // Lowercasing can shift offsets. Choose indices using the original target
-    // boundaries and award the whole-segment bonus using normalized boundaries.
     let foundSegmentStart = false;
     for (
       let next = start;
@@ -50,7 +39,6 @@ export function fuzzyMatch(query: string, target: string): FuzzyMatch | null {
   } else {
     const lastChar = normalizedQuery[normalizedQuery.length - 1];
     const span = normalizedTarget.lastIndexOf(lastChar) - first + 1;
-    // A lone low surrogate can overlap the second code unit of a matched pair.
     if (
       span <= 0 ||
       (span < normalizedQuery.length &&

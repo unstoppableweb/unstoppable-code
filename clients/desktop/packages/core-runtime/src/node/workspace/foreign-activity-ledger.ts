@@ -50,7 +50,6 @@ function operationKey(operation: ForeignActivityOperation): string {
   ]);
 }
 
-/** Device-only attention bookkeeping; source state remains authoritative. */
 export class ForeignActivityLedger {
   private readonly tracked = new Map<string, ForeignActivityEntry>();
   private readonly listeners = new Set<() => void>();
@@ -75,7 +74,6 @@ export class ForeignActivityLedger {
     this.changed();
   }
 
-  /** Subscribe first; snapshot sequence determines which racing events replay. */
   private observeSnapshot(registerActive: boolean): void {
     this.unsubscribe?.();
     const buffered: ForeignActivitySourceEvent[] = [];
@@ -177,8 +175,6 @@ export class ForeignActivityLedger {
     }
     this.expire();
     this.boundCompleted();
-    // Restored entries precede subscription: racing terminal events cannot be overwritten.
-    // Register work started while account state was unavailable without resetting saved baselines.
     this.observeSnapshot(true);
     this.changed();
   }

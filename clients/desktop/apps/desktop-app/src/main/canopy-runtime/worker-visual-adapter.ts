@@ -5,14 +5,12 @@ import type {
 import type { VisualPreviewService } from '../browser/visual-preview-types';
 import type { DesktopDomainAdapter } from './desktop-runtime';
 
-/** The render engine behind `worker.visual.render`; Electron main's offscreen service by default, tests inject one. */
 export type WorkerVisualHost = Pick<
   VisualPreviewService,
   'measure' | 'preview' | 'firstScreen' | 'scaledImage'
 >;
 
 const desktopVisualHost: WorkerVisualHost = {
-  // Window code is loaded only when a visual reaches rendering.
   measure: async (request) =>
     (await import('../browser/visual-preview-service'))
       .getVisualPreviewService()
@@ -42,14 +40,6 @@ function encodedPng(
       };
 }
 
-/**
- * `worker.visual.render` on the desktop dispatcher (CAN-6040): measures or
- * previews a prepared visual, captures a first screen or scales an image in
- * Electron main's offscreen preview service and returns its result
- * unchanged. The dispatcher's cancellation reaches the run
- * as its abort signal. The daemon has no render engine and does not serve the
- * operation (CAN-6216).
- */
 export function createWorkerVisualAdapter(
   host: WorkerVisualHost = desktopVisualHost,
 ): DesktopDomainAdapter {
@@ -60,8 +50,6 @@ export function createWorkerVisualAdapter(
         context,
       ): Promise<WorkerVisualRenderResult> => {
         if (params.mode === 'image') {
-          // An image artifact's poster (CAN-8322): the render decodes and
-          // scales it; this only turns its base64 back into bytes.
           const result = await host.scaledImage({
             image: {
               mediaType: params.image.mediaType,
@@ -80,11 +68,9 @@ export function createWorkerVisualAdapter(
         }
         const prepared = {
           html: params.prepared.html,
-          // The render never reads them; host paths stay with the caller.
           unresolvedImagePaths: [],
         };
         if (params.mode === 'firstScreen') {
-          // An artifact's poster (CAN-8231): the first screen as PNG bytes.
           const result = await host.firstScreen({
             html: params.prepared.html,
             viewport: params.viewport,

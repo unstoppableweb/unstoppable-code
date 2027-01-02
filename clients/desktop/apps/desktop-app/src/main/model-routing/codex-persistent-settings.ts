@@ -14,7 +14,6 @@ type Selection = Pick<
   | 'model'
   | 'providerType'
   | 'executionHarness'
-  | 'modelSelectionMode'
   | 'aiCreditsRouting'
   | 'subscriptionBillingOverride'
 >;
@@ -30,18 +29,12 @@ export class PersistentSettingsRefusal extends Error {
 export function assertPersistentSelection(selection: Selection): void {
   if (resolveChatMessagingRoute()() === 'daemon')
     throw new PersistentSettingsRefusal();
-  if (selection.modelSelectionMode === 'auto')
-    throw new PersistentSettingsRefusal(
-      'Choose another effort level before using Auto.',
-    );
   if (!isCodexPersistentSendRoute(selection))
     throw new PersistentSettingsRefusal(
       'Choose a specific Codex model to use Persistent.',
     );
 }
 
-/** Do provider I/O outside the chat serializer. Only the synchronous check
- * runs against the actual transaction and again at durable publication. */
 export async function preparePersistentSettings(
   scope: { projectId: string; worktreeId: string },
   chatId: string | undefined,
@@ -75,7 +68,6 @@ export async function preparePersistentSettings(
     },
     workspaceId: scope.projectId,
     model: model ?? null,
-    modelSelection: 'explicit',
     executionHarness,
     aiCreditsRouting,
     subscriptionBillingOverride,
@@ -89,8 +81,6 @@ export async function preparePersistentSettings(
   )
     throw new PersistentSettingsRefusal();
   const verify = (current: Selection = selection): void => {
-    // The pin can materialize an implicit Codex provider or harness.
-    // Both representations must still resolve to the native Codex pair.
     assertPersistentSelection(current);
     const catalog = getCodexSpeedCatalogSnapshot();
     if (

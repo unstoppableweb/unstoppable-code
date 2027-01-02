@@ -24,16 +24,6 @@ import {
 } from '@canopy/protocol/canopy-core';
 import type { WriteLatch } from './write-latch';
 
-/*
- * `core.config.gitExecutable.select` (CAN-9912): Settings' Browse. The
- * daemon validates the chosen file with its Git read host's selection rules
- * and saves it as `gitExecutablePath` through the preferences repository
- * queue, write latch and `core.config` commit publisher `core.config.update`
- * uses, attributed to the caller, so Electron main's preference client reads
- * the commit as foreign and re-reads it. Composed only where the daemon owns
- * preferences; its `core.config.write` grant is the proven desktop peer's.
- */
-
 const REJECTION_MESSAGES: Readonly<
   Record<ConfigGitExecutableRejection, string>
 > = {
@@ -53,7 +43,6 @@ export interface DaemonGitExecutableSelectOptions {
   readonly preferences: DaemonPreferences;
   readonly latch: Pick<WriteLatch, 'admit'>;
   readonly events: ConfigCommitEvents;
-  /** The daemon Git read host's `validateExecutable`. */
   readonly validate: (
     candidate: string,
     signal: AbortSignal,
@@ -102,11 +91,6 @@ async function validated(
   return verdict;
 }
 
-/**
- * The preferences write latch's refusal as this operation's typed refusal
- * (CAN-9912 review Run 2): nothing was saved, so it claims no effects and
- * keeps the latch's reason and retry.
- */
 function admit(latch: Pick<WriteLatch, 'admit'>): void {
   try {
     latch.admit('client');

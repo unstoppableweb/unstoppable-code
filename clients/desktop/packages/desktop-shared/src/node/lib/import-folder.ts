@@ -1,10 +1,5 @@
 import { stat } from 'node:fs/promises';
 
-/**
- * Thrown when a folder import names a path that does not exist or is not a
- * folder. Import never creates the folder: explicit creation and the repair of
- * an already imported Cowork project are separate paths (CAN-3799).
- */
 export class ImportFolderNotFoundError extends Error {
   constructor(
     readonly folderPath: string,
@@ -25,12 +20,6 @@ function isMissingPathError(error: unknown): boolean {
   return code === 'ENOENT' || code === 'ENOTDIR';
 }
 
-/**
- * Rejects an import of a path that does not exist or is not a folder. `stat`
- * follows symlinks, so a dangling link counts as missing and a link to a file
- * as not a folder. Other failures, such as a permission error, propagate
- * unchanged.
- */
 export async function assertImportFolderExists(
   folderPath: string,
 ): Promise<void> {

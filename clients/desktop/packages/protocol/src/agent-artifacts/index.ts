@@ -8,11 +8,6 @@ import type {
   GitHubWorkflowRunState,
 } from '../github-workflows';
 
-/**
- * Closed, presentation-safe destinations that an artifact receipt may expose.
- * These are data locators only: arbitrary renderer actions, routes, panels,
- * focus state, and callbacks are intentionally not representable.
- */
 export type AgentArtifactNavigationRequest =
   | {
       kind: 'pipeline_editor';
@@ -26,18 +21,11 @@ export type AgentArtifactNavigationRequest =
   | {
       kind: 'pipeline_execution';
       executionId: string;
-      /** The run's owner; a Cowork Work Entry fills `worktreeId`. */
       projectId: string;
       worktreeId: string;
-      /** Job to select in the run's panel. Omitted opens the run Summary. */
       jobId?: string;
     }
   | {
-      /**
-       * A project Task's chat: a code project's worktree or a Cowork Work
-       * Entry, opened in the main window. Without `chatId` the Task opens on
-       * its current chat.
-       */
       kind: 'worktree_chat';
       projectId: string;
       worktreeId: string;
@@ -61,18 +49,21 @@ export type AgentArtifactNavigationRequest =
   | { kind: 'capability_entry'; entry: UnifiedEntryRef }
   | { kind: 'external_url'; url: string }
   | {
-      /**
-       * A GitHub Actions workflow run. It has no in-app destination: the
-       * renderer opens GitHub's own `html_url` in the user's browser. The URL is
-       * always the value GitHub returned for the run, never constructed.
-       */
       kind: 'github_workflow_run';
       repository: string;
       runId: string;
       htmlUrl: string;
     };
 
-/** Backward-compatible skill viewer deep link used by persisted navigation. */
+export type BotDecisionNavigationRequest = {
+  kind: 'bot_decision';
+  decisionId: string;
+};
+
+export type AppNavigationRequest =
+  | AgentArtifactNavigationRequest
+  | BotDecisionNavigationRequest;
+
 export type SkillViewerDeepLink =
   | {
       kind: 'installed';
@@ -94,18 +85,12 @@ export type AgentResourceErrorCode =
   | 'advisor_access_disabled'
   | 'owner_context_unavailable';
 
-/** Normalized, JSON-safe error returned by resource and navigation adapters. */
 export interface NormalizedAgentResourceError {
   code: AgentResourceErrorCode;
   message: string;
   retryable: boolean;
 }
 
-/**
- * Retry behavior exposed alongside resource action contracts. This describes
- * what a caller must do after an ambiguous transport failure; it is not an
- * idempotency key and does not change App Advisor request-id caching.
- */
 export type AgentResourceRetrySemantics =
   | 'idempotent'
   | 'reconcile_before_retry'
@@ -116,7 +101,6 @@ export type AgentResourceRetrySemantics =
 export type NormalizedAgentArtifactNavigationError =
   NormalizedAgentResourceError;
 
-/** `ok: true` confirms that the destination accepted the navigation dispatch. */
 export type AgentArtifactNavigationResponse =
   | { ok: true }
   | { ok: false; error: NormalizedAgentArtifactNavigationError };
@@ -133,22 +117,17 @@ export interface BaseAgentArtifactReceiptV1 {
     | 'agent'
     | 'capability_reference';
   operation: string;
-  /** Stable, source-qualified identity used only to collapse duplicate cards. */
   dedupeKey: string;
-  /** Previous/alternate source-qualified identities, e.g. before a skill rename. */
   aliases?: string[];
   createdAt: string;
   changedFields?: AgentArtifactChangedField[];
 }
 
 export interface PipelineArtifactReceiptV1 extends BaseAgentArtifactReceiptV1 {
-  /** Optional for old receipts. Resolves the original saved item when Share is clicked. */
   shareTarget?: PipelineRepairShareTarget;
   kind: 'pipeline';
   source: 'bundled' | 'user' | 'curated' | 'project' | 'shared';
-  /** Local identity, retained separately from the shared remote identity. */
   localId?: string;
-  /** Canopy Cloud identity, never substituted for a local id. */
   sharedRemoteId?: string;
   name: string;
   description?: string;
@@ -166,16 +145,12 @@ export interface PipelineArtifactReceiptV1 extends BaseAgentArtifactReceiptV1 {
 export interface SkillArtifactReceiptV1 extends BaseAgentArtifactReceiptV1 {
   kind: 'skill';
   source: 'installed' | 'shared';
-  /** Installed source identity. Present only for installed/imported skills. */
   sourceId?: string;
-  /** Installed directory/name identity. Present only for installed skills. */
   installedName?: string;
-  /** Shared remote identity. Present only when a remote object exists. */
   sharedSkillId?: string;
   name: string;
   description?: string;
   shareScope?: SkillShareScope;
-  /** Presentation-safe owner snapshot for shared skills. */
   owner?: {
     type: 'user' | 'team' | 'organization';
     id: string;
@@ -197,7 +172,6 @@ export interface AutomationArtifactReceiptV1 extends BaseAgentArtifactReceiptV1 
   schedule: string;
   nextRunAt?: string;
   actionKind: string;
-  /** Bounded, presentation-safe target label; never a raw command or prompt. */
   targetSummary: string;
   ifCommandConfigured: boolean;
   navigationTarget: Extract<
@@ -223,34 +197,19 @@ export interface PipelineRunArtifactReceiptV1 extends BaseAgentArtifactReceiptV1
   >;
 }
 
-/**
- * A GitHub Actions workflow run the chat is watching through a
- * `github_workflow_runs` watcher. Unlike pipeline runs, there is no local
- * execution record to read live state from, so the receipt embeds the last
- * observed run state and bounded job cursors; the renderer refreshes it from
- * the watcher's `githubProgress` projection while the watcher is alive and the
- * embedded snapshot remains the record once the watcher has fired.
- */
 export interface GitHubWorkflowRunArtifactReceiptV1 extends BaseAgentArtifactReceiptV1 {
   kind: 'github_workflow_run';
-  /** The watcher whose polling produced this snapshot. */
   watcherId: string;
-  /** Validated `owner/repository`. */
   repository: string;
-  /** Positive decimal string. */
   runId: string;
   runAttempt: number;
   workflowName?: string;
   runNumber?: number;
-  /** GitHub-provided `html_url`; never constructed. */
   htmlUrl: string;
   state: GitHubWorkflowRunState;
-  /** GitHub's `run_started_at`, when it was returned. */
   startedAt?: string;
   observedAt: string;
-  /** Job cursors in GitHub's order; absent until the watcher's first jobs read. */
   jobs?: GitHubWorkflowJobSnapshot[];
-  /** The run's declared job graph, once its workflow definition was read. */
   definition?: GitHubWorkflowDefinitionGraph;
   navigationTarget: Extract<
     AgentArtifactNavigationRequest,
@@ -268,17 +227,10 @@ export type AgentArtifactReceiptV1 =
   | AgentDefinitionArtifactReceiptV1
   | CapabilityReferenceArtifactReceiptV1;
 
-/**
- * Receipts a chat carries from turn to turn while it is watching them. Both
- * kinds describe work that another surface may have started; carrying them
- * keeps the Agent activity card attached to every later turn of the watching
- * chat.
- */
 export type AgentArtifactCarryReceiptV1 =
   | PipelineRunArtifactReceiptV1
   | GitHubWorkflowRunArtifactReceiptV1;
 
-/** Additive successful mutation result consumed by transport adapters. */
 export type AgentArtifactSuccessResult<
   T extends Record<string, unknown> = Record<string, unknown>,
 > = T & { agentArtifacts: AgentArtifactReceiptV1[] };
@@ -296,7 +248,6 @@ export * from './validation';
 export * from './collapse';
 export * from './placement';
 
-/** Existing scheduler enums, shared without depending on the desktop runtime. */
 export type AutomationRunStatus =
   | 'running'
   | 'success'
@@ -310,22 +261,13 @@ export type AutomationSkipReason =
   | 'idempotency'
   | 'already_running'
   | 'host_unavailable';
-/**
- * Why a run failed, when the cause is known and has a fix the app can point
- * to. Absent for any other failure, which keeps only its error message.
- * `access_removed`: the automation's owner can no longer reach its project,
- * chat or bot. `service_unavailable`: the background service wasn't running,
- * so the workflow start was refused before it was sent (CAN-10252).
- * `artifact_not_published`: the workflow ran, but the shared artifact the
- * automation keeps updated was refused, so the run did not do its job
- * (CAN-10634).
- */
 export type AutomationFailureReason =
   | 'workflow_limit'
   | 'memory_pressure'
   | 'access_removed'
   | 'service_unavailable'
-  | 'artifact_not_published';
+  | 'artifact_not_published'
+  | 'no_credits';
 export function isAutomationFailureReason(
   value: unknown,
 ): value is AutomationFailureReason {
@@ -334,7 +276,8 @@ export function isAutomationFailureReason(
     value === 'memory_pressure' ||
     value === 'access_removed' ||
     value === 'service_unavailable' ||
-    value === 'artifact_not_published'
+    value === 'artifact_not_published' ||
+    value === 'no_credits'
   );
 }
 export const AGENT_ARTIFACT_CHANGED_FIELDS = [
@@ -373,7 +316,6 @@ export interface AutomationRunArtifactReceiptV1 extends BaseAgentArtifactReceipt
   startedAt: string;
   completedAt?: string;
   durationMs?: number;
-  /** Identifiers only; raw errors, prompts and configuration are excluded. */
   executionId?: string;
   chatId?: string;
   navigationTarget: Extract<

@@ -10,7 +10,6 @@ import type {
   PipelineDetailsSelection,
 } from './PipelineDetailsNav';
 
-/** Cost read shared by the owned pipeline panel's related detail surfaces. */
 export interface PipelineRunCostPanelValue {
   readonly client: CostClient;
   readonly navigator: CostNavigator;

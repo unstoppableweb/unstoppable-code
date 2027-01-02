@@ -32,27 +32,9 @@ import {
   readCodexRolloutHeadMetadata,
 } from './provider-transcript-heads';
 
-/**
- * Cheap "does this machine hold any Claude, Codex, T3 Code or OpenCode
- * project evidence that did not come from Canopy itself?" probe (CAN-2439). It gates the onboarding
- * step, the Getting started entry, and the one-time invite, so it must stay
- * far cheaper than a scan and must not fire for Canopy's own footprint:
- * every Canopy chat writes a Claude transcript under `~/.claude/projects`
- * and a Codex rollout under `~/.codex/sessions`, so mere existence of those
- * directories proves nothing. Evidence counts only when it points outside the
- * brand data directories (Claude) or carries a foreign originator (Codex).
- * The T3 Code and OpenCode stores are SQLite files, probed with one bounded
- * read-only query each on the live file (no copy, no waiting on a lock, and
- * no file created beside it; see `liveStoreLocation`); see
- * `t3CodeStoreHasThread` and `openCodeStoreHasForeignSession` for how each
- * reads a failure.
- */
-
 const MAX_ROLLOUTS_INSPECTED = 25;
 const ROLLOUT_HEAD_BYTES = 16 * 1024;
-/** External Claude project directories whose transcripts are inspected. */
 const MAX_CLAUDE_DIRS_INSPECTED = 40;
-/** Newest transcripts read per directory when looking for a native session. */
 const MAX_CLAUDE_TRANSCRIPTS_PER_DIR = 5;
 const CLAUDE_HEAD_BYTES = 16 * 1024;
 
@@ -61,27 +43,16 @@ export interface ProviderPresenceOptions {
   claudeGlobalConfigPath?: string;
   codexSessionsDir?: string;
   codexGlobalStatePath?: string;
-  /** Canonical directories whose contents are Canopy's own footprint (`collectExcludedRoots`). */
   excludedRoots: string[];
-  /**
-   * Further roots that are Canopy's, added to the defaults: the external
-   * folders of attached Cowork projects, whose Claude project directories
-   * would otherwise read as evidence of provider use.
-   */
   extraExcludedRoots?: string[];
-  /** Codex originators Canopy's own threads carry: the brand id and `canopy`. */
   ownOriginators: readonly string[];
   t3DbPath?: string;
   openCodeDbPath?: string;
-  /** Native OpenCode session ids Canopy's own runs created; collected when omitted. */
   ownOpenCodeSessionIds?: ReadonlySet<string>;
-  /** Where Canopy's OpenCode bindings are collected from when the ids are omitted. */
   ownOpenCodeDataDirs: readonly string[];
-  /** The environment the provider store locations resolve from. */
   env?: Readonly<Record<string, string | undefined>>;
 }
 
-/** Newest top-level OpenCode sessions inspected for one that is not Canopy's. */
 const MAX_OPENCODE_SESSIONS_INSPECTED = 200;
 
 function isOutsideRoots(candidate: string, roots: string[]): boolean {
@@ -101,14 +72,10 @@ async function claudeProjectsDirHasExternalEntry(
   } catch {
     return false;
   }
-  // The same rule the discovery adapter uses to skip its own footprint.
   const slugs = roots.map(claudeProjectDirSlug);
   const external = entries.filter(
     (name) => !isClaudeProjectDirUnderRoots(name, slugs),
   );
-  // A directory outside Canopy's roots still proves nothing on its own:
-  // Canopy chats in an external folder write there too. Only a transcript a
-  // person started themselves (not through the SDK) counts as evidence.
   for (const name of external.slice(0, MAX_CLAUDE_DIRS_INSPECTED)) {
     if (
       await claudeProjectDirHasNativeTranscript(
@@ -138,9 +105,7 @@ async function claudeProjectDirHasNativeTranscript(
         parseJsonLinesHead(head, CLAUDE_HEAD_BYTES),
       );
       if (metadata?.native) return true;
-    } catch {
-      // Unreadable transcript: not evidence either way.
-    }
+    } catch {}
   }
   return false;
 }
@@ -231,16 +196,6 @@ async function fileExists(filePath: string): Promise<boolean> {
   }
 }
 
-/**
- * How the probe opens a live store without creating anything beside it. A
- * plain read-only open of a WAL database creates `-shm` and `-wal` files when
- * they are missing and leaves them after closing, which would write into the
- * tool's data folder. When both already exist (the tool is running), that open
- * adds nothing and sees its newest writes. Otherwise the file is opened as
- * immutable: SQLite then takes no locks and creates no files, and no running
- * writer's newest state is missed (a `-wal` left by an unclean exit is
- * ignored, so its last writes can be).
- */
 function liveStoreLocation(dbPath: string): string | URL {
   if (existsSync(`${dbPath}-wal`) && existsSync(`${dbPath}-shm`)) {
     return dbPath;
@@ -250,10 +205,6 @@ function liveStoreLocation(dbPath: string): string | URL {
   return location;
 }
 
-/**
- * Opens a store read-only on the live file and fails fast on a lock: the
- * owning app is usually running, and the probe must never queue behind it.
- */
 function withLiveStore<T>(dbPath: string, fn: (db: DatabaseSync) => T): T {
   const db = new DatabaseSync(liveStoreLocation(dbPath), { readOnly: true });
   try {
@@ -264,13 +215,6 @@ function withLiveStore<T>(dbPath: string, fn: (db: DatabaseSync) => T): T {
   }
 }
 
-/**
- * A T3 Code store counts when it holds one live thread of a real project (the
- * scratch "No project" bucket is what a fresh install accumulates). A file
- * that exists but cannot be queried (locked, corrupt, a newer schema) still
- * counts: it is strong evidence of T3 Code use, and the cost of a false
- * positive is only an invite the scan then resolves to nothing.
- */
 async function t3CodeStoreHasThread(dbPath: string): Promise<boolean> {
   if (!(await fileExists(dbPath))) return false;
   try {
@@ -291,13 +235,6 @@ async function t3CodeStoreHasThread(dbPath: string): Promise<boolean> {
   }
 }
 
-/**
- * OpenCode keeps no origin on a session, so Canopy's own runs show up in its
- * database. A store counts only when one of the newest top-level sessions is
- * neither a session Canopy bound nor in a Canopy directory (the same test the
- * discovery adapter applies). A failure counts as absent: the common false
- * positive here is Canopy's own OpenCode use, which must never raise an invite.
- */
 async function openCodeStoreHasForeignSession(
   dbPath: string,
   roots: string[],
@@ -306,10 +243,6 @@ async function openCodeStoreHasForeignSession(
 ): Promise<boolean> {
   if (!(await fileExists(dbPath))) return false;
   try {
-    // Scans every data root the brand owns, up to the binding-file cap. A
-    // truncated set is safe here: it can only leave one of Canopy's own
-    // sessions looking foreign, so it can raise an invite the scan then
-    // resolves to nothing, and can never hide a user's session.
     const own =
       ownSessionIds ??
       (await collectOwnOpenCodeSessionIds({ dataDirs: ownDataDirs }));
@@ -342,14 +275,7 @@ export async function detectProviderStorePresenceByProvider(
   }
   const ownOriginators = new Set(options.ownOriginators);
   const env = options.env ?? process.env;
-  // One read pool for the whole probe, the same bound a scan uses, so the
-  // directory listings below can never fan out past it.
   const pool = createReadPool(DEFAULT_DISCOVERY_LIMITS.maxConcurrentReads);
-  // The four providers are probed concurrently. Within a provider the signals
-  // run cheapest first and stop at the first hit. Claude: the projects
-  // directory listing with a bounded number of 16 KiB transcript heads, then
-  // the potentially large `~/.claude.json` parse. Codex: the small desktop
-  // registry, then rollout heads.
   const claudePresent = async (): Promise<boolean> =>
     (await claudeProjectsDirHasExternalEntry(
       options.claudeProjectsDir ?? resolveClaudeProjectsDir(env),

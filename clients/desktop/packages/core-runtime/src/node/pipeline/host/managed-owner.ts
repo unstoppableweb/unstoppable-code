@@ -33,26 +33,12 @@ import type {
   PipelineOwnerRunIdentity,
 } from './supervisor';
 
-/**
- * Model answers for governed-native and AI Credits runs (CAN-6997, A5-C).
- *
- * An AI Credits step gets a daemon broker route from its first invocation,
- * while the app is still connected, so quitting the app never strands a
- * child on an app-hosted loopback URL. The child receives a route-scoped
- * environment secret, never an upstream key; custody is re-read per request.
- * Governed native steps re-check the daemon-held organization policy before
- * every invocation: an unknown or blocking answer is a refusal, which pauses
- * a surviving run instead of executing it.
- */
-
 export interface ManagedPipelineOwnerPorts extends ManagedPipelineSurvivalPorts {
   readonly broker: DaemonModelBroker;
 }
 
-/** Codex's AI Credits provider id, as the app configures it. */
 const AI_CREDITS_CODEX_PROVIDER_ID = 'canopy_ai_credits';
 
-/** Claude's side-model settings a guest route pins (ai-credits-routing.ts). */
 const CLAUDE_SIDE_MODEL_ENV_NAMES = [
   'ANTHROPIC_DEFAULT_HAIKU_MODEL',
   'ANTHROPIC_DEFAULT_SONNET_MODEL',
@@ -64,7 +50,6 @@ const CLAUDE_SIDE_MODEL_ENV_NAMES = [
 type Route = WorkerPipelineNativeRouteEvidence['routes'][number];
 type OwnerValues = Omit<WorkerPipelineOwnerValues, 'requestId'>;
 
-/** Provider configuration: route capability in the environment, never argv. */
 export function managedAiCreditsChildValues(input: {
   readonly harness: 'claude' | 'codex';
   readonly runtimeModel: string;
@@ -73,13 +58,13 @@ export function managedAiCreditsChildValues(input: {
   readonly routeSecret: string;
   readonly guest: boolean;
   readonly providerName?: string;
+  readonly providerId?: string;
 }): OwnerValues {
   if (input.harness === 'claude') {
     const env: Record<string, string> = {
       ANTHROPIC_BASE_URL: input.baseUrl,
       ANTHROPIC_AUTH_TOKEN: input.authToken,
       ANTHROPIC_API_KEY: '',
-      // The gateway refuses inline tool definitions (CAN-4647).
       CLAUDE_CODE_INLINE_TOOLS: 'false',
       ANTHROPIC_CUSTOM_HEADERS: `${LOOPBACK_BROKER_SECRET_HEADER}: ${input.routeSecret}`,
     };
@@ -92,13 +77,14 @@ export function managedAiCreditsChildValues(input: {
       env.CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS = '1';
     return { env };
   }
+  const providerId = input.providerId ?? AI_CREDITS_CODEX_PROVIDER_ID;
   return {
     env: { [LOOPBACK_BROKER_SECRET_ENV]: input.routeSecret },
     codexConfig: {
-      model_provider: AI_CREDITS_CODEX_PROVIDER_ID,
+      model_provider: providerId,
       model: input.runtimeModel,
       model_providers: {
-        [AI_CREDITS_CODEX_PROVIDER_ID]: {
+        [providerId]: {
           name: input.providerName ?? 'AI Credits',
           base_url: input.baseUrl,
           wire_api: 'responses',
@@ -126,11 +112,6 @@ function refused(message: string): PipelineOwnerSettlement {
   };
 }
 
-/**
- * No new paid route without current consent (CAN-7730). The supervisor
- * never delivers it: a connected app routes the step under its own setting,
- * otherwise the run checkpoints for AI Credits.
- */
 const AI_CREDITS_CONSENT_DECLINED: PipelineOwnerSettlement = {
   ...refused(
     'AI Credits are off, or could not be confirmed, for this workflow.',
@@ -144,7 +125,6 @@ export function managedAiCreditsAttributionHeaders(
 ): Readonly<Record<string, string>> {
   return {
     [MODEL_LIBRARY_PROTOCOL_HEADER]: String(MODEL_LIBRARY_PROTOCOL_VERSION),
-    // `personal` and `org:<uuid>` are the serialized work owner already.
     [AI_CREDITS_WORK_OWNER_HEADER]: owner,
     ...(attribution?.workspaceName && {
       [AI_CREDITS_ATTRIBUTION_WORKSPACE_HEADER]: encodeURIComponent(
@@ -178,7 +158,6 @@ export type ManagedPipelineOwnerPreparation =
       readonly decision: ManagedPipelineSurvivalDecision;
     };
 
-/** Whether this launch's evidence needs the account services at all. */
 export function isManagedPipelineEvidence(
   evidence: WorkerPipelineNativeRouteEvidence,
 ): boolean {
@@ -191,16 +170,10 @@ export async function prepareManagedPipelineOwnerRun(
   ports: ManagedPipelineOwnerPorts,
   options: {
     readonly isConfigurationCurrent: (epoch: string) => boolean;
-    /**
-     * Whether the AI Credits consent admitted with the run still holds, read
-     * before each new AI Credits route. Survival freezes that consent, so
-     * opting out ends no other step; it opens no paid route after it.
-     */
     readonly isAiCreditsConsentCurrent: () => Promise<boolean>;
     readonly signal?: AbortSignal;
   },
 ): Promise<ManagedPipelineOwnerPreparation> {
-  // Admission judges the evidence's owner; it must be the run being bound.
   if (!samePipelineOwnerRunIdentity(identity, evidence.identity))
     return {
       kind: 'app-dependent',
@@ -240,7 +213,6 @@ export async function prepareManagedPipelineOwnerRun(
     evidence.routes.map((route) => Object.freeze({ ...route })),
   );
   const sessionPrefix = `pipeline:${admitted.executionId}:`;
-  /** routeSessionId → broker route id. */
   const sessions = new Map<string, string>();
   let closed = false;
   let retired = false;
@@ -282,18 +254,10 @@ export async function prepareManagedPipelineOwnerRun(
           action.action === 'owner.model.invocation'
             ? action.harness
             : action.provider;
-        // Native steps retain app launch configuration while it is present;
-        // the connected app remains current policy authority. Unknown
-        // selections must withdraw survival before app resolution. An app
-        // answer that switches to an app-hosted route ends survival in the
-        // supervisor (forwardAppOwnerAnswer).
         return routeFor(harness, action.model)?.effectiveRoute !== 'native';
       }
       case 'owner.model.policy':
       case 'owner.model.policyRefusal':
-        // Same-key provisioning preserves the daemon's independently refreshed
-        // snapshot. Its stale allow must never bypass a connected app denial.
-        // After detach the supervisor uses answer(), not answersFirst().
         return false;
       case 'owner.model.release':
         return sessions.has(request.request.routeSessionId);
@@ -324,7 +288,6 @@ export async function prepareManagedPipelineOwnerRun(
     return answer.kind === 'allowed';
   }
 
-  /** The admitted runtime model plus this run's other AI Credits models. */
   function authorizedRequestModels(
     route: Route,
     governedModelId: string,
@@ -382,14 +345,12 @@ export async function prepareManagedPipelineOwnerRun(
       }).kind !== 'allowed'
     )
       return null;
-    // Same account as admitted; a same-account key replacement keeps working.
     if (
       read.accountId !== admittedAccountId ||
       read.routeIdentity !== accountIdentity ||
       available.credentialGeneration !== read.credentialGeneration
     )
       return null;
-    // Opted out, or unreadable: no new paid route. Routes already open finish.
     const consented = await options
       .isAiCreditsConsentCurrent()
       .catch(() => false);
@@ -618,7 +579,6 @@ export async function prepareManagedPipelineOwnerRun(
       dispose: (): void => {
         closed = true;
         sessions.clear();
-        // Settlement, cancellation or revocation: this run's routes only.
         ports.broker.releaseExecution(admitted.executionId);
       },
     },

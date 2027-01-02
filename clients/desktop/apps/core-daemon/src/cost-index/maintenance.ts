@@ -20,20 +20,6 @@ import {
 } from '@canopy/core-runtime/node/w5/worktree-storage-keys';
 import type { DaemonCostIndexHost } from './host';
 
-/*
- * CAN-9905: the cost index root's upkeep, all in the daemon:
- * - the legacy import copies cost written before this move (per-entry
- *   `<chat root>/cost/<storageKey>` and `<container>/cost`) into the root,
- *   once. It only reads those folders; Electron main's purge and deletion
- *   remove them with the folders they already delete.
- * - the collector drops a retained copy whose container is gone or was
- *   archived again, and a live entry's files once the entry is gone, after a
- *   grace window (Ruling 15:13 c: one hour) that covers an archive capture
- *   still before its manifest commit.
- * - the retained read gives the archive list its sealed total and the
- *   disk-usage line its bytes.
- */
-
 export const COST_GC_GRACE_MS = 60 * 60 * 1000;
 
 interface LegacyImportMarker {
@@ -71,7 +57,6 @@ async function directoryNames(path: string): Promise<string[]> {
   }
 }
 
-/** A copy that never writes the source and never replaces what is there. */
 async function copyIfAbsent(source: string, target: string): Promise<boolean> {
   if (!(await exists(source)) || (await exists(target))) return false;
   const staging = `${target}.import-${String(process.pid)}`;
@@ -81,7 +66,6 @@ async function copyIfAbsent(source: string, target: string): Promise<boolean> {
     recursive: true,
     force: false,
     errorOnExist: false,
-    // Symlinks are copied as links and never followed out of the source.
     verbatimSymlinks: true,
   });
   try {
@@ -110,10 +94,6 @@ async function readMarker(path: string): Promise<LegacyImportMarker | null> {
   }
 }
 
-/**
- * Copies every legacy cost folder into the root once. A copy already in the
- * root wins; a failed import leaves no marker, so the next start retries.
- */
 export async function importLegacyCost(
   host: DaemonCostIndexHost,
   dataRoot: string,
@@ -126,7 +106,6 @@ export async function importLegacyCost(
   for (const base of ['workspaces', 'app-workspaces']) {
     for (const projectId of await directoryNames(join(dataRoot, base))) {
       const root = join(dataRoot, base, projectId);
-      // Only the folder main files this project under; a stale twin stays.
       if ((await host.chatRoot(projectId)) !== root) continue;
       for (const storageKey of await directoryNames(join(root, 'cost'))) {
         if (
@@ -180,7 +159,6 @@ export async function summaryIncarnation(
   }
 }
 
-/** A partial list cannot prove that a live entry has gone away. */
 async function liveStorageKeys(
   root: string,
   projectId: string,
@@ -216,16 +194,10 @@ async function liveStorageKeys(
 }
 
 export interface CostCollectorHooks {
-  /** First confirmed absence for each directory, scoped to this daemon. */
   readonly missingSince: Map<string, number>;
-  /** Retire a live entry's writer state before its files go. */
   retireEntry(projectId: string, worktreeId: string): Promise<void>;
 }
 
-/**
- * Require repeated observations of absence. An inconclusive read, a new
- * capture or a daemon restart starts the grace period over.
- */
 export async function collectOrphanedCost(
   host: DaemonCostIndexHost,
   hooks: CostCollectorHooks,
@@ -308,15 +280,12 @@ async function directoryBytes(directory: string): Promise<number> {
     } else if (entry.isFile()) {
       try {
         total += (await stat(path)).size;
-      } catch {
-        /* Gone between the listing and the stat. */
-      }
+      } catch {}
     }
   }
   return total;
 }
 
-/** The sealed total a retained summary records, as the archive list showed it. */
 function observedCostUsd(raw: unknown, incarnation: string): number | null {
   if (typeof raw !== 'object' || raw === null) return null;
   const summary = raw as Record<string, unknown>;
@@ -344,10 +313,6 @@ export interface RetainedCostRead {
   readonly bytes: number;
 }
 
-/**
- * A container's retained cost: from the root, or from its legacy folder
- * (read-only) when the import has not copied it yet.
- */
 export async function readRetainedCost(
   host: DaemonCostIndexHost,
   projectId: string,
@@ -359,7 +324,6 @@ export async function readRetainedCost(
   if (await exists(directory)) {
     bytes = await directoryBytes(directory);
   } else {
-    // A legacy folder is already counted inside the container's own bytes.
     directory = join(await host.containerDir(projectId, containerId), 'cost');
   }
   let raw: unknown = null;

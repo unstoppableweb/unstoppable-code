@@ -1,7 +1,6 @@
 import type { JSX } from 'react';
 import { Skeleton } from '@canopy/ui-shared/components';
 
-/** The cloud account connection a catalog server binds to. */
 export function McpAccountBindingSkeleton(): JSX.Element {
   return (
     <Skeleton

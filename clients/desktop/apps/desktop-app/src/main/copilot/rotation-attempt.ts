@@ -17,7 +17,6 @@ function serialized<T>(run: () => Promise<T>): Promise<T> {
   return operation;
 }
 
-/** Diagnostic only: no recovery decision may depend on this record. */
 export function writeCopilotRotationAttempt(
   attempt: RotationAttempt,
 ): Promise<void> {
@@ -47,7 +46,6 @@ export function writeCopilotRotationAttempt(
 
 export function removeCopilotRotationAttempt(attemptId: string): Promise<void> {
   return serialized(async () => {
-    // Never let an old epoch's completion remove a newer attempt's record.
     const path = getCopilotRotationAttemptPath();
     const value: unknown = JSON.parse(await readFile(path, 'utf8'));
     if (

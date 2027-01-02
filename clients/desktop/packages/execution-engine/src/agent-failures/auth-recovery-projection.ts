@@ -3,7 +3,7 @@ import type {
   AuthFailureClass,
   AuthRecoveryMethod,
 } from '@canopy/protocol/auth-recovery';
-import { toAuthDiagnosticDetail } from './auth-diagnostic-detail';
+import { toAuthDiagnosticDetail } from '@canopy/protocol/auth-recovery';
 import type { AgentFailureClassification } from '../types/agent-failures';
 
 function providerDisplayName(
@@ -14,22 +14,10 @@ function providerDisplayName(
   return provider;
 }
 
-/**
- * Project the desktop-only provider failure classification onto the
- * browser-safe wire model carried by the transcript.
- *
- * This is the single seam between the two layers. The switch is exhaustive on
- * purpose: adding an `AgentFailureClassification['kind']` must fail the build
- * here rather than silently defaulting to a recoverable class and rendering a
- * login prompt for something that is not an auth failure.
- */
 export function toAuthDependencyFailure(
   classification: AgentFailureClassification,
 ): AuthDependencyFailure {
   const { provider } = classification;
-  // `classifier.ts` already runs `diagnostic_message` through `redactSecrets`,
-  // so this pass is belt-and-braces on the value that actually leaves the
-  // machine rather than the only guard.
   const detail = toAuthDiagnosticDetail(classification.diagnostic_message);
 
   let failureClass: AuthFailureClass;

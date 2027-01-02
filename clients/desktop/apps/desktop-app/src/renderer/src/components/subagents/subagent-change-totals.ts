@@ -16,7 +16,6 @@ export interface SubagentChangeTotalsOptions {
   readonly showWorkspaceDetails: boolean;
 }
 
-/** The run a follow-up started; a delegate keeps its ID and checkout across runs. */
 function latestRunGeneration(node: SubagentNode): number {
   return node.runs.reduce(
     (latest, run) => Math.max(latest, run.runGeneration),
@@ -43,7 +42,6 @@ function rememberTotals(key: string, totals: SubagentChangeTotals): void {
   }
 }
 
-/** Reads isolated managed change totals only while their inspector is open. */
 export function useSubagentChangeTotals(
   scope: SubagentHostScope,
   selectedNode: SubagentNode | null,

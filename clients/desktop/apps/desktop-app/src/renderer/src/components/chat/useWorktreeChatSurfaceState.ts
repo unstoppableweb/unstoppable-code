@@ -1,28 +1,14 @@
-/**
- * Shared store derivations for per-tab worktree chat surfaces.
- *
- * This module is the single implementation of the selection/transcript/
- * composer/interface-mode derivations behind the panel-grid chat surfaces.
- * Consumers:
- *
- * - `WorktreeChatSurface` renders ONE chat tab's surface (transcript +
- *   composer + interface-mode handling) from
- *   {@link useWorktreeChatTabSurfaceState}, parameterized by the bound
- *   `chatTabId` — the panel registry's `chat` wrapper mounts one surface per
- *   bound panel.
- * - The panel registry (`lib/panels/registry.tsx`) and `WorktreeManager` use
- *   {@link useWorktreeChatSelection} / {@link getWorktreeChatSelection}.
- * - `AppAdvisorPanel` reuses the explicit-target scheduling projection and
- *   queued/scheduled edit handlers for its synthetic persisted chat scope.
- *
- * Because several tab surfaces can be mounted at once (panels stay mounted
- * while hidden), the App Advisor `chat.activeTab` slice is NOT reported from
- * this hook directly: the hook builds the sanitized report object and flags
- * whether this tab IS the chat store's active tab; `WorktreeChatSurface`
- * mounts a reporter component only for the active tab, so exactly one owner
- * writes the slice (unmount cleanups run before mount effects within a React
- * commit, so ownership handoff cannot clobber the new owner's write).
- */
+import { useWorkspaceContextStore } from '@/stores/workspaceContextStore';
+import { ownsLocalSend } from '@/stores/chat/local-send-owner';
+import {
+  dispatchEditedSchedule,
+  scheduleWarningKey,
+  sendEditedSchedule,
+  setScheduleWarning,
+  useScheduleWarnings,
+} from '@/lib/sendEditedSchedule';
+import { attachmentMetasFromPaths } from '@/stores/chat/attachments';
+import { newComposerMessageId } from '@/stores/chat/ids';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useShallow } from 'zustand/react/shallow';
 import { isPairedComputerId } from '@canopy/protocol/authority-qualified-id';
@@ -50,11 +36,14 @@ import {
   getEffectiveClaudeChatInterfaceMode,
   useClaudeTuiChatsEnabled,
 } from '@/lib/claude-tui-chats';
+import { reportClientAppError } from '@canopy/desktop-instrumentation/client';
 import { useAutomationsStore } from '@/stores/automationsStore';
 import { useProjectsStore } from '@/stores/projectsStore';
 import { useTransientRetryState } from '@/stores/transientRetryBannerStore';
 import {
+  attemptsInChat,
   getScheduledMessagesForChat,
+  withoutAttempts,
   type ScheduledQueuedMessage,
 } from '@/lib/worktreeSessionPromptAutomations';
 import { isClaudeTerminalEligibleChatTab } from '@/lib/chat-provider';
@@ -71,14 +60,9 @@ import {
 import type { ActiveComposerView, ActiveTranscriptView } from './types';
 import { toActiveComposerView, toActiveTranscriptView } from './types';
 
-/**
- * Filters the GLOBAL selection for worktree-only chrome: the cowork chat
- * pseudo-selection is not a Code worktree, so worktree surfaces reading the
- * global `selectedWorktree` (WorktreeManager, tab-display fallbacks) treat it
- * as "nothing selected". Explicit per-panel bindings intentionally bypass
- * this filter — the Cowork page's grid binds its chat panels to
- * `(coworkWorkspaceId, 'home')` and renders the shared chat surface there.
- */
+const SCHEDULE_WARNING =
+  "Couldn't confirm the scheduled message. Check its schedule in Workflows before sending again.";
+
 export function getWorktreeChatSelection(
   selection: WorktreeSelection | null,
 ): WorktreeSelection | null {
@@ -88,7 +72,6 @@ export function getWorktreeChatSelection(
   return selection;
 }
 
-/** The currently selected worktree (excluding standalone-chat), or null. */
 export function useWorktreeChatSelection(): WorktreeSelection | null {
   return useChatStore(
     useShallow((s): WorktreeSelection | null =>
@@ -97,11 +80,6 @@ export function useWorktreeChatSelection(): WorktreeSelection | null {
   );
 }
 
-/**
- * The interface mode a chat's composer works from. A paired computer's chat
- * keeps that computer's own; this computer's Claude Code setting doesn't
- * change it (CAN-8569).
- */
 export function composerInterfaceMode(
   projectId: string,
   mode: ChatInterfaceMode | undefined,
@@ -112,36 +90,24 @@ export function composerInterfaceMode(
     : getEffectiveClaudeChatInterfaceMode(mode, claudeTuiChatsEnabled);
 }
 
-/** Interface-mode context for one (non-file) chat tab. */
 export interface WorktreeChatInterfaceContext {
   chatId: string;
   interfaceMode: ChatInterfaceMode;
   providerIsClaude: boolean;
 }
 
-/** Everything `WorktreeChatSurface` needs to render ONE chat tab's surface. */
 export interface WorktreeChatTabSurfaceState {
-  /** The selected worktree (excluding standalone-chat), or null. */
   selectedWorktree: WorktreeSelection | null;
-  /** Whether the bound tab currently exists in the selected worktree. */
   tabExists: boolean;
-  /** Whether the bound tab is the chat store's ACTIVE tab (reporter owner). */
   isActiveTab: boolean;
   transcript: ActiveTranscriptView | null;
   composerTab: ActiveComposerView | null;
   interfaceContext: WorktreeChatInterfaceContext | null;
   claudeTerminalRuntime: ClaudeTerminalClientState | undefined;
   claudeTerminalTurnState: ClaudeTerminalClientState['turnState'] | undefined;
-  /** A Claude terminal turn that is genuinely in flight (gates the watcher button). */
   claudeTerminalActiveTurn: boolean;
-  /** Managed Claude terminal busy (running/starting/cleaning-up/live error). */
   terminalBusy: boolean;
-  /** Whether the Claude Code terminal surface should render instead of ChatContent. */
   isClaudeCodeChatMode: boolean;
-  /**
-   * Sanitized App Advisor `chat.activeTab` slice for this tab, or null when
-   * the tab has no composer view. Only the ACTIVE tab's surface reports it.
-   */
   chatActiveTabReport: AppAdvisorJson | null;
   scheduledMessages: ScheduledQueuedMessage[];
   editingScheduledId: string | null;
@@ -160,6 +126,8 @@ export interface WorktreeChatTabSurfaceState {
     attachmentPromptContexts: ChatAttachmentPromptContext[] | undefined,
     inputMode: 'typed' | 'voice',
     scheduledSendDraft: { runAt: string } | undefined,
+    expected?: QueuedChatMessage,
+    localAccountEpoch?: number,
   ) => void;
   handleSaveScheduledMessage: (
     automationId: string,
@@ -169,6 +137,8 @@ export interface WorktreeChatTabSurfaceState {
     attachmentPromptContexts: ChatAttachmentPromptContext[] | undefined,
     inputMode: 'typed' | 'voice',
     scheduledSendDraft: { runAt: string } | undefined,
+    expected?: QueuedChatMessage,
+    localAccountEpoch?: number,
   ) => void;
   handleClearScheduledMessage: (automationId: string) => void;
   handleSendScheduledMessageNow: (automationId: string) => void;
@@ -180,7 +150,6 @@ function liveChatKey(
   return target === null ? null : liveReplyKey(target);
 }
 
-/** The transcript with a web core chat's live reply after its committed rows. */
 function withLiveReplies(
   transcript: ActiveTranscriptView | null,
   live: LiveChatState,
@@ -196,17 +165,6 @@ function withLiveReplies(
     : { ...transcript, messages: [...transcript.messages, ...provisional] };
 }
 
-/**
- * The full store derivation for ONE worktree chat tab's surface: transcript,
- * composer, interface-mode/Claude-terminal state, and the scheduled/queued
- * message handlers — every derivation that used to read the store's ACTIVE
- * tab now reads the explicit `chatTabId`, and every dispatched action targets
- * `{ projectId, worktreeId, chatId: chatTabId }` so a non-focused visible
- * chat panel routes sends/edits to its OWN tab, never the store-active one.
- *
- * Mount one instance per chat panel surface; `WorktreeChatSurface` is its
- * only intended consumer.
- */
 export function useWorktreeChatTabSurfaceState(
   chatTabId: string | null | undefined,
   worktreeSelection?: WorktreeSelection | null,
@@ -217,13 +175,9 @@ export function useWorktreeChatTabSurfaceState(
   const selectedWorktree = useChatStore(
     useShallow((s) => getWorktreeChatSelection(s.selectedWorktree)),
   );
-  // Explicit bindings (panel owner selections, incl. cowork targets) are
-  // honored as-is; only the global fallback filters cowork out.
   const resolvedWorktree = hasWorktreeOverride
     ? worktreeSelection
     : selectedWorktree;
-  // The bound tab in the resolved worktree. Its selectors below run only when
-  // this chat's tab or runtime changes, never for another chat's commit.
   const chatTarget = useMemo(
     (): ChatRenderTarget | null =>
       resolvedWorktree
@@ -255,7 +209,6 @@ export function useWorktreeChatTabSurfaceState(
       return toActiveTranscriptView(tab, runtime);
     }),
   );
-  // A web core chat's reply while its turn runs; none for any other chat.
   const liveChat = useWebCoreLiveReplyStore((state) =>
     selectLiveChat(state, liveChatKey(chatTarget)),
   );
@@ -265,13 +218,10 @@ export function useWorktreeChatTabSurfaceState(
   );
   const composerTab = useChatTabRenderState(
     chatTarget,
-    useShallow(({ tab, runtime }): ActiveComposerView | null => {
+    useShallow(({ tab }): ActiveComposerView | null => {
       if (!tab || tab.kind === 'file') return null;
       return {
-        ...toActiveComposerView(tab, {
-          includeActiveAgentStep: true,
-          lastActivityAt: runtime?.lastActivityAt,
-        }),
+        ...toActiveComposerView(tab, { includeActiveAgentStep: true }),
         interfaceMode: composerInterfaceMode(
           chatTarget?.projectId ?? '',
           tab.interfaceMode,
@@ -280,9 +230,6 @@ export function useWorktreeChatTabSurfaceState(
       };
     }),
   );
-  // Capture the tab's interface mode and the runtime turn state. The
-  // selector returns a shallow object so render-cycle stability is preserved
-  // and consumers can compare on individual fields.
   const interfaceContext = useChatTabRenderState(
     chatTarget,
     useShallow(({ tab }): WorktreeChatInterfaceContext | null => {
@@ -305,14 +252,7 @@ export function useWorktreeChatTabSurfaceState(
     ];
   });
   const claudeTerminalTurnState = claudeTerminalRuntime?.turnState;
-  // Compute the toggle-disabled status the App Advisor needs. The renderer
-  // also enforces idle-gating directly inside the toggle component; this
-  // slice lets the assistant reason about *why* a switch is disabled without
-  // re-deriving the rules.
   const interfaceMode = interfaceContext?.interfaceMode ?? 'canopy';
-  // The rendered surface is derived: `'claude-code'` always mounts the
-  // terminal; `'auto'` mounts it only while a terminal turn is executing and
-  // falls back to the Canopy transcript between turns.
   const interfaceSurface = resolveChatInterfaceSurface(
     interfaceMode,
     claudeTerminalRuntime,
@@ -327,9 +267,6 @@ export function useWorktreeChatTabSurfaceState(
     claudeTerminalTurnState === 'cleaning_up' ||
     (claudeTerminalTurnState === 'error' &&
       claudeTerminalRuntime?.terminalId !== undefined);
-  // Narrower than `terminalBusy`: a Claude terminal turn that is genuinely in
-  // flight, used to gate the watcher (eye) button (a chat-completion watcher can
-  // only be created against an active turn).
   const claudeTerminalActiveTurn =
     claudeTerminalTurnState === 'starting' ||
     claudeTerminalTurnState === 'running' ||
@@ -343,8 +280,6 @@ export function useWorktreeChatTabSurfaceState(
           : ('none' as const)
       : ('hidden' as const);
 
-  // Per-tab action target — every dispatched store action routes to THIS
-  // tab, independent of the chat store's active tab.
   const tabTarget = useMemo(
     () =>
       resolvedWorktree && resolvedChatTabId
@@ -358,11 +293,10 @@ export function useWorktreeChatTabSurfaceState(
   );
   const transientRetry = useTransientRetryState(tabTarget);
 
-  // -------------------------------------------------------------------------
-  // Scheduled `worktree_session_prompt` messages derived from the automations
-  // store (kept in sync via the chat surface's hydrate/subscribe in ChatInput).
-  // -------------------------------------------------------------------------
   const automationsActivities = useAutomationsStore((s) => s.activities);
+  const automationsRuns = useAutomationsStore((s) => s.recentRuns);
+  const deleteAutomationActivity = useAutomationsStore((s) => s.deleteActivity);
+  const cancelAutomationRun = useAutomationsStore((s) => s.cancelRun);
   const createAutomationActivity = useAutomationsStore((s) => s.createActivity);
   const updateAutomationActivity = useAutomationsStore((s) => s.updateActivity);
   const runAutomationNow = useAutomationsStore((s) => s.runNow);
@@ -371,6 +305,16 @@ export function useWorktreeChatTabSurfaceState(
   const [editingScheduledId, setEditingScheduledId] = useState<string | null>(
     null,
   );
+  useEffect(
+    () =>
+      useWorkspaceContextStore.subscribe((next, previous) => {
+        if (next.accountEpoch !== previous.accountEpoch) {
+          setEditingScheduledId(null);
+          setScheduledMessageError(null);
+        }
+      }),
+    [],
+  );
   const pendingScheduledSends = useRef(new Set<string>());
   const [runningScheduledIds, setRunningScheduledIds] = useState<
     ReadonlySet<string>
@@ -378,24 +322,44 @@ export function useWorktreeChatTabSurfaceState(
   const [scheduledMessageError, setScheduledMessageError] = useState<
     string | null
   >(null);
+  const messageOwner = useWorkspaceContextStore((state) => state.messageOwner);
+  const warningKey =
+    messageOwner && tabTarget
+      ? scheduleWarningKey(messageOwner, tabTarget)
+      : undefined;
+  const checkSchedule = useScheduleWarnings(
+    (keys) => warningKey !== undefined && keys.has(warningKey),
+  );
   const isChatKindTab = composerTab !== null;
 
-  const scheduledMessages = useMemo<ScheduledQueuedMessage[]>(() => {
+  const listedScheduledMessages = useMemo<ScheduledQueuedMessage[]>(() => {
     if (!resolvedWorktree || !isChatKindTab) return [];
     return getScheduledMessagesForChat({
       activities: automationsActivities,
       workspaceId: resolvedWorktree.projectId,
       worktreeId: resolvedWorktree.worktreeId,
       chatId: resolvedChatTabId,
+      recentRuns: automationsRuns,
     });
   }, [
     resolvedChatTabId,
     isChatKindTab,
     automationsActivities,
+    automationsRuns,
     resolvedWorktree,
   ]);
-  // A scheduled message that fires or is deleted while its editor is open
-  // takes the editor with it; drop its id so the queue's Edit comes back.
+  const arrivedAttempts = attemptsInChat(
+    listedScheduledMessages,
+    transcript?.messages ?? [],
+  ).join('\n');
+  const scheduledMessages = useMemo(
+    () =>
+      withoutAttempts(
+        listedScheduledMessages,
+        arrivedAttempts ? arrivedAttempts.split('\n') : [],
+      ),
+    [arrivedAttempts, listedScheduledMessages],
+  );
   const editingScheduledGone =
     editingScheduledId !== null &&
     !scheduledMessages.some(
@@ -405,8 +369,6 @@ export function useWorktreeChatTabSurfaceState(
     if (editingScheduledGone) setEditingScheduledId(null);
   }, [editingScheduledGone]);
 
-  // Sanitized App Advisor snapshot flags (counts/booleans/ids only — never
-  // prompt text or transcripts).
   const usageLimitBannerVisible =
     (resolvedWorktree === null ||
       !isPairedComputerId(resolvedWorktree.projectId)) &&
@@ -431,8 +393,6 @@ export function useWorktreeChatTabSurfaceState(
     resolvedWorktree,
   ]);
 
-  // The `chat.activeTab` slice value; reported by the ACTIVE tab's surface
-  // only (see the module JSDoc for the single-owner handoff rationale).
   const chatActiveTabReport = useMemo<AppAdvisorJson | null>(
     () =>
       composerTab
@@ -448,18 +408,10 @@ export function useWorktreeChatTabSurfaceState(
               ? { executionHarness: composerTab.executionHarness }
               : {}),
             ...(composerTab.model ? { model: composerTab.model } : {}),
-            // Phase F6: surface the chat-interface surface (Canopy-native vs
-            // managed Claude Code terminal) and the live toggle-disabled
-            // reason so App Advisor can answer "what mode is the user in?"
-            // questions and avoid offering switches that the UI would block.
-            // `interfaceSurface` reports what is actually rendered — in auto
-            // mode the surface flips between canopy and terminal per turn.
             interfaceMode,
             interfaceSurface,
             ...(claudeTerminalTurnState ? { claudeTerminalTurnState } : {}),
             interfaceToggleDisabled,
-            // Worktree-session scheduled-send / usage-limit awareness. Sanitized:
-            // flags + counts + ids only, never prompt text or transcripts.
             ...(usageLimitBannerVisible
               ? { usageLimitBannerVisible: true }
               : {}),
@@ -597,7 +549,6 @@ export function useWorktreeChatTabSurfaceState(
 
   const handleForceQueuedMessage = useCallback(
     (index: number): void => {
-      // A person's press: it may release a held row (CAN-7947).
       forceQueuedMessage(index, tabTarget ?? undefined, { releaseHold: true });
     },
     [forceQueuedMessage, tabTarget],
@@ -612,10 +563,51 @@ export function useWorktreeChatTabSurfaceState(
 
   const handleClearScheduledMessage = useCallback(
     (automationId: string): void => {
-      // Disable (not delete) — preserves the automation for management UX.
-      void updateAutomationActivity({ id: automationId, enabled: false });
+      const message = scheduledMessages.find(
+        (scheduled) => scheduled.automationId === automationId,
+      );
+      if (!message?.unsent) {
+        void updateAutomationActivity({ id: automationId, enabled: false });
+        return;
+      }
+      const { unsent, workflowPipelineId } = message;
+      setScheduledMessageError(null);
+      const remove = async (): Promise<string | undefined> => {
+        if ('runId' in unsent && unsent.executionId !== undefined) {
+          const canceled = await window.pipelines.cancelExecution(
+            unsent.executionId,
+          );
+          return canceled.success
+            ? undefined
+            : canceled.error || 'Could not cancel scheduled message.';
+        }
+        const response = await ('runId' in unsent
+          ? cancelAutomationRun(unsent.runId)
+          : deleteAutomationActivity(
+              automationId,
+              workflowPipelineId === undefined
+                ? undefined
+                : { keepPipeline: true },
+            ));
+        return response.ok
+          ? undefined
+          : response.error || 'Could not remove scheduled message.';
+      };
+      void remove()
+        .catch((error: unknown) => {
+          reportClientAppError(error);
+          return 'Could not remove scheduled message.';
+        })
+        .then((failure) => {
+          if (failure) setScheduledMessageError(failure);
+        });
     },
-    [updateAutomationActivity],
+    [
+      cancelAutomationRun,
+      deleteAutomationActivity,
+      scheduledMessages,
+      updateAutomationActivity,
+    ],
   );
 
   const handleSendScheduledMessageNow = useCallback(
@@ -630,8 +622,6 @@ export function useWorktreeChatTabSurfaceState(
       setScheduledMessageError(null);
       void (async (): Promise<void> => {
         try {
-          // Send now, then consume the one-time occurrence so it does not also
-          // fire at its scheduled time (a bare runNow leaves nextRunAt intact).
           const runResponse = await runAutomationNow(automationId);
           if (!runResponse.ok) {
             setScheduledMessageError(
@@ -639,7 +629,7 @@ export function useWorktreeChatTabSurfaceState(
             );
             return;
           }
-          if (activity && activity.schedule.kind === 'one_time') {
+          if (activity?.enabled && activity.schedule.kind === 'one_time') {
             const updateResponse = await updateAutomationActivity({
               id: automationId,
               enabled: false,
@@ -669,7 +659,9 @@ export function useWorktreeChatTabSurfaceState(
       inputMode: 'typed' | 'voice',
       scheduledSendDraft: { runAt: string } | undefined,
       expected?: QueuedChatMessage,
+      localAccountEpoch?: number,
     ): void => {
+      if (!ownsLocalSend(localAccountEpoch)) return;
       if (!scheduledSendDraft) {
         setScheduledMessageError(null);
         saveEditedQueuedMessage(
@@ -698,7 +690,14 @@ export function useWorktreeChatTabSurfaceState(
         return;
       }
       setScheduledMessageError(null);
+      if (!expected || !tabTarget) return;
+      const composerOwner =
+        localAccountEpoch === undefined
+          ? undefined
+          : useWorkspaceContextStore.getState().identityGeneration;
+      if (composerOwner === null) return;
       void createAutomationActivity({
+        composerOwner,
         name: 'Scheduled message',
         schedule: {
           kind: 'one_time',
@@ -707,9 +706,10 @@ export function useWorktreeChatTabSurfaceState(
         },
         action,
       }).then((response) => {
+        if (!ownsLocalSend(localAccountEpoch)) return;
         if (response.ok) {
           setScheduledMessageError(null);
-          handleClearQueuedMessage(index);
+          clearQueuedMessage(index, tabTarget, expected);
           return;
         }
         setScheduledMessageError(
@@ -720,7 +720,7 @@ export function useWorktreeChatTabSurfaceState(
     [
       buildSessionPromptAction,
       createAutomationActivity,
-      handleClearQueuedMessage,
+      clearQueuedMessage,
       saveEditedQueuedMessage,
       tabTarget,
     ],
@@ -735,6 +735,8 @@ export function useWorktreeChatTabSurfaceState(
       attachmentPromptContexts: ChatAttachmentPromptContext[] | undefined,
       inputMode: 'typed' | 'voice',
       scheduledSendDraft: { runAt: string } | undefined,
+      _expected?: QueuedChatMessage,
+      localAccountEpoch?: number,
     ): void => {
       const activity = automationsActivities.find(
         (entry) => entry.id === automationId,
@@ -754,36 +756,92 @@ export function useWorktreeChatTabSurfaceState(
       if (!action) return;
 
       if (!scheduledSendDraft) {
-        void updateAutomationActivity({
-          id: automationId,
-          enabled: false,
-        }).then((response) => {
-          if (!response.ok) return;
-          setEditingScheduledId(null);
-          void sendMessage(
-            text,
-            fileReferences.length > 0 ? fileReferences : undefined,
-            {
-              projectId: targetAction.workspaceId,
-              worktreeId: targetAction.worktreeId,
-              chatId: targetAction.chatId,
-            },
-            inputMode,
-            attachmentPaths.length > 0 || attachmentPromptContexts
-              ? {
-                  ...(attachmentPaths.length > 0 ? { attachmentPaths } : {}),
-                  ...(attachmentPromptContexts
-                    ? { attachmentPromptContexts }
-                    : {}),
-                }
-              : undefined,
+        const context = useWorkspaceContextStore.getState();
+        const account = context.messageOwner ?? context.displayedOwner;
+        if (localAccountEpoch !== undefined && !account) {
+          setScheduledMessageError(
+            'Wait for your account to load before sending this scheduled message.',
           );
-        });
+          return;
+        }
+        if (!tabTarget || !ownsLocalSend(localAccountEpoch)) return;
+        const key = account && scheduleWarningKey(account, tabTarget);
+        const id = newComposerMessageId();
+        const keepEdit = (): void => {
+          useChatStore.getState().keepUnsavedQueuedEdit({
+            worktreeKey: `${tabTarget.projectId}/${tabTarget.worktreeId}`,
+            chatId: tabTarget.chatId,
+            id,
+            text,
+            fileReferences,
+            attachments: attachmentMetasFromPaths(
+              attachmentPaths,
+              attachmentPromptContexts,
+            ),
+            localAccountEpoch,
+          });
+        };
+        let attempted = false;
+        const warn = (): void => {
+          if (!attempted) keepEdit();
+          if (key) setScheduleWarning(key, true);
+          else setScheduledMessageError(SCHEDULE_WARNING);
+        };
+        if (key) setScheduleWarning(key, false);
+        setEditingScheduledId(null);
+        void sendEditedSchedule(
+          localAccountEpoch,
+          activity.updatedAt,
+          (enabled, expectedUpdatedAt, composerOwner) =>
+            updateAutomationActivity({
+              id: automationId,
+              enabled,
+              expectedUpdatedAt,
+              composerOwner,
+            }),
+          () => {
+            attempted = true;
+            return dispatchEditedSchedule(
+              (options) =>
+                sendMessage(
+                  text,
+                  fileReferences.length > 0 ? fileReferences : undefined,
+                  {
+                    projectId: targetAction.workspaceId,
+                    worktreeId: targetAction.worktreeId,
+                    chatId: targetAction.chatId,
+                  },
+                  inputMode,
+                  {
+                    ...options,
+                    writtenByPerson: true,
+                    userMessageId: id,
+                    localAccountEpoch,
+                    ...(attachmentPaths.length > 0 ? { attachmentPaths } : {}),
+                    ...(attachmentPromptContexts
+                      ? { attachmentPromptContexts }
+                      : {}),
+                  },
+                ),
+              keepEdit,
+              warn,
+            );
+          },
+          warn,
+        );
         return;
       }
 
+      if (!ownsLocalSend(localAccountEpoch)) return;
+      const composerOwner =
+        localAccountEpoch === undefined
+          ? undefined
+          : useWorkspaceContextStore.getState().identityGeneration;
+      if (composerOwner === null) return;
       void updateAutomationActivity({
         id: automationId,
+        expectedUpdatedAt: activity.updatedAt,
+        composerOwner,
         schedule: {
           kind: 'one_time',
           runAt: scheduledSendDraft.runAt,
@@ -791,7 +849,7 @@ export function useWorktreeChatTabSurfaceState(
         },
         action,
       }).then((response) => {
-        if (response.ok) {
+        if (response.ok && ownsLocalSend(localAccountEpoch)) {
           setEditingScheduledId(null);
         }
       });
@@ -800,6 +858,7 @@ export function useWorktreeChatTabSurfaceState(
       automationsActivities,
       buildSessionPromptAction,
       sendMessage,
+      tabTarget,
       updateAutomationActivity,
     ],
   );
@@ -821,7 +880,9 @@ export function useWorktreeChatTabSurfaceState(
     editingScheduledId,
     setEditingScheduledId,
     runningScheduledIds,
-    scheduledMessageError,
+    scheduledMessageError: checkSchedule
+      ? SCHEDULE_WARNING
+      : scheduledMessageError,
     handleResetToPoint,
     handleClearQueuedMessage,
     handleForceQueuedMessage,

@@ -8,10 +8,6 @@ export interface DesktopChatVisualsPanelProps {
   chatId: string;
 }
 
-/**
- * The desktop host of the shared Chat visuals panel. The chat with this id
- * publishes its visuals under the same key, so the panel needs nothing else.
- */
 export function DesktopChatVisualsPanel(
   props: DesktopChatVisualsPanelProps,
 ): JSX.Element {

@@ -35,13 +35,18 @@ import {
   useMemo,
   useRef,
   useState,
+  type ComponentProps,
   type JSX,
   type ReactNode,
 } from 'react';
 import { useShallow } from 'zustand/react/shallow';
 import type { Descendant } from 'slate';
+import { isPairedComputerId } from '@canopy/protocol/authority-qualified-id';
 import type { RemoteControlFileReadPayload } from '@canopy/protocol/remote-control/shell';
-import { documentPreviewMaxBytes } from '@canopy/protocol/document-preview';
+import {
+  decodedPreviewKind,
+  documentPreviewMaxBytes,
+} from '@canopy/protocol/document-preview';
 import {
   fileViewerKey,
   useFileViewerStore,
@@ -97,8 +102,9 @@ import { useFileTabUiStore } from '@/stores/fileTabUiStore';
 import { hasActiveSetupRun, useScriptsStore } from '@/stores/scriptsStore';
 import { registerFileTab } from '@/lib/file-viewer/follow-moved-file';
 import { resolveDesktopDocumentBytes } from '@/lib/file-viewer/desktop-document-bytes';
+import { localChatBackend } from '@/stores/chat/backend';
 import {
-  DESKTOP_DOCUMENT_KINDS,
+  desktopDocumentKinds,
   useDesktopRichDocumentRenderer,
 } from '@/lib/file-viewer/desktop-rich-document';
 import { copyTextToClipboard } from '@/lib/clipboard';
@@ -140,8 +146,10 @@ import { ReviewCommentPopover } from '@/components/code-review/ReviewCommentPopo
 import type {
   EditorSelectionRange,
   FileEditorCommentSelection,
+  MonacoFileEditor,
   SelectionCaptureTarget,
 } from './MonacoFileEditor';
+import type { MonacoFileDiff, MonacoFileDiffProps } from './MonacoFileDiff';
 import { resolveRichSelectionLines } from './resolveRichSelectionLines';
 import { isWebCoreScope, parseWebCoreFilePath } from '@/lib/chat-authority';
 import { workspaceFileSourceFor } from '@/lib/files/workspace-file-source';
@@ -171,17 +179,69 @@ function isSelectableDiffSource(
 
 const SETUP_RUN_START_GRACE_MS = 10_000;
 
-const MonacoFileEditor = lazy(() =>
-  import('./MonacoFileEditor').then((module) => ({
-    default: module.MonacoFileEditor,
-  })),
+type ComponentLoad<C> = { Editor: C } | { error: unknown };
+
+function createComponentLoad<C>(
+  importComponent: () => Promise<C>,
+): (enabled: boolean) => ComponentLoad<C> | undefined {
+  let loaded: ComponentLoad<C> | undefined;
+  let importing: Promise<ComponentLoad<C>> | undefined;
+  return function useComponentLoad(
+    enabled: boolean,
+  ): ComponentLoad<C> | undefined {
+    const [result, setResult] = useState(() => loaded);
+    useEffect(() => {
+      if (!enabled || result) return;
+      const pending = (importing ??= importComponent().then(
+        (Editor) => (loaded = { Editor }),
+        (error: unknown) => (loaded = { error }),
+      ));
+      let cancelled = false;
+      void pending.then((load) => {
+        if (!cancelled) setResult(load);
+      });
+      return (): void => {
+        cancelled = true;
+      };
+    }, [enabled, result]);
+    return result;
+  };
+}
+
+const useMonacoDiffLoad = createComponentLoad(() =>
+  import('./MonacoFileDiff').then((module) => module.MonacoFileDiff),
+);
+const useMonacoEditorLoad = createComponentLoad(() =>
+  import('./MonacoFileEditor').then((module) => module.MonacoFileEditor),
 );
 
-const MonacoFileDiff = lazy(() =>
-  import('./MonacoFileDiff').then((module) => ({
-    default: module.MonacoFileDiff,
-  })),
-);
+function MonacoEditorContent(
+  props: ComponentProps<typeof MonacoFileEditor>,
+): JSX.Element {
+  const load = useMonacoEditorLoad(true);
+  if (!load) {
+    return (
+      <div className="flex min-h-0 flex-1 items-center justify-center">
+        <LoadingRegion layout="fill" delayMs={100} />
+      </div>
+    );
+  }
+  if ('error' in load) throw load.error;
+  const { Editor } = load;
+  return <Editor {...props} />;
+}
+
+function MonacoDiffContent({
+  load,
+  ...props
+}: MonacoFileDiffProps & {
+  load: ComponentLoad<typeof MonacoFileDiff>;
+}): JSX.Element {
+  if ('error' in load) throw load.error;
+  const { Editor } = load;
+  return <Editor {...props} />;
+}
+
 const DiffMediaView = lazy(() =>
   import('../activity/DiffContentView').then((module) => ({
     default: module.DiffContentView,
@@ -201,13 +261,8 @@ export interface DesktopSharedFileViewerProps {
   viewMode: FileTabViewMode;
   active: boolean;
   searchShortcutActive?: boolean;
-  /** Explicit Branch-from file tabs remain eligible after git-ready. */
   recheckAfterWorktreeSetup?: boolean;
   onPreserveMountedChange?: PreserveMountedChangeHandler;
-  /**
-   * Host-owned controls appended at the very end of the viewer's header row
-   * (after the view-mode toggle), e.g. the embedded file-tree toggle.
-   */
   trailingHeaderActions?: ReactNode;
 }
 
@@ -222,7 +277,6 @@ type FileCommentPopoverState =
   | { mode: 'thread'; anchorRect: DOMRect; threadId: string }
   | { mode: 'annotation'; anchorRect: DOMRect; annotationId: string };
 
-/** Said when saving a cloud chat's file fails; a cancelled save says nothing. */
 const CLOUD_FILE_DOWNLOAD_FAILED = "Couldn't download the file. Try again.";
 function DesktopSharedFileViewerImpl({
   tabId,
@@ -245,19 +299,11 @@ function DesktopSharedFileViewerImpl({
     FileImageSaveSupport | undefined
   >(undefined);
   const [error, setError] = useState<string | null>(null);
-  // A failed roots read can be read again; a file outside the roots cannot.
   const [rootsRetryable, setRootsRetryable] = useState(false);
   const [rootsAttempt, setRootsAttempt] = useState(0);
-  // Read-only scopes get the read-only viewer:
-  // no editor, no comment authoring, no Show in Finder / Open in.
   const readOnly = useWorkspaceIsReadOnly();
-  // Share as artifact needs this window's share dialog host (CAN-8018).
   const shareHostAvailable = useArtifactShareHostAvailable();
-  // A cloud chat's sandbox files resolve through the web core, and the OS
-  // can't reveal, open or render them (CAN-6175 R9).
   const localFiles = workspaceFileSourceFor(worktreeId).onThisComputer;
-  // Main keeps file comments, review artifacts and git diffs for local
-  // worktrees only, so a cloud file has none of them yet.
   const commentsAvailable = !readOnly && localFiles;
   const setFileTabViewMode = useChatStore((state) => state.setFileTabViewMode);
   const openFileTab = useChatStore((state) => state.openFileTab);
@@ -332,7 +378,6 @@ function DesktopSharedFileViewerImpl({
       availableDiffSources.includes(requestedDiffContext.source)
     )
       return requestedDiffContext;
-    // Git refresh can move a file from uncommitted to committed while its tab stays open.
     const fallback: FileDiffContext = {
       ...requestedDiffContext,
       source: availableDiffSources[0] ?? 'combined',
@@ -346,6 +391,10 @@ function DesktopSharedFileViewerImpl({
   }>({ split: false });
   const [diffSplit, setDiffSplit] = useState(false);
   const [diffRevision, setDiffRevision] = useState(0);
+  const turnUnavailable = isTurnDiffUnavailable(diffContext);
+  const paired = [projectId, worktreeId].some(isPairedComputerId);
+  const canLoadDiff = active && viewMode === 'diff' && !paired && !!diffContext;
+  const monacoDiffLoad = useMonacoDiffLoad(canLoadDiff && !turnUnavailable);
   const { snapshot, error: diffError } = useFileDiffSnapshot(
     projectId,
     worktreeId,
@@ -353,7 +402,6 @@ function DesktopSharedFileViewerImpl({
     viewMode === 'diff',
     diffRevision,
   );
-  const turnUnavailable = isTurnDiffUnavailable(diffContext);
   const artifacts = useWorktreeReview(
     projectId,
     worktreeId,
@@ -412,14 +460,7 @@ function DesktopSharedFileViewerImpl({
     (state) => state.byTabId[tabId],
   );
   const contentScrollPosition = useTabScrollPosition<HTMLElement>(tabId);
-  // Cmd/Ctrl+F file mode (CAN-3048): the shared floating find bar searches
-  // this preview through the shared headless preview search. Only searchable
-  // previews register, so images and editable raw text (whose editor keeps
-  // its own find) leave the shortcut alone. The hook unregisters while the
-  // page host or panel tab is hidden, so the bar never outlives the preview.
   const fileFind = useFilePreviewFindController({
-    // Shown panels register whether or not they are the active one, so a
-    // file beside the active browser group still offers its toggle.
     enabled: active && viewMode !== 'diff',
     scopeKey: tabId,
     title: findFileTitle(filePath),
@@ -427,8 +468,6 @@ function DesktopSharedFileViewerImpl({
   });
   const previewSearchState = fileFind.state;
   const requestPreviewSearch = fileFind.viewerProps.onPreviewSearchRequest;
-  // Projected once per state change: the reporter serializes its value on
-  // every change of identity.
   const previewSearchReport = useMemo(
     () => ({ ...previewSearchState }),
     [previewSearchState],
@@ -457,8 +496,6 @@ function DesktopSharedFileViewerImpl({
         contentScrollPosition.scrollRef.current = node;
       },
       onScroll: contentScrollPosition.handleScroll,
-      // Late-loading content (images, embedded markdown assets) grows the
-      // scroll extents after mount; re-apply the persisted position then.
       onContentLoaded: contentScrollPosition.scheduleRestoreScrollPosition,
     }),
     [
@@ -475,10 +512,6 @@ function DesktopSharedFileViewerImpl({
     setImageSaveSupport(undefined);
     setError(null);
     setRootsRetryable(false);
-    // A Branch-from destination is registered and selected during two-phase
-    // creation, before its checkout directories are guaranteed to exist.
-    // Keep the panel neutral and let the git-ready transition perform the
-    // first root resolution instead of caching a transient missing failure.
     if (worktreeSetupPhase === 'git-pending') {
       return (): void => {
         cancelled = true;
@@ -500,12 +533,7 @@ function DesktopSharedFileViewerImpl({
           fileRootLocalId: match.root.repoId,
           relativePath: match.relativePath,
         };
-        // Register this tab against the canonical shared session BEFORE the
-        // viewer mounts and opens it. Registration is reference-counted per
-        // canonical key and intentionally survives inactive-tab unmounts — the
-        // chat-tab close path (releaseTab) is the sole owner of teardown. A
-        // tab with unsaved changes stays on its session.
-        if (!registerFileTab(tabId, resolvedRequest)) return;
+        if (!registerFileTab(tabId, resolvedRequest, filePath)) return;
         setResolvedRoot(match.root);
         setRequest(resolvedRequest);
       })
@@ -578,9 +606,13 @@ function DesktopSharedFileViewerImpl({
   const rendersAsImage = renderKind === 'image';
   const rendersAsHtml = renderKind === 'html';
   const rendersAsDocument = isRichDocumentRenderKind(renderKind);
-  // Reveal and default-app opening are offered for any previewable file with
-  // a local path in a writable scope. Main applies each route's authorization;
-  // scoped reveal also canonicalizes the path against the workspace roots.
+  useMonacoEditorLoad(
+    active &&
+      !readOnly &&
+      viewMode !== 'diff' &&
+      !rendersAsImage &&
+      !rendersAsDocument,
+  );
   const localFileRequest = useMemo(
     () =>
       localFiles
@@ -592,7 +624,6 @@ function DesktopSharedFileViewerImpl({
         : undefined,
     [filePath, localFiles, projectId, readOnly, worktreeId],
   );
-  // Keyed by the file so a failure never follows the tab to another file.
   const localActionScope = `${projectId}/${worktreeId}/${filePath}`;
   const [localActionError, setLocalActionError] = useState<{
     scope: string;
@@ -636,7 +667,6 @@ function DesktopSharedFileViewerImpl({
   const openFileExternally = useCallback((): void => {
     runLocalFileAction('open-external');
   }, [runLocalFileAction]);
-  // A cloud chat's deliverable saves through main's save dialog (CAN-6587).
   const cloudFileLocation = localFiles ? null : parseWebCoreFilePath(filePath);
   const cloudDeliverable =
     cloudFileLocation !== null &&
@@ -663,7 +693,6 @@ function DesktopSharedFileViewerImpl({
             : CLOUD_FILE_DOWNLOAD_FAILED,
       )
       .catch((error: unknown) => {
-        // A thrown download is an IPC or relay failure, not a refusal.
         reportClientAppError(error);
         return CLOUD_FILE_DOWNLOAD_FAILED;
       })
@@ -700,10 +729,6 @@ function DesktopSharedFileViewerImpl({
       return;
     }
 
-    // Main resolves scripts again from the checked-out worktree. If that
-    // resolution skips a renderer-predicted setup script, no run event exists
-    // to end the friendly missing-file state. Allow the event a short grace
-    // period, then perform the final one-shot read instead of spinning forever.
     const timeoutId = window.setTimeout(() => {
       setSetupWaitExpired(true);
     }, SETUP_RUN_START_GRACE_MS);
@@ -730,10 +755,6 @@ function DesktopSharedFileViewerImpl({
       } else if (rendersAsImage) {
         setImageRetryGeneration((generation) => generation + 1);
       } else {
-        // Keep the friendly loading state through the final read. If the first
-        // read is still in flight, the effect below waits for it to settle
-        // before issuing this setup-complete recheck, avoiding an in-flight
-        // dedup race.
         setSetupRecheckPending(true);
       }
     }
@@ -747,20 +768,10 @@ function DesktopSharedFileViewerImpl({
       return;
     }
 
-    // Consume the one-shot latch before openFile synchronously publishes its
-    // loading session. Otherwise that new session identity cleans up this
-    // effect before the refresh settles and leaves the latch armed forever.
     setSetupRecheckPending(false);
     void refreshFile(request);
   }, [refreshFile, request, session, sessionMissing, setupRecheckPending]);
 
-  // Selection → composer capture (CAN-1250). The editor reports the exact
-  // selected range; this host attaches the file/repo identity and the live
-  // session's revision state (dirty buffer, confirmed mtime) and stages it
-  // directly on the target chat tab. Staging goes through the store — not a
-  // visible-composer event — because the default panel layout tabs the editor
-  // and the composer into the same leaf, so the composer is usually hidden
-  // while the user is selecting text in the editor.
   const requestRef = useRef(request);
   requestRef.current = request;
   const onAddSelectionToChat = useMemo(
@@ -771,10 +782,6 @@ function DesktopSharedFileViewerImpl({
         const chat = useChatStore.getState();
         const worktreeChat = chat.worktreeChats[`${projectId}/${worktreeId}`];
         if (!worktreeChat) return null;
-        // Prefer the active chat tab, then the explicitly tracked last
-        // editable chat, then the first editable chat tab — legacy persisted
-        // files predate `lastActiveEditableChatId`, and a silent no-op while
-        // chat tabs exist reads as "Send to Chat does nothing".
         const targetTabId = resolveSelectionTargetTabId({
           tabs: worktreeChat.tabs,
           activeTabId: worktreeChat.activeTabId,
@@ -818,8 +825,6 @@ function DesktopSharedFileViewerImpl({
     [fileViewerStoreApi, filePath, projectId, worktreeId],
   );
 
-  // The capture confirmation names its destination chat and offers a jump to
-  // it — the composer is usually hidden behind this same panel leaf.
   const onShowSelectionTarget = useMemo(
     () =>
       (targetTabId: string): void => {
@@ -836,9 +841,6 @@ function DesktopSharedFileViewerImpl({
     );
   });
 
-  // Appends text to this worktree's selection-target chat composer (the
-  // same chat Send to Chat uses) and switches to that chat. Existing draft
-  // text is kept; nothing is sent. Returns false when no chat can take it.
   const insertIntoTargetChat = useCallback(
     (text: string): boolean => {
       const chat = useChatStore.getState();
@@ -865,10 +867,6 @@ function DesktopSharedFileViewerImpl({
       document.dispatchEvent(
         new CustomEvent(INSERT_CHAT_TEXT_EVENT, { detail }),
       );
-      // A composer can be absent while its tab is in an unmounted panel.
-      // Preserve the old saved-draft path strictly as a fallback; mounted
-      // composers must update their live Slate value so the insertion cannot
-      // be overwritten by their next draft save.
       if (!handled) {
         const currentDraft = chat.getTabDraft(targetTabId) ?? [];
         const block: Descendant = {
@@ -889,8 +887,6 @@ function DesktopSharedFileViewerImpl({
     setCommentPopover(null);
   }, [commentPopover, insertIntoTargetChat]);
 
-  // CAN-5362: drafts a follow-up for an overlapping passage. It only adds
-  // text to the composer; the comparison, choices and buffer are untouched.
   const onAskToKeepEdits = useCallback(
     (prompt: string): void => {
       insertIntoTargetChat(prompt);
@@ -902,7 +898,6 @@ function DesktopSharedFileViewerImpl({
     const wasActive = previousActiveRef.current;
     previousActiveRef.current = active;
     if (!active || wasActive || !request) return;
-    // A video re-read would reload up to 100 MiB and reset playback position.
     if (renderKind === 'video') return;
     if (rendersAsDocument) {
       setDocumentRetryGeneration((generation) => generation + 1);
@@ -928,11 +923,19 @@ function DesktopSharedFileViewerImpl({
     [filePath, projectId, worktreeId],
   );
   const renderRichDocument = useDesktopRichDocumentRenderer();
+  const documentKinds = useMemo(desktopDocumentKinds, []);
+  const decodesBytes = localFiles && decodedPreviewKind(filePath) !== null;
+  useEffect(() => {
+    if (!decodesBytes) return undefined;
+    return localChatBackend().chat.onAgentSecretsChanged((event): void => {
+      if (event.valuesChanged)
+        setDocumentRetryGeneration((generation) => generation + 1);
+    });
+  }, [decodesBytes]);
 
   const resolveFileReference = useMemo(
     () =>
       (href: string): ReturnType<typeof window.api.resolveFileReference> =>
-        // The web core resolves transcript links only, never markdown-relative ones.
         isWebCoreScope(worktreeId)
           ? Promise.resolve(null)
           : window.api.resolveFileReference({
@@ -985,8 +988,6 @@ function DesktopSharedFileViewerImpl({
     ],
   );
 
-  // Diagram pictures are created beside the document when this scope can
-  // write and main advertises create-only image saves; otherwise they download.
   const diagramSaveDestination = useMemo(
     () =>
       desktopDiagramSaveDestination({
@@ -1215,42 +1216,32 @@ function DesktopSharedFileViewerImpl({
   const renderEditor = useMemo(
     () =>
       (slot: FileEditorSlot): JSX.Element => (
-        <Suspense
-          fallback={
-            <div className="flex min-h-0 flex-1 items-center justify-center">
-              <LoadingRegion layout="fill" />
-            </div>
+        <MonacoEditorContent
+          tabId={tabId}
+          filePath={filePath}
+          language={getMonacoLanguage(slot.filePath, slot.language)}
+          value={slot.value}
+          onChange={slot.onChange}
+          presentation={
+            slot.reveal
+              ? {
+                  revision: slot.reveal.revision ?? 0,
+                  line: slot.reveal.line,
+                  ...(slot.reveal.lineEnd !== undefined
+                    ? { lineEnd: slot.reveal.lineEnd }
+                    : {}),
+                }
+              : undefined
           }
-        >
-          <MonacoFileEditor
-            tabId={tabId}
-            filePath={filePath}
-            language={getMonacoLanguage(slot.filePath, slot.language)}
-            value={slot.value}
-            onChange={slot.onChange}
-            // The shared viewer composes host links with its own reveals
-            // (an overlapping passage), so Monaco follows the slot.
-            presentation={
-              slot.reveal
-                ? {
-                    revision: slot.reveal.revision ?? 0,
-                    line: slot.reveal.line,
-                    ...(slot.reveal.lineEnd !== undefined
-                      ? { lineEnd: slot.reveal.lineEnd }
-                      : {}),
-                  }
-                : undefined
-            }
-            revealReady={slot.revealReady}
-            annotations={comments.document.annotations}
-            commentThreads={comments.document.commentThreads}
-            onSelectionComment={openSelectionComposer}
-            onOpenAnnotation={openAnnotation}
-            onOpenCommentThread={openThread}
-            onAddSelectionToChat={onAddSelectionToChat}
-            onShowSelectionTarget={onShowSelectionTarget}
-          />
-        </Suspense>
+          revealReady={slot.revealReady}
+          annotations={comments.document.annotations}
+          commentThreads={comments.document.commentThreads}
+          onSelectionComment={openSelectionComposer}
+          onOpenAnnotation={openAnnotation}
+          onOpenCommentThread={openThread}
+          onAddSelectionToChat={onAddSelectionToChat}
+          onShowSelectionTarget={onShowSelectionTarget}
+        />
       ),
     [
       comments.document.annotations,
@@ -1265,9 +1256,6 @@ function DesktopSharedFileViewerImpl({
     ],
   );
 
-  // Files picked in the breadcrumb menu open as this tab's SIBLING (same
-  // panel group, right after it); already-open files only activate — the
-  // sync bridge drops placement hints for tabs whose panel exists.
   const openFileAsSibling = useCallback(
     (file: { absolutePath: string; filename: string }): void => {
       const openedTabId = useChatStore
@@ -1296,11 +1284,6 @@ function DesktopSharedFileViewerImpl({
     [openFileAsSibling, projectId, resolvedRoot, worktreeId],
   );
 
-  // Every header action shares one quiet toolbar control so the row reads as
-  // a single set: view controls first (diff, then the viewer's own source
-  // toggle), then Share, then ⋯ with the ways to open the file elsewhere,
-  // then panel chrome (CAN-8480). Only the diff toggle keeps visible text,
-  // because its counts are data.
   const existingDiffHeaderAction =
     diffTarget || viewMode === 'diff' || storedDiffContext ? (
       <HeaderActionButton
@@ -1344,9 +1327,6 @@ function DesktopSharedFileViewerImpl({
         )}
       </HeaderActionButton>
     ) : null;
-  // The file's "open elsewhere" rows, behind the header's ⋯ (CAN-8480).
-  // Labels match the file tree's context menu; a row that can't apply is
-  // left out.
   const moreActions: ActionMenuItem[] = [];
   if (rendersAsHtml) {
     moreActions.push({
@@ -1396,9 +1376,6 @@ function DesktopSharedFileViewerImpl({
       />
     </div>
   ) : null;
-  // Share as artifact (CAN-8018): a file on this computer as saved on disk,
-  // never a diff view or a read-only recipient's copy. The shared button
-  // hides itself for unsupported kinds and when the capability is off.
   const shareArtifactHeaderAction =
     request &&
     fileViewerSharesFile({
@@ -1427,10 +1404,6 @@ function DesktopSharedFileViewerImpl({
       />
     ) : null;
   const headerActions = existingDiffHeaderAction;
-  // Content headers end [Share] [⋯] before the host's panel chrome
-  // (CAN-8480). A failed open or download shows inline ahead of them, never
-  // in the menu. Undefined when nothing fills it, so the header row isn't
-  // forced open by an empty fragment.
   const composedTrailingHeaderActions =
     localActionErrorNotice ||
     shareArtifactHeaderAction ||
@@ -1481,10 +1454,6 @@ function DesktopSharedFileViewerImpl({
   ];
   const richAnnotationMarkers =
     viewMode !== 'raw' && rawLineCount > 0 && richMarkers.length ? (
-      // The strip overlays the scroll container from outside it, so it must
-      // stay beside that container's scrollbar rail and let pointer input
-      // through everywhere but its marker buttons. Covering the rail stops the
-      // thumb from being dragged and swallows wheel input (CAN-3518).
       <div
         className="pointer-events-none absolute bottom-3 right-[var(--canopy-scrollbar-rail-size)] top-14 z-20 w-2"
         aria-label="File annotations"
@@ -1498,8 +1467,6 @@ function DesktopSharedFileViewerImpl({
               ? startRatio
               : (marker.endLine - 1) / (rawLineCount - 1);
           return (
-            // The positioned span owns the gutter geometry (the tooltip
-            // wrapper is `relative`); the marker button fills it.
             <span
               key={marker.id}
               className="pointer-events-auto absolute right-0 flex min-h-1 w-2"
@@ -1546,9 +1513,6 @@ function DesktopSharedFileViewerImpl({
       )
     : undefined;
 
-  // Session replay records the viewer chrome (path header, diff toolbar,
-  // status). The file content blocks itself: `FileViewer` blocks its bodies,
-  // and the Monaco editor, Monaco diff, and diff view each carry a block.
   if (error) {
     return (
       <div className="flex min-h-0 flex-1 items-center justify-center">
@@ -1618,9 +1582,6 @@ function DesktopSharedFileViewerImpl({
               : undefined
           }
           {...(readOnly ? {} : { renderEditor })}
-          // CAN-5004: the file's own project, not the navigation mode, picks
-          // the vocabulary; the viewer still falls back to Source when the
-          // file cannot be edited.
           rawViewLabel={project?.type === 'cowork' ? 'edit' : 'source'}
           viewMode={viewMode === 'diff' ? 'raw' : viewMode}
           alternateContent={
@@ -1782,46 +1743,47 @@ function DesktopSharedFileViewerImpl({
                     }
                   />
                 ) : !snapshot ? (
-                  <LoadingRegion layout="fill" />
-                ) : (
+                  <LoadingRegion layout="fill" delayMs={100} />
+                ) : snapshot.data.binary || snapshot.data.imagePreview ? (
                   <Suspense fallback={<LoadingRegion layout="fill" />}>
-                    {snapshot.data.binary || snapshot.data.imagePreview ? (
-                      <DiffMediaView
-                        {...snapshot.data}
-                        loading={false}
-                        viewMode={diffSplit ? 'split' : 'unified'}
-                      />
-                    ) : (
-                      <MonacoFileDiff
-                        tabId={`${projectId}/${worktreeId}/${tabId}`}
-                        filePath={filePath}
-                        snapshot={snapshot}
-                        viewState={diffViewState}
-                        split={diffSplit}
-                        onSplitChange={setDiffSplit}
-                        annotations={comments.document.annotations}
-                        onOpenLine={(side, line, anchorRect): void => {
-                          if (!commentsAvailable) return;
-                          setCommentPopover({
-                            mode: 'line',
-                            side,
-                            line,
-                            anchorRect,
-                          });
-                        }}
-                        threads={comments.document.commentThreads}
-                        onComment={(anchor, anchorRect): void => {
-                          if (!commentsAvailable) return;
-                          setCommentPopover({
-                            mode: 'selection',
-                            anchor: { ...anchor, repoId: diffContext.repoId },
-                            anchorRect,
-                          });
-                        }}
-                        reveal={diffReveal}
-                      />
-                    )}
+                    <DiffMediaView
+                      {...snapshot.data}
+                      loading={false}
+                      viewMode={diffSplit ? 'split' : 'unified'}
+                    />
                   </Suspense>
+                ) : !monacoDiffLoad ? (
+                  <LoadingRegion layout="fill" delayMs={100} />
+                ) : (
+                  <MonacoDiffContent
+                    load={monacoDiffLoad}
+                    tabId={`${projectId}/${worktreeId}/${tabId}`}
+                    filePath={filePath}
+                    snapshot={snapshot}
+                    viewState={diffViewState}
+                    split={diffSplit}
+                    onSplitChange={setDiffSplit}
+                    annotations={comments.document.annotations}
+                    onOpenLine={(side, line, anchorRect): void => {
+                      if (!commentsAvailable) return;
+                      setCommentPopover({
+                        mode: 'line',
+                        side,
+                        line,
+                        anchorRect,
+                      });
+                    }}
+                    threads={comments.document.commentThreads}
+                    onComment={(anchor, anchorRect): void => {
+                      if (!commentsAvailable) return;
+                      setCommentPopover({
+                        mode: 'selection',
+                        anchor: { ...anchor, repoId: diffContext.repoId },
+                        anchorRect,
+                      });
+                    }}
+                    reveal={diffReveal}
+                  />
                 )}
               </div>
             ) : undefined
@@ -1862,7 +1824,7 @@ function DesktopSharedFileViewerImpl({
           documentRetryGeneration={documentRetryGeneration}
           resolveDocumentBytes={localFiles ? resolveDocumentBytes : undefined}
           renderRichDocument={renderRichDocument}
-          supportedDocumentKinds={DESKTOP_DOCUMENT_KINDS}
+          supportedDocumentKinds={documentKinds}
           documentRecoveryHint={pt(uiText.officePreview.parseFailedRecovery)}
         />
         {!rendersAsDocument && viewMode !== 'diff' && richAnnotationMarkers}

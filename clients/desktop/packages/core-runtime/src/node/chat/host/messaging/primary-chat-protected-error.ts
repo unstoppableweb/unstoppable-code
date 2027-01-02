@@ -4,12 +4,6 @@ import {
   type PrimaryChatRefusal,
 } from '@canopy/protocol/chat-targets';
 
-/**
- * Thrown by chat paths outside `ChatStateService.command()` (copies, moves,
- * compatibility writes, Work Entry archive) when they would remove, archive,
- * fork, close, move or auto-archive a Primary chat. Commands answer with
- * `outcome: 'rejected'` and the same `refusal` instead.
- */
 export class PrimaryChatProtectedError extends Error {
   readonly code = PRIMARY_CHAT_PROTECTED_CODE;
   readonly refusal: PrimaryChatRefusal;
@@ -33,7 +27,6 @@ const OPERATION_LABEL: Record<PrimaryChatProtectedOperation, string> = {
   auto_archive: 'auto-archived',
 };
 
-/** One sentence for the free-text `reason` beside the typed refusal. */
 export function primaryChatProtectedMessage(
   operation: PrimaryChatProtectedOperation,
 ): string {

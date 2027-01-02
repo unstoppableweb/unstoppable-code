@@ -34,13 +34,6 @@ const SESSION_KNOWN_ERRORS: readonly KnownSettingsError[] = [
   { code: 'not_found', copy: SESSION_NOT_FOUND_COPY },
 ];
 
-/**
- * `/organization/[orgId]/transcripts/sessions/[sessionId]`: one shared
- * session, owners only. The transcript loads on mount through
- * `organization.transcripts.session` (the first page records the view) and
- * further turns load as the reader scrolls. Download offers Markdown and
- * JSONL through the host's download port.
- */
 export function OrganizationTranscriptSessionPage({
   page,
 }: SettingsPageProps<'organization.transcripts.session'>): JSX.Element {

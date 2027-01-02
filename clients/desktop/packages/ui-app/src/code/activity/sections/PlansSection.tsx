@@ -37,25 +37,11 @@ export interface PlansSectionProps {
   readonly plans: readonly RemoteControlPlan[];
   readonly onGetPlan?: (planId: string) => Promise<RemoteControlPlanDetail>;
   readonly onImplementPlan?: (plan: RemoteControlPlan) => void;
-  /**
-   * Hand the finished plan to a `plan_ready` pipeline (CAN-3019). Desktop
-   * overrides this section body entirely, so this action is web-only today.
-   */
   readonly onRunPlanPipeline?: (plan: RemoteControlPlan) => void;
-  /**
-   * Open the host's plan import. Without it the empty state only explains
-   * where plans come from; no web host can import yet.
-   */
   readonly onImportPlan?: () => void;
-  /**
-   * Stored plans the host's read left out because they couldn't be read
-   * (CAN-6695). The Portal's plan list carries no count yet, so web hosts
-   * leave it out until the Plans view reads core.plan.list.
-   */
   readonly skippedPlans?: number;
 }
 
-/** A list summary's stored review, or the loaded detail's. */
 function planReviewStatus(plan: RemoteControlPlan): string | undefined {
   return (
     plan.reviewStatus ??
@@ -71,11 +57,6 @@ type PlanLoadState =
   | { status: 'idle' | 'loading' | 'failed' }
   | { status: 'loaded'; detail: RemoteControlPlanDetail };
 
-/**
- * A listed plan with its body loaded on request: the plan to show (the
- * listed summary merged with the loaded detail), the load action when the
- * body is missing and the host can load it, and the load state.
- */
 function usePlanDetail(
   listedPlan: RemoteControlPlan,
   onGetPlan: PlansSectionProps['onGetPlan'],
@@ -120,7 +101,6 @@ function usePlanDetail(
   return { plan, load, loadState };
 }
 
-/** The key that remounts a plan's row or card when a new revision lists. */
 function planRenderKey(plan: RemoteControlPlan): string {
   return JSON.stringify([
     plan.localId ?? plan.title,
@@ -129,10 +109,6 @@ function planRenderKey(plan: RemoteControlPlan): string {
   ]);
 }
 
-/**
- * One plan in the Activity card. A click loads a plan not yet loaded;
- * Implement and Workflow are on the row's right-click menu once it is.
- */
 function PlansCardPlanRow({
   plan: listedPlan,
   onGetPlan,
@@ -173,8 +149,6 @@ function PlansCardPlanRow({
   return (
     <PlanCardRow
       title={plan.title}
-      // The Portal projection carries no execution evidence, so web shows
-      // the stored review only (never running or done).
       status={
         resolvePlanDisplayStatus({ reviewStatus: planReviewStatus(plan) }).kind
       }
@@ -185,10 +159,6 @@ function PlansCardPlanRow({
   );
 }
 
-/**
- * The section inside the Activity card: one row per plan, its review status
- * as the glyph.
- */
 function PlansCardRows(props: PlansSectionProps): JSX.Element {
   const { plans } = props;
   if (plans.length === 0) {
@@ -221,11 +191,7 @@ function PlanCard({
   onRunPlanPipeline,
 }: PlansSectionProps & { readonly plan: RemoteControlPlan }): JSX.Element {
   const { plan, load, loadState } = usePlanDetail(listedPlan, onGetPlan);
-  // The revision the badge shows and Implement sends (see
-  // `buildSendPlanCommand`), so the label names the body the agent receives.
   const revision = plan.revisionNumber ?? plan.latestRevisionNumber;
-  // List summaries carry the stored review in `status`; loaded details also
-  // supply `reviewStatus`. Both are projections of the same review enum.
   const reviewStatus = planReviewStatus(plan);
   const executionUnavailable = isCursorPlanExecutionUnavailable(plan);
   const actions: PlanActionButtonRowItem[] = [];
@@ -237,9 +203,6 @@ function PlanCard({
       dataTestId: `activity-plan-send-${plan.localId ?? plan.title}`,
     });
   }
-  // After Implement, behind the same `plan.content` gate Implement
-  // uses: a pipeline receives the plan body, so an unloaded plan has nothing
-  // to dispatch. The label must stay unique — `PlanActionButtonRow` keys on it.
   if (plan.content && onRunPlanPipeline && !executionUnavailable) {
     actions.push({
       label: 'Workflow',
@@ -248,8 +211,6 @@ function PlanCard({
       dataTestId: `activity-plan-pipeline-${plan.localId ?? plan.title}`,
     });
   }
-  // Copy plan is the shared action desktop's plan header and card use too
-  // (CAN-5354); an unloaded plan keeps Copy visible beside Load.
   const copyAction = (
     <PlanCopyAction
       state={planCopyStateFromMarkdown(plan.content)}
@@ -257,7 +218,6 @@ function PlanCard({
       dataTestId={`activity-plan-copy-${plan.localId ?? plan.title}`}
     />
   );
-  // Load stays visible while the body loads, disabled until it answers.
   if (load !== undefined || loadState.status === 'loading') {
     actions.push({
       label: 'Load',
@@ -291,8 +251,6 @@ function PlanCard({
           {plan.status && plan.status !== reviewStatus && (
             <span className="shrink-0">{plan.status}</span>
           )}
-          {/* The Portal projection carries no execution evidence, so web shows
-            the stored review status only (never Implementing/Implemented). */}
           <PlanReviewStatusBadge
             className="shrink-0"
             status={resolvePlanDisplayStatus({ reviewStatus })}

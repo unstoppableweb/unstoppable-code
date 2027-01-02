@@ -1,8 +1,19 @@
 import { randomUUID } from 'node:crypto';
 import type { SyncModel } from '@canopy/memory-store/consolidation/index';
 import { stat } from 'node:fs/promises';
-import { dirname, join, resolve } from 'node:path';
-import type { CanopyHandlerContext, RuntimeModule } from '@canopy/core-runtime';
+import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import {
+  untilCallAborted,
+  type CanopyHandlerContext,
+  type RuntimeModule,
+} from '@canopy/core-runtime';
+import { createDaemonLocalMemoryPolicy } from '@canopy/core-runtime/node/memory';
+import type { LocalMemoryImportPorts } from '@canopy/memory-store/import/destination';
+import {
+  ImportRestageRefusedError,
+  prepareRestagedImportSource,
+} from '@canopy/memory-store/import/restage';
+import { deviceLocalImportScopeDir } from './memory-import';
 import {
   CORE_MEMORY_CONSOLIDATION_RUN_CALLER_GRANTS,
   CORE_MEMORY_CONSOLIDATION_RUN_OPERATIONS,
@@ -56,7 +67,8 @@ import {
   readLocalMemoryState,
   recordConsolidationRun,
   restoreConsolidatedSources,
-  runDeviceLocalConsolidation,
+  runDeviceLocalConsolidationPasses,
+  type runDeviceLocalConsolidation,
   runVerifiedLocalMemoryWrite,
   saveLocalMemorySnapshot,
   stageImportOriginalsAgain,
@@ -70,8 +82,7 @@ import {
 } from '@canopy/memory-store/consolidation/index';
 import {
   LocalMemoryPreconditionError,
-  recordMemoryEdit,
-  withMemoryWriteLock,
+  withMemoryRebuildLock,
 } from '@canopy/memory-store/edit-coordination';
 import {
   ensureOwnerOnlyMemoryDir,
@@ -90,6 +101,8 @@ import {
   LocalMemoryScopeLockTimeoutError,
 } from '@canopy/memory-store/scope-lock';
 import {
+  WorkerPipelineOwnerRequestSchema,
+  WorkerPipelineOwnerResultSchema,
   workerPipelineOwnerRequestRevision,
   type ExplorerMemoryTarget,
   type MemoryConsolidationStatus,
@@ -97,6 +110,7 @@ import {
   type WorkerPipelineOwnerRequest,
   type WorkerPipelineOwnerResult,
 } from '@canopy/protocol/canopy-core';
+import { MEMORY_REPLICA_ROOT_DIRNAME } from '@canopy/protocol/memory-sync';
 import { workspaceListedBy } from './memory-maintenance-reads';
 import { HELPER_ON_DEVICE_UNAVAILABLE_REASON } from '@canopy/core-runtime/node/agent/helpers';
 import { LocalMemoryWriteAdmissionError } from '@canopy/memory-store/memory-files';
@@ -135,50 +149,25 @@ const REBUILD_IMPORTS_UNUSABLE_REASON =
   "some imports couldn't be read back, so they weren't rebuilt";
 
 export interface DaemonMemoryConsolidationRunOptions {
-  /** The data root Electron main keeps its device-local memory under. */
   readonly dataRoot: string;
-  /**
-   * Whether the project is one the daemon's own read-only workspace reads list.
-   * Absent, workspace targets are refused `capability_unavailable`.
-   */
   readonly workspaceKnown?: (
     workspaceId: string,
     context: CanopyHandlerContext,
   ) => Promise<boolean>;
-  /** Owner channel for delegating helper LLM / model resolution to Electron main. */
   readonly owner?: Pick<PipelineOwnerChannel, 'broker' | 'ownerSubscribed'>;
-  /** Direct host port override (primarily for tests). */
   readonly host?: CoreMemoryConsolidationHostPort;
-  /** Shared single-run guard; defaults to a module-scoped tracker. */
   readonly runTracker?: ConsolidationRunTracker;
-  /** Optional hook notified when a scope's memory changes. */
   readonly onScopeChanged?: (target: ExplorerMemoryTarget) => void;
-  /** The account replicas a user or project run consolidates through (PR2). */
   readonly replicas?: DaemonReplicaConsolidation;
-  /** Optional deadline overrides (milliseconds) for tests. */
   readonly metadataDeadlineMs?: number;
   readonly helperDeadlineMs?: number;
-  /**
-   * The live Bots Labs gate for Bot-scope consolidation. Absent, the daemon
-   * reads `labs-experiments/bots-effective.json` (fail closed).
-   */
   readonly isBotsEnabled?: BotsEnabledCheck;
-  /**
-   * Asks the desktop owner whether a Bot run's Labs generation is still live,
-   * before each commit (as Explorer writes). Absent, only unbound runs pass.
-   */
   readonly checkBotGateGeneration?: BotGateGenerationCheck;
-  /** Background consolidation started and stopped with this module (O6). */
   readonly scheduler?: Pick<ConsolidationScheduler, 'start' | 'stop'>;
 }
 
-/**
- * The signed-in account's memory replicas, as memory sync serves them
- * (CAN-9910 PR2): where a scope lives, and one synced consolidation of it.
- */
 export interface DaemonReplicaConsolidation {
   resolveScope(target: ExplorerMemoryTarget): { readonly dir: string } | null;
-  /** One synced run of the replica at `dir`, the one the run was admitted to. */
   consolidate(
     target: ExplorerMemoryTarget,
     dir: string,
@@ -186,20 +175,12 @@ export interface DaemonReplicaConsolidation {
   ): Promise<ConsolidationTaskResult>;
 }
 
-/** What the run and status modules of one daemon graph share (PR2). */
 export interface DaemonMemoryConsolidationShared {
   readonly replicas: DaemonReplicaConsolidation;
   readonly runTracker: ConsolidationRunTracker;
   readonly scheduler?: Pick<ConsolidationScheduler, 'start' | 'stop'>;
 }
 
-/**
- * The daemon's one run registry: memory-store's per-scope map, the one its
- * sync engine reserves for a first enable and the snapshot restore takes, so
- * a scope never runs a consolidate, rebuild, restore or first enable twice
- * at once (CAN-9910 MS(b)). `end` and `reset` release only what this view
- * took.
- */
 export function localMemoryRunTracker(): ConsolidationRunTracker {
   const taken = new Set<string>();
   return {
@@ -210,8 +191,6 @@ export function localMemoryRunTracker(): ConsolidationRunTracker {
       taken.add(resolve(scopeDir));
       return true;
     },
-    // Only a scope this view still holds is released, never one a reset
-    // already gave up and another run took since.
     end(scopeDir) {
       if (taken.delete(resolve(scopeDir)))
         endLocalMemoryConsolidationRun(scopeDir);
@@ -230,7 +209,6 @@ export const daemonMemoryConsolidationShared = (
   runTracker: localMemoryRunTracker(),
 });
 
-/** A replica run commits through its lease, never by document writes. */
 const replicaScopeFor = (
   replicas: DaemonReplicaConsolidation,
 ): ConsolidationReplicaScope => ({
@@ -244,21 +222,12 @@ const replicaScopeFor = (
 const OLLAMA_MODEL_PREFIX = 'ollama-';
 const OLLAMA_CLOUD_MODEL = /(?:-cloud|:cloud)(?::|$)/iu;
 
-/**
- * Whether a resolved model id names an on-device Ollama model, never an
- * Ollama cloud one. Necessary, not sufficient: the host that runs the helper
- * still proves the route is local before any Bot memory leaves the folder.
- */
 function isOnDeviceModelId(model: string): boolean {
   return (
     model.startsWith(OLLAMA_MODEL_PREFIX) && !OLLAMA_CLOUD_MODEL.test(model)
   );
 }
 
-/**
- * Bot memory consolidates on-device only (CAN-9910 M-Bot): a Bot target whose
- * resolved model is not an on-device one is skipped before any helper runs.
- */
 function onDeviceForBots(
   host: CoreMemoryConsolidationHostPort,
 ): CoreMemoryConsolidationHostPort {
@@ -345,11 +314,6 @@ async function raiseMemoryOwnerRequest(
   return settlement.result.value;
 }
 
-/**
- * Whether an owner proves on-device helper routes for a Bot (CAN-9910 PR2).
- * An owner below revision 2 would read a Bot target as user memory, so the
- * Bot run is skipped instead of being raised to it.
- */
 function ownerServesBot(
   owner: Pick<PipelineOwnerChannel, 'broker' | 'ownerSubscribed'> | undefined,
   action: WorkerPipelineOwnerAction,
@@ -364,11 +328,11 @@ function ownerServesBot(
   );
 }
 
-function createOwnerHostPort(
+function createOwnerHelperPort(
   owner: Pick<PipelineOwnerChannel, 'broker' | 'ownerSubscribed'> | undefined,
   metadataDeadlineMs: number,
   helperDeadlineMs: number,
-): CoreMemoryConsolidationHostPort {
+): Pick<CoreMemoryConsolidationHostPort, 'resolveModel' | 'runHelper'> {
   return {
     async resolveModel(target, signal) {
       if (
@@ -404,6 +368,9 @@ function createOwnerHostPort(
           thinkingLevel: answer.thinkingLevel,
           ...(answer.modelConfigJson !== undefined
             ? { modelConfigJson: answer.modelConfigJson }
+            : {}),
+          ...(answer.contextWindow !== undefined
+            ? { contextWindowTokens: answer.contextWindow }
             : {}),
         };
       }
@@ -482,7 +449,30 @@ function createOwnerHostPort(
         message: answer.message ?? 'Memory consolidation helper failed.',
       };
     },
+  };
+}
 
+export function createDaemonMemoryConsolidationHost(
+  options: DaemonMemoryConsolidationRunOptions,
+): CoreMemoryConsolidationHostPort {
+  const {
+    dataRoot,
+    replicas,
+    metadataDeadlineMs = OWNER_METADATA_DEADLINE_MS,
+  } = options;
+  const policy = createDaemonLocalMemoryPolicy({ dataRoot });
+  const ports: LocalMemoryImportPorts = {
+    policy: (location) => policy.policy(location),
+    scopeDir: (scope) =>
+      replicas?.resolveScope(scope)?.dir ??
+      deviceLocalImportScopeDir(dataRoot, scope),
+  };
+  return {
+    ...createOwnerHelperPort(
+      options.owner,
+      metadataDeadlineMs,
+      options.helperDeadlineMs ?? OWNER_HELPER_DEADLINE_MS,
+    ),
     async restageImport(target, sourcePath, previous, signal) {
       if (target.scope === 'bot')
         return {
@@ -490,10 +480,19 @@ function createOwnerHostPort(
           refusalKind: 'error',
           message: 'Bot memory has no imports to restage.',
         };
-      const answer = await raiseMemoryOwnerRequest(
-        owner,
-        'owner.memory.consolidation.restageImport',
-        {
+      const aborted = {
+        ok: false,
+        refusalKind: 'error',
+        message: 'aborted',
+      } as const;
+      const invalid = {
+        ok: false,
+        refusalKind: 'error',
+        message: REBUILD_IMPORTS_NOT_RESTAGED_REASON,
+      } as const;
+      if (signal.aborted) return aborted;
+      if (
+        !WorkerPipelineOwnerRequestSchema.safeParse({
           action: 'owner.memory.consolidation.restageImport',
           target,
           sourcePath,
@@ -501,52 +500,54 @@ function createOwnerHostPort(
             fileHash: previous.fileHash,
             importedAt: previous.importedAt,
             stagedAs: previous.stagedAs,
-            ...(previous.checkedAt !== undefined
-              ? { checkedAt: previous.checkedAt }
-              : {}),
-            ...(previous.consolidatedAt !== undefined
-              ? { consolidatedAt: previous.consolidatedAt }
-              : {}),
-            ...(previous.sourceTool !== undefined
-              ? { sourceTool: previous.sourceTool }
-              : {}),
-            ...(previous.repo !== undefined ? { repo: previous.repo } : {}),
-            ...(previous.workspaceId !== undefined
-              ? { workspaceId: previous.workspaceId }
-              : {}),
-            ...(previous.modified !== undefined
-              ? { modified: previous.modified }
-              : {}),
-            ...(previous.noteId !== undefined
-              ? { noteId: previous.noteId }
-              : {}),
-            ...(previous.retiredAt !== undefined
-              ? { retiredAt: previous.retiredAt }
-              : {}),
+            checkedAt: previous.checkedAt,
+            consolidatedAt: previous.consolidatedAt,
+            sourceTool: previous.sourceTool,
+            repo: previous.repo,
+            workspaceId: previous.workspaceId,
+            modified: previous.modified,
+            noteId: previous.noteId,
+            retiredAt: previous.retiredAt,
           },
-        },
-        metadataDeadlineMs,
-        signal,
-      );
-      if (answer.kind !== 'memory.consolidation.restageImport') {
-        throw new Error(
-          'Unexpected owner response for owner.memory.consolidation.restageImport.',
-        );
+        }).success
+      ) {
+        return invalid;
       }
-      if (answer.ok && answer.entry) {
+      const deadline = AbortSignal.any([
+        signal,
+        AbortSignal.timeout(metadataDeadlineMs),
+      ]);
+      try {
+        const prepared = await untilCallAborted(
+          prepareRestagedImportSource({
+            ports,
+            scopeDir: deviceLocalImportScopeDir(dataRoot, target),
+            target,
+            sourcePath,
+            previous,
+          }),
+          deadline,
+        );
+        if (deadline.aborted) return aborted;
+        if (
+          !WorkerPipelineOwnerResultSchema.safeParse({
+            kind: 'memory.consolidation.restageImport',
+            ok: true,
+            ...prepared,
+          }).success
+        ) {
+          return invalid;
+        }
+        return { ok: true, ...prepared };
+      } catch (error) {
+        if (deadline.aborted) return aborted;
         return {
-          ok: true,
-          entry: answer.entry,
-          ...(answer.stagedContent !== undefined
-            ? { stagedContent: answer.stagedContent }
-            : {}),
+          ok: false,
+          refusalKind:
+            error instanceof ImportRestageRefusedError ? error.kind : 'error',
+          message: failureReason(error),
         };
       }
-      return {
-        ok: false,
-        refusalKind: answer.refusalKind ?? 'error',
-        message: answer.message ?? REBUILD_IMPORTS_NOT_RESTAGED_REASON,
-      };
     },
   };
 }
@@ -575,7 +576,7 @@ type RebuildExecution =
   | { readonly ok: false; readonly reason: string };
 
 const runModelCall = (
-  host: CoreMemoryConsolidationHostPort,
+  host: Pick<CoreMemoryConsolidationHostPort, 'runHelper'>,
   target: ExplorerMemoryTarget,
   model: Extract<ConsolidationModelResolution, { status: 'ready' }>,
   signal: AbortSignal,
@@ -631,7 +632,7 @@ export function memorySyncModel(
   target: ExplorerMemoryTarget,
   signal: AbortSignal,
 ): Promise<SyncModel | null> {
-  const host = createOwnerHostPort(
+  const host = createOwnerHelperPort(
     owner,
     OWNER_METADATA_DEADLINE_MS,
     OWNER_HELPER_DEADLINE_MS,
@@ -641,6 +642,9 @@ export function memorySyncModel(
       ? {
           model: model.model,
           thinkingLevel: model.thinkingLevel,
+          ...(model.contextWindowTokens !== undefined
+            ? { contextWindowTokens: model.contextWindowTokens }
+            : {}),
           generate: runModelCall(host, target, model, signal),
           shouldContinue: () => !signal.aborted,
         }
@@ -698,7 +702,7 @@ function createMemoryStorePort(
       try {
         restaged = await stageImportOriginalsAgain(
           scopeDir,
-          sources.imports.restages,
+          sources.imports,
           async ({ sourcePath, previous }) => {
             const answer = await host.restageImport(
               target,
@@ -748,7 +752,7 @@ function createMemoryStorePort(
                   throw error;
                 }
               }
-              return answer.entry;
+              return answer;
             }
             if (
               answer.refusalKind === 'moved' ||
@@ -774,7 +778,10 @@ function createMemoryStorePort(
       }
       sources = await planSources();
       if (!sources.ok) return abandon(sources.reason);
-      if (sources.imports.restages.length > 0) {
+      if (
+        sources.imports.originalLedger !== restaged.writtenLedger ||
+        sources.imports.restages.length > 0
+      ) {
         return abandon(REBUILD_IMPORTS_NOT_RESTAGED_REASON);
       }
     }
@@ -939,10 +946,13 @@ function createMemoryStorePort(
       signal,
     }) =>
       withDataRoot(async () => {
-        const result = await runDeviceLocalConsolidation({
+        const result = await runDeviceLocalConsolidationPasses({
           scopeDir,
           model: runModelCall(host, target, model, signal),
           allowTopicPruning: false,
+          ...(model.contextWindowTokens !== undefined
+            ? { contextWindowTokens: model.contextWindowTokens }
+            : {}),
           ...(shouldContinue !== undefined ? { shouldContinue } : {}),
           ...(snapshotBeforeWrite !== undefined ? { snapshotBeforeWrite } : {}),
         });
@@ -971,32 +981,40 @@ function createMemoryStorePort(
       signal,
     }) =>
       withDataRoot(async (): Promise<ConsolidationRebuildExecutionOutcome> => {
-        const prepared = await withMemoryWriteLock(scopeDir, async () => {
-          const currentFiles = await listMemoryReplacementFiles(
-            scopeDir,
-            dataRoot,
-          );
-          if (memoryReplacementRevision(currentFiles) !== expectedRevision) {
-            throw new LocalMemoryPreconditionError();
-          }
-          await recordMemoryEdit(scopeDir);
-          const plan = await planRebuild(target, scopeDir, host, signal);
-          if (!plan.ok) return plan;
-          const executed = await executeRebuildPlan(scopeDir, plan);
-          return executed.ok
-            ? {
-                ok: true as const,
-                plan,
-                restored: executed.restored,
-                tracker: executed.tracker,
-              }
-            : {
-                ok: false as const,
-                status: 'failed' as const,
-                reason: executed.reason,
-                snapshotId: plan.snapshotId,
-              };
-        });
+        const prepared = await withMemoryRebuildLock(
+          scopeDir,
+          async (recordEdit) => {
+            const currentFiles = await listMemoryReplacementFiles(
+              scopeDir,
+              dataRoot,
+            );
+            if (memoryReplacementRevision(currentFiles) !== expectedRevision) {
+              throw new LocalMemoryPreconditionError();
+            }
+            const plan = await planRebuild(target, scopeDir, host, signal);
+            if (!plan.ok) return plan;
+            try {
+              await recordEdit(plan.sources.originalLedger !== null);
+            } catch (error) {
+              await plan.restaged?.undo();
+              throw error;
+            }
+            const executed = await executeRebuildPlan(scopeDir, plan);
+            return executed.ok
+              ? {
+                  ok: true as const,
+                  plan,
+                  restored: executed.restored,
+                  tracker: executed.tracker,
+                }
+              : {
+                  ok: false as const,
+                  status: 'failed' as const,
+                  reason: executed.reason,
+                  snapshotId: plan.snapshotId,
+                };
+          },
+        );
 
         if (!prepared.ok) {
           return {
@@ -1054,11 +1072,15 @@ function createMemoryStorePort(
               return { status: 'failed', reason: resolved.reason };
             }
             try {
-              return await runDeviceLocalConsolidation({
+              return await runDeviceLocalConsolidationPasses({
                 scopeDir,
                 model: runModelCall(host, target, resolved, signal),
                 allowTopicPruning: false,
                 snapshotBeforeWrite: false,
+                maxPasses: 1,
+                ...(resolved.contextWindowTokens !== undefined
+                  ? { contextWindowTokens: resolved.contextWindowTokens }
+                  : {}),
               });
             } catch (error) {
               if (error instanceof LocalMemoryWriteAdmissionError) throw error;
@@ -1150,21 +1172,11 @@ function createMemoryStorePort(
   };
 }
 
-/**
- * Composes `core.memory.consolidation.run` and
- * `core.memory.consolidation.rebuild` on the daemon (CAN-9910 M2b).
- */
 export function createDaemonMemoryConsolidationRunModule(
   options: DaemonMemoryConsolidationRunOptions,
 ): RuntimeModule {
   let previousResolver: (() => string) | undefined;
-  const host =
-    options.host ??
-    createOwnerHostPort(
-      options.owner,
-      options.metadataDeadlineMs ?? OWNER_METADATA_DEADLINE_MS,
-      options.helperDeadlineMs ?? OWNER_HELPER_DEADLINE_MS,
-    );
+  const host = options.host ?? createDaemonMemoryConsolidationHost(options);
   const store = createMemoryStorePort(options.dataRoot);
   const runTracker = options.runTracker ?? localMemoryRunTracker();
   const admission = createDaemonBotMemoryAdmission(
@@ -1179,13 +1191,10 @@ export function createDaemonMemoryConsolidationRunModule(
     store,
     host: onDeviceForBots(host),
     botScope: {
-      // consolidation.run/rebuild declare no core.memory.entry.notFound.
       dir: (botId, context) =>
         admission.admit(options.dataRoot, botId, context, {
           entryNotFoundCode: false,
         }),
-      // Registry, containment and the owner's live generation, before each
-      // commit and once more before the result is released.
       whileAdmitted: (botId, run, botGateGeneration) =>
         runWhileBotOwnerAdmitted(
           admission,
@@ -1216,7 +1225,6 @@ export function createDaemonMemoryConsolidationRunModule(
   });
 }
 
-/** What the background scheduler reads from a scope folder (CAN-9910 O6). */
 export function daemonConsolidationScopeReads(dataRoot: string): {
   readState: (scopeDir: string) => ReturnType<typeof readConsolidationState>;
   collectInput: (scopeDir: string) => Promise<{
@@ -1240,11 +1248,17 @@ export function daemonConsolidationScopeReads(dataRoot: string): {
   };
 }
 
-/**
- * One background run (CAN-9910 O6) through the same store, owner host and
- * run tracker as `core.memory.consolidation.run`. Null when another run
- * already holds the scope.
- */
+export function isMemoryReplicaDir(
+  dataRoot: string,
+  scopeDir: string,
+): boolean {
+  const path = relative(
+    resolve(dataRoot, MEMORY_REPLICA_ROOT_DIRNAME),
+    resolve(scopeDir),
+  );
+  return !isAbsolute(path) && path !== '..' && !path.startsWith(`..${sep}`);
+}
+
 export function daemonBackgroundConsolidationRun(
   options: DaemonMemoryConsolidationRunOptions,
 ): (
@@ -1254,12 +1268,7 @@ export function daemonBackgroundConsolidationRun(
   signal: AbortSignal,
 ) => Promise<MemoryConsolidationStatus | null> {
   const host = onDeviceForBots(
-    options.host ??
-      createOwnerHostPort(
-        options.owner,
-        options.metadataDeadlineMs ?? OWNER_METADATA_DEADLINE_MS,
-        options.helperDeadlineMs ?? OWNER_HELPER_DEADLINE_MS,
-      ),
+    options.host ?? createDaemonMemoryConsolidationHost(options),
   );
   const store = createMemoryStorePort(options.dataRoot);
   const runTracker = options.runTracker ?? localMemoryRunTracker();
@@ -1268,6 +1277,7 @@ export function daemonBackgroundConsolidationRun(
     if (runTracker.isRunning(scopeDir)) return null;
     const replica =
       replicas !== undefined && replicas.resolveScope(target)?.dir === scopeDir;
+    if (!replica && isMemoryReplicaDir(options.dataRoot, scopeDir)) return null;
     return runManualConsolidation({
       scopeDir,
       target,
@@ -1289,7 +1299,6 @@ export function daemonBackgroundConsolidationRun(
   };
 }
 
-/** `core.memory.consolidation.{run,rebuild}` composed for `daemon.ts` (CAN-9910 M2b). */
 export function createDaemonMemoryConsolidationRunModuleForDaemon(
   dataRoot: string,
   loader?: CoreWorkspaceReadsLoader,

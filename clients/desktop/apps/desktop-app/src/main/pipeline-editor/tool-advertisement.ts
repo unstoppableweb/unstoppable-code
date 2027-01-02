@@ -5,11 +5,6 @@ import {
   isWorkflowAssistantScopeId,
 } from '@canopy/desktop-shared/types';
 
-/**
- * CAN-5822: the interface tools each Pipeline Editor agent tool needs from
- * the main window's lease. A tool is listed only when its session bound all
- * of them; tools absent here run in main and are always listed.
- */
 const REQUIRED_INTERFACE_TOOLS: Partial<
   Record<PipelineEditorToolKey, readonly InterfaceToolName[]>
 > = {
@@ -28,15 +23,9 @@ const REQUIRED_INTERFACE_TOOLS: Partial<
   navigation_to_list: ['ui.pipeline_editor.to_list'],
 };
 
-/**
- * ReadWorkflowAttachment is listed only in a workflow assistant scope
- * (`wf-<uuid>`, phase 01e4), whose attachments are sealed; the shared editor
- * chat keeps today's tools.
- */
 export function isPipelineEditorToolAdvertised(
   key: PipelineEditorToolKey,
   interfaceTools: readonly InterfaceToolName[] | undefined,
-  /** The chat's scope; without one the chat is not a workflow scope. */
   scope?: { readonly projectId: string; readonly worktreeId: string },
 ): boolean {
   if (

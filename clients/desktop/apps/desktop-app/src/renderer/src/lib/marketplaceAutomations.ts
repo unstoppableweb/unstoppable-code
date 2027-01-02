@@ -15,7 +15,6 @@ import {
   compactAutomationTrigger,
 } from './workflows/library-projection';
 
-/** Run state for the Customize Workflows row facets (CAN-4845). */
 export interface MarketplaceAutomationRunContext {
   readonly recentRuns: readonly ScheduledActivityRun[];
   readonly locale?: string;
@@ -30,7 +29,6 @@ function automationLastRun(
   for (const run of recentRuns) {
     if (run.activityId !== activity.id) continue;
     const { status } = run;
-    // A missed occurrence never ran, so it says nothing about the last run.
     if (status === 'running' || status === 'missed') continue;
     const at = run.completedAt ? Date.parse(run.completedAt) : Number.NaN;
     return {
@@ -49,12 +47,6 @@ function automationLastRun(
   };
 }
 
-/**
- * Project a local automation onto the Marketplace's structural row. The
- * description says when it runs and what it does, the same two facts the
- * Automations list leads with. With run context, the row also carries the
- * Customize Workflows facets: schedule, action, last run and on/off.
- */
 export function toMarketplaceLocalAutomation(
   activity: ScheduledActivity,
   nameResolver: AutomationActionNameResolver = {},

@@ -7,7 +7,6 @@ export const ORG_CONTEXT_A = '11111111-1111-4111-8111-111111111111';
 export const ORG_CONTEXT_B = '22222222-2222-4222-8222-222222222222';
 export const PERSONAL_CONTEXT_WORKSPACE = 'context-personal';
 export const ORG_CONTEXT_WORKSPACE = 'context-organization';
-/** Org B's workspace, seeded only with `organizationB: true` (CAN-3461). */
 export const ORG_CONTEXT_B_WORKSPACE = 'context-organization-b';
 export const ORG_CONTEXT_ORGANIZATIONS = [
   { id: ORG_CONTEXT_A, name: 'Acme' },
@@ -19,32 +18,9 @@ export const ORG_CONTEXT_ORGANIZATIONS = [
   updatedAt: '2026-01-01T00:00:00.000Z',
 }));
 export const ORG_CONTEXT_ENV = {
-  // These specs drive the same-repository relationship and explicit setup or
-  // conversion by hand, so automatic conversion (CAN-3416) must not convert
-  // their matching Personal checkouts first. Specs of automatic conversion
-  // override this with 'on'.
   CANOPY_E2E_ORG_PROJECT_AUTO_CONVERT: 'off',
 };
 
-/**
- * Seed two local repositories and a Personal chat before launch. All files stay in the isolated
- * user data directory and are removed by closeCanopy.
- * `extraPersonalWorkspaces` adds more Personal single-repo workspaces, each
- * with its own repository under `repos/<id>`.
- * `organizationB` adds a workspace owned by Org B, so Org B is no longer
- * empty, and `organizationWorktreeIds` gives each organization workspace
- * worktrees (`<id>` in Org A, `beta-<id>` in Org B) for the two-org fixture.
- * @param {string} userDataDir
- * @param {{
- *   personalWorktreeIds?: string[],
- *   extraPersonalWorkspaces?: { id: string, name: string }[],
- *   extraOrganizationWorkspaces?: { id: string, name: string, projectId: string, instanceId: string, organizationId?: string, remoteUrl?: string, worktreeIds?: string[] }[],
- *   personalRemoteUrl?: string,
- *   organizationB?: boolean,
- *   organizationWorktreeIds?: string[],
- * }} [options]
- * @returns {void}
- */
 export function seedOrgContextScoping(
   userDataDir,
   {

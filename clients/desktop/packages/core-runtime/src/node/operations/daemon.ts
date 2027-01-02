@@ -1,6 +1,3 @@
-// The daemon's `core.operation.*` composition (CAN-5092). A separate subpath,
-// so hosts that only use the operation service never load the runtime graph
-// module or the daemon's ledger opener.
 export {
   createCoreOperationModule,
   CORE_OPERATION_CALLER_GRANTS,
@@ -13,6 +10,7 @@ export {
   DAEMON_OPERATION_LEDGER_BACKUP_RETRY_AFTER_MS,
   DAEMON_OPERATION_LEDGER_OPEN_BUSY_TIMEOUT_MS,
   DAEMON_OPERATION_LEDGER_RETRY_AFTER_MS,
+  hasDaemonOperationLedger,
   isDaemonOperationLedgerOwner,
   operationLedgerPath,
   reclaimDaemonOperationLedger,

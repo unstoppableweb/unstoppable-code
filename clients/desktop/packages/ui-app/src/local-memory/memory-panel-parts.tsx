@@ -1,7 +1,6 @@
 'use client';
 
-import { ControlButton } from '@canopy/ui-shared/components';
-import { LinkedMemoryRow } from '@canopy/ui-shared/components';
+import { ListRow } from '@canopy/ui-shared/components';
 import type { LocalMemoryScope } from '@canopy/app-core/local-memory';
 import {
   REPLAY_BLOCK_CLASS,
@@ -55,10 +54,6 @@ const MEMORY_KIND_LABELS: Readonly<Record<MemoryKind, string>> = {
 
 const MEMORY_KINDS: readonly MemoryKind[] = ['index', 'topic', 'inbox'];
 
-/**
- * The kind dropdown's text: `Any kind` with nothing hidden, the one kind
- * left when only kinds are narrowed, otherwise how many choices are off.
- */
 export function memoryFilterLabel(
   filters: MemoryFilters,
   hiddenFilters: number,
@@ -72,10 +67,6 @@ export function memoryFilterLabel(
   return hiddenFilters === 1 ? '1 filter' : `${String(hiddenFilters)} filters`;
 }
 
-/**
- * The panel's search row: the page search field, then the kind dropdown
- * after it (not nested in it), whose menu also narrows by scope.
- */
 export function MemorySearchField({
   query,
   onQueryChange,
@@ -140,7 +131,6 @@ export function MemoryFilterMenu({
   readonly onOpenChange: (open: boolean) => void;
   readonly filters: MemoryFilters;
   readonly onChange: (filters: MemoryFilters) => void;
-  /** Filter labels for each scope; the section shows with two or more. */
   readonly scopeLabels: readonly string[];
 }): JSX.Element {
   const firstOptionRef = useRef<HTMLButtonElement>(null);
@@ -222,7 +212,6 @@ export function MemoryFilterMenu({
   );
 }
 
-/** A trigger and its quiet action menu, as other "…" menus use it. */
 export function MemoryMoreMenu({
   label,
   items,
@@ -298,7 +287,6 @@ export function MemoryMoreMenu({
 export function rowMenuItems(handlers: {
   readonly onEdit: () => void;
   readonly onCopy: () => void;
-  /** Absent for a memory that can't be deleted: a scope's index. */
   readonly onDelete?: () => void;
 }): ActionMenuItem[] {
   const { onDelete } = handlers;
@@ -332,7 +320,6 @@ export function rowMenuItems(handlers: {
 
 export interface MemoryRowProps {
   readonly entry: MemoryEntry;
-  /** Which scope the memory is saved in, for hosts and tests to tell apart. */
   readonly scope: LocalMemoryScope['scope'];
   readonly meta: string;
   readonly time: string;
@@ -340,61 +327,56 @@ export interface MemoryRowProps {
   readonly menu: ReactNode;
 }
 
-/** A Feed-style row: title, one line of the memory, then where it's from. */
 export const MemoryRow = forwardRef<HTMLButtonElement, MemoryRowProps>(
   function MemoryRow({ entry, scope, meta, time, onOpen, menu }, ref) {
     const Icon = entry.file.source ? ChatIcon : DocumentIcon;
     return (
-      <LinkedMemoryRow
+      <li
         data-testid="memory-row"
         data-memory-id={memoryRowId(entry.file.fileKey)}
         data-kind={entry.file.kind}
         data-scope={scope}
       >
-        <ControlButton
+        <ListRow
           ref={ref}
           onClick={onOpen}
-          presentation="memory-entry-open"
           data-testid="memory-row-open"
-        >
-          <Icon
-            size="sm"
-            aria-hidden="true"
-            className="mt-0.5 shrink-0 fg-tertiary"
-          />
-          <span className="flex min-w-0 flex-1 flex-col">
-            <span
-              className={`truncate text-xs font-medium fg-primary ${REPLAY_MASK_CLASS}`}
-              data-testid="memory-row-title"
-            >
-              {entry.title}
-            </span>
-            {entry.file.excerpt && (
+          focusInset
+          icon={<Icon size="sm" aria-hidden="true" className="fg-tertiary" />}
+          trailing={<span className="text-2xs fg-tertiary">{time}</span>}
+          description={
+            <>
+              {entry.file.excerpt && (
+                <span
+                  className={`block truncate ${REPLAY_BLOCK_CLASS}`}
+                  data-testid="memory-row-excerpt"
+                >
+                  {entry.file.excerpt}
+                </span>
+              )}
               <span
-                className={`truncate text-xs fg-secondary ${REPLAY_BLOCK_CLASS}`}
-                data-testid="memory-row-excerpt"
+                className={`block truncate text-2xs fg-tertiary ${REPLAY_MASK_CLASS}`}
+                data-testid="memory-row-meta"
               >
-                {entry.file.excerpt}
+                {meta}
               </span>
-            )}
-            <span
-              className={`truncate text-2xs fg-tertiary ${REPLAY_MASK_CLASS}`}
-              data-testid="memory-row-meta"
-            >
-              {meta}
-            </span>
+            </>
+          }
+          actions={menu}
+          actionsReveal={false}
+        >
+          <span
+            className={`text-xs font-medium ${REPLAY_MASK_CLASS}`}
+            data-testid="memory-row-title"
+          >
+            {entry.title}
           </span>
-          <span className="mt-0.5 shrink-0 whitespace-nowrap text-2xs tabular-nums fg-tertiary">
-            {time}
-          </span>
-        </ControlButton>
-        <span className="pt-2">{menu}</span>
-      </LinkedMemoryRow>
+        </ListRow>
+      </li>
     );
   },
 );
 
-/** Escape and the platform's save chord inside the editor fields. */
 export function editorKeyDown(
   event: KeyboardEvent<HTMLElement>,
   onSave: () => void,

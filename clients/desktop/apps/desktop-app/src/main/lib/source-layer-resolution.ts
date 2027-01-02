@@ -20,7 +20,6 @@ import {
 import { getBaselineReadPath } from './workspace-reference-repo';
 import { readWorkspaceConfig } from './workspace-persistence';
 
-/** The workspace has no repository with this id. */
 export class WorkspaceRepoNotFoundError extends Error {
   constructor(workspaceId: string, repoId: string) {
     super(`Repo ${repoId} not found in project ${workspaceId}`);
@@ -28,7 +27,6 @@ export class WorkspaceRepoNotFoundError extends Error {
   }
 }
 
-/** Reads a directory's canopy.json; `readCanopyJson` when not given. */
 export type CanopyManifestReader = (
   dirPath: string,
 ) => Promise<CanopyJsonFile | null>;
@@ -49,14 +47,6 @@ function isUnsafeManifestRead(error: unknown): boolean {
   return code === 'ELOOP' || code === 'EMLINK';
 }
 
-/**
- * CAN-9910: canopy.json as `core.initiatedWork.source.*` reads it in process,
- * with the daemon's policy: each candidate is opened without following a
- * link and without blocking, only a regular file is read, and the read is
- * bounded. A refused candidate answers `unsafeConfig`, as the daemon does,
- * so a repository-controlled FIFO, device, link or oversized file can't stall
- * or exhaust main either.
- */
 export async function readBoundedCanopyJson(
   dirPath: string,
 ): Promise<CanopyJsonFile | null> {
@@ -103,10 +93,6 @@ export async function readWorkspaceRepoLayerContext(
   }
 
   const repoPath = paths?.repoPath ?? repo.repoPath;
-  // Only `core.initiatedWork.source.*` passes a bounded reader, and only its
-  // reads settle both manifests so `unsafeConfig` wins over a sibling's
-  // failure. The legacy hook and script paths keep `Promise.all`: the first
-  // failure answers without waiting on the sibling read.
   const readManifest = paths?.readManifest;
   const [repoManifest, workspaceManifest] = readManifest
     ? await settleManifestReads(

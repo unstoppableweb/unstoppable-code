@@ -28,46 +28,20 @@ import type { PanelTabBarAddTab } from './PanelTabBar';
 export interface PanelCollapsedBarProps {
   group: PanelGroupModel;
   edge: PanelCollapseEdge;
-  /** Whether this group is the layout's active (focused) group. */
   isActiveGroup: boolean;
-  /**
-   * Whether the layout has more than one group; forwarded to the chrome so
-   * the overflow menu can disable maximize/close for a lone group.
-   */
   hasMultipleGroups: boolean;
   callbacks: PanelIntentCallbacks;
-  /** Whether the pop-out affordance may render in the overflow menu. */
   canPopOut?: boolean;
-  /** Chrome copy override; defaults to neutral English labels. */
   chrome?: PanelChromeLabels;
-  /** Optional add-tab affordance (same seam as the expanded tab bar). */
   addTab?: PanelTabBarAddTab;
-  /** Optional per-tab icon renderer (same seam as the tab bar). */
   renderTabIcon?: (tab: PanelTabModel) => ReactNode;
-  /** Plain-string title resolver for icon tooltips. */
   getTabTitle?: (tab: PanelTabModel) => string;
   isTabTitlePrivate?: (tab: PanelTabModel) => boolean;
   renderTabAccessibleStatus?: (tab: PanelTabModel) => ReactNode;
-  /**
-   * Optional per-tab RICH tooltip renderer (same seam as the tab bar). A
-   * non-null result replaces the plain-title tooltip on a collapsed tab
-   * icon, so collapsed tabs share the same rich tooltip as normal/pinned
-   * tabs. Accessible names still come from {@link getTabTitle}.
-   */
   renderTabTooltip?: (tab: PanelTabModel) => ReactNode | null;
-  /**
-   * Same app-supplied accessory slot as the expanded title bar (desktop: the
-   * archived-chats control). Rendered in the collapsed bar too so an
-   * accessory electing a collapsed owner group — or a fully collapsed layout
-   * — never unmounts its global listeners.
-   */
   tabStripAccessory?: ReactNode;
 }
 
-/**
- * App medium chevrons pointing AWAY from the collapse edge (the expand
- * direction), at the same 16px size every other chevron in the app uses.
- */
 const EXPAND_GLYPHS: Record<PanelCollapseEdge, AppIcon> = {
   left: ChevronRightMediumIcon,
   right: ChevronLeftMediumIcon,
@@ -89,21 +63,6 @@ function FallbackTabGlyph(): JSX.Element {
   );
 }
 
-/**
- * Bar rendered in place of a collapsed group's title/body: a vertical strip
- * for left/right edges, a horizontal bar for top/bottom. It keeps the group's
- * chrome controls in place — the add-tab button, the layout menu, and the
- * expand/collapse toggle — so collapsing never removes an action, plus a
- * strip of tab icons for click-to-expand-to-tab.
- *
- * Control placement mirrors the expanded title bar: on the horizontal bar the
- * tab icons lead and the controls trail (right), ending with the expand
- * toggle; on the vertical strip the controls stack at the top (add, layout
- * menu, toggle) above the tab icons, so the toggle closes the control stack
- * just as the caret closes the expanded cluster. The
- * overflow menu's own actions expand the group as a side effect via the store
- * (split/add/maximize auto-expand; only "Close all" leaves it collapsed).
- */
 export function PanelCollapsedBar({
   group,
   edge,
@@ -124,18 +83,10 @@ export function PanelCollapsedBar({
   const orientation =
     edge === 'left' || edge === 'right' ? 'vertical' : 'horizontal';
   const isVertical = orientation === 'vertical';
-  // A right-edge strip has room to the LEFT; every other edge reads better
-  // with the default top placement (the tooltip clamps to the viewport).
   const tooltipPlacement: 'top' | 'left' = edge === 'right' ? 'left' : 'top';
   const expandLabel = chrome?.expand ?? DEFAULT_PANEL_CHROME_LABELS.expand;
 
-  // Horizontal bar: the expand toggle lives INSIDE the chrome (same trailing
-  // slot as the expanded collapse chevron) so the menu/toggle cluster lines up
-  // pixel-for-pixel with the expanded title bar. Vertical strip: a standalone
-  // toggle closes the control stack, just above the tab icons.
   const expandToggle = isVertical ? (
-    // The strip's own tooltip, so a right-edge strip can place it to the
-    // left; the button's built-in one is off.
     <Tooltip label={expandLabel} placement={tooltipPlacement}>
       <TitlebarIconButton
         surface="panelChrome"
@@ -155,9 +106,6 @@ export function PanelCollapsedBar({
       <PanelAddTabButton groupId={group.groupId} addTab={addTab} />
     ) : null;
 
-  // Same Add panel affordance as the expanded title bar: with a direct `+`
-  // (New Chat) the add-panel menu lives on its own button, and a collapsed
-  // group would otherwise have NO way to receive non-chat panels.
   const addPanelButton = addTab?.addPanel ? (
     <PanelAddPanelButton groupId={group.groupId} addPanel={addTab.addPanel} />
   ) : null;
@@ -170,7 +118,6 @@ export function PanelCollapsedBar({
       callbacks={callbacks}
       labels={chrome}
       canPopOut={canPopOut}
-      collapse={null}
       expand={isVertical ? null : { edge }}
       floating
     />
@@ -191,8 +138,6 @@ export function PanelCollapsedBar({
             label={customTooltip ?? <span className={mask}>{title}</span>}
             placement={tooltipPlacement}
           >
-            {/* A private title names the button through a masked label, not
-                `aria-label`, which click events copy past the mask. */}
             <span className={mask ? `contents ${mask}` : 'contents'}>
               <ControlButton
                 type="button"

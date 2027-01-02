@@ -1,9 +1,3 @@
-/**
- * CAN-10174: a Bot or Orchestrator chat stopped by a usage limit resumes on
- * its own. Arming creates the same usage check a notice's Resume click
- * creates (CAN-8505), bound to the interruption and marked as armed by the
- * Bot's setting; everything after that is the existing usage check.
- */
 import {
   APP_ADVISOR_BOT_ID,
   botIdForProjectId,
@@ -33,13 +27,8 @@ import {
 import { logMainProcessError } from '../lib/main-process-logging';
 import { getBotSettingsStore } from './bot-settings';
 
-/** Stops older than this are left to the notice's Resume. */
 const AUTO_ARM_WINDOW_MS = 7 * 24 * 60 * 60_000;
 
-/**
- * A custom Bot's stored Resume after usage limits, read strictly: a missing
- * file or value is on, and a file that can't be read or parsed is unknown.
- */
 async function readBotUsageAutoResumeSetting(
   botId: BotId,
 ): Promise<'on' | 'off' | 'unknown'> {
@@ -54,10 +43,6 @@ async function readBotUsageAutoResumeSetting(
   }
 }
 
-/**
- * Whether the chat's Bot resumes after usage limits. The Orchestrator always
- * does. A custom Bot whose setting is unknown reads as off.
- */
 export async function botUsageAutoResumeOn(
   projectId: string,
 ): Promise<boolean> {
@@ -75,16 +60,6 @@ interface UsageCheckCreator {
   wakeUsageResumeChecksIfClear(provider: string): Promise<void>;
 }
 
-/**
- * Arms each Bot chat's usage-limit stop once (or only `only`'s): a stop whose
- * binding is usable, from the last week, not yet armed, with its Bot's
- * setting on. Rule B: the stop is claimed, durably and inside the
- * registry's write chain, before its check is made, so only one pass makes
- * it and a check a person cancels is never made again. After a claim nothing
- * is retried: a lost check is left to the notice's Resume. Returns whether
- * something failed before its claim, for the caller to retry (rule D);
- * `retrying` leaves those failures unlogged.
- */
 export async function reconcileBotUsageAutoResume(
   service: UsageCheckCreator,
   only?: UsageLimitedChatTarget,
@@ -119,7 +94,6 @@ export async function reconcileBotUsageAutoResume(
     };
     let claimed = false;
     try {
-      // The Bot's own owner, never the selected navigation.
       const executionContext = backgroundExecutionContextEnabled()
         ? serializeWorkspaceContext(
             (await resolveBackgroundWorkspaceTarget(entry.projectId))
@@ -148,7 +122,6 @@ export async function reconcileBotUsageAutoResume(
             workspaceId: target.projectId,
             worktreeId: target.worktreeId,
             chatId: target.chatId,
-            // Main derives the prompt when the check runs.
             prompt: USAGE_LIMIT_RESUME_CONTINUE_PROMPT,
             inputMode: 'typed',
             purpose: 'usage_limit_resume',
@@ -159,7 +132,6 @@ export async function reconcileBotUsageAutoResume(
         },
         { usageResumeArmedBySetting: true },
       );
-      // Rule C: a provider already clear never waits for the old reset.
       if (created.ok)
         await service.wakeUsageResumeChecksIfClear(binding.provider);
     } catch (error) {
@@ -182,7 +154,6 @@ interface UsageCheckSettingTarget {
   armBotUsageChecksForSetting(): Promise<void>;
 }
 
-/** A pending or stopped usage check this Bot's setting armed. */
 function armedBySettingFor(activity: ScheduledActivity, botId: BotId): boolean {
   return (
     activity.action.type === 'worktree_session_prompt' &&
@@ -191,16 +162,6 @@ function armedBySettingFor(activity: ScheduledActivity, botId: BotId): boolean {
   );
 }
 
-/**
- * CAN-10174 R2: applies a custom Bot's stored Resume after usage limits to
- * its usage checks. It reads the stored value, not the saved one, so rapid
- * or out-of-order saves end on what is stored, and an unknown value changes
- * nothing. Off deletes this Bot's pending checks the setting armed, each
- * read again inside the service's queue (never a person's own check, a
- * stopped one or a running one), then releases that exact stop's claim so
- * on arms it again. Delete first: a lost release leaves the claim, and the
- * stop keeps the notice's Resume. On runs the arm pass.
- */
 export async function applyBotUsageResumeSetting(
   service: UsageCheckSettingTarget,
   botId: BotId,
@@ -226,7 +187,6 @@ export async function applyBotUsageResumeSetting(
       { id: activity.id, pendingUsageLimitResumeOnly: true },
       (current) => Promise.resolve(armedBySettingFor(current, botId)),
       undefined,
-      // The setting removed it, not the person.
       null,
     );
     if (!deleted.ok) continue;
@@ -243,11 +203,6 @@ export async function applyBotUsageResumeSetting(
 
 let settingFollowUps: Promise<void> = Promise.resolve();
 
-/**
- * Applies a Bot's Resume after usage limits after a save settles, whatever
- * its outcome (a lost reply may still have saved it). Not awaited by the
- * save; follow-ups run one at a time, in order.
- */
 export function followBotUsageResumeSetting(botId: BotId): void {
   settingFollowUps = settingFollowUps
     .then(async () => {

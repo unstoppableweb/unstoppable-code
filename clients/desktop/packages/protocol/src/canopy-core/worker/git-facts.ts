@@ -9,15 +9,10 @@ import {
   WorkerGitObjectIdSchema,
 } from './git-branch-writes';
 
-/** A ref name or full object id; never a revision expression or command option. */
 export function isWorkerGitFactRef(value: string): boolean {
   return value.length <= 256 && isWorkerGitFactRefShape(value);
 }
 
-/**
- * The shape rules of {@link isWorkerGitFactRef} without its length cap, for a
- * ref the daemon derives from HEAD rather than one a caller supplies.
- */
 export function isWorkerGitFactRefShape(value: string): boolean {
   return (
     value.length > 0 &&
@@ -50,7 +45,6 @@ export const WorkerGitFactRefSchema = z
   .max(256)
   .refine(isWorkerGitFactRef);
 export const WORKER_GIT_FACT_MAX_REFS = 64;
-/** Omitted worktreeId selects the workspace's recorded reference repository. */
 export const WorkerGitFactScopeSchema = WorkerGitCheckoutScopeSchema.partial({
   worktreeId: true,
 });
@@ -76,7 +70,6 @@ export const WorkerGitMergeBaseGetResultSchema = z.strictObject({
   mergeBaseSha: WorkerGitObjectIdSchema.nullable(),
 });
 
-/** Publication is the current branch's local origin tracking ref, not a network probe. */
 export const WorkerGitBranchPublicationGetParamsSchema = repositoryParams;
 export const WorkerGitBranchPublicationGetResultSchema = z.strictObject({
   published: z.boolean().nullable(),

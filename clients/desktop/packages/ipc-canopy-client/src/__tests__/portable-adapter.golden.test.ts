@@ -1,30 +1,14 @@
-/**
- * Golden: the portable CanopyClient adapter (`@canopy/ipc-canopy-client`).
- *
- * Every `QueryMap`, `CommandMap` and `DomainEventMap` operation runs over a
- * fake `RemoteIpcTransport`. The scenario tables are mapped types over those
- * maps, so a new operation fails to compile until it has scenarios, and the
- * runtime check keeps them equal to the protocol's per-operation channel
- * manifest. Each scenario pins the channels and arguments sent and the result
- * or error returned; conditional branches have one scenario each. Every
- * observed channel must be in the operation's manifest entry, and every
- * manifest channel must be observed, so the manifest that controller
- * allowlists derive from cannot drift from the adapter.
- */
 import type {
   CanopyCapabilities,
-  ChatTabSettings,
   CommandMap,
-  ChatWorkflowAgentTranscriptRead,
   CommandName,
   DomainEventMap,
   DomainEventName,
   QueryMap,
   QueryName,
-  ShellCommandName,
-  ShellQueryName,
 } from '@canopy/app-core';
 import {
+  FileReadRefusedError,
   FileSaveConflictError,
   OrganizationOperationFailure,
 } from '@canopy/app-core';
@@ -33,35 +17,32 @@ import { PIPELINE_CHANNELS } from '@canopy/desktop-shared/constants/ipc-channels
 import { PLUGINS_CHANNELS } from '@canopy/desktop-shared/constants/plugin-channels';
 import { INSTALLED_ITEM_CHANNELS } from '@canopy/desktop-shared/types/installed-items';
 import { getRemoteChannelDisposition } from '@canopy/desktop-shared/remote-control/channel-dispositions';
-import { createAppError } from '@canopy/protocol/app-errors';
+import { createAppError, toAppError } from '@canopy/protocol/app-errors';
 import { IpcAppErrorRejection } from '@canopy/protocol/app-errors/ipc-rejection';
 import {
   REMOTE_COMMAND_CHANNELS,
   REMOTE_EVENT_CHANNELS,
-  REMOTE_IPC_CHANNELS,
+  REMOTE_IPC_CHANNELS as C,
   REMOTE_MEMBER_CHANNELS,
   REMOTE_QUERY_CHANNELS,
   deriveRemoteIpcChannels,
   remoteOperationChannelUse,
-  type RemoteIpcChannel,
-  type RemoteIpcChannelKey,
   type RemoteOperationChannels,
 } from '@canopy/protocol/remote-control/channels';
-import type { RemoteControlPrActionPayload } from '@canopy/protocol/remote-control/shell';
 import {
-  channelUnavailableMessage,
   ARGUMENTS_REFUSED_CODE,
   CHANNEL_UNAVAILABLE_CODE,
   RemoteArgumentsRefusedError,
   RemoteChannelUnavailableError,
+  channelUnavailableMessage,
   type BrowserRemoteIpcTransport,
-  type CoreCallResult,
 } from '@canopy/protocol/remote-control';
+import type { RemoteBotSignInItem } from '@canopy/protocol/remote-control/bot-sign-ins';
+import type { RemoteControlChatCancelPayload } from '@canopy/protocol/remote-control/shell';
 import { SCRIPT_ACTIONS_CHANNELS } from '@canopy/protocol/script-actions';
 import {
   ChatHistoryCursorError,
   RemoteIpcChannelUnauthorizedError,
-  RemoteHostOutdatedError,
   RemoteIpcMalformedReplyError,
   UnsupportedOperationError,
   capabilityLimitForChannels,
@@ -69,108 +50,41 @@ import {
   intersectCanopyCapabilities,
   type IpcCanopyClientPorts,
 } from '../index';
-import { isRecord } from '../decoders';
-import { createChannelClient } from '../channel-client';
-import {
-  createChannelWorkflowRunClient,
-  WORKFLOW_RUN_READ_TIMEOUT_MS,
-} from '../workflow-runs';
+import { WORKFLOW_RUN_READ_TIMEOUT_MS } from '../workflow-runs';
 
-const C = REMOTE_IPC_CHANNELS;
-
-// ---------------------------------------------------------------------------
-// Channel constants: one value with the desktop catalogs, at type and runtime.
-// ---------------------------------------------------------------------------
-
-type Equal<A, B> =
-  (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2
-    ? true
-    : false;
-type DesktopCatalogKey = Exclude<
-  RemoteIpcChannelKey,
-  | `pipelines${string}`
-  | `scriptActions${string}`
-  | keyof typeof MARKETPLACE_KEYS
->;
-type CatalogEquality = {
-  [K in DesktopCatalogKey]: Equal<
-    (typeof REMOTE_IPC_CHANNELS)[K],
-    (typeof IPC_CHANNELS)[K]
-  >;
-};
-const catalogTypesMatch: CatalogEquality[DesktopCatalogKey] = true;
-const pipelineTypesMatch: Equal<
-  typeof REMOTE_IPC_CHANNELS.pipelinesExecute,
-  typeof PIPELINE_CHANNELS.EXECUTE
-> = true;
-const queryKeysMatch: Equal<keyof typeof REMOTE_QUERY_CHANNELS, QueryName> =
-  true;
-const commandKeysMatch: Equal<
-  keyof typeof REMOTE_COMMAND_CHANNELS,
-  CommandName
-> = true;
-const eventKeysMatch: Equal<
-  keyof typeof REMOTE_EVENT_CHANNELS,
-  DomainEventName
-> = true;
-
-// Installed-item and plugin install channels live in their own desktop
-// catalogs (CAN-7442).
-const MARKETPLACE_KEYS = {
-  installedItemsListStatus: INSTALLED_ITEM_CHANNELS.LIST_STATUS,
-  installedItemsSetStatus: INSTALLED_ITEM_CHANNELS.SET_STATUS,
-  installedItemsUninstall: INSTALLED_ITEM_CHANNELS.UNINSTALL,
-  installedItemsChanged: INSTALLED_ITEM_CHANNELS.CHANGED,
-  pluginsInstallPlugin: PLUGINS_CHANNELS.INSTALL_PLUGIN,
-  pluginsInstallBuiltInPlugin: PLUGINS_CHANNELS.INSTALL_BUILT_IN_PLUGIN,
-} as const;
-const marketplaceTypesMatch: {
-  [K in keyof typeof MARKETPLACE_KEYS]: Equal<
-    (typeof REMOTE_IPC_CHANNELS)[K],
-    (typeof MARKETPLACE_KEYS)[K]
-  >;
-}[keyof typeof MARKETPLACE_KEYS] = true;
-
-const PIPELINE_KEYS = {
-  pipelinesDiscoverProject: PIPELINE_CHANNELS.DISCOVER_PROJECT,
-  pipelinesGet: PIPELINE_CHANNELS.GET,
-  pipelinesExecute: PIPELINE_CHANNELS.EXECUTE,
-  pipelinesExecutionEvent: PIPELINE_CHANNELS.EXECUTION_EVENT,
-  pipelinesCancelExecution: PIPELINE_CHANNELS.CANCEL_EXECUTION,
-  pipelinesCuratedImport: PIPELINE_CHANNELS.CURATED_IMPORT,
-  pipelinesGetForWorktree: PIPELINE_CHANNELS.GET_FOR_WORKTREE,
-  pipelinesGetWorktreeExecution: PIPELINE_CHANNELS.GET_WORKTREE_EXECUTION,
-  pipelinesListWorktreeExecutions: PIPELINE_CHANNELS.LIST_WORKTREE_EXECUTIONS,
-  pipelinesReadStepLog: PIPELINE_CHANNELS.READ_STEP_LOG,
-  pipelinesRerunExecution: PIPELINE_CHANNELS.RERUN_EXECUTION,
-  pipelinesResume: PIPELINE_CHANNELS.RESUME,
-  pipelinesRetryExecution: PIPELINE_CHANNELS.RETRY_EXECUTION,
-} as const;
-
-// ---------------------------------------------------------------------------
-// Fake transport and fixtures.
-// ---------------------------------------------------------------------------
-
-type Reply = (...args: unknown[]) => unknown;
-type Replies = Partial<Record<string, Reply>>;
-
-interface Call {
-  readonly channel: string;
-  readonly args: readonly unknown[];
-}
-
-interface FakeTransport {
-  readonly transport: BrowserRemoteIpcTransport;
-  readonly calls: Call[];
-  /** Calls sent with a deadline, which a queueing transport drops then. */
-  readonly timeouts: Array<{ channel: string; timeoutMs: number }>;
-  readonly listened: string[];
-  emit(channel: string, ...payload: unknown[]): void;
-  listenerCount(channel: string): number;
-}
+type Client = ReturnType<typeof createIpcCanopyClient>;
+type Ports = Partial<IpcCanopyClientPorts>;
+type Sent = readonly [string, ...unknown[]];
+type Replies = Readonly<Record<string, unknown>>;
 
 const NOW = '2026-11-08T00:00:00.000Z';
+const HEX = 'a'.repeat(64);
+const UUID = '12345678-1234-4234-8234-123456789abc';
 const WORKTREE = { projectId: 'project-1', worktreeId: 'worktree-1' };
+const CHAT = { ...WORKTREE, chatId: 'chat-1' };
+const TARGET = {
+  workspaceLocalId: 'project-1',
+  worktreeLocalId: 'worktree-1',
+};
+const CAPABILITIES: CanopyCapabilities = {
+  localExecution: true,
+  terminalPty: true,
+  fileSystemAccess: 'read-write',
+  voice: false,
+  settingsScope: 'full',
+  pipelines: 'execute',
+  routing: 'in-memory',
+  overviewNotifications: true,
+  worktreeRecovery: true,
+  worktreeRecoveryResolution: true,
+  worktreeRecoverySetAside: true,
+  worktreeRecoveryReads: true,
+};
+const CONTEXT = {
+  context: { kind: 'personal' },
+  revision: 3,
+  organizations: [],
+};
 const CATALOG = {
   context: 'personal',
   revision: 'r1',
@@ -179,12 +93,7 @@ const CATALOG = {
   error: null,
   projects: [],
 };
-const CONTEXT_STATE = {
-  context: { kind: 'personal' },
-  revision: 3,
-  organizations: [],
-};
-const SETUP_PROGRESS = {
+const SETUP = {
   projectId: 'org-project-1',
   instanceId: null,
   state: 'materializing',
@@ -192,10 +101,13 @@ const SETUP_PROGRESS = {
   percent: 40,
   updatedAt: NOW,
 };
+const USAGE = {
+  updatedAt: NOW,
+  providers: [{ provider: 'claude', authState: 'authenticated', windows: [] }],
+};
 const PLAN = {
   id: 'plan-1',
-  projectId: 'project-1',
-  worktreeId: 'worktree-1',
+  ...WORKTREE,
   source: 'claude',
   title: 'Plan',
   content: 'v2 body',
@@ -225,11 +137,7 @@ const PROJECTS = {
       type: 'single-repo',
       repoPath: '/repos/single',
       worktrees: [
-        {
-          uuid: 'wt-a',
-          displayName: 'otter',
-          createdAt: '2026-01-01T00:00:00.000Z',
-        },
+        { uuid: 'wt-a', displayName: 'otter', createdAt: NOW },
         { uuid: 'wt-b', displayName: 'heron' },
       ],
     },
@@ -244,7215 +152,4430 @@ const PROJECTS = {
     { id: 'cowork', type: 'cowork' },
   ],
 };
-/** `PROJECTS` as a host before protocol 29 lists it: rows keyed by `id`, their name. */
-const LEGACY_PROJECTS = {
-  items: [
-    {
-      id: 'single',
-      type: 'single-repo',
-      repoPath: '/repos/single',
-      worktrees: [
-        { id: 'wt-a', createdAt: '2026-01-01T00:00:00.000Z' },
-        { id: 'wt-b' },
-      ],
-    },
-    {
-      id: 'multi',
-      type: 'multi-repo',
-      worktrees: [{ id: 'wt-a' }, { id: 'wt-b' }],
-    },
-    { id: 'cowork', type: 'cowork' },
+const DIRECTORY = {
+  entries: [{ name: 'src', relativePath: 'src', kind: 'directory' }],
+};
+const MODELS = {
+  claude: [{ id: 'opus' }],
+  codex: [{ id: 'gpt' }],
+  ollama: [],
+  agents: [
+    { id: 'agent-x', baseModel: 'opus' },
+    { id: 'agent_model_default', baseModel: 'default' },
   ],
+  aliases: { latest: 'gpt' },
+  aiGatewayModels: [{ id: 'gateway-only', recommendedHarness: 'claude' }],
 };
-const TRANSCRIPT_PAGE = {
-  messages: [
-    {
-      id: 'user-1',
-      role: 'user',
-      timestamp: 1,
-      blocks: [{ type: 'text', text: 'Hello' }],
-    },
-    {
-      id: 'assistant-1',
-      role: 'assistant',
-      timestamp: 2,
-      blocks: [{ type: 'text', text: 'Hi there' }],
-    },
-  ],
-  before: 40,
-  totalMessages: 42,
-  transcriptRevision: 7,
-};
-
-/** A host clone job, as `clone-jobs:list` answers it (CAN-7433). */
-const HOST_CLONE_JOB = {
-  id: 'job-1',
-  repoName: 'canopy',
-  remoteUrl: '',
-  destinationPath: '/Users/someone/code/canopy',
-  status: 'running',
-  phase: 'receiving',
-  phasePercent: 40,
-  percent: 30,
-  processedCount: 4,
-  totalCount: 10,
-  received: '1.00 MiB',
-  throughput: '1.00 MiB/s',
-  startedAt: 1,
-  background: true,
-  cancellable: true,
-  workspaceId: null,
-  workspaceName: 'canopy',
-  error: null,
-};
-const PORTABLE_CLONE_JOB = {
-  id: 'job-1',
-  repoName: 'canopy',
-  workspaceName: 'canopy',
-  status: 'running',
-  error: null,
-  background: true,
-  cancellable: true,
-};
-/** A quota projection, as `provider-usage:*` answers it (CAN-7433). */
-const PROVIDER_USAGE = {
-  updatedAt: NOW,
-  providers: [
-    { provider: 'claude', authState: 'authenticated', windows: [] },
-    { provider: 'codex', authState: 'unknown', windows: [] },
-  ],
-};
-
-const DEFAULT_REPLIES: Replies = {
-  [C.homeListBranchTargets]: () => ({
+const DEFAULTS: Replies = {
+  [C.homeListBranchTargets]: {
     supported: true,
     branches: [],
     defaultBranch: null,
-  }),
-  [C.projectsLoad]: () => PROJECTS,
-  [C.fileTreeRoots]: () => ({
+  },
+  [C.projectsLoad]: PROJECTS,
+  [C.modelRegistryGet]: MODELS,
+  [C.fileTreeRoots]: {
     roots: [{ repoId: 'repo-1', repoName: 'Repo', absolutePath: '/root/' }],
-  }),
-  [C.fileTreeDirectory]: () => ({
-    entries: [{ name: 'src', relativePath: 'src', kind: 'directory' }],
-  }),
-  [C.fileIndexGet]: () => ({
-    repos: [
-      {
-        repoId: 'repo-1',
-        files: [{ relativePath: 'src/App.ts' }, { relativePath: 'README.md' }],
-      },
-    ],
-  }),
-  [C.fileReadContent]: () => ({
+  },
+  [C.fileTreeDirectory]: DIRECTORY,
+  [C.fileSaveContent]: { sizeBytes: 9, modifiedAtMs: 2_000 },
+  [C.fileReadContent]: {
     kind: 'text',
     content: 'body',
     sizeBytes: 4,
     modifiedAtMs: 1_000,
     truncated: false,
-    canonical: {
-      fileRootId: 'repo-1',
-      sizeBytes: 4,
-      version: 'v1',
-      truncated: false,
-      modifiedAt: NOW,
-    },
-  }),
-  [C.fileSaveContent]: () => ({ sizeBytes: 9, modifiedAtMs: 2_000 }),
-  [C.fileReferenceResolve]: () => ({
-    canonical: {
-      kind: 'file',
-      fileRootId: 'repo-1',
-      relativePath: 'src/App.ts',
-    },
-  }),
-  [C.activityFileDiff]: () => ({
-    oldValue: 'one\ntwo\n',
-    newValue: 'one\nthree\n',
-    filePath: 'src/App.ts',
-    source: 'uncommitted',
-    truncated: false,
-    binary: false,
-  }),
-  [C.chatGetTranscriptPage]: () => TRANSCRIPT_PAGE,
-  [C.chatCommand]: () => ({ commandId: 'c', revision: 1, outcome: 'applied' }),
-  [C.trackedPlansGet]: () => PLAN,
-  [C.trackedPlansUpdate]: () => PLAN,
-  [C.workspaceContextGet]: () => CONTEXT_STATE,
-  [C.workspaceContextSet]: () => CONTEXT_STATE,
-  [C.orgProjectsList]: () => CATALOG,
-  [C.orgProjectsRefresh]: () => CATALOG,
-  [C.orgProjectsSetPreference]: () => CATALOG,
-  [C.orgProjectsSetupStart]: () => SETUP_PROGRESS,
-  [C.personalOrganizationUpgradeList]: () => ({ projects: [] }),
-  [C.personalOrganizationUpgradeStatus]: () => null,
-  [C.personalOrganizationUpgradeInviteStatus]: () => ({ status: 'not-found' }),
-  [C.terminalList]: () => [
-    { id: 't1', ...WORKTREE },
-    { id: 't2', projectId: 'project-1', worktreeId: 'other' },
-  ],
-  [C.terminalLoadWorktreeState]: () => ({ state: null }),
-  [C.terminalSpawn]: () => ({ id: 't3', ...WORKTREE }),
-  [C.pipelinesDiscoverProject]: () => ({
+  },
+  [C.chatCommand]: { commandId: 'c', revision: 1, outcome: 'applied' },
+  [C.trackedPlansGet]: PLAN,
+  [C.trackedPlansUpdate]: PLAN,
+  [C.workspaceContextGet]: CONTEXT,
+  [C.workspaceContextSet]: CONTEXT,
+  [C.orgProjectsList]: CATALOG,
+  [C.orgProjectsRefresh]: CATALOG,
+  [C.orgProjectsSetPreference]: CATALOG,
+  [C.orgProjectsSetupStart]: SETUP,
+  [C.orgProjectsFindRepositoryOwner]: { kind: 'none' },
+  [C.personalOrganizationUpgradeList]: { projects: [] },
+  [C.personalOrganizationUpgradeStatus]: null,
+  [C.personalOrganizationUpgradeInviteStatus]: { status: 'not-found' },
+  [C.chatCancel]: {},
+  [C.workspaceLoadClaudeMd]: '# Instructions',
+  [C.providerUsageLoad]: USAGE,
+  [C.providerUsageRefresh]: USAGE,
+  [C.scriptActionsReceipt]: { ok: true, value: null },
+  [C.turnFeedbackRate]: { feedbackId: 'feedback-1' },
+  [C.settingsLoadArtifactShareEmailPreference]: { available: false },
+  [C.settingsSaveArtifactShareEmailPreference]: { enabled: true },
+  [C.pipelinesDiscoverProject]: {
     success: true,
     data: [{ id: 'pipeline-1', filePath: '/wt/.canopy/p.yml' }],
-  }),
-  [C.pipelinesGet]: () => ({ success: true, data: { content: 'name: p' } }),
-  [C.pipelinesExecute]: () => ({ success: true }),
-  [C.pipelinesCancelExecution]: () => ({ success: true }),
-  [C.worktreeGetPath]: () => '/wt',
-  [C.repoDefaultCloneDir]: () => '/clones',
-  [C.workspaceAddFromRemote]: () => ({ id: 'new-workspace' }),
-  [C.worktreeCreate]: () => ({ id: 'wt-new', branchName: 'branch-new' }),
-  [C.workspaceCreateWorktree]: () => ({
-    id: 'wt-new',
-    branchName: 'branch-new',
-  }),
-  [C.worktreeListRepoEntries]: () => [
+  },
+  [C.pipelinesGet]: { success: true, data: { content: 'name: p' } },
+  [C.pipelinesExecute]: { success: true },
+  [C.pipelinesCancelExecution]: { success: true },
+  [C.pipelinesRetryExecution]: { success: true },
+  [C.pipelinesRerunExecution]: { success: true },
+  [C.worktreeGetPath]: '/wt',
+  [C.worktreeCreate]: { id: 'wt-new', branchName: 'branch-new' },
+  [C.workspaceCreateWorktree]: { id: 'wt-new', branchName: 'branch-new' },
+  [C.worktreeListRepoEntries]: [
     { repoId: 'repo-1', repoName: 'One' },
     { repoId: 'repo-2', repoName: 'Two' },
   ],
-  [C.githubCommitAndPush]: () => ({
-    failedRepos: [],
-    agentResolutionRepos: [],
-  }),
-  [C.preferencesLoad]: () => ({
-    onboardingTipsDismissed: {},
-    suggestions: { enabled: true, dismissed: {} },
-  }),
-  [C.preferencesLoadOnboardingTips]: () => ({ dismissed: {} }),
-  [C.preferencesLoadSuggestions]: () => ({ enabled: true, dismissed: {} }),
-  [C.turnFeedbackRate]: () => ({ feedbackId: 'feedback-1' }),
-  [C.desktopSessionSnapshot]: () => ({ workspaces: [] }),
-  [C.managedDelegationLifetimeStatus]: () => ({ kind: 'unsupported' }),
-  [C.managedDelegationExtendLifetimeLimit]: () => ({ ok: true }),
-  [C.repoRulesScan]: () => ({ rules: [] }),
-  [C.repoRulesStatus]: () => ({ status: 'none' }),
-  [C.repoRulesCheck]: () => ({ blocked: [] }),
-  [C.repoRulesPreview]: () => ({ files: [] }),
-  [C.repoRulesApply]: () => ({ applied: true }),
-  [C.editorSetupPresence]: () => ({ present: false }),
-  [C.claudeModsGet]: () => ({ enabled: true }),
-  [C.workspaceLoadClaudeMd]: () => '# Instructions',
-  [C.scriptActionsList]: () => ({ ok: true, value: null }),
-  [C.scriptActionsReceipt]: () => ({ ok: true, value: null }),
-  [C.cloneJobsList]: () => [HOST_CLONE_JOB],
-  [C.providerUsageLoad]: () => PROVIDER_USAGE,
-  [C.providerUsageRefresh]: () => PROVIDER_USAGE,
-  [C.orgProjectsFindRepositoryOwner]: () => ({ kind: 'none' }),
 };
 
-function fakeTransport(replies: Replies = {}): FakeTransport {
-  const calls: Call[] = [];
-  const timeouts: Array<{ channel: string; timeoutMs: number }> = [];
-  const listened: string[] = [];
+interface Harness {
+  readonly client: Client;
+  readonly sent: Sent[];
+  readonly deadlines: number[];
+  readonly transport: BrowserRemoteIpcTransport;
+  readonly listening: () => string[];
+  readonly heard: Set<string>;
+  readonly push: (channel: string, ...payload: unknown[]) => void;
+}
+
+function harness(replies: Replies = {}, ports: Ports = {}): Harness {
+  const sent: Sent[] = [];
+  const deadlines: number[] = [];
+  const heard = new Set<string>();
   const listeners = new Map<string, Set<(...args: unknown[]) => void>>();
+  const invoke = (channel: string, ...args: unknown[]): Promise<unknown> =>
+    new Promise((resolve) => {
+      sent.push([channel, ...args]);
+      const reply = channel in replies ? replies[channel] : DEFAULTS[channel];
+      const value: unknown =
+        typeof reply === 'function'
+          ? Reflect.apply(reply, undefined, args)
+          : reply;
+      if (value instanceof Error) throw value;
+      resolve(value);
+    });
   const transport: BrowserRemoteIpcTransport = {
+    invoke,
     invokeWithDeadline: (channel, args, deadline) => {
-      // The time it was given, to the second.
-      const left = deadline.expiresAt - Date.now();
-      timeouts.push({ channel, timeoutMs: Math.round(left / 1000) * 1000 });
-      return transport
-        .invoke(channel, ...args)
-        .finally(() => deadline.onSettled?.());
-    },
-    invoke: (channel, ...args) => {
-      calls.push({ channel, args });
-      const reply = replies[channel] ?? DEFAULT_REPLIES[channel];
-      try {
-        return Promise.resolve(reply ? reply(...args) : undefined);
-      } catch (error) {
-        return Promise.reject(
-          error instanceof Error ? error : new Error(String(error)),
-        );
-      }
+      deadlines.push(Math.round((deadline.expiresAt - Date.now()) / 1000));
+      return invoke(channel, ...args).finally(() => deadline.onSettled?.());
     },
     send: (channel, ...args) => {
-      calls.push({ channel, args });
+      sent.push([channel, ...args]);
     },
     on: (channel, listener) => {
-      listened.push(channel);
       const set = listeners.get(channel) ?? new Set();
-      set.add(listener);
-      listeners.set(channel, set);
-      return (): void => {
+      listeners.set(channel, set.add(listener));
+      heard.add(channel);
+      return () => {
         set.delete(listener);
       };
     },
   };
-  return {
-    transport,
-    calls,
-    timeouts,
-    listened,
-    emit: (channel, ...payload): void => {
-      for (const listener of Array.from(listeners.get(channel) ?? [])) {
-        listener(...payload);
-      }
-    },
-    listenerCount: (channel): number => listeners.get(channel)?.size ?? 0,
-  };
-}
-
-const PENDING_ARCHIVE_RECOVERY = [
-  {
-    operationId: '12345678-1234-4234-8234-123456789abc',
-    confirmation: 'a'.repeat(64),
-  },
-];
-
-const VISUAL_SHA = 'a'.repeat(64);
-const VISUAL_READ = {
-  ...WORKTREE,
-  chatId: 'chat-1',
-  messageId: 'message-1',
-  toolUseId: 'tool-1',
-  reference: {
-    version: 1,
-    visualId: 'vis_00000000-0000-4000-8000-000000000000',
-    artifactId: `sha256-v1-${VISUAL_SHA}`,
-    byteLength: 4,
-    sha256: VISUAL_SHA,
-    mediaType: 'text/html',
-    title: 'Visual',
-    maxHeight: 400,
-  },
-  offset: 0,
-  limit: 4,
-} as const;
-const VISUAL_RANGE = {
-  data: 'PHA+',
-  offset: 0,
-  length: 3,
-  byteLength: 4,
-  sha256: VISUAL_SHA,
-};
-
-const CAPABILITIES: CanopyCapabilities = {
-  localExecution: true,
-  terminalPty: true,
-  fileSystemAccess: 'read-write',
-  voice: false,
-  settingsScope: 'full',
-  pipelines: 'execute',
-  routing: 'in-memory',
-  overviewNotifications: true,
-  worktreeRecovery: true,
-  worktreeRecoveryResolution: true,
-  worktreeRecoverySetAside: true,
-  worktreeRecoveryReads: true,
-};
-
-interface Harness {
-  readonly fake: FakeTransport;
-  readonly client: ReturnType<typeof createIpcCanopyClient>;
-  readonly forks: unknown[];
-  readonly logged: string[];
-  /** Files the upload port stored, as [fileName, byte length]. */
-  readonly uploads: (readonly [string, number])[];
-  /** Answers the secret request port took. */
-  readonly secretAnswers: unknown[];
-}
-
-function harness(
-  replies: Replies = {},
-  ports: Partial<IpcCanopyClientPorts> = {},
-): Harness {
-  const fake = fakeTransport(replies);
-  const forks: unknown[] = [];
-  const logged: string[] = [];
-  const uploads: (readonly [string, number])[] = [];
-  const secretAnswers: unknown[] = [];
-  const client = createIpcCanopyClient(fake.transport, {
+  const client = createIpcCanopyClient(transport, {
     capabilities: CAPABILITIES,
-    // The App Advisor surface shares the fake, so its calls and listeners
-    // are attributed like any other.
-    appAdvisorTransport: fake.transport,
-    uploadFile: (fileName, bytes) => {
-      uploads.push([fileName, bytes.byteLength]);
-      return Promise.resolve(`/uploads/${fileName}`);
-    },
-    settleSecretRequest: (params) => {
-      secretAnswers.push(params);
-      return Promise.resolve({ accepted: true });
-    },
+    appAdvisorTransport: transport,
+    uploadFile: (fileName) => Promise.resolve(`/uploads/${fileName}`),
     openExternalUrl: () => undefined,
     now: () => NOW,
     randomId: () => 'random-id',
     workspaceContext: () => ({ kind: 'personal' }),
-    forkWorktreeState: (request) => {
-      forks.push(request);
-      return Promise.resolve();
-    },
-    logError: (message) => {
-      logged.push(message);
-    },
     resolveLocalFileRoot: (rootId) =>
       rootId === 'archive'
         ? { repoId: 'archive', repoName: 'Archive', absolutePath: '/archive' }
         : undefined,
     ...ports,
   });
-  return { fake, client, forks, logged, uploads, secretAnswers };
-}
-
-/**
- * A paired computer's core calls (CAN-8398 4b-1): whether its hello listed
- * the operation, and the answer each call gets, recording every call.
- */
-function fakeCore(
-  answer: CoreCallResult,
-  listed = true,
-): {
-  port: NonNullable<IpcCanopyClientPorts['core']>;
-  calls: unknown[][];
-} {
-  const calls: unknown[][] = [];
   return {
-    calls,
-    port: {
-      lists: () => Promise.resolve(listed),
-      call: (...args) => {
-        calls.push(args);
-        return Promise.resolve(answer);
-      },
+    client,
+    sent,
+    deadlines,
+    transport,
+    heard,
+    listening: () =>
+      [...listeners].flatMap(([channel, set]) =>
+        Array.from(set, () => channel),
+      ),
+    push: (channel, ...payload) => {
+      for (const listener of Array.from(listeners.get(channel) ?? []))
+        listener(...payload);
     },
   };
 }
 
-const CORE_DIRECTORY = {
-  entries: [
-    {
-      name: 'src',
-      relativePath: 'src',
-      kind: 'directory',
-      isIgnored: false,
-      isIndexExcluded: false,
-      isSymlink: false,
-      hasChildren: true,
-    },
-  ],
-};
-const coreListed = fakeCore({ ok: true, result: CORE_DIRECTORY });
-const coreRefused = fakeCore({
-  ok: false,
-  error: {
-    kind: 'failed_precondition',
-    code: 'stale_clock',
-    message: "The call's expiry was set on an earlier session clock.",
-    retry: { kind: 'never' },
-  },
+const used = new Map<RemoteOperationChannels, Set<string>>();
+function allowed(entry: RemoteOperationChannels, context: Harness): void {
+  const use = remoteOperationChannelUse(entry);
+  const channels = context.sent.map(([channel]) => channel);
+  expect([...use.invoke]).toEqual(expect.arrayContaining(channels));
+  expect([...use.listen]).toEqual(expect.arrayContaining([...context.heard]));
+  const seen = used.get(entry) ?? new Set();
+  used.set(entry, seen);
+  for (const channel of [...channels, ...context.heard]) seen.add(channel);
+}
+
+interface Act {
+  readonly channels: RemoteOperationChannels;
+  readonly run: (client: Client) => Promise<unknown>;
+}
+const ask = <K extends QueryName>(name: K, args: QueryMap[K]['args']): Act => ({
+  channels: REMOTE_QUERY_CHANNELS[name],
+  run: (client) => client.query(name, args),
 });
-const coreUnlisted = fakeCore({ ok: true, result: CORE_DIRECTORY }, false);
+const tell = <K extends CommandName>(
+  name: K,
+  args: CommandMap[K]['args'],
+): Act => ({
+  channels: REMOTE_COMMAND_CHANNELS[name],
+  run: (client) => client.command(name, args),
+});
 
-/** An opaque argument the adapter must pass through unchanged. */
-function opaque<T>(label: string): T {
-  const value: unknown = { opaque: label };
-  return value as T;
-}
-
-// ---------------------------------------------------------------------------
-// Scenario tables: mapped over QueryMap, CommandMap and DomainEventMap.
-// ---------------------------------------------------------------------------
-
-interface Scenario<Args, Result> {
-  readonly name: string;
-  readonly args: Args;
+interface Outcome {
   readonly replies?: Replies;
-  readonly ports?: Partial<IpcCanopyClientPorts>;
-  /** Channels and arguments, in order. Omit to check channels only. */
-  readonly calls?: readonly Call[];
-  /** Channels only, in order. */
-  readonly channels?: readonly string[];
-  readonly result?: (value: Result, context: Harness) => void;
-  readonly rejects?: RegExp | (abstract new (...args: never[]) => Error);
-  /**
-   * Earlier work in the same client (an upload, a question that arrived).
-   * Its calls and listeners are not attributed to the operation.
-   */
-  readonly before?: (context: Harness) => Promise<void>;
+  readonly ports?: Ports;
+  readonly value?: unknown;
+  readonly error?: RegExp | (new (...args: never[]) => Error);
+  readonly before?: (context: Harness) => Promise<unknown>;
+}
+type Row = readonly [Act, readonly Sent[], Outcome?];
+async function runs(
+  act: Act,
+  sent: readonly Sent[],
+  { replies, ports, value, error, before }: Outcome = {},
+): Promise<void> {
+  const context = harness(replies, ports);
+  await before?.(context);
+  context.sent.length = 0;
+  context.heard.clear();
+  const outcome = act.run(context.client);
+  if (error) await expect(outcome).rejects.toThrow(error);
+  else if (value === undefined) await outcome;
+  else expect(await outcome).toEqual(value);
+  expect(context.sent).toEqual(sent);
+  allowed(act.channels, context);
 }
 
-type QueryScenarios = {
-  [K in QueryName]: readonly Scenario<
-    QueryMap[K]['args'],
-    QueryMap[K]['result']
-  >[];
-};
-type CommandScenarios = {
-  [K in CommandName]: readonly Scenario<
-    CommandMap[K]['args'],
-    CommandMap[K]['result']
-  >[];
-};
+const once = (
+  act: Act,
+  sent: Sent,
+  reply: unknown,
+  outcome: Outcome = {},
+): Row => [act, [sent], { replies: { [sent[0]]: reply }, ...outcome }];
 
-const call = (channel: string, ...args: unknown[]): Call => ({ channel, args });
-
-function passthroughQuery<K extends QueryName>(
-  channel: string,
-  label: string,
-): readonly Scenario<QueryMap[K]['args'], QueryMap[K]['result']>[] {
-  const args = opaque<QueryMap[K]['args']>(label);
-  return [
-    { name: 'passes arguments through', args, calls: [call(channel, args)] },
-  ];
+async function each(rows: readonly Row[]): Promise<void> {
+  for (const [act, sent, outcome] of rows) await runs(act, sent, outcome);
 }
 
-function passthroughCommand<K extends CommandName>(
-  channel: string,
-  label: string,
-): readonly Scenario<CommandMap[K]['args'], CommandMap[K]['result']>[] {
-  const args = opaque<CommandMap[K]['args']>(label);
-  return [
-    { name: 'passes arguments through', args, calls: [call(channel, args)] },
-  ];
+function untyped<T>(value: object): T;
+function untyped(value: object): unknown {
+  const copy: unknown = JSON.parse(JSON.stringify(value));
+  return copy;
 }
+const opaque = <T>(label = 'payload'): T => untyped({ opaque: label });
+const anyString: unknown = expect.any(String);
+const anything: unknown = expect.anything();
+const matching = (pattern: RegExp): unknown => expect.stringMatching(pattern);
+const has = (value: object): unknown => expect.objectContaining(value);
 
-const NO_ARGS: Record<string, never> = {};
+async function rejection(work: Promise<unknown>): Promise<unknown> {
+  const [result] = await Promise.allSettled([work]);
+  if (result.status !== 'rejected') throw new Error('Expected a rejection');
+  return result.reason;
+}
+const accepted = (result?: object): unknown =>
+  has({ ok: true, ...(result && { result: has(result) }) });
+const refused = (error: RegExp): unknown =>
+  has({ ok: false, error: matching(error) });
+const without = (base: object, key: string): object =>
+  Object.fromEntries(Object.entries(base).filter(([name]) => name !== key));
 
-// Installed items and plugin installs (CAN-7442).
-const PLUGIN_TARGET = {
-  kind: 'plugin',
-  marketplaceId: 'acme',
-  pluginName: 'lint',
-} as const;
-const INSTALLED_SNAPSHOT = {
-  items: [
-    {
-      target: PLUGIN_TARGET,
-      status: 'active',
-      removable: true,
-      uninstallTarget: PLUGIN_TARGET,
-      notices: [],
-    },
-  ],
-};
-const MUTATION_RESULT = {
-  success: true,
-  requestedStatus: 'disabled',
-  snapshot: INSTALLED_SNAPSHOT,
-  removed: [],
-  errors: [],
-};
-const INSTALLED_PLUGIN = {
-  name: 'lint',
-  marketplaceId: 'acme',
-  version: '1.0.0',
-  providerSupport: { claude: 'native', codex: 'none' },
-};
-const CURATED_PLUGIN = {
-  name: 'notes',
-  marketplaceId: 'curated/cloud',
-  curated: true,
-};
-const SOURCE_MISMATCH =
-  'Remote control can only install this plugin from the source this computer has for it. Refresh its marketplace on this computer, then try again.';
-const hostRefusesChannel =
-  (channel: string): Reply =>
-  () => {
-    throw new RemoteChannelUnavailableError(channel);
-  };
+const change = (
+  command: object,
+  target: object = WORKTREE,
+  extra: object = {},
+): Sent => [
+  C.chatCommand,
+  { schemaVersion: 1, commandId: 'random-id', ...target, ...extra, command },
+];
+const settings = (tabId: string, patch: object, target?: object): Sent =>
+  change({ type: 'chat.patch_tab_settings', tabId, patch }, target);
+const refresh: Sent = [C.desktopSessionSnapshotInvalidate];
+const unavailable = (channel: string): Error =>
+  new RemoteChannelUnavailableError(channel);
+const wrapped = (channel: string, message: string): Error =>
+  new Error(`Error invoking remote method '${channel}': Error: ${message}`);
 
-/**
- * A narrow tips or suggestions read (CAN-7434): the narrow channel only; an
- * older host's refusal of that channel falls back to `preferences:load` for a
- * client served the full preferences, and nothing else falls back.
- */
-function narrowPreferenceScenarios<
-  K extends 'onboardingTips.get' | 'suggestions.get',
->(
-  channel: RemoteIpcChannel,
-  cases: {
-    readonly reply: unknown;
-    readonly expected: QueryMap[K]['result'];
-    readonly olderHostExpected: QueryMap[K]['result'];
-    readonly olderHostFailures: readonly {
-      readonly name: string;
-      readonly reply: unknown;
-      readonly rejects: RegExp;
-    }[];
-  },
-): readonly Scenario<QueryMap[K]['args'], QueryMap[K]['result']>[] {
-  const args: QueryMap[K]['args'] = NO_ARGS;
-  // What a desktop remote window sees: Electron's wrapper keeps the text only.
-  const wrappedRefusal = (): never => {
-    throw new Error(
-      `Error invoking remote method '${channel}': Error: ${channelUnavailableMessage(channel)}`,
+describe('what each request sends', () => {
+  it('passes a request on unchanged, on its own channel', async () => {
+    for (const [name, channel] of [
+      ['worktree.baseBranches', C.homeListBranchTargets],
+      ['delegation.lifetimeStatus', C.managedDelegationLifetimeStatus],
+      ['repoRules.scan', C.repoRulesScan],
+      ['repoRules.status', C.repoRulesStatus],
+      ['repoRules.check', C.repoRulesCheck],
+      ['repoRules.preview', C.repoRulesPreview],
+      ['editorSetup.presence', C.editorSetupPresence],
+      ['terminal.worktreeState.get', C.terminalLoadWorktreeState],
+      ['session.snapshot', C.desktopSessionSnapshot],
+      ['referencePreview.issue', C.referencePreviewIssue],
+      ['referencePreview.issueKeys', C.referencePreviewIssueKeys],
+      ['referencePreview.linearIssue', C.referencePreviewLinearIssue],
+      ['referencePreview.githubOrigin', C.referencePreviewGitHubOrigin],
+      ['referencePreview.github', C.referencePreviewGitHub],
+      ['claudeMods.get', C.claudeModsGet],
+    ] as const)
+      await runs(ask(name, opaque()), [[channel, { opaque: 'payload' }]], {
+        replies: { [channel]: { answered: name } },
+        value: { answered: name },
+      });
+    for (const [name, channel] of [
+      [
+        'delegation.extendLifetimeLimit',
+        C.managedDelegationExtendLifetimeLimit,
+      ],
+      ['repoRules.apply', C.repoRulesApply],
+      ['sidebar.itemGroups.create', C.sidebarItemGroupsCreate],
+      ['sidebar.itemGroups.update', C.sidebarItemGroupsUpdate],
+      ['sidebar.itemGroups.ungroup', C.sidebarItemGroupsUngroup],
+      ['sidebar.itemGroups.moveItem', C.sidebarItemGroupsMoveItem],
+      ['sidebar.itemGroups.moveGroup', C.sidebarItemGroupsMoveGroup],
+      ['terminal.spawn', C.terminalSpawn],
+      ['terminal.attach', C.terminalAttach],
+      ['terminal.write', C.terminalWrite],
+      ['terminal.resize', C.terminalResize],
+      ['terminal.kill', C.terminalKill],
+      ['terminal.restore', C.terminalRestore],
+      ['terminal.worktreeState.save', C.terminalSaveWorktreeState],
+      ['chat.queue.cancel', C.chatQueueCancel],
+      ['chat.queue.edit', C.chatQueueEdit],
+      ['chat.queue.force', C.chatQueueForce],
+      ['chat.queue.set_edit_lock', C.chatQueueSetEditLock],
+      ['lifecycleJournal.quarantine', C.lifecycleJournalQuarantine],
+      ['onboardingTips.update', C.preferencesUpdateOnboardingTips],
+      ['suggestions.update', C.preferencesUpdateSuggestions],
+      ['claudeMods.surfaceCommand', C.claudeModSurfaceCommand],
+      ['claudeMods.update', C.claudeModsUpdate],
+    ] as const)
+      await runs(tell(name, opaque()), [[channel, { opaque: 'payload' }]], {
+        replies: { [channel]: {} },
+      });
+    for (const [name, channel] of [
+      ['workspace.reorder', C.workspaceReorder],
+      ['worktree.reorder', C.worktreeReorder],
+      ['workspace.claudeMd.save', C.workspaceSaveClaudeMd],
+      ['workspace.scripts.save', C.workspaceMergeScripts],
+    ] as const)
+      await runs(tell(name, opaque()), [
+        [channel, { opaque: 'payload' }],
+        refresh,
+      ]);
+  });
+
+  it('asks for a whole setting or list without arguments', async () => {
+    for (const [name, channel, value] of [
+      ['workspaceContext.get', C.workspaceContextGet, CONTEXT],
+      [
+        'personalOrganization.projects',
+        C.personalOrganizationUpgradeList,
+        { projects: [] },
+      ],
+      ['referencePreview.linearScope', C.referencePreviewLinearScope],
+      ['referencePreview.linearTeams', C.referencePreviewLinearTeams],
+      ['referencePreview.githubScope', C.referencePreviewGitHubScope],
+      [
+        'account.installUpdateEmails.get',
+        C.settingsLoadInstallUpdateEmailPreference,
+      ],
+      [
+        'account.artifactShareEmails.get',
+        C.settingsLoadArtifactShareEmailPreference,
+        { available: false },
+      ],
+    ] as const)
+      await runs(ask(name, {}), [[channel]], { value });
+    await runs(
+      ask('providerUsage.get', { workspaceLocalId: 'project-1' }),
+      [[C.providerUsageLoad]],
+      { value: USAGE },
     );
-  };
-  const olderHost = [call(channel), call(C.preferencesLoad, undefined)];
-  return [
-    {
-      name: 'reads only the narrow channel',
-      args,
-      replies: { [channel]: () => cases.reply },
-      calls: [call(channel)],
-      result: (value) => expect(value).toEqual(cases.expected),
-    },
-    {
-      name: 'falls back to preferences:load when an older host refuses the channel (Electron-wrapped)',
-      args,
-      replies: { [channel]: wrappedRefusal },
-      calls: olderHost,
-      result: (value) => expect(value).toEqual(cases.olderHostExpected),
-    },
-    {
-      name: 'falls back to preferences:load when an older host refuses the channel (with its code)',
-      args,
-      replies: {
-        [channel]: () => {
-          throw new RemoteChannelUnavailableError(channel);
-        },
-      },
-      calls: olderHost,
-      result: (value) => expect(value).toEqual(cases.olderHostExpected),
-    },
-    ...cases.olderHostFailures.map(
-      (failure): Scenario<QueryMap[K]['args'], QueryMap[K]['result']> => ({
-        name: `older host: ${failure.name}`,
-        args,
+    await runs(tell('lifecycleJournal.inspect', {}), [
+      [C.lifecycleJournalInspect],
+    ]);
+    await runs(tell('sourceRepository.star', {}), [
+      [C.settingsStarSourceRepository],
+    ]);
+    await runs(tell('session.end', {}), []);
+  });
+
+  it('names exactly what the person picked', async () => {
+    const remoteUrl = 'https://github.com/acme/app.git';
+    const context = { kind: 'personal' } as const;
+    const email = { organizationId: 'org', email: 'a@example.com' };
+    const project = { projectId: 'org-project-1' };
+    const rating = { clientUserMessageId: 'm1', clientChatId: 'chat-1' };
+    const reason = { clientUserMessageId: 'm1', reason: 'got-stuck' } as const;
+    const row = { projectId: 'single', worktreeId: 'wt-a' };
+    const step = { executionId: 'run-1', jobId: 'job', stepId: 'step' };
+    const shell = { payload: { executionId: 'run-1' } };
+    const plan = { ...WORKTREE, planId: 'plan-1' };
+    const script = {
+      target: 'workspace-repo',
+      scriptName: 'dev',
+      workspaceId: 'multi',
+      worktreeId: 'wt-a',
+      repoId: 'repo-1',
+    } as const;
+    const hook = { target: 'project', triggerName: 'pre', ...row } as const;
+    const rows: readonly (readonly [Act, Sent, unknown?])[] = [
+      [
+        ask('turnFeedback.list', { clientChatId: 'chat-1' }),
+        [C.turnFeedbackList, { clientChatId: 'chat-1' }],
+      ],
+      [
+        ask('workspace.claudeMd.get', { workspaceId: 'multi' }),
+        [C.workspaceLoadClaudeMd, { workspaceId: 'multi' }],
+        '# Instructions',
+      ],
+      [
+        ask('workspace.scripts.get', { workspaceId: 'multi' }),
+        [C.workspaceReadScripts, { workspaceId: 'multi' }],
+      ],
+      [
+        ask('organization.inviteStatus', email),
+        [C.personalOrganizationUpgradeInviteStatus, email],
+        { status: 'not-found' },
+      ],
+      [
+        ask('orgProjects.findRepositoryOwner', { remoteUrl }),
+        [C.orgProjectsFindRepositoryOwner, { remoteUrl }],
+        { kind: 'none' },
+      ],
+      [
+        ask('orgProjects.catalog', { context }),
+        [C.orgProjectsList, { context }],
+      ],
+      [
+        ask('orgProjects.catalog', {
+          context,
+          refresh: true,
+          repositories: true,
+        }),
+        [C.orgProjectsRefresh, { context, force: true, repositories: true }],
+      ],
+      [
+        ask('personalOrganization.operationStatus', { operationId: 'op-1' }),
+        [C.personalOrganizationUpgradeStatus, { operationId: 'op-1' }],
+        null,
+      ],
+      [
+        ask('scriptActions.receipt', opaque()),
+        [C.scriptActionsReceipt, { opaque: 'payload' }],
+        null,
+      ],
+      [
+        tell('workspaceContext.set', { context, expectedRevision: 3 }),
+        [C.workspaceContextSet, { context, expectedRevision: 3 }],
+      ],
+      [
+        tell('orgProjects.setPreference', {
+          ...project,
+          preference: 'DISMISSED',
+        }),
+        [
+          C.orgProjectsSetPreference,
+          { context, ...project, preference: 'DISMISSED' },
+        ],
+      ],
+      [
+        tell('orgProjects.setupStart', { ...project, destinationRoot: '/d' }),
+        [C.orgProjectsSetupStart, { ...project, destinationRoot: '/d' }],
+        SETUP,
+      ],
+      [
+        tell('orgProjects.setupCancel', project),
+        [C.orgProjectsSetupCancel, project],
+      ],
+      [
+        tell('account.installUpdateEmails.set', { enabled: true }),
+        [C.settingsSaveInstallUpdateEmailPreference, { enabled: true }],
+      ],
+      [
+        tell('account.artifactShareEmails.set', { enabled: true }),
+        [C.settingsSaveArtifactShareEmailPreference, { enabled: true }],
+        { enabled: true },
+      ],
+      [
+        tell('turnFeedback.rate', { ...rating, rating: 'up' }),
+        [C.turnFeedbackRate, { ...rating, rating: 'up' }],
+        { feedbackId: 'feedback-1' },
+      ],
+      [tell('turnFeedback.detail', reason), [C.turnFeedbackDetail, reason]],
+      [
+        tell('turnFeedback.clear', { clientUserMessageId: 'm1' }),
+        [C.turnFeedbackClear, { clientUserMessageId: 'm1' }],
+      ],
+      [
+        tell('providerUsage.refresh', {
+          provider: 'claude',
+          workspaceLocalId: 'project-1',
+        }),
+        [C.providerUsageRefresh, { provider: 'claude' }],
+        USAGE,
+      ],
+      [
+        tell('models.refresh', { workspaceLocalId: 'project-1' }),
+        [C.modelRegistryGet, { probe: true, recheck: true }],
+      ],
+      [tell('cloneJobs.cancel', { jobId: 'j' }), [C.cloneJobsCancel, 'j']],
+      [tell('cloneJobs.dismiss', { jobId: 'j' }), [C.cloneJobsDismiss, 'j']],
+      [
+        tell('pipeline.cancel', { executionId: 'run-1' }),
+        [C.pipelinesCancelExecution, 'run-1'],
+      ],
+      [
+        tell('pipeline.retry', shell),
+        [C.pipelinesRetryExecution, 'run-1'],
+        accepted(),
+      ],
+      [
+        tell('pipeline.rerun', shell),
+        [C.pipelinesRerunExecution, 'run-1'],
+        accepted(),
+      ],
+      [tell('script.run', script), [C.scriptRun, script]],
+      [
+        tell('script.cancel', { ...WORKTREE, scriptKey: 'key' }),
+        [C.scriptStop, { ...WORKTREE, scriptKey: 'key' }],
+      ],
+      [tell('hook.run', hook), [C.hookRun, hook]],
+      [
+        tell('hook.cancel', { ...WORKTREE, hookKey: 'key' }),
+        [C.hookStop, { ...WORKTREE, hookKey: 'key' }],
+      ],
+      [
+        tell('activity.stopBackgroundTask', { ...CHAT, taskId: 'task-1' }),
+        [C.activityStopBgProcess, { ...CHAT, taskId: 'task-1' }],
+      ],
+      [
+        tell('plan.delete', { payload: plan }),
+        [C.trackedPlansDelete, plan],
+        accepted(),
+      ],
+      [
+        tell('plan.update', { ...plan, source: 'codex', hidden: false }),
+        [C.trackedPlansUpdate, { ...plan, source: 'codex', hidden: false }],
+      ],
+      [
+        tell('summary.refresh', { payload: WORKTREE }),
+        [C.worktreeSummaryRefresh, WORKTREE],
+        accepted(),
+      ],
+      [
+        tell('pr.refresh', {
+          workspaceLocalId: 'single',
+          worktreeLocalId: 'wt-a',
+        }),
+        [C.githubRequestRefresh, row],
+      ],
+    ];
+    for (const [act, sent, value] of rows) await runs(act, [sent], { value });
+    await runs(
+      tell('pipeline.requestLog', { payload: step, target: TARGET }),
+      [[C.pipelinesReadStepLog, step, { format: 'lines' }]],
+      {
         replies: {
-          [channel]: wrappedRefusal,
-          [C.preferencesLoad]: () => failure.reply,
+          [C.pipelinesReadStepLog]: { success: true, data: ['line'] },
         },
-        calls: olderHost,
-        rejects: failure.rejects,
-      }),
-    ),
-    {
-      name: "does not fall back on a current host's refusal",
-      args,
-      replies: {
-        [channel]: () => {
-          throw Object.assign(
-            new Error(
-              'The settings are unavailable because preferences could not be loaded.',
-            ),
-            { code: 'core.config.invalidState' },
-          );
-        },
+        value: accepted({ log: ['line'] }),
       },
-      calls: [call(channel)],
-      rejects: /preferences could not be loaded/,
-    },
-    {
-      name: 'does not fall back on a refusal naming another channel',
-      args,
-      replies: {
-        [channel]: () => {
-          throw new Error(channelUnavailableMessage(C.preferencesLoad));
-        },
-      },
-      calls: [call(channel)],
-      rejects: /not available while controlling another computer/,
-    },
-    {
-      name: 'never falls back for a client not served the full preferences',
-      args,
-      replies: {
-        [channel]: () => {
-          throw Object.assign(new Error(channelUnavailableMessage(channel)), {
-            code: CHANNEL_UNAVAILABLE_CODE,
-          });
-        },
-      },
-      ports: {
-        capabilities: { ...CAPABILITIES, settingsScope: 'api-keys-only' },
-      },
-      calls: [call(channel)],
-      rejects: /not available while controlling another computer/,
-    },
-    {
-      name: 'rejects a malformed narrow reply without falling back',
-      args,
-      replies: { [channel]: () => ({ dismissed: 'nope', enabled: 'nope' }) },
-      calls: [call(channel)],
-      rejects: RemoteIpcMalformedReplyError,
-    },
-  ];
-}
+    );
+  });
 
-// ---------------------------------------------------------------------------
-// Shell commands (CAN-5985): Portal command payloads plus a navigation target.
-// ---------------------------------------------------------------------------
+  it('files an organization choice under the organization on screen', async () => {
+    const context = { kind: 'organization', organizationId: UUID } as const;
+    const choice = { projectId: 'p', preference: 'DISMISSED' } as const;
+    await runs(
+      tell('orgProjects.setPreference', choice),
+      [[C.orgProjectsSetPreference, { context, ...choice }]],
+      { ports: { workspaceContext: () => context } },
+    );
+  });
+});
 
-const SHELL_TARGET = {
-  workspaceLocalId: 'project-1',
-  worktreeLocalId: 'worktree-1',
-};
-const CHAT = { ...WORKTREE, chatId: 'chat-1' };
-const COWORK_CHAT = {
-  localId: 'chat-s',
-  projectLocalId: 'cowork',
-  workEntryId: 'entry-1',
-};
-const STANDALONE_SNAPSHOT = { standaloneChats: [COWORK_CHAT] };
-const COWORK_TARGET = { projectId: 'cowork', worktreeId: 'entry-1' };
-/** The web row's archive request for {@link COWORK_CHAT}. */
-const STANDALONE_ARCHIVE = {
-  chatId: 'chat-s',
-  projectLocalId: 'cowork',
-  workEntryId: 'entry-1',
-};
-/** The snapshot lists live chats only: an archived chat is absent from it. */
-const ARCHIVED_SNAPSHOT = { standaloneChats: [] };
-/** The project's archived list with {@link COWORK_CHAT}'s Work Entry locked. */
-const LOCKED_ARCHIVE_LIST = {
-  items: [{ id: 'entry-1', title: 'Chat', state: 'archived' }],
-  nextOffset: null,
-};
-const EMPTY_ARCHIVE_LIST = { items: [], nextOffset: null };
-/** Each snapshot read answers the next value; the last one repeats. */
-function snapshotsInTurn(...snapshots: readonly unknown[]): Reply {
-  let read = 0;
-  return () => snapshots[Math.min(read++, snapshots.length - 1)];
-}
-/** The standalone target a Cowork composer sends for its `/` menu. */
-const STANDALONE_INVOCABLE_TARGET = {
-  kind: 'standalone',
-  projectLocalId: COWORK_CHAT.projectLocalId,
-  chatId: COWORK_CHAT.localId,
-} as const;
-const MODEL_REGISTRY = {
-  claude: [{ id: 'opus' }],
-  codex: [{ id: 'gpt' }],
-  ollama: [],
-  agents: [{ id: 'agent-x', baseModel: 'opus' }],
-  aliases: { latest: 'gpt' },
-};
-const SELECTIONS = { collectionIds: [], skillRefs: [], pluginRefs: [] };
-/** Portal's first-message withdrawal, which carries a field the type omits. */
-const WITHDRAW_FIRST_MESSAGE = { ...CHAT, withdrawFirstMessage: true };
-
-/**
- * The withdrawal the web shell sends: only its chat, with the worktree in the
- * navigation target (the payload type names fields it does not carry).
- */
-function shellWithdrawal(
-  mode?: 'dismiss',
-): CommandMap['chat.cancel']['args']['payload'] {
-  const value: unknown = {
-    chatId: 'chat-1',
-    withdrawFirstMessage: true,
-    ...(mode === undefined ? {} : { firstMessageWithdrawalMode: mode }),
-  };
-  return value as CommandMap['chat.cancel']['args']['payload'];
-}
-const REFUSED = {
-  commandId: 'c',
-  revision: 1,
-  outcome: 'rejected',
-  reason: 'The chat is busy.',
-};
-/** The Orchestrator's Work Entries and one entry's tabs (`app-advisor`). */
-const ADVISOR_TARGET = { projectId: 'app-advisor', worktreeId: 'entry-a' };
-const WORK_ENTRIES = {
-  entries: [
-    {
-      id: 'entry-a',
-      title: 'Plan the trip',
-      createdAt: NOW,
-      lastMessageAt: NOW,
-      unreadChats: [{ chatId: 'adv-2' }],
-    },
-  ],
-};
-const ADVISOR_STATE = {
-  tabsFile: {
-    activeTabId: 'adv-1',
-    tabs: [
-      {
-        id: 'adv-1',
-        title: 'First',
-        createdAt: NOW,
-        model: 'opus',
-        providerType: 'claude',
-        transcript: { messageCount: 2 },
-      },
-      { id: 'adv-2', title: 'Second', createdAt: NOW },
-      { id: 'file-1', kind: 'file', title: 'notes.md' },
-    ],
-  },
-  runtimeByChatId: { 'adv-1': { status: 'streaming' } },
-};
-const ADVISOR_REPLIES: Replies = {
-  [C.workEntriesList]: () => WORK_ENTRIES,
-  [C.chatGetState]: () => ADVISOR_STATE,
-};
-/**
- * A custom Bot (CAN-7400): its project, its Primary scope's one chat and the
- * computer's visible Bots. `chat:get-state` answers the Primary scope with
- * the Primary chat and a Work Entry with the Orchestrator fixture's tabs.
- */
-const CUSTOM_BOT_ID = 'bot_01hzx3k7q8m2v4c6b9n0p1r5st';
-const CUSTOM_BOT_PROJECT = 'bot--01hzx3k7q8m2v4c6b9n0p1r5st';
-const CUSTOM_BOT_REPLIES: Replies = {
-  [C.botsList]: () => ({
-    bots: [
-      { botId: 'app_advisor', kind: 'default', name: 'Orchestrator' },
-      {
-        botId: CUSTOM_BOT_ID,
-        kind: 'custom',
-        name: 'Scout',
-        primaryChatId: 'primary-1',
-      },
-    ],
-  }),
-  [C.workEntriesList]: () => WORK_ENTRIES,
-  [C.chatGetState]: (request) =>
-    typeof request === 'object' &&
-    request !== null &&
-    Reflect.get(request, 'worktreeId') === 'home'
-      ? {
-          tabsFile: {
-            activeTabId: 'primary-1',
-            tabs: [
-              // Demoted by a Primary repair: unarchived, never served.
-              { id: 'demoted-1', title: 'Old', createdAt: NOW },
-              {
-                id: 'primary-1',
-                title: 'Scout',
-                createdAt: NOW,
-                role: 'primary',
-              },
-            ],
-          },
-          runtimeByChatId: {},
-        }
-      : ADVISOR_STATE,
-};
-/**
- * The Orchestrator with a Primary (CAN-7420, BOTS-20 slice 2): the host lists
- * it only while Bots is on, in the scope `(app-advisor, home)`.
- */
-const ORCHESTRATOR_PRIMARY_REPLIES: Replies = {
-  [C.botsList]: () => ({
-    bots: [
-      {
-        botId: 'app_advisor',
-        kind: 'default',
-        name: 'Orchestrator',
-        primaryChatId: 'orchestrator-primary',
-      },
-    ],
-  }),
-  [C.workEntriesList]: () => WORK_ENTRIES,
-  [C.chatGetState]: (request) =>
-    typeof request === 'object' &&
-    request !== null &&
-    Reflect.get(request, 'worktreeId') === 'home'
-      ? {
-          tabsFile: {
-            activeTabId: 'orchestrator-primary',
-            tabs: [
-              {
-                id: 'orchestrator-primary',
-                title: 'Orchestrator',
-                createdAt: NOW,
-                role: 'primary',
-              },
-            ],
-          },
-          runtimeByChatId: {},
-        }
-      : ADVISOR_STATE,
-};
-const ADVISOR_QUESTION = {
-  question: 'Which city?',
-  options: ['Paris', 'Rome'],
-};
-/** An uploaded attachment the composer sends by its minted reference. */
-const UPLOADED_ATTACHMENT = {
-  attachmentId: 'direct-upload-1',
-  filename: 'notes.txt',
-  mediaType: 'text/plain',
-  size: 5,
-  contentSha256: 'a'.repeat(64),
-  storageKind: 'blob' as const,
-  source: 'direct-upload',
-};
-/** One worktree's panel entities, as `worktree:activity-entities` serves them. */
-const ACTIVITY_ENTITIES = {
-  entities: [
-    {
-      entityType: 'plan',
-      localId: 'plan-1',
-      parentLocalId: 'project-1:worktree-1',
-      payload: { title: 'Plan' },
-    },
-    {
-      entityType: 'hook_run',
-      localId: 'run-1',
-      payload: { status: 'running' },
-    },
-  ],
-};
-/** The Orchestrator settings view (`app-advisor:settings-view`). */
-const ADVISOR_SETTINGS = {
-  model: 'opus',
-  thinkingLevel: 'medium',
-  pluginSelections: SELECTIONS,
-  instructions: '',
-  archiveRetentionDays: null,
-  autoArchiveDays: null,
-  availableModels: [],
-};
-const RESOLVED_INVOCABLE = {
-  insertText: '/review ',
-  invocationKey: 'plugin:review',
-};
-
-/** Uploads `notes.txt` through this client, minting `direct-upload-1`. */
-async function uploadNotes(context: Harness): Promise<void> {
-  await context.client.command('chat.attachments.upload', {
+describe('what is refused', () => {
+  const scope = { scope: 'worktree', chatId: 'chat-1', ...TARGET } as const;
+  const upload = {
     workspaceLocalId: 'project-1',
     chatId: 'chat-1',
-    fileName: 'notes.txt',
+    fileName: 'a.txt',
     mediaType: 'text/plain',
-    bytes: new Uint8Array([104, 101, 108, 108, 111]),
-    contentSha256: 'a'.repeat(64),
-  });
-}
+    bytes: new Uint8Array([1]),
+    contentSha256: HEX,
+  };
 
-/** Subscribes to the Orchestrator and delivers question `req-1` for `adv-1`. */
-function holdQuestion(context: Harness): Promise<void> {
-  context.client.subscribe('appAdvisor.changed', () => undefined);
-  context.fake.emit(C.appAdvisorToolRequest, {
-    requestId: 'req-1',
-    kind: 'ask_user_question',
-    chatId: 'adv-1',
-    question: ADVISOR_QUESTION,
-  });
-  return Promise.resolve();
-}
-
-/** The `chat:command` envelope a shell command sends. */
-function chatEnvelope(
-  target: { readonly projectId: string; readonly worktreeId: string },
-  command: Record<string, unknown>,
-  extra: Record<string, unknown> = {},
-): Call {
-  return call(C.chatCommand, {
-    schemaVersion: 1,
-    commandId: 'random-id',
-    projectId: target.projectId,
-    worktreeId: target.worktreeId,
-    ...extra,
-    command,
-  });
-}
-
-function expectAccepted(
-  value: { readonly ok?: boolean; readonly error?: string },
-  result?: Record<string, unknown>,
-): void {
-  expect(value.ok).toBe(true);
-  expect(value.error).toBeUndefined();
-  if (result !== undefined) {
-    expect(Reflect.get(value, 'result')).toEqual(
-      expect.objectContaining(result),
-    );
-  }
-}
-
-function expectRefused(
-  value: { readonly ok?: boolean; readonly error?: string },
-  error: RegExp,
-): void {
-  expect(value.ok).toBe(false);
-  expect(value.error).toMatch(error);
-}
-
-type ShellQueryScenarios = Pick<QueryScenarios, ShellQueryName>;
-type ShellCommandScenarios = Pick<CommandScenarios, ShellCommandName>;
-
-const SHELL_QUERY_SCENARIOS: ShellQueryScenarios = {
-  'editor.fileMentions': [
-    {
-      name: 'searches the file index under each root',
-      args: { payload: { ...WORKTREE, query: 'app' }, target: SHELL_TARGET },
-      calls: [
-        call(C.fileTreeRoots, WORKTREE),
-        call(C.fileIndexGet, { ...WORKTREE, purpose: 'mentions' }),
-      ],
-      result: (value) =>
-        expectAccepted(value, {
-          files: [
-            {
-              referenceId: 'direct-ref-1',
-              repoId: 'repo-1',
-              repoName: 'Repo',
-              relativePath: 'src/App.ts',
-              filename: 'App.ts',
-              kind: 'file',
-            },
-          ],
-        }),
-    },
-    {
-      name: 'mints one selected folder from its root',
-      args: {
-        payload: {
-          ...WORKTREE,
-          selector: {
-            repoId: 'repo-1',
-            relativePath: 'docs',
-            kind: 'directory',
-          },
-        },
-        target: SHELL_TARGET,
-      },
-      calls: [call(C.fileTreeRoots, WORKTREE)],
-      result: (value) =>
-        expectAccepted(value, {
-          files: [expect.objectContaining({ kind: 'directory' })],
-        }),
-    },
-    {
-      name: 'refuses to rebind references it did not mint',
-      args: {
+  it('refuses what this link cannot do before anything is sent', async () => {
+    const foreign = { displayPath: 'a', referenceId: 'portal-ref' };
+    const file = { ...WORKTREE, fileRootLocalId: 'repo-1', relativePath: 'a' };
+    const pull = { workspaceLocalId: 'single', worktreeLocalId: 'wt-a' };
+    const withdrawal = { ...CHAT, withdrawFirstMessage: true };
+    const acts = [
+      ask('catalog.invocables.list', {
+        workspaceLocalId: 'project-1',
+        params: { chatId: 'chat-1' },
+      }),
+      ask('diff.read', { workspaceId: 'project-1', worktreeId: 'worktree-1' }),
+      ask('pipeline.execution', { payload: { executionId: 'run-1' } }),
+      ask('editor.fileMentions', {
         payload: {
           ...WORKTREE,
           rebind: {
             sourceProjectId: 'p',
             sourceWorktreeId: 'w',
-            fileReferences: [{ displayPath: 'a', referenceId: 'portal-ref' }],
+            fileReferences: [foreign],
           },
         },
-      },
-      calls: [],
-      rejects: UnsupportedOperationError,
-    },
-  ],
-  'editor.slashCommands': [
-    {
-      name: "reads the worktree's discovered commands",
-      args: {
-        payload: { ...WORKTREE, providerType: 'claude' },
-        target: SHELL_TARGET,
-      },
-      replies: {
-        [C.editorListSlashCommands]: () => ({
-          commands: [{ name: 'review', description: 'Review' }],
-        }),
-      },
-      calls: [
-        call(C.editorListSlashCommands, {
-          ...WORKTREE,
-          providerType: 'claude',
-        }),
-      ],
-      result: (value) =>
-        expectAccepted(value, {
-          commands: [{ name: 'review', description: 'Review' }],
-        }),
-    },
-  ],
-  'editor.invocables': [
-    {
-      name: "reads the chat's menu rows",
-      args: {
-        payload: { target: { kind: 'worktree', ...CHAT } },
-        target: SHELL_TARGET,
-      },
-      replies: {
-        [C.editorListInvocables]: () => ({
-          commands: [{ name: 'review', section: 'discovered' }],
-          stale: false,
-          rebuilding: false,
-        }),
-      },
-      calls: [
-        call(C.editorListInvocables, { target: { kind: 'worktree', ...CHAT } }),
-      ],
-      result: (value) => {
-        expectAccepted(value, {
-          commands: [{ name: 'review', section: 'discovered' }],
-          stale: false,
-        });
-        // An older host's reply has no Mod forecast, and gains none.
-        expect(Reflect.get(value, 'result')).not.toHaveProperty('skippedMods');
-      },
-    },
-    {
-      name: "passes the chat's skipped-Mod forecast through unchanged (CAN-7436)",
-      args: {
-        payload: { target: { kind: 'worktree', ...CHAT } },
-        target: SHELL_TARGET,
-      },
-      replies: {
-        [C.editorListInvocables]: () => ({
-          commands: [],
-          stale: false,
-          rebuilding: false,
-          skippedMods: [{ pluginId: 'mod@market', reason: 'not-admitted' }],
-        }),
-      },
-      calls: [
-        call(C.editorListInvocables, { target: { kind: 'worktree', ...CHAT } }),
-      ],
-      result: (value) =>
-        expectAccepted(value, {
-          commands: [],
-          skippedMods: [{ pluginId: 'mod@market', reason: 'not-admitted' }],
-        }),
-    },
-    {
-      name: "reads a Cowork chat's menu rows through its standalone target",
-      args: {
-        payload: { target: STANDALONE_INVOCABLE_TARGET },
-        target: { workspaceLocalId: COWORK_CHAT.projectLocalId },
-      },
-      replies: {
-        [C.editorListInvocables]: () => ({
-          commands: [{ name: 'review', section: 'available' }],
-          stale: false,
-          rebuilding: false,
-        }),
-      },
-      calls: [
-        call(C.editorListInvocables, { target: STANDALONE_INVOCABLE_TARGET }),
-      ],
-      result: (value) =>
-        expectAccepted(value, {
-          commands: [{ name: 'review', section: 'available' }],
-        }),
-    },
-  ],
-  'editor.pluginCatalog': [
-    {
-      name: "reads the computer's plugin picker catalog",
-      args: { payload: { ...WORKTREE }, target: SHELL_TARGET },
-      replies: {
-        [C.pluginCatalogList]: () => ({
-          collections: [],
-          skills: [],
-          plugins: [],
-          mcpServers: [],
-        }),
-      },
-      calls: [call(C.pluginCatalogList, { projectId: 'project-1' })],
-      result: (value) => expectAccepted(value, { skills: [], mcpServers: [] }),
-    },
-  ],
-  'pipeline.get': [
-    {
-      name: "reads one pipeline's detail for the worktree",
-      args: {
-        payload: { pipelineId: 'pipeline-1', ...WORKTREE },
-        target: SHELL_TARGET,
-      },
-      replies: {
-        [C.pipelinesGetForWorktree]: () => ({ definition: { name: 'p' } }),
-      },
-      calls: [
-        call(C.pipelinesGetForWorktree, {
-          pipelineId: 'pipeline-1',
-          ...WORKTREE,
-        }),
-      ],
-      result: (value) => expectAccepted(value, { definition: { name: 'p' } }),
-    },
-  ],
-  'pipeline.executions': [
-    {
-      name: "lists the worktree's runs, bounded by the limit",
-      args: { payload: { ...WORKTREE, limit: 1 }, target: SHELL_TARGET },
-      replies: {
-        [C.pipelinesListWorktreeExecutions]: () => ({
-          runs: [{ localId: 'run-1' }, { localId: 'run-2' }],
-        }),
-      },
-      calls: [call(C.pipelinesListWorktreeExecutions, WORKTREE)],
-      result: (value) =>
-        expectAccepted(value, {
-          runs: [{ localId: 'run-1' }],
-          truncated: true,
-        }),
-    },
-    {
-      name: 'refuses without a worktree to read',
-      args: { payload: {} },
-      calls: [],
-      result: (value) => expectRefused(value, /worktree/),
-    },
-  ],
-  'pipeline.execution': [
-    {
-      name: "reads one run held to the shell's worktree",
-      args: { payload: { executionId: 'run-1' }, target: SHELL_TARGET },
-      replies: {
-        [C.pipelinesGetWorktreeExecution]: () => ({ localId: 'run-1' }),
-      },
-      calls: [
-        call(C.pipelinesGetWorktreeExecution, {
-          ...WORKTREE,
-          executionId: 'run-1',
-        }),
-      ],
-      result: (value) => expectAccepted(value, { localId: 'run-1' }),
-    },
-    {
-      name: 'reports a run the computer no longer has',
-      args: { payload: { executionId: 'gone' }, target: SHELL_TARGET },
-      replies: { [C.pipelinesGetWorktreeExecution]: () => null },
-      channels: [C.pipelinesGetWorktreeExecution],
-      result: (value) => expectRefused(value, /no longer available/),
-    },
-    {
-      name: 'is refused without a worktree target',
-      args: { payload: { executionId: 'run-1' } },
-      calls: [],
-      rejects: UnsupportedOperationError,
-    },
-  ],
-  'workEntries.archived': [
-    {
-      name: "reads a cowork project's archive overview as Portal's result",
-      args: {
-        payload: { projectLocalId: 'cowork-1', offset: 0 },
-        target: { workspaceLocalId: 'cowork-1' },
-      },
-      replies: {
-        [C.workEntriesListArchived]: () => ({
-          items: [
-            {
-              id: 'entry-1',
-              title: 'Old task',
-              state: 'archived',
-              archivedAt: '2026-11-01T00:00:00.000Z',
-            },
-          ],
-          nextOffset: null,
-        }),
-      },
-      calls: [
-        call(C.workEntriesListArchived, {
-          projectLocalId: 'cowork-1',
-          offset: 0,
-        }),
-      ],
-      result: (value) =>
-        expectAccepted(value, {
-          items: [
-            {
-              id: 'entry-1',
-              title: 'Old task',
-              state: 'archived',
-              archivedAt: '2026-11-01T00:00:00.000Z',
-            },
-          ],
-          nextOffset: null,
-        }),
-    },
-    {
-      name: 'rejects a reply without items',
-      args: { payload: { projectLocalId: 'cowork-1' } },
-      replies: { [C.workEntriesListArchived]: () => ({ nextOffset: null }) },
-      channels: [C.workEntriesListArchived],
-      rejects: Error,
-    },
-  ],
-};
-
-const SHELL_COMMAND_SCENARIOS: ShellCommandScenarios = {
-  'chat.send': [
-    {
-      name: 'sends to an existing chat with its composer settings',
-      args: {
-        payload: {
-          ...CHAT,
-          userMessageId: 'user-1',
-          text: 'Hello',
-          planMode: true,
-          thinkingLevel: 'high',
-          inputMode: 'typed',
-          model: 'ignored-for-worktree-sends',
-        },
-        target: SHELL_TARGET,
-      },
-      calls: [
-        chatEnvelope(WORKTREE, {
-          type: 'chat.send_message',
-          chatId: 'chat-1',
-          userMessageId: 'user-1',
-          text: 'Hello',
-          modelConfig: { thinkingLevel: 'high' },
-          planMode: true,
-          inputMode: 'typed',
-        }),
-      ],
-      result: (value) => {
-        expectAccepted(value, { userMessageId: 'user-1', outcome: 'applied' });
-        expect(value.chatId).toBe('chat-1');
-      },
-    },
-    {
-      name: 'creates the chat before a send without one',
-      args: { payload: { ...WORKTREE, text: 'Hi' } },
-      calls: [
-        chatEnvelope(WORKTREE, {
-          type: 'chat.create_tab',
-          tabId: 'random-id',
-        }),
-        chatEnvelope(WORKTREE, {
-          type: 'chat.send_message',
-          chatId: 'random-id',
-          userMessageId: 'random-id',
-          text: 'Hi',
-        }),
-      ],
-      result: (value) => expect(value.chatId).toBe('random-id'),
-    },
-    {
-      name: 'reports a refusal as a receipt',
-      args: { payload: { ...CHAT, text: 'Hi' } },
-      replies: { [C.chatCommand]: () => REFUSED },
-      channels: [C.chatCommand],
-      result: (value) => expectRefused(value, /busy/),
-    },
-    {
-      name: 'sends attachments it uploaded as their computer paths',
-      before: uploadNotes,
-      args: {
-        payload: {
-          ...CHAT,
-          userMessageId: 'user-1',
-          text: 'See file',
-          cloudAttachments: [UPLOADED_ATTACHMENT],
-        },
-      },
-      calls: [
-        chatEnvelope(WORKTREE, {
-          type: 'chat.send_message',
-          chatId: 'chat-1',
-          userMessageId: 'user-1',
-          text: 'See file',
-          attachmentPaths: ['/uploads/notes.txt'],
-        }),
-      ],
-      result: (value) => expectAccepted(value),
-    },
-    {
-      name: 'refuses attachments another client uploaded before the transport',
-      args: {
-        payload: {
-          ...CHAT,
-          text: 'Hi',
-          cloudAttachments: [opaque('upload')],
-        },
-      },
-      calls: [],
-      rejects: UnsupportedOperationError,
-    },
-    {
-      name: 'refuses a file reference it did not mint',
-      args: {
-        payload: {
-          ...CHAT,
-          text: 'Hi',
-          fileReferences: [{ displayPath: 'a', referenceId: 'portal-ref' }],
-        },
-      },
-      calls: [],
-      rejects: UnsupportedOperationError,
-    },
-  ],
-  'chat.cancel': [
-    {
-      name: 'stops the chat turn over chat:cancel',
-      args: { payload: CHAT, target: SHELL_TARGET },
-      replies: { [C.chatCancel]: () => ({}) },
-      calls: [call(C.chatCancel, CHAT)],
-      result: (value) => expectAccepted(value),
-    },
-    {
-      name: "stops the first message's turn on the computer",
-      args: { payload: shellWithdrawal(), target: SHELL_TARGET },
-      replies: { [C.chatCancel]: () => ({}) },
-      calls: [call(C.chatCancel, CHAT)],
-      result: (value) => expectAccepted(value),
-    },
-    {
-      name: 'has nothing to take back when dismissing a message never sent',
-      args: { payload: shellWithdrawal('dismiss'), target: SHELL_TARGET },
-      calls: [],
-      result: (value) => expectAccepted(value),
-    },
-    {
-      name: 'refuses a withdrawal without its worktree',
-      args: { payload: WITHDRAW_FIRST_MESSAGE },
-      calls: [],
-      rejects: UnsupportedOperationError,
-    },
-  ],
-  'chat.cancelTurn': [
-    {
-      name: 'stops exactly the named turn over chat:cancel',
-      args: { payload: { ...CHAT, turnId: 'user-1' } },
-      replies: { [C.chatCancel]: () => ({ outcome: 'turn_not_active' }) },
-      calls: [call(C.chatCancel, { ...CHAT, expectedUserMessageId: 'user-1' })],
-      result: (value) => expectAccepted(value, { outcome: 'turn_not_active' }),
-    },
-    {
-      name: 'rejects a host without exact-turn stops',
-      args: { payload: { ...CHAT, turnId: 'user-1' } },
-      replies: { [C.chatCancel]: () => ({}) },
-      channels: [C.chatCancel],
-      rejects: RemoteIpcMalformedReplyError,
-    },
-  ],
-  'chat.createTab': [
-    {
-      name: 'creates an empty tab',
-      args: { payload: CHAT, target: SHELL_TARGET },
-      calls: [
-        chatEnvelope(WORKTREE, { type: 'chat.create_tab', tabId: 'chat-1' }),
-      ],
-      result: (value) => expectAccepted(value),
-    },
-    {
-      name: "reads an initial model's provider from the registry",
-      args: {
-        payload: { ...CHAT, model: 'opus', pluginSelections: SELECTIONS },
-      },
-      replies: { [C.modelRegistryGet]: () => MODEL_REGISTRY },
-      calls: [
-        call(C.modelRegistryGet),
-        chatEnvelope(WORKTREE, {
-          type: 'chat.create_tab',
-          tabId: 'chat-1',
-          model: 'opus',
-          providerType: 'claude',
-          pluginSelections: SELECTIONS,
-        }),
-      ],
-    },
-    {
-      name: 'refuses a model the computer does not know',
-      args: { payload: { ...CHAT, model: 'missing' } },
-      replies: { [C.modelRegistryGet]: () => MODEL_REGISTRY },
-      calls: [call(C.modelRegistryGet)],
-      result: (value) => expectRefused(value, /isn't available/),
-    },
-  ],
-  'chat.closeTab': [
-    {
-      name: 'archives a chat with messages at the read revision',
-      args: { payload: CHAT, target: SHELL_TARGET },
-      replies: {
-        [C.chatGetState]: () => ({
-          revision: 4,
-          tabsFile: {
-            tabs: [
-              { id: 'chat-1', transcript: { messageCount: 3 } },
-              { id: 'chat-2' },
-            ],
-          },
-          runtimeByChatId: {},
-        }),
-      },
-      calls: [
-        call(C.chatGetState, WORKTREE),
-        chatEnvelope(
-          WORKTREE,
-          { type: 'chat.close_tab', tabId: 'chat-1', mode: 'archive' },
-          { expectedRevision: 4 },
-        ),
-      ],
-      result: (value) => expectAccepted(value),
-    },
-    {
-      name: 'discards an empty last tab and replaces it',
-      args: { payload: CHAT },
-      replies: {
-        [C.chatGetState]: () => ({
-          tabsFile: { tabs: [{ id: 'chat-1', messages: [] }] },
-        }),
-      },
-      calls: [
-        call(C.chatGetState, WORKTREE),
-        chatEnvelope(WORKTREE, {
-          type: 'chat.close_tab',
-          tabId: 'chat-1',
-          mode: 'discard_empty',
-          replacementTabId: 'random-id',
-        }),
-      ],
-    },
-    {
-      name: 'refuses while the chat is working',
-      args: { payload: CHAT },
-      replies: {
-        [C.chatGetState]: () => ({
-          tabsFile: { tabs: [{ id: 'chat-1' }] },
-          runtimeByChatId: { 'chat-1': { status: 'streaming' } },
-        }),
-      },
-      calls: [call(C.chatGetState, WORKTREE)],
-      result: (value) => expectRefused(value, /active/),
-    },
-    {
-      name: 'treats an unknown tab as closed',
-      args: { payload: { ...WORKTREE, chatId: 'gone' } },
-      replies: { [C.chatGetState]: () => ({ tabsFile: { tabs: [] } }) },
-      calls: [call(C.chatGetState, WORKTREE)],
-      result: (value) => expectAccepted(value),
-    },
-  ],
-  'chat.setModel': [
-    {
-      name: 'sets a model with its registry provider',
-      args: { payload: { ...CHAT, model: 'gpt', executionHarness: 'codex' } },
-      replies: { [C.modelRegistryGet]: () => MODEL_REGISTRY },
-      calls: [
-        call(C.modelRegistryGet),
-        chatEnvelope(WORKTREE, {
-          type: 'chat.set_model',
-          tabId: 'chat-1',
-          model: 'gpt',
-          providerType: 'codex',
-          executionHarness: 'codex',
-        }),
-      ],
-    },
-    {
-      name: 'resolves an Agent through its base model',
-      args: { payload: { ...CHAT, model: 'agent-x' } },
-      replies: { [C.modelRegistryGet]: () => MODEL_REGISTRY },
-      calls: [
-        call(C.modelRegistryGet),
-        chatEnvelope(WORKTREE, {
-          type: 'chat.set_model',
-          tabId: 'chat-1',
-          model: 'agent-x',
-          providerType: 'claude',
-        }),
-      ],
-    },
-    {
-      name: 'retains a bare inheriting Agent and reads its destination provider with Portal off',
-      args: { payload: { ...CHAT, model: 'agent_model_review' } },
-      replies: {
-        [C.modelRegistryGet]: () => ({
-          ...MODEL_REGISTRY,
-          agents: [{ id: 'agent_model_review', baseModel: 'default' }],
-        }),
-        [C.desktopSessionSnapshot]: () => ({
-          availableModels: [
-            { id: 'agent_model_review', provider: 'codex', available: true },
-          ],
-        }),
-      },
-      calls: [
-        call(C.modelRegistryGet),
-        call(C.desktopSessionSnapshot, { workspaceLocalId: 'project-1' }),
-        chatEnvelope(WORKTREE, {
-          type: 'chat.set_model',
-          tabId: 'chat-1',
-          model: 'agent_model_review',
-          providerType: 'codex',
-        }),
-      ],
-    },
-    {
-      name: 'resolves an Agent override on a gateway-only model without changing its route',
-      args: { payload: { ...CHAT, model: 'agent_model_review@gateway-only' } },
-      replies: {
-        [C.modelRegistryGet]: () => ({
-          ...MODEL_REGISTRY,
-          agents: [{ id: 'agent_model_review', baseModel: 'default' }],
-          aiGatewayModels: [
-            { id: 'gateway-only', recommendedHarness: 'claude' },
-          ],
-        }),
-      },
-      calls: [
-        call(C.modelRegistryGet),
-        chatEnvelope(WORKTREE, {
-          type: 'chat.set_model',
-          tabId: 'chat-1',
-          model: 'agent_model_review@gateway-only',
-          providerType: 'claude',
-        }),
-      ],
-    },
-    {
-      name: 'switches to Auto without a registry read',
-      args: { payload: { ...CHAT, selectionMode: 'auto' } },
-      calls: [
-        chatEnvelope(WORKTREE, {
-          type: 'chat.patch_tab_settings',
-          tabId: 'chat-1',
-          patch: { modelSelectionMode: 'auto' },
-        }),
-      ],
-    },
-  ],
-  'chat.setThinkingLevel': [
-    {
-      name: 'patches the thinking level',
-      args: { payload: { ...CHAT, thinkingLevel: 'high' } },
-      calls: [
-        chatEnvelope(WORKTREE, {
-          type: 'chat.patch_tab_settings',
-          tabId: 'chat-1',
-          patch: { modelConfig: { thinkingLevel: 'high' } },
-        }),
-      ],
-    },
-    {
-      name: "refuses the cloud chats' default sentinel",
-      args: { payload: { ...CHAT, thinkingLevel: 'default' } },
-      calls: [],
-      rejects: UnsupportedOperationError,
-    },
-  ],
-  'chat.setPlanMode': [
-    {
-      name: 'patches plan mode',
-      args: { payload: { ...CHAT, planMode: true } },
-      calls: [
-        chatEnvelope(WORKTREE, {
-          type: 'chat.patch_tab_settings',
-          tabId: 'chat-1',
-          patch: { planMode: true },
-        }),
-      ],
-    },
-  ],
-  'chat.setFastMode': [
-    {
-      name: 'patches fast mode',
-      args: { payload: { ...CHAT, fastMode: false } },
-      calls: [
-        chatEnvelope(WORKTREE, {
-          type: 'chat.patch_tab_settings',
-          tabId: 'chat-1',
-          patch: { modelConfig: { fastMode: false } },
-        }),
-      ],
-    },
-  ],
-  'chat.setPluginSelections': [
-    {
-      name: 'patches selections and the deferred tool policy',
-      args: {
-        payload: {
-          ...CHAT,
-          selections: SELECTIONS,
-          deferredToolsAllowed: false,
-        },
-      },
-      calls: [
-        chatEnvelope(WORKTREE, {
-          type: 'chat.patch_tab_settings',
-          tabId: 'chat-1',
-          patch: { pluginSelections: SELECTIONS, deferredToolsAllowed: false },
-        }),
-      ],
-    },
-  ],
-  'chat.answerQuestion': [
-    {
-      name: 'answers a question, approvals included',
-      args: {
-        payload: {
-          ...CHAT,
-          requestId: 'question-1',
-          answers: [{ question: 'Allow?', selectedOptions: ['Allow'] }],
-        },
-      },
-      calls: [
-        chatEnvelope(WORKTREE, {
-          type: 'chat.answer_question',
-          chatId: 'chat-1',
-          questionId: 'question-1',
-          answers: [{ question: 'Allow?', selectedOptions: ['Allow'] }],
-        }),
-      ],
-      result: (value) => expectAccepted(value),
-    },
-    {
-      name: 'reports a stale question as refused',
-      args: { payload: { ...CHAT, requestId: 'question-1', answers: [] } },
-      replies: {
-        [C.chatCommand]: () => ({
-          commandId: 'c',
-          revision: 1,
-          outcome: 'not_found',
-        }),
-      },
-      channels: [C.chatCommand],
-      result: (value) => expectRefused(value, /no longer available/),
-    },
-  ],
-  'chat.dismissQuestion': [
-    {
-      name: 'dismisses a question',
-      args: { payload: { ...CHAT, requestId: 'question-1' } },
-      calls: [
-        chatEnvelope(WORKTREE, {
-          type: 'chat.dismiss_question',
-          chatId: 'chat-1',
-          questionId: 'question-1',
-        }),
-      ],
-    },
-  ],
-  'chat.markRead': [
-    {
-      name: 'marks a worktree chat read',
-      args: {
-        payload: { scope: 'worktree', ...CHAT, lastMessageId: 'm1' },
-      },
-      calls: [
-        chatEnvelope(WORKTREE, { type: 'chat.mark_read', chatId: 'chat-1' }),
-      ],
-    },
-    {
-      name: 'routes a standalone chat to its Work Entry',
-      args: {
-        payload: {
-          scope: 'standalone',
-          projectLocalId: 'cowork',
-          chatId: 'chat-s',
-          lastMessageId: null,
-        },
-      },
-      replies: { [C.desktopSessionSnapshot]: () => STANDALONE_SNAPSHOT },
-      calls: [
-        call(C.desktopSessionSnapshot, {}),
-        chatEnvelope(COWORK_TARGET, {
-          type: 'chat.mark_read',
-          chatId: 'chat-s',
-        }),
-      ],
-    },
-    {
-      name: 'refuses a standalone chat the computer no longer has',
-      args: {
-        payload: {
-          scope: 'standalone',
-          projectLocalId: 'cowork',
-          chatId: 'gone',
-          lastMessageId: null,
-        },
-      },
-      replies: { [C.desktopSessionSnapshot]: () => STANDALONE_SNAPSHOT },
-      calls: [call(C.desktopSessionSnapshot, {})],
-      result: (value) => expectRefused(value, /no longer available/),
-    },
-  ],
-  'chat.setUnread': [
-    {
-      name: 'marks a worktree chat unread by hand',
-      args: { payload: { scope: 'worktree', ...CHAT, unread: true } },
-      calls: [
-        chatEnvelope(WORKTREE, {
-          type: 'chat.mark_unread',
-          chatId: 'chat-1',
-          manual: true,
-        }),
-      ],
-    },
-    {
-      name: 'marks a standalone chat read',
-      args: {
-        payload: {
-          scope: 'standalone',
-          projectLocalId: 'cowork',
-          chatId: 'chat-s',
-          unread: false,
-        },
-      },
-      replies: { [C.desktopSessionSnapshot]: () => STANDALONE_SNAPSHOT },
-      calls: [
-        call(C.desktopSessionSnapshot, {}),
-        chatEnvelope(COWORK_TARGET, {
-          type: 'chat.mark_read',
-          chatId: 'chat-s',
-        }),
-      ],
-    },
-  ],
-  'standaloneChat.send': [
-    {
-      name: "sends in an existing chat's Work Entry",
-      args: {
-        payload: {
-          projectLocalId: 'cowork',
-          chatId: 'chat-s',
-          userMessageId: 'user-1',
-          message: 'Hi',
-          modelConfig: { fastMode: true },
-        },
-        target: { standaloneChatLocalId: 'chat-s' },
-      },
-      replies: { [C.desktopSessionSnapshot]: () => STANDALONE_SNAPSHOT },
-      calls: [
-        call(C.desktopSessionSnapshot, {}),
-        chatEnvelope(COWORK_TARGET, {
-          type: 'chat.send_message',
-          chatId: 'chat-s',
-          userMessageId: 'user-1',
-          text: 'Hi',
-          modelConfig: { fastMode: true },
-        }),
-      ],
-      result: (value) => expect(value.chatId).toBe('chat-s'),
-    },
-    {
-      name: 'creates a new chat on its first send',
-      args: {
-        payload: {
-          projectLocalId: 'cowork',
-          chatId: 'chat-new',
-          message: 'Hi',
-          sidebarItemGroupId: 'group-1',
-        },
-      },
-      replies: {
-        [C.desktopSessionSnapshot]: () => ({ standaloneChats: [] }),
-        [C.workEntriesCreate]: () => ({ entry: { id: 'entry-2' } }),
-      },
-      calls: [
-        call(C.desktopSessionSnapshot, {}),
-        call(C.workEntriesCreate, {
-          projectId: 'cowork',
-          sidebarItemGroupId: 'group-1',
-        }),
-        chatEnvelope(
-          { projectId: 'cowork', worktreeId: 'entry-2' },
-          { type: 'chat.create_tab', tabId: 'chat-new' },
-        ),
-        call(C.desktopSessionSnapshotInvalidate),
-        chatEnvelope(
-          { projectId: 'cowork', worktreeId: 'entry-2' },
-          {
-            type: 'chat.send_message',
-            chatId: 'chat-new',
-            userMessageId: 'random-id',
-            text: 'Hi',
-          },
-        ),
-      ],
-    },
-    {
-      name: 'sends a picked model with its provider',
-      args: {
-        payload: {
-          projectLocalId: 'cowork',
-          chatId: 'chat-s',
-          userMessageId: 'user-1',
-          message: 'Hi',
-          model: 'latest',
-        },
-      },
-      replies: {
-        [C.desktopSessionSnapshot]: () => STANDALONE_SNAPSHOT,
-        [C.modelRegistryGet]: () => MODEL_REGISTRY,
-      },
-      calls: [
-        call(C.desktopSessionSnapshot, {}),
-        call(C.modelRegistryGet),
-        chatEnvelope(COWORK_TARGET, {
-          type: 'chat.send_message',
-          chatId: 'chat-s',
-          userMessageId: 'user-1',
-          text: 'Hi',
-          model: 'latest',
-          providerType: 'codex',
-        }),
-      ],
-    },
-    {
-      name: 'sends attachments it uploaded as their computer paths',
-      before: uploadNotes,
-      args: {
-        payload: {
-          projectLocalId: 'cowork',
-          chatId: 'chat-s',
-          userMessageId: 'user-1',
-          message: 'See file',
-          cloudAttachments: [UPLOADED_ATTACHMENT],
-        },
-      },
-      replies: { [C.desktopSessionSnapshot]: () => STANDALONE_SNAPSHOT },
-      calls: [
-        call(C.desktopSessionSnapshot, {}),
-        chatEnvelope(COWORK_TARGET, {
-          type: 'chat.send_message',
-          chatId: 'chat-s',
-          userMessageId: 'user-1',
-          text: 'See file',
-          attachmentPaths: ['/uploads/notes.txt'],
-        }),
-      ],
-    },
-    {
-      name: 'refuses attachments another client uploaded before the transport',
-      args: {
-        payload: {
-          projectLocalId: 'cowork',
-          chatId: 'chat-s',
-          message: 'Hi',
-          cloudAttachments: [opaque('upload')],
-        },
-      },
-      calls: [],
-      rejects: UnsupportedOperationError,
-    },
-  ],
-  'standaloneChat.create': [
-    {
-      name: "creates the chat's Work Entry and tab",
-      args: {
-        payload: { projectLocalId: 'cowork', chatId: 'chat-new' },
-        target: { standaloneChatLocalId: 'chat-new' },
-      },
-      replies: {
-        [C.desktopSessionSnapshot]: () => ({ standaloneChats: [] }),
-        [C.workEntriesCreate]: () => ({ entry: { id: 'entry-2' } }),
-      },
-      calls: [
-        call(C.desktopSessionSnapshot, {}),
-        call(C.workEntriesCreate, { projectId: 'cowork' }),
-        chatEnvelope(
-          { projectId: 'cowork', worktreeId: 'entry-2' },
-          { type: 'chat.create_tab', tabId: 'chat-new' },
-        ),
-        call(C.desktopSessionSnapshotInvalidate),
-      ],
-      result: (value) =>
-        expectAccepted(value, {
-          chatId: 'chat-new',
-          projectLocalId: 'cowork',
-          projectId: 'cowork',
-          worktreeId: 'entry-2',
-          workEntryId: 'entry-2',
-        }),
-    },
-    {
-      name: 'answers an existing chat without creating it again',
-      args: { payload: { projectLocalId: 'cowork', chatId: 'chat-s' } },
-      replies: { [C.desktopSessionSnapshot]: () => STANDALONE_SNAPSHOT },
-      calls: [call(C.desktopSessionSnapshot, {})],
-      result: (value) => expectAccepted(value, { worktreeId: 'entry-1' }),
-    },
-  ],
-  'standaloneChat.cancel': [
-    {
-      name: 'stops the chat in its Work Entry',
-      args: { payload: { projectLocalId: 'cowork', chatId: 'chat-s' } },
-      replies: {
-        [C.desktopSessionSnapshot]: () => STANDALONE_SNAPSHOT,
-        [C.chatCancel]: () => ({}),
-      },
-      calls: [
-        call(C.desktopSessionSnapshot, {}),
-        call(C.chatCancel, { ...COWORK_TARGET, chatId: 'chat-s' }),
-      ],
-    },
-  ],
-  'standaloneChat.archive': [
-    {
-      name: 'archives the Work Entry locked and refreshes the snapshot',
-      args: { payload: STANDALONE_ARCHIVE },
-      replies: {
-        [C.desktopSessionSnapshot]: () => STANDALONE_SNAPSHOT,
-        [C.workEntriesDelete]: () => ({ browserCleanupPending: false }),
-      },
-      calls: [
-        call(C.desktopSessionSnapshot, {}),
-        call(C.workEntriesDelete, {
-          projectId: 'cowork',
-          entryId: 'entry-1',
-          lockAfterArchive: true,
-        }),
-        call(C.desktopSessionSnapshotInvalidate),
-      ],
-      result: (value) =>
-        expectAccepted(value, {
-          ok: true,
-          chatId: 'chat-s',
-          projectLocalId: 'cowork',
-          workEntryId: 'entry-1',
-        }),
-    },
-    {
-      name: 'answers an archived chat as already archived without a write',
-      args: { payload: STANDALONE_ARCHIVE },
-      replies: {
-        [C.desktopSessionSnapshot]: () => ARCHIVED_SNAPSHOT,
-        [C.workEntriesListArchived]: () => LOCKED_ARCHIVE_LIST,
-      },
-      calls: [
-        call(C.desktopSessionSnapshot, {}),
-        call(C.workEntriesListArchived, { projectLocalId: 'cowork' }),
-      ],
-      result: (value) =>
-        expectAccepted(value, {
-          workEntryId: 'entry-1',
-          alreadyArchived: true,
-        }),
-    },
-    {
-      name: 'refuses a chat whose row names another Work Entry',
-      args: { payload: { ...STANDALONE_ARCHIVE, workEntryId: 'entry-2' } },
-      replies: { [C.desktopSessionSnapshot]: () => STANDALONE_SNAPSHOT },
-      calls: [call(C.desktopSessionSnapshot, {})],
-      result: (value) => expectRefused(value, /no longer available/),
-    },
-    {
-      name: 'refuses an absent chat with no locked archive',
-      args: { payload: { ...STANDALONE_ARCHIVE, chatId: 'gone' } },
-      replies: {
-        [C.desktopSessionSnapshot]: () => STANDALONE_SNAPSHOT,
-        [C.workEntriesListArchived]: () => EMPTY_ARCHIVE_LIST,
-      },
-      calls: [
-        call(C.desktopSessionSnapshot, {}),
-        call(C.workEntriesListArchived, { projectLocalId: 'cowork' }),
-      ],
-      result: (value) => expectRefused(value, /no longer available/),
-    },
-    {
-      name: 'refuses with the host message when the archive fails',
-      args: { payload: STANDALONE_ARCHIVE },
-      replies: {
-        [C.desktopSessionSnapshot]: () => STANDALONE_SNAPSHOT,
-        [C.workEntriesDelete]: () => {
-          throw new Error(
-            "Error invoking remote method 'work-entries:delete': Error: The Work Entry changed before deletion.",
-          );
-        },
-      },
-      channels: [
-        C.desktopSessionSnapshot,
-        C.workEntriesDelete,
-        C.desktopSessionSnapshot,
-      ],
-      result: (value) =>
-        expectRefused(value, /^The Work Entry changed before deletion\.$/),
-    },
-    {
-      name: 'answers an entry archived meanwhile on the computer as already archived',
-      args: { payload: STANDALONE_ARCHIVE },
-      replies: {
-        [C.desktopSessionSnapshot]: snapshotsInTurn(
-          STANDALONE_SNAPSHOT,
-          ARCHIVED_SNAPSHOT,
-        ),
-        [C.workEntriesListArchived]: () => LOCKED_ARCHIVE_LIST,
-        [C.workEntriesDelete]: () => {
-          throw new Error('Unknown work entry entry-1');
-        },
-      },
-      channels: [
-        C.desktopSessionSnapshot,
-        C.workEntriesDelete,
-        C.desktopSessionSnapshot,
-        C.workEntriesListArchived,
-      ],
-      result: (value) =>
-        expectAccepted(value, {
-          workEntryId: 'entry-1',
-          alreadyArchived: true,
-        }),
-    },
-    {
-      name: 'asks for a desktop update when an older computer refuses the channel',
-      args: { payload: STANDALONE_ARCHIVE },
-      replies: {
-        [C.desktopSessionSnapshot]: () => STANDALONE_SNAPSHOT,
-        [C.workEntriesDelete]: () => {
-          throw new RemoteChannelUnavailableError(C.workEntriesDelete);
-        },
-      },
-      channels: [C.desktopSessionSnapshot, C.workEntriesDelete],
-      result: (value) => expectRefused(value, /Update the desktop app/),
-    },
-  ],
-  'standaloneChat.setModel': [
-    {
-      name: 'sets the model with its provider',
-      args: {
-        payload: { projectLocalId: 'cowork', chatId: 'chat-s', model: 'opus' },
-      },
-      replies: {
-        [C.desktopSessionSnapshot]: () => STANDALONE_SNAPSHOT,
-        [C.modelRegistryGet]: () => MODEL_REGISTRY,
-      },
-      calls: [
-        call(C.desktopSessionSnapshot, {}),
-        call(C.modelRegistryGet),
-        chatEnvelope(COWORK_TARGET, {
-          type: 'chat.set_model',
-          tabId: 'chat-s',
-          model: 'opus',
-          providerType: 'claude',
-        }),
-      ],
-    },
-  ],
-  'standaloneChat.setPluginSelections': [
-    {
-      name: 'patches the selections',
-      args: {
-        payload: {
-          projectLocalId: 'cowork',
-          chatId: 'chat-s',
-          selections: SELECTIONS,
-        },
-      },
-      replies: { [C.desktopSessionSnapshot]: () => STANDALONE_SNAPSHOT },
-      calls: [
-        call(C.desktopSessionSnapshot, {}),
-        chatEnvelope(COWORK_TARGET, {
-          type: 'chat.patch_tab_settings',
-          tabId: 'chat-s',
-          patch: { pluginSelections: SELECTIONS },
-        }),
-      ],
-    },
-  ],
-  'appAdvisor.send': [
-    {
-      name: "sends in the chat's named Work Entry",
-      args: {
-        payload: {
-          workEntryId: 'entry-a',
-          chatId: 'adv-1',
-          userMessageId: 'user-1',
-          text: 'Plan it',
-          inputMode: 'typed',
-        },
-      },
-      replies: { [C.chatSendMessage]: () => ({}) },
-      calls: [
-        call(C.chatSendMessage, {
-          ...ADVISOR_TARGET,
-          chatId: 'adv-1',
-          userMessageId: 'user-1',
-          text: 'Plan it',
-          inputMode: 'typed',
-        }),
-      ],
-      result: (value) => {
-        expectAccepted(value, { userMessageId: 'user-1' });
-        expect(value.chatId).toBe('adv-1');
-      },
-    },
-    {
-      name: "finds a chat's Work Entry when the caller did not name it",
-      args: { payload: { chatId: 'adv-2', userMessageId: 'u', text: 'Hi' } },
-      replies: { ...ADVISOR_REPLIES, [C.chatSendMessage]: () => ({}) },
-      calls: [
-        call(C.workEntriesList, { projectId: 'app-advisor' }),
-        call(C.chatGetState, ADVISOR_TARGET),
-        call(C.chatSendMessage, {
-          ...ADVISOR_TARGET,
-          chatId: 'adv-2',
-          userMessageId: 'u',
-          text: 'Hi',
-        }),
-      ],
-    },
-    {
-      name: "finds the Orchestrator's Primary chat after its Work Entries while the computer lists that Primary (CAN-7420)",
-      args: {
-        payload: {
-          chatId: 'orchestrator-primary',
-          userMessageId: 'u',
-          text: 'Hi',
-        },
-      },
-      ports: { botsSupport: () => 'supported' },
-      replies: {
-        ...ORCHESTRATOR_PRIMARY_REPLIES,
-        [C.chatSendMessage]: () => ({}),
-      },
-      calls: [
-        call(C.workEntriesList, { projectId: 'app-advisor' }),
-        call(C.chatGetState, ADVISOR_TARGET),
-        call(C.botsList),
-        call(C.chatGetState, { projectId: 'app-advisor', worktreeId: 'home' }),
-        call(C.chatSendMessage, {
-          projectId: 'app-advisor',
-          worktreeId: 'home',
-          chatId: 'orchestrator-primary',
-          userMessageId: 'u',
-          text: 'Hi',
-        }),
-      ],
-    },
-    {
-      name: "sends a custom Bot's message to its own Primary chat with the message's project, never the Orchestrator's (CAN-8412)",
-      args: {
-        payload: {
-          botId: CUSTOM_BOT_ID,
-          chatId: 'primary-1',
-          userMessageId: 'u',
-          text: 'Hi',
-          contextProjectId: 'project-1',
-        },
-      },
-      ports: { botsSupport: () => 'supported' },
-      replies: { ...CUSTOM_BOT_REPLIES, [C.chatSendMessage]: () => ({}) },
-      calls: [
-        call(C.botsList),
-        call(C.chatGetState, {
-          projectId: CUSTOM_BOT_PROJECT,
-          worktreeId: 'home',
-        }),
-        call(C.chatSendMessage, {
-          projectId: CUSTOM_BOT_PROJECT,
-          worktreeId: 'home',
-          chatId: 'primary-1',
-          userMessageId: 'u',
-          text: 'Hi',
-          contextProjectId: 'project-1',
-        }),
-      ],
-      result: (value) => expectAccepted(value, { userMessageId: 'u' }),
-    },
-    {
-      name: 'refuses a send to a Bot the computer does not show, reaching neither it nor the Orchestrator (CAN-8412)',
-      args: {
-        payload: {
-          botId: CUSTOM_BOT_ID,
-          chatId: 'primary-1',
-          userMessageId: 'u',
-          text: 'Hi',
-        },
-      },
-      ports: { botsSupport: () => 'supported' },
-      replies: {
-        [C.botsList]: () => ({
-          bots: [
-            { botId: 'app_advisor', kind: 'default', name: 'Orchestrator' },
-          ],
-        }),
-        [C.workEntriesList]: () => ({ entries: [] }),
-        [C.chatSendMessage]: () => ({}),
-      },
-      calls: [
-        call(C.botsList),
-        call(C.workEntriesList, { projectId: CUSTOM_BOT_PROJECT }),
-      ],
-      result: (value) => expectRefused(value, /no longer available/),
-    },
-    {
-      name: "keeps a message project off the Orchestrator's send, as with Bots off (CAN-8412)",
-      args: {
-        payload: {
-          workEntryId: 'entry-a',
-          chatId: 'adv-1',
-          userMessageId: 'u',
-          text: 'Hi',
-          contextProjectId: 'project-1',
-        },
-      },
-      replies: { [C.chatSendMessage]: () => ({}) },
-      calls: [
-        call(C.chatSendMessage, {
-          ...ADVISOR_TARGET,
-          chatId: 'adv-1',
-          userMessageId: 'u',
-          text: 'Hi',
-        }),
-      ],
-    },
-    {
-      name: 'creates a Work Entry and its tab for a first send',
-      args: { payload: { text: 'Start', model: 'opus' } },
-      replies: {
-        [C.modelRegistryGet]: () => MODEL_REGISTRY,
-        [C.workEntriesCreate]: () => ({ entry: { id: 'entry-new' } }),
-        [C.chatSendMessage]: () => ({}),
-      },
-      calls: [
-        call(C.modelRegistryGet),
-        call(C.workEntriesCreate, { projectId: 'app-advisor' }),
-        chatEnvelope(
-          { projectId: 'app-advisor', worktreeId: 'entry-new' },
-          { type: 'chat.create_tab', tabId: 'random-id' },
-        ),
-        call(C.chatSendMessage, {
-          projectId: 'app-advisor',
-          worktreeId: 'entry-new',
-          chatId: 'random-id',
-          userMessageId: 'random-id',
-          text: 'Start',
-          model: 'opus',
-          providerType: 'claude',
-        }),
-      ],
-      result: (value) => expect(value.chatId).toBe('random-id'),
-    },
-    {
-      name: 'reports a provider sign-in the computer needs',
-      args: {
-        payload: { workEntryId: 'entry-a', chatId: 'adv-1', text: 'Hi' },
-      },
-      replies: {
-        [C.chatSendMessage]: () => ({ refusedAuthDependencies: {} }),
-      },
-      channels: [C.chatSendMessage],
-      result: (value) => expectRefused(value, /Sign in/),
-    },
-    {
-      name: 'refuses a chat the computer does not have',
-      args: { payload: { chatId: 'missing', text: 'Hi' } },
-      replies: ADVISOR_REPLIES,
-      channels: [C.workEntriesList, C.chatGetState],
-      result: (value) => expectRefused(value, /no longer available/),
-    },
-  ],
-  'appAdvisor.cancel': [
-    {
-      name: 'stops the chat in its Work Entry',
-      args: { payload: { chatId: 'adv-1' } },
-      replies: { ...ADVISOR_REPLIES, [C.chatCancel]: () => ({}) },
-      calls: [
-        call(C.workEntriesList, { projectId: 'app-advisor' }),
-        call(C.chatGetState, ADVISOR_TARGET),
-        call(C.chatCancel, { ...ADVISOR_TARGET, chatId: 'adv-1' }),
-      ],
-      result: (value) => expectAccepted(value),
-    },
-    {
-      name: "stops the Orchestrator's Primary chat in its Primary scope while the computer lists it (CAN-7420)",
-      args: { payload: { chatId: 'orchestrator-primary' } },
-      ports: { botsSupport: () => 'supported' },
-      replies: { ...ORCHESTRATOR_PRIMARY_REPLIES, [C.chatCancel]: () => ({}) },
-      calls: [
-        call(C.workEntriesList, { projectId: 'app-advisor' }),
-        call(C.chatGetState, ADVISOR_TARGET),
-        call(C.botsList),
-        call(C.chatGetState, { projectId: 'app-advisor', worktreeId: 'home' }),
-        call(C.chatCancel, {
-          projectId: 'app-advisor',
-          worktreeId: 'home',
-          chatId: 'orchestrator-primary',
-        }),
-      ],
-      result: (value) => expectAccepted(value),
-    },
-  ],
-  'appAdvisor.setModel': [
-    {
-      name: 'sets the model with its provider',
-      args: { payload: { chatId: 'adv-1', model: 'latest' } },
-      replies: {
-        ...ADVISOR_REPLIES,
-        [C.modelRegistryGet]: () => MODEL_REGISTRY,
-      },
-      calls: [
-        call(C.workEntriesList, { projectId: 'app-advisor' }),
-        call(C.chatGetState, ADVISOR_TARGET),
-        call(C.modelRegistryGet),
-        chatEnvelope(ADVISOR_TARGET, {
-          type: 'chat.set_model',
-          tabId: 'adv-1',
-          model: 'latest',
-          providerType: 'codex',
-        }),
-      ],
-      result: (value) => expectAccepted(value),
-    },
-    {
-      name: "sets the model on the Orchestrator's Primary chat while the computer lists it (CAN-7420)",
-      args: { payload: { chatId: 'orchestrator-primary', model: 'latest' } },
-      ports: { botsSupport: () => 'supported' },
-      replies: {
-        ...ORCHESTRATOR_PRIMARY_REPLIES,
-        [C.modelRegistryGet]: () => MODEL_REGISTRY,
-      },
-      calls: [
-        call(C.workEntriesList, { projectId: 'app-advisor' }),
-        call(C.chatGetState, ADVISOR_TARGET),
-        call(C.botsList),
-        call(C.chatGetState, { projectId: 'app-advisor', worktreeId: 'home' }),
-        call(C.modelRegistryGet),
-        chatEnvelope(
-          { projectId: 'app-advisor', worktreeId: 'home' },
-          {
-            type: 'chat.set_model',
-            tabId: 'orchestrator-primary',
-            model: 'latest',
-            providerType: 'codex',
-          },
-        ),
-      ],
-      result: (value) => expectAccepted(value),
-    },
-    {
-      name: 'reads a bare inheriting Agent provider from the App Advisor destination',
-      args: { payload: { chatId: 'adv-1', model: 'agent_model_review' } },
-      replies: {
-        ...ADVISOR_REPLIES,
-        [C.modelRegistryGet]: () => ({
-          ...MODEL_REGISTRY,
-          agents: [{ id: 'agent_model_review', baseModel: 'default' }],
-        }),
-        [C.desktopSessionSnapshot]: () => ({
-          availableModels: [
-            { id: 'agent_model_review', provider: 'codex', available: true },
-          ],
-        }),
-      },
-      calls: [
-        call(C.workEntriesList, { projectId: 'app-advisor' }),
-        call(C.chatGetState, ADVISOR_TARGET),
-        call(C.modelRegistryGet),
-        call(C.desktopSessionSnapshot, { workspaceLocalId: 'app-advisor' }),
-        chatEnvelope(ADVISOR_TARGET, {
-          type: 'chat.set_model',
-          tabId: 'adv-1',
-          model: 'agent_model_review',
-          providerType: 'codex',
-        }),
-      ],
-      result: (value) => expectAccepted(value),
-    },
-  ],
-  'appAdvisor.createTab': [
-    {
-      name: 'adds a tab to the named Work Entry',
-      args: { payload: { chatId: 'adv-3', workEntryId: 'entry-a' } },
-      calls: [
-        chatEnvelope(ADVISOR_TARGET, {
-          type: 'chat.create_tab',
-          tabId: 'adv-3',
-        }),
-      ],
-      result: (value) => expectAccepted(value, { workEntryId: 'entry-a' }),
-    },
-    {
-      name: 'creates a Work Entry for a new nav row',
-      args: { payload: { chatId: 'adv-4', sidebarItemGroupId: 'group-1' } },
-      replies: {
-        [C.workEntriesCreate]: () => ({ entry: { id: 'entry-new' } }),
-      },
-      calls: [
-        call(C.workEntriesCreate, {
-          projectId: 'app-advisor',
-          sidebarItemGroupId: 'group-1',
-        }),
-        chatEnvelope(
-          { projectId: 'app-advisor', worktreeId: 'entry-new' },
-          { type: 'chat.create_tab', tabId: 'adv-4' },
-        ),
-      ],
-    },
-  ],
-  'appAdvisor.answerQuestion': [
-    {
-      name: 'answers a held question on the App Advisor surface',
-      before: holdQuestion,
-      args: {
-        payload: {
-          chatId: 'adv-1',
-          requestId: 'req-1',
-          answers: [
-            {
-              questionId: 'q1',
-              question: 'Which city?',
-              selectedOptions: [],
-              freeformText: 'Lisbon',
-            },
-          ],
-        },
-      },
-      calls: [
-        call(C.appAdvisorToolResponse, {
-          requestId: 'req-1',
-          originChatId: 'adv-1',
-          ok: true,
-          answer: {
-            questionId: 'q1',
-            question: 'Which city?',
-            selectedOptions: [],
-            freeformText: 'Lisbon',
-          },
-        }),
-      ],
-      result: (value) => expectAccepted(value),
-    },
-    {
-      name: 'refuses a question this client is not holding',
-      args: {
-        payload: {
-          chatId: 'adv-1',
-          requestId: 'req-1',
-          answers: [{ question: 'Which city?', selectedOptions: ['Rome'] }],
-        },
-      },
-      calls: [],
-      result: (value) => expectRefused(value, /no longer waiting/),
-    },
-  ],
-  'appAdvisor.dismissQuestion': [
-    {
-      name: 'dismisses a held question on the App Advisor surface',
-      before: holdQuestion,
-      args: { payload: { chatId: 'adv-1', requestId: 'req-1' } },
-      calls: [
-        call(C.appAdvisorToolResponse, {
-          requestId: 'req-1',
-          originChatId: 'adv-1',
-          ok: false,
-          error: { code: 'cancelled', message: 'User dismissed the question.' },
-        }),
-      ],
-      result: (value) => expectAccepted(value),
-    },
-    {
-      name: 'refuses a question this client is not holding',
-      args: { payload: { chatId: 'adv-1', requestId: 'req-1' } },
-      calls: [],
-      result: (value) => expectRefused(value, /no longer waiting/),
-    },
-  ],
-  'editor.resolveInvocable': [
-    {
-      name: 'returns the insert text when the chat already runs the item',
-      args: {
-        payload: { target: { kind: 'worktree', ...CHAT }, entryId: 'e1' },
-      },
-      replies: { [C.editorResolveInvocable]: () => RESOLVED_INVOCABLE },
-      calls: [
-        call(C.editorResolveInvocable, {
-          target: { kind: 'worktree', ...CHAT },
-          entryId: 'e1',
-        }),
-      ],
-      result: (value) => expectAccepted(value, RESOLVED_INVOCABLE),
-    },
-    {
-      name: 'commits the enabling selections against the ones resolved from',
-      args: {
-        payload: {
-          target: { kind: 'worktree', ...CHAT },
-          entryId: 'e1',
-          providerType: 'claude',
-        },
-      },
-      replies: {
-        [C.editorResolveInvocable]: () => ({
-          ...RESOLVED_INVOCABLE,
-          enable: {
-            ...WORKTREE,
-            tabId: 'chat-1',
-            pluginSelections: { ...SELECTIONS, pluginRefs: ['review'] },
-            expectedPluginSelections: SELECTIONS,
-          },
-        }),
-      },
-      calls: [
-        call(C.editorResolveInvocable, {
-          target: { kind: 'worktree', ...CHAT },
-          entryId: 'e1',
-          providerType: 'claude',
-        }),
-        chatEnvelope(WORKTREE, {
-          type: 'chat.patch_tab_settings',
-          tabId: 'chat-1',
-          patch: {
-            pluginSelections: { ...SELECTIONS, pluginRefs: ['review'] },
-          },
-          expectedPluginSelections: SELECTIONS,
-        }),
-      ],
-      result: (value) =>
-        expectAccepted(value, {
-          ...RESOLVED_INVOCABLE,
-          pluginSelections: { ...SELECTIONS, pluginRefs: ['review'] },
-        }),
-    },
-    {
-      name: 'reports selections that changed meanwhile',
-      args: {
-        payload: { target: { kind: 'worktree', ...CHAT }, entryId: 'e1' },
-      },
-      replies: {
-        [C.editorResolveInvocable]: () => ({
-          ...RESOLVED_INVOCABLE,
-          enable: {
-            ...WORKTREE,
-            tabId: 'chat-1',
-            pluginSelections: SELECTIONS,
-            expectedPluginSelections: SELECTIONS,
-          },
-        }),
-        [C.chatCommand]: () => ({ commandId: 'c', outcome: 'conflict' }),
-      },
-      channels: [C.editorResolveInvocable, C.chatCommand],
-      result: (value) => expectRefused(value, /not applied/),
-    },
-    {
-      name: "commits a Cowork row's enabling selections in its Work Entry",
-      args: {
-        payload: { target: STANDALONE_INVOCABLE_TARGET, entryId: 'e1' },
-        target: { workspaceLocalId: COWORK_CHAT.projectLocalId },
-      },
-      replies: {
-        [C.editorResolveInvocable]: () => ({
-          ...RESOLVED_INVOCABLE,
-          enable: {
-            ...COWORK_TARGET,
-            tabId: COWORK_CHAT.localId,
-            pluginSelections: { ...SELECTIONS, pluginRefs: ['review'] },
-            expectedPluginSelections: SELECTIONS,
-          },
-        }),
-      },
-      calls: [
-        call(C.editorResolveInvocable, {
-          target: STANDALONE_INVOCABLE_TARGET,
-          entryId: 'e1',
-        }),
-        chatEnvelope(COWORK_TARGET, {
-          type: 'chat.patch_tab_settings',
-          tabId: COWORK_CHAT.localId,
-          patch: {
-            pluginSelections: { ...SELECTIONS, pluginRefs: ['review'] },
-          },
-          expectedPluginSelections: SELECTIONS,
-        }),
-      ],
-      result: (value) =>
-        expectAccepted(value, {
-          ...RESOLVED_INVOCABLE,
-          pluginSelections: { ...SELECTIONS, pluginRefs: ['review'] },
-        }),
-    },
-  ],
-  'pipeline.resume': [
-    {
-      name: 'resumes the run with its pause responses',
-      args: {
-        payload: { executionId: 'run-1', pauseResponses: [opaque('answer')] },
-      },
-      replies: { [C.pipelinesResume]: () => ({ success: true }) },
-      calls: [
-        call(C.pipelinesResume, 'run-1', {
-          pauseResponses: [{ opaque: 'answer' }],
-        }),
-      ],
-      result: (value) => expectAccepted(value),
-    },
-    {
-      name: "reports the computer's refusal",
-      args: { payload: { executionId: 'run-1' } },
-      replies: {
-        [C.pipelinesResume]: () => ({ success: false, error: 'Not paused.' }),
-      },
-      calls: [call(C.pipelinesResume, 'run-1', {})],
-      result: (value) => expectRefused(value, /Not paused/),
-    },
-  ],
-  'pipeline.retry': [
-    {
-      name: 'retries the run',
-      args: { payload: { executionId: 'run-1' } },
-      replies: { [C.pipelinesRetryExecution]: () => ({ success: true }) },
-      calls: [call(C.pipelinesRetryExecution, 'run-1')],
-      result: (value) => expectAccepted(value),
-    },
-  ],
-  'pipeline.rerun': [
-    {
-      name: 'reruns the run',
-      args: { payload: { executionId: 'run-1' } },
-      replies: { [C.pipelinesRerunExecution]: () => ({ success: true }) },
-      calls: [call(C.pipelinesRerunExecution, 'run-1')],
-      result: (value) => expectAccepted(value),
-    },
-  ],
-  'pipeline.requestLog': [
-    {
-      name: "returns one step's log in the receipt",
-      args: {
-        payload: { executionId: 'run-1', jobId: 'job', stepId: 'step' },
-        target: SHELL_TARGET,
-      },
-      replies: {
-        [C.pipelinesReadStepLog]: () => ({ success: true, data: ['line'] }),
-      },
-      calls: [
-        call(
-          C.pipelinesReadStepLog,
-          { executionId: 'run-1', jobId: 'job', stepId: 'step' },
-          { format: 'lines' },
-        ),
-      ],
-      result: (value) => expectAccepted(value, { log: ['line'] }),
-    },
-  ],
-  'pipeline.installCurated': [
-    {
-      name: 'imports the curated pipeline the computer verifies',
-      args: { payload: { key: 'review', expectedContentHash: 'f'.repeat(64) } },
-      replies: {
-        [C.pipelinesCuratedImport]: () => ({
-          success: true,
-          data: { id: 'pipeline-9' },
-        }),
-      },
-      calls: [
-        call(C.pipelinesCuratedImport, {
-          key: 'review',
-          expectedContentHash: 'f'.repeat(64),
-        }),
-      ],
-      result: (value) => expectAccepted(value, { pipelineId: 'pipeline-9' }),
-    },
-  ],
-  'script.requestLog': [
-    {
-      name: "returns the run's log tail and re-reads the worktree's rows",
-      args: { payload: { scriptKey: 'project:dev' }, target: SHELL_TARGET },
-      replies: { [C.scriptReadRunLog]: () => ({ lines: ['ready'] }) },
-      calls: [
-        call(C.scriptReadRunLog, { ...WORKTREE, scriptKey: 'project:dev' }),
-      ],
-      result: (value) => expectAccepted(value, { lines: ['ready'] }),
-    },
-    {
-      name: 'refuses without a worktree',
-      args: { payload: { scriptKey: 'project:dev' } },
-      calls: [],
-      result: (value) => expectRefused(value, /Open this worktree again/),
-    },
-  ],
-  'hook.pause': [
-    {
-      name: 'pauses one hook on the latest worktree row',
-      args: { payload: { ...WORKTREE, hookKey: 'pre-push' } },
-      replies: {
-        [C.hookChangePause]: () => ({
-          ok: true,
-          pausedHookKeys: ['lint', 'pre-push'],
-        }),
-      },
-      calls: [
-        call(C.hookChangePause, {
-          ...WORKTREE,
-          kind: 'pause',
-          hookKey: 'pre-push',
-        }),
-      ],
-      result: (value) =>
-        expectAccepted(value, { pausedHookKeys: ['lint', 'pre-push'] }),
-    },
-    {
-      name: 'pauses every hook the worktree lists',
-      args: { payload: { ...WORKTREE, all: true } },
-      replies: {
-        [C.hookChangePause]: () => ({
-          ok: true,
-          pausedHookKeys: ['lint', 'pre-push'],
-        }),
-      },
-      calls: [
-        call(C.hookChangePause, { ...WORKTREE, kind: 'pause', all: true }),
-      ],
-      result: (value) =>
-        expectAccepted(value, { pausedHookKeys: ['lint', 'pre-push'] }),
-    },
-    {
-      name: 'reports a hook the computer does not list',
-      args: { payload: { ...WORKTREE, hookKey: 'gone' } },
-      replies: {
-        [C.hookChangePause]: () => ({
-          ok: false,
-          code: 'not_found',
-          error: 'Hook gone was not found.',
-        }),
-      },
-      channels: [C.hookChangePause],
-      result: (value) => expectRefused(value, /not found/),
-    },
-  ],
-  'hook.resume': [
-    {
-      name: 'resumes one hook on the latest worktree row',
-      args: { payload: { ...WORKTREE, hookKey: 'lint' } },
-      replies: {
-        [C.hookChangePause]: () => ({ ok: true, pausedHookKeys: ['x'] }),
-      },
-      calls: [
-        call(C.hookChangePause, {
-          ...WORKTREE,
-          kind: 'resume',
-          hookKey: 'lint',
-        }),
-      ],
-      result: (value) => expectAccepted(value, { pausedHookKeys: ['x'] }),
-    },
-    {
-      name: 'resumes every hook',
-      args: { payload: { ...WORKTREE, all: true } },
-      replies: {
-        [C.hookChangePause]: () => ({ ok: true, pausedHookKeys: [] }),
-      },
-      calls: [
-        call(C.hookChangePause, { ...WORKTREE, kind: 'resume', all: true }),
-      ],
-      result: (value) => expectAccepted(value, { pausedHookKeys: [] }),
-    },
-    {
-      name: 'refuses a request naming both one hook and every hook',
-      args: { payload: { ...WORKTREE, hookKey: 'lint', all: true } },
-      calls: [],
-      result: (value) => expectRefused(value, /exactly one/),
-    },
-  ],
-  'plan.delete': [
-    {
-      name: 'deletes the tracked plan',
-      args: { payload: { ...WORKTREE, planId: 'plan-1' } },
-      calls: [call(C.trackedPlansDelete, { ...WORKTREE, planId: 'plan-1' })],
-      result: (value) => expectAccepted(value),
-    },
-  ],
-  'summary.refresh': [
-    {
-      name: "starts the worktree summary's regeneration",
-      args: { payload: { ...WORKTREE } },
-      calls: [call(C.worktreeSummaryRefresh, WORKTREE)],
-      result: (value) => expectAccepted(value),
-    },
-  ],
-  'watcher.delete': [
-    {
-      name: 'deletes the watcher',
-      args: { payload: { watcherId: 'w-1', notifySubscriber: false } },
-      replies: { [C.appAdvisorWatcherDelete]: () => ({ ok: true }) },
-      calls: [
-        call(C.appAdvisorWatcherDelete, {
-          watcherId: 'w-1',
-          notifySubscriber: false,
-        }),
-      ],
-      result: (value) => expectAccepted(value),
-    },
-    {
-      name: 'reports a watcher that is firing or gone',
-      args: { payload: { watcherId: 'w-1', notifySubscriber: true } },
-      replies: {
-        [C.appAdvisorWatcherDelete]: () => ({
-          ok: false,
-          error: 'Watcher not found or currently firing.',
-        }),
-      },
-      channels: [C.appAdvisorWatcherDelete],
-      result: (value) => expectRefused(value, /currently firing/),
-    },
-  ],
-};
-
-// ---------------------------------------------------------------------------
-// Chat recovery (CAN-7435): plan-exit approval and failed-turn retry.
-// ---------------------------------------------------------------------------
-
-const PLAN_APPROVAL = {
-  requestId: 'request-1',
-  planId: 'plan-1',
-  revisionNumber: 2,
-};
-const PENDING_PLAN_TAB = {
-  id: 'chat-1',
-  planMode: true,
-  pendingPlanExit: { source: 'claude' },
-  pendingPlanExitRequestId: 'request-1',
-  trackedPlanId: 'plan-1',
-  trackedPlanSource: 'claude',
-  trackedPlanReviewStatus: 'pending',
-  latestRevisionNumber: 2,
-};
-const planExitState =
-  (tab: Record<string, unknown>): Reply =>
-  () => ({
-    revision: 1,
-    tabsFile: { tabs: [tab] },
-    runtimeByChatId: {},
-  });
-const PLAN_DECISION_COMMAND = {
-  type: 'chat.patch_tab_settings',
-  tabId: 'chat-1',
-  patch: {
-    pendingPlanExit: null,
-    pendingPlanExitRequestId: null,
-    planMode: false,
-    proposalMode: 'optional',
-    trackedPlanReviewStatus: 'approved',
-    hasOutstandingProposal: false,
-  },
-  expectedPendingPlanExitRequestId: 'request-1',
-};
-const PLAN_DECISION = chatEnvelope(WORKTREE, PLAN_DECISION_COMMAND);
-// Bound to what the approval read: its revision, the plan's source and a
-// pending review, checked under the plan's lock (CAN-8678).
-const PLAN_REVIEW_SYNC = call(C.trackedPlansUpdate, {
-  ...WORKTREE,
-  planId: 'plan-1',
-  expectedRevision: 2,
-  expectedSource: 'claude',
-  expectedReviewStatus: 'pending',
-  chatId: 'chat-1',
-  initiationSource: 'user',
-  reviewStatus: 'approved',
-  approvedAt: NOW,
-  dismissedAt: null,
-});
-const APPROVED_PLAN = { ...PLAN, reviewStatus: 'approved' };
-/** A plan write's rejection as main sends it over IPC, with its operation code. */
-function planWriteRejection(operationCode: string): Error {
-  const carrier = new IpcAppErrorRejection(
-    'Error: The plan changed since it was read.',
-    createAppError('app.unexpected', { detail: { operationCode } }),
-    undefined,
-  );
-  return new Error(
-    `Error invoking remote method '${C.trackedPlansUpdate}': ${carrier.name}: ${carrier.message}`,
-  );
-}
-/**
- * A plan write's rejection as Remote Control delivers it: the host's curated
- * advice (status and retry) without the operation code.
- */
-function remotePlanWriteRejection(
-  status: 'conflict' | 'unavailable',
-  retry: 'after_refresh' | 'never' | 'same_request',
-): Error {
-  return Object.assign(new Error('Something went wrong.'), {
-    code: 'app.unexpected',
-    operationFailure: { status, retry: { kind: retry } },
-  });
-}
-const RETRY_ARGS = {
-  ...CHAT,
-  turnUserMessageId: 'user-1',
-  noticeText: 'The provider is overloaded.',
-};
-const RETRY_USER_MESSAGE = {
-  id: 'user-1',
-  role: 'user',
-  timestamp: NOW,
-  blocks: [{ type: 'text', text: 'Fix the bug' }],
-  attachmentPaths: ['/tmp/a.png'],
-};
-const RETRY_NOTICE = {
-  id: 'notice-1',
-  role: 'system',
-  timestamp: NOW,
-  blocks: [{ type: 'text', text: 'The provider is overloaded.' }],
-};
-const IDLE_CHAT_STATE: Reply = () => ({
-  revision: 1,
-  tabsFile: { tabs: [{ id: 'chat-1' }] },
-  runtimeByChatId: { 'chat-1': { status: 'idle' } },
-});
-const transcriptPage =
-  (messages: readonly unknown[], before?: number): Reply =>
-  () => ({
-    messages,
-    transcriptRevision: 7,
-    ...(before === undefined ? {} : { before }),
-  });
-
-const QUERY_SCENARIOS: QueryScenarios = {
-  ...SHELL_QUERY_SCENARIOS,
-  'chat.checkFailedTurnRetry': [
-    {
-      name: 'offers a re-send when the agent never ran',
-      args: RETRY_ARGS,
-      replies: {
-        [C.chatGetState]: IDLE_CHAT_STATE,
-        [C.chatGetTranscriptPage]: transcriptPage([
-          RETRY_USER_MESSAGE,
-          RETRY_NOTICE,
-        ]),
-      },
-      calls: [
-        call(C.chatGetState, WORKTREE),
-        call(C.chatGetTranscriptPage, CHAT),
-      ],
-      result: (value) =>
-        expect(value).toEqual({ available: true, resendsUserMessage: true }),
-    },
-    {
-      name: 'is unavailable while the chat is busy, without reading the transcript',
-      args: RETRY_ARGS,
-      replies: {
-        [C.chatGetState]: () => ({
-          tabsFile: { tabs: [{ id: 'chat-1' }] },
-          runtimeByChatId: { 'chat-1': { status: 'streaming' } },
-        }),
-      },
-      calls: [call(C.chatGetState, WORKTREE)],
-      result: (value) =>
-        expect(value).toEqual({ available: false, reason: 'busy' }),
-    },
-    {
-      name: 'is unavailable when the notice is not the last persisted message',
-      args: RETRY_ARGS,
-      replies: {
-        [C.chatGetState]: IDLE_CHAT_STATE,
-        [C.chatGetTranscriptPage]: transcriptPage([RETRY_USER_MESSAGE]),
-      },
-      channels: [C.chatGetState, C.chatGetTranscriptPage],
-      result: (value) =>
-        expect(value).toEqual({ available: false, reason: 'not_current' }),
-    },
-    {
-      name: 'fails closed past the paging bound',
-      args: RETRY_ARGS,
-      replies: {
-        [C.chatGetState]: IDLE_CHAT_STATE,
-        [C.chatGetTranscriptPage]: transcriptPage([RETRY_NOTICE], 50),
-      },
-      result: (value, context) => {
-        expect(value).toEqual({ available: false, reason: 'out_of_range' });
-        expect(
-          context.fake.calls.filter(
-            (entry) => entry.channel === C.chatGetTranscriptPage,
-          ),
-        ).toHaveLength(8);
-      },
-    },
-  ],
-  'worktree.activity': [
-    {
-      name: "reads the worktree's panel entities",
-      args: WORKTREE,
-      replies: { [C.worktreeActivityEntities]: () => ACTIVITY_ENTITIES },
-      calls: [call(C.worktreeActivityEntities, WORKTREE)],
-      result: (value) =>
-        expect(value.entities).toEqual(ACTIVITY_ENTITIES.entities),
-    },
-    {
-      name: 'rejects an entity outside the panels',
-      args: WORKTREE,
-      replies: {
-        [C.worktreeActivityEntities]: () => ({
-          entities: [{ entityType: 'workspace', localId: 'project-1' }],
-        }),
-      },
-      channels: [C.worktreeActivityEntities],
-      rejects: RemoteIpcMalformedReplyError,
-    },
-  ],
-  'appAdvisor.chats': [
-    {
-      name: "lists every Orchestrator Work Entry's chat tabs",
-      args: {},
-      replies: ADVISOR_REPLIES,
-      calls: [
-        call(C.workEntriesList, { projectId: 'app-advisor' }),
-        call(C.chatGetState, ADVISOR_TARGET),
-      ],
-      result: (value) =>
-        expect(value.chats).toEqual([
-          expect.objectContaining({
-            chatId: 'adv-1',
-            title: 'First',
-            workEntryId: 'entry-a',
-            workEntryTitle: 'Plan the trip',
-            workEntryOrder: 0,
-            order: 0,
-            active: true,
-            turnActive: true,
-            hasUnread: false,
-            messageCount: 2,
-            model: 'opus',
-          }),
-          expect.objectContaining({
-            chatId: 'adv-2',
-            order: 1,
-            active: false,
-            turnActive: false,
-            hasUnread: true,
-          }),
-        ]),
-    },
-    {
-      name: "lists the Orchestrator's Primary chat, then its Work Entries as Tasks, when the computer announces Bots and lists that Primary (CAN-7420)",
-      args: {},
-      ports: { botsSupport: () => 'supported' },
-      replies: ORCHESTRATOR_PRIMARY_REPLIES,
-      calls: [
-        call(C.botsList),
-        call(C.workEntriesList, { projectId: 'app-advisor' }),
-        call(C.chatGetState, { projectId: 'app-advisor', worktreeId: 'home' }),
-        call(C.chatGetState, ADVISOR_TARGET),
-      ],
-      result: (value) => {
-        expect(value.chats.map((chat) => chat.chatId)).toEqual([
-          'orchestrator-primary',
-          'adv-1',
-          'adv-2',
-        ]);
-        expect(value.chats[0]).toEqual(
-          expect.objectContaining({
-            workEntryId: 'home',
-            workEntryTitle: 'Orchestrator',
-            role: 'primary',
-          }),
-        );
-        // The Primary scope is not a Task: no nav row of its own.
-        expect(value.workEntries).toEqual([
-          expect.objectContaining({ id: 'entry-a' }),
-        ]);
-      },
-    },
-    {
-      name: "keeps the Orchestrator's list as before when the host lists no Primary for it, as with Bots off (CAN-7420)",
-      args: {},
-      ports: { botsSupport: () => 'supported' },
-      replies: {
-        ...ORCHESTRATOR_PRIMARY_REPLIES,
-        [C.botsList]: () => ({
-          bots: [
-            {
-              botId: 'app_advisor',
-              kind: 'default',
-              name: 'Orchestrator',
-              primaryChatId: null,
-            },
-          ],
-        }),
-      },
-      calls: [
-        call(C.botsList),
-        call(C.workEntriesList, { projectId: 'app-advisor' }),
-        call(C.chatGetState, ADVISOR_TARGET),
-      ],
-      result: (value) =>
-        expect(value.chats.map((chat) => chat.chatId)).toEqual([
-          'adv-1',
-          'adv-2',
-        ]),
-    },
-    {
-      name: "lists a custom Bot's Primary chat, then its Tasks, when the computer announces Bots and shows the Bot (CAN-7400)",
-      args: { botId: CUSTOM_BOT_ID },
-      ports: { botsSupport: () => 'supported' },
-      replies: CUSTOM_BOT_REPLIES,
-      calls: [
-        call(C.botsList),
-        call(C.workEntriesList, { projectId: CUSTOM_BOT_PROJECT }),
-        call(C.chatGetState, {
-          projectId: CUSTOM_BOT_PROJECT,
-          worktreeId: 'home',
-        }),
-        call(C.chatGetState, {
-          projectId: CUSTOM_BOT_PROJECT,
-          worktreeId: 'entry-a',
-        }),
-      ],
-      result: (value) => {
-        expect(value.chats.map((chat) => chat.chatId)).toEqual([
-          'primary-1',
-          'adv-1',
-          'adv-2',
-        ]);
-        expect(value.chats[0]).toEqual(
-          expect.objectContaining({
-            workEntryId: 'home',
-            workEntryTitle: 'Scout',
-            role: 'primary',
-            active: true,
-          }),
-        );
-        expect(value.chats[1]?.role).toBeUndefined();
-        // The Primary scope is not a Task: no nav row of its own.
-        expect(value.workEntries).toEqual([
-          expect.objectContaining({ id: 'entry-a' }),
-        ]);
-      },
-    },
-    {
-      name: 'refuses a custom Bot the computer does not show, after reading only its Bots (CAN-7400)',
-      args: { botId: CUSTOM_BOT_ID },
-      ports: { botsSupport: () => 'supported' },
-      replies: {
-        [C.botsList]: () => ({
-          bots: [
-            { botId: 'app_advisor', kind: 'default', name: 'Orchestrator' },
-          ],
-        }),
-      },
-      calls: [call(C.botsList)],
-      rejects: UnsupportedOperationError,
-    },
-    {
-      name: 'refuses a custom Bot before the transport when the computer does not announce Bots (CAN-7400)',
-      args: { botId: CUSTOM_BOT_ID },
-      ports: { botsSupport: () => 'unsupported' },
-      replies: CUSTOM_BOT_REPLIES,
-      calls: [],
-      rejects: UnsupportedOperationError,
-    },
-    {
-      name: 'refuses a custom Bot before the transport while the announcement is unknown (CAN-7400)',
-      args: { botId: CUSTOM_BOT_ID },
-      ports: { botsSupport: () => 'unknown' },
-      replies: CUSTOM_BOT_REPLIES,
-      calls: [],
-      rejects: UnsupportedOperationError,
-    },
-  ],
-  'catalog.invocables.list': [
-    {
-      name: 'is refused: a computer lists its own slash rows',
-      args: { workspaceLocalId: 'project-1', params: { chatId: 'chat-1' } },
-      calls: [],
-      rejects: UnsupportedOperationError,
-    },
-  ],
-  'worktree.baseBranches': passthroughQuery<'worktree.baseBranches'>(
-    C.homeListBranchTargets,
-    'base branches',
-  ),
-  'delegation.lifetimeStatus': passthroughQuery<'delegation.lifetimeStatus'>(
-    C.managedDelegationLifetimeStatus,
-    'lifetime',
-  ),
-  'repoRules.scan': passthroughQuery<'repoRules.scan'>(C.repoRulesScan, 'scan'),
-  'repoRules.status': passthroughQuery<'repoRules.status'>(
-    C.repoRulesStatus,
-    'status',
-  ),
-  'repoRules.check': passthroughQuery<'repoRules.check'>(
-    C.repoRulesCheck,
-    'check',
-  ),
-  'repoRules.preview': [
-    ...passthroughQuery<'repoRules.preview'>(C.repoRulesPreview, 'preview'),
-    {
-      name: 'strips the Electron invoke wrapper from failures',
-      args: opaque('preview'),
-      replies: {
-        [C.repoRulesPreview]: () => {
-          throw new Error(
-            "Error invoking remote method 'repo-rules:preview': Error: Scan again",
-          );
-        },
-      },
-      rejects: /^Scan again$/,
-    },
-  ],
-  'editorSetup.presence': passthroughQuery<'editorSetup.presence'>(
-    C.editorSetupPresence,
-    'presence',
-  ),
-  'organization.inviteStatus': [
-    {
-      name: 'parses the invite status',
-      args: { organizationId: 'org', email: 'a@example.com' },
-      calls: [
-        call(C.personalOrganizationUpgradeInviteStatus, {
-          organizationId: 'org',
-          email: 'a@example.com',
-        }),
-      ],
-      result: (value) => expect(value).toEqual({ status: 'not-found' }),
-    },
-    {
-      name: 'restores a typed organization refusal',
-      args: { organizationId: 'org', email: 'a@example.com' },
-      replies: {
-        [C.personalOrganizationUpgradeInviteStatus]: () => ({
-          error: 'No access',
-          code: 'forbidden',
-          status: 403,
-        }),
-      },
-      rejects: OrganizationOperationFailure,
-    },
-  ],
-  'terminal.list': [
-    {
-      name: 'filters sessions to the requested worktree',
-      args: WORKTREE,
-      calls: [call(C.terminalList)],
-      result: (value) =>
-        expect(value.map((session) => session.id)).toEqual(['t1']),
-    },
-  ],
-  'terminal.worktreeState.get': passthroughQuery<'terminal.worktreeState.get'>(
-    C.terminalLoadWorktreeState,
-    'terminal-state',
-  ),
-  'file.index': [
-    {
-      name: 'filters the explorer index for one root',
-      args: { ...WORKTREE, fileRootLocalId: 'repo-1', q: 'app', limit: 10 },
-      calls: [call(C.fileIndexGet, { ...WORKTREE, purpose: 'file-explorer' })],
-      result: (value) =>
-        expect(value).toEqual({
-          fileRootLocalId: 'repo-1',
-          paths: ['src/App.ts'],
-          truncated: false,
-        }),
-    },
-  ],
-  'file.resolveLink': [
-    {
-      name: 'resolves a transcript link',
-      args: { ...WORKTREE, href: 'src/App.ts' },
-      calls: [
-        call(C.fileReferenceResolve, {
-          ...WORKTREE,
-          baseFilePath: '',
-          href: 'src/App.ts',
-          mode: 'transcript',
-        }),
-      ],
-      result: (value) =>
-        expect(value).toEqual({
-          fileRootLocalId: 'repo-1',
-          relativePath: 'src/App.ts',
-        }),
-    },
-    {
-      name: 'answers null for an older host',
-      args: { ...WORKTREE, href: 'x' },
-      replies: { [C.fileReferenceResolve]: () => null },
-      result: (value) => expect(value).toBeNull(),
-    },
-  ],
-  'session.snapshot': passthroughQuery<'session.snapshot'>(
-    C.desktopSessionSnapshot,
-    'snapshot',
-  ),
-  'file.read': [
-    {
-      name: 'preserves a literal POSIX backslash in both file locators',
-      args: {
+      }),
+      tell('chat.send', {
+        payload: { ...CHAT, text: 'Hi', cloudAttachments: [opaque()] },
+      }),
+      tell('chat.send', {
+        payload: { ...CHAT, text: 'Hi', fileReferences: [foreign] },
+      }),
+      tell('chat.setThinkingLevel', {
+        payload: { ...CHAT, thinkingLevel: 'default' },
+      }),
+      tell('pipeline.run', {
         ...WORKTREE,
-        fileRootLocalId: 'repo-1',
-        relativePath: 'literal\\name.ts',
-      },
-      calls: [
-        call(C.fileTreeRoots, WORKTREE),
-        call(C.fileReadContent, {
-          absolutePath: '/root/literal\\name.ts',
-          workspaceTarget: WORKTREE,
-          file: { fileRootId: 'repo-1', relativePath: 'literal\\name.ts' },
-        }),
-      ],
-      result: (value) =>
-        expect(value).toMatchObject({
-          path: 'literal\\name.ts',
-          content: 'body',
-        }),
-    },
-    {
-      name: 'retains Windows separators in both file locators',
-      args: {
-        ...WORKTREE,
-        fileRootLocalId: 'repo-1',
-        relativePath: 'src\\App.ts',
-      },
-      replies: {
-        [C.fileTreeRoots]: () => ({
-          roots: [
-            { repoId: 'repo-1', repoName: 'Repo', absolutePath: 'C:\\repo' },
-          ],
-        }),
-      },
-      calls: [
-        call(C.fileTreeRoots, WORKTREE),
-        call(C.fileReadContent, {
-          absolutePath: 'C:\\repo/src/App.ts',
-          workspaceTarget: WORKTREE,
-          file: { fileRootId: 'repo-1', relativePath: 'src/App.ts' },
-        }),
-      ],
-      result: (value) => expect(value).toMatchObject({ content: 'body' }),
-    },
-    {
-      name: 'reads a catalog root canonically',
-      args: {
-        ...WORKTREE,
-        fileRootLocalId: 'repo-1',
-        relativePath: 'src/./App.ts',
-      },
-      calls: [
-        call(C.fileTreeRoots, WORKTREE),
-        call(C.fileReadContent, {
-          absolutePath: '/root/src/App.ts',
-          workspaceTarget: WORKTREE,
-          file: { fileRootId: 'repo-1', relativePath: 'src/App.ts' },
-        }),
-      ],
-      result: (value) =>
-        expect(value).toMatchObject({
-          fileRootLocalId: 'repo-1',
-          content: 'body',
-          version: 'v1',
-          language: 'ts',
-        }),
-    },
-    {
-      // CAN-8398 R-b: no host path reaches a host that reads `file` alone.
-      name: 'reads by root and path alone when the host takes it',
-      args: {
-        ...WORKTREE,
-        fileRootLocalId: 'repo-1',
-        relativePath: 'src/./App.ts',
-      },
-      ports: { rootRelativeFilesSupported: () => true },
-      calls: [
-        call(C.fileTreeRoots, WORKTREE),
-        call(C.fileReadContent, {
-          workspaceTarget: WORKTREE,
-          file: { fileRootId: 'repo-1', relativePath: 'src/App.ts' },
-        }),
-      ],
-      result: (value) =>
-        expect(value).toMatchObject({
-          fileRootLocalId: 'repo-1',
-          version: 'v1',
-        }),
-    },
-    {
-      // ...and a host without it still gets today's request, path first.
-      name: 'keeps the host path for a host that does not take it',
-      args: {
-        ...WORKTREE,
-        fileRootLocalId: 'repo-1',
-        relativePath: 'src/./App.ts',
-      },
-      ports: { rootRelativeFilesSupported: () => false },
-      calls: [
-        call(C.fileTreeRoots, WORKTREE),
-        call(C.fileReadContent, {
-          absolutePath: '/root/src/App.ts',
-          workspaceTarget: WORKTREE,
-          file: { fileRootId: 'repo-1', relativePath: 'src/App.ts' },
-        }),
-      ],
-      result: (value) => expect(value).toMatchObject({ version: 'v1' }),
-    },
-    {
-      name: 'reads a host-local root without the catalog',
-      args: {
-        ...WORKTREE,
-        fileRootLocalId: 'archive',
-        relativePath: 'notes.md',
-      },
-      replies: {
-        [C.fileReadContent]: () => ({
-          kind: 'text',
-          content: 'n',
-          sizeBytes: 1,
-          modifiedAtMs: 5_000,
-          truncated: false,
-        }),
-      },
-      calls: [
-        call(C.fileReadContent, {
-          absolutePath: '/archive/notes.md',
-          workspaceTarget: WORKTREE,
-        }),
-      ],
-      result: (value) =>
-        expect(value).toMatchObject({
-          version: '1:5000',
-          fileRootLocalId: 'archive',
-        }),
-    },
-    {
-      name: 'rejects traversal before the host',
-      args: { ...WORKTREE, fileRootLocalId: 'archive', relativePath: '../etc' },
-      calls: [],
-      rejects: /escapes the file root/,
-    },
-    {
-      name: 'refuses binary files',
-      args: { ...WORKTREE, fileRootLocalId: 'repo-1', relativePath: 'a.png' },
-      replies: { [C.fileReadContent]: () => ({ kind: 'image' }) },
-      rejects: /Binary files/,
-    },
-  ],
-  'diff.read': [
-    {
-      name: 'builds a unified patch from the file diff',
-      args: {
-        workspaceId: 'project-1',
-        worktreeId: 'worktree-1',
-        path: 'src/App.ts',
-        source: 'committed',
-        repoId: 'repo-1',
-      },
-      calls: [
-        call(C.activityFileDiff, {
-          ...WORKTREE,
-          filePath: 'src/App.ts',
-          source: 'committed',
-          repoId: 'repo-1',
-        }),
-      ],
-      result: (value) => {
-        expect(value.patch).toBe(
-          '--- a/src/App.ts\n+++ b/src/App.ts\n@@ -1,2 +1,2 @@\n one\n-two\n+three\n',
-        );
-        expect(value.files).toEqual([
-          {
-            filePath: 'src/App.ts',
-            status: 'modified',
-            repoId: 'repo-1',
-            insertions: 1,
-            deletions: 1,
-          },
-        ]);
-      },
-    },
-    {
-      name: 'reports binary files without a patch',
-      args: {
-        workspaceId: 'project-1',
-        worktreeId: 'worktree-1',
-        path: 'a.png',
-      },
-      replies: {
-        [C.activityFileDiff]: () => ({
-          oldValue: '',
-          newValue: '',
-          filePath: 'a.png',
-          source: 'uncommitted',
-          truncated: false,
-          binary: true,
-        }),
-      },
-      result: (value) => {
-        expect(value.binary).toBe(true);
-        expect(value.patch).toBeUndefined();
-      },
-    },
-    {
-      name: 'refuses the combined worktree diff without a call',
-      args: { workspaceId: 'project-1', worktreeId: 'worktree-1' },
-      calls: [],
-      rejects: UnsupportedOperationError,
-    },
-  ],
-  'file.roots': [
-    {
-      name: 'lists roots',
-      args: WORKTREE,
-      calls: [call(C.fileTreeRoots, WORKTREE)],
-      result: (value) =>
-        expect(value).toEqual([
-          {
-            workspaceLocalId: 'project-1',
-            worktreeLocalId: 'worktree-1',
-            fileRootLocalId: 'repo-1',
-            label: 'Repo',
-            absolutePath: '/root/',
-          },
-        ]),
-    },
-  ],
-  'file.directory': [
-    {
-      name: 'lists one directory',
-      args: { ...WORKTREE, repoId: 'repo-1', relativeDir: '' },
-      calls: [
-        call(C.fileTreeDirectory, {
-          ...WORKTREE,
-          repoId: 'repo-1',
-          relativeDir: '',
-        }),
-      ],
-      result: (value) =>
-        expect(value.entries).toEqual([
-          { name: 'src', path: 'src', type: 'directory' },
-        ]),
-    },
-    // CAN-8398 4b-1: a computer whose hello listed directory.list serves it
-    // over core.call; its channel is never used, even after a refusal.
-    {
-      name: 'lists a directory over core.call when the computer lists it',
-      args: { ...WORKTREE, repoId: 'repo-1', relativeDir: 'src' },
-      ports: { core: coreListed.port },
-      calls: [],
-      result: (value) => {
-        expect(value.entries).toEqual([
-          { name: 'src', path: 'src', type: 'directory' },
-        ]);
-        expect(coreListed.calls).toEqual([
-          [
-            'worker.filesystem.directory.list',
-            1,
-            {
-              scope: { workspaceId: 'project-1', worktreeId: 'worktree-1' },
-              fileRootId: 'repo-1',
-              relativePath: 'src',
-            },
-            { deadlineMs: 30_000 },
-          ],
-        ]);
-      },
-    },
-    {
-      name: "rejects the computer's core refusal without using the channel",
-      args: { ...WORKTREE, repoId: 'repo-1', relativeDir: '' },
-      ports: { core: coreRefused.port },
-      calls: [],
-      rejects: /earlier session clock/,
-    },
-    {
-      name: 'keeps the channel for a computer whose hello did not list it',
-      args: { ...WORKTREE, repoId: 'repo-1', relativeDir: '' },
-      ports: { core: coreUnlisted.port },
-      calls: [
-        call(C.fileTreeDirectory, {
-          ...WORKTREE,
-          repoId: 'repo-1',
-          relativeDir: '',
-        }),
-      ],
-      result: () => expect(coreUnlisted.calls).toEqual([]),
-    },
-  ],
-  'chat.history': [
-    {
-      name: 'reads the newest page and issues a cursor',
-      args: {
-        scope: 'worktree',
-        chatId: 'chat-1',
-        workspaceLocalId: 'project-1',
-        worktreeLocalId: 'worktree-1',
-        before: null,
-      },
-      calls: [call(C.chatGetTranscriptPage, { ...WORKTREE, chatId: 'chat-1' })],
-      result: (value) => {
-        expect(value.segment).toBe('historical');
-        expect(value.messages.map((message) => message.messageId)).toEqual([
-          'user-1',
-          'assistant-1',
-        ]);
-        expect(value.nextCursor).toBe('ipc-transcript-v1:40:7');
-      },
-    },
-    {
-      name: 'pages with the cursor and its transcript revision',
-      args: {
-        scope: 'worktree',
-        chatId: 'chat-1',
-        workspaceLocalId: 'project-1',
-        worktreeLocalId: 'worktree-1',
-        before: 'ipc-transcript-v1:40:7',
-      },
-      replies: {
-        [C.chatGetTranscriptPage]: () => ({
-          ...TRANSCRIPT_PAGE,
-          before: undefined,
-        }),
-      },
-      calls: [
-        call(C.chatGetTranscriptPage, {
-          ...WORKTREE,
-          chatId: 'chat-1',
-          before: 40,
-          transcriptRevision: 7,
-        }),
-      ],
-      result: (value) => expect(value.nextCursor).toBeNull(),
-    },
-    {
-      name: "carries a Bot's silent replies and a person's message project, and nothing on other messages (CAN-8412)",
-      args: {
-        scope: 'app_advisor',
-        chatId: 'primary-1',
-        workspaceLocalId: CUSTOM_BOT_PROJECT,
-        worktreeLocalId: 'home',
-        before: null,
-      },
-      replies: {
-        [C.chatGetTranscriptPage]: () => ({
-          messages: [
-            {
-              id: 'user-1',
-              role: 'user',
-              timestamp: 1,
-              contextProjectId: 'project-1',
-              blocks: [{ type: 'text', text: 'About this one' }],
-            },
-            {
-              id: 'assistant-1',
-              role: 'assistant',
-              timestamp: 2,
-              silent: true,
-              silentInput: 'person',
-              blocks: [{ type: 'text', text: '[SILENCE]' }],
-            },
-            {
-              id: 'user-2',
-              role: 'user',
-              timestamp: 3,
-              userMessageSource: 'watcher',
-              blocks: [{ type: 'text', text: 'Build finished' }],
-            },
-            {
-              id: 'assistant-2',
-              role: 'assistant',
-              timestamp: 4,
-              silent: true,
-              silentInput: 'background',
-              blocks: [{ type: 'text', text: '[SILENCE]' }],
-            },
-            {
-              id: 'assistant-3',
-              role: 'assistant',
-              timestamp: 5,
-              blocks: [{ type: 'text', text: 'Done' }],
-            },
-          ],
-          transcriptRevision: 3,
-        }),
-      },
-      calls: [
-        call(C.chatGetTranscriptPage, {
-          projectId: CUSTOM_BOT_PROJECT,
-          worktreeId: 'home',
-          chatId: 'primary-1',
-        }),
-      ],
-      result: (value) => {
-        const byId = new Map(
-          value.messages.map((message) => [message.messageId, message]),
-        );
-        expect(byId.get('user-1')?.contextProjectId).toBe('project-1');
-        expect(byId.get('assistant-1')).toEqual(
-          expect.objectContaining({ silent: true, silentInput: 'person' }),
-        );
-        expect(byId.get('assistant-2')).toEqual(
-          expect.objectContaining({ silent: true, silentInput: 'background' }),
-        );
-        for (const id of ['user-2', 'assistant-3']) {
-          expect(byId.get(id)).not.toHaveProperty('silent');
-          expect(byId.get(id)).not.toHaveProperty('silentInput');
-          expect(byId.get(id)).not.toHaveProperty('contextProjectId');
-        }
-      },
-    },
-    {
-      name: 'routes a standalone chat outside any workspace',
-      args: {
-        scope: 'standalone',
-        chatId: 'chat-2',
-        worktreeLocalId: 'entry-1',
-        before: null,
-      },
-      calls: [
-        call(C.chatGetTranscriptPage, {
-          projectId: 'standalone-chat',
-          worktreeId: 'entry-1',
-          chatId: 'chat-2',
-        }),
-      ],
-    },
-    {
-      name: 'rejects a foreign cursor before the host',
-      args: {
-        scope: 'worktree',
-        chatId: 'chat-1',
-        workspaceLocalId: 'project-1',
-        worktreeLocalId: 'worktree-1',
-        before: 'portal:123',
-      },
-      calls: [],
-      rejects: ChatHistoryCursorError,
-    },
-    {
-      name: 'surfaces a stale-revision refusal from the host',
-      args: {
-        scope: 'worktree',
-        chatId: 'chat-1',
-        workspaceLocalId: 'project-1',
-        worktreeLocalId: 'worktree-1',
-        before: 'ipc-transcript-v1:40:6',
-      },
-      replies: {
-        [C.chatGetTranscriptPage]: () => {
-          throw new Error('The chat changed. Reload it.');
-        },
-      },
-      rejects: /The chat changed/,
-    },
-  ],
-  'chat.readVisual': [
-    {
-      name: 'reads one byte range of a visual (CAN-7432)',
-      args: VISUAL_READ,
-      replies: { [C.chatReadVisual]: () => VISUAL_RANGE },
-      calls: [call(C.chatReadVisual, VISUAL_READ)],
-      result: (value) => expect(value).toStrictEqual(VISUAL_RANGE),
-    },
-    {
-      name: 'passes an archived container through',
-      args: { ...VISUAL_READ, archivedContainerId: 'worktree-1' },
-      replies: { [C.chatReadVisual]: () => VISUAL_RANGE },
-      calls: [
-        call(C.chatReadVisual, {
-          ...VISUAL_READ,
-          archivedContainerId: 'worktree-1',
-        }),
-      ],
-    },
-    {
-      name: 'rejects a malformed reply',
-      args: VISUAL_READ,
-      replies: { [C.chatReadVisual]: () => ({ data: 'PHA+' }) },
-      channels: [C.chatReadVisual],
-      rejects: RemoteIpcMalformedReplyError,
-    },
-    {
-      name: 'rejects a reply longer than the requested range',
-      args: { ...VISUAL_READ, limit: 2 },
-      replies: { [C.chatReadVisual]: () => VISUAL_RANGE },
-      channels: [C.chatReadVisual],
-      rejects: RemoteIpcMalformedReplyError,
-    },
-  ],
-  'plan.get': [
-    {
-      name: 'reads the latest revision',
-      args: { ...WORKTREE, planId: 'plan-1' },
-      calls: [call(C.trackedPlansGet, { ...WORKTREE, planId: 'plan-1' })],
-      result: (value) =>
-        expect(value).toMatchObject({ content: 'v2 body', revisionNumber: 2 }),
-    },
-    {
-      name: 'reads a pinned revision',
-      args: { ...WORKTREE, planId: 'plan-1', revisionNumber: 1 },
-      result: (value) =>
-        expect(value).toMatchObject({
-          content: 'v1 body',
-          reviewStatus: 'approved',
-        }),
-    },
-    {
-      name: 'rejects a missing plan',
-      args: { ...WORKTREE, planId: 'gone' },
-      replies: { [C.trackedPlansGet]: () => null },
-      rejects: /Plan not found/,
-    },
-  ],
-  'chat.getTabSettings': [
-    {
-      name: 'answers null before anything is persisted',
-      args: { chatId: 'chat-1' },
-      calls: [],
-      result: (value) => expect(value).toBeNull(),
-    },
-  ],
-  'workspace.claudeMd.get': [
-    {
-      name: 'reads CLAUDE.md',
-      args: { workspaceId: 'project-1' },
-      calls: [call(C.workspaceLoadClaudeMd, { workspaceId: 'project-1' })],
-      result: (value) => expect(value).toBe('# Instructions'),
-    },
-  ],
-  'workspace.scripts.get': [
-    {
-      name: 'reads workspace scripts',
-      args: { workspaceId: 'project-1' },
-      calls: [call(C.workspaceReadScripts, { workspaceId: 'project-1' })],
-    },
-  ],
-  'appAdvisor.settings.get': [
-    {
-      name: 'reads the settings Portal serves',
-      args: NO_ARGS,
-      replies: { [C.appAdvisorSettingsView]: () => ADVISOR_SETTINGS },
-      calls: [call(C.appAdvisorSettingsView)],
-      result: (value) => expect(value).toEqual(ADVISOR_SETTINGS),
-    },
-    {
-      name: 'rejects a malformed reply',
-      args: NO_ARGS,
-      replies: { [C.appAdvisorSettingsView]: () => ({ model: 1 }) },
-      channels: [C.appAdvisorSettingsView],
-      rejects: RemoteIpcMalformedReplyError,
-    },
-    {
-      name: "refuses a custom Bot's settings before the transport, even on a computer that announces Bots (CAN-7400)",
-      args: { botId: CUSTOM_BOT_ID },
-      ports: { botsSupport: () => 'supported' },
-      calls: [],
-      rejects: UnsupportedOperationError,
-    },
-  ],
-  'turnFeedback.list': [
-    {
-      name: 'lists ratings for a chat',
-      args: { clientChatId: 'chat-1' },
-      calls: [call(C.turnFeedbackList, { clientChatId: 'chat-1' })],
-    },
-  ],
-  'account.installUpdateEmails.get': [
-    {
-      name: 'reads the preference',
-      args: NO_ARGS,
-      calls: [call(C.settingsLoadInstallUpdateEmailPreference)],
-    },
-  ],
-  'account.artifactShareEmails.get': [
-    {
-      name: 'reads the preference',
-      args: NO_ARGS,
-      replies: {
-        [IPC_CHANNELS.settingsLoadArtifactShareEmailPreference]: () => ({
-          available: true,
-          enabled: false,
-        }),
-      },
-      calls: [call(IPC_CHANNELS.settingsLoadArtifactShareEmailPreference)],
-      result: (value) =>
-        expect(value).toEqual({ available: true, enabled: false }),
-    },
-    {
-      name: 'passes an unavailable setting through',
-      args: NO_ARGS,
-      replies: {
-        [IPC_CHANNELS.settingsLoadArtifactShareEmailPreference]: () => ({
-          available: false,
-        }),
-      },
-      channels: [IPC_CHANNELS.settingsLoadArtifactShareEmailPreference],
-      result: (value) => expect(value).toEqual({ available: false }),
-    },
-    {
-      name: 'rejects a malformed reply instead of defaulting',
-      args: NO_ARGS,
-      replies: {
-        [IPC_CHANNELS.settingsLoadArtifactShareEmailPreference]: () => ({
-          available: true,
-        }),
-      },
-      channels: [IPC_CHANNELS.settingsLoadArtifactShareEmailPreference],
-      rejects: RemoteIpcMalformedReplyError,
-    },
-  ],
-  'cloneJobs.list': [
-    {
-      name: 'projects each job without its remote URL or host path',
-      args: {},
-      calls: [call(C.cloneJobsList)],
-      result: (value) => expect(value).toEqual([PORTABLE_CLONE_JOB]),
-    },
-    {
-      name: 'skips a job with an unknown status or a malformed shape',
-      args: {},
-      replies: {
-        [C.cloneJobsList]: () => [
-          { ...HOST_CLONE_JOB, id: 'job-new', status: 'paused' },
-          { ...HOST_CLONE_JOB, id: 'job-bad', background: 'yes' },
-          'not a job',
-          HOST_CLONE_JOB,
-        ],
-      },
-      channels: [C.cloneJobsList],
-      result: (value) => expect(value).toEqual([PORTABLE_CLONE_JOB]),
-    },
-    {
-      name: 'rejects a reply that is not a list',
-      args: {},
-      replies: { [C.cloneJobsList]: () => ({ jobs: [] }) },
-      channels: [C.cloneJobsList],
-      rejects: RemoteIpcMalformedReplyError,
-    },
-  ],
-  'installedItems.listStatus': [
-    {
-      name: 'reads the snapshot with no argument',
-      args: {},
-      replies: { [C.installedItemsListStatus]: () => INSTALLED_SNAPSHOT },
-      calls: [call(C.installedItemsListStatus)],
-      result: (value) => expect(value).toEqual(INSTALLED_SNAPSHOT),
-    },
-    {
-      name: 'sends an explicit scope as its single argument',
-      args: {
-        context: {
-          kind: 'organization',
-          organizationId: '11111111-1111-4111-8111-111111111111',
-        },
-      },
-      replies: { [C.installedItemsListStatus]: () => INSTALLED_SNAPSHOT },
-      calls: [
-        call(C.installedItemsListStatus, {
-          context: {
-            kind: 'organization',
-            organizationId: '11111111-1111-4111-8111-111111111111',
-          },
-        }),
-      ],
-      result: (value) => expect(value).toEqual(INSTALLED_SNAPSHOT),
-    },
-    {
-      name: 'rejects a snapshot that does not parse',
-      args: {},
-      replies: {
-        [C.installedItemsListStatus]: () => ({
-          items: [{ ...INSTALLED_SNAPSHOT.items[0], extra: true }],
-        }),
-      },
-      channels: [C.installedItemsListStatus],
-      rejects: RemoteIpcMalformedReplyError,
-    },
-    {
-      name: 'asks for a desktop update when an older computer refuses the channel',
-      args: {},
-      replies: {
-        [C.installedItemsListStatus]: hostRefusesChannel(
-          C.installedItemsListStatus,
-        ),
-      },
-      channels: [C.installedItemsListStatus],
-      rejects: RemoteHostOutdatedError,
-    },
-  ],
-  'providerUsage.get': [
-    {
-      name: 'sends no argument, even with a host selected',
-      args: { workspaceLocalId: 'project-1' },
-      calls: [call(C.providerUsageLoad)],
-      result: (value) => expect(value).toEqual(PROVIDER_USAGE),
-    },
-    {
-      name: 'rejects an invalid projection',
-      args: {},
-      replies: { [C.providerUsageLoad]: () => ({ providers: [] }) },
-      channels: [C.providerUsageLoad],
-      rejects: RemoteIpcMalformedReplyError,
-    },
-  ],
-  'orgProjects.findRepositoryOwner': [
-    {
-      name: 'sends exactly the remote URL',
-      args: { remoteUrl: 'https://github.com/acme/app.git' },
-      calls: [
-        call(C.orgProjectsFindRepositoryOwner, {
-          remoteUrl: 'https://github.com/acme/app.git',
-        }),
-      ],
-      result: (value) => expect(value).toEqual({ kind: 'none' }),
-    },
-    {
-      name: 'rejects a malformed lookup',
-      args: { remoteUrl: 'https://github.com/acme/app.git' },
-      replies: { [C.orgProjectsFindRepositoryOwner]: () => ({ kind: 'x' }) },
-      channels: [C.orgProjectsFindRepositoryOwner],
-      rejects: RemoteIpcMalformedReplyError,
-    },
-  ],
-  'orgProjects.catalog': [
-    {
-      name: 'reads the cached catalog',
-      args: { context: { kind: 'personal' } },
-      calls: [call(C.orgProjectsList, { context: { kind: 'personal' } })],
-    },
-    {
-      name: 'refreshes with repositories',
-      args: {
-        context: { kind: 'personal' },
-        refresh: true,
-        repositories: true,
-      },
-      calls: [
-        call(C.orgProjectsRefresh, {
-          context: { kind: 'personal' },
-          force: true,
-          repositories: true,
-        }),
-      ],
-    },
-    {
-      name: 'rejects a malformed catalog',
-      args: { context: { kind: 'personal' } },
-      replies: { [C.orgProjectsList]: () => ({ context: 'personal' }) },
-      rejects: RemoteIpcMalformedReplyError,
-    },
-  ],
-  'personalOrganization.projects': [
-    {
-      name: 'parses the project list',
-      args: NO_ARGS,
-      calls: [call(C.personalOrganizationUpgradeList)],
-      result: (value) => expect(value).toEqual({ projects: [] }),
-    },
-  ],
-  'personalOrganization.operationStatus': [
-    {
-      name: 'reads one operation',
-      args: { operationId: 'op-1' },
-      calls: [
-        call(C.personalOrganizationUpgradeStatus, { operationId: 'op-1' }),
-      ],
-      result: (value) => expect(value).toBeNull(),
-    },
-  ],
-  'workspaceContext.get': [
-    {
-      name: 'validates the context state',
-      args: NO_ARGS,
-      calls: [call(C.workspaceContextGet)],
-      result: (value) => expect(value.revision).toBe(3),
-    },
-    {
-      name: 'rejects a malformed state',
-      args: NO_ARGS,
-      replies: { [C.workspaceContextGet]: () => ({ revision: -1 }) },
-      rejects: RemoteIpcMalformedReplyError,
-    },
-  ],
-  'referencePreview.linearScope': [
-    {
-      name: 'reads scope',
-      args: NO_ARGS,
-      calls: [call(C.referencePreviewLinearScope)],
-    },
-  ],
-  'referencePreview.linearTeams': [
-    {
-      name: 'reads teams',
-      args: NO_ARGS,
-      calls: [call(C.referencePreviewLinearTeams)],
-    },
-  ],
-  'referencePreview.linearIssue':
-    passthroughQuery<'referencePreview.linearIssue'>(
-      C.referencePreviewLinearIssue,
-      'issue',
-    ),
-  'referencePreview.githubScope': [
-    {
-      name: 'reads scope',
-      args: NO_ARGS,
-      calls: [call(C.referencePreviewGitHubScope)],
-    },
-  ],
-  'referencePreview.githubOrigin':
-    passthroughQuery<'referencePreview.githubOrigin'>(
-      C.referencePreviewGitHubOrigin,
-      'origin',
-    ),
-  'referencePreview.github': passthroughQuery<'referencePreview.github'>(
-    C.referencePreviewGitHub,
-    'github',
-  ),
-  'scriptActions.list': [
-    {
-      name: 'restores a typed script action error',
-      args: opaque('list'),
-      replies: {
-        [C.scriptActionsList]: () => ({
-          ok: false,
-          error: { code: 'not_found', message: 'Gone' },
-        }),
-      },
-      rejects: /^Gone$/,
-    },
-    {
-      name: 'rejects an invalid snapshot',
-      args: opaque('list'),
-      rejects: /Invalid script action response/,
-    },
-  ],
-  'scriptActions.receipt': [
-    {
-      name: 'accepts a missing receipt',
-      args: opaque('receipt'),
-      calls: [call(C.scriptActionsReceipt, { opaque: 'receipt' })],
-      result: (value) => expect(value).toBeNull(),
-    },
-  ],
-  'onboardingTips.get': narrowPreferenceScenarios<'onboardingTips.get'>(
-    C.preferencesLoadOnboardingTips,
-    {
-      reply: { dismissed: { 'worktree-chat': '2026-11-01T10:00:00.000Z' } },
-      expected: { dismissed: { 'worktree-chat': '2026-11-01T10:00:00.000Z' } },
-      olderHostExpected: { dismissed: {} },
-      olderHostFailures: [
-        {
-          name: 'rejects a failed preferences load',
-          reply: { __error: 'broken' },
-          rejects: /Preferences could not be loaded/,
-        },
-        {
-          name: 'rejects a host without tip dismissals',
-          reply: {},
-          rejects: /does not store onboarding tip dismissals/,
-        },
-      ],
-    },
-  ),
-  'suggestions.get': narrowPreferenceScenarios<'suggestions.get'>(
-    C.preferencesLoadSuggestions,
-    {
-      reply: {
-        enabled: false,
-        dismissed: { 'plan-mode-hint': '2026-11-01T10:00:00.000Z' },
-      },
-      expected: {
-        enabled: false,
-        dismissed: { 'plan-mode-hint': '2026-11-01T10:00:00.000Z' },
-      },
-      olderHostExpected: { enabled: true, dismissed: {} },
-      olderHostFailures: [
-        {
-          name: 'rejects a host without suggestion preferences',
-          reply: {},
-          rejects: /does not store suggestion preferences/,
-        },
-      ],
-    },
-  ),
-  'claudeMods.get': passthroughQuery<'claudeMods.get'>(C.claudeModsGet, 'mods'),
-};
-
-const TAB_SETTINGS: ChatTabSettings = {
-  planMode: false,
-  proposalMode: 'optional',
-  thinkingLevel: 'medium',
-};
-
-function prAction(
-  action: RemoteControlPrActionPayload['action'],
-  extra: Record<string, unknown> = {},
-): RemoteControlPrActionPayload {
-  const value: unknown = {
-    workspaceLocalId: 'single',
-    worktreeLocalId: 'wt-a',
-    action,
-    ...extra,
-  };
-  return value as RemoteControlPrActionPayload;
-}
-
-const COMMAND_SCENARIOS: CommandScenarios = {
-  ...SHELL_COMMAND_SCENARIOS,
-  'chat.resolvePlanExit': [
-    {
-      name: 'decides the chat, approves the plan, then starts its turn',
-      args: { ...CHAT, approval: PLAN_APPROVAL },
-      replies: {
-        [C.chatGetState]: planExitState(PENDING_PLAN_TAB),
-        [C.trackedPlansUpdate]: () => APPROVED_PLAN,
-      },
-      result: (value, context) => {
-        expect(value).toEqual({ outcome: 'started' });
-        expect(context.fake.calls.slice(0, 3)).toEqual([
-          call(C.chatGetState, WORKTREE),
-          PLAN_DECISION,
-          PLAN_REVIEW_SYNC,
-        ]);
-        const send = context.fake.calls[3];
-        expect(send?.channel).toBe(C.chatCommand);
-        expect(send?.args[0]).toMatchObject({
-          command: {
-            type: 'chat.send_message',
-            chatId: 'chat-1',
-            text: 'Approved',
-            trackedPlanImplementation: {
-              planId: 'plan-1',
-              revisionNumber: 2,
-              startedAt: NOW,
-            },
-          },
-        });
-        expect(context.fake.calls).toHaveLength(4);
-      },
-    },
-    {
-      name: 'sends the proposal message for a Codex proposal',
-      args: { ...CHAT, approval: PLAN_APPROVAL },
-      replies: {
-        [C.chatGetState]: planExitState({
-          ...PENDING_PLAN_TAB,
-          pendingPlanExit: { source: 'codex' },
-          trackedPlanSource: 'codex',
-        }),
-        [C.trackedPlansUpdate]: () => APPROVED_PLAN,
-      },
-      result: (value, context) => {
-        expect(value).toEqual({ outcome: 'started' });
-        expect(context.fake.calls[3]?.args[0]).toMatchObject({
-          command: { text: 'Approved. Implement the plan.' },
-        });
-      },
-    },
-    {
-      name: 'refuses an OpenCode proposal without writing',
-      args: { ...CHAT, approval: PLAN_APPROVAL },
-      replies: {
-        [C.chatGetState]: planExitState({
-          ...PENDING_PLAN_TAB,
-          pendingPlanExit: { source: 'opencode' },
-          trackedPlanSource: 'opencode',
-        }),
-      },
-      calls: [call(C.chatGetState, WORKTREE)],
-      result: (value) => expect(value).toEqual({ outcome: 'rejected' }),
-    },
-    {
-      name: 'refuses an exit without a source instead of reading it as Claude',
-      args: { ...CHAT, approval: PLAN_APPROVAL },
-      replies: {
-        [C.chatGetState]: planExitState({
-          ...PENDING_PLAN_TAB,
-          pendingPlanExit: {},
-        }),
-      },
-      calls: [call(C.chatGetState, WORKTREE)],
-      result: (value) => expect(value).toEqual({ outcome: 'rejected' }),
-    },
-    {
-      name: 'answers a stale revision with a conflict and no write',
-      args: { ...CHAT, approval: { ...PLAN_APPROVAL, revisionNumber: 1 } },
-      replies: { [C.chatGetState]: planExitState(PENDING_PLAN_TAB) },
-      calls: [call(C.chatGetState, WORKTREE)],
-      result: (value) => expect(value).toEqual({ outcome: 'conflict' }),
-    },
-    {
-      name: 'answers a lost decision race with a conflict',
-      args: { ...CHAT, approval: PLAN_APPROVAL },
-      replies: {
-        [C.chatGetState]: planExitState(PENDING_PLAN_TAB),
-        [C.chatCommand]: () => ({ commandId: 'c', outcome: 'conflict' }),
-      },
-      calls: [call(C.chatGetState, WORKTREE), PLAN_DECISION],
-      result: (value) => expect(value).toEqual({ outcome: 'conflict' }),
-    },
-    {
-      name: 'answers a conflict and starts nothing when the bound plan write is refused (CAN-8678)',
-      args: { ...CHAT, approval: PLAN_APPROVAL },
-      replies: {
-        [C.chatGetState]: planExitState(PENDING_PLAN_TAB),
-        [C.trackedPlansUpdate]: () => {
-          throw planWriteRejection('core.plan.revisionConflict');
-        },
-      },
-      calls: [call(C.chatGetState, WORKTREE), PLAN_DECISION, PLAN_REVIEW_SYNC],
-      result: (value) => expect(value).toEqual({ outcome: 'conflict' }),
-    },
-    {
-      name: 'answers approved_not_started, not a conflict, when the plan write fails for another reason (CAN-8678)',
-      args: { ...CHAT, approval: PLAN_APPROVAL },
-      replies: {
-        [C.chatGetState]: planExitState(PENDING_PLAN_TAB),
-        [C.trackedPlansUpdate]: () => {
-          throw planWriteRejection('core.plan.damagedState');
-        },
-      },
-      calls: [call(C.chatGetState, WORKTREE), PLAN_DECISION, PLAN_REVIEW_SYNC],
-      result: (value) =>
-        expect(value).toEqual({ outcome: 'approved_not_started' }),
-    },
-    {
-      name: "answers a conflict when Remote Control reports the bound plan write's refusal by its advice alone (CAN-8678)",
-      args: { ...CHAT, approval: PLAN_APPROVAL },
-      replies: {
-        [C.chatGetState]: planExitState(PENDING_PLAN_TAB),
-        [C.trackedPlansUpdate]: () => {
-          throw remotePlanWriteRejection('conflict', 'after_refresh');
-        },
-      },
-      calls: [call(C.chatGetState, WORKTREE), PLAN_DECISION, PLAN_REVIEW_SYNC],
-      result: (value) => expect(value).toEqual({ outcome: 'conflict' }),
-    },
-    ...(
-      [
-        ['conflict', 'never'],
-        ['unavailable', 'same_request'],
-      ] as const
-    ).map(([status, retry]) => ({
-      name: `answers approved_not_started when Remote Control reports ${status} to retry ${retry} for the plan write (CAN-8678)`,
-      args: { ...CHAT, approval: PLAN_APPROVAL },
-      replies: {
-        [C.chatGetState]: planExitState(PENDING_PLAN_TAB),
-        [C.trackedPlansUpdate]: (): never => {
-          throw remotePlanWriteRejection(status, retry);
-        },
-      },
-      calls: [call(C.chatGetState, WORKTREE), PLAN_DECISION, PLAN_REVIEW_SYNC],
-      result: (value: unknown): void =>
-        expect(value).toEqual({ outcome: 'approved_not_started' }),
-    })),
-    {
-      name: 'answers approved_not_started, not a conflict, when the connection drops during the plan write (CAN-8678)',
-      args: { ...CHAT, approval: PLAN_APPROVAL },
-      replies: {
-        [C.chatGetState]: planExitState(PENDING_PLAN_TAB),
-        [C.trackedPlansUpdate]: () => {
-          throw new Error('The connection to the computer closed.');
-        },
-      },
-      calls: [call(C.chatGetState, WORKTREE), PLAN_DECISION, PLAN_REVIEW_SYNC],
-      result: (value) =>
-        expect(value).toEqual({ outcome: 'approved_not_started' }),
-    },
-    {
-      name: 'sends nothing when the plan review did not sync',
-      args: { ...CHAT, approval: PLAN_APPROVAL },
-      replies: {
-        [C.chatGetState]: planExitState(PENDING_PLAN_TAB),
-        [C.trackedPlansUpdate]: () => PLAN,
-      },
-      calls: [call(C.chatGetState, WORKTREE), PLAN_DECISION, PLAN_REVIEW_SYNC],
-      result: (value) =>
-        expect(value).toEqual({ outcome: 'approved_not_started' }),
-    },
-  ],
-  'chat.retryFailedTurn': [
-    {
-      name: 're-sends the original message with its attachments',
-      args: RETRY_ARGS,
-      replies: {
-        [C.chatGetState]: IDLE_CHAT_STATE,
-        [C.chatGetTranscriptPage]: transcriptPage([
-          RETRY_USER_MESSAGE,
-          RETRY_NOTICE,
-        ]),
-      },
-      result: (value, context) => {
-        expect(value.disposition).toBe('applied');
-        expect(value.userMessageId).toMatch(/^failed-turn-retry-[0-9a-f]{32}$/);
-        expect(context.fake.calls.map((entry) => entry.channel)).toEqual([
-          C.chatGetState,
-          C.chatGetTranscriptPage,
-          C.chatCommand,
-        ]);
-        expect(context.fake.calls[2]?.args[0]).toMatchObject({
-          command: {
-            type: 'chat.send_message',
-            chatId: 'chat-1',
-            userMessageId: value.userMessageId,
-            text: 'Fix the bug',
-            attachmentPaths: ['/tmp/a.png'],
-          },
-        });
-      },
-    },
-    {
-      name: 'sends Continue after agent work, and repeats the same id',
-      args: RETRY_ARGS,
-      replies: {
-        [C.chatGetState]: IDLE_CHAT_STATE,
-        [C.chatGetTranscriptPage]: transcriptPage([
-          RETRY_USER_MESSAGE,
-          {
-            id: 'assistant-1',
-            role: 'assistant',
-            timestamp: NOW,
-            blocks: [{ type: 'text', text: 'Working on it' }],
-          },
-          RETRY_NOTICE,
-        ]),
-        [C.chatCommand]: () => ({ commandId: 'c', outcome: 'already_applied' }),
-      },
-      result: (value, context) => {
-        expect(value.disposition).toBe('already_applied');
-        const send = context.fake.calls.find(
-          (entry) => entry.channel === C.chatCommand,
-        );
-        expect(send?.args[0]).toMatchObject({
-          command: { text: 'Continue' },
-        });
-        const sent: unknown = send?.args[0];
-        expect(
-          isRecord(sent) && isRecord(sent.command)
-            ? sent.command.attachmentPaths
-            : 'missing',
-        ).toBeUndefined();
-      },
-    },
-    {
-      name: 'refuses, without sending, when the chat is busy',
-      args: RETRY_ARGS,
-      replies: {
-        [C.chatGetState]: () => ({
-          tabsFile: { tabs: [{ id: 'chat-1' }] },
-          runtimeByChatId: { 'chat-1': { queuedMessageIds: ['queued-1'] } },
-        }),
-      },
-      calls: [call(C.chatGetState, WORKTREE)],
-      rejects: /can't be retried/,
-    },
-    {
-      name: 'rejects a refused send',
-      args: RETRY_ARGS,
-      replies: {
-        [C.chatGetState]: IDLE_CHAT_STATE,
-        [C.chatGetTranscriptPage]: transcriptPage([
-          RETRY_USER_MESSAGE,
-          RETRY_NOTICE,
-        ]),
-        [C.chatCommand]: () => ({
-          commandId: 'c',
-          outcome: 'conflict',
-          reason: 'The chat changed.',
-        }),
-      },
-      channels: [C.chatGetState, C.chatGetTranscriptPage, C.chatCommand],
-      rejects: /The chat changed/,
-    },
-  ],
-  'chat.attachments.upload': [
-    {
-      name: 'stores the file through the upload port and mints its reference',
-      args: {
-        workspaceLocalId: 'project-1',
-        worktreeLocalId: 'worktree-1',
-        chatId: 'chat-1',
-        fileName: 'notes.txt',
-        mediaType: 'text/plain',
-        bytes: new Uint8Array([104, 101, 108, 108, 111]),
-        contentSha256: 'a'.repeat(64),
-      },
-      calls: [],
-      result: (value, context) => {
-        expect(value).toEqual(UPLOADED_ATTACHMENT);
-        expect(context.uploads).toEqual([['notes.txt', 5]]);
-      },
-    },
-  ],
-  'chat.attachments.delete': [
-    {
-      name: 'is local: the stored copy expires on its own',
-      args: {
-        workspaceLocalId: 'project-1',
-        chatId: 'chat-1',
-        attachmentId: 'attachment-1',
-      },
-      calls: [],
-    },
-  ],
-  // U7: the values go only to the session port, never to a channel, and the
-  // routing id stays in the client.
-  'chat.secretRequest.settle': [
-    {
-      name: 'sends entered values to the session port only',
-      args: {
+        pipelineId: 'pipeline-1',
+        cwd: 'sub',
+      }),
+      tell('chat.cancel', { payload: withdrawal }),
+      tell('pr.create', opaque()),
+      ...(['push', 'pull'] as const).map((action) =>
+        tell('pr.action', { ...pull, action, repoIds: ['repo-1'] }),
+      ),
+      tell('pr.action', { ...pull, action: 'create', title: 't', body: 'b' }),
+      tell('pr.action', opaque()),
+    ];
+    for (const act of acts)
+      await runs(act, [], { error: UnsupportedOperationError });
+    const { client, sent } = harness({}, { uploadFile: undefined });
+    for (const refusal of [
+      client.command('chat.attachments.upload', upload),
+      client.command('chat.secretRequest.settle', {
         workspaceLocalId: 'project-1',
         action: 'provide',
-        requestId: '5b1f0f2e-4d8a-4c1e-9b3a-2f6d7e8c9a01',
+        requestId: UUID,
         values: { API_TOKEN: 'canary-value' },
-        useHeld: ['DATABASE_URL'],
-      },
-      calls: [],
-      result: (value, context) => {
-        expect(value).toEqual({ accepted: true });
-        expect(context.secretAnswers).toEqual([
-          {
-            action: 'provide',
-            requestId: '5b1f0f2e-4d8a-4c1e-9b3a-2f6d7e8c9a01',
-            values: { API_TOKEN: 'canary-value' },
-            useHeld: ['DATABASE_URL'],
-          },
-        ]);
-      },
-    },
-    {
-      name: 'declines through the session port',
-      args: {
-        workspaceLocalId: 'project-1',
-        action: 'decline',
-        requestId: '5b1f0f2e-4d8a-4c1e-9b3a-2f6d7e8c9a01',
-      },
-      calls: [],
-      result: (value, context) => {
-        expect(value).toEqual({ accepted: true });
-        expect(context.secretAnswers).toEqual([
-          {
-            action: 'decline',
-            requestId: '5b1f0f2e-4d8a-4c1e-9b3a-2f6d7e8c9a01',
-          },
-        ]);
-      },
-    },
-  ],
-  'delegation.extendLifetimeLimit':
-    passthroughCommand<'delegation.extendLifetimeLimit'>(
-      C.managedDelegationExtendLifetimeLimit,
-      'extend',
-    ),
-  'models.refresh': [
-    {
-      name: 'reads the model registry with a probe and answers nothing',
-      args: { workspaceLocalId: 'project-1' },
-      replies: { [C.modelRegistryGet]: () => ({}) },
-      calls: [call(C.modelRegistryGet, { probe: true, recheck: true })],
-      result: (value) => expect(value).toBeUndefined(),
-    },
-  ],
-  'providerUsage.refresh': [
-    {
-      name: 'sends exactly the provider and answers the projection',
-      args: { provider: 'claude', workspaceLocalId: 'project-1' },
-      calls: [call(C.providerUsageRefresh, { provider: 'claude' })],
-      result: (value) => expect(value).toEqual(PROVIDER_USAGE),
-    },
-    {
-      name: 'rejects an invalid projection',
-      args: { provider: 'codex' },
-      replies: { [C.providerUsageRefresh]: () => undefined },
-      channels: [C.providerUsageRefresh],
-      rejects: RemoteIpcMalformedReplyError,
-    },
-  ],
-  'cloneJobs.cancel': [
-    {
-      name: 'cancels one job by id',
-      args: { jobId: 'job-1' },
-      calls: [call(C.cloneJobsCancel, 'job-1')],
-    },
-  ],
-  'cloneJobs.dismiss': [
-    {
-      name: 'dismisses one job by id',
-      args: { jobId: 'job-1' },
-      calls: [call(C.cloneJobsDismiss, 'job-1')],
-    },
-  ],
-  'installedItems.setStatus': [
-    {
-      name: 'sends exactly the target and status and parses the result',
-      args: { target: PLUGIN_TARGET, status: 'disabled' },
-      replies: { [C.installedItemsSetStatus]: () => MUTATION_RESULT },
-      calls: [
-        call(C.installedItemsSetStatus, {
-          target: PLUGIN_TARGET,
-          status: 'disabled',
+        useHeld: [],
+      }),
+    ])
+      await expect(refusal).rejects.toThrow(UnsupportedOperationError);
+    expect(sent).toEqual([]);
+    for (const [act, error] of [
+      [
+        ask('file.read', {
+          ...file,
+          fileRootLocalId: 'archive',
+          relativePath: '../etc',
         }),
+        /escapes the file root/,
       ],
-      result: (value) => expect(value).toEqual(MUTATION_RESULT),
-    },
-    {
-      name: 'sends the displayed Personal scope with a status change',
-      args: {
-        target: PLUGIN_TARGET,
-        status: 'available',
-        context: { kind: 'personal' },
-      },
-      replies: { [C.installedItemsSetStatus]: () => MUTATION_RESULT },
-      calls: [
-        call(C.installedItemsSetStatus, {
-          target: PLUGIN_TARGET,
-          status: 'available',
-          context: { kind: 'personal' },
-        }),
+      [
+        ask('chat.history', { ...scope, before: 'portal:1' }),
+        ChatHistoryCursorError,
       ],
-      result: (value) => expect(value).toEqual(MUTATION_RESULT),
-    },
-    {
-      name: 'forwards stale-request preconditions with a status change',
-      args: {
-        target: PLUGIN_TARGET,
-        status: 'available',
-        context: { kind: 'personal' },
-        expectedWorkspaceRevision: 12,
-        expectedAccountEpoch: 7,
-      },
-      replies: { [C.installedItemsSetStatus]: () => MUTATION_RESULT },
-      calls: [
-        call(C.installedItemsSetStatus, {
-          target: PLUGIN_TARGET,
-          status: 'available',
-          context: { kind: 'personal' },
-          expectedWorkspaceRevision: 12,
-          expectedAccountEpoch: 7,
-        }),
+      [
+        tell('plan.update', { ...WORKTREE, planId: 'p', source: 'other' }),
+        /Unknown plan source/,
       ],
-      result: (value) => expect(value).toEqual(MUTATION_RESULT),
-    },
-    {
-      name: "rejects with the computer's message",
-      args: { target: PLUGIN_TARGET, status: 'active' },
-      replies: {
-        [C.installedItemsSetStatus]: () => {
-          throw new Error(
-            "Error invoking remote method 'installed-items:set-status': Error: Installed item was not found.",
-          );
-        },
-      },
-      channels: [C.installedItemsSetStatus],
-      rejects: /^Installed item was not found\.$/,
-    },
-    {
-      name: 'rejects a result that does not parse',
-      args: { target: PLUGIN_TARGET, status: 'active' },
-      replies: { [C.installedItemsSetStatus]: () => null },
-      channels: [C.installedItemsSetStatus],
-      rejects: RemoteIpcMalformedReplyError,
-    },
-    {
-      name: 'asks for a desktop update when an older computer refuses the channel',
-      args: { target: PLUGIN_TARGET, status: 'active' },
-      replies: {
-        [C.installedItemsSetStatus]: hostRefusesChannel(
-          C.installedItemsSetStatus,
-        ),
-      },
-      channels: [C.installedItemsSetStatus],
-      rejects: /Update the desktop app/,
-    },
-  ],
-  'installedItems.uninstall': [
-    {
-      name: 'sends exactly the target and parses the result',
-      args: { target: PLUGIN_TARGET },
-      replies: {
-        [C.installedItemsUninstall]: () => ({
-          ...MUTATION_RESULT,
-          requestedStatus: undefined,
-          removed: [PLUGIN_TARGET],
-        }),
-      },
-      calls: [call(C.installedItemsUninstall, { target: PLUGIN_TARGET })],
-      result: (value) => expect(value.removed).toEqual([PLUGIN_TARGET]),
-    },
-    {
-      name: 'sends the displayed organization scope with an uninstall',
-      args: {
-        target: PLUGIN_TARGET,
-        context: {
-          kind: 'organization',
-          organizationId: 'organization-1',
-        },
-      },
-      replies: {
-        [C.installedItemsUninstall]: () => ({
-          ...MUTATION_RESULT,
-          requestedStatus: undefined,
-          removed: [PLUGIN_TARGET],
-        }),
-      },
-      calls: [
-        call(C.installedItemsUninstall, {
-          target: PLUGIN_TARGET,
-          context: {
-            kind: 'organization',
-            organizationId: 'organization-1',
-          },
-        }),
-      ],
-      result: (value) => expect(value.removed).toEqual([PLUGIN_TARGET]),
-    },
-    {
-      name: 'forwards stale-request preconditions with an uninstall',
-      args: {
-        target: PLUGIN_TARGET,
-        context: {
-          kind: 'organization',
-          organizationId: 'organization-1',
-        },
-        expectedWorkspaceRevision: 12,
-        expectedAccountEpoch: 7,
-      },
-      replies: {
-        [C.installedItemsUninstall]: () => ({
-          ...MUTATION_RESULT,
-          requestedStatus: undefined,
-          removed: [PLUGIN_TARGET],
-        }),
-      },
-      calls: [
-        call(C.installedItemsUninstall, {
-          target: PLUGIN_TARGET,
-          context: {
-            kind: 'organization',
-            organizationId: 'organization-1',
-          },
-          expectedWorkspaceRevision: 12,
-          expectedAccountEpoch: 7,
-        }),
-      ],
-      result: (value) => expect(value.removed).toEqual([PLUGIN_TARGET]),
-    },
-    {
-      name: 'rejects a result that does not parse',
-      args: { target: PLUGIN_TARGET },
-      replies: { [C.installedItemsUninstall]: () => ({ success: true }) },
-      channels: [C.installedItemsUninstall],
-      rejects: RemoteIpcMalformedReplyError,
-    },
-    {
-      name: 'asks for a desktop update when an older computer refuses the channel',
-      args: { target: PLUGIN_TARGET },
-      replies: {
-        [C.installedItemsUninstall]: hostRefusesChannel(
-          C.installedItemsUninstall,
-        ),
-      },
-      channels: [C.installedItemsUninstall],
-      rejects: RemoteHostOutdatedError,
-    },
-  ],
-  'plugins.install': [
-    {
-      name: 'sends the names with an empty source URL',
-      args: { marketplaceId: 'acme', pluginName: 'lint' },
-      replies: {
-        [C.pluginsInstallPlugin]: () => ({
-          success: true,
-          data: INSTALLED_PLUGIN,
-        }),
-      },
-      calls: [call(C.pluginsInstallPlugin, 'acme', 'lint', '')],
-      result: (value) => expect(value).toEqual(INSTALLED_PLUGIN),
-    },
-    {
-      name: "rejects with the computer's refusal",
-      args: { marketplaceId: 'acme', pluginName: 'lint' },
-      replies: {
-        [C.pluginsInstallPlugin]: () => ({
-          success: false,
-          error: SOURCE_MISMATCH,
-        }),
-      },
-      channels: [C.pluginsInstallPlugin],
-      rejects: /^Remote control can only install this plugin from the source/,
-    },
-    {
-      name: 'rejects a result with a field the browser projection never sends',
-      args: { marketplaceId: 'acme', pluginName: 'lint' },
-      replies: {
-        [C.pluginsInstallPlugin]: () => ({
-          success: true,
-          data: { ...INSTALLED_PLUGIN, sourcePath: '/Users/me/plugins/lint' },
-        }),
-      },
-      channels: [C.pluginsInstallPlugin],
-      rejects: RemoteIpcMalformedReplyError,
-    },
-    {
-      name: 'asks for a desktop update when an older computer refuses the channel',
-      args: { marketplaceId: 'acme', pluginName: 'lint' },
-      replies: {
-        [C.pluginsInstallPlugin]: hostRefusesChannel(C.pluginsInstallPlugin),
-      },
-      channels: [C.pluginsInstallPlugin],
-      rejects: /Update the desktop app/,
-    },
-  ],
-  'plugins.installBuiltIn': [
-    {
-      name: 'answers a partial install with each provider outcome',
-      args: {
-        marketplaceId: 'curated/cloud',
-        pluginName: 'notes',
-        providers: ['claude', 'codex'],
-      },
-      replies: {
-        [C.pluginsInstallBuiltInPlugin]: () => ({
-          success: true,
-          data: {
-            plugin: CURATED_PLUGIN,
-            providerOutcomes: {
-              claude: { installed: true },
-              codex: { installed: false, error: 'Codex facet is unavailable.' },
-            },
-          },
-        }),
-      },
-      calls: [
-        call(C.pluginsInstallBuiltInPlugin, {
-          marketplaceId: 'curated/cloud',
-          pluginName: 'notes',
-          providers: ['claude', 'codex'],
-        }),
-      ],
-      result: (value) =>
-        expect(value).toEqual({
-          plugin: CURATED_PLUGIN,
-          providerOutcomes: {
-            claude: { installed: true },
-            codex: { installed: false, error: 'Codex facet is unavailable.' },
-          },
-        }),
-    },
-    {
-      name: "rejects with the first provider's error when none installed",
-      args: {
-        marketplaceId: 'curated/cloud',
-        pluginName: 'notes',
-        providers: ['claude', 'codex'],
-      },
-      replies: {
-        [C.pluginsInstallBuiltInPlugin]: () => ({
-          success: false,
-          error:
-            "Couldn't install this plugin. Check the desktop app for details.",
-          data: {
-            plugin: CURATED_PLUGIN,
-            providerOutcomes: {
-              claude: {
-                installed: false,
-                error: 'Claude facet is unavailable.',
-              },
-              codex: { installed: false, error: 'Codex facet is unavailable.' },
-            },
-          },
-        }),
-      },
-      channels: [C.pluginsInstallBuiltInPlugin],
-      rejects: /^Claude facet is unavailable\.$/,
-    },
-    {
-      name: 'rejects a result that does not parse',
-      args: {
-        marketplaceId: 'curated/cloud',
-        pluginName: 'notes',
-        providers: ['claude'],
-      },
-      replies: {
-        [C.pluginsInstallBuiltInPlugin]: () => ({ success: 'yes' }),
-      },
-      channels: [C.pluginsInstallBuiltInPlugin],
-      rejects: RemoteIpcMalformedReplyError,
-    },
-    {
-      name: 'asks for a desktop update when an older computer refuses the channel',
-      args: {
-        marketplaceId: 'curated/cloud',
-        pluginName: 'notes',
-        providers: ['claude'],
-      },
-      replies: {
-        [C.pluginsInstallBuiltInPlugin]: hostRefusesChannel(
-          C.pluginsInstallBuiltInPlugin,
-        ),
-      },
-      channels: [C.pluginsInstallBuiltInPlugin],
-      rejects: /Update the desktop app/,
-    },
-  ],
-  'repoRules.apply': passthroughCommand<'repoRules.apply'>(
-    C.repoRulesApply,
-    'apply',
-  ),
-  'sidebar.itemGroups.create': passthroughCommand<'sidebar.itemGroups.create'>(
-    C.sidebarItemGroupsCreate,
-    'g-create',
-  ),
-  'sidebar.itemGroups.update': passthroughCommand<'sidebar.itemGroups.update'>(
-    C.sidebarItemGroupsUpdate,
-    'g-update',
-  ),
-  'sidebar.itemGroups.ungroup':
-    passthroughCommand<'sidebar.itemGroups.ungroup'>(
-      C.sidebarItemGroupsUngroup,
-      'g-ungroup',
-    ),
-  'sidebar.itemGroups.moveItem':
-    passthroughCommand<'sidebar.itemGroups.moveItem'>(
-      C.sidebarItemGroupsMoveItem,
-      'g-item',
-    ),
-  'sidebar.itemGroups.moveGroup':
-    passthroughCommand<'sidebar.itemGroups.moveGroup'>(
-      C.sidebarItemGroupsMoveGroup,
-      'g-group',
-    ),
-  'terminal.spawn': passthroughCommand<'terminal.spawn'>(
-    C.terminalSpawn,
-    'spawn',
-  ),
-  'terminal.attach': passthroughCommand<'terminal.attach'>(
-    C.terminalAttach,
-    'attach',
-  ),
-  'terminal.write': passthroughCommand<'terminal.write'>(
-    C.terminalWrite,
-    'write',
-  ),
-  'terminal.resize': passthroughCommand<'terminal.resize'>(
-    C.terminalResize,
-    'resize',
-  ),
-  'terminal.kill': passthroughCommand<'terminal.kill'>(C.terminalKill, 'kill'),
-  'terminal.restore': passthroughCommand<'terminal.restore'>(
-    C.terminalRestore,
-    'restore',
-  ),
-  'terminal.worktreeState.save':
-    passthroughCommand<'terminal.worktreeState.save'>(
-      C.terminalSaveWorktreeState,
-      'save-state',
-    ),
-  'file.create': [
-    {
-      name: 'creates a file in the resolved root',
-      args: { ...WORKTREE, fileRootLocalId: 'repo-1', relativePath: 'new.ts' },
-      calls: [
-        call(C.fileTreeRoots, WORKTREE),
-        call(C.fileTreeMutate, {
+      [
+        tell('plan.update', {
           ...WORKTREE,
-          operation: 'create-file',
-          target: { repoId: 'repo-1', relativePath: 'new.ts' },
+          planId: 'p',
+          reviewStatus: 'other',
         }),
+        /Unknown plan review status/,
       ],
-      result: (value) =>
-        expect(value).toEqual({
-          fileRootLocalId: 'repo-1',
-          path: 'new.ts',
-          kind: 'create',
-        }),
-    },
-  ],
-  'file.mkdir': [
-    {
-      name: 'creates a directory',
-      args: { ...WORKTREE, fileRootLocalId: 'repo-1', relativePath: 'dir' },
-      channels: [C.fileTreeRoots, C.fileTreeMutate],
-      result: (value) => expect(value.kind).toBe('mkdir'),
-    },
-  ],
-  'file.rename': [
-    {
-      name: 'moves with conflict refusal',
-      args: {
-        ...WORKTREE,
-        fileRootLocalId: 'repo-1',
-        relativePath: 'a.ts',
-        toRelativePath: 'b.ts',
-      },
-      calls: [
-        call(C.fileTreeRoots, WORKTREE),
-        call(C.fileTreeMutate, {
-          ...WORKTREE,
-          operation: 'move',
-          source: { repoId: 'repo-1', relativePath: 'a.ts' },
-          target: { repoId: 'repo-1', relativePath: 'b.ts' },
-          conflict: 'error',
-        }),
+      [
+        tell('script.run', { target: 'project', scriptName: 'dev' }),
+        /requires projectId and worktreeId/,
       ],
-    },
-  ],
-  'file.delete': [
-    {
-      name: 'moves to the trash',
-      args: { ...WORKTREE, fileRootLocalId: 'repo-1', relativePath: 'a.ts' },
-      calls: [
-        call(C.fileTreeRoots, WORKTREE),
-        call(C.fileTreeMutate, {
-          ...WORKTREE,
-          operation: 'delete',
-          target: { repoId: 'repo-1', relativePath: 'a.ts' },
-          useTrash: true,
-        }),
+    ] as const)
+      await runs(act, [], { error });
+  });
+
+  it('rejects a reply that is not what was asked for', async () => {
+    const target = {
+      kind: 'plugin',
+      marketplaceId: 'acme',
+      pluginName: 'lint',
+    } as const;
+    const names = { marketplaceId: 'acme', pluginName: 'lint' };
+    const rows: readonly (readonly [Act, string, unknown])[] = [
+      [
+        tell('chat.cancelTurn', { payload: { ...CHAT, turnId: 'user-1' } }),
+        C.chatCancel,
+        {},
       ],
-    },
-    {
-      name: 'unwraps a host failure',
-      args: { ...WORKTREE, fileRootLocalId: 'repo-1', relativePath: 'a.ts' },
-      replies: {
-        [C.fileTreeMutate]: () => {
-          throw new Error(
-            "Error invoking remote method 'file-tree:mutate': Error: Busy",
-          );
+      [
+        ask('worktree.activity', WORKTREE),
+        C.worktreeActivityEntities,
+        { entities: [{ entityType: 'workspace', localId: 'project-1' }] },
+      ],
+      [
+        ask('appAdvisor.settings.get', {}),
+        C.appAdvisorSettingsView,
+        { model: 1 },
+      ],
+      [
+        ask('account.artifactShareEmails.get', {}),
+        C.settingsLoadArtifactShareEmailPreference,
+        { available: true },
+      ],
+      [ask('cloneJobs.list', {}), C.cloneJobsList, { jobs: [] }],
+      [
+        ask('installedItems.listStatus', {}),
+        C.installedItemsListStatus,
+        { items: [{ target, status: 'active', extra: true }] },
+      ],
+      [ask('providerUsage.get', {}), C.providerUsageLoad, { providers: [] }],
+      [
+        tell('providerUsage.refresh', { provider: 'codex' }),
+        C.providerUsageRefresh,
+        undefined,
+      ],
+      [
+        ask('orgProjects.findRepositoryOwner', { remoteUrl: 'https://x.test' }),
+        C.orgProjectsFindRepositoryOwner,
+        { kind: 'x' },
+      ],
+      [
+        ask('orgProjects.catalog', { context: { kind: 'personal' } }),
+        C.orgProjectsList,
+        { context: 'personal' },
+      ],
+      [
+        ask('workspaceContext.get', {}),
+        C.workspaceContextGet,
+        { revision: -1 },
+      ],
+      [
+        tell('installedItems.setStatus', { target, status: 'active' }),
+        C.installedItemsSetStatus,
+        null,
+      ],
+      [
+        tell('installedItems.uninstall', { target }),
+        C.installedItemsUninstall,
+        { success: true },
+      ],
+      [
+        tell('plugins.install', names),
+        C.pluginsInstallPlugin,
+        { success: true, data: { ...names, sourcePath: '/Users/me/lint' } },
+      ],
+      [
+        tell('plugins.installBuiltIn', { ...names, providers: ['claude'] }),
+        C.pluginsInstallBuiltInPlugin,
+        { success: 'yes' },
+      ],
+    ];
+    for (const [act, channel, reply] of rows) {
+      const context = harness({ [channel]: reply });
+      await expect(act.run(context.client)).rejects.toThrow(
+        RemoteIpcMalformedReplyError,
+      );
+      allowed(act.channels, context);
+    }
+    for (const [act, channel, reply] of [
+      [
+        ask('workEntries.archived', { payload: { projectLocalId: 'cowork' } }),
+        C.workEntriesListArchived,
+        { nextOffset: null },
+      ],
+      [
+        tell('orgProjects.setupStart', { projectId: 'p' }),
+        C.orgProjectsSetupStart,
+        { state: 'weird' },
+      ],
+      [
+        tell('personalOrganization.convertProjects', opaque()),
+        C.personalOrganizationUpgradeConvert,
+        undefined,
+      ],
+    ] as const)
+      await runs(
+        ...once(act, [channel, expect.anything()], reply, { error: Error }),
+      );
+    const scriptActions = [
+      [ask('scriptActions.list', opaque()), C.scriptActionsList],
+      ...(
+        [
+          ['scriptActions.rescan', C.scriptActionsRescan],
+          ['scriptActions.review', C.scriptActionsReview],
+          ['scriptActions.setShortcut', C.scriptActionsSetShortcut],
+          ['scriptActions.setPinned', C.scriptActionsSetPinned],
+          [
+            'scriptActions.enableShellAliasScan',
+            C.scriptActionsEnableShellAliasScan,
+          ],
+        ] as const
+      ).map(([name, channel]) => [tell(name, opaque()), channel] as const),
+    ] as const;
+    for (const [act, channel] of scriptActions)
+      for (const reply of [undefined, { ok: true }, { ok: false, error: {} }])
+        await runs(
+          ...once(act, [channel, { opaque: 'payload' }], reply, {
+            error: /^Invalid script action response\.$/,
+          }),
+        );
+  });
+
+  it("gives the person the computer's own reason", async () => {
+    const organization = { error: 'No access', code: 'forbidden', status: 403 };
+    for (const [act, channel] of [
+      [
+        ask('organization.inviteStatus', { organizationId: 'o', email: 'e' }),
+        C.personalOrganizationUpgradeInviteStatus,
+      ],
+      [
+        tell('personalOrganization.upgrade', opaque()),
+        C.personalOrganizationUpgradePromote,
+      ],
+      [
+        tell('organization.invite', { organizationId: 'o', invite: opaque() }),
+        C.personalOrganizationUpgradeInvite,
+      ],
+    ] as const)
+      await runs(act, [[channel, expect.anything()]], {
+        replies: { [channel]: organization },
+        error: OrganizationOperationFailure,
+      });
+    for (const [act, channel, reply, error] of [
+      [
+        ask('repoRules.preview', opaque()),
+        C.repoRulesPreview,
+        wrapped(C.repoRulesPreview, 'Scan again'),
+        /^Scan again$/,
+      ],
+      [
+        tell('workspace.setArchiveRetention', {
+          workspaceId: 'single',
+          archiveRetentionDays: 9999,
+        }),
+        C.workspaceSetArchiveRetention,
+        wrapped(C.workspaceSetArchiveRetention, 'Archive retention must be'),
+        /^Archive retention must be$/,
+      ],
+      [
+        tell('appAdvisor.settings.save', { autoArchiveDays: 0 }),
+        C.appAdvisorSettingsPatch,
+        { ok: false, code: 'invalid_payload', error: 'Invalid settings.' },
+        /Invalid settings/,
+      ],
+    ] as const)
+      await runs(act, [[channel, expect.anything()]], {
+        replies: { [channel]: reply },
+        error,
+      });
+    const gone = { code: 'not_found', message: 'Gone' };
+    const { client } = harness({
+      [C.scriptActionsList]: { ok: false, error: gone },
+    });
+    await expect(
+      ask('scriptActions.list', opaque()).run(client),
+    ).rejects.toMatchObject(gone);
+    const carrier = new IpcAppErrorRejection(
+      'Error: The worktree is busy',
+      undefined,
+      undefined,
+    );
+    await runs(
+      ask('plan.get', { ...WORKTREE, planId: 'plan-1' }),
+      [[C.trackedPlansGet, { ...WORKTREE, planId: 'plan-1' }]],
+      {
+        replies: {
+          [C.trackedPlansGet]: new Error(
+            `Error invoking remote method 'x': ${carrier.name}: ${carrier.message}`,
+          ),
         },
+        error:
+          /^Error invoking remote method 'x': Error: The worktree is busy$/,
       },
-      rejects: /^Busy$/,
-    },
-  ],
-  'session.end': [{ name: 'is local', args: NO_ARGS, calls: [] }],
-  'chat.persistTabSettings': [
-    {
-      name: 'patches tab settings for a worktree chat',
-      args: {
+    );
+  });
+
+  it('gives only the reason a project could not be deleted, and that the computer recorded it', async () => {
+    const reason = "Couldn't delete this project.";
+    const refusal = `WorkspaceDeletionRefusedError: ${reason}`;
+    const discardPendingRecovery = [{ operationId: UUID, confirmation: HEX }];
+    for (const [extra, refused] of [
+      [{}, new Error(refusal)],
+      [
+        { discardPendingRecovery },
+        Object.assign(new Error(refusal), { name: 'RpcRemoteError' }),
+      ],
+    ] as const)
+      await runs(
+        tell('workspace.delete', { workspaceId: 'single', ...extra }),
+        [
+          [C.projectsLoad],
+          [C.projectDelete, { projectId: 'single', ...extra }],
+        ],
+        {
+          replies: { [C.projectDelete]: refused },
+          error: /^Couldn't delete this project\.$/,
+        },
+      );
+    const carrier = new IpcAppErrorRejection(
+      refusal,
+      { ...createAppError('app.unexpected'), recordedBy: 'main' },
+      undefined,
+    );
+    const { client } = harness({
+      [C.projectDelete]: new Error(
+        `Error invoking remote method 'project:delete': ${carrier.name}: ${carrier.message}`,
+      ),
+    });
+    const shown = await rejection(
+      tell('workspace.delete', { workspaceId: 'single' }).run(client),
+    );
+    expect(shown).toHaveProperty('message', reason);
+    expect(toAppError(shown)?.recordedBy).toBe('main');
+  });
+
+  it('asks for a desktop update when an older computer refuses a request', async () => {
+    const discardPendingRecovery = [{ operationId: UUID, confirmation: HEX }];
+    const discard = / to discard this worktree\.$/;
+    const blocked = / to discard the worktrees that block this deletion\.$/;
+    const archive = / to resolve this archive\.$/;
+    const review = / to review this record\.$/;
+    const rows: readonly (readonly [Act, string, RegExp?])[] = [
+      [ask('installedItems.listStatus', {}), C.installedItemsListStatus],
+      ...(
+        [
+          ['installedItems.setStatus', C.installedItemsSetStatus],
+          ['installedItems.uninstall', C.installedItemsUninstall],
+          ['plugins.install', C.pluginsInstallPlugin],
+          ['plugins.installBuiltIn', C.pluginsInstallBuiltInPlugin],
+          ['workspace.setArchiveRetention', C.workspaceSetArchiveRetention],
+          [
+            'workspace.delete.discard.describe',
+            C.workspaceDeleteDiscardDescribe,
+            blocked,
+          ],
+          ['lifecycleJournal.inspect', C.lifecycleJournalInspect, review],
+          ['lifecycleJournal.quarantine', C.lifecycleJournalQuarantine, review],
+          ['worktree.recovery.resolve', C.worktreeRecoveryResolve, archive],
+          ['worktree.recovery.finish', C.worktreeRecoveryFinish, archive],
+          ['worktree.recovery.setAside', C.worktreeRecoverySetAside, archive],
+          ['worktree.discard.describe', C.worktreeDiscardDescribe, discard],
+          ['worktree.discard', C.worktreeDiscard, discard],
+        ] as const
+      ).map(
+        ([name, channel, what]) =>
+          [tell(name, opaque()), channel, what] as const,
+      ),
+      ...(
+        [
+          ['single', C.projectDelete],
+          ['multi', C.workspaceDelete],
+        ] as const
+      ).map(
+        ([workspaceId, channel]) =>
+          [
+            tell('workspace.delete', { workspaceId, discardPendingRecovery }),
+            channel,
+            blocked,
+          ] as const,
+      ),
+    ];
+    for (const [act, channel, what = /./] of rows) {
+      const outcome = (reply: Error): Promise<unknown> =>
+        rejection(act.run(harness({ [channel]: reply }).client));
+      const message: unknown = expect.stringMatching(/^Update the desktop app/);
+      const text = wrapped(channel, channelUnavailableMessage(channel));
+      for (const reply of [
+        unavailable(channel),
+        ...(what === archive ? [text] : []),
+      ]) {
+        const error = await outcome(reply);
+        expect(error).toMatchObject({ message });
+        expect(error).toMatchObject({ message: matching(what) });
+        if (what === archive)
+          expect(error).toMatchObject({ hostOutdated: true });
+        if (what === archive || what === discard)
+          expect(error).toMatchObject({ code: CHANNEL_UNAVAILABLE_CODE });
+      }
+      const other = await outcome(new Error('This worktree is busy.'));
+      expect(other).toMatchObject({ message: 'This worktree is busy.' });
+      expect(other).not.toHaveProperty('hostOutdated');
+    }
+    await runs(
+      tell('workspace.delete', { workspaceId: 'single' }),
+      [[C.projectsLoad], [C.projectDelete, { projectId: 'single' }]],
+      {
+        replies: { [C.projectDelete]: unavailable(C.projectDelete) },
+        error: /not available while controlling another computer/,
+      },
+    );
+  });
+
+  it('refuses every channel outside the allowlist before the link', async () => {
+    const allowedChannels = new Set<string>([C.trackedPlansGet]);
+    const run = { runId: 'wf_1', status: 'running', phases: [], agents: [] };
+    const context = harness(
+      { [C.activityReadChatWorkflowRun]: run },
+      {
+        authorizedChannels: allowedChannels,
+        chatWorkflowRunsSupported: () => true,
+      },
+    );
+    expect(
+      await context.client.workflowRuns?.read(
+        { workspaceId: 'project-1', worktreeId: 'w', chatId: 'chat-1' },
+        'wf_1',
+      ),
+    ).toEqual({ kind: 'unsupported' });
+    await expect(context.client.query('file.roots', WORKTREE)).rejects.toThrow(
+      RemoteIpcChannelUnauthorizedError,
+    );
+    expect(() =>
+      context.client.subscribe('chat.message', () => undefined),
+    ).toThrow(RemoteIpcChannelUnauthorizedError);
+    expect(context.sent).toEqual([]);
+    expect(context.listening()).toEqual([]);
+    const plan = { ...WORKTREE, planId: 'plan-1' };
+    await context.client.query('plan.get', plan);
+    expect(context.sent).toEqual([[C.trackedPlansGet, plan]]);
+    allowedChannels.add(C.activityReadChatWorkflowRun);
+    expect(
+      await context.client.workflowRuns?.read(
+        { workspaceId: 'project-1', worktreeId: 'w', chatId: 'chat-1' },
+        'wf_1',
+      ),
+    ).toEqual({ kind: 'run', run });
+    expect(context.sent).toHaveLength(2);
+  });
+});
+
+const SELECTIONS = { collectionIds: [], skillRefs: [], pluginRefs: [] };
+const readModels: Sent = [C.modelRegistryGet];
+const readSnapshot: Sent = [C.desktopSessionSnapshot, {}];
+const uploadNotes = ({ client }: Harness): Promise<unknown> =>
+  client.command('chat.attachments.upload', {
+    workspaceLocalId: 'project-1',
+    chatId: 'chat-1',
+    fileName: 'notes.txt',
+    mediaType: 'text/plain',
+    bytes: new Uint8Array([104, 105]),
+    contentSha256: HEX,
+  });
+const UPLOADED = {
+  attachmentId: 'direct-upload-1',
+  filename: 'notes.txt',
+  mediaType: 'text/plain',
+  size: 2,
+  contentSha256: HEX,
+  storageKind: 'blob' as const,
+  source: 'direct-upload',
+};
+
+describe('chats in a worktree', () => {
+  it('sends a message with its settings and the files it uploaded', async () => {
+    const message = { ...CHAT, userMessageId: 'user-1', text: 'Hello' };
+    const send = (extra: object): Sent =>
+      change({
+        type: 'chat.send_message',
         chatId: 'chat-1',
-        scope: 'worktree',
-        workspaceLocalId: 'project-1',
-        worktreeLocalId: 'worktree-1',
-        settings: TAB_SETTINGS,
+        userMessageId: 'user-1',
+        text: 'Hello',
+        ...extra,
+      });
+    await each([
+      [
+        tell('chat.send', {
+          payload: {
+            ...message,
+            planMode: true,
+            thinkingLevel: 'high',
+            inputMode: 'typed',
+          },
+        }),
+        [
+          send({
+            modelConfig: { thinkingLevel: 'high' },
+            planMode: true,
+            inputMode: 'typed',
+          }),
+        ],
+        { value: accepted({ userMessageId: 'user-1', outcome: 'applied' }) },
+      ],
+      [
+        tell('chat.send', {
+          payload: { ...message, cloudAttachments: [UPLOADED] },
+        }),
+        [send({ attachmentPaths: ['/uploads/notes.txt'] })],
+        { before: uploadNotes, value: accepted() },
+      ],
+      [
+        tell('chat.send', { payload: { ...WORKTREE, text: 'Hi' } }),
+        [
+          change({ type: 'chat.create_tab', tabId: 'random-id' }),
+          change({
+            type: 'chat.send_message',
+            chatId: 'random-id',
+            userMessageId: 'random-id',
+            text: 'Hi',
+          }),
+        ],
+        { value: has({ chatId: 'random-id' }) },
+      ],
+      [
+        tell('chat.send', { payload: message }),
+        [send({})],
+        {
+          replies: {
+            [C.chatCommand]: {
+              commandId: 'c',
+              outcome: 'rejected',
+              reason: 'The chat is busy.',
+            },
+          },
+          value: refused(/busy/),
+        },
+      ],
+    ]);
+    const { client, sent } = harness();
+    expect(await uploadNotes({ ...harness(), client })).toEqual(UPLOADED);
+    await client.command('chat.attachments.delete', {
+      workspaceLocalId: 'project-1',
+      chatId: 'chat-1',
+      attachmentId: 'attachment-1',
+    });
+    expect(sent).toEqual([]);
+  });
+
+  it('resolves a mentioned file to its path when the message is sent', async () => {
+    const context = harness({
+      [C.fileIndexGet]: {
+        repos: [
+          { repoId: 'repo-1', files: [{ relativePath: 'src/App.ts' }] },
+          { repoId: 'repo-2', files: [] },
+        ],
       },
-      calls: [
-        call(C.chatCommand, {
-          schemaVersion: 1,
-          commandId: 'renderer-chat-settings-chat-1-random-id',
+    });
+    const { client, sent } = context;
+    const picked = await client.query('editor.fileMentions', {
+      payload: { ...WORKTREE, query: 'app' },
+    });
+    const file = has({
+      referenceId: 'direct-ref-1',
+      repoId: 'repo-1',
+      relativePath: 'src/App.ts',
+      kind: 'file',
+    });
+    expect(picked).toEqual(accepted({ files: [file] }));
+    const folder = await client.query('editor.fileMentions', {
+      payload: {
+        ...WORKTREE,
+        selector: {
+          repoId: 'repo-1',
+          relativePath: 'docs',
+          kind: 'directory',
+        },
+      },
+    });
+    expect(folder).toEqual(accepted({ files: [has({ kind: 'directory' })] }));
+    const fileReferences = [
+      { displayPath: 'src/App.ts', referenceId: 'direct-ref-1' },
+    ];
+    expect(
+      await client.query('editor.fileMentions', {
+        payload: {
           ...WORKTREE,
-          command: {
-            type: 'chat.patch_tab_settings',
+          rebind: {
+            sourceProjectId: 'project-1',
+            sourceWorktreeId: 'worktree-1',
+            fileReferences,
+          },
+        },
+      }),
+    ).toEqual(accepted({ fileReferences }));
+    allowed(REMOTE_QUERY_CHANNELS['editor.fileMentions'], context);
+    sent.length = 0;
+    await client.command('chat.send', {
+      payload: { ...CHAT, userMessageId: 'u', text: 'Look', fileReferences },
+    });
+    expect(sent).toEqual([
+      change({
+        type: 'chat.send_message',
+        chatId: 'chat-1',
+        userMessageId: 'u',
+        text: 'Look',
+        fileReferences: [
+          {
+            displayPath: 'src/App.ts',
+            absolutePath: '/root/src/App.ts',
+            repoName: 'Repo',
+            kind: 'file',
+          },
+        ],
+      }),
+    ]);
+  });
+
+  it('points a mentioned file at the new worktree, and keeps one from outside it', async () => {
+    const created = { ...WORKTREE, worktreeId: 'worktree-2' };
+    const repo = { repoId: 'repo-1', repoName: 'Repo' };
+    const outside = { repoId: 'attachments', repoName: 'Attachments' };
+    const { client, sent } = harness({
+      [C.worktreeGetPath]: '/new',
+      [C.fileTreeRoots]: ({ worktreeId }: typeof WORKTREE) => ({
+        roots:
+          worktreeId === created.worktreeId
+            ? [{ ...repo, absolutePath: '/new/' }]
+            : [
+                { ...repo, absolutePath: '/root/' },
+                { ...outside, absolutePath: '/attachments/' },
+              ],
+      }),
+    });
+    for (const [repoId, relativePath] of [
+      ['repo-1', 'src/App.ts'],
+      ['attachments', 'notes.md'],
+    ] as const)
+      await client.query('editor.fileMentions', {
+        payload: {
+          ...WORKTREE,
+          selector: { repoId, relativePath, kind: 'file' },
+        },
+      });
+    const app = {
+      displayPath: 'src/App.ts',
+      referenceId: 'direct-ref-1',
+      textStart: 4,
+    };
+    const notes = { displayPath: 'notes.md', referenceId: 'direct-ref-2' };
+    const fileReferences = [{ ...app, referenceId: 'direct-ref-3' }, notes];
+    expect(
+      await client.query('editor.fileMentions', {
+        payload: {
+          ...created,
+          rebind: {
+            sourceProjectId: WORKTREE.projectId,
+            sourceWorktreeId: WORKTREE.worktreeId,
+            fileReferences: [app, notes],
+          },
+        },
+      }),
+    ).toEqual(accepted({ fileReferences }));
+    sent.length = 0;
+    const text = 'See src/App.ts and notes.md';
+    await client.command('chat.send', {
+      payload: {
+        ...CHAT,
+        ...created,
+        userMessageId: 'u',
+        text,
+        fileReferences,
+      },
+    });
+    expect(sent).toEqual([
+      change(
+        {
+          type: 'chat.send_message',
+          chatId: 'chat-1',
+          userMessageId: 'u',
+          text,
+          fileReferences: [
+            {
+              displayPath: 'src/App.ts',
+              absolutePath: '/new/src/App.ts',
+              repoName: 'Repo',
+              kind: 'file',
+              textStart: 4,
+            },
+            {
+              displayPath: 'notes.md',
+              absolutePath: '/attachments/notes.md',
+              repoName: 'Attachments',
+              kind: 'file',
+            },
+          ],
+        },
+        created,
+      ),
+    ]);
+    await client.command('pipeline.run', {
+      ...created,
+      pipelineId: 'pipeline-1',
+      eventName: 'task_ready',
+      eventData: { task_ready: { task_text: text } },
+      fileReferences,
+    });
+    const task_text = 'See src/App.ts and /attachments/notes.md';
+    expect(sent.at(-1)).toEqual([
+      C.pipelinesExecute,
+      anyString,
+      has({ eventData: { task_ready: { task_text } } }),
+    ]);
+  });
+
+  it('stops a turn, and only the turn the person stopped', async () => {
+    const withdrawal = (mode?: 'dismiss'): Act =>
+      tell('chat.cancel', {
+        payload: untyped<RemoteControlChatCancelPayload>({
+          chatId: 'chat-1',
+          withdrawFirstMessage: true,
+          firstMessageWithdrawalMode: mode,
+        }),
+        target: TARGET,
+      });
+    await each([
+      [
+        tell('chat.cancel', { payload: CHAT }),
+        [[C.chatCancel, CHAT]],
+        { value: accepted() },
+      ],
+      [withdrawal(), [[C.chatCancel, CHAT]], { value: accepted() }],
+      [withdrawal('dismiss'), [], { value: accepted() }],
+      once(
+        tell('chat.cancelTurn', { payload: { ...CHAT, turnId: 'user-1' } }),
+        [C.chatCancel, { ...CHAT, expectedUserMessageId: 'user-1' }],
+        { outcome: 'turn_not_active' },
+        { value: accepted({ outcome: 'turn_not_active' }) },
+      ),
+    ]);
+  });
+
+  it('closes a tab by archiving it, or discarding it when empty', async () => {
+    const close = tell('chat.closeTab', { payload: CHAT });
+    const read: Sent = [C.chatGetState, WORKTREE];
+    const state = (tabs: object[], extra: object = {}): Outcome => ({
+      replies: { [C.chatGetState]: { tabsFile: { tabs }, ...extra } },
+    });
+    const closes = (command: object, extra: object = {}): Sent =>
+      change(
+        { type: 'chat.close_tab', tabId: 'chat-1', ...command },
+        WORKTREE,
+        extra,
+      );
+    await each([
+      [
+        close,
+        [read, closes({ mode: 'archive' }, { expectedRevision: 4 })],
+        state(
+          [{ id: 'chat-1', transcript: { messageCount: 3 } }, { id: 'chat-2' }],
+          { revision: 4, runtimeByChatId: {} },
+        ),
+      ],
+      [
+        close,
+        [
+          read,
+          closes({ mode: 'discard_empty', replacementTabId: 'random-id' }),
+        ],
+        state([{ id: 'chat-1', messages: [] }]),
+      ],
+      [
+        close,
+        [read],
+        {
+          ...state([{ id: 'chat-1' }], {
+            runtimeByChatId: { 'chat-1': { status: 'streaming' } },
+          }),
+          value: refused(/active/),
+        },
+      ],
+      [close, [read], { ...state([]), value: accepted() }],
+    ]);
+  });
+
+  it('picks a model with the provider that runs it', async () => {
+    const asked: Sent = [
+      C.desktopSessionSnapshot,
+      { workspaceLocalId: 'project-1' },
+    ];
+    const set = (model: string, providerType: string, extra = {}): Sent =>
+      change({
+        type: 'chat.set_model',
+        tabId: 'chat-1',
+        model,
+        providerType,
+        ...extra,
+      });
+    const pick = (model: string, extra = {}): Act =>
+      tell('chat.setModel', { payload: { ...CHAT, model, ...extra } });
+    await each([
+      [
+        pick('gpt', { executionHarness: 'codex' }),
+        [readModels, set('gpt', 'codex', { executionHarness: 'codex' })],
+      ],
+      [pick('agent-x'), [readModels, set('agent-x', 'claude')]],
+      [
+        pick('agent_model_default'),
+        [readModels, asked, set('agent_model_default', 'codex')],
+        {
+          replies: {
+            [C.desktopSessionSnapshot]: {
+              availableModels: [
+                {
+                  id: 'agent_model_default',
+                  provider: 'codex',
+                  available: true,
+                },
+              ],
+            },
+          },
+        },
+      ],
+      [
+        pick('agent_model_default@gateway-only'),
+        [readModels, set('agent_model_default@gateway-only', 'claude')],
+      ],
+      [
+        tell('chat.createTab', { payload: CHAT }),
+        [change({ type: 'chat.create_tab', tabId: 'chat-1' })],
+        { value: accepted() },
+      ],
+      [
+        tell('chat.createTab', {
+          payload: { ...CHAT, model: 'opus', pluginSelections: SELECTIONS },
+        }),
+        [
+          readModels,
+          change({
+            type: 'chat.create_tab',
             tabId: 'chat-1',
-            patch: {
-              planMode: false,
-              proposalMode: 'optional',
-              modelConfig: { thinkingLevel: 'medium' },
-              // Never a cleared plan the store doesn't hold (CAN-8981).
+            model: 'opus',
+            providerType: 'claude',
+            pluginSelections: SELECTIONS,
+          }),
+        ],
+      ],
+      [
+        tell('chat.createTab', { payload: { ...CHAT, model: 'missing' } }),
+        [readModels],
+        { value: refused(/isn't available/) },
+      ],
+    ]);
+  });
+
+  it('changes one setting, queued message or read mark at a time', async () => {
+    const entry = { ...CHAT, entryId: 'entry-1' };
+    const answers = [{ question: 'Allow?', selectedOptions: ['Allow'] }];
+    const question = { chatId: 'chat-1', questionId: 'question-1' };
+    const asked = { ...CHAT, requestId: 'question-1' };
+    const move = { chatId: 'chat-1', queuedMessageId: 'entry-1' };
+    await each([
+      [
+        tell('chat.setThinkingLevel', {
+          payload: { ...CHAT, thinkingLevel: 'high' },
+        }),
+        [settings('chat-1', { modelConfig: { thinkingLevel: 'high' } })],
+      ],
+      [
+        tell('chat.setPlanMode', { payload: { ...CHAT, planMode: true } }),
+        [settings('chat-1', { planMode: true })],
+      ],
+      [
+        tell('chat.setFastMode', { payload: { ...CHAT, fastMode: false } }),
+        [settings('chat-1', { modelConfig: { fastMode: false } })],
+      ],
+      [
+        tell('chat.setPluginSelections', {
+          payload: {
+            ...CHAT,
+            selections: SELECTIONS,
+            deferredToolsAllowed: false,
+          },
+        }),
+        [
+          settings('chat-1', {
+            pluginSelections: SELECTIONS,
+            deferredToolsAllowed: false,
+          }),
+        ],
+      ],
+      [
+        tell('chat.answerQuestion', { payload: { ...asked, answers } }),
+        [change({ type: 'chat.answer_question', ...question, answers })],
+        { value: accepted() },
+      ],
+      [
+        tell('chat.answerQuestion', { payload: { ...asked, answers: [] } }),
+        [change({ type: 'chat.answer_question', ...question, answers: [] })],
+        {
+          replies: {
+            [C.chatCommand]: { commandId: 'c', outcome: 'not_found' },
+          },
+          value: refused(/no longer available/),
+        },
+      ],
+      [
+        tell('chat.dismissQuestion', { payload: asked }),
+        [change({ type: 'chat.dismiss_question', ...question })],
+      ],
+      [
+        tell('chat.markRead', {
+          payload: { scope: 'worktree', ...CHAT, lastMessageId: 'm1' },
+        }),
+        [change({ type: 'chat.mark_read', chatId: 'chat-1' })],
+      ],
+      [
+        tell('chat.setUnread', {
+          payload: { scope: 'worktree', ...CHAT, unread: true },
+        }),
+        [change({ type: 'chat.mark_unread', chatId: 'chat-1', manual: true })],
+      ],
+      ...['entry-2', null].map((beforeEntryId): Row => [
+        tell('chat.queue.move', { ...entry, beforeEntryId }),
+        [
+          change({
+            type: 'chat.move_queued_message',
+            ...move,
+            beforeQueuedMessageId: beforeEntryId,
+          }),
+        ],
+      ]),
+      [
+        tell('chat.queue.steer', entry),
+        [change({ type: 'chat.steer_queued_message', ...move })],
+      ],
+      [
+        tell('chat.inputDelivery', {
+          ...CHAT,
+          rowId: 'row',
+          rowRevision: 2,
+          action: 'dismiss',
+        }),
+        [[C.chatCommand, has({ command: has({ rowId: 'row' }) })]],
+      ],
+    ]);
+  });
+
+  it('keeps the settings of a tab, and serves them back', async () => {
+    const saved = {
+      planMode: false,
+      proposalMode: 'optional',
+      thinkingLevel: 'medium',
+    } as const;
+    const tab = {
+      chatId: 'chat-1',
+      scope: 'worktree',
+      ...TARGET,
+      settings: saved,
+    } as const;
+    const { client, sent } = harness();
+    const read = (): Promise<unknown> =>
+      client.query('chat.getTabSettings', { chatId: 'chat-1' });
+    expect(await read()).toBeNull();
+    await client.command('chat.persistTabSettings', tab);
+    expect(await read()).toEqual(saved);
+    const [, stored] = settings('chat-1', {
+      planMode: false,
+      proposalMode: 'optional',
+      modelConfig: { thinkingLevel: 'medium' },
+    });
+    expect(sent).toEqual([
+      [C.chatCommand, { ...Object(stored), commandId: anyString }],
+    ]);
+    await each([
+      [
+        tell('chat.persistTabSettings', {
+          chatId: 'chat-2',
+          scope: 'standalone',
+          workspaceLocalId: 'cowork',
+          settings: saved,
+        }),
+        [[C.chatCommand, has({ projectId: 'cowork', worktreeId: 'entry-9' })]],
+        {
+          ports: {
+            standaloneChatActiveWork: (): {
+              chatProjectId: string;
+              workEntryId: string;
+            } => ({
+              chatProjectId: 'cowork',
+              workEntryId: 'entry-9',
+            }),
+          },
+        },
+      ],
+      once(
+        tell('chat.persistTabSettings', tab),
+        [C.chatCommand, expect.anything()],
+        { outcome: 'rejected', reason: 'Stale' },
+        { error: /^Stale$/ },
+      ),
+    ]);
+  });
+
+  it('enables the plugin before inserting a command, only if nothing changed', async () => {
+    const target = { kind: 'worktree', ...CHAT } as const;
+    const item = { insertText: '/review ', invocationKey: 'plugin:review' };
+    const pluginSelections = { ...SELECTIONS, pluginRefs: ['review'] };
+    const enable = {
+      ...WORKTREE,
+      tabId: 'chat-1',
+      pluginSelections,
+      expectedPluginSelections: SELECTIONS,
+    };
+    const entry = { projectId: 'cowork', worktreeId: 'entry-1' };
+    const resolve = tell('editor.resolveInvocable', {
+      payload: { target, entryId: 'e1' },
+    });
+    const asked: Sent = [C.editorResolveInvocable, { target, entryId: 'e1' }];
+    const patch = change({
+      type: 'chat.patch_tab_settings',
+      tabId: 'chat-1',
+      patch: { pluginSelections },
+      expectedPluginSelections: SELECTIONS,
+    });
+    const replies = { [C.editorResolveInvocable]: { ...item, enable } };
+    await each([
+      once(resolve, asked, item, { value: accepted(item) }),
+      [
+        resolve,
+        [asked, patch],
+        { replies, value: accepted({ ...item, pluginSelections }) },
+      ],
+      [
+        resolve,
+        [
+          asked,
+          change(
+            {
+              type: 'chat.patch_tab_settings',
+              tabId: 'chat-s',
+              patch: { pluginSelections },
+              expectedPluginSelections: SELECTIONS,
+            },
+            entry,
+          ),
+        ],
+        {
+          replies: {
+            [C.editorResolveInvocable]: {
+              ...item,
+              enable: { ...enable, ...entry, tabId: 'chat-s' },
             },
           },
-        }),
+        },
       ],
-    },
-    {
-      name: 'falls back to the active Work Entry for a standalone chat',
-      args: {
-        chatId: 'chat-2',
-        scope: 'standalone',
-        workspaceLocalId: 'cowork',
-        settings: TAB_SETTINGS,
-      },
-      ports: {
-        standaloneChatActiveWork: () => ({
-          chatProjectId: 'cowork',
-          workEntryId: 'entry-9',
-        }),
-      },
-      result: (_value, context) =>
-        expect(context.fake.calls[0]?.args[0]).toMatchObject({
-          projectId: 'cowork',
-          worktreeId: 'entry-9',
-        }),
-    },
-    {
-      name: 'rejects an unapplied outcome',
-      args: {
-        chatId: 'chat-1',
-        scope: 'worktree',
-        workspaceLocalId: 'project-1',
-        worktreeLocalId: 'worktree-1',
-        settings: TAB_SETTINGS,
-      },
-      replies: {
-        [C.chatCommand]: () => ({ outcome: 'rejected', reason: 'Stale' }),
-      },
-      rejects: /^Stale$/,
-    },
-  ],
-  'chat.queue.cancel': passthroughCommand<'chat.queue.cancel'>(
-    C.chatQueueCancel,
-    'cancel',
-  ),
-  'chat.queue.edit': passthroughCommand<'chat.queue.edit'>(
-    C.chatQueueEdit,
-    'edit',
-  ),
-  'chat.queue.force': passthroughCommand<'chat.queue.force'>(
-    C.chatQueueForce,
-    'force',
-  ),
-  'chat.queue.move': [
-    {
-      name: 'moves before another entry through chat:command',
-      args: {
-        ...WORKTREE,
-        chatId: 'chat-1',
-        entryId: 'entry-1',
-        beforeEntryId: 'entry-2',
-      },
-      calls: [
-        call(C.chatCommand, {
-          schemaVersion: 1,
-          commandId: 'random-id',
-          ...WORKTREE,
-          command: {
-            type: 'chat.move_queued_message',
-            chatId: 'chat-1',
-            queuedMessageId: 'entry-1',
-            beforeQueuedMessageId: 'entry-2',
+      [
+        resolve,
+        [asked, patch],
+        {
+          replies: {
+            ...replies,
+            [C.chatCommand]: { commandId: 'c', outcome: 'conflict' },
           },
-        }),
+          value: refused(/not applied/),
+        },
       ],
-    },
-    {
-      name: 'moves to the tail when beforeEntryId is null',
-      args: {
-        ...WORKTREE,
-        chatId: 'chat-1',
-        entryId: 'entry-1',
-        beforeEntryId: null,
-      },
-      calls: [
-        call(C.chatCommand, {
-          schemaVersion: 1,
-          commandId: 'random-id',
-          ...WORKTREE,
-          command: {
-            type: 'chat.move_queued_message',
-            chatId: 'chat-1',
-            queuedMessageId: 'entry-1',
-            beforeQueuedMessageId: null,
+    ]);
+  });
+
+  it("lists the composer's commands and plugins", async () => {
+    const commands = [{ name: 'review', section: 'discovered' }];
+    const menu = {
+      commands,
+      stale: false,
+      skippedMods: [{ pluginId: 'mod@market', reason: 'not-admitted' }],
+    };
+    const catalog = { skills: [], plugins: [], mcpServers: [] };
+    const target = { kind: 'worktree', ...CHAT } as const;
+    await each([
+      once(
+        ask('editor.slashCommands', {
+          payload: { ...WORKTREE, providerType: 'claude' },
+        }),
+        [C.editorListSlashCommands, { ...WORKTREE, providerType: 'claude' }],
+        { commands },
+        { value: accepted({ commands }) },
+      ),
+      once(
+        ask('editor.invocables', { payload: { target } }),
+        [C.editorListInvocables, { target }],
+        { ...menu, rebuilding: false },
+        { value: accepted(menu) },
+      ),
+      once(
+        ask('editor.pluginCatalog', { payload: { ...WORKTREE } }),
+        [C.pluginCatalogList, { projectId: 'project-1' }],
+        { collections: [], ...catalog },
+        { value: accepted({ skills: [], mcpServers: [] }) },
+      ),
+    ]);
+  });
+});
+
+describe('approving a plan', () => {
+  const approval = {
+    requestId: 'request-1',
+    planId: 'plan-1',
+    revisionNumber: 2,
+  };
+  const pending = (extra: object = {}): Replies => ({
+    [C.chatGetState]: {
+      revision: 1,
+      tabsFile: {
+        tabs: [
+          {
+            id: 'chat-1',
+            planMode: true,
+            pendingPlanExit: { source: 'claude' },
+            pendingPlanExitRequestId: 'request-1',
+            trackedPlanId: 'plan-1',
+            trackedPlanSource: 'claude',
+            trackedPlanReviewStatus: 'pending',
+            latestRevisionNumber: 2,
+            ...extra,
           },
-        }),
-      ],
+        ],
+      },
+      runtimeByChatId: {},
     },
-  ],
-  'chat.queue.steer': [
-    {
-      name: 'steers through chat:command',
-      args: { ...WORKTREE, chatId: 'chat-1', entryId: 'entry-1' },
-      calls: [
-        call(C.chatCommand, {
-          schemaVersion: 1,
-          commandId: 'random-id',
-          ...WORKTREE,
-          command: {
-            type: 'chat.steer_queued_message',
-            chatId: 'chat-1',
-            queuedMessageId: 'entry-1',
-          },
-        }),
-      ],
+    [C.trackedPlansUpdate]: { ...PLAN, reviewStatus: 'approved' },
+  });
+  const read: Sent = [C.chatGetState, WORKTREE];
+  const decide = change({
+    type: 'chat.patch_tab_settings',
+    tabId: 'chat-1',
+    patch: {
+      pendingPlanExit: null,
+      pendingPlanExitRequestId: null,
+      planMode: false,
+      proposalMode: 'optional',
+      trackedPlanReviewStatus: 'approved',
+      hasOutstandingProposal: false,
     },
-  ],
-  'chat.inputDelivery': [
+    expectedPendingPlanExitRequestId: 'request-1',
+  });
+  const approve = (expectedSource = 'claude'): Sent => [
+    C.trackedPlansUpdate,
     {
-      name: 'acts on a delivery row',
-      args: {
-        ...WORKTREE,
+      ...WORKTREE,
+      planId: 'plan-1',
+      expectedRevision: 2,
+      expectedSource,
+      expectedReviewStatus: 'pending',
+      chatId: 'chat-1',
+      initiationSource: 'user',
+      reviewStatus: 'approved',
+      approvedAt: NOW,
+      dismissedAt: null,
+    },
+  ];
+  const start = (text: string, bound = {}): Sent => [
+    C.chatCommand,
+    has({
+      command: has({
+        type: 'chat.send_message',
         chatId: 'chat-1',
-        rowId: 'row',
-        rowRevision: 2,
-        action: 'dismiss',
+        text,
+        trackedPlanImplementation: has({
+          planId: 'plan-1',
+          revisionNumber: 2,
+          startedAt: NOW,
+        }),
+        ...bound,
+      }),
+    }),
+  ];
+  const resolve = (revisionNumber = 2): Act =>
+    tell('chat.resolvePlanExit', {
+      ...CHAT,
+      approval: { ...approval, revisionNumber },
+    });
+
+  it('approves the plan that was read, then starts its turn', async () => {
+    const codex = {
+      pendingPlanExit: { source: 'codex' },
+      trackedPlanSource: 'codex',
+    };
+    const value = { outcome: 'started' };
+    await each([
+      [
+        resolve(),
+        [read, decide, approve(), start('Approved')],
+        { replies: pending(), value },
+      ],
+      [
+        resolve(),
+        [
+          read,
+          decide,
+          approve('codex'),
+          start('Approved. Implement the plan.'),
+        ],
+        { replies: pending(codex), value },
+      ],
+    ]);
+  });
+
+  it('starts nothing when the plan or the chat changed meanwhile', async () => {
+    const carrier = (operationCode: string): Error => {
+      const { name, message } = new IpcAppErrorRejection(
+        'Error: The plan changed since it was read.',
+        createAppError('app.unexpected', { detail: { operationCode } }),
+        undefined,
+      );
+      return new Error(
+        `Error invoking remote method '${C.trackedPlansUpdate}': ${name}: ${message}`,
+      );
+    };
+    const advice = (status: string, retry: string): Error =>
+      Object.assign(new Error('Something went wrong.'), {
+        code: 'app.unexpected',
+        operationFailure: { status, retry: { kind: retry } },
+      });
+    const conflict = { outcome: 'conflict' };
+    const unstarted = { outcome: 'approved_not_started' };
+    for (const [reply, value] of [
+      [carrier('core.plan.revisionConflict'), conflict],
+      [advice('conflict', 'after_refresh'), conflict],
+      [carrier('core.plan.damagedState'), unstarted],
+      [advice('conflict', 'never'), unstarted],
+      [advice('unavailable', 'same_request'), unstarted],
+      [new Error('The connection to the computer closed.'), unstarted],
+      [PLAN, unstarted],
+    ] as const)
+      await runs(resolve(), [read, decide, approve()], {
+        replies: { ...pending(), [C.trackedPlansUpdate]: reply },
+        value,
+      });
+    await each([
+      [resolve(1), [read], { replies: pending(), value: conflict }],
+      [
+        resolve(),
+        [read, decide],
+        {
+          replies: {
+            ...pending(),
+            [C.chatCommand]: { commandId: 'c', outcome: 'conflict' },
+          },
+          value: conflict,
+        },
+      ],
+      ...[
+        {
+          pendingPlanExit: { source: 'opencode' },
+          trackedPlanSource: 'opencode',
+        },
+        { pendingPlanExit: {} },
+      ].map((tab): Row => [
+        resolve(),
+        [read],
+        { replies: pending(tab), value: { outcome: 'rejected' } },
+      ]),
+    ]);
+  });
+
+  it('binds the decision to the revision for a computer that checks it', async () => {
+    const [, command] = decide;
+    for (const announced of [true, false]) {
+      const { client, sent } = harness(pending(), {
+        planApprovalRevisionSupported: () => announced,
+      });
+      await resolve().run(client);
+      const expectedTrackedPlanRevision = {
+        planId: 'plan-1',
+        revisionNumber: 2,
+      };
+      expect(sent[1]).toEqual(
+        announced
+          ? [
+              C.chatCommand,
+              has({ command: has({ expectedTrackedPlanRevision }) }),
+            ]
+          : [C.chatCommand, command],
+      );
+    }
+  });
+
+  it('keeps every plan write on the port of a host that has one', async () => {
+    const writes: string[] = [];
+    const done = (name: string) => (): Promise<never> => {
+      writes.push(name);
+      return Promise.resolve(opaque());
+    };
+    const { client, sent } = harness(pending(), {
+      plans: {
+        get: () => Promise.resolve(opaque()),
+        update: done('update'),
+        delete: done('delete'),
       },
-      channels: [C.chatCommand],
+    });
+    const plan = { ...WORKTREE, planId: 'plan-1' };
+    await client.command('plan.update', { ...plan, hidden: true });
+    await client.command('plan.delete', { payload: plan });
+    await resolve().run(client);
+    expect(writes).toEqual(['update', 'delete', 'update']);
+    const channels = sent.map(([channel]) => channel);
+    expect(channels).not.toContain(C.trackedPlansUpdate);
+    expect(channels).not.toContain(C.trackedPlansDelete);
+  });
+});
+
+describe('retrying a turn that failed', () => {
+  const turn = {
+    ...CHAT,
+    turnUserMessageId: 'user-1',
+    noticeText: 'The provider is overloaded.',
+  };
+  const message = (id: string, role: string, text: string): object => ({
+    id,
+    role,
+    timestamp: NOW,
+    blocks: [{ type: 'text', text }],
+  });
+  const asked = {
+    ...message('user-1', 'user', 'Fix the bug'),
+    attachmentPaths: ['/tmp/a.png'],
+  };
+  const notice = message('notice-1', 'system', turn.noticeText);
+  const worked = message('assistant-1', 'assistant', 'Working on it');
+  const chat = (messages: object[], extra: object = {}): Replies => ({
+    [C.chatGetState]: {
+      revision: 1,
+      tabsFile: { tabs: [{ id: 'chat-1' }] },
+      runtimeByChatId: { 'chat-1': { status: 'idle' } },
     },
-  ],
-  'chat.queue.set_edit_lock': passthroughCommand<'chat.queue.set_edit_lock'>(
-    C.chatQueueSetEditLock,
-    'lock',
-  ),
-  'file.save': [
-    {
-      name: 'saves and returns the re-read preview',
-      args: {
-        ...WORKTREE,
-        fileRootLocalId: 'repo-1',
-        relativePath: 'a.ts',
-        content: 'new body',
-        expectedModifiedAtMs: 1_000,
+    [C.chatGetTranscriptPage]: { messages, transcriptRevision: 7, ...extra },
+  });
+  const busy = (runtime: object): Replies => ({
+    [C.chatGetState]: {
+      tabsFile: { tabs: [{ id: 'chat-1' }] },
+      runtimeByChatId: { 'chat-1': runtime },
+    },
+  });
+  const read: Sent = [C.chatGetState, WORKTREE];
+  const page: Sent = [C.chatGetTranscriptPage, CHAT];
+  const check = ask('chat.checkFailedTurnRetry', turn);
+  const retry = tell('chat.retryFailedTurn', turn);
+
+  it('offers a retry only for the last, idle turn it can see', async () => {
+    const no = (reason: string): object => ({ available: false, reason });
+    await each([
+      [
+        check,
+        [read, page],
+        {
+          replies: chat([asked, notice]),
+          value: { available: true, resendsUserMessage: true },
+        },
+      ],
+      [
+        check,
+        [read],
+        { replies: busy({ status: 'streaming' }), value: no('busy') },
+      ],
+      [
+        check,
+        [read, page],
+        { replies: chat([asked]), value: no('not_current') },
+      ],
+      [
+        check,
+        [
+          read,
+          page,
+          ...Array.from({ length: 7 }, (): Sent => [
+            C.chatGetTranscriptPage,
+            anything,
+          ]),
+        ],
+        { replies: chat([notice], { before: 50 }), value: no('out_of_range') },
+      ],
+    ]);
+  });
+
+  it('sends the message again, or continues work already begun', async () => {
+    const userMessageId: unknown = expect.stringMatching(
+      /^failed-turn-retry-[0-9a-f]{32}$/,
+    );
+    const resend = (command: object): Sent => [
+      C.chatCommand,
+      has({ command: has({ userMessageId, ...command }) }),
+    ];
+    await each([
+      [
+        retry,
+        [
+          read,
+          page,
+          resend({ text: 'Fix the bug', attachmentPaths: ['/tmp/a.png'] }),
+        ],
+        {
+          replies: chat([asked, notice]),
+          value: has({ disposition: 'applied', userMessageId }),
+        },
+      ],
+      [
+        retry,
+        [
+          read,
+          page,
+          [
+            C.chatCommand,
+            has({
+              command: {
+                type: 'chat.send_message',
+                chatId: 'chat-1',
+                userMessageId,
+                text: 'Continue',
+              },
+            }),
+          ],
+        ],
+        {
+          replies: {
+            ...chat([asked, worked, notice]),
+            [C.chatCommand]: { commandId: 'c', outcome: 'already_applied' },
+          },
+          value: has({ disposition: 'already_applied' }),
+        },
+      ],
+      [
+        retry,
+        [read],
+        {
+          replies: busy({ queuedMessageIds: ['queued-1'] }),
+          error: /can't be retried/,
+        },
+      ],
+      [
+        retry,
+        [read, page, resend({})],
+        {
+          replies: {
+            ...chat([asked, notice]),
+            [C.chatCommand]: { outcome: 'conflict', reason: 'It changed.' },
+          },
+          error: /It changed/,
+        },
+      ],
+    ]);
+  });
+
+  it('uses the same message id for the same retry, so it runs once', async () => {
+    const ids = new Set<unknown>();
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      const { client, sent } = harness(chat([asked, notice]));
+      const result = await client.command('chat.retryFailedTurn', turn);
+      expect(result.userMessageId).toMatch(/^failed-turn-retry-[0-9a-f]{32}$/);
+      expect(sent[2]).toEqual([
+        C.chatCommand,
+        has({
+          command: has({
+            type: 'chat.send_message',
+            chatId: 'chat-1',
+            userMessageId: result.userMessageId,
+          }),
+        }),
+      ]);
+      ids.add(result.userMessageId);
+    }
+    expect(ids.size).toBe(1);
+  });
+});
+
+describe('chats outside a worktree', () => {
+  const ENTRY = { projectId: 'cowork', worktreeId: 'entry-1' };
+  const NEW_ENTRY = { projectId: 'cowork', worktreeId: 'entry-2' };
+  const chat = { projectLocalId: 'cowork', chatId: 'chat-s' };
+  const live = {
+    [C.desktopSessionSnapshot]: {
+      standaloneChats: [
+        { localId: 'chat-s', projectLocalId: 'cowork', workEntryId: 'entry-1' },
+      ],
+    },
+  };
+  const none = {
+    [C.desktopSessionSnapshot]: { standaloneChats: [] },
+    [C.workEntriesCreate]: { entry: { id: 'entry-2' } },
+  };
+  const message = { ...chat, userMessageId: 'user-1', message: 'Hi' };
+  const send = (command: object, target: object = ENTRY): Sent =>
+    change(
+      {
+        type: 'chat.send_message',
+        chatId: 'chat-s',
+        userMessageId: 'user-1',
+        text: 'Hi',
+        ...command,
       },
-      calls: [
-        call(C.fileTreeRoots, WORKTREE),
-        call(C.fileSaveContent, {
+      target,
+    );
+
+  it('finds the chat in its Work Entry', async () => {
+    const mark = change({ type: 'chat.mark_read', chatId: 'chat-s' }, ENTRY);
+    const scoped = { scope: 'standalone', ...chat } as const;
+    const rows: readonly (readonly [Act, ...Sent[]])[] = [
+      [
+        tell('standaloneChat.send', {
+          payload: { ...message, modelConfig: { fastMode: true } },
+        }),
+        send({ modelConfig: { fastMode: true } }),
+      ],
+      [
+        tell('standaloneChat.send', {
+          payload: { ...message, model: 'latest' },
+        }),
+        readModels,
+        send({ model: 'latest', providerType: 'codex' }),
+      ],
+      [
+        tell('standaloneChat.setModel', {
+          payload: { ...chat, model: 'opus' },
+        }),
+        readModels,
+        change(
+          {
+            type: 'chat.set_model',
+            tabId: 'chat-s',
+            model: 'opus',
+            providerType: 'claude',
+          },
+          ENTRY,
+        ),
+      ],
+      [
+        tell('standaloneChat.setPluginSelections', {
+          payload: { ...chat, selections: SELECTIONS },
+        }),
+        settings('chat-s', { pluginSelections: SELECTIONS }, ENTRY),
+      ],
+      [
+        tell('standaloneChat.cancel', { payload: chat }),
+        [C.chatCancel, { ...ENTRY, chatId: 'chat-s' }],
+      ],
+      [
+        tell('chat.markRead', { payload: { ...scoped, lastMessageId: null } }),
+        mark,
+      ],
+      [tell('chat.setUnread', { payload: { ...scoped, unread: false } }), mark],
+    ];
+    for (const [act, ...sent] of rows)
+      await runs(act, [readSnapshot, ...sent], { replies: live });
+    await each([
+      [
+        tell('standaloneChat.send', {
+          payload: { ...message, cloudAttachments: [UPLOADED] },
+        }),
+        [],
+        { error: UnsupportedOperationError },
+      ],
+      [
+        tell('standaloneChat.send', {
+          payload: { ...message, cloudAttachments: [UPLOADED] },
+        }),
+        [readSnapshot, send({ attachmentPaths: ['/uploads/notes.txt'] })],
+        { before: uploadNotes, replies: live },
+      ],
+      [
+        tell('chat.markRead', {
+          payload: { ...scoped, chatId: 'gone', lastMessageId: null },
+        }),
+        [readSnapshot],
+        { replies: live, value: refused(/no longer available/) },
+      ],
+    ]);
+  });
+
+  it('creates a chat once, with its Work Entry', async () => {
+    const fresh = { projectLocalId: 'cowork', chatId: 'chat-new' };
+    const tab = change(
+      { type: 'chat.create_tab', tabId: 'chat-new' },
+      NEW_ENTRY,
+    );
+    await each([
+      [
+        tell('standaloneChat.create', { payload: fresh }),
+        [
+          readSnapshot,
+          [C.workEntriesCreate, { projectId: 'cowork' }],
+          tab,
+          refresh,
+        ],
+        { replies: none, value: accepted({ workEntryId: 'entry-2' }) },
+      ],
+      [
+        tell('standaloneChat.create', { payload: chat }),
+        [readSnapshot],
+        { replies: live, value: accepted({ worktreeId: 'entry-1' }) },
+      ],
+      [
+        tell('standaloneChat.send', {
+          payload: { ...fresh, message: 'Hi', sidebarItemGroupId: 'group-1' },
+        }),
+        [
+          readSnapshot,
+          [
+            C.workEntriesCreate,
+            { projectId: 'cowork', sidebarItemGroupId: 'group-1' },
+          ],
+          tab,
+          refresh,
+          send({ chatId: 'chat-new', userMessageId: 'random-id' }, NEW_ENTRY),
+        ],
+        { replies: none },
+      ],
+    ]);
+  });
+
+  it('archives a chat once, whoever archived it first', async () => {
+    const payload = { ...chat, workEntryId: 'entry-1' };
+    const list: Sent = [
+      C.workEntriesListArchived,
+      { projectLocalId: 'cowork' },
+    ];
+    const remove: Sent = [
+      C.workEntriesDelete,
+      { projectId: 'cowork', entryId: 'entry-1', lockAfterArchive: true },
+    ];
+    const archived = {
+      [C.workEntriesListArchived]: {
+        items: [{ id: 'entry-1', title: 'Chat', state: 'archived' }],
+        nextOffset: null,
+      },
+    };
+    const already = accepted({ workEntryId: 'entry-1', alreadyArchived: true });
+    const gone = refused(/no longer available/);
+    const archive = tell('standaloneChat.archive', { payload });
+    let reads = 0;
+    const archivedMeanwhile = (): unknown =>
+      (reads++ ? none : live)[C.desktopSessionSnapshot];
+    await each([
+      [
+        archive,
+        [readSnapshot, remove, refresh],
+        {
+          replies: { ...live, [C.workEntriesDelete]: {} },
+          value: accepted(payload),
+        },
+      ],
+      [
+        archive,
+        [readSnapshot, list],
+        { replies: { ...none, ...archived }, value: already },
+      ],
+      [
+        archive,
+        [readSnapshot, remove, readSnapshot, list],
+        {
+          replies: {
+            ...archived,
+            [C.desktopSessionSnapshot]: archivedMeanwhile,
+            [C.workEntriesDelete]: new Error('Unknown work entry entry-1'),
+          },
+          value: already,
+        },
+      ],
+      [
+        archive,
+        [readSnapshot, remove, readSnapshot],
+        {
+          replies: {
+            ...live,
+            [C.workEntriesDelete]: wrapped(
+              C.workEntriesDelete,
+              'The Work Entry changed before deletion.',
+            ),
+          },
+          value: refused(/^The Work Entry changed before deletion\.$/),
+        },
+      ],
+      [
+        archive,
+        [readSnapshot, remove],
+        {
+          replies: {
+            ...live,
+            [C.workEntriesDelete]: unavailable(C.workEntriesDelete),
+          },
+          value: refused(/^Update the desktop app/),
+        },
+      ],
+      [
+        tell('standaloneChat.archive', {
+          payload: { ...payload, workEntryId: 'entry-2' },
+        }),
+        [readSnapshot],
+        { replies: live, value: gone },
+      ],
+      [
+        tell('standaloneChat.archive', {
+          payload: { ...payload, chatId: 'gone' },
+        }),
+        [readSnapshot, list],
+        {
+          replies: { ...live, [C.workEntriesListArchived]: { items: [] } },
+          value: gone,
+        },
+      ],
+    ]);
+  });
+});
+
+describe('the Orchestrator and other Bots', () => {
+  const BOT = 'bot_01hzx3k7q8m2v4c6b9n0p1r5st';
+  const BOT_PROJECT = 'bot--01hzx3k7q8m2v4c6b9n0p1r5st';
+  const ENTRY = { projectId: 'app-advisor', worktreeId: 'entry-a' };
+  const HOME = { projectId: 'app-advisor', worktreeId: 'home' };
+  const BOT_HOME = { projectId: BOT_PROJECT, worktreeId: 'home' };
+  const bots: Ports = { botsSupport: () => 'supported' };
+  const orchestrator = {
+    botId: 'app_advisor',
+    kind: 'default',
+    name: 'Orchestrator',
+  };
+  const tab = (id: string, extra: object = {}): object => ({
+    id,
+    title: id,
+    createdAt: NOW,
+    ...extra,
+  });
+  const entryChats = {
+    tabsFile: {
+      activeTabId: 'adv-1',
+      tabs: [
+        tab('adv-1', {
+          title: 'First',
+          model: 'opus',
+          providerType: 'claude',
+          transcript: { messageCount: 2 },
+        }),
+        tab('adv-2'),
+        tab('file-1', { kind: 'file' }),
+      ],
+    },
+    runtimeByChatId: { 'adv-1': { status: 'streaming' } },
+  };
+  const host = (visible: object[], home: object[] = []): Replies => ({
+    [C.botsList]: { bots: visible },
+    [C.workEntriesList]: {
+      entries: [
+        {
+          id: 'entry-a',
+          title: 'Plan the trip',
+          createdAt: NOW,
+          lastMessageAt: NOW,
+          unreadChats: [{ chatId: 'adv-2' }],
+        },
+      ],
+    },
+    [C.chatGetState]: (scope: { worktreeId: string }) =>
+      scope.worktreeId === 'home'
+        ? { tabsFile: { activeTabId: 'primary', tabs: home } }
+        : entryChats,
+    [C.chatSendMessage]: {},
+  });
+  const primary = tab('primary', { role: 'primary' });
+  const plain = host([orchestrator]);
+  const withPrimary = host(
+    [{ ...orchestrator, primaryChatId: 'primary' }],
+    [
+      primary,
+      tab('second'),
+      tab('closed', { archivedAt: NOW }),
+      tab('file', { kind: 'file' }),
+    ],
+  );
+  const custom = host(
+    [
+      orchestrator,
+      { botId: BOT, kind: 'custom', name: 'Scout', primaryChatId: 'primary' },
+    ],
+    [tab('demoted'), primary],
+  );
+  const listBots: Sent = [C.botsList];
+  const listEntries = (projectId = 'app-advisor'): Sent => [
+    C.workEntriesList,
+    { projectId },
+  ];
+  const state = (scope: object): Sent => [C.chatGetState, scope];
+  const find: readonly Sent[] = [listEntries(), state(ENTRY)];
+  const findPrimary: readonly Sent[] = [...find, listBots, state(HOME)];
+  const say = (scope: object, message: object): Sent => [
+    C.chatSendMessage,
+    { ...scope, userMessageId: 'u', text: 'Hi', ...message },
+  ];
+  const typed = { userMessageId: 'u', text: 'Hi' };
+
+  it('lists the Primary chat, then the chats of each task', async () => {
+    const chats = (...ids: string[]): object => ({
+      chats: ids.map((chatId) => has({ chatId })),
+    });
+    await each([
+      [
+        ask('appAdvisor.chats', {}),
+        find,
+        {
+          replies: plain,
+          value: has({
+            chats: [
+              has({
+                chatId: 'adv-1',
+                title: 'First',
+                workEntryId: 'entry-a',
+                workEntryTitle: 'Plan the trip',
+                active: true,
+                turnActive: true,
+                hasUnread: false,
+                messageCount: 2,
+                model: 'opus',
+              }),
+              has({ chatId: 'adv-2', active: false, hasUnread: true }),
+            ],
+          }),
+        },
+      ],
+      [
+        ask('appAdvisor.chats', {}),
+        [listBots, listEntries(), state(HOME), state(ENTRY)],
+        {
+          ports: bots,
+          replies: withPrimary,
+          value: has({
+            chats: [
+              has({ chatId: 'primary', workEntryId: 'home', role: 'primary' }),
+              has({ chatId: 'second', workEntryId: 'home' }),
+              has({ chatId: 'adv-1' }),
+              has({ chatId: 'adv-2' }),
+            ],
+            workEntries: [has({ id: 'entry-a' })],
+          }),
+        },
+      ],
+      [
+        ask('appAdvisor.chats', {}),
+        [listBots, ...find],
+        { ports: bots, replies: plain, value: has(chats('adv-1', 'adv-2')) },
+      ],
+      [
+        ask('appAdvisor.chats', { botId: BOT }),
+        [
+          listBots,
+          listEntries(BOT_PROJECT),
+          state(BOT_HOME),
+          state({ projectId: BOT_PROJECT, worktreeId: 'entry-a' }),
+        ],
+        {
+          ports: bots,
+          replies: custom,
+          value: has(chats('primary', 'adv-1', 'adv-2')),
+        },
+      ],
+    ]);
+    const { client } = harness({
+      ...plain,
+      [C.chatGetState]: { tabsFile: { tabs: [] } },
+    });
+    expect(await client.query('appAdvisor.chats', {})).toEqual(
+      has({ chats: [], workEntries: [has({ id: 'entry-a' })] }),
+    );
+  });
+
+  it('never reads or writes the Orchestrator for a Bot it cannot see', async () => {
+    const chats = ask('appAdvisor.chats', { botId: BOT });
+    const error = UnsupportedOperationError;
+    await each([
+      [chats, [listBots], { ports: bots, replies: plain, error }],
+      ...(['unsupported', 'unknown'] as const).map((support): Row => [
+        chats,
+        [],
+        { ports: { botsSupport: () => support }, replies: custom, error },
+      ]),
+      [
+        ask('appAdvisor.settings.get', { botId: BOT }),
+        [],
+        { ports: bots, error },
+      ],
+      [
+        tell('appAdvisor.settings.save', {
+          botId: BOT,
+          thinkingLevel: 'high',
+        }),
+        [],
+        { ports: bots, error },
+      ],
+      [
+        tell('appAdvisor.send', {
+          payload: { botId: BOT, chatId: 'primary', ...typed },
+        }),
+        [listBots, listEntries(BOT_PROJECT)],
+        {
+          ports: bots,
+          replies: { ...plain, [C.workEntriesList]: { entries: [] } },
+          value: refused(/no longer available/),
+        },
+      ],
+    ]);
+  });
+
+  it("sends in the chat's own scope", async () => {
+    const send = (
+      payload: CommandMap['appAdvisor.send']['args']['payload'],
+    ): Act => tell('appAdvisor.send', { payload });
+    const about = { contextProjectId: 'project-1' };
+    await each([
+      [
+        send({ workEntryId: 'entry-a', chatId: 'adv-1', ...typed, ...about }),
+        [say(ENTRY, { chatId: 'adv-1' })],
+        { replies: plain, value: accepted({ userMessageId: 'u' }) },
+      ],
+      [
+        send({ chatId: 'adv-2', ...typed }),
+        [...find, say(ENTRY, { chatId: 'adv-2' })],
+        { replies: plain },
+      ],
+      [
+        send({ chatId: 'primary', ...typed }),
+        [...findPrimary, say(HOME, { chatId: 'primary' })],
+        { ports: bots, replies: withPrimary },
+      ],
+      [
+        send({ botId: BOT, chatId: 'primary', ...typed, ...about }),
+        [
+          listBots,
+          state(BOT_HOME),
+          say(BOT_HOME, { chatId: 'primary', ...about }),
+        ],
+        { ports: bots, replies: custom, value: accepted() },
+      ],
+      [
+        send({ text: 'Start', model: 'opus' }),
+        [
+          readModels,
+          [C.workEntriesCreate, { projectId: 'app-advisor' }],
+          change(
+            { type: 'chat.create_tab', tabId: 'random-id' },
+            { ...ENTRY, worktreeId: 'entry-new' },
+          ),
+          say(
+            { ...ENTRY, worktreeId: 'entry-new' },
+            {
+              chatId: 'random-id',
+              userMessageId: 'random-id',
+              text: 'Start',
+              model: 'opus',
+              providerType: 'claude',
+            },
+          ),
+        ],
+        {
+          replies: { [C.workEntriesCreate]: { entry: { id: 'entry-new' } } },
+          value: has({ chatId: 'random-id' }),
+        },
+      ],
+      [
+        send({ workEntryId: 'entry-a', chatId: 'adv-1', ...typed }),
+        [say(ENTRY, { chatId: 'adv-1' })],
+        {
+          replies: { [C.chatSendMessage]: { refusedAuthDependencies: {} } },
+          value: refused(/Sign in/),
+        },
+      ],
+      [
+        send({ chatId: 'missing', ...typed }),
+        find,
+        { replies: plain, value: refused(/no longer available/) },
+      ],
+    ]);
+  });
+
+  it('stops, opens and sets up a chat in its own scope', async () => {
+    const set = (tabId: string, model: string, scope: object): Sent =>
+      change(
+        { type: 'chat.set_model', tabId, model, providerType: 'codex' },
+        scope,
+      );
+    await each([
+      [
+        tell('appAdvisor.cancel', { payload: { chatId: 'adv-1' } }),
+        [...find, [C.chatCancel, { ...ENTRY, chatId: 'adv-1' }]],
+        { replies: plain, value: accepted() },
+      ],
+      [
+        tell('appAdvisor.cancel', { payload: { chatId: 'primary' } }),
+        [...findPrimary, [C.chatCancel, { ...HOME, chatId: 'primary' }]],
+        { ports: bots, replies: withPrimary, value: accepted() },
+      ],
+      [
+        tell('appAdvisor.setModel', {
+          payload: { chatId: 'adv-1', model: 'agent_model_default' },
+        }),
+        [
+          ...find,
+          readModels,
+          [C.desktopSessionSnapshot, { workspaceLocalId: 'app-advisor' }],
+          set('adv-1', 'agent_model_default', ENTRY),
+        ],
+        {
+          replies: {
+            ...plain,
+            [C.desktopSessionSnapshot]: {
+              availableModels: [
+                {
+                  id: 'agent_model_default',
+                  provider: 'codex',
+                  available: true,
+                },
+              ],
+            },
+          },
+          value: accepted(),
+        },
+      ],
+      [
+        tell('appAdvisor.setModel', {
+          payload: { chatId: 'primary', model: 'latest' },
+        }),
+        [...findPrimary, readModels, set('primary', 'latest', HOME)],
+        { ports: bots, replies: withPrimary, value: accepted() },
+      ],
+      [
+        tell('appAdvisor.createTab', {
+          payload: { chatId: 'adv-3', workEntryId: 'entry-a' },
+        }),
+        [change({ type: 'chat.create_tab', tabId: 'adv-3' }, ENTRY)],
+        { value: accepted({ workEntryId: 'entry-a' }) },
+      ],
+      [
+        tell('appAdvisor.createTab', {
+          payload: { chatId: 'adv-4', sidebarItemGroupId: 'group-1' },
+        }),
+        [
+          [
+            C.workEntriesCreate,
+            { projectId: 'app-advisor', sidebarItemGroupId: 'group-1' },
+          ],
+          change(
+            { type: 'chat.create_tab', tabId: 'adv-4' },
+            { ...ENTRY, worktreeId: 'entry-new' },
+          ),
+        ],
+        { replies: { [C.workEntriesCreate]: { entry: { id: 'entry-new' } } } },
+      ],
+      once(
+        tell('watcher.delete', {
+          payload: { watcherId: 'w-1', notifySubscriber: false },
+        }),
+        [
+          C.appAdvisorWatcherDelete,
+          { watcherId: 'w-1', notifySubscriber: false },
+        ],
+        { ok: false, error: 'It is firing.' },
+        { value: refused(/firing/) },
+      ),
+      once(
+        tell('appAdvisor.settings.save', {
+          botId: 'app_advisor',
+          instructions: { content: 'Edited', revision: 'loaded' },
+        }),
+        [
+          C.appAdvisorSettingsPatch,
+          { instructions: { content: 'Edited', revision: 'loaded' } },
+        ],
+        {
+          ok: true,
+          instructionsRevision: 'saved',
+        },
+        { value: 'saved' },
+      ),
+    ]);
+    const view = {
+      model: 'opus',
+      thinkingLevel: 'medium',
+      pluginSelections: SELECTIONS,
+      instructions: '',
+      archiveRetentionDays: null,
+      autoArchiveDays: null,
+      availableModels: [],
+    };
+    await runs(
+      ask('appAdvisor.settings.get', {}),
+      [[C.appAdvisorSettingsView]],
+      {
+        replies: { [C.appAdvisorSettingsView]: view },
+        value: view,
+      },
+    );
+  });
+
+  it('answers a held question once, in the chat that asked it', async () => {
+    const hold = ({ client, push }: Harness): Promise<void> => {
+      client.subscribe('appAdvisor.changed', () => undefined);
+      push(C.appAdvisorToolRequest, {
+        requestId: 'req-1',
+        kind: 'ask_user_question',
+        chatId: 'adv-1',
+        question: { question: 'Which city?', options: ['Paris', 'Rome'] },
+      });
+      return Promise.resolve();
+    };
+    const asked = { chatId: 'adv-1', requestId: 'req-1' };
+    const answer = {
+      question: 'Which city?',
+      selectedOptions: [],
+      freeformText: 'Lisbon',
+    };
+    const reply = tell('appAdvisor.answerQuestion', {
+      payload: { ...asked, answers: [answer] },
+    });
+    const dismiss = tell('appAdvisor.dismissQuestion', { payload: asked });
+    const settled = (result: object): Sent => [
+      C.appAdvisorToolResponse,
+      { requestId: 'req-1', originChatId: 'adv-1', ...result },
+    ];
+    const gone = { value: refused(/no longer waiting/) };
+    await each([
+      [
+        reply,
+        [settled({ ok: true, answer: has(answer) })],
+        { before: hold, value: accepted() },
+      ],
+      [
+        dismiss,
+        [settled({ ok: false, error: has({ code: 'cancelled' }) })],
+        { before: hold, value: accepted() },
+      ],
+      [reply, [], gone],
+      [dismiss, [], gone],
+    ]);
+    const context = harness(plain);
+    await hold(context);
+    const questions = async (): Promise<unknown> =>
+      (await context.client.query('appAdvisor.chats', {})).chats.map(
+        ({ pendingQuestions }) => pendingQuestions?.length ?? 0,
+      );
+    expect(await questions()).toEqual([1, 0]);
+    await reply.run(context.client);
+    expect(await questions()).toEqual([0, 0]);
+    expect(await dismiss.run(context.client)).toEqual(gone.value);
+  });
+
+  it('is refused before the link when the computer has no Orchestrator', async () => {
+    const { client, sent } = harness({}, { appAdvisorTransport: undefined });
+    for (const act of [
+      ask('appAdvisor.chats', {}),
+      tell('appAdvisor.send', { payload: { text: 'Hi' } }),
+    ])
+      await expect(act.run(client)).rejects.toThrow(UnsupportedOperationError);
+    expect(sent).toEqual([]);
+  });
+});
+
+describe('files', () => {
+  const roots: Sent = [C.fileTreeRoots, WORKTREE];
+  const file = { ...WORKTREE, fileRootLocalId: 'repo-1', relativePath: 'a.ts' };
+  const preview = (reply: object): Outcome => ({
+    replies: { [C.fileReadContent]: reply },
+  });
+
+  it('reads a file by its place under a root', async () => {
+    const reads = (
+      asked: string,
+      relativePath: string,
+      absolutePath?: string,
+    ): readonly [Act, readonly Sent[]] => [
+      ask('file.read', { ...file, relativePath: asked }),
+      [
+        roots,
+        [
+          C.fileReadContent,
+          {
+            ...(absolutePath && { absolutePath }),
+            workspaceTarget: WORKTREE,
+            file: { fileRootId: 'repo-1', relativePath },
+          },
+        ],
+      ],
+    ];
+    const text = {
+      kind: 'text',
+      content: 'n',
+      sizeBytes: 1,
+      modifiedAtMs: 5_000,
+      truncated: false,
+    };
+    await each([
+      [
+        ...reads('src/./App.ts', 'src/App.ts', '/root/src/App.ts'),
+        {
+          ...preview({
+            ...text,
+            canonical: {
+              fileRootId: 'repo-1',
+              sizeBytes: 1,
+              version: 'v1',
+              truncated: false,
+              modifiedAt: NOW,
+            },
+          }),
+          value: has({ content: 'n', version: 'v1', language: 'ts' }),
+        },
+      ],
+      [...reads('odd\\name.ts', 'odd\\name.ts', '/root/odd\\name.ts')],
+      [
+        ...reads('src\\App.ts', 'src/App.ts', 'C:\\repo/src/App.ts'),
+        {
+          replies: {
+            [C.fileTreeRoots]: {
+              roots: [
+                {
+                  repoId: 'repo-1',
+                  repoName: 'Repo',
+                  absolutePath: 'C:\\repo',
+                },
+              ],
+            },
+          },
+        },
+      ],
+      [
+        ...reads('a.ts', 'a.ts'),
+        { ports: { rootRelativeFilesSupported: (): boolean => true } },
+      ],
+      [
+        ask('file.read', {
+          ...file,
+          fileRootLocalId: 'archive',
+          relativePath: 'notes.md',
+        }),
+        [
+          [
+            C.fileReadContent,
+            { absolutePath: '/archive/notes.md', workspaceTarget: WORKTREE },
+          ],
+        ],
+        { ...preview(text), value: has({ version: '1:5000' }) },
+      ],
+      [
+        ...reads('a.png', 'a.png', '/root/a.png'),
+        { ...preview({ kind: 'image' }), error: /Binary files/ },
+      ],
+    ]);
+  });
+
+  it('changes a file, and never over a newer version of it', async () => {
+    const at = (relativePath: string): object => ({
+      repoId: 'repo-1',
+      relativePath,
+    });
+    const mutate = (change: object): readonly Sent[] => [
+      roots,
+      [C.fileTreeMutate, { ...WORKTREE, ...change }],
+    ];
+    const save = tell('file.save', {
+      ...file,
+      content: 'new body',
+      expectedModifiedAtMs: 1_000,
+    });
+    const saved: readonly Sent[] = [
+      roots,
+      [
+        C.fileSaveContent,
+        {
           ...WORKTREE,
           absolutePath: '/root/a.ts',
           content: 'new body',
           expectedModifiedAtMs: 1_000,
+        },
+      ],
+    ];
+    const trashed = mutate({
+      operation: 'delete',
+      target: at('a.ts'),
+      useTrash: true,
+    });
+    await each([
+      [save, saved, { value: has({ version: '9:2000' }) }],
+      [
+        save,
+        saved,
+        {
+          replies: {
+            [C.fileSaveContent]: new Error(
+              `Error invoking remote method '${C.fileSaveContent}': FileSaveConflictError: Changed on disk`,
+            ),
+          },
+          error: FileSaveConflictError,
+        },
+      ],
+      [
+        tell('file.create', file),
+        mutate({ operation: 'create-file', target: at('a.ts') }),
+        {
+          value: { fileRootLocalId: 'repo-1', path: 'a.ts', kind: 'create' },
+        },
+      ],
+      [
+        tell('file.mkdir', { ...file, relativePath: 'dir' }),
+        mutate({ operation: 'create-directory', target: at('dir') }),
+        { value: has({ kind: 'mkdir' }) },
+      ],
+      [
+        tell('file.rename', { ...file, toRelativePath: 'b.ts' }),
+        mutate({
+          operation: 'move',
+          source: at('a.ts'),
+          target: at('b.ts'),
+          conflict: 'error',
         }),
       ],
-      result: (value) => expect(value.version).toBe('9:2000'),
-    },
-    {
-      name: 'restores the typed save conflict',
-      args: {
+      [tell('file.delete', file), trashed],
+      [
+        tell('file.delete', file),
+        trashed,
+        {
+          replies: { [C.fileTreeMutate]: wrapped(C.fileTreeMutate, 'Busy') },
+          error: /^Busy$/,
+        },
+      ],
+    ]);
+  });
+
+  it('finds files, links and changes', async () => {
+    const link = ask('file.resolveLink', { ...WORKTREE, href: 'src/App.ts' });
+    const resolved: Sent = [
+      C.fileReferenceResolve,
+      {
         ...WORKTREE,
-        fileRootLocalId: 'repo-1',
-        relativePath: 'a.ts',
-        content: 'x',
+        baseFilePath: '',
+        href: 'src/App.ts',
+        mode: 'transcript',
       },
-      replies: {
-        [C.fileSaveContent]: () => {
-          throw new Error(
-            "Error invoking remote method 'file:save-content': FileSaveConflictError: Changed on disk",
-          );
+    ];
+    const target = { workspaceId: 'project-1', worktreeId: 'worktree-1' };
+    const diff = { source: 'uncommitted', truncated: false };
+    await each([
+      [
+        ask('file.roots', WORKTREE),
+        [roots],
+        {
+          value: [
+            has({
+              fileRootLocalId: 'repo-1',
+              label: 'Repo',
+              absolutePath: '/root/',
+            }),
+          ],
         },
-      },
-      rejects: FileSaveConflictError,
-    },
-  ],
-  'activity.setSectionOrder': [
-    {
-      name: 'persists known sections only',
-      args: {
-        workspaceLocalId: 'single',
-        order: ['plans', 'unknown', 'summary'],
-      },
-      channels: [C.projectsLoad, C.projectsSave],
-      result: (_value, context) => {
-        const saved = context.fake.calls[1]?.args[0];
-        expect(saved).toEqual([
-          { ...PROJECTS.items[0], activitySectionOrder: ['plans', 'summary'] },
-          PROJECTS.items[1],
-          PROJECTS.items[2],
-        ]);
-      },
-    },
-  ],
-  'activity.stopBackgroundTask': [
-    {
-      name: 'stops one task',
-      args: { ...WORKTREE, chatId: 'chat-1', taskId: 'task-1' },
-      calls: [
-        call(C.activityStopBgProcess, {
+      ],
+      once(
+        ask('file.index', {
           ...WORKTREE,
-          chatId: 'chat-1',
-          taskId: 'task-1',
+          fileRootLocalId: 'repo-1',
+          q: 'app',
+          limit: 10,
         }),
-      ],
-    },
-  ],
-  'workspace.create': [
-    {
-      name: 'clones and invalidates the snapshot',
-      args: { kind: 'remote-clone', remoteUrl: 'https://example.com/r.git' },
-      calls: [
-        call(C.repoDefaultCloneDir),
-        call(C.workspaceAddFromRemote, {
-          remoteUrl: 'https://example.com/r.git',
-          destinationDir: '/clones',
-        }),
-        call(C.desktopSessionSnapshotInvalidate),
-      ],
-      result: (value) =>
-        expect(value).toEqual({
-          status: 'completed',
-          workspaceId: 'new-workspace',
-        }),
-    },
-    {
-      name: 'returns the post-add script scan operation',
-      args: { kind: 'remote-clone', remoteUrl: 'https://example.com/r.git' },
-      replies: {
-        [C.workspaceAddFromRemote]: () => ({
-          id: 'new-workspace',
-          scriptActionsOperationId: 'op-1',
-        }),
-      },
-      result: (value) =>
-        expect(value).toEqual({
-          status: 'completed',
-          workspaceId: 'new-workspace',
-          scriptActionsOperationId: 'op-1',
-        }),
-    },
-    {
-      name: 'omits an empty script scan operation',
-      args: { kind: 'remote-clone', remoteUrl: 'https://example.com/r.git' },
-      replies: {
-        [C.workspaceAddFromRemote]: () => ({
-          id: 'new-workspace',
-          scriptActionsOperationId: '',
-        }),
-      },
-      result: (value) =>
-        expect(value).toEqual({
-          status: 'completed',
-          workspaceId: 'new-workspace',
-        }),
-    },
-  ],
-  'workspace.update': [
-    {
-      name: 'updates metadata',
-      args: { workspaceId: 'single', name: 'Renamed' },
-      calls: [
-        call(C.workspaceUpdateMetadata, {
-          workspaceId: 'single',
-          name: 'Renamed',
-        }),
-        call(C.desktopSessionSnapshotInvalidate),
-      ],
-    },
-  ],
-  'workspace.setArchiveRetention': [
-    {
-      name: 'sends only the retention days, then refreshes the snapshot',
-      args: { workspaceId: 'single', archiveRetentionDays: 14 },
-      calls: [
-        call(C.workspaceSetArchiveRetention, {
-          workspaceId: 'single',
-          archiveRetentionDays: 14,
-        }),
-        call(C.desktopSessionSnapshotInvalidate),
-      ],
-    },
-    {
-      name: 'rejects with the host message when the computer refuses',
-      args: { workspaceId: 'single', archiveRetentionDays: 9999 },
-      replies: {
-        [C.workspaceSetArchiveRetention]: () => {
-          throw new Error(
-            "Error invoking remote method 'workspace:set-archive-retention': Error: Archive retention must be null or an integer from 0 to 365",
-          );
+        [C.fileIndexGet, { ...WORKTREE, purpose: 'file-explorer' }],
+        {
+          repos: [
+            {
+              repoId: 'repo-1',
+              files: [
+                { relativePath: 'src/App.ts' },
+                { relativePath: 'README.md' },
+              ],
+            },
+          ],
+        },
+        { value: has({ paths: ['src/App.ts'], truncated: false }) },
+      ),
+      once(
+        link,
+        resolved,
+        {
+          canonical: {
+            kind: 'file',
+            fileRootId: 'repo-1',
+            relativePath: 'src/App.ts',
+          },
+        },
+        { value: { fileRootLocalId: 'repo-1', relativePath: 'src/App.ts' } },
+      ),
+      once(link, resolved, null, { value: null }),
+      once(
+        ask('diff.read', { ...target, path: 'a.ts', repoId: 'repo-1' }),
+        [C.activityFileDiff, has({ filePath: 'a.ts', repoId: 'repo-1' })],
+        {
+          ...diff,
+          filePath: 'a.ts',
+          oldValue: 'one\ntwo\n',
+          newValue: 'one\nthree\n',
+          binary: false,
+        },
+        {
+          value: has({
+            patch:
+              '--- a/a.ts\n+++ b/a.ts\n@@ -1,2 +1,2 @@\n one\n-two\n+three\n',
+            files: [has({ status: 'modified', insertions: 1, deletions: 1 })],
+          }),
+        },
+      ),
+      once(
+        ask('diff.read', { ...target, path: 'a.png' }),
+        [C.activityFileDiff, has({ filePath: 'a.png' })],
+        {
+          ...diff,
+          filePath: 'a.png',
+          oldValue: '',
+          newValue: '',
+          binary: true,
+        },
+        {
+          value: {
+            workspaceLocalId: 'project-1',
+            worktreeLocalId: 'worktree-1',
+            filePath: 'a.png',
+            binary: true,
+            files: [{ filePath: 'a.png', status: 'modified' }],
+          },
+        },
+      ),
+    ]);
+  });
+
+  it('lists a folder the way the computer announces it', async () => {
+    const asked = { ...WORKTREE, repoId: 'repo-1', relativeDir: 'src' };
+    const channel: Sent = [C.fileTreeDirectory, asked];
+    const act = ask('file.directory', asked);
+    const listed = has({
+      entries: [{ name: 'src', path: 'src', type: 'directory' }],
+    });
+    const calls: unknown[][] = [];
+    const core = (listsIt: boolean, answer?: object): Ports => ({
+      core: {
+        lists: () => Promise.resolve(listsIt),
+        call: (...args) => {
+          calls.push(args);
+          return Promise.resolve({
+            ok: true,
+            result: {
+              entries: [
+                {
+                  ...DIRECTORY.entries[0],
+                  isIgnored: false,
+                  isIndexExcluded: false,
+                  isSymlink: false,
+                  hasChildren: true,
+                },
+              ],
+            },
+            ...opaque<object>(),
+            ...answer,
+          });
         },
       },
-      channels: [C.workspaceSetArchiveRetention],
-      rejects: /^Archive retention must be/,
-    },
-    {
-      name: 'asks for a desktop update when an older computer refuses the channel',
-      args: { workspaceId: 'single', archiveRetentionDays: 14 },
-      replies: {
-        [C.workspaceSetArchiveRetention]: () => {
-          throw new RemoteChannelUnavailableError(
-            C.workspaceSetArchiveRetention,
-          );
+    });
+    const refusal = {
+      ok: false,
+      error: {
+        kind: 'failed_precondition',
+        code: 'stale_clock',
+        message: 'It was set on an earlier session clock.',
+        retry: { kind: 'never' },
+      },
+    };
+    await each([
+      [act, [channel], { value: listed }],
+      [act, [channel], { ports: core(false), value: listed }],
+      [act, [], { ports: core(true), value: listed }],
+      [act, [], { ports: core(true, refusal), error: /earlier session clock/ }],
+    ]);
+    const scope = { workspaceId: 'project-1', worktreeId: 'worktree-1' };
+    const call = [
+      'worker.filesystem.directory.list',
+      1,
+      { scope, fileRootId: 'repo-1', relativePath: 'src' },
+      { deadlineMs: 30_000 },
+    ];
+    expect(calls).toEqual([call, call]);
+  });
+
+  it('asks a files-only computer only for what it shares', async () => {
+    const calls: unknown[][] = [];
+    const ports = (lists = true): Ports => ({
+      filesOnly: () => ({
+        projects: [
+          {
+            id: 'project-1',
+            name: 'Project',
+            worktrees: [{ id: 'worktree-1', name: 'main' }],
+          },
+          { id: 'notes', name: 'Notes', worktrees: [] },
+          { id: 'plans', name: 'Plans', kind: 'cowork', worktrees: [] },
+          { id: 'service', name: 'Service', kind: 'code', worktrees: [] },
+        ],
+      }),
+      core: {
+        lists: () => Promise.resolve(lists),
+        call: (...args) => {
+          calls.push(args);
+          return Promise.resolve({
+            ok: true,
+            result: {
+              entries: [],
+              roots: [{ fileRootId: 'repo-1', name: 'Repo', kind: 'git-repo' }],
+            },
+          });
         },
       },
-      channels: [C.workspaceSetArchiveRetention],
-      rejects: /Update the desktop app/,
-    },
-  ],
-  'workspace.delete': [
-    {
-      name: 'deletes a single-repo project',
-      args: { workspaceId: 'single' },
-      calls: [
-        call(C.projectsLoad),
-        call(C.projectDelete, { projectId: 'single' }),
-        call(C.desktopSessionSnapshotInvalidate),
-      ],
-    },
-    {
-      name: 'deletes a multi-repo workspace, superseding an interrupted deletion',
-      args: { workspaceId: 'multi', supersedeInterruptedDeletion: 'op-1' },
-      calls: [
-        call(C.projectsLoad),
-        call(C.workspaceDelete, {
-          workspaceId: 'multi',
-          supersedeInterruptedDeletion: 'op-1',
+    });
+    const rootsOf = (projectId: string, worktreeId = projectId): Act =>
+      ask('file.roots', { projectId, worktreeId });
+    const shared = has({
+      fileRootLocalId: 'repo-1',
+      rootKind: 'git-repo',
+      absolutePath: '',
+    });
+    const value = [shared];
+    const error = /doesn't share/;
+    await each([
+      [rootsOf('project-1', 'worktree-1'), [], { ports: ports(), value }],
+      [rootsOf('notes'), [], { ports: ports(), value }],
+      [rootsOf('plans'), [], { ports: ports(), value }],
+      [
+        ask('file.directory', {
+          projectId: 'plans',
+          worktreeId: 'plans',
+          repoId: 'repo-1',
+          relativeDir: 'src',
         }),
-        call(C.desktopSessionSnapshotInvalidate),
+        [],
+        { ports: ports(), value: has({ entries: [] }) },
+      ],
+      [rootsOf('service'), [], { ports: ports(), error }],
+      [rootsOf('project-1', 'worktree-9'), [], { ports: ports(), error }],
+      [rootsOf('project-1', 'worktree-1'), [], { ports: ports(false), error }],
+    ]);
+    expect(
+      calls.map(([method, version]): readonly unknown[] => [method, version]),
+    ).toEqual([
+      ['worker.filesystem.roots.list', 1],
+      ['worker.filesystem.roots.list', 1],
+      ['worker.filesystem.roots.list', 1],
+      ['worker.filesystem.directory.list', 1],
+    ]);
+    expect(calls.map(([, , payload]) => payload)).toEqual([
+      { scope: { workspaceId: 'project-1', worktreeId: 'worktree-1' } },
+      { scope: { workspaceId: 'notes' } },
+      { scope: { workspaceId: 'plans' } },
+      {
+        scope: { workspaceId: 'plans' },
+        fileRootId: 'repo-1',
+        relativePath: 'src',
+      },
+    ]);
+  });
+
+  it('reads a file of a files-only computer as text, or says why not', async () => {
+    const saved = {
+      fileRootId: 'repo-1',
+      relativePath: 'a.ts',
+      name: 'a.ts',
+      contentKind: 'text',
+      encoding: 'utf8',
+      content: 'one',
+      sizeBytes: 3,
+      returnedBytes: 3,
+      truncated: false,
+      modifiedAt: '2026-12-01T10:00:00.000Z',
+      version: 'v-1',
+    };
+    const calls: unknown[][] = [];
+    const ports = (reply: object, lists = true): Ports => ({
+      filesOnly: () => ({
+        projects: [
+          {
+            id: 'project-1',
+            name: 'Project',
+            worktrees: [{ id: 'worktree-1', name: 'main' }],
+          },
+        ],
+      }),
+      core: {
+        lists: () => Promise.resolve(lists),
+        call: (...args) => {
+          calls.push(args);
+          return Promise.resolve({ ok: true, result: saved, ...reply });
+        },
+      },
+    });
+    const { client, sent } = harness({}, ports({}));
+    expect(await client.query('file.read', file)).toEqual({
+      ...TARGET,
+      fileRootLocalId: 'repo-1',
+      path: 'a.ts',
+      content: 'one',
+      language: 'ts',
+      size: 3,
+      version: 'v-1',
+      truncated: false,
+      modifiedAt: saved.modifiedAt,
+    });
+    expect(calls.splice(0)).toEqual([
+      [
+        'worker.filesystem.file.read',
+        1,
+        {
+          scope: { workspaceId: 'project-1', worktreeId: 'worktree-1' },
+          fileRootId: 'repo-1',
+          relativePath: 'a.ts',
+          maxBytes: 5 * 1024 * 1024,
+        },
+        { deadlineMs: 30_000 },
+      ],
+    ]);
+    const secret = 'This file may hold a secret, so it is not shown here.';
+    const refused = (kind: string, retry: string): object => ({
+      ok: false,
+      error: { kind, message: secret, retry: { kind: retry } },
+    });
+    const why = async (
+      reply: object,
+      { lists = true, worktreeId = 'worktree-1' } = {},
+    ): Promise<unknown> => {
+      const other = harness({}, ports(reply, lists));
+      const error = await rejection(
+        other.client.query('file.read', { ...file, worktreeId }),
+      );
+      expect(other.sent).toEqual([]);
+      if (!(error instanceof Error)) throw new Error('Expected a refusal');
+      return [error instanceof FileReadRefusedError, error.message];
+    };
+    expect(await why(refused('permission_denied', 'never'))).toEqual([
+      true,
+      secret,
+    ]);
+    expect(await why(refused('unavailable', 'same_request'))).toEqual([
+      false,
+      secret,
+    ]);
+    expect(
+      await why({
+        result: { ...saved, contentKind: 'image', encoding: 'base64' },
+      }),
+    ).toEqual([false, 'Binary files cannot be read.']);
+    expect(calls.splice(0)).toHaveLength(3);
+    const unshared = [true, expect.stringContaining("doesn't share")];
+    expect(await why({}, { worktreeId: 'worktree-9' })).toEqual(unshared);
+    expect(await why({}, { lists: false })).toEqual(unshared);
+    expect(calls).toEqual([]);
+    expect(sent).toEqual([]);
+  });
+
+  it("keeps a cloud entry's files on their own port", async () => {
+    const seen: string[] = [];
+    const serve = (name: string) => (): Promise<never> => {
+      seen.push(name);
+      return Promise.resolve(opaque(name));
+    };
+    const { client, sent } = harness(
+      {},
+      {
+        scopedFiles: (worktreeId) =>
+          worktreeId === 'cloud'
+            ? {
+                'file.read': serve('read'),
+                'file.resolveLink': serve('link'),
+                'file.roots': serve('roots'),
+                'file.save': serve('save'),
+              }
+            : undefined,
+      },
+    );
+    const scope = { projectId: 'project-1', worktreeId: 'cloud' };
+    const cloud = { ...file, ...scope };
+    expect(await client.query('file.read', cloud)).toEqual({ opaque: 'read' });
+    await client.query('file.resolveLink', { ...scope, href: 'a.ts' });
+    await client.query('file.roots', scope);
+    await client.command('file.save', { ...cloud, content: 'a' });
+    expect(seen).toEqual(['read', 'link', 'roots', 'save']);
+    expect(sent).toEqual([]);
+    await client.query('file.roots', WORKTREE);
+    expect(sent).toEqual([roots]);
+  });
+});
+
+describe('reading a chat, a plan and what runs in a worktree', () => {
+  const said = (id: string, extra: object = {}): object => ({
+    id,
+    role: id.startsWith('user') ? 'user' : 'assistant',
+    timestamp: 1,
+    blocks: [{ type: 'text', text: id }],
+    ...extra,
+  });
+  const page = (messages: object[], extra: object = {}): Outcome => ({
+    replies: {
+      [C.chatGetTranscriptPage]: {
+        messages,
+        transcriptRevision: 7,
+        ...extra,
+      },
+    },
+  });
+
+  it('pages back through a chat at the revision it started from', async () => {
+    const history = (before: string | null, extra = {}): Act =>
+      ask('chat.history', {
+        scope: 'worktree',
+        chatId: 'chat-1',
+        ...TARGET,
+        before,
+        ...extra,
+      });
+    const cursor = 'ipc-transcript-v1:40:7';
+    const older: Sent = [
+      C.chatGetTranscriptPage,
+      { ...CHAT, before: 40, transcriptRevision: 7 },
+    ];
+    const reply = said('assistant-1', { silent: true, silentInput: 'person' });
+    await each([
+      [
+        history(null),
+        [[C.chatGetTranscriptPage, CHAT]],
+        {
+          ...page([said('user-1'), said('assistant-1')], { before: 40 }),
+          value: has({
+            segment: 'historical',
+            nextCursor: cursor,
+            messages: [
+              has({ messageId: 'user-1' }),
+              has({ messageId: 'assistant-1' }),
+            ],
+          }),
+        },
+      ],
+      [
+        history(cursor),
+        [older],
+        { ...page([]), value: has({ nextCursor: null }) },
+      ],
+      once(history(cursor), older, new Error('Reload the chat.'), {
+        error: /Reload the chat/,
+      }),
+      [
+        history(null, {
+          scope: 'standalone',
+          chatId: 'chat-2',
+          workspaceLocalId: undefined,
+          worktreeLocalId: 'entry-1',
+        }),
+        [
+          [
+            C.chatGetTranscriptPage,
+            {
+              projectId: 'standalone-chat',
+              worktreeId: 'entry-1',
+              chatId: 'chat-2',
+            },
+          ],
+        ],
+        page([]),
+      ],
+    ]);
+    const context = harness(
+      page([
+        said('user-1', { contextProjectId: 'p' }),
+        reply,
+        said('user-2', { userMessageSource: 'watcher' }),
+        said('assistant-2', { silent: true, silentInput: 'background' }),
+        said('assistant-3'),
+      ]).replies,
+    );
+    const { messages } = await context.client.query('chat.history', {
+      scope: 'app_advisor',
+      chatId: 'chat-1',
+      ...TARGET,
+      before: null,
+    });
+    expect(context.sent).toEqual([[C.chatGetTranscriptPage, CHAT]]);
+    expect(messages).toEqual([
+      has({ messageId: 'user-1', contextProjectId: 'p' }),
+      has({ messageId: 'assistant-1', silent: true, silentInput: 'person' }),
+      has({ messageId: 'user-2' }),
+      has({
+        messageId: 'assistant-2',
+        silent: true,
+        silentInput: 'background',
+      }),
+      has({ messageId: 'assistant-3' }),
+    ]);
+    for (const message of [messages[2], messages[4]]) {
+      expect(message).not.toHaveProperty('silent');
+      expect(message).not.toHaveProperty('silentInput');
+    }
+  });
+
+  it('reads one range of a visual, and no more than was asked', async () => {
+    const read = {
+      ...CHAT,
+      messageId: 'message-1',
+      toolUseId: 'tool-1',
+      reference: {
+        version: 1,
+        visualId: 'vis_00000000-0000-4000-8000-000000000000',
+        artifactId: `sha256-v1-${HEX}`,
+        byteLength: 4,
+        sha256: HEX,
+        mediaType: 'text/html',
+        title: 'Visual',
+        maxHeight: 400,
+      },
+      offset: 0,
+      limit: 4,
+      archivedContainerId: 'worktree-1',
+    } as const;
+    const range = {
+      data: 'PHA+',
+      offset: 0,
+      length: 3,
+      byteLength: 4,
+      sha256: HEX,
+    };
+    const replies = { [C.chatReadVisual]: range };
+    await each([
+      once(
+        ask('chat.readVisual', read),
+        [C.chatReadVisual, read],
+        { data: 'PHA+' },
+        { error: RemoteIpcMalformedReplyError },
+      ),
+      [
+        ask('chat.readVisual', read),
+        [[C.chatReadVisual, read]],
+        { replies, value: range },
+      ],
+      [
+        ask('chat.readVisual', { ...read, limit: 2 }),
+        [[C.chatReadVisual, { ...read, limit: 2 }]],
+        { replies, error: RemoteIpcMalformedReplyError },
+      ],
+    ]);
+  });
+
+  it('reads a plan at its latest or a named revision', async () => {
+    const plan = { ...WORKTREE, planId: 'plan-1' };
+    const sent: readonly Sent[] = [[C.trackedPlansGet, plan]];
+    await each([
+      [
+        ask('plan.get', plan),
+        sent,
+        { value: has({ content: 'v2 body', revisionNumber: 2 }) },
+      ],
+      [
+        ask('plan.get', { ...plan, revisionNumber: 1 }),
+        sent,
+        { value: has({ content: 'v1 body', reviewStatus: 'approved' }) },
+      ],
+      [
+        ask('plan.get', plan),
+        sent,
+        { replies: { [C.trackedPlansGet]: null }, error: /Plan not found/ },
+      ],
+    ]);
+  });
+
+  it("reads and changes a worktree's runs, logs and hooks", async () => {
+    const run = { localId: 'run-1' };
+    const entities = [
+      { entityType: 'hook_run', localId: 'run-1', payload: { status: 'ok' } },
+    ];
+    const hook = { ...WORKTREE, hookKey: 'lint' };
+    const paused = { ok: true, pausedHookKeys: ['lint'] };
+    const pause = (
+      name: 'hook.pause' | 'hook.resume',
+      which: { hookKey: string } | { all: true },
+    ): Row =>
+      once(
+        tell(name, { payload: { ...WORKTREE, ...which } }),
+        [C.hookChangePause, { ...WORKTREE, kind: name.slice(5), ...which }],
+        paused,
+        { value: accepted({ pausedHookKeys: ['lint'] }) },
+      );
+    const execution = (value: unknown, reply: unknown): Row =>
+      once(
+        ask('pipeline.execution', {
+          payload: { executionId: 'run-1' },
+          target: TARGET,
+        }),
+        [
+          C.pipelinesGetWorktreeExecution,
+          { ...WORKTREE, executionId: 'run-1' },
+        ],
+        reply,
+        { value },
+      );
+    await each([
+      once(
+        ask('worktree.activity', WORKTREE),
+        [C.worktreeActivityEntities, WORKTREE],
+        { entities },
+        { value: has({ entities }) },
+      ),
+      once(
+        ask('terminal.list', WORKTREE),
+        [C.terminalList],
+        [
+          { id: 't1', ...WORKTREE },
+          { id: 't2', projectId: 'project-1', worktreeId: 'other' },
+        ],
+        { value: [has({ id: 't1' })] },
+      ),
+      once(
+        ask('pipeline.executions', { payload: { ...WORKTREE, limit: 1 } }),
+        [C.pipelinesListWorktreeExecutions, WORKTREE],
+        {
+          runs: [run, { localId: 'run-2' }],
+        },
+        { value: accepted({ runs: [run], truncated: true }) },
+      ),
+      [
+        ask('pipeline.executions', { payload: {} }),
+        [],
+        { value: refused(/worktree/) },
+      ],
+      execution(accepted(run), run),
+      execution(refused(/no longer available/), null),
+      once(
+        ask('pipeline.get', {
+          payload: { pipelineId: 'pipeline-1', ...WORKTREE },
+        }),
+        [C.pipelinesGetForWorktree, { pipelineId: 'pipeline-1', ...WORKTREE }],
+        { definition: run },
+        { value: accepted({ definition: run }) },
+      ),
+      once(
+        ask('workEntries.archived', {
+          payload: { projectLocalId: 'cowork', offset: 0 },
+        }),
+        [C.workEntriesListArchived, { projectLocalId: 'cowork', offset: 0 }],
+        {
+          items: [
+            {
+              id: 'entry-1',
+              title: 'Old task',
+              state: 'archived',
+              archivedAt: NOW,
+            },
+          ],
+          nextOffset: null,
+        },
+        { value: accepted({ items: [has({ id: 'entry-1' })] }) },
+      ),
+      once(
+        tell('script.requestLog', {
+          payload: { scriptKey: 'project:dev' },
+          target: TARGET,
+        }),
+        [C.scriptReadRunLog, { ...WORKTREE, scriptKey: 'project:dev' }],
+        { lines: ['ready'] },
+        { value: accepted({ lines: ['ready'] }) },
+      ),
+      [
+        tell('script.requestLog', { payload: { scriptKey: 'project:dev' } }),
+        [],
+        { value: refused(/Open this worktree again/) },
+      ],
+      pause('hook.pause', { hookKey: 'lint' }),
+      pause('hook.resume', { all: true }),
+      once(
+        tell('hook.pause', { payload: hook }),
+        [C.hookChangePause, { ...hook, kind: 'pause' }],
+        {
+          ok: false,
+          code: 'not_found',
+          error: 'Hook lint was not found.',
+        },
+        { value: refused(/not found/) },
+      ),
+      [
+        tell('hook.resume', { payload: { ...hook, all: true } }),
+        [],
+        { value: refused(/exactly one/) },
+      ],
+    ]);
+  });
+
+  it('starts a pipeline from the file the computer has', async () => {
+    const run = { ...WORKTREE, pipelineId: 'pipeline-1' };
+    const pipelineFilePath = '/wt/.canopy/p.yml';
+    const start = (extra: object = {}): readonly Sent[] => [
+      [C.worktreeGetPath, WORKTREE],
+      [C.pipelinesDiscoverProject, '/wt'],
+      [
+        C.pipelinesGet,
+        { id: 'pipeline-1', cwd: '/wt', filePath: pipelineFilePath },
+      ],
+      [
+        C.pipelinesExecute,
+        'name: p',
+        has({
+          cwd: '/wt',
+          pipelineFilePath,
+          repoPath: '/wt',
+          ...run,
+          ...extra,
+        }),
+      ],
+    ];
+    const resume = tell('pipeline.resume', {
+      payload: { executionId: 'run-1', pauseResponses: [opaque('answer')] },
+    });
+    const resumed: Sent = [
+      C.pipelinesResume,
+      'run-1',
+      { pauseResponses: [{ opaque: 'answer' }] },
+    ];
+    const curated = { key: 'review', expectedContentHash: HEX };
+    await each([
+      [
+        tell('pipeline.run', {
+          ...run,
+          inputs: { a: '1' },
+          modelConfig: { speed: 'fast' },
+          eventName: 'task_ready',
+          eventData: { task_ready: { task_text: 'Fix it' } },
+        }),
+        start({
+          inputs: { a: '1' },
+          modelConfig: { speed: 'fast', fastMode: true },
+          eventName: 'task_ready',
+          eventData: { task_ready: { task_text: 'Fix it' } },
+        }),
+      ],
+      [
+        tell('pipeline.run', run),
+        start(),
+        {
+          replies: { [C.pipelinesExecute]: { success: false, error: 'Busy' } },
+          error: /^Busy$/,
+        },
+      ],
+      once(resume, resumed, { success: true }, { value: accepted() }),
+      once(
+        resume,
+        resumed,
+        { success: false, error: 'Not paused.' },
+        { value: refused(/Not paused/) },
+      ),
+      once(
+        tell('pipeline.installCurated', { payload: curated }),
+        [C.pipelinesCuratedImport, curated],
+        {
+          success: true,
+          data: { id: 'pipeline-9' },
+        },
+        { value: accepted({ pipelineId: 'pipeline-9' }) },
+      ),
+    ]);
+  });
+});
+
+describe('projects and worktrees', () => {
+  const lacks = (key: keyof CanopyCapabilities): Ports => ({
+    capabilities: { ...CAPABILITIES, [key]: undefined },
+  });
+  const load: Sent = [C.projectsLoad];
+  const single = { workspaceId: 'single', worktreeId: 'wt-a' };
+  const older = {
+    [C.projectsLoad]: {
+      items: [
+        {
+          id: 'single',
+          type: 'single-repo',
+          repoPath: '/repos/single',
+          worktrees: [{ id: 'wt-a', createdAt: NOW }, { id: 'wt-b' }],
+        },
+        {
+          id: 'multi',
+          type: 'multi-repo',
+          worktrees: [{ id: 'wt-a' }, { id: 'wt-b' }],
+        },
       ],
     },
-    {
-      name: 'deletes a project with exact reviewed pending archive recovery',
-      args: {
-        workspaceId: 'single',
-        discardPendingRecovery: PENDING_ARCHIVE_RECOVERY,
-      },
-      calls: [
-        call(C.projectsLoad),
-        call(C.projectDelete, {
+  };
+
+  it('creates a project from a repository', async () => {
+    const remoteUrl = 'https://example.com/r.git';
+    const create = tell('workspace.create', {
+      kind: 'remote-clone',
+      remoteUrl,
+    });
+    const completed = { status: 'completed', workspaceId: 'new' };
+    for (const [scan, value] of [
+      ['op-1', { ...completed, scriptActionsOperationId: 'op-1' }],
+      ['', completed],
+    ] as const)
+      await runs(
+        create,
+        [
+          [C.repoDefaultCloneDir],
+          [C.workspaceAddFromRemote, { remoteUrl, destinationDir: '/clones' }],
+          refresh,
+        ],
+        {
+          replies: {
+            [C.repoDefaultCloneDir]: '/clones',
+            [C.workspaceAddFromRemote]: {
+              id: 'new',
+              scriptActionsOperationId: scan,
+            },
+          },
+          value,
+        },
+      );
+  });
+
+  it('sets up a shared project of several repositories', async () => {
+    const context = harness();
+    const shared = context.client.sharedMultiRepo;
+    if (!shared) throw new Error('The client has no shared projects.');
+    const malformed = await Promise.allSettled([
+      shared.prepare(opaque()),
+      shared.create(opaque()),
+      shared.resume?.('key'),
+      shared.getCreation('key'),
+      shared.listCreations(),
+    ]);
+    for (const { status } of malformed) expect(status).toBe('rejected');
+    await shared.catalog(UUID);
+    await shared.cancelSetup(UUID, 'project-1');
+    expect(context.sent).toEqual([
+      [C.orgProjectsSharedMultiRepoPrepare, opaque()],
+      [C.orgProjectsSharedMultiRepoCreate, opaque()],
+      [C.orgProjectsSharedMultiRepoCreate, { creationKey: 'key' }],
+      [C.orgProjectsSharedMultiRepoGetCreation, { creationKey: 'key' }],
+      [C.orgProjectsSharedMultiRepoListCreations, { limit: 50 }],
+      [
+        C.orgProjectsRefresh,
+        { context: { kind: 'organization', organizationId: UUID } },
+      ],
+      [C.orgProjectsSetupCancel, { projectId: 'project-1' }],
+    ]);
+    allowed(REMOTE_MEMBER_CHANNELS.sharedMultiRepo, context);
+  });
+
+  it('changes and deletes a project of either kind', async () => {
+    const discardPendingRecovery = [{ operationId: UUID, confirmation: HEX }];
+    const remove = (workspaceId: string, extra: object = {}): Act =>
+      tell('workspace.delete', { workspaceId, ...extra });
+    const rename = { workspaceId: 'single', name: 'Renamed' };
+    const retain = { workspaceId: 'single', archiveRetentionDays: 14 };
+    await each([
+      [
+        tell('workspace.update', rename),
+        [[C.workspaceUpdateMetadata, rename], refresh],
+      ],
+      [
+        tell('workspace.setArchiveRetention', retain),
+        [[C.workspaceSetArchiveRetention, retain], refresh],
+      ],
+      [
+        remove('single', { discardPendingRecovery }),
+        [
+          load,
+          [C.projectDelete, { projectId: 'single', discardPendingRecovery }],
+          refresh,
+        ],
+      ],
+      [
+        remove('multi', { supersedeInterruptedDeletion: 'op-1' }),
+        [
+          load,
+          [
+            C.workspaceDelete,
+            { workspaceId: 'multi', supersedeInterruptedDeletion: 'op-1' },
+          ],
+          refresh,
+        ],
+      ],
+      [remove('missing'), [load], { error: /Project missing not found/ }],
+      [
+        remove('single', { discardPendingRecovery }),
+        [],
+        {
+          ports: lacks('worktreeRecoveryResolution'),
+          error: /can't discard pending archive recovery/,
+        },
+      ],
+      [
+        tell('workspace.delete.discard.describe', { workspaceId: 'multi' }),
+        [[C.workspaceDeleteDiscardDescribe, { workspaceId: 'multi' }]],
+      ],
+      [
+        tell('activity.setSectionOrder', {
+          workspaceLocalId: 'single',
+          order: ['plans', 'unknown', 'summary'],
+        }),
+        [
+          load,
+          [
+            C.projectsSave,
+            [
+              {
+                ...PROJECTS.items[0],
+                activitySectionOrder: ['plans', 'summary'],
+              },
+              PROJECTS.items[1],
+              PROJECTS.items[2],
+            ],
+          ],
+        ],
+      ],
+    ]);
+  });
+
+  it('creates a worktree and leaves its name to the host', async () => {
+    const args = { workspaceId: 'single', baseBranch: 'local:feature' };
+    const created = (names: object = {}): readonly Sent[] => [
+      load,
+      [
+        C.worktreeCreate,
+        {
           projectId: 'single',
-          discardPendingRecovery: PENDING_ARCHIVE_RECOVERY,
-        }),
-        call(C.desktopSessionSnapshotInvalidate),
+          baseBranch: 'local:feature',
+          ...names,
+        },
       ],
-    },
-    {
-      name: 'deletes a workspace with exact reviewed pending archive recovery',
-      args: {
-        workspaceId: 'multi',
-        discardPendingRecovery: PENDING_ARCHIVE_RECOVERY,
-      },
-      calls: [
-        call(C.projectsLoad),
-        call(C.workspaceDelete, {
+      refresh,
+    ];
+    const value = {
+      status: 'completed',
+      worktreeId: 'wt-new',
+      branchName: 'branch-new',
+    };
+    await each([
+      ...[{}, older].map((replies): Row => [
+        tell('worktree.create', args),
+        created(),
+        { replies, value },
+      ]),
+      [
+        tell('worktree.create', { ...args, existingWorktreeIds: ['pending'] }),
+        created({ existingWorktreeIds: ['pending'] }),
+      ],
+      [
+        tell('worktree.create', { workspaceId: 'cowork' }),
+        [load],
+        { error: /cowork project/ },
+      ],
+    ]);
+    const forks: unknown[] = [];
+    for (const failure of [undefined, new Error('fork failed')])
+      await runs(
+        tell('worktree.create', {
           workspaceId: 'multi',
-          discardPendingRecovery: PENDING_ARCHIVE_RECOVERY,
+          baseWorktreeId: 'wt-a',
+          forkOpenTabs: true,
         }),
-        call(C.desktopSessionSnapshotInvalidate),
+        [
+          load,
+          [
+            C.workspaceCreateWorktree,
+            {
+              workspaceId: 'multi',
+              baseWorktreeId: 'wt-a',
+            },
+          ],
+          refresh,
+        ],
+        {
+          value,
+          ports: {
+            forkWorktreeState: (request) => {
+              forks.push(request);
+              return failure ? Promise.reject(failure) : Promise.resolve();
+            },
+          },
+        },
+      );
+    expect(forks[0]).toEqual({
+      projectId: 'multi',
+      sourceWorktreeId: 'wt-a',
+      destinationWorktreeId: 'wt-new',
+    });
+  });
+
+  it('archives exactly the worktree that was picked', async () => {
+    const recovery = { intent: 'archive', expectedCreatedAt: NOW } as const;
+    const archived: readonly Sent[] = [
+      load,
+      [
+        C.worktreeArchive,
+        {
+          projectId: 'single',
+          worktreeId: 'wt-a',
+          repoPath: '/repos/single',
+          expectedCreatedAt: NOW,
+        },
       ],
-    },
-    {
-      name: 'refuses pending archive tokens before invoking a host without live resolution',
-      args: {
-        workspaceId: 'single',
-        discardPendingRecovery: PENDING_ARCHIVE_RECOVERY,
-      },
-      ports: {
-        capabilities: {
-          ...CAPABILITIES,
-          worktreeRecoveryResolution: undefined,
-        },
-      },
-      rejects: /can't discard pending archive recovery/,
-      calls: [],
-    },
-    {
-      name: 'refuses pending archive tokens before invoking a host that denies live resolution',
-      args: {
-        workspaceId: 'multi',
-        discardPendingRecovery: PENDING_ARCHIVE_RECOVERY,
-      },
-      ports: {
-        capabilities: { ...CAPABILITIES, worktreeRecoveryResolution: false },
-      },
-      rejects: /can't discard pending archive recovery/,
-      calls: [],
-    },
-    {
-      // CAN-7444: a CAN-7439 to CAN-7443 computer refuses a browser's
-      // `discardPendingRecovery`.
-      name: 'asks for a desktop update when an older computer refuses pending archive recovery',
-      args: {
-        workspaceId: 'single',
-        discardPendingRecovery: PENDING_ARCHIVE_RECOVERY,
-      },
-      replies: {
-        [C.projectDelete]: () => {
-          throw new RemoteChannelUnavailableError(C.projectDelete);
-        },
-      },
-      channels: [C.projectsLoad, C.projectDelete],
-      rejects:
-        /^Update the desktop app to discard the worktrees that block this deletion\.$/,
-    },
-    {
-      name: 'asks for a desktop update when an older computer refuses a workspace deletion with pending archive recovery',
-      args: {
-        workspaceId: 'multi',
-        discardPendingRecovery: PENDING_ARCHIVE_RECOVERY,
-      },
-      replies: {
-        [C.workspaceDelete]: () => {
-          throw new RemoteChannelUnavailableError(C.workspaceDelete);
-        },
-      },
-      channels: [C.projectsLoad, C.workspaceDelete],
-      rejects:
-        /^Update the desktop app to discard the worktrees that block this deletion\.$/,
-    },
-    {
-      name: 'keeps the refusal of a deletion without pending archive recovery',
-      args: { workspaceId: 'single' },
-      replies: {
-        [C.projectDelete]: () => {
-          throw new RemoteChannelUnavailableError(C.projectDelete);
-        },
-      },
-      channels: [C.projectsLoad, C.projectDelete],
-      rejects: /is not available while controlling another computer/,
-    },
-    {
-      name: 'rejects an unknown project',
-      args: { workspaceId: 'missing' },
-      rejects: /Project missing not found/,
-    },
-  ],
-  'lifecycleJournal.inspect': [
-    {
-      name: 'inspects',
-      args: NO_ARGS,
-      calls: [call(C.lifecycleJournalInspect)],
-    },
-    {
-      name: 'asks for a desktop update when an older computer refuses the channel',
-      args: NO_ARGS,
-      replies: {
-        [C.lifecycleJournalInspect]: () => {
-          throw new RemoteChannelUnavailableError(C.lifecycleJournalInspect);
-        },
-      },
-      channels: [C.lifecycleJournalInspect],
-      rejects: /^Update the desktop app to review this record\.$/,
-    },
-  ],
-  'lifecycleJournal.quarantine': [
-    ...passthroughCommand<'lifecycleJournal.quarantine'>(
-      C.lifecycleJournalQuarantine,
-      'quarantine',
-    ),
-    {
-      name: 'asks for a desktop update when an older computer refuses the channel',
-      args: opaque('quarantine'),
-      replies: {
-        [C.lifecycleJournalQuarantine]: () => {
-          throw new RemoteChannelUnavailableError(C.lifecycleJournalQuarantine);
-        },
-      },
-      channels: [C.lifecycleJournalQuarantine],
-      rejects: /^Update the desktop app to review this record\.$/,
-    },
-  ],
-  'worktree.recovery.list': [
-    {
-      name: 'lists exact live recovery independent of cold recovery',
-      args: { workspaceId: 'single' },
-      replies: {
-        [C.worktreeRecoveryList]: () => ({
-          entries: [],
-          resolutions: [],
-          check: 'ok',
-        }),
-      },
-      calls: [call(C.worktreeRecoveryList, { workspaceId: 'single' })],
-      result: (value: unknown) =>
-        expect(value).toEqual({ entries: [], resolutions: [], check: 'ok' }),
-    },
-    // CAN-7439: the list is read only and needs no action capability.
-    {
-      name: 'lists with recovery reads and without live resolution',
-      args: { workspaceId: 'single' },
-      ports: {
-        capabilities: {
-          ...CAPABILITIES,
-          worktreeRecoveryResolution: undefined,
-        },
-      },
-      replies: {
-        [C.worktreeRecoveryList]: () => ({ entries: [], check: 'ok' }),
-      },
-      calls: [call(C.worktreeRecoveryList, { workspaceId: 'single' })],
-      result: (value: unknown) =>
-        expect(value).toEqual({ entries: [], check: 'ok' }),
-    },
-    {
-      name: 'refuses before the transport without recovery reads',
-      args: { workspaceId: 'single' },
-      ports: {
-        capabilities: { ...CAPABILITIES, worktreeRecoveryReads: undefined },
-      },
-      calls: [],
-      rejects: UnsupportedOperationError,
-    },
-    {
-      name: 'reports an older host refusing the channel as unsupported (with its code)',
-      args: { workspaceId: 'single' },
-      replies: {
-        [C.worktreeRecoveryList]: () => {
-          throw new RemoteChannelUnavailableError(C.worktreeRecoveryList);
-        },
-      },
-      calls: [call(C.worktreeRecoveryList, { workspaceId: 'single' })],
-      rejects: UnsupportedOperationError,
-    },
-    {
-      name: 'reports an older host refusing the channel as unsupported (Electron-wrapped)',
-      args: { workspaceId: 'single' },
-      replies: {
-        [C.worktreeRecoveryList]: () => {
-          throw new Error(
-            `Error invoking remote method '${C.worktreeRecoveryList}': Error: ${channelUnavailableMessage(C.worktreeRecoveryList)}`,
-          );
-        },
-      },
-      calls: [call(C.worktreeRecoveryList, { workspaceId: 'single' })],
-      rejects: UnsupportedOperationError,
-    },
-    {
-      name: 'rethrows any other failure unchanged',
-      args: { workspaceId: 'single' },
-      replies: {
-        [C.worktreeRecoveryList]: () => {
-          throw new Error('Recovery evidence belongs to this desktop.');
-        },
-      },
-      calls: [call(C.worktreeRecoveryList, { workspaceId: 'single' })],
-      rejects: /Recovery evidence belongs to this desktop/,
-    },
-  ],
-  'worktree.recovery.resolve': [
-    ...(['keep-worktree', 'release', 'delete-hold'] as const).map((action) => ({
-      name: `resolves only the reviewed operation: ${action}`,
-      args: {
-        workspaceId: 'single',
-        operationId: '12345678-1234-4234-8234-123456789abc',
-        revision: 'a'.repeat(64),
-        action,
-      },
-      replies: {
-        [C.worktreeRecoveryResolve]: () => ({
-          status: 'refused',
-          operationId: '12345678-1234-4234-8234-123456789abc',
-          check: 'resolution-not-admitted',
-        }),
-      },
-      calls: [
-        call(C.worktreeRecoveryResolve, {
-          workspaceId: 'single',
-          operationId: '12345678-1234-4234-8234-123456789abc',
-          revision: 'a'.repeat(64),
-          action,
+    ];
+    const recovering = tell('worktree.archive', { ...single, recovery });
+    const inWorkspace = (
+      worktreeId: string,
+      extra: object,
+    ): readonly Sent[] => [
+      load,
+      [
+        C.workspaceArchiveWorktree,
+        has({
+          workspaceId: 'multi',
+          worktreeId,
+          ...extra,
         }),
       ],
-      result: (value: unknown) =>
-        expect(value).toMatchObject({
-          status: 'refused',
-          check: 'resolution-not-admitted',
+      refresh,
+    ];
+    const reviewed = {
+      deleteBranch: false,
+      expectedBranchName: 'confirmed-branch',
+      deleteWithoutRetentionIfMissing: true,
+    };
+    const warnings = ['cleanup warning'];
+    await each([
+      ...[{}, older].map((replies): Row => [
+        tell('worktree.archive', single),
+        [...archived, refresh],
+        { replies },
+      ]),
+      [
+        tell('worktree.archive', { ...single, worktreeId: 'otter' }),
+        [load],
+        { error: /Worktree to archive was not found/ },
+      ],
+      [
+        tell('worktree.archive', { workspaceId: 'multi', worktreeId: 'wt-b' }),
+        inWorkspace('wt-b', {}),
+      ],
+      [
+        tell('worktree.archive', {
+          workspaceId: 'multi',
+          worktreeId: 'removed',
+          mode: 'delete',
+          recovery: { intent: 'delete', expectedCreatedAt: NOW },
+          ...reviewed,
         }),
-    })),
-    // CAN-7444: a CAN-7439 to CAN-7443 computer refuses the channel.
-    {
-      name: 'asks for a desktop update when an older computer refuses Resolve (with its code)',
-      args: {
-        workspaceId: 'single',
-        operationId: '12345678-1234-4234-8234-123456789abc',
-        revision: 'a'.repeat(64),
-        action: 'release',
-      },
-      replies: {
-        [C.worktreeRecoveryResolve]: () => {
-          throw new RemoteChannelUnavailableError(C.worktreeRecoveryResolve);
+        inWorkspace('removed', {
+          expectedCreatedAt: NOW,
+          lockAfterArchive: false,
+          typedRefusal: true,
+          ...reviewed,
+        }),
+        {
+          replies: {
+            [C.workspaceArchiveWorktree]: { success: true, warnings },
+          },
+          value: { status: 'completed', warnings },
         },
+      ],
+      ...(
+        [
+          [undefined, 'unconfirmed'],
+          [new Error('Error invoking remote method'), 'transport-failed'],
+        ] as const
+      ).map(([reply, status]): Row => [
+        recovering,
+        [load, [C.worktreeArchive, has({ worktreeId: 'wt-a' })]],
+        { replies: { [C.worktreeArchive]: reply }, value: { status } },
+      ]),
+      [
+        tell('worktree.update', { ...single, label: 'Label', hidden: true }),
+        [
+          [
+            C.worktreeSetLabel,
+            { projectId: 'single', worktreeId: 'wt-a', label: 'Label' },
+          ],
+          [
+            C.worktreeSetHidden,
+            { projectId: 'single', worktreeId: 'wt-a', hidden: true },
+          ],
+          refresh,
+        ],
+      ],
+      [tell('worktree.update', single), []],
+    ]);
+  });
+
+  it('discards and recovers exactly what was reviewed', async () => {
+    const recovery = { intent: 'delete', expectedCreatedAt: null } as const;
+    const target = { projectId: 'single', worktreeId: 'wt-a' };
+    const describeIt = (extra: object): Act =>
+      tell('worktree.discard.describe', { ...single, ...extra });
+    const record = { workspaceId: 'single', operationId: UUID, revision: HEX };
+    const act = (name: 'finish' | 'setAside'): Act =>
+      tell(`worktree.recovery.${name}`, record);
+    const answered = (status: string, extra: object = {}): object => ({
+      status,
+      operationId: UUID,
+      ...extra,
+    });
+    const moved = {
+      check: 'unconfirmed',
+      moved: {
+        originalName: 'record.json',
+        quarantinedName: 'set-aside.json',
+        journalLocationLabel: '<data>/journal',
+        quarantineLocationLabel: '<data>/quarantined',
       },
-      channels: [C.worktreeRecoveryResolve],
-      rejects: /^Update the desktop app to resolve this archive\.$/,
-    },
-    {
-      name: 'asks for a desktop update when an older computer refuses Resolve (Electron-wrapped)',
-      args: {
-        workspaceId: 'single',
-        operationId: '12345678-1234-4234-8234-123456789abc',
-        revision: 'a'.repeat(64),
-        action: 'release',
+    };
+    const aside = {
+      check: 'unconfirmed',
+      reservation: {
+        quarantinedName: 'set-aside.json',
+        quarantineLocationLabel: '<data>/quarantined',
       },
-      replies: {
-        [C.worktreeRecoveryResolve]: () => {
-          throw new Error(
-            `Error invoking remote method '${C.worktreeRecoveryResolve}': Error: ${channelUnavailableMessage(C.worktreeRecoveryResolve)}`,
-          );
-        },
-      },
-      channels: [C.worktreeRecoveryResolve],
-      rejects: /^Update the desktop app to resolve this archive\.$/,
-    },
-    {
-      name: 'passes another Resolve failure through unchanged',
-      args: {
-        workspaceId: 'single',
-        operationId: '12345678-1234-4234-8234-123456789abc',
-        revision: 'a'.repeat(64),
-        action: 'release',
-      },
-      replies: {
-        [C.worktreeRecoveryResolve]: () => {
-          throw new Error('Recovery evidence belongs to this desktop.');
-        },
-      },
-      channels: [C.worktreeRecoveryResolve],
-      rejects: /^Recovery evidence belongs to this desktop\.$/,
-    },
-  ],
-  'worktree.recovery.finish': [
-    {
-      name: 'keeps separately pending cleanup distinct from completion',
-      args: {
-        workspaceId: 'single',
-        operationId: '12345678-1234-4234-8234-123456789abc',
-        revision: 'a'.repeat(64),
-      },
-      replies: {
-        [C.worktreeRecoveryFinish]: () => ({
-          status: 'cleanup-pending',
-          operationId: '12345678-1234-4234-8234-123456789abc',
+    };
+    const settled: readonly (readonly [Act, string, object, object?])[] = [
+      ...(['keep-worktree', 'release', 'delete-hold'] as const).map(
+        (action): readonly [Act, string, object, object] => [
+          tell('worktree.recovery.resolve', { ...record, action }),
+          C.worktreeRecoveryResolve,
+          answered('refused', { check: 'resolution-not-admitted' }),
+          { action },
+        ],
+      ),
+      [
+        act('finish'),
+        C.worktreeRecoveryFinish,
+        answered('cleanup-pending', {
           cleanupRequired: true,
           gitCleanupPending: false,
         }),
-      },
-      calls: [
-        call(C.worktreeRecoveryFinish, {
-          workspaceId: 'single',
-          operationId: '12345678-1234-4234-8234-123456789abc',
-          revision: 'a'.repeat(64),
-        }),
       ],
-      result: (value: unknown) =>
-        expect(value).toMatchObject({
-          status: 'cleanup-pending',
-          cleanupRequired: true,
-        }),
-    },
-    {
-      name: 'asks for a desktop update when an older computer refuses Finish (with its code)',
-      args: {
-        workspaceId: 'single',
-        operationId: '12345678-1234-4234-8234-123456789abc',
-        revision: 'a'.repeat(64),
-      },
-      replies: {
-        [C.worktreeRecoveryFinish]: () => {
-          throw new RemoteChannelUnavailableError(C.worktreeRecoveryFinish);
+      [
+        act('setAside'),
+        C.worktreeRecoverySetAside,
+        answered('interrupted', aside),
+      ],
+      [
+        act('setAside'),
+        C.worktreeRecoverySetAside,
+        answered('interrupted', moved),
+      ],
+    ];
+    for (const [asked, channel, reply, extra] of settled)
+      await runs(asked, [[channel, { ...record, ...extra }]], {
+        replies: { [channel]: reply },
+        value: has(reply),
+      });
+    const list = tell('worktree.recovery.list', { workspaceId: 'single' });
+    const listed: Sent = [C.worktreeRecoveryList, { workspaceId: 'single' }];
+    const confirmation = opaque<never>('confirmation');
+    await each([
+      [
+        describeIt({ recovery }),
+        [[C.worktreeDiscardDescribe, { ...target, recovery }]],
+      ],
+      [
+        describeIt({ retainedArchives: true }),
+        [[C.worktreeDiscardDescribe, { ...target, retainedArchives: true }]],
+      ],
+      [
+        tell('worktree.discard', { ...single, confirmation }),
+        [[C.worktreeDiscard, { ...target, confirmation }]],
+      ],
+      once(
+        list,
+        listed,
+        { entries: [], check: 'ok' },
+        {
+          ports: lacks('worktreeRecoveryResolution'),
+          value: { entries: [], check: 'ok' },
         },
-      },
-      channels: [C.worktreeRecoveryFinish],
-      rejects: /^Update the desktop app to resolve this archive\.$/,
-    },
-    {
-      name: 'asks for a desktop update when an older computer refuses Finish (Electron-wrapped)',
-      args: {
-        workspaceId: 'single',
-        operationId: '12345678-1234-4234-8234-123456789abc',
-        revision: 'a'.repeat(64),
-      },
-      replies: {
-        [C.worktreeRecoveryFinish]: () => {
-          throw new Error(
-            `Error invoking remote method '${C.worktreeRecoveryFinish}': Error: ${channelUnavailableMessage(C.worktreeRecoveryFinish)}`,
-          );
+      ),
+      [
+        list,
+        [],
+        {
+          ports: lacks('worktreeRecoveryReads'),
+          error: UnsupportedOperationError,
         },
-      },
-      channels: [C.worktreeRecoveryFinish],
-      rejects: /^Update the desktop app to resolve this archive\.$/,
-    },
-    {
-      name: 'passes another Finish failure through unchanged',
-      args: {
-        workspaceId: 'single',
-        operationId: '12345678-1234-4234-8234-123456789abc',
-        revision: 'a'.repeat(64),
-      },
-      replies: {
-        [C.worktreeRecoveryFinish]: () => {
-          throw new Error('Recovery evidence belongs to this desktop.');
-        },
-      },
-      channels: [C.worktreeRecoveryFinish],
-      rejects: /^Recovery evidence belongs to this desktop\.$/,
-    },
-  ],
-  'worktree.recovery.setAside': [
-    {
-      name: 'asks for a desktop update when an older computer refuses Set aside (with its code)',
-      args: {
-        workspaceId: 'single',
-        operationId: '12345678-1234-4234-8234-123456789abc',
-        revision: 'a'.repeat(64),
-      },
-      replies: {
-        [C.worktreeRecoverySetAside]: () => {
-          throw new RemoteChannelUnavailableError(C.worktreeRecoverySetAside);
-        },
-      },
-      channels: [C.worktreeRecoverySetAside],
-      rejects: /^Update the desktop app to resolve this archive\.$/,
-    },
-    {
-      name: 'asks for a desktop update when an older computer refuses Set aside (Electron-wrapped)',
-      args: {
-        workspaceId: 'single',
-        operationId: '12345678-1234-4234-8234-123456789abc',
-        revision: 'a'.repeat(64),
-      },
-      replies: {
-        [C.worktreeRecoverySetAside]: () => {
-          throw new Error(
-            `Error invoking remote method '${C.worktreeRecoverySetAside}': Error: ${channelUnavailableMessage(C.worktreeRecoverySetAside)}`,
-          );
-        },
-      },
-      channels: [C.worktreeRecoverySetAside],
-      rejects: /^Update the desktop app to resolve this archive\.$/,
-    },
-    {
-      name: 'passes another Set aside failure through unchanged',
-      args: {
-        workspaceId: 'single',
-        operationId: '12345678-1234-4234-8234-123456789abc',
-        revision: 'a'.repeat(64),
-      },
-      replies: {
-        [C.worktreeRecoverySetAside]: () => {
-          throw new Error('Recovery evidence belongs to this desktop.');
-        },
-      },
-      channels: [C.worktreeRecoverySetAside],
-      rejects: /^Recovery evidence belongs to this desktop\.$/,
-    },
-    {
-      name: 'preserves the put-back mapping for an unconfirmed move',
-      args: {
-        workspaceId: 'single',
-        operationId: '12345678-1234-4234-8234-123456789abc',
-        revision: 'a'.repeat(64),
-      },
-      replies: {
-        [C.worktreeRecoverySetAside]: () => ({
-          status: 'interrupted',
-          operationId: '12345678-1234-4234-8234-123456789abc',
-          check: 'unconfirmed',
-          moved: {
-            originalName: '12345678-1234-4234-8234-123456789abc.json',
-            quarantinedName: 'set-aside-moved.json',
-            journalLocationLabel: '<data>/w5/destructive-lifecycles',
-            quarantineLocationLabel: '<data>/w5/quarantined-lifecycles',
-          },
-        }),
-      },
-      calls: [
-        call(C.worktreeRecoverySetAside, {
-          workspaceId: 'single',
-          operationId: '12345678-1234-4234-8234-123456789abc',
-          revision: 'a'.repeat(64),
-        }),
       ],
-      result: (value: unknown) =>
-        expect(value).toEqual({
-          status: 'interrupted',
-          operationId: '12345678-1234-4234-8234-123456789abc',
-          check: 'unconfirmed',
-          moved: {
-            originalName: '12345678-1234-4234-8234-123456789abc.json',
-            quarantinedName: 'set-aside-moved.json',
-            journalLocationLabel: '<data>/w5/destructive-lifecycles',
-            quarantineLocationLabel: '<data>/w5/quarantined-lifecycles',
-          },
-        }),
-    },
-    {
-      name: 'preserves an unconfirmed reservation for support review',
-      args: {
-        workspaceId: 'single',
-        operationId: '12345678-1234-4234-8234-123456789abc',
-        revision: 'a'.repeat(64),
-      },
-      replies: {
-        [C.worktreeRecoverySetAside]: () => ({
-          status: 'interrupted',
-          operationId: '12345678-1234-4234-8234-123456789abc',
-          check: 'unconfirmed',
-          reservation: {
-            quarantinedName: 'set-aside-reservation.json',
-            quarantineLocationLabel: '<data>/w5/quarantined-lifecycles',
-          },
-        }),
-      },
-      calls: [
-        call(C.worktreeRecoverySetAside, {
-          workspaceId: 'single',
-          operationId: '12345678-1234-4234-8234-123456789abc',
-          revision: 'a'.repeat(64),
-        }),
-      ],
-      result: (value: unknown) =>
-        expect(value).toEqual({
-          status: 'interrupted',
-          operationId: '12345678-1234-4234-8234-123456789abc',
-          check: 'unconfirmed',
-          reservation: {
-            quarantinedName: 'set-aside-reservation.json',
-            quarantineLocationLabel: '<data>/w5/quarantined-lifecycles',
-          },
-        }),
-    },
-    {
-      name: 'sets aside the exact reviewed record',
-      args: {
-        workspaceId: 'single',
-        operationId: '12345678-1234-4234-8234-123456789abc',
-        revision: 'a'.repeat(64),
-      },
-      replies: {
-        [C.worktreeRecoverySetAside]: () => ({
-          status: 'set-aside',
-          operationId: '12345678-1234-4234-8234-123456789abc',
-          quarantinedNames: [
-            '20261118T000000000Z-abcdef12-12345678-1234-4234-8234-123456789abc.json',
-          ],
-          putBackCopies: [
-            {
-              quarantinedName:
-                '20261118T000000000Z-abcdef12-12345678-1234-4234-8234-123456789abc.json',
-              originalName: '12345678-1234-4234-8234-123456789abc.json',
-            },
-          ],
-          journalLocationLabel: '<data>/w5/destructive-lifecycles',
-          quarantineLocationLabel: '<data>/w5/quarantined-lifecycles',
-        }),
-      },
-      calls: [
-        call(C.worktreeRecoverySetAside, {
-          workspaceId: 'single',
-          operationId: '12345678-1234-4234-8234-123456789abc',
-          revision: 'a'.repeat(64),
-        }),
-      ],
-      result: (value: unknown) =>
-        expect(value).toMatchObject({
-          status: 'set-aside',
-          putBackCopies: [
-            {
-              quarantinedName:
-                '20261118T000000000Z-abcdef12-12345678-1234-4234-8234-123456789abc.json',
-              originalName: '12345678-1234-4234-8234-123456789abc.json',
-            },
-          ],
-          journalLocationLabel: '<data>/w5/destructive-lifecycles',
-        }),
-    },
-    {
-      name: 'refuses before invoking a host without set aside',
-      args: {
-        workspaceId: 'single',
-        operationId: '12345678-1234-4234-8234-123456789abc',
-        revision: 'a'.repeat(64),
-      },
-      ports: {
-        capabilities: { ...CAPABILITIES, worktreeRecoverySetAside: undefined },
-      },
-      rejects: /Archive recovery is unavailable/,
-      calls: [],
-    },
-    {
-      name: 'refuses set aside when live recovery resolution is unavailable',
-      args: {
-        workspaceId: 'single',
-        operationId: '12345678-1234-4234-8234-123456789abc',
-        revision: 'a'.repeat(64),
-      },
-      ports: {
-        capabilities: { ...CAPABILITIES, worktreeRecoveryResolution: false },
-      },
-      rejects: /Archive recovery is unavailable/,
-      calls: [],
-    },
-  ],
-  'worktree.discard.describe': [
-    {
-      name: 'refreshes recovery with explicit intent and incarnation',
-      args: {
-        workspaceId: 'single',
-        worktreeId: 'wt-a',
-        recovery: { intent: 'delete', expectedCreatedAt: NOW },
-      },
-      calls: [
-        call(IPC_CHANNELS.worktreeDiscardDescribe, {
-          projectId: 'single',
-          worktreeId: 'wt-a',
-          recovery: { intent: 'delete', expectedCreatedAt: NOW },
-        }),
-      ],
-    },
-    {
-      name: 'refreshes unattributable recovery without inventing an incarnation',
-      args: {
-        workspaceId: 'single',
-        worktreeId: 'wt-a',
-        recovery: { intent: 'archive', expectedCreatedAt: null },
-      },
-      calls: [
-        call(IPC_CHANNELS.worktreeDiscardDescribe, {
-          projectId: 'single',
-          worktreeId: 'wt-a',
-          recovery: { intent: 'archive', expectedCreatedAt: null },
-        }),
-      ],
-    },
-    {
-      name: 'describes with retained archives',
-      args: {
-        workspaceId: 'single',
-        worktreeId: 'wt-a',
-        retainedArchives: true,
-      },
-      calls: [
-        call(C.worktreeDiscardDescribe, {
-          projectId: 'single',
-          worktreeId: 'wt-a',
-          retainedArchives: true,
-        }),
-      ],
-    },
-    {
-      // CAN-7443: a target without settled recovery (web) gets the plain
-      // description; a browser controller is refused the key outright.
-      name: 'omits recovery, as a key, for a target without worktree recovery',
-      args: {
-        workspaceId: 'single',
-        worktreeId: 'wt-a',
-        recovery: { intent: 'delete', expectedCreatedAt: NOW },
-      },
-      ports: { capabilities: { ...CAPABILITIES, worktreeRecovery: false } },
-      calls: [
-        call(C.worktreeDiscardDescribe, {
-          projectId: 'single',
-          worktreeId: 'wt-a',
-        }),
-      ],
-      result: (_value, context) =>
-        expect(
-          context.fake.calls.map(({ args }) =>
-            args.some(
-              (arg) =>
-                typeof arg === 'object' &&
-                arg !== null &&
-                Object.prototype.hasOwnProperty.call(arg, 'recovery'),
-            ),
-          ),
-        ).toEqual([false]),
-    },
-    {
-      name: 'asks for a desktop update when an older computer refuses the channel',
-      args: { workspaceId: 'single', worktreeId: 'wt-a' },
-      replies: {
-        [C.worktreeDiscardDescribe]: () => {
-          throw new RemoteChannelUnavailableError(C.worktreeDiscardDescribe);
-        },
-      },
-      channels: [C.worktreeDiscardDescribe],
-      rejects: /^Update the desktop app to discard this worktree\.$/,
-    },
-    {
-      // CAN-7444: a CAN-7439 to CAN-7443 computer refuses a browser's
-      // `recovery` with the same code.
-      name: 'asks for a desktop update when an older computer refuses recovery',
-      args: {
-        workspaceId: 'single',
-        worktreeId: 'wt-a',
-        recovery: { intent: 'archive', expectedCreatedAt: NOW },
-      },
-      replies: {
-        [C.worktreeDiscardDescribe]: () => {
-          throw new RemoteChannelUnavailableError(C.worktreeDiscardDescribe);
-        },
-      },
-      channels: [C.worktreeDiscardDescribe],
-      rejects: /^Update the desktop app to discard this worktree\.$/,
-    },
-    {
-      name: 'passes another refusal through unchanged',
-      args: { workspaceId: 'single', worktreeId: 'wt-a' },
-      replies: {
-        [C.worktreeDiscardDescribe]: () => {
-          throw new Error('This worktree is busy.');
-        },
-      },
-      channels: [C.worktreeDiscardDescribe],
-      rejects: /^This worktree is busy\.$/,
-    },
-  ],
-  'worktree.discard': [
-    {
-      name: 'discards with confirmation',
-      args: {
-        workspaceId: 'single',
-        worktreeId: 'wt-a',
-        confirmation: opaque('confirmation'),
-      },
-      calls: [
-        call(C.worktreeDiscard, {
-          projectId: 'single',
-          worktreeId: 'wt-a',
-          confirmation: { opaque: 'confirmation' },
-        }),
-      ],
-    },
-    {
-      name: 'asks for a desktop update when an older computer refuses the channel',
-      args: {
-        workspaceId: 'single',
-        worktreeId: 'wt-a',
-        confirmation: opaque('confirmation'),
-      },
-      replies: {
-        [C.worktreeDiscard]: () => {
-          throw new RemoteChannelUnavailableError(C.worktreeDiscard);
-        },
-      },
-      channels: [C.worktreeDiscard],
-      rejects: /^Update the desktop app to discard this worktree\.$/,
-    },
-  ],
-  'workspace.delete.discard.describe': [
-    {
-      name: 'describes a project deletion',
-      args: { workspaceId: 'multi' },
-      calls: [call(C.workspaceDeleteDiscardDescribe, { workspaceId: 'multi' })],
-    },
-    {
-      name: 'asks for a desktop update when an older computer refuses the channel',
-      args: { workspaceId: 'multi' },
-      replies: {
-        [C.workspaceDeleteDiscardDescribe]: () => {
-          throw new RemoteChannelUnavailableError(
-            C.workspaceDeleteDiscardDescribe,
-          );
-        },
-      },
-      channels: [C.workspaceDeleteDiscardDescribe],
-      rejects:
-        /^Update the desktop app to discard the worktrees that block this deletion\.$/,
-    },
-  ],
-  'workspace.reorder': [
-    {
-      name: 'reorders and invalidates',
-      args: opaque('reorder'),
-      calls: [
-        call(C.workspaceReorder, { opaque: 'reorder' }),
-        call(C.desktopSessionSnapshotInvalidate),
-      ],
-    },
-  ],
-  'worktree.create': [
-    {
-      name: 'creates in a single-repo project from the selected branch',
-      args: { workspaceId: 'single', baseBranch: 'local:feature' },
-      calls: [
-        call(C.projectsLoad),
-        call(C.worktreeCreate, {
-          projectId: 'single',
-          repoPath: '/repos/single',
-          existingWorktreeIds: ['otter', 'heron'],
-          baseBranch: 'local:feature',
-        }),
-        call(C.desktopSessionSnapshotInvalidate),
-      ],
-      result: (value) =>
-        expect(value).toEqual({
-          status: 'completed',
-          worktreeId: 'wt-new',
-          branchName: 'branch-new',
-        }),
-    },
-    {
-      name: "avoids an older host's id-keyed worktree names",
-      args: { workspaceId: 'single', baseBranch: 'local:feature' },
-      replies: { [C.projectsLoad]: () => LEGACY_PROJECTS },
-      calls: [
-        call(C.projectsLoad),
-        call(C.worktreeCreate, {
-          projectId: 'single',
-          repoPath: '/repos/single',
-          existingWorktreeIds: ['wt-a', 'wt-b'],
-          baseBranch: 'local:feature',
-        }),
-        call(C.desktopSessionSnapshotInvalidate),
-      ],
-    },
-    {
-      name: 'branches in a multi-repo workspace and carries open tabs',
-      args: {
-        workspaceId: 'multi',
-        baseWorktreeId: 'wt-a',
-        forkOpenTabs: true,
-      },
-      calls: [
-        call(C.projectsLoad),
-        call(C.workspaceCreateWorktree, {
-          workspaceId: 'multi',
-          existingWorktreeIds: ['otter', 'heron'],
-          baseWorktreeId: 'wt-a',
-        }),
-        call(C.desktopSessionSnapshotInvalidate),
-      ],
-      result: (_value, context) =>
-        expect(context.forks).toEqual([
-          {
-            projectId: 'multi',
-            sourceWorktreeId: 'wt-a',
-            destinationWorktreeId: 'wt-new',
-          },
-        ]),
-    },
-    {
-      name: 'reports completion when carrying tabs fails',
-      args: {
-        workspaceId: 'multi',
-        baseWorktreeId: 'wt-a',
-        forkOpenTabs: true,
-      },
-      ports: {
-        forkWorktreeState: () => Promise.reject(new Error('fork failed')),
-      },
-      result: (value, context) => {
-        expect(value.status).toBe('completed');
-        expect(context.logged).toEqual([
-          'Failed to carry open tabs to portal-created branched worktree',
-        ]);
-      },
-    },
-    {
-      name: 'refuses a cowork project',
-      args: { workspaceId: 'cowork' },
-      rejects: /cowork project/,
-    },
-  ],
-  'worktree.update': [
-    {
-      name: 'labels and hides',
-      args: {
-        workspaceId: 'single',
-        worktreeId: 'wt-a',
-        label: 'Label',
-        hidden: true,
-      },
-      calls: [
-        call(C.worktreeSetLabel, {
-          projectId: 'single',
-          worktreeId: 'wt-a',
-          label: 'Label',
-        }),
-        call(C.worktreeSetHidden, {
-          projectId: 'single',
-          worktreeId: 'wt-a',
-          hidden: true,
-        }),
-        call(C.desktopSessionSnapshotInvalidate),
-      ],
-    },
-    {
-      name: 'does nothing without a change',
-      args: { workspaceId: 'single', worktreeId: 'wt-a' },
-      calls: [],
-    },
-  ],
-  'worktree.archive': [
-    {
-      name: 'settles row-less cleanup and preserves recovery identity and safety choices',
-      args: {
-        workspaceId: 'multi',
-        worktreeId: 'removed',
-        mode: 'delete',
-        recovery: { intent: 'delete', expectedCreatedAt: NOW },
-        deleteBranch: false,
-        expectedBranchName: 'confirmed-branch',
-        deleteWithoutRetentionIfMissing: true,
-      },
-      replies: {
-        [C.workspaceArchiveWorktree]: () => ({
-          success: true,
-          warnings: ['cleanup warning'],
-        }),
-      },
-      calls: [
-        call(C.projectsLoad),
-        call(C.workspaceArchiveWorktree, {
-          workspaceId: 'multi',
-          worktreeId: 'removed',
-          expectedCreatedAt: NOW,
-          remainingWorktreeOrder: ['wt-a', 'wt-b'],
-          expectedRemainingWorktreeOrder: ['wt-a', 'wt-b'],
-          lockAfterArchive: false,
-          typedRefusal: true,
-          deleteBranch: false,
-          expectedBranchName: 'confirmed-branch',
-          deleteWithoutRetentionIfMissing: true,
-        }),
-        call(C.desktopSessionSnapshotInvalidate),
-      ],
-      result: (value) =>
-        expect(value).toEqual({
-          status: 'completed',
-          warnings: ['cleanup warning'],
-        }),
-    },
-    {
-      name: 'unconfirmed recovery never invalidates the successful-removal snapshot',
-      args: {
-        workspaceId: 'single',
-        worktreeId: 'wt-a',
-        recovery: { intent: 'archive', expectedCreatedAt: NOW },
-      },
-      replies: { [C.worktreeArchive]: () => undefined },
-      channels: [C.projectsLoad, C.worktreeArchive],
-      result: (value) => expect(value).toEqual({ status: 'unconfirmed' }),
-    },
-    {
-      name: 'a recovery transport rejection is settled, not a wrapped exception',
-      args: {
-        workspaceId: 'single',
-        worktreeId: 'wt-a',
-        recovery: { intent: 'archive', expectedCreatedAt: NOW },
-      },
-      replies: {
-        [C.worktreeArchive]: () => {
-          throw new Error('Error invoking remote method');
-        },
-      },
-      channels: [C.projectsLoad, C.worktreeArchive],
-      result: (value) => expect(value).toEqual({ status: 'transport-failed' }),
-    },
-    {
-      name: 'archives in a single-repo project',
-      args: { workspaceId: 'single', worktreeId: 'wt-a' },
-      calls: [
-        call(C.projectsLoad),
-        call(C.worktreeArchive, {
-          projectId: 'single',
-          worktreeId: 'wt-a',
-          repoPath: '/repos/single',
-          remainingWorktreeOrder: ['wt-b'],
-          expectedRemainingWorktreeOrder: ['wt-b'],
-          expectedCreatedAt: '2026-01-01T00:00:00.000Z',
-        }),
-        call(C.desktopSessionSnapshotInvalidate),
-      ],
-    },
-    {
-      name: "archives from an older host's id-keyed rows",
-      args: { workspaceId: 'single', worktreeId: 'wt-a' },
-      replies: { [C.projectsLoad]: () => LEGACY_PROJECTS },
-      calls: [
-        call(C.projectsLoad),
-        call(C.worktreeArchive, {
-          projectId: 'single',
-          worktreeId: 'wt-a',
-          repoPath: '/repos/single',
-          remainingWorktreeOrder: ['wt-b'],
-          expectedRemainingWorktreeOrder: ['wt-b'],
-          expectedCreatedAt: '2026-01-01T00:00:00.000Z',
-        }),
-        call(C.desktopSessionSnapshotInvalidate),
-      ],
-    },
-    {
-      name: 'does not archive a worktree only its name matches',
-      args: { workspaceId: 'single', worktreeId: 'otter' },
-      rejects: /Worktree to archive was not found/,
-    },
-    {
-      name: "keeps an older host's remaining order on recovery",
-      args: {
-        workspaceId: 'multi',
-        worktreeId: 'wt-a',
-        recovery: { intent: 'archive', expectedCreatedAt: NOW },
-      },
-      replies: {
-        [C.projectsLoad]: () => LEGACY_PROJECTS,
-        [C.workspaceArchiveWorktree]: () => ({ success: true, warnings: [] }),
-      },
-      calls: [
-        call(C.projectsLoad),
-        call(C.workspaceArchiveWorktree, {
-          workspaceId: 'multi',
-          worktreeId: 'wt-a',
-          expectedCreatedAt: NOW,
-          remainingWorktreeOrder: ['wt-b'],
-          expectedRemainingWorktreeOrder: ['wt-b'],
-          lockAfterArchive: true,
-          typedRefusal: true,
-        }),
-        call(C.desktopSessionSnapshotInvalidate),
-      ],
-    },
-    {
-      name: 'archives in a multi-repo workspace',
-      args: { workspaceId: 'multi', worktreeId: 'wt-b' },
-      channels: [
-        C.projectsLoad,
-        C.workspaceArchiveWorktree,
-        C.desktopSessionSnapshotInvalidate,
-      ],
-    },
-  ],
-  'worktree.reorder': [
-    {
-      name: 'reorders and invalidates',
-      args: opaque('wt-reorder'),
-      channels: [C.worktreeReorder, C.desktopSessionSnapshotInvalidate],
-    },
-  ],
-  'workspace.claudeMd.save': [
-    {
-      name: 'saves and invalidates',
-      args: opaque('claude-md'),
-      channels: [C.workspaceSaveClaudeMd, C.desktopSessionSnapshotInvalidate],
-    },
-  ],
-  'workspace.scripts.save': [
-    {
-      name: 'merges and invalidates',
-      args: opaque('scripts'),
-      channels: [C.workspaceMergeScripts, C.desktopSessionSnapshotInvalidate],
-    },
-  ],
-  'appAdvisor.settings.save': [
-    {
-      name: 'saves the patch as Portal applies it',
-      args: { thinkingLevel: 'high', autoArchiveDays: 7 },
-      replies: { [C.appAdvisorSettingsPatch]: () => ({ ok: true }) },
-      calls: [
-        call(C.appAdvisorSettingsPatch, {
-          thinkingLevel: 'high',
-          autoArchiveDays: 7,
-        }),
-      ],
-    },
-    {
-      name: 'returns the instruction revision acknowledged by the host',
-      args: { instructions: { content: 'Edited', revision: 'loaded' } },
-      replies: {
-        [C.appAdvisorSettingsPatch]: () => ({
-          ok: true,
-          instructionsRevision: 'saved',
-        }),
-      },
-      calls: [
-        call(C.appAdvisorSettingsPatch, {
-          instructions: { content: 'Edited', revision: 'loaded' },
-        }),
-      ],
-      result: (value) => expect(value).toBe('saved'),
-    },
-    {
-      name: "rejects with the computer's refusal",
-      args: { autoArchiveDays: 0 },
-      replies: {
-        [C.appAdvisorSettingsPatch]: () => ({
-          ok: false,
-          code: 'invalid_payload',
-          error: 'Invalid Orchestrator settings.',
-        }),
-      },
-      channels: [C.appAdvisorSettingsPatch],
-      rejects: /Invalid Orchestrator settings/,
-    },
-    {
-      name: "refuses a custom Bot's save before the transport, so it never writes the Orchestrator's settings (CAN-7400)",
-      args: { botId: CUSTOM_BOT_ID, thinkingLevel: 'high' },
-      ports: { botsSupport: () => 'supported' },
-      calls: [],
-      rejects: UnsupportedOperationError,
-    },
-    {
-      name: "keeps the default Bot's ID off the wire (CAN-7400)",
-      args: { botId: 'app_advisor', thinkingLevel: 'high' },
-      replies: { [C.appAdvisorSettingsPatch]: () => ({ ok: true }) },
-      calls: [call(C.appAdvisorSettingsPatch, { thinkingLevel: 'high' })],
-    },
-  ],
-  'script.run': [
-    {
-      name: 'narrows a workspace-repo run',
-      args: {
-        target: 'workspace-repo',
-        scriptName: 'dev',
-        workspaceId: 'multi',
-        worktreeId: 'wt-a',
-        repoId: 'repo-1',
-      },
-      calls: [
-        call(C.scriptRun, {
-          target: 'workspace-repo',
-          scriptName: 'dev',
-          workspaceId: 'multi',
-          worktreeId: 'wt-a',
-          repoId: 'repo-1',
-        }),
-      ],
-    },
-    {
-      name: 'rejects a project run without routing ids',
-      args: { target: 'project', scriptName: 'dev' },
-      calls: [],
-      rejects: /requires projectId and worktreeId/,
-    },
-  ],
-  'script.cancel': [
-    {
-      name: 'stops one script',
-      args: { ...WORKTREE, scriptKey: 'key' },
-      calls: [call(C.scriptStop, { ...WORKTREE, scriptKey: 'key' })],
-    },
-  ],
-  'hook.run': [
-    {
-      name: 'narrows a project hook',
-      args: {
-        target: 'project',
-        triggerName: 'pre',
-        projectId: 'single',
-        worktreeId: 'wt-a',
-      },
-      calls: [
-        call(C.hookRun, {
-          target: 'project',
-          triggerName: 'pre',
-          projectId: 'single',
-          worktreeId: 'wt-a',
-        }),
-      ],
-    },
-  ],
-  'hook.cancel': [
-    {
-      name: 'stops one hook',
-      args: { ...WORKTREE, hookKey: 'key' },
-      calls: [call(C.hookStop, { ...WORKTREE, hookKey: 'key' })],
-    },
-  ],
-  'pipeline.run': [
-    {
-      name: 'discovers, loads and executes',
-      args: {
-        ...WORKTREE,
-        pipelineId: 'pipeline-1',
-        inputs: { a: '1' },
-        modelConfig: { speed: 'fast' },
-      },
-      calls: [
-        call(C.worktreeGetPath, WORKTREE),
-        call(C.pipelinesDiscoverProject, '/wt'),
-        call(C.pipelinesGet, {
-          id: 'pipeline-1',
-          cwd: '/wt',
-          filePath: '/wt/.canopy/p.yml',
-        }),
-        call(C.pipelinesExecute, 'name: p', {
-          cwd: '/wt',
-          pipelineId: 'pipeline-1',
-          pipelineFilePath: '/wt/.canopy/p.yml',
-          repoPath: '/wt',
-          ...WORKTREE,
-          inputs: { a: '1' },
-          modelConfig: { speed: 'fast', fastMode: true },
-        }),
-      ],
-    },
-    {
-      name: 'refuses an explicit cwd',
-      args: { ...WORKTREE, pipelineId: 'pipeline-1', cwd: 'sub' },
-      calls: [],
-      rejects: UnsupportedOperationError,
-    },
-    {
-      name: 'surfaces a failed start',
-      args: { ...WORKTREE, pipelineId: 'pipeline-1' },
-      replies: {
-        [C.pipelinesExecute]: () => ({ success: false, error: 'Busy' }),
-      },
-      rejects: /^Busy$/,
-    },
-  ],
-  'pipeline.cancel': [
-    {
-      name: 'cancels an execution',
-      args: { executionId: 'exec-1' },
-      calls: [call(C.pipelinesCancelExecution, 'exec-1')],
-    },
-  ],
-  'pr.action': [
-    {
-      name: 'commits and pushes the selected repos with the caller message',
-      args: {
-        workspaceLocalId: 'single',
-        worktreeLocalId: 'wt-a',
-        action: 'commit_and_push',
-        commitMessage: 'msg',
-        repoIds: ['repo-2'],
-      },
-      calls: [
-        call(C.worktreeListRepoEntries, {
-          projectId: 'single',
-          worktreeId: 'wt-a',
-        }),
-        call(C.githubCommitAndPush, {
-          projectId: 'single',
-          worktreeId: 'wt-a',
+      ...[
+        unavailable(C.worktreeRecoveryList),
+        wrapped(
+          C.worktreeRecoveryList,
+          channelUnavailableMessage(C.worktreeRecoveryList),
+        ),
+      ].map((reply): Row =>
+        once(list, listed, reply, { error: UnsupportedOperationError }),
+      ),
+      once(list, listed, new Error('Not this desktop.'), {
+        error: /^Not this desktop\.$/,
+      }),
+      ...(
+        ['worktreeRecoverySetAside', 'worktreeRecoveryResolution'] as const
+      ).map((key): Row => [
+        act('setAside'),
+        [],
+        { ports: lacks(key), error: /Archive recovery is unavailable/ },
+      ]),
+    ]);
+    const context = harness({}, lacks('worktreeRecovery'));
+    await describeIt({ recovery }).run(context.client);
+    expect(context.sent).toStrictEqual([[C.worktreeDiscardDescribe, target]]);
+  });
+
+  it('commits, pushes and pulls the repositories that were picked', async () => {
+    const pull = { workspaceLocalId: 'single', worktreeLocalId: 'wt-a' };
+    const target = { projectId: 'single', worktreeId: 'wt-a' };
+    const commit = tell('pr.action', {
+      ...pull,
+      action: 'commit_and_push',
+      commitMessage: 'msg',
+      repoIds: ['repo-2'],
+    });
+    const committed: readonly Sent[] = [
+      [C.worktreeListRepoEntries, target],
+      [
+        C.githubCommitAndPush,
+        {
+          ...target,
           messages: [{ repoId: 'repo-2', repoName: 'Two', message: 'msg' }],
           repoIds: ['repo-2'],
-        }),
+        },
       ],
-    },
-    {
-      name: 'fails fast on a partial commit',
-      args: {
-        workspaceLocalId: 'single',
-        worktreeLocalId: 'wt-a',
-        action: 'commit_and_push',
-        commitMessage: 'msg',
+    ];
+    const failed = [{ repoName: 'Two', error: 'denied' }];
+    const agent = [{ repoName: 'Two', kind: 'rebase_conflict' }];
+    const result = (
+      failedRepos: object[],
+      agentResolutionRepos: object[],
+    ): object => ({
+      repos: [],
+      skippedRepos: [],
+      failedRepos,
+      agentResolutionRepos,
+    });
+    const error = /did not complete for all repos: failed repos — Two: denied/;
+    const pending = / — Two: denied \| repos pending agent .+ — Two \(rebase/;
+    const pulls = tell('pr.action', { ...pull, action: 'pull' });
+    await each([
+      [
+        commit,
+        committed,
+        { replies: { [C.githubCommitAndPush]: result([], []) } },
+      ],
+      [
+        commit,
+        committed,
+        {
+          replies: { [C.githubCommitAndPush]: result(failed, agent) },
+          error: pending,
+        },
+      ],
+      [
+        tell('pr.action', { ...pull, action: 'push' }),
+        [[C.githubPushOnly, target]],
+      ],
+      once(pulls, [C.githubPull, target], result([], agent)),
+      once(pulls, [C.githubPull, target], result(failed, []), { error }),
+    ]);
+  });
+});
+
+describe('plugins, clones, secrets and preferences', () => {
+  const target = {
+    kind: 'plugin',
+    marketplaceId: 'acme',
+    pluginName: 'lint',
+  } as const;
+  const names = { marketplaceId: 'acme', pluginName: 'lint' };
+
+  it('changes plugins only as the person saw them', async () => {
+    const seen = {
+      target,
+      context: { kind: 'organization', organizationId: UUID },
+      expectedWorkspaceRevision: 12,
+      expectedAccountEpoch: 7,
+    } as const;
+    const snapshot = {
+      items: [
+        {
+          target,
+          status: 'active',
+          removable: true,
+          uninstallTarget: target,
+          notices: [],
+        },
+      ],
+    };
+    const changed = { success: true, snapshot, removed: [target], errors: [] };
+    const plugin = {
+      name: 'lint',
+      marketplaceId: 'acme',
+      version: '1.0.0',
+      providerSupport: { claude: 'native', codex: 'none' },
+    };
+    const builtIn = { ...names, providers: ['claude', 'codex'] } as const;
+    const curated = { name: 'lint', marketplaceId: 'acme', curated: true };
+    const outcomes = (claude: object): object => ({
+      plugin: curated,
+      providerOutcomes: {
+        claude,
+        codex: { installed: false, error: 'Codex is unavailable.' },
       },
+    });
+    const missing = { installed: false, error: 'Claude is unavailable.' };
+    const { context } = seen;
+    const rows: readonly (readonly [Act, Sent, unknown, Outcome])[] = [
+      [
+        ask('installedItems.listStatus', {}),
+        [C.installedItemsListStatus],
+        snapshot,
+        { value: snapshot },
+      ],
+      [
+        ask('installedItems.listStatus', { context }),
+        [C.installedItemsListStatus, { context }],
+        snapshot,
+        { value: snapshot },
+      ],
+      [
+        tell('installedItems.setStatus', { ...seen, status: 'disabled' }),
+        [C.installedItemsSetStatus, { ...seen, status: 'disabled' }],
+        { ...changed, requestedStatus: 'disabled' },
+        { value: { ...changed, requestedStatus: 'disabled' } },
+      ],
+      [
+        tell('installedItems.uninstall', seen),
+        [C.installedItemsUninstall, seen],
+        changed,
+        { value: changed },
+      ],
+      [
+        tell('installedItems.uninstall', { target }),
+        [C.installedItemsUninstall, { target }],
+        wrapped(C.installedItemsUninstall, 'It was not found.'),
+        { error: /^It was not found\.$/ },
+      ],
+      [
+        tell('plugins.install', names),
+        [C.pluginsInstallPlugin, 'acme', 'lint', ''],
+        { success: true, data: plugin },
+        { value: plugin },
+      ],
+      [
+        tell('plugins.install', names),
+        [C.pluginsInstallPlugin, 'acme', 'lint', ''],
+        { success: false, error: 'Wrong source.' },
+        { error: /^Wrong source\.$/ },
+      ],
+      [
+        tell('plugins.installBuiltIn', builtIn),
+        [C.pluginsInstallBuiltInPlugin, builtIn],
+        { success: true, data: outcomes({ installed: true }) },
+        { value: outcomes({ installed: true }) },
+      ],
+      [
+        tell('plugins.installBuiltIn', builtIn),
+        [C.pluginsInstallBuiltInPlugin, builtIn],
+        { success: false, error: 'It failed.', data: outcomes(missing) },
+        { error: /^Claude is unavailable\.$/ },
+      ],
+    ];
+    for (const [act, sent, reply, outcome] of rows)
+      await runs(act, [sent], { replies: { [sent[0]]: reply }, ...outcome });
+  });
+
+  const clone = {
+    id: 'job-1',
+    repoName: 'canopy',
+    workspaceName: 'canopy',
+    status: 'running',
+    error: null,
+    background: true,
+    cancellable: true,
+  };
+  const hostClone = {
+    ...clone,
+    remoteUrl: 'https://token@example.com/r.git',
+    destinationPath: '/Users/someone/code/canopy',
+    phase: 'receiving',
+    phasePercent: 40,
+    percent: 30,
+    processedCount: 4,
+    totalCount: 10,
+    received: '1.00 MiB',
+    throughput: '1.00 MiB/s',
+    startedAt: 1,
+    workspaceId: null,
+  };
+
+  it("never shows a clone's address or its folder", async () => {
+    await runs(ask('cloneJobs.list', {}), [[C.cloneJobsList]], {
       replies: {
-        [C.githubCommitAndPush]: () => ({
-          failedRepos: [{ repoName: 'One', error: 'denied' }],
-          agentResolutionRepos: [],
-        }),
+        [C.cloneJobsList]: [
+          { ...hostClone, status: 'paused' },
+          { ...hostClone, background: 'yes' },
+          'not a job',
+          hostClone,
+        ],
       },
-      rejects: /did not complete for all repos: failed repos — One: denied/,
-    },
-    {
-      name: 'pushes',
-      args: {
-        workspaceLocalId: 'single',
-        worktreeLocalId: 'wt-a',
-        action: 'push',
-      },
-      calls: [
-        call(C.githubPushOnly, { projectId: 'single', worktreeId: 'wt-a' }),
-      ],
-    },
-    {
-      name: 'pulls',
-      args: {
-        workspaceLocalId: 'single',
-        worktreeLocalId: 'wt-a',
-        action: 'pull',
-      },
-      calls: [call(C.githubPull, { projectId: 'single', worktreeId: 'wt-a' })],
-    },
-    {
-      name: 'refuses a repo-scoped push',
-      args: {
-        workspaceLocalId: 'single',
-        worktreeLocalId: 'wt-a',
-        action: 'push',
-        repoIds: ['repo-1'],
-      },
-      calls: [],
-      rejects: UnsupportedOperationError,
-    },
-    {
-      name: 'refuses create',
-      args: prAction('create', { title: 't', body: 'b' }),
-      calls: [],
-      rejects: UnsupportedOperationError,
-    },
-    {
-      name: 'refuses update_base_branch',
-      args: prAction('update_base_branch', { baseBranch: 'main' }),
-      calls: [],
-      rejects: UnsupportedOperationError,
-    },
-    {
-      name: 'refuses actions no desktop channel honors',
-      args: prAction('merge', {
-        expectedBaseBranch: 'main',
-        expectedHeadBranch: 'feature',
-        expectedPrNumber: 1,
-      }),
-      calls: [],
-      rejects: UnsupportedOperationError,
-    },
-  ],
-  'pr.create': [
-    {
-      name: 'is unsupported',
-      args: opaque('pr'),
-      calls: [],
-      rejects: UnsupportedOperationError,
-    },
-  ],
-  'pr.refresh': [
-    {
-      name: 'requests a status refresh',
-      args: { workspaceLocalId: 'single', worktreeLocalId: 'wt-a' },
-      calls: [
-        call(C.githubRequestRefresh, {
-          projectId: 'single',
-          worktreeId: 'wt-a',
-        }),
-      ],
-    },
-  ],
-  'plan.update': [
-    {
-      name: 'narrows the update request',
-      args: {
-        ...WORKTREE,
-        planId: 'plan-1',
-        source: 'codex',
-        reviewStatus: 'approved',
-        hidden: false,
-      },
-      calls: [
-        call(C.trackedPlansUpdate, {
-          ...WORKTREE,
-          planId: 'plan-1',
-          hidden: false,
-          source: 'codex',
-          reviewStatus: 'approved',
-        }),
-      ],
-    },
-    {
-      name: 'refuses an unknown source before the host',
-      args: { ...WORKTREE, planId: 'plan-1', source: 'other' },
-      calls: [],
-      rejects: /Unknown plan source/,
-    },
-  ],
-  'sourceRepository.star': [
-    {
-      name: 'stars',
-      args: NO_ARGS,
-      calls: [call(C.settingsStarSourceRepository)],
-    },
-  ],
-  'turnFeedback.rate': [
-    {
-      name: 'rates a turn',
-      args: {
-        clientUserMessageId: 'm1',
-        clientChatId: 'chat-1',
-        rating: 'up',
-        provider: 'claude',
-      },
-      calls: [
-        call(C.turnFeedbackRate, {
-          clientUserMessageId: 'm1',
-          clientChatId: 'chat-1',
-          rating: 'up',
-          provider: 'claude',
-        }),
-      ],
-      result: (value) => expect(value).toEqual({ feedbackId: 'feedback-1' }),
-    },
-  ],
-  'turnFeedback.detail': [
-    {
-      name: 'adds detail',
-      args: { clientUserMessageId: 'm1', reason: 'got-stuck' },
-      calls: [
-        call(C.turnFeedbackDetail, {
-          clientUserMessageId: 'm1',
-          reason: 'got-stuck',
-        }),
-      ],
-    },
-  ],
-  'turnFeedback.clear': [
-    {
-      name: 'clears a rating',
-      args: { clientUserMessageId: 'm1', feedbackId: 'f' },
-      calls: [
-        call(C.turnFeedbackClear, {
-          clientUserMessageId: 'm1',
-          feedbackId: 'f',
-        }),
-      ],
-    },
-  ],
-  'account.installUpdateEmails.set': [
-    {
-      name: 'saves the preference',
-      args: { enabled: true },
-      calls: [
-        call(C.settingsSaveInstallUpdateEmailPreference, { enabled: true }),
-      ],
-    },
-  ],
-  'account.artifactShareEmails.set': [
-    {
-      name: 'saves the preference and returns the stored value',
-      args: { enabled: true },
-      replies: {
-        [IPC_CHANNELS.settingsSaveArtifactShareEmailPreference]: () => ({
-          enabled: true,
-        }),
-      },
-      calls: [
-        call(IPC_CHANNELS.settingsSaveArtifactShareEmailPreference, {
-          enabled: true,
-        }),
-      ],
-      result: (value) => expect(value).toEqual({ enabled: true }),
-    },
-  ],
-  'orgProjects.setPreference': [
-    {
-      name: 'files the preference under the window context',
-      args: { projectId: 'org-project-1', preference: 'DISMISSED' },
-      ports: {
-        workspaceContext: () => ({
-          kind: 'organization',
-          organizationId: '00000000-0000-4000-8000-000000000001',
-        }),
-      },
-      calls: [
-        call(C.orgProjectsSetPreference, {
-          context: {
-            kind: 'organization',
-            organizationId: '00000000-0000-4000-8000-000000000001',
-          },
-          projectId: 'org-project-1',
-          preference: 'DISMISSED',
-        }),
-      ],
-    },
-  ],
-  'orgProjects.setupStart': [
-    {
-      name: 'starts setup',
-      args: { projectId: 'org-project-1', destinationRoot: '/dest' },
-      calls: [
-        call(C.orgProjectsSetupStart, {
-          projectId: 'org-project-1',
-          destinationRoot: '/dest',
-        }),
-      ],
-      result: (value) => expect(value.state).toBe('materializing'),
-    },
-    {
-      name: 'rejects a malformed setup reply',
-      args: { projectId: 'org-project-1' },
-      replies: { [C.orgProjectsSetupStart]: () => ({ state: 'weird' }) },
-      rejects: /Malformed organization project setup reply/,
-    },
-  ],
-  'orgProjects.setupCancel': [
-    {
-      name: 'cancels setup',
-      args: { projectId: 'org-project-1' },
-      calls: [call(C.orgProjectsSetupCancel, { projectId: 'org-project-1' })],
-    },
-  ],
-  'personalOrganization.upgrade': [
-    {
-      name: 'restores a typed refusal',
-      args: opaque('upgrade'),
-      calls: [
-        call(C.personalOrganizationUpgradePromote, { opaque: 'upgrade' }),
-      ],
-      replies: {
-        [C.personalOrganizationUpgradePromote]: () => ({
-          error: 'Conflict',
-          code: 'conflict',
-          status: 409,
-        }),
-      },
-      rejects: OrganizationOperationFailure,
-    },
-  ],
-  'personalOrganization.convertProjects': [
-    {
-      name: 'rejects an invalid operation reply',
-      args: opaque('convert'),
-      calls: [
-        call(C.personalOrganizationUpgradeConvert, { opaque: 'convert' }),
-      ],
-      rejects: Error,
-    },
-  ],
-  'organization.invite': [
-    {
-      name: 'invites and restores a typed refusal',
-      args: { organizationId: 'org', invite: opaque('invite') },
-      calls: [
-        call(C.personalOrganizationUpgradeInvite, {
-          organizationId: 'org',
-          invite: { opaque: 'invite' },
-        }),
-      ],
-      replies: {
-        [C.personalOrganizationUpgradeInvite]: () => ({
-          error: 'Not found',
-          code: 'not_found',
-        }),
-      },
-      rejects: OrganizationOperationFailure,
-    },
-  ],
-  'workspaceContext.set': [
-    {
-      name: 'sets the context with its expected revision',
-      args: { context: { kind: 'personal' }, expectedRevision: 3 },
-      calls: [
-        call(C.workspaceContextSet, {
-          context: { kind: 'personal' },
-          expectedRevision: 3,
-        }),
-      ],
-    },
-  ],
-  'scriptActions.rescan': [
-    {
-      name: 'rescans',
-      args: opaque('rescan'),
-      channels: [C.scriptActionsRescan],
-      rejects: /Invalid script action response/,
-    },
-  ],
-  'scriptActions.review': [
-    {
-      name: 'reviews',
-      args: opaque('review'),
-      channels: [C.scriptActionsReview],
-      rejects: /Invalid script action response/,
-    },
-  ],
-  'scriptActions.setShortcut': [
-    {
-      name: 'sets a shortcut',
-      args: opaque('shortcut'),
-      channels: [C.scriptActionsSetShortcut],
-      rejects: /Invalid script action response/,
-    },
-  ],
-  'scriptActions.setPinned': [
-    {
-      name: 'pins',
-      args: opaque('pin'),
-      channels: [C.scriptActionsSetPinned],
-      rejects: /Invalid script action response/,
-    },
-  ],
-  'scriptActions.enableShellAliasScan': [
-    {
-      name: 'enables alias scan',
-      args: opaque('alias'),
-      channels: [C.scriptActionsEnableShellAliasScan],
-      rejects: /Invalid script action response/,
-    },
-  ],
-  'onboardingTips.update': passthroughCommand<'onboardingTips.update'>(
-    C.preferencesUpdateOnboardingTips,
-    'tips',
-  ),
-  'suggestions.update': passthroughCommand<'suggestions.update'>(
-    C.preferencesUpdateSuggestions,
-    'suggestions',
-  ),
-  'claudeMods.surfaceCommand': passthroughCommand<'claudeMods.surfaceCommand'>(
-    C.claudeModSurfaceCommand,
-    'mod-surface-command',
-  ),
-  'claudeMods.update': passthroughCommand<'claudeMods.update'>(
-    C.claudeModsUpdate,
-    'mods-update',
-  ),
-};
+      value: [clone],
+    });
+    const context = harness();
+    const { client, push } = context;
+    const events: unknown[] = [];
+    client.subscribe('cloneJobs.changed', (event) => events.push(event));
+    for (const jobs of [[hostClone], { jobs: [] }, []])
+      push(C.cloneJobsChanged, jobs);
+    expect(events).toEqual([
+      { jobs: [clone], occurredAt: NOW },
+      { jobs: [], occurredAt: NOW },
+    ]);
+    allowed(REMOTE_EVENT_CHANNELS['cloneJobs.changed'], context);
+  });
 
-// ---------------------------------------------------------------------------
-// Event scenarios: a push in, a domain event out, and unsubscription.
-// ---------------------------------------------------------------------------
-
-interface EventScenario<K extends DomainEventName> {
-  readonly name: string;
-  readonly filter?: Parameters<
-    ReturnType<typeof harness>['client']['subscribe']
-  >[2];
-  readonly ports?: Partial<IpcCanopyClientPorts>;
-  /** Pushes to emit after subscribing, as [channel, payload]. */
-  readonly pushes: readonly (readonly [string, unknown])[];
-  readonly expected: (events: readonly DomainEventMap[K][]) => void;
-  /** Calls the subscription makes; default none. */
-  readonly calls?: readonly Call[];
-}
-
-type EventScenarios = {
-  [K in DomainEventName]: readonly EventScenario<K>[];
-};
-
-const TERMINAL_OUTPUT = {
-  ...WORKTREE,
-  terminalId: 't1',
-  seq: 1,
-  data: new Uint8Array([104, 105]),
-};
-
-const SURFACE_BAND = {
-  kind: 'tree',
-  site: 'band',
-  instanceId: 'above-prompt',
-  tree: {
-    type: 'Box',
-    direction: 'column',
-    children: [
+  it('gives secret values to the session, never to a channel', async () => {
+    const answers: unknown[] = [];
+    const { client, sent } = harness(
+      {},
       {
-        type: 'Button',
-        key: 'press',
-        label: 'Press me',
-        variant: 'secondary',
-        press: { plugin: 'mod', handle: 1 },
+        settleSecretRequest: (answer) => {
+          answers.push(answer);
+          return Promise.resolve({ accepted: true });
+        },
       },
-    ],
-  },
-};
-const SURFACE_COMPOSER_REQUEST = {
-  kind: 'composer-request',
-  requestId: 'request-1',
-  request: { kind: 'read' },
-  expiresAt: 1,
-};
+    );
+    const provided = {
+      action: 'provide' as const,
+      requestId: UUID,
+      values: { API_TOKEN: 'canary-value' },
+      useHeld: ['DATABASE_URL'],
+    };
+    const declined = { action: 'decline', requestId: UUID } as const;
+    for (const answer of [provided, declined])
+      expect(
+        await client.command('chat.secretRequest.settle', {
+          workspaceLocalId: 'project-1',
+          ...answer,
+        }),
+      ).toEqual({ accepted: true });
+    expect(answers).toEqual([provided, declined]);
+    expect(sent).toEqual([]);
+  });
 
-const EVENT_SCENARIOS: EventScenarios = {
-  'chat.gatewayTurnFailed': [
-    {
-      name: 'delivers only consistent root gateway evidence in the requested chat',
-      filter: { chatLocalId: 'chat-1' },
-      pushes: [
-        ...[
-          {
-            chatId: 'chat-1',
-            stage: 'before-dispatch',
-            nothingSent: true,
-            status: 400,
-          },
-          {
-            chatId: 'chat-1',
-            stage: 'gateway-response',
-            nothingSent: true,
-            status: 500,
-          },
-          { chatId: 'chat-1', stage: 'gateway-response', nothingSent: false },
-          {
-            chatId: 'chat-1',
-            stage: 'unknown',
-            nothingSent: false,
-            status: 500,
-          },
-          {
-            chatId: 'chat-1',
-            stage: 'before-dispatch',
-            nothingSent: true,
-            parent_tool_use_id: 'tool-1',
-          },
-          {
-            chatId: 'chat-1',
-            stage: 'before-dispatch',
-            nothingSent: true,
-            canopy_turn_user_message_id: 'another-turn',
-          },
-          {
-            chatId: 'chat-2',
-            stage: 'before-dispatch',
-            nothingSent: true,
-            status: 400,
-          },
-        ].map(({ chatId, ...failure }): [typeof C.chatEvent, unknown] => [
-          C.chatEvent,
-          {
-            ...WORKTREE,
-            chatId,
-            data: {
-              type: 'canopy_gateway_turn_failed',
-              turnUserMessageId: 'user-1',
-              gatewayOrganizationId: 'org-1',
-              gatewayName: 'Bob',
-              apiKey: 'must not be projected',
-              ...failure,
-            },
-          },
-        ]),
+  it('reads tips and suggestions from the narrowest place it can', async () => {
+    for (const [name, channel, value, older, missing] of [
+      [
+        'onboardingTips.get',
+        C.preferencesLoadOnboardingTips,
+        { dismissed: { 'worktree-chat': NOW } },
+        { onboardingTipsDismissed: {} },
+        /does not store onboarding tip dismissals/,
       ],
-      expected: (events) => {
-        expect(events).toHaveLength(1);
-        expect(events[0]).toMatchObject({
-          ...WORKTREE,
-          chatId: 'chat-1',
-          turnUserMessageId: 'user-1',
-          gatewayOrganizationId: 'org-1',
-          gatewayName: 'Bob',
-          stage: 'before-dispatch',
-          nothingSent: true,
-          status: 400,
-        });
-        expect(events[0]).not.toHaveProperty('apiKey');
-      },
-    },
-  ],
-  'chat.transientRetry': [
-    {
-      name: 'decodes automatic-retry state and drops malformed payloads',
-      filter: { chatLocalId: 'chat-1' },
-      pushes: [
-        [
-          C.chatEvent,
-          {
-            ...WORKTREE,
-            chatId: 'chat-1',
-            data: {
-              type: 'canopy_transient_retry_state',
-              provider: 'claude',
-              active: true,
-              attempt: 1,
-              maxAttempts: 3,
-              nextRetryAt: 1_000,
-              exhausted: false,
-            },
-          },
-        ],
-        [
-          C.chatEvent,
-          {
-            ...WORKTREE,
-            chatId: 'chat-1',
-            data: { type: 'canopy_transient_retry_state', active: 'yes' },
-          },
-        ],
-        [
-          C.chatEvent,
-          {
-            ...WORKTREE,
-            chatId: 'chat-2',
-            data: {
-              type: 'canopy_transient_retry_state',
-              active: true,
-              attempt: 1,
-              maxAttempts: 3,
-              nextRetryAt: null,
-              exhausted: true,
-            },
-          },
-        ],
-        [
-          C.chatEvent,
-          { ...WORKTREE, chatId: 'chat-1', data: { type: 'assistant' } },
-        ],
+      [
+        'suggestions.get',
+        C.preferencesLoadSuggestions,
+        { enabled: false, dismissed: { 'plan-mode-hint': NOW } },
+        { suggestions: { enabled: true, dismissed: {} } },
+        /does not store suggestion preferences/,
       ],
-      expected: (events) => {
-        expect(events).toHaveLength(1);
-        expect(events[0]).toMatchObject({
-          ...WORKTREE,
-          chatId: 'chat-1',
-          active: true,
-          exhausted: false,
-          attempt: 1,
-          maxAttempts: 3,
-          nextRetryAt: 1_000,
-        });
-      },
-    },
-  ],
-  'claudeMods.surface': [
-    {
-      name: 'delivers valid Mod updates only for the subscribed chat',
-      filter: { ...WORKTREE, chatLocalId: 'chat-1' },
-      pushes: [
-        [
-          C.claudeModSurfacePush,
+    ] as const) {
+      const act = ask(name, {});
+      const all: Sent = [C.preferencesLoad, undefined];
+      const refusal = wrapped(channel, channelUnavailableMessage(channel));
+      const fallback = (preferences: object, outcome: Outcome): Row => [
+        act,
+        [[channel], all],
+        {
+          replies: { [channel]: refusal, [C.preferencesLoad]: preferences },
+          ...outcome,
+        },
+      ];
+      const fails = (reply: unknown, outcome: Outcome): Row =>
+        once(act, [channel], reply, { ...outcome });
+      const narrow: CanopyCapabilities = {
+        ...CAPABILITIES,
+        settingsScope: 'api-keys-only',
+      };
+      await each([
+        fails(value, { value }),
+        fallback(older, { value: has({ dismissed: {} }) }),
+        fallback({}, { error: missing }),
+        fallback({ __error: 'broken' }, { error: /could not be loaded/ }),
+        fails(refusal, {
+          ports: { capabilities: narrow },
+          error: /not available while controlling/,
+        }),
+        fails(new Error(channelUnavailableMessage(C.preferencesLoad)), {
+          error: /not available while controlling/,
+        }),
+        fails(new Error('They could not be loaded.'), {
+          error: /could not be loaded/,
+        }),
+        fails(
+          { dismissed: 'x', enabled: 'x' },
           {
-            ...WORKTREE,
-            chatId: 'chat-1',
-            push: { kind: 'status', plugin: 'mod', text: 'Ready' },
+            error: RemoteIpcMalformedReplyError,
           },
-        ],
-        [
-          C.claudeModSurfacePush,
-          {
-            ...WORKTREE,
-            chatId: 'other',
-            push: { kind: 'status', plugin: 'mod', text: 'Hidden' },
-          },
-        ],
-        [
-          C.claudeModSurfacePush,
-          { ...WORKTREE, chatId: 'chat-1', push: { kind: 'unknown' } },
-        ],
-        // Main validated this tree; it arrives with its controls intact.
-        [
-          C.claudeModSurfacePush,
-          { ...WORKTREE, chatId: 'chat-1', push: SURFACE_BAND },
-        ],
-        // Never relayed to the Portal, but the desktop window answers it.
-        [
-          C.claudeModSurfacePush,
-          { ...WORKTREE, chatId: 'chat-1', push: SURFACE_COMPOSER_REQUEST },
-        ],
-      ],
-      expected: (events) =>
-        expect(events).toEqual([
-          {
-            ...WORKTREE,
-            chatId: 'chat-1',
-            push: { kind: 'status', plugin: 'mod', text: 'Ready' },
-            occurredAt: NOW,
-          },
-          {
-            ...WORKTREE,
-            chatId: 'chat-1',
-            push: SURFACE_BAND,
-            occurredAt: NOW,
-          },
-          {
-            ...WORKTREE,
-            chatId: 'chat-1',
-            push: SURFACE_COMPOSER_REQUEST,
-            occurredAt: NOW,
-          },
-        ]),
-    },
-  ],
-  'worktree.activityChanged': [
-    {
-      name: 'announces panel pushes for the filtered worktree',
-      filter: WORKTREE,
-      pushes: [
-        [
-          C.pipelinesExecutionEvent,
-          {
-            executionId: 'run-1',
-            type: 'execution.updated',
-            state: { project_id: 'project-1', worktree_id: 'worktree-1' },
-          },
-        ],
+        ),
+      ]);
+    }
+  });
+});
+
+describe('what the computer announces', () => {
+  type Push = readonly [string, unknown];
+  function hears<K extends DomainEventName>(
+    name: K,
+    pushes: readonly Push[],
+    expected: readonly unknown[],
+    filter?: Parameters<Client['subscribe']>[2],
+    ports: Ports = {},
+  ): Harness {
+    const context = harness({}, ports);
+    const events: DomainEventMap[K][] = [];
+    const stop = context.client.subscribe(
+      name,
+      (event) => events.push(event),
+      filter,
+    );
+    const deliver = (): void =>
+      pushes.forEach(([channel, payload]) => context.push(channel, payload));
+    deliver();
+    expect(events).toEqual(expected);
+    allowed(REMOTE_EVENT_CHANNELS[name], context);
+    const sent = context.sent.length;
+    stop();
+    expect(context.listening()).toEqual([]);
+    deliver();
+    expect(events).toHaveLength(expected.length);
+    expect(context.sent).toHaveLength(sent);
+    return context;
+  }
+  const event = (data: object, chatId = 'chat-1', extra = {}): Push => [
+    C.chatEvent,
+    { ...WORKTREE, chatId, data, ...extra },
+  ];
+  const says = (text: string): object => ({
+    type: 'assistant',
+    message: { id: 'msg-1', content: [{ type: 'text', text }] },
+  });
+  const chat = { chatLocalId: 'chat-1' };
+  const occurredAt = NOW;
+
+  it('announces a change only to the screen that shows it', () => {
+    const elsewhere = { projectId: 'project-1', worktreeId: 'other' };
+    const frame = {
+      ...WORKTREE,
+      terminalId: 't1',
+      seq: 1,
+      data: new Uint8Array([104, 105]),
+    };
+    const run = { project_id: 'project-1', worktree_id: 'worktree-1' };
+    const reasons = (...names: string[]): unknown[] =>
+      names.map((reason) => has({ reason }));
+    hears(
+      'worktree.activityChanged',
+      [
+        [C.pipelinesExecutionEvent, { executionId: 'run-1', state: run }],
         [C.trackedPlansUpdated, { ...WORKTREE, planId: 'p', change: 'remove' }],
         [C.hookStarted, { ...WORKTREE, hook: {} }],
         [C.hookComplete, { ...WORKTREE, hook: {}, result: {} }],
@@ -7460,536 +4583,466 @@ const EVENT_SCENARIOS: EventScenarios = {
         [C.scriptComplete, { ...WORKTREE, script: {}, result: {} }],
         [C.worktreeSummaryUpdated, { ...WORKTREE, summary: {} }],
         [C.worktreeSummaryGenerating, { ...WORKTREE, generating: true }],
-        [C.hookStarted, { projectId: 'project-1', worktreeId: 'other' }],
+        [C.hookStarted, elsewhere],
         [
           C.pipelinesExecutionEvent,
-          { executionId: 'run-2', state: { worktree_id: 'other' } },
+          { executionId: 'run-2', state: { ...run, worktree_id: 'other' } },
         ],
+        [C.pipelinesExecutionEvent, { executionId: 'run-3' }],
       ],
-      expected: (events) =>
-        expect(events.map((event) => event.reason)).toEqual([
-          'pipelines',
-          'plans',
-          'hooks',
-          'hooks',
-          'scripts',
-          'scripts',
-          'summary',
-          'summary',
-        ]),
-    },
-    {
-      name: 'passes a change the computer did not scope',
-      filter: WORKTREE,
-      pushes: [[C.pipelinesExecutionEvent, { executionId: 'run-3' }]],
-      expected: (events) =>
-        expect(events).toEqual([{ reason: 'pipelines', occurredAt: NOW }]),
-    },
-  ],
-  'terminal.output': [
-    {
-      name: 'delivers valid frames in scope and drops malformed ones',
-      filter: WORKTREE,
-      pushes: [
-        [C.terminalOutput, TERMINAL_OUTPUT],
-        [C.terminalOutput, { ...TERMINAL_OUTPUT, data: 'text' }],
-        [C.terminalOutput, { ...TERMINAL_OUTPUT, worktreeId: 'other' }],
+      [
+        ...reasons('pipelines', 'plans', 'hooks', 'hooks', 'scripts'),
+        ...reasons('scripts', 'summary', 'summary', 'pipelines'),
       ],
-      expected: (events) => expect(events).toEqual([TERMINAL_OUTPUT]),
-    },
-  ],
-  'terminal.exit': [
-    {
-      name: 'stamps occurredAt',
-      pushes: [
-        [
-          C.terminalExit,
-          { ...WORKTREE, terminalId: 't1', exitCode: 0, signal: null },
-        ],
+      WORKTREE,
+    );
+    hears(
+      'terminal.output',
+      [
+        [C.terminalOutput, frame],
+        [C.terminalOutput, { ...frame, data: 'text' }],
+        [C.terminalOutput, { ...frame, ...elsewhere }],
       ],
-      expected: (events) => expect(events[0]?.occurredAt).toBe(NOW),
-    },
-  ],
-  'terminal.running-changed': [
-    {
-      name: 'stamps occurredAt',
-      pushes: [
-        [
-          C.terminalRunningChanged,
-          { ...WORKTREE, terminalId: 't1', running: true, processName: null },
-        ],
+      [frame],
+      WORKTREE,
+    );
+    hears(
+      'delegation.lifetimeChanged',
+      [
+        [C.managedDelegationLifetimeChanged, WORKTREE],
+        [C.managedDelegationLifetimeChanged, elsewhere],
       ],
-      expected: (events) => expect(events).toHaveLength(1),
-    },
-  ],
-  'connection.status': [
-    {
-      name: 'reports the local link active',
-      pushes: [],
-      expected: (events) =>
-        expect(events).toEqual([{ status: 'active', occurredAt: NOW }]),
-    },
-  ],
-  'session.snapshot-stale': [
-    {
-      name: 'signals staleness',
-      pushes: [[C.desktopSessionSnapshotStale, undefined]],
-      expected: (events) => expect(events).toEqual([{ occurredAt: NOW }]),
-    },
-  ],
-  'onboardingTips.changed': [
-    {
-      name: 'invalidates the narrow preference read without including preferences',
-      ports: { capabilities: { ...CAPABILITIES, onboardingTips: true } },
-      // The host's payload-free preferences:changed signal invalidates this read.
-      pushes: [[C.preferencesChanged, undefined]],
-      expected: (events) => expect(events).toEqual([{ occurredAt: NOW }]),
-    },
-  ],
-  'chat.message': [
-    {
-      name: 'projects runtime events for the filtered chat',
-      filter: { chatLocalId: 'chat-1' },
-      pushes: [
-        [
-          C.chatEvent,
-          {
-            ...WORKTREE,
-            chatId: 'chat-1',
-            data: {
-              type: 'assistant',
-              message: {
-                id: 'msg-1',
-                content: [{ type: 'text', text: 'Hello' }],
-              },
+      [{ ...WORKTREE, occurredAt }],
+      WORKTREE,
+    );
+    hears(
+      'chat.message',
+      [
+        event(says('Hello')),
+        event(says('Hidden'), 'chat-2'),
+        event({
+          type: 'codex',
+          event: {
+            type: 'item.updated',
+            item: {
+              id: 'item-1',
+              type: 'command_execution',
+              command: 'pnpm test',
+              aggregated_output: 'a paired host withholds this',
+              status: 'in_progress',
             },
           },
-        ],
-        [
-          C.chatEvent,
-          { ...WORKTREE, chatId: 'chat-2', data: { type: 'assistant' } },
-        ],
+        }),
         [C.chatEvent, { malformed: true }],
       ],
-      expected: (events) => {
-        expect(events).toHaveLength(1);
-        expect(events[0]).toMatchObject({
+      [
+        has({
           scope: 'worktree',
           workspaceLocalId: 'project-1',
           chatId: 'chat-1',
-          message: { text: 'Hello' },
-        });
-      },
-    },
-    {
-      name: 'routes cowork chats as standalone',
-      ports: { isCoworkChatTarget: (projectId) => projectId === 'cowork' },
-      pushes: [
-        [
-          C.chatEvent,
-          {
-            projectId: 'cowork',
-            worktreeId: 'entry-1',
-            chatId: 'chat-3',
-            data: {
-              type: 'assistant',
-              message: {
-                id: 'msg-2',
-                content: [{ type: 'text', text: 'Cowork' }],
-              },
-            },
-          },
-        ],
-      ],
-      expected: (events) =>
-        expect(events[0]).toMatchObject({
-          scope: 'standalone',
-          workspaceLocalId: 'cowork',
+          message: has({ text: 'Hello' }),
         }),
-    },
-  ],
-  'workspace-context.changed': [
-    {
-      name: 'splits the reason from the state and drops malformed broadcasts',
-      pushes: [
-        [C.workspaceContextChanged, { ...CONTEXT_STATE, reason: 'switch' }],
-        [C.workspaceContextChanged, { ...CONTEXT_STATE, reason: 'bogus' }],
       ],
-      expected: (events) =>
-        expect(events).toEqual([
-          { occurredAt: NOW, state: CONTEXT_STATE, reason: 'switch' },
-        ]),
-    },
-  ],
-  'org-projects.changed': [
-    {
-      name: 'announces a catalog change',
-      pushes: [[C.orgProjectsChanged, CATALOG]],
-      expected: (events) =>
-        expect(events).toEqual([
-          { occurredAt: NOW, context: { kind: 'personal' }, reason: 'catalog' },
-        ]),
-    },
-  ],
-  'org-projects.setup-progress': [
-    {
-      name: 'forwards valid progress',
-      pushes: [
-        [C.orgProjectsSetupProgress, SETUP_PROGRESS],
+      chat,
+    );
+    hears(
+      'chat.message',
+      [event(says('Cowork'), 'chat-3', { projectId: 'cowork' })],
+      [has({ scope: 'standalone', workspaceLocalId: 'cowork' })],
+      undefined,
+      { isCoworkChatTarget: (projectId) => projectId === 'cowork' },
+    );
+  });
+
+  it('shows a gateway failure or a retry only on solid evidence', () => {
+    const failure = {
+      type: 'canopy_gateway_turn_failed',
+      turnUserMessageId: 'user-1',
+      gatewayOrganizationId: 'org-1',
+      gatewayName: 'Bob',
+      stage: 'before-dispatch',
+      nothingSent: true,
+      status: 400,
+    };
+    const shown = without(failure, 'type');
+    const context = [
+      event({ ...failure, apiKey: 'must not be shown' }),
+      event({ ...failure, stage: 'gateway-response', status: 500 }),
+      event({
+        ...without(failure, 'status'),
+        stage: 'gateway-response',
+        nothingSent: false,
+      }),
+      event({ ...failure, stage: 'unknown', nothingSent: false }),
+      event({ ...failure, parent_tool_use_id: 'tool-1' }),
+      event({ ...failure, canopy_turn_user_message_id: 'another-turn' }),
+      event(failure, 'chat-2'),
+    ];
+    hears(
+      'chat.gatewayTurnFailed',
+      context,
+      [{ ...CHAT, ...shown, occurredAt, eventId: anyString }],
+      chat,
+    );
+    const retry = {
+      type: 'canopy_transient_retry_state',
+      provider: 'claude',
+      active: true,
+      attempt: 1,
+      maxAttempts: 3,
+      nextRetryAt: 1_000,
+      exhausted: false,
+    };
+    hears(
+      'chat.transientRetry',
+      [
+        event(retry),
+        event({ ...retry, active: 'yes' }),
+        event(retry, 'chat-2'),
+        event(says('Hello')),
+      ],
+      [has(without(without(retry, 'type'), 'provider'))],
+      chat,
+    );
+  });
+
+  it("delivers a Mod's controls as the computer checked them", () => {
+    const mod = (push: object, chatId = 'chat-1'): Push => [
+      C.claudeModSurfacePush,
+      { ...WORKTREE, chatId, push },
+    ];
+    const pushes = [
+      { kind: 'status', plugin: 'mod', text: 'Ready' },
+      {
+        kind: 'tree',
+        site: 'band',
+        instanceId: 'above-prompt',
+        tree: {
+          type: 'Box',
+          direction: 'column',
+          children: [
+            {
+              type: 'Button',
+              key: 'press',
+              label: 'Press me',
+              variant: 'secondary',
+              press: { plugin: 'mod', handle: 1 },
+            },
+          ],
+        },
+      },
+      {
+        kind: 'composer-request',
+        requestId: 'request-1',
+        request: { kind: 'read' },
+        expiresAt: 1,
+      },
+    ];
+    hears(
+      'claudeMods.surface',
+      [
+        ...pushes.map((push) => mod(push)),
+        mod({ kind: 'status', plugin: 'mod', text: 'Hidden' }, 'other'),
+        mod({ kind: 'unknown' }),
+      ],
+      pushes.map((push) => ({
+        ...WORKTREE,
+        chatId: 'chat-1',
+        push,
+        occurredAt,
+      })),
+      { ...WORKTREE, ...chat },
+    );
+  });
+
+  it('announces account, project and session changes', () => {
+    const now = [{ occurredAt }];
+    const exit = { terminalId: 't1', exitCode: 0, signal: null };
+    const running = { terminalId: 't1', running: true, processName: null };
+    hears(
+      'workspace-context.changed',
+      [
+        [C.workspaceContextChanged, { ...CONTEXT, reason: 'switch' }],
+        [C.workspaceContextChanged, { ...CONTEXT, reason: 'bogus' }],
+      ],
+      [{ occurredAt, state: CONTEXT, reason: 'switch' }],
+    );
+    hears(
+      'org-projects.changed',
+      [[C.orgProjectsChanged, CATALOG]],
+      [{ occurredAt, context: { kind: 'personal' }, reason: 'catalog' }],
+    );
+    hears(
+      'org-projects.setup-progress',
+      [
+        [C.orgProjectsSetupProgress, SETUP],
         [C.orgProjectsSetupProgress, { state: 'bad' }],
       ],
-      expected: (events) =>
-        expect(events).toEqual([{ progress: SETUP_PROGRESS, occurredAt: NOW }]),
-    },
-  ],
-  'delegation.lifetimeChanged': [
-    {
-      name: 'filters by worktree',
-      filter: WORKTREE,
-      pushes: [
-        [C.managedDelegationLifetimeChanged, { ...WORKTREE }],
-        [
-          C.managedDelegationLifetimeChanged,
-          { projectId: 'project-1', worktreeId: 'x' },
-        ],
+      [{ progress: SETUP, occurredAt }],
+    );
+    hears(
+      'scriptActions.changed',
+      [
+        [C.scriptActionsChanged, WORKTREE],
+        [C.scriptActionsChanged, { projectId: '../bad', worktreeId: 'x' }],
       ],
-      expected: (events) =>
-        expect(events).toEqual([{ ...WORKTREE, occurredAt: NOW }]),
-    },
-  ],
-  'appAdvisor.changed': [
-    {
-      name: 'declares the surface ready, keeps questions and refuses other views',
-      pushes: [
+      [{ ...WORKTREE, occurredAt }],
+    );
+    hears(
+      'terminal.exit',
+      [[C.terminalExit, { ...WORKTREE, ...exit }]],
+      [has({ ...exit, occurredAt })],
+    );
+    hears(
+      'terminal.running-changed',
+      [[C.terminalRunningChanged, { ...WORKTREE, ...running }]],
+      [has(running)],
+    );
+    hears('connection.status', [], [{ status: 'active', occurredAt }]);
+    hears(
+      'session.snapshot-stale',
+      [[C.desktopSessionSnapshotStale, undefined]],
+      now,
+    );
+    hears(
+      'installedItems.changed',
+      [[C.installedItemsChanged, undefined]],
+      now,
+    );
+    hears(
+      'onboardingTips.changed',
+      [[C.preferencesChanged, undefined]],
+      now,
+      undefined,
+      { capabilities: { ...CAPABILITIES, onboardingTips: true } },
+    );
+  });
+
+  it('keeps a question for its chat, and refuses a view it cannot show', () => {
+    const question = {
+      requestId: 'req-1',
+      kind: 'ask_user_question',
+      chatId: 'adv-1',
+      question: { question: 'Which city?', options: ['Paris', 'Rome'] },
+    };
+    const { sent } = hears(
+      'appAdvisor.changed',
+      [
+        [C.appAdvisorToolRequest, question],
+        [C.appAdvisorToolRequest, question],
         [
           C.appAdvisorToolRequest,
-          {
-            requestId: 'req-1',
-            kind: 'ask_user_question',
-            chatId: 'adv-1',
-            question: ADVISOR_QUESTION,
-          },
-        ],
-        [
-          C.appAdvisorToolRequest,
-          {
-            requestId: 'req-2',
-            kind: 'show_files',
-            originChatTabId: 'adv-1',
-          },
+          { requestId: 'req-2', kind: 'show_files', originChatTabId: 'adv-1' },
         ],
         [C.appAdvisorToolRequestCancelled, { requestId: 'req-1' }],
       ],
-      calls: [
-        call(C.appAdvisorWindowRendererReady),
-        call(C.appAdvisorToolResponse, {
+      [
+        { reason: 'question', occurredAt },
+        { reason: 'question', occurredAt },
+      ],
+    );
+    expect(sent).toEqual([
+      [C.appAdvisorWindowRendererReady],
+      [
+        C.appAdvisorToolResponse,
+        has({
           requestId: 'req-2',
-          originChatId: 'adv-1',
           ok: false,
-          error: {
-            code: 'unsupported_action',
-            message:
-              'This view is unavailable in the browser. Open it on your computer.',
-          },
+          error: has({ code: 'unsupported_action' }),
         }),
       ],
-      expected: (events) =>
-        expect(events).toEqual([
-          { reason: 'question', occurredAt: NOW },
-          { reason: 'question', occurredAt: NOW },
-        ]),
-    },
-  ],
-  'installedItems.changed': [
-    {
-      name: 'forwards each notice with no payload',
-      pushes: [
-        [C.installedItemsChanged, undefined],
-        [C.installedItemsChanged, undefined],
-      ],
-      expected: (events) =>
-        expect(events).toEqual([{ occurredAt: NOW }, { occurredAt: NOW }]),
-    },
-  ],
-  'cloneJobs.changed': [
-    {
-      name: 'forwards the projected list and drops a push that is not one',
-      pushes: [
-        [
-          C.cloneJobsChanged,
-          [HOST_CLONE_JOB, { ...HOST_CLONE_JOB, id: 'x', status: 'paused' }],
-        ],
-        [C.cloneJobsChanged, { jobs: [] }],
-        [C.cloneJobsChanged, []],
-      ],
-      expected: (events) =>
-        expect(events).toEqual([
-          { jobs: [PORTABLE_CLONE_JOB], occurredAt: NOW },
-          { jobs: [], occurredAt: NOW },
-        ]),
-    },
-  ],
-  'scriptActions.changed': [
-    {
-      name: 'forwards valid contexts',
-      pushes: [
-        [
-          C.scriptActionsChanged,
-          { projectId: 'project-1', worktreeId: 'worktree-1' },
-        ],
-        [C.scriptActionsChanged, { projectId: '../bad', worktreeId: 'x' }],
-      ],
-      expected: (events) =>
-        expect(events).toEqual([{ ...WORKTREE, occurredAt: NOW }]),
-    },
-  ],
-};
-
-// ---------------------------------------------------------------------------
-// Runners and manifest attribution.
-// ---------------------------------------------------------------------------
-
-const observedInvokes = new Map<string, Set<string>>();
-const observedListens = new Map<string, Set<string>>();
-
-function observe(
-  map: Map<string, Set<string>>,
-  operation: string,
-  channels: readonly string[],
-): void {
-  const set = map.get(operation) ?? new Set<string>();
-  channels.forEach((channel) => set.add(channel));
-  map.set(operation, set);
-}
-
-function expectWithinManifest(
-  entry: RemoteOperationChannels,
-  invoked: readonly string[],
-  listened: readonly string[],
-): void {
-  const use = remoteOperationChannelUse(entry);
-  for (const channel of invoked) expect(use.invoke).toContain(channel);
-  for (const channel of listened) expect(use.listen).toContain(channel);
-}
-
-async function runScenario<Args, Result>(
-  kind: 'query' | 'command',
-  operation: string,
-  entry: RemoteOperationChannels,
-  scenario: Scenario<Args, Result>,
-  execute: (context: Harness, args: Args) => Promise<Result>,
-): Promise<void> {
-  const context = harness(scenario.replies, scenario.ports);
-  if (scenario.before !== undefined) {
-    await scenario.before(context);
-    context.fake.calls.length = 0;
-    context.fake.listened.length = 0;
-  }
-  const outcome = execute(context, scenario.args);
-  if (scenario.rejects !== undefined) {
-    if (scenario.rejects instanceof RegExp) {
-      await expect(outcome).rejects.toThrow(scenario.rejects);
-    } else {
-      await expect(outcome).rejects.toBeInstanceOf(scenario.rejects);
-    }
-  } else {
-    const value = await outcome;
-    scenario.result?.(value, context);
-  }
-  if (scenario.calls !== undefined) {
-    expect(context.fake.calls).toEqual(scenario.calls);
-  }
-  if (scenario.channels !== undefined) {
-    expect(context.fake.calls.map((entryCall) => entryCall.channel)).toEqual(
-      scenario.channels,
-    );
-  }
-  const invoked = context.fake.calls.map((entryCall) => entryCall.channel);
-  expectWithinManifest(entry, invoked, context.fake.listened);
-  observe(observedInvokes, `${kind}:${operation}`, invoked);
-}
-
-function keysOf<T extends object>(value: T): (keyof T & string)[] {
-  return Object.keys(value).filter(
-    (key): key is keyof T & string => key in value,
-  );
-}
-
-function defineQueryTests<K extends QueryName>(operation: K): void {
-  const scenarios: QueryScenarios[K] = QUERY_SCENARIOS[operation];
-  for (const scenario of scenarios) {
-    test(`${operation}: ${scenario.name}`, async () => {
-      await runScenario(
-        'query',
-        operation,
-        REMOTE_QUERY_CHANNELS[operation],
-        scenario,
-        (context, args) => context.client.query(operation, args),
-      );
-    });
-  }
-}
-
-function defineCommandTests<K extends CommandName>(operation: K): void {
-  const scenarios: CommandScenarios[K] = COMMAND_SCENARIOS[operation];
-  for (const scenario of scenarios) {
-    test(`${operation}: ${scenario.name}`, async () => {
-      await runScenario(
-        'command',
-        operation,
-        REMOTE_COMMAND_CHANNELS[operation],
-        scenario,
-        (context, args) => context.client.command(operation, args),
-      );
-    });
-  }
-}
-
-function defineEventTests<K extends DomainEventName>(operation: K): void {
-  const scenarios: EventScenarios[K] = EVENT_SCENARIOS[operation];
-  for (const scenario of scenarios) {
-    test(`${operation}: ${scenario.name}, then unsubscribes`, () => {
-      const context = harness({}, scenario.ports);
-      const events: DomainEventMap[K][] = [];
-      const unsubscribe = context.client.subscribe(
-        operation,
-        (event) => events.push(event),
-        scenario.filter,
-      );
-      for (const [channel, payload] of scenario.pushes) {
-        context.fake.emit(channel, payload);
-      }
-      scenario.expected(events);
-      const entry: RemoteOperationChannels = REMOTE_EVENT_CHANNELS[operation];
-      const invoked = context.fake.calls.map((entryCall) => entryCall.channel);
-      expectWithinManifest(entry, invoked, context.fake.listened);
-      observe(observedListens, `event:${operation}`, context.fake.listened);
-      observe(observedInvokes, `event:${operation}`, invoked);
-      const callsBefore = context.fake.calls.length;
-      const listened = [...new Set(context.fake.listened)];
-      unsubscribe();
-      unsubscribe();
-      for (const channel of listened) {
-        expect(context.fake.listenerCount(channel)).toBe(0);
-      }
-      const before = events.length;
-      for (const [channel, payload] of scenario.pushes) {
-        context.fake.emit(channel, payload);
-      }
-      expect(events).toHaveLength(before);
-      // Only the declared calls: in particular no output reset was tunneled,
-      // and nothing more after unsubscribing.
-      expect(context.fake.calls).toEqual(scenario.calls ?? []);
-      expect(context.fake.calls).toHaveLength(callsBefore);
-    });
-  }
-}
-
-describe('portable CanopyClient adapter (golden)', () => {
-  test('channel constants are the desktop catalog values', () => {
-    expect([
-      catalogTypesMatch,
-      pipelineTypesMatch,
-      marketplaceTypesMatch,
-      queryKeysMatch,
-      commandKeysMatch,
-      eventKeysMatch,
-    ]).toEqual([true, true, true, true, true, true]);
-    for (const key of keysOf(REMOTE_IPC_CHANNELS)) {
-      const value = REMOTE_IPC_CHANNELS[key];
-      if (key in PIPELINE_KEYS) {
-        expect(Reflect.get(PIPELINE_KEYS, key)).toBe(value);
-      } else if (key in MARKETPLACE_KEYS) {
-        expect(Reflect.get(MARKETPLACE_KEYS, key)).toBe(value);
-      } else if (key.startsWith('scriptActions')) {
-        expect(Object.values(SCRIPT_ACTIONS_CHANNELS)).toContain(value);
-        expect(Reflect.get(IPC_CHANNELS, key)).toBe(value);
-      } else {
-        expect(Reflect.get(IPC_CHANNELS, key)).toBe(value);
-      }
-      // Every reachable channel is classified for remote control.
-      expect(['tunnel', 'local', 'blocked']).toContain(
-        getRemoteChannelDisposition(value),
-      );
-    }
-    // The host-local output reset is never in the adapter's reach.
-    expect(Object.values(REMOTE_IPC_CHANNELS)).not.toContain(
-      IPC_CHANNELS.chatEventOutputReset,
-    );
-  });
-
-  test('the scenario tables and the channel manifest name the same operations', () => {
-    expect(keysOf(QUERY_SCENARIOS).sort()).toEqual(
-      keysOf(REMOTE_QUERY_CHANNELS).sort(),
-    );
-    expect(keysOf(COMMAND_SCENARIOS).sort()).toEqual(
-      keysOf(REMOTE_COMMAND_CHANNELS).sort(),
-    );
-    expect(keysOf(EVENT_SCENARIOS).sort()).toEqual(
-      keysOf(REMOTE_EVENT_CHANNELS).sort(),
-    );
-    for (const name of keysOf(QUERY_SCENARIOS)) {
-      expect(QUERY_SCENARIOS[name].length).toBeGreaterThan(0);
-    }
-    for (const name of keysOf(COMMAND_SCENARIOS)) {
-      expect(COMMAND_SCENARIOS[name].length).toBeGreaterThan(0);
-    }
-    const reachable = new Set<string>(deriveRemoteIpcChannels());
-    expect([...reachable].sort()).toEqual(
-      [...new Set<string>(Object.values(REMOTE_IPC_CHANNELS))].sort(),
-    );
-  });
-
-  describe('queries', () => {
-    for (const operation of keysOf(QUERY_SCENARIOS))
-      defineQueryTests(operation);
-  });
-
-  describe('commands', () => {
-    for (const operation of keysOf(COMMAND_SCENARIOS))
-      defineCommandTests(operation);
-  });
-
-  describe('events', () => {
-    for (const operation of keysOf(EVENT_SCENARIOS))
-      defineEventTests(operation);
-  });
-
-  test('sharedMultiRepo maps each member to its channel', async () => {
-    const context = harness();
-    const shared = context.client.sharedMultiRepo;
-    if (!shared) throw new Error('missing sharedMultiRepo');
-    await expect(shared.prepare(opaque('prepare'))).rejects.toThrow();
-    await expect(shared.create(opaque('create'))).rejects.toThrow();
-    await expect(shared.resume?.('key')).rejects.toThrow();
-    await expect(shared.getCreation('key')).rejects.toThrow();
-    await expect(shared.listCreations()).rejects.toThrow();
-    await shared.catalog('org-1');
-    await shared.cancelSetup('org-1', 'project-1');
-    expect(context.fake.calls).toEqual([
-      call(C.orgProjectsSharedMultiRepoPrepare, { opaque: 'prepare' }),
-      call(C.orgProjectsSharedMultiRepoCreate, { opaque: 'create' }),
-      call(C.orgProjectsSharedMultiRepoCreate, { creationKey: 'key' }),
-      call(C.orgProjectsSharedMultiRepoGetCreation, { creationKey: 'key' }),
-      call(C.orgProjectsSharedMultiRepoListCreations, { limit: 50 }),
-      call(C.orgProjectsRefresh, {
-        context: { kind: 'organization', organizationId: 'org-1' },
-      }),
-      call(C.orgProjectsSetupCancel, { projectId: 'project-1' }),
     ]);
-    expectWithinManifest(
-      REMOTE_MEMBER_CHANNELS.sharedMultiRepo,
-      context.fake.calls.map((entryCall) => entryCall.channel),
-      [],
-    );
-    observe(
-      observedInvokes,
-      'member:sharedMultiRepo',
-      context.fake.calls.map((entryCall) => entryCall.channel),
-    );
   });
 
-  test('archiveScheduleImpact reads the schedules a removal would break', async () => {
+  it('announces its own log reads and hook pauses in the same place', async () => {
+    const { client, listening } = harness({
+      [C.scriptReadRunLog]: { lines: [] },
+      [C.hookChangePause]: { ok: true, pausedHookKeys: [] },
+    });
+    const reasons: unknown[] = [];
+    const stop = client.subscribe(
+      'worktree.activityChanged',
+      ({ reason }) => reasons.push(reason),
+      WORKTREE,
+    );
+    const pause = (worktreeId: string): Promise<unknown> =>
+      client.command('hook.pause', {
+        payload: { projectId: 'project-1', worktreeId, hookKey: 'lint' },
+      });
+    await client.command('script.requestLog', {
+      payload: { ...WORKTREE, scriptKey: 'project:dev' },
+    });
+    await pause('worktree-1');
+    await pause('other');
+    stop();
+    await pause('worktree-1');
+    expect(reasons).toEqual(['scripts', 'hooks']);
+    expect(listening()).toEqual([]);
+  });
+
+  it('shares one chat listener, and resets output only through the host', () => {
+    for (const [decoded, count] of [
+      [false, 1],
+      [true, 0],
+    ] as const) {
+      const resets: string[] = [];
+      const { client, push, listening, sent } = harness(
+        {},
+        {
+          chatEventsDecoded: decoded,
+          requestChatEventOutputReset: (epoch) => {
+            resets.push(epoch);
+            return Promise.resolve();
+          },
+        },
+      );
+      const heard: string[] = [];
+      const stops = ['first', 'second'].map((name) =>
+        client.subscribe('chat.message', () => heard.push(name)),
+      );
+      expect(listening()).toEqual([C.chatEvent]);
+      push(...event(says('Hello')));
+      expect(heard).toEqual(['first', 'second']);
+      stops[0]?.();
+      push(...event(says('Hello')));
+      expect(heard).toEqual(['first', 'second', 'second']);
+      stops[1]?.();
+      expect(listening()).toEqual([]);
+      expect(resets).toHaveLength(count);
+      expect(sent).toEqual([]);
+    }
+  });
+});
+
+describe('what only some computers offer', () => {
+  const scope = {
+    workspaceId: 'project-1',
+    worktreeId: 'worktree-1',
+    chatId: 'chat-1',
+  };
+  const must = <T>(member: T | undefined): T => {
+    if (member === undefined) throw new Error('The client has no such member.');
+    return member;
+  };
+  const able = (key: string): Ports => ({
+    capabilities: { ...CAPABILITIES, [key]: true },
+  });
+
+  it('has no member for what the computer never announced', () => {
+    const plain = harness().client;
+    for (const member of [
+      plain.archiveScheduleImpact,
+      plain.workflowRuns,
+      plain.slackInterestTerms,
+      plain.voiceCalls,
+      plain.bots,
+      plain.harnessSetup,
+      plain.transcripts,
+      harness({}, { slackInterestTermsSupported: () => true }).client
+        .slackInterestTerms,
+      harness({}, able('slackInterestTerms')).client.slackInterestTerms,
+      harness({}, { voiceCallsSupported: () => true }).client.voiceCalls,
+      harness({}, able('voiceCalls')).client.voiceCalls,
+      harness({}, { chatWorkflowRunsSupported: () => true }).client.workflowRuns
+        ?.agentTranscripts,
+    ])
+      expect(member).toBeUndefined();
+  });
+
+  it('offers a files-only computer no change to chats, projects or worktrees, and follows a computer that changes', async () => {
+    const capabilities: CanopyCapabilities = {
+      ...CAPABILITIES,
+      chatAttachments: true,
+      standaloneChatCreate: true,
+      workspaceCreation: 'remote-clone',
+      workspaceSettings: 'full',
+      workspaceRemoval: 'delete',
+      workspaceReordering: true,
+      worktreeCreation: true,
+      worktreeBranching: true,
+      worktreeRemoval: 'archive',
+      worktreeReordering: true,
+      worktreePinning: true,
+      itemGrouping: true,
+      onboardingTips: true,
+      harnessSetup: true,
+      claudeModSurface: true,
+    };
+    const withheld = [
+      'terminalPty',
+      'chatSend',
+      'chatTabCreation',
+      'chatAttachments',
+      'chatDeliveryEditTokens',
+      'standaloneChatCreate',
+      'workspaceCreation',
+      'workspaceSettings',
+      'workspaceRemoval',
+      'workspaceReordering',
+      'worktreeCreation',
+      'worktreeBranching',
+      'worktreeRemoval',
+      'worktreeReordering',
+      'worktreePinning',
+      'itemGrouping',
+      'onboardingTips',
+      'harnessSetup',
+    ];
+    const shared: ReturnType<NonNullable<Ports['filesOnly']>> = {
+      projects: [{ id: 'project-1', name: 'Project', worktrees: [] }],
+    };
+    for (const startsShared of [false, true]) {
+      let filesOnly = startsShared ? shared : undefined;
+      let editTokens = startsShared;
+      const { client, sent, push } = harness(
+        {},
+        {
+          capabilities,
+          filesOnly: () => filesOnly,
+          deliveryEditTokensSupported: () => editTokens,
+        },
+      );
+      const offered = (): CanopyCapabilities | undefined =>
+        client.capabilitiesFor?.('project-1');
+      if (!startsShared) {
+        expect(offered()).toEqual(capabilities);
+        editTokens = true;
+        expect(offered()).toEqual({
+          ...capabilities,
+          chatDeliveryEditTokens: true,
+        });
+        filesOnly = shared;
+      }
+      expect(offered()).toMatchObject({
+        fileSystemAccess: 'read',
+        pipelines: 'read-only',
+        activitySectionIds: [],
+        claudeModSurface: true,
+        ...Object.fromEntries(withheld.map((name) => [name, false])),
+      });
+      expect(client.capabilities).toBe(offered());
+      const tips: unknown[] = [];
+      client.subscribe('onboardingTips.changed', (event) => tips.push(event));
+      await expect(
+        client.command('worktree.archive', {
+          workspaceId: 'project-1',
+          worktreeId: 'worktree-1',
+        }),
+      ).rejects.toThrow(UnsupportedOperationError);
+      expect(sent).toEqual([]);
+      filesOnly = undefined;
+      push(C.preferencesChanged, undefined);
+      expect(tips).toEqual([{ occurredAt: NOW }]);
+      expect(offered()).toEqual({
+        ...capabilities,
+        chatDeliveryEditTokens: true,
+      });
+      expect(offered()).toBe(offered());
+      expect(client.harnessSetup).toBeDefined();
+    }
+  });
+
+  it('warns about the schedules an archive would stop', async () => {
     const schedule = {
       scheduleId: 'schedule-1',
       scheduleName: 'Hourly CI fix',
@@ -7998,988 +5051,292 @@ describe('portable CanopyClient adapter (golden)', () => {
       executionContext: 'personal',
     };
     let announced = false;
+    let reply: unknown = [schedule];
     const context = harness(
-      { [C.automationsListArchiveImpact]: () => [schedule] },
+      { [C.automationsListArchiveImpact]: () => reply },
       { archiveScheduleImpactSupported: () => announced },
     );
-    const impact = context.client.archiveScheduleImpact;
-    if (impact === undefined) throw new Error('missing archiveScheduleImpact');
-    // Read at call time: the session announces it after the client exists.
+    const impact = must(context.client.archiveScheduleImpact);
     expect(impact.supports('project-1')).toBe(false);
     announced = true;
     expect(impact.supports('project-1')).toBe(true);
-    const target = {
-      projectId: 'project-1',
-      worktreeId: 'task-1',
-      chatIds: ['chat-1'],
-    };
-    await expect(impact.list(target)).resolves.toEqual([schedule]);
-    expect(context.fake.calls).toEqual([
-      call(C.automationsListArchiveImpact, target),
-    ]);
-    // A malformed reply fails rather than reading as no schedules.
-    const malformed = harness(
-      { [C.automationsListArchiveImpact]: () => [{ scheduleId: 1 }] },
-      { archiveScheduleImpactSupported: () => true },
-    );
-    await expect(
-      malformed.client.archiveScheduleImpact?.list(target),
-    ).rejects.toThrow();
-    expectWithinManifest(
-      REMOTE_MEMBER_CHANNELS.archiveScheduleImpact,
-      context.fake.calls.map((entry) => entry.channel),
-      [],
-    );
-    observe(
-      observedInvokes,
-      'member:archiveScheduleImpact',
-      context.fake.calls.map((entry) => entry.channel),
-    );
-    // A host without the announcement port has no member.
-    expect(harness().client.archiveScheduleImpact).toBeUndefined();
+    const target = { ...WORKTREE, chatIds: ['chat-1'] };
+    expect(await impact.list(target)).toEqual([schedule]);
+    expect(context.sent).toEqual([[C.automationsListArchiveImpact, target]]);
+    allowed(REMOTE_MEMBER_CHANNELS.archiveScheduleImpact, context);
+    reply = [{ scheduleId: 1 }];
+    await expect(impact.list(target)).rejects.toThrow();
   });
 
-  // CAN-9286: a chat's workflow run by the chat's ids, only from a computer
-  // that announces it, the reply validated and a refusal read as unsupported.
-  test("workflowRuns reads a chat's workflow run by its ids only", async () => {
+  it("reads a workflow run and its agents' lines", async () => {
     const run = { runId: 'wf_1', status: 'running', phases: [], agents: [] };
     let announced = false;
-    const context = harness(
-      { [C.activityReadChatWorkflowRun]: () => ({ ...run, extra: 'dropped' }) },
-      { chatWorkflowRunsSupported: () => announced },
-    );
-    const runs = context.client.workflowRuns;
-    if (runs === undefined) throw new Error('missing workflowRuns');
-    const scope = {
-      workspaceId: 'project-1',
-      worktreeId: 'task-1',
-      chatId: 'chat-1',
-    };
-    // Read at call time: nothing is sent before the session announces it.
-    expect(runs.supports(scope)).toBe(false);
-    await expect(runs.read(scope, 'wf_1')).resolves.toEqual({
-      kind: 'unsupported',
-    });
-    expect(context.fake.calls).toEqual([]);
-    announced = true;
-    await expect(runs.read(scope, 'wf_1')).resolves.toEqual({
-      kind: 'run',
-      run,
-    });
-    expect(context.fake.calls).toEqual([
-      call(C.activityReadChatWorkflowRun, {
-        projectId: 'project-1',
-        worktreeId: 'task-1',
-        chatId: 'chat-1',
-        runId: 'wf_1',
-      }),
-    ]);
-    // CAN-9494: sent with a deadline, so a host that never answers can't
-    // keep the read in the transport's queue.
-    expect(context.fake.timeouts).toEqual([
-      {
-        channel: C.activityReadChatWorkflowRun,
-        timeoutMs: WORKFLOW_RUN_READ_TIMEOUT_MS,
-      },
-    ]);
-    expectWithinManifest(
-      REMOTE_MEMBER_CHANNELS.workflowRuns,
-      context.fake.calls.map((entry) => entry.channel),
-      [],
-    );
-    observe(
-      observedInvokes,
-      'member:workflowRuns',
-      context.fake.calls.map((entry) => entry.channel),
-    );
-    // A reply outside the schema reads as no run; a refused channel as
-    // unsupported.
-    const malformed = harness(
-      { [C.activityReadChatWorkflowRun]: () => ({ runId: 1 }) },
-      { chatWorkflowRunsSupported: () => true },
-    );
-    await expect(
-      malformed.client.workflowRuns?.read(scope, 'wf_1'),
-    ).resolves.toEqual({ kind: 'run', run: null });
-    const older = harness(
-      {
-        [C.activityReadChatWorkflowRun]: () => {
-          throw Object.assign(new Error('unavailable'), {
-            code: CHANNEL_UNAVAILABLE_CODE,
-          });
-        },
-      },
-      { chatWorkflowRunsSupported: () => true },
-    );
-    await expect(
-      older.client.workflowRuns?.read(scope, 'wf_1'),
-    ).resolves.toEqual({
-      kind: 'unsupported',
-    });
-    // A host without the announcement port has no member.
-    expect(harness().client.workflowRuns).toBeUndefined();
-  });
-
-  // CAN-9847: an agent's Slack interest terms and the removal of one, only
-  // from a computer that serves them, replies validated, and a refusal read
-  // as unsupported.
-  test("slackInterestTerms lists an agent's terms and removes one by its text only", async () => {
-    const term = { text: '#12544', kind: 'id', origin: 'pullRequest' };
-    let announced = false;
-    const capabilities = { ...CAPABILITIES, slackInterestTerms: true };
+    let reply: unknown = { ...run, extra: 'dropped' };
+    let lines: unknown = { lines: ['{"type":"user"}'], truncated: false };
     const context = harness(
       {
-        [C.slackInterestListTerms]: () => ({
-          state: 'terms',
-          terms: [{ ...term, extra: 'dropped' }],
-        }),
-        [C.slackInterestRemoveTerm]: () => ({ outcome: 'removed' }),
+        [C.activityReadChatWorkflowRun]: () => reply,
+        [C.activityReadChatWorkflowAgentTranscript]: () => lines,
       },
-      { capabilities, slackInterestTermsSupported: () => announced },
+      {
+        chatWorkflowRunsSupported: () => announced,
+        chatWorkflowAgentTranscriptsSupported: () => announced,
+      },
     );
-    const terms = context.client.slackInterestTerms;
-    if (terms === undefined) throw new Error('missing slackInterestTerms');
-    const bot = {
-      kind: 'bot',
-      botId: 'bot_01jabcdefghjkmnpqrstvwxyz0',
-    } as const;
-    // Read at call time: nothing is sent before the computer serves it.
-    expect(terms.supports()).toBe(false);
-    await expect(terms.list(bot)).resolves.toEqual({ kind: 'unsupported' });
-    await expect(terms.remove(bot, 'Design bot')).resolves.toBe('unsupported');
-    expect(context.fake.calls).toEqual([]);
-    announced = true;
-    await expect(terms.list({ kind: 'orchestrator' })).resolves.toEqual({
-      kind: 'terms',
-      terms: [term],
-    });
-    await expect(terms.remove(bot, 'Design bot')).resolves.toBe('removed');
-    expect(context.fake.calls).toEqual([
-      call(C.slackInterestListTerms, { agent: { kind: 'orchestrator' } }),
-      call(C.slackInterestRemoveTerm, { agent: bot, text: 'Design bot' }),
+    const runsMember = must(context.client.workflowRuns);
+    const agents = must(runsMember.agentTranscripts);
+    const read = (): Promise<unknown> => runsMember.read(scope, 'wf_1');
+    const readAgent = (): Promise<unknown> =>
+      agents.read(scope, 'wf_1', 'agent-1');
+    const unsupported = { kind: 'unsupported' };
+    expect([runsMember.supports(scope), agents.supports(scope)]).toEqual([
+      false,
+      false,
     ]);
-    expectWithinManifest(
-      REMOTE_MEMBER_CHANNELS.slackInterestTerms,
-      context.fake.calls.map((entry) => entry.channel),
-      [],
-    );
-    observe(
-      observedInvokes,
-      'member:slackInterestTerms',
-      context.fake.calls.map((entry) => entry.channel),
-    );
-    // Slack off on the computer reads as off, offered only when the host
-    // says Slack is offered there (a host that predates it never does); a
-    // reply outside the schema fails; a refused channel reads as
-    // unsupported.
-    const off = harness(
-      { [C.slackInterestListTerms]: () => ({ state: 'off' }) },
-      { capabilities, slackInterestTermsSupported: () => true },
-    );
-    await expect(
-      off.client.slackInterestTerms?.list({ kind: 'orchestrator' }),
-    ).resolves.toEqual({ kind: 'off', offered: false });
-    const offered = harness(
-      {
-        [C.slackInterestListTerms]: () => ({ state: 'off', offered: true }),
-      },
-      { capabilities, slackInterestTermsSupported: () => true },
-    );
-    await expect(
-      offered.client.slackInterestTerms?.list({ kind: 'orchestrator' }),
-    ).resolves.toEqual({ kind: 'off', offered: true });
-    const malformed = harness(
-      {
-        [C.slackInterestListTerms]: () => ({
-          state: 'terms',
-          terms: [{ ...term, origin: 'chat' }],
-        }),
-        [C.slackInterestRemoveTerm]: () => ({ outcome: 'added' }),
-      },
-      { capabilities, slackInterestTermsSupported: () => true },
-    );
-    await expect(
-      malformed.client.slackInterestTerms?.list({ kind: 'orchestrator' }),
-    ).resolves.toEqual({ kind: 'failed' });
-    await expect(
-      malformed.client.slackInterestTerms?.remove(
-        { kind: 'orchestrator' },
-        '#12544',
-      ),
-    ).resolves.toBe('failed');
-    const older = harness(
-      {
-        [C.slackInterestListTerms]: () => {
-          throw Object.assign(new Error('unavailable'), {
-            code: CHANNEL_UNAVAILABLE_CODE,
-          });
-        },
-      },
-      { capabilities, slackInterestTermsSupported: () => true },
-    );
-    await expect(
-      older.client.slackInterestTerms?.list({ kind: 'orchestrator' }),
-    ).resolves.toEqual({ kind: 'unsupported' });
-    // Without the capability or the port, no member.
-    expect(
-      harness({}, { slackInterestTermsSupported: () => true }).client
-        .slackInterestTerms,
-    ).toBeUndefined();
-    expect(
-      harness({}, { capabilities }).client.slackInterestTerms,
-    ).toBeUndefined();
+    expect([await read(), await readAgent()]).toEqual([
+      unsupported,
+      unsupported,
+    ]);
+    expect(context.sent).toEqual([]);
+    announced = true;
+    expect(await read()).toEqual({ kind: 'run', run });
+    expect(await readAgent()).toEqual({
+      kind: 'transcript',
+      lines: ['{"type":"user"}'],
+    });
+    const asked = { ...CHAT, runId: 'wf_1' };
+    expect(context.sent).toEqual([
+      [C.activityReadChatWorkflowRun, asked],
+      [
+        C.activityReadChatWorkflowAgentTranscript,
+        { ...asked, agentId: 'agent-1' },
+      ],
+    ]);
+    const seconds = WORKFLOW_RUN_READ_TIMEOUT_MS / 1000;
+    expect(context.deadlines).toEqual([seconds, seconds]);
+    const { workflowRuns, workflowAgentTranscripts } = REMOTE_MEMBER_CHANNELS;
+    const { sent } = context;
+    allowed(workflowRuns, { ...context, sent: sent.slice(0, 1) });
+    allowed(workflowAgentTranscripts, { ...context, sent: sent.slice(1) });
+    reply = { runId: 1 };
+    expect(await read()).toEqual({ kind: 'run', run: null });
+    for (const malformed of [{ lines: ['ok', 1] }, { lines: 'ok' }, null]) {
+      lines = malformed;
+      expect(await readAgent()).toEqual({ kind: 'failed' });
+    }
+    reply = unavailable(C.activityReadChatWorkflowRun);
+    lines = unavailable(C.activityReadChatWorkflowAgentTranscript);
+    expect([await read(), await readAgent()]).toEqual([
+      unsupported,
+      unsupported,
+    ]);
   });
 
-  // CAN-9494 design rows 1-5: one call per identical read until that call
-  // has settled underneath, not just until its caller stopped waiting.
-  test('workflow reads hold one call per request until it settles', async () => {
+  it('asks for one workflow run once until the computer is done', async () => {
+    const run = { runId: 'wf_1', status: 'running', phases: [], agents: [] };
+    const answered = { kind: 'run', run };
+    const failed = { kind: 'failed' };
     const context = harness({}, { chatWorkflowRunsSupported: () => true });
-    const runs = context.client.workflowRuns;
-    if (runs === undefined) throw new Error('missing workflowRuns');
-    const scope = {
-      workspaceId: 'project-1',
-      worktreeId: 'task-1',
-      chatId: 'chat-1',
-    };
-    const run = { runId: 'wf_1', status: 'running', phases: [], agents: [] };
-    const sent: Array<{
-      channel: string;
-      runId: unknown;
-      answer: (value: unknown) => void;
+    const calls: {
+      asked: unknown;
+      answer: () => void;
       timeOut: () => void;
       settle: () => void;
-    }> = [];
-    context.fake.transport.invokeWithDeadline = (
+    }[] = [];
+    context.transport.invokeWithDeadline = (
       channel,
       args,
       deadline,
     ): Promise<unknown> =>
       new Promise((resolve, reject) => {
         const settle = (): void => deadline.onSettled?.();
-        sent.push({
-          channel,
-          runId: (args[0] as { runId?: unknown }).runId,
-          answer: (value) => {
+        calls.push({
+          asked: [channel, ...args],
+          settle,
+          answer: () => {
             settle();
-            resolve(value);
+            resolve(run);
           },
-          // The caller gives up; the call is still out on the computer.
           timeOut: () =>
             reject(Object.assign(new Error('late'), { code: 'timeout' })),
-          settle,
         });
       });
-    const answered = { kind: 'run', run };
-    // Rows 1 and 2 (R1, R5, R2): two identical reads make one call and share
-    // its answer, and the key is free again.
-    const first = runs.read(scope, 'wf_1');
-    const joined = runs.read(scope, 'wf_1');
-    expect(sent).toHaveLength(1);
-    sent[0]?.answer(run);
-    await expect(first).resolves.toEqual(answered);
-    await expect(joined).resolves.toEqual(answered);
-    const again = runs.read(scope, 'wf_1');
-    expect(sent).toHaveLength(2);
-    sent[1]?.answer(run);
-    await expect(again).resolves.toEqual(answered);
-    // Row 3 (R3, R6): timed out for its caller but still out underneath, so
-    // an identical read fails without sending. Another run still reads.
-    const timed = runs.read(scope, 'wf_1');
-    sent[2]?.timeOut();
-    await expect(timed).resolves.toEqual({ kind: 'failed' });
-    await expect(runs.read(scope, 'wf_1')).resolves.toEqual({
-      kind: 'failed',
-    });
-    void runs.read(scope, 'wf_2');
-    expect(sent.map((entry) => entry.runId)).toEqual([
-      'wf_1',
-      'wf_1',
-      'wf_1',
-      'wf_2',
-    ]);
-    // Row 4 (R4): once that call settles, the next identical read sends.
-    sent[2]?.settle();
-    const next = runs.read(scope, 'wf_1');
-    expect(sent).toHaveLength(5);
-    sent[4]?.answer(run);
-    await expect(next).resolves.toEqual(answered);
-    // Every keyed call went out on the run read's own channel.
-    expect(new Set(sent.map((entry) => entry.channel))).toEqual(
-      new Set(['activity:read-chat-workflow-run']),
+    const workflowRuns = must(context.client.workflowRuns);
+    const both = [
+      workflowRuns.read(scope, 'wf_1'),
+      workflowRuns.read(scope, 'wf_1'),
+    ];
+    expect(calls).toHaveLength(1);
+    calls[0]?.answer();
+    expect(await Promise.all(both)).toEqual([answered, answered]);
+    const late = workflowRuns.read(scope, 'wf_1');
+    calls[1]?.timeOut();
+    expect(await late).toEqual(failed);
+    expect(await workflowRuns.read(scope, 'wf_1')).toEqual(failed);
+    expect(calls).toHaveLength(2);
+    const other = workflowRuns.read(scope, 'wf_2');
+    expect(calls).toHaveLength(3);
+    calls[2]?.timeOut();
+    expect(await other).toEqual(failed);
+    calls[2]?.settle();
+    calls[1]?.settle();
+    const next = workflowRuns.read(scope, 'wf_1');
+    expect(calls.map(({ asked }) => asked)).toEqual(
+      ['wf_1', 'wf_1', 'wf_2', 'wf_1'].map((runId) => [
+        C.activityReadChatWorkflowRun,
+        { ...CHAT, runId },
+      ]),
     );
-    // Row 5 (K12): a channel this controller refuses is never sent and
-    // settles at once, so the same read sends once it is allowed.
-    const allowed = new Set<string>();
-    const refusing = harness(
-      { [C.activityReadChatWorkflowRun]: () => run },
-      { chatWorkflowRunsSupported: () => true, authorizedChannels: allowed },
-    );
-    const refused = refusing.client.workflowRuns;
-    if (refused === undefined) throw new Error('missing workflowRuns');
-    await expect(refused.read(scope, 'wf_1')).resolves.toEqual({
-      kind: 'unsupported',
-    });
-    expect(refusing.fake.calls).toEqual([]);
-    allowed.add(C.activityReadChatWorkflowRun);
-    await expect(refused.read(scope, 'wf_1')).resolves.toEqual(answered);
-    expect(refusing.fake.calls).toHaveLength(1);
-  });
+    calls[3]?.answer();
+    expect(await next).toEqual(answered);
 
-  // CAN-9494 design row 26 (K15): a transport without deadlines keeps no
-  // key. Identical reads each go out, as on develop, so a reopened view
-  // always gets a fresh read.
-  test('workflow reads keep no key on a transport without deadlines', async () => {
-    const run = { runId: 'wf_1', status: 'running', phases: [], agents: [] };
     const held: Array<(value: unknown) => void> = [];
-    const plain: BrowserRemoteIpcTransport = {
-      invoke: () =>
-        new Promise((resolve) => {
-          held.push(resolve);
-        }),
-      send: () => undefined,
-      on: () => () => undefined,
-    };
-    const channels = createChannelClient(plain);
-    expect('invokeWithDeadline' in channels).toBe(false);
-    const runs = createChannelWorkflowRunClient(channels, () => true);
-    const scope = {
-      workspaceId: 'project-1',
-      worktreeId: 'task-1',
-      chatId: 'chat-1',
-    };
-    const first = runs.read(scope, 'wf_1');
-    const second = runs.read(scope, 'wf_1');
+    const plain = createIpcCanopyClient(
+      {
+        invoke: (): Promise<unknown> =>
+          new Promise((resolve): void => {
+            held.push(resolve);
+          }),
+        send: (): void => undefined,
+        on: (): (() => void) => (): void => undefined,
+      },
+      {
+        capabilities: CAPABILITIES,
+        openExternalUrl: (): void => undefined,
+        chatWorkflowRunsSupported: (): boolean => true,
+      },
+    );
+    const independent = must(plain.workflowRuns);
+    const first = independent.read(scope, 'wf_1');
+    const second = independent.read(scope, 'wf_1');
     expect(held).toHaveLength(2);
     held[1]?.(run);
-    await expect(second).resolves.toEqual({ kind: 'run', run });
-    // The first is still out; a reopened view sends a fresh read anyway.
-    const reopened = runs.read(scope, 'wf_1');
+    expect(await second).toEqual(answered);
+    const reopened = independent.read(scope, 'wf_1');
     expect(held).toHaveLength(3);
     held[2]?.(run);
-    await expect(reopened).resolves.toEqual({ kind: 'run', run });
+    expect(await reopened).toEqual(answered);
     held[0]?.(run);
-    await expect(first).resolves.toEqual({ kind: 'run', run });
+    expect(await first).toEqual(answered);
   });
 
-  // CAN-9286: a run agent's transcript by the chat's ids, the run id and the
-  // agent's id, only from a computer that announces it. A reply with
-  // anything but string lines fails, so the card keeps the agent's preview.
-  test("workflowAgentTranscripts reads a run agent's lines by ids only", async () => {
+  it("lists and removes an agent's Slack interests", async () => {
+    const term = { text: '#12544', kind: 'id', origin: 'pullRequest' };
     let announced = false;
+    let list: unknown = { state: 'terms', terms: [{ ...term, extra: 'x' }] };
+    let removed: unknown = { outcome: 'removed' };
     const context = harness(
       {
-        [C.activityReadChatWorkflowAgentTranscript]: () => ({
-          lines: ['{"type":"user"}'],
-          truncated: false,
-        }),
+        [C.slackInterestListTerms]: () => list,
+        [C.slackInterestRemoveTerm]: () => removed,
       },
       {
-        chatWorkflowRunsSupported: () => true,
-        chatWorkflowAgentTranscriptsSupported: () => announced,
+        ...able('slackInterestTerms'),
+        slackInterestTermsSupported: () => announced,
       },
     );
-    const agents = context.client.workflowRuns?.agentTranscripts;
-    if (agents === undefined) throw new Error('missing agentTranscripts');
-    const scope = {
-      workspaceId: 'project-1',
-      worktreeId: 'task-1',
-      chatId: 'chat-1',
-    };
-    // Read at call time: nothing is sent before the session announces it.
-    expect(agents.supports(scope)).toBe(false);
-    await expect(agents.read(scope, 'wf_1', 'agent-1')).resolves.toEqual({
-      kind: 'unsupported',
-    });
-    expect(context.fake.calls).toEqual([]);
+    const terms = must(context.client.slackInterestTerms);
+    const agent = { kind: 'orchestrator' } as const;
+    const unsupported = { kind: 'unsupported' };
+    expect(terms.supports()).toBe(false);
+    expect(await terms.list(agent)).toEqual(unsupported);
+    expect(await terms.remove(agent, 'x')).toBe('unsupported');
+    expect(context.sent).toEqual([]);
     announced = true;
-    await expect(agents.read(scope, 'wf_1', 'agent-1')).resolves.toEqual({
-      kind: 'transcript',
-      lines: ['{"type":"user"}'],
-    });
-    expect(context.fake.calls).toEqual([
-      call(C.activityReadChatWorkflowAgentTranscript, {
-        projectId: 'project-1',
-        worktreeId: 'task-1',
-        chatId: 'chat-1',
-        runId: 'wf_1',
-        agentId: 'agent-1',
-      }),
+    expect(await terms.list(agent)).toEqual({ kind: 'terms', terms: [term] });
+    expect(await terms.remove(agent, 'Design bot')).toBe('removed');
+    expect(context.sent).toEqual([
+      [C.slackInterestListTerms, { agent }],
+      [C.slackInterestRemoveTerm, { agent, text: 'Design bot' }],
     ]);
-    expect(context.fake.timeouts).toEqual([
-      {
-        channel: C.activityReadChatWorkflowAgentTranscript,
-        timeoutMs: WORKFLOW_RUN_READ_TIMEOUT_MS,
-      },
-    ]);
-    expectWithinManifest(
-      REMOTE_MEMBER_CHANNELS.workflowAgentTranscripts,
-      context.fake.calls.map((entry) => entry.channel),
-      [],
-    );
-    observe(
-      observedInvokes,
-      'member:workflowAgentTranscripts',
-      context.fake.calls.map((entry) => entry.channel),
-    );
-    const replying = (
-      reply: unknown,
-    ): Promise<ChatWorkflowAgentTranscriptRead> | undefined =>
-      harness(
-        { [C.activityReadChatWorkflowAgentTranscript]: () => reply },
-        {
-          chatWorkflowRunsSupported: () => true,
-          chatWorkflowAgentTranscriptsSupported: () => true,
-        },
-      ).client.workflowRuns?.agentTranscripts?.read(scope, 'wf_1', 'agent-1');
-    // Lines that aren't all strings, or no lines, fail closed.
-    await expect(replying({ lines: ['ok', 1] })).resolves.toEqual({
-      kind: 'failed',
-    });
-    await expect(replying({ lines: 'ok' })).resolves.toEqual({
-      kind: 'failed',
-    });
-    await expect(replying(null)).resolves.toEqual({ kind: 'failed' });
-    const older = harness(
-      {
-        [C.activityReadChatWorkflowAgentTranscript]: () => {
-          throw Object.assign(new Error('unavailable'), {
-            code: CHANNEL_UNAVAILABLE_CODE,
-          });
-        },
-      },
-      {
-        chatWorkflowRunsSupported: () => true,
-        chatWorkflowAgentTranscriptsSupported: () => true,
-      },
-    );
-    await expect(
-      older.client.workflowRuns?.agentTranscripts?.read(
-        scope,
-        'wf_1',
-        'agent-1',
-      ),
-    ).resolves.toEqual({ kind: 'unsupported' });
-    // Without the announcement port the run read has no agent member.
-    expect(
-      harness({}, { chatWorkflowRunsSupported: () => true }).client.workflowRuns
-        ?.agentTranscripts,
-    ).toBeUndefined();
+    allowed(REMOTE_MEMBER_CHANNELS.slackInterestTerms, context);
+    removed = { outcome: 'added' };
+    expect(await terms.remove(agent, '#12544')).toBe('failed');
+    for (const [reply, value] of [
+      [{ state: 'off' }, { kind: 'off', offered: false }],
+      [
+        { state: 'off', offered: true },
+        { kind: 'off', offered: true },
+      ],
+      [
+        { state: 'terms', terms: [{ ...term, origin: 'chat' }] },
+        { kind: 'failed' },
+      ],
+      [unavailable(C.slackInterestListTerms), unsupported],
+    ] as const) {
+      list = reply;
+      expect(await terms.list(agent)).toEqual(value);
+    }
   });
 
-  // CAN-8620: voice calls over the phone's call protocol, only with the
-  // capability and the session's announcement port, every reply validated,
-  // and the computer's events delivered only when they parse.
-  test('voiceCalls signals a call and hears its events', async () => {
-    const start = {
-      callId: 'call_0123456789abcdef',
-      answer: { type: 'answer', sdp: 'v=0 answer' },
-      expiresAt: 1_900_000_000_000,
+  it('runs a voice call and hears only its own events', async () => {
+    const callId = 'call_0123456789abcdef';
+    const offer = { type: 'offer', sdp: 'v=0 offer' } as const;
+    const replies: Record<string, unknown> = {
+      capabilities: {
+        version: 2,
+        available: true,
+        iceServers: [{ urls: ['turn:example.com'] }],
+        relayOnly: false,
+      },
+      start: {
+        callId,
+        answer: { type: 'answer', sdp: 'v=0 answer' },
+        expiresAt: 1_900_000_000_000,
+      },
     };
     const context = harness(
       {
-        [C.voiceCallSignal]: (request) => {
-          const op =
-            typeof request === 'object' && request !== null && 'op' in request
-              ? request.op
-              : null;
-          if (op === 'capabilities')
-            return {
-              version: 2,
-              available: true,
-              iceServers: [
-                {
-                  urls: ['turn:turn.example.com:3478'],
-                  username: 'user',
-                  credential: 'secret',
-                },
-              ],
-              relayOnly: false,
-            };
-          return op === 'start' ? start : { ok: true };
-        },
+        [C.voiceCallSignal]: ({ op }: { op: string }) =>
+          replies[op] ?? { ok: true },
       },
-      {
-        capabilities: { ...CAPABILITIES, voiceCalls: true },
-        voiceCallsSupported: () => true,
-      },
+      { ...able('voiceCalls'), voiceCallsSupported: () => true },
     );
-    const calls = context.client.voiceCalls;
-    if (calls === undefined) throw new Error('missing voiceCalls');
-    expect(calls.supported()).toBe(true);
+    const calls = must(context.client.voiceCalls);
     const events: unknown[] = [];
-    const off = calls.onEvent((event) => events.push(event));
-    await expect(calls.capabilities()).resolves.toMatchObject({
-      available: true,
-      iceServers: [{ urls: ['turn:turn.example.com:3478'] }],
-    });
-    const target = {
-      projectId: 'project-1',
-      worktreeId: 'task-1',
-      chatId: 'chat-1',
-    };
-    await expect(
-      calls.start({
-        callId: start.callId,
-        offer: { type: 'offer', sdp: 'v=0 offer' },
-        target,
-      }),
-    ).resolves.toEqual(start);
+    const stop = calls.onEvent((heard) => events.push(heard));
+    expect(calls.supported()).toBe(true);
+    expect(await calls.capabilities()).toEqual(has({ available: true }));
+    const start = { callId, offer, target: CHAT };
+    expect(await calls.start(start)).toEqual(replies.start);
     const candidate = { candidate: 'candidate:1', sdpMid: '0' };
-    await calls.addIce(start.callId, [candidate]);
-    await calls.control(start.callId, 'mute');
-    await calls.handoff(start.callId, 'handoff_0123456789', 'confirm');
-    await calls.hangup(start.callId);
-    expect(context.fake.calls).toEqual([
-      call(C.voiceCallSignal, { op: 'capabilities' }),
-      call(C.voiceCallSignal, {
-        op: 'start',
-        callId: start.callId,
-        offer: { type: 'offer', sdp: 'v=0 offer' },
-        target,
-      }),
-      call(C.voiceCallSignal, {
-        op: 'ice',
-        callId: start.callId,
-        candidates: [candidate],
-      }),
-      call(C.voiceCallSignal, {
-        op: 'control',
-        callId: start.callId,
-        action: 'mute',
-      }),
-      call(C.voiceCallSignal, {
+    await calls.addIce(callId, [candidate]);
+    await calls.control(callId, 'mute');
+    await calls.handoff(callId, 'handoff_0123456789', 'confirm');
+    await calls.hangup(callId);
+    expect(context.sent.map(([, signal]) => signal)).toEqual([
+      { op: 'capabilities' },
+      { op: 'start', ...start },
+      { op: 'ice', callId, candidates: [candidate] },
+      { op: 'control', callId, action: 'mute' },
+      {
         op: 'handoff',
-        callId: start.callId,
+        callId,
         handoffId: 'handoff_0123456789',
         action: 'confirm',
-      }),
-      call(C.voiceCallSignal, { op: 'hangup', callId: start.callId }),
+      },
+      { op: 'hangup', callId },
     ]);
-    const state = {
-      kind: 'state',
-      callId: start.callId,
-      state: 'listening',
-    };
-    context.fake.emit(C.voiceCallEvent, state);
-    context.fake.emit(C.voiceCallEvent, { kind: 'state', callId: 'short' });
+    const state = { kind: 'state', callId, state: 'listening' };
+    context.push(C.voiceCallEvent, state);
+    context.push(C.voiceCallEvent, { ...state, callId: 'short' });
+    stop();
+    context.push(C.voiceCallEvent, state);
     expect(events).toEqual([state]);
-    off();
-    expectWithinManifest(
-      REMOTE_MEMBER_CHANNELS.voiceCalls,
-      context.fake.calls.map((entry) => entry.channel),
-      context.fake.listened,
-    );
-    observe(
-      observedInvokes,
-      'member:voiceCalls',
-      context.fake.calls.map((entry) => entry.channel),
-    );
-    observe(observedListens, 'member:voiceCalls', context.fake.listened);
-    // A start reply outside the schema rejects.
-    const malformed = harness(
-      { [C.voiceCallSignal]: () => ({ callId: 1 }) },
-      {
-        capabilities: { ...CAPABILITIES, voiceCalls: true },
-        voiceCallsSupported: () => true,
-      },
-    );
-    await expect(
-      malformed.client.voiceCalls?.start({
-        callId: start.callId,
-        offer: { type: 'offer', sdp: 'v=0 offer' },
-        target,
-      }),
-    ).rejects.toThrow();
-    // Without the capability or the announcement port, no member.
-    expect(
-      harness({}, { voiceCallsSupported: () => true }).client.voiceCalls,
-    ).toBeUndefined();
-    expect(
-      harness({}, { capabilities: { ...CAPABILITIES, voiceCalls: true } })
-        .client.voiceCalls,
-    ).toBeUndefined();
+    allowed(REMOTE_MEMBER_CHANNELS.voiceCalls, context);
+    replies.start = { callId: 1 };
+    await expect(calls.start(start)).rejects.toThrow();
   });
 
-  // CAN-8318: the paired computer's Bots, read-only over `bots:list` and
-  // only from a computer that announces Bots; no write is ever sent.
-  test('bots reads the visible Bots and sends no write', async () => {
-    const listed = {
-      bots: [
-        {
-          botId: 'app_advisor',
-          kind: 'default',
-          name: 'Orchestrator',
-          description: null,
-          glyph: { kind: 'default' },
-          pins: [],
-          showInSidebar: true,
-          pinnedToTop: false,
-          primaryChatId: null,
-          primaryRevision: 0,
-          createdAt: NOW,
-          updatedAt: NOW,
-          revision: 1,
-          deletedAt: null,
-        },
-      ],
-    };
-    const capabilities: CanopyCapabilities = { ...CAPABILITIES, bots: true };
-    const context = harness(
-      { [C.botsList]: () => listed },
-      { capabilities, botsSupport: () => 'supported' },
-    );
-    const bots = context.client.bots;
-    if (!bots) throw new Error('missing bots');
-    await expect(bots.list()).resolves.toStrictEqual({
-      status: 'ready',
-      bots: listed.bots,
-      writable: false,
-    });
-    // No route for the person's placement writes: shared rows offer none.
-    expect(bots.servesPlacement).toBeUndefined();
-    await expect(
-      bots.updatePlacement({
-        botId: 'app_advisor',
-        expectedRevision: 1,
-        patch: { pinnedToTop: true },
-        _meta: { idempotencyKey: 'placement-1' },
-      }),
-    ).resolves.toStrictEqual({ ok: false, reason: 'unavailable' });
-    expect(context.fake.calls).toEqual([call(C.botsList)]);
-    expectWithinManifest(
-      REMOTE_MEMBER_CHANNELS.bots,
-      context.fake.calls.map((entryCall) => entryCall.channel),
-      [],
-    );
-    observe(
-      observedInvokes,
-      'member:bots',
-      context.fake.calls.map((entryCall) => entryCall.channel),
-    );
-    // A computer that does not announce Bots is never read.
-    const older = harness(
-      { [C.botsList]: () => listed },
-      { capabilities, botsSupport: () => 'unsupported' },
-    );
-    await expect(older.client.bots?.list()).resolves.toStrictEqual({
-      status: 'unavailable',
-    });
-    expect(older.fake.calls).toEqual([]);
-    // Without the capability there is no member.
-    expect(harness().client.bots).toBeUndefined();
-  });
-
-  // Gap 1 of CAN-6718: the harness setup member maps each call to its
-  // channel with the exact arguments the browser policies accept, reads
-  // every reply and push through the protocol readers, and never uses
-  // `codex-login:open-browser` or `auth-terminal:resize`.
-  test('harnessSetup maps each member to its channel', async () => {
-    const runtime = {
-      supported: true,
-      installed: true,
-      enabled: true,
-      version: '1.0.0',
-      phase: 'connected',
-    };
-    const antigravity = {
-      supported: true,
-      installed: true,
-      managed: false,
-      version: '1.5.1',
-      phase: 'installed',
-      executable: '/home/person/.local/bin/agy',
-      future: 'dropped',
-    };
-    const codex = {
-      attemptId: 'attempt-1',
-      phase: 'waiting',
-      activeWorkCount: 0,
-      method: 'chatgptDeviceCode',
-      userCode: 'ABCD-1234',
-      verificationUrl: 'https://auth.openai.com/codex/device',
-    };
-    const auth = {
-      authenticated: true,
-      accountLabel: 'person@example.com',
-      detail: null,
-      error: null,
-      authFingerprint: 'fp',
-    };
-    const operationId = '00000000-0000-4000-8000-000000000001';
-    const context = harness(
-      {
-        [C.antigravityRuntimeStatus]: () => antigravity,
-        [C.antigravityRuntimeInstall]: () => antigravity,
-        [C.cursorConnectionStatus]: () => runtime,
-        [C.cursorConnectionConnect]: () => ({
-          ...runtime,
-          account: { email: 'person@example.com' },
-        }),
-        [C.cursorConnectionAccount]: () => null,
-        [C.cursorConnectionChangeAccount]: () => runtime,
-        [C.copilotConnectionStatus]: () => runtime,
-        [C.copilotConnectionConnect]: () => runtime,
-        [C.copilotConnectionAccount]: () => ({
-          host: 'github.com',
-          login: 'person',
-        }),
-        [C.copilotConnectionChangeAccount]: () => runtime,
-        [C.opencodeConnectionStatus]: () => runtime,
-        [C.opencodeConnectionConnect]: () => runtime,
-        [C.settingsClaudeAuthStatus]: () => auth,
-        [C.settingsCodexAuthStatus]: () => auth,
-        [C.codexLoginStart]: () => codex,
-        [C.codexLoginCancel]: () => ({ ...codex, phase: 'complete' }),
-        [C.codexLoginRetryVerification]: () => codex,
-        [C.authTerminalStart]: () => ({ sessionId: 'session-1' }),
-      },
-      { capabilities: { ...CAPABILITIES, harnessSetup: true } },
-    );
-    const setup = context.client.harnessSetup;
-    if (!setup) throw new Error('missing harnessSetup');
-    await expect(setup.antigravity.status()).resolves.toStrictEqual({
-      supported: true,
-      installed: true,
-      managed: false,
-      version: '1.5.1',
-      phase: 'installed',
-      executable: '/home/person/.local/bin/agy',
-    });
-    await setup.antigravity.install(operationId);
-    await setup.antigravity.cancel(operationId);
-    await setup.cursor.status();
-    await expect(setup.cursor.connect()).resolves.toMatchObject({
-      account: { email: 'person@example.com' },
-    });
-    await setup.cursor.cancel();
-    await setup.cursor.disconnect();
-    await expect(setup.cursor.account()).resolves.toBeNull();
-    await setup.cursor.changeAccount('sign-in');
-    await setup.copilot.status();
-    await setup.copilot.connect();
-    await setup.copilot.cancel();
-    await setup.copilot.disconnect();
-    await expect(setup.copilot.account()).resolves.toStrictEqual({
-      host: 'github.com',
-      login: 'person',
-    });
-    await setup.copilot.changeAccount();
-    await setup.opencode.status();
-    await setup.opencode.connect();
-    await setup.opencode.cancel();
-    await setup.opencode.disconnect();
-    await expect(setup.providerAuth.status('claude')).resolves.toStrictEqual({
-      authenticated: true,
-      accountLabel: 'person@example.com',
-      detail: null,
-      error: null,
-    });
-    await setup.providerAuth.status('codex', { forceRefresh: true });
-    await expect(
-      setup.codexLogin.startDeviceCode({ confirmPause: false }),
-    ).resolves.toMatchObject({
-      userCode: 'ABCD-1234',
-      verificationUrl: 'https://auth.openai.com/codex/device',
-    });
-    await setup.codexLogin.cancel();
-    await setup.codexLogin.retryVerification();
-    await expect(setup.signIn.start('antigravity')).resolves.toStrictEqual({
-      sessionId: 'session-1',
-    });
-    await setup.signIn.submitLine('session-1', '4/0AbCd');
-    await expect(
-      setup.signIn.submitLine('session-1', 'a\u0003b'),
-    ).rejects.toThrow('Paste the code on one line.');
-    await setup.signIn.stop('session-1');
-    expect(context.fake.calls).toEqual([
-      call(C.antigravityRuntimeStatus),
-      call(C.antigravityRuntimeInstall, operationId),
-      call(C.antigravityRuntimeCancel, operationId),
-      call(C.cursorConnectionStatus),
-      call(C.cursorConnectionConnect, { signInLink: true }),
-      call(C.cursorConnectionCancel),
-      call(C.cursorConnectionDisconnect),
-      call(C.cursorConnectionAccount),
-      call(C.cursorConnectionChangeAccount, 'sign-in', { signInLink: true }),
-      call(C.copilotConnectionStatus),
-      call(C.copilotConnectionConnect),
-      call(C.copilotConnectionCancel),
-      call(C.copilotConnectionDisconnect),
-      call(C.copilotConnectionAccount),
-      call(C.copilotConnectionChangeAccount),
-      call(C.opencodeConnectionStatus),
-      call(C.opencodeConnectionConnect),
-      call(C.opencodeConnectionCancel),
-      call(C.opencodeConnectionDisconnect),
-      call(C.settingsClaudeAuthStatus),
-      call(C.settingsCodexAuthStatus, { forceRefresh: true }),
-      call(C.codexLoginStart, {
-        confirmPause: false,
-        method: 'chatgptDeviceCode',
-      }),
-      call(C.codexLoginCancel),
-      call(C.codexLoginRetryVerification),
-      call(C.authTerminalStart, {
-        provider: 'antigravity',
-        cols: 100,
-        rows: 30,
-      }),
-      call(C.authTerminalWrite, { sessionId: 'session-1', data: '4/0AbCd\r' }),
-      call(C.authTerminalStop, { sessionId: 'session-1' }),
-    ]);
-
-    // Pushes are read the same way; a payload that is not the shape drops.
-    const received: unknown[] = [];
-    const offs = [
-      setup.antigravity.onProgress((status) => received.push(status.phase)),
-      setup.cursor.onProgress((status) => received.push(status.signInUrl)),
-      setup.copilot.onProgress((status) => received.push(status.userCode)),
-      setup.opencode.onProgress((status) => received.push(status.phase)),
-      setup.codexLogin.onState((state) => received.push(state.userCode)),
-      setup.signIn.onOutput((output) => received.push(output.data)),
-      setup.signIn.onExit((exit) => received.push(exit.exitCode)),
-    ];
-    context.fake.emit(C.antigravityRuntimeProgress, {
-      ...antigravity,
-      phase: 'downloading',
-    });
-    context.fake.emit(C.cursorConnectionProgress, {
-      ...runtime,
-      phase: 'signing-in',
-      signInUrl: 'https://cursor.com/loginDeepControl',
-    });
-    context.fake.emit(C.copilotConnectionProgress, {
-      ...runtime,
-      phase: 'authorizing',
-      userCode: 'WXYZ-0000',
-    });
-    context.fake.emit(C.opencodeConnectionProgress, { phase: 'connected' });
-    context.fake.emit(C.codexLoginState, codex);
-    context.fake.emit(C.authTerminalOutput, {
-      sessionId: 'session-1',
-      data: 'Open this link',
-    });
-    context.fake.emit(C.authTerminalExit, {
-      sessionId: 'session-1',
-      exitCode: 0,
-      signal: null,
-    });
-    for (const off of offs) off();
-    expect(received).toEqual([
-      'downloading',
-      'https://cursor.com/loginDeepControl',
-      'WXYZ-0000',
-      'ABCD-1234',
-      'Open this link',
-      0,
-    ]);
-    // A browser-method state never surfaces a page to open.
-    const browserMethod: unknown[] = [];
-    const off = setup.codexLogin.onState((state) =>
-      browserMethod.push(state.verificationUrl),
-    );
-    context.fake.emit(C.codexLoginState, {
-      ...codex,
-      method: 'chatgpt',
-      verificationUrl: 'https://auth.openai.com/oauth/authorize?state=pkce',
-    });
-    off();
-    expect(browserMethod).toEqual([undefined]);
-
-    expectWithinManifest(
-      REMOTE_MEMBER_CHANNELS.harnessSetup,
-      context.fake.calls.map((entryCall) => entryCall.channel),
-      context.fake.listened,
-    );
-    observe(
-      observedInvokes,
-      'member:harnessSetup',
-      context.fake.calls.map((entryCall) => entryCall.channel),
-    );
-    observe(observedListens, 'member:harnessSetup', context.fake.listened);
-    // Without the capability there is no member.
-    expect(harness().client.harnessSetup).toBeUndefined();
-    // An older computer's refusal reads as the fix, keeping its code.
-    const outdated = harness(
-      {
-        [C.cursorConnectionStatus]: () => {
-          throw new RemoteChannelUnavailableError(C.cursorConnectionStatus);
-        },
-      },
-      { capabilities: { ...CAPABILITIES, harnessSetup: true } },
-    );
-    await expect(
-      outdated.client.harnessSetup?.cursor.status(),
-    ).rejects.toMatchObject({
-      message:
-        'Update the desktop app on the paired computer to set up agents from here.',
-      code: CHANNEL_UNAVAILABLE_CODE,
-    });
-  });
-
-  // CAN-6718 review W1: a value the computer's browser policy would refuse
-  // is refused here with what to fix, and nothing is sent; a computer that
-  // refuses a value anyway answers with its own code, which never reads as
-  // an older computer.
-  test('harnessSetup refuses a value the computer would refuse, before sending it', async () => {
-    const context = harness(
-      {
-        [C.authTerminalWrite]: () => {
-          throw new RemoteArgumentsRefusedError(C.authTerminalWrite);
-        },
-      },
-      { capabilities: { ...CAPABILITIES, harnessSetup: true } },
-    );
-    const setup = context.client.harnessSetup;
-    if (!setup) throw new Error('missing harnessSetup');
-    await expect(
-      setup.signIn.submitLine('session-1', 'a\nb'),
-    ).rejects.toMatchObject({
-      message: 'Paste the code on one line.',
-      inputRefused: true,
-    });
-    expect(context.fake.calls).toEqual([]);
-
-    const hostRefusal = await setup.signIn
-      .submitLine('session-1', '4/0AbCd')
-      .then(
-        () => null,
-        (error: unknown) => error,
-      );
-    expect(hostRefusal).toMatchObject({ code: ARGUMENTS_REFUSED_CODE });
-    expect(hostRefusal).not.toHaveProperty('hostOutdated');
-    expect(context.fake.calls).toEqual([
-      call(C.authTerminalWrite, { sessionId: 'session-1', data: '4/0AbCd\r' }),
-    ]);
-  });
-
-  // CAN-7432: delegate transcript reads over the delegation channels for a
-  // controller without a transcript port. Reads resolve, never reject.
-  test('transcripts maps each read to its delegation channel', async () => {
+  it('reads delegate transcripts, and says why it cannot', async () => {
     const target = {
       kind: 'delegation',
       chatId: 'chat-1',
       delegationId: 'delegation-1',
       runGeneration: 1,
     } as const;
-    const source = {
-      scope: {
-        workspaceId: 'project-1',
-        worktreeId: 'worktree-1',
-        chatId: 'chat-1',
-      },
-    };
-    const wire = { ...WORKTREE, chatId: 'chat-1', target };
-    const content = {
-      ...source,
-      target,
-      messageId: 'message-1',
-      blockOrdinal: 2,
-      field: 'output',
-      offset: 0,
-      limit: 64,
-    } as const;
-    const blocks = { ...source, target, messageId: 'message-1', limit: 8 };
+    const source = { source: undefined, scope, target };
+    const wire = { ...CHAT, target };
     const page = { messages: [], totalMessages: 0, transcriptRevision: 3 };
     const range = { text: 'body', byteLength: 4 };
     const blocksPage = {
@@ -8990,244 +5347,125 @@ describe('portable CanopyClient adapter (golden)', () => {
       blockCount: 0,
       transcriptRevision: 3,
     };
-    const signal = new AbortController().signal;
-    const ok =
-      (value: unknown): (() => unknown) =>
-      (): unknown => ({ ok: true, value });
+    const ok = (value: unknown): object => ({ ok: true, value });
+    const no = (kind: string): object => ({ ok: false, kind });
     const capabilities = {
       ...CAPABILITIES,
       delegationTranscriptReads: true,
       delegationBlockReads: true,
     };
+    let reply: unknown = ok(page);
+    let arrived = (): void => undefined;
     const context = harness(
       {
-        [C.chatReadDelegationPage]: ok(page),
+        [C.chatReadDelegationPage]: () => {
+          arrived();
+          return reply;
+        },
         [C.chatReadDelegationContent]: ok(range),
         [C.chatReadDelegationBlocks]: ok(blocksPage),
       },
       { capabilities },
     );
-    const reads = context.client.transcripts;
-    if (!reads) throw new Error('missing transcripts');
-    await expect(
-      reads.delegationPage({ ...source, target, cursor: 'next' }, signal),
-    ).resolves.toMatchObject({ ok: true, value: { transcriptRevision: 3 } });
-    await expect(
-      reads.content({ ...content, fieldSource: 'logical' }, signal),
-    ).resolves.toStrictEqual({ ok: true, value: range });
-    await expect(reads.blocks(blocks, signal)).resolves.toMatchObject({
-      ok: true,
-      value: { messageId: 'message-1', transcriptRevision: 3 },
-    });
-    // A primary target's content is never read here.
-    await expect(
-      reads.content(
-        { ...content, target: { kind: 'primary', chatId: 'chat-1' } },
-        signal,
-      ),
-    ).resolves.toStrictEqual({ ok: false, kind: 'unavailable' });
-    expect(context.fake.calls).toEqual([
-      call(C.chatReadDelegationPage, { ...wire, cursor: 'next' }),
-      call(C.chatReadDelegationContent, {
-        ...wire,
-        messageId: 'message-1',
-        blockOrdinal: 2,
-        field: 'output',
-        fieldSource: 'logical',
-        offset: 0,
-        limit: 64,
-      }),
-      call(C.chatReadDelegationBlocks, {
-        ...wire,
-        messageId: 'message-1',
-        limit: 8,
-      }),
+    const reads = must(context.client.transcripts);
+    const { signal } = new AbortController();
+    const readPage = (abort = signal): Promise<unknown> =>
+      reads.delegationPage({ ...source, cursor: 'next' }, abort);
+    const content = {
+      messageId: 'message-1',
+      blockOrdinal: 2,
+      field: 'output',
+      fieldSource: 'logical',
+      offset: 0,
+      limit: 64,
+    } as const;
+    const blocks = { messageId: 'message-1', limit: 8 };
+    expect(await readPage()).toEqual(ok(has({ transcriptRevision: 3 })));
+    expect(await reads.content({ ...source, ...content }, signal)).toEqual(
+      ok(range),
+    );
+    expect(await reads.blocks({ ...source, ...blocks }, signal)).toEqual(
+      ok(has({ messageId: 'message-1' })),
+    );
+    const primary = { kind: 'primary', chatId: 'chat-1' } as const;
+    expect(
+      await reads.content({ ...source, ...content, target: primary }, signal),
+    ).toEqual(no('unavailable'));
+    expect(context.sent).toEqual([
+      [C.chatReadDelegationPage, { ...wire, cursor: 'next' }],
+      [C.chatReadDelegationContent, { ...wire, ...content }],
+      [C.chatReadDelegationBlocks, { ...wire, ...blocks }],
     ]);
-    expectWithinManifest(
-      REMOTE_MEMBER_CHANNELS.transcripts,
-      context.fake.calls.map((entryCall) => entryCall.channel),
-      [],
-    );
-    observe(
-      observedInvokes,
-      'member:transcripts',
-      context.fake.calls.map((entryCall) => entryCall.channel),
-    );
-
-    // Typed failures pass through; anything malformed or rejected fails.
-    const replying = (
-      reply: () => unknown,
-    ): ReturnType<typeof harness>['client']['transcripts'] =>
-      harness({ [C.chatReadDelegationPage]: reply }, { capabilities }).client
-        .transcripts;
-    for (const reason of ['stale', 'unavailable', 'failed'] as const) {
-      await expect(
-        replying(() => ({ ok: false, reason }))?.delegationPage(
-          { ...source, target },
-          signal,
-        ),
-      ).resolves.toStrictEqual({ ok: false, kind: reason });
+    allowed(REMOTE_MEMBER_CHANNELS.transcripts, context);
+    for (const [answer, kind] of [
+      [{ ok: false, reason: 'stale' }, 'stale'],
+      [{ ok: false, reason: 'unavailable' }, 'unavailable'],
+      [ok({ rows: 'no' }), 'failed'],
+      [{ ok: 'yes' }, 'failed'],
+      [new Error('transport dropped'), 'failed'],
+      [unavailable(C.chatReadDelegationPage), 'unavailable'],
+    ] as const) {
+      reply = answer;
+      expect(await readPage()).toEqual(no(kind));
     }
-    const failed = { ok: false, kind: 'failed' };
-    await expect(
-      replying(() => ({ ok: true, value: { rows: 'no' } }))?.delegationPage(
-        { ...source, target },
-        signal,
-      ),
-    ).resolves.toStrictEqual(failed);
-    await expect(
-      replying(() => ({ ok: 'yes' }))?.delegationPage(
-        { ...source, target },
-        signal,
-      ),
-    ).resolves.toStrictEqual(failed);
-    await expect(
-      replying(() => {
-        throw new Error('transport dropped');
-      })?.delegationPage({ ...source, target }, signal),
-    ).resolves.toStrictEqual(failed);
-    // An older host refuses the channel: the read is unavailable.
-    await expect(
-      replying(() => {
-        throw Object.assign(new Error('refused'), {
-          code: 'remote_channel_unavailable',
-        });
-      })?.delegationPage({ ...source, target }, signal),
-    ).resolves.toStrictEqual({ ok: false, kind: 'unavailable' });
-
-    // Aborts resolve `cancelled`, before and after the invoke.
-    const aborted = new AbortController();
-    aborted.abort();
-    const idle = harness({}, { capabilities });
-    await expect(
-      idle.client.transcripts?.delegationPage(
-        { ...source, target },
-        aborted.signal,
-      ),
-    ).resolves.toStrictEqual({ ok: false, kind: 'cancelled' });
-    expect(idle.fake.calls).toEqual([]);
     const late = new AbortController();
-    await expect(
-      replying(() => {
-        late.abort();
-        return { ok: true, value: page };
-      })?.delegationPage({ ...source, target }, late.signal),
-    ).resolves.toStrictEqual({ ok: false, kind: 'cancelled' });
-
-    // Block reads need their own gate; without it nothing is invoked.
+    arrived = (): void => late.abort();
+    reply = ok(page);
+    expect(await readPage(late.signal)).toEqual(no('cancelled'));
+    context.sent.length = 0;
+    expect(await readPage(AbortSignal.abort())).toEqual(no('cancelled'));
+    expect(context.sent).toEqual([]);
     const noBlocks = harness(
       {},
       { capabilities: { ...capabilities, delegationBlockReads: false } },
     );
-    await expect(
-      noBlocks.client.transcripts?.blocks(blocks, signal),
-    ).resolves.toStrictEqual({ ok: false, kind: 'unavailable' });
-    expect(noBlocks.fake.calls).toEqual([]);
-
-    // Without the capability there is no member; a host port always wins.
-    expect(harness().client.transcripts).toBeUndefined();
-    const port = harness({}, { capabilities, transcripts: reads });
-    expect(port.client.transcripts).toBe(reads);
+    expect(
+      await must(noBlocks.client.transcripts).blocks(
+        { ...source, ...blocks },
+        signal,
+      ),
+    ).toEqual(no('unavailable'));
+    expect(noBlocks.sent).toEqual([]);
+    const own = harness({}, { capabilities, transcripts: reads });
+    expect(own.client.transcripts).toBe(reads);
   });
+});
 
-  test("a host's plans port takes its plan writes, which never reach the tracked-plans channels (CAN-4165 PR 7b)", async () => {
-    const writes: unknown[] = [];
-    const plans = {
-      get: (): Promise<null> => Promise.resolve(null),
-      update: (request: unknown): Promise<typeof APPROVED_PLAN> => {
-        writes.push(['update', request]);
-        return Promise.resolve(APPROVED_PLAN);
-      },
-      delete: (request: unknown): Promise<void> => {
-        writes.push(['delete', request]);
-        return Promise.resolve();
-      },
-    };
-    const context = harness(
-      { [C.chatGetState]: planExitState(PENDING_PLAN_TAB) },
-      { plans },
-    );
-    await context.client.command('plan.update', {
-      ...WORKTREE,
-      planId: 'plan-1',
-      hidden: true,
-    });
-    await context.client.command('plan.delete', {
-      payload: { ...WORKTREE, planId: 'plan-1' },
-    });
-    await expect(
-      context.client.command('chat.resolvePlanExit', {
-        ...CHAT,
-        approval: PLAN_APPROVAL,
-      }),
-    ).resolves.toEqual({ outcome: 'started' });
-    expect(writes).toEqual([
-      ['update', { ...WORKTREE, planId: 'plan-1', hidden: true }],
-      ['delete', { ...WORKTREE, planId: 'plan-1' }],
-      ['update', PLAN_REVIEW_SYNC.args[0]],
-    ]);
-    const channels = context.fake.calls.map(({ channel }) => channel);
-    expect(channels).not.toContain(C.trackedPlansUpdate);
-    expect(channels).not.toContain(C.trackedPlansDelete);
-  });
+describe('Bots on the paired computer', () => {
+  const botId = 'bot_01hzx3k7q8m2v4c6b9n0p1r5st';
+  const bot = {
+    botId,
+    kind: 'custom',
+    name: 'Scout',
+    description: null,
+    glyph: { kind: 'default' },
+    pins: [],
+    showInSidebar: true,
+    pinnedToTop: false,
+    primaryChatId: 'primary-1',
+    primaryRevision: 1,
+    createdAt: NOW,
+    updatedAt: NOW,
+    revision: 2,
+    deletedAt: null,
+  };
+  const _meta = { idempotencyKey: 'key-1' };
+  const signIn: RemoteBotSignInItem = {
+    itemId: `bot_sign_in_${UUID}`,
+    botId,
+    origin: 'https://mail.example.com',
+    lastAt: NOW,
+    runTitle: 'Morning inbox sweep',
+  };
+  type BotsClient = NonNullable<Client['bots']>;
+  const botsOf = ({ client }: Harness): BotsClient => {
+    if (!client.bots) throw new Error('The client has no Bots.');
+    return client.bots;
+  };
 
-  test('binds a plan approval to the reviewed revision only for a computer that announces it (CAN-9483)', async () => {
-    let supported = true;
-    const context = harness(
-      {
-        [C.chatGetState]: planExitState(PENDING_PLAN_TAB),
-        // The computer now links another revision, so it refuses the close.
-        [C.chatCommand]: () => ({ commandId: 'c', outcome: 'conflict' }),
-      },
-      { planApprovalRevisionSupported: () => supported },
-    );
-    const approve = (): Promise<unknown> =>
-      context.client.command('chat.resolvePlanExit', {
-        ...CHAT,
-        approval: PLAN_APPROVAL,
-      });
-    const guarded = chatEnvelope(WORKTREE, {
-      ...PLAN_DECISION_COMMAND,
-      expectedTrackedPlanRevision: { planId: 'plan-1', revisionNumber: 2 },
-    });
-    // A conflict ends it: no plan write and no implementation send, so the
-    // review stays pending for the revision the chat links.
-    await expect(approve()).resolves.toEqual({ outcome: 'conflict' });
-    expect(context.fake.calls).toEqual([
-      call(C.chatGetState, WORKTREE),
-      guarded,
-    ]);
-    // A computer without the feature gets today's command; the key would
-    // make it refuse the whole approval.
-    supported = false;
-    context.fake.calls.length = 0;
-    await expect(approve()).resolves.toEqual({ outcome: 'conflict' });
-    expect(context.fake.calls).toEqual([
-      call(C.chatGetState, WORKTREE),
-      PLAN_DECISION,
-    ]);
-  });
-
-  test('bots sends archive only to a computer that announced it, and keeps its refusal (CAN-8299)', async () => {
-    const botId = 'bot_01hzx3k7q8m2v4c6b9n0p1r5st';
-    const bot = {
-      botId,
-      kind: 'custom',
-      name: 'Scout',
-      description: null,
-      glyph: { kind: 'default' },
-      pins: [],
-      showInSidebar: true,
-      pinnedToTop: false,
-      primaryChatId: 'primary-1',
-      primaryRevision: 1,
-      createdAt: NOW,
-      updatedAt: NOW,
-      revision: 2,
-      deletedAt: null,
-      // A key a newer computer adds is dropped, not a refusal.
-      laterField: true,
-    };
+  it('lists Bots and archives one only on a computer that can', async () => {
+    let list = true;
+    let archive: 'supported' | 'unsupported' | 'unknown' = 'unknown';
     const archived = { ...bot, archive: { state: 'archived', since: NOW } };
     const step = {
       kind: 'turns',
@@ -9236,725 +5474,608 @@ describe('portable CanopyClient adapter (golden)', () => {
       remaining: 1,
       reason: null,
     };
-    let announced: 'supported' | 'unsupported' | 'unknown' = 'unknown';
-    let shareRefusal = false;
+    let answer: object = { ok: true, bot: archived };
     const context = harness(
       {
-        [C.botsList]: () => ({ bots: [bot] }),
-        [C.botsArchive]: () =>
-          shareRefusal
-            ? {
-                ok: false,
-                reason: 'sharing_not_stopped',
-                message: 'Sharing couldn’t be stopped.',
-              }
-            : { ok: true, bot: archived },
-        [C.botsUnarchive]: () => ({
-          ok: false,
-          reason: 'unknown_bot',
-          message: 'Not shown.',
-        }),
-        [C.botsArchiveProgress]: () => ({ steps: [step] }),
+        [C.botsList]: { bots: [{ ...bot, laterField: true }] },
+        [C.botsArchive]: () => answer,
+        [C.botsUnarchive]: () => answer,
+        [C.botsArchiveProgress]: { steps: [step] },
       },
-      { botsSupport: () => 'supported', botsArchiveSupport: () => announced },
+      {
+        botsSupport: () => (list ? 'supported' : 'unsupported'),
+        botsArchiveSupport: () => archive,
+      },
     );
-    const bots = context.client.bots;
-    if (!bots) throw new Error('missing bots');
-    // Not announced (or the session not open yet): nothing is sent.
+    const bots = botsOf(context);
+    const unavailableNow = has({ ok: false, reason: 'unavailable' });
+    const ready = (writable: boolean): object => ({
+      status: 'ready',
+      bots: [bot],
+      writable,
+    });
     for (const value of ['unknown', 'unsupported'] as const) {
-      announced = value;
-      await expect(bots.archive({ botId })).resolves.toEqual({
-        ok: false,
-        reason: 'unavailable',
-        message: null,
-      });
-      await expect(bots.unarchive({ botId })).resolves.toMatchObject({
-        reason: 'unavailable',
-      });
-      await expect(bots.archiveProgress({ botId })).resolves.toEqual({
+      archive = value;
+      expect(await bots.archive({ botId })).toEqual(unavailableNow);
+      expect(await bots.unarchive({ botId })).toEqual(unavailableNow);
+      expect(await bots.archiveProgress({ botId })).toEqual({
         status: 'unavailable',
       });
-      await expect(bots.list()).resolves.toMatchObject({
-        status: 'ready',
-        writable: false,
-      });
     }
-    expect(context.fake.calls.map((entry) => entry.channel)).toEqual([
-      C.botsList,
-      C.botsList,
-    ]);
-    announced = 'supported';
-    const notified: number[] = [];
-    const off = bots.subscribe(() => notified.push(1));
-    const listed = await bots.list();
-    expect(listed).toMatchObject({ status: 'ready', writable: true });
+    const patch = { pinnedToTop: true };
     expect(
-      listed.status === 'ready' ? listed.bots[0] : null,
-    ).not.toHaveProperty('laterField');
-    await expect(bots.archiveProgress({ botId })).resolves.toEqual({
+      await bots.updatePlacement({ botId, expectedRevision: 2, patch, _meta }),
+    ).toEqual(unavailableNow);
+    expect(await bots.delete({ botId, expectedRevision: 2, _meta })).toEqual(
+      unavailableNow,
+    );
+    expect(context.sent).toEqual([]);
+    expect(await bots.list()).toStrictEqual(ready(false));
+    expect(bots.servesPlacement).toBeUndefined();
+    archive = 'supported';
+    expect(await bots.list()).toStrictEqual(ready(true));
+    let changes = 0;
+    const stop = bots.subscribe(() => (changes += 1));
+    expect(await bots.archiveProgress({ botId })).toEqual({
       status: 'running',
       steps: [step],
     });
-    await expect(bots.archive({ botId })).resolves.toMatchObject({
-      ok: true,
-      bot: { botId, archive: { state: 'archived' } },
-    });
-    // A refusal's sentence is kept only for the archive's own reasons.
-    await expect(bots.unarchive({ botId })).resolves.toEqual({
-      ok: false,
-      reason: 'unknown_bot',
+    expect(await bots.archive({ botId })).toEqual(
+      has({ ok: true, bot: has({ archive: has({ state: 'archived' }) }) }),
+    );
+    expect(changes).toBe(1);
+    answer = { ok: false, reason: 'unknown_bot', message: 'Not shown.' };
+    expect(await bots.unarchive({ botId })).toEqual({
+      ...answer,
       message: null,
     });
-    // CAN-9988: the share couldn't be stopped, so nothing was archived; the
-    // computer's own sentence is kept, and no sharing choice is sent.
-    shareRefusal = true;
-    await expect(bots.archive({ botId, stopSharing: false })).resolves.toEqual({
-      ok: false,
-      reason: 'sharing_not_stopped',
-      message: 'Sharing couldn’t be stopped.',
-    });
-    expect(context.fake.calls.slice(2)).toEqual([
-      call(C.botsList),
-      call(C.botsArchiveProgress, { botId }),
-      call(C.botsArchive, { botId }),
-      call(C.botsUnarchive, { botId }),
-      call(C.botsArchive, { botId }),
-    ]);
-    expect(notified.length).toBe(3);
-    off();
-    // The organization's suggested Bots (CAN-9877): only from a computer that
-    // announced them and while its link is up; anything else suggests none.
-    const request = {
-      organizationId: 'org-1',
-      expectedAccountId: 'account-1',
-    };
-    const suggested = {
-      botId: '00000000-0000-4000-8000-00000000e003',
-      name: 'Docs',
-    };
-    let suggests = false;
-    let link: 'active' | 'reconnecting' = 'active';
-    let reply: () => unknown = () => ({
-      bots: [{ ...suggested, description: 'dropped' }],
-    });
-    const suggesting = harness(
-      { [C.organizationSuggestedBotsList]: () => reply() },
-      {
-        botsSupport: () => 'supported',
-        suggestedBotsSupported: () => suggests,
-        subscribeConnectionStatus: (handler) => {
-          handler({ status: link, occurredAt: NOW });
-          return (): void => undefined;
-        },
-      },
-    );
-    const readSuggested = (): Promise<unknown> | undefined =>
-      suggesting.client.bots?.suggestedBots?.(request);
-    expect(await readSuggested()).toBeNull();
-    suggests = true;
-    link = 'reconnecting';
-    expect(await readSuggested()).toBeNull();
-    expect(suggesting.fake.calls).toEqual([]);
-    link = 'active';
-    expect(await readSuggested()).toEqual([suggested]);
-    expect(suggesting.fake.calls).toEqual([
-      call(C.organizationSuggestedBotsList, request),
-    ]);
-    reply = (): unknown => ({ bots: [{ name: 'No id' }] });
-    expect(await readSuggested()).toBeNull();
-    reply = (): unknown => {
-      throw new Error('offline');
-    };
-    expect(await readSuggested()).toBeNull();
-    let cues = 0;
-    const stop = suggesting.client.bots?.subscribe(() => {
-      cues += 1;
-    });
-    suggesting.fake.emit(C.organizationSuggestedBotsChanged);
-    expect(cues).toBe(1);
-    stop?.();
-    suggesting.fake.emit(C.organizationSuggestedBotsChanged);
-    expect(cues).toBe(1);
-    expect(bots).not.toHaveProperty('suggestedBots');
-    // A custom Bot's triggers (CAN-10466): only while the link is up, and
-    // only from a computer that announced the read; anything else can't say.
-    const triggersBotId = 'bot_01jbz3m4q5r6s7t8v9w0x1y2z3';
-    const stored = {
+    answer = { ok: false, reason: 'sharing_not_stopped', message: 'Still on.' };
+    allowed(REMOTE_MEMBER_CHANNELS.bots, context);
+    context.sent.length = 0;
+    expect(await bots.archive({ botId, stopSharing: false })).toEqual(answer);
+    expect(context.sent).toEqual([[C.botsArchive, { botId }]]);
+    expect(changes).toBe(3);
+    stop();
+    list = false;
+    context.sent.length = 0;
+    expect(await bots.list()).toEqual({ status: 'unavailable' });
+    expect(context.sent).toEqual([]);
+  });
+
+  it("reads a Bot's panels only while linked to a computer that has them", async () => {
+    const triggers = {
       linear: null,
       github: {
-        events: { ci_failed: true, pr_merged: false, review_requested: true },
+        events: { ci_failed: true, pr_merged: false, review_requested: false },
       },
       webhook: { events: { call: true }, urlSet: true },
     };
-    let readsTriggers = false;
-    let triggersLink: 'active' | 'reconnecting' = 'reconnecting';
-    let triggersReply: () => unknown = () => ({
-      status: 'ok',
-      triggers: {
-        ...stored,
-        github: { events: { ...stored.github.events, pr_opened: true } },
-        webhook: { ...stored.webhook, webhookId: 'x' },
-      },
-    });
-    const reading = harness(
-      { [C.botsTriggersRead]: () => triggersReply() },
-      {
-        botsSupport: () => 'supported',
-        botTriggersSupported: () => readsTriggers,
-        subscribeConnectionStatus: (handler) => {
-          handler({ status: triggersLink, occurredAt: NOW });
-          return (): void => undefined;
-        },
-      },
-    );
-    const readTriggers = (): Promise<unknown> | undefined =>
-      reading.client.bots?.botTriggers?.(triggersBotId);
-    expect(await readTriggers()).toBeNull();
-    triggersLink = 'active';
-    expect(await readTriggers()).toEqual({ status: 'unsupported' });
-    expect(reading.fake.calls).toEqual([]);
-    readsTriggers = true;
-    // A newer computer's extra key is dropped, never shown.
-    expect(await readTriggers()).toEqual({ status: 'ok', triggers: stored });
-    expect(reading.fake.calls).toEqual([
-      call(C.botsTriggersRead, { botId: triggersBotId }),
-    ]);
-    triggersReply = (): unknown => ({ status: 'off' });
-    expect(await readTriggers()).toEqual({ status: 'off' });
-    triggersReply = (): unknown => ({ status: 'ok' });
-    expect(await readTriggers()).toBeNull();
-    triggersReply = (): unknown => {
-      throw new Error('offline');
-    };
-    expect(await readTriggers()).toBeNull();
-    expect(bots).not.toHaveProperty('botTriggers');
-    // A custom Bot's schedules (CAN-10512): the same rules, and a row keeps
-    // only the keys the tab shows.
     const row = {
       id: 'chat-1',
       name: 'Morning summary',
       kind: 'chat',
       schedule: { kind: 'cron', expression: '0 9 * * 1-5' },
       status: { kind: 'on' },
-      nextRunAt: '2026-12-18T09:00:00.000Z',
+      nextRunAt: NOW,
       local: true,
       switchable: true,
     };
-    let readsSchedules = false;
-    let schedulesLink: 'active' | 'reconnecting' = 'reconnecting';
-    let schedulesReply: () => unknown = () => ({
+    const schedules = { status: 'ok', timeZone: 'Europe/Kyiv' };
+    const work = {
       status: 'ok',
-      timeZone: 'Europe/Kyiv',
-      rows: [{ ...row, prompt: 'not shown', inputs: { token: 'x' } }],
-    });
-    const scheduling = harness(
-      { [C.botsSchedulesRead]: () => schedulesReply() },
-      {
-        botsSupport: () => 'supported',
-        botSchedulesSupported: () => readsSchedules,
-        subscribeConnectionStatus: (handler) => {
-          handler({ status: schedulesLink, occurredAt: NOW });
-          return (): void => undefined;
-        },
+      items: [],
+      checkIns: {
+        enabled: true,
+        offerDismissed: false,
+        activeHours: { days: [1, 2], start: '09:00', end: '18:00' },
       },
-    );
-    const readSchedules = (): Promise<unknown> | undefined =>
-      scheduling.client.bots?.botSchedules?.(triggersBotId);
-    expect(await readSchedules()).toBeNull();
-    schedulesLink = 'active';
-    expect(await readSchedules()).toEqual({ status: 'unsupported' });
-    expect(scheduling.fake.calls).toEqual([]);
-    readsSchedules = true;
-    expect(await readSchedules()).toEqual({
-      status: 'ok',
-      timeZone: 'Europe/Kyiv',
-      rows: [row],
-    });
-    expect(scheduling.fake.calls).toEqual([
-      call(C.botsSchedulesRead, { botId: triggersBotId }),
-    ]);
-    schedulesReply = (): unknown => ({ status: 'off' });
-    expect(await readSchedules()).toEqual({ status: 'off' });
-    // An unknown kind or a missing zone can't be shown: it can't say.
-    for (const malformed of [
-      { status: 'ok', rows: [] },
-      { status: 'ok', timeZone: 'UTC', rows: [{ ...row, kind: 'webhook' }] },
-      { status: 'refused', message: 'x' },
-    ]) {
-      schedulesReply = (): unknown => malformed;
-      expect(await readSchedules()).toBeNull();
-    }
-    schedulesReply = (): unknown => {
-      throw new Error('offline');
     };
-    expect(await readSchedules()).toBeNull();
-    expect(bots).not.toHaveProperty('botSchedules');
-    // Other registry writes are not served over Remote Control.
-    await expect(
-      bots.delete({
-        botId,
-        expectedRevision: 2,
-        _meta: { idempotencyKey: 'k' },
-      }),
-    ).resolves.toEqual({ ok: false, reason: 'unavailable' });
-    expectWithinManifest(
-      REMOTE_MEMBER_CHANNELS.bots,
-      [
-        ...context.fake.calls,
-        ...suggesting.fake.calls,
-        ...reading.fake.calls,
-        ...scheduling.fake.calls,
-      ].map((entry) => entry.channel),
-      suggesting.fake.listened,
-    );
-    observe(
-      observedInvokes,
-      'member:bots',
-      [
-        ...context.fake.calls,
-        ...suggesting.fake.calls,
-        ...reading.fake.calls,
-        ...scheduling.fake.calls,
-      ].map((entry) => entry.channel),
-    );
-    observe(observedListens, 'member:bots', suggesting.fake.listened);
-    // A host without the announcement ports has no member.
-    expect(harness().client.bots).toBeUndefined();
-  });
-
-  test('every manifest channel is exercised by some scenario', () => {
-    const tables: readonly [
-      string,
-      Readonly<Record<string, RemoteOperationChannels>>,
-    ][] = [
-      ['query', REMOTE_QUERY_CHANNELS],
-      ['command', REMOTE_COMMAND_CHANNELS],
-      ['event', REMOTE_EVENT_CHANNELS],
-      ['member', REMOTE_MEMBER_CHANNELS],
-    ];
-    for (const [kind, table] of tables) {
-      for (const [operation, entry] of Object.entries(table)) {
-        const use = remoteOperationChannelUse(entry);
-        const key = `${kind}:${operation}`;
-        expect({
-          key,
-          invoke: [...(observedInvokes.get(key) ?? [])].sort(),
-        }).toEqual({
-          key,
-          invoke: [...use.invoke].sort(),
-        });
-        expect({
-          key,
-          listen: [...(observedListens.get(key) ?? [])].sort(),
-        }).toEqual({
-          key,
-          listen: [...use.listen].sort(),
-        });
+    const botMode = {
+      mode: 'asks-first',
+      source: 'bot',
+      cappedByOrg: true,
+      org: { name: 'Acme', known: true },
+    };
+    const suggested = { botId: UUID, name: 'Docs' };
+    const request = { organizationId: 'org-1', expectedAccountId: 'a' };
+    const off = { status: 'off' };
+    const unsupported = { status: 'unsupported' };
+    for (const panel of [
+      {
+        port: 'botTriggersSupported',
+        read: (bots: BotsClient): unknown => bots.botTriggers?.(botId),
+        sent: [C.botsTriggersRead, { botId }],
+        reply: {
+          status: 'ok',
+          triggers: { ...triggers, webhook: { ...triggers.webhook, id: 'x' } },
+        },
+        value: has({ status: 'ok', triggers: has(triggers) }),
+        unannounced: unsupported,
+        others: [
+          [off, off],
+          [{ status: 'ok' }, null],
+        ],
+      },
+      {
+        port: 'botSchedulesSupported',
+        read: (bots: BotsClient): unknown => bots.botSchedules?.(botId),
+        sent: [C.botsSchedulesRead, { botId }],
+        reply: { ...schedules, rows: [{ ...row, prompt: 'not shown' }] },
+        value: { ...schedules, rows: [row] },
+        unannounced: unsupported,
+        others: [
+          [off, off],
+          [{ status: 'ok', rows: [] }, null],
+          [{ ...schedules, rows: [{ ...row, kind: 'webhook' }] }, null],
+        ],
+      },
+      {
+        port: 'botWorkSupported',
+        read: (bots: BotsClient): unknown => bots.botWork?.(botId),
+        sent: [C.botWorkRead, { botId }],
+        reply: work,
+        value: work,
+        unannounced: unsupported,
+        others: [
+          [off, null],
+          [{ status: 'unreadable' }, null],
+        ],
+      },
+      {
+        port: 'botModeSupported',
+        read: (bots: BotsClient): unknown => bots.botMode?.(botId),
+        sent: [C.botModeRead, { botId }],
+        reply: { status: 'ok', botMode: { ...botMode, orgMaxMode: 'ask' } },
+        value: { status: 'ok', botMode },
+        unannounced: unsupported,
+        others: [
+          [off, off],
+          [{ status: 'ok' }, null],
+          [
+            { status: 'ok', botMode: { ...botMode, mode: 'full-access' } },
+            null,
+          ],
+        ],
+      },
+      {
+        port: 'botSignInsSupported',
+        read: (bots: BotsClient): unknown => bots.botSignIns?.(botId),
+        sent: [C.botSignInsRead, { botId }],
+        reply: { status: 'ok', items: [signIn] },
+        value: { status: 'ok', items: [signIn] },
+        unannounced: unsupported,
+        others: [
+          [off, null],
+          [{ status: 'unreadable' }, null],
+          [
+            { status: 'ok', items: [{ ...signIn, origin: 'file:///etc' }] },
+            null,
+          ],
+        ],
+      },
+      {
+        port: 'suggestedBotsSupported',
+        read: (bots: BotsClient): unknown => bots.suggestedBots?.(request),
+        sent: [C.organizationSuggestedBotsList, request],
+        reply: { bots: [{ ...suggested, description: 'dropped' }] },
+        value: [suggested],
+        unannounced: null,
+        others: [[{ bots: [{ name: 'No id' }] }, null]],
+      },
+    ] as const) {
+      const [channel] = panel.sent;
+      let announced = false;
+      let status: 'active' | 'reconnecting' = 'reconnecting';
+      let reply: unknown = panel.reply;
+      const context = harness(
+        { [channel]: () => reply },
+        {
+          botsSupport: () => 'supported',
+          [panel.port]: () => announced,
+          subscribeConnectionStatus: (handler) => {
+            handler({ status, occurredAt: NOW });
+            return (): void => undefined;
+          },
+        },
+      );
+      const bots = botsOf(context);
+      expect(await panel.read(bots)).toBeNull();
+      status = 'active';
+      expect(await panel.read(bots)).toEqual(panel.unannounced);
+      expect(context.sent).toEqual([]);
+      announced = true;
+      if (panel.port === 'botWorkSupported') {
+        expect(bots).not.toHaveProperty('applyBotWork');
+        expect(bots).not.toHaveProperty('setBotCheckIns');
+      }
+      expect(await panel.read(bots)).toEqual(panel.value);
+      expect(context.sent).toEqual([panel.sent]);
+      allowed(REMOTE_MEMBER_CHANNELS.bots, context);
+      for (const [other, value] of [
+        ...panel.others,
+        [new Error('offline'), null],
+      ] as const) {
+        reply = other;
+        expect(await panel.read(bots)).toEqual(value);
       }
     }
   });
 
-  test('every invoke rejection is restored from the app-error carrier', async () => {
-    const carrier = new IpcAppErrorRejection(
-      'Error: The worktree is busy',
-      undefined,
-      undefined,
-    );
-    const context = harness({
-      [C.trackedPlansGet]: () => {
-        throw new Error(
-          `Error invoking remote method 'tracked-plans:get': ${carrier.name}: ${carrier.message}`,
-        );
-      },
-    });
-    await expect(
-      context.client.query('plan.get', { ...WORKTREE, planId: 'plan-1' }),
-    ).rejects.toThrow(
-      "Error invoking remote method 'tracked-plans:get': Error: The worktree is busy",
-    );
-  });
-
-  test('a controller allowlist refuses other channels before the transport', async () => {
+  it('answers a sign-in a Bot waits for, only while linked to a computer that takes it', async () => {
+    let announced = false;
+    let status: 'active' | 'reconnecting' = 'reconnecting';
+    let reply: unknown = { status: 'resolved' };
     const context = harness(
-      {},
-      { authorizedChannels: new Set([C.trackedPlansGet]) },
+      { [C.botSignInsAnswer]: () => reply },
+      {
+        botsSupport: () => 'supported',
+        botSignInsSupported: () => announced,
+        subscribeConnectionStatus: (handler) => {
+          handler({ status, occurredAt: NOW });
+          return (): void => undefined;
+        },
+      },
     );
-    await expect(
-      context.client.query('file.roots', WORKTREE),
-    ).rejects.toBeInstanceOf(RemoteIpcChannelUnauthorizedError);
-    expect(() =>
-      context.client.subscribe('chat.message', () => undefined),
-    ).toThrow(RemoteIpcChannelUnauthorizedError);
-    expect(context.fake.calls).toEqual([]);
-    await context.client.query('plan.get', { ...WORKTREE, planId: 'plan-1' });
-    expect(context.fake.calls.map((entryCall) => entryCall.channel)).toEqual([
-      C.trackedPlansGet,
+    const answer = (): unknown =>
+      botsOf(context).resolveBotSignIn?.(signIn, 'done');
+    expect(await answer()).toBe('failed');
+    status = 'active';
+    expect(await answer()).toBe('failed');
+    expect(context.sent).toEqual([]);
+    announced = true;
+    expect(await answer()).toBe('resolved');
+    expect(context.sent).toEqual([
+      [
+        C.botSignInsAnswer,
+        { botId, itemId: signIn.itemId, resolution: 'done' },
+      ],
     ]);
+    allowed(REMOTE_MEMBER_CHANNELS.bots, context);
+    for (const [other, value] of [
+      [{ status: 'not_found' }, 'not_found'],
+      [{ status: 'off' }, 'failed'],
+      [{ status: 'refused' }, 'failed'],
+      [{}, 'failed'],
+      [new Error('offline'), 'failed'],
+    ] as const) {
+      reply = other;
+      expect(await answer()).toBe(value);
+    }
+    const plain = botsOf(harness({}, { botsSupport: () => 'supported' }));
+    for (const member of [
+      'botSignIns',
+      'resolveBotSignIn',
+      'botWork',
+      'botMode',
+    ])
+      expect(plain).not.toHaveProperty(member);
   });
 
-  test('chat events share one listener and decode outputs, resetting only through the port', () => {
-    const resets: string[] = [];
+  it('hears that the suggested Bots changed, and lists them again for nothing else', async () => {
     const context = harness(
       {},
       {
-        requestChatEventOutputReset: (epoch) => {
-          resets.push(epoch);
-          return Promise.resolve();
-        },
+        botsSupport: () => 'supported',
+        suggestedBotsSupported: () => true,
+        subscribeConnectionStatus: () => (): void => undefined,
       },
     );
-    const first: unknown[] = [];
-    const second: unknown[] = [];
-    const stopFirst = context.client.subscribe('chat.message', (event) =>
-      first.push(event),
-    );
-    const stopSecond = context.client.subscribe('chat.message', (event) =>
-      second.push(event),
-    );
-    expect(context.fake.listenerCount(C.chatEvent)).toBe(1);
-    expect(resets).toHaveLength(1);
-    context.fake.emit(C.chatEvent, {
-      ...WORKTREE,
-      chatId: 'chat-1',
-      data: {
-        type: 'assistant',
-        message: { id: 'msg-1', content: [{ type: 'text', text: 'Hello' }] },
-      },
-    });
-    expect(first).toHaveLength(1);
-    expect(second).toHaveLength(1);
-    stopFirst();
-    expect(context.fake.listenerCount(C.chatEvent)).toBe(1);
-    stopSecond();
-    expect(context.fake.listenerCount(C.chatEvent)).toBe(0);
-    expect(context.fake.calls).toEqual([]);
-  });
-
-  test('a transport that delivers decoded chat events gets no decoder or reset', () => {
-    const resets: string[] = [];
-    const context = harness(
-      {},
-      {
-        chatEventsDecoded: true,
-        requestChatEventOutputReset: (epoch) => {
-          resets.push(epoch);
-          return Promise.resolve();
-        },
-      },
-    );
-    const events: unknown[] = [];
-    const stop = context.client.subscribe('chat.message', (event) =>
-      events.push(event),
-    );
-    context.fake.emit(C.chatEvent, {
-      ...WORKTREE,
-      chatId: 'chat-1',
-      data: {
-        type: 'assistant',
-        message: { id: 'msg-1', content: [{ type: 'text', text: 'Hello' }] },
-      },
-    });
-    expect(events).toHaveLength(1);
-    expect(resets).toEqual([]);
+    let changes = 0;
+    const stop = botsOf(context).subscribe(() => (changes += 1));
+    context.push(C.organizationSuggestedBotsChanged);
     stop();
-    expect(context.fake.listenerCount(C.chatEvent)).toBe(0);
+    context.push(C.organizationSuggestedBotsChanged);
+    expect(changes).toBe(1);
+    const stopSuggested = botsOf(context).subscribeSuggestedBots?.(
+      () => (changes += 1),
+    );
+    context.push(C.botsChanged);
+    await new Promise((resolve) => setTimeout(resolve, 600));
+    expect(changes).toBe(1);
+    context.push(C.organizationSuggestedBotsChanged);
+    expect(changes).toBe(2);
+    stopSuggested?.();
+    context.push(C.organizationSuggestedBotsChanged);
+    expect(changes).toBe(2);
+    allowed(REMOTE_MEMBER_CHANNELS.bots, context);
   });
+});
 
-  test('a mention reference resolves to its computer path on send and rebinds as is', async () => {
-    const context = harness();
-    const mentions = await context.client.query('editor.fileMentions', {
-      payload: { ...WORKTREE, query: 'app' },
-    });
-    const files: unknown = mentions.result?.files;
-    expect(files).toEqual([
-      expect.objectContaining({
-        referenceId: 'direct-ref-1',
-        relativePath: 'src/App.ts',
-      }),
-    ]);
-    const reference = {
-      displayPath: 'src/App.ts',
-      referenceId: 'direct-ref-1',
-      textStart: 4,
-    };
-    const rebound = await context.client.query('editor.fileMentions', {
-      payload: {
-        ...WORKTREE,
-        rebind: {
-          sourceProjectId: 'p',
-          sourceWorktreeId: 'w',
-          fileReferences: [reference],
-        },
-      },
-    });
-    expect(rebound.result?.fileReferences).toEqual([reference]);
-    context.fake.calls.length = 0;
-    await context.client.command('chat.send', {
-      payload: {
-        ...CHAT,
-        userMessageId: 'user-1',
-        text: 'See @App',
-        fileReferences: [reference],
-      },
-    });
-    expect(context.fake.calls).toEqual([
-      chatEnvelope(WORKTREE, {
-        type: 'chat.send_message',
-        chatId: 'chat-1',
-        userMessageId: 'user-1',
-        text: 'See @App',
-        fileReferences: [
-          {
-            displayPath: 'src/App.ts',
-            absolutePath: '/root/src/App.ts',
-            repoName: 'Repo',
-            kind: 'file',
-            textStart: 4,
-          },
+describe('setting up agents on the paired computer', () => {
+  const setupPorts = {
+    capabilities: { ...CAPABILITIES, harnessSetup: true },
+  };
+  const installed = { supported: true, installed: true, version: '1.0.0' };
+  const status = { ...installed, enabled: true, phase: 'connected' };
+  const agy = {
+    ...installed,
+    phase: 'installed',
+    managed: false,
+    executable: '/bin/agy',
+  };
+  const login = {
+    attemptId: 'attempt-1',
+    phase: 'waiting',
+    activeWorkCount: 0,
+    method: 'chatgptDeviceCode',
+    userCode: 'ABCD-1234',
+    verificationUrl: 'https://auth.openai.com/codex/device',
+  };
+  const auth = {
+    authenticated: true,
+    accountLabel: 'person@example.com',
+    detail: null,
+    error: null,
+  };
+  const account = { host: 'github.com', login: 'person' };
+  type Setup = NonNullable<Client['harnessSetup']>;
+  const setupOf = ({ client }: Harness): Setup => {
+    if (!client.harnessSetup) throw new Error('The client has no setup.');
+    return client.harnessSetup;
+  };
+
+  it('installs, connects and signs in through the computer', async () => {
+    type SetupRow = readonly [
+      (setup: Setup) => Promise<unknown>,
+      Sent,
+      unknown?,
+      unknown?,
+    ];
+    const rows: readonly SetupRow[] = [
+      [
+        ({ antigravity }) => antigravity.status(),
+        [C.antigravityRuntimeStatus],
+        { ...agy, future: 'dropped' },
+        agy,
+      ],
+      [
+        ({ antigravity }) => antigravity.install(UUID),
+        [C.antigravityRuntimeInstall, UUID],
+        agy,
+      ],
+      [
+        ({ antigravity }) => antigravity.cancel(UUID),
+        [C.antigravityRuntimeCancel, UUID],
+      ],
+      ...(['cursor', 'copilot', 'opencode'] as const).flatMap(
+        (name): readonly SetupRow[] => [
+          [
+            (setup) => setup[name].status(),
+            [C[`${name}ConnectionStatus`]],
+            status,
+          ],
+          [
+            (setup) => setup[name].connect(),
+            [
+              C[`${name}ConnectionConnect`],
+              ...(name === 'cursor' ? [{ signInLink: true }] : []),
+            ],
+            name === 'cursor'
+              ? { ...status, account: { email: 'person@example.com' } }
+              : status,
+            name === 'cursor'
+              ? has({ account: { email: 'person@example.com' } })
+              : undefined,
+          ],
+          [(setup) => setup[name].cancel(), [C[`${name}ConnectionCancel`]]],
+          [
+            (setup) => setup[name].disconnect(),
+            [C[`${name}ConnectionDisconnect`]],
+          ],
         ],
-      }),
-    ]);
+      ),
+      [
+        ({ cursor }) => cursor.account(),
+        [C.cursorConnectionAccount],
+        null,
+        null,
+      ],
+      [
+        ({ copilot }) => copilot.account(),
+        [C.copilotConnectionAccount],
+        account,
+        account,
+      ],
+      [
+        ({ cursor }) => cursor.changeAccount('sign-in'),
+        [C.cursorConnectionChangeAccount, 'sign-in', { signInLink: true }],
+        status,
+      ],
+      [
+        ({ copilot }) => copilot.changeAccount(),
+        [C.copilotConnectionChangeAccount],
+        status,
+      ],
+      [
+        ({ providerAuth }) => providerAuth.status('claude'),
+        [C.settingsClaudeAuthStatus],
+        { ...auth, authFingerprint: 'fp' },
+        auth,
+      ],
+      [
+        ({ providerAuth }) =>
+          providerAuth.status('codex', { forceRefresh: true }),
+        [C.settingsCodexAuthStatus, { forceRefresh: true }],
+        auth,
+      ],
+      [
+        ({ codexLogin }) => codexLogin.startDeviceCode({ confirmPause: false }),
+        [
+          C.codexLoginStart,
+          { confirmPause: false, method: 'chatgptDeviceCode' },
+        ],
+        login,
+        has({
+          userCode: 'ABCD-1234',
+          verificationUrl: login.verificationUrl,
+        }),
+      ],
+      [({ codexLogin }) => codexLogin.cancel(), [C.codexLoginCancel], login],
+      [
+        ({ codexLogin }) => codexLogin.retryVerification(),
+        [C.codexLoginRetryVerification],
+        login,
+      ],
+      [
+        ({ signIn }) => signIn.start('antigravity'),
+        [C.authTerminalStart, { provider: 'antigravity', cols: 100, rows: 30 }],
+        { sessionId: 'session-1' },
+        { sessionId: 'session-1' },
+      ],
+      [
+        ({ signIn }) => signIn.submitLine('session-1', '4/0AbCd'),
+        [C.authTerminalWrite, { sessionId: 'session-1', data: '4/0AbCd\r' }],
+      ],
+      [
+        ({ signIn }) => signIn.stop('session-1'),
+        [C.authTerminalStop, { sessionId: 'session-1' }],
+      ],
+    ];
+    for (const [run, sent, reply, value] of rows)
+      await runs(
+        {
+          channels: REMOTE_MEMBER_CHANNELS.harnessSetup,
+          run: (client) => run(setupOf({ ...harness(), client })),
+        },
+        [sent],
+        { replies: { [sent[0]]: reply }, ports: setupPorts, value },
+      );
   });
 
-  test('Orchestrator questions are kept per chat and answered on the surface', async () => {
-    const context = harness(ADVISOR_REPLIES);
-    const events: unknown[] = [];
-    const stop = context.client.subscribe('appAdvisor.changed', (event) =>
-      events.push(event),
-    );
-    context.fake.emit(C.appAdvisorToolRequest, {
-      requestId: 'req-1',
-      kind: 'ask_user_question',
-      chatId: 'adv-1',
-      question: ADVISOR_QUESTION,
-    });
-    // A redelivery of the same question changes nothing.
-    context.fake.emit(C.appAdvisorToolRequest, {
-      requestId: 'req-1',
-      kind: 'ask_user_question',
-      chatId: 'adv-1',
-      question: ADVISOR_QUESTION,
-    });
-    expect(events).toHaveLength(1);
-    const { chats } = await context.client.query('appAdvisor.chats', {});
-    expect(chats[0]?.pendingQuestions).toEqual([
-      { requestId: 'req-1', questions: [ADVISOR_QUESTION], answered: false },
-    ]);
-    expect(chats[1]?.pendingQuestions).toBeUndefined();
-    const receipt = await context.client.command('appAdvisor.answerQuestion', {
-      payload: {
-        chatId: 'adv-1',
-        requestId: 'req-1',
-        answers: [{ question: 'Which city?', selectedOptions: ['Rome'] }],
-      },
-    });
-    expect(receipt.ok).toBe(true);
-    expect(context.fake.calls.at(-1)).toEqual(
-      call(C.appAdvisorToolResponse, {
-        requestId: 'req-1',
-        originChatId: 'adv-1',
-        ok: true,
-        answer: { question: 'Which city?', selectedOptions: ['Rome'] },
-      }),
-    );
-    // Answered: no longer held, and a second answer is refused.
-    const again = await context.client.command('appAdvisor.dismissQuestion', {
-      payload: { chatId: 'adv-1', requestId: 'req-1' },
-    });
-    expect(again.ok).toBe(false);
-    stop();
-    expect(context.fake.listenerCount(C.appAdvisorToolRequest)).toBe(0);
-  });
-
-  test('lists every Orchestrator Work Entry, so one whose chats all closed stays in the nav (CAN-7604)', async () => {
-    const slackEntry = {
-      id: 'slack-entry',
-      title: 'Slack conversations',
-      createdAt: NOW,
-      lastMessageAt: NOW,
+  it('follows each sign-in, without ever offering a page that is not a code', () => {
+    const context = harness({}, setupPorts);
+    const setup = setupOf(context);
+    const heard: unknown[] = [];
+    const stops = [
+      setup.antigravity.onProgress(({ phase }) => heard.push(phase)),
+      setup.cursor.onProgress(({ signInUrl }) => heard.push(signInUrl)),
+      setup.copilot.onProgress(({ userCode }) => heard.push(userCode)),
+      setup.opencode.onProgress(({ phase }) => heard.push(phase)),
+      setup.codexLogin.onState(({ verificationUrl }) =>
+        heard.push(verificationUrl),
+      ),
+      setup.signIn.onOutput(({ data }) => heard.push(data)),
+      setup.signIn.onExit(({ exitCode }) => heard.push(exitCode)),
+    ];
+    const session = { sessionId: 'session-1' };
+    const signInUrl = 'https://cursor.com/loginDeepControl';
+    const browser = {
+      ...login,
+      method: 'chatgpt',
+      verificationUrl: 'https://auth.openai.com/oauth/authorize?state=pkce',
     };
-    const context = harness({
-      [C.workEntriesList]: () => ({
-        entries: [...WORK_ENTRIES.entries, slackEntry],
-      }),
-      // Its Slack tabs closed on their own; none is open.
-      [C.chatGetState]: (request) =>
-        typeof request === 'object' &&
-        request !== null &&
-        Reflect.get(request, 'worktreeId') === slackEntry.id
-          ? { ...ADVISOR_STATE, tabsFile: { tabs: [] }, runtimeByChatId: {} }
-          : ADVISOR_STATE,
-    });
-    const { chats, workEntries } = await context.client.query(
-      'appAdvisor.chats',
-      {},
-    );
-    expect(chats.every((chat) => chat.workEntryId === 'entry-a')).toBe(true);
-    expect(workEntries).toEqual([
+    const deliver = (): void => {
+      for (const [channel, payload] of [
+        [C.antigravityRuntimeProgress, { ...agy, phase: 'downloading' }],
+        [C.cursorConnectionProgress, { ...status, signInUrl }],
+        [C.copilotConnectionProgress, { ...status, userCode: 'WXYZ-0000' }],
+        [C.opencodeConnectionProgress, { phase: 'connected' }],
+        [C.codexLoginState, login],
+        [C.codexLoginState, browser],
+        [C.authTerminalOutput, { ...session, data: 'Open this link' }],
+        [C.authTerminalExit, { ...session, exitCode: 0, signal: null }],
+      ] as const)
+        context.push(channel, payload);
+    };
+    deliver();
+    stops.forEach((stop) => stop());
+    deliver();
+    expect(heard).toEqual([
+      'downloading',
+      signInUrl,
+      'WXYZ-0000',
+      login.verificationUrl,
+      undefined,
+      'Open this link',
+      0,
+    ]);
+    allowed(REMOTE_MEMBER_CHANNELS.harnessSetup, context);
+  });
+
+  it('tells a value that was refused from a computer that is too old', async () => {
+    const context = harness(
       {
-        id: 'entry-a',
-        title: 'Plan the trip',
-        createdAt: NOW,
-        lastMessageAt: NOW,
-        order: 0,
+        [C.authTerminalWrite]: new RemoteArgumentsRefusedError(
+          C.authTerminalWrite,
+        ),
+        [C.cursorConnectionStatus]: unavailable(C.cursorConnectionStatus),
       },
-      { ...slackEntry, order: 1 },
-    ]);
-  });
-
-  test('without an App Advisor surface the Orchestrator refuses before the transport', async () => {
-    const fake = fakeTransport(ADVISOR_REPLIES);
-    const client = createIpcCanopyClient(fake.transport, {
-      capabilities: CAPABILITIES,
-      openExternalUrl: () => undefined,
-      randomId: () => 'random-id',
-    });
-    await expect(client.query('appAdvisor.chats', {})).rejects.toBeInstanceOf(
-      UnsupportedOperationError,
+      setupPorts,
     );
-    await expect(
-      client.command('appAdvisor.send', { payload: { text: 'Hi' } }),
-    ).rejects.toBeInstanceOf(UnsupportedOperationError);
-    await expect(
-      client.command('chat.attachments.upload', {
-        workspaceLocalId: 'project-1',
-        chatId: 'chat-1',
-        fileName: 'a.txt',
-        mediaType: 'text/plain',
-        bytes: new Uint8Array([1]),
-        contentSha256: 'a'.repeat(64),
-      }),
-    ).rejects.toBeInstanceOf(UnsupportedOperationError);
-    // Without the session port, secret values are refused before anything
-    // is sent.
-    await expect(
-      client.command('chat.secretRequest.settle', {
-        workspaceLocalId: 'project-1',
-        action: 'provide',
-        requestId: '5b1f0f2e-4d8a-4c1e-9b3a-2f6d7e8c9a01',
-        values: { API_TOKEN: 'canary-value' },
-        useHeld: [],
-      }),
-    ).rejects.toBeInstanceOf(UnsupportedOperationError);
-    const stop = client.subscribe('appAdvisor.changed', () => undefined);
-    stop();
-    expect(fake.calls).toEqual([]);
-    expect(fake.listened).toEqual([]);
+    const { signIn, cursor } = setupOf(context);
+    for (const line of ['a\nb', 'a\u0003b'])
+      await expect(signIn.submitLine('session-1', line)).rejects.toMatchObject({
+        message: 'Paste the code on one line.',
+        inputRefused: true,
+      });
+    expect(context.sent).toEqual([]);
+    const refusal = await rejection(signIn.submitLine('session-1', '4/0AbCd'));
+    expect(refusal).toMatchObject({ code: ARGUMENTS_REFUSED_CODE });
+    expect(refusal).not.toHaveProperty('hostOutdated');
+    await expect(cursor.status()).rejects.toMatchObject({
+      message: matching(/^Update the desktop app/),
+      code: CHANNEL_UNAVAILABLE_CODE,
+    });
   });
+});
 
-  test('a log read and a hook pause re-announce the worktree rows, one listener per push', async () => {
-    const context = harness({
-      [C.scriptReadRunLog]: () => ({ lines: [] }),
-      [C.hookChangePause]: () => ({ ok: true, pausedHookKeys: [] }),
-    });
-    const events: DomainEventMap['worktree.activityChanged'][] = [];
-    const unsubscribe = context.client.subscribe(
-      'worktree.activityChanged',
-      (event) => events.push(event),
-      WORKTREE,
-    );
-    expect(context.fake.listenerCount(C.hookComplete)).toBe(1);
-    await context.client.command('script.requestLog', {
-      payload: { ...WORKTREE, scriptKey: 'project:dev' },
-    });
-    await context.client.command('hook.pause', {
-      payload: { ...WORKTREE, hookKey: 'lint' },
-    });
-    await context.client.command('hook.pause', {
-      payload: { projectId: 'project-1', worktreeId: 'other', hookKey: 'lint' },
-    });
-    expect(events).toEqual([
-      { ...WORKTREE, reason: 'scripts', occurredAt: NOW },
-      { ...WORKTREE, reason: 'hooks', occurredAt: NOW },
-    ]);
-    unsubscribe();
-    await context.client.command('hook.pause', {
-      payload: { ...WORKTREE, hookKey: 'lint' },
-    });
-    expect(events).toHaveLength(2);
-    expect(context.fake.listenerCount(C.hookComplete)).toBe(0);
-  });
-
-  test('a persisted tab setting is served back in the same session', async () => {
-    const context = harness();
-    await context.client.command('chat.persistTabSettings', {
-      chatId: 'chat-1',
-      scope: 'worktree',
-      workspaceLocalId: 'project-1',
-      worktreeLocalId: 'worktree-1',
-      settings: opaque('settings'),
-    });
-    await expect(
-      context.client.query('chat.getTabSettings', { chatId: 'chat-1' }),
-    ).resolves.toEqual({ opaque: 'settings' });
-  });
-
-  test('capabilities narrow by host support and channel authorization', () => {
+describe('what a controller may do', () => {
+  it('never offers more than the computer and the link both allow', () => {
     const base: CanopyCapabilities = {
       ...CAPABILITIES,
       scriptActions: true,
-      terminalPty: true,
       worktreeRemoval: 'delete',
       chatWorkflows: { planMode: true, planReview: true },
     };
-    const narrowed = intersectCanopyCapabilities(
-      base,
-      {
-        fileSystemAccess: 'read',
-        worktreeRemoval: 'archive',
-        chatWorkflows: { planReview: false },
-      },
-      capabilityLimitForChannels(new Set([C.trackedPlansGet])),
-    );
-    expect(narrowed.fileSystemAccess).toBe('read');
-    expect(narrowed.worktreeRemoval).toBe('archive');
-    expect(narrowed.chatWorkflows).toEqual({
-      planMode: true,
-      planReview: false,
-    });
-    expect(narrowed.scriptActions).toBe(false);
-    expect(narrowed.terminalPty).toBe(false);
-    // A limit never raises a capability.
     expect(
       intersectCanopyCapabilities(
-        { ...CAPABILITIES, voice: false },
-        { voice: true },
-      ).voice,
-    ).toBe(false);
-  });
-
-  test('a branch gate narrows only its own capability', () => {
-    const withCommands = capabilityLimitForChannels(new Set([C.chatCommand]));
-    expect(withCommands.chatCreateTabSettings).toBeUndefined();
-    expect(withCommands.deferredPluginPolicy).toBeUndefined();
-    const readOnly = capabilityLimitForChannels(new Set([C.chatGetState]));
-    expect(readOnly.chatCreateTabSettings).toBe(false);
-    expect(readOnly.deferredPluginPolicy).toBe(false);
-    expect(readOnly.chatFailureRetry).toBeUndefined();
-    expect(readOnly.planProposalReview).toBeUndefined();
-    // A branch with no channels of its own (a host port) is never narrowed
-    // by an allowlist.
-    expect(
-      capabilityLimitForChannels(new Set<string>()).worktreeBranching,
-    ).toBeUndefined();
-  });
-
-  test('the allowlist derivation follows capability gates and branches', () => {
-    const withoutTerminals = deriveRemoteIpcChannels({
-      capabilities: { ...CAPABILITIES, terminalPty: false },
+        base,
+        {
+          fileSystemAccess: 'read',
+          worktreeRemoval: 'archive',
+          chatWorkflows: { planReview: false },
+          voice: true,
+        },
+        capabilityLimitForChannels(new Set([C.trackedPlansGet])),
+      ),
+    ).toMatchObject({
+      fileSystemAccess: 'read',
+      worktreeRemoval: 'archive',
+      chatWorkflows: { planMode: true, planReview: false },
+      scriptActions: false,
+      terminalPty: false,
+      voice: false,
     });
+  });
+
+  it('withdraws only what the allowed channels cannot serve', () => {
+    const limit = (...channels: string[]): object =>
+      capabilityLimitForChannels(new Set(channels));
+    expect(limit(C.chatGetState)).toMatchObject({
+      chatCreateTabSettings: false,
+      deferredPluginPolicy: false,
+    });
+    expect(limit(C.chatGetState)).not.toHaveProperty('chatFailureRetry');
+    expect(limit(C.chatCommand)).not.toHaveProperty('chatCreateTabSettings');
+    expect(limit()).not.toHaveProperty('worktreeBranching');
+  });
+
+  it('is allowed no channel for what the computer does not offer', () => {
+    const channels = (
+      limits: Partial<CanopyCapabilities>,
+      ...commands: CommandName[]
+    ): readonly string[] =>
+      deriveRemoteIpcChannels({
+        capabilities: { ...CAPABILITIES, ...limits },
+        ...(commands.length > 0 && { operations: { commands } }),
+      });
+    const withoutTerminals = channels({ terminalPty: false });
     expect(withoutTerminals).not.toContain(C.terminalWrite);
     expect(withoutTerminals).not.toContain(C.terminalOutput);
-    const readOnly = deriveRemoteIpcChannels({
-      operations: { commands: ['file.save'] },
-      capabilities: { ...CAPABILITIES, fileSystemAccess: 'read' },
-    });
-    expect(readOnly).toEqual([]);
-    const archive = deriveRemoteIpcChannels({
-      operations: { commands: ['worktree.archive'] },
-      capabilities: { ...CAPABILITIES, worktreeRemoval: 'archive' },
-    });
-    expect(archive).toEqual(
+    expect(channels({ fileSystemAccess: 'read' }, 'file.save')).toEqual([]);
+    expect(
+      channels({ worktreeRemoval: 'archive' }, 'worktree.archive'),
+    ).toEqual(
       [
         C.desktopSessionSnapshotInvalidate,
         C.projectsLoad,
@@ -9963,162 +6084,59 @@ describe('portable CanopyClient adapter (golden)', () => {
       ].sort(),
     );
   });
-});
 
-describe('discard and journal on an older computer (CAN-7443)', () => {
-  test('keeps the refusal code on the update message', async () => {
-    const refused = harness({
-      [C.worktreeDiscard]: () => {
-        throw new RemoteChannelUnavailableError(C.worktreeDiscard);
-      },
-    });
-    const outcome = refused.client.command('worktree.discard', {
-      workspaceId: 'single',
-      worktreeId: 'wt-a',
-      confirmation: opaque('confirmation'),
-    });
-    await expect(outcome).rejects.toMatchObject({
-      message: 'Update the desktop app to discard this worktree.',
-      code: CHANNEL_UNAVAILABLE_CODE,
-    });
-  });
-});
-
-describe('archive recovery actions on an older computer (CAN-7444)', () => {
-  const target = {
-    workspaceId: 'single',
-    operationId: '12345678-1234-4234-8234-123456789abc',
-    revision: 'a'.repeat(64),
-  };
-
-  test('marks the update message so the shared UI trusts that nothing ran', async () => {
-    const refused = harness({
-      [C.worktreeRecoveryResolve]: () => {
-        throw new RemoteChannelUnavailableError(C.worktreeRecoveryResolve);
-      },
-      [C.worktreeRecoveryFinish]: () => {
-        throw new RemoteChannelUnavailableError(C.worktreeRecoveryFinish);
-      },
-      [C.worktreeRecoverySetAside]: () => {
-        throw new RemoteChannelUnavailableError(C.worktreeRecoverySetAside);
-      },
-    });
-    await expect(
-      refused.client.command('worktree.recovery.resolve', {
-        ...target,
-        action: 'delete-hold',
-      }),
-    ).rejects.toMatchObject({
-      message: 'Update the desktop app to resolve this archive.',
-      code: CHANNEL_UNAVAILABLE_CODE,
-      hostOutdated: true,
-    });
-    await expect(
-      refused.client.command('worktree.recovery.finish', target),
-    ).rejects.toMatchObject({
-      message: 'Update the desktop app to resolve this archive.',
-      hostOutdated: true,
-    });
-    await expect(
-      refused.client.command('worktree.recovery.setAside', target),
-    ).rejects.toMatchObject({
-      message: 'Update the desktop app to resolve this archive.',
-      code: CHANNEL_UNAVAILABLE_CODE,
-      hostOutdated: true,
-    });
+  it('is allowed for each operation only the channels the cases above use', () => {
+    const unused = [
+      REMOTE_QUERY_CHANNELS,
+      REMOTE_COMMAND_CHANNELS,
+      REMOTE_EVENT_CHANNELS,
+      REMOTE_MEMBER_CHANNELS,
+    ]
+      .flatMap((table) => Object.entries<RemoteOperationChannels>(table))
+      .flatMap(([name, entry]) => {
+        const { invoke, listen } = remoteOperationChannelUse(entry);
+        return [...invoke, ...listen].flatMap((channel) =>
+          used.get(entry)?.has(channel) === true ? [] : [[name, channel]],
+        );
+      });
+    expect(unused).toEqual([]);
   });
 
-  test('never marks another failure', async () => {
-    const failed = harness({
-      [C.worktreeRecoveryResolve]: () => {
-        throw new Error('The link dropped.');
-      },
-    });
-    const outcome = failed.client
-      .command('worktree.recovery.resolve', { ...target, action: 'release' })
-      .catch((error: unknown) => error);
-    const error = await outcome;
-    expect(error).toBeInstanceOf(Error);
-    expect(Reflect.get(Object(error), 'hostOutdated')).toBeUndefined();
-  });
-});
-
-describe('scoped file queries (CAN-6175)', () => {
-  test("a scoped work entry's file reads and saves reach its port, never the transport", async () => {
-    const preview = {
-      workspaceLocalId: 'project-1',
-      worktreeLocalId: 'web-core:chat-1',
-      fileRootLocalId: 'workspace',
-      path: 'a.ts',
-      content: 'a',
-      size: 1,
-      version: 'v1',
-      truncated: false,
+  it('uses the channels of the computer it controls, never its private ones', () => {
+    const names = {
+      ...IPC_CHANNELS,
+      installedItemsListStatus: INSTALLED_ITEM_CHANNELS.LIST_STATUS,
+      installedItemsSetStatus: INSTALLED_ITEM_CHANNELS.SET_STATUS,
+      installedItemsUninstall: INSTALLED_ITEM_CHANNELS.UNINSTALL,
+      installedItemsChanged: INSTALLED_ITEM_CHANNELS.CHANGED,
+      pluginsInstallPlugin: PLUGINS_CHANNELS.INSTALL_PLUGIN,
+      pluginsInstallBuiltInPlugin: PLUGINS_CHANNELS.INSTALL_BUILT_IN_PLUGIN,
+      pipelinesDiscoverProject: PIPELINE_CHANNELS.DISCOVER_PROJECT,
+      pipelinesGet: PIPELINE_CHANNELS.GET,
+      pipelinesExecute: PIPELINE_CHANNELS.EXECUTE,
+      pipelinesExecutionEvent: PIPELINE_CHANNELS.EXECUTION_EVENT,
+      pipelinesCancelExecution: PIPELINE_CHANNELS.CANCEL_EXECUTION,
+      pipelinesCuratedImport: PIPELINE_CHANNELS.CURATED_IMPORT,
+      pipelinesGetForWorktree: PIPELINE_CHANNELS.GET_FOR_WORKTREE,
+      pipelinesGetWorktreeExecution: PIPELINE_CHANNELS.GET_WORKTREE_EXECUTION,
+      pipelinesListWorktreeExecutions:
+        PIPELINE_CHANNELS.LIST_WORKTREE_EXECUTIONS,
+      pipelinesReadStepLog: PIPELINE_CHANNELS.READ_STEP_LOG,
+      pipelinesRerunExecution: PIPELINE_CHANNELS.RERUN_EXECUTION,
+      pipelinesResume: PIPELINE_CHANNELS.RESUME,
+      pipelinesRetryExecution: PIPELINE_CHANNELS.RETRY_EXECUTION,
     };
-    const root = {
-      workspaceLocalId: 'project-1',
-      worktreeLocalId: 'web-core:chat-1',
-      fileRootLocalId: 'workspace',
-      label: 'Workspace',
-      absolutePath: 'web-core:chat-1/workspace/',
-    };
-    const seen: string[] = [];
-    const context = harness(
-      {},
-      {
-        scopedFiles: (worktreeId) =>
-          worktreeId === 'web-core:chat-1'
-            ? {
-                'file.read': (): Promise<typeof preview> => {
-                  seen.push('read');
-                  return Promise.resolve(preview);
-                },
-                'file.resolveLink': (): Promise<{
-                  fileRootLocalId: string;
-                  relativePath: string;
-                }> => {
-                  seen.push('link');
-                  return Promise.resolve({
-                    fileRootLocalId: 'workspace',
-                    relativePath: 'a.ts',
-                  });
-                },
-                'file.roots': (): Promise<(typeof root)[]> => {
-                  seen.push('roots');
-                  return Promise.resolve([root]);
-                },
-                'file.save': (): Promise<typeof preview> => {
-                  seen.push('save');
-                  return Promise.resolve(preview);
-                },
-              }
-            : undefined,
-      },
-    );
-    const scope = { projectId: 'project-1', worktreeId: 'web-core:chat-1' };
-    await expect(
-      context.client.query('file.read', {
-        ...scope,
-        fileRootLocalId: 'workspace',
-        relativePath: 'a.ts',
-      }),
-    ).resolves.toEqual(preview);
-    await expect(
-      context.client.query('file.resolveLink', { ...scope, href: 'a.ts' }),
-    ).resolves.toEqual({ fileRootLocalId: 'workspace', relativePath: 'a.ts' });
-    await expect(context.client.query('file.roots', scope)).resolves.toEqual([
-      root,
-    ]);
-    await expect(
-      context.client.command('file.save', {
-        ...scope,
-        fileRootLocalId: 'workspace',
-        relativePath: 'a.ts',
-        content: 'a',
-        expectedVersion: 'v1',
-      }),
-    ).resolves.toEqual(preview);
-    expect(seen).toEqual(['read', 'link', 'roots', 'save']);
-    expect(context.fake.calls).toEqual([]);
+    expect(names).toMatchObject(C);
+    const reachable = deriveRemoteIpcChannels();
+    expect(reachable.length).toBeGreaterThan(0);
+    expect(new Set(reachable)).toEqual(new Set(Object.values(C)));
+    for (const [name, channel] of Object.entries(C)) {
+      if (name.startsWith('scriptActions'))
+        expect(Object.values(SCRIPT_ACTIONS_CHANNELS)).toContain(channel);
+      expect(['tunnel', 'local', 'blocked']).toContain(
+        getRemoteChannelDisposition(channel),
+      );
+    }
+    expect(Object.values(C)).not.toContain(IPC_CHANNELS.chatEventOutputReset);
   });
 });

@@ -21,18 +21,11 @@ import {
 import { useProjectsStore } from '@/stores/projectsStore';
 import { useGitHubStore } from '@/stores/githubStore';
 
-// UX: surface-specific refusals for Launch; never fall back to the project.
 const NO_LAUNCH_COMMAND = 'This worktree has no launch command';
 const LAUNCH_UNREADABLE = "Couldn't read this worktree's launch command";
 
 type CodeProject = SingleRepoSidebarItem | MultiRepoSidebarItem;
 
-/**
- * CAN-6933: the project as this worktree's own checkout resolves it, read
- * now. Its scripts are the worktree's alone, even when that map is empty, so
- * Launch never runs the project's command for a branch that changed or
- * removed its own. A failed read refuses rather than falling back.
- */
 export async function readFreshLaunchProject(
   projectId: string,
   worktreeId: string,
@@ -56,10 +49,6 @@ export async function readFreshLaunchProject(
 
 const pendingLaunches = new Set<string>();
 
-/**
- * Runs `launch` at most once at a time per worktree, so a second click while
- * the worktree's scripts are being read starts nothing.
- */
 export async function guardWorktreeLaunch(
   projectId: string,
   worktreeId: string,
@@ -75,7 +64,6 @@ export async function guardWorktreeLaunch(
   }
 }
 
-/** Launch from a row menu: the worktree's own command, read now, or nothing. */
 export function launchWorktreeFresh(
   projectId: string,
   worktreeId: string,
@@ -98,7 +86,6 @@ export function launchWorktreeFresh(
   });
 }
 
-/** A worktree's Launch script, for the sidebar row's Launch menu item. */
 export function resolveWorktreeLaunchEntry(
   project: SidebarItem,
   worktreeId: string,
@@ -115,11 +102,6 @@ export function resolveWorktreeLaunchEntry(
   );
 }
 
-/**
- * Whether the worktree's launch is already running, which disables Launch.
- * A workspace-level launch (`onRun`) owns every launch-lifecycle run; a
- * project script owns only its own run.
- */
 export function isWorktreeLaunchActive(
   launchEntry: ScriptEntry | undefined,
   runs: Readonly<Record<string, ScriptRunState>> | undefined,
@@ -134,7 +116,6 @@ export function isWorktreeLaunchActive(
   return existingRun ? isScriptRunActive(existingRun.status) : false;
 }
 
-/** Start the worktree's launch script and record its run in the scripts store. */
 export function runWorktreeLaunch(
   projectId: string,
   worktreeId: string,
@@ -169,12 +150,6 @@ export function runWorktreeLaunch(
     });
 }
 
-/**
- * Every active script run, keyed `worktreeKey` + NUL + `scriptKey`, valued by
- * its lifecycle. It carries no output, so a `useShallow` subscriber (the
- * shared rail's host) re-renders when a run starts or stops, never as it
- * prints.
- */
 export function indexActiveScriptRuns(
   runs: Readonly<Record<string, Readonly<Record<string, ScriptRunState>>>>,
 ): Record<string, string> {
@@ -189,7 +164,6 @@ export function indexActiveScriptRuns(
   return index;
 }
 
-/** {@link isWorktreeLaunchActive} over an {@link indexActiveScriptRuns} index. */
 export function isWorktreeLaunchActiveInIndex(
   launchEntry: ScriptEntry | undefined,
   index: Readonly<Record<string, string>>,
@@ -205,10 +179,6 @@ export function isWorktreeLaunchActiveInIndex(
   return `${prefix}${launchEntry.script.scriptKey}` in index;
 }
 
-/**
- * Worktree keys with an active run of `lifecycle`, read from an
- * {@link indexActiveScriptRuns} index.
- */
 export function worktreesWithActiveRun(
   index: Readonly<Record<string, string>>,
   lifecycle: ScriptRunState['lifecycle'],
@@ -221,11 +191,6 @@ export function worktreesWithActiveRun(
   return keys;
 }
 
-/**
- * Worktree keys (`projectId/worktreeId`) with a script run that can still be
- * stopped: running, not already stopping. A `useShallow` subscriber
- * re-renders only when that set changes.
- */
 export function worktreesWithStoppableScripts(
   runs: Readonly<Record<string, Readonly<Record<string, ScriptRunState>>>>,
 ): string[] {
@@ -236,13 +201,6 @@ export function worktreesWithStoppableScripts(
     .map(([worktreeKey]) => worktreeKey);
 }
 
-/**
- * Stops one script. A run the scripts store holds as running is marked
- * stopping and settled with main's reply; one already stopping is left alone.
- * Anything else (a worktree the store has not loaded, or a store entry that
- * finished while main still runs the key) is stopped in main alone, leaving
- * the store's entry as it is.
- */
 export function stopWorktreeScript(
   projectId: string,
   worktreeId: string,
@@ -276,14 +234,6 @@ export function stopWorktreeScript(
     });
 }
 
-/**
- * Stops every running script in a worktree: the row menu's Stop running
- * scripts, alone or across a bulk selection. Local windows stop every live
- * script main tracks for the worktree directly via `script:stop` with an empty
- * `scriptKey`, covering keys absent from this window's store or hidden behind
- * a settled entry without depending on persisted history (which fails closed
- * during a daemon outage). Remote windows keep the history-backed per-key stop.
- */
 export async function stopWorktreeScripts(
   projectId: string,
   worktreeId: string,

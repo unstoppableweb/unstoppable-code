@@ -27,21 +27,11 @@ import { getElectronDaemonHealth } from '../canopy-runtime/electron-daemon-healt
 import { logMainProcessWarn } from '../lib/main-process-logging';
 import { getDataDir, isSameDataRoot } from '../lib/paths';
 
-/**
- * Electron main's managed OpenCode connection on core-daemon (CAN-9909). The
- * daemon is the one writer of `opencodeEnabled` and owns setup admission,
- * enable, disable, status and model discovery on macOS, Linux and Windows, over main's proven
- * peer. Nothing runs in process: an unreachable or latched daemon throws
- * {@link OpenCodeDaemonUnavailableError} with nothing sent, and a call
- * already sent is never replayed.
- */
 export const DAEMON_OPENCODE_PLATFORMS: Readonly<
   Record<PlatformOperatingSystem, boolean>
 > = { darwin: true, linux: true, win32: true };
 
-/** Bound on a single daemon RPC so main never waits indefinitely. */
 const DAEMON_OPENCODE_RPC_TIMEOUT_MS = 30_000;
-/** Bound on `models.list`, which spawns and tears down a 60s discovery probe. */
 const DAEMON_OPENCODE_MODELS_TIMEOUT_MS = 65_000;
 
 function hostPlatform(): PlatformOperatingSystem | null {
@@ -61,7 +51,6 @@ export function selectDaemonOpenCode(): boolean {
   );
 }
 
-/** The daemon could not take the call; nothing was sent. */
 export class OpenCodeDaemonUnavailableError extends Error {
   constructor() {
     super(
@@ -71,7 +60,6 @@ export class OpenCodeDaemonUnavailableError extends Error {
   }
 }
 
-/** The daemon connection dropped after the call was sent. */
 export class OpenCodeDaemonUnconfirmedError extends Error {
   constructor() {
     super(
@@ -81,7 +69,6 @@ export class OpenCodeDaemonUnconfirmedError extends Error {
   }
 }
 
-/** A refusal the daemon's OpenCode service raised, with its own copy and code. */
 export class OpenCodeDaemonRefusal extends Error {
   constructor(
     message: string,
@@ -96,7 +83,6 @@ function noteUnavailable(operation: string, reason: string): void {
   logMainProcessWarn('OpenCode operation unavailable', { operation, reason });
 }
 
-/** Main's daemon session, seen through the OpenCode definitions only. */
 type OpenCodeDaemonClient = Pick<
   CanopyClient<
     typeof CORE_OPENCODE_QUERY_DEFINITIONS,
@@ -197,24 +183,21 @@ async function runOnDaemon<T>(
   }
 }
 
-export function readOpenCodeStatusOnDaemon(
-  signal?: AbortSignal,
-): Promise<CoreOpenCodeQueryResult<'core.opencode.connection.status.get'>> {
-  return runOnDaemon(
-    'core.opencode.connection.status.get',
-    (session) =>
-      session.query(
-        'core.opencode.connection.status.get',
-        {},
-        { signal: boundedSignal(signal) },
-      ),
-    signal,
+export function readOpenCodeStatusOnDaemon(): Promise<
+  CoreOpenCodeQueryResult<'core.opencode.connection.status.get'>
+> {
+  return runOnDaemon('core.opencode.connection.status.get', (session) =>
+    session.query(
+      'core.opencode.connection.status.get',
+      {},
+      { signal: boundedSignal() },
+    ),
   );
 }
 
 export function listOpenCodeModelsOnDaemon(
-  params: CoreOpenCodeQueryParams<'core.opencode.connection.models.list'> = {},
-  signal?: AbortSignal,
+  params: CoreOpenCodeQueryParams<'core.opencode.connection.models.list'>,
+  signal: AbortSignal,
 ): Promise<CoreOpenCodeQueryResult<'core.opencode.connection.models.list'>> {
   return runOnDaemon(
     'core.opencode.connection.models.list',
@@ -229,22 +212,12 @@ export function listOpenCodeModelsOnDaemon(
 export function instructOpenCodeOnDaemon<K extends CoreOpenCodeInstructionName>(
   operation: K,
   params: CoreOpenCodeInstructionParams<K>,
-  signal?: AbortSignal,
 ): Promise<CoreOpenCodeInstructionResult<K>> {
-  return runOnDaemon(
-    operation,
-    (session) =>
-      session.instruction(operation, params, { signal: boundedSignal(signal) }),
-    signal,
+  return runOnDaemon(operation, (session) =>
+    session.instruction(operation, params, { signal: boundedSignal() }),
   );
 }
 
-/**
- * Admits and reserves a setup on the daemon (which saves
- * `opencodeEnabled: false`). Aborting `signal` sends
- * `core.opencode.connection.cancel` for this id and rethrows the caller's
- * abort reason.
- */
 export async function connectOpenCodeOnDaemon(
   operationId: string,
   signal: AbortSignal,
@@ -268,8 +241,6 @@ export async function connectOpenCodeOnDaemon(
       { signal: boundedSignal(signal) },
     );
   } catch (error) {
-    // The caller's Stop or bound ended it: rethrow that abort, not the
-    // daemon's cancelled refusal.
     if (signal.aborted) throw signal.reason;
     throw mapSentError(session, error);
   } finally {

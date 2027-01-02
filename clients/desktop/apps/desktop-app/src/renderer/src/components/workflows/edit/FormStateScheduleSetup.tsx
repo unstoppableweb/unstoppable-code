@@ -16,14 +16,12 @@ import {
   scheduleCronSyntaxProblem,
 } from '@/lib/scheduleNextRuns';
 
-/** A one-time schedule's local day and time, as `buildTrigger` reads them. */
 function oneTimeAt(date: string, time: string): number | null {
   if (date === '' || time === '') return null;
   const at = new Date(`${date}T${time}`).getTime();
   return Number.isNaN(at) ? null : at;
 }
 
-/** Both timings, as the form keeps them: a kind switch changes only the kind. */
 function valueOf(state: FormState): ScheduleSetupValue {
   return {
     kind: state.triggerKind,
@@ -33,12 +31,6 @@ function valueOf(state: FormState): ScheduleSetupValue {
   };
 }
 
-/**
- * The trigger's Setup over an automation form's schedule fields (CAN-7836
- * phase 07): what a workflow page's schedule or an automation saves, edited
- * in the Designer's panel, written to the same `FormState` the Trigger tab
- * edits, and saved the way it is today.
- */
 export function FormStateScheduleSetup({
   state,
   onChange,
@@ -51,12 +43,9 @@ export function FormStateScheduleSetup({
   readonly onChange: (next: FormState) => void;
   readonly allowKindChange?: boolean;
   readonly readonly?: boolean;
-  /** Where it runs (`scheduleRunsIn`): there's no default. */
   readonly runsIn: ScheduleRunsIn;
-  /** Whether it's on screen: hidden (another section), it doesn't scan. */
   readonly active?: boolean;
 }): JSX.Element {
-  // Edits build on the form as it is now, never on the copy a render held.
   const latestState = useRef(state);
   latestState.current = state;
   const describe = useCallback(
@@ -71,8 +60,6 @@ export function FormStateScheduleSetup({
         });
         if (!response.ok) return { ok: false, error: response.error };
         const expression = response.expression.trim();
-        // The save's check, in steps: a generated cron that never runs is
-        // refused before it's written.
         const problem =
           scheduleCronSyntaxProblem(expression) ??
           (await scheduleCronPreview(expression, new Date()))?.problem ??
@@ -87,10 +74,6 @@ export function FormStateScheduleSetup({
     },
     [],
   );
-  // The runs listed are this computer's scheduler's. The cloud's scheduler
-  // works its own out, and differs (a fall-back hour's second pass), so a
-  // cloud schedule lists none, whatever its zone, and nor does one whose
-  // place isn't known. Each still says when its cron never runs.
   const listsRuns = runsIn.kind === 'local';
   const preview = useCallback(
     async (
@@ -117,8 +100,6 @@ export function FormStateScheduleSetup({
       preview={preview}
       active={active}
       cronTimeZoneNote={scheduleTimeZoneNote(runsIn)}
-      // The syntax while typing; whether it ever runs (a scan, in steps)
-      // once typing pauses, with the preview.
       cronProblem={scheduleCronSyntaxProblem}
       oneTimeAt={oneTimeAt}
       describe={describe}

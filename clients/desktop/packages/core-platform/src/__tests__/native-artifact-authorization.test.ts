@@ -1,6 +1,3 @@
-import { createNativeSecretProtectionOwner } from '../secret-protection/owner';
-import * as nativeFactory from '../secret-protection';
-import { createVaultKeyHolder } from '../../../core-runtime/src/node/vault/repository/key-holder';
 import { createHash, randomUUID } from 'node:crypto';
 import {
   chmodSync,
@@ -9,8 +6,8 @@ import {
   lstatSync,
   mkdirSync,
   mkdtempSync,
-  readFileSync,
   readdirSync,
+  readFileSync,
   realpathSync,
   renameSync,
   rmSync,
@@ -18,35 +15,71 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import type {
   PlatformKeySlotReadResult,
   PlatformProcessInspection,
   PlatformSecureFileServices,
 } from '@canopy/core-runtime';
-import * as catalog from '../secret-protection/catalog';
+import { createVaultKeyHolder } from '../../../core-runtime/src/node/vault/repository/key-holder';
+import { createHostTrustGeneration } from '../prepared-trust';
+import * as nativeFactory from '../secret-protection';
 import {
   createNativeArtifactAuthorizer,
+  loadPreparedNativeArtifact,
   nativeArtifactSnapshotRoot,
   type NativeArtifactAuthorizer,
   type PreparedNativeArtifact,
-  loadPreparedNativeArtifact,
 } from '../secret-protection/authorization';
-import { createSecretProtectionServices } from '../secret-protection';
-import { createHostTrustGeneration } from '../prepared-trust';
+import * as catalog from '../secret-protection/catalog';
+import { createNativeSecretProtectionOwner } from '../secret-protection/owner';
 
+const FILE = catalog.NATIVE_VAULT_FILE;
 const intended = Buffer.from('product-native-final-signed-bytes');
+const altered = Buffer.alloc(intended.length, 1);
+const platform =
+  process.platform === 'darwin' || process.platform === 'win32'
+    ? process.platform
+    : 'linux';
+const product = {
+  os: process.platform,
+  brandId: 'canopy',
+  build: 'dev',
+  authorityId: 'a'.repeat(64),
+  windowsPrincipalSid: 'S-1-5-21-123-456-789-1001',
+} as const;
+
 let directory = '';
 let distribution = '';
 let data = '';
+let root = '';
+let shipped = '';
 let owner: PlatformProcessInspection;
 let authorizers: NativeArtifactAuthorizer[];
-let onObservation: (() => void) | undefined;
-let onPermission: ((path: string) => void) | undefined;
-const call = (): { signal: AbortSignal } => ({
-  signal: new AbortController().signal,
-});
-function expected(): catalog.NativeArtifactCatalog {
+let onInspect: () => unknown;
+let onPermission: (path: string) => void;
+let load: jest.SpyInstance;
+
+const signal = (): AbortSignal => new AbortController().signal;
+const once = <T extends unknown[]>(
+  act: (...args: T) => void,
+): ((...args: T) => void) => {
+  let done = false;
+  return (...args) => {
+    if (done) return;
+    done = true;
+    act(...args);
+  };
+};
+function gate(): { wait: Promise<void>; open: () => void } {
+  let open = (): void => undefined;
+  const wait = new Promise<void>((resolve) => {
+    open = resolve;
+  });
+  return { wait, open: () => open() };
+}
+
+function compiled(): catalog.NativeArtifactCatalog {
   return {
     schema: 1,
     generation: randomUUID(),
@@ -56,525 +89,420 @@ function expected(): catalog.NativeArtifactCatalog {
     buildId: '',
     member: {
       id: 'vault-key-slots',
-      filename: catalog.NATIVE_VAULT_FILE,
-      platform:
-        process.platform === 'darwin'
-          ? 'darwin'
-          : process.platform === 'win32'
-            ? 'win32'
-            : 'linux',
-      architectures:
-        process.platform === 'darwin' ? ['arm64', 'x64'] : [process.arch],
+      filename: FILE,
+      platform,
+      architectures: platform === 'darwin' ? ['arm64', 'x64'] : [process.arch],
       compatibility: 'node-api-8-product-v1',
-      dependencyPolicy:
-        catalog.NATIVE_DEPENDENCY_POLICIES[
-          process.platform === 'darwin'
-            ? 'darwin'
-            : process.platform === 'win32'
-              ? 'win32'
-              : 'linux'
-        ],
+      dependencyPolicy: catalog.NATIVE_DEPENDENCY_POLICIES[platform],
       state: 'present',
       byteLength: intended.length,
       sha256: createHash('sha256').update(intended).digest('hex'),
     },
   };
 }
-function make(): NativeArtifactAuthorizer {
-  const permissions: PlatformSecureFileServices['permissions'] = ({
-    path,
-    kind,
-  }) => {
-    onPermission?.(path);
-    const stat = lstatSync(path);
-    return Promise.resolve(
-      !stat.isSymbolicLink() &&
-        (kind === 'directory' ? stat.isDirectory() : stat.isFile())
-        ? { state: 'private' }
-        : { state: 'insecure', reason: 'redirected' },
-    );
-  };
-  const authorizer = createNativeArtifactAuthorizer({
-    canonicalDataRoot: data,
-    distributionDirectory: distribution,
-    supervision: {
-      inspectProcess: () => {
-        onObservation?.();
-        return Promise.resolve(owner);
-      },
+const compile = (value: catalog.NativeArtifactCatalog | undefined): unknown =>
+  jest.mocked(catalog.compiledNativeArtifactCatalog).mockReturnValue(value);
+
+const permissions: PlatformSecureFileServices['permissions'] = ({
+  path,
+  kind,
+}) => {
+  onPermission(path);
+  const stat = lstatSync(path);
+  const real = kind === 'directory' ? stat.isDirectory() : stat.isFile();
+  return Promise.resolve(
+    real ? { state: 'private' } : { state: 'insecure', reason: 'redirected' },
+  );
+};
+const storage = (): Parameters<typeof createNativeArtifactAuthorizer>[0] => ({
+  canonicalDataRoot: data,
+  distributionDirectory: distribution,
+  supervision: {
+    inspectProcess: async () => {
+      await onInspect();
+      return owner;
     },
-    secureFiles: { permissions },
-  });
+  },
+  secureFiles: { permissions },
+});
+function make(): NativeArtifactAuthorizer {
+  const authorizer = createNativeArtifactAuthorizer(storage());
   authorizers.push(authorizer);
   return authorizer;
 }
-function port(
+const status = async (
   preparedNative: PreparedNativeArtifact | undefined,
-): ReturnType<typeof createSecretProtectionServices> {
-  return createSecretProtectionServices({
-    os: process.platform,
+): Promise<string> => {
+  const services = nativeFactory.createSecretProtectionServices({
+    ...product,
     preparedNative,
-    brandId: 'canopy',
-    build: 'dev',
-    authorityId: 'a'.repeat(64),
-    windowsPrincipalSid: 'S-1-5-21-123',
   });
-}
+  return (await services.status({ signal: signal() })).state;
+};
+const runOwner = (): ReturnType<typeof createNativeSecretProtectionOwner> =>
+  createNativeSecretProtectionOwner({ ...product, ...storage() });
+
 function snapshot(): string {
-  const root = nativeArtifactSnapshotRoot(data);
-  const name = readdirSync(root).find((name) =>
-    existsSync(join(root, name, catalog.NATIVE_VAULT_FILE)),
+  const run = readdirSync(root).find((name) =>
+    existsSync(join(root, name, FILE)),
   );
-  if (!name) throw new Error('No snapshot');
-  return join(root, name, catalog.NATIVE_VAULT_FILE);
+  if (!run) throw new Error('No snapshot');
+  return join(root, run, FILE);
 }
+
 beforeEach(() => {
-  directory = realpathSync(
-    mkdtempSync(join(tmpdir(), 'native-authorization-')),
-  );
+  directory = realpathSync(mkdtempSync(join(tmpdir(), 'native-')));
   distribution = join(directory, 'distribution');
   data = join(directory, 'application-data');
+  root = nativeArtifactSnapshotRoot(data);
+  shipped = join(distribution, FILE);
   mkdirSync(distribution, { mode: 0o700 });
   mkdirSync(data, { mode: 0o700 });
-  writeFileSync(join(distribution, catalog.NATIVE_VAULT_FILE), intended);
-  owner = {
-    state: 'running',
-    startIdentity: `qualified-process:${process.pid}:instance`,
-  };
+  writeFileSync(shipped, intended);
+  owner = { state: 'running', startIdentity: 'this-process' };
   authorizers = [];
-  onPermission = undefined;
-  onObservation = undefined;
+  onInspect = (): undefined => undefined;
+  onPermission = (): undefined => undefined;
   jest
     .spyOn(catalog, 'compiledNativeArtifactCatalog')
-    .mockReturnValue(expected());
+    .mockReturnValue(compiled());
+  const abi =
+    platform === 'win32' ? 'windows-credential-v1' : 'linux-secret-service-v1';
+  load = jest.spyOn(process, 'dlopen').mockImplementation((module, path) => {
+    expect(readFileSync(path.toString())).toEqual(intended);
+    const run = (): Promise<unknown> => Promise.resolve({ code: 'ok' });
+    Object.defineProperty(module, 'exports', {
+      value: { fixture: false, abi, run },
+    });
+  });
 });
 afterEach(async () => {
   await Promise.all(authorizers.map((authorizer) => authorizer.dispose()));
   jest.restoreAllMocks();
   rmSync(directory, { recursive: true, force: true });
 });
-function native(): jest.SpyInstance {
-  return jest.spyOn(process, 'dlopen').mockImplementation((module, path) => {
-    expect(readFileSync(path.toString())).toEqual(intended);
-    const abi =
-      process.platform === 'win32'
-        ? 'windows-credential-v1'
-        : 'linux-secret-service-v1';
-    Object.defineProperty(module, 'exports', {
-      value: {
-        fixture: false,
-        abi,
-        run: (): Promise<unknown> => Promise.resolve({ code: 'ok' }),
+
+describe('the key storage helper runs only if it is the one we shipped', () => {
+  const other = (): string => join(directory, 'other');
+  it.each<[string, () => void]>([
+    ['is missing', (): void => rmSync(shipped)],
+    ['is empty', (): void => writeFileSync(shipped, '')],
+    [
+      'is cut short',
+      (): void =>
+        writeFileSync(shipped, intended.subarray(0, intended.length - 1)),
+    ],
+    [
+      'has other bytes, even with a matching receipt',
+      (): void => {
+        writeFileSync(shipped, altered);
+        const sha256 = createHash('sha256').update(altered).digest('hex');
+        writeFileSync(
+          `${shipped}.payload.json`,
+          JSON.stringify({ schema: 1, sha256 }),
+        );
       },
-    });
-  });
-}
-
-test.each([
-  'missing',
-  'empty',
-  'truncated',
-  'wrong',
-  'fixture-substitution',
-  'symlink',
-  'hardlink',
-  'directory',
-  'forged-receipt',
-])('%s cannot authorize native entry', async (failure) => {
-  const path = join(distribution, catalog.NATIVE_VAULT_FILE);
-  if (['missing', 'symlink', 'directory'].includes(failure)) rmSync(path);
-  if (failure === 'empty') writeFileSync(path, Buffer.alloc(0));
-  if (failure === 'truncated') writeFileSync(path, intended.subarray(0, -1));
-  if (
-    failure === 'wrong' ||
-    failure === 'fixture-substitution' ||
-    failure === 'forged-receipt'
-  )
-    writeFileSync(path, Buffer.alloc(intended.length, 1));
-  if (failure === 'symlink') {
-    writeFileSync(join(directory, 'other'), intended);
-    symlinkSync(join(directory, 'other'), path);
-  }
-  if (failure === 'hardlink') linkSync(path, join(directory, 'other'));
-  if (failure === 'directory') mkdirSync(path);
-  if (failure === 'forged-receipt')
-    writeFileSync(
-      `${path}.payload.json`,
-      JSON.stringify({
-        schema: 1,
-        sha256: createHash('sha256').update(readFileSync(path)).digest('hex'),
-      }),
-    );
-  const load = native();
-  expect(await make().prepare()).toBeUndefined();
-  expect((await port(undefined).status(call())).state).toBe('unavailable');
-  expect(load).not.toHaveBeenCalled();
-});
-
-test('source replacement during preparation cannot change the captured authorized bytes', async () => {
-  let replaced = false;
-  onPermission = (): void => {
-    if (replaced) return;
-    replaced = true;
-    writeFileSync(
-      join(distribution, catalog.NATIVE_VAULT_FILE),
-      Buffer.alloc(intended.length, 9),
-    );
-  };
-  const load = native();
-  const authorizer = make();
-  const capability = await authorizer.prepare();
-  expect(capability).toBeDefined();
-  expect((await port(capability).status(call())).state).toBe('available');
-  expect(load).toHaveBeenCalledTimes(1);
-  expect(await authorizer.prepare()).toBe(capability);
-  expect(readFileSync(snapshot())).toEqual(intended);
-});
-
-test.each(['bytes', 'inode', 'symlink'])(
-  'snapshot %s replacement before load refuses',
-  async (replacement) => {
-    const load = native();
+    ],
+    [
+      'is a link',
+      (): void => {
+        renameSync(shipped, other());
+        symlinkSync(other(), shipped);
+      },
+    ],
+    ['is shared with another path', (): void => linkSync(shipped, other())],
+    [
+      'is a folder',
+      (): void => {
+        rmSync(shipped);
+        mkdirSync(shipped);
+      },
+    ],
+  ])('not when it %s', async (_name, change) => {
+    change();
     const capability = await make().prepare();
-    const path = snapshot();
-    if (replacement === 'bytes') {
-      chmodSync(path, 0o600);
-      writeFileSync(path, Buffer.alloc(intended.length, 7));
-    } else {
-      renameSync(path, join(directory, 'old'));
-      if (replacement === 'inode')
-        writeFileSync(path, intended, { mode: 0o600 });
-      else symlinkSync(join(directory, 'old'), path);
-    }
-    expect((await port(capability).status(call())).state).toBe('unavailable');
+    expect(capability).toBeUndefined();
+    expect(await status(capability)).toBe('unavailable');
     expect(load).not.toHaveBeenCalled();
-  },
-);
-
-test('opaque scoped membership rejects forgeries, clones, serialization and other evidence scopes', async () => {
-  const load = native();
-  const capability = await make().prepare();
-  for (const candidate of [
-    { scope: 'native-preparation' },
-    { ...capability },
-    structuredClone(capability),
-    JSON.parse(JSON.stringify(capability)),
-    createHostTrustGeneration('package-admission').issue(),
-    createHostTrustGeneration('native-preparation').issue(),
-  ]) {
-    expect(loadPreparedNativeArtifact(candidate)).toBeUndefined();
-  }
-  expect(load).not.toHaveBeenCalled();
-  expect((await port(capability).status(call())).state).toBe('available');
-  expect(load).toHaveBeenCalledTimes(1);
-});
-
-test('invalidation revokes both existing wrappers and pending preparation without reload', async () => {
-  const load = native();
-  const authorizer = make();
-  const capability = await authorizer.prepare();
-  const services = port(capability);
-  expect((await services.status(call())).state).toBe('available');
-  authorizer.invalidate();
-  expect((await services.status(call())).state).toBe('unavailable');
-  expect((await port(capability).status(call())).state).toBe('unavailable');
-  expect(await authorizer.prepare()).toBeUndefined();
-  expect(load).toHaveBeenCalledTimes(1);
-  jest
-    .mocked(catalog.compiledNativeArtifactCatalog)
-    .mockReturnValue(expected());
-  const root = nativeArtifactSnapshotRoot(data);
-  const existing = readdirSync(root);
-  const pending = make();
-  const permission = jest.fn((): void => pending.invalidate());
-  onPermission = permission;
-  expect(await pending.prepare()).toBeUndefined();
-  expect(permission).toHaveBeenCalled();
-  expect(readdirSync(root)).toEqual(existing);
-  expect(load).toHaveBeenCalledTimes(1);
-});
-
-test('development absence is compiled and creates no native storage', async () => {
-  const value = expected();
-  jest.mocked(catalog.compiledNativeArtifactCatalog).mockReturnValue({
-    ...value,
-    member: {
-      ...value.member,
-      state: 'absent',
-      reason: 'development-toolchain-unavailable',
-    },
   });
-  const load = native();
-  expect(await make().prepare()).toBeUndefined();
-  expect(existsSync(nativeArtifactSnapshotRoot(data))).toBe(false);
-  expect((await port(undefined).status(call())).state).toBe('unavailable');
-  expect(load).not.toHaveBeenCalled();
+
+  it('uses the checked bytes when the shipped file is replaced meanwhile', async () => {
+    onPermission = once(() => writeFileSync(shipped, altered));
+    const authorizer = make();
+    const capability = await authorizer.prepare();
+    expect(await status(capability)).toBe('available');
+    expect(await status(capability)).toBe('available');
+    expect(await authorizer.prepare()).toBe(capability);
+    expect(await make().prepare()).toBeUndefined();
+    expect(load).toHaveBeenCalledTimes(1);
+    expect(readFileSync(shipped)).toEqual(altered);
+  });
+
+  const loosened: [string, (path: string) => void][] = [
+    ['file permissions', (path) => chmodSync(path, 0o644)],
+    ['folder permissions', (path) => chmodSync(dirname(path), 0o755)],
+  ];
+  const posixOnly = platform === 'win32' ? [] : loosened;
+  it.each<[string, (path: string) => void]>([
+    ['bytes', (path): void => writeFileSync(path, altered)],
+    [
+      'file',
+      (path): void => {
+        renameSync(path, other());
+        writeFileSync(path, intended, { mode: 0o600 });
+      },
+    ],
+    [
+      'link',
+      (path): void => {
+        renameSync(path, other());
+        symlinkSync(other(), path);
+      },
+    ],
+    [
+      'owner record',
+      (path): void => writeFileSync(join(dirname(path), 'owner.json'), '{}'),
+    ],
+    ...posixOnly,
+  ])('not when our private copy has another %s', async (_name, change) => {
+    const capability = await make().prepare();
+    expect(capability).toBeDefined();
+    change(snapshot());
+    expect(await status(capability)).toBe('unavailable');
+    expect(load).not.toHaveBeenCalled();
+  });
+
+  it('not when our private copy is replaced while it is checked', async () => {
+    const replace = once((path: string) => {
+      renameSync(path, other());
+      writeFileSync(path, intended, { mode: 0o600 });
+    });
+    onPermission = (path): void => {
+      if (path.endsWith(FILE)) replace(path);
+    };
+    expect(await make().prepare()).toBeUndefined();
+  });
+
+  it('not when the private folder is redirected', async () => {
+    const redirected = join(directory, 'redirected');
+    mkdirSync(redirected, { mode: 0o700 });
+    onInspect = (): void => {
+      renameSync(root, join(directory, 'prior-root'));
+      symlinkSync(redirected, root, 'dir');
+    };
+    expect(await make().prepare()).toBeUndefined();
+    expect(readdirSync(redirected)).toEqual([]);
+  });
+
+  it('not with a forged or copied permission', async () => {
+    const capability = await make().prepare();
+    for (const forged of [
+      { scope: 'native-preparation' },
+      { ...capability },
+      structuredClone(capability),
+      createHostTrustGeneration('package-admission').issue(),
+      createHostTrustGeneration('native-preparation').issue(),
+    ])
+      expect(loadPreparedNativeArtifact(forged)).toBeUndefined();
+    expect(load).not.toHaveBeenCalled();
+    expect(await status(capability)).toBe('available');
+  });
+
+  it('not after permission is withdrawn', async () => {
+    const authorizer = make();
+    const capability = await authorizer.prepare();
+    const services = nativeFactory.createSecretProtectionServices({
+      ...product,
+      preparedNative: capability,
+    });
+    const state = async (): Promise<string> =>
+      (await services.status({ signal: signal() })).state;
+    expect(await state()).toBe('available');
+    authorizer.invalidate();
+    expect(await state()).toBe('unavailable');
+    expect(await status(capability)).toBe('unavailable');
+    expect(await authorizer.prepare()).toBeUndefined();
+    compile(compiled());
+    const copies = readdirSync(root);
+    const pending = make();
+    onPermission = (): void => pending.invalidate();
+    expect(await pending.prepare()).toBeUndefined();
+    expect(readdirSync(root)).toEqual(copies);
+    expect(load).toHaveBeenCalledTimes(1);
+  });
+
+  it('not a second time from another copy, even after the first fails', async () => {
+    load.mockImplementation(() => {
+      throw new Error('native load failed');
+    });
+    const authorizer = make();
+    const capability = await authorizer.prepare();
+    expect(await status(capability)).toBe('unavailable');
+    expect(await status(capability)).toBe('unavailable');
+    expect(await make().prepare()).toBeUndefined();
+    authorizer.invalidate();
+    expect(await make().prepare()).toBeUndefined();
+    expect(load).toHaveBeenCalledTimes(1);
+  });
+
+  it('not in a build that ships none, which stores nothing', async () => {
+    const { member, ...rest } = compiled();
+    const reason = 'development-toolchain-unavailable';
+    for (const none of [
+      undefined,
+      { ...rest, member: { ...member, state: 'absent', reason } as const },
+    ]) {
+      compile(none);
+      expect(await make().prepare()).toBeUndefined();
+      expect(existsSync(root)).toBe(false);
+    }
+  });
 });
 
-test('snapshot ownership is outside runtime; mapped images defer cleanup until a dead owner is proven', async () => {
-  const authorizer = make();
-  const load = native();
-  const capability = await authorizer.prepare();
-  const path = snapshot();
-  const ownerRecord: unknown = JSON.parse(
-    readFileSync(join(path, '..', 'owner.json'), 'utf8'),
-  );
-  expect(ownerRecord).toHaveProperty('pid', process.pid);
-  expect(ownerRecord).toHaveProperty(
-    'startIdentity',
-    expect.stringContaining('instance'),
-  );
-  expect(path).not.toContain(`${join(data, 'runtime')}/`);
-  expect((await port(capability).status(call())).state).toBe('available');
-  await authorizer.dispose();
-  expect(existsSync(path)).toBe(true);
-  const reaper = make();
-  await reaper.reap();
-  expect(existsSync(path)).toBe(true);
-  owner = { state: 'unverifiable', reason: 'cannot observe' };
-  await reaper.reap();
-  expect(existsSync(path)).toBe(true);
-  owner = { state: 'running', startIdentity: 'different-process-instance' };
-  await reaper.reap();
-  expect(existsSync(path)).toBe(true);
-  owner = { state: 'absent' };
-  const unknown = join(nativeArtifactSnapshotRoot(data), 'unknown');
-  mkdirSync(unknown);
-  writeFileSync(join(unknown, 'keep'), 'unknown');
-  await reaper.reap();
-  expect(existsSync(path)).toBe(false);
-  expect(existsSync(unknown)).toBe(true);
-  expect(load).toHaveBeenCalledTimes(1);
-});
+describe('private copies of the helper', () => {
+  it('are kept while in use, until their process is proven gone', async () => {
+    const authorizer = make();
+    expect(await status(await authorizer.prepare())).toBe('available');
+    const path = snapshot();
+    const record = readFileSync(join(dirname(path), 'owner.json'), 'utf8');
+    expect(JSON.parse(record)).toMatchObject({
+      pid: process.pid,
+      startIdentity: 'this-process',
+    });
+    expect(path.startsWith(join(data, 'runtime'))).toBe(false);
+    await authorizer.dispose();
+    const unknown = join(root, 'unknown');
+    mkdirSync(unknown);
+    const reaper = make();
+    for (const state of [
+      owner,
+      { state: 'unverifiable', reason: 'cannot observe' } as const,
+      { state: 'running', startIdentity: 'another-process' } as const,
+    ]) {
+      owner = state;
+      await reaper.reap();
+      expect(existsSync(path)).toBe(true);
+    }
+    owner = { state: 'absent' };
+    await reaper.reap();
+    expect(readdirSync(root)).toEqual(['unknown']);
+  });
 
-test('an unconsumed snapshot is cleaned without touching unrelated files', async () => {
-  const authorizer = make();
-  await authorizer.prepare();
-  const path = snapshot();
-  await authorizer.dispose();
-  expect(existsSync(path)).toBe(false);
-});
+  it('are removed at once when never used', async () => {
+    const authorizer = make();
+    await authorizer.prepare();
+    await authorizer.dispose();
+    expect(readdirSync(root)).toEqual([]);
+  });
 
-test('another authorizer cannot reopen or replace this run binding', async () => {
-  const load = native();
-  const authorizer = make();
-  const capability = await authorizer.prepare();
-  expect((await port(capability).status(call())).state).toBe('available');
-  expect(await make().prepare()).toBeUndefined();
-  authorizer.invalidate();
-  expect(await make().prepare()).toBeUndefined();
-  expect(load).toHaveBeenCalledTimes(1);
-});
-
-test('storage redirection during process observation refuses before writing a snapshot', async () => {
-  const redirected = join(directory, 'redirected');
-  mkdirSync(redirected, { mode: 0o700 });
-  const root = nativeArtifactSnapshotRoot(data);
-  onObservation = (): void => {
-    renameSync(root, join(directory, 'prior-root'));
-    symlinkSync(redirected, root, 'dir');
-  };
-  const load = native();
-  expect(await make().prepare()).toBeUndefined();
-  expect(readdirSync(redirected)).toEqual([]);
-  expect(load).not.toHaveBeenCalled();
-});
-
-test('a missing compiled anchor never consults receipts or creates snapshot storage', async () => {
-  jest.mocked(catalog.compiledNativeArtifactCatalog).mockReturnValue(undefined);
-  const load = native();
-  expect(await make().prepare()).toBeUndefined();
-  expect(existsSync(nativeArtifactSnapshotRoot(data))).toBe(false);
-  expect(load).not.toHaveBeenCalled();
-});
-
-test.each(['extra-member', 'unknown-owner-schema'])(
-  'cleanup retains an owned candidate changed to %s',
-  async (change) => {
+  it.each<[string, (folder: string) => void]>([
+    [
+      'an extra file',
+      (folder): void => writeFileSync(join(folder, 'mine'), 'keep'),
+    ],
+    [
+      'a newer owner record',
+      (folder): void => {
+        const file = join(folder, 'owner.json');
+        const record: unknown = JSON.parse(readFileSync(file, 'utf8'));
+        writeFileSync(
+          file,
+          JSON.stringify(Object.assign({}, record, { schema: 2 })),
+        );
+      },
+    ],
+  ])('are never removed with %s', async (_name, change) => {
     const authorizer = make();
     await authorizer.prepare();
     const path = snapshot();
-    if (change === 'extra-member')
-      writeFileSync(join(path, '..', 'unknown'), 'retain');
-    else {
-      const ownerFile = join(path, '..', 'owner.json');
-      const value: unknown = JSON.parse(readFileSync(ownerFile, 'utf8'));
-      if (typeof value !== 'object' || value === null)
-        throw new Error('Missing snapshot owner record');
-      writeFileSync(ownerFile, JSON.stringify({ ...value, schema: 2 }));
-    }
+    change(dirname(path));
     await authorizer.dispose();
-    expect(existsSync(path)).toBe(true);
     owner = { state: 'absent' };
     await make().reap();
     expect(existsSync(path)).toBe(true);
-  },
-);
-
-test('native entry failure remains unavailable without retrying through a wrapper or another snapshot', async () => {
-  const authorizer = make();
-  const capability = await authorizer.prepare();
-  const load = jest.spyOn(process, 'dlopen').mockImplementation(() => {
-    throw new Error('native load failed');
   });
-  expect((await port(capability).status(call())).state).toBe('unavailable');
-  expect((await port(capability).status(call())).state).toBe('unavailable');
-  expect(await make().prepare()).toBeUndefined();
-  expect(load).toHaveBeenCalledTimes(1);
 });
 
-test('snapshot inode replacement during permission verification refuses preparation', async () => {
-  const load = native();
-  let replaced = false;
-  onPermission = (path: string): void => {
-    if (replaced || !path.endsWith(catalog.NATIVE_VAULT_FILE)) return;
-    replaced = true;
-    renameSync(path, join(directory, 'original-snapshot'));
-    writeFileSync(path, intended, { mode: 0o600 });
-  };
-  expect(await make().prepare()).toBeUndefined();
-  expect(load).not.toHaveBeenCalled();
-});
-
-test('owner record replacement before native entry refuses loading', async () => {
-  const load = native();
-  const capability = await make().prepare();
-  const path = join(snapshot(), '..', 'owner.json');
-  writeFileSync(path, '{}');
-  expect((await port(capability).status(call())).state).toBe('unavailable');
-  expect(load).not.toHaveBeenCalled();
-});
-
-function runOwner(): ReturnType<typeof createNativeSecretProtectionOwner> {
-  return createNativeSecretProtectionOwner({
-    os: process.platform,
-    brandId: 'canopy',
-    build: 'dev',
-    authorityId: 'a'.repeat(64),
-    windowsPrincipalSid: 'S-1-5-21-123-456-789-1001',
-    canonicalDataRoot: data,
-    distributionDirectory: distribution,
-    supervision: { inspectProcess: () => Promise.resolve(owner) },
-    secureFiles: { permissions: () => Promise.resolve({ state: 'private' }) },
-  });
-}
-
-test('startup owner composes the authorized factory and drains before retiring its services', async () => {
-  const load = native();
-  const running = runOwner();
-  try {
+describe('key storage for one run of the app', () => {
+  it('works until shutdown', async () => {
+    const running = runOwner();
     const services = await running.services;
-    expect(services).not.toBeNull();
-    expect((await services?.status(call()))?.state).toBe('available');
-    expect(load).toHaveBeenCalledTimes(1);
+    expect(await services?.status({ signal: signal() })).toMatchObject({
+      state: 'available',
+    });
     running.closeAdmission();
-    expect(await running.drain(new AbortController().signal)).toBe(true);
-    await expect(services?.status(call())).rejects.toThrow();
-    expect(load).toHaveBeenCalledTimes(1);
-  } finally {
-    await running.drain(new AbortController().signal);
-  }
-});
-
-test('owner refuses a mismatched compiled pair before native load', async () => {
-  jest
-    .mocked(catalog.compiledNativeArtifactCatalog)
-    .mockReturnValue({ ...expected(), build: 'stable' });
-  const load = native();
-  const running = runOwner();
-  expect(await running.services).toBeNull();
-  expect(await running.drain(new AbortController().signal)).toBe(true);
-  expect(load).not.toHaveBeenCalled();
-});
-
-test('owner cancellation during preparation prevents later factory admission', async () => {
-  const load = native();
-  let enter = (): void => undefined;
-  const entered = new Promise<void>((resolve) => {
-    enter = resolve;
+    expect(await running.drain(signal())).toBe(true);
+    await expect(services?.status({ signal: signal() })).rejects.toThrow();
   });
-  let release = (): void => undefined;
-  const barrier = new Promise<void>((resolve) => {
-    release = resolve;
+
+  it('refuses a helper from another build', async () => {
+    compile({ ...compiled(), build: 'stable' });
+    const running = runOwner();
+    expect(await running.services).toBeNull();
+    expect(await running.failure).toBe('identity_mismatch');
+    expect(await running.drain(signal())).toBe(true);
+    expect(load).not.toHaveBeenCalled();
   });
-  const running = createNativeSecretProtectionOwner({
-    os: process.platform,
-    brandId: 'canopy',
-    build: 'dev',
-    authorityId: 'a'.repeat(64),
-    windowsPrincipalSid: 'S-1-5-21-123-456-789-1001',
-    canonicalDataRoot: data,
-    distributionDirectory: distribution,
-    secureFiles: { permissions: () => Promise.resolve({ state: 'private' }) },
-    supervision: {
-      inspectProcess: async () => {
-        enter();
-        await barrier;
-        return owner;
+
+  it('never starts when shutdown comes first', async () => {
+    const entered = gate();
+    const held = gate();
+    onInspect = (): Promise<void> => {
+      entered.open();
+      return held.wait;
+    };
+    const running = runOwner();
+    await entered.wait;
+    const draining = running.drain(signal());
+    held.open();
+    expect(await running.services).toBeNull();
+    expect(await draining).toBe(true);
+    expect(load).not.toHaveBeenCalled();
+  });
+
+  it('erases a key that arrives after its reader has gone', async () => {
+    const material = new Uint8Array(32).fill(19);
+    const entered = gate();
+    const held = gate();
+    jest
+      .spyOn(nativeFactory, 'createSecretProtectionServices')
+      .mockReturnValue({
+        backend: 'macos_keychain',
+        status: () => Promise.resolve({ state: 'available' }),
+        readKeySlot: async (): Promise<PlatformKeySlotReadResult> => {
+          entered.open();
+          await held.wait;
+          return { kind: 'present', material };
+        },
+        writeKeySlot: () => Promise.resolve({ kind: 'written' }),
+        deleteKeySlot: () => Promise.resolve({ kind: 'deleted' }),
+      });
+    const running = runOwner();
+    const slots = await running.services;
+    if (!slots) throw new Error('No key storage');
+    const holder = createVaultKeyHolder({
+      slots,
+      header: {
+        vaultId: 'a'.repeat(20),
+        wrappedDataKey: {
+          nonce: new Uint8Array(12),
+          ciphertext: new Uint8Array(32),
+          tag: new Uint8Array(16),
+        },
+        createdAt: new Date().toISOString(),
       },
-    },
-  });
-  await entered;
-  running.closeAdmission();
-  const draining = running.drain(new AbortController().signal);
-  release();
-  expect(await running.services).toBeNull();
-  expect(await draining).toBe(true);
-  expect(load).not.toHaveBeenCalled();
-});
-
-test('owner drain includes secret cleanup for a key-holder read abandoned before native completion', async () => {
-  const material = new Uint8Array(32).fill(19);
-  let enter = (): void => undefined;
-  const entered = new Promise<void>((resolve) => {
-    enter = resolve;
-  });
-  let release = (): void => undefined;
-  const reply = new Promise<PlatformKeySlotReadResult>((resolve) => {
-    release = (): void => resolve({ kind: 'present', material });
-  });
-  jest.spyOn(nativeFactory, 'createSecretProtectionServices').mockReturnValue({
-    backend: 'macos_keychain',
-    status: () => Promise.resolve({ state: 'available' }),
-    readKeySlot: () => {
-      enter();
-      return reply;
-    },
-    writeKeySlot: () => Promise.resolve({ kind: 'written' }),
-    deleteKeySlot: () => Promise.resolve({ kind: 'deleted' }),
-  });
-  const running = runOwner();
-  const slots = await running.services;
-  if (!slots) throw new Error('Controlled native composition missing.');
-  const holder = createVaultKeyHolder({
-    slots,
-    header: {
-      vaultId: 'a'.repeat(20),
-      wrappedDataKey: {
-        nonce: new Uint8Array(12),
-        ciphertext: new Uint8Array(32),
-        tag: new Uint8Array(16),
-      },
-      createdAt: new Date().toISOString(),
-    },
-    clock: () => new Date(),
-    probeTimeoutMs: 5_000,
-    minProbeIntervalMs: 0,
-  });
-  try {
+      clock: () => new Date(),
+      probeTimeoutMs: 5_000,
+      minProbeIntervalMs: 0,
+    });
     const probe = holder.refresh();
-    await entered;
+    await entered.wait;
     holder.dispose();
     await probe;
-    const draining = running.drain(new AbortController().signal);
-    // Let authorizer disposal settle while the native reply is still pending.
-    await new Promise<void>((resolve) => setImmediate(resolve));
-    release();
+    const draining = running.drain(signal());
+    await new Promise((resolve) => setImmediate(resolve));
+    held.open();
     expect(await draining).toBe(true);
     expect(material).toEqual(new Uint8Array(32));
-  } finally {
-    holder.dispose();
-    release();
-    await running.drain(new AbortController().signal);
-  }
+  });
 });

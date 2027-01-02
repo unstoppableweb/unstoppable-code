@@ -1,4 +1,3 @@
-/** Every browser agent action, in the order the family advertises them. */
 export const BROWSER_ACTION_TYPES = [
   'browser.profile.preview_clear',
   'browser.profile.clear',
@@ -42,6 +41,7 @@ export const BROWSER_ACTION_TYPES = [
   'browser.request_files',
   'browser.drop_files',
   'browser.save_pdf',
+  'browser.read_elements',
 ] as const;
 
 export type BrowserActionType = (typeof BROWSER_ACTION_TYPES)[number];

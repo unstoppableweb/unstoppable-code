@@ -5,6 +5,7 @@ import type {
 import type { AgentActionHostCapabilities } from '../../surface/capabilities';
 import type { AgentActionFamilyJsonSchema } from '../../surface/family';
 import { PIPELINE_RUN_MAX_WATCHERS } from './actions';
+import { PIPELINE_INPUTS_TYPE } from './inputs';
 
 const PIPELINE_RUN_FIELDS: readonly AgentActionField[] = [
   {
@@ -29,9 +30,10 @@ const PIPELINE_RUN_FIELDS: readonly AgentActionField[] = [
   },
   {
     name: 'inputs',
-    type: 'Record<string,string>',
+    type: PIPELINE_INPUTS_TYPE,
     required: false,
-    description: 'Pipeline input values.',
+    description:
+      'Pipeline input values by input name. Pass a boolean or number input as true, false or a number, or as the same text.',
   },
   {
     name: 'runMode',
@@ -94,14 +96,9 @@ const PIPELINE_RUN_NOTES: readonly string[] = [
   'Each new tool call starts a new run; repeating the same tool call returns its recorded result.',
 ];
 
-/** Where a host that runs both locally and in the cloud follows a cloud run up. */
 const CLOUD_RUN_FOLLOW_UP_NOTE =
   'A cloud run belongs to the chat\'s owner and returns location "cloud". Read, cancel and resume it with pipeline.execution_get, pipeline.execution_cancel and pipeline.execution_resume on its executionId; pipeline.execution_list with runOn "cloud" lists the owner\'s cloud runs. A cloud run can\'t be retried yet: start it again with pipeline.run.';
 
-/**
- * `pipeline.history`: the same row for every host that offers it, since it
- * takes only the workflow's ID.
- */
 const PIPELINE_HISTORY_CATALOG_ENTRY: AgentActionCatalogEntry = {
   type: 'pipeline.history',
   category: 'pipeline',
@@ -183,16 +180,13 @@ const CLOUD_PIPELINE_RUN_FIELDS: readonly AgentActionField[] = [
   },
   {
     name: 'inputs',
-    type: 'Record<string,string>',
+    type: PIPELINE_INPUTS_TYPE,
     required: false,
-    description: 'Workflow input values.',
+    description:
+      'Workflow input values by input name. Pass a boolean or number input as true, false or a number, or as the same text.',
   },
 ];
 
-/**
- * The `pipeline.run` row of a host that starts every run in the cloud: a
- * global dispatch, with no task fields, run location or inline watchers.
- */
 function cloudPipelinesActionCatalog(): readonly AgentActionCatalogEntry[] {
   return [
     {
@@ -225,7 +219,6 @@ function cloudPipelinesActionCatalog(): readonly AgentActionCatalogEntry[] {
   ];
 }
 
-/** Whether a host starts every run in the cloud. */
 export function pipelineRunsCloudOnly(
   capabilities: Pick<AgentActionHostCapabilities, 'pipelineRunLocations'>,
 ): boolean {
@@ -233,7 +226,6 @@ export function pipelineRunsCloudOnly(
   return locations !== undefined && !locations.includes('local');
 }
 
-/** The `pipeline.run` row for where a host starts runs. */
 export function pipelinesActionCatalogFor(
   capabilities: Pick<AgentActionHostCapabilities, 'pipelineRunLocations'>,
 ): readonly AgentActionCatalogEntry[] {
@@ -242,10 +234,6 @@ export function pipelinesActionCatalogFor(
     : pipelinesActionCatalog();
 }
 
-/**
- * App Advisor's `pipeline.run` row: it has no task of its own, so a run in a
- * task names it with `projectId` and `worktreeId`.
- */
 export function appAdvisorPipelinesActionCatalog(): readonly AgentActionCatalogEntry[] {
   return [
     PIPELINE_HISTORY_CATALOG_ENTRY,
@@ -299,10 +287,6 @@ export function appAdvisorPipelinesActionCatalog(): readonly AgentActionCatalogE
   ];
 }
 
-/**
- * Only `scope` is advertised; the other pipeline.run fields come from
- * SearchActions, as the desktop's legacy pipeline actions always have.
- */
 export const pipelinesDispatchJsonSchema: AgentActionFamilyJsonSchema = {
   properties: {
     scope: {
@@ -330,7 +314,6 @@ export const pipelinesDispatchJsonSchema: AgentActionFamilyJsonSchema = {
   ],
 };
 
-/** The advertised `scope` of a host that starts every run in the cloud. */
 export const cloudPipelinesDispatchJsonSchema: AgentActionFamilyJsonSchema = {
   properties: {
     scope: {

@@ -3,6 +3,7 @@
 import {
   Fragment,
   useEffect,
+  useId,
   useMemo,
   useRef,
   useState,
@@ -14,11 +15,13 @@ import {
   deriveWorkflowTargetBots,
   useSharedBotsSnapshot,
 } from '@canopy/app-state/bots';
-import { ORCHESTRATOR_LABEL } from '@canopy/protocol';
+import { ORCHESTRATOR_LABEL, orchestratorDisplayName } from '@canopy/protocol';
 import { APP_ADVISOR_BOT_ID } from '@canopy/protocol/chat-targets';
 import {
+  Badge,
   BotGlyph,
   Button,
+  Checkbox,
   Count,
   DataTableBody,
   DataTableCell,
@@ -34,10 +37,9 @@ import {
   SearchEmptyState,
   Skeleton,
   SortDropdown,
+  StatusLabel,
   TableActionButton,
   TableActionsCell,
-  ToggleSwitch,
-  Tooltip,
   WorkflowLastRunText,
   pageFilter,
   useBotIdentity,
@@ -50,24 +52,19 @@ import {
   FolderIcon,
   CircleCheckIcon,
   CognitionIcon,
-  CopyIcon,
   FilterIcon,
-  HistoryIcon,
   InfoIcon,
   InputIcon,
+  ListChecks,
   MessageIcon,
-  PencilIcon,
   PersonIcon,
   PipelineIcon,
   PlansIcon,
   PlayIcon,
-  PlusIcon,
   ScheduleIcon,
-  ShareIcon,
   TaskIcon,
   TerminalIcon,
   TimeslotIcon,
-  TrashIcon,
   WarningIcon,
   WorkflowIcon,
   WorktreeIcon,
@@ -75,8 +72,12 @@ import {
   type IconSize,
 } from '@canopy/ui-shared/icons/AppIcons';
 import { REPLAY_MASK_CLASS } from '@canopy/ui-shared/lib/replay-privacy';
+import { useOrchestratorName } from '../orchestrator/OrchestratorName';
 import {
-  WORKFLOW_LIBRARY_ACTION_LABELS,
+  resolveSelectionClick,
+  shiftMouseDownSuppressesTextSelection,
+} from '@canopy/ui-shared/lib/sidebar-row-selection-gestures';
+import {
   WORKFLOW_LIBRARY_GATE_TEXT,
   WORKFLOW_LIBRARY_GROUP_LABELS,
   WORKFLOW_LIBRARY_GROUP_REVEAL_STEP,
@@ -99,7 +100,6 @@ import {
   describeOtherWorktreePipelines,
   groupLibraryRows,
   libraryGroupRowLimit,
-  menuWorkflowLibraryActions,
   truncateStepChain,
   workflowLibraryFiltersActive,
   type WorkflowLibraryAction,
@@ -118,11 +118,13 @@ import {
   type WorkflowTriggerKind,
 } from './workflow-library-model';
 import { formatNextRun } from './workflow-time';
+import { SCHEDULE_FAILING_BADGE_LABEL } from './schedule-failure-notices';
+import type { WorkflowsLibrarySelection } from './workflows-library-selection';
+import { WorkflowsSearchField } from './workflows-controls';
 import {
-  WorkflowsRowMenu,
-  type WorkflowsRowMenuItem,
-  WorkflowsSearchField,
-} from './workflows-controls';
+  WorkflowsRowActionsMenu,
+  WorkflowsRowSwitch,
+} from './workflows-row-controls';
 
 type Glyph = ComponentType<AppIconProps>;
 
@@ -158,54 +160,27 @@ function TriggerGlyph({
   return <Icon size={size} aria-hidden="true" />;
 }
 
-/**
- * Each library menu row's icon and group. Share… and Copy share link are one
- * action's two forms, so they share an icon; Delete closes the menu.
- * `toggle`, `run` and `add` are row buttons today, never menu rows; they keep
- * an entry so the map stays total over the action union.
- */
-const LIBRARY_MENU_ROWS: Readonly<
-  Record<
-    WorkflowLibraryAction,
-    Pick<WorkflowsRowMenuItem, 'icon' | 'group' | 'destructive'>
-  >
-> = {
-  toggle: { icon: <PlayIcon />, group: 'manage' },
-  run: { icon: <PlayIcon />, group: 'manage' },
-  add: { icon: <PlusIcon />, group: 'manage' },
-  edit: { icon: <PencilIcon />, group: 'manage' },
-  'open-workflow': { icon: <WorkflowIcon />, group: 'manage' },
-  'view-runs': { icon: <HistoryIcon />, group: 'manage' },
-  duplicate: { icon: <CopyIcon />, group: 'manage' },
-  share: { icon: <ShareIcon />, group: 'share' },
-  'copy-link': { icon: <ShareIcon />, group: 'share' },
-  delete: { icon: <TrashIcon />, destructive: true },
-};
-
-/**
- * A Bot's display name: the directory's (while Bots are on), the built-in
- * Bot's, or `undefined` when the host cannot name it.
- */
 function useBotName(botId: string | undefined): string | undefined {
   const identity = useBotIdentity(botId);
-  if (botId === undefined) return undefined;
-  return (
-    identity?.name ??
-    (botId === APP_ADVISOR_BOT_ID ? ORCHESTRATOR_LABEL : undefined)
+  return botId === APP_ADVISOR_BOT_ID
+    ? orchestratorDisplayName(identity?.name)
+    : identity?.name;
+}
+
+function BotNameText({ name }: { readonly name: string }): JSX.Element {
+  return name === ORCHESTRATOR_LABEL ? (
+    <>{name}</>
+  ) : (
+    <span className={REPLAY_MASK_CLASS}>{name}</span>
   );
 }
 
-/** "Ask {Bot}" in a row's quiet line; a Bot it cannot name is "a Bot". */
 function AskBotSummary({ botId }: { readonly botId: string }): JSX.Element {
   const name = useBotName(botId);
   if (name === undefined) return <>Ask a Bot</>;
-  // The built-in Bot's label is the product's; a custom Bot's name is
-  // user-authored, so session replay masks it.
-  return botId === APP_ADVISOR_BOT_ID ? (
-    <>Ask {name}</>
-  ) : (
+  return (
     <>
-      Ask <span className={REPLAY_MASK_CLASS}>{name}</span>
+      Ask <BotNameText name={name} />
     </>
   );
 }
@@ -213,26 +188,21 @@ function AskBotSummary({ botId }: { readonly botId: string }): JSX.Element {
 export interface WorkflowStepChainProps {
   readonly trigger: WorkflowTriggerKind;
   readonly steps: readonly WorkflowStepGlyph[];
-  /** The custom Bot an Ask step asks (BOTS-15): its glyph replaces the icon. */
   readonly askBotId?: string;
 }
 
-/**
- * An Ask step aimed at a custom Bot: "Ask {Bot}" with the Bot's glyph while
- * Bots are on, otherwise the plain Ask glyph and "Ask a Bot".
- */
 function AskBotStep({ botId }: { readonly botId: string }): JSX.Element {
   const identity = useBotIdentity(botId);
+  const name = useBotName(botId);
   return (
     <span
-      // The title names the Bot, which is user-authored.
       className={`flex ${REPLAY_MASK_CLASS}`}
-      title={identity ? `Ask ${identity.name}` : 'Ask a Bot'}
+      title={`Ask ${name ?? 'a Bot'}`}
       data-step="advisor"
       data-step-bot={identity ? botId : undefined}
     >
       {identity ? (
-        <BotGlyph value={identity.glyph} size="xs" />
+        <BotGlyph value={identity.glyph} botId={identity.botId} size="xs" />
       ) : (
         <AppAdvisorIcon size="sm" aria-hidden="true" />
       )}
@@ -240,10 +210,6 @@ function AskBotStep({ botId }: { readonly botId: string }): JSX.Element {
   );
 }
 
-/**
- * Trigger glyph, then the first three steps and `+N`: a quiet preview of the
- * workflow's shape. Decorative; the row's text carries the meaning.
- */
 export function WorkflowStepChain({
   trigger,
   steps,
@@ -270,18 +236,16 @@ export function WorkflowStepChain({
         />
       ) : null}
       {shown.map((step, index) => {
-        if (step === 'advisor' && askBotId !== undefined)
+        if (step === 'advisor')
           return (
             <AskBotStep
-              // Steps repeat, so position is the only stable identity.
               key={`${step}-${String(index)}`}
-              botId={askBotId}
+              botId={askBotId ?? APP_ADVISOR_BOT_ID}
             />
           );
         const Icon = STEP_GLYPHS[step];
         return (
           <span
-            // Steps repeat, so position is the only stable identity.
             key={`${step}-${String(index)}`}
             className="flex"
             title={WORKFLOW_STEP_LABELS[step]}
@@ -304,48 +268,25 @@ export function WorkflowStepChain({
 }
 
 export interface WorkflowsLibraryTableProps {
-  /** Every filtered, sorted row; the table groups them and limits each group. */
   readonly rows: readonly WorkflowLibraryRow[];
-  /** Epoch milliseconds, so the Next run column is stable within a render. */
   readonly now: number;
   readonly locale?: string;
-  /** Opens the row: its editor, or the read-only detail of a shared item. */
   readonly onOpen: (row: WorkflowLibraryRow) => void;
   readonly onAction: (
     row: WorkflowLibraryRow,
     action: WorkflowLibraryAction,
   ) => void;
-  /** Rows with an action in flight; their switch and Run are disabled. */
   readonly busyKeys?: ReadonlySet<string>;
-  /**
-   * The row a reveal is pointing at (an install that just finished, or Open
-   * in Library). Its group opens and shows enough rows to include it.
-   */
   readonly highlightKey?: string | null;
-  /**
-   * Fold Next run under the trigger. Hosts set it at narrow widths so the
-   * table never scrolls sideways.
-   */
   readonly compact?: boolean;
-  /**
-   * The groups the person collapsed, by group key. A host that keeps them
-   * across visits passes them with `onCollapsedGroupsChange`; otherwise the
-   * table keeps its own.
-   */
   readonly collapsedGroups?: ReadonlySet<string>;
   readonly onCollapsedGroupsChange?: (groups: ReadonlySet<string>) => void;
-  /** The search field has text: every group is open and every row shows. */
   readonly showAll?: boolean;
+  readonly selection?: WorkflowsLibrarySelection;
 }
 
 const NO_GROUPS: ReadonlySet<string> = new Set();
 
-/**
- * The Library table (CAN-3981): automations and pipelines in one inventory,
- * grouped by where they run. A row click or Enter opens the row; the switch,
- * Run, Add and the More menu never do. With one group only there are no
- * group headers.
- */
 export function WorkflowsLibraryTable({
   rows,
   now,
@@ -357,8 +298,10 @@ export function WorkflowsLibraryTable({
   compact = false,
   collapsedGroups,
   onCollapsedGroupsChange,
-  showAll = false,
+  showAll: searching = false,
+  selection,
 }: WorkflowsLibraryTableProps): JSX.Element {
+  const showAll = searching || selection?.mode === true;
   const groups = useMemo(() => groupLibraryRows(rows), [rows]);
   const lone = groups.length <= 1;
   const limit = libraryGroupRowLimit(groups.length);
@@ -366,10 +309,8 @@ export function WorkflowsLibraryTable({
     useState<ReadonlySet<string>>(NO_GROUPS);
   const collapsed = collapsedGroups ?? ownCollapsed;
   const setCollapsed = onCollapsedGroupsChange ?? setOwnCollapsed;
-  // Rows each group shows once `Show {n} more` was used; the limit otherwise.
   const [shown, setShown] = useState<Readonly<Record<string, number>>>({});
 
-  // A reveal opens its row's group and shows enough rows to include it.
   let revealGroupKey: string | undefined;
   let revealIndex = -1;
   if (highlightKey) {
@@ -382,7 +323,6 @@ export function WorkflowsLibraryTable({
       }
     }
   }
-  // Once per reveal: a group the person collapses afterwards stays collapsed.
   const revealedRef = useRef<string | null>(null);
   useEffect(() => {
     if (!highlightKey || revealGroupKey === undefined) {
@@ -410,78 +350,99 @@ export function WorkflowsLibraryTable({
     setCollapsed,
   ]);
 
-  return (
+  const visibleByGroup = groups.map(({ group, rows: groupRows }) => {
+    const open = showAll || lone || !collapsed.has(group.key);
+    const count = showAll
+      ? groupRows.length
+      : Math.min(groupRows.length, shown[group.key] ?? limit);
+    const visible = open ? groupRows.slice(0, count) : [];
+    return {
+      group,
+      groupRows,
+      open,
+      count,
+      visible,
+      more: open ? groupRows.length - visible.length : 0,
+    };
+  });
+  const renderedRows = visibleByGroup.flatMap(({ visible }) => visible);
+  const reportRows = selection?.reportRows;
+  useEffect(() => {
+    reportRows?.(renderedRows);
+  });
+  useEffect(() => (): void => reportRows?.([]), [reportRows]);
+
+  const table = (
     <DataTableFrame
       layout="fixed"
       caption="Workflows"
       testId="workflows-library-table"
     >
       <WorkflowsLibraryTableHead compact={compact} />
-      {groups.map(({ group, rows: groupRows }) => {
-        const open = showAll || lone || !collapsed.has(group.key);
-        const count = showAll
-          ? groupRows.length
-          : Math.min(groupRows.length, shown[group.key] ?? limit);
-        const visible = open ? groupRows.slice(0, count) : [];
-        const more = open ? groupRows.length - visible.length : 0;
-        return (
-          <DataTableBody key={group.key}>
-            {lone ? null : (
-              <WorkflowsLibraryGroupRow
-                group={group}
-                count={groupRows.length}
-                expanded={open}
-                disabled={showAll}
-                onToggle={(): void => {
-                  const next = new Set(collapsed);
-                  if (next.has(group.key)) next.delete(group.key);
-                  else next.add(group.key);
-                  setCollapsed(next);
-                }}
-              />
-            )}
-            {visible.map((row) => (
-              <WorkflowsLibraryTableRow
-                key={row.key}
-                row={row}
-                group={group}
-                now={now}
-                locale={locale}
-                compact={compact}
-                busy={busyKeys?.has(row.key) === true}
-                highlighted={highlightKey === row.key}
-                onOpen={onOpen}
-                onAction={onAction}
-              />
-            ))}
-            {more > 0 ? (
-              <DataTableRow data-testid="workflows-library-show-more">
-                <DataTableCell colSpan={5}>
-                  <Button
-                    variant="ghost"
-                    size="sm"
-                    onClick={(): void =>
-                      setShown((current) => ({
-                        ...current,
-                        [group.key]: count + WORKFLOW_LIBRARY_GROUP_REVEAL_STEP,
-                      }))
-                    }
-                  >
-                    <span className="tabular-nums">
-                      {`Show ${String(Math.min(more, WORKFLOW_LIBRARY_GROUP_REVEAL_STEP))} more`}
-                    </span>
-                  </Button>
-                </DataTableCell>
-              </DataTableRow>
-            ) : null}
-          </DataTableBody>
-        );
-      })}
+      {visibleByGroup.map(
+        ({ group, groupRows, open, count, visible, more }) => {
+          return (
+            <DataTableBody key={group.key}>
+              {lone ? null : (
+                <WorkflowsLibraryGroupRow
+                  group={group}
+                  count={groupRows.length}
+                  expanded={open}
+                  disabled={showAll}
+                  onToggle={(): void => {
+                    const next = new Set(collapsed);
+                    if (next.has(group.key)) next.delete(group.key);
+                    else next.add(group.key);
+                    setCollapsed(next);
+                  }}
+                />
+              )}
+              {visible.map((row) => (
+                <WorkflowsLibraryTableRow
+                  key={row.key}
+                  row={row}
+                  group={group}
+                  now={now}
+                  locale={locale}
+                  compact={compact}
+                  busy={busyKeys?.has(row.key) === true}
+                  highlighted={highlightKey === row.key}
+                  onOpen={onOpen}
+                  onAction={onAction}
+                  selection={selection}
+                />
+              ))}
+              {more > 0 ? (
+                <DataTableRow data-testid="workflows-library-show-more">
+                  <DataTableCell colSpan={5}>
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      onClick={(): void =>
+                        setShown((current) => ({
+                          ...current,
+                          [group.key]:
+                            count + WORKFLOW_LIBRARY_GROUP_REVEAL_STEP,
+                        }))
+                      }
+                    >
+                      <span className="tabular-nums">
+                        {`Show ${String(Math.min(more, WORKFLOW_LIBRARY_GROUP_REVEAL_STEP))} more`}
+                      </span>
+                    </Button>
+                  </DataTableCell>
+                </DataTableRow>
+              ) : null}
+            </DataTableBody>
+          );
+        },
+      )}
     </DataTableFrame>
   );
+  if (selection === undefined) return table;
+  return <div data-workflows-library-selection-keeper="">{table}</div>;
 }
 
-/** A group's label: a fixed group's words, a project's or a Bot's name. */
 function useLibraryGroupLabel(group: WorkflowLibraryGroup): string {
   const botName = useBotName(group.kind === 'bot' ? group.botId : undefined);
   if (group.kind === 'bot')
@@ -490,7 +451,6 @@ function useLibraryGroupLabel(group: WorkflowLibraryGroup): string {
   return WORKFLOW_LIBRARY_GROUP_LABELS[group.kind];
 }
 
-/** A Bot or project group's glyph; the fixed groups have none. */
 function LibraryGroupGlyph({
   group,
 }: {
@@ -509,7 +469,7 @@ function LibraryGroupGlyph({
     );
   if (group.kind !== 'bot') return null;
   return identity ? (
-    <BotGlyph value={identity.glyph} size="xs" />
+    <BotGlyph value={identity.glyph} botId={identity.botId} size="xs" />
   ) : (
     <AppAdvisorIcon
       size="sm"
@@ -519,20 +479,15 @@ function LibraryGroupGlyph({
   );
 }
 
-/**
- * A group's glyph and label, as the Library's group headers and the
- * Schedule lanes draw them.
- */
 export function WorkflowLibraryGroupTitle({
   group,
 }: {
   readonly group: WorkflowLibraryGroup;
 }): JSX.Element {
   const label = useLibraryGroupLabel(group);
-  // A project's and a custom Bot's names are user-authored.
   const masked =
     group.kind === 'project' ||
-    (group.kind === 'bot' && group.botId !== APP_ADVISOR_BOT_ID);
+    (group.kind === 'bot' && label !== ORCHESTRATOR_LABEL);
   return (
     <span className="flex min-w-0 items-center gap-2">
       <LibraryGroupGlyph group={group} />
@@ -546,10 +501,6 @@ export function WorkflowLibraryGroupTitle({
   );
 }
 
-/**
- * A group's header row: the collapse chevron, the glyph, the label and how
- * many rows the group holds.
- */
 function WorkflowsLibraryGroupRow({
   group,
   count,
@@ -560,7 +511,6 @@ function WorkflowsLibraryGroupRow({
   readonly group: WorkflowLibraryGroup;
   readonly count: number;
   readonly expanded: boolean;
-  /** While a search shows every group open, collapsing waits. */
   readonly disabled?: boolean;
   readonly onToggle: () => void;
 }): JSX.Element {
@@ -603,14 +553,6 @@ const MAKER_LINES = {
   added: { label: 'Added by', testId: 'workflows-library-added-by' },
 } as const;
 
-/**
- * Who made a workflow (BOTS-17), in a row's quiet line: "Made by you", "Made
- * by an agent in storefront", "Made by Orchestrator". A custom Bot is named
- * while Bots are on (BOTS-15), and reads as "a Bot" otherwise. With
- * `line: 'changed'`, the note D14 adds: "Changed by Orchestrator". With
- * `line: 'added'`, a schedule's "Added by" (CAN-7409), worded as on a
- * workflow's Trigger tab.
- */
 function WorkflowMakerText({
   maker,
   line,
@@ -619,22 +561,18 @@ function WorkflowMakerText({
   readonly line: 'made' | 'changed' | 'added';
 }): JSX.Element {
   const listedName = useBotName(maker.kind === 'bot' ? maker.botId : undefined);
-  const botName = maker.kind === 'bot' ? (maker.name ?? listedName) : undefined;
+  const botName =
+    maker.kind !== 'bot'
+      ? undefined
+      : maker.botId === APP_ADVISOR_BOT_ID
+        ? listedName
+        : (maker.name ?? listedName);
   let who: ReactNode;
   if (maker.kind === 'you') who = 'you';
   else if (maker.kind === 'bot')
-    who =
-      botName === undefined ? (
-        'a Bot'
-      ) : maker.botId === APP_ADVISOR_BOT_ID ? (
-        botName
-      ) : (
-        // A custom Bot's name is user-authored, so session replay masks it.
-        <span className={REPLAY_MASK_CLASS}>{botName}</span>
-      );
+    who = botName === undefined ? 'a Bot' : <BotNameText name={botName} />;
   else if (maker.projectName === undefined) who = 'an agent';
   else
-    // A project's title is user-authored, so session replay masks it.
     who = (
       <>
         an agent in{' '}
@@ -648,7 +586,6 @@ function WorkflowMakerText({
   );
 }
 
-/** One fragment of a row's quiet line. */
 function LibraryDetailFragmentText({
   fragment,
 }: {
@@ -662,7 +599,6 @@ function LibraryDetailFragmentText({
         </span>
       );
     case 'runs':
-      // A workflow's name is user-authored, so session replay masks it.
       return (
         <span data-testid="workflows-library-summary">
           Runs <span className={REPLAY_MASK_CLASS}>{fragment.workflow}</span>
@@ -699,7 +635,6 @@ function LibraryDetailFragmentText({
   }
 }
 
-/** The quiet line under a row's name, its fragments joined by `·`. */
 function WorkflowsLibraryDetailLine({
   fragments,
 }: {
@@ -712,7 +647,6 @@ function WorkflowsLibraryDetailLine({
       data-testid="workflows-library-detail"
     >
       {fragments.map((fragment, index) => (
-        // Fragments repeat by kind (makers), so position keys them.
         <Fragment key={`${fragment.kind}-${String(index)}`}>
           {index > 0 ? ' · ' : null}
           <LibraryDetailFragmentText fragment={fragment} />
@@ -729,8 +663,6 @@ function WorkflowsLibraryTableHead({
 }): JSX.Element {
   return (
     <DataTableHead>
-      {/* A phone keeps the workflow and its actions; the Workflow cell
-          names the trigger. The name takes every spare pixel. */}
       <DataTableHeaderCell minWidth="16rem">Workflow</DataTableHeaderCell>
       <DataTableHeaderCell width="12.5rem" showFrom="sm">
         Trigger
@@ -749,13 +681,10 @@ function WorkflowsLibraryTableHead({
 }
 
 export interface WorkflowsLibraryTableSkeletonProps {
-  /** Body rows. Defaults to five. */
   readonly rows?: number;
-  /** Match the table's narrow layout, without the Next run column. */
   readonly compact?: boolean;
 }
 
-/** A fixed clock, so the samples' Next run never depends on the real one. */
 const SAMPLE_NOW = Date.UTC(2026, 0, 1, 12);
 const SAMPLE_HOUR_MS = 3_600_000;
 
@@ -789,11 +718,6 @@ function sampleWorkflowRow(sample: SampleWorkflow): WorkflowLibraryRow {
   };
 }
 
-/**
- * Plain sample workflows: a name, one quiet line with its source, a
- * trigger, a last and next run and a switch, so each row stands at a loaded
- * row's height. They all land in one group, so no group header shows.
- */
 const SAMPLE_WORKFLOW_VALUES: readonly SampleWorkflow[] = [
   {
     key: 'sample-review',
@@ -842,12 +766,6 @@ const SAMPLE_WORKFLOWS: readonly WorkflowLibraryRow[] =
 
 const noop = (): void => undefined;
 
-/**
- * The Library while its rows load: `WorkflowsLibraryTable` itself, rendered
- * from sample workflows inside the measured `Skeleton`, so the column heads
- * stay and the bars sit where the values will. The rows replace it in place.
- * Wrap it in `DelayedLoadingPlaceholder` so a fast load never flashes it.
- */
 export function WorkflowsLibraryTableSkeleton({
   rows = SAMPLE_WORKFLOWS.length,
   compact = false,
@@ -876,7 +794,6 @@ export function WorkflowsLibraryTableSkeleton({
 
 interface WorkflowsLibraryTableRowProps {
   readonly row: WorkflowLibraryRow;
-  /** The group the row is drawn in; its quiet line leaves out what it says. */
   readonly group: WorkflowLibraryGroup;
   readonly now: number;
   readonly locale?: string;
@@ -888,9 +805,9 @@ interface WorkflowsLibraryTableRowProps {
     row: WorkflowLibraryRow,
     action: WorkflowLibraryAction,
   ) => void;
+  readonly selection?: WorkflowsLibrarySelection;
 }
 
-/** One Library row: name and quiet line, trigger, last and next run, row end. */
 function WorkflowsLibraryTableRow({
   row,
   group,
@@ -901,13 +818,19 @@ function WorkflowsLibraryTableRow({
   highlighted,
   onOpen,
   onAction,
+  selection,
 }: WorkflowsLibraryTableRowProps): JSX.Element {
+  const selectable = selection?.isSelectable(row) === true;
+  const checked = selection?.isSelected(row.key) === true;
+  const selecting = selection?.mode === true;
+  const unpickableReason =
+    selecting && !selectable ? selection?.unselectableReason(row) : undefined;
+  const unpickableReasonId = useId();
   const off = row.enabled === false;
   const nextRun =
     row.nextRunAt !== undefined && !off
       ? formatNextRun(row.nextRunAt, now, locale)
       : undefined;
-  // CAN-9815: a routine held by a usage limit shows the wait instead.
   const waiting = off ? undefined : row.waitingLabel;
   const canRun = row.actions.includes('run');
   const showRun = canRun || row.runUnavailableLabel !== undefined;
@@ -919,32 +842,112 @@ function WorkflowsLibraryTableRow({
       data-row-kind={row.kind}
       data-highlighted={highlighted ? 'true' : undefined}
       selected={highlighted}
-      onActivate={(): void => onOpen(row)}
+      checked={checked}
+      onMouseDown={(event): void => {
+        if (shiftMouseDownSuppressesTextSelection(event, selectable))
+          event.preventDefault();
+      }}
+      onActivate={(event): void => {
+        if (selection === undefined) {
+          onOpen(row);
+          return;
+        }
+        if (selecting) {
+          if (!selectable) return;
+          if (event.shiftKey) selection.selectRange(row.key);
+          else selection.toggle(row.key);
+          return;
+        }
+        switch (
+          resolveSelectionClick(event, {
+            selectable,
+            active: selection.count > 0,
+          })
+        ) {
+          case 'toggle':
+            selection.toggle(row.key);
+            return;
+          case 'range':
+            selection.selectRange(row.key);
+            return;
+          case 'open-and-clear':
+            if (selectable) selection.anchor(row.key);
+            else selection.exit();
+            onOpen(row);
+            return;
+          case 'open':
+            if (selectable) selection.anchor(row.key);
+            onOpen(row);
+            return;
+        }
+      }}
     >
       <DataTableCell tone={off ? 'tertiary' : 'primary'} overflow="wrap">
-        <div className="flex min-w-0 flex-col gap-1">
-          <span
-            className={`${off ? 'fg-tertiary' : 'fg-primary'} ${REPLAY_MASK_CLASS}`}
-            data-testid="workflows-library-name"
-          >
-            {row.name}
-          </span>
-          <WorkflowsLibraryDetailLine fragments={fragments} />
-          <span
-            className="truncate text-xs fg-tertiary sm:hidden"
-            data-testid="workflows-library-trigger-folded"
-          >
-            {row.triggerText}
-          </span>
-          {row.attention ? (
-            <span
-              className="inline-flex min-w-0 items-center gap-1 text-xs fg-warning"
-              data-testid="workflows-library-attention"
-            >
-              <WarningIcon size="sm" aria-hidden="true" className="shrink-0" />
-              <span className="truncate">{row.attention}</span>
+        <div className="flex min-w-0 items-start gap-3">
+          {selecting ? (
+            <span className={`flex pt-0.5 ${REPLAY_MASK_CLASS}`}>
+              <Checkbox
+                checked={checked}
+                disabled={!selectable}
+                aria-label={`Select ${row.name}`}
+                aria-describedby={
+                  unpickableReason === undefined
+                    ? undefined
+                    : unpickableReasonId
+                }
+                data-testid="workflows-library-row-checkbox"
+                onChange={(): void => selection?.toggle(row.key)}
+              />
             </span>
           ) : null}
+          <div className="flex min-w-0 flex-1 flex-col gap-1">
+            <span className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
+              <span
+                className={`min-w-0 ${off ? 'fg-tertiary' : 'fg-primary'} ${REPLAY_MASK_CLASS}`}
+                data-testid="workflows-library-name"
+              >
+                {row.name}
+              </span>
+              {row.failing ? (
+                <Badge
+                  tone="danger"
+                  className="shrink-0"
+                  data-testid="workflows-library-failing"
+                >
+                  {SCHEDULE_FAILING_BADGE_LABEL}
+                </Badge>
+              ) : null}
+            </span>
+            {unpickableReason === undefined ? null : (
+              <span
+                id={unpickableReasonId}
+                className="text-xs fg-secondary"
+                data-testid="workflows-library-unselectable-reason"
+              >
+                {unpickableReason}
+              </span>
+            )}
+            <WorkflowsLibraryDetailLine fragments={fragments} />
+            <span
+              className="truncate text-xs fg-tertiary sm:hidden"
+              data-testid="workflows-library-trigger-folded"
+            >
+              {row.triggerText}
+            </span>
+            {row.attention ? (
+              <span
+                className="inline-flex min-w-0 items-center gap-1 text-xs fg-warning"
+                data-testid="workflows-library-attention"
+              >
+                <WarningIcon
+                  size="sm"
+                  aria-hidden="true"
+                  className="shrink-0"
+                />
+                <span className="truncate">{row.attention}</span>
+              </span>
+            ) : null}
+          </div>
         </div>
       </DataTableCell>
       <DataTableCell showFrom="sm">
@@ -956,12 +959,21 @@ function WorkflowsLibraryTableRow({
             {row.triggerText}
           </span>
           {compact && waiting ? (
-            <span
-              className="truncate text-xs fg-tertiary"
-              data-testid="workflows-library-waiting"
-            >
-              {waiting}
-            </span>
+            row.waitingTone === 'attention' ? (
+              <span
+                className="truncate text-xs"
+                data-testid="workflows-library-waiting"
+              >
+                <StatusLabel tone="attention">{waiting}</StatusLabel>
+              </span>
+            ) : (
+              <span
+                className="truncate text-xs fg-tertiary"
+                data-testid="workflows-library-waiting"
+              >
+                {waiting}
+              </span>
+            )
           ) : compact && nextRun ? (
             <span className="truncate text-xs tabular-nums fg-tertiary">
               Next: {nextRun}
@@ -975,9 +987,17 @@ function WorkflowsLibraryTableRow({
       {compact ? null : (
         <DataTableCell
           overflow="truncate"
+          title={waiting}
           data-testid="workflows-library-next-run"
         >
-          {waiting ? (
+          {waiting && row.waitingTone === 'attention' ? (
+            <StatusLabel
+              tone="attention"
+              data-testid="workflows-library-waiting"
+            >
+              {waiting}
+            </StatusLabel>
+          ) : waiting ? (
             <span data-testid="workflows-library-waiting">{waiting}</span>
           ) : (
             <span className="tabular-nums">
@@ -987,7 +1007,7 @@ function WorkflowsLibraryTableRow({
         </DataTableCell>
       )}
       <DataTableCell align="right">
-        <TableActionsCell testId="workflows-library-actions">
+        <WorkflowsLibraryRowControls selecting={selecting}>
           <span className="flex items-center gap-2">
             {row.installable ? (
               <Button
@@ -1003,17 +1023,13 @@ function WorkflowsLibraryTableRow({
             ) : (
               <>
                 {row.enabled !== undefined && row.actions.includes('toggle') ? (
-                  // The accessible name says the state; the tooltip says what
-                  // a press does.
-                  <Tooltip label={row.enabled ? 'Turn off' : 'Turn on'}>
-                    <ToggleSwitch
-                      checked={row.enabled}
-                      disabled={busy}
-                      label={`${row.name} is ${row.enabled ? 'on' : 'off'}`}
-                      dataTestId="workflows-library-toggle"
-                      onChange={(): void => onAction(row, 'toggle')}
-                    />
-                  </Tooltip>
+                  <WorkflowsRowSwitch
+                    name={row.name}
+                    enabled={row.enabled}
+                    disabled={busy}
+                    testId="workflows-library-toggle"
+                    onToggle={(): void => onAction(row, 'toggle')}
+                  />
                 ) : row.scheduleCounts ? (
                   <span
                     className="shrink-0 whitespace-nowrap text-xs fg-secondary"
@@ -1022,7 +1038,6 @@ function WorkflowsLibraryTableRow({
                     {`${String(row.scheduleCounts.on)} of ${String(row.scheduleCounts.total)} on`}
                   </span>
                 ) : (
-                  // Quiet gap where the switch sits, so Run stays aligned.
                   <span className="w-8 shrink-0" aria-hidden="true" />
                 )}
                 {showRun ? (
@@ -1041,20 +1056,53 @@ function WorkflowsLibraryTableRow({
                 ) : null}
               </>
             )}
-            <WorkflowsRowMenu
-              label={`More actions for ${row.name}`}
+            <WorkflowsRowActionsMenu
+              name={row.name}
               testId="workflows-library-menu"
-              items={menuWorkflowLibraryActions(row.actions).map((action) => ({
-                id: action,
-                label: WORKFLOW_LIBRARY_ACTION_LABELS[action],
-                ...LIBRARY_MENU_ROWS[action],
-                onSelect: (): void => onAction(row, action),
-              }))}
+              actions={row.actions}
+              onAction={(action): void => onAction(row, action)}
+              extraItems={
+                selection !== undefined && selectable
+                  ? [
+                      {
+                        id: 'select-multiple',
+                        label: 'Select multiple',
+                        icon: <ListChecks />,
+                        group: 'select',
+                        onSelect: (): void => selection.enterWith(row.key),
+                      },
+                    ]
+                  : []
+              }
             />
           </span>
-        </TableActionsCell>
+        </WorkflowsLibraryRowControls>
       </DataTableCell>
     </DataTableRow>
+  );
+}
+
+function WorkflowsLibraryRowControls({
+  selecting,
+  children,
+}: {
+  readonly selecting: boolean;
+  readonly children: ReactNode;
+}): JSX.Element {
+  if (!selecting)
+    return (
+      <TableActionsCell testId="workflows-library-actions">
+        {children}
+      </TableActionsCell>
+    );
+  return (
+    <div
+      className="pointer-events-none flex items-center justify-end opacity-40"
+      data-testid="workflows-library-actions"
+      inert
+    >
+      {children}
+    </div>
   );
 }
 
@@ -1068,34 +1116,16 @@ export interface WorkflowsLibraryToolbarProps {
   readonly onFiltersChange: (filters: WorkflowLibraryFilters) => void;
   readonly sort: WorkflowLibrarySort;
   readonly onSortChange: (sort: WorkflowLibrarySort) => void;
-  /** Counts from the unfiltered rows of the current context. */
   readonly counts: WorkflowLibraryFacetCounts;
-  /** Trigger kinds this host can show. */
   readonly triggers: readonly WorkflowTriggerKind[];
-  /** Projects in the current context; "No project" is added here. */
   readonly projects: readonly WorkflowsLibraryProjectOption[];
-  /**
-   * Leave the Shared count out when the share list failed to load, rather
-   * than showing a 0 that reads as "nothing is shared".
-   */
   readonly sharedCountUnknown?: boolean;
-  /**
-   * Offer the Made by filter. Only a host that knows who made its
-   * workflows sets it; elsewhere every value would match nothing.
-   */
   readonly madeByFilter?: boolean;
-  /** Rows in the unfiltered set and after filtering, for the result line. */
   readonly total: number;
   readonly matched: number;
+  readonly selection?: WorkflowsLibrarySelection;
 }
 
-/**
- * The filters a Library applies and shows (BOTS-15). A Bot filter counts
- * only while the Bot filter lists that Bot: with Bots off in Labs, or once
- * the picked Bot is deleted or archived, the menu cannot show it, so it must
- * not hide rows either. The host's stored choice is kept, so it applies
- * again when its Bot is back.
- */
 export function useShownLibraryFilters(
   filters: WorkflowLibraryFilters,
 ): WorkflowLibraryFilters {
@@ -1110,12 +1140,6 @@ export function useShownLibraryFilters(
   }, [bots, filters]);
 }
 
-/**
- * Library search. The Trigger / Status / Project / Source filters with
- * counts sit behind one Filter dropdown after the field (more than fit
- * inline), then the sort; while there is a query the field shows how many
- * workflows match.
- */
 export function WorkflowsLibraryToolbar({
   filters,
   onFiltersChange,
@@ -1128,9 +1152,10 @@ export function WorkflowsLibraryToolbar({
   madeByFilter = false,
   total,
   matched,
+  selection,
 }: WorkflowsLibraryToolbarProps): JSX.Element {
-  // BOTS-15: the Bot filter, only while Bots are on in Labs.
   const bots = deriveWorkflowTargetBots(useSharedBotsSnapshot());
+  const orchestratorName = useOrchestratorName();
   const pageFilters = [
     pageFilter<WorkflowTriggerKind>({
       key: 'trigger',
@@ -1211,7 +1236,7 @@ export function WorkflowsLibraryToolbar({
             options: [
               {
                 value: APP_ADVISOR_BOT_ID,
-                label: ORCHESTRATOR_LABEL,
+                label: orchestratorName,
                 count: counts.bots[APP_ADVISOR_BOT_ID] ?? 0,
               },
               ...bots.map((bot) => ({
@@ -1228,7 +1253,6 @@ export function WorkflowsLibraryToolbar({
               }),
             onClear: (): void => onFiltersChange({ ...filters, bot: null }),
             testId: 'workflows-library-filter-bot',
-            // A Bot's name is user-authored.
             replayPrivacy: { maskClassName: REPLAY_MASK_CLASS },
           }),
         ]
@@ -1279,7 +1303,7 @@ export function WorkflowsLibraryToolbar({
         ]
       : []),
   ];
-  return (
+  const row = (
     <PageSearchRow testId="workflows-library-toolbar">
       <WorkflowsSearchField
         value={filters.query}
@@ -1313,8 +1337,57 @@ export function WorkflowsLibraryToolbar({
           onChange={onSortChange}
           testId="workflows-library-sort"
         />
+        {selection === undefined ? null : (
+          <WorkflowsLibrarySelectControls selection={selection} />
+        )}
       </PageSearchControls>
     </PageSearchRow>
+  );
+  if (selection === undefined) return row;
+  return <div data-workflows-library-selection-keeper="">{row}</div>;
+}
+
+function WorkflowsLibrarySelectControls({
+  selection,
+}: {
+  readonly selection: WorkflowsLibrarySelection;
+}): JSX.Element {
+  return (
+    <span
+      className="flex shrink-0 items-center gap-1"
+      data-workflows-library-selection-keeper=""
+    >
+      {selection.mode ? (
+        <>
+          <Button
+            variant="ghost"
+            size="compact"
+            aria-pressed={selection.allSelected}
+            data-testid="workflows-library-select-all"
+            onClick={selection.toggleAll}
+          >
+            {selection.allSelected ? 'Select none' : 'Select all'}
+          </Button>
+          <Button
+            variant="ghost"
+            size="compact"
+            data-testid="workflows-library-select-done"
+            onClick={selection.exit}
+          >
+            Done
+          </Button>
+        </>
+      ) : (
+        <Button
+          variant="ghost"
+          size="compact"
+          data-testid="workflows-library-select"
+          onClick={selection.enter}
+        >
+          Select
+        </Button>
+      )}
+    </span>
   );
 }
 
@@ -1322,11 +1395,6 @@ export interface WorkflowsLibraryProjectScopeLineProps {
   readonly scope: WorkflowLibraryProjectScope;
 }
 
-/**
- * Under the toolbar (CAN-965): the project and worktree the Library reads
- * project pipelines from, since the list holds that checkout's copies only.
- * Mounted only by a host that lists project pipelines.
- */
 export function WorkflowsLibraryProjectScopeLine({
   scope,
 }: WorkflowsLibraryProjectScopeLineProps): JSX.Element {
@@ -1341,8 +1409,6 @@ export function WorkflowsLibraryProjectScopeLine({
       ) : (
         <span className="truncate">
           Project pipelines from{' '}
-          {/* The names carry the line: one ink step up and medium weight,
-              so a generic name like "New worktree" reads as a name. */}
           <span className={`font-medium fg-secondary ${REPLAY_MASK_CLASS}`}>
             {scope.projectName}
           </span>
@@ -1358,20 +1424,11 @@ export function WorkflowsLibraryProjectScopeLine({
 }
 
 export interface WorkflowsLibraryOtherWorktreesHintProps {
-  /** Project pipelines only other worktrees of the project hold. */
   readonly count: number;
   readonly projectName: string;
-  /**
-   * `false` when some other worktree couldn't be read, so `count` is a lower
-   * bound. Defaults to `true`.
-   */
   readonly complete?: boolean;
 }
 
-/**
- * Under the pagination (CAN-965): how many project pipelines exist in other
- * worktrees of the project and not in the selected one. Nothing at zero.
- */
 export function WorkflowsLibraryOtherWorktreesHint({
   count,
   projectName,
@@ -1395,18 +1452,9 @@ export function WorkflowsLibraryOtherWorktreesHint({
 export interface WorkflowsLibraryEmptyStateProps {
   readonly filters: WorkflowLibraryFilters;
   readonly onClearFilters: () => void;
-  /**
-   * The New workflow control for the first-use state; omitted when the host
-   * cannot create one. A filtered Library offers Clear filters alone.
-   */
   readonly newWorkflow?: ReactNode;
 }
 
-/**
- * The Library with nothing to show: `No workflows match …` with the one
- * action that clears it when a search or filter hides every row, otherwise
- * the first-use state.
- */
 export function WorkflowsLibraryEmptyState({
   filters,
   onClearFilters,

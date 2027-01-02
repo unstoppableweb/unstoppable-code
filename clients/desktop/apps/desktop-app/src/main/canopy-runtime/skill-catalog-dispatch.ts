@@ -2,10 +2,8 @@ import { randomUUID } from 'node:crypto';
 import type { z } from 'zod';
 import { CanopyOperationError } from '@canopy/core-runtime/runtime/errors';
 import {
-  CATALOG_GRANTS,
   CATALOG_SKILL_SOURCE_MAX_SKILLS,
   CatalogSkillCustomSaveParamsSchema,
-  type CanopyCallerDescriptor,
   type CanopyJsonValue,
 } from '@canopy/protocol/canopy-core';
 import type {
@@ -21,24 +19,13 @@ import type {
 } from '@canopy/desktop-shared/types/skills';
 import { refreshInvocableInventoryAfterMutation } from '../plugins/invocable-inventory-service';
 import { getLockKey } from '../skills/lock-file';
+import { getSkillDir } from '../skills/paths';
 import { SkillServiceResultError } from './core-skill-catalog-host';
 import { getDesktopCanopyRuntime } from './desktop-runtime-access';
-import { LOCAL_DESKTOP_AUTHORITY_ID } from './desktop-runtime-identity';
+import { runWithRemovalCheck } from './removal-check-scope';
 import { preserveRuntimeCauseError } from './runtime-cause-error';
 import { SKILL_CATALOG_DESKTOP_CALLER } from './skill-catalog-caller';
 
-export { SKILL_CATALOG_DESKTOP_CALLER };
-
-/** The Portal reading a skill for a paired browser. */
-export const SKILL_CATALOG_REMOTE_CONTROL_CALLER: CanopyCallerDescriptor = {
-  principalId: 'local-desktop-user',
-  clientInstanceId: 'electron-main-portal',
-  authorityId: LOCAL_DESKTOP_AUTHORITY_ID,
-  interfaceKind: 'portal',
-  grants: [CATALOG_GRANTS.read],
-};
-
-/** True for null, strings, booleans, finite numbers, and arrays and plain objects of those. */
 export function isPlainJsonValue(value: unknown): value is CanopyJsonValue {
   if (value === null || typeof value === 'string' || typeof value === 'boolean')
     return true;
@@ -50,11 +37,6 @@ export function isPlainJsonValue(value: unknown): value is CanopyJsonValue {
   return Object.values(value).every(isPlainJsonValue);
 }
 
-/**
- * Today's IPC result for a core call: a service failure resolves with its
- * text, a guard throw rejects with the guard error, and a typed error without
- * a cause (schema rejection, ledger unavailable) resolves with its fixed text.
- */
 async function toIpcResult<T>(
   run: () => Promise<T>,
 ): Promise<IPCResultWithAppError<T>> {
@@ -77,7 +59,6 @@ const keyed = (): { idempotencyKey: string } => ({
   idempotencyKey: `desktop-skill:${randomUUID()}`,
 });
 
-/** Names the wire carries; the service skips any other name, as one the source does not offer. */
 const isWireSkillName = (name: string): boolean =>
   name.length > 0 && name.length <= 512;
 
@@ -104,13 +85,16 @@ export async function installSkillsThroughCore(
 export function removeSkillThroughCore(
   sourceId: string,
   skillName: string,
+  assertCanRemove?: () => void,
 ): Promise<IPCResult<void>> {
   return toIpcResult(async () => {
     const meta = keyed();
-    await getDesktopCanopyRuntime().instruction(
-      'core.catalog.skill.remove',
-      { skill: { sourceId, skillName }, _meta: meta },
-      { caller: SKILL_CATALOG_DESKTOP_CALLER, metadata: meta },
+    await runWithRemovalCheck(assertCanRemove, () =>
+      getDesktopCanopyRuntime().instruction(
+        'core.catalog.skill.remove',
+        { skill: { sourceId, skillName }, _meta: meta },
+        { caller: SKILL_CATALOG_DESKTOP_CALLER, metadata: meta },
+      ),
     );
   });
 }
@@ -129,7 +113,6 @@ export function updateSkillThroughCore(
   });
 }
 
-/** The record with its values typed, or null when one is not plain JSON. */
 function plainJsonRecord(
   value: Record<string, unknown>,
 ): Record<string, CanopyJsonValue> | null {
@@ -141,7 +124,6 @@ function plainJsonRecord(
   return record;
 }
 
-/** The save's core params without `_meta`, as the wire checks them. */
 const CustomSaveRequestSchema = CatalogSkillCustomSaveParamsSchema.omit({
   _meta: true,
 });
@@ -174,7 +156,6 @@ function metadataRefusal(key: PropertyKey | undefined): string {
     : 'Metadata names can be up to 512 characters.';
 }
 
-/** Why a save the wire cannot carry is refused, by its first issue's field (CAN-5873 D8). */
 function customSaveRefusal(
   request: CustomSaveRequest,
   path: readonly PropertyKey[],
@@ -217,8 +198,6 @@ export async function saveCustomSkillThroughCore(
     (payload.preservedMetadata !== undefined && preservedMetadata === null) ||
     !isPlainJsonValue(extraMetadata)
   ) {
-    // Non-JSON metadata (such as a YAML Date) is normalized before crossing
-    // the wire so every custom save runs through core-daemon (CAN-9911).
     const limited = CustomSaveRequestSchema.safeParse({
       ...request,
       extraMetadata: null,
@@ -271,8 +250,6 @@ export async function checkSkillUpdatesThroughCore(
         { _meta: meta },
         { caller: SKILL_CATALOG_DESKTOP_CALLER, metadata: meta },
       );
-      // CAN-5898: the check's result is compact, so every installed skill's
-      // state (false clears an old positive) comes from the list it updated.
       const { skills } = await runtime.query(
         'core.catalog.skill.list',
         {},
@@ -337,7 +314,7 @@ export function listSkillFilesThroughCore(
       { skill: { sourceId, skillName } },
       { caller: SKILL_CATALOG_DESKTOP_CALLER },
     );
-    return { files, truncated };
+    return { files, truncated, folder: getSkillDir(sourceId, skillName) };
   });
 }
 
@@ -355,23 +332,4 @@ export function readSkillFileThroughCore(
       );
     return { content, truncated, binary };
   });
-}
-
-/** For the Portal; throws the guard error, a SkillServiceResultError or a CanopyOperationError. */
-export async function readSkillContentThroughCore(
-  sourceId: string,
-  skillName: string,
-): Promise<{
-  frontmatter: Record<string, unknown>;
-  body: string;
-  truncated: boolean;
-}> {
-  const { frontmatter, body, truncated } = await preserveRuntimeCauseError(
-    getDesktopCanopyRuntime().query(
-      'core.catalog.skill.read',
-      { skill: { sourceId, skillName } },
-      { caller: SKILL_CATALOG_REMOTE_CONTROL_CALLER },
-    ),
-  );
-  return { frontmatter, body, truncated };
 }

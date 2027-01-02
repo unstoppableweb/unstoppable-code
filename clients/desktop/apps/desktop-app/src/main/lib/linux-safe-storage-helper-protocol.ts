@@ -1,4 +1,3 @@
-/** Private, one-request native adapter protocol; never persisted or logged. */
 export const LINUX_SAFE_STORAGE_HELPER_MODE =
   'CANOPY_LINUX_SAFE_STORAGE_HELPER_MODE';
 export const LINUX_SAFE_STORAGE_HELPER_PROFILE =
@@ -32,7 +31,6 @@ function keys(
   );
 }
 
-/** Reject permissive Buffer base64 decoding, including nonzero padding bits. */
 export function isCanonicalBase64(value: unknown): value is string {
   return (
     typeof value === 'string' &&
@@ -50,8 +48,6 @@ function decode(wire: Buffer): unknown {
   if (!Buffer.from(text, 'utf8').equals(wire)) return null;
   try {
     const value: unknown = JSON.parse(text);
-    // Both endpoints use our serializer. Canonical JSON also rejects duplicate
-    // keys, trailing messages and alternate encodings instead of last-key-wins.
     return JSON.stringify(value) === text ? value : null;
   } catch {
     return null;

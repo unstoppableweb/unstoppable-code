@@ -32,69 +32,34 @@ import type { QuestionPromptState } from './useQuestionPrompt';
 
 const CHECK_SIZE = 12;
 
-/** A chosen answer's number circle: the neutral fill with the checkmark. */
 const ROW_GLYPH_CHECKED_CLASS =
   'flex size-8 shrink-0 items-center justify-center rounded-full bg-fg-primary [color:var(--bg-base)]';
 
-// The question reads as the plan prompt's title, wrapping instead of
-// truncating since a question can run several lines.
 const QUESTION_PROSE_CLASS =
   'prose prose-sm leading-5 prose-p:leading-5 [--tw-prose-body:var(--fg-primary)] [--tw-prose-invert-body:var(--fg-primary)] dark:prose-invert max-w-none break-words prose-p:my-0 prose-code:fg-accent prose-code:before:content-none prose-code:after:content-none prose-a:fg-accent prose-strong:fg-primary';
 
 export interface QuestionPromptProps {
   readonly prompt: QuestionPromptState;
-  /**
-   * False renders only the text row, so a host that mounts the prompt
-   * whether or not a question waits keeps its editor mounted.
-   */
   readonly expanded?: boolean;
-  /** The in-flight request, if any. */
   readonly busy: 'answer' | 'dismiss' | null;
-  /** Which request last failed, so its notice can offer a retry. */
   readonly errorKind: 'submit' | 'dismiss' | null;
+  readonly errorReason?: string | undefined;
   readonly disconnected?: boolean;
-  /**
-   * The answers cannot change: a send that got no decision, which only its
-   * retry may resend.
-   */
   readonly locked?: boolean;
-  /** Why this viewer cannot answer; shown in place of the answers' notice. */
   readonly readOnlyHint?: string;
-  /** Render the question prompt as literal text instead of parsing Markdown. */
   readonly plainTextQuestion?: boolean;
-  /** Closes the prompt and keeps the question waiting. */
   readonly onClose: () => void;
-  /** Re-sends the failed answer or skip. */
   readonly onRetry: () => void;
-  /**
-   * Returns the composer's typed text and empties the composer. A picked
-   * answer carries that text as its own answer, so nothing stays behind.
-   */
   readonly takeText?: () => string;
-  /** The text row: the composer's editor, microphone, and send. */
   readonly children: ReactNode;
 }
 
-/**
- * The composer while the agent waits on a question: it asks the question and
- * offers numbered answers above the text row, as the plan prompt does.
- *
- * - A single choice acts as soon as it is clicked (or its number pressed).
- * - Multiple choices toggle; the composer's send sends them.
- * - A text question has no answers: the composer's input is the answer.
- * - A number, a date, or a private value shows its field above the text row.
- * - A long list scrolls within the box.
- *
- * With several questions, one shows at a time: Back returns to the previous
- * one and the dots show where you are. Skip, in send's place until something
- * is answered, dismisses the request; x or Escape closes the prompt and keeps
- * the question waiting.
- */
 export function QuestionPrompt({
   prompt,
   expanded = true,
   busy,
   errorKind,
+  errorReason,
   disconnected = false,
   locked: answersLocked = false,
   readOnlyHint,
@@ -123,7 +88,6 @@ export function QuestionPrompt({
   const choose = (option: string): void => {
     if (locked) return;
     if (kind === 'multi') prompt.toggle(option);
-    // Typed text that cannot go with the pick stays in the composer.
     else
       prompt.pick(
         option,
@@ -169,7 +133,9 @@ export function QuestionPrompt({
         ? {
             intent: 'destructive' as const,
             title: "Couldn't send your answer",
-            message: 'Your answer is kept.',
+            message: errorReason
+              ? `${errorReason} Your answer is kept.`
+              : 'Your answer is kept.',
             retry: true,
           }
         : errorKind === 'dismiss'
@@ -190,8 +156,6 @@ export function QuestionPrompt({
 
   const optional = question.control !== undefined && !question.required;
 
-  // A step with a field puts the cursor in it as it shows; other steps leave
-  // the composer's input to the composer.
   useEffect(() => {
     if (!expanded || kind !== 'field') return;
     if (!isTypingOutside(rootRef.current)) fieldRef.current?.focus();
@@ -213,7 +177,6 @@ export function QuestionPrompt({
     >
       {expanded && (
         <>
-          {/* The title's first line centres on x's 32px circle. */}
           <ComposerPromptHeader
             {...(step > 0
               ? {
@@ -230,7 +193,6 @@ export function QuestionPrompt({
               ? {
                   actions: (
                     <ComposerIconButton
-                      capsule
                       tone="strong"
                       aria-label="Next question"
                       onClick={prompt.next}
@@ -267,7 +229,6 @@ export function QuestionPrompt({
           </ComposerPromptHeader>
 
           {rows.length > 0 && (
-            // A long list scrolls within the box rather than covering the chat.
             <OverlayScrollArea viewportClassName="max-h-[min(40vh,20rem)]">
               <div
                 role="group"
@@ -352,7 +313,6 @@ export function QuestionPrompt({
           )}
 
           {notice && (
-            // Padded, not a margin, so the box owns its spacing (legacy-spacing).
             <div className="px-1">
               <Notice
                 errorSource="chat-question-notice"
@@ -381,8 +341,6 @@ export function QuestionPrompt({
         </>
       )}
 
-      {/* Typing your own answer reads as one more answer: a pen in the
-          numbers' column. */}
       <ComposerPromptTextRow
         withPen={expanded && rows.length > 0 && prompt.acceptsText}
         plain={!expanded}
@@ -399,18 +357,11 @@ export interface QuestionSkipButtonProps {
   readonly onSkip: () => void;
 }
 
-/**
- * Send's place in the question prompt's text row while nothing is answered:
- * dismisses the question. Typing, picking, or filling the field brings send
- * back.
- */
 export function QuestionSkipButton({
   busy,
   disabled = false,
   onSkip,
 }: QuestionSkipButtonProps): JSX.Element {
-  // The shared 32px capsule, as queued-message Cancel is: the composer's
-  // text size with the button's own side padding.
   return (
     <Button
       size="md"

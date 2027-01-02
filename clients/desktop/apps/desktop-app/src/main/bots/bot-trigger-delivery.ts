@@ -1,20 +1,8 @@
-/**
- * CAN-10217 (Bot triggers S2a): the one place a trigger event starts a Bot.
- *
- * A source hands an event to `deliverBotTriggerEvent`, a backlog found
- * after sleep or a closed app to `catchUpBotTriggerEvents`, or both from
- * one call to `deliverBotTriggerBatch`. Each event is
- * written to the Bot's ledger before anything is sent, keyed by its source
- * event id, so a repeat never runs twice. The Bot's pass then sends each
- * pending event, oldest first, as its own message in the Bot's Events tab
- * beside its Primary chat, once the Bot's usage limit allows. The release
- * switch is read at each step. Every ledger change and every pass for a Bot
- * runs inside that Bot's lock, and main is the ledger's only writer.
- */
 import { createHash, randomUUID } from 'node:crypto';
 import { mkdir, readFile, readdir } from 'node:fs/promises';
 import { join } from 'node:path';
 import { BRAND } from '@canopy/brand/current';
+import { DiscoveryError } from '@canopy/core-runtime/node/chat/host/turn-edges/discovery-errors';
 import { stringifyAgentWatcherPayload } from '@canopy/agent-actions/watchers/fired-message';
 import {
   BOT_PRIMARY_SCOPE_ID,
@@ -25,6 +13,7 @@ import {
 import { BOT_MODE_ORIGINS_FLOOR } from '@canopy/protocol/bots/bot-mode-origins';
 import {
   BOT_TRIGGER_SOURCE_HOLDS_EGRESS,
+  botTriggerMessageId,
   botTriggerMessageText,
   botTriggerWatcherKind,
   isBotTriggerEventAdmitted,
@@ -64,7 +53,6 @@ export type BotTriggerDeliveryResult =
         | 'superseded'
         | 'trigger_off'
         | 'capped'
-        /** CAN-10682: the Bot is paused; stored, so it never runs later. */
         | 'paused';
     }
   | {
@@ -72,12 +60,10 @@ export type BotTriggerDeliveryResult =
       readonly reason: 'off' | 'invalid' | 'unavailable';
     };
 
-/** Sends started per event before it is dropped. */
 const MAX_ATTEMPTS = 5;
 const RETRY_MS = 60_000;
 
 const locks = new Map<BotId, Promise<void>>();
-/** Each Bot's one pending retry. */
 const retries = new Map<BotId, ReturnType<typeof setTimeout>>();
 
 function withBot<T>(botId: BotId, run: () => Promise<T>): Promise<T> {
@@ -96,13 +82,11 @@ function withBot<T>(botId: BotId, run: () => Promise<T>): Promise<T> {
 const ledgerDir = (): string => join(getDataDir(), 'bot-triggers');
 const ledgerPath = (botId: BotId): string => join(ledgerDir(), `${botId}.json`);
 
-/** The Bot's ledger, or null when it can't be read (never overwritten). */
 async function read(botId: BotId): Promise<BotTriggerLedger | null> {
   let text: string | null = null;
   try {
     text = await readFile(ledgerPath(botId), 'utf8');
   } catch (error) {
-    // Only a missing file is an empty ledger; any other failure refuses.
     if (!isMissingFileError(error)) text = '';
   }
   const parsed = parseBotTriggerLedger(text);
@@ -128,7 +112,6 @@ function withEntry(
   return { ...ledger, entries: { ...ledger.entries, [key]: entry } };
 }
 
-/** A settled entry keeps what later events are checked against. */
 function settled(
   entry: BotTriggerEntry,
   state: 'delivered' | 'dropped',
@@ -136,6 +119,17 @@ function settled(
   const kept: BotTriggerEntry = { ...entry, state };
   delete kept.event;
   return kept;
+}
+
+function givenUp(
+  entry: BotTriggerEntry,
+  event: { readonly title: string },
+): BotTriggerEntry {
+  return {
+    ...entry,
+    state: 'dropped',
+    event: { title: event.title, url: null, body: '' },
+  };
 }
 
 async function readTriggers(botId: BotId): Promise<BotTriggerSettings | null> {
@@ -146,11 +140,6 @@ async function readTriggers(botId: BotId): Promise<BotTriggerSettings | null> {
   );
 }
 
-/**
- * The one gate every store and send reads (CAN-10682): `'paused'` while the
- * Bot is paused (Hide and pause), its triggers otherwise, and `null` when
- * either can't be read.
- */
 async function readTriggerGate(
   botId: BotId,
 ): Promise<BotTriggerSettings | 'paused' | null> {
@@ -163,7 +152,6 @@ async function readTriggerGate(
   return paused ? 'paused' : readTriggers(botId);
 }
 
-/** What a paused Bot's event leaves in its ledger: never run, even later. */
 function pausedDrop(event: BotTriggerEvent): BotTriggerEntry {
   return {
     source: event.source,
@@ -176,10 +164,6 @@ function pausedDrop(event: BotTriggerEvent): BotTriggerEntry {
   };
 }
 
-/**
- * The ledger key of one Bot's event: (botId, source, dedupeKey), the
- * source's own event id. A reply to the event (CAN-10221) finds it by this.
- */
 export function botTriggerLedgerKey(
   botId: string,
   source: string,
@@ -191,10 +175,6 @@ export function botTriggerLedgerKey(
     .slice(0, 32);
 }
 
-/**
- * One entry of a Bot's ledger as stored now, read-only: `null` when there is
- * none, `unreadable` when the ledger can't be read.
- */
 export async function readBotTriggerLedgerEntry(
   botId: BotId,
   key: string,
@@ -204,12 +184,6 @@ export async function readBotTriggerLedgerEntry(
   return ledger.entries[key] ?? null;
 }
 
-/**
- * The source event ids of `dedupeKeys` the Bot's ledger doesn't hold yet,
- * or null when it can't be read (CAN-10505). A key stays for its event's
- * whole window, so a source that is the only writer of its keys can cap
- * what is new before it hands events over.
- */
 export async function unrecordedBotTriggerKeys(
   botId: BotId,
   source: BotTriggerSource,
@@ -225,16 +199,10 @@ export async function unrecordedBotTriggerKeys(
   );
 }
 
-/**
- * Whether a source's turns can run now (CAN-10502): one whose turns hold
- * egress (Gmail) only while both Bot modes switches are on, since with
- * either off nothing caps its turn.
- */
 function canRunSource(source: BotTriggerSource): boolean {
   return !BOT_TRIGGER_SOURCE_HOLDS_EGRESS[source] || isBotModesShellEnabled();
 }
 
-/** {@link isBotTriggerEventAdmitted}, and its source's turns can run now. */
 function isBotTriggerEventRunnable(
   triggers: BotTriggerSettings,
   event: Parameters<typeof isBotTriggerEventAdmitted>[1],
@@ -244,7 +212,6 @@ function isBotTriggerEventRunnable(
   );
 }
 
-/** Stores the event before anything is sent. */
 function accept(
   botId: BotId,
   event: BotTriggerEvent,
@@ -253,7 +220,6 @@ function accept(
   return withBot(botId, async () => {
     const ledger = await read(botId);
     if (ledger === null) return { kind: 'refused', reason: 'unavailable' };
-    // (botId, source, dedupeKey): the source's own event id.
     const key = botTriggerLedgerKey(botId, event.source, event.dedupeKey);
     if (ledger.entries[key] !== undefined) return { kind: 'duplicate' };
     if (caughtUp && itemHandledSince(ledger, event))
@@ -261,8 +227,6 @@ function accept(
     const triggers = await readTriggerGate(botId);
     if (triggers === null) return { kind: 'refused', reason: 'unavailable' };
     if (triggers === 'paused') {
-      // Stored as dropped and settled, so a source reading it again (the
-      // Gmail cursor) moves on and it never runs after Resume.
       if (!isBotTriggersEnabled()) return { kind: 'refused', reason: 'off' };
       try {
         await write(botId, withEntry(ledger, key, pausedDrop(event)));
@@ -275,8 +239,6 @@ function accept(
     if (!isBotTriggerEventRunnable(triggers, event))
       return { kind: 'dropped', reason: 'trigger_off' };
     let next = ledger;
-    // Catching up runs only the latest per item: an older one still
-    // waiting is dropped.
     for (const [other, entry] of Object.entries(ledger.entries))
       if (
         caughtUp &&
@@ -296,7 +258,6 @@ function accept(
       state: 'pending',
       event: { title: event.title, url: event.url, body: event.body },
     });
-    // Read again under the lock: a wait behind a pass can outlast it.
     if (!isBotTriggersEnabled()) return { kind: 'refused', reason: 'off' };
     try {
       await write(botId, next);
@@ -318,15 +279,12 @@ function admit(
   if (!isBotTriggersEnabled()) return { kind: 'refused', reason: 'off' };
   const event = parseBotTriggerEvent(value);
   if (event === null) return { kind: 'refused', reason: 'invalid' };
-  // CAN-10646: the default Bot takes events too; its stored triggers decide.
   const botId = event.botId;
   if (!isBotId(botId)) return { kind: 'refused', reason: 'invalid' };
   const now = Date.now();
   const at = Date.parse(event.occurredAt);
   if (isTooOld(event.occurredAt, now))
     return { kind: 'dropped', reason: 'too_old' };
-  // Up to a day ahead of our clock is stored as now, so the key outlives
-  // every resend the 7-day window still takes; further ahead is refused.
   if (at > now + BOT_TRIGGER_FUTURE_MS)
     return { kind: 'refused', reason: 'invalid' };
   return at > now
@@ -334,7 +292,6 @@ function admit(
     : { botId, event };
 }
 
-/** Whether the Bot is gone (deleted or archived), or not ready now. */
 async function botHome(botId: BotId): Promise<'ready' | 'gone' | 'wait'> {
   const home = await import('./bot-home');
   try {
@@ -358,11 +315,6 @@ async function isLiveTab(
   return isLivePrimaryScopeTab(chatId, primary, projectIdForBotId(botId));
 }
 
-/**
- * The Events tab beside the Primary. A named tab that isn't live has its
- * create replayed once (a stop between naming and creating); after that a
- * new tab is named, written, then created.
- */
 async function eventsTab(
   botId: BotId,
   ledger: BotTriggerLedger,
@@ -389,10 +341,6 @@ async function eventsTab(
     : null;
 }
 
-/**
- * CAN-10410: every Linear event gets a reply (CAN-10221), which is this
- * turn's final answer, so the Bot is told who reads it and what it has.
- */
 function linearReplyContext(entry: BotTriggerEntry): string {
   const has =
     entry.kind === 'mentioned'
@@ -449,7 +397,13 @@ function retryLater(botId: BotId): void {
   retries.set(botId, timer);
 }
 
-/** Sends the oldest pending event; false when the pass stops here. */
+function isHeldDelivery(error: unknown): boolean {
+  return (
+    (error instanceof DiscoveryError && error.code === 'execution_failed') ||
+    (error instanceof Error && 'outcome' in error && error.outcome === 'held')
+  );
+}
+
 async function sendNext(botId: BotId): Promise<boolean> {
   let ledger = await read(botId);
   if (ledger === null) return false;
@@ -463,7 +417,6 @@ async function sendNext(botId: BotId): Promise<boolean> {
     );
   const [next] = pending;
   if (next === undefined) return false;
-  // A stop that waits on something with no event of its own tries again.
   const wait = (): false => {
     retryLater(botId);
     return false;
@@ -471,7 +424,6 @@ async function sendNext(botId: BotId): Promise<boolean> {
   const home = await botHome(botId);
   if (home === 'wait') return wait();
   if (home === 'gone') {
-    // A deleted or archived Bot's events never run.
     for (const [key, entry] of pending)
       ledger = withEntry(ledger, key, settled(entry, 'dropped'));
     await write(botId, ledger);
@@ -489,10 +441,15 @@ async function sendNext(botId: BotId): Promise<boolean> {
   const event = entry.event;
   if (event === undefined || isTooOld(entry.occurredAt, Date.now()))
     return settle('dropped', entry, ledger);
+  const giveUp = async (
+    from: BotTriggerEntry,
+    into: BotTriggerLedger,
+  ): Promise<true> => {
+    await write(botId, withEntry(into, key, givenUp(from, event)));
+    return true;
+  };
   const triggers = await readTriggerGate(botId);
   if (triggers === null) return wait();
-  // Read again at each send: a trigger turned off, or Gmail set up again
-  // after this mail arrived, never runs; nor does one of a paused Bot.
   if (triggers === 'paused' || !isBotTriggerEventRunnable(triggers, entry))
     return settle('dropped', entry, ledger);
   const { readPersonSendPrimaryChatId } = await import('./bot-chat-scope');
@@ -500,8 +457,6 @@ async function sendNext(botId: BotId): Promise<boolean> {
   if (primary === null) return wait();
   let chatId = entry.chatId;
   if (chatId !== undefined) {
-    // An earlier send started into this chat. Once it is gone, whether
-    // that send ran is unknown, so the event never runs again.
     if (!(await isLiveTab(botId, chatId, primary)))
       return settle('dropped', entry, ledger);
   } else {
@@ -509,25 +464,19 @@ async function sendNext(botId: BotId): Promise<boolean> {
     if (tab === null) return wait();
     ({ chatId, ledger } = tab);
   }
-  // Checked before the event names its chat: a tab closed while the event
-  // waits hands it to the next Events tab.
   const { eventsTabUsageHold } = await import('./bot-trigger-events-tab');
   if ((await eventsTabUsageHold(botId, chatId)) !== undefined) return false;
   const attempts = (entry.attempts ?? 0) + 1;
   const sending: BotTriggerEntry = { ...entry, chatId, attempts };
   ledger = withEntry(ledger, key, sending);
   await write(botId, ledger);
-  // Once more right before the send: a save may have landed while the tab
-  // was found (Gmail removed and set up again stamps a later `since`).
   const latest = await readTriggerGate(botId);
   if (latest === null) {
-    // Nothing was sent: the event waits as it was.
     await write(botId, withEntry(ledger, key, entry));
     return wait();
   }
   if (latest === 'paused' || !isBotTriggerEventRunnable(latest, entry))
     return settle('dropped', sending, ledger);
-  // A Gmail turn also starts at the Read-only floor (CAN-10502).
   const runnable = (): boolean =>
     isBotTriggersEnabled() && canRunSource(entry.source);
   let outcome: GeneratedWatcherMessageDeliveryOutcome;
@@ -539,9 +488,7 @@ async function sendNext(botId: BotId): Promise<boolean> {
         projectId: projectIdForBotId(botId),
         worktreeId: BOT_PRIMARY_SCOPE_ID,
         chatId,
-        // The same event always sends the same message id, so a resend
-        // never starts a second turn.
-        userMessageId: `bot-trigger-${key}`,
+        userMessageId: botTriggerMessageId(key),
         text: botTriggerMessageText(event),
         hiddenContextText: hiddenContext(entry),
         watcherFired: {
@@ -551,44 +498,92 @@ async function sendNext(botId: BotId): Promise<boolean> {
           ? { botModeOrigins: BOT_MODE_ORIGINS_FLOOR }
           : {}),
       },
-      // The switches are read again right before the message is dispatched.
       { canDeliver: runnable },
     );
   } catch (error) {
+    if (isHeldDelivery(error)) {
+      await write(botId, withEntry(ledger, key, { ...entry, chatId }));
+      return wait();
+    }
     logMainProcessWarn('Bot triggers: a send failed', error);
-    if (attempts >= MAX_ATTEMPTS) return settle('dropped', sending, ledger);
+    if (attempts >= MAX_ATTEMPTS) return giveUp(sending, ledger);
     return wait();
   }
   if (outcome === 'parent_gone' || outcome === 'terminal_presenter') {
-    // Refused before dispatch. With the switch, Bots or the Primary gone
-    // meanwhile, nothing was tried: the event waits as it was.
     if (!runnable() || (await readPersonSendPrimaryChatId(botId)) !== primary) {
       await write(botId, withEntry(ledger, key, entry));
       return wait();
     }
-    // The chat can't take it: an attempt. A tab that is gone is replaced.
+    let live: boolean;
+    try {
+      live = await isLiveTab(botId, chatId, primary);
+    } catch (error) {
+      logMainProcessWarn("Bot triggers: a Bot's tab is unreadable", error);
+      await write(botId, withEntry(ledger, key, entry));
+      return wait();
+    }
     const unsent: BotTriggerEntry = { ...sending };
     delete unsent.chatId;
-    const after = (await isLiveTab(botId, chatId, primary))
-      ? ledger
-      : { ...ledger, eventsTab: null };
-    if (attempts >= MAX_ATTEMPTS) return settle('dropped', unsent, after);
+    const after = live ? ledger : { ...ledger, eventsTab: null };
+    if (attempts >= MAX_ATTEMPTS) return giveUp(unsent, after);
     await write(botId, withEntry(after, key, unsent));
     return wait();
   }
   return settle('delivered', sending, ledger);
 }
 
-/**
- * CAN-10682: a paused Bot's events already waiting (held on a usage limit
- * or a retry) are settled as dropped, so none runs after Resume. Runs after
- * any pass under way, under the same lock; it never reads the pause.
- */
+async function tellNextLost(botId: BotId): Promise<boolean> {
+  const ledger = await read(botId);
+  if (ledger === null) return false;
+  const [key, entry] =
+    Object.entries(ledger.entries).find(
+      ([, one]) => one.state === 'dropped' && one.event !== undefined,
+    ) ?? [];
+  if (key === undefined || entry?.event === undefined) return false;
+  const wait = (): false => {
+    retryLater(botId);
+    return false;
+  };
+  const told = async (into: BotTriggerLedger): Promise<true> => {
+    await write(botId, withEntry(into, key, settled(entry, 'dropped')));
+    return true;
+  };
+  const home = await botHome(botId);
+  if (home === 'wait') return wait();
+  if (home === 'gone') return told(ledger);
+  const { readPersonSendPrimaryChatId } = await import('./bot-chat-scope');
+  const primary = await readPersonSendPrimaryChatId(botId);
+  if (primary === null) return wait();
+  const startedIn = entry.chatId;
+  const tab =
+    startedIn === undefined
+      ? await eventsTab(botId, ledger, primary)
+      : { chatId: startedIn, ledger };
+  if (tab === null) return wait();
+  const { recordLostBotTriggerOnDaemon } =
+    await import('../canopy-runtime/daemon-chat-lost-bot-trigger');
+  const outcome = await recordLostBotTriggerOnDaemon(
+    {
+      projectId: projectIdForBotId(botId),
+      worktreeId: BOT_PRIMARY_SCOPE_ID,
+      chatId: tab.chatId,
+    },
+    {
+      eventKey: key,
+      source: entry.source,
+      title: entry.event.title,
+      occurredAt: entry.occurredAt,
+    },
+  );
+  return outcome === 'saved' || startedIn !== undefined
+    ? told(tab.ledger)
+    : wait();
+}
+
 export function dropWaitingBotTriggerEvents(botId: string): Promise<void> {
   if (!isBotId(botId)) return Promise.resolve();
   return withBot(botId, async () => {
     let ledger = await read(botId);
-    // An unreadable ledger runs nothing either.
     if (ledger === null) return;
     const before = ledger;
     for (const [key, entry] of Object.entries(ledger.entries))
@@ -598,14 +593,11 @@ export function dropWaitingBotTriggerEvents(botId: string): Promise<void> {
   });
 }
 
-/**
- * The Bot's pass: pending events, oldest first, until one waits. It runs
- * after any pass already under way.
- */
 export function drainBotTriggerEvents(botId: BotId): Promise<void> {
   return withBot(botId, async () => {
     try {
       while (isBotTriggersEnabled() && (await sendNext(botId)));
+      while (isBotTriggersEnabled() && (await tellNextLost(botId)));
     } catch (error) {
       logMainProcessWarn('Bot triggers: a delivery pass failed', error);
       retryLater(botId);
@@ -613,7 +605,6 @@ export function drainBotTriggerEvents(botId: BotId): Promise<void> {
   });
 }
 
-/** Every Bot's pass, as after a start or when a usage limit clears. */
 async function drainAll(): Promise<void> {
   if (!isBotTriggersEnabled()) return;
   const names = await readdir(ledgerDir()).catch((): string[] => []);
@@ -623,7 +614,6 @@ async function drainAll(): Promise<void> {
   }
 }
 
-/** A source's live event for a Bot. */
 export async function deliverBotTriggerEvent(
   value: unknown,
 ): Promise<BotTriggerDeliveryResult> {
@@ -634,10 +624,6 @@ export async function deliverBotTriggerEvent(
   return result;
 }
 
-/**
- * Stores a backlog: per item only the latest event, marked caught up. Adds
- * each Bot that took one to `accepted`; one result per event, at its index.
- */
 async function acceptCatchUp(
   values: readonly unknown[],
   accepted: Set<BotId>,
@@ -652,7 +638,6 @@ async function acceptCatchUp(
     if ('kind' in one) results[index] = one;
     else admitted.push({ ...one, index });
   });
-  // Oldest first, so they are sent in the order they happened.
   for (const { botId, event, index } of selectCatchUp(admitted, Date.now())) {
     const result = await accept(botId, event, true);
     results[index] = result;
@@ -661,10 +646,6 @@ async function acceptCatchUp(
   return results;
 }
 
-/**
- * A source's backlog after sleep or a closed app: per item only the latest
- * event runs, marked caught up.
- */
 export async function catchUpBotTriggerEvents(
   values: readonly unknown[],
 ): Promise<BotTriggerDeliveryResult[]> {
@@ -674,12 +655,6 @@ export async function catchUpBotTriggerEvents(
   return results;
 }
 
-/**
- * A batch from one source call (CAN-10221): the backlog stored first, as
- * {@link catchUpBotTriggerEvents}, then each live event in order; each
- * Bot's pass starts only once all are stored, so storing never waits
- * behind a send.
- */
 export async function deliverBotTriggerBatch(batch: {
   readonly live: readonly unknown[];
   readonly caughtUp: readonly unknown[];
@@ -704,13 +679,6 @@ export async function deliverBotTriggerBatch(batch: {
   return { live, caughtUp };
 }
 
-/**
- * Events a source took but won't run, over its cap (CAN-10505): each is
- * written to its Bot's ledger as dropped, so a later read of the same event
- * is a duplicate and never runs. An existing key is never overwritten, and
- * only an event that would be stored now is written. One result per event,
- * at its index.
- */
 export async function recordDroppedBotTriggerEvents(
   values: readonly unknown[],
 ): Promise<BotTriggerDeliveryResult[]> {
@@ -768,12 +736,6 @@ export async function recordDroppedBotTriggerEvents(
   return results;
 }
 
-/**
- * Main's startup, right after the usage-limit lock starts: each limit that
- * clears runs every Bot's pass, and one pass runs once the lock has
- * restored its schedule. Returns the disposer, which also drops pending
- * retries (the next start's pass covers them).
- */
 export function startBotTriggerDelivery(): () => void {
   const unsubscribe = subscribeProviderClear(() => void drainAll());
   void whenProviderUsageLockStarted()?.then(drainAll);

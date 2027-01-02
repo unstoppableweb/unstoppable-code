@@ -24,14 +24,6 @@ import {
   type MemoryTranscriptMessageProps,
 } from './memory-settings-slots';
 
-/*
- * Transcript display parts without the Markdown renderer, so loading
- * skeletons draw the same transcript without loading it. The loaded views
- * pass the Markdown message as the fallback; the skeletons pass
- * `PlainTranscriptMessage`.
- */
-
-/** One transcript message: its role, then its body. */
 export function TranscriptMessageFrame({
   role,
   children,
@@ -49,7 +41,6 @@ export function TranscriptMessageFrame({
   );
 }
 
-/** A message's text as one paragraph: what a loading skeleton measures. */
 export function PlainTranscriptMessage({
   message,
 }: MemoryTranscriptMessageProps): JSX.Element {
@@ -64,11 +55,6 @@ function normalize(text: string): string {
   return text.replace(/\s+/g, ' ').trim().toLowerCase();
 }
 
-/**
- * A fact's source transcript: its actor and time over its messages, with
- * the message holding the evidence highlighted and scrolled to. Messages
- * render through the host's `TranscriptMessage` slot, else `fallbackMessage`.
- */
 export function SourceTranscriptPanel({
   transcript,
   fallbackMessage,

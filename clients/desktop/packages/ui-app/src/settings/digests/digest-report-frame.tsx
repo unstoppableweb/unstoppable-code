@@ -25,18 +25,10 @@ const DIGEST_PROSE_CLASS =
 
 export interface DigestReportFrameProps {
   readonly digest: DigestReportData;
-  /** Builds member profile links in the Team list; `null` draws plain names. */
   readonly memberLinksOrgId: string | null;
-  /** Draws a markdown body inside the report's prose box. */
   readonly renderMarkdown: (markdown: string) => ReactNode;
 }
 
-/**
- * The digest report's layout: period header, headline metric strip, the
- * body's box and the Team list. `DigestReport` draws its bodies with the
- * shared `Markdown` renderer; the loading skeleton draws a sample body as
- * plain markup, so the eager loading frame never loads `Markdown`.
- */
 export function DigestReportFrame({
   digest,
   memberLinksOrgId,
@@ -77,12 +69,6 @@ export function DigestReportFrame({
             label={metric.label}
             testId={`digest-metric-${metric.key}`}
           >
-            {/*
-              Both branches format through pinned-locale helpers. A bare
-              `toLocaleString()` resolves from the server's locale during SSR
-              and the viewer's in the browser, which is both a hydration
-              mismatch and a reason two viewers can see one digest differently.
-            */}
             <div>
               {metric.value === null
                 ? '—'
@@ -90,13 +76,6 @@ export function DigestReportFrame({
                   ? formatUsdExact(metric.value)
                   : formatCountExact(metric.value)}
             </div>
-            {/*
-              More-is-better on every card, spend included: this report frames
-              the period as output, so `flex` (up = green) rather than the
-              usage dashboard's cost scheme. `requireComputablePercent` keeps a
-              card with no baseline chip-free instead of inventing a `New` or
-              `0%` signal.
-            */}
             {metric.value !== null && (
               <TrendIndicator
                 current={metric.value}
@@ -161,13 +140,6 @@ export function DigestReportFrame({
               >
                 Team
               </Heading>
-              {/*
-            Ranked by Impact score, the same ordering and the same numbers the
-            Statistics People tab shows — both read `computeUserLeaderboard`
-            over the same window. Usage stays as the secondary line because
-            this section only ever renders for viewers who already passed the
-            usage-stats gate.
-          */}
               <ol className="divide-y">
                 {contributors.rows.map((contributor) => (
                   <li
@@ -195,7 +167,7 @@ export function DigestReportFrame({
                     <span className="flex shrink-0 items-baseline gap-2">
                       {contributor.impactScore !== null && (
                         <span
-                          className="font-semibold fg-primary"
+                          className="font-medium fg-primary"
                           data-testid="digest-contributor-impact"
                         >
                           {formatImpactScore(contributor.impactScore)} impact

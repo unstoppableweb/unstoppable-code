@@ -31,7 +31,6 @@ export interface DesktopTranscriptReadPortDeps extends Pick<
   ): Promise<StandaloneOwner>;
 }
 
-/** Do not copy backend messages (which may include storage paths) into tool replies. */
 async function readOperation<T>(
   operation: () => Promise<T>,
   hasCursor = false,
@@ -76,7 +75,6 @@ async function readOperation<T>(
   }
 }
 
-/** Dispatcher-only transcript reads following workspace-scoped metadata authorization. */
 export function createDesktopTranscriptReadPort(
   deps: DesktopTranscriptReadPortDeps = desktopTranscriptReadPortDeps(),
 ): AgentTranscriptReadPort<CanopyInjectedToolRuntime> {
@@ -141,8 +139,6 @@ export function createDesktopTranscriptReadPort(
         const chat = await lookup.findChat(workspaceId, target.chatId, call);
         if (!chat || chat.workspaceId !== workspaceId || !chat.worktreeId)
           return notFound();
-        // A git chat lives in a listed live worktree; `archived` names that
-        // worktree's own archive index, which the scope read resolves.
         return {
           scope: {
             workspaceId,

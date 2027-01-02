@@ -7,27 +7,13 @@ import {
 } from './bytes';
 import { randomBytes, sha256, subtleCrypto } from './web-crypto';
 
-/**
- * A device's long-term identity: an Ed25519 key pair. The device ID is the
- * base64url of the first 16 bytes of SHA-256 over the raw public key, so a
- * pinned pairing record is self-certifying (same rule as the desktop).
- *
- * Private keys are non-extractable unless a host explicitly asks otherwise,
- * so a browser can persist the `CryptoKey` in IndexedDB without ever exposing
- * its bytes.
- */
 export interface DeviceIdentity {
   readonly deviceId: string;
-  /** Raw 32-byte public key, base64url without padding. */
   readonly publicKey: string;
   readonly privateKey: CryptoKey;
 }
 
 export interface IdentityKeyOptions {
-  /**
-   * Whether the private key may be exported later (hosted services seal it
-   * server-side). Defaults to false.
-   */
   extractable?: boolean;
 }
 
@@ -61,7 +47,6 @@ export async function deriveDeviceId(publicKey: string): Promise<string> {
   return encodeBase64Url(digest.subarray(0, 16));
 }
 
-/** Whether a peer's advertised public key matches its device ID. */
 export async function publicKeyMatchesDeviceId(
   publicKey: string,
   deviceId: string,
@@ -108,9 +93,6 @@ function jwkString(jwk: JsonWebKey, field: 'x' | 'd'): string {
   return value;
 }
 
-/**
- * Imports an Ed25519 private key JWK (`kty: OKP`, `crv: Ed25519`, `x`, `d`).
- */
 export async function importDeviceIdentityJwk(
   jwk: JsonWebKey,
   options: IdentityKeyOptions = {},
@@ -131,7 +113,6 @@ export async function importDeviceIdentityJwk(
       ['sign'],
     );
   } catch {
-    // Some runtimes check `x` against `d` here; others only at the probe below.
     throw new DeviceIdentityError(
       'Device private key does not match its public key.',
     );
@@ -141,13 +122,6 @@ export async function importDeviceIdentityJwk(
   return identity;
 }
 
-/**
- * Imports a PKCS#8 Ed25519 private key, the format the desktop exports.
- * WebCrypto cannot derive a public key from a non-extractable private key, so
- * the key is imported extractable once to read its public half and then
- * re-imported with the requested extractability; the transient key is
- * dropped.
- */
 export async function importDeviceIdentityPkcs8(
   pkcs8: Uint8Array,
   options: IdentityKeyOptions = {},
@@ -169,11 +143,6 @@ export async function importDeviceIdentityPkcs8(
   return importDeviceIdentityJwk(jwk, options);
 }
 
-/**
- * Rebuilds an identity from a stored private `CryptoKey` and its public key
- * (for example after reading both back from IndexedDB). Proves the pair
- * matches before returning.
- */
 export async function restoreDeviceIdentity(
   privateKey: CryptoKey,
   publicKey: string,
@@ -189,7 +158,6 @@ export async function restoreDeviceIdentity(
   return identity;
 }
 
-/** PKCS#8 bytes of an extractable identity, readable by the desktop import. */
 export async function exportDeviceIdentityPkcs8(
   identity: DeviceIdentity,
 ): Promise<Bytes> {
@@ -210,7 +178,6 @@ export async function signWithIdentity(
   );
 }
 
-/** Pure Ed25519 verification over a raw base64url public key. */
 export async function verifyEd25519(
   publicKey: string,
   message: Uint8Array,

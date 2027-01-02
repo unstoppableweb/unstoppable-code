@@ -3,7 +3,13 @@ export {
   resolveExistingAncestorPath,
   isPathCaseInsensitiveAt,
 } from '@canopy/desktop-shared/node/approvals/paths';
-import { basename, dirname, join } from 'node:path';
+import {
+  approvalProtectedFileWriteOriginals,
+  approvalProtectedFileWritePaths,
+  approvalProtectedWriteOnlyOriginals,
+  approvalProtectedWriteOnlyPaths,
+  type ApprovalStorageLocations,
+} from '@canopy/core-runtime/node/agent/approvals/protected-paths';
 import {
   PRODUCT_DEFAULT_APPROVAL_MODE,
   SENTINEL_CHAT_PROJECT_IDS,
@@ -40,38 +46,13 @@ import { isCoworkWorkspace } from '../lib/workspace-registry';
 import { resolveWorktreeTargetIds } from '../lib/resolve-worktree';
 import { getCodeReviewTargetSync } from '../lib/code-review-registry';
 import { resolveCoworkWorkspaceId } from '../lib/cowork-migration-map';
-import {
-  createPreferencesGenerationPath,
-  createPreferencesLastGoodPath,
-  preferencesBackupPathPattern,
-} from '../lib/preferences-file-paths';
-import {
-  getMigrationsFilePath,
-  getWorkspaceClaudeMdPath,
-  getWorkspaceDir,
-  preferencesReadPaths,
-} from '../lib/paths';
-import { operationLedgerProtectedEntries } from '../lib/operation-ledger-protected-paths';
-import { PREFERENCE_OUTBOX_FILE_NAME } from '../lib/preference-outbox';
-import {
-  createMigrationsLastGoodPath,
-  migrationsDamagedPathPattern,
-} from '../lib/migrations-file-paths';
-import { chatStateProtectedEntries } from '../lib/chat-state-protected-paths';
+import { getDataDir, getWorkspaceDir } from '../lib/paths';
 
-/**
- * Where an approval session reads its rules and roots from. Every approval
- * session and every view of a chat's effective policy reads them through
- * these functions, so the two apply the same rules.
- */
-
-/** A persisted rule tier; `unreadable` makes a session prompt for everything. */
 export interface ApprovalRuleTier {
   rules: ApprovalRule[];
   unreadable: boolean;
 }
 
-/** The workspace whose persisted approval rules govern a chat's session. */
 export function approvalPolicyWorkspaceId(chat: {
   projectId: string;
   worktreeId: string;
@@ -89,11 +70,6 @@ export function approvalPolicyWorkspaceId(chat: {
   return chat.projectId;
 }
 
-/**
- * The workspace tier: the user's approvals file, plus only the deny rules of
- * the repository's manifest. Repository-authored policy may only reduce
- * trust: manifest allows are not user acknowledgements.
- */
 export async function readWorkspaceApprovalRuleTier(
   workspaceId: string,
 ): Promise<ApprovalRuleTier> {
@@ -106,15 +82,11 @@ export async function readWorkspaceApprovalRuleTier(
       ...fileResult.file.rules,
       ...manifest.rules.filter((rule) => rule.behavior === 'deny'),
     ],
-    unreadable: fileResult.status === 'unreadable',
+    unreadable:
+      fileResult.status === 'unreadable' || manifest.status === 'unreadable',
   };
 }
 
-/**
- * The global tier, from the user's preferences. While they are unreadable,
- * the served last-good still contributes its deny rules: it is not authority
- * to allow, but a known deny must not soften into a prompt.
- */
 export async function readGlobalApprovalRuleTier(): Promise<ApprovalRuleTier> {
   const { value: tier, confirmed } = await readPreferencesApprovalAuthority(
     readPersistedGlobalApprovalRuleTier,
@@ -139,11 +111,6 @@ async function readPersistedGlobalApprovalRuleTier(): Promise<ApprovalRuleTier> 
   };
 }
 
-/**
- * While a preferences save is unconfirmed, either version of the rules may be
- * what survives a crash: an allow applies only when both hold it, and a deny
- * applies when either does.
- */
 function withConfirmedAllows(
   tier: ApprovalRuleTier,
   confirmed: readonly ApprovalRule[],
@@ -162,150 +129,48 @@ function withConfirmedAllows(
   return { rules, unreadable: tier.unreadable };
 }
 
-/**
- * The approval policy files a governed agent must never silently modify:
- * the rule files, the preferences copies recovery restores or keeps, the
- * generation record that decides whether recovery may restore last-good, and
- * the migrations ledger and its recovery copies, whose loss re-runs
- * approval-mode migrations. Preferences backups and kept damaged ledgers are
- * file-rule globs, since recovery names each one when it creates it.
- *
- * Also the preferences owner records, since a junk or foreign one refuses
- * every preferences save, and the preferences backups and the restore
- * folders beside them, whose files sit one level down (CAN-7924). Their
- * folders, and `storage-records` and `backups`, count as files: a file there
- * makes the records unreadable, and moving one away loses them.
- *
- * Also the preference outbox beside the document, whose drain sends each
- * queued save on the route it stores, owner writes included (CAN-8593).
- */
+function approvalStorageOf(workspaceId: string): ApprovalStorageLocations {
+  return {
+    dataRoot: getDataDir(),
+    approvalsFile: getWorkspaceApprovalsFilePath(workspaceId),
+    workspaceDir: getWorkspaceDir(workspaceId),
+  };
+}
+
 export async function protectedApprovalFileWritePaths(
   workspaceId: string,
   basePath: string,
 ): Promise<string[]> {
-  const preferencesPath = preferencesReadPaths.document();
-  const ownerRecords = preferencesReadPaths.ownerRecords();
-  const backups = preferencesReadPaths.backups();
-  const backupPattern = preferencesBackupPathPattern(preferencesPath);
-  const migrationsPath = getMigrationsFilePath();
-  const chatState = await chatStateProtectedEntries();
-  const paths = await Promise.all([
-    ...protectedApprovalFileWriteOriginals(workspaceId).map((path) =>
-      protectedNamePath(path, basePath),
-    ),
-    // The folder, not the glob: a file literally named like the glob must not
-    // redirect the pattern through a symlink.
-    ...[backupPattern, migrationsDamagedPathPattern(migrationsPath)].map(
-      (pattern) =>
-        resolveExistingAncestorPath(dirname(pattern), basePath).then(
-          (folder) =>
-            folder === undefined ? undefined : join(folder, basename(pattern)),
-        ),
-    ),
-    ...[
-      { folder: ownerRecords, glob: ['*'] },
-      { folder: backups, glob: ['*'] },
-      { folder: backups, glob: ['*', '*'] },
-      // An entry matches only paths exactly as deep, so each depth is listed.
-      { folder: dirname(ownerRecords), glob: ['*'] },
-      { folder: dirname(ownerRecords), glob: ['*', '*'] },
-      { folder: dirname(backups), glob: ['*'] },
-      { folder: dirname(backups), glob: ['*', '*'] },
-      ...operationLedgerProtectedEntries(),
-      ...chatState,
-      { folder: dirname(backups), glob: ['*', '*', '*'] },
-      { folder: dirname(backups), glob: ['*', '*', '*', '*'] },
-      { folder: dirname(backups), glob: ['*', '*', '*', '*', '*'] },
-    ].map(({ folder, glob }) =>
-      resolveExistingAncestorPath(folder, basePath).then((resolved) =>
-        resolved === undefined ? undefined : join(resolved, ...glob),
-      ),
-    ),
-  ]);
-  return Array.from(
-    new Set(paths.filter((path): path is string => path !== undefined)),
+  return approvalProtectedFileWritePaths(
+    approvalStorageOf(workspaceId),
+    basePath,
+    resolveExistingAncestorPath,
   );
 }
 
-/**
- * The workspace's own `CLAUDE.md` and its `AGENTS.md` alias, which the app
- * saves under its own lock and ownership check (CAN-4735): an agent asks
- * before writing them, but reads and searches them freely. Each is named
- * under its resolved folder, which a save keeps when it replaces a link. A
- * repository's `CLAUDE.md` is another path and stays unprotected.
- */
 export async function protectedApprovalWriteOnlyPaths(
   workspaceId: string,
   basePath: string,
 ): Promise<string[]> {
-  const paths = await Promise.all(
-    protectedApprovalWriteOnlyOriginals(workspaceId).map((path) =>
-      protectedNamePath(path, basePath),
-    ),
-  );
-  return Array.from(
-    new Set(paths.filter((path): path is string => path !== undefined)),
+  return approvalProtectedWriteOnlyPaths(
+    approvalStorageOf(workspaceId),
+    basePath,
+    resolveExistingAncestorPath,
   );
 }
 
-/**
- * The protected approval policy files by their own paths, which the approval
- * session follows on every check (CAN-8920): where each points now, and its
- * name under the folder it sits in now, so a link at the file or at a parent
- * folder can be made or pointed elsewhere mid-session.
- */
 export function protectedApprovalFileWriteOriginals(
   workspaceId: string,
 ): string[] {
-  const preferencesPath = preferencesReadPaths.document();
-  const ownerRecords = preferencesReadPaths.ownerRecords();
-  const backups = preferencesReadPaths.backups();
-  const migrationsPath = getMigrationsFilePath();
-  return [
-    getWorkspaceApprovalsFilePath(workspaceId),
-    preferencesPath,
-    createPreferencesLastGoodPath(preferencesPath),
-    createPreferencesGenerationPath(preferencesPath),
-    join(dirname(preferencesPath), PREFERENCE_OUTBOX_FILE_NAME),
-    migrationsPath,
-    createMigrationsLastGoodPath(migrationsPath),
-    dirname(ownerRecords),
-    ownerRecords,
-    dirname(backups),
-    backups,
-  ];
+  return approvalProtectedFileWriteOriginals(approvalStorageOf(workspaceId));
 }
 
-/** The workspace's `CLAUDE.md` and `AGENTS.md` by their own paths, as above. */
 export function protectedApprovalWriteOnlyOriginals(
   workspaceId: string,
 ): string[] {
-  return [
-    getWorkspaceClaudeMdPath(workspaceId),
-    join(getWorkspaceDir(workspaceId), 'AGENTS.md'),
-  ];
+  return approvalProtectedWriteOnlyOriginals(approvalStorageOf(workspaceId));
 }
 
-/**
- * A protected file by its name in its folder as resolved at the session's
- * start. It stays protected for the session, since a running provider reads
- * the workspace's `CLAUDE.md` from the folder it was started in; the approval
- * session adds where it points whenever it is a link (CAN-8920).
- */
-function protectedNamePath(
-  path: string,
-  basePath: string,
-): Promise<string | undefined> {
-  return resolveExistingAncestorPath(dirname(path), basePath).then((folder) =>
-    folder === undefined ? undefined : join(folder, basename(path)),
-  );
-}
-
-/*
- * Electron main's approval mode resolution and surface-default write barriers
- * (CAN-3166). Hosted beside approval rule sources so main's bundle stays flat;
- * `../lib/approval-mode-resolution` re-exports these for every importer.
- */
 export {
   PRODUCT_DEFAULT_APPROVAL_MODE,
   UNRESOLVABLE_TARGET_APPROVAL_MODE,
@@ -322,11 +187,6 @@ const pendingApprovalDefaultWrites = new Map<
   Set<Promise<void>>
 >();
 
-/**
- * Registers a surface-default write before it waits for the serialized
- * preferences queue. Resolved-default reads wait for these barriers so they
- * cannot permanently stamp the previous disk value onto a newly created tab.
- */
 export function beginPendingApprovalDefaultWrite(
   surface: keyof ApprovalDefaults,
 ): () => void {
@@ -359,7 +219,6 @@ export interface ApprovalPreferencesRead {
   defaults: ApprovalDefaults;
 }
 
-/** Drains same-surface writes, including writes registered while waiting. */
 export function waitForPendingApprovalDefaultWrites(
   surface: keyof ApprovalDefaults,
 ): Promise<void> {
@@ -372,14 +231,6 @@ export function waitForPendingApprovalDefaultWrites(
   );
 }
 
-/**
- * Drains every same-surface write that joins before the committed read starts.
- * The defaults are derived as soon as that read completes so acknowledging a
- * recovery notification cannot retroactively make a degraded result trusted.
- * Only the defaults fail closed; launch settings keep the served last-good.
- * After an unconfirmed preferences save, each default is the less permissive
- * of the file's and the last confirmed one.
- */
 export function readApprovalPreferencesForSurface(
   surface: ApprovalSurface,
 ): Promise<ApprovalPreferencesRead> {
@@ -425,11 +276,6 @@ export async function resolveApprovalDefaultForWorkspace(
   });
 }
 
-/**
- * Resolves a main-process-owned chat's effective mode from the same persisted
- * sources used by the renderer. Portal sends have no renderer available to
- * pre-resolve and stamp this value onto a newly created tab.
- */
 export async function resolvePersistedApprovalMode(
   projectId: string,
   worktreeId: string,
@@ -440,19 +286,11 @@ export async function resolvePersistedApprovalMode(
   }
   const target = resolveWorktreeTargetIds(projectId, worktreeId);
   if (!target) {
-    // A read failure, not a user default: stay fail-closed.
     return UNRESOLVABLE_TARGET_APPROVAL_MODE;
   }
   return resolveApprovalDefaultForWorkspace(target.projectId);
 }
 
-/**
- * Maps a chat's `(projectId, worktreeId)` pair onto the workspace id that owns
- * its approval settings, collapsing the code-review and legacy cowork
- * sentinels onto their real workspace. Returns `undefined` when the sentinel
- * cannot be resolved, and always for a legacy plan chat, so callers fail
- * closed rather than writing or reading approval state against a sentinel id.
- */
 export function resolveApprovalProjectId(
   projectId: string,
   worktreeId?: string,
@@ -466,7 +304,6 @@ export function resolveApprovalProjectId(
   return resolveWorktreeTargetIds(projectId, worktreeId)?.projectId;
 }
 
-/** Classifies a chat's owning project/workspace id into an `ApprovalSurface`. */
 export function surfaceForChat(projectId: string): ApprovalSurface {
   return classifyApprovalSurface(projectId, isCoworkWorkspace);
 }

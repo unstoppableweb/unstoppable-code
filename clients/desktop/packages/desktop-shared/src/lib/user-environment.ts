@@ -1,18 +1,3 @@
-// ---------------------------------------------------------------------------
-// Shared helpers for user-configured environment variables.
-//
-// Consumed by:
-//   - the renderer's top-level Environments page, workspace Environment tabs,
-//     and shared variable editors (load/save, bulk<->key-value conversion,
-//     validation),
-//   - the main-process environment-config IPC handler (normalization on
-//     read/write),
-//   - pipelines/config-paths.ts where `getEnhancedEnv()` merges the user
-//     values into the env handed to every spawned subprocess.
-//
-// Functions are pure and have no Node/Electron/React dependencies.
-// ---------------------------------------------------------------------------
-
 import type {
   DefaultEnvironmentKind,
   EnvironmentConfigData,
@@ -21,7 +6,6 @@ import type {
   EnvironmentValue,
   UserEnvironmentData,
   UserEnvironmentEntry,
-  UserEnvironmentUiMode,
 } from '@canopy/execution-engine/types/user-environment';
 import { BRAND } from '@canopy/brand/current';
 import {
@@ -37,11 +21,8 @@ import {
   isReservedUserEnvironmentKey,
   isValidUserEnvironmentKey,
   normalizeEnvironmentConfig as normalizeEnvironmentConfigNamed,
-  normalizeUserEnvironmentEntries,
 } from '@canopy/core-runtime/user-environment';
 
-// The config normalization and resolver chain moved to core-runtime
-// (CAN-10295) so the daemon shares it; importers keep this path.
 export {
   DEFAULT_ENVIRONMENT_ID_SET,
   DEFAULT_ENVIRONMENT_IDS,
@@ -71,10 +52,6 @@ const PARENT_ENVIRONMENT_DELETE_MESSAGE =
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
-
-function isUiMode(value: unknown): value is UserEnvironmentUiMode {
-  return value === 'key-value' || value === 'bulk';
 }
 
 export function createDefaultEnvironmentConfig(
@@ -157,18 +134,6 @@ function stripSurroundingQuotes(value: string): string {
   return value;
 }
 
-/**
- * Parse a bulk `KEY=VALUE` text block into structured entries.
- *
- * - Blank lines and lines starting with `#` (after optional whitespace) are
- *   ignored.
- * - Leading `export ` is stripped so users can paste shell-style snippets.
- * - Values may be wrapped in matching single or double quotes; quotes are
- *   removed and inner content is taken verbatim (no escape sequence handling).
- * - Lines without `=` or with an invalid key are dropped (no exceptions).
- *
- * Duplicate keys: last occurrence wins.
- */
 export function parseBulkEnvironment(text: string): UserEnvironmentEntry[] {
   const lines = text.split(/\r?\n/);
   const byKey = new Map<string, string>();
@@ -204,58 +169,10 @@ export function parseBulkEnvironment(text: string): UserEnvironmentEntry[] {
   return entries;
 }
 
-/** Serialize structured entries back to a bulk `KEY=VALUE` text block. */
 export function serializeBulkEnvironment(
   entries: ReadonlyArray<UserEnvironmentEntry>,
 ): string {
   return entries.map((entry) => `${entry.key}=${entry.value}`).join('\n');
-}
-
-/**
- * Normalize an unknown shape (parsed JSON from disk, or partial input from an
- * IPC caller) into a valid `UserEnvironmentData` object. Invalid fields fall
- * back to defaults; this function never throws.
- */
-export function normalizeUserEnvironment(value: unknown): UserEnvironmentData {
-  if (!isRecord(value)) {
-    return {
-      uiMode: DEFAULT_USER_ENVIRONMENT.uiMode,
-      variables: [],
-    };
-  }
-
-  const uiMode = isUiMode(value.uiMode)
-    ? value.uiMode
-    : DEFAULT_USER_ENVIRONMENT.uiMode;
-
-  const rawVariables = Array.isArray(value.variables) ? value.variables : [];
-  const variables = normalizeUserEnvironmentEntries(
-    rawVariables.filter(isRecord).map((entry) => ({
-      key: entry.key,
-      value: entry.value,
-      secret: entry.secret,
-    })),
-  );
-
-  return { uiMode, variables };
-}
-
-/**
- * Project the user's variables into a plain `Record<string, string>` ready to
- * be merged into `process.env`. Reserved keys (e.g. PATH) are dropped so they
- * cannot silently break Canopy's bundled-bin PATH handling.
- */
-export function toAppliedUserEnvironment<V extends EnvironmentValue>(
-  entries: ReadonlyArray<UserEnvironmentEntry<V>>,
-): Record<string, V> {
-  const applied: Record<string, V> = {};
-  for (const entry of entries) {
-    if (isReservedUserEnvironmentKey(entry.key)) {
-      continue;
-    }
-    applied[entry.key] = entry.value;
-  }
-  return applied;
 }
 
 export function validateEnvironmentConfig<V extends EnvironmentValue>(

@@ -1,11 +1,10 @@
 #!/usr/bin/env node
-// Scans built branded artifacts for externally visible legacy Canopy names.
-// Usage: node scripts/brand/audit-external-branding.mjs [--brand <id>] [--dist <path>] [--repo-root <path>]
 
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { basename, dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { loadBrand } from './load-brand.mjs';
+import { RETIRED_DICTATION_HELPER_FILES } from '../lib/retired-dictation-helper.mjs';
 
 const defaultRoot = resolve(
   dirname(fileURLToPath(import.meta.url)),
@@ -70,22 +69,21 @@ const forbiddenExact = [
   'canopy-dictate',
   'X-Canopy-Integration-Token',
 ];
+const retiredCanopyDictationExclusions = RETIRED_DICTATION_HELPER_FILES.filter(
+  (name) => name.includes('canopy-dictate'),
+).flatMap((name) => [`"!${name}"`, `"!${name}.partial"`]);
 const allowsLegacyCanopyEnvPrefix =
   Array.isArray(brand.environment?.prefixes) &&
   brand.environment.prefixes.includes('CANOPY');
 
 function reviewedAllowlistEntries() {
   return [
-    {
-      token: 'canopy-dictate',
+    ...['canopy-dictate', 'canopy'].map((token) => ({
+      token,
       fileSuffix: 'electron-builder.json',
-      snippets: [
-        '"!canopy-dictate"',
-        '"!canopy-dictate.exe"',
-        '"!.canopy-dictate-version"',
-      ],
-      reason: 'Electron Builder excludes the legacy dictation helper name.',
-    },
+      snippets: retiredCanopyDictationExclusions,
+      reason: 'Electron Builder excludes the retired dictation helper names.',
+    })),
     {
       token: 'mcp__canopy__',
       filePrefix: 'out/renderer/',
@@ -170,8 +168,6 @@ function reviewedAllowlistEntries() {
         'settings-tab-canopy',
         'source-icon-canopy',
         'TOOLTIP_CANOPY',
-        'legacy Canopy-native chat',
-        "treated as `'canopy'` by callers",
         '"canopy"',
       ],
       reason:
@@ -241,9 +237,6 @@ function reviewedAllowlistEntries() {
         'getCanonicalCanopyToolKey',
         'getCanopyInjectedAliases',
         'prevCanopyJsonHash',
-        'Canopy-native',
-        'Canopy-injected name',
-        'Canopy injected tools',
         'InvalidCanopyJsonError',
         'HISTORICAL_CANOPY_NAMES',
       ],
@@ -275,14 +268,7 @@ function isIgnoredReleaseStagingFile(relativeFile) {
   if (!relativeFile.startsWith('.cache/bin/')) {
     return false;
   }
-  if (brand.dictation.binaryName === 'canopy-dictate') {
-    return false;
-  }
-  return new Set([
-    'canopy-dictate',
-    'canopy-dictate.exe',
-    '.canopy-dictate-version',
-  ]).has(basename(relativeFile));
+  return RETIRED_DICTATION_HELPER_FILES.includes(basename(relativeFile));
 }
 
 function isReviewedAllowedOccurrence(relativeFile, content, index, token) {

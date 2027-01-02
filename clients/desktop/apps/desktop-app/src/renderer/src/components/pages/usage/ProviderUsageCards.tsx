@@ -1,8 +1,12 @@
 import { AntigravityAccountCard, OpenCodeAccountCard } from '@canopy/ui-shared';
-/* eslint-disable react-refresh/only-export-components -- exports the shared
-   provider-selection helpers (reused by the Usage panel) alongside the card
-   components; splitting them would fragment a single cohesive display module. */
-import { type JSX, useCallback, useEffect, useRef, useState } from 'react';
+import {
+  type ComponentProps,
+  type JSX,
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+} from 'react';
 import { CODE_REVIEW_CHAT_PROJECT_ID } from '@canopy/desktop-shared/types';
 import type {
   AgentUsageOverview,
@@ -54,24 +58,15 @@ import { ChatMessageList } from '@/components/chat/ChatMessageList';
 import { installTranscriptPage } from '@/stores/chat/transcript-pages';
 import { WorkspaceAccessContext } from '@/lib/workspace-access';
 import { buildSubCards } from './usage-sub-cards';
+import { useCopilotUsageRepair } from '@/hooks/useCopilotUsageRepair';
 import { UsageErrorNotice, resolveUsageErrorInfo } from './UsageErrorNotice';
 import { AccountProxyUsageSection } from './AccountProxyUsageSection';
 import { useProviderAccountSource } from '@/stores/accountProxyStore';
-
-type UsageLoginProvider = Extract<AgentProviderType, 'claude' | 'codex'>;
-type LoginProviderUsageSummary = ProviderUsageSummary & {
-  provider: UsageLoginProvider;
-};
-
-export type UsageAccountProvider =
-  | UsageLoginProvider
-  | 'cursor'
-  | 'copilot'
-  | 'opencode';
-export type AccountProviderUsageSummary =
-  | LoginProviderUsageSummary
-  | (ProviderUsageSummary & { provider: 'cursor' })
-  | (ProviderUsageSummary & { provider: 'copilot' });
+import {
+  selectAccountProviderUsageSummaries,
+  type AccountProviderUsageSummary,
+  type LoginProviderUsageSummary,
+} from './account-provider-usage';
 
 interface ProviderUsageCardsProps {
   nowMs: number;
@@ -100,8 +95,6 @@ function ProviderAccountRow({
   const authStatus =
     provider.provider === 'claude' ? claudeStatus : codexStatus;
 
-  // Use the provider snapshot while the live probe is loading, then let the
-  // fresher probe win so an out-of-band logout cannot leave stale account UI.
   const snapshotAuthenticated = provider.authState === 'authenticated';
   const authenticated =
     authStatus === null ? snapshotAuthenticated : authStatus.authenticated;
@@ -153,11 +146,26 @@ function ProviderAccountRow({
   );
 }
 
+function CopilotUsageErrorNotice(
+  props: ComponentProps<typeof UsageErrorNotice>,
+): JSX.Element {
+  const { message, action, dialog } = useCopilotUsageRepair(true);
+  return (
+    <>
+      <UsageErrorNotice
+        {...props}
+        info={message === undefined ? props.info : { ...props.info, message }}
+        {...(action ? { action } : {})}
+      />
+      {dialog}
+    </>
+  );
+}
+
 interface ManagedAccountRowProps {
   provider: ProviderUsageSummary & { provider: 'cursor' | 'copilot' };
 }
 
-/** Managed harness accounts use their existing connection settings. */
 function ManagedAccountRow({ provider }: ManagedAccountRowProps): JSX.Element {
   const openSettings = useNavigationStore((state) => state.openSettings);
   const accountLabel =
@@ -212,7 +220,6 @@ function toWaitingSession({
   };
 }
 
-/** The retired review host has no live destination; its exact chat is still readable. */
 function RetainedReviewChatDialog({
   session,
   onClose,
@@ -332,7 +339,6 @@ function RetainedReviewChatDialog({
   );
 }
 
-/** Navigate to a waiting session. Only navigates: never resumes or schedules. */
 function openUsageLimitedSession({
   session,
   workspaceId,
@@ -359,16 +365,6 @@ function openUsageLimitedSession({
   });
 }
 
-/**
- * Sessions (chats and pipelines) waiting on this provider's usage limit.
- * Shown only while a rate-limit window is confirmed still at 100% (a window
- * whose reset time has passed is stale, not blocking): it says how many are
- * waiting, the expected reset when every blocking window reports one, and
- * navigates to each session. Once nothing blocks, the surface's one
- * interrupted-sessions notice offers the resume instead. The account-proxy
- * group passes the native `rateLimits`, so eligibility matches the native
- * group rather than the proxy's display windows.
- */
 function UsageLimitedSessionsSection({
   provider,
   nowMs,
@@ -376,7 +372,6 @@ function UsageLimitedSessionsSection({
 }: {
   provider: LoginProviderUsageSummary;
   nowMs: number;
-  /** In its own row box, for a group whose rows the host does not supply. */
   boxed?: boolean;
 }): JSX.Element | null {
   const { sessions, status } = useUsageLimitedSessions(
@@ -445,28 +440,9 @@ function UsageLimitedSessionsSection({
   );
 }
 
-function isAccountProviderUsageSummary(
-  provider: ProviderUsageSummary,
-): provider is AccountProviderUsageSummary {
-  return (
-    provider.provider === 'claude' ||
-    provider.provider === 'codex' ||
-    provider.provider === 'cursor' ||
-    provider.provider === 'copilot'
-  );
-}
-
-/** Account-usage summaries in wire order. */
-export function selectAccountProviderUsageSummaries(
-  usage: AgentUsageOverview,
-): AccountProviderUsageSummary[] {
-  return usage.providers.filter(isAccountProviderUsageSummary);
-}
-
 interface ProviderUsageCardProps {
   provider: AccountProviderUsageSummary;
   nowMs: number;
-  /** Retained snapshots for OTHER accounts of this provider. */
   snapshots: AgentUsageOverview['accountSnapshots'];
   refreshingProviders: Set<AgentProviderType>;
   refreshProviderUsage: (provider: AgentProviderType) => Promise<void>;
@@ -475,13 +451,6 @@ interface ProviderUsageCardProps {
   ) => Promise<AgentUsageOverview>;
 }
 
-/**
- * One provider's usage group: its name and plan as the heading, a row per
- * limit window, then the account as the last row, with retained snapshots
- * of other accounts and any error under it. Shared by the standalone Usage
- * page (via {@link ProviderUsageCards}) and the Usage panel, so both
- * surfaces render identical content. The surface owns refresh.
- */
 export function ProviderUsageCard({
   provider,
   nowMs,
@@ -528,7 +497,6 @@ export function ProviderUsageCard({
   );
 }
 
-/** The user's own sign-in on this device: its limits, account, and errors. */
 function ProviderUsageDetails({
   provider,
   providerLabel,
@@ -540,6 +508,10 @@ function ProviderUsageDetails({
 }: ProviderUsageCardProps & { providerLabel: string }): JSX.Element {
   const subCards = buildSubCards(provider.provider, provider.rateLimits);
   const errorInfo = resolveUsageErrorInfo(provider.errorInfo, provider.error);
+  const ErrorNotice =
+    provider.provider === 'copilot'
+      ? CopilotUsageErrorNotice
+      : UsageErrorNotice;
   return (
     <UsageProviderGroup
       title={providerLabel}
@@ -555,8 +527,6 @@ function ProviderUsageDetails({
       nowMs={nowMs}
       rows={
         <>
-          {/* The error notice below already explains why no live data is
-              available, so this row only renders for the error-free case. */}
           {subCards.length === 0 && !errorInfo ? (
             <UsageRow
               title="Limits"
@@ -586,7 +556,7 @@ function ProviderUsageDetails({
             nowMs={nowMs}
           />
           {errorInfo && (
-            <UsageErrorNotice
+            <ErrorNotice
               label={providerLabel}
               testIdPrefix={`usage-provider-${provider.provider}`}
               info={errorInfo}
@@ -632,7 +602,6 @@ export function ProviderUsageCards({
   );
 }
 
-/** Host gate around the shared Antigravity plan group. */
 export function AntigravityUsageSection({
   usage,
 }: {
@@ -642,7 +611,6 @@ export function AntigravityUsageSection({
   return <AntigravityAccountCard snapshot={usage.antigravityAccount} />;
 }
 
-/** Host gate around the shared OpenCode account group. */
 export function OpenCodeUsageSection({
   usage,
 }: {

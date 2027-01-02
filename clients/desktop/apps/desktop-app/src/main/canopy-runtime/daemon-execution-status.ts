@@ -5,59 +5,38 @@ import {
 } from '@canopy/core-client';
 import { hostPlatformOperatingSystem } from '@canopy/core-platform';
 import type { PlatformOperatingSystem } from '@canopy/core-runtime';
-import type {
-  CoreExecutionStatus,
-  CoreExecutionStatusEventsItem,
-  CoreExecutionStatusGetResult,
+import {
+  CORE_EXECUTION_CHAT_TURNS_REVISION,
+  type CoreExecutionStatus,
+  type CoreExecutionStatusEventsItem,
+  type CoreExecutionStatusGetResult,
 } from '@canopy/protocol/canopy-core';
 import type { ElectronDaemonSession } from './electron-daemon-connection';
 import type { ElectronDaemonClient } from './electron-daemon-host';
 
-/*
- * The daemon's execution status for Electron main's resource monitor and
- * desktop dispatcher (CAN-5690, CAN-9907 R208). It rides the daemon sessions
- * Electron main's migrated consumers already hold and never opens, leases or
- * starts one, so it never keeps a daemon alive. While a session is live it
- * follows `core.execution.status.events` on that connection and serves
- * on-demand `core.execution.status.get` reads on macOS, Linux, and Windows.
- * A daemon that does not serve the stream or query (an older build, or one
- * without execution hosts) refuses it, and that connection is not asked again;
- * neither is one whose stream ended. With no session or status the status is
- * null and the monitor reports Electron main's accounting alone. A dropped
- * connection moves to another observed session at once; the resource monitor
- * asks again at each of its samples, so a session whose lease reconnects is
- * followed once it is live.
- */
-
 const STATUS_GET = 'core.execution.status.get';
 const STATUS_EVENTS = 'core.execution.status.events';
 
-/**
- * Platforms where Electron main routes on-demand `core.execution.status.get`
- * reads to an observed live `core-daemon` session (CAN-9907 R208).
- */
 export const DAEMON_EXECUTION_STATUS_READ_PLATFORMS: Readonly<
   Record<PlatformOperatingSystem, boolean>
 > = { darwin: true, linux: true, win32: true };
 
-/**
- * Bound on an on-demand `core.execution.status.get` query so a stalled daemon
- * never hangs `resource-monitor:get-snapshot` or dispatcher reads.
- */
 export const DAEMON_EXECUTION_STATUS_READ_TIMEOUT_MS = 2_000;
 
-/** The stream and query the source calls on a daemon session's connection. */
 interface StatusClient {
   readonly signal: AbortSignal;
-  readonly manifest?: Pick<ElectronDaemonClient['manifest'], 'has'>;
+  readonly manifest?: Pick<
+    ElectronDaemonClient['manifest'],
+    'has' | 'schemaRevisions'
+  >;
   query(
     name: typeof STATUS_GET,
-    params: Record<string, never>,
+    params: { chatTurns?: true },
     options?: CanopyClientQueryOptions,
   ): Promise<CoreExecutionStatusGetResult>;
   openStream(
     name: typeof STATUS_EVENTS,
-    params: { cursor: null },
+    params: { cursor: null; chatTurns?: true },
   ): Promise<
     Pick<
       CanopyClientStreamHandle<CoreExecutionStatusEventsItem, unknown>,
@@ -77,37 +56,25 @@ export type DaemonExecutionStatusListener = (
   status: CoreExecutionStatus | null,
 ) => void;
 
-export interface DaemonExecutionStatusSourceOptions {
-  /** The host's platform; defaults to this host's. */
-  readonly platform?: PlatformOperatingSystem | null;
-  /** Platforms where `core.execution.status.get` reads route to the daemon. */
-  readonly platforms?: Readonly<Record<PlatformOperatingSystem, boolean>>;
-  /** Bound on each `core.execution.status.get` read in milliseconds. */
-  readonly readTimeoutMs?: number;
-}
-
 export interface DaemonExecutionStatusSource {
-  /** Notes a live session; never opens one. */
   observe(session: DaemonExecutionStatusSession): void;
-  /**
-   * Follows an observed session again once it is live, such as after its
-   * lease adopted a replacement connection. Reads only local state.
-   */
   reattach(): void;
-  /** The daemon's last status while its stream is open or read, otherwise null. */
   current(): CoreExecutionStatus | null;
-  /**
-   * Reads a fresh `core.execution.status.get` status from an observed live
-   * daemon session without ever opening, leasing, or starting one. Updates
-   * `current()` and notifies subscribers on success; returns the last known
-   * status (or null) without throwing when no session can answer.
-   */
   read(options?: {
     readonly signal?: AbortSignal;
   }): Promise<CoreExecutionStatus | null>;
   subscribe(listener: DaemonExecutionStatusListener): () => void;
   close(): void;
 }
+
+const asksForChatTurns = (
+  { manifest }: Pick<StatusClient, 'manifest'>,
+  name: typeof STATUS_GET | typeof STATUS_EVENTS,
+): { readonly chatTurns?: true } =>
+  (manifest?.schemaRevisions?.get(name) ?? 1) >=
+  CORE_EXECUTION_CHAT_TURNS_REVISION
+    ? { chatTurns: true }
+    : {};
 
 function hostPlatform(): PlatformOperatingSystem | null {
   try {
@@ -151,20 +118,14 @@ function waitForInFlightRead(
   });
 }
 
-export function createDaemonExecutionStatusSource(
-  options: DaemonExecutionStatusSourceOptions = {},
-): DaemonExecutionStatusSource {
-  const platform =
-    options.platform === undefined ? hostPlatform() : options.platform;
-  const platforms = options.platforms ?? DAEMON_EXECUTION_STATUS_READ_PLATFORMS;
-  const readSelected = platform !== null && platforms[platform] === true;
-  const readTimeoutMs =
-    options.readTimeoutMs ?? DAEMON_EXECUTION_STATUS_READ_TIMEOUT_MS;
+export function createDaemonExecutionStatusSource(): DaemonExecutionStatusSource {
+  const platform = hostPlatform();
+  const readSelected =
+    platform !== null &&
+    DAEMON_EXECUTION_STATUS_READ_PLATFORMS[platform] === true;
   const sessions = new Set<DaemonExecutionStatusSession>();
   const listeners = new Set<DaemonExecutionStatusListener>();
-  // Connections whose daemon refused or ended the stream.
   const settled = new WeakSet<StatusClient>();
-  // Connections whose daemon lacks or refused core.execution.status.get.
   const readSettled = new WeakSet<StatusClient>();
   let attached: {
     session: DaemonExecutionStatusSession;
@@ -189,13 +150,10 @@ export function createDaemonExecutionStatusSource(
     for (const listener of Array.from(listeners)) {
       try {
         listener(next);
-      } catch {
-        // A failing listener never stops delivery to the others.
-      }
+      } catch {}
     }
   };
 
-  /** Whether a session currently holds an active lease; forgets ended ones. */
   const isSessionLeaseActive = (
     session: DaemonExecutionStatusSession,
   ): boolean => {
@@ -212,7 +170,6 @@ export function createDaemonExecutionStatusSource(
     }
   };
 
-  /** Reads the session's current client, forgetting an ended session on throw. */
   const currentSessionClient = (
     session: DaemonExecutionStatusSession,
   ): StatusClient | null => {
@@ -224,7 +181,6 @@ export function createDaemonExecutionStatusSource(
     }
   };
 
-  /** The session's live connection, or null; forgets an ended session. */
   const liveClient = (
     session: DaemonExecutionStatusSession,
   ): StatusClient | null => {
@@ -234,10 +190,6 @@ export function createDaemonExecutionStatusSource(
     return client.signal.aborted || settled.has(client) ? null : client;
   };
 
-  /**
-   * Drops the stream on `client` and removes its listeners. Never opens a
-   * stream itself; callers that should follow another session call ensure().
-   */
   const detach = (client: StatusClient): boolean => {
     if (attached?.client !== client) return false;
     const current = attached;
@@ -252,53 +204,55 @@ export function createDaemonExecutionStatusSource(
     client: StatusClient,
   ): void => {
     opening = client;
-    void client.openStream(STATUS_EVENTS, { cursor: null }).then(
-      (handle) => {
-        opening = null;
-        if (closed || client.signal.aborted || attached) {
-          handle.close();
-          if (!closed) ensure();
-          return;
-        }
-        // A dropped connection ends the stream without an end frame.
-        const lost = (): void => {
-          if (detach(client)) ensure();
-        };
-        client.signal.addEventListener('abort', lost, { once: true });
-        let unsubscribe = (): void => undefined;
-        attached = {
-          session,
-          client,
-          close: (): void => {
-            client.signal.removeEventListener('abort', lost);
-            unsubscribe();
+    void client
+      .openStream(STATUS_EVENTS, {
+        cursor: null,
+        ...asksForChatTurns(client, STATUS_EVENTS),
+      })
+      .then(
+        (handle) => {
+          opening = null;
+          if (closed || client.signal.aborted || attached) {
             handle.close();
-          },
-        };
-        unsubscribe = handle.onFrame((frame) => {
-          if (attached?.client !== client) return;
-          // The end frame settles this connection even while its lease is
-          // reconnecting or replaced, so subscribers see the stream end once.
-          if (frame.kind !== 'item') {
-            settled.add(client);
+            if (!closed) ensure();
+            return;
+          }
+          const lost = (): void => {
             if (detach(client)) ensure();
-            return;
-          }
-          if (
-            !isSessionLeaseActive(session) ||
-            currentSessionClient(session) !== client
-          ) {
-            return;
-          }
-          publish(frame.item.status);
-        });
-      },
-      () => {
-        opening = null;
-        if (!client.signal.aborted) settled.add(client);
-        ensure();
-      },
-    );
+          };
+          client.signal.addEventListener('abort', lost, { once: true });
+          let unsubscribe = (): void => undefined;
+          attached = {
+            session,
+            client,
+            close: (): void => {
+              client.signal.removeEventListener('abort', lost);
+              unsubscribe();
+              handle.close();
+            },
+          };
+          unsubscribe = handle.onFrame((frame) => {
+            if (attached?.client !== client) return;
+            if (frame.kind !== 'item') {
+              settled.add(client);
+              if (detach(client)) ensure();
+              return;
+            }
+            if (
+              !isSessionLeaseActive(session) ||
+              currentSessionClient(session) !== client
+            ) {
+              return;
+            }
+            publish(frame.item.status);
+          });
+        },
+        () => {
+          opening = null;
+          if (!client.signal.aborted) settled.add(client);
+          ensure();
+        },
+      );
   };
 
   function ensure(): void {
@@ -312,8 +266,6 @@ export function createDaemonExecutionStatusSource(
         return;
       }
       detach(attached.client);
-      // A subscriber notified by detach may have closed the source or
-      // re-entered ensure(); never open a second stream behind it.
       if (closed || opening || attached) return;
     }
     for (const session of Array.from(sessions)) {
@@ -366,8 +318,6 @@ export function createDaemonExecutionStatusSource(
     const live = liveSessionForRead();
     if (!live) return Promise.resolve(status);
 
-    // Never start a new daemon read while an earlier one is still unresolved on
-    // a live, active connection; coalesce onto it instead of stacking requests.
     if (inFlightRead) {
       const canCoalesce =
         !inFlightRead.client.signal.aborted &&
@@ -377,7 +327,7 @@ export function createDaemonExecutionStatusSource(
         return waitForInFlightRead(
           inFlightRead.waiters,
           readOptions?.signal,
-          readTimeoutMs,
+          DAEMON_EXECUTION_STATUS_READ_TIMEOUT_MS,
           () => status,
         );
       }
@@ -389,12 +339,12 @@ export function createDaemonExecutionStatusSource(
 
     const { session, client } = live;
     const token = Symbol('execution-status-read');
-    // Only aborted on source.close(), lease replacement, or connection drop;
-    // wire deadlineAt bounds daemon work so timed-out waiters never stack.
     const lifecycleController = new AbortController();
     const onClientAbort = (): void => lifecycleController.abort();
     client.signal.addEventListener('abort', onClientAbort, { once: true });
-    const deadlineAt = new Date(Date.now() + readTimeoutMs).toISOString();
+    const deadlineAt = new Date(
+      Date.now() + DAEMON_EXECUTION_STATUS_READ_TIMEOUT_MS,
+    ).toISOString();
     const waiters = new Set<(value: CoreExecutionStatus | null) => void>();
     const settle = (value: CoreExecutionStatus | null): void => {
       const pending = Array.from(waiters);
@@ -416,7 +366,7 @@ export function createDaemonExecutionStatusSource(
     const waiter = waitForInFlightRead(
       waiters,
       readOptions?.signal,
-      readTimeoutMs,
+      DAEMON_EXECUTION_STATUS_READ_TIMEOUT_MS,
       () => status,
     );
 
@@ -425,7 +375,7 @@ export function createDaemonExecutionStatusSource(
       try {
         const result = await client.query(
           STATUS_GET,
-          {},
+          asksForChatTurns(client, STATUS_GET),
           {
             metadata: { deadlineAt },
             signal: lifecycleController.signal,
@@ -467,6 +417,7 @@ export function createDaemonExecutionStatusSource(
   return {
     observe(session): void {
       if (closed) return;
+      for (const earlier of Array.from(sessions)) liveClient(earlier);
       sessions.add(session);
       ensure();
     },
@@ -497,7 +448,6 @@ export function createDaemonExecutionStatusSource(
 
 let source: DaemonExecutionStatusSource | undefined;
 
-/** Electron main's one source, shared by the daemon access and the monitor. */
 export function getDaemonExecutionStatus(): DaemonExecutionStatusSource {
   source ??= createDaemonExecutionStatusSource();
   return source;

@@ -16,7 +16,6 @@ import {
   DEFAULT_MCP_PROXY_PORT,
   DEFAULT_MODEL,
   DEFAULT_OLLAMA_SERVER_PORT,
-  DEFAULT_PIPELINE_ADVISOR_MODEL,
   createEmptyGlobalInstructionsConfig,
   type PreferencesData,
 } from '@canopy/desktop-shared/types';
@@ -27,7 +26,7 @@ import {
   DEFAULT_MAX_ACTIVE_CHAT_TURNS,
   DEFAULT_MAX_ACTIVE_PIPELINE_EXECUTIONS,
   DEFAULT_MEMORY_PRESSURE_CRITICAL_THRESHOLD_BYTES,
-  DEFAULT_MEMORY_PRESSURE_GUARD_ENABLED,
+  DEFAULT_MEMORY_HOLD_ENABLED,
   DEFAULT_MEMORY_PRESSURE_WARNING_THRESHOLD_BYTES,
   DEFAULT_SIDEBAR_WIDTH,
   DEFAULT_VOICE_DICTATION_ENABLED,
@@ -37,16 +36,6 @@ import { DEFAULT_HELPER_MODEL } from '@canopy/execution-engine/types/agent-model
 import { createEmptySelections } from '@/lib/pluginSelections';
 import { DEFAULT_TELEMETRY_SHARING } from './telemetry-sharing';
 
-/**
- * Local Settings state seeded when `loadPreferences()` fails. Display state
- * only — the main process stays the enforcer — so `approvalDefaults` mirrors
- * the product default in `preferences-store.ts`. Showing Ask here while main
- * enforces Full Access is the misleading direction (CAN-3055).
- *
- * A factory rather than a module constant so the helper factories it calls
- * are never evaluated at module-init time. Exported so the failed-load
- * posture is assertable without mounting the whole Settings tab.
- */
 export function createGitTabFailedLoadPreferences(): PreferencesData {
   return {
     workspaceDefaultLayoutMode: 'advanced',
@@ -113,8 +102,6 @@ export function createGitTabFailedLoadPreferences(): PreferencesData {
     branchNamingModel: 'haiku',
     branchNamingThinkingLevel: 'off',
     branchNamingInstructions: '',
-    pipelineAdvisorEnabled: true,
-    pipelineAdvisorAutomaticRuns: 'all',
     slackOrchestratorRequestsEnabled: false,
     messagingChannelRequestsEnabled: {},
     orgMemoryInjectionEnabled: true,
@@ -124,8 +111,6 @@ export function createGitTabFailedLoadPreferences(): PreferencesData {
     skillSuggestionsEnabled: true,
     localMemoryModel: defaultLocalMemoryModel(),
     localMemoryThinkingLevel: 'high',
-    pipelineAdvisorModel: DEFAULT_PIPELINE_ADVISOR_MODEL,
-    pipelineAdvisorThinkingLevel: 'high',
     disabledPipelineIds: [],
     appAdvisorModel: DEFAULT_CODEX_MODEL,
     appAdvisorThinkingLevel: 'high',
@@ -159,7 +144,7 @@ export function createGitTabFailedLoadPreferences(): PreferencesData {
     canopyBackgroundProcessesMode: 'canopy',
     pipelinesMode: 'canopy',
     workerConcurrencyLimit: 5,
-    memoryPressureGuardEnabled: DEFAULT_MEMORY_PRESSURE_GUARD_ENABLED,
+    memoryHoldEnabled: DEFAULT_MEMORY_HOLD_ENABLED,
     bypassCodexAppServerIdleTimeoutUnderCriticalPressure:
       DEFAULT_BYPASS_CODEX_APP_SERVER_IDLE_TIMEOUT_UNDER_CRITICAL_PRESSURE,
     memoryPressureWarningThresholdBytes:
@@ -205,6 +190,8 @@ export function createGitTabFailedLoadPreferences(): PreferencesData {
         pipeline: true,
         terminal: true,
         runComment: true,
+        botLogin: true,
+        botDecision: true,
         activation: true,
       },
     },
@@ -228,6 +215,8 @@ export function createGitTabFailedLoadPreferences(): PreferencesData {
         pipeline: true,
         terminal: true,
         runComment: true,
+        botLogin: true,
+        botDecision: true,
         activation: true,
       },
       categorySounds: {
@@ -240,6 +229,8 @@ export function createGitTabFailedLoadPreferences(): PreferencesData {
         pipeline: 'Default',
         terminal: 'Default',
         runComment: 'Default',
+        botLogin: 'Default',
+        botDecision: 'Default',
         activation: 'Default',
       },
     },

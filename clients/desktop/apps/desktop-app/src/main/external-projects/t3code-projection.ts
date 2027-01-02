@@ -14,24 +14,12 @@ import type {
   T3Message,
   T3ThreadTranscript,
   T3TurnItem,
-} from './t3code-store';
+} from '@canopy/core-runtime/node/external-projects/t3code-store';
 
-/**
- * Projects T3 Code's own text copy of a thread (the history tier) into
- * Canopy's persisted chat shape. Messages carry the user and assistant text;
- * command runs, file changes, web searches, and errors from the thread's turn
- * items are interleaved as the same tool-call blocks the Codex projection
- * writes, so the history reads like an imported Codex chat. Attachment files
- * are copied out of T3's `attachments/` folder; T3's store is never written.
- */
-
-/** Command text and output shown per command run; longer text ends in `…`. */
 export const T3_COMMAND_TEXT_LIMIT = 4096;
 
 export interface T3ProjectionOptions {
-  /** The destination chat's attachments directory. */
   attachmentsDir: string;
-  /** `<T3 state dir>/attachments`, where T3 keeps attachment files. */
   t3AttachmentsDir: string;
 }
 
@@ -127,7 +115,6 @@ function errorText(payload: Record<string, unknown>): string | null {
   return nonEmpty(payload.failure) ?? nonEmpty(payload.message);
 }
 
-/** The messages one turn item renders as; an item missing its fields renders as none. */
 function itemMessages(
   item: T3TurnItem,
   timestamp: number,
@@ -194,23 +181,14 @@ function itemMessages(
   }
 }
 
-/** Largest T3 Code attachment file copied into an imported chat. */
 const MAX_T3_ATTACHMENT_BYTES = 25 * 1024 * 1024;
 const COPY_CHUNK_BYTES = 256 * 1024;
 
-// Windows defines neither flag; there the source gets an `lstat` before it is
-// opened instead, which leaves a window a POSIX open does not.
 const NO_FOLLOW: number | undefined = constants.O_NOFOLLOW;
 const NON_BLOCKING: number | undefined = constants.O_NONBLOCK;
 
-/** A source that is a symlink, a directory, a FIFO, or a device. */
 class NotRegularFileError extends Error {}
 
-/**
- * Opens an attachment source for reading without following a symlink. The
- * open is non-blocking so a FIFO planted in T3's folder cannot stall the
- * import waiting for a writer; the caller checks the handle is a regular file.
- */
 async function openSource(source: string): Promise<FileHandle> {
   if (NO_FOLLOW === undefined && (await lstat(source)).isSymbolicLink())
     throw new NotRegularFileError();
@@ -220,22 +198,12 @@ async function openSource(source: string): Promise<FileHandle> {
       constants.O_RDONLY | (NO_FOLLOW ?? 0) | (NON_BLOCKING ?? 0),
     );
   } catch (error) {
-    // `O_NOFOLLOW` refuses a symlink with ELOOP.
     if (isErrnoException(error) && error.code === 'ELOOP')
       throw new NotRegularFileError();
     throw error;
   }
 }
 
-/**
- * Copies a thread's attachment files out of T3's folder on first use. T3
- * names a file `<id>.<ext>`; the extension is whatever T3 chose, so files are
- * matched by their name without it. Only names the directory listing returned
- * are ever joined to a path, so an id from the store cannot point elsewhere.
- * The source is opened once without following symlinks, and the checks (a
- * regular file of at most {@link MAX_T3_ATTACHMENT_BYTES}) and the copy both
- * use that handle, so the file cannot be swapped between check and copy.
- */
 class AttachmentCopier {
   private files: Promise<Map<string, string>> | undefined;
 
@@ -258,7 +226,6 @@ class AttachmentCopier {
     return this.files;
   }
 
-  /** The copied file's path, or `null` when T3 no longer has the file. */
   async copy(attachment: T3Attachment): Promise<string | null> {
     const name = (await this.listing()).get(attachment.id);
     if (!name) return null;
@@ -297,12 +264,6 @@ class AttachmentCopier {
   }
 }
 
-/**
- * Copies an open source into a new file. Exclusive (`wx`, the counterpart of
- * `COPYFILE_EXCL`), so a re-import reuses the copy an earlier run made and
- * gets EEXIST; a copy that fails partway is removed so it is never reused.
- * At most {@link MAX_T3_ATTACHMENT_BYTES} are read even if the file grows.
- */
 async function copyThroughHandle(
   source: FileHandle,
   destination: string,
@@ -362,12 +323,6 @@ async function messageFrom(
   };
 }
 
-/**
- * Projects one thread. Messages keep their `created_at` order and turn items
- * their `ordinal` order; the two are merged by time, a message first on a tie
- * (a prompt precedes the commands it started). The title is `null`: the
- * thread's own title comes from discovery.
- */
 export async function projectT3Thread(
   thread: T3ThreadTranscript,
   options: T3ProjectionOptions,

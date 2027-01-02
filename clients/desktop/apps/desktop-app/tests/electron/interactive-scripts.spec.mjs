@@ -46,8 +46,6 @@ async function launchFixture(mode) {
     await app.waitForShell({ timeout: 30_000 });
     await app.openMainPage();
     await app.selectWorktree(WORKTREE_ID);
-    // Advanced layouts no longer seed an Activity rail. Scripts opens as its
-    // own tab from the Add menu (panel-add-menu-item-activity-card-scripts).
     const scripts = await openActivitySectionTab(window, 'scripts');
     const entry = scripts
       .getByTestId('activity-scripts-entry')
@@ -76,8 +74,6 @@ async function launchFixture(mode) {
 async function persistedRun(window, workspace) {
   return window.evaluate(
     async ({ projectId, worktreeName }) => {
-      // The seeded row reads with a derived UUID, which is the worktree ID
-      // live runs are tracked by; its name only keys storage.
       const { items } = await window.api.loadProjects();
       const worktreeId = items
         .find((item) => item.id === projectId)
@@ -167,8 +163,6 @@ for (const mode of ['cooperative', 'ignore-term']) {
         scripts.getByTestId('activity-scripts-completed'),
       ).toContainText('Stopped');
       expect(run.outputLines.join('\n')).toContain('RUNNER_DESCENDANT_READY');
-      // Interactive scripts use the terminal engine's immediate forced kill;
-      // SIGTERM-to-SIGKILL escalation belongs to the piped runner and pipeline.
       await expectOwnedProcessesGone(dir, { expectTerm: false });
     } finally {
       await cleanupFixture(electronApp, userDataDir, dir);

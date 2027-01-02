@@ -20,23 +20,15 @@ import type {
 } from '../chat-questions/respond';
 import { chatSummaryOf } from './core-chat-turn-adapter';
 
-/** Desktop effects behind `core.chat.question.respond` (CAN-4128). */
 export interface CoreChatQuestionHost {
-  /** The same lookup core.chat.turn.cancel uses (turn ownership and the chat-search index). */
   scopesForChat(chatId: string): Promise<readonly ChatCancelRequest[]>;
   getState(scope: ChatCancelRequest): Promise<ChatStateSnapshot>;
-  /** The live core wait's scope for this question, or null. */
   liveScope(questionId: string): ChatCancelRequest | null;
   respond(
     request: RespondToChatQuestionRequest,
   ): Promise<ChatQuestionRespondOutcome>;
 }
 
-/**
- * The trusted renderer relay principals of this app's own windows
- * (renderer-relay/trusted-surface.ts): the only callers of this operation
- * whose answer is a person's. Every other caller's answer is an agent's.
- */
 const PERSON_PRINCIPAL_IDS: ReadonlySet<string> = new Set([
   'local-desktop-renderer:main',
   'local-desktop-renderer:app-advisor',
@@ -44,6 +36,13 @@ const PERSON_PRINCIPAL_IDS: ReadonlySet<string> = new Set([
 
 export const QUESTION_ANSWER_SHAPE_MESSAGE =
   'Send answers keyed by question ID, or dismissed: true.';
+
+const UNSERVED_FIELDS = [
+  'scope',
+  'expectedRevision',
+  'mainHosted',
+  'commandId',
+] as const;
 
 type QuestionHandlers = Pick<
   CanopyDispatcherInstructionHandlerMap<
@@ -71,7 +70,6 @@ const unavailable = (): CanopyOperationError =>
     delayMs: 1_000,
   });
 
-/** Stored order and question text; a question's key is its id, else its index. */
 function answersInStoredOrder(
   question: PersistedPendingQuestion,
   answers: Readonly<Record<string, unknown>>,
@@ -107,6 +105,16 @@ export function createCoreChatQuestionAdapter(
       context,
     ): Promise<NonNullable<ReturnType<typeof chatSummaryOf>>> => {
       const { chatId, questionId, answers, dismissed } = params;
+      const unsupported = UNSERVED_FIELDS.filter(
+        (field) => params[field] !== undefined,
+      );
+      if (unsupported.length > 0)
+        throw new CanopyOperationError({
+          kind: 'capability_unavailable',
+          message: 'These answer fields are not available on this core.',
+          details: { reason: 'unserved', unsupported },
+          retry: { kind: 'never' },
+        });
       const shapeValid =
         dismissed === true
           ? answers === undefined
@@ -131,7 +139,6 @@ export function createCoreChatQuestionAdapter(
         try {
           state = await host.getState(scope);
         } catch {
-          // An unreadable scope must not hide the question in another one.
           readFailed = true;
           continue;
         }

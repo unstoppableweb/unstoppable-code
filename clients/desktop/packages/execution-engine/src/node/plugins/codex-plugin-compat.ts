@@ -16,9 +16,12 @@ import {
   type PluginFileContent,
   type ProjectClaudePluginForCodexInput,
 } from '@canopy/plugin-interop';
-import type { PluginManifest } from '@canopy/execution-engine/types/plugins';
+import type {
+  PluginDetails,
+  PluginManifest,
+} from '@canopy/execution-engine/types/plugins';
 import { isPathInside } from '../lib/path-safety';
-import { scanPluginMods } from './plugin-scanner';
+import { scanPluginDetails, scanPluginMods } from './plugin-scanner';
 import {
   discoverPluginMarkdownMembers,
   discoverPluginSkills,
@@ -77,7 +80,6 @@ export interface ClaudePluginCompatibilitySource {
   agents: ClaudeAgentSource[];
   sourceVersion: string;
   sourceLastUpdatedAt: string;
-  /** Member roots that were skipped during discovery, for the user to see. */
   warnings: string[];
 }
 
@@ -111,7 +113,6 @@ function safeReadJson<T>(filePath: string): T | null {
   }
 }
 
-/** The YAML front matter as parsed, whatever its shape (main's reading). */
 function readFrontmatterValue<T>(content: string): T | null {
   const source = /^---\r?\n([\s\S]*?)\r?\n---/.exec(content)?.[1];
   if (source === undefined) return null;
@@ -126,9 +127,11 @@ function ensureDir(dirPath: string): void {
   fs.mkdirSync(dirPath, { recursive: true });
 }
 
-function removePath(targetPath: string): void {
-  if (fs.existsSync(targetPath)) {
-    fs.rmSync(targetPath, { recursive: true, force: true });
+function setAside(target: string, destination: string): void {
+  try {
+    fs.renameSync(target, destination);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException | null)?.code !== 'ENOENT') throw error;
   }
 }
 
@@ -158,10 +161,6 @@ function readPluginFileMap(pluginPath: string): Map<string, PluginFileContent> {
       .sort((left, right) => comparePluginPaths(left.name, right.name))) {
       const entryPath = path.join(directory, entry.name);
       const stat = fs.lstatSync(entryPath);
-      // A link inside the plugin is skipped, never followed or copied: the
-      // projection reads only the plugin's own files. Plugins ship aliases
-      // for other tools (Canva's `.cursor/skills -> ../skills`), and one
-      // must not refuse the whole plugin.
       if (stat.isSymbolicLink()) continue;
       if (stat.isDirectory()) {
         walk(entryPath);
@@ -184,11 +183,6 @@ function readPluginFileMap(pluginPath: string): Map<string, PluginFileContent> {
   return files;
 }
 
-/**
- * Files under a path, never through a link below it, as the projection reads
- * them. A link in a declared path's parent folders is still followed here;
- * the projection never copies what it reaches.
- */
 function collectRecursiveFiles(targetPath: string, files: string[]): void {
   if (!fs.existsSync(targetPath)) return;
   const stat = fs.lstatSync(targetPath);
@@ -324,7 +318,6 @@ function pluginCacheParentDir(
   );
 }
 
-/** Each build's own dir name: other options or sources never share one. */
 function freshnessKey(freshness: CodexCompatibilityFreshness): string {
   return createHash('sha256')
     .update(
@@ -342,20 +335,12 @@ function touchKeyDir(keyDir: string): void {
   const now = new Date();
   try {
     fs.utimesSync(keyDir, now, now);
-  } catch {
-    // Best effort: a stale mtime only makes the key a GC candidate sooner.
-  }
+  } catch {}
 }
 
-/** Delays before each retry of a publish that a win32 open handle blocks. */
 const PUBLISH_RETRY_DELAYS_MS = [50, 100, 150, 200, 250] as const;
 const PUBLISH_RETRY_CODES = new Set(['EPERM', 'EACCES', 'EBUSY']);
 
-/**
- * Renames a finished build into its key dir. A key dir is never replaced or
- * deleted, so a reader's build never changes under it: when another writer
- * published the same key first, its build is kept and ours is dropped.
- */
 function publishBuild(
   tempDir: string,
   keyDir: string,
@@ -392,11 +377,6 @@ function titleCaseKebab(value: string): string {
     .join(' ');
 }
 
-/**
- * Whether a path under the plugin is missing or goes through a link below the
- * root. The cache-hit MCP read must skip what `readPluginFileMap` skipped, or
- * it would read a link's target the projection never copied.
- */
 function missingOrReachedThroughLink(
   pluginPath: string,
   target: string,
@@ -587,7 +567,6 @@ export function ensureCodexCompatibleClaudePlugin(
   const keyDir = path.join(parentDir, freshnessKey(freshness));
   const cacheDir = path.join(keyDir, 'local');
   if (cacheFreshnessMatches(cacheDir, freshness)) {
-    // A key in use keeps a fresh mtime for the key GC's grace (CAN-9911 Q11).
     touchKeyDir(keyDir);
     const extraEnv = includeMcpServers
       ? projectClaudePluginMcpEnvironment({
@@ -601,7 +580,6 @@ export function ensureCodexCompatibleClaudePlugin(
       cacheDir,
       pluginName: source.pluginName,
       category: normalizePluginCategory(source.category),
-      // The projection's own warnings are not cached, so repeat its Mod notice.
       warnings:
         scanPluginMods(source.pluginPath, source.manifest).length > 0
           ? [...source.warnings, claudeModCodexWarning(source.pluginName)]
@@ -622,7 +600,6 @@ export function ensureCodexCompatibleClaudePlugin(
     ? projectClaudePluginMcpEnvironment(input)
     : {};
   const projection = projectClaudePluginForCodex(input);
-  // Built whole in a private temp beside its key dir, then renamed in.
   const tempDir = path.join(parentDir, `.tmp-${randomUUID()}`);
   try {
     const tempCacheDir = path.join(tempDir, 'local');
@@ -631,13 +608,9 @@ export function ensureCodexCompatibleClaudePlugin(
     writeFreshnessSidecar(tempCacheDir, source.pluginName, freshness);
     publishBuild(tempDir, keyDir, freshness);
   } finally {
-    // Best effort: a temp a win32 handle still holds stays behind (readers
-    // resolve key dirs only) and never replaces the publish result or error.
     try {
       fs.rmSync(tempDir, { recursive: true, force: true, maxRetries: 3 });
-    } catch {
-      // Left for the cache GC.
-    }
+    } catch {}
   }
   return {
     cacheDir,
@@ -649,6 +622,14 @@ export function ensureCodexCompatibleClaudePlugin(
   };
 }
 
+function realFolder(dir: string): string {
+  try {
+    return fs.realpathSync(dir);
+  } catch {
+    return dir;
+  }
+}
+
 function buildAggregateDigest(options: {
   pluginName: string;
   skills: readonly AggregateSkillSource[];
@@ -657,7 +638,7 @@ function buildAggregateDigest(options: {
   const fingerprints: string[] = [];
   let latest = 0;
   for (const skill of options.skills) {
-    const mtime = computePathMtimeMs(skill.sourceDir);
+    const mtime = computePathMtimeMs(realFolder(skill.sourceDir));
     latest = Math.max(latest, mtime);
     fingerprints.push(
       `skill:${skill.name}:${skill.sourceDir}:${new Date(mtime).toISOString()}`,
@@ -670,7 +651,7 @@ function buildAggregateDigest(options: {
   }
   return {
     selectionDigest: createHash('sha256')
-      .update([options.pluginName, ...fingerprints].join('\n'))
+      .update(['without .git', options.pluginName, ...fingerprints].join('\n'))
       .digest('hex')
       .slice(0, 16),
     lastUpdatedAt: new Date(latest > 0 ? latest : 0).toISOString(),
@@ -682,10 +663,19 @@ function copyAggregateSkill(
   destinationDir: string,
   targetName: string,
 ): void {
-  fs.cpSync(source.sourceDir, destinationDir, { recursive: true });
+  const sourceDir = realFolder(source.sourceDir);
+  fs.cpSync(sourceDir, destinationDir, {
+    recursive: true,
+    filter: (from) => path.basename(from) !== '.git',
+  });
   const skillPath = path.join(destinationDir, 'SKILL.md');
   if (!fs.existsSync(skillPath)) return;
+  if (
+    !isPathInside(sourceDir, fs.realpathSync(path.join(sourceDir, 'SKILL.md')))
+  )
+    return;
   const content = fs.readFileSync(skillPath, 'utf8');
+  if (fs.lstatSync(skillPath).isSymbolicLink()) fs.rmSync(skillPath);
   const parsed = parseFrontmatterAndBody(content);
   const frontmatter = readFrontmatterValue<ParsedFrontmatter>(content) ?? {
     name: source.name,
@@ -755,45 +745,58 @@ export function ensureAggregateCodexCompatiblePlugin(options: {
       extraEnv: mcpProjection.extraEnv,
     };
   }
-  removePath(path.dirname(cacheDir));
-  ensureDir(cacheDir);
-  const usedNames = new Set<string>();
-  const projectedSkills: string[] = [];
-  for (const skill of options.skills) {
-    const targetName = createGeneratedSkillName(skill.name, usedNames);
-    copyAggregateSkill(
-      skill,
-      path.join(cacheDir, 'skills', targetName),
-      targetName,
-    );
-    projectedSkills.push(targetName);
-  }
-  if (Object.keys(mcpProjection.config).length > 0) {
-    writeJsonFile(path.join(cacheDir, '.mcp.json'), {
-      mcpServers: mcpProjection.config,
+  const keyDir = path.dirname(cacheDir);
+  const tempDir = path.join(path.dirname(keyDir), `.tmp-${randomUUID()}`);
+  try {
+    const buildDir = path.join(tempDir, 'new', 'local');
+    ensureDir(buildDir);
+    const usedNames = new Set<string>();
+    const projectedSkills: string[] = [];
+    for (const skill of options.skills) {
+      const targetName = createGeneratedSkillName(skill.name, usedNames);
+      copyAggregateSkill(
+        skill,
+        path.join(buildDir, 'skills', targetName),
+        targetName,
+      );
+      projectedSkills.push(targetName);
+    }
+    if (Object.keys(mcpProjection.config).length > 0) {
+      writeJsonFile(path.join(buildDir, '.mcp.json'), {
+        mcpServers: mcpProjection.config,
+      });
+    }
+    writeJsonFile(path.join(buildDir, '.codex-plugin', 'plugin.json'), {
+      name: options.pluginName,
+      version: digest.selectionDigest,
+      description: `${BRAND.displayName}-generated Codex compatibility bundle.`,
+      author: { name: BRAND.displayName },
+      skills: projectedSkills.length > 0 ? './skills/' : undefined,
+      mcpServers:
+        Object.keys(mcpProjection.config).length > 0
+          ? './.mcp.json'
+          : undefined,
+      interface: {
+        displayName: titleCaseKebab(options.pluginName),
+        shortDescription: `Generated compatibility bundle for ${BRAND.displayName} selections.`,
+        category: normalizePluginCategory(options.category),
+        developerName: BRAND.displayName,
+      },
     });
+    fs.writeFileSync(
+      path.join(buildDir, 'README.md'),
+      buildCompatibilityReadme(options.pluginName, projectedSkills),
+      'utf8',
+    );
+    writeFreshnessSidecar(buildDir, options.pluginName, freshness);
+    if (fs.existsSync(keyDir) && !cacheFreshnessMatches(cacheDir, freshness))
+      setAside(keyDir, path.join(tempDir, 'old'));
+    publishBuild(path.join(tempDir, 'new'), keyDir, freshness);
+  } finally {
+    try {
+      fs.rmSync(tempDir, { recursive: true, force: true, maxRetries: 3 });
+    } catch {}
   }
-  writeJsonFile(path.join(cacheDir, '.codex-plugin', 'plugin.json'), {
-    name: options.pluginName,
-    version: digest.selectionDigest,
-    description: `${BRAND.displayName}-generated Codex compatibility bundle.`,
-    author: { name: BRAND.displayName },
-    skills: projectedSkills.length > 0 ? './skills/' : undefined,
-    mcpServers:
-      Object.keys(mcpProjection.config).length > 0 ? './.mcp.json' : undefined,
-    interface: {
-      displayName: titleCaseKebab(options.pluginName),
-      shortDescription: `Generated compatibility bundle for ${BRAND.displayName} selections.`,
-      category: normalizePluginCategory(options.category),
-      developerName: BRAND.displayName,
-    },
-  });
-  fs.writeFileSync(
-    path.join(cacheDir, 'README.md'),
-    buildCompatibilityReadme(options.pluginName, projectedSkills),
-    'utf8',
-  );
-  writeFreshnessSidecar(cacheDir, options.pluginName, freshness);
   return {
     cacheDir,
     pluginName: options.pluginName,
@@ -802,4 +805,112 @@ export function ensureAggregateCodexCompatiblePlugin(options: {
     freshness,
     extraEnv: mcpProjection.extraEnv,
   };
+}
+
+export interface CodexPluginMaterializationPlugin {
+  pluginName: string;
+  pluginPath: string;
+  marketplaceId: string;
+  category: string;
+  provider: 'claude' | 'codex';
+  mode: 'native' | 'compat';
+  removeMcpServers: boolean;
+  includeMcpServers?: boolean;
+  scanDetails?: boolean;
+}
+
+export interface CodexPluginMaterializationSkill {
+  name: string;
+  description: string;
+  sourceDir: string;
+  skillMdPath: string;
+}
+
+export interface MaterializedCodexPlugin {
+  pluginName: string;
+  category: string;
+  cacheDir: string;
+  details?: PluginDetails;
+}
+
+export interface CodexPluginMaterializationResult {
+  selectedPlugins: MaterializedCodexPlugin[];
+  warnings: string[];
+}
+
+export interface CodexCompatibleCapabilitiesInput {
+  readonly cacheRoot: string;
+  readonly plugins: readonly CodexPluginMaterializationPlugin[];
+  readonly skills: readonly CodexPluginMaterializationSkill[];
+}
+
+export function buildCodexCompatibleCapabilities(
+  request: CodexCompatibleCapabilitiesInput,
+): CodexPluginMaterializationResult {
+  const warnings: string[] = [];
+  const selectedPlugins: MaterializedCodexPlugin[] = [];
+
+  const compatibilityPlugins = request.plugins.filter(
+    (plugin) => !(plugin.provider === 'codex' && plugin.mode === 'native'),
+  );
+  if (compatibilityPlugins.length > 0) {
+    const sources = compatibilityPlugins.map((plugin) => ({
+      plugin,
+      source: readClaudePluginCompatibilitySource({
+        pluginName: plugin.pluginName,
+        pluginPath: plugin.pluginPath,
+        marketplaceId: plugin.marketplaceId,
+        category: plugin.category,
+      }),
+    }));
+    const qualifiedReferenceMap = buildCodexQualifiedReferenceMap(
+      sources.map(({ source }) => source),
+    );
+    for (const { plugin, source } of sources) {
+      const compatiblePlugin = ensureCodexCompatibleClaudePlugin(
+        source,
+        qualifiedReferenceMap,
+        {
+          cacheRoot: request.cacheRoot,
+          includeMcpServers: plugin.includeMcpServers === true,
+        },
+      );
+      selectedPlugins.push({
+        pluginName: compatiblePlugin.pluginName,
+        category: compatiblePlugin.category,
+        cacheDir: compatiblePlugin.cacheDir,
+        ...(plugin.scanDetails
+          ? {
+              details: scanPluginDetails(compatiblePlugin.cacheDir, {
+                manifestKind: 'codex',
+              }),
+            }
+          : {}),
+      });
+      warnings.push(...compatiblePlugin.warnings);
+    }
+  }
+
+  if (request.skills.length > 0) {
+    const aggregatePlugin = ensureAggregateCodexCompatiblePlugin({
+      cacheRoot: request.cacheRoot,
+      pluginName: BUILTIN_APP_PLUGIN_NAME,
+      category: 'Development',
+      skills: request.skills.map<AggregateSkillSource>((skill) => ({
+        name: skill.name,
+        description: skill.description,
+        sourceDir: skill.sourceDir,
+        skillMdPath: skill.skillMdPath,
+      })),
+      mcpServers: {},
+    });
+    selectedPlugins.push({
+      pluginName: aggregatePlugin.pluginName,
+      category: aggregatePlugin.category,
+      cacheDir: aggregatePlugin.cacheDir,
+    });
+    warnings.push(...aggregatePlugin.warnings);
+  }
+
+  return { selectedPlugins, warnings };
 }

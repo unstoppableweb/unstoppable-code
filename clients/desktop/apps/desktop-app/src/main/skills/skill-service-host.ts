@@ -1,9 +1,3 @@
-/**
- * Binds the skill service's host ports (CAN-10017 B' PR2): resource lanes,
- * install receipts, the shared-item ledger, risk checks, failure reports and
- * cloud reads stay Electron main's (Ruling 14:18 Q2). Each resolves its
- * module at call time, so a test's mock of these modules still applies.
- */
 import {
   configureSkillStoreHost,
   type SkillStoreHostPorts,
@@ -17,7 +11,6 @@ import * as installContext from './skill-install-context';
 import './skill-store-host';
 import type { SkillStoreHostPortName } from './skill-store-host';
 
-/** Every port the store binding leaves; a missing one fails to compile. */
 const skillServiceHostPorts: Omit<SkillStoreHostPorts, SkillStoreHostPortName> =
   {
     fetchRiskAssessment: (source, names) =>
@@ -26,7 +19,6 @@ const skillServiceHostPorts: Omit<SkillStoreHostPorts, SkillStoreHostPortName> =
       installFailures.reportInstallFailure(error, source),
     isInstalledSkillSourceId: (sourceId) =>
       cloudCopy.isInstalledSkillSourceId(sourceId),
-    // Loaded on first use, as the write core loaded them before it moved.
     getSharedSkill: async (skillId) =>
       (await import('./canopy-server-client')).getSharedSkill(skillId),
     getPublicSkillShareSnapshot: async (externalId) =>

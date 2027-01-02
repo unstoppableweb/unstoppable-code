@@ -3,12 +3,10 @@ import type {
   MarketplaceSourcePlugin,
 } from '@canopy/app-core/client';
 
-/** Filter value that matches plugins with no category or author. */
 export const MARKETPLACE_SOURCE_FILTER_NONE = '__none__';
 
 export interface MarketplaceSourcePluginFilters {
   readonly query: string;
-  /** `null` matches every plugin; {@link MARKETPLACE_SOURCE_FILTER_NONE} matches unset. */
   readonly category: string | null;
   readonly author: string | null;
 }
@@ -16,11 +14,6 @@ export interface MarketplaceSourcePluginFilters {
 export const EMPTY_MARKETPLACE_SOURCE_PLUGIN_FILTERS: MarketplaceSourcePluginFilters =
   { query: '', category: null, author: null };
 
-/**
- * Mirrors the desktop `pluginNeedsInstall`: an externally hosted plugin with
- * no resolved content on any provider. Plugins without install state (cloud
- * sources) never need installing here.
- */
 export function sourcePluginNeedsInstall(
   plugin: MarketplaceSourcePlugin,
 ): boolean {
@@ -28,7 +21,6 @@ export function sourcePluginNeedsInstall(
   return state !== undefined && state.externalSource && !state.hasContent;
 }
 
-/** Counts every plugin in the source, independent of the active filters. */
 export function countSourcePluginsNeedingInstall(
   source: MarketplaceSource,
 ): number {
@@ -54,7 +46,6 @@ function matchesFacet(
   return values.includes(selected);
 }
 
-/** Search covers display name and source-scoped key. */
 export function filterMarketplaceSourcePlugins(
   plugins: readonly MarketplaceSourcePlugin[],
   filters: MarketplaceSourcePluginFilters,
@@ -77,7 +68,6 @@ export function filterMarketplaceSourcePlugins(
 
 export interface MarketplaceSourceFacetOptions {
   readonly values: readonly string[];
-  /** True when at least one plugin has no value, so "None" is meaningful. */
   readonly hasNone: boolean;
 }
 
@@ -117,7 +107,6 @@ export interface MarketplaceSourcePluginGroups {
   readonly others: readonly MarketplaceSourcePlugin[];
 }
 
-/** Split recommendations out, keeping each plugin key in exactly one group. */
 export function groupMarketplaceSourcePlugins(
   plugins: readonly MarketplaceSourcePlugin[],
 ): MarketplaceSourcePluginGroups {
@@ -137,7 +126,6 @@ export function groupMarketplaceSourcePlugins(
   return { recommended, others };
 }
 
-/** Only http(s) links render; hosts should already omit anything else. */
 export function safeMarketplaceSourceUrl(
   url: string | undefined,
 ): string | undefined {

@@ -34,39 +34,21 @@ import type { ElectronDaemonClient } from '../canopy-runtime/electron-daemon-hos
 import { CostServiceError } from '../cost-index/errors';
 import type { CostService } from '../cost-index/service';
 
-/**
- * Electron main's cost index client (CAN-9905, Ruling 15:13 option C). The
- * cost index moved whole to core-daemon, which is the only writer of
- * `<dataRoot>/cost-index/` on macOS, Linux and Windows. Main keeps no store,
- * no writer and no in-process fallback: every read, refresh and archive
- * lifecycle step is a daemon call, and a daemon that can't take it refuses as
- * `runtime_unavailable` with nothing done in process.
- *
- * Main adds the two facts only it holds to the views it routes: proxy
- * account labels and whether a chat is running now. It also flushes its own
- * audit buffer before a refresh or an archive, so the daemon reads every
- * finished turn.
- */
-
-/** Which hosts run the cost index on the daemon: every one. */
 export const DAEMON_COST_READ_PLATFORMS: Readonly<
   Record<PlatformOperatingSystem, boolean>
 > = {
   darwin: true,
   linux: true,
-  // CAN-9905: Windows main is the proven peer of the daemon it spawned
-  // (CAN-5771 D19, #13001).
   win32: true,
 };
 
-/** Electron main's facts for one routed read. */
+export type RunningChats = ReadonlyMap<string, boolean> | 'unknown';
+
 export interface CostReadRouteHost {
-  /** Chats main's runtime runs now; the daemon knows only the persisted turn. */
-  runningByChatId(scope: CostScopeRef): Promise<ReadonlyMap<string, boolean>>;
+  runningByChatId(scope: CostScopeRef): Promise<RunningChats>;
   labelScope(view: CostScopeView): Promise<CostScopeView>;
   labelChat(view: CostChatView): Promise<CostChatView>;
   labelPipelineRun(view: PipelineRunCostView): Promise<PipelineRunCostView>;
-  /** Main's buffered audit lines reach disk before the daemon reads them. */
   flush(): Promise<void>;
 }
 
@@ -87,10 +69,9 @@ async function acquireSession(
 ): Promise<ElectronDaemonClient> {
   const platform = hostPlatform();
   if (platform === null || !DAEMON_COST_READ_PLATFORMS[platform])
-    throw new CostServiceError('runtime_unavailable');
+    throw new CostServiceError();
   getElectronDaemonHealth().setConsumerEnabled('cost_reads', true);
-  if (getElectronDaemonHealth().isLatched())
-    throw new CostServiceError('runtime_unavailable');
+  if (getElectronDaemonHealth().isLatched()) throw new CostServiceError();
   let authorityId: string;
   try {
     ({ authorityId } = await getElectronDaemonFilesContext());
@@ -107,17 +88,10 @@ async function acquireSession(
   const session = (
     await getElectronDaemonConnections().get(caller, owner.signal)
   ).client;
-  // A daemon from before the move serves no cost index: nothing is sent.
-  if (!session.manifest.has(kind, operation))
-    throw new CostServiceError('runtime_unavailable');
+  if (!session.manifest.has(kind, operation)) throw new CostServiceError();
   return session;
 }
 
-/**
- * One call on main's cost session. An outage refuses as
- * `runtime_unavailable`; the daemon's own refusal is rethrown as its
- * operation error. Nothing runs in process either way.
- */
 export async function onCostDaemon<T>(
   operation: string,
   call: (session: ElectronDaemonClient) => Promise<T>,
@@ -130,7 +104,7 @@ export async function onCostDaemon<T>(
     const reason = daemonUnreachableReason(error);
     if (reason !== null) {
       getElectronDaemonHealth().noteFallback('cost_reads', reason);
-      throw new CostServiceError('runtime_unavailable');
+      throw new CostServiceError();
     }
     throw error;
   }
@@ -144,7 +118,7 @@ export async function onCostDaemon<T>(
     const reason = daemonUnreachableReason(wrapped);
     if (reason !== null) {
       getElectronDaemonHealth().noteFallback('cost_reads', reason);
-      throw new CostServiceError('runtime_unavailable');
+      throw new CostServiceError();
     }
     throw wrapped instanceof CanopyClientError
       ? new CanopyOperationError(wrapped.payload, wrapped)
@@ -152,14 +126,24 @@ export async function onCostDaemon<T>(
   }
 }
 
-function withRunning(
-  row: CostChatRow,
-  running: ReadonlyMap<string, boolean>,
-): CostChatRow {
-  const value = running.get(row.chatId);
+function withRunning(row: CostChatRow, running: RunningChats): CostChatRow {
+  const value =
+    running === 'unknown'
+      ? row.state === 'open' || undefined
+      : running.get(row.chatId);
   return value === undefined || value === row.running
     ? row
     : { ...row, running: value };
+}
+
+async function runningAmong(
+  host: CostReadRouteHost,
+  scope: CostScopeRef,
+  rows: readonly CostChatRow[],
+): Promise<RunningChats> {
+  return rows.some(({ state }) => state === 'open')
+    ? host.runningByChatId(scope)
+    : new Map<string, boolean>();
 }
 
 export async function overlayScopeView(
@@ -167,7 +151,7 @@ export async function overlayScopeView(
   scope: CostScopeRef,
   view: CostScopeView,
 ): Promise<CostScopeView> {
-  const running = await host.runningByChatId(scope);
+  const running = await runningAmong(host, scope, view.chats);
   return host.labelScope({
     ...view,
     chats: view.chats.map((row) => withRunning(row, running)),
@@ -179,7 +163,9 @@ export async function overlayChatView(
   scope: CostScopeRef,
   view: CostChatView,
 ): Promise<CostChatView> {
-  const running = await host.runningByChatId(scope);
+  const running = await runningAmong(host, scope, [
+    view.kind === 'full' ? view.breakdown.chat : view.chat,
+  ]);
   switch (view.kind) {
     case 'summary':
     case 'subagent':
@@ -195,7 +181,6 @@ export async function overlayChatView(
   }
 }
 
-/** The desktop cost service: every call on the daemon, main's facts overlaid. */
 export function createDaemonCostService(
   host: () => CostReadRouteHost,
 ): CostService {
@@ -247,20 +232,13 @@ export function createDaemonCostService(
 async function flushQuietly(host: CostReadRouteHost): Promise<void> {
   try {
     await host.flush();
-  } catch {
-    // The daemon reads what is on disk; a later pass reads the rest.
-  }
+  } catch {}
 }
 
 const REATTACH_MIN_MS = 500;
 const REATTACH_MAX_MS = 30_000;
 const UPDATES = 'core.cost.updates' as const;
 
-/**
- * Follows `core.cost.updates` while main runs; a dropped stream reattaches
- * with backoff and `onAttached` lets views re-read what they show. Opening it
- * also starts the daemon's index.
- */
 export function followCostUpdatesOnDaemon(handlers: {
   readonly onItem: (event: CostUpdatedEvent) => void;
   readonly onAttached?: () => void;

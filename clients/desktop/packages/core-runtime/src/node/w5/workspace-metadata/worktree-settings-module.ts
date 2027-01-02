@@ -60,23 +60,13 @@ import {
 } from '../../work-entries/daemon-host';
 import { w5RecordPathFor } from '../record-port/contract';
 import { W5CoworkSettingsRefusedError } from './cowork-settings';
+import { fingerprintW5File } from '../commit-log/fingerprint';
 import { w5DaemonReceiptCaller } from './receipt-caller';
 import { toCoreLifecycleWireError } from '../../workspace/lifecycle-wire-errors';
 import {
   W5WorktreeSettingsRefusedError,
   w5WorktreeSettingsOutcomeRow,
 } from './worktree-settings';
-
-/*
- * `core.worktree.update` (#22), `core.worktree.reorder` (#23) and
- * `core.workspace.retention.update` (#11) on the daemon's W5 host
- * (CAN-9912, W5 PR-B). Main sends the local window's own saves here on its
- * own session; no window, bridge, Portal or CLI connection reaches them.
- * The two worktree writes need `core.worktree.write`, which only the
- * launching desktop's proven peer holds (CAN-8885). Retention needs the
- * peer's marker too, since `core.workspace.write` reaches every same-user
- * peer (tracked before W15).
- */
 
 export const W5_HOSTED_WORKTREE_SETTINGS_OPERATIONS: readonly string[] = [
   'core.worktree.update',
@@ -89,7 +79,6 @@ export const W5_HOSTED_RETENTION_OPERATIONS: readonly string[] = [
 export const W5_HOSTED_COWORK_SETTINGS_OPERATIONS: readonly string[] = [
   'core.workspace.cowork.update',
 ];
-/** The managed Cowork create (CAN-9912 L6 S1), for the Cowork marker's peer. */
 export const W5_HOSTED_COWORK_CREATE_OPERATIONS: readonly string[] = [
   'core.workspace.create',
 ];
@@ -101,23 +90,16 @@ export const DAEMON_PLUGIN_DEFAULTS_CALLER_GRANTS: Readonly<
   CanopyCallerDescriptor['grants']
 > = [DAEMON_PLUGIN_DEFAULTS_PEER_GRANT];
 
-/** The marker only the launching desktop's proven peer holds (CAN-9912). */
 export const DAEMON_RETENTION_PEER_GRANT = 'core.workspace.retention.write';
 export const DAEMON_RETENTION_CALLER_GRANTS: Readonly<
   CanopyCallerDescriptor['grants']
 > = [DAEMON_RETENTION_PEER_GRANT];
 
-/** The Cowork settings marker only the launching desktop's proven peer holds (CAN-9912). */
 export const DAEMON_COWORK_SETTINGS_PEER_GRANT = 'core.workspace.cowork.write';
 export const DAEMON_COWORK_SETTINGS_CALLER_GRANTS: Readonly<
   CanopyCallerDescriptor['grants']
 > = [DAEMON_COWORK_SETTINGS_PEER_GRANT];
 
-/**
- * The sidebar group writes a code project's group file and worktree order
- * (CAN-9912 B-1), served with the reconcile's host, for the peer holding
- * `core.sidebar.write`.
- */
 export const W5_HOSTED_SIDEBAR_GROUP_OPERATIONS = [
   'core.sidebar.group.list',
   'core.sidebar.group.create',
@@ -144,15 +126,11 @@ const MARK_PIPELINE_RESULTS_SEEN = 'core.worktree.pipelineResults.markSeen';
 const WORK_ENTRY_REORDER = 'core.workEntry.reorder';
 const WORK_ENTRY_LIST = 'core.workEntry.list';
 const WORK_ENTRY_UPDATE = 'core.workEntry.update';
-/** Title and status patches as well as the pin (CAN-9912 L6). */
 const WORK_ENTRY_UPDATE_FULL_PATCH_REVISION = 2;
 const RETENTION = 'core.workspace.retention.update';
 const COWORK = 'core.workspace.cowork.update';
 const PLUGINS = 'core.workspace.plugins.update';
 const CREATE = 'core.workspace.create';
-// Revision 3's creation token (CAN-9912). Revisions are cumulative, so a bare
-// revision 2 or 3 selector is served; revision 2's `workspaceId` claim stays
-// unserved, refused field by field.
 const SERVED = new Set([
   'name',
   'source',
@@ -175,10 +153,6 @@ function unserved(): never {
   });
 }
 
-/**
- * RR5: the workspace is in the index exactly once, or the call is refused
- * before any key is reserved.
- */
 async function admitWorkspace(
   binding: W5DaemonMetadataBinding,
   workspaceId: string,
@@ -205,11 +179,6 @@ async function admitWorkspace(
     );
 }
 
-/**
- * The workspace a #22 call names. The daemon resolves no unscoped worktree
- * id and selects no organization, target or other authority, so only a
- * scope naming the workspace (and, at most, this same worktree) is served.
- */
 function scopedWorkspace(
   worktreeId: string,
   scope: CanopyWorkspaceScope | undefined,
@@ -233,7 +202,6 @@ function scopedWorkspace(
   return scope.workspaceId;
 }
 
-/** #22's result, as `core.worktree.get` projects the row, without a revision. */
 function worktreeResult(
   workspaceId: string,
   row: CoreWorktreeRow,
@@ -252,10 +220,6 @@ function worktreeResult(
   return result.data;
 }
 
-/**
- * A saved outcome as the page projects it. The outcome keeps no health
- * observation, so neither answer carries one.
- */
 function savedRow(saved: W5WorktreeOutcome): CoreWorktreeRow {
   return {
     uuid: saved.id,
@@ -270,7 +234,6 @@ function savedRow(saved: W5WorktreeOutcome): CoreWorktreeRow {
   };
 }
 
-/** A command's refusal as the guarded wire maps it. */
 async function wireRefusals<T>(command: () => Promise<T>): Promise<T> {
   try {
     return await command();
@@ -287,8 +250,8 @@ async function wireRefusals<T>(command: () => Promise<T>): Promise<T> {
 function createW5DaemonWorktreeSettingsHost(
   binding: W5DaemonMetadataBinding,
   admitNewKey: () => Promise<void>,
-  /** The call's signal: its connection's, aborted when the caller is gone. */
   signal: AbortSignal,
+  allowRecommended: boolean,
 ): CoreWorkspaceGuardedHost {
   const forCall = (
     principalId: string,
@@ -308,8 +271,6 @@ function createW5DaemonWorktreeSettingsHost(
   return {
     updateHooks: unserved,
     async updatePlugins(input, call) {
-      // Other plugin changes retain their own execution paths. Only this
-      // peer can attest main's legacy-chat normalization precondition.
       if (input.pluginDefaultsPreimage === undefined) return unserved();
       const commands = binding.forCall(call.caller.principalId, {
         admitAddress: async () => {
@@ -317,8 +278,6 @@ function createW5DaemonWorktreeSettingsHost(
           await admitNewKey();
         },
       });
-      // CAN-9911: a recommended connector's "use here", which main sends as
-      // core.catalog.recommendedConnectors.useHere.
       if (input.change.kind === 'addMcpAccount')
         return commands.addPluginMcpAccount({
           workspaceId: input.workspaceId,
@@ -337,6 +296,17 @@ function createW5DaemonWorktreeSettingsHost(
             expectedCloudAccountId: input.expectedCloudAccountId,
           }),
           signal,
+        });
+      if (allowRecommended && input.change.kind === 'selectRecommended')
+        return commands.selectRecommendedPlugins({
+          workspaceId: input.workspaceId,
+          expectedRevision: input.expectedRevision,
+          idempotencyKey: call.idempotencyKey,
+          change: input.change,
+          pluginDefaultsPreimage: input.pluginDefaultsPreimage,
+          ...(input.expectedCloudAccountId !== undefined && {
+            expectedCloudAccountId: input.expectedCloudAccountId,
+          }),
         });
       if (input.change.kind !== 'setDefaults') return unserved();
       return commands.updatePluginDefaults({
@@ -401,7 +371,6 @@ function createW5DaemonWorktreeSettingsHost(
             worktreeOrder: input.worktreeOrder,
           }),
           idempotencyKey: call.idempotencyKey,
-          // A row the page cannot carry is refused before the commit.
           admitRow: (row) => {
             worktreeResult(
               workspaceId,
@@ -410,8 +379,6 @@ function createW5DaemonWorktreeSettingsHost(
           },
         }),
       );
-      // The saved outcome's row on the first answer and on a replay alike,
-      // so a same-key retry answers exactly what the first call did (D-2).
       return worktreeResult(workspaceId, savedRow(outcome.worktree));
     },
     async reorderWorktree(input, call) {
@@ -431,43 +398,21 @@ function createW5DaemonWorktreeSettingsHost(
 }
 
 export interface W5HostedWorktreeSettingsModuleOptions extends W5DaemonMetadataBindingOptions {
-  /**
-   * The daemon's instruction guard (the owner's mutation fence), run when a
-   * new key is admitted (a same-key retry replays first, as CAN-4370
-   * requires) and released once settled.
-   */
   readonly guard?: RuntimeInstructionGuard;
-  /** The sidebar group reconcile's host (CAN-9912); gates revision 3. */
   readonly sidebarGroupHost?: W5WorktreeSidebarGroupHost & {
     readonly readGroupChildBranchesWithBaseForList?: (
       signal?: AbortSignal,
     ) => Promise<boolean | undefined>;
   };
-  /**
-   * Work Entry list, reorder and update (CAN-9912 L6 W5) and the Cowork save's Auto
-   * Delete baseline (CAN-10387), with the group host; gates
-   * `core.workspace.cowork.update` revision 3.
-   */
   readonly workEntries?: W5WorkEntryHostDeps;
-  /**
-   * The daemon's workspace lifecycle serializer (CAN-9912 L6 D3-0): a
-   * retention change holds its workspace's turn, so no daemon archive,
-   * delete or purge of that workspace runs beside it.
-   */
   readonly lifecycle?: W5RetentionLifecycle;
 }
 
-/** Main's split-lease refusal, as the daemon gives it (CAN-9912 L6 D3-0). */
 export const W5_RETENTION_SPLIT_LOCKED_MESSAGE =
   'Cannot change deletion retention while this project is being split.';
 
 export interface W5RetentionLifecycle {
   readonly serializer: WorkspaceLifecycleSerializer;
-  /**
-   * Why a retention change of this workspace is refused now (a split lock
-   * the owner published on one of its worktrees), or undefined. Asked once
-   * the turn is held, before anything is read or a key is reserved.
-   */
   readonly retentionBusy: (workspaceId: string) => string | undefined;
 }
 
@@ -478,11 +423,11 @@ type GuardedCall = <T>(
   invoke: (handlers: CoreWorkspaceGuardedHandlers) => Promise<T>,
 ) => Promise<T>;
 
-/** Runs one call with the guard admitted per new key and released after. */
 function guardedCalls(
   binding: W5DaemonMetadataBinding,
   guard: RuntimeInstructionGuard | undefined,
   coworkUpdateRevision?: number,
+  allowRecommended = false,
 ): GuardedCall {
   return async (operation, params, context, invoke) => {
     const releases: (() => void)[] = [];
@@ -497,6 +442,7 @@ function guardedCalls(
             binding,
             admitNewKey,
             context.signal,
+            allowRecommended,
           ),
           coworkUpdateRevision === undefined ? {} : { coworkUpdateRevision },
         ),
@@ -509,7 +455,6 @@ function guardedCalls(
 
 type PluginsUpdate = CoreWorkspaceGuardedHandlers[typeof PLUGINS];
 
-/** `core.workspace.plugins.update` for the peer holding the plugins marker. */
 function pluginsUpdate(guarded: GuardedCall): PluginsUpdate {
   return async (params, context) => {
     if (!context.caller.grants.includes(DAEMON_PLUGIN_DEFAULTS_PEER_GRANT))
@@ -525,11 +470,6 @@ function pluginsUpdate(guarded: GuardedCall): PluginsUpdate {
   };
 }
 
-/**
- * The W5 host's `core.workspace.plugins.update` as one call, for another
- * daemon operation that decides a plugins change (CAN-9911: a recommended
- * connector's "use here"). Same grant, fence and receipts as the module's.
- */
 export function createW5HostedPluginsUpdate(
   options: W5HostedWorktreeSettingsModuleOptions,
 ): PluginsUpdate {
@@ -538,7 +478,53 @@ export function createW5HostedPluginsUpdate(
   );
 }
 
-/** The three settings writes on the daemon's W5 host (CAN-9912). */
+export function createW5RecommendedPluginsPort(
+  options: W5HostedWorktreeSettingsModuleOptions,
+): {
+  prepare: (
+    workspaceId: string,
+    context: CanopyHandlerContext,
+  ) => Promise<void>;
+  update: PluginsUpdate;
+} {
+  const binding = createW5DaemonMetadataBinding(options);
+  return {
+    prepare: async (workspaceId, context) => {
+      if (
+        !context.caller.grants.includes(DAEMON_PLUGIN_DEFAULTS_PEER_GRANT) ||
+        workspaceId === W5_SHARED_CONTAINER_VIEWER_WORKSPACE_ID
+      )
+        throw new CanopyOperationError({
+          kind: 'permission_denied',
+          message: 'Cannot change plugin defaults for this project.',
+          retry: { kind: 'never' },
+        });
+      const { pluginDefaultsPreimage } = context.metadata;
+      if (!pluginDefaultsPreimage)
+        throw new CanopyOperationError({
+          kind: 'invalid_argument',
+          message: 'The project chats were not prepared.',
+          retry: { kind: 'never' },
+        });
+      await admitWorkspace(binding, workspaceId);
+      const manifest = await binding.readManifest(workspaceId);
+      if (
+        manifest.authority !== 'ok' ||
+        fingerprintW5File(manifest.raw) !== pluginDefaultsPreimage
+      )
+        throw new CanopyOperationError({
+          kind: 'conflict',
+          message:
+            'The project changed while its chats were being updated. Refresh and try again.',
+          retry: { kind: 'after_refresh', resource: 'workspaces' },
+        });
+    },
+    update: pluginsUpdate(
+      guardedCalls(binding, options.guard, undefined, true),
+    ),
+  };
+}
+
 export function createW5HostedWorktreeSettingsModule(
   options: W5HostedWorktreeSettingsModuleOptions,
 ): RuntimeModule {
@@ -550,7 +536,6 @@ export function createW5HostedWorktreeSettingsModule(
       ...options.workEntries,
       root: options.host.root,
       readManifest: (workspaceId) => binding.readManifest(workspaceId),
-      // `null`: a partial or unreadable index proves nothing.
       isIndexed: async (workspaceId) => {
         const { entries, authority } = await binding.index.read();
         if (entries.some(({ id }) => id === workspaceId)) return true;
@@ -583,8 +568,6 @@ export function createW5HostedWorktreeSettingsModule(
       }),
     }),
   });
-  // Advertised only with the Work Entry stamp it promises, and revision 4
-  // (built on it) only with the account list too (CAN-10590).
   const coworkUpdateRevision = workEntryHost
     ? options.accountMcpRefs
       ? CORE_WORKSPACE_COWORK_UPDATE_ACCOUNT_MCP_REFS_REVISION
@@ -618,8 +601,6 @@ export function createW5HostedWorktreeSettingsModule(
       [ASSIGN_GROUP]: createSidebarGroupAssignHandler(groupHost.assign),
       ...workEntryHost?.handlers,
     };
-  // Each write passes the daemon's guard (its fence) before deciding. The
-  // writes are offered only with the reconcile's host (manifest gating).
   const fenced = async <T>(
     operation: string,
     params: unknown,
@@ -662,7 +643,6 @@ export function createW5HostedWorktreeSettingsModule(
       streams: {},
     },
     handlers: {
-      // Reads: offered with the reconcile's host, without the write fence.
       queries: {
         [WORK_ENTRY_LIST]: (params) => {
           const list = sidebar?.[WORK_ENTRY_LIST];
@@ -769,7 +749,6 @@ export function createW5HostedWorktreeSettingsModule(
             handlers[COWORK](params, context),
           );
         },
-        // No daemon caller has Electron's lifecycle principals; the marker stands in.
         [CREATE]: async (params, context) => {
           if (
             !context.caller.grants.includes(DAEMON_COWORK_SETTINGS_PEER_GRANT)
@@ -852,7 +831,6 @@ export function createW5HostedWorktreeSettingsModule(
                 'chat_project_create',
               ),
             });
-            // The token goes back unchanged, to a revision 3 caller only.
             const token =
               revision === TOKEN_REVISION ? created.creationToken : undefined;
             const workspace = {
@@ -913,14 +891,6 @@ export function createW5HostedWorktreeSettingsModule(
       },
       streams: {},
     },
-    // `core.worktree.update` revisions 2 and 3 (with the reconcile), CAN-9912;
-    // `core.workspace.cowork.update` revision 3 (the baseline), CAN-10387,
-    // and 4 (legacy account refs), CAN-10590.
-    // `core.workspace.create` revision 3 (the creation token), CAN-9912.
-    // `core.workspace.plugins.update` revision 3 (legacy account refs, with
-    // the account list), CAN-10590.
-    // `core.workEntry.update` revision 2 (title and status, not only the
-    // pin), CAN-9912.
     schemaRevisions: {
       [CREATE]: TOKEN_REVISION,
       ...(workEntryHost && {

@@ -7,7 +7,6 @@ export interface SharedContainerOwnerDepartureFeedbackProps {
   onRetry: () => void;
 }
 
-/** Recovery copy stays shared; hosts own their request and retry state. */
 export function SharedContainerOwnerDepartureFeedback({
   kind,
   retrying,

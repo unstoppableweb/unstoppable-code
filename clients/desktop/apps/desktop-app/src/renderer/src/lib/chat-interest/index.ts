@@ -1,15 +1,3 @@
-/**
- * This renderer's chat interest: the chats it shows (focused), showed
- * recently (warm), expanded delegate runs, and observability entries declared
- * to main on `chat:set-interest`.
- *
- * Started once per renderer ({@link useChatInterestDeclaration} in `App.tsx`
- * and `AppAdvisorWindowApp.tsx`). Targeted store subscriptions mark the
- * interest stale; it is recomputed and, when changed, declared on the next
- * frame. The revisioned chat slice asks for a re-declare after each scope
- * declaration (`requestChatInterestRedeclare`), and tracking declares once on
- * start, so a reloaded page declares again.
- */
 import { useEffect } from 'react';
 import type {
   ChatInterestChatRef,
@@ -62,10 +50,6 @@ export {
 export type { ChatInterestSurface } from './focused-chats';
 export { requestChatInterestRedeclare } from './redeclare';
 
-/**
- * A hidden window may not run animation frames; declare after this long
- * instead, so a change made while hidden still reaches main.
- */
 const HIDDEN_WINDOW_FRAME_FALLBACK_MS = 100;
 
 let observabilityEntriesSupported = true;
@@ -106,11 +90,6 @@ function withoutObservabilityEntries(
   return legacy;
 }
 
-/**
- * Splits a declaration by authority: web core chats follow their live reply
- * through the web core backend, paired-computer chats declare interest over
- * `window.api.pairedComputers`, and only local chats reach local main.
- */
 function splitChatInterest(declaration: ChatInterestDeclaration): {
   readonly local: ChatInterestDeclaration;
   readonly paired: ChatInterestDeclaration;
@@ -142,15 +121,11 @@ async function sendChatInterest(
   interest: ChatInterestDeclaration,
 ): Promise<void> {
   const { local, paired } = splitChatInterest(interest);
-  // Dispatch paired-computer interest independently without blocking local
-  // main's acknowledgment so a stalled paired peer cannot block local
-  // transcript catch-up.
   void declarePairedComputerChatInterest(paired).catch(
     (error: unknown): void => {
       reportClientAppError(error);
     },
   );
-  // Older preloads have no `setInterest`; such a window never declares.
   const chatApi = window.api?.chat;
   if (typeof chatApi?.setInterest !== 'function') {
     return;
@@ -163,7 +138,6 @@ async function sendChatInterest(
     await chatApi.setInterest(local);
   } catch (error) {
     if (local.observabilityEntries === undefined) throw error;
-    // An older host's exact-key check rejects the field: keep chat interest.
     await chatApi.setInterest(withoutObservabilityEntries(local));
     observabilityEntriesSupported = false;
   }
@@ -228,13 +202,10 @@ function requestObservabilitySnapshotCatchUp(): void {
 }
 
 function logSendFailure(error: unknown): void {
-  // Main clears this window's interest when it rejects a declaration, so the
-  // window receives everything until the next change declares again.
   // eslint-disable-next-line no-console
   console.warn('Failed to declare chat interest', error);
 }
 
-/** The chat-store scopes whose active tab {@link computeFocusedChats} reads. */
 function activeTabScopeKeys(surface: ChatInterestSurface): string[] {
   if (surface === 'main') {
     const key = pipelineAssistantScopeKey();
@@ -252,7 +223,6 @@ function subscribeSources(
   invalidate: () => void,
 ): () => void {
   const unsubscribers = [
-    // The assistant's scope resolves after its panel mounts (phase 01g2).
     usePipelineAssistantScopeStore.subscribe((state, previous) => {
       if (state.scopeId !== previous.scopeId) invalidate();
     }),
@@ -273,8 +243,6 @@ function subscribeSources(
         return;
       }
       if (state.worktreeChats === previous.worktreeChats) return;
-      // Streamed content replaces `worktreeChats` often; only an active tab
-      // change in a scope read by its active tab matters here.
       const changed = activeTabScopeKeys(surface).some(
         (key) =>
           state.worktreeChats[key]?.activeTabId !==
@@ -320,10 +288,6 @@ function subscribeSources(
   };
 }
 
-/**
- * Start tracking and declaring this renderer's chat interest. Idempotent per
- * surface; returns a disposer.
- */
 export function startChatInterestTracking(
   surface: ChatInterestSurface,
 ): () => void {
@@ -369,7 +333,6 @@ export function startChatInterestTracking(
     if (running?.dispose === dispose) running = null;
   };
   running = { surface, tracker, dispose };
-  // Declare on page load, even before any source changes.
   tracker.invalidate();
   if (observabilityEntriesInterestRegistry.active()) {
     requestObservabilitySnapshotCatchUp();
@@ -377,17 +340,14 @@ export function startChatInterestTracking(
   return dispose;
 }
 
-/** Track and declare this renderer's chat interest while mounted. */
 export function useChatInterestDeclaration(surface: ChatInterestSurface): void {
   useEffect(() => startChatInterestTracking(surface), [surface]);
 }
 
-/** This renderer's current interest, or `null` before tracking starts. */
 export function getChatInterest(): ChatInterest | null {
   return running?.tracker.current() ?? null;
 }
 
-/** Called with the new interest whenever it changes. */
 export function subscribeChatInterest(
   listener: ChatInterestListener,
 ): () => void {
@@ -397,13 +357,11 @@ export function subscribeChatInterest(
   };
 }
 
-/** Barrier for newest-page catch-up: main must acknowledge focus first. */
 export async function flushChatInterest(): Promise<void> {
   if (!running) throw new Error('Chat interest tracking is not started.');
   await running.tracker.flushNow();
 }
 
-/** Warm a chat ahead of a likely switch; resolves once main acknowledges it. */
 export async function warmUpChat(ref: ChatInterestChatRef): Promise<void> {
   if (!running) throw new Error('Chat interest tracking is not started.');
   await running.tracker.warmUp(ref);

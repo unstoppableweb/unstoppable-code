@@ -1,8 +1,3 @@
-// Model-library access retained for one account and authorized work owner.
-// Personal entitlements stay separate from the optional owner-scoped response.
-// Each network read brackets the saved account identity; stale responses never
-// enter either retained projection. Retention is display-only, not payment proof.
-
 import {
   AI_CREDITS_WORK_OWNER_HEADER,
   type ModelLibraryAccess,
@@ -29,11 +24,9 @@ interface AccessSubscription {
 }
 const accessSubscriptions = new Map<string, AccessSubscription>();
 
-/** One credential/owner stream shared by all mounted picker and lane consumers. */
 export async function subscribeModelLibraryAccess(
   owner: WorkOwner,
   onChanged: (credentialsChanged?: boolean) => void,
-  fetchImpl: typeof fetch = fetch,
 ): Promise<() => void> {
   let credentials: Awaited<ReturnType<typeof getCanopyCloudCredentials>>;
   try {
@@ -44,8 +37,6 @@ export async function subscribeModelLibraryAccess(
       error.code !== 'api-key-required'
     )
       throw error;
-    // Signed out has no library to watch yet (CAN-6557): the watch idles
-    // until an account appears, then asks its consumers to read again.
     const unsubscribe = subscribeCanopyCloudAccountChanges((): void => {
       unsubscribe();
       onChanged(true);
@@ -78,7 +69,7 @@ export async function subscribeModelLibraryAccess(
     const run = async (): Promise<void> => {
       while (!controller.signal.aborted) {
         try {
-          const response = await fetchImpl(
+          const response = await fetch(
             `${credentials.baseUrl}/api/v1/ai-credits/model-library/stream`,
             {
               headers: {
@@ -177,14 +168,6 @@ export async function subscribeModelLibraryAccess(
   };
 }
 
-/**
- * The single retained answer.
- *
- * One entry, not a map: only the saved credential's account can be asked
- * about, so an entry for any other account is by definition stale. Replacing
- * rather than accumulating is what makes "never reuse another account's cached
- * value" structural instead of a lookup every caller has to get right.
- */
 let retained: {
   readonly accountKey: string;
   readonly access: ModelLibraryAccess;
@@ -229,7 +212,6 @@ function projectWorkModelLibraryAccess(
     : { status: 'unknown' };
 }
 
-/** Identity of the saved credential's account; see the shared helper. */
 export function modelLibraryAccountKey(
   entry: CanopyCloudAccountEntry | null | undefined,
 ): string | null {
@@ -244,19 +226,10 @@ async function readAccountKey(): Promise<string | null> {
   }
 }
 
-/**
- * Fold one probe result into the retained answer for `accountKey`.
- *
- * Exported for tests; production callers use
- * {@link probeEntitlementsWithModelLibrary}, which supplies the identity
- * bracket this relies on.
- */
 export function projectModelLibraryAccess(
   accountKey: string | null,
   probe: EntitlementsSummaryProbe,
 ): CanopyCloudModelLibraryAccessState {
-  // Drop an answer about anyone else before deciding anything, so no branch
-  // below can hand it back.
   if (retained !== null && retained.accountKey !== accountKey) {
     retained = null;
   }
@@ -267,28 +240,15 @@ export function projectModelLibraryAccess(
       return { status: 'reported', access: probe.modelLibrary.access };
     }
     if (probe.modelLibrary.status === 'not-reported') {
-      // A definitive answer from a server without the gate. Clear the retained
-      // value too: a rolled-back server must not leave this account pinned to
-      // a lock the server no longer applies.
       retained = null;
       return { status: 'not-reported' };
     }
   }
-  // Transient failure or an unreadable field: neither is evidence of a change.
   return retained === null
     ? { status: 'unknown' }
     : { status: 'retained', access: retained.access };
 }
 
-/**
- * Probe entitlements and resolve personal model-library access for the
- * account that was saved for the WHOLE request.
- *
- * The account is read before and after the network call. A sign-in, sign-out,
- * or account switch during the request means the response describes a
- * credential that is no longer the saved one, so it is reported as `unknown`
- * and never written to the retained answer.
- */
 export async function probeEntitlementsWithModelLibrary(
   owner?: WorkOwner,
 ): Promise<{
@@ -335,10 +295,6 @@ export async function probeEntitlementsWithModelLibrary(
   };
 }
 
-/**
- * The retained access for `accountKey` and the optional work owner, without contacting the
- * cloud. `undefined` when nothing valid is held for that exact account.
- */
 export function readRetainedModelLibraryAccess(
   accountKey: string | null,
   owner?: WorkOwner,
@@ -350,10 +306,4 @@ export function readRetainedModelLibraryAccess(
   return retained !== null && retained.accountKey === accountKey
     ? retained.access
     : undefined;
-}
-
-/** Test-only: resets module state between Jest cases. */
-export function resetModelLibraryAccessForTests(): void {
-  retained = null;
-  retainedWork.clear();
 }

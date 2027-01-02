@@ -27,26 +27,21 @@ export interface W5FileIssue {
     | 'unknown-artifact'
     | 'log-mismatch'
     | 'untracked-file'
-    /** An unreadable lifecycle journal entry the user moved aside (CAN-5335). */
     | 'quarantined-journal';
 }
 export type W5DiagnosisScope = 'all-artifacts' | 'w5-owned';
 
 export interface W5Diagnosis {
   readonly files: readonly W5FileIssue[];
-  /** Journal files needing attention, not consistent completed history; null if the directory is unavailable. */
   readonly destructiveJournalArtifactCount: number | null;
   readonly logIssue: 'unavailable' | 'incompatible-schema' | null;
-  /** Commits not yet applied, oldest first. */
   readonly commits: readonly {
     readonly commitId: number;
     readonly operation: string;
     readonly state: string;
     readonly diagnostics: string | null;
-    /** Operations of the receipts (keys) the commit holds; abandoning it releases them. */
     readonly receiptOperations: readonly string[];
   }[];
-  /** Each reservation's operation and state (A24): resolve decisions key on both. */
   readonly reservations: readonly {
     readonly reservationId: string;
     readonly operation: string;
@@ -78,7 +73,6 @@ async function countDestructiveJournalArtifacts(
   return countDestructiveJournalsNeedingAttention(evidence);
 }
 
-/** No journal scanner reads these; each is user-moved evidence, never deleted. */
 async function reportQuarantinedJournals(
   w5Root: string,
   issues: W5FileIssue[],
@@ -98,9 +92,6 @@ async function reportQuarantinedJournals(
 }
 
 async function copyLogForDiagnosis(logPath: string): Promise<DiagnosticCopy> {
-  // SQLite readOnly can create/change source WAL/SHM files. Inspect a private
-  // copy, including WAL, so even interrupted decisions are visible without
-  // touching source bytes. Never copy the SHM index; SQLite rebuilds it here.
   const temporary = await mkdtemp(join(tmpdir(), 'canopy-w5-diagnose-'));
   try {
     const copied = new Map<string, Buffer>();
@@ -151,11 +142,6 @@ async function copyLogForDiagnosis(logPath: string): Promise<DiagnosticCopy> {
   }
 }
 
-/**
- * Offline-only reader: does not open W5CommitLog or its auto-recovering host.
- * No migration, recovery, compensation, reservation transition or file write.
- * Kept outside the running desktop graph; production exposure remains blocked.
- */
 export async function diagnoseW5State(
   dataRoot: string,
   scope: W5DiagnosisScope = 'all-artifacts',
@@ -195,7 +181,6 @@ export async function diagnoseW5State(
         ids.add(entry.name);
         if (!workspaceTypes.has(entry.name))
           issues.push({ path: entry.name, reason: 'unknown-artifact' });
-        // Workspace payloads are cloned, not owned or interpreted by W5.
         if (scope === 'all-artifacts')
           for (const child of await readdir(join(root, entry.name), {
             withFileTypes: true,
@@ -233,7 +218,6 @@ export async function diagnoseW5State(
   const reservations: Array<W5Diagnosis['reservations'][number]> = [];
   let copy: DiagnosticCopy | undefined;
   try {
-    // Check the complete parent chain, including sidecars, before SQLite opens.
     for (const path of [dataRoot, join(dataRoot, 'w5')]) {
       const stat = await lstat(path);
       if (!stat.isDirectory() || stat.isSymbolicLink())
@@ -245,7 +229,6 @@ export async function diagnoseW5State(
       'commit-log.sqlite-shm',
       'backups',
       'restore-evidence',
-      // CAN-9912 D3-3a: the journal writer's backups and temporary files.
       'destructive-lifecycles-backup',
     ]);
     const logArtifacts = await readdir(join(dataRoot, 'w5'), {
@@ -352,7 +335,6 @@ export async function diagnoseW5State(
         )
           throw new Error('Invalid file receipt');
         const path = relative(root, row.path).split('\\').join('/');
-        // Never inspect a path supplied by the log outside the three namespaces.
         if (
           join(root, path) !== row.path ||
           !/^(index\.json(?:\.bak)?|[a-zA-Z0-9_-]+\/(workspace|worktrees)\.json)$/.test(
@@ -365,7 +347,7 @@ export async function diagnoseW5State(
         tracked.add(path);
         if (!images.has(path)) await inspect(path, false);
         const bytes = images.get(path);
-        if (bytes === undefined) continue; // Already reported unreadable/non-file.
+        if (bytes === undefined) continue;
         const fingerprint =
           bytes === null
             ? null

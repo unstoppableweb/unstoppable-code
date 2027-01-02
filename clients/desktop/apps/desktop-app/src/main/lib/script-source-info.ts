@@ -22,13 +22,6 @@ import { toScriptSourceLayer } from './script-resolver';
 import { validateId } from './validation';
 import { ScriptHookSettingsRefusedError } from '@canopy/core-runtime/node/w5/workspace-metadata/settings';
 
-/*
- * Compatibility projections of the script settings reads over
- * `core.script.definition.*` (CAN-4153). Requests are validated as before, so
- * malformed input keeps its legacy error, and a runtime failure rethrows its
- * original cause, so callers see the same messages.
- */
-
 type ScriptDefinitionDispatcher = Pick<DesktopCanopyDispatcher, 'query'>;
 
 function reading(caller: CanopyCallerDescriptor): {
@@ -37,7 +30,6 @@ function reading(caller: CanopyCallerDescriptor): {
   return { caller: { ...caller, grants: [CORE_SCRIPT_GRANTS.read] } };
 }
 
-/** The portable target and script name of a legacy source-info request. */
 export function scriptSourceInfoTarget(request: ScriptSourceInfoRequest): {
   name: string;
   target: CoreScriptTarget;
@@ -94,7 +86,6 @@ export function toScriptSourceInfoResponse(
   };
 }
 
-/** `script:source-info` and `portal.script.source_info`. */
 export async function readScriptSourceInfo(
   dispatcher: ScriptDefinitionDispatcher,
   caller: CanopyCallerDescriptor,
@@ -112,7 +103,6 @@ export async function readScriptSourceInfo(
   );
 }
 
-/** Each enabled script's command, by name. */
 export function toScriptCommands(
   result: CoreScriptDefinitionListResult,
 ): Record<string, string> {
@@ -125,11 +115,6 @@ export function toScriptCommands(
   return commands;
 }
 
-/**
- * `workspace:read-scripts` and `portal.workspace.scripts.get`: the commands of
- * a workspace's own top-level script settings, which are the project's own
- * settings in a single-repository workspace.
- */
 export async function readWorkspaceScriptCommands(
   dispatcher: ScriptDefinitionDispatcher,
   caller: CanopyCallerDescriptor,
@@ -147,8 +132,6 @@ export async function readWorkspaceScriptCommands(
       ),
     );
   } catch (error) {
-    // These reads always answered an absent or unreadable manifest with no
-    // scripts.
     if (
       (error instanceof ScriptHookSettingsRefusedError &&
         error.reason === 'configuration-unavailable') ||

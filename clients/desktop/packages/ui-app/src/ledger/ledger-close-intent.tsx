@@ -8,7 +8,6 @@ export type LedgerCloseIntentKind = 'OPERATION' | 'TASK';
 export interface LedgerCloseIntentPromptProps {
   readonly openCount: number;
   readonly kind: LedgerCloseIntentKind;
-  /** More may be open than were counted; the copy then says "at least". */
   readonly openCountIsLowerBound?: boolean;
   readonly onChoose: (
     choice: LedgerCloseIntentChoice,

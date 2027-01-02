@@ -1,45 +1,5 @@
 'use client';
 
-/**
- * A custom Bot's trigger sources (CAN-10216): what starts the Bot from
- * Linear, GitHub or a webhook, after the Bot's Slack settings when the host
- * shows them (CAN-10305). Presentational: the host reads and saves the
- * Bot's triggers and passes each change on. The web shows every source in
- * tabs, read only; desktop's Triggers table opens one source at a time in a
- * dialog (`only`): New trigger (`BotTriggerAddPanel`) or a row's Edit
- * (`BotTriggerEditPanel`), CAN-10654.
- *
- * Patterns it reuses:
- * - One tab per source, navigation only: `SegmentedControl` with
- *   `semantics="tabs"`, as Settings → Memory's mode switch.
- * - A source not set up is a `BotSourceIntro`: a heading that says what
- *   happens, one line, one primary button.
- * - Each event is a settings toggle row with one muted line, as Bot
- *   settings' "Always allow Bot changes" (`SettingsRowsRow` + `ToggleSwitch`).
- * - Text to type or apply elsewhere is a shared `Chip`: click to copy.
- * - The webhook's URL (CAN-10218) sits in its row as Settings → External
- *   agents shows a command: a sunken `Surface` with a bare `CodeBlock`, a
- *   `CopyButton` and Regenerate behind a confirm. The host creates, reads and
- *   removes it (`webhook`); a host without it says the URL is available soon.
- * - Source actions sit in one ghost ⋯ menu, as `DetailMoreMenu` draws it.
- * - Read-only (`readOnly`, web Remote Control, CAN-10466): a neutral notice
- *   says where to change them, as read-only Bot settings do; toggles are
- *   disabled and nothing offers an action. The webhook shows only whether
- *   its URL is set.
- * - A Bot made from a template (CAN-10493): a source not set up names what
- *   the template suggests on its own line above the usual one; Turn on sets
- *   it up with exactly those events once the source's prerequisite holds.
- *   A read-only host passes no template, so the web shows no suggestion.
- * - Telegram (CAN-10499), after Slack: one line saying where the person's
- *   Telegram link sends messages, with at most one button (Open
- *   Connections, or Turn on for this computer), then the Answer Telegram
- *   messages toggle. Links are managed only in Settings → Connections.
- * - Gmail (CAN-10507), last, where the host passes `gmail`: Turn on, then
- *   the computer's Gmail status, the New email toggle and the filter
- *   (`GmailTriggerSection`). A computer that doesn't say whether Gmail is
- *   set up (web, older or newer than this browser) shows that, never "not
- *   set up".
- */
 import {
   Fragment,
   useCallback,
@@ -108,7 +68,10 @@ import {
   REPLAY_BLOCK_CLASS,
   REPLAY_MASK_CLASS,
 } from '@canopy/ui-shared/lib/replay-privacy';
-import { BOT_TRIGGERS_COPY as COPY } from '../bots-copy';
+import {
+  BOT_TRIGGERS_COPY as COPY,
+  DEFAULT_BOT_SETTINGS_COPY,
+} from '../bots-copy';
 import {
   useEnsureDefaultLinearLabel,
   type LinearConnectionState,
@@ -145,119 +108,48 @@ import {
 
 const MENU_GAP = 4;
 
-/** How a tab pins a project to the Bot before it turns on (CAN-10616 P7). */
 export interface BotTriggersPinProject {
-  /** The host's project picker; `picked` is `''` until one is chosen. */
   readonly renderPicker: (
     picked: string,
     onPick: (projectId: string) => void,
   ) => ReactNode;
-  /** Pins `projectId` to the Bot. Resolves whether it was pinned. */
   readonly pin: (projectId: string) => Promise<boolean>;
 }
 
 export interface BotTriggersPanelProps {
   readonly botId: string;
   readonly botName: string;
-  /** The stored triggers; `null` while they are read or after a failed read. */
   readonly triggers: BotTriggersShown | null;
   readonly loadFailed: boolean;
-  /** Why the last change wasn't saved; the host reads the stored value again. */
   readonly failure: BotsWriteFailureReason | null;
   readonly onRetry: () => void;
   readonly onChange: (change: BotTriggerChange) => void;
-  /** Whether the Bot has pinned projects: where GitHub events come from. */
   readonly hasPinnedProjects: boolean;
-  /**
-   * CAN-10616 P7: a tab that needs a pinned project, for a Bot with none,
-   * offers the host's project picker inline; Turn on pins the picked
-   * project, then turns the source on. Absent: the tab asks for a pin.
-   */
   readonly pinProject?: BotTriggersPinProject;
-  /**
-   * The pinned projects' names, or none when the host can't name every one
-   * (the lines then say "its pinned projects").
-   */
   readonly repositories: readonly string[];
-  /**
-   * Labels Change label offers besides the Bot's default and its current
-   * one (the Linear workspace's, once Linear is connected).
-   */
   readonly linearLabels?: readonly string[];
-  /**
-   * The Linear connection for this computer (CAN-10221). Without it the
-   * Linear tab sets up at once, as before Linear was live.
-   */
   readonly linear?: LinearTriggerConnection;
-  /**
-   * The Bot's webhook URL (CAN-10218): Create URL, Regenerate and Remove go
-   * through it. Without it the webhook row says its URL is available soon.
-   */
   readonly webhook?: BotWebhookHost;
-  /**
-   * Sets this computer up for agents in place (CAN-10271). Without it, a
-   * computer that isn't set up only says so.
-   */
   readonly thisComputer?: BotThisComputerSetupHost;
-  /**
-   * The Bot's Slack settings, the first tab (CAN-10305); absent or `null`
-   * while Slack isn't shown for this Bot, so there is no Slack tab.
-   */
   readonly slack?: ReactNode;
-  /**
-   * The Telegram tab (CAN-10499); absent where the host doesn't show it, so
-   * there is no Telegram tab.
-   */
   readonly telegram?: BotTelegramTrigger;
-  /**
-   * The Gmail tab (CAN-10507): the computer's Gmail status and what the host
-   * can do about it. Absent where the host doesn't show Gmail.
-   */
   readonly gmail?: BotGmailTrigger;
-  /**
-   * Shown but not changed here (CAN-10466): nothing calls `onChange`, and the
-   * host passes no `linear`, `webhook` or `thisComputer`.
-   */
   readonly readOnly?: BotTriggersReadOnly;
-  /**
-   * The template the Bot was created from, as it recorded it (CAN-10493):
-   * a source not set up shows what it suggests. Absent or `null` shows none.
-   */
   readonly createdFromTemplate?: BotTemplateProvenance | null;
   readonly testIdPrefix: string;
-  /**
-   * Just this source, without the source tabs: the Triggers tab's dialog
-   * for one kind of trigger (New trigger, or a row's Edit).
-   */
   readonly only?: TriggersSubTab;
-  /**
-   * With `only` on a saved source: what the dialog shows in place of the
-   * source's switches (the events to add, or one trigger's options), under
-   * the source's own status (connection, this computer).
-   */
   readonly setUpContent?: ReactNode;
 }
 
-/** What a read-only host knows beyond the triggers themselves. */
 export interface BotTriggersReadOnly {
-  /** Whether the Bot's webhook has a URL; the URL itself isn't shown. */
   readonly webhookUrlSet: boolean;
 }
 
-/** What a host gives the Webhook tab for the Bot's URL. */
 export interface BotWebhookHost {
-  /** The Bot's URL; `null` when none works, `undefined` while it is read. */
   readonly url: string | null | undefined;
-  /** Why the last Create, Regenerate or Remove failed, as shown. */
   readonly failure: string | null;
-  /** Create URL and Regenerate: a new URL; the old one stops working. */
   readonly rotate: () => void;
-  /** Remove: the URL stops working, then the webhook is removed. */
   readonly remove: () => void;
-  /**
-   * Create URL can't work until this computer is set up for agents: it has
-   * no relay identity, or the last Create was refused for it.
-   */
   readonly needsComputerSetup: boolean;
 }
 
@@ -292,9 +184,6 @@ export function BotTriggersPanel(props: BotTriggersPanelProps): JSX.Element {
     setRemembered(next);
     rememberTriggersTab(botId, next);
   };
-  // Telegram shows once its read says it is offered here, or while that
-  // read runs when it was the tab left open, so it neither flashes nor
-  // jumps.
   const telegram = props.telegram;
   const telegramShown =
     telegram !== undefined &&
@@ -306,21 +195,15 @@ export function BotTriggersPanel(props: BotTriggersPanelProps): JSX.Element {
       (option !== 'telegram' || telegramShown) &&
       (option !== 'gmail' || props.gmail !== undefined),
   );
-  // A tab chosen but not shown (Slack, Telegram or Gmail off here): Linear,
-  // without forgetting the choice. A dialog's one source is always shown.
   const tab: TriggersSubTab =
     props.only ?? (tabs.includes(chosen) ? chosen : 'linear');
   const [removing, setRemoving] = useState<TriggersTabSource | null>(null);
-  // Once this computer is set up, Linear reads its computers again (both
-  // tabs use that read), and the webhook does what was asked: Create URL, or
-  // the Regenerate that was refused.
   const { linear, webhook } = props;
   const telegramWatchSetUp = props.telegram?.watchSetUp;
   const onSetUp = useCallback(
     (source: ThisComputerSetupSource): void => {
       linear?.retry();
       if (source === 'webhook') webhook?.rotate();
-      // Telegram reads its link until it no longer says Set up (T7).
       if (source === 'telegram') telegramWatchSetUp?.();
     },
     [linear, telegramWatchSetUp, webhook],
@@ -513,10 +396,6 @@ export function BotTriggersPanel(props: BotTriggersPanelProps): JSX.Element {
   );
 }
 
-/**
- * A source's intro, left-aligned with the panel: a small muted icon, a
- * heading that says what happens, one muted line, then its one action.
- */
 export function BotSourceIntro({
   icon: Icon,
   testId,
@@ -544,16 +423,9 @@ export function BotSourceIntro({
   );
 }
 
-/**
- * Whether a tab stops at "this computer isn't set up for agents" (CAN-10271):
- * Linear can't name this computer among the person's paired ones; the
- * webhook can't create its URL for the same reason, or because its host says
- * so. Only where the host can set this computer up.
- */
 function needsComputerSetup(
   { thisComputer, linear, webhook }: BotTriggersPanelProps,
   source: TriggersTabSource,
-  /** Set up here since: Linear's earlier read no longer counts. */
   succeeded: boolean,
 ): boolean {
   if (thisComputer === undefined) return false;
@@ -567,7 +439,6 @@ function needsComputerSetup(
   return false;
 }
 
-/** A set-up source waiting for this computer: the notice above its toggles. */
 function ComputerSetupNotice({
   source,
   setup,
@@ -605,7 +476,6 @@ function ComputerSetupNotice({
   );
 }
 
-/** A tab that waits for this computer: one line and one button. */
 function ComputerSetupState({
   source,
   suggestion,
@@ -615,11 +485,9 @@ function ComputerSetupState({
   prefix,
 }: {
   readonly source: ThisComputerSetupSource;
-  /** What the Bot's template suggests here, if anything. */
   readonly suggestion: ReactNode;
   readonly setup: ThisComputerSetup;
   readonly appName: string;
-  /** Why the source's own step (the webhook's Create) last failed. */
   readonly sourceFailure: string | null;
   readonly prefix: string;
 }): JSX.Element {
@@ -662,10 +530,6 @@ function ComputerSetupState({
   );
 }
 
-/**
- * Change label's choices: the Bot's default first, then its current label
- * and the host's, each once.
- */
 function linearLabelChoice(
   { botName, linearLabels = [], linear, onChange }: BotTriggersPanelProps,
   stored: string | null,
@@ -692,10 +556,6 @@ interface LabelChoice {
   readonly onPick: (label: string) => void;
 }
 
-/**
- * The line naming what the Bot's template suggests for `source` ("Suggested
- * by PR reviewer: Review requested"), or `null`. Never on a read-only host.
- */
 function suggestionLine(
   props: BotTriggersPanelProps,
   source: TriggersTabSource,
@@ -716,7 +576,6 @@ function suggestionLine(
   );
 }
 
-/** A not-set-up state's subtitle: the template's suggestion, then `line`. */
 function withSuggestion(suggestion: ReactNode, line: ReactNode): ReactNode {
   return suggestion === null ? (
     line
@@ -728,11 +587,6 @@ function withSuggestion(suggestion: ReactNode, line: ReactNode): ReactNode {
   );
 }
 
-/**
- * Turn on for a source the Bot's template suggests: exactly its events
- * (Linear with the Bot's default label). `null` when it suggests nothing
- * here, and for the webhook, whose Create URL turns on its one event.
- */
 function suggestedSetUp(
   { createdFromTemplate, botName }: BotTriggersPanelProps,
   source: TriggersTabSource,
@@ -758,10 +612,6 @@ function suggestedSetUp(
   return null;
 }
 
-/**
- * What Turn on saves for a source not set up: the template's suggestion,
- * else the source with its default events (Linear with the Bot's label).
- */
 function setUpChange(
   props: BotTriggersPanelProps,
   source: TriggersTabSource,
@@ -774,7 +624,6 @@ function setUpChange(
   );
 }
 
-/** A tab whose source isn't set up: one line and one button. */
 function SetUpSource(
   props: BotTriggersPanelProps & {
     readonly source: TriggersTabSource;
@@ -829,14 +678,12 @@ function SetUpSource(
       <PickProjectThenSetUp
         {...props}
         pinProject={rest.pinProject}
-        // New trigger's dialog pins only, then shows the events to pick.
         change={props.only === undefined ? setUpChange(props, source) : null}
       />
     );
   const setUpLine = noPins
     ? COPY.setUpLine.githubNoPins
     : COPY.setUpLine[source];
-  // Linear is connected here: say to which workspace (CAN-10234).
   const line = withSuggestion(
     suggestionLine(props, source, prefix),
     linear?.state.kind === 'ready' ? (
@@ -848,7 +695,6 @@ function SetUpSource(
       setUpLine
     ),
   );
-  // Create URL asks the host for the URL; the host saves the webhook with it.
   const createUrl = source === 'webhook' ? webhook : undefined;
   return (
     <div className="flex flex-col gap-2">
@@ -887,18 +733,11 @@ function SetUpSource(
   );
 }
 
-/**
- * CAN-10616 P7: a tab that needs a pinned project, for a Bot with none. The
- * heading, the template's suggestion on its own line, one line, then the
- * host's project picker and Turn on: it pins the picked project, and only
- * once that is saved turns the source on. One Turn on at a time.
- */
 function PickProjectThenSetUp(
   props: BotTriggersPanelProps & {
     readonly source: TriggersTabSource;
     readonly prefix: string;
     readonly pinProject: BotTriggersPinProject;
-    /** Saved once the pin is; `null` pins only (Continue). */
     readonly change: BotTriggerChange | null;
   },
 ): JSX.Element {
@@ -977,10 +816,6 @@ function PickProjectThenSetUp(
   );
 }
 
-/**
- * The Gmail tab: unknown when the computer doesn't say, Turn on when Gmail
- * isn't set up, or its section.
- */
 function GmailTab(
   props: BotTriggersPanelProps & {
     readonly settings: BotTriggersShown['gmail'];
@@ -1011,10 +846,6 @@ function GmailTab(
   );
 }
 
-/**
- * Text the person types or applies elsewhere (a mention, a label, a user, a
- * repository). Clicking copies exactly that text.
- */
 function CopyText({
   text,
   testId,
@@ -1061,7 +892,6 @@ function RepositoryNames({
   );
 }
 
-/** A source whose tab is a toggle row per event: all but Gmail. */
 type EventsTabSource = Exclude<TriggersTabSource, 'gmail'>;
 
 function eventLine(
@@ -1138,11 +968,6 @@ function eventLine(
   }
 }
 
-/**
- * Why the last save of the Bot's triggers failed, as a notice; nothing
- * when it didn't. The one wording, for the tabs, the dialogs and the
- * Triggers table.
- */
 export function BotTriggersFailure({
   failure,
   testId,
@@ -1158,7 +983,6 @@ export function BotTriggersFailure({
   );
 }
 
-/** One set-up source: a toggle row per event, under its status. */
 function SourceSection(
   props: BotTriggersPanelProps & {
     readonly source: EventsTabSource;
@@ -1215,12 +1039,6 @@ function SourceSection(
   return <SourceStatus {...props}>{section}</SourceStatus>;
 }
 
-/**
- * A source's status above what it shows (its switches, or a dialog's
- * events or options): this computer not set up for it, Linear connected
- * (Disconnect), or Linear set up but not connected here (Connect). Gmail
- * and GitHub have none here (Gmail's sits in its own section).
- */
 function SourceStatus(
   props: BotTriggersPanelProps & {
     readonly source: TriggersTabSource;
@@ -1232,8 +1050,6 @@ function SourceStatus(
   const { source, prefix, children: section } = props;
   const id = `${prefix}-${source}`;
   const linear = source === 'linear' ? props.linear : undefined;
-  // Set up, but this computer isn't: Linear can't reach it, or the
-  // webhook's Regenerate was refused for it.
   const waitsForComputer =
     source === 'linear'
       ? needsComputerSetup(props, 'linear', props.computerSetup.succeeded)
@@ -1267,8 +1083,6 @@ function SourceStatus(
     );
   if (linear === undefined || linear.state.kind === 'loading')
     return <>{section}</>;
-  // Set up but not connected here: the toggles stay, with why they don't
-  // start the Bot yet and the way to fix it.
   return (
     <Stack gap="section">
       <Notice
@@ -1289,7 +1103,6 @@ function SourceStatus(
   );
 }
 
-/** Where Linear is connected; the workspace's name is masked. */
 function LinearConnectedLine({
   workspaceName,
 }: {
@@ -1302,10 +1115,6 @@ function LinearConnectedLine({
   );
 }
 
-/**
- * Linear is connected here (CAN-10234): the workspace, and Disconnect after
- * a confirm. Disconnecting stops Linear for every Bot on this computer.
- */
 function LinearConnected({
   linear,
   workspaceName,
@@ -1360,7 +1169,6 @@ function LinearConnected({
   );
 }
 
-/** Fixed copy around a name the person chose, which session replay masks. */
 function Masked({
   parts,
   name,
@@ -1377,15 +1185,10 @@ function Masked({
   );
 }
 
-/**
- * A Bot whose name has no letters or digits gets the fallback handle `bot`,
- * which every such Bot shares.
- */
 function hasNoHandleOfItsOwn(botName: string): boolean {
   return !/[a-z0-9]/i.test(botName);
 }
 
-/** The Linear tab's line for a connection that isn't ready. */
 export function linearStateLine(
   state: LinearConnectionState,
   setUp: boolean,
@@ -1418,11 +1221,6 @@ export function linearStateLine(
   }
 }
 
-/**
- * The one button that moves a Linear connection forward: install (connect,
- * which continues to the app install for an admin), connect again, move
- * Linear to this computer after a confirm, or read again.
- */
 export function LinearConnectAction({
   linear,
   id,
@@ -1457,8 +1255,6 @@ export function LinearConnectAction({
       onClick = linear.cancel;
       break;
     case 'signed_out':
-      // The line says to log in first: the host's log-in when it has one
-      // (CAN-10689), else Connect waits for a log-in made elsewhere.
       if (linear.signIn !== undefined) {
         label = COPY.linear.logIn;
         onClick = linear.signIn;
@@ -1529,12 +1325,6 @@ export function LinearConnectAction({
   );
 }
 
-/**
- * The webhook URL as one line, as Settings → External agents shows a
- * command. It truncates to fit and shows in full on hover. A Bot whose URL
- * stopped working (regenerated elsewhere, or a save that failed) offers a
- * new one.
- */
 function WebhookUrl({
   webhook,
   id,
@@ -1649,10 +1439,6 @@ function WebhookUrl({
   );
 }
 
-/**
- * The source's ⋯ on the tab row: Remove, and for Linear Change label, which
- * opens a label picker at the same place.
- */
 function SourceMoreMenu({
   name,
   id,
@@ -1777,15 +1563,6 @@ function SourceMoreMenu({
   );
 }
 
-/**
- * The Telegram tab (CAN-10612, T6/T9): every state that isn't ready follows
- * the Linear tab's setup pattern (a centred heading, one line and one
- * primary button), each leading to the next: set up this computer, connect
- * Telegram, send Telegram here, turn it on here. Only when ready does the
- * Answer Telegram messages switch show, with a worked example and a quiet
- * Manage in Connections link. Read only (web Remote Control), the steps
- * show with no button.
- */
 function TelegramSection({
   telegram,
   botName,
@@ -1799,7 +1576,6 @@ function TelegramSection({
   readonly telegram: BotTelegramTrigger;
   readonly botName: string;
   readonly readOnly: boolean;
-  /** The Bot's settings couldn't be read, so the switch isn't known. */
   readonly loadFailed: boolean;
   readonly onRetry: () => void;
   readonly computerSetup: ThisComputerSetup | null;
@@ -1808,7 +1584,6 @@ function TelegramSection({
 }): JSX.Element | null {
   const [confirmingMove, setConfirmingMove] = useState(false);
   const { link } = telegram;
-  // The confirm belongs to the step that asked; another step drops it.
   const canMove = link.kind === 'elsewhere' || link.kind === 'offline';
   if (confirmingMove && !canMove) setConfirmingMove(false);
   if (link.kind === 'loading' || link.kind === 'unavailable')
@@ -1921,10 +1696,6 @@ export interface TelegramStepView {
   readonly failure: string | null;
 }
 
-/**
- * The setup step a not-ready Telegram tab shows (T6); the New Bot setup's
- * step 4 shows the same step for Telegram (CAN-10623).
- */
 export function telegramStep(
   telegram: BotTelegramTrigger,
   botName: string,
@@ -2098,7 +1869,6 @@ export function telegramStep(
   }
 }
 
-/** Ready: the switch, a worked example (T9), and Manage in Connections. */
 function TelegramReady({
   telegram,
   botName,
@@ -2185,6 +1955,14 @@ function TelegramReady({
               {S.groupOutro}
             </span>
           </div>
+          {telegram.answersUnnamed === true ? (
+            <p
+              className="pt-1 text-xs fg-secondary"
+              data-testid={`${id}-answers-unnamed`}
+            >
+              {DEFAULT_BOT_SETTINGS_COPY.answersTelegram}
+            </p>
+          ) : null}
           {answers === 'unknown' ? (
             <p
               className="pt-1 text-xs fg-tertiary"
@@ -2221,7 +1999,6 @@ function TelegramReady({
   );
 }
 
-/** The Telegram account's name, kept out of session replay. */
 function TelegramAccount({ name }: { readonly name: string }): JSX.Element {
   return (
     <span className={REPLAY_BLOCK_CLASS}>
@@ -2230,11 +2007,6 @@ function TelegramAccount({ name }: { readonly name: string }): JSX.Element {
   );
 }
 
-/**
- * Keeps the Bot's default Linear label made sure of while the Triggers tab
- * is open (CAN-10221 C4), wherever its switches are: the table's, or a
- * dialog's. Renders nothing.
- */
 export function BotLinearLabelKeeper({
   linear,
   triggers,
@@ -2248,7 +2020,6 @@ export function BotLinearLabelKeeper({
   return null;
 }
 
-/** A dialog's footer: its actions, right-aligned. */
 function DialogActions({
   children,
 }: {
@@ -2268,7 +2039,6 @@ function eventName(kind: string): string {
   return names[kind] ?? kind;
 }
 
-/** An event's muted line in New trigger, as the source's switch shows it. */
 function addEventLine(
   props: BotTriggersPanelProps,
   source: TriggersTabSource,
@@ -2281,12 +2051,6 @@ function addEventLine(
   return known === undefined ? null : eventLine(known, props, label, id);
 }
 
-/**
- * Whether New trigger for `source` shows its step first: Gmail and the
- * webhook not set up (Turn on, Create URL), Linear not connected here (or
- * this computer not set up for it), GitHub with no pinned project, or a
- * source this computer can't say anything about.
- */
 function addNeedsStep(
   props: BotTriggersPanelProps,
   triggers: BotTriggersShown,
@@ -2306,13 +2070,6 @@ function addNeedsStep(
   }
 }
 
-/**
- * New trigger for one source (CAN-10654): checkboxes for the events not on
- * yet, then Add. A source that needs a step first shows that step instead;
- * once it is done the events show. Add hands the picked events to the
- * host, which plans the writes from the saved settings
- * (`planBotTriggerAdd`). Everything already on: says so, with Close.
- */
 export function BotTriggerAddPanel(
   props: BotTriggersPanelProps & {
     readonly source: TriggersTabSource;
@@ -2323,8 +2080,6 @@ export function BotTriggerAddPanel(
   const { source, triggers, onAdd, onDone, botName } = props;
   const prefix = `${props.testIdPrefix}-trigger-add-${source}`;
   const [picked, setPicked] = useState<readonly string[]>([]);
-  // Whether the source wasn't set up when this dialog first read it: its
-  // step (Turn on, Create URL) then sets it up here, and that's done.
   const [setUpHere, setSetUpHere] = useState<boolean | null>(null);
   if (setUpHere === null && triggers !== null && !props.loadFailed)
     setSetUpHere(triggers[source] === null);
@@ -2337,8 +2092,6 @@ export function BotTriggerAddPanel(
     settings !== null &&
     settings !== undefined &&
     options.length === 0;
-  // Set up here with nothing left to pick: its row is in the table. The
-  // webhook stays open on its new URL.
   useEffect(() => {
     if (doneHere && source !== 'webhook') onDone();
   }, [doneHere, onDone, source]);
@@ -2431,10 +2184,8 @@ export function BotTriggerAddPanel(
   return <BotTriggersPanel {...props} only={source} setUpContent={content} />;
 }
 
-/** A trigger whose Edit has options of its own (GitHub has none). */
 export type BotTriggerEditSource = 'linear' | 'gmail' | 'webhook';
 
-/** One trigger's options as saved now: what its Edit shows. */
 export type BotTriggerEditTarget =
   | { readonly source: 'linear'; readonly label: string | null }
   | {
@@ -2444,10 +2195,6 @@ export type BotTriggerEditTarget =
     }
   | { readonly source: 'webhook' };
 
-/**
- * What a row's Edit shows, from what is read now; `null` once the source
- * is gone (removed here or in another window), so the host closes it.
- */
 export function botTriggerEditTarget(
   input: {
     readonly triggers: BotTriggersShown | null;
@@ -2473,12 +2220,6 @@ export function botTriggerEditTarget(
   }
 }
 
-/**
- * Edit one trigger (CAN-10654): only its own options, under its source's
- * status. Linear: the label that hands an issue over (Save / Cancel).
- * Gmail: its filters, each saved as it changes. Webhook: its URL, to copy
- * or regenerate.
- */
 export function BotTriggerEditPanel(
   props: BotTriggersPanelProps & {
     readonly target: BotTriggerEditTarget;
@@ -2548,7 +2289,6 @@ export function BotTriggerEditPanel(
   );
 }
 
-/** Linear's Edit: the label choices, saved only on Save. */
 function LinearLabelEdit({
   choice,
   onDone,

@@ -8,9 +8,6 @@ import { encodeExecutionHostFrame } from '../execution-host/channel';
 import type { ExecutionHostProcess } from '../execution-host/port';
 import { createOwnedProcessHostPort } from '../execution-host/owned-process-host';
 
-// A host killed as it spawns, over a scripted owned-process primitive: the
-// messages posted while it was starting never reach its stdin.
-
 function scriptedServices(
   frame?: Uint8Array,
   early = false,

@@ -1,5 +1,10 @@
-import type { ChatLifecycleInstruction as LifecycleOperation } from '@canopy/desktop-shared/node/agent-host-route/chat-lifecycle';
+import { checkWindowSend } from './window-send-admission';
+import {
+  isWorkflowChatScope,
+  type ChatLifecycleInstruction as LifecycleOperation,
+} from '@canopy/desktop-shared/node/agent-host-route/chat-lifecycle';
 import { AsyncLocalStorage } from 'node:async_hooks';
+import { createHash } from 'node:crypto';
 import { lstat, realpath } from 'node:fs/promises';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
@@ -21,6 +26,7 @@ import {
   CoreChatUpdateParamsSchema,
 } from '@canopy/protocol/canopy-core';
 import type {
+  AgentProviderType,
   ChatCommand,
   ChatCommandRequest,
   ChatCommandExecutionOptions,
@@ -49,21 +55,70 @@ import {
   canopyPermissionDeniedError,
   canopyUnavailableError,
 } from '@canopy/core-runtime/runtime/errors';
+import type { FileLookups } from '@canopy/core-runtime/node';
+import { isBotProjectId } from '@canopy/protocol/chat-targets';
 import { validateChatCommandRequest } from '../ipc/chat-state';
+import { noteInstructionSave } from '../lib/instruction-saves';
 import { validateId } from '../lib/validation';
 import { assertNewChatIdsWithinCap } from '../lib/new-id-cap';
 import { listFileTreeRoots } from '../services/files-service';
 import type { DesktopCanopyDispatcher } from './desktop-runtime';
 import type { DesktopInstructionDefinitions } from './desktop-instruction-definitions';
 import { ChatCommandKeyFingerprints } from './chat-command-key-fingerprints';
+import { trackChatCommand } from './chat-commands-in-flight';
 import {
   CHAT_MESSAGE_COMMAND_ROUTES,
   isPortableTerminalPrompt,
   withLegacyChatMessageCommand,
 } from './core-chat-message-command-adapter';
 import { INPUT_DELIVERY_ACTION_ROUTE } from './core-chat-input-delivery-route';
+import { noteTabChange, takeBackTabChange } from './paired-task-order';
+import {
+  asThisComputersRequest,
+  isRemoteSettingsChange,
+  remoteChatSettingsOf,
+  REMOTE_SETTINGS_REVOKED_REASON,
+  remoteSettingsRefusal,
+  remoteSettingsRefusalReason,
+  withoutEffortStamp,
+  type RemoteChatSettings,
+} from './remote-chat-settings-dispatch';
+import {
+  HARNESS_SWITCH_TOO_LARGE_MESSAGE,
+  harnessSwitchSeed,
+  harnessSwitchTooLarge,
+  isHarnessSwitchCommand,
+} from './harness-switch-seed';
+import { withSourceApprovalHeld } from './harness-switch-approval';
+import {
+  dispatchRemoteHarnessSwitch,
+  isRemoteHarnessSwitch,
+} from './remote-harness-switch-dispatch';
+import {
+  dispatchRemoteChatSend,
+  isRemoteChatSend,
+} from './remote-chat-command-send';
+import type { PairedFileMentions } from './paired-file-mentions';
+import {
+  isPairedSettingsCommand,
+  sendHeldPairedSettings,
+  waitForPairedSettingsOwnerStream,
+} from './paired-settings-guard';
+import { isRemoteQueueAction } from './remote-queue-actor';
+import {
+  isQuestionCommandRequest,
+  settleAsyncQuestionOnDaemon,
+} from './daemon-async-question-answer';
+import {
+  pairedQuestionController,
+  settlePairedQuestionOnDaemon,
+} from './daemon-paired-question-answer';
+import {
+  isAgentChatSendCaller,
+  isDaemonRoutableCaller,
+} from './daemon-routable-caller';
 
-interface ChatFileRef {
+export interface ChatFileRef {
   fileRootId: string;
   relativePath: string;
 }
@@ -72,19 +127,16 @@ interface ChatCommandCapture {
   archiveHost?: 'daemon' | 'in_process';
   request: ChatCommandRequest;
   executionOptions?: ChatCommandExecutionOptions;
-  /** Opaque correlation id for `chat.set_model` live publication guard. */
   publishGuardId?: string;
+  pairedRestoreGuardId?: string;
+  restoreKeepsActiveTab?: true;
   fileRef?: ChatFileRef;
   portResult?: Promise<ChatCommandResult>;
   releaseAdmission?: () => void;
-  /** Run a plan, thinking or speed patch through the settings host. */
   throughSettingsHost?: boolean;
-  /**
-   * The command goes to core-daemon (CAN-9199 S28): Electron main is not its
-   * writer, so no shutdown or outage path may commit it through the port.
-   */
   daemonRouted?: boolean;
   onDaemonRouted?: () => void;
+  remoteSettings?: RemoteChatSettings;
 }
 
 const DAEMON_ROUTABLE_SET_MODEL_OPTION_KEYS: ReadonlySet<string> = new Set([
@@ -94,11 +146,6 @@ const DAEMON_ROUTABLE_SET_MODEL_OPTION_KEYS: ReadonlySet<string> = new Set([
   'canCommitSettings',
 ]);
 
-/**
- * Whether a `chat.set_model`'s execution options can travel to core-daemon:
- * the remote guards ride on the action, and a settings pairing check only
- * with a publish guard id, which `owner.chat.modelChange.prepare` checks.
- */
 function isDaemonRoutableSetModelOptions(
   command: ChatCommand,
   executionOptions: ChatCommandExecutionOptions | undefined,
@@ -117,9 +164,126 @@ function isDaemonRoutableSetModelOptions(
   );
 }
 
+const DAEMON_ROUTABLE_CREATION_OPTION_KEYS: ReadonlySet<string> = new Set([
+  'beforeCommit',
+  'canCommitCreate',
+  'preserveActiveTab',
+]);
+
+const AGENT_SEND_OPTION_KEYS: ReadonlySet<string> = new Set([
+  'beforeCommit',
+  'onAgentSendAccepted',
+]);
+
+function isAgentChatSend(
+  request: ChatCommandRequest,
+  options: DispatchChatCommandOptions,
+): boolean {
+  const { command } = request;
+  return (
+    command.type === 'chat.send_message' &&
+    command.agentSenderProvenance !== undefined &&
+    request.origin === undefined &&
+    options.throughSettingsHost !== true &&
+    isAgentChatSendCaller(options.caller) &&
+    Object.keys(options.executionOptions ?? {}).every((key) =>
+      AGENT_SEND_OPTION_KEYS.has(key),
+    )
+  );
+}
+
+const DAEMON_ROUTABLE_BOT_CREATE_OPTION_KEYS: ReadonlySet<string> = new Set([
+  'canCommitCreate',
+  'verifyCanCommitCreate',
+]);
+
+function isDaemonRoutableOptions(
+  request: ChatCommandRequest,
+  executionOptions: ChatCommandExecutionOptions | undefined,
+  publishGuardId: string | undefined,
+): boolean {
+  const { type } = request.command;
+  const keys = Object.keys(executionOptions ?? {});
+  if (
+    (type === 'chat.create_tab' ||
+      type === 'chat.close_tab' ||
+      type === 'chat.set_model') &&
+    keys.length > 0 &&
+    keys.every((key) => DAEMON_ROUTABLE_CREATION_OPTION_KEYS.has(key))
+  )
+    return true;
+  if (type !== 'chat.create_tab')
+    return isDaemonRoutableSetModelOptions(
+      request.command,
+      executionOptions,
+      publishGuardId,
+    );
+  return (
+    isBotProjectId(request.projectId) &&
+    keys.length > 0 &&
+    keys.every((key) => DAEMON_ROUTABLE_BOT_CREATE_OPTION_KEYS.has(key))
+  );
+}
+
 const commandCapture = new AsyncLocalStorage<ChatCommandCapture>();
 
-/** Only the archive IPC command whose manifest was just verified may use that decision. */
+function capturedOptions(params: {
+  readonly commandId: string;
+}): ChatCommandExecutionOptions | undefined {
+  const capture = commandCapture.getStore();
+  return capture?.request.commandId === params.commandId
+    ? capture.executionOptions
+    : undefined;
+}
+
+export async function verifyCapturedCreate(params: {
+  readonly commandId: string;
+}): Promise<void> {
+  const refusal = await capturedOptions(params)?.verifyCanCommitCreate?.();
+  if (refusal) throw canopyPermissionDeniedError(refusal);
+}
+
+export function assertCapturedCreateCurrent(params: {
+  readonly commandId: string;
+}): void {
+  checkWindowSend(params.commandId, true);
+  const options = capturedOptions(params);
+  if (options?.canCommitCreate?.() === false)
+    throw canopyPermissionDeniedError('This Bot chat is not available.');
+  options?.beforeCommit?.();
+  const remote = capturedRemoteSettings(params);
+  if (remote && !remote.canCommit()) {
+    remote.revoked = true;
+    throw canopyPermissionDeniedError(REMOTE_SETTINGS_REVOKED_REASON);
+  }
+}
+
+export function capturedRemoteSettings(params: {
+  readonly commandId: string;
+}): RemoteChatSettings | undefined {
+  const capture = commandCapture.getStore();
+  return capture?.request.commandId === params.commandId
+    ? capture.remoteSettings
+    : undefined;
+}
+
+export function capturedCreateKeepsActiveTab(params: {
+  readonly commandId: string;
+}): boolean {
+  return capturedOptions(params)?.preserveActiveTab === true;
+}
+
+export function capturedRestoreKeepsActiveTab(params: {
+  readonly commandId: string;
+}): boolean {
+  const capture = commandCapture.getStore();
+  return (
+    capture?.restoreKeepsActiveTab === true &&
+    capture.request.commandId === params.commandId &&
+    capture.request.command.type === 'chat.restore_archive'
+  );
+}
+
 export function capturedArchiveHost(params: {
   commandId: string;
   projectId: string;
@@ -135,6 +299,7 @@ export function capturedArchiveHost(params: {
   )
     return undefined;
   switch (request.command.type) {
+    case 'chat.archive_tab':
     case 'chat.restore_archive':
     case 'chat.mark_archive_read':
     case 'chat.mark_all_archives_read':
@@ -144,12 +309,6 @@ export function capturedArchiveHost(params: {
   }
 }
 
-/**
- * Whether the legacy command this call runs for carries main-only effects:
- * trusted execution options (another computer's pairing, a create's
- * preparation, provider checks) or the settings host (CAN-9199 S28). The
- * daemon chat lifecycle route keeps such a command in process.
- */
 export function capturedChatCommandRunsInMain(): boolean {
   const capture = commandCapture.getStore();
   if (!capture) return false;
@@ -158,8 +317,8 @@ export function capturedChatCommandRunsInMain(): boolean {
     capture.executionOptions !== undefined &&
     Object.keys(capture.executionOptions).length > 0
   ) {
-    return !isDaemonRoutableSetModelOptions(
-      capture.request.command,
+    return !isDaemonRoutableOptions(
+      capture.request,
       capture.executionOptions,
       capture.publishGuardId,
     );
@@ -178,7 +337,6 @@ export function assertChatCommandMayRunInMain(
     });
 }
 
-/** Marks the legacy command this call runs for as sent to core-daemon. */
 export function markCapturedChatCommandDaemonRouted(): void {
   const capture = commandCapture.getStore();
   if (capture) {
@@ -187,7 +345,10 @@ export function markCapturedChatCommandDaemonRouted(): void {
   }
 }
 
-/** Whether a lifecycle instruction with these params goes to core-daemon. */
+export function releaseCapturedChatCommandAdmission(): void {
+  commandCapture.getStore()?.releaseAdmission?.();
+}
+
 export type ChatLifecycleDaemonProbe = (
   instruction: LifecycleOperation,
   params: unknown,
@@ -196,29 +357,24 @@ export type ChatLifecycleDaemonProbe = (
 
 let installedLifecycleDaemonProbe: ChatLifecycleDaemonProbe | null = null;
 
-/** Installed by the desktop runtime with its chat lifecycle route (CAN-9199 S28). */
 export function setChatLifecycleDaemonProbe(
   probe: ChatLifecycleDaemonProbe | null,
 ): void {
   installedLifecycleDaemonProbe = probe;
 }
 
-/**
- * Whether this legacy command would go to core-daemon: a create or update
- * the installed route sends there, without trusted execution options, the
- * settings host or a host file path.
- */
 function legacyCommandRoutesToDaemon(
   request: ChatCommandRequest,
   options: DispatchChatCommandOptions,
+  fileRef: ChatFileRef | undefined,
 ): boolean {
   const route = CHAT_COMMAND_ROUTES[request.command.type];
   const probe = installedLifecycleDaemonProbe;
   const hasMainOnlyExecutionOptions =
     options.executionOptions !== undefined &&
     Object.keys(options.executionOptions).length > 0 &&
-    !isDaemonRoutableSetModelOptions(
-      request.command,
+    !isDaemonRoutableOptions(
+      request,
       options.executionOptions,
       options.publishGuardId,
     );
@@ -228,10 +384,11 @@ function legacyCommandRoutesToDaemon(
     (route.instruction !== 'core.chat.create' &&
       route.instruction !== 'core.chat.update' &&
       route.instruction !== 'core.chat.archive' &&
+      route.instruction !== 'core.chat.delete' &&
       route.instruction !== 'core.chat.fork') ||
     options.throughSettingsHost === true ||
     hasMainOnlyExecutionOptions ||
-    commandFilePath(request.command) !== undefined
+    (commandFilePath(request.command) !== undefined && fileRef === undefined)
   )
     return false;
   return probe(
@@ -241,15 +398,6 @@ function legacyCommandRoutesToDaemon(
   );
 }
 
-/**
- * CAN-9199 CQ-1: a command the daemon chat state port may send to core-daemon
- * whole. The queue instructions and the input delivery action carry every
- * field they need. A send qualifies only as a portable terminal prompt: the
- * daemon messaging route still refuses any other send as carrying host state,
- * so it never drops attachments, file references or trusted agent-send
- * fields on the way. Anything else refuses rather than run against main's
- * chat state.
- */
 function isDaemonOnlyPortableCommand(request: ChatCommandRequest): boolean {
   const operation =
     CHAT_MESSAGE_COMMAND_ROUTES[request.command.type]?.instruction ??
@@ -307,6 +455,47 @@ function commandFilePath(command: ChatCommand): string | undefined {
   }
 }
 
+function hasUnsupportedHostPath(command: ChatCommand): boolean {
+  return (
+    command.type === 'chat.patch_tab_settings' &&
+    command.patch.pendingRevertAttachmentPath != null
+  );
+}
+
+type ResolvedCommandFile =
+  | { readonly fileRef: ChatFileRef; readonly fallthrough?: undefined }
+  | {
+      readonly fileRef?: undefined;
+      readonly fallthrough: 'unavailable_roots' | 'out_of_root';
+    };
+
+async function hostFileRoots(scope: {
+  readonly projectId: string;
+  readonly worktreeId: string;
+}): Promise<FileTreeRoot[] | null> {
+  try {
+    return (
+      await listFileTreeRoots({
+        projectId: scope.projectId,
+        worktreeId: scope.worktreeId,
+      })
+    ).roots;
+  } catch {
+    return null;
+  }
+}
+
+async function resolveCommandFileRef(
+  request: ChatCommandRequest,
+): Promise<ResolvedCommandFile | undefined> {
+  const filePath = commandFilePath(request.command);
+  if (!filePath) return undefined;
+  const roots = await hostFileRoots(request);
+  if (roots === null) return { fallthrough: 'unavailable_roots' };
+  const fileRef = await resolveFileRef(filePath, roots);
+  return fileRef ? { fileRef } : { fallthrough: 'out_of_root' };
+}
+
 async function realPathOfNearestAncestor(filePath: string): Promise<string> {
   let candidate = filePath;
   for (;;) {
@@ -351,10 +540,7 @@ async function resolveFileRef(
       continue;
     }
     const relativePath = pathWithinRoot.split(sep).join('/');
-    if (
-      relativePath.split('/').some((segment) => segment === '..') ||
-      relativePath.includes('\\')
-    ) {
+    if (relativePath.split('/').some((segment) => segment === '..')) {
       continue;
     }
     try {
@@ -376,6 +562,14 @@ async function resolveFileRef(
   return undefined;
 }
 
+export async function hostChatFileRef(
+  scope: { readonly projectId: string; readonly worktreeId: string },
+  filePath: string,
+): Promise<ChatFileRef | undefined> {
+  const roots = await hostFileRoots(scope);
+  return roots === null ? undefined : resolveFileRef(filePath, roots);
+}
+
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
@@ -395,6 +589,16 @@ async function absolutePathForFileRef(
     projectId: params.projectId,
     worktreeId: params.worktreeId,
   });
+  return absolutePathInRoots(
+    { fileRootId: ref.fileRootId, relativePath: ref.relativePath },
+    roots,
+  );
+}
+
+async function absolutePathInRoots(
+  ref: ChatFileRef,
+  roots: readonly FileTreeRoot[],
+): Promise<string> {
   const root = roots.find((candidate) => candidate.repoId === ref.fileRootId);
   if (!root) throw canopyInvalidArgumentError('Unknown chat file root.');
   const absolutePath = resolve(
@@ -407,6 +611,35 @@ async function absolutePathForFileRef(
     throw canopyInvalidArgumentError('Chat file path escapes its root.');
   }
   return absolutePath;
+}
+
+export async function absolutePathsForFileRefs(
+  scope: { readonly projectId: string; readonly worktreeId: string },
+  refs: ReadonlyMap<string, ChatFileRef>,
+  lookups: FileLookups,
+): Promise<ReadonlyMap<string, string>> {
+  const paths = new Map<string, string>();
+  if (refs.size === 0) return paths;
+  const { projectId, worktreeId } = scope;
+  const list = async (): Promise<readonly FileTreeRoot[]> => {
+    try {
+      return (await listFileTreeRoots({ projectId, worktreeId })).roots;
+    } catch {
+      return [];
+    }
+  };
+  return lookups.read(async (lookup) => {
+    const roots = (await lookup(`roots:${projectId}`, list))?.value ?? [];
+    for (const [key, ref] of refs) {
+      const root = roots.find(({ repoId }) => repoId === ref.fileRootId);
+      if (!root) continue;
+      const path = await lookup(root.absolutePath, () =>
+        absolutePathInRoots(ref, roots).catch(() => null),
+      );
+      if (path?.value) paths.set(key, path.value);
+    }
+    return paths;
+  });
 }
 
 async function restoreLegacyAction(
@@ -484,9 +717,20 @@ function canonicalAction(
     return { ...action, ...(fileRef ? { fileRef } : {}) };
   }
   if (command.type === 'chat.patch_tab_settings') {
+    const { startsUntrackedPlan, ...action } = command;
+    void startsUntrackedPlan;
     const patch = { ...command.patch };
     delete patch.filePath;
-    return { ...command, patch, ...(fileRef ? { fileRef } : {}) };
+    const remote = commandCapture.getStore()?.remoteSettings;
+    return {
+      ...action,
+      patch,
+      ...(fileRef ? { fileRef } : {}),
+      ...(remote ? { remoteCaller: remote.remoteCaller } : {}),
+      ...(remote?.pairedSettingsGuardId !== undefined
+        ? { pairedSettingsGuardId: remote.pairedSettingsGuardId }
+        : {}),
+    };
   }
   if (
     command.type === 'chat.create_tab' &&
@@ -509,6 +753,12 @@ function canonicalAction(
       replacementTab: canonicalAction(command.replacementTab, fileRef),
     };
   }
+  if (
+    command.type === 'chat.close_tab' &&
+    command.replacementTab !== undefined &&
+    command.replacementTabId === undefined
+  )
+    return { ...command, replacementTabId: command.replacementTab.tabId };
   if (command.type === 'chat.fork_tab' && command.destinationTab) {
     const destinationTab = structuredClone(command.destinationTab);
     delete destinationTab.filePath;
@@ -519,9 +769,28 @@ function canonicalAction(
       destinationCreate: {
         type: 'chat.create_tab',
         tabId: command.targetTabId,
-        seedTab: destinationTab,
+        seedTab: isHarnessSwitchCommand(command)
+          ? harnessSwitchSeed({ ...destinationTab })
+          : destinationTab,
         ...(fileRef ? { seedFileRef: fileRef } : {}),
       },
+    };
+  }
+  if (command.type === 'chat.set_scheduled_send_draft') {
+    const remote = commandCapture.getStore()?.remoteSettings;
+    return {
+      type: 'chat.patch_tab_settings',
+      tabId: command.chatId,
+      patch: {
+        scheduledSendDraft: command.draft,
+        ...(command.clearPendingRevertAttachment === true && {
+          pendingRevertAttachmentPath: null,
+        }),
+      },
+      ...(remote ? { remoteCaller: remote.remoteCaller } : {}),
+      ...(remote?.pairedSettingsGuardId !== undefined
+        ? { pairedSettingsGuardId: remote.pairedSettingsGuardId }
+        : {}),
     };
   }
   if (command.type === 'chat.set_model') {
@@ -549,6 +818,13 @@ function canonicalAction(
         : {}),
       ...(publishGuardId !== undefined ? { publishGuardId } : {}),
     };
+  }
+  if (command.type === 'chat.restore_archive') {
+    const pairedRestoreGuardId =
+      commandCapture.getStore()?.pairedRestoreGuardId;
+    return pairedRestoreGuardId === undefined
+      ? command
+      : { ...command, pairedRestoreGuardId };
   }
   return command;
 }
@@ -597,6 +873,7 @@ export const CHAT_COMMAND_ROUTES: Partial<
   'chat.reject_plan_implementation_delivery': route('core.chat.update'),
   'chat.set_model': route('core.chat.update'),
   'chat.set_approval_mode': route('core.chat.update'),
+  'chat.set_scheduled_send_draft': route('core.chat.update'),
   'chat.mark_read': route('core.chat.update'),
   'chat.mark_unread': route('core.chat.update'),
   'chat.mark_archive_read': route('core.chat.update'),
@@ -611,11 +888,6 @@ export const CHAT_COMMAND_ROUTES: Partial<
   'chat.input_delivery_action': INPUT_DELIVERY_ACTION_ROUTE,
 };
 
-/**
- * Runs the captured legacy chat command through `port` with its execution
- * options, as `executeClaimed` does, when it is the command `params` came
- * from; otherwise undefined (CAN-9077).
- */
 export function runCapturedChatCommand(
   port: ChatStateCommandPort,
   params: unknown,
@@ -642,23 +914,37 @@ export function runCapturedChatCommand(
   return result;
 }
 
+export function capturedChatCommandPairing(
+  params: unknown,
+): ChatCommandExecutionOptions['canCommitSend'] {
+  const capture = commandCapture.getStore();
+  const captured = capture?.request;
+  return captured &&
+    captured.origin !== 'portal' &&
+    isDeepStrictEqual(
+      params,
+      CHAT_COMMAND_ROUTES[captured.command.type]?.toParams(
+        captured.command,
+        captured,
+      ),
+    )
+    ? capture.executionOptions?.canCommitSend
+    : undefined;
+}
+
 export interface DispatchChatCommandOptions {
   daemonOnly?: boolean;
-  /** The archive command and its companion read must share a host. */
   archiveHost?: ChatCommandCapture['archiveHost'];
   port: ChatStateCommandPort;
   executionOptions?: ChatCommandExecutionOptions;
-  /** Opaque correlation id for `chat.set_model` live publication guard. */
   publishGuardId?: string;
-  /** Called if the command is dispatched to core-daemon rather than in process. */
+  pairedRestoreGuardId?: string;
+  restoreKeepsActiveTab?: true;
+  pairedMentions?: PairedFileMentions;
   onDaemonRouted?: () => void;
-  /**
-   * Another computer's thinking or speed patch (CAN-8142): run it
-   * through the installed settings host, as this computer's own setters
-   * are, so it takes the chat's settings lock, commits with
-   * `executionOptions`, and reaches the live session.
-   */
   throughSettingsHost?: boolean;
+  remoteSettings?: RemoteChatSettings;
+  ownerStreamWaited?: true;
   caller: CanopyCallerDescriptor;
   isShuttingDown?: () => boolean;
   instruction: (
@@ -750,16 +1036,10 @@ export function createChatCommandDispatchOptions(
   };
 }
 
-/** A prepared raw request to validate and dispatch, or its answer as is. */
 export type ChatCommandPrepared =
   | { request: unknown }
   | { result: ChatCommandResult };
 
-/**
- * Prepares a raw request inside its scope's admission, before it is
- * validated: a browser's root-relative mentions resolve on disk there
- * (CAN-8398 R-a), so a later command to the worktree waits its turn.
- */
 export interface ChatCommandPreparation {
   projectId: string;
   worktreeId: string;
@@ -783,7 +1063,7 @@ export async function dispatchChatCommandForLegacyIpc(
       const prepared = await preparation.run();
       return 'result' in prepared
         ? prepared.result
-        : dispatchAdmittedChatCommand(
+        : dispatchInTurn(
             validateChatCommandRequest(prepared.request),
             options,
             release,
@@ -796,14 +1076,50 @@ export async function dispatchTrustedChatCommand(
   request: ChatCommandRequest,
   options: DispatchChatCommandOptions,
 ): Promise<ChatCommandResult> {
-  return withChatCommandAdmission(
-    request.projectId,
-    request.worktreeId,
-    (release) => dispatchAdmittedChatCommand(request, options, release),
-  );
+  if (isRemoteHarnessSwitch(request, options))
+    return dispatchRemoteHarnessSwitch(
+      request,
+      options,
+      dispatchTrustedChatCommand,
+    );
+  const waits =
+    options.daemonOnly === true &&
+    options.remoteSettings === undefined &&
+    options.ownerStreamWaited !== true &&
+    isPairedSettingsCommand(request.command) &&
+    isRemoteSettingsChange(request, options);
+  if (waits) await waitForPairedSettingsOwnerStream();
+  const admitted: DispatchChatCommandOptions = waits
+    ? { ...options, ownerStreamWaited: true }
+    : options;
+  const { command, projectId, worktreeId } = request;
+  const run = (): Promise<ChatCommandResult> =>
+    withChatCommandAdmission(projectId, worktreeId, (release) =>
+      dispatchInTurn(request, admitted, release),
+    );
+  const dispatched = isHarnessSwitchCommand(command)
+    ? withSourceApprovalHeld(projectId, worktreeId, command.sourceTabId, run)
+    : run();
+  if (
+    command.type === 'chat.patch_tab_settings' &&
+    command.patch.pendingSystemInstructions?.length
+  )
+    noteInstructionSave(
+      { projectId, worktreeId, chatId: command.tabId },
+      dispatched,
+    );
+  return dispatched;
 }
 
-async function withChatCommandAdmission(
+export function withChatCommandAdmission(
+  projectId: string,
+  worktreeId: string,
+  run: (release: () => void) => Promise<ChatCommandResult>,
+): Promise<ChatCommandResult> {
+  return trackChatCommand(runInChatCommandOrder(projectId, worktreeId, run));
+}
+
+async function runInChatCommandOrder(
   projectId: string,
   worktreeId: string,
   run: (release: () => void) => Promise<ChatCommandResult>,
@@ -825,18 +1141,130 @@ async function withChatCommandAdmission(
   }
 }
 
-// Admission orders port invocation, like the legacy IPC call it replaces; it
-// is released once the port is invoked so long-running commands do not block
-// the scope.
+function messageSettingsCommandId(
+  chatId: string,
+  userMessageId: string,
+): string {
+  return `message-settings-${createHash('sha256')
+    .update(JSON.stringify([chatId, userMessageId]))
+    .digest('hex')}`;
+}
+
+const SAVED_NOTHING: ReadonlySet<string> = new Set([
+  'invalid_argument',
+  'permission_denied',
+  'capability_unavailable',
+]);
+
+async function dispatchInTurn(
+  request: ChatCommandRequest,
+  options: DispatchChatCommandOptions,
+  releaseAdmission: () => void,
+): Promise<ChatCommandResult> {
+  const { command } = request;
+  const refused = (): void => {
+    if (command.type === 'chat.patch_tab_settings')
+      takeBackTabChange({ ...request, tabId: command.tabId });
+  };
+  try {
+    const result = await dispatchAdmittedChatCommand(
+      request,
+      options,
+      releaseAdmission,
+    );
+    if (result.outcome !== 'applied' && result.outcome !== 'already_applied')
+      refused();
+    return result;
+  } catch (error) {
+    if (
+      error instanceof CanopyOperationError &&
+      SAVED_NOTHING.has(error.payload.kind)
+    )
+      refused();
+    throw error;
+  }
+}
+
 async function dispatchAdmittedChatCommand(
   request: ChatCommandRequest,
   options: DispatchChatCommandOptions,
   releaseAdmission: () => void,
 ): Promise<ChatCommandResult> {
+  checkWindowSend(
+    request.command.type === 'chat.send_message'
+      ? request.command.userMessageId
+      : request.commandId,
+  );
   assertNewChatIdsWithinCap(request.command);
+  if (
+    options.daemonOnly &&
+    options.remoteSettings === undefined &&
+    isRemoteSettingsChange(request, options)
+  )
+    return dispatchRemoteChatSettings(request, options, releaseAdmission);
+  if (
+    options.remoteSettings === undefined &&
+    request.command.type === 'chat.patch_tab_settings'
+  )
+    noteTabChange({ ...request, tabId: request.command.tabId });
+  if (options.daemonOnly && isRemoteChatSend(request, options))
+    return dispatchRemoteChatSend(request, {
+      ...options,
+      releaseAdmission,
+      saveMessageSettings: (tabId, userMessageId, patch) =>
+        dispatchTrustedChatCommand(
+          {
+            schemaVersion: request.schemaVersion,
+            commandId: messageSettingsCommandId(tabId, userMessageId),
+            projectId: request.projectId,
+            worktreeId: request.worktreeId,
+            command: { type: 'chat.patch_tab_settings', tabId, patch },
+          },
+          options,
+        ),
+      savePlanMode: (tabId, userMessageId, planMode) =>
+        dispatchTrustedChatCommand(
+          {
+            schemaVersion: request.schemaVersion,
+            commandId: `plan-mode:${createHash('sha256')
+              .update(JSON.stringify([tabId, userMessageId]))
+              .digest('hex')}`,
+            projectId: request.projectId,
+            worktreeId: request.worktreeId,
+            ...(request.origin && { origin: request.origin }),
+            command: {
+              type: 'chat.patch_tab_settings',
+              tabId,
+              patch: { planMode },
+            },
+          },
+          {
+            ...options,
+            executionOptions: {
+              ...options.executionOptions,
+              remoteController: true,
+            },
+          },
+        ),
+      readChat: async () => {
+        const chatId =
+          request.command.type === 'chat.send_message'
+            ? request.command.chatId
+            : undefined;
+        const state = await options.port.getState({
+          projectId: request.projectId,
+          worktreeId: request.worktreeId,
+        });
+        return {
+          tab: state.tabsFile.tabs.find((tab) => tab.id === chatId),
+          runtimeStatus:
+            chatId === undefined
+              ? undefined
+              : state.runtimeByChatId[chatId]?.status,
+        };
+      },
+    });
   const commandPort = (): Promise<ChatCommandResult> => {
-    // A daemon port is itself a dispatcher client. Never re-enter admission
-    // through the compatibility fallback (even during shutdown).
     if (options.daemonOnly) throw canopyCapabilityUnavailableError();
     const result = options.executionOptions
       ? options.port.command(request, options.executionOptions)
@@ -844,33 +1272,160 @@ async function dispatchAdmittedChatCommand(
     releaseAdmission();
     return result;
   };
-  // A daemon-routed command never falls back to this port, even at quit.
-  const { archiveHost } = options;
-  const probe = (): boolean => legacyCommandRoutesToDaemon(request, options);
-  const daemonRouted = archiveHost
-    ? commandCapture.run({ request, archiveHost }, probe)
-    : probe();
-  if (options.daemonOnly) {
-    const hasMainOnlyExecutionOptions =
-      options.executionOptions !== undefined &&
-      !isDaemonRoutableSetModelOptions(
-        request.command,
-        options.executionOptions,
-        options.publishGuardId,
+  if (
+    options.daemonOnly &&
+    isQuestionCommandRequest(request) &&
+    request.origin !== 'portal' &&
+    Object.keys(options.executionOptions ?? {}).length === 0 &&
+    options.isShuttingDown?.() !== true &&
+    isDaemonRoutableCaller(options.caller)
+  ) {
+    const settled = settleAsyncQuestionOnDaemon(request, options);
+    releaseAdmission();
+    return settled;
+  }
+  if (options.daemonOnly && isQuestionCommandRequest(request)) {
+    const paired = pairedQuestionController(
+      request,
+      options.caller,
+      options.executionOptions,
+    );
+    if (paired && options.isShuttingDown?.() !== true) {
+      const settled = settlePairedQuestionOnDaemon(
+        request,
+        paired,
+        options.port,
       );
-    if (
-      request.origin === 'portal' ||
-      hasMainOnlyExecutionOptions ||
-      options.throughSettingsHost ||
-      (!daemonRouted && !isDaemonOnlyPortableCommand(request))
-    ) {
-      throw canopyCapabilityUnavailableError();
+      releaseAdmission();
+      return settled;
     }
   }
+  const { archiveHost, pairedRestoreGuardId, remoteSettings } = options;
+  const messageRoute = CHAT_MESSAGE_COMMAND_ROUTES[request.command.type];
+  const commandRoute = messageRoute
+    ? undefined
+    : CHAT_COMMAND_ROUTES[request.command.type];
+  const remoteQueue = isRemoteQueueAction(request, options.executionOptions);
+  const refusedByDaemonPort =
+    options.daemonOnly === true &&
+    ((request.origin === 'portal' && !remoteQueue) ||
+      options.throughSettingsHost === true ||
+      (options.executionOptions !== undefined &&
+        !remoteQueue &&
+        !isDaemonRoutableOptions(
+          request,
+          options.executionOptions,
+          options.publishGuardId,
+        )));
+  const resolvedFile =
+    commandRoute !== undefined &&
+    !refusedByDaemonPort &&
+    !hasUnsupportedHostPath(request.command) &&
+    options.isShuttingDown?.() !== true
+      ? await resolveCommandFileRef(request)
+      : undefined;
+  const fileRef = resolvedFile?.fileRef;
+  const probe = (): boolean =>
+    legacyCommandRoutesToDaemon(request, options, fileRef);
+  const probeStore: ChatCommandCapture | undefined =
+    archiveHost !== undefined ||
+    remoteSettings !== undefined ||
+    fileRef !== undefined
+      ? {
+          request,
+          ...(archiveHost === undefined ? {} : { archiveHost }),
+          ...(pairedRestoreGuardId === undefined
+            ? {}
+            : { pairedRestoreGuardId }),
+          ...(remoteSettings === undefined ? {} : { remoteSettings }),
+          ...(fileRef === undefined ? {} : { fileRef }),
+        }
+      : undefined;
+  const daemonRouted = probeStore
+    ? commandCapture.run(probeStore, probe)
+    : probe();
+  if (
+    !daemonRouted &&
+    harnessSwitchTooLarge(request, (fitting) =>
+      legacyCommandRoutesToDaemon(fitting, options, undefined),
+    )
+  )
+    return {
+      commandId: request.commandId,
+      revision: 0,
+      outcome: 'rejected',
+      reason: HARNESS_SWITCH_TOO_LARGE_MESSAGE,
+    };
+  if (
+    options.daemonOnly &&
+    options.isShuttingDown?.() !== true &&
+    isAgentChatSend(request, options)
+  ) {
+    const { sendAgentChatOnDaemonRows } =
+      await import('../services/agent-chat-hosted-send');
+    releaseAdmission();
+    return sendAgentChatOnDaemonRows(request, options.executionOptions);
+  }
+  if (options.daemonOnly) {
+    const { command } = request;
+    const pairedApproval =
+      daemonRouted &&
+      remoteSettings !== undefined &&
+      command.type === 'chat.patch_tab_settings' &&
+      command.patch.trackedPlanReviewStatus === 'approved';
+    if (pairedApproval) {
+      const { pairedPlanStartRefusal } =
+        await import('../services/plan-hosted-send');
+      const refusal = await pairedPlanStartRefusal(request, options.caller);
+      if (refusal !== undefined) return remoteSettingsRefusal(request, refusal);
+    }
+    if (
+      options.throughSettingsHost !== true &&
+      options.isShuttingDown?.() !== true &&
+      ((command.type === 'chat.send_message' &&
+        (command.planReviewApproval ?? command.trackedPlanImplementation)) ||
+        (command.type === 'chat.patch_tab_settings' &&
+          (command.patch.trackedPlanReviewStatus === 'approved' ||
+            command.startsUntrackedPlan === true) &&
+          !pairedApproval))
+    ) {
+      const { takeTerminalPlanForWindow } =
+        await import('./terminal-plan-window');
+      checkWindowSend(
+        command.type === 'chat.send_message'
+          ? command.userMessageId
+          : request.commandId,
+      );
+      const terminal = await takeTerminalPlanForWindow(
+        request,
+        options.caller,
+        options.executionOptions,
+        releaseAdmission,
+      );
+      if (terminal.kind === 'answered') return terminal.result;
+      if (terminal.kind === 'ordinary') {
+        const { takePlanCommand } =
+          await import('../services/plan-hosted-send');
+        const taken = await takePlanCommand(
+          request,
+          options.caller,
+          options.executionOptions,
+          releaseAdmission,
+        );
+        if (taken) return taken;
+      }
+    }
+  }
+  if (
+    refusedByDaemonPort ||
+    (options.daemonOnly &&
+      !daemonRouted &&
+      !isDaemonOnlyPortableCommand(request))
+  )
+    throw canopyCapabilityUnavailableError();
   if (!daemonRouted && archiveHost === 'daemon')
     assertChatCommandMayRunInMain(true);
   if (options.isShuttingDown?.() && !daemonRouted) return commandPort();
-  const messageRoute = CHAT_MESSAGE_COMMAND_ROUTES[request.command.type];
   if (messageRoute) {
     const params = messageRoute.toParams(request.command, request);
     try {
@@ -895,39 +1450,22 @@ async function dispatchAdmittedChatCommand(
       throw error;
     }
   }
-  const commandRoute = CHAT_COMMAND_ROUTES[request.command.type];
   if (!commandRoute) return commandPort();
-  if (
-    request.command.type === 'chat.patch_tab_settings' &&
-    request.command.patch.pendingRevertAttachmentPath != null
-  ) {
+  if (hasUnsupportedHostPath(request.command)) {
     unsupportedHostPathFallthroughs += 1;
     return commandPort();
   }
-  const filePath = commandFilePath(request.command);
-  let fileRef: ChatFileRef | undefined;
-  if (filePath) {
-    let roots: FileTreeRoot[];
-    try {
-      roots = (
-        await listFileTreeRoots({
-          projectId: request.projectId,
-          worktreeId: request.worktreeId,
-        })
-      ).roots;
-    } catch {
+  if (resolvedFile?.fallthrough !== undefined) {
+    if (resolvedFile.fallthrough === 'unavailable_roots')
       unavailableFileRootsFallthroughs += 1;
-      return commandPort();
-    }
-    fileRef = await resolveFileRef(filePath, roots);
-    if (!fileRef) {
-      outOfRootPathFallthroughs += 1;
-      return commandPort();
-    }
+    else outOfRootPathFallthroughs += 1;
+    return commandPort();
   }
   const capture: ChatCommandCapture = {
     request,
     archiveHost,
+    pairedRestoreGuardId,
+    ...(options.restoreKeepsActiveTab && { restoreKeepsActiveTab: true }),
     fileRef,
     releaseAdmission,
     executionOptions: options.executionOptions,
@@ -938,6 +1476,7 @@ async function dispatchAdmittedChatCommand(
       ? { throughSettingsHost: true }
       : {}),
     ...(daemonRouted ? { daemonRouted: true } : {}),
+    ...(remoteSettings ? { remoteSettings } : {}),
     ...(options.onDaemonRouted !== undefined
       ? { onDaemonRouted: options.onDaemonRouted }
       : {}),
@@ -1002,6 +1541,145 @@ async function dispatchAdmittedChatCommand(
   }
 }
 
+async function dispatchRemoteChatSettings(
+  request: ChatCommandRequest,
+  options: DispatchChatCommandOptions,
+  releaseAdmission: () => void,
+): Promise<ChatCommandResult> {
+  const refusal = remoteSettingsRefusalReason(request, options);
+  if (refusal !== null) return remoteSettingsRefusal(request, refusal);
+  if (isWorkflowChatScope(request.worktreeId))
+    throw canopyCapabilityUnavailableError();
+  const { command } = request;
+  const { throughSettingsHost, executionOptions = {}, ...rest } = options;
+  if (throughSettingsHost) {
+    const change = classifyClientSettingsAction(command);
+    const host = installedSettingsHost;
+    if (change?.kind !== 'settings' || !host)
+      return remoteSettingsRefusal(request, 'Chat settings are unavailable.');
+    const { tabId, kind, ...settings } = change;
+    void kind;
+    releaseAdmission();
+    return host.applySettings(
+      {
+        commandId: request.commandId,
+        target: {
+          projectId: request.projectId,
+          worktreeId: request.worktreeId,
+          chatId: tabId,
+        },
+        ...(request.origin === undefined ? {} : { origin: request.origin }),
+        ...settings,
+        remote: { executionOptions },
+      },
+      {
+        command: (commit) =>
+          dispatchTrustedChatCommand(withoutEffortStamp(commit), {
+            ...rest,
+            executionOptions,
+          }),
+        getState: (scope) => options.port.getState(scope),
+      },
+    );
+  }
+  if (command.type === 'chat.patch_tab_settings')
+    noteTabChange({ ...request, tabId: command.tabId });
+  const own = asThisComputersRequest(request);
+  if (command.type === 'chat.set_model') {
+    const { registerChatModelChangePublishGuard } =
+      await import('./chat-model-change-owner-responder');
+    const canCommitSettings = (): boolean =>
+      executionOptions.canCommitSettings?.() === true;
+    const guard = registerChatModelChangePublishGuard(
+      { canCommit: canCommitSettings },
+      [request.projectId, request.worktreeId, request.commandId],
+    );
+    try {
+      return await dispatchAdmittedChatCommand(
+        own,
+        {
+          ...rest,
+          publishGuardId: guard.id,
+          executionOptions: {
+            canCommitSettings,
+            ...(executionOptions.legacyCodexEffort
+              ? { legacyCodexEffort: true }
+              : {}),
+          },
+        },
+        releaseAdmission,
+      );
+    } finally {
+      guard.dispose();
+    }
+  }
+  const checked = await remoteChatSettingsOf(request, executionOptions);
+  if (command.type === 'chat.reorder_tabs') {
+    const remoteSettings: RemoteChatSettings = { ...checked };
+    try {
+      return await dispatchAdmittedChatCommand(
+        own,
+        { ...rest, remoteSettings },
+        releaseAdmission,
+      );
+    } catch (error) {
+      if (remoteSettings.revoked)
+        return remoteSettingsRefusal(request, REMOTE_SETTINGS_REVOKED_REASON);
+      throw error;
+    }
+  }
+  if (!isPairedSettingsCommand(command))
+    return remoteSettingsRefusal(request, 'Chat settings are unavailable.');
+  const send = async (fileGuardId?: string): Promise<ChatCommandResult> => {
+    let remoteSettings: RemoteChatSettings | undefined;
+    try {
+      return await sendHeldPairedSettings(
+        {
+          projectId: request.projectId,
+          worktreeId: request.worktreeId,
+          commandId: request.commandId,
+          command,
+        },
+        checked.canCommit,
+        (pairedSettingsGuardId) => {
+          remoteSettings = {
+            ...checked,
+            remoteCaller: {
+              ...checked.remoteCaller,
+              ...(fileGuardId !== undefined && { fileGuardId }),
+            },
+            pairedSettingsGuardId,
+          };
+          return dispatchAdmittedChatCommand(
+            own,
+            { ...rest, remoteSettings },
+            releaseAdmission,
+          );
+        },
+        { waited: options.ownerStreamWaited === true },
+      );
+    } catch (error) {
+      if (remoteSettings?.revoked)
+        return remoteSettingsRefusal(request, REMOTE_SETTINGS_REVOKED_REASON);
+      throw error;
+    }
+  };
+  if (
+    command.type !== 'chat.patch_tab_settings' ||
+    command.patch.filePath === undefined
+  )
+    return send();
+  const { withPairedFilePick } = await import('./paired-create-dispatch');
+  return withPairedFilePick(
+    request,
+    command,
+    checked.canCommit,
+    REMOTE_SETTINGS_REVOKED_REASON,
+    send,
+    releaseAdmission,
+  );
+}
+
 export interface CoreChatSettingsTarget {
   projectId: string;
   worktreeId: string;
@@ -1016,44 +1694,50 @@ interface CoreChatSettingsCommand {
   origin?: 'desktop' | 'portal';
 }
 
-/** A plan, thinking or speed change from a core client (CAN-4110 D3). At least one is set. */
 export interface CoreChatSettingsChange extends CoreChatSettingsCommand {
   planMode?: boolean;
   thinkingLevel?: ThinkingLevel;
   speed?: CodexSpeed;
-  /**
-   * Another computer's change (CAN-8142): it commits with the caller's
-   * guards and reaches the live session only in the call that applied it.
-   */
   remote?: { executionOptions: ChatCommandExecutionOptions };
 }
 
-/** A model change from a core client (CAN-4110 D5). */
 export interface CoreChatModelChange extends CoreChatSettingsCommand {
   model: ChatModel;
   executionHarness?: ModelHarness;
   notice?: ChatModelChangeNotice;
+  daemonCommits?: boolean;
 }
 
-/** Runs a settings change end to end: commit through `port`, then live-session effects. */
+export interface CoreChatModelRepair {
+  target: CoreChatSettingsTarget;
+  model: string;
+  providerType: AgentProviderType;
+}
+
 export interface CoreChatSettingsHost {
   applySettings(
     change: CoreChatSettingsChange,
-    port: ChatStateCommandPort,
+    port: ChatSettingsCommitPort,
   ): Promise<ChatCommandResult>;
   changeModel(
     change: CoreChatModelChange,
-    port: ChatStateCommandPort,
+    port: ChatSettingsCommitPort,
   ): Promise<ChatCommandResult>;
+  repairModel(repair: CoreChatModelRepair): Promise<void>;
 }
 
 let installedSettingsHost: CoreChatSettingsHost | null = null;
 
-/** Installed by main's chat IPC registration; null until then. */
 export function setCoreChatSettingsHost(
   host: CoreChatSettingsHost | null,
 ): void {
   installedSettingsHost = host;
+}
+
+export async function repairClientModelChange(
+  repair: CoreChatModelRepair,
+): Promise<void> {
+  await installedSettingsHost?.repairModel(repair);
 }
 
 type ClientSettingsAction =
@@ -1086,7 +1770,6 @@ const ORCHESTRATED_SETTINGS_KEYS = new Set([
   'thinkingLevel',
   'modelConfig',
 ]);
-// The bound `validateChatCommandRequest` applies to `command.model`.
 const MAX_MODEL_LENGTH = 512 * 1024;
 
 function isModelChangeNotice(value: unknown): value is ChatModelChangeNotice {
@@ -1099,7 +1782,6 @@ function isModelChangeNotice(value: unknown): value is ChatModelChangeNotice {
   );
 }
 
-/** Throws `invalid_argument` for a mixed, contradictory or main-only settings action. */
 function classifyClientSettingsAction(action: unknown): ClientSettingsAction {
   if (!isRecord(action) || typeof action.tabId !== 'string') return null;
   if (action.type === 'chat.set_model') {
@@ -1186,7 +1868,7 @@ function classifyClientSettingsAction(action: unknown): ClientSettingsAction {
   };
 }
 
-interface ChatLifecycleParams {
+export interface ChatLifecycleParams {
   projectId: string;
   worktreeId: string;
   commandId: string;
@@ -1195,6 +1877,137 @@ interface ChatLifecycleParams {
   expectedTabRevision?: number;
   action: unknown;
   _meta: { idempotencyKey: string };
+}
+
+export type ChatSettingsCommitPort = Pick<
+  ChatStateCommandPort,
+  'command' | 'getState'
+>;
+
+export function isCapturedChatUpdate(params: unknown): boolean {
+  const request = commandCapture.getStore()?.request;
+  return (
+    request !== undefined &&
+    isDeepStrictEqual(
+      params,
+      CHAT_COMMAND_ROUTES[request.command.type]?.toParams(
+        request.command,
+        request,
+      ),
+    )
+  );
+}
+
+export async function runClientSettingsUpdate(
+  params: ChatLifecycleParams,
+  port: ChatSettingsCommitPort,
+  options: {
+    readonly getSettingsHost?: () => CoreChatSettingsHost | null;
+    readonly daemonCommits?: boolean;
+  } = {},
+): Promise<ReturnType<typeof CoreChatLifecycleResultSchema.parse> | undefined> {
+  if (
+    isRecord(params.action) &&
+    params.action.type === 'chat.set_approval_mode'
+  ) {
+    throw canopyPermissionDeniedError(
+      'Approval mode changes only through the approval-mode setter.',
+    );
+  }
+  const settings = classifyClientSettingsAction(params.action);
+  if (settings) {
+    try {
+      validateId(params.projectId, 'projectId');
+      validateId(params.worktreeId, 'worktreeId');
+      validateId(settings.tabId, 'tabId');
+    } catch (error) {
+      throw canopyInvalidArgumentError(
+        error instanceof Error ? error.message : 'Invalid chat id.',
+      );
+    }
+    const host = options.getSettingsHost
+      ? options.getSettingsHost()
+      : installedSettingsHost;
+    if (!host)
+      throw canopyUnavailableError('Chat settings are unavailable.', {
+        kind: 'same_idempotency_key',
+      });
+    const command = {
+      commandId: params.commandId,
+      target: {
+        projectId: params.projectId,
+        worktreeId: params.worktreeId,
+        chatId: settings.tabId,
+      },
+      ...(params.expectedRevision === undefined
+        ? {}
+        : { expectedRevision: params.expectedRevision }),
+      ...(params.expectedTabRevision === undefined
+        ? {}
+        : { expectedTabRevision: params.expectedTabRevision }),
+      ...(params.origin === undefined ? {} : { origin: params.origin }),
+    };
+    const result =
+      settings.kind === 'model'
+        ? await host.changeModel(
+            {
+              ...command,
+              ...(options.daemonCommits ? { daemonCommits: true } : {}),
+              model: settings.model,
+              ...(settings.executionHarness === undefined
+                ? {}
+                : { executionHarness: settings.executionHarness }),
+              ...(settings.notice === undefined
+                ? {}
+                : { notice: settings.notice }),
+            },
+            port,
+          )
+        : await host.applySettings(
+            {
+              ...command,
+              ...(settings.planMode === undefined
+                ? {}
+                : { planMode: settings.planMode }),
+              ...(settings.thinkingLevel === undefined
+                ? {}
+                : { thinkingLevel: settings.thinkingLevel }),
+              ...(settings.speed === undefined
+                ? {}
+                : { speed: settings.speed }),
+            },
+            port,
+          );
+    return CoreChatLifecycleResultSchema.parse(result);
+  }
+  return undefined;
+}
+
+export function initialTitleRouteRefused(): CanopyOperationError {
+  return new CanopyOperationError({
+    kind: 'capability_unavailable',
+    message: 'Chat titles are generated by the app only.',
+    details: { unsupported: ['action.type'], reason: 'unserved' },
+    retry: { kind: 'never' },
+  });
+}
+
+function botModeRowRouteRefused(): CanopyOperationError {
+  return new CanopyOperationError({
+    kind: 'capability_unavailable',
+    message: "A Bot's mode change is recorded by the app only.",
+    details: { unsupported: ['action.type'], reason: 'unserved' },
+    retry: { kind: 'never' },
+  });
+}
+
+function lostBotTriggerRouteRefused(): CanopyOperationError {
+  return new CanopyOperationError({
+    kind: 'capability_unavailable',
+    message: "Only the app records a Bot's lost trigger event.",
+    details: { unsupported: ['action.type'], reason: 'unserved' },
+    retry: { kind: 'never' },
+  });
 }
 
 export function createCoreChatCommandAdapter(
@@ -1297,8 +2110,7 @@ export function createCoreChatCommandAdapter(
               port,
             )
           : capture?.throughSettingsHost === true
-            ? // Never commit these past the settings host.
-              Promise.resolve<ChatCommandResult>({
+            ? Promise.resolve<ChatCommandResult>({
                 commandId: captured.commandId,
                 revision: 0,
                 outcome: 'rejected',
@@ -1313,80 +2125,10 @@ export function createCoreChatCommandAdapter(
       }
       return CoreChatLifecycleResultSchema.parse(await result);
     }
-    // Approval mode changes only through main's trusted dispatch (the capture
-    // above), which the approval-mode setter uses to order the write against
-    // the live runtimes.
-    if (
-      isRecord(params.action) &&
-      params.action.type === 'chat.set_approval_mode'
-    ) {
-      throw canopyPermissionDeniedError(
-        'Approval mode changes only through the approval-mode setter.',
-      );
-    }
-    const settings = classifyClientSettingsAction(params.action);
-    if (settings) {
-      try {
-        validateId(params.projectId, 'projectId');
-        validateId(params.worktreeId, 'worktreeId');
-        validateId(settings.tabId, 'tabId');
-      } catch (error) {
-        throw canopyInvalidArgumentError(
-          error instanceof Error ? error.message : 'Invalid chat id.',
-        );
-      }
-      const host = getSettingsHost();
-      if (!host)
-        throw canopyUnavailableError('Chat settings are unavailable.', {
-          kind: 'same_idempotency_key',
-        });
-      const command = {
-        commandId: params.commandId,
-        target: {
-          projectId: params.projectId,
-          worktreeId: params.worktreeId,
-          chatId: settings.tabId,
-        },
-        ...(params.expectedRevision === undefined
-          ? {}
-          : { expectedRevision: params.expectedRevision }),
-        ...(params.expectedTabRevision === undefined
-          ? {}
-          : { expectedTabRevision: params.expectedTabRevision }),
-        ...(params.origin === undefined ? {} : { origin: params.origin }),
-      };
-      const result =
-        settings.kind === 'model'
-          ? await host.changeModel(
-              {
-                ...command,
-                model: settings.model,
-                ...(settings.executionHarness === undefined
-                  ? {}
-                  : { executionHarness: settings.executionHarness }),
-                ...(settings.notice === undefined
-                  ? {}
-                  : { notice: settings.notice }),
-              },
-              port,
-            )
-          : await host.applySettings(
-              {
-                ...command,
-                ...(settings.planMode === undefined
-                  ? {}
-                  : { planMode: settings.planMode }),
-                ...(settings.thinkingLevel === undefined
-                  ? {}
-                  : { thinkingLevel: settings.thinkingLevel }),
-                ...(settings.speed === undefined
-                  ? {}
-                  : { speed: settings.speed }),
-              },
-              port,
-            );
-      return CoreChatLifecycleResultSchema.parse(result);
-    }
+    const settled = await runClientSettingsUpdate(params, port, {
+      getSettingsHost,
+    });
+    if (settled) return settled;
     const action = await restoreLegacyAction(params.action, params);
     let reconstructed: ChatCommandRequest;
     try {
@@ -1423,8 +2165,6 @@ export function createCoreChatCommandAdapter(
       'core.chat.create': async (params: unknown) => {
         const create = CoreChatCreateParamsSchema.parse(params);
         const { action } = create;
-        // The web core's revision 2 and its cloud create fields (CAN-6924);
-        // desktop advertises none.
         const unserved = [
           ...(create.revision === undefined ? [] : ['revision']),
           ...(action.type === 'chat.create_tab'
@@ -1432,8 +2172,8 @@ export function createCoreChatCommandAdapter(
                 ...(
                   [
                     'sidebarItemGroupId',
-                    'modelSelectionMode',
                     'cloudWorktreeId',
+                    'pairedCreateGuardId',
                   ] as const
                 )
                   .filter((field) => action[field] !== undefined)
@@ -1442,7 +2182,9 @@ export function createCoreChatCommandAdapter(
                   ? ['action.modelConfig.thinkingLevel']
                   : []),
               ]
-            : []),
+            : action.pairedCreateGuardId === undefined
+              ? []
+              : ['action.pairedCreateGuardId']),
         ];
         if (unserved.length > 0)
           throw new CanopyOperationError({
@@ -1458,7 +2200,21 @@ export function createCoreChatCommandAdapter(
       },
       'core.chat.update': (params: unknown) => {
         const update = CoreChatUpdateParamsSchema.parse(params);
-        // A cloud chat's capability-state revision; desktop advertises none.
+        if (update.action.type === 'chat.commit_initial_title')
+          return Promise.reject(initialTitleRouteRefused());
+        if (update.action.type === 'chat.record_withheld_settings')
+          return Promise.reject(
+            new CanopyOperationError({
+              kind: 'capability_unavailable',
+              message: 'Only the background service records settings notices.',
+              details: { unsupported: ['action.type'], reason: 'unserved' },
+              retry: { kind: 'never' },
+            }),
+          );
+        if (update.action.type === 'chat.record_bot_mode_change')
+          return Promise.reject(botModeRowRouteRefused());
+        if (update.action.type === 'chat.record_lost_bot_trigger')
+          return Promise.reject(lostBotTriggerRouteRefused());
         if (update.revision !== undefined)
           return Promise.reject(
             new CanopyOperationError({
@@ -1477,7 +2233,6 @@ export function createCoreChatCommandAdapter(
         execute('core.chat.archive', CoreChatArchiveParamsSchema.parse(params)),
       'core.chat.delete': (params: unknown) => {
         const remove = CoreChatDeleteParamsSchema.parse(params);
-        // The web core's tab-scoped close (CAN-6924); desktop advertises none.
         if (remove.revision !== undefined)
           return Promise.reject(
             new CanopyOperationError({
@@ -1494,8 +2249,6 @@ export function createCoreChatCommandAdapter(
       },
       'core.chat.fork': async (params: unknown) => {
         const fork = CoreChatForkParamsSchema.parse(params);
-        // A cloud chat's in-place continue, and the web core's revision 2
-        // (CAN-6924); a desktop chat resumes its own and advertises none.
         const unserved =
           fork.revision !== undefined
             ? 'revision'
@@ -1503,7 +2256,9 @@ export function createCoreChatCommandAdapter(
               ? 'action.cloneMode'
               : fork.action.fastMode !== undefined
                 ? 'action.fastMode'
-                : null;
+                : fork.action.answersOpenCalls !== undefined
+                  ? 'action.answersOpenCalls'
+                  : null;
         if (unserved !== null)
           throw new CanopyOperationError({
             kind: 'capability_unavailable',

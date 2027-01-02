@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { standIn } from '../../../platform/testing';
 import {
   link,
   mkdir,
@@ -10,11 +10,12 @@ import {
   symlink,
   writeFile,
 } from 'node:fs/promises';
-import { Duplex, PassThrough } from 'node:stream';
+import { duplexPair } from 'node:stream';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { createCanopyFramedConnection } from '@canopy/core-transport';
 import {
+  CORE_HOOK_QUEUE_GRANTS,
   CORE_HOOK_QUEUE_STREAM_DEFINITIONS,
   CORE_HOOK_RUN_FIRING_REVISION,
   CORE_HOOK_RUN_GATE_OUTCOME_REVISION,
@@ -23,615 +24,182 @@ import {
   CORE_HOOK_RUN_SCHEMA_REVISIONS,
   CORE_INITIATED_WORK_RUN_KIND,
   CORE_INITIATED_WORK_WATCHER_GRANTS,
-  CoreHookQueuePipelinePayloadSchema,
-  CoreHookQueueHostAnswerSchema,
+  CORE_INITIATED_WORK_HOOK_CHAT_KIND,
+  CoreChatClaimClaimResultSchema,
+  CoreHookQueueEnqueueResultSchema,
   CoreHookQueueHostRequestSchema,
-  CoreHookQueueHostRequestsParamsSchema,
   type CoreHookQueueHostAnswer,
+  type CoreHookQueueHostRequest,
   CoreHookRunStartParamsSchema,
   type CoreHookRunStartParams,
   type CoreHookRunStartResult,
-  WATCHER_STORE_ERROR_CODES,
   WATCHER_STORE_GRANT,
   WATCHER_STORE_MAX_FILE_BYTES,
-  WORKER_PIPELINE_OWNER_RESULT_KIND,
-  WORKER_PIPELINE_OWNER_SCOPES,
-  WORKER_PIPELINE_OWNER_SERVED_REVISIONS,
-  WorkerPipelineOwnerRequestSchema,
-  WorkerPipelineOwnerResultSchema,
-  workerPipelineOwnerRequestRevision,
   type CanopyCallerDescriptor,
+  type CanopyErrorPayload,
   type CanopyJsonValue,
-  type WatcherStoreAdmissionRequest,
+  type OperationRecord,
   type WatcherStoreBotFence,
+  WatcherStoreAdmissionRequestSchema,
+  WatcherStoreReadResultSchema,
 } from '@canopy/protocol/canopy-core';
 import {
   CanopyOperationError,
   createCanopyDispatcher,
   createRuntimeProfileGraph,
   DESKTOP_DISPATCH_TAG_PRINCIPAL,
+  type CanopyDispatcher,
 } from '../../../index';
+import type { CanopyHandlerContext } from '../../../runtime/types';
+import * as hosting from '../../agent/hosting';
+import {
+  AutomationScheduler,
+  type AutomationSchedulerHost,
+} from '../../automation/scheduler';
+import { AutomationStore } from '../../automation/store';
 import {
   BOTS_EFFECTIVE_GATE_RELATIVE_PATH,
   createLabsChoicesBotsGate,
 } from '../../bots/labs-gate';
 import { serveCanopyDaemonControlPlane } from '../../daemon/control-plane';
+import { githubPrStateSnapshotPaths } from '../../github/pr-state-store';
+import { OperationService } from '../../operations';
+import { OperationLedger } from '../../operations/ledger';
+import { worktreeStorageKey } from '../../w5/worktree-storage-keys';
+import {
+  createDaemonHookQueue,
+  type DaemonHookActionRequest,
+  type DaemonHookHostActions,
+  type DaemonHookPipelineRunner,
+  type DaemonHookPipelineStart,
+  type DaemonHookQueue,
+} from '../daemon-hook-queue';
+import type * as DaemonHookRunsModule from '../daemon-hook-runs';
+import type {
+  DaemonHookEnvironment,
+  DaemonHookRunsService,
+} from '../daemon-hook-runs';
+import {
+  createDaemonHookStarts,
+  type DaemonHookStarts,
+  type DaemonHookStartsPorts,
+} from '../daemon-hook-starts';
+import { InitiatedWorkEngine } from '../engine';
+import { planHookAction } from '../hook-action-plan';
+import { HookFiring } from '../hook-firing';
+import { toPortableHookQueuePayload } from '../hook-queue-portable';
+import { HookQueuePayloadStore } from '../hook-queue-store';
+import {
+  COMMAND_CHECK_LEASE_MS,
+  type CommandWatcherHost,
+  type CommandWatcherOutcome,
+  type CommandWatcherResult,
+} from '../unattended-command-watchers';
+import { toWatcherRowChanges } from '../watcher-row-changes';
 import {
   createWatcherStoreModule,
   dueLocalWatcherIds,
   MAX_HELD_CHAT_TARGETS,
-  type WatcherBotFenceCheckResult,
   type WatcherControlHost,
   type WatcherSchedulerTickAnswer,
-  WATCHER_CANONICAL_FILE_NAME,
+  type ConfirmWatcherAdmission,
+  type WatcherStoreOptions,
   WATCHER_LEGACY_FILE_NAME,
-  WatcherScheduler,
   WatcherStore,
 } from '../watcher-store';
-import { OperationService } from '../../operations';
-import { OperationLedger } from '../../operations/ledger';
-import { InitiatedWorkEngine } from '../engine';
-import {
-  HookQueue,
-  type HookQueueEnqueueRequest,
-  type HookQueueHost,
-  type HookQueueResumption,
-  type HookQueueReconciliation,
-  type HookQueueEntryRef,
-} from '../hook-queue';
-import { planHookAction } from '../hook-action-plan';
-import { HookQueuePayloadStore } from '../hook-queue-store';
-import type { CanopyHandlerContext } from '../../../runtime/types';
-import { createDaemonHookQueue } from '../daemon-hook-queue';
-import { toPortableHookQueuePayload } from '../hook-queue-portable';
-import { githubPrStateSnapshotPaths } from '../../github/pr-state-store';
-import { worktreeStorageKey } from '../../w5/worktree-storage-keys';
-import type * as DaemonHookRunsModule from '../daemon-hook-runs';
-import type { DaemonHookRunsService } from '../daemon-hook-runs';
-import type {
-  DaemonHookActionRequest,
-  DaemonHookHostActions,
-  DaemonHookManualRun,
-} from '../daemon-hook-queue';
 
+const signal = new AbortController().signal;
+const ownerAway = {
+  payload: {
+    kind: 'unavailable',
+    code: 'core.initiatedWork.hookQueue.ownerUnavailable',
+  },
+};
+const refused = (work: Promise<unknown>, expected: object): Promise<void> =>
+  expect(work).rejects.toMatchObject(expected);
+const containing = (text: string): unknown => expect.stringContaining(text);
+const queued = { status: 'queued' };
+const queueRefusal = {
+  payload: {
+    kind: 'failed_precondition',
+    code: 'core.initiatedWork.hookQueue.refused',
+  },
+};
+const stale = { status: 'stale' };
+const ack = { status: 'ack' };
+const denied = { payload: { kind: 'permission_denied' } };
+const invalid = { payload: { kind: 'invalid_argument' } };
+const desktop: CanopyCallerDescriptor = {
+  principalId: 'local-desktop-user',
+  authorityId: 'desktop',
+  clientInstanceId: 'run-1',
+  interfaceKind: 'desktop',
+  dispatchTagPrincipal: DESKTOP_DISPATCH_TAG_PRINCIPAL,
+  grants: [
+    CORE_HOOK_QUEUE_GRANTS.owner,
+    WATCHER_STORE_GRANT,
+    CORE_INITIATED_WORK_WATCHER_GRANTS.read,
+    CORE_INITIATED_WORK_WATCHER_GRANTS.write,
+  ],
+};
 let dir: string;
-let now: number;
-let operations: OperationService;
-let queue: HookQueue;
-let payloads: HookQueuePayloadStore;
-let request: HookQueueEnqueueRequest;
 
-function host(): jest.Mocked<HookQueueHost> {
-  return {
-    reserve: jest.fn(),
-    release: jest.fn(),
-    resume: jest
-      .fn<Promise<HookQueueResumption>, Parameters<HookQueueHost['resume']>>()
-      .mockResolvedValue({ status: 'queued' }),
-    reconcile: jest
-      .fn<
-        Promise<HookQueueReconciliation>,
-        Parameters<HookQueueHost['reconcile']>
-      >()
-      .mockResolvedValue({ status: 'lost' }),
-    cancel: jest
-      .fn<Promise<void>, [HookQueueEntryRef]>()
-      .mockResolvedValue(undefined),
-  };
-}
-function open(): void {
-  operations = new OperationService({
-    openLedger: (): OperationLedger =>
-      OperationLedger.open(join(dir, 'operations.sqlite'), {
-        clock: (): number => now,
-        retryWindowMs: 1_000,
-      }),
-    clock: (): number => now,
-  });
-  new InitiatedWorkEngine({ operations });
-  payloads = new HookQueuePayloadStore({
-    directory: (): string => join(dir, 'hook-queue'),
-    writeFileAtomically: (path, text): Promise<void> => writeFile(path, text),
-    quarantine: (path): Promise<void> => rename(path, `${path}.damaged-${now}`),
-  });
-  queue = new HookQueue({
-    operations,
-    payloads,
-    cancelPipeline: (operationId, queueId): Promise<boolean> =>
-      operations.cancelQueuedPipeline(operationId, queueId),
-  });
-}
-async function enqueue(input = request): Promise<string> {
-  const result = await queue.enqueue(input);
-  if (result.status !== 'queued') throw new Error('Expected a new entry');
-  return result.operationId;
-}
-async function restart(nextHost = host()): Promise<jest.Mocked<HookQueueHost>> {
-  operations.close();
-  open();
-  queue.registerHost('chat', nextHost);
-  await operations.whenReconciled();
-  await queue.sweep();
-  return nextHost;
-}
+const settle = async (): Promise<void> => {
+  for (let index = 0; index < 20; index++)
+    await new Promise((resolve) => setImmediate(resolve));
+};
+const until = async (
+  check: () => boolean | Promise<boolean>,
+): Promise<void> => {
+  for (let index = 0; index < 800 && !(await check()); index++)
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  expect(await check()).toBe(true);
+};
+
 beforeEach(async () => {
-  dir = mkdtempSync(join(tmpdir(), 'hook-queue-'));
-  now = Date.parse('2026-11-05T08:00:00Z');
-  open();
-  const run = await operations.admit({
-    kind: CORE_INITIATED_WORK_RUN_KIND,
-    status: 'running',
-    origin: {
-      kind: 'hook',
-      sourceId: 'project:pr:create',
-      occurrenceKey: 'occ-1',
-    },
-    owner: { kind: 'principal', id: 'local' },
-    scope: { workspaceId: 'p', worktreeId: 'a' },
-  });
-  request = {
-    kind: 'chat',
-    queueId: 'queued-hook-op-1-0',
-    runOperationId: run.operation.operationId,
-    actionIndex: 0,
-    scope: { workspaceId: 'p', worktreeId: 'a', chatId: 'chat-hook-op-1-0' },
-    payload: { prompt: 'Private queued prompt' },
-  };
+  dir = await mkdtemp(join(tmpdir(), 'hooks-'));
 });
-afterEach(() => {
-  operations.close();
-  rmSync(dir, { recursive: true, force: true });
-});
+afterEach(() => rm(dir, { recursive: true, force: true }));
 
-it('commits a queued entry after its details are saved', async () => {
-  const admit = operations.admit.bind(operations);
-  jest.spyOn(operations, 'admit').mockImplementation(async (input) => {
-    expect(await payloads.read(request.queueId)).toMatchObject({
-      status: 'ok',
-      entry: { revision: 1 },
-    });
-    return admit(input);
-  });
-  const id = await enqueue();
-  const operation = await operations.get(id);
-  expect(operation).toMatchObject({
-    status: 'queued',
-    kind: 'core.initiatedWork.queuedHookChat',
-    scope: request.scope,
-    parentOperationId: null,
-    origin: { kind: 'hook', sourceId: 'project:pr:create' },
-    owner: { kind: 'principal', id: 'local' },
-  });
-  expect(operation?.origin.occurrenceKey).toBeUndefined();
-  expect(JSON.stringify(operation)).not.toContain('Private queued prompt');
-});
-it('answers a repeated enqueue with the existing entry and keeps its edited details', async () => {
-  const id = await enqueue();
-  const saved = await payloads.read(request.queueId);
-  if (saved.status !== 'ok') throw new Error('Missing details');
-  await queue.saveEdit({
-    ...saved.entry,
-    revision: 2,
-    payload: { prompt: 'Edited' },
-  });
-  expect(await queue.enqueue(request)).toMatchObject({
-    status: 'existing',
-    operation: { operationId: id },
-  });
-  expect(await payloads.read(request.queueId)).toMatchObject({
-    status: 'ok',
-    entry: { revision: 2, payload: { prompt: 'Edited' } },
-  });
-});
-it('removes the saved details when the ledger refuses the entry', async () => {
-  jest
-    .spyOn(operations, 'admit')
-    .mockRejectedValueOnce(new Error('Ledger refused'));
-  await expect(queue.enqueue(request)).rejects.toThrow('Ledger refused');
-  expect(await payloads.read(request.queueId)).toEqual({ status: 'missing' });
-});
-it.each([false, true])(
-  'preserves accepted edits during a concurrent retry (conflicting: %s)',
-  async (conflicting) => {
-    const editsSaved = Promise.withResolvers<void>();
-    const lookup = queue.lookup.bind(queue);
-    let calls = 0;
-    jest.spyOn(queue, 'lookup').mockImplementation(async (...args) => {
-      const call = ++calls;
-      const result = await lookup(...args);
-      if (call === 2) await editsSaved.promise;
-      return result;
-    });
-    const first = queue.enqueue(request);
-    const retry = queue.enqueue({
-      ...request,
-      actionIndex: conflicting ? 1 : 0,
-    });
-    const accepted = await first;
-    expect(accepted.status).toBe('queued');
-    const saved = await payloads.read(request.queueId);
-    if (saved.status !== 'ok') throw new Error('Missing accepted details');
-    await queue.saveEdit({
-      ...saved.entry,
-      revision: 2,
-      payload: { prompt: 'Edited after acceptance' },
-    });
-    editsSaved.resolve();
-    if (conflicting)
-      await expect(retry).rejects.toMatchObject({ refusal: 'key-reused' });
-    else expect(await retry).toMatchObject({ status: 'existing' });
-    expect(await payloads.read(request.queueId)).toMatchObject({
-      status: 'ok',
-      entry: { revision: 2, payload: { prompt: 'Edited after acceptance' } },
-    });
-  },
-);
-it.each(['started', 'invalidated'])(
-  'keeps recovery details when the terminal ledger write fails (%s)',
-  async (disposition) => {
-    const id = await enqueue();
-    if (disposition === 'started') await queue.markStarting(id);
-    operations.close();
-    open();
-    const ledger = await operations.ready();
-    const finish = ledger.finish.bind(ledger);
-    const failingFinish = jest
-      .spyOn(ledger, 'finish')
-      .mockImplementation((operationId, terminal) => {
-        if (operationId === id)
-          throw new Error('Simulated terminal write failure');
-        return finish(operationId, terminal);
-      });
-    const nextHost = host();
-    nextHost.reconcile.mockResolvedValue({
-      status: 'started',
-      outcome: { kind: 'chat', chatId: 'chat-hook-op-1-0', result: 'started' },
-    });
-    nextHost.resume.mockResolvedValue({
-      status: 'invalidated',
-      message: 'The recorded target is gone.',
-    });
-    queue.registerHost('chat', nextHost);
-    await operations.whenReconciled();
-    expect(await operations.get(id)).toMatchObject({ status: 'paused' });
-    expect(await payloads.read(request.queueId)).toMatchObject({
-      status: 'ok',
-    });
-    failingFinish.mockRestore();
-    await restart(nextHost);
-    expect(await operations.get(id)).toMatchObject(
-      disposition === 'started'
-        ? { status: 'completed', outcome: { result: 'started' } }
-        : {
-            status: 'failed',
-            error: { code: 'core.initiatedWork.hookQueue.invalidated' },
-          },
-    );
-    if (disposition === 'started')
-      expect(nextHost.resume.mock.calls).toHaveLength(0);
-    await queue.sweep();
-    expect(await payloads.read(request.queueId)).toEqual({ status: 'missing' });
-  },
-);
-it('resumes a queued entry after a restart, in accepted order', async () => {
-  const ids = [
-    await enqueue(),
-    await enqueue({
-      ...request,
-      queueId: 'queued-hook-op-1-1',
-      actionIndex: 1,
-    }),
-    await enqueue({
-      ...request,
-      queueId: 'queued-hook-op-1-2',
-      actionIndex: 2,
-      scope: { workspaceId: 'p', worktreeId: 'b' },
-    }),
-  ];
-  const nextHost = host();
-  const releases: Promise<void>[] = [];
-  nextHost.resume.mockImplementation(async (ref, _saved, released) => {
-    expect(nextHost.reserve.mock.calls).toHaveLength(3);
-    let releasedAlready = false;
-    void released.then(() => {
-      releasedAlready = true;
-    });
-    await Promise.resolve();
-    expect(releasedAlready).toBe(false);
-    releases.push(
-      released.then(async () => {
-        expect(await operations.get(ref.operationId)).toMatchObject({
-          status: 'queued',
-          restart: { disposition: 'resumed' },
-        });
-      }),
-    );
-    return { status: 'queued' };
-  });
-  await restart(nextHost);
-  expect(nextHost.reserve.mock.calls.map(([ref]) => ref.operationId)).toEqual(
-    ids,
-  );
-  await Promise.all(releases);
-  for (const id of ids) {
-    expect((await operations.ready()).statusBeforeRestart(id)).toBe('queued');
-    expect(await operations.get(id)).toMatchObject({
-      status: 'queued',
-      restart: { disposition: 'resumed' },
-    });
+describe('hook queue', () => {
+  type Kind = 'chat' | 'pipeline';
+  type Step = CoreHookQueueHostRequest['step'];
+  type Asked = Extract<CoreHookQueueHostRequest, { requestId: string }>;
+  interface Desktop {
+    readonly items: CoreHookQueueHostRequest[];
+    readonly steps: () => Step[];
+    readonly asked: (step: Step, index?: number) => Promise<Asked>;
+    readonly reply: (item: Asked, answer: object) => Promise<unknown>;
+    readonly leave: () => void;
+    busy: boolean;
   }
-});
-it('ends an entry cancelled before the restart as cancelled and never resumes it', async () => {
-  const id = await enqueue();
-  queue.registerHost('chat', host());
-  await operations.cancel(id, { requestedBy: 'client', reason: 'Stop' });
-  const nextHost = await restart();
-  expect(nextHost.resume.mock.calls).toHaveLength(0);
-  expect(
-    await queue.lookup('chat', request.queueId, request.runOperationId, 0),
-  ).toMatchObject({ status: 'ended', operation: { status: 'cancelled' } });
-});
-it('reconciles an entry that may have started instead of resuming it', async () => {
-  const id = await enqueue();
-  const lost = await enqueue({
-    ...request,
-    queueId: 'queued-hook-op-1-1',
-    actionIndex: 1,
-  });
-  expect(await queue.markStarting(id)).toBe('started');
-  expect(await queue.markStarting(lost)).toBe('started');
-  const nextHost = host();
-  nextHost.reconcile.mockImplementation(
-    (ref): Promise<HookQueueReconciliation> =>
-      Promise.resolve(
-        ref.operationId === id
-          ? {
-              status: 'started',
-              outcome: {
-                kind: 'chat',
-                chatId: 'chat-hook-op-1-0',
-                result: 'started',
-              },
-            }
-          : { status: 'lost' },
-      ),
-  );
-  await restart(nextHost);
-  expect((await operations.get(id))?.error).toBeNull();
-  expect(nextHost.resume.mock.calls).toHaveLength(0);
-  expect(nextHost.reconcile.mock.calls).toHaveLength(2);
-  expect(await operations.get(id)).toMatchObject({
-    status: 'completed',
-    outcome: { result: 'started' },
-  });
-  expect(await operations.get(lost)).toMatchObject({
-    status: 'failed',
-    error: { code: 'core.operation.interrupted' },
-  });
-  expect(await payloads.list()).toEqual([]);
-});
-it('ends an entry whose details are damaged or missing as invalidated', async () => {
-  const id = await enqueue();
-  const missing = await enqueue({
-    ...request,
-    queueId: 'queued-hook-op-1-1',
-    actionIndex: 1,
-  });
-  await writeFile(join(dir, 'hook-queue', `${request.queueId}.json`), '{');
-  await rm(join(dir, 'hook-queue', 'queued-hook-op-1-1.json'));
-  const nextHost = await restart();
-  for (const op of [id, missing])
-    expect(await operations.get(op)).toMatchObject({
-      status: 'failed',
-      error: { code: 'core.initiatedWork.hookQueue.invalidated' },
-    });
-  expect(nextHost.release.mock.calls).toHaveLength(2);
-  expect(
-    (await readdir(join(dir, 'hook-queue'))).some((name) =>
-      name.includes('.damaged-'),
-    ),
-  ).toBe(true);
-});
-it('leaves a newer saved entry untouched', async () => {
-  const id = await enqueue();
-  const path = join(dir, 'hook-queue', `${request.queueId}.json`);
-  const newer = JSON.stringify({ version: 2, future: 'data' });
-  await writeFile(path, newer);
-  await restart();
-  await queue.sweep();
-  expect(await operations.get(id)).toMatchObject({
-    status: 'failed',
-    error: {
-      message:
-        'This queued hook work was saved by a newer version of the app, so it was not run.',
-    },
-  });
-  expect(await readFile(path, 'utf8')).toBe(newer);
-});
-it('invalidates a saved entry whose action index was tampered with', async () => {
-  const id = await enqueue();
-  const saved = await payloads.read(request.queueId);
-  if (saved.status !== 'ok') throw new Error('Missing details');
-  await payloads.write({
-    ...saved.entry,
-    actionIndex: saved.entry.actionIndex + 1,
-  });
-  const nextHost = await restart();
-  expect(await operations.get(id)).toMatchObject({
-    status: 'failed',
-    error: { code: 'core.initiatedWork.hookQueue.invalidated' },
-  });
-  expect(nextHost.resume.mock.calls).toHaveLength(0);
-  expect(nextHost.reconcile.mock.calls).toHaveLength(0);
-  expect(nextHost.release.mock.calls).toHaveLength(1);
-});
-it('waits for its host before recovering', async () => {
-  await enqueue();
-  operations.close();
-  open();
-  let settled = false;
-  const reconciled = operations.whenReconciled().then(() => {
-    settled = true;
-  });
-  await new Promise((resolve) => setTimeout(resolve, 50));
-  expect(settled).toBe(false);
-  queue.registerHost('chat', host());
-  await reconciled;
-  expect(settled).toBe(true);
-});
-it('sweeps saved details whose entry is finished or absent', async () => {
-  const id = await enqueue();
-  const saved = await payloads.read(request.queueId);
-  if (saved.status !== 'ok') throw new Error('Missing details');
-  await payloads.write({ ...saved.entry, queueId: 'orphan' });
-  await enqueue({ ...request, queueId: 'waiting', actionIndex: 1 });
-  await operations.finish(id, { status: 'cancelled' });
-  await queue.sweep();
-  expect(await payloads.list()).toEqual(['waiting']);
-});
-it('does not sweep replacement details while their admission is pending', async () => {
-  await payloads.write({
-    version: 1,
-    kind: request.kind,
-    queueId: request.queueId,
-    runOperationId: request.runOperationId,
-    actionIndex: request.actionIndex,
-    revision: 1,
-    savedAt: new Date(now).toISOString(),
-    payload: { prompt: 'Orphan' },
-  });
-  const reading = Promise.withResolvers<void>();
-  const releaseRead = Promise.withResolvers<void>();
-  const releaseAdmission = Promise.withResolvers<void>();
-  const read = payloads.read.bind(payloads);
-  jest.spyOn(payloads, 'read').mockImplementationOnce(async (queueId) => {
-    const result = await read(queueId);
-    reading.resolve();
-    await releaseRead.promise;
-    return result;
-  });
-  jest.spyOn(payloads, 'write').mockImplementation((entry): Promise<void> => {
-    writeFileSync(
-      join(dir, 'hook-queue', `${entry.queueId}.json`),
-      JSON.stringify(entry),
-    );
-    return Promise.resolve();
-  });
-  const admit = operations.admit.bind(operations);
-  jest.spyOn(operations, 'admit').mockImplementation(async (input) => {
-    await releaseAdmission.promise;
-    return admit(input);
-  });
-  const sweeping = queue.sweep();
-  await reading.promise;
-  const admission = queue.enqueue(request);
-  await new Promise<void>((resolve) => setImmediate(resolve));
-  releaseRead.resolve();
-  await sweeping;
-  releaseAdmission.resolve();
-  const accepted = await admission;
-  expect(accepted.status).toBe('queued');
-  expect(await payloads.read(request.queueId)).toMatchObject({
-    status: 'ok',
-    entry: { payload: request.payload },
-  });
-});
-it('keeps a cancelled identity after its outcome expired', async () => {
-  const id = await enqueue();
-  queue.registerHost('chat', host());
-  await operations.cancel(id, { requestedBy: 'client', reason: 'Stop' });
-  now += 1_001;
-  (await operations.ready()).compact();
-  expect(
-    await queue.lookup('chat', request.queueId, request.runOperationId, 0),
-  ).toMatchObject({ status: 'ended', operation: { status: 'cancelled' } });
-});
-
-describe('core-daemon hook queue (CAN-9909 H2 A)', () => {
-  type Item = Record<string, unknown> & { step: string };
-  type Daemon = ReturnType<typeof createDaemonHookQueue>;
-  let daemon: Daemon;
+  let now: number;
+  let operations: OperationService;
+  let daemon: DaemonHookQueue;
+  let dispatcher: CanopyDispatcher;
+  let busy: () => boolean;
   let runId: string;
+  let checkoutReads: (() => Promise<string>)[];
+
   const checkout = (): string => join(dir, 'checkout');
-  const definitions = (): Record<string, Record<string, unknown>> =>
-    daemon.module.definitions as never;
-  const handlers = (): Record<string, Record<string, unknown>> =>
-    daemon.module.handlers as never;
-  const context = (
-    clientInstanceId = 'owner-1',
-    signal = new AbortController().signal,
-  ): never =>
-    ({
-      requestId: 'r',
-      caller: { principalId: 'owner', clientInstanceId },
-      metadata: {},
-      signal,
-    }) as never;
-  /** Calls one operation through its strict params and result schemas. */
-  async function call(
+  const files = (): string => join(dir, 'initiated-work', 'hook-queue');
+  const saved = (queueId: string): string => join(files(), `${queueId}.json`);
+  const call = (
     name: string,
-    params: Record<string, unknown>,
-    clientInstanceId = 'owner-1',
-  ): Promise<Record<string, unknown>> {
-    const kind = name in definitions().queries ? 'queries' : 'instructions';
-    const definition = (definitions()[kind] as never)[name] as {
-      params: { parse(value: unknown): unknown };
-      result: { parse(value: unknown): unknown };
-    };
-    const handler = (handlers()[kind] as never)[name] as (
-      params: unknown,
-      context: unknown,
-    ) => Promise<unknown>;
-    return definition.result.parse(
-      await handler(definition.params.parse(params), context(clientInstanceId)),
-    ) as Record<string, unknown>;
-  }
-  function attach(
-    ownerRun: string,
-    clientInstanceId = 'owner-1',
-    revision?: 2 | 3 | 4,
-    accepts: () => boolean = () => true,
-  ): { items: Item[]; detach: () => void } {
-    const items: Item[] = [];
-    const abort = new AbortController();
-    const item = (definitions().streams as never)[
-      'core.initiatedWork.queue.hostRequests'
-    ] as { item: { parse(value: unknown): unknown } };
-    void (
-      (handlers().streams as never)[
-        'core.initiatedWork.queue.hostRequests'
-      ] as (...args: unknown[]) => Promise<unknown>
-    )(
-      { ownerRun, ...(revision && { revision }) },
-      context(clientInstanceId, abort.signal),
-      {
-        emit: (value: unknown) => {
-          if (!accepts()) return null;
-          items.push(item.item.parse(value) as Item);
-          return { epoch: 'e', sequence: items.length };
-        },
-        end: jest.fn(),
-      },
-    );
-    return { items, detach: (): void => abort.abort() };
-  }
-  const settle = async (): Promise<void> => {
-    for (let index = 0; index < 20; index++)
-      await new Promise((resolve) => setImmediate(resolve));
+    params: unknown,
+    clientInstanceId = 'run-1',
+  ): Promise<unknown> => {
+    const options = { caller: { ...desktop, clientInstanceId } };
+    return name.endsWith('.lookup')
+      ? dispatcher.query(`core.initiatedWork.${name}`, params, options)
+      : dispatcher.instruction(`core.initiatedWork.${name}`, params, options);
   };
-  /** Recovery waits on the host's answer, so poll for what the host sees. */
-  const until = async (
-    check: () => boolean | Promise<boolean>,
-  ): Promise<void> => {
-    for (let index = 0; index < 400 && !(await check()); index++)
-      await new Promise((resolve) => setTimeout(resolve, 10));
-    expect(await check()).toBe(true);
-  };
+
   function boot(): void {
     operations = new OperationService({
       openLedger: (): OperationLedger =>
         OperationLedger.open(join(dir, 'operations.sqlite'), {
-          clock: (): number => now,
+          clock: () => now,
           retryWindowMs: 1_000,
         }),
       clock: (): number => now,
@@ -640,11 +208,124 @@ describe('core-daemon hook queue (CAN-9909 H2 A)', () => {
     daemon = createDaemonHookQueue({
       dataRoot: dir,
       operations,
-      checkoutDir: (): Promise<string> => Promise.resolve(checkout()),
+      checkoutDir: () =>
+        checkoutReads.shift()?.() ?? Promise.resolve(checkout()),
+      hookVariablesWaitMs: 200,
+    });
+    const { definitions, handlers } = daemon.module;
+    const requests = 'core.initiatedWork.queue.hostRequests';
+    const open = handlers.streams[requests];
+    dispatcher = createCanopyDispatcher({
+      profile: 'core+worker',
+      definitions,
+      handlers: {
+        ...handlers,
+        streams: {
+          [requests]: (params, context, sink) =>
+            open(params, context, {
+              ...sink,
+              emit: (item) => (busy() ? null : sink.emit(item)),
+            }),
+        },
+      },
     });
   }
-  const pipeline = (cwd: string): Record<string, unknown> => ({
-    identity: { operationId: runId, actionIndex: 1 },
+  async function restart(prepare = (): void => undefined): Promise<void> {
+    operations.close();
+    boot();
+    prepare();
+    await operations.whenReconciled();
+  }
+  const hurryRetries = (): void => {
+    const real = globalThis.setTimeout;
+    jest
+      .spyOn(globalThis, 'setTimeout')
+      .mockImplementation((run: () => void, ms = 0): NodeJS.Timeout =>
+        real(run, ms < 1_000 ? ms : 5),
+      );
+  };
+  async function attach(
+    ownerRun = 'run-1',
+    revision?: number,
+    chatRecovery: unknown = 'definitionSource',
+    serves: object = {},
+  ): Promise<Desktop> {
+    const items: CoreHookQueueHostRequest[] = [];
+    const abort = new AbortController();
+    const me: Desktop = {
+      items,
+      busy: false,
+      steps: () => items.map((item) => item.step),
+      asked: async (step, index = 0) => {
+        const found = (): Asked[] =>
+          items.flatMap((item) =>
+            item.step === step && 'requestId' in item ? [item] : [],
+          );
+        await until(() => found().length > index);
+        return found()[index];
+      },
+      reply: ({ requestId, generation }, answer) =>
+        call('queue.resume', { requestId, generation, answer }, ownerRun),
+      leave: () => abort.abort(),
+    };
+    busy = (): boolean => me.busy;
+    await dispatcher.openStream(
+      'core.initiatedWork.queue.hostRequests',
+      {
+        ownerRun,
+        ...(revision && { revision }),
+        ...(chatRecovery !== null && { chatRecovery }),
+        ...serves,
+      },
+      {
+        caller: { ...desktop, clientInstanceId: ownerRun },
+        signal: abort.signal,
+        onFrame: (frame) => {
+          if (frame.kind === 'item')
+            items.push(CoreHookQueueHostRequestSchema.parse(frame.item));
+        },
+      },
+    );
+    return me;
+  }
+
+  const queueIdOf = (kind: Kind, index = 0): string =>
+    kind === 'chat' ? `queued-hook-${runId}-${index}` : `workflow-${index}`;
+  const chat = (index = 0, prompt = 'Private prompt'): object => {
+    const chatId = `chat-hook-${runId}-${index}`;
+    const userMessageId = `msg-hook-${runId}-${index}`;
+    return {
+      portable: 1,
+      identity: { operationId: runId, actionIndex: index },
+      ids: {
+        chatId,
+        userMessageId,
+        queueId: queueIdOf('chat', index),
+        hookInfoMessageId: `${userMessageId}-info`,
+        unavailablePluginsMessageId: `${userMessageId}-unavailable`,
+      },
+      projectId: 'p',
+      worktreeId: 'a',
+      prompt,
+      triggerName: 'pr:create',
+      triggeredAt: 1,
+      model: 'a-model',
+      providerType: 'claude',
+      executionHarness: 'claude',
+      modelConfig: {
+        thinkingLevel: 'high',
+        speed: 'standard',
+        fastMode: false,
+      },
+      thinkingLevel: 'high',
+      planMode: false,
+      missingPluginDisplays: [],
+      chatId,
+      userMessageId,
+    };
+  };
+  const workflow = (cwd: string, index = 0): object => ({
+    identity: { operationId: runId, actionIndex: index },
     projectId: 'p',
     worktreeId: 'a',
     cwd,
@@ -656,7 +337,7 @@ describe('core-daemon hook queue (CAN-9909 H2 A)', () => {
     },
     pipelineId: 'ship',
     pipelineName: 'Ship',
-    executionId: 'exec-1',
+    executionId: `exec-${index + 1}`,
     codexSpeed: 'standard',
     triggerSource: {
       kind: 'hook',
@@ -664,947 +345,113 @@ describe('core-daemon hook queue (CAN-9909 H2 A)', () => {
       hook_label: 'PR',
       trigger_name: 'pr:create',
       target: 'project',
-      action_index: 1,
+      action_index: index,
       triggered_at: '2026-11-05T08:00:00Z',
     },
     enqueuedAt: '2026-11-05T08:00:00Z',
   });
-  const enqueuePipeline = async (path = 'repos/r1'): Promise<string> => {
-    const payload = toPortableHookQueuePayload(
-      'pipeline',
-      pipeline(join(checkout(), ...path.split('/'))),
-      checkout(),
-    );
-    const { admission } = await call('core.initiatedWork.queue.enqueue', {
-      kind: 'pipeline',
-      queueId: 'queued-pipeline-1',
-      runOperationId: runId,
-      actionIndex: 1,
-      scope: { workspaceId: 'p', worktreeId: 'a', executionId: 'exec-1' },
-      payload,
-    });
-    return (admission as { operationId: string }).operationId;
-  };
-  beforeEach(async () => {
-    operations.close();
-    boot();
-    runId = (
-      await operations.admit({
-        kind: CORE_INITIATED_WORK_RUN_KIND,
-        status: 'running',
-        origin: {
-          kind: 'hook',
-          sourceId: 'project:pr:create',
-          occurrenceKey: 'occ-2',
-        },
-        owner: { kind: 'principal', id: 'local' },
-        scope: { workspaceId: 'p', worktreeId: 'a' },
-      })
-    ).operation.operationId;
-  });
-
-  it('refuses every call until the proven owner attaches its host subscription', async () => {
-    await expect(
-      call('core.initiatedWork.queue.lookup', {
-        kind: 'chat',
-        queueId: 'q',
-        runOperationId: runId,
-        actionIndex: 0,
-      }),
-    ).rejects.toMatchObject({
-      payload: { code: 'core.initiatedWork.hookQueue.ownerUnavailable' },
-    });
-    attach('run-1');
-    await expect(
-      call(
-        'core.initiatedWork.queue.lookup',
-        { kind: 'chat', queueId: 'q', runOperationId: runId, actionIndex: 0 },
-        'another-client',
-      ),
-    ).rejects.toMatchObject({ payload: { kind: 'unavailable' } });
-  });
-
-  it('saves path-free details, binds start and finish to the entry and cleans up', async () => {
-    attach('run-1');
-    const id = await enqueuePipeline();
-    const file = await readFile(
-      join(dir, 'initiated-work', 'hook-queue', 'queued-pipeline-1.json'),
-      'utf8',
-    );
-    expect(file).not.toContain(checkout());
-    const stored = JSON.parse(file) as { payload: { location: unknown } };
-    expect(stored.payload.location).toEqual({
-      kind: 'worktree',
-      path: 'repos/r1',
-    });
-    await expect(
-      call('core.initiatedWork.queue.markStarting', {
-        kind: 'pipeline',
-        operationId: id,
-        queueId: 'other',
-      }),
-    ).rejects.toMatchObject({
-      payload: { code: 'core.initiatedWork.hookQueue.refused' },
-    });
-    await expect(
-      call('core.initiatedWork.queue.markStarting', {
-        kind: 'chat',
-        operationId: id,
-        queueId: 'queued-pipeline-1',
-      }),
-    ).rejects.toMatchObject({
-      payload: { code: 'core.initiatedWork.hookQueue.refused' },
-    });
-    expect(
-      await call('core.initiatedWork.queue.markStarting', {
-        kind: 'pipeline',
-        operationId: id,
-        queueId: 'queued-pipeline-1',
-      }),
-    ).toEqual({ status: 'started' });
-    await call('core.initiatedWork.queue.finish', {
-      kind: 'pipeline',
-      operationId: id,
-      queueId: 'queued-pipeline-1',
-      result: {
-        kind: 'started',
-        outcome: { kind: 'pipeline', executionId: 'exec-1', result: 'started' },
-      },
-    });
-    expect(await operations.get(id)).toMatchObject({ status: 'completed' });
-    await expect(
-      readdir(join(dir, 'initiated-work', 'hook-queue')),
-    ).resolves.toEqual([]);
-  });
-
-  it('refuses details that name a location outside the worktree', () => {
-    expect(
-      toPortableHookQueuePayload(
-        'pipeline',
-        pipeline('/elsewhere/repo'),
-        checkout(),
-      ),
-    ).toBeNull();
-    expect(
-      CoreHookQueuePipelinePayloadSchema.safeParse({
-        ...(
-          toPortableHookQueuePayload(
-            'pipeline',
-            pipeline(checkout()),
-            checkout(),
-          ) as { pipeline: object }
-        ).pipeline,
-        location: { kind: 'worktree', path: '../escape' },
-      }).success,
-    ).toBe(false);
-  });
-
-  it('records hook chat claims and refuses a finish for another chat', async () => {
-    attach('run-1');
-    const request = {
-      runOperationId: runId,
-      chatId: 'chat-hook-1',
-      userMessageId: 'msg-hook-1',
-      scope: { workspaceId: 'p', worktreeId: 'a' },
-    };
-    const { claim } = (await call(
-      'core.initiatedWork.chatClaim.claim',
-      request,
-    )) as {
-      claim: { status: string; claimOperationId: string };
-    };
-    expect(claim.status).toBe('claimed');
-    expect(
-      await call('core.initiatedWork.chatClaim.lookup', request),
-    ).toMatchObject({
-      claim: { state: 'pending' },
-    });
-    await expect(
-      call('core.initiatedWork.chatClaim.finish', {
-        claimOperationId: claim.claimOperationId,
-        chatId: 'chat-other',
-        result: { kind: 'accepted', userMessageId: 'msg-hook-1' },
-      }),
-    ).rejects.toMatchObject({
-      payload: { code: 'core.initiatedWork.hookQueue.refused' },
-    });
-    await call('core.initiatedWork.chatClaim.finish', {
-      claimOperationId: claim.claimOperationId,
-      chatId: 'chat-hook-1',
-      result: { kind: 'accepted', userMessageId: 'msg-hook-1' },
-    });
-    expect(
-      await call('core.initiatedWork.chatClaim.lookup', request),
-    ).toMatchObject({
-      claim: { state: 'accepted' },
-    });
-  });
-
-  it('recovers after a daemon restart in order, answers once and redelivers an unanswered step', async () => {
-    attach('run-1');
-    const id = await enqueuePipeline();
-    operations.close();
-    boot();
-    const first = attach('run-1');
-    await until(() => first.items.length >= 2);
-    expect(first.items.map((item) => item.step)).toEqual(['reserve', 'resume']);
-    const resume = first.items[1] as Item & {
-      requestId: string;
-      generation: number;
-      saved: { payload: unknown };
-    };
-    expect(JSON.stringify(resume.saved.payload)).not.toContain(checkout());
-    // The owner reconnects before it answers: the same step comes again.
-    first.detach();
-    const second = attach('run-1');
-    await settle();
-    expect(second.items.map((item) => item.step)).toEqual(['resume']);
-    expect(second.items[0]).toMatchObject({ requestId: resume.requestId });
-    expect(
-      await call('core.initiatedWork.queue.resume', {
-        requestId: resume.requestId,
-        generation: resume.generation,
-        answer: { status: 'queued' },
-      }),
-    ).toEqual({ status: 'stale' });
-    await expect(
-      call('core.initiatedWork.queue.resume', {
-        requestId: resume.requestId,
-        generation: (second.items[0] as unknown as { generation: number })
-          .generation,
-        answer: {
-          status: 'started',
-          outcome: {
-            kind: 'pipeline',
-            executionId: 'exec-1',
-            result: 'started',
-          },
-        },
-      }),
-    ).rejects.toMatchObject({ payload: { kind: 'invalid_argument' } });
-    expect(
-      await call('core.initiatedWork.queue.resume', {
-        requestId: resume.requestId,
-        generation: (second.items[0] as unknown as { generation: number })
-          .generation,
-        answer: { status: 'queued' },
-      }),
-    ).toEqual({ status: 'ack' });
-    await until(() => second.items.some((item) => item.step === 'released'));
-    expect(second.items.map((item) => item.step)).toEqual([
-      'resume',
-      'released',
-    ]);
-    expect(await operations.get(id)).toMatchObject({ status: 'queued' });
-  });
-
-  it('reconciles a possibly started entry after a restart instead of resuming it', async () => {
-    attach('run-1');
-    const id = await enqueuePipeline();
-    await call('core.initiatedWork.queue.markStarting', {
-      kind: 'pipeline',
-      operationId: id,
-      queueId: 'queued-pipeline-1',
-    });
-    operations.close();
-    boot();
-    const owner = attach('run-1');
-    await until(() => owner.items.some((item) => item.step === 'reconcile'));
-    const reconcile = owner.items.find(
-      (item) => item.step === 'reconcile',
-    ) as Item & { requestId: string; generation: number };
-    expect(owner.items.some((item) => item.step === 'resume')).toBe(false);
-    await call('core.initiatedWork.queue.resume', {
-      requestId: reconcile.requestId,
-      generation: reconcile.generation,
-      answer: { status: 'lost' },
-    });
-    await until(async () => (await operations.get(id))?.status === 'failed');
-  });
-
-  it('accepts a legacy absolute path only below the checkout', async () => {
-    attach('run-1');
-    const id = await enqueuePipeline();
-    const path = join(
-      dir,
-      'initiated-work',
-      'hook-queue',
-      'queued-pipeline-1.json',
-    );
-    const saved = JSON.parse(await readFile(path, 'utf8')) as Record<
-      string,
-      unknown
-    >;
-    await writeFile(
-      path,
-      JSON.stringify({
-        ...saved,
-        payload: pipeline(join(checkout(), 'repos', 'r1')),
-      }),
-    );
-    operations.close();
-    boot();
-    const owner = attach('run-1');
-    await until(() => owner.items.some((item) => item.step === 'resume'));
-    const resume = owner.items.find(
-      (item) => item.step === 'resume',
-    ) as Item & { saved: { payload: { pipeline: unknown } } };
-    expect(resume.saved.payload.pipeline).toMatchObject({
-      location: { kind: 'worktree', path: 'repos/r1' },
-    });
-    expect(
-      (resume.saved.payload.pipeline as { action: unknown }).action,
-    ).not.toHaveProperty('allowPipelineConcurrency');
-    // Outside the checkout: invalidated without asking the owner.
-    owner.detach();
-    await writeFile(
-      path,
-      JSON.stringify({ ...saved, payload: pipeline('/elsewhere/repo') }),
-    );
-    operations.close();
-    boot();
-    const next = attach('run-1');
-    await until(async () => (await operations.get(id))?.status === 'failed');
-    expect(next.items.some((item) => item.step === 'resume')).toBe(false);
-    expect(await operations.get(id)).toMatchObject({
-      status: 'failed',
-      error: { code: 'core.initiatedWork.hookQueue.invalidated' },
-    });
-  });
-
-  it('gives a new desktop process the reservation before an unanswered step', async () => {
-    attach('run-1');
-    const id = await enqueuePipeline();
-    operations.close();
-    boot();
-    const first = attach('run-1');
-    await until(() => first.items.length >= 2);
-    first.detach();
-    const next = attach('run-2', 'owner-2');
-    expect(next.items.map((item) => item.step)).toEqual(['reserve', 'resume']);
-    expect(next.items[1]).toMatchObject({
-      operationId: id,
-      requestId: first.items[1]?.requestId,
-    });
-  });
-
-  it('routes a cancel to the owner, keeps its refusal and cancels queued work with no owner', async () => {
-    const owner = attach('run-1');
-    const id = await enqueuePipeline();
-    const cancelling = operations.cancel(id, {
-      reason: 'test',
-      requestedBy: 'user',
-    });
-    await settle();
-    const cancel = owner.items.find(
-      (item) => item.step === 'cancel',
-    ) as Item & { requestId: string; generation: number };
-    await call('core.initiatedWork.queue.resume', {
-      requestId: cancel.requestId,
-      generation: cancel.generation,
-      answer: {
-        status: 'cancel_refused',
-        message: 'This workflow already started.',
-      },
-    });
-    await expect(cancelling).rejects.toThrow('This workflow already started.');
-    owner.detach();
-    await expect(
-      operations.cancel(id, { reason: 'test', requestedBy: 'user' }),
-    ).resolves.toMatchObject({
-      operation: { status: 'cancelled' },
-    });
-    const back = attach('run-1');
-    await settle();
-    expect(back.items.map((item) => item.step)).toContain('cancelled');
-  });
-
-  const hookAction = {
-    kind: 'chat' as const,
-    runOperationId: 'op-run',
-    actionIndex: 1,
-    runId: 'run-1',
-    hookKey: 'project:pr:create',
+  const request = (kind: Kind, index = 0, queueId?: string): object => ({
+    kind,
+    queueId: queueId ?? queueIdOf(kind, index),
+    runOperationId: runId,
+    actionIndex: index,
     scope: { workspaceId: 'p', worktreeId: 'a' },
+    payload:
+      kind === 'chat'
+        ? { kind, chat: chat(index) }
+        : toPortableHookQueuePayload(
+            kind,
+            workflow(join(checkout(), 'repos', 'r1'), index),
+            checkout(),
+          ),
+  });
+  const enqueue = async (
+    kind: Kind,
+    index = 0,
+    ownerRun?: string,
+  ): Promise<string> => {
+    const { admission } = CoreHookQueueEnqueueResultSchema.parse(
+      await call('queue.enqueue', request(kind, index), ownerRun),
+    );
+    if (admission.status !== 'queued') throw new Error('Expected new work');
+    return admission.operationId;
+  };
+  const starting = (
+    kind: Kind,
+    operationId: string,
+    ownerRun?: string,
+  ): Promise<unknown> =>
+    call(
+      'queue.markStarting',
+      { kind, operationId, queueId: queueIdOf(kind) },
+      ownerRun,
+    );
+  const cancel = (id: string): Promise<unknown> =>
+    operations.cancel(id, { reason: 'test', requestedBy: 'user' });
+  const reaches = (
+    id: string,
+    status: OperationRecord['status'],
+  ): Promise<void> =>
+    until(async () => (await operations.get(id))?.status === status);
+  const origin = {
+    kind: 'hook' as const,
+    sourceId: 'project:pr:create',
+    context: { triggerName: 'pr:create' },
+  };
+  const ran = {
+    status: 'started',
+    outcome: { kind: 'pipeline', executionId: 'exec-1', result: 'started' },
+  };
+  const invalidated = {
+    status: 'failed',
+    error: { code: 'core.initiatedWork.hookQueue.invalidated' },
   };
 
-  it('H1, H2b, H3a, CAN-9910: advertises revision 5 of hostRequests and 5 of resume', () => {
+  beforeEach(async () => {
+    now = Date.parse('2026-11-05T08:00:00Z');
+    busy = (): false => false;
+    checkoutReads = [];
+    boot();
+    const { operation } = await operations.admit({
+      kind: CORE_INITIATED_WORK_RUN_KIND,
+      status: 'running',
+      origin,
+      owner: { kind: 'principal', id: 'local' },
+      scope: { workspaceId: 'p', worktreeId: 'a' },
+    });
+    runId = operation.operationId;
+  });
+  afterEach(() => {
+    jest.restoreAllMocks();
+    operations.close();
+  });
+
+  it('answers only the attached desktop', async () => {
     expect(daemon.module.schemaRevisions).toEqual({
-      'core.initiatedWork.queue.hostRequests': 5,
+      'core.initiatedWork.queue.enqueue': 4,
+      'core.initiatedWork.queue.hostRequests': 8,
       'core.initiatedWork.queue.resume': 5,
+      'core.initiatedWork.queue.markStarting': 2,
     });
     expect(
       CORE_HOOK_QUEUE_STREAM_DEFINITIONS[
         'core.initiatedWork.queue.hostRequests'
       ].version,
-    ).toBe(5);
-    expect(Object.keys(definitions().streams)).toEqual([
-      'core.initiatedWork.queue.hostRequests',
-    ]);
-  });
-
-  it('H1: asks only a revision-2 owner to launch a hook action and settles on its finished answer', async () => {
-    const signal = new AbortController().signal;
-    expect(daemon.hostActions.available()).toBe(false);
-    await expect(
-      daemon.hostActions.ask(hookAction, signal),
-    ).rejects.toMatchObject({
-      payload: { code: 'core.initiatedWork.hookQueue.ownerUnavailable' },
-    });
-    const older = attach('run-1');
-    expect(daemon.hostActions.available()).toBe(false);
-    await expect(
-      daemon.hostActions.ask(hookAction, signal),
-    ).rejects.toMatchObject({ payload: { kind: 'unavailable' } });
-    expect(older.items).toHaveLength(0);
-
-    const current = attach('run-1', 'owner-1', 2);
-    expect(daemon.hostActions.available()).toBe(true);
-    const asked = daemon.hostActions.ask(hookAction, signal);
-    await settle();
-    const item = current.items[0] as Item & {
-      requestId: string;
-      generation: number;
-    };
-    expect(item).toMatchObject({ step: 'hookAction', ...hookAction });
-    await expect(
-      call('core.initiatedWork.queue.resume', {
-        requestId: item.requestId,
-        generation: item.generation,
-        answer: { status: 'queued' },
-      }),
-    ).rejects.toMatchObject({ payload: { kind: 'invalid_argument' } });
-    const finished = {
-      status: 'finished',
-      result: { success: true, exitCode: 0, timedOut: false, durationMs: 2 },
-      lines: ['Started workflow "Ship".'],
-    };
-    await expect(
-      call('core.initiatedWork.queue.resume', {
-        requestId: item.requestId,
-        generation: item.generation,
-        answer: finished,
-      }),
-    ).resolves.toEqual({ status: 'ack' });
-    await expect(asked).resolves.toEqual(finished);
-  });
-
-  it('H1: fails a pending hook action typed when its owner leaves or is replaced, and never redelivers it', async () => {
-    const signal = new AbortController().signal;
-    const first = attach('run-1', 'owner-1', 2);
-    const dropped = daemon.hostActions.ask(hookAction, signal);
-    first.detach();
-    await expect(dropped).rejects.toMatchObject({
-      payload: {
-        kind: 'unavailable',
-        code: 'core.initiatedWork.hookQueue.ownerUnavailable',
-      },
-    });
-    attach('run-1', 'owner-1', 2);
-    const replaced = daemon.hostActions.ask(hookAction, signal);
-    const next = attach('run-2', 'owner-2', 2);
-    await expect(replaced).rejects.toMatchObject({
-      payload: { code: 'core.initiatedWork.hookQueue.ownerUnavailable' },
-    });
-    await settle();
-    expect(next.items.filter((item) => item.step === 'hookAction')).toEqual([]);
-    // A stop while waiting settles the ask; a late answer is stale.
-    const stop = new AbortController();
-    const stopped = daemon.hostActions.ask(hookAction, stop.signal);
-    await settle();
-    const late = next.items.at(-1) as Item & {
-      requestId: string;
-      generation: number;
-    };
-    stop.abort();
-    await expect(stopped).rejects.toThrow('Hook run cancelled.');
-    await expect(
-      call(
-        'core.initiatedWork.queue.resume',
-        {
-          requestId: late.requestId,
-          generation: late.generation,
-          answer: { status: 'invalidated', message: 'late' },
-        },
-        'owner-2',
+    ).toBe(9);
+    await refused(enqueue('chat'), ownerAway);
+    await attach();
+    await refused(
+      call('queue.enqueue', request('chat'), 'another-client'),
+      ownerAway,
+    );
+    await refused(
+      dispatcher.instruction(
+        'core.initiatedWork.queue.enqueue',
+        request('chat'),
+        { caller: { ...desktop, grants: [] } },
       ),
-    ).resolves.toEqual({ status: 'stale' });
-  });
-
-  const terminalAction = { ...hookAction, kind: 'terminal' as const };
-  type Asked = Item & { requestId: string; generation: number };
-  const answer = (
-    item: Asked,
-    value: Record<string, unknown>,
-    clientInstanceId = 'owner-1',
-  ): Promise<Record<string, unknown>> =>
-    call(
-      'core.initiatedWork.queue.resume',
-      {
-        requestId: item.requestId,
-        generation: item.generation,
-        answer: value,
-      },
-      clientInstanceId,
+      denied,
     );
-  const exited = {
-    status: 'finished',
-    result: {
-      success: true,
-      exitCode: 0,
-      timedOut: false,
-      durationMs: 5,
-      output: 'a\r\nb\n',
-    },
-    lines: [],
-  };
-
-  it('H2 never sends a terminal hookAction below owner revision 3', async () => {
-    const signal = new AbortController().signal;
-    const terminalFrames = (items: Item[]): Item[] =>
-      items.filter(
-        (item) => item.step === 'hookAction' && item.kind === 'terminal',
-      );
-    // H2b advertises revision 3 (H3a: 4, CAN-9910: 5); an owner still opens below it.
-    expect(daemon.module.schemaRevisions).toEqual({
-      'core.initiatedWork.queue.hostRequests': 5,
-      'core.initiatedWork.queue.resume': 5,
-    });
-    expect(daemon.hostActions.available('terminal')).toBe(false);
-    await expect(
-      daemon.hostActions.ask(terminalAction, signal),
-    ).rejects.toMatchObject({
-      payload: { code: 'core.initiatedWork.hookQueue.ownerUnavailable' },
-    });
-    for (const revision of [undefined, 2] as const) {
-      const older = attach('run-1', 'owner-1', revision);
-      expect(daemon.hostActions.available('terminal')).toBe(false);
-      await expect(
-        daemon.hostActions.ask(terminalAction, signal),
-      ).rejects.toMatchObject({
-        payload: { code: 'core.initiatedWork.hookQueue.ownerUnavailable' },
-      });
-      await settle();
-      expect(terminalFrames(older.items)).toEqual([]);
-      older.detach();
-    }
-    // A revision-2 owner still launches chats.
-    const chatOwner = attach('run-1', 'owner-1', 2);
-    expect(daemon.hostActions.available()).toBe(true);
-    const chat = daemon.hostActions.ask(hookAction, signal);
-    await settle();
-    const chatAsk = chatOwner.items.at(-1) as Asked;
-    expect(chatAsk).toMatchObject({ step: 'hookAction', kind: 'chat' });
-    expect(chatAsk).not.toHaveProperty('cancel');
-    // Terminal-only answers never fit a chat ask.
-    for (const misfit of [
-      { status: 'terminalOutput', sequence: 0, lines: ['x'] },
-      { ...exited },
-    ])
-      await expect(answer(chatAsk, misfit)).rejects.toMatchObject({
-        payload: { kind: 'invalid_argument' },
-      });
-    const plain = {
-      ...exited,
-      result: { success: true, exitCode: 0, timedOut: false, durationMs: 5 },
-    };
-    await expect(answer(chatAsk, plain)).resolves.toEqual({ status: 'ack' });
-    await expect(chat).resolves.toEqual(plain);
-    chatOwner.detach();
-
-    // Positive control: an owner opened at revision 3 is asked once.
-    const capable = attach('run-1', 'owner-1', 3);
-    expect(daemon.hostActions.available('terminal')).toBe(true);
-    const terminal = daemon.hostActions.ask(terminalAction, signal);
-    await settle();
-    expect(terminalFrames(capable.items)).toEqual([
-      expect.objectContaining({ ...terminalAction, step: 'hookAction' }),
-    ]);
-    const asked = capable.items[0] as Asked;
-    // A stale generation is not this ask.
-    await expect(
-      answer({ ...asked, generation: asked.generation - 1 }, exited),
-    ).resolves.toEqual({ status: 'stale' });
-    await expect(answer(asked, exited)).resolves.toEqual({ status: 'ack' });
-    await expect(terminal).resolves.toEqual(exited);
-
-    // Strict contracts: no other revision, kind, command, path or size.
-    for (const revision of [1, 6, 2.5])
-      expect(
-        CoreHookQueueHostRequestsParamsSchema.safeParse({
-          ownerRun: 'run-1',
-          revision,
-        }).success,
-      ).toBe(false);
-    const wire = { ...asked };
-    for (const forged of [
-      { kind: 'shell' },
-      { command: 'rm -rf /' },
-      { cwd: '/etc' },
-      { path: '../x' },
-      { cancel: false },
-      { action: { type: 'shell', command: 'x' } },
-    ])
-      expect(
-        CoreHookQueueHostRequestSchema.safeParse({ ...wire, ...forged })
-          .success,
-      ).toBe(false);
-    const big = 'x'.repeat(262_145);
-    for (const oversized of [
-      { status: 'terminalOutput', sequence: 0, lines: Array(501).fill('') },
-      { status: 'terminalOutput', sequence: 0, lines: [big, big] },
-      { status: 'terminalOutput', sequence: -1, lines: ['x'] },
-      { ...exited, result: { ...exited.result, output: big } },
-    ])
-      expect(CoreHookQueueHostAnswerSchema.safeParse(oversized).success).toBe(
-        false,
-      );
-  });
-
-  it('H2a: logs terminal output in order, acks a repeat once, refuses a gap and settles after the last write', async () => {
-    const owner = attach('run-1', 'owner-1', 3);
-    const logged: string[][] = [];
-    let release: () => void = () => undefined;
-    const held = new Promise<void>((resolve) => {
-      release = resolve;
-    });
-    const asked = daemon.hostActions.ask(
-      terminalAction,
-      new AbortController().signal,
-      async (lines) => {
-        if (logged.length === 1) await held;
-        logged.push([...lines]);
-      },
-    );
-    await settle();
-    const item = owner.items[0] as Asked;
-    const output = (
-      sequence: number,
-      lines: string[],
-    ): Promise<Record<string, unknown>> =>
-      answer(item, { status: 'terminalOutput', sequence, lines });
-    await expect(output(0, ['one', ''])).resolves.toEqual({ status: 'ack' });
-    await expect(output(0, ['one', ''])).resolves.toEqual({ status: 'ack' });
-    expect(logged).toEqual([['one', '']]);
-    await expect(output(2, ['gap'])).rejects.toMatchObject({
-      payload: { kind: 'invalid_argument' },
-    });
-    const second = output(1, ['two']);
-    const finished = answer(item, exited);
-    let settled = false;
-    void asked.then(() => {
-      settled = true;
-    });
-    await settle();
-    // Nothing settles before the held write lands.
-    expect(settled).toBe(false);
-    release();
-    await expect(second).resolves.toEqual({ status: 'ack' });
-    await expect(finished).resolves.toEqual({ status: 'ack' });
-    await expect(asked).resolves.toEqual(exited);
-    expect(logged).toEqual([['one', ''], ['two']]);
-    // After settlement the ask is gone.
-    await expect(output(2, ['late'])).resolves.toEqual({ status: 'stale' });
-    // Other steps never take terminal output.
-    const chat = daemon.hostActions.ask(
-      hookAction,
-      new AbortController().signal,
-    );
-    await settle();
-    await expect(
-      answer(owner.items.at(-1) as Asked, {
-        status: 'terminalOutput',
-        sequence: 0,
-        lines: ['x'],
-      }),
-    ).rejects.toMatchObject({ payload: { kind: 'invalid_argument' } });
-    owner.detach();
-    await expect(chat).rejects.toMatchObject({
-      payload: { code: 'core.initiatedWork.hookQueue.ownerUnavailable' },
-    });
-  });
-
-  it('H2a: a stop sends its owner one matching cancel and waits for the terminal to exit', async () => {
-    const owner = attach('run-1', 'owner-1', 3);
-    const stop = new AbortController();
-    const asked = daemon.hostActions.ask(terminalAction, stop.signal);
-    await settle();
-    const item = owner.items[0] as Asked;
-    stop.abort();
-    stop.abort();
-    await settle();
-    expect(owner.items).toEqual([item, { ...item, cancel: true }]);
-    let settled = false;
-    void asked.then(() => {
-      settled = true;
-    });
-    await settle();
-    expect(settled).toBe(false);
-    const closed = {
-      status: 'finished',
-      result: {
-        success: false,
-        exitCode: null,
-        timedOut: false,
-        durationMs: 9,
-      },
-      lines: [],
-    };
-    await expect(answer(item, closed)).resolves.toEqual({ status: 'ack' });
-    await expect(asked).resolves.toEqual(closed);
-    // Stopped before it was asked: nothing is sent.
-    const early = new AbortController();
-    early.abort();
-    await expect(
-      daemon.hostActions.ask(terminalAction, early.signal),
-    ).rejects.toThrow('Hook run cancelled.');
-    expect(owner.items).toHaveLength(2);
-  });
-
-  it('H2a: a terminal fails typed when its owner leaves, is replaced or cannot take its cancel, and is never asked again', async () => {
-    const typed = {
-      payload: {
-        kind: 'unavailable',
-        code: 'core.initiatedWork.hookQueue.ownerUnavailable',
-      },
-    };
-    const first = attach('run-1', 'owner-1', 3);
-    const dropped = daemon.hostActions.ask(
-      terminalAction,
-      new AbortController().signal,
-    );
-    first.detach();
-    await expect(dropped).rejects.toMatchObject(typed);
-
-    attach('run-1', 'owner-1', 3);
-    const replaced = daemon.hostActions.ask(
-      terminalAction,
-      new AbortController().signal,
-    );
-    const next = attach('run-2', 'owner-2', 3);
-    await expect(replaced).rejects.toMatchObject(typed);
-    await settle();
-    expect(next.items.filter((item) => item.step === 'hookAction')).toEqual([]);
-    next.detach();
-
-    let open = true;
-    const busy = attach('run-2', 'owner-2', 3, () => open);
-    const stop = new AbortController();
-    const unsent = daemon.hostActions.ask(terminalAction, stop.signal);
-    await settle();
-    const item = busy.items[0] as Asked;
-    open = false;
-    stop.abort();
-    await expect(unsent).rejects.toMatchObject(typed);
-    // Its late answer is stale.
-    open = true;
-    await expect(answer(item, exited, 'owner-2')).resolves.toEqual({
-      status: 'stale',
-    });
-    // An ask its owner cannot take is not held for a later one.
-    open = false;
-    await expect(
-      daemon.hostActions.ask(terminalAction, new AbortController().signal),
-    ).rejects.toMatchObject(typed);
-    open = true;
-    const later = attach('run-3', 'owner-3', 3);
-    await settle();
-    expect(later.items.filter((entry) => entry.step === 'hookAction')).toEqual(
-      [],
-    );
-  });
-
-  it('H2a: a takeover stops the old owner terminal, and a lost or failed write never settles it as finished', async () => {
-    const typed = {
-      payload: { code: 'core.initiatedWork.hookQueue.ownerUnavailable' },
-    };
-    const old = attach('run-1', 'owner-1', 3);
-    const taken = daemon.hostActions.ask(
-      terminalAction,
-      new AbortController().signal,
-    );
-    await settle();
-    const first = old.items[0] as Asked;
-    const current = attach('run-2', 'owner-2', 3);
-    await expect(taken).rejects.toMatchObject(typed);
-    expect(old.items).toEqual([first, { ...first, cancel: true }]);
-
-    // A repeat waits for the first write; a failed write fails the ask.
-    let fail: (error: Error) => void = () => undefined;
-    const failing = daemon.hostActions.ask(
-      terminalAction,
-      new AbortController().signal,
-      () =>
-        new Promise<void>((_resolve, reject) => {
-          fail = reject;
-        }),
-    );
-    await settle();
-    const item = current.items.at(-1) as Asked;
-    const output = { status: 'terminalOutput', sequence: 0, lines: ['x'] };
-    const sent = answer(item, output, 'owner-2');
-    const repeat = answer(item, output, 'owner-2');
-    let early = false;
-    void repeat.then(() => {
-      early = true;
-    });
-    await settle();
-    expect(early).toBe(false);
-    fail(new Error('disk full'));
-    await expect(failing).rejects.toThrow('disk full');
-    await expect(sent).resolves.toEqual({ status: 'stale' });
-    await expect(repeat).resolves.toEqual({ status: 'stale' });
-    await expect(answer(item, exited, 'owner-2')).resolves.toEqual({
-      status: 'stale',
-    });
-
-    // The owner leaves while its last write drains: finished is stale.
-    let land: () => void = () => undefined;
-    const draining = daemon.hostActions.ask(
-      terminalAction,
-      new AbortController().signal,
-      () =>
-        new Promise<void>((resolve) => {
-          land = resolve;
-        }),
-    );
-    await settle();
-    const last = current.items.at(-1) as Asked;
-    const pendingWrite = answer(last, output, 'owner-2');
-    await settle();
-    const finishing = answer(last, exited, 'owner-2');
-    await settle();
-    current.detach();
-    // H2b: it fails once the write under way lands.
-    land();
-    await expect(draining).rejects.toMatchObject(typed);
-    await expect(pendingWrite).resolves.toEqual({ status: 'stale' });
-    await expect(finishing).resolves.toEqual({ status: 'stale' });
-  });
-
-  it('H3a: sends the planned action only to an owner opened at revision 4', async () => {
-    const planned = {
-      ...hookAction,
-      action: { type: 'chat' as const, prompt: 'review', model: 'm' },
-    };
-    const older = attach('run-1', 'owner-1', 3);
-    void daemon.hostActions
-      .ask(planned, new AbortController().signal)
-      .catch(() => undefined);
-    await settle();
-    expect(older.items[0]).toMatchObject({ step: 'hookAction', ...hookAction });
-    expect(older.items[0]).not.toHaveProperty('action');
-    const current = attach('run-1', 'owner-1', 4);
-    void daemon.hostActions
-      .ask(planned, new AbortController().signal)
-      .catch(() => undefined);
-    await settle();
-    expect(current.items[current.items.length - 1]).toMatchObject({
-      step: 'hookAction',
-      ...planned,
-    });
-  });
-
-  it('H3a: a terminal batch whose run-log write fails stops the terminal and fails the ask', async () => {
-    const owner = attach('run-1', 'owner-1', 3);
-    const asked = daemon.hostActions.ask(
-      terminalAction,
-      new AbortController().signal,
-      () => Promise.reject(new Error('disk full')),
-    );
-    const failed = expect(asked).rejects.toThrow('disk full');
-    await settle();
-    const item = owner.items[0] as Asked;
-    await expect(
-      answer(item, { status: 'terminalOutput', sequence: 0, lines: ['x'] }),
-    ).resolves.toEqual({ status: 'stale' });
-    await failed;
-    expect(owner.items).toEqual([item, { ...item, cancel: true }]);
-  });
-
-  describe('CAN-9913 H2b: terminal owner loss', () => {
-    it('H2b: an owner that leaves fails its terminal only after the write under way lands', async () => {
-      const owner = attach('run-1', 'owner-1', 3);
-      let land: () => void = () => undefined;
-      const order: string[] = [];
-      const asked = daemon.hostActions.ask(
-        terminalAction,
-        new AbortController().signal,
-        () =>
-          new Promise<void>((resolve) => {
-            land = (): void => {
-              order.push('written');
-              resolve();
-            };
-          }),
-      );
-      asked.catch(() => order.push('failed'));
-      await settle();
-      const item = owner.items[0] as Asked;
-      const write = answer(item, {
-        status: 'terminalOutput',
-        sequence: 0,
-        lines: ['last'],
-      });
-      await settle();
-      owner.detach();
-      await settle();
-      // The run does not move on while its last line is still being written.
-      expect(order).toEqual([]);
-      land();
-      await expect(asked).rejects.toMatchObject({
-        payload: { code: 'core.initiatedWork.hookQueue.ownerUnavailable' },
-      });
-      expect(order).toEqual(['written', 'failed']);
-      await expect(write).resolves.toEqual({ status: 'stale' });
-    });
-  });
-
-  it('H1b: records a manual run operation a hook chat can be claimed under, and ends it', async () => {
-    attach('run-1');
-    const openRun = daemon.hostActions.openRun;
-    if (!openRun) throw new Error('The daemon records no manual runs.');
-    const run = await openRun({
-      origin: { kind: 'hook', sourceId: 'project:pr:create' },
-      owner: { kind: 'system', id: 'local-desktop' },
-      scope: { workspaceId: 'p', worktreeId: 'a' },
-    });
-    expect(await operations.get(run.operationId)).toMatchObject({
-      kind: CORE_INITIATED_WORK_RUN_KIND,
-      status: 'running',
-      owner: { kind: 'system', id: 'local-desktop' },
-    });
-    await expect(
-      call('core.initiatedWork.chatClaim.claim', {
-        runOperationId: run.operationId,
-        chatId: 'chat-1',
-        userMessageId: 'msg-1',
-        scope: { workspaceId: 'p', worktreeId: 'a' },
-      }),
-    ).resolves.toMatchObject({ claim: { status: 'claimed' } });
-    const record = {
-      disposition: 'ran' as const,
-      gates: [],
-      artifacts: [{ kind: 'runLog' as const, id: 'run-1' }],
-      result: { status: 'succeeded' as const, exitCode: 0, durationMs: 4 },
-    };
-    await run.finish(record);
-    expect(await operations.get(run.operationId)).toMatchObject({
-      status: 'completed',
-      outcome: record,
-    });
-    const stopped = await openRun({
-      origin: { kind: 'hook', sourceId: 'project:pr:create' },
-      owner: { kind: 'system', id: 'local-desktop' },
-      scope: { workspaceId: 'p', worktreeId: 'a' },
-    });
-    await stopped.finish(null);
-    expect(await operations.get(stopped.operationId)).toMatchObject({
-      status: 'cancelled',
-    });
-  });
-
-  it('refuses an older desktop that still claims the moved kinds', async () => {
     await expect(
       operations.registerOwnerDomains(
         [
@@ -1618,110 +465,1742 @@ describe('core-daemon hook queue (CAN-9909 H2 A)', () => {
       ),
     ).rejects.toThrow('claimed by both');
   });
-});
 
-/*
- * CAN-9909 H1: `hookRun.start` with an admitted automatic `firing` runs the
- * command hook under the caller's operation, carries the caller's trigger
- * variables, and needs a PR snapshot only when the firing has one. The
- * daemon runner's file and process seams are mocked for this block only.
- */
-describe('daemon hookRun.start firing (CAN-9909 H1)', () => {
-  interface FakeScriptRequest {
-    readonly script: string;
-    readonly env: Record<string, string>;
-    readonly onChunk: (lines: string[]) => void;
-  }
-
-  interface FakeScriptOutcome {
-    readonly success: boolean;
-    readonly exitCode: number;
-    readonly output: string;
-    readonly timedOut: boolean;
-    readonly durationMs: number;
-  }
-
-  const sourceHooks: { current: Record<string, unknown[]> } = { current: {} };
-  /** The local config's hooks, overlays included, bound as stored (H3a). */
-  const localHooks: { current?: Record<string, unknown[]> } = {};
-  const spawned: Array<{ script: string; env: Record<string, string> }> = [];
-  /** Scripted outcomes, in order; a success once they run out. */
-  const outcomes: Array<Partial<FakeScriptOutcome>> = [];
-
-  let createDaemonHookRunsService: typeof DaemonHookRunsModule.createDaemonHookRunsService;
-
-  beforeAll(async () => {
-    await jest.isolateModulesAsync(async () => {
-      jest.doMock(
-        '../daemon-hook-sources',
-        (): Record<string, unknown> => ({
-          ...jest.requireActual<Record<string, unknown>>(
-            '../daemon-hook-sources',
-          ),
-          createDaemonHookSourceHost: (): {
-            readLayers: () => Promise<Record<string, unknown>>;
-          } => ({
-            readLayers: (): Promise<Record<string, unknown>> =>
-              Promise.resolve({
-                layers: {
-                  scope: 'project',
-                  sourceHooks: sourceHooks.current,
-                  localHooks: localHooks.current,
-                },
-                bindLocalHooks: () =>
-                  Promise.resolve({ hooks: localHooks.current }),
-              }),
-          }),
-        }),
+  it('keeps queued work private and inside its worktree, starts it once and leaves nothing behind', async () => {
+    await attach();
+    const chatId = await enqueue('chat');
+    expect(JSON.stringify(await operations.get(chatId))).not.toContain(
+      'Private prompt',
+    );
+    const force = {
+      kind: 'chat',
+      operationId: chatId,
+      queueId: queueIdOf('chat'),
+      forceRequestId: 'expired',
+    };
+    expect(await call('queue.markStarting', force)).toEqual({
+      status: 'forceExpired',
+    });
+    expect(await operations.get(chatId)).toMatchObject(queued);
+    expect(await starting('chat', chatId)).toEqual({ status: 'started' });
+    await refused(call('queue.markStarting', force), queueRefusal);
+    const id = await enqueue('pipeline');
+    expect(await operations.get(id)).toMatchObject({
+      status: 'queued',
+      scope: { workspaceId: 'p', worktreeId: 'a' },
+      origin,
+      owner: { kind: 'principal', id: 'local' },
+    });
+    const file = await readFile(saved('workflow-0'), 'utf8');
+    expect(file).not.toContain(checkout());
+    expect(JSON.parse(file)).toMatchObject({
+      payload: { location: { kind: 'worktree', path: 'repos/r1' } },
+    });
+    for (const wrong of [
+      { kind: 'pipeline', queueId: 'other' },
+      { kind: 'chat', queueId: 'workflow-0' },
+    ])
+      await refused(
+        call('queue.markStarting', { operationId: id, ...wrong }),
+        queueRefusal,
       );
+    expect(await starting('pipeline', id)).toEqual({ status: 'started' });
+    await call('queue.finish', {
+      kind: 'pipeline',
+      operationId: id,
+      queueId: 'workflow-0',
+      result: { kind: 'started', outcome: ran.outcome },
+    });
+    expect(await operations.get(id)).toMatchObject({ status: 'completed' });
+    expect(await call('queue.enqueue', request('pipeline'))).toMatchObject({
+      admission: { status: 'existing', operation: { status: 'completed' } },
+    });
+    expect(await readdir(files())).toEqual([`${queueIdOf('chat')}.json`]);
+    expect(
+      toPortableHookQueuePayload(
+        'pipeline',
+        workflow('/elsewhere/repo'),
+        checkout(),
+      ),
+    ).toBeNull();
+    const escaping: unknown = JSON.parse(
+      JSON.stringify(request('pipeline', 1)).replace('repos/r1', '../escape'),
+    );
+    await refused(call('queue.enqueue', escaping), invalid);
+  });
 
-      jest.doMock(
-        '../../w5/record-image-repositories',
-        (): Record<string, unknown> => ({
-          createW5RecordImageReaders: (): {
-            manifest: () => { read: () => Promise<unknown> };
-          } => ({
-            manifest: (): { read: () => Promise<unknown> } => ({
-              read: (): Promise<unknown> => Promise.resolve({}),
-            }),
-          }),
-        }),
-      );
-
-      jest.doMock(
-        '../../script/execution',
-        (): Record<string, unknown> => ({
-          ...jest.requireActual<Record<string, unknown>>(
-            '../../script/execution',
-          ),
-          runScriptProcess: (
-            _host: unknown,
-            _registry: unknown,
-            request: FakeScriptRequest,
-          ): Promise<FakeScriptOutcome> => {
-            spawned.push({ script: request.script, env: request.env });
-            request.onChunk(['ran']);
-            return Promise.resolve({
-              success: true,
-              exitCode: 0,
-              output: 'ran',
-              timedOut: false,
-              durationMs: 5,
-              ...outcomes.shift(),
-            });
-          },
-        }),
-      );
-
-      ({ createDaemonHookRunsService } = await import('../daemon-hook-runs'));
+  it('keeps an accepted edit when the same work is queued again', async () => {
+    await attach();
+    const queueId = queueIdOf('chat');
+    const both = await Promise.allSettled([
+      call('queue.enqueue', request('chat')),
+      call('queue.enqueue', request('chat', 1, queueId)),
+    ]);
+    expect(both).toMatchObject([
+      { status: 'fulfilled', value: { admission: { status: 'queued' } } },
+      { status: 'rejected' },
+    ]);
+    const edit = (revision: number, prompt: string): Promise<unknown> =>
+      call('queue.edit', {
+        queueId,
+        runOperationId: runId,
+        actionIndex: 0,
+        revision,
+        payload: chat(0, prompt),
+      });
+    await edit(3, 'Edited');
+    await refused(edit(2, 'Older'), queueRefusal);
+    expect(await call('queue.enqueue', request('chat'))).toMatchObject({
+      admission: { status: 'existing' },
+    });
+    await restart();
+    expect(await (await attach()).asked('resume')).toMatchObject({
+      saved: { revision: 3, payload: { chat: { prompt: 'Edited' } } },
     });
   });
 
+  it('queues nothing when the details or the entry cannot be saved', async () => {
+    await attach();
+    const full = new CanopyOperationError({
+      kind: 'resource_exhausted',
+      message: 'Disk full.',
+      retry: { kind: 'never' },
+    });
+    jest.spyOn(operations, 'admit').mockRejectedValueOnce(full);
+    await refused(enqueue('chat'), { payload: { kind: 'resource_exhausted' } });
+    expect(await readdir(files())).toEqual([]);
+    await rm(files(), { recursive: true });
+    await writeFile(files(), '');
+    await refused(enqueue('chat'), { payload: { kind: 'internal' } });
+    expect(
+      await call('queue.lookup', {
+        kind: 'chat',
+        queueId: queueIdOf('chat'),
+        runOperationId: runId,
+        actionIndex: 0,
+      }),
+    ).toEqual({ lookup: { status: 'none' } });
+  });
+
+  it('holds waiting work until a desktop attaches, then resumes each piece once, in order', async () => {
+    await attach();
+    const ids = [
+      await enqueue('chat', 0),
+      await enqueue('pipeline', 1),
+      await enqueue('chat', 2),
+    ];
+    await restart();
+    for (const id of ids)
+      expect(await operations.get(id)).toMatchObject({
+        status: 'paused',
+        error: null,
+        restart: { disposition: 'awaiting-resume' },
+      });
+    const first = await attach();
+    const before = [
+      await first.asked('resume'),
+      await first.asked('resume', 1),
+      await first.asked('resume', 2),
+    ];
+    expect(JSON.stringify(first.items)).not.toContain(checkout());
+    first.leave();
+    const next = await attach('run-2');
+    for (const index of [0, 1, 2]) {
+      const item = await next.asked('resume', index);
+      expect(before.map(({ requestId }) => requestId)).toContain(
+        item.requestId,
+      );
+      await refused(next.reply(item, ran), invalid);
+      expect(await next.reply({ ...item, generation: 1 }, queued)).toEqual(
+        stale,
+      );
+      expect(await next.reply(item, queued)).toEqual(ack);
+    }
+    for (const id of ids) {
+      await reaches(id, 'queued');
+      expect((await operations.ready()).statusBeforeRestart(id)).toBe('queued');
+      expect(await operations.get(id)).toMatchObject({
+        status: 'queued',
+        restart: { disposition: 'resumed' },
+      });
+    }
+    await until(() => next.items.length === 9);
+    expect(next.steps()).toEqual([
+      ...Array<string>(3).fill('reserve'),
+      ...Array<string>(3).fill('resume'),
+      ...Array<string>(3).fill('released'),
+    ]);
+    expect(
+      next.items
+        .slice(0, 3)
+        .flatMap((item) =>
+          'operationId' in item && item.kind === 'chat'
+            ? [item.operationId]
+            : [],
+        ),
+    ).toEqual([ids[0], ids[2]]);
+  });
+
+  it.each([
+    ['started', ran, 'completed', ['reserve', 'reconcile', 'release']],
+    ['lost', { status: 'lost' }, 'failed', ['reserve', 'reconcile', 'release']],
+    [
+      'never started',
+      { status: 'not_started' },
+      'queued',
+      ['reserve', 'reconcile', 'resume', 'released'],
+    ],
+  ] as const)(
+    'asks about a workflow that may have started before running it again: %s',
+    async (_case, answer, status, steps) => {
+      await attach();
+      const id = await enqueue('pipeline');
+      await starting('pipeline', id);
+      await restart();
+      expect(await operations.get(id)).toMatchObject({ status: 'paused' });
+      const owner = await attach();
+      await owner.reply(await owner.asked('reconcile'), answer);
+      if (status === 'queued')
+        await owner.reply(await owner.asked('resume'), { status });
+      await reaches(id, status);
+      await until(() => owner.items.length === steps.length);
+      expect(owner.steps()).toEqual(steps);
+    },
+  );
+
+  it.each([
+    ['claimed', 'completed'],
+    ['claimed, answered and since expired', 'completed'],
+    ['claimed, though unreadable for a moment', 'completed'],
+    ['claimed with other details', 'failed'],
+    ['saved under another chat', 'failed'],
+    ['never claimed', 'queued'],
+  ] as const)(
+    'starts a chat again only when it never started, while the desktop runs chats: %s',
+    async (state, status) => {
+      await attach();
+      const id = await enqueue('chat');
+      await starting('chat', id);
+      const chatId = `chat-hook-${runId}-0`;
+      const userMessageId = `msg-hook-${runId}-0`;
+      if (state.startsWith('claimed')) {
+        const other = state === 'claimed with other details';
+        const claimChat = async (): Promise<
+          ReturnType<typeof CoreChatClaimClaimResultSchema.parse>['claim']
+        > =>
+          CoreChatClaimClaimResultSchema.parse(
+            await call('chatClaim.claim', {
+              runOperationId: runId,
+              chatId,
+              userMessageId: other ? 'msg-other' : userMessageId,
+              scope: { workspaceId: 'p', worktreeId: 'a' },
+            }),
+          ).claim;
+        const claim = await claimChat();
+        expect(claim.status).toBe('claimed');
+        if (state.endsWith('expired')) {
+          const finish = (named: string): Promise<unknown> =>
+            call('chatClaim.finish', {
+              claimOperationId: claim.claimOperationId,
+              chatId: named,
+              result: { kind: 'accepted', userMessageId },
+            });
+          await refused(finish('chat-other'), {
+            payload: { code: 'core.initiatedWork.hookQueue.refused' },
+          });
+          await finish(chatId);
+          expect(await claimChat()).toMatchObject({
+            status: 'already_claimed',
+            state: 'accepted',
+          });
+          now += 5_000;
+        }
+      } else if (state.startsWith('saved')) {
+        const path = saved(queueIdOf('chat'));
+        const text = await readFile(path, 'utf8');
+        await writeFile(
+          path,
+          text.replaceAll(`"chatId":"${chatId}"`, '"chatId":"chat-other"'),
+        );
+      }
+      jest
+        .spyOn(hosting, 'isAgentDaemonHostingRequired')
+        .mockReturnValueOnce(false);
+      await restart(() => {
+        if (!state.includes('unreadable')) return;
+        hurryRetries();
+        const lookup = operations.lookupReceipt.bind(operations);
+        let failed = false;
+        jest
+          .spyOn(operations, 'lookupReceipt')
+          .mockImplementation((kind, receipt) => {
+            if (failed || kind !== CORE_INITIATED_WORK_HOOK_CHAT_KIND)
+              return lookup(kind, receipt);
+            failed = true;
+            return Promise.reject(new Error('Read failed'));
+          });
+      });
+      const owner = await attach();
+      if (status === 'queued')
+        await owner.reply(await owner.asked('resume'), { status });
+      await reaches(id, status);
+      await settle();
+      expect(owner.steps()).toEqual(
+        status === 'queued'
+          ? ['reserve', 'resume', 'released']
+          : ['reserve', 'release'],
+      );
+    },
+  );
+
+  const claimed = async (
+    ownerRun = 'run-1',
+  ): Promise<() => Promise<unknown>> => {
+    const chatId = `chat-hook-${runId}-0`;
+    const userMessageId = `msg-hook-${runId}-0`;
+    const { claim } = CoreChatClaimClaimResultSchema.parse(
+      await call(
+        'chatClaim.claim',
+        {
+          runOperationId: runId,
+          chatId,
+          userMessageId,
+          scope: { workspaceId: 'p', worktreeId: 'a' },
+        },
+        ownerRun,
+      ),
+    );
+    const result = { kind: 'accepted', userMessageId };
+    const { claimOperationId } = claim;
+    return () =>
+      call('chatClaim.finish', { claimOperationId, chatId, result }, ownerRun);
+  };
+  const chatOutcome = (result: string): object => ({
+    kind: 'chat',
+    chatId: `chat-hook-${runId}-0`,
+    result,
+  });
+
+  it.each([
+    ['started', 'saved', 'completed'],
+    ['started', 'saved late', 'completed'],
+    ['started', 'unreadable once', 'completed'],
+    ['lost', 'unreadable once', 'queued'],
+    ['lost', 'unfinished', 'queued'],
+    ['not_started', 'unfinished', 'queued'],
+  ] as const)(
+    'keeps a chat that may have started until its fate is certain: the desktop says %s and the record is %s',
+    async (says, record, status) => {
+      await attach();
+      const id = await enqueue('chat');
+      await starting('chat', id);
+      await restart();
+      const first = await attach('run-2');
+      const asked = await first.asked('reconcile');
+      first.leave();
+      await operations.whenReconciled();
+      expect(await operations.get(id)).toMatchObject({
+        status: 'paused',
+        error: null,
+      });
+      const owner = await attach('run-2');
+      const again = await owner.asked('reconcile');
+      expect(again.requestId).toBe(asked.requestId);
+      const accept = await claimed('run-2');
+      if (says === 'started' && record !== 'saved late') await accept();
+      if (record === 'unreadable once')
+        jest
+          .spyOn(daemon.claims, 'lookup')
+          .mockRejectedValueOnce(new Error('Read failed'));
+      await owner.reply(again, {
+        status: says,
+        ...(says === 'started' && { outcome: chatOutcome('started') }),
+      });
+      if (record !== 'saved' && says !== 'not_started') {
+        await operations.whenReconciled();
+        expect(await operations.get(id)).toMatchObject({ status: 'paused' });
+        await daemon.queue.sweep();
+        expect(await readFile(saved(queueIdOf('chat')), 'utf8')).toContain(
+          'Private prompt',
+        );
+        if (record === 'saved late') await accept();
+      }
+      if (says === 'lost')
+        await owner.reply(await owner.asked('reconcile', 1), {
+          status: 'not_started',
+        });
+      if (status === 'queued')
+        await owner.reply(await owner.asked('resume'), queued);
+      await reaches(id, status);
+      await until(() => /^released?$/.test(owner.steps().at(-1) ?? ''));
+      expect(owner.steps()).toEqual([
+        'reconcile',
+        ...(says === 'lost' ? ['reconcile'] : []),
+        ...(status === 'queued' ? ['resume', 'released'] : ['release']),
+      ]);
+    },
+  );
+
+  it('ends a queued chat as already started only once that start is confirmed', async () => {
+    await attach();
+    const id = await enqueue('chat');
+    await starting('chat', id);
+    const accept = await claimed();
+    const finish = (): Promise<unknown> =>
+      call('queue.finish', {
+        kind: 'chat',
+        operationId: id,
+        queueId: queueIdOf('chat'),
+        result: { kind: 'started', outcome: chatOutcome('already_started') },
+      });
+    await refused(finish(), {
+      payload: { code: 'core.initiatedWork.hookQueue.refused' },
+    });
+    await accept();
+    jest
+      .spyOn(daemon.claims, 'lookup')
+      .mockRejectedValueOnce(new Error('Read failed'));
+    await refused(finish(), { payload: { kind: 'internal' } });
+    expect(await operations.get(id)).toMatchObject({ status: 'running' });
+    await finish();
+    expect(await operations.get(id)).toMatchObject({ status: 'completed' });
+  });
+
+  it.each([[null], [true], ['uniqueSource']])(
+    'never hands a waiting chat to a desktop too old to check it (%s)',
+    async (recovery) => {
+      await attach();
+      const id = await enqueue('chat');
+      await restart();
+      const capable = await attach('run-2');
+      const asked = await capable.asked('resume');
+      capable.leave();
+      await operations.whenReconciled();
+      const older = await attach('run-3', undefined, recovery);
+      await operations.recoverAgain(id);
+      await settle();
+      expect(older.items).toEqual([]);
+      expect(await operations.get(id)).toMatchObject({ status: 'paused' });
+      expect(await readFile(saved(queueIdOf('chat')), 'utf8')).toContain(
+        'Private prompt',
+      );
+      older.leave();
+      const current = await attach('run-4');
+      const replay = await current.asked('resume');
+      expect(replay.requestId).toBe(asked.requestId);
+      expect(current.steps()).toEqual(['reserve', 'resume']);
+      await current.reply(replay, {
+        status: 'invalidated',
+        message: 'Hook removed',
+      });
+      await reaches(id, 'failed');
+      await until(async () => (await readdir(files())).length === 0);
+    },
+  );
+
+  it.each(['details', 'state', 'receipt', 'worktree'] as const)(
+    'retries work whose %s could not be read for a moment, without another restart',
+    async (unread) => {
+      const failure = Object.assign(new Error('Read failed'), { code: 'EIO' });
+      let failures = 0;
+      const fail = (): Promise<never> => {
+        failures += 1;
+        return Promise.reject(failure);
+      };
+      await attach();
+      const id = await enqueue('pipeline');
+      if (unread === 'worktree') {
+        const path = saved('workflow-0');
+        const text = await readFile(path, 'utf8');
+        const payload = workflow(join(checkout(), 'repos', 'r1'));
+        await writeFile(path, JSON.stringify({ ...JSON.parse(text), payload }));
+      }
+      const before = await readFile(saved('workflow-0'), 'utf8');
+      await restart();
+      hurryRetries();
+      if (unread === 'details')
+        jest
+          .spyOn(HookQueuePayloadStore.prototype, 'read')
+          .mockImplementationOnce(fail);
+      else if (unread === 'worktree') checkoutReads = [fail];
+      else
+        jest
+          .spyOn(
+            operations,
+            unread === 'state' ? 'statusBeforeRestart' : 'lookupReceipt',
+          )
+          .mockImplementationOnce(fail);
+      const owner = await attach();
+      const resume = await owner.asked('resume');
+      expect(failures).toBe(1);
+      expect(await operations.get(id)).toMatchObject({
+        status: 'paused',
+        error: null,
+      });
+      await daemon.queue.sweep();
+      await owner.reply(resume, queued);
+      await reaches(id, 'queued');
+      expect(owner.steps()).toEqual(['reserve', 'resume', 'released']);
+      expect(await readFile(saved('workflow-0'), 'utf8')).toBe(before);
+    },
+  );
+
+  it('cancels work that cannot be read, which holds up nothing behind it and never comes back', async () => {
+    await attach();
+    const id = await enqueue('pipeline');
+    await enqueue('pipeline', 1);
+    await restart();
+    const read = operations.statusBeforeRestart.bind(operations);
+    const unread = jest
+      .spyOn(operations, 'statusBeforeRestart')
+      .mockImplementation((key) =>
+        key === id ? Promise.reject(new Error('Read failed')) : read(key),
+      );
+    const owner = await attach();
+    expect(await owner.asked('resume')).toMatchObject({
+      queueId: 'workflow-1',
+    });
+    const cancelling = cancel(id);
+    await owner.reply(await owner.asked('cancel'), { status: 'cancelled' });
+    await cancelling;
+    unread.mockRestore();
+    expect(await operations.get(id)).toMatchObject({ status: 'cancelled' });
+    await until(async () => (await readdir(files())).length === 1);
+    await restart();
+    const back = await attach();
+    expect(await back.asked('resume')).toMatchObject({ queueId: 'workflow-1' });
+    expect(back.steps()).toEqual(['reserve', 'resume']);
+  });
+
+  it('keeps work whose saved file is blocked, and runs it once the file is repaired', async () => {
+    await attach();
+    const id = await enqueue('chat');
+    const path = saved(queueIdOf('chat'));
+    await rename(path, `${path}.backup`);
+    await mkdir(path);
+    await restart();
+    const owner = await attach();
+    await until(() => owner.steps().includes('release'));
+    expect(await operations.get(id)).toMatchObject({ status: 'paused' });
+    await rm(path, { recursive: true });
+    await rename(`${path}.backup`, path);
+    await restart();
+    const back = await attach();
+    const resume = await back.asked('resume');
+    expect(resume).toMatchObject({
+      saved: { payload: { chat: { prompt: 'Private prompt' } } },
+    });
+    await back.reply(resume, queued);
+    await reaches(id, 'queued');
+  });
+
+  it.each([
+    ['its records first', true],
+    ['its requests first', false],
+  ])(
+    'asks a relaunched desktop once about work it was already asked about, when it opens %s',
+    async (_name, recordsFirst) => {
+      await attach();
+      const id = await enqueue('pipeline');
+      await restart();
+      await operations.runAsOwner('run-1');
+      const first = await attach();
+      await first.asked('resume');
+      first.leave();
+      if (recordsFirst) await operations.runAsOwner('run-2');
+      const next = await attach('run-2');
+      if (!recordsFirst) {
+        await settle();
+        await operations.runAsOwner('run-2');
+      }
+      await settle();
+      const resume = await next.asked('resume');
+      expect(next.steps()).toEqual(['reserve', 'resume']);
+      await next.reply(resume, queued);
+      await reaches(id, 'queued');
+      expect(await readdir(files())).toEqual(['workflow-0.json']);
+      expect(
+        await call(
+          'queue.markStarting',
+          { kind: 'pipeline', operationId: id, queueId: 'workflow-0' },
+          'run-2',
+        ),
+      ).toEqual({ status: 'started' });
+    },
+  );
+
+  describe('when only the background service restarts', () => {
+    const restartAlone = async (): Promise<void> => {
+      operations.close();
+      boot();
+      await operations.runAsOwner('main-2');
+      await operations.whenReconciled();
+    };
+    async function askedBefore(): Promise<[string, Desktop]> {
+      await operations.runAsOwner('main-1');
+      await attach();
+      const id = await enqueue('pipeline');
+      operations.close();
+      boot();
+      await operations.runAsOwner('main-2');
+      const owner = await attach('run-2');
+      await owner.asked('resume');
+      return [id, owner];
+    }
+
+    it.each(['queued', 'running'])(
+      'asks the same desktop once about a waiting workflow, and leaves its %s chat alone',
+      async (status) => {
+        const [id] = await askedBefore();
+        const chatId = await enqueue('chat', 0, 'run-2');
+        if (status === 'running') await starting('chat', chatId, 'run-2');
+        const before = await operations.get(chatId);
+        expect(before).toMatchObject({ status });
+        await restartAlone();
+        const owner = await attach('run-2');
+        await owner.reply(await owner.asked('resume'), queued);
+        await until(() => owner.items.length === 3);
+        expect(owner.steps()).toEqual(['reserve', 'resume', 'released']);
+        expect(await operations.get(id)).toMatchObject(queued);
+        owner.leave();
+        const back = await attach('run-2');
+        await settle();
+        expect(back.items).toEqual([]);
+        expect(await operations.get(chatId)).toEqual(before);
+      },
+    );
+
+    it('finishes a cancel of a waiting workflow that the desktop had not answered', async () => {
+      const [id, before] = await askedBefore();
+      const unanswered = refused(cancel(id), {
+        name: 'OperationOwnerCancelUnavailableError',
+      });
+      await before.asked('cancel');
+      before.leave();
+      await unanswered;
+      expect(await operations.get(id)).toMatchObject({
+        status: 'paused',
+        cancellation: { requestedBy: 'user' },
+      });
+      await restartAlone();
+      const owner = await attach('run-2');
+      await owner.reply(await owner.asked('cancel'), { status: 'cancelled' });
+      await reaches(id, 'cancelled');
+      expect(owner.steps()).not.toContain('released');
+      await until(async () => (await readdir(files())).length === 0);
+    });
+  });
+
+  it.each<[string, (path: string) => Promise<unknown>, boolean]>([
+    ['are damaged', (path): Promise<void> => writeFile(path, '{'), false],
+    ['are missing', (path): Promise<void> => rm(path), false],
+    [
+      'come from a newer version',
+      (path): Promise<void> => writeFile(path, '{"version":2,"future":"data"}'),
+      true,
+    ],
+    [
+      'name another action',
+      async (path): Promise<void> =>
+        writeFile(
+          path,
+          (await readFile(path, 'utf8')).replace(
+            /"actionIndex":0(,"revision")/,
+            '"actionIndex":1$1',
+          ),
+        ),
+      false,
+    ],
+    [
+      'name a folder outside the worktree',
+      async (path): Promise<void> =>
+        writeFile(
+          path,
+          JSON.stringify({
+            ...JSON.parse(await readFile(path, 'utf8')),
+            payload: workflow('/elsewhere/repo'),
+          }),
+        ),
+      false,
+    ],
+  ])('never runs work whose saved details %s', async (_case, spoil, kept) => {
+    await attach();
+    const id = await enqueue('pipeline');
+    await spoil(saved('workflow-0'));
+    const spoiled = kept
+      ? await readFile(saved('workflow-0'), 'utf8')
+      : undefined;
+    await restart();
+    const owner = await attach();
+    await settle();
+    expect(await operations.get(id)).toMatchObject(invalidated);
+    expect(owner.steps()).toEqual(['reserve', 'release']);
+    if (kept) expect(await readFile(saved('workflow-0'), 'utf8')).toBe(spoiled);
+  });
+
+  it('still runs work an older version saved with a full path', async () => {
+    await attach();
+    await enqueue('pipeline');
+    const path = saved('workflow-0');
+    await writeFile(
+      path,
+      JSON.stringify({
+        ...JSON.parse(await readFile(path, 'utf8')),
+        payload: workflow(join(checkout(), 'repos', 'r1')),
+      }),
+    );
+    await restart();
+    const resume = await (await attach()).asked('resume');
+    expect(resume).toMatchObject({
+      saved: {
+        payload: { pipeline: { location: { path: 'repos/r1' } } },
+      },
+    });
+    expect(JSON.stringify(resume)).not.toContain('allowPipelineConcurrency');
+  });
+
+  it('keeps the details until the end of the work is recorded, and clears leftovers', async () => {
+    await attach();
+    const id = await enqueue('pipeline');
+    await enqueue('chat');
+    const text = await readFile(saved(queueIdOf('chat')), 'utf8');
+    await writeFile(
+      saved('orphan'),
+      text.replaceAll(queueIdOf('chat'), 'orphan'),
+    );
+    await restart();
+    const ledger = await operations.ready();
+    const finish = ledger.finish.bind(ledger);
+    jest.spyOn(ledger, 'finish').mockImplementation((operationId, terminal) => {
+      if (operationId === id) throw new Error('disk full');
+      return finish(operationId, terminal);
+    });
+    const gone = { status: 'invalidated', message: 'The target is gone.' };
+    const owner = await attach();
+    const askedFor = async (from: Desktop): Promise<Asked> => {
+      const items = [await from.asked('resume'), await from.asked('resume', 1)];
+      return items[
+        items.findIndex((i) => 'queueId' in i && i.queueId === 'workflow-0')
+      ];
+    };
+    await owner.reply(await askedFor(owner), gone);
+    await until(async () => !(await readdir(files())).includes('orphan.json'));
+    expect((await readdir(files())).sort()).toEqual(
+      [`${queueIdOf('chat')}.json`, 'workflow-0.json'].sort(),
+    );
+    expect(await operations.get(id)).toMatchObject({ status: 'paused' });
+    await restart();
+    const back = await attach();
+    await back.reply(await askedFor(back), gone);
+    await reaches(id, 'failed');
+    await until(async () => (await readdir(files())).length === 1);
+  });
+
+  it('keeps the details of work queued while leftovers are cleared', async () => {
+    await attach();
+    await enqueue('chat');
+    const path = saved(queueIdOf('chat', 1));
+    const text = await readFile(saved(queueIdOf('chat')), 'utf8');
+    await writeFile(
+      path,
+      text.replaceAll('-0"', '-1"').replaceAll('Index":0', 'Index":1'),
+    );
+    await restart();
+    const clearing = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const lookup = operations.lookupReceipt.bind(operations);
+    jest
+      .spyOn(operations, 'lookupReceipt')
+      .mockImplementation(async (...args) => {
+        const found = await lookup(...args);
+        if (JSON.stringify(args).includes(queueIdOf('chat', 1))) {
+          clearing.resolve();
+          await release.promise;
+        }
+        return found;
+      });
+    await attach();
+    await clearing.promise;
+    const queueing = enqueue('chat', 1);
+    await settle();
+    release.resolve();
+    await queueing;
+    await settle();
+    expect(await readFile(path, 'utf8')).toContain('Private prompt');
+  });
+
+  it('asks a new desktop again when the last one left before its answer was used', async () => {
+    await attach();
+    const id = await enqueue('pipeline');
+    await restart();
+    const first = await attach();
+    await first.asked('resume');
+    first.leave();
+    await operations.whenReconciled();
+    const back = await attach();
+    const answered = await back.asked('resume');
+    await back.reply(answered, queued);
+    back.leave();
+    const next = await attach('run-2');
+    const again = await next.asked('resume');
+    expect(again.requestId).not.toBe(answered.requestId);
+    await next.reply(again, queued);
+    await reaches(id, 'queued');
+  });
+
+  it('lets the desktop refuse a cancel, cancels waiting work itself, and never brings it back', async () => {
+    const owner = await attach();
+    const id = await enqueue('pipeline');
+    const cancelling = expect(cancel(id)).rejects.toThrow('Already started.');
+    await owner.reply(await owner.asked('cancel'), {
+      status: 'cancel_refused',
+      message: 'Already started.',
+    });
+    await cancelling;
+    owner.leave();
+    await cancel(id);
+    expect((await attach()).steps()).toEqual(['cancelled']);
+    now += 5_000;
+    (await operations.ready()).compact();
+    await restart();
+    const back = await attach();
+    expect(await call('queue.enqueue', request('pipeline'))).toMatchObject({
+      admission: { status: 'existing', operation: { status: 'cancelled' } },
+    });
+    await settle();
+    expect(back.steps()).toEqual([]);
+  });
+
+  it.each([
+    ['cancelled', { status: 'cancelled' }],
+    ['running', { status: 'cancel_refused', message: 'It started.' }],
+  ] as const)(
+    'does not claim a cancel the desktop never answered, and records %s once it does',
+    async (status, answer) => {
+      const owner = await attach();
+      const id = await enqueue('pipeline');
+      await starting('pipeline', id);
+      const unknown = { name: 'OperationOwnerCancelUnavailableError' };
+      const cancelling = expect(cancel(id)).rejects.toMatchObject(unknown);
+      const asked = await owner.asked('cancel');
+      owner.leave();
+      await cancelling;
+      await refused(cancel(id), unknown);
+      expect(await operations.get(id)).toMatchObject({
+        status: 'running',
+        cancellation: { requestedBy: 'user' },
+      });
+      const back = await attach();
+      const again = await back.asked('cancel');
+      expect(again.requestId).toBe(asked.requestId);
+      await back.reply(again, answer);
+      await until(async () => {
+        const current = await operations.get(id);
+        return (
+          current?.status === status &&
+          !(status === 'running' && current.cancellation)
+        );
+      });
+    },
+  );
+
+  it('says so when a cancel cannot reach the desktop', async () => {
+    await attach();
+    const id = await enqueue('chat');
+    await restart();
+    await expect(cancel(id)).rejects.toThrow('Nothing running here can cancel');
+    expect(await operations.get(id)).toMatchObject({
+      status: 'paused',
+      cancellation: null,
+    });
+    const owner = await attach();
+    await owner.reply(await owner.asked('resume'), queued);
+    await reaches(id, 'queued');
+    const queueId = queueIdOf('chat');
+    const cancelling = refused(
+      call('queue.chat.cancel', { queueId }),
+      ownerAway,
+    );
+    await owner.asked('cancel');
+    owner.leave();
+    await cancelling;
+  });
+
+  it.each([
+    ['chat', stale, []],
+    ['pipeline', ack, ['released']],
+  ] as const)(
+    'frees what the desktop held for a %s once when it ends before the desktop answers',
+    async (kind, answer, after) => {
+      await attach();
+      const id = await enqueue(kind);
+      await restart();
+      const owner = await attach();
+      const resume = await owner.asked('resume');
+      await operations.finish(id, { status: 'cancelled' });
+      const ended = ['reserve', 'resume', 'cancelled', 'release'];
+      await until(() => owner.items.length === ended.length);
+      expect(await owner.reply(resume, queued)).toEqual(answer);
+      await operations.whenReconciled();
+      await settle();
+      expect(owner.steps()).toEqual([...ended, ...after]);
+      owner.leave();
+      expect((await attach('run-2')).items).toEqual([]);
+    },
+  );
+
+  it('releases a desktop from work that ended while it was away', async () => {
+    await attach();
+    const unasked = await enqueue('pipeline', 0);
+    const asked = await enqueue('pipeline', 1);
+    await restart();
+    const first = await attach();
+    await first.asked('resume', 1);
+    first.leave();
+    await settle();
+    await operations.finish(asked, { status: 'cancelled' });
+    const back = await attach();
+    for (const item of [
+      await back.asked('resume'),
+      await back.asked('resume', 1),
+    ])
+      await back.reply(item, queued);
+    await until(
+      () => back.steps().filter((step) => step === 'released').length === 2,
+    );
+    expect(await operations.get(asked)).toMatchObject({ status: 'cancelled' });
+    await reaches(unasked, 'queued');
+    await restart();
+    await operations.finish(unasked, { status: 'cancelled' });
+    const last = await attach();
+    await settle();
+    expect(last.steps()).toEqual(['reserve', 'cancelled', 'release']);
+  });
+
+  describe('asks the desktop to launch a hook action', () => {
+    const action = (
+      kind: DaemonHookActionRequest['kind'],
+    ): DaemonHookActionRequest => ({
+      kind,
+      runOperationId: 'op-run',
+      actionIndex: 1,
+      runId: 'log-1',
+      hookKey: 'project:pr:create',
+      scope: { workspaceId: 'p', worktreeId: 'a' },
+    });
+    const finished = (output?: string): object => ({
+      status: 'finished',
+      result: {
+        success: true,
+        exitCode: 0,
+        timedOut: false,
+        durationMs: 5,
+        ...(output !== undefined && { output }),
+      },
+      lines: [],
+    });
+    const lines = (sequence: number, ...text: string[]): object => ({
+      status: 'terminalOutput',
+      sequence,
+      lines: text,
+    });
+    const ask = (
+      kind: DaemonHookActionRequest['kind'],
+      onOutput?: Parameters<DaemonHookHostActions['ask']>[2],
+      stop = signal,
+    ): Promise<CoreHookQueueHostAnswer> =>
+      daemon.hostActions.ask(action(kind), stop, onOutput);
+
+    it('only when that desktop version can', async () => {
+      for (const [kind, revision, served] of [
+        ['chat', undefined, false],
+        ['chat', 2, true],
+        ['terminal', 2, false],
+        ['terminal', 3, true],
+      ] as const) {
+        const owner = await attach('run-1', revision);
+        expect(daemon.hostActions.available(kind)).toBe(served);
+        const asked = ask(kind);
+        if (!served) {
+          await refused(asked, ownerAway);
+          expect(owner.items).toEqual([]);
+          continue;
+        }
+        const answer = finished(kind === 'terminal' ? 'raw' : undefined);
+        const item = await owner.asked('hookAction');
+        expect(item).toMatchObject(action(kind));
+        if (kind === 'chat')
+          for (const wrong of [
+            { status: 'queued' },
+            lines(0, 'x'),
+            finished('raw'),
+          ])
+            await refused(owner.reply(item, wrong), invalid);
+        expect(await owner.reply({ ...item, generation: 1 }, answer)).toEqual(
+          stale,
+        );
+        expect(await owner.reply(item, answer)).toEqual(ack);
+        expect(await asked).toEqual(answer);
+      }
+      const planned = {
+        ...action('chat'),
+        definitionSource: 'repo-canopy' as const,
+        action: { type: 'chat' as const, prompt: 'review' },
+      };
+      for (const [revision, recovery, sent] of [
+        [3, 'definitionSource', [false, false]],
+        [4, 'uniqueSource', [true, false]],
+        [4, 'definitionSource', [true, true]],
+      ] as const) {
+        const owner = await attach('run-1', revision, recovery);
+        const pending = daemon.hostActions.ask(planned, signal);
+        const item = await owner.asked('hookAction');
+        expect(['action' in item, 'definitionSource' in item]).toEqual(sent);
+        const answer = finished();
+        expect(await owner.reply(item, answer)).toEqual(ack);
+        expect(await pending).toEqual(answer);
+      }
+    });
+
+    it.each(['chat', 'terminal'] as const)(
+      'and fails a %s, never asking twice, when the desktop leaves, is replaced or cannot be told',
+      async (kind) => {
+        const first = await attach('run-1', 3);
+        const dropped = expect(ask(kind)).rejects.toMatchObject(ownerAway);
+        first.leave();
+        await dropped;
+        const old = await attach('run-1', 3);
+        const replaced = expect(ask(kind)).rejects.toMatchObject(ownerAway);
+        const next = await attach('run-2', 3);
+        await replaced;
+        const item = await old.asked('hookAction');
+        expect(old.items).toEqual(
+          kind === 'terminal' ? [item, { ...item, cancel: true }] : [item],
+        );
+        await settle();
+        expect(next.items).toEqual([]);
+        next.busy = true;
+        await refused(ask(kind), ownerAway);
+      },
+    );
+
+    it('and stops it when the run is stopped', async () => {
+      const owner = await attach('run-1', 3);
+      const stop = new AbortController();
+      const chatStopped = expect(
+        ask('chat', undefined, stop.signal),
+      ).rejects.toThrow('Hook run cancelled.');
+      const terminal = ask('terminal', undefined, stop.signal);
+      const item = await owner.asked('hookAction', 1);
+      stop.abort();
+      await chatStopped;
+      expect(
+        await owner.reply(await owner.asked('hookAction'), finished()),
+      ).toEqual(stale);
+      expect(owner.items.slice(1)).toEqual([item, { ...item, cancel: true }]);
+      const closed = {
+        ...finished(),
+        result: {
+          success: false,
+          exitCode: null,
+          timedOut: false,
+          durationMs: 9,
+        },
+      };
+      await owner.reply(item, closed);
+      expect(await terminal).toEqual(closed);
+      await expect(ask('terminal', undefined, stop.signal)).rejects.toThrow(
+        'Hook run cancelled.',
+      );
+      expect(owner.items).toHaveLength(3);
+
+      const later = new AbortController();
+      const unsent = expect(
+        ask('terminal', undefined, later.signal),
+      ).rejects.toMatchObject(ownerAway);
+      const last = await owner.asked('hookAction', 3);
+      owner.busy = true;
+      later.abort();
+      await unsent;
+      expect(await owner.reply(last, finished('raw'))).toEqual(stale);
+    });
+
+    it('and logs terminal output once, in order, before the end of the terminal', async () => {
+      const owner = await attach('run-1', 3);
+      const log: string[] = [];
+      let land = (): void => undefined;
+      const write = (text: readonly string[]): Promise<void> =>
+        new Promise((resolve) => {
+          land = (): void => {
+            log.push(...text);
+            resolve();
+          };
+        });
+      const asked = ask('terminal', write).finally(() => log.push('ended'));
+      const item = await owner.asked('hookAction');
+      const sent = [
+        owner.reply(item, lines(0, 'one', '')),
+        owner.reply(item, lines(0, 'one', '')),
+      ];
+      await settle();
+      land();
+      expect(await Promise.all(sent)).toEqual([ack, ack]);
+      await refused(owner.reply(item, lines(2, 'gap')), invalid);
+      const rest = [
+        owner.reply(item, lines(1, 'two')),
+        owner.reply(item, finished('raw')),
+      ];
+      await settle();
+      expect(log).toEqual(['one', '']);
+      land();
+      await Promise.all([...rest, asked]);
+      expect(log).toEqual(['one', '', 'two', 'ended']);
+      expect(await owner.reply(item, lines(2, 'late'))).toEqual(stale);
+
+      const lost = expect(
+        ask('terminal', write).finally(() => log.push('lost')),
+      ).rejects.toMatchObject(ownerAway);
+      const second = await owner.asked('hookAction', 1);
+      const last = owner.reply(second, lines(0, 'last'));
+      await settle();
+      owner.leave();
+      await settle();
+      expect(log).toHaveLength(4);
+      land();
+      await Promise.all([lost, expect(last).resolves.toEqual(stale)]);
+      expect(log.slice(4)).toEqual(['last', 'lost']);
+    });
+
+    it('and stops a terminal whose output cannot be logged', async () => {
+      const owner = await attach('run-1', 3);
+      const failed = expect(
+        ask('terminal', () => Promise.reject(new Error('disk full'))),
+      ).rejects.toThrow('disk full');
+      const item = await owner.asked('hookAction');
+      expect(await owner.reply(item, lines(0, 'x'))).toEqual(stale);
+      await failed;
+      expect(owner.items).toEqual([item, { ...item, cancel: true }]);
+      expect(await owner.reply(item, finished('raw'))).toEqual(stale);
+    });
+
+    it('without passing on anything outside the agreed shape and size', async () => {
+      const owner = await attach('run-1', 3);
+      const pending = ask('terminal');
+      const item = await owner.asked('hookAction');
+      for (const forged of [
+        { kind: 'shell' },
+        { command: 'rm -rf /' },
+        { cwd: '/etc' },
+        { path: '../x' },
+        { action: { type: 'shell', command: 'x' } },
+      ])
+        expect(
+          CoreHookQueueHostRequestSchema.safeParse({ ...item, ...forged })
+            .success,
+        ).toBe(false);
+      const big = 'x'.repeat(262_145);
+      for (const oversized of [
+        lines(0, ...Array<string>(501).fill('')),
+        lines(0, big, big),
+        lines(-1, 'x'),
+        finished(big),
+      ])
+        await refused(owner.reply(item, oversized), invalid);
+      const answer = finished('raw');
+      expect(await owner.reply(item, answer)).toEqual(ack);
+      expect(await pending).toEqual(answer);
+    });
+  });
+
+  it('tells only a desktop that shows hook starts about a run, also when it opens later', async () => {
+    const run = {
+      runOperationId: 'op-run',
+      runId: 'log-1',
+      hookKey: 'project:pr:create',
+      triggerName: 'pr:create',
+      target: 'project' as const,
+      scope: { workspaceId: 'p', worktreeId: 'a' },
+    };
+    const { hookStarts } = daemon;
+    const older = await attach('run-1', 4);
+    expect([hookStarts.attached(), hookStarts.servesHookStarts()]).toEqual([
+      true,
+      false,
+    ]);
+    const ended = hookStarts.runStarted(run);
+    const shows = { hookStarts: true };
+    const current = await attach('run-2', 4, 'definitionSource', shows);
+    expect(hookStarts.servesHookStarts()).toBe(true);
+    expect(current.items).toEqual([{ step: 'hookRunStarted', ...run }]);
+    ended();
+    const back = await attach('run-2', 4, 'definitionSource', shows);
+    expect([...older.items, ...back.items]).toEqual([]);
+    back.leave();
+    await until(() => !hookStarts.attached());
+    expect(hookStarts.servesHookStarts()).toBe(false);
+  });
+
+  it('runs a hook with the shell variables of the desktop, and without them only when no desktop can give them', async () => {
+    const ask = (): ReturnType<DaemonHookQueue['hookVariables']> =>
+      daemon.hookVariables({ workspaceId: 'p', worktreeId: 'a' }, signal);
+    const open = (hookVariables?: true | 'all'): Promise<Desktop> =>
+      attach('run-1', 4, 'definitionSource', {
+        hookStarts: true,
+        ...(hookVariables && { hookVariables }),
+      });
+    const unanswered = { payload: { kind: 'unavailable' } };
+    const answered = async (
+      owner: Desktop,
+      answer: object,
+    ): Promise<unknown> => {
+      const asked = ask();
+      expect(
+        await owner.reply(await owner.asked('hookVariables'), answer),
+      ).toEqual(ack);
+      return asked;
+    };
+
+    expect(await ask()).toBeUndefined();
+    const older = await open();
+    expect(await ask()).toBeUndefined();
+    expect(older.items).toEqual([]);
+    older.leave();
+    await until(() => !daemon.hookStarts.attached());
+
+    const variables = { SSH_AUTH_SOCK: '/run/agent' };
+    const early = ask();
+    const opening = await open(true);
+    await opening.reply(await opening.asked('hookVariables'), {
+      status: 'hookVariables',
+      variables,
+    });
+    expect(await early).toEqual({ all: false, variables, leftOut: [] });
+
+    const everything = {
+      ...Object.fromEntries(
+        Array.from({ length: 1_000 }, (_, index): [string, string] => [
+          `FOO_${index}`,
+          'x',
+        ]),
+      ),
+      'ProgramFiles(x86)': 'C:\\Programs',
+      LONG: 'x'.repeat(100_000),
+    };
+    expect(
+      await answered(await open('all'), {
+        status: 'hookVariables',
+        variables: everything,
+        leftOut: ['LONGER'],
+      }),
+    ).toEqual({ all: true, variables: everything, leftOut: ['LONGER'] });
+
+    const failing = await open(true);
+    await refused(
+      answered(failing, { status: 'invalidated', message: 'No shell.' }),
+      unanswered,
+    );
+    await refused(ask(), unanswered);
+    const left = refused(ask(), unanswered);
+    failing.leave();
+    await left;
+    expect(await ask()).toBeUndefined();
+  });
+
+  describe('starts queued workflows itself while no desktop is open', () => {
+    const activeRuns = 'Waiting for active workflow runs to finish.';
+    const unreadState =
+      "Couldn't read whether this workflow already started. Trying again.";
+    const startFailed = "Couldn't start this workflow. Trying again.";
+    let gone: boolean;
+    let active: boolean;
+    let idle: () => void;
+    let placeFree: () => void;
+    let begun: Set<string>;
+    let starts: string[];
+    let begin: (executionId: string) => Promise<DaemonHookPipelineStart>;
+    let stopServing: () => void;
+    const started = (executionId: string): Promise<DaemonHookPipelineStart> => {
+      begun.add(executionId);
+      return Promise.resolve({ status: 'started' });
+    };
+    const unread = (): Promise<never> => Promise.reject(new Error('EIO'));
+    const runner: DaemonHookPipelineRunner = {
+      appGone: () => Promise.resolve(gone),
+      busy: () => active,
+      onIdle: (listener) => {
+        idle = listener;
+        return (): void => undefined;
+      },
+      onPlaceFree: (listener) => {
+        placeFree = listener;
+        return (): void => undefined;
+      },
+      hasState: (executionId) => Promise.resolve(begun.has(executionId)),
+      start: ({ pipeline: { executionId } }) => {
+        starts.push(executionId);
+        return begin(executionId);
+      },
+    };
+    const serve = (over: Partial<DaemonHookPipelineRunner> = {}): void => {
+      stopServing = daemon.servePipelines({ ...runner, ...over });
+    };
+    const reopen = async (
+      over?: Partial<DaemonHookPipelineRunner>,
+    ): Promise<void> => {
+      stopServing();
+      await restart();
+      serve(over);
+    };
+    const held = (): (() => Promise<void>) => {
+      const pending =
+        Promise.withResolvers<
+          (id: string) => Promise<DaemonHookPipelineStart>
+        >();
+      begin = async (executionId): Promise<DaemonHookPipelineStart> =>
+        (await pending.promise)(executionId);
+      return async () => {
+        pending.resolve(started);
+        await pending.promise;
+      };
+    };
+    const reason = (index = 0): string | undefined =>
+      daemon.pipelineWaitReason(queueIdOf('pipeline', index));
+    const about = (owner: Desktop, id: string): Step[] =>
+      owner.items.flatMap((item) =>
+        'operationId' in item && item.operationId === id ? [item.step] : [],
+      );
+
+    beforeEach(() => {
+      gone = true;
+      active = false;
+      idle = (): void => undefined;
+      placeFree = (): void => undefined;
+      begun = new Set();
+      starts = [];
+      begin = started;
+      stopServing = (): void => undefined;
+    });
+    afterEach(() => stopServing());
+
+    it.each<[string, string[], (owner: Desktop, id: string) => Promise<void>]>([
+      ['the service restarted', ['exec-1'], (): Promise<void> => reopen()],
+      [
+        'its desktop quit',
+        ['exec-1'],
+        async (owner): Promise<void> => {
+          await operations.runAsOwner('run-1');
+          serve();
+          await settle();
+          expect(starts).toEqual([]);
+          owner.leave();
+        },
+      ],
+      [
+        'its desktop quit and the service restarted',
+        ['exec-1'],
+        async (): Promise<void> => {
+          await operations.runAsOwner('run-1');
+          await reopen();
+        },
+      ],
+      [
+        'the service died just after the start',
+        ['exec-1'],
+        async (): Promise<void> => {
+          begin = (executionId): Promise<never> => {
+            begun.add(executionId);
+            return new Promise(() => undefined);
+          };
+          await reopen();
+          await until(() => starts.length === 1);
+          await reopen();
+        },
+      ],
+      [
+        'its desktop quit while it started it, and it had begun',
+        [],
+        async (_owner, id): Promise<void> => {
+          await starting('pipeline', id);
+          begun.add('exec-1');
+          await reopen();
+        },
+      ],
+      [
+        'its desktop quit while it started it, and nothing had begun',
+        ['exec-1'],
+        async (_owner, id): Promise<void> => {
+          await starting('pipeline', id);
+          await reopen();
+        },
+      ],
+    ])('once, when %s', async (_case, expected, happens) => {
+      const owner = await attach();
+      const id = await enqueue('pipeline');
+      await happens(owner, id);
+      await reaches(id, 'completed');
+      expect(await operations.get(id)).toMatchObject({ outcome: ran.outcome });
+      await until(async () => (await readdir(files())).length === 0);
+      await reopen();
+      await settle();
+      expect(starts).toEqual(expected);
+    });
+
+    it.each<[string, string, () => Partial<DaemonHookPipelineRunner>]>([
+      [
+        'the service refuses it for now',
+        'Later.',
+        (): Partial<DaemonHookPipelineRunner> => ({
+          start: () => Promise.resolve({ status: 'waiting', reason: 'Later.' }),
+        }),
+      ],
+      [
+        'the start fails',
+        startFailed,
+        (): Partial<DaemonHookPipelineRunner> => ({ start: unread }),
+      ],
+      [
+        'the start fails and nothing tells whether it began',
+        startFailed,
+        (): Partial<DaemonHookPipelineRunner> => {
+          let reads = 0;
+          return {
+            start: unread,
+            hasState: () =>
+              reads++ % 2 === 0 ? Promise.resolve(false) : unread(),
+          };
+        },
+      ],
+      [
+        'its state cannot be read',
+        unreadState,
+        (): Partial<DaemonHookPipelineRunner> => ({ hasState: unread }),
+      ],
+      [
+        'another workflow runs',
+        activeRuns,
+        (): Partial<DaemonHookPipelineRunner> => ({ busy: () => true }),
+      ],
+      [
+        'a desktop runs that has not connected',
+        'Waiting for the desktop app to start this workflow.',
+        (): Partial<DaemonHookPipelineRunner> => ({
+          appGone: () => Promise.resolve(false),
+        }),
+      ],
+    ])(
+      'but says why one waits when %s, then starts it',
+      async (_case, expected, over) => {
+        await attach();
+        const id = await enqueue('pipeline');
+        let blocking = true;
+        const blocked = { ...runner, ...over() };
+        const current = (): DaemonHookPipelineRunner =>
+          blocking ? blocked : runner;
+        await reopen({
+          appGone: () => current().appGone(),
+          busy: () => current().busy(),
+          hasState: (executionId) => current().hasState(executionId),
+          start: (work, stop) => current().start(work, stop),
+        });
+        await until(() => reason() === expected);
+        expect(await operations.get(id)).toMatchObject({
+          status: 'paused',
+          error: null,
+        });
+        expect(await readdir(files())).toEqual(['workflow-0.json']);
+        expect(starts).toEqual([]);
+        blocking = false;
+        idle();
+        await reaches(id, 'completed');
+        expect(starts).toEqual(['exec-1']);
+        expect(reason()).toBeUndefined();
+      },
+    );
+
+    it('and tries one that waits for a place at once when a place is free (CAN-11445)', async () => {
+      const full = 'Waiting for other workflows to finish.';
+      begin = (): Promise<DaemonHookPipelineStart> =>
+        Promise.resolve({ status: 'waiting', reason: full });
+      await attach();
+      const id = await enqueue('pipeline');
+      await reopen();
+      await until(() => reason() === full);
+      expect(await operations.get(id)).toMatchObject({
+        status: 'paused',
+        error: null,
+      });
+      const tries = starts.length;
+      begin = started;
+      const freedAt = performance.now();
+      placeFree();
+      await until(() => starts.length > tries);
+      expect(performance.now() - freedAt).toBeLessThan(1_000);
+      await reaches(id, 'completed');
+      expect(starts).toHaveLength(tries + 1);
+    });
+
+    it('but leaves them to a desktop that still runs, or that opens during a start', async () => {
+      gone = false;
+      const owner = await attach();
+      const first = await enqueue('pipeline');
+      const second = await enqueue('pipeline', 1);
+      let checks = 0;
+      serve({
+        appGone: () => {
+          checks += 1;
+          return Promise.resolve(gone);
+        },
+      });
+      owner.leave();
+      await until(() => checks > 0);
+      await settle();
+      expect(await operations.get(first)).toMatchObject(queued);
+      expect(starts).toEqual([]);
+      begin = (executionId): Promise<DaemonHookPipelineStart> => {
+        gone = false;
+        checks = 0;
+        return started(executionId);
+      };
+      gone = true;
+      idle();
+      await reaches(first, 'completed');
+      await until(() => checks > 0);
+      await settle();
+      expect(await operations.get(second)).toMatchObject(queued);
+      expect(starts).toEqual(['exec-1']);
+      await attach();
+      expect(
+        await call('queue.markStarting', {
+          kind: 'pipeline',
+          operationId: second,
+          queueId: 'workflow-1',
+        }),
+      ).toEqual({ status: 'started' });
+    });
+
+    it('and gives a desktop that opens meanwhile only the next one, after that run ends', async () => {
+      const finish = held();
+      await attach();
+      const first = await enqueue('pipeline');
+      const second = await enqueue('pipeline', 1);
+      await reopen();
+      await until(() => starts.length === 1);
+      const next = await attach('run-2');
+      await expect(cancel(first)).rejects.toThrow(
+        'This workflow already started; stop the run itself.',
+      );
+      expect(reason()).toBeUndefined();
+      active = true;
+      await finish();
+      await reaches(first, 'completed');
+      await settle();
+      expect(next.steps()).not.toContain('resume');
+      active = false;
+      idle();
+      expect(await next.asked('resume')).toMatchObject({ operationId: second });
+      expect(about(next, first).at(-1)).toBe('release');
+      expect(starts).toEqual(['exec-1']);
+    });
+
+    it.each([true, false])(
+      'and lets a person cancel the next one while a run is active (desktop open: %s)',
+      async (open) => {
+        begin = (executionId): Promise<DaemonHookPipelineStart> => {
+          active = true;
+          return started(executionId);
+        };
+        await attach();
+        const first = await enqueue('pipeline');
+        const second = await enqueue('pipeline', 1);
+        await reopen();
+        await reaches(first, 'completed');
+        await until(() => reason(1) === activeRuns);
+        const next = open ? await attach('run-2') : undefined;
+        await settle();
+        expect(reason(1)).toBe(activeRuns);
+        const cancelling = operations.cancelQueuedPipeline(
+          second,
+          'workflow-1',
+        );
+        if (next) {
+          expect(about(next, second)).toContain('reserve');
+          await next.reply(await next.asked('cancel'), { status: 'cancelled' });
+        }
+        expect(await cancelling).toBe(true);
+        expect(await operations.get(second)).toMatchObject({
+          status: 'cancelled',
+        });
+        await until(async () => (await readdir(files())).length === 0);
+        expect(reason(1)).toBeUndefined();
+        active = false;
+        idle();
+        await settle();
+        expect(next?.steps() ?? []).not.toContain('resume');
+        expect(starts).toEqual(['exec-1']);
+      },
+    );
+
+    it('and hands one it could not start to the desktop that opened meanwhile', async () => {
+      const refusal = Promise.withResolvers<DaemonHookPipelineStart>();
+      begin = (): Promise<DaemonHookPipelineStart> => refusal.promise;
+      await attach();
+      const id = await enqueue('pipeline');
+      await reopen();
+      await until(() => starts.length === 1);
+      const next = await attach('run-2');
+      refusal.resolve({ status: 'waiting', reason: 'Later.' });
+      await next.reply(await next.asked('resume'), queued);
+      await reaches(id, 'queued');
+      expect(await starting('pipeline', id, 'run-2')).toEqual({
+        status: 'started',
+      });
+      expect(starts).toEqual(['exec-1']);
+    });
+
+    it('once, when the desktop it asked quits and a later one answers', async () => {
+      await attach();
+      const id = await enqueue('pipeline');
+      await restart();
+      const asked = await attach();
+      await asked.asked('resume');
+      serve();
+      asked.leave();
+      await reaches(id, 'completed');
+      const next = await attach('run-2');
+      await next.reply(await next.asked('resume'), queued);
+      expect(await starting('pipeline', id, 'run-2')).toEqual({
+        status: 'ended',
+      });
+      expect(starts).toEqual(['exec-1']);
+    });
+
+    it.each([true, false])(
+      'and never gives a desktop one whose state cannot be read, only the next one (it had begun: %s)',
+      async (had) => {
+        gone = false;
+        await attach();
+        const id = await enqueue('pipeline');
+        const second = await enqueue('pipeline', 1);
+        if (had) begun.add('exec-1');
+        let readable = false;
+        await reopen({
+          hasState: (executionId) =>
+            readable || executionId !== 'exec-1'
+              ? runner.hasState(executionId)
+              : unread(),
+        });
+        const next = await attach('run-2');
+        expect(await next.asked('resume')).toMatchObject({
+          operationId: second,
+        });
+        await until(() => about(next, id).at(-1) === 'release');
+        expect(reason()).toBeUndefined();
+        expect(await operations.get(id)).toMatchObject({ status: 'paused' });
+        expect(about(next, id)).not.toContain('resume');
+        readable = true;
+        if (had) await reaches(id, 'completed');
+        else {
+          await next.asked('resume', 1);
+          expect(about(next, id).slice(-3)).toEqual([
+            'release',
+            'reserve',
+            'resume',
+          ]);
+        }
+        expect(about(next, id).includes('resume')).toBe(!had);
+        expect(starts).toEqual([]);
+      },
+    );
+
+    it('and ends one whose hook is gone, saying so', async () => {
+      const message = 'Hook removed.';
+      begin = (): Promise<DaemonHookPipelineStart> =>
+        Promise.resolve({ status: 'invalidated', message });
+      await attach();
+      const id = await enqueue('pipeline');
+      await reopen();
+      await reaches(id, 'failed');
+      expect(await operations.get(id)).toMatchObject({
+        error: { ...invalidated.error, message },
+      });
+      await until(async () => (await readdir(files())).length === 0);
+    });
+  });
+
+  it('records a manual run that a hook chat can start under', async () => {
+    await attach();
+    const open = daemon.hostActions.openRun;
+    if (!open) throw new Error('The daemon records no manual runs.');
+    const details = {
+      origin: { kind: 'hook' as const, sourceId: 'project:pr:create' },
+      owner: { kind: 'system' as const, id: 'local-desktop' },
+      scope: { workspaceId: 'p', worktreeId: 'a' },
+    };
+    const run = await open(details);
+    expect(await operations.get(run.operationId)).toMatchObject({
+      ...details,
+      status: 'running',
+    });
+    expect(
+      await call('chatClaim.claim', {
+        runOperationId: run.operationId,
+        chatId: 'chat-1',
+        userMessageId: 'msg-1',
+        scope: details.scope,
+      }),
+    ).toMatchObject({ claim: { status: 'claimed' } });
+    const record = {
+      disposition: 'ran' as const,
+      gates: [],
+      artifacts: [{ kind: 'runLog' as const, id: 'run-1' }],
+      result: { status: 'succeeded' as const, exitCode: 0, durationMs: 4 },
+    };
+    await run.finish(record);
+    expect(await operations.get(run.operationId)).toMatchObject({
+      status: 'completed',
+      outcome: record,
+    });
+    const stopped = await open(details);
+    await stopped.finish(null);
+    expect(await operations.get(stopped.operationId)).toMatchObject({
+      status: 'cancelled',
+    });
+  });
+});
+
+describe('hook run', () => {
+  type Hooks = Record<string, unknown[]>;
+  type Firing = CoreHookRunStartParams['firing'];
+  type Ask = DaemonHookHostActions['ask'];
+  interface Outcome {
+    success: boolean;
+    exitCode: number;
+    output: string;
+  }
   const workspaceId = 'ws-firing';
   const worktreeId = 'wt-firing';
-  let dataRoot: string;
+  const scope = { workspaceId, worktreeId };
+  const hooks: { source: Hooks; local?: Hooks } = { source: {} };
+  const spawned: { script: string; env: Record<string, string> }[] = [];
+  const outcomes: Partial<Outcome>[] = [];
+  const endings: Promise<void>[] = [];
+  const services: DaemonHookRunsService[] = [];
+  let createService: typeof DaemonHookRunsModule.createDaemonHookRunsService;
 
-  const context = {
+  const command = { type: 'command', command: 'echo a' };
+  const review = { type: 'chat', prompt: 'review' };
+  const workflow = { type: 'pipeline', source: 'project', id: 'ship' };
+  const terminal = { type: 'command', command: 'vim', interactive: true };
+  const automatic: Firing = {
+    invocation: 'automatic',
+    operationId: 'op-auto',
+    pullRequest: true,
+  };
+  const manual: Firing = {
+    invocation: 'manual',
+    projectOwner: { kind: 'personal' },
+  };
+  const context = standIn<CanopyHandlerContext>({
     caller: { principalId: 'local-desktop-user', clientInstanceId: 'main' },
     execution: {
       childEnvironment: {
@@ -1729,105 +2208,194 @@ describe('daemon hookRun.start firing (CAN-9909 H1)', () => {
         CANOPY_WORKTREE_PRECOMMIT_FAILURE_ERROR: 'lint failed',
       },
     },
-  } as unknown as CanopyHandlerContext;
+  });
 
-  /** The services a test built, drained before its data root goes. */
-  const services: DaemonHookRunsService[] = [];
-  function service(hostActions?: DaemonHookHostActions): DaemonHookRunsService {
-    const built = createDaemonHookRunsService({
-      ...(hostActions && { hostActions }),
-      dataRoot,
-      canopyJson: {} as never,
-      normalizer: {
-        normalizeWorkspaceConfig: () => ({
-          config: { type: 'single-repo', repos: [] },
+  beforeAll(async () => {
+    await jest.isolateModulesAsync(async () => {
+      jest.doMock('../daemon-hook-sources', () => ({
+        ...jest.requireActual<object>('../daemon-hook-sources'),
+        createDaemonHookSourceHost: (): object => ({
+          readLayers: () =>
+            Promise.resolve({
+              layers: {
+                scope: 'project',
+                sourceHooks: hooks.source,
+                localHooks: hooks.local,
+              },
+              bindLocalHooks: () => Promise.resolve({ hooks: hooks.local }),
+            }),
         }),
-      } as never,
-      processHost: {} as never,
-      environment: {},
+      }));
+      jest.doMock('../../w5/record-image-repositories', () => ({
+        createW5RecordImageReaders: (): object => ({
+          manifest: () => ({ read: () => Promise.resolve({}) }),
+        }),
+      }));
+      jest.doMock('../../script/execution', () => ({
+        ...jest.requireActual<object>('../../script/execution'),
+        runScriptProcess: async (
+          _host: unknown,
+          _registry: unknown,
+          request: (typeof spawned)[number] & {
+            signal?: AbortSignal;
+            onChunk: (lines: string[]) => void;
+          },
+        ): Promise<object> => {
+          spawned.push({ script: request.script, env: request.env });
+          request.onChunk(['ran']);
+          const outcome = {
+            success: true,
+            exitCode: 0,
+            output: 'ran',
+            timedOut: false,
+            durationMs: 5,
+            ...outcomes.shift(),
+          };
+          await Promise.race([
+            endings.shift(),
+            new Promise((resolve) => {
+              request.signal?.addEventListener('abort', resolve);
+            }),
+          ]);
+          return outcome;
+        },
+      }));
+      ({ createDaemonHookRunsService: createService } =
+        await import('../daemon-hook-runs'));
     });
-    services.push(built);
-    return built;
-  }
+  });
 
-  function worktreeDataDir(): string {
-    return join(
-      dataRoot,
+  const dataDir = (): string =>
+    join(
+      dir,
       'workspaces',
       workspaceId,
       'worktree-data',
       worktreeStorageKey(workspaceId, worktreeId),
     );
+  const invocation = (runId: string, name: string): string =>
+    join(dataDir(), 'hook-invocations', runId, name);
+  const meta = async (runId: string): Promise<unknown> =>
+    JSON.parse(await readFile(invocation(runId, 'meta.json'), 'utf8'));
+  const log = (runId: string): Promise<string> =>
+    readFile(invocation(runId, 'output.log'), 'utf8');
+  const snapshot = (): string =>
+    githubPrStateSnapshotPaths(dataDir(), 'project-root').currentSnapshotPath;
+  const scripts = (): string[] => spawned.map(({ script }) => script);
+
+  const finished = (
+    exitCode: number | null,
+    lines: string[] = [],
+  ): CoreHookQueueHostAnswer => ({
+    status: 'finished',
+    result: {
+      success: exitCode === 0,
+      exitCode,
+      timedOut: false,
+      durationMs: 3,
+      output: 'raw',
+    },
+    lines,
+  });
+  const left = new CanopyOperationError({
+    kind: 'unavailable',
+    code: 'core.initiatedWork.hookQueue.ownerUnavailable',
+    message: 'The desktop is not attached to the hook queue.',
+    retry: { kind: 'never' },
+  });
+  interface FakeHost extends DaemonHookHostActions {
+    readonly asked: DaemonHookActionRequest[];
+    readonly opened: unknown[];
+    readonly ended: unknown[];
+  }
+  const launched: Ask = ({ kind }) =>
+    Promise.resolve(finished(0, [`launched ${kind}`]));
+  function host(answer = launched): FakeHost {
+    const asked: DaemonHookActionRequest[] = [];
+    const opened: unknown[] = [];
+    const ended: unknown[] = [];
+    return {
+      asked,
+      opened,
+      ended,
+      available: () => true,
+      ask: (...args) => {
+        asked.push(args[0]);
+        return answer(...args);
+      },
+      openRun: (run) => {
+        opened.push(run);
+        return Promise.resolve({
+          operationId: 'op-manual',
+          finish: (record) => {
+            ended.push(record);
+            return Promise.resolve();
+          },
+        });
+      },
+    };
+  }
+  function service(hostActions?: DaemonHookHostActions): DaemonHookRunsService {
+    const built = createService({
+      ...(hostActions && { hostActions }),
+      dataRoot: dir,
+      canopyJson: standIn({}),
+      normalizer: standIn({
+        normalizeWorkspaceConfig: (): object => ({
+          config: { type: 'single-repo', repos: [] },
+        }),
+      }),
+      processHost: standIn({}),
+      environment: {},
+    });
+    services.push(built);
+    return built;
+  }
+  const params = (
+    runId: string,
+    firing?: Firing,
+    extra: object = {},
+  ): CoreHookRunStartParams =>
+    CoreHookRunStartParamsSchema.parse({
+      runId,
+      target: { kind: 'project', ...scope },
+      triggerName: 'pr:create',
+      timeoutSeconds: 30,
+      ...(firing && { firing }),
+      _meta: { idempotencyKey: `key-${runId}` },
+      ...extra,
+    });
+  function start(
+    actions: unknown[],
+    firing?: Firing,
+    hostActions?: DaemonHookHostActions,
+    extra?: object,
+  ): Promise<CoreHookRunStartResult> {
+    hooks.source = { ...hooks.source, 'pr:create': actions };
+    return service(hostActions).start(params('run', firing, extra), context);
   }
 
-  async function seedPrSnapshot(): Promise<void> {
-    const { currentSnapshotPath } = githubPrStateSnapshotPaths(
-      worktreeDataDir(),
-      'project-root',
-    );
-    await mkdir(join(currentSnapshotPath, '..'), { recursive: true });
+  beforeEach(async () => {
+    spawned.length = 0;
+    outcomes.length = 0;
+    endings.length = 0;
+    hooks.source = {};
+    hooks.local = undefined;
+    await mkdir(dirname(snapshot()), { recursive: true });
     await writeFile(
-      currentSnapshotPath,
+      snapshot(),
       JSON.stringify({
         branch: { headRefName: 'feat/h1', baseRefName: 'develop' },
         repository: { owner: 'acme', name: 'app', fullName: 'acme/app' },
         pr: { number: 7, htmlUrl: 'https://github.com/acme/app/pull/7' },
       }),
     );
-  }
-
-  async function runMeta(runId: string): Promise<Record<string, unknown>> {
-    return JSON.parse(
-      await readFile(
-        join(worktreeDataDir(), 'hook-invocations', runId, 'meta.json'),
-        'utf8',
-      ),
-    ) as Record<string, unknown>;
-  }
-
-  function startParams(
-    triggerName: string,
-    runId: string,
-    firing?: CoreHookRunStartParams['firing'],
-  ): CoreHookRunStartParams {
-    return CoreHookRunStartParamsSchema.parse({
-      runId,
-      target: { kind: 'project', workspaceId, worktreeId },
-      triggerName,
-      timeoutSeconds: 30,
-      ...(firing ? { firing } : {}),
-      _meta: { idempotencyKey: `key-${runId}` },
-    });
-  }
-
-  beforeEach(async () => {
-    dataRoot = await mkdtemp(join(tmpdir(), 'hook-firing-'));
-    spawned.length = 0;
-    outcomes.length = 0;
-    localHooks.current = undefined;
-    sourceHooks.current = {
-      'pr:create': [{ type: 'command', command: 'echo pr' }],
-      'worktree:precommit-failure': [{ type: 'command', command: 'echo fix' }],
-    };
   });
-
   afterEach(async () => {
-    const root = dataRoot;
-    // A command's output chunk is logged fire-and-forget, so its meta
-    // rewrite (tmp file + rename) can land after `start` settles and race
-    // the `rm` below (ENOTEMPTY). `list` waits for the writes already queued
-    // for each hook key it finds on disk, which covers that rewrite.
-    const drained = await Promise.allSettled(
-      services
-        .splice(0)
-        .map((built) => built.list({ workspaceId, worktreeId })),
-    );
-    await rm(root, { recursive: true, force: true });
-    const failed = drained.find((result) => result.status === 'rejected');
-    if (failed) throw failed.reason;
+    for (const built of services.splice(0)) await built.list(scope);
   });
 
-  it('advertises the firing revision on hookRun.start', () => {
+  it('gives a command the pull request it fired for, and refuses without one', async () => {
     expect(CORE_HOOK_RUN_FIRING_REVISION).toBe(2);
     expect(CORE_HOOK_RUN_MANUAL_FIRING_REVISION).toBe(3);
     expect(CORE_HOOK_RUN_GATE_OUTCOME_REVISION).toBe(4);
@@ -1838,1068 +2406,1739 @@ describe('daemon hookRun.start firing (CAN-9909 H1)', () => {
       CORE_HOOK_RUN_INSTRUCTION_DEFINITIONS['core.initiatedWork.hookRun.start']
         .version,
     ).toBe(3);
-  });
-
-  it('G1: runs an automatic PR firing under the caller operation with the PR env', async () => {
-    await seedPrSnapshot();
-    const result = await service().start(
-      startParams('pr:create', 'run-pr', {
-        invocation: 'automatic',
-        operationId: 'op-accepted-1',
-        pullRequest: true,
-      }),
-      context,
-    );
-    expect(result.runId).toBe('run-pr');
-    expect(result.result.success).toBe(true);
-    expect(spawned).toHaveLength(1);
-    expect(spawned[0]?.env.CANOPY_PR_NUMBER).toBe('7');
-    expect(spawned[0]?.env.CANOPY_PR_CURRENT_FILE).toContain(
-      join('hook-invocations', 'run-pr', 'snapshots', 'current.json'),
-    );
-    const meta = await runMeta('run-pr');
-    expect(meta.invocation).toBe('automatic');
-    expect(meta.operationId).toBe('op-accepted-1');
-    expect(meta.status).toBe('success');
-  });
-
-  it('runs a firing without a PR, carrying the caller variables and no PR env', async () => {
-    const result = await service().start(
-      startParams('worktree:precommit-failure', 'run-precommit', {
-        invocation: 'automatic',
-        operationId: 'op-precommit',
-        pullRequest: false,
-      }),
-      context,
-    );
-    expect(result.result.success).toBe(true);
-    expect(spawned[0]?.env.CANOPY_WORKTREE_PRECOMMIT_FAILURE_ERROR).toBe(
-      'lint failed',
-    );
-    expect(spawned[0]?.env.CANOPY_PR_NUMBER).toBeUndefined();
-    expect(spawned[0]?.env.CANOPY_PR_CURRENT_FILE).toBeUndefined();
-    expect(
-      await readdir(
-        join(worktreeDataDir(), 'hook-invocations', 'run-precommit'),
+    const { result } = await start([command], automatic);
+    expect(result.success).toBe(true);
+    expect(spawned[0]?.env).toMatchObject({
+      CANOPY_PR_NUMBER: '7',
+      CANOPY_PR_CURRENT_FILE: containing(
+        join('hook-invocations', 'run', 'snapshots', 'current.json'),
       ),
-    ).not.toContain('snapshots');
-    expect((await runMeta('run-precommit')).operationId).toBe('op-precommit');
-  });
-
-  it('still refuses a PR firing without a snapshot before any log or spawn', async () => {
-    await expect(
-      service().start(
-        startParams('pr:create', 'run-nopr', {
-          invocation: 'automatic',
-          operationId: 'op-nopr',
-          pullRequest: true,
-        }),
-        context,
-      ),
-    ).rejects.toMatchObject({
-      payload: { code: 'core.initiatedWork.hookRun.noActivePr' },
     });
-    expect(spawned).toHaveLength(0);
-  });
-
-  /** An attached revision-2 owner that answers each ask in turn. */
-  function owner(
-    answers: Array<CoreHookQueueHostAnswer | Error> = [],
-    available = true,
-  ): DaemonHookHostActions & { asked: DaemonHookActionRequest[] } {
-    const asked: DaemonHookActionRequest[] = [];
-    return {
-      asked,
-      available: () => available,
-      ask: (request) => {
-        asked.push(request);
-        const answer = answers.shift() ?? {
-          status: 'finished',
-          result: {
-            success: true,
-            exitCode: 0,
-            timedOut: false,
-            durationMs: 3,
-          },
-          lines: [`launched ${request.kind}`],
-        };
-        return answer instanceof Error
-          ? Promise.reject(answer)
-          : Promise.resolve(answer);
-      },
-    };
-  }
-  const firing = (operationId: string): CoreHookRunStartParams['firing'] => ({
-    invocation: 'automatic',
-    operationId,
-    pullRequest: true,
-  });
-  async function runLog(runId: string): Promise<string> {
-    return readFile(
-      join(worktreeDataDir(), 'hook-invocations', runId, 'output.log'),
-      'utf8',
-    ).catch(() => '');
-  }
-
-  it('G4: runs a mixed firing, asking the owner to launch its chat after the command', async () => {
-    sourceHooks.current = {
-      'pr:create': [
-        { type: 'command', command: 'echo a' },
-        { type: 'chat', prompt: 'review' },
-      ],
-    };
-    await seedPrSnapshot();
-    const host = owner();
-    const result = await service(host).start(
-      startParams('pr:create', 'run-mixed', firing('op-mixed')),
-      context,
-    );
-    expect(result.result).toMatchObject({ success: true, exitCode: 0 });
-    expect(spawned.map(({ script }) => script)).toEqual(['echo a']);
-    expect(host.asked).toEqual([
-      {
-        kind: 'chat',
-        runOperationId: 'op-mixed',
-        actionIndex: 1,
-        runId: 'run-mixed',
-        hookKey: 'project:pr:create',
-        scope: { workspaceId, worktreeId },
-        action: { type: 'chat', prompt: 'review' },
-      },
-    ]);
-    const meta = await runMeta('run-mixed');
-    expect(meta).toMatchObject({ operationId: 'op-mixed', status: 'success' });
-  });
-
-  it('H3a: plans the action main resolves, local overlays applied', async () => {
-    const SELECTIONS = { collectionIds: ['c'], skillRefs: [], pluginRefs: [] };
-    sourceHooks.current = {
-      'pr:create': [
-        { type: 'command', command: 'echo a' },
-        { type: 'chat', prompt: 'review' },
-      ],
-    };
-    // Overlay-only local entries: a plugin selection and an execution context
-    // for the unchanged source chat, as source-control setup keeps them.
-    localHooks.current = {
-      'pr:create': [
-        {
-          type: 'chat',
-          prompt: 'review',
-          pluginSelections: SELECTIONS,
-          localPluginSelectionOverlay: true,
-          localPluginSelectionOverlayKey: 'chat:review',
-        },
-        {
-          type: 'chat',
-          prompt: 'review',
-          executionContext: 'personal',
-          localExecutionContextOverlay: true,
-        },
-      ],
-    };
-    await seedPrSnapshot();
-    const host = owner();
-    const result = await service(host).start(
-      startParams('pr:create', 'run-overlay', firing('op-overlay')),
-      context,
-    );
-    expect(result.result).toMatchObject({ success: true, exitCode: 0 });
-    // The source command runs, not dropped behind the overlay entries.
-    expect(spawned.map(({ script }) => script)).toEqual(['echo a']);
-    expect(
-      host.asked.map(({ actionIndex, action }) => [actionIndex, action]),
-    ).toEqual([
-      [
-        1,
-        {
-          type: 'chat',
-          prompt: 'review',
-          pluginSelections: SELECTIONS,
-          executionContext: 'personal',
-        },
-      ],
-    ]);
-  });
-
-  it('H3a: a chat too large to carry whole keeps its gate and goes with its digest', async () => {
-    const big = {
-      type: 'chat',
-      prompt: 'x'.repeat(40_000),
-      'if-command': 'true',
-    };
-    sourceHooks.current = { 'pr:create': [big] };
-    await seedPrSnapshot();
-    const host = owner();
-    const result = await service(host).start(
-      startParams('pr:create', 'run-big', firing('op-big')),
-      context,
-    );
-    expect(result.result).toMatchObject({ success: true });
-    // The gate ran on the daemon before the ask.
-    expect(spawned.map(({ script }) => script)).toEqual(['true']);
-    expect(host.asked).toHaveLength(1);
-    expect(host.asked[0]?.action).toEqual({
-      type: 'chat',
-      'if-command': 'true',
-    });
-    expect(host.asked[0]?.actionDigest).toBe(planHookAction(big).actionDigest);
-    expect(host.asked[0]?.actionDigest).toMatch(/^[0-9a-f]{64}$/);
-  });
-
-  it('H3a: an if-command too large for the wire still gates the chat (fails closed)', async () => {
-    // Over the 32,768-char wire bound: the planned action drops the gate.
-    const gate = `exit 2 # ${'x'.repeat(40_000)}`;
-    const big = { type: 'chat', prompt: 'review', 'if-command': gate };
-    expect(planHookAction(big).action).not.toHaveProperty('if-command');
-    sourceHooks.current = { 'pr:create': [big] };
-    await seedPrSnapshot();
-    outcomes.push({ success: false, exitCode: 2, output: '' });
-    const host = owner();
-    const stopped = await service(host).start(
-      startParams('pr:create', 'run-big-stop', firing('op-big-stop')),
-      context,
-    );
-    expect(spawned.map(({ script }) => script)).toEqual([gate]);
-    expect(host.asked).toHaveLength(0);
-    expect(stopped.result).toMatchObject({ stopped: true, exitCode: 2 });
-    outcomes.push({ success: false, exitCode: 1, output: '' });
-    const failed = await service(host).start(
-      startParams('pr:create', 'run-big-fail', firing('op-big-fail')),
-      context,
-    );
-    expect(host.asked).toHaveLength(0);
-    expect(failed.result).toMatchObject({ success: false, exitCode: 1 });
-  });
-
-  it('G4b: launches a workflow action through the owner and logs its lines', async () => {
-    sourceHooks.current = {
-      'pr:create': [{ type: 'pipeline', source: 'project', id: 'ship' }],
-    };
-    await seedPrSnapshot();
-    const host = owner([
-      {
-        status: 'finished',
-        result: { success: true, exitCode: 0, timedOut: false, durationMs: 4 },
-        lines: ['Started workflow "Ship".'],
-      },
-    ]);
-    const result = await service(host).start(
-      startParams('pr:create', 'run-pipe', firing('op-pipe')),
-      context,
-    );
-    expect(result.result.success).toBe(true);
-    expect(spawned).toHaveLength(0);
-    expect(host.asked.map(({ kind }) => kind)).toEqual(['pipeline']);
-    const log = await runLog('run-pipe');
-    expect(log).toContain('Workflow action (project/ship)');
-    expect(log).toContain('Started workflow "Ship".');
-  });
-
-  it('G4c: runs the chat if-command gate on the daemon; exit 2 stops the hook before any ask', async () => {
-    sourceHooks.current = {
-      'pr:create': [
-        { type: 'chat', prompt: 'review', 'if-command': 'exit 2' },
-        { type: 'command', command: 'echo never' },
-      ],
-    };
-    await seedPrSnapshot();
-    outcomes.push({ success: false, exitCode: 2, output: '' });
-    const host = owner();
-    const result = await service(host).start(
-      startParams('pr:create', 'run-gate', firing('op-gate')),
-      context,
-    );
-    expect(spawned.map(({ script }) => script)).toEqual(['exit 2']);
-    expect(host.asked).toHaveLength(0);
-    expect(result.result).toMatchObject({
-      success: false,
-      stopped: true,
-      exitCode: 2,
-    });
-    expect(await runMeta('run-gate')).toMatchObject({
-      stoppedBy: 'commandGate',
-    });
-  });
-
-  it('H3a: returns the command gate that ended an automatic run only when asked for it', async () => {
-    await seedPrSnapshot();
-    const gated = (gate: string): void => {
-      sourceHooks.current = {
-        'pr:create': [
-          { type: 'command', command: 'echo a' },
-          { type: 'chat', prompt: 'review', 'if-command': gate },
-        ],
-      };
-    };
-    const start = (
-      runId: string,
-      gateOutcome?: true,
-    ): Promise<CoreHookRunStartResult> =>
-      service(owner()).start(
-        CoreHookRunStartParamsSchema.parse({
-          ...startParams('pr:create', runId, firing(`op-${runId}`)),
-          ...(gateOutcome && { gateOutcome }),
-        }),
-        context,
-      );
-    gated('exit 2');
-    outcomes.push({}, { success: false, exitCode: 2, output: 'no review' });
-    expect(await start('run-g1', true)).toMatchObject({
-      gate: { actionIndex: 1, decision: 'skipped', message: 'no review' },
-    });
-    outcomes.push({}, { success: false, exitCode: 2, output: '' });
-    expect(await start('run-g2')).not.toHaveProperty('gate');
-    gated('exit 1');
-    outcomes.push({}, { success: false, exitCode: 1, output: '' });
-    expect((await start('run-g3', true)).gate).toEqual({
-      actionIndex: 1,
-      decision: 'failed',
-      message: 'Chat if-command failed with exit code 1.',
-    });
-    // A gate that passed is recorded by main when it launches the chat.
-    gated('true');
-    expect(await start('run-g4', true)).not.toHaveProperty('gate');
-  });
-
-  it('G4d: an owner that leaves mid-run fails the action typed and starts nothing after it', async () => {
-    sourceHooks.current = {
-      'pr:create': [
-        { type: 'chat', prompt: 'review' },
-        { type: 'command', command: 'echo after' },
-      ],
-    };
-    await seedPrSnapshot();
-    const { CanopyOperationError } = await import('../../../runtime/errors');
-    const left = new CanopyOperationError({
-      kind: 'unavailable',
-      code: 'core.initiatedWork.hookQueue.ownerUnavailable',
-      message: 'The desktop is not attached to the hook queue.',
-      retry: { kind: 'same_request', delayMs: 1_000 },
-    });
-    const result = await service(owner([left])).start(
-      startParams('pr:create', 'run-left', firing('op-left')),
-      context,
-    );
-    expect(result.result).toMatchObject({
-      success: false,
-      stopped: false,
-      output: 'The desktop is not attached to the hook queue.',
-    });
-    expect(spawned).toHaveLength(0);
-    expect(await runMeta('run-left')).toMatchObject({ status: 'failed' });
-  });
-
-  it('G4e: an invalidated answer fails the action with its message', async () => {
-    sourceHooks.current = { 'pr:create': [{ type: 'chat', prompt: 'review' }] };
-    await seedPrSnapshot();
-    const result = await service(
-      owner([{ status: 'invalidated', message: 'Not running here.' }]),
-    ).start(startParams('pr:create', 'run-inv', firing('op-inv')), context);
-    expect(result.result).toMatchObject({
-      success: false,
-      output: 'Not running here.',
-    });
-  });
-
-  it('G4f: keeps refusing hostActionRequired before any log or spawn without a launching owner, for a manual run, and for an interactive terminal (R5)', async () => {
-    await seedPrSnapshot();
-    const cases: Array<{
-      hooks: unknown[];
-      host?: DaemonHookHostActions;
-      firing?: CoreHookRunStartParams['firing'];
-    }> = [
-      // Older desktop: no owner opened the stream at revision 2.
-      {
-        hooks: [{ type: 'chat', prompt: 'review' }],
-        host: owner([], false),
-        firing: firing('op-r5'),
-      },
-      // Older daemon wiring: no host actions at all.
-      { hooks: [{ type: 'chat', prompt: 'review' }], firing: firing('op-r5') },
-      // A manual run holds no run operation in main.
-      {
-        hooks: [{ type: 'pipeline', source: 'project', id: 'ship' }],
-        host: owner(),
-      },
-      // H2b: an owner below revision 3 runs no terminal, even after a
-      // plain command; a revision-3 owner runs it (CAN-9913 H2b block).
-      {
-        hooks: [
-          { type: 'command', command: 'echo a' },
-          { type: 'command', command: 'vim', interactive: true },
-        ],
-        host: { ...owner(), available: (kind) => kind !== 'terminal' },
-        firing: firing('op-tty'),
-      },
-    ];
-    for (const [index, entry] of cases.entries()) {
-      sourceHooks.current = { 'pr:create': entry.hooks };
-      await expect(
-        service(entry.host).start(
-          startParams('pr:create', `run-r5-${index}`, entry.firing),
-          context,
-        ),
-      ).rejects.toMatchObject({
-        payload: { code: 'core.initiatedWork.hookRun.hostActionRequired' },
-      });
-      // H2b: no run log either.
-      expect(await runLog(`run-r5-${index}`)).toBe('');
-    }
-    expect(spawned).toHaveLength(0);
-  });
-
-  /** A launching owner whose daemon records manual runs (CAN-9913 H1b). */
-  function manualOwner(
-    answers: Array<CoreHookQueueHostAnswer | Error> = [],
-  ): DaemonHookHostActions & {
-    asked: DaemonHookActionRequest[];
-    opened: unknown[];
-    finished: unknown[];
-  } {
-    const opened: unknown[] = [];
-    const finished: unknown[] = [];
-    return {
-      ...owner(answers),
-      opened,
-      finished,
-      openRun: (run): Promise<DaemonHookManualRun> => {
-        opened.push(run);
-        return Promise.resolve({
-          operationId: 'op-manual',
-          finish: (record) => {
-            finished.push(record);
-            return Promise.resolve();
-          },
-        });
-      },
-    };
-  }
-  const manualFiring = (
-    projectOwner:
-      | { kind: 'personal' }
-      | { kind: 'organization'; organizationId: string } = {
-      kind: 'personal',
-    },
-  ): CoreHookRunStartParams['firing'] => ({
-    invocation: 'manual',
-    projectOwner,
-  });
-
-  it('H1b: a manual chat run records its run operation and asks the owner to launch the chat under it', async () => {
-    sourceHooks.current = {
-      'pr:create': [
-        { type: 'command', command: 'echo a' },
-        { type: 'chat', prompt: 'review' },
-      ],
-    };
-    await seedPrSnapshot();
-    const host = manualOwner();
-    const result = await service(host).start(
-      startParams('pr:create', 'run-mchat', manualFiring()),
-      context,
-    );
-    expect(result.result).toMatchObject({ success: true, exitCode: 0 });
-    expect(spawned.map(({ script }) => script)).toEqual(['echo a']);
-    expect(host.opened).toEqual([
-      {
-        origin: {
-          kind: 'hook',
-          sourceId: 'project:pr:create',
-          context: {
-            triggerName: 'pr:create',
-            target: 'project',
-            invocation: 'manual',
-            pause: 'bypass',
-            projectOwner: { kind: 'personal' },
-          },
-        },
-        owner: { kind: 'system', id: 'local-desktop' },
-        scope: { workspaceId, worktreeId },
-      },
-    ]);
-    expect(host.asked).toEqual([
-      {
-        kind: 'chat',
-        runOperationId: 'op-manual',
-        actionIndex: 1,
-        runId: 'run-mchat',
-        hookKey: 'project:pr:create',
-        scope: { workspaceId, worktreeId },
-        action: { type: 'chat', prompt: 'review' },
-      },
-    ]);
-    expect(await runMeta('run-mchat')).toMatchObject({
-      invocation: 'manual',
-      operationId: 'op-manual',
+    expect(await meta('run')).toMatchObject({
+      invocation: 'automatic',
+      operationId: 'op-auto',
       status: 'success',
     });
-    expect(host.finished).toEqual([
+    await rm(snapshot());
+    await refused(
+      start([command], automatic, undefined, { runId: 'refused' }),
       {
-        disposition: 'ran',
-        gates: [],
-        artifacts: [{ kind: 'runLog', id: 'run-mchat' }],
-        result: { status: 'succeeded', exitCode: 0, durationMs: 3 },
+        payload: { code: 'core.initiatedWork.hookRun.noActivePr' },
       },
-    ]);
+    );
+    expect(spawned).toHaveLength(1);
   });
 
-  it('H3a: a manual run records its command gates on its run operation', async () => {
-    sourceHooks.current = {
-      'pr:create': [
-        { type: 'chat', prompt: 'review', 'if-command': 'true' },
-        { type: 'chat', prompt: 'again', 'if-command': 'exit 2' },
-      ],
-    };
-    await seedPrSnapshot();
-    outcomes.push({}, { success: false, exitCode: 2, output: '' });
-    const host = manualOwner();
-    await service(host).start(
-      startParams('pr:create', 'run-mgate', manualFiring()),
-      context,
+  it('gives a command that has no pull request what set it off', async () => {
+    const triggerName = 'worktree:precommit-failure';
+    hooks.source = { [triggerName]: [command] };
+    await start(
+      [],
+      { invocation: 'automatic', operationId: 'op', pullRequest: false },
+      undefined,
+      { triggerName },
     );
-    const decidedAt: unknown = expect.any(String);
-    expect(host.finished).toEqual([
-      expect.objectContaining({
-        disposition: 'skipped',
-        gates: [
-          {
-            gate: 'commandGate',
-            decision: 'passed',
-            actionIndex: 0,
-            decidedAt,
-          },
-          {
-            gate: 'commandGate',
-            decision: 'skipped',
-            actionIndex: 1,
-            decidedAt,
-            message:
-              'Chat if-command exited with code 2 and intentionally stopped the hook.',
-          },
-        ],
-      }),
-    ]);
-  });
-
-  it('H1b: a manual workflow run asks the owner under an organization-owned run operation', async () => {
-    sourceHooks.current = {
-      'pr:create': [{ type: 'pipeline', source: 'project', id: 'ship' }],
-    };
-    await seedPrSnapshot();
-    const host = manualOwner();
-    const result = await service(host).start(
-      startParams(
-        'pr:create',
-        'run-mpipe',
-        manualFiring({ kind: 'organization', organizationId: 'org-1' }),
-      ),
-      context,
-    );
-    expect(result.result.success).toBe(true);
-    expect(spawned).toHaveLength(0);
-    expect(host.opened).toMatchObject([
-      { owner: { kind: 'organization', id: 'org-1' } },
-    ]);
-    expect(host.asked).toMatchObject([
-      { kind: 'pipeline', runOperationId: 'op-manual', actionIndex: 0 },
-    ]);
-  });
-
-  it('H1b: an owner that leaves mid-run fails a manual run typed, runs nothing in its place and ends its operation failed', async () => {
-    sourceHooks.current = {
-      'pr:create': [
-        { type: 'chat', prompt: 'review' },
-        { type: 'command', command: 'echo after' },
-      ],
-    };
-    await seedPrSnapshot();
-    const { CanopyOperationError } = await import('../../../runtime/errors');
-    const host = manualOwner([
-      new CanopyOperationError({
-        kind: 'unavailable',
-        code: 'core.initiatedWork.hookQueue.ownerUnavailable',
-        message: 'The desktop is not attached to the hook queue.',
-        retry: { kind: 'same_request', delayMs: 1_000 },
-      }),
-    ]);
-    const result = await service(host).start(
-      startParams('pr:create', 'run-mleft', manualFiring()),
-      context,
-    );
-    expect(result.result).toMatchObject({
-      success: false,
-      stopped: false,
-      output: 'The desktop is not attached to the hook queue.',
+    expect(spawned[0]?.env).toMatchObject({
+      CANOPY_WORKTREE_PRECOMMIT_FAILURE_ERROR: 'lint failed',
     });
-    expect(spawned).toHaveLength(0);
-    expect(await runMeta('run-mleft')).toMatchObject({ status: 'failed' });
-    expect(host.finished).toMatchObject([
-      { disposition: 'ran', result: { status: 'failed', exitCode: 1 } },
-    ]);
-  });
-
-  it('H1b: keeps refusing a manual chat hostActionRequired, with no operation, where the daemon cannot record or launch it (R5), and keeps command-only manual runs operation-free', async () => {
-    await seedPrSnapshot();
-    const chat = [{ type: 'chat', prompt: 'review' }];
-    const noOpenRun = owner();
-    const away = { ...manualOwner(), available: (): boolean => false };
-    const tty = {
-      ...manualOwner(),
-      available: (kind?: string): boolean => kind !== 'terminal',
-    };
-    for (const [index, [hooks, host]] of (
-      [
-        [chat, noOpenRun],
-        [chat, away],
-        [[{ type: 'command', command: 'vim', interactive: true }], tty],
-      ] as const
-    ).entries()) {
-      sourceHooks.current = { 'pr:create': [...hooks] };
-      await expect(
-        service(host).start(
-          startParams('pr:create', `run-mr5-${index}`, manualFiring()),
-          context,
-        ),
-      ).rejects.toMatchObject({
-        payload: { code: 'core.initiatedWork.hookRun.hostActionRequired' },
-      });
-    }
-    expect(spawned).toHaveLength(0);
-    expect([...away.opened, ...tty.opened]).toEqual([]);
-
-    sourceHooks.current = {
-      'pr:create': [{ type: 'command', command: 'echo c' }],
-    };
-    const commands = manualOwner();
-    await service(commands).start(
-      startParams('pr:create', 'run-mcmd', manualFiring()),
-      context,
+    expect(spawned[0]?.env).not.toHaveProperty('CANOPY_PR_NUMBER');
+    expect(await readdir(dirname(invocation('run', 'x')))).not.toContain(
+      'snapshots',
     );
-    expect(commands.opened).toEqual([]);
-    expect(await runMeta('run-mcmd')).toMatchObject({ invocation: 'manual' });
-    expect((await runMeta('run-mcmd')).operationId).toBeUndefined();
   });
 
-  it('H1b: the manual firing schema needs the saved owner and takes no operation', () => {
-    const parse = (firing: unknown): boolean =>
-      CoreHookRunStartParamsSchema.safeParse({
-        target: { kind: 'project', workspaceId, worktreeId },
-        triggerName: 'pr:create',
-        firing,
-        _meta: { idempotencyKey: 'k' },
-      }).success;
-    expect(parse(manualFiring())).toBe(true);
-    expect(parse({ invocation: 'manual' })).toBe(false);
-    expect(
-      parse({
+  it.each<[string, Firing, string, unknown]>([
+    ['automatic', automatic, 'op-auto', undefined],
+    [
+      'manual personal',
+      manual,
+      'op-manual',
+      { kind: 'system', id: 'local-desktop' },
+    ],
+    [
+      'manual organization',
+      {
         invocation: 'manual',
-        projectOwner: { kind: 'personal' },
-        operationId: 'x',
-      }),
-    ).toBe(false);
-  });
-
-  describe('CAN-9913 H2b: interactive terminal actions run on the owner', () => {
-    interface TerminalAsk {
-      readonly request: DaemonHookActionRequest;
-      readonly signal: AbortSignal;
-      readonly output: (lines: string[]) => Promise<void>;
-      readonly finish: (answer: CoreHookQueueHostAnswer | Error) => void;
-    }
-    /** A revision-3 owner whose terminals wait until the test ends them. */
-    function terminalOwner<T extends ReturnType<typeof owner>>(
-      base: T,
-    ): T & { terminals: TerminalAsk[] } {
-      const terminals: TerminalAsk[] = [];
-      return {
-        ...base,
-        terminals,
-        ask: (request, signal, onOutput) => {
-          if (request.kind !== 'terminal') return base.ask(request, signal);
-          base.asked.push(request);
-          return new Promise((resolve, reject) => {
-            terminals.push({
-              request,
-              signal,
-              output: (lines) => onOutput?.(lines) ?? Promise.resolve(),
-              finish: (answer) =>
-                answer instanceof Error ? reject(answer) : resolve(answer),
-            });
-          });
-        },
-      };
-    }
-    const exit = (
-      exitCode: number | null,
-      success = exitCode === 0,
-    ): CoreHookQueueHostAnswer => ({
-      status: 'finished',
-      result: {
-        success,
-        exitCode,
-        timedOut: false,
-        durationMs: 7,
-        output: 'raw',
+        projectOwner: { kind: 'organization', organizationId: 'org-1' },
       },
-      lines: [],
-    });
-    const waitFor = async (check: () => boolean): Promise<void> => {
-      for (let index = 0; index < 400 && !check(); index++)
-        await new Promise((resolve) => setTimeout(resolve, 5));
-      expect(check()).toBe(true);
-    };
-    const tty = { type: 'command', command: 'vim', interactive: true };
-
-    it('H2b: plain -> terminal -> workflow asks the owner once for the terminal, logs its lines in order and completes after exit, manual and automatic', async () => {
-      await seedPrSnapshot();
-      for (const manual of [false, true]) {
-        sourceHooks.current = {
-          'pr:create': [
-            { type: 'command', command: 'echo a' },
-            tty,
-            { type: 'pipeline', source: 'project', id: 'ship' },
-          ],
-        };
-        spawned.length = 0;
-        const manualHost = manual ? manualOwner() : undefined;
-        const host = terminalOwner(manualHost ?? owner());
-        const runId = manual ? 'run-tty-m' : 'run-tty-a';
-        const runs = service(host);
-        const events: string[] = [];
-        await runs.subscribeEvents({ workspaceId, worktreeId }, {
+      'op-manual',
+      { kind: 'organization', id: 'org-1' },
+    ],
+  ])(
+    'runs each action of an %s run in turn, waiting for its terminal',
+    async (_case, firing, runOperationId, owner) => {
+      const exit = Promise.withResolvers<void>();
+      let waiting = false;
+      const desktopHost = host(async ({ kind }, _signal, onOutput) => {
+        if (kind === 'terminal') {
+          await onOutput?.(['first', '']);
+          await onOutput?.(['ünï 😀']);
+          waiting = true;
+          await exit.promise;
+        }
+        return finished(0, [`launched ${kind}`]);
+      });
+      hooks.source = {
+        'pr:create': [command, terminal, workflow, review],
+      };
+      const runs = service(desktopHost);
+      const events: string[] = [];
+      const unsubscribe = await runs.subscribeEvents(
+        scope,
+        standIn({
           emit: (event: { kind: string }) => {
             events.push(event.kind);
             return { epoch: 'e', sequence: events.length };
           },
           end: () => undefined,
-        } as never);
-        let done = false;
-        const started = runs.start(
-          startParams(
-            'pr:create',
-            runId,
-            manual ? manualFiring() : firing('op-tty'),
-          ),
-          context,
-        );
-        void started.then(() => {
-          done = true;
-        });
-        await waitFor(() => host.terminals.length === 1);
-        const [terminal] = host.terminals;
-        expect(terminal.request).toEqual({
-          kind: 'terminal',
-          runOperationId: manual ? 'op-manual' : 'op-tty',
-          actionIndex: 1,
-          runId,
-          hookKey: 'project:pr:create',
-          scope: { workspaceId, worktreeId },
-          action: tty,
-        });
-        // The daemon spawns no terminal of its own.
-        expect(spawned.map(({ script }) => script)).toEqual(['echo a']);
-        await terminal.output(['first', '']);
-        await terminal.output(['ünï 😀']);
-        await new Promise((resolve) => setTimeout(resolve, 20));
-        expect(done).toBe(false);
-        terminal.finish(exit(0));
-        const result = await started;
-        expect(result.result).toMatchObject({ success: true, exitCode: 0 });
-        expect(host.asked.map(({ kind }) => kind)).toEqual([
-          'terminal',
-          'pipeline',
-        ]);
-        expect(spawned).toHaveLength(1);
-        const log = await runLog(runId);
-        const at = (text: string): number => log.indexOf(text);
-        expect(at('$ [2/3] vim')).toBeGreaterThan(at('echo a'));
-        expect(at('first')).toBeGreaterThan(at('$ [2/3] vim'));
-        expect(at('ünï 😀')).toBeGreaterThan(at('first'));
-        expect(at('[3/3]')).toBeGreaterThan(at('ünï 😀'));
-        expect(await runMeta(runId)).toMatchObject({ status: 'success' });
-        expect(events.filter((kind) => kind === 'complete')).toHaveLength(1);
-        if (manualHost)
-          expect(manualHost.finished).toEqual([
-            {
-              disposition: 'ran',
-              gates: [],
-              artifacts: [{ kind: 'runLog', id: runId }],
-              result: { status: 'succeeded', exitCode: 0, durationMs: 3 },
-            },
-          ]);
-      }
-    });
-
-    it('H2b: maps a terminal exit 0, a failing exit (2 too), a closed terminal and a failed launch, and stops later actions unless it succeeded', async () => {
-      await seedPrSnapshot();
-      const cases: Array<[CoreHookQueueHostAnswer, Record<string, unknown>]> = [
-        [exit(0), { success: true, exitCode: 0, output: 'raw' }],
-        [
-          exit(2),
-          { success: false, stopped: false, exitCode: 2, output: 'raw' },
-        ],
-        [exit(null), { success: false, stopped: true, exitCode: null }],
-        [
-          { status: 'invalidated', message: 'The hook terminal failed.' },
-          {
-            success: false,
-            stopped: false,
-            exitCode: 1,
-            output: 'The hook terminal failed.',
-          },
-        ],
-      ];
-      for (const [index, [answer, expected]] of cases.entries()) {
-        sourceHooks.current = {
-          'pr:create': [tty, { type: 'command', command: 'echo after' }],
-        };
-        spawned.length = 0;
-        const host = terminalOwner(owner());
-        const started = service(host).start(
-          startParams('pr:create', `run-out-${index}`, firing(`op-${index}`)),
-          context,
-        );
-        await waitFor(() => host.terminals.length === 1);
-        host.terminals[0].finish(answer);
-        const { result } = await started;
-        if (index === 0) {
-          // The last action's result wins.
-          expect(result).toMatchObject({ success: true, output: 'ran' });
-          expect(spawned.map(({ script }) => script)).toEqual(['echo after']);
-          continue;
-        }
-        expect(result).toMatchObject(expected);
-        expect(spawned).toEqual([]);
-        const meta = await runMeta(`run-out-${index}`);
-        expect(meta.stoppedBy).toBeUndefined();
-        expect(meta.status).toBe(index === 2 ? 'cancelled' : 'failed');
-      }
-    });
-
-    it('H2b: a daemon Stop reaches the terminal and wins over a success it races with', async () => {
-      await seedPrSnapshot();
-      sourceHooks.current = {
-        'pr:create': [tty, { type: 'command', command: 'echo after' }],
-      };
-      const host = terminalOwner(owner());
-      const runs = service(host);
-      const started = runs.start(
-        startParams('pr:create', 'run-stop', firing('op-stop')),
-        context,
-      );
-      await waitFor(() => host.terminals.length === 1);
-      const [terminal] = host.terminals;
-      expect(terminal.signal.aborted).toBe(false);
-      const stopping = runs.stop(
-        {
-          workspaceId,
-          worktreeId,
-          hookKey: 'project:pr:create',
-          _meta: { idempotencyKey: 'stop-tty' },
-        },
-        context,
-      );
-      await waitFor(() => terminal.signal.aborted);
-      terminal.finish(exit(0));
-      await stopping;
-      const { result } = await started;
-      expect(result).toMatchObject({ success: false, stopped: true });
-      expect(spawned).toEqual([]);
-      expect(await runMeta('run-stop')).toMatchObject({ status: 'cancelled' });
-
-      // Main may answer a Stop it saw first as invalidated: still cancelled.
-      const racing = service(host);
-      const again = racing.start(
-        startParams('pr:create', 'run-stop-2', firing('op-stop-2')),
-        context,
-      );
-      await waitFor(() => host.terminals.length === 2);
-      const stopped = racing.stop(
-        {
-          workspaceId,
-          worktreeId,
-          hookKey: 'project:pr:create',
-          _meta: { idempotencyKey: 'stop-tty-2' },
-        },
-        context,
-      );
-      await waitFor(() => host.terminals[1].signal.aborted);
-      host.terminals[1].finish({
-        status: 'invalidated',
-        message: 'Hook run cancelled.',
-      });
-      await stopped;
-      expect((await again).result).toMatchObject({
-        success: false,
-        stopped: true,
-        exitCode: null,
-      });
-      expect(await runMeta('run-stop-2')).toMatchObject({
-        status: 'cancelled',
-      });
-    });
-
-    it('H2b: an owner lost mid-terminal fails the run typed after its lines, and nothing runs after it', async () => {
-      await seedPrSnapshot();
-      sourceHooks.current = {
-        'pr:create': [tty, { type: 'command', command: 'echo after' }],
-      };
-      const { CanopyOperationError } = await import('../../../runtime/errors');
-      const host = terminalOwner(owner());
-      const started = service(host).start(
-        startParams('pr:create', 'run-lost', firing('op-lost')),
-        context,
-      );
-      await waitFor(() => host.terminals.length === 1);
-      await host.terminals[0].output(['partial']);
-      host.terminals[0].finish(
-        new CanopyOperationError({
-          kind: 'unavailable',
-          code: 'core.initiatedWork.hookQueue.ownerUnavailable',
-          message: 'The desktop is not attached to the hook queue.',
-          retry: { kind: 'same_request', delayMs: 1_000 },
         }),
       );
-      const { result } = await started;
-      expect(result).toMatchObject({
-        success: false,
-        stopped: false,
-        exitCode: 1,
-        output: 'The desktop is not attached to the hook queue.',
-      });
-      expect(spawned).toEqual([]);
-      const log = await runLog('run-lost');
-      expect(log.indexOf('The desktop is not attached')).toBeGreaterThan(
-        log.indexOf('partial'),
+      try {
+        const started = runs.start(params('run', firing), context);
+        try {
+          await until(() => waiting);
+          expect(await log('run')).toContain('ünï 😀');
+          expect(desktopHost.asked).toHaveLength(1);
+        } finally {
+          exit.resolve();
+        }
+        expect((await started).result).toMatchObject({
+          success: true,
+          exitCode: 0,
+        });
+      } finally {
+        unsubscribe();
+        await runs.shutdown();
+      }
+      expect(scripts()).toEqual(['echo a']);
+      expect(desktopHost.asked).toEqual(
+        [
+          ['terminal', terminal],
+          ['pipeline', workflow],
+          ['chat', review],
+        ].map(([kind, action], index) => ({
+          kind,
+          action,
+          ...(kind === 'chat' && { definitionSource: 'repo-canopy' }),
+          runOperationId,
+          actionIndex: index + 1,
+          runId: 'run',
+          hookKey: 'project:pr:create',
+          scope,
+        })),
       );
-      expect(await runMeta('run-lost')).toMatchObject({ status: 'failed' });
-    });
+      const text = await log('run');
+      const places = [
+        'echo a',
+        'vim',
+        'first',
+        'ünï 😀',
+        'Workflow action (project/ship)',
+        'launched pipeline',
+        'launched chat',
+      ].map((part) => text.indexOf(part));
+      expect(places).not.toContain(-1);
+      expect(places).toEqual([...places].sort((a, b) => a - b));
+      expect(events.filter((kind) => kind === 'complete')).toHaveLength(1);
+      expect(await meta('run')).toMatchObject({
+        operationId: runOperationId,
+        status: 'success',
+      });
+      if (!owner) return expect(desktopHost.opened).toEqual([]);
+      expect(desktopHost.opened).toMatchObject([
+        {
+          origin: { kind: 'hook', sourceId: 'project:pr:create' },
+          owner,
+          scope,
+        },
+      ]);
+      expect(desktopHost.ended).toMatchObject([
+        {
+          disposition: 'ran',
+          artifacts: [{ kind: 'runLog', id: 'run' }],
+          result: { status: 'succeeded', exitCode: 0 },
+        },
+      ]);
+    },
+  );
 
-    it('H3a: a terminal batch that cannot be written to the run log fails its ask', async () => {
-      await seedPrSnapshot();
-      sourceHooks.current = { 'pr:create': [tty] };
-      const host = terminalOwner(owner());
-      const started = service(host).start(
-        startParams('pr:create', 'run-unwritable', firing('op-unwritable')),
+  it('uses the plugins and account chosen on this computer', async () => {
+    const pluginSelections = {
+      collectionIds: ['c'],
+      skillRefs: [],
+      pluginRefs: [],
+    };
+    hooks.local = {
+      'pr:create': [
+        {
+          ...review,
+          pluginSelections,
+          localPluginSelectionOverlay: true,
+          localPluginSelectionOverlayKey: 'chat:review',
+        },
+        {
+          ...review,
+          executionContext: 'personal',
+          localExecutionContextOverlay: true,
+        },
+      ],
+    };
+    const desktopHost = host();
+    await start([command, review], automatic, desktopHost);
+    expect(desktopHost.asked).toMatchObject([
+      {
+        actionIndex: 1,
+        action: { ...review, pluginSelections, executionContext: 'personal' },
+      },
+    ]);
+  });
+
+  const bigGate = `exit 2 # ${'x'.repeat(40_000)}`;
+  it.each([
+    ['passes', 'true', 0, true, undefined],
+    [
+      'says to skip',
+      'exit 2',
+      2,
+      false,
+      {
+        decision: 'skipped',
+        message:
+          'Chat if-command exited with code 2 and intentionally stopped the hook.',
+      },
+    ],
+    [
+      'fails',
+      'exit 1',
+      1,
+      false,
+      {
+        decision: 'failed',
+        message: 'Chat if-command failed with exit code 1.',
+      },
+    ],
+    ['is too long to send', bigGate, 2, false, { decision: 'skipped' }],
+  ] as const)(
+    'runs a chat only when its if-command allows it: %s',
+    async (_case, gate, exitCode, success, stop) => {
+      const actions = [
+        command,
+        { ...review, 'if-command': gate },
+        { type: 'command', command: 'echo after' },
+      ];
+      const gated = { success, exitCode, output: '' };
+      const desktopHost = host();
+      outcomes.push({}, gated);
+      const run = await start(actions, automatic, desktopHost, {
+        gateOutcome: true,
+      });
+      expect(run.gate).toEqual(
+        stop && expect.objectContaining({ ...stop, actionIndex: 1 }),
+      );
+      expect(run.result).toMatchObject({
+        success,
+        exitCode,
+        stopped: exitCode === 2,
+      });
+      expect(desktopHost.asked).toHaveLength(success ? 1 : 0);
+      expect(scripts()).toEqual([
+        'echo a',
+        gate,
+        ...(success ? ['echo after'] : []),
+      ]);
+      if (exitCode === 2)
+        expect(await meta('run')).toMatchObject({ stoppedBy: 'commandGate' });
+
+      outcomes.push({}, gated);
+      const again = await start(actions, manual, desktopHost, {
+        runId: 'again',
+      });
+      expect(again).not.toHaveProperty('gate');
+      expect(desktopHost.ended).toMatchObject([
+        {
+          disposition: exitCode === 2 ? 'skipped' : 'ran',
+          gates: [
+            {
+              gate: 'commandGate',
+              actionIndex: 1,
+              ...(stop ?? { decision: 'passed' }),
+            },
+          ],
+        },
+      ]);
+    },
+  );
+
+  it('names a chat too large to send by its digest', async () => {
+    const big = { ...review, prompt: 'x'.repeat(40_000), 'if-command': 'true' };
+    const desktopHost = host();
+    await start([big], automatic, desktopHost);
+    expect(scripts()).toEqual(['true']);
+    const { actionDigest } = planHookAction(big);
+    expect(actionDigest).toMatch(/^[0-9a-f]{64}$/);
+    expect(desktopHost.asked).toMatchObject([{ actionDigest }]);
+    expect(desktopHost.asked[0]?.action).toEqual({
+      type: 'chat',
+      'if-command': 'true',
+    });
+  });
+
+  it.each<[string, CoreHookQueueHostAnswer | Error, object, string]>([
+    [
+      'the desktop left',
+      left,
+      { stopped: false, exitCode: 1, output: left.message },
+      'failed',
+    ],
+    [
+      'the desktop could not run it',
+      { status: 'invalidated', message: 'Not running here.' },
+      { stopped: false, exitCode: 1, output: 'Not running here.' },
+      'failed',
+    ],
+    [
+      'it failed',
+      finished(2),
+      { stopped: false, exitCode: 2, output: 'raw' },
+      'failed',
+    ],
+    [
+      'its terminal was closed',
+      finished(null),
+      { stopped: true, exitCode: null },
+      'cancelled',
+    ],
+  ])(
+    'runs nothing after an action when %s',
+    async (_case, answer, expected, status) => {
+      const desktopHost = host(async (_request, _signal, onOutput) => {
+        await onOutput?.(['partial']);
+        if (answer instanceof Error) throw answer;
+        return answer;
+      });
+      const { result } = await start(
+        [terminal, { type: 'command', command: 'echo after' }],
+        manual,
+        desktopHost,
+      );
+      expect(result).toMatchObject({ success: false, ...expected });
+      expect(spawned).toEqual([]);
+      expect(await log('run')).toContain('partial');
+      expect(await meta('run')).toMatchObject({ status });
+      expect(await meta('run')).not.toHaveProperty('stoppedBy');
+      expect(desktopHost.ended).toHaveLength(1);
+      expect(JSON.stringify(desktopHost.ended)).not.toContain('succeeded');
+    },
+  );
+
+  it('refuses before running anything when a needed desktop is not there', async () => {
+    const away = { ...host(), available: (): boolean => false };
+    const noTerminal = {
+      ...host(),
+      available: (kind?: string): boolean => kind !== 'terminal',
+    };
+    const cannotRecord = { ...host(), openRun: undefined };
+    const cases: [object, Firing, DaemonHookHostActions?][] = [
+      [review, automatic],
+      [review, automatic, away],
+      [review, manual, away],
+      [review, manual, cannotRecord],
+      [workflow, undefined, host()],
+      [terminal, automatic, noTerminal],
+      [terminal, manual, noTerminal],
+    ];
+    for (const [action, firing, desktopHost] of cases)
+      await refused(start([command, action], firing, desktopHost), {
+        payload: { code: 'core.initiatedWork.hookRun.hostActionRequired' },
+      });
+    await refused(log('run'), { code: 'ENOENT' });
+    expect([...spawned, ...away.opened, ...noTerminal.opened]).toEqual([]);
+  });
+
+  it('runs commands by hand without recording an operation', async () => {
+    const desktopHost = host();
+    for (const [runId, firing] of [
+      ['new', manual],
+      ['old', undefined],
+    ] as const) {
+      await start([command], firing, desktopHost, { runId });
+      expect(await meta(runId)).toMatchObject({ invocation: 'manual' });
+      expect(await meta(runId)).not.toHaveProperty('operationId');
+    }
+    expect(desktopHost.opened).toEqual([]);
+  });
+
+  it('stops a terminal, even one that finishes at the same moment', async () => {
+    const aborted: boolean[] = [];
+    const desktopHost = host(
+      (_request, stop) =>
+        new Promise((resolve) => {
+          aborted.push(stop.aborted);
+          stop.addEventListener('abort', () => resolve(finished(0)));
+        }),
+    );
+    hooks.source = {
+      'pr:create': [terminal, { type: 'command', command: 'echo after' }],
+    };
+    const runs = service(desktopHost);
+    const started = runs.start(params('run', automatic), context);
+    try {
+      await until(() => aborted.length === 1);
+      expect(aborted).toEqual([false]);
+      await runs.stop(
+        {
+          ...scope,
+          hookKey: 'project:pr:create',
+          _meta: { idempotencyKey: 'stop' },
+        },
         context,
       );
-      await waitFor(() => host.terminals.length === 1);
-      expect(host.asked[0]?.action).toEqual(tty);
-      const logPath = join(
-        worktreeDataDir(),
-        'hook-invocations',
-        'run-unwritable',
-        'output.log',
+      expect((await started).result).toMatchObject({
+        success: false,
+        stopped: true,
+      });
+    } finally {
+      await runs.shutdown();
+    }
+    expect(spawned).toEqual([]);
+    expect(await meta('run')).toMatchObject({ status: 'cancelled' });
+  });
+
+  it('tells the desktop when terminal output cannot be logged', async () => {
+    let written: PromiseSettledResult<void> | undefined;
+    const desktopHost = host(
+      async (_request, _signal, onOutput): Promise<CoreHookQueueHostAnswer> => {
+        await rm(invocation('run', 'output.log'), { force: true });
+        await mkdir(invocation('run', 'output.log'));
+        if (!onOutput) throw new Error('Expected a terminal output sink');
+        [written] = await Promise.allSettled([onOutput(['lost'])]);
+        return finished(0);
+      },
+    );
+    await start([terminal], automatic, desktopHost);
+    const message: unknown = expect.stringMatching(/./);
+    expect(written).toMatchObject({ status: 'rejected', reason: { message } });
+  });
+
+  describe('started by the background service itself', () => {
+    type Ports = {
+      -readonly [
+        Port in keyof DaemonHookStartsPorts
+      ]: DaemonHookStartsPorts[Port];
+    };
+    const fixHook = 'pr:merged';
+    const environment = (
+      childEnvironment: Record<string, string> = {},
+    ): Promise<DaemonHookEnvironment> => Promise.resolve({ childEnvironment });
+    const readable = <T>(value: T): (() => Promise<T>) => {
+      return () => Promise.resolve(value);
+    };
+    const unreadable = (): Promise<never> => Promise.reject(new Error('EIO'));
+    let operations: OperationService;
+    let runs: DaemonHookRunsService;
+    let starts: DaemonHookStarts;
+    let ports: Ports;
+    let heldReads: number;
+    let held: boolean;
+    let app: { attached: boolean; serves: boolean; tell: Set<() => void> };
+    let announced: string[];
+
+    function boot(): void {
+      operations = new OperationService({
+        openLedger: (): OperationLedger =>
+          OperationLedger.open(join(dir, 'ledger.sqlite')),
+      });
+      runs = service();
+      starts = createDaemonHookStarts({
+        operations,
+        runs,
+        app: {
+          attached: () => app.attached,
+          servesHookStarts: () => app.attached && app.serves,
+          onAttached: (listener) => {
+            app.tell.add(listener);
+            return (): void => void app.tell.delete(listener);
+          },
+          runStarted: ({ runOperationId }) => {
+            announced.push(runOperationId);
+            return (): void => undefined;
+          },
+        },
+        ports: {
+          localAuthorityId: 'local',
+          appGone: () => ports.appGone(),
+          held: (...args) => ports.held(...args),
+          pausedHookKeys: (...args) => ports.pausedHookKeys(...args),
+          projectOwner: (...args) => ports.projectOwner(...args),
+          actions: (...args) => ports.actions(...args),
+          settlePullRequest: (...args) => ports.settlePullRequest(...args),
+          trackedPullRequest: (...args) => ports.trackedPullRequest(...args),
+          childEnvironment: (...args) => ports.childEnvironment(...args),
+          timeoutSeconds: () => ports.timeoutSeconds(),
+        },
+        onError: () => undefined,
+        retry: { initialMs: 5, maxMs: 10, totalMs: 300 },
+      });
+    }
+    const occurrence = (
+      triggerName = 'pr:create',
+    ): Parameters<DaemonHookStarts['firing']['acceptOccurrence']>[0] => ({
+      ...scope,
+      head: { source: 'github.pr', subject: triggerName, value: 'h1' },
+      firings: [
+        {
+          hook: {
+            hookKey: `project:${triggerName}`,
+            triggerName,
+            target: 'project',
+          },
+          occurrenceKey: `github:acme/app#7:${triggerName}:1`,
+          pullRequest: { repository: 'acme/app', number: 7 },
+        },
+      ],
+    });
+    const fire = async (triggerName?: string): Promise<string> => {
+      const [taken] = await starts.firing.acceptOccurrence(
+        occurrence(triggerName),
       );
-      await rm(logPath, { force: true });
-      await mkdir(logPath);
-      await expect(host.terminals[0].output(['lost'])).rejects.toThrow();
-      host.terminals[0].finish(exit(0));
-      await started;
+      if (taken.status === 'accepted') return taken.operationId;
+      if (taken.status === 'duplicate') return taken.operation.operationId;
+      throw new Error('The occurrence was used for another hook.');
+    };
+    const ended = (id: string): Promise<OperationRecord> =>
+      operations.waitForTerminal(id);
+    const stopService = async (): Promise<void> => {
+      await starts.shutdown();
+      await runs.shutdown();
+      operations.close();
+    };
+    const crash = (): Promise<void> => {
+      operations.close();
+      return Promise.resolve();
+    };
+    const comeBack = async (): Promise<void> => {
+      held = false;
+      endings.length = 0;
+      boot();
+      await starts.recover();
+    };
+    async function behindAnother(): Promise<[string, () => void]> {
+      const first = Promise.withResolvers<void>();
+      endings.push(first.promise);
+      await fire();
+      await until(() => spawned.length === 1);
+      const { actions } = ports;
+      let prepared = false;
+      ports.actions = (...args): ReturnType<Ports['actions']> => {
+        prepared = true;
+        return actions(...args);
+      };
+      const id = await fire(fixHook);
+      await until(() => prepared);
+      await settle();
+      return [id, first.resolve];
+    }
+    async function behindSplit(): Promise<[string, () => void]> {
+      let reads = 0;
+      const { trackedPullRequest } = ports;
+      ports.trackedPullRequest = (
+        ...args
+      ): ReturnType<Ports['trackedPullRequest']> => {
+        held ||= ++reads === 2;
+        return trackedPullRequest(...args);
+      };
+      const id = await fire(fixHook);
+      await until(() => held);
+      heldReads = 0;
+      await until(() => heldReads > 2);
+      return [
+        id,
+        (): void => {
+          held = false;
+        },
+      ];
+    }
+
+    beforeEach(() => {
+      hooks.source = {
+        'pr:create': [{ type: 'command', command: 'echo created' }],
+        [fixHook]: [{ type: 'command', command: 'echo merged' }],
+      };
+      held = false;
+      heldReads = 0;
+      announced = [];
+      app = { attached: false, serves: true, tell: new Set() };
+      ports = {
+        localAuthorityId: 'local',
+        appGone: readable(true),
+        held: (): Promise<boolean> => {
+          heldReads += 1;
+          return Promise.resolve(held);
+        },
+        pausedHookKeys: readable(new Set<string>()),
+        projectOwner: readable({ kind: 'personal' }),
+        actions: readable([{ type: 'command', needsApp: false }]),
+        settlePullRequest: (): Promise<void> => Promise.resolve(),
+        trackedPullRequest: readable({ repository: 'Acme/App', number: 7 }),
+        childEnvironment:
+          (): Promise<DaemonHookRunsModule.DaemonHookEnvironment> =>
+            environment(),
+        timeoutSeconds: readable(60),
+      };
+      boot();
+    });
+    afterEach(async () => {
+      await starts.shutdown();
+      await runs.shutdown();
+      operations.close();
+    });
+
+    it('runs once, however often it fires, and is on record', async () => {
+      const id = await fire();
+      expect(await ended(id)).toMatchObject({
+        status: 'completed',
+        outcome: { disposition: 'ran', artifacts: [{ kind: 'runLog' }] },
+      });
+      expect(await fire()).toBe(id);
+      await stopService();
+      await comeBack();
+      expect(await fire()).toBe(id);
+      await settle();
+      expect(scripts()).toEqual(['echo created']);
+      expect(announced).toEqual([id]);
+    });
+
+    it.each([true, false])(
+      'runs once when the desktop app and the service both see what sets it off (app first: %s)',
+      async (appFirst) => {
+        const appFiring = new HookFiring({
+          engine: new InitiatedWorkEngine({ operations }),
+          host: {
+            pausedHookKeys: readable(new Set<string>()),
+            assertNotSplitLocked: (): undefined => undefined,
+            assertStartAllowed: (): undefined => undefined,
+            projectOwner: readable({ kind: 'personal' }),
+            localAuthorityId: 'local',
+          },
+        });
+        const [first, second] = appFirst
+          ? [appFiring, starts.firing]
+          : [starts.firing, appFiring];
+        const [taken] = await first.acceptOccurrence(occurrence());
+        const [again] = await second.acceptOccurrence(occurrence());
+        expect(taken.status).toBe('accepted');
+        expect(again).toMatchObject({
+          status: 'duplicate',
+          operation: {
+            operationId: taken.status === 'accepted' && taken.operationId,
+          },
+        });
+      },
+    );
+
+    const paused = readable(new Set([`project:${fixHook}`]));
+    const noAccess = 'Project access could not be confirmed.';
+    const skippedBy = (gate: string, message: unknown): object => {
+      const gates: unknown = expect.arrayContaining([
+        expect.objectContaining({ gate, decision: 'skipped', message }),
+      ]);
+      return {
+        status: 'completed',
+        outcome: { disposition: 'skipped', gates },
+      };
+    };
+    const once = <T>(value: () => Promise<T>): (() => Promise<T>) => {
+      let failed = false;
+      return () => {
+        if (failed) return value();
+        failed = true;
+        return unreadable();
+      };
+    };
+    it.each<[string, () => Partial<Ports>, object, boolean]>([
+      [
+        'it is paused',
+        (): Partial<Ports> => ({ pausedHookKeys: paused }),
+        skippedBy('pause', containing('paused')),
+        false,
+      ],
+      [
+        'the paused hooks cannot be read',
+        (): Partial<Ports> => ({ pausedHookKeys: unreadable }),
+        skippedBy('pause', containing('could not be read')),
+        false,
+      ],
+      [
+        'project access was lost',
+        (): Partial<Ports> => ({
+          childEnvironment: () =>
+            Promise.reject(
+              new CanopyOperationError({
+                kind: 'permission_denied',
+                message: noAccess,
+                retry: { kind: 'never' },
+              }),
+            ),
+        }),
+        skippedBy('owner', noAccess),
+        false,
+      ],
+      [
+        'the worktree tracks another pull request',
+        (): Partial<Ports> => ({
+          trackedPullRequest: readable({ repository: 'acme/app', number: 8 }),
+        }),
+        skippedBy('activePr', containing('another pull request')),
+        false,
+      ],
+      [
+        'the environment changed',
+        (): Partial<Ports> => ({
+          childEnvironment: () => environment({ TOKEN: 'new' }),
+        }),
+        { status: 'completed', outcome: { disposition: 'ran' } },
+        true,
+      ],
+      [
+        'its environment cannot be read for a moment',
+        (): Partial<Ports> => ({
+          childEnvironment: once(() => environment({ TOKEN: 'new' })),
+        }),
+        { status: 'completed', outcome: { disposition: 'ran' } },
+        true,
+      ],
+      [
+        'its environment stays unreadable',
+        (): Partial<Ports> => ({ childEnvironment: unreadable }),
+        { status: 'failed' },
+        false,
+      ],
+      [
+        'it is paused while its environment is read again',
+        (): Partial<Ports> => ({
+          childEnvironment: once(() => {
+            return environment();
+          }),
+          trackedPullRequest: () => {
+            ports.pausedHookKeys = paused;
+            return Promise.resolve({ repository: 'acme/app', number: 7 });
+          },
+        }),
+        skippedBy('pause', containing('paused')),
+        false,
+      ],
+    ])(
+      'checks again right before a waiting hook runs: %s',
+      async (_case, change, outcome, runsIt) => {
+        const [id, release] = await behindAnother();
+        Object.assign(ports, change());
+        release();
+        expect(await ended(id)).toMatchObject(outcome);
+        expect(scripts()).toEqual(
+          runsIt ? ['echo created', 'echo merged'] : ['echo created'],
+        );
+        if (runsIt) expect(spawned[1]?.env).toMatchObject({ TOKEN: 'new' });
+      },
+    );
+
+    it('runs after its time limit could not be read for a moment', async () => {
+      ports.timeoutSeconds = once(readable(60));
+      expect(await ended(await fire())).toMatchObject({ status: 'completed' });
+      expect(scripts()).toEqual(['echo created']);
+    });
+
+    it('does not run for another pull request than the one it fired for', async () => {
+      ports.trackedPullRequest = readable({
+        repository: 'acme/other',
+        number: 7,
+      });
+      expect(await ended(await fire())).toMatchObject({ status: 'failed' });
+      expect(spawned).toEqual([]);
+    });
+
+    it('waits while a Split PR holds the worktree, also one that starts during its checks', async () => {
+      held = true;
+      const first = await fire();
+      await until(() => heldReads > 2);
+      expect(spawned).toEqual([]);
+      held = false;
+      expect(await ended(first)).toMatchObject({ status: 'completed' });
+      const [second, release] = await behindSplit();
+      expect(scripts()).toEqual(['echo created']);
+      release();
+      expect(await ended(second)).toMatchObject({
+        status: 'completed',
+        outcome: { disposition: 'ran' },
+      });
+      expect(scripts()).toEqual(['echo created', 'echo merged']);
+    });
+
+    it.each<[string, () => void]>([
+      [
+        'is open and starts hooks itself',
+        (): void => {
+          Object.assign(app, { attached: true, serves: false });
+        },
+      ],
+      [
+        'runs but has not connected',
+        (): void => {
+          ports.appGone = readable(false);
+        },
+      ],
+      [
+        'cannot be looked for',
+        (): void => {
+          ports.appGone = unreadable;
+        },
+      ],
+      [
+        'opens at that moment and starts hooks itself',
+        (): void => {
+          ports.projectOwner = (): ReturnType<Ports['projectOwner']> => {
+            Object.assign(app, { attached: true, serves: false });
+            return Promise.resolve({ kind: 'personal' });
+          };
+        },
+      ],
+    ])('is left to a desktop app that %s', async (_case, arrange) => {
+      arrange();
+      await expect(fire()).rejects.toThrow('The desktop app starts the hooks');
+      expect(await operations.sourceHead('github.pr', 'pr:create')).toBeNull();
+      expect((await operations.list({ limit: 10 })).items).toEqual([]);
+      expect(spawned).toEqual([]);
+    });
+
+    it('waits for a desktop app when it starts a chat', async () => {
+      ports.actions = readable([{ type: 'chat', needsApp: true }]);
+      const id = await fire();
+      await until(() => app.tell.size > 0);
+      await settle();
+      expect(spawned).toEqual([]);
+      app.attached = true;
+      for (const tell of app.tell) tell();
+      expect(await ended(id)).toMatchObject({ status: 'completed' });
+      expect(spawned).toHaveLength(1);
+    });
+
+    it.each([
+      ['another hook', 'stops', behindAnother, stopService],
+      ['another hook', 'crashes', behindAnother, crash],
+      ['a Split PR', 'stops', behindSplit, stopService],
+      ['a Split PR', 'crashes', behindSplit, crash],
+    ] as const)(
+      'runs once after a restart when it waited for %s and the service %s',
+      async (_what, _how, wait, end) => {
+        const [id] = await wait();
+        expect(await operations.get(id)).toMatchObject({ status: 'queued' });
+        await end();
+        await comeBack();
+        expect(await ended(id)).toMatchObject({
+          status: 'completed',
+          outcome: { disposition: 'ran' },
+        });
+        await stopService();
+        await comeBack();
+        expect(await fire(fixHook)).toBe(id);
+        await settle();
+        expect(scripts().filter((script) => script === 'echo merged')).toEqual([
+          'echo merged',
+        ]);
+      },
+    );
+
+    it.each([
+      ['stops', stopService, 'cancelled'],
+      ['crashes', crash, 'failed'],
+    ] as const)(
+      'never runs again when it was running as the service %s',
+      async (_how, end, status) => {
+        endings.push(new Promise(() => undefined));
+        const id = await fire();
+        await until(() => spawned.length === 1);
+        expect(await operations.get(id)).toMatchObject({ status: 'running' });
+        const before = runs;
+        await end();
+        await comeBack();
+        expect(await ended(id)).toMatchObject({ status });
+        await settle();
+        expect(scripts()).toEqual(['echo created']);
+        await before.shutdown();
+      },
+    );
+
+    it('keeps running when a new desktop app takes over', async () => {
+      const finish = Promise.withResolvers<void>();
+      endings.push(finish.promise);
+      const id = await fire();
+      await until(() => spawned.length === 1);
+      await operations.registerOwnerDomains(
+        [
+          {
+            domain: 'core.initiatedWork',
+            kinds: [CORE_INITIATED_WORK_RUN_KIND],
+            restartClass: 'resumable',
+          },
+        ],
+        { ownerRun: 'app-2' },
+      );
+      await operations.whenReconciled();
+      expect(await operations.get(id)).toMatchObject({ status: 'running' });
+      finish.resolve();
+      expect(await ended(id)).toMatchObject({ status: 'completed' });
+      expect(spawned).toHaveLength(1);
+    });
+
+    it('stops for good, running or waiting, when a person stops it', async () => {
+      const [waiting] = await behindAnother();
+      const stop = (hookKey?: string): Promise<void> =>
+        starts.cancel({
+          ...scope,
+          ...(hookKey && { hookKey }),
+          _meta: { idempotencyKey: `stop-${hookKey}` },
+        });
+      await stop(`project:${fixHook}`);
+      expect(await ended(waiting)).toMatchObject({ status: 'cancelled' });
+      const running = await fire();
+      expect(await operations.get(running)).toMatchObject({
+        status: 'running',
+      });
+      expect(starts.hasRuns(workspaceId, worktreeId)).toBe(true);
+      await stop();
+      expect(await ended(running)).toMatchObject({ status: 'cancelled' });
+      await until(() => !starts.hasRuns(workspaceId, worktreeId));
+      await stopService();
+      await comeBack();
+      expect(await fire(fixHook)).toBe(waiting);
+      await settle();
+      expect(await operations.get(waiting)).toMatchObject({
+        status: 'cancelled',
+      });
+      expect(scripts()).toEqual(['echo created']);
     });
   });
 
-  it('keeps a manual run manual, with no operation', async () => {
-    await seedPrSnapshot();
-    await service().start(startParams('pr:create', 'run-manual'), context);
-    const meta = await runMeta('run-manual');
-    expect(meta.invocation).toBe('manual');
-    expect(meta.operationId).toBeUndefined();
-  });
-
-  it('rejects an unknown firing invocation at the schema', () => {
+  it('accepts a manual run only with its project owner and no operation', () => {
+    const accepts = (firing: object): boolean =>
+      CoreHookRunStartParamsSchema.safeParse({ ...params('run'), firing })
+        .success;
+    expect(accepts({ ...manual })).toBe(true);
+    expect(accepts({ invocation: 'manual' })).toBe(false);
+    expect(accepts({ ...manual, operationId: 'x' })).toBe(false);
     expect(
-      CoreHookRunStartParamsSchema.safeParse({
-        target: { kind: 'project', workspaceId, worktreeId },
-        triggerName: 'pr:create',
-        firing: { invocation: 'manual', operationId: 'x', pullRequest: true },
-        _meta: { idempotencyKey: 'k' },
-      }).success,
+      accepts({ invocation: 'manual', operationId: 'x', pullRequest: true }),
     ).toBe(false);
   });
 });
 
-describe('WatcherStore (CAN-9910 advwatch S2)', () => {
-  let root: string;
-  const signal = new AbortController().signal;
-  const flushDirectory = (): Promise<void> => Promise.resolve();
-
-  beforeEach(async () => {
-    root = await mkdtemp(join(tmpdir(), 'canopy-watcher-store-'));
+it('keeps a one-time schedule and a usage-limit wait for the app when they come due while it is closed', async () => {
+  const at = '2026-12-25T09:00:00.000Z';
+  const saved = (id: string, fields: object): object => ({
+    version: 1,
+    id,
+    name: id,
+    enabled: true,
+    action: { type: 'worktree_pipeline', pipelineId: 'report' },
+    nextRunAt: at,
+    createdAt: at,
+    updatedAt: at,
+    failureCount: 0,
+    schedule: { kind: 'cron', expression: '0 * * * *', timezone: 'local' },
+    ...fields,
   });
-
-  afterEach(async () => {
-    await rm(root, { recursive: true, force: true });
-  });
-
-  it('commits paired + promoted writes atomically and survives restart', async () => {
-    const store = new WatcherStore({
-      dataRoot: root,
-      platform: 'linux',
-      flushDirectory,
-    });
-    const initial = await store.read('both', signal);
-    expect(initial).toEqual({
-      legacy: { revision: null, raw: null },
-      canonical: { revision: null, rows: [] },
-    });
-
-    const committed = await store.commit(
-      {
-        expectedCanonicalRevision: null,
-        expectedLegacyRevision: null,
-        canonicalRows: [
-          { id: 'c1', chatWatcherBatch: { state: 'staged', batchId: 'b1' } },
-        ],
-        legacy: {
-          version: 1,
-          updatedAt: '2026-12-18T16:00:00.000Z',
-          watchers: [{ id: 'l1', chatWatcherBatchId: 'b1' }],
-        },
-        promotedCanonicalRows: [{ id: 'c1' }],
-      },
-      signal,
-    );
-    expect(committed.legacyRevision).toMatch(/^[a-f0-9]{64}$/);
-    expect(committed.canonicalRevision).toMatch(/^[a-f0-9]{64}$/);
-    expect(committed.legacyRaw).toContain('"l1"');
-
-    // Fresh instance simulates daemon restart.
-    const restarted = new WatcherStore({
-      dataRoot: root,
-      platform: 'linux',
-      flushDirectory,
-    });
-    const afterRestart = await restarted.read('both', signal);
-    expect(afterRestart.legacy?.revision).toBe(committed.legacyRevision);
-    expect(afterRestart.canonical?.revision).toBe(committed.canonicalRevision);
-    expect(afterRestart.canonical?.rows).toEqual([{ id: 'c1' }]);
-    expect(JSON.parse(afterRestart.legacy?.raw ?? '{}')).toMatchObject({
+  const kept = [
+    saved('once', {
+      schedule: { kind: 'one_time', runAt: at, timezone: 'local' },
+    }),
+    saved('waiting', {
+      usageLimitWait: { provider: 'claude', scheduledFor: at, since: at },
+    }),
+  ];
+  await writeFile(
+    join(dir, 'automations.json'),
+    JSON.stringify({
       version: 1,
-      watchers: [{ id: 'l1', chatWatcherBatchId: 'b1' }],
+      activities: [...kept, saved('hourly', {})],
+      recentRuns: [],
+    }),
+  );
+  const store = new AutomationStore(
+    dir,
+    () => Promise.resolve('flushed'),
+    false,
+  );
+  let open = false;
+  let opened = (): void => undefined;
+  let passes = 0;
+  const asked: string[] = [];
+  const scheduler = new AutomationScheduler(
+    store,
+    {
+      presence: (): 'attached' | 'detached' => (open ? 'attached' : 'detached'),
+      onPresenceChange: (listener): (() => void) => {
+        opened = listener;
+        return (): void => undefined;
+      },
+      execute: ({
+        activityIds,
+      }): ReturnType<AutomationSchedulerHost['execute']> => {
+        asked.push(...activityIds);
+        return Promise.resolve({ status: 'done', unconfirmed: [] });
+      },
+    },
+    {
+      now: (): number => Date.parse(at) + 300_000,
+      graceMs: 0,
+      setTimer: (): (() => void) => {
+        passes += 1;
+        return (): void => undefined;
+      },
+      unattended: {
+        runDue: (): Promise<'unowned'> => Promise.resolve('unowned'),
+        settle: (): Promise<void> => Promise.resolve(),
+      },
+    },
+  );
+  try {
+    scheduler.start();
+    await until(() => passes === 1);
+    const { state } = await store.get(signal);
+    expect(state?.activities.slice(0, 2)).toEqual(kept);
+    expect(state?.recentRuns).toMatchObject([
+      {
+        activityId: 'hourly',
+        scheduledFor: at,
+        status: 'skipped',
+        skipReason: 'host_unavailable',
+      },
+    ]);
+    open = true;
+    opened();
+    await until(() => passes === 2);
+    expect(asked).toEqual(['once', 'waiting']);
+  } finally {
+    scheduler.stop();
+  }
+});
+
+describe('watchers', () => {
+  type Rows = CanopyJsonValue[];
+  interface Change {
+    canonical?: Rows;
+    legacy?: Rows;
+    promoted?: Rows;
+    fences?: WatcherStoreBotFence[];
+    token?: string;
+  }
+  const updatedAt = '2026-12-18T16:00:00.000Z';
+  const code = (name: string): object => ({
+    payload: { code: containing(name) },
+  });
+  const base = (): WatcherStoreOptions => ({
+    dataRoot: dir,
+    platform: 'linux',
+    flushDirectory: () => Promise.resolve(),
+  });
+  const open = (options: Partial<WatcherStoreOptions> = {}): WatcherStore =>
+    new WatcherStore({ ...base(), ...options });
+  const commit = async (
+    store: WatcherStore,
+    { canonical, legacy, promoted, fences, token }: Change,
+    stop = signal,
+    revisions: object = {},
+  ): ReturnType<WatcherStore['commit']> => {
+    const now = await store.read('both', signal);
+    return store.commit(
+      {
+        expectedCanonicalRevision: now.canonical?.revision ?? null,
+        expectedLegacyRevision: now.legacy?.revision ?? null,
+        ...(canonical && { canonicalRows: canonical }),
+        ...(legacy && {
+          legacy: { version: 1 as const, updatedAt, watchers: legacy },
+        }),
+        ...(promoted && { promotedCanonicalRows: promoted }),
+        ...(fences && {
+          canonicalBotFences: fences,
+          legacyBotFences: legacy && fences,
+        }),
+        ...(token && { admissionToken: token }),
+        ...revisions,
+      },
+      stop,
+    );
+  };
+  const disk = async (): Promise<string[][]> =>
+    Promise.all(
+      (await readdir(dir))
+        .sort()
+        .map(async (name) => [name, await readFile(join(dir, name), 'utf8')]),
+    );
+  const staged = (id: string): CanopyJsonValue => ({
+    id,
+    chatWatcherBatch: { state: 'staged', batchId: 'b1' },
+  });
+  const witness = { id: 'l2', chatWatcherBatchId: 'b1' };
+  const receipt = (id: string, releasedAt?: string): CanopyJsonValue => ({
+    kind: 'chat_delivery_authority',
+    watcher: { id, chatDeliveryId: `delivery-${id}` },
+    ...(releasedAt && { released: true, releasedAt }),
+  });
+  const recent = (): string => new Date().toISOString();
+  const fence = (revision = 1): WatcherStoreBotFence => ({
+    rowId: 'c2',
+    botId: 'bot--alpha',
+    primary: { chatId: 'chat-primary', revision },
+  });
+  const admitted = (): Promise<{ outcome: 'admitted' }> =>
+    Promise.resolve({ outcome: 'admitted' });
+  const busyOnce = (): WatcherStoreOptions['rename'] => {
+    let attempts = 0;
+    return async (from, to) => {
+      if (attempts++ === 0)
+        throw Object.assign(new Error('busy'), { code: 'EBUSY' });
+      await rename(from, to);
+    };
+  };
+
+  it('saves both lists together and keeps them over a restart, without staging marks', async () => {
+    const store = open({
+      platform: 'win32',
+      rename: busyOnce(),
+      sleep: () => Promise.resolve(),
+    });
+    const old = new Date(Date.now() - 8 * 24 * 60 * 60 * 1000).toISOString();
+    const releasedAt = recent();
+    const saved = await commit(store, {
+      canonical: [
+        receipt('old', old),
+        receipt('sent'),
+        receipt('kept', releasedAt),
+        staged('c2'),
+        {
+          id: 'abandoned',
+          chatWatcherBatch: { state: 'staged', batchId: 'x' },
+        },
+      ],
+      legacy: [witness],
+      promoted: [
+        receipt('sent', releasedAt),
+        receipt('kept', releasedAt),
+        { id: 'c2' },
+      ],
+    });
+    const { legacy, canonical } = await open().read('both', signal);
+    expect(canonical).toEqual({
+      revision: saved.canonicalRevision,
+      rows: [
+        receipt('sent', releasedAt),
+        receipt('kept', releasedAt),
+        { id: 'c2' },
+      ],
+    });
+    expect(legacy).toEqual({
+      revision: saved.legacyRevision,
+      raw: saved.legacyRaw,
+    });
+    expect(JSON.parse(saved.legacyRaw ?? '')).toMatchObject({
+      version: 1,
+      watchers: [witness],
     });
   });
 
-  it('sends only the files that changed since the revisions the caller holds (CAN-11204)', async () => {
-    const store = new WatcherStore({
-      dataRoot: root,
-      platform: 'linux',
-      flushDirectory,
-    });
-    const first = await store.commit(
+  let botRevision: number;
+  const stop = new AbortController();
+  const both: Change = { canonical: [{ id: 'c2' }], legacy: [{ id: 'l2' }] };
+  const promoting = (row: CanopyJsonValue): Change => ({
+    canonical: [row, { id: 'c2' }],
+    legacy: [{ id: 'l2' }],
+    promoted: [{ id: 'c2' }],
+  });
+  const big = 'x'.repeat(9 * 1024 * 1024);
+  const unreadable: Partial<WatcherStoreOptions> = {
+    withBotFenceLock: (_fences, run) =>
+      run({ status: 'unavailable', message: 'Unreadable.' }),
+  };
+  it.each<[string, Change, object, Partial<WatcherStoreOptions>?, object?]>([
+    [
+      'the watchers changed since they were read',
+      both,
+      code('revisionChanged'),
+      {},
+      { expectedLegacyRevision: null },
+    ],
+    [
+      'the chat watchers changed since they were read',
+      both,
+      code('revisionChanged'),
+      {},
+      { expectedCanonicalRevision: null },
+    ],
+    ...(['canonicalRowChanges', 'legacyRowChanges'] as const).flatMap((list) =>
+      Object.entries({
+        'a row that is not there': [{ keepFrom: 2, count: 2 }],
+        'one row twice': [
+          { keepFrom: 0, count: 1 },
+          { row: { id: 'new' } },
+          { keepFrom: 0, count: 1 },
+        ],
+        'rows that overlap': [
+          { keepFrom: 1, count: 2 },
+          { keepFrom: 0, count: 2 },
+        ],
+        'rows inside other rows': [
+          { keepFrom: 0, count: 3 },
+          { keepFrom: 1, count: 1 },
+        ],
+      }).map(([what, rows]): [string, Change, object, object, object] => {
+        const reordered = [
+          { keepFrom: 2, count: 1 },
+          { keepFrom: 0, count: 2 },
+        ];
+        const forList = (name: string): object[] =>
+          name === list ? rows : reordered;
+        return [
+          `${list} keeps ${what}`,
+          {},
+          invalid,
+          {},
+          {
+            canonicalRowChanges: forList('canonicalRowChanges'),
+            legacyRowChanges: { updatedAt, rows: forList('legacyRowChanges') },
+          },
+        ];
+      }),
+    ),
+    [
+      'they are too large',
       {
-        expectedCanonicalRevision: null,
-        expectedLegacyRevision: null,
-        canonicalRows: [{ id: 'c1' }],
-        legacy: {
-          version: 1,
-          updatedAt: '2026-12-18T16:00:00.000Z',
-          watchers: [{ id: 'l1' }],
+        canonical: [{ id: 'c2' }],
+        legacy: [
+          { id: 'l2', big },
+          { id: 'l3', big },
+        ],
+      },
+      invalid,
+    ],
+    [
+      'the final list holds a row that was never staged',
+      { ...both, promoted: [{ id: 'forged' }] },
+      invalid,
+    ],
+    ...[undefined, recent(), 'not a date'].map(
+      (released): [string, Change, object] => [
+        `a delivery released at ${released} would be forgotten`,
+        promoting(receipt('sent', released)),
+        invalid,
+      ],
+    ),
+    [
+      'the Bot has moved to another chat',
+      { ...both, fences: [fence(0)], token: 't' },
+      {
+        payload: {
+          code: containing('botFenceMismatch'),
+          kind: 'conflict',
+          details: {
+            canonicalPublished: false,
+            botIds: ['bot--alpha'],
+            rowIds: ['c2'],
+          },
         },
       },
-      signal,
+    ],
+    [
+      'the Bot list cannot be read',
+      { ...both, fences: [fence()], token: 't' },
+      code('admissionUnavailable'),
+      unreadable,
+    ],
+    [
+      'nothing can check the Bot',
+      { ...both, fences: [fence()], token: 't' },
+      code('admissionUnavailable'),
+      { withBotFenceLock: undefined },
+    ],
+    [
+      'the Bot moves while Windows holds the file',
+      { ...both, fences: [fence()], token: 't' },
+      code('botFenceMismatch'),
+      {
+        platform: 'win32',
+        rename: busyOnce(),
+        sleep: (): Promise<void> => {
+          botRevision = 2;
+          return Promise.resolve();
+        },
+      },
+    ],
+    [
+      'the caller stops while Windows holds the file',
+      both,
+      { name: 'AbortError' },
+      {
+        platform: 'win32',
+        rename: busyOnce(),
+        sleep: (): Promise<void> => {
+          stop.abort(new DOMException('Aborted', 'AbortError'));
+          return Promise.resolve();
+        },
+      },
+    ],
+  ])(
+    'saves nothing when %s',
+    async (_case, change, expected, options = {}, revisions = {}) => {
+      botRevision = 1;
+      await commit(open(), {
+        canonical: [{ id: 'c1' }, { id: 'c3' }, { id: 'c4' }],
+        legacy: [{ id: 'l1' }, { id: 'l3' }, { id: 'l4' }],
+      });
+      const before = await disk();
+      const store = open({
+        withBotFenceLock: (fences, run) => {
+          const failed = fences.filter(
+            ({ primary }) => primary?.revision !== botRevision,
+          );
+          return run(
+            failed.length ? { status: 'mismatch', failed } : { status: 'ok' },
+          );
+        },
+        confirmAdmission: admitted,
+        ...options,
+      });
+      await refused(
+        commit(
+          store,
+          change,
+          stop.signal.aborted ? signal : stop.signal,
+          revisions,
+        ),
+        expected,
+      );
+      expect(await disk()).toEqual(before);
+    },
+  );
+
+  it('rejects oversized watcher writes before waiting for admission', async (): Promise<void> => {
+    const gate = Promise.withResolvers<{ outcome: 'admitted' }>();
+    const confirmAdmission = jest.fn((): typeof gate.promise => gate.promise);
+    const store = open({ confirmAdmission });
+    const first = commit(store, { canonical: [{ id: 'head' }], token: 't' });
+    try {
+      await until(() => confirmAdmission.mock.calls.length === 1);
+      const oversized = store.commit(
+        {
+          expectedCanonicalRevision: null,
+          canonicalRows: [
+            {
+              id: 'too-big',
+              blob: 'x'.repeat(WATCHER_STORE_MAX_FILE_BYTES + 128),
+            },
+          ],
+        },
+        signal,
+      );
+      await refused(Promise.race([oversized, settle()]), invalid);
+    } finally {
+      gate.resolve({ outcome: 'admitted' });
+      await first;
+    }
+  });
+
+  it('leaves the watcher list alone when stopped halfway', async () => {
+    const halfway = new AbortController();
+    const store = open({
+      rename: async (from, to) => {
+        await rename(from, to);
+        halfway.abort(new DOMException('Aborted', 'AbortError'));
+      },
+    });
+    await refused(
+      commit(
+        store,
+        { canonical: [staged('c2')], legacy: [witness] },
+        halfway.signal,
+      ),
+      { name: 'AbortError' },
     );
+    expect(await store.read('both', signal)).toMatchObject({
+      legacy: { raw: null },
+      canonical: { rows: [staged('c2')] },
+    });
+  });
+
+  it.each<[string, () => Partial<WatcherStoreOptions>]>([
+    [
+      'the disk fills up',
+      (): Partial<WatcherStoreOptions> => {
+        let writes = 0;
+        return {
+          rename: async (from, to): Promise<void> => {
+            if (++writes === 3)
+              throw Object.assign(new Error('full'), { code: 'ENOSPC' });
+            await rename(from, to);
+          },
+        };
+      },
+    ],
+    [
+      'the Bot is refused',
+      (): Partial<WatcherStoreOptions> => {
+        let checks = 0;
+        return {
+          confirmAdmission: (): ReturnType<ConfirmWatcherAdmission> =>
+            ++checks < 3 ? admitted() : Promise.resolve({ outcome: 'refused' }),
+        };
+      },
+    ],
+  ])(
+    'reports watchers as saved when only the last tidy-up fails: %s',
+    async (_case, options) => {
+      const store = open({
+        withBotFenceLock: (_fences, run) => run({ status: 'ok' }),
+        confirmAdmission: admitted,
+        ...options(),
+      });
+      const saved = await commit(store, {
+        canonical: [staged('c2')],
+        legacy: [witness],
+        promoted: [{ id: 'c2' }],
+        fences: [fence()],
+        token: 't',
+      });
+      expect(await open().read('both', signal)).toEqual({
+        legacy: { revision: saved.legacyRevision, raw: saved.legacyRaw },
+        canonical: {
+          revision: saved.canonicalRevision,
+          rows: [staged('c2')],
+        },
+      });
+    },
+  );
+
+  it.each<[string, (path: string) => Promise<void>]>([
+    [
+      'from a newer version',
+      (path): Promise<void> => writeFile(path, '{"version":2,"watchers":[]}\n'),
+    ],
+    ['damaged', (path): Promise<void> => writeFile(path, '{')],
+    [
+      'too large',
+      (path): Promise<void> =>
+        writeFile(path, 'a'.repeat(WATCHER_STORE_MAX_FILE_BYTES + 16)),
+    ],
+    [
+      'a symlink',
+      (path): Promise<void> => symlink(join(dir, 'elsewhere'), path),
+    ],
+    [
+      'a hard link',
+      (path): Promise<void> => link(join(dir, 'elsewhere'), path),
+    ],
+  ])(
+    'refuses a watcher file that is %s, and never overwrites it',
+    async (_case, make) => {
+      await writeFile(join(dir, 'elsewhere'), '{"version":1,"watchers":[]}\n');
+      await make(join(dir, WATCHER_LEGACY_FILE_NAME));
+      const before = await disk();
+      for (const platform of ['linux', 'win32']) {
+        const store = open({ platform });
+        for (const scope of ['legacy', 'both'] as const)
+          await refused(store.read(scope, signal), code('unreadable'));
+        await refused(
+          store.commit(
+            {
+              expectedLegacyRevision: null,
+              legacy: { version: 1, updatedAt, watchers: [] },
+            },
+            signal,
+          ),
+          code('unreadable'),
+        );
+      }
+      expect(await disk()).toEqual(before);
+      await open().commit(
+        { expectedCanonicalRevision: null, canonicalRows: [receipt('r')] },
+        signal,
+      );
+      expect(await open().read('canonical', signal)).toMatchObject({
+        canonical: { rows: [receipt('r')] },
+      });
+    },
+  );
+
+  it('treats the Bots switch as unknown until it can be read', async () => {
+    const gate = createLabsChoicesBotsGate(dir);
+    const path = join(dir, ...BOTS_EFFECTIVE_GATE_RELATIVE_PATH);
+    await mkdir(dirname(path), { recursive: true });
+    const states = [await gate.refreshState?.()];
+    for (const text of [
+      '{bad json',
+      '{"version":2,"enabled":false}',
+      '{"version":1,"enabled":false}',
+      '{"version":1,"enabled":true}',
+    ]) {
+      await writeFile(`${path}.next`, text);
+      await rename(`${path}.next`, path);
+      states.push(await gate.refreshState?.());
+    }
+    expect(states).toEqual([
+      'unavailable',
+      'unavailable',
+      'unavailable',
+      'disabled',
+      'enabled',
+    ]);
+  });
+
+  const serve = (
+    options: Partial<WatcherStoreOptions> = {},
+  ): CanopyDispatcher => {
+    const { module } = createWatcherStoreModule({
+      ...base(),
+      withBotFenceLock: (_fences, run) => run({ status: 'ok' }),
+      ...options,
+    });
+    return createCanopyDispatcher({ profile: 'core+worker', ...module });
+  };
+  const COMMIT = 'core.initiatedWork.watcher.store.commit';
+  const RESPOND = 'core.initiatedWork.watcher.store.admission.respond';
+  const REQUESTS = 'core.initiatedWork.watcher.store.admissionRequests';
+  const botWatcher = {
+    expectedCanonicalRevision: null,
+    canonicalRows: [{ id: 'c2' }],
+    canonicalBotFences: [fence()],
+    admissionToken: 'token',
+  };
+
+  it('saves a Bot watcher only while a desktop is there to admit it', async () => {
+    const dispatcher = serve();
+    const save = (): Promise<unknown> =>
+      dispatcher.instruction(COMMIT, botWatcher, { caller: desktop });
+    await refused(save(), code('admissionUnavailable'));
+    const first = new AbortController();
+    const second = new AbortController();
+    const requests: unknown[] = [];
+    const listen = async (owner: AbortController): Promise<void> => {
+      await dispatcher.openStream(
+        REQUESTS,
+        { cursor: null },
+        {
+          caller: desktop,
+          signal: owner.signal,
+          onFrame: (frame): void => {
+            if (frame.kind === 'item') requests.push(frame.item);
+          },
+        },
+      );
+    };
+    const next = async (): Promise<string> => {
+      await until(() => requests.length === 1);
+      const item = WatcherStoreAdmissionRequestSchema.parse(requests.shift());
+      expect(item).toMatchObject({
+        stage: 'canonical',
+        admissionToken: 'token',
+      });
+      return item.requestId;
+    };
+    try {
+      await listen(first);
+      await listen(second);
+      const rejected = refused(save(), {
+        payload: { kind: 'conflict', details: { rowIds: ['c2'] } },
+      });
+      await dispatcher.instruction(
+        RESPOND,
+        {
+          requestId: await next(),
+          outcome: 'refused',
+          rowIds: ['c2'],
+        },
+        { caller: desktop },
+      );
+      await rejected;
+      const detached = refused(save(), code('admissionUnavailable'));
+      await next();
+      const left = Date.now();
+      second.abort();
+      await detached;
+      expect(Date.now() - left).toBeLessThan(2_000);
+      expect(await disk()).toEqual([]);
+      const approved = save();
+      await dispatcher.instruction(
+        RESPOND,
+        {
+          requestId: await next(),
+          outcome: 'admitted',
+        },
+        { caller: desktop },
+      );
+      await approved;
+      expect(await disk()).toHaveLength(1);
+    } finally {
+      second.abort();
+      first.abort();
+    }
+  });
+
+  it('lets only the desktop that started the daemon admit watchers over its socket', async () => {
+    const { module } = createWatcherStoreModule({
+      ...base(),
+      withBotFenceLock: (_fences, run) => run({ status: 'ok' }),
+    });
+    const { dispatcher, operations } = createRuntimeProfileGraph({
+      profile: 'core+worker',
+      identity: { runtimeId: 'rt', hostId: 'host', authorityId: 'desktop' },
+      phaseDeadlineMs: 1_000,
+      principalFor: () => 'interface',
+      modules: [module],
+    });
+    const auth = { secret: 'test-secret', dataRootHash: '0'.repeat(64) };
+    for (const trusted of [true, false]) {
+      const [clientWire, serverWire] = duplexPair();
+      const incoming: AsyncIterator<unknown, unknown> =
+        serverWire[Symbol.asyncIterator]();
+      const closing = Promise.withResolvers<void>();
+      const plane = serveCanopyDaemonControlPlane({
+        binding: {
+          listener: {
+            address: { kind: 'unix-socket', path: join(dir, 'cp.sock') },
+            connections: async function* () {
+              yield {
+                signal,
+                read: async (): Promise<Uint8Array | null> => {
+                  const { value } = await incoming.next();
+                  return value instanceof Uint8Array
+                    ? new Uint8Array(value)
+                    : null;
+                },
+                write: (chunk: Uint8Array): Promise<void> =>
+                  new Promise((resolve) => {
+                    serverWire.write(chunk, () => resolve());
+                  }),
+                close: (): Promise<void> => {
+                  serverWire.end();
+                  return Promise.resolve();
+                },
+              };
+              await closing.promise;
+            },
+            close: (): Promise<void> => {
+              closing.resolve();
+              return Promise.resolve();
+            },
+          },
+          auth,
+        },
+        dispatcher,
+        operations,
+        callerFor: () => ({
+          ...desktop,
+          dispatchTagPrincipal: undefined,
+          grants: [
+            'core.runtime.read',
+            'core.client.manage',
+            WATCHER_STORE_GRANT,
+          ],
+        }),
+        dispatchTagPrincipalFor: () =>
+          trusted ? DESKTOP_DISPATCH_TAG_PRINCIPAL : undefined,
+        buildVersion: 'test',
+        onIdle: () => undefined,
+      });
+      try {
+        const connection = await createCanopyFramedConnection(clientWire, {
+          role: 'client',
+          auth,
+        });
+        try {
+          let id = 0;
+          const deadline = AbortSignal.timeout(4_000);
+          const receive = async (match: {
+            readonly id?: number;
+            readonly method?: string;
+          }): Promise<object> => {
+            for (;;) {
+              deadline.throwIfAborted();
+              const message = await connection.receive({ signal: deadline });
+              if (
+                Object.entries(match).every(
+                  ([key, value]) => Reflect.get(message, key) === value,
+                )
+              )
+                return message;
+            }
+          };
+          const send = async (
+            method: `core.${string}.${string}`,
+            params: Record<string, unknown>,
+          ): Promise<number> => {
+            id += 1;
+            await connection.send({ jsonrpc: '2.0', id, method, params });
+            return id;
+          };
+          const rpc = async (
+            method: `core.${string}.${string}`,
+            params: Record<string, unknown>,
+          ): Promise<void> => {
+            expect(
+              await receive({ id: await send(method, params) }),
+            ).toHaveProperty('result');
+          };
+          await rpc('core.runtime.initialize', {
+            client: {
+              name: 'test-desktop',
+              version: '1.0.0',
+              protocolVersions: [1],
+              capabilities: [],
+            },
+          });
+          await rpc('core.client.lease.acquire', {
+            clientInstanceId: 'electron-main',
+            interfaceKind: 'desktop',
+            label: 'Test',
+            interactive: false,
+            foreground: false,
+            renewalIntervalMs: 30_000,
+            _meta: { idempotencyKey: `lease-${trusted}` },
+          });
+          await rpc(REQUESTS, { cursor: null });
+          if (trusted) {
+            const saving = await send(COMMIT, botWatcher);
+            const asked = await receive({ method: `${REQUESTS}.item` });
+            const params: unknown = Reflect.get(asked, 'params');
+            const { requestId } = WatcherStoreAdmissionRequestSchema.parse(
+              Reflect.get(Object.assign({}, params), 'item'),
+            );
+            await send(RESPOND, {
+              requestId,
+              outcome: 'admitted',
+            });
+            const canonicalRevision: unknown =
+              expect.stringMatching(/^[a-f0-9]{64}$/);
+            expect(await receive({ id: saving })).toMatchObject({
+              result: { canonicalRevision },
+            });
+          } else {
+            expect(await receive({ method: `${REQUESTS}.end` })).toMatchObject({
+              params: {
+                outcome: 'error',
+                error: { kind: 'permission_denied' },
+              },
+            });
+          }
+        } finally {
+          connection.close();
+        }
+      } finally {
+        await plane.close();
+      }
+    }
+  });
+
+  it('reads and saves only what changed since the caller last looked', async () => {
+    const store = open();
+    const rows = [{ id: 'one' }, { id: 'two' }, { id: 'three' }];
+    const first = await commit(store, { canonical: rows, legacy: rows });
     const known = {
       legacy: first.legacyRevision ?? undefined,
       canonical: first.canonicalRevision ?? undefined,
@@ -2907,2110 +4146,828 @@ describe('WatcherStore (CAN-9910 advwatch S2)', () => {
     expect(await store.read('both', signal, known)).toEqual({
       unchanged: ['legacy', 'canonical'],
     });
-    const second = await store.commit(
-      {
-        expectedCanonicalRevision: first.canonicalRevision,
-        expectedLegacyRevision: first.legacyRevision,
-        canonicalRows: [{ id: 'c2' }],
-      },
-      signal,
-    );
+    const { canonicalRevision } = await commit(store, {}, signal, {
+      canonicalRowChanges: [
+        { keepFrom: 2, count: 1 },
+        { row: { id: 'new' } },
+        { keepFrom: 0, count: 1 },
+      ],
+    });
     expect(await store.read('both', signal, known)).toEqual({
-      canonical: { revision: second.canonicalRevision, rows: [{ id: 'c2' }] },
+      canonical: {
+        revision: canonicalRevision,
+        rows: [{ id: 'three' }, { id: 'new' }, { id: 'one' }],
+      },
       unchanged: ['legacy'],
     });
   });
 
-  it('rejects stale CAS revisions without modifying disk', async () => {
-    const store = new WatcherStore({
-      dataRoot: root,
-      platform: 'linux',
-      flushDirectory,
-    });
-    const first = await store.commit(
-      {
-        expectedCanonicalRevision: null,
-        expectedLegacyRevision: null,
-        canonicalRows: [{ id: 'c1' }],
-        legacy: {
-          version: 1,
-          updatedAt: '2026-12-18T16:00:00.000Z',
-          watchers: [{ id: 'l1' }],
-        },
-      },
-      signal,
-    );
-    const legacyBefore = await readFile(
-      join(root, WATCHER_LEGACY_FILE_NAME),
-      'utf8',
-    );
-    await expect(
-      store.commit(
-        {
-          expectedCanonicalRevision: first.canonicalRevision,
-          expectedLegacyRevision: null,
-          canonicalRows: [{ id: 'c2' }],
-          legacy: {
-            version: 1,
-            updatedAt: '2026-12-18T16:01:00.000Z',
-            watchers: [{ id: 'l2' }],
-          },
-        },
-        signal,
-      ),
-    ).rejects.toMatchObject({
-      payload: {
-        kind: 'conflict',
-        code: WATCHER_STORE_ERROR_CODES.revisionChanged,
-      },
-    });
-    expect(await readFile(join(root, WATCHER_LEGACY_FILE_NAME), 'utf8')).toBe(
-      legacyBefore,
-    );
-  });
-
-  it('enforces Q2 Bot fences right before rename, preserving bytes and cleaning up temp files', async () => {
-    let botRevision = 3;
-    const withBotFenceLock = async <T>(
-      fences: readonly WatcherStoreBotFence[],
-      runUnderFence: (check: WatcherBotFenceCheckResult) => Promise<T>,
-    ): Promise<T> => {
-      const failed = fences.filter(
-        (fence) =>
-          fence.botId !== 'bot--alpha' ||
-          (fence.primary !== undefined &&
-            (fence.primary.chatId !== 'chat-primary' ||
-              fence.primary.revision !== botRevision)),
-      );
-      return runUnderFence(
-        failed.length > 0 ? { status: 'mismatch', failed } : { status: 'ok' },
-      );
-    };
-    const store = new WatcherStore({
-      dataRoot: root,
-      platform: 'linux',
-      flushDirectory,
-      withBotFenceLock,
-      confirmAdmission: (): Promise<{ outcome: 'admitted' }> =>
-        Promise.resolve({ outcome: 'admitted' }),
-    });
-
-    const ok = await store.commit(
-      {
-        expectedCanonicalRevision: null,
-        expectedLegacyRevision: null,
-        canonicalRows: [{ id: 'w-bot' }],
-        legacy: {
-          version: 1,
-          updatedAt: '2026-12-18T16:00:00.000Z',
-          watchers: [{ id: 'w-legacy' }],
-        },
-        canonicalBotFences: [
-          {
-            rowId: 'w-bot',
-            botId: 'bot--alpha',
-            primary: { chatId: 'chat-primary', revision: 3 },
-          },
-        ],
-        admissionToken: 'tok-q2-1',
-      },
-      signal,
-    );
-    const canonicalBefore = await readFile(
-      join(root, WATCHER_CANONICAL_FILE_NAME),
-      'utf8',
-    );
-    const legacyBefore = await readFile(
-      join(root, WATCHER_LEGACY_FILE_NAME),
-      'utf8',
-    );
-
-    // Primary revision advances before the next commit lands -> refused before rename.
-    botRevision = 4;
-    let caught: unknown;
-    try {
-      await store.commit(
-        {
-          expectedCanonicalRevision: ok.canonicalRevision,
-          expectedLegacyRevision: ok.legacyRevision,
-          canonicalRows: [{ id: 'w-bot', mutated: true }],
-          legacy: {
-            version: 1,
-            updatedAt: '2026-12-18T16:02:00.000Z',
-            watchers: [{ id: 'w-legacy', mutated: true }],
-          },
-          canonicalBotFences: [
-            {
-              rowId: 'w-bot',
-              botId: 'bot--alpha',
-              primary: { chatId: 'chat-primary', revision: 3 },
-            },
-          ],
-          admissionToken: 'tok-q2-2',
-        },
-        signal,
-      );
-    } catch (error) {
-      caught = error;
+  describe('that run a command, with no desktop app open', () => {
+    type Row = { [key: string]: CanopyJsonValue };
+    type Prepare = CommandWatcherHost['prepare'];
+    type Run = (stop: AbortSignal) => Promise<CommandWatcherOutcome>;
+    interface Read {
+      readonly revision: string | null;
+      readonly rows: Row[];
     }
-    expect(caught).toBeInstanceOf(CanopyOperationError);
-    expect((caught as CanopyOperationError).payload).toMatchObject({
-      kind: 'conflict',
-      code: WATCHER_STORE_ERROR_CODES.botFenceMismatch,
-      details: {
-        stage: 'canonical',
-        canonicalPublished: false,
-        legacyPublished: false,
-        botIds: ['bot--alpha'],
-        rowIds: ['w-bot'],
-      },
-    });
-    expect(
-      await readFile(join(root, WATCHER_CANONICAL_FILE_NAME), 'utf8'),
-    ).toBe(canonicalBefore);
-    expect(await readFile(join(root, WATCHER_LEGACY_FILE_NAME), 'utf8')).toBe(
-      legacyBefore,
-    );
-    // No orphaned .tmp files remain after refused rename.
-    expect((await readdir(root)).filter((f) => f.endsWith('.tmp'))).toEqual([]);
-  });
+    const armedAt = '2026-12-25T08:00:00.000Z';
+    const awayMs = 120_000;
+    let at: number;
+    let timers: Set<{ readonly run: () => void; readonly due: number }>;
+    let prepare: jest.Mock<ReturnType<Prepare>, Parameters<Prepare>>;
+    let stop: () => Promise<void>;
+    let connect: () => void;
+    let app: CanopyDispatcher;
 
-  it('rejects oversized commits before rename and bounds reads at WATCHER_STORE_MAX_FILE_BYTES', async () => {
-    const store = new WatcherStore({
-      dataRoot: root,
-      platform: 'linux',
-      flushDirectory,
-    });
-    const baseline = await store.commit(
-      {
-        expectedCanonicalRevision: null,
-        expectedLegacyRevision: null,
-        canonicalRows: [{ id: 'c-ok' }],
-        legacy: {
-          version: 1,
-          updatedAt: '2026-12-18T16:00:00.000Z',
-          watchers: [{ id: 'w-ok' }],
-        },
-      },
-      signal,
-    );
-    const legacyBefore = await readFile(
-      join(root, WATCHER_LEGACY_FILE_NAME),
-      'utf8',
-    );
-    const canonicalBefore = await readFile(
-      join(root, WATCHER_CANONICAL_FILE_NAME),
-      'utf8',
-    );
-    // Two 9 MiB rows each pass per-row limits but exceed the 16 MiB aggregate file cap.
-    const big = 'x'.repeat(9 * 1024 * 1024);
-    await expect(
-      store.commit(
-        {
-          expectedCanonicalRevision: baseline.canonicalRevision,
-          expectedLegacyRevision: baseline.legacyRevision,
-          canonicalRows: [{ id: 'c-new' }],
-          legacy: {
-            version: 1,
-            updatedAt: '2026-12-18T16:01:00.000Z',
-            watchers: [
-              { id: 'w-1', payload: big },
-              { id: 'w-2', payload: big },
-            ],
-          },
-        },
-        signal,
-      ),
-    ).rejects.toMatchObject({ payload: { kind: 'invalid_argument' } });
-
-    // Neither file changed and reads remain healthy.
-    expect(await readFile(join(root, WATCHER_LEGACY_FILE_NAME), 'utf8')).toBe(
-      legacyBefore,
-    );
-    expect(
-      await readFile(join(root, WATCHER_CANONICAL_FILE_NAME), 'utf8'),
-    ).toBe(canonicalBefore);
-    expect((await store.read('both', signal)).legacy?.revision).toBe(
-      baseline.legacyRevision,
-    );
-
-    // An oversized file written externally fails closed on read without unbounded read.
-    await writeFile(
-      join(root, WATCHER_LEGACY_FILE_NAME),
-      'a'.repeat(WATCHER_STORE_MAX_FILE_BYTES + 16),
-    );
-    await expect(store.read('legacy', signal)).rejects.toMatchObject({
-      payload: {
-        kind: 'unavailable',
-        code: WATCHER_STORE_ERROR_CODES.unreadable,
-      },
-    });
-  });
-
-  it('distinguishes unreadable Bot registry (admissionUnavailable) from verified mismatch', async () => {
-    const store = new WatcherStore({
-      dataRoot: root,
-      platform: 'linux',
-      flushDirectory,
-      withBotFenceLock: <T>(
-        _fences: readonly WatcherStoreBotFence[],
-        runUnderFence: (check: WatcherBotFenceCheckResult) => Promise<T>,
-      ): Promise<T> =>
-        runUnderFence({
-          status: 'unavailable',
-          message: 'Bot registry is unreadable.',
-        }),
-      confirmAdmission: (): Promise<{ outcome: 'admitted' }> =>
-        Promise.resolve({ outcome: 'admitted' }),
-    });
-    await expect(
-      store.commit(
-        {
-          expectedCanonicalRevision: null,
-          canonicalRows: [{ id: 'w-custom' }],
-          canonicalBotFences: [{ rowId: 'w-custom', botId: 'bot--alpha' }],
-          admissionToken: 'tok-unavail',
-        },
-        signal,
-      ),
-    ).rejects.toMatchObject({
-      payload: {
-        kind: 'unavailable',
-        code: WATCHER_STORE_ERROR_CODES.admissionUnavailable,
-      },
-    });
-    expect(await store.read('canonical', signal)).toEqual({
-      canonical: { revision: null, rows: [] },
-    });
-  });
-
-  it('re-checks Bot fences and AbortSignal on every Windows rename retry attempt', async () => {
-    let revision = 1;
-    let renameCalls = 0;
-    const store = new WatcherStore({
-      dataRoot: root,
-      platform: 'win32',
-      flushDirectory,
-      sleep: (): Promise<void> => {
-        // Primary rebinds while the Windows rename backoff is sleeping.
-        revision = 2;
-        return Promise.resolve();
-      },
-      rename: async (from: string, to: string): Promise<void> => {
-        renameCalls += 1;
-        if (renameCalls === 1) {
-          throw Object.assign(new Error('busy'), { code: 'EBUSY' });
-        }
-        await rename(from, to);
-      },
-      withBotFenceLock: <T>(
-        fences: readonly WatcherStoreBotFence[],
-        runUnderFence: (check: WatcherBotFenceCheckResult) => Promise<T>,
-      ): Promise<T> =>
-        runUnderFence(
-          fences.every((f) => f.primary?.revision === revision)
-            ? { status: 'ok' }
-            : { status: 'mismatch', failed: fences },
-        ),
-      confirmAdmission: (): Promise<{ outcome: 'admitted' }> =>
-        Promise.resolve({ outcome: 'admitted' }),
-    });
-
-    await expect(
-      store.commit(
-        {
-          expectedCanonicalRevision: null,
-          canonicalRows: [{ id: 'w-win-fence' }],
-          canonicalBotFences: [
-            {
-              rowId: 'w-win-fence',
-              botId: 'bot--alpha',
-              primary: { chatId: 'chat-p', revision: 1 },
-            },
-          ],
-          admissionToken: 'tok-win-retry',
-        },
-        signal,
-      ),
-    ).rejects.toMatchObject({
-      payload: {
-        kind: 'conflict',
-        code: WATCHER_STORE_ERROR_CODES.botFenceMismatch,
-      },
-    });
-    // Attempt 2 refused BEFORE invoking rename again.
-    expect(renameCalls).toBe(1);
-    expect(await store.read('canonical', signal)).toEqual({
-      canonical: { revision: null, rows: [] },
-    });
-
-    // Abort during Windows backoff stops attempt 2 before rename.
-    const abortController = new AbortController();
-    let abortRenameCalls = 0;
-    const abortStore = new WatcherStore({
-      dataRoot: root,
-      platform: 'win32',
-      flushDirectory,
-      sleep: (): Promise<void> => {
-        abortController.abort(new DOMException('Aborted', 'AbortError'));
-        return Promise.resolve();
-      },
-      rename: async (from: string, to: string): Promise<void> => {
-        abortRenameCalls += 1;
-        if (abortRenameCalls === 1) {
-          throw Object.assign(new Error('busy'), { code: 'EBUSY' });
-        }
-        await rename(from, to);
-      },
-    });
-    await expect(
-      abortStore.commit(
-        {
-          expectedCanonicalRevision: null,
-          canonicalRows: [{ id: 'w-win-abort' }],
-        },
-        abortController.signal,
-      ),
-    ).rejects.toThrow(/Aborted/);
-    expect(abortRenameCalls).toBe(1);
-  });
-
-  it('stops before legacy rename when aborted after canonical rename, and preserves committed outcome if stage-3 finalization fails', async () => {
-    const abortController = new AbortController();
-    let renames = 0;
-    const abortBetweenStages = new WatcherStore({
-      dataRoot: root,
-      platform: 'linux',
-      flushDirectory,
-      rename: async (from: string, to: string): Promise<void> => {
-        renames += 1;
-        await rename(from, to);
-        if (renames === 1) {
-          abortController.abort(new DOMException('Aborted', 'AbortError'));
-        }
-      },
-    });
-    await expect(
-      abortBetweenStages.commit(
-        {
-          expectedCanonicalRevision: null,
-          expectedLegacyRevision: null,
-          canonicalRows: [{ id: 'c-stage1' }],
-          legacy: {
-            version: 1,
-            updatedAt: '2026-12-18T16:00:00.000Z',
-            watchers: [{ id: 'l-stage2' }],
-          },
-        },
-        abortController.signal,
-      ),
-    ).rejects.toThrow(/Aborted/);
-    expect(renames).toBe(1);
-    expect((await abortBetweenStages.read('legacy', signal)).legacy).toEqual({
-      revision: null,
-      raw: null,
-    });
-
-    // Stage 3 failure after Stage 2 (legacy) already succeeded still resolves with committed legacy state.
-    let stageRename = 0;
-    const stage3FailStore = new WatcherStore({
-      dataRoot: root,
-      platform: 'linux',
-      flushDirectory,
-      rename: async (from: string, to: string): Promise<void> => {
-        stageRename += 1;
-        if (stageRename === 3) {
-          throw Object.assign(new Error('disk full'), { code: 'ENOSPC' });
-        }
-        await rename(from, to);
-      },
-    });
-    const current = await stage3FailStore.read('both', signal);
-    const committed = await stage3FailStore.commit(
-      {
-        expectedCanonicalRevision: current.canonical?.revision ?? null,
-        expectedLegacyRevision: current.legacy?.revision ?? null,
-        canonicalRows: [
-          {
-            id: 'c-staged',
-            chatWatcherBatch: { state: 'staged', batchId: 'b-1' },
-          },
-        ],
-        legacy: {
-          version: 1,
-          updatedAt: '2026-12-18T16:05:00.000Z',
-          watchers: [{ id: 'l-committed', chatWatcherBatchId: 'b-1' }],
-        },
-        promotedCanonicalRows: [{ id: 'c-staged' }],
-      },
-      signal,
-    );
-    expect(stageRename).toBe(3);
-    expect(committed.legacyRevision).toMatch(/^[a-f0-9]{64}$/);
-    expect(committed.legacyRaw).toContain('l-committed');
-
-    // Forged promotedCanonicalRows not derived from canonicalRows + legacy witness fail closed BEFORE Stage 1.
-    const latest = await stage3FailStore.read('both', signal);
-    await expect(
-      stage3FailStore.commit(
-        {
-          expectedCanonicalRevision: latest.canonical?.revision ?? null,
-          expectedLegacyRevision: latest.legacy?.revision ?? null,
-          canonicalRows: [{ id: 'c-admitted' }],
-          legacy: {
-            version: 1,
-            updatedAt: '2026-12-18T16:06:00.000Z',
-            watchers: [{ id: 'l-admitted' }],
-          },
-          promotedCanonicalRows: [{ id: 'c-forged' }],
-        },
-        signal,
-      ),
-    ).rejects.toMatchObject({ payload: { kind: 'invalid_argument' } });
-    expect(stageRename).toBe(3);
-
-    // Dropping an unreleased, malformed-timestamp, or non-expired retained chat_delivery_authority receipt in Stage 3 fails closed BEFORE Stage 1.
-    const nowIso = new Date().toISOString();
-    const expiredIso = new Date(
-      Date.now() - 8 * 24 * 60 * 60 * 1000,
-    ).toISOString();
-    const unreleasedReceipt = {
-      kind: 'chat_delivery_authority',
-      watcher: { id: 'w-rec-1', chatDeliveryId: 'del-1' },
-    };
-    const freshReleasedReceipt = {
-      kind: 'chat_delivery_authority',
-      watcher: { id: 'w-rec-2', chatDeliveryId: 'del-2' },
-      released: true,
-      releasedAt: nowIso,
-    };
-    const malformedReleasedReceipt = {
-      kind: 'chat_delivery_authority',
-      watcher: { id: 'w-rec-3', chatDeliveryId: 'del-3' },
-      released: true,
-      releasedAt: 'not-a-timestamp',
-    };
-    const expiredReleasedReceipt = {
-      kind: 'chat_delivery_authority',
-      watcher: { id: 'w-rec-4', chatDeliveryId: 'del-4' },
-      released: true,
-      releasedAt: expiredIso,
-    };
-    for (const retainedReceipt of [
-      unreleasedReceipt,
-      freshReleasedReceipt,
-      malformedReleasedReceipt,
-    ]) {
-      await expect(
-        stage3FailStore.commit(
-          {
-            expectedCanonicalRevision: latest.canonical?.revision ?? null,
-            expectedLegacyRevision: latest.legacy?.revision ?? null,
-            canonicalRows: [retainedReceipt, { id: 'c-keep' }],
-            legacy: {
-              version: 1,
-              updatedAt: nowIso,
-              watchers: [{ id: 'l-keep' }],
-            },
-            promotedCanonicalRows: [{ id: 'c-keep' }],
-          },
-          signal,
-        ),
-      ).rejects.toMatchObject({ payload: { kind: 'invalid_argument' } });
-    }
-    expect(stageRename).toBe(3);
-
-    // Releasing an unreleased receipt and pruning an expired already-released receipt in Stage 3 succeeds.
-    const receiptStore = new WatcherStore({
-      dataRoot: root,
-      platform: 'linux',
-      flushDirectory,
-    });
-    const beforeReceiptPromote = await receiptStore.read('both', signal);
-    await receiptStore.commit(
-      {
-        expectedCanonicalRevision:
-          beforeReceiptPromote.canonical?.revision ?? null,
-        expectedLegacyRevision: beforeReceiptPromote.legacy?.revision ?? null,
-        canonicalRows: [
-          expiredReleasedReceipt,
-          unreleasedReceipt,
-          freshReleasedReceipt,
-          {
-            id: 'c-staged-rec',
-            chatWatcherBatch: { state: 'staged', batchId: 'b-rec' },
-          },
-        ],
-        legacy: {
-          version: 1,
-          updatedAt: nowIso,
-          watchers: [{ id: 'l-rec', chatWatcherBatchId: 'b-rec' }],
-        },
-        promotedCanonicalRows: [
-          { ...unreleasedReceipt, released: true, releasedAt: nowIso },
-          freshReleasedReceipt,
-          { id: 'c-staged-rec' },
-        ],
-      },
-      signal,
-    );
-    const afterReceiptPromote = await receiptStore.read('canonical', signal);
-    expect(afterReceiptPromote.canonical?.rows).toEqual([
-      { ...unreleasedReceipt, released: true, releasedAt: nowIso },
-      freshReleasedReceipt,
-      { id: 'c-staged-rec' },
-    ]);
-
-    // Stage 3 re-checks fences + live admission; revoking between Stage 2 and Stage 3 skips the 3rd rename while preserving committed legacy state.
-    let confirmCalls = 0;
-    let guardedRenames = 0;
-    const stage3Guarded = new WatcherStore({
-      dataRoot: root,
-      platform: 'linux',
-      flushDirectory,
-      withBotFenceLock: <T>(
-        _fences: readonly WatcherStoreBotFence[],
-        runUnderFence: (check: WatcherBotFenceCheckResult) => Promise<T>,
-      ): Promise<T> => runUnderFence({ status: 'ok' }),
-      confirmAdmission: (): Promise<
-        | { readonly outcome: 'admitted' }
-        | { readonly outcome: 'refused'; readonly rowIds: readonly string[] }
-      > => {
-        confirmCalls += 1;
-        return Promise.resolve(
-          confirmCalls <= 2
-            ? { outcome: 'admitted' }
-            : { outcome: 'refused', rowIds: ['c-stage3-guard'] },
-        );
-      },
-      rename: async (from: string, to: string): Promise<void> => {
-        guardedRenames += 1;
-        await rename(from, to);
-      },
-    });
-    const beforeGuarded = await stage3Guarded.read('both', signal);
-    const guardedCommitted = await stage3Guarded.commit(
-      {
-        expectedCanonicalRevision: beforeGuarded.canonical?.revision ?? null,
-        expectedLegacyRevision: beforeGuarded.legacy?.revision ?? null,
-        canonicalRows: [
-          {
-            id: 'c-stage3-guard',
-            chatWatcherBatch: { state: 'staged', batchId: 'b-guard' },
-          },
-        ],
-        legacy: {
-          version: 1,
-          updatedAt: '2026-12-18T16:07:00.000Z',
-          watchers: [{ id: 'l-stage3-guard', chatWatcherBatchId: 'b-guard' }],
-        },
-        promotedCanonicalRows: [{ id: 'c-stage3-guard' }],
-        canonicalBotFences: [{ rowId: 'c-stage3-guard', botId: 'bot--alpha' }],
-        legacyBotFences: [{ rowId: 'l-stage3-guard', botId: 'bot--alpha' }],
-        admissionToken: 'tok-stage3',
-      },
-      signal,
-    );
-    expect(confirmCalls).toBe(3);
-    expect(guardedRenames).toBe(2);
-    expect(guardedCommitted.legacyRaw).toContain('l-stage3-guard');
-  });
-
-  it('confirms live desktop admission over admissionRequests stream before rename', async () => {
-    const { module } = createWatcherStoreModule({
-      dataRoot: root,
-      platform: 'linux',
-      flushDirectory,
-      withBotFenceLock: (_fences, runUnderFence) =>
-        runUnderFence({ status: 'ok' }),
-    });
-    const dispatcher = createCanopyDispatcher({
-      profile: 'core+worker',
-      definitions: module.definitions,
-      handlers: module.handlers,
-    });
-    const desktopPeer: CanopyCallerDescriptor = {
-      principalId: 'local-desktop-user',
-      authorityId: 'desktop',
-      clientInstanceId: 'electron-main:watcher-store',
-      interfaceKind: 'desktop',
-      dispatchTagPrincipal: DESKTOP_DISPATCH_TAG_PRINCIPAL,
-      grants: [WATCHER_STORE_GRANT],
-    };
-
-    // Without an attached owner admission stream, a Bot-fenced commit fails closed with admissionUnavailable.
-    await expect(
-      dispatcher.instruction(
-        'core.initiatedWork.watcher.store.commit',
-        {
-          expectedCanonicalRevision: null,
-          canonicalRows: [{ id: 'w-no-stream' }],
-          canonicalBotFences: [{ rowId: 'w-no-stream', botId: 'bot--alpha' }],
-          admissionToken: 'tok-no-stream',
-        },
-        { caller: desktopPeer },
-      ),
-    ).rejects.toMatchObject({
-      payload: {
-        kind: 'unavailable',
-        code: WATCHER_STORE_ERROR_CODES.admissionUnavailable,
-      },
-    });
-
-    // Attach owner admission stream and toggle refusal -> admitted.
-    let nextOutcome: 'refused' | 'admitted' = 'refused';
-    const streamAbort = new AbortController();
-    const opened = await dispatcher.openStream(
-      'core.initiatedWork.watcher.store.admissionRequests',
-      { cursor: null },
-      {
-        caller: desktopPeer,
-        signal: streamAbort.signal,
-        onFrame: (frame) => {
-          if (frame.kind !== 'item') return;
-          const req = frame.item as WatcherStoreAdmissionRequest;
-          void dispatcher.instruction(
-            'core.initiatedWork.watcher.store.admission.respond',
-            nextOutcome === 'refused'
-              ? {
-                  requestId: req.requestId,
-                  outcome: 'refused',
-                  rowIds: ['w-live'],
-                }
-              : {
-                  requestId: req.requestId,
-                  outcome: 'admitted',
-                },
-            { caller: desktopPeer },
-          );
-        },
-      },
-    );
-
-    try {
-      await expect(
-        dispatcher.instruction(
-          'core.initiatedWork.watcher.store.commit',
-          {
-            expectedCanonicalRevision: null,
-            canonicalRows: [{ id: 'w-live' }],
-            canonicalBotFences: [{ rowId: 'w-live', botId: 'bot--alpha' }],
-            admissionToken: 'tok-live-1',
-          },
-          { caller: desktopPeer },
-        ),
-      ).rejects.toMatchObject({
-        payload: {
-          kind: 'conflict',
-          code: WATCHER_STORE_ERROR_CODES.botFenceMismatch,
-          details: { rowIds: ['w-live'] },
-        },
-      });
-      // Disk remains untouched after live owner refusal.
-      expect(
-        await dispatcher.query(
-          'core.initiatedWork.watcher.store.read',
-          { scope: 'canonical' },
-          { caller: desktopPeer },
-        ),
-      ).toEqual({ canonical: { revision: null, rows: [] } });
-
-      nextOutcome = 'admitted';
-      const ok = await dispatcher.instruction(
-        'core.initiatedWork.watcher.store.commit',
-        {
-          expectedCanonicalRevision: null,
-          canonicalRows: [{ id: 'w-live' }],
-          canonicalBotFences: [{ rowId: 'w-live', botId: 'bot--alpha' }],
-          admissionToken: 'tok-live-2',
-        },
-        { caller: desktopPeer },
-      );
-      expect((ok as { canonicalRevision: string }).canonicalRevision).toMatch(
-        /^[a-f0-9]{64}$/,
-      );
-    } finally {
-      streamAbort.abort();
-      opened.close();
-    }
-  });
-
-  it('fails closed on unsupported legacy envelopes while keeping canonical-only reads and commits independent (CAN-4492)', async () => {
-    const store = new WatcherStore({
-      dataRoot: root,
-      platform: 'linux',
-      flushDirectory,
-    });
-    const unsupportedLegacy = '{"version":2,"watchers":[]}\n';
-    await writeFile(join(root, WATCHER_LEGACY_FILE_NAME), unsupportedLegacy);
-
-    await expect(store.read('both', signal)).rejects.toMatchObject({
-      payload: {
-        kind: 'unavailable',
-        code: WATCHER_STORE_ERROR_CODES.unreadable,
-      },
-    });
-    await expect(store.read('legacy', signal)).rejects.toMatchObject({
-      payload: {
-        kind: 'unavailable',
-        code: WATCHER_STORE_ERROR_CODES.unreadable,
-      },
-    });
-
-    // Canonical-only read & commit succeed without touching the legacy file.
-    const canonicalOnly = await store.read('canonical', signal);
-    expect(canonicalOnly).toEqual({ canonical: { revision: null, rows: [] } });
-    const saved = await store.commit(
-      {
-        expectedCanonicalRevision: null,
-        canonicalRows: [{ kind: 'chat_delivery_authority', id: 'r1' }],
-      },
-      signal,
-    );
-    expect(saved.canonicalRevision).toMatch(/^[a-f0-9]{64}$/);
-    expect(await readFile(join(root, WATCHER_LEGACY_FILE_NAME), 'utf8')).toBe(
-      unsupportedLegacy,
-    );
-  });
-
-  it('rejects symlinks and retries transient Windows rename sharing violations', async () => {
-    let attempts = 0;
-    const winStore = new WatcherStore({
-      dataRoot: root,
-      platform: 'win32',
-      flushDirectory,
-      sleep: (): Promise<void> => Promise.resolve(),
-      rename: async (from: string, to: string): Promise<void> => {
-        attempts += 1;
-        if (attempts === 1) {
-          const error = Object.assign(new Error('busy'), { code: 'EBUSY' });
-          throw error;
-        }
-        await rename(from, to);
-      },
-    });
-    const res = await winStore.commit(
-      {
-        expectedCanonicalRevision: null,
-        canonicalRows: [{ id: 'win-1' }],
-      },
-      signal,
-    );
-    expect(attempts).toBe(2);
-    expect(res.canonicalRevision).toMatch(/^[a-f0-9]{64}$/);
-
-    // Symlink target fails closed.
-    const target = join(root, 'elsewhere.json');
-    await writeFile(target, '{"version":1,"watchers":[]}\n');
-    await symlink(target, join(root, WATCHER_LEGACY_FILE_NAME));
-    await expect(winStore.read('legacy', signal)).rejects.toMatchObject({
-      payload: {
-        kind: 'unavailable',
-        code: WATCHER_STORE_ERROR_CODES.unreadable,
-      },
-    });
-    await rm(join(root, WATCHER_LEGACY_FILE_NAME));
-
-    // Hardlink target (nlink > 1) also fails closed through descriptor fstat.
-    await link(target, join(root, WATCHER_LEGACY_FILE_NAME));
-    await expect(winStore.read('legacy', signal)).rejects.toMatchObject({
-      payload: {
-        kind: 'unavailable',
-        code: WATCHER_STORE_ERROR_CODES.unreadable,
-      },
-    });
-  });
-
-  it('attaches desktop-peer tag on daemon control-plane streams, settles per-subscriber detach immediately, distinguishes unreadable Labs gate, and enforces pre-enqueue bounds', async () => {
-    // 1. Labs gate distinguishes enabled, disabled, and unavailable (missing/malformed).
-    const gate = createLabsChoicesBotsGate(root);
-    expect(await gate.refreshState?.()).toBe('unavailable');
-    const gatePath = join(root, ...BOTS_EFFECTIVE_GATE_RELATIVE_PATH);
-    await mkdir(join(root, BOTS_EFFECTIVE_GATE_RELATIVE_PATH[0]), {
-      recursive: true,
-    });
-    await writeFile(gatePath, '{bad json');
-    expect(await gate.refreshState?.()).toBe('unavailable');
-    await writeFile(gatePath, JSON.stringify({ version: 2, enabled: false }));
-    expect(await gate.refreshState?.()).toBe('unavailable');
-    await writeFile(gatePath, JSON.stringify({ version: 1, enabled: false }));
-    expect(await gate.refreshState?.()).toBe('disabled');
-    await writeFile(gatePath, JSON.stringify({ version: 1, enabled: true }));
-    expect(await gate.refreshState?.()).toBe('enabled');
-
-    // 2. Real daemon control-plane transport: stream path propagates dispatchTagPrincipalFor.
-    const { module } = createWatcherStoreModule({
-      dataRoot: root,
-      platform: 'linux',
-      flushDirectory,
-      withBotFenceLock: (_fences, runUnderFence) =>
-        runUnderFence({ status: 'ok' }),
-    });
-    const runtime = createRuntimeProfileGraph({
-      profile: 'core+worker',
-      identity: {
-        runtimeId: 'rt-test',
-        hostId: 'host-test',
-        authorityId: 'desktop',
-      },
-      phaseDeadlineMs: 1_000,
-      principalFor: () => 'interface',
-      modules: [module],
-    });
-    const dispatcher = runtime.dispatcher;
-    const operations = runtime.operations;
-    const acceptedStreams: Array<{
-      readonly signal: AbortSignal;
-      read: () => Promise<Uint8Array | null>;
-      write: (chunk: Uint8Array) => Promise<void>;
-      close: () => Promise<void>;
-    }> = [];
-    let listenerClosed = false;
-    let wakeAccept: (() => void) | null = null;
-    const notifyAccept = (): void => {
-      const wake = wakeAccept;
-      wakeAccept = null;
-      wake?.();
-    };
-    let allowDesktopTag = true;
-    const plane = serveCanopyDaemonControlPlane({
-      binding: {
-        listener: {
-          address: { kind: 'unix-socket', path: join(root, 'cp.sock') },
-          connections: async function* () {
-            while (!listenerClosed) {
-              if (acceptedStreams.length === 0) {
-                await new Promise<void>((resolve) => {
-                  wakeAccept = resolve;
-                });
-                continue;
-              }
-              const next = acceptedStreams.shift();
-              if (next) yield next;
-            }
-          },
-          close: (): Promise<void> => {
-            listenerClosed = true;
-            notifyAccept();
-            return Promise.resolve();
-          },
-        },
-        auth: { secret: 'test-secret', dataRootHash: '0'.repeat(64) },
-      },
-      dispatcher,
-      operations,
-      callerFor: () => ({
-        principalId: 'local-desktop-user',
-        authorityId: 'desktop',
-        clientInstanceId: 'electron-main:watcher-store',
-        interfaceKind: 'desktop',
-        grants: [
-          'core.runtime.read',
-          'core.client.manage',
-          WATCHER_STORE_GRANT,
-        ],
-      }),
-      dispatchTagPrincipalFor: () =>
-        allowDesktopTag ? DESKTOP_DISPATCH_TAG_PRINCIPAL : undefined,
-      buildVersion: 'test',
-      onIdle: () => undefined,
-    });
-
-    type RpcMethod = `core.${string}.${string}` | `worker.${string}.${string}`;
-    const connectClient = async (): Promise<{
-      conn: Awaited<ReturnType<typeof createCanopyFramedConnection>>;
-      rpc: (
-        method: RpcMethod,
-        params: Record<string, unknown>,
-      ) => Promise<unknown>;
-      onNotify: (
-        fn: (method: string, params: Record<string, unknown>) => void,
-      ) => void;
-    }> => {
-      const c2s = new PassThrough();
-      const s2c = new PassThrough();
-      const streamAbort = new AbortController();
-      const c2sIter = c2s[Symbol.asyncIterator]();
-      acceptedStreams.push({
-        signal: streamAbort.signal,
-        read: async (): Promise<Uint8Array | null> => {
-          const item = await c2sIter.next();
-          return item.done ? null : new Uint8Array(item.value as Buffer);
-        },
-        write: (chunk: Uint8Array): Promise<void> =>
-          new Promise<void>((resolve, reject) => {
-            s2c.write(Buffer.from(chunk), (err) =>
-              err ? reject(err) : resolve(),
-            );
-          }),
-        close: (): Promise<void> => {
-          streamAbort.abort();
-          c2s.end();
-          s2c.end();
-          return Promise.resolve();
-        },
-      });
-      notifyAccept();
-      const clientDuplex = new Duplex({
-        read(): void {
-          const chunk = s2c.read() as Buffer | null;
-          if (chunk !== null) this.push(chunk);
-        },
-        write(chunk: Buffer, _enc, cb): void {
-          c2s.write(chunk, cb);
-        },
-        final(cb): void {
-          c2s.end(cb);
-        },
-      });
-      s2c.on('readable', () => {
-        let chunk = s2c.read() as Buffer | null;
-        while (chunk !== null) {
-          clientDuplex.push(chunk);
-          chunk = s2c.read() as Buffer | null;
-        }
-      });
-      s2c.on('end', () => {
-        clientDuplex.push(null);
-      });
-      const conn = await createCanopyFramedConnection(clientDuplex, {
-        role: 'client',
-        auth: { secret: 'test-secret', dataRootHash: '0'.repeat(64) },
-      });
-      let nextId = 1;
-      const inflight = new Map<
-        number,
-        { resolve: (v: unknown) => void; reject: (e: unknown) => void }
-      >();
-      const listeners: Array<
-        (method: string, params: Record<string, unknown>) => void
-      > = [];
-      void (async (): Promise<void> => {
-        try {
-          while (!conn.signal.aborted) {
-            const msg = await conn.receive();
-            if ('id' in msg && typeof msg.id === 'number') {
-              const entry = inflight.get(msg.id);
-              if (!entry) continue;
-              inflight.delete(msg.id);
-              if ('error' in msg) entry.reject(msg.error);
-              else if ('result' in msg) entry.resolve(msg.result);
-            } else if ('method' in msg && typeof msg.method === 'string') {
-              const params =
-                typeof msg.params === 'object' && msg.params !== null
-                  ? (msg.params as Record<string, unknown>)
-                  : {};
-              for (const fn of listeners) fn(msg.method, params);
-            }
-          }
-        } catch {
-          // Connection closed.
-        }
-      })();
-      const rpc = (
-        method: RpcMethod,
-        params: Record<string, unknown>,
-      ): Promise<unknown> => {
-        const id = nextId++;
-        return new Promise((resolve, reject) => {
-          inflight.set(id, { resolve, reject });
-          void conn
-            .send({ jsonrpc: '2.0', id, method, params })
-            .catch((err: unknown) => {
-              inflight.delete(id);
-              reject(err instanceof Error ? err : new Error(String(err)));
-            });
-        });
-      };
-      await rpc('core.runtime.initialize', {
-        client: {
-          name: 'test-desktop',
-          version: '1.0.0',
-          protocolVersions: [1],
-          capabilities: [],
-        },
-      });
-      await rpc('core.client.lease.acquire', {
-        clientInstanceId: `electron-main:watcher-store-${Math.random().toString(36).slice(2)}`,
-        interfaceKind: 'desktop',
-        label: 'Watcher Store Test',
-        interactive: false,
-        foreground: false,
-        renewalIntervalMs: 30_000,
-        _meta: {
-          idempotencyKey: `lease-${Math.random().toString(36).slice(2)}`,
-        },
-      });
-      return {
-        conn,
-        rpc,
-        onNotify: (fn) => {
-          listeners.push(fn);
-        },
-      };
-    };
-
-    try {
-      // Desktop peer opens admissionRequests over the real control plane and completes a fenced commit.
-      const desktop = await connectClient();
-      desktop.onNotify((method, params) => {
-        if (
-          method !== 'core.initiatedWork.watcher.store.admissionRequests.item'
-        )
-          return;
-        const item = params.item as WatcherStoreAdmissionRequest;
-        void desktop.rpc('core.initiatedWork.watcher.store.admission.respond', {
-          requestId: item.requestId,
-          outcome: 'admitted',
-        });
-      });
-      await desktop.rpc('core.initiatedWork.watcher.store.admissionRequests', {
-        cursor: null,
-      });
-      const commitRes = (await desktop.rpc(
-        'core.initiatedWork.watcher.store.commit',
-        {
-          expectedCanonicalRevision: null,
-          canonicalRows: [{ id: 'w-cp-stream' }],
-          canonicalBotFences: [{ rowId: 'w-cp-stream', botId: 'bot--alpha' }],
-          admissionToken: 'tok-cp-1',
-        },
-      )) as { canonicalRevision: string };
-      expect(commitRes.canonicalRevision).toMatch(/^[a-f0-9]{64}$/);
-      desktop.conn.close();
-
-      // Non-desktop peer is rejected on admissionRequests over the control plane via an error end frame.
-      allowDesktopTag = false;
-      const untrusted = await connectClient();
-      const untrustedEnd = new Promise<Record<string, unknown>>((resolve) => {
-        untrusted.onNotify((method, params) => {
-          if (
-            method === 'core.initiatedWork.watcher.store.admissionRequests.end'
-          ) {
-            resolve(params);
-          }
-        });
-      });
-      await untrusted.rpc(
-        'core.initiatedWork.watcher.store.admissionRequests',
-        {
-          cursor: null,
-        },
-      );
-      await expect(untrustedEnd).resolves.toMatchObject({
-        outcome: 'error',
-        error: { kind: 'permission_denied' },
-      });
-      untrusted.conn.close();
-    } finally {
-      listenerClosed = true;
-      notifyAccept();
-      await plane.close();
-    }
-
-    // 3. Disconnecting the subscriber that owns a pending admission settles it immediately even when another subscriber remains.
-    const desktopPeer: CanopyCallerDescriptor = {
-      principalId: 'local-desktop-user',
-      authorityId: 'desktop',
-      clientInstanceId: 'electron-main:watcher-store',
-      interfaceKind: 'desktop',
-      dispatchTagPrincipal: DESKTOP_DISPATCH_TAG_PRINCIPAL,
-      grants: [WATCHER_STORE_GRANT],
-    };
-    const sub1Abort = new AbortController();
-    const sub2Abort = new AbortController();
-    const sub1 = await dispatcher.openStream(
-      'core.initiatedWork.watcher.store.admissionRequests',
-      { cursor: null },
-      {
-        caller: desktopPeer,
-        signal: sub1Abort.signal,
-        onFrame: () => undefined,
-      },
-    );
-    let requestArrived = (): void => undefined;
-    const arrivedPromise = new Promise<void>((resolve) => {
-      requestArrived = resolve;
-    });
-    const sub2 = await dispatcher.openStream(
-      'core.initiatedWork.watcher.store.admissionRequests',
-      { cursor: null },
-      {
-        caller: desktopPeer,
-        signal: sub2Abort.signal,
-        onFrame: (frame) => {
-          if (frame.kind === 'item') requestArrived();
-        },
-      },
-    );
-    try {
-      const startedAt = Date.now();
-      const readNow = (await dispatcher.query(
-        'core.initiatedWork.watcher.store.read',
-        { scope: 'canonical' },
-        { caller: desktopPeer },
-      )) as { canonical: { revision: string | null } };
-      const pendingCommit = dispatcher.instruction(
-        'core.initiatedWork.watcher.store.commit',
-        {
-          expectedCanonicalRevision: readNow.canonical.revision,
-          canonicalRows: [{ id: 'w-detach-fast' }],
-          admissionToken: 'tok-detach-fast',
-        },
-        { caller: desktopPeer },
-      );
-      await arrivedPromise;
-      // Detach sub2 (the active subscriber owning the pending request) while sub1 stays open.
-      sub2Abort.abort();
-      sub2.close();
-      await expect(pendingCommit).rejects.toMatchObject({
-        payload: {
-          kind: 'unavailable',
-          code: WATCHER_STORE_ERROR_CODES.admissionUnavailable,
-        },
-      });
-      expect(Date.now() - startedAt).toBeLessThan(2_000);
-    } finally {
-      sub1Abort.abort();
-      sub1.close();
-      sub2Abort.abort();
-      sub2.close();
-    }
-
-    // 4. Pre-enqueue aggregate byte cap rejects oversized commits immediately without waiting on a blocked head commit.
-    let unblockHead = (): void => undefined;
-    let markHeadEntered = (): void => undefined;
-    const headEntered = new Promise<void>((resolve) => {
-      markHeadEntered = resolve;
-    });
-    const blockedStore = new WatcherStore({
-      dataRoot: root,
-      platform: 'linux',
-      flushDirectory,
-      confirmAdmission: (): Promise<{ readonly outcome: 'admitted' }> =>
-        new Promise((resolve) => {
-          unblockHead = (): void => resolve({ outcome: 'admitted' });
-          markHeadEntered();
-        }),
-    });
-    const currentHead = await blockedStore.read('canonical', signal);
-    const headCommit = blockedStore.commit(
-      {
-        expectedCanonicalRevision: currentHead.canonical?.revision ?? null,
-        canonicalRows: [{ id: 'w-head-blocked' }],
-        admissionToken: 'tok-head-blocked',
-      },
-      signal,
-    );
-    await headEntered;
-    const oversizedRow = 'x'.repeat(WATCHER_STORE_MAX_FILE_BYTES + 128);
-    await expect(
-      blockedStore.commit(
-        {
-          expectedCanonicalRevision: null,
-          canonicalRows: [{ id: 'w-too-big', blob: oversizedRow }],
-        },
-        signal,
-      ),
-    ).rejects.toMatchObject({ payload: { kind: 'invalid_argument' } });
-    unblockHead();
-    await headCommit;
-  });
-
-  it('restricts core.initiatedWork.watcher.store.* to the launching desktop peer with WATCHER_STORE_GRANT', async () => {
-    const { module } = createWatcherStoreModule({
-      dataRoot: root,
-      platform: 'linux',
-      flushDirectory,
-    });
-    const dispatcher = createCanopyDispatcher({
-      profile: 'core+worker',
-      definitions: module.definitions,
-      handlers: module.handlers,
-    });
-    const desktopPeer: CanopyCallerDescriptor = {
-      principalId: 'local-desktop-user',
-      authorityId: 'desktop',
-      clientInstanceId: 'electron-main:watcher-store',
-      interfaceKind: 'desktop',
-      dispatchTagPrincipal: DESKTOP_DISPATCH_TAG_PRINCIPAL,
-      grants: [WATCHER_STORE_GRANT],
-    };
-    const otherPeer: CanopyCallerDescriptor = {
-      ...desktopPeer,
-      dispatchTagPrincipal: 'remote-peer',
-    };
-    const ungranted: CanopyCallerDescriptor = {
-      ...desktopPeer,
-      grants: [],
-    };
-
-    expect(
-      await dispatcher.query(
-        'core.initiatedWork.watcher.store.read',
-        { scope: 'both' },
-        { caller: desktopPeer },
-      ),
-    ).toEqual({
-      legacy: { revision: null, raw: null },
-      canonical: { revision: null, rows: [] },
-    });
-    await expect(
-      dispatcher.query(
-        'core.initiatedWork.watcher.store.read',
-        { scope: 'both' },
-        { caller: otherPeer },
-      ),
-    ).rejects.toMatchObject({ payload: { kind: 'permission_denied' } });
-    await expect(
-      dispatcher.query(
-        'core.initiatedWork.watcher.store.read',
-        { scope: 'both' },
-        { caller: ungranted },
-      ),
-    ).rejects.toMatchObject({ payload: { kind: 'permission_denied' } });
-  });
-  it('validates WatcherScheduler and tick contract (CAN-9910 S3a-1)', async () => {
-    const T0 = '2026-12-19T01:00:00Z';
-    const NOW = Date.parse(T0);
-    const k = 'owner.watcher.scheduler.tick' as const;
-    const [rk, L] = ['watcher.scheduler.tick', 'local_watcher'] as const;
-    const noop = (): void => undefined;
-    const row = (id: string, at: string, st = 'active'): CanopyJsonValue => ({
+    const watcher = (id: string, state: Row = {}, fields: Row = {}): Row => ({
+      version: 1,
       id,
-      status: st,
-      runtimeState: { kind: L, nextAttemptAt: at },
+      trigger: 'command_watch_resolved',
+      status: 'active',
+      label: id,
+      target: {
+        kind: 'command_watch',
+        command: 'test -f done',
+        cwd: '/work/task-1',
+        intervalSeconds: 60,
+        maxAttempts: 3,
+      },
+      destination: {
+        projectId: 'project-1',
+        worktreeId: 'task-1',
+        chatId: 'chat-1',
+      },
+      createdAt: armedAt,
+      updatedAt: armedAt,
+      dedupeKey: id,
+      runtimeState: {
+        kind: 'local_watcher',
+        attempts: 0,
+        nextAttemptAt: armedAt,
+        ...state,
+      },
+      ...fields,
     });
-    const wait = async (p: () => boolean): Promise<void> => {
-      for (let i = 0; i < 60 && !p(); i += 1)
-        await new Promise((r) => setTimeout(r, 5));
-      expect(p()).toBe(true);
+    const file = (watchers: Row[]): string =>
+      JSON.stringify({ version: 1, updatedAt: armedAt, watchers });
+    const isRows = (value: unknown): value is Row[] => Array.isArray(value);
+    const parsed = (raw: string): Row[] => {
+      const file: unknown = JSON.parse(raw);
+      const watchers: unknown =
+        typeof file === 'object' && file && Reflect.get(file, 'watchers');
+      if (!isRows(watchers)) throw new Error('Expected saved watchers.');
+      return watchers;
     };
-    expect(WORKER_PIPELINE_OWNER_SCOPES).toContain('core:watchers');
-    expect(WORKER_PIPELINE_OWNER_SERVED_REVISIONS[k]).toBe(1);
-    expect(workerPipelineOwnerRequestRevision({ action: k })).toBe(1);
-    expect(WORKER_PIPELINE_OWNER_RESULT_KIND[k]).toBe(rk);
-    const req = { action: k, watcherIds: ['w1'], revision: 'a'.repeat(64) };
-    expect(WorkerPipelineOwnerRequestSchema.parse(req)).toEqual(req);
-    const okRes = { kind: rk, status: 'done', nextCheckInMs: 500 };
-    expect(WorkerPipelineOwnerResultSchema.parse(okRes)).toEqual(okRes);
-    expect(dueLocalWatcherIds(null, NOW)).toEqual([]);
-    expect(dueLocalWatcherIds('{', NOW)).toEqual([]);
-    const cRs = { kind: L, nextAttemptAt: T0, cancellationPending: {} };
-    const ws = [
-      row('d2', T0),
-      row('d1', '2026-12-19T00:59:00Z', 'firing'),
-      row('fut', '2026-12-19T01:05:00Z'),
-      row('fin', T0, 'fired'),
-      { id: 'c', status: 'active', runtimeState: cRs },
-      { kind: 'admission_pending_watcher', watcher: row('w', T0) },
-    ];
-    const leg = JSON.stringify({ version: 1, updatedAt: T0, watchers: ws });
-    expect(dueLocalWatcherIds(leg, NOW)).toEqual(['d1', 'd2']);
-    let pres: 'attached' | 'detached' = 'detached';
-    let [emit, rel, to] = [noop, noop, noop];
-    let sig: AbortSignal | undefined;
-    const ts: [() => void, number][] = [];
-    const calls: string[][] = [];
-    const warns: string[] = [];
-    let next: WatcherSchedulerTickAnswer | 'hold' | 'err' | 'hang' = 'hold';
-    const base = { dataRoot: root, platform: 'linux', flushDirectory };
-    const { module, store, scheduler } = createWatcherStoreModule({
-      ...base,
+    const rows = async (): Promise<Row[]> =>
+      parsed(await readFile(join(dir, WATCHER_LEGACY_FILE_NAME), 'utf8'));
+    const exited = (exitCode: number, text = ''): CommandWatcherResult => ({
+      exitCode,
+      signal: null,
+      output: {
+        kind: 'inline',
+        text,
+        byteSize: text.length,
+        lineCount: text === '' ? 0 : 1,
+        complete: true,
+      },
+    });
+    const advance = (ms: number): void => {
+      at += ms;
+      for (const timer of [...timers])
+        if (timer.due <= at) {
+          timers.delete(timer);
+          timer.run();
+        }
+    };
+    const reaches = (check: () => boolean | Promise<boolean>): Promise<void> =>
+      until(() => {
+        advance(0);
+        return check();
+      });
+    const fires = (): Promise<void> =>
+      reaches(async () =>
+        (await rows()).every(({ status }) => status === 'firing'),
+      );
+    const read = async (): Promise<Read> => {
+      const { legacy } = WatcherStoreReadResultSchema.parse(
+        await app.query(
+          'core.initiatedWork.watcher.store.read',
+          { scope: 'legacy' },
+          { caller: desktop },
+        ),
+      );
+      return {
+        revision: legacy?.revision ?? null,
+        rows: parsed(legacy?.raw ?? file([])),
+      };
+    };
+    const write = (from: Read, next: Row[], whole = true): Promise<unknown> =>
+      app.instruction(
+        COMMIT,
+        {
+          expectedLegacyRevision: from.revision,
+          ...(whole
+            ? { legacy: { version: 1, updatedAt: armedAt, watchers: next } }
+            : {
+                legacyRowChanges: {
+                  updatedAt: armedAt,
+                  rows: toWatcherRowChanges(next, from.rows),
+                },
+              }),
+        },
+        { caller: desktop },
+      );
+    async function watch(
+      watchers: Row[],
+      run: Run | null,
+      options: Partial<WatcherStoreOptions> = {},
+    ): Promise<void> {
+      await writeFile(join(dir, WATCHER_LEGACY_FILE_NAME), file(watchers));
+      let presence: 'attached' | 'detached' = 'detached';
+      let changed = (): void => undefined;
+      prepare = jest.fn<ReturnType<Prepare>, Parameters<Prepare>>(() =>
+        Promise.resolve(run),
+      );
+      const { module } = createWatcherStoreModule({
+        ...base(),
+        now: () => new Date(at),
+        ...options,
+        commandWatchers: {
+          host: { prepare, close: () => Promise.resolve() },
+          presence: {
+            presence: () => presence,
+            onPresenceChange: (listener) => {
+              changed = listener;
+              return (): void => undefined;
+            },
+          },
+          options: {
+            now: () => at,
+            setTimer: (callback, ms) => {
+              const timer = { run: callback, due: at + ms };
+              timers.add(timer);
+              return (): void => void timers.delete(timer);
+            },
+          },
+        },
+      });
+      app = createCanopyDispatcher({ profile: 'core+worker', ...module });
+      connect = (): void => {
+        presence = 'attached';
+        changed();
+      };
+      const lifecycle = module.services?.[0];
+      await lifecycle?.start?.(signal);
+      stop = async (): Promise<void> => {
+        await lifecycle?.stop?.[3]?.(signal);
+      };
+    }
+    function running(): {
+      run: jest.Mock<ReturnType<Run>, Parameters<Run>>;
+      finish: () => void;
+    } {
+      const result = Promise.withResolvers<CommandWatcherResult | null>();
+      return {
+        run: jest.fn((stopped: AbortSignal) => {
+          stopped.addEventListener('abort', () => result.resolve(null));
+          return result.promise;
+        }),
+        finish: () => result.resolve(exited(0, 'ready')),
+      };
+    }
+    const found = {
+      status: 'firing',
+      runtimeState: {
+        attempts: 1,
+        running: false,
+        pendingDelivery: {
+          attempts: 0,
+          event: {
+            outcome: 'success',
+            reason: 'exit_zero',
+            attempts: 1,
+            exitCode: 0,
+            output: { text: 'ready' },
+          },
+        },
+      },
+    };
+
+    beforeEach(() => {
+      at = Date.parse('2026-12-25T09:00:00.000Z');
+      timers = new Set();
+      stop = (): Promise<void> => Promise.resolve();
+    });
+    afterEach(() => stop());
+
+    it('run once when the app has been away for a while, and keep the result for it', async () => {
+      const run = jest.fn(() => Promise.resolve(exited(0, 'ready')));
+      await watch([watcher('build')], run);
+      advance(awayMs - 1);
+      await read();
+      advance(awayMs - 1);
+      await settle();
+      expect(prepare).not.toHaveBeenCalled();
+      advance(1);
+      await fires();
+      expect(await rows()).toMatchObject([found]);
+      expect(prepare.mock.calls[0]?.[0]).toEqual({
+        watcherId: 'build',
+        projectId: 'project-1',
+        worktreeId: 'task-1',
+        command: 'test -f done',
+        cwd: '/work/task-1',
+        armedAt,
+      });
+      advance(24 * 60 * 60_000);
+      await settle();
+      expect(run).toHaveBeenCalledTimes(1);
+    });
+
+    it.each([true, false])(
+      'keep a running check and its result when the app opens and saves its older list (whole list: %s)',
+      async (whole) => {
+        const { run, finish } = running();
+        await watch([watcher('build')], run);
+        advance(awayMs);
+        await reaches(() => run.mock.calls.length === 1);
+        connect();
+        const during = await read();
+        expect(
+          dueLocalWatcherIds(
+            file(during.rows),
+            at + COMMAND_CHECK_LEASE_MS - 1,
+          ),
+        ).toEqual([]);
+        finish();
+        await fires();
+        await write(during, [...during.rows, watcher('added')], whole);
+        expect(await rows()).toMatchObject([found, { id: 'added' }]);
+        await write(await read(), during.rows, whole);
+        expect(await rows()).toMatchObject([found]);
+        const last = await read();
+        await write(last, [], whole);
+        expect(await rows()).toEqual([]);
+        await refused(
+          write(last, [watcher('late')], whole),
+          code('revisionChanged'),
+        );
+        expect(run).toHaveBeenCalledTimes(1);
+      },
+    );
+
+    it('try again after the interval and report the last try', async () => {
+      const run = jest.fn(() => Promise.resolve(exited(1)));
+      await watch([watcher('build', { attempts: 1 })], run);
+      advance(awayMs);
+      await reaches(async () =>
+        JSON.stringify(await rows()).includes('"running":false'),
+      );
+      expect(await rows()).toMatchObject([
+        {
+          status: 'active',
+          runtimeState: {
+            attempts: 2,
+            nextAttemptAt: new Date(at + 60_000).toISOString(),
+          },
+        },
+      ]);
+      advance(60_000);
+      await fires();
+      const event = { outcome: 'failure', reason: 'max_attempts', attempts: 3 };
+      expect(await rows()).toMatchObject([
+        { runtimeState: { pendingDelivery: { event } } },
+      ]);
+      expect(run).toHaveBeenCalledTimes(2);
+    });
+
+    it('count a try that a crash cut off, and never repeat it', async () => {
+      const cutOff = { running: true, nextAttemptAt: armedAt };
+      const run = jest.fn(() => Promise.resolve(exited(0)));
+      await watch(
+        [
+          watcher('more', { ...cutOff, attempts: 1 }),
+          watcher('last', { ...cutOff, attempts: 3 }),
+        ],
+        run,
+      );
+      advance(awayMs);
+      await fires();
+      const last = { reason: 'interrupted', attempts: 3 };
+      expect(await rows()).toMatchObject([
+        { runtimeState: { pendingDelivery: { event: { attempts: 2 } } } },
+        { runtimeState: { pendingDelivery: { event: last } } },
+      ]);
+      expect(run).toHaveBeenCalledTimes(1);
+      expect(
+        prepare.mock.calls.map(([check]) => check.interruptedAttempt),
+      ).toEqual([1, 3]);
+    });
+
+    const changing = (row: Row, change: Row): Row => {
+      const state = row.runtimeState;
+      const isState =
+        typeof state === 'object' && state !== null && !Array.isArray(state);
+      return {
+        ...row,
+        runtimeState: { ...(isState ? state : {}), ...change },
+      };
+    };
+    const neverStarts = async (
+      watchers: Row[],
+      meanwhile: Row = {},
+    ): Promise<Row[]> => {
+      let stopping: Promise<void> | undefined;
+      let left: Row[] = [];
+      await watch(watchers, async () => {
+        left = (await rows()).map((row) => changing(row, meanwhile));
+        await writeFile(join(dir, WATCHER_LEGACY_FILE_NAME), file(left));
+        stopping = stop();
+        return 'not_started';
+      });
+      advance(awayMs);
+      await reaches(() => stopping !== undefined);
+      await stopping;
+      return left;
+    };
+
+    it('give back a try that never started, and still count the one a crash cut off before it', async () => {
+      const cutOff = watcher('build', { attempts: 1, running: true });
+      expect(await neverStarts([cutOff])).toMatchObject([
+        { runtimeState: { attempts: 2, running: true } },
+      ]);
+      expect((await rows())[0]?.runtimeState).toEqual(cutOff.runtimeState);
+      await watch(await rows(), () => Promise.resolve(exited(0, 'ready')));
+      advance(awayMs);
+      await fires();
+      expect(prepare.mock.calls[0]?.[0].interruptedAttempt).toBe(1);
+      expect(await rows()).toMatchObject([
+        { runtimeState: { pendingDelivery: { event: { attempts: 2 } } } },
+      ]);
+    });
+
+    it.each<[string, Row]>([
+      ['started a newer try', { attempts: 2 }],
+      ['took a newer lease', { nextAttemptAt: '2026-12-26T09:00:00.000Z' }],
+      ['ended the try', { running: false }],
+      [
+        'saved a result',
+        {
+          pendingDelivery: {
+            eventId: 'event-1',
+            attempts: 0,
+            event: {
+              type: 'local_watcher_resolved',
+              completedAt: armedAt,
+              outcome: 'success',
+              reason: 'exit_zero',
+              attempts: 1,
+            },
+          },
+        },
+      ],
+    ])(
+      'do not give back a try after another service %s',
+      async (_what, theirs) => {
+        const left = await neverStarts([watcher('build')], theirs);
+        expect(left).toHaveLength(1);
+        expect(await rows()).toEqual(left);
+      },
+    );
+
+    it('keep a cancel the app saved when a try is given back', async () => {
+      const cancel = { cancellationPending: { previousStatus: 'active' } };
+      const own = watcher('build');
+      await neverStarts([own], cancel);
+      expect((await rows())[0]?.runtimeState).toEqual(
+        changing(own, cancel).runtimeState,
+      );
+    });
+
+    it('leave alone what only the app may run', async () => {
+      const place = { projectId: 'project-1', worktreeId: 'task-1' };
+      const chat = { ...place, chatId: 'chat-1' };
+      const elsewhere = { ...place, worktreeId: 'task-2', createdAt: armedAt };
+      const bot = { ...chat, projectId: `bot--${'0'.repeat(26)}` };
+      const left = [
+        watcher('refused'),
+        watcher('bot', {}, { destination: bot }),
+        watcher('bot-turn', {}, { botModeOrigins: ['app_advisor'] }),
+        watcher(
+          'delegate',
+          {},
+          { destination: { ...chat, delegationId: 'd' } },
+        ),
+        watcher('shared', {}, { executionContext: 'organization:acme' }),
+        watcher('elsewhere', {}, { executionScope: elsewhere }),
+        watcher('stopping', {
+          cancellationPending: { previousStatus: 'active' },
+        }),
+      ];
+      await watch(left, null);
+      advance(awayMs);
+      await reaches(() => prepare.mock.calls.length > 0);
+      await settle();
+      expect(await rows()).toEqual(left);
+      expect(
+        prepare.mock.calls.every(([check]) => check.watcherId === 'refused'),
+      ).toBe(true);
+    });
+
+    it('stop when their watcher is deleted', async () => {
+      const { run } = running();
+      await watch([watcher('build')], run);
+      advance(awayMs);
+      await reaches(() => run.mock.calls.length === 1);
+      connect();
+      await write(await read(), []);
+      await reaches(() => run.mock.calls[0]?.[0].aborted === true);
+      expect(await rows()).toEqual([]);
+    });
+
+    it('keep trying to save a result the disk refused, without running again', async () => {
+      let renames = 0;
+      const run = jest.fn(() => Promise.resolve(exited(0, 'ready')));
+      await watch([watcher('build')], run, {
+        rename: (from, to) =>
+          ++renames === 2
+            ? Promise.reject(new Error('disk full'))
+            : rename(from, to),
+      });
+      advance(awayMs);
+      await reaches(() =>
+        [...timers].some(({ due }) => renames === 2 && due === at + 1_000),
+      );
+      expect(await rows()).toMatchObject([
+        { status: 'active', runtimeState: { attempts: 1, running: true } },
+      ]);
+      advance(1_000);
+      await fires();
+      expect(await rows()).toMatchObject([found]);
+      expect(run).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  it('wakes the desktop for watchers that are due, and waits longer after each failure', async () => {
+    const T0 = '2026-12-19T01:00:00Z';
+    const row = (
+      id: string,
+      at: string,
+      status = 'active',
+    ): CanopyJsonValue => ({
+      id,
+      status,
+      runtimeState: { kind: 'local_watcher', nextAttemptAt: at },
+    });
+    const now = Date.parse(T0);
+    expect(dueLocalWatcherIds('{', now)).toEqual([]);
+    expect(
+      dueLocalWatcherIds(
+        JSON.stringify({
+          version: 1,
+          updatedAt: T0,
+          watchers: [
+            row('due', T0),
+            row('overdue', '2026-12-19T00:59:00Z', 'firing'),
+            row('later', '2026-12-19T01:05:00Z'),
+            row('fired', T0, 'fired'),
+            {
+              id: 'cancelling',
+              status: 'active',
+              runtimeState: {
+                kind: 'local_watcher',
+                nextAttemptAt: T0,
+                cancellationPending: {},
+              },
+            },
+            { kind: 'admission_pending_watcher', watcher: row('w', T0) },
+          ],
+        }),
+        now,
+      ),
+    ).toEqual(['overdue', 'due']);
+
+    let attached = false;
+    let changed = (): void => undefined;
+    let expire = (): void => undefined;
+    const timers: { run: () => void; ms: number }[] = [];
+    const ticks: { ids: readonly string[]; signal: AbortSignal }[] = [];
+    let answer: () => Promise<WatcherSchedulerTickAnswer> = () =>
+      Promise.resolve({ status: 'done', nextCheckInMs: 500 });
+    const { module, store } = createWatcherStoreModule({
+      ...base(),
       scheduler: {
         host: {
-          presence: () => pres,
-          onPresenceChange: (f) => ((emit = f), noop),
-          tick: (r, s) => {
-            calls.push([...r.watcherIds]);
-            sig = s;
-            if (next === 'err') return Promise.reject(new Error('boom'));
-            if (next === 'hang') return new Promise(noop);
-            if (next !== 'hold') return Promise.resolve(next);
-            const done = { status: 'done' as const };
-            return new Promise((ok) => void (rel = (): void => ok(done)));
+          presence: () => (attached ? 'attached' : 'detached'),
+          onPresenceChange: (listener) => {
+            changed = listener;
+            return (): undefined => undefined;
+          },
+          tick: ({ watcherIds }, tick) => {
+            ticks.push({ ids: watcherIds, signal: tick });
+            return answer();
           },
         },
         options: {
-          now: () => NOW,
+          now: () => now,
           tickTimeoutMs: 999,
           backoffMinMs: 100,
           backoffMaxMs: 300,
-          warn: (m) => void warns.push(m),
-          setTimer: (r, ms) => (ms === 999 ? (to = r) : ts.push([r, ms]), noop),
+          setTimer: (run, ms) => {
+            if (ms === 999) expire = run;
+            else timers.push({ run, ms });
+            return (): undefined => undefined;
+          },
         },
       },
     });
-    const svc = module.services?.[0];
-    expect(svc?.name).toBe('core.initiatedWork.watcherScheduler');
-    expect(scheduler).toBeInstanceOf(WatcherScheduler);
-    await svc?.start?.(signal);
-    let lRev: string | null = null;
-    const put = async (w: CanopyJsonValue): Promise<void> => {
-      const legacy = { version: 1 as const, updatedAt: T0, watchers: [w] };
-      const c = { expectedLegacyRevision: lRev, legacy };
-      lRev = (await store.commit(c, signal)).legacyRevision;
+    const presence = (value: boolean): void => {
+      attached = value;
+      changed();
     };
-    const setPres = (p: 'attached' | 'detached'): void => ((pres = p), emit());
-    const fire = async (a?: typeof next, f = ts.at(-1)?.[0]): Promise<void> => {
-      if (a !== undefined) next = a;
-      const n = ts.length;
-      f?.();
-      await wait(() => ts.length > n);
-    };
-    await put(row('w1', '2026-12-19T00:59:00Z'));
-    expect(calls).toHaveLength(0);
-    setPres('attached');
-    await wait(() => calls.length === 1);
-    expect(calls[0]).toEqual(['w1']);
-    for (let i = 0; i < 2; i += 1) scheduler?.kick();
-    await fire({ status: 'done', nextCheckInMs: 500 }, rel);
-    await fire({ status: 'busy' });
-    await fire({ status: 'not_ready' });
-    await fire('err');
-    await fire({ status: 'done', nextCheckInMs: 250 });
-    expect(ts.map(([, ms]) => ms)).toEqual([500, 100, 200, 300, 250]);
-    await put(row('w2', '2026-12-19T01:00:05Z'));
-    await wait(() => ts.at(-1)?.[1] === 5_000);
-    next = 'hang';
-    await put(row('w3', T0));
-    await wait(() => calls.length === 7);
-    const s1 = sig;
-    setPres('detached');
-    setPres('attached');
-    await wait(() => calls.length === 8);
-    const s2 = sig;
-    await fire(undefined, to);
-    ts.at(-1)?.[0]();
-    await wait(() => calls.length === 9);
-    await svc?.stop?.[3]?.(signal);
-    scheduler?.kick();
-    expect(s1?.aborted && s2?.aborted && sig?.aborted).toBe(true);
-    expect([ts.at(-1)?.[1], warns.length, ts.length]).toEqual([100, 2, 7]);
+    const waits = (count: number): Promise<void> =>
+      until(() => timers.length === count);
+    const [scheduler] = module.services ?? [];
+    await scheduler.start?.(signal);
+    try {
+      await commit(store, { legacy: [row('w1', '2026-12-19T00:59:00Z')] });
+      await settle();
+      expect(ticks).toEqual([]);
+      presence(true);
+      await waits(1);
+      expect(ticks[0].ids).toEqual(['w1']);
+      for (const next of [
+        (): typeof answer extends () => infer R ? R : never =>
+          Promise.resolve({ status: 'busy' }),
+        (): Promise<{ status: 'not_ready' }> =>
+          Promise.resolve({ status: 'not_ready' as const }),
+        (): Promise<never> => Promise.reject(new Error('boom')),
+        (): Promise<{ status: 'done'; nextCheckInMs: number }> =>
+          Promise.resolve({ status: 'done' as const, nextCheckInMs: 250 }),
+      ]) {
+        answer = next;
+        const count = timers.length;
+        timers[count - 1].run();
+        await waits(count + 1);
+      }
+      expect(timers.map(({ ms }) => ms)).toEqual([500, 100, 200, 300, 250]);
+      await commit(store, { legacy: [row('w2', '2026-12-19T01:00:05Z')] });
+      await waits(6);
+      expect(timers[5].ms).toBe(5_000);
+
+      answer = (): Promise<WatcherSchedulerTickAnswer> =>
+        new Promise(() => undefined);
+      await commit(store, { legacy: [row('w3', T0)] });
+      await until(() => ticks.length === 6);
+      presence(false);
+      presence(true);
+      await until(() => ticks.length === 7);
+      expire();
+      await waits(7);
+      expect(timers[6].ms).toBe(100);
+      timers[6].run();
+      await until(() => ticks.length === 8);
+    } finally {
+      await scheduler.stop?.[3]?.(signal);
+    }
+    expect(ticks.slice(5).map((tick) => tick.signal.aborted)).toEqual([
+      true,
+      true,
+      true,
+    ]);
   });
 
-  it('enforces peer grants, keyed idempotency, bounded holds, and delivery ack deduplication for watcher control and agent ops (CAN-9910)', async () => {
-    let detachListener: (() => void) | undefined;
-    const listWatchers = jest.fn(() =>
-      Promise.resolve({
-        accepted: true,
-        report: '{"catalog":[]}',
-      }),
-    );
-    const createWatchers = jest.fn(() =>
-      Promise.resolve({
-        accepted: true,
-        report: '{"ok":true}',
-      }),
-    );
-    const deleteWatchers = jest.fn(() =>
-      Promise.resolve({
-        accepted: true,
-        report: '{"results":[]}',
-      }),
-    );
-    const setFiringHold = jest.fn((): Promise<void> => Promise.resolve());
-    const releaseFiringHold = jest.fn((): Promise<void> => Promise.resolve());
-    const acknowledgeDelivery = jest.fn(() =>
-      Promise.resolve({ acknowledged: true }),
-    );
-    const controlHost: WatcherControlHost = {
-      listWatchers,
-      createWatchers,
-      deleteWatchers,
-      setFiringHold,
-      releaseFiringHold,
-      acknowledgeDelivery,
-      onOwnerDetach: (fn) => {
-        detachListener = fn;
-        return () => {
-          detachListener = undefined;
-        };
-      },
-    };
-    const { module } = createWatcherStoreModule({
-      dataRoot: root,
-      platform: 'linux',
-      flushDirectory,
-      controlHost,
-    });
-    const dispatcher = createCanopyDispatcher({
-      profile: 'core+worker',
-      definitions: module.definitions,
-      handlers: module.handlers,
-    });
-    const peer: CanopyCallerDescriptor = {
-      principalId: 'local-desktop-user',
-      authorityId: 'desktop',
-      clientInstanceId: 'electron-main:watcher-control',
-      interfaceKind: 'desktop',
-      dispatchTagPrincipal: DESKTOP_DISPATCH_TAG_PRINCIPAL,
-      grants: [
-        WATCHER_STORE_GRANT,
-        CORE_INITIATED_WORK_WATCHER_GRANTS.read,
-        CORE_INITIATED_WORK_WATCHER_GRANTS.write,
-      ],
-    };
+  describe('control', () => {
     const recipient = {
       workspaceId: 'ws-1',
       worktreeId: 'wt-1',
       chatId: 'c-1',
     };
-
-    // Dedicated narrow grants: core.initiatedWork.read does NOT admit watcher.list,
-    // and non-peer callers are refused even when holding all watcher grants.
-    await expect(
-      dispatcher.query(
-        'core.initiatedWork.watcher.list',
-        { recipient, search: {} },
-        { caller: { ...peer, grants: ['core.initiatedWork.read'] } },
-      ),
-    ).rejects.toMatchObject({ payload: { kind: 'permission_denied' } });
-    await expect(
-      dispatcher.query(
-        'core.initiatedWork.watcher.list',
-        { recipient, search: {} },
-        { caller: { ...peer, dispatchTagPrincipal: 'other-peer' } },
-      ),
-    ).rejects.toMatchObject({ payload: { kind: 'permission_denied' } });
-    await expect(
-      dispatcher.instruction(
-        'core.initiatedWork.watcher.firingHold.set',
-        {
-          scope: 'worktree',
-          projectId: 'proj-1',
-          worktreeId: 'wt-1',
-          chatId: 'chat-1',
-        },
-        { caller: { ...peer, dispatchTagPrincipal: 'other-peer' } },
-      ),
-    ).rejects.toMatchObject({ payload: { kind: 'permission_denied' } });
-
-    // Local command/wakeup requires createdBy before hitting the owner host.
-    await expect(
-      dispatcher.instruction(
-        'core.initiatedWork.watcher.create',
+    const away = 'core.initiatedWork.watcher.unavailable';
+    const failure = (
+      kind: CanopyErrorPayload['kind'],
+      name?: CanopyErrorPayload['code'],
+    ): CanopyOperationError =>
+      new CanopyOperationError({
+        kind,
+        ...(name && { code: name }),
+        message: 'No.',
+        retry: { kind: 'never' },
+      });
+    const createWatchers = jest.fn<
+      Promise<{ accepted: true; report: string }>,
+      []
+    >();
+    const acknowledgeDelivery = jest.fn<
+      ReturnType<WatcherControlHost['acknowledgeDelivery']>,
+      Parameters<WatcherControlHost['acknowledgeDelivery']>
+    >();
+    const setFiringHold = jest.fn<Promise<void>, []>();
+    const releaseFiringHold = jest.fn<Promise<void>, []>();
+    let detach: () => void;
+    let dispatcher: CanopyDispatcher;
+    const send = (
+      name: string,
+      params: object,
+      caller: Partial<CanopyCallerDescriptor> = {},
+      idempotencyKey?: string,
+    ): Promise<unknown> =>
+      dispatcher.instruction(`core.initiatedWork.watcher.${name}`, params, {
+        caller: { ...desktop, ...caller },
+        ...(idempotencyKey && { metadata: { idempotencyKey } }),
+      });
+    const create = (key: string, extra: object = {}): Promise<unknown> =>
+      send(
+        'create',
         {
           recipient,
           request: { kind: 'wakeup', delaySeconds: 60 },
-          _meta: { idempotencyKey: 'k-missing-creator' },
-        },
-        { caller: peer, metadata: { idempotencyKey: 'k-missing-creator' } },
-      ),
-    ).rejects.toMatchObject({ payload: { kind: 'invalid_argument' } });
-    expect(createWatchers).not.toHaveBeenCalled();
-
-    // Mismatched metadata vs _meta idempotency key is rejected.
-    await expect(
-      dispatcher.instruction(
-        'core.initiatedWork.watcher.delete',
-        {
-          recipient,
-          watcherIds: ['w-1'],
-          _meta: { idempotencyKey: 'k-param' },
-        },
-        { caller: peer, metadata: { idempotencyKey: 'k-meta' } },
-      ),
-    ).rejects.toMatchObject({ payload: { kind: 'invalid_argument' } });
-
-    // Transient unavailable failure is forgotten so a same-key retry succeeds,
-    // while a succeeded call replays without re-invoking the host and rejects
-    // mismatched parameters with conflict.
-    createWatchers.mockRejectedValueOnce(
-      new CanopyOperationError({
-        kind: 'failed_precondition',
-        code: 'core.initiatedWork.watcher.unavailable',
-        message: 'detached',
-        retry: { kind: 'never' },
-      }),
-    );
-    const createParams = {
-      recipient,
-      request: { kind: 'wakeup' as const, delaySeconds: 120 },
-      createdBy: 'tool-1',
-      chatTurn: true,
-      _meta: { idempotencyKey: 'k-create-1' },
-    };
-    await expect(
-      dispatcher.instruction(
-        'core.initiatedWork.watcher.create',
-        createParams,
-        { caller: peer, metadata: { idempotencyKey: 'k-create-1' } },
-      ),
-    ).rejects.toMatchObject({
-      payload: {
-        kind: 'failed_precondition',
-        code: 'core.initiatedWork.watcher.unavailable',
-      },
-    });
-    const first = await dispatcher.instruction(
-      'core.initiatedWork.watcher.create',
-      createParams,
-      { caller: peer, metadata: { idempotencyKey: 'k-create-1' } },
-    );
-    const replayed = await dispatcher.instruction(
-      'core.initiatedWork.watcher.create',
-      createParams,
-      { caller: peer, metadata: { idempotencyKey: 'k-create-1' } },
-    );
-    expect(first).toEqual({ accepted: true, report: '{"ok":true}' });
-    expect(replayed).toEqual(first);
-    expect(createWatchers).toHaveBeenCalledTimes(2);
-    await expect(
-      dispatcher.instruction(
-        'core.initiatedWork.watcher.create',
-        {
-          ...createParams,
-          request: { kind: 'wakeup', delaySeconds: 180 },
-        },
-        { caller: peer, metadata: { idempotencyKey: 'k-create-1' } },
-      ),
-    ).rejects.toMatchObject({ payload: { kind: 'conflict' } });
-
-    // Identifier validation on firingHold and delivery.acknowledge.
-    await expect(
-      dispatcher.instruction(
-        'core.initiatedWork.watcher.firingHold.set',
-        {
-          scope: 'worktree',
-          projectId: '../bad',
-          worktreeId: 'wt-1',
-          chatId: 'chat-1',
-        },
-        { caller: peer },
-      ),
-    ).rejects.toMatchObject({ payload: { kind: 'invalid_argument' } });
-    await expect(
-      dispatcher.instruction(
-        'core.initiatedWork.watcher.delivery.acknowledge',
-        {
-          watcherId: '../bad',
-          deliveryId: 'del-1',
-          ok: true,
-        },
-        { caller: peer },
-      ),
-    ).rejects.toMatchObject({ payload: { kind: 'invalid_argument' } });
-
-    // Initial delivery receipt reaches the desktop owner cleanly.
-    expect(
-      await dispatcher.instruction(
-        'core.initiatedWork.watcher.delivery.acknowledge',
-        {
-          watcherId: 'watcher-1',
-          deliveryId: 'del-1',
-          stage: 'received',
-          ok: true,
-        },
-        { caller: peer },
-      ),
-    ).toEqual({ ok: true, acknowledged: true });
-
-    // Keyed create: pre-dispatch cancelled is forgotten; post-dispatch outcomeUnknown is retained.
-    createWatchers.mockRejectedValueOnce(
-      new CanopyOperationError({
-        kind: 'cancelled',
-        message: 'Cancelled before dispatch.',
-        retry: { kind: 'never' },
-      }),
-    );
-    await expect(
-      dispatcher.instruction(
-        'core.initiatedWork.watcher.create',
-        {
-          recipient,
-          request: { kind: 'wakeup', delaySeconds: 120 },
-          createdBy: 'tool-call-cancel',
+          createdBy: 'tool-1',
           chatTurn: true,
-          _meta: { idempotencyKey: 'k-create-cancel' },
+          _meta: { idempotencyKey: key },
+          ...extra,
         },
-        { caller: peer, metadata: { idempotencyKey: 'k-create-cancel' } },
-      ),
-    ).rejects.toMatchObject({ payload: { kind: 'cancelled' } });
-    // Retry with same key succeeds because pre-dispatch cancel was forgotten.
-    createWatchers.mockResolvedValueOnce({
-      accepted: true,
-      report: '{"ok":"retried"}',
-    });
-    expect(
-      await dispatcher.instruction(
-        'core.initiatedWork.watcher.create',
-        {
-          recipient,
-          request: { kind: 'wakeup', delaySeconds: 120 },
-          createdBy: 'tool-call-cancel',
-          chatTurn: true,
-          _meta: { idempotencyKey: 'k-create-cancel' },
-        },
-        { caller: peer, metadata: { idempotencyKey: 'k-create-cancel' } },
-      ),
-    ).toEqual({ accepted: true, report: '{"ok":"retried"}' });
-
-    const callsBeforeUnknown = createWatchers.mock.calls.length;
-    createWatchers.mockRejectedValueOnce(
-      new CanopyOperationError({
-        kind: 'unavailable',
-        code: 'core.runtime.outcomeUnknown',
-        message: 'Outcome unknown after dispatch.',
-        retry: { kind: 'never' },
-      }),
-    );
-    await expect(
-      dispatcher.instruction(
-        'core.initiatedWork.watcher.create',
-        {
-          recipient,
-          request: { kind: 'wakeup', delaySeconds: 180 },
-          createdBy: 'tool-call-unknown',
-          chatTurn: true,
-          _meta: { idempotencyKey: 'k-create-unknown' },
-        },
-        { caller: peer, metadata: { idempotencyKey: 'k-create-unknown' } },
-      ),
-    ).rejects.toMatchObject({
-      payload: { kind: 'unavailable', code: 'core.runtime.outcomeUnknown' },
-    });
-    // Retry with the same key returns cached outcomeUnknown without re-invoking host.
-    await expect(
-      dispatcher.instruction(
-        'core.initiatedWork.watcher.create',
-        {
-          recipient,
-          request: { kind: 'wakeup', delaySeconds: 180 },
-          createdBy: 'tool-call-unknown',
-          chatTurn: true,
-          _meta: { idempotencyKey: 'k-create-unknown' },
-        },
-        { caller: peer, metadata: { idempotencyKey: 'k-create-unknown' } },
-      ),
-    ).rejects.toMatchObject({
-      payload: { kind: 'unavailable', code: 'core.runtime.outcomeUnknown' },
-    });
-    expect(createWatchers).toHaveBeenCalledTimes(callsBeforeUnknown + 1);
-
-    // Retrying create/delete with the same idempotencyKey and refreshed _meta
-    // (traceparent / deadlineAt) replays the first outcome instead of returning conflict.
-    const createCallsBeforeMetaRetry = createWatchers.mock.calls.length;
-    const createMetaParams = {
-      recipient,
-      request: { kind: 'wakeup' as const, delaySeconds: 60 },
-      createdBy: 'tool-meta-retry',
-      chatTurn: true,
-      _meta: {
-        idempotencyKey: 'k-meta-retry-1',
-        traceparent: '00-11111111111111111111111111111111-1111111111111111-01',
-      },
-    };
-    const firstMetaCreate = await dispatcher.instruction(
-      'core.initiatedWork.watcher.create',
-      createMetaParams,
-      { caller: peer, metadata: { idempotencyKey: 'k-meta-retry-1' } },
-    );
-    const secondMetaCreate = await dispatcher.instruction(
-      'core.initiatedWork.watcher.create',
-      {
-        ...createMetaParams,
-        _meta: {
-          idempotencyKey: 'k-meta-retry-1',
-          traceparent:
-            '00-22222222222222222222222222222222-2222222222222222-01',
-        },
-      },
-      { caller: peer, metadata: { idempotencyKey: 'k-meta-retry-1' } },
-    );
-    expect(secondMetaCreate).toEqual(firstMetaCreate);
-    expect(createWatchers.mock.calls.length).toBe(
-      createCallsBeforeMetaRetry + 1,
-    );
-
-    // Pre-dispatch resource_exhausted (e.g. full owner scope) is forgotten by KeyedOutcomes.
-    createWatchers.mockRejectedValueOnce(
-      new CanopyOperationError({
-        kind: 'resource_exhausted',
-        message: 'owner queue full',
-        retry: { kind: 'never' },
-      }),
-    );
-    const scopeFullParams = {
-      recipient,
-      request: { kind: 'wakeup' as const, delaySeconds: 60 },
-      createdBy: 'tool-scope-full',
-      chatTurn: true,
-      _meta: { idempotencyKey: 'k-scope-full-1' },
-    };
-    await expect(
-      dispatcher.instruction(
-        'core.initiatedWork.watcher.create',
-        scopeFullParams,
-        { caller: peer, metadata: { idempotencyKey: 'k-scope-full-1' } },
-      ),
-    ).rejects.toMatchObject({ payload: { kind: 'resource_exhausted' } });
-    expect(
-      await dispatcher.instruction(
-        'core.initiatedWork.watcher.create',
-        scopeFullParams,
-        { caller: peer, metadata: { idempotencyKey: 'k-scope-full-1' } },
-      ),
-    ).toEqual({ accepted: true, report: '{"ok":true}' });
-
-    // Delivery ack delegates to the desktop owner's pending waiter so retries after
-    // failed delivery attempts (reusing deliveryId) still reach the owner and succeed.
-    acknowledgeDelivery
-      .mockResolvedValueOnce({ acknowledged: true })
-      .mockResolvedValueOnce({ acknowledged: true })
-      .mockResolvedValueOnce({ acknowledged: true })
-      .mockResolvedValueOnce({ acknowledged: false });
-    expect(
-      await dispatcher.instruction(
-        'core.initiatedWork.watcher.delivery.acknowledge',
-        {
-          watcherId: 'watcher-1',
-          deliveryId: 'del-1',
-          stage: 'completed',
-          ok: false,
-          error: 'renderer busy',
-        },
-        { caller: peer },
-      ),
-    ).toEqual({ ok: true, acknowledged: true });
-    // Retry with the exact same deliveryId receives both received and completed acks.
-    expect(
-      await dispatcher.instruction(
-        'core.initiatedWork.watcher.delivery.acknowledge',
-        {
-          watcherId: 'watcher-1',
-          deliveryId: 'del-1',
-          stage: 'received',
-          ok: true,
-        },
-        { caller: peer },
-      ),
-    ).toEqual({ ok: true, acknowledged: true });
-    expect(
-      await dispatcher.instruction(
-        'core.initiatedWork.watcher.delivery.acknowledge',
-        {
-          watcherId: 'watcher-1',
-          deliveryId: 'del-1',
-          stage: 'completed',
-          ok: true,
-        },
-        { caller: peer },
-      ),
-    ).toEqual({ ok: true, acknowledged: true });
-    // Duplicate ack after owner settles returns acknowledged: false.
-    expect(
-      await dispatcher.instruction(
-        'core.initiatedWork.watcher.delivery.acknowledge',
-        {
-          watcherId: 'watcher-1',
-          deliveryId: 'del-1',
-          stage: 'completed',
-          ok: true,
-        },
-        { caller: peer },
-      ),
-    ).toEqual({ ok: true, acknowledged: false });
-    expect(acknowledgeDelivery).toHaveBeenCalledTimes(5);
-
-    // Firing hold cap (512): fill to 511, then verify two concurrent distinct sets
-    // reserve capacity up front so only one is admitted (never > 512).
-    for (let i = 0; i < MAX_HELD_CHAT_TARGETS - 1; i += 1) {
-      await dispatcher.instruction(
-        'core.initiatedWork.watcher.firingHold.set',
-        {
-          scope: 'worktree',
-          projectId: 'proj-1',
-          worktreeId: 'wt-1',
-          chatId: `chat-${i}`,
-        },
-        { caller: peer },
+        {},
+        key,
       );
-    }
-    let resolveSlot512!: () => void;
-    setFiringHold.mockImplementationOnce(
-      () =>
-        new Promise<void>((resolve) => {
-          resolveSlot512 = resolve;
-        }),
-    );
-    const pending512 = dispatcher.instruction(
-      'core.initiatedWork.watcher.firingHold.set',
-      {
-        scope: 'worktree',
-        projectId: 'proj-1',
-        worktreeId: 'wt-1',
-        chatId: 'chat-511',
-      },
-      { caller: peer },
-    );
-    await expect(
-      dispatcher.instruction(
-        'core.initiatedWork.watcher.firingHold.set',
-        {
-          scope: 'worktree',
-          projectId: 'proj-1',
-          worktreeId: 'wt-1',
-          chatId: 'chat-512-concurrent-overflow',
-        },
-        { caller: peer },
-      ),
-    ).rejects.toMatchObject({ payload: { kind: 'resource_exhausted' } });
-    resolveSlot512();
-    expect(await pending512).toEqual({ ok: true });
+    const target = {
+      scope: 'worktree',
+      projectId: 'proj-1',
+      worktreeId: 'wt-1',
+      chatId: 'chat-0',
+    };
+    const hold = (chatId: string): Promise<unknown> =>
+      send('firingHold.set', { ...target, chatId });
+    const release = (chatId: string): Promise<unknown> =>
+      send('firingHold.release', { ...target, chatId });
 
-    // A newer failed set on an already-confirmed key preserves the confirmed hold.
-    setFiringHold.mockRejectedValueOnce(
-      new CanopyOperationError({
-        kind: 'failed_precondition',
-        code: 'core.initiatedWork.watcher.unavailable',
-        message: 'transient error',
-        retry: { kind: 'never' },
-      }),
-    );
-    await expect(
-      dispatcher.instruction(
-        'core.initiatedWork.watcher.firingHold.set',
-        {
-          scope: 'worktree',
-          projectId: 'proj-1',
-          worktreeId: 'wt-1',
-          chatId: 'chat-0',
+    beforeEach(() => {
+      let count = 0;
+      createWatchers
+        .mockReset()
+        .mockImplementation(() =>
+          Promise.resolve({ accepted: true, report: `created ${++count}` }),
+        );
+      for (const mock of [setFiringHold, releaseFiringHold])
+        mock.mockReset().mockResolvedValue(undefined);
+      acknowledgeDelivery
+        .mockReset()
+        .mockResolvedValue({ acknowledged: false });
+      const controlHost: WatcherControlHost = {
+        listWatchers: () => Promise.resolve({ accepted: true, report: '{}' }),
+        createWatchers,
+        deleteWatchers: () => Promise.resolve({ accepted: true, report: '{}' }),
+        setFiringHold,
+        releaseFiringHold,
+        acknowledgeDelivery,
+        onOwnerDetach: (listener) => {
+          detach = listener;
+          return () => undefined;
         },
-        { caller: peer },
-      ),
-    ).rejects.toMatchObject({
-      payload: { code: 'core.initiatedWork.watcher.unavailable' },
+      };
+      dispatcher = serve({ controlHost });
     });
-    // Still at 512/512 because chat-0 stayed confirmed.
-    await expect(
-      dispatcher.instruction(
-        'core.initiatedWork.watcher.firingHold.set',
-        {
-          scope: 'worktree',
-          projectId: 'proj-1',
-          worktreeId: 'wt-1',
-          chatId: 'chat-overflow',
-        },
-        { caller: peer },
-      ),
-    ).rejects.toMatchObject({ payload: { kind: 'resource_exhausted' } });
 
-    // A failed release does NOT drop the daemon's hold until the owner confirms it.
-    releaseFiringHold.mockRejectedValueOnce(
-      new CanopyOperationError({
-        kind: 'failed_precondition',
-        code: 'core.initiatedWork.watcher.unavailable',
-        message: 'owner unavailable',
-        retry: { kind: 'never' },
-      }),
-    );
-    await expect(
-      dispatcher.instruction(
-        'core.initiatedWork.watcher.firingHold.release',
-        {
-          scope: 'worktree',
-          projectId: 'proj-1',
-          worktreeId: 'wt-1',
-          chatId: 'chat-0',
-        },
-        { caller: peer },
-      ),
-    ).rejects.toMatchObject({
-      payload: { code: 'core.initiatedWork.watcher.unavailable' },
+    it('is closed to every caller but the desktop that started the daemon', async () => {
+      const key = { _meta: { idempotencyKey: 'k' } };
+      const ack = { watcherId: 'w', deliveryId: 'd', ok: true };
+      const wakeup = { kind: 'wakeup', delaySeconds: 60 };
+      const list = 'core.initiatedWork.watcher.list';
+      const read = 'core.initiatedWork.watcher.store.read';
+      const instructions: Record<string, object> = {
+        create: { recipient, request: wakeup, createdBy: 't', ...key },
+        delete: { recipient, watcherIds: ['w-1'], ...key },
+        'firingHold.set': target,
+        'firingHold.release': target,
+        'delivery.acknowledge': ack,
+        'store.commit': botWatcher,
+        'store.admission.respond': { requestId: 'r', outcome: 'admitted' },
+      };
+      for (const caller of [
+        { grants: [] },
+        { dispatchTagPrincipal: 'remote-peer' },
+        { dispatchTagPrincipal: undefined },
+      ]) {
+        const options = { caller: { ...desktop, ...caller } };
+        for (const [name, params] of [
+          [list, { recipient, search: {} }],
+          [read, { scope: 'both' }],
+        ] as const)
+          await refused(dispatcher.query(name, params, options), denied);
+        for (const [name, params] of Object.entries(instructions))
+          await refused(
+            send(name, params, caller, '_meta' in params ? 'k' : undefined),
+            denied,
+          );
+      }
+      await refused(
+        serve().query(list, { recipient, search: {} }, { caller: desktop }),
+        code(away),
+      );
+      for (const unsafe of [
+        send('firingHold.set', { ...target, projectId: '../bad' }),
+        send('delivery.acknowledge', { ...ack, watcherId: '../bad' }),
+        create('k', { createdBy: undefined }),
+        send('delete', instructions.delete, {}, 'other-key'),
+      ])
+        await refused(unsafe, invalid);
+      expect(acknowledgeDelivery).not.toHaveBeenCalled();
+      const completed = { ...ack, stage: 'completed' };
+      const acknowledgements = [
+        ack,
+        { ...completed, ok: false, error: 'renderer busy' },
+        { ...ack, stage: 'received' },
+        completed,
+        completed,
+      ];
+      for (const [index, params] of acknowledgements.entries()) {
+        const acknowledged =
+          index !== 0 && index !== acknowledgements.length - 1;
+        acknowledgeDelivery.mockResolvedValueOnce({ acknowledged });
+        expect(await send('delivery.acknowledge', params)).toEqual({
+          ok: true,
+          acknowledged,
+        });
+      }
+      expect(
+        acknowledgeDelivery.mock.calls.map(([params]): object => params),
+      ).toEqual(acknowledgements);
+      expect(createWatchers).not.toHaveBeenCalled();
     });
-    // Still at 512/512 because release failed transiently.
-    await expect(
-      dispatcher.instruction(
-        'core.initiatedWork.watcher.firingHold.set',
-        {
-          scope: 'worktree',
-          projectId: 'proj-1',
-          worktreeId: 'wt-1',
-          chatId: 'chat-overflow-after-failed-release',
-        },
-        { caller: peer },
-      ),
-    ).rejects.toMatchObject({ payload: { kind: 'resource_exhausted' } });
 
-    // A transient resource_exhausted release (e.g. full owner scope) also keeps
-    // the daemon hold cache slot intact until the owner confirms release.
-    releaseFiringHold.mockRejectedValueOnce(
-      new CanopyOperationError({
-        kind: 'resource_exhausted',
-        message: 'owner scope full',
-        retry: { kind: 'never' },
-      }),
-    );
-    await expect(
-      dispatcher.instruction(
-        'core.initiatedWork.watcher.firingHold.release',
-        {
-          scope: 'worktree',
-          projectId: 'proj-1',
-          worktreeId: 'wt-1',
-          chatId: 'chat-0',
-        },
-        { caller: peer },
-      ),
-    ).rejects.toMatchObject({ payload: { kind: 'resource_exhausted' } });
-    await expect(
-      dispatcher.instruction(
-        'core.initiatedWork.watcher.firingHold.set',
-        {
-          scope: 'worktree',
-          projectId: 'proj-1',
-          worktreeId: 'wt-1',
-          chatId: 'chat-overflow-after-resource-exhausted-release',
-        },
-        { caller: peer },
-      ),
-    ).rejects.toMatchObject({ payload: { kind: 'resource_exhausted' } });
-
-    // A non-retryable release failure (e.g. internal) clears the daemon's cached
-    // hold entry so the slot is not leaked against the 512-target admission cap.
-    releaseFiringHold.mockRejectedValueOnce(
-      new CanopyOperationError({
-        kind: 'internal',
-        message: 'owner release handler failed',
-        retry: { kind: 'never' },
-      }),
-    );
-    await expect(
-      dispatcher.instruction(
-        'core.initiatedWork.watcher.firingHold.release',
-        {
-          scope: 'worktree',
-          projectId: 'proj-1',
-          worktreeId: 'wt-1',
-          chatId: 'chat-0',
-        },
-        { caller: peer },
-      ),
-    ).rejects.toMatchObject({ payload: { kind: 'internal' } });
-    expect(
-      await dispatcher.instruction(
-        'core.initiatedWork.watcher.firingHold.set',
-        {
-          scope: 'worktree',
-          projectId: 'proj-1',
-          worktreeId: 'wt-1',
-          chatId: 'chat-0',
-        },
-        { caller: peer },
-      ),
-    ).toEqual({ ok: true });
-
-    // Confirmed release frees a slot; an older in-flight release settling AFTER a
-    // newer confirmed set on the same target must NOT erase the newer hold.
-    expect(
-      await dispatcher.instruction(
-        'core.initiatedWork.watcher.firingHold.release',
-        {
-          scope: 'worktree',
-          projectId: 'proj-1',
-          worktreeId: 'wt-1',
-          chatId: 'chat-0',
-        },
-        { caller: peer },
-      ),
-    ).toEqual({ ok: true });
-    expect(
-      await dispatcher.instruction(
-        'core.initiatedWork.watcher.firingHold.set',
-        {
-          scope: 'worktree',
-          projectId: 'proj-1',
-          worktreeId: 'wt-1',
-          chatId: 'chat-replacement-slot',
-        },
-        { caller: peer },
-      ),
-    ).toEqual({ ok: true });
-    // Now at 512/512: start an older release of chat-replacement-slot that awaits
-    // deferred completion replay, then confirm a newer set on the same chat BEFORE
-    // the older release settles.
-    let resolveOldRelease!: () => void;
-    releaseFiringHold.mockImplementationOnce(
-      () =>
-        new Promise<void>((resolve) => {
-          resolveOldRelease = resolve;
-        }),
-    );
-    const oldRelease = dispatcher.instruction(
-      'core.initiatedWork.watcher.firingHold.release',
-      {
-        scope: 'worktree',
-        projectId: 'proj-1',
-        worktreeId: 'wt-1',
-        chatId: 'chat-replacement-slot',
-      },
-      { caller: peer },
-    );
-    expect(
-      await dispatcher.instruction(
-        'core.initiatedWork.watcher.firingHold.set',
-        {
-          scope: 'worktree',
-          projectId: 'proj-1',
-          worktreeId: 'wt-1',
-          chatId: 'chat-replacement-slot',
-        },
-        { caller: peer },
-      ),
-    ).toEqual({ ok: true });
-    resolveOldRelease();
-    expect(await oldRelease).toEqual({ ok: true });
-    // Still at 512/512 because the newer set outranked the older release reply!
-    await expect(
-      dispatcher.instruction(
-        'core.initiatedWork.watcher.firingHold.set',
-        {
-          scope: 'worktree',
-          projectId: 'proj-1',
-          worktreeId: 'wt-1',
-          chatId: 'chat-513-must-fail',
-        },
-        { caller: peer },
-      ),
-    ).rejects.toMatchObject({ payload: { kind: 'resource_exhausted' } });
-    detachListener?.();
-    expect(
-      await dispatcher.instruction(
-        'core.initiatedWork.watcher.firingHold.release',
-        {
-          scope: 'worktree',
-          projectId: 'proj-1',
-          worktreeId: 'wt-1',
-          chatId: 'chat-replacement-slot',
-        },
-        { caller: peer },
-      ),
-    ).toEqual({ ok: true });
-    expect(releaseFiringHold).toHaveBeenCalledTimes(6);
-
-    // Without controlHost, all six operations fail closed with watcher.unavailable.
-    const noOwner = createWatcherStoreModule({
-      dataRoot: root,
-      platform: 'linux',
-      flushDirectory,
+    it('creates a watcher once per request, retrying only what certainly did not happen', async () => {
+      const first = await create('k');
+      expect(first).toEqual({ accepted: true, report: 'created 1' });
+      const traceparent = `00-${'1'.repeat(32)}-${'1'.repeat(16)}-01`;
+      expect(
+        await create('k', { _meta: { idempotencyKey: 'k', traceparent } }),
+      ).toEqual(first);
+      await refused(
+        create('k', { request: { kind: 'wakeup', delaySeconds: 180 } }),
+        { payload: { kind: 'conflict' } },
+      );
+      expect(createWatchers).toHaveBeenCalledTimes(1);
+      for (const error of [
+        failure('failed_precondition', away),
+        failure('cancelled'),
+        failure('resource_exhausted'),
+      ]) {
+        createWatchers.mockRejectedValueOnce(error);
+        const key = `retry-${createWatchers.mock.calls.length}`;
+        await refused(create(key), { payload: { kind: error.payload.kind } });
+        expect(await create(key)).toMatchObject({ accepted: true });
+      }
+      const unknown = 'core.runtime.outcomeUnknown';
+      const calls = createWatchers.mock.calls.length;
+      createWatchers.mockRejectedValueOnce(failure('unavailable', unknown));
+      for (let attempt = 0; attempt < 2; attempt++)
+        await refused(create('unknown'), code(unknown));
+      expect(createWatchers).toHaveBeenCalledTimes(calls + 1);
     });
-    const noOwnerDispatcher = createCanopyDispatcher({
-      profile: 'core+worker',
-      definitions: noOwner.module.definitions,
-      handlers: noOwner.module.handlers,
-    });
-    await expect(
-      noOwnerDispatcher.query(
-        'core.initiatedWork.watcher.list',
-        { recipient, search: {} },
-        { caller: peer },
-      ),
-    ).rejects.toMatchObject({
-      payload: {
-        kind: 'failed_precondition',
-        code: 'core.initiatedWork.watcher.unavailable',
-      },
+
+    it('holds a limited number of chats and frees a place only when one is really released', async () => {
+      const full = { payload: { kind: 'resource_exhausted' } };
+      for (let index = 0; index < MAX_HELD_CHAT_TARGETS - 1; index++)
+        await hold(`chat-${index}`);
+      const slow = Promise.withResolvers<void>();
+      setFiringHold.mockReturnValueOnce(slow.promise);
+      const last = hold('last');
+      try {
+        await refused(hold('extra'), full);
+      } finally {
+        slow.resolve();
+        await last;
+      }
+      setFiringHold.mockRejectedValueOnce(failure('failed_precondition', away));
+      await refused(hold('chat-0'), code(away));
+      await refused(hold('extra'), full);
+      for (const error of [
+        failure('failed_precondition', away),
+        failure('resource_exhausted'),
+      ]) {
+        releaseFiringHold.mockRejectedValueOnce(error);
+        await refused(release('chat-0'), {
+          payload: { kind: error.payload.kind },
+        });
+        await refused(hold('extra'), full);
+      }
+      releaseFiringHold.mockRejectedValueOnce(failure('internal'));
+      await refused(release('chat-0'), { payload: { kind: 'internal' } });
+      await hold('second');
+      await release('second');
+      await hold('third');
+      const releasing = Promise.withResolvers<void>();
+      releaseFiringHold.mockReturnValueOnce(releasing.promise);
+      const released = release('third');
+      try {
+        await hold('third');
+      } finally {
+        releasing.resolve();
+        await released;
+      }
+      await refused(hold('extra'), full);
+      detach();
+      expect(await hold('extra')).toEqual({ ok: true });
     });
   });
 });

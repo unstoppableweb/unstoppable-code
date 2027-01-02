@@ -14,14 +14,10 @@ import type { SettingsFailure } from '../errors';
 interface GraphRetrievalPanelProps {
   orgId: string;
   preview: ExplorerRetrievalPreview | null;
-  // Highlighted entities missing from the current node set (filtered out).
   hiddenEntityCount: number;
   onPreview: (preview: ExplorerRetrievalPreview | null) => void;
 }
 
-// Compact retrieval probe for the graph page: runs the same preview-search
-// pipeline as the Facts tab's RetrievalPreview and reports the result to the
-// parent, which projects it onto the graph as a highlight.
 export function GraphRetrievalPanel({
   orgId,
   preview,
@@ -61,11 +57,7 @@ export function GraphRetrievalPanel({
 
   const onQueryChange = (value: string): void => {
     setQuery(value);
-    // Clearing the input clears the graph highlight immediately, mirroring the
-    // corpus search behavior; non-empty edits wait for an explicit submit.
     if (value.trim().length === 0) {
-      // Supersede any in-flight preview so a late response cannot restore the
-      // highlight the user just cleared.
       requestSequence.current += 1;
       setLoading(false);
       setError(null);

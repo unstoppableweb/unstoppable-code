@@ -1,6 +1,12 @@
 'use client';
 
-import { useEffect, useMemo, useState } from 'react';
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useState,
+  useSyncExternalStore,
+} from 'react';
 import type {
   WorkflowsPanelScope,
   WorkflowsPanelSnapshot,
@@ -20,7 +26,8 @@ type WorkflowsPanelHeader = Pick<
   | 'botViews'
 >;
 
-/** Never subscribes on hosts that cannot provide the workspace feed. */
+const noSubscription = (): void => undefined;
+
 export function useWorkflowsPanelFeed(scope: WorkflowsPanelScope): {
   readonly available: boolean;
   readonly header: WorkflowsPanelHeader | null;
@@ -28,8 +35,8 @@ export function useWorkflowsPanelFeed(scope: WorkflowsPanelScope): {
 } {
   const client = useCanopyClient();
   const capabilities = useWorkspaceCapabilities(scope.projectId);
-  const feed =
-    capabilities.workflowsPanel === true ? client.workflowsPanel : undefined;
+  const panel = client.workflowsPanel;
+  const capable = capabilities.workflowsPanel === true;
   const { panelId, projectId, worktreeId, worktreeOnly, botView } = scope;
   const request = useMemo(
     (): WorkflowsPanelScope => ({
@@ -41,6 +48,17 @@ export function useWorkflowsPanelFeed(scope: WorkflowsPanelScope): {
     }),
     [panelId, projectId, worktreeId, worktreeOnly, botView],
   );
+  const subscribeOffers = useCallback(
+    (listener: () => void): (() => void) =>
+      panel?.subscribeOffers?.(listener) ?? noSubscription,
+    [panel],
+  );
+  const offered = useSyncExternalStore(
+    subscribeOffers,
+    () => panel?.offers?.(request) ?? capable,
+    () => panel?.offers === undefined && capable,
+  );
+  const feed = offered ? panel : undefined;
   const [loaded, setLoaded] = useState<{
     readonly feed: typeof feed;
     readonly request: WorkflowsPanelScope;
@@ -57,8 +75,7 @@ export function useWorkflowsPanelFeed(scope: WorkflowsPanelScope): {
       release();
     };
   }, [feed, request]);
-  // Keep header controls mounted across filter changes. Rows still require
-  // the exact request, so a scope change never displays stale rows.
+  if (feed === undefined && loaded !== null) setLoaded(null);
   const header =
     loaded !== null &&
     loaded.feed === feed &&

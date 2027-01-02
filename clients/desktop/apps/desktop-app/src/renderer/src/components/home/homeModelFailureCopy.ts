@@ -4,20 +4,10 @@ import {
 } from '@canopy/desktop-shared/types';
 import type { HomeModelRefusalReason } from './homeModelPreflight';
 
-/**
- * CAN-5021 — the one source of copy for a first send its model refused.
- *
- * Every message names the attempted model. The notice's Choose model button
- * is the way out, so most messages stop at what happened. A billing cause is
- * named only when the pre-flight established it; a late `false`, exception,
- * or unexplained rejection uses `model-rejected`.
- */
-
 export const FIRST_SEND_FAILED_TITLE = 'Message not sent';
 
 export type HomeModelFailureCause = HomeModelRefusalReason | 'model-rejected';
 
-/** What a model without a usable display name is called (UX writing). */
 const FALLBACK_MODEL_LABEL = 'this model';
 const MAX_MODEL_LABEL_LENGTH = 100;
 
@@ -32,10 +22,6 @@ function isUsableLabel(label: string): boolean {
   );
 }
 
-/**
- * The catalog's display name for `model`. The display helper echoes an id it
- * has no name for, and a raw id the catalog does not know is not a name.
- */
 export function homeModelDisplayLabel(model: string): string {
   const label = getModelDisplayName(model).trim();
   const unnamed = label === model && resolveKnownModel(model) === undefined;
@@ -50,8 +36,6 @@ export function homeModelFailureMessage(
   const model =
     label.length === 0 || label === FALLBACK_MODEL_LABEL ? 'This model' : label;
   switch (cause) {
-    // shortcut: Home has no Buy button yet, so a model that needs credits
-    // offers only another model. Add "Buy some, or" once Home can buy.
     case 'needs-account':
     case 'needs-purchase':
       return `${model} needs credits. Choose another model.`;

@@ -8,28 +8,13 @@ import {
 import { STORAGE_OWNERSHIP, assertAdmittedWriter } from '../../storage';
 import { renameReplacing } from '../rename-replacing';
 
-/**
- * Hub-served campaign config (CAN-2765), on core-daemon (CAN-9905).
- *
- * Core-daemon fetches, parses, caches and serves the document; Electron main
- * maps it onto its compiled campaign table, which stays the floor when
- * nothing valid has ever been served. Once a document has been fetched and
- * cached, that cached document is served on later launches even offline: a
- * copy change that shipped weeks ago should not undo itself the first time a
- * laptop opens on a plane.
- */
-
-/** The module the `served_campaign_config` row admits as its one writer. */
 export const SERVED_CAMPAIGN_CONFIG_WRITER_MODULE =
   'packages/core-runtime/src/node/notifications/campaign-config.ts';
 
-/** `<data>/notification-campaigns.json`, as main's `paths.ts` names it. */
 export const SERVED_CAMPAIGN_CONFIG_FILE = 'notification-campaigns.json';
 
 const FETCH_TIMEOUT_MS = 10_000;
 
-// 1 MiB leaves room for all four campaigns with 16 localized variants each.
-// Count decoded body bytes, even for compressed or chunked transfers.
 const MAX_CAMPAIGN_RESPONSE_BYTES = 1024 * 1024;
 
 class CampaignResponseTooLargeError extends Error {
@@ -68,29 +53,15 @@ export interface CampaignConfigSnapshot {
 
 export interface CampaignConfigStoreOptions {
   readonly filePath: string;
-  /** Unauthenticated GET of the published document; null: no Cloud. */
   readonly url: string | null;
-  /** Host platform (core-platform's); only `win32` retries a transient rename. */
   readonly platform: string | null;
   readonly fetch?: typeof fetch;
 }
 
-/**
- * Fetch the published campaign config.
- *
- * Unauthenticated on purpose: the endpoint is public because this journey
- * targets users who have often never signed in, and sending a bearer token
- * they do not have would 401 exactly that cohort. See the route handler.
- *
- * Every failure (offline, non-2xx, unparseable body) throws, and the caller
- * keeps whatever document is already served. There is no partial success.
- */
 async function fetchServedCampaignConfig(
   url: string,
   fetcher: typeof fetch,
 ): Promise<unknown> {
-  // Bounded: this runs during journey start, and an endpoint that accepts the
-  // connection then stalls must not hold the startup path open.
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), FETCH_TIMEOUT_MS);
   try {
@@ -117,7 +88,6 @@ export class CampaignConfigStore {
 
   constructor(private readonly options: CampaignConfigStoreOptions) {}
 
-  /** The cached document, read once; then the newest applied one. */
   async get(): Promise<CampaignConfigSnapshot> {
     this.loading ??= this.loadCached();
     await this.loading;
@@ -129,20 +99,12 @@ export class CampaignConfigStore {
     return (): void => void this.listeners.delete(listener);
   }
 
-  /**
-   * Apply the cached document, if one is readable and still valid for this
-   * build. Invalid cache is ignored rather than deleted: a client rolled back
-   * to an older build may not understand a document a newer build cached,
-   * and deleting it would lose config the newer build can still use.
-   */
   private async loadCached(): Promise<void> {
     try {
       const raw = await readFile(this.options.filePath, 'utf8');
       const parsed = parseServedCampaignConfig(JSON.parse(raw));
       if (parsed !== null && this.snapshot.revision === 0) this.apply(parsed);
-    } catch {
-      // No cache yet, or unreadable: nothing served.
-    }
+    } catch {}
   }
 
   private apply(document: ServedCampaignConfig): void {
@@ -150,12 +112,6 @@ export class CampaignConfigStore {
     for (const listener of [...this.listeners]) listener(this.snapshot);
   }
 
-  /**
-   * Fetch, validate, apply, and cache; concurrent calls share one fetch.
-   * Returns whether the served document was applied; on any failure the
-   * previous document stays, so a bad deploy or an offline launch degrades
-   * to the last good state rather than to nothing.
-   */
   refresh(): Promise<boolean> {
     this.refreshing ??= this.fetchAndCache().finally(() => {
       this.refreshing = null;
@@ -178,12 +134,7 @@ export class CampaignConfigStore {
     if (parsed === null) return false;
     this.apply(parsed);
 
-    // Cache the PARSED document, not the raw response: the raw body can carry
-    // unbounded extra keys that still parse, and writing them would put
-    // unvalidated bytes on disk under the guise of validated config.
     const filePath = this.options.filePath;
-    // randomUUID as well as pid: pid alone collides after wraparound, and a
-    // quit mid-write orphans the file.
     const tempPath = `${filePath}.${process.pid}.${randomUUID()}.tmp`;
     try {
       assertAdmittedWriter(
@@ -202,8 +153,6 @@ export class CampaignConfigStore {
       });
     } catch {
       await unlink(tempPath).catch(() => undefined);
-      // The document is served for this session even if caching failed; the
-      // next launch simply re-fetches.
     }
     return true;
   }

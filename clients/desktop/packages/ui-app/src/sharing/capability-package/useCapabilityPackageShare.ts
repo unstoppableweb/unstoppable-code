@@ -14,65 +14,23 @@ import {
   sameReferenceSet,
 } from './capability-package-blockers';
 
-/**
- * How the share dialog reaches a host's dependency analysis. The desktop
- * binds IPC; a host without local analysis (the web portal today) passes no
- * port and the dialog renders the "dependencies are not included" note.
- *
- * The port's identity is the analysis key: a host memoizes it over what it
- * analyzes (the pipeline document, the skill folder) and a new port re-runs
- * the analysis. An unstable port re-analyzes on every render.
- */
 export interface CapabilityPackageSharePort {
   readonly analyze: (request: {
     dismissedInvocations?: readonly PipelinePackageInvocationDismissal[];
-    /** Pipeline references the author marked as not dependencies. */
     dismissedReferences?: readonly PipelinePackageReferenceDismissal[];
-    /**
-     * Keys of the optional (name-matched) pipelines the author selected.
-     * Absent until the author changes one; the host then sends none.
-     */
     pipelineSelections?: readonly string[];
-    /**
-     * The audience the analysis is for, when the share panel checks a move
-     * across public and not public: `public` is the stricter public
-     * analysis, `scoped` a team or organization one. Absent means the
-     * share's current audience.
-     */
     audience?: 'public' | 'scoped';
   }) => Promise<PipelinePackageAnalysisSummary>;
-  /** Releases a main-side analysis record the dialog no longer needs. */
   readonly cancel?: (analysisId: string) => Promise<void>;
-  /** Stage/count progress while the host's `share()` commits the package. */
   readonly subscribeProgress?: (
     listener: (event: PipelinePackageProgressEvent) => void,
   ) => () => void;
-  /**
-   * Whether the manifest carries anything beyond the subject itself. Defaults
-   * to "any resource or environment requirement". A skill passes its own
-   * rule because its analysis always binds its own SKILL.md.
-   */
   readonly hasContent?: (
     manifest: PipelinePackageManifestV1 | undefined,
   ) => boolean;
-  /**
-   * Main deletes an analysis once a share used it (workflows, CAN-10122).
-   * The dialog then never sends that id again: it analyzes afresh before
-   * the next share. Hosts whose analyses outlive a share leave this unset.
-   */
   readonly singleUseAnalyses?: boolean;
 }
 
-/**
- * Rejected by a port's `analyze()` to say why the analysis failed. The dialog
- * shows the message beneath its generic failure copy. Any other rejection
- * shows the generic copy alone, so a host opts in only with a message worth
- * showing the author.
- *
- * A host that resolved the typed failure passes it as `appError`. A
- * background service outage then shows its standard failure and repair step
- * instead of the generic copy (CAN-10577).
- */
 export class CapabilityPackageAnalysisError extends Error {
   readonly appError: AppError | undefined;
 
@@ -83,12 +41,6 @@ export class CapabilityPackageAnalysisError extends Error {
   }
 }
 
-/**
- * Failures whose own copy says what fixes them, which the generic "Try
- * again" would contradict: a service that didn't respond, and a background
- * service only a restart reconnects. Add a code only when its repair step
- * differs from rerunning the analysis.
- */
 const PRESENTED_ANALYSIS_FAILURE_CODES: ReadonlySet<string> = new Set<
   AppError['code']
 >(['external.service_unavailable', 'external.background_service_unavailable']);
@@ -102,17 +54,14 @@ function presentedAnalysisFailure(error: unknown): AppError | null {
     : null;
 }
 
-/** What the host's `share()` commits; `null` when there is nothing to package. */
 export interface CapabilityPackageSelection {
   readonly analysisId: string;
   readonly selectedOptionalResourceIds: readonly string[];
-  /** The reviewed analysis, so the host can check what it is committing. */
   readonly analysis: PipelinePackageAnalysisSummary;
 }
 
 export interface UseCapabilityPackageShareOptions {
   port: CapabilityPackageSharePort | null;
-  /** False until the account is ready; nothing is analyzed before then. */
   enabled: boolean;
 }
 
@@ -121,32 +70,17 @@ export interface CapabilityPackageShareState {
   readonly analysis: PipelinePackageAnalysisSummary | null;
   readonly analyzing: boolean;
   readonly failed: boolean;
-  /** Why the last analysis failed, when the host said; otherwise null. */
   readonly failureReason: string | null;
-  /**
-   * The last analysis failure's typed error, when it has its own repair step
-   * (a background service outage); otherwise null. Shown in place of the
-   * generic failure and {@link failureReason}.
-   */
   readonly failureError: AppError | null;
   readonly progress: PipelinePackageProgressEvent | null;
   readonly selectedOptionalResourceIds: readonly string[];
   readonly dismissedInvocations: readonly PipelinePackageInvocationDismissal[];
   readonly dismissedReferences: readonly PipelinePackageReferenceDismissal[];
-  /** Keys of the optional packaged pipelines that ship with the share. */
   readonly selectedPipelineKeys: readonly string[];
-  /** True when the review has something to disclose and should render. */
   readonly relevant: boolean;
-  /** True when the analysis found files or requirements to carry. */
   readonly hasContent: boolean;
-  /** True while Share must wait: analyzing, failed, or blocked. */
   readonly blocked: boolean;
-  /**
-   * A share sent the current analysis and may have landed, so main may have
-   * deleted it; a fresh one is on its way. Share waits meanwhile.
-   */
   readonly consumed: boolean;
-  /** Not blocked. Pressing Share is the publication decision. */
   readonly ready: boolean;
   readonly toggleOptionalResource: (resourceId: string) => void;
   readonly dismissInvocation: (
@@ -161,16 +95,10 @@ export interface CapabilityPackageShareState {
   readonly restoreReference: (
     dismissal: PipelinePackageReferenceDismissal,
   ) => void;
-  /** Includes or leaves out an optional pipeline; re-runs the analysis. */
   readonly togglePipeline: (key: string) => void;
   readonly retry: () => void;
-  /**
-   * A share sent this analysis and may have landed. With a single-use port,
-   * the id is never selected again and a fresh analysis starts.
-   */
   readonly consume: (analysisId: string) => void;
   readonly resetProgress: () => void;
-  /** The selection to commit, or null when there is nothing to package. */
   readonly selection: () => CapabilityPackageSelection | null;
 }
 
@@ -197,7 +125,6 @@ function sameReference(
   return a.kind === b.kind && a.token === b.token;
 }
 
-/** Optional pipelines the analysis packaged, so the ones that ship. */
 function shippedOptionalPipelineKeys(
   summary: PipelinePackageAnalysisSummary | null,
 ): string[] {
@@ -211,15 +138,6 @@ function shippedOptionalPipelineKeys(
     .map((pipeline) => pipeline.key);
 }
 
-/**
- * The dependency-review state every share dialog uses, in one canonical
- * version: analysis with late-result cancellation, pending vs echoed
- * dismissals, optional-resource pruning after re-analysis, blocked/ready
- * gating, retry, and commit progress.
- *
- * Commit stays with the host's `share()` (a pipeline commits and creates in
- * one call); this hook only hands it {@link CapabilityPackageShareState.selection}.
- */
 export function useCapabilityPackageShare({
   port,
   enabled,
@@ -232,21 +150,15 @@ export function useCapabilityPackageShare({
   const [failureReason, setFailureReason] = useState<string | null>(null);
   const [failureError, setFailureError] = useState<AppError | null>(null);
   const [attempt, setAttempt] = useState(0);
-  // Ids a share may have consumed. A ref, so `selection()` and `blocked`
-  // refuse one in the very render that recorded it; the tick re-renders.
   const consumedIds = useRef(new Set<string>());
   const [, setConsumedTick] = useState(0);
   const singleUse = port?.singleUseAnalyses === true;
-  // The analysis on screen now; a share's `consume` arrives after an await.
   const currentAnalysisId = useRef<string | null>(null);
   const [selectedOptionalResourceIds, setSelectedOptionalResourceIds] =
     useState<string[]>([]);
   const [progress, setProgress] = useState<PipelinePackageProgressEvent | null>(
     null,
   );
-  // Tokens the author marked as not commands. `pending` is what the next
-  // analysis sends; `echoed` is what main reported it actually suppressed.
-  // Main is authoritative, so a dismissal never fabricates readiness.
   const [pendingDismissals, setPendingDismissals] = useState<
     PipelinePackageInvocationDismissal[] | null
   >(null);
@@ -255,7 +167,6 @@ export function useCapabilityPackageShare({
   >([]);
   const echoedRef = useRef(echoedDismissals);
   echoedRef.current = echoedDismissals;
-  // The same pending/echoed pair for pipeline references.
   const [pendingReferences, setPendingReferences] = useState<
     PipelinePackageReferenceDismissal[] | null
   >(null);
@@ -264,8 +175,6 @@ export function useCapabilityPackageShare({
   >([]);
   const echoedReferencesRef = useRef(echoedReferences);
   echoedReferencesRef.current = echoedReferences;
-  // Null until the author changes an optional pipeline; then the next
-  // analysis packages exactly these keys.
   const [pendingPipelineKeys, setPendingPipelineKeys] = useState<
     string[] | null
   >(null);
@@ -318,15 +227,12 @@ export function useCapabilityPackageShare({
       })
       .then((summary) => {
         if (cancelled) {
-          // Cleanup already ran before this analysis existed, so it could not
-          // cancel it. Release the main-side record here instead.
           void port.cancel?.(summary.analysisId).catch(() => {});
           return;
         }
         startedAnalysisId = summary.analysisId;
         setAnalysis(summary);
         setFailed(false);
-        // Optional ids belong to the analysis that produced them.
         setSelectedOptionalResourceIds((current) =>
           current.length === 0
             ? current
@@ -350,15 +256,10 @@ export function useCapabilityPackageShare({
             ? current
             : echoedRefs,
         );
-        // Main is authoritative here too: a key it could not package (the
-        // pipeline vanished) is not reported as shipping.
         setShippedPipelineKeys(shippedOptionalPipelineKeys(summary));
       })
       .catch((error: unknown) => {
         if (cancelled) return;
-        // Main may have refused the dismissals this request carried; resending
-        // them would fail the same way. Fall back to the last set main
-        // accepted, which re-runs the analysis without them.
         setPendingDismissals((current) =>
           current === null || sameInvocationSet(current, echoedRef.current)
             ? current
@@ -444,8 +345,6 @@ export function useCapabilityPackageShare({
     (dismissal: PipelinePackageInvocationDismissal): void => {
       setPendingDismissals((current) => {
         const base = current ?? echoedRef.current;
-        // Returning `base` for a null `current` would still flip null to an
-        // array and restart a live analysis for a no-op.
         if (base.some((entry) => sameDismissal(entry, dismissal))) {
           return current;
         }

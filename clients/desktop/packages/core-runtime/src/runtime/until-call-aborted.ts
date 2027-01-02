@@ -1,11 +1,5 @@
 import { canopyCancelledError } from './errors';
 
-/**
- * Settles with `work`, or rejects as cancelled once the call's `signal`
- * fires, so a handler waiting on work it cannot cancel still answers its
- * caller's abort promptly. Use it only where `work` is shared, cached or
- * bounded on its own: the abandoned promise settles unobserved.
- */
 export function untilCallAborted<T>(
   work: Promise<T>,
   signal: AbortSignal,

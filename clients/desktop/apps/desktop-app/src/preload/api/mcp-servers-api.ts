@@ -5,6 +5,7 @@ import type { CuratedMcpServerListResponse } from '@canopy/protocol/mcp-catalog'
 import type { McpServerHarnessInstalls } from '@canopy/protocol/mcp-servers';
 import type {
   AccountMcpConnection,
+  ClaudeCodeMcpSignInResult,
   AccountMcpConnectionFailure,
   AccountMcpUpstreamTool,
   StartAccountMcpConnectionResponse,
@@ -36,8 +37,6 @@ import type {
 
 export type { McpServersAPI };
 
-// Never send a keyed start to an older paired host: it might ignore the
-// attempt fields, open a browser, and be unable to cancel or replay it.
 function startOAuthLogin(
   request: StartMcpOAuthLoginRequest & McpOAuthAttemptKey,
 ): Promise<StartDeviceMcpOAuthResult>;
@@ -67,8 +66,6 @@ export function createMcpServersAPI(): McpServersAPI {
     ): Promise<
       StartAccountMcpConnectionResponse | AccountMcpConnectionFailure
     > => {
-      // Older hosts validate this request strictly. Embedded routing belongs
-      // to the local pane, so never put its key on the tunnel at all.
       const { browser, ...externalRequest } = request;
       return ipcRenderer.invoke(
         MCP_SERVER_CHANNELS.START_ACCOUNT,
@@ -90,9 +87,6 @@ export function createMcpServersAPI(): McpServersAPI {
     ): Promise<RemoveAccountMcpConnectionResponse> => {
       if (options === undefined)
         return ipcRenderer.invoke(MCP_SERVER_CHANNELS.REMOVE_ACCOUNT, id);
-      // A paired host of an older build reads only the id and would remove a
-      // row the sign-in connected meanwhile, so a remote window never sends a
-      // sign-in's own cleanup; the person can still Remove the row.
       if (options.unlessConnected && remoteWindowContext)
         return Promise.resolve({ removed: false });
       return ipcRenderer.invoke(
@@ -200,12 +194,20 @@ export function createMcpServersAPI(): McpServersAPI {
         MCP_SERVER_CHANNELS.OPEN_PROVIDER_CONNECTOR_SETTINGS,
         request,
       ),
+    signInClaudeCodeServer: (request): Promise<ClaudeCodeMcpSignInResult> =>
+      ipcRenderer.invoke(
+        MCP_SERVER_CHANNELS.SIGN_IN_CLAUDE_CODE_SERVER,
+        request,
+      ),
+    cancelClaudeCodeSignIn: (signInId): Promise<void> =>
+      ipcRenderer.invoke(
+        MCP_SERVER_CHANNELS.CANCEL_CLAUDE_CODE_SIGN_IN,
+        signInId,
+      ),
     listCurated: (): Promise<CuratedMcpServerListResponse> =>
       ipcRenderer.invoke(MCP_SERVER_CHANNELS.LIST_CURATED),
     refreshCurated: (): Promise<CuratedMcpServerListResponse> =>
       ipcRenderer.invoke(MCP_SERVER_CHANNELS.REFRESH_CURATED),
-    // `enhanced`: the caller shows New Customize; main still requires the
-    // experiment on before it uses that resolution. Older hosts ignore it.
     resolveRemoteImage: (
       url: string,
       options?: { readonly enhanced?: boolean },

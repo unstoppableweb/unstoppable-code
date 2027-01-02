@@ -8,31 +8,22 @@ import type {
   LogicNode,
 } from '@canopy/desktop-shared/types/plan-diagrams';
 
-/** Rendered footprint of a single logic node, used by dagre and the node view. */
 export const LOGIC_NODE_WIDTH = 220;
 export const LOGIC_NODE_HEIGHT = 64;
 
 const RANK_SEP = 52;
 const NODE_SEP = 32;
 
-/**
- * Data carried on each React Flow node. Constrained to a string-keyed record so
- * it satisfies React Flow's `Node<NodeData>` generic without casts.
- */
 export interface LogicFlowNodeData extends Record<string, unknown> {
   label: string;
   detail?: string;
   files?: string[];
   planNodeIds?: string[];
-  /** Annotation tone in the unified diff view; absent in current/planned views. */
   changeType?: LogicChangeType;
-  /** Change note carried through for the unified diff chip/detail. */
   changeNote?: string;
-  /** Search outline state merged in by the diagram search handle. */
   searchState?: 'match' | 'active';
 }
 
-/** Concrete React Flow node/edge types for the plan logic diff diagram. */
 export type LogicFlowNode = Node<LogicFlowNodeData, 'logic'>;
 export type LogicFlowEdge = Edge;
 
@@ -56,14 +47,6 @@ function toNodeData(
   };
 }
 
-/**
- * Pure dagre top-to-bottom layout for a `LogicFlow`. Returns positioned React
- * Flow nodes plus edges. Edges that reference unknown node ids are dropped so
- * dagre never positions phantom nodes. Returns empty arrays for an empty flow.
- *
- * `changeByNodeId` (and optional `noteByNodeId`) carry diff annotations into
- * node data so the unified view can color and chip each node.
- */
 export function computeLogicFlowLayout(
   flow: LogicFlow | null | undefined,
   changeByNodeId?: Map<string, LogicChangeType>,
@@ -134,13 +117,6 @@ export function computeLogicFlowLayout(
   return { nodes, edges };
 }
 
-/**
- * Builds the unified current/planned `LogicFlow` over the union of node ids
- * (keyed by id, planned winning on collision so labels/detail reflect the
- * projected state). Edges are the union of current+planned edges deduped by
- * `from|to`. Removed nodes (current ids absent from planned) are appended so
- * they still render with a removed annotation.
- */
 export function buildUnifiedLogicFlow(
   current: LogicFlow,
   planned: LogicFlow,
@@ -167,11 +143,6 @@ export function buildUnifiedLogicFlow(
   return { nodes: Array.from(byId.values()), edges };
 }
 
-/**
- * Resolves the per-node change annotation map for the unified view. Removed
- * nodes are derived from current ids not present in planned; the explicit
- * `changes` array supplies added/changed (and may also confirm removed).
- */
 export function buildChangeMaps(
   current: LogicFlow,
   planned: LogicFlow,

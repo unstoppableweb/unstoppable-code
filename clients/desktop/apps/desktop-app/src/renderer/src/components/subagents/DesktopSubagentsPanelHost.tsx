@@ -47,24 +47,21 @@ import { useSubagentRootChats } from './useSubagentRootChats';
 import { useSubagentTree } from './useSubagentTree';
 import {
   WorkflowRunDialog,
+  type WorkflowRunDialogState,
   type WorkflowRunDialogTarget,
 } from './WorkflowRunDialog';
 
 const EMPTY_MESSAGES: readonly ChatMessage[] = [];
 
-/**
- * The root chat's loaded messages, read when a workflow control is used. Not a
- * subscription: the panel must not re-render on every streamed root message.
- */
 function readRootMessages(
   scopeKey: string,
   rootChatId: string,
 ): readonly ChatMessage[] {
   const tab = useChatStore
     .getState()
-    .worktreeChats[
-      scopeKey
-    ]?.tabs.find((candidate) => candidate.id === rootChatId && candidate.kind !== 'file');
+    .worktreeChats[scopeKey]?.tabs.find(
+      (candidate) => candidate.id === rootChatId && candidate.kind !== 'file',
+    );
   return tab?.messages ?? EMPTY_MESSAGES;
 }
 
@@ -74,7 +71,6 @@ export interface DesktopSubagentsPanelHostProps {
   readonly isActive: boolean;
 }
 
-/** Desktop-only, sanitized awareness; never exposes refusal identities or a setter. */
 function LifetimeLimitUiReporter({
   scope,
   enabled,
@@ -112,15 +108,21 @@ function LifetimeLimitUiReporter({
   return null;
 }
 
-/**
- * Desktop adapter for the shared Subagents panel. A cloud scope's panel
- * mounts the reading host only once the web core serves it (CAN-7133).
- */
 export function DesktopSubagentsPanelHost(
   props: DesktopSubagentsPanelHostProps,
 ): JSX.Element {
   const availability = useSubagentPanelsAvailability(props.scope);
-  if (availability === 'served') return <ServedSubagentsPanelHost {...props} />;
+  const [workflowTarget, setWorkflowTarget] =
+    useState<WorkflowRunDialogTarget | null>(null);
+  const closeWorkflow = useCallback((): void => setWorkflowTarget(null), []);
+  if (availability === 'served')
+    return (
+      <ServedSubagentsPanelHost
+        {...props}
+        workflowTarget={workflowTarget}
+        onWorkflowTargetChange={setWorkflowTarget}
+      />
+    );
   if (!props.isVisible) return <></>;
   return (
     <div
@@ -147,23 +149,30 @@ export function DesktopSubagentsPanelHost(
           />
         </div>
       ) : (
-        <SubagentsEmptyState kind="unavailable" />
+        <>
+          <SubagentsEmptyState kind="unavailable" />
+          <WorkflowRunDialog
+            scope={props.scope}
+            target={workflowTarget}
+            onClose={closeWorkflow}
+          />
+        </>
       )}
     </div>
   );
 }
 
-/** Try again on a failed manifest read; the read stays one at a time. */
 function retryManifest(): void {
   retryWebCoreServedOperations();
 }
 
-/** The panel over its IPC-backed or web core data. */
 function ServedSubagentsPanelHost({
   scope,
   isVisible,
   isActive,
-}: DesktopSubagentsPanelHostProps): JSX.Element {
+  workflowTarget,
+  onWorkflowTargetChange: setWorkflowTarget,
+}: DesktopSubagentsPanelHostProps & WorkflowRunDialogState): JSX.Element {
   const scopeKey = subagentScopeKey(scope);
   const { rootChats } = useSubagentRootChats(scope, { enabled: isVisible });
   const scopeState = useSubagentScopeViewState(scopeKey);
@@ -182,8 +191,6 @@ function ServedSubagentsPanelHost({
   const [selectedNode, setSelectedNode] = useState<SubagentNode | null>(null);
   const [changesTarget, setChangesTarget] =
     useState<SubagentChangesTarget | null>(null);
-  const [workflowTarget, setWorkflowTarget] =
-    useState<WorkflowRunDialogTarget | null>(null);
   const changeTotals = useSubagentChangeTotals(scope, selectedNode, {
     enabled: isVisible,
     worktreeDetails: capabilities.worktreeDetails,
@@ -230,7 +237,7 @@ function ServedSubagentsPanelHost({
         ...(location.taskId ? { taskId: location.taskId } : {}),
       });
     },
-    [scope, scopeKey, selectedRootId],
+    [scope, scopeKey, selectedRootId, setWorkflowTarget],
   );
   const stopWorkflow = useCallback(
     (run: SubagentNode): Promise<SubagentCommandResult> => {
@@ -287,7 +294,10 @@ function ServedSubagentsPanelHost({
     [capabilities.worktreeDetails, scope],
   );
   const closeChanges = useCallback((): void => setChangesTarget(null), []);
-  const closeWorkflow = useCallback((): void => setWorkflowTarget(null), []);
+  const closeWorkflow = useCallback(
+    (): void => setWorkflowTarget(null),
+    [setWorkflowTarget],
+  );
 
   if (!isVisible) return <></>;
 

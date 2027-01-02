@@ -20,7 +20,11 @@ import {
   resolveWorkflowEditPlan,
   type UnsavedChangesSaveResult,
 } from '@canopy/ui-app/workflows';
-import { Notice, NoticeButton } from '@canopy/ui-shared/components';
+import {
+  Notice,
+  NoticeButton,
+  useBotIdentityDirectory,
+} from '@canopy/ui-shared/components';
 import { useCurrentUiStateReporter } from '@/hooks/useCurrentUiStateReporter';
 import type { AutomationDraftSeed } from '@/lib/workflows/edit-target';
 import { useAutomationsStore } from '@/stores/automationsStore';
@@ -91,10 +95,6 @@ function goBack(): void {
 const RUN_STARTED = 'Run started';
 const VIEW_RUN = 'View run';
 
-/**
- * A recorded run's toast, whose View run opens that run in its automation.
- * The toast can outlive the editor, so it keeps the run's own ids.
- */
 function runToastMeta(
   activityId: string,
   runId: string,
@@ -107,19 +107,11 @@ function runToastMeta(
       onClick: (): void =>
         useNavigationStore.getState().openAutomationEdit({ activityId, runId }),
     },
-    // Feedback to the click, with the app in front: always in the app, and
-    // never a native banner.
     forceInApp: true,
     suppressOsNotification: true,
   };
 }
 
-/**
- * One automation in the Workflows edit shell (CAN-4072): the form split into
- * Definition and Trigger over one draft, and the run history in Runs. A new
- * draft and a saved automation share this adapter; a draft that saves swaps
- * to its saved id without asking.
- */
 export function AutomationEditAdapter(
   props: AutomationEditAdapterProps,
 ): JSX.Element {
@@ -134,8 +126,6 @@ export function AutomationEditAdapter(
     [activityId, automations.activities],
   );
 
-  // The automation last shown. A workspace-context change empties the list
-  // and loads it again; the open editor and its unsaved edits stay meanwhile.
   const [lastShown, setLastShown] = useState(activity);
   if (activity !== null && activity !== lastShown) setLastShown(activity);
   const shown =
@@ -171,17 +161,14 @@ interface AutomationEditorProps {
   readonly section: WorkflowEditSection;
   readonly backLabel: string;
   readonly automations: AutomationsPageBodyApi;
-  /** Null for a new draft. */
   readonly activity: ScheduledActivity | null;
   readonly seed?: AutomationDraftSeed;
   readonly createError?: string;
   readonly onDraftCreated?: (activityId: string, error?: string) => void;
 }
 
-/** The single draft this editor holds. */
 const DRAFT_KEY = 'automation';
 
-/** An If command's first line, as its card's title. */
 function firstLine(command: string): string {
   return command.trim().split('\n')[0]?.trim() ?? '';
 }
@@ -198,6 +185,7 @@ function AutomationEditor({
 }: AutomationEditorProps): JSX.Element {
   const capabilities = useCapabilities();
   const projects = useProjectsStore((s) => s.projects);
+  const botDirectory = useBotIdentityDirectory();
   const recentRuns = useAutomationsStore((s) => s.recentRuns);
 
   const [canSubmit, setCanSubmit] = useState(true);
@@ -224,20 +212,14 @@ function AutomationEditor({
   const schedules = useScheduleDrafts({
     sources,
     beforeSave: (key) => {
-      // The Definition body blocks Save on checks only it can make (a
-      // pending or invalid prompt, a chat that is gone). The unsaved-changes
-      // prompt saves through here, so it honors them too.
       if (canSubmitRef.current) return null;
       schedules.setError(key, {
         message: DEFINITION_BLOCKS_SAVE,
         section: 'definition',
       });
       if (sectionRef.current !== 'definition') setSection('definition');
-      // Shown in Definition (above), not as the prompt's request error, so
-      // it clears once Definition stops blocking.
       return { ok: false };
     },
-    // The blocking field is in the other section: show it.
     onBlockedSection: (blocked) => {
       if (blocked !== sectionRef.current) setSection(blocked);
     },
@@ -253,7 +235,6 @@ function AutomationEditor({
   const { change, discard, remove, setError, toggle } = schedules;
   const saveDraft = schedules.save;
 
-  // Once Definition stops blocking, its "fix the issues" message is stale.
   useEffect(() => {
     if (!canSubmit) return;
     setError(DRAFT_KEY, (current) =>
@@ -263,9 +244,6 @@ function AutomationEditor({
 
   const draft = activity === null;
 
-  // An automation with an If command shows its "Only continue if" card
-  // (CAN-7836 phase 07). Once shown it stays while the editor is open, so
-  // clearing the command to type another doesn't take the card away.
   const [conditionShown, setConditionShown] = useState(false);
   if (!conditionShown && state.ifCommand.trim() !== '') setConditionShown(true);
   const handleChange = useCallback(
@@ -293,8 +271,6 @@ function AutomationEditor({
   });
 
   const handleSave = useCallback((): void => {
-    // The Definition body runs its own checks first (a pending prompt
-    // editor, an unresolved chat). Without it nothing in it can block.
     if (definitionRef.current) {
       void definitionRef.current.submit();
       return;
@@ -309,14 +285,12 @@ function AutomationEditor({
     [toggle],
   );
 
-  // The shell confirms first, and shows a refusal in its confirmation.
   const handleDelete = useCallback(async (): Promise<void> => {
     await remove(DRAFT_KEY);
     guard.runWithoutNavigationGuard(goBack);
   }, [guard, remove]);
 
   const chatTarget = useAutomationChatTargetAvailability(activity);
-  // Called here, not in renderSection: it reads the picked Bot's name.
   const card = useAutomationActionCard(state, activity, projects);
   const runActive =
     activity !== null &&
@@ -327,9 +301,6 @@ function AutomationEditor({
   const running =
     activity !== null && automations.runningActivityId === activity.id;
 
-  // CAN-8295: a Run now reply can wait for the run to finish. Only the
-  // latest press in this editor, still on the same automation, writes the
-  // notice; leaving the editor drops a pending one.
   const runAttemptRef = useRef(0);
   const editorActivityId = activity?.id ?? null;
   useLayoutEffect(
@@ -345,7 +316,6 @@ function AutomationEditor({
     const runName = activity.name.trim() || 'this workflow';
     runAttemptRef.current += 1;
     const attempt = runAttemptRef.current;
-    // A new press retires the last press's error, not a save's.
     setError(DRAFT_KEY, (current) => (current?.fromRun ? null : current));
     const response = await runNow(activity);
     const outcome = classifyAutomationRunNow(response, runName);
@@ -423,7 +393,6 @@ function AutomationEditor({
   });
 
   const name = state.name.trim() || (draft ? 'New workflow' : 'Workflow');
-  // A save from the unsaved-changes prompt that failed shows here too.
   const shownError: ScheduleDraftError | null =
     error ?? (guard.error ? { message: guard.error, section: null } : null);
 
@@ -454,13 +423,8 @@ function AutomationEditor({
           await save();
         }}
         fieldGroup={fieldGroup}
-        // The shell keeps every section mounted, hidden but the one shown:
-        // a hidden form doesn't scan its cron.
         active={section === id}
-        // A saved automation turns on and off from the shell's menu; a draft
-        // sets it here, saved with the rest.
         showEnabledField={draft}
-        // CAN-8150: a stopped schedule's fires are skipped.
         hideNextRun={
           activity !== null && workflowScheduleStop(activity) !== undefined
         }
@@ -475,7 +439,11 @@ function AutomationEditor({
       />
     );
     if (id !== 'definition') {
-      const addedBy = automationAddedBy(activity, projects);
+      const addedBy = automationAddedBy(
+        activity,
+        projects,
+        (botId) => botDirectory?.get(botId)?.name,
+      );
       return addedBy === undefined ? (
         body
       ) : (
@@ -485,29 +453,21 @@ function AutomationEditor({
         </div>
       );
     }
-    // Definition is the Designer: the trigger, the one action and its fields
-    // (CAN-4224 phase 06). The trigger's fields stay in Trigger.
     const { workflow, executionId } = card;
     return (
       <AutomationDesignerSection
         card={card}
         triggerTitle={automationTriggerTitle(state)}
-        // When it runs, edited in the trigger's panel over the same form the
-        // Trigger tab edits (CAN-7836 phase 07).
         triggerSetup={
           <FormStateScheduleSetup
             state={state}
             onChange={(next): void => handleChange(next, { origin: 'user' })}
             runsIn={scheduleRunsIn(activity)}
-            // The Designer is in Definition; hidden, it doesn't scan.
             active={section === 'definition'}
             allowKindChange
-            // As the Trigger tab: an automation a chat wrote keeps its time.
             readonly={saving || hasChatAuthoredPayload(state)}
           />
         }
-        // A save refused on a Definition field shows the action's panel,
-        // where that field and its error are.
         definitionError={
           shownError?.section === 'definition' ? shownError : null
         }
@@ -519,7 +479,6 @@ function AutomationEditor({
                 setup: (
                   <AutomationConditionSetup
                     command={state.ifCommand}
-                    // As the Trigger tab, which hides it for a chat's.
                     readonly={saving || hasChatAuthoredPayload(state)}
                     onChange={(ifCommand): void =>
                       handleChange({ ...state, ifCommand }, { origin: 'user' })
@@ -548,8 +507,6 @@ function AutomationEditor({
     );
   };
 
-  // A refused request is not about one field, so it shows above the
-  // sections, whichever one is open.
   const requestError =
     shownError !== null && shownError.section === null ? (
       <Notice
@@ -602,7 +559,6 @@ function AutomationEditor({
         discardEdits();
         guard.clearError();
       }}
-      // Run and Share stay in place on a draft, disabled until it is saved.
       onRun={(): void => void handleRunNow()}
       onShare={(): void => {
         if (activity !== null) automations.share(activity);

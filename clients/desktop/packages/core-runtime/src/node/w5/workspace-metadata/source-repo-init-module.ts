@@ -55,15 +55,6 @@ import {
   type PreparedWorkspaceSourceRepo,
 } from './source-repo-init';
 
-/*
- * `core.workspace.sourceRepo.initialize` on the daemon's W5 host (CAN-9912,
- * CAN-3819): creates and commits a multi-repo project's source repository
- * under `<data>/repos`, commits the W5 manifest binding, repairs existing
- * root worktrees, and saves the keyed receipt without leaking `sourceRepoPath`
- * on the wire (A5). Proven desktop peer only via its dedicated marker grant
- * (matching `core.workspace.type.convert`).
- */
-
 const PROMOTE = 'core.workspace.composition.promote';
 const APPLY = 'core.workspace.sourceChanges.apply';
 const SOURCE_REPO_INIT = 'core.workspace.sourceRepo.initialize';
@@ -105,7 +96,6 @@ export interface W5HostedSourceRepoInitReach {
 }
 
 export interface W5HostedSourceRepoInitModuleOptions extends W5DaemonMetadataBindingOptions {
-  /** The daemon's own OS (its PlatformServices), never a caller's claim. */
   readonly platform: StorageHostPlatform;
   readonly guard?: RuntimeInstructionGuard;
   readonly reach: W5HostedSourceRepoInitReach;

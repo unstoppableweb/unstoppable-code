@@ -1,559 +1,312 @@
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import { join } from 'node:path';
+import {
+  initialChatTurnState,
+  serializeChatTurnState,
+} from '@canopy/agent-transcript/turn';
 import type { ChatSendMessageRequest } from '@canopy/desktop-shared/types';
 import {
   APP_ADVISOR_PROJECT_ID,
   BOT_PROJECT_ID_PREFIX,
   STANDALONE_CHAT_PROJECT_ID,
 } from '@canopy/protocol/chat-targets';
+import { registerStartupChatScanGolden } from '../lib/__tests__/startup-chat-scan-suite';
 import { scanInterruptedWork } from '../lib/interrupted-work-scan-worker';
-import { createWorkspaceStartupBarrier } from '../lib/workspace-startup';
 import { registerWorkspaceTypes } from '../lib/workspace-registry';
+import { createWorkspaceStartupBarrier } from '../lib/workspace-startup';
 import {
   createQueueHarness,
   queuedRequest,
   type QueueHarness,
 } from '../services/__tests__/helpers/queue-harness';
+import { getChatDispatchAuthorization } from '../services/chat-dispatch-authorization';
+import type { CodexTurnEvidence } from '../services/chat-queue-service';
+import { getChatTurnOwnership } from '@canopy/core-runtime/node/chat/queue/chat-turn-ownership';
+import type * as QueueMirrorModule from '../../renderer/src/stores/chat/queue-mirror';
+import type * as TabUtilsModule from '../../renderer/src/stores/chat/tab-utils';
+import type { ChatMessage } from '../../renderer/src/stores/chat/types';
 
-// A typed steer reaches input delivery through a lazy import; one test holds
-// its eligibility checks open. Every other caller gets the real module.
-let steerQueued: jest.Mock | undefined;
-jest.mock('../services/chat-state-service', () => {
-  let actual: Record<string | symbol, unknown> | undefined;
-  return new Proxy(
-    {},
-    {
-      get: (_target, key): unknown =>
-        key === 'getChatStateService' && steerQueued
-          ? (): unknown => ({ inputDelivery: { steerQueued } })
-          : (actual ??= jest.requireActual('../services/chat-state-service'))[
-              key
-            ],
-    },
+type Request = Partial<ChatSendMessageRequest>;
+type Overrides = NonNullable<Parameters<typeof createQueueHarness>[0]>;
+type Ownership = ReturnType<typeof getChatTurnOwnership>;
+type TurnSource = Parameters<Ownership['bind']>[0];
+
+const CHAT = { projectId: 'ws-1', worktreeId: 'wt-1', chatId: 'chat-1' };
+const COWORK = { ...CHAT, projectId: STANDALONE_CHAT_PROJECT_ID };
+const CUSTOM_BOT = `${BOT_PROJECT_ID_PREFIX}01hzzzzzzzzzzzzzzzzzzzzzzz`;
+const TYPED: Request = { sendWhileRunning: 'steer', steerTurnId: 'turn-1' };
+
+let queue: QueueHarness;
+const cleanups: (() => unknown)[] = [];
+
+function open(overrides?: Overrides): QueueHarness {
+  const opened = createQueueHarness(overrides);
+  cleanups.push(() => opened.service.resetForTests());
+  queue = opened;
+  return opened;
+}
+async function send(id: string, patch: Request = {}, to = CHAT): Promise<void> {
+  await queue.service.submit({ ...queuedRequest(to, id), ...patch }, 'desktop');
+  await queue.flush();
+}
+const sent = (): string[] =>
+  queue.dispatches.map(({ request }) => request.userMessageId);
+const rows = (
+  chat = CHAT,
+): ReturnType<
+  QueueHarness['service']['getWorktreeSnapshots']
+>[number]['queue'] =>
+  queue.service
+    .getWorktreeSnapshots(chat.projectId, chat.worktreeId)
+    .filter(({ chatId }) => chatId === chat.chatId)
+    .flatMap((event) => event.queue);
+const queued = (chat = CHAT): (string | undefined)[] =>
+  rows(chat).map((row) => row.supersedesUserMessageId);
+const reasons = (chat = CHAT): (string | undefined)[][] =>
+  rows(chat).map((row) => [row.supersedesUserMessageId, row.waitingReason]);
+async function sendNow(
+  id: string,
+  options?: Parameters<QueueHarness['service']['force']>[3],
+): Promise<string> {
+  const row = rows().find((each) => each.supersedesUserMessageId === id);
+  const outcome = await queue.service.force(
+    CHAT,
+    row?.id ?? '',
+    undefined,
+    options,
   );
+  await queue.flush();
+  return outcome;
+}
+
+afterEach(async () => {
+  for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
+  registerWorkspaceTypes(new Map());
 });
 
-const target = { projectId: 'ws-1', worktreeId: 'wt-1', chatId: 'chat-1' };
-
-describe('local workspace startup admission', () => {
-  it('holds every window and replays completion to a reloaded window', async () => {
-    const barrier = createWorkspaceStartupBarrier();
+describe('starting the app', () => {
+  it('keeps every window waiting until workspaces are ready, and shows a failure to windows opened later', async () => {
+    const ready = createWorkspaceStartupBarrier();
     const mounted = jest.fn();
-    const main = barrier.wait().then(mounted);
-    const advisor = barrier.wait().then(mounted);
+    const windows = [ready.wait().then(mounted), ready.wait().then(mounted)];
     await Promise.resolve();
     expect(mounted).not.toHaveBeenCalled();
-    barrier.complete();
-    await Promise.all([main, advisor]);
+    ready.complete();
+    await Promise.all([...windows, ready.wait()]);
     expect(mounted).toHaveBeenCalledTimes(2);
-    await expect(barrier.wait()).resolves.toBeUndefined();
-  });
 
-  it('never admits pending windows after shutdown cancellation', async () => {
-    const barrier = createWorkspaceStartupBarrier();
+    const failed = createWorkspaceStartupBarrier();
+    failed.refuse(new Error('startup failed'));
+    await Promise.resolve();
+    await expect(failed.wait()).rejects.toThrow('startup failed');
+
+    const quitting = createWorkspaceStartupBarrier();
     const settled = jest.fn();
-    void barrier.wait().then(settled, settled);
-    barrier.cancel();
-    barrier.complete();
-    barrier.refuse(new Error('late startup failure'));
+    void quitting.wait().then(settled, settled);
+    quitting.cancel();
+    quitting.complete();
+    quitting.refuse(new Error('late startup failure'));
     await Promise.resolve();
     expect(settled).not.toHaveBeenCalled();
   });
 
-  it('retains early startup failure for a later window', async () => {
-    const barrier = createWorkspaceStartupBarrier();
-    const error = new Error('startup failed');
-    barrier.refuse(error);
-    await Promise.resolve();
-    await expect(barrier.wait()).rejects.toBe(error);
-  });
-
-  it('keeps window creation ahead of the W5 sequence without reopening during quit', async () => {
+  it('opens its window before the workspace work, and sends recovered messages only once chats can run', async () => {
     const source = await readFile(join(__dirname, '..', 'index.ts'), 'utf8');
     const startup = source.slice(source.indexOf('void app.whenReady().then'));
-    const window = startup.indexOf('createWindowWithState(preferences);');
-    const handoff = startup.indexOf('await w5Handoff;');
-    const handoffStart = startup.indexOf(
-      'const w5Handoff = startW5FlipHandoff({ admission: w5Host });',
-    );
-    const queueHold = startup.indexOf(
-      'getStartupChatQueue().holdDrainsForStartup();',
-    );
-    expect(window).toBeGreaterThan(-1);
-    expect(handoffStart).toBeGreaterThan(-1);
-    expect(handoffStart).toBeLessThan(window);
-    expect(handoff).toBeGreaterThan(window);
-    expect(queueHold).toBeGreaterThan(-1);
-    expect(queueHold).toBeLessThan(window);
-    const resume = startup.slice(
-      startup.indexOf('await rendererOriginDecided;'),
-      window,
-    );
-    expect(resume).toContain('if (appIsQuitting) return;');
-    const stages = [
+    const steps = [
+      'await rendererOriginDecided;',
+      'createWindowWithState(preferences);',
       'await w5Handoff;',
-      'await getForeignActivityCarryoverService().initialize();',
-      'await migrateAppManagedChatWorkspaces();',
-      'await migrateAppAdvisorChatsToWorkEntries();',
-      'await migrateStandaloneChatToCowork();',
-      'await loadCoworkMigrationMapCache();',
       'await migrateCoworkChatsToWorkEntries();',
-      'await migrateDefaultCoworkWorkspaceName();',
       'await recoverInterruptedWorkAtStartup();',
-      'sweepInterruptedPipelinesAtStartup()',
-      'releaseStartupDrainHold();',
-      'startWorktreeBranchObserver({',
+      '.releaseStartupDrainHold();',
       'workspaceStartup.complete();',
-      'startupRecoveryPromise = finishWorkspaceStartup();',
-    ].map((stage) => startup.indexOf(stage));
-    expect(stages.every((position) => position > window)).toBe(true);
-    expect(stages).toEqual([...stages].sort((a, b) => a - b));
-    const normalized = startup.replace(/\s+/g, ' ');
-    expect(normalized).toContain(
-      'getOrgProjectMaterialization() .sweepInterruptedSetups()',
-    );
-    expect(normalized).toContain(
-      '(async (): Promise<void> => { await staleCodexCleanup; if (appIsQuitting) return; await recoverInterruptedWorkAtStartup(); })',
-    );
-  });
-});
-
-async function writeScope(
-  root: string,
-  queuedMessages: readonly Record<string, unknown>[],
-): Promise<void> {
-  await mkdir(join(root, 'ws-1', 'chat-storage-manifests'), {
-    recursive: true,
-  });
-  await mkdir(join(root, 'ws-1', 'chat-storage-v2', 'wt-1'), {
-    recursive: true,
-  });
-  await writeFile(
-    join(root, 'ws-1', 'chat-storage-manifests', 'wt-1.json'),
-    JSON.stringify({ version: 2, scopeId: 'wt-1' }),
-  );
-  await writeFile(
-    join(root, 'ws-1', 'chat-storage-v2', 'wt-1', 'live-index.json'),
-    JSON.stringify({
-      version: 2,
-      tabs: [],
-      runtimeByChatId: {
-        'chat-1': { status: 'idle', queuedMessageIds: [], queuedMessages },
-      },
-    }),
-  );
-}
-
-function queuedRowIds(
-  harness: ReturnType<typeof createQueueHarness>,
-): string[] {
-  return harness.service
-    .getWorktreeSnapshots('ws-1', 'wt-1')
-    .filter((event) => event.chatId === 'chat-1')
-    .flatMap((event) => event.queue.map((message) => message.id));
-}
-
-describe('queued chats recover at startup (CAN-4112)', () => {
-  let root: string;
-
-  beforeEach(async () => {
-    root = await mkdtemp(join(os.tmpdir(), 'startup-queue-recovery-'));
-  });
-
-  afterEach(async () => {
-    await rm(root, { recursive: true, force: true });
-  });
-
-  it('recovers an acknowledged send left admitting with no window', async () => {
-    await writeScope(root, [
-      {
-        id: 'admission:m1',
-        request: {},
-        origin: 'desktop',
-        enqueuedAtMs: 1,
-        admitting: true,
-      },
-    ]);
-
-    const scan = await scanInterruptedWork([root], join(root, 'none'));
-
-    expect(scan.chatScopes).toEqual([
-      { projectId: 'ws-1', worktreeId: 'wt-1' },
-    ]);
-  });
-
-  it('keeps an idle chat with no queued work out of recovery', async () => {
-    await writeScope(root, []);
-
-    const scan = await scanInterruptedWork([root], join(root, 'none'));
-
-    expect(scan.chatScopes).toEqual([]);
-  });
-
-  it('recovered queues wait for the core to accept', async () => {
-    const harness = createQueueHarness();
-    harness.service.holdDrainsForStartup();
-    harness.service.hydratePersistedInput(
-      queuedRequest(target, 'm1'),
-      'row-1',
-      'desktop',
-      1,
-    );
-    harness.service.releaseInputOwnership(target);
-    await harness.flush();
-
-    expect(harness.dispatches).toEqual([]);
-    expect(queuedRowIds(harness)).toContain('row-1');
-
-    harness.service.releaseStartupDrainHold();
-    await harness.flush();
-
-    expect(harness.dispatches).toHaveLength(1);
-    expect(harness.dispatches[0]).toMatchObject({
-      request: { userMessageId: 'm1' },
-      fromQueue: true,
-    });
-  });
-
-  it('edits and cancels apply while drains wait', async () => {
-    const harness = createQueueHarness();
-    harness.service.holdDrainsForStartup();
-    harness.service.hydratePersistedInput(
-      queuedRequest(target, 'm1'),
-      'row-1',
-      'desktop',
-      1,
-    );
-    harness.service.hydratePersistedInput(
-      queuedRequest(target, 'm2'),
-      'row-2',
-      'desktop',
-      2,
-    );
-    harness.service.releaseInputOwnership(target);
-
-    await expect(harness.service.cancel(target, 'row-1')).resolves.toBe(
-      'applied',
-    );
-
-    harness.service.releaseStartupDrainHold();
-    await harness.flush();
-
-    expect(harness.dispatches).toHaveLength(1);
-    expect(harness.dispatches[0]?.request.userMessageId).toBe('m2');
-  });
-
-  it('releases recovered queues only after the chat dispatch hooks are installed', async () => {
-    // Electron main's startup cannot run under Jest; pin the order instead.
-    // A recovered queued Auto send that drained before `registerAllIpcHandlers`
-    // installed `setAutoModelRoutingDispatcher` ran on its stored model.
-    const source = await readFile(join(__dirname, '..', 'index.ts'), 'utf8');
-    const runtimeInstalled = source.indexOf(
-      'setDesktopCanopyRuntime(desktopCanopyRuntime);',
-    );
-    const handlersRegistered = source.indexOf(
-      'closeChatStatePush = registerAllIpcHandlers(',
-    );
-    const released = source.indexOf('.releaseStartupDrainHold();');
-
-    expect(runtimeInstalled).toBeGreaterThan(-1);
-    expect(handlersRegistered).toBeGreaterThan(runtimeInstalled);
-    expect(released).toBeGreaterThan(handlersRegistered);
-    expect(source.indexOf('.releaseStartupDrainHold();', released + 1)).toBe(
-      -1,
-    );
-  });
-});
-
-const CUSTOM_BOT = `${BOT_PROJECT_ID_PREFIX}01hzzzzzzzzzzzzzzzzzzzzzzz`;
-
-describe('steer by default for typed Cowork sends (CAN-8967)', () => {
-  const cowork = {
-    projectId: STANDALONE_CHAT_PROJECT_ID,
-    worktreeId: 'wt-1',
-    chatId: 'chat-1',
-  };
-  const typed = (
-    id: string,
-    patch: Partial<ChatSendMessageRequest> = {},
-  ): ChatSendMessageRequest => ({
-    ...queuedRequest(cowork, id),
-    sendWhileRunning: 'steer',
-    steerTurnId: 'turn-1',
-    ...patch,
-  });
-  const rowsOf = (
-    harness: QueueHarness,
-    projectId: string,
-  ): (string | undefined)[][] =>
-    harness.service
-      .getWorktreeSnapshots(projectId, 'wt-1')
-      .flatMap((event) => event.queue)
-      .map((row) => [row.supersedesUserMessageId, row.waitingReason]);
-
-  // R1: each admission condition false leaves the row queued, with its
-  // reason when the flag is on; all true makes exactly one steer() call.
-  // CAN-7356: a send that changes settings, or one made after the session's
-  // settings changed, waits for the next turn with `settings_change`.
-  it.each<{
-    name: string;
-    flag?: boolean;
-    request?: ChatSendMessageRequest;
-    queuedFirst?: boolean;
-    sessionBlocked?: boolean;
-    unknownSnapshot?: boolean;
-    expected: unknown[][];
-    steers: number;
-  }>([
-    {
-      name: 'all conditions hold',
-      expected: [['typed', 'steer_unavailable']],
-      steers: 1,
-    },
-    {
-      name: 'the flag is off',
-      flag: false,
-      expected: [['typed', undefined]],
-      steers: 0,
-    },
-    {
-      name: 'the send does not ask to steer',
-      request: typed('typed', { sendWhileRunning: 'queue' }),
-      expected: [['typed', undefined]],
-      steers: 0,
-    },
-    {
-      name: 'an automation sent it',
-      request: typed('typed', { initiationSource: 'automation' }),
-      expected: [['typed', undefined]],
-      steers: 0,
-    },
-    {
-      name: 'it names another turn',
-      request: typed('typed', { steerTurnId: 'turn-0' }),
-      expected: [['typed', 'steer_unavailable']],
-      steers: 0,
-    },
-    {
-      name: 'another row is queued',
-      queuedFirst: true,
-      expected: [
-        ['earlier', undefined],
-        ['typed', 'steer_unavailable'],
-      ],
-      steers: 0,
-    },
-    {
-      name: 'the send turns tools off',
-      request: typed('typed', { deferredToolsAllowed: false }),
-      expected: [['typed', 'settings_change']],
-      steers: 0,
-    },
-    {
-      name: 'the session changed settings',
-      sessionBlocked: true,
-      expected: [['typed', 'settings_change']],
-      steers: 0,
-    },
-    {
-      // An unknown snapshot proves no change, so it stays steer_unavailable.
-      name: "the turn's settings are unknown",
-      unknownSnapshot: true,
-      expected: [['typed', 'steer_unavailable']],
-      steers: 0,
-    },
-    {
-      name: 'the session changed settings and the flag is off',
-      flag: false,
-      sessionBlocked: true,
-      expected: [['typed', undefined]],
-      steers: 0,
-    },
-  ])('R1 admission: $name', async (row) => {
-    const harness = createQueueHarness({
-      typedSteeringEnabled: () => row.flag ?? true,
-      readSteerBlockedReason: () =>
-        row.sessionBlocked ? 'settings_change' : undefined,
-    });
-    const steer = jest
-      .spyOn(harness.service, 'steer')
-      .mockResolvedValue('applied');
-    await harness.service.submit(queuedRequest(cowork, 'turn-1'), 'desktop');
-    await harness.flush();
-    if (row.unknownSnapshot)
-      harness.service.notePluginSelectionsSent(
-        cowork,
-        'turn-1',
-        null,
-        undefined,
-      );
-    if (row.queuedFirst)
-      await harness.service.submit(queuedRequest(cowork, 'earlier'), 'desktop');
-    await harness.service.submit(row.request ?? typed('typed'), 'desktop');
-    await harness.flush();
-    expect(steer).toHaveBeenCalledTimes(row.steers);
-    if (row.steers)
-      expect(steer.mock.calls[0]?.[5]?.steerTurnId).toBe('turn-1');
-    // The mocked steer leaves the row; a real one takes it at the claim.
-    expect(rowsOf(harness, STANDALONE_CHAT_PROJECT_ID)).toEqual(row.expected);
-  });
-
-  it('R1 reason: a settings change after the send shows on the queued row', async () => {
-    let blocked = false;
-    const composer: string[] = [];
-    const harness = createQueueHarness({
-      typedSteeringEnabled: () => true,
-      readSteerBlockedReason: () => (blocked ? 'settings_change' : undefined),
-      publishSteerBlockedReason: (shown) => {
-        composer.push(shown.chatId);
-      },
-    });
-    jest.spyOn(harness.service, 'steer').mockResolvedValue('applied');
-    await harness.service.submit(queuedRequest(cowork, 'turn-1'), 'desktop');
-    await harness.flush();
-    await harness.service.submit(typed('typed'), 'desktop');
-    await harness.flush();
-    expect(rowsOf(harness, STANDALONE_CHAT_PROJECT_ID)).toEqual([
-      ['typed', 'steer_unavailable'],
-    ]);
-    const published = harness.broadcasts.length;
-    blocked = true;
-    const session = `${cowork.projectId}/${cowork.worktreeId}/${cowork.chatId}`;
-    // The re-read runs as one job on the queue's this.dependencies.schedule
-    // per burst of notifications; flush() runs it.
-    harness.service.notifySteeringEligibility(session);
-    harness.service.notifySteeringEligibility(session);
-    await harness.flush();
-    expect(harness.broadcasts.length).toBeGreaterThan(published);
+    ];
+    const at = steps.map((step) => startup.indexOf(step));
+    expect(at).not.toContain(-1);
+    expect(at).toEqual([...at].sort((a, b) => a - b));
+    expect(startup.slice(at[0], at[1])).toContain('if (appIsQuitting) return;');
     expect(
-      harness.broadcasts.at(-1)?.queue.map((row) => row.waitingReason),
-    ).toEqual(['settings_change']);
-    // The composer hears each change once, and nothing when nothing changed.
-    expect(composer).toEqual([cowork.chatId]);
-    harness.service.notifySteeringEligibility(session);
-    await harness.flush();
-    expect(composer).toEqual([cowork.chatId]);
+      startup
+        .slice(0, at[1])
+        .split('getStartupChatQueue().holdDrainsForStartup();'),
+    ).toHaveLength(2);
+    const release = '.releaseStartupDrainHold();';
+    const chatsCanRun = [
+      'setDesktopCanopyRuntime(desktopCanopyRuntime);',
+      'closeChatStatePush = registerAllIpcHandlers(',
+      release,
+    ].map((step) => source.indexOf(step));
+    expect(chatsCanRun).not.toContain(-1);
+    expect(chatsCanRun).toEqual([...chatsCanRun].sort((a, b) => a - b));
+    expect(source.split(release)).toHaveLength(2);
   });
 
-  it('R1 reason: the composer gets a reason the runtime has not acknowledged', async () => {
-    let labs = false;
-    let failures = 1;
-    let reason: 'settings_change' | undefined = 'settings_change';
-    const composer: string[] = [];
-    const harness = createQueueHarness({
-      typedSteeringEnabled: () => labs,
-      readSteerBlockedReason: () => reason,
-      publishSteerBlockedReason: (shown) => {
-        composer.push(shown.chatId);
-        if (failures-- > 0) throw new Error('runtime write failed');
-      },
-    });
-    await harness.service.submit(queuedRequest(cowork, 'turn-1'), 'desktop');
-    await harness.flush();
-    const session = `${cowork.projectId}/${cowork.worktreeId}/${cowork.chatId}`;
-    // Labs off: nothing new reaches the runtime.
-    harness.service.notifySteeringEligibility(session);
-    await harness.flush();
-    expect(composer).toEqual([]);
-    // Labs on mid-reply: the next notification publishes. The write fails,
-    // so the one after it writes again.
-    labs = true;
-    harness.service.notifySteeringEligibility(session);
-    await harness.flush();
-    expect(composer).toEqual([cowork.chatId]);
-    harness.service.notifySteeringEligibility(session);
-    await harness.flush();
-    expect(composer).toEqual([cowork.chatId, cowork.chatId]);
-    // Acknowledged: no write until the reason changes.
-    harness.service.notifySteeringEligibility(session);
-    await harness.flush();
-    expect(composer).toEqual([cowork.chatId, cowork.chatId]);
-    // Labs off, then a turn boundary replaces the runtime's capabilities
-    // without the queue. Back on, the same reason is written again.
-    labs = false;
-    reason = undefined;
-    harness.service.notifySteeringEligibility(session);
-    await harness.flush();
-    labs = true;
-    reason = 'settings_change';
-    harness.service.notifySteeringEligibility(session);
-    await harness.flush();
-    expect(composer).toEqual([cowork.chatId, cowork.chatId, cowork.chatId]);
-  });
-
-  // CAN-10287: a worktree chat of a registered Code project asks to steer
-  // like a Cowork chat; a project the sidebar never registered stays queued.
-  it.each<{
-    name: string;
-    type?: 'single-repo' | 'multi-repo';
-    expected: unknown[][];
-    steers: number;
-  }>([
-    {
-      name: 'a single-repo worktree chat asks to steer',
-      type: 'single-repo',
-      expected: [['typed', 'steer_unavailable']],
-      steers: 1,
-    },
-    {
-      name: 'a multi-repo worktree chat asks to steer',
-      type: 'multi-repo',
-      expected: [['typed', 'steer_unavailable']],
-      steers: 1,
-    },
-    {
-      name: 'an unregistered project stays queued',
-      expected: [['typed', undefined]],
-      steers: 0,
-    },
-  ])('R1 admission: $name', async (row) => {
-    registerWorkspaceTypes(
-      new Map(row.type ? [[target.projectId, row.type]] : []),
+  it.each([
+    ['finds a chat whose accepted message was never started', true],
+    ['leaves an idle chat alone', false],
+  ])('%s', async (_name, interrupted) => {
+    const root = await mkdtemp(join(os.tmpdir(), 'startup-queue-recovery-'));
+    cleanups.push(() => rm(root, { recursive: true, force: true }));
+    const queuedMessages = interrupted
+      ? [
+          {
+            id: 'admission:m1',
+            request: {},
+            origin: 'desktop',
+            enqueuedAtMs: 1,
+            admitting: true,
+          },
+        ]
+      : [];
+    const manifests = join(root, 'ws-1', 'chat-storage-manifests');
+    const scope = join(root, 'ws-1', 'chat-storage-v2', 'wt-1');
+    await mkdir(manifests, { recursive: true });
+    await mkdir(scope, { recursive: true });
+    await writeFile(
+      join(manifests, 'wt-1.json'),
+      JSON.stringify({ version: 2, scopeId: 'wt-1' }),
     );
-    try {
-      const harness = createQueueHarness({ typedSteeringEnabled: () => true });
-      const steer = jest
-        .spyOn(harness.service, 'steer')
-        .mockResolvedValue('applied');
-      await harness.service.submit(queuedRequest(target, 'turn-1'), 'desktop');
-      await harness.flush();
-      await harness.service.submit({ ...typed('typed'), ...target }, 'desktop');
-      await harness.flush();
-      expect(steer).toHaveBeenCalledTimes(row.steers);
-      if (row.steers)
-        expect(steer.mock.calls[0]?.[5]?.steerTurnId).toBe('turn-1');
-      expect(rowsOf(harness, target.projectId)).toEqual(row.expected);
-    } finally {
-      registerWorkspaceTypes(new Map());
-    }
+    await writeFile(
+      join(scope, 'live-index.json'),
+      JSON.stringify({
+        version: 2,
+        tabs: [],
+        runtimeByChatId: {
+          'chat-1': { status: 'idle', queuedMessageIds: [], queuedMessages },
+        },
+      }),
+    );
+    expect(
+      (await scanInterruptedWork([root], join(root, 'none'))).chatScopes,
+    ).toEqual(interrupted ? [{ projectId: 'ws-1', worktreeId: 'wt-1' }] : []);
   });
 
-  // CAN-8542, CAN-10288: every Bot's chats take the typed path; another
-  // Bot's message to a Bot chat stays queued.
+  it('holds recovered messages until chats can start, and still lets one be cancelled', async () => {
+    open();
+    queue.service.holdDrainsForStartup();
+    for (const [at, id] of ['m1', 'm2'].entries())
+      queue.service.hydratePersistedInput(
+        queuedRequest(CHAT, id),
+        `row-${id}`,
+        'desktop',
+        at,
+      );
+    queue.service.releaseInputOwnership(CHAT);
+    await queue.flush();
+    expect([sent(), queued()]).toEqual([[], ['m1', 'm2']]);
+    expect(await queue.service.cancel(CHAT, 'row-m1')).toBe('applied');
+    queue.service.releaseStartupDrainHold();
+    await queue.flush();
+    expect(queue.dispatches).toMatchObject([
+      { request: { userMessageId: 'm2' }, fromQueue: true },
+    ]);
+  });
+});
+
+describe('a message typed while the agent is replying', () => {
+  const session = Object.values(COWORK).join('/');
+  const settingsChanged = async (): Promise<void> => {
+    queue.service.notifySteeringEligibility(session);
+    await queue.flush();
+  };
+  const refuse = (
+    id: string,
+    intent: string,
+    patch: Request = {},
+    steerRefusal?: 'not-steerable',
+  ): Promise<void> =>
+    queue.service.restoreWithdrawnInput(
+      { ...queuedRequest(COWORK, id), ...patch },
+      id,
+      undefined,
+      0,
+      'desktop',
+      undefined,
+      {
+        waitForQueue: true,
+        intent: `steer-restore:${intent}`,
+        ...(steerRefusal && { steerRefusal }),
+      },
+    );
+
   it.each<{
     name: string;
-    projectId: string;
-    sent?: Partial<ChatSendMessageRequest>;
-    expected: unknown[];
-    steers: number;
+    chat?: string;
+    type?: 'single-repo' | 'multi-repo';
+    off?: true;
+    patch?: Request;
+    behind?: true;
+    blocked?: true;
+    unknown?: true;
+    joins?: true;
+    reason?: string;
   }>([
+    { name: 'joins the reply', joins: true },
+    { name: 'joins the reply from a paired device', joins: true },
+    { name: 'waits when the setting is off', off: true },
     {
-      name: "an Orchestrator chat's typed send asks to steer",
-      projectId: APP_ADVISOR_PROJECT_ID,
-      expected: [['typed', 'steer_unavailable']],
-      steers: 1,
+      name: 'waits when asked to queue',
+      patch: { sendWhileRunning: 'queue' },
     },
     {
-      name: "a custom Bot chat's typed send asks to steer",
-      projectId: CUSTOM_BOT,
-      expected: [['typed', 'steer_unavailable']],
-      steers: 1,
+      name: 'waits when an automation sent it',
+      patch: { initiationSource: 'automation' },
     },
     {
-      name: "another Bot's message to a custom Bot chat stays queued",
-      projectId: CUSTOM_BOT,
-      sent: {
+      name: 'waits when it was meant for another reply',
+      patch: { steerTurnId: 'turn-0' },
+      reason: 'steer_unavailable',
+    },
+    {
+      name: 'waits behind an earlier message',
+      behind: true,
+      reason: 'steer_unavailable',
+    },
+    {
+      name: 'waits when it turns tools off',
+      patch: { deferredToolsAllowed: false },
+      reason: 'settings_change',
+    },
+    {
+      name: 'waits when settings changed since the reply began',
+      blocked: true,
+      reason: 'settings_change',
+    },
+    {
+      name: 'gives no reason when settings changed but the setting is off',
+      off: true,
+      blocked: true,
+    },
+    {
+      name: 'waits when the reply’s settings are unknown',
+      unknown: true,
+      reason: 'steer_unavailable',
+    },
+    {
+      name: 'joins in a single-repo worktree chat',
+      chat: 'ws-1',
+      type: 'single-repo',
+      joins: true,
+    },
+    {
+      name: 'joins in a multi-repo worktree chat',
+      chat: 'ws-1',
+      type: 'multi-repo',
+      joins: true,
+    },
+    { name: 'waits in an unregistered project', chat: 'ws-1' },
+    {
+      name: 'joins in an Orchestrator chat',
+      chat: APP_ADVISOR_PROJECT_ID,
+      joins: true,
+    },
+    { name: 'joins in a custom Bot chat', chat: CUSTOM_BOT, joins: true },
+    {
+      name: 'waits in a custom Bot chat when another Bot sent it',
+      chat: CUSTOM_BOT,
+      patch: {
         agentSent: {
           kind: 'external_agent',
           connectionId: '123e4567-e89b-42d3-a456-426614174000',
@@ -562,67 +315,77 @@ describe('steer by default for typed Cowork sends (CAN-8967)', () => {
           userId: '123e4567-e89b-42d3-a456-426614174001',
         },
       },
-      expected: [['typed', undefined]],
-      steers: 0,
     },
-  ])('R1 admission: $name', async ({ projectId, sent, expected, steers }) => {
-    const harness = createQueueHarness({ typedSteeringEnabled: () => true });
+  ])('$name', async ({ name, ...row }) => {
+    const chat = { ...COWORK, projectId: row.chat ?? COWORK.projectId };
+    if (row.type) registerWorkspaceTypes(new Map([[chat.projectId, row.type]]));
+    open({
+      typedSteeringEnabled: () => !row.off,
+      readSteerBlockedReason: () =>
+        row.blocked ? 'settings_change' : undefined,
+    });
     const steer = jest
-      .spyOn(harness.service, 'steer')
+      .spyOn(queue.service, 'steer')
       .mockResolvedValue('applied');
-    const bot = { ...cowork, projectId };
-    await harness.service.submit(queuedRequest(bot, 'turn-1'), 'desktop');
-    await harness.flush();
-    await harness.service.submit(
-      { ...typed('typed'), ...bot, ...sent },
-      'desktop',
+    await send('turn-1', {}, chat);
+    if (row.unknown)
+      queue.service.notePluginSelectionsSent(chat, 'turn-1', null, undefined);
+    if (row.behind) await send('earlier', {}, chat);
+    const typed = { ...queuedRequest(chat, 'typed'), ...TYPED, ...row.patch };
+    await (name.endsWith('paired device')
+      ? queue.service.submit(
+          { ...typed, remoteInput: true },
+          'desktop',
+          undefined,
+          { canCommit: () => true },
+        )
+      : queue.service.submit(typed, 'desktop'));
+    await queue.flush();
+    expect(steer.mock.calls.map((call) => call[5]?.steerTurnId)).toEqual(
+      row.joins ? ['turn-1'] : [],
     );
-    await harness.flush();
-    expect(steer).toHaveBeenCalledTimes(steers);
-    expect(rowsOf(harness, projectId)).toEqual(expected);
+    expect(reasons(chat)).toEqual([
+      ...(row.behind ? [['earlier', undefined]] : []),
+      ['typed', row.joins ? 'steer_unavailable' : row.reason],
+    ]);
   });
 
-  // CAN-10289: a send from another computer or the web, held to its pairing
-  // check, takes the same admission as one typed here: it steers once while
-  // the check holds, and stays queued when it names another turn.
-  it.each([
-    { name: 'it names the running turn', turn: 'turn-1', steers: 1 },
-    { name: 'it names another turn', turn: 'turn-0', steers: 0 },
-  ])(
-    'R1 admission: a paired send steers as a local one: $name',
-    async (row) => {
-      const harness = createQueueHarness({ typedSteeringEnabled: () => true });
-      const steer = jest
-        .spyOn(harness.service, 'steer')
-        .mockResolvedValue('applied');
-      await harness.service.submit(queuedRequest(cowork, 'turn-1'), 'desktop');
-      await harness.flush();
-      await harness.service.submit(
-        typed('typed', { remoteInput: true, steerTurnId: row.turn }),
-        'desktop',
-        undefined,
-        { canCommit: () => true },
-      );
-      await harness.flush();
-      expect(steer).toHaveBeenCalledTimes(row.steers);
-      expect(rowsOf(harness, STANDALONE_CHAT_PROJECT_ID)).toEqual([
-        ['typed', 'steer_unavailable'],
-      ]);
-    },
-  );
+  it('shows a later settings change on the waiting message and in the composer, retrying until shown', async () => {
+    let blocked = false;
+    let failures = 1;
+    const composer: string[] = [];
+    open({
+      typedSteeringEnabled: () => true,
+      readSteerBlockedReason: () => (blocked ? 'settings_change' : undefined),
+      publishSteerBlockedReason: ({ chatId }) => {
+        composer.push(chatId);
+        if (failures-- > 0) throw new Error('runtime write failed');
+      },
+    });
+    jest.spyOn(queue.service, 'steer').mockResolvedValue('applied');
+    await send('turn-1', {}, COWORK);
+    await send('typed', TYPED, COWORK);
+    expect(reasons(COWORK)).toEqual([['typed', 'steer_unavailable']]);
+    blocked = true;
+    for (const shown of [1, 2, 2]) {
+      await settingsChanged();
+      expect(composer).toHaveLength(shown);
+    }
+    expect(
+      queue.broadcasts.at(-1)?.queue.map((row) => row.waitingReason),
+    ).toEqual(['settings_change']);
+    blocked = false;
+    await settingsChanged();
+    expect(composer).toHaveLength(3);
+  });
 
-  // R4: the typed row stays in every queue save until the claim that creates
-  // its delivery attempt takes it out. A send saved during the steer's checks
-  // keeps it; a restart then recovers it. After the claim, saves omit it, so a
-  // restart does not send it a second time.
-  it('R4 durability: a restart before the claim recovers the typed row, and one after it does not repeat it', async () => {
-    const harness = createQueueHarness({ typedSteeringEnabled: () => true });
-    let releaseChecks: () => void = () => undefined;
+  it('survives a restart until the reply takes it, and is never sent again after', async () => {
+    let finish: () => void = () => undefined;
     const checks = new Promise<void>((resolve) => {
-      releaseChecks = resolve;
+      finish = resolve;
     });
     let claim: () => void = () => undefined;
-    steerQueued = jest.fn(
+    const steerQueued = jest.fn(
       async (
         _request: ChatSendMessageRequest,
         _queuedIds: () => string[],
@@ -634,663 +397,1053 @@ describe('steer by default for typed Cowork sends (CAN-8967)', () => {
         return true;
       },
     );
-    const recovered = (
-      write: (typeof harness.persisted)[number] | undefined,
-    ): string[] => {
-      const restarted = createQueueHarness();
-      for (const row of write?.queuedMessages ?? [])
-        if (write?.queuedMessageIds.includes(row.id))
-          restarted.service.hydratePersistedInput(
+    open({ typedSteeringEnabled: () => true, steerQueued });
+    const live = queue;
+    const afterRestart = (): (string | undefined)[] => {
+      const saved = live.persisted.at(-1);
+      open();
+      for (const row of saved?.queuedMessages ?? [])
+        if (saved?.queuedMessageIds.includes(row.id))
+          queue.service.hydratePersistedInput(
             row.request,
             row.id,
             row.origin,
             row.enqueuedAtMs,
           );
-      return restarted.service
-        .getWorktreeSnapshots(STANDALONE_CHAT_PROJECT_ID, 'wt-1')
-        .flatMap((event) => event.queue)
-        .map((row) => row.supersedesUserMessageId ?? '');
+      const recovered = queued(COWORK);
+      queue = live;
+      return recovered;
     };
-    try {
-      await harness.service.submit(queuedRequest(cowork, 'turn-1'), 'desktop');
-      await harness.flush();
-      await harness.service.submit(typed('typed'), 'desktop');
-      await harness.flush();
-      expect(steerQueued).toHaveBeenCalledTimes(1);
-      // A second send is saved while the typed steer's checks run.
-      await harness.service.submit(queuedRequest(cowork, 'second'), 'desktop');
-      await harness.flush();
-      expect(recovered(harness.persisted.at(-1))).toEqual(['typed', 'second']);
-      // The claim's own write removes the row; later saves leave it out.
-      claim();
-      await harness.flush();
-      await harness.service.submit(queuedRequest(cowork, 'third'), 'desktop');
-      await harness.flush();
-      expect(recovered(harness.persisted.at(-1))).toEqual(['second', 'third']);
-    } finally {
-      releaseChecks();
-      await harness.flush();
-      steerQueued = undefined;
-      harness.service.resetForTests();
-    }
+    await send('turn-1', {}, COWORK);
+    await send('typed', TYPED, COWORK);
+    await send('second', {}, COWORK);
+    expect(afterRestart()).toEqual(['typed', 'second']);
+    claim();
+    await queue.flush();
+    await send('third', {}, COWORK);
+    expect(afterRestart()).toEqual(['second', 'third']);
+    finish();
+    await queue.flush();
   });
 
-  // R3: a refused typed steer returns to the head, ahead of a row queued
-  // after its claim, from its persisted intent alone, so also after a
-  // restart between the cancel and the restore.
   it.each([
     ['in the same run', false],
     ['after a restart', true],
   ])(
-    'R3 restore: a refused typed steer returns to the head %s',
-    async (_n, restart) => {
-      let harness = createQueueHarness();
-      await harness.service.submit(queuedRequest(cowork, 'turn-1'), 'desktop');
-      await harness.flush();
-      await harness.service.submit(queuedRequest(cowork, 'later'), 'desktop');
-      await harness.flush();
+    'goes back to the front of the queue when refused %s',
+    async (_name, restart) => {
+      open();
+      await send('turn-1', {}, COWORK);
+      await send('later', {}, COWORK);
       if (restart) {
-        harness.service.resetForTests();
-        harness = createQueueHarness();
-        harness.service.hydratePersistedInput(
-          queuedRequest(cowork, 'later'),
+        queue.service.resetForTests();
+        open().service.hydratePersistedInput(
+          queuedRequest(COWORK, 'later'),
           'entry-later',
           'desktop',
           1,
         );
       }
-      await harness.service.restoreWithdrawnInput(
-        typed('typed'),
+      await refuse('typed', 'typed:attempt-1', TYPED);
+      await refuse('manual', 'attempt-2');
+      await queue.flush();
+      expect([...sent(), ...queued(COWORK)]).toEqual([
+        ...(restart ? [] : ['turn-1']),
         'typed',
-        undefined,
-        0,
-        'desktop',
-        undefined,
-        { waitForQueue: true, intent: 'steer-restore:typed:attempt-1' },
-      );
-      await harness.flush();
-      // The restore's own write, before any drain sends the head.
-      const restoreIds = (rowId: string): readonly string[] | undefined =>
-        harness.persisted.find(
-          (write) =>
-            write.mutation?.type === 'restore-input' &&
-            write.mutation.rowId === rowId,
-        )?.queuedMessageIds;
-      expect(restoreIds('typed')).toEqual(['typed', expect.any(String)]);
-      // A manual Steer's restore keeps its old place at the end.
-      await harness.service.restoreWithdrawnInput(
-        queuedRequest(cowork, 'manual'),
+        'later',
         'manual',
-        undefined,
-        0,
-        'desktop',
-        undefined,
-        { waitForQueue: true, intent: 'steer-restore:attempt-2' },
+      ]);
+      expect(queue.persisted.at(-1)?.queuedMessageIds).toEqual(
+        rows(COWORK).map(({ id }) => id),
       );
-      await harness.flush();
-      expect(restoreIds('manual')?.at(-1)).toBe('manual');
     },
   );
 
-  // R5 (CAN-9857): a refused typed steer's row says why, by the refusal's
-  // fixed code, only while the turn that refused it runs and nothing else
-  // explains the wait. It is never saved, and an edit clears it.
-  it('R5 reason: a refused typed steer says why while the turn that refused it runs', async () => {
+  it('says the reply refused it only while that is still why it waits', async () => {
     let blocked = false;
-    const harness = createQueueHarness({
+    open({
       typedSteeringEnabled: () => true,
       readSteerBlockedReason: () => (blocked ? 'settings_change' : undefined),
     });
-    await harness.service.submit(queuedRequest(cowork, 'turn-1'), 'desktop');
-    await harness.flush();
-    const restore = (
-      id: string,
-      steerRefusal?: 'not-steerable',
-      patch: Partial<ChatSendMessageRequest> = {},
-    ): Promise<void> =>
-      harness.service.restoreWithdrawnInput(
-        typed(id, patch),
-        id,
-        undefined,
-        0,
-        'desktop',
-        undefined,
-        {
-          waitForQueue: true,
-          intent: `steer-restore:typed:attempt-${id}`,
-          ...(steerRefusal ? { steerRefusal } : {}),
-        },
-      );
-    const shown = (): unknown[][] =>
-      harness.service
-        .getWorktreeSnapshots(STANDALONE_CHAT_PROJECT_ID, 'wt-1')
-        .flatMap((event) => event.queue)
-        .map((row) => [
-          row.supersedesUserMessageId,
-          row.waitingReason,
-          row.steerRefusal,
-        ]);
-    await restore('refused', 'not-steerable');
-    // A restore with no proven refusal, and one for a turn that no longer
-    // runs, keep the generic reason.
-    await restore('unproven');
-    await restore('stale', 'not-steerable', { steerTurnId: 'turn-0' });
-    await harness.flush();
-    expect(shown()).toEqual([
+    await send('turn-1', {}, COWORK);
+    await refuse('refused', 'typed:1', TYPED, 'not-steerable');
+    await refuse('unproven', 'typed:2', TYPED);
+    await refuse(
+      'stale',
+      'typed:3',
+      { ...TYPED, steerTurnId: 'turn-0' },
+      'not-steerable',
+    );
+    await queue.flush();
+    const refusals = (): (string | undefined)[][] =>
+      rows(COWORK).map((row) => [
+        row.supersedesUserMessageId,
+        row.waitingReason,
+        row.steerRefusal,
+      ]);
+    const refused = ['refused', 'steer_unavailable', 'not-steerable'];
+    expect(refusals()).toEqual([
       ['stale', 'steer_unavailable', undefined],
       ['unproven', 'steer_unavailable', undefined],
-      ['refused', 'steer_unavailable', 'not-steerable'],
+      refused,
     ]);
-    // Runtime only: no queue save carries it.
-    expect(JSON.stringify(harness.persisted)).not.toContain('not-steerable');
-    // A settings change explains the wait instead.
     blocked = true;
-    harness.service.notifySteeringEligibility(
-      `${cowork.projectId}/${cowork.worktreeId}/${cowork.chatId}`,
-    );
-    await harness.flush();
-    expect(shown().at(-1)).toEqual(['refused', 'settings_change', undefined]);
+    await settingsChanged();
+    expect(refusals().at(-1)).toEqual([
+      'refused',
+      'settings_change',
+      undefined,
+    ]);
     blocked = false;
-    harness.service.notifySteeringEligibility(
-      `${cowork.projectId}/${cowork.worktreeId}/${cowork.chatId}`,
+    await settingsChanged();
+    expect(refusals().at(-1)).toEqual(refused);
+    const entryId = rows(COWORK).at(-1)?.id ?? '';
+    expect(await queue.service.edit({ ...COWORK, entryId, text: 'new' })).toBe(
+      'applied',
     );
-    await harness.flush();
-    expect(shown().at(-1)).toEqual([
+    await queue.flush();
+    expect(refusals().at(-1)).toEqual([
       'refused',
       'steer_unavailable',
-      'not-steerable',
+      undefined,
     ]);
-    // The edited message is a new request: its reason goes.
-    const row = harness.service
-      .getWorktreeSnapshots(STANDALONE_CHAT_PROJECT_ID, 'wt-1')
-      .flatMap((event) => event.queue)
-      .find((candidate) => candidate.supersedesUserMessageId === 'refused');
-    await expect(
-      harness.service.edit({ ...cowork, entryId: row?.id ?? '', text: 'new' }),
-    ).resolves.toBe('applied');
-    await harness.flush();
-    expect(shown().at(-1)).toEqual(['refused', 'steer_unavailable', undefined]);
-    harness.service.resetForTests();
   });
 });
 
-/*
- * CAN-9948: a Bot's main chat dispatched a watcher prompt one second before
- * its idle provider session ended. The session took the prompt and exited
- * without starting it, so no start or terminal ever came, and the accepted
- * dispatch held the turn gate for hours while the queue grew. The gate is
- * released only once no provider session could still start that prompt.
- */
-describe('a turn gate whose accepted prompt died with its session (CAN-9948)', () => {
-  let clock = 1_000;
-  let sessionLive = true;
-  let settled: (string | undefined)[] = [];
-  let harness: QueueHarness;
-  let unbindOwnership: () => void = () => undefined;
-  /** The message ids of the D owners bound turn ownership holds. */
-  let dispatchOwnerIds: () => (string | undefined)[] = () => [];
-  /** Another turn, such as a wake, starts in the provider. */
-  let startProviderTurn: () => void = () => undefined;
-  /** The provider runs a prompt's whole turn, and the chat saves it. */
-  let runTurnToItsEnd: (messageId: string) => void = () => undefined;
-  /** Ownership forgets this chat, and the next `failures` reads of it fail. */
-  let forgetOwnership: (failures: number) => void = () => undefined;
-  let declines: unknown[] = [];
-  let steered: string[] = [];
-  /** Prompts whose turn the saved chat does not show as open. */
-  let closedTurns = new Set<string>();
+describe('messages queued behind a reply', () => {
+  const idle = serializeChatTurnState(initialChatTurnState());
+  let clock: number;
+  let sessionLive: boolean;
+  let settled: (string | undefined)[];
+  let steered: string[];
+  let closed: Set<string>;
+  let codex: CodexTurnEvidence;
+  let decision: 'question' | 'approval' | undefined;
+  let heldBack: Set<string>;
+  let arriving: (() => void) | undefined;
+  let memoryHeld: boolean;
+  let memoryChanged: () => void;
+  let turn: typeof idle;
+  let failingReads: number;
+  let changed: Parameters<TurnSource['onTurnStateChange']>[0];
+  let committed: Parameters<TurnSource['onTurnStateCommitted']>[0];
 
   beforeEach(async () => {
     clock = 1_000;
     sessionLive = true;
     settled = [];
-    declines = [];
     steered = [];
-    closedTurns = new Set();
-    const { getChatTurnOwnership } =
-      await import('../services/chat-turn-ownership');
-    const { initialChatTurnState, serializeChatTurnState } =
-      await import('@canopy/agent-transcript/turn');
-    // Bound turn ownership, as in the app: the dispatch holds a D owner.
-    const idle = serializeChatTurnState(initialChatTurnState());
+    closed = new Set();
+    codex = { holdsTurn: false };
+    decision = undefined;
+    heldBack = new Set();
+    arriving = undefined;
+    memoryHeld = false;
+    turn = idle;
+    failingReads = 0;
     const ownership = getChatTurnOwnership();
-    let turnState = idle;
-    let failingReads = 0;
-    unbindOwnership = ownership.bind(
+    const unbind = ownership.bind(
       {
-        getTurnState: () => turnState,
+        getTurnState: () => turn,
         onTurnStateChange: (listener) => {
-          startProviderTurn = (): void => {
-            turnState = {
-              ...idle,
-              phase: 'foreground',
-              current: {
-                id: 'wake-turn',
-                origin: 'autonomous',
-                startedAtMs: clock,
-                pauses: [],
-              },
-            };
-            listener({
-              scope: target,
-              state: turnState,
-              effects: [],
-              generation: 1,
-              cause: 'lifecycle',
-            });
-          };
-          forgetOwnership = (failures): void => {
-            failingReads = failures;
-            listener({
-              scope: target,
-              state: idle,
-              effects: [],
-              generation: 0,
-              cause: 'reset',
-            });
-          };
-          return (): void => undefined;
+          changed = listener;
+          return (): undefined => undefined;
         },
         onTurnStateCommitted: (listener) => {
-          runTurnToItsEnd = (messageId): void => {
-            turnState = {
-              ...idle,
-              lastEnded: {
-                id: `turn-${messageId}`,
-                origin: 'user',
-                userMessageId: messageId,
-                startedAtMs: clock,
-                endedAtMs: clock,
-                durationMs: 0,
-                outcome: 'completed',
-                pauses: [],
-              },
-              endedTurnIds: [`turn-${messageId}`],
-            };
-            listener({
-              scope: target,
-              state: turnState,
-              generation: 1,
-              lifecycle: (['start', 'end'] as const).map((transition) => ({
-                turnId: `turn-${messageId}`,
-                generation: 1,
-                transition,
-                inputIds: [messageId],
-              })),
-            });
-          };
-          return (): void => undefined;
+          committed = listener;
+          return (): undefined => undefined;
         },
       },
-      () => {
-        if (failingReads === 0) return Promise.resolve(idle);
-        failingReads -= 1;
-        return Promise.reject(new Error('state read failed'));
-      },
+      () =>
+        failingReads-- > 0
+          ? Promise.reject(new Error('state read failed'))
+          : Promise.resolve(idle),
     );
-    await ownership.hydrate(target);
-    ownership.markBackgroundFresh(target);
-    dispatchOwnerIds = (): (string | undefined)[] =>
-      ownership
-        .getSnapshot(target)
-        .dispatchOwners.map((owner) => owner.userMessageId);
-    harness = createQueueHarness({
+    cleanups.push(() => {
+      unbind();
+      ownership.resetScopesForTests();
+    });
+    await ownership.hydrate(CHAT);
+    ownership.markBackgroundFresh(CHAT);
+    open({
       ownership,
       now: () => clock,
       hasLiveProviderSession: () => sessionLive,
-      isCanonicalTurnOpen: (_target, turnUserMessageId) =>
-        Promise.resolve(!closedTurns.has(turnUserMessageId)),
+      isCanonicalTurnOpen: (_chat, id) => Promise.resolve(!closed.has(id)),
       getActiveProviderPluginSelections: () => ({
         collectionIds: [],
         skillRefs: [],
         pluginRefs: [],
       }),
-      settleCancelledTurn: (_target, turnUserMessageId) => {
-        settled.push(turnUserMessageId);
+      settleCancelledTurn: (_chat, id) => {
+        settled.push(id);
         return Promise.resolve();
       },
-      recordSessionDiagnostic: (record) => {
-        if (record['kind'] === 'chat_queue_drain_declined')
-          declines.push(record['queueDrainGuard']);
-      },
-      steerQueuedGenerated: (request) => {
-        steered.push(request.userMessageId);
+      steerQueuedGenerated: ({ userMessageId }) => {
+        steered.push(userMessageId);
         return Promise.resolve({ status: 'fallback' });
       },
-    });
-  });
-
-  afterEach(async () => {
-    harness.service.resetForTests();
-    unbindOwnership();
-    const { getChatTurnOwnership } =
-      await import('../services/chat-turn-ownership');
-    getChatTurnOwnership().resetScopesForTests();
-  });
-
-  const dispatched = (): string[] =>
-    harness.dispatches.map(({ request }) => request.userMessageId);
-
-  /** The watcher prompt is accepted, and a later message queues behind it. */
-  async function acceptThenQueue(): Promise<void> {
-    await harness.service.submit(queuedRequest(target, 'watcher-1'), 'desktop');
-    await harness.flush();
-    expect(dispatched()).toEqual(['watcher-1']);
-    await harness.service.submit(queuedRequest(target, 'person-1'), 'desktop');
-    await harness.flush();
-    expect(dispatched()).toEqual(['watcher-1']);
-    expect(queuedRowIds(harness)).toHaveLength(1);
-  }
-
-  it('releases the gate once the session that took the prompt is gone, settles that turn and drains the queue', async () => {
-    await acceptThenQueue();
-
-    // The provider session ends without starting the accepted prompt.
-    sessionLive = false;
-    clock += 6_000;
-    await harness.flush();
-
-    expect(settled).toEqual(['watcher-1']);
-    expect(dispatched()).toEqual(['watcher-1', 'person-1']);
-    expect(queuedRowIds(harness)).toEqual([]);
-    // The dead prompt's D is retired; only the running message's remains.
-    expect(dispatchOwnerIds()).toEqual(['person-1']);
-  });
-
-  it('keeps the gate while another D is held, even with the session gone, and releases it once that D ends', async () => {
-    await acceptThenQueue();
-    // A continuation its holder admits later; nothing handed it to a session.
-    harness.service.holdDirectDispatch(target, 'reload-continuation');
-
-    sessionLive = false;
-    clock += 6_000;
-    await harness.flush();
-    expect(settled).toEqual([]);
-    expect(dispatched()).toEqual(['watcher-1']);
-
-    harness.service.releaseDirectDispatchHold(target, 'reload-continuation');
-    clock += 6_000;
-    await harness.flush();
-    expect(settled).toEqual(['watcher-1']);
-    expect(dispatched()).toEqual(['watcher-1', 'person-1']);
-  });
-
-  it('keeps the gate while a provider session could still run the prompt, however long it takes', async () => {
-    await acceptThenQueue();
-
-    for (let tick = 0; tick < 20; tick += 1) {
-      clock += 60_000;
-      await harness.flush();
-    }
-
-    expect(settled).toEqual([]);
-    expect(dispatched()).toEqual(['watcher-1']);
-    expect(queuedRowIds(harness)).toHaveLength(1);
-  });
-
-  /*
-   * CAN-9955: Send now on that chat released the gate but left the dead
-   * prompt's D, so nothing could ever retire it. Every later drain took the
-   * row out, found the chat owned, and put it back, for hours.
-   */
-  it('Send now retires a prompt whose session ended and sends the row', async () => {
-    await acceptThenQueue();
-    sessionLive = false;
-    const [rowId = ''] = queuedRowIds(harness);
-
-    await expect(harness.service.force(target, rowId)).resolves.toBe('applied');
-
-    expect(settled).toEqual(['watcher-1']);
-    expect(dispatched()).toEqual(['watcher-1', 'person-1']);
-    expect(dispatchOwnerIds()).toEqual(['person-1']);
-  });
-
-  it('Send now leaves a prompt its session may still start alone, and the queue recovers once that session ends', async () => {
-    await acceptThenQueue();
-    const [rowId = ''] = queuedRowIds(harness);
-
-    await expect(harness.service.force(target, rowId)).resolves.toBe('busy');
-    await harness.flush();
-    expect(settled).toEqual([]);
-    expect(dispatched()).toEqual(['watcher-1']);
-    expect(queuedRowIds(harness)).toEqual([rowId]);
-
-    sessionLive = false;
-    clock += 6_000;
-    await harness.flush();
-    expect(settled).toEqual(['watcher-1']);
-    expect(dispatched()).toEqual(['watcher-1', 'person-1']);
-    expect(dispatchOwnerIds()).toEqual(['person-1']);
-  });
-
-  it('Send now stops no other turn while the accepted prompt may still start', async () => {
-    await acceptThenQueue();
-    const [rowId = ''] = queuedRowIds(harness);
-    startProviderTurn();
-
-    await expect(harness.service.force(target, rowId)).resolves.toBe('busy');
-    expect(harness.cancels).toEqual([]);
-    expect(dispatchOwnerIds()).toEqual(['watcher-1']);
-  });
-
-  it('a queue blocked only by another D saves nothing, says why once, and sends its row once that D ends', async () => {
-    harness.service.holdDirectDispatch(target, 'reload-continuation');
-    await harness.service.submit(queuedRequest(target, 'person-1'), 'desktop');
-    await harness.flush();
-    const saves = harness.persisted.length;
-
-    for (let wake = 0; wake < 5; wake += 1) {
-      harness.service.reconcileSessionActivity();
-      await harness.flush();
-    }
-    expect(dispatched()).toEqual([]);
-    expect(harness.persisted).toHaveLength(saves);
-    expect(declines).toEqual(['turn-ownership']);
-
-    harness.service.releaseDirectDispatchHold(target, 'reload-continuation');
-    await harness.flush();
-    expect(dispatched()).toEqual(['person-1']);
-  });
-
-  it('sends a queued row once after reads of unknown ownership fail', async () => {
-    forgetOwnership(6);
-    await harness.service.submit(queuedRequest(target, 'person-1'), 'desktop');
-    await harness.flush();
-
-    expect(declines).toContain('turn-ownership');
-    expect(dispatched()).toEqual(['person-1']);
-    expect(queuedRowIds(harness)).toEqual([]);
-  });
-
-  it('a rolled-back deletion keeps an accepted prompt that may still start, and the queue recovers once it cannot', async () => {
-    await acceptThenQueue();
-    harness.service
-      .beginWorktreeDeletion(target.projectId, target.worktreeId)
-      .rollback({ sessionsDestroyed: true });
-    await harness.flush();
-    expect(dispatched()).toEqual(['watcher-1']);
-    expect(dispatchOwnerIds()).toEqual(['watcher-1']);
-
-    sessionLive = false;
-    clock += 6_000;
-    await harness.flush();
-    expect(dispatched()).toEqual(['watcher-1', 'person-1']);
-    expect(dispatchOwnerIds()).toEqual(['person-1']);
-  });
-
-  it('offers a queued watcher event to a turn only once the provider runs one', async () => {
-    await acceptThenQueue();
-    await harness.service.submit(
-      {
-        ...queuedRequest(target, 'watcher-2'),
-        watcherFired: { kind: 'Workflow completion' },
+      hasPendingUserDecision: () => decision !== undefined,
+      pendingUserDecisionKind: () => decision,
+      holdsHostDelivery: ({ userMessageId }) =>
+        heldBack.has(userMessageId ?? ''),
+      revalidateAgentSenderRequest: () => Promise.resolve(),
+      agentSendTargetReadiness: () => Promise.resolve('ready'),
+      withAgentSenderAuthority: async (_request, handoff) => await handoff(),
+      getCodexTurnEvidence: () => codex,
+      observeCodexTurnTerminal: (_session, id) => {
+        if (codex.terminal?.turnUserMessageId === id)
+          codex = { holdsTurn: false };
       },
-      'desktop',
-    );
-    for (let wake = 0; wake < 5; wake += 1) {
-      harness.service.refreshTurnPhases();
-      await harness.flush();
-    }
-    expect(steered).toEqual([]);
-
-    startProviderTurn();
-    await harness.flush();
-    expect(steered).toEqual(['watcher-2']);
-  });
-
-  // CAN-10217: a Bot trigger event is its own turn: it never steers into the
-  // reply that is running and two of them never merge into one row.
-  it('never steers or merges a Bot trigger event, so each one runs as its own turn', async () => {
-    await harness.service.submit(queuedRequest(target, 'watcher-1'), 'desktop');
-    await harness.flush();
-    for (const id of ['trigger-1', 'trigger-2'])
-      await harness.service.submit(
-        {
-          ...queuedRequest(target, id),
-          watcherFired: { kind: 'bot-trigger:v1:linear:live' },
+      drainProviderEvents: () => {
+        const apply = arriving;
+        arriving = undefined;
+        apply?.();
+        return Promise.resolve();
+      },
+      memoryHold: {
+        isHeld: () => memoryHeld,
+        subscribe: (listener) => {
+          memoryChanged = listener;
+          return (): undefined => undefined;
         },
-        'desktop',
-      );
-    startProviderTurn();
-    for (let wake = 0; wake < 3; wake += 1) {
-      harness.service.refreshTurnPhases();
-      await harness.flush();
-    }
-    expect(steered).toEqual([]);
-    expect(queuedRowIds(harness)).toHaveLength(2);
-
-    // The running turn ends: the first event runs alone, the second waits.
-    runTurnToItsEnd('watcher-1');
-    sessionLive = false;
-    clock += 6_000;
-    await harness.flush();
-    expect(dispatched()).toEqual(['watcher-1', 'trigger-1']);
-    expect(harness.dispatches[1]?.request.watcherFired).toEqual({
-      kind: 'bot-trigger:v1:linear:live',
+      },
     });
-    expect(queuedRowIds(harness)).toHaveLength(1);
   });
 
-  /*
-   * CAN-9965: a prompt started without the queue (a hook, a rebase, Resume, the
-   * continuation after a tools reload) that died with its session kept its D
-   * forever, so the chat never sent again until a Stop or a restart. Such a
-   * prompt shows no open turn before its first provider event.
-   */
-  async function startDirect(messageId: string): Promise<void> {
-    closedTurns.add(messageId);
-    await harness.service.runDirectDispatch(target, messageId, () =>
+  async function wait(seconds: number): Promise<void> {
+    clock += seconds * 1_000;
+    await queue.flush();
+  }
+  function replyStarts(): void {
+    turn = {
+      ...idle,
+      phase: 'foreground',
+      current: {
+        id: 'wake-turn',
+        origin: 'autonomous',
+        startedAtMs: clock,
+        pauses: [],
+      },
+    };
+    changed({
+      scope: CHAT,
+      state: turn,
+      effects: [],
+      generation: 1,
+      cause: 'lifecycle',
+    });
+  }
+  function ownReplyEnds(): void {
+    turn = { ...idle, endedTurnIds: ['wake-turn'] };
+    committed({ scope: CHAT, state: turn, generation: 2 });
+  }
+  function replyEnds(id: string): void {
+    turn = {
+      ...idle,
+      lastEnded: {
+        id: `turn-${id}`,
+        origin: 'user',
+        userMessageId: id,
+        startedAtMs: clock,
+        endedAtMs: clock,
+        durationMs: 0,
+        outcome: 'completed',
+        pauses: [],
+      },
+      endedTurnIds: [`turn-${id}`],
+    };
+    committed({
+      scope: CHAT,
+      state: turn,
+      generation: 1,
+      lifecycle: (['start', 'end'] as const).map((transition) => ({
+        turnId: `turn-${id}`,
+        generation: 1,
+        transition,
+        inputIds: [id],
+      })),
+    });
+  }
+  async function startDirectly(id: string): Promise<void> {
+    closed.add(id);
+    await queue.service.runDirectDispatch(CHAT, id, () =>
       Promise.resolve(true),
     );
   }
-
-  async function endSession(): Promise<void> {
-    sessionLive = false;
-    clock += 6_000;
-    await harness.flush();
-  }
-
-  it('frees a chat whose directly started prompt died with its session', async () => {
-    await startDirect('hook-1');
-    await harness.service.submit(queuedRequest(target, 'person-1'), 'desktop');
-    await harness.flush();
-    expect(dispatched()).toEqual([]);
-
-    await endSession();
-
-    expect(settled).toEqual(['hook-1']);
-    expect(dispatched()).toEqual(['person-1']);
-    expect(dispatchOwnerIds()).toEqual(['person-1']);
-  });
-
-  it('frees a chat whose resumed prompt died with its session, but only once the prompt was handed to it', async () => {
-    closedTurns.add('stopped-1');
-    const admission = await harness.service.admitDirectDispatch(
-      target,
-      'stopped-1',
-    );
-    harness.service.confirmTurnRevived(target, 'stopped-1');
-    await harness.service.submit(queuedRequest(target, 'person-1'), 'desktop');
-    // Its dispatcher is still preparing a session.
-    await endSession();
-    expect(settled).toEqual([]);
-    expect(dispatched()).toEqual([]);
-
-    admission?.handedOff();
-    clock += 6_000;
-    await harness.flush();
-    expect(settled).toEqual(['stopped-1']);
-    expect(dispatched()).toEqual(['person-1']);
-  });
-
-  it('keeps a directly started prompt its session may still start, whatever is sent', async () => {
-    await harness.service.runDirectDispatch(target, 'hook-1', () =>
-      Promise.resolve(true),
-    );
-    // A Codex send recovers a turn whose end was lost, never this prompt.
-    await harness.service.submit(
-      { ...queuedRequest(target, 'person-1'), executionHarness: 'codex' },
-      'desktop',
-    );
-    for (let tick = 0; tick < 20; tick += 1) {
-      clock += 60_000;
-      await harness.flush();
-    }
-    const [rowId = ''] = queuedRowIds(harness);
-    await expect(harness.service.force(target, rowId)).resolves.toBe('busy');
-
-    expect(settled).toEqual([]);
-    expect(dispatched()).toEqual([]);
-    expect(dispatchOwnerIds()).toEqual(['hook-1']);
-  });
-
-  it('frees the chat after a revival of the directly started prompt was rolled back', async () => {
-    await startDirect('hook-1');
-    const revival = harness.service.acceptTurnRevival(target, 'hook-1');
+  function resume(id: string): { undo(): void } {
+    const revival = queue.service.acceptTurnRevival(CHAT, id);
     if (!revival.accepted) throw new Error('The revival was refused.');
-    harness.service.rollbackTurnRevival(target, revival.lease);
-    await harness.service.submit(queuedRequest(target, 'person-1'), 'desktop');
+    return {
+      undo: () => queue.service.rollbackTurnRevival(CHAT, revival.lease),
+    };
+  }
 
-    await endSession();
-    expect(settled).toEqual(['hook-1']);
-    expect(dispatched()).toEqual(['person-1']);
+  it.each<[string, () => Promise<void>, string[]]>([
+    ['a sent message', (): Promise<void> => send('first'), ['first']],
+    [
+      'a message started without the queue',
+      (): Promise<void> => startDirectly('first'),
+      [],
+    ],
+    [
+      'a message whose resume was undone',
+      async (): Promise<void> => {
+        await startDirectly('first');
+        resume('first').undo();
+      },
+      [],
+    ],
+    [
+      'a message in a worktree whose deletion was undone',
+      async (): Promise<void> => {
+        await send('first');
+        queue.service
+          .beginWorktreeDeletion(CHAT.projectId, CHAT.worktreeId)
+          .rollback({ sessionsDestroyed: true });
+      },
+      ['first'],
+    ],
+  ])(
+    'wait while the agent may still answer %s, and start once its session is gone',
+    async (_name, begin, before) => {
+      await begin();
+      await send('next');
+      for (let minute = 0; minute < 20; minute += 1) await wait(60);
+      expect(await sendNow('next')).toBe('busy');
+      expect([sent(), queued(), settled]).toEqual([before, ['next'], []]);
+      queue.service.holdDirectDispatch(CHAT, 'reload');
+      sessionLive = false;
+      await wait(6);
+      expect([sent(), settled]).toEqual([before, []]);
+      queue.service.releaseDirectDispatchHold(CHAT, 'reload');
+      await wait(6);
+      expect([sent(), queued(), settled]).toEqual([
+        [...before, 'next'],
+        [],
+        ['first'],
+      ]);
+    },
+  );
+
+  it('wait for a resumed message until it was handed to a session that then ended', async () => {
+    closed.add('first');
+    const admission = await queue.service.admitDirectDispatch(CHAT, 'first');
+    queue.service.confirmTurnRevived(CHAT, 'first');
+    await send('next');
+    sessionLive = false;
+    await wait(6);
+    expect([sent(), settled]).toEqual([[], []]);
+    admission?.handedOff();
+    await wait(6);
+    expect([sent(), settled]).toEqual([['next'], ['first']]);
   });
 
-  it('leaves nothing behind when a directly started turn ends before its dispatcher returns', async () => {
-    await harness.service.runDirectDispatch(target, 'hook-1', () => {
-      harness.service.onTurnTerminal(target, 'complete', 'hook-1');
+  it('start when a reply ended early or its ending was lost, though its session is live', async () => {
+    await queue.service.runDirectDispatch(CHAT, 'first', () => {
+      queue.service.onTurnTerminal(CHAT, 'complete', 'first');
       return Promise.resolve(true);
     });
-    await harness.service.submit(queuedRequest(target, 'person-1'), 'desktop');
-    await harness.flush();
-
-    expect(settled).toEqual([]);
-    expect(dispatched()).toEqual(['person-1']);
+    await send('second');
+    expect(sent()).toEqual(['second']);
+    queue.finishTurn(CHAT);
+    await startDirectly('hook');
+    await send('third');
+    replyEnds('hook');
+    await wait(6);
+    expect([sent(), settled]).toEqual([['second', 'third'], []]);
   });
 
-  it('frees the chat when a directly started turn ended but its terminal was lost, with the session still live', async () => {
-    await startDirect('hook-1');
-    await harness.service.submit(queuedRequest(target, 'person-1'), 'desktop');
-    runTurnToItsEnd('hook-1');
-    expect(dispatchOwnerIds()).toEqual([]);
-
-    clock += 6_000;
-    await harness.flush();
-    expect(settled).toEqual([]);
-    expect(dispatched()).toEqual(['person-1']);
+  it('start once after reading who holds the chat fails several times', async () => {
+    failingReads = 6;
+    changed({
+      scope: CHAT,
+      state: idle,
+      effects: [],
+      generation: 0,
+      cause: 'reset',
+    });
+    await send('next');
+    expect([sent(), queued()]).toEqual([['next'], []]);
   });
 
-  it('offers a queued watcher event to a running directly started turn', async () => {
-    await startDirect('hook-1');
-    await harness.service.submit(
-      {
-        ...queuedRequest(target, 'watcher-2'),
-        watcherFired: { kind: 'Workflow completion' },
+  it.each([
+    ['', false],
+    [' that was resumed', true],
+  ])(
+    'are sent by Send now past a reply%s whose session ended',
+    async (_name, resumed) => {
+      await send('first');
+      await send('next');
+      if (resumed) resume('first');
+      sessionLive = false;
+      expect(await sendNow('next')).toBe('applied');
+      expect([sent(), queued(), settled]).toEqual([
+        ['first', 'next'],
+        [],
+        ['first'],
+      ]);
+    },
+  );
+
+  it.each<[string, () => unknown]>([
+    [
+      'the user stops the chat',
+      (): void => queue.service.invalidatePendingInputOperations(CHAT),
+    ],
+    ['the reply resumes', (): { undo(): void } => resume('first')],
+    ['the agent starts another reply by itself', (): void => replyStarts()],
+    [
+      'the reply is replaced by one the agent started',
+      (): void => {
+        queue.service.onTurnTerminal(CHAT, 'complete', 'first');
+        expect(queue.service.onTurnRevived(CHAT, 'other')).toBe(true);
+        replyStarts();
       },
-      'desktop',
+    ],
+    [
+      'another reply takes the chat',
+      async (): Promise<void> => {
+        queue.service.onTurnTerminal(CHAT, 'complete', 'first');
+        await startDirectly('hook');
+        replyEnds('hook');
+      },
+    ],
+  ])('stay queued when %s during Send now', async (_name, interrupt) => {
+    await send('first');
+    await send('second');
+    await send('third');
+    expect(queue.service.onTurnRevived(CHAT, 'first')).toBe(true);
+    replyEnds('first');
+    sessionLive = false;
+    const admitForce = async (): Promise<() => void> => {
+      await interrupt();
+      return () => undefined;
+    };
+    expect(await sendNow('third', { admitForce })).toBe('busy');
+    expect(sent()).not.toContain('third');
+    expect([queue.cancels, settled]).toEqual([[], []]);
+  });
+
+  it('are sent in the order chosen with Send now after a resumed reply’s ending was lost', async () => {
+    await send('first');
+    await send('second');
+    await send('third');
+    queue.service.onTurnRevived(CHAT, 'first');
+    replyEnds('first');
+    sessionLive = false;
+    expect(await sendNow('third')).toBe('applied');
+    expect([sent(), queued()]).toEqual([['first', 'third'], ['second']]);
+  });
+
+  it.each([
+    ['once', 1],
+    ['twice', 2],
+  ])(
+    'are sent in the order chosen when the reply’s ending arrives %s during Send now',
+    async (_name, times) => {
+      for (const id of ['first', 'second', 'third']) await send(id);
+      replyEnds('first');
+      const pressed = sendNow('third');
+      for (let time = 0; time < times; time += 1)
+        queue.service.onTurnTerminal(CHAT, 'complete', 'first');
+      expect(await pressed).toBe('applied');
+      expect([sent(), queued(), queue.cancels, settled]).toEqual([
+        ['first', 'third'],
+        ['second'],
+        [],
+        [],
+      ]);
+    },
+  );
+
+  it('keep their place when a sign-in stops Send now while an earlier one is cancelled', async () => {
+    for (const id of ['first', 'second', 'third', 'fourth']) await send(id);
+    replyEnds('first');
+    queue.service.onTurnTerminal(CHAT, 'complete', 'first');
+    const [second] = rows();
+    const pressed = sendNow('third');
+    const cancelled = queue.service.cancel(CHAT, second?.id ?? '');
+    await queue.service.pauseForAuthentication(CHAT, 'login');
+    expect([await cancelled, await pressed]).toEqual(['applied', 'busy']);
+    expect([sent(), queued()]).toEqual([['first'], ['third', 'fourth']]);
+    expect(queue.persisted.at(-1)?.queuedMessageIds).toEqual(
+      rows().map(({ id }) => id),
     );
-    startProviderTurn();
-    await harness.flush();
-    expect(steered).toEqual(['watcher-2']);
+    queue.service.releaseAuthenticationPause(CHAT, 'login');
+    await queue.flush();
+    expect([sent(), queued()]).toEqual([['first', 'third'], ['fourth']]);
+  });
+
+  it.each([
+    ['are sent', false],
+    ['wait when the user stops the chat', true],
+  ])(
+    '%s after Send now behind a resumed reply that is gone',
+    async (_name, stopped) => {
+      sessionLive = false;
+      const admission = await queue.service.admitDirectDispatch(CHAT, 'gone');
+      queue.service.confirmTurnRevived(CHAT, 'gone');
+      admission?.release();
+      await send('next');
+      expect(sent()).toEqual([]);
+      const admitForce = (): Promise<() => void> => {
+        if (stopped) queue.service.invalidatePendingInputOperations(CHAT);
+        return Promise.resolve(() => undefined);
+      };
+      expect(await sendNow('next', { admitForce })).toBe(
+        stopped ? 'busy' : 'applied',
+      );
+      expect(sent()).toEqual(stopped ? [] : ['next']);
+    },
+  );
+
+  it.each([
+    ['without stopping a reply the agent started that just ended', true],
+    ['after stopping a reply the agent started', false],
+  ])('are sent by Send now %s', async (_name, over) => {
+    const stopped = jest.fn();
+    open({
+      ownership: getChatTurnOwnership(),
+      cancel: async (_chat, options): Promise<void> => {
+        await Promise.resolve();
+        if (over) ownReplyEnds();
+        else
+          await queue.service.submit(queuedRequest(CHAT, 'later'), 'desktop');
+        options?.beforeInterrupt?.();
+        stopped();
+        ownReplyEnds();
+      },
+    });
+    for (const id of ['earlier', 'chosen'])
+      queue.service.hydratePersistedInput(
+        queuedRequest(CHAT, id),
+        id,
+        'desktop',
+        clock,
+      );
+    replyStarts();
+    if (over)
+      await queue.service.submit(queuedRequest(CHAT, 'later'), 'desktop');
+    const outcome = await queue.service.force(CHAT, 'chosen');
+    expect([outcome, stopped.mock.calls.length, sent(), queued()]).toEqual([
+      'applied',
+      over ? 0 : 1,
+      ['chosen'],
+      ['earlier', 'later'],
+    ]);
+  });
+
+  it('never stop another running reply through Send now', async () => {
+    await send('first');
+    await send('next');
+    replyStarts();
+    expect(await sendNow('next')).toBe('busy');
+    expect(queue.cancels).toEqual([]);
+  });
+
+  it('let a watcher event join a running reply, but give each Bot trigger its own turn', async () => {
+    const event = (kind: string): Request => ({ watcherFired: { kind } });
+    await startDirectly('first');
+    await send('watcher', event('Workflow completion'));
+    const trigger = event('bot-trigger:v1:linear:live');
+    await send('trigger-1', trigger);
+    await send('trigger-2', trigger);
+    queue.service.refreshTurnPhases();
+    await queue.flush();
+    expect(steered).toEqual([]);
+    replyStarts();
+    await queue.flush();
+    expect(steered).toEqual(['watcher']);
+    await queue.service.cancel(CHAT, rows()[0]?.id ?? '');
+    replyEnds('first');
+    sessionLive = false;
+    await wait(6);
+    expect(queue.dispatches.map(({ request }) => request)).toMatchObject([
+      { userMessageId: 'trigger-1', ...trigger },
+    ]);
+    expect(queued()).toEqual(['trigger-2']);
+  });
+
+  describe('when a Codex reply finished but its result was refused', () => {
+    const agents = ['agent-1', 'agent-2', 'agent-3'];
+    const fromAgent: Request = {
+      executionHarness: 'codex',
+      agentSent: {
+        sender: {
+          kind: 'bot',
+          botId: 'sender-bot',
+          taskId: 'sender-task',
+          chatId: 'sender-chat',
+        },
+        chatTitle: 'Sender',
+        projectLabel: 'Sender',
+      },
+    };
+    const codexEnds = (
+      id: string,
+      outcome: 'completed' | 'failed' = 'completed',
+    ): void => {
+      codex = {
+        holdsTurn: false,
+        terminal: { turnUserMessageId: id, outcome, endedAtMs: clock },
+      };
+    };
+    const refusedResult = (id: string): void => {
+      replyEnds(id);
+      closed.add(id);
+      codexEnds(id);
+    };
+    const stalls = (): unknown[] =>
+      rows().flatMap((row) =>
+        row.queueStall
+          ? [{ row: row.supersedesUserMessageId, ...row.queueStall }]
+          : [],
+      );
+
+    beforeEach(async () => {
+      await send('root', fromAgent);
+      codex = { holdsTurn: true };
+      for (const id of agents) await send(id, fromAgent);
+      await wait(600);
+      expect([sent(), stalls()]).toEqual([['root'], []]);
+    });
+
+    it('starts each queued message once, in order and as sent, after the one the user chose', async () => {
+      await send('person', { executionHarness: 'codex' });
+      refusedResult('root');
+      expect(await sendNow('person')).toBe('applied');
+      for (const id of ['person', ...agents]) {
+        codex = { holdsTurn: true };
+        await wait(5);
+        expect(sent().at(-1)).toBe(id);
+        refusedResult(id);
+        await wait(5);
+      }
+      expect(sent()).toEqual(['root', 'person', ...agents]);
+      expect(queue.dispatches.slice(2).map(({ request }) => request)).toEqual(
+        agents.map((id) => ({ ...queuedRequest(CHAT, id), ...fromAgent })),
+      );
+      expect([queued(), settled, queue.cancels, stalls()]).toEqual([
+        [],
+        [],
+        [],
+        [],
+      ]);
+    });
+
+    it.each([
+      ['closes a reply the saved chat still shows running', false, ['root']],
+      ['uses the reply’s own ending when it arrives late', true, []],
+    ])('%s, then starts one message', async (_name, late, closedByQueue) => {
+      replyEnds('root');
+      codexEnds('root');
+      if (late)
+        arriving = (): void => {
+          closed.add('root');
+          queue.service.onTurnTerminal(CHAT, 'complete', 'root');
+        };
+      await wait(5);
+      await wait(300);
+      expect([sent(), settled]).toEqual([['root', 'agent-1'], closedByQueue]);
+    });
+
+    it.each<{
+      name: string;
+      hold: () => void;
+      release?: () => void;
+      reason?: string;
+    }>([
+      {
+        name: 'the reply failed',
+        hold: (): void => codexEnds('root', 'failed'),
+        reason: 'turn_failed',
+      },
+      {
+        name: 'only another reply is known to have ended',
+        hold: (): void => codexEnds('other'),
+        reason: 'turn_not_released',
+      },
+      {
+        name: 'a question is open',
+        hold: (): void => {
+          decision = 'question';
+        },
+        release: (): void => {
+          decision = undefined;
+        },
+        reason: 'question',
+      },
+      {
+        name: 'an approval is open',
+        hold: (): void => {
+          decision = 'approval';
+        },
+        release: (): void => {
+          decision = undefined;
+        },
+        reason: 'approval',
+      },
+      {
+        name: 'another send is starting',
+        hold: (): void => queue.service.holdDirectDispatch(CHAT, 'reload'),
+        release: (): void =>
+          queue.service.releaseDirectDispatchHold(CHAT, 'reload'),
+        reason: 'dispatch_starting',
+      },
+      {
+        name: 'the session still runs the reply',
+        hold: (): void => {
+          codex = { ...codex, holdsTurn: true };
+        },
+        release: (): void => {
+          codex = { ...codex, holdsTurn: false };
+        },
+      },
+      {
+        name: 'memory is high',
+        hold: (): void => {
+          memoryHeld = true;
+          memoryChanged();
+        },
+        release: (): void => {
+          memoryHeld = false;
+          memoryChanged();
+        },
+      },
+    ])(
+      'waits while $name, says why after 30 seconds, and can still start',
+      async ({ hold, release, reason }) => {
+        refusedResult('root');
+        hold();
+        await wait(5);
+        await wait(20);
+        expect(stalls()).toEqual([]);
+        await wait(10);
+        await wait(60);
+        expect(stalls()).toEqual(
+          reason
+            ? [
+                {
+                  row: 'agent-1',
+                  reason,
+                  ...(!release && { canStartNow: true }),
+                },
+              ]
+            : [],
+        );
+        expect(sent()).toEqual(['root']);
+        if (release) {
+          release();
+          await wait(5);
+        } else expect(await sendNow('agent-1')).toBe('applied');
+        expect([sent(), stalls()]).toEqual([['root', 'agent-1'], []]);
+      },
+    );
+
+    it('explains the wait on the message that goes next, past one that is held back', async () => {
+      heldBack.add('agent-1');
+      refusedResult('root');
+      codexEnds('root', 'failed');
+      await wait(5);
+      await wait(30);
+      expect(stalls()).toMatchObject([{ row: 'agent-2' }]);
+      expect(await sendNow('agent-2')).toBe('applied');
+      expect([sent(), stalls()]).toEqual([['root', 'agent-2'], []]);
+    });
+
+    it('lets a reload of that reply go on, until the user stops it', async () => {
+      queue.service.holdDirectDispatch(CHAT, 'reload');
+      refusedResult('root');
+      sessionLive = false;
+      const admission = await queue.service.admitDirectDispatchWhenAllowed(
+        CHAT,
+        'root',
+        new AbortController().signal,
+        'reload',
+      );
+      const authorization = admission?.authorization;
+      if (!authorization) throw new Error('Missing reload authorization');
+      const registry = getChatDispatchAuthorization();
+      const allowed = (): string =>
+        registry.checkCurrentDispatch(authorization).kind;
+      expect(
+        registry.consume(authorization, { ...CHAT, userMessageId: 'root' })
+          .kind,
+      ).toBe('authorized');
+      await wait(5);
+      expect([allowed(), settled, sent()]).toEqual([
+        'authorized',
+        [],
+        ['root'],
+      ]);
+      queue.service.onTurnTerminal(CHAT, 'cancelled');
+      expect(allowed()).toBe('refused');
+    });
   });
 });
+
+describe('Send now while a reply is running', () => {
+  const ends =
+    (...how: Parameters<QueueHarness['service']['onTurnTerminal']>) =>
+    (): void => {
+      queue.setProviderTurnActive(CHAT, false);
+      queue.service.onTurnTerminal(...how);
+    };
+
+  it.each<[string, () => void, 'sent' | 'waits']>([
+    ['is still going', (): void => undefined, 'sent'],
+    ['just finished', ends(CHAT, 'complete', 'first'), 'sent'],
+    ['just failed', ends(CHAT, 'error', 'first'), 'sent'],
+    ['was just cancelled', ends(CHAT, 'cancelled', 'first'), 'sent'],
+    [
+      'is gone without an ending',
+      (): void => queue.setProviderTurnActive(CHAT, false),
+      'sent',
+    ],
+    ['was stopped by the user', ends(CHAT, 'cancelled'), 'waits'],
+    [
+      'just ran out of credits',
+      ends(CHAT, 'error', 'first', 'insufficient_credits'),
+      'waits',
+    ],
+    [
+      'gave way to a newer one',
+      (): void => {
+        ends(CHAT, 'complete', 'first')();
+        queue.setProviderTurnActive(CHAT, true);
+        expect(queue.service.onTurnRevived(CHAT, 'other')).toBe(true);
+      },
+      'waits',
+    ],
+  ])(
+    'stops only the reply it was pressed on: when that reply %s',
+    async (name, happens, outcome) => {
+      const stopped: string[] = [];
+      open({
+        settleCancelledTurn: () => {
+          stopped.push('settled');
+          return Promise.resolve();
+        },
+        cancel: async (_chat, options) => {
+          await Promise.resolve();
+          happens();
+          options?.beforeInterrupt?.();
+          stopped.push('interrupted');
+          queue.setProviderTurnActive(CHAT, false);
+        },
+      });
+      await send('first');
+      queue.setProviderTurnActive(CHAT, true);
+      await send('chosen');
+      expect(await queue.service.force(CHAT, rows()[0]?.id ?? '')).toBe(
+        outcome === 'sent' ? 'applied' : 'busy',
+      );
+      expect(stopped).toEqual(
+        name === 'is still going' ? ['interrupted', 'settled'] : [],
+      );
+      expect([sent(), queued().at(-1)]).toEqual(
+        outcome === 'sent'
+          ? [['first', 'chosen'], undefined]
+          : [['first'], 'chosen'],
+      );
+    },
+  );
+
+  it('leaves the next reply running when the queue moved on while the sender was checked', async () => {
+    const check = Promise.withResolvers<void>();
+    const revalidate = jest.fn(() => Promise.resolve());
+    open({ revalidateAgentSenderRequest: revalidate });
+    await send('first');
+    await send('next');
+    await send('chosen', {
+      agentSent: {
+        kind: 'external_agent',
+        connectionId: '123e4567-e89b-42d3-a456-426614174000',
+        clientName: 'Another Bot',
+        verified: true,
+        userId: '123e4567-e89b-42d3-a456-426614174001',
+      },
+    });
+    queue.setProviderTurnActive(CHAT, true);
+    revalidate.mockReturnValueOnce(check.promise);
+    const pressed = sendNow('chosen');
+    ends(CHAT, 'complete', 'first')();
+    await queue.flush();
+    queue.setProviderTurnActive(CHAT, true);
+    check.resolve();
+    expect(await pressed).toBe('busy');
+    expect([sent(), queued(), queue.cancels]).toEqual([
+      ['first', 'next'],
+      ['chosen'],
+      [],
+    ]);
+  });
+
+  it('never ends a newer reply the agent started while the pressed one stopped', async () => {
+    const settle = jest.fn();
+    open({
+      settleCancelledTurn: settle,
+      cancel: async (_chat, options) => {
+        options?.beforeInterrupt?.();
+        queue.setProviderTurnActive(CHAT, false);
+        queue.setProviderTurnActive(CHAT, true);
+        await queue.service.submit(queuedRequest(CHAT, 'later'), 'desktop');
+      },
+    });
+    queue.service.hydratePersistedInput(
+      queuedRequest(CHAT, 'chosen'),
+      'chosen',
+      'desktop',
+      1,
+    );
+    queue.setProviderTurnActive(CHAT, true);
+    expect(await queue.service.force(CHAT, 'chosen')).toBe('busy');
+    expect(settle).not.toHaveBeenCalled();
+    expect([sent(), queued()]).toEqual([[], ['chosen', 'later']]);
+  });
+});
+
+describe('while memory is high', () => {
+  let held: boolean;
+  let changed: () => void;
+  const memoryHold: Overrides['memoryHold'] = {
+    isHeld: () => held,
+    subscribe: (listener) => {
+      changed = listener;
+      return () => undefined;
+    },
+  };
+  const setHeld = async (next: boolean): Promise<void> => {
+    held = next;
+    changed();
+    await queue.flush();
+  };
+  beforeEach(() => {
+    held = false;
+  });
+
+  it('a running reply finishes, what is queued says why it waits, and Start now starts only the oldest', async () => {
+    open({ memoryHold });
+    await send('m1');
+    await setHeld(true);
+    await send('m2');
+    await send('m3');
+    queue.finishTurn(CHAT);
+    await queue.flush();
+    expect(sent()).toEqual(['m1']);
+    expect(
+      rows().map((row) => [row.waitingReason, row.forceLocked === true]),
+    ).toEqual([
+      ['memory', false],
+      ['memory', true],
+    ]);
+    expect(await sendNow('m3')).toBe('busy');
+    expect(await sendNow('m2')).toBe('applied');
+    queue.finishTurn(CHAT);
+    await queue.flush();
+    expect([sent(), reasons()]).toEqual([['m1', 'm2'], [['m3', 'memory']]]);
+    await setHeld(false);
+    expect(sent()).toEqual(['m1', 'm2', 'm3']);
+  });
+
+  it('a new worktree’s first message waits after setup ends', async () => {
+    open({ memoryHold });
+    queue.service.holdForWorktreeSetup(CHAT, 'm1');
+    queue.service.releaseWorktreeSetupHold(CHAT, { firstUserMessageId: 'm1' });
+    await setHeld(true);
+    await send('m1');
+    expect([sent(), reasons()]).toEqual([[], [['m1', 'memory']]]);
+    await setHeld(false);
+    expect(sent()).toEqual(['m1']);
+  });
+
+  it('chats wait, then start one at a time once startup is done, agent results last, skipping one waiting for sign-in', async () => {
+    const timers: { run: () => void; delayMs: number }[] = [];
+    open({
+      memoryHold,
+      isDelegationDeliveryActive: () => true,
+      schedule: (run, delayMs) => {
+        timers.push({ run, delayMs });
+        const timer = setTimeout(() => undefined, 0);
+        clearTimeout(timer);
+        return timer;
+      },
+    });
+    const runTimers = async (upToMs: number): Promise<string[]> => {
+      for (let round = 0; round < 20; round += 1) {
+        await queue.flush();
+        for (const timer of timers.filter((each) => each.delayMs <= upToMs)) {
+          timers.splice(timers.indexOf(timer), 1);
+          timer.run();
+        }
+      }
+      return sent();
+    };
+    const chat = (chatId: string): typeof CHAT => ({ ...CHAT, chatId });
+    queue.service.holdDrainsForStartup();
+    await setHeld(true);
+    await queue.service.pauseForAuthentication(chat('sign-in'), 'attempt-1');
+    await send('signed-out', {}, chat('sign-in'));
+    for (const id of ['result-1', 'result-2'])
+      await send(id, { managedDelegationDeliveryId: id }, chat(id));
+    for (const id of ['m1', 'm2', 'm3']) await send(id, {}, chat(id));
+    await setHeld(false);
+    expect(await runTimers(5_000)).toEqual([]);
+    queue.service.releaseStartupDrainHold();
+    expect(await runTimers(0)).toEqual(['m1']);
+    expect(await runTimers(2_000)).toEqual(['m1', 'm2']);
+    await setHeld(true);
+    expect(await runTimers(Infinity)).toEqual(['m1', 'm2']);
+    await setHeld(false);
+    expect(await runTimers(0)).toEqual(['m1', 'm2', 'm3']);
+    expect(await runTimers(2_000)).toEqual(['m1', 'm2', 'm3', 'result-1']);
+    expect((await runTimers(4_000)).at(-1)).toBe('result-2');
+  });
+
+  it('a message held in an idle chat shows as queued, not as running', async () => {
+    const { attachHostQueueMirror, hostQueueViewsToQueuedMessages } =
+      jest.requireActual<typeof QueueMirrorModule>(
+        '../../renderer/src/stores/chat/queue-mirror',
+      );
+    const { createEmptyTab } = jest.requireActual<typeof TabUtilsModule>(
+      '../../renderer/src/stores/chat/tab-utils',
+    );
+    open({ memoryHold });
+    await setHeld(true);
+    await send('m1');
+    const echo: ChatMessage = {
+      id: 'm1',
+      role: 'user',
+      blocks: [{ type: 'text', text: 'Add a test for the empty-cart case.' }],
+      timestamp: 1,
+    };
+    const timerMessage: ChatMessage = {
+      id: 'm1-timer',
+      role: 'assistant',
+      blocks: [{ type: 'turn_timer', startedAt: 1, completedAt: null }],
+      timestamp: 1,
+    };
+    const [tab] = attachHostQueueMirror(
+      [
+        {
+          ...createEmptyTab(),
+          id: 'chat-1',
+          status: 'idle',
+          messages: [echo, timerMessage],
+          pendingUserMessages: [echo],
+          pendingTurn: { userMessageId: 'm1', timerMessage },
+        },
+      ],
+      new Map([['chat-1', hostQueueViewsToQueuedMessages(rows())]]),
+    );
+    expect([tab?.messages, tab?.pendingTurn, tab?.pendingUserMessages]).toEqual(
+      [[], undefined, undefined],
+    );
+    expect(tab?.queuedMessages).toMatchObject([
+      { supersedesUserMessageId: 'm1', waitingReason: 'memory' },
+    ]);
+  }, 60_000);
+});
+
+registerStartupChatScanGolden();

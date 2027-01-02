@@ -21,7 +21,6 @@ function isTestW5CommitLogWorkerData(
   return addon === undefined || typeof addon === 'string';
 }
 
-// The portable worker with Node durability and production Windows confinement.
 const port = parentPort;
 if (port === null)
   throw new Error('The W5 commit log worker must run in a worker thread');

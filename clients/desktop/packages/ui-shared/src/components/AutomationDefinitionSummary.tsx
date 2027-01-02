@@ -29,21 +29,12 @@ import { Surface } from '../primitives/Surface';
 
 export interface AutomationDefinitionSummaryProps {
   automation: SharedAutomationDocument;
-  /**
-   * Distribution mode of the surrounding share, when the host knows it.
-   * Optional so the desktop preview (which renders a document with no share
-   * behind it) stays unchanged. Deliberately NOT derived from
-   * `automation.capabilityPackage`: only the share record knows whether the
-   * package actually travelled.
-   */
   distributionMode?: PipelineDistributionMode;
-  /**
-   * Effective target contexts when the host has resolved the pipeline's
-   * scopes. Omitted for pipelines means compatibility is still unverified,
-   * so only the declared/action constraint is shown.
-   */
   resolvedTargetContexts?: readonly TargetContext[];
+  botsOn?: boolean;
 }
+
+const INSTALLER_BOT_LABEL = 'the installer’s default Bot';
 
 const TARGET_CONTEXT_LABELS: Record<TargetContext, string> = {
   cowork: `a ${CHAT_LABEL} project`,
@@ -51,11 +42,6 @@ const TARGET_CONTEXT_LABELS: Record<TargetContext, string> = {
   app_advisor: ORCHESTRATOR_LABEL,
 };
 
-/**
- * Shared "Runs in" wording for automation target contexts (CAN-3734).
- * `botName` names the Bot an Orchestrator-target action picked (CAN-8615,
- * from `botTargetName`); without it that context reads as the Orchestrator.
- */
 export function formatAutomationTargetContexts(
   contexts: readonly TargetContext[],
   botName?: string,
@@ -76,15 +62,9 @@ export const AUTOMATION_TARGET_NONE_LABEL =
 
 export interface AutomationTargetRequirementDisplay {
   contexts: TargetContext[];
-  /** False while a pipeline's scopes have not been verified by the host. */
   verified: boolean;
 }
 
-/**
- * The contexts an automation document may run in: the declaration and the
- * action-implied set, narrowed by host-resolved pipeline contexts when known.
- * An unresolved pipeline is never labeled as an effective set.
- */
 export function describeAutomationTargetRequirement(
   automation: SharedAutomationDocument,
   resolvedTargetContexts?: readonly TargetContext[],
@@ -115,11 +95,6 @@ const PIPELINE_DESTINATION_LABELS: Record<
   project: 'Runs in the project folder.',
 };
 
-/**
- * Where a pipeline automation runs, for an explicit destination. `undefined`
- * for the portable `workspace` kind and every other action, which keep the
- * "Runs in" contexts.
- */
 export function automationPipelineDestinationLabel(
   action: SharedAutomationAction,
 ): string | undefined {
@@ -128,17 +103,14 @@ export function automationPipelineDestinationLabel(
   return kind === 'workspace' ? undefined : PIPELINE_DESTINATION_LABELS[kind];
 }
 
-/**
- * One "Runs in" line plus the unverified-pipeline note when applicable. An
- * explicit pipeline destination names the destination instead, so a global
- * pipeline's empty context list never reads as "nowhere to run".
- */
 export function AutomationTargetRequirementLine({
   automation,
   resolvedTargetContexts,
+  botsOn = false,
 }: {
   automation: SharedAutomationDocument;
   resolvedTargetContexts?: readonly TargetContext[];
+  botsOn?: boolean;
 }): JSX.Element {
   const destination = automationPipelineDestinationLabel(automation.action);
   if (destination !== undefined)
@@ -160,6 +132,7 @@ export function AutomationTargetRequirementLine({
     <AutomationTargetContextsLine
       contexts={display.contexts}
       verified={display.verified}
+      botsOn={botsOn}
     />
   );
 }
@@ -168,11 +141,12 @@ export function AutomationTargetContextsLine({
   contexts,
   verified,
   botName,
+  botsOn = false,
 }: {
   contexts: readonly TargetContext[];
   verified: boolean;
-  /** The picked Bot's name for the Orchestrator context (CAN-8615). */
   botName?: string;
+  botsOn?: boolean;
 }): JSX.Element {
   return (
     <Stack gap="tight" data-testid="automation-summary-runs-in">
@@ -182,11 +156,13 @@ export function AutomationTargetContextsLine({
         ) : (
           <>
             Runs in{' '}
-            {/* A Bot's name is user-authored, so session replay masks it. */}
             <span
               className={botName === undefined ? undefined : REPLAY_MASK_CLASS}
             >
-              {formatAutomationTargetContexts(contexts, botName)}
+              {formatAutomationTargetContexts(
+                contexts,
+                botName ?? (botsOn ? INSTALLER_BOT_LABEL : undefined),
+              )}
             </span>
           </>
         )}
@@ -207,18 +183,17 @@ function pluginLabel(ref: ShareablePluginRef): string {
   return ref.type === 'skill' ? ref.skill_name : ref.plugin_name;
 }
 
-function actionLabel(action: SharedAutomationAction): string {
+function actionLabel(action: SharedAutomationAction, botsOn: boolean): string {
   switch (action.type) {
     case 'app_advisor_prompt':
-      return `Sends a prompt to ${ORCHESTRATOR_LABEL}`;
+      return botsOn
+        ? `Sends a prompt to ${INSTALLER_BOT_LABEL}`
+        : `Sends a prompt to ${ORCHESTRATOR_LABEL}`;
     case 'standalone_prompt':
       return `Sends a prompt in a ${CHAT_LABEL} project the installer picks`;
     case 'worktree_prompt':
       return 'Sends a prompt in a project the installer picks';
     case 'worktree_pipeline':
-      // An unresolved ref carries the author's pipeline name only as a hint —
-      // the installer binds one of their own pipelines, so never render it as
-      // though the named pipeline travels.
       if (action.pipeline.source === 'unresolved') {
         return action.pipeline.name
           ? `Runs a workflow you choose (the author used "${action.pipeline.name}")`
@@ -232,9 +207,6 @@ function actionLabel(action: SharedAutomationAction): string {
           return 'Runs a workflow';
         case 'curated':
           return 'Runs a curated workflow';
-        // An inline or packaged ref carries the definition itself, so an
-        // absent name must never render as an empty workflow name or as "a
-        // shared workflow".
         case 'inline':
         case 'packaged':
           return 'Runs the workflow included in this share';
@@ -244,12 +216,6 @@ function actionLabel(action: SharedAutomationAction): string {
   }
 }
 
-/**
- * Whether the pipeline an automation runs travels with the share. Bundled and
- * curated pipelines ship with every install, and an unresolved ref already
- * says the installer picks their own, so only inline and legacy shared refs
- * need the disclosure.
- */
 function pipelineBundlingNote(action: SharedAutomationAction): string | null {
   if (action.type !== 'worktree_pipeline') return null;
   switch (action.pipeline.source) {
@@ -263,11 +229,6 @@ function pipelineBundlingNote(action: SharedAutomationAction): string | null {
   }
 }
 
-/**
- * Names of the pipelines a prompt automation carries in its package. The
- * guard keeps a document from a newer version (whose action may differ)
- * renderable.
- */
 function packagedPipelineNames(action: SharedAutomationAction): string[] {
   if (action.type === 'worktree_pipeline') return [];
   const dependencies = Array.isArray(action.pipelineDependencies)
@@ -278,29 +239,18 @@ function packagedPipelineNames(action: SharedAutomationAction): string[] {
   );
 }
 
-/**
- * Pure, portable summary of a shared automation document for public web and
- * desktop preview surfaces. Renders only document fields: never owner ids,
- * workspace ids, input values, or run-condition commands.
- */
 export function AutomationDefinitionSummary({
   automation,
   distributionMode,
   resolvedTargetContexts,
+  botsOn = false,
 }: AutomationDefinitionSummaryProps): JSX.Element {
-  // The trigger is deliberately not rendered: the installer picks their own
-  // schedule at install time, so the author's cron expression is noise the
-  // reader cannot act on.
   const { action } = automation;
   const plugins = action.type === 'worktree_pipeline' ? [] : action.plugins;
   const inputKeys = action.type === 'worktree_pipeline' ? action.inputKeys : [];
   const prompt = action.type === 'worktree_pipeline' ? null : action.prompt;
   const bundlingNote = pipelineBundlingNote(action);
   const pipelineNames = packagedPipelineNames(action);
-  // Only real requirements open the block. A known distribution mode is not
-  // one: on an automation that needs nothing, "dependencies are (not)
-  // included in this share" describes an empty set, and on a definition-only
-  // share it just restates the warning already sitting above the CTA.
   const hasNeeds =
     plugins.length > 0 ||
     pipelineNames.length > 0 ||
@@ -316,10 +266,11 @@ export function AutomationDefinitionSummary({
         <Surface variant="base" corner="16" padding="default">
           <div className="flex flex-col gap-3 text-s">
             <Stack gap="tight">
-              <p className="font-medium">{actionLabel(action)}</p>
+              <p className="font-medium">{actionLabel(action, botsOn)}</p>
               <div>
                 <AutomationTargetRequirementLine
                   automation={automation}
+                  botsOn={botsOn}
                   {...(resolvedTargetContexts !== undefined
                     ? { resolvedTargetContexts }
                     : {})}
@@ -365,11 +316,9 @@ export function AutomationDefinitionSummary({
                 <Stack gap="tight">
                   <p className="text-xs font-medium fg-secondary">Plugins</p>
                   <Stack as="ul" gap="tight">
-                    {plugins.map(
-                      (ref): JSX.Element => (
-                        <li key={JSON.stringify(ref)}>{pluginLabel(ref)}</li>
-                      ),
-                    )}
+                    {plugins.map((ref): JSX.Element => (
+                      <li key={JSON.stringify(ref)}>{pluginLabel(ref)}</li>
+                    ))}
                   </Stack>
                 </Stack>
               )}
@@ -379,11 +328,9 @@ export function AutomationDefinitionSummary({
                     Pipelines included
                   </p>
                   <Stack as="ul" gap="tight">
-                    {pipelineNames.map(
-                      (name, index): JSX.Element => (
-                        <li key={`${String(index)}:${name}`}>{name}</li>
-                      ),
-                    )}
+                    {pipelineNames.map((name, index): JSX.Element => (
+                      <li key={`${String(index)}:${name}`}>{name}</li>
+                    ))}
                   </Stack>
                 </Stack>
               )}
@@ -393,11 +340,9 @@ export function AutomationDefinitionSummary({
                     Inputs you provide at install
                   </p>
                   <div className="flex flex-wrap gap-1.5">
-                    {inputKeys.map(
-                      (key): JSX.Element => (
-                        <Badge key={key}>{key}</Badge>
-                      ),
-                    )}
+                    {inputKeys.map((key): JSX.Element => (
+                      <Badge key={key}>{key}</Badge>
+                    ))}
                   </div>
                 </Stack>
               )}

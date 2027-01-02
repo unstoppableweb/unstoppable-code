@@ -2,7 +2,6 @@ import { randomUUID } from 'node:crypto';
 import {
   CoreWorkspaceCompositionPromoteParamsSchema,
   CoreWorkspaceSourceChangesApplyParamsSchema,
-  CoreWorkspaceSourceRepoInitializeParamsSchema,
   CoreWorkspaceTypeConvertParamsSchema,
   CoreWorktreeBranchRenameParamsSchema,
   type CanopyCallerDescriptor,
@@ -17,19 +16,6 @@ import {
   type WorkspaceLifecycleProjectionTarget,
 } from './workspace-lifecycle-dispatch';
 
-/*
- * The IPC projections of the registered keyed lifecycles (W7b-4, CAN-5552),
- * W7b-3/2a's mechanism (`workspace-lifecycle-dispatch.ts`): each IPC call
- * dispatches its operation with the write grant added for this call and a
- * minted dispatcher key, and hands the handler the exact host request it made
- * before through an in-process projection context. The handler runs that
- * request unchanged (unkeyed, `desktop-host:*` receipts, its own window
- * hooks), so bytes, results and errors stay as they were, and the minted key
- * never reaches a receipt. A request the wire schema cannot express keeps its
- * in-process call (compatibility debt in the CAN-5552 inventory).
- */
-
-// No IPC channel projects combine, split or retry (CAN-5710's cloud form).
 type ProjectedOperation = Exclude<
   CoreSourceCompositionCommandName,
   | 'core.workspace.composition.combine'
@@ -52,7 +38,6 @@ function withGrant(
   return { ...caller, grants: [grant] };
 }
 
-/** The wire form of an IPC source change; host-only fields are dropped. */
 export function wireSourceChanges(
   workspaceId: string,
   request:
@@ -105,10 +90,6 @@ export function wireSourceChanges(
 }
 
 export interface ProjectedSourceCompositionCommands {
-  initializeSourceRepo<T>(
-    request: { workspaceId: string; repoName?: string },
-    run: () => Promise<T>,
-  ): Promise<T>;
   convertType<T>(
     request: {
       workspaceId: string;
@@ -139,32 +120,12 @@ export interface ProjectedSourceCompositionCommands {
   ): Promise<T>;
 }
 
-/**
- * The lifecycle IPC channels, each projected through its registered
- * operation. `run` is the channel's own host call, unchanged.
- */
 export function projectedSourceCompositionCommands(
   target: WorkspaceLifecycleProjectionTarget,
 ): ProjectedSourceCompositionCommands {
   const { dispatcher } = target;
   const workspaceCaller = withGrant(target.caller, 'core.workspace.write');
   return {
-    initializeSourceRepo(request, run) {
-      const key = randomUUID();
-      const params = CoreWorkspaceSourceRepoInitializeParamsSchema.safeParse({
-        workspaceId: request.workspaceId,
-        ...(request.repoName !== undefined && { repoName: request.repoName }),
-        _meta: { idempotencyKey: key },
-      });
-      if (!params.success) return run();
-      return project('core.workspace.sourceRepo.initialize', run, () =>
-        dispatcher.instruction(
-          'core.workspace.sourceRepo.initialize',
-          params.data,
-          { caller: workspaceCaller, metadata: { idempotencyKey: key } },
-        ),
-      );
-    },
     convertType(request, run) {
       const key = randomUUID();
       const params = CoreWorkspaceTypeConvertParamsSchema.safeParse({
@@ -201,8 +162,6 @@ export function projectedSourceCompositionCommands(
     },
     promote(request, run) {
       const key = randomUUID();
-      // The page requires a revision; the projection's host request is
-      // unrevisioned, so `0` only satisfies the schema and is never checked.
       const params = CoreWorkspaceCompositionPromoteParamsSchema.safeParse({
         workspaceId: request.workspaceId,
         expectedRevision: 0,

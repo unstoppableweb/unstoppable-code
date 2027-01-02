@@ -4,14 +4,11 @@ import { getMcpHttpAuthDefault } from '@canopy/execution-engine/lib/mcp-http-aut
 import {
   readMcpAccountIndexEntry,
   readMcpAccountIndexLookup,
-  withAccountMcpProxy,
-  type McpAccountIndexFields,
-  type McpAccountIndexLookup,
 } from './account-routing';
-import { getMcpHttpProxyService } from './http-proxy-service';
 import {
   computeMcpAccountConnectionRevision,
   computeMcpToolsSourceFingerprint,
+  withoutLegacyMcpToolsCacheEntries,
 } from '@canopy/core-runtime/node/catalog';
 import { readFile } from 'node:fs/promises';
 import type { LookupAddress } from 'node:dns';
@@ -29,27 +26,34 @@ import type {
 } from '@canopy/execution-engine/types/mcp-servers';
 import { normalizeMcpServerFile } from '@canopy/execution-engine/types/mcp-servers';
 import {
+  NO_MCP_SERVER_VAULT_SLOTS,
+  readMcpServerVaultSlots,
+  type McpServerVaultSlots,
+} from '@canopy/protocol/mcp-servers';
+import {
   getMcpServerFilePath,
   getMcpServerToolsCacheFilePath,
 } from '../lib/paths';
 import {
   isMcpServerReadRefusal,
+  mcpOAuthProbeUnavailableError,
   readMcpServerIndexFromDaemon,
   type McpServerIndexRead,
 } from '../lib/daemon-mcp-server-route';
 import { logMainProcessWarn } from '../lib/main-process-logging';
 import { readPreferencesFile } from '../lib/preferences-store';
-import { getValidMcpAccessToken } from './oauth-client';
-import { getMcpOAuthTokenRevision } from './oauth-token-store';
 import {
-  getMcpServerHealthGeneration,
-  recordMcpServerHealth,
-} from './connection-status';
+  McpOAuthFactsUnavailableError,
+  mcpOAuthToolsCacheReachesSignIn,
+  readMcpOAuthTokenRevision,
+  readMcpOAuthToolsCacheRevision,
+} from './oauth-facts-cache';
+import { waitForFirstMcpOAuthSeedAttempt } from './oauth-seed-attempt';
 import {
   fetchPinnedHttpDeleteResponse,
   fetchPinnedHttpResponse,
   type PinnedHttpAddress,
-} from './pinned-http-fetch';
+} from '@canopy/core-runtime/node/mcp-oauth/pinned-http-fetch';
 import {
   MCP_ACCEPT_HEADER,
   MCP_MAX_RESPONSE_BYTES as MCP_DISCOVERY_MAX_RESPONSE_BYTES,
@@ -58,21 +62,10 @@ import {
 } from '@canopy/mcp-oauth-core';
 import { listMcpToolNames, McpToolDiscoveryError } from './tool-list';
 
-export {
-  MCP_ACCEPT_HEADER,
-  MCP_MAX_RESPONSE_BYTES as MCP_DISCOVERY_MAX_RESPONSE_BYTES,
-} from '@canopy/mcp-oauth-core';
-
-export {
-  MCP_DISCOVERY_MAX_TOOLS,
-  MCP_DISCOVERY_MAX_TOOL_NAME_BYTES,
-  MCP_DISCOVERY_MAX_TOOL_PAGES,
-  MCP_DISCOVERY_MAX_TOOLS_DURATION_MS,
-  McpToolDiscoveryError,
-} from './tool-list';
+export { MCP_ACCEPT_HEADER } from '@canopy/mcp-oauth-core';
 import { noteMcpEgressHost } from '../local-only/mcp-egress-hosts';
 
-export const MCP_TOOLS_MAX_AGE_MS = 24 * 60 * 60_000;
+const MCP_TOOLS_MAX_AGE_MS = 24 * 60 * 60_000;
 export const MCP_PROTOCOL_VERSION = '2025-06-18';
 const MCP_SUPPORTED_PROTOCOL_VERSIONS = new Set([
   MCP_PROTOCOL_VERSION,
@@ -152,35 +145,8 @@ export async function readMcpToolsCache(): Promise<McpServerToolsCacheFile> {
   }
 }
 
-/**
- * The cache as {@link readMcpToolsCache} reads it, except that a read that
- * fails for any reason but a missing file throws, so a caller can tell an
- * I/O failure from no cache. A malformed file still reads as empty.
- */
-async function readMcpToolsCacheStrict(): Promise<McpServerToolsCacheFile> {
-  let text: string;
-  try {
-    text = await readFile(getMcpServerToolsCacheFilePath(), 'utf8');
-  } catch (error) {
-    if (
-      typeof error === 'object' &&
-      error !== null &&
-      'code' in error &&
-      error.code === 'ENOENT'
-    )
-      return { version: 1, entries: {} };
-    throw error;
-  }
-  try {
-    return normalizeCache(JSON.parse(text));
-  } catch {
-    return { version: 1, entries: {} };
-  }
-}
-
 let toolsCacheMutationQueue: Promise<void> = Promise.resolve();
 
-/** Marks a {@link mcpToolsSourceFingerprint} that is never cached. */
 const UNCACHED_SOURCE_PREFIX = 'uncached-index:';
 
 function isUncachedSource(fingerprint: string | undefined): boolean {
@@ -191,13 +157,15 @@ export async function writeMcpToolsCacheEntry(
   serverId: string,
   configId: string,
   entry: McpServerToolsCacheEntry,
-  isCurrent?: () => Promise<boolean>,
-  canPublish?: () => boolean,
 ): Promise<void> {
   if (isUncachedSource(entry.sourceFingerprint)) return;
   const mutation = toolsCacheMutationQueue.then(() =>
     withMcpToolsCacheLock(async () => {
-      const cache = await readMcpToolsCache();
+      const read = await readMcpToolsCache();
+      const cache: McpServerToolsCacheFile = {
+        version: 1,
+        entries: withoutLegacyMcpToolsCacheEntries(read.entries),
+      };
       cache.entries[cacheKey(serverId, configId)] = {
         tools: [...entry.tools],
         discoveredAt: entry.discoveredAt,
@@ -205,10 +173,9 @@ export async function writeMcpToolsCacheEntry(
           ? { sourceFingerprint: entry.sourceFingerprint }
           : {}),
       };
-      await writeMcpToolsCache(cache, isCurrent, canPublish);
+      await writeMcpToolsCache(cache);
     }),
   );
-  // A failed write must reject its caller without poisoning later mutations.
   toolsCacheMutationQueue = mutation.catch(() => undefined);
   await mutation;
 }
@@ -217,13 +184,9 @@ export async function getMcpToolsCacheEntry(
   serverId: string,
   configId: string,
   expectedSourceFingerprint?: string,
-  /** Throw on a cache read that fails, instead of reading it as empty. */
-  options?: { readonly strict?: boolean },
 ): Promise<McpServerToolsCacheEntry | null> {
   if (isUncachedSource(expectedSourceFingerprint)) return null;
-  const cache = options?.strict
-    ? await readMcpToolsCacheStrict()
-    : await readMcpToolsCache();
+  const cache = await readMcpToolsCache();
   const entry = cache.entries[cacheKey(serverId, configId)];
   if (
     !entry ||
@@ -241,45 +204,29 @@ export async function getMcpToolsCacheEntry(
   };
 }
 
-/** Stable hash of every server/config field that can affect tools/list. */
+type McpToolsOAuthRevision = string | (() => Promise<string>);
+
 export async function mcpToolsSourceFingerprint(
   definition: McpServerDefinitionData,
   config: McpServerConfigData,
-  oauthRevision = 'missing',
-  /** The server's index row when the caller already looked it up. */
-  options?:
-    | { readonly indexEntry: McpAccountIndexFields | undefined }
-    | { readonly lookup: McpAccountIndexLookup },
+  oauthRevision: McpToolsOAuthRevision = 'missing',
+  vaultSlots: McpServerVaultSlots = NO_MCP_SERVER_VAULT_SLOTS,
 ): Promise<string> {
-  return (await mcpToolsSource(definition, config, oauthRevision, options))
+  return (await mcpToolsSource(definition, config, oauthRevision, vaultSlots))
     .fingerprint;
 }
 
-/**
- * The tools source fingerprint, with the account connection it was computed
- * from and that connection's settings revision (both absent unless an
- * account-handler server resolved one).
- */
 export async function mcpToolsSource(
   definition: McpServerDefinitionData,
   config: McpServerConfigData,
-  oauthRevision = 'missing',
-  options?:
-    | { readonly indexEntry: McpAccountIndexFields | undefined }
-    | { readonly lookup: McpAccountIndexLookup },
+  oauthRevision: McpToolsOAuthRevision = 'missing',
+  vaultSlots: McpServerVaultSlots = NO_MCP_SERVER_VAULT_SLOTS,
 ): Promise<{
   readonly fingerprint: string;
   readonly accountConnectionId?: string;
   readonly accountConnectionRevision?: string;
 }> {
-  const indexLookup: McpAccountIndexLookup =
-    options === undefined
-      ? await readMcpAccountIndexLookup(definition.id)
-      : 'lookup' in options
-        ? options.lookup
-        : options.indexEntry
-          ? { kind: 'row', fields: options.indexEntry }
-          : { kind: 'none' };
+  const indexLookup = await readMcpAccountIndexLookup(definition.id);
   const indexEntry =
     indexLookup.kind === 'row' ? indexLookup.fields : undefined;
   const preferences = await readPreferencesFile();
@@ -296,18 +243,25 @@ export async function mcpToolsSource(
           configId: config.id,
         }).catch((): undefined => undefined)
       : undefined;
+  const revision = !mcpOAuthToolsCacheReachesSignIn(
+    definition,
+    config,
+    handler,
+    vaultSlots,
+  )
+    ? 'missing'
+    : typeof oauthRevision === 'string'
+      ? oauthRevision
+      : await oauthRevision();
 
   const fingerprint = computeMcpToolsSourceFingerprint({
     definition,
     config,
-    oauthRevision,
+    oauthRevision: revision,
     handler,
     accountConnectionId: indexEntry?.accountConnectionId,
     connection,
   });
-  // An unknown row routes with no binding, so its source is computed that
-  // way and stays comparable, but a binding may exist: nothing is cached or
-  // served under it (CAN-10371).
   return {
     fingerprint:
       indexLookup.kind === 'unknown'
@@ -398,16 +352,14 @@ async function readJsonRpcMessage(
   }
 }
 
-function requestDeadline(
-  timeoutMs: number,
-  caller?: AbortSignal,
-): { signal: AbortSignal; clear: () => void } {
+function requestDeadline(timeoutMs: number): {
+  signal: AbortSignal;
+  clear: () => void;
+} {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   return {
-    signal: caller
-      ? AbortSignal.any([caller, controller.signal])
-      : controller.signal,
+    signal: controller.signal,
     clear: () => clearTimeout(timer),
   };
 }
@@ -416,9 +368,8 @@ async function sendInitializedNotification(
   url: string,
   headers: Record<string, string>,
   safeTarget: SafeHttpTarget,
-  caller?: AbortSignal,
 ): Promise<void> {
-  const deadline = requestDeadline(10_000, caller);
+  const deadline = requestDeadline(10_000);
   try {
     const response = await fetchWithSafeRedirects(
       url,
@@ -675,22 +626,16 @@ async function closeDiscoverySession(
   }
 }
 
-/**
- * POST one JSON-RPC request and read its response (plain JSON or SSE). The
- * timeout bounds the whole exchange, including the body read, because SSE
- * bodies can stay open after the response headers arrive.
- */
 async function requestJsonRpc(
   url: string,
   headers: Record<string, string>,
   body: Record<string, unknown>,
   timeoutMs: number,
   phase: 'initialize' | 'tools',
-  caller?: AbortSignal,
   safeTarget?: SafeHttpTarget,
   onSession?: (target: SafeHttpTarget, endpoint: URL, id: string) => void,
 ): Promise<JsonRpcHttpResult> {
-  const deadline = requestDeadline(timeoutMs, caller);
+  const deadline = requestDeadline(timeoutMs);
   try {
     let response: Response;
     let endpoint: URL;
@@ -748,10 +693,8 @@ async function requestJsonRpc(
   }
 }
 
-/** Initialize an HTTP MCP endpoint and return its advertised tool names. */
 export async function discoverHttpTools(
   definition: McpServerDefinitionData,
-  signal?: AbortSignal,
 ): Promise<string[]> {
   if (!definition.url) {
     throw new McpToolDiscoveryError(
@@ -776,7 +719,6 @@ export async function discoverHttpTools(
       initializeBody(),
       30_000,
       'initialize',
-      signal,
       undefined,
       (target, endpoint, id) => {
         negotiatedHeaders.set('mcp-session-id', id);
@@ -828,7 +770,7 @@ export async function discoverHttpTools(
     }
     negotiatedHeaders.set('MCP-Protocol-Version', negotiatedProtocolVersion);
     const sessionHeaders = Object.fromEntries(negotiatedHeaders);
-    await sendInitializedNotification(url, sessionHeaders, safeTarget, signal);
+    await sendInitializedNotification(url, sessionHeaders, safeTarget);
     return await listMcpToolNames(async (request, timeoutMs) => {
       const toolsResult = await requestJsonRpc(
         url,
@@ -836,7 +778,6 @@ export async function discoverHttpTools(
         request,
         timeoutMs,
         'tools',
-        signal,
         safeTarget,
       );
       if (!toolsResult.ok) {
@@ -857,203 +798,96 @@ export async function discoverHttpTools(
   }
 }
 
-async function readServer(serverId: string): Promise<McpServerFile> {
+async function readServerMarked(
+  serverId: string,
+): Promise<{ file: McpServerFile; vaultSlots: McpServerVaultSlots }> {
   const parsed: unknown = JSON.parse(
     await readFile(getMcpServerFilePath(serverId), 'utf8'),
   );
-  return normalizeMcpServerFile(parsed, serverId);
+  return {
+    file: normalizeMcpServerFile(parsed, serverId),
+    vaultSlots: readMcpServerVaultSlots(parsed),
+  };
 }
 
-/**
- * Return `definition` with the stored Canopy-managed OAuth access token
- * attached as an Authorization header, refreshing it first when needed.
- *
- * Health checks, connection tests, and tool discovery deliberately probe the
- * underlying MCP endpoint directly instead of routing through the local
- * Canopy proxy: a probe must report the real upstream verdict, not the
- * proxy's. When no valid token exists the definition is returned unchanged so
- * the upstream's own 401/403 drives the needs-auth verdict.
- */
-export async function withStoredOAuthAuthorization(
+export interface McpInProcessProbe {
+  readonly definition: McpServerDefinitionData;
+  readonly signInUnknown: boolean;
+}
+
+export async function inProcessProbeDefinition(
   definition: McpServerDefinitionData,
+  baseDefinition: McpServerDefinitionData,
   config: McpServerConfigData,
-  observeRevision?: (
-    revision: string,
-    hasBearer: boolean,
-    expiresAt?: string,
-  ) => void,
-  signal?: AbortSignal,
-  options?: { preserveMismatchedBinding?: boolean },
-): Promise<McpServerDefinitionData> {
-  signal?.throwIfAborted();
+): Promise<McpInProcessProbe> {
   if (
     definition.url === undefined ||
-    new URL(definition.url).protocol !== 'https:'
-  ) {
-    return definition;
-  }
-  if (config.authToken) {
-    return definition;
-  }
-  const deadline = requestDeadline(10_000, signal);
-  let accessToken: string | null;
+    new URL(definition.url).protocol !== 'https:' ||
+    config.authToken
+  )
+    return { definition, signInUnknown: false };
+  let revision: string;
   try {
-    accessToken = await getValidMcpAccessToken(
-      definition,
-      config,
-      deadline.signal,
-      observeRevision,
-      options,
-    );
-  } finally {
-    deadline.clear();
-  }
-  if (!accessToken) return definition;
-  return {
-    ...definition,
-    headers: {
-      ...Object.fromEntries(
-        Object.entries(definition.headers ?? {}).filter(
-          ([name]) => name.toLowerCase() !== 'authorization',
-        ),
-      ),
-      Authorization: `Bearer ${accessToken}`,
-    },
-  };
-}
-
-function healthFromDiscoveryError(
-  serverId: string,
-  configId: string,
-  error: unknown,
-): McpServerHealthCheckResult {
-  const now = new Date().toISOString();
-  if (
-    error instanceof McpToolDiscoveryError &&
-    (error.kind === 'auth' ||
-      (error.kind === 'tools-http' &&
-        (error.statusCode === 401 || error.statusCode === 403)))
-  ) {
-    return {
-      serverId,
-      configId,
-      status: 'needs_auth',
-      statusCode: error.statusCode,
-      message: error.message,
-      checkedAt: now,
-    };
-  }
-  if (error instanceof McpToolDiscoveryError && error.phase === 'tools') {
-    return {
-      serverId,
-      configId,
-      status: 'healthy',
-      statusCode: error.statusCode,
-      message: error.message,
-      checkedAt: now,
-    };
-  }
-  return {
-    serverId,
-    configId,
-    status: 'unhealthy',
-    message: error instanceof Error ? error.message : 'Tool discovery failed',
-    checkedAt: now,
-  };
-}
-
-/** Discover and cache tools for one concrete standalone server configuration. */
-export async function discoverAndCacheMcpTools(
-  serverId: string,
-  configId: string,
-  now: Date = new Date(),
-): Promise<McpServerToolsCacheEntry> {
-  const file = await readServer(serverId);
-  const config = file.server.configs.find((entry) => entry.id === configId);
-  if (!config)
-    throw new Error(`Config ${configId} not found on server ${serverId}`);
-  if (file.server.definition.type !== 'http') {
-    throw new Error('Tool discovery is only supported for HTTP MCP servers');
-  }
-  const preferences = await readPreferencesFile();
-  const handler: McpHttpAuthHandler = getMcpHttpAuthDefault(
-    file.server.definition,
-    await readMcpAccountIndexEntry(serverId),
-    preferences.mcpHttpAuthDefaultHandler ?? DEFAULT_MCP_HTTP_AUTH_HANDLER,
-  );
-  const definition = mergeConfigIntoDefinition(file.server.definition, config);
-  let healthGeneration: number | undefined;
-  try {
-    const probeDefinition =
-      handler === 'canopy'
-        ? await withStoredOAuthAuthorization(definition, config)
-        : definition;
-    healthGeneration = getMcpServerHealthGeneration(serverId);
-    const sourceFingerprint = await mcpToolsSourceFingerprint(
-      file.server.definition,
-      config,
-      await getMcpOAuthTokenRevision(serverId, configId),
-    );
-    const tools =
-      handler === 'account'
-        ? await withAccountMcpProxy(
-            file.server.definition,
-            config,
-            getMcpHttpProxyService(),
-            preferences.mcpProxyPort,
-            discoverHttpTools,
-          )
-        : await discoverHttpTools(probeDefinition);
-    const entry = {
-      tools,
-      discoveredAt: now.toISOString(),
-      sourceFingerprint,
-    };
-    await writeMcpToolsCacheEntry(serverId, configId, entry);
-    recordMcpServerHealth(
-      {
-        serverId,
-        configId,
-        status: 'healthy',
-        message: 'Server is responding',
-        checkedAt: now.toISOString(),
-      },
-      healthGeneration,
-    );
-    return entry;
+    revision = await readMcpOAuthTokenRevision(baseDefinition, config.id);
   } catch (error) {
-    recordMcpServerHealth(
-      healthFromDiscoveryError(serverId, configId, error),
-      healthGeneration ?? getMcpServerHealthGeneration(serverId),
-    );
+    if (error instanceof McpOAuthFactsUnavailableError)
+      return { definition, signInUnknown: true };
     throw error;
   }
+  if (revision !== 'missing') throw mcpOAuthProbeUnavailableError();
+  return { definition, signInUnknown: false };
+}
+
+export function refuseUnattachedAuthVerdict(
+  probe: McpInProcessProbe,
+  status: McpServerHealthCheckResult['status'],
+): void {
+  if (probe.signInUnknown && status === 'needs_auth')
+    throw mcpOAuthProbeUnavailableError();
+}
+
+type McpConnectionTestRoute = (
+  serverId: string,
+  configId: string,
+) => Promise<unknown>;
+
+let connectionTestRoute: McpConnectionTestRoute | null = null;
+
+export function setMcpConnectionTestRoute(
+  route: McpConnectionTestRoute | null,
+): void {
+  connectionTestRoute = route;
+}
+
+async function standaloneHttpHandler(
+  definition: McpServerDefinitionData,
+): Promise<McpHttpAuthHandler> {
+  const preferences = await readPreferencesFile();
+  return getMcpHttpAuthDefault(
+    definition,
+    await readMcpAccountIndexEntry(definition.id),
+    preferences.mcpHttpAuthDefaultHandler ?? DEFAULT_MCP_HTTP_AUTH_HANDLER,
+  );
 }
 
 function entryIsStale(
   entry: McpServerToolsCacheEntry | undefined,
   nowMs: number,
-  maxAgeMs: number,
 ): boolean {
   if (!entry) return true;
   const discoveredAt = Date.parse(entry.discoveredAt);
-  return !Number.isFinite(discoveredAt) || nowMs - discoveredAt >= maxAgeMs;
+  return (
+    !Number.isFinite(discoveredAt) ||
+    nowMs - discoveredAt >= MCP_TOOLS_MAX_AGE_MS
+  );
 }
 
-/**
- * Sequentially refresh stale authoritative HTTP tool entries with isolation.
- * Enumerates the device index through the daemon (CAN-10589); a cycle that
- * can't read it skips with one warning. Each probe rereads routing itself.
- */
-export async function refreshStaleMcpTools(
-  now: Date = new Date(),
-  maxAgeMs: number = MCP_TOOLS_MAX_AGE_MS,
-): Promise<void> {
+export async function refreshStaleMcpTools(): Promise<void> {
+  const now = new Date();
   let read: McpServerIndexRead;
   try {
     read = await readMcpServerIndexFromDaemon();
   } catch (error) {
-    // The seam already logged its own refusal: one warning per cycle.
     if (isMcpServerReadRefusal(error)) return;
     logMainProcessWarn('MCP tool refresh skipped', {
       reason: 'failed',
@@ -1061,25 +895,28 @@ export async function refreshStaleMcpTools(
     });
     return;
   }
-  // A salvaged (presentation) index refreshes the rows it lists, as the
-  // status lookups list them; a row it leaves out isn't refreshed.
   if (read.state === 'unusable') {
     logMainProcessWarn('MCP tool refresh skipped', { reason: read.state });
     return;
   }
   const index = read.index;
+  if (index.servers.some((indexed) => indexed.type === 'http'))
+    await waitForFirstMcpOAuthSeedAttempt();
   const cache = await readMcpToolsCache();
   for (const indexed of index.servers) {
     if (indexed.type !== 'http') continue;
     try {
-      const file = await readServer(indexed.id);
+      const { file, vaultSlots } = await readServerMarked(indexed.id);
       const config =
         file.server.configs.find((entry) => entry.enabled) ??
         file.server.configs[0];
       if (!config || !config.enabled) continue;
-      const oauthRevision = await getMcpOAuthTokenRevision(
-        indexed.id,
-        config.id,
+      const handler = await standaloneHttpHandler(file.server.definition);
+      const oauthRevision = await readMcpOAuthToolsCacheRevision(
+        file.server.definition,
+        config,
+        handler,
+        vaultSlots,
       );
       if (
         !entryIsStale(
@@ -1088,18 +925,16 @@ export async function refreshStaleMcpTools(
               file.server.definition,
               config,
               oauthRevision,
+              vaultSlots,
             ))
             ? cache.entries[cacheKey(indexed.id, config.id)]
             : undefined,
           now.getTime(),
-          maxAgeMs,
         )
       ) {
         continue;
       }
-      await discoverAndCacheMcpTools(indexed.id, config.id, now);
-    } catch {
-      // A failed endpoint must not prevent later local servers from refreshing.
-    }
+      await connectionTestRoute?.(indexed.id, config.id);
+    } catch {}
   }
 }

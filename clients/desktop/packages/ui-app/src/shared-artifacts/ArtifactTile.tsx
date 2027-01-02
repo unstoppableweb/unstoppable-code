@@ -1,7 +1,10 @@
 'use client';
 
 import { useEffect, useState, type JSX, type ReactNode } from 'react';
-import type { SharedArtifact } from '@canopy/protocol/canopy-core';
+import type {
+  AnySharedArtifact,
+  SharedArtifact,
+} from '@canopy/protocol/canopy-core';
 import type { SharedArtifactKind } from '@canopy/protocol/shared-artifacts';
 import {
   Badge,
@@ -15,6 +18,7 @@ import {
   GlobeIcon,
   LayoutWindowIcon,
   Lock,
+  PlayIcon,
   Users,
 } from '@canopy/ui-shared/icons/AppIcons';
 import {
@@ -37,17 +41,14 @@ import {
   type ArtifactsGalleryItem,
   type ArtifactsGalleryLayout,
 } from './artifacts-gallery-model';
+import { LiveArtifactMark } from './LiveArtifactMark';
 import {
+  LIVE_ARTIFACT_COPY,
   SHARED_ARTIFACT_COPY,
   SHARED_ARTIFACT_KIND_LABELS,
 } from './shared-artifact-copy';
 import { isSharedArtifactPublicLinkPaused } from './shared-artifact-view-model';
 
-/**
- * A stand-in file name per kind, so the placeholder thumbnail draws that
- * kind's file type icon (docs/design/icons.md#file-types). A site is a
- * folder of pages, so it takes the window glyph instead.
- */
 const PLACEHOLDER_FILE_NAMES: Readonly<
   Record<Exclude<SharedArtifactKind, 'site'>, string>
 > = {
@@ -57,14 +58,8 @@ const PLACEHOLDER_FILE_NAMES: Readonly<
   pdf: 'document.pdf',
 };
 
-/** How far outside the viewport a tile starts reading its poster. */
 const POSTER_LOAD_MARGIN = '400px';
 
-/**
- * The poster's blob URL once the tile is near the viewport (CAN-8231), or
- * null: no poster on the latest revision, a host that reads none, or a read
- * that failed.
- */
 function useArtifactPosterUrl(
   posters: ArtifactPosterCache | null,
   artifact: SharedArtifact,
@@ -92,13 +87,49 @@ function useArtifactPosterUrl(
   return loaded !== null && loaded.key === key ? loaded.url : null;
 }
 
-/**
- * The tile's thumbnail: the revision's poster when the host reads posters
- * and one was captured at publish time (CAN-8231), else its kind's
- * placeholder, which also stands in while the poster loads and when it
- * fails.
- */
 function ArtifactThumbnail({
+  artifact,
+  layout,
+  posters,
+}: {
+  readonly artifact: AnySharedArtifact;
+  readonly layout: ArtifactsGalleryLayout;
+  readonly posters: ArtifactPosterCache | null;
+}): JSX.Element {
+  if (artifact.kind === 'live')
+    return (
+      <div
+        aria-hidden="true"
+        className={
+          layout === 'grid' ? 'aspect-video w-full' : 'size-10 shrink-0'
+        }
+        data-testid="artifact-tile-thumbnail"
+        data-kind="live"
+        data-poster="placeholder"
+      >
+        <Surface
+          variant="well"
+          extent="parent"
+          className="relative flex w-full items-center justify-center overflow-hidden"
+        >
+          <PlayIcon
+            size={layout === 'grid' ? '2xl' : 'lg'}
+            aria-hidden="true"
+            className="fg-tertiary"
+          />
+        </Surface>
+      </div>
+    );
+  return (
+    <StaticArtifactThumbnail
+      artifact={artifact}
+      layout={layout}
+      posters={posters}
+    />
+  );
+}
+
+function StaticArtifactThumbnail({
   artifact,
   layout,
   posters,
@@ -125,9 +156,6 @@ function ArtifactThumbnail({
         size={layout === 'grid' ? '2xl' : 'lg'}
       />
     );
-  // The box sizes the well (16:9 in the grid, a 40px square in the list);
-  // the well fills it. A poster covers the box from its top, where a page's
-  // first screen starts, positioned so its own size never sizes the tile.
   return (
     <div
       ref={setBox}
@@ -145,7 +173,6 @@ function ArtifactThumbnail({
         {poster === null ? (
           glyph
         ) : (
-          // The poster shows the artifact's content: blocked in replay.
           <img
             src={poster}
             alt=""
@@ -160,7 +187,6 @@ function ArtifactThumbnail({
   );
 }
 
-/** The Share icon's glyph per audience (CAN-8222, section 4). */
 const AUDIENCE_GLYPHS: Readonly<Record<ArtifactAudience, JSX.Element>> = {
   notShared: <Lock size="sm" aria-hidden="true" className="fg-tertiary" />,
   team: <Users size="sm" aria-hidden="true" className="fg-tertiary" />,
@@ -170,7 +196,6 @@ const AUDIENCE_GLYPHS: Readonly<Record<ArtifactAudience, JSX.Element>> = {
   public: <GlobeIcon size="sm" aria-hidden="true" className="fg-tertiary" />,
 };
 
-/** Who can open the artifact, in words, for the icon's tooltip and name. */
 export function artifactAudienceLabel(
   item: ArtifactsGalleryItem,
   audience: ArtifactAudience,
@@ -192,8 +217,6 @@ function AudienceMark({
   const audience = artifactAudience(item.artifact);
   const label = artifactAudienceLabel(item, audience);
   return (
-    // The label can name a team or organization; the tooltip renders in a
-    // portal outside the tile's mask.
     <Tooltip label={label} className="pointer-events-auto" replayBlock>
       <span
         role="img"
@@ -208,7 +231,6 @@ function AudienceMark({
   );
 }
 
-/** The quiet line under the title: the kind and how long ago it changed. */
 function ArtifactFacts({
   item,
   now,
@@ -220,7 +242,9 @@ function ArtifactFacts({
   return (
     <span className="flex min-w-0 items-center gap-1 text-xs fg-tertiary">
       <span className="shrink-0" data-testid="artifact-tile-kind">
-        {SHARED_ARTIFACT_KIND_LABELS[artifact.kind]}
+        {artifact.kind === 'live'
+          ? LIVE_ARTIFACT_COPY.kindLabel
+          : SHARED_ARTIFACT_KIND_LABELS[artifact.kind]}
       </span>
       {artifact.kind === 'site' &&
         artifact.latestRevision.pageCount !== undefined && (
@@ -244,11 +268,6 @@ function ArtifactFacts({
   );
 }
 
-/**
- * Who it reaches or who made it, then its state: the owner's view count or,
- * on an artifact shared with you, its author; then taken down, paused or
- * kept updated. Null when there is nothing to say.
- */
 function ArtifactDetails({
   item,
   updating,
@@ -263,6 +282,10 @@ function ArtifactDetails({
       ? SHARED_ARTIFACT_COPY.galleryViewCount(artifact.viewCounts.total)
       : null;
   const parts: JSX.Element[] = [];
+  if (artifact.kind === 'live' && artifact.takedown === null)
+    parts.push(
+      <LiveArtifactMark key="live" connected={artifact.live.connected} />,
+    );
   if (views !== null)
     parts.push(
       <span
@@ -338,24 +361,13 @@ function ArtifactDetails({
 export interface ArtifactTileProps {
   readonly item: ArtifactsGalleryItem;
   readonly layout: ArtifactsGalleryLayout;
-  /** One clock for every tile, so the list reads against one moment. */
   readonly now: number;
   readonly onOpen: () => void;
-  /** The ⋯ menu's rows; none hides the menu. */
   readonly menuItems: readonly WorkflowsRowMenuItem[];
-  /** An Update from file or folder is publishing a new revision. */
   readonly updating?: boolean;
-  /** Reads posters (CAN-8231); null keeps every tile's placeholder. */
   readonly posters?: ArtifactPosterCache | null;
 }
 
-/**
- * One artifact (CAN-8227): its thumbnail (its poster, CAN-8231), title,
- * kind (with a site's page count), age and audience,
- * with the owner's view count or the author's name, as a grid tile or a
- * list row. The whole tile opens the artifact; the ⋯ menu sits above that
- * target, never inside it.
- */
 export function ArtifactTile({
   item,
   layout,
@@ -366,12 +378,11 @@ export function ArtifactTile({
   posters = null,
 }: ArtifactTileProps): JSX.Element {
   const { artifact } = item;
-  // No artifact id in test ids: session replay records them, and a public
-  // artifact's id is its whole link.
   const testId = 'artifact-tile';
   const open = (
     <ControlButton
       presentation="card-open"
+      appearance={{}}
       onClick={onOpen}
       aria-label={SHARED_ARTIFACT_COPY.galleryOpenLabel(artifact.title)}
       data-testid={`${testId}-open`}
@@ -401,8 +412,6 @@ export function ArtifactTile({
         variant="base"
         corner="8"
         interactive
-        // Masks the title and every label built from it (the group, Open and
-        // the ⋯ trigger) in session replay.
         replay="mask"
         role="group"
         aria-label={artifact.title}

@@ -1,12 +1,3 @@
-// ---------------------------------------------------------------------------
-// The four Ollama REST calls the service makes (CAN-9909 P1): list, show,
-// streamed pull and delete. core-runtime may not import the `ollama` npm
-// client, so this speaks the same HTTP API with the same request bodies and
-// error text: a failed response throws an `Error` whose message is the
-// server's `error` field, its body text, or `Error <status>: <statusText>`,
-// and a streamed `error` line throws its message.
-// ---------------------------------------------------------------------------
-
 export interface ModelDetails {
   parent_model?: string;
   format?: string;
@@ -92,9 +83,7 @@ async function checkOk(response: Response): Promise<void> {
       const text = await response.text();
       if (text.length > 0) message = text;
     }
-  } catch {
-    // Keep the status line.
-  }
+  } catch {}
   throw new OllamaResponseError(message, response.status);
 }
 
@@ -115,9 +104,7 @@ async function* parseJsonLines(
         if (part.trim().length === 0) continue;
         try {
           yield JSON.parse(part) as unknown;
-        } catch {
-          // A malformed line is skipped, as the npm client does.
-        }
+        } catch {}
       }
     }
     buffer += decoder.decode();
@@ -125,23 +112,16 @@ async function* parseJsonLines(
       if (part.trim().length === 0) continue;
       try {
         yield JSON.parse(part) as unknown;
-      } catch {
-        // As above.
-      }
+      } catch {}
     }
   } finally {
     reader.releaseLock();
   }
 }
 
-/**
- * A client for one `http://127.0.0.1:<port>` Ollama server. It never follows
- * a redirect, so no call leaves the configured loopback server.
- */
 export class OllamaHttpClient {
   public constructor(private readonly host: string) {}
 
-  // `signal` is the calling operation's: an abandoned call stops its request.
   async list(signal?: AbortSignal): Promise<ListResponse> {
     const response = await fetch(`${this.host}/api/tags`, {
       headers: HEADERS,
@@ -181,7 +161,6 @@ export class OllamaHttpClient {
     await checkOk(response);
   }
 
-  /** Streams pull progress until `success`; an `error` line throws. */
   async pull(request: {
     model: string;
     stream: true;

@@ -1,16 +1,7 @@
 import type { DelegationTranscriptChange } from '@canopy/desktop-shared/node/delegation/transcript-port';
 
-/** Changes one append admits at most; a receipt for more is not stored. */
 const CHILD_APPEND_BATCH_LIMIT = 64;
 
-/**
- * Admits a delegate's normalized child changes in order, one append at a
- * time. While an append is in flight, later changes wait and go out together
- * in the next append, so slow storage admits several items per lease turn
- * instead of one. A batch holds at most one change per item (the port's
- * rule) and at most 64 changes. Callers wait while a full batch is already
- * waiting, so provider backpressure stays bounded (D6).
- */
 export class ChildAppendQueue {
   private pending: DelegationTranscriptChange[] = [];
   private running: Promise<void> | undefined;
@@ -26,7 +17,6 @@ export class ChildAppendQueue {
     ) => void,
   ) {}
 
-  /** Queues changes; resolves once queued, or once there is room for them. */
   async enqueue(changes: readonly DelegationTranscriptChange[]): Promise<void> {
     this.throwIfFailed();
     if (!changes.length) return;
@@ -40,7 +30,6 @@ export class ChildAppendQueue {
     this.throwIfFailed();
   }
 
-  /** Queues changes and resolves once everything queued is durable. */
   async flush(
     changes: readonly DelegationTranscriptChange[] = [],
   ): Promise<void> {

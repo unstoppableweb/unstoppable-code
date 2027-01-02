@@ -40,14 +40,6 @@ import {
   type WorkerGitMergeDispatcher,
 } from './worker-git-merge-adapter';
 
-/*
- * The `worker.git.fetch` and `worker.git.pull` projections behind
- * `github:pull`, each adding only `worker.git.write`. The IPC handler keeps
- * the Git-action lock, the repository entries, the skip reads and the
- * results; these run one repository's fetch or pull.
- */
-
-/** One repository entry of a `github:pull` request. */
 export interface GitSyncRepository {
   readonly repoPath: string;
   readonly repoId?: string;
@@ -59,8 +51,6 @@ function gitWriteCaller(
   return { ...caller, grants: [WORKER_GIT_GRANTS.write] };
 }
 
-// The in-process binding keeps the host error as the runtime cause; Git
-// errors need not be same-realm `Error`s.
 function hostError(error: unknown): unknown {
   return error instanceof CanopyOperationError &&
     error.runtimeCause !== undefined
@@ -84,20 +74,10 @@ function borrowedWorktree(request: {
   try {
     return resolveRegisteredChatWorktree(request.projectId, request.worktreeId);
   } catch {
-    // Unregistered since the entries were read: the entry's path still holds.
     return null;
   }
 }
 
-/**
- * The checkout scope a repository entry dispatches with: the real worktree a
- * registry-backed chat scope borrows, and `repoId` for a member under
- * `repos/`. `null` keeps the direct call as compatibility debt (CAN-5517):
- * an entry outside a workspace worktree (cowork, App Advisor and standalone
- * homes, which no workspace scope names), and identifiers the host's
- * validators or the scope refuse (an unsafe member directory name,
- * identifiers longer than the scope carries, as CAN-5136).
- */
 export function syncScope(
   request: { readonly projectId: string; readonly worktreeId: string },
   entry: GitSyncRepository,
@@ -122,7 +102,6 @@ export function syncScope(
     ...(repoId === undefined ? {} : { repoId }),
   });
   if (!parsed.success) return null;
-  // The workspace checkout the desktop host resolves this scope to.
   const checkoutPath =
     repoId === undefined
       ? getWorkspaceWorktreeDir(target.projectId, target.worktreeId)
@@ -134,50 +113,35 @@ export function syncScope(
   return checkoutPath === entry.repoPath ? parsed.data : null;
 }
 
-/** Optional protocol-level cancellation metadata for a routed Git write. */
 export interface GitWriteCancellation {
-  readonly signal?: AbortSignal;
-  readonly operationId?: string;
+  readonly operationId: string;
 }
 
 function writeInstructionOptions(
   caller: CanopyCallerDescriptor,
-  cancellation?: GitWriteCancellation,
+  cancellation: GitWriteCancellation,
 ): {
   caller: CanopyCallerDescriptor;
-  signal?: AbortSignal;
-  metadata?: { dispatchId: string };
+  metadata: { dispatchId: string };
 } {
   return {
     caller: gitWriteCaller(caller),
-    ...(cancellation?.signal !== undefined
-      ? { signal: cancellation.signal }
-      : {}),
-    ...(cancellation?.operationId !== undefined
-      ? {
-          metadata: {
-            dispatchId: formatGitActionDispatchId(
-              cancellation.operationId,
-              randomUUID(),
-            ),
-          },
-        }
-      : {}),
+    metadata: {
+      dispatchId: formatGitActionDispatchId(
+        cancellation.operationId,
+        randomUUID(),
+      ),
+    },
   };
 }
 
-/**
- * `github:pull`'s fetch of one repository over `worker.git.fetch`. A failed
- * fetch rejects with the host's Git error, so the failed repository keeps
- * Git's message and its GitHub authentication classification.
- */
 export async function fetchWorktreeRepository(
   dispatcher: WorkerGitSyncDispatcher,
   caller: CanopyCallerDescriptor,
   request: { readonly projectId: string; readonly worktreeId: string },
   entry: GitSyncRepository,
   options: { readonly prune: boolean },
-  cancellation?: GitWriteCancellation,
+  cancellation: GitWriteCancellation,
 ): Promise<void> {
   const scope = syncScope(request, entry);
   if (scope === null) {
@@ -198,19 +162,13 @@ export async function fetchWorktreeRepository(
   }
 }
 
-/**
- * `github:pull`'s pull of one repository over `worker.git.pull`. A failed
- * pull, and a rebase `conflict` outcome, reject with the host's Git error,
- * so the legacy rebase-resolution path reads the error and checkout state it
- * read before.
- */
 export async function pullWorktreeRepository(
   dispatcher: WorkerGitSyncDispatcher,
   caller: CanopyCallerDescriptor,
   request: { readonly projectId: string; readonly worktreeId: string },
   entry: GitSyncRepository,
   pull: { readonly branch: string; readonly strategy: WorkerGitPullStrategy },
-  cancellation?: GitWriteCancellation,
+  cancellation: GitWriteCancellation,
 ): Promise<void> {
   const scope = syncScope(request, entry);
   if (scope === null) {
@@ -232,14 +190,13 @@ export async function pullWorktreeRepository(
   }
 }
 
-/** Local-only merge uses the same checkout projection and legacy-scope debt as pull. */
 export async function mergeWorktreeRepository(
   dispatcher: WorkerGitMergeDispatcher,
   caller: CanopyCallerDescriptor,
   request: { readonly projectId: string; readonly worktreeId: string },
   entry: GitSyncRepository,
   merge: { readonly sourceBranch: string; readonly baseBranch: string },
-  cancellation?: GitWriteCancellation,
+  cancellation: GitWriteCancellation,
 ): Promise<string> {
   const scope = syncScope(request, entry);
   if (scope === null)

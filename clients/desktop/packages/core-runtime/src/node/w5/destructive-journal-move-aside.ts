@@ -22,6 +22,7 @@ import {
   type LifecycleJournalUnreadableEntry,
 } from '@canopy/protocol/remote-control/shell/lifecycle-journal';
 import type { CoreWorktreeRecoveryJournalWriteResult } from '@canopy/protocol/canopy-core';
+import { createdFolderAsRequested } from '../created-folder';
 import {
   ContainedPathRefusedError,
   resolveContainedRealPath,
@@ -39,7 +40,6 @@ export interface JournalMoveHost {
   ) => Promise<void>;
   flushDirectory: (path: string) => Promise<unknown>;
   warn?: (message: string, context: unknown) => void;
-  /** Test-only override for the bounded entry-read cap. */
   maxReadBytes?: number;
 }
 
@@ -57,11 +57,6 @@ export interface SetAsideHost extends JournalMoveHost {
   recordFile: string;
 }
 
-/**
- * Every failure of the move, in user-facing copy: a refusal, or `failed` and
- * `unconfirmed` for filesystem errors before and after the rename. The
- * underlying error, which names host paths, stays local.
- */
 export class LifecycleJournalQuarantineRefusedError extends Error {
   constructor(
     readonly reason:
@@ -81,14 +76,7 @@ export class LifecycleJournalQuarantineRefusedError extends Error {
 
 const MAX_REPORTED_ENTRIES = 100;
 const MAX_SCANNED_JOURNAL_DIR_ENTRIES = 10_000;
-/**
- * Bounded ceiling for reading an entry during inspection or quarantine review.
- * Well above the 1 MiB write cap so valid legacy records over 1 MiB still read
- * as readable (matching live recovery), while preventing unbounded reads; files
- * beyond this ceiling fail closed as `oversized` (never auto-quarantined).
- */
 export const MAX_JOURNAL_READ_BYTES = 16 * 1024 * 1024;
-/** Aggregate byte budget across one full directory scan. */
 const MAX_SCAN_TOTAL_BYTES = 32 * 1024 * 1024;
 const READ_CHUNK_BYTES = 64 * 1024;
 
@@ -105,12 +93,6 @@ interface VerifiedDirectory {
   readonly ino: number;
 }
 
-/**
- * Verifies `directory` is a real non-symlink directory (contained inside
- * `dataRoot` when supplied) and anchors its `(dev, ino)` identity via an
- * `O_DIRECTORY | O_NOFOLLOW` open where supported, catching parent swaps
- * before and after directory operations.
- */
 async function verifyContainedDirectory(
   dataRoot: string | undefined,
   directory: string,
@@ -183,10 +165,6 @@ function throwIfAborted(signal?: AbortSignal): void {
   if (signal?.aborted) throw abortError(signal);
 }
 
-/**
- * Reads at most `maxBytes` UTF-8 bytes from an already-open handle without
- * trusting a prior stat size (a growing file stops at `maxBytes + 1`).
- */
 export async function readBoundedHandleUtf8(
   handle: FileHandle,
   maxBytes: number,
@@ -233,13 +211,8 @@ function entryKind(stat: Stats): LifecycleJournalUnreadableEntry['kind'] {
   return stat.isFile() ? 'file' : 'other';
 }
 
-/** Projects a host location into the contract's display-only label. */
 export type LifecycleJournalLocationProjector = (path: string) => string;
 
-/**
- * The portable label, and the default: the location relative to the data
- * folder (`<data>/w5/…`), so no host path reaches the Portal.
- */
 export function portableLifecycleJournalLocationLabel(
   path: string,
   dataDir: string,
@@ -247,16 +220,11 @@ export function portableLifecycleJournalLocationLabel(
   const inside = relative(dataDir, path);
   if (!inside) return '<data>';
   const segments = inside.split(/[\\/]/);
-  // Outside the data folder (no current caller): the name alone.
   if (segments[0] === '..' || isAbsolute(inside))
     return `<data>/…/${basename(path)}`;
   return `<data>/${segments.join('/')}`;
 }
 
-/**
- * The desktop host adapter's local label: the home folder becomes `~`
- * (`%USERPROFILE%` on Windows); any other location is shown as is.
- */
 export function lifecycleJournalLocationLabel(
   path: string,
   home: string,
@@ -270,12 +238,6 @@ export function lifecycleJournalLocationLabel(
   return `${windows ? '%USERPROFILE%' : '~'}${path.slice(base.length)}`;
 }
 
-/**
- * CAN-5335: the recognized entries every journal scanner refuses on. Writes
- * only the CAN-5024 birth-order probes, which it removes; never an entry.
- * Scans with the journal scanners' shared access, so it waits for a running
- * move and never reports an entry clear while the move puts it back.
- */
 export async function inspectLifecycleJournal(
   label: LifecycleJournalLocationProjector,
   host: {
@@ -305,7 +267,6 @@ export async function inspectLifecycleJournal(
       status: 'clear',
       locationLabel: label(directory),
     };
-  // Outside the journal access: names come from the workspace index alone.
   const slots = await listedSlots();
   return {
     status: 'unreadable-entries',
@@ -318,18 +279,12 @@ export async function inspectLifecycleJournal(
   };
 }
 
-/**
- * Scans `directory` (`w5/destructive-lifecycles`) for recognized entries every
- * journal scanner refuses on. Writes only ephemeral CAN-5024 birth-order
- * probes, which it removes immediately; never creates or modifies entries.
- */
 export async function scanUnreadableLifecycleJournalEntries(
   directory: string,
   options?: {
     readonly dataRoot?: string;
     readonly signal?: AbortSignal;
     readonly maxReadBytes?: number;
-    /** Test-only override for the aggregate scan byte budget. */
     readonly maxScanBytes?: number;
   },
 ): Promise<
@@ -369,7 +324,6 @@ async function scanUnreadableEntries(
     const dir = await opendir(verifiedDir.path);
     let rawCount = 0;
     try {
-      // Confirm directory identity didn't swap before reading entries.
       const stillSame = await verifyContainedDirectory(
         dataRoot,
         directory,
@@ -392,7 +346,6 @@ async function scanUnreadableEntries(
     } finally {
       await dir.close().catch(() => undefined);
     }
-    // Reconfirm directory containment/identity after enumeration.
     const afterEnum = await verifyContainedDirectory(
       dataRoot,
       directory,
@@ -422,9 +375,6 @@ async function scanUnreadableEntries(
         signal,
       },
     );
-    // Only the per-file cap classifies an entry as oversized. When the
-    // aggregate budget is what cut the read short, the entry was never
-    // examined: the scan is incomplete, never a verdict on a valid record.
     if (state === 'oversized' && effectiveMaxBytes < perFileCap)
       return {
         status: 'directory-unreadable',
@@ -441,12 +391,9 @@ async function scanUnreadableEntries(
       );
     } catch (error) {
       if (signal?.aborted) throw error;
-      // Listable but not searchable: no entry can be examined, as the scanners report.
       return { status: 'directory-unreadable', error };
     }
     if (!identity) continue;
-    // An oversized file could not be verified unreadable; mark unverifiable so
-    // the card asks for manual handling and moveAside refuses it fail-closed.
     const verified = state === 'oversized' ? false : identity.verified;
     const reportedIdentity =
       verified || identity.identity.startsWith(UNVERIFIABLE_IDENTITY)
@@ -462,7 +409,6 @@ async function scanUnreadableEntries(
   return { status: 'listed', entries };
 }
 
-/** Sorts by move time; the original name stays a readable suffix. */
 function quarantinedName(name: string): string {
   const stamp = new Date().toISOString().replace(/[-:.]/g, '');
   return `${stamp}-${randomUUID().slice(0, 8)}-${name}`;
@@ -472,7 +418,10 @@ async function ensureQuarantineDirectory(
   host: JournalMoveHost,
 ): Promise<string> {
   const quarantine = join(host.dataRoot, 'w5/quarantined-lifecycles');
-  const created = await mkdir(quarantine, { recursive: true, mode: 0o700 });
+  const created = createdFolderAsRequested(
+    quarantine,
+    await mkdir(quarantine, { recursive: true, mode: 0o700 }),
+  );
   if (created)
     for (let directory = quarantine; ; directory = dirname(directory)) {
       await host.flushDirectory(directory);
@@ -488,7 +437,6 @@ async function ensureQuarantineDirectory(
 const CHANGED =
   'This record changed after you reviewed it, so it was not moved. Review it again.';
 
-/** A replacement left the journal name and isn't confirmed back there. */
 function putBackUnconfirmed(): LifecycleJournalQuarantineRefusedError {
   return new LifecycleJournalQuarantineRefusedError(
     'unconfirmed',
@@ -496,7 +444,6 @@ function putBackUnconfirmed(): LifecycleJournalQuarantineRefusedError {
   );
 }
 
-/** CAN-5335. Called only by the store under exclusive journal access. */
 export async function quarantineJournalEntry(
   host: JournalMoveHost,
   name: string,
@@ -561,8 +508,6 @@ async function moveEntry(
       'This record is no longer there, so nothing was moved.',
     );
   const source = join(verifiedDir.path, name);
-  // Only an identity verified at review cannot match a later replacement;
-  // the fresh probe also refuses a filesystem that lost birth order since.
   const current = await lifecycleJournalEntryIdentity(
     source,
     verifiedDir.path,
@@ -581,9 +526,6 @@ async function moveEntry(
       'unverifiable',
       "This record's identity couldn't be confirmed, so it was not moved. Move it manually.",
     );
-  // Readable first: whatever is there now no longer refuses as unreadable.
-  // An oversized entry whose readability could not be boundedly verified fails
-  // closed as unverifiable so valid legacy records are never quarantined.
   const { state: entryState } = await lifecycleJournalEntryState(
     name,
     verifiedDir.path,
@@ -639,14 +581,6 @@ export interface LifecycleJournalMoveProgress {
   moved?: { originalName: string; quarantinedName: string };
 }
 
-/**
- * CAN-7014: moves one readable journal file aside, bytes unchanged, when it
- * still holds exactly `contents`. The caller holds exclusive journal access.
- * Always by rename over a placeholder, never by hard link: a crash between a
- * link and its rename leaves a two-link journal, which every journal scanner
- * refuses on for the whole project. A crash here leaves at most an empty
- * placeholder in the quarantine. Returns the quarantined name.
- */
 export async function setAsideReadableLifecycleJournalFile(
   host: SetAsideHost,
   name: string,
@@ -683,7 +617,6 @@ export async function setAsideReadableLifecycleJournalFile(
   return destinationName;
 }
 
-/** The journal file still holds exactly `contents`, as one link. */
 async function readableSetAsideSource(
   host: JournalMoveHost,
   name: string,
@@ -709,7 +642,6 @@ async function readableSetAsideSource(
       'This record is no longer there, so nothing was moved.',
     );
   const identity = await lifecycleJournalEntryStatIdentity(path);
-  // The identity is re-read right before and after the rename.
   if (
     !stat.isFile() ||
     stat.nlink !== 1 ||
@@ -730,13 +662,6 @@ async function flushFile(path: string): Promise<void> {
   }
 }
 
-/**
- * CAN-7284: renames in a scoped record folder that already holds `record`,
- * from a staging folder only this attempt uses, so the folder never exists
- * without its record. Sets `progress.renamed` once the folder exists. Returns
- * the folder name. Residual: on POSIX the rename replaces an empty folder of
- * the same random name.
- */
 export async function createSetAsideRecordFolder(
   host: SetAsideHost,
   record: SetAsideRecord,
@@ -768,7 +693,6 @@ export async function createSetAsideRecordFolder(
   }
 }
 
-/** Never `rm -r`: anything this attempt didn't write keeps the folder. */
 async function removeOwnStagingFolder(
   host: JournalMoveHost,
   staging: string,
@@ -787,13 +711,6 @@ async function removeOwnStagingFolder(
   }
 }
 
-/**
- * CAN-7284: moves one readable archive or delete copy, bytes unchanged, into
- * its record folder under its original name. Never retries under another
- * name; a crash leaves at most an empty placeholder of that name, which the
- * next attempt removes. The caller holds exclusive journal access. Returns
- * the quarantine-relative `<folder>/<name>`.
- */
 export async function moveReadableLifecycleJournalFileIntoRecord(
   host: SetAsideHost,
   folderName: string,
@@ -845,14 +762,11 @@ interface EntryMove {
   directory: string;
   quarantine: string;
   progress: LifecycleJournalMoveProgress;
-  /** Only readable Set aside binds bytes; CAN-5335 keeps its unreadable-entry checks. */
   contents?: Buffer;
   destinationPrefix?: string;
-  /** CAN-7284: `quarantine` is this record folder; the exact name is claimed once. */
   recordFolder?: string;
 }
 
-/** As the result reports it: relative to the quarantine folder. */
 function reportedName(move: EntryMove, destinationName: string): string {
   return move.recordFolder === undefined
     ? destinationName
@@ -867,7 +781,6 @@ async function matchesReviewedBytes(
   try {
     return (await readFile(path)).equals(contents);
   } catch (error) {
-    // An unverified move needs the same cleanup or put-back as changed bytes.
     host.warn?.('W5 lifecycle journal byte verification failed', {
       path,
       error,
@@ -876,15 +789,9 @@ async function matchesReviewedBytes(
   }
 }
 
-/** Collisions are retried under a new name; the first claim almost always wins. */
 const MAX_DESTINATION_ATTEMPTS = 5;
-/** FAT-family volumes, and Linux `protected_hardlinks`, refuse the link. */
 const LINK_UNSUPPORTED = ['EPERM', 'ENOTSUP', 'EOPNOTSUPP', 'ENOSYS'];
 
-/**
- * Claims a fresh quarantine name with `claim`, which fails EEXIST rather than
- * replace whatever holds it, so no earlier quarantined record is overwritten.
- */
 async function claimDestination(
   move: EntryMove,
   claim: (destination: string) => Promise<void>,
@@ -913,11 +820,6 @@ async function isSameEntry(first: string, second: string): Promise<boolean> {
   return a !== null && b !== null && a.dev === b.dev && a.ino === b.ino;
 }
 
-/**
- * Drops the quarantine name of a file whose journal name still links to it.
- * Removes a name only, never bytes; anything else at either name is kept.
- * Residual: by path, so a same-user swap after the check loses its name.
- */
 async function dropExtraLink(
   move: EntryMove,
   destination: string,
@@ -932,11 +834,6 @@ async function dropExtraLink(
     });
 }
 
-/**
- * A file is hard-linked into the quarantine, which never replaces a name, and
- * stays in the journal folder until that link holds the confirmed entry and
- * is synced. Only then is its journal name moved aside, never unlinked.
- */
 async function linkFileEntry(move: EntryMove, stat: Stats): Promise<string> {
   const { name, identity, source, quarantine } = move;
   if ((await lifecycleJournalEntryStatIdentity(source)) !== identity)
@@ -947,20 +844,16 @@ async function linkFileEntry(move: EntryMove, stat: Stats): Promise<string> {
       link(source, destination),
     );
   } catch (error) {
-    // A filesystem without hard links for this file still allows the rename.
     if (!LINK_UNSUPPORTED.some((code) => hasCode(error, code))) throw error;
     return renameEntry(move, stat);
   }
   const destination = join(quarantine, destinationName);
   try {
     if ((await lifecycleJournalEntryStatIdentity(destination)) !== identity) {
-      // Replaced before the link: the replacement keeps its journal name.
       await dropExtraLink(move, destination);
       throw new LifecycleJournalQuarantineRefusedError('changed', CHANGED);
     }
     await move.host.flushDirectory(quarantine);
-    // Changed after the link: whatever holds the journal name stays there.
-    // A replaced entry keeps only its quarantine name; nothing is unlinked.
     if ((await lifecycleJournalEntryStatIdentity(source)) !== identity) {
       await dropExtraLink(move, destination);
       move.host.warn?.('W5 lifecycle journal entry changed during quarantine', {
@@ -978,14 +871,6 @@ async function linkFileEntry(move: EntryMove, stat: Stats): Promise<string> {
   return destinationName;
 }
 
-/**
- * Removes a linked file's journal name by renaming it to a fresh quarantine
- * name, so an entry that replaced it after the last check is moved, not
- * deleted, and goes back (`unconfirmed` when that put-back isn't confirmed).
- * Only then is the spare name of the confirmed entry unlinked. Residual (by
- * path; Node has no unlinkat or renameat2 NOREPLACE): a same-user process that
- * fills or swaps that fresh, random name loses it.
- */
 async function moveJournalNameAside(
   move: EntryMove,
   destination: string,
@@ -1017,8 +902,6 @@ async function moveJournalNameAside(
     });
     return;
   }
-  // Replaced after the last check: the confirmed entry keeps its quarantine
-  // name, and the replacement returns to the journal.
   const restored = await putBackSpare(move, spare);
   move.host.warn?.('W5 lifecycle journal entry changed during quarantine', {
     name: move.name,
@@ -1026,8 +909,6 @@ async function moveJournalNameAside(
     restored,
   });
   if (!restored) throw putBackUnconfirmed();
-  // The identity check can fail on the confirmed entry itself; once it is
-  // back in the journal, its quarantine link is a second name, not a move.
   await dropExtraLink(move, destination);
   move.progress.renamed = false;
   throw new LifecycleJournalQuarantineRefusedError('changed', CHANGED);
@@ -1041,12 +922,6 @@ async function restoreIfVacant(move: EntryMove, from: string): Promise<void> {
   });
 }
 
-/**
- * A file goes back by hard link, which never replaces a newer journal entry;
- * anything else by rename only while the slot is free. What can't go back
- * stays in the quarantine, never deleted. True only when the replacement holds
- * its journal name again and both folders are synced.
- */
 async function putBackSpare(move: EntryMove, spare: string): Promise<boolean> {
   let restored = false;
   try {
@@ -1064,7 +939,6 @@ async function putBackSpare(move: EntryMove, spare: string): Promise<boolean> {
     } else if (
       (await lifecycleJournalEntryStatIdentity(move.source)) === null
     ) {
-      // Residual: by path, as in renameEntry's put-back.
       await restoreIfVacant(move, spare);
       restored = true;
     }
@@ -1078,7 +952,6 @@ async function putBackSpare(move: EntryMove, spare: string): Promise<boolean> {
   return syncAfterPutBack(move, restored);
 }
 
-/** Syncs both folders after a put-back; any failure leaves it unconfirmed. */
 async function syncAfterPutBack(
   move: EntryMove,
   restored: boolean,
@@ -1099,12 +972,6 @@ async function syncAfterPutBack(
   return restored && synced;
 }
 
-/**
- * A directory, a link, or a file without hard-link support moves by rename
- * into an exclusively created empty placeholder (a folder for a directory), so
- * the rename replaces only that placeholder. Windows never renames a directory
- * over an existing name, so a directory there takes no placeholder.
- */
 async function renameEntry(move: EntryMove, stat: Stats): Promise<string> {
   const { name, source, quarantine, progress } = move;
   const isDirectory = stat.isDirectory();
@@ -1115,8 +982,6 @@ async function renameEntry(move: EntryMove, stat: Stats): Promise<string> {
       if (isDirectory) await mkdir(destination, { mode: 0o700 });
       else await writeFile(destination, '', { flag: 'wx', mode: 0o600 });
     } catch (error) {
-      // EEXIST belongs to someone else. Any other failed creation may have
-      // left a reservation, but without its identity we cannot remove it.
       if (
         !hasCode(error, 'EEXIST') &&
         !(await dropPlaceholder(move.host, destination, null))
@@ -1129,12 +994,8 @@ async function renameEntry(move: EntryMove, stat: Stats): Promise<string> {
   let claimed: Stats | null = null;
   try {
     claimed = placeholder ? await lstat(destination) : null;
-    // The narrowest window: re-check right before the atomic rename.
     if (!(await matchesReviewedEntry(source, move)))
       throw new LifecycleJournalQuarantineRefusedError('changed', CHANGED);
-    // Residual (by-path, no renameat2 NOREPLACE): another same-user process
-    // can still replace the source, caught below, or put a file at a file
-    // placeholder's name, which this rename replaces.
     await move.host.rename(source, destination, {
       beforeRetry: async () => {
         const slot = await entryStats(destination);
@@ -1156,8 +1017,6 @@ async function renameEntry(move: EntryMove, stat: Stats): Promise<string> {
       !(await dropPlaceholder(move.host, destination, claimed))
     )
       throw reservationUnconfirmed(reportedName(move, destinationName));
-    // Moving a directory to another folder rewrites its `..` entry, which
-    // needs write permission on it. Retrying can't help; changing it would.
     if (
       isDirectory &&
       (stat.mode & 0o200) === 0 &&
@@ -1181,9 +1040,6 @@ async function renameEntry(move: EntryMove, stat: Stats): Promise<string> {
     quarantinedName: reportedName(move, destinationName),
   };
   if (!(await matchesReviewedEntry(destination, move))) {
-    // Replaced inside the window: put back what was moved if its slot is
-    // free. Residual: an external writer filling the slot after this check is
-    // replaced; this process's saves wait for the move.
     let restored = false;
     try {
       if ((await lifecycleJournalEntryStatIdentity(source)) === null) {
@@ -1239,11 +1095,6 @@ function reservationUnconfirmed(
   );
 }
 
-/**
- * Removes this move's own unused placeholder: an empty folder (`rmdir` fails
- * on any content) or an empty file still on the inode it was created on.
- * Residual: by path, as {@link dropExtraLink}.
- */
 async function dropPlaceholder(
   host: JournalMoveHost,
   destination: string,
@@ -1261,7 +1112,6 @@ async function dropPlaceholder(
     await host.flushDirectory(dirname(destination));
     return true;
   } catch (error) {
-    // A missing entry is clean; a failed directory flush is not confirmed.
     if (!removed && hasCode(error, 'ENOENT')) return true;
     host.warn?.(
       'W5 lifecycle journal quarantine placeholder cleanup unconfirmed',
@@ -1271,10 +1121,8 @@ async function dropPlaceholder(
   }
 }
 
-/** Covers coarse timestamp ticks; only a path born just before protection waits. */
 const BIRTH_ORDER_TIMEOUT_MS = 1_000;
 const BIRTH_ORDER_RETRY_MS = 10;
-/** Probes in the Canopy-owned `probeParent` and removes each probe. */
 export async function isBornBeforeLaterDirectories(
   path: string,
   probeParent: string,
@@ -1346,14 +1194,11 @@ export async function isBornBeforeLaterDirectories(
       }
     }
     throwIfAborted(signal);
-    // Probe first: after a successful proof, directories born after this stat cannot match it.
     stat = await readStats(path);
     if (!stat || !(stat.birthtimeMs > 0) || born.dev !== stat.dev)
       return { stat, verified: false };
     if (born.birthtimeMs > stat.birthtimeMs) return { stat, verified: true };
     if (performance.now() >= deadline) return { stat, verified: false };
-    // With valid same-device birth times, only a target born within a filesystem
-    // tick of protection waits; an older target passes the first probe.
     await new Promise<void>((resolve, reject) => {
       if (signal?.aborted) {
         reject(abortError(signal));
@@ -1371,13 +1216,6 @@ export async function isBornBeforeLaterDirectories(
     });
   }
 }
-/**
- * Whether the scanners would refuse on this recognized entry. Missing is
- * neither; symlinks, non-regular entries, multi-link files, and any read or
- * parse failure are unreadable. Files exceeding `maxReadBytes` return
- * `oversized` so callers fail closed without auto-quarantining valid legacy
- * records.
- */
 async function lifecycleJournalEntryState(
   name: string,
   directory: string,
@@ -1424,7 +1262,6 @@ async function lifecycleJournalEntryState(
     if (error instanceof ContainedPathRefusedError)
       return { state: 'unreadable', bytesRead: 0 };
     if (hasCode(error, 'ENOENT')) {
-      // A dangling link at the name still refuses every scanner.
       const stat = await lstat(entryPath).catch(() => null);
       return { state: stat ? 'unreadable' : 'missing', bytesRead: 0 };
     }
@@ -1432,10 +1269,6 @@ async function lifecycleJournalEntryState(
   }
 }
 
-/**
- * CAN-5024's birth-order identity for a journal entry of any kind, probed in
- * `probeParent` on the entry's device. `unverifiable:` when unproven.
- */
 async function lifecycleJournalEntryIdentity(
   path: string,
   probeParent: string,
@@ -1460,17 +1293,11 @@ async function lifecycleJournalEntryIdentity(
     stat,
   };
 }
-/**
- * A file also adds its size and mtime, which a rename keeps, so an in-place
- * rewrite after review reads as changed. A directory's mtime changes with
- * its listing, so its physical identity stands alone.
- */
 function journalEntryIdentity(stat: Stats): string {
   return stat.isFile()
     ? `${statIdentity(stat)}:${stat.size}:${stat.mtimeMs}`
     : statIdentity(stat);
 }
-/** Stat identity without the birth-order proof, for re-checks against a proven one. */
 async function lifecycleJournalEntryStatIdentity(
   path: string,
 ): Promise<string | null> {

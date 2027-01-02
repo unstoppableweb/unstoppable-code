@@ -4,7 +4,11 @@ import {
   type AppServerRequestMethod,
   type AppServerRequestParams,
   type AppServerRequestResponse,
+  CodexAppServerJsonRpcError,
   CodexAppServerPool,
+  CodexAppServerRequestTimeoutError,
+  CodexThreadStoppingError,
+  isCodexAppServerRequestTimeoutError,
   parseAccountUpdateReason,
   parsePlanType,
   parseSpendControlUnit,
@@ -16,14 +20,19 @@ import {
   type SoftRequestTimeout,
 } from './connection';
 import { TranscriptAdmissionDiscardedError } from './owner-admission-lanes';
-// Interface code reads ingestion lag through the runtime service boundary,
-// never through the raw app-server transport.
 export type {
   CodexIngestionLagChange,
   CodexIngestionLagSample,
   CodexIngestionLagSnapshot,
 } from './connection';
 import { getObservedCanonicalCodexHome } from './canonical-state';
+import {
+  createCodexChildStop,
+  type CodexChildState,
+  type CodexStopAnswer,
+  type CodexTurnTarget,
+} from './child-stop';
+import { isCodexThreadGone } from './missing-thread';
 import { CodexHostToolDispatcher } from './host-tools';
 import { CODEX_THREAD_ITEM_DISPOSITIONS } from './thread-item-projection';
 import type { JsonValue } from './generated/serde_json/JsonValue';
@@ -42,6 +51,18 @@ import {
   type CodexSpawnProfileRequest,
 } from './profile';
 import { confineCodexThreadSandbox } from './confined-sandbox';
+import {
+  confinedWriteFolders,
+  type NoteCodexConfinedWrites,
+  type OpenCodexConfinedWrites,
+  openCodexConfinedWrites,
+} from './confined-writes';
+import {
+  type CheckCodexSettings,
+  CodexSettingsNotAgreedError,
+  requireAgreedCodexSettings,
+} from './settings-check';
+import { getCodexRuntimeHostHooks } from './host-hooks';
 import { getCodexMcpBrokerRuntimeDir } from './mcp-runtime-dir';
 import {
   finalAssistantText,
@@ -50,13 +71,22 @@ import {
   proposedPlanText,
 } from './structured-turn';
 import type {
+  CodexChildHost,
   CodexRunTurnRequest,
   CodexMcpElicitationPolicy,
   CodexMcpToolCallContext,
   CodexRuntimeEvent,
+  CodexLeftTask,
+  CodexThreadBackgroundWork,
   CodexThreadHandle,
+  CodexThreadSampleRequest,
   CodexTurnOutcome,
 } from './thread-handle';
+import {
+  CODEX_PROMPT_SUGGESTION_EFFORT,
+  CODEX_PROMPT_SUGGESTION_PROMPT,
+  codexPromptSuggestionText,
+} from '../../lib/codex-prompt-suggestion';
 import {
   CodexCapabilityStore,
   forkedLeaseFingerprint,
@@ -70,7 +100,16 @@ import {
   type CodexStdioMcpRegistrationOptions,
 } from './mcp-secret-broker';
 import { waitForCodexMcpServers } from './mcp-server-readiness';
-import { createCodexBackgroundWorkRegistry } from './background-work-registry';
+import {
+  CodexResumeLooserError,
+  isLooserThanAsked,
+  keepsOtherProfile,
+} from './resume-permissions';
+import {
+  createCodexBackgroundWorkRegistry,
+  type CodexNativeBackgroundWork,
+  readAllCodexBackgroundTerminalPages,
+} from './background-work-registry';
 import {
   ambientCodexMcpServerNames,
   enabledCodexMcpServerNames,
@@ -78,6 +117,11 @@ import {
   flattenCodexThreadConfig,
   omitCodexMcpServersFromThreadConfig,
 } from './thread-config';
+import {
+  codexThreadOpening,
+  CodexThreadPermissionsError,
+  withCodexThreadPermissions,
+} from './thread-opening';
 import {
   loadAccountCodexModelCatalog,
   loadBundledCodexModelCatalog,
@@ -92,12 +136,15 @@ import { classifyCodexSteerError } from './steer-refusal';
 
 type JsonRpcId = number | string;
 
-/**
- * Codex 0.167 checks a thread's provider against the app-server's current
- * configuration before each input. A thread-only `model_provider` override is
- * therefore insufficient: select the same provider in this worker's immutable
- * spawn profile, without putting provider headers or credentials in argv.
- */
+interface CodexThreadRequestOptions {
+  readonly owner: CodexAppServerConnectionOwner;
+  readonly timeoutMs?: number;
+  readonly rejectOnOwnerFailure?: boolean;
+  readonly signal?: AbortSignal;
+  readonly cancelInFlight?: boolean;
+  readonly beforeSend?: () => void;
+}
+
 export function profileForThreadProvider(
   requested: CodexSpawnProfileRequest | undefined,
   params: Pick<ThreadStartParams, 'config' | 'modelProvider'>,
@@ -135,18 +182,13 @@ export function profileForThreadProvider(
   ]) {
     const value =
       definition?.[key] ?? config?.[`model_providers.${provider}.${key}`];
-    // A route capability in the URL path stays in the thread config only.
     if (key === 'base_url' && requested?.threadOnlyProviderBaseUrl === true)
       continue;
     if (key === 'base_url' && typeof value === 'string') {
       let url: URL | undefined;
       try {
         url = new URL(value);
-      } catch {
-        // Codex validates the complete provider table in the thread config.
-      }
-      // A valid URL may carry credentials or query values. Do not put either
-      // on a process command line; the thread retains the original URL.
+      } catch {}
       if (!url || url.username || url.password || url.search || url.hash)
         continue;
     }
@@ -160,8 +202,6 @@ export function profileForThreadProvider(
     }
   }
   if (providerFields.length > 0) {
-    // Codex's -c path parser does not understand quoted dotted segments.
-    // An inline table preserves a legitimate non-bare provider name.
     args.push(
       '-c',
       `model_providers={${JSON.stringify(provider)}={${providerFields.join(',')}}}`,
@@ -187,31 +227,24 @@ export interface CodexStartThreadRequest {
   capabilityLeaseKind?: CodexCapabilityLeaseFile['kind'];
   capabilityLeaseExpiresAt?: string;
   profile?: CodexSpawnProfileRequest;
+  noteConfinedWrites?: NoteCodexConfinedWrites;
+  checkSettings?: CheckCodexSettings;
 }
 
-/**
- * Note: there is deliberately no `reasoningRouteFamily` here, unlike the start
- * and fork requests. Resuming does not establish provenance — the persisted
- * history predates this handle — so a lease created on this path is left
- * without a family and fails closed on the next reconstruction. Accepting the
- * field would silently ignore it.
- */
 export interface CodexResumeThreadRequest {
   params: ThreadResumeParams;
   capabilitySnapshotId: string;
-  /**
-   * The id fingerprint v1 gave the same capabilities on this host
-   * (CAN-6168): a thread whose lease still names it is upgraded to
-   * `capabilitySnapshotId` and resumes.
-   */
   legacyCapabilitySnapshotId?: string;
   capabilityLeaseKind?: CodexCapabilityLeaseFile['kind'];
   capabilityLeaseExpiresAt?: string;
   profile?: CodexSpawnProfileRequest;
-  /** Refuse (`assertThreadNotStopping`) on entry and again at the write. */
   refuseWhileStopping?: boolean;
-  /** With `refuseWhileStopping`: once aborted, the write is refused too. */
   stopSignal?: AbortSignal;
+  refuseLooserAnswer?: boolean;
+  refuseOtherProfile?: boolean;
+  capabilitySnapshotMismatchHint?: string;
+  noteConfinedWrites?: NoteCodexConfinedWrites;
+  checkSettings?: CheckCodexSettings;
 }
 
 export interface CodexForkThreadRequest {
@@ -221,6 +254,8 @@ export interface CodexForkThreadRequest {
   capabilityLeaseKind?: CodexCapabilityLeaseFile['kind'];
   capabilityLeaseExpiresAt?: string;
   profile?: CodexSpawnProfileRequest;
+  noteConfinedWrites?: NoteCodexConfinedWrites;
+  checkSettings?: CheckCodexSettings;
 }
 
 export interface CodexMaterializeThreadRequest extends CodexStartThreadRequest {
@@ -235,9 +270,7 @@ export interface CodexEphemeralTurnRequest<
 }
 
 export interface CodexAdminRequestOptions {
-  /** Last check before the write, naming the process; throwing sends nothing. */
   beforeSend?: (processNumber: number) => void;
-  /** Keeps a request past its timeout and reports its one late end. */
   onLateResponse?: SoftRequestTimeout['onLateResponse'];
 }
 
@@ -258,11 +291,6 @@ export interface CodexRuntimeAdmin {
   ): () => void;
   updateIdleTimeoutMinutes(minutes: number): void;
   suspendIdleWorkersForMemoryPressure(): number;
-  /**
-   * Retires every worker after its active turn (if any) and resolves only once
-   * the pool-wide teardown is complete, so no new request can race the old
-   * canonical Codex credentials after an external login flow.
-   */
   suspendWorkersForExternalAuthChange(): Promise<number>;
   getResourceSnapshots(): CodexAppServerPoolResourceSnapshot[];
 }
@@ -276,16 +304,10 @@ export interface CodexInteractiveClientRequest {
   processCallbacks?: CodexAppServerProcessCallbacks;
 }
 
-/**
- * Owner-bound view of the shared app-server transport used by the desktop
- * chat projection. It deliberately does not expose the connection or pool:
- * every ownership-sensitive operation is bound by the runtime service.
- */
 export interface CodexInteractiveTransport {
   isOnlyOwner(): boolean;
   isInitialized(): boolean;
   ingestionLag(): CodexIngestionLagSnapshot | undefined;
-  /** The user agent the shared process reported to `initialize`. */
   harnessUserAgent(): string | undefined;
   ensureInitialized(options?: { signal?: AbortSignal }): Promise<void>;
   request<TMethod extends AppServerRequestMethod>(
@@ -296,7 +318,6 @@ export interface CodexInteractiveTransport {
       rejectOnOwnerFailure?: boolean;
       signal?: AbortSignal;
       cancelInFlight?: boolean;
-      /** Last synchronous check before the write; throwing sends nothing. */
       beforeSend?: () => void;
     },
   ): Promise<AppServerRequestResponse<TMethod>>;
@@ -312,9 +333,7 @@ export interface CodexInteractiveTransport {
     threadId: string,
     options?: { onlyIfUnowned?: boolean },
   ): void;
-  /** Record only a completed, locally owned thread before releasing its owner. */
   rememberIdleThread(threadId: string): void;
-  /** An idle writer retained by another spawn profile cannot be resumed here. */
   requiresThreadMaterialization(threadId: string): boolean;
   markThreadReady(threadId: string): void;
   recordLoadedThreadProviderRoute(threadId: string, identity: string): void;
@@ -333,15 +352,10 @@ export interface CodexInteractiveTransport {
     recoveryTarget?: { threadId: string; turnId: string | null },
     force?: boolean,
   ): void;
-  /**
-   * Replaces a worker that stopped answering this owner's thread request, but
-   * only when no other owner has live work on it. Returns whether it did.
-   */
   recycleUnresponsiveProcess(): boolean;
   release(): void;
 }
 
-/** The executable the Codex app-server starts for every stdio MCP route (CAN-4117). */
 export interface CodexMcpLauncherCommand {
   readonly command: string;
   readonly args: readonly string[];
@@ -366,9 +380,9 @@ export interface CodexRuntimeService {
     options?: CodexStdioMcpRegistrationOptions,
   ): Promise<CodexStdioMcpLaunchRoute>;
   revokeStdioMcpRoutes(ownerId: string): Promise<void>;
+  revokeStdioMcpRoute(routeId: string): Promise<void>;
   admin(): CodexRuntimeAdmin;
   getBundledModelCatalog(): Promise<unknown>;
-  /** This sign-in's catalog, the source of context window bounds. */
   getAccountModelCatalog(): Promise<unknown>;
   getCanonicalState(): Promise<{ codexHome: string }>;
   shutdown(): Promise<void>;
@@ -376,9 +390,7 @@ export interface CodexRuntimeService {
 
 interface ActiveTurn {
   turnId?: string;
-  /** This turn's `turn/completed` was read; finalization may still wait. */
   terminalRead?: boolean;
-  /** Waiting for older transcript receipts before handling the completion. */
   transcriptDraining?: boolean;
   signal?: AbortSignal;
   pendingTerminalTurn?: Turn;
@@ -388,6 +400,7 @@ interface ActiveTurn {
   onEvent?: (event: CodexRuntimeEvent) => void | Promise<void>;
   mcpElicitationPolicy?: CodexMcpElicitationPolicy;
   nativeApprovalPolicy?: CodexRunTurnRequest['nativeApprovalPolicy'];
+  userInputPolicy?: CodexRunTurnRequest['userInputPolicy'];
   hostTools?: CodexHostToolDispatcher;
   hostToolController?: AbortController;
   resolve: (turn: Turn) => void;
@@ -395,6 +408,7 @@ interface ActiveTurn {
 }
 
 const TURN_TERMINAL_NOTIFICATION_GRACE_MS = 5_000;
+const CHILD_REQUEST_TIMEOUT_MS = 2_000;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -419,7 +433,6 @@ function readString(value: unknown, key: string): string | undefined {
   return typeof nested === 'string' ? nested : undefined;
 }
 
-/** The fields of a thread start/resume request that ambient MCP isolation reads. */
 function readThreadConfigFields(value: unknown): {
   cwd: string | undefined;
   config: { [key: string]: JsonValue } | undefined;
@@ -601,6 +614,33 @@ function isTurn(value: unknown): value is Turn {
   );
 }
 
+async function untilAborted(
+  work: Promise<void>,
+  signal: AbortSignal | undefined,
+): Promise<void> {
+  signal?.throwIfAborted();
+  let stop = (): void => undefined;
+  try {
+    await Promise.race([
+      work,
+      new Promise<never>((_, reject) => {
+        stop = (): void => reject(new Error('turn_cancelled'));
+        signal?.addEventListener('abort', stop, { once: true });
+      }),
+    ]);
+  } finally {
+    signal?.removeEventListener('abort', stop);
+  }
+}
+
+function runningTurnId(turns: unknown): string | undefined {
+  if (!Array.isArray(turns)) return undefined;
+  const running: unknown = turns.find(
+    (turn: unknown) => readString(turn, 'status') === 'inProgress',
+  );
+  return readString(running, 'id');
+}
+
 class RuntimeThreadHandle
   implements CodexThreadHandle, CodexAppServerConnectionOwner
 {
@@ -623,6 +663,32 @@ class RuntimeThreadHandle
     string,
     { text: string; synthetic: boolean }
   >();
+  private childHost: CodexChildHost | null = null;
+  private successor: RuntimeThreadHandle | null = null;
+  private readonly stoppedChildren = new Set<string>();
+  private readonly outdatedChildren = new Map<
+    string,
+    {
+      readonly parentThreadId: string;
+      running: boolean;
+    }
+  >();
+  private renewal: Promise<void> = Promise.resolve();
+  private readonly childStop = createCodexChildStop({
+    children: () => this.liveChildren(),
+    interrupt: (target) => this.interruptChild(target),
+    read: (threadId) => this.readChildState(threadId),
+    markEnded: (threadId) => this.markChildEnded(threadId),
+    sharesProcess: () => this.connection.hasBusyPeer(this),
+    leftRunning: (): void => this.childHost?.onChildrenLeftRunning?.(),
+    giveUp: () =>
+      this.connection.triggerSharedRestart(
+        this,
+        new Error('The sub-agents did not stop.'),
+        { threadId: this.threadId, turnId: this.activeTurn?.turnId ?? null },
+        true,
+      ),
+  });
   private readonly backgroundWorkRegistry: ReturnType<
     typeof createCodexBackgroundWorkRegistry
   >;
@@ -691,24 +757,21 @@ class RuntimeThreadHandle
     private readonly onDispose: () => void,
     private readonly onDelete: () => Promise<void>,
     private readonly ephemeral = false,
+    private readonly oneAccount = false,
+    private readonly writes: OpenCodexConfinedWrites | null = null,
   ) {
     this.backgroundWorkRegistry = createCodexBackgroundWorkRegistry({
       rootThreadId: () => (this.disposed ? undefined : this.threadId),
+      claimChild: (threadId) =>
+        this.connection.claimSubagentThread(threadId, this),
     });
   }
 
-  /**
-   * Unlike an interactive client, this handle cannot restore its thread on a
-   * replacement worker (an ephemeral thread has no rollout at all), so the
-   * worker must outlive it.
-   */
   hasInFlightOperation(): boolean {
     return !this.disposed;
   }
 
   hasActiveTurn(): boolean {
-    // Keep worker lifetime pinned until transcript finalization, even though
-    // terminalRead already disables new steering inputs.
     return this.activeTurn !== null;
   }
 
@@ -739,7 +802,9 @@ class RuntimeThreadHandle
     this.activeTurn = null;
   }
 
-  markProcessSuspended(): void {}
+  markProcessSuspended(): void {
+    this.backgroundWorkRegistry.retireEpoch();
+  }
 
   markProcessFailed(): void {
     this.backgroundWorkRegistry.retireEpoch();
@@ -754,6 +819,7 @@ class RuntimeThreadHandle
   ): void | Promise<void> {
     if (!this.disposed) {
       this.backgroundWorkRegistry.observe(method, notification.params);
+      this.writes?.observe(method, notification.params);
     }
     const params = readRecord(notification, 'params');
     if (!params) {
@@ -781,11 +847,13 @@ class RuntimeThreadHandle
       const thread = readRecord(params, 'thread');
       const startedThreadId = thread ? readString(thread, 'id') : undefined;
       if (startedThreadId && startedThreadId !== this.threadId) {
-        this.connection.registerSubagentThread(startedThreadId, this);
+        this.connection.claimSubagentThread(startedThreadId, this);
       }
     }
+    this.guardChildren(method, params);
     const active = this.activeTurn;
     if (!active) {
+      this.childHost?.onEventBetweenTurns({ method, params });
       return;
     }
     const completedTurn =
@@ -809,8 +877,6 @@ class RuntimeThreadHandle
         (!terminalTurnId ||
           !active.turnId ||
           terminalTurnId === active.turnId));
-    // Only the completion marks the turn terminal (steering, the post-interrupt
-    // deadline); a fatal error read here also stops the turn's host tools.
     if (rootCompletion) active.terminalRead = true;
     if (rootTerminal) {
       this.abortHostToolCalls(this.threadId, terminalTurnId ?? active.turnId);
@@ -818,10 +884,6 @@ class RuntimeThreadHandle
     }
     if (transcriptDrain) {
       if (rootCompletion) active.transcriptDraining = true;
-      // The connection hands `turn/completed` and `error` over as soon as they
-      // are read. Steering closes now, but this turn and its item accumulator
-      // stay alive until every older transcript receipt settles; handling the
-      // frame sooner would settle runTurn ahead of its last items.
       return transcriptDrain.then(
         () => {
           if (this.disposed || this.activeTurn !== active) return;
@@ -829,8 +891,6 @@ class RuntimeThreadHandle
           return this.handleConnectionNotification(method, notification);
         },
         (error: unknown) => {
-          // A drain discarded with its worker is settled by the restart or
-          // recovery that discarded it, with that path's own error.
           if (error instanceof TranscriptAdmissionDiscardedError) return;
           active.reject(
             error instanceof Error ? error : new Error(String(error)),
@@ -840,8 +900,6 @@ class RuntimeThreadHandle
       );
     }
     if (rootTerminal) {
-      // Only after earlier item admissions drain, before committing terminal
-      // state, close rows whose provider never supplied their completion.
       const fallback = this.closeStoppedHostToolRows(
         active,
         terminalTurnId ?? active.turnId,
@@ -897,9 +955,6 @@ class RuntimeThreadHandle
       const turnId = readString(params, 'turnId');
       const error = readRecord(params, 'error');
       if (turnId && error && readString(error, 'message')) {
-        // Native quota failures may have no turn/completed notification.
-        // Keep native identity and admission semantics, including errors that
-        // arrive before the turn/start reply. Retrying errors remain progress.
         terminalTurn = {
           id: turnId,
           status: 'failed',
@@ -919,9 +974,6 @@ class RuntimeThreadHandle
           active.pendingTerminalTurn = turn;
           if (admission) {
             active.pendingTerminalAdmission = admission;
-            // The turn/start response may be behind this notification on the
-            // same stdout stream. Observe the receipt without pausing stdout;
-            // runTurn waits for it after learning the turn ID.
             void admission.catch((error: unknown) => {
               active.reject(
                 error instanceof Error ? error : new Error(String(error)),
@@ -954,14 +1006,25 @@ class RuntimeThreadHandle
     return admission;
   }
 
-  handleRequestUserInput(
+  async handleRequestUserInput(
     requestId: JsonRpcId,
     request: Record<string, unknown>,
+    signal?: AbortSignal,
   ): Promise<void> {
-    void request;
-    if (!this.connection.completePendingServerRequest(this, requestId)) {
-      return Promise.resolve();
+    const active = this.activeTurn;
+    const params = readRecord(request, 'params');
+    const child = this.childHostFor(readString(params, 'threadId'));
+    const policy = (child ?? active)?.userInputPolicy;
+    if (policy && params) {
+      const answers = await policy(params, signal).catch(() => null);
+      if (!child && this.activeTurn !== active) return;
+      if (answers) {
+        if (this.completeRequest(requestId))
+          this.connection.send({ id: requestId, result: answers });
+        return;
+      }
     }
+    if (!this.completeRequest(requestId)) return;
     this.connection.send({
       id: requestId,
       error: {
@@ -969,7 +1032,6 @@ class RuntimeThreadHandle
         message: 'User input is unavailable for this runtime policy',
       },
     });
-    return Promise.resolve();
   }
 
   async handleDynamicToolCall(
@@ -1019,8 +1081,7 @@ class RuntimeThreadHandle
           result.success)
       )
         return;
-      if (!this.connection.completePendingServerRequest(this, requestId))
-        return;
+      if (!this.completeRequest(requestId)) return;
       this.connection.send({ id: requestId, result });
     } finally {
       this.hostToolCalls.delete(requestId);
@@ -1034,8 +1095,12 @@ class RuntimeThreadHandle
     signal?: AbortSignal,
   ): Promise<void> {
     const active = this.activeTurn;
+    const child = this.childHostFor(
+      readString(readRecord(request, 'params'), 'threadId'),
+    );
+    const policy = (child ?? active)?.nativeApprovalPolicy;
     if (
-      active?.nativeApprovalPolicy &&
+      policy &&
       [
         'item/fileChange/requestApproval',
         'item/commandExecution/requestApproval',
@@ -1047,19 +1112,17 @@ class RuntimeThreadHandle
           ? { permissions: {}, scope: 'turn' }
           : { decision: 'decline' };
       try {
-        result = await active.nativeApprovalPolicy(method, request, signal);
-      } catch {
-        /* Fail closed. */
-      }
+        result = await policy(method, request, signal);
+      } catch {}
       if (
-        this.activeTurn !== active ||
-        !this.connection.completePendingServerRequest(this, requestId)
+        (!child && this.activeTurn !== active) ||
+        !this.completeRequest(requestId)
       )
         return;
       this.connection.send({ id: requestId, result });
       return;
     }
-    if (!this.connection.completePendingServerRequest(this, requestId)) return;
+    if (!this.completeRequest(requestId)) return;
     if (method === 'item/tool/requestUserInput') {
       this.connection.send({
         id: requestId,
@@ -1095,12 +1158,15 @@ class RuntimeThreadHandle
   ): Promise<void> {
     void request;
     const active = this.activeTurn;
-    const policy = active?.mcpElicitationPolicy;
+    const child = this.childHostFor(toolCall.threadId);
+    const policy = (child ?? active)?.mcpElicitationPolicy;
     let approved = false;
     if (policy) {
       try {
         const evaluation = await policy.evaluate(
           {
+            threadId: toolCall.threadId,
+            ...(toolCall.turnId !== undefined && { turnId: toolCall.turnId }),
             serverName: toolCall.serverName,
             toolName: toolCall.toolName,
             arguments: toolCall.arguments,
@@ -1118,9 +1184,9 @@ class RuntimeThreadHandle
     }
     approved =
       approved &&
-      this.activeTurn === active &&
-      active?.signal?.aborted !== true;
-    if (!this.connection.completePendingServerRequest(this, requestId)) {
+      (child !== undefined ||
+        (this.activeTurn === active && active?.signal?.aborted !== true));
+    if (!this.completeRequest(requestId)) {
       return;
     }
     const result: McpServerElicitationRequestResponse = {
@@ -1146,6 +1212,8 @@ class RuntimeThreadHandle
         usage: {},
       };
     }
+    if (this.connection.isThreadCancelling(this.threadId))
+      throw new CodexThreadStoppingError(this.threadId);
 
     let resolveCompleted: (turn: Turn) => void = () => undefined;
     let rejectCompleted: (error: Error) => void = () => undefined;
@@ -1160,6 +1228,7 @@ class RuntimeThreadHandle
       onEvent: request.onEvent,
       mcpElicitationPolicy: request.mcpElicitationPolicy,
       nativeApprovalPolicy: request.nativeApprovalPolicy,
+      userInputPolicy: request.userInputPolicy,
       resolve: resolveCompleted,
       reject: rejectCompleted,
     };
@@ -1173,6 +1242,7 @@ class RuntimeThreadHandle
       );
     }
     this.openHostToolRows.clear();
+    this.stoppedChildren.clear();
     this.activeTurn = active;
 
     let cancellationRequested = false;
@@ -1189,9 +1259,6 @@ class RuntimeThreadHandle
       ) {
         return;
       }
-      // The terminal frame may already be read, or waiting in a paused
-      // stdout behind other owners' backlog: that is not an unresponsive
-      // app-server, so the deadline waits for it (boundedly).
       cancelTerminalNotificationDeadline =
         this.connection.scheduleBacklogAwareDeadline(
           this,
@@ -1233,9 +1300,6 @@ class RuntimeThreadHandle
           });
         return;
       }
-      // `turn/start` is mutating, so an abort before its response is
-      // ambiguous. Quarantine this owner while a busy peer is using the
-      // shared process, or restart the worker immediately when it is safe.
       this.connection.triggerSharedRestart(
         this,
         new Error('turn_cancelled'),
@@ -1253,10 +1317,13 @@ class RuntimeThreadHandle
         signal: _signal,
         startupTimeoutMs,
         totalTimeoutMs: _totalTimeoutMs,
+        beforeSend,
+        onSent,
         onEvent: _onEvent,
         mcpElicitationPolicy: _mcpElicitationPolicy,
         hostToolPolicy: _hostToolPolicy,
         nativeApprovalPolicy: _nativeApprovalPolicy,
+        userInputPolicy: _userInputPolicy,
         ...turnParams
       } = request;
       void _signal;
@@ -1265,6 +1332,8 @@ class RuntimeThreadHandle
       void _mcpElicitationPolicy;
       void _hostToolPolicy;
       void _nativeApprovalPolicy;
+      void _userInputPolicy;
+      this.writes?.turnSent(this.threadId);
       const pendingStart = this.connection.request(
         'turn/start',
         { ...turnParams, threadId: this.threadId },
@@ -1272,6 +1341,12 @@ class RuntimeThreadHandle
           owner: this,
           timeoutMs: startupTimeoutMs,
           signal: request.signal,
+          beforeSend: (): void => {
+            if (cancellationRequested || this.activeTurn !== active)
+              throw new Error('turn_cancelled');
+            beforeSend?.();
+          },
+          ...(onSent && { onSent: (): void => onSent() }),
         },
       );
       const response = await Promise.race([
@@ -1367,6 +1442,60 @@ class RuntimeThreadHandle
     );
   }
 
+  async sample({
+    expectedTurnId,
+    signal,
+    timeoutMs,
+  }: CodexThreadSampleRequest): Promise<string | null> {
+    signal.throwIfAborted();
+    let sent: JsonRpcId | undefined;
+    const cancel = (): void => {
+      if (sent === undefined || this.disposed) return;
+      void this.connection
+        .request(
+          'thread/sample/cancel',
+          { requestId: sent },
+          { owner: this, timeoutMs: 5_000 },
+        )
+        .catch(() => undefined);
+    };
+    const response = this.connection.request(
+      'thread/sample',
+      {
+        threadId: this.threadId,
+        expectedTurnId,
+        prompt: CODEX_PROMPT_SUGGESTION_PROMPT,
+        effort: CODEX_PROMPT_SUGGESTION_EFFORT,
+      },
+      {
+        owner: this,
+        ...(timeoutMs !== undefined && { timeoutMs }),
+        onSent: (id) => {
+          sent = id;
+        },
+      },
+    );
+    void response.catch(() => undefined);
+    let onAbort: (() => void) | undefined;
+    const aborted = new Promise<never>((_, reject) => {
+      onAbort = (): void => {
+        cancel();
+        reject(
+          signal.reason instanceof Error
+            ? signal.reason
+            : new Error('The Codex sample was cut short.'),
+        );
+      };
+      signal.addEventListener('abort', onAbort, { once: true });
+    });
+    void aborted.catch(() => undefined);
+    try {
+      return codexPromptSuggestionText(await Promise.race([response, aborted]));
+    } finally {
+      if (onAbort) signal.removeEventListener('abort', onAbort);
+    }
+  }
+
   async submitSteeringInput(
     text: string,
     attemptId: string,
@@ -1438,10 +1567,15 @@ class RuntimeThreadHandle
     });
   }
 
+  stopped(): Promise<void> {
+    return this.connection.whenThreadStopped(this.threadId);
+  }
+
   async unsubscribe(): Promise<void> {
     if (this.disposed) {
       return;
     }
+    await this.endWrites();
     await this.requestUnsubscribe();
     this.dispose();
   }
@@ -1450,10 +1584,9 @@ class RuntimeThreadHandle
     if (this.disposed) {
       return;
     }
+    await this.endWrites();
     try {
       if (this.ephemeral) {
-        // Codex rejects thread/delete for a thread without a rollout; only
-        // unsubscribing releases it.
         await this.requestUnsubscribe();
       } else {
         await this.connection
@@ -1477,9 +1610,375 @@ class RuntimeThreadHandle
     }
   }
 
+  hostChildren(
+    host: CodexChildHost,
+    known: ReadonlyMap<string, string> = new Map<string, string>(),
+  ): void {
+    if (this.disposed) return;
+    this.childHost = host;
+    this.backgroundWorkRegistry.knowChildren(
+      new Map(
+        [...known].filter(([threadId]) =>
+          this.connection.claimSubagentThread(threadId, this),
+        ),
+      ),
+    );
+  }
+
+  takeChildren(previous: CodexThreadHandle): void {
+    if (
+      this.disposed ||
+      previous === this ||
+      !(previous instanceof RuntimeThreadHandle) ||
+      previous.connection !== this.connection
+    )
+      return;
+    const { work } = previous.backgroundWorkRegistry.snapshot();
+    previous.successor = this;
+    this.connection.moveSubagentThreads(previous, this, this.threadId);
+    this.backgroundWorkRegistry.adoptChildren(
+      work.flatMap((entry) => (entry.kind === 'child' ? [entry] : [])),
+    );
+  }
+
+  private liveChildren(): Extract<
+    CodexNativeBackgroundWork,
+    { kind: 'child' }
+  >[] {
+    return this.backgroundWorkRegistry
+      .snapshot()
+      .work.flatMap((entry) =>
+        entry.kind === 'child' && this.ownsThread(entry.threadId)
+          ? [entry]
+          : [],
+      );
+  }
+
+  childrenAtWork(): number {
+    return this.liveChildren().length;
+  }
+
+  async confirmChildrenAtWork(): Promise<void> {
+    const turnOf = (threadId: string): string | undefined =>
+      this.liveChildren().find((child) => child.threadId === threadId)?.turnId;
+    await Promise.all(
+      this.liveChildren().map(async ({ threadId, turnId }) => {
+        const state = await this.readChildState(threadId).catch(
+          () => undefined,
+        );
+        if (state && state.kind !== 'running' && turnOf(threadId) === turnId)
+          this.markChildEnded(threadId);
+      }),
+    );
+  }
+
+  ownsThread(threadId: string): boolean {
+    return this.connection.resolveOwnerForThread(threadId) === this;
+  }
+
+  private markChildEnded(threadId: string): void {
+    this.backgroundWorkRegistry.observe('thread/status/changed', {
+      threadId,
+      status: { type: 'idle' },
+    });
+  }
+
+  private async readChildState(threadId: string): Promise<CodexChildState> {
+    const process = this.disposed ? null : this.backgroundRequest();
+    if (!process) return { kind: 'running' };
+    const options = { ...process, timeoutMs: CHILD_REQUEST_TIMEOUT_MS };
+    const read = async (includeTurns: boolean): Promise<unknown> =>
+      this.connection.request(
+        'thread/read',
+        { threadId, includeTurns },
+        options,
+      );
+    let response: unknown;
+    try {
+      response = await read(true).catch((error: unknown) => {
+        if (isCodexThreadGone(error, threadId)) throw error;
+        return read(false);
+      });
+    } catch (error) {
+      if (isCodexThreadGone(error, threadId)) return { kind: 'gone' };
+      throw error;
+    }
+    const thread = readRecord(response, 'thread');
+    const status = readRecord(thread, 'status');
+    const type = status && readString(status, 'type');
+    if (type === 'systemError' || type === 'notLoaded') return { kind: 'idle' };
+    const inTurns = runningTurnId(thread?.turns);
+    if (inTurns !== undefined) return { kind: 'running', turnId: inTurns };
+    if (status && type !== 'active') return { kind: 'idle' };
+    const page: unknown = await this.connection
+      .request('thread/turns/list', { threadId, limit: 1 }, options)
+      .catch(() => undefined);
+    const turnId = runningTurnId(isRecord(page) ? page.data : undefined);
+    return { kind: 'running', ...(turnId !== undefined && { turnId }) };
+  }
+
+  async renewChildren(parents: ReadonlyMap<string, string>): Promise<void> {
+    const live = new Set(this.liveChildren().map(({ threadId }) => threadId));
+    for (const [threadId, parentThreadId] of parents)
+      this.outdatedChildren.set(threadId, {
+        parentThreadId,
+        running: live.has(threadId),
+      });
+    await this.renewIdleChildren();
+  }
+
+  private renewIdleChildren(): Promise<void> {
+    this.renewal = this.renewal.then(async () => {
+      for (const [threadId] of [...this.outdatedChildren].reverse())
+        await this.renewChild(threadId);
+    });
+    return this.renewal;
+  }
+
+  private hasWorkBelow(threadId: string): boolean {
+    return this.liveChildren().some(({ parentThreadId }) => {
+      let above: string | undefined = parentThreadId;
+      while (above !== undefined && above !== threadId)
+        above = this.outdatedChildren.get(above)?.parentThreadId;
+      return above === threadId;
+    });
+  }
+
+  private async renewChild(threadId: string): Promise<void> {
+    const options = this.disposed ? null : this.backgroundRequest();
+    if (
+      !options ||
+      this.outdatedChildren.get(threadId)?.running !== false ||
+      !this.ownsThread(threadId) ||
+      this.hasWorkBelow(threadId)
+    )
+      return;
+    for (const method of ['thread/archive', 'thread/unarchive'] as const)
+      await this.connection.request(method, { threadId }, options).then(
+        () => this.outdatedChildren.delete(threadId),
+        () => undefined,
+      );
+  }
+
+  async interruptChildren(only?: readonly string[]): Promise<void> {
+    await this.stopChildThreads(only);
+  }
+
+  private stopChildThreads(only?: readonly string[]): Promise<boolean> {
+    const stopping =
+      only ?? this.connection.subagentThreadsOf(this, this.threadId);
+    for (const threadId of stopping) this.stoppedChildren.add(threadId);
+    return this.disposed
+      ? Promise.resolve(false)
+      : this.childStop.stop(stopping);
+  }
+
+  private async interruptChild({
+    threadId,
+    turnId,
+  }: CodexTurnTarget): Promise<CodexStopAnswer> {
+    const options = this.disposed ? null : this.backgroundRequest();
+    if (!options) return 'refused';
+    try {
+      await this.connection.request(
+        'turn/interrupt',
+        { threadId, turnId },
+        { ...options, timeoutMs: CHILD_REQUEST_TIMEOUT_MS },
+      );
+      return 'asked';
+    } catch (error) {
+      if (isCodexThreadGone(error, threadId)) return 'gone';
+      return error instanceof CodexAppServerRequestTimeoutError
+        ? 'asked'
+        : 'refused';
+    }
+  }
+
+  private guardChildren(method: string, params: Record<string, unknown>): void {
+    if (method !== 'turn/started' && method !== 'turn/completed') return;
+    const threadId = readString(params, 'threadId');
+    const turnId = readString(readRecord(params, 'turn'), 'id');
+    if (!threadId || !turnId) return;
+    const outdated = this.outdatedChildren.get(threadId);
+    if (method === 'turn/completed') {
+      this.childStop.ended(threadId);
+      if (outdated) outdated.running = false;
+      if (this.outdatedChildren.size > 0) void this.renewIdleChildren();
+      return;
+    }
+    const parentThreadId = this.liveChildren().find(
+      (child) => child.threadId === threadId,
+    )?.parentThreadId;
+    const stopped =
+      this.stoppedChildren.has(threadId) ||
+      (parentThreadId !== undefined &&
+        this.stoppedChildren.has(parentThreadId));
+    if (stopped) this.stoppedChildren.add(threadId);
+    if (!stopped && outdated?.running !== false) return;
+    void this.stopChildThreads([threadId]);
+  }
+
+  private childHostFor(
+    threadId: string | undefined,
+  ): CodexChildHost | undefined {
+    return threadId !== undefined && threadId !== this.threadId
+      ? (this.childHost ?? undefined)
+      : undefined;
+  }
+
+  private completeRequest(requestId: JsonRpcId): boolean {
+    const owner = this.successor
+      ? this.successor.completeRequest(requestId)
+      : false;
+    return (
+      owner || this.connection.completePendingServerRequest(this, requestId)
+    );
+  }
+
+  async readChildThread(threadId: string): Promise<unknown> {
+    const options = this.disposed ? null : this.backgroundRequest();
+    if (!options) return null;
+    const response: unknown = await this.connection.request(
+      'thread/read',
+      { threadId, includeTurns: false },
+      options,
+    );
+    return isRecord(response) ? response.thread : null;
+  }
+
+  backgroundWork(): CodexThreadBackgroundWork | null {
+    if (this.disposed) return null;
+    const { epoch, work, reconciling } = this.backgroundWorkRegistry.snapshot();
+    return {
+      epoch,
+      liveTaskCount: work.length,
+      tasks: work.flatMap((each): CodexLeftTask[] => {
+        if (each.kind === 'child')
+          return [
+            {
+              taskId: each.id,
+              kind: 'agent',
+              ...(each.toolUseId && { toolUseId: each.toolUseId }),
+            },
+          ];
+        return each.foreground
+          ? []
+          : [{ taskId: each.id, kind: 'command', toolUseId: each.itemId }];
+      }),
+      reconciling:
+        reconciling || this.connection.isThreadCancelling(this.threadId),
+    };
+  }
+
+  subscribeBackgroundWork(listener: () => void): () => void {
+    return this.backgroundWorkRegistry.subscribe(() => listener());
+  }
+
+  usageLimitResetsAt(): number | undefined {
+    return this.oneAccount ? this.connection.usageLimitResetsAt() : undefined;
+  }
+
+  appServerProcess(): number | undefined {
+    return this.disposed ? undefined : this.connection.liveProcessNumber();
+  }
+
+  private backgroundRequest(): {
+    owner: RuntimeThreadHandle;
+    timeoutMs: number;
+    idleNeutral: true;
+    beforeSend: (processNumber: number) => void;
+  } | null {
+    const process = this.appServerProcess();
+    if (process === undefined) return null;
+    return {
+      owner: this,
+      timeoutMs: 10_000,
+      idleNeutral: true,
+      beforeSend: (processNumber) => {
+        if (processNumber !== process)
+          throw new Error('The app-server that ran the thread is gone.');
+      },
+    };
+  }
+
+  async reconcileBackgroundWork(): Promise<boolean> {
+    const options = this.disposed ? null : this.backgroundRequest();
+    if (!options) return false;
+    const registry = this.backgroundWorkRegistry;
+    const token = registry.beginReconciliation(this.threadId);
+    try {
+      const records = await readAllCodexBackgroundTerminalPages(
+        (params) =>
+          this.connection.request(
+            'thread/backgroundTerminals/list',
+            params,
+            options,
+          ),
+        this.threadId,
+      );
+      return registry.commitTerminalPages(token, records);
+    } catch {
+      registry.failReconciliation(token);
+      return false;
+    }
+  }
+
+  async cleanBackgroundWork(): Promise<boolean> {
+    const options = this.disposed ? null : this.backgroundRequest();
+    if (!options) return false;
+    const threadIds = new Set([
+      this.threadId,
+      ...this.backgroundWorkRegistry
+        .snapshot()
+        .work.map(({ threadId }) => threadId)
+        .filter((threadId) => this.ownsThread(threadId)),
+    ]);
+    const stopped = await this.stopChildThreads();
+    const cleaned = await Promise.all(
+      [...threadIds].map((threadId) =>
+        this.connection
+          .request('thread/backgroundTerminals/clean', { threadId }, options)
+          .then(
+            () => true,
+            (error: unknown) =>
+              threadId !== this.threadId && isCodexThreadGone(error, threadId),
+          ),
+      ),
+    );
+    return stopped && cleaned.every(Boolean);
+  }
+
+  release(): void {
+    this.dispose();
+  }
+
+  sharesAppServerWith(other: CodexThreadHandle): boolean {
+    return (
+      other instanceof RuntimeThreadHandle &&
+      other.connection === this.connection
+    );
+  }
+
+  canRunNextTurn(): boolean {
+    if (
+      this.appServerProcess() === undefined ||
+      this.activeTurn ||
+      this.connection.rootThreadOwnerOf(this.threadId) !== this
+    )
+      return false;
+    try {
+      this.connection.assertThreadNotStopping(this.threadId);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  async leaveThread(): Promise<void> {
+    if (this.appServerProcess() !== undefined) await this.requestUnsubscribe();
+  }
+
   private requestUnsubscribe(): Promise<void> {
-    // A stopped turn may still be running: the connection unsubscribes the
-    // thread once it is terminal.
     if (this.connection.isThreadCancelling(this.threadId)) {
       return Promise.resolve();
     }
@@ -1495,11 +1994,29 @@ class RuntimeThreadHandle
       );
   }
 
+  private async endWrites(): Promise<void> {
+    if (!this.writes) return;
+    const options = this.backgroundRequest() ?? undefined;
+    await this.writes.end(
+      options && {
+        threadId: this.threadId,
+        list: (params): Promise<unknown> =>
+          this.connection.request(
+            'thread/backgroundTerminals/list',
+            params,
+            options,
+          ),
+      },
+    );
+  }
+
   private dispose(): void {
     if (this.disposed) {
       return;
     }
     this.disposed = true;
+    void this.writes?.end();
+    this.childStop.close();
     this.backgroundWorkRegistry.retireEpoch();
     this.abortHostToolCalls();
     this.activeTurn?.hostToolController?.abort();
@@ -1667,8 +2184,6 @@ class DefaultCodexRuntimeService implements CodexRuntimeService {
   private readonly pool: CodexAppServerPool;
   private readonly authenticationSessions =
     new Set<CodexAuthenticationSession>();
-  // thread/unsubscribe retains an idle writer for 30 minutes. Keep bounded
-  // handoff evidence, not owners/connections (which would retain whole workers).
   private readonly releasedIdleThreads = new Map<
     string,
     { profileId: string; releasedAt: number }
@@ -1722,6 +2237,10 @@ class DefaultCodexRuntimeService implements CodexRuntimeService {
     return this.mcpSecretBroker?.revokeOwner(ownerId) ?? Promise.resolve();
   }
 
+  revokeStdioMcpRoute(routeId: string): Promise<void> {
+    return this.mcpSecretBroker?.revokeRoute(routeId) ?? Promise.resolve();
+  }
+
   getBundledModelCatalog(): Promise<unknown> {
     return this.trackModelCatalogLoad((signal) =>
       this.bundledModelCatalogLoader(signal),
@@ -1734,7 +2253,6 @@ class DefaultCodexRuntimeService implements CodexRuntimeService {
     );
   }
 
-  /** Runs a catalog read that shutdown aborts and waits for. */
   private trackModelCatalogLoad(
     start: (signal: AbortSignal) => Promise<unknown>,
   ): Promise<unknown> {
@@ -1765,6 +2283,9 @@ class DefaultCodexRuntimeService implements CodexRuntimeService {
       configArgs: profile.configArgs,
       includeCanopySecrets: profile.includeCanopySecrets,
       environmentPolicy: profile.environmentPolicy,
+      ...(profile.commandLifetime && {
+        commandLifetime: profile.commandLifetime,
+      }),
       owner: request.owner,
       processCallbacks: request.processCallbacks ?? {},
     });
@@ -1778,19 +2299,14 @@ class DefaultCodexRuntimeService implements CodexRuntimeService {
       harnessUserAgent: (): string | undefined => connection.harnessUserAgent(),
       ensureInitialized: (options): Promise<void> =>
         connection.ensureInitialized(options),
-      // Only thread start and resume wait for the config read; every other
-      // request is written synchronously, preserving its order against send().
       request: (method, params, options) =>
-        method === 'thread/start' || method === 'thread/resume'
-          ? this.excludeAmbientMcpServersFromRequest(
-              connection,
+        method === 'thread/start' ||
+        method === 'thread/resume' ||
+        method === 'thread/fork'
+          ? this.requestIsolatedThread(connection, method, params, {
               owner,
-              method,
-              params,
-              options?.signal,
-            ).then((isolated) =>
-              connection.request(method, isolated, { owner, ...options }),
-            )
+              ...options,
+            })
           : connection.request(method, params, { owner, ...options }),
       send: (payload): void => connection.send(payload),
       completePendingServerRequest: (requestId): boolean =>
@@ -1816,8 +2332,6 @@ class DefaultCodexRuntimeService implements CodexRuntimeService {
           profileId: profile.id,
           releasedAt: Date.now(),
         });
-        // Eviction is conservative: an unknown writer still fails visibly;
-        // it never authorizes a speculative replay of an active external turn.
         if (this.releasedIdleThreads.size > 1_000) {
           const oldest = this.releasedIdleThreads.keys().next().value;
           if (oldest !== undefined) this.releasedIdleThreads.delete(oldest);
@@ -1866,8 +2380,6 @@ class DefaultCodexRuntimeService implements CodexRuntimeService {
   async startThread(
     unconfinedRequest: CodexStartThreadRequest,
   ): Promise<CodexThreadHandle> {
-    // A legacy read-only or workspace-write sandbox also denies the host's
-    // protected paths (confined-sandbox.ts).
     const request = {
       ...unconfinedRequest,
       params: confineCodexThreadSandbox(unconfinedRequest.params),
@@ -1891,8 +2403,10 @@ class DefaultCodexRuntimeService implements CodexRuntimeService {
       const stopRefreshingPin = this.startPinRefresh(pin?.pinId);
       let createdThreadId: string | undefined;
       let leasePersisted = false;
+      let writes: OpenCodexConfinedWrites | null = null;
       try {
-        const config = await this.excludeAmbientMcpServers(
+        await this.requireAgreed(request);
+        const { config, effective } = await this.excludeAmbientMcpServers(
           connection,
           provisionalOwner,
           request.params.cwd,
@@ -1900,8 +2414,8 @@ class DefaultCodexRuntimeService implements CodexRuntimeService {
             resetMcpServers: true,
           }),
         );
-        const response = await connection.request(
-          'thread/start',
+        const opened = await this.openThread(
+          connection,
           {
             ...request.params,
             ...modelProviderParamFromThreadConfig(request.params),
@@ -1911,8 +2425,12 @@ class DefaultCodexRuntimeService implements CodexRuntimeService {
                 ? published.roots
                 : undefined,
           },
+          effective,
           { owner: provisionalOwner },
+          request,
         );
+        const { response } = opened;
+        writes = opened.writes;
         const responseThreadId = response.thread.id;
         createdThreadId = responseThreadId;
         connection.registerRootThread(responseThreadId, provisionalOwner);
@@ -1947,8 +2465,10 @@ class DefaultCodexRuntimeService implements CodexRuntimeService {
           connection,
           profile,
           request.params.ephemeral === true,
+          writes,
         );
       } catch (error) {
+        await writes?.end();
         if (createdThreadId) {
           connection.unregisterThread(createdThreadId, provisionalOwner);
           await connection
@@ -1983,8 +2503,6 @@ class DefaultCodexRuntimeService implements CodexRuntimeService {
   async resumeThread(
     unconfinedRequest: CodexResumeThreadRequest,
   ): Promise<CodexThreadHandle> {
-    // A legacy read-only or workspace-write sandbox also denies the host's
-    // protected paths (confined-sandbox.ts).
     const request = {
       ...unconfinedRequest,
       params: confineCodexThreadSandbox(unconfinedRequest.params),
@@ -1992,10 +2510,18 @@ class DefaultCodexRuntimeService implements CodexRuntimeService {
     const profile = resolveCodexSpawnProfile(
       profileForThreadProvider(request.profile, request.params),
     );
-    if (request.refuseWhileStopping)
+    if (request.refuseWhileStopping) {
+      const { threadId } = request.params;
+      const { connection } = this.getProfileAnchor(profile);
+      if (connection.isThreadCancelling(threadId))
+        await untilAborted(
+          connection.whenThreadStopped(threadId),
+          request.stopSignal,
+        );
       this.getProfileAnchor(profile).connection.assertThreadNotStopping(
-        request.params.threadId,
+        threadId,
       );
+    }
     const existingLease = await readResumeLease(
       this.capabilityStore,
       request.params.threadId,
@@ -2009,7 +2535,11 @@ class DefaultCodexRuntimeService implements CodexRuntimeService {
       existingLease.snapshotId !== request.capabilitySnapshotId
     ) {
       throw new Error(
-        'Cannot resume a Codex thread with a different capability snapshot',
+        `Cannot resume a Codex thread with a different capability snapshot${
+          request.capabilitySnapshotMismatchHint
+            ? `. ${request.capabilitySnapshotMismatchHint}`
+            : ''
+        }`,
       );
     }
     const { owner: provisionalOwner, connection } =
@@ -2022,13 +2552,29 @@ class DefaultCodexRuntimeService implements CodexRuntimeService {
       : undefined;
     const releaseOperation = provisionalOwner.retainOperation();
     let resumedThreadId: string | undefined;
+    let previousOwner: CodexAppServerConnectionOwner | undefined;
+    let writes: OpenCodexConfinedWrites | null = null;
     try {
-      const config = await this.excludeAmbientMcpServers(
+      await this.requireAgreed(request);
+      const readServers = (): ReturnType<
+        DefaultCodexRuntimeService['excludeAmbientMcpServers']
+      > =>
+        this.excludeAmbientMcpServers(
+          connection,
+          provisionalOwner,
+          request.params.cwd,
+          flattenCodexThreadConfig(request.params.config),
+        );
+      const { effective } = await readServers();
+      const keeper = connection.rootThreadOwnerOf(request.params.threadId);
+      const noted = await this.noteWrites(
         connection,
         provisionalOwner,
-        request.params.cwd,
-        flattenCodexThreadConfig(request.params.config),
+        request,
+        effective,
       );
+      writes = noted.writes;
+      const { config } = await readServers();
       const response = await connection.request(
         'thread/resume',
         {
@@ -2039,10 +2585,24 @@ class DefaultCodexRuntimeService implements CodexRuntimeService {
         {
           owner: provisionalOwner,
           resumeGuard: armed?.guard,
+          ...noted.sameProcess,
         },
       );
       const responseThreadId = response.thread.id;
       resumedThreadId = responseThreadId;
+      if (
+        keeper !== provisionalOwner &&
+        responseThreadId === request.params.threadId
+      )
+        previousOwner = keeper;
+      if (
+        (request.refuseLooserAnswer &&
+          isLooserThanAsked(request.params, response)) ||
+        (request.refuseOtherProfile &&
+          keepsOtherProfile(request.params, response))
+      )
+        throw new CodexResumeLooserError();
+      await this.requireAgreed(request);
       connection.registerRootThread(responseThreadId, provisionalOwner);
       try {
         await waitForCodexMcpServers({
@@ -2059,14 +2619,6 @@ class DefaultCodexRuntimeService implements CodexRuntimeService {
         provisionalOwner.clearMcpStartupStates(responseThreadId);
       }
       if (!existingLease) {
-        // Deliberately omit `reasoningRouteFamily`. This is the *resume* path,
-        // so the persisted history predates this handle and its provenance is
-        // unverified — a successful resume does not prove which provider wrote
-        // the reasoning, since rejection only happens when a turn replays it.
-        // Leaving the family unset keeps the lease fail-closed: the next
-        // reconstruction sees unknown provenance and sanitizes. Threads this
-        // service *starts* still record their family, which is known by
-        // construction.
         await this.writeThreadLease({
           threadId: responseThreadId,
           snapshotId: request.capabilitySnapshotId,
@@ -2079,9 +2631,25 @@ class DefaultCodexRuntimeService implements CodexRuntimeService {
         request.capabilitySnapshotId,
         connection,
         profile,
+        false,
+        writes,
       );
     } catch (error) {
-      if (resumedThreadId) {
+      await writes?.end();
+      if (
+        resumedThreadId &&
+        !(error instanceof CodexResumeLooserError) &&
+        previousOwner &&
+        connection.hasClient(previousOwner) &&
+        connection.rootThreadOwnerOf(resumedThreadId) === provisionalOwner
+      ) {
+        connection.registerRootThread(resumedThreadId, previousOwner);
+      } else if (
+        resumedThreadId &&
+        error instanceof CodexSettingsNotAgreedError
+      ) {
+        await this.letGo(connection, provisionalOwner, resumedThreadId);
+      } else if (resumedThreadId) {
         try {
           await connection
             .request(
@@ -2104,8 +2672,6 @@ class DefaultCodexRuntimeService implements CodexRuntimeService {
   async forkThread(
     unconfinedRequest: CodexForkThreadRequest,
   ): Promise<CodexThreadHandle> {
-    // A legacy read-only or workspace-write sandbox also denies the host's
-    // protected paths (confined-sandbox.ts).
     const request = {
       ...unconfinedRequest,
       params: confineCodexThreadSandbox(unconfinedRequest.params),
@@ -2136,26 +2702,46 @@ class DefaultCodexRuntimeService implements CodexRuntimeService {
     const releaseOperation = provisionalOwner.retainOperation();
     let createdThreadId: string | undefined;
     let leasePersisted = false;
+    let writes: OpenCodexConfinedWrites | null = null;
     try {
+      await this.requireAgreed(request);
+      const readServers = (): ReturnType<
+        DefaultCodexRuntimeService['excludeAmbientMcpServers']
+      > =>
+        this.excludeAmbientMcpServers(
+          connection,
+          provisionalOwner,
+          request.params.cwd,
+          flattenCodexThreadConfig(
+            omitCodexMcpServersFromThreadConfig(request.params.config),
+          ),
+        );
+      const { effective } = await readServers();
+      const noted = await this.noteWrites(
+        connection,
+        provisionalOwner,
+        request,
+        effective,
+      );
+      writes = noted.writes;
+      const { config } = await readServers();
       const response = await connection.request(
         'thread/fork',
         {
           ...request.params,
           ...modelProviderParamFromThreadConfig(request.params),
-          config: flattenCodexThreadConfig(
-            omitCodexMcpServersFromThreadConfig(request.params.config),
-          ),
+          config,
         },
         {
           owner: provisionalOwner,
+          ...noted.sameProcess,
         },
       );
-      // A fork answered with its source made nothing: refuse it before any
-      // lease, attach or cleanup can touch the parent.
       if (response.thread.id === request.params.threadId) {
         throw new Error('Codex answered a thread fork with its source thread');
       }
       createdThreadId = response.thread.id;
+      await this.requireAgreed(request);
       await this.persistThreadLease({
         pinId: pin?.pinId,
         threadId: createdThreadId,
@@ -2174,9 +2760,20 @@ class DefaultCodexRuntimeService implements CodexRuntimeService {
         effectiveSnapshotId,
         connection,
         profile,
+        false,
+        writes,
       );
     } catch (error) {
-      if (createdThreadId) {
+      await writes?.end();
+      if (createdThreadId && error instanceof CodexSettingsNotAgreedError)
+        await this.letGoOfFork(
+          connection,
+          provisionalOwner,
+          createdThreadId,
+          error,
+          request,
+        );
+      else if (createdThreadId) {
         connection.unregisterThread(createdThreadId, provisionalOwner);
         await connection
           .request(
@@ -2207,13 +2804,6 @@ class DefaultCodexRuntimeService implements CodexRuntimeService {
     request: CodexMaterializeThreadRequest,
   ): Promise<CodexThreadHandle> {
     const handle = await this.startThread(request);
-    // An empty `thread/inject_items` is not a no-op request, it is a request
-    // the app-server has no reason to accept — and any injection failure here
-    // deletes the thread that was just started. That would fail the caller on
-    // precisely the case an empty list is reachable from: a legacy lease whose
-    // entire loaded tail was provider-private reasoning, which sanitizes down
-    // to nothing even though real history existed. The client-side
-    // reconstruction path guards this the same way.
     if (request.items.length === 0) return handle;
     try {
       await handle.injectItems(request.items);
@@ -2383,6 +2973,7 @@ class DefaultCodexRuntimeService implements CodexRuntimeService {
     owner: AdminOwner;
     connection: CodexAppServerConnection;
   } {
+    profile.commandLifetime?.throwIfAborted();
     const existing = this.profileAnchors.get(profile.id);
     if (existing) {
       return existing;
@@ -2408,66 +2999,260 @@ class DefaultCodexRuntimeService implements CodexRuntimeService {
       configArgs: profile.configArgs,
       includeCanopySecrets: profile.includeCanopySecrets,
       environmentPolicy: profile.environmentPolicy,
+      ...(profile.commandLifetime && {
+        commandLifetime: profile.commandLifetime,
+      }),
       owner,
       processCallbacks: {},
     });
     const anchor = { owner, connection };
     this.profileAnchors.set(profile.id, anchor);
+    profile.commandLifetime?.addEventListener(
+      'abort',
+      () => {
+        if (this.profileAnchors.get(profile.id) !== anchor) return;
+        this.profileAnchors.delete(profile.id);
+        this.pool.release(connection, owner);
+      },
+      { once: true },
+    );
     return anchor;
   }
 
-  /**
-   * Thread-scoped `mcp_servers` overrides merge into canonical config, so
-   * servers configured globally or in a project layer would start for every
-   * thread and stay alive while it is loaded. Disable each ambient server the
-   * request does not select.
-   */
   private async excludeAmbientMcpServers(
     connection: CodexAppServerConnection,
     owner: CodexAppServerConnectionOwner,
     cwd: string | null | undefined,
     config: { [key: string]: JsonValue } | undefined,
     signal?: AbortSignal,
-  ): Promise<{ [key: string]: JsonValue } | undefined> {
-    const effective = await connection.request(
+  ): Promise<{
+    readonly config: { [key: string]: JsonValue } | undefined;
+    readonly effective: unknown;
+  }> {
+    const response: unknown = await connection.request(
       'config/read',
       cwd ? { cwd } : {},
       { owner, ...(signal ? { signal } : {}) },
     );
-    return excludeAmbientCodexMcpServers(
-      config,
-      ambientCodexMcpServerNames(effective),
-    );
+    return {
+      config: excludeAmbientCodexMcpServers(
+        config,
+        ambientCodexMcpServerNames(response),
+      ),
+      effective: readRecord(response, 'config'),
+    };
   }
 
-  private async excludeAmbientMcpServersFromRequest<
-    TMethod extends AppServerRequestMethod,
-  >(
+  private async noteWrites(
     connection: CodexAppServerConnection,
     owner: CodexAppServerConnectionOwner,
+    {
+      params,
+      noteConfinedWrites,
+    }: Pick<
+      CodexResumeThreadRequest | CodexForkThreadRequest,
+      'params' | 'noteConfinedWrites'
+    >,
+    effective: unknown,
+    permissions = codexThreadOpening(params, effective).permissions,
+  ): Promise<{
+    readonly writes: OpenCodexConfinedWrites | null;
+    readonly sameProcess: { beforeSend?: (processNumber: number) => void };
+  }> {
+    const note =
+      noteConfinedWrites ?? getCodexRuntimeHostHooks().noteConfinedWrites;
+    const folders = note ? confinedWriteFolders(params, permissions) : [];
+    if (folders.length === 0) return { writes: null, sameProcess: {} };
+    const noted = connection.liveProcessNumber();
+    return {
+      writes: await openCodexConfinedWrites(note, folders, connection, owner),
+      sameProcess: {
+        beforeSend: (processNumber) => {
+          if (processNumber !== noted)
+            throw new Error('Codex was started again. Try again.');
+        },
+      },
+    };
+  }
+
+  private requireAgreed({
+    params: { cwd },
+    checkSettings = getCodexRuntimeHostHooks().checkSettings,
+  }: {
+    readonly params: { readonly cwd?: string | null };
+    readonly checkSettings?: CheckCodexSettings | undefined;
+  }): Promise<void> {
+    return requireAgreedCodexSettings(checkSettings, cwd);
+  }
+
+  private async openThread(
+    connection: CodexAppServerConnection,
+    asked: AppServerRequestParams<'thread/start'>,
+    effective: unknown,
+    options: CodexThreadRequestOptions,
+    ports: Pick<
+      CodexStartThreadRequest,
+      'noteConfinedWrites' | 'checkSettings'
+    > = {},
+  ): Promise<{
+    readonly response: AppServerRequestResponse<'thread/start'>;
+    readonly writes: OpenCodexConfinedWrites | null;
+  }> {
+    const { params, permissions } = codexThreadOpening(asked, effective);
+    const response = await connection.request('thread/start', params, options);
+    const threadId = response.thread.id;
+    const { owner, signal } = options;
+    let writes: OpenCodexConfinedWrites | null = null;
+    try {
+      await this.requireAgreed({ ...ports, params });
+      if (!permissions) return { response, writes };
+      const noted = await this.noteWrites(
+        connection,
+        owner,
+        {
+          params: { ...asked, threadId },
+          ...(ports.noteConfinedWrites && {
+            noteConfinedWrites: ports.noteConfinedWrites,
+          }),
+        },
+        effective,
+        permissions,
+      );
+      writes = noted.writes;
+      await connection.request(
+        'thread/settings/update',
+        { threadId, ...permissions },
+        { owner, ...(signal ? { signal } : {}), ...noted.sameProcess },
+      );
+      signal?.throwIfAborted();
+    } catch (error) {
+      await writes?.end();
+      if (error instanceof CodexSettingsNotAgreedError) {
+        await this.letGo(connection, owner, threadId);
+        throw error;
+      }
+      connection.unregisterThread(threadId, owner);
+      await connection
+        .request(
+          params.ephemeral === true ? 'thread/unsubscribe' : 'thread/delete',
+          { threadId },
+          { owner, timeoutMs: 10_000 },
+        )
+        .catch(() => {});
+      throw error instanceof CodexAppServerJsonRpcError ||
+        isCodexAppServerRequestTimeoutError(error)
+        ? new CodexThreadPermissionsError(error)
+        : error;
+    }
+    return {
+      response: withCodexThreadPermissions(response, asked, permissions),
+      writes,
+    };
+  }
+
+  private async requestIsolatedThread<TMethod extends AppServerRequestMethod>(
+    connection: CodexAppServerConnection,
     method: TMethod,
     params: AppServerRequestParams<TMethod>,
-    signal: AbortSignal | undefined,
-  ): Promise<AppServerRequestParams<TMethod>> {
-    const fields =
-      method === 'thread/start' || method === 'thread/resume'
-        ? readThreadConfigFields(params)
-        : null;
-    if (!fields) {
-      return params;
-    }
-    const config = await this.excludeAmbientMcpServers(
+    options: CodexThreadRequestOptions,
+  ): Promise<AppServerRequestResponse<TMethod>> {
+    const fields = readThreadConfigFields(params);
+    if (!fields)
+      throw new Error(`Codex ${method} was asked for with invalid settings.`);
+    await requireAgreedCodexSettings(
+      getCodexRuntimeHostHooks().checkSettings,
+      fields.cwd,
+    );
+    const { config, effective } = await this.excludeAmbientMcpServers(
       connection,
-      owner,
+      options.owner,
       fields.cwd,
       fields.config,
-      signal,
+      options.signal,
     );
-    if (config === undefined) return params;
     const isolated: AppServerRequestParams<TMethod> = { ...params };
-    const target: unknown = isolated;
-    if (isRecord(target)) Reflect.set(target, 'config', config);
-    return isolated;
+    const start: unknown = isolated;
+    if (config !== undefined && isRecord(start))
+      Reflect.set(start, 'config', config);
+    const asked: string = method;
+    if (asked !== 'thread/start') {
+      const response = await connection.request(method, isolated, options);
+      await this.letGoUnlessAgreed(connection, method, response, options, {
+        cwd: fields.cwd,
+      });
+      return response;
+    }
+    const { response: opened }: { response: unknown } = await this.openThread(
+      connection,
+      start as AppServerRequestParams<'thread/start'>,
+      effective,
+      options,
+    );
+    return opened as AppServerRequestResponse<TMethod>;
+  }
+
+  private async letGoUnlessAgreed(
+    connection: CodexAppServerConnection,
+    method: AppServerRequestMethod,
+    response: unknown,
+    { owner }: CodexThreadRequestOptions,
+    params: { readonly cwd: string | undefined },
+  ): Promise<void> {
+    try {
+      await requireAgreedCodexSettings(
+        getCodexRuntimeHostHooks().checkSettings,
+        params.cwd,
+      );
+    } catch (error) {
+      const threadId = readString(readRecord(response, 'thread') ?? {}, 'id');
+      if (threadId !== undefined)
+        if (
+          method === 'thread/fork' &&
+          error instanceof CodexSettingsNotAgreedError
+        )
+          await this.letGoOfFork(connection, owner, threadId, error, {
+            params,
+          });
+        else await this.letGo(connection, owner, threadId);
+      throw error;
+    }
+  }
+
+  private async letGo(
+    connection: CodexAppServerConnection,
+    owner: CodexAppServerConnectionOwner,
+    threadId: string,
+  ): Promise<void> {
+    const holder = connection.rootThreadOwnerOf(threadId);
+    if (!holder || holder === owner || !connection.hasClient(holder))
+      await connection
+        .request(
+          'thread/unsubscribe',
+          { threadId },
+          { owner, timeoutMs: 10_000 },
+        )
+        .catch(() => {});
+    connection.unregisterThread(threadId, owner);
+  }
+
+  private async letGoOfFork(
+    connection: CodexAppServerConnection,
+    owner: CodexAppServerConnectionOwner,
+    threadId: string,
+    refused: CodexSettingsNotAgreedError,
+    request: Parameters<DefaultCodexRuntimeService['requireAgreed']>[0],
+  ): Promise<void> {
+    await this.letGo(connection, owner, threadId);
+    refused.deleteCopy = async (): Promise<void> => {
+      try {
+        await this.requireAgreed(request);
+        await connection.request(
+          'thread/delete',
+          { threadId },
+          { owner, timeoutMs: 10_000 },
+        );
+      } catch {}
+    };
   }
 
   private attachThread(
@@ -2476,9 +3261,8 @@ class DefaultCodexRuntimeService implements CodexRuntimeService {
     connection: CodexAppServerConnection,
     profile: CodexResolvedSpawnProfile,
     ephemeral = false,
+    writes: OpenCodexConfinedWrites | null = null,
   ): CodexThreadHandle {
-    // Register the durable per-thread owner only after the mutating request
-    // returns a concrete thread id.
     const handle = new RuntimeThreadHandle(
       threadId,
       capabilitySnapshotId,
@@ -2487,6 +3271,8 @@ class DefaultCodexRuntimeService implements CodexRuntimeService {
       () => this.handles.delete(handle),
       () => this.capabilityStore.releaseLease(threadId),
       ephemeral,
+      profile.oneAccount,
+      writes,
     );
     const acquired = this.pool.acquire({
       profileKey: profile.id,
@@ -2494,6 +3280,9 @@ class DefaultCodexRuntimeService implements CodexRuntimeService {
       configArgs: profile.configArgs,
       includeCanopySecrets: profile.includeCanopySecrets,
       environmentPolicy: profile.environmentPolicy,
+      ...(profile.commandLifetime && {
+        commandLifetime: profile.commandLifetime,
+      }),
       owner: handle,
       processCallbacks: {},
     });
@@ -2521,7 +3310,6 @@ class DefaultCodexRuntimeService implements CodexRuntimeService {
     pinId?: string;
     threadId: string;
     snapshotId: string;
-    /** Undefined only for a fork of a lease from before fingerprint v2. */
     fingerprint: CodexCapabilityLeaseFile['fingerprint'];
     rootContentIds: string[];
     kind: CodexCapabilityLeaseFile['kind'];

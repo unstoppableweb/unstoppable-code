@@ -40,13 +40,10 @@ export type ManagedDelegationPolicyCatalogState =
     };
 
 export interface ManagedDelegationModelPolicyRowProps {
-  /** Saved policy; `undefined` is the legacy All models default. */
   readonly policy: ManagedDelegationModelPolicy | undefined;
   readonly catalog: ManagedDelegationPolicyCatalogState;
   readonly onRetryCatalog: () => void;
-  /** The host saves, reads back, and rolls back on failure. */
   readonly onChange: (next: ManagedDelegationModelPolicy) => void;
-  /** Saving or unsupported: every control is read-only. */
   readonly disabled: boolean;
   readonly delegationOff: boolean;
 }
@@ -65,10 +62,8 @@ const ALLOWED_MODELS_OPTIONS: readonly SettingsSelectOption<ManagedDelegationMod
     { value: 'selected', label: 'Selected models' },
   ];
 
-/** Models per page in Selected models; selected models sort first. */
 const PAGE_SIZE = 10;
 
-/** One filter value per distinct id, counted over the whole catalog. */
 function filterOptions(
   values: readonly (
     | { readonly id: string; readonly label: string }
@@ -100,10 +95,6 @@ function toggled(
   return on ? [...rest, value] : rest;
 }
 
-/**
- * Settings → Labs → Managed delegation → Allowed models. Prop-driven: the
- * host owns persistence, the catalog transport and enforcement.
- */
 export function ManagedDelegationModelPolicyRow({
   policy,
   catalog,
@@ -113,8 +104,6 @@ export function ManagedDelegationModelPolicyRow({
   delegationOff,
 }: ManagedDelegationModelPolicyRowProps): JSX.Element {
   const [limitError, setLimitError] = useState(false);
-  // An edit the saved form can't hold is refused here, never saved and read
-  // back as the fail-closed policy.
   const change = (next: ManagedDelegationModelPolicy): void => {
     const fits = managedDelegationModelPolicyFitsLimits(next);
     setLimitError(!fits);
@@ -125,7 +114,6 @@ export function ManagedDelegationModelPolicyRow({
   const [families, setFamiliesValue] = useState<readonly string[]>([]);
   const [providers, setProvidersValue] = useState<readonly string[]>([]);
   const [page, setPage] = useState(0);
-  // Any change to what is listed starts again at the first page.
   const setQuery = (value: string): void => {
     setQueryValue(value);
     setPage(0);
@@ -154,7 +142,6 @@ export function ManagedDelegationModelPolicyRow({
       model.routes.map((route) => route.key),
     );
 
-  // Saved choices the catalog doesn't list stay visible and keep intent.
   const groups: ManagedDelegationPolicyBillingGroup[] = [
     ...(ready?.billingGroups ?? []),
     ...current.disabledBillingGroups
@@ -410,7 +397,6 @@ export function ManagedDelegationModelPolicyRow({
                         label={model.label}
                         description={model.unavailableReason ?? model.vendor}
                         checked={isSelected}
-                        // A missing saved model can still be removed.
                         disabled={
                           disabled ||
                           catalog.status !== 'ready' ||

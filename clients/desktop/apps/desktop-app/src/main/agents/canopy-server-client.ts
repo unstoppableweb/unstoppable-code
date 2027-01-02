@@ -46,9 +46,6 @@ import {
 
 const PACKAGE_API_PREFIX = '/api/v1';
 
-/**
- * Lists shared Agents via `core-daemon` (`core.agentSharing.list`, CAN-9909).
- */
 export async function listSharedAgents(
   request: ListSharedAgentsRequest,
 ): Promise<ListSharedAgentsResponse> {
@@ -59,12 +56,29 @@ export async function listSharedAgents(
   }
 }
 
-/**
- * Fetches one shared Agent detail via `core-daemon` (`core.agentSharing.get`, CAN-9909).
- */
+type SharedAgentReadFollower = (agentId: string) => (error: unknown) => void;
+
+let followRead: SharedAgentReadFollower = () => () => undefined;
+
+export function followSharedAgentReads(
+  follower: SharedAgentReadFollower,
+): void {
+  followRead = follower;
+}
+
 export async function getSharedAgent(
   agentId: string,
 ): Promise<SharedAgentDetail> {
+  const failed = followRead(agentId);
+  try {
+    return await readSharedAgent(agentId);
+  } catch (error) {
+    failed(error);
+    throw error;
+  }
+}
+
+async function readSharedAgent(agentId: string): Promise<SharedAgentDetail> {
   try {
     const result = await getDaemonAgentSharingRoute().get({ agentId });
     return result.agent;
@@ -102,11 +116,9 @@ export async function getPublicAgentPackage(
   );
 }
 
-/** The wording the shared-Agent import refuses a changed share with. */
 const PUBLIC_AGENT_CHANGED =
   'The shared Agent changed. Refresh and review it before importing.';
 
-/** Only a GitHub plugin can carry a pin; skills and built-ins never do. */
 function mayBePinned(ref: SharedAgentDocument['plugins'][number]): boolean {
   return (
     (ref.type === 'plugin' || ref.type === 'claude_plugin') &&
@@ -114,13 +126,6 @@ function mayBePinned(ref: SharedAgentDocument['plugins'][number]): boolean {
   );
 }
 
-/**
- * CAN-10044 rule P4: the plugin refs a public Agent import installs, with
- * the pins the link names. The renderer only ever holds the unpinned
- * document, so the link is read again here as a reader of pins, with no
- * scoped fallback, and must still be the Agent the person reviewed (same
- * hash, same unpinned bytes). Agents with no GitHub plugin skip the read.
- */
 export async function pinnedPublicAgentPlugins(
   externalId: string,
   contentHash: string,
@@ -173,13 +178,11 @@ async function authorizedAgentDocument(
   const plugins = document.plugins.map(normalizeShareablePluginRef);
   const selections = emptyPluginSelections();
   if (plugins.length > 0) {
-    // Defer the heavy skill/marketplace catalog until sharing needs it.
     const { loadShareablePluginCatalog, resolveShareablePluginRefs } =
       await import('../plugins/shareable-plugin-resolution');
     const matches = resolveShareablePluginRefs(
       plugins,
       await loadShareablePluginCatalog(),
-      // An inheriting Agent's provider is unknown until a chat starts.
       isAgentDefaultBaseModel(source.baseModel)
         ? {}
         : { providerType: requireProviderForModel(source.baseModel) },
@@ -226,7 +229,6 @@ async function authorizedAgentDocument(
   };
 }
 
-/** Compare portable selections without installing or dropping any selected resource. */
 export async function automationAgentPluginsMatch(
   local: AgentModelDefinition,
   detail: SharedAgentDetail,
@@ -238,18 +240,15 @@ export async function automationAgentPluginsMatch(
     const failure = toAppError(error);
     if (failure?.kind === 'defect')
       logMainProcessWarn('Could not compare shared Agent plugins', failure);
-    // Unresolvable selections are not a match, never an install fallback.
     return false;
   }
 }
 
-/** Existing Agent install receipts bind package identity and recipient-local content. */
 export async function automationAgentPackageMatches(
   local: AgentModelDefinition,
   detail: SharedAgentDetail,
 ): Promise<boolean> {
   if (!detail.package) return false;
-  // Defer the install ledger until needed; its services also use this client.
   const { findCapabilityPackageInstallByOwner } =
     await import('../pipelines/pipeline-package-install-store');
   const { getDataDir } = await import('../lib/paths');

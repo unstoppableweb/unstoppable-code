@@ -3,17 +3,10 @@ import {
   encodeMemoryUlid,
   isMemoryUlid,
   MEMORY_ULID_MAX_TIME_MS,
-  MemoryNoteFrontmatterIdentitySchema,
-  type MemoryNoteFrontmatterIdentity,
 } from '@canopy/protocol/memory-sync';
 
 const ULID_RANDOM_BYTES = 10;
 
-/**
- * A note ID whose time part is `createdMs`, the note's `created`. Not
- * monotonic: notes are ordered by their times, and 80 random bits keep IDs
- * minted in one millisecond, on any device, apart.
- */
 export function memoryNoteIdAt(createdMs: number): string {
   const time = Number.isFinite(createdMs)
     ? Math.min(Math.max(Math.trunc(createdMs), 0), MEMORY_ULID_MAX_TIME_MS)
@@ -21,19 +14,15 @@ export function memoryNoteIdAt(createdMs: number): string {
   return encodeMemoryUlid(time, randomBytes(ULID_RANDOM_BYTES));
 }
 
-// Shared with Canopy Cloud's SaveMemory (CAN-6314).
 export {
   memoryNoteFileName,
   memoryNoteSlug,
 } from '@canopy/memory-consolidation/note-file-name';
 
 interface FrontMatterBlock {
-  /** The lines between the delimiters, without line endings. */
   lines: string[];
   eol: string;
-  /** Where the opening delimiter starts (after a byte order mark). */
   start: number;
-  /** Where the body starts, after the closing delimiter's line ending. */
   end: number;
 }
 
@@ -72,7 +61,6 @@ function frontMatterScalar(raw: string): string | undefined {
 
 type FrontMatterValue = string | Record<string, string>;
 
-/** Top-level `key: value` fields and one level of indented `key:` blocks. */
 function frontMatterFields(
   lines: readonly string[],
 ): Record<string, FrontMatterValue> {
@@ -99,11 +87,6 @@ function frontMatterFields(
   return fields;
 }
 
-/**
- * A note's front matter fields (top-level scalars and one level of nested
- * blocks) and the text after its closing delimiter; null without front
- * matter.
- */
 export function readMemoryNoteFrontMatter(content: string): {
   fields: Record<string, FrontMatterValue>;
   rest: string;
@@ -116,22 +99,6 @@ export function readMemoryNoteFrontMatter(content: string): {
   };
 }
 
-/** The identity fields of a version 2 note; null for a note without an ID. */
-export function parseMemoryNoteIdentity(
-  content: string,
-): MemoryNoteFrontmatterIdentity | null {
-  const block = frontMatterBlock(content);
-  if (block === null) return null;
-  const parsed = MemoryNoteFrontmatterIdentitySchema.safeParse(
-    frontMatterFields(block.lines),
-  );
-  return parsed.success ? parsed.data : null;
-}
-
-/**
- * The note's ID alone. A note keeps a valid ID even when another identity
- * field is malformed, so nothing ever mints it a second one.
- */
 export function memoryNoteId(content: string): string | null {
   const block = frontMatterBlock(content);
   if (block === null) return null;
@@ -139,7 +106,6 @@ export function memoryNoteId(content: string): string | null {
   return isMemoryUlid(id) ? id : null;
 }
 
-/** The note's `created` time, when its front matter records a valid one. */
 export function memoryNoteCreatedMs(content: string): number | null {
   const block = frontMatterBlock(content);
   if (block === null) return null;
@@ -149,11 +115,6 @@ export function memoryNoteCreatedMs(content: string): number | null {
   return Number.isFinite(ms) ? ms : null;
 }
 
-/**
- * The note with `id` as the first front matter field, replacing any `id`
- * line it had. A note without front matter gets a block holding only the ID;
- * the body is unchanged.
- */
 export function withMemoryNoteId(content: string, noteId: string): string {
   const idLine = `id: ${JSON.stringify(noteId)}`;
   const block = frontMatterBlock(content);
@@ -172,11 +133,6 @@ export function withMemoryNoteId(content: string, noteId: string): string {
   ].join('');
 }
 
-/**
- * The note with each given top-level scalar field set, replacing the line it
- * had or adding one at the end of the front matter; the body is unchanged. A
- * note without front matter is returned as it is.
- */
 export function withMemoryNoteScalarFields(
   content: string,
   fields: Readonly<Record<string, string>>,

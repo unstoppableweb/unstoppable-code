@@ -16,7 +16,6 @@ import type { ChatReadContext } from '../chat-target';
 
 export const RAW_PAGE_BUDGET = 20;
 
-/** The turn fields transcript readers use; anything else is not read. */
 const ReadTurnSchema = z.object({
   id: z.string(),
   start: z.number().int().nonnegative(),
@@ -35,15 +34,9 @@ const ReadTurnSchema = z.object({
 });
 export type ReadTurn = z.output<typeof ReadTurnSchema>;
 
-/**
- * CAN-10128: one transcript page as readers read it, converted from the
- * canonical `core.chat.transcript.page` result. A raw page holds its whole raw
- * window, with a hidden gap row for each row the host kept to itself.
- */
 export interface ReadPage {
   messages: PersistedChatMessage[];
   turns?: ReadTurn[];
-  /** Ordinal exclusive upper bound for the next older page. */
   before?: number;
   totalMessages: number;
   transcriptRevision: number;
@@ -56,11 +49,8 @@ export type TranscriptReadPageParams = {
   turnId?: string;
 };
 
-/**
- * Reads one authorized chat through the core dispatcher, pinning every page
- * after the first response to that transcript revision.
- */
 export class TranscriptReader {
+  public readonly shown: PersistedChatMessage[] = [];
   private pinnedRevision: number | undefined;
 
   public constructor(
@@ -70,7 +60,6 @@ export class TranscriptReader {
     this.pinnedRevision = revision;
   }
 
-  /** The pinned numeric revision, available after construction or first read. */
   public get revision(): number {
     if (this.pinnedRevision === undefined) {
       throw new DiscoveryError(
@@ -118,7 +107,6 @@ export class TranscriptReader {
     return page;
   }
 
-  /** Rechecks the pinned revision without consuming a raw-page scan budget. */
   public async verifyRevision(): Promise<void> {
     const expectedRevision = this.pinnedRevision;
     if (expectedRevision === undefined) return;
@@ -140,9 +128,6 @@ export class TranscriptReader {
       ...(params.turnId !== undefined ? { turnId: params.turnId } : {}),
       ...(revision !== undefined ? { transcriptRevision: revision } : {}),
     };
-    // CAN-10128: through the dispatcher's route, so the read works where the
-    // daemon agent host serves chat state; the compatibility projection
-    // refuses there.
     const result = await withChatReadDeadline(
       getDesktopCanopyRuntime().query('core.chat.transcript.page', request, {
         ...readOptions('core.chat.read'),
@@ -162,12 +147,6 @@ export class TranscriptReader {
   }
 }
 
-/**
- * Maps ordinals, asked newest-first, to canonical turns. A turn-view page
- * holds at most 100 turns, fewer rows than a raw page, so it pages backwards
- * only when an ordinal falls below the loaded window. Windows never overlap,
- * so the turn reads cover no more rows than the raw scan they follow.
- */
 export function turnLookup(
   reader: TranscriptReader,
   before: number | undefined,
@@ -197,10 +176,6 @@ export function turnLookup(
   };
 }
 
-/**
- * CAN-10128: the one conversion of a canonical page for readers, validated
- * at read time; anything unexpected is unreadable, never guessed.
- */
 function readerPage(
   result: CoreChatTranscriptPageResult,
   params: TranscriptReadPageParams,
@@ -230,12 +205,6 @@ function readerPage(
   };
 }
 
-/**
- * A raw page re-expanded to its whole window `[start, end)`. A page that
- * already fills it keeps its positions; otherwise every row needs its raw
- * ordinal, in order and inside the window, and every gap a named ordinal.
- * A short page without ordinals (an older host) is unreadable.
- */
 function rawWindow(
   messages: PersistedChatMessage[],
   ordinals: Record<string, number> | undefined,
@@ -243,8 +212,6 @@ function rawWindow(
   end: number,
 ): PersistedChatMessage[] {
   if (messages.length === end - start) return messages;
-  // Every slot needs a named ordinal, so a window wider than the map is
-  // unreadable before anything is allocated for it.
   if (
     !ordinals ||
     !Number.isSafeInteger(start) ||
@@ -282,10 +249,6 @@ function rawWindow(
   });
 }
 
-/**
- * A turn-view page keeps hidden rows' ids in its ordinals; each becomes a
- * hidden gap row, so a turn naming one skips it as it did in process.
- */
 function withTurnViewGaps(
   messages: PersistedChatMessage[],
   ordinals: Record<string, number> | undefined,
@@ -299,7 +262,6 @@ function withTurnViewGaps(
   ];
 }
 
-/** A row the host kept to itself; every reader skips hidden rows. */
 function gapRow(id: string): PersistedChatMessage {
   return { id, role: 'system', blocks: [], timestamp: 0, hidden: true };
 }
@@ -308,10 +270,6 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-/**
- * A canonical row as readers dereference it: the persisted shape, a text
- * block's text, and file references whose stripped host path reads as empty.
- */
 function readerMessage(value: unknown): PersistedChatMessage {
   if (!isRecord(value) || !Array.isArray(value.blocks)) throw readFailed();
   const message = { ...value, blocks: value.blocks.map(readerBlock) };

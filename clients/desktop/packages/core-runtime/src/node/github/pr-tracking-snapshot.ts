@@ -42,6 +42,7 @@ export interface PrTrackingDispatchScope {
   readonly credentialScope?: string;
 }
 export interface PrTrackingReadOptions {
+  includeActivity?: boolean;
   includeCommentCollections?: boolean;
   onCommentFetchSkipped?: (
     message: string,
@@ -50,11 +51,6 @@ export interface PrTrackingReadOptions {
   priority?: 'high' | 'normal';
   caller?: string;
   signal?: AbortSignal;
-  /**
-   * Checked where each GitHub request of the read is actually made (and
-   * again before its data is used): once false, nothing more is sent and
-   * the read aborts. It needs no notification from anyone.
-   */
   requestStands?: () => boolean;
   dispatchScope?: PrTrackingDispatchScope;
 }
@@ -284,20 +280,17 @@ export function buildPersistedPrSnapshot(args: {
   const dBase = rec(prDetails.base);
   const headSha = str(dHead?.sha) ?? str(rec(fb?.head)?.sha) ?? '';
   const ic = mapById(args.issueComments.items, mapCommentBase);
-  const rv = mapById(
-    args.reviews.items,
-    (r, id): GitHubReviewSnapshot => ({
-      id,
-      nodeId: str(r.node_id),
-      htmlUrl: str(r.html_url),
-      apiUrl: null,
-      author: mapActor(r.user),
-      state: str(r.state) ?? '',
-      body: str(r.body) ?? '',
-      commitId: str(r.commit_id),
-      submittedAt: str(r.submitted_at),
-    }),
-  );
+  const rv = mapById(args.reviews.items, (r, id): GitHubReviewSnapshot => ({
+    id,
+    nodeId: str(r.node_id),
+    htmlUrl: str(r.html_url),
+    apiUrl: null,
+    author: mapActor(r.user),
+    state: str(r.state) ?? '',
+    body: str(r.body) ?? '',
+    commitId: str(r.commit_id),
+    submittedAt: str(r.submitted_at),
+  }));
   const rc = mapById(
     args.reviewComments.items,
     (c, id): GitHubReviewCommentSnapshot => ({
@@ -358,16 +351,13 @@ export function buildPersistedPrSnapshot(args: {
       mergedBy: mapActor(prDetails.merged_by),
       isCrossRepository:
         str(rec(dHead?.repo)?.full_name) !== str(rec(dBase?.repo)?.full_name),
-      labels: mapById(
-        prDetails.labels,
-        (l, id): GitHubLabelSnapshot => ({
-          id,
-          nodeId: str(l.node_id),
-          name: str(l.name) ?? '',
-          color: str(l.color) ?? '',
-          description: str(l.description),
-        }),
-      ).items,
+      labels: mapById(prDetails.labels, (l, id): GitHubLabelSnapshot => ({
+        id,
+        nodeId: str(l.node_id),
+        name: str(l.name) ?? '',
+        color: str(l.color) ?? '',
+        description: str(l.description),
+      })).items,
       assignees: mapActors(prDetails.assignees),
       requestedReviewers: mapActors(prDetails.requested_reviewers),
     },

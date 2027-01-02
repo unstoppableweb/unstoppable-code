@@ -32,3 +32,36 @@ export {
   readAuthDependencyFailures,
   RECOVERABLE_AUTH_FAILURE_CLASSES,
 } from './types';
+export {
+  mcpPermissionRefusalText,
+  readMcpPermissionRefusal,
+} from './mcp-permission-refusal';
+export {
+  classifyMcpAuthFailure,
+  type McpAuthFailureInput,
+} from './mcp-auth-classifier';
+export {
+  classifyGitHubIntegrationAuthFailure,
+  GITHUB_INTEGRATION_DEPENDENCY_ID,
+  GITHUB_NOT_AUTHENTICATED_CODE,
+  type GitHubIntegrationAuthFailureInput,
+} from './integration-auth-classifier';
+export {
+  AUTO_RESUME_COMPOUND_MARKER_TOKENS,
+  AUTO_RESUME_MUTATION_TOKENS,
+  AUTO_RESUME_READ_ONLY_TOOL_VERBS,
+  isReadOnlyToolName,
+} from './read-only-tools';
+export {
+  isRecoverableAuthFailure,
+  selectRecoverableAuthFailures,
+} from './recoverable-failures';
+export {
+  readToolSignInWait,
+  TOOL_SIGN_IN_WAIT_MS,
+  toolSignInStopId,
+  toolSignInWaitId,
+  type ToolSignInResume,
+  type ToolSignInWait,
+} from './tool-sign-in-wait';
+export { toAuthDiagnosticDetail } from './auth-diagnostic-detail';

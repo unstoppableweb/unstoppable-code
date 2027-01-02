@@ -9,9 +9,6 @@ import {
 } from '@canopy/core-runtime/node/script/core-script-definitions';
 import { isDaemonRoutableCaller } from './daemon-routable-caller';
 
-// Loaded on the first script definition call, because the host modules import
-// back into the runtime. Errors come only from host calls, so the loaded host
-// classifies them.
 let loadedHost: CoreScriptDefinitionsHost | undefined;
 let loadingHost: Promise<CoreScriptDefinitionsHost> | undefined;
 function loadHost(): Promise<CoreScriptDefinitionsHost> {
@@ -40,26 +37,16 @@ function scriptKeyReusedError(): CanopyOperationError {
   });
 }
 
-/** The dispatcher refuses a keyed instruction without a key before a handler runs. */
 function requiredKey(context: CanopyHandlerContext): string {
   const key = context.metadata.idempotencyKey;
   if (!key) throw new Error('An idempotency key is required.');
   return key;
 }
 
-/**
- * `core.script.definition.*` handlers over the desktop script sources. On a
- * selected host, daemon-routable callers (main windows and renderer relay)
- * route all 4 operations across project, workspace-root and workspace-repo
- * targets and both effective and local layers to core-daemon (CAN-7973 /
- * CAN-9907). Non-window callers keep the in-process host.
- */
 export function createCoreScriptDefinitionsAdapter(
   host: CoreScriptDefinitionsHost = desktopScriptDefinitionsHost,
 ): CoreScriptDefinitionHandlers {
   const handlers = createCoreScriptDefinitionHandlers(host);
-  // One replay per caller and key. A rejection is not kept, so a retry sends
-  // the same key again; a selected write only ever reaches the daemon.
   const upserts = new KeyedOutcomes<CoreScriptDefinitionChangeResult>({
     reusedError: scriptKeyReusedError,
     forget: (): boolean => true,

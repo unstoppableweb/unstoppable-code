@@ -1,11 +1,3 @@
-/*
- * In-process Antigravity provider runtime assembler (CAN-9909, Lane 3 PR 6).
- *
- * Only the composing host (`desktop-runtime.ts` on Electron main, or the core
- * daemon's agent host) imports this module and installs its returned
- * `AntigravityRuntimePort` into `@canopy/core-runtime/node/agent/providers/antigravity`.
- * `antigravity-session.ts` stays lazily imported inside `providerFor()`.
- */
 import type { AntigravityRuntimePort } from '@canopy/core-runtime/node/agent/providers/antigravity';
 import type { AgentProviderHostTypeAugmentationsLoaded } from '../host-type-augmentations';
 import {
@@ -26,7 +18,7 @@ import {
 } from './delegation-admission';
 import { openAntigravityExtensions } from './extensions';
 import { mcpToolDeclarationKey } from './external-mcp-schemas';
-import { antigravityAdvertisedSchema } from './mcp-schema';
+import { antigravityAdvertisedSchema } from '@canopy/desktop-shared/node/antigravity/mcp-schema';
 
 export type _AntigravityAugmentations =
   AgentProviderHostTypeAugmentationsLoaded;

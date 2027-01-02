@@ -86,35 +86,8 @@ import {
 } from '@canopy/desktop-shared/lib/shared-import/shared-collection-import';
 import { shareLandingErrorCopy } from './shareLandingErrorCopy';
 
-/**
- * Shell-agnostic state machine for the public-share landing surface
- * (CAN-2361 v2): resolve the pinned snapshot → detect installed state → one
- * adaptive primary action (Install → Try now) plus kebab actions
- * (Manage/Uninstall). Deliberately contains no modal (or any other chrome)
- * coupling so the same logic drives today's deep-link modal and, later, a
- * routed unified detail page — swapping the shell must not touch the parser,
- * IPC, resolve endpoints, or this hook. Nothing here auto-submits, and nothing
- * installs without a click (CAN-3710): every install is the review's one
- * primary action, whatever the link's intent.
- *
- * `intent=try` is behavioral (PR2b): when the arrival detection finds THIS
- * pinned version already installed, the landing auto-invokes the same
- * staging `tryNow` performs — a prefilled composer draft for skills, the
- * preselected dispatch modal (or editor fallback) for pipelines — and closes
- * itself via `onAutoNavigate`. Staging only: nothing is ever auto-submitted
- * or auto-run. When the entity is NOT installed, `try` degrades to the
- * normal Install review state, exactly like the default intent.
- */
-
-// Same literal the App Advisor dispatcher broadcasts after skill mutations so
-// the Skills tab refreshes (`dispatcher.ts` keeps its own private copy).
 const SKILLS_CHANGED_EVENT = 'canopy:skills-changed';
 
-/**
- * Shown when a package share resolves but this build cannot install packages.
- * Deliberately not a YAML-only fallback: installing the definition alone would
- * present an incomplete pipeline as a successful install.
- */
 const PACKAGE_UPGRADE_REQUIRED_MESSAGE =
   'This shared workflow includes dependencies that this version cannot install. Update the desktop app to continue.';
 const DEFINITION_ONLY_INSTALLED_STATUS =
@@ -125,17 +98,10 @@ type ResolveFailure = Extract<
   { ok: false }
 >['reason'];
 
-/** Failures a different sign-in may recover, so account changes re-resolve. */
 function recoversWithAccount(reason: ResolveFailure): boolean {
   return reason === 'sign-in-required' || reason === 'not-a-member';
 }
 
-/**
- * Which credential a resolve reads under. A new sign-in, even to the same
- * account, issues a new server key. Manual-key saves instead advance the
- * stored entry's update stamp, so replacing those counts as a change too.
- * `null` when the read is inconclusive and proves nothing about a change.
- */
 function accountIdentity(
   account: CanopyCloudAccountPublicState | null,
 ): string | null {
@@ -150,17 +116,14 @@ export type PublicShareLandingPhase =
   | {
       phase: 'error';
       reason: ResolveFailure;
-      /** The reader's own organization that owns the share (CAN-10112). */
       organization?: { id: string; name: string };
     }
   | { phase: 'ready'; snapshot: PublicShareSnapshot };
 
-/** What an in-place skill update must prove it is replacing (CAN-5307). */
 export interface PublicShareSkillReplacement {
   expectedLocalContentHash: string;
   expectedSourceContentHash: string;
   expectedSourcePackageDigest?: string;
-  /** The copy has edits of the user's, or no install-time hash to tell. */
   locallyEdited: boolean;
 }
 
@@ -169,17 +132,13 @@ export type PublicShareInstalledTarget =
       entity: 'skill';
       sourceId: string;
       skillName: string;
-      /** A receipted copy whose content or package differs from the share. */
       updateAvailable?: boolean;
-      /** Present with `updateAvailable` for a scoped share's copy. */
       replacement?: PublicShareSkillReplacement;
     }
   | {
       entity: 'pipeline';
       pipelineId: string;
-      /** Package digest recorded in the local install ledger, when packaged. */
       packageDigest?: string;
-      /** True when the share was republished with newer packaged content. */
       updateAvailable?: boolean;
     }
   | {
@@ -194,167 +153,61 @@ export type PublicShareInstalledTarget =
   | {
       entity: 'automation';
       activityId: string;
-      /** True when the share was republished with a changed document. */
       updateAvailable?: boolean;
     };
 
-/** What one finished install produced, for the review to land on. */
 export interface PublicShareInstallResult {
   target: PublicShareInstalledTarget;
-  /** The install's terminal status (a partial success), or empty. */
   status: string;
-  /** Something the share carries did not land; the notice warns. */
   partial: boolean;
-  /** A Collection's members and requirements that didn't land (CAN-10026). */
   unavailable: SharedCollectionUnavailableItem[];
 }
 
 export interface PublicShareLanding {
   state: PublicShareLandingPhase;
   snapshot: PublicShareSnapshot | null;
-  /** True while the arrival installed-state detection is running. */
   detecting: boolean;
-  /**
-   * Why the installed copy could not be verified, or `''`. While set, the
-   * review offers neither Install nor Update, only `refresh`.
-   */
   verificationError: string;
-  /**
-   * The review is stale (a conflicting edit, a changed share): only a
-   * `refresh` may continue. Never retried with new hashes automatically.
-   */
   needsRefresh: boolean;
-  /** Re-reads the share and its installed state, as a fresh review. */
   refresh: () => void;
   installed: PublicShareInstalledTarget | null;
-  /**
-   * An agent share may have a local copy that is not the exact reviewed one:
-   * an older revision, an edited copy, an import that lost its link, or one
-   * the installed-copy read failed to rule out; or GitHub skill or plugin refs,
-   * whose install would replace a copy the reader has. Such an install could
-   * replace or duplicate what the reader has, so it waits for the reader's own
-   * click. Always false for every other kind.
-   */
   mayHaveOtherCopy: boolean;
   installing: boolean;
   installError: string;
-  /**
-   * The `installError` already recorded, by main or by the uninstall
-   * confirmation that awaited it, so its banner records nothing; empty when
-   * the failure was not recorded there.
-   */
   recordedInstallError: string;
   uninstalling: boolean;
-  /**
-   * Electron main already recorded the rejection that failed the last
-   * uninstall, so the confirmation that shows it records nothing.
-   */
   uninstallErrorRecorded: boolean;
-  /**
-   * Progress label while a packaged install transfers dependencies
-   * (`Installing 2 of 5 dependencies…`), otherwise empty.
-   */
   installProgress: string;
-  /** Terminal status after an install, e.g. `Installed with 5 dependencies.` */
   installStatus: string;
-  /** What the last Collection install left unavailable, each with why. */
   installUnavailable: SharedCollectionUnavailableItem[];
-  /** Machine-specific setup state for a packaged public Agent. */
   agentReadiness: PipelinePackageReadiness | null;
   agentReadinessLoading: boolean;
-  /**
-   * True while a team or organization agent's snapshot is read for the
-   * review; Install waits for it, since it installs exactly that snapshot.
-   */
   agentReviewLoading: boolean;
-  /** Machine-specific setup state for a packaged public Blueprint. */
   workspaceReadiness: PipelinePackageReadiness | null;
   workspaceReadinessLoading: boolean;
-  /**
-   * Explicit install: local skill import / local pipeline save. Idempotent.
-   * Resolves the installed target, or null when nothing was installed (a
-   * failure, or an automation install opening its review).
-   */
   install: () => Promise<PublicShareInstallResult | null>;
-  /**
-   * Explicit "Try now": stages an example task, ready for the user to
-   * submit — skills prefill a chat composer (new tab in the active worktree,
-   * or the Home composer when none is selected); pipelines open the saved
-   * pipeline's editor, whose Run affordance is one click away (dispatch-modal
-   * prefill lands in the follow-up PR). Never auto-submits.
-   */
   tryNow: (onNavigate?: () => void) => void;
-  /**
-   * **Use in this chat** (CAN-5219): appends an installed skill's invocation
-   * to the captured chat's composer, keeping its draft, and never sends.
-   * `installed` must still be this landing's installed copy and no install
-   * may be running. Reports the TRY_NOW handoff leg only once the composer
-   * accepted the text. Stays callable after the landing closes, so the
-   * installation notice can offer it.
-   */
   insertInChat: (
     installed: PublicShareInstalledTarget,
     target: ShareChatTarget,
   ) => Promise<ShareChatInsertOutcome>;
-  /**
-   * **Turn on in “<chat>”** (CAN-5219): turns an installed plugin on in the
-   * chat the install started from, keeping the chat's other plugins. Enables
-   * the detected installed ref, which may come from another marketplace than
-   * the share. Same guards as `insertInChat`, and never runs alongside it.
-   * Repeatable: a plugin already on stays on. Stays callable after the
-   * landing closes, so the installation notice can offer it.
-   */
   turnOnInChat: (
     installed: PublicShareInstalledTarget,
     target: ShareChatTarget,
   ) => Promise<PluginChatEnableOutcome>;
-  /** Opens the installed entity's management surface (viewer/editor). */
   manage: (onNavigate?: () => void) => void;
-  /** Removes the local installed copy; resolves whether it was removed. */
   uninstall: () => Promise<boolean>;
-  /**
-   * Set when an automation install is under review. Installing an automation
-   * is a rebind — the recipient picks a workspace, a branch, and confirms the
-   * capability package — so it opens the wizard instead of writing anything.
-   */
   installReview: {
     entity: 'automation';
     externalId: string;
     staleActivity?: ScheduledActivity;
   } | null;
-  /**
-   * True while an automation link is on its way into the install review:
-   * the snapshot resolved and either detection is still running or the
-   * review is about to open. The shell shows a loading state instead of the
-   * landing so the preview never flashes before the review.
-   */
   openingInstallReview: boolean;
-  /** Dismiss the review without installing. */
   closeInstallReview: () => void;
-  /** Record a completed wizard install and report the INSTALLED leg. */
   completeInstallReview: (activityId: string) => void;
-  /**
-   * Resolves the same link again after a failure (CAN-5222). A no-op while a
-   * resolve is running, so repeated clicks never overlap.
-   */
   retryResolve: () => void;
-  /**
-   * Recovers `sign-in-required`: opens the sign-in gate when signed out, or
-   * account settings when a connected credential was refused. The landing
-   * re-resolves once the account changes; cancelling leaves it as it was.
-   */
   signIn: () => void;
-  /**
-   * Recovers `not-a-member`: opens account settings, where the reader can sign
-   * out and sign in with another account. Nothing is signed out for them.
-   */
   switchAccount: () => void;
-  /**
-   * Recovers `context-mismatch`: switches the workspace context to the
-   * reader's organization that owns the share (CAN-10112). The applied switch
-   * re-resolves the landing; a refused or no-op switch resolves it again, so
-   * main re-checks the offer against the current organization list.
-   */
   switchOrganization: () => void;
 }
 
@@ -365,33 +218,16 @@ const SKILL_COPY_UNVERIFIED_MESSAGE =
 const AGENT_CHANGED_MESSAGE =
   'This model preset changed while you were reviewing it. Refresh and review it again.';
 
-/**
- * The revision of a shared agent an in-app Install was clicked on: the hash
- * of the definition the page or card showed and, once the page read it, the
- * package it brings: a digest, `null` for none, or absent when the click only
- * had a list summary (unknown, so any package the share brings is unconfirmed).
- */
 export interface InAppAgentRevision {
   readonly contentHash: string;
   readonly packageDigest?: string | null;
 }
 
-/**
- * The revision behind each shared agent's latest in-app Install, by share id.
- * Every in-app agent Install sets or clears its own entry and the review
- * forgets it once it decides, so nothing here outlives the click it describes.
- */
 const inAppAgentRevisions = new Map<
   string,
   { revision: InAppAgentRevision; accountEpoch: number }
 >();
 
-/**
- * Opens the install review for a shared agent's in-app Install. The click
- * confirms only the revision it was made on: the review installs on its own
- * when it resolves to that same revision, and otherwise asks again. Without
- * a known revision (`null`) it always asks.
- */
 export function openInAppAgentInstall(
   link: DeepLinkShareOpenEvent,
   revision: InAppAgentRevision | null,
@@ -400,17 +236,11 @@ export function openInAppAgentInstall(
   else
     inAppAgentRevisions.set(link.externalId, {
       revision,
-      // The click confirms what the account it was made under saw.
       accountEpoch: useWorkspaceContextStore.getState().accountEpoch,
     });
   useNavigationStore.getState().openShareInstall(link, 'in-app');
 }
 
-/**
- * Whether the review resolved to the very revision the in-app click saw, still
- * under the account that clicked: after an account change a resolved share
- * stays and is detected again, and that must be a new explicit Install.
- */
 export function isClickedAgentRevision(
   link: DeepLinkShareOpenEvent,
   snapshot: PublicShareSnapshot,
@@ -425,24 +255,17 @@ export function isClickedAgentRevision(
   const { revision } = clicked;
   return (
     snapshot.contentHash === revision.contentHash &&
-    // `undefined` is an unknown package (a list summary carries none): the
-    // click then confirmed no package at all, so a package the share brings
-    // now was never seen and needs its own explicit Install.
     (snapshot.package?.digest ?? null) === (revision.packageDigest ?? null) &&
-    // Packages with runnable scripts stop on the review for an explicit
-    // Install (docs/capability-packages.md), however the click was made.
     !(snapshot.package?.resources ?? []).some(
       ({ executableFiles }) => (executableFiles?.length ?? 0) > 0,
     )
   );
 }
 
-/** The review decided: the click's revision has nothing left to confirm. */
 export function forgetClickedAgentRevision(link: DeepLinkShareOpenEvent): void {
   inAppAgentRevisions.delete(link.externalId);
 }
 
-/** Detection that must block Install rather than fall back to it. */
 class InstalledStateUnverifiedError extends Error {}
 
 async function detectInstalled(
@@ -457,7 +280,6 @@ async function detectInstalled(
       !sharedSkillReceiptsEnforced())
   )
     throw new InstalledStateUnverifiedError(SKILL_COPY_UNVERIFIED_MESSAGE);
-  // Added shared Bots are found by their provenance from CAN-9527.
   if (snapshot.entity === 'bot') return null;
   if (snapshot.entity === 'automation') {
     const { activities } = await window.api.automations.list();
@@ -485,8 +307,6 @@ async function detectInstalled(
       : null;
   }
   if (snapshot.entity === 'skill' && snapshot.scopedShare === true) {
-    // CAN-5307: a team or organization skill's receipt establishes the
-    // install; its hashes only decide whether an update is available.
     if (sharedSkillReceiptsEnforced()) {
       const lookup = {
         id: snapshot.sourceRemoteId ?? snapshot.externalId,
@@ -517,7 +337,6 @@ async function detectInstalled(
               replacement: {
                 expectedLocalContentHash: found.localContentHash,
                 expectedSourceContentHash: found.sourceContentHash,
-                // Main reads omission as "no package", whatever the mode says.
                 ...(snapshot.package !== undefined
                   ? { expectedSourcePackageDigest: snapshot.package.digest }
                   : {}),
@@ -530,9 +349,6 @@ async function detectInstalled(
   }
   if (snapshot.entity === 'skill') {
     const found = await findInstalledSkillByContentHash(snapshot.contentHash);
-    // Publisher folders need their supporting package, not just an identical
-    // SKILL.md left by an interrupted download. The native catalog joins the
-    // completed package ledger to this context's visible local inventory.
     if (
       found &&
       snapshot.publisher &&
@@ -602,8 +418,6 @@ async function detectInstalled(
     for (const row of index) {
       const collection = await window.collections.loadCollection(row.id);
       const source = collection?.sharedSource;
-      // A Public install pins the snapshot it verified, so a republished share
-      // offers Install again. Scoped imports carry no hash and match by id.
       if (
         collection &&
         source?.remoteId === snapshot.externalId &&
@@ -615,9 +429,6 @@ async function detectInstalled(
     }
     return null;
   }
-  // Package shares are identified by share + YAML hash + package digest
-  // together, so a republished package reads as "update available" rather
-  // than as already installed.
   const found = await findInstalledPipelineByContent(
     snapshot.rawPipeline,
     snapshot.distributionMode === 'package'
@@ -639,12 +450,6 @@ async function detectInstalled(
   };
 }
 
-/**
- * Whether the reader already has a copy that belongs to this agent share,
- * whatever its revision: an older import, one the reader edited, or an import
- * that never recorded the link back. The exact current copy is `installed`;
- * this is every other one.
- */
 async function hasOtherLocalAgentCopy(
   snapshot: Extract<PublicShareSnapshot, { entity: 'agent' }>,
 ): Promise<boolean> {
@@ -657,13 +462,6 @@ async function hasOtherLocalAgentCopy(
   );
 }
 
-/**
- * Whether the agent needs a skill or plugin fetched from GitHub. The import
- * installs every such ref it needs and the installer replaces an installed
- * copy, with the reader's edits and local files, so the check is by kind, not
- * by what is installed. A Codex plugin ref is counted too: its install runs
- * from an external source, not a bundled one.
- */
 function referencesGitHubPackages(
   snapshot: Extract<PublicShareSnapshot, { entity: 'agent' }>,
 ): boolean {
@@ -680,13 +478,6 @@ function referencesGitHubPackages(
   });
 }
 
-/**
- * The installed target and, for an agent, whether a copy other than that
- * target may be here, or whether installing would replace a GitHub skill or
- * plugin the reader may have. A failed agent read rules nothing out: Install stays the person's own
- * click, as it was before the read could fail, and nothing installs unasked
- * over or beside a copy the read could not see.
- */
 async function detectInstalledState(
   snapshot: PublicShareSnapshot,
   audience?: DeepLinkShareOpenEvent['audience'],
@@ -716,12 +507,6 @@ async function detectInstalledState(
   }
 }
 
-/**
- * A pipeline snapshot is packaged when the server explicitly says so. Missing
- * `distributionMode` is legacy definition-only data — never a package whose
- * fields were dropped, because a server that knows the share is packaged
- * answers `426` to an incapable client instead of omitting them.
- */
 function isPackageSnapshot(snapshot: PublicShareSnapshot): snapshot is Extract<
   PublicShareSnapshot,
   { entity: 'pipeline' }
@@ -734,20 +519,8 @@ function isPackageSnapshot(snapshot: PublicShareSnapshot): snapshot is Extract<
 }
 
 export interface PublicShareLandingOptions {
-  /** Local UI destination only; never sent to the share resolver. */
   skillTarget?: InstalledSharedSkillTarget;
-  /**
-   * Report the web handoff funnel (INSTALLED, TRY_NOW). Only a link that came
-   * from the web belongs in that funnel; in-app installs and the Marketplace
-   * skill page leave it off.
-   */
   reportHandoffEvents?: boolean;
-  /**
-   * Shell-close callback for the behavioral `intent=try` auto-stage: invoked
-   * after the auto `tryNow` dispatches its navigation, so the hosting shell
-   * (today's modal) can dismiss itself. Omitting it disables auto-try — the
-   * landing then presents the normal adaptive state for `try` links.
-   */
   onAutoNavigate?: () => void;
 }
 
@@ -799,9 +572,6 @@ export function usePublicShareLanding(
     useState<PipelinePackageReadiness | null>(null);
   const [agentReadinessLoading, setAgentReadinessLoading] = useState(false);
   const [agentReviewLoading, setAgentReviewLoading] = useState(false);
-  // A team or organization agent's Cloud snapshot, read when the review
-  // opens: Install imports exactly what was shown, so a share edited while
-  // the review was open is never installed unseen.
   const reviewedSharedAgentRef = useRef<{
     agentId: string;
     reviewed: Promise<
@@ -817,12 +587,8 @@ export function usePublicShareLanding(
     externalId: string;
     staleActivity?: ScheduledActivity;
   } | null>(null);
-  // CAN-5222: a retry or an account change starts a new attempt for the same
-  // link. Only one runs at a time; a newer attempt discards the older result.
   const [resolveAttempt, setResolveAttempt] = useState(0);
   const resolvingRef = useRef(true);
-  // Set once an attempt fails in a way another sign-in may fix, and kept until
-  // one succeeds or reaches a failure account changes cannot recover.
   const [watchingAccount, setWatchingAccount] = useState(false);
   const mountedRef = useRef(true);
   useEffect(() => {
@@ -841,9 +607,7 @@ export function usePublicShareLanding(
         void window.api
           .deepLinkReportHandoffEvent(event)
           .catch(() => undefined);
-      } catch {
-        // Reporting never changes the outcome of installation or staging.
-      }
+      } catch {}
     },
     [reportHandoffEvents],
   );
@@ -856,8 +620,6 @@ export function usePublicShareLanding(
         ? { automationSource: link.automationSource }
         : {}),
       ...(link.audience !== undefined ? { audience: link.audience } : {}),
-      // Forward the pin the recipient reviewed on the web page verbatim so
-      // the server can answer 409 rather than hand back different content.
       ...(link.packageVersion !== undefined
         ? { packageVersion: link.packageVersion }
         : {}),
@@ -901,8 +663,6 @@ export function usePublicShareLanding(
       link.expectedAutomationContentHash,
     ],
   );
-  // Each link owns its recovery lifetime, including saved gate callbacks and
-  // asynchronous account reads. A newer event supersedes older account reads.
   const skillTargetSourceId = options?.skillTarget?.sourceId;
   const skillTargetName = options?.skillTarget?.skillName;
   const recovery = useMemo(
@@ -956,7 +716,6 @@ export function usePublicShareLanding(
     setState({ phase: 'loading' });
     setInstalled(null);
     setMayHaveOtherCopy(false);
-    // This resolve owns detection now; an older one may have stopped mid-way.
     setDetecting(false);
     setVerificationError('');
     setNeedsRefresh(false);
@@ -1004,7 +763,6 @@ export function usePublicShareLanding(
             .then((review) => review.agent);
           reviewedSharedAgentRef.current = { agentId, reviewed };
           setAgentReviewLoading(true);
-          // Install awaits it; a failed read surfaces there, not here.
           void reviewed
             .catch(() => undefined)
             .finally(() => {
@@ -1090,9 +848,6 @@ export function usePublicShareLanding(
               });
           }
         }
-        // Arrival installed-state detection: flips the primary action to
-        // "Try now" when this exact pinned content is already installed. A
-        // context switch meanwhile detects again and owns the answer.
         const detection = reviewGenerationRef.current;
         const isCurrentDetection = (): boolean =>
           isCurrent() && detection === reviewGenerationRef.current;
@@ -1135,15 +890,6 @@ export function usePublicShareLanding(
   const snapshotRef = useRef(snapshot);
   snapshotRef.current = snapshot;
 
-  // A context switch made elsewhere keeps the reviewed share open, and main
-  // refuses an install the new context does not allow (CAN-2962). Only the
-  // installed state depends on the context, so only it is read again
-  // (CAN-5307). A running install or uninstall keeps its own result, since
-  // main checked it against the context it ran in, and the read waits until
-  // it settles. The agent review and package readiness stay as reviewed:
-  // main checks the context again when the install runs. A share still
-  // resolving, or one that failed, has no review to keep, so it resolves
-  // again in the new context.
   const detectedContextRef = useRef(contextGeneration);
   const contextDetectPendingRef = useRef(false);
   const contextDetectDeferredRef = useRef(false);
@@ -1158,7 +904,6 @@ export function usePublicShareLanding(
       return;
     }
     contextDetectPendingRef.current = false;
-    // A deferred read keeps what the settled operation reported.
     const deferred = contextDetectDeferredRef.current;
     contextDetectDeferredRef.current = false;
     reviewGenerationRef.current += 1;
@@ -1168,9 +913,6 @@ export function usePublicShareLanding(
       setResolveAttempt((attempt) => attempt + 1);
       return;
     }
-    // Fenced by the review generation, not by this effect's lifetime: an
-    // install or uninstall settling re-runs the effect without replacing
-    // this read.
     const generation = reviewGenerationRef.current;
     const isCurrent = (): boolean =>
       recovery.active && generation === reviewGenerationRef.current;
@@ -1206,10 +948,6 @@ export function usePublicShareLanding(
     setResolveAttempt((attempt) => attempt + 1);
   }, []);
 
-  // Sign-in completion and the account-changed event both report the same
-  // change, so a resolve restarts only when the credential actually differs
-  // from the one the latest attempt used. A change during a running resolve
-  // restarts it, discarding the result read under the old account.
   const reresolveIfAccountChanged = useCallback(
     (event?: Event): void => {
       if (!recovery.active || !recovery.watching) return;
@@ -1281,8 +1019,6 @@ export function usePublicShareLanding(
       .catch((): null => null)
       .then((account): void => {
         if (!mountedRef.current || !recovery.active) return;
-        // The connect gate resumes at once for a connected account, so a
-        // refused credential needs account settings to sign in again.
         if (isConnectedNonGuest(account)) {
           openCloudAccountSettings();
           return;
@@ -1300,7 +1036,6 @@ export function usePublicShareLanding(
     if (recovery.active) openCloudAccountSettings();
   }, [recovery]);
 
-  // Per link: a switch that never settled must not block the next link.
   const switchingOrganizationRef = useRef(false);
   useEffect(() => {
     switchingOrganizationRef.current = false;
@@ -1323,15 +1058,10 @@ export function usePublicShareLanding(
         organizationId: offeredOrganizationId,
       })
       .catch((error: unknown): void => {
-        // Main refused or the switch went stale: recorded, and the resolve
-        // below re-checks the offer against main's current list.
         reportClientAppError(error);
       })
       .finally((): void => {
         switchingOrganizationRef.current = false;
-        // Main broadcasts an applied switch before it answers, and the
-        // context effect re-resolves a failed landing on that broadcast. Only
-        // a switch that applied nothing needs this read.
         if (
           recovery.active &&
           useWorkspaceContextStore.getState().appliedGeneration === generation
@@ -1340,8 +1070,6 @@ export function usePublicShareLanding(
       });
   }, [offeredOrganizationId, recovery, retryResolve]);
 
-  // Packaged installs stream per-dependency transfer progress; the label is
-  // cleared the moment the operation settles.
   useEffect(() => {
     const subscribe = window.pipelines.onPackageProgress?.bind(
       window.pipelines,
@@ -1365,15 +1093,10 @@ export function usePublicShareLanding(
         useWorkspaceContextStore.getState().accountEpoch !== accountEpoch;
       if (verificationError !== '' || needsRefresh) return null;
       if (snapshot.entity === 'bot') {
-        // Adding a shared Bot lands with CAN-9527.
         setInstallError("Shared Bots can't be added in this version yet.");
         return null;
       }
       if (snapshot.entity === 'automation') {
-        // A rebind, not a write: the wizard owns workspace selection, branch
-        // confirmation, and the capability-package review. INSTALLED is
-        // reported from `completeInstallReview`, once something actually
-        // exists locally.
         setInstallError('');
         setRecordedInstallError('');
         const installedAutomation = installedRef.current;
@@ -1406,8 +1129,6 @@ export function usePublicShareLanding(
       }
       installInFlightRef.current = true;
       setInstalling(true);
-      // The target this install produced; every success path records it here,
-      // and the review lands on it.
       let landed: PublicShareInstalledTarget | null = null;
       let landedStatus = '';
       let landedPartial = false;
@@ -1425,10 +1146,6 @@ export function usePublicShareLanding(
       setRecordedInstallError('');
       setInstallUnavailable([]);
       const reconcileFailedPackageValidation = async (): Promise<void> => {
-        // Exact-package validation can detach a stale ledger record before a
-        // later download fails. Preserve a republished share's older target only
-        // when main-process readiness has validated its exact YAML bytes/cache
-        // and the same provenance record still exists.
         const current = installedRef.current;
         let validated: PublicShareInstalledTarget | null = null;
         if (
@@ -1456,9 +1173,7 @@ export function usePublicShareLanding(
             ) {
               validated = current;
             }
-          } catch {
-            // Failed validation is not evidence that stale actions are safe.
-          }
+          } catch {}
         }
         setInstalled(validated);
         setInstallStatus('');
@@ -1469,10 +1184,6 @@ export function usePublicShareLanding(
             snapshot.ref,
           );
           succeed(target);
-          // Say whether Install ran or found the plugin already in place
-          // (CAN-5017); without a marketplace to name, keep `Installed.`. A
-          // skill-typed ref installs a skill, which keeps its own status. The
-          // modal matches these exact strings to replay-block the origin.
           if (target.entity === 'plugin' && snapshot.marketplaceOrigin !== '') {
             reportStatus(
               outcome === 'installed'
@@ -1518,8 +1229,6 @@ export function usePublicShareLanding(
               : {}),
           };
           let saved: CollectionConfig;
-          // Unmet environment requirements are unavailable too. Packaged
-          // plugin parts are not: their plugins install as members below.
           let packageInstall:
             | InstallCollectionCapabilityPackageResult
             | undefined;
@@ -1541,7 +1250,6 @@ export function usePublicShareLanding(
             saved = installedPackage.collection;
             packageInstall = installedPackage;
           } else {
-            // Commit the authorized definition before any independent member writes.
             saved = await window.collections.saveCollection({
               name: verified.collection.name,
               description: verified.collection.description,
@@ -1551,14 +1259,10 @@ export function usePublicShareLanding(
               sharedSource: source,
             });
           }
-          // The collection is committed. Members retain the existing best-effort
-          // semantics; a linking failure does not undo an installed collection.
           let failures: SharedCollectionMemberFailure[] | undefined;
           try {
             const resolved = await resolveSharedCollectionImport({
               collection: verified.collection,
-              // A Public collection pins its custom skills in its own snapshot,
-              // so main verifies each one against that snapshot.
               customSkills: verified.customSkills.map((skill) => ({
                 ...skill,
                 fromPublicShare,
@@ -1585,11 +1289,7 @@ export function usePublicShareLanding(
               skills: Array.from(skills.values()),
               plugins: resolved.plugins,
             });
-            // Only a Collection that links its members lists their failures;
-            // a failed re-save lists every member.
             failures = resolved.failures;
-            // A member main already recorded is linked to this session, not
-            // recorded again.
             for (const failure of resolved.failures) {
               if (failure.error === undefined) continue;
               if (recordedErrorOf(failure.error))
@@ -1602,9 +1302,7 @@ export function usePublicShareLanding(
                   error: failure.error,
                 });
             }
-          } catch {
-            // Every member is listed below.
-          }
+          } catch {}
           const summary = summarizeSharedCollectionInstall({
             items: verified.collection.items,
             ...(failures ? { failures } : {}),
@@ -1644,9 +1342,6 @@ export function usePublicShareLanding(
             entity: 'workspace',
             projectId: created.project.id,
           });
-          // Refs the resolver could not map (an unavailable marketplace, a
-          // curated capability this install does not carry) are reported, never
-          // fatal — the workspace still lands with everything that did resolve.
           reportStatus(
             created.unresolvedRefs.length > 0
               ? formatUnresolvedCapabilitiesNotice(
@@ -1664,10 +1359,6 @@ export function usePublicShareLanding(
         } else if (snapshot.entity === 'agent') {
           let imported: Awaited<ReturnType<typeof window.agents.importPublic>>;
           if (snapshot.sourceRemoteId) {
-            // A team or organization agent installs the exact Cloud snapshot
-            // read when the review opened, so a share edited in between is
-            // refused rather than installed unseen. A failed read is retried
-            // here, since a retry is a fresh review of the share.
             const agentId = snapshot.sourceRemoteId;
             const pending = reviewedSharedAgentRef.current;
             reviewedSharedAgentRef.current = null;
@@ -1678,10 +1369,6 @@ export function usePublicShareLanding(
                       (await window.agents.inspectImport(agentId)).agent,
                   )
                 : (await window.agents.inspectImport(agentId)).agent;
-            // The review card and the package readiness describe the
-            // resolved snapshot. A share republished before this read is a
-            // different revision from the one reviewed: only a refresh, and a
-            // new look at it, may continue.
             if (
               reviewedAgent.contentHash !== snapshot.contentHash ||
               reviewedAgent.package?.digest !== snapshot.package?.digest
@@ -1729,7 +1416,6 @@ export function usePublicShareLanding(
             current.updateAvailable === true &&
             replacement === undefined
           ) {
-            // Never continue as Install over a stale copy: that duplicates it.
             setNeedsRefresh(true);
             setInstallError(SKILL_COPY_UNVERIFIED_MESSAGE);
             return null;
@@ -1742,12 +1428,6 @@ export function usePublicShareLanding(
             name: snapshot.name,
             rawSkill: snapshot.rawSkill,
             contentHash: snapshot.contentHash,
-            // A public share's package hangs off the SHARE, so the install
-            // reads it through the public endpoints keyed by the share's
-            // external id. A team or organization skill resolved through the
-            // scoped fallback has no public share: its package hangs off the
-            // skill (whose id is this same external id), and the public
-            // endpoints 404 for it.
             id: link.externalId,
             fromPublicShare: snapshot.scopedShare !== true,
             ...(snapshot.distributionMode !== undefined
@@ -1774,8 +1454,6 @@ export function usePublicShareLanding(
                 }
               : {}),
           });
-          // The write is durable, but its result belongs only to the review
-          // that initiated it. Events still notify other installed surfaces.
           if (reviewGeneration !== reviewGenerationRef.current) {
             window.dispatchEvent(new Event(SKILLS_CHANGED_EVENT));
             return null;
@@ -1790,8 +1468,6 @@ export function usePublicShareLanding(
             window.dispatchEvent(new Event(SKILLS_CHANGED_EVENT));
             return null;
           }
-          // Reload actual receipt/package state. A failed check does not undo
-          // durable bytes, nor prove the package/subscription is current.
           let landedSkill: PublicShareInstalledTarget = {
             entity: 'skill',
             sourceId: CUSTOM_SKILL_SOURCE_ID,
@@ -1842,10 +1518,6 @@ export function usePublicShareLanding(
             audience: link.audience,
           });
         } else if (isPackageSnapshot(snapshot)) {
-          // Package installs are all-or-nothing and run entirely in the main
-          // process: download + verify every blob against the pinned digest
-          // BEFORE any local write. A build without the package installer must
-          // say so rather than quietly saving the YAML alone.
           const installPackageShare =
             window.pipelines.installPackageShare?.bind(window.pipelines);
           if (!installPackageShare || !snapshot.package) {
@@ -1963,8 +1635,6 @@ export function usePublicShareLanding(
             ? sharedSkillWriteFailureCode(error)
             : null;
         if (skillFailure !== null) {
-          // A conflict means what was reviewed is no longer what would be
-          // written. The review is refreshed, not retried with new hashes.
           setNeedsRefresh(true);
           setInstallError(extractIpcErrorMessage(error));
         } else {
@@ -1972,15 +1642,9 @@ export function usePublicShareLanding(
             error instanceof Error
               ? error.message
               : 'Failed to install this share.';
-          // A refusal main sent with its code reads as its own sentence,
-          // without the transport text (CAN-10090). The preload API's
-          // rejection crosses the bridge without main's shape, so look it up;
-          // a failed lookup keeps the caught value.
           const message =
             shareInstallRefusalMessage(resolveClientAppError(error)) ??
             (snapshot.entity === 'agent' ? modelPresetErrorMessage(raw) : raw);
-          // Main recorded it; the banner records nothing but links it to this
-          // session.
           linkRecordedError(error, 'public-share-install');
           setRecordedInstallError(
             recordedErrorOf(error) !== undefined ? message : '',
@@ -2011,11 +1675,6 @@ export function usePublicShareLanding(
       recovery,
     ]);
 
-  // CAN-3651: an automation link opens straight into the install review,
-  // whatever its intent. The review is the inspectable preview (schedule,
-  // bindings, packages, and file paths) and its single explicit click
-  // installs and enables the copy, so the landing would only add a click.
-  // A copy that is already installed and current stays on the landing.
   const [autoReview, setAutoReview] = useState<'idle' | 'opening' | 'settled'>(
     'idle',
   );
@@ -2068,8 +1727,6 @@ export function usePublicShareLanding(
         audience: link.audience,
       });
       if (installed.entity === 'automation') {
-        // An automation has no prompt to stage, so `try` degrades to opening
-        // the installed copy in its editor.
         useNavigationStore
           .getState()
           .openAutomationEdit({ activityId: installed.activityId });
@@ -2079,20 +1736,15 @@ export function usePublicShareLanding(
           entryId: installed.entryId,
         });
       } else if (installed.entity === 'agent') {
-        // An agent has no prompt to stage, so `try` opens its editor.
         useNavigationStore
           .getState()
           .openAgentReveal({ agentId: installed.agentId, mode: 'edit' });
       } else if (installed.entity === 'workspace') {
-        // A workspace has no example task to stage, so `try` degrades to
-        // opening the copy, in the context that owns it (CAN-9810).
         openInstalledResult(installed);
       } else if (installed.entity === 'collection') {
         useNavigationStore.getState().navigate('plugins');
       } else if (installed.entity === 'skill') {
         if (snapshot.entity !== 'skill') return;
-        // Stage a prefilled NEW chat tab in the active worktree (or the Home
-        // composer when none is selected) — draft only, the user sends.
         stageSkillStarterPrompt(
           buildSkillStarterPrompt({
             name: snapshot.name,
@@ -2101,10 +1753,6 @@ export function usePublicShareLanding(
           }),
         );
       } else {
-        // Pipelines: with a worktree selected, stage the dispatch modal with
-        // this pipeline preselected (Run stays an explicit click inside the
-        // modal). Without a worktree there is no dispatch context, so fall
-        // back to the saved pipeline's editor and its Run affordance.
         const worktree = useChatStore.getState().selectedWorktree;
         if (worktree) {
           useNavigationStore.getState().openPipelineDispatch({
@@ -2147,8 +1795,6 @@ export function usePublicShareLanding(
         if (state.pendingShareInstall !== pending) current = false;
       });
       try {
-        // The offer outlives the review: its cached target alone cannot prove
-        // the installed folder/package still exists or has the reviewed content.
         const found = await detectInstalled(
           snapshot,
           link.audience,
@@ -2190,8 +1836,6 @@ export function usePublicShareLanding(
       target: PublicShareInstalledTarget,
       chat: ShareChatTarget,
     ): Promise<PluginChatEnableOutcome> => {
-      // A plugin share whose ref is a skill installs as a skill and keeps
-      // the skill path.
       if (
         target.entity !== 'plugin' ||
         snapshot?.entity !== 'plugin' ||
@@ -2210,8 +1854,6 @@ export function usePublicShareLanding(
         if (state.pendingShareInstall !== pending) current = false;
       });
       try {
-        // The offer outlives the review: re-detect that the plugin is still
-        // installed under the same ref before turning it on.
         const found = await detectInstalled(
           snapshot,
           link.audience,
@@ -2223,8 +1865,6 @@ export function usePublicShareLanding(
           useNavigationStore.getState().pendingShareInstall !== pending
         )
           return 'stale';
-        // The chat is still open but the plugin is no longer installed under
-        // this ref, so "no longer open" would be wrong.
         if (
           found?.entity !== 'plugin' ||
           found.marketplaceId !== target.marketplaceId ||
@@ -2253,14 +1893,6 @@ export function usePublicShareLanding(
     [snapshot, link.externalId, link.audience, reportHandoff, recovery],
   );
 
-  // Behavioral `intent=try` (PR2b): once `installed` is known — from the
-  // arrival detection, or right after an explicit Install on a try-intent
-  // arrival (deliberate: the link promised "lands ready to stage", so the
-  // staging continues after the one required click) — auto-invoke the same
-  // staging `tryNow` performs and dismiss the shell. At most once per link
-  // arrival; requires a shell-provided onAutoNavigate; a not-installed
-  // arrival stays on the normal Install review state. Staging only — nothing
-  // auto-submits.
   const autoTriedRef = useRef(false);
   useEffect(() => {
     autoTriedRef.current = false;
@@ -2310,8 +1942,6 @@ export function usePublicShareLanding(
           mode: 'highlight',
         });
       } else if (installed.entity === 'workspace') {
-        // Opens in the copy's owning context (CAN-9810). The reveal runs on
-        // its own; the review below still dismisses synchronously.
         openInstalledResult(installed);
       } else if (installed.entity === 'collection') {
         navigation.navigate('plugins');
@@ -2344,13 +1974,7 @@ export function usePublicShareLanding(
     ) {
       return false;
     }
-    // Marketplace plugin removal is intentionally owned by the Plugins page:
-    // removing a marketplace can affect multiple plugins. The landing offers
-    // Manage instead of an unsafe one-click uninstall for plugin targets.
     if (installed.entity === 'plugin') return false;
-    // A workspace is user data once it exists — chats, notes, and attachments
-    // can already live in it — so removal stays in the sidebar's own delete
-    // flow rather than behind a one-click Uninstall on a share landing.
     if (installed.entity === 'workspace') return false;
     const reviewGeneration = reviewGenerationRef.current;
     uninstallInFlightRef.current = true;
@@ -2358,8 +1982,6 @@ export function usePublicShareLanding(
     setInstallError('');
     setRecordedInstallError('');
     setUninstallErrorRecorded(false);
-    // The uninstall confirmation awaiting this shows and records its own
-    // failure, so the landing's banner records none of these.
     const fail = (message: string): false => {
       setRecordedInstallError(message);
       setInstallError(message);
@@ -2375,10 +1997,6 @@ export function usePublicShareLanding(
           return fail(result.error ?? 'Failed to uninstall the skill.');
         window.dispatchEvent(new Event(SKILLS_CHANGED_EVENT));
       } else if (installed.entity === 'automation') {
-        // Explicit branch: without it the `else` below falls through to
-        // `window.pipelines.delete` with an activity id. Uninstall removes
-        // the whole workflow, every schedule included (CAN-6065); on a record
-        // that isn't a workflow schedule it removes just that record.
         const result = await window.api.automations.delete({
           id: installed.activityId,
           workflow: true,
@@ -2415,8 +2033,6 @@ export function usePublicShareLanding(
         snapshot.scopedShare === true &&
         sharedSkillReceiptsEnforced()
       ) {
-        // Deliberately removing the requested copy returns this review to
-        // its source overview. An unexpected disappearance never clears it.
         if (
           installed.entity === 'skill' &&
           recovery.skillTarget?.sourceId === installed.sourceId &&

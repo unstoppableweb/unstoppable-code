@@ -30,7 +30,6 @@ interface LinuxFileIdentity {
   readonly ino: bigint;
 }
 
-/** Test seam only: installed observation always uses the real /proc mount. */
 export interface LinuxColdIO {
   readonly pin: (
     path: string,
@@ -43,7 +42,6 @@ export interface LinuxColdIO {
 }
 const nativeIO: LinuxColdIO = {
   pin: async (file) => {
-    // Linux O_PATH pins the object without opening its contents or a device driver.
     const handle = await open(file, 0x200000);
     try {
       const identity = await handle.stat({ bigint: true });
@@ -53,7 +51,6 @@ const nativeIO: LinuxColdIO = {
         rows.length === 1
           ? /^mnt_id:\s+(0|[1-9]\d*)$/.exec(rows[0] ?? '')?.[1]
           : undefined;
-      // Internal mounts may report mount 0; only device-disjoint references bypass mountinfo.
       if (mountId === undefined)
         throw new Error('Incomplete proc reference mount identity');
       return { dev: identity.dev, ino: identity.ino, mountId };
@@ -78,7 +75,6 @@ const nativeIO: LinuxColdIO = {
     const names: string[] = [];
     const directory = await opendir(path);
     for await (const entry of directory) {
-      // Replacement characters cannot establish lossless filename evidence.
       if (entry.name.includes('\ufffd') || names.length >= 100_000)
         throw new Error('Incomplete proc or installation directory');
       names.push(entry.name);
@@ -223,7 +219,6 @@ async function classifyChurn(
   thread?: string,
 ): Promise<unknown> {
   if (!churnCandidate(cause)) return cause;
-  // Seal failed lifecycle checks: a later catch or diagnostic exit cannot forgive evidence.
   const refusal = new LinuxColdProcessEvidenceError(cause);
   const churn = (): Error =>
     new LinuxColdProcessChurnError(inspectionFailure(cause), cause);
@@ -241,7 +236,6 @@ async function classifyChurn(
         await io.identity(thread);
       } catch (error) {
         if (!hasCode(error, 'ENOENT')) return refusal;
-        // A missing target path is not churn: prove the task gone and its process still live.
         try {
           await io.identity(`/proc/${pid}`);
         } catch (error) {
@@ -252,9 +246,7 @@ async function classifyChurn(
           return churn();
       }
     }
-  } catch {
-    // An unreadable recheck cannot establish that the inspected instance disappeared.
-  }
+  } catch {}
   return refusal;
 }
 
@@ -273,7 +265,6 @@ export class LinuxColdInspectionError extends Error {
   readonly failure: unknown;
   constructor(
     refusals: readonly LinuxColdRefusal[],
-    /** Diagnostic classifications only; never a complete cold snapshot. */
     readonly classifiedProcesses: readonly NativeColdProcess[] = [],
   ) {
     const sorted = [...refusals].sort(
@@ -307,7 +298,6 @@ export class LinuxColdInspectionError extends Error {
 }
 
 function inspectionFailure(cause: unknown): string {
-  // Native errors can cross the Jest/VM realm without instanceof Error identity.
   if (typeof cause === 'object' && cause !== null) {
     if ('message' in cause && typeof cause.message === 'string')
       return cause.message;
@@ -336,7 +326,6 @@ async function diagnosed<T>(
         ? evidence.path
         : '';
     const match = /^\/proc\/([1-9]\d*)\//.exec(failedPath);
-    // A referenced pathname may belong to another PID, not the process being inspected.
     const pid =
       cause instanceof LinuxColdCensusError
         ? null
@@ -358,26 +347,19 @@ async function diagnosed<T>(
         const end = stat.lastIndexOf(')');
         if (stat.startsWith(`${pid} (`) && end > 0)
           comm = stat.slice(stat.indexOf('(') + 1, end);
-      } catch {
-        /* Racy or restricted diagnostics never establish absence. */
-      }
+      } catch {}
       try {
         const status = await io.text(`/proc/${pid}/status`);
         uids = principal(status);
         const value = /^Dumpable:\s+([012])\s*$/m.exec(status)?.[1];
-        // Modern kernels no longer expose Dumpable in /proc/<pid>/status.
         dumpable =
           value === '0' || value === '1' || value === '2'
             ? value
             : 'not-exported';
-      } catch {
-        /* Preserve the original refusal if diagnostic status is unavailable. */
-      }
+      } catch {}
       try {
         cgroup = await io.text(`/proc/${pid}/cgroup`);
-      } catch {
-        /* Cgroup diagnostics cannot make a restricted process inspectable. */
-      }
+      } catch {}
     }
     throw new LinuxColdInspectionError([
       {
@@ -646,7 +628,6 @@ function mappedFiles(text: string): readonly {
         throw new Error(
           `Unrecognized proc mapping (inode=${match[3]}, first=${name.charCodeAt(0)}, length=${name.length})`,
         );
-      // Escaped maps names are ambiguous with literal backslashes; mapping refuses them.
       return [
         {
           file: name,
@@ -725,13 +706,11 @@ async function observeRootBoundThread(
   ): Promise<void> {
     const [start = '', end = ''] = rawAddress.split('-');
     const address = `${BigInt(`0x${start}`).toString(16)}-${BigInt(`0x${end}`).toString(16)}`;
-    // map_files exists only at process level, including for non-main threads.
     const referencePath = `${directory}/map_files/${address}`;
     let pinned: Awaited<ReturnType<LinuxColdIO['pin']>>;
     try {
       pinned = await io.pin(referencePath);
     } catch (cause) {
-      // map_files following needs capabilities even for dumpable same-user processes.
       if (!deleted || (!hasCode(cause, 'EPERM') && !hasCode(cause, 'EACCES')))
         throw cause;
       function refuse(reason: string): never {
@@ -742,7 +721,6 @@ async function observeRootBoundThread(
       }
       if (mounts !== hostMounts)
         refuse('process and observer mount tables differ');
-      // A detached mount can hide its original path, but any still-linked target alias is in the census.
       if (membership.mapping(device, inode))
         refuse('superblock/inode collides with the affected-tree census');
       let candidates: readonly LinuxColdPathIdentity[];
@@ -783,7 +761,6 @@ async function observeRootBoundThread(
     const identity = await io.pin(name);
     references.set(name, { target, identity });
     affected ||= membership.object(identity);
-    // Internal shmem has no filesystem pathname; a disjoint device cannot belong to the target trees.
     if (
       target.startsWith('/memfd:') &&
       target.endsWith(' (deleted)') &&
@@ -791,10 +768,7 @@ async function observeRootBoundThread(
     )
       return target;
     const file = absolute(target);
-    // A deleted dentry has no pathname stat; its live proc reference and mount coordinates remain evidence.
-    // Snap children can inherit descriptors from host mounts absent in their new namespace.
     const inherited = !mapper.hasMount(identity.mountId);
-    // Unlisted internal/private mounts need no pathname when their device is disjoint.
     if (
       inherited &&
       !hostMapper.hasMount(identity.mountId) &&
@@ -855,13 +829,11 @@ async function observeRootBoundThread(
         !(file.startsWith('[') && file.endsWith(']'))
       )
         throw new Error('Unrecognized proc mapping');
-      // Pathless collisions remain ambiguous; btrfs superblock/inode is not a file identity.
       affected ||= membership.mapping(device, inode);
       continue;
     }
     const name = absolute(file);
     if (file.endsWith(' (deleted)')) {
-      // Disjoint superblocks cannot hold target objects, including anonymous shmem.
       if (!membership.mappingDevice(device)) continue;
       await mappingReference(
         name,
@@ -875,7 +847,6 @@ async function observeRootBoundThread(
       try {
         current = await io.identity(`${thread}/root${name}`);
       } catch (error) {
-        // Internal mappings can lack a pathname without carrying a deleted suffix.
         if (hasCode(error, 'ENOENT') && !membership.mappingDevice(device))
           continue;
         throw error;
@@ -892,7 +863,6 @@ async function observeRootBoundThread(
       );
       const coordinateAffected = candidates.some(membership.coordinate);
       affected ||= objectAffected || coordinateAffected;
-      // Btrfs pathname stat can name a covering subvolume with the same inode.
       if (
         !objectAffected &&
         !coordinateAffected &&
@@ -1082,7 +1052,6 @@ async function observeProcess(
             await assertPathIdentity(io, `${thread}/fd/${fd}`, target);
           }
         }
-        // ELF segments repeat a pathname; validate every receipt against one stat per thread.
         const mappedIdentities = new Map<string, LinuxFileIdentity>();
         for (const mapped of mappedFiles(await io.text(`${thread}/maps`))) {
           addPath(mapped.file);
@@ -1091,7 +1060,6 @@ async function observeProcess(
             current = await io.identity(mapped.file);
             mappedIdentities.set(mapped.file, current);
           }
-          // maps/mountinfo use superblock devices; btrfs stat uses subvolume devices.
           if (current.ino !== mapped.inode)
             throw new Error(
               `Linux mapping no longer names the observed object: path=${JSON.stringify(mapped.file)}`,
@@ -1146,7 +1114,6 @@ async function observeProcess(
       try {
         await recheckNamespace();
       } catch (scopeError) {
-        // Scope diagnostics must not turn non-churn evidence into retryable churn.
         if (membership && !processChurn(failure) && churnCandidate(scopeError))
           throw failure;
         throw scopeError;
@@ -1203,7 +1170,6 @@ async function observeProcess(
   };
 }
 
-/** Target observation for native qualification, not complete cold admission. */
 export async function observeLinuxColdProcess(
   pid: number,
   io?: LinuxColdIO,
@@ -1256,7 +1222,6 @@ interface LinuxColdSnapshotOptions {
   readonly roots?: readonly string[];
 }
 
-/** q-46(c): bounded fresh snapshots for churn; live unreadable processes still refuse. */
 export async function observeLinuxColdProcesses(
   options: LinuxColdSnapshotOptions = {},
 ): Promise<readonly NativeColdProcess[]> {
@@ -1358,7 +1323,6 @@ async function observeLinuxColdProcessSnapshot(
         } catch (error) {
           if (!(error instanceof LinuxColdInspectionError)) throw error;
           for (const row of error.refusals) {
-            // A global /proc refusal and a target-census refusal both have no PID.
             if (row.cause instanceof LinuxColdCensusError) {
               censusRefusals.push(row);
               continue;
@@ -1397,7 +1361,6 @@ async function observeLinuxColdProcessSnapshot(
           const observedUid = principal(await io.text(`/proc/${pid}/status`));
           principals.set(pid, observedUid.join(':'));
           if (!isSameUserProcess(observedUid, uid)) return;
-          // File access follows fsuid, even when euid differs (q-49 B).
           if (observedUid[3] !== uid) {
             const identity = parseStat(
               await io.text(`/proc/${pid}/stat`),
@@ -1437,7 +1400,6 @@ async function observeLinuxColdProcessSnapshot(
           }
         }, pid);
       }
-      // Resolve children after all managers, independent of PID enumeration order.
       for (const { pid, cause } of denied) {
         await collect(async () => {
           const pam = await userManagerPam(pid, uid, boot, io, managers);
@@ -1453,7 +1415,6 @@ async function observeLinuxColdProcessSnapshot(
             );
         }, pid);
       }
-      // Recheck identity even for early rows: a reused PID is never a cold result.
       for (const row of rows) {
         if (row.scope === 'exited') continue;
         await collect(async () => {
@@ -1467,7 +1428,6 @@ async function observeLinuxColdProcessSnapshot(
                 row.linuxExecutableRoot,
               );
             } catch (cause) {
-              // Only this task's projected directory can use its lifecycle evidence.
               throw await classifyChurn(
                 io,
                 row.pid,

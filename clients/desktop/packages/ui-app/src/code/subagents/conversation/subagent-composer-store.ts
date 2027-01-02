@@ -1,5 +1,6 @@
 'use client';
 
+import { SUBAGENT_QUEUE_HELD_BY_STOP_LABEL } from '@canopy/ui-shared';
 import { create } from 'zustand';
 
 export type SubagentQueuedDraftState =
@@ -9,38 +10,30 @@ export type SubagentQueuedDraftState =
   | 'awaiting-settle'
   | 'failed';
 
-/** One user message waiting for or being delivered to a managed subagent. */
 export interface SubagentQueuedDraft {
   readonly id: string;
   readonly text: string;
   readonly state: SubagentQueuedDraftState;
   readonly error?: string;
-  /** The host's raw reason for `error`, offered through Copy details. */
   readonly errorDetails?: string;
   readonly retryOnStatusChange?: boolean;
   readonly retryOperation?: 'follow_up' | 'steer' | 'interrupt';
-  /** An accepted steer awaiting its delivery outcome on the delegate. */
   readonly deliveryOperationId?: string;
-  /** The delegate's control before the steer, which does not supersede it. */
   readonly deliveryBaselineOperationId?: string;
+  readonly heldByStop?: boolean;
 }
 
-/** The module-lifetime draft state for one root-chat/subagent pair. */
 export interface SubagentComposerDraftState {
   readonly input: string;
   readonly recipientId: string | null;
   readonly queue: readonly SubagentQueuedDraft[];
   readonly inFlight: boolean;
   readonly error: string | null;
-  /** The host's raw reason for `error`, offered through Copy details. */
   readonly errorDetails: string | null;
-  /**
-   * Do not send the next queued follow-up until the accepted run is seen,
-   * live or already settled in a later run generation.
-   */
   readonly waitForLiveAfterFollowUp: boolean;
-  /** The latest run generation when the waited-on follow-up was sent. */
   readonly followUpFromRunGeneration: number | null;
+  readonly followUpOperationId: string | null;
+  readonly stoppedInFlight: boolean;
 }
 
 interface SubagentComposerStoreState {
@@ -66,7 +59,9 @@ interface SubagentComposerStoreState {
     key: string,
     wait: boolean,
     fromRunGeneration?: number,
+    operationId?: string,
   ) => void;
+  holdForStop: (rootChatId: string, subagentIds?: readonly string[]) => void;
   forgetRootChat: (rootChatId: string) => void;
 }
 
@@ -79,16 +74,45 @@ const EMPTY_DRAFT: SubagentComposerDraftState = {
   errorDetails: null,
   waitForLiveAfterFollowUp: false,
   followUpFromRunGeneration: null,
+  followUpOperationId: null,
+  stoppedInFlight: false,
 };
 
 let draftSequence = 0;
 
-/** Stable in-memory key that cannot collide on delimiter-containing IDs. */
 export function subagentDraftKey(
   rootChatId: string,
   subagentId: string,
 ): string {
   return `subagent:${encodeURIComponent(rootChatId)}:${encodeURIComponent(subagentId)}`;
+}
+
+export function queuedDraftHeldByStop(
+  draft: SubagentQueuedDraft,
+): SubagentQueuedDraft {
+  return {
+    ...draft,
+    state: 'failed',
+    error: SUBAGENT_QUEUE_HELD_BY_STOP_LABEL,
+    errorDetails: undefined,
+    retryOnStatusChange: false,
+    retryOperation: undefined,
+    heldByStop: true,
+  };
+}
+
+function holdDraft(
+  draft: SubagentComposerDraftState,
+): SubagentComposerDraftState {
+  return {
+    ...draft,
+    stoppedInFlight: draft.inFlight,
+    queue: draft.queue.map((queued) =>
+      queued.state === 'queued' || queued.state === 'awaiting-settle'
+        ? queuedDraftHeldByStop(queued)
+        : { ...queued, heldByStop: true },
+    ),
+  };
 }
 
 function patchDraft(
@@ -100,10 +124,6 @@ function patchDraft(
   return { ...state.drafts, [key]: { ...current, ...patch } };
 }
 
-/**
- * Shared composer drafts survive panel unmounts and tab switches. They are
- * intentionally in-memory only and are forgotten when a root chat is deleted.
- */
 export const useSubagentComposerStore = create<SubagentComposerStoreState>()(
   (set) => ({
     drafts: {},
@@ -170,7 +190,11 @@ export const useSubagentComposerStore = create<SubagentComposerStoreState>()(
         if (current.inFlight) return state;
         started = true;
         return {
-          drafts: patchDraft(state, key, { inFlight: true, error: null }),
+          drafts: patchDraft(state, key, {
+            inFlight: true,
+            stoppedInFlight: false,
+            error: null,
+          }),
         };
       });
       return started;
@@ -186,13 +210,35 @@ export const useSubagentComposerStore = create<SubagentComposerStoreState>()(
         }),
       }));
     },
-    setWaitForLiveAfterFollowUp: (key, wait, fromRunGeneration): void => {
+    setWaitForLiveAfterFollowUp: (
+      key,
+      wait,
+      fromRunGeneration,
+      operationId,
+    ): void => {
       set((state) => ({
         drafts: patchDraft(state, key, {
           waitForLiveAfterFollowUp: wait,
           followUpFromRunGeneration:
             wait && fromRunGeneration !== undefined ? fromRunGeneration : null,
+          followUpOperationId: wait ? (operationId ?? null) : null,
         }),
+      }));
+    },
+    holdForStop: (rootChatId, subagentIds): void => {
+      const prefix = subagentDraftKey(rootChatId, '');
+      const keys =
+        subagentIds &&
+        new Set(subagentIds.map((id) => subagentDraftKey(rootChatId, id)));
+      set((state) => ({
+        drafts: Object.fromEntries(
+          Object.entries(state.drafts).map(([key, draft]) => [
+            key,
+            (keys ? keys.has(key) : key.startsWith(prefix))
+              ? holdDraft(draft)
+              : draft,
+          ]),
+        ),
       }));
     },
     forgetRootChat: (rootChatId): void => {
@@ -209,21 +255,18 @@ export const useSubagentComposerStore = create<SubagentComposerStoreState>()(
   }),
 );
 
-/** A stable empty value for a key that has not yet been initialized. */
 export function getSubagentComposerDraft(
   key: string,
 ): SubagentComposerDraftState {
   return useSubagentComposerStore.getState().drafts[key] ?? EMPTY_DRAFT;
 }
 
-/** Select one key's state without subscribing to updates for other chats. */
 export function useSubagentComposerDraft(
   key: string,
 ): SubagentComposerDraftState {
   return useSubagentComposerStore((state) => state.drafts[key] ?? EMPTY_DRAFT);
 }
 
-/** Drop all in-memory composer state belonging to a deleted root chat. */
 export function forgetSubagentDrafts(rootChatId: string): void {
   useSubagentComposerStore.getState().forgetRootChat(rootChatId);
 }

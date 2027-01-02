@@ -23,10 +23,6 @@ function detailOf(value) {
   return detail.slice(0, MAX_DETAIL_LENGTH);
 }
 
-/**
- * Qualification checks harness execution markers, not CDP command errors or
- * expected contextBridge setup timeouts, which are protocol observations.
- */
 export function collectExecutionFailures(spikes) {
   const failures = [];
   const record = (path, value) => {

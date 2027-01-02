@@ -1,54 +1,51 @@
 'use client';
-import { useId, useRef, useState, type JSX, type ReactNode } from 'react';
+import { useId, useRef, useState, type JSX } from 'react';
 import {
   botGlyphColor,
   normalizeSingleEmoji,
   type BotColor,
   type BotGlyph as BotGlyphValue,
+  type BotImageGlyph,
 } from '@canopy/protocol/bot-glyph';
-import { SIDEBAR_ITEM_GROUP_COLORS } from '@canopy/protocol/sidebar';
-import { PencilIcon } from '../../icons/AppIcons';
+import { ChevronLeftMediumIcon, PlusMediumIcon } from '../../icons/AppIcons';
 import { deriveBotColors } from '../../lib/bot-colors';
-import { isMacPlatform } from '../../lib/shortcut-platform';
 import { Button } from '../../primitives/Button';
-import { FieldError, TextInput } from '../../primitives/Field';
 import { SearchEmptyState, SearchField } from '../../primitives/SearchField';
+import { OverlayScrollArea } from '../../primitives/OverlayScrollArea';
 import { SegmentedControl } from '../../primitives/SegmentedControl';
 import { Tooltip } from '../../primitives/Tooltip';
-import { ColorSwatchPicker } from '../ColorSwatchPicker';
-import { BotCustomColor } from './BotCustomColor';
-import { BotGlyph } from './BotGlyph';
+import { BotAvatarColors } from './BotAvatarColors';
+import {
+  BotAvatarGenerate,
+  type BotAvatarGenerator,
+} from './BotAvatarGenerate';
+import { BotGlyphTile } from './BotGlyph';
+import { BITMAP_AVATARS, bitmapAvatarSource } from './bot-portraits';
+import { readBotShape, shapeGlyph } from './bot-shapes';
 import { BOT_ICON_OPTIONS } from './bot-icons';
 import emojiData from './emoji-data.json';
 import { useBotColorTheme } from './useBotColorTheme';
 
-/** Tabs in display order. Generate and Upload show only with their panels. */
-export type BotGlyphPickerTab = 'bot' | 'generate' | 'emoji' | 'upload';
-type BotGlyphPickerExtraTab = Extract<BotGlyphPickerTab, 'generate' | 'upload'>;
+export type BotGlyphPickerTab = 'avatars' | 'icons' | 'emoji';
 
 export interface BotGlyphPickerProps {
   readonly value: BotGlyphValue;
+  readonly botId?: string;
   readonly onChange: (value: BotGlyphValue) => void;
-  /** Host-owned recent history; no persistence or invented usage in display UI. */
   readonly recentEmojis?: readonly string[];
+  readonly generateAvatar?: BotAvatarGenerator;
   readonly initialTab?: BotGlyphPickerTab;
   readonly disabled?: boolean;
-  /**
-   * Panels for the Generate and Upload tabs (CAN-9945, CAN-9946). A tab is
-   * shown only when its panel is given.
-   */
-  readonly extraPanels?: Partial<Record<BotGlyphPickerExtraTab, ReactNode>>;
 }
 
-const TABS: readonly { id: BotGlyphPickerTab; label: string }[] = [
-  { id: 'bot', label: 'Bot' },
-  { id: 'generate', label: 'Generate' },
+const TABS = [
+  { id: 'avatars', label: 'Avatars' },
+  { id: 'icons', label: 'Icons' },
   { id: 'emoji', label: 'Emoji' },
-  { id: 'upload', label: 'Upload' },
-];
+] as const;
 const DEFAULT_COLOR: BotColor = { kind: 'theme', key: 'categorical-1' };
+const CHOICE_GRID = 'grid grid-cols-6 justify-items-center gap-y-2';
 const EMOJI_PAGE = 120;
-// Unicode category metadata stays intact; visible headings follow our copy rules.
 const EMOJI_GROUPS = emojiData.map((group) => ({
   ...group,
   label: (group.label.charAt(0) + group.label.slice(1).toLowerCase()).replace(
@@ -56,84 +53,76 @@ const EMOJI_GROUPS = emojiData.map((group) => ({
     ' and ',
   ),
 }));
-// Fixed text: the refusal never repeats what was typed.
-const EMOJI_ERROR = 'Use a single emoji.';
 
-function emojiPickerHint(): string {
-  if (isMacPlatform())
-    return 'Press Control-Command-Space to open the emoji picker.';
-  const agent = typeof navigator === 'undefined' ? '' : navigator.userAgent;
-  return agent.includes('Windows')
-    ? 'Press Windows-period to open the emoji picker.'
-    : 'Paste one from your system emoji picker.';
-}
-
-/** Controlled picker body; wrap in Popover, or use BotGlyphControl. */
 export function BotGlyphPicker({
   value,
+  botId,
   onChange,
   recentEmojis = [],
-  initialTab = 'bot',
+  generateAvatar,
+  initialTab = value.kind === 'icon' && !bitmapAvatarSource(value)
+    ? 'icons'
+    : value.kind === 'emoji'
+      ? 'emoji'
+      : 'avatars',
   disabled = false,
-  extraPanels = {},
 }: BotGlyphPickerProps): JSX.Element {
   const rootRef = useRef<HTMLDivElement>(null);
+  const plusRef = useRef<HTMLButtonElement>(null);
   const theme = useBotColorTheme(rootRef);
   const id = useId();
-  const tabs = TABS.filter(
-    (item) =>
-      (item.id !== 'generate' && item.id !== 'upload') ||
-      extraPanels[item.id] !== undefined,
-  );
-  const [tab, setTab] = useState<BotGlyphPickerTab>(
-    tabs.some((item) => item.id === initialTab) ? initialTab : 'bot',
-  );
+  const [view, setView] = useState<BotGlyphPickerTab | 'generate'>(initialTab);
+  const tab = view === 'generate' ? 'avatars' : view;
+  const creating = view === 'generate' && generateAvatar !== undefined;
+  const [generated, setGenerated] = useState<BotImageGlyph | null>(null);
+  const [generatedColor, setGeneratedColor] = useState<BotColor | null>(null);
   const [defaultColor, setDefaultColor] = useState<BotColor>(DEFAULT_COLOR);
   const [query, setQuery] = useState('');
-  const [typed, setTyped] = useState('');
-  const [typedInvalid, setTypedInvalid] = useState(false);
-  const [customOpen, setCustomOpen] = useState(
-    botGlyphColor(value)?.kind === 'custom',
-  );
   const [limit, setLimit] = useState(EMOJI_PAGE);
-  const color = botGlyphColor(value) ?? defaultColor;
+  const showTab = (next: BotGlyphPickerTab): void => {
+    setView(next);
+    setGenerated(null);
+    setGeneratedColor(null);
+    setQuery('');
+    setLimit(EMOJI_PAGE);
+  };
+  const color =
+    (creating ? generatedColor : null) ?? botGlyphColor(value) ?? defaultColor;
+  const duplicateChart =
+    value.kind === 'icon' && value.name === 'line-chart'
+      ? 'chart'
+      : 'line-chart';
+  const [custom, setCustom] = useState(
+    color.kind === 'custom' ? color.hex : undefined,
+  );
+  const accent = theme ? deriveBotColors(color, theme).swatch : undefined;
   const changeColor = (next: BotColor): void => {
     if (disabled) return;
-    // A color prepares the next glyph choice without replacing the default
-    // orbit or an image, which carry no color.
-    if (value.kind === 'icon' || value.kind === 'emoji') {
+    if (creating) {
+      setGeneratedColor(next);
+      return;
+    }
+    const shape = readBotShape(value);
+    if (shape) {
+      onChange(shapeGlyph(shape, next));
+    } else if (value.kind === 'icon' || value.kind === 'emoji') {
       onChange({ ...value, color: next });
     } else setDefaultColor(next);
   };
-  const pickEmoji = (emoji: string): void => {
-    // The same rule every write meets; picker data always passes it.
-    const normalized = normalizeSingleEmoji(emoji);
-    if (normalized !== null)
-      onChange({ kind: 'emoji', emoji: normalized, color });
-  };
-  const typeEmoji = (text: string): void => {
-    setTyped(text);
-    if (text.trim().length === 0) {
-      setTypedInvalid(false);
-      return;
-    }
-    const normalized = disabled ? null : normalizeSingleEmoji(text);
-    setTypedInvalid(normalized === null);
-    if (normalized !== null)
-      onChange({ kind: 'emoji', emoji: normalized, color });
-  };
   const search = query.trim().toLowerCase();
-  const recent = [...new Set(recentEmojis)].flatMap((emoji) => {
-    const item = emojiData
-      .flatMap((group) => group.items)
-      .find((entry) => entry[0] === emoji);
-    return item ? [item] : [];
-  });
+  const recent = [...new Set(tab === 'emoji' ? recentEmojis : [])].flatMap(
+    (emoji) => {
+      const item = emojiData
+        .flatMap((group) => group.items)
+        .find((entry) => entry[0] === emoji);
+      return item ? [item] : [];
+    },
+  );
   const groups = [
     ...(recent.length > 0 && !search
       ? [{ label: 'Frequently used', items: recent }]
       : []),
-    ...EMOJI_GROUPS,
+    ...(tab === 'emoji' ? EMOJI_GROUPS : []),
   ];
   let remaining = limit;
   let count = 0;
@@ -148,226 +137,105 @@ export function BotGlyphPicker({
   });
   const tabId = (item: BotGlyphPickerTab): string => `${id}-tab-${item}`;
   const panelId = `${id}-panel`;
-  const typedHintId = `${id}-emoji-hint`;
-  let panel: ReactNode;
-  if (tab === 'bot') {
-    panel = (
-      <>
-        <div className="grid grid-cols-7 justify-items-center gap-2 px-4 py-4">
-          {BOT_ICON_OPTIONS.map((option) => {
-            const selected =
-              value.kind === 'icon' && value.name === option.name;
-            return (
-              <Tooltip key={option.name} label={option.label} delay="long">
-                <Button
-                  variant="ghost"
-                  iconOnly
-                  size="lg"
-                  stateFill={false}
-                  aria-label={option.label}
-                  aria-pressed={selected}
-                  disabled={disabled}
-                  onClick={(): void => {
-                    setTyped('');
-                    setTypedInvalid(false);
-                    onChange({ kind: 'icon', name: option.name, color });
-                  }}
-                >
-                  <span
-                    className={`inline-flex rounded-lg ${selected ? 'ring-2 ring-line-selected ring-offset-2 ring-offset-base' : ''}`}
-                  >
-                    <BotGlyph
-                      value={{ kind: 'icon', name: option.name, color }}
-                      size="md"
-                    />
-                  </span>
-                </Button>
-              </Tooltip>
-            );
-          })}
-        </div>
-        <div className="flex flex-col gap-3 border-t px-4 py-3">
-          <div className="flex flex-wrap items-center gap-2">
-            <ColorSwatchPicker
-              value={color.kind === 'theme' ? color.key : undefined}
-              label="Avatar color"
-              disabled={disabled}
-              palette={SIDEBAR_ITEM_GROUP_COLORS.map((key) => {
-                const c = theme
-                  ? deriveBotColors({ kind: 'theme', key }, theme)
-                  : null;
-                return {
-                  value: key,
-                  label:
-                    key === 'neutral' ? 'Neutral' : `Color ${key.slice(-1)}`,
-                  color:
-                    c?.swatch ??
-                    `var(--${key === 'neutral' ? 'fg-secondary' : key})`,
-                  ink: c?.swatchInk,
-                };
-              })}
-              onChange={(key): void => {
-                const found = SIDEBAR_ITEM_GROUP_COLORS.find(
-                  (candidate) => candidate === key,
-                );
-                if (found) {
-                  setCustomOpen(false);
-                  changeColor({ kind: 'theme', key: found });
-                }
-              }}
+  const choice = (
+    label: string,
+    glyph: Extract<BotGlyphValue, { kind: 'icon' | 'emoji' }>,
+  ): JSX.Element => {
+    const selected =
+      glyph.kind === 'icon'
+        ? value.kind === 'icon' && value.name === glyph.name
+        : value.kind === 'emoji' && value.emoji === glyph.emoji;
+    return (
+      <Tooltip
+        key={glyph.kind === 'emoji' ? glyph.emoji : glyph.name}
+        label={label}
+        delay="long"
+        tone="inverse"
+      >
+        <Button
+          variant="ghost"
+          iconOnly
+          iconShape="avatar"
+          size="lg"
+          stateFill={false}
+          aria-label={label}
+          aria-pressed={selected}
+          disabled={disabled}
+          onClick={(): void => onChange(glyph)}
+        >
+          <span
+            className={`inline-flex rounded-full p-0.5 ${selected ? 'ring-2 ring-fg-selected' : ''}`}
+          >
+            <BotGlyphTile
+              value={glyph}
+              size="md"
+              appearance={tab === 'avatars' ? 'avatar' : 'choice'}
+              accent={accent}
             />
-            <Tooltip label="Custom color">
-              <Button
-                variant={customOpen ? 'secondary' : 'ghost'}
-                iconOnly
-                size="compact"
-                aria-label="Custom color"
-                aria-expanded={customOpen}
-                disabled={disabled}
-                onClick={(): void => setCustomOpen(!customOpen)}
-              >
-                <PencilIcon size="sm" />
-              </Button>
-            </Tooltip>
-          </div>
-          {customOpen ? (
-            <BotCustomColor
-              color={color}
-              theme={theme}
-              disabled={disabled}
-              onChange={changeColor}
-            />
-          ) : null}
-        </div>
-      </>
+          </span>
+        </Button>
+      </Tooltip>
     );
-  } else if (tab === 'emoji') {
-    panel = (
-      <>
-        <div className="flex flex-col gap-1.5 border-b px-3 py-3">
-          <TextInput
-            value={typed}
-            aria-label="Emoji"
-            placeholder="Paste or type an emoji"
-            aria-invalid={typedInvalid}
-            aria-describedby={typedHintId}
-            disabled={disabled}
-            autoComplete="off"
-            spellCheck={false}
-            onChange={(event): void => typeEmoji(event.target.value)}
-          />
-          {typedInvalid ? (
-            <FieldError id={typedHintId}>{EMOJI_ERROR}</FieldError>
-          ) : (
-            <span id={typedHintId} className="text-xs fg-tertiary">
-              {emojiPickerHint()}
-            </span>
-          )}
-        </div>
-        <div className="border-b px-3 py-2">
-          <SearchField
-            value={query}
-            onValueChange={(next): void => {
-              setQuery(next);
-              setLimit(EMOJI_PAGE);
-            }}
-            aria-label="Search emoji"
-            placeholder="Search emoji"
-            clearOnEscape={false}
-          />
-        </div>
-        <div className="flex max-h-72 flex-col gap-3 overflow-auto px-3 py-3">
-          {emojis
-            .filter((group) => group.items.length > 0)
-            .map((group) => (
-              <div key={group.label} className="flex flex-col gap-1.5">
-                <span className="text-xs fg-tertiary">{group.label}</span>
-                <div className="flex flex-wrap gap-0.5">
-                  {group.items.map(([emoji, label]) => (
-                    <Tooltip key={emoji} label={label ?? ''} delay="long">
-                      <Button
-                        variant="ghost"
-                        iconOnly
-                        iconShape="nested"
-                        size="md"
-                        aria-label={label ?? 'Emoji'}
-                        aria-pressed={
-                          value.kind === 'emoji' && value.emoji === emoji
-                        }
-                        disabled={disabled}
-                        onClick={(): void => {
-                          if (!emoji) return;
-                          setTyped('');
-                          setTypedInvalid(false);
-                          pickEmoji(emoji);
-                        }}
-                      >
-                        <span className="text-lg" aria-hidden="true">
-                          {emoji}
-                        </span>
-                      </Button>
-                    </Tooltip>
-                  ))}
-                </div>
-              </div>
-            ))}
-          {count === 0 ? (
-            <SearchEmptyState
-              title="Nothing matches your search."
-              actionLabel="Clear search"
-              onAction={(): void => setQuery('')}
-            />
-          ) : null}
-          {count > limit ? (
-            <Button
-              variant="secondary"
-              size="compact"
-              onClick={(): void => setLimit(limit + EMOJI_PAGE)}
-            >
-              Show more emoji
-            </Button>
-          ) : null}
-        </div>
-      </>
-    );
-  } else {
-    panel = extraPanels[tab] ?? null;
-  }
+  };
   return (
     <div
       ref={rootRef}
-      className="flex w-96 max-w-full flex-col"
+      className="flex w-74 max-w-full flex-col"
       data-testid="bot-glyph-picker"
     >
-      <div className="flex items-center justify-between gap-2 border-b px-3 py-2">
+      <div className="relative flex flex-col items-center gap-4 px-4 pt-4">
+        <BotGlyphTile
+          value={creating && generated ? generated : value}
+          botId={botId}
+          theme={theme}
+          size="xl"
+          label="Avatar preview"
+          accent={
+            (creating && generated) || botGlyphColor(value) ? accent : undefined
+          }
+        />
         <SegmentedControl<BotGlyphPickerTab>
           label="Avatar type"
           semantics="tabs"
-          width="content"
+          width="fill"
           value={tab}
           disabled={disabled}
-          options={tabs.map((item) => ({
+          options={TABS.map((item) => ({
             value: item.id,
             label: item.label,
             id: tabId(item.id),
             controls: panelId,
           }))}
-          onChange={(next): void => {
-            setTab(next);
-            setQuery('');
-            setLimit(EMOJI_PAGE);
-          }}
+          onChange={showTab}
         />
-        {/* Never disabled by the value: disabling the focused button would
-            drop focus out of the popover, and Escape would then close the
-            host dialog with the change unsaved. */}
+        {creating && (
+          <div className="absolute left-2 top-2">
+            <Tooltip label="Back to avatars">
+              <Button
+                variant="ghost"
+                size="compact"
+                iconOnly
+                aria-label="Back to avatars"
+                disabled={disabled}
+                onClick={(): void => {
+                  showTab('avatars');
+                  requestAnimationFrame(() => plusRef.current?.focus());
+                }}
+              >
+                <ChevronLeftMediumIcon size="md" />
+              </Button>
+            </Tooltip>
+          </div>
+        )}
         <Button
           variant="ghost"
           size="compact"
+          className="absolute right-2 top-2"
           disabled={disabled}
           onClick={(): void => {
-            setTyped('');
-            setTypedInvalid(false);
+            showTab(tab);
+            setDefaultColor(DEFAULT_COLOR);
+            setCustom(undefined);
             onChange({ kind: 'default' });
           }}
         >
@@ -375,7 +243,116 @@ export function BotGlyphPicker({
         </Button>
       </div>
       <div role="tabpanel" id={panelId} aria-labelledby={tabId(tab)}>
-        {panel}
+        {creating ? (
+          <BotAvatarGenerate
+            generate={generateAvatar}
+            previewControl={{
+              value: generated,
+              onChange: setGenerated,
+              background: accent,
+            }}
+            onUse={(glyph): void => {
+              showTab('avatars');
+              onChange(glyph);
+            }}
+            disabled={disabled}
+          />
+        ) : tab === 'avatars' ? (
+          <div className={`${CHOICE_GRID} p-4`}>
+            {BITMAP_AVATARS.map(({ id, name }) =>
+              choice(name, { kind: 'icon', name: id, color }),
+            )}
+            {generateAvatar && (
+              <Tooltip label="Generate avatar" className="self-center">
+                <Button
+                  ref={plusRef}
+                  variant="secondary"
+                  iconOnly
+                  iconShape="avatar"
+                  size="md"
+                  aria-label="Generate avatar"
+                  disabled={disabled}
+                  onClick={(): void => setView('generate')}
+                >
+                  <PlusMediumIcon size="lg" />
+                </Button>
+              </Tooltip>
+            )}
+          </div>
+        ) : tab === 'icons' ? (
+          <div className={`${CHOICE_GRID} p-4`}>
+            {BOT_ICON_OPTIONS.filter(({ name }) => name !== duplicateChart).map(
+              ({ name, label }) => choice(label, { kind: 'icon', name, color }),
+            )}
+          </div>
+        ) : (
+          <>
+            <div className="px-4 pt-3">
+              <SearchField
+                value={query}
+                onValueChange={(next): void => {
+                  const emoji = normalizeSingleEmoji(next);
+                  if (emoji) onChange({ kind: 'emoji', emoji, color });
+                  setQuery(emoji ?? next);
+                  setLimit(EMOJI_PAGE);
+                }}
+                aria-label="Search emoji"
+                placeholder="Search or paste an emoji"
+                disabled={disabled}
+                clearOnEscape={false}
+              />
+            </div>
+            <OverlayScrollArea className="h-52">
+              <div className="flex flex-col gap-3 px-4 py-2">
+                {emojis
+                  .filter((group) => group.items.length > 0)
+                  .map((group) => (
+                    <div key={group.label} className="flex flex-col gap-1.5">
+                      <span className="text-xs fg-tertiary">{group.label}</span>
+                      <div className={CHOICE_GRID}>
+                        {group.items.map(([emoji, label]) => {
+                          const normalized =
+                            emoji && normalizeSingleEmoji(emoji);
+                          return normalized
+                            ? choice(label ?? 'Emoji', {
+                                kind: 'emoji',
+                                emoji: normalized,
+                                color,
+                              })
+                            : null;
+                        })}
+                      </div>
+                    </div>
+                  ))}
+                {count === 0 ? (
+                  <SearchEmptyState
+                    title="Nothing matches your search."
+                    actionLabel="Clear search"
+                    onAction={(): void => setQuery('')}
+                  />
+                ) : null}
+                {count > limit ? (
+                  <Button
+                    variant="secondary"
+                    size="compact"
+                    onClick={(): void => setLimit(limit + EMOJI_PAGE)}
+                  >
+                    Show more emoji
+                  </Button>
+                ) : null}
+              </div>
+            </OverlayScrollArea>
+          </>
+        )}
+      </div>
+      <div className="border-t px-4 py-2.5 pointer-coarse:py-3.5">
+        <BotAvatarColors
+          color={color}
+          custom={custom}
+          theme={theme}
+          disabled={disabled}
+          onChange={changeColor}
+        />
       </div>
     </div>
   );

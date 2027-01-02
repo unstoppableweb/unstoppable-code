@@ -4,15 +4,10 @@ import {
 } from '@canopy/protocol/device-relay';
 import { isRemoteSurface, type RemoteSurface } from './surfaces';
 
-/**
- * How main tells a window's preload that the window shows another computer:
- * one `additionalArguments` entry carrying the computer's identity.
- */
 export interface RemoteWindowContext {
   deviceId: string;
   name: string;
   platform: DevicePlatform;
-  /** Which of that computer's windows this is; `main` when absent. */
   surface?: RemoteSurface;
 }
 

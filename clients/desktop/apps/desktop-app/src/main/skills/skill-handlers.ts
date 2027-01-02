@@ -46,6 +46,7 @@ import {
 } from '../canopy-cloud/client';
 import { cloudCopyAudience } from '../cloud-copy/audience';
 import { registerIpcHandler } from '../ipc/register';
+import { remoteBridgeRemovalCheck } from '../remote-control/host/removal-authorization';
 import { refreshInvocableInventoryAfterMutation } from '../plugins/invocable-inventory-service';
 import * as service from './skill-service';
 import { skillLinkStamp } from './skill-link-log';
@@ -91,11 +92,6 @@ async function resolveSkillShareCredentials(): Promise<{
   }
   return { credentialContext, accountId };
 }
-
-/*
- * The window's skill calls a shared import makes, as owners, so App Advisor's
- * imports in Electron main make the same ones (CAN-6003).
- */
 
 export async function loadSkillsForCaller(): Promise<
   ReturnType<typeof service.loadSkills>
@@ -147,7 +143,6 @@ export async function recordSkillShareOriginForCaller(
 
 export function registerSkillHandlers(): void {
   recoverPendingSkillReceipts();
-  // CAN-9911: main's own windows read the public rows from core-daemon.
   registerIpcHandler(SKILLS_CHANNELS.MARKETPLACE_LIST, async (event) =>
     (await ownWindow(event))
       ? overlayPublisherSkillInstalls(
@@ -198,9 +193,14 @@ export function registerSkillHandlers(): void {
   );
   registerIpcHandler(
     SKILLS_CHANNELS.REMOVE,
-    async (_event, sourceId: string, skillName: string) => {
-      const result = await removeSkillThroughCore(sourceId, skillName);
-      // Removed for every harness, so its install record goes (CAN-6817).
+    async (event, sourceId: string, skillName: string) => {
+      const assertCanRemove = remoteBridgeRemovalCheck(event.sender);
+      assertCanRemove?.();
+      const result = await removeSkillThroughCore(
+        sourceId,
+        skillName,
+        assertCanRemove,
+      );
       if (result.success) {
         const { forgetItemHarnessInstalls } =
           await import('../plugins/harness-install-runtime');
@@ -249,20 +249,18 @@ export function registerSkillHandlers(): void {
     (_event, payload: SaveCustomSkillRequest) =>
       saveCustomSkillThroughCore(payload),
   );
-  registerIpcHandler(
-    SKILLS_CHANNELS.READ_RAW,
-    async (event, skillId: string) =>
-      (await ownWindow(event))
-        ? (
-            await import('../lib/daemon-skill-catalog-route')
-          ).readWindowRawSkill(skillId, () => service.readRawSkill(skillId))
-        : service.readRawSkill(skillId),
+  registerIpcHandler(SKILLS_CHANNELS.READ_RAW, async (event, skillId: string) =>
+    (await ownWindow(event))
+      ? (await import('../lib/daemon-skill-catalog-route')).readWindowRawSkill(
+          skillId,
+          () => service.readRawSkill(skillId),
+        )
+      : service.readRawSkill(skillId),
   );
   registerIpcHandler(
     SKILLS_CHANNELS.WRITE_RAW,
     (_event, input: WriteRawSkillRequest) => writeRawSkillForCaller(input),
   );
-  // CAN-9911 S2: through core-daemon; main keeps the checks and fallback.
   registerIpcHandler(
     SKILLS_CHANNELS.SHARED_LIST,
     async (event, request: ListSharedSkillsRequest) =>
@@ -277,13 +275,10 @@ export function registerSkillHandlers(): void {
         await import('../lib/daemon-skill-shared-route')
       ).getSharedSkillViaDaemon(event, skillId),
   );
-  // CAN-10540: create and update through core-daemon; main keeps the access
-  // stage, its checks before the send, the fallback and the local link.
   registerIpcHandler(
     SKILLS_CHANNELS.SHARED_CREATE,
     (event, request: CreateSharedSkillRequest) =>
       toShareOperationResult(async () => {
-        // Before the skill is read by name, so its link follows a rename.
         const linkSince = skillLinkStamp();
         const credentials = await withShareStage('access', async () => {
           const resolved = request.sourceSkillId
@@ -294,10 +289,9 @@ export function registerSkillHandlers(): void {
         });
         const detail = await (
           await import('../lib/daemon-skill-shared-route')
-        ).createSharedSkillViaDaemon(event, request, credentials);
-        // A cloud that predates the create's audience precondition can answer
-        // a share that named its audience with an identical skill shared more
-        // widely; it is never linked, and fails as the cloud would (CAN-7037).
+        ).createSharedSkillViaDaemon(event, request, credentials, {
+          capabilityChecked: true,
+        });
         if (
           request.expectedAudience !== undefined &&
           cloudCopyAudience({
@@ -313,9 +307,6 @@ export function registerSkillHandlers(): void {
           );
         const { sourceSkillId } = request;
         if (sourceSkillId && credentials && detail.canUpdate) {
-          // Skill creation is content-addressed and can return an older,
-          // deduplicated row. A failed local write therefore cannot safely
-          // compensate by deleting the returned remote id; the share landed.
           await withShareStage('finish', () =>
             service.writeSkillRemoteMetadata(
               sourceSkillId,
@@ -347,10 +338,11 @@ export function registerSkillHandlers(): void {
         });
         const detail = await (
           await import('../lib/daemon-skill-shared-route')
-        ).updateSharedSkillViaDaemon(event, request, credentials);
+        ).updateSharedSkillViaDaemon(event, request, credentials, {
+          capabilityChecked: true,
+        });
         const { sourceSkillId } = request;
         if (sourceSkillId && credentials) {
-          // The update has landed; only storing its local link can fail here.
           await withShareStage('finish', () =>
             service.writeSkillRemoteMetadata(
               sourceSkillId,
@@ -370,12 +362,12 @@ export function registerSkillHandlers(): void {
   );
   registerIpcHandler(
     SKILLS_CHANNELS.SHARED_DELETE,
-    // CAN-10540: through core-daemon; main keeps the checks, the fallback and
-    // its installed copies' links.
     async (event, request: DeleteSharedSkillRequest) => {
+      const assertCanRemove = remoteBridgeRemovalCheck(event.sender);
+      assertCanRemove?.();
       await (
         await import('../lib/daemon-skill-shared-route')
-      ).deleteSharedSkillViaDaemon(event, request.skillId);
+      ).deleteSharedSkillViaDaemon(event, request.skillId, assertCanRemove);
       await service.clearSkillRemoteMetadataByRemoteId(request.skillId);
     },
   );
@@ -394,14 +386,6 @@ export function registerSkillHandlers(): void {
       ).revokeSkillPublicShareViaDaemon(event, skillId),
   );
 
-  // ---- Capability package -------------------------------------------------
-  //
-  // Analysis is local work over the skill folder and the invocable inventory,
-  // so it deliberately does NOT assert the cloud capability: a publisher can
-  // review what would travel before deciding to share. The commit uploads
-  // blobs and does assert it.
-  // The analysis reads the named skill's SKILL.md itself; the renderer's
-  // copy must be that same file (CAN-6403).
   registerIpcHandler(
     SKILLS_CHANNELS.PACKAGE_ANALYZE,
     (_event, request: AnalyzeSkillCapabilityPackageRequest) =>
@@ -419,8 +403,6 @@ export function registerSkillHandlers(): void {
     (_event, request: InstallSkillCapabilityPackageRequest) =>
       installSkillPackageForCaller(request),
   );
-  // Local-only, like analysis: a recipient sees what a shared skill needs on
-  // this machine before deciding to install it, signed in or not.
   registerIpcHandler(
     SKILLS_CHANNELS.DEPENDENCY_READINESS,
     async (event, request: unknown) => {

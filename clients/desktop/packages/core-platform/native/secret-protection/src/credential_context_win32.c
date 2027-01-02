@@ -19,7 +19,6 @@ const char *credential_error(DWORD error) {
   }
 }
 
-/* Refuse thread impersonation, service/network tokens and unloaded profiles. */
 const char *credential_context(const WCHAR *expected_sid) {
   HANDLE thread = NULL, token = NULL;
   TOKEN_STATISTICS stats;
@@ -75,7 +74,6 @@ done:
   return result;
 }
 
-/* Existing names are untrusted. Accept only the exact protected user-only DACL. */
 const char *credential_mutex(const WCHAR *name, const WCHAR *sid, HANDLE *out) {
   WCHAR sddl[512];
   PSECURITY_DESCRIPTOR descriptor = NULL, observed = NULL;

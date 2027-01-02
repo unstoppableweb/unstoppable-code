@@ -15,8 +15,12 @@ import {
 import {
   SHARED_ARTIFACT_ACTION_TYPES,
   sharedArtifactActionSchema,
+  type AgentLiveArtifactPublishRequest,
+  type AgentLiveArtifactSource,
   type AgentSharedArtifactPublishRequest,
   type AgentSharedArtifactRepublishRequest,
+  type LiveArtifactPublishOutcome,
+  type LiveArtifactPublishRefusal,
   type SharedArtifactAction,
   type SharedArtifactListAudiencesOutcome,
   type SharedArtifactPublishAction,
@@ -32,18 +36,23 @@ import {
 } from './catalog';
 
 export {
+  LIVE_ARTIFACT_PUBLISH_REFUSALS,
   SHARED_ARTIFACT_ACTION_TYPES,
   SHARED_ARTIFACT_PUBLISH_REFUSALS,
   SHARED_ARTIFACT_REPUBLISH_REFUSALS,
   appAdvisorSharedArtifactActionSchema,
   sharedArtifactActionSchema,
   type AppAdvisorSharedArtifactAction,
+  type AgentLiveArtifactPublishRequest,
+  type AgentLiveArtifactSource,
   type AgentSharedArtifactAudience,
   type AgentSharedArtifactPublishRequest,
   type AgentSharedArtifactRepublishRequest,
   type AgentSharedArtifactSource,
   type SharedArtifactAction,
   type SharedArtifactAudienceOption,
+  type LiveArtifactPublishOutcome,
+  type LiveArtifactPublishRefusal,
   type SharedArtifactListAudiencesOutcome,
   type SharedArtifactPublishedAccess,
   type SharedArtifactPublishOutcome,
@@ -57,13 +66,6 @@ export {
   sharedArtifactDispatchJsonSchema,
 } from './catalog';
 
-/**
- * The backend the `shared_artifact.*` actions run on: the host's publisher
- * and the hosted service, as the signed-in person. `republish` (CAN-8019)
- * also reads the host's trusted run context and the automation's grant
- * binding. Every publication outcome is a result; only a host that can't act
- * at all throws an `AgentPortError`.
- */
 export interface AgentSharedArtifactsPort<H> {
   republish(
     request: AgentSharedArtifactRepublishRequest,
@@ -78,6 +80,11 @@ export interface AgentSharedArtifactsPort<H> {
   listAudiences(
     call: AgentActionCall<H>,
   ): Promise<SharedArtifactListAudiencesOutcome>;
+  publishLive?(
+    request: AgentLiveArtifactPublishRequest,
+    idempotencyKey: string,
+    call: AgentActionCall<H>,
+  ): Promise<LiveArtifactPublishOutcome>;
 }
 
 type Refusal = {
@@ -85,10 +92,49 @@ type Refusal = {
   readonly message: string;
 };
 
-/** Each refusal's action error code and message. */
 const REFUSALS: Readonly<
-  Record<SharedArtifactRepublishRefusal | SharedArtifactPublishRefusal, Refusal>
+  Record<
+    | SharedArtifactRepublishRefusal
+    | SharedArtifactPublishRefusal
+    | LiveArtifactPublishRefusal,
+    Refusal
+  >
 > = {
+  notListening: {
+    code: 'invalid_target',
+    message:
+      'Nothing is listening on that port on this computer. Start the app, then call again.',
+  },
+  portNotInWorkspace: {
+    code: 'authorization_conflict',
+    message:
+      "That port isn't held by a process in this chat's workspace. An agent can share only an app its own task or Bot workspace runs; start it there, or ask the person to share it from the in-app browser.",
+  },
+  portOwnershipUnavailable: {
+    code: 'surface_unavailable',
+    message:
+      "This computer can't tell which process holds that port, so an agent can't share it here. The person can share it from the in-app browser.",
+  },
+  liveArtifactsDisabled: {
+    code: 'surface_unavailable',
+    message:
+      'Live artifacts are turned off, or nobody is signed in, so the app was not shared.',
+  },
+  tooManyLiveArtifacts: {
+    code: 'quota_exceeded',
+    message:
+      'The owner already has the most live artifacts allowed. Unshare one, then call again.',
+  },
+  portSharedByPerson: {
+    code: 'authorization_conflict',
+    message:
+      'This port already has a live artifact that no agent shared on this computer, usually one the person shared from the in-app browser. An agent never re-points it or changes who can open it; give the person its link (result.url).',
+  },
+  portInUse: {
+    code: 'invalid_target',
+    message:
+      'Another live artifact already serves that port in this workspace: another share of this account, or one it no longer manages. Point that one at another port or unshare it, or ask someone who manages it to.',
+  },
   grantRequired: {
     code: 'authorization_conflict',
     message:
@@ -144,7 +190,6 @@ const REFUSALS: Readonly<
     message:
       'Shared artifacts are unavailable: the feature is off, nobody is signed in, or the service could not be reached.',
   },
-  // Site folder refusals (CAN-8079): nothing was published in each case.
   entryMissing: {
     code: 'validation_failed',
     message:
@@ -195,14 +240,6 @@ const REFUSALS: Readonly<
   },
 };
 
-/**
- * `shared_artifact.republish`: one new revision through an automation's
- * standing grant. `shared_artifact.publish`: a source published for the
- * audience the person chose, with no dialog. Both are keyed by the tool call
- * plus the payload's fingerprint, so a retried call replays and a later
- * call publishes again. `shared_artifact.list_audiences` reads the teams and
- * organizations the person can share with.
- */
 export function createSharedArtifactActionFamily<H>(options: {
   port: AgentSharedArtifactsPort<H>;
 }): AgentActionFamily<H> {
@@ -227,8 +264,11 @@ export function createSharedArtifactActionFamily<H>(options: {
             return agentActionResult(call, action.type, { ...outcome });
           }
           case 'shared_artifact.publish': {
+            const { source } = action;
+            if (source.type === 'localPort')
+              return await publishLive(options.port, action, source, call);
             const outcome = await options.port.publish(
-              publishRequestOf(action),
+              publishRequestOf(action, source),
               publicationKey(action, call),
               call,
             );
@@ -251,7 +291,6 @@ export function createSharedArtifactActionFamily<H>(options: {
             const outcome = await options.port.listAudiences(call);
             if (outcome.status === 'refused')
               return refusalResponse(call, outcome.reason, undefined);
-            // Team and organization names are what people typed.
             return agentActionResult(
               call,
               action.type,
@@ -271,9 +310,47 @@ export function createSharedArtifactActionFamily<H>(options: {
   });
 }
 
+async function publishLive<H>(
+  port: AgentSharedArtifactsPort<H>,
+  action: SharedArtifactPublishAction,
+  source: AgentLiveArtifactSource,
+  call: AgentActionCall<H>,
+): Promise<AgentActionDispatchOutput> {
+  if (port.publishLive === undefined)
+    return refusalResponse(call, 'surface_unavailable', undefined);
+  const outcome = await port.publishLive(
+    {
+      port: source.port,
+      ...(source.artifactId === undefined
+        ? {}
+        : { artifactId: source.artifactId }),
+      ...(action.title === undefined ? {} : { title: action.title }),
+      ...(action.audience === undefined ? {} : { audience: action.audience }),
+      ...(action.public === undefined ? {} : { public: action.public }),
+    },
+    publicationKey(action, call),
+    call,
+  );
+  if (outcome.status === 'refused')
+    return refusalResponse(call, outcome.reason, undefined, {
+      ...(outcome.artifactId === undefined
+        ? {}
+        : { artifactId: outcome.artifactId }),
+      ...(outcome.url === undefined ? {} : { url: outcome.url }),
+    });
+  return agentActionResult(call, action.type, {
+    ...outcome,
+    access: { ...outcome.access },
+    live: { ...outcome.live },
+  });
+}
+
 function refusalResponse<H>(
   call: AgentActionCall<H>,
-  reason: SharedArtifactRepublishRefusal | SharedArtifactPublishRefusal,
+  reason:
+    | SharedArtifactRepublishRefusal
+    | SharedArtifactPublishRefusal
+    | LiveArtifactPublishRefusal,
   page: string | undefined,
   published: {
     readonly artifactId?: string;
@@ -307,9 +384,10 @@ function republishRequestOf(
 
 function publishRequestOf(
   action: SharedArtifactPublishAction,
+  source: AgentSharedArtifactPublishRequest['source'],
 ): AgentSharedArtifactPublishRequest {
   return {
-    source: action.source,
+    source,
     ...(action.title === undefined ? {} : { title: action.title }),
     ...(action.audience === undefined ? {} : { audience: action.audience }),
     ...(action.public === undefined ? {} : { public: action.public }),

@@ -17,36 +17,17 @@ import {
 } from './chat-visuals';
 import { sharedArtifactFailure } from './hosted-client';
 
-/**
- * Chat visual shared artifact preparation and source-index helpers in main
- * (CAN-8018, CAN-9907). Workspace file and site folder resolution, preparation,
- * and `<title>` reads run in `core-daemon` via `worker.sharedArtifact.source.*`;
- * this module retains only `chatVisual` preparation (backed by
- * `core.chat.visual.read`), title clamping, and source-index key decoding.
- *
- * Preparation is for correctness and defense in depth (`http-equiv` meta
- * stripping), not a trust boundary: the server stores what it is sent and the
- * viewer's sandbox is what keeps HTML inert.
- */
-
-/** Where an entry for this source lives in the source index. */
 export interface ResolvedSharedArtifactSource {
   readonly scope: { readonly projectId: string; readonly worktreeId: string };
   readonly sourceKey: string;
-  /** The kind the source would publish as, known before reading it. */
   readonly kind: SharedArtifactKind;
 }
 
 export interface PreparedSharedArtifact {
   readonly kind: SharedArtifactKind;
-  /** Bare lower-case type, accepted for `kind`. */
   readonly mediaType: string;
   readonly bytes: Buffer;
   readonly sha256: string;
-  /**
-   * A site's entry page as prepared, for its poster (CAN-8231). Never sent:
-   * the poster is captured from it in main.
-   */
   readonly posterHtml?: string;
 }
 
@@ -91,19 +72,14 @@ function stripMeta(html: string): Buffer {
   );
 }
 
-/** A title within the protocol's bound, or undefined when nothing is left. */
 export function sharedArtifactDefaultTitle(name: string): string | undefined {
   const bounded = name.trim().slice(0, MAX_SHARED_ARTIFACT_TITLE_LENGTH);
-  // The bound counts UTF-16 units; never keep half of a surrogate pair.
   const trimmed = bounded.replace(/[\uD800-\uDBFF]$/u, '').trim();
   return trimmed.length > 0 ? trimmed : undefined;
 }
 
-// ---------------------------------------------------------------- chat visual
-
 type ChatVisualSource = Extract<SharedArtifactSource, { type: 'chatVisual' }>;
 
-/** Runs the shared id validators, refusing as `invalid_argument`. */
 function validated(check: () => void): void {
   try {
     check();
@@ -120,12 +96,10 @@ function validateChatVisualSource(source: ChatVisualSource): void {
     validateMessageAnchorId(source.messageId, 'messageId');
     validateMessageAnchorId(source.toolUseId, 'toolUseId');
   });
-  // Another person's shared folder is not this person's to publish.
   if (source.projectId === SHARED_CONTAINER_VIEWER_PROJECT_ID)
     throw unsupported();
 }
 
-/** Raw bytes per read; the visual read port takes at most 1 MiB at a time. */
 const VISUAL_READ_CHUNK = 1024 * 1024;
 
 async function prepareChatVisual(
@@ -138,7 +112,6 @@ async function prepareChatVisual(
   });
   if (!found) throw sharedArtifactFailure('not_found');
   const { reference } = found;
-  // Stripping only shrinks the document, so refuse before reading it.
   if (reference.byteLength > MAX_SHARED_ARTIFACT_BYTES) throw tooLarge();
   const chunks: Buffer[] = [];
   let offset = 0;
@@ -164,16 +137,9 @@ async function prepareChatVisual(
     throw sharedArtifactFailure('unavailable');
   const html = decodeUtf8(stored);
   if (html === undefined) throw unsupported();
-  // Images were inlined when the visual was shown (at most 4 MiB).
   return finish('html', 'text/html', stripMeta(html));
 }
 
-// ---------------------------------------------------------------------- entry
-
-/**
- * Validates and resolves a chat visual locator without reading its content:
- * the source index key and the kind it publishes as. Throws a typed failure.
- */
 export function resolveSharedArtifactSource(
   source: ChatVisualSource,
 ): Promise<ResolvedSharedArtifactSource> {
@@ -192,12 +158,6 @@ export function resolveSharedArtifactSource(
   });
 }
 
-/**
- * The locator a source index key was made from (CAN-8227): the inverse of
- * `resolveSharedArtifactSource`'s `sourceKey`, with the key's root as the
- * file root hint. Null for a key it doesn't recognize. The locator is
- * resolved and checked again when it is published, like any other.
- */
 export function sharedArtifactSourceFromIndexKey(
   scope: { readonly projectId: string; readonly worktreeId: string },
   sourceKey: string,
@@ -236,7 +196,6 @@ export function sharedArtifactSourceFromIndexKey(
   return null;
 }
 
-/** Reads a chat visual source once and prepares it for upload. Throws a typed failure. */
 export async function prepareSharedArtifactSource(
   source: ChatVisualSource,
 ): Promise<PreparedSharedArtifact> {

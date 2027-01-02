@@ -21,12 +21,3 @@ export function safeReadFile(filePath: string): string | null {
     return null;
   }
 }
-
-export function safeDeleteFile(filePath: string): boolean {
-  try {
-    fs.unlinkSync(filePath);
-    return true;
-  } catch {
-    return false;
-  }
-}

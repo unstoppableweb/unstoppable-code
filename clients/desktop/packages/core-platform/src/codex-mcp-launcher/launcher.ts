@@ -24,9 +24,7 @@ export interface CodexMcpLauncherIo {
   readonly stdin: NodeJS.ReadableStream;
   readonly stdout: NodeJS.WritableStream;
   onceSignal(signal: 'SIGTERM' | 'SIGINT', listener: () => void): void;
-  /** `process.kill(pid, 0)` succeeded. */
   isAlive(pid: number): boolean;
-  /** Defaults to getCodexMcpBrokerRuntimeDir(). */
   readonly runtimeDir?: string;
 }
 
@@ -152,11 +150,6 @@ function readRouteAuth(
   }
 }
 
-/**
- * Relay one registered stdio MCP route (CAN-4117): validate the owner-only
- * route ticket and broker locator, then stream stdin to the parent broker's
- * launch route and its response to stdout.
- */
 export async function runCodexMcpStdioLauncher(
   request: CodexMcpLaunchRequest,
   io: CodexMcpLauncherIo = processCodexMcpLauncherIo(),

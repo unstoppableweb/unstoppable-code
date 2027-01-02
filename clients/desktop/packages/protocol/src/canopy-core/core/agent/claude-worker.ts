@@ -21,31 +21,9 @@ import { WORKER_AGENT_CLAUDE_WORKER_FAILURE_REASONS } from '../../worker/agent-c
 import { WORKER_AGENT_HELPER_MODEL_MAX } from '../../worker/agent-helpers';
 import { WORKER_AGENT_CLAUDE_WORKER_APPROVAL_ALLOWANCES } from '../../worker/agent-host-requests';
 
-/*
- * Daemon-hosted Claude worker runner control plane (CAN-9909 B4 Batch 1).
- *
- * `core.agent.claudeWorker.stage`, `.cancel` and `.get` are the core-plane
- * complement to `worker.agent.claudeWorker.run` and `.result`:
- *   - `stage` admits a portable, plugin-free, `settingSources: []` launch
- *     descriptor and mints a daemon-owned UUID `workerRunId` bound to the
- *     staging owner principal. The caller never supplies a host `cwd`,
- *     runtime folder path, or loopback route/token — the daemon resolves
- *     every one from daemon-owned state.
- *   - `cancel` cancels a queued, starting, or running worker by `workerId` or
- *     `workerRunId`, tearing down its managed terminal, B1 tool route, B2
- *     approval session, and runtime folder.
- *   - `get` reads a portable snapshot of a live or retained worker record
- *     with zero host paths and zero bearer tokens.
- *
- * Restricted to the daemon's proven owner (`owning-core` with grant
- * `core.agent.claudeWorker.host`); interface callers, renderer windows, CLI
- * clients, remote bridges, and unproven peers are refused by runtime profile
- * policy, grant check, and handler check.
- */
-
-/** Only the daemon's proven owner holds it. */
 export const CORE_AGENT_CLAUDE_WORKER_GRANTS = {
   host: 'core.agent.claudeWorker.host',
+  read: 'core.agent.claudeWorker.read',
 } as const;
 
 export const CORE_AGENT_CLAUDE_WORKER_MAX_PROMPT_BYTES = 512 * 1024;
@@ -139,11 +117,6 @@ export const CoreAgentClaudeWorkerStageParamsSchema = z.strictObject({
     (text) => text.length > 0,
     'Claude worker prompt must not be empty',
   ),
-  /**
-   * Optional JSON-encoded JSON Schema object advertised as
-   * `ReportStructuredResult`'s input schema and validated fail-closed on
-   * report.
-   */
   structuredOutputSchemaJson: z
     .string()
     .min(2)
@@ -159,18 +132,10 @@ export const CoreAgentClaudeWorkerStageParamsSchema = z.strictObject({
   permission: CoreAgentClaudeWorkerPermissionSchema.optional(),
   approval: CoreAgentClaudeWorkerApprovalSchema.optional(),
   memoryExposure: z.enum(['read-write', 'read-only', 'none']).optional(),
-  /**
-   * Must be omitted or empty until B3b lands: non-empty values are refused
-   * explicitly with `core.agent.claudeWorker.settingSourcesUnsupported`.
-   */
   settingSources: z
     .array(z.enum(['user', 'project', 'local']))
     .max(3)
     .optional(),
-  /**
-   * Must be omitted or empty until B3b lands: non-empty values are refused
-   * explicitly with `core.agent.claudeWorker.pluginsUnsupported`.
-   */
   pluginSelections: z.array(z.string().min(1).max(256)).max(64).optional(),
   maxTurns: z.int().min(1).max(200).optional(),
   timeoutMs: z
@@ -186,10 +151,6 @@ export const CoreAgentClaudeWorkerStageParamsSchema = z.strictObject({
   rtkEnabled: z.boolean().optional(),
   preventClaudeNativeCaffeinate: z.boolean().optional(),
   suppressNativeAutoMemory: z.boolean().optional(),
-  /**
-   * Tier-3 provider routing overrides only (filtered by B3a-v2's closed
-   * `CLAUDE_WORKER_PROVIDER_ROUTING_ENV` allowlist).
-   */
   claudeEnvOverride: boundedRecord(
     z.record(z.string().min(1).max(128), z.string().max(4096)),
     CORE_AGENT_CLAUDE_WORKER_MAX_ENV_ENTRIES,
@@ -272,11 +233,6 @@ export type CoreAgentClaudeWorkerGetResult = z.output<
 >;
 
 export const CoreAgentClaudeWorkerListParamsSchema = z.strictObject({
-  /**
-   * When true, includes retained settled workers alongside unsettled
-   * (`queued` | `starting` | `running`) workers. Defaults to false, matching
-   * `workers:list`'s active-card contract.
-   */
   includeSettled: z.boolean().optional(),
 });
 export type CoreAgentClaudeWorkerListParams = z.output<
@@ -292,16 +248,32 @@ export type CoreAgentClaudeWorkerListResult = z.output<
   typeof CoreAgentClaudeWorkerListResultSchema
 >;
 
+export const CoreAgentClaudeWorkerActiveListParamsSchema = z.strictObject({
+  scope: z.strictObject({ workspaceId: id, worktreeId: id }),
+});
+export type CoreAgentClaudeWorkerActiveListParams = z.output<
+  typeof CoreAgentClaudeWorkerActiveListParamsSchema
+>;
+
+export const CoreAgentClaudeWorkerActiveListResultSchema = z.strictObject({
+  workers: z
+    .array(
+      CoreAgentClaudeWorkerSnapshotSchema.pick({
+        workerId: true,
+        label: true,
+        status: true,
+      }),
+    )
+    .max(CORE_AGENT_CLAUDE_WORKER_MAX_LIST_ITEMS),
+});
+export type CoreAgentClaudeWorkerActiveListResult = z.output<
+  typeof CoreAgentClaudeWorkerActiveListResultSchema
+>;
+
 export const CoreAgentClaudeWorkerRetryParamsSchema = z
   .strictObject({
     workerId: id.optional(),
     workerRunId: id.optional(),
-    /**
-     * CAN-9909: restart a queued or running worker in place (same workerId
-     * and workerRunId, its awaiting result callers kept). Refuses a settled
-     * worker with `core.agent.claudeWorker.notRetryable`; without it only a
-     * settled failed, interrupted or cancelled worker is retried as a new one.
-     */
     inPlace: z.literal(true).optional(),
   })
   .refine(
@@ -389,6 +361,8 @@ export const CORE_AGENT_CLAUDE_WORKER_ERROR_CODES = [
   'core.agent.claudeWorker.notRetryable',
   'core.agent.claudeWorker.disabled',
   'core.agent.claudeWorker.signInRequired',
+  'core.agent.claudeWorker.signInUnchecked',
+  'core.agent.claudeWorker.signInUnsupported',
   'core.agent.claudeWorker.scopeUnavailable',
   'core.agent.claudeWorker.unavailable',
 ] as const;
@@ -396,8 +370,6 @@ export const CORE_AGENT_CLAUDE_WORKER_ERROR_CODES = [
 const coreError = inherentOperationErrorSchema(
   CORE_AGENT_CLAUDE_WORKER_ERROR_CODES,
 );
-// Keyed instructions replay with `same_idempotency_key`; the dispatcher emits
-// that directive (e.g. on deadline), so their error schema must accept it.
 const keyedCoreError = keyedOperationErrorSchema(
   CORE_AGENT_CLAUDE_WORKER_ERROR_CODES,
 );
@@ -457,6 +429,14 @@ export const CORE_AGENT_CLAUDE_WORKER_QUERY_DEFINITIONS =
       idempotency: 'inherent',
       params: CoreAgentClaudeWorkerListParamsSchema,
       result: CoreAgentClaudeWorkerListResultSchema,
+      error: coreError,
+    }),
+    'core.agent.claudeWorker.active.list': defineCanopyQuery({
+      ...coreBase,
+      requiredGrants: [CORE_AGENT_CLAUDE_WORKER_GRANTS.read],
+      idempotency: 'inherent',
+      params: CoreAgentClaudeWorkerActiveListParamsSchema,
+      result: CoreAgentClaudeWorkerActiveListResultSchema,
       error: coreError,
     }),
   });

@@ -1,6 +1,3 @@
-import type * as AppAdvisorWatchersModule from '../../app-advisor/watchers';
-import type * as BotEffectAdmissionModule from '../../bots/bot-effect-admission';
-import type * as ChatServiceModule from '../../services/chat-service';
 import type * as ResolveWorktreeModule from '../../lib/resolve-worktree';
 import type * as PreferencesStoreModule from '../../lib/preferences-store';
 
@@ -26,7 +23,6 @@ export { validateId } from '../../lib/validation';
 export { logMainProcessWarn } from '../../lib/main-process-logging';
 export { type AgentInterfacePort } from '../agent-interface-port';
 export { windowAgentInterfacePort } from '../../agent-host-adapters/window-agent-interface-port';
-export { installRunsEnteringInterestListener } from '../../ipc/chat-interest-registry';
 export { buildManagedDelegationToolPrompt } from '../../canopy-tools/prompting';
 export { getObservabilityService } from '../../observability';
 export { WatcherRecipientNotReadyError } from '../../app-advisor/local-watcher-scheduler';
@@ -36,7 +32,7 @@ export {
   registerLedgerNewDelegateSource,
   type LedgerDelegateLineageOwner,
   type LedgerLiveDelegate,
-} from '../../ledger/delegate-owners';
+} from '@canopy/core-runtime/node/ledger/delegate-owners';
 export {
   notifyLedgerSessionEnded,
   registerLedgerDelegateGenerationSource,
@@ -45,14 +41,6 @@ export {
 } from '../../ledger/session-end-sweep-ports';
 export type { LedgerToolsRuntime } from '../../canopy-tools/ledger-tools-runtime';
 
-export const loadAppAdvisorWatchers = (): Promise<
-  typeof AppAdvisorWatchersModule
-> => import('../../app-advisor/watchers');
-export const loadBotEffectAdmission = (): Promise<
-  typeof BotEffectAdmissionModule
-> => import('../../bots/bot-effect-admission');
-export const loadChatService = (): Promise<typeof ChatServiceModule> =>
-  import('../../services/chat-service');
 export const loadResolveWorktree = (): Promise<typeof ResolveWorktreeModule> =>
   import('../../lib/resolve-worktree');
 export const loadPreferencesStore = (): Promise<

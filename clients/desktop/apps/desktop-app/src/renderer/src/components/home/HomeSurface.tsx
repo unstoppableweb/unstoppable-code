@@ -1,4 +1,3 @@
-import { DesktopErrorBanner } from '@/components/shared/DesktopErrorBanner';
 import {
   inlineFailure,
   inlineFailureText,
@@ -91,6 +90,7 @@ import {
   Tooltip,
 } from '@canopy/ui-shared/components';
 import { defaultChatPlaceholder } from '@canopy/ui-shared/lib';
+import { signedOutBecameGuest } from '@canopy/desktop-shared/lib/guest-account';
 import { DEFAULT_COWORK_WORKSPACE_ID } from '@canopy/protocol/ui-labels';
 import { useProjectsStore } from '@/stores/projectsStore';
 import { useWorkspaceContextStore } from '@/stores/workspaceContextStore';
@@ -107,6 +107,7 @@ import {
   type HomeContextRebind,
 } from './homeScope';
 import { HomeRestoreNotices } from './HomeRestoreNotices';
+import { HomeSendErrorBanner } from './HomeSendErrorBanner';
 import {
   ComposerVoiceModeFailure,
   VoiceModeViewHost,
@@ -233,6 +234,7 @@ import {
 } from './HomeComposerControls';
 import { useUnbillableModelSwitch } from '@/lib/unbillableModel';
 import { HomeComposerContextRow } from './HomeComposerContextRow';
+import { HomeIssueProjectSuggestion } from './HomeIssueProjectSuggestion';
 import { HomeLinkTarget } from './HomeLinkTargetChip';
 import { useHomeLinkTargetSync } from './homeLinkTargetSync';
 import { useHomeLinkProjectPreview } from './homeLinkProjectPreview';
@@ -254,29 +256,11 @@ import { useDesktopBillingGate } from '@/hooks/useDesktopBillingReadiness';
 import { useSidebarScopingContext } from '@/components/sidebar/useSidebarScopingContext';
 
 export interface HomeSurfaceProps {
-  /**
-   * Distinguishes the standalone `HomePage` mount (`'page'`) from the
-   * embedded mounts inside `WorktreePart`'s null-worktree state and
-   * `WorktreeManager`'s empty-code-workspace state (`'embedded'`). This no
-   * longer changes what renders — heading and background are identical for
-   * both — it only sets `data-variant` so Electron specs and future
-   * per-host analytics can tell the two mount sites apart.
-   */
   variant: 'page' | 'embedded';
-  /**
-   * The main pane voice mode's view covers (CAN-8468). Without one the view
-   * covers the window.
-   */
   voiceModeHost?: HTMLElement | null;
-  /** Startup mounts the editor before the shell can receive focus. */
   allowAutofocus?: boolean;
 }
 
-// The Home composer store is renderer-global and survives this surface
-// unmounting, so it is the draft of record: every mounted editor is seeded
-// from it and re-synced from it when shown (CAN-3794). Keep draft ownership
-// alongside it so a remount can tell whether persisted text belongs to the
-// newly selected context.
 let homeComposerDraftContextKey: string | null = null;
 
 function homeComposerContextKey(
@@ -293,12 +277,6 @@ function readHomeComposerDraft(): ComposerDraftSnapshot {
   return { text, fileReferences };
 }
 
-/**
- * The editor value a newly mounted surface starts from. A draft another
- * Personal/organization context owns starts empty instead: the context rebind
- * effect decides whether to clear it, and seeding it first would flash the
- * other context's text.
- */
 function initialHomeComposerEditorValue(
   scopingContext: ReturnType<typeof useSidebarScopingContext>,
 ): Descendant[] {
@@ -317,11 +295,6 @@ function readHomeComposerWorkspaceId(): string | null {
   return useHomeComposerStore.getState().workspaceId;
 }
 
-/**
- * Opens a new workflow in the Workflows editor with a new assistant chat for
- * it, as Workflows' own New workflow does (CAN-4319).
- */
-/** The settings an attached workflow was inserted with, for its review. */
 function reviewRunSettings(
   attached: TaskReadyPipelineInsertion,
 ): NonNullable<PipelineTriggerModalProps['initialRunSettings']> {
@@ -341,18 +314,6 @@ function openNewWorkflowDraft(): void {
   useNavigationStore.getState().openWorkflowEdit(draft);
 }
 
-/**
- * Chat-centric Home surface: a draft composer backed entirely by
- * `homeComposerStore` (workspace picker, branch picker, mode pill, editor,
- * chat controls). This is the single component behind the standalone Home
- * page AND every "no worktree selected" / "no code project" fallthrough
- * empty state, keeping every host visually consistent.
- *
- * Send routes through `dispatchHomeSend` (chat mode) or
- * `useTaskReadyPipelineLauncher` (pipeline mode, mirroring the Create Task
- * modal's `task_ready` pipeline picker flow).
- */
-/** The product mark in voice mode's view and bar on Home. */
 function renderVoiceModeProductMark(size: number): ReactNode {
   return <BrandLogo size={size} aria-hidden />;
 }
@@ -403,16 +364,7 @@ function HomeSurfaceContent({
     variant === 'page' && isHomeBelowComposerGalleryEnabled();
 
   const pipelineLauncher = useTaskReadyPipelineLauncher();
-  // App Advisor chats are the only watcher recipients offered here (mirrors
-  // the pre-B6 `WorktreeManager` task-pipeline launcher, which passed no
-  // worktree group). The watcher selection is only consumed by the DEFERRED
-  // `new-worktree`/`branch` run path; the immediate-execute `worktree`/`cowork`
-  // paths intentionally remain watcher-less (Task C4) since they run against an
-  // already-resolved cwd with no pending-execution enqueue to attach a watcher
-  // destination to.
   const taskWatcherGroups = useWatcherRecipientGroups();
-  // CAN-10441: with the Orchestrator as the target, a send goes to its chat
-  // and the project's own controls step aside.
   const homeBot = useHomeBotTarget();
 
   const {
@@ -420,9 +372,7 @@ function HomeSurfaceContent({
     mode,
     model,
     thinkingLevel,
-    isSending,
     sendError,
-    sendErrorRetryable,
     sendErrorChooseModel,
     missingFolderRecovery,
     scheduledSendDraft,
@@ -449,9 +399,7 @@ function HomeSurfaceContent({
       mode: s.mode,
       model: s.model,
       thinkingLevel: s.thinkingLevel,
-      isSending: s.isSending,
       sendError: s.sendError,
-      sendErrorRetryable: s.sendErrorRetryable,
       sendErrorChooseModel: s.sendErrorChooseModel,
       missingFolderRecovery: currentMissingFolderRecovery(s),
       scheduledSendDraft: s.scheduledSendDraft,
@@ -478,11 +426,6 @@ function HomeSurfaceContent({
     })),
   );
 
-  // CAN-7038: the composer's controls lock only while there is no target to
-  // send to: nothing selectable, or Personal's Chats selected (or the only
-  // seed) before it is registered as a cowork target. The editor itself stays
-  // editable throughout, so a draft typed meanwhile is kept. Pending shows
-  // Send's spinner; unavailable shows a notice with Try again.
   const personalDefaultRegistered = useProjectsStore((state) =>
     isPersonalDefaultChatsRegistered(state.projects),
   );
@@ -532,8 +475,6 @@ function HomeSurfaceContent({
     (startupDeadline.expired || remoteHostUnavailable)
       ? 'unavailable'
       : resolvedReadiness;
-  // The bot target does not wait for a project or Chats to be ready, but
-  // Home waits the moment it takes to learn whether it starts on the bot.
   const composerDisabled =
     homeBot.pending || (!homeBot.selected && targetReadiness !== 'ready');
   const retrySendTarget = (): void => {
@@ -559,8 +500,6 @@ function HomeSurfaceContent({
       targetId !== null &&
       projectsState.failedWorkspaceIds.has(targetId)
     ) {
-      // A failed refresh preserves registered targets. Reload their inventory;
-      // provisioning an already registered Chats target would do no work.
       if (projectsState.projectInventoryStatus !== 'loading') {
         void projectsState.loadProjects({ silent: true });
       }
@@ -569,8 +508,6 @@ function HomeSurfaceContent({
     }
   };
 
-  // CAN-6019: Locate folder's progress, for the missing-folder notice it was
-  // pressed on. Any other notice ignores it.
   const [locateFolder, setLocateFolder] = useState<{
     failure: InlineFailure;
     status: 'opening' | 'failed';
@@ -580,7 +517,6 @@ function HomeSurfaceContent({
     locateFolder?.failure === missingFolderRecovery.failure
       ? locateFolder.status
       : null;
-  // Like Show in Finder, reveal is blocked while controlling another computer.
   const canLocateFolder =
     readRemoteControlContext().mode !== 'remote' &&
     typeof window.api.chatProject.revealFolderLocation === 'function';
@@ -588,8 +524,6 @@ function HomeSurfaceContent({
     if (!missingFolderRecovery) return;
     const { failure, projectId } = missingFolderRecovery;
     setLocateFolder({ failure, status: 'opening' });
-    // Reveals the folder, or its nearest existing parent; the notice and
-    // draft stay either way, so the person can send again once it's back.
     window.api.chatProject.revealFolderLocation({ projectId }).then(
       () => {
         setLocateFolder((current) =>
@@ -606,12 +540,8 @@ function HomeSurfaceContent({
     );
   };
 
-  // CAN-3606: a link in a chat draft previews its worktree destination.
   useHomeLinkTargetSync();
 
-  // The model a send from here would actually run, resolved exactly the way
-  // the composer's own toolbar resolves it, so the gateway-key banner and the
-  // model picker can never disagree about which route is selected.
   const effectiveSettings = useHomeEffectiveModelSettings(
     workspaceId,
     model,
@@ -623,28 +553,13 @@ function HomeSurfaceContent({
   const selectedAiGatewayId = resolveOrgGatewayAiGatewayId(
     effectiveSettings.model,
   );
-  // CAN-6444 — the chip's model can't run for this account; offer the user's
-  // own gateway model before they press send.
   const unbillableModelSwitch = useUnbillableModelSwitch(
     effectiveSettings.model,
   );
-  // CAN-8111: the draft starts on a replacement for the saved default, until
-  // someone picks a model.
   const modelReplacement = useNewChatModelReplacement(
     model === undefined ? effectiveSettings.model : undefined,
   );
 
-  // Seed the default workspace from the MRU preference (falling back to the
-  // first project) while no workspace is selected. Both stay inside the
-  // selected Personal/organization context; a switch that leaves the
-  // selection in another context re-targets it.
-  //
-  // One attempt per seed key (CAN-7038): the context, what the scope would
-  // seed, whether that target is usable yet, and the project count. An
-  // attempt that ran before the projects store loaded, before the context
-  // hydrated, or before Personal's Chats was registered found nothing usable,
-  // so it retries once any of those change rather than leaving Home on
-  // "Choose project" with Send disabled.
   const seedAttemptKey = useRef<string | null>(null);
   const seedKey = homeSeedKey({
     contextKey: JSON.stringify([
@@ -677,7 +592,6 @@ function HomeSurfaceContent({
     void (async (): Promise<void> => {
       let mruWorkspaceId: string | null = null;
       try {
-        // Preferences are optional. A hung read must not hold a usable target.
         const preferences = await Promise.race([
           window.api.loadPreferences(),
           new Promise<null>((resolve) => {
@@ -686,15 +600,12 @@ function HomeSurfaceContent({
         ]);
         mruWorkspaceId = preferences?.lastActiveContext?.workspaceId ?? null;
       } catch (error) {
-        // Without preferences the seed falls back to the first workspace.
         reportClientAppError(error);
         mruWorkspaceId = null;
       } finally {
         clearTimeout(preferencesTimer);
       }
 
-      // Re-read live state instead of the closed-over `projects`/`workspaceId`
-      // in case something else already selected a workspace while awaiting.
       if (
         !current ||
         homeSendTargetSessionKey() !== session ||
@@ -711,17 +622,11 @@ function HomeSurfaceContent({
         isHomeSendTargetUsable,
       );
 
-      // Personal's Chats is seeded only once registered: before that its id
-      // would dispatch as a code project. Its registration changes the seed
-      // key, which retries this.
       if (seededWorkspaceId !== null) {
         selectWorkspace(seededWorkspaceId, {
           preserveDraft: true,
           keepBotTarget: true,
         });
-        // CAN-7326: the last project failed to load, so say where new tasks
-        // go instead. `selectWorkspace`
-        // clears the record, so this must follow it.
         if (
           mruWorkspaceId !== null &&
           seededWorkspaceId !== mruWorkspaceId &&
@@ -744,8 +649,6 @@ function HomeSurfaceContent({
   }, [seedKey, workspaceId, selectWorkspace, contextReady, projectsHydrated]);
 
   const editor = useMemo(() => createChatEditor(), []);
-  // MainPage keeps an embedded instance mounted (hidden) under other pages;
-  // only the instance on the active page is visible to the user.
   const activePage = useNavigationStore((s) => s.activePage);
   function isSurfaceVisible(page: NavigationPage): boolean {
     return variant === 'page' ? page === 'home' : page === 'main';
@@ -753,8 +656,6 @@ function HomeSurfaceContent({
   const surfaceVisible = isSurfaceVisible(activePage);
   useEffect(() => {
     if (!surfaceVisible || !workspaceId) return;
-    // A first commit often happens outside this window. Refresh the advisory
-    // warning on return and on Git updates, without polling committed repos.
     const refreshUnbornSource = (): void => {
       const state = useHomeComposerStore.getState();
       if (
@@ -781,18 +682,25 @@ function HomeSurfaceContent({
   const [editorValue, setEditorValue] = useState<Descendant[]>(() =>
     initialHomeComposerEditorValue(scopingContext),
   );
-  // The draft a restoration just wrote into the editor. Slate echoes that
-  // write through `onChange`; the echo is not a user edit, so it must neither
-  // republish the draft nor reassign its context ownership.
   const restoredDraftRef = useRef<ComposerDraftSnapshot | null>(null);
   const accountEpoch = useWorkspaceContextStore((state) => state.accountEpoch);
-  const previousAccountEpochRef = useRef(accountEpoch);
+  const messageOwner = useWorkspaceContextStore((state) => state.messageOwner);
+  const previousAccountRef = useRef({ accountEpoch, messageOwner });
   const previousContextKeyRef = useRef<string | null>(null);
 
   useLayoutEffect(() => {
-    const accountChanged = previousAccountEpochRef.current !== accountEpoch;
-    if (accountChanged) {
-      previousAccountEpochRef.current = accountEpoch;
+    const previousAccount = previousAccountRef.current;
+    previousAccountRef.current = { accountEpoch, messageOwner };
+    const accountReset =
+      previousAccount.accountEpoch !== accountEpoch &&
+      !(
+        signedOutBecameGuest(previousAccount.messageOwner, messageOwner) &&
+        composerDraftContentEquals(
+          serializeEditorValue(editor.children),
+          readHomeComposerDraft(),
+        )
+      );
+    if (accountReset) {
       resetEditor(editor);
       setEditorValue(createEmptyValue());
       homeComposerDraftContextKey = null;
@@ -812,9 +720,6 @@ function HomeSurfaceContent({
       homeComposerDraftContextKey = contextKey;
       return;
     }
-    // Another mounted Home may have already rebound and cleared the store.
-    // Each editor must still discard its own prior-context content before
-    // restoration; that local clear must not publish over the current owner.
     if (previousContextKey !== null && previousContextKey !== contextKey) {
       const localDraft = serializeEditorValue(editor.children);
       if (localDraft.text.length > 0 || localDraft.fileReferences.length > 0) {
@@ -851,9 +756,7 @@ function HomeSurfaceContent({
       return;
 
     const rebind = resolveHomeContextRebind(homeScope);
-    // A draft another context owns is kept as a card, never thrown away
-    // (CAN-6798). An account change takes its draft with the account.
-    if (!accountChanged && !homeDraftIsBeingSent()) keepHomeDraftApart();
+    if (!accountReset && !homeDraftIsBeingSent()) keepHomeDraftApart();
     selectWorkspace(rebind.workspaceId, { keepBotTarget: true });
     resetEditor(editor);
     setEditorValue(createEmptyValue());
@@ -861,6 +764,7 @@ function HomeSurfaceContent({
     homeComposerDraftContextKey = null;
   }, [
     accountEpoch,
+    messageOwner,
     editor,
     homeScope,
     projects,
@@ -869,13 +773,9 @@ function HomeSurfaceContent({
     setDraft,
   ]);
 
-  // Run the context-change effect before the scope fallback. The fallback
-  // reads the live selection so it leaves the project that effect just chose
-  // in the same commit alone.
   const rebindOutOfScopeSelection = useCallback(
     (rebind: HomeContextRebind): void => {
       if (useHomeComposerStore.getState().linkContextSwitchPending) return;
-      // Never carried into another project: kept as a card (CAN-6798).
       if (!homeDraftIsBeingSent() && keepHomeDraftApart()) {
         resetEditor(editor);
         setEditorValue(createEmptyValue());
@@ -890,15 +790,8 @@ function HomeSurfaceContent({
     rebindOutOfScopeSelection,
     readHomeComposerWorkspaceId,
   );
-  // A cloud project runs no local workflow: picking one returns Home to a
-  // chat, which is all its send can start (CAN-6757).
   const cloudTarget = isHomeCloudTarget(workspaceId);
-  // Why voice mode last ended early on Home, shown above the composer with
-  // Try again. The composer's controls run voice mode itself; this reads the
-  // same session for Home's key.
   const homeVoiceMode = useComposerVoiceMode(null, !cloudTarget);
-  // The frame counts every notice it's given as showing, so the restore
-  // notices are given only while they have something to say.
   const showsRestoreNotices = useHomeComposerStore(
     (state) =>
       state.restoreNotice !== null ||
@@ -907,8 +800,6 @@ function HomeSurfaceContent({
         outboxCardShowsIn(card, state.workspaceId),
       ),
   );
-  // New task's draft survives a reload or quit (CAN-6798). Installed once per
-  // window, by whichever Home mounts first, and kept for the window's life.
   useEffect(() => {
     installHomeDraftPersistence();
   }, []);
@@ -929,9 +820,6 @@ function HomeSurfaceContent({
     )
       return;
     if (composerDraftContentEquals(serialized, readHomeComposerDraft())) return;
-    // A hidden, still-mounted surface (MainPage's embedded Home) cannot be
-    // edited by the user; any change it reports is stale and must not
-    // overwrite the draft the visible surface owns.
     if (!isSurfaceVisible(useNavigationStore.getState().activePage)) return;
     setDraft(serialized);
     homeComposerDraftContextKey =
@@ -944,12 +832,6 @@ function HomeSurfaceContent({
             : null;
   }
 
-  /**
-   * Re-syncs local editor state (`editorValue` / the store's `text` and
-   * `fileReferences`) after something mutated the Slate editor directly
-   * rather than through `handleEditorChange` — voice dictation finalizing a
-   * transcript or the shared composer menu inserting a command or file reference.
-   */
   function handleEditorExternallyChanged(): void {
     if (!isSurfaceVisible(useNavigationStore.getState().activePage)) return;
     const value = structuredClone(editor.children);
@@ -967,12 +849,6 @@ function HomeSurfaceContent({
     focusEditor(editor);
   }
 
-  /**
-   * Replaces the entire editor with `text` — used by the commands popup's
-   * "insert command" flow, matching `ChatInput`'s `replaceEditorText`
-   * behavior (the commands popup is a quick-trigger affordance, not an
-   * append-at-cursor one).
-   */
   const [hintDraftRevision, setHintDraftRevision] = useState(0);
   function handleInsertCommandText(text: string): void {
     setHintDraftRevision((revision) => revision + 1);
@@ -980,19 +856,13 @@ function HomeSurfaceContent({
     if (text) {
       Transforms.insertText(editor, text);
     }
-    // `handleEditorExternallyChanged` already ends by focusing the editor,
-    // which is what returns the caret after the commands popup closes.
     handleEditorExternallyChanged();
   }
 
-  // Consume a staged starter prompt (CAN-2361 v2 "Try now" from the deep-link
-  // landing when no worktree is selected). Replaces the draft deliberately —
-  // the request is an explicit user action, same as picking a command.
   const pendingHomeComposerText = useNavigationStore(
     (s) => s.pendingHomeComposerText,
   );
   const consumedHomeComposerNonceRef = useRef(0);
-  // Set by `HomeComposerControls` while nothing can pay for the staged model.
   const billingSendGuardRef = useRef<(() => boolean) | null>(null);
   useLayoutEffect(() => {
     if (variant !== 'page' || !pendingHomeComposerText) return;
@@ -1001,29 +871,15 @@ function HomeSurfaceContent({
     consumedHomeComposerNonceRef.current = pendingHomeComposerText.nonce;
     handleInsertCommandText(pendingHomeComposerText.text);
     useNavigationStore.getState().consumeHomeComposerTextRequest();
-    // handleInsertCommandText is a stable-by-usage plain function over refs
-    // and the memoized editor; the nonce is the effect's real trigger.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [variant, pendingHomeComposerText]);
 
-  // MCP-aware suggested prompts (CAN-1809). The draft's working set
-  // (`pluginSelections`) is the single source for BOTH suggestion
-  // eligibility and the send path; the effect below rebases an unedited
-  // working set whenever the workspace's defaults change (e.g. the async
-  // projects load finishing after `selectWorkspace` seeded a stale
-  // snapshot), so suggestions can never advertise an MCP the created task
-  // would not run with.
   const syncWorkspaceDefaultPluginSelections = useHomeComposerStore(
     (s) => s.syncWorkspaceDefaultPluginSelections,
   );
   const taskPlanPreset = useHomeComposerStore((s) => s.pendingTaskPlanPreset);
-  // The dialog opened from + › Workflow attaches instead of running, and
-  // never takes the onboarding preset.
   const attachingWorkflow = pipelineLauncher.ctx?.purpose === 'attach';
   const modalPreset = attachingWorkflow ? null : taskPlanPreset;
-  // The target and account an Attach a workflow dialog was opened for. Its
-  // list and settings belong to them, so it closes if either changes, and
-  // Insert never files them under another target.
   const attachOpenedForRef = useRef<string | null>(null);
   const liveAttachScope = useHomeComposerStore(
     (state) => `${homeLaunchTargetKey(state)}#${accountEpoch}`,
@@ -1044,16 +900,9 @@ function HomeSurfaceContent({
     syncWorkspaceDefaultPluginSelections();
   }, [workspaceDefaultsKey, workspaceId, syncWorkspaceDefaultPluginSelections]);
   const suggestionSelections = pluginSelections;
-  // CAN-3794: bring this editor in line with the draft of record when it
-  // mounts visible, is shown again, or its owner resets. Declared after the
-  // context rebind and staged starter-prompt effects so a required clear or
-  // an explicit replacement has already landed in the store when this reads
-  // it; when the editor already matches, selection and history stay put.
   useComposerDraftRestoration({
     editor,
     active: surfaceVisible,
-    // A send can finish after this view has remounted. Reset the editor that
-    // is visible now, rather than only the instance that initiated the send.
     resetRevision: draftGeneration,
     readDraft: readHomeComposerDraft,
     onRestore: (value, draft): void => {
@@ -1065,11 +914,6 @@ function HomeSurfaceContent({
     editor,
     allowAutofocus && surfaceVisible && variant === 'page',
   );
-  // Only the visible Home instance fetches inventory and records
-  // impressions: MainPage keeps an embedded instance mounted (hidden) under
-  // other pages, and a hidden surface must not consume an impression slot.
-  // Re-showing flips selections null -> non-null, which also refetches the
-  // MCP inventory so eligibility picks up auth changes made elsewhere.
   const suggestedPromptsFlagEnabled = useCanopyDesktopSuggestedPromptsEnabled();
   const { prompts: suggestedPrompts } = useSuggestedPrompts(
     !suggestedPromptsFlagEnabled ||
@@ -1086,23 +930,10 @@ function HomeSurfaceContent({
     markSuggestedPromptInserted(HOME_COMPOSER_KEY);
   }
 
-  // ---------------------------------------------------------------------
-  // Task F3: `@` mention file typeahead, backed by the target-aware file
-  // index (worktree checkout / cowork root / repo-shadow baseline — see
-  // `resolveHomeDiscoveryTarget` and `loadFileIndex`). Enabled whenever a
-  // workspace is selected and the composer isn't disabled, in both chat and
-  // pipeline mode. Workspace items (notes/prompts/attachments) join the
-  // candidate set for the selected workspace — for cowork targets these come
-  // from the cowork managed dirs; prompt mentions expand at send time
-  // (`homeSend`).
   const filesGuestGate = useDesktopFilesGuestGate(
     `${workspaceId}/${JSON.stringify(branchTarget)}`,
-    // Cloud targets take their own path; this computer's files need no
-    // account.
     { requireAccount: false },
   );
-  // A cloud project's notes, prompts and files are its web core's, not this
-  // computer's, so Home offers none of them as mentions (CAN-6757).
   const fileTypeaheadEnabled =
     Boolean(workspaceId) && !composerDisabled && !cloudTarget;
   useEffect(() => {
@@ -1116,9 +947,6 @@ function HomeSurfaceContent({
       filesGuestGate.status === 'signed-in' &&
       isCoworkChatTarget(workspaceId)
     ) {
-      // Cowork attachments are physically shared across Work Entries (the
-      // workspace-items cowork adapter ignores worktreeId), so staging keys
-      // stay on the legacy shared `home` bucket intentionally.
       void itemsStore.loadAttachments(
         workspaceId,
         COWORK_HOME_WORKTREE_ID,
@@ -1128,9 +956,6 @@ function HomeSurfaceContent({
   }, [fileTypeaheadEnabled, workspaceId, filesGuestGate]);
   const workspaceItemSources = useWorkspaceItemsStore(
     useShallow((s): WorkspaceItemMentionSources => {
-      // Fallbacks must be the stable module-level empties: a fresh `[]` per
-      // snapshot makes useShallow always see a change and loops the
-      // useSyncExternalStore subscription (React max-update-depth crash).
       if (!workspaceId) {
         return {
           notes: EMPTY_NOTE_ITEMS,
@@ -1155,14 +980,6 @@ function HomeSurfaceContent({
     [workspaceItemSources],
   );
 
-  // `branchTarget` itself isn't a primitive dep, so this reads it fresh from
-  // the store inside the effect via a stable string key computed by the
-  // store's own resolver logic (mirrored here only for the dependency array)
-  // — same pattern `HomeComposerControls` uses to reload discovery.
-  // `pr`/`linear-issue` intentionally collapse to the `new-worktree` key:
-  // like `new-worktree` they resolve discovery/file-index against the
-  // default-branch baseline shadow (no worktree exists yet — see
-  // `resolveHomeDiscoveryTarget`), so they key the file-index reload identically.
   const branchTargetKey =
     branchTarget.kind === 'worktree'
       ? `worktree:${branchTarget.worktreeId}`
@@ -1174,12 +991,6 @@ function HomeSurfaceContent({
     void loadFileIndex();
   }, [workspaceId, branchTargetKey, selectedRepoId, loadFileIndex]);
 
-  // ---------------------------------------------------------------------
-  // Shared catalog for slash, mention, and the plus button.
-  //
-  // Merge discovered and available inventory once. New-worktree targets
-  // often have no discovery yet; cached inventory still lets users enable
-  // a capability from any entry point without another subscription.
   const {
     commands: slashCommands,
     isRefreshing: slashCommandsRefreshing,
@@ -1194,9 +1005,6 @@ function HomeSurfaceContent({
     scopeKey: `${workspaceId}/${selectedRepoId}/${JSON.stringify(branchTarget)}/${mode}`,
     onChange: handleEditorExternallyChanged,
   });
-  // The menu opened: list the inventory cache again so the backend can
-  // re-check the inherited Cursor folders, which no Canopy mutation marks
-  // stale. Answered from the cache; a change arrives as the usual push.
   const composerMenuOpen = composerMenu.open;
   useEffect(() => {
     if (composerMenuOpen) void reloadInventory();
@@ -1229,18 +1037,7 @@ function HomeSurfaceContent({
     : selectedWorkspace?.type === 'cowork'
       ? 'cowork'
       : branchTarget.kind;
-  // Work mode keeps the worktree/branch picker (and the base-branch picker
-  // that hangs off it) out of the New Task composer (CAN-1817): the send
-  // still targets a new worktree, the user just never has to choose one.
   const navigationMode = useNavigationMode();
-  // Work mode keeps the picker one step away rather than removing it: a
-  // "See more" link reveals it for the current workspace, and a pending
-  // picker request (the Linear onboarding CTA opening the issues tab) reveals
-  // it too so that flow keeps working. The reveal resets whenever the
-  // workspace or the mode changes.
-  // The reveal lives in the shared composer store, not in this instance:
-  // both Home surfaces stay mounted and share the target, so a hidden
-  // instance must never reset a target the visible one just picked.
   const branchPickerRevealed = useHomeComposerStore(
     (s) => s.branchPickerRevealed,
   );
@@ -1263,11 +1060,6 @@ function HomeSurfaceContent({
     hasBranchPickerWorkspace &&
     (navigationMode === 'code' || branchPickerRevealed);
   const canRevealBranchPicker = hasBranchPickerWorkspace && !showBranchPicker;
-  // Work mode says where the task will run in plain words instead of showing
-  // the developer picker: "New branch from main". The chip is the same
-  // control, one step away — clicking it reveals the full picker.
-  // Same base resolution as the visible base picker: the repo's default
-  // branch when known, else the checked-out branch.
   const collapsedBaseBranchName = useHomeComposerStore((s) => {
     if (!s.branchTargets) return null;
     const base = defaultNewWorktreeBaseTarget(s.branchTargets);
@@ -1280,9 +1072,6 @@ function HomeSurfaceContent({
     selectedWorkspace?.type === 'single-repo' &&
     branchTarget.kind === 'new-worktree' &&
     showBranchPicker;
-  // A target chosen while the picker was visible must not survive into Work
-  // mode as an invisible destination: with the picker hidden the send always
-  // creates a new worktree from the default branch (CAN-1817).
   const hiddenPickerNeedsReset =
     selectedWorkspace !== undefined &&
     selectedWorkspace.type !== 'cowork' &&
@@ -1334,8 +1123,11 @@ function HomeSurfaceContent({
       ? { worktreeId: branchTarget.worktreeId }
       : {}),
     ...(branchTarget.kind === 'pr' ? { prNumber: branchTarget.number } : {}),
-    ...(branchTarget.kind === 'linear-issue'
-      ? { issueIdentifier: branchTarget.identifier }
+    ...(branchTarget.kind === 'issue'
+      ? {
+          issueIdentifier: branchTarget.identifier,
+          issueProviderId: branchTarget.providerId,
+        }
       : {}),
     ...(selectedRepoId ? { workingDirectoryRepoId: selectedRepoId } : {}),
     attachmentCount: attachments.length,
@@ -1354,16 +1146,6 @@ function HomeSurfaceContent({
       : {}),
   });
 
-  /**
-   * Shared discovered-vs-available branch, mirroring `ChatInput`'s
-   * `handleSelectCommand`: discovered rows insert as-is; "available to
-   * enable" rows run the enable-and-insert flow (enable the backing
-   * skill/plugin as a MANUAL selection via `runInventoryCommand`, which
-   * routes through the F1 blend path, then insert the RESOLVED invocation
-   * text). `onInsertDiscovered`/`onInsertResolved` differ per caller: the
-   * inline menu replaces the `/` trigger range in place, while the Commands
-   * popup inserts at the caret, preserving the rest of the draft.
-   */
   function selectSlashCommand(
     cmd: SlashCommandData,
     onInsertDiscovered: () => void,
@@ -1410,31 +1192,16 @@ function HomeSurfaceContent({
     );
   }
 
-  /**
-   * Clipboard paste → staged attachments, mirroring `ChatInput.handlePaste`:
-   * pasted files with a real filesystem path import directly, while pathless
-   * blobs (a screenshot copied to the clipboard) round-trip through
-   * `createClipboardAttachments`. Text-only pastes fall through to Slate's
-   * default handling untouched. Staging resolves the same draft target the
-   * `+` menu's file picker and Linear staging use (`HomeComposerControls`),
-   * so pasted images land in the identical place and get picked up by the
-   * same send orchestrator.
-   */
   function handleEditorPaste(event: ClipboardEvent<HTMLDivElement>): void {
     const items = event.clipboardData?.items;
     if (!items || !Array.from(items).some((item) => item.kind === 'file'))
       return;
-    // The bot target sends text only, so a pasted file is refused with the
-    // way to attach it.
     if (homeBot.selected) {
       event.preventDefault();
       event.stopPropagation();
       setSendError('To attach files, choose Chats or a project.');
       return;
     }
-    // A cloud project has no folder to stage files in, and no local IPC may
-    // carry its id: the pasted files are held until Send uploads them to the
-    // new task's chat (CAN-6763).
     if (isHomeCloudTarget(useHomeComposerStore.getState().workspaceId)) {
       event.preventDefault();
       event.stopPropagation();
@@ -1540,16 +1307,6 @@ function HomeSurfaceContent({
 
   function handleEditorKeyDown(e: KeyboardEvent<HTMLDivElement>): void {
     if (composerMenu.handleKeyDown(e)) return;
-    // Enter sends; Shift+Enter inserts a newline via Slate's default
-    // behavior, and meta-modified Enter is excluded because `ChatInput`
-    // reserves Cmd+Enter combinations (plan-exit approval chords) — exact
-    // parity with its `!e.shiftKey && !e.metaKey` send condition. The shared
-    // menu owns keyboard focus while open. Routes through the same `handleSend` the send button
-    // uses, so it must replicate that button's disabled gating itself:
-    // `handleSend` guards on a missing workspace and pending imports; without this
-    // check Enter could open an empty pipeline task or fire while a send is
-    // already in flight even though the button is disabled for the same state.
-    // An empty chat draft intentionally creates a work area without a message.
     if (e.key !== 'Enter' || e.shiftKey || e.metaKey) return;
 
     const {
@@ -1580,35 +1337,6 @@ function HomeSurfaceContent({
     void handleSend();
   }
 
-  /**
-   * Pipeline mode opens the `task_ready` pipeline picker instead of sending
-   * immediately — opening that modal is inherently React state owned by
-   * `useTaskReadyPipelineLauncher`, so it can't live in the module-level
-   * `dispatchHomeSend` orchestrator. Chat mode (including cowork, existing
-   * worktree, new worktree, and other-branch targets) routes through
-   * `dispatchHomeSend`.
-   *
-   * The draft's `branchTarget` (or cowork) is resolved into the launcher's
-   * target shape via `resolveTaskReadyLaunchTarget` so pipeline mode honors
-   * the same branch picker selection chat mode does (Task C4) instead of
-   * always provisioning a new worktree.
-   */
-  /**
-   * Resets the local Slate editor after a successful chat-mode send and
-   * re-seeds the just-used workspace. `dispatchHomeSend` resets the store but
-   * cannot reach the editor's own content, so without this the stale prompt
-   * would stay visible (and re-serialize into the next send). Re-selecting the
-   * previous workspace — rather than leaving `workspaceId` null — is the
-   * least-surprising behavior: the seed effect only runs once, so a null
-   * workspace would strand the picker empty on the non-navigating
-   * scheduled-provision path where this surface stays mounted.
-   *
-   * When New task only moved to another workspace, mode, branch or base
-   * during the send (CAN-3933), `dispatchHomeSend` purges what was submitted
-   * via `clearSubmittedDraft()` and leaves `workspaceId` set. The `draftGeneration` bump it makes re-syncs the
-   * editor through `useComposerDraftRestoration`, so this only drops the
-   * now-empty draft's context owner.
-   */
   function clearComposerAfterSend(prevWorkspaceId: string): void {
     const { workspaceId, text, fileReferences } =
       useHomeComposerStore.getState();
@@ -1623,16 +1351,11 @@ function HomeSurfaceContent({
     selectWorkspace(prevWorkspaceId, { keepBotTarget: true });
   }
 
-  /** Detaches `attached` once it has run, unless it was replaced meanwhile. */
   function detachIfStillAttached(attached: TaskReadyPipelineInsertion): void {
     if (useHomeComposerStore.getState().selectedWorkflow === attached)
       useHomeComposerStore.getState().detachWorkflow();
   }
 
-  /**
-   * Opens the Attach a workflow dialog for the draft's project and branch
-   * (CAN-7513), on the attached workflow when there is one.
-   */
   function openAttachWorkflow(): void {
     const {
       workspaceId: draftWorkspaceId,
@@ -1660,18 +1383,14 @@ function HomeSurfaceContent({
               id: selectedWorkflow.id,
               source: selectedWorkflow.source,
             },
-            // Opened again on the attachment, the dialog starts from what was
-            // inserted, so Insert without edits keeps it as it was.
             review: selectedWorkflow,
           }),
     });
   }
 
-  /** Starts a Home send; see {@link HomeSendAttempt} for what it returns. */
   function handleSend(
     origin: 'user' | 'github-connect-resume' = 'user',
   ): HomeSendAttempt {
-    // The bot target sends only what the person typed, never a resend.
     if (homeBot.selected)
       return origin === 'user' ? sendHomeDraftToBot() : null;
     const sendAccountEpoch = useWorkspaceContextStore.getState().accountEpoch;
@@ -1696,11 +1415,8 @@ function HomeSurfaceContent({
     );
     if (!draftWorkspaceId) return null;
     if (pendingAttachmentImportIds.length > 0) return null;
-    // Billing dead end: keep the draft and open the model picker rather than
-    // start a chat whose first turn main would refuse.
     if (origin === 'user' && billingSendGuardRef.current?.() === true)
       return null;
-    // Use the controls' resolver against live state for Enter and click alike.
     const currentScope = getHomeScope();
     if (
       resolveHomeTargetReadiness({
@@ -1733,13 +1449,8 @@ function HomeSurfaceContent({
         branchTargets?.branches ?? [],
         base,
       );
-      // A workflow attached from + runs as inserted, with no dialog
-      // (CAN-7513); a run that fails opens the dialog on it. Otherwise (the
-      // onboarding Task Plan preset, a restored workflow-mode draft) Send
-      // opens the dialog to choose.
       const attached = useHomeComposerStore.getState().selectedWorkflow;
       if (attached === null) {
-        // The person chooses in the dialog: nothing is sent yet.
         void pipelineLauncher.open(draftWorkspaceId, taskText, target);
         return null;
       }
@@ -1754,19 +1465,15 @@ function HomeSurfaceContent({
             homeLaunchTargetKey(useHomeComposerStore.getState()),
         )
         .then((outcome) => {
-          // The workflow was inserted into this send.
           if (outcome === 'dispatched') detachIfStillAttached(attached);
           return outcome === 'dispatched';
         });
     }
 
-    // Captured before dispatch resets the draft.
     const submittedTask = snapshotHomeTask(variant);
     const submittedWorkspace = useProjectsStore
       .getState()
       .projects.find((project) => project.id === draftWorkspaceId);
-    // Recorded at submit so a send that fails before its turn starts is
-    // still counted (CAN-4630).
     if (origin === 'user') trackHomeChatSend();
     return (async (): Promise<boolean> => {
       const sent = await dispatchHomeSend();
@@ -1787,11 +1494,8 @@ function HomeSurfaceContent({
         const acceptedTurn =
           submittedSchedule === null &&
           (text.trim().length > 0 || attachments.length > 0);
-        // Counts toward the GitHub star prompt, which then shows in the new
-        // chat's composer; a brand without one has no store (CAN-5604).
         if (acceptedTurn)
           void getGitHubStarPromptStore()?.getState().noteTurnSent();
-        // Report accepted Home turns to the independent contextual tips.
         notifyHomeTaskSent({
           kind: 'chat',
           acceptedTurn,
@@ -1805,10 +1509,6 @@ function HomeSurfaceContent({
     })();
   }
 
-  // Resend once after connecting GitHub fixed this link's clone (CAN-4466).
-  // The send consumes the request; while it runs, the other mounted surface's
-  // send stops on isSending. A stale request is dropped without sending, and
-  // one a send never reached (an early return) is dropped after it.
   const pendingGitHubConnectResume = useHomeComposerStore(
     (s) => s.pendingGitHubConnectResume,
   );
@@ -1823,8 +1523,6 @@ function HomeSurfaceContent({
     }
     void handleSend('github-connect-resume');
     useHomeComposerStore.getState().consumeGitHubConnectResume();
-    // handleSend is a plain function over current store state; the nonce is
-    // the effect's real trigger.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [pendingGitHubConnectResume]);
 
@@ -1846,12 +1544,6 @@ function HomeSurfaceContent({
     ) ||
     linkProjectPreview !== null ||
     homeBot.target !== null;
-  // While the project picker previews a pasted link's destination, the
-  // branch and directory pickers would describe the other, still-selected
-  // project; the link panel under the composer names the branch instead.
-  // Only their display is withheld: hiding them through `showBranchPicker`
-  // would reset the selected project's branch choice (CAN-1817).
-  // The bot target has no branch or folder to pick either.
   const selectionPickersVisible =
     linkProjectPreview === null && !homeBot.selected;
   const showComposerContext =
@@ -1861,14 +1553,6 @@ function HomeSurfaceContent({
 
   const heading = useHomeHeading();
   const homeComposerRef = useRef<HTMLDivElement>(null);
-  // Billing setup gate: while nothing can run a model, the provider list
-  // replaces the composer box. The draft lives in `homeComposerStore` and the
-  // Slate editor object here, so it survives the swap both ways.
-  // A cloud (web-core) target is funded by the web account (its own keys,
-  // gateway or credits), which desktop readiness does not read, so the gate
-  // leaves it alone, as the Home send guard does.
-  // The project the next Home chat would start in, for the gate's policy
-  // dead-end check.
   const billingGateProjectId = workspaceId ?? homeScope.fallbackWorkspaceId;
   const canRetryDefault = useChatStore(
     (state) =>
@@ -1916,11 +1600,7 @@ function HomeSurfaceContent({
           </div>
         }
         aboveNotices={[
-          // Notice rows stay outside the composer; their frame owns the boundary.
           targetReadiness === 'unavailable' && !homeBot.selected ? (
-            // CAN-7038: Personal's Chats couldn't be set up in time. The
-            // draft and selection stay; Try again re-observes a request still
-            // running rather than stacking another behind it.
             <Notice
               key="home-default-chats"
               data-testid="home-default-chats-unavailable"
@@ -1948,10 +1628,6 @@ function HomeSurfaceContent({
               )}
             </Notice>
           ) : null,
-          // CAN-7326: the frame counts every entry as a showing notice, so a
-          // hidden notice must be null rather than render nothing. Change
-          // project opens this surface's own picker, which works in every
-          // Home variant and mode.
           seedFallbackNotice ? (
             <HomeUnavailableProjectNotice
               key="home-project-unavailable"
@@ -1987,9 +1663,6 @@ function HomeSurfaceContent({
             />
           ) : null,
           missingFolderRecovery ? (
-            // CAN-6019: an external project's folder moved or was renamed.
-            // Locate folder only reveals where it was; it doesn't repoint
-            // the project. No retry: sending again checks the folder afresh.
             <Notice
               errorSource="home-composer-missing-folder"
               displayErrorCode="external.state_changed"
@@ -1998,7 +1671,6 @@ function HomeSurfaceContent({
               intent="destructive"
               title="Couldn’t send"
               className="pointer-events-auto"
-              // Closing clears the failure; the next failed send shows again.
               onDismiss={(): void => setSendError(null)}
               dismissLabel="Dismiss"
               announceDetail
@@ -2034,8 +1706,6 @@ function HomeSurfaceContent({
             </Notice>
           ) : sendError &&
             sendErrorChooseModel?.message === inlineFailureText(sendError) ? (
-            // CAN-5021: a refused model keeps the whole draft in the
-            // composer; the primary action opens its model picker.
             <FirstSendFailedNotice
               key="send-error"
               data-testid="home-composer-error"
@@ -2051,34 +1721,19 @@ function HomeSurfaceContent({
               className="pointer-events-auto"
             />
           ) : sendError ? (
-            <DesktopErrorBanner
-              errorSource="home-composer-error"
+            <HomeSendErrorBanner
               key="send-error"
-              testId="home-composer-error"
-              className="pointer-events-auto"
-              onDismiss={(): void => setSendError(null)}
-              dismissLabel="Dismiss"
-              error={sendError.error}
-              {...(sendError.details === undefined
-                ? {}
-                : { details: sendError.details })}
-              blockMessageFromReplay
-              // The Home send guard lives in the composer controls, which the
-              // billing gate unmounts, so Retry would bypass it.
-              {...(sendErrorRetryable && !billingGateShown
-                ? {
-                    onRetry: (): void => {
+              onRetry={
+                billingGateShown
+                  ? null
+                  : (): void => {
                       void handleSend();
-                    },
-                    retrying: isSending,
-                  }
-                : {})}
+                    }
+              }
             />
           ) : null,
         ]}
         aboveContext={
-          // Keep the plan hint, tray and picker drawer together above the composer.
-          // The billing setup gate replaces the composer, so its drawer goes too.
           !billingGateShown &&
           (showComposerContext || planModeHint?.visible === true) && (
             <ComposerDrawer
@@ -2123,8 +1778,6 @@ function HomeSurfaceContent({
                           .setBranchPickerRevealed(true)
                       }
                     >
-                      {/* The shared tooltip reveals the truncated summary. */}
-
                       <span className="truncate">{collapsedBranchSummary}</span>
 
                       <ChevronDownMediumIcon size="sm" className="shrink-0" />
@@ -2165,12 +1818,6 @@ function HomeSurfaceContent({
                 dataTestId="home-composer"
                 className="z-20 w-full"
               >
-                {/* The org gateway a member has no working key for. Home is a
- composer like any other: without this, the first thing a
- new member of an enforcing org does is send a task that
- cannot run, with nothing on screen saying why. Kept inside
- the composer box so it does not shift the vertical center
- line anchored on the composer box. */}
                 <ModelGatewayKeyBanner
                   selectedGatewayOrganizationId={selectedGatewayOrganizationId}
                   selectedAiGatewayId={selectedAiGatewayId}
@@ -2188,8 +1835,6 @@ function HomeSurfaceContent({
                   onKeyDown={handleEditorKeyDown}
                   onPaste={handleEditorPaste}
                   placeholder={
-                    // While dictating, the empty box prompts for speech, as the
-                    // chat composer does.
                     voiceRecording
                       ? 'Start talking…'
                       : mode === 'pipeline'
@@ -2237,7 +1882,6 @@ function HomeSurfaceContent({
                   sendSpokenTurn={() => handleSend()}
                   billingSendGuardRef={billingSendGuardRef}
                   onEditorExternallyChanged={handleEditorExternallyChanged}
-                  // The bot gets text only: a project's commands don't run there.
                   commands={homeBot.selected ? [] : composerCommands}
                   commandsRefreshing={slashCommandsRefreshing}
                   isCodex={isCodexProvider}
@@ -2292,9 +1936,6 @@ function HomeSurfaceContent({
         }
         hanging={
           <>
-            {/* CAN-3606: the pasted-link destination, in every state, sits
-                centered under the composer rather than in the picker
-                overhang, so the composer and headline never move. */}
             {linkTargetVisible && !billingGateShown && !homeBot.selected && (
               <div
                 data-testid="home-link-target-slot"
@@ -2307,9 +1948,10 @@ function HomeSurfaceContent({
                 />
               </div>
             )}
+            {!cloudTarget && !homeBot.selected && (
+              <HomeIssueProjectSuggestion />
+            )}
             <div data-testid="home-mcp-sign-in">
-              {/* Signs in this computer's MCP servers; a cloud chat's servers
-                  are its web core catalog's, read once it opens. */}
               {mode === 'chat' && !cloudTarget && !homeBot.selected && (
                 <HomeMcpSignInStrip
                   selections={pluginSelections}
@@ -2347,16 +1989,12 @@ function HomeSurfaceContent({
               <HomeBelowComposerGallery />
             ) : (
               <>
-                {/* Continue leads so a returning user's way back to their
-                    work stays directly below the composer (CAN-4746). */}
                 <HomeContinueSection
                   onVisibilityChange={setContinueVisible}
                   interruptedActive={variant === 'page' && surfaceVisible}
                   isPageVariant={variant === 'page'}
                 />
 
-                {/* Its fix rows start a chat and send its first turn, which
-                    nothing can pay for while the billing setup gate shows. */}
                 {variant === 'page' &&
                   !billingGateShown &&
                   !homeBot.selected &&
@@ -2369,8 +2007,6 @@ function HomeSurfaceContent({
                     />
                   )}
 
-                {/* A suggested prompt fills the composer, which the billing
-                    setup gate replaces. */}
                 {suggestedPrompts.length > 0 && !billingGateShown && (
                   <SuggestedPromptChips
                     prompts={suggestedPrompts}
@@ -2398,16 +2034,9 @@ function HomeSurfaceContent({
           cwd={pipelineLauncher.ctx.cwd}
           repoChoices={pipelineLauncher.ctx.repoChoices}
           executionScope={pipelineLauncher.ctx.executionScope}
-          // One-shot preselection staged by the onboarding "Create a
-          // Task Plan" CTA (bundled implementation-plan pipeline + the
-          // lane-matched model input); cleared when the modal closes.
-          // Otherwise the workflow picked from the + menu (CAN-7261),
-          // which stays picked for the next send.
           initialPipelineId={
             modalPreset?.pipelineId ?? pipelineLauncher.ctx.initialPipeline?.id
           }
-          // Only the attached workflow is checked against the list, by id and
-          // source; the onboarding preset is an explicit request.
           {...(modalPreset === null &&
           pipelineLauncher.ctx.initialPipeline !== undefined
             ? {
@@ -2436,7 +2065,6 @@ function HomeSurfaceContent({
                 pipelineLauncher.close();
                 return;
               }
-              // Insert: the workflow and its settings ride the next Send.
               const [
                 pipelineId,
                 pipeline,
@@ -2460,12 +2088,8 @@ function HomeSurfaceContent({
             }
             const reviewed = pipelineLauncher.ctx?.review;
             const dispatched = await pipelineLauncher.run(...args);
-            // An attached workflow reviewed and run is done, as from Send.
             if (dispatched && reviewed !== undefined)
               detachIfStillAttached(reviewed);
-            // A failed run keeps the modal open on `runError`; the
-            // staged preset must survive so a retry does not reload
-            // the pipeline list from scratch.
             if (dispatched) {
               useHomeComposerStore.getState().stageTaskPlanPreset(null);
             }

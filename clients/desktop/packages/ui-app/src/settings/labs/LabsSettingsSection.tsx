@@ -63,18 +63,12 @@ function CardRow({
   );
 }
 
-/** The account settings card kit, for hosts without their own layout. */
 const CARD_LAYOUT: LabsExperimentsSectionLayout = {
   Section: CardSection,
   Group: CardGroup,
   Row: CardRow,
 };
 
-/**
- * Labs: one switch per experiment the host lists. Shared by desktop
- * Settings → Labs and web account Labs; the host supplies the rows and the
- * save path through `LabsSettingsPortProvider`.
- */
 export function LabsSettingsSection(): JSX.Element | null {
   const port = useLabsSettingsPort();
   if (port === null) return null;

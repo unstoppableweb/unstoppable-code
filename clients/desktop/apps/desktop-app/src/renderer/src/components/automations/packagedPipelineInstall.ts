@@ -9,20 +9,13 @@ import type {
   PreviewAutomationPipelinesResponse,
 } from '@canopy/desktop-shared/types';
 
-/** One pipeline a shared automation document carries in its package. */
 export interface SharedPackagedPipeline {
   key: string;
   name: string;
   pipelineContentHash: string;
-  /** The `worktree_pipeline` action's own pipeline (key `action`). */
   isActionPipeline: boolean;
 }
 
-/**
- * The document's `packaged` pipeline refs: a `worktree_pipeline` action's
- * own pipeline, or a prompt action's `pipelineDependencies`. Their YAML is
- * in the capability package, so only Stage A can install them.
- */
 export function sharedPackagedPipelines(
   automation: SharedAutomationDocument,
 ): SharedPackagedPipeline[] {
@@ -65,9 +58,7 @@ export interface PackagedPipelineReviewRow {
   key: string;
   name: string;
   status: PackagedPipelineReviewStatus;
-  /** The shared YAML of a pipeline the update rewrites, from the preview. */
   rawPipeline?: string;
-  /** What the update does to this pipeline's installed files, if anything. */
   fileChanges?: AutomationPipelineAssetChanges[];
 }
 
@@ -105,13 +96,6 @@ function hasFileChanges(change: AutomationPipelineAssetChanges): boolean {
   );
 }
 
-/**
- * Review rows for the packaged pipelines, from the preview (Stage A's dry
- * run) once it is in, because Stage A waits for the recipient to confirm.
- * Until then a fresh install shows each pipeline as being checked and an
- * update reports its plan. A recorded pipeline the update no longer lists
- * keeps its local copy and shows as no longer used.
- */
 export function packagedPipelineReviewRows({
   pipelines,
   updatePlan,
@@ -121,7 +105,6 @@ export function packagedPipelineReviewRows({
   pipelines: readonly SharedPackagedPipeline[];
   updatePlan?: AutomationPipelineUpdatePlan | null;
   preview?: PreviewAutomationPipelinesResponse | null;
-  /** Names a dropped pipeline by its local copy; the share no longer does. */
   localPipelineName?: (localPipelineId: string) => string | undefined;
 }): PackagedPipelineReviewRow[] {
   const recorded = new Map(
@@ -135,19 +118,34 @@ export function packagedPipelineReviewRows({
   );
   const rows: PackagedPipelineReviewRow[] = pipelines.map((pipeline) => {
     if (updatePlan) {
+      const recordedHash = recorded.get(pipeline.key);
       const entry = previewed.get(pipeline.key);
       if (entry) {
-        const status = previewStatus(entry);
         const fileChanges = entry.assetChanges.filter(hasFileChanges);
+        const definitionChanged = recordedHash !== entry.pipelineContentHash;
+        const status =
+          entry.outcome === 'created' && recordedHash !== undefined
+            ? definitionChanged ||
+              fileChanges.some(
+                (change) =>
+                  change.added.length +
+                    change.updated.length +
+                    change.overwritten.length >
+                  0,
+              )
+              ? 'update'
+              : 'unchanged'
+            : previewStatus(entry);
         return {
           key: pipeline.key,
           name: pipeline.name,
           status,
-          ...(status === 'update' ? { rawPipeline: entry.rawPipeline } : {}),
+          ...(status === 'update' && definitionChanged
+            ? { rawPipeline: entry.rawPipeline }
+            : {}),
           ...(fileChanges.length > 0 ? { fileChanges } : {}),
         };
       }
-      const recordedHash = recorded.get(pipeline.key);
       return {
         key: pipeline.key,
         name: pipeline.name,
@@ -190,11 +188,6 @@ export interface PackagedPipelineFileChangeLine {
   text: string;
 }
 
-/**
- * Review copy for what an update does to one pipeline's installed files.
- * Under `replace` it warns how many files edited on this computer it
- * overwrites; under `seed` it lists the files it leaves as they are.
- */
 export function packagedPipelineFileChangeLines(
   changes: readonly AutomationPipelineAssetChanges[],
 ): PackagedPipelineFileChangeLine[] {
@@ -229,7 +222,6 @@ export function packagedPipelineFileChangeLines(
   return lines;
 }
 
-/** Stage A's local pipeline for the `worktree_pipeline` action, if any. */
 export function stagedActionPipelineId(
   stage: InstallAutomationPipelinesResponse,
 ): string | undefined {

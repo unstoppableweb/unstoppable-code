@@ -1,7 +1,7 @@
-/**
- * Heading for paused pipeline input, shared by `PipelineRunPauseForm` and the
- * desktop `PauseInputPanel`.
- */
-export function pipelinePauseInputHeading(checkpointCount: number): string {
-  return checkpointCount === 1 ? 'Input required' : 'Inputs required';
+export function pipelinePauseInputHeading(
+  checkpoints: readonly { readonly kind: 'input' | 'action' }[],
+): string {
+  if (checkpoints.every((checkpoint) => checkpoint.kind === 'action'))
+    return 'Waiting for you';
+  return checkpoints.length === 1 ? 'Input required' : 'Inputs required';
 }

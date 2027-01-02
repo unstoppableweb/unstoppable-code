@@ -9,7 +9,6 @@ export interface RetryCountdownProps {
   exhausted: boolean;
 }
 
-/** Display a host-owned retry schedule; this component never dispatches work. */
 export function RetryCountdown({
   attempt,
   maxAttempts,
@@ -31,8 +30,6 @@ export function RetryCountdown({
   if (exhausted)
     return <>{`Gave up after ${attempt} of ${maxAttempts} attempts.`}</>;
   const attemptText = `try ${attempt} of ${maxAttempts}.`;
-  // Hosts render this inside a live region, so the ticking clock is hidden
-  // from screen readers; they hear the text only when the state changes.
   return (
     <>
       <span aria-hidden="true" className="tabular-nums">

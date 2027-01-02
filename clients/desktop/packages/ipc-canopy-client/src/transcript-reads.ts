@@ -1,11 +1,3 @@
-/**
- * Delegate transcript reads over the narrow `chat:read-delegation-*` channels
- * (CAN-7432), for a controller that has no transcript-read port of its own.
- * The host serves each read from the core transcript operations, only for a
- * delegation child of the named chat, and answers with the typed reply
- * envelope; this client validates the value against the same core schemas
- * the desktop's local reader uses. Reads resolve and never reject.
- */
 import type {
   CanopyCapabilities,
   DelegationBlocksPage,
@@ -36,7 +28,6 @@ const CANCELLED = { ok: false, kind: 'cancelled' } as const;
 const UNAVAILABLE = { ok: false, kind: 'unavailable' } as const;
 const FAILED = { ok: false, kind: 'failed' } as const;
 
-/** The channel was refused: by this controller's list or by the host. */
 function isRefused(error: unknown): boolean {
   if (typeof error !== 'object' || error === null || !('code' in error))
     return false;
@@ -46,7 +37,6 @@ function isRefused(error: unknown): boolean {
   );
 }
 
-/** The wire scope every delegation read carries. */
 function wireScope(source: TranscriptReadSource): Record<string, unknown> {
   return {
     projectId: source.scope.workspaceId,
@@ -63,10 +53,6 @@ function readPage(value: unknown): TranscriptReadResult<DelegationPage> {
   return page ? { ok: true, value: page } : FAILED;
 }
 
-// A read asks for at most 64 KiB and a byte decodes to at most one
-// character. Once sliced, that computer can still end the page with its
-// 22-character "Kept on this computer." in place of a cut-off Bot memory
-// block; anything longer isn't its (CAN-9785).
 const CONTENT_TEXT_LIMIT = 65_536 + 22;
 
 function readContent(
@@ -84,29 +70,11 @@ function readBlocks(
   const parsed =
     CoreChatTranscriptBoundedBlocksPageResultSchema.safeParse(value);
   if (!parsed.success) return FAILED;
-  const page = parsed.data;
-  return {
-    ok: true,
-    value: {
-      messageId: page.messageId,
-      firstBlockOrdinal: page.firstBlockOrdinal,
-      entries: page.entries,
-      blockCount: page.blockCount,
-      transcriptRevision: page.transcriptRevision,
-      ...(page.cursor !== undefined ? { cursor: page.cursor } : {}),
-      ...(page.nextBlockOrdinal !== undefined
-        ? { nextBlockOrdinal: page.nextBlockOrdinal }
-        : {}),
-      ...(page.runTruncated ? { runTruncated: page.runTruncated } : {}),
-    },
-  };
+  const { projection, ...page } = parsed.data;
+  void projection;
+  return { ok: true, value: page };
 }
 
-/**
- * One read of `source`, sending `request` on `channel`. A standalone-history
- * source is not served over these channels (CAN-7432): it resolves
- * `unavailable` without sending anything.
- */
 async function read<T>(
   channels: Pick<ChannelClient, 'invoke'>,
   channel: RemoteIpcChannel,
@@ -131,11 +99,6 @@ async function read<T>(
   return validate(envelope.data.value);
 }
 
-/**
- * A {@link TranscriptReadClient} over the delegation read channels. Block
- * pages need `delegationBlockReads`, read from `capabilities()` on each call;
- * a primary target's content is never read here.
- */
 export function createChannelTranscriptReadClient(
   channels: Pick<ChannelClient, 'invoke'>,
   capabilities: () => Pick<CanopyCapabilities, 'delegationBlockReads'>,

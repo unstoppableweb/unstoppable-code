@@ -37,10 +37,6 @@ export function PipelineDetailPanelShell({
   );
 }
 
-/**
- * The shell, or only its contents when a host frames the panel itself (the
- * Designer's details panel, CAN-7836).
- */
 export function PipelineDetailPanelFrame({
   framed,
   title,

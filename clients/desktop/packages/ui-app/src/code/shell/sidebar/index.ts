@@ -13,16 +13,6 @@ export {
   type SidebarListRowGap,
 } from './SidebarList';
 export {
-  useBotFirstSectionLines,
-  type BotFirstSectionLines,
-} from './bot-first-section-lines';
-export {
-  NO_CHATS_YET_LABEL,
-  NO_PROJECTS_YET_LABEL,
-  SidebarNoneFoundRow,
-  type SidebarNoneFoundRowProps,
-} from './SidebarNoneFoundRow';
-export {
   SidebarComputerStatusRow,
   type SidebarComputerStatusRowProps,
 } from './SidebarComputerStatusRow';
@@ -54,7 +44,10 @@ export {
   type SidebarSectionRootReset,
   type SidebarSectionRootReturn,
 } from './sidebar-section-root';
-export { SHARED_WITH_YOU_SECTION_LABEL } from './shared-with-you-label';
+export {
+  SHARED_WITH_YOU_HIDDEN_NEWS_LABEL,
+  SHARED_WITH_YOU_SECTION_LABEL,
+} from './shared-with-you-label';
 export {
   SidebarPageNav,
   SidebarPageNavGroup,
@@ -68,6 +61,7 @@ export {
   CHATS_CONTENT_SELECTOR,
   CHATS_HEADER_SELECTOR,
   CHATS_HEADER_STUCK_ATTR,
+  CHATS_HEADER_SEAT_BOTTOM_ATTR,
   CHATS_ROW_ATTR,
   CHATS_ROW_SELECTOR,
   chatsOcclusionBottom,
@@ -105,6 +99,7 @@ export {
 
 export {
   CodeSidebarItemGroups,
+  codeSidebarItemGroupRowMenu,
   type CodeSidebarItemGroupCommands,
 } from './CodeSidebarItemGroups';
 export * from './sidebar-item-groups-model';
@@ -126,3 +121,12 @@ export {
   type CustomizeSidebarLayout,
   type CustomizeSidebarModalProps,
 } from './CustomizeSidebarModal';
+
+export {
+  HoistedPinnedChatsList,
+  hoistedPinnedPositionLabel,
+  stepHoistedPinnedKeyboardDrag,
+  type HoistedPinnedChatElementCallback,
+  type HoistedPinnedChatsListProps,
+  type HoistedPinnedKeyboardDragState,
+} from './HoistedPinnedChatsList';

@@ -19,8 +19,6 @@ function decline(): never {
 
 const SKILL_READ_CONCURRENCY = 4;
 
-// Settle one small batch at a time. Consume in tree order so the first
-// duplicate still wins and a failed file prevents starting another batch.
 async function* readSkillDocuments(
   paths: string[][],
   base: string,
@@ -46,8 +44,6 @@ async function* readSkillDocuments(
   }
 }
 
-// Follow the desktop source parser for ordinary GitHub references. Anything
-// ambiguous, private, incomplete or beyond this read budget goes to main.
 export async function discoverSkills(
   store: SkillStoreListOptions,
   input: string,
@@ -160,15 +156,12 @@ export async function discoverSkills(
           sourcePath: parts.slice(0, -1).join('/') || '.',
         });
     }
-    // A concurrent install can finish during the network round trip.
     const current = await installedSkillNames(store, sourceId);
     if (
       current.size !== installed.size ||
       [...installed].some((name) => !current.has(name))
     )
       return decline();
-    // Main owns the member's safety preference and audits the full set,
-    // including already installed skills. Nothing here contacts an auditor.
     const riskInfo = Object.fromEntries(
       [...seen].map((name) => [name, { level: 'unknown', socketAlerts: null }]),
     );

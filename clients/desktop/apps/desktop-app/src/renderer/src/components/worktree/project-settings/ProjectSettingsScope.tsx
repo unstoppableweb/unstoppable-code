@@ -21,19 +21,9 @@ const SCOPE_OPTIONS = [
 interface ProjectSettingsScopeGroupProps {
   readonly scope: SettingsScope;
   readonly onScopeChange: (next: SettingsScope) => void;
-  /**
-   * The rows that save the shown tab: which worktree's canopy.json to read
-   * and Add to worktree for Source controlled, Save local for Local
-   * override.
-   */
   readonly children?: ReactNode;
 }
 
-/**
- * The Source controlled / Local override tabs. Each tab is saved by its own
- * action: canopy.json changes go into a worktree, and a local override is
- * written when Save local is pressed. Local overrides take priority.
- */
 export function ProjectSettingsScopeGroup({
   scope,
   onScopeChange,

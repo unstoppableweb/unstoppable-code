@@ -15,9 +15,6 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { createGitReadRunner } from '../git-read/runner';
 import type { GitReadCommand } from '../git-read/commands';
 
-// CAN-5138: `ls-remote` contacts origin through ssh or a credential helper.
-// The runner kills the whole process group at the deadline or on cancel, so
-// a helper Git starts cannot outlive the request.
 const HOST =
   process.platform === 'darwin' || process.platform === 'linux'
     ? process.platform
@@ -27,7 +24,6 @@ const posix = HOST ? describe : describe.skip;
 let dir = '';
 let repo = '';
 const pids = new Set<number>();
-/** Ends every read a test leaves running, so none outlives its test. */
 let teardown = new AbortController();
 const inflight: Array<Promise<unknown>> = [];
 
@@ -40,7 +36,6 @@ function alive(pid: number): boolean {
   }
 }
 
-// Both polls end with their test's teardown, even after a test timeout.
 async function gone(pid: number, ms = 5000): Promise<boolean> {
   const { signal } = teardown;
   const end = Date.now() + ms;
@@ -60,7 +55,6 @@ async function until(condition: () => boolean, ms = 10_000): Promise<void> {
   }
 }
 
-/** This process's environment without Git's own, and no user or system config. */
 function environment(): Record<string, string> {
   const kept = Object.entries(process.env).filter(
     (entry): entry is [string, string] =>
@@ -77,10 +71,6 @@ function git(...args: string[]): void {
   execFileSync('git', args, { cwd: repo, env: environment() });
 }
 
-/**
- * A helper that records its PID and the non-interactive switches it
- * inherited, ignores SIGTERM and blocks: only a forced group kill ends it.
- */
 function blockingHelper(name: string): {
   readonly file: string;
   readonly record: string;
@@ -101,10 +91,6 @@ function blockingHelper(name: string): {
   return { file, record };
 }
 
-/**
- * Whether the helper finished its record: `>` creates the file before
- * printf fills it, and an empty record would parse as PID 0.
- */
 function written(record: string): boolean {
   try {
     return readFileSync(record, 'utf8').endsWith('\n');
@@ -128,10 +114,6 @@ function recorded(record: string): {
   return { pid: parsed, prompt, interactive };
 }
 
-/**
- * Rejects 0, 1 and negatives: signalling those reaches this process group
- * (or every process), not the helper.
- */
 function helperPid(text: string): number | undefined {
   const pid = Number(text);
   return Number.isSafeInteger(pid) && pid > 1 ? pid : undefined;
@@ -141,7 +123,6 @@ const remoteHead: GitReadCommand = {
   kind: 'git-remote-head',
   executable: 'git',
 };
-// Stopping starts 1 s before this: a loaded macOS can take seconds to start a fresh script.
 const DEADLINE_MS = 6_000;
 const runner = (): ReturnType<typeof createGitReadRunner> =>
   createGitReadRunner({
@@ -149,7 +130,6 @@ const runner = (): ReturnType<typeof createGitReadRunner> =>
     timing: { cleanupReserveMs: 1_000, escalateMs: 200, drainMs: 100 },
   });
 
-/** Runs a read expected to fail, and settles with its error. */
 function failedRead(
   command: GitReadCommand,
   request: {
@@ -176,7 +156,6 @@ function failedRead(
 }
 
 let server: Server | undefined;
-/** An HTTP origin that asks for credentials on every request. */
 async function challengingOrigin(): Promise<string> {
   server = createServer((_request, response) => {
     response.writeHead(401, { 'WWW-Authenticate': 'Basic realm="canopy"' });
@@ -195,13 +174,11 @@ beforeEach(() => {
   execFileSync('git', ['init', '--quiet', repo], { env: environment() });
 });
 afterEach(async () => {
-  // A failed or timed-out test can leave a read, and its helpers, running.
   teardown.abort(new Error('The test ended.'));
   await Promise.all(inflight.splice(0));
   teardown = new AbortController();
   for (const name of readdirSync(dir)) {
     const record = join(dir, name);
-    // A partial record could hold a truncated, unrelated PID.
     if (!name.endsWith('.record') || !written(record)) continue;
     const [text = ''] = readFileSync(record, 'utf8').split(' ');
     const pid = helperPid(text);
@@ -210,9 +187,7 @@ afterEach(async () => {
   pids.forEach((pid) => {
     try {
       process.kill(pid, 'SIGKILL');
-    } catch {
-      // Already gone, as the test expects.
-    }
+    } catch {}
   });
   pids.clear();
   server?.closeAllConnections();
@@ -250,7 +225,6 @@ posix('ls-remote helpers end with the request', () => {
       await until(() => written(helper.record));
       const { pid, prompt, interactive } = recorded(helper.record);
       expect(alive(pid)).toBe(true);
-      // The helper inherited the non-interactive switches (D8).
       expect([prompt, interactive]).toEqual(['0', 'never']);
       await expect(settled).resolves.toMatchObject({
         code: 'deadline_exceeded',
@@ -260,7 +234,6 @@ posix('ls-remote helpers end with the request', () => {
     20_000,
   );
 
-  // CAN-5496: a forwarded environment cannot re-enable prompts.
   it.each([
     ['an ssh transport', sshOrigin],
     ['a credential helper', credentialOrigin],
@@ -311,10 +284,6 @@ posix('ls-remote helpers end with the request', () => {
   );
 });
 
-/**
- * A Git stand-in that starts a SIGTERM-ignoring helper and blocks, but exits
- * on SIGTERM itself: a graceful stop would end it first and leave the helper.
- */
 function gitStartingHelper(): {
   readonly file: string;
   readonly record: string;

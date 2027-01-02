@@ -12,7 +12,6 @@ function devLog(message: string): void {
   console.info(message);
 }
 
-/** The chat's catalog over the web-core relay, or null without the relay. */
 export function useCloudChatCatalog(
   target: CloudChatThreadTarget,
 ): CloudChatCatalog | null {

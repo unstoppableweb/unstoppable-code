@@ -13,15 +13,10 @@ import {
 } from './shared-artifact-failure-copy';
 import { newSharedArtifactIdempotencyKey } from './shared-artifact-view-model';
 
-/** Update from file or folder, for the gallery and the viewer's ⋯ menu. */
 export interface SharedArtifactUpdate {
-  /** The client can find an artifact's source and publish a revision. */
   readonly available: boolean;
-  /** An update of this artifact is in flight. */
   readonly isUpdating: (artifactId: string) => boolean;
-  /** Finds the artifact's source and publishes it; a public link asks first. */
   readonly update: (artifact: SharedArtifact) => void;
-  /** The confirmation a public artifact's update is waiting on, or null. */
   readonly confirmation: JSX.Element | null;
 }
 
@@ -30,11 +25,6 @@ interface PendingRepublish {
   readonly source: SharedArtifactSource;
 }
 
-/**
- * Publishes an artifact's source again as a new revision (CAN-8227,
- * CAN-8229). Capability-gated: without the client's `findSource` and
- * `revise` nothing is available, and the host offers no Update.
- */
 export function useSharedArtifactUpdate({
   client,
   notify,
@@ -44,19 +34,14 @@ export function useSharedArtifactUpdate({
   readonly notify: ShareNotify;
   readonly onUpdated: (artifact: SharedArtifact) => void;
 }): SharedArtifactUpdate {
-  // Artifacts with an update in flight; each tile or menu says so.
   const [updating, setUpdating] = useState<ReadonlySet<string>>(
     () => new Set(),
   );
   const [pending, setPending] = useState<PendingRepublish | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  // One key per artifact's update, kept across a failure whose outcome is
-  // unknown, so a retry replays rather than publishing a second revision.
   const reviseKeysRef = useRef(new Map<string, string>());
   const updatingRef = useRef(new Set<string>());
-  // The confirmed publish is in flight. A ref, not `busy`, so a second
-  // confirm before the next render can't start another (CAN-8232).
   const confirmingRef = useRef(false);
 
   const markUpdating = useCallback((artifactId: string, on: boolean): void => {
@@ -65,7 +50,6 @@ export function useSharedArtifactUpdate({
     setUpdating(new Set(updatingRef.current));
   }, []);
 
-  /** Publishes `source`; a failure shows in the confirmation when one asked. */
   const revise = useCallback(
     async (
       artifact: SharedArtifact,
@@ -88,8 +72,6 @@ export function useSharedArtifactUpdate({
         notify({ tone: 'success', message: SHARED_ARTIFACT_COPY.updated });
         return true;
       } catch (failure) {
-        // A changed source needs a new key; any other failure keeps it, so
-        // a retry after a lost answer replays the same revision.
         if (sharedArtifactSourceChanged(failure)) keys.delete(artifact.id);
         const message = sharedArtifactPublishFailureCopy(
           failure,
@@ -122,7 +104,6 @@ export function useSharedArtifactUpdate({
           return;
         }
         const { source } = found;
-        // A public link asks first: its viewers see the new version at once.
         if (artifact.public.enabled) {
           setError(null);
           setPending({ artifact, source });

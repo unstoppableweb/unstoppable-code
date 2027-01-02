@@ -1,8 +1,6 @@
-/** Title-query eligibility shared by the picker and core hosts. */
 export const PR_TITLE_SEARCH_MAX_INPUT_LENGTH = 100;
 export const PR_TITLE_SEARCH_MAX_QUERY_LENGTH = 256;
 
-/** Return individually quoted title tokens; never interpret user qualifiers. */
 export function normalizePullRequestTitleQuery(value: unknown): string {
   if (typeof value !== 'string' || !value.trim()) {
     throw new PullRequestTitleQueryError(
@@ -27,10 +25,8 @@ export function normalizePullRequestTitleQuery(value: unknown): string {
   return tokens.map((token) => `"${token}"`).join(' ');
 }
 
-/** Validation errors keep Error's legacy name and message across IPC. */
 export class PullRequestTitleQueryError extends Error {}
 
-/** Apply GitHub's limit after quoting and repository scoping, before I/O. */
 export function scopePullRequestTitleQuery(
   repository: { owner: string; repo: string },
   normalizedQuery: string,

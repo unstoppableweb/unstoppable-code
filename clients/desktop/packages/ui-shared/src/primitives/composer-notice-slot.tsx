@@ -1,9 +1,5 @@
 'use client';
 
-// The single slot above a chat's composer: every notice registers its kind
-// with the nearest `ComposerNoticeScope`, and only the highest-ranked one
-// renders. Ranks live in `composer-notice-order.ts`.
-
 import {
   createContext,
   useContext,
@@ -23,11 +19,6 @@ import {
 } from './composer-notice-order';
 import { warnComposerNoticeOnce } from './composer-notice-dev';
 
-/**
- * `pending` before the notice has registered (it renders nothing and never
- * drops), `shown` while it holds the slot, `waiting` while a higher notice
- * does.
- */
 export type ComposerNoticeSlotStatus = 'pending' | 'shown' | 'waiting';
 
 interface SlotEntry {
@@ -35,11 +26,6 @@ interface SlotEntry {
   readonly sequence: number;
 }
 
-/**
- * One chat's entries, outside React state, so a registration never
- * re-renders the host. Every change notifies every subscriber; each notice's
- * `useSyncExternalStore` re-renders only when its own status changed.
- */
 class ComposerNoticeSlotStore {
   private readonly entries = new Map<string, SlotEntry>();
   private readonly listeners = new Set<() => void>();
@@ -98,24 +84,11 @@ interface ComposerNoticeScopeValue {
 const ComposerNoticeScopeContext =
   createContext<ComposerNoticeScopeValue | null>(null);
 
-/**
- * `inactive` below an inactive scope (its notices render as if unscoped),
- * `suspended` below a hidden composer (its notices render nothing). Every
- * scope nested there keeps the mode, so none comes back to life.
- */
 type ComposerNoticeScopeMode = 'live' | 'inactive' | 'suspended';
 
 const ComposerNoticeScopeModeContext =
   createContext<ComposerNoticeScopeMode>('live');
 
-/**
- * One chat's composer slot. A nested scope with the same `scopeKey` reuses
- * this one; a different key starts its own slot, so a second chat rendered
- * inside a chat surface never competes with the outer chat's notices, and a
- * chat switch never ranks the old chat's notices against the new one's.
- * An inactive scope (a hidden, kept-alive chat) registers nothing: its
- * notices render as if no scope were above, and never drop.
- */
 export function ComposerNoticeScope({
   scopeKey,
   active = true,
@@ -144,13 +117,6 @@ export function ComposerNoticeScope({
   );
 }
 
-/**
- * Takes a mounted but hidden composer out of its chat's slot while
- * `suspended` (a queued-message editor shows in its place): its stack's
- * notices render nothing, register nothing and never drop, so none records
- * being seen, and the visible composer has the slot to itself. Render it
- * whether or not it is suspended, so the composer below keeps its state.
- */
 export function ComposerNoticeSuspend({
   suspended,
   children,
@@ -171,14 +137,12 @@ export function ComposerNoticeSuspend({
   );
 }
 
-/** Whether this composer is suspended from its chat's slot. */
 export function useComposerNoticeSuspended(): boolean {
   return useContext(ComposerNoticeScopeModeContext) === 'suspended';
 }
 
 const ComposerNoticeStackContext = createContext(false);
 
-/** Marks its children as the members of a composer's notice stack. */
 export function ComposerNoticeStackMembers({
   children,
 }: {
@@ -191,7 +155,6 @@ export function ComposerNoticeStackMembers({
   );
 }
 
-/** Whether a `Notice` renders as a member of a composer's notice stack. */
 export function useInsideComposerNoticeStack(): boolean {
   return useContext(ComposerNoticeStackContext);
 }
@@ -200,10 +163,6 @@ const ComposerNoticeRankContext = createContext<ComposerNoticeKind | null>(
   null,
 );
 
-/**
- * Sets the rank of the `Notice`s below it, so a host can rank a wrapper
- * component at its call site without the wrapper taking a prop.
- */
 export function ComposerNoticeRank({
   kind,
   children,
@@ -218,16 +177,10 @@ export function ComposerNoticeRank({
   );
 }
 
-/** The rank set by the nearest `ComposerNoticeRank`, if any. */
 export function useComposerNoticeRankContext(): ComposerNoticeKind | null {
   return useContext(ComposerNoticeRankContext);
 }
 
-/**
- * Resets the composer stack for content that portals or overlays away from
- * it (a dialog, popover or sheet opened from a stack member): a `Notice` in
- * there is not a composer notice and always renders.
- */
 export function ComposerNoticeOverlayBoundary({
   children,
 }: {
@@ -246,12 +199,6 @@ export function ComposerNoticeOverlayBoundary({
   );
 }
 
-/**
- * Marks a notice whose owner already holds its place in the slot (through
- * `useComposerNoticeRankedSlot` or `useComposerNoticeSlot`) and renders it
- * only while it shows: a `Notice` below doesn't register a second time.
- * The scope stays, so a nested chat surface still finds it.
- */
 export function ComposerNoticeClaimed({
   children,
 }: {
@@ -270,30 +217,16 @@ const subscribeNothing = (): (() => void) => () => {};
 const shownSnapshot = (): ComposerNoticeSlotStatus => 'shown';
 const pendingSnapshot = (): ComposerNoticeSlotStatus => 'pending';
 
-/**
- * Registers a notice of `kind` with the nearest scope and returns whether it
- * holds the slot. Call it on every render. With a `null` kind, or no scope
- * above, it registers nothing and returns `shown`, so a notice outside a
- * composer behaves as before. A registered caller must render something
- * while `shown`: an empty winner blanks every notice below it, so pass
- * `null` whenever there is nothing to render.
- *
- * `onOutranked` runs once, after commit, each time a `drop` kind becomes
- * `waiting` (on registration, or after it has shown); a new handler
- * identity doesn't run it again.
- */
 export function useComposerNoticeSlot(
   kind: ComposerNoticeKind | null,
   options?: {
     onOutranked?: () => void;
-    /** Names the notice in development warnings, such as its test id. */
     label?: string;
   },
 ): ComposerNoticeSlotStatus {
   const scope = useContext(ComposerNoticeScopeContext);
   const mode = useContext(ComposerNoticeScopeModeContext);
   const store = kind === null ? null : (scope?.store ?? null);
-  // A suspended (hidden) composer's member holds nothing and shows nothing.
   const unscoped =
     mode === 'suspended' && kind !== null ? pendingSnapshot : shownSnapshot;
   const id = useId();
@@ -311,8 +244,6 @@ export function useComposerNoticeSlot(
     store !== null
       ? (): ComposerNoticeSlotStatus => store.status(id)
       : unscoped,
-    // Layout effects don't run on the server: a scoped notice renders
-    // nothing there and settles after hydration.
     store !== null ? pendingSnapshot : unscoped,
   );
 
@@ -321,10 +252,6 @@ export function useComposerNoticeSlot(
   useEffect(() => {
     onOutrankedRef.current = onOutranked;
   }, [onOutranked]);
-  // Once per outranked spell of a kind: StrictMode's development re-run of
-  // effects keeps refs, so it doesn't drop twice, and a notice that stays
-  // mounted after its drop isn't dropped again in a loop. Showing again
-  // re-arms it, so a later outranking drops that news too.
   const droppedRef = useRef<string | null>(null);
   const registrationKey = store !== null && kind !== null ? kind : null;
   const drops =
@@ -351,8 +278,6 @@ export function useComposerNoticeSlot(
     if (registrationKey === null || !drops || status !== 'waiting') return;
     if (droppedRef.current === registrationKey) return;
     droppedRef.current = registrationKey;
-    // The record of news the user never saw, as a refused background
-    // change is logged.
     // eslint-disable-next-line no-console -- the record of a dropped failure
     console.warn('Composer notice dropped behind a higher notice', {
       kind: registrationKey,
@@ -364,14 +289,6 @@ export function useComposerNoticeSlot(
   return status;
 }
 
-/**
- * For a member whose effects of being seen (an impression, a shared
- * suggestion claim, a focus grab) must wait until it holds the slot: while
- * `wants`, registers under the nearest `ComposerNoticeRank` inside a
- * composer stack, and returns the status (`shown` outside a stack or scope).
- * Render the notice only while `shown`, inside `ComposerNoticeClaimed`, and
- * pass `false` once it has nothing to render.
- */
 export function useComposerNoticeRankedSlot(
   wants: boolean,
   options?: { label?: string },

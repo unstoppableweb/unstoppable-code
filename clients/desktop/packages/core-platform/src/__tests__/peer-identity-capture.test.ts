@@ -197,7 +197,6 @@ it('reads a static daemon cdhash only under its team and identifier requirement 
     staticCdhash.mockClear();
     expect(() => read('canopyd')).toThrow('Peer identity request is invalid.');
     expect(staticCdhash).not.toHaveBeenCalled();
-    // An addon from before B1 has no static read: no expectation.
     exports = base;
     expect(read()).toEqual({ ok: false, reason: 'unavailable' });
   } finally {
@@ -219,7 +218,6 @@ it('reads the daemon cdhash only through its app bundle seal, under the team and
   const load = jest.spyOn(process, 'dlopen').mockImplementation((module) => {
     Object.assign(module, { exports });
   });
-  // Host-normalized, so the Windows run validates it too.
   const bundle = resolve('Canopy.app');
   const read = (app = bundle): unknown =>
     createPeerIdentityServices({
@@ -242,7 +240,6 @@ it('reads the daemon cdhash only through its app bundle seal, under the team and
       'anchor apple generic and certificate leaf[subject.OU] = "ABCDE12345" and identifier "canopyd"',
     );
     for (const [result, reason] of [
-      // A swapped daemon or a broken app seal.
       [{ state: 'refused', reason: 'seal' }, 'seal'],
       [{ state: 'refused', reason: 'requirement' }, 'requirement'],
       [{ state: 'refused', reason: 'unavailable' }, 'unavailable'],
@@ -262,7 +259,6 @@ it('reads the daemon cdhash only through its app bundle seal, under the team and
     ])
       expect(() => read(app)).toThrow('Peer identity request is invalid.');
     expect(sealedDaemonCdhash).not.toHaveBeenCalled();
-    // An addon from before CAN-9921 has no sealed read: no expectation.
     exports = base;
     expect(read()).toEqual({ ok: false, reason: 'unavailable' });
   } finally {

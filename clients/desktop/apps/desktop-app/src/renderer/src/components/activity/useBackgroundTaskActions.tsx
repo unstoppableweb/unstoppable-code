@@ -36,12 +36,9 @@ function backgroundProcessDetail(
     toolName: process.toolName,
     command: process.command,
     prompt: process.prompt,
-    // A `wf_` id, which a paired task's run is read by on its computer.
     runId: process.runId,
     ...(paired
       ? {
-          // That computer's own path isn't shown; its output is read there
-          // by the task's ids (CAN-8752), under this row's id as a handle.
           outputLocationLabel: null,
           ...(pairedOutputServed
             ? {
@@ -59,7 +56,6 @@ function backgroundProcessDetail(
   };
 }
 
-/** The workflow body the modal used to render inline; mounted only for workflow tasks. */
 // eslint-disable-next-line react-refresh/only-export-components
 function DesktopWorkflowRunBody({
   process,
@@ -80,11 +76,6 @@ function DesktopWorkflowRunBody({
   );
 }
 
-/**
- * A paired row's run id from its chat's launch receipts: by its tool-use id,
- * else by its provider task id, which names a row read from that computer's
- * live tasks without a tool-use id.
- */
 function launchRunId(
   launches: ReturnType<typeof collectWorkflowLaunches>,
   process: BackgroundProcess,
@@ -107,17 +98,10 @@ export function useBackgroundTaskActions({
   readonly projectId: string;
   readonly worktreeId: string;
   readonly processes: readonly BackgroundProcess[];
-  /** Receives the provider task id of the process whose modal opened, or null. */
   readonly onSelectedTaskIdChange?: (taskId: string | null) => void;
 }): BackgroundTaskHostActions {
-  // A paired task's workflow runs are read on its computer, by its chat's
-  // ids, where that computer serves them (CAN-9219).
   const pairedRunsServed = usePairedWorkflowRunReads(projectId) === 'served';
-  // Its background output is read there too, by ids (CAN-8752).
   const pairedOutputReads = usePairedBackgroundOutputReads(projectId);
-  // A paired row read from its computer's live tasks before its chat's
-  // transcript loaded has no run id yet; its chat's launch receipt names it
-  // once that arrives.
   const pairedTabs = useChatStore((state) =>
     isPairedComputerId(projectId)
       ? state.worktreeChats[`${projectId}/${worktreeId}`]?.tabs
@@ -161,9 +145,6 @@ export function useBackgroundTaskActions({
     if (paired) {
       const pairedActions: BackgroundTaskHostActions = {
         ...baseActions,
-        // Read under the provider's task id, else its launch receipt's;
-        // output that computer withholds shows as unavailable. Stop stays
-        // on that computer.
         readFullOutput: (outputSource) => {
           const process = processes.find((row) => row.id === outputSource);
           return readPairedBackgroundOutput(
@@ -210,8 +191,6 @@ export function useBackgroundTaskActions({
     }
     return {
       ...baseActions,
-      // Stop goes through `CanopyClient`; the task's own notification reports
-      // the end, so nothing here marks the card stopped.
       stopTarget: (task): BackgroundTaskStopRequest | null => {
         const process = findProcess(task);
         return process?.taskId
@@ -231,12 +210,9 @@ export function useBackgroundTaskActions({
             outputFile: outputSource,
           });
         } catch (error) {
-          // The separate Remote Control window reads by task id (CAN-9010).
           const process = processes.find(
             (row) => row.outputFile === outputSource,
           );
-          // The record is keyed by the provider's task id; a launch
-          // receipt's own id is the fallback.
           const ids = new Set([process?.taskId, process?.outputTaskId]);
           for (const taskId of ids) {
             if (!process || !taskId) continue;

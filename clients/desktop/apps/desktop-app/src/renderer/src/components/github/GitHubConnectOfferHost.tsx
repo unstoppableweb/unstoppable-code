@@ -17,11 +17,6 @@ const OFFER_INTRO: Record<GitHubConnectOfferKind, string> = {
   'home-link-add-project': 'Connect GitHub to continue adding this project.',
 };
 
-/**
- * The one app-level GitHub sign-in offered when a push, pull request or
- * project add first needs GitHub (CAN-4006, CAN-4466). Closing it settles
- * credentials and continues the interrupted action once.
- */
 export function GitHubConnectOfferHost(): JSX.Element | null {
   const { githubConnection } = useCapabilities();
   const offer = useGitHubConnectOfferStore((state) => state.offer);

@@ -1,13 +1,3 @@
-/*
- * CAN-4133: where each App Advisor DispatchAction type runs. `core` runs in
- * Electron main through the action router and never reaches a renderer;
- * `presentation` reaches a window only through an interface lease;
- * `host_presentation` is Electron main's own window code, gated on the main
- * window's lease; `legacy` still runs in the renderer dispatcher, only while
- * the main window's lease is live, and may only shrink
- * (check:advisor-action-dispositions).
- */
-
 export const APP_ADVISOR_ACTION_GRANTS = Object.freeze([
   'core.archive.write',
   'core.browser.write',
@@ -25,7 +15,6 @@ export const APP_ADVISOR_ACTION_GRANTS = Object.freeze([
   'core.sharing.write',
   'core.workspace.write',
   'core.worktree.write',
-  'worker.codeGraph.write',
   'worker.filesystem.write',
   'worker.git.write',
   'worker.script.execute',
@@ -37,7 +26,6 @@ export type AppAdvisorCoreExecutor =
   | 'script-preferences'
   | 'chat-history'
   | 'transcript-read'
-  | 'code-graph'
   | 'browser'
   | 'delegation-read'
   | 'delegation-control'
@@ -76,7 +64,6 @@ export type AppAdvisorActionDisposition =
       readonly kind: 'core';
       readonly access: 'read';
       readonly executor: AppAdvisorCoreExecutor;
-      /** CAN-6008: only while the session binds the main window's lease. */
       readonly requiresInterface?: true;
     }
   | {
@@ -85,21 +72,9 @@ export type AppAdvisorActionDisposition =
       readonly executor: AppAdvisorCoreExecutor;
       readonly grants: readonly AppAdvisorActionGrant[];
       readonly revision: 'domain' | 'none';
-      /** Runs its core write, then a best-effort ui.app_advisor.present reveal (D12). */
       readonly composite?: true;
-      /** worktree-chat.open_tab: with a chatId the action is pure presentation (D12). */
       readonly presentationWhenChatId?: true;
-      /**
-       * CAN-5999 D3: when the core route's guard fails, main presents the
-       * action through the main window's lease, which applies it in the
-       * window; with no lease the action is refused with the guard's reason.
-       */
       readonly presentationWhenGuarded?: true;
-      /**
-       * CAN-6008 (CAN-4133 N2): runs in main only while the session binds
-       * the main window's lease (`ui.app_advisor.present`); never headless,
-       * and a remote route never satisfies it.
-       */
       readonly requiresInterface?: true;
     }
   | { readonly kind: 'presentation' }
@@ -335,6 +310,39 @@ export const APP_ADVISOR_ACTION_DISPOSITIONS: Readonly<
     grants: Object.freeze(['core.chat.write'] as const),
     revision: 'none',
   }),
+  'bots.decision.list': Object.freeze({
+    kind: 'core',
+    access: 'read',
+    executor: 'project-bot',
+  }),
+  'bots.decision.open': Object.freeze({
+    kind: 'core',
+    access: 'write',
+    executor: 'project-bot',
+    grants: Object.freeze(['core.config.write'] as const),
+    revision: 'none',
+  }),
+  'bots.decision.replace': Object.freeze({
+    kind: 'core',
+    access: 'write',
+    executor: 'project-bot',
+    grants: Object.freeze(['core.config.write'] as const),
+    revision: 'none',
+  }),
+  'bots.decision.update': Object.freeze({
+    kind: 'core',
+    access: 'write',
+    executor: 'project-bot',
+    grants: Object.freeze(['core.config.write'] as const),
+    revision: 'none',
+  }),
+  'bots.decision.withdraw': Object.freeze({
+    kind: 'core',
+    access: 'write',
+    executor: 'project-bot',
+    grants: Object.freeze(['core.config.write'] as const),
+    revision: 'none',
+  }),
   'bots.get': Object.freeze({
     kind: 'core',
     access: 'read',
@@ -365,7 +373,6 @@ export const APP_ADVISOR_ACTION_DISPOSITIONS: Readonly<
     access: 'read',
     executor: 'project-bot',
   }),
-  // BOTS-21: the calling Bot's own task monitors, in the Bots data store.
   'bots.monitor.list': Object.freeze({
     kind: 'core',
     access: 'read',
@@ -385,7 +392,6 @@ export const APP_ADVISOR_ACTION_DISPOSITIONS: Readonly<
     grants: Object.freeze(['core.config.write'] as const),
     revision: 'none',
   }),
-  // CAN-8128: records a proposal only; the person's accept writes the Bot.
   'bots.propose': Object.freeze({
     kind: 'core',
     access: 'write',
@@ -579,6 +585,11 @@ export const APP_ADVISOR_ACTION_DISPOSITIONS: Readonly<
     grants: Object.freeze(['core.browser.write'] as const),
     revision: 'none',
   }),
+  'browser.read_elements': Object.freeze({
+    kind: 'core',
+    access: 'read',
+    executor: 'browser',
+  }),
   'browser.reload': Object.freeze({
     kind: 'core',
     access: 'write',
@@ -754,58 +765,8 @@ export const APP_ADVISOR_ACTION_DISPOSITIONS: Readonly<
     access: 'read',
     executor: 'transcript-read',
   }),
-  // CAN-5974: permanent presentation reads, not migration debt. The main
-  // window serves them from the cloud chats its sidebar already loaded;
-  // App Advisor gains no web-core access.
   'cloud_chats.list': Object.freeze({ kind: 'presentation' }),
   'cloud_chats.open': Object.freeze({ kind: 'presentation' }),
-  'code-graph.build': Object.freeze({
-    kind: 'core',
-    access: 'write',
-    executor: 'code-graph',
-    grants: Object.freeze(['worker.codeGraph.write'] as const),
-    revision: 'none',
-  }),
-  'code-graph.compare_changes': Object.freeze({
-    kind: 'core',
-    access: 'read',
-    executor: 'code-graph',
-  }),
-  'code-graph.detect_changes': Object.freeze({
-    kind: 'core',
-    access: 'read',
-    executor: 'code-graph',
-  }),
-  'code-graph.explain': Object.freeze({
-    kind: 'core',
-    access: 'read',
-    executor: 'code-graph',
-  }),
-  'code-graph.get_context': Object.freeze({
-    kind: 'core',
-    access: 'read',
-    executor: 'code-graph',
-  }),
-  'code-graph.impact': Object.freeze({
-    kind: 'core',
-    access: 'read',
-    executor: 'code-graph',
-  }),
-  'code-graph.query': Object.freeze({
-    kind: 'core',
-    access: 'read',
-    executor: 'code-graph',
-  }),
-  'code-graph.review': Object.freeze({
-    kind: 'core',
-    access: 'read',
-    executor: 'code-graph',
-  }),
-  'code-graph.search': Object.freeze({
-    kind: 'core',
-    access: 'read',
-    executor: 'code-graph',
-  }),
   'code_review.open': Object.freeze({ kind: 'presentation' }),
   'collections.create': Object.freeze({
     kind: 'core',
@@ -1018,8 +979,6 @@ export const APP_ADVISOR_ACTION_DISPOSITIONS: Readonly<
     executor: 'shared-engine',
   }),
   'installed_items.force_mcp_removal': Object.freeze({
-    // The shared port still performs an ask-mode approval check; this grants
-    // no core.catalog.mcpServer.forceRemove authority to the advisor caller.
     kind: 'core',
     access: 'write',
     executor: 'shared-engine',
@@ -1040,8 +999,6 @@ export const APP_ADVISOR_ACTION_DISPOSITIONS: Readonly<
     grants: Object.freeze(['core.catalog.write'] as const),
     revision: 'none',
   }),
-  // CAN-7262: the port asks the person before turning sync off, in the
-  // Advisor window, so it needs an interface.
   'inventory_sync.get_state': Object.freeze({
     kind: 'core',
     access: 'read',
@@ -1147,7 +1104,6 @@ export const APP_ADVISOR_ACTION_DISPOSITIONS: Readonly<
   'navigation.go_forward': Object.freeze({ kind: 'presentation' }),
   'navigation.go_to_page': Object.freeze({ kind: 'presentation' }),
   'navigation.open_chat_turn': Object.freeze({ kind: 'presentation' }),
-  'navigation.open_code_graph': Object.freeze({ kind: 'presentation' }),
   'navigation.open_command_palette': Object.freeze({ kind: 'presentation' }),
   'navigation.open_customize_sidebar': Object.freeze({ kind: 'presentation' }),
   'navigation.open_editor_setup': Object.freeze({
@@ -1537,7 +1493,6 @@ export const APP_ADVISOR_ACTION_DISPOSITIONS: Readonly<
     grants: Object.freeze(['core.chat.write'] as const),
     revision: 'none',
   }),
-  // CAN-7298: the Remote Control dialog in this computer's main window.
   'remote_control.close_dialog': Object.freeze({
     kind: 'host_presentation',
     executor: 'shared-engine',
@@ -1862,8 +1817,6 @@ export const APP_ADVISOR_ACTION_DISPOSITIONS: Readonly<
     grants: Object.freeze(['core.sharing.write'] as const),
     revision: 'none',
   }),
-  // Headless artifact sharing (2026-12-11): a Slack or Bot turn runs with no
-  // window, so publishing runs in main as the signed-in person with no lease.
   'shared_artifact.list_audiences': Object.freeze({
     kind: 'core',
     access: 'read',
@@ -1876,15 +1829,17 @@ export const APP_ADVISOR_ACTION_DISPOSITIONS: Readonly<
     grants: Object.freeze(['core.sharing.write'] as const),
     revision: 'none',
   }),
-  // CAN-7749: hosted reads of the Slack thread behind a Slack tab's request.
-  // A Slack turn runs with no window, so these are core reads: no lease, no
-  // grant and no receipt (a retried turn reads again).
-  // CAN-9004: the other messaging channels' conversation read, on Slack's
-  // terms: a windowless core read with no lease, grant or receipt.
   'conversation.read': Object.freeze({
     kind: 'core',
     access: 'read',
     executor: 'conversation',
+  }),
+  'slack.send_message': Object.freeze({
+    kind: 'core',
+    access: 'write',
+    executor: 'shared-engine',
+    grants: Object.freeze(['core.integration.write'] as const),
+    revision: 'none',
   }),
   'slack_thread.open_file': Object.freeze({
     kind: 'core',
@@ -2087,8 +2042,6 @@ export const APP_ADVISOR_ACTION_DISPOSITIONS: Readonly<
     access: 'write',
     grants: Object.freeze(['core.workspace.write'] as const),
   }),
-  // CAN-8697: runs in main through the same core create and import the Add
-  // project dialog uses.
   'workspace.create_code_project': Object.freeze({
     kind: 'core',
     access: 'write',
@@ -2419,12 +2372,6 @@ export function appAdvisorActionDisposition(
     : undefined;
 }
 
-/** The 81 presentation types (D8); the renderer refuses any other type arriving on ui.app_advisor.present. */
-/** Core writes the main window's lease may apply when their guard fails (CAN-5999 D3). */
-/**
- * CAN-6008 B1: core writes main hands to a mounted Settings surface through
- * the main window's lease, inside the keyed run for their tool call.
- */
 export const APP_ADVISOR_SURFACE_REQUEST_ACTION_TYPES: ReadonlySet<string> =
   new Set(
     Object.entries(APP_ADVISOR_ACTION_DISPOSITIONS)

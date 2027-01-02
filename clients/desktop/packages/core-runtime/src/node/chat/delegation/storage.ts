@@ -2,6 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { constants, type BigIntStats, type Dir, type Stats } from 'node:fs';
 import * as fs from 'node:fs/promises';
 import path from 'node:path';
+import { setTimeout as sleep } from 'node:timers/promises';
 import { z } from 'zod';
 import { THINKING_LEVELS } from '@canopy/protocol/thinking';
 import {
@@ -51,8 +52,9 @@ import { DelegationReadMetadataError } from './record-read-metadata';
 import { isTerminalDelegationSummary } from './terminal-summary';
 
 export const DELEGATION_STORAGE_RECORD_MAX_BYTES = 32 * 1024 * 1024;
+const RECORD_RETRY_WINDOW_MS = 250;
+const RECORD_RETRY_DELAY_MS = 5;
 
-/** Record counts by format version, from the record prefixes. */
 export interface DelegationRecordVersionCounts {
   readonly v1: number;
   readonly v2: number;
@@ -61,28 +63,25 @@ export interface DelegationRecordVersionCounts {
 
 type DelegationRecordVersion = 1 | 2 | 3;
 
-// The record writers serialize `version` first, so a record's first bytes
-// name its version. Startup reads only these bytes and the last byte; any
-// other file is read and parsed in full (CAN-7164).
 const DELEGATION_RECORD_PREFIX_BYTES = 64;
 const DELEGATION_RECORD_PREFIX = /^\{"version":([123]),"/;
 const DELEGATION_RECORD_NAME =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.json$/i;
 const CLOSING_BRACE = 0x7d;
 
-/**
- * A listed record path that names a non-file at its open: the no-follow
- * open refused a link, or the opened file is not a regular file. This is
- * the directory-level "non-file entry" problem, so the scan fails; it is
- * never a damaged record.
- */
 class DelegationRecordNotFileError extends Error {
   public constructor() {
     super('Invalid delegation storage entry');
   }
 }
 
-/** The no-follow open refused a link: ELOOP, or EMLINK on some BSDs. */
+export class InvalidRetainedDelegationRecordError extends Error {
+  public constructor() {
+    super('Invalid retained delegation record');
+    this.name = 'InvalidRetainedDelegationRecordError';
+  }
+}
+
 function isNoFollowRefusal(error: unknown): boolean {
   return (
     constants.O_NOFOLLOW !== undefined &&
@@ -92,11 +91,6 @@ function isNoFollowRefusal(error: unknown): boolean {
     (error.code === 'ELOOP' || error.code === 'EMLINK')
   );
 }
-/**
- * One record's read for the startup scans: a record removed after the
- * directory listing is absent; any other failure to read or validate it
- * makes it damaged. Directory-level failures are not caught here.
- */
 async function recordOutcome<T>(
   read: () => Promise<T>,
   sameDirectory: () => Promise<boolean>,
@@ -108,7 +102,6 @@ async function recordOutcome<T>(
   try {
     return { kind: 'read', value: await read() };
   } catch (error) {
-    // A non-file at its open is directory-level: the scope fails.
     if (error instanceof DelegationRecordNotFileError) throw error;
     if (
       typeof error === 'object' &&
@@ -116,8 +109,6 @@ async function recordOutcome<T>(
       'code' in error &&
       error.code === 'ENOENT'
     ) {
-      // A missing record is absent only while the runs directory is the one
-      // the scan opened; a moved or replaced directory fails the scope.
       if (await sameDirectory()) return { kind: 'absent' };
       throw new Error('Delegation storage directory changed during the scan');
     }
@@ -137,19 +128,6 @@ function isMissing(error: unknown): boolean {
   );
 }
 
-/**
- * Opens a runs directory for a scan and verifies the directory it opened.
- * The scan identity is captured FIRST: where
- * O_DIRECTORY exists (POSIX), from a directory handle (O_DIRECTORY |
- * O_NOFOLLOW) and its fstat; without it (Windows, where those flags are
- * missing), from lstat, with ino from the NTFS file index. Then `validate`
- * runs the private-directory checks on the path, and lstat must still name
- * the captured directory, so the validated directory is the scanned one.
- * The check repeats right after opendir, through `verify`, and before
- * success. Remaining (stated residuals): an A->B->A double swap inside one
- * of these windows is not detected, and records are opened by path, not
- * relative to the opened directory (Node has no openat).
- */
 export async function openScanDirectory(
   directory: string,
   validate: () => Promise<boolean>,
@@ -184,8 +162,6 @@ export async function openScanDirectory(
   } catch (error) {
     await handle?.close();
     if (isMissing(error)) return undefined;
-    // Keep the private-directory errors (a link, not a directory, shared
-    // mode): validate reports them; any other failure stays as it is.
     await validate();
     throw error;
   }
@@ -201,7 +177,6 @@ export async function openScanDirectory(
   };
   let entries: Dir;
   try {
-    // The validated directory must be the captured one.
     if (!(await validate())) throw new Error(DIRECTORY_CHANGED);
     if (!(await verify())) throw new Error(DIRECTORY_CHANGED);
     entries = await fs.opendir(directory);
@@ -219,15 +194,12 @@ export async function openScanDirectory(
     identity: opened,
     verify,
     close: async (): Promise<void> => {
-      // Also the listing, when the scan stops before it reads every entry
-      // (an early mismatch); a listing that a loop finished is already closed.
       await entries.close().catch((): undefined => undefined);
       await handle?.close();
     },
   };
 }
 
-/** The identity of one record file, from a bigint stat. */
 interface RecordFileIdentity {
   readonly dev: bigint;
   readonly ino: bigint;
@@ -259,7 +231,6 @@ function sameIdentity(
   );
 }
 
-/** A partial read's answer when the file changed during that read. */
 const DELEGATION_RECORD_REREAD: unique symbol = Symbol('reread');
 const DELEGATION_STORAGE_TEXT_MAX_CHARACTERS = 16 * 1024 * 1024;
 const DELEGATION_STORAGE_TRANSCRIPT_MAX_ITEMS = 65_536;
@@ -348,12 +319,10 @@ const delivery = z.discriminatedUnion('status', [
   }),
 ]);
 const relativePath = z.string().min(1).max(4095);
-/** Earlier versions kept apply content inline, at most 64 KiB per image. */
 const legacyFileContent = z.string().max(65536).nullable();
 
 function isJsonData(value: unknown, depth = 0): boolean {
   if (depth > 64) return false;
-  // The storage serializer intentionally omits undefined object members.
   if (value === undefined) return true;
   if (value === null || typeof value === 'string' || typeof value === 'boolean')
     return true;
@@ -399,7 +368,6 @@ export function isStoredSnapshot(
   }
 }
 
-/** A file change earlier versions retained with each run, as full text. */
 const legacyFileChanges = z.array(
   z.looseObject({
     id: z.string(),
@@ -409,13 +377,6 @@ const legacyFileChanges = z.array(
 );
 type LegacyFileChange = z.output<typeof legacyFileChanges>[number];
 
-/**
- * Earlier versions retained each run's file changes as full text and recorded
- * applies by change id. The text is never written now, but records that still
- * carry it must load: the last applied version of each file becomes its
- * applied-file receipt, then the text and ids are dropped, in the current
- * state and in every retained run.
- */
 function migrateRetainedFileChanges(
   record: z.output<typeof storedRecord>,
 ): StoredDelegation {
@@ -606,7 +567,6 @@ const storedRecord = z
     interruptedGeneration: counter.optional(),
     stopRequested: stopRequest.optional(),
     stopRequests: z.array(stopRequest).max(64).optional(),
-    // Legacy: read and migrated; see migrateRetainedFileChanges.
     appliedChangeIds: z.array(z.uuid()).optional(),
     appliedFiles: z
       .array(z.strictObject({ path: relativePath, delegate: hash }))
@@ -781,7 +741,6 @@ const storedRecord = z
       error: error.optional(),
       outputTruncated: z.boolean(),
       approvalPending: z.boolean().optional(),
-      // Legacy: read and migrated; see migrateRetainedFileChanges.
       fileChanges: legacyFileChanges.max(64).optional(),
       stopReason: stopReason.optional(),
       cancelledByUser: z.boolean().optional(),
@@ -833,7 +792,6 @@ const storedRecord = z
       (record.state.stopReason === undefined ||
         record.state.stopReason === 'deadline_exceeded' ||
         record.state.status === 'cancelled') &&
-      // Only user and agent stops are attributed, each to its own kind.
       (record.state.stoppedBy === undefined ||
         record.state.stopReason === 'ancestor_stopped' ||
         record.state.stopReason ===
@@ -892,7 +850,6 @@ const managedMessageReceiptName = (operationId: string): string => {
   return `${digest}.json`;
 };
 
-/** One private record file's validated name and bytes. */
 export class PrivateDelegationRecordFile {
   constructor(
     readonly name: string,
@@ -903,8 +860,6 @@ export class PrivateDelegationRecordFile {
   }
 }
 
-// A record that doesn't parse, or is filed under another delegation's name, is
-// skipped rather than failing the whole load.
 const storedDelegationRecord = (
   text: string,
   name: string,
@@ -935,14 +890,12 @@ const storedDelegationRecord = (
   return name === `${record.state.delegationId}.json` ? record : undefined;
 };
 
-/** A point read treats invalid retained data as an error, never as absence. */
 function storedDelegationRecordStrict(
   text: string,
   name: string,
 ): StoredDelegation {
   const record = storedDelegationRecord(text, name);
-  if (record === undefined)
-    throw new Error('Invalid retained delegation record');
+  if (record === undefined) throw new InvalidRetainedDelegationRecordError();
   return record;
 }
 
@@ -959,11 +912,6 @@ function storedDelegationFile(
         'utf8',
       ),
     );
-  // Validate the exact JSON representation persisted on disk. Some trusted
-  // host projections contain frozen objects from another JS realm; they are
-  // plain data once serialized, and records are always reloaded as JSON.
-  // Parsing the normalized representation also ensures the strict schema
-  // rejects any durable field that it does not explicitly recognize.
   const serialized = JSON.stringify(record);
   if (typeof serialized !== 'string')
     throw new Error('Invalid delegation record');
@@ -975,23 +923,12 @@ function storedDelegationFile(
   );
 }
 
-/** Private local records only. Loaded records grant no execution or delivery authority. */
 export class FileDelegationStorage implements DelegationStorage {
   constructor(
     private readonly directory: string,
     private readonly options: {
       readonly create?: boolean;
-      /**
-       * Startup repair only: a commit never replaces a record file whose
-       * identity changed since this instance read it in full.
-       */
       readonly guardReplace?: boolean;
-      /**
-       * Startup discovery only: the runs directory identity (dev and inode,
-       * as discovery's lstat reports them) that the scan must open. A
-       * different or missing directory fails the scan, also with zero
-       * records, so the pass writes no checkpoint.
-       */
       readonly expectedDirectory?: {
         readonly dev: bigint;
         readonly ino: bigint;
@@ -1002,26 +939,29 @@ export class FileDelegationStorage implements DelegationStorage {
       throw new Error('Delegation storage must be absolute');
   }
 
-  /** guardReplace: each record file's identity at its last full read or commit. */
   private readonly readIdentities = new Map<string, RecordFileIdentity>();
 
-  /** Observation only: never creates directories, repairs or skips corrupt identities. */
-  async loadReadOnly(): Promise<{
+  async loadReadOnly({ skipInvalid = false } = {}): Promise<{
     readonly records: readonly StoredDelegation[];
     readonly missing: boolean;
   }> {
     const records: StoredDelegation[] = [];
     const present = await this.forEachRecordReadOnly(async (name) => {
-      records.push(await this.readRetained(name));
+      const record = skipInvalid
+        ? await this.read(name, storedDelegationRecord)
+        : await this.readRetained(name);
+      if (record) records.push(record);
     });
+    records.sort((left, right) =>
+      left.state.delegationId < right.state.delegationId
+        ? -1
+        : left.state.delegationId > right.state.delegationId
+          ? 1
+          : 0,
+    );
     return { records, missing: !present };
   }
 
-  /**
-   * Observation only: counts records by version from their prefixes, with
-   * loadReadOnly's directory, entry and file checks. A file without a normal
-   * prefix is parsed in full, and an invalid one throws as in loadReadOnly.
-   */
   async countVersionsReadOnly(): Promise<{
     readonly counts: DelegationRecordVersionCounts;
     readonly missing: boolean;
@@ -1052,16 +992,10 @@ export class FileDelegationStorage implements DelegationStorage {
     return { counts: { v1, v2, v3 }, missing: !present, damaged };
   }
 
-  /**
-   * Observation only: loadReadOnly restricted to version 3 records. Version 1
-   * and 2 records with a normal prefix are not parsed; any other file is
-   * parsed in full, and an invalid one throws as in loadReadOnly.
-   */
   async loadStreamRecordsReadOnly(): Promise<{
     readonly records: readonly StoredDelegation[];
     readonly missing: boolean;
     readonly damaged: number;
-    /** Record files that were present at their open: read or damaged. */
     readonly present: number;
   }> {
     const records: StoredDelegation[] = [];
@@ -1091,10 +1025,6 @@ export class FileDelegationStorage implements DelegationStorage {
     };
   }
 
-  /**
-   * Visits each record file name with the read-only directory checks and the
-   * entry and record bounds. Resolves false when the directory is missing.
-   */
   private async forEachRecordReadOnly(
     visit: (
       name: string,
@@ -1106,12 +1036,10 @@ export class FileDelegationStorage implements DelegationStorage {
     );
     const expected = this.options.expectedDirectory;
     if (!scan) {
-      // A runs directory that discovery saw and that is now gone.
       if (expected) throw new Error(DIRECTORY_CHANGED);
       return false;
     }
     try {
-      // The opened directory must be the one discovery identified.
       if (
         expected &&
         (scan.identity.dev !== expected.dev ||
@@ -1130,7 +1058,6 @@ export class FileDelegationStorage implements DelegationStorage {
         if (++records > DELEGATION_STORAGE_RECORD_LIMIT)
           throw new Error('Delegation storage exceeds its record bound');
       }
-      // Before success, also for an empty scan: still the opened directory.
       if (!(await scan.verify())) throw new Error(DIRECTORY_CHANGED);
       return true;
     } finally {
@@ -1138,19 +1065,12 @@ export class FileDelegationStorage implements DelegationStorage {
     }
   }
 
-  /** A full read that treats an invalid record as an error, never as absence. */
   private async readRetained(name: string): Promise<StoredDelegation> {
     const record = await this.read(name, storedDelegationRecord);
-    if (!record) throw new Error('Invalid retained delegation record');
+    if (!record) throw new InvalidRetainedDelegationRecordError();
     return record;
   }
 
-  /**
-   * The version that a record's prefix names, from at most its first 64 bytes
-   * and its last byte. Undefined when the file is not a normal record: short,
-   * without the exact prefix or the closing brace, or not under a delegation
-   * id name. Callers then read the file in full.
-   */
   private async readRecordPrefixVersion(
     name: string,
   ): Promise<DelegationRecordVersion | undefined> {
@@ -1186,7 +1106,6 @@ export class FileDelegationStorage implements DelegationStorage {
     );
   }
 
-  /** Same private-directory checks as preparation, without its mkdir. */
   validateDirectoryReadOnly(): Promise<boolean> {
     return this.prepareDirectory({ create: false });
   }
@@ -1207,7 +1126,6 @@ export class FileDelegationStorage implements DelegationStorage {
       if (records.length > DELEGATION_STORAGE_RECORD_LIMIT)
         throw new Error('Delegation storage exceeds its record bound');
     }
-    // Directory order differs by filesystem; recovery and readers need one order.
     return records.sort((left, right) =>
       left.state.delegationId < right.state.delegationId
         ? -1
@@ -1217,7 +1135,6 @@ export class FileDelegationStorage implements DelegationStorage {
     );
   }
 
-  /** One delegation's record, without loading the others. */
   async loadOne(delegationId: string): Promise<StoredDelegation | undefined> {
     if (!/^[A-Za-z0-9_-]{1,128}$/.test(delegationId))
       throw new Error('Invalid delegation record name');
@@ -1238,20 +1155,10 @@ export class FileDelegationStorage implements DelegationStorage {
         return undefined;
       throw error;
     }
-    if (record === undefined)
-      throw new Error('Invalid retained delegation record');
-    // Observation-only callers need the decoded durable shape unchanged.
-    // Broker hydration performs normalization before its revision fence.
+    if (record === undefined) throw new InvalidRetainedDelegationRecordError();
     return record;
   }
 
-  /**
-   * Parses one private record file. It must be a regular, singly linked file
-   * within the record byte bound, private to this user. With `partial`, the
-   * file passes the same checks, and `partial` reads only the bytes it needs
-   * instead of the whole file; it returns `DELEGATION_RECORD_REREAD` when the
-   * file changed during its read.
-   */
   async read<T>(
     name: string,
     parse: (text: string, name: string) => T | undefined,
@@ -1260,7 +1167,16 @@ export class FileDelegationStorage implements DelegationStorage {
       size: number,
     ) => Promise<T | undefined | typeof DELEGATION_RECORD_REREAD>,
   ): Promise<T | undefined> {
+    let retryDeadline: number | undefined;
     for (let attempt = 1; ; attempt += 1) {
+      if (attempt > 3) {
+        const now = performance.now();
+        retryDeadline ??= now + RECORD_RETRY_WINDOW_MS;
+        if (now < retryDeadline)
+          await sleep(Math.min(RECORD_RETRY_DELAY_MS, retryDeadline - now));
+        if (performance.now() >= retryDeadline)
+          throw new Error('Delegation record changed while reading');
+      }
       let handle: fs.FileHandle;
       try {
         handle = await fs.open(
@@ -1273,14 +1189,8 @@ export class FileDelegationStorage implements DelegationStorage {
       }
       try {
         const stat = await handle.stat();
-        // A commit renamed a new file over the one just opened: reopen it.
-        if (stat.nlink === 0) {
-          if (attempt < 3) continue;
-          throw new Error('Delegation record changed while reading');
-        }
+        if (stat.nlink === 0) continue;
         if (!stat.isFile()) throw new DelegationRecordNotFileError();
-        // The isFile term below is always false here (the line above throws);
-        // it keeps this condition's text, and so its platform seam id.
         if (
           !stat.isFile() ||
           stat.nlink !== 1 ||
@@ -1289,8 +1199,6 @@ export class FileDelegationStorage implements DelegationStorage {
         )
           throw new Error('Invalid private delegation record');
         if (partial) {
-          // Head and tail must come from one stable snapshot: the same
-          // inode, size and nanosecond times before and after both reads.
           const before = await handle.stat({ bigint: true });
           let value = await partial(handle, stat.size);
           const after = await handle.stat({ bigint: true });
@@ -1304,12 +1212,7 @@ export class FileDelegationStorage implements DelegationStorage {
             after.ctimeNs !== before.ctimeNs
           )
             value = DELEGATION_RECORD_REREAD;
-          // A commit renamed a new file over the one just read, or the file
-          // changed in place during the read: reopen it.
-          if (value === DELEGATION_RECORD_REREAD) {
-            if (attempt < 3) continue;
-            throw new Error('Delegation record changed while reading');
-          }
+          if (value === DELEGATION_RECORD_REREAD) continue;
           return value;
         }
         const before = this.options.guardReplace
@@ -1320,17 +1223,14 @@ export class FileDelegationStorage implements DelegationStorage {
         if (bytesRead !== stat.size)
           throw new Error('Delegation record changed while reading');
         if (before) {
-          // The kept identity must belong to the bytes just parsed.
           const after = await handle.stat({ bigint: true });
           if (
             before.size !== BigInt(stat.size) ||
             before.nlink !== 1n ||
             after.nlink !== 1n ||
             !sameIdentity(identityOf(before), identityOf(after))
-          ) {
-            if (attempt < 3) continue;
-            throw new Error('Delegation record changed while reading');
-          }
+          )
+            continue;
           const value = parse(
             bytes.subarray(0, bytesRead).toString('utf8'),
             name,
@@ -1346,7 +1246,6 @@ export class FileDelegationStorage implements DelegationStorage {
     }
   }
 
-  /** Writes a delegation record, or another private record file, atomically. */
   async commit(
     record: StoredDelegation | PrivateDelegationRecordFile,
     progress?: { replaced: boolean },
@@ -1372,9 +1271,6 @@ export class FileDelegationStorage implements DelegationStorage {
     const temporary = path.join(this.directory, `${randomUUID()}.pending`);
     try {
       const target = path.join(this.directory, name);
-      // guardReplace keeps the temp handle open across the rename, so the
-      // saved identity comes from the inode this commit wrote; it opens the
-      // pending file read-write, so the commit can read its own bytes back.
       const file = await fs.open(
         temporary,
         this.options.guardReplace ? 'wx+' : 'wx',
@@ -1418,25 +1314,6 @@ export class FileDelegationStorage implements DelegationStorage {
     }
   }
 
-  /**
-   * guardReplace: never replace a record that changed since this instance
-   * read or wrote it, and never publish a pending file that changed since
-   * this commit wrote it. Before EVERY rename attempt (the Windows retry
-   * loop): the target keeps its saved identity, and the pending path still
-   * names the inode this commit wrote, unchanged (dev, ino, link count 1,
-   * size, mtimeNs and ctimeNs, by lstat of the path and fstat of the kept
-   * handle). A record with no saved identity is rejected. After the rename,
-   * the identity of the written inode is saved only if dev, ino, size and
-   * mtimeNs equal the values before the rename (ctimeNs from after it,
-   * since a rename can update ctime); else none is saved and the commit
-   * FAILS, so that record counts as failed and no checkpoint
-   * follows. The baseline comes from the writing handle, the
-   * pending file is read back and must equal the written bytes, and after
-   * the rename the installed path must be the held file (one link, the same
-   * dev and inode). Remaining windows: the check-to-rename window of each
-   * attempt, and a write after the rename that leaves size and mtime
-   * looking unchanged (stated residuals R2 and R3).
-   */
   private async guardedRename(
     written: fs.FileHandle,
     temporary: string,
@@ -1448,9 +1325,6 @@ export class FileDelegationStorage implements DelegationStorage {
     const expected = this.readIdentities.get(name);
     if (!expected)
       throw new Error('Delegation record was not read before this commit');
-    // The baseline comes from the writing handle; then the whole pending
-    // file is read back and must be exactly the bytes this commit wrote.
-    // A write before the baseline cannot become it.
     const pre = await written.stat({ bigint: true });
     const readBack = Buffer.alloc(bytes.byteLength + 1);
     const { bytesRead } = await written.read(readBack, 0, readBack.length, 0);
@@ -1501,14 +1375,10 @@ export class FileDelegationStorage implements DelegationStorage {
         )
           throw new Error('Delegation record changed since it was read');
         await fs.rename(from, to);
-        // The target now holds this commit's bytes, so a later failure
-        // leaves the outcome uncertain.
         if (progress) progress.replaced = true;
       },
     );
     const post = await written.stat({ bigint: true });
-    // The INSTALLED path must name the held file: a
-    // regular file with one link and the held handle's dev and inode.
     let installed: BigIntStats | undefined;
     try {
       installed = await fs.lstat(target, { bigint: true });
@@ -1533,13 +1403,9 @@ export class FileDelegationStorage implements DelegationStorage {
     throw new Error('Delegation record changed during its commit');
   }
 
-  /** Writes one private file and reports whether replacement is confirmed. */
   async commitWithOutcome(
     record: StoredDelegation | PrivateDelegationRecordFile,
   ): Promise<PrivateDelegationCommitOutcome> {
-    // A failure after the rename (a guarded commit's installed-file checks,
-    // directory sync, close or cleanup) may have replaced the file; one
-    // before it leaves the old file in place.
     const progress = { replaced: false };
     try {
       await this.commit(record, progress);
@@ -1551,7 +1417,6 @@ export class FileDelegationStorage implements DelegationStorage {
     }
   }
 
-  /** Resolves false only when `create` is off and the directory is missing. */
   async prepareDirectory({ create = true } = {}): Promise<boolean> {
     if (create)
       await fs.mkdir(this.directory, { recursive: true, mode: 0o700 });
@@ -1580,9 +1445,7 @@ export class FileDelegationStorage implements DelegationStorage {
   }
 }
 
-/** Durable operation receipts for service outcomes before/after an actor exists. */
 export class FileManagedDelegationMessageStorage {
-  // Receipts are private record files with the delegation records' checks.
   private readonly files: FileDelegationStorage;
 
   constructor(directory: string) {
@@ -1595,6 +1458,22 @@ export class FileManagedDelegationMessageStorage {
     const parsedId = z.uuid().safeParse(operationId);
     if (!parsedId.success) return undefined;
     await this.files.prepareDirectory();
+    return this.readReceipt(operationId);
+  }
+
+  async loadReadOnly(
+    operationId: string,
+  ): Promise<StoredManagedDelegationMessageReceipt | undefined> {
+    const parsedId = z.uuid().safeParse(operationId);
+    if (!parsedId.success) return undefined;
+    if (!(await this.files.prepareDirectory({ create: false })))
+      return undefined;
+    return this.readReceipt(operationId);
+  }
+
+  private async readReceipt(
+    operationId: string,
+  ): Promise<StoredManagedDelegationMessageReceipt | undefined> {
     try {
       return await this.files.read(
         managedMessageReceiptName(operationId),

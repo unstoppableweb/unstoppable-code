@@ -6,7 +6,6 @@ export function refreshWorktreeSummary(
   projectId: string,
   worktreeId: string,
   getWindow: () => BrowserWindow | null,
-  /** Checked again as the run is admitted; a throw admits nothing. */
   beforeAdmit?: () => void,
 ): Promise<void> {
   validateId(projectId, 'projectId');

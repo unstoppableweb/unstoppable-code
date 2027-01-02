@@ -1,24 +1,11 @@
-/**
- * A New Bot draft's chat session, built as the question playground's sandbox
- * (`chatQuestionSandbox.ts`) is: a typed copy of the live chat store's
- * initial state with every action replaced, so the real chat surface
- * (`WorktreeChatSurface`) renders the draft and nothing reaches the live
- * store or main. Async actions resolve to nothing; the composer's send goes
- * to the setup host.
- */
 import { create, type StoreApi, type UseBoundStore } from 'zustand';
 import { useChatStore } from '@/stores/chatStore';
 import type { ChatState } from '@/stores/chat/state';
 import type { ChatMessage, ChatTab } from '@/stores/chat/types';
 import { createEmptyTab } from '@/stores/chat/tab-utils';
 
-/**
- * Actions the chat surface awaits: their stand-ins resolve, so a caller's
- * `.then` runs.
- */
 const ASYNC_ACTION = /^(load|ensure|refresh|request|sync|fetch)/;
 
-/** The draft's scope: never a real project, Bot or chat. */
 export const NEW_BOT_DRAFT_PROJECT_ID = 'new-bot-draft';
 
 export interface NewBotDraftSandbox {

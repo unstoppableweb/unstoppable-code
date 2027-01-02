@@ -17,11 +17,6 @@ import {
 import { isMissingFileError } from './fs-utils';
 import { getDataDir } from './paths';
 
-/**
- * Reads a worktree's persisted split map from core-daemon
- * (`core.pullRequest.splitMap.read`). core-daemon is the sole reader and
- * writer of `workspace_split_maps`; there is no in-process fallback.
- */
 export function readSplitPrMap(
   workspaceId: string,
   worktreeId: string,
@@ -29,11 +24,6 @@ export function readSplitPrMap(
   return readSplitPrMapFromDaemon(workspaceId, worktreeId);
 }
 
-/**
- * Validates and persists a worktree's split map through core-daemon
- * (`core.pullRequest.splitMap.write`). Electron main never writes the file
- * directly.
- */
 export async function writeSplitPrMap(
   workspaceId: string,
   worktreeId: string,
@@ -64,12 +54,6 @@ export async function writeSplitPrMap(
   }
 }
 
-/**
- * Deletes a worktree's persisted split map through core-daemon
- * (`core.pullRequest.splitMap.delete`). A worktree with no split-map file on
- * disk has nothing to clear, so the daemon is not asked; Electron main never
- * removes the file itself.
- */
 export async function deleteSplitPrMapForWorktree(
   workspaceId: string,
   worktreeId: string,

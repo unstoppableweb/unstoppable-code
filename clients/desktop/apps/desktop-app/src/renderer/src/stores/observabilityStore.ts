@@ -1,3 +1,10 @@
+import {
+  CODE_REVIEW_CHAT_PROJECT_ID,
+  PLAN_EXPLORE_CHAT_PROJECT_ID,
+} from '@canopy/protocol/chat-targets';
+import { isSameWorkspaceContext } from '@canopy/protocol/workspace-context';
+import { useWorkspaceContextStore } from './workspaceContextStore';
+import { organizationProjectsAvailable } from '@/hooks/useCanopyOrgProjectsEnabled';
 import { create } from 'zustand';
 import type {
   AgentAuditEntry,
@@ -58,6 +65,7 @@ interface CachedUsageTabSummary {
 interface ObservabilityState {
   initialized: boolean;
   loadingHistory: boolean;
+  historyScopeVersion: number;
   refreshingProviders: Set<AgentProviderType>;
   recentEntries: AgentAuditEntry[];
   historyEntries: AgentAuditEntry[];
@@ -84,13 +92,6 @@ interface ObservabilityState {
   refreshProviderUsageDetails: (
     provider: AgentProviderType,
   ) => Promise<AgentUsageOverview>;
-  /**
-   * Deterministic counterpart to {@link refreshProviderUsage}: refreshes the
-   * provider's usage, then synchronously loads the snapshot, sets store `usage`
-   * from it, and returns that overview. Avoids the race where the IPC refresh
-   * resolves before the async `onUpdate` 'usage' broadcast reaches the store —
-   * so callers (e.g. "Schedule Resume") never schedule from stale `usage`.
-   */
   refreshProviderUsageSnapshot: (
     provider: AgentProviderType,
   ) => Promise<AgentUsageOverview>;
@@ -244,6 +245,24 @@ function entryMatchesFilter(
   return true;
 }
 
+function withHistoryWorkspace(
+  current: AgentAuditEntry,
+  previous: AgentAuditEntry | undefined,
+): AgentAuditEntry {
+  if (
+    current.contextWorkspaceId ||
+    !previous?.contextWorkspaceId ||
+    !current.worktreeId ||
+    current.worktreeId !== previous.worktreeId ||
+    current.projectId !== previous.projectId ||
+    (current.projectId !== CODE_REVIEW_CHAT_PROJECT_ID &&
+      current.projectId !== PLAN_EXPLORE_CHAT_PROJECT_ID)
+  ) {
+    return current;
+  }
+  return { ...current, contextWorkspaceId: previous.contextWorkspaceId };
+}
+
 function mergeEntriesIntoHistory(
   existing: AgentAuditEntry[],
   incoming: AgentAuditEntry[],
@@ -256,7 +275,7 @@ function mergeEntriesIntoHistory(
 
     if (existingIdx >= 0) {
       if (matches) {
-        next[existingIdx] = entry;
+        next[existingIdx] = withHistoryWorkspace(entry, next[existingIdx]);
       } else {
         next.splice(existingIdx, 1);
       }
@@ -264,11 +283,64 @@ function mergeEntriesIntoHistory(
       next.push(entry);
     }
   }
-  next.sort(
-    (left, right) =>
-      new Date(right.startedAt).getTime() - new Date(left.startedAt).getTime(),
-  );
+  next.sort(compareHistoryEntries);
   return next;
+}
+
+function compareHistoryEntries(
+  left: AgentAuditEntry,
+  right: AgentAuditEntry,
+): number {
+  return (
+    Date.parse(right.startedAt) - Date.parse(left.startedAt) ||
+    right.id.localeCompare(left.id)
+  );
+}
+
+function mergeHistoryRow(
+  current: AgentAuditEntry,
+  page: AgentAuditEntry,
+): AgentAuditEntry {
+  if (
+    current.eventType !== page.eventType ||
+    current.startedAt !== page.startedAt ||
+    current.projectId !== page.projectId ||
+    current.worktreeId !== page.worktreeId
+  ) {
+    return current;
+  }
+  const pageIsNewer =
+    (current.status === 'running' && page.status !== 'running') ||
+    (page.completedAt &&
+      (!current.completedAt ||
+        Date.parse(page.completedAt) > Date.parse(current.completedAt))) ||
+    (current.status === page.status &&
+      page.messageCount > current.messageCount);
+  const row = pageIsNewer
+    ? withHistoryWorkspace(page, current)
+    : withHistoryWorkspace(current, page);
+  return !row.hasTranscript && (current.hasTranscript || page.hasTranscript)
+    ? { ...row, hasTranscript: true }
+    : row;
+}
+
+function appendHistoryPage(
+  current: AgentAuditEntry[],
+  page: AgentAuditEntry[],
+): AgentAuditEntry[] {
+  const additions = new Map(page.map((entry) => [entry.id, entry]));
+  const merged = current.map((entry) => {
+    const match = additions.get(entry.id);
+    if (!match) return entry;
+    additions.delete(entry.id);
+    return mergeHistoryRow(entry, match);
+  });
+  merged.push(...additions.values());
+  const previous = current[current.length - 1];
+  const firstNew = merged[current.length];
+  if (previous && firstNew && compareHistoryEntries(previous, firstNew) > 0)
+    merged.sort(compareHistoryEntries);
+  return merged;
 }
 
 function invalidateTranscriptCache(
@@ -341,6 +413,7 @@ function clearEntryCaches(
 
 export const useObservabilityStore = create<ObservabilityState>((set, get) => ({
   initialized: false,
+  historyScopeVersion: 0,
   loadingHistory: false,
   refreshingProviders: new Set(),
   recentEntries: [],
@@ -538,11 +611,16 @@ export const useObservabilityStore = create<ObservabilityState>((set, get) => ({
   refreshHistory: async (request?: AgentAuditHistoryRequest): Promise<void> => {
     const resolvedRequest = { limit: 50, ...(request ?? {}) };
     const requestSequence = ++historyRequestSequence;
+    const generation = get().historyScopeVersion;
     set({ loadingHistory: true, activeHistoryRequest: resolvedRequest });
     try {
       const response =
         await window.api.observability.loadHistory(resolvedRequest);
-      if (requestSequence !== historyRequestSequence) return;
+      if (
+        requestSequence !== historyRequestSequence ||
+        generation !== get().historyScopeVersion
+      )
+        return;
       set((state) => ({
         historyEntries: response.entries,
         nextCursor: response.nextCursor,
@@ -562,11 +640,12 @@ export const useObservabilityStore = create<ObservabilityState>((set, get) => ({
   loadMoreHistory: async (
     request?: AgentAuditHistoryRequest,
   ): Promise<void> => {
-    const cursor = get().nextCursor;
-    if (get().loadingHistory || !cursor) {
+    const { nextCursor: cursor, loadingHistory } = get();
+    if (loadingHistory || !cursor) {
       return;
     }
     const requestSequence = ++historyRequestSequence;
+    const generation = get().historyScopeVersion;
     set({ loadingHistory: true });
     try {
       const response = await window.api.observability.loadHistory({
@@ -574,9 +653,16 @@ export const useObservabilityStore = create<ObservabilityState>((set, get) => ({
         ...(request ?? {}),
         cursor,
       });
-      if (requestSequence !== historyRequestSequence) return;
+      if (
+        requestSequence !== historyRequestSequence ||
+        generation !== get().historyScopeVersion
+      )
+        return;
       set((state) => ({
-        historyEntries: [...state.historyEntries, ...response.entries],
+        historyEntries: appendHistoryPage(
+          state.historyEntries,
+          response.entries,
+        ),
         nextCursor: response.nextCursor,
         transcriptCache: invalidateTranscriptCache(
           state.transcriptCache,
@@ -758,3 +844,15 @@ export const useObservabilityStore = create<ObservabilityState>((set, get) => ({
     return response;
   },
 }));
+
+useWorkspaceContextStore.subscribe((current, previous) => {
+  if (
+    organizationProjectsAvailable() &&
+    (current.accountEpoch !== previous.accountEpoch ||
+      !isSameWorkspaceContext(current.state.context, previous.state.context))
+  ) {
+    useObservabilityStore.setState((state) => ({
+      historyScopeVersion: state.historyScopeVersion + 1,
+    }));
+  }
+});

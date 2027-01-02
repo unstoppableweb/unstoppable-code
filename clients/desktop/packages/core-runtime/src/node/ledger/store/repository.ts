@@ -239,11 +239,6 @@ const LedgerEntryOutboxPayloadSchema = z.strictObject({
   publication: z.strictObject({ sourceTruncated: z.boolean() }).optional(),
 });
 
-/**
- * Archive and restore (including a rebind) are replicated so the mirror can
- * tell archived scopes apart. Retirement is not: the purge that follows
- * removes the scope's outbox, and v1 keeps no cloud tombstone.
- */
 type LedgerScopeLifecycleEventKind = 'scope_archived' | 'scope_restored';
 
 type LedgerOutboxKind =
@@ -253,7 +248,9 @@ type LedgerOutboxKind =
   | LedgerScopeLifecycleEventKind;
 
 const SCOPE_LIFECYCLE_EVENT_KIND: {
-  readonly [State in LedgerScopeLifecycleState]: LedgerScopeLifecycleEventKind | null;
+  readonly [
+    State in LedgerScopeLifecycleState
+  ]: LedgerScopeLifecycleEventKind | null;
 } = {
   active: 'scope_restored',
   archived: 'scope_archived',
@@ -272,12 +269,10 @@ interface LedgerOutboxEvent {
 
 interface LedgerCurrentEntry {
   readonly entryRowid: number;
-  /** The scope sequence of the entry's current revision. */
   readonly sequence: number;
   readonly entry: LedgerEntry;
 }
 
-/** A search row: the version shown and the sequence it was committed at. */
 interface LedgerSearchRow {
   readonly entry: LedgerEntry;
   readonly sequence: number;
@@ -285,7 +280,6 @@ interface LedgerSearchRow {
 }
 
 interface LedgerRevisionWrite {
-  /** The account the scope syncs to; null for a scope that never does. */
   readonly accountId: string | null;
   readonly entryRowid: number;
   readonly entry: LedgerEntry;
@@ -307,7 +301,6 @@ type LedgerMutationContext = Pick<
   readonly leftOpen?: NonNullable<LedgerMutation['leftOpen']>;
 };
 
-/** A close's planned revisions of the open entries under it (L05). */
 type LedgerChildClosePlan = Extract<
   LedgerChildClosePlanOf<LedgerCurrentEntry>,
   { readonly kind: 'plan' }
@@ -341,17 +334,12 @@ function assertScopeWritable(scope: LedgerScopeState): void {
   }
 }
 
-/**
- * A global scope has no container lifecycle (see `lifecycle.ts`): every
- * lifecycle command for it fails `FORBIDDEN` on `container.kind`.
- */
 function assertContainerLifecycle(scope: LedgerScopeState): void {
   if (!hasLedgerContainerLifecycle(scope.record.scope.container)) {
     throw new LedgerStoreError('FORBIDDEN', { field: 'container.kind' });
   }
 }
 
-/** A refused lifecycle move; see `ledgerScopeLifecycleRejection`. */
 function lifecycleRejection(from: LedgerScopeLifecycleState): LedgerStoreError {
   const reason = ledgerScopeLifecycleRejection(from);
   return new LedgerStoreError(
@@ -360,11 +348,6 @@ function lifecycleRejection(from: LedgerScopeLifecycleState): LedgerStoreError {
   );
 }
 
-/**
- * A stored projection keeps the scope it was written under, and a rebind may
- * have moved that scope to a restored container since. Reads report the
- * scope's current identity; stored versions and receipts stay as written.
- */
 function withCurrentScope(
   entry: LedgerEntry,
   scope: LedgerScopeState,
@@ -372,7 +355,6 @@ function withCurrentScope(
   return { ...entry, scope: scope.record.scope };
 }
 
-/** A receipt with the other entries its command revised, when there are any. */
 function withRelatedChanges(
   receipt: LedgerCommandReceipt,
   related: readonly LedgerEntry[],
@@ -380,12 +362,10 @@ function withRelatedChanges(
   if (related.length === 0) return receipt;
   return {
     ...receipt,
-    relatedChanges: related.map(
-      (entry): LedgerRelatedEntryChange => ({
-        entryId: entry.entryId,
-        revision: entry.revision,
-      }),
-    ),
+    relatedChanges: related.map((entry): LedgerRelatedEntryChange => ({
+      entryId: entry.entryId,
+      revision: entry.revision,
+    })),
   };
 }
 
@@ -400,8 +380,6 @@ function updateRejection(
   field: string | undefined,
   entry: LedgerEntry,
 ): LedgerStoreError {
-  // Conflicts carry the current projection so the caller can reconsider; a
-  // permission failure does not.
   return new LedgerStoreError(reason, {
     field,
     ...(reason === 'FORBIDDEN' ? {} : { currentEntry: entry }),
@@ -442,31 +420,8 @@ function sourceAvailability(
   return (resolver ?? availableSource)(entry);
 }
 
-/**
- * The local Agent Ledger store: one exclusive, single-writer `node:sqlite`
- * connection.
- *
- * Every command (`bindScope`, `bindGlobalScope`, `registerActor`, `addEntry`, `updateEntry`,
- * `publishSummary`, and the lifecycle commands `setScopeLifecycle`,
- * `rebindScope` and `purgeScope`) runs in exactly one `BEGIN IMMEDIATE`
- * transaction and commits before it returns; any failure rolls the whole
- * command back. Entry commands look up their idempotency receipt before any
- * other check, so an exact replay returns the stored receipt even after the
- * entry became terminal or its scope was archived or rebound.
- *
- * Every method is synchronous, so the host must run the repository off the
- * Electron main event loop (the desktop uses a storage worker thread). Nothing
- * here logs; errors are `LedgerStoreError`s whose messages carry no entry
- * text, paths or identifiers.
- */
 export class LedgerRepository {
-  /** Schema state found at open. */
   readonly schema: LedgerSchemaStatus;
-  /**
-   * The writer authority minted with this database. The host binds scopes
-   * and registers actors under it, so every ID this store issues is
-   * qualified by the database that wrote it.
-   */
   readonly authorityId: string;
   private database: DatabaseSync | null;
   private readonly now: () => Date;
@@ -492,16 +447,6 @@ export class LedgerRepository {
     this.cursorSecret = cursorSecret;
   }
 
-  /**
-   * Opens (creating and migrating when needed) the database at
-   * `options.databasePath` and takes its exclusive write lock.
-   *
-   * Fails with `WRITER_UNAVAILABLE` when another connection holds the
-   * database past `openBusyTimeoutMs`, having written nothing, and with
-   * `STORAGE_UNAVAILABLE` for other open failures (the file is never
-   * recreated). A database from a newer build opens read-only: reads work
-   * and every command fails `UNSUPPORTED_SCHEMA`.
-   */
   static open(options: LedgerRepositoryOptions): LedgerRepository {
     const now = options.now ?? ((): Date => new Date());
     const database = openExclusiveLedgerDatabase(
@@ -544,7 +489,6 @@ export class LedgerRepository {
     return this.database !== null;
   }
 
-  /** Closes the connection and releases the lock. Safe to call twice. */
   close(): void {
     const database = this.database;
     if (database === null) return;
@@ -562,15 +506,6 @@ export class LedgerRepository {
     }
   }
 
-  /**
-   * Returns the ledger bound to a container incarnation, minting it on first
-   * use. The key is the container tuple plus the container's creation time;
-   * a reused container ID with a different creation time gets a new ledger.
-   * The account is recorded only when the ledger is minted and is never
-   * rebound here. Binding an existing ledger under another authority fails
-   * `FORBIDDEN`. A global container fails `INVALID_INPUT` on
-   * `container.kind`: only `bindGlobalScope` binds one.
-   */
   bindScope(input: LedgerBindScopeInput): LedgerBindScopeResult {
     return this.command('bindScope', (): LedgerBindScopeResult => {
       const binding = parseLedgerScopeBinding(input);
@@ -588,10 +523,6 @@ export class LedgerRepository {
     });
   }
 
-  /**
-   * Looks up a container incarnation's ledger without minting one. A global
-   * Ledger is found here by the incarnation its binding minted.
-   */
   findScope(input: LedgerFindScopeInput): LedgerScopeRecord | null {
     return this.query(
       (): LedgerScopeRecord | null =>
@@ -602,17 +533,6 @@ export class LedgerRepository {
     );
   }
 
-  /**
-   * Returns the global Ledger of one owner for one account (null: signed
-   * out), minting it on first use. The binding, not the container, is the
-   * identity: each account, and signed-out use, gets its own Ledger of each
-   * owner, so two accounts never share one. A new Ledger's container creation
-   * time is minted from the clock and moved forward a millisecond at a time
-   * past any incarnation of the owner's container that already has it, so a
-   * repeated or regressed clock still mints a new incarnation. The lookup,
-   * the scope, its registration event and the binding commit together.
-   * Binding an existing ledger under another authority fails `FORBIDDEN`.
-   */
   bindGlobalScope(input: LedgerBindGlobalScopeInput): LedgerBindScopeResult {
     return this.command('bindGlobalScope', (): LedgerBindScopeResult => {
       const binding = parseLedgerGlobalScopeBinding(input);
@@ -639,7 +559,6 @@ export class LedgerRepository {
     });
   }
 
-  /** Looks up one owner's global Ledger for one account without minting one. */
   findGlobalScope(input: LedgerFindGlobalScopeInput): LedgerScopeRecord | null {
     return this.query(
       (): LedgerScopeRecord | null =>
@@ -655,11 +574,6 @@ export class LedgerRepository {
     );
   }
 
-  /**
-   * Every scope, in the order the scopes were minted, global ones included:
-   * callers that follow container lifecycles skip those whose container has
-   * none (`hasLedgerContainerLifecycle`).
-   */
   listScopes(): LedgerScopeRecord[] {
     return this.query((): LedgerScopeRecord[] =>
       this.prepare(LEDGER_SQL.listScopes)
@@ -668,13 +582,6 @@ export class LedgerRepository {
     );
   }
 
-  /**
-   * The scopes bound to any incarnation of one container, in the order the
-   * scopes were minted. A scope rebound to a restored container is listed
-   * under that container, no longer under the one it was minted for. For a
-   * global container these are every account's global Ledger of that owner,
-   * bound or not.
-   */
   findContainerScopes(
     input: LedgerFindContainerScopesInput,
   ): LedgerScopeRecord[] {
@@ -691,7 +598,6 @@ export class LedgerRepository {
     });
   }
 
-  /** A stable, cross-scope page of operation and top-level task rollups. */
   listRollups(input: LedgerRollupsInput): LedgerRollupsListResult {
     return this.query(() =>
       listLedgerRollups(input, {
@@ -703,11 +609,6 @@ export class LedgerRepository {
     );
   }
 
-  /**
-   * Counts the entries authored, currently owned or handed back by the
-   * bounded actor set. One indexed SQL statement performs the membership
-   * unions, all-status counts and limited open-entry projection.
-   */
   getWorkSummary(input: LedgerWorkSummaryInput): LedgerWorkSummaryGetResult {
     return this.query((): LedgerWorkSummaryGetResult => {
       const request = normalizeLedgerWorkSummaryInput(input);
@@ -752,14 +653,6 @@ export class LedgerRepository {
     });
   }
 
-  /**
-   * Moves a scope along its lifecycle (see `lifecycle.ts`): `archived`,
-   * `active` again, or `retirement_pending`. Requesting the current state
-   * changes nothing. Archive and restore append a replication event;
-   * retirement does not. Fails, changing nothing, with `NOT_FOUND` for an
-   * unknown scope, `SCOPE_RETIRED` for a move out of `retirement_pending`,
-   * and `FORBIDDEN` on `container.kind` for any request about a global scope.
-   */
   setScopeLifecycle(input: LedgerSetScopeLifecycleInput): LedgerScopeRecord {
     return this.command('setScopeLifecycle', (): LedgerScopeRecord => {
       const change = parseLedgerScopeLifecycleChange(input);
@@ -781,20 +674,6 @@ export class LedgerRepository {
     });
   }
 
-  /**
-   * Points an archived scope at the restored incarnation of its container and
-   * makes it active again. Its ledger ID, entries, revisions, mutations,
-   * receipts and actors stay; entry reads report the new container, while
-   * stored versions and receipts are not rewritten, so an exact replay still
-   * returns its original response. The old incarnation no longer has a
-   * ledger, and repeating a completed rebind changes nothing.
-   *
-   * Fails, changing nothing, with `NOT_FOUND` for an unknown scope,
-   * `INVALID_INPUT` for another container kind, `SCOPE_RETIRED` for a
-   * retiring scope, and `FORBIDDEN` for an active scope or for an incarnation
-   * that already has a ledger of its own. A global scope is never moved: it
-   * fails `FORBIDDEN` on `container.kind`.
-   */
   rebindScope(input: LedgerRebindScopeInput): LedgerScopeRecord {
     return this.command('rebindScope', (): LedgerScopeRecord => {
       const rebinding = parseLedgerScopeRebinding(input);
@@ -831,15 +710,6 @@ export class LedgerRepository {
     });
   }
 
-  /**
-   * Removes a `retirement_pending` scope and every row that belongs to it:
-   * search rows, entry versions, mutations, receipts, entries, outbox events,
-   * actors and the scope itself. Returns `purged: false` for an unknown scope.
-   * A live scope fails `FORBIDDEN`, changing nothing: it must be retired
-   * first. A global scope is never retired, so it always fails `FORBIDDEN`,
-   * on `container.kind`. Nothing drains the outbox yet, so unsent events go
-   * with the scope.
-   */
   purgeScope(ledgerId: string): LedgerPurgeScopeResult {
     return this.command('purgeScope', (): LedgerPurgeScopeResult => {
       const scope = this.selectScope(parseLedgerIdInput(ledgerId));
@@ -854,7 +724,6 @@ export class LedgerRepository {
     });
   }
 
-  /** Every scope with its sync bookkeeping, in the order they were minted. */
   listSyncScopes(): LedgerScopeSyncRecord[] {
     return this.query((): LedgerScopeSyncRecord[] => {
       const stored = new Map<string, LedgerStoredScopeSync>(
@@ -877,7 +746,6 @@ export class LedgerRepository {
     });
   }
 
-  /** One scope's sync bookkeeping; null for a scope this store does not know. */
   getScopeSync(ledgerId: string): LedgerScopeSyncRecord | null {
     return this.query((): LedgerScopeSyncRecord | null => {
       const scope = this.selectScope(parseLedgerIdInput(ledgerId));
@@ -887,11 +755,6 @@ export class LedgerRepository {
     });
   }
 
-  /**
-   * The scope's outbox events after a sequence, oldest first: at most `limit`
-   * of them, and as many as fit `maxPayloadBytes`. Events the mirror already
-   * acknowledged are gone, so a read starts after the acknowledged sequence.
-   */
   readOutbox(input: LedgerReadOutboxInput): LedgerOutboxEventRecord[] {
     return this.query((): LedgerOutboxEventRecord[] => {
       const read = parseReadOutboxInput(input);
@@ -923,12 +786,6 @@ export class LedgerRepository {
     });
   }
 
-  /**
-   * Records that the mirror holds every event up to `sequence`, and drops
-   * those events from the outbox. An acknowledgment never moves backwards,
-   * and one beyond the scope's own sequence fails `INVALID_INPUT`: the mirror
-   * cannot hold what this store never wrote.
-   */
   acknowledgeOutbox(
     input: LedgerAcknowledgeOutboxInput,
   ): LedgerScopeSyncRecord {
@@ -951,7 +808,6 @@ export class LedgerRepository {
     });
   }
 
-  /** Remembers the audience the mirror answered a registration with. */
   recordMirrorAudience(
     input: LedgerRecordMirrorAudienceInput,
   ): LedgerScopeSyncRecord {
@@ -969,10 +825,6 @@ export class LedgerRepository {
     });
   }
 
-  /**
-   * Marks a scope as needing repair, so its unsent revisions say so and the
-   * host stops pushing it, or clears the mark with a null reason.
-   */
   setScopeRepair(input: LedgerSetScopeRepairInput): LedgerScopeSyncRecord {
     return this.command('setScopeRepair', (): LedgerScopeSyncRecord => {
       const repair = parseScopeRepairInput(input);
@@ -986,19 +838,6 @@ export class LedgerRepository {
     });
   }
 
-  /**
-   * Moves every scope bound to one account to another. Only a
-   * server-confirmed merge of a guest account calls it; nothing else ever
-   * changes the account a scope syncs to. Events already written still name
-   * the account they were written under.
-   *
-   * Global bindings move with their account, in the same transaction. Where
-   * the destination already has a global Ledger of the same owner, that one
-   * keeps receiving new entries and only the guest's redundant binding is
-   * removed: the guest's Ledger keeps its entries, actors, receipts and
-   * outbox, addressed by its ledger ID. Signed-out use has no account, so a
-   * merge never moves it (LD02).
-   */
   rebindAccount(input: LedgerRebindAccountInput): LedgerRebindAccountResult {
     return this.command('rebindAccount', (): LedgerRebindAccountResult => {
       const rebinding = parseRebindAccountInput(input);
@@ -1017,12 +856,6 @@ export class LedgerRepository {
     });
   }
 
-  /**
-   * Registers an actor in a ledger, or returns the one already registered
-   * under the same origin key. The display name is a snapshot taken at first
-   * registration. A repeat with another kind fails `INVALID_INPUT`, and with
-   * another authority `FORBIDDEN`. New actors require an active scope.
-   */
   registerActor(input: LedgerRegisterActorInput): LedgerRegisterActorResult {
     return this.command('registerActor', (): LedgerRegisterActorResult => {
       const registration = parseLedgerActorRegistration(input);
@@ -1045,7 +878,6 @@ export class LedgerRepository {
     });
   }
 
-  /** Every actor registered in a ledger, in registration order. */
   listActors(ledgerId: string): LedgerActorRecord[] {
     return this.query((): LedgerActorRecord[] => {
       const scope = this.requireScope(ledgerId);
@@ -1055,41 +887,24 @@ export class LedgerRepository {
     });
   }
 
-  /** Every entry whose local provisional title still needs generation. */
   listPendingTitles(): LedgerPendingTitleRecord[] {
     return this.query((): LedgerPendingTitleRecord[] =>
       this.prepare(LEDGER_SQL.listPendingTitles).all().map(pendingTitleFromRow),
     );
   }
 
-  /**
-   * Creates a Ledger entry. Author, owner,
-   * details, origin and attribution are host-resolved; `params` are the
-   * caller's validated request.
-   */
   addEntry(input: LedgerAddEntryInput): LedgerStoreCommandReceipt {
-    return this.command(
-      'addEntry',
-      (): LedgerStoreCommandReceipt =>
-        this.createEntry(input.ledgerId, normalizeAddEntryRequest(input)),
+    return this.command('addEntry', (): LedgerStoreCommandReceipt =>
+      this.createEntry(input.ledgerId, normalizeAddEntryRequest(input)),
     );
   }
 
-  /** Creates the SUMMARY/INFO entry for one Summary snapshot. */
   publishSummary(input: LedgerPublishSummaryInput): LedgerStoreCommandReceipt {
-    return this.command(
-      'publishSummary',
-      (): LedgerStoreCommandReceipt =>
-        this.createEntry(input.ledgerId, normalizeSummaryRequest(input)),
+    return this.command('publishSummary', (): LedgerStoreCommandReceipt =>
+      this.createEntry(input.ledgerId, normalizeSummaryRequest(input)),
     );
   }
 
-  /**
-   * Which of the given idempotency keys already hold a receipt for the
-   * operation in the ledger, from any caller, in the order given. Summary
-   * reconciliation uses it to skip snapshots whose publication committed. A
-   * ledger this store does not know holds none.
-   */
   listReceiptKeys(input: LedgerListReceiptKeysInput): string[] {
     return this.query((): string[] => {
       const request = normalizeReceiptKeysRequest(input);
@@ -1107,7 +922,6 @@ export class LedgerRepository {
     });
   }
 
-  /** Increments a local title-generation attempt, or returns null if resolved. */
   recordPendingTitleAttempt(
     input: LedgerRecordPendingTitleAttemptInput,
   ): LedgerPendingTitleRecord | null {
@@ -1130,12 +944,6 @@ export class LedgerRepository {
     );
   }
 
-  /**
-   * Completes an Add entry's local title workflow without creating a revision.
-   * Invalid, absent and unchanged titles clear the marker without rewriting.
-   * An entry whose first revision has reached the mirror also keeps its title:
-   * changing it would make the mirror's canonical history diverge.
-   */
   resolvePendingTitle(
     input: LedgerResolvePendingTitleInput,
   ): LedgerResolvePendingTitleResult {
@@ -1190,13 +998,6 @@ export class LedgerRepository {
     );
   }
 
-  /**
-   * Changes an entry's status and/or owner under a revision check. Terminal
-   * entries reject every change, including exact no-ops; an open-entry
-   * no-op returns `changed: false` and still records its receipt. Children
-   * closed or detached with it and an operation it auto-starts are listed
-   * in `relatedChanges`.
-   */
   updateEntry(input: LedgerUpdateEntryInput): LedgerStoreCommandReceipt {
     return this.command('updateEntry', (): LedgerStoreCommandReceipt => {
       const request = normalizeUpdateEntryRequest(input);
@@ -1259,13 +1060,6 @@ export class LedgerRepository {
     });
   }
 
-  /**
-   * Hands an ended session's open TASK or ACTION back to a registered owner.
-   * Revision, owner and transition-time checks run in the same transaction as
-   * the ordinary version, mutation, receipt and outbox writes. Like every
-   * write, it refuses an archived or retiring scope: the mirror takes no
-   * entries in an archived scope either.
-   */
   handBackEntry(input: LedgerHandBackEntryInput): LedgerStoreCommandReceipt {
     return this.command('handBackEntry', (): LedgerStoreCommandReceipt => {
       const request: LedgerHandBackRequest =
@@ -1347,7 +1141,6 @@ export class LedgerRepository {
     });
   }
 
-  /** The current entry, its source availability and optional history. */
   getEntry(input: LedgerGetEntryInput): LedgerEntryGetResult {
     return this.query((): LedgerEntryGetResult => {
       const scope = this.requireScope(input.ledgerId);
@@ -1370,12 +1163,6 @@ export class LedgerRepository {
     });
   }
 
-  /**
-   * One page of a snapshot search. The first page captures the scope
-   * sequence as the watermark; later pages read each entry's latest version
-   * at or below it, so entries that change between pages are neither
-   * dropped nor duplicated.
-   */
   searchEntries(input: LedgerSearchEntriesInput): LedgerSearchEntriesResult {
     return this.query((): LedgerSearchEntriesResult => {
       const scope = this.requireScope(input.ledgerId);
@@ -1417,11 +1204,6 @@ export class LedgerRepository {
     });
   }
 
-  /**
-   * Entry revisions committed after `afterSequence`, oldest first. Scope and
-   * actor events share the sequence but are not listed; `nextSequence`
-   * skips past them once the listing is complete.
-   */
   listChanges(input: LedgerListChangesInput): LedgerChangesListResult {
     return this.query((): LedgerChangesListResult => {
       const scope = this.requireScope(input.ledgerId);
@@ -1460,20 +1242,17 @@ export class LedgerRepository {
     });
   }
 
-  /** Content-free row counts for health diagnostics. */
   getStorageCounts(): LedgerStorageCounts {
-    return this.query(
-      (): LedgerStorageCounts => ({
-        scopes: this.countRows('ledger_scopes'),
-        actors: this.countRows('ledger_actors'),
-        entries: this.countRows('ledger_entries'),
-        entryVersions: this.countRows('ledger_entry_versions'),
-        mutations: this.countRows('ledger_mutations'),
-        receipts: this.countRows('ledger_command_receipts'),
-        outbox: this.countRows('ledger_outbox'),
-        searchRows: this.countRows('ledger_search'),
-      }),
-    );
+    return this.query((): LedgerStorageCounts => ({
+      scopes: this.countRows('ledger_scopes'),
+      actors: this.countRows('ledger_actors'),
+      entries: this.countRows('ledger_entries'),
+      entryVersions: this.countRows('ledger_entry_versions'),
+      mutations: this.countRows('ledger_mutations'),
+      receipts: this.countRows('ledger_command_receipts'),
+      outbox: this.countRows('ledger_outbox'),
+      searchRows: this.countRows('ledger_search'),
+    }));
   }
 
   private requireDatabase(): DatabaseSync {
@@ -1494,7 +1273,6 @@ export class LedgerRepository {
     return statement;
   }
 
-  /** Runs one command in exactly one `BEGIN IMMEDIATE` transaction. */
   private command<Result>(
     operation: LedgerStoreOperation,
     body: () => Result,
@@ -1504,7 +1282,6 @@ export class LedgerRepository {
       throw new LedgerStoreError('UNSUPPORTED_SCHEMA');
     }
     if (this.activeOperation !== null) {
-      // Commands never nest: the single connection serializes them.
       throw new LedgerStoreError('STORAGE_UNAVAILABLE', {
         diagnosticCode: 'reentrant_command',
       });
@@ -1535,7 +1312,6 @@ export class LedgerRepository {
 
   private queryError(error: unknown): LedgerStoreError {
     const mapped = toLedgerStoreError(error, 'STORAGE_UNAVAILABLE');
-    // A newer schema's rows may not parse; report the schema, not a fault.
     if (this.schema.readOnly && mapped.reason === 'STORAGE_UNAVAILABLE') {
       return new LedgerStoreError('UNSUPPORTED_SCHEMA', {
         diagnosticCode: mapped.diagnosticCode,
@@ -1592,10 +1368,6 @@ export class LedgerRepository {
     return null;
   }
 
-  /**
-   * The scope a global binding names. A binding that names anything but a
-   * global container of its own owner is a storage fault.
-   */
   private selectGlobalScope(
     key: LedgerGlobalScopeKey,
   ): LedgerScopeState | null {
@@ -1617,11 +1389,6 @@ export class LedgerRepository {
     return scope;
   }
 
-  /**
-   * A creation time no incarnation of the container has yet: now, or the
-   * first millisecond after it that is free when the clock repeated or went
-   * back.
-   */
   private mintIncarnation(
     container: LedgerContainer,
     columns: LedgerScopeIdentity['columns'],
@@ -1652,7 +1419,6 @@ export class LedgerRepository {
     return scope;
   }
 
-  /** Assigns the scope's next sequence number to the event being written. */
   private advanceSequence(ledgerId: string): number {
     const row = this.prepare(LEDGER_SQL.advanceSequence).get(ledgerId);
     if (row === undefined) {
@@ -1710,11 +1476,6 @@ export class LedgerRepository {
     return this.requireScope(ledgerId).record;
   }
 
-  /**
-   * Numbers a lifecycle move that was just written as the scope's next event,
-   * when the move is replicated, and returns the scope as it now stands. The
-   * event names where the scope lives, so a restore also carries a rebind.
-   */
   private recordScopeLifecycleEvent(
     ledgerId: string,
     state: LedgerScopeLifecycleState,
@@ -1799,10 +1560,6 @@ export class LedgerRepository {
     };
   }
 
-  /**
-   * A registered actor must match the reference exactly (ID, kind and
-   * authority) and belong to this ledger.
-   */
   private requireActor(
     ledgerId: string,
     actor: LedgerActorRef,
@@ -1822,10 +1579,6 @@ export class LedgerRepository {
     }
   }
 
-  /**
-   * A new owner must be the host's eligible choice, may not be a sidecar, and
-   * must be registered in this ledger.
-   */
   private requireEligibleOwner(
     ledgerId: string,
     owner: LedgerActorRef,
@@ -1837,11 +1590,6 @@ export class LedgerRepository {
     this.requireActor(ledgerId, owner, 'OWNER_UNAVAILABLE', 'owner');
   }
 
-  /**
-   * Receipt-first idempotency: a stored receipt for the same normalized
-   * request is returned exactly; a different request under the same key
-   * fails `IDEMPOTENCY_KEY_REUSED`.
-   */
   private findReplay(
     key: LedgerReceiptKey,
     requestHash: string,
@@ -1862,10 +1610,6 @@ export class LedgerRepository {
       LedgerCommandReceiptSchema,
       rowText(row, 'response_json'),
     );
-    // Everything a replay returns is what was stored, except how far sync
-    // has come since: that is reported as it stands now, for the revision
-    // the receipt returned. A change that changed nothing wrote no revision
-    // of its own, so its local sequence is not that revision's.
     const scope = this.selectScope(key.ledgerId);
     const sequence = receipt.changed
       ? parseScopeSequence(receipt.localSequence)
@@ -1879,7 +1623,6 @@ export class LedgerRepository {
       : { ...receipt, syncState: this.syncStateAt(scope, sequence) };
   }
 
-  /** The scope sequence a revision of an entry was committed at. */
   private versionSequence(
     ledgerId: string,
     entryId: string,
@@ -1910,7 +1653,6 @@ export class LedgerRepository {
     );
   }
 
-  /** Where the revision committed at `sequence` stands; see `sync.ts`. */
   private syncStateAt(
     scope: LedgerScopeState,
     sequence: number,
@@ -1922,10 +1664,6 @@ export class LedgerRepository {
     );
   }
 
-  /**
-   * Stores a receipt and returns it exactly as a replay will: both are parsed
-   * from the same stored JSON.
-   */
   private insertReceipt(
     key: LedgerReceiptKey,
     requestHash: string,
@@ -1946,7 +1684,6 @@ export class LedgerRepository {
     return parseStoredRecord(LedgerCommandReceiptSchema, responseJson);
   }
 
-  /** The entry's current projection, under its scope's current identity. */
   private requireEntry(
     scope: LedgerScopeState,
     entryId: string,
@@ -2113,8 +1850,6 @@ export class LedgerRepository {
       'FORBIDDEN',
       'attribution.recordedBy',
     );
-    // Owning one's own new entry is always allowed; only an explicit other
-    // owner is subject to the host's eligibility verdict.
     this.requireEligibleOwner(
       scope.ledgerId,
       draft.owner,
@@ -2127,18 +1862,12 @@ export class LedgerRepository {
         draft.supersedesEntryId,
       ) === undefined
     ) {
-      // Entries in other ledgers are indistinguishable from missing ones.
       throw new LedgerStoreError('INVALID_INPUT', {
         field: 'supersedesEntryId',
       });
     }
   }
 
-  /**
-   * Corrections inherit their target's parent; a caller cannot redirect one.
-   * Corrections are the only way to amend a closed entry, so an inherited
-   * parent may be closed; it must still exist and be of a valid type.
-   */
   private resolveCreationParent(
     scope: LedgerScopeState,
     request: LedgerCreateRequest,
@@ -2166,10 +1895,6 @@ export class LedgerRepository {
     return resolved.parentEntryId;
   }
 
-  /**
-   * Enforces parent types and the two-level task chain, and that the parent
-   * is open unless `allowClosedParent` (an inherited correction parent).
-   */
   private assertValidParent(
     scope: LedgerScopeState,
     childType: LedgerEntry['type'],
@@ -2211,7 +1936,6 @@ export class LedgerRepository {
     }
   }
 
-  /** Counts only TASK ancestors; OPERATION is a boundary, not a task level. */
   private taskAncestorDepth(scope: LedgerScopeState, entryId: string): number {
     const depth = ledgerTaskAncestorDepth(
       this.requireEntry(scope, entryId).entry,
@@ -2225,7 +1949,6 @@ export class LedgerRepository {
     return depth;
   }
 
-  /** Maximum number of TASK descendants beneath a task being moved. */
   private maxTaskDescendantDepth(
     scope: LedgerScopeState,
     entryId: string,
@@ -2275,8 +1998,6 @@ export class LedgerRepository {
       createdAt,
       parentEntryId,
     });
-    // Validating the complete projection is the last guard: nothing that
-    // violates the protocol entry schema is ever persisted.
     const entry = parseLedgerInput(LedgerEntrySchema, creation.entry, '');
     const mutation = parseLedgerInput(
       LedgerMutationSchema,
@@ -2397,47 +2118,44 @@ export class LedgerRepository {
     }
   }
 
-  /** Applies the plan and returns each revised child, in commit order. */
   private applyChildClose(
     scope: LedgerScopeState,
     request: LedgerUpdateRequest,
     plan: LedgerChildClosePlan,
   ): LedgerEntry[] {
     if (plan.choice === 'detach') {
-      return plan.detachTargets.map(
-        (child): LedgerEntry =>
-          this.applyInternalMutation(
-            scope,
-            child,
-            request,
-            {
-              status: null,
-              owner: null,
-              parent: {
-                from: child.entry.parentEntryId ?? null,
-                to: null,
-              },
-            },
-            'cascade-detach',
-          ),
-      );
-    }
-
-    const status: LedgerStatus =
-      plan.choice === 'complete' ? 'COMPLETED' : 'FAILED';
-    return plan.openDescendants.map(
-      (child): LedgerEntry =>
+      return plan.detachTargets.map((child): LedgerEntry =>
         this.applyInternalMutation(
           scope,
           child,
           request,
           {
-            status: { from: child.entry.status, to: status },
+            status: null,
             owner: null,
-            parent: null,
+            parent: {
+              from: child.entry.parentEntryId ?? null,
+              to: null,
+            },
           },
-          'cascade-close',
+          'cascade-detach',
         ),
+      );
+    }
+
+    const status: LedgerStatus =
+      plan.choice === 'complete' ? 'COMPLETED' : 'FAILED';
+    return plan.openDescendants.map((child): LedgerEntry =>
+      this.applyInternalMutation(
+        scope,
+        child,
+        request,
+        {
+          status: { from: child.entry.status, to: status },
+          owner: null,
+          parent: null,
+        },
+        'cascade-close',
+      ),
     );
   }
 
@@ -2447,23 +2165,16 @@ export class LedgerRepository {
   ): LedgerCurrentEntry[] {
     return this.prepare(LEDGER_SQL.selectChildren)
       .all(scope.ledgerId, parentEntryId)
-      .map(
-        (row): LedgerCurrentEntry => ({
-          entryRowid: rowInteger(row, 'entry_rowid'),
-          sequence: rowInteger(row, 'scope_sequence'),
-          entry: withCurrentScope(
-            parseStoredEntry(rowText(row, 'projection_json')),
-            scope,
-          ),
-        }),
-      );
+      .map((row): LedgerCurrentEntry => ({
+        entryRowid: rowInteger(row, 'entry_rowid'),
+        sequence: rowInteger(row, 'scope_sequence'),
+        entry: withCurrentScope(
+          parseStoredEntry(rowText(row, 'projection_json')),
+          scope,
+        ),
+      }));
   }
 
-  /**
-   * The open descendants reached through closed entries only: each open
-   * direct child, and each open entry whose ancestors up to `parentEntryId`
-   * are all closed. Empty exactly when no descendant is open.
-   */
   private applyInternalMutation(
     scope: LedgerScopeState,
     current: LedgerCurrentEntry,
@@ -2520,7 +2231,6 @@ export class LedgerRepository {
     });
   }
 
-  /** Starts the child's TODO operation, if any, and returns its revision. */
   private autoStartOperation(
     scope: LedgerScopeState,
     child: LedgerEntry,
@@ -2575,7 +2285,6 @@ export class LedgerRepository {
     ).entry;
   }
 
-  /** An open-entry no-op keeps revision and times, but its receipt persists. */
   private recordNoop(
     scope: LedgerScopeState,
     current: LedgerCurrentEntry,
@@ -2587,7 +2296,6 @@ export class LedgerRepository {
       changed: false,
       mutationId: null,
       localSequence: scope.record.sequence,
-      // Nothing was written: the state is that of the entry's own revision.
       syncState: this.syncStateAt(scope, current.sequence),
     });
   }
@@ -2721,10 +2429,6 @@ export class LedgerRepository {
     });
   }
 
-  /**
-   * Writes the immutable version, the mutation, the receipt and the outbox
-   * event for a revision that the caller already applied to the entry row.
-   */
   private recordRevision(write: LedgerRevisionWrite): LedgerCommandReceipt {
     const { entry, mutation, sequence } = write;
     const ledgerId = entry.scope.ledgerId;
@@ -2797,7 +2501,6 @@ export class LedgerRepository {
     };
   }
 
-  /** Cursors bind the ledger and schema version and live ten minutes. */
   private isCursorCurrent(state: LedgerCursorState, ledgerId: string): boolean {
     return (
       state.ledgerId === ledgerId &&
@@ -2886,11 +2589,6 @@ export class LedgerRepository {
     };
   }
 
-  /**
-   * Reads up to `limit + 1` snapshot rows so `hasMore` needs no count. Each is
-   * reported under the scope's current identity, as the source resolver sees
-   * it.
-   */
   private readSearchPage(
     scope: LedgerScopeState,
     search: LedgerNormalizedSearch,
@@ -2907,16 +2605,14 @@ export class LedgerRepository {
     return this.requireDatabase()
       .prepare(statement.sql)
       .all(...statement.params)
-      .map(
-        (row): LedgerSearchRow => ({
-          entry: withCurrentScope(
-            parseStoredEntry(rowText(row, 'projection_json')),
-            scope,
-          ),
-          sequence: rowInteger(row, 'scope_sequence'),
-          leftOpen: rowLeftOpen(row),
-        }),
-      );
+      .map((row): LedgerSearchRow => ({
+        entry: withCurrentScope(
+          parseStoredEntry(rowText(row, 'projection_json')),
+          scope,
+        ),
+        sequence: rowInteger(row, 'scope_sequence'),
+        leftOpen: rowLeftOpen(row),
+      }));
   }
 
   private searchCursor(

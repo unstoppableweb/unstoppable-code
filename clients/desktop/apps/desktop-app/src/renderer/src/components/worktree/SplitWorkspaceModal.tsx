@@ -42,19 +42,15 @@ import { DiffCounts } from './DiffCounts';
 import { Tooltip } from '@canopy/ui-shared';
 
 interface SplitWorkspaceModalProps {
-  /** Temporary multi-repo workspace that owns the worktree being split. */
   workspaceId: string;
-  /** Worktree whose child repos are split back into single-repo worktrees. */
   worktreeId: string;
   onClose: () => void;
 }
 
-/** Paperclip glyph for the root attachments counter (no AppIcons export). */
 function AttachmentGlyph(): JSX.Element {
   return <AppCatalogAttachmentIcon size="sm" aria-hidden />;
 }
 
-/** Duplicate titles ("New Chat") get occurrence-suffixed React keys. */
 function disambiguateEntries(
   entries: SplitTemporaryWorkspaceItemSummaryEntry[],
 ): Array<{ key: string; entry: SplitTemporaryWorkspaceItemSummaryEntry }> {
@@ -66,10 +62,6 @@ function disambiguateEntries(
   });
 }
 
-/**
- * The item counter's hover list: up to the summary's included titles with an
- * "N more…" tail, on the shared rich hover surface.
- */
 function ItemListContent({
   heading,
   entries,
@@ -81,7 +73,7 @@ function ItemListContent({
 }): JSX.Element {
   return (
     <div className="flex flex-col gap-1">
-      <div className="text-3xs font-semibold fg-secondary">{heading}</div>
+      <div className="text-3xs font-medium fg-secondary">{heading}</div>
       <div className="flex flex-col gap-1.5">
         {disambiguateEntries(entries).map(({ key, entry }) => (
           <div
@@ -107,7 +99,6 @@ function ItemListContent({
   );
 }
 
-/** One icon+count counter with the hover list. Hidden when empty. */
 interface ItemCounterProps {
   icon: ReactNode;
   heading: string;
@@ -148,7 +139,6 @@ function ItemCounter({
   );
 }
 
-/** Icon toggle: Split (accent when selected), Archive, Delete (destructive). */
 interface SelectionToggleButtonProps {
   kind: 'split' | 'archive' | 'delete';
   selected: boolean;
@@ -170,8 +160,6 @@ function SelectionToggleButton({
 }: SelectionToggleButtonProps): JSX.Element {
   const Icon =
     kind === 'split' ? SplitIcon : kind === 'archive' ? ArchiveIcon : TrashIcon;
-  // At rest every choice is quiet; the chosen one takes its kind's tone and,
-  // through `pressedHover`, keeps that tone's hover fill while pressed.
   const variant = !selected
     ? 'ghost'
     : kind === 'split'
@@ -199,13 +187,6 @@ function SelectionToggleButton({
   );
 }
 
-/**
- * The confirm path's fast phase: approval, the split's fast response, and
- * navigation to its destination. The modal stays open until it settles, so a
- * failure shows in the modal with the person's selections intact (null means
- * it succeeded, or was cancelled). The background phase's outcome is handled
- * globally by the projectsStore split-complete subscription.
- */
 async function performSplitConfirm(
   workspaceId: string,
   worktreeId: string,
@@ -254,7 +235,6 @@ async function performSplitConfirm(
   }
 }
 
-/** "Split X, Archive Y and Delete Z" — only the non-zero parts. */
 function buildConfirmLabel(
   splitCount: number,
   archiveCount: number,
@@ -269,22 +249,6 @@ function buildConfirmLabel(
   return `${parts.slice(0, -1).join(', ')} and ${parts[parts.length - 1]}`;
 }
 
-/**
- * Confirmation modal for splitting a temporary multi-repo workspace worktree
- * back into per-repo single-repo worktrees.
- *
- * The repo list renders instantly from the workspace's sidebar record; the
- * destination mapping and item ownership (the slow part) load in the
- * background and enrich the rows in place — per-repo diff stats plus
- * chat/pipeline/plan counters whose hover popovers list what travels with
- * each repo. When items are tied to the workspace root (root-scoped chats,
- * pipelines, plans, attachments, or physical root files), a leading
- * "Project root" row offers Archive or Delete.
- * Row actions are icon toggles with tooltips; the confirm button stays
- * verbose ("Split X, Archive Y and Delete Z") and turns destructive when any
- * hard delete is selected. Confirming closes the modal immediately — the
- * split continues in the background with optimistic UI updates.
- */
 export function SplitWorkspaceModal({
   workspaceId,
   worktreeId,
@@ -298,8 +262,6 @@ export function SplitWorkspaceModal({
     })),
   );
 
-  // Instant row source: the workspace's configured repos. The preview below
-  // only adds destination names, removal modes, and item counters.
   const repos = useMemo(
     () =>
       project?.type === 'multi-repo'
@@ -308,8 +270,6 @@ export function SplitWorkspaceModal({
     [project],
   );
 
-  // Per-repo diff stats scoped to this worktree's child checkouts, from the
-  // same aggregate refresh that feeds the sidebar row badge.
   const repoStatsById = useMemo(() => {
     const statsById = new Map<
       string,
@@ -338,9 +298,7 @@ export function SplitWorkspaceModal({
   const [preview, setPreview] =
     useState<SplitTemporaryWorkspacePreviewResponse | null>(null);
   const [previewError, setPreviewError] = useState<InlineFailure | null>(null);
-  // Bumped by Try again on a failed preview load to fetch it again.
   const [previewAttempt, setPreviewAttempt] = useState(0);
-  // Whether a preview has loaded, so its root choice has been shown.
   const previewSeen = useRef(false);
   const [confirmError, setConfirmError] = useState<InlineFailure | null>(null);
   const [selections, setSelections] = useState<
@@ -356,9 +314,6 @@ export function SplitWorkspaceModal({
     setPreviewError(null);
     void (async (): Promise<void> => {
       try {
-        // The preview revision covers the persisted chat inventory. Flush the
-        // source tabs first so confirmation cannot approve a revision that the
-        // execution path's own flush immediately invalidates.
         await useChatStore
           .getState()
           .flushWorktreeTabs(workspaceId, worktreeId);
@@ -368,9 +323,6 @@ export function SplitWorkspaceModal({
         });
         if (cancelled) return;
         setPreview(response);
-        // The first loaded preview defaults the root to Archive; a reload
-        // after it (a failed confirm) keeps the choice the person saw, while
-        // it is still allowed.
         const seen = previewSeen.current;
         previewSeen.current = true;
         setRootSelection((current) =>
@@ -410,8 +362,6 @@ export function SplitWorkspaceModal({
     [selections],
   );
 
-  // While the mapping loads, removals count as Archive (the safe default the
-  // toggles also display); Delete counts only exist once modes are known.
   const { splitCount, archiveCount, deleteCount } = useMemo(() => {
     let split = 0;
     let archive = 0;
@@ -460,12 +410,6 @@ export function SplitWorkspaceModal({
     if (confirmed || !preview || repos.length === 0) return;
     setConfirmed(true);
     setConfirmError(null);
-    // The modal stays open (and can't be closed) through the fast phase, so
-    // a failure shows here with the selections kept. The choices lock until
-    // then: what is shown must be what was sent. Navigation to the
-    // destination happens once the fast phase returns; the background
-    // phase's outcome arrives through the global split-complete
-    // subscription.
     void performSplitConfirm(
       workspaceId,
       worktreeId,
@@ -476,9 +420,6 @@ export function SplitWorkspaceModal({
       if (failure) {
         setConfirmError(failure);
         setConfirmed(false);
-        // The rejection may be a stale preview revision (the inventory
-        // changed). Load a fresh preview so confirming again sends its
-        // revision; the selections stay.
         setPreviewAttempt((n) => n + 1);
         return;
       }
@@ -496,10 +437,6 @@ export function SplitWorkspaceModal({
     worktreeId,
   ]);
 
-  // The workspace disappearing under the modal (e.g. split finished from
-  // another surface) leaves nothing to configure: say so in the modal and
-  // leave closing it to the person. While a split is running, the store's
-  // optimistic removal hides the project too; that is not this case.
   const projectGone = !project && !confirmed;
 
   const confirmLabel = buildConfirmLabel(splitCount, archiveCount, deleteCount);

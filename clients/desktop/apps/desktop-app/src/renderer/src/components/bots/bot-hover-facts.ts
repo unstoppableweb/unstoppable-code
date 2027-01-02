@@ -1,8 +1,3 @@
-/**
- * The facts a sidebar Bot row's hover card shows (CAN-10633), derived from
- * the renderer stores the row already reads. Pure, so each rule lives here
- * once and the hooks in `DesktopBotHoverPreview` only select.
- */
 import type { BotRowStatus } from '@canopy/ui-app/bots';
 import type { BotMonitor } from '@canopy/protocol/canopy-core/core';
 import type { AppAdvisorWatcherSummary } from '@canopy/desktop-shared/types';
@@ -15,16 +10,9 @@ import type { ChatSidebarWorktree } from '@/stores/chatSidebarStore';
 import type { WorktreeChatState } from '@/stores/chat/types';
 import { deriveDesktopPrBadgeStatus } from '../worktree/worktreePrBadge';
 
-/** What the Bot's chats loaded in this window say about its last turn. */
 export interface BotChatFacts {
-  /** The running chat's title. */
   readonly workingTitle?: string;
-  /**
-   * When the running chat's turn was asked for: its newest prompt, only
-   * when that prompt started the running turn (no earlier reply after it).
-   */
   readonly workingSince?: number;
-  /** The newest reply across the Bot's chats. */
   readonly lastReplyAt?: number;
 }
 
@@ -32,11 +20,6 @@ function inBot(key: string, projectId: string): boolean {
   return key.startsWith(`${projectId}/`);
 }
 
-/**
- * The running turn's prompt time. A turn a schedule, watcher or hook starts
- * may add no prompt; then the newest prompt is older than an earlier reply
- * and dates an older turn, so no time is given.
- */
 function runningTurnStart(
   messages: WorktreeChatState['tabs'][number]['messages'],
 ): number | undefined {
@@ -91,7 +74,6 @@ export function botChatFacts(
   };
 }
 
-/** The Bot's chats with a reply not yet seen. */
 export function botUnreadCount(
   worktrees: Readonly<Record<string, ChatSidebarWorktree>>,
   projectId: string,
@@ -104,7 +86,6 @@ export function botUnreadCount(
   return count;
 }
 
-/** Active watchers whose replies go to one of the Bot's chats. */
 export function botWatcherCount(
   watchers: readonly AppAdvisorWatcherSummary[],
   projectId: string,
@@ -116,11 +97,6 @@ export function botWatcherCount(
   ).length;
 }
 
-/**
- * The tasks the Bot monitors, newest first, each with its pull request as
- * the worktree row shows it. `null` when the monitors couldn't be read;
- * none while the listing is off.
- */
 export function botHoverTasks(
   listing:
     | { readonly status: 'off' }
@@ -164,12 +140,10 @@ export function botHoverFacts({
   const next = upcoming[0];
   return {
     working,
-    // The title and start describe a running turn only.
     ...(working ? chat : {}),
     ...(chat.lastReplyAt === undefined
       ? {}
       : { lastReplyAt: chat.lastReplyAt }),
-    // The row's unread dot can come from a chat this window hasn't loaded.
     unreadCount: Math.max(unreadCount, status?.hasUnread === true ? 1 : 0),
     needsYou: status?.hasPendingQuestion === true,
     tasks,

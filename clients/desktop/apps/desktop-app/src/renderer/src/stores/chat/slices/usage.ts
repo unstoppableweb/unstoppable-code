@@ -1,3 +1,5 @@
+import { ownsLocalSend } from '../local-send-owner';
+import { resolveSendIdentity } from '@/stores/workspaceContextStore';
 import { getWorktreeChatContext, updateCapturedChatTab } from '../context';
 import { isScopeRevisionedLive, waitForChatScopeLive } from './revisioned';
 import { CHAT_BILLING_FAILED_TITLE } from '../revisioned-copy';
@@ -6,8 +8,6 @@ import { type ChatTab } from '../types';
 import type { StateCreator } from 'zustand';
 import type { ChatState, ChatUsageSlice } from '../state';
 
-// Only in-flight renderer choices live here. A late rejection must not undo a
-// newer billing choice for the same tab.
 const pendingBillingChoices = new Map<string, symbol>();
 
 export const createUsageSlice: StateCreator<
@@ -29,12 +29,54 @@ export const createUsageSlice: StateCreator<
     );
   },
 
+  routeCreditsContinuation: async (owner, target, scope, resetsAt) => {
+    const stamp = await resolveSendIdentity(owner);
+    if (stamp === null || !ownsLocalSend(owner)) return undefined;
+    const context = getWorktreeChatContext(get(), target);
+    if (
+      !context?.activeTab ||
+      context.activeTab.kind === 'file' ||
+      context.chatId !== target.chatId
+    )
+      return undefined;
+    const activatedAt = Date.now();
+    const result = await get().dispatchChatCommand(
+      context.selection,
+      {
+        type: 'chat.patch_tab_settings',
+        tabId: target.chatId,
+        patch: {
+          billingExplicitlyChosen: true,
+          aiCreditsRouting: {
+            active: true,
+            scope,
+            activatedAt,
+            ...(resetsAt !== undefined && { resetsAt }),
+          },
+          subscriptionBillingOverride: false,
+        },
+      },
+      {
+        localAccountEpoch: owner,
+        failureNotice: { title: CHAT_BILLING_FAILED_TITLE, scope: 'chat' },
+      },
+    );
+    if (result !== 'accepted' || !ownsLocalSend(owner)) return undefined;
+    const routed = get().enableAiCreditsRouting(
+      { scope, resetsAt, committedAt: activatedAt },
+      target,
+    );
+    if (routed !== undefined && scope === 'persistent')
+      get().rememberBillingFramework('ai-credits', stamp);
+    return routed;
+  },
+
   enableAiCreditsRouting: (input, target): number | undefined => {
     const context = getWorktreeChatContext(get(), target);
     if (!context) return undefined;
     const { activeTab } = context;
     if (!activeTab || activeTab.kind === 'file') return undefined;
-    const activatedAt = Date.now();
+    const activatedAt = input.committedAt ?? Date.now();
     const aiCreditsRouting = {
       active: true as const,
       scope: input.scope,
@@ -49,14 +91,7 @@ export const createUsageSlice: StateCreator<
           billingExplicitlyChosen: true,
           aiCreditsRouting,
         };
-        // Enforce the mutual-exclusivity contract documented on
-        // `PersistedChatTab.subscriptionBillingOverride`: activating routing
-        // (e.g. the usage-limit banner's "just this time") must clear any
-        // prior "Subscription" billing-toggle override so the two flags
-        // are never persisted or sent together.
         delete next.subscriptionBillingOverride;
-        // Hide the usage-limit banner once the user opts into routing so
-        // they are not re-prompted for the same event.
         if (t.llmProviderUsageLimitBanner) {
           next.dismissedLlmProviderUsageLimitBannerKey =
             t.llmProviderUsageLimitBanner.dismissKey;
@@ -65,6 +100,7 @@ export const createUsageSlice: StateCreator<
       }),
     );
     if (
+      input.committedAt === undefined &&
       isScopeRevisionedLive(
         get(),
         context.selection.projectId,
@@ -101,8 +137,6 @@ export const createUsageSlice: StateCreator<
         return next;
       }),
     );
-    // Persist the clear without an override or a remembered default, so the
-    // chat falls back to its normal billing default (CAN-4200).
     if (
       activeTab.aiCreditsRouting &&
       isScopeRevisionedLive(
@@ -125,8 +159,6 @@ export const createUsageSlice: StateCreator<
     const { activeTab } = context;
     if (!activeTab || activeTab.kind === 'file') return;
     const routing = activeTab.aiCreditsRouting;
-    // Only the "just this time" stamp this lookup started from; a cleared,
-    // persistent, or newer choice is left alone.
     if (
       !routing?.active ||
       routing.scope !== 'session' ||
@@ -170,8 +202,6 @@ export const createUsageSlice: StateCreator<
       pendingBillingChoices.delete(choiceKey);
       set((state) =>
         updateCapturedChatTab(state, context, (tab) => {
-          // Recovery controls or a canonical refresh can supersede this
-          // optimistic subscription without going through the picker action.
           if (tab.aiCreditsRouting || tab.subscriptionBillingOverride !== true)
             return tab;
           const next = { ...tab };
@@ -212,16 +242,10 @@ export const createUsageSlice: StateCreator<
         if (framework === 'ai-credits') {
           next.aiCreditsRouting = {
             active: true,
-            // The billing toggle is a deliberate, durable per-chat choice
-            // (unlike the transient "just this time" banner path), so it is
-            // `persistent` — it must survive quota resets and session
-            // restarts rather than auto-reverting.
             scope: 'persistent',
             activatedAt,
           };
           delete next.subscriptionBillingOverride;
-          // Mirror `enableAiCreditsRouting`: hide the usage-limit banner once
-          // the user opts into routing so they are not re-prompted.
           if (t.llmProviderUsageLimitBanner) {
             next.dismissedLlmProviderUsageLimitBannerKey =
               t.llmProviderUsageLimitBanner.dismissKey;
@@ -267,13 +291,7 @@ export const createUsageSlice: StateCreator<
     get().rememberBillingFramework(framework);
   },
 
-  rememberBillingFramework: (framework): void => {
-    // Immediately reflect the choice in the in-memory model defaults so new
-    // chats/trees opened *in this same session* seed from it. The main-window
-    // `onPreferencesSynced` handler does not re-run `applyModelDefaults`, so
-    // without this patch `modelDefaults.billingFramework` would stay at its
-    // startup value until the next launch and same-session new chats would
-    // re-default to the global routing mode (the reported bug).
+  rememberBillingFramework: (framework, composerOwner): void => {
     set((state) =>
       state.modelDefaults
         ? {
@@ -284,12 +302,11 @@ export const createUsageSlice: StateCreator<
           }
         : {},
     );
-    // Remember the user's last explicit picker choice globally so new
-    // chats/trees seed from it (mirrors the usage-limit banner's
-    // `enableOnQuota`). Fire-and-forget: a failed write only means new chats
-    // fall back to today's behavior, never a broken toggle.
     void window.api
-      .savePreferences({ lastChatBillingFramework: framework })
+      .savePreferences({
+        lastChatBillingFramework: framework,
+        ...(composerOwner !== undefined && { composerOwner }),
+      })
       .catch(() => {});
   },
 
@@ -319,8 +336,6 @@ export const createUsageSlice: StateCreator<
       }),
     );
     if (isScopeRevisionedLive(get(), projectId, worktreeId)) {
-      // Every caller reports a failure: the share dialog and control say so,
-      // and a comment-count update is background. This rolls back and throws.
       let disposition = await get().dispatchChatCommand(
         context.selection,
         {
@@ -345,13 +360,20 @@ export const createUsageSlice: StateCreator<
         );
       }
       if (disposition === 'accepted') {
-        get().dismissChatStateNotice(projectId, worktreeId, chatId);
+        get().dismissChatStateNotice(
+          projectId,
+          worktreeId,
+          chatId,
+          'command_succeeded',
+        );
       }
       if (disposition !== 'accepted') {
+        const same = sharedRun?.externalId === previousSharedRun?.externalId;
+        const kept = same ? sharedRun : previousSharedRun;
         set((state) =>
           updateCapturedChatTab(state, context, (tab) => {
             const next = { ...tab };
-            if (previousSharedRun) next.sharedRun = previousSharedRun;
+            if (kept) next.sharedRun = kept;
             else delete next.sharedRun;
             return next;
           }),

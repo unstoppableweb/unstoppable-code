@@ -48,12 +48,6 @@ interface PendingModeInitialization {
   readonly worktreeId: string;
   readonly mode: WorkspaceLayoutMode;
   createdAt?: string;
-  /**
-   * True when the registry was transiently unreadable at queue time: retained
-   * in memory only (never written to the durable disk outbox), cancelled
-   * synchronously on local cleanup, and verified against `queuedAt` before
-   * replay so a later same-UUID restored row can never inherit it.
-   */
   readonly ephemeralOnly?: boolean;
   readonly queuedAt?: number;
   cancelled?: boolean;
@@ -99,13 +93,9 @@ function isPersistedModeSeed(value: unknown): value is PersistedModeSeed {
   if (value.createdAt !== undefined) {
     return typeof value.createdAt === 'string' && value.createdAt.length > 0;
   }
-  // Registry-backed workspaces (code worktrees and Cowork Work Entries) must
-  // carry a verified creation timestamp so a surviving seed can never apply to
-  // a later same-UUID restored incarnation.
   return isRegistryFreeModeWorkspace(value.projectId);
 }
 
-/** Copies only the durable seed fields (drops in-memory replay state). */
 function persistedSeedFields({
   projectId,
   worktreeId,
@@ -145,7 +135,6 @@ const defaultReadModeOutboxRaw: ReadModeOutboxRawFn = async (
 
 let readModeOutboxRaw: ReadModeOutboxRawFn = defaultReadModeOutboxRaw;
 
-/** Test-only override for injecting transient outbox read errors or pauses. */
 export function setModeOutboxRawReaderForTests(
   reader: ReadModeOutboxRawFn | null,
 ): void {
@@ -203,15 +192,6 @@ function modeKey(projectId: string, worktreeId: string): string {
   return `${projectId}\0${canonicalWorktreeId}`;
 }
 
-/**
- * Returns every key identity associated with `(projectId, worktreeId)` along
- * with whether the worktree's canonical identity was resolved from a readable
- * registry (or belongs to a Work Entry / Bot workspace with no legacy aliases).
- * Resolved siblings run on disjoint per-worktree queues; unresolved identities
- * enter a workspace-level queue barrier so two registry misses (for example a
- * legacy storageKey save followed by a UUID save) preserve arrival order once
- * the registry recovers.
- */
 function resolveModeQueueTarget(
   projectId: string,
   worktreeId: string,
@@ -235,7 +215,6 @@ function resolveModeQueueTarget(
 
 const MAX_WORKTREES_REGISTRY_BYTES = 16 * 1024 * 1024;
 
-// Shared read-only lookup outcomes (callers only read `status`).
 const ABSENT = { status: 'absent' } as const;
 const UNREADABLE = { status: 'unreadable' } as const;
 
@@ -297,7 +276,6 @@ async function readBoundedContainedRegistryUtf8(
   }
 }
 
-/** `workspaces/<projectId>/worktrees.json` under `canonicalRoot`. */
 function worktreeRegistryPath(
   canonicalRoot: string,
   projectId: string,
@@ -311,12 +289,7 @@ type TargetCreatedAtLookup =
   | { readonly status: 'unreadable' }
   | { readonly status: 'none' };
 
-/**
- * Reads a worktree or Cowork Work Entry's registry `createdAt` asynchronously
- * so durable outbox seeds are bound to the originating row incarnation and
- * never initialize a later same-UUID restored incarnation.
- */
-async function defaultReadTargetCreatedAt(
+async function readTargetCreatedAt(
   dataDir: string,
   projectId: string,
   worktreeId: string,
@@ -356,9 +329,6 @@ async function defaultReadTargetCreatedAt(
     worktreeRegistryPath(canonicalRoot, projectId),
   );
   if (read.status === 'absent') {
-    // Startup outbox replay can run before Electron populates the in-memory
-    // workspace type cache. When worktrees.json is absent, fall back to
-    // work-entries.json so a live Cowork Work Entry seed is never pruned.
     return lookupWorkEntry();
   }
   if (read.status !== 'ok') return UNREADABLE;
@@ -397,27 +367,6 @@ async function defaultReadTargetCreatedAt(
   return list.complete ? ABSENT : UNREADABLE;
 }
 
-type TargetCreatedAtReaderFn = (
-  dataDir: string,
-  projectId: string,
-  worktreeId: string,
-) => Promise<TargetCreatedAtLookup>;
-
-let readTargetCreatedAt: TargetCreatedAtReaderFn = defaultReadTargetCreatedAt;
-
-/** Test-only seam to pause or inject target creation-identity lookups. */
-export function setTargetCreatedAtReaderForTests(
-  reader: TargetCreatedAtReaderFn | null,
-): void {
-  readTargetCreatedAt = reader ?? defaultReadTargetCreatedAt;
-}
-
-/**
- * Loads per-workspace worktree alias maps (`uuid` <-> `storageKey`) ONCE per
- * distinct code workspace asynchronously so outbox hydration and disk merges
- * never issue per-seed synchronous `statSync`/`readFileSync` calls on the
- * Electron main thread.
- */
 async function loadAsyncWorkspaceAliasMap(
   dataDir: string,
   seeds: readonly PersistedModeSeed[],
@@ -494,7 +443,6 @@ async function loadAsyncWorkspaceAliasMap(
   return result;
 }
 
-/** True when a seed's recorded creation time names another row incarnation. */
 function seedIncarnationMismatch(
   seed: PersistedModeSeed,
   liveCreatedAt: string | undefined,
@@ -542,7 +490,6 @@ function relatedModeKeys(
   return resolveModeQueueTarget(projectId, worktreeId).keys;
 }
 
-/** Adds `value` to the set under each key. */
 function addToKeyedSets<V>(
   map: Map<string, Set<V>>,
   keys: readonly string[],
@@ -558,7 +505,6 @@ function addToKeyedSets<V>(
   }
 }
 
-/** Removes `value` from the set under each key, dropping emptied sets. */
 function removeFromKeyedSets<V>(
   map: Map<string, Set<V>>,
   keys: readonly string[],
@@ -625,13 +571,6 @@ export interface PanelLayoutModePersistenceStore {
     worktreeId: string,
     options?: { readonly bestEffortOutboxPrune?: boolean },
   ): Promise<() => void>;
-  /**
-   * Suspends layout-mode writes and replays while draining in-flight writes,
-   * WITHOUT discarding queued creation-time seeds until `commitDiscard()` is
-   * called after archive/delete capture succeeds. Calling `release()` without
-   * `commitDiscard()` (e.g. when archive capture fails and leaves the row live)
-   * keeps the queued seed intact and resumes recovery drain.
-   */
   suspendForCleanup(
     projectId: string,
     worktreeId: string,
@@ -648,18 +587,6 @@ export interface PanelLayoutModePersistenceStore {
   resetForTests(options?: { readonly preserveDiskOutbox?: boolean }): void;
 }
 
-/**
- * Desktop persistence facade for per-worktree layout mode (`panel-layout-mode.json`).
- * Routes all reads and writes through `core-daemon` (`core.panelLayout.mode.*`,
- * CAN-9905) so Electron main holds no writer for `panel-layout-mode.json`.
- *
- * When a creation-time `initialize()` fails during a transient daemon outage or
- * pending owner handover, the requested mode is retained in memory and replayed
- * via daemon-owned initialize-if-absent semantics once the daemon recovers,
- * owner handover adopts the peer credential, or the entry is loaded. Explicit
- * `save()` clears the pending entry and wins; worktree/entry cleanup cancels
- * pending seeds and awaits all in-flight mode writes/replays before purging.
- */
 function createPanelLayoutModePersistenceStore(): PanelLayoutModePersistenceStore {
   interface ActiveReplayEntry {
     readonly promise: Promise<WorkspaceLayoutMode | null>;
@@ -679,7 +606,6 @@ function createPanelLayoutModePersistenceStore(): PanelLayoutModePersistenceStor
   const workspaceActiveQueues = new Map<string, Set<Promise<void>>>();
   const cleanupHolds = new Map<string, number>();
   const suspendedHolds = new Map<string, number>();
-  /** Unsubscribers for the recovery listeners, in registration order. */
   let stopRecoveryListeners: (() => void)[] | null = null;
   const replaySucceededListeners = new Set<() => void>();
   let suspendedNullReadSeen = false;
@@ -687,9 +613,7 @@ function createPanelLayoutModePersistenceStore(): PanelLayoutModePersistenceStor
     for (const listener of Array.from(replaySucceededListeners)) {
       try {
         listener();
-      } catch {
-        // Recovery listeners must not fail the replay result.
-      }
+      } catch {}
     }
   };
   let draining: Promise<void> | null = null;
@@ -751,10 +675,6 @@ function createPanelLayoutModePersistenceStore(): PanelLayoutModePersistenceStor
     }
   };
 
-  /**
-   * Adopts a durable seed into memory unless one of its keys already has a
-   * pending seed. Returns null when the in-memory queue is full.
-   */
   const adoptDiskSeed = (
     canonicalKey: string,
     keys: readonly string[],
@@ -777,8 +697,6 @@ function createPanelLayoutModePersistenceStore(): PanelLayoutModePersistenceStor
     const retiredSnapshot = new Set(retiredKeys);
     return withDiskQueue(async () => {
       if (hydratedDataDir !== dataDir) {
-        // Re-merge any durable seeds on disk before writing so teardown or a
-        // transient read failure can never erase earlier persisted seeds.
         const readResult = await readModeOutboxFile(dataDir);
         if (readResult.status !== 'ok') {
           return;
@@ -846,8 +764,6 @@ function createPanelLayoutModePersistenceStore(): PanelLayoutModePersistenceStor
         await writeOutboxSnapshotOnDisk(dataDir, merged);
         return;
       }
-      // Snapshot the live map inside `withDiskQueue` so a write queued behind
-      // an in-progress hydration never overwrites newly merged disk seeds.
       await writeOutboxSnapshotOnDisk(dataDir, currentOutboxSnapshot());
     });
   };
@@ -875,8 +791,6 @@ function createPanelLayoutModePersistenceStore(): PanelLayoutModePersistenceStor
         return readResult.status !== 'io_error';
       }
       if (readResult.status !== 'ok') {
-        // Leave hydration retryable so a transient read failure never caches
-        // an empty outbox or lets a later write replace unread disk seeds.
         hydratedDataDir = null;
         if (hydratePromise === run) {
           hydratingDataDir = null;
@@ -946,9 +860,8 @@ function createPanelLayoutModePersistenceStore(): PanelLayoutModePersistenceStor
 
   const writeHoldError = (
     keys: readonly string[],
-    cancelled = false,
   ): CanopyOperationError | null =>
-    hasCleanupHold(keys) || cancelled
+    hasCleanupHold(keys)
       ? modeCleanupHeldError()
       : hasSuspendedHold(keys)
         ? modeSuspensionHeldError()
@@ -1090,7 +1003,6 @@ function createPanelLayoutModePersistenceStore(): PanelLayoutModePersistenceStor
     return true;
   };
 
-  /** Snapshot of the distinct in-flight writes and replays under `keys`. */
   const inFlightWritesUnder = (keys: readonly string[]): Promise<unknown>[] => {
     const targets = new Set<Promise<unknown>>();
     for (const key of keys) {
@@ -1157,9 +1069,6 @@ function createPanelLayoutModePersistenceStore(): PanelLayoutModePersistenceStor
     );
     stopRecoveryListeners.push(
       onElectronDaemonConnectionsDisposed(() => {
-        // Clear in-memory state on teardown while preserving the durable
-        // creation-time outbox file on disk so a restart or fresh store replays
-        // any uncommitted creation-time seeds.
         pendingInitializations.clear();
         retiredKeys.clear();
         disposalGeneration += 1;
@@ -1209,12 +1118,9 @@ function createPanelLayoutModePersistenceStore(): PanelLayoutModePersistenceStor
       pendingInitializations.get(key) === entry;
     const currentKeys = replayKeys();
     const run = (async (): Promise<WorkspaceLayoutMode | null> => {
-      // One checkpoint, run at three stages with freshly resolved keys:
-      // 0 = on entry, 1 = after the registry creation-identity lookup (code
-      // and Cowork workspaces only), 2 = right before the daemon dispatch.
       let keys = currentKeys;
       let live!: TargetCreatedAtLookup;
-      for (let stage = 0; ; ) {
+      for (let stage = 0; ;) {
         if (hasCleanupHold(keys) || entry.cancelled) {
           if (isQueuedEntry()) {
             deletePendingInitializations(keys);
@@ -1386,11 +1292,7 @@ function createPanelLayoutModePersistenceStore(): PanelLayoutModePersistenceStor
           if (pendingInitializations.get(key) !== entry) continue;
           try {
             await runSharedReplay(key, entry);
-          } catch {
-            // Retryable unavailable leaves the entry queued for the next
-            // external lease activation, late owner adoption, fence readiness,
-            // or load(); non-retryable refusals were removed in runSharedReplay.
-          }
+          } catch {}
         }
       } while (
         recoveryTriggeredWhileDraining &&
@@ -1455,8 +1357,6 @@ function createPanelLayoutModePersistenceStore(): PanelLayoutModePersistenceStor
       projectId: string,
       worktreeId: string,
     ): Promise<WorkspaceLayoutMode | null> {
-      // Default Bot only: its global panel has no per-worktree layout file and
-      // must not block on daemon attachment or fail during a daemon outage.
       if (projectId === APP_ADVISOR_PROJECT_ID) {
         return null;
       }
@@ -1482,9 +1382,6 @@ function createPanelLayoutModePersistenceStore(): PanelLayoutModePersistenceStor
           }
         }
       }
-      // Route ordinary reads through the alias-aware mode queue so a load
-      // cannot overtake an earlier initialize/save still resolving its daemon
-      // session, then hydrate and recheck any pending seed inside the queue.
       return withModeQueue(projectId, keys, resolved, async () => {
         const hydrated = await ensureHydrated();
         const currentKeys = relatedModeKeys(projectId, worktreeId);
@@ -1733,9 +1630,6 @@ function createPanelLayoutModePersistenceStore(): PanelLayoutModePersistenceStor
       pendingInitializations.clear();
       activeReplays.clear();
       inFlightWrites.clear();
-      // Cancel initialize() calls still waiting on the queue or hydration so
-      // they stop before contacting the daemon instead of running into the
-      // next test's session.
       for (const attempts of activeInitializations.values()) {
         for (const attempt of attempts) attempt.cancelled = true;
       }
@@ -1757,7 +1651,6 @@ function createPanelLayoutModePersistenceStore(): PanelLayoutModePersistenceStor
       hydratePromise = null;
       disposalGeneration += 1;
       readModeOutboxRaw = defaultReadModeOutboxRaw;
-      readTargetCreatedAt = defaultReadTargetCreatedAt;
       detachListeners();
       if (!options?.preserveDiskOutbox) {
         void withDiskQueue(() => writeOutboxSnapshotOnDisk(dataDir, []));

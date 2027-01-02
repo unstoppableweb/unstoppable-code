@@ -23,9 +23,7 @@ interface LoadedState {
 
 export interface WorkspacePlanDetectionSectionProps {
   workspaceId: string;
-  /** Show the explanation above the rules; a page that already says it hides it. */
   showIntro?: boolean;
-  /** Reports each save, for a page that shows one save line. */
   onSaveStateChange?: (state: SettingsSaveState) => void;
 }
 
@@ -77,7 +75,6 @@ export function WorkspacePlanDetectionSection({
         .saveWorkspacePlanDetection({ workspaceId, planDetection: next })
         .then(() => onSaveStateChangeRef.current?.('saved'))
         .catch(() => {
-          // Non-fatal: optimistic UI persists for this session.
           onSaveStateChangeRef.current?.('error');
         });
     },

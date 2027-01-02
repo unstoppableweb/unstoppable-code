@@ -16,18 +16,6 @@ function splitStatusLabel(status: SplitPrMap['status']): string {
   }
 }
 
-/**
- * Shared read-only rendering of a persisted `SplitPrMap`: the status badge, the
- * integration PR link ("supersedes #original"), the original PR link, and the
- * per-child `[i/N] title` list with base branch + PR links.
- *
- * Extracted from the PR-panel `SplitResultView` so the full-panel
- * `SplitWorkflowView` Finalize finished page renders the identical summary
- * without duplicating the layout — mirroring how the review panel and progress
- * checklist are shared between the two surfaces. The action buttons
- * (Resume/Discard on the panel, Done on the finished page) stay owned by each
- * caller since they differ.
- */
 export function SplitResultSummary({ map }: { map: SplitPrMap }): JSX.Element {
   const childTotal = map.children.length;
   return (
@@ -65,11 +53,6 @@ export function SplitResultSummary({ map }: { map: SplitPrMap }): JSX.Element {
       </p>
       <div className="flex flex-col gap-1.5">
         {map.children.map((child) => (
-          // Two-line stacked row so long branch names and PR links wrap within
-          // the card at any width instead of spilling past the border. Both
-          // surfaces (the narrow PR activity card and the wide finalize page)
-          // render the same component, so the layout is driven by the container
-          // rather than a fixed-width right cluster.
           <div
             key={child.index}
             className="min-w-0 text-xs"

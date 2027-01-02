@@ -34,23 +34,12 @@ export type DesktopSharePanelProps = Omit<
   | 'openLink'
   | 'resolveErrorMessage'
 > & {
-  /** Audiences the resource offers in General access. */
   readonly offered: readonly ShareAccessKind[];
-  /** The resource's own reasons an audience can't be picked. */
   readonly unavailable?: ShareAccessUnavailable;
-  /** The resource's account capability, e.g. `plans-crud-v1`. */
   readonly requiredCapability?: string;
   readonly resolveErrorMessage?: (error: unknown) => string;
 };
 
-/**
- * The desktop binding of share panel v2 (CAN-8226), as
- * `DesktopShareResourceDialog` is for the dialog: the cloud account and its
- * change event, the team and organization loaders, the sidebar's
- * organization context, the clipboard, toasts, the connect gate and opening
- * links in the system browser. Resource modals pass only their access,
- * link and operations.
- */
 export function DesktopSharePanel({
   offered,
   unavailable,

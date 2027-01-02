@@ -14,11 +14,12 @@ export const CORE_EXECUTION_GRANTS = {
   read: 'core.execution.read',
 } as const;
 
+export const CORE_EXECUTION_CHAT_TURNS_REVISION = 2 as const;
+
 export const CORE_EXECUTION_FAMILIES = [
   'pipeline',
   'script',
   'terminal',
-  'codeGraph',
 ] as const;
 
 export const CORE_EXECUTION_GROUP_IDS = [
@@ -49,7 +50,6 @@ export const CORE_EXECUTION_ITEM_KINDS = [
   'other',
 ] as const;
 
-/** String bounds; a host projection fits its values to them before it emits. */
 export const CORE_EXECUTION_LIMITS = {
   id: 512,
   label: 4096,
@@ -67,12 +67,9 @@ const cpuPercent = z.number().min(0);
 const pid = z.number().int().min(0);
 
 export const CoreExecutionFamilyStatusSchema = z.strictObject({
-  /** Work holding a lease: accepted and not yet settled. */
   active: count,
-  /** Admitted starts that have not handed over to a lease yet. */
   pending: count,
   maxActive: z.number().int().min(0).nullable(),
-  /** A new start would be refused now. */
   blocked: z.boolean(),
 });
 
@@ -80,10 +77,8 @@ export const CoreExecutionFamiliesSchema = z.strictObject({
   pipeline: CoreExecutionFamilyStatusSchema,
   script: CoreExecutionFamilyStatusSchema,
   terminal: CoreExecutionFamilyStatusSchema,
-  codeGraph: CoreExecutionFamilyStatusSchema,
 });
 
-/** One process or unit of work; `parentId` nests it under another item. */
 export const CoreExecutionItemSchema = z.strictObject({
   id,
   parentId: id.optional(),
@@ -98,7 +93,6 @@ export const CoreExecutionItemSchema = z.strictObject({
   processCount: count,
   startedAt: timestamp.optional(),
   status: z.enum(['running', 'idle', 'exited', 'unknown']),
-  /** The host's metadata kind; the metadata itself stays with the host. */
   metadataType: z
     .string()
     .min(1)
@@ -115,6 +109,12 @@ export const CoreExecutionGroupSchema = z.strictObject({
   items: z.array(CoreExecutionItemSchema),
 });
 
+export const CoreExecutionChatTurnsSchema = z.strictObject({
+  active: count,
+  maxActive: z.number().int().min(0).nullable(),
+  full: z.boolean(),
+});
+
 export const CoreExecutionStatusSchema = z.strictObject({
   sampledAt: timestamp,
   cpuPercent,
@@ -127,31 +127,27 @@ export const CoreExecutionStatusSchema = z.strictObject({
     criticalMemoryBytes: bytes,
   }),
   groups: z.array(CoreExecutionGroupSchema),
-  /** Live counts per family at the read, not at the sample. */
   families: CoreExecutionFamiliesSchema,
-  /** Critical memory refuses memory-guarded families now. */
   memoryGuardBlocked: z.boolean(),
-  /** A sampling failure; the rest of the status stays readable. */
+  chatTurns: CoreExecutionChatTurnsSchema.optional(),
   error: z.string().max(CORE_EXECUTION_LIMITS.error).optional(),
 });
 
-export const CoreExecutionStatusGetParamsSchema = z.strictObject({});
+export const CoreExecutionStatusGetParamsSchema = z.strictObject({
+  chatTurns: z.literal(true).optional(),
+});
 export const CoreExecutionStatusGetResultSchema = z.strictObject({
   status: CoreExecutionStatusSchema,
 });
 
-/**
- * Each item carries the whole status, so a reopened stream starts from the
- * current status and nothing is replayed; a cursor only continues numbering.
- */
 export const CoreExecutionStatusEventsParamsSchema = z.strictObject({
   cursor: CanopyStreamCursorSchema.nullable().optional(),
+  chatTurns: z.literal(true).optional(),
 });
 export const CoreExecutionStatusEventsOpenResultSchema = z.strictObject({
   subscriptionId: id,
   acceptedCursor: CanopyStreamCursorSchema.nullable(),
 });
-/** The status after each sample, and the current status when the stream opens. */
 export const CoreExecutionStatusEventsItemSchema = z.strictObject({
   status: CoreExecutionStatusSchema,
 });
@@ -169,6 +165,9 @@ export type CoreExecutionFamilyStatus = z.output<
 >;
 export type CoreExecutionItem = z.output<typeof CoreExecutionItemSchema>;
 export type CoreExecutionGroup = z.output<typeof CoreExecutionGroupSchema>;
+export type CoreExecutionChatTurns = z.output<
+  typeof CoreExecutionChatTurnsSchema
+>;
 export type CoreExecutionStatus = z.output<typeof CoreExecutionStatusSchema>;
 export type CoreExecutionStatusGetResult = z.output<
   typeof CoreExecutionStatusGetResultSchema
@@ -181,7 +180,7 @@ export const CORE_EXECUTION_QUERIES = defineCanopyQueryRegistry('core', {
   'core.execution.status.get': defineCanopyQuery({
     plane: 'core',
     domain: 'execution',
-    version: 1,
+    version: 2,
     placement: 'core-only',
     idempotency: 'inherent',
     requiredGrants: [CORE_EXECUTION_GRANTS.read],
@@ -195,7 +194,7 @@ export const CORE_EXECUTION_STREAMS = defineCanopyStreamRegistry('core', {
   'core.execution.status.events': defineCanopyStream({
     plane: 'core',
     domain: 'execution',
-    version: 1,
+    version: 2,
     placement: 'core-only',
     idempotency: 'inherent',
     requiredGrants: [CORE_EXECUTION_GRANTS.read],

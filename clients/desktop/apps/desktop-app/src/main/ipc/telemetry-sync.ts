@@ -29,12 +29,6 @@ function isValidActivityId(value: unknown): value is string {
   );
 }
 
-/**
- * Bridges core-daemon's single-writer telemetry sync status surface (including
- * the daemon pause monitor's `pausedReason`) to Settings › Privacy and the
- * sidebar account menu (CAN-9905). All three channels route to
- * `core.config.telemetrySync.*` with no in-process fallback writer.
- */
 export function registerTelemetrySyncHandlers(
   getWindow: () => BrowserWindow | null,
 ): void {
@@ -58,9 +52,6 @@ export function registerTelemetrySyncHandlers(
     },
   );
 
-  // "Try again" after a failed sync: upload what is waiting now instead of at
-  // the next scheduled retry. Marked user-initiated so repeated presses during
-  // an outage never count toward abandoning the batch.
   registerIpcHandler(
     IPC_CHANNELS.telemetrySyncSyncNow,
     async (): Promise<TelemetrySyncStatus> => {
@@ -69,20 +60,21 @@ export function registerTelemetrySyncHandlers(
     },
   );
 
-  // Presence heartbeat (CAN-3195). One-way `on`, not `handle`: there is nothing
-  // to return, and the renderer must never await a presence report. Coalesced
-  // per (projectId, worktreeId) and globally rate-/concurrency-capped so rapid
-  // bursts across distinct keys cannot flood daemon RPCs.
   onIpcMessage(
     IPC_CHANNELS.telemetrySyncRecordActivity,
     (_event, projectId: unknown, worktreeId: unknown) => {
-      if (!isValidActivityId(projectId) || !isValidActivityId(worktreeId)) {
+      const unscoped = projectId === undefined && worktreeId === undefined;
+      const scope =
+        isValidActivityId(projectId) && isValidActivityId(worktreeId)
+          ? { projectId, worktreeId }
+          : undefined;
+      if (scope === undefined && !unscoped) {
         return;
       }
       if (inFlightHeartbeats >= MAX_IN_FLIGHT_HEARTBEATS) {
         return;
       }
-      const key = `${projectId}\0${worktreeId}`;
+      const key = scope ? `${scope.projectId}\0${scope.worktreeId}` : '';
       const now = Date.now();
       const previous = lastForwardedHeartbeatAt.get(key);
       if (previous !== undefined && now - previous < HEARTBEAT_COALESCE_MS) {
@@ -111,10 +103,10 @@ export function registerTelemetrySyncHandlers(
       const done = (): void => {
         inFlightHeartbeats = Math.max(0, inFlightHeartbeats - 1);
       };
-      void recordTelemetryUserActivityInDaemon(projectId, worktreeId).then(
-        done,
-        done,
-      );
+      void recordTelemetryUserActivityInDaemon(
+        scope?.projectId,
+        scope?.worktreeId,
+      ).then(done, done);
     },
   );
 }

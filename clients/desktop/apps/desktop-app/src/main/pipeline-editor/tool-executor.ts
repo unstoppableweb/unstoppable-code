@@ -16,7 +16,7 @@ import {
   pipelineSetYamlSchema,
   workflowAttachmentReadSchema,
 } from './definitions';
-import { workflowAttachmentToolResult } from './workflow-attachment-result';
+import { workflowAttachmentToolResult } from '@canopy/core-runtime/node/workflow/attachment-results';
 import type { PipelineEditorToolRuntime } from './runtime';
 
 function invalidArguments(toolName: string): CanopyInjectedToolTextResult {
@@ -26,7 +26,6 @@ function invalidArguments(toolName: string): CanopyInjectedToolTextResult {
   };
 }
 
-/** GetAutomation's newest runs; the rest are counted, keeping the result small. */
 const GET_AUTOMATION_RUN_LIMIT = 20;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -146,7 +145,7 @@ export async function executePipelineEditorTool(
       const parsed = pipelineGetActionDefinitionSchema.safeParse(rawArgs);
       if (!parsed.success)
         return invalidArguments('GetBuiltinActionDefinition');
-      const result = runtime.getBuiltinActionDefinition(parsed.data.name);
+      const result = await runtime.getBuiltinActionDefinition(parsed.data.name);
       return { text: jsonText(result), isError: result.found !== true };
     }
     case 'automation_list':

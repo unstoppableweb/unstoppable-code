@@ -1,7 +1,3 @@
-// ---------------------------------------------------------------------------
-// MCP Server IPC channels
-// ---------------------------------------------------------------------------
-
 export const MCP_SERVER_CHANNELS = {
   LIST_ACCOUNT_CONNECTIONS: 'mcp-servers:list-account-connections',
   START_ACCOUNT: 'mcp-servers:start-account',
@@ -35,6 +31,8 @@ export const MCP_SERVER_CHANNELS = {
   LIST_PROVIDER_CONNECTORS: 'mcp-servers:list-provider-connectors',
   OPEN_PROVIDER_CONNECTOR_SETTINGS:
     'mcp-servers:open-provider-connector-settings',
+  SIGN_IN_CLAUDE_CODE_SERVER: 'mcp-servers:sign-in-claude-code-server',
+  CANCEL_CLAUDE_CODE_SIGN_IN: 'mcp-servers:cancel-claude-code-sign-in',
   LIST_CURATED: 'mcp-servers:list-curated',
   REFRESH_CURATED: 'mcp-servers:refresh-curated',
   RESOLVE_REMOTE_IMAGE: 'mcp-servers:resolve-remote-image',

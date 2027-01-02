@@ -19,14 +19,8 @@ import {
 } from './daemon-chat-session';
 import type { ElectronDaemonClient } from './electron-daemon-host';
 
-/*
- * CAN-9199 L2-2: `bots:decision-override` under the daemon route (the chat
- * lifecycle route and platforms): the daemon commits, main writes nothing.
- */
-
 const OPERATION = 'core.chat.botDecision.override';
 
-/** The override route's options; tests inject the daemon session. */
 export type ChatBotDecisionRouteOptions = ChatLifecycleRouteOptions & {
   readonly session?: () => Promise<
     Pick<ElectronDaemonClient, 'instruction'> & {
@@ -42,7 +36,6 @@ type OverrideTarget = {
   readonly toolUseId: string;
 };
 
-/** The daemon's answer under the daemon route, else null; no fallback once routed. */
 async function overrideOnDaemon(
   params: CoreChatBotDecisionOverrideParams,
   options: ChatBotDecisionRouteOptions,
@@ -50,8 +43,6 @@ async function overrideOnDaemon(
   context?: CanopyHandlerContext,
 ): Promise<CoreChatBotDecisionOverrideResult | null> {
   if (resolveChatLifecycleRoute(options)() !== 'daemon') return null;
-  // A dispatcher caller must be this computer's own, before any daemon call
-  // (the IPC channel's caller is its trusted window).
   if (context) assertDaemonChatWriter(context.caller, OPERATION);
   try {
     return await runAgentHostWrite({
@@ -81,7 +72,6 @@ async function overrideOnDaemon(
   }
 }
 
-/** `bots:decision-override` under the daemon route; null in process. */
 export function overrideBotDecisionOnDaemon(
   { projectId, worktreeId, chatId, toolUseId }: OverrideTarget,
   options: ChatBotDecisionRouteOptions = {},
@@ -92,7 +82,6 @@ export function overrideBotDecisionOnDaemon(
   );
 }
 
-/** The op's desktop owner: forwards under the daemon route, else unserved. */
 export function routeChatBotDecisionOverride(
   options: ChatBotDecisionRouteOptions = {},
 ): (

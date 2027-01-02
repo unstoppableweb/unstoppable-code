@@ -13,11 +13,8 @@ export type CloudOAuthDiagnosticOutcome =
   | 'timeout'
   | 'cancelled'
   | 'replaced'
-  /** The server refused the attempt with a closed in-app code (CAN-10018). */
   | 'refused'
-  /** The in-app provider flow could not be registered with the server. */
   | 'flow_create_failed'
-  /** A second-factor or email step failed outside a server refusal. */
   | 'step_failed';
 
 export type CloudOAuthDiagnosticStage =
@@ -28,17 +25,10 @@ export type CloudOAuthDiagnosticStage =
   | 'exchange'
   | 'persist'
   | 'success'
-  /** In-app provider flow registered; the browser opens next (CAN-10018). */
   | 'flow_created'
-  /** The server asked for a second factor, entered in the desktop. */
   | 'two_factor_required'
-  /** A direct (no browser) email or second-factor step. */
   | 'direct_step';
 
-/**
- * How an in-app sign-in was started (CAN-10018). `browser` is the legacy
- * website consent flow; the rest are the in-app account screen's methods.
- */
 export type CloudOAuthMethod =
   | 'browser'
   | 'google'

@@ -1,23 +1,4 @@
 #!/usr/bin/env node
-/**
- * Bracketed micro-benchmark of the main-process load samplers
- * (`apps/desktop-app/src/main/lib/main-event-loop-monitor.ts`): the
- * thread-pool probe and the per-window utilization and commit readings.
- *
- * Each measurement runs the real monitor at an accelerated cadence inside a
- * bracket and subtracts an interleaved control bracket that runs the same
- * monitor without the sampler under test, so the delay histogram and timers
- * the monitor always had cancel out. The cost per event is then projected to
- * the production cadence (one probe every two seconds, one window every 30
- * seconds) as a share of one core of main-thread CPU. The acceptance budget
- * is 1%.
- *
- *   pnpm run perf:desktop:sampler-overhead [--repeats N] [--bracket-ms N] [--assert]
- *
- * Plain Node stands in for Electron main: the probe and readings are the same
- * code, and the utilization reading is forced to the main-thread CPU variant
- * Electron uses. Times are thread CPU (`process.threadCpuUsage()`), not wall.
- */
 import { stat } from 'node:fs';
 import { performance } from 'node:perf_hooks';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -25,8 +6,6 @@ import { parseArgs } from 'node:util';
 import * as activityModule from '../../../../packages/desktop-shared/src/node/chat-storage-activity.ts';
 import * as monitorModule from '../../src/main/lib/main-event-loop-monitor.ts';
 
-// tsx loads these TypeScript sources as CommonJS; take the exports from
-// whichever shape the loader produced.
 const activity = activityModule.default ?? activityModule;
 const monitor = monitorModule.default ?? monitorModule;
 const { chatStorageCommitTotal } = activity;
@@ -62,7 +41,6 @@ function median(numbers) {
     : sorted[middle];
 }
 
-/** The production probe: `fs.stat` of the running executable. */
 function statProbe() {
   return new Promise((resolve, reject) => {
     stat(process.execPath, (error) => (error ? reject(error) : resolve()));
@@ -76,7 +54,6 @@ const threadCpuUtilization = () =>
     now: () => performance.now(),
   });
 
-/** Main-thread CPU spent while `options` runs the monitor for one bracket. */
 async function bracket(options) {
   let events = 0;
   const count =
@@ -102,7 +79,6 @@ async function bracket(options) {
         }
       : {}),
   });
-  // Let the first timers settle before the bracket opens.
   await delay(50);
   events = 0;
   const cpuBefore = threadCpuMicros();
@@ -115,7 +91,6 @@ async function bracket(options) {
   return { cpuMicros, wallMs, events: measuredEvents };
 }
 
-/** Interleaved control and treatment brackets; per-event cost in µs. */
 async function measure(label, control, treatment) {
   const costs = [];
   const eventRates = [];
@@ -134,8 +109,6 @@ async function measure(label, control, treatment) {
   };
 }
 
-// The monitor's delay histogram and window timer run in every bracket; only
-// the sampler under test differs between control and treatment.
 const HOUR_MS = 3_600_000;
 const probe = await measure(
   'thread-pool probe (fs.stat), per probe',

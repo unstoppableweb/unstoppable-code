@@ -6,34 +6,18 @@ import type {
   ChatWaitSettlement,
 } from '../waits';
 
-/*
- * The core approval request broker (CAN-4129). Each tool-approval request is
- * one `approval` wait on the shared chat wait lifecycle (CAN-4128), which owns
- * its settlement, timeout, teardown and the no-client rule. The broker adds
- * what the lifecycle leaves to callers: request identity, delivery to the
- * request's window, responder eligibility, the authority policy revision and
- * revalidation. It never evaluates policy and never allows on its own: only a
- * valid client allow at the current revision, or a host release, allows.
- * Requests live in memory only, so a restart denies.
- */
-
 export const APPROVAL_POLICY_DENIED_REASON = 'approval_policy_denied';
 export const APPROVAL_REVALIDATION_FAILED_REASON =
   'approval_revalidation_failed';
 
-/** One monotonic policy revision per authority (ADR 22a rule 2). */
 export interface ApprovalAuthorityRevisions {
   current(): number;
-  /** Called after the revision advances; returns an unsubscribe. */
   subscribe(listener: (revision: number) => void): () => void;
 }
 
-/** The window that shows one request; used only to deliver and re-deliver it. */
 export interface ApprovalDeliveryPresence {
   attached(): boolean;
-  /** Resolves once attached (at once if already), or when the signal aborts. */
   whenAttached(signal: AbortSignal): Promise<void>;
-  /** Resolves once the attached client goes away, or when the signal aborts. */
   whenDetached(signal: AbortSignal): Promise<void>;
 }
 
@@ -46,33 +30,26 @@ export interface DeliveredApprovalRequest<TPresentation> {
 
 export interface ApprovalClientPort<TPresentation> {
   readonly presence: ApprovalDeliveryPresence;
-  /** Shows, or shows again, the request to its clients. */
   deliver(request: DeliveredApprovalRequest<TPresentation>): void;
-  /** Takes the request down wherever it was shown. */
   withdraw(requestId: string): void;
-  /** Whether `responder` may answer this request now. */
   accepts(responder: unknown): boolean;
 }
 
 export type ApprovalRevalidation = 'allow' | 'deny' | 'prompt' | 'failed';
 
-/** The value an approval wait is answered with. */
 export interface ApprovalAnswer {
   readonly decision: ApprovalPromptDecision;
   readonly by: 'client' | 'host';
 }
 
 export interface OpenApprovalRequest<TPresentation> {
-  /** Ownership token and the wait's sessionKey: the approval session's sessionKey. */
   owner: string;
   scope: ChatWaitScope;
   presentation(requestId: string): TPresentation;
   port: ApprovalClientPort<TPresentation>;
-  /** The caller's deadline in ms; null or <= 0 for none. */
   timeoutMs: number | null;
-  /** Re-runs policy for this request under the current revision. */
+  holdWithoutClient?: boolean;
   revalidate(): Promise<ApprovalRevalidation>;
-  /** If supplied, used as the request ID instead of generating one. */
   requestId?: string;
 }
 
@@ -98,17 +75,13 @@ export type ApprovalSettlement =
 
 export interface ApprovalRequestHandle {
   readonly requestId: string;
-  /** Resolves exactly once; never rejects. */
   readonly settled: Promise<ApprovalSettlement>;
 }
 
 export interface ApprovalResponse {
   readonly requestId: string;
-  /** Must equal the request's scope, or the response is refused not_found. */
   readonly scope: ChatWaitScope;
-  /** Stable id of the answering client, for replay detection. */
   readonly responderId: string;
-  /** Opaque client reference passed to the port's `accepts`. */
   readonly responder: unknown;
   readonly policyRevision: number | null;
   readonly decision: ApprovalPromptDecision;
@@ -139,10 +112,8 @@ export interface PendingApprovalView<TPresentation> {
   readonly port: ApprovalClientPort<TPresentation>;
 }
 
-/** Accepted client answers kept for replay detection, oldest evicted first. */
 export const APPROVAL_SETTLED_ANSWER_MEMORY = 256;
 
-/** Maps a lifecycle settlement to an approval settlement; only `answered` can allow. */
 export function approvalSettlementOf(
   settlement: ChatWaitSettlement<ApprovalAnswer>,
 ): ApprovalSettlement {
@@ -177,7 +148,6 @@ interface Entry<TPresentation> {
   readonly revalidate: () => Promise<ApprovalRevalidation>;
   policyRevision: number;
   attached: boolean;
-  /** The revision last delivered successfully since the client attached. */
   deliveredRevision: number | null;
   revalidating: boolean;
   revalidateAgain: boolean;
@@ -188,6 +158,7 @@ interface RememberedAnswer {
   readonly responderId: string;
   readonly behavior: ApprovalPromptDecision['behavior'];
   readonly scope: ApprovalPromptDecision['scope'];
+  readonly stopTurn: boolean;
   readonly scopeKey: string;
 }
 
@@ -255,6 +226,9 @@ export class CoreApprovalRequests<TPresentation> {
         sessionKey: request.owner,
         ...(request.timeoutMs !== null && request.timeoutMs > 0
           ? { timeoutMs: request.timeoutMs }
+          : {}),
+        ...(request.holdWithoutClient === true
+          ? { noClientMode: 'wait' as const }
           : {}),
       }).settled;
     } catch (error) {
@@ -343,7 +317,6 @@ export class CoreApprovalRequests<TPresentation> {
     return { status: 'accepted' };
   }
 
-  /** Host release (CAN-3083 mode widening). Ignores revision and phase. */
   resolveFromHost(
     requestId: string,
     owner: string,
@@ -357,14 +330,12 @@ export class CoreApprovalRequests<TPresentation> {
     });
   }
 
-  /** Cancels an approval this broker opened; never a question wait. */
   cancel(requestId: string, reason: string): boolean {
     return (
       this.entries.has(requestId) && this.waits.cancel(requestId, { reason })
     );
   }
 
-  /** `waits.cancelSession(owner, 'approval', { reason })`. */
   cancelForOwner(owner: string, reason: string): number {
     return this.waits.cancelSession(owner, 'approval', { reason });
   }
@@ -373,7 +344,6 @@ export class CoreApprovalRequests<TPresentation> {
     return this.waits.hasOpenForSession(owner, 'approval');
   }
 
-  /** Open requests in open order. */
   pending(): PendingApprovalView<TPresentation>[] {
     const views: PendingApprovalView<TPresentation>[] = [];
     for (const entry of this.entries.values()) {
@@ -395,7 +365,6 @@ export class CoreApprovalRequests<TPresentation> {
     return views;
   }
 
-  /** Cancels every open request with reason 'broker_disposed' and stops observing revisions. */
   dispose(): void {
     this.unsubscribe?.();
     this.unsubscribe = null;
@@ -413,7 +382,8 @@ export class CoreApprovalRequests<TPresentation> {
     if (
       answer.responderId === response.responderId &&
       answer.behavior === response.decision.behavior &&
-      answer.scope === response.decision.scope
+      answer.scope === response.decision.scope &&
+      (answer.stopTurn || response.decision.stopTurn !== true)
     ) {
       return { status: 'replayed' };
     }
@@ -428,6 +398,7 @@ export class CoreApprovalRequests<TPresentation> {
       responderId: response.responderId,
       behavior: response.decision.behavior,
       scope: response.decision.scope,
+      stopTurn: response.decision.stopTurn === true,
       scopeKey: scopeKeyOf(entry.scope),
     });
     while (this.answers.size > APPROVAL_SETTLED_ANSWER_MEMORY) {
@@ -490,8 +461,6 @@ export class CoreApprovalRequests<TPresentation> {
     }
   }
 
-  // A detach never settles anything (CAN-4128 rule 5); it only stops delivery
-  // until the request's client comes back.
   private async followPresence(entry: Entry<TPresentation>): Promise<void> {
     const { signal } = entry.controller;
     const { presence } = entry.port;

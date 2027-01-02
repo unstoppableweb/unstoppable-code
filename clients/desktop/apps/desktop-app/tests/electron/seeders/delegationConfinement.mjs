@@ -23,8 +23,6 @@ const pathsModule = await tsImport(
 );
 const { getBundledCodexBinaryPath } = pathsModule.default ?? pathsModule;
 
-// The mock has no remote catalog; use a bundled inline-tool profile for Sol.
-// Revisit when the bundled Sol profile supports inline exec_command itself.
 export function seedDelegationConfinementModel(userDataDir) {
   const home = path.join(userDataDir, 'provider-state', 'codex');
   mkdirSync(home, { recursive: true });
@@ -39,7 +37,6 @@ export function seedDelegationConfinementModel(userDataDir) {
   }
   const catalog = JSON.parse(
     execFileSync(binary, ['debug', 'models', '--bundled'], {
-      // Test-process catalog dump, not a product spawn; no user-tool PATH needed.
       env: { ...process.env, CODEX_HOME: home },
       encoding: 'utf8',
       timeout: 15_000,
@@ -63,9 +60,6 @@ export function seedDelegationConfinementModel(userDataDir) {
   );
 }
 
-// Script inference only: provider processes, tools and native sandboxes are real.
-// A local server lets the first child request create its late sibling before
-// returning a command; the shared server cannot run a test-owned filesystem hook.
 export async function createConfinementInference({
   cases,
   onFirstChildRequest,

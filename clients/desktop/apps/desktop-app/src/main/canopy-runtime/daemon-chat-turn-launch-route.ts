@@ -5,7 +5,7 @@ import {
 import { CanopyOperationError } from '@canopy/core-runtime';
 import type { AgentHostRoute } from '@canopy/desktop-shared/node/agent-host-route/selector';
 import {
-  CORE_CHAT_TURN_LAUNCH_REVISION,
+  chatTurnLaunchRevisionOf,
   type CanopyInstructionResult,
   type CanopyRequestMetadata,
   type CoreChatTurnLaunchIntent,
@@ -14,21 +14,19 @@ import {
 } from '@canopy/protocol/canopy-core';
 import { DAEMON_CHAT_MESSAGING_PLATFORMS } from './daemon-chat-messaging-route';
 import {
+  connectTrustedMainSends,
+  isSavedMainSend,
+} from './daemon-trusted-host-connection';
+import {
   openDaemonChatSession,
   resolveDaemonChatRoute,
   typedChatDaemonError,
 } from './daemon-chat-session';
+import {
+  startRepeatingWhileBusy,
+  type RepeatedStart,
+} from './service-overload-repeat';
 
-/*
- * CAN-9909 8-C S31b: Electron main's caller of `core.chat.turn.launch`. A
- * routed standard send that the daemon admitted with a launch receipt is
- * launched here, under `daemon` only, with no in-process fallback. A lost
- * reply throws `CanopyOutcomeUnknownError`, and the caller replays the SAME
- * `launchRequestId`. The INTERIM body wiring is Lane 2's CQ-2b-1.
- */
-
-// Typed on the turn-launch aliases: the op stays out of the composed core
-// registry until the daemon serves it (Ruling 09:58 A).
 type LaunchParams = CoreChatTurnLaunchParams;
 type LaunchResult = CoreChatTurnLaunchResult;
 
@@ -41,12 +39,13 @@ export interface DaemonChatTurnLaunchWrites {
   ): Promise<LaunchResult>;
 }
 
-/** Same proven-peer session as sends: 'electron-main:chat-messaging', ['core.chat.write'] (no new id). */
 export const electronDaemonChatTurnLaunchWrites: DaemonChatTurnLaunchWrites = {
   launch: async (params, attempt, signal, metadata) => {
-    const client = await openDaemonChatSession('electron-main:chat-messaging', [
-      'core.chat.write',
-    ]);
+    const client = await (isSavedMainSend(params)
+      ? connectTrustedMainSends()
+      : openDaemonChatSession('electron-main:chat-messaging', [
+          'core.chat.write',
+        ]));
     attempt.markReached();
     attempt.markDispatched();
     return client.instruction('core.chat.turn.launch', params, {
@@ -66,10 +65,8 @@ function refused(message: string): CanopyOperationError {
   });
 }
 
-/** Send → launch, no in-process fallback. */
 export async function launchAdmittedTurn(
   input: {
-    /** Must carry `launchReceipt`. */
     readonly send: CanopyInstructionResult<'core.chat.message.send'>;
     readonly scope: { workspaceId: string; worktreeId: string };
     readonly chatId: string;
@@ -80,6 +77,7 @@ export async function launchAdmittedTurn(
   options: {
     readonly writes?: DaemonChatTurnLaunchWrites;
     readonly route?: () => AgentHostRoute;
+    readonly whileBusy?: RepeatedStart;
   } = {},
 ): Promise<LaunchResult> {
   const route = resolveDaemonChatRoute(
@@ -104,16 +102,20 @@ export async function launchAdmittedTurn(
     receipt,
     launchRequestId: input.launchRequestId,
     intent: input.intent,
-    revision: CORE_CHAT_TURN_LAUNCH_REVISION,
+    revision: chatTurnLaunchRevisionOf(input.intent),
     _meta: { idempotencyKey: input.launchRequestId },
   };
+  const { whileBusy } = options;
   try {
     return await runAgentHostWrite({
       operation: 'core.chat.turn.launch',
-      daemon: (attempt) =>
-        writes.launch(params, attempt, undefined, {
-          idempotencyKey: input.launchRequestId,
-        }),
+      daemon: (attempt) => {
+        const start = (): Promise<LaunchResult> =>
+          writes.launch(params, attempt, undefined, {
+            idempotencyKey: input.launchRequestId,
+          });
+        return whileBusy ? startRepeatingWhileBusy(whileBusy, start) : start();
+      },
     });
   } catch (error) {
     throw typedChatDaemonError(error);

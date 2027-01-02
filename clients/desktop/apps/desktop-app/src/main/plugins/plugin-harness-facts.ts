@@ -13,28 +13,19 @@ import {
   cursorPluginFacetSupport,
   cursorLoadsPluginMemberKind,
 } from '@canopy/plugin-interop/cursor-support';
+import { discoverCursorPluginMembers } from '@canopy/desktop-shared/node/cursor/capability-projection';
 import {
-  discoverCursorPluginMembers,
   loadPluginManifest,
   readPluginMcpConfigObjects,
   resolvePluginInfoPath,
 } from './plugin-resolver';
 
-/*
- * What each agent harness gets from one installed marketplace plugin
- * (CAN-6034): support, the installed-facet check and members. The catalog
- * snapshot carries these facts; the deferred-tools search projects them.
- */
-
 type PluginMember = CatalogPluginHarness['members'][number];
 
-/** Whether `provider` can load the plugin's content at all. */
 function providerAllowsPluginSupport(
   plugin: PluginInfo,
   provider: CatalogHarnessId,
 ): boolean {
-  // OpenCode and Antigravity use the projected facet/member contract Cursor
-  // uses: skills, commands and MCP servers. Hooks and agents never load.
   if (provider === 'opencode' || provider === 'antigravity') {
     return cursorPluginFacetSupport(plugin.facets).supported;
   }
@@ -44,7 +35,6 @@ function providerAllowsPluginSupport(
   return plugin.providerSupport.claude === 'native';
 }
 
-/** Whether the content `provider` loads is installed on this computer. */
 function providerHasInstalledPluginFacet(
   plugin: PluginInfo,
   provider: CatalogHarnessId,
@@ -69,7 +59,6 @@ function providerHasInstalledPluginFacet(
   );
 }
 
-/** The skills and commands `provider` sees in the plugin's facet details. */
 function pluginMembersForProvider(
   plugin: PluginInfo,
   provider: CatalogHarnessId,
@@ -117,16 +106,10 @@ function pluginMembersForProvider(
   return members;
 }
 
-/**
- * Copilot projects installed content: the members and MCP servers it finds
- * in the plugin's installed root. Native hooks, agents and apps are not
- * capabilities. Never installs, and never falls back to another facet.
- */
 async function copilotHarness(
   marketplace: MarketplaceInfo,
   plugin: PluginInfo,
 ): Promise<CatalogPluginHarness> {
-  // Match non-Codex execution's Claude-first facet precedence.
   const provider = plugin.facets.claude ? 'claude' : 'codex';
   const root = await resolvePluginInfoPath(
     plugin,
@@ -138,8 +121,6 @@ async function copilotHarness(
   if (!root)
     return { supported: false, enabled: true, installed: false, members: [] };
   const members = discoverCursorPluginMembers(root, provider);
-  // Only whether MCP servers exist matters here; reading their auth
-  // entries would touch the token store.
   const mcpServers = Object.keys(
     readPluginMcpConfigObjects(root, loadPluginManifest(root, provider)),
   ).length;
@@ -174,7 +155,6 @@ function facetHarness(
   };
 }
 
-/** Every harness's facts for one marketplace plugin. */
 export async function pluginHarnessFacts(
   marketplace: MarketplaceInfo,
   plugin: PluginInfo,

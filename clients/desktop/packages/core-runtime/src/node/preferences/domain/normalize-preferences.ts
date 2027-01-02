@@ -1,5 +1,6 @@
 import { CopilotHostSelectionSchema } from '@canopy/protocol/copilot-selection';
-import { parseBotMode } from '@canopy/protocol/bots/bot-mode';
+import { parseStoredBotMode } from '@canopy/protocol/bots/bot-mode';
+import { isBrowserSharedProfilePreference } from '@canopy/protocol/browser-profiles';
 import {
   migrateLegacyPlanModeHintRecord,
   normalizeGitHubStarPromptRecord,
@@ -60,8 +61,12 @@ import { normalizeOnboardingTipDismissals } from '@canopy/protocol/onboarding-ti
 import { isSendWhileRunning } from '@canopy/protocol/remote-control/shell';
 import {
   isClaudeModAdmission,
+  isClaudeProjectServerAdmission,
+  isClaudeProjectServerRefusal,
   isClaudeModPluginId,
   type ClaudeModAdmission,
+  type ClaudeProjectServerAdmission,
+  type ClaudeProjectServerRefusal,
 } from '@canopy/protocol/claude-mods/admission';
 import { normalizeFileIndexingPreferences } from '../../filesystem/file-indexing';
 import type { DomainPreferencesData } from '../domain-preferences';
@@ -79,6 +84,7 @@ import {
   isBranchNamePrefixMode,
   isPrInstructionMode,
   isChatEnrichmentMode,
+  normalizeIssueTrackerChatEnrichmentModes,
   buildOnboardingProfileFields,
   isAiCreditsRoutingMode,
   isChatBillingFramework,
@@ -90,6 +96,7 @@ import {
   normalizeFileLabels,
   normalizePlanDetectionPreferences,
   normalizeGlobalFocusShortcut,
+  normalizePromptStashShortcut,
   normalizeActivationQuietHours,
   isTerminalShellProfileId,
   normalizeTerminalPresets,
@@ -109,10 +116,9 @@ import {
   normalizePersistableModelSelectionOrDefault,
   normalizeTaskModelSelectionOrDefault,
   normalizeUserSelectedModel,
-  normalizePersistablePipelineAdvisorModelOrDefault,
+  normalizeGenerationModelOrDefault,
   normalizeFiniteNumber,
   clampNumber,
-  normalizeCodeGraphPreferences,
   normalizeProviderDefaults,
   normalizeDefaultBotModel,
   normalizeRuntimeLimits,
@@ -134,10 +140,6 @@ import {
   normalizeChatDetailPreference,
 } from './record-normalizers';
 
-/**
- * The preferred default when the core's model facts know it, otherwise the
- * fallback, so a default never names a model this core cannot run.
- */
 function providerAwareDefaultModel(
   preferred: ChatModel,
   fallback: ChatModel,
@@ -154,15 +156,6 @@ const APPROVAL_MODE_PERMISSIVENESS: Readonly<Record<ApprovalMode, number>> = {
   'full-access': 2,
 };
 
-/**
- * One default permission mode for every surface (Settings, Permissions,
- * 2026-11-23): new chats on every surface start in it, and changing the mode
- * in a chat changes only that chat. The record keeps a key per surface for
- * its readers. When they disagree (a profile from before the merge, written
- * by the retired per-surface rows or the per-chat write-back), every surface
- * takes the least permissive of them, so the merge never widens what an
- * agent may do without asking.
- */
 function unifyApprovalDefaults(defaults: ApprovalDefaults): ApprovalDefaults {
   let mode: ApprovalMode = defaults.worktree;
   for (const surface of APPROVAL_DEFAULT_SURFACES) {
@@ -179,7 +172,40 @@ function unifyApprovalDefaults(defaults: ApprovalDefaults): ApprovalDefaults {
   return unified;
 }
 
-/** Valid admissions only; a plugin listed more than once keeps none. */
+function normalizeClaudeProjectServerAdmissions(value: unknown): {
+  claudeProjectServerAdmissions?: ClaudeProjectServerAdmission[];
+} {
+  if (!Array.isArray(value)) return {};
+  const entries: readonly unknown[] = value;
+  const admissions = entries
+    .filter(isClaudeProjectServerAdmission)
+    .map(({ pluginId, folder, contentDigest, admittedAt }) => ({
+      pluginId,
+      folder,
+      contentDigest,
+      admittedAt,
+    }));
+  return admissions.length > 0
+    ? { claudeProjectServerAdmissions: admissions }
+    : {};
+}
+
+function normalizeClaudeProjectServerRefusals(value: unknown): {
+  claudeProjectServerRefusals?: ClaudeProjectServerRefusal[];
+} {
+  if (!Array.isArray(value)) return {};
+  const entries: readonly unknown[] = value;
+  const refusals = entries
+    .filter(isClaudeProjectServerRefusal)
+    .map(({ pluginId, folder, contentDigest, refusedAt }) => ({
+      pluginId,
+      folder,
+      contentDigest,
+      refusedAt,
+    }));
+  return refusals.length > 0 ? { claudeProjectServerRefusals: refusals } : {};
+}
+
 function normalizeClaudeModAdmissions(value: unknown): ClaudeModAdmission[] {
   if (!Array.isArray(value)) return [];
   const entries: readonly unknown[] = value;
@@ -207,14 +233,6 @@ function normalizeClaudeModAdmissions(value: unknown): ClaudeModAdmission[] {
   });
 }
 
-/**
- * The account proxy is on unless the user turned it off. A choice made with
- * the Settings switch holds as stored. Earlier builds kept this as a Labs
- * opt-in that every profile stored as `false`, so an unmarked `false` counts
- * as off only beside a saved connection: a profile that never connected is
- * on, and one that connected and then turned it off stays off with its
- * connection kept.
- */
 function normalizeAccountProxyEnabled(
   data: Partial<PreferencesData> | Record<string, unknown> | undefined,
 ): boolean {
@@ -227,11 +245,6 @@ function normalizeAccountProxyEnabled(
   );
 }
 
-/**
- * Organization ID → required-scope signature. Keeps only non-empty string
- * keys and values; keeps an empty object, since "map present" means the
- * member's existing requirements were already seeded.
- */
 export function normalizeOrgSharingNoticesSeen(
   value: unknown,
 ): Record<string, string> | undefined {
@@ -245,21 +258,13 @@ export function normalizeOrgSharingNoticesSeen(
   return seen;
 }
 
-/**
- * The domain document. Client-local keys (CAN-4472) have no default, field or
- * merge here, so no domain save can write them.
- *
- * Settings the Settings redesign removed behave the default way for
- * everyone (see removed-settings.ts): the domain ones are reset here, and
- * the two client-local ones in desktop-shared's
- * `normalizeClientLocalPreferences`.
- */
 export function normalizeDomainPreferences(
   input: Partial<PreferencesData> | Record<string, unknown> | undefined,
   modelSelectionValidation: ModelSelectionValidation = 'runtime',
 ): DomainPreferencesData {
   return resetRemovedDomainSettings(
     normalizeDomainPreferenceFields(input, modelSelectionValidation),
+    modelSelectionValidation === 'persisted' ? input : undefined,
   );
 }
 
@@ -267,8 +272,6 @@ function normalizeDomainPreferenceFields(
   input: Partial<PreferencesData> | Record<string, unknown> | undefined,
   modelSelectionValidation: ModelSelectionValidation,
 ): DomainPreferencesData {
-  // Settings, Models: the per-task model keys follow the tab's choices, and
-  // the cowork default follows the one default (see task-model-choices.ts).
   const data = projectTaskModelChoices(input);
   const providerDefaults = normalizeProviderDefaults(
     data,
@@ -280,8 +283,6 @@ function normalizeDomainPreferenceFields(
   );
   const runtimeLimits = normalizeRuntimeLimits(data);
   const onboardingCompleted = normalizeStringArray(data?.onboardingCompleted);
-  // Migrate the raw compatibility entry before checklist normalization can
-  // discard it. A persisted marker, including a reset, always wins.
   const planModeHint =
     data?.planModeHint === undefined
       ? migrateLegacyPlanModeHintRecord(data?.homeOnboardingSuggestions)
@@ -330,8 +331,6 @@ function normalizeDomainPreferenceFields(
         ),
     },
     modelSelectionValidation,
-    // A local chat title model that is unavailable is kept too: the title
-    // run refuses it instead of sending the first prompt to a hosted model.
     { keepUnavailableChoice: isLocalModelChoice(data?.summaryModel) },
   );
   const localMemoryModel = normalizeUserSelectedModel(
@@ -346,18 +345,11 @@ function normalizeDomainPreferenceFields(
         ),
     },
     modelSelectionValidation,
-    // Memory runs refuse an unavailable chosen model (see
-    // resolveLocalMemoryHelperModel) instead of sending saved memory to the
-    // default's provider. "Same as default" (Settings, Models) names a model
-    // too, so a local default that is offline is never swapped for a hosted
-    // one; only Automatic follows the provider-aware default.
     { keepUnavailableChoice: true },
   );
   const handoffSummaryModel = normalizePersistableModelSelectionOrDefault(
     data?.handoffSummaryModel,
     DEFAULT_HANDOFF_SUMMARY_MODEL,
-    // Keep an unavailable saved local choice. Changed runtime writes are
-    // rejected below instead of substituting a cloud default.
     'persisted',
   );
   const handoffThinking = normalizeThinkingLevel(
@@ -374,15 +366,11 @@ function normalizeDomainPreferenceFields(
   const orgSharingNoticesSeen = normalizeOrgSharingNoticesSeen(
     data?.orgSharingNoticesSeen,
   );
-  // CAN-10151: only a Bot mode; anything else reads as not set.
-  const defaultBotMode = parseBotMode(data?.defaultBotMode);
-  // CAN-10427: the Orchestrator's own mode, read the same way.
-  const appAdvisorBotMode = parseBotMode(data?.appAdvisorBotMode);
+  const defaultBotMode = parseStoredBotMode(data?.defaultBotMode);
+  const appAdvisorBotMode = parseStoredBotMode(data?.appAdvisorBotMode);
 
   return {
     cursorEnabled: data?.cursorEnabled === true,
-    // An absent legacy field keeps existing access. Malformed opt-outs must
-    // not silently re-enable a previously disconnected subscription.
     googleSubscriptionDisconnected:
       data?.googleSubscriptionDisconnected !== undefined &&
       data.googleSubscriptionDisconnected !== false,
@@ -395,8 +383,6 @@ function normalizeDomainPreferenceFields(
     opencodeEnabled: data?.opencodeEnabled === true,
     accountProxyEnabled: normalizeAccountProxyEnabled(data),
     accountProxyEnabledSetByUser: data?.accountProxyEnabledSetByUser === true,
-    // Only a choice is stored. Without one the build default applies at
-    // read time, so a later default change reaches people who never chose.
     ...(typeof data?.oneWindowEnabled === 'boolean'
       ? { oneWindowEnabled: data.oneWindowEnabled }
       : {}),
@@ -496,6 +482,10 @@ function normalizeDomainPreferenceFields(
       typeof data?.claudeModsDisabled === 'boolean'
         ? data.claudeModsDisabled
         : DEFAULT_PREFERENCES.claudeModsDisabled,
+    ...normalizeClaudeProjectServerAdmissions(
+      data?.claudeProjectServerAdmissions,
+    ),
+    ...normalizeClaudeProjectServerRefusals(data?.claudeProjectServerRefusals),
     globalApprovalRules: normalizeApprovalRules(data?.globalApprovalRules),
     onboardingTipsDismissed: normalizeOnboardingTipDismissals(
       data?.onboardingTipsDismissed,
@@ -593,24 +583,11 @@ function normalizeDomainPreferenceFields(
     globalInstructions: normalizeGlobalInstructionsConfig(
       data?.globalInstructions,
     ),
-    pipelineAdvisorEnabled:
-      typeof data?.pipelineAdvisorEnabled === 'boolean'
-        ? data.pipelineAdvisorEnabled
-        : DEFAULT_PREFERENCES.pipelineAdvisorEnabled,
-    pipelineAdvisorAutomaticRuns:
-      data?.pipelineAdvisorAutomaticRuns === 'failed' ? 'failed' : 'all',
-    // Only an explicit true turns the gate on (CAN-7604).
     slackOrchestratorRequestsEnabled:
       data?.slackOrchestratorRequestsEnabled === true,
-    // Known channels with a boolean only (CAN-9004); anything else is
-    // dropped, which reads as off.
     messagingChannelRequestsEnabled: normalizeMessagingChannelListening(
       data?.messagingChannelRequestsEnabled,
     ),
-    // This intentionally uses a new key instead of reinterpreting the legacy
-    // opt-in `orgMemoryEnabled` preference. Existing installs therefore adopt
-    // the new enabled-by-default behavior once, while a subsequent opt-out is
-    // persisted normally under the new key.
     orgMemoryInjectionEnabled:
       typeof data?.orgMemoryInjectionEnabled === 'boolean'
         ? data.orgMemoryInjectionEnabled
@@ -630,15 +607,6 @@ function normalizeDomainPreferenceFields(
       data?.localMemoryThinkingLevel,
       DEFAULT_PREFERENCES.localMemoryThinkingLevel,
     ),
-    pipelineAdvisorModel: normalizePersistablePipelineAdvisorModelOrDefault(
-      data?.pipelineAdvisorModel,
-      DEFAULT_PREFERENCES.pipelineAdvisorModel,
-      modelSelectionValidation,
-    ),
-    pipelineAdvisorThinkingLevel: normalizeThinkingLevel(
-      data?.pipelineAdvisorThinkingLevel,
-      DEFAULT_PREFERENCES.pipelineAdvisorThinkingLevel,
-    ),
     disabledPipelineIds: normalizeStringArray(data?.disabledPipelineIds),
     appAdvisorModel: normalizeTaskModelSelectionOrDefault(
       data?.appAdvisorModel,
@@ -649,7 +617,7 @@ function normalizeDomainPreferenceFields(
       data?.appAdvisorThinkingLevel,
       DEFAULT_PREFERENCES.appAdvisorThinkingLevel,
     ),
-    cronGenerationModel: normalizePersistablePipelineAdvisorModelOrDefault(
+    cronGenerationModel: normalizeGenerationModelOrDefault(
       data?.cronGenerationModel,
       DEFAULT_PREFERENCES.cronGenerationModel,
       modelSelectionValidation,
@@ -658,7 +626,7 @@ function normalizeDomainPreferenceFields(
       data?.cronGenerationThinkingLevel,
       DEFAULT_PREFERENCES.cronGenerationThinkingLevel,
     ),
-    ifCommandGenerationModel: normalizePersistablePipelineAdvisorModelOrDefault(
+    ifCommandGenerationModel: normalizeGenerationModelOrDefault(
       data?.ifCommandGenerationModel,
       DEFAULT_PREFERENCES.ifCommandGenerationModel,
       modelSelectionValidation,
@@ -748,8 +716,6 @@ function normalizeDomainPreferenceFields(
     agentRebaseResolutionModel: normalizePersistableModelSelectionOrDefault(
       data?.agentRebaseResolutionModel,
       DEFAULT_PREFERENCES.agentRebaseResolutionModel,
-      // A saved local model is kept while it cannot run: the rebase chat
-      // refuses it rather than send conflicted code to the default's provider.
       isLocalModelChoice(data?.agentRebaseResolutionModel)
         ? 'persisted'
         : modelSelectionValidation,
@@ -814,7 +780,7 @@ function normalizeDomainPreferenceFields(
       Number.isFinite(data.workerConcurrencyLimit)
         ? clampNumber(Math.round(data.workerConcurrencyLimit), 1, 16)
         : DEFAULT_PREFERENCES.workerConcurrencyLimit,
-    memoryPressureGuardEnabled: runtimeLimits.memoryPressureGuardEnabled,
+    memoryHoldEnabled: runtimeLimits.memoryHoldEnabled,
     bypassCodexAppServerIdleTimeoutUnderCriticalPressure:
       runtimeLimits.bypassCodexAppServerIdleTimeoutUnderCriticalPressure,
     memoryPressureWarningThresholdBytes:
@@ -829,6 +795,7 @@ function normalizeDomainPreferenceFields(
       typeof data?.keepSystemAwakeWhileAgentsActive === 'boolean'
         ? data.keepSystemAwakeWhileAgentsActive
         : DEFAULT_PREFERENCES.keepSystemAwakeWhileAgentsActive,
+    runInBackground: data?.runInBackground === true,
     managedDelegationMaxDepth: normalizeManagedDelegationMaxDepth(
       data?.managedDelegationMaxDepth,
     ),
@@ -927,6 +894,7 @@ function normalizeDomainPreferenceFields(
       typeof data?.promptSuggestionsEnabled === 'boolean'
         ? data.promptSuggestionsEnabled
         : DEFAULT_PREFERENCES.promptSuggestionsEnabled,
+    ...normalizePromptStashShortcut(data?.promptStashShortcut),
     linearChatEnrichmentMode: isChatEnrichmentMode(
       data?.linearChatEnrichmentMode,
     )
@@ -937,14 +905,13 @@ function normalizeDomainPreferenceFields(
     )
       ? data.githubChatEnrichmentMode
       : DEFAULT_GITHUB_CHAT_ENRICHMENT_MODE,
-    // Always a boolean, on unless the user turned it off: preferences written
-    // before the setting existed keep agents recording in the Ledger.
+    issueTrackerChatEnrichmentModes: normalizeIssueTrackerChatEnrichmentModes(
+      data?.issueTrackerChatEnrichmentModes,
+    ),
     ledgerAgentRecordingEnabled:
       typeof data?.ledgerAgentRecordingEnabled === 'boolean'
         ? data.ledgerAgentRecordingEnabled
         : DEFAULT_PREFERENCES.ledgerAgentRecordingEnabled,
-    // On unless the user turned it off, as for preferences written before
-    // the setting existed.
     suggestions: normalizeSuggestionsState(
       data?.suggestions,
       data?.repeatTaskAutomationSuggestionsEnabled,
@@ -959,11 +926,9 @@ function normalizeDomainPreferenceFields(
       typeof data?.skillSuggestionsEnabled === 'boolean'
         ? data.skillSuggestionsEnabled
         : DEFAULT_PREFERENCES.skillSuggestionsEnabled,
-    // Off unless explicitly on; the next launch moves storage to match.
     rendererCodeCacheSchemeEnabled:
       data?.rendererCodeCacheSchemeEnabled === true,
     chatDetail: normalizeChatDetailPreference(data),
-    // Unset until the person picks one, so the default can follow Labs.
     ...(isSendWhileRunning(data?.sendWhileRunning)
       ? { sendWhileRunning: data.sendWhileRunning }
       : {}),
@@ -974,9 +939,6 @@ function normalizeDomainPreferenceFields(
       data.ollamaServerPort <= 65535
         ? Math.round(data.ollamaServerPort)
         : DEFAULT_PREFERENCES.ollamaServerPort,
-    // Transport contract: minimal shape normalization so the field is always
-    // present. The full migration behavior (Windows/older-macOS compatibility,
-    // legacy value mapping) is owned by the backend plan.
     ollamaConnectionMode:
       data?.ollamaConnectionMode === 'managed' ||
       data?.ollamaConnectionMode === 'manual'
@@ -1000,8 +962,6 @@ function normalizeDomainPreferenceFields(
     aiCreditsRoutingMode: isAiCreditsRoutingMode(data?.aiCreditsRoutingMode)
       ? data.aiCreditsRoutingMode
       : DEFAULT_PREFERENCES.aiCreditsRoutingMode,
-    // Intentionally NOT defaulted: unset must stay unset so users who never
-    // touch the "Use AI Credits" toggle preserve today's seeding behavior.
     lastChatBillingFramework: isChatBillingFramework(
       data?.lastChatBillingFramework,
     )
@@ -1031,6 +991,14 @@ function normalizeDomainPreferenceFields(
       typeof data?.useAsSystemDefaultBrowser === 'boolean'
         ? data.useAsSystemDefaultBrowser
         : DEFAULT_PREFERENCES.useAsSystemDefaultBrowser,
+    browserSharedProfile: isBrowserSharedProfilePreference(
+      data?.browserSharedProfile,
+    )
+      ? {
+          profileId: data.browserSharedProfile.profileId,
+          enabledAt: data.browserSharedProfile.enabledAt,
+        }
+      : undefined,
     inAppNotifications: normalizeInAppNotifications(
       data?.inAppNotifications,
       data?.osNotifications,
@@ -1096,8 +1064,6 @@ function normalizeDomainPreferenceFields(
     data.voiceSpeakingSpeed <= VOICE_SPEAKING_SPEED_MAX
       ? { voiceSpeakingSpeed: data.voiceSpeakingSpeed }
       : {}),
-    // A model or voice this build's catalog doesn't list (a downgrade, or a
-    // voice later removed) is dropped, which speaks with the default.
     ...(data?.voiceSpeechModel === 'local' ||
     (typeof data?.voiceSpeechModel === 'string' &&
       isCloudSpeechModelId(data.voiceSpeechModel))
@@ -1205,8 +1171,6 @@ function normalizeDomainPreferenceFields(
     data.dataChoicesConfirmedAt.trim().length > 0
       ? { dataChoicesConfirmedAt: data.dataChoicesConfirmedAt }
       : {}),
-    // Only meaningful while Usage analytics stays off: the first commit that
-    // turns it on clears the flag, so a later Settings opt-out pings as usual.
     usageAnalyticsDeclinedAtOnboarding:
       data?.usageAnalyticsDeclinedAtOnboarding === true &&
       !usageData.productAnalytics,
@@ -1226,8 +1190,6 @@ function normalizeDomainPreferenceFields(
     ...(nativeProviderAccounts ? { nativeProviderAccounts } : {}),
     usageData,
     telemetrySharing: normalizeTelemetrySharing(data?.telemetrySharing),
-    // Legacy tier marker: kept as read so older files round-trip; nothing
-    // writes it, and plan changes never rewrite `telemetrySharing`.
     ...(data?.telemetrySharingTier === 'free' ||
     data?.telemetrySharingTier === 'paid'
       ? { telemetrySharingTier: data.telemetrySharingTier }
@@ -1243,6 +1205,5 @@ function normalizeDomainPreferenceFields(
     appAdvisorProjectAgentAccess: normalizeAppAdvisorProjectAgentAccess(
       data?.appAdvisorProjectAgentAccess,
     ),
-    codeGraph: normalizeCodeGraphPreferences(data?.codeGraph),
   };
 }

@@ -1,11 +1,10 @@
-// Pure display helpers for App Advisor watcher rows. Shared between the
-// existing `AppAdvisorWatcherIndicator` composer button, the new
-// `WatcherManagementButton`/`WatcherManagementModal` components, the
-// Automations Watchers tab, and any future surface that needs to render a
-// watcher row without re-deriving display strings.
-
-import { CHAT_LABEL, ORCHESTRATOR_LABEL } from '@canopy/protocol';
-import { isBotProjectId } from '@canopy/protocol/chat-targets';
+import { CHAT_LABEL } from '@canopy/protocol';
+import {
+  APP_ADVISOR_BOT_ID,
+  botIdForProjectId,
+  isBotProjectId,
+} from '@canopy/protocol/chat-targets';
+import { botTargetName } from '@canopy/protocol/ui-labels';
 import {
   GITHUB_WORKFLOW_JOB_CONCLUSIONS,
   GITHUB_WORKFLOW_RUN_CONCLUSIONS,
@@ -32,37 +31,18 @@ const UNKNOWN_CHAT = 'Untitled chat';
 const UNKNOWN_PIPELINE = 'Workflow';
 const UNKNOWN_PROJECT = 'Standalone chat';
 
-/**
- * Known trigger titles that may not yet be present in the shared catalog. The
- * GitHub workflow-run catalog row value is populated by the backend plan; this
- * fallback keeps the Automations "Trigger" column and the watcher tooltip
- * correct even when the renderer runs ahead of that catalog entry.
- */
 const TRIGGER_TITLE_FALLBACKS: Partial<
   Record<AppAdvisorWatcherTriggerType, string>
 > = {
   github_workflow_runs_changed: 'GitHub workflow runs changed',
 };
 
-/**
- * Map a watcher's trigger key to the catalog title the assistant uses when it
- * sets the watcher up. Falls back to a known static title (see
- * {@link TRIGGER_TITLE_FALLBACKS}) and finally to the raw trigger key if the
- * catalog ever drifts ahead of the renderer (e.g. a brand-new trigger lands in
- * the shared package before the renderer ships a new build).
- */
 export function triggerTitle(trigger: AppAdvisorWatcherTriggerType): string {
   const entry: AppAdvisorWatcherCatalogEntry | undefined =
     APP_ADVISOR_WATCHER_CATALOG.find((row) => row.trigger === trigger);
   return entry?.title ?? TRIGGER_TITLE_FALLBACKS[trigger] ?? trigger;
 }
 
-/**
- * Human-readable label for a watcher's runtime status. Anything other than
- * the renderer-visible statuses (`active`, `delivery_failed`) falls through
- * to the raw key — the backend filter prevents those from reaching us, but
- * keeping the fallback avoids a `??` chain in callers.
- */
 export function watcherStatusLabel(status: AppAdvisorWatcherStatus): string {
   switch (status) {
     case 'active':
@@ -78,28 +58,15 @@ export function watcherStatusLabel(status: AppAdvisorWatcherStatus): string {
   }
 }
 
-/**
- * Status label that folds in the backend-supplied `failureKind` so GitHub
- * workflow-run watchers can distinguish a delivery failure (the watcher fired
- * but the subscribing chat could not be notified) from a source failure (the
- * watched GitHub runs became inaccessible). Falls back to the plain
- * {@link watcherStatusLabel} for every watcher that carries no `failureKind`,
- * so existing (non-GitHub) failure copy is unchanged.
- *
- * - `failureKind: 'delivery'` → `Delivery failed`
- * - `failureKind: 'source'`   → `Source unavailable`
- * - no `failureKind`          → {@link watcherStatusLabel}
- */
 export function watcherStatusLabelWithFailure(
-  status: AppAdvisorWatcherStatus,
-  failureKind?: 'delivery' | 'source',
+  watcher: Pick<AppAdvisorWatcherSummary, 'status' | 'failureKind' | 'waiting'>,
 ): string {
-  if (failureKind === 'source') return 'Source unavailable';
-  if (failureKind === 'delivery') return 'Delivery failed';
-  return watcherStatusLabel(status);
+  if (watcher.failureKind === 'source') return 'Source unavailable';
+  if (watcher.failureKind === 'delivery') return 'Delivery failed';
+  if (watcher.waiting) return 'Delivery not confirmed';
+  return watcherStatusLabel(watcher.status);
 }
 
-/** Provider/model summary shown under chat-style watchers. */
 function providerDisplay(target: AppAdvisorWatcherTarget): string | null {
   if (target.kind === 'scheduled_wakeup' || target.kind === 'command_watch')
     return null;
@@ -127,7 +94,6 @@ function providerDisplay(target: AppAdvisorWatcherTarget): string | null {
   return provider ?? model;
 }
 
-/** Terminal status line shown under pipeline watcher rows. */
 function terminalStatusDisplay(target: AppAdvisorWatcherTarget): string | null {
   if (target.kind !== 'worktree_pipeline') return null;
   const statuses = target.terminalStatuses?.length
@@ -144,17 +110,12 @@ function terminalStatusDisplay(target: AppAdvisorWatcherTarget): string | null {
     .join(', ');
 }
 
-/** Rendered fields for a watcher's `target`. */
 export interface WatcherTargetDisplay {
-  /** Primary line (chat title / pipeline name). */
   title: string;
-  /** Secondary line (workspace / branch / project). */
   subtitle: string;
-  /** Long-form key/value pairs used in the management modal body. */
   details: Array<{ label: string; value: string }>;
 }
 
-/** One persisted display sample run for a `github_workflow_runs` watcher. */
 export interface GitHubWatcherSampleRun {
   repository: string;
   runId: string;
@@ -164,34 +125,16 @@ export interface GitHubWatcherSampleRun {
   runNumber?: number;
 }
 
-/**
- * GitHub-specific display fields for a `github_workflow_runs` target. Every
- * surface (chat Watching tooltip/modal, App Advisor, Automations table) renders
- * these through one shared helper so the grouped watcher is presented
- * identically everywhere: one bounded subtitle, the selected notify filters,
- * and a bounded sample of the watched runs — never all twenty.
- */
 export interface GitHubWatcherTargetDisplay {
-  /** e.g. `20 workflow runs in 2 repositories`. */
   subtitle: string;
-  /** `Intermediate: any` / `Terminal: failure, success` style rows. */
   filters: Array<{ label: string; value: string }>;
-  /** Persisted display sample (already capped to five by the backend). */
   sample: GitHubWatcherSampleRun[];
-  /** Total watched runs (1–20). Drives the `+N more` overflow count. */
   totalCount: number;
-  /** Unique repository count represented by the watched runs. */
   repositoryCount: number;
 }
 
-/** Maximum persisted/rendered sample runs for a grouped GitHub watcher. */
 const MAX_GITHUB_SAMPLE_RUNS = 5;
 
-/**
- * True when a normalized notify selection covers the entire enum — the
- * compact `any` alias is expanded to the full enum before persistence, so a
- * full-length, all-members selection is rendered back as `any`.
- */
 function isAnySelection<T extends string>(
   selected: readonly T[],
   all: readonly T[],
@@ -202,14 +145,6 @@ function isAnySelection<T extends string>(
   );
 }
 
-/**
- * Bounded display projection for a `github_workflow_runs` target, or `null`
- * for every other target kind. Values come from the persisted
- * `AppAdvisorWatcherTarget.display`/`notifyOn`; the backend guarantees
- * `display.sample` holds at most five entries and `display.repositories` is
- * unique + sorted, but we defensively derive/clamp here so a drifted record
- * never renders all twenty runs.
- */
 export function githubWatcherTargetDisplay(
   target: AppAdvisorWatcherTarget,
 ): GitHubWatcherTargetDisplay | null {
@@ -286,12 +221,6 @@ export function githubWatcherTargetDisplay(
   };
 }
 
-/**
- * Short label for one sampled GitHub workflow run, preferring the workflow
- * name + run number and falling back to the run id when GitHub did not supply
- * them. Always suffixed with the repository so multi-repo watchers stay
- * unambiguous.
- */
 export function formatGitHubRunSampleLabel(
   run: GitHubWatcherSampleRun,
 ): string {
@@ -305,11 +234,6 @@ export function formatGitHubRunSampleLabel(
   return `${lead} · ${run.repository}${attempt}`;
 }
 
-/**
- * Number of watched runs beyond the `shownCount` already rendered. Callers pass
- * how many sample rows they displayed (three in a tooltip, five in a
- * modal/table) and render `+{overflow} more` when this is positive.
- */
 export function githubRunSampleOverflow(
   display: GitHubWatcherTargetDisplay,
   shownCount: number,
@@ -327,7 +251,6 @@ function isAnyMergeQueuePhase(
   return isAnySelection(notifyOn.queuePhases, PR_MERGE_QUEUE_KNOWN_PHASES);
 }
 
-/** Subtitle suffix for selected queue options; empty for the default. */
 function githubPullRequestQueueSuffix(
   notifyOn: GitHubPullRequestNotificationSelection | undefined,
 ): string {
@@ -341,7 +264,6 @@ function githubPullRequestQueueSuffix(
   return options.length > 0 ? ` · also ${options.join(', ')}` : '';
 }
 
-/** Optional merge queue notifications; empty for the default selection. */
 function githubPullRequestQueueDetails(
   notifyOn: GitHubPullRequestNotificationSelection | undefined,
 ): Array<{ label: string; value: string }> {
@@ -613,7 +535,6 @@ export function localWatcherProgressLabel(
   return `${watcher.target.kind === 'command_watch' ? `${progress.attempts} / ${watcher.target.maxAttempts} attempts · Next: ` : 'Wakeup: '}${new Date(progress.nextAttemptAt).toLocaleString()}`;
 }
 
-/** The chat store's worktree tab lists, as far as watcher labels need them. */
 export type WatcherChatTabsLookup = Readonly<
   Record<
     string,
@@ -621,10 +542,6 @@ export type WatcherChatTabsLookup = Readonly<
   >
 >;
 
-/**
- * The subscribing chat's current tab title, so a rename shows. `undefined`
- * when the chat's tabs are not loaded.
- */
 export function liveWatcherDestinationTitle(
   worktreeChats: WatcherChatTabsLookup,
   destination: AppAdvisorWatcherDestination,
@@ -636,22 +553,20 @@ export function liveWatcherDestinationTitle(
   );
 }
 
-/**
- * Short label for a watcher's `destination` (subscribing chat). `liveTitle`
- * (see {@link liveWatcherDestinationTitle}) wins over the recorded title.
- */
 export function watcherDestinationDisplay(
   destination: AppAdvisorWatcherDestination,
-  liveTitle?: string,
+  liveTitle: string | undefined,
+  botName: (botId: string) => string | undefined,
 ): string {
   const title = liveTitle?.trim() || destination.chatTitle?.trim();
-  if (isAppAdvisorDestination(destination)) {
-    return title || ORCHESTRATOR_LABEL;
-  }
-  return title || UNKNOWN_CHAT;
+  if (title) return title;
+  const botId = botIdForProjectId(destination.projectId);
+  if (botId === null) return UNKNOWN_CHAT;
+  return botId === APP_ADVISOR_BOT_ID
+    ? botTargetName(botId, botName)
+    : (botName(botId) ?? 'A Bot');
 }
 
-/** Names the delegate that created a watcher, and its depth when recorded. */
 export function watcherOwnerDelegateDisplay(
   owner: AppAdvisorWatcherOwnerDelegate,
 ): { name: string; detail?: string } {
@@ -661,15 +576,6 @@ export function watcherOwnerDelegateDisplay(
   };
 }
 
-/**
- * True when a destination points at an App Advisor chat (entry-keyed
- * `(app-advisor, <workEntryId>)` or the legacy `global` slot). Recognition is
- * project-only — the reserved `app-advisor` id cannot collide with a real
- * workspace, so a foreign destination whose worktreeId happens to be
- * `'global'` is never misclassified. Jump-to-subscriber routes these
- * destinations through `window.api.appAdvisor.openWindow(...)` instead of
- * the main-window chat store.
- */
 export function isAppAdvisorDestination(
   destination: AppAdvisorWatcherDestination,
 ): boolean {

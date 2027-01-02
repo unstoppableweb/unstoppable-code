@@ -1,31 +1,3 @@
-/**
- * Update a shared Bot's copy to the version Review showed (CAN-9529 S7b).
- *
- * - U2: one Update per Bot at a time in this process; a replay of a version
- *   already recorded writes nothing.
- * - U3: a pending record naming every part this Update may write is saved
- *   durably before any part, by a compare-and-set on the stored version.
- * - Rule A: the record means the copy is mid-update; writing it clears any
- *   Not now, so no dismissal outlives the start of an Update.
- * - Rule B: a part is written when the creator changed it, or an unfinished
- *   Update of another version may have written it. What a replay needs about
- *   earlier unfinished Updates (their parts, names and deleted routines) is
- *   carried in the record, unioned over the chain, and read only from the
- *   record this Update wrote.
- * - U4/U5: a routine is found on the copy by its shared id, else created
- *   under a key derived from the Bot and both versions, so no retry makes a
- *   second one.
- * - U6: a rewritten routine gets the creator's fields over the stored ones,
- *   off and held for review again, in one write.
- * - U7/U8: the new provenance replaces the record in one durable write, only
- *   while the record is still this Update's.
- * - U9: the name changes only when the creator renamed the share and the
- *   person kept the copy's name.
- * - CAN-9550: a workflow routine is written through `workflows`. W9: a
- *   workflow an unfinished Update saved without its routine is cleared
- *   first. W11: a routine is matched by id and kind; one that changed kind
- *   is made anew before the old one goes.
- */
 import { createHash } from 'node:crypto';
 import {
   serializeSharedBotParts,
@@ -45,7 +17,7 @@ import {
   sharedRoutineAsWritten,
   type ProjectedRoutineFields,
 } from './bot-update-diff';
-import type { SharedBotRoutineKey } from './bot-routines-install';
+import type { SharedBotRoutineKey } from '@canopy/core-runtime/node/bots/share/routine-install';
 import type { provenance } from './import-shared-bot';
 
 export interface CopyIdentity {
@@ -63,38 +35,31 @@ export interface CopyRoutine {
 
 type RoutineKind = SharedBotRoutine['action']['kind'];
 
-/** W11: a copy routine's kind, from its stored action. */
 function kindOf(entry: CopyRoutine): RoutineKind {
   return entry.fields.action.type === 'app_advisor_prompt'
     ? 'chat'
     : 'workflow';
 }
 
-/** CAN-9550: the writes of a workflow routine; each false when refused. */
 export interface SharedBotWorkflowApplyDependencies {
-  /** W9: removes what an unfinished Update saved without its routine. */
   clearLeftover: (
     botId: BotId,
     sharedRoutineId: string,
     writtenHashes: readonly string[],
     wantedHash: string | undefined,
   ) => Promise<boolean>;
-  /** Slice 3's install: false when skipped, throws when unfinished. */
   install: (
     botId: BotId,
     updateKey: string,
     routine: SharedWorkflowRoutine,
   ) => Promise<boolean>;
-  /** W3–W5: the new text, name and schedule; off and held. */
   rewrite: (
     botId: BotId,
     id: string,
     request: AutomationCreateRequest,
     routine: SharedWorkflowRoutine,
   ) => Promise<boolean>;
-  /** The routine owns its workflow, by the one claim rule; throws if not. */
   claim: (botId: BotId, id: string, sharedRoutineId: string) => Promise<void>;
-  /** W10: true when the routine is gone, also when it already was. */
   deleteRoutine: (
     botId: BotId,
     id: string,
@@ -103,7 +68,6 @@ export interface SharedBotWorkflowApplyDependencies {
 }
 
 export interface SharedBotApplyDependencies {
-  /** `updateInstalledFrom` (bot-settings.ts). */
   updateInstalledFrom: (
     botId: BotId,
     expectedInstalledContentHash: string,
@@ -118,15 +82,12 @@ export interface SharedBotApplyDependencies {
   readInstructions: (
     botId: BotId,
   ) => Promise<{ readonly content: string; readonly revision: string }>;
-  /** Revision-checked; throws on a conflict. */
   saveInstructions: (
     botId: BotId,
     request: { readonly content: string; readonly revision: string },
   ) => Promise<void>;
   flushInstructions: (botId: BotId) => Promise<void>;
-  /** The copy's routines an Add or Update wrote (U5's one filter). */
   listRoutines: (botId: BotId) => Promise<readonly CopyRoutine[]>;
-  /** Each answers false when its write was refused (U6′). */
   createRoutine: (
     botId: BotId,
     request: AutomationCreateRequest,
@@ -137,36 +98,19 @@ export interface SharedBotApplyDependencies {
     id: string,
     request: AutomationCreateRequest,
   ) => Promise<boolean>;
-  /** True when the routine is gone, also when it already was. */
   deleteRoutine: (botId: BotId, id: string) => Promise<boolean>;
-  /** CAN-9550: the writes of workflow routines. */
   workflows: SharedBotWorkflowApplyDependencies;
-  /**
-   * `provenance` (import-shared-bot.ts), passed in by main: this module is
-   * built into main's shared-Bot update leaf (CAN-10050), which must not
-   * bundle the importer and the cloud client it imports.
-   */
   provenance: typeof provenance;
-  /**
-   * Re-checks that the signed-in account still matches the reader that fetched
-   * a scoped share before queued mutations commit (Sec I3, CAN-9910).
-   */
   verifyReader?: (
     expectedReader: string,
   ) => Promise<'ok' | 'login_required' | 'failed'>;
   now: () => Date;
 }
 
-/** The gated latest version, read for this Update. */
 export interface SharedBotUpdateTarget {
   readonly source: SharedBotSource;
   readonly document: SharedBotDocument;
   readonly contentHash: string;
-  /**
-   * The reader that fetched the share (`'public'` for public links, or the
-   * signed-in account string for scoped shares). Re-verified inside the
-   * per-Bot write queue before mutations commit.
-   */
   readonly reader?: string;
 }
 
@@ -174,10 +118,6 @@ function sha256(text: string): string {
   return createHash('sha256').update(text).digest('hex');
 }
 
-/**
- * Rule B (pure): every part this Update may write and every routine it
- * may delete, unioned with an earlier unfinished Update's record.
- */
 export function touchedParts(
   botId: BotId,
   installed: BotInstalledFrom,
@@ -198,7 +138,6 @@ export function touchedParts(
   const workflowHashes = new Set(previous?.touched.workflowHashes);
   for (const routine of latest.routines)
     if (routine.action.kind === 'workflow' && routines.has(routine.id)) {
-      // W9 compares the text, Review the whole routine (W6).
       const { fields } = sharedRoutineAsWritten(botId, routine);
       workflowHashes.add(routine.action.pipeline.pipelineContentHash);
       workflowHashes.add(routineProjectionHash(fields));
@@ -217,7 +156,6 @@ export function touchedParts(
   };
 }
 
-/** Rule B for names: each one any unfinished Update may have written. */
 export function touchedNames(
   installed: BotInstalledFrom,
   latest: SharedBotDocument,
@@ -228,7 +166,6 @@ export function touchedNames(
   return [...names].sort();
 }
 
-/** U9: a copy added before S7b has no shared name, so its name is kept. */
 export function renamedByCreator(
   installed: BotInstalledFrom,
   latest: SharedBotDocument,
@@ -244,7 +181,6 @@ function sameTouched(
   return stableStringify(a) === stableStringify(b);
 }
 
-/** U2: one Update per Bot at a time in this process. */
 const running = new Map<string, Promise<unknown>>();
 function serialized<T>(botId: BotId, run: () => Promise<T>): Promise<T> {
   const next = (running.get(botId) ?? Promise.resolve()).then(run, run);
@@ -259,12 +195,6 @@ function serialized<T>(botId: BotId, run: () => Promise<T>): Promise<T> {
   return next;
 }
 
-/**
- * Writes `target` to `botId`, read as `installed` before the share was
- * fetched. `applied` once the new version is recorded; `failed` when it
- * stopped part way or could write nothing (the record stays, so the update
- * is still offered and a replay finishes it).
- */
 export function applySharedBotUpdate(
   botId: BotId,
   installed: BotInstalledFrom,
@@ -305,7 +235,6 @@ async function applyNow(
   const { document: latest, contentHash } = target;
   const from = installed.installedContentHash;
   let touched: BotPendingUpdate['touched'] | undefined;
-  // U3: the record, before any part.
   const recorded = await dependencies.updateInstalledFrom(
     botId,
     from,
@@ -318,7 +247,6 @@ async function applyNow(
         stored.dismissedContentHash === null
       )
         return 'unchanged';
-      // Rule A: once an Update starts, no earlier Not now outlives it.
       return {
         ...stored,
         dismissedContentHash: null,
@@ -327,7 +255,6 @@ async function applyNow(
     },
   );
   if (!recorded || touched === undefined) return 'failed';
-  // Rule B: a routine any unfinished Update may have deleted comes back.
   const removedByUpdates = new Set(touched.removed);
 
   const identityGate = await admitted();
@@ -361,9 +288,7 @@ async function applyNow(
   const { workflows } = dependencies;
   if (!(await clearLeftovers(botId, latest, touched, copy, workflows)))
     return 'failed';
-  /** W11: each routine the copy has now, as the kind it is in `latest`. */
   const present = new Map<string, RoutineKind>();
-  /** Skipped routines, each with whether the copy keeps its old one. */
   const skipped = new Map<string, boolean>();
   for (const routine of latest.routines) {
     const { action } = routine;
@@ -379,12 +304,10 @@ async function applyNow(
       const wasAdded =
         installed.partHashes.routines[routine.id] !== undefined &&
         (baseline === undefined || baseline.routines[routine.id] !== undefined);
-      // The person deleted it: it stays deleted.
       if (entries.length === 0 && wasAdded && !removedByUpdates.has(routine.id))
         continue;
       const key = { importKey: updateKey, sharedRoutineId: routine.id };
       if (shared !== undefined) {
-        // The person's own workflow has its id: left, and offered again.
         if (!(await workflows.install(botId, updateKey, shared))) {
           skipped.set(routine.id, entries.length > 0);
           continue;
@@ -413,7 +336,6 @@ async function applyNow(
   for (const entry of copy) {
     const { id, sharedRoutineId } = entry;
     const kind = kindOf(entry);
-    // W11: the other kind goes only once the copy has the new one.
     if (
       latestIds.has(sharedRoutineId) &&
       (present.get(sharedRoutineId) ?? kind) === kind
@@ -429,7 +351,6 @@ async function applyNow(
   const commitGate = await admitted();
   if (commitGate !== 'ok') return commitGate;
   if (touched.instructions) await dependencies.flushInstructions(botId);
-  // U7/U8: the new version replaces the record, while it is still this one.
   const next = withSkipped(
     dependencies.provenance(botId, target, installedName, dependencies.now()),
     installed,
@@ -444,10 +365,6 @@ async function applyNow(
   return committed ? 'applied' : 'failed';
 }
 
-/**
- * W9: before any routine, clears each workflow an unfinished Update may have
- * saved for a routine the copy doesn't have.
- */
 async function clearLeftovers(
   botId: BotId,
   latest: SharedBotDocument,
@@ -478,11 +395,6 @@ async function clearLeftovers(
   return true;
 }
 
-/**
- * W9: a routine Update skipped isn't recorded as this version's: it stays
- * as it was recorded while the copy keeps its old one, and goes otherwise,
- * so the next version offers it as new.
- */
 function withSkipped(
   next: BotInstalledFrom,
   before: BotInstalledFrom,
@@ -522,13 +434,6 @@ function withSkipped(
   };
 }
 
-/**
- * U9: writes the identity parts the creator changed, from a registry read
- * right before the write. The copy takes the creator's name only while it
- * has a name a share gave it: the one its Add wrote when the creator renamed
- * the share, or one an unfinished Update may have written. Answers the
- * copy's `installedName` from now on, or null when the write failed.
- */
 async function writeIdentity(
   botId: BotId,
   installed: BotInstalledFrom,
@@ -563,7 +468,6 @@ async function writeIdentity(
       patch,
     );
     if (outcome === 'ok') return nameAfter;
-    // Another Bot has the name: the copy keeps its own.
     if (outcome === 'name_conflict') nameAllowed = false;
   }
   return null;

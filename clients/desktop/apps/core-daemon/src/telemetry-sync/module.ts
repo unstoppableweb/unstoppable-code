@@ -13,12 +13,16 @@ import {
   CORE_CONFIG_TELEMETRY_SYNC_OPERATIONS,
   CORE_CONFIG_TELEMETRY_SYNC_QUERY_DEFINITIONS,
   CORE_CONFIG_TELEMETRY_SYNC_STREAM_DEFINITIONS,
+  CORE_TELEMETRY_SYNC_SHARE_INGEST_SCHEMA_REVISION,
   CoreOrgProjectLinksListResultSchema,
   type CanopyCallerDescriptor,
   type CoreConfigTelemetrySyncStatusSnapshot,
 } from '@canopy/protocol/canopy-core';
 import type { OrgProjectCatalogService } from '@canopy/core-runtime/node/org-projects/catalog-service';
-import type { PersonalOrgLinkResolver } from './data-root-readers';
+import {
+  isReadFailure,
+  type PersonalOrgLinkResolver,
+} from './data-root-readers';
 import {
   DaemonTelemetrySyncService,
   type DaemonTelemetrySyncServiceOptions,
@@ -27,11 +31,6 @@ import {
 export { CORE_CONFIG_TELEMETRY_SYNC_OPERATIONS };
 export { DaemonTelemetrySyncService, type DaemonTelemetrySyncServiceOptions };
 
-/**
- * Grant added only to the launching desktop's proven peer connection when the
- * daemon serves `core.config.telemetrySync.*` (CAN-9905). Never granted to
- * ordinary same-user peers, renderer windows, or remote clients.
- */
 export const DAEMON_TELEMETRY_SYNC_CALLER_GRANTS: Readonly<
   CanopyCallerDescriptor['grants']
 > = [CORE_CONFIG_TELEMETRY_SYNC_GRANTS.access];
@@ -65,17 +64,11 @@ function followSnapshots(
   return Promise.resolve(unsubscribe);
 }
 
-/**
- * Resolves whether a Personal single-repo workspace is linked to a given
- * organization using the daemon's own `orgProjectCatalog` + `orgProjectLinks`
- * modules (matching `main/services/workspace-target.ts`). Fails closed
- * (`'unknown'`) when catalog refresh or link resolution fails.
- */
 export function createDaemonPersonalOrgLinkResolver(options: {
   readonly catalog: Pick<OrgProjectCatalogService, 'peek' | 'refresh'>;
   readonly linksModule: RuntimeModule;
 }): PersonalOrgLinkResolver {
-  return async (projectId, organizationId) => {
+  return async (projectId, organizationId, onReadFailure) => {
     const context = {
       kind: 'organization' as const,
       organizationId,
@@ -84,7 +77,8 @@ export function createDaemonPersonalOrgLinkResolver(options: {
     if (snapshot === null || snapshot.stale) {
       try {
         await options.catalog.refresh(context);
-      } catch {
+      } catch (error) {
+        if (isReadFailure(error)) onReadFailure?.();
         return 'unknown';
       }
     }
@@ -109,14 +103,18 @@ export function createDaemonPersonalOrgLinkResolver(options: {
       );
       const parsed = CoreOrgProjectLinksListResultSchema.safeParse(raw);
       if (!parsed.success) return 'unknown';
-      if (parsed.data.status === 'unknown') return 'unknown';
+      if (parsed.data.status === 'unknown') {
+        onReadFailure?.();
+        return 'unknown';
+      }
       if (parsed.data.status !== 'resolved') return 'unlinked';
       return parsed.data.links.some(
         (link) => link.personalWorkspaceId === projectId,
       )
         ? 'linked'
         : 'unlinked';
-    } catch {
+    } catch (error) {
+      if (isReadFailure(error)) onReadFailure?.();
       return 'unknown';
     }
   };
@@ -125,29 +123,23 @@ export function createDaemonPersonalOrgLinkResolver(options: {
 export interface DaemonTelemetrySyncModuleHandle {
   readonly module: RuntimeModule;
   readonly service: DaemonTelemetrySyncService;
-  /**
-   * Begin write-capable queue/sync-map hydration and background timers AFTER
-   * the daemon wins endpoint publication (CAN-9905). A losing same-root daemon
-   * never calls `start()` and leaves both files untouched.
-   */
   readonly start: () => void;
   readonly settle: () => Promise<void>;
+  readonly forShare: Pick<
+    DaemonTelemetrySyncService,
+    'getShareEligibility' | 'ingestSessionForShare'
+  >;
+  readonly lastUserActivityAt: () => number | null;
+  readonly sendDecisionAlert: (
+    alert: Parameters<DaemonTelemetrySyncService['recordDecisionAlert']>[0],
+  ) => Promise<boolean>;
 }
 
 export interface DaemonTelemetrySyncModuleOptions extends DaemonTelemetrySyncServiceOptions {
   readonly commitEvents?: ConfigCommitEvents;
-  /**
-   * When true (production `startCanopyDaemon`), `services[0].start` stays
-   * passive and handlers refuse calls until `handle.start()` runs after
-   * endpoint publication succeeds.
-   */
   readonly deferStartUntilPublished?: boolean;
 }
 
-/**
- * `core.config.telemetrySync.*` over core-daemon's single-writer
- * `DaemonTelemetrySyncService` (CAN-9905).
- */
 export function createDaemonTelemetrySyncModule(
   options: DaemonTelemetrySyncModuleOptions,
 ): DaemonTelemetrySyncModuleHandle {
@@ -181,9 +173,6 @@ export function createDaemonTelemetrySyncModule(
       ) {
         return;
       }
-      // Synchronously close upload admission and abort any in-flight ambient
-      // send before the async preference/enforcement refresh resolves so a
-      // committed opt-out cannot race a subsequent POST.
       service.triggerPolicyInvalidationAndRefresh();
     });
     if (sub.kind === 'subscribed') {
@@ -205,6 +194,10 @@ export function createDaemonTelemetrySyncModule(
       queries: CORE_CONFIG_TELEMETRY_SYNC_QUERY_DEFINITIONS,
       instructions: CORE_CONFIG_TELEMETRY_SYNC_INSTRUCTION_DEFINITIONS,
       streams: CORE_CONFIG_TELEMETRY_SYNC_STREAM_DEFINITIONS,
+    },
+    schemaRevisions: {
+      'core.config.telemetrySync.session.ingestForShare':
+        CORE_TELEMETRY_SYNC_SHARE_INGEST_SCHEMA_REVISION,
     },
     handlers: {
       queries: {
@@ -249,6 +242,9 @@ export function createDaemonTelemetrySyncModule(
         },
         'core.config.telemetrySync.activity.record': async (params) => {
           ensureOpen();
+          service.noteUserActivity(params.at);
+          if (params.projectId === undefined || params.worktreeId === undefined)
+            return { recorded: false };
           const recorded = await service.recordUserActivity(
             params.projectId,
             params.worktreeId,
@@ -308,26 +304,16 @@ export function createDaemonTelemetrySyncModule(
           ensureOpen();
           return service.refreshPreferencesAndEnforcement();
         },
-        'core.config.telemetrySync.session.ingestForShare': async (
-          params,
-          context,
-        ) => {
-          ensureOpen();
-          return service.ingestSessionForShare(
-            {
-              projectId: params.projectId,
-              worktreeId: params.worktreeId,
-              chatId: params.chatId,
-              ...(params.useSelectedContext !== undefined
-                ? { useSelectedContext: params.useSelectedContext }
-                : {}),
-              ...(params.selectedOrganizationId !== undefined
-                ? { selectedOrganizationId: params.selectedOrganizationId }
-                : {}),
-            },
-            context.signal,
-          );
-        },
+        'core.config.telemetrySync.session.ingestForShare': () =>
+          Promise.reject(
+            new CanopyOperationError({
+              kind: 'capability_unavailable',
+              message:
+                'This app is older than its background service, so nothing was shared. Restart the app, then share again.',
+              details: { reason: 'app_outdated' },
+              retry: { kind: 'never' },
+            }),
+          ),
         'core.config.telemetrySync.ingest.event': async (params) => {
           ensureOpen();
           const accepted = await service.ingestEvent(params);
@@ -387,6 +373,23 @@ export function createDaemonTelemetrySyncModule(
     module,
     service,
     start,
+    forShare: {
+      getShareEligibility: async (input, signal) => {
+        ensureOpen();
+        return service.getShareEligibility(input, signal);
+      },
+      ingestSessionForShare: async (input, signal) => {
+        ensureOpen();
+        return service.ingestSessionForShare(input, signal);
+      },
+    },
+    lastUserActivityAt: () => service.lastUserActivityAt(),
+    sendDecisionAlert: async (alert): Promise<boolean> => {
+      if (disposed || !activated) return false;
+      if (!(await service.recordDecisionAlert(alert))) return false;
+      await service.flushWorktreeNow(alert.projectId, alert.worktreeId);
+      return true;
+    },
     settle: (): Promise<void> => {
       disposed = true;
       unsubscribeCommitEvents?.();

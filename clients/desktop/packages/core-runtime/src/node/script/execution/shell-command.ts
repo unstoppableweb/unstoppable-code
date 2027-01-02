@@ -6,31 +6,16 @@ import type { CoreScriptCommandShell } from '@canopy/protocol/canopy-core';
 
 export type ScriptCommandShell = CoreScriptCommandShell;
 
-/**
- * The host facts shell selection reads. Each is read when a command is
- * built, so a host's later PATH or environment changes apply to the next
- * run.
- */
 export interface ScriptShellHost {
-  /** The host operating system, as Node names it. */
   platform(): string;
   findExecutable(name: string): string | null;
-  /**
-   * `name` on the run environment's own PATH. A host whose PATH is not the
-   * user's (the daemon starts with a filtered one) looks there first, so a
-   * run finds the shells the user installed (CAN-9905).
-   */
   findExecutableInEnvironment?(
     name: string,
     environment: Readonly<Record<string, string | undefined>>,
   ): string | null;
-  /** Git for Windows' `bash.exe`, when installed. */
   windowsGitBash(): string | null;
-  /** Quote a script path for `cmd.exe /d /s /c`. */
   cmdCommandLine(scriptPath: string): string;
-  /** The user's login shell (`SHELL`) on macOS and other POSIX hosts. */
   loginShell(): string | undefined;
-  /** `ComSpec` on Windows. */
   comSpec(): string | undefined;
 }
 
@@ -55,28 +40,12 @@ function buildPowerShellScript(script: string): string {
   ].join('\n');
 }
 
-/**
- * The shell and arguments a script runs with (CAN-3189 and the CAN-5062
- * goldens):
- *
- * - Windows runs Git Bash only when `shell.windows` asks for it, and refuses
- *   without it; otherwise PowerShell (`pwsh.exe`, then `powershell.exe`,
- *   each first on the run's own PATH, then the host's) from a temporary script that maps failures to an exit code, or `cmd`
- *   when asked or when no PowerShell is found.
- * - Linux runs `shell.linux` from PATH (Bash by default, then `/bin/bash`)
- *   and refuses a missing zsh rather than falling back.
- * - macOS runs `shell.mac` from PATH, then `/bin/{shell}`; without one, and
- *   on other POSIX hosts, the absolute `SHELL` of the run's environment, then
- *   the host's login shell, then `/bin/bash`.
- * - POSIX shells start with `-li`, or `-l` when not interactive.
- */
 export function buildScriptShellCommand(
   host: ScriptShellHost,
   script: string,
   shell?: ScriptCommandShell,
   options?: {
     interactive?: boolean;
-    /** The run's own environment, which may name another shell than the host's. */
     environment?: Readonly<Record<string, string | undefined>>;
   },
 ): ScriptShellCommand {
@@ -147,8 +116,6 @@ export function buildScriptShellCommand(
   }
 
   const requestedShell = platform === 'darwin' ? shell?.mac : undefined;
-  // A daemon started by launchd has no SHELL of its own, so the run's wins:
-  // bash -l would rebuild PATH with path_helper and skip the user's setup.
   const runShell = options?.environment?.SHELL;
   const command = requestedShell
     ? (host.findExecutable(requestedShell) ?? `/bin/${requestedShell}`)

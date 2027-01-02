@@ -10,16 +10,11 @@ import {
 import { brandText } from '@/lib/brand';
 import type { PublicShareLanding } from './usePublicShareLanding';
 
-/** Every reason the resolve contract can fail with (CAN-5222). */
 export type ShareLandingFailure = Extract<
   DeepLinkResolveShareResponse,
   { ok: false }
 >['reason'];
 
-/**
- * Why a shared resource could not be resolved, as one line for the reader.
- * The shared copy must accept every reason the contract returns.
- */
 export function shareLandingErrorCopy(
   reason: ShareLandingFailure,
   entity: ShareInstallEntity,
@@ -36,7 +31,6 @@ export function shareLandingErrorCopy(
   );
 }
 
-/** The notice for a share link of a kind this build doesn't know (CAN-10074). */
 export function shareUpdateRequiredCopy(): string {
   return sharedShareUpdateRequiredCopy({
     appName: brandText.appName,
@@ -45,12 +39,9 @@ export function shareUpdateRequiredCopy(): string {
 }
 
 function checkForAppUpdates(): void {
-  void window.api.update.checkForUpdates().catch(() => {
-    // Best effort: the update surface reports its own errors.
-  });
+  void window.api.update.checkForUpdates().catch(() => {});
 }
 
-/** The landing's one recovery action, as both hosts render it. */
 export interface ShareLandingRecovery {
   action: ShareLandingRecoveryAction;
   label: string;
@@ -67,11 +58,6 @@ const RECOVERY_TEST_IDS: Readonly<Record<ShareLandingRecoveryAction, string>> =
     'switch-organization': 'deep-link-share-switch-organization',
   };
 
-/**
- * The recovery for a failed landing, or `undefined` when there is none.
- * `onOpenAccountSurface` runs before Sign in or Switch account opens the
- * sign-in or account surface, so a modal host can step aside for it.
- */
 export function shareLandingRecovery(
   reason: ShareLandingFailure,
   landing: Pick<
@@ -110,7 +96,6 @@ export function shareLandingRecovery(
   };
 }
 
-/** The update notice's one action: Check for updates (CAN-10074). */
 export function shareUpdateRequiredRecovery(): ShareLandingRecovery {
   return {
     action: 'check-for-updates',

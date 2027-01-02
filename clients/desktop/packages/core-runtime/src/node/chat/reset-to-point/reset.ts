@@ -9,16 +9,6 @@ import type {
   TurnDiffTreeRef,
 } from '@canopy/agent-transcript/types';
 
-/**
- * CAN-9199 B3-E: `core.chat.resetToPoint`, ported from Electron main's
- * `lib/chat-reset-to-point.ts`. A reset rolls the worktree's Git state back
- * to the snapshot taken before a user message's turn and appends a
- * `revert_info` system row; the transcript itself is unchanged. The
- * checkouts come through `ChatResetCheckouts`, so this module never reads a
- * workspace registry or a host path from a request, and no refusal message
- * carries a host path (main's restore failure named the repository path).
- */
-
 export type ChatResetRefusalReason =
   | 'unsupported_scope'
   | 'chat_not_found'
@@ -40,15 +30,12 @@ export class ChatResetToPointRefusal extends Error {
 
 type Scope = { readonly projectId: string; readonly worktreeId: string };
 
-/** One checkout of a worktree; `path` never leaves the host. */
 export interface ChatResetCheckout {
   readonly path: string;
-  /** Absent for a single-repo worktree. */
   readonly repoId?: string;
   readonly repoName?: string;
 }
 
-/** The worktree's checkouts and Git steps a reset runs through. */
 export interface ChatResetCheckouts {
   list(scope: Scope): Promise<{
     readonly kind: 'single-repo' | 'multi-repo' | 'cowork';
@@ -70,11 +57,9 @@ export interface ChatResetCheckouts {
 export interface ChatResetPlan {
   readonly userMessage: PersistedChatMessage;
   readonly treeRefs: readonly TurnDiffTreeRef[];
-  /** Async questions asked after the reset point, settled by the reset. */
   readonly revertedQuestionIds: ReadonlySet<string>;
 }
 
-/** The message and snapshot a reset to `userMessageId` restores. */
 export function planChatReset(
   tab: PersistedChatTab | undefined,
   userMessageId: string,
@@ -118,7 +103,6 @@ export interface ChatResetTarget {
   readonly ref: TurnDiffTreeRef;
 }
 
-/** Main's `resolveRepoTargets`: each checkout with the snapshot it restores. */
 export function matchChatResetTargets(
   listed: Awaited<ReturnType<ChatResetCheckouts['list']>>,
   treeRefs: readonly TurnDiffTreeRef[],
@@ -173,12 +157,6 @@ export interface ChatResetChanges {
   readonly totalDeletions: number;
 }
 
-/**
- * Captures each checkout's pre-reset tree, restores every snapshot in
- * order, then diffs what the reset rolled back. Capture and diff failures
- * are non-fatal (the banner shows fewer files); a restore failure refuses
- * with how many checkouts were already restored and no host path.
- */
 export async function restoreChatResetTargets(
   scope: Scope,
   targets: readonly ChatResetTarget[],
@@ -218,9 +196,7 @@ export async function restoreChatResetTargets(
           ...(ref.repoId && { repoId: ref.repoId }),
           ...(checkout.repoName && { repoName: checkout.repoName }),
         });
-    } catch {
-      // Non-fatal: the revert_info banner just shows fewer files.
-    }
+    } catch {}
   }
   return {
     files,
@@ -238,7 +214,6 @@ function summarizeFileLine(file: ChangedFileInfo): string {
   return `- ${file.status} \`${path}\` (+${file.insertions}, -${file.deletions})`;
 }
 
-/** The revert summary the next message attaches, as main writes it. */
 export function buildRevertSummaryMarkdown(
   reverted: PersistedChatMessage,
   { files, totalInsertions, totalDeletions }: ChatResetChanges,
@@ -270,7 +245,6 @@ export function buildRevertSummaryMarkdown(
   return sections.join('\n').trimEnd() + '\n';
 }
 
-/** The `revert_info` system row a reset appends. */
 export function revertInfoMessage(
   plan: ChatResetPlan,
   changes: ChatResetChanges,
@@ -297,11 +271,6 @@ export function revertInfoMessage(
   };
 }
 
-/**
- * The reset's commit against the latest state: the row, the one-shot
- * attachment for the next send, and the reverted questions' removal. A chat
- * removed while Git restored refuses.
- */
 export function chatResetMutations(
   current: {
     readonly tabsFile: {

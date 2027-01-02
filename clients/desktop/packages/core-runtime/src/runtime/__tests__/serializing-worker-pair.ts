@@ -14,7 +14,6 @@ interface SerializingPair {
   server: SerializingConnection;
 }
 
-/** Test host adapter: each send validates and serializes the whole envelope. */
 export function serializingWorkerPair(): SerializingPair {
   const controller = new AbortController();
   const queues: CanopyJsonRpcMessage[][] = [[], []];
@@ -30,22 +29,21 @@ export function serializingWorkerPair(): SerializingPair {
   const endpoint = (index: number): SerializingConnection => ({
     signal: controller.signal,
     close,
-    send: jest.fn(
-      (message: CanopyJsonRpcMessage): Promise<void> =>
-        Promise.resolve().then(() => {
-          if (controller.signal.aborted) throw canopyUnavailableError();
-          CanopyJsonValueSchema.parse(message);
-          const decoded = CanopyJsonRpcMessageSchema.parse(
-            JSON.parse(JSON.stringify(message)),
-          );
-          const peer = 1 - index;
-          const listener = listeners[peer];
-          if (listener) {
-            listeners[peer] = undefined;
-            rejects[peer] = undefined;
-            listener(decoded);
-          } else queues[peer].push(decoded);
-        }),
+    send: jest.fn((message: CanopyJsonRpcMessage): Promise<void> =>
+      Promise.resolve().then(() => {
+        if (controller.signal.aborted) throw canopyUnavailableError();
+        CanopyJsonValueSchema.parse(message);
+        const decoded = CanopyJsonRpcMessageSchema.parse(
+          JSON.parse(JSON.stringify(message)),
+        );
+        const peer = 1 - index;
+        const listener = listeners[peer];
+        if (listener) {
+          listeners[peer] = undefined;
+          rejects[peer] = undefined;
+          listener(decoded);
+        } else queues[peer].push(decoded);
+      }),
     ),
     receive: (): Promise<CanopyJsonRpcMessage> => {
       if (controller.signal.aborted)

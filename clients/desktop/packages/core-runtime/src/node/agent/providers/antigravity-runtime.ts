@@ -42,8 +42,6 @@ interface Download {
   phase: Phase;
 }
 
-/** One coordinator per bundled worker and canonical data root. No host paths
- * or installer exceptions cross the worker binding. */
 export function createAntigravityRuntimeModule(host: Host): RuntimeModule {
   const base = {
     version: host.version,
@@ -53,8 +51,6 @@ export function createAntigravityRuntimeModule(host: Host): RuntimeModule {
     managed: false,
   };
   const listeners = new Set<(id: string, phase: Phase) => void>();
-  // During rollback a successor has no active download yet. Remember its
-  // cancellation so it cannot start a fresh download for a closed window.
   const queued = new Map<string, AbortController>();
   const activeDiscoveries = new Map<string, ActiveDiscovery>();
   let running: Download | undefined;
@@ -92,7 +88,6 @@ export function createAntigravityRuntimeModule(host: Host): RuntimeModule {
   }
 
   function start(origin: string): Download {
-    // Begin work only after the first waiter has been registered.
     const download: Download = {
       origin,
       controller: new AbortController(),
@@ -122,8 +117,6 @@ export function createAntigravityRuntimeModule(host: Host): RuntimeModule {
     if (!download || !detach) return false;
     if (id === download.origin) {
       download.controller.abort();
-      // The download is already aborted; an abandoned call stops waiting
-      // for it to wind down.
       await (signal ? untilCallAborted(download.done, signal) : download.done);
     } else {
       download.waiters.delete(id);
@@ -251,10 +244,6 @@ export function createAntigravityRuntimeModule(host: Host): RuntimeModule {
             });
           }
           const controller = new AbortController();
-          // Single overall budget covering preference read, executable
-          // resolution/verification, and ACP probing. Caller `_meta.deadlineAt`
-          // already aborts `context.signal` via the dispatcher; the fallback
-          // ceiling bounds callers that omit `deadlineAt`.
           const overallSignal = AbortSignal.any([
             context.signal,
             controller.signal,

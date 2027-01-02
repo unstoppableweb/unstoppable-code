@@ -26,9 +26,7 @@ import {
   createHookOutputEvent,
   createHookStartedEvent,
 } from '../lib/hook-events';
-import { inspectHookChatPluginDependencies } from '../lib/hook-chat-plugin-dependencies';
 import {
-  cancelHook,
   changeListedHookPause,
   saveProjectHooksFromService,
   setWorktreePausedHookKeys,
@@ -178,7 +176,6 @@ export function registerHookHandlers(
         runtime.dispatcher,
         runtime.resolveCaller(event),
         request,
-        () => cancelHook(request),
       );
     },
   );
@@ -196,9 +193,6 @@ export function registerHookHandlers(
       ),
   );
 
-  // Pause or resume one listed hook or every listed hook on the latest
-  // worktree row, as Portal's hook pause does (browser Remote Control,
-  // CAN-5985). An unknown hook or worktree is a definite refusal.
   registerIpcHandler(
     IPC_CHANNELS.hookChangePause,
     async (
@@ -253,7 +247,6 @@ export function registerHookHandlers(
     },
   );
 
-  // core.initiatedWork.source.get
   registerIpcHandler(
     IPC_CHANNELS.hookSourceInfo,
     async (
@@ -279,7 +272,6 @@ export function registerHookHandlers(
         runtime.dispatcher,
         runtime.resolveCaller(event),
         request,
-        () => inspectHookChatPluginDependencies(request),
       );
     },
   );

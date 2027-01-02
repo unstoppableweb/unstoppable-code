@@ -195,8 +195,6 @@ const stamps = z.strictObject({
 export type McpScopeExclusion = z.output<typeof exclusion>;
 export type McpScopeExclusionResult = z.output<typeof stamps>;
 
-// Only probe facts cross the peer session. No target URLs, headers, token
-// revisions, document handles or callback addresses are accepted here.
 const login = z.strictObject({
   probe: z.discriminatedUnion('kind', [
     z.strictObject({ kind: z.literal('required') }),

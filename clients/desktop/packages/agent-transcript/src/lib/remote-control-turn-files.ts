@@ -14,7 +14,6 @@ function resultOf(value: unknown): TurnFileBlock['result'] {
   };
 }
 
-/** Core's cloud file tools use lower-case names and a filePath argument. */
 function toolInput(
   toolName: string,
   input: unknown,
@@ -46,7 +45,6 @@ function toolInput(
   };
 }
 
-/** Host projection for both live cloud parts and reloaded Portal transcripts. */
 export function collectRemoteControlTurnFiles(
   messages: readonly RemoteControlChatMessage[],
   retained: readonly TurnFileRecord[] = [],

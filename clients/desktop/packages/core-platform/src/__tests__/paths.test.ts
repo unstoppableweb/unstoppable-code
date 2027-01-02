@@ -57,7 +57,6 @@ describe('createPlatformPathServices', () => {
     expect(dirs(os, home, env)).toEqual(expected);
   });
 
-  // Rejected as home, as data root, and on win32 as APPDATA.
   it.each<[Os, string]>([
     ['darwin', 'Users/a'],
     ['linux', ''],
@@ -90,7 +89,6 @@ describe('createPlatformPathServices', () => {
     }
   });
 
-  // Windows-only leaf policy; POSIX accepts these names verbatim.
   const WIN_BAD = 'a< a> a" a| a? a* a. CON nul Prn.txt aux COM1 lpt9.log';
   it.each([...WIN_BAD.split(' '), 'a ', 'a\u0001'])(
     'win32 rejects app name %j',

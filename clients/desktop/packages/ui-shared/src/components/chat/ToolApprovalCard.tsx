@@ -28,6 +28,10 @@ import {
   REPLAY_BLOCK_CLASS,
   REPLAY_MASK_CLASS,
 } from '../../lib/replay-privacy';
+import {
+  LOADING_PLACEHOLDER_DELAY_MS,
+  useDelayedFlag,
+} from '../../lib/useDelayedFlag';
 import { isMacPlatform } from '../../lib/shortcut-platform';
 import {
   type ActionMenuItem,
@@ -51,59 +55,29 @@ import { approvalFileChangeExpansionCopy } from './approval-file-change-rows';
 
 export interface ToolApprovalCardProps {
   pending: ApprovalPromptRequest;
-  /** Records the decision; the host owns the request and what it does. */
   onRespond: (
     requestId: string,
     decision: ApprovalPromptDecision,
   ) => Promise<void>;
-  /**
-   * Whether the host can remember a decision as a chat, project, or global
-   * rule. Without it the scoped allow and deny options are hidden.
-   */
   ruleScopes?: boolean;
-  /**
-   * CAN-9953: whether the person can turn on Always allow Bot changes here.
-   * The button shows only on a request whose host offers it.
-   */
   botAlwaysAllow?: boolean;
-  /** Whether a denial's reason reaches the agent; hides "Add a reason" if not. */
   denyReason?: boolean;
-  /** Whether a denial can also stop the turn ("Deny and stop"). */
   denyAndStop?: boolean;
-  /** The longest reason the host passes on; unlimited when absent. */
   reasonMaxLength?: number;
-  /**
-   * Shown instead of the actions to a viewer who may not decide. The card
-   * then answers nothing.
-   */
   readOnlyHint?: ReactNode;
-  /**
-   * Lets a host move focus into the card (CAN-4997). The chat dock uses it
-   * to hand focus between successive approvals; Settings leaves it unset, so
-   * the card never takes focus on its own.
-   */
   focusHandleRef?: Ref<ToolApprovalCardHandle>;
 }
 
 export interface ToolApprovalCardHandle {
-  /**
-   * Focuses the primary action (Allow once, or Choose file(s)… for a
-   * browser file request), or the labelled card when it is unavailable.
-   */
   focusPrimaryAction: () => void;
 }
 
-/** The reason draft and its disclosure belong to one request. */
 interface ReasonDraft {
   requestId: string;
   open: boolean;
   text: string;
 }
 
-/**
- * Cmd+Enter on macOS, Ctrl+Enter elsewhere, with no other modifier. IME
- * composition and key repeat never submit.
- */
 function isReasonSubmitChord(
   event: KeyboardEvent<HTMLTextAreaElement>,
 ): boolean {
@@ -115,7 +89,6 @@ function isReasonSubmitChord(
     : event.ctrlKey && !event.metaKey;
 }
 
-/** What the full-content modal shows when opened from the card or a menu. */
 interface FullContentView {
   title: string;
   subtitle?: string;
@@ -127,11 +100,8 @@ type FileWriteDetails = Extract<
   { kind: 'file-write' }
 >;
 
-/** Copy for the one payload field per request kind that can grow unbounded. */
 interface ApprovalContentCopy {
-  /** Card button label when the inline preview was cut. */
   viewFull: string;
-  /** Modal title when opened from that button. */
   title: string;
 }
 
@@ -144,10 +114,6 @@ const APPROVAL_CONTENT_COPY: Record<
   tool: { viewFull: 'View full input', title: 'Full input' },
 };
 
-/**
- * The server an MCP approval names: the connector and the account it acts as
- * when the person holds several accounts of it (CAN-6228), else its server.
- */
 function mcpServerLabel(details: {
   server: string;
   connector?: string;
@@ -161,17 +127,9 @@ interface ApprovalContentPreviewProps {
   content: string;
   copy: ApprovalContentCopy;
   onViewFull: (view: FullContentView) => void;
-  /** `block` keeps the content itself out of session replay. */
   replay?: 'block' | 'inherit';
 }
 
-/**
- * Bounded preview of a request's variable-size payload (CAN-3001). The card
- * is docked at the bottom of the window with no scroll ancestor, so an
- * unbounded `<pre>` pushed the Allow/Deny row off-screen. The preview is cut
- * at a fixed line/character budget; the full text is only ever rendered in
- * `ApprovalContentModal`, which scrolls.
- */
 function ApprovalContentPreview({
   content,
   copy,
@@ -215,13 +173,6 @@ function ApprovalContentPreview({
   );
 }
 
-/**
- * The file a write targets, on one truncated line (CAN-5165). The host
- * projects a worktree-relative `displayPath` when the path is inside the
- * working directory; otherwise the provider path shows as supplied. The
- * complete path is in the tooltip and, for keyboard and touch, in the inline
- * disclosure the same control toggles.
- */
 function ApprovalFileTarget({
   path,
   displayPath,
@@ -246,7 +197,8 @@ function ApprovalFileTarget({
           aria-expanded={open}
           aria-controls={open ? fullPathId : undefined}
           onClick={(): void => setOpen((value) => !value)}
-          presentation="approval-path"
+          presentation="ledger-file"
+          className="min-w-0"
         >
           <span
             data-testid="tool-approval-file-target-label"
@@ -275,6 +227,21 @@ function ApprovalFileTarget({
   );
 }
 
+function ApprovalRelativeFileTarget({
+  displayPath,
+}: {
+  displayPath: string;
+}): JSX.Element {
+  return (
+    <div
+      data-testid="tool-approval-relative-file-target"
+      className="max-h-24 max-w-full select-text self-start overflow-y-auto whitespace-pre-wrap break-all rounded bg-fg-primary/[0.06] px-1.5 py-0.5 font-mono text-2xs fg-primary/80"
+    >
+      {displayPath}
+    </div>
+  );
+}
+
 function FileWriteDetailsView({
   details,
   onViewFull,
@@ -282,9 +249,7 @@ function FileWriteDetailsView({
   details: FileWriteDetails;
   onViewFull: (view: FullContentView) => void;
 }): JSX.Element {
-  const { change, path } = details;
-  // A projected relative path stands in for the absolute one in the card
-  // body, so the modal's subtitle is the only place the latter repeats.
+  const { change, path, displayPath } = details;
   const viewChange =
     change === undefined
       ? undefined
@@ -292,17 +257,21 @@ function FileWriteDetailsView({
           onViewFull({
             title: approvalFileChangeExpansionCopy(change.truncated === true)
               .title,
-            subtitle: path,
+            subtitle: path ?? displayPath,
             content: { kind: 'change', change },
           });
   return (
     <div
       className={`${REPLAY_BLOCK_CLASS} flex min-w-0 flex-col gap-1 text-xs fg-primary/80`}
     >
-      {(path || change) && (
+      {(path || displayPath || change) && (
         <div className="flex flex-col gap-1.5">
-          {path && (
-            <ApprovalFileTarget path={path} displayPath={details.displayPath} />
+          {path ? (
+            <ApprovalFileTarget path={path} displayPath={displayPath} />
+          ) : (
+            displayPath && (
+              <ApprovalRelativeFileTarget displayPath={displayPath} />
+            )
           )}
           {change && (
             <div>
@@ -322,7 +291,6 @@ function FileWriteDetailsView({
   );
 }
 
-/** Pretty-prints a JSON summary for reading; other text shows as given. */
 function readableInput(summary: string): string {
   try {
     const parsed: unknown = JSON.parse(summary);
@@ -332,10 +300,6 @@ function readableInput(summary: string): string {
   }
 }
 
-/**
- * An app action's request for the curious: the plain-words rows when the host
- * sent them, with the raw request one click further; otherwise the raw input.
- */
 function AppActionDetails({
   details,
   onViewFull,
@@ -398,11 +362,6 @@ function AppActionDetails({
   );
 }
 
-/**
- * The request's details: the command, path, parameters, or input the agent
- * asks to run. Each kind's root carries the session-replay block, so the
- * card's title and actions stay recorded while the tool input does not.
- */
 function ApprovalDetails({
   details,
   onViewFull,
@@ -473,12 +432,13 @@ function ApprovalDetails({
         <div
           className={`${REPLAY_BLOCK_CLASS} flex min-w-0 flex-col gap-1 text-xs fg-primary/80`}
         >
-          {/* A read tool names its target (CAN-4998); the title names the tool. */}
           {details.path ? (
             <ApprovalFileTarget
               path={details.path}
               displayPath={details.displayPath}
             />
+          ) : details.displayPath ? (
+            <ApprovalRelativeFileTarget displayPath={details.displayPath} />
           ) : (
             <div>
               <code className="rounded bg-fg-primary/[0.06] px-1 py-0.5 font-mono text-2xs">
@@ -557,8 +517,6 @@ function ApprovalDetails({
           data-testid="tool-approval-secret-use-details"
           className="flex min-w-0 flex-col gap-1.5 text-xs fg-primary/80"
         >
-          {/* Only the command or path is kept out of session replay, not
-              the "View full" button beside it. */}
           <div>
             {details.command !== undefined ? (
               <ApprovalContentPreview
@@ -600,6 +558,8 @@ function ApprovalDetails({
   }
 }
 
+type ApprovalAction = 'allow' | 'deny' | 'always' | 'bot-always';
+
 export const ToolApprovalCard = memo(function ToolApprovalCard({
   pending,
   onRespond: respondWith,
@@ -611,28 +571,35 @@ export const ToolApprovalCard = memo(function ToolApprovalCard({
   reasonMaxLength,
   readOnlyHint,
 }: ToolApprovalCardProps): JSX.Element {
-  // A use of agent secrets is asked every time: no rule can remember it.
   const ruleScopes =
     hostRuleScopes && pending.details.kind !== 'agent-secret-use';
-  /**
-   * One response at a time. A repeated click or chord while the first is in
-   * flight is ignored; a failed response leaves the card for a retry. The
-   * buttons are not disabled meanwhile, because disabling the focused one
-   * would drop focus to the body.
-   */
   const respondingRef = useRef(false);
+  const [responding, setResponding] = useState<{
+    requestId: string;
+    action: ApprovalAction;
+  } | null>(null);
+  const showsResponding = useDelayedFlag(
+    responding !== null,
+    LOADING_PLACEHOLDER_DELAY_MS,
+  );
+  const isResponding = (action: ApprovalAction): boolean =>
+    showsResponding &&
+    responding?.requestId === pending.requestId &&
+    responding.action === action;
   const respondToApproval = useCallback(
     async (
       requestId: string,
       decision: ApprovalPromptDecision,
+      action: ApprovalAction = decision.behavior,
     ): Promise<void> => {
-      // A read-only card decides nothing, keyboard shortcuts included.
       if (respondingRef.current || readOnlyHint !== undefined) return;
       respondingRef.current = true;
+      setResponding({ requestId, action });
       try {
         await respondWith(requestId, decision);
       } finally {
         respondingRef.current = false;
+        setResponding(null);
       }
     },
     [readOnlyHint, respondWith],
@@ -643,14 +610,11 @@ export const ToolApprovalCard = memo(function ToolApprovalCard({
     pending.details.presentation === 'app-action'
       ? pending.details
       : null;
-  // Keyed by request, so the next card opens collapsed.
   const [detailsOpenFor, setDetailsOpenFor] = useState<string | null>(null);
   const detailsOpen = detailsOpenFor === pending.requestId;
   const detailsId = useId();
   const [allowMenuOpen, setAllowMenuOpen] = useState(false);
   const [denyMenuOpen, setDenyMenuOpen] = useState(false);
-  // Keyed by request, like the full view below, so a reason typed for one
-  // request never carries over to the next.
   const [reasonDraft, setReasonDraft] = useState<ReasonDraft | null>(null);
   const ownReasonDraft =
     reasonDraft?.requestId === pending.requestId ? reasonDraft : null;
@@ -667,10 +631,7 @@ export const ToolApprovalCard = memo(function ToolApprovalCard({
   const reasonToggleRef = useRef<HTMLButtonElement>(null);
   const reasonFieldRef = useRef<HTMLTextAreaElement>(null);
   const primaryActionRef = useRef<HTMLButtonElement>(null);
-  /** Where focus goes after the reason field opens or closes. */
   const reasonFocusRef = useRef<'field' | 'toggle' | null>(null);
-  // Keyed by request so a card reused for the next request never shows the
-  // previous request's content.
   const [openView, setOpenView] = useState<{
     requestId: string;
     view: FullContentView;
@@ -713,12 +674,6 @@ export const ToolApprovalCard = memo(function ToolApprovalCard({
     if (target === 'field') reasonFieldRef.current?.focus();
     else if (target === 'toggle') reasonToggleRef.current?.focus();
   }, [reasonOpen]);
-  /**
-   * The Allow/Deny button cluster. Passed to both menus as their outside-press
-   * boundary so a click on "Allow once" or "Deny" while a menu is open still
-   * resolves the prompt in one click instead of being swallowed as the press
-   * that dismissed the menu. The two menus close each other explicitly.
-   */
   const actionsRef = useRef<HTMLDivElement>(null);
   const allowTriggerRef = useRef<HTMLButtonElement>(null);
   const denyTriggerRef = useRef<HTMLButtonElement>(null);
@@ -747,21 +702,32 @@ export const ToolApprovalCard = memo(function ToolApprovalCard({
   const offersBotAlwaysAllow =
     botAlwaysAllow && pending.offersBotAlwaysAllow === true;
   const allowBotAlways = useCallback((): void => {
-    void respondToApproval(pending.requestId, {
-      behavior: 'allow',
-      scope: 'once',
-      botAlwaysAllow: true,
-    });
+    void respondToApproval(
+      pending.requestId,
+      {
+        behavior: 'allow',
+        scope: 'once',
+        botAlwaysAllow: true,
+      },
+      'bot-always',
+    );
   }, [pending.requestId, respondToApproval]);
 
   const allowScoped = useCallback(
-    (scope: 'session' | 'project' | 'global'): void => {
+    (
+      scope: 'session' | 'project' | 'global',
+      action?: ApprovalAction,
+    ): void => {
       if (!target) return;
-      void respondToApproval(pending.requestId, {
-        behavior: 'allow',
-        scope,
-        target,
-      });
+      void respondToApproval(
+        pending.requestId,
+        {
+          behavior: 'allow',
+          scope,
+          target,
+        },
+        action,
+      );
       setAllowMenuOpen(false);
     },
     [pending.requestId, respondToApproval, target],
@@ -775,8 +741,6 @@ export const ToolApprovalCard = memo(function ToolApprovalCard({
     });
   }, [pending.requestId, reason, respondToApproval]);
 
-  // Cmd/Ctrl+Enter denies once with the reason. The chord stops here so it
-  // never reaches the composer's own send shortcut.
   const onReasonKeyDown = useCallback(
     (event: KeyboardEvent<HTMLTextAreaElement>): void => {
       if (!isReasonSubmitChord(event)) return;
@@ -811,8 +775,6 @@ export const ToolApprovalCard = memo(function ToolApprovalCard({
     setDenyMenuOpen(false);
   }, [pending.requestId, reason, respondToApproval]);
 
-  // Each menu's rows are variants of one decision (allow or deny). They are
-  // actions, not choices, so they carry no icon and no checkmark.
   const allowMenuItems: readonly ActionMenuItem[] = [
     {
       key: 'session',
@@ -835,7 +797,6 @@ export const ToolApprovalCard = memo(function ToolApprovalCard({
   ];
   const hasTarget = target !== undefined;
   const denyMenuItems: readonly ActionMenuItem[] = [
-    // An app action's "always" is an allow rule only.
     ...(hasTarget && appActionDetails === null
       ? [
           {
@@ -882,7 +843,6 @@ export const ToolApprovalCard = memo(function ToolApprovalCard({
       aria-labelledby={titleId}
       aria-describedby={pending.description ? descriptionId : undefined}
       tabIndex={-1}
-      // A pending-input form: the neutral group box (docs/design/surfaces.md).
       className={surfaceClassName({
         variant: 'subtle',
         corner: '16',
@@ -892,7 +852,6 @@ export const ToolApprovalCard = memo(function ToolApprovalCard({
       <div className="flex flex-col gap-1.5">
         <div>
           <div className="flex items-center gap-1.5">
-            {/* An app action's title names the person's chats and schedules. */}
             <div
               id={titleId}
               className={`text-s font-medium fg-primary ${appActionDetails === null ? '' : REPLAY_MASK_CLASS}`}
@@ -932,7 +891,6 @@ export const ToolApprovalCard = memo(function ToolApprovalCard({
         pending.details.kind === 'browser-file-request' ? (
           <div className="flex flex-wrap items-center gap-2">
             {readOnlyHint !== undefined ? (
-              // A viewer who may not decide sees why instead of the actions.
               <span
                 data-testid="tool-approval-read-only"
                 className="text-xs fg-secondary"
@@ -940,12 +898,13 @@ export const ToolApprovalCard = memo(function ToolApprovalCard({
                 {readOnlyHint}
               </span>
             ) : (
-              // The user picks the files, so there is no rule to remember.
               <>
                 <Button
                   variant="primary"
                   size="sm"
                   ref={primaryActionRef}
+                  loading={isResponding('allow')}
+                  loadingSpinnerOnly
                   onClick={allowOnce}
                   data-testid="tool-approval-choose-files"
                 >
@@ -956,6 +915,8 @@ export const ToolApprovalCard = memo(function ToolApprovalCard({
                 </Button>
                 <Button
                   size="sm"
+                  loading={isResponding('deny')}
+                  loadingSpinnerOnly
                   onClick={denyOnce}
                   data-testid="tool-approval-decline-files"
                 >
@@ -967,7 +928,6 @@ export const ToolApprovalCard = memo(function ToolApprovalCard({
         ) : appActionDetails !== null ? (
           <div ref={actionsRef} className="flex flex-wrap items-center gap-2">
             {offersBotAlwaysAllow && (
-              // Always visible: it is what Always allow consents to.
               <p
                 className="basis-full text-xs fg-secondary"
                 data-testid="tool-approval-bot-always-allow-hint"
@@ -979,6 +939,8 @@ export const ToolApprovalCard = memo(function ToolApprovalCard({
               ref={primaryActionRef}
               variant="primary"
               size="sm"
+              loading={isResponding('allow')}
+              loadingSpinnerOnly
               onClick={allowOnce}
               data-testid="tool-approval-allow"
             >
@@ -987,6 +949,8 @@ export const ToolApprovalCard = memo(function ToolApprovalCard({
             {offersBotAlwaysAllow && (
               <Button
                 size="sm"
+                loading={isResponding('bot-always')}
+                loadingSpinnerOnly
                 onClick={allowBotAlways}
                 data-testid="tool-approval-bot-always-allow"
               >
@@ -1000,7 +964,9 @@ export const ToolApprovalCard = memo(function ToolApprovalCard({
               >
                 <Button
                   size="sm"
-                  onClick={(): void => allowScoped('global')}
+                  loading={isResponding('always')}
+                  loadingSpinnerOnly
+                  onClick={(): void => allowScoped('global', 'always')}
                   data-testid="tool-approval-always-allow"
                 >
                   Always allow
@@ -1012,6 +978,7 @@ export const ToolApprovalCard = memo(function ToolApprovalCard({
                 <SplitButton
                   ref={denyTriggerRef}
                   size="sm"
+                  loading={isResponding('deny')}
                   onClick={denyOnce}
                   menuLabel="More deny options"
                   menuOpen={denyMenuOpen}
@@ -1045,6 +1012,8 @@ export const ToolApprovalCard = memo(function ToolApprovalCard({
             ) : (
               <Button
                 size="sm"
+                loading={isResponding('deny')}
+                loadingSpinnerOnly
                 onClick={denyOnce}
                 data-testid="tool-approval-deny"
               >
@@ -1069,8 +1038,6 @@ export const ToolApprovalCard = memo(function ToolApprovalCard({
           <div className="flex flex-wrap items-center gap-2">
             <div ref={actionsRef} className="flex flex-wrap items-center gap-2">
               <div className="relative flex">
-                {/* The scoped rows need a target to allow, so without one
-                    there is no menu to open. */}
                 {hasTarget ? (
                   <>
                     <SplitButton
@@ -1078,6 +1045,7 @@ export const ToolApprovalCard = memo(function ToolApprovalCard({
                       actionRef={primaryActionRef}
                       variant="primary"
                       size="sm"
+                      loading={isResponding('allow')}
                       onClick={allowOnce}
                       menuLabel="More allow options"
                       menuOpen={allowMenuOpen}
@@ -1086,9 +1054,6 @@ export const ToolApprovalCard = memo(function ToolApprovalCard({
                     >
                       Allow once
                     </SplitButton>
-                    {/* Portaled and collision-clamped: the card sits at the bottom of
-              the window, so an in-card popover opening downward ran behind
-              the composer and off the viewport (CAN-3001). */}
                     <Menu
                       open={allowMenuOpen}
                       onOpenChange={setAllowMenuOpen}
@@ -1119,6 +1084,8 @@ export const ToolApprovalCard = memo(function ToolApprovalCard({
                     ref={primaryActionRef}
                     variant="primary"
                     size="sm"
+                    loading={isResponding('allow')}
+                    loadingSpinnerOnly
                     onClick={allowOnce}
                     data-testid="tool-approval-allow"
                   >
@@ -1133,6 +1100,7 @@ export const ToolApprovalCard = memo(function ToolApprovalCard({
                     <SplitButton
                       ref={denyTriggerRef}
                       size="sm"
+                      loading={isResponding('deny')}
                       onClick={denyOnce}
                       menuLabel="More deny options"
                       menuOpen={denyMenuOpen}
@@ -1169,6 +1137,8 @@ export const ToolApprovalCard = memo(function ToolApprovalCard({
                 ) : (
                   <Button
                     size="sm"
+                    loading={isResponding('deny')}
+                    loadingSpinnerOnly
                     onClick={denyOnce}
                     data-testid="tool-approval-deny"
                   >

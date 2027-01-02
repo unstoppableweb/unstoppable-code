@@ -1,7 +1,5 @@
 import type { PersistedChatBlock } from '../types';
 
-// Bound the encoded, persisted payload. Never fetch a tool's
-// remote URL, read its arbitrary local path, or embed executable SVG/HTML.
 export const CODEX_INLINE_IMAGE_MAX_CHARS = 512 * 1024;
 const MAX_IMAGES = 4;
 
@@ -22,7 +20,6 @@ function imageSource(item: Record<string, unknown>): unknown {
   return undefined;
 }
 
-/** Keep text placeholders accurate for exactly the previews we can display. */
 export function withCodexImagePreviewNotices(content: unknown): unknown {
   if (!Array.isArray(content)) return content;
   let displayed = 0;
@@ -40,10 +37,6 @@ export function withCodexImagePreviewNotices(content: unknown): unknown {
   });
 }
 
-/**
- * A saved image a paired computer reads for its chat (CAN-9186): the data URL
- * of a file up to that host's 5 MiB image limit, base64-encoded.
- */
 export const PAIRED_SAVED_IMAGE_MAX_CHARS =
   Math.ceil((5 * 1024 * 1024) / 3) * 4 + 64;
 
@@ -79,7 +72,6 @@ export function codexToolImageBlocks(content: unknown): PersistedChatBlock[] {
   return blocks;
 }
 
-/** Replay guard for the preview tool's provider-native rollout log. */
 export function withoutPreviewVisualImages(content: unknown): unknown {
   if (!Array.isArray(content)) return content;
   return content.map((value: unknown): unknown => {
@@ -95,7 +87,6 @@ export function withoutPreviewVisualImages(content: unknown): unknown {
   });
 }
 
-/** Readable fallback only; async questions are not synchronous tool requests. */
 const ASYNC_QUESTION_LIMIT = 3;
 const ASYNC_OPTION_LIMIT = 20;
 const ASYNC_TITLE_MAX_CHARS = 8192;
@@ -157,7 +148,6 @@ export function codexAsyncQuestionText(value: unknown): string {
   return rendered.join('\n\n');
 }
 
-/** Preserve the complete ordered form, or use the textual fallback for malformed data. */
 export function readCodexAsyncQuestions(
   value: unknown,
 ): Array<{ title: string; options: string[] | null }> | undefined {

@@ -1,24 +1,19 @@
-// ---------------------------------------------------------------------------
-// One structured helper call for a Bot task (CAN-9946 avatar, CAN-10030 share
-// fix, CAN-10625 New Bot job) on this computer's small-tasks helper model:
-// `preferences.branchNamingModel`, its organization policy check,
-// report-only, no tools, no MCP, no project settings. Nothing here writes.
-//
-// Each task keeps its own prompt, schema and reply check. Every kind is in
-// `HELPER_DAEMON_KINDS` (CAN-9909 H): core-daemon runs them, except on an
-// account proxy, model gateway or AI Credits route for avatar and share fix.
-// New Bot jobs use the same daemon path on every billing route.
-// Main reads the inputs only it holds (preferences, work owner, policy,
-// whether a route can pay) and sends the rest as plain data; the reply's
-// answers are checked here.
-// ---------------------------------------------------------------------------
-
 import { APP_ADVISOR_PROJECT_ID } from '@canopy/protocol/chat-targets';
+import { clampThinkingLevelForModel } from '@canopy/desktop-shared/types';
+import type { WorkOwner } from '@canopy/protocol/llm-gateway';
+import type { ProviderModelSelection } from '@canopy/protocol/preferences';
 import type { JsonValue } from '@canopy/execution-engine/node/codex-runtime/generated/serde_json/JsonValue';
 import {
   readLocalMemoryEnabledPreference,
   readPreferencesFile,
 } from '../lib/preferences-store';
+import { avatarModelPreferences } from '@canopy/core-runtime/node/agent/helpers';
+import {
+  NoDispatchableModelError,
+  resolveDefaultModelLaneForPreferences,
+} from '../lib/default-model-lane-resolver';
+import { readCodexAccountModelIds } from '../model-routing/codex-account-models';
+import { getModelGatewayRequirementForOwner } from '../lib/model-gateway-state';
 import { isModelBlockedByStoredPolicy } from '../lib/model-policy-state';
 import { runPortableHelper } from '../lib/daemon-helper-request-route';
 import {
@@ -44,27 +39,71 @@ export interface BotHelperRequest<T> {
   readonly timeoutMs: number;
 }
 
-/** The route's work owner, or `policy_blocked` when policy refuses the model. */
 async function admitModel(
-  model: string,
+  task: BotHelperRequest<unknown>['task'],
+  signal: AbortSignal,
 ): Promise<
-  | { readonly workOwner: Awaited<ReturnType<typeof resolveHelperWorkOwner>> }
-  | 'policy_blocked'
+  | (ProviderModelSelection & {
+      workOwner: WorkOwner | undefined;
+      onDeviceOnly?: boolean;
+    })
+  | undefined
 > {
   const workOwner = await resolveHelperWorkOwner(SCOPE);
+  const {
+    branchNamingModel: model,
+    branchNamingThinkingLevel: thinkingLevel,
+    aiCreditsRoutingMode,
+  } = await readPreferencesFile();
+  if (task === 'avatar') {
+    const preferences = await avatarModelPreferences(
+      { model, thinkingLevel },
+      readCodexAccountModelIds,
+    );
+    signal.throwIfAborted();
+    if ('local' in preferences) {
+      const gateway = await getModelGatewayRequirementForOwner(
+        workOwner,
+        'bot_avatar_generation',
+      );
+      if (gateway.kind === 'blocked')
+        throw new Error('Couldn’t load AI gateway settings.');
+      if (gateway.kind === 'enforced') return undefined;
+      return (await isModelBlockedByStoredPolicy(model, workOwner))
+        ? undefined
+        : { ...preferences.local, workOwner, onDeviceOnly: true };
+    }
+    const choice = await resolveDefaultModelLaneForPreferences({
+      ...preferences,
+      ...SCOPE,
+      ...(workOwner && { workOwner }),
+      lastResolvedLane: undefined,
+      ollamaPinned: false,
+      helperRoutingMode: aiCreditsRoutingMode ?? 'off',
+    });
+    if (choice.outcome === 'resolved') {
+      const { model } = choice.selection;
+      return {
+        model,
+        thinkingLevel: clampThinkingLevelForModel('low', model),
+        workOwner,
+      };
+    }
+    if (choice.hasPolicyAllowedLane)
+      throw new NoDispatchableModelError(choice.missing);
+    return undefined;
+  }
   return (await isModelBlockedByStoredPolicy(model, workOwner))
-    ? 'policy_blocked'
-    : { workOwner };
+    ? undefined
+    : { model, thinkingLevel, workOwner };
 }
 
-/** Whether a model can be used; resolves the route and sends nothing. */
 export async function checkBotHelperModel(
   signal: AbortSignal,
 ): Promise<'available' | 'policy_blocked'> {
-  const model = (await readPreferencesFile()).branchNamingModel;
-  const admitted = await admitModel(model);
-  if (admitted === 'policy_blocked') return admitted;
-  const { workOwner } = admitted;
+  const admitted = await admitModel('shareFix', signal);
+  if (!admitted) return 'policy_blocked';
+  const { model, workOwner } = admitted;
   const invocation = await resolveHelperInvocation(model, undefined, {
     signal,
     ...SCOPE,
@@ -74,26 +113,21 @@ export async function checkBotHelperModel(
   return 'available';
 }
 
-/**
- * The model call, on core-daemon or on main's own route: the checked reply,
- * `null` without one, or `policy_blocked`. Throws on no billing source,
- * abort, a daemon that cannot run it, or provider failure.
- */
 export async function runBotHelper<T>(
   request: BotHelperRequest<T>,
   abortController: AbortController,
 ): Promise<T | null | 'policy_blocked'> {
-  const preferences = await readPreferencesFile();
-  const model = preferences.branchNamingModel;
-  const admitted = await admitModel(model);
-  if (admitted === 'policy_blocked') return admitted;
-  const { workOwner } = admitted;
+  abortController.signal.throwIfAborted();
+  const admitted = await admitModel(request.task, abortController.signal);
+  abortController.signal.throwIfAborted();
+  if (!admitted) return 'policy_blocked';
+  const { model, thinkingLevel, workOwner } = admitted;
   return runPortableHelper(
     {
       kind: BOT_HELPER_KIND[request.task],
       label: request.label,
       model,
-      thinkingLevel: preferences.branchNamingThinkingLevel,
+      thinkingLevel,
       ...SCOPE,
       ...(workOwner && { workOwner }),
       systemPrompt: request.systemPrompt,
@@ -102,7 +136,10 @@ export async function runBotHelper<T>(
       maxTurns: 2,
       timeoutMs: request.timeoutMs,
       localMemoryEnabled: await readLocalMemoryEnabledPreference(),
-      routing: { onDeviceOnly: false },
+      routing: {
+        onDeviceOnly: admitted.onDeviceOnly ?? false,
+        ...(request.task === 'avatar' && { preserveModelSelection: true }),
+      },
     },
     request.isResult,
     abortController.signal,

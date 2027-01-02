@@ -6,7 +6,6 @@ export function collectionNameValid(name: string): boolean {
   return name.trim().length > 0;
 }
 
-/** Controlled editor unit; hosts supply the member picker and persistence. */
 export function CollectionEditorFields({
   name,
   description,

@@ -17,12 +17,6 @@ export type {
   W5SingleDecisionOperation,
 } from '@canopy/core-runtime/node/w5/single-decision-operation';
 
-/**
- * Desktop main's one-decision bindings: a keyed receipt names its caller
- * `desktop-host:<source>`, an invalid identifier is a safe refusal, and
- * storage admission is the shared desktop admission. Each binding resolves
- * at call time, so test spies still intercept.
- */
 export function desktopW5SingleDecisionBindings<
   Source extends string,
 >(): W5SingleDecisionBindings<Source> {
@@ -34,31 +28,12 @@ export function desktopW5SingleDecisionBindings<
   };
 }
 
-/**
- * One wire call of a registered guarded command (W7b-1b), which its host
- * resolves before calling the boundary.
- */
 export interface W5WireDecisionCall<Outcome = unknown> {
-  /** The authenticated principal its receipts name. */
   readonly principalId: string;
-  /**
-   * Addressing for a new key only: after the receipt lookup and before the
-   * reservation (RR5), so a refusal consumes no key.
-   */
   readonly admitAddress?: () => Promise<void>;
-  /**
-   * Checks the outcome inside the decision, before it commits, so an outcome
-   * the wire result cannot carry refuses there and releases the key.
-   */
   readonly admitOutcome?: (outcome: Outcome) => void;
 }
 
-/**
- * The desktop bindings for one wire call: a keyed receipt names
- * `daemon:<principalId>:<source>` (CAN-5522's derivation, as the W7a
- * metadata commands), and a `CanopyOperationError` the host throws before
- * the decision is a refusal, releasing the key.
- */
 function wireW5SingleDecisionBindings<Source extends string>(
   wire: W5WireDecisionCall<never>,
 ): W5SingleDecisionBindings<Source> {
@@ -86,10 +61,6 @@ function wireW5SingleDecisionBindings<Source extends string>(
   };
 }
 
-/**
- * The core one-decision runner bound to desktop main; with `wire`, bound to
- * that wire call instead.
- */
 export function createW5SingleDecisionOperation<Source extends string>(
   isBoundaryRefusal: (error: unknown) => boolean,
   wire?: W5WireDecisionCall<never>,
@@ -102,7 +73,6 @@ export function createW5SingleDecisionOperation<Source extends string>(
   );
 }
 
-/** `decode`, checked by the wire call's `admitOutcome` when it has one. */
 export function wireW5Decode<T>(
   decode: (outcome: unknown) => T,
   wire: W5WireDecisionCall<T> | undefined,
@@ -116,11 +86,6 @@ export function wireW5Decode<T>(
   };
 }
 
-/**
- * `run` with each call one outermost decision-only unit labelled by its
- * operation (W5d2, CAN-5535). Only for a guarded command whose host steps
- * before the decision are repeat-safe.
- */
 export function withW5DecisionOnlyRetry<Source extends string>(
   run: W5SingleDecisionOperation<Source>,
 ): W5SingleDecisionOperation<Source> {

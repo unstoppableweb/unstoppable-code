@@ -6,7 +6,6 @@ export interface ToolCallAddress {
   readonly blockOrdinal: number;
 }
 
-/** Nearest unmatched call in this canonical turn and routing lane. */
 export function admittedResultCall(
   row: PersistedChatMessage,
   ordinal: number,

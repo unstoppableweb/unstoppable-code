@@ -1,13 +1,3 @@
-// ---------------------------------------------------------------------------
-// Chat attachment helpers (renderer)
-// ---------------------------------------------------------------------------
-//
-// Reusable logic for importing files/clipboard items as worktree attachments
-// and staging them as pending attachments on a chat tab. Extracted verbatim
-// from `ChatInput.tsx` so other surfaces (e.g. the in-app browser's
-// "Pick & Polish" flow) can stage attachments without duplicating the import
-// + index-refresh dance.
-
 import { useSyncExternalStore } from 'react';
 import {
   type AttachmentMeta,
@@ -39,7 +29,7 @@ const MIME_EXTENSIONS: Record<string, string> = {
 };
 
 export const ATTACHMENT_IMPORT_ERROR_MESSAGE =
-  "Couldn't attach that file. It may have moved or become unavailable — try selecting it again.";
+  "Couldn't attach that file. It may have moved or become unavailable. Try selecting it again.";
 
 function mimeExtension(mimeType: string): string {
   return MIME_EXTENSIONS[mimeType] ?? '.png';
@@ -54,13 +44,6 @@ export interface ActiveChatAttachmentTarget extends AttachmentImportTarget {
   chatId: string;
 }
 
-/**
- * Resolve the currently-active *editable* chat tab as an attachment target, or
- * `null` when there is no selected worktree or the active tab cannot accept
- * attachments (a file tab or a read-only tab). Used by surfaces that stage
- * attachments outside the composer (the in-app browser's Pick & Polish,
- * screenshot, and recording flows).
- */
 export function resolveActiveEditableChatTarget(): ActiveChatAttachmentTarget | null {
   const chat = useChatStore.getState();
   const selected = chat.selectedWorktree;
@@ -125,8 +108,6 @@ export async function importChatAttachments(
   isCurrent?: () => boolean,
 ): Promise<AttachmentMeta[]> {
   if (isCurrent?.() === false) return [];
-  // A cloud chat's files upload through the web core
-  // (`importWebCoreChatFiles`); no local IPC may carry its ids.
   if (isWebCoreScope(target.projectId) || isWebCoreScope(target.worktreeId))
     throw new Error("A cloud chat's files can't be staged on this computer.");
   if (
@@ -137,11 +118,6 @@ export async function importChatAttachments(
       "A paired computer chat's files can't be staged on this computer.",
     );
   }
-  // Cowork chats key as (workspaceId, 'home'); route their attachments through
-  // the workspace-items attachment IPC, which stores them under the
-  // workspace's managed `.{brand}/attachments` dir. `target.projectId` is the
-  // cowork workspace id (the backend resolves legacy ids via
-  // resolveCoworkWorkspaceId).
   if (isCoworkChatTarget(target.projectId)) {
     const result = await window.api.workspaceItems.importAttachments({
       projectId: target.projectId,
@@ -164,10 +140,6 @@ export async function importChatAttachments(
     clipboardItems,
   });
   if (isCurrent?.() === false) return [];
-  // The Attachments activity card is backed by its own workspace-items
-  // snapshot, separate from the file index refreshed when the attachment is
-  // staged on the composer. Keep that snapshot current for paste, browse,
-  // drag/drop, and other chat attachment import flows.
   await useWorkspaceItemsStore
     .getState()
     .loadAttachments(target.projectId, target.worktreeId, isCurrent);
@@ -175,7 +147,6 @@ export async function importChatAttachments(
   return result.attachments;
 }
 
-/** Why an upload to a cloud chat failed, in the composer's words. */
 export const CLOUD_UPLOAD_FAILURE: Readonly<Record<string, string>> = {
   too_large: 'Attachment is too large',
   offline: "Couldn't upload it. Check your connection and try again",
@@ -185,10 +156,8 @@ export const CLOUD_UPLOAD_FAILURE: Readonly<Record<string, string>> = {
   unknown: "Couldn't confirm the file uploaded. Attach it again to be sure",
 };
 
-/** A picked file that moved or could no longer be read before it uploaded. */
 const UNREADABLE_FILE = "Couldn't read it. It may have moved";
 
-/** Files the person picks for a cloud chat, from the renderer's own picker. */
 export function pickCloudAttachmentFiles(): Promise<File[]> {
   return new Promise((resolve) => {
     const input = document.createElement('input');
@@ -205,7 +174,6 @@ export function pickCloudAttachmentFiles(): Promise<File[]> {
   });
 }
 
-/** Whether a file is one on this computer's disk, rather than pasted. */
 function isDiskFile(file: File): boolean {
   try {
     return window.api.getPathForFile(file) !== '';
@@ -215,12 +183,6 @@ function isDiskFile(file: File): boolean {
   }
 }
 
-/**
- * Uploads in flight per cloud chat: they count toward the message's limit
- * before they join its pending attachments, and keep the chat's Send off,
- * whoever started them: the composer, or a new chat taking a deleted one's
- * files again (CAN-6614).
- */
 const uploadingByChat = new Map<string, number>();
 const uploadListeners = new Set<() => void>();
 let uploadsVersion = 0;
@@ -232,7 +194,6 @@ function setUploading(chatKey: string, count: number): void {
   for (const listener of [...uploadListeners]) listener();
 }
 
-/** Whether a cloud chat has uploads in flight, from any caller. */
 export function useCloudChatUploading(
   target: { projectId: string; worktreeId: string; chatId: string } | null,
 ): boolean {
@@ -253,20 +214,11 @@ export function useCloudChatUploading(
   );
 }
 
-/** What attaching files to a cloud chat attached, and why the rest were not. */
 export interface WebCoreChatFilesResult {
   readonly attachments: AttachmentMeta[];
-  /** One line per file left out, for the composer to show beside it. */
   readonly problems: string[];
 }
 
-/**
- * Attaches files to a cloud chat (CAN-6175 R6): each one the web core would
- * take uploads to that chat as it is attached, and comes back as a pending
- * attachment naming the upload. A file it would refuse, or one past the
- * message's limit, is left out with the web's words, before its bytes are
- * read. No files opens the picker. Nothing goes through main but the upload.
- */
 export async function importWebCoreChatFiles(
   target: ActiveChatAttachmentTarget,
   files: readonly File[] | null,
@@ -290,12 +242,9 @@ export async function importWebCoreChatFiles(
   );
   if (taken.length === 0) return { attachments: [], problems };
   setUploading(chatKey, (uploadingByChat.get(chatKey) ?? 0) + taken.length);
-  // Each file settles on its own: one that can't be read or sent leaves the
-  // rest attached.
   const uploads = taken.map(async ({ file, mediaType }) => {
     try {
       const bytes = new Uint8Array(await file.arrayBuffer());
-      // A caller that stopped wanting it while it was read opens no upload.
       if (isCurrent?.() === false) return null;
       const result = await uploadWebCoreChatAttachment(target, {
         name: file.name,
@@ -303,8 +252,6 @@ export async function importWebCoreChatFiles(
         bytes,
       });
       if (result.ok) {
-        // Kept so a new chat can take it again if this one is deleted
-        // elsewhere (CAN-6614).
         if (isDiskFile(file))
           rememberCloudAttachmentSource(result.attachment.absolutePath, file);
         return result.attachment;
@@ -323,8 +270,6 @@ export async function importWebCoreChatFiles(
   try {
     settled = await Promise.all(uploads);
   } finally {
-    // Released together, as the composer then adds the batch to the chat's
-    // pending attachments before any other attach can run.
     setUploading(chatKey, (uploadingByChat.get(chatKey) ?? 0) - taken.length);
   }
   const attachments = settled.filter(

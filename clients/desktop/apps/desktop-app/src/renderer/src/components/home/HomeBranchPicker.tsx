@@ -42,7 +42,6 @@ import {
   GitHubIcon,
   GitPullRequestIcon,
   GlobeIcon,
-  LinearIcon,
   MacbookIcon,
   WorktreeIcon,
 } from '@canopy/ui-shared/icons/AppIcons';
@@ -56,7 +55,6 @@ import {
 } from '@canopy/desktop-shared/lib/pull-request-search';
 import type {
   HomeBranchTargetsResponse,
-  LinearTicketSearchResult,
   PullRequestSummary,
   RepoSlug,
 } from '@canopy/desktop-shared/types';
@@ -69,7 +67,22 @@ import {
 } from '@/stores/homeComposerStore';
 import { useNavigationStore } from '@/stores/navigationStore';
 import { useWorkspaceContextStore } from '@/stores/workspaceContextStore';
-import { useLinearAvailability } from '@/hooks/useLinearStatus';
+import { useIssueTrackerAvailability } from '@/hooks/useIssueTrackerAvailability';
+import {
+  heldIssueTrackerLink,
+  isLinkIntoTrackers,
+  issueTrackerProviderOfLink,
+  openIssueTrackerSettings,
+  searchProjectIssueTrackers,
+} from '@/lib/issueTrackers';
+import { isJiraOffered } from '@/lib/offeredIssueTrackers';
+import { issueTrackerCopy } from '@canopy/ui-app/issue-trackers';
+import { IssueTrackerIcon } from '@canopy/ui-shared/icons';
+import {
+  issueTrackerSearchFailureMessage,
+  type IssueTrackerIssueLink,
+  type IssueTrackerIssueSummary,
+} from '@canopy/protocol/issue-trackers';
 import {
   GITHUB_CONNECTION_CHANGED_EVENT,
   subscribeToConnectionChange,
@@ -86,25 +99,15 @@ import {
   getBranchProvenanceBadge,
 } from '../worktree/branch-options';
 import { POSTHOG_REPLAY_MASK_CLASS } from '@canopy/desktop-instrumentation/posthog-replay-privacy';
-import {
-  openGitHubSettings,
-  openLinearSettings,
-} from '@/lib/navigation/settings-destinations';
+import { openGitHubSettings } from '@/lib/navigation/settings-destinations';
 
-/** The four tabs of the Create-from dropdown, in render order. */
 type HomeBranchTab = 'new' | 'prs' | 'branches' | 'issues';
 
-/** Lazy per-workspace fetch state for the PRs tab's open-PR list. */
 type PrFetchState =
   | { status: 'loading' }
   | { status: 'loaded'; pullRequests: PullRequestSummary[] }
   | { status: 'error'; message: string };
 
-/**
- * GitHub title-search fallback state for the PRs tab. Every non-idle state
- * carries the request identity it belongs to, so a render only shows results
- * that match the current repository, query, and GitHub connection.
- */
 type PrSearchState =
   | { status: 'idle' }
   | { status: 'searching'; requestKey: string }
@@ -115,24 +118,17 @@ type PrSearchState =
     }
   | { status: 'error'; requestKey: string; message: string };
 
-/** What the PRs tab renders for the title-search fallback. */
 type PrSearchView =
   | { status: 'idle' }
   | { status: 'searching' }
   | { status: 'loaded'; pullRequests: PullRequestSummary[] }
   | { status: 'error'; message: string };
 
-/** The title query derived from the search box, before eligibility checks. */
 type PrTitleQuery =
   | { kind: 'none' }
   | { kind: 'valid'; normalized: string; requestQuery: string }
   | { kind: 'invalid'; message: string };
 
-/**
- * One keyboard-navigable row in the active tab's flat option list. `key`
- * doubles as the `data-active`/`aria-activedescendant` identity; `onSelect`
- * is what Enter (or a click) commits.
- */
 interface PickerNavOption {
   key: string;
   onSelect: () => void;
@@ -165,43 +161,52 @@ const PICKER_TABS = [
   },
 ] as const;
 
-/** An existing worktree can switch to a PR, branch or issue, not a worktree. */
 const WORKTREE_PICKER_TABS = PICKER_TABS.filter((tab) => tab.id !== 'new');
 
-const LINEAR_SEARCH_DEBOUNCE_MS = 300;
-/** Debounce before the PRs tab searches GitHub for an unmatched title. */
+const ISSUE_SEARCH_DEBOUNCE_MS = 300;
 const PR_TITLE_SEARCH_DEBOUNCE_MS = 300;
-/** Shorter input stays a local filter; it never searches GitHub. */
 const PR_TITLE_SEARCH_MIN_INPUT_LENGTH = 2;
-/** GitHub returns at most this many title-search results. */
 const PR_TITLE_SEARCH_RESULT_LIMIT = 20;
 const PR_SEARCH_IDLE: PrSearchState = { status: 'idle' };
 
 const EMPTY_PULL_REQUESTS: readonly PullRequestSummary[] = [];
 
-/** Stable identity for a branch target, used to match active/selected rows.
- * PR / Linear-issue keys mirror `homeBranchTargetsEqual`'s identity fields
- * (PR by number, Linear issue by identifier). */
 function targetKey(target: HomeBranchTarget): string {
   if (target.kind === 'new-worktree') return 'new-worktree';
   if (target.kind === 'worktree') return `worktree:${target.worktreeId}`;
   if (target.kind === 'pr') return `pr:${target.number}`;
-  if (target.kind === 'linear-issue') {
-    return `linear-issue:${target.identifier}`;
+  if (target.kind === 'issue') {
+    return issueOptionKey(target);
   }
   return `branch:${target.isRemote ? 'remote' : 'local'}:${target.branchName}`;
 }
 
-/** The tab that owns a given selected target, used to restore the picker to
- * the right tab when it reopens. */
+function issueOptionKey(
+  issue: Pick<
+    IssueTrackerIssueSummary,
+    'providerId' | 'identifier' | 'branchName'
+  >,
+): string {
+  return `issue:${issue.providerId}:${issue.identifier}:${issue.branchName}`;
+}
+
+function issueBranchTarget(issue: IssueTrackerIssueSummary): HomeBranchTarget {
+  return {
+    kind: 'issue',
+    providerId: issue.providerId,
+    identifier: issue.identifier,
+    title: issue.title,
+    branchName: issue.branchName,
+  };
+}
+
 function tabForTarget(target: HomeBranchTarget): HomeBranchTab {
   if (target.kind === 'branch') return 'branches';
   if (target.kind === 'pr') return 'prs';
-  if (target.kind === 'linear-issue') return 'issues';
+  if (target.kind === 'issue') return 'issues';
   return 'new';
 }
 
-/** Case-insensitive PR filter over number, title, and author. */
 function prMatchesSearch(pr: PullRequestSummary, needle: string): boolean {
   if (!needle) return true;
   const lower = needle.toLowerCase();
@@ -212,12 +217,6 @@ function prMatchesSearch(pr: PullRequestSummary, needle: string): boolean {
   );
 }
 
-/**
- * The search box as a GitHub title query. Uses the host's normalization so
- * the picker never sends input the host would reject; over-long input is a
- * validation error rather than a silently truncated search. The request
- * carries the original input so the host applies the same policy itself.
- */
 function prTitleQueryFor(search: string): PrTitleQuery {
   const trimmed = search.trim();
   if (trimmed.length < PR_TITLE_SEARCH_MIN_INPUT_LENGTH) {
@@ -237,21 +236,9 @@ function prTitleQueryFor(search: string): PrTitleQuery {
     return { kind: 'none' };
   }
 }
-/** Local-only branch provenance tooltip. */
 const LOCAL_BRANCH_TOOLTIP = 'Local branch';
-/** Remote-only branch provenance tooltip. */
 const REMOTE_BRANCH_TOOLTIP = 'Remote branch';
 
-/**
- * Whether a loaded PR is the one a parsed reference points at. A bare `#n`/`n`
- * reference (no owner/repo) matches by number alone; a full
- * `github.com/{owner}/{repo}/pull/n` URL must also name that PR's own
- * repository (case-insensitive), so pasting a foreign-repo URL never silently
- * selects a same-numbered local PR. This keeps the list shortcut in step with
- * the resolver (`github-pr-resolver.ts`), which explicitly rejects cross-repo
- * references; a URL that fails this match falls through to the resolve row,
- * whose resolver then surfaces the proper cross-repo rejection.
- */
 function prMatchesReference(
   pr: PullRequestSummary,
   reference: ParsedPullRequestReference,
@@ -269,31 +256,10 @@ function prMatchesReference(
   );
 }
 
-/**
- * Create-from branch target picker for the Home composer. A Conductor-style
- * tabbed dropdown (New worktree · PRs · Branches · Issues) that replaced both
- * the old flat branch list and the standalone "Create from…" button
- * (ECW-8121 v2). The component name and `home-branch-picker*` testid family
- * are retained deliberately.
- *
- * - _New worktree:_ the pinned new-worktree option plus this workspace's
- *   existing worktrees; the shared search filters them.
- * - _PRs:_ the workspace repo's open pull requests, fetched lazily on first
- *   activation per workspace, with a paste-to-resolve row for a PR that isn't
- *   in the list.
- * - _Branches:_ the "Other branches" group (unused local/remote branches).
- * - _Issues:_ debounced Linear issue search; without a Linear key the tab
- *   stays enabled and shows a connect prompt that opens the Linear settings.
- *
- * The caller (`HomeSurface`) is responsible for not rendering this component
- * at all for cowork workspaces, since cowork has no worktrees or branch
- * concept.
- */
 export function HomeBranchPicker(): JSX.Element {
   return <BranchTargetPicker host={{ kind: 'home-draft' }} />;
 }
 
-/** The picker bound to an existing worktree, opened from its own control. */
 export interface WorktreeBranchTargetPickerProps {
   workspaceId: string;
   currentBranch: string;
@@ -301,17 +267,10 @@ export interface WorktreeBranchTargetPickerProps {
   onSelect: (target: HomeBranchTarget) => void;
   open: boolean;
   onOpenChange: (open: boolean) => void;
-  /** The control the menu opens from and returns focus to. */
   anchorRef: RefObject<HTMLElement | null>;
   'data-testid'?: string;
 }
 
-/**
- * The Create-from menu without its trigger, editing an existing worktree's
- * branch instead of the Home draft. It has no Worktrees tab and none of the
- * Home-only handoffs (cross-repository switching, the add-project offer and
- * staged tab requests).
- */
 export function WorktreeBranchTargetPicker(
   props: WorktreeBranchTargetPickerProps,
 ): JSX.Element {
@@ -354,6 +313,8 @@ function BranchTargetPicker({
       branchTargets: s.branchTargets,
       newWorktreeBaseTarget: s.newWorktreeBaseTarget,
       setBranchTarget: s.setBranchTarget,
+      workspaceSelectionExplicit: s.workspaceSelectionExplicit,
+      setPickedIssue: s.setPickedIssue,
       pendingCreateFromReference: s.pendingCreateFromReference,
       setPendingCreateFromReference: s.setPendingCreateFromReference,
       pendingBranchPickerRequest: s.pendingBranchPickerRequest,
@@ -381,14 +342,15 @@ function BranchTargetPicker({
   const setBranchTarget = worktreeHost
     ? worktreeHost.onSelect
     : homeDraft.setBranchTarget;
-  // Home-only handoffs; a worktree picker never reads or writes the draft.
   const pendingCreateFromReference = worktreeHost
     ? null
     : homeDraft.pendingCreateFromReference;
   const pendingBranchPickerRequest = worktreeHost
     ? null
     : homeDraft.pendingBranchPickerRequest;
-  const { setPendingCreateFromReference } = homeDraft;
+  const { setPendingCreateFromReference, setPickedIssue } = homeDraft;
+  const issueProjectId =
+    worktreeHost || homeDraft.workspaceSelectionExplicit ? workspaceId : null;
 
   const project = useMemo(
     () => projects.find((candidate) => candidate.id === workspaceId) ?? null,
@@ -403,24 +365,21 @@ function BranchTargetPicker({
     [project],
   );
 
-  // --- Linear availability. The hook re-reads the key when Settings writes
-  // one, which matters here because this picker stays mounted underneath the
-  // Settings overlay for the whole session. ---
-  const {
-    available: linearAvailable,
-    status: linearStatus,
-    tokenLoaded: linearTokenLoaded,
-    tokenPresent: linearTokenPresent,
-  } = useLinearAvailability();
-  // "Unavailable" and "still loading" must not be conflated when deciding a
-  // staged Issues landing: right after an onboarding Cowork→code retarget
-  // this picker mounts fresh with the request already staged, before the
-  // async token read/validation resolves. Settled = the token read finished
-  // and, when a token exists, its validation has produced a status.
-  const linearAvailabilitySettled =
-    linearTokenLoaded && (!linearTokenPresent || linearStatus !== null);
+  const issueTrackers = useIssueTrackerAvailability(issueProjectId);
+  const issuesAvailable = issueTrackers.available;
+  const trackerCount = issueTrackers.providers.length;
+  const issueAvailabilitySettled = issueTrackers.providers.every(
+    (entry) => entry.tokenLoaded && !entry.statusPending,
+  );
+  const issueCopyProviders = useMemo(
+    () =>
+      issueTrackers.connected.length > 0
+        ? issueTrackers.connected
+        : issueTrackers.providers.map((entry) => entry.provider),
+    [issueTrackers],
+  );
+  const issueCopy = issueTrackerCopy(issueCopyProviders);
 
-  // --- New worktree tab: existing worktrees, filtered by the search box. ---
   const filteredWorktrees = useMemo(() => {
     const needle = search.trim().toLowerCase();
     if (!needle) return allWorktrees;
@@ -429,7 +388,6 @@ function BranchTargetPicker({
     );
   }, [allWorktrees, search]);
 
-  // --- Branches tab: unused local/remote branches, filtered by search. ---
   const allOtherBranches = useMemo(() => {
     if (!branchTargets || branchTargets.supported === false) {
       return [];
@@ -443,32 +401,17 @@ function BranchTargetPicker({
     [allOtherBranches, search],
   );
 
-  // --- PRs tab: lazy per-workspace open-PR list. ---
   const [prCache, setPrCache] = useState<Record<string, PrFetchState>>({});
   const prFetchStartedRef = useRef<Set<string>>(new Set());
   const [prResolving, setPrResolving] = useState(false);
   const [prResolveError, setPrResolveError] = useState<string | null>(null);
-  // Records the cross-repo auto-switch scan's "no eligible workspace owns this
-  // foreign repo" outcome, keyed to the exact attempted reference so the render
-  // can distinguish scan-pending (`null` → keep the resolve row) from a settled
-  // no-match (→ show the "Add {owner}/{repo} as a project…" offer row instead
-  // of the dead-end resolve row). Cleared on search change / picker open.
   const [noWorkspaceMatch, setNoWorkspaceMatch] = useState<{
     attemptKey: string;
     owner: string;
     repo: string;
   } | null>(null);
-  // GitHub connectivity, resolved lazily the first time the PR list enters its
-  // error state (see the effect below) and cached for the open picker session.
-  // `null` = not yet checked; `false` = neither a PAT nor a signed-in gh CLI.
   const [githubConnected, setGithubConnected] = useState<boolean | null>(null);
 
-  // A PR list is fetched at most once per workspace per picker lifetime, and
-  // this picker outlives the Settings overlay. So a fetch that failed only
-  // because GitHub wasn't connected yet would stay failed for the rest of the
-  // session. Dropping the memo on a credential change — and bumping a nonce the
-  // fetch effect depends on, since none of its other inputs move — retries
-  // against the new auth.
   const [githubAuthNonce, setGithubAuthNonce] = useState(0);
   const githubAuthGenerationRef = useRef(0);
   const prListKey =
@@ -503,8 +446,6 @@ function BranchTargetPicker({
       ...prev,
       [targetListKey]: { status: 'loading' },
     }));
-    // Repository identity scopes each workspace's slot. Credential changes
-    // also invalidate outstanding writes before the fresh listing starts.
     void (async (): Promise<void> => {
       try {
         const response = await window.api.listPullRequests({
@@ -538,13 +479,6 @@ function BranchTargetPicker({
     [prState],
   );
   const parsedPrReference = parsePullRequestReference(search);
-  // A full `github.com/{owner}/{repo}/pull/n` URL (only a paste produces one)
-  // carries an explicit owner/repo — a bare `#n`/`n` reference does not, and
-  // never triggers the cross-repo auto-switch below. Both derived keys are
-  // stable primitives so the auto-switch effect only re-runs when the pasted
-  // repo/number actually changes: `pastedForeignRepoKey` is what a workspace's
-  // origin slug is matched against, `pastedAttemptKey` is the once-per-session
-  // dedup identity.
   const pastedForeignRepoKey =
     parsedPrReference &&
     parsedPrReference.owner !== undefined &&
@@ -555,9 +489,6 @@ function BranchTargetPicker({
     pastedForeignRepoKey !== null && parsedPrReference !== null
       ? `${pastedForeignRepoKey}/${parsedPrReference.number}`
       : null;
-  // Original-case owner/repo for the offer-row label (the key above is
-  // lowercased for slug matching). Primitive so the auto-switch effect can
-  // depend on them without re-running on every render.
   const pastedForeignOwner = parsedPrReference?.owner ?? null;
   const pastedForeignRepo = parsedPrReference?.repo ?? null;
   const filteredPrs = useMemo(() => {
@@ -572,33 +503,17 @@ function BranchTargetPicker({
     repoPath !== null &&
     parsedPrReference !== null &&
     !loadedPrs.some((pr) => prMatchesReference(pr, parsedPrReference));
-  // The resolve/offer rows (and any resolve error) are only rendered once the
-  // list fetch settles — in both the `loaded` and `error` states — so paste
-  // resolution stays reachable offline.
   const prListSettled =
     prState?.status === 'loaded' || prState?.status === 'error';
-  // The "Add {owner}/{repo} as a project…" offer row: a foreign-repo PR URL
-  // whose owner/repo the cross-repo scan matched to NO eligible workspace. It
-  // REPLACES the dead-end resolve row (whose resolver would only reject the
-  // cross-repo reference). Gated on the scan outcome being current with the
-  // pasted reference so a stale outcome never surfaces.
   const addWorkspaceOfferVisible =
     repoPath !== null &&
     prListSettled &&
     pastedAttemptKey !== null &&
     noWorkspaceMatch !== null &&
     noWorkspaceMatch.attemptKey === pastedAttemptKey;
-  // Keyboard nav mirrors this exactly: the row is excluded while loading (when
-  // it is not rendered), so `aria-activedescendant` never points at a missing
-  // id and Enter can never trigger an invisible resolve. The offer row wins
-  // over the resolve row so a foreign-repo paste never shows both.
   const prResolveRowVisible =
     showPrResolveRow && prListSettled && !addWorkspaceOfferVisible;
 
-  // --- PRs tab: GitHub title search when the loaded list has no match. The
-  // initial list holds only the most recently updated PRs, so an older PR is
-  // only findable by asking GitHub. References keep the resolve path above,
-  // and a local match never searches. ---
   const prTitleQuery = useMemo(() => prTitleQueryFor(search), [search]);
   const prSearchContextEligible =
     isOpen &&
@@ -608,9 +523,6 @@ function BranchTargetPicker({
     prState?.status === 'loaded' &&
     parsedPrReference === null &&
     filteredPrs.length === 0;
-  // The request identity: any change in it — query, repository, workspace,
-  // GitHub connection — makes earlier results and errors obsolete. Closing the
-  // picker or leaving the tab drops eligibility, so a reopen searches afresh.
   const prSearchRequest =
     prSearchContextEligible &&
     repoPath !== null &&
@@ -667,16 +579,12 @@ function BranchTargetPicker({
         }
       })();
     }, PR_TITLE_SEARCH_DEBOUNCE_MS);
-    // Discards a late response; an already-issued request still completes.
     return (): void => {
       prSearchSeqRef.current += 1;
       window.clearTimeout(timer);
     };
   }, [prSearchKey, prSearchRepoPath, prSearchQuery]);
 
-  // Derived from the current request identity, so the render never shows a
-  // previous query's results, and eligible input shows the loading state from
-  // the first keystroke rather than flashing the empty state.
   const prSearchView = useMemo((): PrSearchView => {
     if (prSearchContextEligible && prTitleQuery.kind === 'invalid') {
       return { status: 'error', message: prTitleQuery.message };
@@ -686,9 +594,6 @@ function BranchTargetPicker({
       return { status: 'searching' };
     }
     if (prSearch.status === 'loaded') {
-      // Drop rows already visible locally and duplicates within the response.
-      // A result present only in the unfiltered list stays: GitHub's title
-      // match can find a loaded PR the local substring filter missed.
       const seen = new Set(filteredPrs.map((pr) => pr.number));
       const pullRequests: PullRequestSummary[] = [];
       for (const pr of prSearch.pullRequests) {
@@ -715,12 +620,6 @@ function BranchTargetPicker({
       ? prSearchView.pullRequests
       : EMPTY_PULL_REQUESTS;
 
-  // When the PR list fetch fails for an unauthenticated user on a private repo
-  // the raw error is unhelpful ("Not Found"). Resolve GitHub connectivity
-  // lazily — only once an error state actually needs rendering — and swap in a
-  // connect prompt when NEITHER a PAT nor a signed-in gh CLI is present. The
-  // check is cached for the open picker session (reset on each reopen) so a
-  // late/failed source never flips the row after the fact.
   useEffect(() => {
     if (
       !isOpen ||
@@ -742,41 +641,16 @@ function BranchTargetPicker({
     };
   }, [isOpen, activeTab, prState?.status, githubConnected]);
 
-  // The connect prompt replaces the raw PR error only once both sources are
-  // confirmed absent; a still-pending (`null`) or connected check keeps today's
-  // raw error rendering. Kept in lockstep with the render below and the nav
-  // model so `aria-activedescendant` never points at a missing row.
-  // Gated on repoPath like the resolve row, so the nav model and the render
-  // can never disagree about this row in any state.
   const prConnectRowVisible =
     repoPath !== null &&
     prState?.status === 'error' &&
     githubConnected === false;
 
-  // --- Cross-repo auto-switch: a pasted PR URL that belongs to another repo.
-  // A full `github.com/{owner}/{repo}/pull/n` URL names a specific repository.
-  // When it does NOT match the current workspace's origin slug (a repo with no
-  // GitHub remote reports a null slug, which counts as a mismatch), scan the
-  // OTHER eligible workspaces for one whose origin slug matches and switch the
-  // composer to it. That workspace's per-workspace PR fetch then loads its list,
-  // where `prMatchesReference` selects the pasted URL. When no eligible
-  // workspace matches, the scan records `noWorkspaceMatch` so the render swaps
-  // the dead-end resolve row for the "Add {owner}/{repo} as a project…" offer
-  // row. Attempted at most once per distinct pasted owner/repo/number per
-  // open session (`switchAttemptKeyRef`, cleared on each reopen), and a late
-  // lookup never switches if the search changed or the picker closed meanwhile
-  // (the `cancelled` guard — `pastedAttemptKey`/`isOpen` are effect deps, so any
-  // such change tears down the in-flight run first).
   const switchAttemptKeyRef = useRef<string | null>(null);
-  // The composite key argument capture for the two-phase resume handoff: the
-  // workspace active when the offer row was clicked (so the resume effect can
-  // wait until the composer switches OFF it to the newly created workspace),
-  // and the reference to apply on the next picker open.
   const createFromResumeOriginRef = useRef<string | null>(null);
   const pendingResumeReferenceRef = useRef<string | null>(null);
   useEffect(() => {
     if (
-      // Switching workspaces retargets the Home draft, never a worktree.
       worktreeHost !== null ||
       !isOpen ||
       pastedAttemptKey === null ||
@@ -795,8 +669,6 @@ function BranchTargetPicker({
         `${slug.owner.toLowerCase()}/${slug.repo.toLowerCase()}` ===
           pastedForeignRepoKey;
 
-      // The current workspace already owns this repo — its own PR list resolves
-      // the URL — so there is nothing to switch to.
       let currentSlug: RepoSlug | null = null;
       if (repoPath) {
         try {
@@ -827,7 +699,6 @@ function BranchTargetPicker({
                 }),
               };
             } catch {
-              // A per-workspace slug lookup failure simply counts as no-match.
               return { id: candidate.id, slug: null };
             }
           },
@@ -837,9 +708,6 @@ function BranchTargetPicker({
 
       const match = resolved.find((entry) => slugMatchesReference(entry.slug));
       if (!match) {
-        // No eligible workspace owns this foreign repo — record the outcome so
-        // the render swaps the dead-end resolve row for the "Add {owner}/{repo}
-        // as a workspace…" offer row.
         if (pastedForeignOwner !== null && pastedForeignRepo !== null) {
           setNoWorkspaceMatch({
             attemptKey,
@@ -850,9 +718,6 @@ function BranchTargetPicker({
         return;
       }
 
-      // Keep the picker open, the search text, and the PRs tab active — only the
-      // active workspace changes, so the workspace pill updates and the new
-      // list resolves the pasted URL.
       useHomeComposerStore.getState().selectWorkspace(match.id);
       setActiveTab('prs');
       setActiveIndex(0);
@@ -873,43 +738,74 @@ function BranchTargetPicker({
     projects,
   ]);
 
-  // --- Issues tab: debounced Linear issue search. ---
-  const [linearResults, setLinearResults] = useState<
-    LinearTicketSearchResult[]
-  >([]);
-  const [linearSearching, setLinearSearching] = useState(false);
-  const linearSeqRef = useRef(0);
+  const [issueResults, setIssueResults] = useState<IssueTrackerIssueSummary[]>(
+    [],
+  );
+  const [issueFailure, setIssueFailure] = useState<string | null>(null);
+  const [issueSearching, setIssueSearching] = useState(false);
+  const [pastedIssueLink, setPastedIssueLink] =
+    useState<IssueTrackerIssueLink | null>(null);
+  const linkedProviderId = issueTrackerProviderOfLink(
+    pastedIssueLink,
+    search.trim(),
+  );
+  const issuesSearchable =
+    issuesAvailable ||
+    issueTrackers.openable.some((tracker) => tracker.id === linkedProviderId);
+  const issueSeqRef = useRef(0);
   useEffect(() => {
-    if (!isOpen || activeTab !== 'issues' || !linearAvailable) {
+    if (!isOpen || activeTab !== 'issues' || !issuesSearchable) {
       return;
     }
     const trimmed = search.trim();
     if (trimmed.length === 0) {
-      linearSeqRef.current += 1;
-      setLinearSearching(false);
-      setLinearResults([]);
+      issueSeqRef.current += 1;
+      setIssueSearching(false);
+      setIssueFailure(null);
+      setIssueResults([]);
       return;
     }
-    const seq = ++linearSeqRef.current;
-    setLinearSearching(true);
+    const seq = ++issueSeqRef.current;
+    setIssueSearching(true);
     const timer = window.setTimeout(() => {
       void (async (): Promise<void> => {
-        let results: LinearTicketSearchResult[] = [];
+        let results: IssueTrackerIssueSummary[] = [];
+        let failure: string | null = null;
         try {
-          results = await window.api.searchLinearIssues(trimmed);
+          const response = await searchProjectIssueTrackers(trimmed, {
+            projectId: issueProjectId,
+            providerId: linkedProviderId,
+            trackerCount,
+          });
+          results = response.issues;
+          if (isJiraOffered())
+            failure =
+              response.failures.map(issueTrackerSearchFailureMessage)[0] ??
+              null;
         } catch {
           results = [];
+          if (isJiraOffered()) failure = issueCopy.searchUnavailable;
         }
-        if (linearSeqRef.current !== seq) return;
-        setLinearResults(results);
-        setLinearSearching(false);
+        if (issueSeqRef.current !== seq) return;
+        setIssueFailure(failure);
+        setIssueResults(results);
+        setIssueSearching(false);
       })();
-    }, LINEAR_SEARCH_DEBOUNCE_MS);
+    }, ISSUE_SEARCH_DEBOUNCE_MS);
     return (): void => {
-      linearSeqRef.current += 1;
+      issueSeqRef.current += 1;
       window.clearTimeout(timer);
     };
-  }, [isOpen, activeTab, linearAvailable, search]);
+  }, [
+    isOpen,
+    activeTab,
+    issuesSearchable,
+    search,
+    issueProjectId,
+    linkedProviderId,
+    trackerCount,
+    issueCopy.searchUnavailable,
+  ]);
 
   const returnFocusRef = worktreeHost?.anchorRef ?? buttonRef;
   const closePicker = useCallback((): void => {
@@ -925,7 +821,14 @@ function BranchTargetPicker({
     [setBranchTarget, closePicker],
   );
 
-  // Shared by loaded and GitHub-searched PR rows, for mouse and keyboard.
+  const commitIssue = useCallback(
+    (issue: IssueTrackerIssueSummary): void => {
+      commitTarget(issueBranchTarget(issue));
+      if (!worktreeHost) setPickedIssue(issue);
+    },
+    [commitTarget, setPickedIssue, worktreeHost],
+  );
+
   const commitPullRequest = useCallback(
     (pr: PullRequestSummary): void => {
       commitTarget({
@@ -939,20 +842,23 @@ function BranchTargetPicker({
     [commitTarget],
   );
 
-  // The GitHub and Linear "connect" rows: send the user to that Settings
-  // page and close the picker so focus returns to the trigger.
   const openGitHubConnectSettings = useCallback((): void => {
     openGitHubSettings();
     closePicker();
   }, [closePicker]);
-  const openLinearConnectSettings = useCallback((): void => {
-    openLinearSettings();
-    closePicker();
-  }, [closePicker]);
+  const issueConnectOptions = useMemo(
+    () =>
+      issueCopyProviders.map((provider, index) => ({
+        key: index === 0 ? 'issues-connect' : `issues-connect-${provider.id}`,
+        provider,
+        onSelect: (): void => {
+          openIssueTrackerSettings(provider.id);
+          closePicker();
+        },
+      })),
+    [closePicker, issueCopyProviders],
+  );
 
-  // Bumped when the picker closes, unmounts or edits another target, so a PR
-  // lookup that finishes after that never selects: a late worktree pick
-  // would check out over the user's newer choice.
   const pickerSessionRef = useRef(0);
   useEffect((): void => {
     if (!isOpen) pickerSessionRef.current += 1;
@@ -989,9 +895,6 @@ function BranchTargetPicker({
     }
   }, [repoPath, search, commitTarget]);
 
-  // Personal repository projects must start in Personal scope. Switch before
-  // opening the prefilled dialog so organization mode never renders or creates
-  // a Personal draft (CAN-3453).
   const handleOfferAddWorkspace = useCallback((): void => {
     if (!noWorkspaceMatch) return;
     const openPersonalCloneDialog = (): void => {
@@ -1022,12 +925,6 @@ function BranchTargetPicker({
     closePicker,
   ]);
 
-  // Resume handoff: once the Add Workspace modal reports a created workspace,
-  // the host selects it in the composer (switching `workspaceId`). Only then —
-  // when the active workspace differs from the one the offer row was triggered
-  // from — do we consume the stashed reference: reopen the picker, which the
-  // open-time effect below re-seeds onto the PRs tab with the reference in the
-  // search box so the new workspace's PR list surfaces the matching row.
   useEffect(() => {
     if (!pendingCreateFromReference) return;
     if (createFromResumeOriginRef.current === workspaceId) return;
@@ -1042,35 +939,21 @@ function BranchTargetPicker({
     setIsOpen,
   ]);
 
-  // One-shot "open on this tab" request (the onboarding suggestions module's
-  // A staged Issues-tab request seeds and briefly highlights that tab. When
-  // the picker is already open, it switches in place.
   const pendingTabRequestRef = useRef<HomeBranchTab | null>(null);
   const pendingGrantRef = useRef<HomeBranchTab | null>(null);
   const [highlightedTab, setHighlightedTab] = useState<HomeBranchTab | null>(
     null,
   );
 
-  /**
-   * Lands a staged tab request. When Linear availability has settled this is
-   * the grant decision itself: an Issues request falls back to 'new' when
-   * Linear is unavailable, and only a GRANTED Issues landing highlights it.
-   * While availability is still
-   * loading, the requested tab is shown optimistically (the request only
-   * fires from connected states, so this is the expected outcome) and the
-   * grant is deferred to the settle effect below — deciding immediately
-   * would conflate "loading" with "disconnected" and bounce the user's
-   * first click to the New tab.
-   */
   const landStagedTab = (requestedTab: HomeBranchTab): void => {
-    if (requestedTab === 'issues' && !linearAvailabilitySettled) {
+    if (requestedTab === 'issues' && !issueAvailabilitySettled) {
       setActiveTab(requestedTab);
       setActiveIndex(0);
       pendingGrantRef.current = requestedTab;
       return;
     }
     const grantedTab =
-      requestedTab === 'issues' && !linearAvailable ? 'new' : requestedTab;
+      requestedTab === 'issues' && !issuesAvailable ? 'new' : requestedTab;
     setActiveTab(grantedTab);
     setActiveIndex(0);
     setHighlightedTab(grantedTab === requestedTab ? requestedTab : null);
@@ -1086,33 +969,26 @@ function BranchTargetPicker({
     }
     pendingTabRequestRef.current = requestedTab;
     setIsOpen(true);
-    // isOpen is deliberately not a dependency: only a new request nonce may
-    // trigger this consumption, never an unrelated open/close.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [pendingBranchPickerRequest]);
 
-  // Resolves a deferred grant once availability settles: highlight
-  // for a genuine Issues landing, or the same fall-back-to-'new' an
-  // immediately-settled unavailable decision would have made. The grant is
-  // abandoned if the picker closed or the user moved to
-  // another tab before availability settled.
   useEffect(() => {
     if (pendingGrantRef.current === null) return;
     if (!isOpen) {
       pendingGrantRef.current = null;
       return;
     }
-    if (!linearAvailabilitySettled) return;
+    if (!issueAvailabilitySettled) return;
     const requested = pendingGrantRef.current;
     pendingGrantRef.current = null;
     if (requested !== 'issues' || activeTab !== 'issues') return;
-    if (linearAvailable) {
+    if (issuesAvailable) {
       setHighlightedTab('issues');
     } else {
       setActiveTab('new');
       setActiveIndex(0);
     }
-  }, [linearAvailabilitySettled, linearAvailable, activeTab, isOpen]);
+  }, [issueAvailabilitySettled, issuesAvailable, activeTab, isOpen]);
 
   useEffect(() => {
     if (highlightedTab === null) return;
@@ -1120,12 +996,6 @@ function BranchTargetPicker({
     return (): void => window.clearTimeout(timer);
   }, [highlightedTab]);
 
-  /**
-   * The active tab's rendered rows flattened into one keyboard-navigation
-   * order. Disabled rows (fork PRs) are excluded so arrowing only ever lands
-   * on something selectable; the Linear/GitHub "connect" rows participate like
-   * any other row exactly when they are rendered.
-   */
   const navOptions = useMemo((): PickerNavOption[] => {
     if (activeTab === 'new') {
       return [
@@ -1133,38 +1003,31 @@ function BranchTargetPicker({
           key: 'new-worktree',
           onSelect: (): void => commitTarget({ kind: 'new-worktree' }),
         },
-        ...filteredWorktrees.map(
-          (worktree): PickerNavOption => ({
-            key: `worktree:${worktree.uuid}`,
-            onSelect: (): void =>
-              commitTarget({ kind: 'worktree', worktreeId: worktree.uuid }),
-          }),
-        ),
+        ...filteredWorktrees.map((worktree): PickerNavOption => ({
+          key: `worktree:${worktree.uuid}`,
+          onSelect: (): void =>
+            commitTarget({ kind: 'worktree', worktreeId: worktree.uuid }),
+        })),
       ];
     }
     if (activeTab === 'branches') {
-      return otherBranches.map(
-        (branch): PickerNavOption => ({
-          key: `branch:${branch.isRemote ? 'remote' : 'local'}:${branch.name}`,
-          onSelect: (): void =>
-            commitTarget({
-              kind: 'branch',
-              branchName: branch.name,
-              isRemote: branch.isRemote,
-            }),
-        }),
-      );
+      return otherBranches.map((branch): PickerNavOption => ({
+        key: `branch:${branch.isRemote ? 'remote' : 'local'}:${branch.name}`,
+        onSelect: (): void =>
+          commitTarget({
+            kind: 'branch',
+            branchName: branch.name,
+            isRemote: branch.isRemote,
+          }),
+      }));
     }
     if (activeTab === 'prs') {
-      // Local rows first, then the GitHub search rows, matching the render.
       const options: PickerNavOption[] = [...filteredPrs, ...prSearchResults]
         .filter((pr) => !pr.isCrossRepo)
-        .map(
-          (pr): PickerNavOption => ({
-            key: `pr:${pr.number}`,
-            onSelect: (): void => commitPullRequest(pr),
-          }),
-        );
+        .map((pr): PickerNavOption => ({
+          key: `pr:${pr.number}`,
+          onSelect: (): void => commitPullRequest(pr),
+        }));
       if (prConnectRowVisible) {
         options.push({
           key: 'pr-connect',
@@ -1185,21 +1048,16 @@ function BranchTargetPicker({
       }
       return options;
     }
-    if (!linearAvailable) {
-      return [{ key: 'issues-connect', onSelect: openLinearConnectSettings }];
+    if (!issuesSearchable) {
+      return issueConnectOptions.map(({ key, onSelect }) => ({
+        key,
+        onSelect,
+      }));
     }
-    return linearResults.map(
-      (ticket): PickerNavOption => ({
-        key: `linear-issue:${ticket.identifier}`,
-        onSelect: (): void =>
-          commitTarget({
-            kind: 'linear-issue',
-            identifier: ticket.identifier,
-            title: ticket.title,
-            branchName: ticket.branchName,
-          }),
-      }),
-    );
+    return issueResults.map((issue): PickerNavOption => ({
+      key: issueOptionKey(issue),
+      onSelect: (): void => commitIssue(issue),
+    }));
   }, [
     activeTab,
     filteredWorktrees,
@@ -1209,12 +1067,13 @@ function BranchTargetPicker({
     prConnectRowVisible,
     prResolveRowVisible,
     addWorkspaceOfferVisible,
-    linearAvailable,
-    linearResults,
+    issuesSearchable,
+    issueResults,
     commitTarget,
+    commitIssue,
     commitPullRequest,
     openGitHubConnectSettings,
-    openLinearConnectSettings,
+    issueConnectOptions,
     handleResolvePr,
     handleOfferAddWorkspace,
   ]);
@@ -1232,51 +1091,41 @@ function BranchTargetPicker({
     if (index !== undefined) setActiveIndex(index);
   }
 
-  // Clear the previous query, restore the tab + active row for the current
-  // target, and focus the search input each time the picker expands.
   useEffect(() => {
     if (!isOpen) return;
     setPrResolveError(null);
     setGithubConnected(null);
-    // Each open session gets a fresh cross-repo auto-switch budget and a clean
-    // no-match/offer outcome.
     switchAttemptKeyRef.current = null;
     setNoWorkspaceMatch(null);
 
-    // Resume handoff: a pending create-from reference re-seeds the picker onto
-    // the PRs tab with the reference in the search box (the newly created
-    // workspace's PR fetch then surfaces the matching row). Takes precedence
-    // over the normal cleared-search / restore-selected-row open behavior.
     const resumeReference = pendingResumeReferenceRef.current;
     pendingResumeReferenceRef.current = null;
     if (resumeReference) {
       setSearch(resumeReference);
+      setPastedIssueLink(null);
       setActiveTab('prs');
       setActiveIndex(0);
       searchRef.current?.focus();
       return;
     }
 
-    // A staged tab request (onboarding "Try it") wins over the normal
-    // restore-selected-row open behavior. Grant/fallback/latch semantics —
-    // including the deferred decision while availability is still loading —
-    // live in `landStagedTab`.
     const requestedTab = pendingTabRequestRef.current;
     pendingTabRequestRef.current = null;
     if (requestedTab) {
       setSearch('');
+      setPastedIssueLink(null);
       landStagedTab(requestedTab);
       searchRef.current?.focus();
       return;
     }
 
     setSearch('');
+    setPastedIssueLink(null);
     const targetTab = tabForTarget(branchTarget);
     const nextTab =
-      targetTab === 'issues' && !linearAvailable ? fallbackTab : targetTab;
+      targetTab === 'issues' && !issuesAvailable ? fallbackTab : targetTab;
     setActiveTab(nextTab);
 
-    // Index within the tab's UNFILTERED option list (search was just cleared).
     const selectedKey = targetKey(branchTarget);
     const keys =
       nextTab === 'new'
@@ -1289,13 +1138,8 @@ function BranchTargetPicker({
             ? loadedPrs
                 .filter((pr) => !pr.isCrossRepo)
                 .map((pr) => `pr:${pr.number}`)
-            : linearResults.map(
-                (ticket) => `linear-issue:${ticket.identifier}`,
-              );
+            : issueResults.map(issueOptionKey);
     const restoredIndex = keys.findIndex((key) => key === selectedKey);
-    // Target the restored row — see `usePickerActiveScrollIntent`: this effect
-    // shares a passive flush with the scroll effect below, which first runs
-    // against the stale active key.
     markActiveOptionScrollIntent(
       restoredIndex >= 0 ? keys[restoredIndex] : undefined,
     );
@@ -1304,33 +1148,20 @@ function BranchTargetPicker({
     // eslint-disable-next-line react-hooks/exhaustive-deps -- open-time snapshot only
   }, [isOpen, markActiveOptionScrollIntent]);
 
-  // Keep the active row visible as the user arrows past the scroll edges.
   useEffect(() => {
     if (!isOpen || !activeKey) return;
     if (!consumeActiveOptionScrollIntent(activeKey)) return;
     scrollPickerOptionIntoView(listRef.current, activeKey, 'data-option-key');
   }, [isOpen, activeKey, consumeActiveOptionScrollIntent]);
 
-  // Auto-detect on change (never effect-driven): only an UNAMBIGUOUS PR
-  // reference — a full GitHub PR URL, or an explicit `#123` — jumps to the
-  // PRs tab. A Linear identifier/URL jumps to Issues even without a Linear
-  // key — landing on the connect prompt is the desired guidance. A bare
-  // number (no `#`, no URL) never switches tabs: the search box doubles as
-  // each tab's filter box, so a bare number is left as filter text — it
-  // could be a Linear ticket number typed on the Issues tab, or digits used
-  // to filter branches/worktrees — and on the PRs tab it still
-  // exact-number-filters via `prMatchesReference`. Plain text never switches
-  // tabs. Manual tab clicks always stick because nothing re-detects on
-  // click.
   function handleSearchChange(value: string): void {
     const { detected, referenceQuery } = resolveCreateFromReferenceInput(
       value,
-      linearAvailable,
+      issuesAvailable || isLinkIntoTrackers(value, issueTrackers.openable),
     );
     setSearch(referenceQuery);
+    setPastedIssueLink((held) => heldIssueTrackerLink(held, value));
     setActiveIndex(0);
-    // Any search edit invalidates a prior cross-repo scan outcome; the effect
-    // re-runs for the new reference and re-populates it if still a no-match.
     setNoWorkspaceMatch(null);
     if (!detected) return;
     if (detected.mode === 'pr') {
@@ -1342,7 +1173,7 @@ function BranchTargetPicker({
       if (isUnambiguousPrReference) {
         setActiveTab('prs');
       }
-    } else if (detected.mode === 'linear') {
+    } else if (detected.mode === 'issue') {
       setActiveTab('issues');
     }
   }
@@ -1377,38 +1208,30 @@ function BranchTargetPicker({
 
   function selectedLabel(): string {
     if (branchTarget.kind === 'new-worktree') {
-      // Default label names the default target; a selected target replaces
-      // it with the selection.
       return 'New worktree';
     }
     if (branchTarget.kind === 'worktree') {
-      // Always resolve against the unfiltered list — the trigger label must
-      // keep showing the selected worktree while the search narrows the list.
       return selectedWorktreeName;
     }
     if (branchTarget.kind === 'pr') {
       return `PR #${branchTarget.number}`;
     }
-    if (branchTarget.kind === 'linear-issue') {
+    if (branchTarget.kind === 'issue') {
       return branchTarget.identifier;
     }
     return branchTarget.branchName;
   }
 
-  // Trigger glyph: WorktreeIcon (arrow-split-right) for new/existing
-  // worktrees, BranchIcon for branches, PR / Linear for those sources.
-  const triggerIconKind: 'worktree' | 'branch' | 'pr' | 'linear' =
+  const triggerIconKind: 'worktree' | 'branch' | 'pr' | 'issue' =
     branchTarget.kind === 'pr'
       ? 'pr'
-      : branchTarget.kind === 'linear-issue'
-        ? 'linear'
+      : branchTarget.kind === 'issue'
+        ? 'issue'
         : branchTarget.kind === 'new-worktree' ||
             branchTarget.kind === 'worktree'
           ? 'worktree'
           : 'branch';
   const triggerLabel = selectedLabel();
-  // CAN-6016: a verified unborn source branch cannot start a new worktree
-  // from HEAD. Absent state is unknown and shows nothing; the label stays.
   const sourceHeadUnborn = !worktreeHost && branchTargets?.headUnborn === true;
   const newWorktreeNeedsCommit =
     sourceHeadUnborn &&
@@ -1454,7 +1277,7 @@ function BranchTargetPicker({
       : activeTab === 'branches'
         ? 'Search branches…'
         : activeTab === 'issues'
-          ? 'Search Linear issues…'
+          ? issueCopy.issuesPlaceholder
           : 'Search worktrees…';
 
   const menu = (
@@ -1699,10 +1522,6 @@ function BranchTargetPicker({
                     )}
                 </>
               )}
-              {/* A foreign-repo PR URL that no eligible workspace owns:
-                  offer to add that repo as a project instead of the
-                  dead-end resolve row. Replaces `-pr-resolve` in this state
-                  (both are gated on the list fetch settling). */}
               {addWorkspaceOfferVisible && noWorkspaceMatch && (
                 <PickerOption
                   role="option"
@@ -1727,8 +1546,6 @@ function BranchTargetPicker({
                   <PickerOptionCheck selected={false} />
                 </PickerOption>
               )}
-              {/* Rendered outside the `loaded`-only block so paste
-                  resolution stays reachable in the fetch-error state too. */}
               {prResolveRowVisible && (
                 <PickerOption
                   role="option"
@@ -1850,90 +1667,105 @@ function BranchTargetPicker({
 
           {activeTab === 'issues' && (
             <>
-              {!linearAvailable && (
+              {!issuesSearchable && (
                 <>
-                  <PickerState>Linear tasks require an API key.</PickerState>
-                  <PickerOption
-                    role="option"
-                    id="home-branch-picker-option-issues-connect"
-                    aria-selected={false}
-                    tabIndex={-1}
-                    onClick={openLinearConnectSettings}
-                    onMouseEnter={() => setActiveKey('issues-connect')}
-                    data-option-key="issues-connect"
-                    data-testid="home-branch-picker-issues-connect"
-                    active={activeKey === 'issues-connect'}
-                    tone="accent"
-                  >
-                    <PickerOptionLeading>
-                      <LinearIcon size="md" />
-                    </PickerOptionLeading>
-                    <PickerOptionContent>
-                      <PickerOptionLabel>Connect Linear</PickerOptionLabel>
-                    </PickerOptionContent>
-                    <PickerOptionCheck selected={false} />
-                  </PickerOption>
+                  <PickerState>
+                    {issueTrackers.needsConnection
+                      ? issueCopy.connectReason
+                      : issueCopy.requiresKey}
+                  </PickerState>
+                  {issueConnectOptions.map(({ key, provider, onSelect }) => (
+                    <PickerOption
+                      key={key}
+                      role="option"
+                      id={`home-branch-picker-option-${key}`}
+                      aria-selected={false}
+                      tabIndex={-1}
+                      onClick={onSelect}
+                      onMouseEnter={() => setActiveKey(key)}
+                      data-option-key={key}
+                      data-testid={`home-branch-picker-${key}`}
+                      active={activeKey === key}
+                      tone="accent"
+                    >
+                      <PickerOptionLeading>
+                        <IssueTrackerIcon providerId={provider.id} size="md" />
+                      </PickerOptionLeading>
+                      <PickerOptionContent>
+                        <PickerOptionLabel>
+                          {`Connect ${provider.label}`}
+                        </PickerOptionLabel>
+                      </PickerOptionContent>
+                      <PickerOptionCheck selected={false} />
+                    </PickerOption>
+                  ))}
                 </>
               )}
-              {linearAvailable && linearSearching && (
+              {issuesSearchable && issueSearching && (
                 <PickerState data-testid="home-branch-picker-issue-loading">
-                  Searching Linear…
+                  {issueCopy.searching}…
                 </PickerState>
               )}
-              {linearAvailable &&
-                !linearSearching &&
+              {issuesSearchable &&
+                !issueSearching &&
                 search.trim().length === 0 && (
-                  <PickerState>Search Linear by id or title…</PickerState>
+                  <PickerState>{issueCopy.searchPlaceholder}</PickerState>
                 )}
-              {linearAvailable &&
-                !linearSearching &&
+              {issuesSearchable &&
+                !issueSearching &&
                 search.trim().length > 0 &&
-                linearResults.length === 0 && (
+                issueResults.length === 0 && (
                   <PickerState data-testid="home-branch-picker-issue-empty">
-                    No matching tickets
+                    {issueFailure ?? issueCopy.noMatches}
                   </PickerState>
                 )}
-              {linearAvailable &&
-                linearResults.map((ticket) => {
+              {issuesSearchable &&
+                !issueSearching &&
+                issueResults.length > 0 &&
+                issueFailure !== null && (
+                  <PickerState data-testid="home-branch-picker-issue-unanswered">
+                    {issueFailure}
+                  </PickerState>
+                )}
+              {issuesSearchable &&
+                issueResults.map((issue) => {
                   const isSelected =
-                    branchTarget.kind === 'linear-issue' &&
-                    branchTarget.identifier === ticket.identifier;
-                  const key = `linear-issue:${ticket.identifier}`;
+                    branchTarget.kind === 'issue' &&
+                    branchTarget.providerId === issue.providerId &&
+                    branchTarget.identifier === issue.identifier &&
+                    branchTarget.branchName === issue.branchName;
+                  const key = issueOptionKey(issue);
                   return (
                     <PickerOption
-                      key={ticket.id}
+                      key={`${issue.providerId}:${issue.id}`}
                       role="option"
                       id={`home-branch-picker-option-${key}`}
                       aria-selected={isSelected}
                       tabIndex={-1}
-                      onClick={() =>
-                        commitTarget({
-                          kind: 'linear-issue',
-                          identifier: ticket.identifier,
-                          title: ticket.title,
-                          branchName: ticket.branchName,
-                        })
-                      }
+                      onClick={() => commitIssue(issue)}
                       onMouseEnter={() => setActiveKey(key)}
                       data-option-key={key}
-                      data-testid={`home-branch-picker-issue-${ticket.identifier}`}
+                      data-testid={`home-branch-picker-issue-${issue.identifier}`}
                       active={activeKey === key}
                       selected={isSelected}
                     >
                       <PickerOptionLeading>
-                        <LinearIcon size="md" />
+                        <IssueTrackerIcon
+                          providerId={issue.providerId}
+                          size="md"
+                        />
                       </PickerOptionLeading>
                       <PickerOptionContent>
                         <PickerOptionLabel>
                           <WordBoundaryTruncatedText
-                            text={ticket.title}
+                            text={issue.title}
                             hoverTitle
                             data-testid="home-branch-picker-issue-title"
                             className="block"
                           />
                         </PickerOptionLabel>
                         <PickerOptionDescription>
-                          {ticket.identifier}
+                          {issue.identifier}
                         </PickerOptionDescription>
                       </PickerOptionContent>
                       <PickerOptionCheck selected={isSelected} />
@@ -1970,14 +1802,21 @@ function BranchTargetPicker({
         <span className="flex min-w-0 items-center gap-2">
           <span
             data-testid="home-branch-picker-source-icons"
-            data-icon={triggerIconKind}
+            data-icon={
+              branchTarget.kind === 'issue'
+                ? branchTarget.providerId
+                : triggerIconKind
+            }
             className="flex items-center justify-center fg-tertiary"
             aria-hidden="true"
           >
             {triggerIconKind === 'pr' ? (
               <GitPullRequestIcon size="sm" />
-            ) : triggerIconKind === 'linear' ? (
-              <LinearIcon size="md" />
+            ) : branchTarget.kind === 'issue' ? (
+              <IssueTrackerIcon
+                providerId={branchTarget.providerId}
+                size="md"
+              />
             ) : triggerIconKind === 'worktree' ? (
               <WorktreeIcon size="sm" />
             ) : (

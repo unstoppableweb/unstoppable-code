@@ -1,7 +1,3 @@
-// Browser Lab interaction case `scroll` (CAN-1570): a long page, a nested scroll
-// container, a virtualized list, infinite scroll, a sticky header covering a
-// target, and an off-screen button.
-
 const ENTRY_PATH = '/browser-lab/scroll';
 
 const SCROLL_STYLES = `

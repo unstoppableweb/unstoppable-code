@@ -1,30 +1,11 @@
 import { z } from 'zod';
 
-/**
- * The shared entry's panel layout (CAN-10565, docs/live-share.md): what the
- * owner's main window shows, published while someone views the share, so a
- * viewer can follow it. Two shapes:
- *
- * - The owner's layout, in owner-local terms (host paths and URLs as the
- *   owner's window holds them). It never leaves the owner's computer: the
- *   owner's window sends it to core, which keeps only what live share serves.
- * - The viewer's layout, what a viewer receives: chats, saved files as a
- *   content root plus a relative path, the file explorer and the followed
- *   browser. No titles and no host paths cross.
- *
- * Both are bounded so one publish stays small: at most
- * {@link LIVE_SHARE_LAYOUT_MAX_TABS} tabs, {@link LIVE_SHARE_LAYOUT_MAX_DEPTH}
- * levels of splits and {@link LIVE_SHARE_LAYOUT_MAX_NODES} nodes.
- */
-
 export const LIVE_SHARE_LAYOUT_MAX_TABS = 128;
 export const LIVE_SHARE_LAYOUT_MAX_DEPTH = 18;
 export const LIVE_SHARE_LAYOUT_MAX_NODES = 256;
 export const LIVE_SHARE_LAYOUT_MAX_CHILDREN = 32;
-/** Longest browser URL the owner's window sends; longer ones don't cross. */
 export const LIVE_SHARE_LAYOUT_MAX_URL_LENGTH = 4096;
 
-/** The file view modes the owner's file tabs have. */
 export const LIVE_SHARE_FILE_VIEW_MODES = [
   'raw',
   'preview',
@@ -39,16 +20,13 @@ const entityId = z.string().min(1).max(256);
 const size = z.number().finite().nonnegative();
 const orientation = z.union([z.literal(0), z.literal(1)]);
 
-/** One of the owner's tabs that live share may serve; anything else is left out. */
 export const LiveShareOwnerLayoutTabSchema = z.discriminatedUnion('kind', [
   z.strictObject({ panelId, kind: z.literal('chat'), chatId: entityId }),
   z.strictObject({
     panelId,
     kind: z.literal('file'),
-    /** The owner's own path; core turns it into a root and relative path. */
     path: z.string().min(1).max(4096),
     viewMode: z.enum(LIVE_SHARE_FILE_VIEW_MODES).optional(),
-    /** The owner has unsaved edits; a viewer sees the saved file. */
     dirty: z.boolean(),
   }),
   z.strictObject({ panelId, kind: z.literal('file-explorer') }),
@@ -66,10 +44,6 @@ export interface LiveShareOwnerLayoutLeaf {
   readonly type: 'leaf';
   readonly groupId: string;
   readonly tabs: readonly LiveShareOwnerLayoutTab[];
-  /**
-   * The group's active tab, which may be one left out (a terminal, say):
-   * the viewer then keeps the last shared tab it showed there.
-   */
   readonly activePanelId: string | null;
   readonly size: number;
 }
@@ -108,24 +82,51 @@ export const LiveShareOwnerLayoutNodeSchema = ownerNodeSchema(
   LIVE_SHARE_LAYOUT_MAX_DEPTH,
 );
 
-/** The owner's main window grid for one entry. Popped-out windows aren't sent. */
+const checkStatus = z.enum([
+  'passing',
+  'failing',
+  'pending',
+  'neutral',
+  'none',
+]);
+const count = z.number().int().min(0).max(1_000_000_000);
+
+export const LiveShareEntryContextSchema = z.strictObject({
+  pullRequest: z
+    .strictObject({
+      label: z
+        .string()
+        .regex(/^(?:PR #\d{1,10}|\d{1,4} PRs?|Pull request)$/)
+        .optional(),
+      state: z.enum(['open', 'merged', 'closed', 'draft']),
+      checkStatus: checkStatus.optional(),
+      ciStatus: checkStatus.optional(),
+      reviewStatus: z
+        .enum(['approved', 'changes_requested', 'pending', 'none'])
+        .optional(),
+      isMergeReady: z.boolean().optional(),
+      hasConflicts: z.boolean().optional(),
+      inMergeQueue: z.boolean().optional(),
+      unresolvedCommentCount: count.optional(),
+    })
+    .nullable(),
+  diff: z.strictObject({ insertions: count, deletions: count }).nullable(),
+});
+export type LiveShareEntryContext = z.output<
+  typeof LiveShareEntryContextSchema
+>;
+
 export const LiveShareOwnerLayoutSchema = z.strictObject({
   root: LiveShareOwnerLayoutNodeSchema,
   orientation,
   activeGroupId: groupId.nullable(),
   maximizedGroupId: groupId.nullable(),
+  context: LiveShareEntryContextSchema.optional(),
 });
 export type LiveShareOwnerLayout = z.output<typeof LiveShareOwnerLayoutSchema>;
 
-/** A stable id a viewer's tab keeps across publishes; names no owner state. */
 const viewerId = z.string().regex(/^[A-Za-z0-9_-]{1,64}$/);
 
-/**
- * Where the followed browser tab goes. `external` loads directly on the
- * viewer's computer; `dev-server` loads through the owner's computer, from
- * a local server this entry's own scripts started; `file` reads a saved file
- * inside the share's roots.
- */
 export const LiveShareBrowserTargetSchema = z.discriminatedUnion('kind', [
   z.strictObject({
     kind: z.literal('external'),
@@ -173,7 +174,6 @@ export interface LiveShareLayoutLeaf {
   readonly type: 'leaf';
   readonly groupId: string;
   readonly tabs: readonly LiveShareLayoutTab[];
-  /** Null when the owner's active tab there isn't shared: keep what shows. */
   readonly activeTabId: string | null;
   readonly size: number;
 }
@@ -213,21 +213,16 @@ export const LiveShareLayoutNodeSchema = viewerNodeSchema(
   LIVE_SHARE_LAYOUT_MAX_DEPTH,
 );
 
-/**
- * What a viewer follows. `root` is null while nothing the owner shows is
- * shared. `revision` increases with each publish for the share, so a viewer
- * applies them in order.
- */
 export const LiveShareLayoutSchema = z.strictObject({
   revision: z.number().int().min(1),
   root: LiveShareLayoutNodeSchema.nullable(),
   orientation,
   activeGroupId: viewerId.nullable(),
   maximizedGroupId: viewerId.nullable(),
+  context: LiveShareEntryContextSchema.optional(),
 });
 export type LiveShareLayout = z.output<typeof LiveShareLayoutSchema>;
 
-/** One frame of `core.liveShareHost.layout.watch`. */
 export const LiveShareLayoutWatchItemSchema = z.strictObject({
   layout: LiveShareLayoutSchema,
 });
@@ -235,7 +230,6 @@ export type LiveShareLayoutWatchItem = z.output<
   typeof LiveShareLayoutWatchItemSchema
 >;
 
-/** Counts an owner tree's nodes and tabs, iteratively; for publish bounds. */
 export function liveShareOwnerLayoutSize(root: LiveShareOwnerLayoutNode): {
   nodes: number;
   tabs: number;

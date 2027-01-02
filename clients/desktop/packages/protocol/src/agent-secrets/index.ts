@@ -1,3 +1,4 @@
+export { AhoCorasickAutomaton } from './aho-corasick';
 export {
   AGENT_SECRET_NAME_PATTERN,
   AGENT_SECRET_REDACTION_MIN_LENGTH,
@@ -9,6 +10,7 @@ export {
   agentSecretRedactionPlaceholder,
   agentSecretValueForms,
   redactAgentSecretValues,
+  SecretValueMatcher,
   SecretValueRedactor,
   type AgentSecretValues,
 } from './redactor';

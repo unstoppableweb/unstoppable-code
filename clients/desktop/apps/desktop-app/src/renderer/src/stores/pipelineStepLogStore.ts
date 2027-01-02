@@ -13,88 +13,36 @@ import {
   type StepLogSnapshot,
 } from '../lib/pipelineRunOutput';
 
-/**
- * Renderer-wide step log interests: the only place live pipeline step output
- * is kept.
- *
- * Output is retained only for a registered interest, keyed by the complete
- * physical log identity (execution, physical job, nested step path, attempt,
- * iteration, recovery) plus its source file. Output for anything else is
- * dropped on arrival. Each interest implements the caller protocol documented
- * above `reconcileStepLogSnapshot` in `lib/pipelineRunOutput.ts`:
- *
- * 1. Buffer from registration, before the snapshot read.
- * 2. Join the snapshot with the buffer; keep the buffer only while stale.
- * 3. Apply later events directly.
- * 4. Re-read (one in flight plus a dirty marker) while stale.
- * 5. Re-read once to upgrade a heuristic log that saw positioned output.
- * 6. Re-read once whenever the step's terminal state changes.
- * 7. On a byte overflow, drop the buffer and re-read authoritatively.
- *
- * Aggregated parent logs (composite and nested-pipeline steps) are the one
- * place live output is not recoverable from the log itself: the parent's own
- * file holds only its `[run]`/`[skip]` lines, and its nested steps' output
- * reaches it only as live descendant events. Each interest therefore keeps
- * the descendant events it has seen (byte-bounded, newest kept) and joins
- * them into every re-read, where the textual merge drops any the parent file
- * already contains.
- *
- * Views are published per interest (`subscribeStepLog` +
- * `getStepLogView`), so one log's output never re-renders another consumer.
- * Releasing the last holder discards the interest and its buffer.
- */
-
-/** Live output one interest may hold while waiting for a snapshot. */
 export const STEP_LOG_PENDING_MAX_BYTES = 2 * 1024 * 1024;
 
-/**
- * Unpositioned output a heuristic log may accumulate on top of its snapshot
- * before it is folded into a fresh authoritative read.
- */
 export const STEP_LOG_HEURISTIC_LIVE_MAX_BYTES = 4 * 1024 * 1024;
 
-/**
- * Descendant output one aggregated parent log retains across re-reads. Past
- * it the oldest output is dropped (down to three quarters) and the log is
- * rebuilt from a fresh read, so the view stays bounded too.
- */
 export const STEP_LOG_DESCENDANT_MAX_BYTES = 4 * 1024 * 1024;
 
-/** No read of this log has succeeded, so output it holds is missing. */
 export interface StepLogReadFailure {
   retrying: boolean;
   retry: () => void;
 }
 
 export interface StepLogView {
-  /** `loading` until the first snapshot read settles. */
   status: 'loading' | 'ready';
-  /** With `failure`, only live output that arrived since. */
   lines: string[];
   failure?: StepLogReadFailure;
 }
 
 export interface StepLogInterestRequest {
   identity: StepLogIdentity;
-  /** Persisted source; omitted derives the step's default log path. */
   logFilePath?: string;
-  /** Whether the step has settled. A change triggers one re-read. */
   terminal: boolean;
-  /**
-   * False for a source that live output does not describe (a separate
-   * transcript file). It then only follows snapshot reads.
-   */
   acceptsLiveOutput?: boolean;
 }
 
 export interface StepLogInterest {
   readonly key: string;
   setTerminal: (terminal: boolean) => void;
-  /** Idempotent. */
   release: () => void;
 }
 
-/** One observed event, ordered by arrival within its interest. */
 interface SequencedOutput {
   seq: number;
   event: StepOutputEvent;
@@ -110,24 +58,17 @@ interface StepLogEntry {
   terminal: boolean;
   log: ReconciledStepLog | null;
   nextSeq: number;
-  /** Events awaiting a join with the next snapshot. */
   pending: SequencedOutput[];
   pendingBytes: number;
-  /** Descendant (nested-step) events retained across re-reads. */
   descendants: SequencedOutput[];
   descendantBytes: number;
-  /** The step's own output applied to a heuristic log since its snapshot. */
   heuristicLiveBytes: number;
-  /** Pending output was dropped while the current read was in flight. */
   overflowed: boolean;
   readInFlight: boolean;
   rereadRequested: boolean;
-  /** Invalidates a read's late response after a reset or release. */
   readToken: number;
   upgradeAttempted: boolean;
-  /** The last read failed; wait for a terminal change before retrying. */
   readFailed: boolean;
-  /** Some read of this run's log succeeded. */
   loaded: boolean;
   publishedLog: ReconciledStepLog | null;
   view: StepLogView;
@@ -156,7 +97,6 @@ function normalizeIdentity(identity: StepLogIdentity): StepLogIdentity {
   };
 }
 
-/** Interest key: the physical log identity plus its source. */
 export function stepLogInterestKey(request: StepLogInterestRequest): string {
   const identity = normalizeIdentity(request.identity);
   return [
@@ -189,11 +129,6 @@ function eventBytes(event: StepOutputEvent): number {
   return event.logPosition?.byteLength ?? estimateUtf8Bytes(event.data);
 }
 
-/**
- * The event belongs to this log: the same physical job and attempt stream,
- * and the step itself or (for heuristic, aggregated parent logs) one of its
- * nested steps.
- */
 function eventTargetsEntry(
   event: StepOutputEvent,
   identity: StepLogIdentity,
@@ -220,10 +155,6 @@ function isDescendantEvent(
   return event.stepId !== identity.stepId;
 }
 
-/**
- * The events to join with a new snapshot: retained descendant output plus
- * everything buffered for this read, in arrival order, each once.
- */
 function eventsForJoin(entry: StepLogEntry): StepOutputEvent[] {
   const events: StepOutputEvent[] = [];
   let descendantIndex = 0;
@@ -260,10 +191,6 @@ function ownPendingBytes(entry: StepLogEntry): number {
   return bytes;
 }
 
-/**
- * Retains one descendant event. Returns true when older output was dropped,
- * so the joined log must be rebuilt from a fresh read to shed it.
- */
 function retainDescendant(
   entry: StepLogEntry,
   output: SequencedOutput,
@@ -369,15 +296,11 @@ function finishRead(
   entry.readInFlight = false;
 
   if (entry.overflowed) {
-    // Output was dropped while this read was in flight, so its join would be
-    // incomplete. Read again; the buffer holds everything since the drop.
     startRead(entry);
     return;
   }
 
   if (snapshot === null && entry.log !== null) {
-    // A failed re-read keeps the log it already had. Retry only on the next
-    // terminal change instead of on every later output event.
     entry.readFailed = true;
     if (entry.rereadRequested) startRead(entry);
     publish(entry);
@@ -421,8 +344,6 @@ function bufferEvent(entry: StepLogEntry, output: SequencedOutput): void {
     entry.pendingBytes += output.bytes;
     return;
   }
-  // Too much output to hold for a join: drop it and recover from the
-  // persisted log, which is the authority.
   entry.pending = [];
   entry.pendingBytes = 0;
   if (entry.readInFlight) {
@@ -432,7 +353,6 @@ function bufferEvent(entry: StepLogEntry, output: SequencedOutput): void {
   startRead(entry);
 }
 
-/** Applies one event; returns true when the visible log changed. */
 function applyEvent(entry: StepLogEntry, event: StepOutputEvent): boolean {
   if (!entry.acceptsLiveOutput || !eventTargetsEntry(event, entry.identity)) {
     return false;
@@ -468,25 +388,16 @@ function applyEvent(entry: StepLogEntry, event: StepOutputEvent): boolean {
       (entry.heuristicLiveBytes > STEP_LOG_HEURISTIC_LIVE_MAX_BYTES ||
         trimmedDescendants)
     ) {
-      // Fold a long unpositioned stream into a fresh snapshot instead of
-      // growing an in-memory overlay without bound. Retained descendant
-      // output is joined back in; only output past the descendant bound
-      // (the oldest) is shed.
       startRead(entry);
     }
   }
   return changed;
 }
 
-/** True when some interest wants output of this execution. */
 export function hasStepLogInterestForExecution(executionId: string): boolean {
   return entriesByExecution.has(executionId);
 }
 
-/**
- * Routes one frame's batch of output events to their interests and publishes
- * each changed log once.
- */
 export function routeStepOutputEvents(
   events: readonly StepOutputEvent[],
 ): void {
@@ -520,10 +431,6 @@ function releaseEntry(entry: StepLogEntry): void {
   }
 }
 
-/**
- * Registers interest in one step log. The first holder creates the interest,
- * starts buffering, and then issues the snapshot read.
- */
 export function acquireStepLogInterest(
   request: StepLogInterestRequest,
 ): StepLogInterest {
@@ -573,7 +480,6 @@ export function acquireStepLogInterest(
       entriesByExecution.set(identity.executionId, executionEntries);
     }
     executionEntries.add(created);
-    // Interest (and buffering) is registered above, before the read.
     startRead(created);
     entry = created;
   }
@@ -616,17 +522,10 @@ export function subscribeStepLog(
   };
 }
 
-/** Stable snapshot for `useSyncExternalStore`. */
 export function getStepLogView(key: string): StepLogView {
   return entriesByKey.get(key)?.view ?? LOADING_VIEW;
 }
 
-/**
- * A retry can restart an execution's steps under the same log identity.
- * Drop every interest's joined output for that execution and re-read, so
- * output of the new run is never merged onto the previous one. The current
- * view stays visible until the new snapshot arrives.
- */
 export function resetStepLogsForExecution(executionId: string): void {
   const entries = entriesByExecution.get(executionId);
   if (!entries) return;
@@ -643,33 +542,4 @@ export function resetStepLogsForExecution(executionId: string): void {
     entry.upgradeAttempted = false;
     startRead(entry);
   });
-}
-
-/** Test/diagnostic view of the retained state of one interest. */
-export function inspectStepLogInterest(key: string):
-  | {
-      refCount: number;
-      pendingEvents: number;
-      pendingBytes: number;
-      descendantBytes: number;
-      readInFlight: boolean;
-      mode: ReconciledStepLog['mode'] | null;
-      stale: boolean;
-    }
-  | undefined {
-  const entry = entriesByKey.get(key);
-  if (!entry) return undefined;
-  return {
-    refCount: entry.refCount,
-    pendingEvents: entry.pending.length,
-    pendingBytes: entry.pendingBytes,
-    descendantBytes: entry.descendantBytes,
-    readInFlight: entry.readInFlight,
-    mode: entry.log?.mode ?? null,
-    stale: isStale(entry.log),
-  };
-}
-
-export function getStepLogInterestCount(): number {
-  return entriesByKey.size;
 }

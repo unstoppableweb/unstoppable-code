@@ -4,7 +4,6 @@ import { CANOPY_CLOUD_ACCOUNT_CHANGED_EVENT } from '@canopy/desktop-shared/const
 import { useWorkspaceContextStore } from '@/stores/workspaceContextStore';
 import { useCanopyOrgProjectsEnabled } from '@/hooks/useCanopyOrgProjectsEnabled';
 
-/** Page-scoped metadata read. Search filters these rows locally, without refetching. */
 export function usePublisherSkills(): {
   skills: DesktopPublisherSkill[];
   loading: boolean;

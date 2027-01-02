@@ -2,16 +2,6 @@ import { existsSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import { writeJson } from './fsHelpers.mjs';
 
-/**
- * Turn on early access (Settings → Experiments) before launch, merging into
- * the durable local choices already seeded. Early access shows the `fill` panel tabs.
- * It never changes a worktree's layout mode: seed `panel-layout-mode.json`
- * for the mode a spec needs.
- *
- * @param {object} options
- * @param {string} options.userDataDir absolute CANOPY_DATA_DIR
- * @returns {{ filePath: string }}
- */
 export function seedEarlyAccess(options) {
   const { userDataDir } = options ?? {};
   if (!userDataDir) {

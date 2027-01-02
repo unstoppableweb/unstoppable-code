@@ -97,81 +97,34 @@ export type {
 
 export interface BackgroundTrayProps {
   readonly chatId: string;
-  /** The chat's background tasks; finished ones are not listed. */
   readonly tasks: readonly BackgroundTask[];
-  /**
-   * What the host can do with them: Stop, the detail modal and its output,
-   * workflow progress. Absent, or a missing member, removes that control.
-   */
   readonly taskActions?: BackgroundTaskHostActions;
-  /**
-   * The chat's live background subagents: Claude and Codex native agents and
-   * managed delegates. A Claude agent's own task (`taskId`) is listed once,
-   * as the agent.
-   */
   readonly agents?: readonly BackgroundTrayAgent[];
-  /**
-   * Live or queued background delegates the host counts but cannot list
-   * (the Portal's transcript window may not reach an old delegate's card).
-   */
   readonly unlistedDelegations?: number;
-  /**
-   * The live runs the chat follows: pipeline runs, and GitHub runs its
-   * watchers follow. Finished runs stay listed until dismissed, so the host
-   * passes only runs it saw running and has not dismissed.
-   */
   readonly runs?: readonly BackgroundTrayRun[];
   readonly watchers?: readonly BackgroundTrayWatcher[];
   readonly onDeleteWatcher?: DeleteBackgroundTrayWatcher;
-  /**
-   * A Bot chat's active Bot monitors (CAN-8332), listed under Watching
-   * beside its watchers; absent outside a Bot's chats or while Bots is off.
-   */
   readonly botMonitors?: BackgroundTrayBotMonitors;
-  /** Opens a subagent's chat; absent, agent inspectors offer no Open chat. */
   readonly onOpenAgent?: (target: SubagentChatTarget) => void;
-  /** Stops one delegate; resolves `true` once the host accepted it. */
   readonly onStopAgent?: (agent: BackgroundTrayAgent) => Promise<boolean>;
-  /** Opens the chat's subagent tree; offered while agents are listed. */
   readonly onViewTree?: () => void;
-  /**
-   * Stops every delegation; resolves `true` once the host accepted it.
-   * Offered while two or more delegates are listed.
-   */
   readonly onStopAllDelegations?: () => Promise<boolean>;
-  /**
-   * Stops every live background task and agent of the chat, as the host's
-   * backend resolves them (security B6); resolves `true` once accepted.
-   * Offered while two or more of the listed items can stop.
-   */
   readonly onStopAllBackgroundWork?: () => Promise<boolean>;
   readonly onStopRun?: (runId: string) => void;
-  /** Opens a run waiting for input, where the user answers it. */
   readonly onRespondRun?: (runId: string) => void;
   readonly onResumeRun?: (runId: string) => void;
   readonly onDismissRun?: (runId: string) => void;
-  /** Opens a run: its detail, or a GitHub run's page; absent, no Open run. */
   readonly onOpenRun?: (runId: string) => void;
   readonly onOpenGitHubRun?: (runId: string) => void;
-  /** Opens one job from the run inspector's job bar. */
   readonly onRunJobClick?: (runId: string, jobId: string) => void;
-  /** The run's watcher button, in its inspector. */
   readonly renderRunWatcher?: (run: BackgroundTrayRun) => ReactNode;
-  /**
-   * `drawer` (default): its own section of the composer drawer, a summary
-   * line that opens the list. `tab`: only the list, always open. `grouped`:
-   * the composer work pills (`ComposerWorkDrawer`), with `composerQueue` as
-   * the Queued pill.
-   */
   readonly presentation?: 'drawer' | 'tab' | 'grouped';
   readonly composerQueue?: {
     readonly count: number;
     readonly panel: ReactNode;
     readonly waitingForBackgroundWork?: boolean;
   };
-  /** `grouped`: pills after the work kinds, such as a Claude Mod's band. */
   readonly composerExtraKinds?: readonly ComposerWorkExtraKind[];
-  /** Wrap the list while retaining its detail owner outside conditional panels. */
   readonly renderWithDetails?: (
     list: ReactNode,
     details: ReactNode,
@@ -199,11 +152,6 @@ const RUN_KIND_LABELS: Record<BackgroundTrayRunKind, string> = {
   'github-pr': 'Pull requests',
 };
 
-/**
- * The leading dot while nothing runs: the most pressing state first. A
- * succeeded run you have not seen is a new result, so it takes `unread` like
- * other unseen results (`success` is for live connections).
- */
 const DOT_TONES = {
   'needs-input': 'attention',
   failed: 'danger',
@@ -224,7 +172,6 @@ type TrayGroup = 'needs-you' | 'running' | 'watching' | 'finished';
 
 const NO_AGENTS: readonly BackgroundTrayAgent[] = [];
 
-/** `N delegates`, or `N more delegates` beside listed agents. */
 function unlistedDelegatesLabel(count: number, listed: number): string {
   const noun = count === 1 ? 'delegate' : 'delegates';
   return listed > 0 ? `${count} more ${noun}` : `${count} ${noun}`;
@@ -237,18 +184,6 @@ const GROUP_LABELS: Record<TrayGroup, string> = {
   finished: 'Finished',
 };
 
-/**
- * The composer's background drawer (D5, D6, D7, D10): a section of the
- * composer's `ComposerDrawer` while the chat has background work, absent
- * otherwise. Collapsed, it is one line: a leading glyph, a summary in
- * priority order and one icon per kind of work, each with its count and a
- * hover breakdown. The summary and the chevron both toggle it. Expanded, the
- * list opens under that line in groups (Needs you, Running, Finished) with
- * sticky labels, and scrolls past its cap; a row opens its inspector in
- * place, one at a time, and the header offers View tree, Stop all
- * delegates and Stop all background work. Esc closes it. Hosts supply the items; a host without the data
- * passes none.
- */
 export function BackgroundTray({
   chatId,
   tasks,
@@ -279,11 +214,6 @@ export function BackgroundTray({
 }: BackgroundTrayProps): JSX.Element | null {
   const grouped = presentation === 'grouped';
   const tab = presentation === 'tab' || grouped;
-  // A tab or the work pills report their card's state here; the drawer's
-  // own list shares the composer drawer's open state, so it stays as the
-  // user left it across sends, chats, tabs and worktrees. It lists running
-  // work, so it opens only when Running is the kind the user chose, never
-  // for another kind such as Queued (composer-work-drawer-open.ts).
   const [cardExpanded, setCardExpanded] = useState(false);
   const sharedOpenKind = useComposerWorkDrawerOpenKind();
   const expandedState = tab ? cardExpanded : sharedOpenKind === 'running';
@@ -291,9 +221,7 @@ export function BackgroundTray({
     if (tab) setCardExpanded(next);
     else setComposerWorkDrawerOpenKind(next ? 'running' : null);
   };
-  // In a tab the list is the whole surface, so it is always open.
   const expanded = grouped ? expandedState : tab || expandedState;
-  // One inspector at a time, by row key: opening a row closes the open one.
   const [inspectedKey, setInspectedKey] = useState<string | null>(null);
   const [completedInspectedKeys, setCompletedInspectedKeys] = useState<
     ReadonlySet<string>
@@ -309,14 +237,12 @@ export function BackgroundTray({
     listRef.current = node;
     setListVisible(node !== null);
   }, []);
-  // The detail owner survives closed tabs, but hidden rows need no clock.
   const now = useDrawerClock(
     tasks.length + agents.length + runs.length > 0 &&
       expanded &&
       listVisible &&
       (!renderWithDetails || expandedState),
   );
-  // A Claude agent's task is listed once, as its agent.
   const agentTaskIds = new Set(agents.map((agent) => agent.taskId));
   const live = tasks.filter(
     (task) =>
@@ -328,7 +254,6 @@ export function BackgroundTray({
       ? null
       : (tasks.find((task) => task.id === detailTaskId) ?? null);
   const onSelectedTaskChange = taskActions?.onSelectedTaskChange;
-  // A task that leaves takes its open modal with it.
   useEffect(() => {
     if (detailTaskId !== null && detailTask === null) {
       setDetailTaskId(null);
@@ -342,6 +267,7 @@ export function BackgroundTray({
     approvalAgents,
     runningAgents,
     needsInputRuns,
+    unavailableRuns,
     pausedRuns,
     runningRuns,
     finishedRuns,
@@ -355,7 +281,6 @@ export function BackgroundTray({
   ]
     .filter(Boolean)
     .join(' · ');
-  // PR lifecycle history belongs to Pull requests, not completed work.
   const completedRuns = finishedRuns.filter((run) => run.kind !== 'github-pr');
   if (
     completedChatId !== null &&
@@ -392,10 +317,7 @@ export function BackgroundTray({
       {tab && completedModal}
     </>
   );
-  // Labels show once more than one group has work; revealed rows clear them.
   const topInset = tab ? 0 : labelled ? GROUP_LABEL_PX : 0;
-  // An inspector whose item left the list is closed, and stays closed if
-  // the item comes back.
   const openKey =
     inspectedKey !== null &&
     (live.some((task) => `task:${task.id}` === inspectedKey) ||
@@ -426,8 +348,6 @@ export function BackgroundTray({
     agent.kind === 'delegate' ? [agent.id] : [],
   );
   const delegates = delegateIds.length;
-  // What Stop all background work covers: the listed tasks and agents the
-  // host can stop. Delegates keep their own Stop all.
   const stoppableIds = [
     ...live.flatMap((task) =>
       task.canStop && taskActions?.stopTarget?.(task) ? [task.id] : [],
@@ -560,6 +480,7 @@ export function BackgroundTray({
         ...approvalAgents.map(agentRow),
         ...needsInputRuns.map(runRow),
         ...pausedRuns.map(runRow),
+        ...unavailableRuns.map(runRow),
       ],
     },
     {
@@ -573,11 +494,6 @@ export function BackgroundTray({
     { group: 'finished' as const, rows: finishedRuns.map(runRow) },
   ].filter(({ rows }) => rows.length > 0);
   const toggle = (): void => setExpanded(!expandedState);
-  // Esc closes the open list and goes no further. Caught in the capture
-  // phase, because row actions stop their keydowns from bubbling; focus
-  // returns to the toggle, since the focused row goes away. An open detail
-  // modal keeps its own Esc, even with focus still on its Open button.
-  // A tab has no list to close, so Esc stays with the composer.
   const onKeyDownCapture = (event: KeyboardEvent<HTMLDivElement>): void => {
     if (tab || event.key !== 'Escape' || !expanded || detailTask !== null)
       return;
@@ -595,8 +511,6 @@ export function BackgroundTray({
     />
   );
   const stopAll = delegateIds.length >= 2 && onStopAllDelegations && (
-    // Keyed by chat: a Stop all question asked about one chat must not
-    // survive into another chat's drawer.
     <StopAllDelegatesControl
       key={chatId}
       appearance={tab ? 'section' : 'default'}
@@ -637,7 +551,11 @@ export function BackgroundTray({
     viewportRef: setListRef,
     onExpandedChange: setCardExpanded,
     needsYou:
-      needsInputRuns.length + pausedRuns.length + approvalAgents.length > 0 ? (
+      needsInputRuns.length +
+        pausedRuns.length +
+        unavailableRuns.length +
+        approvalAgents.length >
+      0 ? (
         <ul className={DRAWER_ROW_LIST_CLASS}>
           {groups.find(({ group }) => group === 'needs-you')?.rows}
         </ul>
@@ -706,9 +624,6 @@ export function BackgroundTray({
   const list = (
     <div className={tab ? 'contents' : 'pt-1'}>
       <OverlayScrollArea
-        // The list's cap (D10), as a variable the inspectors' caps subtract
-        // from (drawer-layout.tsx). A tab sits under the drawer's tab row, so
-        // its list stops lower.
         className={
           tab
             ? '[--background-drawer-list-max:min(16.75rem,35vh)]'
@@ -720,18 +635,13 @@ export function BackgroundTray({
           id: listId,
           'data-testid': 'background-tray-rows',
         }}
-        // In a tab the bottom fade waits 2px and stays short, so the last row
-        // ends on the drawer's edge rather than fading into the composer.
         edgeFadeSize={tab ? 6 : 16}
         edgeFadeTopSize={tab ? 16 : undefined}
         edgeFadeBottomInset={tab ? 2 : undefined}
-        // Rows fade as they pass under the sticky label, not the label.
         edgeFadeTopInset={topInset}
       >
         <div className={tab ? 'flex flex-col gap-2 pb-1' : 'flex flex-col'}>
           {tab && (viewTree || stopAll || stopAllWork) && (
-            // The tab row has no room for the header's actions; they lead
-            // the list instead.
             <div className="flex h-9 items-center justify-end pr-1">
               {viewTree}
               {stopAll}
@@ -739,8 +649,6 @@ export function BackgroundTray({
             </div>
           )}
           {groups.map(({ group, rows }) => (
-            // Each label sticks within its own group, so the next group's
-            // label pushes it out, as the sidebar's section headers do.
             <section
               key={group}
               aria-label={GROUP_LABELS[group]}
@@ -775,8 +683,6 @@ export function BackgroundTray({
     );
   }
 
-  // The drawer leaves once nothing runs; a task's open modal stays, in the
-  // same place so it keeps its stream through the flush window.
   return renderSurface(
     summary !== '' ? (
       <ComposerDrawerSection>
@@ -784,20 +690,19 @@ export function BackgroundTray({
           className="flex min-w-0 flex-col text-s"
           data-testid="background-tray"
           data-expanded={expanded}
-          // While open the drawer owns Esc: the desktop's capture-phase
-          // cancel-turn shortcut skips targets inside this marker.
           data-chat-cancel-shortcut-ignore={expanded ? 'true' : undefined}
           onKeyDownCapture={onKeyDownCapture}
         >
           <div className="flex h-7 min-w-0 items-center gap-1">
             <ControlButton
-              presentation="drawer-header-disclosure"
+              presentation="section-heading-toggle"
+              appearance={{ placement: 'bar' }}
               aria-expanded={expanded}
               aria-controls={expanded ? listId : undefined}
               onClick={toggle}
               data-testid="background-tray-header"
             >
-              <span className="flex h-7 w-6 shrink-0 items-center justify-center">
+              <span className="flex h-7 w-4 shrink-0 items-center justify-center">
                 {dot === null ? (
                   <AgentStateGlyph
                     state="background"
@@ -819,9 +724,6 @@ export function BackgroundTray({
                 {summary}
               </span>
             </ControlButton>
-            {/* Outside the toggle so each icon can host its own hover. The
-              open list names every item, so the icons give way to its
-              actions. */}
             {expanded ? (
               <>
                 {viewTree}
@@ -851,7 +753,6 @@ export function BackgroundTray({
               data-testid="background-tray-toggle"
               data-chevron={expanded ? 'down' : 'up'}
             >
-              {/* The drawer grows upward as it opens: up to open, down to close. */}
               {expanded ? (
                 <ChevronDownIcon size={14} aria-hidden="true" />
               ) : (
@@ -866,19 +767,14 @@ export function BackgroundTray({
   );
 }
 
-/** What the Background tab's label counts, from the tray's own inputs. */
 export interface BackgroundTrayCounts {
-  /** Rows the list shows: tasks, agents, unlisted delegates and runs. */
   readonly items: number;
-  /** Agents waiting on an approval, and runs waiting on input or paused. */
   readonly needsYou: number;
-  /** Work still running, for the tab's background glyph. */
   readonly running: number;
   readonly watching: number;
   readonly pullRequests: number;
 }
 
-/** The Background tab's counts, filtered as `BackgroundTray` lists them. */
 export function backgroundTrayCounts({
   tasks,
   agents = NO_AGENTS,
@@ -913,7 +809,8 @@ export function backgroundTrayCounts({
     needsYou:
       summary.approvalAgents.length +
       summary.needsInputRuns.length +
-      summary.pausedRuns.length,
+      summary.pausedRuns.length +
+      summary.unavailableRuns.length,
     running:
       summary.running -
       summary.runningRuns.filter((run) => run.kind !== 'pipeline').length,
@@ -924,7 +821,6 @@ export function backgroundTrayCounts({
   };
 }
 
-/** The collapsed header's kind icons: one per kind, a count when several. */
 function CollapsedKinds({
   live,
   agents,

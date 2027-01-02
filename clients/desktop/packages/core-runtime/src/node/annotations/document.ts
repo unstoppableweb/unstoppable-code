@@ -6,12 +6,6 @@ import {
   type StoredFileAnnotation,
 } from '@canopy/protocol/canopy-core';
 
-/*
- * The documents of the v1 file-annotations state file, as its host keeps
- * them: keyed by the normalized host file path. Validation keeps the original
- * objects, so fields this version does not know survive a rewrite.
- */
-
 export interface StoredFileAnnotationDocument {
   filePath: string;
   revision: number;
@@ -24,12 +18,6 @@ export interface FileAnnotationsStateV1 {
   files: StoredFileAnnotationDocument[];
 }
 
-/**
- * Version 2 holds version 1's documents; only the number differs. The daemon
- * writes it once it owns file_annotations (CAN-4735), so a build that writes
- * only version 1 refuses the file instead of replacing it. Every read takes
- * both.
- */
 export type FileAnnotationsStateVersion = 1 | 2;
 
 export function isStoredFileAnnotation(
@@ -65,7 +53,6 @@ export function emptyFileAnnotationDocument(
   };
 }
 
-/** Keeps the valid entries of a collection; anything else reads as empty. */
 export function validFileAnnotations(value: unknown): StoredFileAnnotation[] {
   return Array.isArray(value) ? value.filter(isStoredFileAnnotation) : [];
 }
@@ -78,17 +65,11 @@ export function validAnnotationCommentThreads(
     : [];
 }
 
-/**
- * How many stored entries reading `value` as a collection leaves out: each
- * invalid entry, or one for a value that is not a list. An absent collection
- * holds nothing.
- */
 function unreadableIn(value: unknown, valid: readonly unknown[]): number {
   if (value === undefined || value === null) return 0;
   return Array.isArray(value) ? value.length - valid.length : 1;
 }
 
-/** A document, and how many of its stored entries this version cannot read. */
 function readFileAnnotationDocument(value: unknown): {
   document: StoredFileAnnotationDocument | null;
   unreadableEntries: number;
@@ -110,7 +91,6 @@ function readFileAnnotationDocument(value: unknown): {
   };
 }
 
-/** A stored or submitted document, or null without a string file path. */
 export function normalizeFileAnnotationDocument(
   value: unknown,
 ): StoredFileAnnotationDocument | null {
@@ -121,22 +101,11 @@ export type FileAnnotationsStateRead =
   | {
       kind: 'ok';
       state: FileAnnotationsStateV1;
-      /**
-       * Stored entries this version cannot read (a document without a path,
-       * an invalid annotation or thread). `state` leaves them out, so a write
-       * built on it drops them.
-       */
       unreadableEntries: number;
-      /** The version the file holds; 1 before the first write. */
       storedVersion: FileAnnotationsStateVersion;
     }
   | { kind: 'damaged' };
 
-/**
- * Parses state text. A file that is not JSON, of a version above `newest`
- * (a newer writer wrote it) or has no file list is `damaged`. Inside a
- * readable file, entries this version cannot read are left out and counted.
- */
 export function readFileAnnotationsState(
   raw: string | null,
   newest: FileAnnotationsStateVersion,
@@ -176,10 +145,6 @@ export function readFileAnnotationsState(
   };
 }
 
-/**
- * Parses state text for a read; a damaged state reads as empty. Writes use
- * {@link readFileAnnotationsState} and refuse a damaged state instead.
- */
 export function parseFileAnnotationsState(
   raw: string | null,
 ): FileAnnotationsStateV1 {

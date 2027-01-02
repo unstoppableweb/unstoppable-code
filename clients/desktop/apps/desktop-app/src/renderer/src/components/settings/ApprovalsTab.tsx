@@ -1,6 +1,8 @@
 import { LedgerAgentRecordingSection } from './LedgerAgentRecordingSection';
 import { DesktopBotModeSettings } from './DesktopBotModeSettings';
-import { ORCHESTRATOR_LABEL } from '@canopy/protocol';
+import { DesktopBotRulesSection } from './DesktopBotRulesSection';
+import { projectAgentAccessLabel } from '@canopy/ui-shared/components/AppAdvisorProjectAgentAccessControl';
+import { useOrchestratorName } from '@canopy/ui-app/orchestrator/OrchestratorName';
 import {
   useCallback,
   useEffect,
@@ -111,7 +113,6 @@ const RULE_KIND_OPTIONS: RuleKindOption[] = [
   { kind: 'browser-upload', label: 'Browser upload' },
 ];
 
-/** Where a rule came from, after its kind; rules added here say nothing. */
 const ORIGIN_NOTES: Record<ApprovalRuleOrigin, string | null> = {
   prompt: 'Saved from an approval',
   settings: null,
@@ -137,10 +138,8 @@ function describeRuleTarget(target: ApprovalRuleTarget): string {
   }
 }
 
-/** The origin of a site the user typed, or null when it is not a web URL. */
 function uploadOrigin(value: string): string | null {
   const trimmed = value.trim();
-  // Typed text that isn't a URL is an expected outcome, not a failure.
   if (!URL.canParse(trimmed)) return null;
   const url = new URL(trimmed);
   return url.protocol === 'https:' || url.protocol === 'http:'
@@ -163,7 +162,6 @@ function parseRuleKind(value: string): RuleKind {
   return match ? match.kind : 'command';
 }
 
-/** Least to most permissive, the order main ranks the modes in. */
 const APPROVAL_MODE_PERMISSIVENESS: Readonly<Record<ApprovalMode, number>> = {
   ask: 0,
   auto: 1,
@@ -178,12 +176,6 @@ function isWiderApprovalMode(mode: ApprovalMode, than: ApprovalMode): boolean {
   );
 }
 
-/**
- * The mode the one control shows. A host on this release keeps every surface
- * on one mode. A paired computer on an older release keeps a default per
- * surface, so they can differ: the widest is shown, and the control never
- * reads stricter than a kind of chat that computer still starts wider.
- */
 function widestApprovalDefault(defaults: ApprovalDefaults): ApprovalMode {
   let widest = defaults.worktree;
   for (const surface of APPROVAL_DEFAULT_SURFACES) {
@@ -193,11 +185,6 @@ function widestApprovalDefault(defaults: ApprovalDefaults): ApprovalMode {
   return widest;
 }
 
-/**
- * A choice of `mode`, judged on the defaults the control showed when it was
- * made. `widens`: the mode is wider than the widest of them, so the person
- * asked for more.
- */
 interface ApprovalDefaultChoice {
   readonly mode: ApprovalMode;
   readonly widens: boolean;
@@ -213,16 +200,6 @@ function approvalDefaultChoice(
   };
 }
 
-/**
- * Whether a choice is asked for on a surface that is on `current`. A host on
- * this release reports every surface on one mode. A paired computer on an
- * older release can report surfaces that differ, and applies each request to
- * the surface it names. There a choice that does not widen goes only to the
- * surfaces it tightens: sent to a stricter one, it would let new chats of
- * that kind do more without asking than they do now, which the person never
- * chose. A choice that widens is the person asking for more, and goes to
- * every surface that is not on the mode yet.
- */
 function approvalDefaultChoiceApplies(
   choice: ApprovalDefaultChoice,
   current: ApprovalMode,
@@ -232,7 +209,6 @@ function approvalDefaultChoiceApplies(
     : isWiderApprovalMode(current, choice.mode);
 }
 
-/** The surfaces a choice changes, for the mode shown while it is sent. */
 function approvalDefaultSurfacesToSet(
   defaults: ApprovalDefaults,
   choice: ApprovalDefaultChoice,
@@ -242,18 +218,11 @@ function approvalDefaultSurfacesToSet(
   );
 }
 
-/**
- * The next surface to ask the host for, judged on what the host last said
- * (`host`), or null when the choice is done. `asked` are the surfaces this
- * choice has asked for already; none is asked twice.
- */
 function nextApprovalDefaultSurface(
   choice: ApprovalDefaultChoice,
   host: ApprovalDefaults,
   asked: readonly ApprovalDefaultSurface[],
 ): ApprovalDefaultSurface | null {
-  // A surface this choice widened is on another mode again: a newer write
-  // reached the host after it. That write stands, and nothing more is raised.
   if (choice.widens && asked.some((surface) => host[surface] !== choice.mode)) {
     return null;
   }
@@ -267,16 +236,10 @@ function nextApprovalDefaultSurface(
 }
 
 interface ApprovalDefaultSend {
-  /** What the host last said its defaults are. */
   readonly defaults: ApprovalDefaults;
-  /** Its reply to the last request, or null when none was needed. */
   readonly saved: PreferencesData | null;
 }
 
-/**
- * The defaults the host has stored, read now; null when it could not say (the
- * read failed, or answered with stand-ins).
- */
 function readStoredApprovalDefaults(): Promise<ApprovalDefaults | null> {
   return window.api.loadPreferences().then(
     (reply) => (holdsStoredPreferences(reply) ? reply.approvalDefaults : null),
@@ -287,27 +250,6 @@ function readStoredApprovalDefaults(): Promise<ApprovalDefaults | null> {
   );
 }
 
-/**
- * Asks the host for the chosen mode, one request per surface, and resolves
- * with what the host said last; the first failure ends it. Each request is
- * decided on the host's latest word: a read made as the choice's turn comes,
- * then each reply. It is never decided on the defaults this page holds, which
- * can be older than a write made elsewhere, nor on a list drawn up before the
- * first request: another write can reach the host between two requests.
- * Resolves with null, sending nothing more, when the host's stored defaults
- * cannot be read. `onHost` hears each of the host's words.
- *
- * A host on this release applies the first request to every surface (or
- * refuses it, as a wider mode asked for from a paired computer). Its reply
- * shows the mode everywhere, so it gets that one request: a second would set
- * every surface again, over a stricter mode saved from elsewhere meanwhile.
- * A paired computer on an older release applies each request to the surface
- * it names, so it is asked surface by surface.
- *
- * `isLatest` turns false once the person chooses again here. A choice that
- * widens then sends nothing more: the newer choice may be stricter. One that
- * tightens finishes, since nothing it sends can raise a surface.
- */
 function sendApprovalDefaultChoice(
   choice: ApprovalDefaultChoice,
   isLatest: () => boolean,
@@ -406,11 +348,6 @@ interface AddRuleDialogProps {
   onClose: () => void;
 }
 
-/**
- * The new-rule fields in a dialog, one under the other, as Public profile
- * adds a link: Cancel and Add rule in the footer, and Add rule waits until
- * the fields make a rule.
- */
 function AddRuleDialog({
   scope,
   disabled = false,
@@ -616,16 +553,10 @@ interface RuleRowsProps {
   readonly rules: readonly ApprovalRule[];
   readonly onRemove: (ruleId: string) => void;
   readonly onAdd: (behavior: RuleBehavior, target: ApprovalRuleTarget) => void;
-  /** The rules are loading: a placeholder stands in for them. */
   readonly loading?: boolean;
   readonly disabled?: boolean;
 }
 
-/**
- * The rules as list rows on the tab, then "Add rule", which opens the
- * new-rule dialog. A repo-managed rule (canopy.json) has
- * no remove button; it is changed in the repo file.
- */
 function RuleRows({
   scope,
   rules,
@@ -647,8 +578,6 @@ function RuleRows({
               key={rule.id}
               dataTestId={`approval-rule-row-${rule.id}`}
               label={
-                // Command rules quote whole command lines, so the target is
-                // blocked from session replay.
                 <code
                   className={`${POSTHOG_REPLAY_BLOCK_CLASS} block truncate font-mono`}
                 >
@@ -690,7 +619,7 @@ function RuleRows({
   );
 }
 
-const PROJECT_AGENT_ACCESS_SAVE_ERROR = `Couldn't save ${ORCHESTRATOR_LABEL} access. Try again.`;
+const PROJECT_AGENT_ACCESS_SAVE_ERROR = "Couldn't save this access. Try again.";
 
 function isSameProjectOwner(
   left: ProjectOwnerContext,
@@ -702,13 +631,7 @@ function isSameProjectOwner(
     : right.kind === 'personal';
 }
 
-/**
- * What the person changed: the mode they chose, the owners they added and
- * the ones they removed. The control hands over a whole value built on the
- * one this page holds; only this difference is theirs.
- */
 interface OrchestratorAccessEdit {
-  /** Null when the mode was left as it was. */
   readonly mode: AppAdvisorProjectAgentAccess['mode'] | null;
   readonly added: readonly ProjectOwnerContext[];
   readonly removed: readonly ProjectOwnerContext[];
@@ -729,11 +652,6 @@ function orchestratorAccessEdit(
   };
 }
 
-/**
- * The edit made over the value the host has stored. An owner removed from
- * that value elsewhere stays removed, and a mode chosen elsewhere stays,
- * unless the edit itself names them.
- */
 function applyOrchestratorAccessEdit(
   stored: AppAdvisorProjectAgentAccess,
   edit: OrchestratorAccessEdit,
@@ -757,23 +675,13 @@ function applyOrchestratorAccessEdit(
 interface OrchestratorAccessState {
   readonly value: AppAdvisorProjectAgentAccess;
   readonly loaded: boolean;
-  /**
-   * The read of this showing is still out: the value drawn is the one kept
-   * from the showing before, and takes no change until the host has said.
-   */
   readonly refreshing: boolean;
-  /** The first load failed: there is no saved value to draw or change. */
   readonly loadFailure: SettingsRowFailure | null;
   readonly saving: boolean;
   readonly error: string | null;
   readonly onChange: (next: AppAdvisorProjectAgentAccess) => void;
 }
 
-/**
- * Whether code and cowork agents may use Orchestrator (moved here from the
- * Orchestrator tab: it is a permission). Saves the persisted preference and
- * reports its state to App Advisor's view of the UI.
- */
 function useOrchestratorAccess(): OrchestratorAccessState {
   const [access, setAccess] = useState<AppAdvisorProjectAgentAccess | null>(
     null,
@@ -787,10 +695,7 @@ function useOrchestratorAccess(): OrchestratorAccessState {
     useState<UnconfirmedRowLoad | null>(null);
   const [retrying, setRetrying] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
-  // The loads started here: only the newest one's answer is used.
   const loadRef = useRef(0);
-  // While a save is out its reply is the newest value: a load or a broadcast
-  // answered meanwhile must not put an older one under the next change.
   const savingRef = useRef(false);
 
   const load = useCallback((): Promise<void> => {
@@ -800,9 +705,6 @@ function useOrchestratorAccess(): OrchestratorAccessState {
       .loadPreferences({ view: 'persisted' })
       .then((prefs) => {
         if (loadRef.current !== started || savingRef.current) return;
-        // Stand-ins are no answer. Shown as a failed load only while no
-        // value was ever loaded; a page shown again keeps the value the
-        // host gave it.
         if (!holdsStoredPreferences(prefs)) {
           setUnconfirmedLoad(standInRowLoad(prefs));
           return;
@@ -821,21 +723,16 @@ function useOrchestratorAccess(): OrchestratorAccessState {
   }, []);
 
   useEffect(() => {
-    // Settings keeps this page mounted while another is shown, and runs this
-    // again when it comes back. The page heard no broadcast meanwhile, so
-    // until this read is answered the value it kept may be out of date.
     let hidden = false;
     setRefreshing(true);
     void load().finally(() => {
       if (!hidden) setRefreshing(false);
     });
-    // A value saved from another window is taken as it is announced.
     const unsubscribe =
       typeof window.api.onPreferencesSynced === 'function'
         ? window.api.onPreferencesSynced((preferences) => {
             if (savingRef.current || !holdsStoredPreferences(preferences))
               return;
-            // A load still out was asked before this value was saved.
             loadRef.current += 1;
             const synced = coerceAppAdvisorProjectAgentAccess(
               preferences.appAdvisorProjectAgentAccess,
@@ -873,11 +770,6 @@ function useOrchestratorAccess(): OrchestratorAccessState {
       savingRef.current = true;
       setSaving(true);
       setError(null);
-      // The host stores one whole value and has no narrower write, so the
-      // value saved is built here: the edit over what the host has stored
-      // now, read for this save. Built on the value this page holds, it
-      // would put back an owner or a mode that another window changed since.
-      // Null: the stored value could not be read, or the save not confirmed.
       let restore = shown;
       const save = async (): Promise<AppAdvisorProjectAgentAccess | null> => {
         const stored = await window.api.loadPreferences({ view: 'persisted' });
@@ -961,18 +853,19 @@ function useOrchestratorAccess(): OrchestratorAccessState {
 
 export function ApprovalsTab(): JSX.Element {
   const visibleWorkspaces = useProjectsStore((state) => state.projects);
+  const orchestratorName = useOrchestratorName();
   const workspaces = useMemo(
     () => [
       ...visibleWorkspaces,
       ...[
-        { id: APP_ADVISOR_PROJECT_ID, name: ORCHESTRATOR_LABEL },
+        { id: APP_ADVISOR_PROJECT_ID, name: orchestratorName },
         { id: PIPELINE_EDITOR_PROJECT_ID, name: 'Workflow editor' },
       ].filter(
         (managed) =>
           !visibleWorkspaces.some((workspace) => workspace.id === managed.id),
       ),
     ],
-    [visibleWorkspaces],
+    [visibleWorkspaces, orchestratorName],
   );
 
   const organizations = useWorkspaceContextStore(
@@ -983,34 +876,16 @@ export function ApprovalsTab(): JSX.Element {
     [organizations],
   );
   const orchestratorAccess = useOrchestratorAccess();
-  // With Bots on, the setting covers every Bot (BOTS-26) and says so.
   const botsEnabled = useLabsExperimentEnabled(BOTS_EXPERIMENT_ID);
   const botAlwaysAllowShown = useBotAlwaysAllowSettingShown();
-  // What the host last said its defaults are (a load, a broadcast, the reply
-  // to a change made here), with a change being sent applied on top. Null
-  // until the host has said: the control then draws no mode and takes no
-  // change, because the modes it holds decide which surfaces a choice is
-  // sent to.
   const [defaults, setDefaults] = useState<ApprovalDefaults | null>(null);
-  // The host's latest word alone, with no change being sent on top: what the
-  // control goes back to when a change sends nothing.
   const hostDefaultsRef = useRef<ApprovalDefaults | null>(null);
-  // The load that left `defaults` null; shown only while it is.
   const [unconfirmedDefaultsLoad, setUnconfirmedDefaultsLoad] =
     useState<UnconfirmedRowLoad | null>(null);
   const [retryingDefaultsLoad, setRetryingDefaultsLoad] = useState(false);
-  // The read of this showing is still out: the mode drawn is the one kept
-  // from the showing before, and the control takes no change until the host
-  // has said.
   const [refreshingDefaults, setRefreshingDefaults] = useState(false);
-  // Counts what replaces the defaults shown: a broadcast, or a change made
-  // here. A reply asked for before the latest of them is out of date.
   const defaultsRevisionRef = useRef(0);
-  // The loads of the defaults started here: only the newest one's answer is
-  // used.
   const defaultsLoadRef = useRef(0);
-  // Changes made here that are still being sent, and the last of them: each
-  // waits for the one before, so their per-surface requests never interleave.
   const unsentDefaultChangesRef = useRef(0);
   const lastDefaultChangeRef = useRef<Promise<unknown>>(Promise.resolve());
   const [globalRules, setGlobalRules] = useState<ApprovalRule[]>([]);
@@ -1028,9 +903,6 @@ export function ApprovalsTab(): JSX.Element {
   const loadDefaults = useCallback((): Promise<void> => {
     const started = defaultsLoadRef.current + 1;
     defaultsLoadRef.current = started;
-    // What this load returns is shown unless something newer arrives while
-    // it is out. That is judged per load, never from a flag an earlier one
-    // left.
     const revision = defaultsRevisionRef.current;
     const isOutOfDate = (): boolean =>
       defaultsLoadRef.current !== started ||
@@ -1039,11 +911,6 @@ export function ApprovalsTab(): JSX.Element {
       .loadPreferences()
       .then((prefs) => {
         if (isOutOfDate()) return;
-        // Stand-ins are no answer. A failed load is shown only while the
-        // host has confirmed nothing. A page shown again keeps the defaults
-        // the host gave it earlier in this window, and its control stays
-        // usable: each change reads the stored defaults again before it
-        // sends anything.
         if (!holdsStoredPreferences(prefs)) {
           setUnconfirmedDefaultsLoad(standInRowLoad(prefs));
           return;
@@ -1070,21 +937,11 @@ export function ApprovalsTab(): JSX.Element {
         ? window.api.onPreferencesSynced((preferences) => {
             if (!holdsStoredPreferences(preferences)) return;
             hostDefaultsRef.current = preferences.approvalDefaults;
-            // The host broadcasts after each per-surface request of a change
-            // made here. Those are steps of that change, not newer state: one
-            // superseding it would hide a later step's failure and show the
-            // mode half applied. The reply to the last step is shown instead.
             if (unsentDefaultChangesRef.current > 0) return;
             defaultsRevisionRef.current += 1;
             setDefaults(preferences.approvalDefaults);
           })
         : undefined;
-    // Settings keeps this page mounted while another is shown, and runs this
-    // again when it comes back: the page heard no broadcast meanwhile, so it
-    // loads again, and the control waits for the answer. Nothing is loaded
-    // while a change made here is still being sent: the host could answer
-    // between its requests, with the mode half applied. That change's reply,
-    // or the reload after its failure, is shown instead.
     if (unsentDefaultChangesRef.current === 0) {
       setRefreshingDefaults(true);
       void loadDefaults().finally(() => {
@@ -1096,7 +953,6 @@ export function ApprovalsTab(): JSX.Element {
       .then((response) => {
         if (cancelled) return;
         setGlobalRules(response.global);
-        // The latest read wins: a failure kept from an earlier showing ends.
         setGlobalRulesError(null);
       })
       .catch((error: unknown) => {
@@ -1110,7 +966,6 @@ export function ApprovalsTab(): JSX.Element {
       });
     return (): void => {
       cancelled = true;
-      // A load still out is not used: the next showing loads again.
       defaultsLoadRef.current += 1;
       setRefreshingDefaults(false);
       unsubscribePreferencesSynced?.();
@@ -1156,11 +1011,8 @@ export function ApprovalsTab(): JSX.Element {
   function handleDefaultChange(mode: ApprovalMode): void {
     const confirmed = hostDefaultsRef.current;
     if (!defaults || !confirmed || refreshingDefaults) return;
-    // Wider or not is judged on the mode the person chose from. Which
-    // surfaces get it is judged on what the host has when it is sent.
     const choice = approvalDefaultChoice(defaults, mode);
     const surfaces = approvalDefaultSurfacesToSet(defaults, choice);
-    // No surface is wider than the choice, which is then the mode shown.
     if (surfaces.length === 0) return;
     const requestRevision = defaultsRevisionRef.current + 1;
     defaultsRevisionRef.current = requestRevision;
@@ -1168,16 +1020,8 @@ export function ApprovalsTab(): JSX.Element {
     for (const surface of surfaces) next[surface] = mode;
     setDefaults(next);
     setDefaultsError(null);
-    // Clear send-time defaults immediately so a privileged cached value can
-    // never survive a hard flip to Ask while persistence is in flight.
     invalidateApprovalDefaults();
     useChatStore.setState({ approvalDefaultsCache: {} });
-    // Send only the chosen mode. `savePreferences({ approvalDefaults: next })`
-    // would persist a snapshot built when this tab loaded, over whatever was
-    // saved since (CAN-3055). The main handler merges inside the preferences
-    // write queue.
-    // Until the last request is answered, broadcasts are not shown (see the
-    // sync listener): the mode chosen above stays on screen.
     unsentDefaultChangesRef.current += 1;
     const sent = lastDefaultChangeRef.current.then(() =>
       sendApprovalDefaultChoice(
@@ -1188,7 +1032,6 @@ export function ApprovalsTab(): JSX.Element {
         },
       ),
     );
-    // A failed change reaches its handlers below; the next one still runs.
     lastDefaultChangeRef.current = Promise.allSettled([sent]);
     void sent
       .finally(() => {
@@ -1196,10 +1039,6 @@ export function ApprovalsTab(): JSX.Element {
       })
       .then((result) => {
         if (defaultsRevisionRef.current !== requestRevision) return;
-        // The newest the host has said: a write from elsewhere announced
-        // after the last reply is newer than that reply. With no result the
-        // host's stored defaults could not be read, and the control goes
-        // back to the last ones it confirmed.
         setDefaults(hostDefaultsRef.current ?? result?.defaults ?? confirmed);
         invalidateApprovalDefaults();
         useChatStore.setState({ approvalDefaultsCache: {} });
@@ -1214,12 +1053,8 @@ export function ApprovalsTab(): JSX.Element {
         const appError = toAppError(resolveClientAppError(error));
         if (appError)
           setDefaultsError(
-            // Main writes its own sentence when it refuses the change, such
-            // as a wider mode asked for from a paired computer.
             inlineFailureWithMainSentence(appError, DEFAULT_MODE_SAVE_FAILED),
           );
-        // The change may have reached some surfaces and not others. Unless
-        // the host says which, nothing shown is confirmed now.
         const unconfirm = (load: UnconfirmedRowLoad): void => {
           hostDefaultsRef.current = null;
           setDefaults(null);
@@ -1371,7 +1206,6 @@ export function ApprovalsTab(): JSX.Element {
     [selectedWorkspaceId, rollbackProjectRules],
   );
 
-  // The first load is out: the page waits for it, as before.
   if (defaults === null && unconfirmedDefaultsLoad === null) {
     return (
       <SettingsPage title="Permissions" dataTestId="settings-approvals-section">
@@ -1390,7 +1224,6 @@ export function ApprovalsTab(): JSX.Element {
 
   return (
     <SettingsPage title="Permissions" dataTestId="settings-approvals-section">
-      {/* Bot modes (CAN-10158): how much your Bots do on their own. */}
       <DesktopBotModeSettings />
       <SettingsSection>
         <DesktopErrorBanner
@@ -1435,8 +1268,6 @@ export function ApprovalsTab(): JSX.Element {
                   value={
                     defaults === null ? null : widestApprovalDefault(defaults)
                   }
-                  // With no mode from the host the dropdown is empty, where
-                  // it would otherwise draw its first option as the value.
                   placeholder=""
                   disabled={defaults === null || refreshingDefaults}
                   busy={refreshingDefaults}
@@ -1449,7 +1280,6 @@ export function ApprovalsTab(): JSX.Element {
           />
           {orchestratorAccess.loaded ? (
             <AppAdvisorProjectAgentAccessControl
-              layout="settings-rows"
               subject={botsEnabled ? 'bots' : 'orchestrator'}
               value={orchestratorAccess.value}
               ownerOptions={ownerOptions}
@@ -1459,8 +1289,9 @@ export function ApprovalsTab(): JSX.Element {
             />
           ) : orchestratorAccess.loadFailure === null ? null : (
             <SettingsRow
-              // The label the control gives this row once it has a value.
-              label={`${ORCHESTRATOR_LABEL} access`}
+              label={projectAgentAccessLabel(
+                botsEnabled ? 'bots' : 'orchestrator',
+              )}
               description={
                 <SettingsRowFailureText
                   failure={orchestratorAccess.loadFailure}
@@ -1485,6 +1316,8 @@ export function ApprovalsTab(): JSX.Element {
         </SettingsSection>
       ) : null}
 
+      <DesktopBotRulesSection />
+
       <SettingsSection
         title="Rules"
         description="Always allow or deny a tool, command, file, or host."
@@ -1508,8 +1341,6 @@ export function ApprovalsTab(): JSX.Element {
         </SettingsGroup>
       </SettingsSection>
 
-      {/* Project rules stay here until Project settings can edit them (the
-          blueprint moves them there). */}
       <SettingsSection
         title="Project rules"
         description="Always allow or deny something in one project."
@@ -1529,8 +1360,6 @@ export function ApprovalsTab(): JSX.Element {
                 : { details: projectRulesError.details })}
               testId="approval-project-rules-error"
             />
-            {/* The project picker is the group's first row: the rules
-                under it belong to the project it names. */}
             <SettingsGroup dataTestId="approval-project-rules-table">
               <SettingsRow
                 label="Project"
@@ -1545,7 +1374,6 @@ export function ApprovalsTab(): JSX.Element {
                     }))}
                     value={selectedWorkspaceId}
                     onValueChange={setSelectedWorkspaceId}
-                    // Project names are the user's own; mask the label text.
                     replayPrivacy={{
                       maskClassName: POSTHOG_REPLAY_MASK_CLASS,
                     }}
@@ -1564,7 +1392,6 @@ export function ApprovalsTab(): JSX.Element {
           </>
         )}
       </SettingsSection>
-      {/* Whether agents may write to the Feed: a permission like the rest. */}
       <LedgerAgentRecordingSection />
     </SettingsPage>
   );

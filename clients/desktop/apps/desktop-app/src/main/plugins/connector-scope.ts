@@ -12,21 +12,11 @@ import {
 import { readConnectorScopeInDaemon } from '../lib/daemon-organization-layer-route';
 import { pluginDefaultsWorkspaceId } from './plugin-defaults-revision';
 
-/** Where a chat or run's connectors are resolved. */
 export interface ConnectorScopeTarget {
   projectId: string;
   worktreeId: string;
 }
 
-/**
- * The connector scope of a chat or run (CAN-6231), from its workspace's
- * persisted ownership. Surfaces outside a workspace (App Advisor, the
- * pipeline editor, a standalone chat with no workspace) are Personal, as are
- * plan and review chats, which inherit no defaults
- * (`chatSurfaceUsesGlobalPluginDefaults`). Never throws: an owner that cannot
- * be read is the organization case it cannot rule out
- * (`connectorScopeForOwnership`).
- */
 export async function resolveConnectorScope(
   target: ConnectorScopeTarget,
 ): Promise<ConnectorScope> {
@@ -45,6 +35,4 @@ export async function resolveConnectorScope(
   }
 }
 
-// All callers now read the daemon's authoritative W5 view. No config-write
-// subscription or ownership memo survives on the desktop.
 export const resolveCachedConnectorScope = resolveConnectorScope;

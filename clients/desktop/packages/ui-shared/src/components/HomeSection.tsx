@@ -27,7 +27,6 @@ const HomeSectionsContext = createContext<HomeSectionsContextValue | null>(
   null,
 );
 
-/** Scope may sit above portals; the restore control stays beside the composer. */
 export function HomeSectionsProvider({
   children,
   fallbackFocusRef,
@@ -99,7 +98,6 @@ function HomeSectionsRestore(): JSX.Element | null {
     </div>
   );
 }
-/** Closing suggestions only changes visibility for this page session. */
 export function HomeSections({
   children,
   fallbackFocusRef,
@@ -131,7 +129,6 @@ export interface HomeSectionProps {
   onVisibilityChange?: (visible: boolean) => void;
 }
 
-/** Shared below-composer section: one alignment rail, divider and ••• menu. */
 export function HomeSection({
   sectionId,
   title,
@@ -200,10 +197,6 @@ export function HomeSection({
             >
               {title}
             </Heading>
-            {/* Shown while the section is hovered or focused, or its menu is
-              open (the menu portals out of the section); always on touch.
-              It bleeds 6px past the divider into the column a row's
-              trailing control sits in (SuggestionRowTrailing, 10px in). */}
             <span
               data-testid={`home-section-actions-${sectionId}`}
               className="-mr-1.5 flex opacity-0 transition-opacity group-hover/home-section:opacity-100 group-focus-within/home-section:opacity-100 has-[[aria-expanded=true]]:opacity-100 pointer-coarse:opacity-100 [@media(hover:none)]:opacity-100"

@@ -1,33 +1,3 @@
-/**
- * Bundled brand logos for curated MCP catalog keys (CAN-1809), inlined as
- * SVG data URIs so MCP surfaces (suggestion chips, capability pickers, the
- * browse dialog, server lists) render logos without network access or
- * catalog `logoUrl` data. Resolved by the shared `McpServerLogo`, which
- * prefers a bundled mark over the host-resolved remote catalog logo; keys
- * match `CuratedMcpServerEntry.key`.
- *
- * Two generations of artwork coexist here:
- *
- * - The original 8 design-provided marks (atlassian, figma, github, linear,
- *   notion, sentry, slack, stripe): 24x24 full-bleed brand marks, unchanged.
- * - The extended set: brand glyphs sourced from SVG libraries (SVGL, Simple
- *   Icons, Iconify's thesvg/vscode-icons collections) and first-party vendor
- *   assets, composed onto a 44-unit disc (white or brand-colored) with a
- *   ~23% safe area and alpha-weighted optical centering, so circular crops
- *   can never cut a mark. Two entries (fireflies, otter-ai) embed a raster
- *   favicon inside the SVG disc because no vector source exists; Plaud and
- *   Reclaim use official circular PNG assets wrapped in SVG data URIs. Every
- *   mark was visually audited;
- *   heuristic name matches that resolved to the wrong brand were excluded and
- *   those keys fall back to the catalog logo or generic icon.
- *
- * Browser-only: the final normalization uses the standard browser `btoa`
- * global and this module must not be imported during Node SSR.
- *
- * The set is data-only: regenerating or extending it means re-running the
- * compose pipeline (fetch glyph, measure bbox + centroid, inset on disc,
- * re-encode as a base64 data URI) or hand-adding a same-format entry.
- */
 const RAW_MCP_BRAND_LOGOS: Readonly<Record<string, string>> = {
   'adobe-creativity':
     'data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHhtbG5zOnhsaW5rPSJodHRwOi8vd3d3LnczLm9yZy8xOTk5L3hsaW5rIiB2aWV3Qm94PSIwIDAgNDQgNDQiPjxjaXJjbGUgY3g9IjIyIiBjeT0iMjIiIHI9IjIyIiBmaWxsPSIjRkZGRkZGIi8+PHN2ZyB4PSIxMC4wMCIgeT0iMTAuMDAiIHdpZHRoPSIyNC4wMCIgaGVpZ2h0PSIyNC4wMCIgdmlld0JveD0iMC40MjMgLTkuMDk2IDkwLjQzMiA5MC40MzIiIHByZXNlcnZlQXNwZWN0UmF0aW89InhNaWRZTWlkIG1lZXQiPjxnIGZpbGw9Im5vbmUiPgo8ZyBjbGlwLXBhdGg9InVybCgjY2xpcDBfOTA2XzE4MzkpIj4KPHBhdGggZD0iTTU2Ljk2ODYgMEg5MC40MzE4VjgwTDU2Ljk2ODYgMFoiIGZpbGw9IiNFQjEwMDAiLz4KPHBhdGggZD0iTTMzLjQ2MzIgMEgwVjgwTDMzLjQ2MzIgMFoiIGZpbGw9IiNFQjEwMDAiLz4KPHBhdGggZD0iTTQ1LjE4MjEgMjkuNDY2OEw2Ni41MTk5IDgwLjAwMDJINTIuNTY1N0w0Ni4xOTgyIDYzLjk0NjFIMzAuNjE4Mkw0NS4xODIxIDI5LjQ2NjhaIiBmaWxsPSIjRUIxMDAwIi8+CjwvZz4KPGRlZnM+CjxjbGlwUGF0aCBpZD0iY2xpcDBfOTA2XzE4MzkiPgo8cmVjdCB3aWR0aD0iOTAuNDMxOCIgaGVpZ2h0PSI4MCIgZmlsbD0id2hpdGUiLz4KPC9jbGlwUGF0aD4KPC9kZWZzPgo8L2c+PC9zdmc+PC9zdmc+',
@@ -346,14 +316,6 @@ export const MCP_BRAND_LOGOS: Readonly<Record<string, string>> =
     ]),
   );
 
-/**
- * New Customize only (the customize-discovery Labs experiment): marks for
- * popular servers with no catalog logo (DeepWiki, and the catalog entries
- * with neither a bundled mark nor an author URL). Each is the brand's own
- * site icon, inset on the shared white disc, since their sites refuse
- * automated icon fetches or declare none. Kept out of `MCP_BRAND_LOGOS`, so
- * a surface with the experiment off renders as before.
- */
 export const DISCOVERY_BRAND_LOGOS: Readonly<Record<string, string>> = {
   deepwiki:
     'data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHhtbG5zOnhsaW5rPSJodHRwOi8vd3d3LnczLm9yZy8xOTk5L3hsaW5rIiB2aWV3Qm94PSIwIDAgNDQgNDQiPjxkZWZzPjxjbGlwUGF0aCBpZD0iciI+PHJlY3QgeD0iMTAiIHk9IjEwIiB3aWR0aD0iMjQiIGhlaWdodD0iMjQiIHJ4PSI1Ii8+PC9jbGlwUGF0aD48L2RlZnM+PGNpcmNsZSBjeD0iMjIiIGN5PSIyMiIgcj0iMjIiIGZpbGw9IiNGRkZGRkYiLz48aW1hZ2UgaHJlZj0iZGF0YTppbWFnZS9wbmc7YmFzZTY0LGlWQk9SdzBLR2dvQUFBQU5TVWhFVWdBQUFJQUFBQUNBQ0FNQUFBRDA0Skg1QUFBQVkxQk1WRVVPRUJYLy8vOEFBQUFBQlEwOVBrRHI2K3NLRFJNQUFBaHdjWFBhMnRzek16VUFBQU1HQ1JEVjF0Y3BLaTFYV0ZyeTh2TDUrZmtpSXlmRnhjYkt5OHlhbXB4bVoybms1T1c2dXJ5dnI3R25xS2lSa3BTSmlvd1ZGaHA3ZTMxSFNFb2FIQjhIcXdZWkFBQUI4VWxFUVZSNG5PMll5WHFyTUF4R1FZQk53R0NHTUNVTWVmK252Q1pOU0JxOGxlbHQvN1BqWTZGakl5VFpuZ2NBQUFBQUFBQUFBQUFBQUFEL0lTSWxTZytNSDFCYjk1clVRZUVWNVVQaCs4VkZrVGdndktEcWFzS3ZST1BrWGlHbE9mTTN6akZKdC9GbFdKZitHMldmQnk3anE2VHpQOGdxbHdKQkdIMEtuQktYYVFDQm55N0FYeG90QXRIeXFBU0NTTEZYQll1QTM5RDlsVXoxMlI5QzVnWmhFeWcxcFVwU01xd1ZxcnNLY2kxZ3V0S1NoODN6UmFjbFk2TVdWYjhYV0hmaC9hSFdqQzBxeU1mU3F2QXRMNXVKejBCUmRTbTJ6YStiWWRjY1Zsck9SRERqMFBrcmpCbUtpRzVYaTBETW1va2VlYkZKdVZNclU3RnV5Y1c1Z0trNXQyWk1IMEdDZll0bUYxalh2V1c2Q09vREJEejVLcnEwL3pYWkJTVHBoWjZ6V0pXNUZsQVU5bVU1SkY5MW4yYlhTVWg1YzY4RTBWaVozNUIwNFZhQXFOMnkvalRydHJmRVp4UlFVdSsvK0k0NjRXcktZbXBzQy81T05FOXNjNG0xSGZ2WjNNYlpzMGNWVGM3WkRHMEM0NXFLRk44L1Rka3ZyRE9SVGFDL0wxaFFiczZzWFN0NHJ3MHNBb1YrWkx5aXFTWHVDbWdkeTdjdEYveUg5WjkrTUlIQUh4RHc1UHd4ZjNXdDIwc2lVMjh1YjkwZ2Fpcis0ZXNEbFM3bloveWEreXhxSjMzVS9VeTd2cVBib09wYUZ1UE4rZTYvRURRRmg5elR2bEJIM1ZRREFBQUFBQUFBQUFBQUFBQitJLzhBWHBVVmVTSjRsdFFBQUFBQVNVVk9SSzVDWUlJPSIgeD0iMTAiIHk9IjEwIiB3aWR0aD0iMjQiIGhlaWdodD0iMjQiIHByZXNlcnZlQXNwZWN0UmF0aW89InhNaWRZTWlkIG1lZXQiIGNsaXAtcGF0aD0idXJsKCNyKSIvPjwvc3ZnPg==',
@@ -376,7 +338,6 @@ export const DISCOVERY_BRAND_LOGOS: Readonly<Record<string, string>> = {
     'data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHhtbG5zOnhsaW5rPSJodHRwOi8vd3d3LnczLm9yZy8xOTk5L3hsaW5rIiB2aWV3Qm94PSIwIDAgNDQgNDQiPjxkZWZzPjxjbGlwUGF0aCBpZD0iciI+PHJlY3QgeD0iMTAiIHk9IjEwIiB3aWR0aD0iMjQiIGhlaWdodD0iMjQiIHJ4PSI1Ii8+PC9jbGlwUGF0aD48L2RlZnM+PGNpcmNsZSBjeD0iMjIiIGN5PSIyMiIgcj0iMjIiIGZpbGw9IiNGRkZGRkYiLz48aW1hZ2UgaHJlZj0iZGF0YTppbWFnZS9wbmc7YmFzZTY0LGlWQk9SdzBLR2dvQUFBQU5TVWhFVWdBQUFJQUFBQUNBQ0FNQUFBRDA0Skg1QUFBQVkxQk1WRVVhR2hyLy8vOEFBQUFYRnhjZkh4LzcrL3ZyNitzT0RnNFNFaExLeXNvSUNBajM5L2VucDZmdjcrL2MzTnlabVpsalkyTkZSVVZlWGw1TlRVMDJOamF1cnE3VDA5TjJkblpaV1Zrb0tDaU5qWTNBd01DQ2dvSnBhV21nb0tDMXRiVTlQVDM4N0JyWEFBQUI4MGxFUVZSNG5PMmE3VzZDTUJTRzRWUnBLUUpUUUVFZDIvMWY1WWJRcWxoY3FMWW04MzMrblRRdFQ5S1BjTm9UQkFBQUFBQUFBQUFBd0I5d0ltSGJWeER4aHovL3Njclh4R3o2TWxxM3E4MWpDckpJdzEreWhZVUJDN0t1YjFKSSsrK0xNdXhKYVg1blNvYk9qZlVVQmhRUFk0VDViQVBLVmQvWXdsNE5vc1lJdC9NRk10M1pXb0F0OUJqejUwRFBRQmphcktDeFFEUmZZQW1CTnhGZ1U0UDdFU0FxUzVwbzhpREFxTzNhS3FPQkR3SGE5bzNHVThxREFPMVZxK21nOWlFUTNXMzFJS0JiVGFjOUJDQUFBUWhBQUFJUWNDVEFpZlI5d2EyQTZGcTVTd0VxNGlnNmxHUVdvT0lRUlhGTjdnUlV4bnNra3dBZCs2RC9RWE1oSUQ5VldQQmJBYkZXMFU0NkVqaG4zS2VVZnlSd3Zrekl5SldBRHBjbWdlUTY5Qyt3bkFvaEFBRUlRQUFDRUlBQUJKd0o2SCt3K0RVQ29sQmhLVjRpRUZEZFIvWDRQOXlYUUNCbGU0aHoyVDhNZWhWUWIxaXN5OFdHNFNsMUw2QlhuZW1HbnI1VTYzaE5QazFBTkVPVVNNT1FqS2xQTnFNMStjVGNzRDRsSDJsamZKRG1pOVAxK2ZCWTdDWTc1clNycXMrcDkzeEJtNnJhRGZtNXF3c0tlYmNrZ0JPcHQvSi84V3gzc2UreStRSlBlTHkrMkhmNytRTHQxYTYwUTN3UFkxZ1ZNS2lEcWJHZUFiM3Z0dHltaElPZkppRmFQMURDMFJleHRQWkZMSG0rc2EvQjBRb3ZMZU1CQUFBQUFBQUFBUEFHL0FEZDV4dXEzQzVRdXdBQUFBQkpSVTVFcmtKZ2dnPT0iIHg9IjEwIiB5PSIxMCIgd2lkdGg9IjI0IiBoZWlnaHQ9IjI0IiBwcmVzZXJ2ZUFzcGVjdFJhdGlvPSJ4TWlkWU1pZCBtZWV0IiBjbGlwLXBhdGg9InVybCgjcikiLz48L3N2Zz4=',
 };
 
-/** Every bundled mark New Customize may show: the shared ones and its own. */
 export const CUSTOMIZE_BRAND_LOGOS: Readonly<Record<string, string>> = {
   ...MCP_BRAND_LOGOS,
   ...DISCOVERY_BRAND_LOGOS,
@@ -384,12 +345,6 @@ export const CUSTOMIZE_BRAND_LOGOS: Readonly<Record<string, string>> = {
 
 const SVG_DATA_URI_PREFIX = 'data:image/svg+xml;base64,';
 
-/**
- * These bundled glyphs are white, black, or near-black once their authored
- * backing is removed. Keep the original contrasting artwork in prompt rows
- * as well as catalog tiles. Colored floating marks retain their existing
- * treatment; no inversion or recoloring changes their brand colors.
- */
 const FLOATING_MARKS_REQUIRING_BACKING = new Set([
   'airtable',
   'atlassian',
@@ -437,12 +392,6 @@ const FLOATING_MARKS_REQUIRING_BACKING = new Set([
   'zapier',
 ]);
 
-/**
- * Prompt rows need the brand glyph without the extended catalog artwork's
- * baked-in disc. Original 24-unit marks lose their full-canvas background;
- * composed 44-unit assets are reframed to their inner 24-unit glyph and lose
- * the outer circle entirely.
- */
 export const MCP_FLOATING_BRAND_LOGOS: Readonly<Record<string, string>> =
   Object.fromEntries(
     Object.entries(MCP_BRAND_LOGOS).map(([key, dataUri]) => {
@@ -475,12 +424,6 @@ export const MCP_FLOATING_BRAND_LOGOS: Readonly<Record<string, string>> =
 
 const tileBrandMarks = new Map<string, string>();
 
-/**
- * A bundled mark for New Customize's rounded-square tiles (Sergii's QA): a
- * mark composed on a 44-unit disc gets a full square of the disc's colour
- * instead, so the tile's corner radius, not a circle, frames it. Full-bleed
- * 24-unit marks, raster wraps and any other art are returned unchanged.
- */
 export function tileBrandMark(dataUri: string): string {
   if (!dataUri.startsWith(SVG_DATA_URI_PREFIX)) return dataUri;
   const cached = tileBrandMarks.get(dataUri);

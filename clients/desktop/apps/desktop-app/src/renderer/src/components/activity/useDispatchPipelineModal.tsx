@@ -22,6 +22,7 @@ import {
   type PipelineExecutionStartResult,
 } from '@canopy/execution-engine/types/pipeline';
 import { WORKFLOW_RUN_STARTED_TOAST } from '@canopy/ui-app/workflows';
+import { trackProductEvent } from '@canopy/ui-app/product-events';
 import { extractIpcErrorMessage } from '@/lib/errors';
 import { useGitHubStore } from '@/stores/githubStore';
 import {
@@ -36,20 +37,25 @@ import { cloudRunPipelineId } from './pipelineRunOn';
 export interface DispatchPipelineTarget {
   projectId: string;
   worktreeId: string;
-  /**
-   * Preselects this pipeline in the modal's select step (CAN-2361 PR2b:
-   * share-landing "Try now"). Preselect only — Run stays an explicit click.
-   */
   initialPipelineId?: string;
 }
 
-/** Workflows' Run, which needs no selected task (CAN-4542). */
 export interface WorkflowsRunOptions {
   initialPipelineId?: string;
-  /** Opens on that pipeline's run settings, as its editor's Run does. */
   startOnSettings?: boolean;
-  /** The selected task, offered as **Current task**. */
   currentTarget?: { projectId: string; worktreeId: string };
+}
+
+function trackWorkflowRunStarted(
+  pipeline: PipelineData,
+  runOn: 'local' | 'cloud',
+  scope: 'task' | 'global',
+): void {
+  trackProductEvent('Workflow run started', {
+    run_on: runOn,
+    run_scope: scope,
+    pipeline_source: pipeline.info.source,
+  });
 }
 
 interface DispatchPipelineModalController {
@@ -68,30 +74,21 @@ export function pipelineStartedToast(
     : PIPELINE_STARTED_TOAST;
 }
 
-/** The started toast of a cloud run (CAN-6187). */
 function cloudRunStartedToast(run: CloudPipelineRunStarted): string {
   return run.admission === 'waiting'
     ? 'Pipeline queued in the cloud. It starts when one of your other cloud runs ends.'
     : 'Pipeline started in the cloud.';
 }
 
-/**
- * A start sent from a Run dialog that has since closed may have been
- * recorded (CAN-6869): its launch stays, so running it again resends it.
- */
 const CLOUD_RUN_MAYBE_STARTED_TOAST =
   'The cloud run may have started. Check Workflows › Runs before you run it again.';
 
-/** Shown once the wait for a task's cloud worktree runs out (CAN-6869). */
 const CLOUD_WORKTREE_STILL_PREPARING =
   'The cloud worktree is still being set up. Run again to keep waiting.';
 
-/** How long a task's cloud run waits before asking again while its cloud worktree is set up. */
 const CLOUD_WORKTREE_PREPARING_RETRY_MS = 10_000;
-/** About five minutes of setup before the dialog stops asking. */
 const CLOUD_WORKTREE_PREPARING_ATTEMPTS = 30;
 
-/** One cloud launch: where it goes, and a task's repository (CAN-6869). */
 interface CloudLaunchTarget {
   pipeline: PipelineData;
   inputs: Record<string, string>;
@@ -99,24 +96,17 @@ interface CloudLaunchTarget {
   selectedRepoId: string | undefined;
 }
 
-/** A cloud run waiting on the user's cloud model choices (CAN-6174). */
 interface PendingCloudModels extends CloudLaunchTarget {
   preflight: CloudModelPreflightResult;
   error: string | null;
 }
 
-/**
- * A task's cloud run waiting on the person's word about what isn't on
- * GitHub (CAN-6869): nothing is pushed until they confirm.
- */
 interface PendingCloudCheckout extends CloudLaunchTarget {
   state: CloudPipelineRunCheckoutState;
   error: string | null;
-  /** `error` is main's `cloud_unavailable` refusal (signed out), not a failure. */
   errorRefused: boolean;
 }
 
-/** Who owns a cloud run: its owner with no project, or a task's chosen one. */
 function cloudRunOwner(destination: PipelineRunDestination): string {
   return destination.kind === 'global'
     ? destination.owner
@@ -129,11 +119,6 @@ function waitFor(ms: number): Promise<void> {
   });
 }
 
-/**
- * One idempotency key per cloud launch (workflow, inputs and owner), and the
- * cloud models confirmed for it, kept until the launch is settled so a retry
- * resends the same start (CAN-6187).
- */
 interface CloudLaunch {
   request: string;
   key: string;
@@ -141,31 +126,12 @@ interface CloudLaunch {
     preflight: CloudModelPreflightResult;
     choices: CloudModelChoice[];
   };
-  /** A start went out and may have been recorded: resend it unchanged. */
   unsettled?: true;
-  /**
-   * A send of it started the run: its key is spent, and a late answer of an
-   * earlier send never brings the launch back (CAN-6869).
-   */
   started?: true;
-  /**
-   * Sends of this launch still out (CAN-6869). A Run dialog closed meanwhile
-   * keeps the launch, since any of them may record the run.
-   */
   sending?: number;
-  /**
-   * The repository, branch and head the person confirmed the push warning
-   * for (CAN-6869): every later send of this launch carries them, so a model
-   * choice after it doesn't ask again while the task still stands there.
-   */
   checkout?: CloudPipelineRunCheckoutConfirmation;
 }
 
-/**
- * The cloud launch in progress, shared by every Run dialog host and kept
- * across their remounts: a start that may have been recorded is resent
- * under its key from whichever dialog runs it next (CAN-6869).
- */
 const sharedCloudLaunch: { current: CloudLaunch | null } = { current: null };
 
 export function useDispatchPipelineModal(): DispatchPipelineModalController {
@@ -181,11 +147,7 @@ export function useDispatchPipelineModal(): DispatchPipelineModalController {
   );
   const [cloudCheckout, setCloudCheckout] =
     useState<PendingCloudCheckout | null>(null);
-  // Bumped when the dialog closes, so a start waiting for its cloud
-  // worktree stops asking (CAN-6869).
   const cloudLaunchGeneration = useRef(0);
-  // A start is only waiting for its cloud worktree (CAN-6869): the Run
-  // dialog may close, which stops the waiting, and Run can't start another.
   const cloudPreparing = useRef(false);
   const [cloudPreparingShown, setCloudPreparingShown] = useState(false);
   const cloudLaunch = sharedCloudLaunch;
@@ -193,11 +155,7 @@ export function useDispatchPipelineModal(): DispatchPipelineModalController {
     target ?? workflowsRun?.currentTarget ?? null,
   );
 
-  // The launch this host started last, which its unmount may let go of.
   const ownLaunch = useRef<CloudLaunch | null>(null);
-  // A host that unmounts (navigating away) stops waiting as closing does: no
-  // further start goes out with no dialog to show or cancel it. Its launch
-  // stays while a send of it may yet be recorded (CAN-6869).
   useEffect(() => {
     const generation = cloudLaunchGeneration;
     const preparing = cloudPreparing;
@@ -224,14 +182,11 @@ export function useDispatchPipelineModal(): DispatchPipelineModalController {
     setCloudCheckout(null);
     setDispatchRunError(null);
     cloudLaunchGeneration.current += 1;
-    // A launch with a send still out may yet be recorded: it stays, so the
-    // same workflow run again reuses its key.
     if (
       cloudLaunch.current?.unsettled !== true &&
       (cloudLaunch.current?.sending ?? 0) === 0
     )
       cloudLaunch.current = null;
-    // A start waiting for its cloud worktree stops here.
     cloudPreparing.current = false;
     setCloudPreparingShown(false);
     setDispatchRunning(false);
@@ -260,14 +215,6 @@ export function useDispatchPipelineModal(): DispatchPipelineModalController {
     setDispatchRunError(null);
   }, []);
 
-  /**
-   * Starts a run in the cloud through main (CAN-6187): the model preflight
-   * first, so model steps that need a cloud model ask before anything runs.
-   * It never falls back to this computer. A task's run (CAN-6869) goes at
-   * its pushed branch: main asks first about what isn't on GitHub, pushes
-   * only once the person confirms, and the start waits while its cloud
-   * worktree is set up.
-   */
   const startCloudRun = useCallback(
     async (
       launchTarget: CloudLaunchTarget,
@@ -276,26 +223,18 @@ export function useDispatchPipelineModal(): DispatchPipelineModalController {
           preflight: CloudModelPreflightResult;
           choices: CloudModelChoice[];
         };
-        /** What the person confirmed the push warning for. */
         checkout?: CloudPipelineRunCheckoutConfirmation;
       },
     ): Promise<void> => {
       const { pipeline, inputs, destination, selectedRepoId } = launchTarget;
-      // One launch waits at a time; Run stays off meanwhile.
       if (cloudPreparing.current) return;
       setDispatchRunning(true);
       setDispatchRunError(null);
-      // A retry from the push dialog clears its error, so a failure with the
-      // same text is sighted again.
       if (confirmed?.checkout !== undefined)
         setCloudCheckout((current) =>
           current ? { ...current, error: null, errorRefused: false } : current,
         );
-      // Once a wait for the cloud worktree closed the confirmations, every
-      // later answer belongs to the Run dialog, which is what's showing.
       let confirmationsClosed = false;
-      // `refused` marks an expected refusal the checkout dialog must not
-      // record as a failure.
       const fail = (message: string, refused = false): void => {
         if (confirmationsClosed) setDispatchRunError(message);
         else if (confirmed?.models)
@@ -329,9 +268,6 @@ export function useDispatchPipelineModal(): DispatchPipelineModalController {
       )
         cloudLaunch.current = { request, key: crypto.randomUUID() };
       ownLaunch.current = cloudLaunch.current;
-      // Choices confirmed after a refusal that recorded nothing replace any
-      // earlier ones. Once a start may have been recorded, the retry resends
-      // exactly that start until the launch is settled.
       if (confirmed?.models && cloudLaunch.current.unsettled !== true)
         cloudLaunch.current.confirmed = confirmed.models;
       if (confirmed?.checkout !== undefined)
@@ -340,11 +276,7 @@ export function useDispatchPipelineModal(): DispatchPipelineModalController {
       const checkout = launch.checkout;
       const sent = launch.confirmed;
       const generation = cloudLaunchGeneration.current;
-      // The dialog closed while a start that may have been recorded was
-      // out: the launch keeps its key, so running the same workflow again
-      // resends that start instead of recording a second one.
       const keepAfterClose = (): void => {
-        // Already started by another send: nothing to keep or tell.
         if (launch.started === true) return;
         launch.unsettled = true;
         if (cloudLaunch.current === null) cloudLaunch.current = launch;
@@ -352,9 +284,6 @@ export function useDispatchPipelineModal(): DispatchPipelineModalController {
           .getState()
           .addToast(CLOUD_RUN_MAYBE_STARTED_TOAST, 'warning', undefined, {
             category: 'Pipeline',
-            // Not a failure: the start's outcome is unknown, so it stays
-            // until the person has seen it, and shows even with in-app
-            // notifications off, as the answer to their own Cancel.
             persistent: true,
             forceInApp: true,
           });
@@ -363,7 +292,6 @@ export function useDispatchPipelineModal(): DispatchPipelineModalController {
         const sendOnce = (): Promise<CloudPipelineRunStartResult> =>
           window.pipelines.execute(pipeline.content, {
             pipelineId,
-            // A task's folder is main's to resolve, from its ids (CAN-6869).
             ...(task === null
               ? { scope: 'global', target: { scope: 'global' } }
               : { scope: 'worktree', ...task }),
@@ -395,7 +323,6 @@ export function useDispatchPipelineModal(): DispatchPipelineModalController {
                 }
               : {}),
           });
-        // Counted while out, so a dialog closed meanwhile keeps the launch.
         const send = async (): Promise<CloudPipelineRunStartResult> => {
           launch.sending = (launch.sending ?? 0) + 1;
           try {
@@ -404,17 +331,18 @@ export function useDispatchPipelineModal(): DispatchPipelineModalController {
             launch.sending = (launch.sending ?? 1) - 1;
           }
         };
-        // The Run dialog (or its host) went while a send was out: a run it
-        // started is still told, the launch stays while it may be recorded,
-        // and a newer launch in the shared slot is never touched.
         const answeredAfterClose = (
           answer: CloudPipelineRunStartResult,
         ): void => {
-          // Started: the run is recorded under its key, which is spent.
-          // Refused with nothing recorded: spent too, unless an earlier send
-          // may be recorded. Either way, not while another send of it is
-          // still out.
-          if (answer.success) launch.started = true;
+          if (answer.success) {
+            if (launch.started !== true)
+              trackWorkflowRunStarted(
+                pipeline,
+                'cloud',
+                task === null ? 'global' : 'task',
+              );
+            launch.started = true;
+          }
           if (
             cloudLaunch.current === launch &&
             (launch.sending ?? 0) === 0 &&
@@ -440,9 +368,6 @@ export function useDispatchPipelineModal(): DispatchPipelineModalController {
           answeredAfterClose(result);
           return;
         }
-        // A new cloud worktree for the task is being set up: nothing was
-        // recorded, so the same start goes again until it is ready, unless
-        // the dialog closed meanwhile.
         for (
           let attempt = 1;
           !result.success &&
@@ -450,8 +375,6 @@ export function useDispatchPipelineModal(): DispatchPipelineModalController {
           attempt < CLOUD_WORKTREE_PREPARING_ATTEMPTS;
           attempt++
         ) {
-          // The confirmations are done with: the wait shows in the Run
-          // dialog, which can be closed to stop it.
           cloudPreparing.current = true;
           setCloudPreparingShown(true);
           confirmationsClosed = true;
@@ -461,15 +384,11 @@ export function useDispatchPipelineModal(): DispatchPipelineModalController {
           await waitFor(CLOUD_WORKTREE_PREPARING_RETRY_MS);
           if (cloudLaunchGeneration.current !== generation) return;
           result = await send();
-          // Closed while that send was out: a run it started is still told,
-          // and nothing else comes back.
           if (cloudLaunchGeneration.current !== generation) {
             answeredAfterClose(result);
             return;
           }
         }
-        // The wait ran out with the worktree still being set up: nothing was
-        // recorded, and Run again keeps waiting under the same key.
         if (
           !result.success &&
           result.errorCode === 'cloud_worktree_preparing'
@@ -477,13 +396,15 @@ export function useDispatchPipelineModal(): DispatchPipelineModalController {
           fail(CLOUD_WORKTREE_STILL_PREPARING);
           return;
         }
-        // The key goes only once the launch is settled: started, or refused
-        // while no earlier start of it may have been recorded. An uncertain
-        // start, an unreachable cloud, or any refusal of a retry after an
-        // uncertain start (it may come before the web core reads its
-        // receipts) keeps it. Unconfirmed models and an unconfirmed push are
-        // handled below: those refusals record nothing.
-        if (result.success) launch.started = true;
+        if (result.success) {
+          if (launch.started !== true)
+            trackWorkflowRunStarted(
+              pipeline,
+              'cloud',
+              task === null ? 'global' : 'task',
+            );
+          launch.started = true;
+        }
         if (
           result.success ||
           (result.errorCode !== 'cloud_start_uncertain' &&
@@ -493,7 +414,6 @@ export function useDispatchPipelineModal(): DispatchPipelineModalController {
             result.errorCode !== 'cloud_worktree_preparing' &&
             launch.unsettled !== true)
         ) {
-          // Only this launch: the slot is shared by every Run dialog host.
           if (cloudLaunch.current === launch) cloudLaunch.current = null;
         } else if (
           result.errorCode === 'cloud_start_uncertain' &&
@@ -501,7 +421,6 @@ export function useDispatchPipelineModal(): DispatchPipelineModalController {
         ) {
           launch.unsettled = true;
           if (cloudLaunch.current === null) cloudLaunch.current = launch;
-          // Retry from the Run dialog, which resends the same start.
           setCloudModels(null);
           setCloudCheckout(null);
           setDispatchRunError(result.error);
@@ -526,10 +445,6 @@ export function useDispatchPipelineModal(): DispatchPipelineModalController {
           return;
         }
         if (result.errorCode === 'cloud_checkout_unconfirmed') {
-          // Nothing was pushed or recorded: the person decides first, and a
-          // head that moved meanwhile asks again. The launch is kept in
-          // place, with any send of it still out, and stays unsettled if an
-          // earlier send of it may be recorded.
           delete launch.confirmed;
           delete launch.checkout;
           cloudLaunch.current = launch;
@@ -543,9 +458,6 @@ export function useDispatchPipelineModal(): DispatchPipelineModalController {
           return;
         }
         if (result.errorCode === 'cloud_models_unconfirmed') {
-          // Refused before anything was recorded: the next choices replace
-          // these, under the same key, with the push the person confirmed.
-          // The launch is kept in place, with any send of it still out.
           delete launch.unsettled;
           delete launch.confirmed;
           cloudLaunch.current = launch;
@@ -553,18 +465,13 @@ export function useDispatchPipelineModal(): DispatchPipelineModalController {
           setCloudModels({
             ...launchTarget,
             preflight: result.cloudModels,
-            // A second ask means the earlier choices no longer apply.
             error: confirmed?.models ? result.error : null,
           });
           return;
         }
-        // `cloud_unavailable` is main's answer to a signed-out account (or cloud
-        // runs being off), an expected refusal rather than a failure.
         fail(result.error, result.errorCode === 'cloud_unavailable');
       } catch (error: unknown) {
         reportClientAppError(error);
-        // Main may have sent the start before the answer was lost: as for
-        // an uncertain start, retry from the Run dialog with the same start.
         if (cloudLaunchGeneration.current !== generation) {
           keepAfterClose();
           return;
@@ -600,6 +507,7 @@ export function useDispatchPipelineModal(): DispatchPipelineModalController {
         await startGlobalRun(pipeline, inputs, pluginCollectionContext, {
           requestedOwner: destination.requestedOwner,
           onStarted: () => {
+            trackWorkflowRunStarted(pipeline, 'local', 'global');
             watcher.reset();
             setWorkflowsRun(null);
             useGitHubStore
@@ -616,7 +524,6 @@ export function useDispatchPipelineModal(): DispatchPipelineModalController {
           setRunning: setDispatchRunning,
           setError: (message, errorCode) => {
             setDispatchRunError(message);
-            // A pipeline that gained an owner is re-read to show it.
             if (errorCode === PIPELINE_NOW_OWNED_ERROR_CODE)
               setReloadToken((current) => current + 1);
           },
@@ -696,6 +603,7 @@ export function useDispatchPipelineModal(): DispatchPipelineModalController {
           return;
         }
 
+        trackWorkflowRunStarted(pipeline, 'local', 'task');
         watcher.reset();
         if (destination !== undefined) {
           useGitHubStore
@@ -716,7 +624,6 @@ export function useDispatchPipelineModal(): DispatchPipelineModalController {
     [target, watcher],
   );
 
-  /** Workflows' Run: where the run executes picks the start (CAN-6187). */
   const handleWorkflowsRun = useCallback(
     async (
       pipeline: PipelineData,
@@ -726,7 +633,6 @@ export function useDispatchPipelineModal(): DispatchPipelineModalController {
       destination: PipelineRunDestination,
       runOn: PipelineRunOn,
     ): Promise<void> => {
-      // While a cloud launch waits for its worktree, nothing else starts.
       if (cloudPreparing.current) return;
       if (runOn === 'local') {
         await handleDispatchRun(
@@ -738,7 +644,6 @@ export function useDispatchPipelineModal(): DispatchPipelineModalController {
         );
         return;
       }
-      // With no project, or a task's worktree at its pushed branch (CAN-6869).
       await startCloudRun({ pipeline, inputs, destination, selectedRepoId });
     },
     [handleDispatchRun, startCloudRun],
@@ -754,8 +659,6 @@ export function useDispatchPipelineModal(): DispatchPipelineModalController {
       busy={dispatchRunning}
       error={cloudModels.error}
       onCancel={() => {
-        // Nothing of this launch was recorded unless a start was uncertain:
-        // the next Run is a new launch, read afresh (CAN-6869).
         if (
           cloudLaunch.current?.unsettled !== true &&
           (cloudLaunch.current?.sending ?? 0) === 0
@@ -807,8 +710,6 @@ export function useDispatchPipelineModal(): DispatchPipelineModalController {
       startOnSettings={workflowsRun.startOnSettings}
       onClose={closeDispatchModal}
       onRun={handleWorkflowsRun}
-      // Waiting for a cloud worktree leaves Cancel and close available, and
-      // Run and the run settings off.
       isRunning={dispatchRunning && !cloudPreparingShown}
       waiting={cloudPreparingShown}
       runError={dispatchRunError}
@@ -853,11 +754,6 @@ type StartErrorCode = Extract<
   { success: false }
 >['errorCode'];
 
-/**
- * Starts a run with no project. Main supplies its scratch folder, so no
- * working directory, project, task, or repository goes with it, and no
- * completion watcher: global runs have none yet.
- */
 async function startGlobalRun(
   pipeline: PipelineData,
   inputs: Record<string, string>,

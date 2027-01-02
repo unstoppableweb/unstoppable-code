@@ -15,7 +15,6 @@ import type {
 const ETC_PATHS = '/etc/paths';
 const ETC_PATHS_D = '/etc/paths.d';
 
-/** Root-owned and not group/world-writable, so no user can inject an entry. */
 async function rootOwned(file: string, directory: boolean): Promise<boolean> {
   try {
     const stats = await lstat(file);
@@ -38,7 +37,6 @@ async function trustedLines(file: string): Promise<string[]> {
     .filter((line) => line !== '' && !line.startsWith('#'));
 }
 
-/** [SEC] path_helper's sources, only from root-owned, non-writable files. */
 async function trustedSystemPaths(): Promise<readonly string[] | null> {
   try {
     if (!(await rootOwned(ETC_PATHS, false))) return null;
@@ -59,17 +57,9 @@ function killChild(child: ChildProcess, processGroup: boolean): void {
     if (processGroup && child.pid !== undefined)
       process.kill(-child.pid, 'SIGKILL');
     else child.kill('SIGKILL');
-  } catch {
-    // Already gone.
-  }
+  } catch {}
 }
 
-/**
- * [SEC] One bounded child: stdin closed (a prompting rc gets EOF), stdout
- * capped, stderr drained and discarded, a hard SIGKILL at the timeout. With
- * `processGroup` it leads its own group and the whole group is killed at the
- * timeout and after exit, so an rc that forks or loops dies with it.
- */
 function run(
   request: UserEnvironmentRunRequest,
 ): Promise<UserEnvironmentRunResult> {
@@ -103,7 +93,6 @@ function run(
       signal?.removeEventListener('abort', onAbort);
       resolve(result);
     };
-    // CAN-10348: the resolver's dispose ends a capture the daemon outlives.
     const onAbort = (): void => {
       killChild(child, request.processGroup);
       finish({ kind: 'timeout' });
@@ -153,7 +142,6 @@ function account(): UserAccount | null {
   }
 }
 
-/** The real I/O the daemon binds the resolver to. */
 export function createHostUserEnvironmentIo(options: {
   readonly diagnostic: (record: UserEnvironmentDiagnostic) => void;
 }): UserEnvironmentIo {
@@ -169,7 +157,6 @@ export function createHostUserEnvironmentIo(options: {
       try {
         return await readFile('/etc/shells', 'utf8');
       } catch (error) {
-        // Absent: no list to check. Unreadable: an empty list refuses every shell.
         return (error as NodeJS.ErrnoException).code === 'ENOENT' ? null : '';
       }
     },
@@ -188,13 +175,10 @@ export function createHostUserEnvironmentIo(options: {
   };
 }
 
-/** [SEC] One JSON line on daemon stderr: enums and counts, never values. */
 export function writeUserEnvironmentDiagnostic(
   record: UserEnvironmentDiagnostic,
 ): void {
   try {
     process.stderr.write(`${JSON.stringify(record)}\n`);
-  } catch {
-    // Diagnostics never fail a probe.
-  }
+  } catch {}
 }

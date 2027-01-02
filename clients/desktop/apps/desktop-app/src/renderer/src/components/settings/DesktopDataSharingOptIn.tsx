@@ -7,28 +7,13 @@ import { useDataSharingOptIn } from './useDataSharingOptIn';
 
 export interface DesktopDataSharingOptInProps {
   feature: DataSharingOptInFeature;
-  /** The organization that owns the work, never inferred from list order. */
   organizationId: string | null;
-  /** Called once per successful save, e.g. to refresh invite eligibility. */
   onEnabled?: () => void;
-  /**
-   * Passive hints may be dismissed and honor a saved dismissal. Blocking
-   * recovery flows pass `false` so the only way forward cannot be hidden.
-   */
   dismissible?: boolean;
-  /**
-   * Rendered instead when authoritative state is unavailable or the offer no
-   * longer applies, so a blocked flow keeps its Privacy settings recovery.
-   */
   fallback?: ReactNode;
   className?: string;
 }
 
-/**
- * The desktop's sole inline adapter for {@link DataSharingOptInCta}: it
- * resolves the viewer's state from authoritative preferences and policy,
- * shows the disclosure, and saves through the narrow main-owned writer.
- */
 export function DesktopDataSharingOptIn({
   feature,
   organizationId,
@@ -45,8 +30,6 @@ export function DesktopDataSharingOptIn({
   });
   const productName = brandText.appName;
 
-  // The acknowledgment outlives the preference broadcast that follows it.
-  // Personal work (no organization) acknowledges the personal audience.
   if (phase.kind === 'saved') {
     if (organizationId === null) {
       return (

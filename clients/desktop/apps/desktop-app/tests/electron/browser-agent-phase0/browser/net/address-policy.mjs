@@ -1,24 +1,6 @@
 // @ts-check
-/**
- * Address and URL policy for the S0.3 per-tab browser enforcement probe.
- *
- * Pure functions, Node built-ins only. No DNS, no network.
- */
 import { isIP } from 'node:net';
 
-/**
- * @typedef {'loopback'|'private'|'link-local'|'metadata'|'unique-local'|'cgnat'|'unspecified'|'multicast'|'broadcast'|'reserved'|'synthetic-public'|'public'|'invalid'} AddressClass
- */
-
-/**
- * @typedef {{ allow: boolean, reason: string, host: string|null, hostKind: 'ip'|'name'|'none' }} LeasedUrlDecision
- */
-
-/**
- * Parse a dotted-quad IPv4 string into four octets.
- * @param {string} ip
- * @returns {number[]|null}
- */
 function parseIPv4(ip) {
   const parts = ip.split('.');
   if (parts.length !== 4) return null;
@@ -32,18 +14,11 @@ function parseIPv4(ip) {
   return out;
 }
 
-/**
- * Parse an IPv6 string (already validated by isIP) into eight 16-bit groups.
- * Supports `::` compression and a trailing embedded IPv4 part.
- * @param {string} ip
- * @returns {number[]|null}
- */
 function parseIPv6(ip) {
   let text = ip;
   const zone = text.indexOf('%');
   if (zone !== -1) text = text.slice(0, zone);
 
-  // Replace an embedded IPv4 tail with two hex groups.
   const lastColon = text.lastIndexOf(':');
   const tail = text.slice(lastColon + 1);
   if (tail.includes('.')) {
@@ -56,7 +31,6 @@ function parseIPv6(ip) {
 
   const halves = text.split('::');
   if (halves.length > 2) return null;
-  /** @param {string} s */
   const toGroups = (s) => (s === '' ? [] : s.split(':'));
   const head = toGroups(halves[0]);
   const rest = halves.length === 2 ? toGroups(halves[1]) : [];
@@ -77,10 +51,6 @@ function parseIPv6(ip) {
   return out;
 }
 
-/**
- * @param {number[]} o
- * @returns {AddressClass}
- */
 function classifyIPv4Octets(o) {
   const [a, b, c] = o;
   if (a === 169 && b === 254 && c === 169 && o[3] === 254) return 'metadata';
@@ -101,11 +71,6 @@ function classifyIPv4Octets(o) {
   return 'public';
 }
 
-/**
- * Classify an IP address string.
- * @param {string} ip
- * @returns {AddressClass}
- */
 export function classifyAddress(ip) {
   if (typeof ip !== 'string') return 'invalid';
   const family = isIP(ip);
@@ -116,7 +81,6 @@ export function classifyAddress(ip) {
   if (family === 6) {
     const g = parseIPv6(ip);
     if (!g) return 'invalid';
-    // IPv4-mapped ::ffff:a.b.c.d (any textual form).
     if (g.slice(0, 5).every((x) => x === 0) && g[5] === 0xffff) {
       return classifyIPv4Octets([
         g[6] >> 8,
@@ -144,21 +108,10 @@ export function classifyAddress(ip) {
   return 'invalid';
 }
 
-/**
- * Only real public addresses and the synthetic documentation stand-ins pass.
- * @param {string} cls
- * @returns {boolean}
- */
 export function isAllowedAddressClass(cls) {
   return cls === 'public' || cls === 'synthetic-public';
 }
 
-/**
- * Exact origin string with ws->http and wss->https; null for opaque/invalid.
- * `blob:` URLs yield their inner origin.
- * @param {string} urlOrOrigin
- * @returns {string|null}
- */
 export function normalizeOrigin(urlOrOrigin) {
   let u;
   try {
@@ -169,7 +122,6 @@ export function normalizeOrigin(urlOrOrigin) {
   if (u.protocol === 'blob:') {
     return u.origin === 'null' ? null : normalizeOrigin(u.origin);
   }
-  /** @type {Record<string, string>} */
   const schemeMap = {
     'http:': 'http:',
     'https:': 'https:',
@@ -181,19 +133,10 @@ export function normalizeOrigin(urlOrOrigin) {
   return `${scheme}//${u.host}`;
 }
 
-/**
- * Decide whether a URL may be loaded by a leased tab, at the URL layer only.
- * Hostnames are allowed here with a marker reason; resolved-address enforcement
- * belongs to the gateway.
- * @param {string} url
- * @param {{ exceptionOrigin?: string|null, deniedOrigins?: string[] }} [options]
- * @returns {LeasedUrlDecision}
- */
 export function evaluateLeasedUrl(
   url,
   { exceptionOrigin, deniedOrigins = [] } = {},
 ) {
-  /** @type {(allow: boolean, reason: string, host?: string|null, hostKind?: 'ip'|'name'|'none') => LeasedUrlDecision} */
   const result = (allow, reason, host = null, hostKind = 'none') => ({
     allow,
     reason,

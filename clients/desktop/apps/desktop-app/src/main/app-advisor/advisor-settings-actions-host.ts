@@ -1,3 +1,4 @@
+import { isManagedDelegationOffered } from '@canopy/core-runtime/storage';
 import {
   CONFIG_GRANTS,
   type CanopyCallerDescriptor,
@@ -10,15 +11,8 @@ import type { PersonConfirmation } from './advisor-records-actions';
 import type { RequestUserAnswers } from './advisor-records-actions-host';
 import type { AdvisorSettingsActionHost } from './advisor-settings-actions';
 
-/**
- * `core.config.get` and `core.config.update` as the advisor chat, each call
- * with only its operation's grant (CAN-6004); launch at sign-in and the
- * account proxy's status through main's own services; and the person's
- * confirmation.
- */
 export function mainAdvisorSettingsActionHost(options: {
   chatId: string;
-  /** This tool call's key, shared by its retries. */
   callKey: string;
   requestUserAnswers: RequestUserAnswers;
 }): AdvisorSettingsActionHost {
@@ -59,6 +53,7 @@ export function mainAdvisorSettingsActionHost(options: {
           await import('../account-proxy/service')
         ).getAccountProxyStatus({ refresh, refreshUsage: false }),
       ),
+    managedDelegationAvailable: () => isManagedDelegationOffered(),
     confirm: async (question, labels): Promise<PersonConfirmation> => {
       let answers: Awaited<ReturnType<RequestUserAnswers>>;
       try {
@@ -71,12 +66,9 @@ export function mainAdvisorSettingsActionHost(options: {
           },
         ]);
       } catch (error) {
-        // A dismissal declines; any failure to ask someone fails closed.
         return isAskUserDismissal(error) ? 'declined' : 'no_person';
       }
       const answer = answers[0];
-      // Only a person's answer confirms; an agent's or one of unknown origin
-      // never does.
       if (answer?.answeredBy !== 'person') return 'no_person';
       return answer.selectedOptions.includes(labels.confirm)
         ? 'confirmed'

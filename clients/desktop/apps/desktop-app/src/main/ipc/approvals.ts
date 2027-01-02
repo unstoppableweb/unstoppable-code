@@ -4,6 +4,7 @@ import {
   type ApprovalDismissRequest,
   type ApprovalMode,
   type ApprovalModeSetRequest,
+  type ApprovalModeSetResponse,
   type ApprovalRequestEvent,
   type ApprovalResolvedDefaultRequest,
   type ApprovalRespondRequest,
@@ -14,25 +15,23 @@ import {
 } from '@canopy/desktop-shared/types';
 import {
   dismissApproval,
-  pendingApprovalRequests,
   resolveApproval,
   resolveApprovalSecretInput,
 } from '../approvals/pending-approvals';
+import { installDaemonRequestCards } from '../approvals/daemon-request-cards';
+import { listOpenApprovals } from '../approvals/open-approvals';
 import { registerIpcHandler } from './register';
+import { chatAccessChanged } from '../agent-secrets/ambient-env';
 import { validateId } from '../lib/validation';
 import { isApprovalPromptDecision } from '../approvals/approval-decision-validation';
 import {
   isRemoteBridgeSender,
   remoteBridgeCommitGuard,
 } from '../remote-control/host/bridge-window';
-import { readWorkspaceApprovals } from '../lib/approvals-persistence';
-import { readPreferencesFile } from '../lib/preferences-store';
 import {
-  UNRESOLVABLE_TARGET_APPROVAL_MODE,
-  resolveApprovalDefaultForWorkspace,
-  resolveApprovalProjectId,
-} from '../lib/approval-mode-resolution';
-import { readWorkspaceApprovalsManifest } from '../lib/workspace-approvals-manifest';
+  PairedChatRefusedError,
+  pairedTaskOpen,
+} from '../remote-control/host/paired-chat-access';
 import {
   addApprovalRuleInDaemon,
   listApprovalRulesInDaemon,
@@ -46,12 +45,6 @@ type ApprovalModeSetter = ApprovalModeApplier;
 
 let approvalModeSetter: ApprovalModeSetter | null = null;
 
-/**
- * Registers the session layer's handler for `approvalModeSet` requests. The
- * session/engine wiring that actually applies a mode change lands in a later
- * task; until a setter is registered the IPC handler no-ops (resolves)
- * instead of erroring.
- */
 export function setApprovalModeSetter(fn: ApprovalModeSetter | null): void {
   approvalModeSetter = fn;
 }
@@ -60,27 +53,17 @@ type ApprovalOwnerResolver = (sender: object) => object;
 
 let approvalOwnerResolver: ApprovalOwnerResolver | null = null;
 
-/**
- * Maps an IPC sender to the window whose approval prompts it may list and
- * answer. Remote control registers one so a paired computer's bridge acts as
- * the main window it mirrors; request and chat checks still apply.
- */
 export function setApprovalOwnerResolver(
   fn: ApprovalOwnerResolver | null,
 ): void {
   approvalOwnerResolver = fn;
 }
 
-/** The sender first, then the window it acts for when that differs. */
 function approvalOwnersFor(sender: object): object[] {
   const mirrored = approvalOwnerResolver?.(sender) ?? sender;
   return mirrored === sender ? [sender] : [sender, mirrored];
 }
 
-/**
- * A remote controller's bridge answers only a chat's approval, with the rule
- * this computer builds from it (CAN-7865); this computer's windows as before.
- */
 function isRemoteResponder(sender: object): boolean {
   return (
     'id' in sender &&
@@ -89,16 +72,8 @@ function isRemoteResponder(sender: object): boolean {
   );
 }
 
-/**
- * False once a remote controller's pairing is gone or its bridge closed, so
- * an answer in flight then settles nothing (CAN-7865). True for this
- * computer's own windows. Checked on arrival and again right before the
- * answer is forwarded to the daemon.
- */
 function pairingCheckAtArrival(sender: object): () => boolean {
   if (!('id' in sender) || typeof sender.id !== 'number') return () => true;
-  // Captured now: a later lookup finds nothing once the bridge is torn down,
-  // and must not read that as this computer's own window.
   const guard = remoteBridgeCommitGuard({ id: sender.id });
   if (guard !== undefined) return guard;
   return isRemoteBridgeSender({ id: sender.id }) ? () => false : () => true;
@@ -120,24 +95,13 @@ const secretInputRequestSchema = z.strictObject({
   policyRevision: z.number().int().nonnegative().optional(),
 });
 
-function requireWorkspaceId(workspaceId: string | undefined): string {
-  if (!workspaceId) {
-    throw new Error('workspaceId is required for project-scope approval rules');
-  }
-  validateId(workspaceId, 'workspaceId');
-  return workspaceId;
-}
-
 export function registerApprovalHandlers(): void {
-  // The renderer keeps its IPC channels; main checks who may answer and
-  // forwards to the daemon broker (CAN-6995 S4). Cards reach the renderer on
-  // IPC_CHANNELS.approvalRequest from prompt-bridge.ts.
+  const cards = installDaemonRequestCards();
   registerIpcHandler<[unknown], boolean>(
     IPC_CHANNELS.approvalSecretInput,
     async (event, value) => {
       const request = secretInputRequestSchema.safeParse(value);
       if (!request.success) return false;
-      // Use the actual local sender; remote-control mirrors may not supply secrets.
       return resolveApprovalSecretInput(request.data, {
         id: responderIdOf(event.sender),
         owners: [event.sender],
@@ -154,6 +118,7 @@ export function registerApprovalHandlers(): void {
       validateId(req.worktreeId, 'worktreeId');
       validateId(req.chatId, 'chatId');
       const remote = isRemoteResponder(event.sender);
+      if (remote && !pairedTaskOpen(req)) return false;
       if (!isApprovalPromptDecision(req.decision, { hostTarget: remote })) {
         throw new Error('Invalid approval decision');
       }
@@ -187,6 +152,8 @@ export function registerApprovalHandlers(): void {
       validateId(req.projectId, 'projectId');
       validateId(req.worktreeId, 'worktreeId');
       validateId(req.chatId, 'chatId');
+      const remote = isRemoteResponder(event.sender);
+      if (remote && !pairedTaskOpen(req)) return false;
       const pairingHolds = pairingCheckAtArrival(event.sender);
       if (!pairingHolds()) return false;
       return dismissApproval(
@@ -194,7 +161,7 @@ export function registerApprovalHandlers(): void {
         {
           id: responderIdOf(event.sender),
           owners: approvalOwnersFor(event.sender),
-          remote: isRemoteResponder(event.sender),
+          remote,
           stillAuthorized: pairingHolds,
         },
         req,
@@ -204,63 +171,53 @@ export function registerApprovalHandlers(): void {
 
   registerIpcHandler<[], ApprovalRequestEvent[]>(
     IPC_CHANNELS.approvalPendingRequests,
-    (event) => pendingApprovalRequests(approvalOwnersFor(event.sender)),
+    async (event) => {
+      const forPairedDevice = isRemoteResponder(event.sender);
+      const pairingHolds = pairingCheckAtArrival(event.sender);
+      const requests = await listOpenApprovals({
+        cards,
+        owners: () => approvalOwnersFor(event.sender),
+        forPairedDevice,
+      });
+      return pairingHolds() ? requests : [];
+    },
   );
 
-  registerIpcHandler<[ApprovalModeSetRequest], void>(
+  registerIpcHandler<[ApprovalModeSetRequest], void | ApprovalModeSetResponse>(
     IPC_CHANNELS.approvalModeSet,
     async (event, req) => {
-      await setApprovalModeInDaemon(req, event.sender, approvalModeSetter);
+      if (isRemoteResponder(event.sender) && !pairedTaskOpen(req))
+        throw new PairedChatRefusedError();
+      const { projectId, worktreeId, chatId } = req;
+      try {
+        return await setApprovalModeInDaemon(
+          req,
+          event.sender,
+          approvalModeSetter,
+        );
+      } finally {
+        chatAccessChanged({ projectId, worktreeId, chatId });
+      }
     },
   );
 
   registerIpcHandler<[ApprovalResolvedDefaultRequest], ApprovalMode>(
     IPC_CHANNELS.approvalResolvedDefault,
     async (event, req) => {
-      return resolveApprovalDefaultInDaemon(req, event.sender, async () => {
-        const resolvedProjectId = resolveApprovalProjectId(
-          req.projectId,
-          req.worktreeId,
-        );
-        return resolvedProjectId
-          ? resolveApprovalDefaultForWorkspace(resolvedProjectId)
-          : UNRESOLVABLE_TARGET_APPROVAL_MODE;
-      });
+      return resolveApprovalDefaultInDaemon(req, event.sender);
     },
   );
 
   registerIpcHandler<[ApprovalRulesListRequest], ApprovalRulesListResponse>(
     IPC_CHANNELS.approvalRulesList,
     async (event, req) => {
-      return listApprovalRulesInDaemon(req, event.sender, async () => {
-        const workspaceId = req.workspaceId
-          ? requireWorkspaceId(req.workspaceId)
-          : undefined;
-        const [project, manifest, preferences] = await Promise.all([
-          workspaceId ? readWorkspaceApprovals(workspaceId) : null,
-          workspaceId ? readWorkspaceApprovalsManifest(workspaceId) : null,
-          readPreferencesFile(),
-        ]);
-        return {
-          project: project
-            ? [
-                ...project.rules,
-                ...(manifest?.rules.filter(
-                  (rule) => rule.behavior === 'deny',
-                ) ?? []),
-              ]
-            : [],
-          global: preferences.globalApprovalRules,
-        };
-      });
+      return listApprovalRulesInDaemon(req, event.sender);
     },
   );
 
   registerIpcHandler<[ApprovalRuleAddRequest], void>(
     IPC_CHANNELS.approvalRuleAdd,
     async (event, req) => {
-      // The core daemon is the only approvals writer on every platform; with
-      // it unavailable the save is refused with a typed error (CAN-9909).
       await addApprovalRuleInDaemon(req, event.sender);
     },
   );

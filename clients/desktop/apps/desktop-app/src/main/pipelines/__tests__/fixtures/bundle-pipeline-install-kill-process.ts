@@ -3,27 +3,11 @@ import * as path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { build, type Loader, type Plugin } from 'esbuild';
 
-/*
- * The kill qualification starts one child per filesystem boundary, a few
- * hundred in all, four at a time. Under a TypeScript loader each child
- * transpiles the whole main install graph again; on a Windows runner that put
- * the suite past its job limit (CAN-9910). This bundles the child once per
- * suite, so each child is a plain `node <bundle>` start.
- *
- * Only the repository's own sources go into the bundle. Packages from
- * node_modules stay external, required by their absolute paths with their
- * CommonJS entry, as `tsx/cjs` used to load them. Each bundled source keeps
- * its own `__dirname`, `__filename` and `import.meta.url`, because some read
- * files next to themselves.
- */
-
 const FIXTURE = path.join(__dirname, 'pipeline-install-kill-process.ts');
-// Main's package route, served in process in the child (CAN-9910).
 const PACKAGE_ROUTE_IN_PROCESS = path.join(
   __dirname,
   'package-install-route-in-process.ts',
 );
-// Main's workflow marker client, served in process in the child (CAN-9910).
 const LOCAL_METADATA_CLIENT_IN_PROCESS = path.join(
   __dirname,
   'local-metadata-client-in-process.ts',
@@ -50,9 +34,7 @@ function declares(source: string, name: string): boolean {
   return new RegExp(`\\b(?:const|let|var|function)\\s+${name}\\b`).test(source);
 }
 
-/** Pins each bundled source's own location, as if it ran unbundled. */
 function pinLocation(source: string, file: string): string {
-  // Replacement callbacks: a `$` in a checkout path stays literal.
   const literal = (value: string) => (): string => JSON.stringify(value);
   const pinned = source
     .replace(/\bimport\.meta\.url\b/g, literal(pathToFileURL(file).href))
@@ -74,12 +56,10 @@ function childPlugin(electronMock: string): Plugin {
   return {
     name: 'pipeline-install-kill-child',
     setup(bundle) {
-      // Main modules reach `electron`: every one gets the bundled mock.
       bundle.onResolve({ filter: /^electron$/ }, () => ({
         path: electronMock,
         external: true,
       }));
-      // Every import of main's package route but the stand-in's own.
       bundle.onResolve(
         { filter: /[\\/]daemon-pipeline-package-route$/ },
         (args) =>
@@ -87,8 +67,6 @@ function childPlugin(electronMock: string): Plugin {
             ? undefined
             : { path: PACKAGE_ROUTE_IN_PROCESS },
       );
-      // Every import of main's workflow marker client but the stand-in's own
-      // (CAN-9910 O3a-R): the child has no daemon to answer it.
       bundle.onResolve(
         { filter: /[\\/]pipeline-local-metadata-client$/ },
         (args) =>
@@ -96,7 +74,6 @@ function childPlugin(electronMock: string): Plugin {
             ? undefined
             : { path: LOCAL_METADATA_CLIENT_IN_PROCESS },
       );
-      // Packages from node_modules load from where they are installed.
       bundle.onResolve({ filter: /^[^./]/ }, async (args) => {
         if (args.pluginData === 'resolving' || args.path.startsWith('node:'))
           return undefined;
@@ -111,7 +88,6 @@ function childPlugin(electronMock: string): Plugin {
           ? { path: resolved.path, external: true }
           : resolved;
       });
-      // The external packages' own `require('electron')` gets the mock too.
       bundle.onLoad({ filter: /[\\/]use-electron-mock\.ts$/ }, () => ({
         loader: 'js',
         contents: [
@@ -136,10 +112,6 @@ function childPlugin(electronMock: string): Plugin {
   };
 }
 
-/**
- * Bundles pipeline-install-kill-process.ts into `directory` and returns the
- * script to start with plain `node`.
- */
 export async function bundlePipelineInstallKillProcess(
   directory: string,
 ): Promise<string> {

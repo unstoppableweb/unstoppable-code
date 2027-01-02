@@ -11,12 +11,10 @@ import {
   SettingsOperationError,
   type SettingsErrorPayload,
 } from '@canopy/protocol/settings';
-import {
-  LocalModelGatewayError,
-  updateLocalModelGateway,
-} from '../lib/local-model-gateway-store';
+import { LocalModelGatewayError } from '../lib/local-model-gateway-store';
 import {
   connectDeviceGateway,
+  custodyConnectError,
   requireDeviceAiGatewaySettings,
   requireDeviceGatewayScope,
 } from '../services/ai-gateway-settings';
@@ -24,11 +22,13 @@ import {
   chooseLocalModelGatewayMigration,
   readLocalModelGatewayMigrationChoice,
 } from '../services/local-model-gateway-migration';
-import { readDeviceGatewayOnDaemon } from '../canopy-runtime/daemon-local-model-gateway-route';
+import {
+  readModelGatewayDeviceSnapshot,
+  updateModelGatewayDevice,
+} from '../canopy-runtime/model-gateway-custody-callers';
 import { sendToAllWindows } from '../lib/window-send';
 import { registerIpcHandler } from './register';
 
-/** Same shapes as the hosted settings failures, so shared copy applies. */
 function errorPayload(error: unknown): SettingsErrorPayload {
   if (error instanceof SettingsOperationError) return error.toPayload();
   if (error instanceof LocalModelGatewayError)
@@ -36,6 +36,16 @@ function errorPayload(error: unknown): SettingsErrorPayload {
       ? { code: 'failed', status: 400 }
       : { code: 'failed', status: 409, serverCode: error.code };
   return { code: 'failed' };
+}
+
+async function withCustodySettingsErrors<T>(
+  call: () => Promise<T>,
+): Promise<T> {
+  try {
+    return await call();
+  } catch (error) {
+    throw custodyConnectError(error) ?? error;
+  }
 }
 
 async function settle<T>(
@@ -51,7 +61,14 @@ async function settle<T>(
 export function registerLocalModelGatewayHandlers(): void {
   registerIpcHandler(
     IPC_CHANNELS.localModelGatewayRead,
-    (): Promise<LocalModelGatewayState> => readDeviceGatewayOnDaemon(),
+    async (): Promise<LocalModelGatewayState> => {
+      const device = await readModelGatewayDeviceSnapshot();
+      return {
+        organizationId: device.organizationId,
+        gateway: device.gateway,
+        gatewayKind: device.gatewayKind,
+      };
+    },
   );
 
   registerIpcHandler(
@@ -61,10 +78,11 @@ export function registerLocalModelGatewayHandlers(): void {
       input: unknown,
     ): Promise<LocalModelGatewayResult<PersonalAiGatewayConfig>> =>
       settle(async () => {
-        await requireDeviceAiGatewaySettings();
+        await withCustodySettingsErrors(requireDeviceAiGatewaySettings);
         await requireDeviceGatewayScope();
-        const gateway = await updateLocalModelGateway(input);
-        // A removal deleted the device key: key rows and banners re-read.
+        const gateway = await withCustodySettingsErrors(() =>
+          updateModelGatewayDevice(input),
+        );
         if (gateway.baseUrl === null)
           sendToAllWindows(
             IPC_CHANNELS.modelGatewayCredentialChanged,

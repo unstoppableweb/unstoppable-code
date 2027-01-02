@@ -44,31 +44,20 @@ export interface CoreUpdateHandlers {
   streams: UpdateStreamHandlers;
 }
 
-/**
- * How this host treats paired computers that control it. They call as
- * `remote-device:<deviceId>` principals.
- */
 export interface CoreUpdateRemotePolicy {
-  /** The person at this host allows paired computers to update it. */
   readonly allowed: () => boolean;
-  /** The paired computer's name, shown on this host and in the status. */
   readonly nameOf: (principalId: string) => string | null;
-  /** The shortest gap between one computer's check, download or apply. */
   readonly minIntervalMs?: number;
-  /** Calls the listener when `allowed()` may have changed. */
   readonly subscribe?: (listener: () => void) => () => void;
 }
 
 export interface CoreUpdateHandlerOptions {
-  /** Without it, every remote write is refused. */
   readonly remote?: CoreUpdateRemotePolicy;
-  /** Names this host's event stream; defaults to a random epoch. */
   readonly epoch?: string;
   readonly now?: () => Date;
   readonly newId?: () => string;
 }
 
-/** The catalog channel each compiled flavor follows. */
 export const UPDATE_CHANNEL_FOR_FLAVOR: Readonly<
   Record<DesktopReleaseFlavor, UpdateChannel>
 > = {
@@ -97,7 +86,6 @@ function isRemote(context: CanopyHandlerContext): boolean {
   return context.caller.principalId.startsWith(REMOTE_PRINCIPAL_PREFIX);
 }
 
-/** The longest free text a status field carries. */
 const STATUS_TEXT_LIMIT = 4_096;
 
 function messageOf(error: unknown): string {
@@ -105,7 +93,6 @@ function messageOf(error: unknown): string {
   return message.length > 0 ? message.slice(0, 4_096) : 'The update failed.';
 }
 
-/** The host refused or failed a step; its own message is kept for the user. */
 function hostFailure(error: unknown): CanopyOperationError {
   if (error instanceof CanopyOperationError) return error;
   return new CanopyOperationError({
@@ -126,24 +113,13 @@ function onlyDesktop(component: string): void {
   });
 }
 
-/**
- * The refusal of a paired computer's write while someone here picked a
- * version. Released hosts send exactly this text under
- * `core.update.invalidState`, so controllers recognize it by it; keep it.
- */
 export const TARGETED_UPDATE_REFUSAL =
   'Someone at this computer picked a specific version to install. Finish or cancel it there.';
 
-/** How many keyed results each operation keeps for retries. */
 const KEYED_RESULT_LIMIT = 64;
 
 type KeyedParams = { readonly _meta: { readonly idempotencyKey: string } };
 
-/**
- * Runs a keyed request once per caller and key. A retry with the same
- * request gets the first result; the same key with another request is
- * refused. A request that failed may be sent again under its key.
- */
 function keyedRuns<Result>(): <Params extends KeyedParams>(
   context: CanopyHandlerContext,
   params: Params,
@@ -186,11 +162,6 @@ function keyedRuns<Result>(): <Params extends KeyedParams>(
   };
 }
 
-/**
- * `core.update.*` for one desktop host (CAN-5899). The host installs the
- * package; core reports its status, checks that a request names the host's
- * own channel and current candidate, and streams each status change.
- */
 export function createCoreUpdateHandlers(
   host: CoreUpdateHost,
   options: CoreUpdateHandlerOptions = {},
@@ -202,7 +173,6 @@ export function createCoreUpdateHandlers(
   let sequence = 0;
   let updatedAt = now().toISOString();
   let applying = false;
-  /** Who asked for the pending idle restart, when it was a paired computer. */
   let requester: { principalId: string; name: string } | null = null;
   const lastRemoteWrite = new Map<string, number>();
   const listeners = new Set<() => void>();
@@ -212,19 +182,12 @@ export function createCoreUpdateHandlers(
     updatedAt = now().toISOString();
     for (const listener of [...listeners]) listener();
   };
-  // One subscription for the host's lifetime keeps the sequence counting
-  // whether or not a stream is open.
   host.subscribe(() => {
-    // An install that started can still fail after `installNow` returned;
-    // the host then leaves the downloaded phase and reports why.
     if (applying && host.snapshot().phase !== 'downloaded') applying = false;
     changed();
   });
-  // Status carries whether paired computers may update this host.
   options.remote?.subscribe?.(changed);
 
-  // Keyed requests answer a retry with the first result instead of running
-  // again, so a retried apply cannot undo a cancel that came after it.
   const checkOnce = keyedRuns<UpdateCheckResult>();
   const downloadOnce = keyedRuns<UpdateOperationRef>();
   const applyOnce = keyedRuns<UpdateOperationRef>();
@@ -269,7 +232,6 @@ export function createCoreUpdateHandlers(
         ? { policy: 'when_idle', requestedBy: requester }
         : null,
       blockers: host.blockers(),
-      // Updater errors can carry a whole HTTP response body.
       message: snapshot.message?.slice(0, STATUS_TEXT_LIMIT) ?? null,
       remoteUpdatesAllowed: options.remote?.allowed() ?? false,
       lastAttempt: failedAttempt(),
@@ -293,10 +255,7 @@ export function createCoreUpdateHandlers(
       : null;
   };
 
-  /** An idle restart core scheduled and recorded is still pending. */
   let deferredAttempt = false;
-  // A pending restart this host's user or the updater withdrew has no
-  // requester any more, and its install never started.
   host.subscribe(() => {
     if (host.snapshot().restartPending) return;
     requester = null;
@@ -304,10 +263,6 @@ export function createCoreUpdateHandlers(
     deferredAttempt = false;
   });
 
-  /**
-   * A paired computer may write only while this host allows it, at most
-   * once per interval, and never over a version someone here picked.
-   */
   const admitRemoteWrite = (context: CanopyHandlerContext): void => {
     if (!isRemote(context)) return;
     const remote = options.remote;
@@ -359,7 +314,6 @@ export function createCoreUpdateHandlers(
   const wantsDesktop = (components?: readonly UpdateComponent[]): boolean =>
     components === undefined || components.includes(DESKTOP);
 
-  /** The request must name the candidate the host itself found. */
   const requireCandidate = (version: string): void => {
     const available = host.snapshot().availableVersion;
     if (available === null || available === version) return;
@@ -419,8 +373,6 @@ export function createCoreUpdateHandlers(
           admitRemoteWrite(context);
           const alreadyDownloaded = host.snapshot().phase === 'downloaded';
           try {
-            // The download settles later; its failure reaches clients through
-            // the status the host reports.
             host.startDownload().catch(() => undefined);
           } catch (error) {
             throw hostFailure(error);
@@ -447,8 +399,6 @@ export function createCoreUpdateHandlers(
           const askedBy = requesterOf(context);
           const snapshot = host.snapshot();
           if (params.restartPolicy === 'when_idle' && snapshot.restartPending) {
-            // Joins the restart already waiting; whoever scheduled it keeps
-            // it, so this caller cannot later withdraw it.
             return {
               operationId: newId(),
               kind: 'core.update.apply',
@@ -479,9 +429,6 @@ export function createCoreUpdateHandlers(
           applying = true;
           changed();
           try {
-            // The install shuts this dispatcher down before the app quits,
-            // so the call returns once it starts. A later failure moves the
-            // host off the downloaded build, which clears `applying`.
             host.installNow().catch(() => {
               host.recordAttempt?.(null);
               if (!applying) return;
@@ -503,8 +450,6 @@ export function createCoreUpdateHandlers(
       'core.update.apply.cancel': (params, context) => {
         onlyDesktop(params.component);
         const pending = host.snapshot().restartPending;
-        // A paired computer withdraws only the restart it asked for; the
-        // person at this host can withdraw any.
         const mine =
           !isRemote(context) ||
           requester?.principalId === context.caller.principalId;
@@ -538,8 +483,6 @@ export function createCoreUpdateHandlers(
           );
         }
         if (!wantsDesktop(params.components)) return Promise.resolve();
-        // The stream carries the latest state, so a resume only needs it
-        // when something changed after the cursor.
         let last = cursor?.sequence ?? -1;
         const emitCurrent = (): boolean => {
           if (sequence <= last) return true;

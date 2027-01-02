@@ -18,13 +18,7 @@ interface ResizeHandleProps {
   orientation: Orientation;
   onDrag: (clientCoordinate: number) => void;
   onCommit?: () => void;
-  /**
-   * Draw the hairline along the handle's leading edge (top of a vertical
-   * handle, left of a horizontal one) so it doubles as the edge line of the
-   * pane it resizes, such as the comments tray's top border.
-   */
   divider?: boolean;
-  /** Placement classes for the handle: position, flex participation. */
   className?: string;
   style?: CSSProperties;
   ariaLabel?: string;

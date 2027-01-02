@@ -15,22 +15,12 @@ interface ComputerListeners {
   states: Set<(state: PairedComputerState) => void>;
 }
 
-/**
- * The main window's per-computer transport (CAN-7761), beside the IPC router
- * and independent of it: the router still decides once per window whether
- * this window talks to this computer, and local calls keep going straight
- * to Electron. Calls name the computer and go to main, which checks every
- * one. Main's events for every held computer arrive on one channel and are
- * split here by computer, so a listener hears only the computer it named.
- * Nothing is subscribed on that channel until the first listener is added.
- */
 export function createPairedComputersApi(
   ipc: PreloadIpcRenderer,
 ): PairedComputersApi {
   const byComputer = new Map<string, ComputerListeners>();
   let listening = false;
 
-  // Only main sends on this channel (it is never tunnelled).
   const dispatch = (
     _event: IpcRendererEvent,
     event: PairedComputerWindowEvent,
@@ -89,11 +79,6 @@ export function createPairedComputersApi(
         channel,
         args,
       ),
-    send: (deviceId, channel, args): void => {
-      ipc.send(IPC_CHANNELS.remoteControlComputerSend, deviceId, channel, args);
-    },
-    getState: (deviceId): Promise<PairedComputerState> =>
-      ipc.invoke(IPC_CHANNELS.remoteControlComputerState, deviceId),
     update: async (deviceId, action): Promise<void> => {
       await ipc.invoke(
         IPC_CHANNELS.remoteControlComputerUpdate,

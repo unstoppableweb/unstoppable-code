@@ -1,7 +1,5 @@
 import type { WorkerAgentProviderUsageProjection } from '@canopy/protocol/canopy-core';
 
-/** OpenCode discovers accounts separately. Copilot is rollout gated and
- * its login is an account label, never a proxy inventory. */
 export function readConnectedUsage(
   provider: 'copilot' | 'opencode',
   projection: WorkerAgentProviderUsageProjection,

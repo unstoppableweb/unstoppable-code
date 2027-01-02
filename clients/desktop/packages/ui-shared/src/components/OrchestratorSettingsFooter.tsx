@@ -1,44 +1,50 @@
-import type { JSX, ReactNode } from 'react';
-import { Surface } from '../primitives/Surface';
+import type { JSX } from 'react';
 import { Button } from '../primitives/Button';
 
 export function OrchestratorSettingsFooter({
   disabled,
   busy = false,
-  error,
   label,
   onSave,
+  onCancel,
+  cancelTestId,
   testId,
+  form,
 }: {
   disabled: boolean;
-  /** The save is running: the spinner sits inside the button at its width. */
   busy?: boolean;
-  error?: ReactNode;
   label: string;
   onSave: () => void;
+  onCancel: () => void;
+  cancelTestId: string;
   testId: string;
+  form?: string;
 }): JSX.Element {
   return (
-    <Surface
-      variant="section"
-      boundary="top"
-      padding="dialog-footer"
-      gap="item"
-    >
-      {error}
-      <div className="flex items-center justify-end">
-        <Button
-          variant="primary"
-          size="compact"
-          loading={busy}
-          loadingLabel="Saving…"
-          disabled={disabled && !busy}
-          onClick={onSave}
-          data-testid={testId}
-        >
-          {label}
-        </Button>
-      </div>
-    </Surface>
+    <>
+      <Button
+        variant="secondary"
+        size="compact"
+        disabled={busy}
+        onClick={onCancel}
+        data-testid={cancelTestId}
+      >
+        Cancel
+      </Button>
+      <Button
+        variant="primary"
+        size="compact"
+        loading={busy}
+        loadingLabel="Saving…"
+        loadingSpinnerOnly
+        disabled={disabled && !busy}
+        type={form === undefined ? 'button' : 'submit'}
+        form={form}
+        onClick={form === undefined ? onSave : undefined}
+        data-testid={testId}
+      >
+        {label}
+      </Button>
+    </>
   );
 }

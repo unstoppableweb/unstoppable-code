@@ -1,11 +1,8 @@
 import { getSkillFilePathValidationError } from '../skill-name';
 import type { SkillEditableFile } from '../types/skills';
 
-/** A supporting file an agent writes into a custom skill (CAN-7498). */
 export interface CustomSkillActionFile {
-  /** Skill-relative POSIX path, such as `references/api.md`. */
   path: string;
-  /** The file's full text content. */
   content: string;
 }
 
@@ -15,40 +12,27 @@ export type CustomSkillActionFileSet =
 
 const MAIN_SKILL_FILE = 'skill.md';
 
-/** The files a create sends: each written in full. */
 export function customSkillCreateFiles(
   files: readonly CustomSkillActionFile[],
 ): SkillEditableFile[] {
   return files.map((file) => ({ path: file.path, content: file.content }));
 }
 
-/**
- * The full supporting-file set a custom skill save takes after an agent's
- * update: every existing file kept as it is, the given files added or
- * replaced, and the removed paths left out. Paths compare case-insensitively,
- * as the skill service compares them; the save still checks every path and
- * limit, the same as an edit in the Skills editor.
- */
+export const unlistedSkillFiles = (folder?: string): string =>
+  `This skill's folder has files that aren't listed, such as hidden files, links, or files over the limit. They stay as they are. You can change the skill's text, but its files only in the folder itself${folder ? ': ' + folder : '.'}`;
+
 export function mergeCustomSkillActionFiles(input: {
-  /** The skill's listed files; `SKILL.md` is ignored. */
   existingFiles: readonly string[];
-  /** True when the listing stopped early, so the set can't be known. */
   truncated: boolean;
+  folder?: string;
   files?: readonly CustomSkillActionFile[];
   removeFiles?: readonly string[];
 }): CustomSkillActionFileSet {
-  if (input.truncated)
-    return {
-      error:
-        'This skill has too many files to change this way. Edit its files in the Skills editor.',
-    };
+  if (input.truncated) return { error: unlistedSkillFiles(input.folder) };
   const existing = new Map<string, string>();
   for (const filePath of input.existingFiles) {
     const key = filePath.toLowerCase();
     if (key === MAIN_SKILL_FILE) continue;
-    // Each kept file goes back to the save under its listed path, which the
-    // save trims and checks; a path it would change or refuse can't be kept
-    // as it is, and would be deleted.
     const pathError = getSkillFilePathValidationError(filePath);
     if (pathError)
       return {

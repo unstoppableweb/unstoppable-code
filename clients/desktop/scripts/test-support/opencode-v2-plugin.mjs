@@ -1,10 +1,7 @@
 import { pathToFileURL, fileURLToPath } from 'node:url';
 import path from 'node:path';
 
-/** List each ACP MCP server's tools under v2's normalized native tool ids. */
-async function listMcpTools(servers) {
-  if (!servers.length) return [];
-  // Most fixture sessions select no servers; load the MCP client only when needed.
+async function connectMcp(server) {
   const [
     { Client },
     { StdioClientTransport },
@@ -14,30 +11,50 @@ async function listMcpTools(servers) {
     import('@modelcontextprotocol/sdk/client/stdio.js'),
     import('@modelcontextprotocol/sdk/client/streamableHttp.js'),
   ]);
-  const native = (name) => name.replace(/[^a-zA-Z0-9_-]/g, '_');
   const entries = (list) =>
     Object.fromEntries(list.map((entry) => [entry.name, entry.value]));
+  const client = new Client({ name: 'opencode-fixture', version: '1' });
+  try {
+    await client.connect(
+      'url' in server
+        ? new StreamableHTTPClientTransport(new URL(server.url), {
+            requestInit: { headers: entries(server.headers) },
+          })
+        : new StdioClientTransport({
+            command: server.command,
+            args: server.args,
+            env: entries(server.env),
+            stderr: 'ignore',
+          }),
+    );
+    return client;
+  } catch (error) {
+    await client.close().catch(() => undefined);
+    throw error;
+  }
+}
+
+export async function callMcpTool(server, name, args) {
+  const client = await connectMcp(server);
+  try {
+    const { content } = await client.callTool({ name, arguments: args });
+    return content.map((part) => part.text ?? '').join('');
+  } finally {
+    await client.close().catch(() => undefined);
+  }
+}
+
+export async function listMcpTools(servers) {
+  const native = (name) => name.replace(/[^a-zA-Z0-9_-]/g, '_');
   const tools = [];
   for (const server of servers) {
-    const client = new Client({ name: 'opencode-fixture', version: '1' });
+    let client;
     try {
-      await client.connect(
-        'url' in server
-          ? new StreamableHTTPClientTransport(new URL(server.url), {
-              requestInit: { headers: entries(server.headers) },
-            })
-          : new StdioClientTransport({
-              command: server.command,
-              args: server.args,
-              env: entries(server.env),
-              stderr: 'ignore',
-            }),
-      );
+      client = await connectMcp(server);
       const listed = [];
       let cursor;
       let pages = 0;
       do {
-        // Match the host discovery cap so a looping cursor cannot hang the agent.
         if (++pages > 100)
           throw new Error('The tool catalog has too many pages.');
         const page = await client.listTools(cursor ? { cursor } : {});
@@ -47,22 +64,22 @@ async function listMcpTools(servers) {
       for (const tool of listed)
         tools.push({
           id: `${native(server.name)}_${native(tool.name)}`,
+          server: server.name,
+          tool: tool.name,
           description: tool.description ?? '',
           input: tool.inputSchema,
         });
     } catch (error) {
-      // V2 marks a failed server and keeps the session without its tools.
       process.stderr.write(
         `OpenCode fixture could not list MCP server ${server.name}: ${error.message}\n`,
       );
     } finally {
-      await client.close().catch(() => undefined);
+      await client?.close().catch(() => undefined);
     }
   }
   return tools;
 }
 
-/** Exercise the generated plugin through the pinned v2 setup and hook contracts. */
 export async function loadOpenCodeV2FixturePlugin(config, options = {}) {
   const directory = fileURLToPath(config.plugins[0]);
   const { default: plugin } = await import(
@@ -116,9 +133,10 @@ export async function loadOpenCodeV2FixturePlugin(config, options = {}) {
     },
   });
   return {
-    /** V2 registers each session's ACP MCP servers as native tools. */
     async registerMcpServers(servers) {
-      mcpTools = await listMcpTools(servers);
+      mcpTools = (await listMcpTools(servers)).map(
+        ({ id, description, input }) => ({ id, description, input }),
+      );
     },
     async beforeTool(input, output) {
       const event = {
@@ -128,7 +146,6 @@ export async function loadOpenCodeV2FixturePlugin(config, options = {}) {
         input: output.args,
       };
       await hooks.get('tool.execute.before')(event);
-      // Fixture execution below reads this object after the hook, as v2 reads event.input.
       if (event.input !== output.args) {
         for (const key of Object.keys(output.args)) delete output.args[key];
         Object.assign(output.args, event.input);

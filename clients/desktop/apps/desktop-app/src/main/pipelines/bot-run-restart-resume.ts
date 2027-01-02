@@ -1,22 +1,3 @@
-/**
- * CAN-10055: a workflow run a Bot or a Bot's routine started, paused only by
- * the app's clean quit, resumes once at the next launch. Built as its own
- * file, `out/main/bot-run-restart-resume.js` (electron.vite.config.ts), and
- * reached only through `bot-run-usage-resume.ts`, so it stays out of
- * main's bundle. Its imports are pure: main passes its data dir, atomic
- * write, lock read and Bot availability in (`RestartResumeIo`).
- *
- * The ledger (`bot-restart-resumes.json` in the data dir) holds the clean
- * quits' run checkpoint windows (`w`, R3) and the interruptions already
- * claimed (`k`, R6). Its writes run one at a time; an unreadable ledger is
- * never overwritten and resumes nothing. The CAN-9815 pass
- * (`bot-run-usage-resume.ts`) calls `claimRestartResume` for each paused run
- * and resumes the ids it returns through the existing resume service.
- *
- * CAN-10059: the same clean quit also records its interrupted Bot and
- * Orchestrator chats (`c`), each claimed once (`k`) by
- * `resumeRestartChats` before its one Continue.
- */
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { isBotProjectId } from '@canopy/protocol/chat-targets';
@@ -27,39 +8,25 @@ import type {
 
 type Provider = 'claude' | 'codex';
 
-/**
- * `w`: clean-quit checkpoint windows `[from, to]`; `k`: claimed keys, each
- * with its window's `to`, so a key is dropped only with its window; `c`
- * (CAN-10059, absent in older files): a clean quit's interrupted Bot chats,
- * `[key, to, provider]`.
- */
 export interface RestartResumeLedger {
   readonly w: readonly (readonly [number, number])[];
   readonly k: readonly (readonly [string, number])[];
   readonly c?: readonly (readonly [string, number, string])[];
 }
 
-/** A Bot or Orchestrator chat's turn a clean quit interrupted (CAN-10059). */
 export interface RestartChat {
   readonly projectId: string;
   readonly worktreeId: string;
   readonly chatId: string;
   readonly provider: string;
-  /** When the quit stopped it. */
   readonly detectedAt: number;
   readonly userMessageId: string;
 }
 
-/** What main passes in. */
 export interface RestartResumeIo {
   readonly dataDir: string;
   readonly write: (path: string, text: string) => Promise<void>;
   readonly isClear: (provider: Provider) => boolean;
-  /**
-   * Whether the Bot that started the run is still available (R5): a Bot
-   * chat's, or for a scheduled run its schedule's Bot now (R1). False when
-   * the schedule is no Bot's routine.
-   */
   readonly botAvailable: (state: ExecutionState) => Promise<boolean>;
 }
 
@@ -99,7 +66,6 @@ function isLedger(value: unknown): value is RestartResumeLedger {
   );
 }
 
-/** C3: the chat's interruption key. */
 const chatKey = (chat: RestartChat): string =>
   JSON.stringify([
     'chat',
@@ -112,7 +78,6 @@ const chatKey = (chat: RestartChat): string =>
     chat.userMessageId,
   ]);
 
-/** The chat a `c` entry records, or null when its key is not one. */
 function restartChatOf(key: string, provider: string): RestartChat | null {
   let value: unknown;
   try {
@@ -142,7 +107,6 @@ function restartChatOf(key: string, provider: string): RestartChat | null {
     : null;
 }
 
-/** The ledger; null when unreadable or malformed (then nothing resumes). */
 export async function readRestartResumeLedger(
   io: Pick<RestartResumeIo, 'dataDir'>,
 ): Promise<RestartResumeLedger | null> {
@@ -160,12 +124,6 @@ export async function readRestartResumeLedger(
 
 let writes: Promise<unknown> = Promise.resolve();
 
-/**
- * Adds a window (with its quit's interrupted Bot chats) or a claimed key,
- * after any write in flight. Keeps the newest 20 windows and only the keys
- * and chats of a kept window: a key never goes while its window, and so its
- * pause, can still qualify.
- */
 export function updateRestartResumeLedger(
   io: Pick<RestartResumeIo, 'dataDir' | 'write'>,
   add:
@@ -195,21 +153,6 @@ export function updateRestartResumeLedger(
   return next;
 }
 
-/**
- * The ids to resume for a run a clean quit paused, or null.
- * - R1: a Bot chat started it (an agent or App Advisor initiator with a Bot
- *   chat), or it is a scheduled run (never Run now) whose schedule is a
- *   Bot's routine (`botAvailable` reads that). Never a rerun, or a run a
- *   person, hook, portal or webhook started: `agent_origin` and `project_id`
- *   are never enough, as a person's run of a Bot's workflow has them.
- * - R2: only `app_shutdown` reasons, none suppressed or nested, no other
- *   kind of pause, and no step an agent shutdown paused without saving a
- *   recovery (it had activity but no session id: its step keeps the
- *   `app_shutdown` pause reason and no `agent_recovery`).
- * - R3: every pause time inside one recorded clean-quit window, returned.
- * - R4: the `claude`/`codex` providers it names (both when it names none)
- *   read clear, and the trigger is one of them or `any`.
- */
 export function botRunRestartResumeReasonIds(
   state: ExecutionState,
   trigger: Provider | 'any',
@@ -267,19 +210,10 @@ export function botRunRestartResumeReasonIds(
     : null;
 }
 
-/**
- * Claims a clean quit's pause of a Bot-started run (R6) and returns its ids,
- * or null. The lock is read again after the Bot read (validate at read
- * time), and the key (the run and its pause's ids, fresh per pause) is
- * written before the caller resumes: a lost reply or a crash after it never
- * resumes the same interruption twice. Throws when the ledger is unreadable
- * or the key could not be written; the caller then resumes nothing.
- */
 export async function claimRestartResume(
   io: RestartResumeIo,
   state: ExecutionState,
   trigger: Provider | 'any',
-  /** A quit in progress: then nothing is claimed (its resume would fail). */
   isStopped: () => boolean,
 ): Promise<string[] | null> {
   const ledger = await readRestartResumeLedger(io);
@@ -295,14 +229,11 @@ export async function claimRestartResume(
   return claim.ids;
 }
 
-/** A record older than a week (the usage resume's expiry) is never claimed. */
 const RESTART_CHAT_EXPIRY_MS = 7 * 24 * 60 * 60_000;
 
-/** A recorded chat no pass has claimed yet, under a week old. */
 interface UnclaimedRestartChat {
   readonly chat: RestartChat;
   readonly key: string;
-  /** Its window's `to`, kept with its claim key. */
   readonly to: number;
 }
 
@@ -321,10 +252,6 @@ function unclaimedOf(ledger: RestartResumeLedger): UnclaimedRestartChat[] {
   });
 }
 
-/**
- * CAN-10390 R6: the recorded chats no pass has claimed yet, under a week old.
- * Throws when the ledger is unreadable.
- */
 export async function unclaimedRestartChats(
   io: Pick<RestartResumeIo, 'dataDir'>,
 ): Promise<RestartChat[]> {
@@ -333,23 +260,6 @@ export async function unclaimedRestartChats(
   return unclaimedOf(ledger).map(({ chat }) => chat);
 }
 
-/**
- * CAN-10059: claims each recorded chat a clean quit interrupted that is a
- * Bot's (C2-C5) and hands it to `resume` for its one Continue.
- * - C2 (CAN-10390 R1): `botOf` names the chat's Bot project: a Bot project's
- *   own chat, or a chat in a task a Bot created. Null (a person's chat, or a
- *   task that is gone) is decided: its key is written and nothing resumes. A
- *   throw (unreadable) skips it, unclaimed.
- * - C3: its key is written to `k` before `resume`; a claimed key is never
- *   claimed again, so a lost reply or crash never gives a second Continue.
- * - C4: a `claude`/`codex` chat needs its provider clear, read again after
- *   the Bot read, and only the startup pass (`any`) or that provider's clear
- *   claims it; any other provider has no lock and only the startup pass.
- * - C5: its Bot still available; otherwise skipped, unclaimed.
- * - A record older than a week is never claimed.
- * Throws when the ledger is unreadable (nothing is claimed) or a claim could
- * not be written (that chat is not resumed). `resume` must not throw.
- */
 export async function resumeRestartChats(
   io: Omit<RestartResumeIo, 'botAvailable'> & {
     readonly botAvailable: (projectId: string) => Promise<boolean>;

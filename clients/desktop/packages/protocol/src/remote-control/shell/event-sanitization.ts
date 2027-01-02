@@ -28,11 +28,6 @@ function containsUnstorableString(value: string): boolean {
   return false;
 }
 
-/**
- * Remove characters PostgreSQL cannot store and repair malformed UTF-16 while
- * preserving valid surrogate pairs. Clean strings take the allocation-free
- * path and are returned unchanged.
- */
 export function sanitizeStorableString(value: string): string {
   if (!containsUnstorableString(value)) return value;
 
@@ -314,16 +309,7 @@ function sanitizeStorableJsonAtDepth(value: unknown, depth: number): unknown {
   return sanitized;
 }
 
-/**
- * Sanitize JSON arrays and plain objects with structural sharing. If sanitized
- * keys collide, normal JavaScript property order applies and the later source
- * property wins. This is intentionally lossy so a poison event cannot retry
- * forever.
- */
 export function sanitizeStorableJson<T>(value: T): T {
-  // Most Portal events are already clean. Detect that case without building
-  // mapped arrays or object-entry tuples so a clean envelope stays genuinely
-  // allocation-free all the way through its payload.
   return sanitizeStorableJsonAtDepth(value, 0) as T;
 }
 
@@ -333,7 +319,6 @@ function sanitizeEnvelopeString<T>(value: T): T {
     : value;
 }
 
-/** Sanitize every Portal event field persisted as text or JSON. */
 export function sanitizeRemoteControlEventEnvelope<
   T extends RemoteControlEventEnvelope,
 >(event: T): T {

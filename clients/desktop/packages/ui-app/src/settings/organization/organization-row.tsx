@@ -6,11 +6,6 @@ import type { OrganizationSummary } from '@canopy/protocol/settings';
 import { OrganizationLogo } from './OrganizationLogo';
 import { ROLE_LABEL } from './team-role-label';
 
-/**
- * One organization the viewer belongs to, opening its settings. Kept apart
- * from `TeamPanel` so the list's loading skeleton draws the same row
- * without loading the panel.
- */
 export function OrganizationRow({
   org,
   onOpen,
@@ -23,9 +18,10 @@ export function OrganizationRow({
       data-settings-control="row"
       onClick={onOpen}
       data-testid="team-panel-org"
-      presentation="team-open"
+      presentation="capability-trigger"
+      appearance={{ layout: 'inline' }}
     >
-      <div className="flex min-w-0 items-center gap-3">
+      <div className="flex min-w-0 flex-1 items-center gap-3">
         <OrganizationLogo name={org.name} logoUrl={org.logoUrl} size="xl" />
         <Stack gap="tight" className="min-w-0">
           <span className="truncate text-s font-medium fg-primary">

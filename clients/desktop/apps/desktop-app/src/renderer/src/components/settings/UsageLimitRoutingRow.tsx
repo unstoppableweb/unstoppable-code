@@ -20,7 +20,6 @@ const ON_QUOTA_OPTION: SettingsSelectOption = {
   value: 'on-quota',
   label: 'Use credits automatically',
 };
-/** Shown only while the stored value is already `on`; no UI writes it. */
 const ALWAYS_OPTION: SettingsSelectOption = {
   value: 'on',
   label: 'Always use credits',
@@ -32,20 +31,9 @@ function isRoutingMode(value: string): value is AiCreditsRoutingMode {
   return AI_CREDITS_ROUTING_MODES.some((mode) => mode === value);
 }
 
-/**
- * "When a usage limit is reached" (CAN-6860): the device preference the
- * usage-limit notice's "Always" used to write. It reads and writes the same
- * `aiCreditsRoutingMode` preference through the existing preferences calls,
- * and never rewrites a value the user hasn't changed: a stored `on` keeps
- * its own option, and an unknown value shows as Wait until the user picks.
- * While a chat can switch to credits, the row's line says what that costs
- * (claude.ai connectors); the boxed note that used to sit under the row,
- * whatever the choice, is gone (Daniil, 2026-11-25).
- */
 export function UsageLimitRoutingRow({
   stored,
 }: {
-  /** The persisted value, as the page loaded it. */
   readonly stored: AiCreditsRoutingMode | undefined;
 }): JSX.Element {
   const [value, setValue] = useState<AiCreditsRoutingMode | undefined>(stored);
@@ -72,9 +60,6 @@ export function UsageLimitRoutingRow({
         ) : shown === 'off' ? (
           'Keep going on credits when a subscription hits its limit.'
         ) : (
-          // What switching costs, in the row's own line and only while a
-          // chat can switch: Claude runs on another sign-in on credits, and
-          // Claude Code turns off claude.ai connectors under it.
           "Claude chats on credits can't use claude.ai connectors."
         )
       }
@@ -98,13 +83,9 @@ export function UsageLimitRoutingRow({
               void api.savePreferences({ aiCreditsRoutingMode: next }).then(
                 () => {
                   setSaving(false);
-                  // Open chats read the mode from the usage cache; refresh it
-                  // so a chat follows this change now, not after the cache
-                  // expires (CAN-7062).
                   invalidateAiCreditsUsageCache();
                 },
                 () => {
-                  // Show the stored value again, never the one that failed.
                   setValue(previous);
                   setSaving(false);
                   setFailed(true);
@@ -118,12 +99,6 @@ export function UsageLimitRoutingRow({
   );
 }
 
-/**
- * The row while its stored value could not be read: the failure in the
- * subtitle with its actions, and no dropdown. A dropdown would have to show
- * some choice, and Wait shown over a stored "Use credits automatically"
- * cannot even be chosen to correct it.
- */
 export function UsageLimitRoutingUnreadRow({
   failure,
 }: {

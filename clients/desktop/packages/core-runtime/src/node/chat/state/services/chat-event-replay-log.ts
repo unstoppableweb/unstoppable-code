@@ -4,14 +4,11 @@ import type {
   ChatStateChangedEvent,
   ChatStateCommandPort,
 } from '@canopy/agent-transcript/chat-state/types';
+import {
+  CHAT_EVENT_WINDOW_MAX_BYTES,
+  chatEventSize,
+} from './chat-event-resume-window';
 
-/*
- * CAN-9199 S26: shared by Electron main's `core.chat.events` and the daemon
- * chat host's (apps/core-daemon/src/chat-host-events.ts). Pure: no Electron,
- * no host paths, no I/O.
- */
-
-/** What the log follows: anything that publishes committed chat batches. */
 export type ChatEventReplaySource = Pick<ChatStateCommandPort, 'subscribe'>;
 
 export interface ChatEventReplayScope {
@@ -19,16 +16,12 @@ export interface ChatEventReplayScope {
   worktreeId: string;
 }
 
-/** Retention bounds (CAN-4111 D5). */
 export interface ChatEventReplayLimits {
-  /** Batches retained per scope; default 128. */
   perScope: number;
-  /** Batches retained across every scope; default 256. */
   total: number;
-  /** Scope records kept; default 1,024. */
   scopes: number;
-  /** Event ids remembered per scope to drop repeats; default 256. */
   eventIds: number;
+  totalBytes: number;
 }
 
 export type ChatEventReplayResume =
@@ -39,23 +32,12 @@ export type ChatEventReplayResume =
     };
 
 export interface ChatEventReplayListener {
-  /** A batch appended to the listener's scope, in revision order, with the scope's epoch. */
   event(event: ChatStateChangedEvent, epoch: string): void;
-  /** The scope's epoch changed; the listener is removed and its cursors no longer resume. */
   reset(): void;
 }
 
-/**
- * Committed chat batches retained per scope for `core.chat.events` resume
- * (CAN-4111 D3). Cursors are `{ daemonEpoch: <scope epoch>, sequence: <revision> }`.
- */
 export interface ChatEventReplayLog {
-  /** Subscribes to the current port once. False when there is no port. */
   attach(): boolean;
-  /**
-   * Call after `attach()` and before reading the scope's snapshot; call the
-   * result with the snapshot's revision to get the cursor that resumes after it.
-   */
   beginSnapshot(
     scope: ChatEventReplayScope,
   ): (revision: number) => CanopyStreamCursor;
@@ -67,7 +49,6 @@ export interface ChatEventReplayLog {
     scope: ChatEventReplayScope,
     listener: ChatEventReplayListener,
   ): () => void;
-  /** Unsubscribes from the port and forgets every scope. */
   dispose(): void;
 }
 
@@ -86,6 +67,7 @@ const DEFAULT_LIMITS: ChatEventReplayLimits = {
   total: 256,
   scopes: 1024,
   eventIds: 256,
+  totalBytes: CHAT_EVENT_WINDOW_MAX_BYTES,
 };
 
 function scopeKey(scope: ChatEventReplayScope): string {
@@ -96,7 +78,6 @@ export function createChatEventReplayLog(
   getPort: () => ChatEventReplaySource | null,
   options: {
     limits?: Partial<ChatEventReplayLimits>;
-    /** Log identity in epochs; defaults to `randomUUID`. */
     createId?: () => string;
   } = {},
 ): ChatEventReplayLog {
@@ -114,9 +95,19 @@ export function createChatEventReplayLog(
   let counter = 0;
   const nextEpoch = (): string => `chat-${logId}-${++counter}`;
   const records = new Map<string, ScopeRecord>();
-  // Append order across scopes; slots whose batch left `retained` are stale.
-  let fifo: Array<{ key: string; event: ChatStateChangedEvent }> = [];
-  const retained = new Set<ChatStateChangedEvent>();
+  let fifo: Array<{ key: string; event: ChatStateChangedEvent | null }> = [];
+  const retained = new Map<
+    ChatStateChangedEvent,
+    { bytes: number; slot: { event: ChatStateChangedEvent | null } }
+  >();
+  let retainedBytes = 0;
+  const release = (event: ChatStateChangedEvent): void => {
+    const known = retained.get(event);
+    if (!known) return;
+    retainedBytes -= known.bytes;
+    known.slot.event = null;
+    retained.delete(event);
+  };
   let attachedPort: ChatEventReplaySource | null = null;
   let unsubscribe: (() => void) | null = null;
 
@@ -125,10 +116,9 @@ export function createChatEventReplayLog(
     records.set(key, record);
   };
   const dropEntries = (record: ScopeRecord): void => {
-    for (const entry of record.entries) retained.delete(entry);
+    for (const entry of record.entries) release(entry);
     record.entries = [];
   };
-  // Least recently touched first, never a scope with listeners or `keep`.
   const evictScopes = (keep: string | null): void => {
     while (records.size > limits.scopes) {
       let evicted = false;
@@ -164,7 +154,7 @@ export function createChatEventReplayLog(
   const shiftOldest = (record: ScopeRecord): void => {
     const shifted = record.entries.shift();
     if (!shifted) return;
-    retained.delete(shifted);
+    release(shifted);
     record.floor = Math.max(record.floor ?? shifted.revision, shifted.revision);
   };
   const resetListeners = (record: ScopeRecord): void => {
@@ -173,9 +163,7 @@ export function createChatEventReplayLog(
     for (const listener of listeners)
       try {
         listener.reset();
-      } catch {
-        // One listener's failure must not keep the others on the old epoch.
-      }
+      } catch {}
   };
   const rotate = (record: ScopeRecord): void => {
     record.epoch = nextEpoch();
@@ -190,6 +178,7 @@ export function createChatEventReplayLog(
     for (const record of records.values()) resetListeners(record);
     records.clear();
     retained.clear();
+    retainedBytes = 0;
     fifo = [];
   };
 
@@ -217,32 +206,31 @@ export function createChatEventReplayLog(
         const oldest = record.eventIds.values().next();
         if (!oldest.done) record.eventIds.delete(oldest.value);
       }
-      retained.add(event);
-      fifo.push({ key, event });
+      const slot = { key, event };
+      const bytes = chatEventSize(event);
+      retained.set(event, { bytes, slot });
+      retainedBytes += bytes;
+      fifo.push(slot);
       while (record.entries.length > limits.perScope) shiftOldest(record);
-      while (retained.size > limits.total) {
+      while (
+        retained.size > limits.total ||
+        (retainedBytes > limits.totalBytes && retained.size > 0)
+      ) {
         const slot = fifo.shift();
         if (!slot) break;
-        if (!retained.has(slot.event)) continue;
+        if (slot.event === null) continue;
         const owner = records.get(slot.key);
         if (owner?.entries[0] === slot.event) shiftOldest(owner);
       }
-      // Per-scope and gap drops leave stale slots behind; keep the queue bounded.
       if (fifo.length > limits.total * 2)
-        fifo = fifo.filter((slot) => retained.has(slot.event));
+        fifo = fifo.filter((slot) => slot.event !== null);
       evictScopes(key);
       for (const listener of Array.from(record.listeners))
         try {
           listener.event(event, record.epoch);
-        } catch {
-          // A failing listener must not reach ChatStateService or other listeners.
-        }
-    } catch {
-      // Never throw into ChatStateService, which would retry the publication.
-    }
+        } catch {}
+    } catch {}
   };
-  // A listener can publish the next batch from inside the fan-out; it waits
-  // so every listener sees batches in publication order.
   const queued: ChatStateChangedEvent[] = [];
   let publishing = false;
   const onEvent = (event: ChatStateChangedEvent): void => {
@@ -275,23 +263,14 @@ export function createChatEventReplayLog(
       const sampledRecord = recordFor(key);
       const sampledEpoch = sampledRecord.epoch;
       const known = sampledRecord.lastSeen ?? sampledRecord.floor;
-      // A read that starts after a batch or another read completed cannot
-      // legitimately return a lower revision.
       const highest = Math.max(
         sampledRecord.lastSeen ?? -1,
         sampledRecord.handedOut ?? -1,
       );
       return (revision): CanopyStreamCursor => {
         const record = recordFor(key);
-        // The scope restarted during the read, so the snapshot may belong to
-        // either incarnation: hand out an epoch that no longer resumes and let
-        // the client read again instead of discarding the new incarnation.
         if (record.epoch !== sampledEpoch)
           return { daemonEpoch: sampledEpoch, sequence: revision };
-        // A new incarnation starts again from revision 0, so a batch published
-        // during the read rotates the epoch unless the scope's known position
-        // was 0 or unknown; then it could be a lagging publication or a new
-        // incarnation, and only a second read can tell.
         if ((known ?? 0) === 0 && record.lastSeen !== null)
           return { daemonEpoch: nextEpoch(), sequence: revision };
         if (revision < highest) {
@@ -345,6 +324,7 @@ export function createChatEventReplayLog(
       unsubscribe = null;
       records.clear();
       retained.clear();
+      retainedBytes = 0;
       fifo = [];
       queued.length = 0;
       attachedPort = null;

@@ -28,8 +28,6 @@ import {
   MemoryUlidSchema,
 } from '../../../memory-sync';
 
-// Only the verified desktop peer may control the account. Ordinary memory
-// tools (including delegated tools) never receive this grant.
 export const MEMORY_SYNC_GRANT = 'core.memory.sync';
 const syncError = inherentOperationErrorSchema([
   'core.memory.scopeUnavailable',
@@ -163,8 +161,6 @@ const history = z.discriminatedUnion('ok', [
   }),
 ]);
 
-// The desktop resolves these identities under its own data root. A retired
-// copy may still serve reads until first enable has successfully committed.
 const replica = z.strictObject({
   scope: MemoryScopeRefSchema,
   workspaceId: workspace.optional(),
@@ -216,8 +212,6 @@ const effect = z.discriminatedUnion('kind', [
     kind: z.literal('consolidate'),
     reason: z.enum(['scheduled', 'manual']),
   }),
-  // Ends the replica's running consolidation before it commits: the desktop
-  // scheduler's run was cancelled (a turn started, memory turned off).
   z.strictObject({ kind: z.literal('cancel') }),
 ]);
 const changeResult = z.strictObject({

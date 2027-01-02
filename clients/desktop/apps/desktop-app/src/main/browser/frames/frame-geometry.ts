@@ -1,13 +1,7 @@
 import type { DecodedBoxModel } from './cdp-decode';
 
-/** Tolerance, in CSS pixels, for an owner quad to count as axis-aligned. */
 const AXIS_ALIGNED_TOLERANCE = 0.5;
 
-/**
- * Whether a quad (top-left, top-right, bottom-right, bottom-left) is an
- * axis-aligned rectangle with positive width and height: not rotated,
- * skewed or mirrored.
- */
 export function isAxisAlignedQuad(quad: number[]): boolean {
   const [x1, y1, x2, y2, x3, y3, x4, y4] = quad;
   if (
@@ -34,25 +28,15 @@ export function isAxisAlignedQuad(quad: number[]): boolean {
   );
 }
 
-/**
- * How a frame's viewport sits in its owner's document: a point `p` in the
- * frame maps to `origin + scale * p` there.
- */
 export interface FrameMapping {
   originX: number;
   originY: number;
   scaleX: number;
   scaleY: number;
-  /** The content box in the owner's document coordinates. */
   width: number;
   height: number;
 }
 
-/**
- * The mapping of a frame owner's `DOM.getBoxModel`: the content quad's
- * origin and the scale of the border quad over the untransformed size.
- * `transformed` for a rotated, skewed or mirrored owner.
- */
 export function frameMappingOf(
   box: DecodedBoxModel,
 ): FrameMapping | 'transformed' | undefined {

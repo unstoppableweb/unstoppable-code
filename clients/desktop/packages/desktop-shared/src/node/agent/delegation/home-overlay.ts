@@ -5,7 +5,6 @@ import type {
 } from '@canopy/desktop-shared/node/delegation/agent-artifacts';
 import { DelegationAgentCapabilityError } from './agent-capability-error';
 
-/** Keep only the direct parent's frozen home roots, excluding its other layers. */
 export function selectHomeCapabilityOverlay(
   overlay: MaterializedCapabilityOverlay | undefined,
 ): MaterializedCapabilityOverlay | undefined {
@@ -70,7 +69,6 @@ export function selectHomeCapabilityOverlay(
   };
 }
 
-/** Add frozen content without overwriting an Agent or explicit selection. */
 function combineHomeCapabilityOverlay(
   selected: CapabilityOverlayInput | undefined,
   home: MaterializedCapabilityOverlay | undefined,
@@ -148,7 +146,6 @@ function combineHomeCapabilityOverlay(
   return result;
 }
 
-/** Preserve explicit choices and admit optional home entries within the same artifact limits. */
 export function mergeHomeCapabilityOverlay(
   selected: CapabilityOverlayInput | undefined,
   home: MaterializedCapabilityOverlay | undefined,
@@ -163,7 +160,6 @@ export function mergeHomeCapabilityOverlay(
       selectHomeCapabilityOverlay({ ...home, homeEntries: [entry] }),
     );
     if (!candidate || candidate === result) continue;
-    // Keep roots already admitted on earlier iterations, along with this entry.
     const combined = {
       ...candidate,
       homeEntries: [
@@ -190,7 +186,6 @@ export function mergeHomeCapabilityOverlay(
   return result;
 }
 
-/** Legacy/unclassified files cannot gain reload authority from one home marker. */
 export function isHomeOnlyCapabilityOverlay(
   current: MaterializedCapabilityOverlay,
   home: MaterializedCapabilityOverlay | undefined,

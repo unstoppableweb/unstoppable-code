@@ -1,3 +1,4 @@
+import { sameJsonValue } from '@canopy/app-state';
 import { create } from 'zustand';
 import { resolveClientAppError } from '@canopy/desktop-instrumentation/client';
 import { toAppError } from '@canopy/protocol/app-errors';
@@ -26,24 +27,10 @@ import {
 } from './idleOutputBuffer';
 
 const MAX_OUTPUT_LINES = 1000;
-/**
- * How many trailing output lines to keep resident when a worktree is unloaded
- * (navigated away from). Keeping a small tail — rather than clearing output —
- * means switching back to a still-running script shows its last lines instantly
- * instead of a blank box while the async snapshot reload is in flight. The full
- * history (and anything emitted while away) is still restored from the
- * persisted snapshot on focus. Tiny memory cost vs. the previous zero.
- */
 const RETAINED_TAIL_LINES = 50;
 const RETAINED_RUN_START_SKEW_MS = 10_000;
 const loadedWorktreeKeys = new Set<string>();
 
-/**
- * Pending output events are accumulated here and flushed in a single
- * `set()` call via `requestIdleCallback` so that rapid IPC messages
- * don't trigger one React re-render each and user interactions
- * (clicks, typing, scrolling) always process first.
- */
 interface PendingOutput {
   projectId: string;
   worktreeId: string;
@@ -77,32 +64,11 @@ export interface ScriptRunState {
   timedOut: boolean;
   durationMs: number;
   startedAt: number;
-  /**
-   * Optional dev-server pattern (regex source string or array of entries) copied
-   * from the descriptor at `startRun` time. Survives the transition to
-   * success/failed because `completeRunFromEvent` spreads the existing run
-   * state first; consumed by `appendOutput` to detect URLs in streamed output.
-   */
   devServerPattern?: ScriptDevServerPattern;
-  /**
-   * Detected dev-server URL hits accumulated across the full run lifetime.
-   * Always defined (empty array when no patterns match or none are configured)
-   * so consumers can call `.length` without a guard.
-   */
   devServerHits: DevServerHit[];
-  /**
-   * True when `outputLines` is a trimmed tail kept across a worktree unload
-   * (not the full live output). Marks the run as still eligible for snapshot
-   * hydration on reload — `mergeLoadedRunState` treats it like an empty
-   * placeholder so the persisted full history replaces the tail on focus.
-   * Cleared once hydrated (the snapshot-derived run does not set it).
-   */
   outputIsRetainedTail?: boolean;
-  /** The persisted run's id, for a user's Stop or Clear of it (CAN-6482). */
   executionId?: string;
-  /** Set while a restart's orphaned run still runs: see ScriptRunSnapshot. */
   orphan?: ScriptRunSnapshot['orphan'];
-  /** A lost run whose record names no process: it may still be running. */
   lostFrom?: 'unrecorded';
 }
 
@@ -154,11 +120,8 @@ export function hasActiveWorkspaceLaunchRun(
   return hasActiveWorkspaceLifecycleRun(runs, 'launch');
 }
 interface ScriptsState {
-  /** Keyed by `${projectId}/${worktreeId}` → scriptKey → ScriptRunState */
   runs: Record<string, Record<string, ScriptRunState>>;
-  /** Per-worktree script history load failure (e.g. daemon outage). */
   historyErrors: Record<string, InlineFailure>;
-  /** Worktrees currently loading persisted script history. */
   loadingHistory: Record<string, boolean>;
   startRun: (
     projectId: string,
@@ -188,11 +151,6 @@ interface ScriptsState {
   completeRunFromEvent: (event: ScriptCompleteEvent) => boolean;
   claimFailureNotification: (event: ScriptCompleteEvent) => boolean;
   loadWorktreeRuns: (projectId: string, worktreeId: string) => Promise<void>;
-  /**
-   * Applies a user's Stop or Clear of the persisted run `executionId`
-   * (CAN-6482): `lost` once its process is stopped or gone, `cleared` once
-   * its record is removed. A newer run of the script key is left alone.
-   */
   settlePersistedRun: (
     projectId: string,
     worktreeId: string,
@@ -275,16 +233,8 @@ function mergeLoadedRunState(
     loaded.startedAt + RETAINED_RUN_START_SKEW_MS >= existing.startedAt;
   const canHydrateRetainedActiveRun =
     isScriptRunActive(existing.status) &&
-    // An emptied placeholder OR a retained tail (kept across unload) is a
-    // stand-in for the persisted run and should be replaced by the on-disk
-    // snapshot. A live, fully-loaded run (non-empty, no retained-tail mark) is
-    // left untouched so a repeat load never clobbers streaming output.
     (existing.outputLines.length === 0 ||
       existing.outputIsRetainedTail === true) &&
-    // `startRunFromEvent` stamps renderer time, while persisted setup logs are
-    // created in main immediately before that event. Allow a small skew so
-    // returning to a worktree can restore the on-disk output tail instead of
-    // preserving an empty active placeholder.
     (loadedStartedAfterExisting || loadedActiveWithinMainRendererSkew);
   const canHydrateRetainedCompletedRun =
     !isScriptRunActive(existing.status) &&
@@ -343,11 +293,6 @@ function retainActiveRunsWithTail(
   return Object.keys(retained).length > 0 ? retained : null;
 }
 
-/**
- * Merge a batch of pending output items into an existing runs map.
- * Shared between the idle-flush callback and the synchronous
- * `flushPendingScriptOutputs` helper so the logic stays in one place.
- */
 function applyBatchToRuns(
   runs: Record<string, Record<string, ScriptRunState>>,
   batch: PendingOutput[],
@@ -388,9 +333,6 @@ function applyBatchToRuns(
 }
 
 export const useScriptsStore = create<ScriptsState>((set, get) => {
-  // Keep one identity per current script, including unloaded worktrees whose
-  // events still notify. Local tokens associate invoke responses with the
-  // start that issued them; lifecycle messages use the service's existing ID.
   const identities = new Map<string, Map<string, ScriptRunIdentity>>();
   const loadGenerations = new Map<string, number>();
   const bumpLoadGeneration = (wk: string): number => {
@@ -656,7 +598,6 @@ export const useScriptsStore = create<ScriptsState>((set, get) => {
     },
 
     claimFailureNotification: (event: ScriptCompleteEvent): boolean => {
-      // Older producers have no reliable identity; preserve their behavior.
       if (event.runId === undefined) return true;
       const identity = identityFor(
         worktreeKey(event.projectId, event.worktreeId),
@@ -731,14 +672,16 @@ export const useScriptsStore = create<ScriptsState>((set, get) => {
             loadedRun,
           );
         }
-        const nextErrors = { ...state.historyErrors };
-        delete nextErrors[wk];
+        let historyErrors = state.historyErrors;
+        if (wk in historyErrors) {
+          historyErrors = { ...historyErrors };
+          delete historyErrors[wk];
+        }
         return {
-          runs: {
-            ...state.runs,
-            [wk]: mergedRuns,
-          },
-          historyErrors: nextErrors,
+          runs: sameJsonValue(state.runs[wk], mergedRuns)
+            ? state.runs
+            : { ...state.runs, [wk]: mergedRuns },
+          historyErrors,
           loadingHistory: nextLoading,
         };
       });
@@ -839,10 +782,6 @@ export const useScriptsStore = create<ScriptsState>((set, get) => {
   };
 });
 
-/**
- * Immediately flush any buffered `appendOutput` events into the store.
- * Exposed for testing — production code relies on `requestIdleCallback`.
- */
 export function flushPendingScriptOutputs(): void {
   outputBuffer?.flush();
 }

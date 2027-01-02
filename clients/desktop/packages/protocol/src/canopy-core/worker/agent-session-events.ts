@@ -49,8 +49,6 @@ export const TRANSIENT_ERROR_CLASSES = [
   'interrupted',
 ] as const;
 
-// Reserve the largest possible sequence number, including JSON punctuation.
-// This also bounds every downstream count-limited queue, regardless of escaping.
 export const WorkerAgentSessionEventSchema = z
   .discriminatedUnion('kind', [
     z.strictObject({
@@ -114,6 +112,7 @@ export const WORKER_AGENT_SESSION_EVENT_STREAM_DEFINITIONS =
       requiredGrants: [SESSION_EVENTS_OWNER],
       params: WorkerAgentHostRequestsParamsSchema.omit({
         claudeWorkerToolApprovals: true,
+        claudeTerminalHooks: true,
       }).extend({
         ack: integer.optional(),
       }),

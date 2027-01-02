@@ -1,12 +1,3 @@
-/**
- * Rule P (CAN-9556): one entry per migration main still holds a journal
- * for, above the Orchestrator's chats under the Bots section. A migration
- * can be left pending after its task was archived, which removes the task's
- * row and its Migrate, and a closed dialog or a reload keeps nothing; this
- * entry's Try again reopens the dialog on main's journal, so the migration
- * resumes into the same Bot. The entry leaves once main no longer holds the
- * journal.
- */
 import type { JSX } from 'react';
 import type { LegacyTaskMigrationListing } from '@canopy/desktop-shared/lib/bot-proposals';
 import { MIGRATE_TO_BOT_COPY } from '@canopy/ui-app/bots';
@@ -19,10 +10,6 @@ export function LegacyTaskMigrationPendingEntries({
   onResume,
 }: {
   readonly pending: readonly LegacyTaskMigrationListing[];
-  /**
-   * Opens the dialog on the task's journal. The Bot's name stands in for
-   * the task's title until the journal's handoff names it.
-   */
   readonly onResume: (task: LegacyTask) => void;
 }): JSX.Element | null {
   if (pending.length === 0) return null;

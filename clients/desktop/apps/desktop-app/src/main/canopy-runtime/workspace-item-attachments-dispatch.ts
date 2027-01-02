@@ -8,7 +8,7 @@ import {
   stat,
   writeFile,
 } from 'node:fs/promises';
-import { basename, join, resolve } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import { hostPlatformOperatingSystem } from '@canopy/core-platform';
 import { CanopyOperationError } from '@canopy/core-runtime/runtime/errors';
 import {
@@ -52,6 +52,7 @@ import {
 } from '@canopy/desktop-shared/types';
 import { writeChatDraftAttachment } from '../lib/chat-draft-attachment-files';
 import { resolveCoworkWorkspaceId } from '../lib/cowork-migration-map';
+import { refuseForOtherProject } from '../lib/other-project-refusal';
 import {
   getChatDraftAttachmentsDir,
   getChatDraftAttachmentsRoot,
@@ -69,6 +70,7 @@ import { logMainProcessWarn } from '../lib/main-process-logging';
 import { getWorkflowAttachmentStore } from '../pipeline-editor/workflow-attachments';
 import {
   attachmentHostPath,
+  attachmentStoreDir,
   createAttachmentImportCall,
   isDraftAttachmentWorkspace,
   resolveStagedAttachmentRef,
@@ -87,24 +89,14 @@ import {
   selectDaemonWorkspaceItems,
 } from './daemon-workspace-items-route';
 import type { DesktopCanopyDispatcher } from './desktop-runtime';
+import { refusal } from './workspace-item-notes-dispatch';
 import { preserveRuntimeCauseError } from './runtime-cause-error';
-
-/*
- * The `core.workspace.item.*` projection shared by the attachment IPC
- * channels and the Portal attachment list. Each call adds only the grant its
- * operation requires; results map back to the legacy payloads, with host
- * paths projected by the desktop host adapter.
- */
 
 export type WorkspaceItemsDispatcher = Pick<
   DesktopCanopyDispatcher,
   'query' | 'instruction'
 >;
 
-/**
- * The `workspace-items:*` channels keep a Cowork or App Advisor workspace's
- * attachments at workspace level whatever worktree the request names.
- */
 export function workspaceItemsChannelScope(
   projectId: string,
   worktreeId: string,
@@ -136,9 +128,6 @@ async function resolveCoworkAttachmentBindingUncached(
   dataRoot: string,
   projectId: string,
 ): Promise<ResolvedCoworkAttachmentBinding | null> {
-  // Validate on-disk cowork-migration.json strictly before deciding scope so
-  // legacy mapped IDs never misroute to a code-worktree folder and malformed
-  // entries fail closed.
   const mappedId = await readCoworkMigrationWorkspaceId(dataRoot, projectId);
   if (
     mappedId === SHARED_CONTAINER_VIEWER_PROJECT_ID ||
@@ -209,12 +198,6 @@ async function resolveCoworkAttachmentBinding(
   return pending;
 }
 
-/**
- * Disk-backed scope resolution for `workspace-items:*` channels so persisted
- * Cowork workspaces (including legacy migrated IDs and Work Entry IDs) always
- * resolve to `{ workspaceId: canonicalId, worktreeId: null }` even when
- * Electron's in-memory workspace registry or migration cache is cold.
- */
 export async function resolveWorkspaceItemsChannelScope(
   projectId: string,
   worktreeId: string,
@@ -226,10 +209,6 @@ export async function resolveWorkspaceItemsChannelScope(
   return workspaceItemsChannelScope(projectId, worktreeId);
 }
 
-/**
- * A workflow assistant scope's item title is its opaque blob name; the legacy
- * payload shows the sealed original file name, opened in memory only.
- */
 async function legacyFilename(
   scope: CoreWorkspaceItemScope,
   item: CoreWorkspaceItem,
@@ -259,22 +238,9 @@ async function toLegacyAttachment(
   };
 }
 
-/**
- * Maximum cumulative raw payload bytes sent in a single inline
- * `core.workspace.item.import` RPC. Capping at 4 MiB raw (~5.33 MiB base64
- * plus envelope) keeps every batch inside a single 8 MiB transport frame and
- * bounds peak memory in Electron main for large multi-file drops.
- */
 const INLINE_IMPORT_BATCH_MAX_RAW_BYTES =
   CORE_WORKSPACE_ITEM_IMPORT_INLINE_MAX_BYTES;
 
-/**
- * Inspect import inputs without reading file contents and group them into
- * batches bounded by both `CORE_WORKSPACE_ITEM_IMPORT_MAX_SOURCES` and
- * `INLINE_IMPORT_BATCH_MAX_RAW_BYTES`. Returns `null` if any input is missing,
- * not a regular file, or exceeds `CORE_WORKSPACE_ITEM_IMPORT_INLINE_MAX_BYTES`,
- * so the caller falls back to in-process host handles with legacy errno messages.
- */
 async function planInlineImportBatches(
   inputs: readonly AttachmentImportInput[],
 ): Promise<AttachmentImportInput[][] | null> {
@@ -298,8 +264,6 @@ async function planInlineImportBatches(
         }
         sizeBytes = info.size;
       } catch {
-        // Missing/unreadable sources fall back to the host-handle path so
-        // legacy errno messages stay unchanged.
         return null;
       }
     }
@@ -323,11 +287,6 @@ async function planInlineImportBatches(
   return batches;
 }
 
-/**
- * Lazily read and base64-encode one planned batch of inline import sources.
- * Returns `null` if a file grew past the inline byte cap or became unreadable
- * between planning and read.
- */
 async function readInlineImportBatch(
   batch: readonly AttachmentImportInput[],
 ): Promise<CoreWorkspaceItemImportSource[] | null> {
@@ -375,18 +334,8 @@ async function readInlineImportBatch(
   return sources;
 }
 
-/**
- * One import: its identity (scope, file paths, clipboard names and bytes) and
- * its sends in order, each as its params digest and key.
- */
 type ImportAttempt = [id: string, sends: [digest: string, key: string][]];
 
-/**
- * Inline imports a refused send interrupted. A retry of the same whole import
- * claims one attempt and resends each batch under the key that attempt used at
- * the same position, so the daemon replays what landed instead of importing
- * copies, and two imports never share a key (CAN-9913).
- */
 const interruptedImports: ImportAttempt[] = [];
 
 const sha256 = (data: string | Uint8Array): string =>
@@ -399,13 +348,6 @@ interface PendingEphemeralStage {
   readonly itemId: string;
 }
 
-/**
- * One send of a Cowork import, over the inputs `[inputStart, inputEnd)`.
- * `completed` keeps the receipts that landed and the first input that did not
- * (`resumeInput`); `pending` keeps the exact request and key of a send whose
- * outcome is unknown, so a retry replays it verbatim instead of rebuilding it
- * from files that may have changed since (CAN-9912).
- */
 type CoworkImportSlot =
   | {
       readonly kind: 'completed';
@@ -422,12 +364,6 @@ type CoworkImportSlot =
       readonly stage?: PendingEphemeralStage;
     };
 
-/**
- * One interrupted Cowork import: its identity (scope, file paths, clipboard
- * names and bytes), creation time for bounded stage expiry, and its sends in
- * input order. Every stage a pending send holds stays owned by the attempt
- * until the send settles or the attempt expires.
- */
 interface CoworkImportAttempt {
   readonly id: string;
   readonly createdAtMs: number;
@@ -435,60 +371,16 @@ interface CoworkImportAttempt {
   timer?: ReturnType<typeof setTimeout>;
 }
 
-const DEFAULT_EPHEMERAL_STAGE_TTL_MS = 10 * 60 * 1000;
+const EPHEMERAL_STAGE_TTL_MS = 10 * 60 * 1000;
 const EPHEMERAL_STAGE_PREFIX = 'ephemeral-stage-';
 const MARKER_SUFFIX = '.json';
-let ephemeralStageTtlMs = DEFAULT_EPHEMERAL_STAGE_TTL_MS;
 
-/**
- * Cowork imports a refused, failed or ambiguous send interrupted. A retry of
- * the same whole import claims its attempt, reuses the completed receipts,
- * replays the pending send with its original request, key and stage, and gives
- * a fresh key only to inputs that were never sent (CAN-9913 / CAN-9912).
- */
 const interruptedCoworkImports: CoworkImportAttempt[] = [];
 
-/**
- * Every `> 4 MiB` stage this process owns, from before its directory exists
- * until it is removed. The startup sweep checks it immediately before each
- * removal, so a stage created during the sweep is never taken.
- */
 const ownedEphemeralStageDirs = new Set<string>();
 
-/**
- * Stages are recorded in a namespace reserved for imports
- * (`<data>/cowork-import-staging/<stage>.json`), written before the stage
- * directory and removed after it. The sweep only removes directories named by
- * such a record, so a user chat draft never matches, whatever its ID.
- */
 function coworkImportStagingRoot(): string {
   return join(getDataDir(), 'cowork-import-staging');
-}
-
-const committedImportReceipts = new WeakMap<
-  object,
-  readonly WorkspaceAttachmentItem[]
->();
-
-/**
- * The attachments a failed Cowork import had already created before it
- * failed. A retry of the same selection returns them and sends only the rest.
- */
-export function committedCoworkImportReceipts(
-  error: unknown,
-): readonly WorkspaceAttachmentItem[] {
-  return typeof error === 'object' && error !== null
-    ? (committedImportReceipts.get(error) ?? [])
-    : [];
-}
-
-function withCommittedReceipts(
-  error: unknown,
-  imported: readonly WorkspaceAttachmentItem[],
-): unknown {
-  if (imported.length > 0 && typeof error === 'object' && error !== null)
-    committedImportReceipts.set(error, [...imported]);
-  return error;
 }
 
 async function releaseEphemeralStage(
@@ -519,7 +411,7 @@ function clearAttemptTimer(attempt: CoworkImportAttempt): void {
 }
 
 function pruneExpiredInterruptedImports(): void {
-  const cutoff = Date.now() - ephemeralStageTtlMs;
+  const cutoff = Date.now() - EPHEMERAL_STAGE_TTL_MS;
   for (
     let index = interruptedCoworkImports.length - 1;
     index >= 0;
@@ -532,7 +424,6 @@ function pruneExpiredInterruptedImports(): void {
   }
 }
 
-/** Keeps an attempt for a retry while it holds any receipt or pending send. */
 function recordInterruptedCoworkImport(attempt: CoworkImportAttempt): void {
   clearAttemptTimer(attempt);
   if (attempt.slots.length === 0) return;
@@ -540,7 +431,7 @@ function recordInterruptedCoworkImport(attempt: CoworkImportAttempt): void {
     const index = interruptedCoworkImports.indexOf(attempt);
     if (index >= 0) interruptedCoworkImports.splice(index, 1);
     void releaseAttemptStages(attempt);
-  }, ephemeralStageTtlMs);
+  }, EPHEMERAL_STAGE_TTL_MS);
   timer.unref?.();
   attempt.timer = timer;
   if (!interruptedCoworkImports.includes(attempt))
@@ -551,11 +442,6 @@ function recordInterruptedCoworkImport(attempt: CoworkImportAttempt): void {
   }
 }
 
-/**
- * Removes `> 4 MiB` Cowork import stages a prior process left behind. Only
- * directories recorded in the reserved staging namespace are candidates, and
- * each is skipped if this process owns it at the moment of removal.
- */
 export async function cleanupOrphanedEphemeralCoworkStages(
   draftRoot = getChatDraftAttachmentsRoot(),
   stagingRoot = coworkImportStagingRoot(),
@@ -590,32 +476,11 @@ export async function cleanupOrphanedEphemeralCoworkStages(
       continue;
     }
     const stageDir = join(draftRoot, workspaceId, stageChatId);
-    // Checked now, not before the walk: a stage created meanwhile is owned.
     if (ownedEphemeralStageDirs.has(resolve(stageDir))) continue;
     await rm(stageDir, { recursive: true, force: true }).catch(() => undefined);
     await rm(markerPath, { force: true }).catch(() => undefined);
   }
 }
-
-export const coworkAttachmentDispatchTestExports = {
-  setEphemeralStageTtlMs(ttlMs: number): void {
-    ephemeralStageTtlMs = ttlMs > 0 ? ttlMs : DEFAULT_EPHEMERAL_STAGE_TTL_MS;
-  },
-  resetEphemeralStageTtlMs(): void {
-    ephemeralStageTtlMs = DEFAULT_EPHEMERAL_STAGE_TTL_MS;
-  },
-  async resetInterruptedImports(): Promise<void> {
-    interruptedImports.splice(0, interruptedImports.length);
-    const drained = interruptedCoworkImports.splice(
-      0,
-      interruptedCoworkImports.length,
-    );
-    for (const attempt of drained) await releaseAttemptStages(attempt);
-  },
-  ownsEphemeralStage(stageDir: string): boolean {
-    return ownedEphemeralStageDirs.has(resolve(stageDir));
-  },
-};
 
 function isPreDispatchUnavailable(error: unknown): boolean {
   if (
@@ -635,8 +500,6 @@ function isPreDispatchUnavailable(error: unknown): boolean {
 function isAmbiguousCoworkImportError(error: unknown): boolean {
   if (!(error instanceof CanopyOperationError)) return false;
   if (isPreDispatchUnavailable(error)) return false;
-  // A cancel after dispatch still lets the copy in progress land; its key
-  // replays that, and a key the daemon never held imports once.
   return (
     error.payload.kind === 'unavailable' ||
     error.payload.kind === 'deadline_exceeded' ||
@@ -646,7 +509,6 @@ function isAmbiguousCoworkImportError(error: unknown): boolean {
 }
 
 function coworkSourceFailure(error: CoreWorkspaceItemSourceError): Error {
-  // A folder lost mid-batch arrives as `writeFailed` with recovery details.
   const parsed = CoworkFolderMissingSchema.safeParse(error.details);
   if (parsed.success) return CoworkFolderMissingError.fromPayload(parsed.data);
   return new Error(error.message);
@@ -659,7 +521,6 @@ function runtimeCauseOf(error: unknown): unknown {
     : error;
 }
 
-/** Allocates a `> 4 MiB` stage, recorded and owned before it exists. */
 async function stageLargeCoworkInput(
   scope: CoreWorkspaceItemScope,
   input: AttachmentImportInput,
@@ -717,12 +578,6 @@ async function stageLargeCoworkInput(
   }
 }
 
-/**
- * Sends one Cowork import request and records its slot. Completed receipts
- * stay in the attempt; an ambiguous send keeps its request, key and stage; a
- * definitive refusal frees them, except that a replay of an earlier ambiguous
- * send stays pending when this try never reached the daemon.
- */
 async function sendCoworkImportSlot(
   dispatcher: WorkspaceItemsDispatcher,
   caller: CanopyCallerDescriptor,
@@ -796,7 +651,6 @@ async function importCoworkAttachmentsForIpc(
   },
   coworkBinding: ResolvedCoworkAttachmentBinding | null,
 ): Promise<WorkspaceAttachmentItem[]> {
-  // Enforce uniform write admission BEFORE any local file access or staging.
   if (!isCoworkAttachmentWriteCaller(caller)) {
     throw coworkAttachmentWriteDenied();
   }
@@ -809,9 +663,6 @@ async function importCoworkAttachmentsForIpc(
       request.clipboardItems.map((item) => [item.filename, sha256(item.data)]),
     ]),
   );
-  // Claimed before any await, so concurrent same imports take one each. The
-  // claimed attempt keeps owning its stages until it is recorded again or
-  // released in `finally`.
   const kept = interruptedCoworkImports.findIndex(
     (attempt) => attempt.id === attemptId,
   );
@@ -823,8 +674,6 @@ async function importCoworkAttachmentsForIpc(
   const imported: WorkspaceAttachmentItem[] = [];
   try {
     let nextInput = 0;
-    // Completed sends return their receipts without reading any file again;
-    // a pending send is replayed verbatim under its original key.
     for (const slot of [...attempt.slots]) {
       if (slot.kind === 'completed') {
         imported.push(...slot.receipts);
@@ -856,14 +705,13 @@ async function importCoworkAttachmentsForIpc(
     return imported;
   } catch (error) {
     recordInterruptedCoworkImport(attempt);
-    throw withCommittedReceipts(error, imported);
+    throw error;
   } finally {
     if (!interruptedCoworkImports.includes(attempt))
       await releaseAttemptStages(attempt);
   }
 }
 
-/** Sends inputs from `start` on, each batch or stage under a fresh key. */
 async function importFreshCoworkInputs(
   dispatcher: WorkspaceItemsDispatcher,
   caller: CanopyCallerDescriptor,
@@ -1102,11 +950,6 @@ async function importViaHostHandles(
   return imported;
 }
 
-/**
- * Import files, then clipboard items, through `core.workspace.item.import`.
- * The first failed source rethrows its original host error, as the channels
- * always have; later sources are not attempted.
- */
 export async function importAttachmentsForIpc(
   dispatcher: WorkspaceItemsDispatcher,
   caller: CanopyCallerDescriptor,
@@ -1118,18 +961,14 @@ export async function importAttachmentsForIpc(
 ): Promise<WorkspaceAttachmentItem[]> {
   const { scope } = request;
   const inputs: AttachmentImportInput[] = [
-    ...request.filePaths.map(
-      (path): AttachmentImportInput => ({
-        kind: 'file',
-        path,
-      }),
-    ),
-    ...request.clipboardItems.map(
-      (item): AttachmentImportInput => ({
-        kind: 'clipboard',
-        item,
-      }),
-    ),
+    ...request.filePaths.map((path): AttachmentImportInput => ({
+      kind: 'file',
+      path,
+    })),
+    ...request.clipboardItems.map((item): AttachmentImportInput => ({
+      kind: 'clipboard',
+      item,
+    })),
   ];
   const shouldCheckCoworkBinding =
     scope.worktreeId === null ||
@@ -1170,7 +1009,6 @@ export async function importAttachmentsForIpc(
         ]),
       ]),
     );
-    // Claimed before any await, so concurrent same imports take one each.
     const kept = interruptedImports.findIndex((attempt) => attempt[0] === id);
     const sends = kept < 0 ? [] : interruptedImports.splice(kept, 1)[0][1];
     let send = 0;
@@ -1203,14 +1041,10 @@ export async function importAttachmentsForIpc(
             metadata: { idempotencyKey },
           }),
         ).catch((error: unknown) => {
-          // A refused key is free and a committed one replays, so the whole
-          // attempt, including keys past this send, stays safe to reuse.
           if (interruptedImports.push([id, sends]) > 32)
             interruptedImports.shift();
           throw error;
         });
-        // A replayed or aborted batch can stop early: send the rest under
-        // a new key rather than report success without them.
         const rest: number = outcomes.findIndex(
           (outcome) => outcome.status === 'notAttempted',
         );
@@ -1229,18 +1063,12 @@ export async function importAttachmentsForIpc(
   return importViaHostHandles(dispatcher, caller, scope, inputs, []);
 }
 
-/**
- * `workspace-items:list-attachments` and the Portal list through
- * `core.workspace.item.list`.
- */
 export async function listAttachmentsForIpc(
   dispatcher: WorkspaceItemsDispatcher,
   caller: CanopyCallerDescriptor,
   projectId: unknown,
   worktreeId: unknown,
 ): Promise<WorkspaceAttachmentItem[]> {
-  // Validate before dispatch: a rejected params schema would replace the
-  // legacy identifier messages.
   validateId(projectId, 'projectId');
   validateId(worktreeId, 'worktreeId');
   const coworkBinding = await resolveCoworkAttachmentBinding(projectId);
@@ -1260,8 +1088,6 @@ async function* listAttachmentItems(
   caller: CanopyCallerDescriptor,
   scope: CoreWorkspaceItemScope,
 ): AsyncGenerator<CoreWorkspaceItem> {
-  // Offset pages shift when the store changes between them; the legacy
-  // single read never repeated a file.
   const seen = new Set<string>();
   let cursor: string | null = null;
   do {
@@ -1343,17 +1169,14 @@ export async function discardDraftAttachmentsForIpc(
   return { discarded, failed };
 }
 
-/**
- * `workspace-items:delete-attachment` through `core.workspace.item.delete`.
- * Treats a missing attachment (`core.workspace.item.notFound`) as success,
- * matching the idempotent legacy `rm({ force: true })` channel semantics.
- */
 export async function deleteAttachmentForIpc(
   dispatcher: WorkspaceItemsDispatcher,
   caller: CanopyCallerDescriptor,
   projectId: unknown,
   worktreeId: unknown,
   filename: unknown,
+  assertCanRemove?: () => void,
+  shownPath?: string,
 ): Promise<void> {
   validateId(projectId, 'projectId');
   validateId(worktreeId, 'worktreeId');
@@ -1362,10 +1185,17 @@ export async function deleteAttachmentForIpc(
     throw new Error('Invalid attachment filename');
   }
   const coworkBinding = await resolveCoworkAttachmentBinding(projectId);
+  refuseForOtherProject(projectId, coworkBinding?.workspaceId);
   const scope: CoreWorkspaceItemScope =
     coworkBinding !== null
       ? { workspaceId: coworkBinding.workspaceId, worktreeId: null }
       : workspaceItemsChannelScope(projectId, worktreeId);
+  const folder = coworkBinding?.attachmentsDir ?? attachmentStoreDir(scope);
+  if (shownPath !== undefined && dirname(shownPath) !== folder)
+    throw refusal(
+      "Couldn't delete the file because the list has changed.",
+      'Open the attachments again.',
+    );
   const itemId = encodeWorkspaceItemId({
     kind: 'attachment',
     workspaceId: scope.workspaceId,
@@ -1375,6 +1205,7 @@ export async function deleteAttachmentForIpc(
   if (itemId === null) {
     throw new Error('Invalid attachment filename');
   }
+  assertCanRemove?.();
   try {
     await dispatcher.instruction(
       'core.workspace.item.delete',
@@ -1385,9 +1216,6 @@ export async function deleteAttachmentForIpc(
       },
     );
   } catch (error) {
-    // Check typed `notFound` BEFORE `preserveRuntimeCauseError`, because
-    // daemon-routed errors carry a `CanopyClientError` cause that
-    // `preserveRuntimeCauseError` would otherwise unwrap.
     if (
       error instanceof CanopyOperationError &&
       error.payload.code === 'core.workspace.item.notFound'

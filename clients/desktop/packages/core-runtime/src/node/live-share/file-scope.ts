@@ -25,6 +25,7 @@ import type {
   CanopyHandlerContext,
   CanopyStreamSink,
 } from '../../runtime/types';
+import { writeHiddenRanges } from '../agent/secrets/whole-value-redaction';
 import type { FilesystemFileReadIo } from '../filesystem/file-reader';
 import type { ReadOnlyDirectoryInputs } from '../filesystem/read-only-directory-inputs';
 import { isSafeFilesystemRelativePath } from '../filesystem/relative-path';
@@ -37,28 +38,13 @@ import {
   readFilesystemScopeFile,
   readFilesystemScopeFileRange,
 } from '../filesystem/scope-queries';
-import { readFilesystemScope } from '../filesystem/scope-reader';
+import {
+  readFilesystemScope,
+  readRecordedWorkEntryIds,
+  readRecordedWorktreeIds,
+} from '../filesystem/scope-reader';
 import type { FilesystemScopeResolver } from '../filesystem/scope-resolver';
 import type { WorkerFilesystemWatchHandler } from '../filesystem/watch-stream';
-
-/**
- * A live-share viewer's file access (CAN-10120, D7, D13): the trusted
- * `worker.filesystem.*` scope readers for the admitted entry only, wrapped
- * so a viewer never reaches:
- * - a credential-shaped path or app data (`.git`, the managed Cowork
- *   folder), by name, in listings, reads and change notices;
- * - anything outside the one root it names: the resolved path, parent
- *   folder links included, must stay inside that root's real path, so a
- *   link into another root or out of the workspace is refused;
- * - a file with more than one hard link, which may be a copy of a file
- *   elsewhere;
- * - more than 5 MiB of one file.
- * The link and hard-link checks apply to listings and reads. Change notices
- * are filtered by name only: they carry a path and a kind, never content,
- * and reading a path they name is still refused.
- * Paths are root-relative only; no host path crosses. `secretSafeView`
- * applies on the host transport before anything is sent.
- */
 
 type FileRootKind =
   | 'git-repo'
@@ -74,12 +60,9 @@ export interface LiveShareFileScopeIo {
 export interface LiveShareFileScopeOptions {
   readonly resolveScope: FilesystemScopeResolver;
   readonly directoryInputs: ReadOnlyDirectoryInputs;
-  /** The trusted worker watch over the same scope resolver. */
   readonly watch: WorkerFilesystemWatchHandler;
-  /** The build's managed Cowork folder name, such as `.canopy`. */
   readonly coworkManagedDirName: string;
   readonly io?: LiveShareFileScopeIo;
-  /** The trusted reader's own file access; observed to verify what it read. */
   readonly readIo?: FilesystemFileReadIo;
 }
 
@@ -95,7 +78,6 @@ export function liveShareWithheld(
   });
 }
 
-/** A range read whose file changed since the viewer's first chunk. */
 function liveShareFileChanged(): CanopyOperationError {
   return new CanopyOperationError({
     kind: 'failed_precondition',
@@ -105,7 +87,6 @@ function liveShareFileChanged(): CanopyOperationError {
   });
 }
 
-/** A range read of a file range reads don't serve (text, say). */
 function liveShareRangeUnsupported(): CanopyOperationError {
   return new CanopyOperationError({
     kind: 'failed_precondition',
@@ -133,17 +114,11 @@ function errorCode(error: unknown): unknown {
     : undefined;
 }
 
-/** The path the trusted reader opened, and its handle's `fstat`. */
 interface ReadObservation {
   openedPath: string | null;
   opened: Stats | null;
 }
 
-/**
- * The reader's io, recording the path it opens (its own resolved path for
- * the file) and the `fstat` of that handle, so the checks run on the file
- * actually read rather than on an earlier look at its path.
- */
 function observingReadIo(
   base: FilesystemFileReadIo,
   seen: ReadObservation,
@@ -166,12 +141,6 @@ function observingReadIo(
   };
 }
 
-/**
- * File text with secret-shaped values redacted, as transcript text is: a
- * credential in an ordinarily named file is still masked. Bytes are left to
- * the host's recorded-secret check. A changed text no longer matches the
- * file's digest, so the digest is dropped.
- */
 function redactedText(
   result: WorkerFilesystemFileReadResult,
 ): WorkerFilesystemFileReadResult {
@@ -210,12 +179,8 @@ export interface LiveShareFileScope {
     scope: LiveShareHostScope,
     fileRootId: string,
     relativePath: string,
+    unredacted?: true,
   ): Promise<WorkerFilesystemFileReadResult>;
-  /**
-   * One chunk of a PDF, Office file or video, with `read`'s checks
-   * (CAN-10565). With `expect`, a file of another size or modification
-   * time answers `fileChanged`.
-   */
   readRange(
     scope: LiveShareHostScope,
     request: {
@@ -233,14 +198,8 @@ export interface LiveShareFileScope {
     context: CanopyHandlerContext,
     sink: CanopyStreamSink<LiveShareHostFileWatchItem>,
   ): Promise<(() => void) | void>;
-  /** Whether the shared entry still exists on this computer. */
   exists(scope: LiveShareHostScope): Promise<boolean>;
-  /**
-   * The content root and relative path of one of the owner's own paths
-   * (CAN-10565), or null when a viewer may not read it: outside every
-   * content root, withheld by name, escaping its root or hard linked.
-   * The owner's layout names files by path; viewers get only this.
-   */
+  entryGone(scope: LiveShareHostScope): Promise<boolean>;
   locate(
     scope: LiveShareHostScope,
     absolutePath: string,
@@ -257,8 +216,6 @@ export function createLiveShareFileScope(
     open: (path, flags) => open(path, flags),
   };
 
-  // The managed Cowork folder is withheld for both kinds: the kind comes
-  // from the owner's Share request, and app data must not depend on it.
   const withheldByName = (
     relativePath: string,
   ): LiveShareWithheldFileReason | null =>
@@ -266,20 +223,12 @@ export function createLiveShareFileScope(
       ? null
       : liveSharePathWithheldReason(relativePath, options.coworkManagedDirName);
 
-  /**
-   * Whether a root holds the entry's own content: a repository, a
-   * workspace folder or a Cowork workspace. App data a viewer never sees,
-   * by name or by id, is decided from the catalog's structure, never from
-   * folder names: an attachments root, and a standalone root that another
-   * root sets aside or contains (the Cowork notes and prompts).
-   */
   const isContentRoot = (
     catalog: FilesystemRootCatalog,
     root: FilesystemRoot,
   ): boolean => {
     if (root.kind === 'attachments') return false;
     if (root.kind !== 'standalone') return true;
-    // Set aside by another root, or inside one at all: either is app data.
     return !catalog.roots.some(
       (other) =>
         other !== root &&
@@ -288,7 +237,6 @@ export function createLiveShareFileScope(
     );
   };
 
-  /** The root's real path, from the trusted catalog; content roots only. */
   const rootPath = async (
     scope: LiveShareHostScope,
     fileRootId: string,
@@ -310,10 +258,6 @@ export function createLiveShareFileScope(
     return io.realpath(root.absolutePath);
   };
 
-  /**
-   * The checks that need the disk: the resolved path stays inside this one
-   * root, its real name is not withheld either, and a file has one link.
-   */
   const checkOnDisk = async (
     scope: LiveShareHostScope,
     root: string,
@@ -324,8 +268,6 @@ export function createLiveShareFileScope(
     try {
       resolved = await io.realpath(join(root, relativePath));
     } catch (error) {
-      // Missing: the reader answers not found itself. Anything else (a link
-      // loop, no permission) is withheld rather than left to the reader.
       if (errorCode(error) === 'ENOENT') return null;
       return 'symlink-escaping';
     }
@@ -358,13 +300,6 @@ export function createLiveShareFileScope(
       throw liveShareWithheld('symlink-escaping');
   };
 
-  /**
-   * Runs one trusted read with every viewer check (D7): a safe relative
-   * path whose name isn't withheld, in a content root, on disk inside that
-   * root, then the same checks again on the path the reader resolved and
-   * the handle it read, so a link swapped in after the first look is
-   * refused. The reader opens exactly one file through the observed io.
-   */
   async function verifiedRead<Result>(
     scope: LiveShareHostScope,
     fileRootId: string,
@@ -388,19 +323,14 @@ export function createLiveShareFileScope(
     if (seen.openedPath === null || seen.opened === null)
       throw liveShareWithheld('symlink-escaping');
     if (seen.opened.nlink > 1) throw liveShareWithheld('hard-link');
-    // The root itself is never a file a viewer reads.
     if (seen.openedPath === root) throw liveShareWithheld('symlink-escaping');
     const resolved = await checkResolved(scope, root, seen.openedPath, false);
     if (resolved !== null) throw liveShareWithheld(resolved);
-    // The handle is the file at this path: the reader refuses a handle whose
-    // dev and ino differ from an lstat of the path it opened, checked again
-    // after resolving that path a second time (`filesystem/file-reader.ts`).
     return result;
   }
 
   return {
     roots: async (scope) => {
-      // One catalog read: the content roots, in catalog order.
       const catalog = await readFilesystemScope(
         workspaceScope(scope),
         await options.resolveScope(workspaceScope(scope), 'roots'),
@@ -430,7 +360,6 @@ export function createLiveShareFileScope(
       signal.throwIfAborted();
       const withheld: Partial<Record<LiveShareWithheldFileReason, number>> = {};
       const entries: LiveShareHostDirectoryEntry[] = [];
-      // The disk checks run a few at a time; the listing keeps its order.
       const reasons: (LiveShareWithheldFileReason | null)[] = [];
       for (let start = 0; start < listing.entries.length; start += 16) {
         signal.throwIfAborted();
@@ -472,9 +401,12 @@ export function createLiveShareFileScope(
       }
       return { entries, withheld };
     },
-    read: async (scope, fileRootId, relativePath) =>
-      redactedText(
-        await verifiedRead(scope, fileRootId, relativePath, (readerIo) =>
+    read: async (scope, fileRootId, relativePath, unredacted) => {
+      const result = await verifiedRead(
+        scope,
+        fileRootId,
+        relativePath,
+        (readerIo) =>
           readFilesystemScopeFile(
             {
               scope: workspaceScope(scope),
@@ -485,21 +417,17 @@ export function createLiveShareFileScope(
             readerIo.dependencies,
             { io: readerIo.io },
           ),
-        ),
-      ),
+      );
+      if (!unredacted) return redactedText(result);
+      if (result.encoding !== 'utf8') return result;
+      return { ...result, hiddenRanges: writeHiddenRanges(result.content) };
+    },
     readRange: async (scope, request) => {
       const { fileRootId, relativePath, offset, length, expect } = request;
-      // Only files the viewer renders from bytes: text never skips its
-      // redaction. Checked by name first, and again on the name read.
       const named = liveShareRangeFileKind(relativePath);
       if (named === null) throw liveShareRangeUnsupported();
-      // Nothing past the most a viewer reads of its kind (25 MiB a
-      // document, 100 MiB a video); the first chunk still tells the size.
       if (offset >= liveShareRangeFileMaxBytes(named.kind))
         throw liveShareWithheld('oversized');
-      // The chunk with a margin either side, from one handle, so the
-      // owner's computer checks for recorded secrets across the chunk's
-      // edges wherever the viewer puts them.
       const windowStart = Math.max(
         0,
         offset - LIVE_SHARE_RANGE_CHECK_MARGIN_BYTES,
@@ -548,7 +476,6 @@ export function createLiveShareFileScope(
       };
     },
     watch: async (scope, fileRootId, cursor, context, sink) => {
-      // Only a content root is watched; anything else is not shared.
       await rootPath(scope, fileRootId, 'directory');
       const shown = (item: WorkerFilesystemWatchItem): boolean =>
         withheldByName(item.relativePath) === null &&
@@ -587,7 +514,6 @@ export function createLiveShareFileScope(
       } catch {
         return null;
       }
-      // The innermost content root holding the file names it.
       let best: { id: string; real: string } | null = null;
       for (const root of catalog.roots) {
         if (!isContentRoot(catalog, root)) continue;
@@ -618,6 +544,21 @@ export function createLiveShareFileScope(
         )
           return false;
         throw error;
+      }
+    },
+    entryGone: async (scope) => {
+      if (scope.kind === 'coworkEntry' && scope.entryId === 'home')
+        return false;
+      const workspace = workspaceScope(scope);
+      try {
+        const dependencies = await options.resolveScope(workspace, 'roots');
+        const ids =
+          scope.kind === 'worktree'
+            ? await readRecordedWorktreeIds(scope.projectId, dependencies)
+            : await readRecordedWorkEntryIds(scope.projectId, dependencies);
+        return Array.isArray(ids) && !ids.includes(scope.entryId);
+      } catch {
+        return false;
       }
     },
   };

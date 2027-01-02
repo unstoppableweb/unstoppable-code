@@ -3,7 +3,6 @@ import { Heading } from '../primitives/Heading';
 
 export interface PluginDetailSectionHeadingProps {
   as?: 'h3' | 'span';
-  /** Lets a section name itself by this heading (`aria-labelledby`). */
   id?: string;
   children: ReactNode;
 }
@@ -15,9 +14,6 @@ export function PluginDetailSectionHeading({
   id,
   children,
 }: PluginDetailSectionHeadingProps): JSX.Element {
-  // `span` names a `<button>` or `<summary>` toggle, where a heading element
-  // is not allowed. It carries the `title` heading's exact classes, so the
-  // README toggle and the component sections read as one treatment.
   if (as === 'span') {
     return (
       <span

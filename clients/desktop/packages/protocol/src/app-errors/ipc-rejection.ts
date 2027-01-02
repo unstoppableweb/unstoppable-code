@@ -1,8 +1,3 @@
-/**
- * The Electron IPC rejection carrier for app errors and daemon failure
- * semantics. Main encodes; the desktop preload and the portable CanopyClient
- * adapter (`@canopy/ipc-canopy-client`) restore. Browser-safe.
- */
 import type { AppError } from './types';
 import { APP_ERROR_OPERATION_CODES } from './operation-code-allowlist';
 import type { CoworkFolderMissing } from '../canopy-core/core/workspace/cowork-folder';
@@ -12,11 +7,6 @@ import type {
 } from '../canopy-core/errors';
 import type { CanopyOperationCode } from '../canopy-core/names';
 
-/**
- * Fixed runtime operation codes safe to survive stable IPC redaction and
- * rejection restoration, in addition to {@link APP_ERROR_OPERATION_CODES}.
- * Keep literals here so this module stays free of schema/catalog imports.
- */
 const EXTRA_STABLE_IPC_OPERATION_CODES: ReadonlySet<string> = new Set([
   'core.runtime.outcomeUnknown',
 ]);
@@ -43,11 +33,6 @@ const RESTORED_OPERATION_FAILURE_STATUSES: ReadonlyMap<
 const MAX_RESTORED_RETRY_DELAY_MS = 86_400_000;
 const IPC_RESTORED_RETRY_ADVICE = Symbol.for('canopy.operationRetryAdvice');
 
-/**
- * Curated daemon failure semantics restored onto an IPC rejection: closed
- * status/retry/effects enums and an allowlisted operation code only. Never
- * carries raw messages, paths, or `retry.resource`.
- */
 export interface RestoredIpcOperationFailure {
   readonly status: CanopyErrorKind;
   readonly code?: string;
@@ -59,10 +44,6 @@ export interface RestoredIpcOperationFailure {
   readonly effects?: 'none' | 'unknown';
 }
 
-/**
- * Returns `code` only when it belongs to the closed allowlist of protocol
- * operation codes safe to cross stable IPC redaction (never raw text or paths).
- */
 export function allowlistedIpcOperationCode(code: unknown): string | undefined {
   if (typeof code !== 'string') return undefined;
   return EXTRA_STABLE_IPC_OPERATION_CODES.has(code) ||
@@ -132,11 +113,6 @@ function sanitizeRestoredOperationFailure(
   };
 }
 
-/**
- * A daemon failure's machine semantics, carried beside `AppError` because they
- * decide what may safely happen next, and AppError recovery only presents it.
- * Excludes the payload's message and details, which stable redaction removes.
- */
 export interface IpcOperationFailure {
   status: CanopyErrorKind;
   code?: CanopyOperationCode;
@@ -183,8 +159,6 @@ export function formatIpcLegacyError(channel: string, legacy: string): string {
   return `Error invoking remote method '${channel}': ${legacy}`;
 }
 
-/** Registered channels contain no quote or line break. Match the complete
- * Electron wrapper, never a carrier-like substring inside a legacy message. */
 export function decodeIpcAppError(
   message: unknown,
 ): DecodedIpcAppError | undefined {
@@ -229,9 +203,7 @@ export function safeErrorProperty(value: unknown, key: PropertyKey): unknown {
       typeof value === 'function'
     )
       return Reflect.get(value, key);
-  } catch {
-    // Untrusted thrown values may have throwing accessors.
-  }
+  } catch {}
   return undefined;
 }
 
@@ -243,21 +215,8 @@ export function safeLegacyErrorText(value: unknown): string {
   }
 }
 
-/**
- * The decoded carrier `appError` on a restored rejection: non-enumerable, so
- * the error's message and enumerable shape stay the legacy ones. The value is
- * unvalidated wire data; `toAppError` validates it on read.
- */
 export const IPC_RESTORED_APP_ERROR = Symbol.for('canopy.ipcRestoredAppError');
 
-/**
- * Keep the shape `resolve` returns on a rejected invoke's `Error` under
- * {@link IPC_RESTORED_APP_ERROR}, for a host that resolves it out of band (the
- * desktop renderer: Electron's context bridge drops custom Error properties).
- * A no-op for a non-Error, an error that already carries one, or a missing
- * value; a throwing resolver is ignored, so the original rejection always
- * propagates.
- */
 export function attachRestoredIpcAppError(
   error: unknown,
   resolve: () => unknown,
@@ -273,9 +232,7 @@ export function attachRestoredIpcAppError(
       writable: false,
       configurable: true,
     });
-  } catch {
-    // Keeping the shape is best effort; the rejection still propagates.
-  }
+  } catch {}
 }
 
 function attachRestoredIpcOperationFailure(
@@ -304,20 +261,9 @@ function attachRestoredIpcOperationFailure(
         configurable: true,
       });
     }
-  } catch {
-    // Keeping the semantics is best effort; the rejection still propagates.
-  }
+  } catch {}
 }
 
-/**
- * Restore an invoke rejection: a carrier becomes the legacy
- * `Error invoking remote method '<channel>': <legacy>` error the renderer has
- * always seen, keeping the carrier's AppError under
- * {@link IPC_RESTORED_APP_ERROR} and curated allowlisted operation failure
- * semantics under non-enumerable `operationFailure`; anything else is rethrown
- * unchanged. Idempotent, so a host that already restored (the desktop preload)
- * and a portable client compose.
- */
 export function restoreIpcRejection(error: unknown): never {
   const decoded = decodeIpcAppError(safeErrorProperty(error, 'message'));
   if (!decoded) throw error;
@@ -342,10 +288,6 @@ function rawErrorText(error: unknown): string {
       : '';
 }
 
-/**
- * A caught IPC rejection's message without Electron's
- * `Error invoking remote method '…':` wrapper or an error-class prefix.
- */
 export function extractIpcErrorMessage(error: unknown): string {
   const raw = rawErrorText(error);
   if (!raw) return 'Unknown error';
@@ -355,8 +297,41 @@ export function extractIpcErrorMessage(error: unknown): string {
   return message.length > 0 ? message : 'Unknown error';
 }
 
-/** The error class name main kept in front of a wrapped IPC message, if any. */
 export function extractIpcErrorName(error: unknown): string | undefined {
   const name = IPC_ERROR_NAME_REGEX.exec(rawErrorText(error))?.[1];
   return name && name !== 'Error' ? name : undefined;
+}
+
+const LOGGED_CODE = /^[\w.:-]{1,80}$/;
+
+export function ipcErrorFacts(error: unknown): string {
+  const failure = safeErrorProperty(error, 'operationFailure');
+  const code = [
+    safeErrorProperty(failure, 'code'),
+    safeErrorProperty(safeErrorProperty(error, IPC_RESTORED_APP_ERROR), 'code'),
+    safeErrorProperty(error, 'code'),
+    safeErrorProperty(failure, 'kind'),
+  ].find(
+    (value): value is string =>
+      typeof value === 'string' && LOGGED_CODE.test(value),
+  );
+  const own = safeErrorProperty(error, 'name');
+  const name =
+    extractIpcErrorName(error) ??
+    (typeof own === 'string' && LOGGED_CODE.test(own) ? own : 'Error');
+  return `${name} ${code ?? 'no_code'}`;
+}
+
+export function projectDeletionRefusalMessage(
+  error: unknown,
+): string | undefined {
+  const tunneled = rawErrorText(error)
+    .replace(IPC_INVOKE_WRAPPER_REGEX, '')
+    .replace(/^RpcRemoteError:\s*/, '');
+  const name = extractIpcErrorName(tunneled);
+  return name === 'WorkspaceDeletionRefusedError' ||
+    name === 'WorktreeArchiveRefusedError' ||
+    (error instanceof Error && error.name === 'WorktreeRemovalRefusedError')
+    ? extractIpcErrorMessage(tunneled)
+    : undefined;
 }

@@ -6,7 +6,9 @@ import type { UserInput } from './generated/v2/UserInput';
 import type { CodexErrorInfo } from './generated/v2/CodexErrorInfo';
 import type { DynamicToolCallParams } from './generated/v2/DynamicToolCallParams';
 import type { DynamicToolCallResponse } from './generated/v2/DynamicToolCallResponse';
+import type { ToolRequestUserInputResponse } from './generated/v2/ToolRequestUserInputResponse';
 import { projectCodexThreadItem } from './thread-item-projection';
+import { withCodexUsageLimitReset } from './usage-limit-reset';
 import type { ChatInputAdmission } from '@canopy/protocol/remote-control/shell/input-delivery';
 
 export interface CodexRuntimeEvent {
@@ -14,7 +16,7 @@ export interface CodexRuntimeEvent {
   params: Record<string, unknown>;
 }
 
-const CODEX_AGENT_ACTIVITY_ITEM_TYPES = new Set([
+export const CODEX_AGENT_ACTIVITY_ITEM_TYPES: ReadonlySet<string> = new Set([
   'collabAgentToolCall',
   'collab_agent_tool_call',
   'commandExecution',
@@ -62,10 +64,15 @@ function projectThreadItem(value: unknown): unknown {
   };
 }
 
-/**
- * Project an app-server JSON-RPC notification into the provider-neutral Codex
- * JSONL shape consumed by pipeline transcripts and failure classification.
- */
+function codexErrorText(error: unknown): string | undefined {
+  if (!isRecord(error)) return undefined;
+  const { message, additionalDetails } = error;
+  if (typeof message !== 'string' || message.length === 0) return undefined;
+  const details =
+    typeof additionalDetails === 'string' ? additionalDetails.trim() : '';
+  return details ? `${message}\n${details}` : message;
+}
+
 export function projectCodexRuntimeEvent(
   event: CodexRuntimeEvent,
 ): Record<string, unknown> {
@@ -91,10 +98,6 @@ export function projectCodexRuntimeEvent(
     };
   }
   if (event.method === 'thread/tokenUsage/updated') {
-    // The raw camelCase `tokenUsage` payload is dropped: every consumer reads
-    // the normalized `usage` record, and the interactive client emits the same
-    // usage-only shape, so carrying both would duplicate the numbers on every
-    // streamed transcript line.
     const { tokenUsage, ...params } = event.params;
     return {
       ...params,
@@ -102,9 +105,35 @@ export function projectCodexRuntimeEvent(
       usage: projectTokenUsage(tokenUsage),
     };
   }
+  if (event.method === 'error') {
+    const message = codexErrorText(event.params.error);
+    return {
+      ...event.params,
+      type: 'error',
+      ...(message !== undefined && { message }),
+    };
+  }
   return {
     ...event.params,
     type: event.method.replace(/\//g, '.'),
+  };
+}
+
+export function projectCodexTurnEvent(
+  event: CodexRuntimeEvent,
+  usageLimitResetsAt?: number,
+): Record<string, unknown> | null {
+  const payload = projectCodexRuntimeEvent(event);
+  if ('error' in payload)
+    payload.error = withCodexUsageLimitReset(payload.error, usageLimitResetsAt);
+  if (event.method !== 'error') return payload;
+  if (event.params.willRetry === true) return null;
+  const { message, ...rest } = payload;
+  if (event.params.willRetry !== false || message === undefined) return payload;
+  return {
+    ...rest,
+    type: 'turn.failed',
+    error: { ...(isRecord(rest.error) && rest.error), message },
   };
 }
 
@@ -118,15 +147,6 @@ function readFiniteNumber(
     : undefined;
 }
 
-/**
- * Project a raw app-server `tokenUsage` payload into the canonical
- * snake_case usage record interactive Codex transcripts persist
- * (`thread.token_usage.updated`), so pipeline transcript consumers — the
- * rich viewer's context meter and audit-trail token accounting — read the
- * same shape from both surfaces. `last` carries the latest upstream response
- * completion; `total` carries the cumulative thread snapshot used to derive
- * audit-entry deltas without double counting repeated notifications.
- */
 function projectTokenUsage(tokenUsage: unknown): Record<string, unknown> {
   const usageRecord = isRecord(tokenUsage) ? tokenUsage : undefined;
   const last =
@@ -175,17 +195,6 @@ function projectTokenUsage(tokenUsage: unknown): Record<string, unknown> {
   return usage;
 }
 
-/**
- * Whether a `thread/tokenUsage/updated` notification belongs to a thread other
- * than `threadId`.
- *
- * A thread handle receives notifications for the subagent threads registered
- * against it and forwards them to `onEvent` before applying its own root-thread
- * guard. Callers that feed projected events into usage accounting must drop the
- * foreign ones themselves, or child-thread usage overwrites the root thread's
- * audit token counters and context meter. Mirrors the guard the interactive
- * app-server client applies before emitting `thread.token_usage.updated`.
- */
 export function isForeignThreadTokenUsageEvent(
   event: CodexRuntimeEvent,
   threadId: string,
@@ -196,11 +205,6 @@ export function isForeignThreadTokenUsageEvent(
   );
 }
 
-/**
- * Whether projected Codex transcript events contain semantic agent work.
- * Lifecycle notifications alone do not count; completed assistant output,
- * reasoning/plans, and tool/file activity do.
- */
 export function codexTranscriptEventsHaveAgentActivity(
   events: readonly unknown[],
 ): boolean {
@@ -228,6 +232,8 @@ export function codexTranscriptEventsHaveAgentActivity(
 }
 
 export interface CodexMcpElicitationCall {
+  threadId: string;
+  turnId?: string;
   serverName: string;
   toolName: string;
   arguments: JsonValue;
@@ -273,10 +279,6 @@ export function createHeadlessMcpElicitationPolicy(options: {
         allowedServers.has(call.serverName) &&
         call.toolName.length > 0 &&
         call.normalizedArguments.length > 0,
-      // Headless callers cannot ask a user to classify an arbitrary selected
-      // MCP operation. Conservatively treat every call as an external
-      // mutation; only an explicitly mutation-capable permission preset may
-      // accept it.
       externalMutation: true,
     }),
   };
@@ -290,23 +292,22 @@ export interface CodexRunTurnRequest extends Omit<
   signal?: AbortSignal;
   startupTimeoutMs?: number;
   totalTimeoutMs?: number;
+  beforeSend?: () => void;
+  onSent?: () => void;
   onEvent?: (event: CodexRuntimeEvent) => void | Promise<void>;
   mcpElicitationPolicy?: CodexMcpElicitationPolicy;
-  /** Host-only opt-in. Omission preserves the default dynamic-tool denial. */
   hostToolPolicy?: CodexHostToolPolicy;
-  /** Host approval bridge; omitted policies retain fail-closed behavior. */
   nativeApprovalPolicy?: (
     method: string,
     request: Record<string, unknown>,
     signal?: AbortSignal,
   ) => Promise<Record<string, unknown>>;
+  userInputPolicy?: (
+    params: Record<string, unknown>,
+    signal?: AbortSignal,
+  ) => Promise<ToolRequestUserInputResponse>;
 }
 
-/**
- * Whether `value` has the fields {@link DynamicToolCallParams} declares, so a
- * tool call that crossed a boundary can reach a {@link CodexHostToolPolicy}
- * (CAN-5095).
- */
 export function isDynamicToolCallParams(
   value: unknown,
 ): value is DynamicToolCallParams {
@@ -328,15 +329,24 @@ export interface CodexHostToolPolicy {
     readonly namespace: string | null;
     readonly tool: string;
   }[];
-  /** Hosts bridge this callback to their existing approval-policy service. */
   authorize(call: DynamicToolCallParams, signal: AbortSignal): Promise<boolean>;
   execute(
     call: DynamicToolCallParams,
     signal: AbortSignal,
+    restartDeadline?: () => void,
   ): Promise<DynamicToolCallResponse>;
-  /** Optional deadline covering approval and execution. Omitted, a call runs
-   * until it settles or the turn's owner ends it. */
-  readonly timeoutMs?: number;
+  readonly timeoutMs?:
+    | number
+    | ((call: DynamicToolCallParams) => number | undefined);
+  readonly limits?: (tool: string) => CodexHostToolLimits | undefined;
+  readonly maxCalls?: number;
+  readonly allowsChild?: (call: DynamicToolCallParams) => boolean;
+}
+
+export interface CodexHostToolLimits {
+  readonly argumentBytes: number;
+  readonly argumentValues: number;
+  readonly resultBytes: number;
 }
 
 export interface CodexTurnOutcome<T = unknown> {
@@ -348,14 +358,16 @@ export interface CodexTurnOutcome<T = unknown> {
   usage: HelperUsage;
   proposedPlanText?: string;
   error?: string;
-  /** The runtime's classification of `error`, when the turn reported one. */
   errorInfo?: CodexErrorInfo;
-  /**
-   * Set when the local app-server transport failed the turn (an unanswered
-   * request, a shared restart for another turn, a thread still closing). The
-   * `error` string alone cannot carry it.
-   */
   transportFailure?: CodexTransportErrorDetail;
+}
+
+export interface CodexChildHost extends Pick<
+  CodexRunTurnRequest,
+  'nativeApprovalPolicy' | 'mcpElicitationPolicy' | 'userInputPolicy'
+> {
+  onEventBetweenTurns(event: CodexRuntimeEvent): void;
+  onChildrenLeftRunning?(): void;
 }
 
 export interface CodexThreadHandle {
@@ -368,7 +380,49 @@ export interface CodexThreadHandle {
     expectedTurnId?: string,
   ): Promise<ChatInputAdmission>;
   injectItems(items: JsonValue[]): Promise<void>;
+  sample?(request: CodexThreadSampleRequest): Promise<string | null>;
   interrupt(): Promise<void>;
+  stopped?(): Promise<void>;
+  readChildThread?(threadId: string): Promise<unknown>;
+  hostChildren?(
+    host: CodexChildHost,
+    known?: ReadonlyMap<string, string>,
+  ): void;
+  takeChildren?(previous: CodexThreadHandle): void;
+  interruptChildren?(only?: readonly string[]): Promise<void>;
+  childrenAtWork?(): number;
+  confirmChildrenAtWork?(): Promise<void>;
+  ownsThread?(threadId: string): boolean;
+  renewChildren?(parents: ReadonlyMap<string, string>): Promise<void>;
   unsubscribe(): Promise<void>;
   delete(): Promise<void>;
+  backgroundWork?(): CodexThreadBackgroundWork | null;
+  appServerProcess?(): number | undefined;
+  usageLimitResetsAt?(): number | undefined;
+  subscribeBackgroundWork?(listener: () => void): () => void;
+  reconcileBackgroundWork?(): Promise<boolean>;
+  cleanBackgroundWork?(): Promise<boolean>;
+  release?(): void;
+  canRunNextTurn?(): boolean;
+  leaveThread?(): Promise<void>;
+  sharesAppServerWith?(other: CodexThreadHandle): boolean;
+}
+
+export interface CodexLeftTask {
+  readonly taskId: string;
+  readonly kind: 'command' | 'agent';
+  readonly toolUseId?: string;
+}
+
+export interface CodexThreadBackgroundWork {
+  readonly liveTaskCount: number;
+  readonly tasks?: readonly CodexLeftTask[];
+  readonly reconciling: boolean;
+  readonly epoch: string;
+}
+
+export interface CodexThreadSampleRequest {
+  readonly expectedTurnId: string;
+  readonly signal: AbortSignal;
+  readonly timeoutMs?: number;
 }

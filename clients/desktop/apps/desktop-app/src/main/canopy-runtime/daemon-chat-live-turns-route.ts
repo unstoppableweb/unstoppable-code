@@ -1,153 +1,166 @@
-import { runAgentHostWrite } from '@canopy/core-client';
+import { PIPELINE_EDITOR_PROJECT_ID } from '@canopy/protocol/chat-targets';
+import { parseExternalAgentSender } from '@canopy/protocol/remote-control/shell/external-agent-sender';
 import {
-  CanopyOperationError,
   canopyInvalidArgumentError,
-  type CanopyDispatcherInstructionHandlerMap,
   type CanopyHandlerContext,
   type PlatformOperatingSystem,
 } from '@canopy/core-runtime';
-import type { AgentHostRoute } from '@canopy/desktop-shared/node/agent-host-route/selector';
 import type {
+  ChatModel,
   ChatQueueUpdatedEvent,
-  ChatResumeStoppedTurnRequest,
   ChatResumeStoppedTurnResult,
-  McpQuestionAnswer,
 } from '@canopy/desktop-shared/types';
-import type {
-  CanopyInstructionHandlerMap,
-  CanopyQueryHandlerMap,
-  CORE_CHAT_INPUT_DELIVERY_INSTRUCTION_DEFINITIONS,
-  CORE_CHAT_QUESTION_INSTRUCTION_DEFINITIONS,
+import { CREDIT_HELD_PRESS_REFUSALS } from '@canopy/desktop-shared/lib/ai-credits-funding';
+import {
+  CoreChatCommandReceiptSchema,
+  type CanopyInstructionParams,
 } from '@canopy/protocol/canopy-core';
-import type { ChatScopeGuard } from './daemon-chat-route';
+import type { ChatScopeGuard } from './routed-chat-read-types';
 import {
   assertDaemonChatWriter,
-  daemonChatRouteSession,
   daemonOnly,
   daemonQueueSnapshotReader,
-  isChatScopeRefusal,
   resolveDaemonChatRoute,
   typedChatDaemonError,
   withDaemonQueueEntryIds,
-  type DaemonChatSessionOpener,
 } from './daemon-chat-session';
 import {
   assertDaemonRoutableCaller,
-  daemonQuestionRespondParams,
-  remoteUnbound,
   type LiveTurnInstructionName,
+  assertNamesNoActor,
+  assertNamesNoAgent,
+  runNowFacts,
 } from './daemon-chat-live-turns-support';
 import { daemonChatQueueSnapshotScope } from './daemon-chat-cowork-scope';
-import type { ElectronDaemonClient } from './electron-daemon-host';
+import { assertAgentsStopped } from './main-hosted-stopping-agents';
+import { capturedChatCommandPairing } from './core-chat-command-adapter';
+import { remoteBridgeOfCaller } from './desktop-ipc-caller';
+import { remoteQueueSendOf, runRemoteQueueSend } from './remote-queue-actor';
+import { assertChatPairingAuthorized } from '../services/chat-dispatch-authorization';
+import type { ChatQuestionRespondOutcome } from '../chat-questions/respond';
+import { mainHeldChatQuestion } from './main-held-questions';
 import { canonicalDaemonRoutedChatScope } from '../lib/cowork-migration-map';
-
-/**
- * CAN-9199 B2-A: desktop routes for the daemon chat host's live-turn
- * operations. Under `in_process` (the compiled production rows today) every
- * handler and channel answers in process as before. Under `daemon`, each
- * goes to `core-daemon` over Electron main's proven-peer session with no
- * in-process fallback: an unreachable daemon throws typed, a lost reply
- * after dispatch throws `CanopyOutcomeUnknownError`, and a daemon refusal
- * (`execution_uncomposed` until CAN-9909 8-C composes live turns) stays typed.
- *
- * - `core.chat.queue.entry.force`, `core.chat.inputDelivery.action`: a
- *   remote controller's facts (its pairing check, one-window rule, input
- *   attribution, edit holds) and a held row's release (CAN-7947, only this
- *   computer's Run now) are refused typed, since no trusted daemon binding
- *   carries them yet; this computer's own window carries none.
- * - `core.chat.question.respond`: forwarded as asked; the daemon finds the
- *   question and applies D7 and the secret-request refusal itself.
- * - `chat:queue-get-snapshot`, `chat:resume-stopped-turn`, `mcp:answer-user`
- *   and `mcp:dismiss-user` answer from the daemon inside their existing IPC
- *   handlers (Ruling 16:28 R1: no remote-control change,
- *   `REMOTE_PROTOCOL_VERSION` stays 32).
- */
+import {
+  type Handlers,
+  type Queries,
+  type Session,
+  type ChatLiveTurnRouteOptions,
+  type DaemonChatQueueRead,
+  type DaemonChatRunningWork,
+  type LiveTurnParams,
+  readsResumeBilling,
+  type ResumedChatTurn,
+  assertDispatchedQuestion,
+  daemonRunningWork,
+  daemonSession,
+  daemonWrite,
+  questionScope,
+} from './live-turns-route-session';
+export type { ChatLiveTurnRouteOptions } from './live-turns-route-session';
+import {
+  sendDaemonWindowAnswer,
+  type DaemonWindowAnswerRequest,
+} from './daemon-chat-window-answer-route';
+import {
+  sendDaemonAgentAnswer,
+  type DaemonAgentAnswerRequest,
+} from './daemon-chat-portal-answer-route';
+export {
+  AGENT_ANSWER_SENDER_REFUSAL,
+  AGENT_ANSWER_UNSERVED_REFUSAL,
+  AGENT_ANSWER_PARTS_REFUSAL,
+  type DaemonAgentAnswerRequest,
+} from './daemon-chat-portal-answer-route';
 
 export const DAEMON_CHAT_LIVE_TURN_PLATFORMS: Readonly<
   Record<PlatformOperatingSystem, boolean>
-> = Object.freeze({
-  darwin: true,
-  linux: true,
-  win32: true,
-});
+> = Object.freeze({ darwin: true, linux: true, win32: true });
 
-type Handlers = CanopyInstructionHandlerMap<CanopyHandlerContext> &
-  CanopyDispatcherInstructionHandlerMap<
-    typeof CORE_CHAT_QUESTION_INSTRUCTION_DEFINITIONS &
-      typeof CORE_CHAT_INPUT_DELIVERY_INSTRUCTION_DEFINITIONS
-  >;
-type Queries = CanopyQueryHandlerMap<CanopyHandlerContext>;
-type Session = Pick<ElectronDaemonClient, 'instruction' | 'query'>;
-
-export interface ChatLiveTurnRouteOptions {
-  readonly route?: () => AgentHostRoute;
-  readonly platform?: () => PlatformOperatingSystem | null;
-  /** The daemon session; tests inject one. */
-  readonly session?: () => Promise<Session>;
-  readonly openSession?: DaemonChatSessionOpener;
-}
-
-const daemonSession = (
-  options: ChatLiveTurnRouteOptions,
-  read = false,
-): Promise<Session> =>
-  daemonChatRouteSession(options, 'electron-main:chat-live-turns', read);
-
-/** Where live-turn operations run: the injected route, else the compiled one. */
-const daemonRouted = (options: ChatLiveTurnRouteOptions): boolean =>
+export const daemonRouted = (options: ChatLiveTurnRouteOptions): boolean =>
   resolveDaemonChatRoute(DAEMON_CHAT_LIVE_TURN_PLATFORMS, options)() ===
   'daemon';
 
-/** A write on the daemon session; a daemon refusal stays typed. */
-function daemonWrite<T>(
-  operation: string,
-  options: ChatLiveTurnRouteOptions,
-  send: (client: Session) => Promise<T>,
-): Promise<T> {
-  return runAgentHostWrite({
-    operation,
-    daemon: async (attempt) => {
-      const client = await daemonSession(options);
-      attempt.markReached();
-      attempt.markDispatched();
-      return send(client);
-    },
-  }).catch((error: unknown) => {
-    throw typedChatDaemonError(error);
-  });
-}
+export const daemonHostsChatTurns = (): boolean => daemonRouted({});
 
-/**
- * Wraps the in-process force, input delivery and question handlers with the
- * daemon route; no fallback under `daemon`.
- */
+export type CreditRefusalCheck = (
+  press: {
+    readonly model: ChatModel;
+    readonly credits: 'chosen' | 'running' | undefined;
+  },
+  chat: { projectId: string; worktreeId: string; chatId: string },
+) => Promise<keyof typeof CREDIT_HELD_PRESS_REFUSALS | undefined>;
+
+const REQUEUES: ReadonlySet<string> = new Set([
+  'resend',
+  'resend-original',
+  'queue',
+  'save',
+]);
+
+const noAgentStopping = (
+  scope: { readonly workspaceId: string; readonly worktreeId: string },
+  chatId: string,
+): Promise<void> => {
+  const { workspaceId: projectId, worktreeId } =
+    canonicalDaemonRoutedChatScope(scope);
+  return assertAgentsStopped({ projectId, worktreeId, chatId });
+};
+
 export function routeChatLiveTurnInstructions(
   inProcess: Partial<Pick<Handlers, LiveTurnInstructionName>>,
   guard: ChatScopeGuard,
+  creditRefusalOf: CreditRefusalCheck,
   options: ChatLiveTurnRouteOptions = {},
 ): Partial<Pick<Handlers, LiveTurnInstructionName>> {
   const routed: Partial<Pick<Handlers, LiveTurnInstructionName>> = {};
-  // Callers name each operation they can by its literal, so the census
-  // proves the send (CAN-7837).
   function installLiveTurnInstruction(name: LiveTurnInstructionName): void {
     const handler = inProcess[name] as
       | ((params: unknown, context: CanopyHandlerContext) => Promise<unknown>)
       | undefined;
     if (!handler) return;
     routed[name] = (async (
-      params: {
-        scope?: { workspaceId: string; worktreeId: string };
-        commandId?: string;
-      },
+      params: LiveTurnParams,
       context: CanopyHandlerContext,
     ) => {
+      assertNamesNoAgent(name, params);
       if (!daemonRouted(options)) return handler(params, context);
-      // CAN-9199 CQ-2a: this computer's callers only, and no remote facts.
-      assertDaemonChatWriter(context.caller, name);
-      assertDaemonRoutableCaller(name);
-      // A question answer names no scope or command id; the daemon finds it.
-      const { scope, commandId } =
-        name === 'core.chat.question.respond' ? {} : params;
+      const paired =
+        name === 'core.chat.inputDelivery.action' &&
+        params.action === 'dismiss' &&
+        remoteBridgeOfCaller(context.caller)?.bridgeId != null
+          ? capturedChatCommandPairing(params)
+          : undefined;
+      assertNamesNoActor(name, params);
+      const force =
+        name === 'core.chat.queue.entry.force'
+          ? (params as CanopyInstructionParams<'core.chat.queue.entry.force'>)
+          : undefined;
+      const { action, chatId } = params;
+      if (
+        params.scope &&
+        chatId !== undefined &&
+        (force || (action !== undefined && REQUEUES.has(action)))
+      )
+        await noAgentStopping(params.scope, chatId);
+      const remote = force && (await remoteQueueSendOf(force, context.caller));
+      if (paired) assertChatPairingAuthorized(paired);
+      else if (!remote) {
+        assertDaemonChatWriter(context.caller, name);
+        assertDaemonRoutableCaller(name);
+      }
+      assertDispatchedQuestion(name, params);
+      if (name === 'core.chat.question.respond') {
+        const asked = params as Parameters<
+          Handlers['core.chat.question.respond']
+        >[0];
+        const held = mainHeldChatQuestion(asked.questionId, asked.chatId);
+        if (held) {
+          const { respondToHeldQuestion } =
+            await import('../chat-questions/held-answer');
+          return respondToHeldQuestion(held, asked, context, options);
+        }
+      }
+      const { scope, commandId } = params;
       if (
         commandId !== undefined &&
         context.metadata.idempotencyKey !== commandId
@@ -156,14 +169,19 @@ export function routeChatLiveTurnInstructions(
           'Chat command id must match the idempotency key.',
         );
       const { deadlineAt, traceparent, tracestate } = context.metadata;
-      // A legacy standalone-chat scope is sent as its cowork workspace's
-      // `home` scope (CAN-9909 8a-H SC-2); the guard keeps the caller's own.
       const daemonParams = scope
-        ? { ...params, scope: canonicalDaemonRoutedChatScope(scope) }
+        ? {
+            ...params,
+            scope: canonicalDaemonRoutedChatScope(scope),
+            ...(force && runNowFacts(force, remote)),
+          }
         : params;
       const write = (): Promise<unknown> =>
-        daemonWrite(name, options, (client) =>
-          client.instruction(
+        daemonWrite(name, options, (client) => {
+          assertChatPairingAuthorized(paired);
+          if (scope && name === 'core.chat.question.respond')
+            questionScope(client, scope);
+          return client.instruction(
             name,
             withDaemonQueueEntryIds(daemonParams) as never,
             {
@@ -175,155 +193,197 @@ export function routeChatLiveTurnInstructions(
                 tracestate,
               },
             },
-          ),
-        );
-      return scope
-        ? guard(
-            { projectId: scope.workspaceId, worktreeId: scope.worktreeId },
-            write,
+          );
+        });
+      const run = async (): Promise<unknown> => {
+        const reason =
+          force && (await creditHeldRefusal(force, creditRefusalOf, options));
+        if (reason)
+          return {
+            commandId: force.commandId,
+            revision: 0,
+            outcome: 'rejected',
+            reason,
+          };
+        return scope
+          ? guard(
+              { projectId: scope.workspaceId, worktreeId: scope.worktreeId },
+              write,
+            )
+          : write();
+      };
+      return remote && force
+        ? runRemoteQueueSend(force, remote, async () =>
+            CoreChatCommandReceiptSchema.parse(await run()),
           )
-        : write();
+        : run();
     }) as never;
   }
   installLiveTurnInstruction('core.chat.queue.entry.force');
-  for (const name of [
-    'core.chat.inputDelivery.action',
-    'core.chat.question.respond',
-  ] as const)
-    installLiveTurnInstruction(name);
+  installLiveTurnInstruction('core.chat.inputDelivery.action');
+  installLiveTurnInstruction('core.chat.question.respond');
   return routed;
 }
 
-/** A queue snapshot read on the daemon, in its cowork scope. */
-async function queryDaemonChatQueueSnapshot(
+const BILLING_CHOICE: ReadonlySet<string> = new Set([
+  'aiCreditsRouting',
+  'subscriptionBillingOverride',
+]);
+
+async function creditHeldRefusal(
+  {
+    scope,
+    chatId,
+    entryId,
+  }: CanopyInstructionParams<'core.chat.queue.entry.force'>,
+  creditRefusalOf: CreditRefusalCheck,
+  options: ChatLiveTurnRouteOptions,
+): Promise<string | undefined> {
+  try {
+    const client = await daemonSession(options, true);
+    const { snapshots } = await queryDaemonChatQueueSnapshot(client, { scope });
+    const queued = snapshots.find((snapshot) => snapshot.chatId === chatId);
+    const row = queued?.queue.find(
+      ({ id }) => id === withDaemonQueueEntryIds({ entryId }).entryId,
+    );
+    if (row?.heldUntilRetry !== true) return undefined;
+    const { workspaceId, worktreeId } = canonicalDaemonRoutedChatScope(scope);
+    const { tabs } = await client.query('core.chat.snapshot.get', {
+      scope: { workspaceId, worktreeId },
+    });
+    const tab = tabs.items.find((item) => item.chatId === chatId);
+    const model = tab?.settings?.model ?? tab?.modelId;
+    if (!model) return undefined;
+    const [{ readHostedTurnSettings }, { creditsPayNextTurn }] =
+      await Promise.all([
+        import('./daemon-chat-hosted-turn-settings'),
+        import('../lib/turn-session-reuse'),
+      ]);
+    const chat = { projectId: workspaceId, worktreeId, chatId };
+    const billing = await readHostedTurnSettings(chat, {
+      askOnce: true,
+      includeBillingChoice: true,
+      session: () => Promise.resolve(client),
+      ...(options.route && { route: options.route }),
+    });
+    if (billing.status === 'missing') return undefined;
+    if (
+      billing.status === 'unread' ||
+      billing.unreadable.some((field) => BILLING_CHOICE.has(field))
+    )
+      return CREDIT_HELD_PRESS_REFUSALS.unknown;
+    const refusal = await creditRefusalOf(
+      {
+        model,
+        credits: await creditsPayNextTurn(chat, model, billing.stored),
+      },
+      chat,
+    );
+    return refusal && CREDIT_HELD_PRESS_REFUSALS[refusal];
+  } catch {
+    return undefined;
+  }
+}
+
+export async function queryDaemonChatQueueSnapshot(
   client: Session,
   params: Parameters<Queries['core.chat.queue.snapshot.get']>[0],
   signal?: AbortSignal,
 ): Promise<Awaited<ReturnType<Queries['core.chat.queue.snapshot.get']>>> {
   const { sent, answer } = daemonChatQueueSnapshotScope(params);
-  return answer(
-    await (signal
-      ? client.query('core.chat.queue.snapshot.get', sent, { signal })
-      : client.query('core.chat.queue.snapshot.get', sent)),
-  );
+  const read = async (): Promise<
+    Awaited<ReturnType<Queries['core.chat.queue.snapshot.get']>>
+  > =>
+    answer(
+      await (signal
+        ? client.query('core.chat.queue.snapshot.get', sent, { signal })
+        : client.query('core.chat.queue.snapshot.get', sent)),
+    );
+  const { workspaceId: projectId, worktreeId } = sent.scope;
+  if (projectId !== PIPELINE_EDITOR_PROJECT_ID) return read();
+  const { runWithWorkflowScopeAccess } =
+    await import('../pipeline-editor/workflow-scope-access');
+  return runWithWorkflowScopeAccess({ projectId, worktreeId }, read);
 }
 
-/**
- * `chat:queue-get-snapshot` under the `daemon` route; `null` under
- * `in_process`, where the channel reads its own queue.
- */
-export async function readDaemonChatQueueSnapshot(
+export async function readDaemonChatQueue(
   scope: { projectId: string; worktreeId: string },
   options: ChatLiveTurnRouteOptions = {},
-): Promise<ChatQueueUpdatedEvent[] | null> {
+): Promise<DaemonChatQueueRead | null> {
   if (!daemonRouted(options)) return null;
   try {
     const client = await daemonSession(options, true);
-    const { snapshots } = await queryDaemonChatQueueSnapshot(client, {
-      scope: { workspaceId: scope.projectId, worktreeId: scope.worktreeId },
-    });
-    return snapshots as unknown as ChatQueueUpdatedEvent[];
+    const { snapshots, unreadChatIds = [] } =
+      await queryDaemonChatQueueSnapshot(client, {
+        scope: { workspaceId: scope.projectId, worktreeId: scope.worktreeId },
+      });
+    return {
+      snapshots: snapshots as unknown as ChatQueueUpdatedEvent[],
+      unreadChatIds,
+    };
   } catch (error) {
     throw typedChatDaemonError(error);
   }
 }
 
-/**
- * `chat:resume-stopped-turn` under the `daemon` route; `null` under
- * `in_process`, where the channel resumes its own offer.
- */
-export function resumeDaemonStoppedChatTurn(
-  request: Pick<
-    ChatResumeStoppedTurnRequest,
-    'projectId' | 'worktreeId' | 'chatId' | 'userMessageId'
-  >,
+export async function readDaemonChatQueueSnapshot(
+  scope: { projectId: string; worktreeId: string },
+  options: ChatLiveTurnRouteOptions = {},
+): Promise<ChatQueueUpdatedEvent[] | null> {
+  return (await readDaemonChatQueue(scope, options))?.snapshots ?? null;
+}
+
+export async function readDaemonChatRunningWork(
+  scope: { projectId: string; worktreeId: string },
+  options: ChatLiveTurnRouteOptions = {},
+): Promise<DaemonChatRunningWork | null> {
+  if (!daemonRouted(options)) return null;
+  try {
+    const client = await daemonSession(options, true);
+    const result = await queryDaemonChatQueueSnapshot(client, {
+      scope: { workspaceId: scope.projectId, worktreeId: scope.worktreeId },
+      runningTurnsOnly: true,
+      backgroundWork: true,
+    });
+    return daemonRunningWork(result);
+  } catch (error) {
+    throw typedChatDaemonError(error);
+  }
+}
+
+export async function resumeDaemonStoppedChatTurn(
+  request: ResumedChatTurn,
   options: ChatLiveTurnRouteOptions = {},
 ): Promise<ChatResumeStoppedTurnResult | null> {
-  if (!daemonRouted(options)) return Promise.resolve(null);
+  if (!daemonRouted(options)) return null;
+  await assertAgentsStopped(request);
   return daemonWrite('core.chat.turn.resume', options, (client) =>
     client.instruction('core.chat.turn.resume', {
       scope: { workspaceId: request.projectId, worktreeId: request.worktreeId },
       chatId: request.chatId,
       userMessageId: request.userMessageId,
+      ...(request.billing &&
+        readsResumeBilling(client) && { billing: request.billing }),
     }),
   );
 }
 
-/**
- * `mcp:answer-user` (with `answers`) / `mcp:dismiss-user` on the `daemon`
- * route; `null` in process (Ruling 17:58 Q1). The question's chat is read
- * from the daemon snapshot of each scope the window declared, uncached. A
- * refused scope is skipped; an unknown id, or a remote controller's answer
- * (unbound pairing facts), is refused typed, with no fallback. The daemon
- * applies D7 and the secret-request refusal (CAN-9055).
- */
 export async function respondDaemonChatQuestion(
-  request: {
-    readonly requestId: string;
-    /** Absent: a dismissal. */
-    readonly answers?: readonly McpQuestionAnswer[];
-    readonly chats: readonly { projectId: string; worktreeId: string }[];
-    readonly remote?: boolean;
-  },
+  request: DaemonWindowAnswerRequest,
   options: ChatLiveTurnRouteOptions = {},
 ): Promise<true | null> {
-  if (!daemonRouted(options)) return null;
-  const operation = 'core.chat.question.respond';
-  if (request.remote) throw remoteUnbound(operation, ['remoteController']);
-  const { requestId: questionId, answers } = request;
-  const scopes = new Map(
-    request.chats.map(({ projectId, worktreeId }) => [
-      `${projectId}\n${worktreeId}`,
-      { workspaceId: projectId, worktreeId },
-    ]),
-  );
-  // The first refused scope answers only if no scope holds the question.
-  let refused: CanopyOperationError | undefined;
-  for (const scope of scopes.values()) {
-    let found: { chatId: string; questions: unknown[] } | undefined;
-    try {
-      const client = await daemonSession(options, true);
-      const { pendingQuestions } = await client.query(
-        'core.chat.snapshot.get',
-        { scope },
-      );
-      found = pendingQuestions?.find(
-        (pending) => pending.requestId === questionId,
-      );
-    } catch (error) {
-      const typed = typedChatDaemonError(error);
-      if (!isChatScopeRefusal(typed)) throw typed;
-      refused ??= typed;
-      continue;
-    }
-    if (!found) continue;
-    const { chatId, questions } = found;
-    const params = daemonQuestionRespondParams(
-      chatId,
-      questionId,
-      questions,
-      answers,
-    );
-    await daemonWrite(operation, options, (client) =>
-      client.instruction(operation, params),
-    );
-    return true;
-  }
-  if (refused !== undefined) throw refused;
-  throw new CanopyOperationError({
-    kind: 'not_found',
-    code: 'core.chat.question.notFound',
-    message: 'The question was not found.',
-    retry: { kind: 'never' },
-  });
+  if (!request.remote && mainHeldChatQuestion(request.requestId)) return null;
+  return daemonRouted(options)
+    ? sendDaemonWindowAnswer(request, options)
+    : null;
 }
 
-/** An adapter whose force, input delivery and question handlers follow the daemon route. */
 export function wrapAdapterWithDaemonLiveTurnRoute<
   Adapter extends { readonly instructions?: Partial<Handlers> },
 >(
   adapter: Adapter,
   guard: ChatScopeGuard,
+  creditRefusalOf: CreditRefusalCheck,
   options: ChatLiveTurnRouteOptions = {},
 ): Adapter {
   const instructions = adapter.instructions;
@@ -332,21 +392,40 @@ export function wrapAdapterWithDaemonLiveTurnRoute<
     ...adapter,
     instructions: {
       ...instructions,
-      ...routeChatLiveTurnInstructions(instructions, guard, options),
+      ...routeChatLiveTurnInstructions(
+        instructions,
+        guard,
+        creditRefusalOf,
+        options,
+      ),
     },
   };
 }
 
-/**
- * The desktop owner of `core.chat.queue.snapshot.get`, daemon route only: in
- * process the channel reads its own queue, so the operation is not served.
- */
+export async function respondDaemonChatQuestionAsAgent(
+  request: DaemonAgentAnswerRequest,
+  options: ChatLiveTurnRouteOptions = {},
+): Promise<ChatQuestionRespondOutcome | null> {
+  if (!daemonRouted(options)) return null;
+  const held = mainHeldChatQuestion(request.questionId);
+  if (
+    held &&
+    held.question.questionOwner === undefined &&
+    parseExternalAgentSender(request.agentSent) &&
+    request.canCommit?.() === true
+  )
+    return null;
+  return sendDaemonAgentAnswer(request, options);
+}
+
 export function routeChatQueueSnapshotQuery(
   options: ChatLiveTurnRouteOptions = {},
 ): Queries['core.chat.queue.snapshot.get'] {
   const op = 'core.chat.queue.snapshot.get';
   return async (params, context) => {
     if (!daemonRouted(options)) throw daemonOnly(op);
+    if (params.scope.workspaceId === PIPELINE_EDITOR_PROJECT_ID)
+      assertDaemonChatWriter(context.caller, op);
     const reader = daemonQueueSnapshotReader(context.caller, op);
     try {
       const client = await daemonSession(options, true);
@@ -362,13 +441,13 @@ export function routeChatQueueSnapshotQuery(
   };
 }
 
-/** The desktop owner of `core.chat.turn.resume`, as the snapshot query. */
 export function routeChatTurnResumeInstruction(
   options: ChatLiveTurnRouteOptions = {},
 ): Handlers['core.chat.turn.resume'] {
   return async (params, context) => {
     if (!daemonRouted(options)) throw daemonOnly('core.chat.turn.resume');
     assertDaemonChatWriter(context.caller, 'core.chat.turn.resume');
+    await noAgentStopping(params.scope, params.chatId);
     return daemonWrite('core.chat.turn.resume', options, (client) =>
       client.instruction('core.chat.turn.resume', params, {
         signal: context.signal,

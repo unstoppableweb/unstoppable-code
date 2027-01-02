@@ -1,3 +1,4 @@
+import { createHash, randomUUID } from 'node:crypto';
 import { promises as fs } from 'node:fs';
 import * as path from 'node:path';
 import type {
@@ -16,26 +17,50 @@ import { STORAGE_OWNERSHIP } from '../../../storage/storage-ownership.generated'
 import { assertAdmittedWriter } from '../../../storage/writer-authority';
 import { isPathInside } from '../../path-safety';
 
-/**
- * CAN-9911: the only writer of `<data>/chat-plugins` (storage row
- * `chat_plugins`). Core-daemon composes it on macOS, Linux and Windows;
- * Electron main asks for each write over `core.catalog.chatPlugin.*` and
- * never touches the folder itself.
- */
 export const CHAT_PLUGIN_STORE_ADMITTED_MODULE =
   'packages/core-runtime/src/node/catalog/chat-plugins/chat-plugin-store.ts';
 
 const NAMESPACE = 'chat_plugins';
 const ROOT_NAME = 'chat-plugins';
 const PROJECTED_PLUGINS = 'projected-plugins';
+const PLUGINS_WITHOUT_LINKS = 'plugins-without-links';
 const GENERATED_MANIFEST = { name: 'canopy-chat-skills' };
+export const CHAT_PLUGIN_TURN_SKILLS_DIR = 'turn-skills';
+const TURN_SKILLS_KEPT_MS = 14 * 24 * 60 * 60_000;
+const TURN_SKILL_MAX_FILES = 2_000;
+const TURN_SKILL_MAX_DEPTH = 6;
+const TURN_SKILLS_MAX_BYTES = 64 * 1024 * 1024;
 
-/**
- * The Claude Mod admission projection, which lives in the execution engine
- * (it shares the admission digest with the pipeline resolver). Core-daemon
- * injects it; the store only calls it under its own queue, admission and
- * containment checks.
- */
+export type TurnSkillCopyFault =
+  | 'unreadable'
+  | 'outside_link'
+  | 'too_large'
+  | 'unsafe_name'
+  | 'same_name';
+
+export type TurnSkillsCopy =
+  | { readonly ok: true; readonly path: string }
+  | {
+      readonly ok: false;
+      readonly skill: string;
+      readonly fault: TurnSkillCopyFault;
+    };
+
+interface TurnSkillFile {
+  readonly path: string;
+  readonly mode: number;
+  readonly content: Buffer;
+}
+
+class TurnSkillFaultError extends Error {
+  constructor(
+    readonly fault: TurnSkillCopyFault,
+    readonly skill?: string,
+  ) {
+    super(fault);
+  }
+}
+
 export type ChatPluginLaunchProjector = (options: {
   readonly sourcePluginPath: string;
   readonly projectionRootDir: string;
@@ -44,7 +69,6 @@ export type ChatPluginLaunchProjector = (options: {
 }) => { ok: true; path: string } | { ok: false; error?: unknown };
 
 export interface ChatPluginStoreOptions {
-  /** The daemon's canonical data root; the store owns `<dataRoot>/chat-plugins`. */
   readonly dataRoot: string;
   readonly platform: PlatformOperatingSystem;
   readonly projectForLaunch?: ChatPluginLaunchProjector;
@@ -115,7 +139,6 @@ export class ChatPluginStore {
     this.root = path.resolve(options.dataRoot, ROOT_NAME);
   }
 
-  /** `<root>/<projectId>/<worktreeKey>`, one queue per worktree folder. */
   private worktreeDir(projectId: string, worktreeKey: string): string {
     const dir = path.join(
       this.root,
@@ -165,10 +188,6 @@ export class ChatPluginStore {
     );
   }
 
-  /**
-   * Runs `work` after every earlier request on any of `keys` settles, so a
-   * removal main sent before a launch lands before that launch's build.
-   */
   private async serialize<T>(
     keys: readonly string[],
     work: () => Promise<T>,
@@ -244,8 +263,52 @@ export class ChatPluginStore {
     });
   }
 
+  async copyTurnSkills(
+    skills: readonly { readonly name: string; readonly sourceDir: string }[],
+  ): Promise<TurnSkillsCopy> {
+    const files: TurnSkillFile[] = [];
+    const budget = { bytes: TURN_SKILLS_MAX_BYTES };
+    for (const { name, sourceDir } of skills) {
+      try {
+        if (name.startsWith('.') || safeSkillName(name) !== name)
+          throw new TurnSkillFaultError('unsafe_name');
+        for (const file of await readSkillTree(sourceDir, budget))
+          files.push({ ...file, path: `skills/${name}/${file.path}` });
+      } catch (error) {
+        const fault =
+          error instanceof TurnSkillFaultError ? error.fault : 'unreadable';
+        return { ok: false, skill: name, fault };
+      }
+    }
+    const digest = turnSkillsDigest(files);
+    const parent = path.join(this.root, CHAT_PLUGIN_TURN_SKILLS_DIR);
+    const target = path.join(parent, digest);
+    return this.serialize([parent], async () => {
+      this.admit();
+      const kept = await readTurnSkillsCopy(target);
+      if (kept === null || turnSkillsDigest(kept) !== digest) {
+        await removePath(target);
+        const building = path.join(parent, `.${digest}-${randomUUID()}`);
+        try {
+          await writeTurnSkills(building, files);
+          await fs.rename(building, target);
+        } catch (error) {
+          await removePath(building);
+          if (error instanceof TurnSkillFaultError && error.skill !== undefined)
+            return { ok: false, skill: error.skill, fault: error.fault };
+          throw error;
+        }
+      }
+      const now = new Date();
+      await fs.utimes(target, now, now);
+      await removeOldTurnSkills(parent, target, now.getTime());
+      return { ok: true, path: target };
+    });
+  }
+
   async project(
     params: ChatPluginProjectParams,
+    { followLinks = false }: { readonly followLinks?: boolean } = {},
   ): Promise<ChatPluginProjectResult> {
     const worktree = this.worktreeDir(params.projectId, params.worktreeKey);
     const projectionRootDir = path.join(
@@ -274,8 +337,22 @@ export class ChatPluginStore {
       if (!projector) {
         return { ok: false, errorCode: null, warnings: capWarnings(warnings) };
       }
+      let sourcePluginPath = params.sourcePluginPath;
+      try {
+        if (followLinks)
+          sourcePluginPath = await copyWithoutLinks(
+            sourcePluginPath,
+            path.join(this.chatDir(params), PLUGINS_WITHOUT_LINKS),
+          );
+      } catch (error) {
+        return {
+          ok: false,
+          errorCode: errorCode(error),
+          warnings: capWarnings(warnings),
+        };
+      }
       const result = projector({
-        sourcePluginPath: params.sourcePluginPath,
+        sourcePluginPath,
         projectionRootDir,
         removeModules: params.removeModules,
         removeMcpServers: params.removeMcpServers,
@@ -312,8 +389,6 @@ export class ChatPluginStore {
         await removePath(target);
         return { removed: true, errorCode: null };
       } catch (error) {
-        // Generated cache/state: a failure, an unresolvable Windows reparse
-        // point included, never blocks session teardown or worktree archival.
         return { removed: false, errorCode: errorCode(error) };
       }
     });
@@ -347,10 +422,181 @@ export class ChatPluginStore {
         await movePath(source, destination);
         return { outcome: 'moved' };
       } catch {
-        // Best-effort: chat capability assets re-resolve on next use.
         return { outcome: 'failed' };
       }
     });
+  }
+}
+
+function safeSkillName(name: string): string {
+  try {
+    return assertSegment(name);
+  } catch {
+    throw new TurnSkillFaultError('unsafe_name');
+  }
+}
+
+async function readSkillTree(
+  sourceDir: string,
+  budget: { bytes: number },
+  ownCopy = false,
+): Promise<TurnSkillFile[]> {
+  if (!path.isAbsolute(sourceDir)) throw new TurnSkillFaultError('unreadable');
+  const refuseLink = async (target: string): Promise<void> => {
+    if (ownCopy && (await fs.lstat(target)).isSymbolicLink())
+      throw new TurnSkillFaultError('unreadable');
+  };
+  await refuseLink(sourceDir);
+  const root = await fs.realpath(sourceDir);
+  const files: TurnSkillFile[] = [];
+  const visit = async (
+    dir: string,
+    under: string,
+    depth: number,
+  ): Promise<void> => {
+    if (depth > TURN_SKILL_MAX_DEPTH)
+      throw new TurnSkillFaultError('too_large');
+    const names = (await fs.readdir(dir)).sort();
+    for (const name of names) {
+      if (name === '.git') continue;
+      const entry = path.join(dir, name);
+      await refuseLink(entry);
+      const real = await fs.realpath(entry);
+      if (!isPathInside(root, real))
+        throw new TurnSkillFaultError('outside_link');
+      const relative = under === '' ? name : `${under}/${name}`;
+      const info = await fs.stat(real);
+      if (info.isDirectory()) {
+        await visit(real, relative, depth + 1);
+        continue;
+      }
+      if (!info.isFile()) throw new TurnSkillFaultError('unreadable');
+      budget.bytes -= info.size;
+      if (budget.bytes < 0 || files.length >= TURN_SKILL_MAX_FILES)
+        throw new TurnSkillFaultError('too_large');
+      files.push({
+        path: relative,
+        mode: (info.mode & 0o111) === 0 ? 0o600 : 0o700,
+        content: await fs.readFile(real),
+      });
+    }
+  };
+  await visit(root, '', 1);
+  return files;
+}
+
+function turnSkillsDigest(files: readonly TurnSkillFile[]): string {
+  const digest = createHash('sha256');
+  const sorted = [...files].sort((a, b) => (a.path < b.path ? -1 : 1));
+  for (const { path: name, mode, content } of sorted)
+    digest.update(
+      `${JSON.stringify([name, mode, createHash('sha256').update(content).digest('hex')])}\n`,
+    );
+  return digest.digest('hex');
+}
+
+async function writeTurnSkills(
+  dir: string,
+  files: readonly TurnSkillFile[],
+): Promise<void> {
+  const manifestDir = path.join(dir, '.claude-plugin');
+  await fs.mkdir(manifestDir, { recursive: true, mode: 0o700 });
+  await fs.writeFile(
+    path.join(manifestDir, 'plugin.json'),
+    JSON.stringify(GENERATED_MANIFEST, null, 2),
+    { mode: 0o600 },
+  );
+  await writeSkillFiles(dir, files);
+}
+
+async function copyWithoutLinks(
+  source: string,
+  parent: string,
+): Promise<string> {
+  const entries = await fs.readdir(source, {
+    recursive: true,
+    withFileTypes: true,
+  });
+  if (!entries.some((entry) => entry.isSymbolicLink())) return source;
+  const read = (dir: string, isOwnCopy: boolean): Promise<TurnSkillFile[]> =>
+    readSkillTree(dir, { bytes: TURN_SKILLS_MAX_BYTES }, isOwnCopy);
+  const files = await read(source, false);
+  const digest = turnSkillsDigest(files);
+  const name = assertSegment(path.basename(source));
+  const folder = path.join(parent, name, digest);
+  const target = path.join(folder, name);
+  const kept = await read(target, true).catch(() => null);
+  if (kept !== null && turnSkillsDigest(kept) === digest) return target;
+  await removePath(folder);
+  const building = path.join(parent, name, `.${digest}-${randomUUID()}`);
+  try {
+    await writeSkillFiles(path.join(building, name), files);
+    await fs.rename(building, folder);
+  } catch (error) {
+    await removePath(building);
+    throw error;
+  }
+  return target;
+}
+
+async function writeSkillFiles(
+  dir: string,
+  files: readonly TurnSkillFile[],
+): Promise<void> {
+  for (const file of files) {
+    const target = path.join(dir, ...file.path.split('/'));
+    await fs.mkdir(path.dirname(target), { recursive: true, mode: 0o700 });
+    await fs
+      .writeFile(target, file.content, { flag: 'wx', mode: file.mode })
+      .catch((error: unknown) => {
+        throw Reflect.get(Object(error), 'code') === 'EEXIST'
+          ? new TurnSkillFaultError('same_name', file.path.split('/')[1])
+          : error;
+      });
+  }
+}
+
+async function readTurnSkillsCopy(
+  dir: string,
+): Promise<TurnSkillFile[] | null> {
+  try {
+    const top = (await fs.readdir(dir)).sort();
+    const manifest = await fs.readFile(
+      path.join(dir, '.claude-plugin', 'plugin.json'),
+      'utf8',
+    );
+    if (
+      top.join('/') !== '.claude-plugin/skills' ||
+      (await fs.readdir(path.join(dir, '.claude-plugin'))).length !== 1 ||
+      manifest !== JSON.stringify(GENERATED_MANIFEST, null, 2)
+    )
+      return null;
+    const files: TurnSkillFile[] = [];
+    for (const name of await fs.readdir(path.join(dir, 'skills')))
+      for (const file of await readSkillTree(
+        path.join(dir, 'skills', name),
+        { bytes: TURN_SKILLS_MAX_BYTES },
+        true,
+      ))
+        files.push({ ...file, path: `skills/${name}/${file.path}` });
+    return files;
+  } catch {
+    return null;
+  }
+}
+
+async function removeOldTurnSkills(
+  parent: string,
+  current: string,
+  now: number,
+): Promise<void> {
+  const names = await fs.readdir(parent).catch((): string[] => []);
+  for (const name of names) {
+    const dir = path.join(parent, name);
+    if (dir === current) continue;
+    const info = await fs.lstat(dir).catch((): undefined => undefined);
+    if (info && now - info.mtimeMs > TURN_SKILLS_KEPT_MS)
+      await removePath(dir).catch(() => undefined);
   }
 }
 
@@ -372,9 +618,7 @@ async function movePath(source: string, destination: string): Promise<void> {
 async function removeIfEmpty(dir: string): Promise<void> {
   try {
     await fs.rmdir(dir);
-  } catch {
-    // Not empty or already gone.
-  }
+  } catch {}
 }
 
 async function mergeMissingEntries(
@@ -401,13 +645,6 @@ async function mergeMissingEntries(
   await removeIfEmpty(sourceDir);
 }
 
-/**
- * Remove `targetPath` from the projected copy rooted at `copyRoot` (a real
- * path) only when the folder holding it really is inside that copy. A link
- * the copy kept to a folder of the installed plugin would otherwise let the
- * removal reach the installed files. `rm` removes a link itself, never what
- * it points to, so the target may be a link.
- */
 async function removeInsideCopy(
   copyRoot: string,
   targetPath: string,
@@ -429,7 +666,6 @@ async function readManifest(
     const parsed: unknown = JSON.parse(await fs.readFile(manifestPath, 'utf8'));
     return isRecord(parsed) ? parsed : null;
   } catch {
-    // A missing or unreadable manifest projects like a plugin without one.
     return null;
   }
 }
@@ -469,8 +705,6 @@ async function writeProjectedManifest(
     if (key !== 'mcpServers') withoutMcpServers[key] = value;
   }
   const manifestDir = path.join(projectedPluginPath, '.claude-plugin');
-  // A `.claude-plugin` link the copy kept would send the write to the
-  // installed plugin's manifest; the copy gets a folder of its own instead.
   const existing = await fs
     .lstat(manifestDir)
     .catch((): undefined => undefined);
@@ -483,12 +717,6 @@ async function writeProjectedManifest(
   );
 }
 
-/**
- * Copy a plugin without its MCP server declarations into the chat's
- * `projected-plugins` folder (moved from Electron main's
- * claude-plugin-projection.ts). Null means "launch the installed plugin
- * path", with the reason in `warnings`, as main did before.
- */
 async function projectWithoutMcpServers(options: {
   sourcePluginPath: string;
   marketplaceId: string;
@@ -510,9 +738,6 @@ async function projectWithoutMcpServers(options: {
   const rawManifest = await readManifest(
     path.join(options.sourcePluginPath, '.claude-plugin', 'plugin.json'),
   );
-  // Copy from the real folder: an install path that is itself a link would
-  // otherwise be copied as that link, and every change below would land in
-  // the installed plugin.
   let sourceRoot: string;
   try {
     sourceRoot = await fs.realpath(options.sourcePluginPath);
@@ -533,7 +758,6 @@ async function projectWithoutMcpServers(options: {
     .lstat(projectedPluginPath)
     .catch((): undefined => undefined);
   if (copied === undefined || !copied.isDirectory()) {
-    // Never change anything that isn't a folder of the copy's own.
     await removePath(projectedPluginPath);
     options.warnings.push(
       `Plugin "${options.marketplaceId}/${options.pluginName}" couldn't be copied for this launch; using original plugin path.`,
@@ -541,8 +765,6 @@ async function projectWithoutMcpServers(options: {
     return null;
   }
   const copyRoot = await fs.realpath(projectedPluginPath);
-  // With no manifest, Claude still reads the root `.mcp.json`, so the copy
-  // drops it: the resolver owns these servers.
   if (!rawManifest) {
     await removeInsideCopy(
       copyRoot,

@@ -41,6 +41,7 @@ import {
   priorClaudeInstallationOwners,
   readClaudePluginFacet,
   mergeProviderPluginFacets,
+  nextPluginScanTurn,
   nowIso,
   isRecord,
 } from './marketplace-facets';
@@ -100,9 +101,6 @@ function mergeMarketplaceScanSource(
       incoming.codexMarketplaceName ?? existing.codexMarketplaceName,
     codexInstalledRoot:
       incoming.codexInstalledRoot ?? existing.codexInstalledRoot,
-    // Later Codex discovery is authoritative over a persisted cache row. This
-    // keeps a freshly detected scan-only source sticky without preventing a
-    // future manifest from advertising newly added Claude compatibility.
     codexScanOnly: incoming.codexScanOnly ?? existing.codexScanOnly,
     listingIndex: incoming.listingIndex ?? existing.listingIndex,
     sourceType,
@@ -437,15 +435,17 @@ async function scanClaudeMarketplace(input: {
   };
 }
 
-function codexFacets(
+async function codexFacets(
   input: MarketplaceScanRow['codex'],
-): PluginProviderFacet[] {
+): Promise<PluginProviderFacet[]> {
   if (!input.accepted) return [];
-  return input.locations.map((location) => {
+  const facets: PluginProviderFacet[] = [];
+  for (const location of input.locations) {
+    await nextPluginScanTurn();
     const manifest = readPluginJson(
       path.join(location.installRoot, '.codex-plugin', 'plugin.json'),
     );
-    return {
+    facets.push({
       provider: 'codex',
       mode: 'native',
       name: manifestText(manifest?.name) ?? location.pluginName,
@@ -463,8 +463,9 @@ function codexFacets(
       details: scanPluginDetails(location.installRoot, manifest, {
         manifestKind: 'codex',
       }),
-    };
-  });
+    });
+  }
+  return facets;
 }
 
 async function assembleMarketplace(
@@ -479,7 +480,7 @@ async function assembleMarketplace(
   const { locations, ...facts } = input.codex;
   const codex = {
     ...facts,
-    facets: codexFacets(input.codex),
+    facets: await codexFacets(input.codex),
     status: providerStatus('codex', {
       ...facts,
       pluginCount: facts.accepted ? locations.length : 0,

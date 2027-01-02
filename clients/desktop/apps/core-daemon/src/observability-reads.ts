@@ -72,33 +72,6 @@ import type {
   UsageTimeseriesResponse,
 } from '@canopy/protocol/observability';
 
-/*
- * CAN-9905: the daemon's read-only `core.observability.audit.list`,
- * `core.observability.usage.query` and
- * `core.observability.summary.get` (tab summary) over the data root's
- * persisted JSONL day files (`agent-observability/usage-events/*.jsonl` and
- * `agent-observability/audit/*.jsonl`). Electron main stays the single writer
- * of the observability stores. The daemon reads only files main has already
- * flushed and never writes, locks, repairs or prunes anything.
- *
- * `core.observability.summary.get` with `kind: 'overview'` returns the
- * retention and the newest retained persisted audit rows (CAN-9913), the same
- * rows an unfiltered first audit list page holds. Electron main projects
- * Vault-verified transcript availability and current worktree owners onto them
- * and applies workflow scope isolation (`withWorkflowScopeAccess`); it serves
- * the overview itself while it holds running or unflushed rows.
- *
- * The daemon owns the audit events feed (`core.observability.audit.events`).
- * Electron main writes the audit store and publishes each change it applies,
- * running and unflushed rows included, with
- * `core.observability.audit.publish`; the daemon holds the published overview,
- * journals the changes and serves every stream. Main never calls back.
- */
-
-/**
- * The grants the launching desktop's proven peer holds: the observability
- * reads above and the audit events stream, and publishing its audit changes.
- */
 export const CORE_OBSERVABILITY_READ_CALLER_GRANTS = [
   CORE_OBSERVABILITY_GRANTS.read,
   CORE_OBSERVABILITY_GRANTS.auditPublish,
@@ -109,7 +82,6 @@ const MIN_AUDIT_RETENTION_DAYS = 1;
 const MAX_AUDIT_RETENTION_DAYS = 90;
 
 export interface DaemonObservabilityReadHostOptions {
-  /** The canonical data root the daemon serves. */
   readonly dataRoot: string;
 }
 
@@ -139,11 +111,6 @@ function clampRetentionDays(value: number): number {
   return rounded;
 }
 
-/**
- * The audit retention in the preferences envelope (`preferences.json`, or
- * `preferences.last-good.json` when the primary is missing or unusable), as
- * Electron main's preference reader resolves it; the default otherwise.
- */
 export async function readAuditRetentionDays(
   host: DaemonObservabilityReadHost,
 ): Promise<number> {
@@ -227,9 +194,7 @@ async function loadAuditEntriesForChatTurnHydration(
           entriesById.set(entry.id, entry);
         }
       }
-    } catch {
-      // Ignore corrupt or disappearing day files.
-    }
+    } catch {}
   }
   return entriesById;
 }
@@ -326,9 +291,7 @@ async function loadUsageEventsInWindow(
         if (!event || !isUsageEventWithinRetention(event)) continue;
         upsertUsageEventById(eventsById, event);
       }
-    } catch {
-      // Ignore corrupt or disappearing day files.
-    }
+    } catch {}
   }
 
   if (options.hydrateChatTurnTokens || options.hydrateChatTurnCost) {
@@ -369,9 +332,7 @@ async function loadManagedDelegationStatisticsEvents(
           entriesById.set(entry.id, entry);
         }
       }
-    } catch {
-      // Ignore corrupt or disappearing day files.
-    }
+    } catch {}
   }
 
   const events: StatisticsEvent[] = [];
@@ -418,9 +379,7 @@ async function readUsageTimeseries(
             entriesById.set(entry.id, entry);
           }
         }
-      } catch {
-        // Ignore corrupt day files.
-      }
+      } catch {}
     }
     return {
       kind: 'tokens',
@@ -514,9 +473,7 @@ async function readUsageMetrics(
         }
         upsertUsageEventById(eventsById, event);
       }
-    } catch {
-      // Ignore corrupt or disappearing day files.
-    }
+    } catch {}
   }
   return buildUsageMetricsResponse(
     Array.from(eventsById.values()),
@@ -575,21 +532,10 @@ async function readUsageTabSummary(
   return computeTabSummary(request.tab, events);
 }
 
-/** The most audit rows one list page returns, and the default page size. */
 const AUDIT_LIST_MAX_LIMIT = 200;
 const AUDIT_LIST_DEFAULT_LIMIT = 50;
-/** The recent audit rows the overview holds, as many as main keeps live. */
 const AUDIT_OVERVIEW_ENTRY_LIMIT = 200;
 
-/**
- * `core.observability.audit.list` over the persisted audit day files: the
- * retained rows that match the history filters, newest first, one page from
- * the cursor. A worktree filter also matches rows saved under the worktree's
- * older ID. Rows are returned as stored: Electron main projects workflow
- * transcript availability (Vault, CAN-9055), the context workspace and current
- * worktree owners onto the page, and serves the list itself while it holds
- * running or unflushed rows.
- */
 export async function readDaemonObservabilityAuditList(
   host: DaemonObservabilityReadHost,
   request: AgentAuditHistoryRequest,
@@ -628,7 +574,6 @@ async function readAuditListPage(
   ).reverse();
   const persisted = new Map<string, AgentAuditEntry>();
   for (const filename of sortedFiles) {
-    // A cancelled or expired call stops scanning between day files.
     signal?.throwIfAborted();
     try {
       const contents = await readFile(join(host.auditDir, filename), 'utf8');
@@ -642,10 +587,7 @@ async function readAuditListPage(
         if (entry && isEntryWithinRetention(entry, retentionDays))
           persisted.set(entry.id, entry);
       }
-    } catch {
-      // Ignore corrupt or disappearing day files.
-    }
-    // Newer days are read first: stop once the page and its cursor are in.
+    } catch {}
     let matches = 0;
     for (const entry of persisted.values())
       if (matchesRequest(entry)) matches++;
@@ -695,7 +637,6 @@ export async function readDaemonObservabilitySummaryGet(
   signal?: AbortSignal,
 ): Promise<ObservabilitySummaryGetResult> {
   if (params.kind === 'overview') {
-    // One retention read, so the rows match the retention reported.
     const retentionDays = await readAuditRetentionDays(host);
     const page = await readAuditListPage(
       host,
@@ -719,8 +660,6 @@ export async function readDaemonObservabilitySummaryGet(
   };
 }
 
-// Only completed, attributable, ordinary worktree turns are eligible. Never
-// open a plaintext sidecar on the strength of the requested ID alone.
 async function readWorktreeTranscript(
   host: DaemonObservabilityReadHost,
   request: AgentAuditTranscriptRequest,
@@ -747,7 +686,6 @@ async function readWorktreeTranscript(
     )
       throw unsupported();
     const path = join(root, ...segments);
-    // Allow room for the transcript truncation marker. Day files aggregate turns.
     const maxBytes =
       parts[0] === 'audit' ? 64 * 1024 * 1024 : 8 * 1024 * 1024 + 64 * 1024;
     if ((await stat(path)).size > maxBytes) throw unsupported();
@@ -798,12 +736,6 @@ async function readWorktreeTranscript(
   }
 }
 
-/**
- * `core.observability.audit.list`, `core.observability.usage.query` and
- * `core.observability.summary.get` (overview and tab) over the daemon's host,
- * and the audit events feed: `core.observability.audit.publish` from the
- * ingest host and the `core.observability.audit.events` stream it feeds.
- */
 export function createCoreObservabilityReadModule(
   host: DaemonObservabilityReadHost,
   feed: PublishedAuditFeed = new PublishedAuditFeed(),
@@ -843,7 +775,6 @@ export function createCoreObservabilityReadModule(
         }),
       },
       streams: {
-        // No stream opens before the ingest host's first overview arrives.
         'core.observability.audit.events': async (params, context, sink) => {
           feed.assertReady();
           return auditEvents(params, context, sink);

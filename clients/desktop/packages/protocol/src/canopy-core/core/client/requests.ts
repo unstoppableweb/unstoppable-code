@@ -19,12 +19,6 @@ import {
   CanopyQueryRetryDirectiveSchema,
 } from '../../errors';
 
-/*
- * Correlated requests from core to one leased client, and the client's
- * answers (CAN-6995 S4). Spec-first: no core serves them yet. The binding
- * resolves the lease from the authenticated caller, never from params.
- */
-
 const id = z.string().min(1).max(512);
 const timestamp = z.iso.datetime({ offset: true });
 
@@ -124,7 +118,6 @@ const StreamOpenResultSchema = z.strictObject({
   cursor: CanopyStreamCursorSchema.nullable(),
 });
 
-// The client request pages define no operation codes.
 const ErrorSchema = CanopyErrorPayloadSchema.omit({ code: true });
 const StreamErrorSchema = ErrorSchema.extend({
   retry: CanopyQueryRetryDirectiveSchema,
@@ -196,7 +189,6 @@ const streamEnd = CanopyStreamEndSchema.extend({
   error: StreamErrorSchema.nullable(),
 });
 
-/** Cataloged, not registered: no core serves client requests yet (CAN-6995 S4). */
 export const CORE_CLIENT_REQUEST_INSTRUCTION_DEFINITIONS =
   defineCanopyInstructionRegistry('core', {
     'core.client.request.respond': defineCanopyInstruction({
@@ -212,7 +204,6 @@ export const CORE_CLIENT_REQUEST_INSTRUCTION_DEFINITIONS =
     }),
   });
 
-/** Cataloged, not registered: no core serves client requests yet (CAN-6995 S4). */
 export const CORE_CLIENT_REQUEST_STREAM_DEFINITIONS =
   defineCanopyStreamRegistry('core', {
     'core.client.requests': defineCanopyStream({

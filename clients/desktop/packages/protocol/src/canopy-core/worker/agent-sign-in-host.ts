@@ -17,29 +17,8 @@ import {
   WORKER_AGENT_SIGN_IN_PROVIDERS,
 } from './agent-sign-in';
 
-/*
- * CAN-9909: the sign-in host channel. A daemon that serves
- * `worker.agent.signIn.run` owns each attempt: its phase, its window and its
- * expiry, cancellation and verification retries. The provider steps stay
- * with the owner (Electron main), which keeps every credential: it launches
- * the sign-in it staged for the run id, checks the account it produced, and
- * stops an attempt. The daemon asks over `core.agent.signInHost.requests`
- * and the owner answers each request with `core.agent.signInHost.respond`.
- * Only ids, input length or dimensions, the provider and method, an outcome, an exit code and a signal
- * cross: never a credential, account, token, URL, code or terminal byte.
- */
-
-/** At most this many sign-in host requests wait for the owner at once. */
 export const WORKER_AGENT_SIGN_IN_HOST_PENDING_MAX = 16;
 
-/**
- * - `launch`: run the sign-in the owner staged for the attempt and answer
- *   when the provider step ends, saying whether the account still needs a
- *   check;
- * - `verify`: check the account the attempt produced and commit it, or say
- *   it is not verified yet;
- * - `cancel`: stop the attempt's provider step and abandon what it started.
- */
 export const WORKER_AGENT_SIGN_IN_HOST_METHODS = [
   'launch',
   'verify',
@@ -82,10 +61,6 @@ export type WorkerAgentSignInHostRequest = z.output<
   typeof WorkerAgentSignInHostRequestSchema
 >;
 
-/**
- * `notStaged`: the owner holds no launch for the run id, so nothing ran.
- * The other refusals say the owner did not act on the request.
- */
 export const WORKER_AGENT_SIGN_IN_HOST_REFUSALS = [
   'notStaged',
   'unavailable',
@@ -102,11 +77,6 @@ export const WorkerAgentSignInHostReplySchema = z.union([
       outcome: z.enum(['succeeded', 'failed', 'cancelled']),
       exitCode: z.number().int().nullable(),
       signal: z.string().max(64).nullable(),
-      /**
-       * The provider step ended but the account still needs `verify`. With
-       * `required` the daemon checks it whatever the outcome, since a
-       * stopped or failed step may still have written an account.
-       */
       verification: z.enum(['none', 'required']),
     }),
   }),
@@ -133,18 +103,11 @@ export type WorkerAgentSignInHostReply = z.output<
   typeof WorkerAgentSignInHostReplySchema
 >;
 
-/** Held only by the owner's proven connection (the launching desktop). */
 export const CORE_AGENT_SIGN_IN_HOST_GRANT = 'core.agent.signInHost.owner';
 
 export const CORE_AGENT_SIGN_IN_HOST_ERROR_CODE =
   'core.agent.signInHostUnavailable';
 
-/*
- * The channel is a core-plane pair (CAN-9909 #15036 I1): a worker-plane
- * handler sees only the owning core's fixed caller, never the connection or
- * lease that opened the stream, so the responder could not be bound to the
- * owner's connection there.
- */
 const hostError = z.strictObject({
   kind: CanopyErrorKindSchema,
   message: z.literal('Sign-in host unavailable'),
@@ -177,8 +140,6 @@ export const CORE_AGENT_SIGN_IN_HOST_STREAM_DEFINITIONS =
     }),
   });
 
-// The host keeps the input in a single call closure. Only that call may
-// redeem the returned reference before its deadline, on the same launch.
 export const SIGN_IN_TERMINAL_MAX_LENGTH = 16_384;
 export const SIGN_IN_TERMINAL_MAX_DIMENSION = 1000;
 export const SIGN_IN_TERMINAL_TTL_MS = 5000;
@@ -191,8 +152,6 @@ const terminalControl = {
   _meta,
 };
 const dimension = z.int().positive().max(SIGN_IN_TERMINAL_MAX_DIMENSION);
-// Admit the dispatcher's fixed refusals as well as the host refusal. No
-// provider message or retry directive can be returned with a control.
 const terminalError = hostError.extend({
   message: z.enum([
     'Sign-in host unavailable',
@@ -242,11 +201,6 @@ export const CORE_AGENT_SIGN_IN_HOST_INSTRUCTION_DEFINITIONS =
     }),
   });
 
-/*
- * `worker.agent.signIn.retryVerification`: check the account again for an
- * attempt whose check failed, while its run is still open. A verified account
- * settles the run `succeeded`.
- */
 export const WORKER_AGENT_SIGN_IN_ATTEMPT_ERROR_CODES = [
   'worker.agent.signInAttemptNotFound',
 ] as const;
@@ -259,19 +213,8 @@ export type WorkerAgentSignInRetryVerificationResult = z.output<
   typeof WorkerAgentSignInRetryVerificationResultSchema
 >;
 
-/*
- * `worker.agent.signIn.cancel` (CAN-9909 codex-login flip): the owner's
- * Cancel on an open attempt, which matches desktop's two steps. A cancel
- * while the provider step runs stops it, and the account is still checked,
- * because the provider may have written it: a verified account settles the
- * run `succeeded`, and a failed check stays open for a retry or a second
- * cancel. A cancel during a check, or while a failed check waits, ends the
- * attempt and settles the run `cancelled`, unless a check under way commits
- * the account. Aborting the run itself stops the attempt without a check.
- */
 export const WorkerAgentSignInCancelResultSchema = z.strictObject({
   signInRunId: id,
-  /** `stopping`: the provider step was stopped; its account is still checked. */
   cancel: z.enum(['stopping', 'ending']),
 });
 export type WorkerAgentSignInCancelResult = z.output<

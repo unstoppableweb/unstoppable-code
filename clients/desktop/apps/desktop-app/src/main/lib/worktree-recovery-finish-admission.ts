@@ -5,7 +5,6 @@ import {
 } from './archive-recovery-refs';
 import type { ArchiveJournalOperation } from './stranded-archive-journals';
 
-/** Shared read-only prerequisites; the lifecycle still rechecks its cleanup shape. */
 export async function checkArchiveFinishAdmission(
   operation: ArchiveJournalOperation,
   readReceipts: () => Promise<ArchiveRecoveryReceipt[]> = () =>
@@ -16,7 +15,6 @@ export async function checkArchiveFinishAdmission(
   | 'unknown-cleanup-debt'
   | null
 > {
-  // Finish's exact list must be readable, even when the selected journal has no receipt.
   try {
     if (
       findBlockingArchiveResolution(

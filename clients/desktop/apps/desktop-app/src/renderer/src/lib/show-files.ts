@@ -12,6 +12,10 @@ import {
   isRichDocumentRenderKind,
   resolveFileRenderKind,
 } from '@canopy/ui-app';
+import {
+  findPanelByInstanceKey,
+  usePanelLayoutStore,
+} from '@/stores/panelLayoutStore';
 import { useChatStore } from '@/stores/chatStore';
 import { useAgentFilePresentationStore } from '@/stores/agentFilePresentationStore';
 import {
@@ -81,12 +85,6 @@ function supportsRichView(file: FileContentResponse): boolean {
   );
 }
 
-/**
- * An HTML page opens rendered in the in-app browser, which loads its linked
- * styles and scripts. The sandboxed preview cannot, and is deliberately left
- * that way. Asking for source (`view: 'raw'`), a line, or annotations is
- * about the code, so those keep the file viewer.
- */
 function opensInBrowser(
   request: ShowFileRequest,
   file: FileContentResponse,
@@ -231,14 +229,37 @@ function buildAnnotations(
   return { annotations, commentThreads, quoteBytes, skipped };
 }
 
-/**
- * Main resolves the presentation before the request reaches the renderer.
- * Agent work is also rechecked against the renderer's handoff mirror, so a
- * handoff that started while this request was in flight still wins.
- */
 function presentsInBackground(payload: ShowFilesRendererRequest): boolean {
   if (payload.intent === 'user') return false;
   if (payload.presentation === 'background') return true;
+  const { selectedWorktree, worktreeChats } = useChatStore.getState();
+  const { projectId, worktreeId, chatTabId } = payload.origin;
+  if (
+    selectedWorktree?.projectId !== projectId ||
+    selectedWorktree.worktreeId !== worktreeId
+  )
+    return true;
+  const key = `${projectId}/${worktreeId}`;
+  const chat = worktreeChats[key];
+  if (chat?.activeTabId !== chatTabId) {
+    if (
+      !chat?.tabs.some(
+        (tab) => tab.id === chat.activeTabId && tab.kind === 'file',
+      )
+    )
+      return true;
+    const origin = findPanelByInstanceKey(key, `chat:${chatTabId}`);
+    if (!origin) return true;
+    const group =
+      usePanelLayoutStore.getState().layouts[origin.layoutKey]?.groups[
+        origin.groupId
+      ];
+    if (group?.activePanelId !== origin.panelId || group.collapsed) return true;
+  }
+  return hasBrowserHandoff(payload);
+}
+
+function hasBrowserHandoff(payload: ShowFilesRendererRequest): boolean {
   return (
     selectBrowserHandoff(
       useBrowserStore.getState(),
@@ -273,7 +294,6 @@ export async function showFilesInRenderer(
   surface: 'main' | 'app-advisor',
   options: { reuseBrowserId?: string } = {},
 ): Promise<ShowFilesRendererResult> {
-  // Main never forwards a deferred request; refuse to open one regardless.
   if (payload.intent !== 'user' && payload.presentation === 'deferred') {
     return deferredResult(payload);
   }
@@ -366,8 +386,6 @@ export async function showFilesInRenderer(
       });
       continue;
     }
-    // Videos, PDFs and Office files read as unsupported text, but the file tab
-    // previews them from their bytes.
     const previewsBytes =
       file.kind === 'unsupported' &&
       isRichDocumentRenderKind(resolveFileRenderKind({ path: file.filename }));
@@ -388,8 +406,6 @@ export async function showFilesInRenderer(
     }
 
     if (opensInBrowser(request, file)) {
-      // Opened after the file panels, below, so the browser can take focus
-      // when the page was requested first.
       pages.push({ resultIndex: results.length, absolutePath });
       results.push({
         path: request.path,
@@ -402,18 +418,16 @@ export async function showFilesInRenderer(
 
     const alreadyOpen = useChatStore
       .getState()
-      .worktreeChats[
-        `${projectId}/${worktreeId}`
-      ]?.tabs.some((tab) => tab.kind === 'file' && tab.filePath === absolutePath);
+      .worktreeChats[`${projectId}/${worktreeId}`]?.tabs.some(
+        (tab) => tab.kind === 'file' && tab.filePath === absolutePath,
+      );
     const tabId = useChatStore.getState().openFileTab(
       {
         absolutePath,
         filename: file.filename,
       },
       target,
-      // Agent creation itself never activates. Foreground selection happens
-      // after its canonical acknowledgement and a fresh handoff-policy check.
-      { activate: payload.intent === 'user' },
+      { activate: false },
     );
     if (!tabId) {
       results.push({
@@ -428,7 +442,7 @@ export async function showFilesInRenderer(
       payload.origin.projectId === projectId &&
       payload.origin.worktreeId === worktreeId
         ? requestFilePanelPlacementBesideChat(tabId, payload.origin.chatTabId, {
-            activate: !presentsInBackground(payload),
+            activate: false,
           })
         : undefined;
     const creation = await pendingTabCreation(projectId, worktreeId, tabId);
@@ -444,7 +458,7 @@ export async function showFilesInRenderer(
     }
     if (
       !settleFilePanelOpen(`${projectId}/${worktreeId}`, tabId, {
-        activate: !presentsInBackground(payload),
+        activate: false,
         originChatTabId,
       })
     ) {
@@ -453,9 +467,9 @@ export async function showFilesInRenderer(
         !alreadyOpen &&
         useChatStore
           .getState()
-          .worktreeChats[
-            `${projectId}/${worktreeId}`
-          ]?.tabs.some((tab) => tab.id === tabId)
+          .worktreeChats[`${projectId}/${worktreeId}`]?.tabs.some(
+            (tab) => tab.id === tabId,
+          )
       ) {
         useChatStore.getState().closeTab(tabId, target);
       }
@@ -547,16 +561,6 @@ export async function showFilesInRenderer(
     });
   }
 
-  if (opened.length > 0 && originChatTabId !== undefined) {
-    placeFilePanelsBesideChat(
-      projectId,
-      worktreeId,
-      opened.map((entry) => entry.tabId),
-      originChatTabId,
-      { activate: !presentsInBackground(payload) },
-    );
-  }
-
   const openedPages: Array<{ resultIndex: number; browserId: string }> = [];
   for (const page of pages) {
     let failure: string | undefined;
@@ -588,7 +592,6 @@ export async function showFilesInRenderer(
         path: result.path,
         ok: false,
         absolutePath: page.absolutePath,
-        // Main's reason tells the agent what to do next.
         error: failure
           ? `The page could not be opened in the browser. ${failure}`
           : 'The page could not be opened in the browser.',
@@ -596,23 +599,27 @@ export async function showFilesInRenderer(
     }
   }
 
-  // The first file that opened, in request order, becomes active, unless
-  // this is background presentation, rechecked now that the opens settled.
   const firstPage = openedPages[0];
   const firstFile = opened[0];
   const firstFileIndex = firstFile
     ? results.findIndex((entry) => entry.tabId === firstFile.tabId)
     : -1;
   const foreground = !presentsInBackground(payload);
+  const pageFirst =
+    firstFileIndex === -1 ||
+    (firstPage !== undefined && firstPage.resultIndex < firstFileIndex);
+  if (opened.length > 0 && originChatTabId !== undefined) {
+    placeFilePanelsBesideChat(
+      projectId,
+      worktreeId,
+      opened.map((entry) => entry.tabId),
+      originChatTabId,
+      { activate: foreground && !pageFirst },
+    );
+  }
+
   let activatedIndex = -1;
-  if (
-    foreground &&
-    firstPage &&
-    (firstFileIndex === -1 || firstPage.resultIndex < firstFileIndex)
-  ) {
-    // A page kept in its own chat while another chat is selected is placed,
-    // but not shown: it isn't reported as activated.
-    let keptOutOfView = false;
+  if (foreground && firstPage && pageFirst) {
     const activated = await requestBrowserPanel(
       projectId,
       worktreeId,
@@ -621,12 +628,9 @@ export async function showFilesInRenderer(
       {
         focus: true,
         ...(payload.intent === 'user' ? {} : { queue: false }),
-        onKeptOutOfView: () => {
-          keptOutOfView = true;
-        },
       },
     ).catch(() => false);
-    if (activated && !keptOutOfView) activatedIndex = firstPage.resultIndex;
+    if (activated) activatedIndex = firstPage.resultIndex;
   } else if (foreground && firstFile) {
     useChatStore.getState().switchTab(firstFile.tabId, target);
     activatedIndex = firstFileIndex;
@@ -636,7 +640,8 @@ export async function showFilesInRenderer(
 
   const openedCount = opened.length + openedPages.length;
   const reason: ShowFilesPresentationReason | undefined =
-    payload.reason ?? (foreground ? undefined : 'browser_handoff');
+    payload.reason ??
+    (!foreground && hasBrowserHandoff(payload) ? 'browser_handoff' : undefined);
   return {
     presentation: foreground ? 'foreground' : 'background',
     ...(reason ? { reason } : {}),

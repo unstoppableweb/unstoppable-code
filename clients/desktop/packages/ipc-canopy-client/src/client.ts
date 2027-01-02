@@ -1,23 +1,3 @@
-/**
- * The portable `CanopyClient` over desktop IPC channels.
- *
- * Extracted from the desktop renderer adapter, which called the preload's
- * typed `window.api.*` methods. Every operation now names the channel and
- * arguments the preload method sent (`@canopy/protocol/remote-control`
- * `REMOTE_IPC_CHANNELS`), so the same adapter runs over the desktop preload,
- * a browser direct-control session or a hosted session. Renderer stores and
- * helpers became {@link IpcCanopyClientPorts}.
- *
- * Each query, command and domain event dispatches through an exhaustive,
- * typed handler table, which keeps the generic methods sound without casts.
- * `REMOTE_QUERY_CHANNELS` / `REMOTE_COMMAND_CHANNELS` / `REMOTE_EVENT_CHANNELS`
- * record every channel each handler may use, including its conditional
- * branches; the golden test holds the two together.
- *
- * Operations without a faithful channel mapping reject with
- * `UnsupportedOperationError` (see the parity map in
- * `docs/planning/2026-11-07-web-remote-control-direct/parity-map.md`).
- */
 import {
   ArchiveScheduleImpactListSchema,
   type ArchiveScheduleImpact,
@@ -25,6 +5,8 @@ import {
 } from '@canopy/protocol/automations';
 import {
   OrganizationOperationFailure,
+  FILE_COMPUTER_NOT_CONNECTED,
+  FileReadRefusedError,
   FileSaveConflictError,
   type CanopyCapabilities,
   type CanopyClient,
@@ -45,9 +27,11 @@ import type { AccountOrganizationSettingsClient } from '@canopy/app-core/setting
 import type { TranscriptReadClient } from '@canopy/app-core';
 import type { BotsClient, HarnessSetupClient } from '@canopy/app-core';
 import { createChannelBotsClient } from './bots';
+import { withFilesOnlyLimits } from './capabilities';
 import { createChannelHarnessSetupClient } from './harness-setup';
 import {
   extractIpcErrorMessage,
+  projectDeletionRefusalMessage,
   extractIpcErrorName,
 } from '@canopy/protocol/app-errors/ipc-rejection';
 import {
@@ -60,15 +44,17 @@ import {
   CORE_SHARED_MULTI_REPO_INSTRUCTIONS,
   CORE_SHARED_MULTI_REPO_QUERIES,
 } from '@canopy/protocol/canopy-core/core/workspace/shared-multi-repo';
-import { WorkerFilesystemDirectoryListResultSchema } from '@canopy/protocol/canopy-core/worker/filesystem';
+import {
+  WORKER_FILESYSTEM_FILE_READ_MAX_BYTES,
+  WorkerFilesystemDirectoryListResultSchema,
+  WorkerFilesystemFileReadResultSchema,
+  WorkerFilesystemRootsListResultSchema,
+} from '@canopy/protocol/canopy-core/worker/filesystem';
 import {
   COWORK_HOME_WORKTREE_ID,
   STANDALONE_CHAT_PROJECT_ID,
 } from '@canopy/protocol/chat-targets';
-import {
-  hostWorktreeRowId,
-  hostWorktreeRowName,
-} from '@canopy/protocol/worktree-reference';
+import { hostWorktreeRowId } from '@canopy/protocol/worktree-reference';
 import type {
   ClaudeModSurfacePushEvent,
   ClaudeModSurfaceUpdate,
@@ -123,6 +109,8 @@ import {
   CHANNEL_UNAVAILABLE_CODE,
   PluginInstallRefreshNoticeSchema,
   isChannelUnavailableRejection,
+  isFilesOnlyHomeProject,
+  type RemoteFilesOnlyFeature,
   type RemoteIpcTransport,
 } from '@canopy/protocol/remote-control';
 import {
@@ -194,6 +182,7 @@ import {
 import {
   createShellCommandHandlers,
   isChannelUnavailable,
+  type WorkflowText,
 } from './shell-commands';
 import { createTerminalHandlers } from './terminal';
 import {
@@ -242,46 +231,24 @@ type SubscribeHandlers = {
   ) => Unsubscribe;
 };
 
-// A computer on an older release refuses the retention write from a browser
-// (CAN-7438); updating it is the only fix. Matches the archived overview's
-// copy for the same case (CAN-5986).
 const ARCHIVE_RETENTION_HOST_OUTDATED =
   'Update the desktop app to change how long deleted items are kept.';
-// A computer on an older release refuses the discard and journal channels
-// from a browser (CAN-7443); updating it is the only fix.
 const WORKTREE_DISCARD_HOST_OUTDATED =
   'Update the desktop app to discard this worktree.';
 const PROJECT_DELETION_DISCARD_HOST_OUTDATED =
   'Update the desktop app to discard the worktrees that block this deletion.';
 const LIFECYCLE_JOURNAL_HOST_OUTDATED =
   'Update the desktop app to review this record.';
-// A computer on a CAN-7439 to CAN-7443 release lists its unfinished archives
-// but refuses Resolve and Finish from a browser (CAN-7444); updating it is the
-// only fix.
 const WORKTREE_RECOVERY_HOST_OUTDATED =
   'Update the desktop app to resolve this archive.';
-// A computer on an older release refuses the harness setup channels from a
-// browser (gap 1 of CAN-6718); updating it is the only fix.
 const HARNESS_SETUP_HOST_OUTDATED =
   'Update the desktop app on the paired computer to set up agents from here.';
 
-/**
- * An older computer's refusal, reworded as the fix. It keeps the refusal's
- * `remote_channel_unavailable` code, so `isChannelUnavailable` still matches.
- * `hostOutdated` marks it as the adapter's own mapping (CAN-7444): the shared
- * UI trusts that nothing ran only for this error, never for every refusal
- * that carries the code.
- */
 class HostOutdatedError extends Error {
   readonly code = CHANNEL_UNAVAILABLE_CODE;
   readonly hostOutdated = true;
 }
 
-/**
- * Runs `invoke`, reporting a refused channel as `message`; other errors pass.
- * With `channel`, Electron's code-less rejection of that channel's own invoke
- * matches too.
- */
 async function onOutdatedHost<T>(
   message: string,
   invoke: () => Promise<T>,
@@ -299,14 +266,9 @@ async function onOutdatedHost<T>(
   }
 }
 
-/**
- * Why a custom Bot's settings are refused: no computer serves them over
- * Remote Control yet (CAN-7400).
- */
 const OTHER_BOT_SETTINGS_UNAVAILABLE =
   "This Bot's settings aren't available here. Change them on your computer.";
 
-/** Why a client without the session port can't answer a secret form. */
 const SECRET_REQUESTS_UNAVAILABLE =
   "Secrets can't be sent on this connection. Provide them on your computer.";
 
@@ -335,14 +297,6 @@ const isArtifactShareEmailPreferenceReply = reply<ArtifactShareEmailPreference>(
   (value) => parseArtifactShareEmailPreference(value) !== null,
 );
 
-/**
- * A Mod surface update from a desktop's main process, which validated its
- * trees before sending (`claude-mod-surface-bridge`): this desktop's own, or
- * a directly controlled computer's (CAN-7436), which withholds composer
- * requests and withdrawals from its controllers. Only the envelope and the
- * kind are checked here. Not the relayed-update parser: that one reads a CLI
- * tree, so it would strip an already validated tree's layout and controls.
- */
 const isClaudeModSurfacePushEvent = reply<ClaudeModSurfacePushEvent>(
   (value) =>
     isRecord(value) &&
@@ -365,21 +319,19 @@ const isProjectsFile = reply<WireProjectsFile>(
         typeof item.type === 'string',
     ),
 );
-/** Each row's value, skipping rows `read` finds none on. */
-function presentValues<T>(
-  rows: readonly T[],
-  read: (row: T) => string | undefined,
-): string[] {
-  return rows.flatMap((row) => {
-    const value = read(row);
-    return value === undefined ? [] : [value];
-  });
-}
 const isFileTreeRoots = recordWithArray<WireFileTreeRoots>('roots');
 const isFileTreeDirectory = recordWithArray<WireFileTreeDirectory>('entries');
-/** The core operation behind `file-tree:directory` (CAN-8398 4b-1). */
 const DIRECTORY_LIST = 'worker.filesystem.directory.list';
-/** The host ends a forwarded directory read at 30 s, its Git ignore check included. */
+const FILE_READ = 'worker.filesystem.file.read';
+const ROOTS_LIST = 'worker.filesystem.roots.list';
+const FILE_CHANGED_DURING_READ = 'worker.filesystem.file.invalidState';
+const ROOTS_NOT_FOUND = 'worker.filesystem.roots.notFound';
+const FILES_ONLY_UNSHARED = "This computer doesn't share its files.";
+const UNFINISHED_CALLS: ReadonlySet<string> = new Set([
+  'cancelled',
+  'deadline_exceeded',
+  'unavailable',
+]);
 const DIRECTORY_DEADLINE_MS = 30_000;
 const isFileIndex = recordWithArray<WireFileIndex>('repos');
 const isFileContent = reply<WireFileContent>(
@@ -411,7 +363,6 @@ function isIpcResult<T>(): Decoder<WireIpcResult<T>> {
   return recordWith<WireIpcResult<T>>('success');
 }
 
-/** The preload's `organizationReply` and the renderer's typed refusal, merged. */
 function organizationReply<T>(
   schema: { parse(value: unknown): T },
   value: unknown,
@@ -427,10 +378,6 @@ function organizationReply<T>(
   return schema.parse(value);
 }
 
-/**
- * Shared review UI renders these messages and matches "Scan again", so
- * Electron's `Error invoking remote method …` wrapper must not reach it.
- */
 async function unwrapIpcError<T>(call: Promise<T>): Promise<T> {
   try {
     return await call;
@@ -439,11 +386,27 @@ async function unwrapIpcError<T>(call: Promise<T>): Promise<T> {
   }
 }
 
-const noopUnsubscribe: Unsubscribe = (): void => {
-  // Nothing to tear down: the default connection status never changes.
-};
+type Forward = <A, R>(
+  channel: RemoteIpcChannel,
+  decode?: Decoder<R>,
+) => (args: A) => Promise<R>;
 
-/** Script action replies carry `{ ok, value }` or a typed `{ ok: false, error }`. */
+function forwarder(channels: ChannelClient): Forward {
+  return <A, R>(channel: RemoteIpcChannel, decode = anyReply<R>()) =>
+    (args: A): Promise<R> =>
+      channels.invoke(channel, decode, args);
+}
+
+function unwrappedForwarder(
+  channels: ChannelClient,
+): <A, R>(channel: RemoteIpcChannel) => (args: A) => Promise<R> {
+  return <A, R>(channel: RemoteIpcChannel) =>
+    (args: A): Promise<R> =>
+      unwrapIpcError(channels.invoke(channel, recordReply<R>(), args));
+}
+
+const noopUnsubscribe: Unsubscribe = (): void => {};
+
 async function invokeScriptActions<T>(
   channels: ChannelClient,
   channel: RemoteIpcChannel,
@@ -474,31 +437,20 @@ const isScriptActionsReceiptOrNull = (
   value === null || isScriptActionsAddReceipt(value);
 
 class PortableIpcCanopyClient implements CanopyClient {
-  readonly capabilities: CanopyCapabilities;
+  get capabilities(): CanopyCapabilities {
+    return this.ports.capabilities;
+  }
   readonly transcripts?: TranscriptReadClient;
   readonly feedback?: FeedbackReportClient;
   readonly marketplaceSources?: MarketplaceSourcesClient;
   readonly settings?: AccountOrganizationSettingsClient;
   readonly sharedMultiRepo: NonNullable<CanopyClient['sharedMultiRepo']>;
   readonly harnessSetup?: HarnessSetupClient;
-  /**
-   * The computer's Bot registry and Bot archive (CAN-8299), when a host
-   * gives the announcement ports. Each call reads the session's
-   * announcement first; this sets no capability.
-   */
   readonly bots?: BotsClient;
-  /** The paired computer's archive schedule impact read, when announced. */
   readonly archiveScheduleImpact?: CanopyClient['archiveScheduleImpact'];
-  /** The computer's chat workflow run read, when announced (CAN-9286). */
   readonly workflowRuns?: CanopyClient['workflowRuns'];
-  /** An agent's Slack interest terms, when served (CAN-9847). */
   readonly slackInterestTerms?: CanopyClient['slackInterestTerms'];
-  /** The computer's voice call signaling, when announced (CAN-8620). */
   readonly voiceCalls?: CanopyClient['voiceCalls'];
-  /**
-   * This computer's capabilities, with `chatDeliveryEditTokens` while its
-   * open session checks a delivery editor's session (CAN-8815).
-   */
   readonly capabilitiesFor?: (localId: string) => CanopyCapabilities;
 
   private readonly channels: ChannelClient;
@@ -509,27 +461,20 @@ class PortableIpcCanopyClient implements CanopyClient {
     typeof createChatEventSource
   >;
 
-  /**
-   * Write-through cache of the last settings persisted per chat. The
-   * `chat.getTabSettings` query carries only `chatId`, so the persisted
-   * `ChatTabsFile` cannot be located from it; same-session reads come from
-   * here and otherwise answer `null` ("nothing persisted yet").
-   */
   private readonly sessionTabSettings = new Map<string, ChatTabSettings>();
 
-  /**
-   * Only during synchronous change delivery: store reloads consume the
-   * host's already refreshed snapshot, while explicit refreshes still fetch.
-   */
   private readonly orgProjectBroadcasts = new Map<string, CatalogSnapshot>();
 
   private readonly queryHandlers: QueryHandlers;
   private readonly commandHandlers: CommandHandlers;
   private readonly subscribeHandlers: SubscribeHandlers;
 
-  constructor(transport: RemoteIpcTransport, ports: IpcCanopyClientPorts) {
+  constructor(
+    transport: RemoteIpcTransport,
+    ports: IpcCanopyClientPorts,
+    offered: CanopyCapabilities,
+  ) {
     this.ports = ports;
-    this.capabilities = ports.capabilities;
     this.channels = createChannelClient(transport, {
       ...(ports.authorizedChannels !== undefined
         ? { authorizedChannels: ports.authorizedChannels }
@@ -543,11 +488,8 @@ class PortableIpcCanopyClient implements CanopyClient {
         : {}),
       ...(ports.chatEventsDecoded === true ? { decoded: true } : {}),
     });
-    // A host port wins (the desktop reads through its local core). Without
-    // one, a controller whose capabilities report delegate transcript reads
-    // reads them over the narrow delegation channels (CAN-7432).
     if (ports.transcripts) this.transcripts = ports.transcripts;
-    else if (ports.capabilities.delegationTranscriptReads === true)
+    else if (offered.delegationTranscriptReads === true)
       this.transcripts = createChannelTranscriptReadClient(
         this.channels,
         () => this.capabilities,
@@ -576,12 +518,29 @@ class PortableIpcCanopyClient implements CanopyClient {
         ...(ports.botSchedulesSupported !== undefined
           ? { botSchedulesSupported: ports.botSchedulesSupported }
           : {}),
+        ...(ports.botWorkSupported !== undefined
+          ? { botWorkSupported: ports.botWorkSupported }
+          : {}),
+        ...(ports.botModeSupported !== undefined
+          ? { botModeSupported: ports.botModeSupported }
+          : {}),
+        ...(ports.botSignInsSupported !== undefined
+          ? { botSignInsSupported: ports.botSignInsSupported }
+          : {}),
       });
     const editTokensSupported = ports.deliveryEditTokensSupported;
     if (editTokensSupported !== undefined) {
-      const tokened = { ...ports.capabilities, chatDeliveryEditTokens: true };
-      this.capabilitiesFor = (): CanopyCapabilities =>
-        editTokensSupported() ? tokened : ports.capabilities;
+      let previous = ports.capabilities;
+      let tokened = { ...previous, chatDeliveryEditTokens: true };
+      this.capabilitiesFor = (): CanopyCapabilities => {
+        const current = ports.capabilities;
+        if (!editTokensSupported()) return current;
+        if (previous !== current) {
+          previous = current;
+          tokened = { ...current, chatDeliveryEditTokens: true };
+        }
+        return tokened;
+      };
     }
     const archiveImpactSupported = ports.archiveScheduleImpactSupported;
     if (archiveImpactSupported !== undefined)
@@ -605,24 +564,19 @@ class PortableIpcCanopyClient implements CanopyClient {
         ports.chatWorkflowAgentTranscriptsSupported,
       );
     if (
-      ports.capabilities.slackInterestTerms === true &&
+      offered.slackInterestTerms === true &&
       ports.slackInterestTermsSupported !== undefined
     )
       this.slackInterestTerms = createChannelSlackInterestTermsClient(
         channels,
         ports.slackInterestTermsSupported,
       );
-    if (
-      ports.capabilities.voiceCalls === true &&
-      ports.voiceCallsSupported !== undefined
-    )
+    if (offered.voiceCalls === true && ports.voiceCallsSupported !== undefined)
       this.voiceCalls = createChannelVoiceCallClient(
         channels,
         ports.voiceCallsSupported,
       );
-    // Only under the capability (gap 1 of CAN-6718): a host without it has
-    // no harness setup rows to drive.
-    if (ports.capabilities.harnessSetup === true)
+    if (offered.harnessSetup === true)
       this.harnessSetup = createChannelHarnessSetupClient(
         channels,
         (channel, invoke) =>
@@ -712,6 +666,9 @@ class PortableIpcCanopyClient implements CanopyClient {
       randomId: this.randomId,
       now: this.now,
       activityChanged: activity.changed,
+      ...(ports.hostOrigin !== undefined
+        ? { admitsChatId: ports.hostOrigin.admitsChatId }
+        : {}),
       ...(ports.uploadFile !== undefined
         ? { uploadFile: ports.uploadFile }
         : {}),
@@ -726,17 +683,42 @@ class PortableIpcCanopyClient implements CanopyClient {
     this.queryHandlers = {
       ...this.createQueryHandlers(terminal),
       ...shell.queries,
-      'appAdvisor.chats': shell.orchestrator.query,
-      'worktree.activity': activity.query,
+      'appAdvisor.chats': async (
+        args,
+      ): Promise<QueryMap['appAdvisor.chats']['result']> => {
+        const listing = await shell.orchestrator.query(args);
+        const guard = ports.hostOrigin;
+        if (guard === undefined) return listing;
+        const { chats, workEntries } = listing;
+        return {
+          ...listing,
+          chats: chats.filter((chat) => guard.admitsOrchestratorChat(chat)),
+          ...(workEntries === undefined
+            ? {}
+            : {
+                workEntries: workEntries.filter((entry) =>
+                  guard.admitsOrchestratorEntry(entry),
+                ),
+              }),
+        };
+      },
+      'worktree.activity': async (
+        args,
+      ): Promise<QueryMap['worktree.activity']['result']> => {
+        const reply = await activity.query(args);
+        const admits = ports.hostOrigin?.admitsEntity;
+        return admits === undefined
+          ? reply
+          : { entities: reply.entities.filter((entity) => admits(entity)) };
+      },
       'chat.checkFailedTurnRetry': shell.recovery.checkFailedTurnRetry,
     };
     this.commandHandlers = {
-      ...this.createCommandHandlers(terminal),
+      ...this.createCommandHandlers(terminal, shell.workflowText),
       ...shell.commands,
       'chat.attachments.upload': shell.uploadAttachment,
       'chat.resolvePlanExit': shell.recovery.resolvePlanExit,
       'chat.retryFailedTurn': shell.recovery.retryFailedTurn,
-      // The computer's stored copy expires on its own.
       'chat.attachments.delete': (): Promise<void> => Promise.resolve(),
       'chat.secretRequest.settle': (
         args,
@@ -749,7 +731,6 @@ class PortableIpcCanopyClient implements CanopyClient {
               SECRET_REQUESTS_UNAVAILABLE,
             ),
           );
-        // Only the host's fields: the routing id stays here.
         return settle(
           args.action === 'provide'
             ? {
@@ -763,7 +744,7 @@ class PortableIpcCanopyClient implements CanopyClient {
       },
     };
     this.subscribeHandlers = {
-      ...this.createSubscribeHandlers(terminal),
+      ...this.createSubscribeHandlers(terminal, offered),
       'appAdvisor.changed': (handler, filter): Unsubscribe =>
         shell.orchestrator.subscribe(handler, filter),
       'worktree.activityChanged': (handler, filter): Unsubscribe =>
@@ -793,13 +774,10 @@ class PortableIpcCanopyClient implements CanopyClient {
     this.ports.logError?.(message, { error });
   }
 
-  /** Hands a contract mismatch to the host; a failing hook is contained. */
   private contractMismatch(error: RemoteIpcMalformedReplyError): void {
     try {
       this.ports.onContractMismatch?.(error);
-    } catch {
-      // Observing a failure must not change the settled result.
-    }
+    } catch {}
   }
 
   private loadProjects(): Promise<WireProjectsFile> {
@@ -819,10 +797,6 @@ class PortableIpcCanopyClient implements CanopyClient {
     return this.channels.invokeVoid(C.desktopSessionSnapshotInvalidate);
   }
 
-  /**
-   * Resolve the file root a payload targets: a host-local override first
-   * (renderer-owned, read-only roots), then the host's catalog roots.
-   */
   private async resolveFileRoot(
     projectId: string,
     worktreeId: string,
@@ -857,12 +831,6 @@ class PortableIpcCanopyClient implements CanopyClient {
     return preferences;
   }
 
-  /**
-   * Tips or suggestions through their narrow read (CAN-7434). Only a client
-   * served the full preferences falls back to `preferences:load`, and only
-   * when the host refuses the narrow channel because it predates it; any
-   * other failure, including a malformed reply, rejects unchanged.
-   */
   private async loadNarrowPreference<T>(
     channel: RemoteIpcChannel,
     parse: (value: unknown) => T | null,
@@ -884,11 +852,6 @@ class PortableIpcCanopyClient implements CanopyClient {
     return state;
   }
 
-  /**
-   * Stored tip dismissals, for an older host without the narrow read. A
-   * failed preferences load rejects, so shared tips stay hidden instead of
-   * reappearing; so does a host built before tips.
-   */
   private async loadOnboardingTipDismissals(): Promise<OnboardingTipDismissals> {
     const preferences = await this.loadPreferences();
     if (!('onboardingTipsDismissed' in preferences)) {
@@ -899,10 +862,6 @@ class PortableIpcCanopyClient implements CanopyClient {
     );
   }
 
-  /**
-   * The master switch, dismissals and corner cap (CAN-4343), for an older
-   * host without the narrow read.
-   */
   private async loadSuggestionsState(): Promise<SuggestionsState> {
     const preferences = await this.loadPreferences();
     const state = parseSuggestionsState(preferences.suggestions);
@@ -912,7 +871,6 @@ class PortableIpcCanopyClient implements CanopyClient {
     return state;
   }
 
-  /** `file:read-content`, projected into the canonical preview. */
   private async readFilePreview(
     args: RemoteControlFileReadPayload,
   ): Promise<RemoteControlFilePreview> {
@@ -921,9 +879,6 @@ class PortableIpcCanopyClient implements CanopyClient {
       args.worktreeId,
       args.fileRootLocalId ?? args.repoId,
     );
-    // A host that takes `file` alone (`features.rootRelativeFiles`) gets no
-    // host path. The root's path still picks the separator: a Windows host
-    // splits on '\', a POSIX one keeps it literal.
     const rootRelative =
       catalog && this.ports.rootRelativeFilesSupported?.() === true;
     const segments = rootRelativeSegments(args.relativePath, root.absolutePath);
@@ -931,7 +886,6 @@ class PortableIpcCanopyClient implements CanopyClient {
       C.fileReadContent,
       isFileContent,
       {
-        // Kept for hosts that predate `file` (remote control); newer read `file`.
         ...((!rootRelative || segments.length === 0) && {
           absolutePath: joinRootPath(root.absolutePath, args.relativePath),
         }),
@@ -966,8 +920,6 @@ class PortableIpcCanopyClient implements CanopyClient {
         modifiedAt: canonical.modifiedAt,
       };
     }
-    // A host without the canonical read: host-local roots, the sealed viewer,
-    // or a remote-control host from before CAN-4099.
     return {
       workspaceLocalId: args.projectId,
       worktreeLocalId: args.worktreeId,
@@ -996,14 +948,11 @@ class PortableIpcCanopyClient implements CanopyClient {
       worktreeLocalId: args.worktreeId,
       fileRootLocalId: root.repoId,
       label: root.repoName,
+      ...(root.rootKind === undefined ? {} : { rootKind: root.rootKind }),
       absolutePath: root.absolutePath,
     }));
   }
 
-  /**
-   * A directory over `core.call` (CAN-8398 4b-1): a refusal rejects with the
-   * computer's message and is never retried on the channel.
-   */
   private async coreDirectory(
     core: NonNullable<IpcCanopyClientPorts['core']>,
     args: {
@@ -1012,12 +961,16 @@ class PortableIpcCanopyClient implements CanopyClient {
       repoId: string;
       relativeDir: string;
     },
+    scope: { workspaceId: string; worktreeId?: string } = {
+      workspaceId: args.projectId,
+      worktreeId: args.worktreeId,
+    },
   ): Promise<WireFileTreeDirectory> {
     const answer = await core.call(
       DIRECTORY_LIST,
       1,
       {
-        scope: { workspaceId: args.projectId, worktreeId: args.worktreeId },
+        scope,
         fileRootId: args.repoId,
         relativePath: args.relativeDir,
       },
@@ -1027,6 +980,127 @@ class PortableIpcCanopyClient implements CanopyClient {
     return WorkerFilesystemDirectoryListResultSchema.parse(answer.result);
   }
 
+  private filesOnlyScope(
+    files: RemoteFilesOnlyFeature,
+    projectId: string,
+    worktreeId: string,
+  ): { workspaceId: string; worktreeId?: string } {
+    const project = files.projects.find(
+      (listed): boolean => listed.id === projectId,
+    );
+    if (project !== undefined && isFilesOnlyHomeProject(project))
+      return { workspaceId: projectId };
+    if (
+      project?.worktrees.some((listed): boolean => listed.id === worktreeId) !==
+      true
+    )
+      throw new FileReadRefusedError(
+        "This computer doesn't share this project or worktree.",
+      );
+    return { workspaceId: projectId, worktreeId };
+  }
+
+  private filesOnlyRootId(
+    worktreeId: string,
+    pageRootId: string | undefined,
+  ): string {
+    const ids = this.ports.filesOnlyRootIds;
+    const rootId =
+      pageRootId === undefined || ids === undefined
+        ? pageRootId
+        : ids.toComputer(worktreeId, pageRootId);
+    if (rootId === undefined)
+      throw new FileReadRefusedError(
+        'This file belongs to another computer or worktree. Select that computer or worktree to open it.',
+      );
+    return rootId;
+  }
+
+  private async filesOnlyCore(
+    operation: string,
+  ): Promise<NonNullable<IpcCanopyClientPorts['core']>> {
+    const core = this.ports.core;
+    if (core === undefined || !(await core.lists(operation, 1)))
+      throw new FileReadRefusedError(FILES_ONLY_UNSHARED);
+    return core;
+  }
+
+  private async filesOnlyRoots(
+    files: RemoteFilesOnlyFeature,
+    args: { projectId: string; worktreeId: string },
+  ): Promise<RemoteControlFileRoot[]> {
+    const scope = this.filesOnlyScope(files, args.projectId, args.worktreeId);
+    const core = await this.filesOnlyCore(ROOTS_LIST);
+    const answer = await core.call(
+      ROOTS_LIST,
+      1,
+      { scope },
+      { deadlineMs: DIRECTORY_DEADLINE_MS },
+    );
+    if (!answer.ok)
+      throw answer.error.code === ROOTS_NOT_FOUND
+        ? new FileReadRefusedError(answer.error.message)
+        : new Error(answer.error.message);
+    const { roots } = WorkerFilesystemRootsListResultSchema.parse(
+      answer.result,
+    );
+    return roots.map((root) => ({
+      workspaceLocalId: args.projectId,
+      worktreeLocalId: args.worktreeId,
+      fileRootLocalId:
+        this.ports.filesOnlyRootIds?.toPage(args.worktreeId, root.fileRootId) ??
+        root.fileRootId,
+      label: root.name,
+      rootKind: root.kind,
+      absolutePath: '',
+    }));
+  }
+
+  private async filesOnlyRead(
+    files: RemoteFilesOnlyFeature | undefined,
+    args: RemoteControlFileReadPayload,
+  ): Promise<RemoteControlFilePreview> {
+    const pageRootId = args.fileRootLocalId ?? args.repoId;
+    const fileRootId = this.filesOnlyRootId(args.worktreeId, pageRootId);
+    if (files === undefined) throw new Error(FILE_COMPUTER_NOT_CONNECTED);
+    const scope = this.filesOnlyScope(files, args.projectId, args.worktreeId);
+    const core = await this.filesOnlyCore(FILE_READ);
+    const answer = await core.call(
+      FILE_READ,
+      1,
+      {
+        scope,
+        fileRootId,
+        relativePath: args.relativePath,
+        maxBytes: WORKER_FILESYSTEM_FILE_READ_MAX_BYTES,
+      },
+      { deadlineMs: DIRECTORY_DEADLINE_MS },
+    );
+    if (!answer.ok) {
+      const { code, kind, message, retry } = answer.error;
+      const refused =
+        code !== FILE_CHANGED_DURING_READ &&
+        !UNFINISHED_CALLS.has(kind) &&
+        (retry?.kind ?? 'never') === 'never';
+      throw refused ? new FileReadRefusedError(message) : new Error(message);
+    }
+    const file = WorkerFilesystemFileReadResultSchema.parse(answer.result);
+    if (file.encoding !== 'utf8')
+      throw new Error('Binary files cannot be read.');
+    return {
+      workspaceLocalId: args.projectId,
+      worktreeLocalId: args.worktreeId,
+      fileRootLocalId: pageRootId ?? fileRootId,
+      path: args.relativePath,
+      content: file.content,
+      language: languageForPath(args.relativePath),
+      size: file.sizeBytes,
+      version: file.version,
+      truncated: file.truncated,
+      modifiedAt: file.modifiedAt,
+    };
+  }
+
   private async listDirectory(args: {
     projectId: string;
     worktreeId: string;
@@ -1034,15 +1108,29 @@ class PortableIpcCanopyClient implements CanopyClient {
     relativeDir: string;
   }): Promise<RemoteControlDirectoryListing> {
     const core = this.ports.core;
+    const files = this.ports.filesOnly?.();
     const { entries } =
-      core && (await core.lists(DIRECTORY_LIST, 1))
-        ? await this.coreDirectory(core, args)
-        : await this.channels.invoke(C.fileTreeDirectory, isFileTreeDirectory, {
-            projectId: args.projectId,
-            worktreeId: args.worktreeId,
-            repoId: args.repoId,
-            relativeDir: args.relativeDir,
-          });
+      files !== undefined
+        ? await this.coreDirectory(
+            await this.filesOnlyCore(DIRECTORY_LIST),
+            {
+              ...args,
+              repoId: this.filesOnlyRootId(args.worktreeId, args.repoId),
+            },
+            this.filesOnlyScope(files, args.projectId, args.worktreeId),
+          )
+        : core && (await core.lists(DIRECTORY_LIST, 1))
+          ? await this.coreDirectory(core, args)
+          : await this.channels.invoke(
+              C.fileTreeDirectory,
+              isFileTreeDirectory,
+              {
+                projectId: args.projectId,
+                worktreeId: args.worktreeId,
+                repoId: args.repoId,
+                relativeDir: args.relativeDir,
+              },
+            );
     return {
       workspaceLocalId: args.projectId,
       worktreeLocalId: args.worktreeId,
@@ -1056,7 +1144,6 @@ class PortableIpcCanopyClient implements CanopyClient {
     };
   }
 
-  /** `file-tree:mutate` with the store's re-read result shape. */
   private async mutateFile(
     args: {
       projectId: string;
@@ -1084,10 +1171,6 @@ class PortableIpcCanopyClient implements CanopyClient {
     }
   }
 
-  /**
-   * The `(projectId, worktreeId)` a chat-tab-settings persist routes to.
-   * Standalone (cowork) chats key their tabs file per Work Entry.
-   */
   private chatTabsRouting(
     args: CommandMap['chat.persistTabSettings']['args'],
   ): {
@@ -1102,8 +1185,6 @@ class PortableIpcCanopyClient implements CanopyClient {
     }
     let worktreeId = args.worktreeLocalId;
     if (args.scope === 'standalone' && !worktreeId) {
-      // Callers should carry a Work Entry id; without one, fall back to the
-      // active entry for this workspace, then to the LEGACY-only home id.
       const active = this.ports.standaloneChatActiveWork?.();
       worktreeId =
         active?.chatProjectId === projectId && active.workEntryId !== null
@@ -1118,7 +1199,6 @@ class PortableIpcCanopyClient implements CanopyClient {
     return { projectId, worktreeId };
   }
 
-  /** `chat:command`, requiring an applied (or already applied) outcome. */
   private async chatCommand(
     request: Record<string, unknown>,
     refusal: string,
@@ -1143,8 +1223,9 @@ class PortableIpcCanopyClient implements CanopyClient {
     | 'chat.checkFailedTurnRetry'
   > {
     const channels = this.channels;
+    const forward = forwarder(channels);
+    const forwardUnwrapped = unwrappedForwarder(channels);
     return {
-      // Cloud chats only (CAN-6111); a computer's composer lists its own rows.
       'catalog.invocables.list': (): Promise<never> =>
         Promise.reject(
           new UnsupportedOperationError(
@@ -1152,19 +1233,11 @@ class PortableIpcCanopyClient implements CanopyClient {
             'The slash inventory catalog is served for cloud chats only.',
           ),
         ),
-      'worktree.baseBranches': (args) =>
-        channels.invoke(
-          C.homeListBranchTargets,
-          recordReply<QueryMap['worktree.baseBranches']['result']>(),
-          args,
-        ),
-      'delegation.lifetimeStatus': (args) =>
-        channels.invoke(
-          C.managedDelegationLifetimeStatus,
-          recordReply<QueryMap['delegation.lifetimeStatus']['result']>(),
-          args,
-        ),
-      // Script action replies keep typed error codes, so no unwrapIpcError.
+      'worktree.baseBranches': forward(C.homeListBranchTargets, recordReply()),
+      'delegation.lifetimeStatus': forward(
+        C.managedDelegationLifetimeStatus,
+        recordReply(),
+      ),
       'scriptActions.list': (args) =>
         invokeScriptActions(
           channels,
@@ -1179,46 +1252,11 @@ class PortableIpcCanopyClient implements CanopyClient {
           args,
           isScriptActionsReceiptOrNull,
         ),
-      'repoRules.scan': (args) =>
-        unwrapIpcError(
-          channels.invoke(
-            C.repoRulesScan,
-            recordReply<QueryMap['repoRules.scan']['result']>(),
-            args,
-          ),
-        ),
-      'repoRules.status': (args) =>
-        unwrapIpcError(
-          channels.invoke(
-            C.repoRulesStatus,
-            recordReply<QueryMap['repoRules.status']['result']>(),
-            args,
-          ),
-        ),
-      'repoRules.check': (args) =>
-        unwrapIpcError(
-          channels.invoke(
-            C.repoRulesCheck,
-            recordReply<QueryMap['repoRules.check']['result']>(),
-            args,
-          ),
-        ),
-      'repoRules.preview': (args) =>
-        unwrapIpcError(
-          channels.invoke(
-            C.repoRulesPreview,
-            recordReply<QueryMap['repoRules.preview']['result']>(),
-            args,
-          ),
-        ),
-      'editorSetup.presence': (args) =>
-        unwrapIpcError(
-          channels.invoke(
-            C.editorSetupPresence,
-            recordReply<QueryMap['editorSetup.presence']['result']>(),
-            args,
-          ),
-        ),
+      'repoRules.scan': forwardUnwrapped(C.repoRulesScan),
+      'repoRules.status': forwardUnwrapped(C.repoRulesStatus),
+      'repoRules.check': forwardUnwrapped(C.repoRulesCheck),
+      'repoRules.preview': forwardUnwrapped(C.repoRulesPreview),
+      'editorSetup.presence': forwardUnwrapped(C.editorSetupPresence),
       'organization.inviteStatus': async (args) =>
         organizationReply(
           OrganizationInviteStatusSchema,
@@ -1229,24 +1267,19 @@ class PortableIpcCanopyClient implements CanopyClient {
           ),
         ),
       ...terminal.queries,
-      // CAN-7433: the host's clone jobs, without remote URLs or host paths.
       'cloneJobs.list': () => readCloneJobs(channels),
-      // CAN-7442: installed-item status, parsed strictly.
       ...createMarketplaceMutationQueries(channels),
-      // CAN-7433: no argument; `workspaceLocalId` only picks the host.
       'providerUsage.get': async () =>
         readProviderUsage(
           C.providerUsageLoad,
           await channels.invoke(C.providerUsageLoad, anyReply<unknown>()),
         ),
-      // CAN-7433: exactly `{ remoteUrl }`, the only form a browser may send.
       'orgProjects.findRepositoryOwner': ({ remoteUrl }) =>
         channels.invoke(
           C.orgProjectsFindRepositoryOwner,
           isOrgRepositoryOwnerLookup,
           { remoteUrl },
         ),
-      // Organization projects (CAN-2955): the host-owned catalog per context.
       'orgProjects.catalog': (args) => {
         const broadcast = this.orgProjectBroadcasts.get(
           serializeWorkspaceContext(args.context),
@@ -1284,45 +1317,39 @@ class PortableIpcCanopyClient implements CanopyClient {
           C.referencePreviewLinearScope,
           anyReply<QueryMap['referencePreview.linearScope']['result']>(),
         ),
-      'referencePreview.linearIssue': (args) =>
-        channels.invoke(
-          C.referencePreviewLinearIssue,
-          anyReply<QueryMap['referencePreview.linearIssue']['result']>(),
-          args,
-        ),
+      'referencePreview.linearIssue': forward(C.referencePreviewLinearIssue),
       'referencePreview.linearTeams': () =>
         channels.invoke(
           C.referencePreviewLinearTeams,
           anyReply<QueryMap['referencePreview.linearTeams']['result']>(),
         ),
+      'referencePreview.issue': forward(C.referencePreviewIssue),
+      'referencePreview.issueKeys': forward(C.referencePreviewIssueKeys),
       'referencePreview.githubScope': () =>
         channels.invoke(
           C.referencePreviewGitHubScope,
           anyReply<QueryMap['referencePreview.githubScope']['result']>(),
         ),
-      'referencePreview.githubOrigin': (args) =>
-        channels.invoke(
-          C.referencePreviewGitHubOrigin,
-          anyReply<QueryMap['referencePreview.githubOrigin']['result']>(),
-          args,
-        ),
-      'referencePreview.github': (args) =>
-        channels.invoke(
-          C.referencePreviewGitHub,
-          anyReply<QueryMap['referencePreview.github']['result']>(),
-          args,
-        ),
-      'session.snapshot': (args) =>
-        channels.invoke(
+      'referencePreview.githubOrigin': forward(C.referencePreviewGitHubOrigin),
+      'referencePreview.github': forward(C.referencePreviewGitHub),
+      'session.snapshot': async (args) => {
+        const view = await channels.invoke(
           C.desktopSessionSnapshot,
           recordReply<QueryMap['session.snapshot']['result']>(),
           args,
-        ),
-      'file.read': (args) =>
-        this.ports.scopedFiles?.(args.worktreeId)?.['file.read'](args) ??
-        this.readFilePreview(args),
-      // A projection over `worker.filesystem.link.resolve` in transcript mode
-      // (CAN-5038). An older host answers `null`.
+        );
+        return this.ports.hostOrigin?.snapshot(view) ?? view;
+      },
+      'file.read': (args) => {
+        const files = this.ports.filesOnly?.();
+        return files !== undefined ||
+          this.ports.filesOnlyRootIds?.isPageRoot(
+            args.fileRootLocalId ?? args.repoId,
+          )
+          ? this.filesOnlyRead(files, args)
+          : (this.ports.scopedFiles?.(args.worktreeId)?.['file.read'](args) ??
+              this.readFilePreview(args));
+      },
       'file.resolveLink': async (args) => {
         const scoped = this.ports.scopedFiles?.(args.worktreeId);
         if (scoped) return scoped['file.resolveLink'](args);
@@ -1348,12 +1375,17 @@ class PortableIpcCanopyClient implements CanopyClient {
           : null;
       },
       'diff.read': (args) => readFileDiff(channels, args),
-      'file.roots': (args) =>
-        this.ports.scopedFiles?.(args.worktreeId)?.['file.roots'](args) ??
-        this.listFileRoots({
-          projectId: args.projectId,
-          worktreeId: args.worktreeId,
-        }),
+      'file.roots': (args) => {
+        const files = this.ports.filesOnly?.();
+        if (files !== undefined) return this.filesOnlyRoots(files, args);
+        return (
+          this.ports.scopedFiles?.(args.worktreeId)?.['file.roots'](args) ??
+          this.listFileRoots({
+            projectId: args.projectId,
+            worktreeId: args.worktreeId,
+          })
+        );
+      },
       'file.index': async (args): Promise<RemoteControlFileIndex> => {
         try {
           const index = await channels.invoke(C.fileIndexGet, isFileIndex, {
@@ -1423,10 +1455,6 @@ class PortableIpcCanopyClient implements CanopyClient {
           anyReply<QueryMap['workspace.scripts.get']['result']>(),
           { workspaceId: args.workspaceId },
         ),
-      // The settings Portal's Orchestrator settings get serves; the desktop
-      // edits them in its own modal. Only the default Bot's: the channel
-      // takes no Bot, so a custom Bot's read would answer the Orchestrator's
-      // (CAN-7400).
       'appAdvisor.settings.get': (args) =>
         isDefaultBotTarget(args.botId)
           ? channels.invoke(C.appAdvisorSettingsView, isAppAdvisorSettings)
@@ -1436,22 +1464,17 @@ class PortableIpcCanopyClient implements CanopyClient {
                 OTHER_BOT_SETTINGS_UNAVAILABLE,
               ),
             ),
-      // Turn-level ratings (CAN-1521). The host merges server rows with
-      // pending outbox entries and resolves.
       'turnFeedback.list': (args) =>
         channels.invoke(
           C.turnFeedbackList,
           anyReply<QueryMap['turnFeedback.list']['result']>(),
           { clientChatId: args.clientChatId },
         ),
-      // Rejects when there is no real value, so the row shows a locked state.
       'account.installUpdateEmails.get': () =>
         channels.invoke(
           C.settingsLoadInstallUpdateEmailPreference,
           anyReply<QueryMap['account.installUpdateEmails.get']['result']>(),
         ),
-      // Resolves `{ available: false }` when the setting does not exist for
-      // the account; rejects on any other failure or a malformed reply.
       'account.artifactShareEmails.get': () =>
         channels.invoke(
           C.settingsLoadArtifactShareEmailPreference,
@@ -1465,12 +1488,7 @@ class PortableIpcCanopyClient implements CanopyClient {
             dismissed: await this.loadOnboardingTipDismissals(),
           }),
         ),
-      'claudeMods.get': (args) =>
-        channels.invoke(
-          C.claudeModsGet,
-          recordReply<QueryMap['claudeMods.get']['result']>(),
-          args,
-        ),
+      'claudeMods.get': forward(C.claudeModsGet, recordReply()),
       'suggestions.get': () =>
         this.loadNarrowPreference(
           C.preferencesLoadSuggestions,
@@ -1482,6 +1500,7 @@ class PortableIpcCanopyClient implements CanopyClient {
 
   private createCommandHandlers(
     terminal: TerminalHandlers,
+    workflowText: WorkflowText,
   ): Omit<
     CommandHandlers,
     | ShellCommandName
@@ -1492,6 +1511,8 @@ class PortableIpcCanopyClient implements CanopyClient {
     | 'chat.secretRequest.settle'
   > {
     const channels = this.channels;
+    const forward = forwarder(channels);
+    const forwardUnwrapped = unwrappedForwarder(channels);
     return {
       'delegation.extendLifetimeLimit': (args) =>
         channels.invoke(
@@ -1499,17 +1520,12 @@ class PortableIpcCanopyClient implements CanopyClient {
           recordReply<CommandMap['delegation.extendLifetimeLimit']['result']>(),
           args,
         ),
-      // A probing registry read: the host checks every provider, then pushes
-      // the fresh catalogs and provider availability itself. `recheck` marks
-      // it as Check again, which also re-reads the provider setup facts; an
-      // older host ignores it.
       'models.refresh': async () => {
         await channels.invoke(C.modelRegistryGet, anyReply<unknown>(), {
           probe: true,
           recheck: true,
         });
       },
-      // CAN-7433: exactly `{ provider }`; answers the fresh projection.
       'providerUsage.refresh': async ({ provider }) =>
         readProviderUsage(
           C.providerUsageRefresh,
@@ -1521,16 +1537,8 @@ class PortableIpcCanopyClient implements CanopyClient {
         channels.invokeVoid(C.cloneJobsCancel, jobId),
       'cloneJobs.dismiss': ({ jobId }) =>
         channels.invokeVoid(C.cloneJobsDismiss, jobId),
-      // CAN-7442: installed-item changes and plugin installs with no URL.
       ...createMarketplaceMutationCommands(channels),
-      'repoRules.apply': (args) =>
-        unwrapIpcError(
-          channels.invoke(
-            C.repoRulesApply,
-            recordReply<CommandMap['repoRules.apply']['result']>(),
-            args,
-          ),
-        ),
+      'repoRules.apply': forwardUnwrapped(C.repoRulesApply),
       'scriptActions.rescan': (args) =>
         invokeScriptActions(
           channels,
@@ -1566,40 +1574,13 @@ class PortableIpcCanopyClient implements CanopyClient {
           args,
           isScriptActionsSnapshot,
         ),
-      'sidebar.itemGroups.create': (args) =>
-        channels.invoke(
-          C.sidebarItemGroupsCreate,
-          anyReply<CommandMap['sidebar.itemGroups.create']['result']>(),
-          args,
-        ),
-      'sidebar.itemGroups.update': (args) =>
-        channels.invoke(
-          C.sidebarItemGroupsUpdate,
-          anyReply<CommandMap['sidebar.itemGroups.update']['result']>(),
-          args,
-        ),
-      'sidebar.itemGroups.ungroup': (args) =>
-        channels.invoke(
-          C.sidebarItemGroupsUngroup,
-          anyReply<CommandMap['sidebar.itemGroups.ungroup']['result']>(),
-          args,
-        ),
-      'sidebar.itemGroups.moveItem': (args) =>
-        channels.invoke(
-          C.sidebarItemGroupsMoveItem,
-          anyReply<CommandMap['sidebar.itemGroups.moveItem']['result']>(),
-          args,
-        ),
-      'sidebar.itemGroups.moveGroup': (args) =>
-        channels.invoke(
-          C.sidebarItemGroupsMoveGroup,
-          anyReply<CommandMap['sidebar.itemGroups.moveGroup']['result']>(),
-          args,
-        ),
+      'sidebar.itemGroups.create': forward(C.sidebarItemGroupsCreate),
+      'sidebar.itemGroups.update': forward(C.sidebarItemGroupsUpdate),
+      'sidebar.itemGroups.ungroup': forward(C.sidebarItemGroupsUngroup),
+      'sidebar.itemGroups.moveItem': forward(C.sidebarItemGroupsMoveItem),
+      'sidebar.itemGroups.moveGroup': forward(C.sidebarItemGroupsMoveGroup),
       ...terminal.commands,
       'orgProjects.setPreference': async (args) => {
-        // The preference belongs to the context the row was listed in: the
-        // context this window is looking at.
         await channels.invoke(
           C.orgProjectsSetPreference,
           isOrgProjectCatalogSnapshot,
@@ -1621,12 +1602,7 @@ class PortableIpcCanopyClient implements CanopyClient {
         }
         return result;
       },
-      'orgProjects.setupCancel': (args) =>
-        channels.invoke(
-          C.orgProjectsSetupCancel,
-          anyReply<CommandMap['orgProjects.setupCancel']['result']>(),
-          args,
-        ),
+      'orgProjects.setupCancel': forward(C.orgProjectsSetupCancel),
       'personalOrganization.upgrade': async (args) =>
         organizationReply(
           PersonalOrganizationPromotionOutcomeSchema,
@@ -1658,9 +1634,7 @@ class PortableIpcCanopyClient implements CanopyClient {
           context: args.context,
           expectedRevision: args.expectedRevision,
         }),
-      // The local desktop has no relayed portal session to end.
       'session.end': () => Promise.resolve(),
-      // One scoped, revisioned command; the adapter never merges snapshots.
       'chat.persistTabSettings': async (args) => {
         const { projectId, worktreeId } = this.chatTabsRouting(args);
         const result = await channels.invoke(
@@ -1680,8 +1654,6 @@ class PortableIpcCanopyClient implements CanopyClient {
                 modelConfig: {
                   thinkingLevel: args.settings.thinkingLevel,
                 },
-                // The store never holds the host's waiting plan, so sending
-                // its absence would clear that plan (CAN-8981).
                 ...(args.settings.pendingPlanExit
                   ? { pendingPlanExit: args.settings.pendingPlanExit }
                   : {}),
@@ -1820,8 +1792,6 @@ class PortableIpcCanopyClient implements CanopyClient {
             kind: 'delete',
           }),
         ),
-      // Write through `file:save-content` (which owns containment and
-      // conflict checks) and shape the stat into the re-read preview.
       'file.save': async (args) => {
         const scoped = this.ports.scopedFiles?.(args.worktreeId);
         if (scoped) return scoped['file.save'](args);
@@ -1843,8 +1813,6 @@ class PortableIpcCanopyClient implements CanopyClient {
               : {}),
           });
         } catch (error) {
-          // Restore the typed stale-version refusal so the store can
-          // recover; keep transport details out of every other error.
           if (extractIpcErrorName(error) === 'FileSaveConflictError') {
             throw new FileSaveConflictError(extractIpcErrorMessage(error));
           }
@@ -1863,8 +1831,6 @@ class PortableIpcCanopyClient implements CanopyClient {
           modifiedAt: new Date(response.modifiedAtMs).toISOString(),
         };
       },
-      // The same load → update → save round trip the desktop projects store
-      // uses; unknown section ids are dropped, never persisted.
       'activity.setSectionOrder': async (args) => {
         const order = args.order.filter(isActivitySectionId);
         const file = await this.loadProjects();
@@ -1897,7 +1863,6 @@ class PortableIpcCanopyClient implements CanopyClient {
           { remoteUrl: args.remoteUrl, destinationDir },
         );
         await this.invalidateSessionSnapshot();
-        // The guard checked only `id`; read the optional field as wire data.
         const operationId: unknown = workspace.scriptActionsOperationId;
         return {
           status: 'completed',
@@ -1915,8 +1880,6 @@ class PortableIpcCanopyClient implements CanopyClient {
         });
         await this.invalidateSessionSnapshot();
       },
-      // A code project's deletion retention (CAN-7438). Only the two fields
-      // are sent, so the host leaves auto-archive settings unchanged.
       'workspace.setArchiveRetention': async (args) => {
         try {
           await channels.invokeVoid(C.workspaceSetArchiveRetention, {
@@ -1940,7 +1903,6 @@ class PortableIpcCanopyClient implements CanopyClient {
             "This desktop can't discard pending archive recovery.",
           );
         const item = await this.loadWorkspace(args.workspaceId);
-        // CAN-5337: the interrupted deletion the person confirmed superseding.
         const pendingRecovery = args.discardPendingRecovery
           ? { discardPendingRecovery: args.discardPendingRecovery }
           : {};
@@ -1950,22 +1912,28 @@ class PortableIpcCanopyClient implements CanopyClient {
                 supersedeInterruptedDeletion: args.supersedeInterruptedDeletion,
               }
             : {};
-        const remove = (): Promise<void> =>
+        const request = (): Promise<void> =>
           item.type === 'single-repo'
             ? channels.invokeVoid(C.projectDelete, {
                 projectId: args.workspaceId,
                 ...superseded,
                 ...pendingRecovery,
               })
-            : // Multi-repo and cowork workspaces share the workspace deletion path.
-              channels.invokeVoid(C.workspaceDelete, {
+            : channels.invokeVoid(C.workspaceDelete, {
                 workspaceId: args.workspaceId,
                 ...superseded,
                 ...pendingRecovery,
+                ...(args.confirmedRepositories && {
+                  confirmedRepositories: args.confirmedRepositories,
+                }),
               });
-        // A CAN-7439 to CAN-7443 computer refuses a browser's
-        // `discardPendingRecovery` (CAN-7444). Other deletions keep their
-        // current errors.
+        const remove = (): Promise<void> =>
+          request().catch((error: unknown) => {
+            const refusal = projectDeletionRefusalMessage(error);
+            if (refusal !== undefined && error instanceof Error)
+              error.message = refusal;
+            throw error;
+          });
         if (args.discardPendingRecovery)
           await onOutdatedHost(PROJECT_DELETION_DISCARD_HOST_OUTDATED, remove);
         else await remove();
@@ -1987,7 +1955,6 @@ class PortableIpcCanopyClient implements CanopyClient {
           ),
         ),
       'worktree.recovery.list': async (args) => {
-        // Read only (CAN-7439): the list needs no action capability.
         if (this.capabilities.worktreeRecoveryReads !== true)
           throw new UnsupportedOperationError(
             'worktree.recovery.list',
@@ -2003,11 +1970,6 @@ class PortableIpcCanopyClient implements CanopyClient {
             args,
           );
         } catch (error) {
-          // A computer from before CAN-7439 refuses the channel to direct
-          // controllers; report it as unsupported, not as a failed check.
-          // The unscoped coded check is deliberate: this catch wraps only the
-          // list channel's own invoke, so any channel-unavailable code here
-          // is that refusal, and the panel hides rather than reports it.
           if (
             isChannelUnavailableRejection(error, C.worktreeRecoveryList) ||
             isChannelUnavailable(error)
@@ -2025,7 +1987,6 @@ class PortableIpcCanopyClient implements CanopyClient {
             'worktree.recovery.resolve',
             'Archive recovery is unavailable on this target.',
           );
-        // A CAN-7439 to CAN-7443 computer refuses the channel (CAN-7444).
         return onOutdatedHost(
           WORKTREE_RECOVERY_HOST_OUTDATED,
           () =>
@@ -2083,8 +2044,6 @@ class PortableIpcCanopyClient implements CanopyClient {
           C.worktreeRecoverySetAside,
         );
       },
-      // A CAN-7439 to CAN-7443 computer also refuses a browser's `recovery`
-      // here, with the same code, so the same update message covers it.
       'worktree.discard.describe': (args) =>
         onOutdatedHost(WORKTREE_DISCARD_HOST_OUTDATED, () =>
           channels.invoke(
@@ -2093,11 +2052,6 @@ class PortableIpcCanopyClient implements CanopyClient {
             {
               projectId: args.workspaceId,
               worktreeId: args.worktreeId,
-              // CAN-7443: `recovery` only where worktree recovery has
-              // settled, read per call. Elsewhere the computer answers the
-              // plain description, as an older host that ignores the field
-              // does, and a browser controller is refused the key outright,
-              // so it is omitted rather than sent as `undefined`.
               ...(args.recovery && this.capabilities.worktreeRecovery === true
                 ? { recovery: args.recovery }
                 : {}),
@@ -2146,10 +2100,10 @@ class PortableIpcCanopyClient implements CanopyClient {
         if (item.type === 'cowork') {
           throw new Error('Cannot create a worktree in a cowork project.');
         }
-        const existingWorktreeIds =
-          args.existingWorktreeIds ??
-          presentValues(item.worktrees ?? [], hostWorktreeRowName);
-        const base = {
+        const request = {
+          ...(args.existingWorktreeIds === undefined
+            ? {}
+            : { existingWorktreeIds: args.existingWorktreeIds }),
           ...(args.baseBranch === undefined
             ? {}
             : { baseBranch: args.baseBranch }),
@@ -2162,17 +2116,11 @@ class PortableIpcCanopyClient implements CanopyClient {
             ? await channels.invoke(
                 C.workspaceCreateWorktree,
                 isCreatedWorktree,
-                {
-                  workspaceId: args.workspaceId,
-                  existingWorktreeIds,
-                  ...base,
-                },
+                { workspaceId: args.workspaceId, ...request },
               )
             : await channels.invoke(C.worktreeCreate, isCreatedWorktree, {
                 projectId: args.workspaceId,
-                repoPath: item.repoPath,
-                existingWorktreeIds,
-                ...base,
+                ...request,
               });
         if (created.needsRepair === true) {
           throw new Error('The new worktree requires project repair.');
@@ -2186,9 +2134,6 @@ class PortableIpcCanopyClient implements CanopyClient {
               destinationWorktreeId: created.id,
             });
           } catch (error: unknown) {
-            // Creation already committed. Report it completed so a retry
-            // cannot create a duplicate; the destination keeps its normal
-            // empty-tab fallback.
             this.log(
               'Failed to carry open tabs to portal-created branched worktree',
               error,
@@ -2235,25 +2180,15 @@ class PortableIpcCanopyClient implements CanopyClient {
         if (args.recovery) {
           if (this.capabilities.worktreeRecovery !== true)
             return { status: 'transport-failed' };
-          // Only the round trip settles as transport-failed. A reply that
-          // breaks its contract is reported apart (CAN-7116); a malformed
-          // answer to a sent archive stays unconfirmed, as it may have run.
           let channel: RemoteIpcChannel;
           let answer: unknown;
           try {
             const item = await this.loadWorkspace(args.workspaceId);
             if (item.type === 'cowork' || !args.recovery.expectedCreatedAt)
               return { status: 'transport-failed' };
-            const worktrees = item.worktrees ?? [];
-            const remainingWorktreeOrder = presentValues(
-              worktrees,
-              hostWorktreeRowId,
-            ).filter((id) => id !== args.worktreeId);
             const request = {
               worktreeId: args.worktreeId,
               expectedCreatedAt: args.recovery.expectedCreatedAt,
-              remainingWorktreeOrder,
-              expectedRemainingWorktreeOrder: remainingWorktreeOrder,
               lockAfterArchive: args.recovery.intent === 'archive',
               typedRefusal: true,
               ...(args.expectedBranchName !== undefined
@@ -2300,23 +2235,16 @@ class PortableIpcCanopyClient implements CanopyClient {
         if (item.type === 'cowork') {
           throw new Error('Cannot archive a worktree in a cowork project.');
         }
-        const worktrees = item.worktrees ?? [];
-        const target = worktrees.find(
+        const target = item.worktrees?.find(
           (worktree) => hostWorktreeRowId(worktree) === args.worktreeId,
         );
         if (!target) {
           throw new Error('Worktree to archive was not found.');
         }
-        const remainingWorktreeOrder = presentValues(
-          worktrees,
-          hostWorktreeRowId,
-        ).filter((id) => id !== args.worktreeId);
-        const requestOrder = {
+        const removal = {
           ...(args.mode !== undefined
             ? { lockAfterArchive: args.mode === 'archive' }
             : {}),
-          remainingWorktreeOrder,
-          expectedRemainingWorktreeOrder: remainingWorktreeOrder,
           ...(args.mode !== undefined && args.mode !== 'delete'
             ? { lockAfterArchive: true }
             : {}),
@@ -2337,7 +2265,7 @@ class PortableIpcCanopyClient implements CanopyClient {
             {
               workspaceId: args.workspaceId,
               worktreeId: args.worktreeId,
-              ...requestOrder,
+              ...removal,
             },
           );
         } else {
@@ -2348,7 +2276,7 @@ class PortableIpcCanopyClient implements CanopyClient {
               projectId: args.workspaceId,
               worktreeId: args.worktreeId,
               repoPath: item.repoPath,
-              ...requestOrder,
+              ...removal,
             },
           );
         }
@@ -2367,11 +2295,6 @@ class PortableIpcCanopyClient implements CanopyClient {
         await channels.invokeVoid(C.workspaceMergeScripts, args);
         await this.invalidateSessionSnapshot();
       },
-      // Saved as Portal's Orchestrator settings save applies the patch; an
-      // invalid patch is refused by the computer before anything is written.
-      // Refused for a custom Bot before the transport, as the read: the
-      // patch would write the Orchestrator's settings. The Bot never goes on
-      // the wire.
       'appAdvisor.settings.save': async ({ botId, ...patch }) => {
         if (!isDefaultBotTarget(botId)) {
           throw new UnsupportedOperationError(
@@ -2393,9 +2316,6 @@ class PortableIpcCanopyClient implements CanopyClient {
           ? saved.instructionsRevision
           : undefined;
       },
-      // Scripts and hooks map onto the run/stop channels. The invoke settles
-      // when the run completes; status still streams on the script and hook
-      // event channels.
       'script.run': async (args) => {
         await channels.invokeVoid(C.scriptRun, toScriptRunRequest(args));
       },
@@ -2416,8 +2336,6 @@ class PortableIpcCanopyClient implements CanopyClient {
           hookKey: args.hookKey,
         });
       },
-      // Mirror of the main-process portal `runPipeline` flow: resolve the
-      // worktree cwd, discover the project pipeline by id, load it, execute.
       'pipeline.run': async (args) => {
         const { projectId, worktreeId } = args;
         if (!projectId || !worktreeId) {
@@ -2426,8 +2344,6 @@ class PortableIpcCanopyClient implements CanopyClient {
           );
         }
         if (args.cwd) {
-          // The host resolves a relative cwd with containment checks; this
-          // adapter cannot, so explicit overrides are refused.
           throw new UnsupportedOperationError(
             'pipeline.run',
             'pipeline.run with an explicit cwd is not supported by the desktop adapter.',
@@ -2437,8 +2353,6 @@ class PortableIpcCanopyClient implements CanopyClient {
           projectId,
           worktreeId,
         });
-        // A run chosen against another worktree's copy finds the workflow
-        // there; main reads, checks and runs that copy (CAN-7513).
         const definitionCwd =
           args.definitionWorktreeId === undefined
             ? cwd
@@ -2469,6 +2383,20 @@ class PortableIpcCanopyClient implements CanopyClient {
           throw new Error(detail.error ?? 'Unable to load pipeline.');
         }
         const modelConfig = toAgentModelConfig(args);
+        const taskText = args.eventData?.task_ready?.task_text;
+        const eventData =
+          taskText === undefined
+            ? args.eventData
+            : {
+                ...args.eventData,
+                task_ready: {
+                  task_text: workflowText(
+                    taskText,
+                    args.fileReferences ?? [],
+                    cwd,
+                  ),
+                },
+              };
         const result = await channels.invoke(
           C.pipelinesExecute,
           isIpcResult<unknown>(),
@@ -2485,17 +2413,17 @@ class PortableIpcCanopyClient implements CanopyClient {
               ? { inputs: args.inputs }
               : {}),
             ...(modelConfig ? { modelConfig } : {}),
-            // Main refuses the run when the file it loads is not the
-            // revision the run was chosen against (CAN-7513).
             ...(args.expectedRevision !== undefined
               ? { expectedRevision: args.expectedRevision }
               : {}),
             ...(args.definitionWorktreeId !== undefined
               ? { definitionWorktreeId: args.definitionWorktreeId }
               : {}),
-            // The run location (CAN-6187): main starts a targeted run
-            // elsewhere or refuses it, never runs it here.
             ...(args.targetId !== undefined ? { targetId: args.targetId } : {}),
+            ...(args.eventName !== undefined
+              ? { eventName: args.eventName }
+              : {}),
+            ...(eventData !== undefined ? { eventData } : {}),
           },
         );
         if (!result.success) {
@@ -2516,8 +2444,6 @@ class PortableIpcCanopyClient implements CanopyClient {
           );
         }
       },
-      // PR git actions: commit_and_push, push and pull map onto the GitHub
-      // channels; create and update_base_branch have no faithful channel.
       'pr.action': async (args) => {
         const projectId = args.workspaceLocalId;
         const worktreeId = args.worktreeLocalId;
@@ -2538,8 +2464,6 @@ class PortableIpcCanopyClient implements CanopyClient {
               {
                 projectId,
                 worktreeId,
-                // Pin the caller's message to every targeted repo so the host
-                // uses it verbatim instead of generating one per repo.
                 messages: selected.map((repo) => ({
                   repoId: repo.repoId,
                   repoName: repo.repoName,
@@ -2548,8 +2472,6 @@ class PortableIpcCanopyClient implements CanopyClient {
                 ...(args.repoIds?.length ? { repoIds: args.repoIds } : {}),
               },
             );
-            // Per-repo failures arrive in the reply; the Portal service is
-            // fail-fast, so a partial failure rejects here too.
             const failed = response.failedRepos.map(
               (repo) => `${repo.repoName}: ${repo.error}`,
             );
@@ -2574,8 +2496,6 @@ class PortableIpcCanopyClient implements CanopyClient {
           }
           case 'push': {
             if (args.repoIds?.length) {
-              // `PushOnlyRequest` has no repo scoping; refusing beats
-              // silently pushing every repo in the worktree.
               throw new UnsupportedOperationError(
                 'pr.action',
                 'pr.action push with repo scoping is not supported by the desktop adapter.',
@@ -2594,26 +2514,30 @@ class PortableIpcCanopyClient implements CanopyClient {
                 'pr.action pull with repo scoping is not supported by the desktop adapter.',
               );
             }
-            await channels.invokeVoid(C.githubPull, { projectId, worktreeId });
+            const pulled = await channels.invoke(
+              C.githubPull,
+              isCommitAndPush,
+              { projectId, worktreeId },
+            );
+            if (pulled.failedRepos.length > 0)
+              throw new Error(
+                `pull did not complete for all repos: failed repos — ${pulled.failedRepos
+                  .map((repo) => `${repo.repoName}: ${repo.error}`)
+                  .join('; ')}`,
+              );
             return;
           }
           case 'create':
-            // The host's createPr generates its own title and body and does
-            // not accept the explicit ones the Portal contract requires.
             throw new UnsupportedOperationError(
               'pr.action',
               'pr.action create is not yet bridged on desktop; the desktop createPr IPC does not accept an explicit title/body.',
             );
           case 'update_base_branch':
-            // Needs a PR number the payload lacks and no channel resolves.
             throw new UnsupportedOperationError(
               'pr.action',
               'pr.action update_base_branch is not yet bridged on desktop; resolving the PR number requires a PR-status query IPC.',
             );
           default:
-            // Worktree PR actions (get_actions, create_auto, merge), cloud
-            // commit and cancel: no desktop channel honors these payloads.
-            // The renderer adapter used to resolve them without effect.
             throw new UnsupportedOperationError(
               'pr.action',
               `pr.action ${args.action} is not available over this connection.`,
@@ -2651,16 +2575,12 @@ class PortableIpcCanopyClient implements CanopyClient {
           C.settingsStarSourceRepository,
           anyReply<CommandMap['sourceRepository.star']['result']>(),
         ),
-      // Turn-level thumbs (CAN-1521). Both host handlers resolve: an
-      // unreachable cloud queues the rating in the local outbox.
       'turnFeedback.rate': async (args) => {
         const response = await channels.invoke(
           C.turnFeedbackRate,
           recordReply<WireTurnFeedbackRated>(),
           {
             clientUserMessageId: args.clientUserMessageId,
-            // Required, never defaulted: the host rejects an empty id, so a
-            // substitute would silently discard the rating.
             clientChatId: args.clientChatId,
             rating: args.rating,
             ...(args.provider ? { provider: args.provider } : {}),
@@ -2697,38 +2617,16 @@ class PortableIpcCanopyClient implements CanopyClient {
           isArtifactShareEmailPreferenceReply,
           { enabled: args.enabled },
         ),
-      // The host applies the update to the latest stored record inside its
-      // serialized preferences write, so a dismissal is never dropped.
-      'onboardingTips.update': (update) =>
-        channels.invoke(
-          C.preferencesUpdateOnboardingTips,
-          anyReply<CommandMap['onboardingTips.update']['result']>(),
-          update,
-        ),
-      'claudeMods.surfaceCommand': (args) =>
-        channels.invoke(
-          C.claudeModSurfaceCommand,
-          anyReply<CommandMap['claudeMods.surfaceCommand']['result']>(),
-          args,
-        ),
-      'claudeMods.update': (args) =>
-        channels.invoke(
-          C.claudeModsUpdate,
-          anyReply<CommandMap['claudeMods.update']['result']>(),
-          args,
-        ),
-      // The host stamps the time inside the serialized preferences write.
-      'suggestions.update': (update) =>
-        channels.invoke(
-          C.preferencesUpdateSuggestions,
-          anyReply<CommandMap['suggestions.update']['result']>(),
-          update,
-        ),
+      'onboardingTips.update': forward(C.preferencesUpdateOnboardingTips),
+      'claudeMods.surfaceCommand': forward(C.claudeModSurfaceCommand),
+      'claudeMods.update': forward(C.claudeModsUpdate),
+      'suggestions.update': forward(C.preferencesUpdateSuggestions),
     };
   }
 
   private createSubscribeHandlers(
     terminal: TerminalHandlers,
+    offered: CanopyCapabilities,
   ): Omit<
     SubscribeHandlers,
     | 'appAdvisor.changed'
@@ -2840,8 +2738,6 @@ class PortableIpcCanopyClient implements CanopyClient {
             handler({ ...context, occurredAt: this.now() });
           },
         ),
-      // The local desktop's link is always active: emit once and hand back a
-      // no-op unsubscribe. Remote transports supply their own status.
       'connection.status': (handler) => {
         if (this.ports.subscribeConnectionStatus) {
           return this.ports.subscribeConnectionStatus(handler);
@@ -2854,7 +2750,7 @@ class PortableIpcCanopyClient implements CanopyClient {
           handler({ occurredAt: this.now() });
         }),
       'onboardingTips.changed': (handler) =>
-        this.capabilities.onboardingTips === true
+        offered.onboardingTips === true
           ? channels.listen(C.preferencesChanged, anyPayload, () => {
               handler({ occurredAt: this.now() });
             })
@@ -2889,6 +2785,10 @@ class PortableIpcCanopyClient implements CanopyClient {
     name: K,
     args: CommandMap[K]['args'],
   ): Promise<CommandMap[K]['result']> {
+    if (this.ports.filesOnly?.() !== undefined)
+      return Promise.reject(
+        new UnsupportedOperationError(name, 'This computer shares files only.'),
+      );
     return this.commandHandlers[name](args);
   }
 
@@ -2897,11 +2797,18 @@ class PortableIpcCanopyClient implements CanopyClient {
     handler: (event: DomainEventMap[K]) => void,
     filter?: SubscriptionFilter,
   ): Unsubscribe {
-    return this.subscribeHandlers[name](handler, filter);
+    const admits = this.ports.hostOrigin?.admitsEvent;
+    return this.subscribeHandlers[name](
+      admits === undefined
+        ? handler
+        : (event: DomainEventMap[K]): void => {
+            if (admits(event)) handler(event);
+          },
+      filter,
+    );
   }
 }
 
-/** The host's clone jobs; a reply that is not a list rejects. */
 async function readCloneJobs(
   channels: ChannelClient,
 ): Promise<QueryMap['cloneJobs.list']['result']> {
@@ -2912,7 +2819,6 @@ async function readCloneJobs(
   return jobs;
 }
 
-/** A quota projection reply; an invalid one rejects. */
 function readProviderUsage(
   channel: RemoteIpcChannel,
   value: unknown,
@@ -2922,14 +2828,13 @@ function readProviderUsage(
   return projection;
 }
 
-/**
- * A `CanopyClient` over `transport`, with host services from `ports`. The
- * transport must not replay an invoke after a disconnect (see
- * `RemoteIpcTransport`); this adapter never retries a call either.
- */
 export function createIpcCanopyClient(
   transport: RemoteIpcTransport,
   ports: IpcCanopyClientPorts,
 ): CanopyClient {
-  return new PortableIpcCanopyClient(transport, ports);
+  return new PortableIpcCanopyClient(
+    transport,
+    withFilesOnlyLimits(ports),
+    ports.capabilities,
+  );
 }

@@ -10,7 +10,11 @@ import {
   type WorktreeDirectAction,
   type WorktreeRowPrStatus,
 } from '@canopy/ui-shared/components';
-import { ArchiveBoxIcon, PinIcon } from '@canopy/ui-shared/icons/AppIcons';
+import {
+  ArchiveBoxIcon,
+  PinFilledIcon,
+  PinIcon,
+} from '@canopy/ui-shared/icons/AppIcons';
 import { BotCreatorMark } from '@canopy/ui-shared/components/bots';
 import type { BotGlyph } from '@canopy/protocol/bot-glyph';
 import type { WorkEntryAutoDeleteRowState } from '@canopy/protocol';
@@ -46,11 +50,6 @@ const BOTS: Readonly<Record<'none' | 'robot' | 'box', BotGlyph | null>> = {
 
 const STATUSES = ['idle', 'spinner', 'unread'] as const;
 const ARCHIVES = ['none', 'archive', 'archive + dot'] as const;
-const AGES: readonly { readonly label: string; readonly ms: number }[] = [
-  { label: '1m', ms: 60 * 1000 },
-  { label: '13h', ms: 13 * 60 * 60 * 1000 },
-  { label: '1d', ms: 26 * 60 * 60 * 1000 },
-];
 
 const AUTO_DELETE: Readonly<
   Record<'archive' | 'archive + dot', WorkEntryAutoDeleteRowState>
@@ -63,7 +62,6 @@ const AUTO_DELETE: Readonly<
   },
 };
 
-/** Every pull request state the row draws, with no PR first. */
 const PR_STATES: readonly {
   readonly key: string;
   readonly status: WorktreeRowPrStatus | undefined;
@@ -112,15 +110,10 @@ interface Combination {
   readonly status: (typeof STATUSES)[number];
   readonly pr: (typeof PR_STATES)[number];
   readonly archive: (typeof ARCHIVES)[number];
-  readonly age: (typeof AGES)[number];
   readonly diff: boolean;
+  readonly pinned: boolean;
 }
 
-/**
- * Every title, Bot badge, pull request state and archive badge combination.
- * The live status, age and line changes cycle through them, so each status
- * meets each PR state and each PR state shows with and without line changes.
- */
 const COMBINATIONS: readonly Combination[] = (() => {
   const all: Combination[] = [];
   for (const [titleIndex, title] of (['short', 'long'] as const).entries()) {
@@ -131,9 +124,8 @@ const COMBINATIONS: readonly Combination[] = (() => {
         for (const [archiveIndex, archive] of ARCHIVES.entries()) {
           const status =
             STATUSES[(titleIndex + botIndex + prIndex) % STATUSES.length];
-          const age = AGES[all.length % AGES.length];
           const diff = (archiveIndex + prIndex + botIndex) % 2 === 0;
-          const merged = pr.status?.state === 'merged';
+          const pinned = (archiveIndex + prIndex + titleIndex) % 3 === 0;
           all.push({
             id: `${title}-${bot}-${prIndex}-${archiveIndex}`,
             label: [
@@ -142,16 +134,16 @@ const COMBINATIONS: readonly Combination[] = (() => {
               status,
               pr.key,
               archive,
-              merged ? 'time hidden' : age.label,
               diff ? '+/−' : 'no diff',
+              pinned ? 'pinned' : 'not pinned',
             ].join(' · '),
             title,
             bot,
             status,
             pr,
             archive,
-            age,
             diff,
+            pinned,
           });
         }
       }
@@ -159,8 +151,6 @@ const COMBINATIONS: readonly Combination[] = (() => {
   }
   return all;
 })();
-
-const NOW = Date.now();
 
 function rowActions(combination: Combination): {
   node: JSX.Element;
@@ -172,7 +162,7 @@ function rowActions(combination: Combination): {
       label: TITLES[combination.title],
       branch: `lab/${combination.id}`,
       hidden: false,
-      pinned: false,
+      pinned: combination.pinned,
       done: false,
       launchAvailable: false,
       launchRunning: false,
@@ -191,14 +181,11 @@ function rowActions(combination: Combination): {
     },
     MENU_CALLBACKS,
   );
-  // The compact sidebar's hover buttons: Pin and Archive, with the More
-  // trigger hidden on a fine pointer (SidebarSurface,
-  // `compactWorktreeHoverActions`).
   const hoverActions: readonly WorktreeDirectAction[] = [
     {
       key: 'pin',
-      icon: PinIcon,
-      label: 'Pin',
+      icon: combination.pinned ? PinFilledIcon : PinIcon,
+      label: combination.pinned ? 'Unpin' : 'Pin',
       onSelect: noop,
       tone: 'neutral',
       visibility: 'fine-pointer',
@@ -259,7 +246,6 @@ function CombinationRow({
           uiStatus={combination.status === 'spinner' ? 'working' : 'idle'}
           isStreaming={combination.status === 'spinner'}
           hasUnread={combination.status === 'unread'}
-          lastActivityAt={NOW - combination.age.ms}
           {...(combination.pr.status === undefined
             ? {}
             : { lastKnownPrStatus: combination.pr.status })}
@@ -289,6 +275,8 @@ function CombinationRow({
                   />
                 ),
               })}
+          pinnedToTop={combination.pinned}
+          archiveAfterPin
           actionChipSlot={actions.node}
           actionChipButtonCount={actions.buttonCount}
           dataTestId={`lab-trailing-row-${width}-${combination.id}`}
@@ -303,17 +291,12 @@ const WIDTHS = [
   { key: 'wide', className: 'w-90' },
 ] as const;
 
-/**
- * The worktree row's trailing cluster in every combination, at a narrow and
- * a wide sidebar width side by side. Click a row to select it; hover one to
- * reveal its actions.
- */
 export function WorktreeRowTrailingSpecimen(): JSX.Element {
   const [selected, setSelected] = useState<string | null>(null);
   return (
     <SpecimenPanel
       title="Trailing cluster"
-      hint="Compact rows: short and long titles; no Bot, robot or box Bot; no PR or each pull request state; no archive badge, archive, or archive waiting on an answer. Idle, working and unread, ages 1m, 13h and 1d, and line changes cycle through them; merged rows hide their age. Click to select, hover to reveal actions."
+      hint="Compact rows: short and long titles; no Bot, robot or box Bot; no PR or each pull request state; no archive badge, archive, or archive waiting on an answer. Idle, working and unread states, pins and line changes cycle through them. Click to select, hover to reveal actions."
     >
       <div className="flex flex-col gap-3">
         {COMBINATIONS.map((combination) => (

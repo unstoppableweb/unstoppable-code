@@ -33,11 +33,6 @@ function personalizationPreferences(
   };
 }
 
-/**
- * Settings › Personalization (section `instructions`): the instructions
- * every chat and workflow run starts with, and the suggestions the app
- * offers. What it remembers is on Memory.
- */
 export function InstructionsTab(): JSX.Element {
   const [prefs, setPrefs] = useState<PersonalizationPreferences | null>(null);
 
@@ -58,15 +53,12 @@ export function InstructionsTab(): JSX.Element {
   }, []);
 
   function saveInstructions(next: GlobalInstructionsConfig): void {
-    // Saved whole on every change, as typed; running sessions keep the
-    // instructions they started with.
     setPrefs((current) =>
       current ? { ...current, globalInstructions: next } : current,
     );
     void window.api
       .savePreferences({ globalInstructions: next })
       .catch((error: unknown) => {
-        // The text stays on screen; the next change saves it again.
         reportClientAppError(error);
       });
   }
@@ -92,8 +84,6 @@ export function InstructionsTab(): JSX.Element {
         dataTestId="settings-global-instructions"
       >
         {prefs ? (
-          // Blocked from session replay: the instruction text and scoped
-          // rules. The section heading above stays recorded.
           <SettingsGroup blockFromReplay>
             <GlobalInstructionsRows
               config={prefs.globalInstructions}
@@ -111,7 +101,7 @@ export function InstructionsTab(): JSX.Element {
           <SettingsRow
             label={NEXT_PROMPT_LABEL}
             htmlFor={NEXT_PROMPT_SWITCH_ID}
-            description="After a Claude or Codex turn, the empty composer shows a likely next message."
+            description="After a turn, the empty composer shows a likely next message."
             control={
               <ToggleSwitch
                 id={NEXT_PROMPT_SWITCH_ID}

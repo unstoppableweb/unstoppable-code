@@ -15,20 +15,20 @@ engine.
 
 ## References
 
-- [choosing-a-display.md](references/choosing-a-display.md) — the display
+- [choosing-a-display.md](skills/visualize/references/choosing-a-display.md) — the display
   that fits each kind of data, with a default and advanced options.
-- [theme.md](references/theme.md) — the theme variables, how to color data
+- [theme.md](skills/visualize/references/theme.md) — the theme variables, how to color data
   with them, and the theme kit for canvas libraries.
-- [libraries.md](references/libraries.md) — charting, diagram, and table
+- [libraries.md](skills/visualize/references/libraries.md) — charting, diagram, and table
   libraries that load from the allowed CDNs, pinned with integrity hashes.
-- [platform.md](references/platform.md) — what the frame allows and blocks,
+- [platform.md](skills/visualize/references/platform.md) — what the frame allows and blocks,
   sizing, timing, images, and how to read a preview.
-- [recipes.md](references/recipes.md) — an index of the example documents.
+- [recipes.md](skills/visualize/references/recipes.md) — an index of the example documents.
 
 ## Assets
 
-- [starter.html](assets/starter.html) — an empty visual with the theme kit.
-- [recipes/](assets/recipes/) — complete example documents to adapt.
+- [starter.html](skills/visualize/assets/starter.html) — an empty visual with the theme kit.
+- [recipes/](skills/visualize/assets/recipes/) — complete example documents to adapt.
 
 ## Runtime dependencies
 

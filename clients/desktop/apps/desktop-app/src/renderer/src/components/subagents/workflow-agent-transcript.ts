@@ -15,7 +15,6 @@ function textFromMessage(message: DisplayMessage): string {
     .join('\n');
 }
 
-/** Builds the conversation bubbles for one workflow-agent chat panel. */
 export function buildWorkflowAgentTranscriptItems({
   node,
   lines,

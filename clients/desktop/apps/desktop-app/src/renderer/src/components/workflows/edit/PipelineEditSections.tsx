@@ -19,7 +19,7 @@ import {
 import type { WorkflowHistoryView } from '@canopy/protocol/pipelines';
 import { isBotProjectId } from '@canopy/protocol/chat-targets';
 import { reportClientAppError } from '@canopy/desktop-instrumentation/client';
-import { Notice } from '@canopy/ui-shared/components';
+import { Notice, useBotIdentityDirectory } from '@canopy/ui-shared/components';
 import { useExecutionFeedStore } from '@/lib/workflows/execution-feed';
 import { automationRunKey } from '@/lib/workflows/run-feed';
 import {
@@ -46,12 +46,6 @@ import {
 
 type WorkflowHistoryRead = WorkflowHistoryView | 'loading' | 'error';
 
-/**
- * A user workflow's History, read from main's provenance log whenever the
- * workflow (`refreshKey`) or its schedules change; `'loading'` until it is
- * read, and while no workflow is given. The renderer never supplies or
- * edits the log.
- */
 function useWorkflowHistoryView(
   pipelineId: string | null,
   refreshKey: unknown,
@@ -78,20 +72,20 @@ function useWorkflowHistoryView(
       current = false;
     };
   }, [pipelineId, refreshKey, activities]);
-  // Another workflow's History never stands in while this one is read.
   if (pipelineId === null) return 'loading';
   return typeof view === 'object' && view.pipelineId !== pipelineId
     ? 'loading'
     : view;
 }
 
-/** Project and schedule names as they are now, for History's wording. */
 function useWorkflowHistoryNames(
   activities: AutomationsPageBodyApi['activities'],
 ): WorkflowHistoryNames {
   const projects = useProjectsStore((state) => state.projects);
+  const botDirectory = useBotIdentityDirectory();
   return useMemo(
     (): WorkflowHistoryNames => ({
+      botName: (botId) => botDirectory?.get(botId)?.name,
       projectName: (projectId) => {
         const project = projects.find((entry) => entry.id === projectId);
         return project ? getWorkspaceDisplayName(project) : undefined;
@@ -99,35 +93,22 @@ function useWorkflowHistoryNames(
       scheduleName: (scheduleId) =>
         activities.find((activity) => activity.id === scheduleId)?.name,
     }),
-    [activities, projects],
+    [activities, botDirectory, projects],
   );
 }
 
 export interface PipelineTriggerSectionProps {
   readonly pipeline: PipelineInfo;
-  /** Every pipeline the Library lists, for the automation-to-pipeline match. */
   readonly pipelines: readonly PipelineInfo[];
   readonly automations: AutomationsPageBodyApi;
-  /** This pipeline's shell target; an opened automation's Back returns here. */
   readonly returnTo: WorkflowEditTarget;
-  /** The triggers the pipeline declares, unsaved edits included. */
   readonly triggerTypes: readonly PipelineTriggerType[] | undefined;
-  /** Opens where the declared triggers are edited; absent when read-only. */
   readonly onEditTriggers?: () => void;
-  /** A workflow page's schedules, in place of its automations (CAN-5782). */
   readonly schedules?: PipelineTriggerSchedules;
-  /** A Workflow-only page's approval for its schedules (CAN-5782). */
   readonly workflowApproval?: PipelineTriggerWorkflowApproval;
-  /** A saved workflow page's webhooks, beside its schedules. */
   readonly webhooks?: PipelineTriggerWebhooks;
 }
 
-/**
- * A pipeline's Trigger section (CAN-4072): what can start it. Its declared
- * triggers, the hooks in any project that run it, and the automations that
- * run it. Hook and automation rows open where each is configured; an opened
- * automation's Back returns to this section.
- */
 export function PipelineTriggerSection({
   pipeline,
   pipelines,
@@ -144,9 +125,6 @@ export function PipelineTriggerSection({
     () => hooksRunningPipeline(projects, pipeline),
     [pipeline, projects],
   );
-  // BOTS-17: each schedule's "Added by", from the workflow's History. Only
-  // this computer's own workflows keep one; until it is read, or when it
-  // can't be, the rows show no line.
   const history = useWorkflowHistoryView(
     schedules !== undefined && pipeline.source === 'user' ? pipeline.id : null,
     pipeline,
@@ -207,15 +185,9 @@ export interface PipelineRunsSectionProps {
   readonly pipeline: PipelineInfo;
   readonly pipelines: readonly PipelineInfo[];
   readonly automations: AutomationsPageBodyApi;
-  /** A workflow page's schedule records, whose every run is listed. */
   readonly scheduleIds?: ReadonlySet<string>;
 }
 
-/**
- * A pipeline's Runs section (CAN-4072): the Workflows Runs feed narrowed to
- * this pipeline's runs and the automation runs that started them. Its search
- * and filters are its own, so the Runs tab keeps what it had.
- */
 export function PipelineRunsSection({
   pipeline,
   pipelines,
@@ -226,7 +198,6 @@ export function PipelineRunsSection({
     () => new Map(pipelines.map((entry) => [entry.id, entry.name])),
     [pipelines],
   );
-  // A run row's Open workflow asks for one of this page's runs (CAN-5782).
   const requested = useRequestedAutomationRun(
     (activityId) => scheduleIds?.has(activityId) === true,
   );
@@ -247,8 +218,6 @@ export function PipelineRunsSection({
         executions,
         ...(scheduleIds ? { scheduleIds } : {}),
       }).map((row) =>
-        // The Library is the page behind this shell, so Open in Library
-        // would only reset its filters, and this is the workflow.
         row.actions.includes('open-library') ||
         row.actions.includes('open-workflow')
           ? {
@@ -277,15 +246,11 @@ export function PipelineRunsSection({
   const hasMore =
     feed.hasMore && (filters.kind === null || filters.kind === 'automation');
 
-  // A requested run may be older than the shared hot window: read its
-  // schedule's history a page at a time until it is listed. A failed page
-  // ends the search, as running out of history does.
   const { loadMore } = feed;
   const feedBusy = feed.loading || feed.loadingMore;
   const historyLeft = feed.hasMore && !feed.loadMoreFailed;
   const requestedKey =
     requested === undefined ? undefined : automationRunKey(requested.runId);
-  // Each page that lands changes `rows`, so the search goes on from there.
   useEffect(() => {
     if (requestedKey === undefined || feedBusy || !historyLeft) return;
     if (rows.some((row) => row.key === requestedKey)) return;
@@ -332,7 +297,6 @@ export function PipelineRunsSection({
         highlightKey={highlightedKey}
         emptyState={
           <p className="text-s fg-tertiary" data-testid="workflow-edit-no-runs">
-            {/* Older pages may still hold this pipeline's runs. */}
             {hasMore ? 'No recent runs' : 'No runs yet'}
           </p>
         }
@@ -343,19 +307,11 @@ export function PipelineRunsSection({
 }
 
 export interface PipelineHistorySectionProps {
-  /** A user workflow's ID; only those keep a History. */
   readonly pipelineId: string;
-  /** The listed row; a new one (after any save) reads the History again. */
   readonly listed: PipelineInfo | undefined;
-  /** The schedules, for their names; a reload reads the History again. */
   readonly activities: AutomationsPageBodyApi['activities'];
 }
 
-/**
- * A user workflow's History (BOTS-17, CAN-7409), under its runs: read from
- * main's provenance log whenever the workflow or its schedules change. The
- * renderer never supplies or edits the log.
- */
 export function PipelineHistorySection({
   pipelineId,
   listed,

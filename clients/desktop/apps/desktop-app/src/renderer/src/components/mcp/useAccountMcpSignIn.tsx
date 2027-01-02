@@ -41,14 +41,12 @@ import {
   type AccountMcpCredentialTarget,
 } from './accountMcpConnectSteps';
 
-/** An account server to sign in: its connection, or a catalog key without one. */
 export interface AccountMcpSignInTarget {
   readonly connection?: AccountMcpConnectionSummary;
   readonly curatedKey?: string;
   readonly configId?: string;
 }
 
-/** The same identity Connect registers and its caller uses to cancel. */
 export function accountMcpSignInTargetKey(
   target: AccountMcpSignInTarget,
 ): string | undefined {
@@ -58,36 +56,18 @@ export function accountMcpSignInTargetKey(
     : undefined;
 }
 
-/** How one sign-in ended; a setup dialog's close is a cancellation. */
 export type AccountMcpSignInOutcome = Exclude<
   AccountMcpConnectOutcome,
   { kind: 'recovering' }
 >;
 
-/**
- * Routing and progress for one sign-in, across every setup and credential
- * dialog it opens. {@link onSettled} runs exactly once.
- */
 export interface AccountMcpSignInFlow {
-  /** Identity of the initiating device row or account/configuration. */
   readonly pendingKey?: string;
   readonly browser?: 'embedded';
-  /**
-   * The name of an account the person adds beside another (CAN-6226), sent
-   * with every start this sign-in makes, through its setup and retries.
-   */
   readonly label?: string;
-  /**
-   * The cloud account the sign-in was asked for under; every start it makes
-   * is refused (account-changed) once another is signed in. A setup dialog's
-   * own captured account still takes precedence.
-   */
   readonly expectedAccountId?: string;
-  /** See `AccountMcpConnectOptions.discardOnAbandon`. */
   readonly discardOnAbandon?: boolean;
-  /** See `AccountMcpConnectOptions.discardNamedRowOnly`. */
   readonly discardNamedRowOnly?: boolean;
-  /** See `AccountMcpConnectOptions.placementAttemptId`; kept through setup. */
   readonly placementAttemptId?: string;
   readonly onAuthorizing?: (embeddedUrl: string | undefined) => void;
   readonly onSettled?: (outcome: AccountMcpSignInOutcome) => void;
@@ -108,7 +88,6 @@ function settleAttempt(
   attempt.flow.onSettled?.(outcome);
 }
 
-/** The connect options that carry an attempt's routing and report its end. */
 function attemptOptions(
   attempt: SignInAttempt | undefined,
 ): AccountMcpConnectOptions {
@@ -129,38 +108,27 @@ function attemptOptions(
       ? { onAuthorizing: attempt.flow.onAuthorizing }
       : {}),
     onOutcome: (outcome): void => {
-      // A recovery reopens a dialog that carries this same attempt.
       if (outcome.kind !== 'recovering') settleAttempt(attempt, outcome);
     },
   };
 }
 
 export interface AccountMcpSignIn {
-  /** The actions behind this sign-in, so other work shares its flow map. */
   readonly actions: AccountMcpActions;
-  /** Target keys whose sign-in is waiting on the browser. */
   readonly pending: ReadonlySet<string>;
   readonly error: string | null;
   readonly errorCode: string | null;
   readonly clearError: () => void;
-  /** A setup or credential dialog is open. */
   readonly setupOpen: boolean;
-  /**
-   * A catalog server's Connect reads its setup from the catalog, so it waits
-   * while the catalog loads or after it failed to.
-   */
   readonly waitsForCatalog: (target: AccountMcpSignInTarget) => boolean;
-  /** The catalog could not be read; {@link retryCatalog} reads it again. */
   readonly catalogFailed: boolean;
   readonly retryCatalog: () => void;
   readonly connect: (
     target: AccountMcpSignInTarget,
     flow?: AccountMcpSignInFlow,
   ) => void;
-  /** Cancels only this target's flow and setup dialog. */
   readonly cancel: (targetKey: string, knownConnectionId?: string) => void;
   readonly stopObserving: () => void;
-  /** The setup and credential dialogs; render once. */
   readonly dialogs: JSX.Element;
 }
 
@@ -177,7 +145,6 @@ interface CredentialPrompt {
 interface CatalogSetup {
   readonly entry: CuratedMcpServerEntry;
   readonly configId: string;
-  /** Reopened for the user's own OAuth app after a refused start. */
   readonly requiresOAuthClient: boolean;
   readonly clientSetup?: AccountMcpClientSetup;
   readonly endpointUrl?: string;
@@ -187,22 +154,12 @@ interface CatalogSetup {
 const ACCOUNT_CHANGED = new AccountMcpConnectionError('account-changed')
   .message;
 
-/** The MCP server setup dialog, fetched when a setup step opens it. */
 const McpServerDialog = lazy(() =>
   import('@/components/pages/McpServersTab').then((module) => ({
     default: module.McpServerDialog,
   })),
 );
 
-/**
- * Connect for account MCP servers: the shared steps, `useAccountMcpActions`,
- * and the catalog setup and credential dialogs, including the user's own
- * OAuth app when a server registers no clients itself. Credentials typed into
- * a dialog are bound to the account it opened under. A catalog server's
- * Connect waits for the catalog, so its setup step is never skipped.
- * `enabled: false` skips the catalog read until a host has an account server
- * to connect.
- */
 export function useAccountMcpSignIn(
   refresh: () => Promise<void>,
   options: { enabled?: boolean } = {},
@@ -227,8 +184,6 @@ export function useAccountMcpSignIn(
   const setupOpenRef = useRef(setupOpen);
   setupOpenRef.current = setupOpen;
 
-  // The attempt a dialog (or a dialog about to open) carries; closing the
-  // setup without connecting ends it as cancelled.
   const setupAttempt = useRef<SignInAttempt | undefined>(undefined);
   const setupTargetKey = useRef<string | undefined>(undefined);
   const closeSetup = useCallback((): void => {
@@ -253,7 +208,6 @@ export function useAccountMcpSignIn(
     attempt: SignInAttempt | undefined,
   ): void => {
     const request = ++setupRequest.current;
-    // A superseded setup's attempt ends; this one now owns the dialog.
     if (setupAttempt.current !== attempt)
       settleAttempt(setupAttempt.current, { kind: 'cancelled' });
     setupAttempt.current = attempt;
@@ -370,8 +324,6 @@ export function useAccountMcpSignIn(
       attempt,
     );
 
-  // A setup, or any dialog on the page, opened or closed while the catalog is
-  // read wins over this one.
   const promptForEndpoint = (
     serverKey: string,
     configId: string,
@@ -471,15 +423,12 @@ export function useAccountMcpSignIn(
     );
   };
 
-  // Submitting a dialog hands its attempt to the connect it starts.
   const expectedAccount = (
     attempt: SignInAttempt | undefined,
   ): string | undefined => {
     const accountId = capturedAccountId.current;
     setupAttempt.current = undefined;
     closeSetup();
-    // A sign-in asked for under one account must not continue under the one
-    // the dialog opened under, should they differ (CAN-6226).
     const expected = attempt?.flow.expectedAccountId;
     if (!accountId || (expected !== undefined && accountId !== expected)) {
       failSetup(attempt, ACCOUNT_CHANGED);

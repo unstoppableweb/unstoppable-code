@@ -31,7 +31,6 @@ import { useRemoteControlStore } from '@/stores/remoteControlStore';
 
 const NO_LOCAL_CONDITIONS: readonly StandingConditionInput[] = [];
 
-/** Each episode is recorded once, when it starts, as the card it shows on. */
 function reportStandingConditionError(error: AppError): AppError {
   return reportClientAppError(error, { surface: 'toast' })?.error ?? error;
 }
@@ -49,8 +48,6 @@ function probedRuntimeInput(
     networkDependent: true,
     suppressed: view.revalidating,
     action: {
-      // The app retests every 30 seconds on its own; this retests now.
-      // A deliberate exception to the `Try again` retry label (CAN-6361).
       label: 'Retry now',
       busyLabel: 'Retrying now…',
       busy: view.retrying,
@@ -90,7 +87,6 @@ function useLocalStandingConditions(): readonly StandingConditionInput[] {
         id: 'session-expired',
         kind: 'session-expired',
         code: 'external.sign_in_required',
-        // A rejection the server already gave stays true without a network.
         networkDependent: false,
         action:
           sessionExpiry === 'manual'
@@ -116,7 +112,6 @@ function useLocalStandingConditions(): readonly StandingConditionInput[] {
         code: 'external.runtime_unreachable',
         source: 'runtime.ollama',
         runtime: 'ollama',
-        // Ollama is only ever reached on the loopback address.
         networkDependent: false,
         action: {
           label: 'Open settings',
@@ -147,14 +142,6 @@ function useLocalStandingConditions(): readonly StandingConditionInput[] {
 
 const TOAST_TEST_ID = 'standing-conditions-toast';
 
-/**
- * The top standing condition as a pinned card in the toast stack (CAN-6361),
- * with its action and, for a defect, `Report this`, which carries the
- * reference (the card leaves the reference row off). The
- * episode was recorded when it started, so the card doesn't record it again.
- * Closing the card hides that episode while it stays on top; once a
- * different condition takes over or none is left, it shows again on return. Renders nothing itself.
- */
 function StandingConditionsView({
   localInputs,
 }: {
@@ -170,8 +157,6 @@ function StandingConditionsView({
     reportStandingConditionError,
   );
   const [closedReference, setClosedReference] = useState<string | null>(null);
-  // A close lasts while its condition stays on top: once another condition
-  // takes over (or none is left), the closed one shows again when it returns.
   const topReference =
     visibleStandingConditions(conditions)[0]?.error.referenceId;
   if (closedReference !== null && topReference !== closedReference) {
@@ -207,18 +192,15 @@ function StandingConditionsView({
                 ...(action.busyLabel === undefined
                   ? {}
                   : { busyLabel: action.busyLabel }),
-                // The probe reports its own progress; the button follows it.
                 ...(action.busy === true ? { busy: true } : {}),
                 testId: `${TOAST_TEST_ID}-action`,
-                // The card leaves when the condition clears.
                 keepOpen: true,
                 onClick: action.onAction,
               },
             }),
       },
       ...(error.kind === 'defect'
-        ? // Report this carries the reference; the card stays short.
-          { reference: error, referenceRecorded: true, hideReference: true }
+        ? { reference: error, referenceRecorded: true, hideReference: true }
         : {}),
       onDismiss: () => setClosedReference(error.referenceId),
     });
@@ -238,11 +220,6 @@ function LocalStandingConditions(): JSX.Element {
   return <StandingConditionsView localInputs={useLocalStandingConditions()} />;
 }
 
-/**
- * Every window watches for device offline. A window controlling another
- * computer evaluates nothing else: those signals describe that computer, and
- * their hooks must not run here.
- */
 export function DesktopStandingConditions(): JSX.Element {
   const local = useRemoteControlStore(
     (store) => store.context.mode === 'local',

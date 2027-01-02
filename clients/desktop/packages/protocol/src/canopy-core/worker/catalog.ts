@@ -24,11 +24,6 @@ import {
   defineCanopyQueryRegistry,
 } from '../definitions';
 
-/*
- * `worker.catalog.*` (CAN-4123): the worker materializes a resolved selection
- * under its content-addressed identity and never rewrites it. Kept outside the
- * worker registry; the desktop composes it for its in-process worker.
- */
 export const WORKER_CATALOG_GRANTS = {
   read: 'worker.catalog.read',
   write: 'worker.catalog.write',
@@ -97,12 +92,6 @@ export const WorkerCatalogMaterializeParamsSchema = z.strictObject({
     .max(CATALOG_MATERIALIZATION_LIMITS.items)
     .superRefine(checkCatalogMaterializationItems),
   expectedFingerprint: z.string().regex(CATALOG_SHA256_PATTERN),
-  /**
-   * `[materializationId]` exactly when the descriptors name a secret binding
-   * (`catalogMaterializationSecretBindings`), otherwise absent; the worker
-   * redeems from the grant its core staged for
-   * `{ operation: 'worker.catalog.materialize', key: materializationId }`.
-   */
   secretGrantIds: z.array(z.string().min(1).max(512)).max(64).optional(),
   _meta: CanopyRequestMetadataSchema.extend({
     idempotencyKey: z.string().min(1).max(512),
@@ -122,7 +111,6 @@ export const WorkerCatalogMaterializationReleaseResultSchema = z.strictObject({
   released: z.boolean(),
 });
 
-/** Served by the desktop's in-process worker only (CAN-4123); outside the worker registry. */
 export const WORKER_CATALOG_INSTRUCTION_DEFINITIONS =
   defineCanopyInstructionRegistry('worker', {
     'worker.catalog.materialize': defineCanopyInstruction({
@@ -149,7 +137,6 @@ export const WORKER_CATALOG_INSTRUCTION_DEFINITIONS =
     }),
   });
 
-/** Served by the desktop's in-process worker only (CAN-4123); outside the worker registry. */
 export const WORKER_CATALOG_QUERY_DEFINITIONS = defineCanopyQueryRegistry(
   'worker',
   {

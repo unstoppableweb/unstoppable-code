@@ -1,12 +1,3 @@
-/* Host-owned constrained delegation boundary. No model-supplied executable,
- * flags, absolute paths, patterns, or environment. Pin the root once, then
- * open each component relative to that handle without following links.
- * argv: root [file-byte-bound]. The host chooses the per-file bound for the
- * session (default 64 KiB, at most 32 MiB); listings stay within 64 KiB.
- * stdin: R<TAB>relative-path<LF> or L<TAB>relative-directory<LF>.
- * stdout: OK <byte-count><LF><bytes> or ERR<LF>. L returns F/D + name + NUL.
- * EOF closes the pinned root, including when the owning application exits.
- */
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -18,10 +9,8 @@
 #define DEFAULT_FILE_BOUND 65536
 #define MAX_FILE_BOUND 33554432
 
-/* Largest file this session reads, compares, or writes. */
 static size_t file_bound = DEFAULT_FILE_BOUND;
 
-/* A decimal bound from the host: digits only, 1..MAX_FILE_BOUND. */
 static bool parse_bound(const char *text, size_t *bound) {
   size_t value = 0, digits = 0;
   for (; text[digits]; ++digits) {
@@ -90,12 +79,9 @@ static broker_handle open_root(const char *path) {
   if (path[0] != '/' || strlen(path) >= PATH_BOUND) return BAD_HANDLE;
   int slash = open("/", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
   if (slash < 0) return BAD_HANDLE;
-  // The host supplies a canonical absolute root. Components still cannot be links.
   int root = open_relative(slash, path + 1, true); close(slash); return root;
 }
 
-/* Reads the whole regular file into a new buffer the caller frees. A file
- * that grows past its size while being read is refused. */
 static bool read_bytes(broker_handle file, char **bytes, size_t *used) {
   struct stat stat;
   *bytes = NULL; *used = 0;
@@ -145,11 +131,6 @@ static bool list_bytes(broker_handle root, char *bytes, size_t *used) {
 }
 #endif
 
-/* Writes are reachable only through the owning host's per-operation grants and
- * approval checks. Never follow links; compare exact content before mutation.
- * Advisory lock coordinates cooperating helpers, not arbitrary external writers.
- * Replacement bytes are synced to a same-directory temporary file and renamed,
- * so a failed or interrupted write leaves the prior destination bytes intact. */
 static bool write_bytes(broker_handle root, const char *path, const char *expected, long old_size, const char *replacement, long new_size) {
 #ifdef _WIN32
   return write_bytes_windows(root, path, expected, old_size, replacement, new_size);
@@ -204,8 +185,6 @@ static bool write_bytes(broker_handle root, const char *path, const char *expect
         staged_ok = fstatat(directory, leaf, &current, AT_SYMLINK_NOFOLLOW) < 0 && errno == ENOENT;
       }
       if (staged_ok && old_size < 0) {
-        /* linkat installs a create without replacement: a concurrent creator
-         * makes this fail with EEXIST instead of being overwritten by rename. */
         if (linkat(directory, temporary, directory, leaf, 0) == 0 &&
             unlinkat(directory, temporary, 0) == 0) {
           ok = fsync(directory) == 0;

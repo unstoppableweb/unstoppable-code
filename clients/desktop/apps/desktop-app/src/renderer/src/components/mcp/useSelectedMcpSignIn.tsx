@@ -49,22 +49,16 @@ import {
   isUnboundPlugin,
 } from './selectedMcpDesktopRoute';
 
-/** A strip row with what Connect needs to sign it in. */
 interface HomeSignInRow extends McpServersSectionItem {
   readonly server: DetectedMcpServerInfo;
-  /** The account flow's key and target for this row; absent for a device server. */
   readonly accountKey?: string;
   readonly target?: AccountMcpSignInTarget;
-  /** Connect waits for the catalog to load. */
   readonly waitsForCatalog?: boolean;
-  /** Connect waits for the server's connection to load. */
   readonly waitsForConnection?: boolean;
-  /** An account server no connection can serve here; MCP settings can. */
   readonly opensSettings?: boolean;
   readonly unavailableReason?: string;
 }
 
-/** The account's connections, and whether the latest read of them landed. */
 interface AccountConnections {
   readonly list: readonly AccountMcpConnectionSummary[];
   readonly status: 'loading' | 'loaded' | 'failed';
@@ -93,7 +87,6 @@ function selectsCapabilities(selections: ChatTabPluginSelections): boolean {
   );
 }
 
-/** Account bindings and catalog setup stay authoritative; unbound plugins require an explicit route choice. */
 function signInRows(
   servers: readonly DetectedMcpServerInfo[],
   connections: AccountConnections,
@@ -145,8 +138,6 @@ function signInRows(
         ? targetKey
         : (initiatingKey ?? targetKey);
     const waiting = accountKey !== undefined && signIn.pending.has(accountKey);
-    // Inventory can name the ID before its details or the start have landed.
-    // Retain that already-owned flow without allowing a replacement Connect.
     if (!connection && server.accountConnectionId && waiting)
       return [
         {
@@ -173,7 +164,6 @@ function signInRows(
           waitsForConnection: true,
         },
       ];
-    // A stale nonempty binding never falls through to catalog setup or local OAuth.
     if (!connection && server.accountConnectionId)
       return [
         {
@@ -198,7 +188,6 @@ function signInRows(
         ...accountRow,
         canConnect: true,
         ...(waiting ? { connecting: true } : {}),
-        // The detected row survives binding a newly created connection ID.
         waitingForSignIn: waiting && signIn.authorizing.has(server.key),
         ...(waiting || waitsForCatalog || connections.status !== 'loaded'
           ? { connectDisabled: true }
@@ -215,14 +204,11 @@ function signInRows(
 }
 
 export interface SelectedMcpSignInOptions {
-  /** The Home draft's plugin selections. */
   readonly selections: ChatTabPluginSelections | null;
-  /** Report to App Advisor; only one mounted Home surface should. */
   readonly reportUiState?: boolean;
   readonly ownerKey?: string;
   readonly canChangeRoute?: () => boolean;
   readonly getSelections?: () => ChatTabPluginSelections | null;
-  /** True only after the owning draft/chat accepts and persists the choice. */
   readonly onSelectionsChange?: (
     next: ChatTabPluginSelections,
   ) => boolean | Promise<boolean>;
@@ -242,14 +228,6 @@ export interface SelectedMcpSignInResult extends UseDetectedMcpServersResult {
   ) => McpRowDestination | undefined;
 }
 
-/**
- * The Home composer's MCP sign-in strip: the draft's servers that still need
- * sign-in, signed in right there. Account servers connect through the cloud
- * exactly as the MCP servers settings connect them, device servers through
- * local OAuth as the chat's MCP Servers card does. Rows come from the same
- * inventory that card reads, so servers a selected plugin brings are
- * included.
- */
 export function useSelectedMcpSignIn({
   selections,
   reportUiState = false,
@@ -424,8 +402,6 @@ export function useSelectedMcpSignIn({
               signInRef.current.stopObserving();
               connectionsRequest.current += 1;
               setConnections({ list: [], status: 'loading' });
-              // A new inventory owner stops local observation without cancelling
-              // the provider's flow or deleting already saved credentials.
               setAccountRevision((revision) => revision + 1);
             }
             await loadConnections();
@@ -481,8 +457,6 @@ export function useSelectedMcpSignIn({
     }
     if (
       signInRef.current.pending.size > 0 &&
-      // Home permits one account flow at a time. Its initiating key or bound
-      // connection alias must still select a row, not every alias separately.
       !Array.from(signInRef.current.pending).some((key) =>
         selectedKeys.has(key),
       )

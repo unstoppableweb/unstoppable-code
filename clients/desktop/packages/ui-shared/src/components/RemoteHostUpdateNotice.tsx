@@ -1,30 +1,17 @@
-import { Fragment, useState, type JSX, type ReactNode } from 'react';
+import { useState, type JSX, type ReactNode } from 'react';
 import type { RemoteHostUpdateStatus } from '@canopy/protocol/remote-control';
 import { REMOTE_CONTROL_LABEL } from '@canopy/protocol/ui-labels';
-import { REPLAY_BLOCK_CLASS, REPLAY_MASK_CLASS } from '../lib/replay-privacy';
+import { withMaskedNames } from '../lib/masked-names';
+import { REPLAY_BLOCK_CLASS } from '../lib/replay-privacy';
 import { Notice, NoticeButton, type NoticeIntent } from '../primitives/Notice';
 import { CopyDetailsButton } from '../primitives/CopyDetailsButton';
 
-/*
- * The notice a window shows when it can't show another computer because the
- * two run different remote-control protocols (CAN-5899). It names the
- * computer that has to update and offers that update. Pure display: the host
- * app supplies the status and runs the actions, so any surface that can
- * update a paired computer words it the same way.
- */
-
-/** The host's Settings switch that lets paired computers update it. */
 export const REMOTE_UPDATES_SWITCH_LABEL =
   'Let computers that control this one update it';
 
 export interface RemoteHostUpdateCopy {
   readonly title: string;
   readonly body: string;
-  /**
-   * Text from the updating computer itself, such as its manual update
-   * commands or an updater error, shown after the body and kept out of
-   * session replay.
-   */
   readonly hostText: string | null;
   readonly intent: Exclude<NoticeIntent, 'destructive'>;
 }
@@ -45,7 +32,6 @@ function percent(progress: number | null): string {
   return ` ${Math.round(Math.min(1, Math.max(0, progress)) * 100)}%`;
 }
 
-/** Why the older computer's channel has nothing that the other can use. */
 function upToDateBody(name: string, update: RemoteHostUpdateStatus): string {
   const host = flavorLabel(update.hostFlavor);
   const local = flavorLabel(update.localFlavor);
@@ -67,7 +53,6 @@ function unavailableBody(name: string, update: RemoteHostUpdateStatus): string {
     case 'windows-host':
       return `Updating a Windows computer from another computer isn't available yet. Update ${name} on ${name} to connect.`;
     case 'manual-update':
-      // Its own steps follow as host text.
       return update.detail
         ? `${name} can't install updates on its own.`
         : `${name} can't install updates on its own. Update it on ${name} to connect.`;
@@ -98,7 +83,6 @@ function waitingBody(name: string, update: RemoteHostUpdateStatus): string {
     : `${asked}${name} restarts to update in a moment.`;
 }
 
-/** The title, body and tone of the notice for a status. */
 export function describeRemoteHostUpdate(
   name: string,
   update: RemoteHostUpdateStatus,
@@ -184,7 +168,6 @@ export function describeRemoteHostUpdate(
             ? `Someone at ${name} picked a specific version to install. Finish or cancel it on ${name}.`
             : '',
         intent: 'attention',
-        // The host's raw reason goes behind Copy details, never in the copy.
         hostText: null,
       };
     case 'unavailable':
@@ -197,51 +180,13 @@ export function describeRemoteHostUpdate(
   }
 }
 
-function escapeRegExp(text: string): string {
-  return text.replace(/[.*+?^$()|[\]{}\\]/g, '\\$&');
-}
-
-/**
- * `text` with every mention of a computer's name masked for session replay:
- * a computer's name is often its owner's, such as "Sam's MacBook". `names`
- * are the computers it can mention, such as the one updating and the one
- * that asked it to.
- */
-function withMaskedNames(
-  text: string,
-  names: readonly (string | null)[],
-): ReactNode {
-  const mentioned = names
-    .filter((name): name is string => !!name && text.includes(name))
-    // The longer name first, so one that contains the other masks whole.
-    .sort((a, b) => b.length - a.length);
-  if (mentioned.length === 0) return text;
-  const pattern = new RegExp(`(${mentioned.map(escapeRegExp).join('|')})`);
-  // Splitting on a capture group puts each name at an odd index.
-  return text.split(pattern).map((part, index) =>
-    index % 2 === 1 ? (
-      <span key={index} className={REPLAY_MASK_CLASS}>
-        {part}
-      </span>
-    ) : (
-      <Fragment key={index}>{part}</Fragment>
-    ),
-  );
-}
-
 export interface RemoteHostUpdateNoticeProps {
-  /** The other computer's name. */
   readonly computerName: string;
   readonly update: RemoteHostUpdateStatus;
-  /** An action this window started is still running. */
   readonly busy: boolean;
-  /** Why the last action failed, in this window's words. */
   readonly error: string | null;
-  /** Starts the update, or tries it again. */
   readonly onUpdate: () => void;
-  /** Restarts the updating computer now instead of waiting. */
   readonly onRestartNow: () => void;
-  /** Withdraws the restart this computer asked for. */
   readonly onCancel: () => void;
   readonly onReconnect: () => void;
   readonly icon?: ReactNode;
@@ -262,7 +207,6 @@ export function RemoteHostUpdateNotice({
   className,
   'data-testid': dataTestId,
 }: RemoteHostUpdateNoticeProps): JSX.Element {
-  // Its own name, and the computer that asked it to update when it says so.
   const names = [computerName, update.requestedBy];
   const [confirmingRestart, setConfirmingRestart] = useState(false);
   const copy = describeRemoteHostUpdate(computerName, update);
@@ -303,8 +247,6 @@ export function RemoteHostUpdateNotice({
             onClick={onUpdate}
             data-testid="remote-host-update-start"
           >
-            {/* The title names the computer; a button's text reaches click
-                analytics, so it never carries the name. */}
             {host ? 'Update' : 'Update this computer'}
           </NoticeButton>
         );

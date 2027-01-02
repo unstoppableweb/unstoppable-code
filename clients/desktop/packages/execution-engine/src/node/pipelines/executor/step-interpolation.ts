@@ -1,6 +1,17 @@
 import type { NormalizedStep } from './types';
 import type { buildExpressionContext } from './execution-context';
 import { interpolateExpression } from './expression-evaluator';
+import {
+  BROWSER_ACTIONS_LITERAL_INPUTS,
+  BROWSER_ACTIONS_USES,
+  interpolateBrowserActions,
+} from '../../../pipelines/host-browser-actions';
+import { literalSendInputs } from '../../../pipelines/host-send-agent-message';
+import {
+  interpolateActionInput,
+  interpolateKeptText,
+  isProjectAction,
+} from '../../../pipelines/inline-child-workflow';
 import type {
   PipelineRunTarget,
   PipelineScalar,
@@ -11,38 +22,17 @@ type ExpressionContext = ReturnType<typeof buildExpressionContext>;
 function interpolateScalars(
   values: Record<string, PipelineScalar>,
   context: ExpressionContext,
+  fill: typeof interpolateExpression,
   literalKeys: ReadonlySet<string> = new Set(),
 ): Record<string, PipelineScalar> {
   const result: Record<string, PipelineScalar> = {};
   for (const [key, value] of Object.entries(values)) {
     result[key] =
       typeof value === 'string' && !literalKeys.has(key)
-        ? interpolateExpression(value, context)
+        ? fill(value, context)
         : value;
   }
   return result;
-}
-
-/** `send-agent-message` inputs that `literal_text: true` keeps as written. */
-const LITERAL_SEND_INPUTS: ReadonlySet<string> = new Set([
-  'text',
-  'text_references',
-]);
-
-/**
- * The `with` keys a step keeps unevaluated: a send step's text and references
- * when it sets `literal_text: true` as written, never as an expression
- * (CAN-4551). A converted automation's prompt then arrives as its author
- * typed it, `${{ ... }}` included.
- */
-function literalWithKeys(step: NormalizedStep): ReadonlySet<string> {
-  const literal = step.with?.literal_text;
-  // A YAML `true` arrives as a boolean; the step's parser reads it as 'true'.
-  return step.uses === 'builtin/send-agent-message' &&
-    (literal === true ||
-      (typeof literal === 'string' && literal.trim().toLowerCase() === 'true'))
-    ? LITERAL_SEND_INPUTS
-    : new Set();
 }
 
 function interpolateTarget(
@@ -86,15 +76,27 @@ export function interpolateNormalizedStep(
   }
 
   if (interpolated.env) {
-    interpolated.env = interpolateScalars(interpolated.env, context);
+    interpolated.env = interpolateScalars(
+      interpolated.env,
+      context,
+      interpolateKeptText,
+    );
   }
 
   if (interpolated.with) {
     interpolated.with = interpolateScalars(
       interpolated.with,
       context,
-      literalWithKeys(step),
+      isProjectAction(step) ? interpolateActionInput : interpolateExpression,
+      step.uses === BROWSER_ACTIONS_USES
+        ? BROWSER_ACTIONS_LITERAL_INPUTS
+        : literalSendInputs(step.uses, step.with?.literal_text),
     );
+    const { actions } = interpolated.with;
+    if (step.uses === BROWSER_ACTIONS_USES && typeof actions === 'string')
+      interpolated.with.actions = interpolateBrowserActions(actions, (text) =>
+        interpolateExpression(text, context),
+      );
   }
 
   interpolated.target = interpolateTarget(interpolated.target, context);

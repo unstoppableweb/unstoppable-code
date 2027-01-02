@@ -27,20 +27,9 @@ interface GitActionProgressTooltipProps {
   action: GitActionKind;
   children: ReactElement<HoverCardTriggerProps>;
   dataTestId?: string;
-  /**
-   * Keeps the wrapper mounted but never shows the checklist, for an action
-   * whose steps do not describe what the click will do.
-   */
   suppressed?: boolean;
 }
 
-/**
- * Wraps a worktree status-bar git action button and, while that action is in
- * progress (or after it errors), shows a portaled checklist tooltip of the
- * action's steps. Idle buttons render with the tooltip suppressed. The
- * checklist itself is the shared `PullRequestProgressTooltip`; this desktop
- * wrapper builds its model from the GitHub store.
- */
 export function GitActionProgressTooltip({
   projectId,
   worktreeId,
@@ -78,7 +67,6 @@ export function GitActionProgressTooltip({
   let model: GitActionTooltipModel | null = null;
 
   if (action.type === 'commit-push') {
-    // Active only for the specific button whose action is currently in flight.
     const isActive =
       committingAndPushing && activeBranchSyncAction === action.action;
     enabled = isCommitPushTooltipEnabled(commitPushProgress, isActive);
@@ -117,7 +105,6 @@ export function GitActionProgressTooltip({
       );
     }
   } else {
-    // Exhaustiveness guard: a new GitActionKind variant must be handled above.
     const exhaustive: never = action;
     void exhaustive;
   }

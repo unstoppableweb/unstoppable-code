@@ -11,9 +11,9 @@ import type { OperationServicePort } from '../../operations';
 export const CORE_DEFERRED_TOOLS_DOMAIN = 'core.agent.deferredTools';
 export const CORE_DEFERRED_TOOLS_RELOAD_KIND =
   'core.agent.deferredTools.reload';
-/** From admission to the provider's acknowledgement (today's RELOAD_RESULT_DELIVERY_TIMEOUT_MS). */
+export const CORE_DEFERRED_TOOLS_DAEMON_RELOAD_KIND =
+  'core.agent.deferredTools.daemonReload';
 export const DEFERRED_TOOL_RELOAD_RESULT_DELIVERY_MS = 30_000;
-/** Each active stage, re-armed at every stage (today's RELOAD_ACTIVE_PHASE_TIMEOUT_MS). */
 export const DEFERRED_TOOL_RELOAD_ACTIVE_STAGE_MS = 600_000;
 
 export const DEFERRED_TOOL_RELOAD_ERRORS = {
@@ -93,12 +93,10 @@ export interface DeferredToolReloadSnapshot<P> {
 export interface DeferredToolReloadEvent<P> {
   readonly reload: DeferredToolReloadSnapshot<P>;
   readonly lifecycle: DeferredToolReloadLifecycle;
-  /** Present on failure outcomes. */
   readonly error?: {
     readonly outcome: DeferredToolReloadFailure;
     readonly message: string;
   };
-  /** Present on `resuming`: the provider session id the continuation resumes, when known. */
   readonly sdkSessionId?: string;
 }
 export interface DeferredToolReloadCapture {
@@ -111,48 +109,41 @@ export interface DeferredToolReloadEnabled {
 export interface DeferredToolReloadResumeInput {
   readonly userMessageId: string;
   readonly sdkSessionId: string | null;
-  /** Null until PR4 composes materialization, and for scopes that are not materialized. */
   readonly materializationId: string | null;
 }
+interface SuppressedTerminal {
+  readonly current?: () => boolean;
+  readonly deliver: () => void | Promise<void>;
+}
+
 export interface DeferredToolReloadSettlement {
+  readonly suppressed?: SuppressedTerminal;
   readonly outcome: 'enable_failed' | 'resume_failed' | 'cancelled';
   readonly message: string;
   readonly userMessageId: string | null;
-  /** True when the reload reached `interrupting`; false when it failed after acknowledgement but before. */
   readonly interrupted: boolean;
 }
 
-/** Desktop effects. Each method is called at most once per reload. */
 export interface DeferredToolReloadHost<P> {
-  /** Null when every requested item is still loadable; otherwise a safe, path-free reason. */
   revalidate(reload: DeferredToolReloadSnapshot<P>): Promise<string | null>;
-  /** Read what resume needs before the session restarts. */
   capture(
     reload: DeferredToolReloadSnapshot<P>,
   ): Promise<DeferredToolReloadCapture>;
-  /** Write the additions to the chat's selections and restart its provider session. Throw to fail enablement. */
   enable(
     reload: DeferredToolReloadSnapshot<P>,
     capture: DeferredToolReloadCapture,
     signal: AbortSignal,
   ): Promise<DeferredToolReloadEnabled>;
-  /** Start the hidden continuation. Resolves once it is handed off; throw to fail the resume. */
   resume(
     reload: DeferredToolReloadSnapshot<P>,
     input: DeferredToolReloadResumeInput,
     signal: AbortSignal,
   ): Promise<void>;
-  /**
-   * Settle the turn of an acknowledged reload that did not resume. Called for
-   * every acknowledged reload that fails or is cancelled, interrupted or not;
-   * the host decides whether its provider's turn needs settling. Must be
-   * idempotent per request id; never throws to the core.
-   */
   settleInterruptedTurn(
     reload: DeferredToolReloadSnapshot<P>,
     settlement: DeferredToolReloadSettlement,
   ): Promise<void>;
-  /** The scope to materialize, or null when this chat is not materialized. Absent: the reload's own scope. */
+  discard?(requestId: string): void;
   materializationScope?(
     reload: DeferredToolReloadSnapshot<P>,
   ): DeferredToolReloadScope | null;
@@ -164,7 +155,6 @@ export interface DeferredToolReloadMaterializationOutcome {
   readonly unavailable: readonly { readonly entryId: string }[];
 }
 
-/** Structurally satisfied by CoreCatalogMaterializations (CAN-4123 PR6). */
 export interface DeferredToolReloadMaterializer {
   materialize(request: {
     scope: DeferredToolReloadScope;
@@ -183,12 +173,12 @@ export interface DeferredToolReloadWaits {
 }
 
 export interface DeferredToolReloadRequest<P> {
+  readonly originatingUserMessageId?: string;
   readonly scope: DeferredToolReloadScope;
   readonly toolCallId: string;
   readonly payload: P;
   readonly origin: OperationOrigin;
   readonly owner: OperationOwner;
-  /** Catalog entry ids the reload enables (CAN-4123 D4); checked against the materialization. */
   readonly enabledEntryIds?: readonly string[];
 }
 export type DeferredToolReloadAdmission =
@@ -207,17 +197,17 @@ export type DeferredToolReloadAcknowledgementKey =
 
 export interface CoreDeferredToolReloadsOptions<P> {
   operations: OperationServicePort;
+  kind?:
+    | typeof CORE_DEFERRED_TOOLS_RELOAD_KIND
+    | typeof CORE_DEFERRED_TOOLS_DAEMON_RELOAD_KIND;
   host: DeferredToolReloadHost<P>;
-  /** CAN-4131: read once at acknowledgement, never waited on. */
   display?: { hasLiveLease(): boolean } | null;
   setTimer?: (callback: () => void, delayMs: number) => { cancel(): void };
   newRequestId?: () => string;
   onError?: (error: unknown, context: string) => void;
   resultDeliveryMs?: number;
   activeStageMs?: number;
-  /** CAN-4115 wait seam; a throw is reported to onError and ignored. */
   waits?: DeferredToolReloadWaits | null;
-  /** CAN-4123: checked once after enablement, before resume. */
   materializations?: DeferredToolReloadMaterializer | null;
 }
 
@@ -238,6 +228,9 @@ interface ReloadRecord<P> {
   readonly controller: AbortController;
   timer: { cancel(): void } | null;
   capture: DeferredToolReloadCapture | null;
+  stoppedMessages?: Set<string>;
+  readonly originatingUserMessageId?: string;
+  suppressedTerminals?: Map<string, SuppressedTerminal>;
   materializationId: string | null;
   readonly settleCallbacks: Array<() => void>;
   waitOpen: boolean;
@@ -262,12 +255,6 @@ function messageOf(error: unknown, fallback: string): string {
   return error instanceof Error && error.message ? error.message : fallback;
 }
 
-/**
- * The core deferred-tool reload lifecycle (CAN-4127). One reload per chat:
- * admitted at Load, driven after the provider acknowledges the result
- * through validation, capture, the session restart and resume, each once
- * per request id. Nothing waits for a display; a reload settles exactly once.
- */
 export class CoreDeferredToolReloads<P> {
   private readonly byScope = new Map<string, ReloadRecord<P>>();
   private readonly byOperation = new Map<string, ReloadRecord<P>>();
@@ -288,18 +275,20 @@ export class CoreDeferredToolReloads<P> {
   private readonly newRequestId: () => string;
   private readonly resultDeliveryMs: number;
   private readonly activeStageMs: number;
+  private readonly kind: string;
   private closed = false;
 
   constructor(private readonly options: CoreDeferredToolReloadsOptions<P>) {
     this.setTimer = options.setTimer ?? defaultSetTimer;
     this.newRequestId = options.newRequestId ?? randomUUID;
+    this.kind = options.kind ?? CORE_DEFERRED_TOOLS_RELOAD_KIND;
     this.resultDeliveryMs =
       options.resultDeliveryMs ?? DEFERRED_TOOL_RELOAD_RESULT_DELIVERY_MS;
     this.activeStageMs =
       options.activeStageMs ?? DEFERRED_TOOL_RELOAD_ACTIVE_STAGE_MS;
     options.operations.registerDomain({
       domain: CORE_DEFERRED_TOOLS_DOMAIN,
-      kinds: [CORE_DEFERRED_TOOLS_RELOAD_KIND],
+      kinds: [this.kind],
       restartClass: 'lost',
       cancel: (operation) => {
         const reload = this.byOperation.get(operation.operationId);
@@ -314,7 +303,6 @@ export class CoreDeferredToolReloads<P> {
     });
   }
 
-  /** Admit one reload for a chat; refuses while another is live there. */
   async request(
     request: DeferredToolReloadRequest<P>,
   ): Promise<DeferredToolReloadAdmission> {
@@ -331,6 +319,7 @@ export class CoreDeferredToolReloads<P> {
       origin: request.origin,
       owner: request.owner,
       enabledEntryIds: request.enabledEntryIds ?? [],
+      originatingUserMessageId: request.originatingUserMessageId,
       state: 'result_pending',
       acknowledged: false,
       display: 'unknown',
@@ -348,7 +337,7 @@ export class CoreDeferredToolReloads<P> {
     try {
       const { workspaceId, worktreeId, chatId } = request.scope;
       const admitted = await this.options.operations.admit({
-        kind: CORE_DEFERRED_TOOLS_RELOAD_KIND,
+        kind: this.kind,
         status: 'running',
         origin: request.origin,
         owner: request.owner,
@@ -359,8 +348,11 @@ export class CoreDeferredToolReloads<P> {
       if (this.byScope.get(key) === record) this.byScope.delete(key);
       this.report(error, 'deferred tools reload admission');
       if (!record.settled) {
-        record.settled = true;
-        this.runSettleCallbacks(record);
+        this.settle(
+          record,
+          'rejected',
+          DEFERRED_TOOL_RELOAD_ERRORS.notAcknowledged.message,
+        );
       }
       return { accepted: false, reason: 'unavailable' };
     }
@@ -378,7 +370,6 @@ export class CoreDeferredToolReloads<P> {
     return { accepted: true, requestId: record.requestId, operationId };
   }
 
-  /** Synchronous. True exactly once per reload, for the first key naming the live, unacknowledged, admitted reload. */
   acknowledge(key: DeferredToolReloadAcknowledgementKey): boolean {
     const record = this.byScope.get(scopeKey(key.scope));
     if (
@@ -403,7 +394,6 @@ export class CoreDeferredToolReloads<P> {
     return true;
   }
 
-  /** Synchronous. Cancels only while unacknowledged. */
   cancelUnacknowledged(
     scope: DeferredToolReloadScope,
     toolCallId: string,
@@ -415,11 +405,10 @@ export class CoreDeferredToolReloads<P> {
     return this.settle(record, 'cancelled', reason);
   }
 
-  /** Synchronous. Cancels the chat's live reload (only the one with `requestId` when given). */
   cancel(
     scope: DeferredToolReloadScope,
     reason: string,
-    options?: { requestId?: string },
+    options?: { requestId?: string; removed?: boolean },
   ): boolean {
     const record = this.byScope.get(scopeKey(scope));
     if (!record) return false;
@@ -428,7 +417,45 @@ export class CoreDeferredToolReloads<P> {
       options.requestId !== record.requestId
     )
       return false;
-    return this.settle(record, 'cancelled', reason);
+    return this.settle(record, 'cancelled', reason, {
+      removed: options?.removed,
+    });
+  }
+
+  retainSuppressedTerminal(
+    scope: DeferredToolReloadScope,
+    userMessageId: string,
+    deliver: () => void | Promise<void>,
+    current?: () => boolean,
+  ): void {
+    const record = this.byScope.get(scopeKey(scope));
+    if (!record || record.settled) return;
+    const terminals = (record.suppressedTerminals ??= new Map());
+    if (!terminals.has(userMessageId))
+      terminals.set(userMessageId, { deliver, current });
+  }
+
+  cancelForTurn(
+    scope: DeferredToolReloadScope,
+    userMessageId: string,
+    reason: string,
+    ownsTurn: boolean,
+  ): boolean {
+    const record = this.byScope.get(scopeKey(scope));
+    if (!record) return false;
+    if (
+      record.originatingUserMessageId &&
+      record.originatingUserMessageId !== userMessageId
+    )
+      return false;
+    if (!record.capture) {
+      if (ownsTurn) (record.stoppedMessages ??= new Set()).add(userMessageId);
+      return false;
+    }
+    return (
+      (record.originatingUserMessageId ?? record.capture.userMessageId) ===
+        userMessageId && this.settle(record, 'cancelled', reason)
+    );
   }
 
   active(scope: DeferredToolReloadScope): DeferredToolReloadSnapshot<P> | null {
@@ -436,7 +463,6 @@ export class CoreDeferredToolReloads<P> {
     return record ? this.snapshot(record) : null;
   }
 
-  /** The last settled reload of a chat tool call, kept for read-only compatibility acks (newest 64). */
   recent(
     scope: DeferredToolReloadScope,
     toolCallId: string,
@@ -449,7 +475,6 @@ export class CoreDeferredToolReloads<P> {
     );
   }
 
-  /** Calls `onSettled` once when the chat's live reload settles; false, registering nothing, when none is live. */
   whenSettled(scope: DeferredToolReloadScope, onSettled: () => void): boolean {
     const record = this.byScope.get(scopeKey(scope));
     if (!record || record.settled) return false;
@@ -464,7 +489,6 @@ export class CoreDeferredToolReloads<P> {
     };
   }
 
-  /** Shutdown: settles every live reload locally (message `closed`) without finishing its operation; later requests answer `unavailable`. */
   close(): void {
     this.closed = true;
     for (const record of Array.from(this.byScope.values()))
@@ -517,6 +541,23 @@ export class CoreDeferredToolReloads<P> {
     }
     if (!stillCurrent()) return;
     record.capture = capture;
+    const root = record.originatingUserMessageId ?? capture.userMessageId;
+    if (root && record.stoppedMessages?.has(root)) {
+      this.settle(
+        record,
+        'cancelled',
+        DEFERRED_TOOL_RELOAD_MESSAGES.operationCancelled,
+      );
+      return;
+    }
+    if (root && capture.userMessageId && root !== capture.userMessageId) {
+      this.settle(
+        record,
+        'enable_failed',
+        DEFERRED_TOOL_RELOAD_MESSAGES.turnMissing,
+      );
+      return;
+    }
 
     this.arm(record, this.activeStageMs);
     for (const state of ['ui_prepared', 'interrupting', 'enabling'] as const) {
@@ -638,10 +679,22 @@ export class CoreDeferredToolReloads<P> {
     record: ReloadRecord<P>,
     outcome: DeferredToolReloadFailure | 'completed',
     message = '',
-    options: { local?: boolean; byTimer?: boolean } = {},
+    options: { local?: boolean; byTimer?: boolean; removed?: boolean } = {},
   ): boolean {
     if (record.settled) return false;
     record.settled = true;
+    const root =
+      record.originatingUserMessageId ??
+      record.capture?.userMessageId ??
+      Array.from(record.stoppedMessages ?? []).find((id) =>
+        record.suppressedTerminals?.has(id),
+      );
+    const suppressed =
+      root && (record.stoppedMessages?.has(root) || outcome === 'cancelled')
+        ? record.suppressedTerminals?.get(root)
+        : undefined;
+    delete record.suppressedTerminals;
+    if (suppressed && outcome !== 'completed') outcome = 'cancelled';
     record.timer?.cancel();
     record.timer = null;
     if (outcome !== 'completed') record.controller.abort();
@@ -675,13 +728,20 @@ export class CoreDeferredToolReloads<P> {
 
     this.runSettleCallbacks(record);
 
-    if (options.local) return true;
+    if (options.removed || (options.local && !suppressed))
+      this.options.host.discard?.(record.requestId);
+    if (options.local && !suppressed) return true;
 
-    if (outcome !== 'completed' && record.acknowledged) {
+    if (
+      outcome !== 'completed' &&
+      !options.removed &&
+      (record.acknowledged || suppressed)
+    ) {
       const settlement: DeferredToolReloadSettlement = {
+        ...(suppressed ? { suppressed } : {}),
         outcome: outcome === 'rejected' ? 'enable_failed' : outcome,
         message,
-        userMessageId: record.capture?.userMessageId ?? null,
+        userMessageId: root ?? null,
         interrupted:
           record.stageReached === 'interrupting' ||
           record.stageReached === 'enabling' ||
@@ -694,7 +754,7 @@ export class CoreDeferredToolReloads<P> {
         );
     }
 
-    if (record.operationId !== '') {
+    if (!options.local && record.operationId !== '') {
       void this.options.operations
         .finish(record.operationId, this.terminal(record, outcome))
         .catch((error: unknown) =>
@@ -820,8 +880,6 @@ export class CoreDeferredToolReloads<P> {
     };
     const settledAtEmit = record.settled;
     for (const listener of Array.from(this.listeners)) {
-      // A listener that settles the reload has already delivered the
-      // terminal event; the stage event it interrupted is stale.
       if (record.settled && !settledAtEmit) return;
       try {
         listener(event);
@@ -834,8 +892,6 @@ export class CoreDeferredToolReloads<P> {
   private report(error: unknown, context: string): void {
     try {
       this.options.onError?.(error, context);
-    } catch {
-      // Reporting is best effort; a throwing reporter must not skip settlement.
-    }
+    } catch {}
   }
 }

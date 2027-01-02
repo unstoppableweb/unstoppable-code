@@ -9,12 +9,6 @@ import {
 } from '@canopy/ui-shared/primitives';
 import { CardStackIcon, type AppIcon } from '@canopy/ui-shared/icons/AppIcons';
 
-/**
- * One full-page state of the shared artifact viewer: sign in, no access,
- * taken down, unshared or unavailable. Never names the owner. Each is an
- * `EmptyState` under the Artifacts glyph with at most one compact button as
- * its way forward (`docs/design/feedback.md`, Empty states).
- */
 export function SharedArtifactStatePanel({
   title,
   body,
@@ -44,7 +38,6 @@ export function SharedArtifactStatePanel({
   );
 }
 
-/** The skeleton of the chrome while the first read is in flight. */
 export function SharedArtifactLoadingPanel({
   label,
 }: {

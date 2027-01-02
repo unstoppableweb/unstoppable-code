@@ -152,8 +152,13 @@ export function createDaemonWorktreeRepoMembershipReach(
           context,
           signal,
         ),
-      pruneWorktrees: (repo, signal) =>
-        runWrite(repo, { kind: 'worktree-prune' }, context, signal),
+      unregisterCheckout: (repo, path, signal) =>
+        runWrite(
+          repo,
+          { kind: 'worktree-remove', path, force: false },
+          context,
+          signal,
+        ),
     });
   };
 

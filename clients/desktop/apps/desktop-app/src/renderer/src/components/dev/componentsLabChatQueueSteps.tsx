@@ -271,7 +271,6 @@ const STEP_KINDS: readonly { kind: StepKind; label: string }[] = [
   { kind: 'edit', label: 'Edited a file' },
   { kind: 'plan', label: 'Wrote plan' },
   { kind: 'command', label: 'Ran a command' },
-  { kind: 'graph', label: 'Checked the code graph' },
   { kind: 'web', label: 'Searched the web' },
   { kind: 'tasks', label: 'Updated the task list' },
   { kind: 'agent', label: 'Ran an agent' },

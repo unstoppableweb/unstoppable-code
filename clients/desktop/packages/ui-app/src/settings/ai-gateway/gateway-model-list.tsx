@@ -20,13 +20,11 @@ import {
   type ModelGatewayModel,
 } from '@canopy/protocol';
 
-/** Levels an admin can tick for a model, in the canonical ascending order. */
 export const SELECTABLE_THINKING_LEVELS: readonly AiGatewayThinkingLevel[] =
   AI_GATEWAY_THINKING_LEVELS.filter((level) => level !== 'low');
 
 export const DEFAULT_GATEWAY_CONTEXT_WINDOW = 200_000;
 
-/** The label part of a gateway model's selection key. */
 export function gatewayModelSlug(label: string): string {
   return label
     .toLowerCase()
@@ -34,10 +32,6 @@ export function gatewayModelSlug(label: string): string {
     .replace(/^-+|-+$/g, '');
 }
 
-/**
- * A gateway model's selection key: the owning organization's namespace keeps
- * an ordinary label from colliding with a shipped model ID.
- */
 export function gatewayModelId(ownerId: string, slug: string): string {
   return `${ownerId}-${slug}`.slice(0, MODEL_GATEWAY_MAX_ID_LENGTH);
 }
@@ -47,7 +41,6 @@ export interface GatewayModelListProps {
   busy: boolean;
   canRemove: boolean;
   onRemove: (id: string) => void;
-  /** Adds an Edit action beside Remove. */
   onEdit?: (model: ModelGatewayModel) => void;
 }
 
@@ -122,27 +115,14 @@ export function GatewayModelList({
 
 export interface AddGatewayModelFormProps {
   busy: boolean;
-  /** Every row the new model must not duplicate, on or off. */
   existing: readonly ModelGatewayModel[];
-  /**
-   * The gateway already has as many enabled models as it can hold. Defaults
-   * to `existing` reaching the limit, for a caller whose rows are all saved.
-   */
   atCapacity?: boolean;
-  /** Prefills the gateway ID: a search that found nothing. */
   initialGatewayId?: string;
   organizationId: string;
   onAdd: (model: ModelGatewayModel) => void;
   onCancel: () => void;
 }
 
-/**
- * The authoring form for one row.
- *
- * `id` is derived from the organization and label rather than asked for: it is
- * an internal selection key, and the organization namespace keeps an ordinary
- * label from colliding with a shipped model id in the merged desktop catalog.
- */
 export function AddGatewayModelForm({
   busy,
   existing,
@@ -173,6 +153,7 @@ export function AddGatewayModelForm({
   );
   const duplicateId = existing.some((model) => model.id === modelId);
   const duplicateNoticeId = useId();
+  const fieldsFormId = useId();
   const valid =
     trimmedLabel.length > 0 &&
     trimmedLabel.length <= MODEL_GATEWAY_MAX_LABEL_LENGTH &&
@@ -194,8 +175,6 @@ export function AddGatewayModelForm({
       label: trimmedLabel,
       harness,
       contextWindow: parsedContext,
-      // Emitted in canonical ascending order regardless of click order —
-      // desktop rejects a set that is not ascending.
       supportedThinkingLevels: SELECTABLE_THINKING_LEVELS.filter((level) =>
         thinking.has(level),
       ),
@@ -220,7 +199,15 @@ export function AddGatewayModelForm({
           </p>
         </div>
 
-        <div className="grid gap-3 sm:grid-cols-2">
+        <form
+          id={fieldsFormId}
+          noValidate
+          className="grid gap-3 sm:grid-cols-2"
+          onSubmit={(event) => {
+            event.preventDefault();
+            submit();
+          }}
+        >
           <FormField label="Name">
             {(control) => (
               <TextInput
@@ -284,7 +271,7 @@ export function AddGatewayModelForm({
               />
             )}
           </FormField>
-        </div>
+        </form>
       </div>
 
       <div className="flex flex-col gap-1.5">
@@ -349,12 +336,12 @@ export function AddGatewayModelForm({
           Cancel
         </Button>
         <Button
-          type="button"
+          type="submit"
+          form={fieldsFormId}
           variant="secondary"
           size="compact"
           disabled={busy || !valid}
           data-testid="model-gateway-add-submit"
-          onClick={submit}
         >
           Add model
         </Button>

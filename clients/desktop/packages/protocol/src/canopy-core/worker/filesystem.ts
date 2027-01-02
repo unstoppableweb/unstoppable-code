@@ -38,11 +38,6 @@ export const WorkerFilesystemRootSchema = z
     fileRootId: BOUNDED_FILE_ROOT_ID_SCHEMA,
     name: z.string(),
     kind: z.enum(['git-repo', 'workspace-root', 'attachments', 'standalone']),
-    /**
-     * Optional, additive: the workspace-relative directory this root's
-     * relative paths sit under ('' is the workspace), never a host path.
-     * Missing means no translation.
-     */
     mountPath: z
       .string()
       .refine(
@@ -71,7 +66,6 @@ export const WorkerFilesystemDirectoryListParamsSchema = z.strictObject({
   fileRootId: BOUNDED_FILE_ROOT_ID_SCHEMA,
   relativePath: z.string(),
   catalogRevision: CATALOG_REVISION_SCHEMA.optional(),
-  /** Wakes a sleeping cloud sandbox (CAN-6114); a local root is always awake. */
   wake: z.boolean().optional(),
 });
 
@@ -96,11 +90,6 @@ export const WorkerFilesystemDirectoryEntrySchema = z
 export const WorkerFilesystemDirectoryListResultSchema = z
   .object({
     entries: z.array(WorkerFilesystemDirectoryEntrySchema),
-    /**
-     * Set when Git's ignore lookup failed, so `isIgnored` comes from a
-     * conservative default list (dependencies, `.env*`, `.git`, build
-     * outputs) rather than the repository's rules. Absent otherwise.
-     */
     ignoreStateUnknown: z.boolean().optional(),
     catalogRevision: CATALOG_REVISION_SCHEMA.optional(),
   })
@@ -136,17 +125,11 @@ export const WorkerFilesystemDirectoryListErrorSchema =
     retry: CanopyQueryRetryDirectiveSchema,
   });
 
-/** The preview cap for `worker.filesystem.file.read`, the desktop's 5 MiB. */
 export const WORKER_FILESYSTEM_FILE_READ_MAX_BYTES = 5 * 1024 * 1024;
 
-/**
- * The JSON-encoded result budget on a framed binding: the 8 MiB frame less
- * room for the envelope.
- */
 export const WORKER_FILESYSTEM_FILE_READ_MAX_RESULT_BYTES = 7.5 * 1024 * 1024;
 
-/** Base64 of the largest image the read returns. */
-const FILE_READ_MAX_CONTENT_LENGTH =
+export const WORKER_FILESYSTEM_FILE_READ_MAX_CONTENT_LENGTH =
   Math.ceil(WORKER_FILESYSTEM_FILE_READ_MAX_BYTES / 3) * 4;
 
 export const WORKER_FILESYSTEM_FILE_CONTENT_KINDS = [
@@ -159,9 +142,6 @@ export const WORKER_FILESYSTEM_FILE_CONTENT_KINDS = [
 export type WorkerFilesystemFileContentKind =
   (typeof WORKER_FILESYSTEM_FILE_CONTENT_KINDS)[number];
 
-// Moved from the desktop `file:read-content` reader (CAN-4099) and shared
-// with the web core (CAN-4159); the `worker.filesystem.file.read` spec lists
-// the same tables.
 const IMAGE_MEDIA_TYPES: ReadonlyMap<string, string> = new Map([
   ['.png', 'image/png'],
   ['.jpg', 'image/jpeg'],
@@ -253,9 +233,7 @@ const KNOWN_BINARY_FILE_EXTENSIONS: ReadonlySet<string> = new Set([
   '.idx',
 ]);
 
-/** `path.extname`, lowercased, without Node: a leading dot is no extension. */
 function fileExtension(fileName: string): string {
-  // Desktop passes host paths, so `\` separates too.
   const name = fileName.slice(
     Math.max(fileName.lastIndexOf('/'), fileName.lastIndexOf('\\')) + 1,
   );
@@ -263,7 +241,6 @@ function fileExtension(fileName: string): string {
   return dot > 0 ? name.slice(dot).toLowerCase() : '';
 }
 
-/** Classifies a file by the lowercase extension of its resolved name. */
 export function classifyFileContentKind(
   fileName: string,
 ): WorkerFilesystemFileContentKind {
@@ -272,11 +249,9 @@ export function classifyFileContentKind(
   if (MARKDOWN_EXTENSIONS.has(extension)) return 'markdown';
   if (HTML_EXTENSIONS.has(extension)) return 'html';
   if (KNOWN_BINARY_FILE_EXTENSIONS.has(extension)) return 'unsupported';
-  // Unknown extensions are text until a NUL byte proves them binary.
   return 'text';
 }
 
-/** The media type of an image the read returns, by its resolved name. */
 export function fileImageMediaType(fileName: string): string | undefined {
   return IMAGE_MEDIA_TYPES.get(fileExtension(fileName));
 }
@@ -287,7 +262,6 @@ export const WorkerFilesystemFileReadParamsSchema = z.strictObject({
   relativePath: z.string().max(4096),
   maxBytes: z.number().int().min(1).max(WORKER_FILESYSTEM_FILE_READ_MAX_BYTES),
   catalogRevision: CATALOG_REVISION_SCHEMA.optional(),
-  /** Wakes a sleeping cloud sandbox (CAN-6114); a local root is always awake. */
   wake: z.boolean().optional(),
 });
 
@@ -295,8 +269,6 @@ export type WorkerFilesystemFileReadParams = z.output<
   typeof WorkerFilesystemFileReadParamsSchema
 >;
 
-// Never refine this with `isBoundedCanopyJsonValue`: it bounds the whole
-// serialized object at 32,768 characters, so every larger preview would fail.
 export const WorkerFilesystemFileReadResultSchema = z
   .object({
     fileRootId: BOUNDED_FILE_ROOT_ID_SCHEMA,
@@ -304,7 +276,7 @@ export const WorkerFilesystemFileReadResultSchema = z
     name: z.string().min(1).max(1024),
     contentKind: z.enum(WORKER_FILESYSTEM_FILE_CONTENT_KINDS),
     encoding: z.enum(['utf8', 'base64']),
-    content: z.string().max(FILE_READ_MAX_CONTENT_LENGTH),
+    content: z.string().max(WORKER_FILESYSTEM_FILE_READ_MAX_CONTENT_LENGTH),
     mediaType: z.string().min(1).max(255).optional(),
     sizeBytes: z.number().int().min(0),
     returnedBytes: z.number().int().min(0),
@@ -340,23 +312,12 @@ export const WorkerFilesystemFileReadErrorSchema =
     retry: CanopyQueryRetryDirectiveSchema,
   });
 
-/**
- * The largest `worker.filesystem.search` page: the desktop explorer's
- * 25,000-entry index cap, so a one-root explorer index is one page.
- */
 export const WORKER_FILESYSTEM_SEARCH_MAX_LIMIT = 25_000;
 
-/** The page size when a search request omits `limit`. */
 export const WORKER_FILESYSTEM_SEARCH_DEFAULT_LIMIT = 1_000;
 
-/** A framed binding's JSON-encoded page budget, as for `file.read`. */
 export const WORKER_FILESYSTEM_SEARCH_MAX_RESULT_BYTES = 7.5 * 1024 * 1024;
 
-/**
- * A match's `path` and `name` bound, in UTF-16 units: Windows' 32,767-unit
- * extended path limit, the longest path any supported platform can walk, so
- * no indexed file fails validation. One match stays far below the page budget.
- */
 export const WORKER_FILESYSTEM_SEARCH_MAX_PATH_LENGTH = 32_767;
 
 export const WORKER_FILESYSTEM_SEARCH_MODES = [
@@ -365,11 +326,6 @@ export const WORKER_FILESYSTEM_SEARCH_MODES = [
   'symbol',
 ] as const;
 
-/**
- * Which matcher walks the root: `mentions` applies the user's indexing
- * preferences; `file-explorer` hides only `.git` and walks dependency trees
- * last.
- */
 export const WORKER_FILESYSTEM_SEARCH_PURPOSES = [
   'mentions',
   'file-explorer',
@@ -396,14 +352,13 @@ export const WorkerFilesystemSearchParamsSchema = z.strictObject({
     .optional(),
   maxBytesPerMatch: z.number().int().min(0).max(65536).optional(),
   catalogRevision: CATALOG_REVISION_SCHEMA.optional(),
+  owner: z.string().min(1).max(1025).optional(),
 });
 
 export type WorkerFilesystemSearchParams = z.output<
   typeof WorkerFilesystemSearchParamsSchema
 >;
 
-// One page can hold 25,000 matches: never add a catchall or a per-entry
-// `isBoundedCanopyJsonValue` refinement here. Unknown match fields strip.
 export const WorkerFilesystemSearchMatchSchema = z.object({
   fileRootId: BOUNDED_FILE_ROOT_ID_SCHEMA,
   path: z.string().min(1).max(WORKER_FILESYSTEM_SEARCH_MAX_PATH_LENGTH),
@@ -424,7 +379,6 @@ export const WorkerFilesystemSearchResultSchema = z.object({
   matches: z.array(WorkerFilesystemSearchMatchSchema),
   nextCursor: z.string().min(1).max(2048).nullable(),
   truncated: z.boolean(),
-  /** As on a directory listing: `isIgnored` came from the default list. */
   ignoreStateUnknown: z.boolean().optional(),
   catalogRevision: CATALOG_REVISION_SCHEMA.optional(),
 });
@@ -449,7 +403,6 @@ export const WorkerFilesystemSearchErrorSchema =
     retry: CanopyQueryRetryDirectiveSchema,
   });
 
-/** `markdown`: relative to a base file; `transcript`: one file across roots. */
 export const WORKER_FILESYSTEM_LINK_RESOLVE_MODES = [
   'markdown',
   'transcript',
@@ -457,16 +410,8 @@ export const WORKER_FILESYSTEM_LINK_RESOLVE_MODES = [
 export type WorkerFilesystemLinkResolveMode =
   (typeof WORKER_FILESYSTEM_LINK_RESOLVE_MODES)[number];
 
-/**
- * A root-relative path bound, in UTF-16 units: Windows' 32,767-unit extended
- * path limit, the longest path any supported platform can open.
- */
 export const WORKER_FILESYSTEM_LINK_MAX_PATH_LENGTH = 32_767;
 
-/**
- * Ten characters per path unit: a `file:` URL of the longest path with every
- * unit percent-encoded (up to nine characters) still fits, with its scheme.
- */
 export const WORKER_FILESYSTEM_LINK_HREF_MAX_LENGTH =
   10 * WORKER_FILESYSTEM_LINK_MAX_PATH_LENGTH;
 
@@ -491,8 +436,6 @@ export type WorkerFilesystemLinkResolveParams = z.output<
   typeof WorkerFilesystemLinkResolveParamsSchema
 >;
 
-// Never refine this with `isBoundedCanopyJsonValue`: its 32,768-character
-// bound would refuse a target at the path limit. The catchall bounds extras.
 export const WorkerFilesystemLinkResolveResultSchema = z
   .object({
     fileRootId: BOUNDED_FILE_ROOT_ID_SCHEMA,
@@ -528,11 +471,6 @@ export const WorkerFilesystemLinkResolveErrorSchema =
 export const WORKER_FILESYSTEM_GRANTS = {
   read: 'worker.filesystem.read',
   write: 'worker.filesystem.write',
-  /**
-   * Lets a session name the paired Remote Control device a routed save or
-   * create was sent for (CAN-9912). Only the launching desktop's proven peer
-   * holds it; a request naming a device without it is refused.
-   */
   bridgeOrigin: 'worker.filesystem.bridgeOrigin',
 } as const;
 
@@ -540,7 +478,6 @@ export const WORKER_FILESYSTEM_WATCH_SUBJECTS = ['tree', 'gitHead'] as const;
 export type WorkerFilesystemWatchSubject =
   (typeof WORKER_FILESYSTEM_WATCH_SUBJECTS)[number];
 
-/** The most paths one filesystem watch may name (CAN-9223). */
 export const WORKER_FILESYSTEM_WATCH_MAX_PATHS = 10_000;
 
 export const WorkerFilesystemWatchParamsSchema = z.strictObject({
@@ -577,8 +514,8 @@ export const WorkerFilesystemWatchItemSchema = z
     previousRelativePath: z.string().nullable(),
     version: z.string().nullable(),
     occurredAt: z.iso.datetime({ offset: true }),
-    /** Native notifications folded into this item; additive in version 1. */
     eventCount: z.number().int().min(1).optional(),
+    watchUnavailableReason: z.string().min(1).max(64).nullable().optional(),
   })
   .catchall(CanopyJsonValueSchema)
   .refine(isBoundedCanopyJsonValue, 'Expected bounded JSON-safe data')

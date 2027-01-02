@@ -1,25 +1,12 @@
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 
-/*
- * The Agent Ledger's performance fixture (phase 15). One code worktree's
- * Ledger holds the measured scope's entries; Cowork Work Entries hold the
- * rest, so every scope belongs to a real container and the Ledger's startup
- * pass keeps it. Entries go through the Ledger store itself, so they carry
- * the store's own identities, search index and history.
- */
-
-/** The Cowork workspace whose Work Entries hold the other scopes. */
 export const LEDGER_FIXTURE_COWORK_ID = 'perf-ledger-cowork';
 
 const FIXTURE_START_MS = Date.parse('2026-06-01T09:00:00.000Z');
 const ENTRY_TYPES = ['TASK', 'DECISION', 'OBSERVATION', 'ACTION'];
 const TOPICS = ['parser', 'cache', 'release', 'migration', 'sync'];
 
-/**
- * Searches the scenario runs: a common word, a rarer one, and two words
- * that match one entry.
- */
 export function ledgerFixtureSearches(scopeEntries) {
   const one = Math.max(1, Math.floor(scopeEntries / 2));
   return [
@@ -29,10 +16,6 @@ export function ledgerFixtureSearches(scopeEntries) {
   ];
 }
 
-/**
- * Numbers whose `case N` search matches one entry of a scope of
- * `scopeEntries`: no other entry's number starts with them.
- */
 export function ledgerUniqueCaseNumbers(scopeEntries) {
   return [3, 7, 11].map((offset) => scopeEntries - offset);
 }
@@ -46,7 +29,6 @@ function writeJson(filePath, value) {
   writeFileSync(filePath, `${JSON.stringify(value, null, 2)}\n`, 'utf8');
 }
 
-/** The worktree's recorded creation time: the Ledger's container identity. */
 function worktreeCreatedAt(userDataDir, workspaceId, worktreeStorageKey) {
   const file = readJson(
     path.join(userDataDir, 'workspaces', workspaceId, 'worktrees.json'),
@@ -62,7 +44,6 @@ function worktreeCreatedAt(userDataDir, workspaceId, worktreeStorageKey) {
   return worktree.createdAt;
 }
 
-/** A Cowork workspace beside the code workspace, with one Work Entry each. */
 function seedFixtureCowork(userDataDir, entryCount) {
   const workspacesRoot = path.join(userDataDir, 'workspaces');
   const indexPath = path.join(workspacesRoot, 'index.json');
@@ -107,11 +88,6 @@ function seedFixtureCowork(userDataDir, entryCount) {
   return entries;
 }
 
-/*
- * The perf harness runs under tsx, so the store's TypeScript loads as is.
- * It is loaded only here, never at import, so plain `node --test` suites can
- * still import the harness.
- */
 export async function loadLedgerRepository() {
   const loaded =
     await import('../../../../packages/desktop-shared/src/node/ledger/repository.ts');
@@ -128,7 +104,6 @@ const USER_DETAILS = Object.freeze({
   unavailableReason: 'not_applicable',
 });
 
-/** Adds `count` entries to one scope, as the person, a minute apart. */
 function seedScopeEntries(repository, clock, scope, count, label) {
   const ledgerId = repository.bindScope({
     authorityId: repository.authorityId,
@@ -170,12 +145,6 @@ function seedScopeEntries(repository, clock, scope, count, label) {
   return ledgerId;
 }
 
-/**
- * Seeds the Ledger database and the Cowork Work Entries its other scopes
- * belong to. Every scope is bound to `accountId`, the account it was first
- * used under: none (signed out) by default. Returns what the scenario reports
- * as its workload.
- */
 export async function seedLedgerFixture({
   userDataDir,
   workspaceId,
@@ -201,9 +170,6 @@ export async function seedLedgerFixture({
     now: clock.now,
   });
   try {
-    // Seeding is not what the scenario measures: it writes without waiting
-    // for the disk, and closing the store checkpoints it before the app
-    // opens it.
     repository.database.exec('PRAGMA synchronous = OFF');
     const ledgerId = seedScopeEntries(
       repository,

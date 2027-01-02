@@ -37,9 +37,10 @@ import {
 import {
   CHAT_SCOPE_UNSERVED_CODES,
   classifyChatScopeProject,
+  COWORK_HOME_WORKTREE_ID,
 } from '@canopy/protocol/chat-targets';
+import { workspaceManifestType } from './workspace-manifest-type';
 
-/** Typed refusal codes for chat scopes the v1 daemon chat host does not serve (CAN-9199 Q2). */
 export type DaemonWorkspaceS2ScopeUnservedCode =
   | 'code_review_scope_unserved'
   | 'cowork_scope_unserved'
@@ -51,6 +52,9 @@ export class DaemonWorkspaceS2ScopeUnservedError extends Error {
   constructor(
     readonly code: DaemonWorkspaceS2ScopeUnservedCode,
     message: string,
+    readonly reason:
+      | DaemonWorkspaceS2ScopeUnservedCode
+      | 'workspace_manifest_unreadable' = code,
   ) {
     super(message);
     this.name = 'DaemonWorkspaceS2ScopeUnservedError';
@@ -78,11 +82,6 @@ export type DaemonWorkspacePathConfinementErrorCode =
   | 'symbolic_link_escape'
   | 'invalid_path_segment';
 
-/**
- * Raised when a resolved path would escape `dataRoot`, traverse a symlink, or
- * contain an unsafe segment. Messages never include raw host paths or link
- * targets.
- */
 export class DaemonWorkspacePathConfinementError extends Error {
   constructor(
     readonly code: DaemonWorkspacePathConfinementErrorCode,
@@ -93,7 +92,6 @@ export class DaemonWorkspacePathConfinementError extends Error {
   }
 }
 
-/** The four S2 (4a-4 remainder) WorkspacePort members implemented for core-daemon. */
 export type DaemonWorkspacePortS2Members = Pick<
   WorkspacePort,
   | 'getDataDir'
@@ -102,17 +100,18 @@ export type DaemonWorkspacePortS2Members = Pick<
   | 'isWorkspaceWorktreeRecentlyRemoved'
 >;
 
+export interface DaemonWorkspaceDataDirs extends DaemonWorkspacePortS2Members {
+  getCoworkHomeDataDir(workspaceId: string): string;
+}
+
 export interface DaemonWorkspaceLstatResult {
   isSymbolicLink(): boolean;
   isDirectory(): boolean;
 }
 
 export interface DaemonWorkspacePortS2Options {
-  /** Canonical absolute data root whose `<dataRoot>/workspaces/<id>/{workspace,worktrees}.json` files are read. */
   readonly dataRoot: string;
-  /** Optional sync read-only file reader for W5 workspace/worktree records. */
   readonly readFileSync?: (filePath: string) => W5FileRead;
-  /** Optional lstat probe used for symlink-escape confinement checks below `dataRoot`. */
   readonly lstatSync?: (path: string) => DaemonWorkspaceLstatResult;
 }
 
@@ -145,9 +144,7 @@ function readNodeW5FileSync(filePath: string): W5FileRead {
     if (fd !== undefined) {
       try {
         closeSync(fd);
-      } catch {
-        // Ignore close errors after read completion.
-      }
+      } catch {}
     }
   }
 }
@@ -174,7 +171,6 @@ function parseManifestSync(
   } catch {
     return { authority: 'unreadable' };
   }
-  // Never copy parsed keys into `{}` (which would invoke the `__proto__` setter).
   if (!isRecord(parsed) || ownProperty(parsed, 'version') !== 1) {
     return { authority: 'unreadable' };
   }
@@ -204,11 +200,6 @@ const UNSERVED_SCOPE_MESSAGES: Record<
     'Reserved app chat scopes are not served by the daemon.',
 };
 
-/**
- * The turn-time members (cwd, worktree data dir) serve worktree scopes only:
- * every other kind refuses typed, the Bot kind included, as Bot turns stay
- * unserved until CAN-9909 S5 (chat-targets.ts `classifyChatScopeProject`).
- */
 function assertServedSentinel(projectId: string): void {
   const kind = classifyChatScopeProject(projectId);
   if (kind === 'workspace') return;
@@ -269,14 +260,6 @@ function assertStrictlyInside(rootDir: string, candidatePath: string): string {
   return resolvedCandidate;
 }
 
-/**
- * Best-effort defense-in-depth symlink walk over existing components strictly
- * below `rootDir`. Stops at the first absent (`ENOENT`) component so paths that
- * have not been created yet still resolve lexically. Because these port members
- * return paths rather than open handles, callers performing file I/O under a
- * returned path must still open with `O_NOFOLLOW` / confined-handle checks to
- * prevent TOCTOU swaps.
- */
 function assertNoSymlinkBelowRoot(
   rootDir: string,
   components: readonly string[],
@@ -304,11 +287,6 @@ function assertNoSymlinkBelowRoot(
   }
 }
 
-/**
- * Fail-closed workspace scope gate: only `single-repo` and `multi-repo`
- * workspaces with a clean `workspace.json` are served. Cowork, missing,
- * unreadable, or unknown-type manifests are refused with a typed error.
- */
 function assertServedManifest(
   manifest:
     | { authority: 'absent' | 'unreadable' }
@@ -318,9 +296,12 @@ function assertServedManifest(
     throw new DaemonWorkspaceS2ScopeUnservedError(
       'workspace_scope_unverified',
       'Workspace manifest could not be verified as a served workspace.',
+      manifest.authority === 'unreadable'
+        ? 'workspace_manifest_unreadable'
+        : undefined,
     );
   }
-  const type = ownProperty(manifest.document, 'type');
+  const type = workspaceManifestType(manifest.document);
   if (type === 'single-repo' || type === 'multi-repo') {
     return manifest.document;
   }
@@ -342,32 +323,15 @@ function findRegisteredWorktreeRow(
 ): WorkspaceWorktreeReadRow | undefined {
   const byUuid = rows.find((row) => worktreeIdOfRow(row) === worktreeId);
   if (byUuid !== undefined) return byUuid;
-  // Saved pre-UUID references match explicit `storageKey` only, never `displayName`.
   const byStorageKey = rows.filter(
     (row) => row.storageKey !== undefined && row.storageKey === worktreeId,
   );
   return byStorageKey.length === 1 ? byStorageKey[0] : undefined;
 }
 
-/**
- * Builds the daemon implementations of the four S2 WorkspacePort members over
- * `options.dataRoot` and the W5 workspace/worktree records under it.
- *
- * Every path stays confined to `options.dataRoot` (with a best-effort symlink
- * walk below `dataRoot`; callers opening files must still enforce `O_NOFOLLOW`
- * / confined handles). `getWorktreeDir` and `getWorktreeDataDir` intentionally
- * fail closed for unserved scopes and any unregistered worktree absent from
- * `worktrees.json` (including in-flight creation before registration, with no
- * raw-id fallback). `isWorkspaceWorktreeRecentlyRemoved` never throws and fails
- * closed by returning `true` for unserved scopes, invalid IDs, symlink escapes,
- * unreadable registries, unregistered worktrees, or mismatched `createdAt`.
- *
- * Staged here for S0's composite daemon port installer (`chat-host-ports.ts`)
- * alongside S3 and S11a.
- */
 export function createDaemonWorkspacePortS2Members(
   options: DaemonWorkspacePortS2Options,
-): DaemonWorkspacePortS2Members {
+): DaemonWorkspaceDataDirs {
   if (
     typeof options.dataRoot !== 'string' ||
     options.dataRoot.length === 0 ||
@@ -390,9 +354,9 @@ export function createDaemonWorkspacePortS2Members(
     assertValidWorktreeLookupId(worktreeId);
   }
 
-  function readServedManifestDocument(
+  function readManifest(
     workspaceId: string,
-  ): Record<string, unknown> {
+  ): ReturnType<typeof parseManifestSync> {
     assertNoSymlinkBelowRoot(
       canonicalDataRoot,
       ['workspaces', workspaceId],
@@ -400,7 +364,37 @@ export function createDaemonWorkspacePortS2Members(
     );
     const manifestPath = w5ManifestImagePath(workspacesRoot, workspaceId);
     assertStrictlyInside(workspacesRoot, manifestPath);
-    return assertServedManifest(parseManifestSync(readSync(manifestPath)));
+    return parseManifestSync(readSync(manifestPath));
+  }
+
+  function readServedManifestDocument(
+    workspaceId: string,
+  ): Record<string, unknown> {
+    return assertServedManifest(readManifest(workspaceId));
+  }
+
+  function confinedDataDir(workspaceId: string, storageKey: string): string {
+    assertValidWorktreePathSegment(storageKey);
+    const roots = resolveWorktreeStoreRoots({
+      dataRoot: canonicalDataRoot,
+      workspaceId,
+      chatRootKind: 'workspace',
+    });
+    const worktreeDataRootDir = assertStrictlyInside(
+      canonicalDataRoot,
+      join(workspacesRoot, workspaceId, 'worktree-data'),
+    );
+    const worktreeDataDir = assertStrictlyInside(
+      worktreeDataRootDir,
+      worktreeStorePath('worktree-data', roots, storageKey),
+    );
+    assertStrictlyInside(canonicalDataRoot, worktreeDataDir);
+    assertNoSymlinkBelowRoot(
+      canonicalDataRoot,
+      ['workspaces', workspaceId, 'worktree-data', storageKey],
+      lstatFn,
+    );
+    return worktreeDataDir;
   }
 
   function readRegisteredWorktreeRow(
@@ -470,35 +464,24 @@ export function createDaemonWorkspacePortS2Members(
       validateLookupInputs(workspaceId, worktreeId);
       readServedManifestDocument(workspaceId);
       const row = readRegisteredWorktreeRow(workspaceId, worktreeId);
-      const storageKey = worktreeStorageKeyOfRow(row);
-      assertValidWorktreePathSegment(storageKey);
-      const roots = resolveWorktreeStoreRoots({
-        dataRoot: canonicalDataRoot,
-        workspaceId,
-        chatRootKind: 'workspace',
-      });
-      const worktreeDataRootDir = assertStrictlyInside(
-        canonicalDataRoot,
-        join(workspacesRoot, workspaceId, 'worktree-data'),
-      );
-      const worktreeDataDir = assertStrictlyInside(
-        worktreeDataRootDir,
-        worktreeStorePath('worktree-data', roots, storageKey),
-      );
-      assertStrictlyInside(canonicalDataRoot, worktreeDataDir);
-      assertNoSymlinkBelowRoot(
-        canonicalDataRoot,
-        ['workspaces', workspaceId, 'worktree-data', storageKey],
-        lstatFn,
-      );
-      return worktreeDataDir;
+      return confinedDataDir(workspaceId, worktreeStorageKeyOfRow(row));
+    },
+
+    getCoworkHomeDataDir(workspaceId): string {
+      validateLookupInputs(workspaceId, COWORK_HOME_WORKTREE_ID);
+      const manifest = readManifest(workspaceId);
+      if (
+        manifest.authority !== 'ok' ||
+        workspaceManifestType(manifest.document) !== 'cowork'
+      )
+        throw new DaemonWorkspaceS2ScopeUnservedError(
+          'workspace_scope_unverified',
+          'Workspace manifest could not be verified as a Cowork workspace.',
+        );
+      return confinedDataDir(workspaceId, COWORK_HOME_WORKTREE_ID);
     },
 
     isWorkspaceWorktreeRecentlyRemoved(workspaceId, worktreeId, createdAt) {
-      // Non-throwing fail-closed predicate: any unserved scope, invalid ID,
-      // confinement failure, unverified manifest, unreadable/absent registry,
-      // missing row, or incarnation mismatch returns `true` so callers fall
-      // through to the authoritative W5 list read instead of trusting a cache.
       try {
         validateLookupInputs(workspaceId, worktreeId);
         readServedManifestDocument(workspaceId);

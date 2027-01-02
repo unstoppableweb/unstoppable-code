@@ -3,21 +3,11 @@ import { expect } from '@playwright/test';
 import { countHeapSnapshotShapes } from '../../../../scripts/lib/heapsnapshot-summary.mjs';
 import { seedDemoWorkspaces } from '../electron/demoWorkspaces.mjs';
 
-// Renderer retention of old `projects` lists (docs/planning/2026-11-07-renderer-memory).
-// Each cycle reloads the projects (the path worktree events and file changes
-// take) and selects a worktree row, which is what made render closures chain
-// old lists together. Opt-in, perf profile and local runs only (not CI).
 const WARMUP_CYCLES = 20;
 const MEASURED_CYCLES = 40;
 const CYCLE_PAUSE_MS = 250;
 const SETTLE_MS = 2_000;
 
-/**
- * Growth allowed between the warmed-up and the final snapshot. With phase 01
- * (structural sharing) a cycle retains under 1 project object; before it, about
- * 10. Discovery data must never be copied. `MediaQuerySet` growth guards the
- * Chrome 156 table rule (#8326). Animations and listeners are reported only.
- */
 export const PROJECTS_RETENTION_CEILINGS = Object.freeze({
   projectObjectsPerCycle: 2,
   discoveryObjects: 0,
@@ -33,7 +23,6 @@ const COUNTED_SHAPES = Object.freeze({
 });
 
 export function prepareProjectsRetention(userDataDir) {
-  // The first-wave demo set: several workspaces, each with a worktree row.
   seedDemoWorkspaces({ userDataDir });
   return {};
 }
@@ -44,8 +33,6 @@ async function countRetention(cdp) {
   await cdp.send('HeapProfiler.collectGarbage');
   const snapshot = new PassThrough();
   const counted = countHeapSnapshotShapes(snapshot, COUNTED_SHAPES);
-  // Observed now so a failed snapshot surfaces below, not as an unhandled
-  // rejection that would end the whole perf runner.
   counted.catch(() => undefined);
   const onChunk = ({ chunk }) => snapshot.write(chunk);
   cdp.on('HeapProfiler.addHeapSnapshotChunk', onChunk);
@@ -81,7 +68,6 @@ async function worktreeCycler(page) {
   return {
     rowCount,
     cycle: async (index) => {
-      // requireSuccess: a failed reload must fail the run, not count as a cycle.
       await page.evaluate(() =>
         window.__canopyProjectsTestApi.loadProjects({ requireSuccess: true }),
       );
@@ -92,11 +78,6 @@ async function worktreeCycler(page) {
   };
 }
 
-/**
- * Runs before the measured window: heap snapshots freeze the renderer for
- * seconds, which the responsiveness verdict would otherwise report as a hang.
- * An exceeded ceiling throws, so the scenario fails.
- */
 export async function measureProjectsRetention({ page, fixture }) {
   const { rowCount, cycle } = await worktreeCycler(page);
   const cdp = await page.context().newCDPSession(page);
@@ -142,10 +123,6 @@ export async function measureProjectsRetention({ page, fixture }) {
   }
 }
 
-/**
- * The measured window only settles: worktree-switch responsiveness belongs to
- * the `worktrees` scenario, and timing it here made this verdict host noise.
- */
 export async function runProjectsRetention({ page, fixture }) {
   await page.waitForTimeout(SETTLE_MS);
   return { projectsRetention: fixture.projectsRetention };

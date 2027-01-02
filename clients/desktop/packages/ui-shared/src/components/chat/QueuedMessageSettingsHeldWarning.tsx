@@ -5,7 +5,6 @@ import { Tooltip } from '../../primitives/Tooltip';
 
 export const QUEUED_MESSAGE_SETTINGS_HELD_TITLE = 'New settings are waiting';
 
-/** How the tooltip names each held setting, mid-sentence. */
 export const SETTINGS_HELD_CHANGE_LABELS: Readonly<
   Record<SettingsHeldChange, string>
 > = {
@@ -26,20 +25,12 @@ export const SETTINGS_HELD_CHANGE_LABELS: Readonly<
 const STEER_EFFECT =
   'Steer adds this message to the current reply without them.';
 
-/** `a`, `a and b`, `a, b and c`. */
 function joinLabels(labels: readonly string[]): string {
   return labels.length < 2
     ? (labels[0] ?? '')
     : `${labels.slice(0, -1).join(', ')} and ${labels[labels.length - 1]}`;
 }
 
-/**
- * What Steer and Interrupt do on a queued message while the chat's changed
- * settings wait for live background work. Steer joins the running reply on
- * the settings it already has; Interrupt stops that reply, and the message
- * then waits for the work like any other send. Names what changed when the
- * host says, and only the actions the row offers.
- */
 export function queuedMessageSettingsHeldDescription({
   changes = [],
   steer,
@@ -65,11 +56,6 @@ export function queuedMessageSettingsHeldDescription({
     .join(' ');
 }
 
-/**
- * Warning beside a queued message's Steer and Interrupt while the chat's
- * changed settings wait for live background work. Pure display: the host
- * decides when to mount it from its own queue state.
- */
 export function QueuedMessageSettingsHeldWarning({
   changes,
   steer,
@@ -89,7 +75,6 @@ export function QueuedMessageSettingsHeldWarning({
       label={QUEUED_MESSAGE_SETTINGS_HELD_TITLE}
       description={description}
     >
-      {/* Focusable so keyboard users can open the explanation. */}
       <span
         role="img"
         tabIndex={0}

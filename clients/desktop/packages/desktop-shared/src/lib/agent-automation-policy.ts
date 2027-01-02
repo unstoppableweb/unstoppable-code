@@ -3,6 +3,7 @@ import type {
   AutomationCreateRequest,
   AutomationUpdateRequest,
 } from '../types';
+import { unmatchedBuiltinActionMessage } from '@canopy/pipeline-interop/builtin-action-name';
 import { resolveAutomationPipelineTarget } from './automation-pipeline-target';
 
 export const WORKTREE_SESSION_PROMPT_CREATE_POLICY_ERROR =
@@ -23,6 +24,20 @@ export const WORKTREE_SESSION_PROMPT_RETARGET_POLICY_ERROR =
 export const AGENT_AUTOMATION_SESSION_AUTHORITY_POLICY_ERROR =
   "Agent automation.* actions cannot change an existing chat's model, plan mode, approval mode, or plugins.";
 
+export const AGENT_AUTOMATION_FULL_ACCESS_POLICY_ERROR =
+  'Only the person can set Full access or edit an automation that uses it. Ask them to make this change in the automation editor.';
+
+export const AGENT_AUTOMATION_WORKFLOW_ERRORS = {
+  'full-access': AGENT_AUTOMATION_FULL_ACCESS_POLICY_ERROR,
+  unverified:
+    "Couldn't verify the workflow's approval mode. Ask the person to review the workflow in Workflows.",
+  unreadable:
+    "Couldn't read this workflow's saved data, so its approval mode can't be checked. Try again, or ask the person to open it in Workflows.",
+} as const;
+
+export const AGENT_AUTOMATION_SHARED_WORKFLOW_DELETE_POLICY_ERROR =
+  "Other schedules run this automation's workflow, which may use Full access. Ask the person to delete the automation.";
+
 export const AGENT_AUTOMATION_IF_COMMAND_POLICY_ERROR =
   'If Command gates cannot be configured or executed through agent automation.* actions.';
 
@@ -34,6 +49,26 @@ export const AGENT_AUTOMATION_OWNER_POLICY_ERROR =
 
 export const AGENT_AUTOMATION_SHARED_PIPELINE_PIN_POLICY_ERROR =
   'Shared pipeline approval must be completed explicitly in Workflows.';
+
+export type AgentWorkflowRestriction =
+  | keyof typeof AGENT_AUTOMATION_WORKFLOW_ERRORS
+  | { readonly unmatchedAction: string };
+
+export type AgentAutomationPolicyAction =
+  | AutomationAction
+  | AgentWorkflowRestriction;
+
+export function agentWorkflowRestrictionError(
+  restriction: AgentWorkflowRestriction,
+): string {
+  return typeof restriction === 'string'
+    ? AGENT_AUTOMATION_WORKFLOW_ERRORS[restriction]
+    : `${unmatchedBuiltinActionMessage(restriction.unmatchedAction)} Ask the person to correct it in Workflows.`;
+}
+
+export function hasAutomationFullAccess(action: AutomationAction): boolean {
+  return 'approvalMode' in action && action.approvalMode === 'full-access';
+}
 
 function sharedPipelineInstallPinChanged(
   currentAction: AutomationAction,
@@ -67,21 +102,17 @@ function sharedPipelineInstallPinChanged(
   );
 }
 
-/**
- * Pure policy for agent-authored automation creation. Runtime feature flags,
- * persistence, and target validation intentionally remain at their owning
- * process boundary.
- */
 export function validateAgentAutomationCreatePolicy(
   request: Pick<
     AutomationCreateRequest,
     'action' | 'ifCommand' | 'executionContext'
   >,
 ): string | null {
-  // Only a trusted host caller names an owner; an agent's automation is bound
-  // the way any other is.
   if (request.executionContext !== undefined) {
     return AGENT_AUTOMATION_OWNER_POLICY_ERROR;
+  }
+  if (hasAutomationFullAccess(request.action)) {
+    return AGENT_AUTOMATION_FULL_ACCESS_POLICY_ERROR;
   }
   if (request.ifCommand?.trim()) {
     return AGENT_AUTOMATION_IF_COMMAND_POLICY_ERROR;
@@ -94,17 +125,31 @@ export function validateAgentAutomationCreatePolicy(
     : null;
 }
 
-/**
- * Pure policy for agent-authored automation updates. Lifecycle/content edits
- * remain permitted, including disabling a protected session activity. Only an
- * action replacement can convert or retarget the protected action kind.
- */
+export function isAgentAutomationPause(
+  patch: Omit<AutomationUpdateRequest, 'id'>,
+): boolean {
+  return patch.enabled === false && Object.keys(patch).length === 1;
+}
+
 export function validateAgentAutomationUpdatePolicy(
-  currentAction: AutomationAction,
+  currentAction: AgentAutomationPolicyAction,
   patch: Omit<AutomationUpdateRequest, 'id'>,
   currentIfCommand?: string,
   currentAgentScheduled?: boolean,
 ): string | null {
+  if (patch.action && hasAutomationFullAccess(patch.action)) {
+    return AGENT_AUTOMATION_FULL_ACCESS_POLICY_ERROR;
+  }
+  if (typeof currentAction === 'string' || 'unmatchedAction' in currentAction) {
+    return isAgentAutomationPause(patch)
+      ? null
+      : agentWorkflowRestrictionError(currentAction);
+  }
+  if (hasAutomationFullAccess(currentAction)) {
+    return isAgentAutomationPause(patch)
+      ? null
+      : AGENT_AUTOMATION_FULL_ACCESS_POLICY_ERROR;
+  }
   if (currentAgentScheduled && patch.action !== undefined) {
     return AGENT_SCHEDULED_SEND_EDIT_POLICY_ERROR;
   }
@@ -162,9 +207,6 @@ export function validateAgentAutomationUpdatePolicy(
     return WORKTREE_SESSION_PROMPT_RETARGET_POLICY_ERROR;
   }
 
-  // Session automations run inside a pre-existing chat. An agent may edit the
-  // text or schedule, but cannot grant itself more authority through the
-  // automation record that a trusted composer created.
   const authorityFields = [
     'model',
     'modelConfig',
@@ -183,9 +225,6 @@ export function validateAgentAutomationUpdatePolicy(
     return AGENT_AUTOMATION_SESSION_AUTHORITY_POLICY_ERROR;
   }
 
-  // Prompt references can implicitly enable plugin tools at execution time.
-  // Keep the plugin identities fixed while still allowing ordinary text and
-  // file-reference edits to a trusted session automation.
   const pluginIdentities = (
     action: Extract<AutomationAction, { type: 'worktree_session_prompt' }>,
   ): string[] =>
@@ -211,13 +250,6 @@ export function validateAgentAutomationRunPolicy(
     : null;
 }
 
-/**
- * The project an automation action targets, for the code and cowork agent
- * owner rule. App Advisor prompts have no owner and follow the App Advisor
- * access setting instead. A pipeline with no project (`global`) is owned by
- * its saved `executionContext`, not by a project. An action without a usable
- * project ID is unknown, and callers treat it as not disclosed.
- */
 export type AgentAutomationTargetProject =
   | { kind: 'project'; projectId: string; worktreeId?: string }
   | { kind: 'app_advisor' }

@@ -13,12 +13,6 @@ import {
   type CollectionStore,
 } from './collection-store';
 
-/**
- * `core.catalog.collection.{index.get,get,save,delete}` over the one local
- * Collection store (CAN-9911 T02). The core daemon serves them over its data
- * root; Electron main never serves them in process.
- */
-
 const REFUSAL_CODES: Record<
   CollectionStoreRefusal['code'],
   CatalogCollectionStoreErrorCode
@@ -30,19 +24,12 @@ const REFUSAL_CODES: Record<
   rollback_changed: 'core.catalog.collectionStore.rollbackChanged',
 };
 
-/**
- * Refusals keep the words main's store always showed. Any other failure is
- * a file the core could not read or write: reported without its message,
- * which can carry a host path.
- */
 function asOperationError(
   error: unknown,
   query: boolean,
   signal: AbortSignal,
 ): unknown {
   if (error instanceof CanopyOperationError) return error;
-  // The caller cancelled or its lease ended: the store stopped before its next
-  // rename, or restored what it had started.
   if (signal.aborted)
     return new CanopyOperationError({
       kind: 'cancelled',

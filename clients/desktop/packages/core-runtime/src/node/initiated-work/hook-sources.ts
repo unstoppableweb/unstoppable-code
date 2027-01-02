@@ -19,15 +19,6 @@ import type {
   HookOverrides,
 } from '../workspace/workspace-config-types';
 
-/*
- * Layered hook source policy behind `core.initiatedWork.source.list` and
- * `.get`. A target's hooks come from a source-controlled base layer
- * (`canopy.json` of the checkout or of the project root), an optional project
- * manifest repo entry, and the machine-local layer. Hosts read the layers and
- * own every effect; this module only combines them.
- */
-
-/** The action fields the layering consults; hosts keep their own action type. */
 export interface PortableHookAction {
   readonly type: string;
   readonly prompt?: string;
@@ -52,11 +43,8 @@ export type HookLayerScope = CoreHookSourceTarget['kind'];
 
 export interface HookSourceLayerInputs<TAction> {
   scope: HookLayerScope;
-  /** Source-controlled hooks: the checkout's `canopy.json`, or the project root's for `workspace-root`. */
   sourceHooks: Readonly<Record<string, TAction[]>> | undefined;
-  /** `workspace-repo` only: the repo entry in the project manifest. */
   manifestHooks?: Readonly<Record<string, TAction[] | null>> | undefined;
-  /** Machine-local hooks as persisted, including overlay stubs. */
   localHooks: Readonly<Record<string, TAction[] | null>> | undefined;
 }
 
@@ -66,15 +54,9 @@ export interface HookOwnerBinding<TAction> {
 }
 
 export interface BindLocalHooksOptions {
-  /**
-   * When true on a read-only host (core-daemon), detect unbound organization
-   * source hooks and refuse with `core.initiatedWork.source.bindingPending`
-   * instead of writing during a query.
-   */
   readonly bindOrganizationHooks?: boolean;
 }
 
-/** Applies the host's ownership decision to the local layer before it is overlaid. */
 export type BindLocalHooks<TAction> = (
   resolvedSoFar: HookSourceMap<TAction>,
   options?: BindLocalHooksOptions,
@@ -109,7 +91,6 @@ export function isDisabledHookSource(source: CoreHookSourceOrigin): boolean {
   return DISABLED_SOURCES.has(source);
 }
 
-/** Resolves a target's effective hooks, most specific layer last. */
 export async function resolveLayeredHookSources<
   TAction extends PortableHookAction,
 >(
@@ -135,7 +116,6 @@ export async function resolveLayeredHookSources<
   return resolved;
 }
 
-/** The layers that define one trigger, most specific first, with the winner marked. */
 export function collectHookSourceLayers<TAction>(
   inputs: HookSourceLayerInputs<TAction>,
   triggerName: string,
@@ -162,7 +142,6 @@ export function collectHookSourceLayers<TAction>(
   return layers;
 }
 
-/** The winning layer's actions; a disabled winner yields null. */
 export function effectiveHookSourceActions<TAction>(
   layers: readonly HookSourceLayer<TAction>[],
 ): TAction[] | null {
@@ -185,7 +164,6 @@ function buildHookSourceLayer<TAction>(
   return null;
 }
 
-/** Marks every active layer after the first resolved one as overridden. */
 export function assignEffectiveSourceLayerStatus<
   TLayer extends { status: 'active' | 'overridden' | 'disabled' | 'absent' },
 >(layers: TLayer[]): void {
@@ -253,12 +231,10 @@ function isPluginSelectionOverlayAction(action: PortableHookAction): boolean {
   );
 }
 
-// Mirrors `getChatHookActionOverlayKey`: a chat action's identity is its prompt.
 function chatOverlayKey(action: PortableHookAction): string {
   return `chat:${(action.prompt ?? '').trim()}`;
 }
 
-/** Scope is the containing local config; trigger, source and id identify its binding. */
 function applyLocalExecutionContextOverlays<TAction extends PortableHookAction>(
   resolved: HookSourceMap<TAction>,
   hooks: Readonly<Record<string, TAction[] | null>> | undefined,
@@ -267,7 +243,6 @@ function applyLocalExecutionContextOverlays<TAction extends PortableHookAction>(
   for (const [trigger, actions] of Object.entries(hooks ?? {})) {
     const field = resolved[trigger];
     if (!field?.actions || !Array.isArray(actions)) continue;
-    // Organization overlays cannot outlive the owner that enabled them.
     const overlays = actions
       .filter(isExecutionContextOverlay)
       .filter(
@@ -308,11 +283,6 @@ function applyLocalExecutionContextOverlays<TAction extends PortableHookAction>(
   }
 }
 
-/**
- * Source-control setup retains full local hook actions only to remember each
- * machine's runtime plugin selections. Keep those selections local without
- * letting the retained action copy shadow later source-controlled edits.
- */
 function applyLocalPluginSelectionOverlays<TAction extends PortableHookAction>(
   resolved: HookSourceMap<TAction>,
   hooks: Readonly<Record<string, TAction[] | null>> | undefined,
@@ -385,25 +355,17 @@ function applyLocalPluginSelectionOverlays<TAction extends PortableHookAction>(
   }
 }
 
-// ---------------------------------------------------------------------------
-// core.initiatedWork.source.list / .get
-// ---------------------------------------------------------------------------
-
 export interface HookSourceLayerRead<TAction> {
   layers: HookSourceLayerInputs<TAction>;
   bindLocalHooks: BindLocalHooks<TAction>;
 }
 
 export interface CoreHookSourceHost<TAction extends PortableHookAction> {
-  /** Reads a target's layers from trusted host state; params never carry paths. */
   readLayers(
     target: CoreHookSourceTarget,
   ): Promise<HookSourceLayerRead<TAction>>;
-  /** Whether a host error rejected a target identifier before any read. */
   isInvalidTarget(error: unknown): boolean;
-  /** Receives the host-typed resolution, for in-process compatibility projections. */
   observeResolved?(resolved: HookSourceMap<TAction>): void;
-  /** Receives the host-typed layers, for in-process compatibility projections. */
   observeLayers?(layers: HookSourceLayer<TAction>[]): void;
 }
 
@@ -420,8 +382,6 @@ export interface CoreInitiatedWorkSourceHandlers {
   };
 }
 
-// Results cross the binding as JSON: undefined members are dropped, as any
-// serializing binding would drop them.
 function jsonMembers(value: unknown): unknown {
   if (Array.isArray(value)) return value.map(jsonMembers);
   if (value === null || typeof value !== 'object') return value;
@@ -447,13 +407,6 @@ function isUnsafeConfigRefusal(error: unknown): boolean {
   );
 }
 
-/**
- * Both canopy.json reads of a workspace repository, settled together: an
- * unsafe candidate in either refuses as `unsafeConfig` however the reads
- * interleave, so a malformed sibling can never answer first as an untyped
- * failure that sends a caller to an in-process re-read. Otherwise the repo
- * read's failure, then the workspace root's.
- */
 export async function settleManifestReads<TRepo, TRoot>(
   repoRead: Promise<TRepo>,
   rootRead: Promise<TRoot>,
@@ -467,8 +420,6 @@ export async function settleManifestReads<TRepo, TRoot>(
   throw failures.find(isUnsafeConfigRefusal) ?? failures[0];
 }
 
-// The original error stays the runtime cause so in-process projections can
-// rethrow it with its exact message.
 function typedError<TAction extends PortableHookAction>(
   error: unknown,
   host: CoreHookSourceHost<TAction>,

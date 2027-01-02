@@ -51,22 +51,6 @@ import type { AssistantMode } from '../../types/assistant-mode';
 import type { WorkspaceType } from '../../types/workspace-type';
 import type { LedgerCallerBindingRegistration } from './caller-bindings';
 
-/*
- * The Feed (Agent Ledger) tools runtime: AddFeedEntry, SearchFeedEntries and
- * UpdateFeedEntry for one provider session (a chat, a managed delegate's run
- * or a pipeline agent's attempt). It turns each tool call into `core.ledger.*`
- * operations on its host's dispatcher, as the caller its host binds, and
- * renders the result. Scope, actor, author details and time come from that
- * binding, never from tool arguments; the protocol tool schemas reject
- * unknown keys.
- *
- * Hosts supply the dispatcher, the binding registry, the exposure gate's
- * reads and the prompt (`LedgerToolsHost`): Electron main on desktop
- * (`apps/desktop-app/src/main/canopy-tools/ledger-tools-runtime.ts`), and the
- * pipeline runner for cloud runs (CAN-6422).
- */
-
-// The tool result shapes are the protocol's, shared with the cloud surface.
 export {
   ledgerUnavailableResult,
   type LedgerToolTextResult,
@@ -78,7 +62,6 @@ export type LedgerToolKey = Extract<
   'add_ledger_entry' | 'search_ledger_entries' | 'update_ledger_entry'
 >;
 
-/** The harness a session's agent runs on, recorded in author details. */
 export type LedgerHarness =
   | 'claude'
   | 'codex'
@@ -86,122 +69,70 @@ export type LedgerHarness =
   | 'opencode'
   | 'antigravity';
 
-/** The chat a session's Ledger tools speak for. */
 export interface LedgerChatTarget {
   readonly projectId: string;
-  /**
-   * A code worktree ID, or a Cowork or App Advisor Work Entry ID in the
-   * worktree slot.
-   */
   readonly worktreeId: string;
   readonly chatId: string;
   readonly assistantMode?: AssistantMode;
 }
 
-/** A container incarnation, as the exposure gate resolved it. */
 export interface LedgerChatScope {
   readonly container: LedgerContainer;
   readonly containerCreatedAt: string;
 }
 
-/** The session settings recorded as an entry's author details. */
 export interface LedgerChatSettings {
   readonly model: string | null;
   readonly thinkingEffort: string | null;
   readonly planMode: boolean;
-  /**
-   * The effective mode when the surface has its own (a pipeline step's
-   * permission preset); otherwise `planMode` decides plan or default.
-   */
   readonly mode?: string;
 }
 
-/** Who spawned a managed delegate. */
 export type LedgerDelegateParent =
-  /** The chat the session targets: the root chat of the delegation. */
   | { readonly kind: 'chat' }
-  /** For a nested delegate, the delegate one level up. */
   | {
       readonly kind: 'managed_delegation';
       readonly delegationId: string;
       readonly description: string | null;
     };
 
-/**
- * A managed delegate a session's Ledger tools speak for: one run of the
- * delegation, in the Ledger of its root chat's scope. The delegate records as
- * its own actor, never as the chat or delegate that spawned it.
- */
 export interface LedgerDelegateCaller {
-  /** The durable delegation ID: the delegate's actor, kept across follow-ups. */
   readonly delegationId: string;
-  /** The delegate's task description, shown as its name. */
   readonly description: string;
-  /** The run generation holding the tools, and the binding's generation. */
   readonly runGeneration: number;
   readonly parent: LedgerDelegateParent;
-  /**
-   * False once the run is stopping or its parent session released it, so the
-   * tools refuse every call from then on.
-   */
   readonly isLive: () => boolean;
 }
 
-/**
- * A desktop-run pipeline agent a session's Ledger tools speak for: one
- * attempt of an agent step, in the Ledger of the worktree its execution runs
- * in. It records as its own actor, the attempt's agent session, never as the
- * person or chat that ran the pipeline.
- */
 export interface LedgerPipelineAgentCaller {
   readonly executionId: string;
-  /** The job as it ran; each matrix variant is its own. */
   readonly physicalJobId: string;
   readonly logicalJobId: string;
   readonly stepId: string;
-  /** 1-based. */
   readonly attempt: number;
   readonly iteration: number;
-  /** The host-minted agent session: the actor, kept when its checkpoint resumes. */
   readonly agentSessionId: string;
-  /** The session of the attempt this retry replaces. */
   readonly predecessorAgentSessionId?: string;
-  /** The recovery checkpoint this run resumes. */
   readonly checkpointId?: string;
-  /** The agent's name as the Ledger shows it. */
   readonly displayName: string;
-  /**
-   * The step's configured secret values, masked out of every entry the agent
-   * writes, whatever their shape.
-   */
   readonly secretValues?: readonly string[];
-  /** False once the attempt settled or paused, so the tools refuse calls. */
   readonly isLive: () => boolean;
 }
 
-/** The provider invocation behind one tool call. */
 export interface LedgerToolInvocation {
-  /**
-   * The exact provider invocation identity (a Claude tool_use ID, or a Codex
-   * thread/turn/call ID). Retries and replays of one invocation carry the
-   * same value, so a key derived from it deduplicates them.
-   */
   readonly invocationId?: string;
   readonly signal?: AbortSignal;
 }
 
-/** What `executeCanopyInjectedTool` needs from a session's Ledger tools. */
 export interface LedgerToolsRuntime {
   execute(
     key: LedgerToolKey,
     rawArgs: unknown,
     invocation?: LedgerToolInvocation,
   ): Promise<LedgerToolTextResult>;
-  /** Host-owned dispatcher operations for delegation Feed hand-off. */
   readonly delegationFeed?: LedgerDelegationFeedRuntime;
 }
 
-/** A content-free revision snapshot retained from spawn preflight. */
 export interface LedgerDelegationFeedEntrySnapshot {
   readonly entryId: string;
   readonly revision: number;
@@ -212,12 +143,10 @@ export interface LedgerDelegationFeedEntrySnapshot {
 }
 
 export interface LedgerDelegationFeedValidation {
-  /** Invalid listed IDs are all reported, so the caller can repair one call. */
   readonly invalid: readonly {
     readonly entryId: string;
     readonly reason: string;
   }[];
-  /** Snapshots include the listed roots and permitted open descendants. */
   readonly listed: readonly LedgerDelegationFeedEntrySnapshot[];
   readonly subtasks: readonly LedgerDelegationFeedEntrySnapshot[];
 }
@@ -229,17 +158,11 @@ export interface LedgerDelegationFeedUpdate {
   readonly idempotencyKey: string;
 }
 
-/** Dispatcher-only authorization filters; never part of injected tool input. */
 export type LedgerDelegationFeedSearch = LedgerSearchEntriesToolInput & {
   readonly updatableByCaller?: true;
   readonly ownerDelegationId?: string;
 };
 
-/**
- * The only Feed surface delegation host code may use. Each member resolves
- * this session's trusted caller and dispatches core.ledger.*; it never exposes
- * the dispatcher, store, or actor binding to delegation code.
- */
 export interface LedgerDelegationFeedRuntime {
   validateTaskIds(
     entryIds: readonly string[],
@@ -266,7 +189,6 @@ export interface LedgerDelegationFeedRuntime {
   ): Promise<readonly { readonly entryId: string; readonly title: string }[]>;
 }
 
-/** The Ledger operations a session dispatches, as its host serves them. */
 export type LedgerToolsDispatcher = Pick<
   CanopyDispatcher<
     typeof LEDGER_QUERY_DEFINITIONS,
@@ -275,46 +197,27 @@ export type LedgerToolsDispatcher = Pick<
   'query' | 'instruction'
 >;
 
-/** The caller-binding registry operations a session uses. */
 export interface LedgerToolsBindingRegistry {
   register(registration: LedgerCallerBindingRegistration): string;
   resolve(bindingId: string): unknown;
   revoke(bindingId: string): boolean;
 }
 
-/**
- * Host capabilities behind the gate and the runtime. The desktop host reads
- * the app's flag service, preferences, registries and persistence; tests
- * substitute their own.
- */
 export interface LedgerToolsHost {
-  /** Reports an unexpected (non-operation) tool failure; never given the error text. */
   readonly onUnexpectedError?: (error: unknown) => void;
   readonly dispatcher: () => LedgerToolsDispatcher | null;
-  /**
-   * What the agent tools' calls go through: the host's table of the
-   * operations agents are granted (CAN-4125), over its dispatcher.
-   */
   readonly agentDispatcher: (
     dispatcher: LedgerToolsDispatcher,
   ) => LedgerToolsDispatcher;
-  /** The caller a binding's calls are made as. */
   readonly caller: (bindingId: string) => CanopyCallerDescriptor;
-  /** The Feed block of a session's system prompt. */
   readonly systemPrompt: (options: LedgerChatToolsSessionOptions) => string;
   readonly registry: () => LedgerToolsBindingRegistry;
-  /** `canopy-ledger-enabled`. */
   readonly isFlagEnabled: () => boolean;
-  /** The "Agents add to the Feed" setting; fails closed. */
   readonly isRecordingEnabled: () => Promise<boolean>;
   readonly workspaceType: (projectId: string) => WorkspaceType | null;
   readonly containerCreatedAt: (
     container: LedgerContainer,
   ) => Promise<string | null>;
-  /**
-   * A container's creation time, looked up without binding a scope: what an
-   * open session's recheck reads. Defaults to `containerCreatedAt`.
-   */
   readonly findContainerCreatedAt?: (
     container: LedgerContainer,
   ) => Promise<string | null>;
@@ -322,11 +225,9 @@ export interface LedgerToolsHost {
     container: LedgerContainer,
     chatId: string,
   ) => Promise<string | null>;
-  /** False only once a `stat` shows the database does not exist. */
   readonly databaseMayExist: () => Promise<boolean>;
 }
 
-/** Open statuses: the ones an owner keeps current. */
 const OPEN_LEDGER_STATUSES: readonly LedgerStatus[] = [
   'TODO',
   'IN_PROGRESS',
@@ -336,9 +237,7 @@ const OPEN_LEDGER_STATUSES: readonly LedgerStatus[] = [
 const DELEGATION_FEED_SUBTASK_LIMIT = 200;
 const DELEGATION_FEED_AUTHORIZATION_BATCH_SIZE = 25;
 
-/** Matches the dispatcher's request-metadata bound on idempotency keys. */
 const IDEMPOTENCY_KEY_MAX_LENGTH = 512;
-/** Open entries the turn-start assignment hint reads. */
 const ASSIGNMENT_HINT_PAGE_SIZE = 25;
 const ASSIGNMENT_HINT_TIMEOUT_MS = 1_000;
 const ASSIGNMENT_OPERATION_LIMIT = 3;
@@ -353,24 +252,10 @@ export interface LedgerChatToolsSessionOptions {
   readonly target: LedgerChatTarget;
   readonly scope: LedgerChatScope;
   readonly harness: LedgerHarness;
-  /**
-   * The names the session's agent calls the tools by, when its surface
-   * renames them (App Advisor's own server). Defaults to the harness's
-   * injected-tool names.
-   */
   readonly toolNames?: LedgerToolNames;
-  /** The session's live settings, read when a binding is (re)registered. */
   readonly readSettings: () => LedgerChatSettings;
   readonly selectedRepoId?: string;
-  /**
-   * Set for a managed delegate's run: the tools then speak for the delegate
-   * (role `managed_delegation`) in the target chat's scope, not for the chat.
-   */
   readonly delegate?: LedgerDelegateCaller;
-  /**
-   * Set for a pipeline agent's attempt: the tools speak for that agent (role
-   * `pipeline_agent`) in the Ledger of the target's worktree.
-   */
   readonly pipelineAgent?: LedgerPipelineAgentCaller;
   readonly host: LedgerToolsHost;
 }
@@ -384,18 +269,7 @@ type CallerResolution =
       readonly reason: LedgerToolsUnavailableReason;
     };
 
-/**
- * One provider session's Ledger tools, for a chat, one run of a managed
- * delegate or one attempt of a pipeline agent. The session registers a caller
- * binding on first use and reuses it; a settings change replaces it, and
- * `dispose` revokes it. Bindings never persist.
- */
 export class LedgerChatToolsSession implements LedgerToolsRuntime {
-  /**
-   * Unique per session in this process; keys derived from provider
-   * invocations include it. A chat's binding carries it as its generation;
-   * a delegate's carries the run generation instead.
-   */
   readonly runtimeGeneration: number;
   private readonly options: LedgerChatToolsSessionOptions;
   private readonly host: LedgerToolsHost;
@@ -404,13 +278,11 @@ export class LedgerChatToolsSession implements LedgerToolsRuntime {
   private callerQueue: Promise<unknown> = Promise.resolve();
   private disposed = false;
   private selfActorId: string | null = null;
-  /** Open entries owned by this chat, by ID, at the revision it last saw. */
   private knownAssignments = new Map<string, number>();
   private assignmentBaseline = false;
   private readyOperations = new Map<string, boolean>();
   private operationHintOffset = 0;
   private seenHandbacks = new Map<string, number>();
-  /** Changed entries whose handback history a capped or failed turn did not read. */
   private pendingHandbackChecks = new Set<string>();
   private readonly delegationFeedPort: LedgerDelegationFeedRuntime | undefined;
 
@@ -449,12 +321,10 @@ export class LedgerChatToolsSession implements LedgerToolsRuntime {
     return this.options.scope;
   }
 
-  /** The Ledger block for this session's system prompt or developer instructions. */
   systemPrompt(): string {
     return this.host.systemPrompt(this.options);
   }
 
-  /** Revokes the binding. Later calls answer that the Ledger is unavailable. */
   dispose(): void {
     this.disposed = true;
     const binding = this.binding;
@@ -462,9 +332,7 @@ export class LedgerChatToolsSession implements LedgerToolsRuntime {
     if (binding === null) return;
     try {
       this.host.registry().revoke(binding.id);
-    } catch {
-      // A registry failure must not escape session teardown.
-    }
+    } catch {}
   }
 
   async execute(
@@ -484,7 +352,6 @@ export class LedgerChatToolsSession implements LedgerToolsRuntime {
     }
   }
 
-  /** Host-only forwarding for an already-bound pipeline attempt, never a new writer. */
   async operatePipeline(
     operation: WorkerPipelineOwnerLedgerOperation,
     params: unknown,
@@ -647,7 +514,6 @@ export class LedgerChatToolsSession implements LedgerToolsRuntime {
         for (const entry of result.entries) {
           if (visited.has(entry.entryId)) continue;
           visited.add(entry.entryId);
-          // Walk closed tasks too: an open subtask may sit under one.
           parents.push(entry.entryId);
           if (OPEN_LEDGER_STATUSES.includes(entry.status)) entries.push(entry);
           if (parents.length - 1 > DELEGATION_FEED_SUBTASK_LIMIT) {
@@ -662,9 +528,6 @@ export class LedgerChatToolsSession implements LedgerToolsRuntime {
       }
     }
 
-    // Traverse every branch before applying authority. Filtering during
-    // the walk would hide an authorized grandchild below an entry the caller
-    // cannot itself update.
     const authorized = new Map<string, LedgerEntrySearchItem>();
     for (
       let offset = 0;
@@ -724,7 +587,6 @@ export class LedgerChatToolsSession implements LedgerToolsRuntime {
     delegationId: string,
     signal?: AbortSignal,
   ): Promise<LedgerOwnerCandidatePage> {
-    // The dispatcher narrows the owner lookup to this exact durable delegate.
     const params = { delegationId };
     return this.withDelegationFeedCaller((dispatcher, caller) =>
       dispatcher.query('core.ledger.owners.list', params, {
@@ -792,13 +654,6 @@ export class LedgerChatToolsSession implements LedgerToolsRuntime {
     return run(dispatcher, resolution.caller);
   }
 
-  /**
-   * A short note at the start of a normal turn when entries assigned to this
-   * chat changed since it last saw them, so the agent refreshes owner=self.
-   * Bounded queries; never opens storage when the database does not exist
-   * and never delays a turn beyond its timeout. Undefined when there is
-   * nothing to say.
-   */
   async assignmentHint(
     timeoutMs: number = ASSIGNMENT_HINT_TIMEOUT_MS,
   ): Promise<string | undefined> {
@@ -843,8 +698,6 @@ export class LedgerChatToolsSession implements LedgerToolsRuntime {
       },
       { caller: resolution.caller, signal },
     );
-    // A result that arrives after the timeout was never shown, so it must
-    // not become the baseline the next turn compares against.
     if (signal.aborted) return undefined;
     const seenHandbacks = new Map(this.seenHandbacks);
     const readyOperations = new Map(this.readyOperations);
@@ -892,8 +745,6 @@ export class LedgerChatToolsSession implements LedgerToolsRuntime {
   ): Promise<string[]> {
     const changed = result.entries
       .filter((entry) => {
-        // shortcut: entry.get only exposes ascending history pages. Skip entries
-        // beyond historyPageMax; newest-first or afterRevision reads would lift this limit.
         if (
           (this.knownAssignments.get(entry.entryId) === entry.revision &&
             !this.pendingHandbackChecks.has(entry.entryId)) ||
@@ -936,9 +787,7 @@ export class LedgerChatToolsSession implements LedgerToolsRuntime {
           seen.set(entry.entryId, handbackRevision);
         }
         checked.add(entry.entryId);
-      } catch {
-        // History is best effort, not a reason to delay or refuse the turn.
-      }
+      } catch {}
     }
     return lines;
   }
@@ -974,10 +823,7 @@ export class LedgerChatToolsSession implements LedgerToolsRuntime {
         );
         if (signal.aborted) return [];
         let ready = false;
-        // An empty operation may still be being laid out, not ready to close.
         if (children.entries.length > 0) {
-          // Operations are always roots, so this sees open entries at every
-          // depth, as the close check does. The open operation is one of them.
           const open = await dispatcher.query(
             'core.ledger.entries.search',
             {
@@ -998,9 +844,7 @@ export class LedgerChatToolsSession implements LedgerToolsRuntime {
           );
         }
         next.set(operation.entryId, ready);
-      } catch {
-        // Keep the previous transition state when a best-effort read fails.
-      }
+      } catch {}
     }
     if (signal.aborted) return [];
     return lines;
@@ -1026,15 +870,12 @@ export class LedgerChatToolsSession implements LedgerToolsRuntime {
         if (!current.has(entryId)) removed += 1;
       });
     } else {
-      // Unchanged entries can sit beyond the page; keep what was known.
       this.knownAssignments.forEach((revision, entryId): void => {
         if (!current.has(entryId)) current.set(entryId, revision);
       });
     }
     const firstLook = !this.assignmentBaseline;
     this.assignmentBaseline = true;
-    // Deferred or failed history checks are retried on a later turn without
-    // announcing the entry as changed again.
     this.pendingHandbackChecks = new Set(
       result.entries
         .map((entry) => entry.entryId)
@@ -1059,7 +900,6 @@ export class LedgerChatToolsSession implements LedgerToolsRuntime {
     return `<feed_assignments revision="${revision}" open="${open}">${changeNote}Use ${searchName} with owner "self" to refresh them before continuing.${lines.length === 0 ? '' : `\n${lines.join('\n')}`}</feed_assignments>`;
   }
 
-  /** The host's dispatcher behind the agent tools' table of granted operations (CAN-4125). */
   private agentDispatcher(): LedgerToolsDispatcher | null {
     const dispatcher = this.host.dispatcher();
     return dispatcher === null ? null : this.host.agentDispatcher(dispatcher);
@@ -1073,7 +913,6 @@ export class LedgerChatToolsSession implements LedgerToolsRuntime {
     } catch {
       return 'ledger_disabled';
     }
-    // A delegate's run can stop while the setting is read.
     if (this.hasEnded()) return 'session_ended';
     if (this.agentDispatcher() === null) return 'ledger_runtime_unavailable';
     return null;
@@ -1103,7 +942,6 @@ export class LedgerChatToolsSession implements LedgerToolsRuntime {
             ...(invocation.signal ? { signal: invocation.signal } : {}),
           },
         );
-        // The author of an entry this chat added is this chat.
         this.selfActorId ??= receipt.entry.author.actorId;
         return receipt;
       },
@@ -1162,7 +1000,6 @@ export class LedgerChatToolsSession implements LedgerToolsRuntime {
     if (resolution.kind !== 'caller') {
       return ledgerUnavailableResult(resolution.reason);
     }
-    // Checked again with nothing left to await before the dispatch.
     if (this.hasEnded()) return ledgerUnavailableResult('session_ended');
     const idempotencyKey = this.idempotencyKey(requestKey, invocation);
     try {
@@ -1173,7 +1010,6 @@ export class LedgerChatToolsSession implements LedgerToolsRuntime {
         try {
           additionalLine = await afterSuccess(dispatcher, resolution.caller);
         } catch {
-          // A follow-up hint must never turn a committed write into a failure.
           additionalLine = undefined;
         }
       }
@@ -1186,7 +1022,6 @@ export class LedgerChatToolsSession implements LedgerToolsRuntime {
     }
   }
 
-  /** Suggests open operation parents for a newly added top-level task. */
   private async openOperationsHint(
     dispatcher: LedgerToolsDispatcher,
     caller: CanopyCallerDescriptor,
@@ -1212,7 +1047,6 @@ export class LedgerChatToolsSession implements LedgerToolsRuntime {
           .search,
       );
     } catch {
-      // The write already committed; a failed or cancelled hint is best effort.
       return undefined;
     }
   }
@@ -1235,7 +1069,6 @@ export class LedgerChatToolsSession implements LedgerToolsRuntime {
     if (resolution.kind !== 'caller') {
       return ledgerUnavailableResult(resolution.reason);
     }
-    // Checked again with nothing left to await before the dispatch.
     if (this.hasEnded()) return ledgerUnavailableResult('session_ended');
     try {
       const result = await dispatcher.query(
@@ -1269,7 +1102,6 @@ export class LedgerChatToolsSession implements LedgerToolsRuntime {
     if (self !== undefined) this.selfActorId ??= self.actor.actorId;
   }
 
-  /** Keeps the assignment baseline current with this chat's own changes. */
   private noteOwnEntry(entry: LedgerEntry): void {
     if (this.selfActorId === null) return;
     if (
@@ -1282,16 +1114,6 @@ export class LedgerChatToolsSession implements LedgerToolsRuntime {
     }
   }
 
-  /**
-   * An explicit requestKey is the model's retry key, and it holds across
-   * sessions. Otherwise the key comes from the exact provider invocation, so
-   * a retry of that call within this session dedupes (the Claude CLI resends
-   * its tool_use ID after MCP session recovery) while a new call never
-   * aliases an earlier receipt. The session generation stays in the key
-   * because the fallback JSON-RPC request IDs are unique only per
-   * connection, so a replay in a later session needs a requestKey to dedupe.
-   * Receipts are already scoped to this ledger, actor and operation.
-   */
   private idempotencyKey(
     requestKey: string | undefined,
     invocation: LedgerToolInvocation,
@@ -1301,23 +1123,19 @@ export class LedgerChatToolsSession implements LedgerToolsRuntime {
       invocation.invocationId !== undefined &&
       invocation.invocationId.length > 0
         ? `invocation:${this.options.harness}:${this.runtimeGeneration}:${invocation.invocationId}`
-        : // No provider identity: a fresh key is safe but cannot dedupe.
-          `call:${randomUUID()}`;
+        : `call:${randomUUID()}`;
     return key.length <= IDEMPOTENCY_KEY_MAX_LENGTH
       ? key
       : `invocation-sha256:${createHash('sha256').update(key).digest('hex')}`;
   }
 
-  /** Serializes binding registration so concurrent calls share one binding. */
   private resolveCaller(): Promise<CallerResolution> {
     const next = this.callerQueue.then(() => this.ensureBinding());
     this.callerQueue = next.catch(() => undefined);
-    return next.catch(
-      (): CallerResolution => ({
-        kind: 'unavailable',
-        reason: 'ledger_runtime_unavailable',
-      }),
-    );
+    return next.catch((): CallerResolution => ({
+      kind: 'unavailable',
+      reason: 'ledger_runtime_unavailable',
+    }));
   }
 
   private async ensureBinding(): Promise<CallerResolution> {
@@ -1330,8 +1148,6 @@ export class LedgerChatToolsSession implements LedgerToolsRuntime {
     if (current !== null) {
       const live = registry.resolve(current.id) !== undefined;
       if (live && current.detailsKey === detailsKey) {
-        // A global (workflow) Ledger is the signed-in account's: after an
-        // account switch, the session's binding speaks for no Ledger.
         if (!(await this.isGlobalScopeCurrent())) {
           registry.revoke(current.id);
           this.binding = null;
@@ -1339,15 +1155,10 @@ export class LedgerChatToolsSession implements LedgerToolsRuntime {
         }
         return { kind: 'caller', caller: this.host.caller(current.id) };
       }
-      // A settings change replaces the binding; one revoked elsewhere (the
-      // container's incarnation ended) is re-registered only while the
-      // container is still the incarnation this session was bound to.
       if (live) registry.revoke(current.id);
       this.binding = null;
     }
     const { container, containerCreatedAt } = this.options.scope;
-    // A global Ledger was bound when the session opened, so a rebind only
-    // looks it up and never mints another account's.
     const createdAt =
       container.kind === 'global'
         ? await this.findContainerCreatedAt(container)
@@ -1356,9 +1167,6 @@ export class LedgerChatToolsSession implements LedgerToolsRuntime {
       return { kind: 'unavailable', reason: 'no_ledger_scope' };
     }
     const delegate = this.options.delegate;
-    // The chat's name labels the chat itself, or the root chat that spawned
-    // a delegate; a nested delegate's parent is named by its delegation, and
-    // a pipeline agent names itself.
     const chatName =
       this.options.pipelineAgent === undefined &&
       (delegate === undefined || delegate.parent.kind === 'chat')
@@ -1376,10 +1184,6 @@ export class LedgerChatToolsSession implements LedgerToolsRuntime {
     return { kind: 'caller', caller: this.host.caller(id) };
   }
 
-  /**
-   * Whether a global (workflow) session's Ledger is still the signed-in
-   * account's own. True for any other session, whose container decides.
-   */
   private async isGlobalScopeCurrent(): Promise<boolean> {
     const { container, containerCreatedAt } = this.options.scope;
     if (container.kind !== 'global') return true;
@@ -1396,12 +1200,6 @@ export class LedgerChatToolsSession implements LedgerToolsRuntime {
     return find(container);
   }
 
-  /**
-   * The binding this session registers: its chat, or its delegate's run with
-   * the delegation as actor and the lineage the host alone supplies. A
-   * delegate's binding generation is its run generation, so each run
-   * generation registers its own binding.
-   */
   private registration(
     authorDetails: LedgerAuthorDetails,
     chatName: string,
@@ -1489,20 +1287,10 @@ export class LedgerChatToolsSession implements LedgerToolsRuntime {
     };
   }
 
-  /**
-   * Disposed, or a delegate whose run stopped or was released, or a pipeline
-   * agent whose attempt settled or paused. Checked as a call starts, after
-   * the reads it awaits and again just before its dispatch, so a call in
-   * flight when the run stops reaches no Ledger operation.
-   */
   private hasEnded(): boolean {
     return this.disposed || !this.callerIsLive();
   }
 
-  /**
-   * A chat session is live until disposed; a delegate's run or a pipeline
-   * agent's attempt can end sooner.
-   */
   private callerIsLive(): boolean {
     const caller = this.options.delegate ?? this.options.pipelineAgent;
     if (caller === undefined) return true;
@@ -1528,7 +1316,6 @@ export class LedgerChatToolsSession implements LedgerToolsRuntime {
         boundedSetting(settings.mode ?? null) ??
         (settings.planMode ? 'plan' : 'default'),
       pipelineExecutionId: this.options.pipelineAgent?.executionId ?? null,
-      // Chats have no settings revision to record.
       settingsRevision: null,
       unavailableReason: null,
     };
@@ -1545,12 +1332,6 @@ export class LedgerChatToolsSession implements LedgerToolsRuntime {
   }
 }
 
-/**
- * Runs a Ledger tool for `executeCanopyInjectedTool`. A session without Ledger
- * tools (the gate failed when it started) answers that the Ledger is
- * unavailable, which also covers a resumed Codex thread that kept tools the
- * current session did not advertise.
- */
 export function executeLedgerInjectedTool(
   key: LedgerToolKey,
   rawArgs: unknown,
@@ -1608,10 +1389,6 @@ function readLedgerErrorDetails(
   return parsed.success ? parsed.data : null;
 }
 
-/**
- * Maps a Ledger failure to the protocol's tool result. A failure that is not
- * an operation error carries no refusal: its outcome is unknown.
- */
 function ledgerErrorResult(
   error: unknown,
   site: LedgerToolFailureSite,

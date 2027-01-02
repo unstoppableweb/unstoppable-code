@@ -2,6 +2,7 @@ import {
   CORE_TRANSPORT_QUERY_DEFINITIONS,
   CORE_TRANSPORT_STREAM_DEFINITIONS,
   CoreRuntimeDescriptorSchema,
+  type CanopyAgentCustodyMode,
   defineCanopyQueryRegistry,
   defineCanopyStreamRegistry,
   type CanopyInstructionDefinitionMap,
@@ -43,7 +44,6 @@ import {
 const HEALTH = 'core.runtime.health.get';
 const EVENTS = 'core.runtime.events';
 const MANIFEST = 'core.runtime.manifest.get';
-// The handshake (`core.runtime.initialize`) negotiates per connection (C6).
 const PROTOCOL_VERSIONS = [1];
 
 export const CANOPY_RUNTIME_QUERY_DEFINITIONS = defineCanopyQueryRegistry(
@@ -64,11 +64,11 @@ export type CanopyRuntimeEvent = CanopyDispatcherStreamItemInput<
   typeof EVENTS
 >;
 
-/** Host-supplied stable identity; the daemon epoch is fresh per runtime. */
 export interface CanopyRuntimeIdentity {
   runtimeId: string;
   hostId: string;
   authorityId: string | null;
+  agentCustody?: CanopyAgentCustodyMode;
 }
 
 export type CanopyRuntimeDispatcherPort = Pick<
@@ -76,7 +76,6 @@ export type CanopyRuntimeDispatcherPort = Pick<
   'drainInstructions' | 'shutdown'
 >;
 
-/** The host merges `runtimeHandlers` into its concrete handler maps. */
 export interface CanopyRuntimeDispatcherInput<
   Q extends CanopyQueryDefinitionMap,
   I extends CanopyInstructionDefinitionMap,
@@ -92,20 +91,10 @@ export interface CanopyRuntimeDispatcherInput<
     queries: CanopyDispatcherHandlerMap<CanopyRuntimeQueries>;
     streams: CanopyDispatcherStreamHandlerMap<CanopyRuntimeStreams>;
   };
-  /** The epoch `core.runtime.initialize` reports for this runtime. */
   daemonEpoch: string;
-  /**
-   * Pass as the dispatcher's `onShutdownAbandoned`: handlers still running at
-   * its deadline then fail phase 3 instead of passing as drained (CAN-9910).
-   */
   onShutdownAbandoned: (operations: readonly string[]) => void;
 }
 
-/**
- * Awaits a shutdown phase's cleanup, then fails the phase if its dispatchers
- * left handlers running, keeping their names beside any cleanup failure
- * (CAN-9910).
- */
 export async function reportAbandonedAfter(
   abandoned: ReadonlySet<string>,
   cleanup: () => Promise<void>,
@@ -133,25 +122,13 @@ export interface CreateCanopyRuntimeOptions<
 > {
   profile: CanopyRuntimeProfile;
   identity: CanopyRuntimeIdentity;
-  /**
-   * The epoch of this runtime's cursors, when the host also issues cursors
-   * from another journal it composes (W5e); fresh per runtime by default.
-   */
   daemonEpoch?: string;
   definitions: CanopyRuntimeDefinitionMaps<Q, I, S>;
-  /** Owners of every host operation; `core.runtime` owns the runtime's own. */
   owners: readonly RuntimeOperationOwner[];
   services: readonly RuntimeService[];
-  /** Minor schema revisions (protocol rule 5) the manifest advertises. */
   schemaRevisions?: Readonly<Record<string, number>>;
-  /** Resolves authenticated host bindings; absent resolution advertises nothing. */
   principalFor?: (context: CanopyHandlerContext) => RuntimePrincipal | null;
-  /**
-   * Per shutdown phase; phase 3 must outlast the dispatcher's
-   * `shutdownTimeoutMs`, which already holds its abort grace (CAN-9910).
-   */
   phaseDeadlineMs: number;
-  /** See `ServiceContainerOptions.onServiceStart`. */
   onServiceStart?: (name: string, durationMs: number) => void;
   createDispatcher(input: CanopyRuntimeDispatcherInput<Q, I, S>): D;
 }
@@ -159,10 +136,8 @@ export interface CreateCanopyRuntimeOptions<
 export interface CanopyRuntime<D> {
   readonly dispatcher: D;
   readonly operations: readonly RuntimeOperation[];
-  /** Idempotent. Rejects when a required service fails; health stays queryable. */
   start(signal?: AbortSignal): Promise<void>;
   health(): RuntimeHealth;
-  /** Idempotent; later calls return the first run's report. */
   shutdown(reason: string): Promise<ShutdownReport>;
 }
 
@@ -188,21 +163,18 @@ export function createCanopyRuntime<
   D extends CanopyRuntimeDispatcherPort,
 >(options: CreateCanopyRuntimeOptions<Q, I, S, D>): CanopyRuntime<D> {
   const { profile } = options;
-  // Snapshot: later caller mutation must not change descriptors.
-  const { runtimeId, hostId, authorityId } = options.identity;
+  const { runtimeId, hostId, authorityId, agentCustody } = options.identity;
   const schemaRevisions = { ...options.schemaRevisions };
   const host = options.definitions;
   for (const name of [HEALTH, EVENTS, MANIFEST])
     for (const map of [host.queries, host.instructions, host.streams])
       if (Object.prototype.hasOwnProperty.call(map, name))
         throw new Error(`Operation ${name} is reserved by the runtime`);
-  // Spread keeps the concrete host maps; handler maps merge in the host.
   const definitions = {
     queries: { ...host.queries, ...CANOPY_RUNTIME_QUERY_DEFINITIONS },
     instructions: host.instructions,
     streams: { ...host.streams, ...CANOPY_RUNTIME_STREAM_DEFINITIONS },
   };
-  // Also rejects runtime operations a worker-only profile cannot host.
   const operations = createOperationRegistry({
     profile,
     definitions,
@@ -229,6 +201,7 @@ export function createCanopyRuntime<
     daemonEpoch: journal.epoch,
     protocolVersions: PROTOCOL_VERSIONS,
     state,
+    ...(agentCustody !== undefined && { agentCustody }),
   });
   CoreRuntimeDescriptorSchema.parse(descriptor('starting'));
   const container = createServiceContainer({
@@ -307,8 +280,6 @@ export function createCanopyRuntime<
       },
     },
   });
-  // Captured before a host wrapper replaces `shutdown` with one that calls
-  // back into this runtime; a lazy lookup would recurse until the deadline.
   const drainInstructions = dispatcher.drainInstructions.bind(dispatcher);
   const closeDispatcher = dispatcher.shutdown.bind(dispatcher);
 

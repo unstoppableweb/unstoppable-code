@@ -10,7 +10,6 @@ export interface W5ProjectionOnlyRead {
   readonly [projectionBrand]: true;
 }
 
-/** Only the Electron sidebar response may opt in to disk projections. */
 export const W5_PROJECTION_ONLY_READ: W5ProjectionOnlyRead = {
   [projectionBrand]: true,
 };
@@ -38,7 +37,6 @@ interface FallbackView {
 }
 const context = new AsyncLocalStorage<FallbackView | undefined>();
 
-/** A nested authoritative view must not inherit projection bytes or permission. */
 export function withoutW5Projection<T>(work: () => Promise<T>): Promise<T> {
   return context.run(undefined, () => permission.run(undefined, work));
 }
@@ -61,7 +59,6 @@ export function readW5FallbackFile(
   return read;
 }
 
-/** Lazy, memoized disk images: no log, readiness, revisions or writer state. */
 export async function runW5FallbackRead<T>(
   work: (view: W5ReadViewOutcome) => Promise<T>,
 ): Promise<T> {

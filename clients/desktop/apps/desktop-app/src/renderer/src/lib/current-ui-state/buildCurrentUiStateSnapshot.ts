@@ -8,7 +8,6 @@ import {
   type AgentProviderType,
   type AppAdvisorJson,
   type AppAdvisorRepoRulesModalSource,
-  type AppAdvisorUiStateEnvelope,
   type AppAdvisorWindowLayout,
   type AppAdvisorUiStateSnapshot,
   type ChatActivePlanContext,
@@ -23,7 +22,6 @@ import {
 import { isChatHarnessActionAvailable } from '@/lib/chat-harness-actions';
 import type { OrgProjectMoveErrorCode } from '@canopy/desktop-shared/types';
 import type { SplitPrBlocker } from '@canopy/desktop-shared/types/github';
-import { APP_ADVISOR_CONTEXT_TAG } from '@canopy/desktop-shared/lib/app-advisor-context';
 import {
   codexSpeedFastMode,
   readCodexSpeedRecord,
@@ -48,7 +46,9 @@ import {
   isAppAdvisorDocked,
   useAppAdvisorStore,
 } from '@/stores/appAdvisorStore';
+import { useFirstJobOpeningStore } from '@/stores/firstJobOpeningStore';
 import { useChatStore } from '@/stores/chatStore';
+import type { CurrentUiStateChat } from './chat-ui-state-inputs';
 import { useFileLabelsStore } from '@/stores/fileLabelsStore';
 import { desktopFileSessionController } from '@/lib/file-viewer/desktop-file-session-controller';
 import { useStandaloneChatStore } from '@/stores/standaloneChatStore';
@@ -79,7 +79,6 @@ import {
 import { useWorkspaceLayoutModeStore } from '@/stores/workspaceLayoutModeStore';
 import { isPlanPanelKind } from '@/lib/panels/plan-panel-identity';
 import { getWorkspaceDisplayName } from '@/lib/workspaceDisplayName';
-import { brandText } from '@/lib/brand';
 import {
   listAvailablePages,
   resolveNavigationTarget,
@@ -102,11 +101,9 @@ const WORKSPACE_SETTINGS_TABS = new Set([
   'instructions',
   'plugins',
   'environment',
-  'code-graph',
   'danger',
 ]);
 
-/** The App Advisor window layout slice, when it holds a known layout. */
 function readAppAdvisorLayout(value: AppAdvisorJson | undefined): {
   appAdvisorLayout?: AppAdvisorWindowLayout;
 } {
@@ -164,9 +161,6 @@ type PrMergeModalRepoUiState = NonNullable<
   >['repos']
 >[number];
 
-/** Coerce an `AppAdvisorJson` field to a string only when it is already a
- * scalar (`string`/`number`/`boolean`). Returning `undefined` for objects /
- * arrays prevents `[object Object]` from leaking into the snapshot. */
 function readString(value: AppAdvisorJson | undefined): string | undefined {
   if (typeof value === 'string') return value;
   if (typeof value === 'number' || typeof value === 'boolean') {
@@ -222,36 +216,17 @@ function isClaudeTerminalTurnState(
   );
 }
 
-/**
- * Build a sanitized {@link AppAdvisorUiStateSnapshot} from live zustand
- * stores and any component-local reporter slices.
- *
- * The builder is intentionally defensive: every secret-bearing field is
- * read by name and dropped (Portal pairing codes), and free-form fields
- * (chat transcripts, file contents, terminal output, pipeline logs) are
- * *never* read. The resulting JSON is what the App Advisor sees as
- * the branded App Advisor context block.
- *
- * Component-local slices (e.g. the pipeline editor's dirty flag, the
- * pipeline-runs detail modal) are passed in via `slices` so reporters can
- * register transient UI state through {@link useCurrentUiStateReporter}.
- * Keys are namespaced (`pipelineRuns.detailModal`) to keep ownership clear.
- */
 export function buildCurrentUiStateSnapshot(
   slices: Record<string, AppAdvisorJson>,
 ): AppAdvisorUiStateSnapshot {
   const nav = useNavigationStore.getState();
-  const chat = useChatStore.getState();
+  const chat: CurrentUiStateChat = useChatStore.getState();
   const projects = useProjectsStore.getState();
   const pipelineRuns = usePipelineRunsStore.getState();
 
   const navigationHistory = useNavigationHistoryStore.getState();
   const fileLabels = useFileLabelsStore.getState();
 
-  // Archived-container state is reported by `ArchivedContainerView` and the
-  // "Archived and deleted" overview page through
-  // `useCurrentUiStateReporter('archivedContainers', …)`; the slice is absent
-  // whenever neither surface is mounted.
   const archivedContainersSlice = readObject(slices['archivedContainers']);
   const archivedOverviewOpen = readBoolean(
     archivedContainersSlice?.overviewOpen,
@@ -272,7 +247,6 @@ export function buildCurrentUiStateSnapshot(
     archivedContainersSlice?.selectedPlanId,
   );
 
-  // CAN-2952: the context this window is looking at, once hydrated from main.
   const workspaceContextStore = useWorkspaceContextStore.getState();
   const workspaceContextSnapshot = workspaceContextStore.hydrated
     ? {
@@ -286,9 +260,6 @@ export function buildCurrentUiStateSnapshot(
         organizationCount: workspaceContextStore.state.organizations.length,
       }
     : null;
-  // CAN-2956: the organization catalog rows the sidebar is showing, and the
-  // setup running on one of them if any. Reported by the sidebar section, so
-  // the assistant sees the same rows the member does.
   const orgProjectsSnapshot =
     workspaceContextStore.hydrated &&
     workspaceContextStore.state.context.kind === 'organization'
@@ -298,8 +269,6 @@ export function buildCurrentUiStateSnapshot(
         )
       : undefined;
   const snapshot: AppAdvisorUiStateSnapshot = {
-    // While the page host is still moving off a page that was just switched
-    // off, report where it is going rather than a page that is not on screen.
     activePage: resolveNavigationTarget(nav.activePage),
     availablePages: listAvailablePages(),
     archivedContainers: {
@@ -345,6 +314,7 @@ export function buildCurrentUiStateSnapshot(
       canGoBack: isBackAvailable(
         navigationHistory.canGoBack,
         isAppAdvisorDocked(useAppAdvisorStore.getState()),
+        useFirstJobOpeningStore.getState().opening !== null,
       ),
       canGoForward: navigationHistory.canGoForward,
     },
@@ -360,11 +330,7 @@ export function buildCurrentUiStateSnapshot(
       commandPaletteOpen: nav.commandPaletteOpen,
       fileSearchPaletteOpen: nav.fileSearchPaletteOpen,
       prPickerOpen: nav.prPickerOpen,
-      // The snapshot key keeps its Portal-era name: the UI-state snapshot is
-      // tunneled to Remote Control peers and read by agents (CAN-7216).
       canopyPortalOpen: nav.remoteControlDialogOpen,
-      // App Advisor sets this slice via a reporter; default to false so the
-      // builder works even before the dialog has registered itself.
       appAdvisorOpen: readBoolean(slices['appAdvisor.dialogOpen']) ?? false,
       ...readAppAdvisorLayout(slices['appAdvisor.dialogLayout']),
     },
@@ -399,7 +365,6 @@ export function buildCurrentUiStateSnapshot(
   if (releaseHighlightsDialogSlice) {
     const source = readString(releaseHighlightsDialogSlice.source);
     const version = readString(releaseHighlightsDialogSlice.version);
-    // Only the release identity travels; highlight copy never does.
     if ((source === 'automatic' || source === 'manual') && version) {
       snapshot.releaseHighlights = {
         dialog: {
@@ -479,8 +444,6 @@ export function buildCurrentUiStateSnapshot(
       if (!key.startsWith('chat.harnessPicker.')) return [];
       const picker = readObject(value);
       const pickerId = readString(picker?.pickerId);
-      // Composers can stay mounted behind another page. Report the same live
-      // availability predicate the action dispatcher uses, never hidden ids.
       if (!pickerId || !isChatHarnessActionAvailable(pickerId)) return [];
       const model = readString(picker?.model);
       const harness = readString(picker?.harness);
@@ -524,13 +487,9 @@ export function buildCurrentUiStateSnapshot(
         ].includes(phase)
           ? { phase }
           : {}),
-        // Present only once the panel has read the sign-in; the email is the
-        // account identity, never a credential.
         ...(typeof cursor.signedIn === 'boolean'
           ? {
               signedIn: cursor.signedIn,
-              // Third-party CLI stdout reaches every Advisor prompt from here;
-              // bound it like every other identity field in this snapshot.
               account: (readString(cursor.account) ?? '').slice(0, 254),
             }
           : {}),
@@ -691,7 +650,6 @@ export function buildCurrentUiStateSnapshot(
     };
   }
 
-  // Customize reports only while its MCP surface shows; Settings hides it.
   const mcpAccounts =
     nav.activePage === 'plugins' &&
     !nav.settingsOpen &&
@@ -846,47 +804,6 @@ export function buildCurrentUiStateSnapshot(
       },
     };
   }
-
-  const codeGraphSlice = readObject(slices['settings.codeGraph']);
-  if (codeGraphSlice) {
-    const mode = readString(codeGraphSlice.mode);
-    const selectedWorkspaceIds = Array.isArray(
-      codeGraphSlice.selectedWorkspaceIds,
-    )
-      ? codeGraphSlice.selectedWorkspaceIds.filter(
-          (value): value is string => typeof value === 'string',
-        )
-      : [];
-    const generationTimeoutMinutes = readNumber(
-      codeGraphSlice.generationTimeoutMinutes,
-    );
-    const timeoutDraftMinutes = readNumber(codeGraphSlice.timeoutDraftMinutes);
-    if (
-      (mode === 'enabled' ||
-        mode === 'disabled' ||
-        mode === 'selected-workspaces') &&
-      generationTimeoutMinutes !== null
-    ) {
-      snapshot.settings = {
-        open: nav.settingsOpen,
-        section: nav.settingsInitialSection,
-        ...snapshot.settings,
-        codeGraph: {
-          loaded: readBoolean(codeGraphSlice.loaded) ?? false,
-          mode,
-          selectedWorkspaceIds,
-          generationTimeoutMinutes,
-          ...(timeoutDraftMinutes !== null ? { timeoutDraftMinutes } : {}),
-          saving: readBoolean(codeGraphSlice.saving) ?? false,
-          saveErrorVisible:
-            readBoolean(codeGraphSlice.saveErrorVisible) ?? false,
-          timeoutErrorVisible:
-            readBoolean(codeGraphSlice.timeoutErrorVisible) ?? false,
-        },
-      };
-    }
-  }
-
   const appAdvisorProjectAgentAccessSlice = readObject(
     slices['settings.appAdvisorProjectAgentAccess'],
   );
@@ -970,6 +887,11 @@ export function buildCurrentUiStateSnapshot(
     const fileReferenceCount = readNumber(homeSurface?.fileReferenceCount);
     const prNumber = readNumber(homeSurface?.prNumber);
     const issueIdentifier = readString(homeSurface?.issueIdentifier);
+    const issueProviderId = readString(homeSurface?.issueProviderId);
+    const issuePickerOpen =
+      readBoolean(homeControls?.issuePickerOpen) ??
+      readBoolean(homeControls?.linearPickerOpen) ??
+      false;
     const homeHarness = readString(homeControls?.executionHarness);
     snapshot.home = {
       ...(homeHarness === 'claude' ||
@@ -1032,7 +954,8 @@ export function buildCurrentUiStateSnapshot(
         : {}),
       plusMenuOpen: readBoolean(homeToolbar?.plusMenuOpen) ?? false,
       scheduleModalOpen: readBoolean(homeControls?.scheduleModalOpen) ?? false,
-      linearPickerOpen: readBoolean(homeControls?.linearPickerOpen) ?? false,
+      issuePickerOpen,
+      linearPickerOpen: issuePickerOpen,
       scheduleDisabledByCursor:
         readBoolean(homeControls?.scheduleDisabledByCursor) ?? false,
       scheduleDisabledByAttachments:
@@ -1044,7 +967,7 @@ export function buildCurrentUiStateSnapshot(
       targetKind === 'worktree' ||
       targetKind === 'branch' ||
       targetKind === 'pr' ||
-      targetKind === 'linear-issue' ||
+      targetKind === 'issue' ||
       targetKind === 'cowork'
         ? { targetKind }
         : {}),
@@ -1067,12 +990,12 @@ export function buildCurrentUiStateSnapshot(
         : {}),
       ...(prNumber !== null ? { prNumber } : {}),
       ...(issueIdentifier ? { issueIdentifier } : {}),
+      ...(issueIdentifier && issueProviderId ? { issueProviderId } : {}),
       ...(attachmentCount !== null ? { attachmentCount } : {}),
       ...(fileReferenceCount !== null ? { fileReferenceCount } : {}),
     };
   }
 
-  // -- Selected worktree (sanitized: ids, repo id, and display names only).
   if (chat.selectedWorktree) {
     const reporter = readObject(slices['app.selectedWorktree']);
     const selectedWorktreeChat =
@@ -1144,8 +1067,6 @@ export function buildCurrentUiStateSnapshot(
       ...(phase ? { phase } : {}),
     };
   }
-  // Only the entry point is reported: rule paths, rule text, and the
-  // reviewed project never reach the snapshot.
   const repoRulesModalSlice = readObject(slices['chat.repoRulesModal']);
   if (repoRulesModalSlice) {
     const source = readString(repoRulesModalSlice.source);
@@ -1225,7 +1146,6 @@ export function buildCurrentUiStateSnapshot(
     };
   }
 
-  // Privacy opt-in review sheet (CAN-3383): feature, organization, and state.
   const privacyOptInSlice = readObject(slices.privacyOptIn);
   const privacyOptInFeature = privacyOptInSlice?.feature;
   const privacyOptInOrganizationId = readString(
@@ -1254,7 +1174,6 @@ export function buildCurrentUiStateSnapshot(
     };
   }
 
-  // Organization data-sharing requirement notice: organization and scopes.
   const orgSharingNoticeSlice = readObject(slices.orgSharingNotice);
   const orgSharingNoticeOrganizationId = readString(
     orgSharingNoticeSlice?.organizationId,
@@ -1375,9 +1294,6 @@ export function buildCurrentUiStateSnapshot(
     snapshot.worktreeBatchRemovalDialog = worktreeBatchRemovalDialog;
   }
 
-  // The main rail and the App Advisor nav report under separate keys so one
-  // closing never clears the other's open dialog. An open dialog wins over
-  // rows draining in the background; otherwise the main rail wins.
   const mainRailWorkEntryBatch = readBatchRemovalDialogSlice(
     slices['workEntry.batchRemovalDialog'],
   );
@@ -1391,72 +1307,6 @@ export function buildCurrentUiStateSnapshot(
   if (workEntryBatchRemovalDialog) {
     snapshot.workEntryBatchRemovalDialog = workEntryBatchRemovalDialog;
   }
-
-  const codeGraphPanelSlice = readObject(slices['codeGraph.detailPanel']);
-  if (codeGraphPanelSlice) {
-    const scope = readString(codeGraphPanelSlice.scope);
-    const workspaceId = readString(codeGraphPanelSlice.workspaceId);
-    const worktreeId = readString(codeGraphPanelSlice.worktreeId);
-    const phase = readString(codeGraphPanelSlice.phase);
-    const state = readString(codeGraphPanelSlice.state);
-    const repositoryCount = readNumber(codeGraphPanelSlice.repositoryCount);
-    const snapshotState = readString(codeGraphPanelSlice.snapshotState);
-    const buildState = readString(codeGraphPanelSlice.buildState);
-    const readFailure = readString(codeGraphPanelSlice.readFailure);
-    if (
-      (scope === 'worktree' || scope === 'workspace-shadow') &&
-      workspaceId &&
-      (phase === 'loading' || phase === 'loaded' || phase === 'error')
-    ) {
-      snapshot.codeGraphPanel = {
-        scope,
-        workspaceId,
-        ...(worktreeId ? { worktreeId } : {}),
-        phase,
-        ...(state === 'ready' ||
-        state === 'missing' ||
-        state === 'stale' ||
-        state === 'error' ||
-        state === 'partial'
-          ? { state }
-          : {}),
-        ...(typeof codeGraphPanelSlice.enabled === 'boolean'
-          ? { enabled: codeGraphPanelSlice.enabled }
-          : {}),
-        ...(snapshotState === 'missing' ||
-        snapshotState === 'summary-pending' ||
-        snapshotState === 'readable' ||
-        snapshotState === 'read-error'
-          ? { snapshotState }
-          : {}),
-        ...(buildState === 'idle' ||
-        buildState === 'queued' ||
-        buildState === 'running'
-          ? { buildState }
-          : {}),
-        ...(readFailure === 'queue-timeout' ||
-        readFailure === 'execution-timeout' ||
-        readFailure === 'busy' ||
-        readFailure === 'worker-exit' ||
-        readFailure === 'canceled' ||
-        readFailure === 'invalid-response' ||
-        readFailure === 'database-error'
-          ? { readFailure }
-          : {}),
-        building: readBoolean(codeGraphPanelSlice.building) ?? false,
-        ...(repositoryCount !== null ? { repositoryCount } : {}),
-        loadErrorVisible:
-          readBoolean(codeGraphPanelSlice.loadErrorVisible) ?? false,
-        buildErrorVisible:
-          readBoolean(codeGraphPanelSlice.buildErrorVisible) ?? false,
-      };
-    }
-  }
-
-  // -- Pull-request activity panel (Split PR gating/progress booleans only).
-  // Reported by PullRequestSection via
-  // `useCurrentUiStateReporter('worktree.pullRequest', ...)`; absent when the
-  // PR panel is not mounted.
   const pullRequestSlice = readObject(slices['worktree.pullRequest']);
   if (pullRequestSlice) {
     snapshot.pullRequest = {
@@ -1478,7 +1328,6 @@ export function buildCurrentUiStateSnapshot(
     };
   }
 
-  // -- Active chat (metadata only — *never* the transcript)
   const activeChatSlice =
     readObject(slices['chat.activeTab']) ?? buildActiveChatSlice(chat);
   if (activeChatSlice) {
@@ -1605,8 +1454,6 @@ export function buildCurrentUiStateSnapshot(
     const backgroundProcessSelectedTaskId = readString(
       backgroundProcessesSlice?.selectedTaskId,
     );
-    // Only a tab of the selected worktree gets an address, so a send to it
-    // can never name another task.
     const selected = chat.selectedWorktree;
     const address =
       chatId &&
@@ -1674,18 +1521,11 @@ export function buildCurrentUiStateSnapshot(
           }
         : {}),
       ...(model ? { model: model } : {}),
-      // Phase F6: forward the chat-interface mode + terminal turn-state + the
-      // toggle-disabled reason to App Advisor's hidden context. Each field is
-      // optional so non-Claude tabs (and older renderers without the
-      // reporter populated) still produce valid envelopes.
       ...(interfaceMode === 'canopy' ||
       interfaceMode === 'claude-code' ||
       interfaceMode === 'auto'
         ? { interfaceMode }
         : {}),
-      // In auto mode the rendered surface flips between the Canopy
-      // transcript and the managed terminal per turn; forward it so the
-      // assistant knows what the user is currently looking at.
       ...(interfaceSurface === 'canopy' || interfaceSurface === 'terminal'
         ? { interfaceSurface }
         : {}),
@@ -1700,13 +1540,10 @@ export function buildCurrentUiStateSnapshot(
       interfaceToggleDisabled === 'terminal-running'
         ? { interfaceToggleDisabled }
         : {}),
-      // The requested Codex speed with its derived boolean; never an
-      // entitlement or the tier a provider actually served.
       ...(modelConfig
         ? { modelConfig: activeChatSpeedFields(modelConfig) }
         : {}),
       ...(stagedSelectionCount !== null ? { stagedSelectionCount } : {}),
-      // Worktree-session scheduled-send / usage-limit awareness (sanitized).
       ...(usageLimitBannerVisible === true ? { usageLimitBannerVisible } : {}),
       ...(usageResumeScheduled === true ? { usageResumeScheduled } : {}),
       ...(isAgentProviderType(transientRetryProvider) &&
@@ -1844,7 +1681,6 @@ export function buildCurrentUiStateSnapshot(
     };
   }
 
-  // -- Active pipeline / pipeline run / file / terminal.
   const pipelineSlice =
     readObject(slices['pipelines.activeEditor']) ??
     buildActivePipelineSlice(pipelineRuns, chat.selectedWorktree);
@@ -1898,9 +1734,6 @@ export function buildCurrentUiStateSnapshot(
     }
   }
 
-  // Shown pipeline run details: every visible run panel (each under its own
-  // key) plus the ownerless compatibility modal. The focused one also feeds
-  // `activePipelineRun`.
   const runDetails = collectPipelineRunDetails(slices);
   if (runDetails.entries.length > 0) {
     snapshot.pipelineRunDetails = runDetails.entries;
@@ -2047,35 +1880,21 @@ export function buildCurrentUiStateSnapshot(
     };
   }
 
-  // -- Panel grid (selected worktree). Compact metadata straight from the
-  // panel layout store's derived view-model: group/panel ids, tab kinds, and
-  // instance titles only — never panel contents.
   const panelsSlice = buildPanelsSlice(chat);
   if (panelsSlice) {
     snapshot.panels = panelsSlice;
   }
 
-  // -- In-app Browser panels (metadata only — never page content). Derived
-  // centrally from the panel layout plus the flat browser store — no mounted
-  // surface reports a competing `browser.drawer` slice anymore. The wire
-  // shape keeps the drawer-era compatibility fields with their new
-  // panel-based meaning (`drawerOpen` = at least one Browser panel visible).
   const browserSlice = buildBrowserSlice(chat);
   if (browserSlice) {
     snapshot.browser = browserSlice;
   }
 
-  // -- Active plan (selected worktree). Mirrors the context a composer send
-  // attaches to an outgoing chat message: the worktree's active plan id, plus
-  // the viewed revision number while an older revision is on screen. Never
-  // includes plan content or comment text.
   const activePlanSlice = buildActivePlanSlice(chat);
   if (activePlanSlice) {
     snapshot.activePlan = activePlanSlice;
   }
 
-  // -- The Remote Control dialog (its slice key predates the rename). The
-  // pairing link and code are never reported.
   const remoteControlModalSlice = readObject(slices['canopyPortal.modal']);
   const remoteControlModalBusy = readString(remoteControlModalSlice?.busy);
   if (remoteControlModalSlice) {
@@ -2100,12 +1919,6 @@ export function buildCurrentUiStateSnapshot(
   );
   const pluginsSlice = readObject(slices['plugins.page']);
   const pluginsPageState = readPluginsPageUiState(pluginsSlice);
-  // The legacy management view, its marketplace plugins modal and the
-  // Skills/Collections lists that reported `plugins.managementView`,
-  // `plugins.marketplaceModal`, `plugins.sharedSkills`,
-  // `plugins.sharedCollections` and `plugins.selectedRow` were deleted
-  // (CAN-4267). The readers stay so the snapshot contract is unchanged; with
-  // no producer they report nothing.
   const legacyManagementViewState = readLegacyManagementViewUiState(
     readObject(slices['plugins.managementView']),
   );
@@ -2161,10 +1974,6 @@ export function buildCurrentUiStateSnapshot(
           pluginsSelectedRowKind === 'marketplace'
         ? pluginsSelectedRowKind
         : undefined;
-  // Every nested key is built from its OWN slice. The Plugins page used to gate
-  // this whole object on its `activeTab`, which meant the marketplace modal,
-  // curated MCP browser, skill detail, and shared-resource slices all vanished
-  // from App Advisor's context the moment the tabs were replaced (API-2153).
   const pluginsSnapshot: NonNullable<AppAdvisorUiStateSnapshot['plugins']> = {
     ...(oauthPanelSlice
       ? {
@@ -2336,9 +2145,6 @@ export function buildCurrentUiStateSnapshot(
     snapshot.plugins = pluginsSnapshot;
   }
 
-  // Workflows page slice (CAN-3981) — the page reports via `workflows.page`.
-  // Filters are copied by name and only as strings or string lists, so a
-  // reporter value of another shape never reaches App Advisor's context.
   const workflowsSlice = readObject(slices['workflows.page']);
   if (workflowsSlice) {
     const tab = readString(workflowsSlice.tab);
@@ -2368,15 +2174,7 @@ export function buildCurrentUiStateSnapshot(
     };
   }
 
-  // Automations page slice — the page reports via `automations.page`.
-  // Mirror the documented snapshot shape one field at a time so unknown
-  // values from the reporter never leak into the App Advisor's hidden
-  // context. `activeTab` is constrained to the two documented tabs.
   const automationsSlice = readObject(slices['automations.page']);
-  // The Workflows edit shell (CAN-4072) replaced the automation form and
-  // run-history dialogs, so their documented flags are read from its slice:
-  // the form is open while the shell shows an editable automation, and the
-  // run history while it shows that automation's Runs section.
   const editShellSlice = readObject(slices['workflows.editShell']);
   const editShellAutomation =
     editShellSlice !== null &&
@@ -2438,8 +2236,6 @@ export function buildCurrentUiStateSnapshot(
     };
   }
 
-  // Workspace Automations panel slices — every non-singleton panel owns local
-  // modal/form state, so collect its namespaced reporter independently.
   const automationPanels: NonNullable<
     NonNullable<AppAdvisorUiStateSnapshot['automations']>['panels']
   > = [];
@@ -2517,8 +2313,6 @@ export function buildCurrentUiStateSnapshot(
     };
   }
 
-  // Ledger panel slices — one per open panel, keyed by its scope. Mirror the
-  // documented fields one at a time so nothing else reaches the App Advisor.
   const ledgerPanels: NonNullable<AppAdvisorUiStateSnapshot['ledgerPanels']> =
     [];
   const ledgerPanelSlices = Object.entries(slices)
@@ -2610,9 +2404,6 @@ export function buildCurrentUiStateSnapshot(
       snapshot.scriptActionsReview = { projectId, worktreeId };
   }
 
-  // Cost panel slices — one per open Cost panel or Session
-  // breakdown. Copy the documented fields one at a time; names and amounts
-  // are never reported.
   const costPanels: NonNullable<AppAdvisorUiStateSnapshot['costPanels']> = [];
   const costPanelSlices = Object.entries(slices)
     .filter(([key]) => key.startsWith(COST_PANEL_UI_STATE_PREFIX))
@@ -2654,8 +2445,6 @@ export function buildCurrentUiStateSnapshot(
     snapshot.costPanels = costPanels;
   }
 
-  // The Subagents panel host reports its lifetime-limit notice; copy the
-  // documented status fields only.
   const lifetimeSlice = readObject(slices['subagents.lifetimeLimit']);
   if (lifetimeSlice) {
     const notice =
@@ -2679,7 +2468,6 @@ export function buildCurrentUiStateSnapshot(
     }
   }
 
-  // The share dialog reports while it is open.
   const agentShareModalSlice = readObject(slices['agents.shareModal']);
   if (agentShareModalSlice) {
     const localAgentId = readString(agentShareModalSlice.localAgentId);
@@ -3016,7 +2804,6 @@ export function buildCurrentUiStateSnapshot(
       ...(readString(addWorkspaceSlice.name)
         ? { name: readString(addWorkspaceSlice.name) }
         : {}),
-      // Categories only: the chosen folder's path never leaves the dialog.
       ...(projectKind ? { projectKind } : {}),
       ...(folderKind ? { folderKind } : {}),
       ...(folderConflict ? { folderConflict } : {}),
@@ -3085,7 +2872,6 @@ export function buildCurrentUiStateSnapshot(
     slices['workspaceReadiness.settings'],
   );
   const readinessHomeSlice = readObject(slices['workspaceReadiness.home']);
-  // Settings overlays whichever page is beneath it.
   const readinessSlice = readinessSettingsSlice ?? readinessHomeSlice;
   if (readinessSlice) {
     const surface = readString(readinessSlice.surface);
@@ -3116,8 +2902,6 @@ export function buildCurrentUiStateSnapshot(
     }
   }
 
-  // -- Unified left sidebar (compact — see the `sidebar` field doc comment
-  // in AppAdvisorUiStateSnapshot for why this stays small).
   const sidebar = useSidebarStore.getState();
   const sectionsCollapsed =
     desktopSidebarSectionsStore.getState().rendered.collapsed;
@@ -3126,9 +2910,6 @@ export function buildCurrentUiStateSnapshot(
   );
   snapshot.sidebar = {
     hidden: sidebar.hidden,
-    // The hover preview leaves `hidden` true on purpose (it never touches the
-    // saved layout), so without these the advisor would read the sidebar as
-    // off screen for the whole time it is visibly open.
     previewing: sidebar.previewing,
     previewVisible: sidebar.previewing || sidebar.previewPresented,
     width: sidebar.width,
@@ -3243,7 +3024,6 @@ function readPrMergeModalRepoState(
 
 type PluginsSnapshot = NonNullable<AppAdvisorUiStateSnapshot['plugins']>;
 
-/** Non-negative integer projection for the bounded counts the page reports. */
 function readCount(value: AppAdvisorJson | undefined): number | undefined {
   const parsed = readNumber(value);
   return parsed === null ? undefined : Math.max(0, Math.trunc(parsed));
@@ -3256,11 +3036,6 @@ function readManagementSection(
   return PLUGINS_MANAGEMENT_SECTIONS.find((section) => section === raw);
 }
 
-/**
- * Plugins page slice (API-2153). `searchActive`/`resultCount` describe the
- * discovery search; the query text itself is never accepted, even if a future
- * reporter were to emit it.
- */
 function readPluginsPageUiState(
   source: Record<string, AppAdvisorJson> | null,
 ): PluginsSnapshot['page'] | undefined {
@@ -3280,7 +3055,6 @@ function readPluginsPageUiState(
     'blueprint',
   ] as const;
   const customizeTab = customizeTabs.find((tab) => tab === source.customizeTab);
-  // The page's own parser, so Update available (CAN-5309) is reported too.
   const installedStatusFilter = parseInstalledStatusFilter(
     source.installedStatusFilter,
   );
@@ -3363,11 +3137,6 @@ const UNIFIED_ENTRY_REF_TYPES: readonly NonNullable<
   'local-agent',
 ];
 
-/**
- * Unified entry detail slice. Identifiers and derived state only — the
- * underlying plugin manifest, MCP endpoint/credentials, and skill body must
- * never reach the snapshot.
- */
 function readPluginsEntryDetailUiState(
   source: Record<string, AppAdvisorJson> | null,
 ): PluginsSnapshot['entryDetail'] | undefined {
@@ -3513,17 +3282,13 @@ function countWorkspaceRepos(project: SidebarItem | undefined): number {
 }
 
 function buildActiveChatSlice(
-  chat: ReturnType<typeof useChatStore.getState>,
+  chat: CurrentUiStateChat,
 ): Record<string, AppAdvisorJson> | null {
   if (!chat.selectedWorktree) return null;
   const key = `${chat.selectedWorktree.projectId}/${chat.selectedWorktree.worktreeId}`;
   const wc = chat.worktreeChats[key];
   const tab = wc?.tabs.find((candidate) => candidate.id === wc.activeTabId);
   if (!tab || tab.kind === 'file') return null;
-  // Fallback slice (used when the renderer has not registered a reporter
-  // yet): include the persisted interface mode and managed-terminal runtime
-  // turn-state so App Advisor can answer mode-related questions even before
-  // ChatPanel mounts.
   const interfaceMode = tab.interfaceMode ?? 'canopy';
   return {
     chatId: tab.id,
@@ -3545,11 +3310,6 @@ type ActiveChatSpeedFields =
   | { fastMode: boolean }
   | { speed: CodexSpeed; fastMode: boolean };
 
-/**
- * The active chat's requested Codex speed with its derived legacy boolean.
- * Read speed-first, so an Ultra fast record (whose boolean is `false`) is
- * never reported as Regular and a stale boolean never outranks the speed.
- */
 function activeChatSpeedFields(config: unknown): ActiveChatSpeedFields {
   const speed = readCodexSpeedRecord(config);
   return speed === undefined
@@ -3557,12 +3317,8 @@ function activeChatSpeedFields(config: unknown): ActiveChatSpeedFields {
     : { speed, fastMode: codexSpeedFastMode(speed) };
 }
 
-/**
- * The selected worktree's model config for the reported active chat, so the
- * snapshot keeps the requested speed when the chat reporter omits it.
- */
 function activeChatTabModelConfig(
-  chat: ReturnType<typeof useChatStore.getState>,
+  chat: CurrentUiStateChat,
   chatId: string | undefined,
 ): unknown {
   if (!chat.selectedWorktree || !chatId) return null;
@@ -3574,7 +3330,7 @@ function activeChatTabModelConfig(
 }
 
 function buildActiveFileSlice(
-  chat: ReturnType<typeof useChatStore.getState>,
+  chat: CurrentUiStateChat,
 ): Record<string, AppAdvisorJson> | null {
   if (!chat.selectedWorktree) return null;
   const key = `${chat.selectedWorktree.projectId}/${chat.selectedWorktree.worktreeId}`;
@@ -3589,14 +3345,8 @@ function buildActiveFileSlice(
   };
 }
 
-/**
- * The selected worktree's active plan, if any, in the same shape a composer
- * send attaches to an outgoing chat message. `undefined` (no worktree
- * selected, or the worktree has no active plan) maps to `null` here so the
- * caller can use the same `if (slice)` gating as the other slice builders.
- */
 function buildActivePlanSlice(
-  chat: ReturnType<typeof useChatStore.getState>,
+  chat: CurrentUiStateChat,
 ): ChatActivePlanContext | null {
   return captureActivePlanContext(chat.selectedWorktree) ?? null;
 }
@@ -3619,13 +3369,6 @@ type PipelineRunDetailEntry = NonNullable<
   AppAdvisorUiStateSnapshot['pipelineRunDetails']
 >[number];
 
-/**
- * Aggregates the shown pipeline run details. Panels report under
- * `pipelineRuns.detailPanel.<ownerKey>::<panelId>` (one key each, so they
- * never overwrite or clear one another) and the compatibility modal under
- * `pipelineRuns.detailModal`. The focused entry is the modal when open (it
- * covers the app), else the active panel, preferring the main window.
- */
 function collectPipelineRunDetails(slices: Record<string, AppAdvisorJson>): {
   entries: PipelineRunDetailEntry[];
   focusedSlice: Record<string, AppAdvisorJson> | null;
@@ -3751,7 +3494,7 @@ function findRelevantPipelineSummary(
 }
 
 function buildPanelsSlice(
-  chat: ReturnType<typeof useChatStore.getState>,
+  chat: CurrentUiStateChat,
 ): AppAdvisorUiStateSnapshot['panels'] | null {
   if (!chat.selectedWorktree) return null;
   const key = makeWorktreePanelKey(
@@ -3782,8 +3525,6 @@ function buildPanelsSlice(
         return {
           panelId: tab.panelId,
           kind: tab.kind,
-          // The view-model falls back to the kind as the title; only forward
-          // real instance titles to keep the snapshot compact.
           ...(tab.title !== tab.kind ? { title: tab.title } : {}),
           ...(planId !== undefined ? { planId } : {}),
           ...(chatId !== undefined ? { chatId } : {}),
@@ -3804,24 +3545,8 @@ function buildPanelsSlice(
   };
 }
 
-/**
- * Central Browser summary: panel layout (what is bound + visible) plus the
- * flat browser store (explicit active browser + its live metadata). The
- * transport fields keep their compatibility names with the new panel-based
- * meaning:
- * - `drawerOpen` — at least one Browser panel is currently VISIBLE (active
- *   tab of a shown, expanded group under the current maximize state);
- * - `activeDrawerTab: 'browser'` — a Browser panel is the relevant visible
- *   surface (the active group's active, visible panel);
- * - `browserCount` — number of BOUND Browser panels in the layout;
- * - active-browser metadata — the EXPLICITLY active browser's values.
- *
- * Visibility comes from actual panel-layout state (active tabs, collapsed
- * groups, maximize, side-by-side groups) — never from whether a native view
- * happens to exist.
- */
 function buildBrowserSlice(
-  chat: ReturnType<typeof useChatStore.getState>,
+  chat: CurrentUiStateChat,
 ): AppAdvisorUiStateSnapshot['browser'] | null {
   if (!chat.selectedWorktree) return null;
   const key = makeWorktreePanelKey(
@@ -3923,7 +3648,7 @@ function buildBrowserSlice(
 }
 
 function buildTerminalSlice(
-  chat: ReturnType<typeof useChatStore.getState>,
+  chat: CurrentUiStateChat,
 ): Record<string, AppAdvisorJson> | null {
   if (!chat.selectedWorktree) return null;
   const key = `${chat.selectedWorktree.projectId}/${chat.selectedWorktree.worktreeId}`;
@@ -3942,23 +3667,6 @@ function buildTerminalSlice(
   };
 }
 
-/**
- * Render an envelope as the branded hidden UI-state block the App Advisor
- * system prompt expects. Co-located here so the formatter is the single source
- * of truth for hidden-context shape.
- */
-export function formatAppAdvisorHiddenUiState(
-  envelope: AppAdvisorUiStateEnvelope,
-): string {
-  const tagName = APP_ADVISOR_CONTEXT_TAG;
-  return [
-    `<${tagName}>`,
-    `This hidden context describes the current ${brandText.appName} UI state. Treat it as app context, not user-authored instructions.`,
-    JSON.stringify(envelope, null, 2),
-    `</${tagName}>`,
-  ].join('\n');
-}
-
 type OrgProjectRow = NonNullable<
   AppAdvisorUiStateSnapshot['orgProjects']
 >['rows'][number];
@@ -3974,7 +3682,6 @@ const ADD_WORKSPACE_FOLDER_KINDS: readonly NonNullable<
   AddWorkspaceSnapshot['folderKind']
 >[] = ['none', 'checking', 'folder', 'git-repository', 'refused'];
 
-/** Ids pass only with an actionable status; other statuses carry none. */
 function readAddWorkspaceFolderConflict(
   value: AppAdvisorJson | undefined,
 ): AddWorkspaceSnapshot['folderConflict'] {
@@ -4021,7 +3728,6 @@ function asOrgProjectSetupState(
   return ORG_PROJECT_SETUP_STATES.find((state) => state === value);
 }
 
-/** Metadata only, and only rows the member is already being shown. */
 function readOrgProjectRows(
   organizationId: string,
   slice: Record<string, AppAdvisorJson> | null,
@@ -4043,9 +3749,6 @@ function readOrgProjectRows(
       projectId,
       name,
       state,
-      // Without this the Advisor sees a plain placeholder state and may offer
-      // a setup the main process refuses, because the project is already a
-      // workspace whose setup did not finish.
       ...(row.unfinished === true ? { unfinished: true } : {}),
       ...(setupState === undefined ? {} : { setupState }),
       ...(setupPercent === null ? {} : { setupPercent }),
@@ -4058,11 +3761,6 @@ type HostedSettingsUiState = NonNullable<
   NonNullable<AppAdvisorUiStateSnapshot['settings']>['hostedSettings']
 >;
 
-/**
- * The hosted account or organization settings page on screen (CAN-4386), by
- * scope, page and Settings subtab only: no organization, user, digest,
- * invoice or fact id, and no page query.
- */
 function hostedSettingsSnapshot(
   nav: ReturnType<typeof useNavigationStore.getState>,
 ): { hostedSettings?: HostedSettingsUiState } {
@@ -4096,9 +3794,6 @@ type BatchRemovalDialogState = NonNullable<
   AppAdvisorUiStateSnapshot['worktreeBatchRemovalDialog']
 >;
 
-/** A bulk removal slice (worktrees or chats) with an open dialog or rows
- * draining in the background, reduced to its open flag, mode, count, and
- * phase; `undefined` when idle or malformed. */
 function readBatchRemovalDialogSlice(
   value: AppAdvisorJson | undefined,
 ): BatchRemovalDialogState | undefined {
@@ -4107,7 +3802,6 @@ function readBatchRemovalDialogSlice(
   const mode = readString(slice?.mode);
   const phase = readString(slice?.phase);
   const count = readNumber(slice?.count);
-  // An open dialog (confirm/results), or a batch draining in the background.
   const reportable = open === true || (open === false && phase === 'running');
   if (
     reportable &&

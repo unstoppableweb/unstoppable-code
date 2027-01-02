@@ -1,8 +1,3 @@
-// Static-reading findings about the pinned CLI 2.1.284 (.cache/bin/darwin-arm64/claude,
-// a Bun-compiled executable that embeds its JavaScript). Each entry quotes the
-// embedded source that supports it. These are NOT runtime observations; the
-// report marks them `static-reading-only` and the runtime variants confirm or
-// contradict them. Byte offsets apply only to this exact binary.
 export const STATIC_FINDINGS = Object.freeze([
   {
     id: 'managed-claude-md-not-gated-by-setting-sources',

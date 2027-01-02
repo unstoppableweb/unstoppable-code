@@ -1,8 +1,8 @@
-import { type JSX, type ReactNode, useEffect } from 'react';
+import { type JSX, type ReactNode } from 'react';
 import { Button, Surface, TabBar } from '@canopy/ui-shared/components';
 import { replayOnboarding } from '@/components/onboarding/split-steps/onboardingReplay';
 import type { NavigationPage } from '@/stores/navigationStore';
-import { enabledDevPages, rememberDevPage } from './dev-pages';
+import { enabledDevPages } from './dev-pages';
 
 interface DevPagesShellProps {
   readonly page: NavigationPage;
@@ -10,15 +10,11 @@ interface DevPagesShellProps {
   readonly children: ReactNode;
 }
 
-/** One tabbed surface over every dev reference page. */
 export function DevPagesShell({
   page,
   onNavigate,
   children,
 }: DevPagesShellProps): JSX.Element {
-  useEffect(() => {
-    rememberDevPage(page);
-  }, [page]);
   return (
     <Surface
       variant="pane"
@@ -42,9 +38,6 @@ export function DevPagesShell({
             scrollable
           />
         </div>
-        {/* Opens split-step onboarding again from its first step, over the
-            app, whatever first run's own state says and whether or not its
-            flag is on. Dev pages exist only in development and E2E builds. */}
         <Button
           size="compact"
           variant="secondary"

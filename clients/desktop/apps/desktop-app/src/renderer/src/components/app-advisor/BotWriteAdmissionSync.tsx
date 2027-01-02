@@ -13,18 +13,8 @@ import {
 import { useLabsExperimentKnownOff } from '@/stores/labsExperimentsStore';
 import { useStandaloneChatStore } from '@/stores/standaloneChatStore';
 
-/**
- * Keeps the Bot renderer's write guard on the registry this window reads
- * (BOTS-09). When the shown custom Bot stops being admitted (archived,
- * deleted, or Bots turned off), the renderer goes back to the default Bot
- * rather than keep a page it can no longer write for. A first read that has
- * not arrived yet leaves the page alone. When Bots turns off, the
- * Orchestrator page also leaves the Orchestrator's Primary chat.
- */
 export function BotWriteAdmissionSync(): null {
   const snapshot = useSharedBotsSnapshot();
-  // Only a ready Labs snapshot says Bots is off; one still loading does not.
-  // Bot composers and the main window's Orchestrator row read the same one.
   const botsOff = useLabsExperimentKnownOff(BOTS_EXPERIMENT_ID);
   useEffect(() => {
     applyBotWriteAdmission(snapshot);

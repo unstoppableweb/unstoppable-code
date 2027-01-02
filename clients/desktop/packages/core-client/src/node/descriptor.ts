@@ -32,11 +32,9 @@ const isRecord = (value: unknown): value is Record<string, unknown> =>
 const isPositiveInteger = (value: unknown): value is number =>
   typeof value === 'number' && Number.isSafeInteger(value) && value > 0;
 
-/** Padded values fail closed rather than being normalized. */
 const isText = (value: unknown): value is string =>
   typeof value === 'string' && value.length > 0 && value.trim() === value;
 
-/** Strict hand-written check; unknown additive fields are dropped, anything else is `null`. */
 export function parseCanopyRuntimeDescriptor(
   value: unknown,
 ): CanopyRuntimeDescriptor | null {
@@ -60,17 +58,13 @@ export function parseCanopyRuntimeDescriptor(
     }),
     endpoint: { kind, path },
     protocolRange: { min, max },
+    ...(value.lifetime === 'service' && { lifetime: 'service' }),
   };
 }
 
 const cancelled = (): CanopyClientError =>
   canopyConnectError('cancelled', 'Core discovery was cancelled.');
 
-/**
- * Port failures keep a fixed kind and text: their messages may name paths or
- * tokens. Only the allowlisted launch facts, the step and the port's typed kind
- * cross as details. The step is this port's unless a private-path check refused.
- */
 async function callPort<T>(
   signal: AbortSignal,
   operation: 'read_descriptor' | 'inspect_process',
@@ -108,7 +102,6 @@ async function callPort<T>(
   }
 }
 
-/** Checks the PID's start identity before protocol majors; never deletes, writes, or spawns. */
 export async function classifyCanopyDescriptor(
   input: CanopyDescriptorClassifyInput,
 ): Promise<CanopyDescriptorState> {

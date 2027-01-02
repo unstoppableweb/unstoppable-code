@@ -27,9 +27,6 @@ export async function stopLinuxCrashpadHandlers(
   const uid = process.getuid?.();
   if (uid === undefined) return;
 
-  // Crashpad detaches, so PPid and Electron's child-process metrics cannot
-  // establish ownership. The single-instance lock scopes this crash database;
-  // also require our user and exact installation, never just a process name.
   async function identity(pid: number): Promise<string | null> {
     try {
       const directory = join(procDirectory, String(pid));
@@ -45,7 +42,6 @@ export async function stopLinuxCrashpadHandlers(
         !command.split('\0').includes(`--database=${options.crashDumpsPath}`)
       )
         return null;
-      // proc(5) field 22 follows the comm field, which may contain spaces or ')'.
       const fields = processStat
         .slice(processStat.lastIndexOf(')') + 2)
         .trim()
@@ -54,7 +50,6 @@ export async function stopLinuxCrashpadHandlers(
       if (!start || !/^\d+$/.test(start) || fields[0] === 'Z') return null;
       return start;
     } catch {
-      // Entries disappear during enumeration; foreign users may be unreadable.
       return null;
     }
   }
@@ -63,8 +58,6 @@ export async function stopLinuxCrashpadHandlers(
     const start = await identity(pid);
     if (start === null) return;
     for (const nextSignal of ['SIGTERM', 'SIGKILL'] as const) {
-      // Revalidate before every signal, especially after waiting: PID reuse
-      // must never turn a quit into termination of an unrelated process.
       if ((await identity(pid)) !== start) return;
       try {
         signal(pid, nextSignal);

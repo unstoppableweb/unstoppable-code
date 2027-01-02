@@ -54,10 +54,6 @@ function copiedMap(
   return new Map(files);
 }
 
-/**
- * Content-metadata keyed LRU for immutable source trees used by delegation.
- * Each caller receives a copy, so materializers can never mutate cached data.
- */
 export class DelegationCapabilityCache {
   private readonly maxEntries: number;
   private readonly maxBytes: number;
@@ -80,7 +76,6 @@ export class DelegationCapabilityCache {
     this.digest = options?.digest ?? installedContentDigest;
   }
 
-  /** Read once per identity/content key, sharing concurrent reads. */
   async readTree(
     key: DelegationCapabilityTreeKey,
     read: () => Promise<ReadonlyMap<string, string>>,
@@ -116,7 +111,6 @@ export class DelegationCapabilityCache {
     }
   }
 
-  /** Drop cache and pending entries; pending reads cannot repopulate it. */
   clear(): void {
     this.generation += 1;
     this.entries.clear();
@@ -156,7 +150,6 @@ export class DelegationCapabilityCache {
   }
 }
 
-/** Digest a bounded filesystem tree without following or exposing paths. */
 export async function installedContentDigest(
   directory: string,
 ): Promise<string | undefined> {

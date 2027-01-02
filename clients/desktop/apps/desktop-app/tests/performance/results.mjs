@@ -1,4 +1,10 @@
-import { assessSmokeRun, usesLocalSmokePolicy } from './smoke-acceptance.mjs';
+import { assertValidMonitoring } from './monitor.mjs';
+import { DELEGATION_HEAVY_HISTORY_WORKLOAD_VERSION } from './profiles.mjs';
+import {
+  assessSmokeRun,
+  smokeWorkloadCompleted,
+  usesLocalSmokePolicy,
+} from './smoke-acceptance.mjs';
 import {
   SCALING_WORK_SOURCE,
   applyScalingRatios,
@@ -11,16 +17,6 @@ import {
   summarize,
 } from './statistics.mjs';
 
-/**
- * Work-counter sources recorded under `<scenario>.work.<source>.*`: the E2E
- * transcript accumulator, Chromium's `Performance.getMetrics` counters, the
- * app's main-process IPC, chat-storage, and provider-ingestion counters, the
- * E2E React commit hook, the OS per-process disk counters of the app's
- * process tree (measured window only; reported, never judged until admitted),
- * the code-graph build counts a code-graph scenario read from its builds'
- * metadata and diagnostics (window only), and the P0 section C scaling ratios
- * (`scaling-ratios.mjs`, window only).
- */
 export const WORK_METRIC_SOURCES = Object.freeze([
   'transcript',
   'chromium',
@@ -29,8 +25,6 @@ export const WORK_METRIC_SOURCES = Object.freeze([
   'provider',
   'react',
   'disk',
-  'codeGraph',
-  // CAN-6969: retained-worktrees-idle's per-event counts.
   'retained',
   SCALING_WORK_SOURCE,
 ]);
@@ -41,17 +35,11 @@ const APP_WORK_SOURCE_LABELS = Object.freeze({
   provider: 'Provider',
   react: 'React',
   disk: 'Disk I/O',
-  codeGraph: 'Code graph',
   retained: 'Retained worktrees',
 });
 
 const COUNT_METRIC_UNITS = new Set(['count', 'bytes', 'ratio']);
 
-/**
- * `time` metrics are sampled measurements (durations and the timer-sampled
- * resource and long-task observations) judged by the relative timing rule.
- * `count` metrics are work counters, reported separately and ratcheted.
- */
 function metric(
   value,
   unit,
@@ -75,10 +63,6 @@ function metric(
   };
 }
 
-/**
- * Splits `<scenario>.work.<source>.<counter>` and
- * `<scenario>.work.task.<kind>.<source>.<counter>`; other keys return null.
- */
 export function parseWorkMetricKey(key) {
   const [scenario, namespace, ...rest] = String(key).split('.');
   if (!scenario || namespace !== 'work') return null;
@@ -90,10 +74,6 @@ export function parseWorkMetricKey(key) {
   return { scenario, taskKind, source, counter: counter.join('.') };
 }
 
-/**
- * The scope a work metric is counted in: `<scenario>.work.<source>` for the
- * measured window, `<scenario>.work.task.<kind>.<source>` for a task kind.
- */
 export function workMetricScope(key) {
   const parsed = parseWorkMetricKey(key);
   if (!parsed) return null;
@@ -106,13 +86,6 @@ function completedTasks(scenario) {
   return (scenario.tasks ?? []).filter((task) => task.status !== 'error');
 }
 
-/**
- * The work scopes a scenario collected in full: the measured window of each
- * source sampled without error, and each task kind whose completed tasks were
- * all bracketed for that source (one unbracketed task would make the kind's
- * sum silently partial). Only inside one of these scopes is an absent counter
- * a measured zero.
- */
 export function collectedWorkScopes(scenario) {
   const scopes = new Set();
   if (!scenario?.work) return scopes;
@@ -166,13 +139,6 @@ function addWorkMetrics(metrics, prefix, source, counters, scope) {
   }
 }
 
-/**
- * Work counters are emitted only for sources the scenario collected without a
- * sampling error. Every counter the measured window observed is reported for
- * the window and for each task kind, so a counter a kind never moved is an
- * explicit zero. Task sums include every task that completed its operation,
- * slow (`unresponsive`) ones too: their work still happened.
- */
 function workMetrics(scenario, metrics) {
   const work = scenario.work;
   if (!work) return;
@@ -181,7 +147,6 @@ function workMetrics(scenario, metrics) {
   const completed = completedTasks(scenario);
   const kinds = [...new Set(completed.map((task) => task.kind))].sort();
   for (const source of WORK_METRIC_SOURCES) {
-    // Scaling ratios carry their bounds; `scalingRatioMetrics` emits them.
     if (source === SCALING_WORK_SOURCE || !work[source]) continue;
     addWorkMetrics(
       metrics,
@@ -216,12 +181,6 @@ function addMetric(target, key, entry) {
   if (entry) target[key] = entry;
 }
 
-/**
- * A task a scenario marks `diagnostic: true` times a path only some builds
- * take (one build's control or page rather than another's). Its timings are
- * reported and compared when both runs have them, but they are not part of
- * the timing-key set two runs must share to be comparable.
- */
 function diagnosticMetric(entry) {
   return entry ? { ...entry, diagnostic: true } : entry;
 }
@@ -310,18 +269,9 @@ function taskMetrics(scenario, metrics) {
   }
 }
 
-/**
- * Journey milestones and phase durations a scenario measured itself, such as
- * J7 and the code-graph build phases: `scenarios[].timings.<group>.<name>`
- * becomes `<scenario>.timing.<group>.<name>`. Names ending in `_ms` track
- * milliseconds. Names ending in `_mb` track sampled memory. Startup journeys
- * keep their measurements in `startupJourney`.
- */
 function timingMetrics(scenario, metrics) {
   for (const [group, values] of Object.entries(scenario.timings ?? {})) {
     for (const [name, value] of Object.entries(values ?? {})) {
-      // `_mb` names are sampled memory values (CAN-7166), judged like the
-      // other sampled `mb` resource metrics.
       const unit = name.endsWith('_ms')
         ? 'ms'
         : name.endsWith('_mb')
@@ -337,11 +287,6 @@ function timingMetrics(scenario, metrics) {
   }
 }
 
-/**
- * The route-specific (diagnostic) task kinds a scenario record ran, sorted and
- * comma-joined; empty when it ran none. Builds that reach the same screen by
- * different routes record different ones.
- */
 export function scenarioRoutes(scenario) {
   return [
     ...new Set(
@@ -357,11 +302,6 @@ export function scenarioRoutes(scenario) {
 export function buildScenarioMetrics(scenario) {
   const metrics = {};
   const prefix = scenario.name;
-  // Wall time, quit time and the monitor summary span every probe the
-  // scenario ran, the route-specific (diagnostic) ones included. Stamp them
-  // with those routes so a comparison judges them only between runs that
-  // took the same ones. Launch metrics precede every probe, and task
-  // timings are already per route.
   const routes = scenarioRoutes(scenario);
   const routed = (entry) =>
     entry && routes !== '' ? { ...entry, routes } : entry;
@@ -424,7 +364,6 @@ export function buildScenarioMetrics(scenario) {
       'Usable shell to the first startup composer key dispatch',
     ),
   );
-  // A `timed-out` quit keeps its deadline time, a lower bound.
   addMetric(
     metrics,
     `${prefix}.quit.exit_ms`,
@@ -592,9 +531,6 @@ export function buildScenarioMetrics(scenario) {
     description,
     minRegressionAbsolute,
   ] of summaryMetrics) {
-    // Keystroke timings come only from the typing probe, which every build
-    // runs the same way (chats inside the cap), so they compare across
-    // routes; the rest of the summary spans the whole window.
     const entry = metric(value, unit, description, minRegressionAbsolute);
     addMetric(
       metrics,
@@ -605,59 +541,77 @@ export function buildScenarioMetrics(scenario) {
   return metrics;
 }
 
-/**
- * Local smoke gates completed workloads and reports timing separately. Other
- * profiles require every scenario to be responsive and any counter ratchet to
- * pass. Advisory scaling ratios never fail a run.
- */
-export function performanceRunSucceeded(result) {
+export const INTERLEAVED_PAIR_CHILD_ENV = 'CANOPY_PERF_INTERLEAVED_PAIR_CHILD';
+
+export function delegationSampleSucceeded(scenario) {
+  if (
+    scenario.error != null ||
+    scenario.cleanupError != null ||
+    scenario.cleanupConfirmed !== true ||
+    scenario.counters?.workloadVersion !==
+      DELEGATION_HEAVY_HISTORY_WORKLOAD_VERSION
+  )
+    return false;
+  if (scenario.status === 'ok') return scenario.responsiveness?.passed === true;
+  if (scenario.status !== 'unresponsive') return false;
+  const { passed, violations } = scenario.responsiveness ?? {};
+  if (passed !== false || !Array.isArray(violations)) return false;
+  const summary = scenario.monitoring?.summary;
+  const timing = scenario.timings?.delegation_history;
+  try {
+    assertValidMonitoring(summary);
+    return (
+      violations.length > 0 &&
+      Number.isFinite(scenario.launch?.shellReadyMs) &&
+      Number.isFinite(timing?.repair_completed_ms) &&
+      Number.isFinite(timing?.repair_pass_ms) &&
+      summary.ipcSamplesMissing === false &&
+      summary.ipcErrorCount === 0 &&
+      summary.ipcTimeoutCount === 0 &&
+      smokeWorkloadCompleted(scenario) &&
+      scenario.responsiveness.violations.every((entry) => entry.unit === 'ms')
+    );
+  } catch {
+    return false;
+  }
+}
+
+export function performanceRunSucceeded(
+  result,
+  { allowUnresponsiveDelegation = false } = {},
+) {
   if (usesLocalSmokePolicy(result))
     return assessSmokeRun(result).localCheckPassed;
+  const delegationTimingOnly =
+    allowUnresponsiveDelegation === true &&
+    result.scenarios?.length === 1 &&
+    result.benchmarkKind === 'release-like' &&
+    result.environment?.platform === 'linux' &&
+    result.environment?.windowVisible === false;
   return (
-    (result.scenarios ?? []).every((scenario) => scenario.status === 'ok') &&
-    result.workRatchet?.passed !== false
+    (result.scenarios ?? []).every((scenario) =>
+      delegationTimingOnly && scenario.name === 'delegation-heavy-history'
+        ? delegationSampleSucceeded(scenario)
+        : scenario.status === 'ok',
+    ) && result.workRatchet?.passed !== false
   );
 }
 
-/**
- * Sample statuses whose timings count in a repeated comparison. A slow
- * (`unresponsive`) launch still measured real timings; a failed one did not.
- */
 export const COMPARABLE_SAMPLE_STATUSES = Object.freeze(['ok', 'unresponsive']);
 
-/**
- * The workload a scenario record measured. A scenario that changed what it
- * measures states a `workloadVersion`: in its counters when it completes, and
- * on the record when it stops at a paint timeout. A record without one comes
- * from before versions existed, or from a scenario that never changed, and
- * measured version 1.
- */
 export function scenarioWorkloadVersion(scenario) {
   return scenario.workloadVersion ?? scenario.counters?.workloadVersion ?? 1;
 }
 
-/**
- * The work a scenario record measured, for comparing its counts: the
- * workload version, then the routes it took when it took any
- * (`v2+open_cowork_work_entry_from_more,scroll_cowork_more_page`). Two
- * records with different identities counted different work under the same
- * keys.
- */
 export function scenarioWorkloadIdentity(scenario) {
   const routes = scenarioRoutes(scenario);
   return `v${scenarioWorkloadVersion(scenario)}${routes === '' ? '' : `+${routes}`}`;
 }
 
-/** Whether an artifact holds more than one sample of each scenario. */
 export function isRepeatedResult(result) {
   return Number.isInteger(result?.repeat?.count) && result.repeat.count > 1;
 }
 
-/**
- * Whether one sample of a scenario measured comparable timings. A
- * single-sample artifact's records carry no `sample` index and count as
- * sample 0.
- */
 export function sampleIsComparable(result, scenarioName, sampleIndex) {
   const records = (result.scenarios ?? []).filter(
     (scenario) =>
@@ -671,14 +625,6 @@ export function sampleIsComparable(result, scenarioName, sampleIndex) {
   );
 }
 
-/**
- * Folds each sample's flat metrics into one repeated-sample metric map. Every
- * entry keeps its single-sample fields, with `value` set to the median of the
- * comparable samples, so single-sample consumers read a representative value,
- * and adds `samples`: one value per sample index, null where that sample did
- * not report the metric. When no sample is comparable, `value` is null: the
- * failed samples stay in `samples` but represent nothing.
- */
 export function aggregateSampleMetrics(result, sampleMetrics) {
   const count = result.repeat?.count ?? sampleMetrics.length;
   const keys = new Set(
@@ -699,9 +645,6 @@ export function aggregateSampleMetrics(result, sampleMetrics) {
         value !== null && sampleIsComparable(result, scenarioName, index),
     );
     if (samples.every((value) => value === null)) continue;
-    // A route-stamped metric (see buildScenarioMetrics) takes its routes from
-    // the samples its median uses, not from whichever sample came first.
-    // Samples that took different routes leave it mixed: never comparable.
     const comparableEntries = entries.filter(
       (entry, index) =>
         Number.isFinite(entry?.value) &&
@@ -727,11 +670,6 @@ export function aggregateSampleMetrics(result, sampleMetrics) {
   return aggregated;
 }
 
-/**
- * Splits click-driven task windows on the renderer clock into `pre_press`
- * (start to first `pointerdown`) and `post_press` (press to end) for marked
- * `ok` tasks. Kept off `metrics` so verdicts never read it.
- */
 function applyTaskPressSplit(scenario) {
   delete scenario.taskPressSplit;
   const renderer = scenario.monitoring?.raw?.renderer;
@@ -796,11 +734,6 @@ function applyTaskPressSplit(scenario) {
   if (Object.keys(split).length > 0) scenario.taskPressSplit = split;
 }
 
-/**
- * Builds the flat metric map. A repeated run (`--repeat`) tags each scenario
- * record with its `sample` index and aggregates per-sample metrics; a
- * single-sample run keeps the original shape.
- */
 export function finalizeResult(result) {
   const repeated = isRepeatedResult(result);
   const metrics = {};

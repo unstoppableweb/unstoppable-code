@@ -32,6 +32,13 @@ export {
 } from './bot-monitor-listing';
 export { useBotMonitorListing } from './bot-monitors-context';
 export {
+  BotSignInNotices,
+  botSignInSites,
+  useBotSignIns,
+  type BotSignInNoticesProps,
+  type BotSignInsState,
+} from './BotSignInNotices';
+export {
   BotHeldTaskNotice,
   BotHeldTaskQueuedMessage,
   type BotHeldTaskNoticeProps,
@@ -93,21 +100,19 @@ export {
   type BotAlwaysAllowSettingProps,
 } from './BotAlwaysAllowSetting';
 export {
-  BotPluginsSaveFailure,
   BotSettingsDialog,
   ReadOnlyBotSettingsDialog,
-  botPluginsFailureCopy,
+  type BotAdvancedSettings,
   botSettingsFailureCopy,
   type BotDeleteStopSharing,
   type BotSettingsDialogProps,
   type ReadOnlyBotSettingsDialogProps,
 } from './BotSettingsDialog';
 export {
-  OrchestratorAvatarField,
+  OrchestratorIdentityField,
   OrchestratorAvatarSaveFailure,
-  OrchestratorNameField,
   OrchestratorPinsField,
-  type OrchestratorAvatarFieldProps,
+  type OrchestratorIdentityFieldProps,
 } from './OrchestratorAvatarField';
 export {
   BotWorkspaceFrame,
@@ -166,7 +171,9 @@ export {
 export {
   BOT_PAUSE_COPY,
   BOT_SCOPE_COPY,
+  BOT_ADVANCED_SETTINGS_COPY,
   BOT_SETTINGS_COPY,
+  DEFAULT_BOT_SETTINGS_COPY,
   BOT_SHARE_COPY,
   NEW_BOT_COPY,
   NEW_BOT_FIELD_ERRORS,
@@ -183,6 +190,10 @@ export {
 } from './share/SharedBotLandingCard';
 export { SHARED_BOT_LANDING_COPY } from './bots-copy';
 export {
+  useLeaveBotSettings,
+  type LeaveBotSettings,
+} from './use-leave-bot-settings';
+export {
   SharedBotPreview,
   sharedBotNeededPlugins,
   sharedBotNeedsReview,
@@ -196,6 +207,8 @@ export {
   type SharedBotPluginListProps,
 } from './share/SharedBotPluginList';
 export { SHARED_BOT_PREVIEW_COPY } from './bots-copy';
+export { SUGGESTED_BOT_COPY } from './bots-copy';
+export { BOT_SIGN_IN_COPY, botSignInSite } from './bots-copy';
 export {
   SharedBotWorkflowRoutineList,
   type SharedBotWorkflowRoutineListProps,
@@ -207,6 +220,7 @@ export {
 export * from './bot-mode';
 export {
   BOT_APPROVAL_LINE_IDLE,
+  botApprovalSiteHost,
   deriveBotApprovalLineModel,
   type BotApprovalLineAlwaysAllow,
   type BotApprovalLineChoice,
@@ -214,8 +228,23 @@ export {
   type BotApprovalLineNow,
   type BotApprovalLineProblem,
   type BotApprovalLineState,
+  type BotApprovalLineUploadView,
   type BotApprovalLineView,
 } from './approvals/bot-approval-line-model';
+export {
+  BOT_SAVED_RULES_COPY,
+  BotSavedRuleRows,
+  BotSavedRulesSection,
+  botModeExceptionLabel,
+  botSavedRuleDescription,
+  botSavedRuleId,
+  botSavedRuleLabel,
+  type BotSavedModeException,
+  type BotSavedRule,
+  type BotSavedRuleRowsProps,
+  type BotSavedRulesSectionProps,
+  type BotSavedUploadRule,
+} from './approvals/BotSavedRules';
 export {
   BotTriggersTable,
   botTriggerKindName,
@@ -284,25 +313,7 @@ export {
   BOT_SCHEDULES_COPY,
   BOT_TRIGGERS_COPY,
 } from './bots-copy';
-export {
-  BOT_PRIMARY_CONVERSATION_KEY,
-  BotConversationsButton,
-  BotConversationsPanel,
-  BotNewChatButton,
-  botConversationsCount,
-  type BotConversation,
-  type BotConversationSource,
-  type BotConversationsButtonProps,
-  type BotConversationsPanelProps,
-  type BotNewChatButtonProps,
-} from './BotConversationsPanel';
-export {
-  BOT_EMPTY_STATE_COPY,
-  BotEmptyState,
-  type BotEmptyStateProps,
-  type BotEmptyStateTab,
-  type BotSetupFacts,
-} from './BotEmptyState';
+export { BotEmptyState, type BotEmptyStateProps } from './BotEmptyState';
 export {
   BotStartOptions,
   BOT_START_DEFAULT_SCHEDULE,
@@ -329,4 +340,4 @@ export {
   BOT_TEMPLATE_GALLERY_COPY,
   BotTemplatesView,
 } from './BotTemplateGallery';
-export { type BotFactsSlot } from './BotsTable';
+export type { BotFactsSlot, BotSetupFacts } from './BotsTable';

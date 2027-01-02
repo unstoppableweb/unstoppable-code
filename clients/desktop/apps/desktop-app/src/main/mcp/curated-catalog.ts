@@ -63,14 +63,6 @@ function normalizeOAuthHints(
   return Object.keys(normalized).length > 0 ? normalized : undefined;
 }
 
-/**
- * Copy the connector config the hub sets.
- *
- * `normalizeServer` rebuilds entries field by field, so anything it does not
- * name is dropped with no error anywhere. This field is the only source of
- * which connectors are advertised, so omitting it turns the hub's checkbox into
- * a silent no-op.
- */
 function normalizeProviderConnector(
   connector: CuratedMcpProviderConnector | undefined,
 ): CuratedMcpProviderConnector | undefined {
@@ -110,9 +102,6 @@ function normalizeServer(server: CuratedMcpServerEntry): CuratedMcpServerEntry {
     ...(oauthHints ? { oauthHints } : {}),
     ...(server.platformOAuth === true ? { platformOAuth: true } : {}),
     ...(providerConnector ? { providerConnector } : {}),
-    // Named here for the same reason as `providerConnector`: a field this
-    // rebuild omits is dropped, and Add would then route a desktop-only
-    // server to an account connection the cloud cannot complete.
     ...(server.availability !== undefined
       ? { availability: server.availability }
       : {}),
@@ -248,22 +237,13 @@ async function fetchCatalog(
     if (!normalized) return null;
     try {
       await writeCache(normalized, now.toISOString());
-    } catch {
-      // A read-only or temporarily unavailable cache must not hide live data.
-    }
+    } catch {}
     return normalized;
   } catch {
     return null;
   }
 }
 
-/**
- * Keys of the cached catalog's desktop-only servers (REG-3035), whatever the
- * cache's age. Plugin binding reads this on the session-start path, so it
- * never waits on the cloud: the catalog that synced the curated plugins and
- * fed the Plugins page wrote this cache, and the cloud proxy refuses a
- * desktop-only connection on its own when the cache is missing or behind.
- */
 export async function readCachedCuratedMcpDesktopOnlyKeys(): Promise<
   ReadonlySet<string>
 > {
@@ -275,25 +255,17 @@ export async function readCachedCuratedMcpDesktopOnlyKeys(): Promise<
   );
 }
 
-/**
- * The cached catalog's servers, whatever the cache's age. Like the
- * desktop-only keys, plugin binding reads these on the session-start path and
- * never waits on the cloud. Null when there is no readable cache, which
- * binding treats as unknown rather than as a catalog with no servers.
- */
 export async function readCachedCuratedMcpServerEntries(): Promise<
   readonly CuratedMcpServerEntry[] | null
 > {
   return (await readCache())?.servers ?? null;
 }
 
-/** Read-only recommendation lookup; absence never triggers a refresh. */
 export async function readCachedCuratedMcpServers(): Promise<CuratedMcpServerListResponse | null> {
   const cache = await readCache();
   return cache ? cacheResponse(cache) : null;
 }
 
-/** Serve fresh data when available, retaining the last valid catalog offline. */
 export async function listCuratedMcpServers(
   now: Date = new Date(),
 ): Promise<CuratedMcpServerListResponse> {
@@ -302,17 +274,12 @@ export async function listCuratedMcpServers(
   return (await fetchCatalog(now)) ?? cacheResponse(cache);
 }
 
-/** Force a cloud request, retaining the last valid catalog on failure. */
 export async function refreshCuratedMcpServers(
   now: Date = new Date(),
 ): Promise<CuratedMcpServerListResponse> {
   return (await fetchCatalog(now)) ?? cacheResponse(await readCache());
 }
 
-/**
- * Resolve the MCP catalog for plugin materialization without collapsing an
- * unavailable refresh into an authoritative empty catalog.
- */
 export async function resolveCuratedMcpCatalogForSync(
   now: Date = new Date(),
 ): Promise<CuratedMcpCatalogResolution> {

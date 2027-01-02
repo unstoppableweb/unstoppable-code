@@ -50,23 +50,16 @@ const CATALOG_LOADING =
   'The server catalog is still loading. Try again in a moment.';
 const CATALOG_FAILED = "Couldn't load the server catalog. Try again.";
 
-/**
- * Whether a Connect started. Accepted means the request was taken, not that
- * the sign-in finished; a later failure appears in the hook's error. Blocked
- * is temporary, and never licenses another path to the same sign-in.
- */
 export type AccountMcpStartResult =
   | { readonly kind: 'accepted' }
   | { readonly kind: 'blocked'; readonly reason: string }
   | { readonly kind: 'unsupported'; readonly message: string };
 
-/** A row's sign-in in progress, and how to cancel exactly that one. */
 export interface AccountMcpRowPending {
   readonly key: string;
   readonly cancel: () => void;
 }
 
-/** What an MCP detail reads from the page's sign-in for its own connection. */
 export interface AccountMcpDetailSignIn {
   readonly start: (connection: AccountMcpConnection) => AccountMcpStartResult;
   readonly isPending: (targetKey: string) => boolean;
@@ -74,21 +67,15 @@ export interface AccountMcpDetailSignIn {
     connection: AccountMcpConnection,
   ) => boolean;
   readonly cancel: (targetKey: string) => void;
-  /** The failure of this target's action, never another connection or device. */
   readonly errorFor: (targetKey: string) => string | null;
   readonly errorOperationFor: (
     targetKey: string,
   ) => AccountMcpErrorOperation | null;
-  /** Clears prior action errors on the page and its matching open detail. */
   readonly clearError: (targetKey: string) => void;
   readonly registerErrorClearer: (
     targetKey: string,
     clear: () => void,
   ) => () => void;
-  /**
-   * The detail's retained actions instance reports the keys it is signing in,
-   * so the page never starts a second flow on the same connection.
-   */
   readonly reportDetailPending: (keys: ReadonlySet<string>) => void;
 }
 
@@ -99,22 +86,12 @@ export interface AccountMcpActionRequests {
   ) => AccountMcpRowPending | undefined;
   readonly detailSignIn: AccountMcpDetailSignIn;
   readonly error: string | null;
-  /** The cloud's code behind {@link error}, only while that error shows. */
   readonly errorCode: string | null;
-  /** The sign-in and promotion dialogs; render once. */
   readonly dialogs: JSX.Element | null;
 }
 
 const EMPTY_KEYS: ReadonlySet<string> = new Set();
 
-/**
- * Owns Orchestrator's account MCP actions and the page's account sign-ins for
- * Customize. An action is taken only while the person can see the surface it
- * acts on; each event gets at most one synchronous acknowledgement or refusal,
- * and that answer means the request was accepted, not that remote work ended.
- * Hiding Customize stops new requests and leaves accepted ones running; losing
- * the account or the flag invalidates them.
- */
 export function useAccountMcpActionRequests({
   servers,
   curatedEntries,
@@ -136,7 +113,6 @@ export function useAccountMcpActionRequests({
   accountConnectionsAvailable: boolean | undefined;
   accountConnectionsUnavailableReason: McpServersIndexFile['accountConnectionsUnavailableReason'];
   refresh: () => Promise<void>;
-  /** The open detail, or the active tab without one, is the MCP surface. */
   mcpSurfaceInForeground: boolean;
   detailRowId: string | null;
   openDeviceEditor: (serverId: string) => void;
@@ -145,8 +121,6 @@ export function useAccountMcpActionRequests({
 }): AccountMcpActionRequests {
   const cloudAccountAvailable = useCloudAccountAvailable();
   const enabled = cloudAccountAvailable && accountConnectionsAvailable === true;
-  // A failed inventory read blocks new requests, but does not end accepted
-  // work or discard credentials already entered under this account.
   const canObserve =
     cloudAccountAvailable &&
     accountConnectionsUnavailableReason !== 'sign-in-required';
@@ -171,7 +145,6 @@ export function useAccountMcpActionRequests({
     readonly message: string;
     readonly operation: AccountMcpErrorOperation;
   } | null>(null);
-  // Taken synchronously, so two events in one tick cannot start two flows.
   const reserved = useRef(new Set<string>());
   const [reservedKeys, setReservedKeys] =
     useState<ReadonlySet<string>>(EMPTY_KEYS);
@@ -245,8 +218,6 @@ export function useAccountMcpActionRequests({
     promotion.isPending(key) ||
     Array.from(disconnectingKeys.current.values()).includes(key) ||
     detailPending.current.has(key);
-  // A flow past its start shows in `pending` and can overlap another server's.
-  // One still choosing its dialog cannot: a second start would supersede it.
   const startingAnother = (): boolean =>
     signIn.setupOpen ||
     Array.from(reserved.current).some(
@@ -258,7 +229,6 @@ export function useAccountMcpActionRequests({
     key: string,
     entry: CuratedMcpServerEntry | undefined,
   ): AccountMcpStartResult => {
-    // The sign-in's catalog read is off here, so a setup step would be skipped.
     if (!enabled) return { kind: 'unsupported', message: unavailableMessage };
     if (target.connection?.status === 'PENDING' || isPending(key))
       return { kind: 'blocked', reason: SIGN_IN_UNDERWAY };
@@ -387,7 +357,6 @@ export function useAccountMcpActionRequests({
     if (!(event instanceof CustomEvent)) return;
     const detail: unknown = event.detail;
     if (!isAccountMcpActionEventDetail(detail)) return;
-    // Read at dispatch: an action can follow a navigation before any render.
     const navigation = useNavigationStore.getState();
     const foreground = customizeInForeground({
       activePage: navigation.activePage,
@@ -430,7 +399,6 @@ export function useAccountMcpActionRequests({
         const connection = servers.find(
           (row): boolean => row.accountConnection?.id === connectionId,
         )?.accountConnection;
-        // Only its own flow may be cancelled; another configuration stays live.
         const flowKey = connection
           ? signIn.actions.pendingKeyForConnection(connection)
           : undefined;
@@ -440,7 +408,6 @@ export function useAccountMcpActionRequests({
           cancelling.current.set(flowKey, connectionId);
           cancel(targetKey);
         } else {
-          // An unsubmitted setup must not reconnect a credential just revoked.
           if (reserved.current.has(targetKey)) cancel(targetKey);
           disconnect(connectionId);
         }
@@ -461,7 +428,6 @@ export function useAccountMcpActionRequests({
       }
     }
   };
-  // One subscription for the page's life, always answering with fresh data.
   const handleEventRef = useRef(handleEvent);
   handleEventRef.current = handleEvent;
   useEffect((): (() => void) => {
@@ -471,7 +437,6 @@ export function useAccountMcpActionRequests({
       window.removeEventListener(ACCOUNT_MCP_ACTION_EVENT, listener);
   }, []);
 
-  // Nothing started under an account or a flag outlives it.
   const invalidateRef = useRef((): void => undefined);
   invalidateRef.current = (): void => {
     requestGeneration.current += 1;
@@ -485,8 +450,6 @@ export function useAccountMcpActionRequests({
     setReservedKeys(EMPTY_KEYS);
     clearErrors();
   };
-  // Unmount removes the request listener, but accepted promotions still need
-  // their onConnected step to remove the device's copy of the token.
   useEffect((): void => {
     for (const [key, id] of cancelling.current) {
       const revokeFailed =
@@ -559,8 +522,6 @@ export function useAccountMcpActionRequests({
       : null,
   );
 
-  // Rows and details read these through stable callbacks that change only with
-  // the pending set, so an unrelated page render does not rebuild every row.
   const pageIsPending = (key: string): boolean =>
     signIn.pending.has(pendingKeyFor(key)) ||
     reserved.current.has(pendingKeyFor(key)) ||
@@ -600,7 +561,6 @@ export function useAccountMcpActionRequests({
         return { key, cancel: (): void => latest.current.cancel(key) };
       if (key && (pendingKeys.has(key) || reservedKeys.has(key)))
         return { key, cancel: (): void => latest.current.cancel(key) };
-      // A sign-in this page did not start has no flow here to cancel.
       return key && connection?.status === 'PENDING'
         ? { key, cancel: (): void => latest.current.disconnect(connection.id) }
         : undefined;
@@ -674,7 +634,6 @@ export function useAccountMcpActionRequests({
     error: shownError,
     errorCode:
       refusal === null && promotion.error === null ? signIn.errorCode : null,
-    // Hidden beneath another page, a dialog would float over it.
     dialogs: pageInForeground ? (
       <>
         {signIn.dialogs}

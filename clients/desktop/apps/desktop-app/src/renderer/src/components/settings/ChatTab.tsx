@@ -125,40 +125,12 @@ import {
 } from './default-bot-model-selection';
 import { useDefaultBotModelRow } from './default-bot-model-row';
 
-/**
- * Settings, Models (2026-11-23): the one default model new chats start with
- * and its thinking, one model for small jobs, and the four tasks where the
- * model changes the result or the cost. The choices are stored in
- * `defaultWorktree*` (the cowork default follows it) and `taskModels`; main
- * projects them onto every per-task model key, so each reader follows this
- * tab (`packages/core-runtime/src/node/preferences/domain/task-model-choices.ts`).
- */
-
-// The page's dropdowns all take the Settings column's own width (144px), as
-// on every other Settings page: neighbouring dropdowns share one width,
-// whatever is chosen in each, and it is no wider than the names need
-// (Daniil, 2026-11-26). Measured: every choice fits but the longest model
-// name ("GPT 5.3-Codex-Spark"), which ends in an ellipsis in the closed box
-// and shows whole in the open list.
-
-/** The value of "Automatic": the job's own built-in model and thinking. */
 const FOLLOW = '';
 
-/** The only model whose default offers Low (CAN-4646). */
 const SOL_LOW_MODEL = 'gpt-6.2-sol';
 
-// In place of the Default model row's description while the default is an
-// Antigravity model and the pinned Antigravity runtime has not qualified for
-// the app's write approvals: the choice is stored, and new chats start on the
-// next default that can run (Claude's saved model, then Codex's, then
-// credits).
 const ANTIGRAVITY_DEFAULT_ON_HOLD = `Gemini is saved. New chats use a model that supports ${brandText.appName} write approvals.`;
 
-/**
- * The default model's Antigravity group: the Gemini models the connected
- * Google account offers. While the account is disconnected there is no model
- * to choose, so the group holds only the saved one, turned off.
- */
 function antigravityGroup(
   connected: boolean,
   saved: ProviderModelSelection | null | undefined,
@@ -180,7 +152,6 @@ function antigravityGroup(
   return models.length > 0 ? modelGroup('Antigravity', models) : undefined;
 }
 
-/** A saved model no group offers any more still shows, as unavailable. */
 function withSavedModel(
   items: SettingsSelectItem[],
   model: string,
@@ -199,18 +170,9 @@ function withSavedModel(
   ];
 }
 
-/**
- * The models a chat can run on credits: gateway routability (skipped while
- * the route catalog is cold, which cannot say a route is missing) and the
- * organization's model policy, plus "Automatic" (the catalog's current
- * default). A saved model stays listed even once its route is gone.
- */
 function creditsModelItems(saved: string): SettingsSelectItem[] {
   const policy = getRendererModelPolicy();
   const routesHydrated = hasHydratedGatewayCatalog();
-  // The shared credits lane: API-only entries, then hosted-routable Claude
-  // and Codex models, so every model the picker tags AI Credits is offered
-  // here (CAN-7996). While cold it is the API-only list alone.
   const models = listCreditsLaneModels().filter(
     (model) =>
       (!routesHydrated || isGatewayRoutableModel(model)) &&
@@ -227,13 +189,6 @@ function creditsModelItems(saved: string): SettingsSelectItem[] {
   ];
 }
 
-/**
- * The stored choices, or undefined when the document has none. The type says
- * they are always there, and a host on this release always sends them, on a
- * new profile too (`normalizePreferences` fills in the defaults). A paired
- * computer on a release from before this tab sends a document without the
- * field, as does a dev build whose main has not restarted since.
- */
 function storedTaskModels(
   prefs: PreferencesData,
 ): TaskModelChoices | undefined {
@@ -241,17 +196,10 @@ function storedTaskModels(
   return stored;
 }
 
-/** The choices the rows show: a document without them reads as every default. */
 function taskModelChoices(prefs: PreferencesData): TaskModelChoices {
   return storedTaskModels(prefs) ?? createDefaultTaskModelChoices();
 }
 
-/**
- * Whether a save's answer holds the row's choice. A host that does not know
- * `taskModels` drops it and still answers with success. Main may store a
- * model under its current id, so a chosen model only has to come back as a
- * model, and Automatic as Automatic.
- */
 function taskModelKept(
   saved: PreferencesData,
   choice: keyof TaskModelChoices,
@@ -264,11 +212,6 @@ function taskModelKept(
 
 const MODEL_SAVE_FAILED = "Couldn't save this model.";
 
-// Each task model row says this in place of its description, with its
-// dropdown off, while the loaded preferences hold no `taskModels`: this
-// window controls a paired computer on a release from before those choices,
-// which would answer a save with success and store nothing. Worded like the
-// chat banner for a paired computer on an older release.
 const TASK_MODELS_NEED_UPDATE =
   'Paired computer needs an update to change this model.';
 
@@ -280,15 +223,6 @@ function defaultProviderFor(model: string): DefaultProvider | null {
   return null;
 }
 
-/**
- * The stored Cowork (chat) default fields. A host on this build keeps one
- * default and answers with chat fields equal to the code ones. A paired
- * computer on a release from before the one default stores the two apart,
- * each with its own saved models, so a save writes each map from itself:
- * copying the code map over the chat one would erase a model saved only there
- * (a local Cowork default, which that host would then replace with a hosted
- * one). A document without a chat map reads as following the code default.
- */
 function storedChatDefaults(prefs: PreferencesData): {
   readonly provider: AgentProviderType;
   readonly byProvider: ModelDefaultsByProvider;
@@ -303,7 +237,6 @@ function storedChatDefaults(prefs: PreferencesData): {
       };
 }
 
-/** `byProvider` with one provider's entry replaced and the rest as they are. */
 function withProviderEntry(
   byProvider: ModelDefaultsByProvider,
   provider: DefaultProvider,
@@ -312,12 +245,6 @@ function withProviderEntry(
   return { ...byProvider, [provider]: selection };
 }
 
-/**
- * The patch that makes `selection` the one default for new chats: the code
- * default and the Cowork default (main projects the second from the first;
- * writing both keeps an older reader of either in step). Each map keeps its
- * own other entries.
- */
 function defaultModelPatch(
   prefs: PreferencesData,
   provider: DefaultProvider,
@@ -339,20 +266,6 @@ function defaultModelPatch(
   };
 }
 
-/**
- * The patch that sets the thinking level of the stored default, or null when
- * that default is no longer the model the Thinking row showed. The level was
- * chosen for the model shown, from the levels that model offers. Once another
- * window has changed the default, writing the shown provider and model back
- * would undo that change (and return a task on "Same as default" from a local
- * model to a hosted one), and the stored model may not offer the level. So the
- * edit is dropped and the row shows the stored default.
- *
- * The level also goes to the Cowork default while that is the same model, as
- * it always is on a host that keeps one default. A paired computer that
- * stores another Cowork default keeps it untouched: the patch then names no
- * chat field.
- */
 function defaultThinkingPatch(
   stored: PreferencesData,
   shown: { readonly provider: DefaultProvider; readonly model: string },
@@ -392,11 +305,6 @@ function defaultThinkingPatch(
   };
 }
 
-/**
- * The patch that sets the model chats run on credits (null for Automatic) in
- * the code and the Cowork map, each from its own stored entries and with its
- * own saved thinking level. No default provider is written.
- */
 function creditsModelPatch(
   stored: PreferencesData,
   model: string | null,
@@ -423,42 +331,21 @@ function creditsModelPatch(
   };
 }
 
-/**
- * The patch for one row's change, made from the preferences it is given: only
- * what the person changed, never another value this window showed. Null when
- * there is nothing to save.
- */
 type ModelChange = (stored: PreferencesData) => Partial<PreferencesData> | null;
 
 let modelSaves: Promise<unknown> = Promise.resolve();
 
-/**
- * Saves `change` over the stored preferences, read again just before. A save
- * replaces the whole provider map and repeats every task model, and this
- * window's copy can predate a save from another window, so writing that copy
- * back would undo the other save. Changes run one at a time, so two quick
- * ones never start from the same stored copy. The read and the save are still
- * two calls: only a merge in main would also cover another window's save
- * landing between them.
- *
- * Resolves with null, having stored nothing it can confirm, when main answers
- * the read or the save with stand-ins (`holdsStoredPreferences`): a patch
- * made from stand-ins would replace the stored map and task models with
- * defaults.
- */
 function saveModelChange(change: ModelChange): Promise<PreferencesData | null> {
   const saved = modelSaves.then(async () => {
     const stored = await window.api.loadPreferences({ view: 'persisted' });
     if (!holdsStoredPreferences(stored)) return null;
     const patch = change(stored);
-    // Nothing to save: the answer is what is stored, which the rows then show.
     if (patch === null) return stored;
     const reply = await window.api.savePreferences(patch, {
       view: 'persisted',
     });
     return holdsStoredPreferences(reply) ? reply : null;
   });
-  // A failed save reaches its caller through `saved`; the next one still runs.
   modelSaves = Promise.allSettled([saved]);
   return saved;
 }
@@ -467,19 +354,13 @@ interface TaskModelRowProps {
   readonly label: string;
   readonly description: string;
   readonly testId: string;
-  /** The chosen model, `FOLLOW` or `SAME_AS_DEFAULT_TASK_MODEL`. */
   readonly value: string;
-  /** The label of `FOLLOW`: "Automatic", the job's built-in model. */
   readonly followLabel?: string;
-  /** Offer "Same as default" (the default model) after Automatic. */
   readonly offerSameAsDefault?: boolean;
   readonly includeOllama: boolean;
   readonly cursorModels?: readonly { id: string; label: string }[];
-  /** The host cannot store this row's choice; `description` says why. */
   readonly disabled?: boolean;
-  /** The dropdown, which a warning's Choose a model opens. */
   readonly selectRef?: RefObject<HTMLButtonElement | null>;
-  /** The row's replaced-model warning (`RowModelNotice`), under its label. */
   readonly notice?: ReactNode;
   readonly onChange: (model: string | null) => void;
 }
@@ -533,16 +414,11 @@ function TaskModelRow({
   );
 }
 
-/** Opens a row's dropdown, as a press on it would. */
 function openRowPicker(ref: RefObject<HTMLButtonElement | null>): void {
   ref.current?.focus();
   ref.current?.click();
 }
 
-/**
- * The warning a row's replaced saved model gets (CAN-8111), inside that row
- * under its label, so it shows only where the row does.
- */
 function RowModelNotice({
   facts,
   scope,
@@ -577,8 +453,6 @@ export function ChatTab(): JSX.Element {
   const availability = useProviderAvailability();
   const credits = useAiCreditsAvailability();
   const offersAntigravity = useAntigravityHostSupported(true);
-  // The gateway route below reads module-level catalog and lane facts React
-  // can't see; these versions re-render the rows when they settle.
   useSyncExternalStore(
     subscribeRendererBillingLaneFacts,
     getRendererBillingLaneFactsVersion,
@@ -599,24 +473,16 @@ export function ChatTab(): JSX.Element {
   const gitWritingPickerRef = useRef<HTMLButtonElement>(null);
   const orchestratorPickerRef = useRef<HTMLButtonElement>(null);
   const defaultBotPickerRef = useRef<HTMLButtonElement>(null);
-  // With Bots on, the Default Bot model replaces the Orchestrator row
-  // (BOTS-26, decision N1): every Bot chat, the Orchestrator's included,
-  // starts on it. Off, the page is as before.
   const botsEnabled = useLabsExperimentEnabled(BOTS_EXPERIMENT_ID);
-  // A stand-in new Bot chats start on is shown in place of the saved model.
   const defaultBotRow = useDefaultBotModelRow(
     prefs && botsEnabled ? readDefaultBotModel(prefs) : undefined,
   );
-  const workflowMonitorPickerRef = useRef<HTMLButtonElement>(null);
 
   const load = useCallback((): void => {
     setLoadFailure(null);
     void window.api
       .loadPreferences({ view: 'persisted' })
       .then((stored) => {
-        // Stand-ins are no answer: the rows would show defaults as the
-        // person's choices. The page says the load failed, unless it already
-        // holds stored values (it is being shown again), which it keeps.
         if (holdsStoredPreferences(stored)) setPrefs(stored);
         else setLoadFailure(standInRowLoad(stored));
       })
@@ -628,8 +494,6 @@ export function ChatTab(): JSX.Element {
 
   useEffect(load, [load]);
 
-  // Shows what is stored, unless a change made here is still being saved or a
-  // newer read has started.
   const refresh = useCallback((): void => {
     latestRefresh.current += 1;
     const read = latestRefresh.current;
@@ -649,16 +513,8 @@ export function ChatTab(): JSX.Element {
       });
   }, []);
 
-  // Another window, the Orchestrator settings dialog or an Orchestrator
-  // action can change these choices while the tab is open. The broadcast
-  // carries the runtime values, where a model that cannot run now (an Ollama
-  // model while Ollama is stopped) is replaced; the tab shows and saves the
-  // stored ones, so it reads them again instead of copying the broadcast.
   useEffect(() => window.api.onPreferencesSynced(refresh), [refresh]);
 
-  // Once the last save in flight ends, `shown` replaces the changes shown
-  // ahead of it, then the stored values replace that: a change synced while a
-  // save was in flight was not shown.
   function settleSave(shown: PreferencesData): void {
     unsavedChanges.current -= 1;
     if (unsavedChanges.current > 0) return;
@@ -666,8 +522,6 @@ export function ChatTab(): JSX.Element {
     refresh();
   }
 
-  // `kept` says whether the host's answer holds the change, for a change the
-  // host can answer with success without storing.
   function save(
     change: ModelChange,
     kept?: (saved: PreferencesData) => boolean,
@@ -680,16 +534,12 @@ export function ChatTab(): JSX.Element {
     void saveModelChange(change).then(
       (saved) => {
         if (saved === null) {
-          // The stored preferences could not be read, or the save was not
-          // confirmed: the row goes back and says so.
           settleSave(previous);
           setSaveError({ error: MODEL_SAVE_FAILED });
           return;
         }
         settleSave(saved);
         if (kept && !kept(saved)) {
-          // Nothing was stored: the row is back on what the host holds, so
-          // say the save failed instead of reverting it in silence.
           setSaveError({ error: MODEL_SAVE_FAILED });
           return;
         }
@@ -697,7 +547,6 @@ export function ChatTab(): JSX.Element {
           reportClientAppError(error);
         });
         void refreshModelFallbacks();
-        // The Orchestrator dialog reads the effective (runtime) values.
         void window.api
           .loadPreferences()
           .then((runtime) => {
@@ -731,8 +580,6 @@ export function ChatTab(): JSX.Element {
     );
   }
 
-  // "When a turn is running" reads its own value, so it stays shown, with its
-  // own failure and Try again, when the model settings can't load (CAN-9825).
   const composerSection = (
     <SettingsSection title="Composer">
       <SettingsGroup>
@@ -766,9 +613,6 @@ export function ChatTab(): JSX.Element {
   }
 
   const { provider, selection } = defaultSelection(prefs);
-  // The user's own AI gateway, standing in for AI Credits, runs a provider's
-  // model under its own id: a signed-out Claude or Codex default then still
-  // works, so its group is not marked as signed out.
   const gatewayRoutes = (entry: 'claude' | 'codex'): boolean => {
     const model = prefs.defaultWorktreeModelByProvider[entry]?.model;
     return model !== undefined && personalGatewayRouteFor(model) !== undefined;
@@ -781,8 +625,6 @@ export function ChatTab(): JSX.Element {
         !gatewayRoutes(entry),
     ),
   );
-  // The lane record can't tell credits from the gateway standing in for
-  // them; today's state can.
   const creditsLane = isPersonalGatewayStandingIn()
     ? {
         label: 'Model on your AI gateway',
@@ -808,8 +650,6 @@ export function ChatTab(): JSX.Element {
     selection.model,
     defaultGroups,
   );
-  // An Antigravity model's levels are shown as saved, Low included: the
-  // shared levels below show Low as Medium.
   const antigravityDefault = provider === 'antigravity';
   const exposeSolLow =
     selection.model === SOL_LOW_MODEL &&
@@ -817,23 +657,15 @@ export function ChatTab(): JSX.Element {
   const thinkingLevels = getModelPreferenceThinkingLevels(selection.model);
   const thinkingProvider = getProviderForModel(selection.model) ?? provider;
   const taskModels = taskModelChoices(prefs);
-  // A host that does not know these choices would drop a save of one, so the
-  // rows are off and say why. Only a loaded document without the field counts:
-  // a new profile on this release already holds every default.
   const taskModelsUnstored = storedTaskModels(prefs) === undefined;
   const taskRowDescription = (description: string): string =>
     taskModelsUnstored ? TASK_MODELS_NEED_UPDATE : description;
-  // Tasks that never run on a local model (`NO_LOCAL_MODEL_KEYS` in the
-  // preference domain) are named on their rows while a local model is chosen.
   const smallTasksAreLocal =
     taskModels.smallTasks !== null &&
     OLLAMA_MODELS.includes(taskModels.smallTasks);
   const codeReviewFollowsLocalDefault =
     taskModels.codeReview === SAME_AS_DEFAULT_TASK_MODEL &&
     defaultSelection(prefs).provider === 'ollama';
-  // No task runs on a Gemini model (`defaultIsAntigravity` in the preference
-  // domain): a row on "Same as default" keeps its built-in model while the
-  // default is one, and says so instead of implying it follows the default.
   const defaultIsGemini = defaultSelection(prefs).provider === 'antigravity';
   const perTaskDescription = (
     choice: string | null,
@@ -894,8 +726,6 @@ export function ChatTab(): JSX.Element {
                 onValueChange={(model): void => {
                   const next = defaultProviderFor(model);
                   if (!next) return;
-                  // The new default keeps the stored default's thinking
-                  // level, not the one this window showed.
                   save(
                     (stored) =>
                       defaultModelPatch(stored, next, {
@@ -905,9 +735,6 @@ export function ChatTab(): JSX.Element {
                           defaultSelection(stored).selection.thinkingLevel,
                         ),
                       }),
-                    // A host that cannot store an Antigravity default (an
-                    // older paired computer, or one that does not know the
-                    // model) answers with another default.
                     next === 'antigravity'
                       ? (saved): boolean =>
                           defaultSelection(saved).provider === 'antigravity'
@@ -932,8 +759,6 @@ export function ChatTab(): JSX.Element {
               label="Thinking"
               dataTestId="settings-models-default-thinking"
               control={
-                // The Settings column's 144px, the width of the model
-                // dropdown in the row above.
                 <div className="w-36">
                   <ThinkingLevelProviderHint providerHint={thinkingProvider}>
                     <ThinkingLevelControl
@@ -971,9 +796,6 @@ export function ChatTab(): JSX.Element {
               }
             />
           ) : null}
-          {/* Live but never placed by the mock: the model a chat runs on
-              when it uses credits instead of a subscription. Shown once
-              credits can pay or a model is saved. */}
           {creditsModelRowShown(prefs, credits.eligible) ? (
             <SettingsRow
               label={creditsLane.label}
@@ -1009,10 +831,7 @@ export function ChatTab(): JSX.Element {
             label="Small tasks model"
             description={taskRowDescription(
               smallTasksAreLocal
-                ? // Schedules and If Commands need structured output a local
-                  // model does not give reliably, so they keep their hosted
-                  // model; the row says so instead of implying they are local.
-                  'Chat titles, summaries and other short jobs. Schedules and If Commands still use a hosted model.'
+                ? 'Chat titles, summaries and other short jobs. Schedules and If Commands still use a hosted model.'
                 : 'Chat titles, summaries, schedules and other short jobs.',
             )}
             disabled={taskModelsUnstored}
@@ -1060,7 +879,6 @@ export function ChatTab(): JSX.Element {
                             readDefaultBotModel(stored).thinkingLevel,
                           ),
                         }),
-                      // A host that does not know the setting drops it.
                       (saved) => saved.defaultBotModelByProvider !== undefined,
                     );
                   }}
@@ -1101,11 +919,6 @@ export function ChatTab(): JSX.Element {
                           const configuredModel =
                             defaultBotRow?.configuredModel ??
                             botSelection.model;
-                          // Only the level is saved, against the saved
-                          // model, even while a stand-in shows; the seed
-                          // clamps it to the model a chat starts on. Once
-                          // another window changed the model, nothing is
-                          // saved.
                           save(
                             (stored) =>
                               readDefaultBotModel(stored).model ===
@@ -1222,31 +1035,6 @@ export function ChatTab(): JSX.Element {
               onChange={(model): void => saveTaskModel('orchestrator', model)}
             />
           )}
-          {/* Live but never placed by the mock: the model the workflow
-              monitor runs on. Its switch is on Advanced. It keeps a model
-              of its own (no "Same as default"), as it does today. */}
-          <TaskModelRow
-            label="Workflow monitor"
-            description="Health, time left and recommendations for running workflows."
-            testId="settings-models-workflow-monitor"
-            selectRef={workflowMonitorPickerRef}
-            notice={
-              <RowModelNotice
-                facts={taskRowModelFallback(fallbacks, 'workflowMonitor')}
-                scope="workflowMonitor"
-                pickerRef={workflowMonitorPickerRef}
-                testId="settings-models-workflow-monitor-replaced"
-              />
-            }
-            value={prefs.pipelineAdvisorModel}
-            includeOllama={false}
-            onChange={(model): void => {
-              if (model === null) return;
-              // The workflow monitor clamps its thinking level to this
-              // model when it starts (pipeline-advisor.ts).
-              save(() => ({ pipelineAdvisorModel: model }));
-            }}
-          />
         </SettingsGroup>
       </SettingsSection>
     </SettingsPage>

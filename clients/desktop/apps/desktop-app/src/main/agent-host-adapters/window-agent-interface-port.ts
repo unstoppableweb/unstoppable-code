@@ -5,21 +5,12 @@ import { secretSafePromptSuggestion } from '../agent-secrets/prompt-suggestion';
 import { sendToAllWindows, sendToWindow } from '../lib/window-send';
 import { windowAgentBrokerPort } from './window-agent-broker-port';
 
-/*
- * Electron main's window-backed agent interface port (CAN-9909, Lane 3 PR 2):
- * the only implementation that reaches a window. Agent sessions see only
- * the port type.
- */
-
-/** The port over Electron main's window accessor. */
 export function windowAgentInterfacePort(
   getWindow: () => BrowserWindow | null,
 ): AgentInterfacePort {
   return {
-    // Redacted first; one that could still hold an agent secret is not
-    // offered (`secretSafePromptSuggestion`).
-    publishPromptSuggestion: (target, data): void => {
-      void secretSafePromptSuggestion(
+    publishPromptSuggestion: (target, data, isCurrent): Promise<void> =>
+      secretSafePromptSuggestion(
         {
           projectId: target.projectId,
           worktreeId: target.worktreeId,
@@ -27,13 +18,12 @@ export function windowAgentInterfacePort(
         },
         data.text,
       ).then((text) => {
-        if (text === null) return;
+        if (text === null || (isCurrent && !isCurrent())) return;
         sendToWindow(getWindow(), IPC_CHANNELS.chatEvent, {
           ...target,
           data: { ...data, text },
         });
-      });
-    },
+      }),
     publishIngestionLag: (target, data): void => {
       sendToWindow(getWindow(), IPC_CHANNELS.chatEvent, { ...target, data });
     },

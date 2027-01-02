@@ -21,10 +21,6 @@ import { bindPairedTerminalViews } from './paired-terminal-views';
 
 let windowRouter: TerminalClient | null = null;
 
-/**
- * One router per window (CAN-8070): main keeps one grant per terminal for a
- * window, so only one router may order that terminal's route and release.
- */
 function localTerminalClient(): TerminalClient {
   windowRouter ??= createWindowTerminalRouter({
     relay: ipcTerminalClient,
@@ -36,17 +32,12 @@ function localTerminalClient(): TerminalClient {
   return windowRouter;
 }
 
-/** Owns the local terminal binding before sibling renderer effects use it. */
 export function DesktopTerminalRuntime(): null {
   const cloudTerminals = useFeatureFlagsStore((s) =>
     cloudTerminalsEnabled(s.isEnabled),
   );
   useLayoutEffect(() => {
-    // Daemon terminals main grants this window stream on its own connection
-    // (CAN-8070); every other terminal keeps main's relay.
     const local = localTerminalClient();
-    // A paired computer's terminals go to it, by their qualified ids
-    // (CAN-7779); a rebind retires its reads.
     const bind = (): (() => void) => {
       const cloud = cloudTerminals
         ? createDesktopCloudTerminalClient(local)
@@ -63,9 +54,6 @@ export function DesktopTerminalRuntime(): null {
         paired.dispose();
       };
     };
-    // Local terminals remain available while signed out, offline, or waiting
-    // for secure storage. Identity changes reset the old lifetime, then bind
-    // the same local transport so existing consumers can reacquire their feeds.
     let dispose = bind();
     let active = true;
     let sequence = 0;
@@ -89,9 +77,7 @@ export function DesktopTerminalRuntime(): null {
           }
           identity = nextIdentity;
         })
-        .catch(() => {
-          // A failed account read does not sign out the local terminal host.
-        });
+        .catch(() => {});
     };
     const onAccountChanged = (): void => refresh();
     window.addEventListener(

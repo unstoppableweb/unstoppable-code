@@ -32,13 +32,6 @@ import {
   type RenameReplacingOptions,
 } from '../rename-replacing';
 
-/*
- * CAN-9912: daemon-hosted account-scoped workspace navigation context
- * (`core.workspace.context.{get,set,syncAccount,events}`). Persists selections
- * under `<dataRoot>/workspace-context.json`, enforces monotonic per-account
- * revisions with cross-account fencing, and broadcasts changes to subscribers.
- */
-
 const WORKSPACE_CONTEXT_FILE_VERSION = 1;
 
 interface PersistedWorkspaceContextEntry {
@@ -101,6 +94,35 @@ function normalizePersistedFile(value: unknown): PersistedWorkspaceContextFile {
   return { version: WORKSPACE_CONTEXT_FILE_VERSION, byAccount };
 }
 
+export async function readPersistedWorkspaceSelection(
+  dataRoot: string,
+  accountId: string,
+): Promise<CoreWorkspaceContextSelection | null> {
+  let raw: string;
+  try {
+    raw = await readFile(join(dataRoot, 'workspace-context.json'), 'utf8');
+  } catch (error) {
+    if (isRecord(error) && error.code === 'ENOENT') return null;
+    throw error;
+  }
+  const file: unknown = JSON.parse(raw);
+  if (
+    !isRecord(file) ||
+    file.version !== WORKSPACE_CONTEXT_FILE_VERSION ||
+    !isRecord(file.byAccount)
+  )
+    throw new Error('The saved workspace selection is not valid.');
+  if (!Object.prototype.hasOwnProperty.call(file.byAccount, accountId))
+    return null;
+  const entry = file.byAccount[accountId];
+  const context =
+    isRecord(entry) && typeof entry.context === 'string'
+      ? parseWorkspaceContext(entry.context)
+      : null;
+  if (!context) throw new Error('The saved workspace selection is not valid.');
+  return context;
+}
+
 function isMember(
   context: CoreWorkspaceContextSelection,
   organizations: readonly CoreWorkspaceContextOrganization[],
@@ -140,38 +162,28 @@ export interface DaemonWorkspaceContextStore {
     input: CoreWorkspaceContextSyncAccountParams,
   ): Promise<CoreWorkspaceContextSnapshot>;
   subscribe(listener: (event: CoreWorkspaceContextEvent) => void): () => void;
+  readonly onSelectionChange: (changed: () => void) => () => void;
   dispose(): void;
-  /** The last `syncAccount`'s flag (CAN-9911 R1: the resource context guard). */
   organizationProjectsAvailable(): boolean;
-  /** The account the last `syncAccount` named, null signed out (CAN-9911 R1). */
   accountId(): string | null;
-  /**
-   * Runs `work` on the context's queue with its current state (CAN-10242):
-   * no sync, switch or set lands until `work` settles, so a scope `work`
-   * checks still holds for the writes it makes. Keep `work` short.
-   */
+  isCurrent(held: DaemonWorkspaceContextHeld): boolean;
   hold<T>(
     work: (current: DaemonWorkspaceContextHeld) => Promise<T>,
   ): Promise<T>;
 }
 
-/** The context as one `hold` callback sees it, all read at the same point. */
 export interface DaemonWorkspaceContextHeld {
+  readonly accountUnavailable?: boolean;
   readonly snapshot: CoreWorkspaceContextSnapshot;
-  /** Drawn when this store is created, once per core start (CAN-10242). */
   readonly instanceId: string;
   readonly accountId: string | null;
   readonly organizationProjectsAvailable: boolean;
 }
 
 export interface DaemonWorkspaceContextOptions {
-  /** The canonical data root where `workspace-context.json` lives. */
   readonly dataRoot: string;
-  /** The daemon host OS; `win32` retries a replacing rename (CAN-9905). */
   readonly os?: string | null;
-  /** Optional rename override for tests. */
   readonly rename?: RenameReplacingOptions['rename'];
-  /** Optional retry backoff delay override for tests. */
   readonly sleep?: RenameReplacingOptions['sleep'];
 }
 
@@ -193,6 +205,7 @@ export function createDaemonWorkspaceContextStore({
   let revisionFloor = 0;
   let adoptedAccounts = 0;
   let accountGeneration = 0;
+  let accountUnavailable: boolean | undefined;
   let state: {
     context: CoreWorkspaceContextSelection;
     revision: number;
@@ -231,6 +244,15 @@ export function createDaemonWorkspaceContextStore({
     return run;
   }
 
+  function subscribe(
+    listener: (event: CoreWorkspaceContextEvent) => void,
+  ): () => void {
+    listeners.add(listener);
+    return (): void => {
+      listeners.delete(listener);
+    };
+  }
+
   function broadcast(reason: CoreWorkspaceContextChangeReason): void {
     const event: CoreWorkspaceContextEvent = {
       ...projected(),
@@ -239,9 +261,7 @@ export function createDaemonWorkspaceContextStore({
     for (const listener of listeners) {
       try {
         listener(event);
-      } catch {
-        // A faulty subscriber must not break context delivery for others.
-      }
+      } catch {}
     }
   }
 
@@ -274,10 +294,7 @@ export function createDaemonWorkspaceContextStore({
         `${JSON.stringify(persistedFile, null, 2)}\n`,
         renameOptions,
       );
-    } catch {
-      // Persistence is best-effort: in-memory state stays authoritative for
-      // this daemon epoch, matching desktop WorkspaceContextService.
-    }
+    } catch {}
   }
 
   async function adoptAccount(
@@ -321,9 +338,6 @@ export function createDaemonWorkspaceContextStore({
       accountId !== null &&
       fencedRevision > (persisted?.revision ?? 0)
     ) {
-      // Persist the fenced revision so a daemon crash/restart after an account
-      // roundtrip (e.g. A -> B -> A) restores the same revision rather than
-      // rewinding to an older on-disk counter.
       await persist();
     }
   }
@@ -407,6 +421,10 @@ export function createDaemonWorkspaceContextStore({
           typeof input.accountId === 'string' && input.accountId.trim() !== ''
             ? input.accountId.trim()
             : null;
+        accountUnavailable =
+          input.accountId !== null && normalizedAccountId === null
+            ? true
+            : input.accountUnavailable;
         const reconcile = input.reconcile;
         if (reconcile?.reloadPersisted) {
           persistedFile = await readPersistedFile();
@@ -453,9 +471,6 @@ export function createDaemonWorkspaceContextStore({
               organizations: [...input.organizations],
             };
             revisionFloor = Math.max(revisionFloor, state.revision);
-            // Always persist the reconciled selection and revision, including
-            // when `keepDaemonSelection` wins over a lower-revision fallback
-            // written to disk or when `revisionFloor` advances the revision.
             await persist();
             broadcast(accountChanged ? 'account-change' : 'organizations');
             return projected();
@@ -501,21 +516,29 @@ export function createDaemonWorkspaceContextStore({
         return projected();
       });
     },
-    subscribe(listener) {
-      listeners.add(listener);
-      return (): void => {
-        listeners.delete(listener);
-      };
+    subscribe,
+    onSelectionChange: (changed) => {
+      let selected = projected().context;
+      return subscribe(({ context }) => {
+        if (isSameWorkspaceContext(context, selected)) return;
+        selected = context;
+        changed();
+      });
     },
     dispose(): void {
       listeners.clear();
     },
     organizationProjectsAvailable: () => organizationProjectsAvailable,
     accountId: () => accountId,
+    isCurrent: (held) =>
+      held.instanceId === instanceId &&
+      held.snapshot.accountEpoch === accountGeneration &&
+      held.snapshot.revision === state.revision,
     hold: (work) =>
       enqueue(() =>
         work({
           snapshot: projected(),
+          accountUnavailable,
           instanceId,
           accountId,
           organizationProjectsAvailable,
@@ -525,15 +548,10 @@ export function createDaemonWorkspaceContextStore({
 }
 
 const storeOfModule = new WeakMap<RuntimeModule, DaemonWorkspaceContextStore>();
-/** The store a `createCoreWorkspaceContextModule` module serves (CAN-9911 R1). */
 export const workspaceContextStoreOf = (
   module: RuntimeModule,
 ): DaemonWorkspaceContextStore | undefined => storeOfModule.get(module);
 
-/**
- * `core.workspace.context.{get,set,syncAccount,events}` over the daemon's
- * workspace context store (CAN-9912).
- */
 export function createCoreWorkspaceContextModule(
   options: DaemonWorkspaceContextOptions,
 ): RuntimeModule {

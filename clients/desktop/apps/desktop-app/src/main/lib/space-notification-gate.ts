@@ -9,9 +9,6 @@ import type {
   SpaceNotificationScope,
 } from '@canopy/desktop-shared/types';
 
-// The latest policy replica, published by the space notification policy
-// service (CAN-3615). Kept dependency-free so low-level senders can gate
-// native delivery without importing the service and its sync machinery.
 let current: SpaceNotificationPolicySnapshot =
   EMPTY_SPACE_NOTIFICATION_POLICY_SNAPSHOT;
 
@@ -21,8 +18,6 @@ export function publishSpaceNotificationPolicy(
   current = snapshot;
 }
 
-/** Whether a scoped chat or pipeline occurrence may raise a native
- * notification now. Spaces without a saved choice follow the default. */
 export function isSpaceNotificationDeliverable(
   scope: SpaceNotificationScope,
   eventClass: SpaceNotificationClass,
@@ -38,7 +33,6 @@ export function isSpaceNotificationDeliverable(
   );
 }
 
-/** The server id web and mobile use for this space, once registered. */
 export function notificationSpaceIdFor(
   scope: SpaceNotificationScope,
 ): string | undefined {

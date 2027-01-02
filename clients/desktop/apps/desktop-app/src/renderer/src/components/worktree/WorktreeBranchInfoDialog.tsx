@@ -34,15 +34,12 @@ import { branchNameProblem } from '@canopy/protocol/worktree-branch-names';
 import { branchRenameRefusalText } from '@/lib/branch-rename-refusal';
 import { CopyButton } from '../shared/CopyButton';
 import { LoadingSpinner } from '../shared/loading/spinners/LoadingSpinner';
-import { CodeGraphSummaryPanel } from './CodeGraphSummaryPanel';
-import { GraphIcon } from '@canopy/ui-shared/icons';
 import {
   PencilIcon as AppCatalogPencilIcon,
   ChevronDownMediumIcon as AppCatalogChevronDownMediumIcon,
   CheckIcon as AppCatalogCheckIcon,
   Copy as AppCatalogCopy,
 } from '@canopy/ui-shared/icons/AppIcons';
-import { useCodeGraphBuildStore } from '@/stores/codeGraphBuildStore';
 import { Tooltip } from '@canopy/ui-shared';
 import {
   Stack,
@@ -64,13 +61,9 @@ import {
 } from '@canopy/ui-shared/components';
 import { HoverCard } from '@canopy/ui-shared/components';
 
-type BranchInfoTab = 'details' | 'pipelines' | 'code-graph';
+type BranchInfoTab = 'details' | 'pipelines';
 type WorktreeDirectoryStatus = 'idle' | 'loading' | 'loaded' | 'error';
 
-/**
- * Renders the per-repo provenance badge (`local` / `remote`) when the base
- * branch only resolves on one side.
- */
 function getBaseBranchProvenance(params: {
   existsLocally: boolean | undefined;
   existsInRemote: boolean | undefined;
@@ -85,10 +78,6 @@ function getBaseBranchProvenance(params: {
   return null;
 }
 
-/**
- * Multi-repo equivalent — only returns a label when every repo whose
- * base branch matches `sharedBaseBranch` agrees on the provenance side.
- */
 function getSharedBaseBranchProvenance(
   repoBranches: RepoBranchInfo[] | undefined,
   sharedBaseBranch: string | null,
@@ -162,9 +151,6 @@ function WorktreeHealthAlert({
             ),
           }
         : {})}
-      // The status chip rides in the trailing slot beside the action: the
-      // title is inline text now, so a flex row inside it would break the
-      // line.
       actions={
         <>
           <Badge size="compact" tone="warning">
@@ -216,7 +202,6 @@ function samplePipeline(
   };
 }
 
-/** Plain workflows the loading skeleton lays out as the workflow rows. */
 const SAMPLE_PIPELINES: PipelineInfo[] = [
   samplePipeline('skeleton-review', 'Code review', 'Reviews the open changes'),
   samplePipeline(
@@ -306,7 +291,6 @@ function ProjectPipelineList({
 const BRANCH_INFO_TAB_LABELS: Readonly<Record<BranchInfoTab, string>> = {
   details: 'Details',
   pipelines: 'Workflows',
-  'code-graph': 'Code Graph',
 };
 
 function BranchInfoTabs({
@@ -316,14 +300,13 @@ function BranchInfoTabs({
   active: BranchInfoTab;
   onChange: (tab: BranchInfoTab) => void;
 }): JSX.Element {
-  const tabs: BranchInfoTab[] = ['details', 'pipelines', 'code-graph'];
+  const tabs: BranchInfoTab[] = ['details', 'pipelines'];
   return (
     <TabBar
       className=""
       items={tabs.map((tab) => ({
         id: tab,
         label: BRANCH_INFO_TAB_LABELS[tab],
-        icon: tab === 'code-graph' ? <GraphIcon size="sm" /> : undefined,
       }))}
       value={active}
       onChange={(next): void => onChange(next)}
@@ -333,13 +316,8 @@ function BranchInfoTabs({
   );
 }
 
-/** The path a loading directory is measured from: a typical worktree. */
 const SAMPLE_WORKTREE_DIRECTORY = '~/.canopy/worktrees/canopy/feature-branch';
 
-/**
- * The directory path, truncated from the start so its end stays visible;
- * no path reads "Unavailable".
- */
 function DirectoryPath({ path }: { path: string | null }): JSX.Element {
   return (
     <span
@@ -360,11 +338,6 @@ interface DirectoryFactProps {
   worktreeDirectoryStatus: WorktreeDirectoryStatus;
 }
 
-/**
- * The worktree's directory as one fact, its Copy button right after the path
- * (design call 7A, 2026-10-31). The path keeps its end visible: it truncates
- * from the start.
- */
 function DirectoryFact({
   worktreeDirectory,
   worktreeDirectoryStatus,
@@ -399,9 +372,6 @@ function DirectoryFact({
 
 interface RemoteRenameWarningProps {
   message: string;
-  /** Label for the confirm button when not loading. Existing copy variants are
-   * `Rename anyway` (single repo or per-repo in multi-repo) and
-   * `Rename all anyway` (rename-all in multi-repo modal). */
   confirmLabel: 'Rename anyway' | 'Rename all anyway';
   loading: boolean;
   onCancel: () => void;
@@ -440,23 +410,17 @@ function RemoteRenameWarning({
 }
 
 interface BranchRenameFormProps {
-  /** Stable ref so callers can preserve focus after re-rendering. */
   inputRef: RefObject<HTMLInputElement | null>;
   value: string;
   onChange: (next: string) => void;
   loading: boolean;
   error: string | null;
-  /** Submit label: `Save` for per-branch rename, `Rename All` when renaming
-   * every repo's branch in a multi-repo workspace. */
   submitLabel: 'Save' | 'Rename all';
   ariaLabel: string;
   onSubmit: () => void;
   onCancel: () => void;
-  /** When true, the warning panel below is shown instead of triggering an
-   * immediate rename — the parent surfaces it via {@link RemoteRenameWarning}. */
   confirmRemote: boolean;
   warningMessage: string;
-  /** Confirmation button text inside the warning panel. */
   warningConfirmLabel: 'Rename anyway' | 'Rename all anyway';
   onWarningConfirm: () => void;
 }
@@ -553,8 +517,6 @@ function BranchActionButtons({
 }: BranchActionButtonsProps): JSX.Element {
   return (
     <>
-      {/* HoverCard (not Tooltip): its wrapper carries no `shrink-0`,
-          so the branch name can still truncate inside the row. */}
       <HoverCard
         triggerWrapperClassName="min-w-0"
         surfaceClassName="w-max"
@@ -682,7 +644,7 @@ function RepoBranchRow({
             </span>
             <span className="flex min-w-0 items-center gap-1.5">
               {repoHasChanges && (
-                <span className="inline-flex items-center gap-1 text-xs font-semibold tabular-nums">
+                <span className="inline-flex items-center gap-1 text-xs font-medium tabular-nums">
                   <span className="fg-success">+{rb.insertions}</span>
                   <span className="fg-destructive">-{rb.deletions}</span>
                 </span>
@@ -760,27 +722,16 @@ function RepoBranchRow({
 }
 
 interface BranchInfoModalFrameProps {
-  /** DOM id used for `aria-labelledby` on the dialog. */
   titleId: string;
   title: string;
-  /** Single-repo uses `md`; multi-repo uses `xl`. */
   maxWidth: 'md' | 'xl';
-  /** Header actions beside the close button. */
   headerActions?: ReactNode;
-  /** Whether Escape cancels an open rename instead of closing the dialog. */
   escapeFirstClosesRename: boolean;
   onCancelRename: () => void;
-  /** Closes the dialog and drops any open rename. */
   onClose: () => void;
   children: ReactNode;
 }
 
-/**
- * The branch info dialog is the shared `DialogModal`, so it portals out of the
- * sidebar's backdrop-filter containing block and takes Escape, the backdrop
- * and the close button like every dialog. While a branch rename is open,
- * Escape cancels the rename first.
- */
 function BranchInfoModalFrame({
   titleId,
   title,
@@ -801,12 +752,10 @@ function BranchInfoModalFrame({
       inset="flush"
       topRightActions={headerActions}
     >
-      {/* Git error output is blocked. */}
       <div
         className="flex flex-col gap-3 px-6 pb-6"
         onKeyDown={(e) => {
           if (e.key === 'Escape' && escapeFirstClosesRename) {
-            // The dialog's own Escape skips a handled event.
             e.preventDefault();
             onCancelRename();
           }
@@ -819,7 +768,6 @@ function BranchInfoModalFrame({
 }
 
 export interface WorktreeBranchInfoDialogPendingRename {
-  /** `'single'`, `'all'`, or a repoId — must match the form selection scheme. */
   id: string;
   branch: string;
 }
@@ -831,13 +779,10 @@ export interface WorktreeBranchInfoDialogProps {
   isMultiRepo?: boolean;
   repoBranches?: RepoBranchInfo[];
   configRepos?: WorkspaceRepoData[];
-  /** Single-repo only. Whether the worktree branch has been pushed to remote
-   * — controls the rename remote-confirmation warning. */
   hasBranchBeenPushed?: boolean;
   baseBranch?: string | null;
   baseBranchExistsLocally?: boolean;
   baseBranchExistsInRemote?: boolean;
-  /** Prevent Git branch mutations while checkout or setup scripts are active. */
   branchMutationsDisabled?: boolean;
   onAddRepoToWorktree?: (
     worktreeId: string,
@@ -848,19 +793,10 @@ export interface WorktreeBranchInfoDialogProps {
     repoId: string,
   ) => void | Promise<void>;
   onClose: () => void;
-  /** When set, the dialog opens (or, if already open, switches) directly into
-   * a rename flow seeded with this id/branch, then calls
-   * {@link onPendingRenameConsumed} so the parent can clear its request. */
   pendingRename?: WorktreeBranchInfoDialogPendingRename | null;
   onPendingRenameConsumed?: () => void;
-  /**
-   * Generated fallback shown by the Label field when no custom label is set
-   * (the computed branch display name used as the sidebar row's primary name).
-   */
   labelFallback?: string;
-  /** When set, open directly into the Label edit flow with the input focused. */
   pendingLabelEdit?: boolean;
-  /** Called once the `pendingLabelEdit` request has been consumed. */
   onPendingLabelEditConsumed?: () => void;
 }
 
@@ -889,7 +825,6 @@ export function WorktreeBranchInfoDialog({
   const setWorktreeLabel = useProjectsStore((state) => state.setWorktreeLabel);
   const [labelEditRequested, setLabelEditRequested] = useState(false);
 
-  // Branch rename state
   const [renamingBranch, setRenamingBranch] = useState<string | null>(null);
   const [renameValue, setRenameValue] = useState('');
   const [renameError, setRenameError] = useState<string | null>(null);
@@ -902,44 +837,6 @@ export function WorktreeBranchInfoDialog({
   const [branchInfoTab, setBranchInfoTab] = useState<BranchInfoTab>('details');
   const [projectPipelines, setProjectPipelines] = useState<PipelineInfo[]>([]);
   const [pipelinesLoading, setPipelinesLoading] = useState(false);
-
-  // Live "building" flag for this worktree's code graph, keyed
-  // `${projectId}/${worktreeId}`, so the panel reflects a build already running
-  // (started elsewhere) and refreshes when it finishes.
-  const isBuildingCodeGraph = useCodeGraphBuildStore(
-    (state) => state.building[`${projectId}/${worktree.uuid}`] === true,
-  );
-
-  const openCodeGraphSettings = useCallback((): void => {
-    onClose();
-    useNavigationStore.getState().openSettings('code-graph');
-  }, [onClose]);
-
-  const codeGraphPanel = (
-    <div>
-      <CodeGraphSummaryPanel
-        advisorContext={{
-          scope: 'worktree',
-          workspaceId: projectId,
-          worktreeId: worktree.uuid,
-        }}
-        load={(): ReturnType<typeof window.api.codeGraphGetWorktreeSummary> =>
-          window.api.codeGraphGetWorktreeSummary({
-            workspaceId: projectId,
-            worktreeId: worktree.uuid,
-          })
-        }
-        build={(): ReturnType<typeof window.api.codeGraphBuildWorktree> =>
-          window.api.codeGraphBuildWorktree({
-            workspaceId: projectId,
-            worktreeId: worktree.uuid,
-          })
-        }
-        onOpenSettings={openCodeGraphSettings}
-        externalBuilding={isBuildingCodeGraph}
-      />
-    </div>
-  );
 
   const [worktreeDirectory, setWorktreeDirectory] = useState<string | null>(
     null,
@@ -981,7 +878,6 @@ export function WorktreeBranchInfoDialog({
     setBranchPickerOpen(null);
   }, [branchMutationsDisabled, cancelRename]);
 
-  // Reset transient modal state every time the dialog opens.
   useEffect(() => {
     if (open) {
       setBranchInfoTab('details');
@@ -989,7 +885,6 @@ export function WorktreeBranchInfoDialog({
     }
   }, [open]);
 
-  // Reset modal-only health retry state when it closes.
   useEffect(() => {
     if (open) return;
     healthRetryAttemptRef.current += 1;
@@ -997,7 +892,6 @@ export function WorktreeBranchInfoDialog({
     setHealthRetryError(null);
   }, [open]);
 
-  // Clear cached retry-error whenever the underlying issue changes upstream.
   useEffect(() => {
     setHealthRetryError(null);
   }, [
@@ -1008,7 +902,6 @@ export function WorktreeBranchInfoDialog({
     worktree.healthIssue?.worktreePath,
   ]);
 
-  // Load worktree directory while the modal is open.
   useEffect(() => {
     if (!open) {
       setWorktreeDirectory(null);
@@ -1039,7 +932,6 @@ export function WorktreeBranchInfoDialog({
     };
   }, [open, projectId, worktree.uuid]);
 
-  // Load project pipelines when switching to the pipelines tab.
   useEffect(() => {
     if (!open || branchInfoTab !== 'pipelines') return;
     let cancelled = false;
@@ -1056,7 +948,6 @@ export function WorktreeBranchInfoDialog({
           setProjectPipelines(result.data);
         }
       } catch {
-        // Swallow — empty list is fine
       } finally {
         if (!cancelled) setPipelinesLoading(false);
       }
@@ -1068,9 +959,6 @@ export function WorktreeBranchInfoDialog({
     };
   }, [open, branchInfoTab, projectId, worktree.uuid]);
 
-  // Consume external "open with rename" requests from the store. The parent
-  // sets `pendingRename` and invokes `onPendingRenameConsumed` once we've
-  // primed the rename form so it doesn't fire repeatedly.
   useEffect(() => {
     if (!open || !pendingRename) return;
     if (!branchMutationsDisabled) {
@@ -1085,7 +973,6 @@ export function WorktreeBranchInfoDialog({
     onPendingRenameConsumed,
   ]);
 
-  // Consume external "open into label edit" requests (the "Set label" action).
   useEffect(() => {
     if (!open || !pendingLabelEdit) return;
     setBranchInfoTab('details');
@@ -1257,17 +1144,13 @@ export function WorktreeBranchInfoDialog({
             projectId,
             worktreeId: worktree.uuid,
           });
-        } catch {
-          // Fall through — editor can still attempt to open without cwd
-        }
+        } catch {}
 
         const { openPipelineEdit } = useNavigationStore.getState();
         openPipelineEdit({
           pipelineId: pipeline.id,
           cwd: pipelineCwd,
           filePath: pipeline.filePath,
-          // Its checkout, so its assistant has the project workflow's own
-          // chats (phase 01g2).
           worktree: { projectId, worktreeId: worktree.uuid },
         });
       })();
@@ -1320,8 +1203,6 @@ export function WorktreeBranchInfoDialog({
     );
   }, [isMultiRepo, configRepos, repoBranches]);
 
-  // Per-repo health problems on repos that are present on disk. Missing-repo
-  // issues are already rendered via `missingRepos`, so they're excluded here.
   const brokenRepoIssues = useMemo(() => {
     if (!isMultiRepo) return [];
     return (worktree.healthIssue?.repoIssues ?? []).filter(
@@ -1345,7 +1226,6 @@ export function WorktreeBranchInfoDialog({
     try {
       await onAddRepoToWorktree?.(worktree.uuid, repoId);
     } catch {
-      // Error handled upstream
     } finally {
       setAddingRepoId(null);
     }
@@ -1356,7 +1236,6 @@ export function WorktreeBranchInfoDialog({
     try {
       await onRemoveRepoFromWorktree?.(worktree.uuid, repoId);
     } catch {
-      // Error handled upstream
     } finally {
       setRemovingRepoId(null);
     }
@@ -1404,7 +1283,6 @@ export function WorktreeBranchInfoDialog({
             onView={handleViewPipeline}
           />
         )}
-        {branchInfoTab === 'code-graph' && codeGraphPanel}
         {branchInfoTab === 'details' && (
           <Stack gap="inline">
             <div>{labelField}</div>
@@ -1537,7 +1415,6 @@ export function WorktreeBranchInfoDialog({
     );
   }
 
-  // Multi-repo modal
   const titleId = `repo-branches-${worktree.uuid}`;
   const renameAllAction =
     renamingBranch !== 'all' ? (
@@ -1583,7 +1460,6 @@ export function WorktreeBranchInfoDialog({
           onView={handleViewPipeline}
         />
       )}
-      {branchInfoTab === 'code-graph' && codeGraphPanel}
       {branchInfoTab === 'details' && (
         <Stack gap="item">
           <Stack gap="inline">
@@ -1633,7 +1509,6 @@ export function WorktreeBranchInfoDialog({
             </div>
           )}
           <div className="flex flex-col max-h-[60vh] overflow-y-auto gap-2 [&>*]:shrink-0">
-            {/* Missing repos — in config but not on disk */}
             {missingRepos.map((repo) => (
               <Notice
                 key={repo.id}
@@ -1657,7 +1532,6 @@ export function WorktreeBranchInfoDialog({
               </Notice>
             ))}
 
-            {/* Stale repos — on disk but removed from config */}
             {staleRepos.map((rb) => (
               <Notice
                 key={rb.repoId}
@@ -1680,7 +1554,6 @@ export function WorktreeBranchInfoDialog({
               </Notice>
             ))}
 
-            {/* Broken repos — present on disk but failed health checks */}
             {brokenRepoIssues.map((issue) => (
               <Notice
                 key={issue.repoId}
@@ -1701,7 +1574,6 @@ export function WorktreeBranchInfoDialog({
               </Notice>
             ))}
 
-            {/* Normal repos — exist both in config and on disk */}
             {repoBranches && repoBranches.length > 0
               ? repoBranches
                   .filter(

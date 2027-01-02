@@ -7,26 +7,12 @@ import {
 } from './catalog-read-health';
 import { stripPluginSourceCredentials } from './plugin-copy';
 
-/*
- * CAN-9911 T03: the format rules the plugin catalog's single writer applies
- * before it installs `plugins-cache.json` or `plugin-cache-index.json`. They
- * read the stored catalog unobserved (no reader lease) and write nothing;
- * the admitted install belongs to the writer that composes them.
- */
-
 export interface PluginCacheNormalizers {
-  /** True when the stored catalog is a legacy (version 1) document. */
   readonly catalogIsLegacy: () => Promise<boolean>;
-  /**
-   * Merge a catalog with host paths over the stored one, keeping the stored
-   * provider stamp unless `advanceProviderStamp`, redact provenance source
-   * credentials, and return the serializable committed document.
-   */
   readonly normalizeCatalog: (
     catalog: unknown,
     advanceProviderStamp: boolean,
   ) => Promise<PluginsCache>;
-  /** Validate an index with host paths and return its serializable form. */
   readonly normalizeIndex: (index: unknown) => unknown;
 }
 
@@ -34,7 +20,6 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-/** Every catalog writer redacts provenance, retained rows included. */
 function redactProvenance(cache: PluginsCache): void {
   for (const marketplace of cache.marketplaces)
     for (const plugin of marketplace.plugins)
@@ -50,7 +35,6 @@ function redactProvenance(cache: PluginsCache): void {
           );
 }
 
-/** The rules over one data root; `dataRoot` is read on every call. */
 export function createPluginCacheNormalizers(
   dataRoot: () => string,
 ): PluginCacheNormalizers {

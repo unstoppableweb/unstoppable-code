@@ -31,17 +31,11 @@ export type TeamTab = OrganizationSettingsNavTab;
 export interface TeamNavItem {
   readonly key: TeamTab;
   readonly label: string;
-  /** One sentence under the page header title. See `docs/ux-writing.md`. */
   readonly description: string;
   readonly icon: typeof FeedIcon;
   readonly href: (orgId: string) => string;
 }
 
-/**
- * Shared by the settings rail, which lists these in this order, and the
- * organization page header, which shows the current item's label and
- * description.
- */
 export const TEAM_NAV_ITEMS: readonly TeamNavItem[] = [
   {
     key: 'feed',
@@ -93,7 +87,6 @@ export const TEAM_NAV_ITEMS: readonly TeamNavItem[] = [
     href: (id) => `/organization/${id}/memory`,
   },
   {
-    // Owners only; the server decides who gets it (`transcriptsEnabled`).
     key: 'transcripts',
     label: 'Transcripts',
     description:
@@ -111,11 +104,6 @@ export const TEAM_NAV_ITEMS: readonly TeamNavItem[] = [
   },
 ];
 
-/**
- * The page header's line for a page to read (Timeline, Statistics, Digests)
- * in an organization: the page opens in the main window, where no settings
- * rail names the organization, so the line does. `null` for other tabs.
- */
 export function organizationReadingPageDescription(
   tab: TeamTab,
   organizationName: string,
@@ -132,20 +120,12 @@ export function organizationReadingPageDescription(
   }
 }
 
-/** The item for a tab; the page header reads its label and description. */
 export function teamNavItem(tab: TeamTab): TeamNavItem {
   const item = TEAM_NAV_ITEMS.find((candidate) => candidate.key === tab);
   if (!item) throw new Error(`Unknown organization nav item: ${tab}`);
   return item;
 }
 
-/**
- * The tab a route belongs to within ONE organization. `null` for any other
- * organization's routes, routes outside `/organization/<orgId>`, and unknown
- * sub-routes, so a caller never marks an unrelated tab current. Timeline
- * permalinks light Timeline, member details and their digests light Members,
- * Memory views and facts light Memory, and invoice details light Settings.
- */
 export function matchTeamNavTab(
   pathname: string | null | undefined,
   orgId: string,
@@ -159,17 +139,10 @@ export function matchTeamNavTab(
 export interface OrganizationSettingsSubtabItem {
   readonly key: OrganizationSettingsSubtab;
   readonly label: string;
-  /** One sentence under the page header title. See `docs/ux-writing.md`. */
   readonly description: string;
   readonly icon: typeof FeedIcon;
 }
 
-/**
- * The organization's Settings pages. Each is its own settings rail row and
- * names its page header; the order is the rail's (identity first, then the
- * rules the organization sets for members, its connections, and the
- * commercial pages last, side by side).
- */
 export const ORGANIZATION_SETTINGS_SUBTAB_ITEMS: readonly OrganizationSettingsSubtabItem[] =
   [
     {
@@ -213,15 +186,12 @@ export const ORGANIZATION_SETTINGS_SUBTAB_ITEMS: readonly OrganizationSettingsSu
     },
     {
       key: 'billing',
-      // Keeps its `billing` key and `?tab=billing` URL, so existing deep links
-      // still land.
       label: AI_CREDITS_LABEL,
       description: 'The AI Credits pool, payment method and past payments.',
       icon: CreditCard,
     },
   ];
 
-/** The item for a Settings page; Connectors names Integrations, its home. */
 export function organizationSettingsSubtabItem(
   key: OrganizationSettingsSubtab,
 ): OrganizationSettingsSubtabItem {
@@ -233,7 +203,6 @@ export function organizationSettingsSubtabItem(
   return item;
 }
 
-/** Where a Settings page lives; General keeps the bare Settings URL. */
 export function organizationSettingsSubtabHref(
   orgId: string,
   key: OrganizationSettingsSubtab,
@@ -243,12 +212,6 @@ export function organizationSettingsSubtabHref(
   return page === 'general' ? base : `${base}?tab=${page}`;
 }
 
-/**
- * The Settings page a request shows: the requested one when the viewer gets
- * it, otherwise the first one they get. A stale or hidden `?tab=` falls back
- * rather than 404ing, and `?tab=connectors` opens Integrations. `null` when
- * the viewer gets none.
- */
 export function resolveOrganizationSettingsSubtab(
   requested: OrganizationSettingsSubtab | null,
   visible: readonly OrganizationSettingsSubtab[],

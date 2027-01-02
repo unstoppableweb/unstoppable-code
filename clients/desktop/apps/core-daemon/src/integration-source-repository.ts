@@ -22,13 +22,6 @@ import {
 } from '@canopy/protocol/canopy-core';
 import { parseGitHubRepositoryUrl } from '@canopy/protocol/settings/github-repository-url';
 
-/*
- * CAN-9907 L0-1: the daemon serves `core.integration.sourceRepository.star`.
- * It stars the build brand's own github.com repository with the bundled `gh`
- * under the user's own `gh` login. It reads no Canopy credential and writes
- * no Canopy state; the repository is fixed at build time, never the caller's.
- */
-
 export const CORE_INTEGRATION_SOURCE_REPOSITORY_STAR_OPERATIONS: readonly string[] =
   ['core.integration.sourceRepository.star'];
 
@@ -37,11 +30,6 @@ const DEFINITIONS = {
     CORE_INTEGRATION_INSTRUCTIONS['core.integration.sourceRepository.star'],
 };
 
-/*
- * CAN-9912 L6: the daemon also serves `core.integration.githubCli.status.read`
- * for `settings:github-cli-status`, with the same bundled `gh`. It reads no
- * Canopy credential, writes nothing and returns no raw token source.
- */
 export const CORE_INTEGRATION_GITHUB_CLI_STATUS_OPERATIONS: readonly string[] =
   ['core.integration.githubCli.status.read'];
 
@@ -50,14 +38,6 @@ const QUERY_DEFINITIONS = {
     CORE_INTEGRATION_QUERIES['core.integration.githubCli.status.read'],
 };
 
-/**
- * The status run's environment: the launch allowlist plus only what the
- * desktop handed over for this call, its github.com token variables and its
- * GH_CONFIG_DIR (Audit #434: this read only, never the star). The daemon's
- * own launch environment carries none of them. No GH_HOST or proxy variable.
- * A config directory that is not absolute here is left out, so gh reads its
- * default profile. Nothing is kept after the run.
- */
 export function githubCliStatusEnvironment(
   environment: Readonly<Record<string, string | undefined>>,
   handoff: Pick<
@@ -81,7 +61,6 @@ export function githubCliStatusEnvironment(
   return env;
 }
 
-/** The github.com repository a build's source URL names, else `null`. */
 export function daemonSourceRepository(
   url: string | undefined,
 ): SourceRepositoryStarHost['sourceRepository'] {
@@ -91,18 +70,9 @@ export function daemonSourceRepository(
 }
 
 export function createDaemonSourceRepositoryStar(options: {
-  /** The build brand's `web.marketing.sourceRepository.url`, if any. */
   readonly sourceRepositoryUrl: string | undefined;
-  /**
-   * The daemon's own environment snapshot. `gh` gets only its launch
-   * allowlist keys (`ghChildEnvironment`), even when the daemon was started
-   * with a full shell, so it uses its stored login in its default config
-   * directory: no GH_TOKEN, GH_CONFIG_DIR or proxy variables (owner ruling).
-   */
   readonly environment: Readonly<Record<string, string | undefined>>;
-  /** Test seam for the `gh` request. */
   readonly starRepository?: SourceRepositoryStarHost['starRepository'];
-  /** Test seam for the `gh auth status --json hosts` run. */
   readonly readGitHubCliStatus?: GitHubCliStatusReadHost['runGitHubCliStatus'];
 }): RuntimeModule {
   const locateGh = (): string | null =>

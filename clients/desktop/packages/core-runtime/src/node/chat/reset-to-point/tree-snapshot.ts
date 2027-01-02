@@ -15,17 +15,6 @@ import type {
 } from '@canopy/agent-transcript/types';
 import { parseGitNameStatusZ, parseGitNumstatZ } from '../../git/change-set';
 
-/**
- * CAN-9199 B3-E: the two Git tree reads a chat reset needs, copied from
- * Electron main's `lib/git-tree-snapshot.ts` (`captureWorkingTreeSha` and
- * `diffTreeObjects`). That file stays where it is: the archive files share
- * it. These copies run Git through an injected runner, so the daemon picks
- * the executable and environment, and they drop main's clean-snapshot cache
- * (a speed path only) and archive attribute overrides (resets never use
- * them).
- */
-
-/** Runs one Git command in `cwd`; resolves with its trimmed stdout. */
 export type ResetGitRunner = (request: {
   readonly cwd: string;
   readonly args: readonly string[];
@@ -42,11 +31,6 @@ const BYTE_PRESERVING_GIT_CONFIG = [
   'core.eol=lf',
 ];
 
-/**
- * The environment with ambient Git discovery, private-index and attribute
- * settings removed, as main's `archiveGitEnv`: only this module's explicit
- * overrides select the snapshot input.
- */
 export function isolatedResetGitEnv(
   env: Readonly<Record<string, string | undefined>>,
 ): Record<string, string | undefined> {
@@ -86,18 +70,11 @@ async function pathExists(path: string): Promise<boolean> {
 
 export interface ResetTreeSnapshotOptions {
   readonly run: ResetGitRunner;
-  /** The base environment; isolated before use. */
   readonly env: Readonly<Record<string, string | undefined>>;
-  /**
-   * The host OS (the daemon passes its PlatformServices answer): Windows
-   * skips `core.fileMode`, as main's snapshot does.
-   */
   readonly platform: NodeJS.Platform;
-  /** Where the temporary index goes; the OS temp directory by default. */
   readonly tempDirectory?: string;
 }
 
-/** Main's `clearWorktreeOnlyIndexFlags` over the copied index. */
 async function clearWorktreeOnlyIndexFlags(
   git: (args: readonly string[], input?: string) => Promise<string>,
   repoPath: string,
@@ -147,11 +124,6 @@ async function clearWorktreeOnlyIndexFlags(
   return absent;
 }
 
-/**
- * The tree of the checkout's working copy as it is now, tracked and
- * untracked files alike, written through a temporary index so the
- * checkout's own index is never touched.
- */
 export async function captureWorkingTreeSha(
   repoPath: string,
   options: ResetTreeSnapshotOptions,
@@ -188,13 +160,10 @@ export async function captureWorkingTreeSha(
   try {
     let absentSkipWorktreePaths: string[] = [];
     if (await pathExists(repoIndexPath)) {
-      // Git rehashes entries no older than the index file's own mtime, so
-      // the copy keeps the source's.
       const source = await stat(repoIndexPath);
       await copyFile(repoIndexPath, indexPath);
       await utimes(indexPath, source.atime, source.mtime);
       if ((await git(['ls-files', '--unmerged'])).length > 0) {
-        // A conflicted index cannot be written as a tree: seed from HEAD.
         await git([...config, 'read-tree', 'HEAD']);
       } else {
         absentSkipWorktreePaths = await clearWorktreeOnlyIndexFlags(
@@ -209,7 +178,6 @@ export async function captureWorkingTreeSha(
           'core.autocrlf',
         ]);
         if (autocrlf === 'true' || autocrlf === 'input') {
-          // Re-read with byte-preserving config so `add` hashes the bytes.
           const indexTree = await git(['write-tree']);
           await unlink(indexPath);
           await git([...config, 'read-tree', indexTree]);
@@ -268,7 +236,6 @@ function changedFileStatus(code: string): ChangedFileStatus {
   }
 }
 
-/** The files that differ between two trees, with line counts. */
 export async function diffTreeObjects(
   repoPath: string,
   startTree: string,

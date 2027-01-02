@@ -43,10 +43,11 @@ async function regular(path: string, directory = false): Promise<void> {
     throw new Error('Invalid automation storage entry');
 }
 
-/** One instance per owned data root, shared by every desktop connection. */
 export class AutomationStore {
   private tail: Promise<void> = Promise.resolve();
   private backedUp = false;
+  private readonly listeners = new Set<(revision: string) => void>();
+  private revisionRenamedThisTurn: string | null = null;
   private readonly archive: AutomationRunArchiveWriter;
   private readonly file: string;
   constructor(
@@ -65,6 +66,7 @@ export class AutomationStore {
     write: boolean,
     work: () => Promise<T>,
   ): Promise<T> {
+    let landedRevision: string | null = null;
     const result = this.tail.then(async () => {
       signal.throwIfAborted();
       try {
@@ -106,12 +108,19 @@ export class AutomationStore {
           },
           error,
         );
+      } finally {
+        landedRevision = this.revisionRenamedThisTurn;
+        this.revisionRenamedThisTurn = null;
       }
     });
-    this.tail = result.then(
+    const settled = result.then(
       () => undefined,
       () => undefined,
     );
+    this.tail = settled;
+    void settled.then(() => {
+      if (landedRevision !== null) this.announceOutsideTurn(landedRevision);
+    });
     return result;
   }
 
@@ -129,14 +138,32 @@ export class AutomationStore {
     return this.enqueue(signal, false, () => this.load());
   }
 
+  onChange(listener: (revision: string) => void): () => void {
+    this.listeners.add(listener);
+    return () => {
+      this.listeners.delete(listener);
+    };
+  }
+
+  private announceOutsideTurn(revision: string): void {
+    for (const listener of Array.from(this.listeners)) {
+      try {
+        listener(revision);
+      } catch {}
+    }
+  }
+
   commit(
     input: AutomationStateCommit,
     signal: AbortSignal,
     edit?: AutomationEdit,
+    admit?: () => Promise<void>,
   ): Promise<{ revision: string; updatedAt: string }> {
-    return this.enqueue(signal, true, async () =>
-      this.save(await this.load(), input, signal, edit),
-    );
+    return this.enqueue(signal, true, async () => {
+      await admit?.();
+      signal.throwIfAborted();
+      return this.save(await this.load(), input, signal, edit);
+    });
   }
 
   private async save(
@@ -165,8 +192,6 @@ export class AutomationStore {
           message: 'Duplicate automation id.',
           retry: { kind: 'never' },
         });
-      // Additional records may change during an install handoff. No other
-      // schedule may appear or disappear in a targeted transaction.
       if (edit) {
         const ids = new Set<string>();
         for (const row of current.state?.activities ?? []) {
@@ -197,7 +222,6 @@ export class AutomationStore {
         }
       }
       const updatedAt = new Date().toISOString();
-      // Fields a newer desktop wrote survive a save by this one.
       const known: ReadonlySet<string> = new Set(AUTOMATION_STATE_KNOWN_FIELDS);
       const unknownFields = Object.fromEntries(
         Object.entries(current.state ?? {}).filter(([key]) => !known.has(key)),
@@ -211,9 +235,6 @@ export class AutomationStore {
         removedScheduleHistory,
         pendingGrantRevocations,
       };
-      // Never save a file this store's own load would refuse (for example
-      // an activity over the per-record size bound): it would block every
-      // later read and edit.
       if (
         !AutomationStateResultSchema.shape.state.safeParse(
           JSON.parse(JSON.stringify(saved)),
@@ -225,6 +246,7 @@ export class AutomationStore {
           retry: { kind: 'never' },
         });
       const text = JSON.stringify(saved, null, 2) + '\n';
+      const revision = digest(text);
       const stage = join(this.root, '.automations-' + randomUUID() + '.tmp');
       let renamed = false;
       try {
@@ -234,11 +256,9 @@ export class AutomationStore {
         // eslint-disable-next-line admitted-writers/no-unadmitted-write -- writes only automations.json, never the automation-runs archive.
         await rename(stage, this.file);
         renamed = true;
+        this.revisionRenamedThisTurn = revision;
         await this.flush(this.root);
       } catch (error) {
-        // CAN-9910 A1: `core.automation.unreadable` means nothing was
-        // saved. Once the rename landed the outcome is unknown, so the
-        // error carries no code and the desktop reloads instead.
         if (!renamed) throw error;
         throw new CanopyOperationError(
           {
@@ -252,16 +272,10 @@ export class AutomationStore {
         // eslint-disable-next-line admitted-writers/no-unadmitted-write -- writes only automations.json, never the automation-runs archive.
         await unlink(stage).catch(whenMissing(undefined));
       }
-      return { revision: digest(text), updatedAt };
+      return { revision, updatedAt };
     }
   }
 
-  /**
-   * CAN-9910 A2-core: ends a running run with main's decisions in one
-   * commit: its history record first, then its row and its routine's result.
-   * The first end wins: a run that already ended (in the row, or in history
-   * after a save that failed) keeps that end, and a replay changes nothing.
-   */
   settle(
     { run, review }: AutomationRunSettle,
     signal: AbortSignal,
@@ -351,8 +365,6 @@ export class AutomationStore {
     await regular(automationRunArchiveFilePath(this.root, activityId));
   }
 
-  // The scheduler needs ordering and the failure streak even when the
-  // separate, caller-facing run history projection is unavailable.
   settlement(
     activityId: string,
     startedAt: string,

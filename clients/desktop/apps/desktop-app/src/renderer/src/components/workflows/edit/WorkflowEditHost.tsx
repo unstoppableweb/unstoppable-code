@@ -25,12 +25,6 @@ export interface WorkflowEditHostProps {
   readonly automations: AutomationsPageBodyApi;
 }
 
-/**
- * The Workflows edit shell's host (CAN-4072). It renders inside both page
- * hosts, so the automations store, the Share dialogs and the shared-pipeline
- * review stay available, and keys each adapter by the item so switching items
- * never reuses a draft.
- */
 export function WorkflowEditHost({
   target,
   pipelines,
@@ -39,15 +33,12 @@ export function WorkflowEditHost({
   const targetKey = workflowEditKey(target);
   const section = target.section ?? 'definition';
   const backLabel = workflowEditBackLabel(target);
-  // The pipeline that has opened. A later worktree change re-resolves the
-  // checkout, but must not unmount an open editor and drop its edits.
   const [openedKey, setOpenedKey] = useState<string | null>(null);
   const [createError, setCreateError] = useState<{
     draftKey: string;
     activityId: string;
     message: string;
   } | null>(null);
-  // A workflow schedule opens its Workflow page after the saved target loads.
   const focusedActivityId =
     target.kind === 'automation'
       ? target.activityId
@@ -62,9 +53,6 @@ export function WorkflowEditHost({
     savedCreateError === null
   )
     setCreateError(null);
-  // CAN-5782: a workflow schedule is edited on its Workflow page, however
-  // it was opened (a link, a restored history entry, an agent), so its
-  // automation target is replaced there before the Automation page shows.
   const redirect = useMemo(() => {
     if (target.kind !== 'automation') return undefined;
     const activity = automations.activities.find(
@@ -100,21 +88,15 @@ export function WorkflowEditHost({
   }
 
   if (target.kind === 'pipeline') {
-    // A project pipeline opens once the selected worktree's checkout is known.
     const pending = target.cwd !== undefined && pipelines.projectContextPending;
     if (!pending && openedKey !== targetKey) setOpenedKey(targetKey);
     const waiting = pending && openedKey !== targetKey;
     return (
-      // The same reserved scrollbar width as the automation host, so the
-      // centered content does not shift between the two. The editor still
-      // scrolls inside itself; this root never overflows.
       <div
         className="page-scroll-gutter flex h-full min-h-0 w-full flex-col overflow-y-auto"
         data-testid="workflow-edit-host"
       >
         <PageTitlebar />
-        {/* The Library's width, as an automation opens, so switching items
-            never shifts the page; the editor fills the remaining height. */}
         <PageContent
           bottomInset="tight"
           className="flex min-h-0 flex-1 flex-col"

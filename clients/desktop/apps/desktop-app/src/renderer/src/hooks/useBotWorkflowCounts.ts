@@ -8,13 +8,6 @@ import { useAutomationScope } from '@/hooks/useAutomationScope';
 import { botWorkflowTargetEntries } from '@/lib/workflows/bot-workflow-counts';
 import { useAutomationsStore } from '@/stores/automationsStore';
 
-/**
- * How many workflows run in each Bot (BOTS-15): the window's one
- * workflows-by-Bot feed for the Bots list and Bot settings. It counts the
- * schedules of the selected context, as the Library's Bot filter does, and
- * follows the automations store, so adding, retargeting or deleting a
- * workflow updates it. `null`, with nothing read, while Bots are off.
- */
 export function useBotWorkflowCounts(): ReadonlyMap<string, number> | null {
   const snapshot = useSharedBotsSnapshot();
   const botsOn = snapshot.status === 'ready';

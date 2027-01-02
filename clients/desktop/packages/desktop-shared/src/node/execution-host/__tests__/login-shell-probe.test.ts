@@ -5,8 +5,8 @@ function portReturning(result: ExecutionProbeResult): {
   port: ExecutionHostPort;
   probe: jest.Mock;
 } {
-  const probe = jest.fn(
-    (): Promise<ExecutionProbeResult> => Promise.resolve(result),
+  const probe = jest.fn((): Promise<ExecutionProbeResult> =>
+    Promise.resolve(result),
   );
   return {
     port: {

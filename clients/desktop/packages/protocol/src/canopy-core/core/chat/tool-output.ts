@@ -10,6 +10,9 @@ import {
   TranscriptTargetSchema,
 } from './transcript';
 
+export const CORE_CHAT_TOOL_OUTPUT_READ_CANCEL =
+  'core.chat.toolOutput.read.cancel';
+
 const ordinal = z.number().int().nonnegative();
 const safeId = z
   .string()
@@ -26,7 +29,6 @@ export const CoreChatToolOutputReadParamsSchema = z
     }),
     archivedContainerId: z.string().min(1).max(512).optional(),
     standaloneHistory: z.literal(true).optional(),
-    /** Absent or `primary`: the chat's transcript; `delegation`: a child stream. */
     target: TranscriptTargetSchema.optional(),
     messageId: z.string().min(1).max(512),
     toolUseId: z.string().min(1).max(512),

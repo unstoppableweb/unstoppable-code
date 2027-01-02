@@ -3,20 +3,42 @@ import {
   unservedChatReader,
 } from '../canopy-runtime/daemon-routable-caller';
 import type { CanopyCallerDescriptor } from '@canopy/protocol/canopy-core';
-import { chatLifecycleScopeReserved } from '@canopy/desktop-shared/node/agent-host-route/chat-lifecycle';
+import {
+  chatLifecycleScopeReserved,
+  isDaemonServedWorkflowChatScope,
+} from '@canopy/desktop-shared/node/agent-host-route/chat-lifecycle';
+import { selectAgentHostRoute } from '@canopy/desktop-shared/node/agent-host-route/selector';
+import { isRetiredCodeReviewChatScope } from '@canopy/desktop-shared/lib/retired-chat-scopes';
 import { retiredChatScopeReason } from '../lib/retired-chat-scope-guard';
 import { isRemoteBridgeSender } from '../remote-control/host/bridge-window';
+import {
+  pairedChatRequest,
+  pairedRequestForSender,
+  pairedComputerMayClose,
+  pairedDeviceMayMarkChats,
+  PairedChatRefusedError,
+  readChatForPairedComputer,
+  type PairedChatRequest,
+} from '../remote-control/host/paired-chat-access';
+import {
+  cutPairedArchivedTab,
+  cutPairedTabsFile,
+  cutRestoredFields,
+  readTabsPastLostChanges,
+} from '../remote-control/host/paired-chat-fields';
+import {
+  chatIdsOf,
+  readPairedRestoredSettings,
+  readPairedSendTimes,
+  withPairedSendTimes,
+} from '../remote-control/host/paired-send-times';
 import { classifyError } from '@canopy/protocol/app-errors/classification';
 import { IdentifierValidationError } from '../lib/identifier-validation-error';
 import type { BrowserWindow, IpcMainInvokeEvent } from 'electron';
 import { randomUUID } from 'node:crypto';
 import {
-  needsDelegationScopeClose,
-  closeDelegationScope,
-  assertChatCanClose,
-} from '@canopy/core-runtime/node/agent/session';
-import {
   IPC_CHANNELS,
+  type ApprovalMode,
   type ArchivedChatSummary,
   type ChatAdhocMigrateTabsRequest,
   type ChatAdhocMigrateTabsResponse,
@@ -35,52 +57,31 @@ import {
   type ChatRestoreArchiveResponse,
   type ChatTabsFile,
   type ChatCommandRequest,
-  type PersistedChatBlock,
-  type PersistedChatMessage,
   type PersistedChatTab,
 } from '@canopy/desktop-shared/types';
-import {
-  groupIntoTurns,
-  type TurnBlock,
-  type TurnMessage,
-} from '@canopy/desktop-shared/lib/turn-utils';
-import {
-  readChatArchivesFile,
-  toArchivedChatSummary,
-} from '../lib/chat-archives';
 import { type ChatTabsWriteDelta } from '../lib/chat-tabs';
-import { adhocMigrateWorktreeTabs } from '../lib/adhoc-migrate-tabs';
 import {
   forkOpenWorktreeTabs,
   SourceApprovalChangedDuringBranchError,
 } from '../lib/worktree-open-tabs-fork';
 import { isPersistedChatTab } from '../lib/chat-tabs-reader';
-import { CanopyOperationError } from '@canopy/core-runtime';
 import { normalizeWorkspaceChatsForInheritedPluginDefaults } from '../lib/inherited-plugin-defaults-normalization';
 import { setBeforeProjectPluginDefaultsChangeHandler } from '../lib/workspace-persistence';
 import { outsideW5CommitScope } from '../lib/w5-commit-scope';
 import { outsideStorageAdmission } from '@canopy/execution-engine/node/lib/storage-admission';
-import { settlePersistedInterruptedMessages } from '../lib/persisted-chat-settle';
 import { logMainProcessError } from '../lib/main-process-logging';
+import { chatStateConstructionRefusal } from '../services/chat-state-construction-gate';
 import { getPipelineRunChatLinks } from '../services/pipeline-run-chat-links';
-import {
-  buildSessionKey,
-  destroySession,
-  getActiveChatIds,
-  markChatSessionIdle,
-  markSessionTeardownCause,
-} from '@canopy/core-runtime/node/agent/session';
-import { cancelChatTurn } from '../lib/chat-turn-cancel';
-import { releaseArchivedChatSessionWhenIdle } from '../lib/archived-chat-session-release';
-import { sendToWindow, sendToWindowDetailed } from '../lib/window-send';
+import { isSessionChatArchived } from '../services/session-chat-scope-reads';
+import { sendToWindow } from '../lib/window-send';
 import { registerIpcHandler } from './register';
 import {
   listChatArchivesOnDaemon,
-  archivedTabForDisplay,
-  readChatArchiveOnDaemon,
   readChatWorkspaceType,
   routesChatArchiveReadToDaemon,
 } from '../canopy-runtime/daemon-chat-archive-route';
+import { archivedTabForWindow } from '../canopy-runtime/daemon-chat-stored-attachments';
+import { readArchivedChatTabOnDaemon } from '../canopy-runtime/daemon-archived-chat-tab';
 import {
   createChatCommandDispatchOptions,
   dispatchTrustedChatCommand,
@@ -94,21 +95,26 @@ import {
 import { assertWritableScope } from '../lib/read-only-scope';
 import { isCoworkWorkspace } from '../lib/workspace-registry';
 import {
-  cancelArchivedChatDeferredToolsReload,
-  recordChatArchived,
-  recordChatRestored,
-  removeArchivedChatDelegateWatchers,
-} from '../lib/chat-archive-bookkeeping';
-import {
   getAdmittedChatStateService,
   getChatStateService,
-  type TrustedChatCommandExecutionOptions,
 } from '../services/chat-state-service';
 import type { ChatStateCommandPort } from '@canopy/desktop-shared/types';
 import {
   createChatScopeRoute,
   flushDaemonChatScope,
 } from '../canopy-runtime/daemon-chat-scope-route';
+import { restoreArchiveForPairedComputer } from '../canopy-runtime/paired-restore-dispatch';
+import {
+  closeChatForRemoteDevice,
+  REMOTE_CLOSE_REVOKED_REASON,
+  REMOTE_CLOSE_SCOPE_REASON,
+} from '../canopy-runtime/remote-chat-close';
+import { dispatchPairedMark } from '../canopy-runtime/paired-mark-dispatch';
+import {
+  REMOTE_SETTINGS_FIELD_REASON,
+  REMOTE_SETTINGS_REVOKED_REASON,
+} from '../canopy-runtime/remote-chat-settings-dispatch';
+import { adhocMigrateTabsOnDaemon } from '../canopy-runtime/daemon-chat-adhoc-migrate-route';
 import { guardBotEntry } from '../bots/bot-entry-guard';
 import { registerLedgerChatArchivedSource } from '../ledger/session-end-sweep-ports';
 import {
@@ -118,14 +124,6 @@ import {
 } from '../mcp/account-catalog';
 import { hasLegacyAccountMcpRefs } from '@canopy/desktop-shared/lib/effective-plugin-selections';
 
-/**
- * Cowork sidebar badge freshness: work-entry rows derive their thinking
- * spinner and unread badge from the `work-entries:list` IPC, so every cowork
- * chat-tabs write nudges the renderer to re-list. Throttled per workspace
- * (leading + trailing) because streaming turns persist on a ~500ms debounce —
- * without the trailing edge the final post-turn state (spinner off, unread
- * on) could be missed.
- */
 const COWORK_META_NUDGE_INTERVAL_MS = 1_000;
 const coworkMetaNudges = new Map<
   string,
@@ -158,7 +156,6 @@ function scheduleCoworkMetaNudge(
   }, delay);
 }
 
-/** Cowork sidebar re-list; other workspaces have no Work Entry rows to refresh. */
 export function nudgeCoworkWorkEntrySidebar(
   getWindow: () => BrowserWindow | null,
   projectId: string,
@@ -168,13 +165,6 @@ export function nudgeCoworkWorkEntrySidebar(
   }
 }
 
-/**
- * Post-commit projection of a canonical chat materialization to the cowork
- * sidebar and the derived pipeline_run chat links. Installed as part of the
- * chat-tabs write observer in `index.ts`; before the cutover these side
- * effects ran inside the renderer-driven `chat:save-tabs` choke point.
- * Rejects when the link invalidation fails, so the observer can retry.
- */
 export function projectChatTabsMaterialization(
   getWindow: () => BrowserWindow | null,
   projectId: string,
@@ -182,11 +172,7 @@ export function projectChatTabsMaterialization(
   _data: ChatTabsFile,
   delta: ChatTabsWriteDelta | undefined,
 ): Promise<void> {
-  // Cowork: work-entry list metadata (title/unread/streaming badges)
-  // derives from the materialized tabs, so nudge the sidebar to re-list.
   nudgeCoworkWorkEntrySidebar(getWindow, projectId);
-  // Mark changed chats for derived pipeline_run chat links, so an index built
-  // earlier never serves stale links.
   try {
     getPipelineRunChatLinks().noteChatsMaterialized(
       { projectId, worktreeId },
@@ -201,7 +187,6 @@ export function projectChatTabsMaterialization(
   return Promise.resolve();
 }
 
-/** Tabs reach pickers with account MCP refs in the shared server key shape. */
 async function withAccountMcpTabRefs(
   tabsFile: ChatTabsFile,
 ): Promise<ChatTabsFile> {
@@ -212,26 +197,99 @@ async function withAccountMcpTabRefs(
   return {
     ...tabsFile,
     tabs: await Promise.all(
-      tabsFile.tabs.map(
-        async (tab): Promise<PersistedChatTab> =>
-          legacy(tab)
-            ? {
-                ...tab,
-                pluginSelections: await normalizeAccountMcpSelections(
-                  tab.pluginSelections,
-                  undefined,
+      tabsFile.tabs.map(async (tab): Promise<PersistedChatTab> =>
+        legacy(tab)
+          ? {
+              ...tab,
+              pluginSelections: await normalizeAccountMcpSelections(
+                tab.pluginSelections,
+                undefined,
+                ACCOUNT_MCP_REF_LOADER_WAIT,
+              ),
+              disabledGlobalPluginSelections:
+                await normalizeAccountMcpTombstones(
+                  tab.disabledGlobalPluginSelections,
                   ACCOUNT_MCP_REF_LOADER_WAIT,
                 ),
-                disabledGlobalPluginSelections:
-                  await normalizeAccountMcpTombstones(
-                    tab.disabledGlobalPluginSelections,
-                    ACCOUNT_MCP_REF_LOADER_WAIT,
-                  ),
-              }
-            : tab,
+            }
+          : tab,
       ),
     ),
   };
+}
+
+async function readTabsForPairedComputer(
+  runtime: DesktopCanopyRuntimeAccessors,
+  request: PairedChatRequest,
+  { projectId, worktreeId }: ChatLoadTabsRequest,
+  chatId?: string,
+): Promise<ChatTabsFile> {
+  return readChatForPairedComputer({
+    request,
+    chat: { projectId, worktreeId, ...(chatId !== undefined && { chatId }) },
+    liveOnly: chatId !== undefined,
+    read: async (caller) => {
+      const state = await readTabsPastLostChanges(
+        { projectId, worktreeId },
+        async () =>
+          (
+            await runtime.dispatcher.queryChatStateForLegacyIpc(
+              { scope: { workspaceId: projectId, worktreeId } },
+              { caller },
+            )
+          ).legacyResult,
+      );
+      const settings =
+        chatId === undefined
+          ? {}
+          : await readPairedRestoredSettings(request, {
+              projectId,
+              worktreeId,
+              chatId,
+            });
+      const tabsFile = await withAccountMcpTabRefs({
+        ...state.tabsFile,
+        tabs: state.tabsFile.tabs.map((tab) =>
+          tab.id === chatId ? { ...tab, ...settings } : tab,
+        ),
+      });
+      const times =
+        chatId === undefined
+          ? await readPairedSendTimes(
+              request,
+              { projectId, worktreeId },
+              chatIdsOf(tabsFile),
+            )
+          : new Map<string, never>();
+      return { ...state, tabsFile, times, settings };
+    },
+    cut: (state) => {
+      if (state.projectId !== projectId || state.worktreeId !== worktreeId)
+        throw new PairedChatRefusedError();
+      const { tabsFile } = state;
+      const cut = withPairedSendTimes(
+        cutPairedTabsFile(
+          {
+            ...tabsFile,
+            tabs: tabsFile.tabs.filter(
+              ({ id }) => chatId === undefined || id === chatId,
+            ),
+          },
+          { projectId, worktreeId },
+        ),
+        state.times,
+      );
+      return chatId === undefined
+        ? cut
+        : {
+            ...cut,
+            tabs: cut.tabs.map((tab) => ({
+              ...tab,
+              ...cutRestoredFields(state.settings),
+            })),
+          };
+    },
+  });
 }
 
 async function archiveOnDaemon(req: ChatLoadArchivesRequest): Promise<boolean> {
@@ -239,6 +297,21 @@ async function archiveOnDaemon(req: ChatLoadArchivesRequest): Promise<boolean> {
     req.projectId,
     req.worktreeId,
     readChatWorkspaceType,
+  );
+}
+
+const keepsArchiveOnDaemon = (scope: ChatLoadArchivesRequest): boolean =>
+  isRetiredCodeReviewChatScope(scope.projectId) ||
+  retiredChatScopeReason(scope.projectId, scope.worktreeId) === null;
+
+async function archiveScopeOnDaemon(
+  scope: ChatLoadArchivesRequest,
+): Promise<boolean> {
+  return (
+    !isDaemonServedWorkflowChatScope(scope.projectId, scope.worktreeId) &&
+    !chatLifecycleScopeReserved(scope.projectId, scope.worktreeId) &&
+    keepsArchiveOnDaemon(scope) &&
+    archiveOnDaemon(scope)
   );
 }
 
@@ -252,17 +325,33 @@ async function archiveCommandOnDaemon(
     !isRemoteBridgeSender(event.sender) &&
     isDaemonRoutableWindowSender(caller, event.sender.id) &&
     !chatLifecycleScopeReserved(scope.projectId, scope.worktreeId) &&
-    retiredChatScopeReason(scope.projectId, scope.worktreeId) === null &&
+    (keepsArchiveOnDaemon(scope) ||
+      isDaemonServedWorkflowChatScope(scope.projectId, scope.worktreeId)) &&
     archiveOnDaemon(scope)
   );
 }
 
-/**
- * CAN-9199 read admission: the daemon archive read is served only to the
- * window main derived for this exact sender. A Remote Control bridge, a
- * paired desktop or any other sender is refused before the daemon is called,
- * as `core.chat.archive.get` refuses it on the dispatcher.
- */
+function resolveAdhocMigrateSender(
+  event: IpcMainInvokeEvent,
+  runtime: DesktopCanopyRuntimeAccessors | undefined,
+): {
+  readonly caller: CanopyCallerDescriptor | undefined;
+  readonly senderId: number;
+  readonly remoteBridge: boolean;
+} {
+  let caller: CanopyCallerDescriptor | undefined;
+  try {
+    caller = runtime?.resolveCaller(event);
+  } catch {
+    caller = undefined;
+  }
+  return {
+    caller,
+    senderId: event.sender.id,
+    remoteBridge: isRemoteBridgeSender(event.sender),
+  };
+}
+
 function refuseUnservedArchiveSender(
   event: IpcMainInvokeEvent,
   runtime: DesktopCanopyRuntimeAccessors | undefined,
@@ -281,83 +370,42 @@ function refuseUnservedArchiveSender(
     throw unservedChatReader();
 }
 
-async function daemonArchiveTab(
+function daemonArchiveTab(
   req: ChatReadArchiveRequest,
 ): Promise<ChatReadArchiveResponse['tab']> {
-  let reply: Awaited<ReturnType<typeof readChatArchiveOnDaemon>>;
-  try {
-    reply = await readChatArchiveOnDaemon({
-      projectId: req.projectId,
-      worktreeId: req.worktreeId,
-      chatId: req.chatId,
-      fullTranscript: req.fullTranscript === true,
-    });
-  } catch (error) {
-    // The renderer's missing-archive error, as the in-process read
-    // throws it; every other daemon refusal stays final and typed.
-    if (
-      error instanceof CanopyOperationError &&
-      error.payload.kind === 'not_found'
-    )
-      throw new Error('Archived chat not found');
-    throw error;
-  }
-  // Image and file mention paths stayed on the daemon's host; the
-  // viewer gets the stored-tab shape with empty stand-ins instead.
-  const tab = archivedTabForDisplay(reply.tab);
-  if (!tab) throw new Error('Archived chat could not be read');
-  return tab;
+  return readArchivedChatTabOnDaemon({
+    projectId: req.projectId,
+    worktreeId: req.worktreeId,
+    chatId: req.chatId,
+    fullTranscript: req.fullTranscript === true,
+  });
 }
 
 async function archiveSummaries(
   req: ChatLoadArchivesRequest,
-  allowDaemon = true,
 ): Promise<ArchivedChatSummary[]> {
   const scope = { projectId: req.projectId, worktreeId: req.worktreeId };
-  if (allowDaemon && (await archiveOnDaemon(scope)))
-    return (await listChatArchivesOnDaemon(scope)).archives;
-  const file = await getChatStateService().getCompatibilityArchives(scope);
-  const now = Date.now();
-  return file.archived.map((entry) => toArchivedChatSummary(entry, now));
+  if (!(await archiveOnDaemon(scope))) throw chatStateConstructionRefusal();
+  return (await listChatArchivesOnDaemon(scope)).archives;
 }
 
-/*
- * CAN-9909 G3: once the daemon hosts chats main never builds its chat state
- * service, so these handlers read and command through the dispatcher's
- * daemon chat port instead. While chats stay in process nothing changes.
- * Scopes the daemon does not serve still reach getChatStateService() and
- * get its typed writer refusal.
- */
 function chatStatePortOf(
   runtime: DesktopCanopyRuntimeAccessors | undefined,
 ): ChatStateCommandPort {
-  return (
-    getAdmittedChatStateService() ??
-    runtime?.dispatcher.daemonChatStatePort ??
-    getChatStateService()
-  );
+  const port = runtime?.dispatcher.daemonChatStatePort;
+  if (!port) throw chatStateConstructionRefusal();
+  return port;
 }
 
 let flushRoute: ReturnType<typeof createChatScopeRoute> | undefined;
 
 export function registerChatPersistenceHandlers(
-  getWindow: () => BrowserWindow | null = () => null,
+  _getWindow?: () => BrowserWindow | null,
   runtime?: DesktopCanopyRuntimeAccessors,
 ): void {
-  // The Feed's session-end sweep re-checks a chat recipient before each
-  // hand-back, so work never lands on a chat archived while it ran.
-  registerLedgerChatArchivedSource(async (target, chatId) => {
-    const archives = await readChatArchivesFile(
-      target.projectId,
-      target.worktreeId,
-      { chatIds: [chatId], pageOnly: true },
-    );
-    return archives.archived.some((entry) => entry.tab.id === chatId);
-  });
-  // A defaults change normalizes inside its commit scope and its manifest
-  // admission; the chat writes precede that decision and are not part of it
-  // (CAN-4409), so their observers' writes admit at their own sinks
-  // (CAN-4418).
+  registerLedgerChatArchivedSource((target, chatId) =>
+    isSessionChatArchived(target.projectId, target.worktreeId, chatId),
+  );
   setBeforeProjectPluginDefaultsChangeHandler(
     (workspaceId, previousDefaults, previousProjectTombstones) =>
       outsideStorageAdmission(() =>
@@ -373,11 +421,12 @@ export function registerChatPersistenceHandlers(
   registerIpcHandler<[ChatLoadTabsRequest], ChatTabsFile>(
     IPC_CHANNELS.chatLoadTabs,
     async (event, req) => {
-      // Queue state is recovered race-free via the chatQueueGetSnapshot pull
-      // during renderer hydration; a push here would race the renderer's
-      // listener attach after a reload.
+      const paired = runtime
+        ? pairedChatRequest(event.sender, () => runtime.resolveCaller(event))
+        : null;
+      if (runtime && paired)
+        return readTabsForPairedComputer(runtime, paired, req);
       const chatState = getAdmittedChatStateService();
-      // The daemon read goes as this sender, admitted as chat:get-state is.
       const state =
         chatState || !runtime
           ? await (chatState ?? getChatStateService()).getState(req)
@@ -390,6 +439,7 @@ export function registerChatPersistenceHandlers(
                   },
                 },
                 { caller: runtime.resolveCaller(event) },
+                { tabsOnly: true },
               )
             ).legacyResult;
       return withAccountMcpTabRefs(state.tabsFile);
@@ -407,9 +457,6 @@ export function registerChatPersistenceHandlers(
       }
       const scope = { projectId: req.projectId, worktreeId: req.worktreeId };
       flushRoute ??= createChatScopeRoute();
-      // CAN-9908: a scope the daemon serves flushes there, never in main;
-      // main's repository flushes only the kinds the daemon refuses, which
-      // main alone writes (daemon-chat-scope-route.ts).
       if (flushRoute.isDaemon(scope)) await flushDaemonChatScope(scope);
       else
         await getChatStateService().flushScope(
@@ -441,21 +488,29 @@ export function registerChatPersistenceHandlers(
           'throughMessageId',
         );
     }
-    // The desktop renderer forks its own live panel layout (which can be
-    // ahead of the persisted one), so the IPC path skips main's layout fork.
     let bindings: ReadonlyMap<string, ChatForkedTabBinding>;
+    let daemonSelectedTabApprovalMode: ApprovalMode | undefined;
     try {
       bindings = await forkOpenWorktreeTabs({
         projectId: req.projectId,
         sourceWorktreeId: req.sourceWorktreeId,
         destinationWorktreeId: req.destinationWorktreeId,
-        ...(req.selectedTab ? { selectedTab: req.selectedTab } : {}),
+        ...(req.selectedTab
+          ? {
+              selectedTab: req.selectedTab,
+              onSelectedTabApprovalMode: (mode: ApprovalMode): void => {
+                daemonSelectedTabApprovalMode = mode;
+              },
+            }
+          : {}),
         forkPanelLayout: false,
         remoteCaller: isRemoteBridgeSender(event.sender),
       });
     } catch (error) {
       if (error instanceof SourceApprovalChangedDuringBranchError) {
-        return { tabBindings: {}, failureCode: 'source_approval_changed' };
+        return error.unchecked
+          ? { tabBindings: {} }
+          : { tabBindings: {}, failureCode: 'source_approval_changed' };
       }
       throw error;
     }
@@ -469,14 +524,15 @@ export function registerChatPersistenceHandlers(
       };
     }
     const selectedTabApprovalMode = req.selectedTab
-      ? (
-          await getChatStateService().getState({
+      ? (daemonSelectedTabApprovalMode ??
+        (
+          await chatStatePortOf(runtime).getState({
             projectId: req.projectId,
             worktreeId: req.destinationWorktreeId,
           })
         ).tabsFile.tabs.find(
           (tab) => tab.id === req.selectedTab?.destinationTab.id,
-        )?.approvalMode
+        )?.approvalMode)
       : undefined;
     return {
       tabBindings,
@@ -487,7 +543,7 @@ export function registerChatPersistenceHandlers(
   registerIpcHandler<
     [ChatAdhocMigrateTabsRequest],
     ChatAdhocMigrateTabsResponse
-  >(IPC_CHANNELS.chatAdhocMigrateTabs, async (_event, req) => {
+  >(IPC_CHANNELS.chatAdhocMigrateTabs, async (event, req) => {
     validateId(req.sourceWorkspaceId, 'sourceWorkspaceId');
     assertWritableScope(req.sourceWorkspaceId);
     validateId(req.sourceWorktreeId, 'sourceWorktreeId');
@@ -506,172 +562,104 @@ export function registerChatPersistenceHandlers(
         'selectedRepoIdRewrites destination repo id',
       );
     }
-    return adhocMigrateWorktreeTabs(req);
+    const migrated = await adhocMigrateTabsOnDaemon(req, {
+      ...resolveAdhocMigrateSender(event, runtime),
+      reportCopies: true,
+    });
+    if (migrated === null) throw chatStateConstructionRefusal();
+    return migrated;
   });
 
   registerIpcHandler<[ChatArchiveTabRequest], ArchivedChatSummary[]>(
     IPC_CHANNELS.chatArchiveTab,
-    async (_event, req) => {
+    async (event, req) => {
       validateWorktreeChatScope(req.projectId, req.worktreeId);
       assertWritableScope(req.projectId);
       validateId(req.tabId, 'chatId');
 
-      const chatState = getChatStateService();
-      await chatState.assertPrimaryTabsUnprotected(
-        { projectId: req.projectId, worktreeId: req.worktreeId },
-        [req.tabId],
-        'archive',
-      );
-
-      // Keep the chat open while delegates, provider agents, or workflows
-      // need it. Auto-archive retries after they settle; user close surfaces
-      // the specific blocking reason before any teardown or persistence.
-      assertChatCanClose(req.projectId, req.worktreeId, req.tabId);
-      // Auto-archive also waits for a send being dispatched, such as an async
-      // answer sent as the chat completes: archiving would reset its turn
-      // state and strand the admitted send. It retries at the next completion.
-      if (
-        req.keepSession === true &&
-        getChatStateService().isDispatchInFlight({
-          projectId: req.projectId,
-          worktreeId: req.worktreeId,
-          chatId: req.tabId,
-        })
-      ) {
-        throw new Error('A message to this chat is still being sent.');
-      }
-      if (
-        req.keepSession !== true &&
-        needsDelegationScopeClose({
-          projectId: req.projectId,
-          worktreeId: req.worktreeId,
-        })
-      ) {
-        await closeDelegationScope({
-          projectId: req.projectId,
-          worktreeId: req.worktreeId,
-          chatId: req.tabId,
-        });
-      }
-
-      // Archive the canonical tab — the renderer names it by id and can no
-      // longer supply (and therefore never stale-overwrite) its snapshot.
-      const live = await chatState.getCompatibilityTabs(
-        { projectId: req.projectId, worktreeId: req.worktreeId },
-        { chatIds: [req.tabId] },
-      );
-      const canonicalTab = live.tabs.find(
-        (tab) => tab.id === req.tabId && (tab.kind ?? 'chat') === 'chat',
-      );
-      if (!canonicalTab) {
-        throw new Error('Chat tab not found');
-      }
-
-      const shouldInterrupt =
-        req.keepSession !== true &&
-        getActiveChatIds(req.projectId, req.worktreeId).includes(req.tabId);
-      const tabToArchive =
-        req.keepSession === true
-          ? canonicalTab
-          : finalizeInterruptedArchiveTab(canonicalTab);
-      const archivedAt = new Date().toISOString();
-      const turnMessages = toTurnMessages(tabToArchive.messages);
-      const turnCount = groupIntoTurns(turnMessages).filter(
-        (entry) => entry.kind === 'turn-group',
-      ).length;
-      const updated = await chatState.archiveCompatibilityTab(
-        { projectId: req.projectId, worktreeId: req.worktreeId },
-        {
-          tab: tabToArchive,
-          archivedAt,
-          turnCount,
-          ...(req.unread ? { unread: true } : {}),
-        },
-      );
-      const archivedChat = {
+      const archiveScope = {
         projectId: req.projectId,
         worktreeId: req.worktreeId,
-        chatId: req.tabId,
       };
-      await recordChatArchived(archivedChat, archivedAt);
-
-      // Auto-archive keeps the session alive (`keepSession`) so a resumed turn
-      // can still stream events and un-archive the chat. It must still clear
-      // the active-turn gate; otherwise hook chats that wait for active chats
-      // can remain queued behind an archived tab. The session is released
-      // once it cannot start a turn by itself.
-      if (req.keepSession === true) {
-        markChatSessionIdle(req.projectId, req.worktreeId, req.tabId);
-        releaseArchivedChatSessionWhenIdle(
-          {
-            projectId: req.projectId,
-            worktreeId: req.worktreeId,
-            chatId: req.tabId,
-          },
-          chatState,
-        );
-      } else {
-        const scope = {
-          projectId: req.projectId,
-          worktreeId: req.worktreeId,
-          chatId: req.tabId,
-        };
-        try {
-          markSessionTeardownCause(
-            buildSessionKey(req.projectId, req.worktreeId, req.tabId),
-            'archive',
-          );
-        } catch {
-          // Session-cause bookkeeping must never block chat archival.
-        }
-        cancelArchivedChatDeferredToolsReload(archivedChat);
-        if (shouldInterrupt) {
-          await cancelChatTurn(scope);
-          sendToWindowDetailed(getWindow(), IPC_CHANNELS.chatEvent, {
-            projectId: req.projectId,
-            worktreeId: req.worktreeId,
-            chatId: req.tabId,
-            data: {
-              type: 'result',
-              is_error: false,
-              result: 'Cancelled',
+      const paired = runtime
+        ? pairedChatRequest(event.sender, () => runtime.resolveCaller(event))
+        : null;
+      if (runtime && paired) {
+        if (!pairedComputerMayClose(paired))
+          throw new Error(REMOTE_CLOSE_REVOKED_REASON);
+        if (!(await archiveScopeOnDaemon(archiveScope)))
+          throw new Error(REMOTE_CLOSE_SCOPE_REASON);
+        const result = await closeChatForRemoteDevice({
+          request: {
+            schemaVersion: 1,
+            commandId: randomUUID(),
+            ...archiveScope,
+            command: {
+              type: 'chat.archive_tab',
+              tabId: req.tabId,
+              ...(req.unread ? { unread: true } : {}),
+              ...(req.keepSession === true ? { keepSession: true } : {}),
             },
-          });
-        }
-
-        try {
-          // The delegation scope closed once, before the archive committed
-          // (a failed close fails the archive). A second close here could
-          // time out after the commit and strand the provider session.
-          await destroySession(req.projectId, req.worktreeId, req.tabId, {
-            retainDelegations: true,
-          });
-        } catch (error) {
-          // The archive is durable and must not fail on a best-effort process
-          // teardown — by the time a close-tab snapshot arrives the session is
-          // usually already gone, and refusing to archive would risk losing the
-          // transcript over a benign hiccup. But a genuine teardown failure can
-          // leave a provider process running, so surface it in logs rather than
-          // swallowing it silently (which would make a leak indistinguishable
-          // from a clean archive).
-          // eslint-disable-next-line no-console
-          console.error(
-            `[chatArchiveTab] Failed to tear down provider session for ${req.worktreeId}/${req.tabId}:`,
-            error,
-          );
-        }
-
-        await removeArchivedChatDelegateWatchers(archivedChat);
+          },
+          mayClose: () => pairedComputerMayClose(paired),
+          options: createChatCommandDispatchOptions(
+            chatStatePortOf(runtime),
+            runtime.dispatcher,
+            runtime.resolveCaller(event),
+          ),
+        });
+        if (
+          result.outcome !== 'applied' &&
+          result.outcome !== 'already_applied'
+        )
+          throw new Error(result.reason ?? 'The chat could not be archived.');
+        return archiveSummaries(req);
+      }
+      const caller =
+        selectAgentHostRoute() === 'daemon'
+          ? runtime?.resolveCaller(event)
+          : undefined;
+      if (
+        runtime &&
+        caller &&
+        (await archiveCommandOnDaemon(event, archiveScope, caller))
+      ) {
+        const result = await dispatchTrustedChatCommand(
+          {
+            schemaVersion: 1,
+            commandId: randomUUID(),
+            ...archiveScope,
+            command: {
+              type: 'chat.archive_tab',
+              tabId: req.tabId,
+              ...(req.unread ? { unread: true } : {}),
+              ...(req.keepSession === true ? { keepSession: true } : {}),
+            },
+          },
+          {
+            ...createChatCommandDispatchOptions(
+              chatStatePortOf(runtime),
+              runtime.dispatcher,
+              caller,
+            ),
+            archiveHost: 'daemon',
+          },
+        );
+        if (
+          result.outcome !== 'applied' &&
+          result.outcome !== 'already_applied'
+        )
+          throw new Error(result.reason ?? 'The chat could not be archived.');
+        return archiveSummaries(req);
       }
 
-      const now = Date.now();
-      return updated.archived.map((entry) => toArchivedChatSummary(entry, now));
+      throw chatStateConstructionRefusal();
     },
   );
 
   registerIpcHandler<[ChatLoadArchivesRequest], ArchivedChatSummary[]>(
     IPC_CHANNELS.chatLoadArchives,
-    async (_event, req) => {
+    async (event, req) => {
       if (!req || typeof req !== 'object')
         throw classifyError(
           new Error('Expected an archive listing request.'),
@@ -685,7 +673,22 @@ export function registerChatPersistenceHandlers(
         throw error;
       }
 
-      return archiveSummaries(req);
+      if (!runtime && isRemoteBridgeSender(event.sender))
+        throw new PairedChatRefusedError();
+      const paired = runtime
+        ? pairedRequestForSender(event.sender, () =>
+            runtime.resolveCaller(event),
+          )
+        : null;
+      const scope = { projectId: req.projectId, worktreeId: req.worktreeId };
+      return paired
+        ? readChatForPairedComputer({
+            request: paired,
+            chat: scope,
+            read: () => archiveSummaries(scope),
+            cut: (summaries) => summaries,
+          })
+        : archiveSummaries(scope);
     },
   );
 
@@ -695,23 +698,25 @@ export function registerChatPersistenceHandlers(
       validateWorktreeChatScope(req.projectId, req.worktreeId);
       validateId(req.chatId, 'chatId');
 
-      // CAN-9199 S39: under the daemon agent host the daemon owns the chat
-      // store, so the archive is read there (portable fields, no host paths).
-      if (await archiveOnDaemon(req)) {
-        refuseUnservedArchiveSender(event, runtime);
-        return { tab: await daemonArchiveTab(req) };
-      }
-
-      const entry = await getChatStateService().readCompatibilityArchive(
-        { projectId: req.projectId, worktreeId: req.worktreeId },
-        req.chatId,
-        req.fullTranscript === true,
-      );
-      if (!entry) {
-        throw new Error('Archived chat not found');
-      }
-
-      return { tab: entry.tab };
+      const paired =
+        runtime && isRemoteBridgeSender(event.sender)
+          ? pairedChatRequest(event.sender, () => runtime.resolveCaller(event))
+          : null;
+      if (!(await archiveOnDaemon(req))) throw chatStateConstructionRefusal();
+      if (paired)
+        return {
+          tab: await readChatForPairedComputer({
+            request: paired,
+            chat: req,
+            archivedOnly: true,
+            read: () => daemonArchiveTab(req),
+            cut: cutPairedArchivedTab,
+          }),
+        };
+      refuseUnservedArchiveSender(event, runtime);
+      return {
+        tab: await archivedTabForWindow(req, await daemonArchiveTab(req)),
+      };
     },
   );
 
@@ -720,37 +725,52 @@ export function registerChatPersistenceHandlers(
     async (event, req) => {
       validateWorktreeChatScope(req.projectId, req.worktreeId);
       validateId(req.chatId, 'chatId');
-      // A custom Bot's chat restores only while that Bot is active with Bots
-      // on, as its archived Tasks do (CAN-9797).
       await guardBotEntry(req.projectId);
 
-      const chatState = getAdmittedChatStateService();
-      const port = chatStatePortOf(runtime);
       const scope = { projectId: req.projectId, worktreeId: req.worktreeId };
-      // Only main's own service holds workflow restore state.
-      const workflowRestoreStart =
-        await chatState?.captureWorkflowRestoreStart(scope);
+      const paired = runtime
+        ? pairedChatRequest(event.sender, () => runtime.resolveCaller(event))
+        : null;
+      if (runtime && paired && (await archiveScopeOnDaemon(scope)))
+        return {
+          tab: await restoreArchiveForPairedComputer({
+            request: paired,
+            chat: { ...scope, chatId: req.chatId },
+            options: createChatCommandDispatchOptions(
+              chatStatePortOf(runtime),
+              runtime.dispatcher,
+              runtime.resolveCaller(event),
+            ),
+            readArchive: () =>
+              readChatForPairedComputer({
+                request: paired,
+                chat: { ...scope, chatId: req.chatId },
+                archivedOnly: true,
+                read: () =>
+                  daemonArchiveTab({
+                    ...scope,
+                    chatId: req.chatId,
+                    fullTranscript: false,
+                  }),
+                cut: cutPairedArchivedTab,
+              }),
+            readTabs: () =>
+              readTabsForPairedComputer(runtime, paired, scope, req.chatId),
+          }),
+        };
       const caller = runtime?.resolveCaller(event);
-      // A bridge or workflow restore must keep both halves on its original host.
-      const routed =
-        workflowRestoreStart === undefined &&
-        (await archiveCommandOnDaemon(event, scope, caller));
-      const executionOptions: TrustedChatCommandExecutionOptions | undefined =
-        routed ? undefined : { workflowRestoreStart };
-      const entry = routed
-        ? {
-            tab: await daemonArchiveTab({
-              ...scope,
-              chatId: req.chatId,
-              fullTranscript: false,
-            }),
-          }
-        : await (chatState ?? getChatStateService()).readCompatibilityArchive(
-            scope,
-            req.chatId,
-            false,
-          );
-      if (!entry) throw new Error('Archived chat not found');
+      if (
+        !runtime ||
+        !caller ||
+        !(await archiveCommandOnDaemon(event, scope, caller))
+      )
+        throw chatStateConstructionRefusal();
+      const port = chatStatePortOf(runtime);
+      await daemonArchiveTab({
+        ...scope,
+        chatId: req.chatId,
+        fullTranscript: false,
+      });
 
       const request: ChatCommandRequest = {
         schemaVersion: 1,
@@ -762,18 +782,10 @@ export function registerChatPersistenceHandlers(
           archiveEntryId: req.chatId,
         },
       };
-      const result =
-        runtime && caller
-          ? await dispatchTrustedChatCommand(request, {
-              ...createChatCommandDispatchOptions(
-                port,
-                runtime.dispatcher,
-                caller,
-              ),
-              archiveHost: routed ? 'daemon' : 'in_process',
-              executionOptions,
-            })
-          : await port.command(request, executionOptions);
+      const result = await dispatchTrustedChatCommand(request, {
+        ...createChatCommandDispatchOptions(port, runtime.dispatcher, caller),
+        archiveHost: 'daemon',
+      });
       if (
         result.outcome !== 'applied' &&
         result.outcome !== 'already_applied'
@@ -781,26 +793,9 @@ export function registerChatPersistenceHandlers(
         throw new Error(result.reason ?? 'Archived chat could not be restored');
       }
 
-      // #13487 review run 1: the daemon's commit listener indexes a routed
-      // restore, and the reply installs the committed live tab (saved image
-      // paths and settings), not the archive viewer's portable projection.
-      if (!routed) {
-        recordChatRestored(scope, entry.tab);
-        return { tab: entry.tab };
-      }
-      // Run 2: main's resident scope can predate the daemon's commit, so
-      // the read is taken at the daemon's committed revision.
-      // Without main's service the daemon snapshot read after the commit
-      // answers (an unloaded tab; the renderer pages its transcript). A tab
-      // a later commit already moved fails as the in-process read does,
-      // never installing the archive viewer's projection as a live tab.
-      const live = chatState
-        ? await chatState.getCompatibilityTabsAt(scope, result.revision, {
-            chatIds: [req.chatId],
-            pageOnly: true,
-          })
-        : (await port.getState(scope)).tabsFile;
-      const tab = live.tabs.find((candidate) => candidate.id === req.chatId);
+      const tab = (await port.getState(scope)).tabsFile.tabs.find(
+        (candidate) => candidate.id === req.chatId,
+      );
       if (!tab) throw new Error('Archived chat could not be restored');
       return { tab };
     },
@@ -813,34 +808,55 @@ export function registerChatPersistenceHandlers(
   ): Promise<ArchivedChatSummary[]> {
     validateWorktreeChatScope(req.projectId, req.worktreeId);
     const scope = { projectId: req.projectId, worktreeId: req.worktreeId };
+    const paired = runtime
+      ? pairedChatRequest(event.sender, () => runtime.resolveCaller(event))
+      : null;
+    const command =
+      chatId === undefined
+        ? ({ type: 'chat.mark_all_archives_read' } as const)
+        : ({
+            type: 'chat.mark_archive_read',
+            archiveEntryId: chatId,
+            unread: false,
+          } as const);
+    if (runtime && paired) {
+      const mayMark = (): boolean => pairedDeviceMayMarkChats(paired, false);
+      if (!mayMark()) throw new Error(REMOTE_SETTINGS_REVOKED_REASON);
+      if (!(await archiveScopeOnDaemon(scope)))
+        throw new Error(REMOTE_SETTINGS_FIELD_REASON);
+      const result = await dispatchPairedMark(
+        { schemaVersion: 1, commandId: randomUUID(), ...scope, command },
+        command,
+        mayMark,
+        createChatCommandDispatchOptions(
+          chatStatePortOf(runtime),
+          runtime.dispatcher,
+          runtime.resolveCaller(event),
+        ),
+      );
+      if (result.outcome !== 'applied' && result.outcome !== 'already_applied')
+        throw new Error(result.reason ?? 'The chat could not be marked read.');
+      return archiveSummaries(req);
+    }
     const caller = runtime?.resolveCaller(event);
-    const routed = await archiveCommandOnDaemon(event, scope, caller);
-    // An in-process mark needs main's own service, or its typed refusal.
-    const port = routed
-      ? chatStatePortOf(runtime)
-      : (getAdmittedChatStateService() ?? getChatStateService());
-    const request: ChatCommandRequest = {
-      schemaVersion: 1,
-      commandId: randomUUID(),
-      ...scope,
-      command:
-        chatId === undefined
-          ? { type: 'chat.mark_all_archives_read' }
-          : {
-              type: 'chat.mark_archive_read',
-              archiveEntryId: chatId,
-              unread: false,
-            },
-    };
-    if (runtime && caller) {
-      await dispatchTrustedChatCommand(request, {
-        ...createChatCommandDispatchOptions(port, runtime.dispatcher, caller),
-        archiveHost: routed ? 'daemon' : 'in_process',
-      });
-    } else await port.command(request);
-    return routed
-      ? (await listChatArchivesOnDaemon(scope)).archives
-      : archiveSummaries(scope, false);
+    if (
+      !runtime ||
+      !caller ||
+      !(await archiveCommandOnDaemon(event, scope, caller))
+    )
+      throw chatStateConstructionRefusal();
+    await dispatchTrustedChatCommand(
+      { schemaVersion: 1, commandId: randomUUID(), ...scope, command },
+      {
+        ...createChatCommandDispatchOptions(
+          chatStatePortOf(runtime),
+          runtime.dispatcher,
+          caller,
+        ),
+        archiveHost: 'daemon',
+      },
+    );
+    return (await listChatArchivesOnDaemon(scope)).archives;
   }
   registerIpcHandler<[ChatMarkArchiveReadRequest], ArchivedChatSummary[]>(
     IPC_CHANNELS.chatMarkArchiveRead,
@@ -853,35 +869,4 @@ export function registerChatPersistenceHandlers(
     IPC_CHANNELS.chatMarkAllArchivesRead,
     (event, req) => markArchivesRead(event, req),
   );
-}
-
-function toTurnMessages(messages: PersistedChatMessage[]): TurnMessage[] {
-  return messages.map((message) => ({
-    id: message.id,
-    role: message.role,
-    timestamp: message.timestamp,
-    blocks: message.blocks.flatMap(toTurnBlocks),
-  }));
-}
-
-function toTurnBlocks(block: PersistedChatBlock): TurnBlock[] {
-  if (block.type === 'delegated_agent_call')
-    return [{ ...block, subBlocks: [] }];
-  if (block.type === 'tool_result' || block.type === 'codex_agent_call') {
-    return [];
-  }
-  return [block];
-}
-
-function finalizeInterruptedArchiveTab(
-  tab: PersistedChatTab,
-): PersistedChatTab {
-  const completedAt = Date.now();
-  const closedMessages = settlePersistedInterruptedMessages(
-    tab.messages,
-    completedAt,
-  );
-  return closedMessages === tab.messages
-    ? tab
-    : { ...tab, messages: closedMessages };
 }

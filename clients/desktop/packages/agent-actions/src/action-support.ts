@@ -33,7 +33,6 @@ export function agentActionError(
   };
 }
 
-/** Free-text fields a portable result may carry verbatim. */
 const TEXT_FIELDS: ReadonlySet<string> = new Set([
   'name',
   'title',
@@ -43,7 +42,6 @@ const TEXT_FIELDS: ReadonlySet<string> = new Set([
   'message',
 ]);
 
-/** Whether a result carries a host path outside its free-text fields. */
 export function containsHostPath(
   value: AgentJson,
   textFields: ReadonlySet<string> = TEXT_FIELDS,
@@ -59,11 +57,6 @@ export function containsHostPath(
   return hasHostAbsolutePath(value);
 }
 
-/**
- * A successful response; results that leak host paths fail instead.
- * `freeText` names a family's own person-written fields, such as a comment's
- * body, which may start with `/` like any text.
- */
 export function agentActionResult(
   call: AgentActionCall<unknown>,
   type: string,
@@ -124,24 +117,10 @@ function stableJson(value: unknown): string {
   return text ?? 'null';
 }
 
-/**
- * The fingerprint of a write's request: SHA-256 over its canonical JSON
- * (object keys sorted). A key reused for a different request has a
- * different fingerprint.
- */
 export function agentActionFingerprint(payload: unknown): string {
   return sha256Hex(stableJson(payload));
 }
 
-/**
- * The replay key of one write: the same tool call from the same calling
- * workspace and chat, by the same actor, in the same turn maps to the same
- * key, so a retried call cannot create a second chat or message, and a call
- * from another chat or actor never maps to it. The workspace and chat come
- * from the trusted call scope, never from the payload. Without a tool-use id
- * the payload's SHA-256 fingerprint stands in for it. Parts are URI-encoded so their separators
- * cannot make two keys collide.
- */
 export function agentActionIdempotencyKey(
   type: string,
   call: AgentActionCall<unknown>,
@@ -181,10 +160,6 @@ export type AgentLimitOutcome =
     }
   | { ok: false; response: AgentActionResponse };
 
-/**
- * A limits port bound to the trusted identity its reservations count
- * against: the calling chat, its turn, and its actor.
- */
 interface BoundAgentActionLimits {
   port: AgentActionLimitsPort;
   turnKey: string;
@@ -195,12 +170,6 @@ interface BoundAgentActionLimits {
 const LIMIT_IDENTITY_UNAVAILABLE_MESSAGE =
   'This chat cannot start agent actions right now because its turn could not be identified. Retry shortly.';
 
-/**
- * Bind a host's limits port to the call's identity. A host that enforces
- * limits must supply the turn, the actor, and the calling chat; without
- * one of them the call cannot be counted on its own, so it is refused
- * rather than counted with other calls missing the same identity.
- */
 function bindAgentActionLimits(
   limits: AgentActionLimitsPort | null,
   call: AgentActionCall<unknown>,
@@ -226,11 +195,6 @@ function bindAgentActionLimits(
   };
 }
 
-/**
- * Reserve capacity before a write; null limits mean the host has none.
- * The reservation is keyed by the write's idempotency key, so a retried tool
- * call gets its original reservation back instead of taking another slot.
- */
 async function reserveAgentActionLimit(
   limits: BoundAgentActionLimits | null,
   request: {
@@ -272,11 +236,6 @@ async function reserveAgentActionLimit(
 }
 
 export interface AgentWriteAttempt {
-  /**
-   * An earlier attempt of this key ended with an unknown outcome, so its
-   * write may have happened. A definite failure of this attempt then proves
-   * nothing about that write, and must not undo what it left behind.
-   */
   uncertain: boolean;
 }
 
@@ -284,12 +243,10 @@ export type AgentWritePreparation =
   | {
       ok: true;
       parentDepth: number;
-      /** Performs the write and returns the complete tool result to record. */
       write(attempt: AgentWriteAttempt): Promise<AgentActionToolResult>;
     }
   | { ok: false; response: AgentActionResponse };
 
-/** The tool result of an action response, as the surface engine renders it. */
 export function agentActionToolResult(
   response: AgentActionResponse<string>,
 ): AgentActionToolResult {
@@ -307,49 +264,17 @@ export const WRITE_IN_PROGRESS_MESSAGE =
 
 let attempts = 0;
 
-/** A write attempt id that is unique across processes. */
 function newAttemptId(): string {
   attempts += 1;
   return `attempt-${Date.now().toString(36)}-${attempts.toString(36)}-${Math.random().toString(36).slice(2, 12)}`;
 }
 
-/**
- * One idempotent write. A key held for a different request (another
- * fingerprint) is answered with a non-retryable `idempotency_conflict` and
- * nothing runs. A result recorded under the key is returned unchanged before anything that could have changed since: `prepare`'s
- * state checks, the limits, and the write with its inline watchers. While
- * another attempt of the same call holds the key, the call writes nothing
- * and returns a retryable `in_progress` error. Otherwise this attempt owns
- * the key: `prepare` validates the write, the limits reserve capacity for
- * this attempt, a write that definitely failed releases its own
- * reservation and abandons its claim, and a completed write commits the
- * reservation and records its complete result before it is returned.
- *
- * A write whose outcome is unknown ({@link isUnknownWriteOutcome}), or one
- * that happened but whose reservation could not be committed or whose
- * result could not be recorded, makes its key uncertain, and the key stays
- * uncertain until a result is recorded: the receipt store keeps the
- * request's fingerprint, so only the same request may claim the key again
- * and any other gets `idempotency_conflict`, and the limits mark the
- * reservation uncertain, so it keeps counting through every takeover and
- * release. A later attempt is told the key is uncertain
- * (`AgentWriteAttempt.uncertain`); its definite failure frees nothing the
- * uncertain write may depend on, and marks the reservation uncertain
- * instead of releasing it, so the slot stays counted even when the earlier
- * attempt could not mark the reservation itself. A retry that succeeds
- * commits the reservation, counting the write once, and records the result
- * it replays.
- * A host with limits that did not supply the call's turn, actor, or scope
- * gets a retryable `surface_unavailable` before the key is claimed.
- * Checks of the caller's own reach belong before this step.
- */
 export async function runIdempotentWrite<H>(options: {
   receipts: AgentActionReceiptStore<H>;
   limits: AgentActionLimitsPort | null;
   kind: AgentActionLimitKind;
   call: AgentActionCall<H>;
   idempotencyKey: string;
-  /** The request the key covers; its fingerprint guards against key reuse. */
   payload: unknown;
   prepare(): Promise<AgentWritePreparation>;
 }): Promise<AgentActionToolResult> {

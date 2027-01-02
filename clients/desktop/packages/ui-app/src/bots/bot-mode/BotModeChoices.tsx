@@ -2,7 +2,7 @@
 
 import { useEffect, useId, useState, type JSX } from 'react';
 import {
-  BOT_MODE_DEFAULT,
+  BOT_MODE_WHEN_UNKNOWN,
   isBotModeAbove,
   type BotMode,
 } from '@canopy/protocol/bots/bot-mode';
@@ -26,10 +26,6 @@ import {
   BOT_MODE_ORDER,
 } from './bot-mode-copy';
 
-/**
- * A mode's icon. Autopilot's is in the accent (CAN-10414): an offer of it,
- * the picker's row and the confirmation read as friendly, not as a warning.
- */
 export function BotModeGlyph({
   mode,
   size = 'md',
@@ -47,21 +43,8 @@ export function BotModeGlyph({
   );
 }
 
-/**
- * How Autopilot is confirmed. `button`: one primary button beside Cancel,
- * for one Bot (Sergii's override, CAN-10414). `typed`: the typed word, for a
- * setting that covers many Bots (a default or an organization's limit).
- */
 export type AutopilotConfirmKind = 'button' | 'typed';
 
-/**
- * What turning Autopilot on means and, while `onConfirm` is set, its
- * confirmation. It is the only way the Bot mode UI turns Autopilot on (or
- * raises an organization's limit to it); main and the server accept any
- * mode, so this is a deliberate pause, not the enforcement. CAN-10414: it
- * reads as a friendly explanation (accent glyph, primary button), and the
- * list of what Autopilot does always shows before it is turned on.
- */
 export function AutopilotConfirm({
   onConfirm,
   confirm,
@@ -72,10 +55,8 @@ export function AutopilotConfirm({
 }: {
   readonly onConfirm: (() => void) | null;
   readonly confirm: AutopilotConfirmKind;
-  /** `button` only: Cancel, back to the choice before it. */
   readonly onCancel?: () => void;
   readonly confirmLabel?: string;
-  /** The list's lead-in; a default or a limit names Bots, not this Bot. */
   readonly heading?: string;
   readonly testIdPrefix: string;
 }): JSX.Element {
@@ -153,40 +134,23 @@ export function AutopilotConfirm({
 }
 
 export interface BotModeChoicesProps {
-  /** The accessible name of the radio group. */
   readonly label: string;
-  /** The chosen mode; `null` chooses the "use default" row. */
   readonly value: BotMode | null;
-  /** Modes above it are disabled with `limitCopy`; `null` is no limit. */
   readonly max: BotMode | null;
   readonly limitCopy: string;
   readonly disabled?: boolean;
   readonly onChange: (mode: BotMode | null) => void;
-  /** A first row that follows a default instead of a fixed mode. */
   readonly useDefault?: {
     readonly label: string;
     readonly description: string;
-    /** The mode it follows now, for its icon; none when that varies. */
     readonly mode?: BotMode;
   };
   readonly testIdPrefix: string;
-  /** How choosing Autopilot is confirmed: `button` for one Bot. */
   readonly autopilotConfirm: AutopilotConfirmKind;
-  /** The Autopilot step's lead-in, for a default that covers many Bots. */
   readonly autopilotHeading?: string;
-  /**
-   * Told while the Autopilot confirmation waits, so a host with its own
-   * primary button steps it down: one primary shows at a time.
-   */
   readonly onAutopilotPendingChange?: (pending: boolean) => void;
 }
 
-/**
- * The four modes as radio rows, optionally led by "Use … default". Choosing
- * Autopilot (when it isn't already chosen) only opens its confirmation;
- * `onChange('autopilot')` runs from its button, and Cancel goes back, as
- * does clicking the row of `value`: `onChange` never reports `value`.
- */
 export function BotModeChoices({
   label,
   value,
@@ -201,8 +165,6 @@ export function BotModeChoices({
   onAutopilotPendingChange,
 }: BotModeChoicesProps): JSX.Element {
   const [pendingAutopilot, setPendingAutopilot] = useState(false);
-  // A limit read while the step is open that now forbids Autopilot closes it,
-  // so its button can't save a mode the row no longer offers.
   const autopilotAllowed = max === null || !isBotModeAbove('autopilot', max);
   const pending = pendingAutopilot && autopilotAllowed;
   useEffect(() => {
@@ -230,7 +192,6 @@ export function BotModeChoices({
             disabled={disabled}
             onChange={(): void => {
               setPendingAutopilot(false);
-              // Back to the saved choice: only the Autopilot step closes.
               if (value !== null) onChange(null);
             }}
             data-testid={`${testIdPrefix}-use-default`}
@@ -256,7 +217,6 @@ export function BotModeChoices({
                   return;
                 }
                 setPendingAutopilot(false);
-                // Back to the saved choice: only the Autopilot step closes.
                 if (mode !== value) onChange(mode);
               }}
               data-testid={`${testIdPrefix}-${mode}`}
@@ -286,7 +246,6 @@ export function BotModeChoices({
   );
 }
 
-/** The four modes, measured, while the saved choice is on its way. */
 export function BotModeChoicesSkeleton({
   label,
   testId,
@@ -299,7 +258,7 @@ export function BotModeChoicesSkeleton({
       <Skeleton loading label={label} testId={testId}>
         <BotModeChoices
           label={label}
-          value={BOT_MODE_DEFAULT}
+          value={BOT_MODE_WHEN_UNKNOWN}
           max={null}
           limitCopy=""
           disabled

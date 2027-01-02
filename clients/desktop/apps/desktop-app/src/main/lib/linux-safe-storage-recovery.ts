@@ -20,7 +20,6 @@ function unavailable(
   operation: 'read' | 'write' = 'write',
   genuineDecryptFailure = false,
 ): Error {
-  // Deliberately no native cause, command, stdout/stderr, ciphertext or plaintext.
   const secureStorageFailure: SecureStorageFailure = Object.freeze({
     version: 1,
     code: genuineDecryptFailure
@@ -61,7 +60,6 @@ function applicationArgs(): string[] | null {
     !isAbsolute(process.execPath)
   )
     return null;
-  // Keep Electron lazy: ordinary Node and unit-test Electron fakes must never spawn.
   // eslint-disable-next-line @typescript-eslint/no-require-imports
   const electron: unknown = require('electron');
   if (!isRecord(electron) || !isRecoveryApp(electron.app)) return null;
@@ -73,9 +71,6 @@ function applicationArgs(): string[] | null {
 }
 
 function helperEnvironment(profile: string): Record<string, string> {
-  // This adapter must not run getEnhancedEnv: credential injection would recurse.
-  // Only desktop/session/locale metadata is needed, never inherited app tokens or
-  // Node, Electron, dynamic-loader or shell startup injection configuration.
   const allowed = new Set([
     'HOME',
     'USER',
@@ -131,8 +126,6 @@ function invoke(
     const input = encodeLinuxSafeStorageMessage(request);
     profile = mkdtempSync(join(tmpdir(), LINUX_SAFE_STORAGE_PROFILE_PREFIX));
     chmodSync(profile, 0o700);
-    // Same trusted Electron executable/app.asar, no Chromium switches or external
-    // script. Every call gets fresh native state and an isolated disposable profile.
     const child = spawnSync(process.execPath, args, {
       input,
       stdio: ['pipe', 'ignore', 'ignore', 'pipe'],
@@ -155,19 +148,14 @@ function invoke(
   } catch {
     return null;
   } finally {
-    // Never remove an existing app profile or a path reported by the child.
-    // spawnSync returns only after exit, including timeout/SIGKILL.
     if (profile !== undefined) {
       try {
         rmSync(profile, { recursive: true, force: true });
-      } catch {
-        /* Best effort, no diagnostics. */
-      }
+      } catch {}
     }
   }
 }
 
-/** A fresh child probe, not a cache of native keys or plaintext. */
 export function probeLinuxSafeStorageRecovery(): boolean {
   return invoke({ version: 1, operation: 'probe' })?.ok === true;
 }

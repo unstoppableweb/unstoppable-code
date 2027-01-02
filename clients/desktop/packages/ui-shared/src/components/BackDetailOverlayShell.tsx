@@ -5,12 +5,6 @@ import { SPACE_ROLE_GAP_CLASS, type SpaceRole } from '../primitives/Stack';
 
 const CONTENT_CLASS = 'px-6 pb-6';
 
-/**
- * The plugins surface's detail dialog (an MCP server, a skill): the shared
- * dialog with the item's name, an optional badge beside it, and its details
- * below. Closing it (the close button, Escape or the scrim) goes back to the
- * list it opened from.
- */
 export function BackDetailOverlayShell({
   title,
   titleId,
@@ -24,14 +18,8 @@ export function BackDetailOverlayShell({
   titleId: string;
   onBack: () => void;
   badge?: ReactNode;
-  /** Opt-in title-to-badge gap for a badge without an outer margin. */
   badgeGap?: SpaceRole;
   children: ReactNode;
-  /**
-   * Mark only the scrolling content area with the session-replay block class,
-   * for a body that is file content (such as a SKILL.md file). The header,
-   * close button, and title stay recorded.
-   */
   blockContentFromReplay?: boolean;
 }): JSX.Element {
   return (

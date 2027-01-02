@@ -1,7 +1,3 @@
-/**
- * The desktop facts behind a sidebar Bot row's hover card (CAN-10633). The
- * card mounts this only while it is open, so these reads run on hover.
- */
 import { useCallback, useEffect, useMemo, type JSX } from 'react';
 import { useShallow } from 'zustand/shallow';
 import type { BotRecord } from '@canopy/protocol/canopy-core/core';
@@ -29,8 +25,7 @@ import {
   botWatcherCount,
 } from './bot-hover-facts';
 
-/** The card opens nothing, so a schedule's editor has no settings to close. */
-const NO_SETTINGS = (): void => undefined;
+const NO_SETTINGS = (next: () => void): void => next();
 
 export function DesktopBotHoverPreview({
   bot,
@@ -69,7 +64,7 @@ export function DesktopBotHoverPreview({
   return (
     <BotHoverCardBody
       name={bot.name}
-      glyph={<BotGlyph value={bot.glyph} size="xs" emojiTile={false} />}
+      glyph={<BotGlyph value={bot.glyph} botId={bot.botId} size="xs" />}
       facts={botHoverFacts({
         status,
         chat,

@@ -23,12 +23,12 @@ import type {
   VaultAdmission,
   VaultBlockReason,
   VaultEntryMetadata,
-  VaultFamilyWriter,
+  VaultFamilyRecoveryWriter,
   VaultReadOutcome,
   VaultRepository,
   VaultSecretRef,
 } from '../../../vault/contracts';
-import type { VaultDeleteHooks } from './delete-path';
+import type { VaultBeforeWrite, VaultDeleteHooks } from './delete-path';
 import { createVaultKeyHolder, type VaultKeyHolder } from './key-holder';
 import { createVaultWritePath, type VaultPutHooks } from './put-path';
 import {
@@ -48,25 +48,24 @@ import {
   type VaultFamilyJournal,
 } from './family-custody';
 import type { VaultMigrationUpdate, VaultStore } from './store';
-import { initializeVault } from './store-init';
+import { initializeVault, type VaultInitStep } from './store-init';
 import type { VaultIntentDraft, VaultStoredEntry } from './store-records';
 import type { VaultSubkeys } from './vault-keys';
 import { zeroBytes } from './zero-bytes';
 
-/*
- * `get`, `list`, `admit` and `status` on the durable store (CAN-4500 unit C),
- * the put and delete paths beside them (units D1 and D2), and tombstone
- * retention and reconciliation (unit E). Entry state precedence follows
- * `VaultRepository`; only `get` (while the key is not held) and the trusted
- * `refresh` and `probeKeyIfDue` reach the backend after open.
- */
+export interface VaultReplacedDocuments {
+  replaced(
+    family: string,
+    old: Uint8Array | undefined,
+    next: Uint8Array | undefined,
+  ): void;
+}
 
 export interface VaultReadRepositoryOptions
   extends VaultPutHooks, VaultDeleteHooks {
-  /** An open store; the caller keeps ownership and closes it. */
   readonly store: VaultStore;
   readonly slots: PlatformSecretProtectionServices;
-  /** Aborts the key-slot create of a new vault. */
+  readonly documents?: VaultReplacedDocuments;
   readonly signal: AbortSignal;
   readonly clock?: () => Date;
   readonly probeTimeoutMs?: number;
@@ -76,67 +75,28 @@ export interface VaultReadRepositoryOptions
 export interface VaultReadRepository {
   readonly vaultId: string;
   readonly repository: VaultRepository;
-  /** Trusted internal re-probe; never handed to a repository consumer. */
   refresh(): Promise<void>;
-  /** Trusted key recovery for writers; shares get's throttle and in-flight probe. */
   probeKeyIfDue(): Promise<void>;
-  /**
-   * Trusted in-process reconciliation (unit E): reopens a faulted store,
-   * promotes each uncertain write that landed and nothing superseded, and
-   * prunes tombstones past retention, as each open does. Best effort.
-   */
   reconcile(): Promise<void>;
-  /** Trusted composition only: mints a family's put and delete capability. */
-  writer(family: string): VaultFamilyWriter;
-  /** Qualification-only lazy composition. Never called by ordinary vault open. */
+  writer(family: string): VaultFamilyRecoveryWriter;
   openCopilotPilotState(mode: CopilotPilotInitialization): CopilotPilotState;
-  /**
-   * Trusted composition only (CAN-8407): a copy slot's journal over this
-   * store, bound into the write path; null without held keys.
-   */
   openMigrationSlot(slot: string): MigrationStorage | null;
-  /**
-   * Trusted composition only (CF-0b): the family's custody journal, bound
-   * into the write path before its first write. Issued once per family; null
-   * for a family that already has a journal or copy slot.
-   */
   openFamilyJournal(family: string): VaultFamilyJournal | null;
-  /**
-   * Trusted composition only (CAN-10610): a legacy-file deletion's journal
-   * in its own slot. Null for a slot already issued, a family journal's or
-   * copy slot's, Copilot's, or a name the store refuses.
-   */
   openLegacyDeletionJournal(slot: string): LegacyDeletionJournal | null;
-  /** Drops the key and aborts a probe in flight. Idempotent. */
   dispose(): void;
 }
 
-/**
- * A legacy-file deletion's record over one `slot_migration_v1:<slot>` row
- * pair, as a raw compare-and-swap value. Unauthenticated by design: a record
- * only names hashes of files a deletion may remove.
- */
 export interface LegacyDeletionJournal {
   readonly slot: string;
-  /** The stored record or null; throws while its rows are unreadable. */
   readStored(): string | null;
-  /** True only when the rows were still `expected` and `next` committed. */
   write(expected: string | null, next: string): boolean;
 }
 
-export type VaultReadOpenStep =
-  /** The store is not open. */
-  | 'store'
-  /** A new vault could not be started (its slot or header). */
-  | 'init'
-  /** A stored row is malformed, or retention faulted the store for good. */
-  | 'replay';
+export type VaultReadOpenStep = 'store' | 'init' | 'header' | 'replay';
 
-/** Every refused open; `step` is internal context, never a branch for callers. */
 export interface VaultReadUnavailable {
   readonly kind: 'vault_unavailable';
   readonly step: VaultReadOpenStep;
-  /** Retains a refused first-init slot call without another backend probe. */
   readonly slotBlock?: PlatformKeySlotBlocked;
 }
 
@@ -156,6 +116,21 @@ function unavailable(
     step,
     ...(slotBlock && { slotBlock }),
   });
+}
+
+function initFailureStep(step: VaultInitStep): VaultReadOpenStep {
+  switch (step) {
+    case 'store':
+      return 'store';
+    case 'slot_conflict':
+    case 'slot_failed':
+    case 'slot_rejected':
+    case 'slot_uncertain':
+      return 'init';
+    case 'header':
+    case 'header_uncertain':
+      return 'header';
+  }
 }
 
 type Usability =
@@ -221,7 +196,6 @@ function createReadRepository(
     return entry.verification === 'verified';
   }
 
-  /** Precedence for an entry with no pending closure. */
   function usability(entry: VaultViewEntry): Usability {
     const keys = holder.keys();
     if (keys === null)
@@ -241,7 +215,6 @@ function createReadRepository(
     return usable.kind === 'available' ? 'available' : usable.reason;
   }
 
-  // The verification pass: every stored tag, once the key is held.
   function verifyAll(): void {
     const keys = holder.keys();
     if (keys === null) return;
@@ -289,7 +262,6 @@ function createReadRepository(
       const before = lookup(ref);
       if (!('closure' in before)) return before;
       if (holder.keys() === null) await refreshed(holder.probeIfDue());
-      // The view may have changed while the probe was in flight.
       const after = lookup(ref);
       return 'closure' in after ? read(after) : after;
     },
@@ -328,7 +300,6 @@ function createReadRepository(
   let pilot: CopilotPilotComposition | undefined;
   const copySlots: MigrationStorage[] = [];
   const journals: VaultFamilyJournal[] = [];
-  /** A journal row has one codec: a copy slot's or a custody journal's. */
   const copySlotIds = new Set<string>();
   const journalFamilies = new Set<string>();
   const deletionSlots = new Set<string>();
@@ -339,13 +310,38 @@ function createReadRepository(
       (bound, journal) => bound ?? journal.bindIntent(draft),
       undefined,
     );
+  const { documents } = options;
+  const beforeWrite: VaultBeforeWrite | undefined =
+    documents &&
+    ((entryId, next): void => {
+      const entry = entries.get(entryId);
+      if (!entry?.record) return;
+      const { family, record } = entry;
+      let old: Uint8Array | undefined;
+      try {
+        const keys = holder.keys();
+        const fields = sealedFields(vaultId, record);
+        const opened = keys && openVaultSecret(keys, fields, record.sealed);
+        if (opened?.kind === 'opened') old = opened.material;
+        documents.replaced(family, old, next);
+      } catch {
+        process.emitWarning(`A replaced ${family} document was not reported.`);
+      } finally {
+        if (old) zeroBytes(old);
+      }
+    });
   const writes = createVaultWritePath({
+    beforeWrite,
     view,
     holder,
     store,
     clock,
     isCorrupt: (entry, keys) =>
       entry.record !== null && !verified(entry, entry.record, keys),
+    readCommitted: async (entry) => {
+      if (holder.keys() === null) await refreshed(holder.probeIfDue());
+      return read(entry);
+    },
     holdPut: options.holdPut,
     migrationIntent: (draft) =>
       pilot?.bindIntent(draft) ??
@@ -403,7 +399,6 @@ function createReadRepository(
       return copy;
     },
     openFamilyJournal: (family) => {
-      // Copilot's journal rows keep their own codec and reader.
       if (
         family === 'copilot-account' ||
         copySlotIds.has(family) ||
@@ -426,8 +421,6 @@ function createReadRepository(
         deletionSlots.has(slot)
       )
         return null;
-      // Reopens a store an uncertain commit faulted, as the custody journal
-      // does, before a read or a write: another writer may have faulted it.
       const reopened = (): void => {
         if (store.state === 'faulted') store.reopen();
       };
@@ -438,7 +431,6 @@ function createReadRepository(
       try {
         read();
       } catch {
-        // An invalid slot name, or rows this build can't read.
         return null;
       }
       deletionSlots.add(slot);
@@ -459,9 +451,7 @@ function createReadRepository(
     reconcile(): Promise<void> {
       try {
         writes.reconcile();
-      } catch {
-        // A malformed row keeps every outcome it has not reached as it was.
-      }
+      } catch {}
       return Promise.resolve();
     },
     writer: (family) => writes.writer(family),
@@ -469,10 +459,6 @@ function createReadRepository(
   };
 }
 
-/**
- * Replays the store and probes the key slot once. A store without a header
- * starts a new vault (plan Q4c item 7) and holds the key it just wrapped.
- */
 export async function openVaultReadRepository(
   options: VaultReadRepositoryOptions,
 ): Promise<VaultReadOpenResult> {
@@ -484,13 +470,13 @@ export async function openVaultReadRepository(
   if (header === null) {
     const initialized = await initializeVault(store, slots, signal);
     if (initialized.kind === 'blocked') return unavailable('init', initialized);
-    if (initialized.kind !== 'initialized') return unavailable('init');
+    if (initialized.kind !== 'initialized')
+      return unavailable(initFailureStep(initialized.step));
     ({ header, dataKey } = initialized);
   }
   let view: VaultReadView;
   try {
     pruneExpiredTombstones(store, clock());
-    // An uncertain prune faults the store; reopening shows what it removed.
     if (!store.reopen()) throw new Error('The vault store is unavailable.');
     view = replayVaultStore(store, header.vaultId);
   } catch {

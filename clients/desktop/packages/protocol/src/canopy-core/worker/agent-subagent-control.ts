@@ -9,14 +9,6 @@ import {
   CanopyKeyedRetryDirectiveSchema,
 } from '../errors';
 
-/*
- * `worker.agent.subagent.interrupt` (CAN-9909): interrupt a provider-native
- * subagent (Claude Code Task agent or Codex native subagent) on the worker
- * plane. Granted exclusively to the launching desktop's proven peer
- * (`worker.agent.interact`), lease-bound, and never to windows, CLI, or token
- * clients.
- */
-
 export const WORKER_AGENT_SUBAGENT_CONTROL_GRANTS = {
   interact: 'worker.agent.interact',
 } as const;

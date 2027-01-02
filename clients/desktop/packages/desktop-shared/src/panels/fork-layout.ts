@@ -7,15 +7,12 @@ import {
   type SerializedPoppedPanelWindow,
 } from '@canopy/protocol/panels';
 
-/** Destination tab data keyed by the source chat-store tab id. */
 export interface ForkedPanelTabBinding {
   readonly destinationTabId: string;
-  /** Present for file tabs, including files outside the source worktree. */
   readonly destinationFilePath?: string;
 }
 
 export interface ForkPanelLayoutOptions {
-  /** Supplies collision-free ids for copied auxiliary panel windows. */
   readonly nextAuxWindowId?: (sourceWindowId: string) => string;
 }
 
@@ -54,22 +51,12 @@ function remapPanel(
     };
   }
 
-  // Browser sessions are persisted per worktree, so copying their panel
-  // binding would point the destination at a session that only exists in the
-  // source worktree.
   if (panel.kind === 'browser') return null;
 
-  // A pipeline run belongs to the worktree that executed it; a fork starts
-  // with no runs, so carrying the tab would show another worktree's run.
   if (panel.kind === 'pipeline-execution') return null;
 
-  // A subagent chat binds a root chat and subagent from the source worktree;
-  // the destination has neither binding. The unbound Subagents singleton
-  // remains portable like File Explorer.
   if (panel.kind === 'subagent-chat') return null;
 
-  // Tracked plans are worktree-local and a fork does not copy them, so a plan
-  // panel would bind the destination to a plan it does not have.
   if (panel.kind === 'plan' || panel.kind === 'plan-diagram') return null;
 
   return structuredClone(panel);
@@ -126,7 +113,6 @@ function remapPoppedOut(
 ): SerializedPoppedPanelWindow[] {
   return poppedOut.flatMap((entry) => {
     const grid = remapGrid(entry.grid, tabBindings);
-    // Restoring a window left without panels would open an empty OS window.
     if (!nodeHasPanels(grid.root)) return [];
     return [
       {
@@ -138,16 +124,6 @@ function remapPoppedOut(
   });
 }
 
-/**
- * Copies a persisted panel layout while rebinding chat/file panels to the
- * freshly forked destination tabs. Grid topology, group ids/sizes, group tab
- * order, active selections, collapse/maximize state, and MRU order are kept.
- * Bound panels whose source tab is no longer live are omitted, as are Browser,
- * plan, and subagent-chat panels (their bindings stay with the source
- * worktree). The unbound Subagents panel carries over.
- * A popped-out window left without panels is omitted too, and `poppedOut` is
- * dropped when no window remains.
- */
 export function forkPanelLayoutForTabs(
   source: unknown,
   tabBindings: ReadonlyMap<string, ForkedPanelTabBinding>,

@@ -16,7 +16,6 @@ function basename(path: string): string {
   return segments[segments.length - 1] ?? path;
 }
 
-/** Short user-facing label: the file name, or the URL without its scheme. */
 export function startPageLabel(startPage: ProjectStartPage): string {
   if (startPage.kind === 'file') return basename(startPage.path);
   try {
@@ -50,11 +49,6 @@ export function startPagesEqual(
   );
 }
 
-/**
- * Pick the file root a stored start page is relative to. Single-repo and
- * cowork values omit `repoId`, so the first root is theirs; multi-repo values
- * without one fall back to the workspace root.
- */
 function rootForStartPage(
   startPage: Extract<ProjectStartPage, { kind: 'file' }>,
   roots: readonly FileTreeRoot[],
@@ -70,7 +64,6 @@ function rootForStartPage(
   );
 }
 
-/** Absolute path of a file start page inside the worktree, or null. */
 export function resolveStartPageAbsolutePath(
   startPage: ProjectStartPage,
   roots: readonly FileTreeRoot[],
@@ -82,10 +75,6 @@ export function resolveStartPageAbsolutePath(
   return joined && pathInsideRoot(joined, root.absolutePath) ? joined : null;
 }
 
-/**
- * Convert an absolute path under one of the worktree's file roots into a
- * portable start page. Single-repo and cowork projects omit `repoId`.
- */
 export function startPageFromAbsolutePath(
   absolutePath: string,
   roots: readonly FileTreeRoot[],
@@ -107,7 +96,6 @@ export function startPageFromAbsolutePath(
     : { kind: 'file', path: relative };
 }
 
-/** Absolute path for a `file:` URL, or null for any other scheme. */
 export function fileUrlToAbsolutePath(url: string): string | null {
   let parsed: URL;
   try {
@@ -117,11 +105,9 @@ export function fileUrlToAbsolutePath(url: string): string | null {
   }
   if (parsed.protocol !== 'file:') return null;
   const pathname = decodeURIComponent(parsed.pathname);
-  // `file:///C:/x` parses to `/C:/x` on Windows paths.
   return /^\/[a-z]:\//i.test(pathname) ? pathname.slice(1) : pathname;
 }
 
-/** Convert a browser tab URL into a supported portable start page. */
 export function startPageFromBrowserUrl(
   url: string,
   roots: readonly FileTreeRoot[],

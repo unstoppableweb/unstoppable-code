@@ -9,10 +9,10 @@ import {
   type WorkerCardData,
   type WorkerExitedEvent,
   type WorkerStartedEvent,
+  type WorkerStatus,
   type WorkerUpdatedEvent,
 } from '@canopy/desktop-shared/types';
 import type { HelperUsage } from '@canopy/execution-engine/lib/helper-usage';
-import type { ClaudeWorkerRunResult } from '@canopy/desktop-shared/node/claude/claude-worker/claude-worker-session-service';
 import {
   CORE_AGENT_CLAUDE_WORKER_MAX_STARTUP_TIMEOUT_MS,
   CORE_AGENT_CLAUDE_WORKER_MAX_TIMEOUT_MS,
@@ -29,16 +29,6 @@ import {
 } from './daemon-claude-worker-runner-route';
 import { isDaemonOwnerUnavailable } from './electron-daemon-owner';
 import { acquireDaemonClaudeWorkerSlot } from '../lib/claude-worker-slots';
-
-/*
- * Desktop IPC bridge and eligible caller execution helper for the daemon Claude
- * worker runner (CAN-9909 B4 Batch 2).
- *
- * Bridges `core.agent.claudeWorker.{list,cancel,retry,events}` to Electron's
- * `workers:{list,cancel,retry}` invoke handlers and `workers:{started,updated,
- * exited}` push events to both `mainWindow` and `appAdvisorWindow` without
- * modifying any Remote Control files.
- */
 
 const DEFAULT_PROJECT_ID = 'claude-worker';
 const POLL_WAIT_MS = 30_000;
@@ -60,31 +50,23 @@ export type WorkerPushSender = (
   payload: WorkerPushPayload,
 ) => void;
 
-export interface LocalWorkerServicePort {
-  listWorkers(): WorkerCardData[];
-  cancel(workerId: string): Promise<void>;
-  retry(workerId: string): Promise<void>;
+export interface ClaudeWorkerRunResult<T> {
+  workerId: string;
+  result: T | string | null;
+  finalText: string;
+  usage: HelperUsage;
+  transcriptJsonl: string;
+  status: WorkerStatus;
+  error?: string;
 }
 
 export interface DaemonWorkersIpcBridge {
   setSender(sender: WorkerPushSender): void;
   ensureEventsSubscribed(): void;
-  forwardLocalEvent(
-    channel: WorkerPushChannel,
-    payload: WorkerPushPayload,
-  ): void;
   listWorkers(): Promise<WorkerCardData[]>;
   cancelWorker(workerId: string): Promise<void>;
   retryWorker(workerId: string): Promise<void>;
   dispose(): void;
-}
-
-export interface DaemonWorkersIpcBridgeOptions {
-  readonly route?: DaemonClaudeWorkerRunnerRoute;
-  readonly send?: WorkerPushSender;
-  readonly local?: LocalWorkerServicePort;
-  readonly reconnectBaseDelayMs?: number;
-  readonly maxReconnectDelayMs?: number;
 }
 
 function buildDefaultLinkTarget(
@@ -101,7 +83,7 @@ function buildDefaultLinkTarget(
   };
 }
 
-export function snapshotToWorkerCardData(
+function snapshotToWorkerCardData(
   snapshot: CoreAgentClaudeWorkerSnapshot,
 ): WorkerCardData {
   const projectId = snapshot.projectId ?? DEFAULT_PROJECT_ID;
@@ -112,9 +94,6 @@ export function snapshotToWorkerCardData(
     kind: snapshot.kind,
     label: snapshot.label,
     status: snapshot.status,
-    // Daemon worker PTYs live on the runner's private terminal supervisor,
-    // which Electron's terminal attach cannot reach; never hand the pane an
-    // unattachable id.
     terminalId: '',
     liveOutput: false,
     startedAt: snapshot.startedAt,
@@ -124,14 +103,11 @@ export function snapshotToWorkerCardData(
     }),
     ...(snapshot.chatId !== undefined && { chatId: snapshot.chatId }),
     linkTarget: buildDefaultLinkTarget(projectId, worktreeId, chatId),
-    // CAN-9909: a queued or running daemon worker restarts in place through
-    // core.agent.claudeWorker.retry `inPlace` (same ids, caller kept); a
-    // settled one is never relaunched from a card.
     restartable: !isWorkerSnapshotSettled(snapshot),
   };
 }
 
-export function patchToWorkerCardPatch(
+function patchToWorkerCardPatch(
   patch: CoreAgentClaudeWorkerPatch,
 ): Partial<WorkerCardData> {
   const cardPatch: Partial<WorkerCardData> = {};
@@ -164,11 +140,7 @@ function isWorkerSnapshotSettled(
 
 function isErrorKind(
   error: unknown,
-  kind:
-    | 'not_found'
-    | 'unavailable'
-    | 'capability_unavailable'
-    | 'failed_precondition',
+  kind: 'not_found' | 'unavailable' | 'failed_precondition',
 ): boolean {
   if (error instanceof CanopyOperationError) {
     return error.payload.kind === kind;
@@ -177,16 +149,6 @@ function isErrorKind(
     return error.payload.kind === kind;
   }
   return false;
-}
-
-function isTransientDaemonUnavailable(error: unknown): boolean {
-  // A daemon without the Batch 2 list capability (older daemon) must not hide
-  // the healthy local workers either.
-  return (
-    isDaemonOwnerUnavailable(error) ||
-    isErrorKind(error, 'unavailable') ||
-    isErrorKind(error, 'capability_unavailable')
-  );
 }
 
 function assertValidWorkerId(workerId: string): string {
@@ -208,20 +170,16 @@ export function setActiveDaemonWorkersIpcBridge(
   activeBridge = bridge;
 }
 
-export function createDaemonWorkersIpcBridge(
-  options: DaemonWorkersIpcBridgeOptions,
-): DaemonWorkersIpcBridge {
-  const route = options.route ?? getDaemonClaudeWorkerRunner();
-  const baseDelayMs =
-    options.reconnectBaseDelayMs ?? INITIAL_RECONNECT_DELAY_MS;
-  const maxDelayMs = options.maxReconnectDelayMs ?? MAX_RECONNECT_DELAY_MS;
+export function createDaemonWorkersIpcBridge(): DaemonWorkersIpcBridge {
+  const route = getDaemonClaudeWorkerRunner();
 
   let disposed = false;
   let connecting = false;
-  let sender: WorkerPushSender | undefined = options.send;
+  let sender: WorkerPushSender | undefined;
   let activeStream: { close(): void } | null = null;
   let reconnectTimer: ReturnType<typeof setTimeout> | undefined;
   let reconnectAttempt = 0;
+  let disconnected = false;
   let streamGeneration = 0;
 
   const clearReconnectTimer = (): void => {
@@ -231,12 +189,7 @@ export function createDaemonWorkersIpcBridge(
     }
   };
 
-  // Daemon worker ids the renderer currently shows (from events/snapshots),
-  // and the ids that exited while a reconcile snapshot was in flight.
   const knownDaemonWorkers = new Set<string>();
-  // Live events that arrived while a reconcile snapshot was in flight (they
-  // are newer than it). `started`/`exited` win outright; `updated` patches are
-  // merged into the snapshot card when the renderer has no card yet.
   let touchedDuringReconcile: Map<string, ReconcileTouch> | null = null;
 
   const forwardEvent = (item: CoreAgentClaudeWorkerEventsItem): void => {
@@ -286,15 +239,9 @@ export function createDaemonWorkersIpcBridge(
     });
   };
 
-  /**
-   * After every stream (re)open, reconcile the visible daemon cards with a
-   * fresh snapshot: events emitted before the subscription (initial connect)
-   * or during a disconnect gap would otherwise leave cards missing or stale.
-   */
   const reconcileAfterOpen = async (generation: number): Promise<void> => {
     const touched = new Map<string, ReconcileTouch>();
     touchedDuringReconcile = touched;
-    // Cards the renderer had before this snapshot (events may add more).
     const knownBefore = new Set(knownDaemonWorkers);
     let snapshot: CoreAgentClaudeWorkerSnapshot[];
     try {
@@ -304,15 +251,11 @@ export function createDaemonWorkersIpcBridge(
     } finally {
       if (touchedDuringReconcile === touched) touchedDuringReconcile = null;
     }
-    // A newer stream opened while this snapshot was in flight: its own
-    // reconcile is authoritative, and this older snapshot could resurrect a
-    // worker that has since finished.
     if (disposed || !sender || generation !== streamGeneration) return;
     const listed = new Set<string>();
     for (const worker of snapshot) {
       listed.add(worker.workerId);
       const touch = touched.get(worker.workerId);
-      // A live started/exited beat this snapshot: it is authoritative.
       if (touch?.kind === 'lifecycle') continue;
       if (isWorkerSnapshotSettled(worker)) {
         if (knownDaemonWorkers.delete(worker.workerId)) {
@@ -324,10 +267,7 @@ export function createDaemonWorkersIpcBridge(
         continue;
       }
       if (touch?.kind === 'updated') {
-        // The renderer already shows it and got the newer patch: keep it.
         if (knownBefore.has(worker.workerId)) continue;
-        // Missed during the gap: show it, with the newer patch applied (the
-        // renderer dropped that patch for an unknown card).
         knownDaemonWorkers.add(worker.workerId);
         sender(IPC_CHANNELS.workerStarted, {
           worker: {
@@ -344,9 +284,7 @@ export function createDaemonWorkersIpcBridge(
       });
     }
     for (const workerId of [...knownDaemonWorkers]) {
-      // Admitted after the snapshot was taken (its live event won).
       if (listed.has(workerId) || touched.has(workerId)) continue;
-      // Evicted from the daemon's retained set while we were disconnected.
       knownDaemonWorkers.delete(workerId);
       sender(IPC_CHANNELS.workerExited, { workerId, status: 'interrupted' });
     }
@@ -356,8 +294,8 @@ export function createDaemonWorkersIpcBridge(
     if (disposed || activeStream !== null || connecting) return;
     if (reconnectTimer !== undefined) return;
     const delay = Math.min(
-      maxDelayMs,
-      baseDelayMs * Math.pow(2, Math.min(reconnectAttempt, 6)),
+      MAX_RECONNECT_DELAY_MS,
+      INITIAL_RECONNECT_DELAY_MS * Math.pow(2, Math.min(reconnectAttempt, 6)),
     );
     reconnectAttempt += 1;
     reconnectTimer = setTimeout(() => {
@@ -371,6 +309,7 @@ export function createDaemonWorkersIpcBridge(
     if (disposed || activeStream !== null || connecting) return;
     connecting = true;
     clearReconnectTimer();
+    disconnected = false;
     let shouldReconnect = false;
     try {
       let endedDuringOpen = false;
@@ -384,6 +323,7 @@ export function createDaemonWorkersIpcBridge(
             endedDuringOpen = true;
             if (activeStream !== null && activeStream === handle) {
               activeStream = null;
+              disconnected = true;
               scheduleReconnect();
             }
           },
@@ -398,7 +338,9 @@ export function createDaemonWorkersIpcBridge(
       reconnectAttempt = 0;
       streamGeneration += 1;
       void reconcileAfterOpen(streamGeneration);
-    } catch {
+    } catch (error) {
+      disconnected =
+        isDaemonOwnerUnavailable(error) || isErrorKind(error, 'unavailable');
       shouldReconnect = !disposed;
     } finally {
       connecting = false;
@@ -409,15 +351,14 @@ export function createDaemonWorkersIpcBridge(
   };
 
   const ensureEventsSubscribed = (): void => {
-    if (disposed || activeStream !== null || connecting) return;
+    if (
+      disposed ||
+      activeStream !== null ||
+      connecting ||
+      (reconnectTimer !== undefined && !disconnected)
+    )
+      return;
     void openStream();
-  };
-
-  const localHasWorker = (workerId: string): boolean => {
-    if (!options.local) return false;
-    return options.local
-      .listWorkers()
-      .some((card) => card.workerId === workerId);
   };
 
   return {
@@ -427,42 +368,15 @@ export function createDaemonWorkersIpcBridge(
 
     ensureEventsSubscribed,
 
-    forwardLocalEvent(
-      channel: WorkerPushChannel,
-      payload: WorkerPushPayload,
-    ): void {
-      if (disposed || !sender) return;
-      sender(channel, payload);
-    },
-
     async listWorkers(): Promise<WorkerCardData[]> {
       ensureEventsSubscribed();
-      const cardsById = new Map<string, WorkerCardData>();
-      if (options.local) {
-        for (const card of options.local.listWorkers()) {
-          cardsById.set(card.workerId, card);
-        }
-      }
-      try {
-        const result = await route.list({ includeSettled: false });
-        for (const snapshot of result.workers) {
-          knownDaemonWorkers.add(snapshot.workerId);
-          cardsById.set(snapshot.workerId, snapshotToWorkerCardData(snapshot));
-        }
-      } catch (error) {
-        if (!isTransientDaemonUnavailable(error)) {
-          throw error;
-        }
-      }
-      return Array.from(cardsById.values());
+      const { workers } = await route.list({ includeSettled: false });
+      for (const { workerId } of workers) knownDaemonWorkers.add(workerId);
+      return workers.map(snapshotToWorkerCardData);
     },
 
     async cancelWorker(workerId: string): Promise<void> {
       const id = assertValidWorkerId(workerId);
-      if (localHasWorker(id) && options.local) {
-        await options.local.cancel(id);
-        return;
-      }
       try {
         await route.cancel({ workerId: id });
       } catch (error) {
@@ -475,15 +389,6 @@ export function createDaemonWorkersIpcBridge(
 
     async retryWorker(workerId: string): Promise<void> {
       const id = assertValidWorkerId(workerId);
-      if (localHasWorker(id) && options.local) {
-        await options.local.retry(id);
-        return;
-      }
-      // CAN-9909: the daemon restarts a live worker in place (same workerId
-      // and workerRunId, the awaiting caller kept). `inPlace` never relaunches
-      // a settled (possibly host-cancelled) worker, which matters because
-      // workers:retry is tunneled to paired desktops: like the legacy service
-      // for settled or unknown workers, those stay a no-op.
       try {
         await route.retry({ workerId: id, inPlace: true });
       } catch (error) {
@@ -626,16 +531,8 @@ function isSettledResult(
 
 export async function runDaemonClaudeWorker<T>(
   request: DaemonClaudeWorkerExecutionRequest<T>,
-  options: {
-    readonly route?: DaemonClaudeWorkerRunnerRoute;
-    readonly pollWaitMs?: number;
-    /** Tests only: bound/retry of the post-return settlement hold. */
-    readonly settleHoldMs?: number;
-    readonly settleRetryMs?: number;
-  } = {},
 ): Promise<ClaudeWorkerRunResult<T>> {
-  const route = options.route ?? getDaemonClaudeWorkerRunner();
-  const pollWaitMs = options.pollWaitMs ?? POLL_WAIT_MS;
+  const route = getDaemonClaudeWorkerRunner();
   activeBridge?.ensureEventsSubscribed();
 
   const scope = buildPortableScope(request);
@@ -701,16 +598,12 @@ export async function runDaemonClaudeWorker<T>(
       }),
   };
 
-  // One shared worker budget with the retained Electron queue. The slot is
-  // held until the daemon confirms the worker settled (or was never
-  // admitted), not merely until this call returns or throws.
   const releaseSlot = await acquireDaemonClaudeWorkerSlot(request.signal);
   const tracker: DaemonRunTracker = { workerRunId: undefined, settled: false };
   try {
     return await runAdmittedDaemonClaudeWorker(
       request,
       route,
-      pollWaitMs,
       stageParams,
       tracker,
     );
@@ -718,12 +611,9 @@ export async function runDaemonClaudeWorker<T>(
     if (tracker.settled || tracker.workerRunId === undefined) {
       releaseSlot();
     } else {
-      void holdUntilDaemonWorkerSettled(
-        route,
-        tracker.workerRunId,
-        options.settleHoldMs ?? DEFAULT_SETTLE_HOLD_MS,
-        options.settleRetryMs ?? SETTLE_RETRY_MS,
-      ).finally(releaseSlot);
+      void holdUntilDaemonWorkerSettled(route, tracker.workerRunId).finally(
+        releaseSlot,
+      );
     }
   }
 }
@@ -733,24 +623,17 @@ interface DaemonRunTracker {
   settled: boolean;
 }
 
-/** Longest a worker can stay unsettled: run + startup budgets plus slack. */
 const DEFAULT_SETTLE_HOLD_MS =
   CORE_AGENT_CLAUDE_WORKER_MAX_TIMEOUT_MS +
   CORE_AGENT_CLAUDE_WORKER_MAX_STARTUP_TIMEOUT_MS +
   60_000;
 const SETTLE_RETRY_MS = 1_000;
 
-/**
- * Resolves once the daemon reports the run settled, or that it does not know
- * the run (never admitted / revoked), or after `maxHoldMs`.
- */
 async function holdUntilDaemonWorkerSettled(
   route: DaemonClaudeWorkerRunnerRoute,
   workerRunId: string,
-  maxHoldMs: number,
-  retryMs: number,
 ): Promise<void> {
-  const deadline = Date.now() + maxHoldMs;
+  const deadline = Date.now() + DEFAULT_SETTLE_HOLD_MS;
   while (Date.now() < deadline) {
     try {
       const current = await route.result({
@@ -763,7 +646,7 @@ async function holdUntilDaemonWorkerSettled(
       if (isErrorKind(error, 'not_found')) return;
     }
     await new Promise<void>((resolveRetry) => {
-      const timer = setTimeout(resolveRetry, retryMs);
+      const timer = setTimeout(resolveRetry, SETTLE_RETRY_MS);
       timer.unref?.();
     });
   }
@@ -772,7 +655,6 @@ async function holdUntilDaemonWorkerSettled(
 async function runAdmittedDaemonClaudeWorker<T>(
   request: DaemonClaudeWorkerExecutionRequest<T>,
   route: DaemonClaudeWorkerRunnerRoute,
-  pollWaitMs: number,
   stageParams: CoreAgentClaudeWorkerStageParams,
   tracker: DaemonRunTracker,
 ): Promise<ClaudeWorkerRunResult<T>> {
@@ -782,10 +664,6 @@ async function runAdmittedDaemonClaudeWorker<T>(
   });
   tracker.workerRunId = workerRunId;
 
-  // Install the cancel path BEFORE admission: if Stop lands while
-  // worker.agent.claudeWorker.run is in flight the reply is abandoned, so the
-  // staged workerRunId is the only handle. Cancelling by it either cancels the
-  // admitted worker or revokes the unadmitted staged run on the daemon.
   const admission: { workerId?: string } = {};
   let cancelRequested = false;
   const sendCancel = (): Promise<void> =>
@@ -826,8 +704,6 @@ async function runAdmittedDaemonClaudeWorker<T>(
     ));
   } catch (error) {
     if (request.signal?.aborted) {
-      // Reconcile an ambiguously admitted run: the cancel above may have
-      // raced the admission, so cancel again by run id after the reply died.
       await sendCancel();
     }
     request.signal?.removeEventListener('abort', triggerCancel);
@@ -835,7 +711,6 @@ async function runAdmittedDaemonClaudeWorker<T>(
   }
   admission.workerId = workerId;
   if (cancelRequested) {
-    // Abort fired during admission; make sure the admitted worker stops.
     await sendCancel();
   }
   request.onCreated?.(workerId);
@@ -848,13 +723,8 @@ async function runAdmittedDaemonClaudeWorker<T>(
       const current = await route.result({
         scope: {},
         workerRunId,
-        waitMs: request.signal?.aborted
-          ? Math.min(pollWaitMs, 1_000)
-          : pollWaitMs,
+        waitMs: request.signal?.aborted ? 1_000 : POLL_WAIT_MS,
       });
-      // Daemon runs expose no resumable Claude SDK session id, so results
-      // never claim a started session or pass the run id off as one (a
-      // transient retry must not `--resume` it; audit rows must not record it).
       if (isSettledResult(current)) {
         tracker.settled = true;
         if (current.status === 'success') {
@@ -872,12 +742,9 @@ async function runAdmittedDaemonClaudeWorker<T>(
           }
           return {
             workerId: current.workerId,
-            sessionId: '',
-            sessionStarted: false,
             result: typedValue,
             finalText: current.finalText,
             usage: mapUsage(current.usage),
-            transcript: [],
             transcriptJsonl: current.transcriptJsonl ?? '',
             status: 'success',
           };
@@ -885,28 +752,21 @@ async function runAdmittedDaemonClaudeWorker<T>(
         if (current.status === 'cancelled') {
           return {
             workerId: current.workerId,
-            sessionId: '',
-            sessionStarted: false,
             result: null,
             finalText: current.finalText,
             usage: mapUsage(current.usage),
-            transcript: [],
             transcriptJsonl: current.transcriptJsonl ?? '',
             status: 'cancelled',
           };
         }
         return {
           workerId: current.workerId,
-          sessionId: '',
-          sessionStarted: false,
           result: null,
           finalText: current.finalText,
           usage: mapUsage(current.usage),
-          transcript: [],
           transcriptJsonl: current.transcriptJsonl ?? '',
           status: current.status,
           error: current.reason,
-          invalidOutput: current.reason === 'invalid_output',
         };
       }
       if (request.signal?.aborted) {
@@ -914,12 +774,9 @@ async function runAdmittedDaemonClaudeWorker<T>(
         if (postAbortPolls >= 2) {
           return {
             workerId,
-            sessionId: '',
-            sessionStarted: false,
             result: null,
             finalText: '',
             usage: {},
-            transcript: [],
             transcriptJsonl: '',
             status: 'cancelled',
           };

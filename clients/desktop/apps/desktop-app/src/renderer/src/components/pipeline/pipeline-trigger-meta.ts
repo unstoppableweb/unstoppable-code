@@ -8,11 +8,6 @@ export interface TriggerMeta {
   badgeClass: string;
 }
 
-/**
- * Display metadata for each pipeline trigger type. The order in
- * {@link TRIGGER_TYPES} is the canonical order used to render the trigger
- * filter dropdown.
- */
 export const TRIGGER_META: Record<PipelineTriggerType, TriggerMeta> = {
   dispatch: {
     label: PIPELINE_TRIGGER_LABELS.dispatch,
@@ -36,7 +31,6 @@ export const TRIGGER_META: Record<PipelineTriggerType, TriggerMeta> = {
   },
 };
 
-/** Desktop's pipeline list can hold `workflow` pipelines, so it filters on every trigger. */
 export const TRIGGER_TYPES: readonly PipelineTriggerType[] =
   API_PIPELINE_TRIGGER_TYPES;
 

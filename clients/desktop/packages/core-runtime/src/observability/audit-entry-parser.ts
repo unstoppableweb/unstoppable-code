@@ -25,11 +25,6 @@ import {
 
 type AgentObservedCostReason = AgentObservedCost['reason'];
 
-/**
- * Every observed-cost reason, mapped to itself. The exhaustive `Record` makes a
- * new reason a compile error here instead of a persisted cost that silently
- * disappears on reload.
- */
 const OBSERVED_COST_REASON_VALUES: Record<
   AgentObservedCostReason,
   AgentObservedCostReason
@@ -45,7 +40,6 @@ const OBSERVED_COST_REASON_VALUES: Record<
   invalid_pricing_payload: 'invalid_pricing_payload',
 };
 
-/** A `Map` so inherited `Object.prototype` keys never parse as reasons. */
 const OBSERVED_COST_REASON_LOOKUP: ReadonlyMap<
   string,
   AgentObservedCostReason
@@ -57,11 +51,6 @@ type AuditModelSource = NonNullable<AgentAuditEntry['modelSource']>;
 type AuditExecutionHarness = NonNullable<AgentAuditEntry['executionHarness']>;
 type AuditChatMode = NonNullable<AgentAuditEntry['chatMode']>;
 
-/*
- * Persisted enum fields, each mapped to itself. The exhaustive `Record`s make a
- * new value a compile error here instead of a field that silently disappears
- * when the row is read back from disk.
- */
 const MODEL_SOURCE_VALUES: Record<AuditModelSource, AuditModelSource> = {
   'claude-managed': 'claude-managed',
   'codex-managed': 'codex-managed',
@@ -94,7 +83,6 @@ function enumLookup<T extends string>(
   return new Map(Object.values<T>(values).map((value) => [value, value]));
 }
 
-/** `Map`s so inherited `Object.prototype` keys never parse as values. */
 const MODEL_SOURCE_LOOKUP = enumLookup(MODEL_SOURCE_VALUES);
 const EXECUTION_HARNESS_LOOKUP = enumLookup(EXECUTION_HARNESS_VALUES);
 const CHAT_MODE_LOOKUP = enumLookup(CHAT_MODE_VALUES);
@@ -106,7 +94,6 @@ function lookupEnum<T extends string>(
   return typeof value === 'string' ? lookup.get(value) : undefined;
 }
 
-/** The persisted fields only `{ complete: true }` keeps. */
 function readPersistedRowFields(
   value: Record<string, unknown>,
   entry: AgentAuditEntry,
@@ -468,7 +455,6 @@ function parseTokenTotals(
   };
 }
 
-/** Longer breakdowns are cut here; providers report about a dozen. */
 const MAX_CONTEXT_CATEGORIES = 24;
 
 function parseContextCategories(value: unknown): AgentAuditContextCategory[] {
@@ -630,7 +616,6 @@ function parseModelUsage(value: unknown): AgentAuditModelUsage[] {
   return rows;
 }
 
-/** At most this many accounts per entry; see `account-proxy-usage.ts`. */
 const MAX_PARSED_ACCOUNT_PROXY_ACCOUNTS = 16;
 
 function parseAccountProxyUsage(
@@ -703,13 +688,6 @@ function parseDelegationLineage(
 }
 
 export interface NormalizeAuditEntryOptions {
-  /**
-   * Keep every persisted field this parser otherwise leaves out: Copilot
-   * rows, `modelSource`, `executionHarness`, `chatMode`, `autonomous` and a
-   * saved `contextWorkspaceId` (CAN-9913, the daemon audit list and overview).
-   * Off by default, so readers that checkpoint what they parsed (the cost
-   * index) keep the rows and fields their cursors already cover.
-   */
   readonly complete?: boolean;
 }
 
@@ -978,7 +956,6 @@ export function normalizeAuditEntry(
     entry.costDerivation = costDerivation;
   }
   const modelUsage = parseModelUsage(value.modelUsage);
-  // An empty array is authoritative zero usage; a list of only invalid rows is not.
   if (
     modelUsage.length > 0 ||
     (Array.isArray(value.modelUsage) && value.modelUsage.length === 0)

@@ -19,11 +19,6 @@ import type {
 } from './fact-corpus-filters';
 import type { EntityGraphLiveness } from './graph-helpers';
 
-/**
- * The Memory views' controls as plain display parts, so each view and its
- * loading skeleton draw the same ones. State and requests stay in the views.
- */
-
 const FACT_CORPUS_MODES: ReadonlyArray<{
   readonly key: FactCorpusMode;
   readonly label: string;
@@ -45,7 +40,6 @@ const FACT_LIVENESS_OPTIONS: readonly SettingsSelectOption<LivenessFilter>[] = [
   { value: 'all', label: 'All' },
 ];
 
-/** Facts: search the corpus or preview retrieval. */
 export function FactCorpusModeSwitch({
   mode,
   onChange,
@@ -83,7 +77,6 @@ export interface FactCorpusSearchCardProps {
   readonly onToChange: (value: string) => void;
 }
 
-/** The corpus search box and its filters. */
 export function FactCorpusSearchCard({
   query,
   evidenceType,
@@ -151,25 +144,8 @@ export function FactCorpusSearchCard({
   );
 }
 
-// The graph area fills the space below the page header instead of a fixed
-// 650px band; the floor keeps it usable in short windows. Shared by the graph
-// section, the facts sidebar, and the loading/empty placeholders so the layout
-// doesn't jump between states.
-//
-// `AppSidebarShell` makes its right-hand scrollport a size query container, so
-// `cqh` measures the ACTUAL content region after the optional trial banner and
-// mobile fallback header have taken their space. Viewport units are wrong here:
-// the graph no longer lives directly in the viewport, and using `dvh` can make
-// it overflow the inner scrollport or reserve space for chrome that is not in
-// that region. The offset accounts for this page's own heading, tabs, gaps, and
-// vertical gutters; the floor keeps the canvas usable in a short window.
 export const GRAPH_AREA_HEIGHT = 'h-[max(560px,calc(100cqh-9rem))]';
 
-/**
- * The graph area while its first graph loads. A spinner, not a skeleton: the
- * graph is drawn on a canvas, so there is nothing to measure. `delayMs={0}`
- * shows it at once, inside a skeleton already on screen.
- */
 export function GraphAreaLoading({
   delayMs,
 }: {
@@ -204,7 +180,6 @@ export interface EntityGraphFilterCardProps {
   readonly onToChange: (value: string) => void;
 }
 
-/** The graph's entity-name filter and its fact filters. */
 export function EntityGraphFilterCard({
   query,
   liveness,
@@ -268,11 +243,9 @@ export interface GraphRetrievalCardProps {
   readonly loading: boolean;
   readonly onQueryChange: (value: string) => void;
   readonly onSubmit: (event: FormEvent<HTMLFormElement>) => void;
-  /** The preview's error and result, under the explanation. */
   readonly children?: ReactNode;
 }
 
-/** The graph's retrieval probe: a query box and what a preview does. */
 export function GraphRetrievalCard({
   query,
   loading,

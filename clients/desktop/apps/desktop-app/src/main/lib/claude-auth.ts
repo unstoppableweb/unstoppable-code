@@ -1,6 +1,5 @@
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import type { AgentProviderAuthStatus } from '@canopy/desktop-shared/types';
 import {
   getBundledClaudeBinaryPath,
   getEnhancedEnv,
@@ -35,17 +34,6 @@ function readBoolean(
 ): boolean | null {
   const field = value[key];
   return typeof field === 'boolean' ? field : null;
-}
-
-function isMissingExecutableError(error: unknown): boolean {
-  if (!(error instanceof Error)) {
-    return false;
-  }
-  const code = 'code' in error ? error.code : null;
-  return (
-    (typeof code === 'string' && code === 'ENOENT') ||
-    error.message.includes('ENOENT')
-  );
 }
 
 function buildClaudeAuthDetail(
@@ -84,25 +72,4 @@ export async function readClaudeAuthInfo(
     accountLabel: email ?? readString(payload, 'orgName'),
     detail: buildClaudeAuthDetail(payload),
   };
-}
-
-export async function checkClaudeAuthStatus(): Promise<AgentProviderAuthStatus> {
-  try {
-    const info = await readClaudeAuthInfo();
-    return {
-      authenticated: info.authenticated,
-      accountLabel: info.accountLabel,
-      detail: info.detail,
-      error: info.authenticated ? null : 'Claude is not authenticated.',
-    };
-  } catch (error: unknown) {
-    return {
-      authenticated: false,
-      accountLabel: null,
-      detail: null,
-      error: isMissingExecutableError(error)
-        ? 'Claude CLI is not installed.'
-        : 'Claude is not authenticated.',
-    };
-  }
 }

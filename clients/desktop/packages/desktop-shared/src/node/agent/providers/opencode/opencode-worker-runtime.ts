@@ -37,12 +37,6 @@ export function getOpenCodeWorkerRuntime(): OpenCodeWorkerRuntime {
   return runtime;
 }
 
-/**
- * Opens the credential-bearing OpenCode execution runtime (inference lease,
- * environment, provider config) for a session or delegated turn. Refuses,
- * before anything is opened, unless the caller runs inside a worker turn or
- * subagent run (CAN-4120).
- */
 export async function openOpenCodeExecutionForWorkerRun(
   entry: OpenCodeWorkerRunEntry,
   input: OpenCodeExecutionRuntimeInput,
@@ -54,7 +48,6 @@ export async function openOpenCodeExecutionForWorkerRun(
   return host.connection.openExecutionRuntime(input);
 }
 
-/** The owner of the processes one managed runtime starts (CAN-4120 D7). */
 export function openCodeProcessOwner(
   executionKind: 'agent' | 'pipeline' | undefined,
 ): OpenCodeProcessOwner {
@@ -66,10 +59,6 @@ export function openCodeProcessOwner(
   };
 }
 
-/**
- * The only OpenCode process spawner on desktop: a turn's or subagent's
- * process starts only inside that run; then the provider process host.
- */
 export const spawnOpenCodeProcessForWorkerRun: ProviderProcessSpawner = (
   request,
 ) => {

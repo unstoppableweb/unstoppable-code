@@ -33,7 +33,6 @@ import {
   REPLAY_MASK_CLASS,
 } from '@canopy/ui-shared/lib/replay-privacy';
 
-/** One importable file from the host's file index, already ranked. */
 export interface ImportPlanFileRow {
   readonly key: string;
   readonly filename: string;
@@ -42,16 +41,13 @@ export interface ImportPlanFileRow {
   readonly repoName: string;
   readonly filenameMatchedIndices: readonly number[];
   readonly pathMatchedIndices: readonly number[];
-  /** Set when this file is already a tracked plan; the row opens it instead. */
   readonly trackedPlanId?: string;
 }
 
-/** A plan file an agent wrote in a chat, detected by the host. */
 export interface ImportPlanSuggestion {
   readonly id: string;
   readonly sourceRepoId: string;
   readonly sourceFilePath: string;
-  /** Title of the chat the file was detected in, when that chat still exists. */
   readonly chatTitle?: string;
   readonly trackedPlanId?: string;
 }
@@ -62,14 +58,11 @@ export type ImportPlanPickerItem =
 
 export type ImportPlanPickerGroup = 'suggestions' | 'files';
 
-/** An option row's layout, shared by the listbox options and their skeleton. */
 const OPTION_ROW_CLASS =
   'flex min-w-0 flex-1 items-center justify-between gap-3 px-6 py-2 text-left';
 
-/** A group's label above its options. */
 const GROUP_LABEL_CLASS = 'px-6 pb-1 pt-2 text-2xs font-medium fg-secondary';
 
-/** A file option's name, path and repository. */
 function FileOptionContent({
   file,
 }: {
@@ -112,38 +105,33 @@ function sampleFile(filename: string, relativePath: string): ImportPlanFileRow {
   };
 }
 
-/** Plain plan files the loading skeleton measures. */
 const SAMPLE_FILES: readonly ImportPlanFileRow[] = [
   sampleFile('plan.md', 'docs/plan.md'),
   sampleFile('roadmap.md', 'docs/roadmap.md'),
   sampleFile('notes.txt', 'notes.txt'),
 ];
 
+export interface ImportPlanFailure {
+  readonly action: 'import' | 'hide';
+  readonly details: string;
+  readonly recorded?: boolean;
+}
+
 export interface ImportPlanPickerProps {
-  /** Pending suggestions in display order, already filtered by `query`. */
   readonly suggestions: readonly ImportPlanSuggestion[];
-  /** Suggestions the user hid; listed collapsed at the end. */
   readonly hiddenSuggestions: readonly ImportPlanSuggestion[];
   readonly files: readonly ImportPlanFileRow[];
   readonly query: string;
   readonly onQueryChange: (query: string) => void;
-  /** The file list is loading; suggestions still render. */
   readonly loading: boolean;
-  /** Why the file list couldn't load. */
   readonly filesError?: string | null;
-  /** An import is running; every import path is inert until it settles. */
   readonly importing: boolean;
-  /**
-   * Why the last import failed, shown as the detail under a fixed message.
-   * `null` once a new import starts.
-   */
-  readonly importError?: string | null;
+  readonly failure?: ImportPlanFailure | null;
   readonly onImport: (item: ImportPlanPickerItem) => void;
   readonly onOpenTracked: (planId: string) => void;
   readonly onDismissSuggestion: (suggestion: ImportPlanSuggestion) => void;
   readonly onBrowse: () => void;
   readonly onClose: () => void;
-  /** Read the selected file for the preview; `null` when unavailable. */
   readonly loadPreview?: (item: ImportPlanPickerItem) => Promise<string | null>;
   readonly onSelectedGroupChange?: (
     group: ImportPlanPickerGroup | null,
@@ -151,8 +139,10 @@ export interface ImportPlanPickerProps {
 }
 
 const PREVIEW_DEBOUNCE_MS = 150;
-const IMPORT_ERROR = "Couldn't import the plan. Try again.";
-/** Both labels the primary takes, so it keeps one width as rows change. */
+const FAILURE_MESSAGES: Record<ImportPlanFailure['action'], string> = {
+  import: "Couldn't import the plan. Try again.",
+  hide: "Couldn't hide the plan. Try again.",
+};
 const PRIMARY_LABELS = ['Import plan', 'Open plan'] as const;
 const COPY_NOTICE =
   "Saves a copy. Later edits to the file don't update the plan.";
@@ -190,9 +180,6 @@ function dirName(path: string): string {
   return index > 0 ? path.slice(0, index) : '';
 }
 
-// TODO(CAN-759): replace with a typed error code on the file read. A plan file
-// deleted after the list loaded, one that cannot be read as text, or a cloud
-// saved copy that has expired is an expected outcome, not a defect.
 function isExpectedPreviewOutcome(error: unknown): boolean {
   return (
     error instanceof Error &&
@@ -207,12 +194,6 @@ type PreviewState =
   | { readonly key: string; readonly status: 'ready'; readonly title: string }
   | { readonly key: string; readonly status: 'unavailable' };
 
-/**
- * Read the selected row's file for its preview title. Debounced so arrowing
- * through the list reads only the row it stops on; a response for a row that
- * is no longer selected is dropped. The effect keys on the row, not the item
- * object rebuilt with each list, and reads the item through a ref.
- */
 function usePlanPreview(
   item: ImportPlanPickerItem | null,
   key: string | null,
@@ -245,7 +226,6 @@ function usePlanPreview(
           if (cancelled) return;
           setPreview({ key, status: 'unavailable' });
           if (isExpectedPreviewOutcome(error)) return;
-          // The row keeps its file name for a title, so nothing shows.
           recordSurfacedError({
             chokePoint: 'notice',
             identifier: 'import-plan-picker-preview',
@@ -261,10 +241,6 @@ function usePlanPreview(
   return preview;
 }
 
-/**
- * What importing the selected file gives: the plan title it will get (file
- * content, so replay-blocked), its path, the benefits, and the copy notice.
- */
 function PreviewPane({
   item,
   title,
@@ -287,12 +263,12 @@ function PreviewPane({
           {title !== undefined ? (
             <div
               data-testid="import-plan-preview-title"
-              className={`line-clamp-2 text-s font-semibold fg-primary ${REPLAY_BLOCK_CLASS}`}
+              className={`line-clamp-2 text-s font-medium fg-primary ${REPLAY_BLOCK_CLASS}`}
             >
               {title}
             </div>
           ) : (
-            <div className="truncate text-s font-semibold fg-primary">
+            <div className="truncate text-s font-medium fg-primary">
               {baseName(path)}
             </div>
           )}
@@ -308,7 +284,6 @@ function PreviewPane({
             <li key={benefit}>{benefit}</li>
           ))}
         </ul>
-        {/* Opening a tracked plan copies nothing. */}
         {itemTrackedPlanId(item) ? null : (
           <p
             data-testid="import-plan-copy-notice"
@@ -322,11 +297,6 @@ function PreviewPane({
   );
 }
 
-/**
- * The import-plan picker: suggestions agents wrote in chats first, then every
- * importable file, a preview of the selected one, and an explicit import
- * action. Hosts own the file index, the import, and the preview read.
- */
 export function ImportPlanPicker({
   suggestions,
   hiddenSuggestions,
@@ -336,7 +306,7 @@ export function ImportPlanPicker({
   loading,
   filesError,
   importing,
-  importError,
+  failure,
   onImport,
   onOpenTracked,
   onDismissSuggestion,
@@ -353,20 +323,15 @@ export function ImportPlanPicker({
 
   const items = useMemo<ImportPlanPickerItem[]>(
     () => [
-      ...suggestions.map(
-        (suggestion): ImportPlanPickerItem => ({
-          kind: 'suggestion',
-          suggestion,
-        }),
-      ),
+      ...suggestions.map((suggestion): ImportPlanPickerItem => ({
+        kind: 'suggestion',
+        suggestion,
+      })),
       ...files.map((file): ImportPlanPickerItem => ({ kind: 'file', file })),
     ],
     [files, suggestions],
   );
 
-  // Keep the user's selection while it is still listed; otherwise select the
-  // first row, which is the first suggestion or, without one, the first file.
-  // Suggestions that load after the files therefore take the selection.
   const selectedItem = useMemo(
     () =>
       items.find((item) => itemKey(item) === selectedKey) ?? items[0] ?? null,
@@ -392,10 +357,6 @@ export function ImportPlanPicker({
     inputRef.current?.focus();
   }, []);
 
-  // Browse… and a hidden suggestion's Import turn disabled while importing,
-  // which drops focus out of the dialog, so bring it back to the search box.
-  // The primary stays focused through its busy state; leave it there so a
-  // screen reader announces the import.
   useEffect(() => {
     const primary = primaryRef.current;
     if (importing && primary?.ownerDocument.activeElement !== primary) {
@@ -436,7 +397,6 @@ export function ImportPlanPicker({
     activeKey: selectedItemKey,
     onActiveKeyChange: setSelectedKey,
     onPick: (): void => runPrimary(selectedItem),
-    // The dialog stays open until a running import settles.
     onEscape: (): void => {
       if (!importing) onClose();
     },
@@ -445,7 +405,6 @@ export function ImportPlanPicker({
   const handlePickListKeys = usePickerSearchKeys(keyboard);
 
   function handleKeyDown(event: ReactKeyboardEvent<HTMLDivElement>): void {
-    // Composition owns Escape even if the outer dialog also listens for it.
     if (event.nativeEvent.isComposing) {
       if (event.key === 'Escape') event.stopPropagation();
       return;
@@ -468,11 +427,6 @@ export function ImportPlanPicker({
     const key = itemKey(item);
     const selected = key === selectedItemKey;
     return (
-      // Options stay out of the Tab order: the search box owns keyboard
-      // selection. While importing they are aria-disabled, not disabled, so a
-      // focused row keeps focus inside the dialog. The
-      // selected row is the combobox's active descendant, its keyboard focus,
-      // so it keeps DESIGN.md's focus highlight rather than a checkmark.
       <PickerOption
         role="option"
         active={selected}
@@ -545,14 +499,12 @@ export function ImportPlanPicker({
               </span>
             </p>
           </div>
-          {/* No Cancel: it would only repeat the close button and Escape. */}
           <div className="flex shrink-0 items-center gap-2">
             <Button
               variant="primary"
               size="compact"
               ref={primaryRef}
               data-testid="import-plan-primary"
-              // `loading` keeps focus on the button and its width steady.
               loading={importing}
               loadingLabel="Importing…"
               disabled={!selectedItem}
@@ -568,8 +520,6 @@ export function ImportPlanPicker({
         </div>
       }
     >
-      {/* The palette's own keys (arrows, Enter, Escape) are handled here, so
-          the field never clears on Escape and an IME composition keeps them. */}
       <div className="flex min-h-0 flex-1 flex-col" onKeyDown={handleKeyDown}>
         <Surface variant="section" boundary="bottom">
           <div className="px-6 py-3">
@@ -638,7 +588,6 @@ export function ImportPlanPicker({
                               <div className="mt-0.5 truncate text-xs fg-secondary">
                                 {directory}
                                 {directory && suggestion.chatTitle && ' · '}
-                                {/* Chat titles are user-authored. */}
                                 {suggestion.chatTitle && (
                                   <>
                                     from{' '}
@@ -774,12 +723,13 @@ export function ImportPlanPicker({
             />
           )}
         </Surface>
-        {importError != null && (
+        {failure != null && (
           <div className="shrink-0 px-6 py-3">
             <ErrorBanner
               errorSource="import-plan"
-              error={IMPORT_ERROR}
-              details={importError}
+              error={FAILURE_MESSAGES[failure.action]}
+              details={failure.details}
+              errorRecordingDisabled={failure.recorded === true}
               className=""
               testId="import-plan-error"
             />

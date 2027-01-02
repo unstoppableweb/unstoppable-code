@@ -20,29 +20,10 @@ import { allowsAutomaticCall } from '../local-only/policy';
 export type UsageLockProvider = 'claude' | 'codex';
 const PROVIDERS: readonly UsageLockProvider[] = ['claude', 'codex'];
 
-/** Cadence of checks while a provider stays limited. */
-export const USAGE_LOCK_CHECK_INTERVAL_MS = 5 * 60_000;
-/** How long a check's result answers every caller without another read. */
-export const USAGE_LOCK_RESULT_FRESH_MS = 5 * 60_000;
-/** Bound the native read even if its underlying transport stalls. */
 const CHECK_TIMEOUT_MS = 30_000;
-/** A waiter looks again this long after a check starts: it has settled. */
 const CHECK_SETTLE_MS = CHECK_TIMEOUT_MS + 5_000;
-/** Timers longer than this re-arm, so a weekly reset never overflows one. */
 const MAX_TIMER_MS = 60 * 60_000;
 
-/**
- * What one usage check found. `observed` is when the usage read behind it
- * started (rule 1); a joined read may have started before the check.
- * - `available`: the read shows allowance. It releases verified only through
- *   the latch's `reconciled` change, which the read itself makes when it
- *   passes the canonical recovery check; otherwise it counts as unverified.
- * - `limited`: the read shows a window still used up, with its reset if known.
- * - `unknown`: no usable reply (failed, timed out, stale). Retry in 5 minutes.
- * - `unverifiable`: this provider or route has no read that can clear the
- *   limit. Release unverified once the planned time is reached. Without
- *   `observed` it speaks from the check's start.
- */
 export type UsageLockProbeResult =
   | { kind: 'available'; observed: QuotaObservation }
   | { kind: 'limited'; observed: QuotaObservation; resetsAt?: number }
@@ -51,38 +32,21 @@ export type UsageLockProbeResult =
 
 export interface ProviderUsageLockState {
   provider: UsageLockProvider;
-  /** Limited, or past its reset and waiting for the check that releases it. */
   locked: boolean;
   resetsAt?: number;
   nextCheckAt?: number;
   checking: boolean;
   lastCheckedAt?: number;
-  /**
-   * While locked: when a waiter should look again, just after the next check
-   * settles. Waiters also wake on `provider-clear`.
-   */
   wakeBy?: number;
 }
 
-/** A reader's own freshness window (rule F). */
 export interface ReadThroughLockOptions {
-  /**
-   * The oldest read this caller accepts, from when the read started. Without
-   * it, any result the lock still reuses answers.
-   */
   maxAgeMs?: number;
 }
 
 export interface ProviderClearEvent {
   provider: UsageLockProvider;
   releasedAt: number;
-  /**
-   * True only when a usage read passed the canonical recovery check (every
-   * known window covered and available) and reconciled the latch. False when
-   * the lock released without one (an account switch, a provider or build
-   * with no trusted read, a partial read): a subscriber should let one waiting
-   * item try first.
-   */
   verified: boolean;
 }
 
@@ -90,15 +54,10 @@ interface SavedProviderLock {
   reachedAt: number;
   resetsAt?: number;
   nextCheckAt: number;
-  /** The native account the limit was seen on, when known. */
   account?: string;
 }
 type SavedLocks = Partial<Record<UsageLockProvider, SavedProviderLock>>;
 
-/**
- * The durable native-account record: the last account, its last change and
- * its last verified recovery (the latch's restart barriers).
- */
 interface KnownAccount {
   accountKey?: string;
   changedAt?: number;
@@ -113,12 +72,9 @@ export interface ProviderUsageLockDependencies {
     provider: UsageLockProvider,
     check: QuotaObservation,
   ) => Promise<UsageLockProbeResult>;
-  /** The native account the app now sees, when known. */
   currentAccount: (provider: UsageLockProvider) => string | undefined;
-  /** Whether a timer or restart check may make a network read. */
   allowsAutomaticRead: () => boolean;
   load: () => Promise<SavedLocks>;
-  /** The durable native-account record (preferences). */
   loadAccounts: () => Promise<KnownAccounts>;
   save: (locks: SavedLocks) => Promise<void>;
   log: (message: string, context?: unknown) => void;
@@ -156,8 +112,6 @@ function parseSaved(value: unknown): SavedLocks {
   return saved;
 }
 
-// Only the native reader, timers and existing v2 schedule file live here.
-// The worker grants checks, judges observations and reports release events.
 export class ProviderUsageLock {
   private readonly timers = new Map<
     UsageLockProvider,
@@ -381,15 +335,6 @@ export class ProviderUsageLock {
   }
 }
 
-/**
- * The check: the native usage read (no model call). Only Claude's read can
- * clear a limit, and only through the canonical recovery check inside it
- * (`recordNativeSubscriptionRestored` reconciles the latch, refusing a read
- * from before the newest limit). Codex's read can only confirm a limit is
- * still on. The result carries when the read behind the summary started (rule 1), which a joined refresh may put before
- * the check; the summary itself must have been published since the check
- * started.
- */
 export function createNativeUsageProbe(
   getReader: () => Promise<NativeUsageReader>,
 ): ProviderUsageLockDependencies['probe'] {
@@ -397,7 +342,6 @@ export function createNativeUsageProbe(
     probeNativeUsage(await getReader(), provider, check.startedAt);
 }
 
-/** The observability service's native usage read, as the check uses it. */
 export interface NativeUsageReader {
   refreshProviderUsage: (
     provider: UsageLockProvider,
@@ -433,9 +377,6 @@ async function probeNativeUsage(
     observed === undefined
   )
     return { kind: 'unknown' };
-  // Rule 3: Claude's lock follows Claude Code windows only, the scope of the
-  // limit a Claude Code turn hits; Cowork or OAuth-apps windows never set or
-  // extend it.
   const usage = classifySubscriptionUsage({
     provider,
     rateLimits: summary.rateLimits,
@@ -516,13 +457,11 @@ export function createProviderUsageLock(
 let lock: ProviderUsageLock | undefined;
 let started: Promise<void> | undefined;
 
-/** The app's lock. Callers before startup share it; startup starts it. */
 export function getProviderUsageLock(): ProviderUsageLock {
   lock ??= createProviderUsageLock();
   return lock;
 }
 
-/** Start the app's lock (main startup). Returns its disposer. */
 export function startProviderUsageLock(): () => void {
   const current = getProviderUsageLock();
   let disposed = false;
@@ -533,8 +472,6 @@ export function startProviderUsageLock(): () => void {
   started = import('./daemon-usage-lock-route')
     .then(({ onUsageLockLease }) => {
       if (disposed) return;
-      // A replacement daemon starts cold. Re-present the confirmed schedule and
-      // account barriers. Repeated restores on the same daemon are idempotent.
       unsubscribe = onUsageLockLease(() => {
         started = started?.then(() => current.restore()).catch(reportFailure);
       });
@@ -548,15 +485,9 @@ export function startProviderUsageLock(): () => void {
   };
 }
 
-/**
- * Settles once the app's lock has restored its saved schedule (or failed
- * to); undefined until startup starts it (CAN-9815).
- */
 export function whenProviderUsageLockStarted(): Promise<void> | undefined {
   return started;
 }
-
-// The stable API for routines and Bot chats (CAN-9815, CAN-8505).
 
 export function getProviderUsageLockState(
   provider: UsageLockProvider,

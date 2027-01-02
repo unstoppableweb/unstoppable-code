@@ -12,11 +12,6 @@ import type {
   ShowFilesRendererResult,
 } from '@canopy/desktop-shared/types';
 import type { CanopyInjectedToolKey } from '@canopy/execution-engine/lib/canopy-injected-tools';
-import { isCodeGraphInjectedToolKey } from '@canopy/execution-engine/lib/canopy-injected-tools';
-import {
-  CODE_GRAPH_UNAVAILABLE_MESSAGE,
-  isCodeGraphAvailableForWorkspace,
-} from '../lib/code-graph-availability';
 import { formatAskUserAnswers } from '@canopy/execution-engine/lib/ask-user-answers';
 import {
   canopyToolUnavailable,
@@ -33,24 +28,16 @@ import type {
   SearchLocalMemoryInput,
 } from '@canopy/execution-engine/node/canopy-tools/executor-ports';
 import {
-  setAutoArchiveSchema,
   setWorkEntryAutoDeleteSchema,
   setBaseBranchSchema,
-  buildOrUpdateCodeGraphSchema,
-  compareChangeImpactSchema,
-  detectChangedSymbolsSchema,
-  explainCodeSymbolSchema,
-  getCodeGraphContextSchema,
-  getImpactRadiusSchema,
-  getReviewContextSchema,
-  queryCodeGraphSchema,
-  searchCodeGraphSchema,
-  showVisualSchema,
-  previewVisualSchema,
+  invalidWatchGitHubItems,
   watchGitHubItemsSchema,
 } from './definitions';
-import { executePreviewVisual } from './preview-visual-runtime';
-import { VISUAL_PREVIEW_BUDGETS } from '../browser/visual-preview-types';
+import { executeSetChatAutoArchive } from '@canopy/execution-engine/node/canopy-tools/auto-archive';
+import {
+  executeCanopyToolVisual,
+  type CanopyToolVisualPorts,
+} from '@canopy/execution-engine/node/canopy-tools/visuals';
 import type { DeferredToolsExecutorRuntime } from '../deferred-tools/executor';
 import {
   loadDeferredToolsThroughCore,
@@ -70,46 +57,26 @@ import type { WorktreeActionRuntime } from './worktree-actions';
 import type { ArtifactSourceScope } from './sharing-runtime';
 import type { BrowserWindow } from 'electron';
 import type { SendableBrowserWindow } from '../lib/window-send';
-import {
-  buildOrUpdateCodeGraph,
-  compareChangeImpact,
-  detectChangedSymbols,
-  explainCodeSymbol,
-  getCodeGraphContext,
-  getImpactRadius,
-  getReviewContext,
-  queryCodeGraph,
-  searchCodeGraph,
-  type CodeGraphToolRuntime,
-} from './code-graph-runtime';
 import { setCurrentWorktreeBaseBranch } from './set-base-branch-runtime';
 import { executeGetGitHubPullRequestStatus } from './github-pull-request-status';
 import type { LedgerToolsRuntime } from './ledger-tools-runtime';
-import { classifyGitHubIntegrationAuthFailure } from '@canopy/execution-engine/agent-failures';
-import { buildChatSessionKey } from '@canopy/core-runtime/node/agent/session';
-import { recordPendingInjectedToolAuthFailure } from '../mcp/pending-auth-failures';
 import {
   invalidAgentActionArguments as invalidArguments,
-  requestSecretsInputSchema,
-  runWithSecretsInputSchema,
-  writeSecretsFileInputSchema,
   type RequestSecretsInput,
   type RequestSecretsResult,
   type RunWithSecretsInput,
   type RunWithSecretsResult,
   type WriteSecretsFileInput,
   type WriteSecretsFileResult,
+  type AgentSlackMessageRequest,
 } from '@canopy/agent-actions';
-import { AgentSecretToolError } from '../agent-secrets/secret-tool-host';
-import { SecretToolUnavailableError } from '../agent-secrets/run-with-secrets';
+import { executeCanopySecretTool } from '@canopy/execution-engine/node/canopy-tools/secret-tools';
 import { executeDesktopAgentActionTool } from '../agent-actions/desktop-surface';
 import {
   worktreeWatcherChatTurn,
   worktreeWatcherDestination,
 } from '../agent-actions/desktop-watcher-port';
 import type { ForceMcpRemovalRequest } from '@canopy/protocol/mcp-removal';
-import { isChatVisualsEnabled } from '../lib/chat-visuals-feature-flag';
-import { executeShowVisual, type ShowVisualHost } from './show-visual-runtime';
 import { withBackgroundRefusalAsToolError } from '../services/background-execution-refusal';
 import { isBotModesEnabled } from '../bots/bot-modes-rollout';
 
@@ -122,24 +89,27 @@ export type {
   SearchLocalMemoryInput,
 };
 
-export interface AskUserQuestionInput {
-  questions: McpQuestion[];
-}
-
 export type ReadPipelineYamlInput = Omit<
   PipelineYamlReadRequest,
   'projectId' | 'worktreeId'
 >;
 
+export interface RemovalApprovalContext extends CanopyInjectedToolContext {
+  stopTurn?: () => Promise<void>;
+}
+
 export interface CanopyInjectedToolRuntime {
   authorizeForcedMcpRemoval?: (
     request: ForceMcpRemovalRequest,
-    context?: CanopyInjectedToolContext,
+    context?: RemovalApprovalContext,
   ) => Promise<boolean>;
-  /** Asks approval for the target and the linked copies it removes. */
   authorizeInstalledItemUninstall?: (
     request: InstalledItemUninstallApprovalRequest,
-    context?: CanopyInjectedToolContext,
+    context?: RemovalApprovalContext,
+  ) => Promise<boolean>;
+  authorizeSlackMessage?: (
+    request: AgentSlackMessageRequest,
+    context?: RemovalApprovalContext,
   ) => Promise<boolean>;
   authorizeWatchCommand?: (input: {
     command: string;
@@ -150,20 +120,10 @@ export interface CanopyInjectedToolRuntime {
     questions: McpQuestion[],
     options?: { toolUseId?: string; signal?: AbortSignal },
   ): Promise<McpQuestionAnswer[]>;
-  /**
-   * Present only for a root local chat that offers RequestSecrets (not
-   * terminal mode, a delegate or a subagent). Shows the secret request
-   * form and resolves names and states, never values.
-   */
   requestSecrets?: (
     input: RequestSecretsInput,
     options: { toolUseId?: string; signal?: AbortSignal },
   ) => Promise<RequestSecretsResult>;
-  /**
-   * RunWithSecrets and WriteSecretsFile: present only for the same root
-   * local chats as `requestSecrets`. They raise their own approval through
-   * the chat's approval policy, so the host skips its generic tool approval.
-   */
   runWithSecrets?: (
     input: RunWithSecretsInput,
     options: { toolUseId?: string; signal?: AbortSignal },
@@ -185,7 +145,7 @@ export interface CanopyInjectedToolRuntime {
     request: ReadPipelineYamlInput,
   ) => Promise<PipelineYamlReadResult>;
   showFiles?: (files: ShowFileRequest[]) => Promise<ShowFilesRendererResult>;
-  showVisual?: ShowVisualHost;
+  showVisual?: CanopyToolVisualPorts;
   getFileComments?: (request: { threadId?: string }) => Promise<{
     ok: boolean;
     text: string;
@@ -199,45 +159,14 @@ export interface CanopyInjectedToolRuntime {
     ok: boolean;
     resolved: boolean;
     error?: string;
-    /** Which store the resolved thread lives in, when the reply succeeds. */
     store?: 'file' | 'review' | 'plan';
   }>;
   worktreeActionRuntime?: WorktreeActionRuntime;
-  /**
-   * Orchestrator only: where `shared_artifact.publish` resolves its source,
-   * set by main from the turn's own chat or a task the call named, never
-   * from tool input. Worktree chats use their action runtime instead.
-   */
   sharedArtifactSourceScope?: ArtifactSourceScope;
-  /**
-   * The main window that opens hosted account and organization settings for
-   * a chat without a `worktreeActionRuntime` (App Advisor). Worktree chats use
-   * their action runtime's window instead.
-   */
   settingsWindow?: () => SendableBrowserWindow | null;
-  /**
-   * App Advisor only: the window its approval cards show in, for a port that
-   * asks the person itself (CAN-7262). Worktree chats use their action
-   * runtime's window instead.
-   */
   approvalWindow?: () => SendableBrowserWindow | null;
-  /**
-   * App Advisor only: the window its pipeline runs report to. Worktree chats
-   * use their action runtime's window instead.
-   */
   appAdvisorPipelineWindow?: () => BrowserWindow | null;
-  /**
-   * App Advisor only, for one `pipeline.run` in a task: the task main
-   * validated before dispatch. The Advisor chat stays the run's initiator.
-   */
   appAdvisorPipelineTarget?: { projectId: string; worktreeId: string };
-  /**
-   * The chat whose turn runs every call, for the Bot mode gate (CAN-10162
-   * C4), with its creator's declaration: `chatTurn` is true only for a host
-   * that serves a real chat tab's turns (or a delegate of one). Without it,
-   * or with `chatTurn` false, the gate decides nothing outside a Bot's
-   * project. Work this runtime starts (a fork, an approval) copies it.
-   */
   botModeChat?: {
     projectId: string;
     worktreeId: string;
@@ -247,71 +176,17 @@ export interface CanopyInjectedToolRuntime {
   worktreeWatcherRuntime?: {
     projectId: string;
     worktreeId: string;
-    /** The chat that scopes the watcher; for a delegate, its root chat. */
     chatId: string;
-    /**
-     * The runtime creator's declaration (CAN-10162 C4): rows this runtime
-     * arms carry a Bot mode stamp only for a declared chat turn. Never
-     * stored on the row.
-     */
     chatTurn: boolean;
-    /**
-     * Managed delegate recipient. Its watchers notify this delegate through a
-     * host message instead of the chat, and only it can list or delete them.
-     */
     delegationId?: string;
-    /** Display-only name and depth of the `delegationId` delegate. */
     delegationDescription?: string;
     delegationDepth?: number;
-    /** Command-watch working directory when it differs from the action cwd. */
     cwd?: string;
-    /** Skip local repository discovery when the host requires explicit references. */
     readonly githubRepositoryScope?: 'explicit-only';
   };
-  /**
-   * Present only for real worktree chats (not cowork, not the App Advisor /
-   * pipeline editor assistant sentinels) — mirrors the `worktreeActionRuntime`
-   * gating. Backs the six code-graph tools' delegation to
-   * `code-graph-runtime.ts`.
-   */
-  codeGraphRuntime?: CodeGraphToolRuntime;
-  /**
-   * Present only when the session passed the Ledger exposure gate at start
-   * (`canopy-ledger-enabled`, "Agents add to the Feed" and a resolvable
-   * scope). Backs AddLedgerEntry, SearchLedgerEntries and UpdateLedgerEntry,
-   * which re-check the flag and setting on every call.
-   */
   ledgerRuntime?: LedgerToolsRuntime;
-  /** The session's own chat, whose marker SetAutoArchive sets through `core.chat.update` (CAN-6014). */
   autoArchiveChat?: { projectId: string; worktreeId: string; chatId: string };
   deferredToolsRuntime?: DeferredToolsExecutorRuntime;
-  /**
-   * Bespoke code-review comment-reply hook. Present only for code-review
-   * sessions so the `RespondToComment` tool can post an agent reply to a
-   * review comment thread and optionally resolve it. Intentionally NOT part
-   * of the canonical injected-tool registry or `executeCanopyInjectedTool`
-   * switch.
-   */
-  respondToReviewComment?: (request: {
-    threadId: string;
-    body: string;
-    resolve: boolean;
-  }) => Promise<{
-    ok: boolean;
-    resolved: boolean;
-    error?: string;
-  }>;
-  /**
-   * Bespoke code-review comment-read hook. Present only for code-review
-   * sessions so the `GetReviewComments` tool can read comment thread history.
-   * Returns a pre-formatted text summary. Intentionally NOT part of the
-   * canonical injected-tool registry or `executeCanopyInjectedTool` switch.
-   */
-  getReviewCommentThread?: (request: { threadId?: string }) => Promise<{
-    ok: boolean;
-    text: string;
-    error?: string;
-  }>;
 }
 
 export interface CanopyInjectedToolTextResult {
@@ -322,16 +197,10 @@ export interface CanopyInjectedToolTextResult {
 
 export interface CanopyInjectedToolContext {
   toolUseId?: string;
-  /** `toolUseId` is the provider's own id for the call, not a transport stand-in. */
   toolUseIdStable?: boolean;
   codexCallId?: string;
   signal?: AbortSignal;
   imageBudgetBytes?: number;
-  /**
-   * The exact provider invocation identity (a Claude tool_use ID or a Codex
-   * thread/turn/call ID), stable across retries and replays of one call.
-   * Ledger commands derive their idempotency key from it.
-   */
   invocationId?: string;
 }
 
@@ -341,8 +210,6 @@ export async function executeCanopyInjectedTool(
   runtime: CanopyInjectedToolRuntime,
   context?: CanopyInjectedToolContext,
 ): Promise<CanopyInjectedToolTextResult> {
-  // Bot modes (CAN-10162 C4): a worktree turn a Bot started runs a call only
-  // where that Bot's mode allows. Off, the gate module isn't even loaded.
   if (isBotModesEnabled()) {
     const chat = runtime.botModeChat ?? null;
     const { worktreeToolBotModeRefusal } =
@@ -370,19 +237,12 @@ export async function executeCanopyInjectedTool(
   );
 }
 
-/**
- * Electron main's binding of the Canopy tool executor ports (CAN-9911 A8):
- * the resident families run in `@canopy/execution-engine` over this chat's
- * runtime callbacks, and every family still served only here runs below.
- */
 function desktopCanopyToolPorts(
   runtime: CanopyInjectedToolRuntime,
 ): CanopyToolExecutorPorts {
   const watcherDestination = worktreeWatcherDestination(runtime);
   return {
     runtime: {
-      // Looked up when the tool runs, as before, so a runtime that omits
-      // one breaks only the tool that needs it.
       requestUserAnswers: (questions, options) =>
         runtime.requestUserAnswers(questions, options),
       loadScriptOutput: (request) => runtime.loadScriptOutput(request),
@@ -400,8 +260,6 @@ function desktopCanopyToolPorts(
       ...(watcherDestination
         ? {
             readWatcherOutput: async (scriptId, maxLines) => {
-              // Deferred: ordinary script-output calls do not need the local
-              // watcher persistence and filesystem module graph.
               const { readWatcherOutputPreview } =
                 await import('../app-advisor/local-watcher-output');
               return readWatcherOutputPreview(
@@ -428,20 +286,6 @@ async function runCanopyInjectedTool(
   runtime: CanopyInjectedToolRuntime,
   context?: CanopyInjectedToolContext,
 ): Promise<CanopyInjectedToolTextResult> {
-  // Feature gate (shared defense-in-depth): both providers dispatch through
-  // here, so this single check makes an OFF flip effective immediately even for
-  // an already-running Codex session whose code-graph specs were baked in while
-  // the flag was on.
-  if (
-    isCodeGraphInjectedToolKey(canonicalKey) &&
-    runtime.codeGraphRuntime !== undefined &&
-    !isCodeGraphAvailableForWorkspace(runtime.codeGraphRuntime.projectId)
-  ) {
-    return {
-      text: CODE_GRAPH_UNAVAILABLE_MESSAGE,
-      isError: true,
-    };
-  }
   switch (canonicalKey) {
     case 'delegate_task':
     case 'get_delegate_output':
@@ -451,8 +295,6 @@ async function runCanopyInjectedTool(
     case 'manage_delegate_worktree':
     case 'message_delegate':
     case 'request_steering':
-      // These require the provider's authenticated native call binding. The
-      // committed managed parent intercepts them before this generic runtime.
       return {
         isError: true,
         text: JSON.stringify({
@@ -465,64 +307,25 @@ async function runCanopyInjectedTool(
         }),
       };
     case 'request_secrets':
-      return executeRequestSecrets(rawArgs, runtime, context);
     case 'run_with_secrets':
-      return executeSecretUseTool(
-        'RunWithSecrets',
-        runWithSecretsInputSchema,
-        rawArgs,
-        runtime.runWithSecrets,
-        context,
-      );
     case 'write_secrets_file':
-      return executeSecretUseTool(
-        'WriteSecretsFile',
-        writeSecretsFileInputSchema,
+      return executeCanopySecretTool(
+        canonicalKey,
         rawArgs,
-        runtime.writeSecretsFile,
+        runtime,
         context,
+        (error) => reportMainAppError(error, { source: 'host_tool' }),
       );
     case 'show_capabilities':
       return executeShowCapabilities(rawArgs, runtime.worktreeActionRuntime);
-    case 'show_visual': {
-      if (!runtime.showVisual)
-        return {
-          text: "ShowVisual isn't available in this chat.",
-          isError: true,
-        };
-      if (!isChatVisualsEnabled())
-        return { text: 'Visuals are turned off.', isError: true };
-      const parsed = showVisualSchema.safeParse(rawArgs);
-      if (!parsed.success)
-        return {
-          text: 'Check the HTML, title, and height for ShowVisual.',
-          isError: true,
-        };
-      return executeShowVisual(parsed.data, {
-        ...runtime.showVisual,
-        ...(context?.codexCallId ? { codexCallId: context.codexCallId } : {}),
-      });
-    }
-    case 'preview_visual': {
-      if (!runtime.showVisual)
-        return {
-          text: "PreviewVisual isn't available in this chat.",
-          isError: true,
-        };
-      if (!isChatVisualsEnabled())
-        return { text: 'Visuals are turned off.', isError: true };
-      const parsed = previewVisualSchema.safeParse(rawArgs);
-      if (!parsed.success)
-        return {
-          text: 'Check the HTML, width, and appearance for PreviewVisual.',
-          isError: true,
-        };
-      return executePreviewVisual(parsed.data, runtime.showVisual, {
-        imageBudgetBytes:
-          context?.imageBudgetBytes ?? VISUAL_PREVIEW_BUDGETS.acpImageBytes,
-        ...(context?.signal ? { signal: context.signal } : {}),
-      });
-    }
+    case 'show_visual':
+    case 'preview_visual':
+      return executeCanopyToolVisual(
+        canonicalKey,
+        rawArgs,
+        runtime.showVisual,
+        context,
+      );
     case 'search_actions':
     case 'dispatch_action':
     case 'search_watchers':
@@ -552,24 +355,6 @@ async function runCanopyInjectedTool(
       return executeSetWorkEntryAutoDelete(rawArgs, runtime, context);
     case 'set_base_branch':
       return executeSetBaseBranch(rawArgs, runtime, context);
-    case 'get_code_graph_context':
-      return executeGetCodeGraphContext(rawArgs, runtime);
-    case 'build_or_update_code_graph':
-      return executeBuildOrUpdateCodeGraph(rawArgs, runtime);
-    case 'query_code_graph':
-      return executeQueryCodeGraph(rawArgs, runtime);
-    case 'search_code_graph':
-      return executeSearchCodeGraph(rawArgs, runtime);
-    case 'explain_code_symbol':
-      return executeExplainCodeSymbol(rawArgs, runtime);
-    case 'get_impact_radius':
-      return executeGetImpactRadius(rawArgs, runtime);
-    case 'detect_changed_symbols':
-      return executeDetectChangedSymbols(rawArgs, runtime);
-    case 'compare_change_impact':
-      return executeCompareChangeImpact(rawArgs, runtime);
-    case 'get_review_context':
-      return executeGetReviewContext(rawArgs, runtime);
     case 'search_deferred_tools':
       if (!runtime.deferredToolsRuntime) {
         return {
@@ -600,103 +385,6 @@ async function runCanopyInjectedTool(
           ...(context?.signal ? { signal: context.signal } : {}),
         },
       );
-  }
-}
-
-const SECRET_REQUESTS_UNAVAILABLE: CanopyInjectedToolTextResult = {
-  isError: true,
-  text: JSON.stringify({
-    ok: false,
-    error: {
-      code: 'capability_unavailable',
-      message: 'Secret requests are unavailable in this session.',
-      retryable: false,
-    },
-  }),
-};
-
-async function executeRequestSecrets(
-  rawArgs: unknown,
-  runtime: CanopyInjectedToolRuntime,
-  context?: CanopyInjectedToolContext,
-): Promise<CanopyInjectedToolTextResult> {
-  if (!runtime.requestSecrets) return SECRET_REQUESTS_UNAVAILABLE;
-  const parsed = requestSecretsInputSchema.safeParse(rawArgs);
-  if (!parsed.success) {
-    // Names and limits only: the arguments never carry a value to echo.
-    return {
-      isError: true,
-      text: `Invalid RequestSecrets arguments: ${parsed.error.issues
-        .map((issue) => `${issue.path.join('.') || 'input'}: ${issue.message}`)
-        .join('; ')}`,
-    };
-  }
-  try {
-    const result = await runtime.requestSecrets(parsed.data, {
-      ...(context?.toolUseId ? { toolUseId: context.toolUseId } : {}),
-      ...(context?.signal ? { signal: context.signal } : {}),
-    });
-    return { text: JSON.stringify(result) };
-  } catch (error) {
-    if (error instanceof Error && error.message === 'Window not available')
-      return { text: 'Window not available', isError: true };
-    reportMainAppError(error, { source: 'host_tool' });
-    return SECRET_REQUESTS_UNAVAILABLE;
-  }
-}
-
-/**
- * RunWithSecrets and WriteSecretsFile: parse, run, and return the contract
- * result. Errors carry only names and messages; the arguments never hold a
- * value to echo, and the executors redact output before returning it.
- */
-async function executeSecretUseTool<Input, Result>(
-  displayName: 'RunWithSecrets' | 'WriteSecretsFile',
-  schema: {
-    safeParse(value: unknown):
-      | { success: true; data: Input }
-      | {
-          success: false;
-          error: { issues: Array<{ path: PropertyKey[]; message: string }> };
-        };
-  },
-  rawArgs: unknown,
-  run:
-    | ((
-        input: Input,
-        options: { toolUseId?: string; signal?: AbortSignal },
-      ) => Promise<Result>)
-    | undefined,
-  context?: CanopyInjectedToolContext,
-): Promise<CanopyInjectedToolTextResult> {
-  if (!run) return SECRET_REQUESTS_UNAVAILABLE;
-  const parsed = schema.safeParse(rawArgs);
-  if (!parsed.success) {
-    return {
-      isError: true,
-      text: `Invalid ${displayName} arguments: ${parsed.error.issues
-        .map(
-          (issue) =>
-            `${issue.path.map(String).join('.') || 'input'}: ${issue.message}`,
-        )
-        .join('; ')}`,
-    };
-  }
-  try {
-    const result = await run(parsed.data, {
-      ...(context?.toolUseId ? { toolUseId: context.toolUseId } : {}),
-      ...(context?.signal ? { signal: context.signal } : {}),
-    });
-    return { text: JSON.stringify(result) };
-  } catch (error) {
-    if (error instanceof AgentSecretToolError)
-      return { isError: true, text: error.message };
-    // A platform that does not support the tool is an expected
-    // "unavailable" outcome.
-    if (error instanceof SecretToolUnavailableError)
-      return SECRET_REQUESTS_UNAVAILABLE;
-    reportMainAppError(error, { source: 'host_tool' });
-    return SECRET_REQUESTS_UNAVAILABLE;
   }
 }
 
@@ -746,7 +434,6 @@ async function executeLocalWatcher(
             command: input.command,
             intervalSeconds: input.intervalSeconds,
             maxAttempts: input.maxAttempts,
-            // The host resolves the directory from the recipient (CAN-6031).
             ...(runtime.worktreeActionRuntime?.repoId
               ? { repoId: runtime.worktreeActionRuntime.repoId }
               : {}),
@@ -778,47 +465,6 @@ async function executeLocalWatcher(
   }
 }
 
-/**
- * Publish a GitHub authentication failure raised by a Canopy-injected tool so
- * the turn renders the reconnect card instead of an opaque tool error
- * (CAN-1814 PR 4).
- *
- * Declines anything the classifier does not recognize as an authentication
- * failure, so a rate limit, an outage, a 404, or a mid-request credential swap
- * stays a plain tool error. That matters twice over: a spurious card accuses a
- * working integration, and PR 6 stops the turn on any RECOVERABLE failure, so
- * a false positive would also kill the run.
- *
- * Routed through the pending registry rather than emitted directly, because a
- * tool executor runs BEFORE its own `tool_result` block exists and the
- * `toolUseId` it is handed on the Claude path is the MCP transport's JSON-RPC
- * id, not the transcript's `tool_use` id (`http-proxy-service.ts`). The owner
- * key is the chat session key `worktree-chat-turn.ts` claims under.
- *
- * Best-effort and non-throwing: failing to attach a recovery card must never
- * turn a reported tool error into a crashed tool call.
- */
-function publishGitHubIntegrationAuthFailure(
-  watcherRuntime: { projectId: string; worktreeId: string; chatId: string },
-  code: string,
-  message: string,
-): void {
-  const failure = classifyGitHubIntegrationAuthFailure({
-    code,
-    diagnostic: message,
-  });
-  if (!failure) return;
-  recordPendingInjectedToolAuthFailure(
-    buildChatSessionKey(
-      watcherRuntime.projectId,
-      watcherRuntime.worktreeId,
-      watcherRuntime.chatId,
-    ),
-    'watch_github_items',
-    failure,
-  );
-}
-
 async function executeWatchGitHubItems(
   rawArgs: unknown,
   runtime: CanopyInjectedToolRuntime,
@@ -826,13 +472,7 @@ async function executeWatchGitHubItems(
 ): Promise<CanopyInjectedToolTextResult> {
   const parsed = watchGitHubItemsSchema.safeParse(rawArgs);
   if (!parsed.success) {
-    return invalidArguments('WatchGitHubItems', [
-      ...parsed.error.issues.slice(0, 3).map((issue) => {
-        const path = issue.path.length > 0 ? issue.path.join('.') : 'input';
-        return `${path}: ${issue.message}`;
-      }),
-      'For every completed job use {"notifyOn":{"jobs":{"conclusions":"any"}}}.',
-    ]);
+    return invalidWatchGitHubItems(parsed.error.issues);
   }
   const destination = worktreeWatcherDestination(runtime);
   if (!destination) {
@@ -848,8 +488,6 @@ async function executeWatchGitHubItems(
       isError: true,
     };
   }
-  // An explicit-only scope (managed Advisor children) sends no repository
-  // hint, so core resolves only the repositories the input names.
   const repoId =
     watcherRuntime.githubRepositoryScope === 'explicit-only'
       ? undefined
@@ -870,67 +508,43 @@ async function executeWatchGitHubItems(
       chatTurn: watcherRuntime.chatTurn,
     },
   );
-  // A delegate's failure is reported in its own tool result. Publishing it
-  // under the root chat's session key would fail the root chat's turn.
-  if (report.failure && !watcherRuntime.delegationId) {
-    publishGitHubIntegrationAuthFailure(
-      watcherRuntime,
-      report.failure.code,
-      report.failure.message,
-    );
-  }
   return {
     text: report.report,
     isError: !report.accepted,
   };
 }
 
-async function executeSetAutoArchive(
+function executeSetAutoArchive(
   rawArgs: unknown,
   runtime: CanopyInjectedToolRuntime,
   context?: CanopyInjectedToolContext,
 ): Promise<CanopyInjectedToolTextResult> {
-  const parsed = setAutoArchiveSchema.safeParse(rawArgs);
-  if (!parsed.success) {
-    return invalidArguments('SetChatAutoArchive');
-  }
   const chat = runtime.autoArchiveChat;
-  if (!chat) {
-    return {
-      text: 'SetChatAutoArchive is only available for chats.',
-      isError: true,
-    };
-  }
-
-  try {
-    const { setAutoArchiveThroughCore } =
-      await import('./auto-archive-core-client');
-    await setAutoArchiveThroughCore(chat, parsed.data.enabled, {
-      ...(context?.invocationId ? { invocationId: context.invocationId } : {}),
-    });
-  } catch (error) {
-    return {
-      text: error instanceof Error ? error.message : String(error),
-      isError: true,
-    };
-  }
-  // The flag stays set; the archive waits until close-blocking work finishes.
-  if (parsed.data.enabled) {
-    const reason = chatCloseBlockReason(
-      chat.projectId,
-      chat.worktreeId,
-      chat.chatId,
-    );
-    if (reason === 'delegates')
-      return { text: AUTO_ARCHIVE_DEFERRED_FOR_DELEGATES };
-    if (reason === 'background')
-      return { text: AUTO_ARCHIVE_DEFERRED_FOR_BACKGROUND_WORK };
-  }
-  return {
-    text: parsed.data.enabled
-      ? 'Auto-archive is enabled for this chat when the current agent turn completes.'
-      : 'Auto-archive is disabled for this chat; it will stay open when the current agent turn completes.',
-  };
+  return executeSetChatAutoArchive(
+    rawArgs,
+    chat
+      ? {
+          set: async (enabled, call) => {
+            const { setAutoArchiveThroughCore } =
+              await import('./auto-archive-core-client');
+            await setAutoArchiveThroughCore(chat, enabled, call);
+          },
+          deferral: () => {
+            const reason = chatCloseBlockReason(
+              chat.projectId,
+              chat.worktreeId,
+              chat.chatId,
+            );
+            if (reason === 'delegates')
+              return AUTO_ARCHIVE_DEFERRED_FOR_DELEGATES;
+            return reason === 'background'
+              ? AUTO_ARCHIVE_DEFERRED_FOR_BACKGROUND_WORK
+              : null;
+          },
+        }
+      : null,
+    context,
+  );
 }
 
 async function executeSetWorkEntryAutoDelete(
@@ -1014,219 +628,4 @@ async function executeSetBaseBranch(
   };
 }
 
-async function executeGetCodeGraphContext(
-  rawArgs: unknown,
-  runtime: CanopyInjectedToolRuntime,
-): Promise<CanopyInjectedToolTextResult> {
-  const parsed = getCodeGraphContextSchema.safeParse(rawArgs);
-  if (!parsed.success) {
-    return invalidArguments('GetCodeGraphContext');
-  }
-  if (!runtime.codeGraphRuntime) {
-    return {
-      text: 'GetCodeGraphContext is only available for worktree chats.',
-      isError: true,
-    };
-  }
-
-  const result = await getCodeGraphContext(runtime.codeGraphRuntime);
-  // Every code-graph tool below flags isError only on a true 'error' status.
-  // A 'status: unavailable' result (no graph yet, or a non-worktree target) is
-  // deliberately NOT an error: it is an actionable envelope carrying
-  // suggestedNextTools (e.g. BuildOrUpdateCodeGraph). This intentionally
-  // diverges from GetScriptOutput's precedent, where a not-found script is
-  // reported as isError.
-  return {
-    text: JSON.stringify(result, null, 2),
-    isError: result.status === 'error',
-  };
-}
-
-async function executeBuildOrUpdateCodeGraph(
-  rawArgs: unknown,
-  runtime: CanopyInjectedToolRuntime,
-): Promise<CanopyInjectedToolTextResult> {
-  const parsed = buildOrUpdateCodeGraphSchema.safeParse(rawArgs);
-  if (!parsed.success) {
-    return invalidArguments('BuildOrUpdateCodeGraph');
-  }
-  if (!runtime.codeGraphRuntime) {
-    return {
-      text: 'BuildOrUpdateCodeGraph is only available for worktree chats.',
-      isError: true,
-    };
-  }
-
-  const result = await buildOrUpdateCodeGraph(runtime.codeGraphRuntime);
-  if (
-    result.status === 'unavailable' &&
-    result.summary === CODE_GRAPH_UNAVAILABLE_MESSAGE
-  ) {
-    return { text: CODE_GRAPH_UNAVAILABLE_MESSAGE, isError: true };
-  }
-  return {
-    text: JSON.stringify(result, null, 2),
-    isError: result.status === 'error',
-  };
-}
-
-async function executeQueryCodeGraph(
-  rawArgs: unknown,
-  runtime: CanopyInjectedToolRuntime,
-): Promise<CanopyInjectedToolTextResult> {
-  const parsed = queryCodeGraphSchema.safeParse(rawArgs);
-  if (!parsed.success) {
-    return invalidArguments('QueryCodeGraph');
-  }
-  if (!runtime.codeGraphRuntime) {
-    return {
-      text: 'QueryCodeGraph is only available for worktree chats.',
-      isError: true,
-    };
-  }
-
-  const result = await queryCodeGraph(runtime.codeGraphRuntime, parsed.data);
-  return {
-    text: JSON.stringify(result, null, 2),
-    isError: result.status === 'error',
-  };
-}
-
-async function executeSearchCodeGraph(
-  rawArgs: unknown,
-  runtime: CanopyInjectedToolRuntime,
-): Promise<CanopyInjectedToolTextResult> {
-  const parsed = searchCodeGraphSchema.safeParse(rawArgs);
-  if (!parsed.success) {
-    return invalidArguments('SearchCodeGraph');
-  }
-  if (!runtime.codeGraphRuntime) {
-    return {
-      text: 'SearchCodeGraph is only available for worktree chats.',
-      isError: true,
-    };
-  }
-
-  const result = await searchCodeGraph(runtime.codeGraphRuntime, parsed.data);
-  return {
-    text: JSON.stringify(result, null, 2),
-    isError: result.status === 'error',
-  };
-}
-
-async function executeExplainCodeSymbol(
-  rawArgs: unknown,
-  runtime: CanopyInjectedToolRuntime,
-): Promise<CanopyInjectedToolTextResult> {
-  const parsed = explainCodeSymbolSchema.safeParse(rawArgs);
-  if (!parsed.success) {
-    return invalidArguments('ExplainCodeSymbol');
-  }
-  if (!runtime.codeGraphRuntime) {
-    return {
-      text: 'ExplainCodeSymbol is only available for worktree chats.',
-      isError: true,
-    };
-  }
-
-  const result = await explainCodeSymbol(runtime.codeGraphRuntime, parsed.data);
-  return {
-    text: JSON.stringify(result, null, 2),
-    isError: result.status === 'error',
-  };
-}
-
-async function executeGetImpactRadius(
-  rawArgs: unknown,
-  runtime: CanopyInjectedToolRuntime,
-): Promise<CanopyInjectedToolTextResult> {
-  const parsed = getImpactRadiusSchema.safeParse(rawArgs);
-  if (!parsed.success) {
-    return invalidArguments('GetImpactRadius');
-  }
-  if (!runtime.codeGraphRuntime) {
-    return {
-      text: 'GetImpactRadius is only available for worktree chats.',
-      isError: true,
-    };
-  }
-
-  const result = await getImpactRadius(runtime.codeGraphRuntime, parsed.data);
-  return {
-    text: JSON.stringify(result, null, 2),
-    isError: result.status === 'error',
-  };
-}
-
-async function executeDetectChangedSymbols(
-  rawArgs: unknown,
-  runtime: CanopyInjectedToolRuntime,
-): Promise<CanopyInjectedToolTextResult> {
-  const parsed = detectChangedSymbolsSchema.safeParse(rawArgs);
-  if (!parsed.success) {
-    return invalidArguments('DetectChangedSymbols');
-  }
-  if (!runtime.codeGraphRuntime) {
-    return {
-      text: 'DetectChangedSymbols is only available for worktree chats.',
-      isError: true,
-    };
-  }
-
-  const result = await detectChangedSymbols(
-    runtime.codeGraphRuntime,
-    parsed.data,
-  );
-  return {
-    text: JSON.stringify(result, null, 2),
-    isError: result.status === 'error',
-  };
-}
-
-async function executeCompareChangeImpact(
-  rawArgs: unknown,
-  runtime: CanopyInjectedToolRuntime,
-): Promise<CanopyInjectedToolTextResult> {
-  const parsed = compareChangeImpactSchema.safeParse(rawArgs);
-  if (!parsed.success) {
-    return invalidArguments('CompareChangeImpact');
-  }
-  if (!runtime.codeGraphRuntime) {
-    return {
-      text: 'CompareChangeImpact is only available for worktree chats.',
-      isError: true,
-    };
-  }
-
-  const result = await compareChangeImpact(
-    runtime.codeGraphRuntime,
-    parsed.data,
-  );
-  return {
-    text: JSON.stringify(result, null, 2),
-    isError: result.status === 'error',
-  };
-}
-
-async function executeGetReviewContext(
-  rawArgs: unknown,
-  runtime: CanopyInjectedToolRuntime,
-): Promise<CanopyInjectedToolTextResult> {
-  const parsed = getReviewContextSchema.safeParse(rawArgs);
-  if (!parsed.success) {
-    return invalidArguments('GetReviewContext');
-  }
-  if (!runtime.codeGraphRuntime) {
-    return {
-      text: 'GetReviewContext is only available for worktree chats.',
-      isError: true,
-    };
-  }
-
-  const result = await getReviewContext(runtime.codeGraphRuntime, parsed.data);
-  return {
-    text: JSON.stringify(result, null, 2),
-    isError: result.status === 'error',
-  };
-}
 import type { InstalledItemUninstallApprovalRequest } from '../installed-items/installed-item-approval';

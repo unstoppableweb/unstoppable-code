@@ -6,22 +6,11 @@ import type {
   PlatformSocketAlias,
 } from '@canopy/core-runtime';
 
-/*
- * Long data roots (CAN-5694). A Unix socket path is limited to about 104
- * bytes, so a root whose `runtime/core.sock` is longer is reached through a
- * short per-user link instead: `<tmp>/canopy-<uid>/<hash>` points at the
- * root's runtime directory, and the socket is bound and reached as
- * `<link>/core.sock`. The socket itself never leaves the private runtime
- * directory. The temporary root is fixed, never `TMPDIR`, so every client and
- * the daemon agree on the path whatever their environment.
- */
-
 const ALIAS_ROOT: Record<'darwin' | 'linux', string> = {
   darwin: '/private/tmp',
   linux: '/tmp',
 };
 
-/** Fixed messages only: no paths or owners. */
 export class EndpointAliasError extends Error {
   override readonly name = 'EndpointAliasError';
   readonly code = 'failed_precondition';
@@ -68,7 +57,6 @@ async function privateDirectory(directory: string, uid: number): Promise<void> {
   }
   const before = await lstat(directory).catch(refuse);
   if (!before.isDirectory() || before.uid !== uid) refuse();
-  // A umask may narrow the mode of a directory this call created; never widen one it found.
   if (created) await chmod(directory, 0o700).catch(refuse);
   const stat = created ? await lstat(directory).catch(refuse) : before;
   if (
@@ -94,11 +82,6 @@ async function verifyLink(
     refuse();
 }
 
-/**
- * Whether the runtime directory the alias names exists. Without it no socket
- * can be bound there, so callers report the endpoint absent instead of
- * linking to a missing directory.
- */
 export async function socketAliasTargetPresent(
   alias: PlatformSocketAlias,
 ): Promise<boolean> {
@@ -110,23 +93,14 @@ export async function socketAliasTargetPresent(
   }
 }
 
-/**
- * Verifies the alias, creating the directory or link when absent. The
- * directory must be a real directory the user owns with mode 0700, and the
- * link must be the user's and resolve to exactly this root's runtime
- * directory. An existing link that resolves elsewhere is refused, never
- * repointed.
- */
 export async function ensureSocketAlias(
   alias: PlatformSocketAlias,
   uid: number,
 ): Promise<void> {
-  // Never leave a dangling link to a runtime directory that does not exist yet.
   if (!(await socketAliasTargetPresent(alias)))
     throw new EndpointAliasError('Endpoint alias target is absent.');
   await privateDirectory(alias.directory, uid);
   try {
-    // Atomic and never replacing: a link already there is verified instead.
     await symlink(alias.runtimeDirectory, alias.link);
   } catch (error) {
     if (code(error) !== 'EEXIST')
@@ -135,7 +109,6 @@ export async function ensureSocketAlias(
   await verifyLink(alias, uid);
 }
 
-/** Checks an existing alias without creating it or changing its permissions. */
 export async function verifySocketAlias(
   alias: PlatformSocketAlias,
   uid: number,

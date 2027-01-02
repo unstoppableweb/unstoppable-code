@@ -1,3 +1,4 @@
+import { normalizePluginSelections } from '@canopy/execution-engine/lib/plugin-selections-normalization';
 import type { SidebarItemGroup } from '@canopy/protocol/sidebar';
 import {
   CHAT_HISTORY_DEFAULT_LIMIT,
@@ -18,7 +19,9 @@ import {
   type AdvisorChatHistoryTarget,
   type AdvisorChatTab,
   type AdvisorPluginInventories,
+  type AdvisorUnreadTabFields,
   type ChatHistoryMode,
+  type PluginRowKind,
 } from '@canopy/desktop-shared/lib/app-advisor-chat-reads';
 import { sidebarItemGroupIds } from '@canopy/desktop-shared/lib/sidebar-item-group-actions';
 import {
@@ -37,15 +40,6 @@ import {
 } from '@canopy/desktop-shared/types';
 import { z } from 'zod';
 import { validateId } from '../lib/validation';
-
-/*
- * CAN-5999: App Advisor's chat history, tab, plugin, Cowork project and
- * workspace item reads, in Electron main. Each answers as the renderer
- * dispatcher did, through the shared result builders, from main's stored
- * tabs, transcripts and runtime state. A target the action leaves out is
- * the one the main window shows, read through its lease; with no lease the
- * read is refused, never guessed.
- */
 
 export const ADVISOR_CHAT_READ_ACTION_TYPES = [
   'worktree-chat.list_tabs',
@@ -91,59 +85,55 @@ export function isAdvisorChatReadAction(action: {
   return ADVISOR_CHAT_READ_ACTION_TYPES.some((type) => type === action.type);
 }
 
-/** A stored tab with the chat's runtime status and queued messages. */
-export type AdvisorStoredChatTab = PersistedChatTab & AdvisorChatTab;
+export type AdvisorStoredChatTab = PersistedChatTab &
+  AdvisorChatTab & {
+    daemonSnapshot?: {
+      workspaceId: string;
+      settingsAvailable: boolean;
+      hasPluginSelections?: boolean | null;
+    };
+  };
 
 export interface AdvisorWorkspaceAttachment {
   filename: string;
   absolutePath: string;
 }
 
-/** The main owners these reads use; tests replace them. */
 export interface AdvisorChatReadHost {
-  /** The main window's UI state through its lease; null with no lease. */
   readUiState(): Promise<AppAdvisorUiStateSnapshot | null>;
-  /** A scope's stored tabs; null when the scope has no chat state. */
   readTabs(
     projectId: string,
     worktreeId: string,
   ): Promise<{ activeTabId: string; tabs: AdvisorStoredChatTab[] } | null>;
-  /** A chat's latest transcript page, oldest first. */
   readRecentMessages(
     projectId: string,
     worktreeId: string,
     chatId: string,
   ): Promise<PersistedChatMessage[]>;
-  /** A chat's whole transcript, oldest first. */
   readMessages(
     projectId: string,
     worktreeId: string,
     chatId: string,
   ): Promise<PersistedChatMessage[]>;
-  /**
-   * The Pipeline Assistant's chats for the open workflow, or the owner's
-   * Library scope. Rejects when the owner changes during resolution.
-   */
   pipelineAssistantScope(chatId?: string): Promise<ScopeTarget>;
-  readPluginInventories(): Promise<AdvisorPluginInventories>;
+  readPluginInventories(
+    kind: PluginRowKind | undefined,
+  ): Promise<AdvisorPluginInventories>;
   listChatProjects(): Promise<ChatProjectData[]>;
-  /** Prepares a Cowork project for reads, as the window's init does. */
   prepareCoworkProject(projectId: string): Promise<void>;
   locateCoworkChat(
     projectId: string,
     chatId: string,
   ): Promise<{ entryId: string | null; archivedInEntryId: string | null }>;
-  /** An archived chat with its whole transcript. */
   readArchivedChat(
     projectId: string,
     worktreeId: string,
     chatId: string,
-  ): Promise<PersistedChatTab>;
-  /** A chat archived before Work Entries; null when there is none. */
+  ): Promise<PersistedChatTab & AdvisorUnreadTabFields>;
   readLegacyArchivedChat(
     projectId: string,
     chatId: string,
-  ): Promise<PersistedChatTab | null>;
+  ): Promise<(PersistedChatTab & AdvisorUnreadTabFields) | null>;
   listWorkEntryIds(projectId: string): Promise<string[]>;
   listArchives(
     projectId: string,
@@ -151,14 +141,12 @@ export interface AdvisorChatReadHost {
   ): Promise<ArchivedChatSummary[]>;
   listLegacyChats(projectId: string): Promise<StandaloneChatMeta[]>;
   listSidebarGroups(projectId: string): Promise<SidebarItemGroup[]>;
-  /** Chat ids the Cowork project's own archive lists. */
   listProjectArchiveIds(projectId: string): Promise<string[]>;
   listNotes(projectId: string): Promise<Array<{ id: string; title: string }>>;
   readNote(projectId: string, noteId: string): Promise<unknown>;
   listPrompts(projectId: string): Promise<Array<{ id: string; title: string }>>;
   readPrompt(projectId: string, promptId: string): Promise<unknown>;
   listAttachments(projectId: string): Promise<AdvisorWorkspaceAttachment[]>;
-  /** A listed attachment's content, as the window's file read answers. */
   readFileContent(absolutePath: string): Promise<unknown>;
   readCoworkClaudeMd(projectId: string): Promise<string>;
 }
@@ -175,6 +163,7 @@ export interface ScopeTarget {
 export type ChatTarget = ScopeTarget & {
   chatId: string;
   tab: AdvisorStoredChatTab;
+  archived?: true;
 };
 
 function failure(error: AppAdvisorActionError): Outcome {
@@ -203,7 +192,6 @@ const NO_COWORK_PROJECT_SELECTED: AppAdvisorActionError = {
   retryable: true,
 };
 
-/** Both ids from the action, or the worktree the main window shows. */
 export async function resolveScope(
   action: { projectId?: string; worktreeId?: string },
   host: Pick<AdvisorChatReadHost, 'readUiState'>,
@@ -235,7 +223,6 @@ async function readScopeTabs(
   );
 }
 
-/** The chat the action names, or the scope's active tab. */
 export async function resolveChatTarget(
   scope: ScopeTarget,
   chatId: string | undefined,
@@ -266,7 +253,6 @@ async function withTranscript(
   target: ChatTarget,
   host: AdvisorChatReadHost,
 ): Promise<ChatTarget> {
-  // A tab with no transcript descriptor keeps its messages inline.
   if (!target.tab.transcript) return target;
   return {
     ...target,
@@ -307,11 +293,6 @@ function historyResult(
   );
 }
 
-/**
- * Whether a file tab has unsaved edits. Only an open window holds editor
- * buffers: with no lease nothing is unsaved, and a list the window had to
- * shorten cannot say (null).
- */
 function unsavedChangesLookup(
   ui: AppAdvisorUiStateSnapshot | null,
 ): (tabId: string) => boolean | null {
@@ -328,8 +309,6 @@ async function listTabs(
 ): Promise<Outcome> {
   const state = await readScopeTabs(scope, host);
   if ('error' in state) return failure(state.error);
-  // The stored state carries messages only for the active tab; each other
-  // chat's latest page gives its last user message.
   const tabs = await Promise.all(
     state.tabs.map(async (tab) =>
       (tab.kind ?? 'chat') === 'chat' &&
@@ -360,19 +339,84 @@ async function listTabs(
   );
 }
 
+export const PLUGINS_UNAVAILABLE: AppAdvisorActionError = {
+  code: 'surface_unavailable',
+  message: "Couldn't read this chat's plugins. Try again.",
+  retryable: true,
+};
+
+export async function advisorPluginSelections(
+  tab: AdvisorStoredChatTab,
+  worktreeId: string,
+): Promise<PersistedChatTab['pluginSelections'] | null> {
+  if (!tab.daemonSnapshot)
+    return tab.pluginSelectionsUnread ? null : tab.pluginSelections;
+  const { readHostedTurnSettings } =
+    await import('../canopy-runtime/daemon-chat-hosted-turn-settings');
+  const read = await readHostedTurnSettings(
+    {
+      projectId: tab.daemonSnapshot.workspaceId,
+      worktreeId,
+      chatId: tab.id,
+    },
+    { askOnce: true },
+  );
+  if (
+    read.status !== 'read' ||
+    !read.answered.includes('pluginSelections') ||
+    read.unreadable.includes('pluginSelections')
+  )
+    return null;
+  return read.stored.pluginSelections === undefined
+    ? undefined
+    : normalizePluginSelections(read.stored.pluginSelections);
+}
+
+type ListPluginsAction = ActionOf<
+  | 'worktree-chat.list_plugins'
+  | 'pipeline-assistant-chat.list_plugins'
+  | 'standalone-chat.list_plugins'
+>;
+
+async function listedPlugins(
+  action: ListPluginsAction,
+  target: ChatTarget,
+  host: AdvisorChatReadHost,
+): Promise<Outcome> {
+  const { projectId, worktreeId, chatId, tab } = target;
+  if (target.archived && tab.pluginSelectionsUnread)
+    return failure({
+      code: 'invalid_target',
+      message: "An archived chat's plugins can't be read.",
+      retryable: false,
+    });
+  const selections = await advisorPluginSelections(tab, worktreeId);
+  if (selections === null) return failure(PLUGINS_UNAVAILABLE);
+  return pluginList(
+    action,
+    selections ?? emptyChatTabPluginSelections(),
+    {
+      projectId,
+      chatId,
+      title: tab.title,
+      ...(action.type !== 'standalone-chat.list_plugins' && {
+        worktreeId,
+        session: chatSessionResult(tab),
+      }),
+    },
+    host,
+  );
+}
+
 async function pluginList(
-  action: ActionOf<
-    | 'worktree-chat.list_plugins'
-    | 'pipeline-assistant-chat.list_plugins'
-    | 'standalone-chat.list_plugins'
-  >,
+  action: ListPluginsAction,
   selections: PersistedChatTab['pluginSelections'] | null,
   targetMeta: AppAdvisorJson | null,
   host: AdvisorChatReadHost,
 ): Promise<Outcome> {
   return ok(
     availablePluginListResult(
-      await host.readPluginInventories(),
+      await host.readPluginInventories(action.kind),
       selections ?? null,
       targetMeta,
       action,
@@ -388,7 +432,6 @@ async function worktreePluginList(
     action.projectId !== undefined ||
     action.worktreeId !== undefined ||
     action.chatId !== undefined;
-  // With no target and nothing selected, the list shows no current selection.
   let scope: ScopeTarget | { error: AppAdvisorActionError } = {
     error: NO_WORKTREE_SELECTED(true),
   };
@@ -410,18 +453,7 @@ async function worktreePluginList(
     if (explicit) return failure(target.error);
     return pluginList(action, null, null, host);
   }
-  return pluginList(
-    action,
-    target.tab.pluginSelections ?? emptyChatTabPluginSelections(),
-    {
-      projectId: target.projectId,
-      worktreeId: target.worktreeId,
-      chatId: target.chatId,
-      title: target.tab.title,
-      session: chatSessionResult(target.tab),
-    },
-    host,
-  );
+  return listedPlugins(action, target, host);
 }
 
 export const PIPELINE_ASSISTANT_UNAVAILABLE: AppAdvisorActionError = {
@@ -437,7 +469,6 @@ export class PipelineAssistantWorkflowRequiredError extends Error {
   }
 }
 
-/** The selected owner's Pipeline Assistant scope, or why it has none. */
 export async function pipelineAssistantScope(
   host: Pick<AdvisorChatReadHost, 'pipelineAssistantScope'>,
   chatId?: string,
@@ -509,18 +540,7 @@ async function readResolvedPipelineAssistant(
   const target = await resolveChatTarget(scope, action.chatId, host);
   if ('error' in target) return failure(target.error);
   if (action.type === 'pipeline-assistant-chat.list_plugins')
-    return pluginList(
-      action,
-      target.tab.pluginSelections ?? emptyChatTabPluginSelections(),
-      {
-        projectId: target.projectId,
-        worktreeId: target.worktreeId,
-        chatId: target.chatId,
-        title: target.tab.title,
-        session: chatSessionResult(target.tab),
-      },
-      host,
-    );
+    return listedPlugins(action, target, host);
   return historyResult(action, await withTranscript(target, host));
 }
 
@@ -541,7 +561,6 @@ async function findCoworkProject(
   );
 }
 
-/** The project the action names, or the one the main window's Chats section shows. */
 async function resolveCoworkProjectId(
   projectId: string | undefined,
   host: AdvisorChatReadHost,
@@ -554,11 +573,12 @@ async function resolveCoworkProjectId(
   return resolved;
 }
 
-function archivedTab(tab: PersistedChatTab): AdvisorStoredChatTab {
+function archivedTab(
+  tab: PersistedChatTab & AdvisorUnreadTabFields,
+): AdvisorStoredChatTab {
   return { ...tab, status: 'idle', queuedMessages: [] };
 }
 
-/** A Cowork chat in its Work Entry, archive or legacy archive. */
 async function resolveCoworkChat(
   projectId: string,
   chatId: string,
@@ -577,6 +597,7 @@ async function resolveCoworkChat(
       worktreeId: located.archivedInEntryId,
       chatId,
       tab: archivedTab(tab),
+      archived: true,
     };
   }
   const worktreeId = located.entryId ?? COWORK_HOME_WORKTREE_ID;
@@ -595,6 +616,7 @@ async function resolveCoworkChat(
         worktreeId: COWORK_HOME_WORKTREE_ID,
         chatId,
         tab: archivedTab(legacy),
+        archived: true,
       };
     return {
       error: {
@@ -648,7 +670,13 @@ async function listCoworkChats(
     await host.listSidebarGroups(resolved),
     entryIds.map((id) => [id]),
   );
-  const liveRows: Array<{ meta: StandaloneChatMeta; workEntryId: string }> = [];
+  type ListedChat = StandaloneChatMeta &
+    Pick<AdvisorUnreadTabFields, 'pluginSelectionsUnread'>;
+  const liveRows: Array<{
+    meta: ListedChat;
+    workEntryId: string;
+    hasPluginSelections?: boolean | null;
+  }> = [];
   for (const entryId of entryIds) {
     const state = await host.readTabs(resolved, entryId);
     for (const tab of state?.tabs ?? []) {
@@ -656,6 +684,7 @@ async function listCoworkChats(
       const lastMessage = tab.messages[tab.messages.length - 1];
       liveRows.push({
         workEntryId: entryId,
+        hasPluginSelections: tab.daemonSnapshot?.hasPluginSelections,
         meta: {
           id: tab.id,
           title: tab.title,
@@ -669,13 +698,17 @@ async function listCoworkChats(
           ...(tab.pluginSelections
             ? { pluginSelections: tab.pluginSelections }
             : {}),
+          ...(tab.pluginSelectionsUnread
+            ? { pluginSelectionsUnread: true as const }
+            : {}),
         },
       });
     }
   }
   const includeArchived = action.includeArchived === true;
   const archivedRows: Array<{
-    meta: StandaloneChatMeta;
+    hasPluginSelections?: boolean | null;
+    meta: ListedChat;
     workEntryId: string | null;
   }> = [];
   if (includeArchived) {
@@ -692,6 +725,7 @@ async function listCoworkChats(
             providerType: archive.providerType,
             archived: true,
             archivedAt: archive.archivedAt,
+            pluginSelectionsUnread: true,
           },
         });
       }
@@ -726,11 +760,12 @@ async function listCoworkChats(
     providerType: action.providerType ?? null,
     totalMatches: matching.length,
     returned: selected.length,
-    chats: selected.map(({ meta, workEntryId }) =>
+    chats: selected.map(({ meta, workEntryId, hasPluginSelections }) =>
       standaloneChatSummary(
         meta,
         workEntryId,
         workEntryId ? memberships.get(workEntryId) : undefined,
+        hasPluginSelections,
       ),
     ),
   });
@@ -745,12 +780,7 @@ async function coworkPluginList(
   if (action.chatId) {
     const target = await resolveCoworkChat(resolved, action.chatId, host);
     if ('error' in target) return failure(target.error);
-    return pluginList(
-      action,
-      target.tab.pluginSelections ?? emptyChatTabPluginSelections(),
-      { projectId: resolved, chatId: action.chatId, title: target.tab.title },
-      host,
-    );
+    return listedPlugins(action, target, host);
   }
   const project = await findCoworkProject(resolved, host);
   if ('error' in project) return failure(project.error);
@@ -860,7 +890,6 @@ async function coworkItemRead(
           code: 'not_found',
           message: `Standalone attachment ${action.attachmentId} was not found in project ${action.projectId}.`,
         });
-      // Only a listed attachment's own path is read, never one from the action.
       const content =
         action.includeContent === true
           ? await host.readFileContent(attachment.absolutePath)
@@ -889,7 +918,6 @@ const REQUIRED_FIELDS: Partial<Record<AdvisorChatReadType, readonly string[]>> =
 
 const ID_FIELDS = ['projectId', 'worktreeId', 'chatId'] as const;
 
-/** The renderer's required-string check, then the ids main's owners join into paths. */
 function invalidPayload(action: AdvisorChatReadAction): Outcome | null {
   const record: Record<string, unknown> = { ...action };
   const missing = (REQUIRED_FIELDS[action.type] ?? []).filter(
@@ -901,7 +929,6 @@ function invalidPayload(action: AdvisorChatReadAction): Outcome | null {
       message: `Action ${action.type} requires ${missing.join(', ')}.`,
     });
   for (const field of ID_FIELDS) {
-    // An empty optional id means omitted, as in the renderer.
     if (record[field] === undefined || record[field] === '') continue;
     try {
       validateId(record[field], field);
@@ -966,7 +993,6 @@ async function run(
   }
 }
 
-/** One of {@link ADVISOR_CHAT_READ_ACTION_TYPES}, in main. Never throws. */
 export async function dispatchAdvisorChatRead(
   action: AdvisorChatReadAction,
   host: AdvisorChatReadHost,

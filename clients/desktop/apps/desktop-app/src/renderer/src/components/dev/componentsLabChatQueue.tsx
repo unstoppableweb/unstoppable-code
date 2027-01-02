@@ -17,7 +17,6 @@ import {
 
 const CHAT = 'packages/ui-shared/src/components/chat';
 
-/** Queued messages, steering, steps and task controls in chat. */
 export const CHAT_QUEUE_LAB_ENTRIES: readonly ComponentsLabEntry[] = [
   {
     id: 'chat-unsaved-message-edits',

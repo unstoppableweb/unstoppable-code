@@ -23,31 +23,22 @@ import { isHostRecordedFailure } from '../host-recorded-failure';
 import { worktreeRecoveryHostOutdatedMessage } from './host-outdated';
 import { offerLifecycleJournalQuarantine } from '../lifecycle-journal/quarantine-offer';
 
-/**
- * Why the last discard attempt didn't finish. Reason codes only: the shared
- * UI owns the copy. `failed` carries the transport's own message.
- */
 export type WorktreeDiscardAttemptError =
   | { readonly kind: 'refused'; readonly reason: WorktreeDiscardRefusal }
   | { readonly kind: 'changed' }
   | {
       readonly kind: 'failed';
       readonly message: string | null;
-      /** The host already recorded this failure. */
       readonly recorded?: true;
     };
 
-/** A finished discard's report for the host's own cleanup. */
 interface WorktreeDiscardFinished {
   readonly expectedCreatedAt?: string;
   readonly warnings: string[];
-  /** CAN-5338: a retained archive was discarded; no row was listed. */
   readonly retainedArchive?: true;
-  /** The temporary project the discard left empty and removed. */
   readonly removedTemporaryWorkspaceId?: string;
 }
 
-/** CAN-5336: the discard confirmation one client shows at a time. */
 export type WorktreeDiscardView =
   | { readonly phase: 'closed' }
   | { readonly phase: 'describing'; readonly offer: WorktreeDiscardOffer }
@@ -55,7 +46,6 @@ export type WorktreeDiscardView =
       readonly phase: 'recovery';
       readonly offer: WorktreeDiscardOffer;
       readonly recovery: WorktreeRecoveryDescription;
-      /** Keeps Check again bound after an unconfirmed action withdraws diagnosis. */
       readonly reviewedOperationId?: string;
       readonly busy:
         | 'refresh'
@@ -76,7 +66,6 @@ export type WorktreeDiscardView =
         | 'release'
         | 'finish'
         | 'set-aside';
-      /** An older computer refused the action; the reviewed recovery is kept. */
       readonly hostOutdated?: string;
     }
   | {
@@ -88,29 +77,16 @@ export type WorktreeDiscardView =
     };
 
 export interface WorktreeDiscardState {
-  /** A composite client must never send this computer's work to its next target. */
   readonly isCurrentComputer: () => boolean;
   readonly view: WorktreeDiscardView;
-  /** Kept for this computer until explicit dismissal, including across detach. */
   readonly setAsideResult: WorktreeRecoverySetAsideResult | null;
-  /**
-   * Opens `offer`, describing it first when it came without a description.
-   * Resolves `false`, and stays closed, when nothing can be discarded: the
-   * host then shows the refusal's own message.
-   */
   readonly open: (offer: WorktreeDiscardOffer) => Promise<boolean>;
-  /** Resolves with what a finished discard reports to its host, or `null`. */
   readonly discard: () => Promise<WorktreeDiscardFinished | null>;
-  /**
-   * Closes the dialog and runs the ordinary removal again, unless
-   * `worktreeRemovalRetryable` says that removal isn't the way back.
-   */
   readonly retry: () => void;
   readonly recover: (
     action: 'retry' | 'finishArchive' | 'keepWorktree' | 'release',
   ) => Promise<WorktreeDiscardFinished | null>;
   readonly confirmDiscard: () => Promise<void>;
-  /** CAN-7014: runs after the dialog's own confirmation; never a removal. */
   readonly setAside: (target: WorktreeRecoverySetAsideParams) => Promise<void>;
   readonly refresh: () => Promise<void>;
   readonly deactivate: () => void;
@@ -121,11 +97,6 @@ export type WorktreeDiscardStore = UseBoundStore<
   StoreApi<WorktreeDiscardState>
 >;
 
-/**
- * Whether Retry may run the offer's ordinary removal again. Not when the
- * refusal points at the project's deletion: that, not this removal, is the
- * way back (CAN-4995 E).
- */
 export function worktreeRemovalRetryable(view: WorktreeDiscardView): boolean {
   if (view.phase === 'closed') return false;
   if (view.phase === 'describing') return view.offer.retry !== undefined;
@@ -134,15 +105,11 @@ export function worktreeRemovalRetryable(view: WorktreeDiscardView): boolean {
   const refusal = view.description.refusal;
   return (
     refusal?.retry !== 'delete-project' &&
+    refusal?.reason !== 'evidence-mismatch' &&
     refusal?.reason !== 'project-deletion-pending'
   );
 }
 
-/**
- * CAN-5338: a description of a retained archive, which only a host that
- * received `retainedArchives` returns. Its discard sends the opt-in too, so no
- * caller has to remember it.
- */
 export function describesRetainedArchive(
   description: WorktreeDiscardDescription,
 ): boolean {
@@ -151,7 +118,6 @@ export function describesRetainedArchive(
   );
 }
 
-/** Electron wraps IPC rejections as `Error invoking remote method '…': Class: text`. */
 export function failureText(error: unknown): string | null {
   const raw = error instanceof Error ? error.message : '';
   const text = raw
@@ -161,7 +127,6 @@ export function failureText(error: unknown): string | null {
   return text || null;
 }
 
-/** The `failed` attempt error for a rejected command. */
 export function failedAttempt(error: unknown): {
   readonly kind: 'failed';
   readonly message: string | null;
@@ -189,7 +154,6 @@ function createWorktreeDiscardStore(
   client: CanopyClient,
   isCurrentComputer: () => boolean,
 ): WorktreeDiscardStore {
-  // Each opening owns its answers; a late answer to an older one is dropped.
   let generation = 0;
   return create<WorktreeDiscardState>()((set, get) => {
     const unavailable = (
@@ -259,7 +223,12 @@ function createWorktreeDiscardStore(
       setAsideResult: null,
       open: async (offer): Promise<boolean> => {
         if (!isCurrentComputer()) return false;
-        // Running actions and undismissed Set aside results keep their dialog.
+        if (
+          !offer.recovery &&
+          offer.description &&
+          offer.description.status !== 'discardable'
+        )
+          return false;
         const showing = get().view;
         if (
           ((showing.phase === 'open' || showing.phase === 'recovery') &&
@@ -365,7 +334,6 @@ function createWorktreeDiscardStore(
               error: null,
             };
           if (!sameRecoverySubject(result.description, previous.recovery)) {
-            // A token for a replacement is never a continuation of this offer.
             set({ view: { ...previous, recovery: unavailable(previous) } });
             return null;
           }
@@ -380,8 +348,6 @@ function createWorktreeDiscardStore(
           if (!routeReview(recovery)) set({ view: { ...previous, recovery } });
           return null;
         }
-        // The new description replaces the reviewed one; confirming again is
-        // the user's choice, never automatic.
         set({
           view: {
             ...view,
@@ -502,7 +468,6 @@ function createWorktreeDiscardStore(
           get().setAsideResult
         )
           return null;
-        // A new action replaces the last refusal's update message.
         const view = { ...showing, hostOutdated: undefined };
         const resolution =
           client.capabilities.worktreeRecoveryResolution === true
@@ -533,7 +498,6 @@ function createWorktreeDiscardStore(
                   });
             if (current !== generation) return null;
             set({ view: { ...view, busy: null, outcome, error: null } });
-            // Keep/Release preserve host panels. Only an actual removal reconciles them.
             if (
               outcome.status === 'finished' ||
               outcome.status === 'cleanup-pending'
@@ -546,8 +510,6 @@ function createWorktreeDiscardStore(
               };
           } catch (failure) {
             if (current !== generation) return null;
-            // An older computer refused the action, so nothing ran: the
-            // reviewed recovery stays as it was (CAN-7444).
             const hostOutdated = worktreeRecoveryHostOutdatedMessage(failure);
             if (hostOutdated !== null)
               set({ view: { ...view, busy: null, error: null, hostOutdated } });
@@ -665,8 +627,6 @@ function createWorktreeDiscardStore(
           });
           if (current !== generation) return;
           set({
-            // A live-journal scan cannot recover quarantine locations. Keep
-            // the reply separately from diagnosis until explicit dismissal.
             ...(outcome.status !== 'refused'
               ? { setAsideResult: outcome }
               : {}),
@@ -701,14 +661,11 @@ function createWorktreeDiscardStore(
       },
       deactivate: (): void => {
         const view = get().view;
-        // Detaching is not dismissal. Cancel only the read, so reattachment
-        // can show (and dismiss) the result even if that read never answers.
         if (view.phase === 'recovery' && get().setAsideResult) {
           generation += 1;
           set({ view: { ...view, busy: null } });
           return;
         }
-        // The move can still return the only copy of its put-back mapping.
         if (view.phase === 'recovery' && view.busy === 'setAside') return;
         generation += 1;
         set({ view: { phase: 'closed' } });
@@ -776,7 +733,6 @@ function computerStoresFor(client: CanopyClient): ComputerStores {
   return registry;
 }
 
-/** Pure lookup: speculative renders must not switch the client's computer. */
 export function worktreeDiscardStoreFor(
   client: CanopyClient,
   computerScopeKey: string | null = null,
@@ -794,7 +750,6 @@ export function worktreeDiscardStoreFor(
   return store;
 }
 
-/** Commit-phase ownership shared by the discard host and recovery notice. */
 export function activateWorktreeDiscardComputer(
   client: CanopyClient,
   computerScopeKey: string | null = null,
@@ -814,8 +769,6 @@ export function activateWorktreeDiscardComputer(
   registry.activations.add(activation);
   return (): void => {
     if (!registry.activations.delete(activation)) return;
-    // StrictMode reattaches synchronously. An old panel's cleanup must not
-    // cancel a newly mounted A after an A -> B -> A switch.
     queueMicrotask(() => {
       if (
         registry.currentComputer === computerScopeKey &&

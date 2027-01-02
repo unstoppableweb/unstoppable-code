@@ -25,12 +25,10 @@ function epoch(value: unknown): number | undefined {
     : undefined;
 }
 
-/** Pinned DashboardService JSON: spend amounts are cents, hardLimit is dollars.
- * Optional percentages are already 0–100, not fractions. Do not infer context. */
 export function cursorUsageRateLimits(
   usage: Record<string, unknown>,
   hardLimit: Record<string, unknown>,
-  planInfo: Record<string, unknown> = {},
+  planInfo: Record<string, unknown>,
 ): ProviderRateLimitSnapshot[] {
   const start = epoch(usage.billingCycleStart);
   const end = epoch(usage.billingCycleEnd) ?? epoch(planInfo.billingCycleEnd);
@@ -44,8 +42,6 @@ export function cursorUsageRateLimits(
   if (isRecord(usage.planUsage)) {
     const plan = usage.planUsage;
     const limit = cents(plan.limit);
-    // Proto3 non-optional scalar omissions decode as zero. Optional percentage
-    // fields remain unknown when omitted, unless spend/limit supplies a ratio.
     const spent =
       plan.includedSpend === undefined ? 0 : cents(plan.includedSpend);
     const remaining =

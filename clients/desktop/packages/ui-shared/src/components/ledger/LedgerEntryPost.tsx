@@ -34,7 +34,6 @@ import type {
   LedgerOpenEntry,
 } from './ledger-entry-slots';
 
-/** What one entry needs from the list, beyond its data. */
 export interface LedgerEntryPostContext {
   readonly actors: Readonly<Record<string, LedgerActorLabel>>;
   readonly density: LedgerDensity;
@@ -44,24 +43,18 @@ export interface LedgerEntryPostContext {
     entry: LedgerEntrySearchItem,
     file: LedgerFileRef,
   ) => void;
-  /** Opens an entry, or closes it when it is the open one (null). */
   readonly onToggleOpen: (entryId: string | null) => void;
-  /** Opens the entry a correction corrects (the details' "Show the entry this corrects"). */
   readonly onShowEntry?: (entryId: string) => void;
 }
 
-/** Inputs for one full entry row. */
 export interface LedgerEntryPostProps {
   readonly entry: LedgerEntrySearchItem;
   readonly context: LedgerEntryPostContext;
   readonly details?: LedgerEntryRowDetails;
   readonly slots?: LedgerEntrySlots;
   readonly open?: LedgerOpenEntry | null;
-  /** The replies, activity and correction box under this row. */
   readonly children?: ReactNode;
-  /** True when the correction's target is already represented by this thread. */
   readonly correctsLoadedEntry?: boolean;
-  /** False hides Add correction here; the thread decides where it shows. Defaults to true. */
   readonly canAddCorrection?: boolean;
 }
 
@@ -93,24 +86,12 @@ function actionSlotsForOpenEntry(
   return { ...base, sourceAction };
 }
 
-/**
- * The first paragraph of an entry's content as one line of plain text, a
- * resting row's preview.
- */
 function restingPreview(content: string): string {
   return markdownToPlainText(
     content.trim().split(/\r?\n\s*\r?\n/u, 1)[0] ?? '',
   );
 }
 
-/**
- * A complete entry row, with its details and thread in the list column. The
- * Feed page and its panel share one layout. Resting, a row is its title with
- * the status and time, then (on the page) who recorded it and where, then a
- * line of its content. Open, the same title and byline lead the whole entry
- * and its details. The title opens and closes the row; a click elsewhere on a
- * resting row opens it.
- */
 export const LedgerEntryPost = memo(function LedgerEntryPost({
   entry,
   context,
@@ -146,10 +127,7 @@ export const LedgerEntryPost = memo(function LedgerEntryPost({
     if (event.target.closest('button, a, input, textarea, select') !== null) {
       return;
     }
-    // The replies and correction box under the row are their own rows.
     if (event.target.closest('[data-row-thread]') !== null) return;
-    // An open row closes only from its summary, so selecting text in its
-    // body or details never closes it.
     if (isOpen && event.target.closest('[data-row-summary]') === null) return;
     toggleOpen();
   };
@@ -203,9 +181,6 @@ export const LedgerEntryPost = memo(function LedgerEntryPost({
             title={null}
           />
         )}
-        {/* Resting, the actions stay for keyboards and screen readers: Show
-            details is how they open the row. They show while focused, so
-            the focus ring is visible. */}
         <div
           className={isOpen ? undefined : 'sr-only focus-within:not-sr-only'}
         >
@@ -234,7 +209,6 @@ export const LedgerEntryPost = memo(function LedgerEntryPost({
   );
 });
 
-/** Inputs for a correction reply shown below its thread root. */
 export interface LedgerEntryReplyProps {
   readonly entry: LedgerEntrySearchItem;
   readonly context: LedgerEntryPostContext;
@@ -242,11 +216,9 @@ export interface LedgerEntryReplyProps {
   readonly slots?: LedgerEntrySlots;
   readonly open?: LedgerOpenEntry | null;
   readonly rootEntryId: string;
-  /** False hides Add correction here; the thread decides where it shows. Defaults to true. */
   readonly canAddCorrection?: boolean;
 }
 
-/** A correction reply, with optional status, actions and its own open details. */
 export const LedgerEntryReply = memo(function LedgerEntryReply({
   entry,
   context,
@@ -359,7 +331,6 @@ export const LedgerEntryReply = memo(function LedgerEntryReply({
             context.onToggleOpen(activeOpen === null ? entry.entryId : null)
           }
         />
-        {/* Below the actions, as on a root row, so opening never moves them. */}
         {activeOpen !== null && (
           <div className="px-3">
             <LedgerEntryOpenArea

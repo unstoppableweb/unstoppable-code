@@ -1,17 +1,12 @@
 import { parsePullRequestReference } from '@canopy/protocol/portable-tasks/pull-request-reference';
 import type { ResolvePullRequestResponse } from '@canopy/desktop-shared/types';
-import { getRemoteUrl } from './git';
+import type { CorePullRequestPickerResolveResult } from '@canopy/protocol/canopy-core';
 import { parseGitHubRemote } from './github-pr';
-import {
-  getGitHubPullRequestStatus,
-  type GitHubPullRequestStatusView,
-} from './github-pr-read-model';
 
 type ParsedPullRequestReference = NonNullable<
   ReturnType<typeof parsePullRequestReference>
 >;
 
-/** The parsed reference; an unparseable one fails with the resolver's message. */
 export function parsePullRequestReferenceForResolver(
   reference: string,
 ): ParsedPullRequestReference {
@@ -24,10 +19,6 @@ export function parsePullRequestReferenceForResolver(
   return parsed;
 }
 
-/**
- * Binds a parsed reference to the repository's `origin`: a full URL must
- * name that same repository. Returns the pull request to read.
- */
 export function bindPullRequestReference(
   parsed: ParsedPullRequestReference,
   remoteUrl: string | null,
@@ -56,30 +47,8 @@ export function bindPullRequestReference(
   return { owner, repo, number: parsed.number };
 }
 
-/**
- * Resolve a PR reference (URL, "#123", or bare number) to its head branch and
- * metadata via the GitHub API. All references are scoped to the repo's origin
- * remote; full URLs must name that same repository.
- */
-export async function resolvePullRequestForRepo(
-  repoPath: string,
-  reference: string,
-): Promise<ResolvePullRequestResponse> {
-  const parsed = parsePullRequestReferenceForResolver(reference);
-  const ref = bindPullRequestReference(parsed, await getRemoteUrl(repoPath));
-  const pr = await getGitHubPullRequestStatus(ref, {
-    priority: 'interactive',
-    caller: 'pr-resolver',
-  });
-  return pullRequestResolution(pr, ref);
-}
-
-/**
- * The resolver's answer for the pull request the read model returned:
- * rejects one without branch information or with a head in a fork.
- */
 export function pullRequestResolution(
-  pr: GitHubPullRequestStatusView,
+  pr: CorePullRequestPickerResolveResult,
   requested: { owner: string; repo: string; number: number },
 ): ResolvePullRequestResponse {
   const headRefName = pr.headBranch;
@@ -90,11 +59,6 @@ export function pullRequestResolution(
     );
   }
 
-  // Cross-repo PRs name a branch that lives in the author's fork, which cannot
-  // be checked out from this repository. The head repository is null when
-  // that fork has been deleted. Reject both cases here with a clear message
-  // rather than letting the later worktree create fail with a disconnected
-  // "Branch not found" error.
   const headRepoFullName = pr.headRepository;
   const expectedFullName = `${requested.owner}/${requested.repo}`;
   if (
@@ -108,7 +72,7 @@ export function pullRequestResolution(
   }
 
   return {
-    number: pr.ref.number,
+    number: pr.number,
     title: pr.title,
     headRefName,
     baseRefName,

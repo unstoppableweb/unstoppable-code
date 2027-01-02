@@ -21,8 +21,6 @@ import {
   getTurnLifecycleProducer,
   onTurnLifecycleSinkChange,
   releaseTurnLifecycleProducer,
-  setTurnLifecycleClockForTests,
-  setTurnLifecycleSink,
   type BackgroundSetFields as ProviderBackgroundSetFields,
   type SessionStateFields as ProviderSessionStateFields,
   type TurnLifecycleProvider,
@@ -53,19 +51,6 @@ let lifecycleSinkRegistered = false;
 const MAX_REMEMBERED_PROVIDER_SCOPES = 256;
 const rememberedProviderByScope = new Map<string, TurnLifecycleProvider>();
 
-export function setClaudeTurnLifecycleSink(
-  sink: ((event: ClaudeLifecycleEvent) => void) | null,
-): void {
-  setTurnLifecycleSink(sink);
-}
-
-/** Injects the host receipt clock; passing null restores the system clock. */
-export function setClaudeTurnLifecycleClockForTests(
-  clock: (() => number) | null,
-): void {
-  setTurnLifecycleClockForTests(clock);
-}
-
 export function getClaudeTurnLifecycleProducer(
   scope: ClaudeTurnLifecycleScope,
 ): ClaudeTurnLifecycleProducer {
@@ -80,8 +65,6 @@ export function releaseClaudeTurnLifecycleProducer(
 
 onTurnLifecycleSinkChange((registered) => {
   lifecycleSinkRegistered = registered;
-  // Background work has no session-local trigger, so publish its set only
-  // while a consumer is registered.
   if (registered && !stopBackgroundSetPublisher) {
     stopBackgroundSetPublisher = startClaudeBackgroundSetPublisher();
   } else if (!registered && stopBackgroundSetPublisher) {
@@ -99,7 +82,6 @@ interface YieldedSend {
 interface TrackedTurn extends TurnBinding {
   closed: boolean;
   hasBoundEvidence: boolean;
-  /** A wake cause withheld while one of our sends may still bind the turn. */
   heldSpawnedBy?: SpawnedBy;
 }
 
@@ -123,10 +105,6 @@ function publicBinding(turn: TrackedTurn): TurnBinding {
   };
 }
 
-/**
- * The task a root task notification reports as ended: the cause of the wake
- * turn the CLI starts for it. Ambient tasks (watchers) aren't activity.
- */
 export function readClaudeWakeCause(data: unknown): SpawnedBy | undefined {
   if (typeof data !== 'object' || data === null) return undefined;
   const event: Record<string, unknown> = { ...data };
@@ -150,14 +128,6 @@ export function readClaudeWakeCause(data: unknown): SpawnedBy | undefined {
   };
 }
 
-/**
- * The cause of a turn another agent session's message started (Claude Code's
- * cross-session messaging): a root result whose origin is a peer. The SDK
- * reports no frame before such a turn, so its cause comes with the result.
- * An in-process background subagent reports as a peer too, naming its task.
- * Keeps nothing of the origin: the cause is built before the chat secret
- * backstop runs, so the sender and the message stay out of it.
- */
 export function readClaudePeerWakeCause(data: unknown): SpawnedBy | undefined {
   if (typeof data !== 'object' || data === null) return undefined;
   const frame: Record<string, unknown> = { ...data };
@@ -174,10 +144,6 @@ export function readClaudePeerWakeCause(data: unknown): SpawnedBy | undefined {
     : undefined;
 }
 
-/**
- * A result for a queued task notification that is neither a scheduled run nor
- * a peer message: a running task's event, such as a Monitor's output line.
- */
 export function isClaudeTaskEventResult(data: unknown): boolean {
   if (typeof data !== 'object' || data === null || !('origin' in data))
     return false;
@@ -187,10 +153,6 @@ export function isClaudeTaskEventResult(data: unknown): boolean {
   return fields.kind === 'task-notification' && fields.subkind === undefined;
 }
 
-/**
- * The command a root `command_lifecycle` frame reports started. A cron job's
- * fire starts its turn with a command no send queued.
- */
 export function readClaudeStartedCommandUuid(
   data: unknown,
 ): string | undefined {
@@ -218,7 +180,6 @@ interface ScheduledJob {
   durable: boolean;
 }
 
-/** The first tool result's call id in a user frame, if any. */
 function toolResultCallId(message: unknown): string | undefined {
   if (
     typeof message !== 'object' ||
@@ -237,20 +198,10 @@ function toolResultCallId(message: unknown): string | undefined {
   return undefined;
 }
 
-/**
- * The live root tasks Monitor calls started. A Monitor's events reach the
- * model as task notifications the SDK stream never reports, so the turn one
- * wakes takes its cause from this set instead.
- *
- * Also the session's live cron jobs (`CronCreate`). A job's fire starts a
- * turn with a command no send queued and reports no origin, so that turn
- * takes its cause from these jobs.
- */
 export class ClaudeEventTaskTracker {
   private readonly monitorToolUseIds = new Set<string>();
   private readonly toolUseIdByTaskId = new Map<string, string>();
   private liveTaskIds = new Set<string>();
-  /** CronCreate / CronDelete calls awaiting their result, by call id. */
   private readonly cronCalls = new Map<string, 'CronCreate' | 'CronDelete'>();
   private readonly scheduledJobs = new Map<string, ScheduledJob>();
 
@@ -292,10 +243,6 @@ export class ClaudeEventTaskTracker {
     }
   }
 
-  /**
-   * A new CLI process owns no tasks yet, and keeps only the durable cron jobs
-   * it reloads from disk.
-   */
   resetLiveTasks(): void {
     this.liveTaskIds = new Set();
     for (const [jobId, job] of Array.from(this.scheduledJobs)) {
@@ -303,11 +250,6 @@ export class ClaudeEventTaskTracker {
     }
   }
 
-  /**
-   * The cause of a turn a cron job's fire started, while any job is live: the
-   * call that scheduled it when only one is. A one-shot job deletes itself
-   * once it fires.
-   */
   scheduledCause(): SpawnedBy | undefined {
     if (this.scheduledJobs.size === 0) return undefined;
     const jobs = Array.from(this.scheduledJobs);
@@ -339,7 +281,6 @@ export class ClaudeEventTaskTracker {
     trimOldest(this.scheduledJobs);
   }
 
-  /** The cause of an event wake: the Monitor task, when exactly one is live. */
   eventCause(): SpawnedBy {
     const monitorTasks: Array<{ taskId: string; toolUseId: string }> = [];
     for (const taskId of Array.from(this.liveTaskIds)) {
@@ -427,14 +368,12 @@ export class ClaudeTurnBindingTracker {
   ): void {
     this.yieldedByWireUuid.delete(wireUuid);
     this.yieldedByWireUuid.set(wireUuid, { ...send });
-    // Sends that are never consumed (withdrawn or cancelled) age out oldest-first.
     if (this.yieldedByWireUuid.size > MAX_YIELDED_ALIASES) {
       const oldest = Array.from(this.yieldedByWireUuid.keys())[0];
       if (oldest !== undefined) this.yieldedByWireUuid.delete(oldest);
     }
   }
 
-  /** `wakeCause` is the task notification that preceded the turn, if any. */
   openTurn(turnId: string, wakeCause?: SpawnedBy): TurnBinding {
     this.bindingLimitExceeded = false;
     this.bindingLimitRejectedCount = 0;
@@ -446,8 +385,6 @@ export class ClaudeTurnBindingTracker {
       submissionIds: [],
       userMessageIds: [],
       providerUserMessageUuids: [],
-      // A send still awaiting its turn likely opened this one; publishing the
-      // cause before it binds would flash a wake boundary over the prompt.
       ...(wakeCause === undefined
         ? {}
         : this.yieldedByWireUuid.size > 0
@@ -459,7 +396,6 @@ export class ClaudeTurnBindingTracker {
     return publicBinding(this.turn);
   }
 
-  /** Whether a wire uuid is one of this session's sends. */
   isOwnSend(wireUuid: string): boolean {
     return this.yieldedByWireUuid.has(wireUuid);
   }
@@ -476,10 +412,6 @@ export class ClaudeTurnBindingTracker {
     if (this.turn && !this.turn.closed) this.turn.origin = 'restart';
   }
 
-  /**
-   * `resultCause` names what woke the turn when only its result says so: a
-   * running task's event or another session's message.
-   */
   sealAtResult(
     result: {
       originKind?: string;
@@ -494,8 +426,6 @@ export class ClaudeTurnBindingTracker {
       turn.origin = 'autonomous';
       if (turn.heldSpawnedBy !== undefined && turn.spawnedBy === undefined)
         turn.spawnedBy = { ...turn.heldSpawnedBy };
-      // An event or peer-message wake has no notification frame, so its
-      // cause comes with the result.
       if (resultCause !== undefined && turn.spawnedBy === undefined)
         turn.spawnedBy = { ...resultCause };
     }
@@ -506,8 +436,6 @@ export class ClaudeTurnBindingTracker {
       turn.resultIndex = result.resultIndex;
     }
     turn.closed = true;
-    // A consumed send binds exactly one turn, so a late echo of its uuid must
-    // not bind a later one.
     for (const [uuid, yielded] of Array.from(this.yieldedByWireUuid)) {
       if (turn.submissionIds.includes(yielded.submissionId)) {
         this.yieldedByWireUuid.delete(uuid);
@@ -543,9 +471,6 @@ export class ClaudeTurnBindingTracker {
     const turn = this.turn;
     if (!turn || turn.closed) return undefined;
 
-    // Preflight the whole evidence frame before changing any arrays. Partial
-    // binding could otherwise publish an incomplete membership list for a
-    // frame that was rejected for crossing the cap.
     const candidateInputs = new Set<string>();
     for (const uuid of uuids) {
       const send = this.yieldedByWireUuid.get(uuid);
@@ -724,8 +649,6 @@ function startClaudeBackgroundSetPublisher(): () => void {
       scope.worktreeId,
       scope.chatId,
     );
-    // Ollama names the model's provider; its turn lifecycle, and so its
-    // background set, runs under its execution harness (turn-state 40a).
     const harness = getSessionExecutionHarness(
       scope.projectId,
       scope.worktreeId,
@@ -740,7 +663,6 @@ function startClaudeBackgroundSetPublisher(): () => void {
             ? harness
             : undefined;
     if (provider === undefined) {
-      // Unknown sessionless chats have no provider to publish under.
       return;
     }
     rememberLifecycleProvider(scope, provider);

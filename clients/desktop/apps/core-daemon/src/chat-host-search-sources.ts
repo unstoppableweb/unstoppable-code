@@ -9,21 +9,8 @@ import type { StorageOwnershipRow } from '@canopy/core-runtime/storage';
 import { COWORK_HOME_WORKTREE_ID } from '@canopy/protocol/chat-targets';
 import { readDaemonArchivedChatEntry } from './chat-host-ports';
 
-/*
- * CAN-9199 B1: the daemon chat search index's sources beyond the workspace
- * worktrees its chat repository serves: the rowless chat scopes (cowork Work
- * Entries, custom Bots, registered code reviews), tracked plan docs and
- * legacy cowork archives (`chat-history/<chatId>`). Every file goes through
- * the host's confined reader (no symlink, no `..`, data root only). Nothing
- * here writes: a legacy archive is read through the committed-state view,
- * never migrated.
- */
-
-/** Reads under the daemon data root; the chat host's confinement applies. */
 export interface ConfinedSearchSourceReader {
-  /** The UTF-8 text of a regular file, or null when it is absent. */
   readText(segments: readonly string[]): Promise<string | null>;
-  /** The names of the files or directories in a directory, or null when absent. */
   list(
     segments: readonly string[],
     kind: 'file' | 'directory',
@@ -32,11 +19,6 @@ export interface ConfinedSearchSourceReader {
 
 const SCOPE_FAMILIES = ['chats', 'chat-archives', 'chat-storage-manifests'];
 
-/**
- * The chat scope keys a rowless chat root holds (no W5 worktree list names
- * them): every `chats`, `chat-archives` or `chat-storage-manifests` JSON file
- * name, as main's full scan lists them. Plan-explore manifests stay out.
- */
 export async function listRowlessChatScopeKeys(
   reader: ConfinedSearchSourceReader,
   chatRoot: readonly string[],
@@ -63,12 +45,6 @@ const PLAN_REVIEW_STATUSES: readonly TrackedPlanReviewStatus[] = [
   'dismissed',
 ];
 
-/**
- * A worktree's tracked plans as main's index scan reads them
- * (service.ts `readTrackedPlansForIndex`): null for no file, a throw for a
- * file that is not a plans document (so retained rows are kept), and a
- * malformed entry skipped.
- */
 export async function readTrackedPlansForIndex(
   reader: ConfinedSearchSourceReader,
   workspaceId: string,
@@ -109,22 +85,11 @@ export async function readTrackedPlansForIndex(
   return entries;
 }
 
-/**
- * One legacy cowork archive's search doc: null when it is not archived,
- * undefined when it could not be read (its rows are kept).
- */
 export type CoworkArchiveRead = {
   readonly chatId: string;
   readonly doc: ChatSearchDoc | null | undefined;
 };
 
-/**
- * A cowork workspace's legacy archives (`chat-history/<chatId>`), as main
- * indexes them (service.ts `indexCoworkArchiveSource`): the archived tab
- * from a migrated (v2) store, read through the committed-state view, or a
- * title-only doc from `meta.json` when the store is still v1. Main migrates
- * a v1 store the first time it opens one; the daemon never does.
- */
 export async function readCoworkArchivesForIndex(
   reader: ConfinedSearchSourceReader,
   dataRoot: string,
@@ -139,11 +104,30 @@ export async function readCoworkArchivesForIndex(
         await readCoworkArchive(reader, dataRoot, history, chatId, ownership),
       );
     } catch {
-      // An unreadable archive keeps its retained rows; the next sync retries.
       reads.push({ chatId, doc: undefined });
     }
   }
   return reads;
+}
+
+export async function isCoworkArchiveRetained(
+  reader: ConfinedSearchSourceReader,
+  dataRoot: string,
+  workspaceId: string,
+  chatId: string,
+  ownership: readonly StorageOwnershipRow[],
+): Promise<boolean> {
+  const history = ['workspaces', workspaceId, 'chat-history'];
+  if (!((await reader.list(history, 'directory')) ?? []).includes(chatId))
+    return false;
+  const read = await readCoworkArchive(
+    reader,
+    dataRoot,
+    history,
+    chatId,
+    ownership,
+  );
+  return read.doc !== null;
 }
 
 async function readCoworkArchive(

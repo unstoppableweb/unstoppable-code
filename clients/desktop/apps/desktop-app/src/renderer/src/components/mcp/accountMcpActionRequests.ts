@@ -12,7 +12,6 @@ import { mcpHasMultipleTargets } from '@canopy/ui-shared/lib/mcp-row-health';
 import type { AccountMcpActionEventDetail } from '@/lib/accountMcpEvents';
 import { CLOUD_SINGLE_CONFIG_REQUIRED } from './mcpManagementOperations';
 
-/** Who an accepted Connect signs in: a listed row, or a catalog server alone. */
 export type AccountMcpConnectTarget =
   | {
       readonly row: McpServerIndexEntry;
@@ -20,7 +19,6 @@ export type AccountMcpConnectTarget =
     }
   | { readonly row?: undefined; readonly entry: CuratedMcpServerEntry };
 
-/** What one Orchestrator account action asks of the visible surface. */
 export type AccountMcpActionResolution =
   | { readonly kind: 'ignore' }
   | { readonly kind: 'refuse'; readonly message: string }
@@ -35,12 +33,6 @@ export type AccountMcpActionResolution =
 
 const IGNORE: AccountMcpActionResolution = { kind: 'ignore' };
 
-/**
- * The decision table behind the five account actions. An ignored request stays
- * unacknowledged, so the dispatcher answers with its destination guidance. The
- * action named promote and custom promotion differ: a curated device row
- * promotes by connecting, and only a custom row moves itself to the cloud.
- */
 export function resolveAccountMcpAction(input: {
   readonly operation: AccountMcpActionEventDetail['operation'];
   readonly serverId: string;
@@ -49,8 +41,6 @@ export function resolveAccountMcpAction(input: {
   readonly providerHandled: (serverId: string) => boolean;
 }): AccountMcpActionResolution {
   const { operation, serverId, servers, curatedEntries } = input;
-  // Account rows share the catalog id; the connection id selects one exact
-  // configuration. Keep device/catalog ids as the existing compatibility path.
   const row =
     servers.find(
       (server): boolean => server.accountConnection?.id === serverId,
@@ -60,8 +50,6 @@ export function resolveAccountMcpAction(input: {
       catalog.key ===
       (row?.curatedKey ?? row?.accountConnection?.serverKey ?? serverId),
   );
-  // Desktop only blocks every cloud connect, never revoking a connection made
-  // before the server was marked (REG-3035).
   if (entry && curatedMcpDesktopOnly(entry) && operation !== 'disconnect')
     return IGNORE;
   const customPromotable =
@@ -109,7 +97,6 @@ export function resolveAccountMcpAction(input: {
     : IGNORE;
 }
 
-/** The copy of a custom cloud row this device can edit, when it holds one. */
 export function accountMcpEditableCopy(
   row: McpServerIndexEntry,
 ): McpServerIndexEntry | undefined {
@@ -120,11 +107,6 @@ export function accountMcpEditableCopy(
   );
 }
 
-/**
- * The account row behind a Customize entry: its explicit connection, otherwise
- * the local reference's server and configuration. An entry with several
- * connections names none of them, so a stale or ambiguous match finds nothing.
- */
 export function accountRowOf(
   entry: UnifiedPluginEntry,
   servers: readonly McpServerIndexEntry[],
@@ -145,7 +127,6 @@ export function accountRowOf(
   );
 }
 
-/** The page-level half of what makes Customize's MCP surface visible. */
 export function customizeInForeground(navigation: {
   readonly activePage: NavigationPage;
   readonly settingsOpen: boolean;
@@ -158,11 +139,6 @@ export function customizeInForeground(navigation: {
   );
 }
 
-/**
- * The foreground surface decides, not the tab behind it: an open detail must be
- * an MCP detail, and only without one does the active tab count. A selected
- * entry that has not resolved yet is not an MCP surface.
- */
 export function customizeMcpSurfaceInForeground(surface: {
   readonly activeTab: string | null;
   readonly selectedEntryId: string | null;

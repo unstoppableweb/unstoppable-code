@@ -15,22 +15,13 @@ import {
 } from './electron-daemon-runtime-client';
 import { isDaemonRoutableCaller } from './daemon-routable-caller';
 
-/*
- * Registers `worker.pipeline.execution.*` on the desktop dispatcher
- * (CAN-4140) over this process's local pipeline worker. The worker loads on
- * the first pipeline call, because its host modules import back into the
- * runtime.
- */
-
 export interface WorkerPipelineAdapter {
   queries: WorkerPipelineHandlers['queries'];
   instructions: WorkerPipelineHandlers['instructions'] &
     WorkerPipelineHostRequestHandlers['instructions'];
   streams: WorkerPipelineHandlers['streams'] &
     WorkerPipelineHostRequestHandlers['streams'];
-  /** The loaded worker, for core's run records; `null` before the first call. */
   loaded(): PipelineExecutionWorker | null;
-  /** The worker's host step requests, which core settles. */
   readonly hostRequests: PipelineHostRequestBroker;
 }
 
@@ -51,8 +42,6 @@ export function createWorkerPipelineAdapter(
     }));
   return {
     queries: {
-      // Main reads a run on the daemon, else in process (CAN-7874); a window
-      // fails closed on an outage (CAN-9913).
       'worker.pipeline.execution.get': async (params, context) => {
         const reads =
           getDaemonDomainRoute<PipelineReadDaemonRoute>(
@@ -75,7 +64,6 @@ export function createWorkerPipelineAdapter(
           context.metadata.deadlineAt,
         );
       },
-      // Main lists both hosts' runs on the daemon, else in process.
       'worker.pipeline.execution.list': async (params, context) => {
         const reads =
           getDaemonDomainRoute<PipelineReadDaemonRoute>(

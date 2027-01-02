@@ -52,7 +52,6 @@ export function processRecipe(arch = 'x64') {
     'authenticode-image-digest',
   ]);
 }
-// advapi32 supplies OpenProcessToken/GetTokenInformation for --token-user.
 export const PROCESS_LINK = processLinkFlags('x64');
 export const PROCESS_RECIPE = processRecipe('x64');
 const hash = (bytes) => createHash('sha256').update(bytes).digest('hex');
@@ -64,8 +63,6 @@ export function processSourceDigest(root, arch = 'x64') {
     ]),
   );
 }
-// Compare executable content across release signing, not signature bytes.
-// Existing release signature verification remains responsible for signer trust.
 export function processImageDigest(bytes, arch = 'x64') {
   const valid = assertSupportedHelperArch(arch);
   if (!isPeImageForArch(bytes, valid))
@@ -87,12 +84,6 @@ export function assertProcessHelper(root, arch = 'x64') {
     throw new Error('Windows process helper is stale');
   return file;
 }
-/**
- * Defaults to `'x64'` for existing x64 release-staging callers. Host builds
- * (`scripts/build-cli.mjs` and `scripts/build-core-daemon.mjs`) pass
- * `process.arch` explicitly (`'x64'` or `'arm64'`), while CLI and core daemon
- * `--targets` release staging remain `win32-x64` until the follow-up PR.
- */
 export function stageProcessHelper(root, directory, arch = 'x64') {
   const source = assertProcessHelper(root, arch);
   const target = join(directory, PROCESS_HELPER);
@@ -128,7 +119,6 @@ async function removeBuildArtifact(file, remove, wait) {
             cause: error,
           },
         );
-      // Windows can retain an image lock briefly after the child closes.
       await wait(50 * 2 ** attempt);
     }
   }
@@ -168,7 +158,6 @@ export async function withProcessBuildArtifacts(
   return result;
 }
 
-/** Build commands settle after close; a failed kill cannot wait indefinitely. */
 export function runProcessBuildCommand(
   file,
   args,

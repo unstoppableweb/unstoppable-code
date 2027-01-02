@@ -48,7 +48,6 @@ function finish(evidence, code) {
   } catch {
     code = 1;
   }
-  // The external watchdog owns descendant teardown before deleting this state.
   app.exit(code);
 }
 
@@ -66,10 +65,6 @@ async function main() {
     throw new Error('Packaged diagnostic admission refused');
   if (resources !== path.join(path.dirname(process.execPath), 'resources'))
     throw new Error('Diagnostic package identity mismatch');
-  // Fixed probes create no windows and must also run on display-less builders.
-  // Chromium selects its platform and sandbox before this script runs, so the
-  // trusted launcher (runNativeCommand) passes the switch and disables the
-  // sandbox. Confirm Chromium parsed the switch as admitted.
   if (app.commandLine.getSwitchValue('ozone-platform') !== 'headless')
     throw new Error('Packaged diagnostic admission refused');
   isolated = fs.mkdtempSync(path.join(tmpdir(), 'canopy-diagnostic-'));
@@ -108,6 +103,9 @@ async function main() {
   }
   const resolver = require('../../../packages/execution-engine/src/pipelines/config-paths.ts');
   const desktopResolver = require('../src/main/pipelines/config-paths.ts');
+  const {
+    NONO_BINARY_PATH,
+  } = require('../../../packages/core-platform/src/execution-host/daemon-payload.ts');
   const enhancedEnv = resolver.getEnhancedEnv({
     environment: false,
     includeCanopySecrets: false,
@@ -119,13 +117,21 @@ async function main() {
     ['gh', 'getBundledGhBinaryPath', '--version'],
     ['rg', 'getBundledRgBinaryPath', '--version'],
     ['rtk', 'getBundledRtkBinaryPath', '--version'],
+    ['nono', null, '--version'],
   ];
   const absoluteDeadline = admittedAt + 300000;
   const members = [];
   for (const [member, getter, flag] of probes) {
-    const file = resolver[getter]();
+    const file = getter
+      ? resolver[getter]()
+      : path.join(resolver.getBundledBinDir(), NONO_BINARY_PATH);
     if (
-      file !== path.join(resources, 'bin', member) ||
+      file !==
+        path.join(
+          resources,
+          'bin',
+          member === 'nono' ? NONO_BINARY_PATH : member,
+        ) ||
       fs.realpathSync(file) !== file
     )
       throw new Error('Diagnostic resolver selected external code');
@@ -172,7 +178,7 @@ async function main() {
     members.push({
       member,
       path: file,
-      status: resolver.resolveBundledBinary(member).status,
+      status: getter ? resolver.resolveBundledBinary(member).status : 'bundled',
       run,
     });
   }
@@ -181,9 +187,7 @@ async function main() {
   try {
     fs.accessSync(fileBroker, fs.constants.X_OK);
     executable = true;
-  } catch {
-    /* reported below */
-  }
+  } catch {}
   finish(
     {
       mode: 'packaged',

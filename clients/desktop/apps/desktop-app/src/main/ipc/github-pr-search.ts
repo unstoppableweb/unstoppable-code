@@ -3,14 +3,11 @@ import { normalizePullRequestTitleQuery } from '@canopy/desktop-shared/lib/pull-
 import { validateAbsolutePath } from '../lib/validation';
 import {
   searchPullRequestsForIpc,
-  type GitHubPullRequestIpcDispatcher,
   type LazyCaller,
 } from '../canopy-runtime/github-pull-request-dispatch';
 
-/** Validate the untrusted IPC envelope before entering the GitHub service. */
 export async function handleSearchPullRequestsRequest(
   request: unknown,
-  dispatcher: GitHubPullRequestIpcDispatcher,
   resolveCaller: LazyCaller,
 ): Promise<SearchPullRequestsResponse> {
   if (
@@ -26,7 +23,7 @@ export async function handleSearchPullRequestsRequest(
   }
   validateAbsolutePath(request.repoPath, 'repoPath');
   normalizePullRequestTitleQuery(request.query);
-  return searchPullRequestsForIpc(dispatcher, resolveCaller, {
+  return searchPullRequestsForIpc(resolveCaller, {
     repoPath: request.repoPath,
     query: request.query,
   });

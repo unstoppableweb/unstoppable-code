@@ -1,10 +1,3 @@
-/**
- * The Start chat layout's model (CAN-7836 phase 04): what a
- * `builtin/send-agent-message` step posts, where, and in which chat, read
- * from its inputs and written back one coupled edit at a time, so the
- * action's own checks (`parseSendAgentMessageInputs`) always accept the
- * result. Pure: no host, no React.
- */
 import { APPROVAL_MODES } from '@canopy/protocol/approval-policy';
 import {
   askAnAgentPromptFileResolvesBlank,
@@ -15,7 +8,6 @@ import {
   type WorkflowStepInputValue,
 } from './ask-an-agent-setup';
 
-/** The inputs the Start chat layout edits; every other one is in More inputs. */
 export const START_CHAT_INPUTS = [
   'project_id',
   'bot_id',
@@ -32,10 +24,6 @@ export const START_CHAT_INPUTS = [
 ] as const;
 export type StartChatInput = (typeof START_CHAT_INPUTS)[number];
 
-/**
- * Where the step posts. Posts to picks them; set by an expression (an
- * earlier step's output), More inputs edits them instead.
- */
 export const START_CHAT_DESTINATION_INPUTS: readonly string[] = [
   'project_id',
   'bot_id',
@@ -43,10 +31,8 @@ export const START_CHAT_DESTINATION_INPUTS: readonly string[] = [
   'chat_id',
 ];
 
-/** The approval modes a step can set, as the action reads them. */
 export const START_CHAT_APPROVAL_MODES = APPROVAL_MODES;
 
-/** Inputs that only an existing chat takes (the action's `COMPOSER_INPUTS`). */
 const CHAT_ONLY_INPUTS = [
   'attachments',
   'attachment_paths',
@@ -55,7 +41,6 @@ const CHAT_ONLY_INPUTS = [
   'input_mode',
 ] as const;
 
-/** Inputs a Run in switch writes or clears: an expression in one stops it. */
 const RUN_IN_INPUTS = [
   'chat_id',
   'new_chat',
@@ -69,23 +54,15 @@ export type StartChatEdit = AskAnAgentEdit;
 export type StartChatValue =
   | { readonly kind: 'unset' }
   | { readonly kind: 'value'; readonly value: string }
-  /** An expression (`${{ inputs.bot_id }}`), filled in when the step runs. */
   | { readonly kind: 'expression'; readonly text: string };
 
-/** Where the step posts: a project, or the Orchestrator (`bot_id`). */
 export type StartChatTarget =
   | { readonly kind: 'unset' }
   | { readonly kind: 'project'; readonly id: StartChatValue }
   | { readonly kind: 'bot'; readonly id: StartChatValue };
 
-/**
- * Which chat a run posts to: a new one each run (`new_chat`), one picked
- * (`chat_id`), or the action's default for neither, which posts to the
- * task's empty chat when it has one, or a new one.
- */
 export type StartChatRunIn =
   | { readonly kind: 'new' }
-  /** `new_chat` set by an expression: decided when the step runs. */
   | { readonly kind: 'expression'; readonly text: string }
   | { readonly kind: 'existing'; readonly chat: StartChatValue }
   | { readonly kind: 'default'; readonly reusesEmpty: boolean };
@@ -94,19 +71,15 @@ export interface StartChatSetupModel {
   readonly target: StartChatTarget;
   readonly task: StartChatValue;
   readonly runIn: StartChatRunIn;
-  /** The action reads a non-blank `text_file` and ignores `text`. */
   readonly messageSource: 'inline' | 'file';
   readonly text: string;
   readonly textFile: string;
-  /** `literal_text`: the message's `${{ }}` text is sent as written. */
   readonly literal: StartChatValue;
-  /** `text_references` are offsets into the message text. */
   readonly hasReferences: boolean;
   readonly model: StartChatValue;
   readonly thinking: StartChatValue;
   readonly planMode: StartChatValue;
   readonly approvalMode: StartChatValue;
-  /** A plugin collection the step uses, which excludes plugin selections. */
   readonly usesPluginCollection: boolean;
 }
 
@@ -130,15 +103,10 @@ function isExpression(value: WorkflowStepInputValue | undefined): boolean {
   return value !== undefined && isWorkflowInputExpression(String(value));
 }
 
-/**
- * A send to an existing chat that names a model: the Orchestrator refuses a
- * model override for a send a person starts, so it can't take one.
- */
 function namesChatWithModel(inputs: WorkflowStepInputs): boolean {
   return isSet(inputs.chat_id) && isSet(inputs.model);
 }
 
-/** The action reads the mode in any case. */
 function isSteer(value: WorkflowStepInputValue | undefined): boolean {
   return (
     String(value ?? '')
@@ -155,11 +123,6 @@ function refused(reason: string): StartChatEdit {
   return { ok: false, reason };
 }
 
-/**
- * `held`: inputs More inputs edits for now (an expression when Setup
- * opened). Their controls show them read-only, as for an expression, until
- * Setup opens again.
- */
 export function readStartChatSetup(
   inputs: WorkflowStepInputs,
   held: ReadonlySet<string> = new Set(),
@@ -219,9 +182,9 @@ export const START_CHAT_REFUSALS = {
   terminalNeedsClaude:
     'The step sets an interface mode, which only Claude models take. Remove the interface mode in More inputs first.',
   orchestratorModel:
-    'A manual run can’t change the model of an existing Orchestrator chat. Use the default model, or post in a new chat.',
+    'A manual run can’t change the model of this existing chat. Use the default model, or post in a new chat.',
   steerBot:
-    'The Orchestrator’s chats can’t be steered. Change the mode in More inputs first.',
+    'The chats there can’t be steered. Change the mode in More inputs first.',
   settingsConflict: (setting: string): string =>
     setting === 'model'
       ? 'This chat runs in its terminal, which keeps its own model. Use the default model, or pick another chat.'
@@ -230,7 +193,6 @@ export const START_CHAT_REFUSALS = {
         : `This chat runs in its terminal, which keeps its own ${setting}. Set the step’s ${setting} to match it, or pick another chat.`,
 } as const;
 
-/** Where the step posts, keeping its task and chat; an id replaces an expression. */
 export function setStartChatTarget(
   inputs: WorkflowStepInputs,
   kind: 'project' | 'bot',
@@ -251,7 +213,6 @@ export function setStartChatTarget(
   );
 }
 
-/** The task the step posts in; a blank one clears it. */
 export function setStartChatTask(
   inputs: WorkflowStepInputs,
   taskId: string,
@@ -265,12 +226,6 @@ export function setStartChatTask(
   );
 }
 
-/**
- * An existing chat's saved settings. A chat that runs in its terminal takes
- * only the settings it already has, so a send whose setting differs is
- * refused when it runs, and picking such a chat is refused now. Any other
- * chat takes the step's settings for the turn.
- */
 export interface StartChatChatSettings {
   readonly terminal: boolean;
   readonly approvalMode?: string;
@@ -278,10 +233,6 @@ export interface StartChatChatSettings {
   readonly thinkingEffort?: string;
 }
 
-/**
- * The settings a terminal chat would refuse, by name, compared as the host
- * compares them: a chat with no plan mode saved is out of plan mode.
- */
 export function startChatSettingsConflicts(
   inputs: WorkflowStepInputs,
   chat: StartChatChatSettings,
@@ -296,14 +247,10 @@ export function startChatSettingsConflicts(
   const approval = literal('approval_mode');
   if (approval !== undefined && approval !== chat.approvalMode)
     conflicts.push('approval mode');
-  // The host turns a named model into a model config it compares with the
-  // chat's, which the panel can't reproduce: a model is refused.
   if (literal('model') !== undefined) conflicts.push('model');
   const thinking = literal('thinking_effort');
   if (thinking !== undefined && thinking !== chat.thinkingEffort)
     conflicts.push('thinking level');
-  // The host merges the step's plugins into the chat's selections, which a
-  // terminal chat takes only as it has them: not checkable here, so refused.
   if (
     ['plugins', 'plugin_selections', 'plugin_collection_id'].some(
       (key) => literal(key) !== undefined,
@@ -319,7 +266,6 @@ export function startChatSettingsConflicts(
   return conflicts;
 }
 
-/** The first setting a terminal chat would refuse, as the reason, or null. */
 export function startChatSettingsConflict(
   inputs: WorkflowStepInputs,
   chat: StartChatChatSettings,
@@ -330,15 +276,6 @@ export function startChatSettingsConflict(
     : START_CHAT_REFUSALS.settingsConflict(first);
 }
 
-/**
- * Run in, as one edit of every key it couples, so the action never gets a
- * draft it refuses: New chat each run sets `new_chat` and clears `chat_id`
- * (and a `steer` mode, which needs a chat); an existing chat sets `chat_id`
- * and clears `new_chat`, `interface_mode` and `replace_empty_chat`, which
- * apply only to a new chat. An expression in any of them, inputs only a chat
- * takes (for New chat), or a chat whose settings the step's conflict with
- * (for an existing one) refuses the switch with the reason.
- */
 export function setStartChatRunIn(
   inputs: WorkflowStepInputs,
   runIn:
@@ -356,7 +293,6 @@ export function setStartChatRunIn(
     if (CHAT_ONLY_INPUTS.some((key) => isSet(inputs[key])))
       return refused(START_CHAT_REFUSALS.newChatNeedsChat);
     let next = setWorkflowStepInput(inputs, 'chat_id', undefined);
-    // The default names neither: the task's empty chat, or a new one.
     next = setWorkflowStepInput(
       next,
       'new_chat',
@@ -381,24 +317,15 @@ export function setStartChatRunIn(
   return applied(next);
 }
 
-/** Where the step posts, written as one edit. */
 export interface StartChatPlace {
   readonly target?: { readonly kind: 'project' | 'bot'; readonly id: string };
   readonly taskId?: string;
-  /** The chat in that task, with its saved settings. */
   readonly chat?: {
     readonly chatId: string;
     readonly settings: StartChatChatSettings;
   };
 }
 
-/**
- * Posts to a place, its task and, for Existing chat, a chat in that task,
- * in one edit. A chat belongs to its task, so changing the place or the task
- * of a step that names a chat is refused unless the edit names the new chat,
- * or clears the task (a blank `taskId`), which takes Run in back to the
- * default.
- */
 export function setStartChatPlace(
   inputs: WorkflowStepInputs,
   place: StartChatPlace,
@@ -415,13 +342,10 @@ export function setStartChatPlace(
           inputs[place.target.kind === 'bot' ? 'project_id' : 'bot_id'],
         ))) ||
     (place.taskId !== undefined && differs('task_id', place.taskId));
-  // A blank task is no task, so no chat in one either: a custom Bot starts
-  // its own task each run.
   const clearsTask = place.taskId !== undefined && place.taskId.trim() === '';
   const namesChat = isSet(inputs.chat_id) && !isExpression(inputs.chat_id);
   if (moves && namesChat && place.chat === undefined && !clearsTask)
     return refused(START_CHAT_REFUSALS.chatNeeded);
-  // Attachment paths are read from the task's own files.
   if (moves && isSet(inputs.attachment_paths))
     return refused(START_CHAT_REFUSALS.attachmentsMove);
   let next = inputs;
@@ -452,11 +376,6 @@ export function setStartChatPlace(
   return applied(next);
 }
 
-/**
- * Writes the message here: sets `text` (or keeps the one the step has) and
- * clears `text_file`, in one edit. Refused while references point into the
- * text, and when the message would be blank.
- */
 export function writeStartChatMessageHere(
   inputs: WorkflowStepInputs,
   text?: string,
@@ -466,8 +385,6 @@ export function writeStartChatMessageHere(
   const message =
     text ?? (inputs.text === undefined ? '' : String(inputs.text));
   if (message.trim() === '') return refused(START_CHAT_REFUSALS.textBlank);
-  // Filled in, a message made only of blank expressions (`${{ null }}`) is
-  // empty, and the file the step reads would be gone.
   if (
     !isTrue(inputs.literal_text) &&
     askAnAgentPromptFileResolvesBlank(message)
@@ -477,19 +394,12 @@ export function writeStartChatMessageHere(
   return applied(setWorkflowStepInput(withText, 'text_file', undefined));
 }
 
-/**
- * Reads the message from `file`: sets `text_file` and clears `text` and
- * `literal_text`, which applies only to `text`, in one edit. Refused while
- * references point into the text.
- */
 export function readStartChatMessageFromFile(
   inputs: WorkflowStepInputs,
   file: string,
 ): StartChatEdit {
   if (isSet(inputs.text_references))
     return refused(START_CHAT_REFUSALS.referencesSet);
-  // An expression that always comes out blank (`${{ null }}`) leaves the
-  // step with no message.
   if (askAnAgentPromptFileResolvesBlank(file))
     return refused(START_CHAT_REFUSALS.fileBlank);
   let next = setWorkflowStepInput(inputs, 'text_file', file.trim());
@@ -497,11 +407,9 @@ export function readStartChatMessageFromFile(
   return applied(setWorkflowStepInput(next, 'literal_text', undefined));
 }
 
-/** The model the chat runs on; `undefined` for the default. */
 export function setStartChatModel(
   inputs: WorkflowStepInputs,
   model: string | undefined,
-  /** Whether a model runs on Claude, as the host knows it. */
   runsOnClaude: (model: string) => boolean | undefined = () => undefined,
 ): StartChatEdit {
   if (
@@ -515,12 +423,10 @@ export function setStartChatModel(
   return applied(setWorkflowStepInput(inputs, 'model', model));
 }
 
-/** The file a step reading its message from a file reads, replaced. */
 export function setStartChatMessageFile(
   inputs: WorkflowStepInputs,
   file: string,
 ): StartChatEdit {
-  // References are offsets into the message the file holds.
   if (isSet(inputs.text_references))
     return refused(START_CHAT_REFUSALS.referencesSet);
   if (askAnAgentPromptFileResolvesBlank(file))
@@ -528,17 +434,13 @@ export function setStartChatMessageFile(
   return applied(setWorkflowStepInput(inputs, 'text_file', file.trim()));
 }
 
-/** Send exactly as written (`literal_text`), for a message written here. */
 export function setStartChatLiteral(
   inputs: WorkflowStepInputs,
   literal: boolean,
 ): StartChatEdit {
   if (isSet(inputs.text_file)) return refused(START_CHAT_REFUSALS.literalFile);
-  // Literal or filled in, the text the references point into changes.
   if (isSet(inputs.text_references))
     return refused(START_CHAT_REFUSALS.referencesSet);
-  // Filled in once the switch is off, a message made only of blank
-  // expressions (`${{ null }}`) is empty.
   if (
     !literal &&
     askAnAgentPromptFileResolvesBlank(
@@ -551,10 +453,6 @@ export function setStartChatLiteral(
   );
 }
 
-/**
- * Inputs a control shows only as a value it can set: as an expression the
- * control shows it read-only, and More inputs edits it as written.
- */
 const KEPT_WHEN_EXPRESSION: ReadonlySet<string> = new Set([
   'project_id',
   'bot_id',
@@ -568,11 +466,6 @@ const KEPT_WHEN_EXPRESSION: ReadonlySet<string> = new Set([
   'approval_mode',
 ]);
 
-/**
- * The inputs the Start chat layout edits for this step. A message with
- * references into its text is edited with them, in More inputs: an edit
- * here would leave their offsets pointing at other text.
- */
 export function startChatEditedInputs(
   inputs: WorkflowStepInputs,
 ): ReadonlySet<string> {
@@ -586,7 +479,6 @@ export function startChatEditedInputs(
   );
 }
 
-/** Inputs whose value makes the action start a chat rather than reuse one. */
 const SEED_INPUTS = [
   'model',
   'thinking_effort',
@@ -600,24 +492,16 @@ const SEED_INPUTS = [
   'interface_mode',
 ] as const;
 
-/**
- * Whether a step that names no chat always starts one: any setting the new
- * chat is seeded with rules out the task's empty chat.
- */
 export function startChatSeedsNewChat(inputs: WorkflowStepInputs): boolean {
   return SEED_INPUTS.some((key) => {
     const value = inputs[key];
-    // An expression is decided when the step runs, and an empty plugin
-    // list seeds nothing.
     if (!isSet(value) || isExpression(value)) return false;
     const text = String(value).trim();
     if (key === 'plugins' && text === '[]') return false;
-    // A scheduled run drops the canopy interface mode.
     return !(key === 'interface_mode' && text === 'canopy');
   });
 }
 
-/** The inputs Start chat leaves to More inputs: every one it doesn't edit. */
 export function startChatMoreInputs(
   inputs: WorkflowStepInputs,
 ): Record<string, WorkflowStepInputValue> {

@@ -46,7 +46,6 @@ async function requireExclusion(
   }
 }
 
-/** Possession alone is insufficient: every use revalidates live host exclusion. */
 export interface W5ColdAuthority {
   readonly kind: 'w5-cold-authority';
 }
@@ -57,10 +56,6 @@ interface ColdState {
 }
 const authorities = new WeakMap<W5ColdAuthority, ColdState>();
 
-/**
- * Trusted cold composition only. The host supplies startup/lifetime, historical
- * peer, migration and effect exclusion; no ordinary daemon/client can mint it.
- */
 export async function createW5ColdAuthority(options: {
   readonly canonicalDataRoot: string;
   readonly operation: W5ColdOperation;
@@ -116,7 +111,6 @@ export async function requireW5ColdAuthority(
     throw new W5ColdAuthorityRefusedError('authority-retired');
 }
 
-/** Core-owned restore admission, never a process-global Electron bypass. */
 export async function withW5ColdRestoreStorage<T>(
   authority: W5ColdAuthority,
   canonicalDataRoot: string,
@@ -132,7 +126,6 @@ export async function withW5ColdRestoreStorage<T>(
   const owners = namespaces.map(
     (id) => STORAGE_OWNERSHIP.find((row) => row.id === id)?.transitionOwner,
   );
-  // Never admit a partial transfer. Legacy is retained only until all three move.
   const writer = owners.every((owner) => owner === 'daemon')
     ? 'daemon'
     : owners.every((owner) => owner === 'legacy')
@@ -147,7 +140,6 @@ export async function withW5ColdRestoreStorage<T>(
   });
 }
 
-/** Only the held internal-root transaction may extend reopen's read-only calls. */
 export interface W5InternalRootSettlement {
   readonly source: string;
   readonly transactionId: string;
@@ -162,7 +154,6 @@ interface ColdHostState {
 }
 const coldHosts = new WeakMap<object, ColdHostState>();
 
-/** A warm worker does not retain authority after its cold binding retires. */
 export async function admitW5ColdHostRequest(
   host: object,
   canonicalDataRoot: string,
@@ -207,7 +198,6 @@ export async function admitW5ColdHostRequest(
     throw new W5ColdAuthorityRefusedError('authority-retired');
 }
 
-/** No binding permits ordinary admission; an invalid binding never falls back. */
 export async function admitW5ColdHost(
   host: object,
   canonicalDataRoot: string,
@@ -227,7 +217,6 @@ export async function admitW5ColdHost(
   return true;
 }
 
-/** The trusted composition must confirm worker exit before releasing exclusion. */
 export async function withW5ColdHost<T>(
   authority: W5ColdAuthority,
   canonicalDataRoot: string,

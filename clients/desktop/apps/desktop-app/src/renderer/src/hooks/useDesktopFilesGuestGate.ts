@@ -9,17 +9,9 @@ export interface DesktopFilesGuestGate {
   readonly scope: string | undefined;
   readonly onSignIn: () => void;
   readonly interceptAttachment: () => boolean;
-  /** Keeps an old picker/import canceled through sign-out and sign-in or a scope switch. */
   readonly captureAccess: () => () => boolean;
 }
 
-/**
- * Host authentication stays in the existing singleton gate; files are never
- * retained. Only a cloud chat's files, which Canopy Cloud holds, need an
- * account. Pass
- * `requireAccount: false` for files on this computer, which then always
- * count as `signed-in` while keeping the scope fence.
- */
 export function useDesktopFilesGuestGate(
   scope?: string,
   { requireAccount = true }: { readonly requireAccount?: boolean } = {},
@@ -33,8 +25,6 @@ export function useDesktopFilesGuestGate(
   ) {
     setSettledAccount(account);
   }
-  // Routine account refreshes briefly report loading. Keep the confirmed
-  // identity so they neither cancel a picker nor ask a signed-in user to sign in.
   const { status, accountId } = !requireAccount
     ? { status: 'signed-in' as const, accountId: null }
     : account.status === 'loading'
@@ -45,7 +35,6 @@ export function useDesktopFilesGuestGate(
     const current = { status, accountId, scope };
     activation.current = current;
     return (): void => {
-      // Invalidate on unmount as well as account/scope changes.
       if (activation.current === current)
         activation.current = { ...current, status: 'loading' };
     };

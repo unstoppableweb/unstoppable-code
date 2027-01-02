@@ -4,15 +4,11 @@ import { release, version } from 'node:os';
 import { join } from 'node:path';
 
 const REPO_ROOT = join(__dirname, '..', '..', '..', '..');
-/** Uploaded by the PlatformServices job as its `platform-contracts-*` artifact. */
 const EVIDENCE_DIR = join(REPO_ROOT, '.cache', 'platform-contracts');
 
 export interface EvidenceRecorder {
-  /** Keyed by `name`; carries the running test's full name for `jest-results.json`. */
   record(name: string, observation: unknown): void;
-  /** For hooks: `currentTestName` there is the last test's, so none is kept. */
   recordSuite(name: string, observation: unknown): void;
-  /** Writes `git-read-<suite>-<platform>.json` in CI, when anything was recorded. */
   flush(): void;
 }
 
@@ -28,11 +24,6 @@ function output(file: string, args: string[]): string | null {
   }
 }
 
-/**
- * Native observations for the coordinator to cite. Supplementary only: every
- * case still asserts its expectation, and recording happens before asserting
- * so a failing case keeps its observation.
- */
 export function evidenceRecorder(suite: string): EvidenceRecorder {
   const cases: Record<string, { test: string | null; observation: unknown }> =
     {};
@@ -59,9 +50,7 @@ export function evidenceRecorder(suite: string): EvidenceRecorder {
         osVersion: version(),
         node: process.versions.node,
         uv: process.versions.uv,
-        // A container or runner user may not own the checkout.
         checkoutHead: output('git', ['-c', 'safe.directory=*', '-C', REPO_ROOT, 'rev-parse', 'HEAD']), // prettier-ignore
-        // The first `git` on this process's PATH; suites record any other they run.
         pathGit: output('git', ['--version']),
         run: {
           repository: env('GITHUB_REPOSITORY'),

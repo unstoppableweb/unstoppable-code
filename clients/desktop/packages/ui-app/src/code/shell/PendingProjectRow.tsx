@@ -7,35 +7,17 @@ import {
 } from '@canopy/ui-shared/components';
 import { FailedProjectRow, ProjectStatusRow } from './FailedProjectRow';
 
-/**
- * A project the host is still adding: a clone that has not produced a
- * workspace row yet. The host owns the lifecycle and every policy decision
- * (which actions are allowed, when the row goes away); this is presentation.
- */
 export interface SidebarPendingProject {
   readonly id: string;
   readonly name: string;
   readonly appearance?: ProjectAppearance;
   readonly multiRepo?: boolean;
   readonly status: 'cloning' | 'cancelling' | 'failed';
-  /** Replaces the default status line while the row is not failed. */
   readonly statusText?: string;
-  /** Failure detail, or the reason an unresolved row stopped. */
   readonly message?: string;
-  /**
-   * False when the host can no longer tell whether work is still happening,
-   * so the row must not show motion. Defaults to true for non-failed rows.
-   */
   readonly active?: boolean;
-  /** True while a Retry is being submitted; disables the control. */
   readonly retrying?: boolean;
   readonly onRetry?: () => void;
-  /**
-   * Stops a running clone. Offered on a `cloning` row only; after a click the
-   * row shows "Cancelling…" with the control disabled until the host's next
-   * snapshot moves or removes it. A rejection is reported in the row, which
-   * offers Cancel again.
-   */
   readonly onCancel?: () => Promise<void>;
   readonly onDismiss?: () => void;
 }
@@ -74,9 +56,6 @@ export function PendingProjectRow({
   }
   const cloning = project.status === 'cloning';
   const onCancel = cloning ? project.onCancel : undefined;
-  // From the click until the host answers, the row reads as cancelling. A
-  // job that stopped being cancellable first (the host ignored the Cancel)
-  // drops `onCancel`, and the row reads as cloning again.
   const cancelPending = cancelSent && onCancel !== undefined;
   const statusLine = [
     cancelPending
@@ -91,9 +70,6 @@ export function PendingProjectRow({
     if (onCancel === undefined || cancelSent) return;
     setCancelSent(true);
     setCancelFailed(false);
-    // The host's next snapshot moves the row to cancelling or removes it, so
-    // the pending state is held after success. The Cancel was clicked here,
-    // so its failure is reported here, and the row offers Cancel again.
     void onCancel().catch((): void => {
       setCancelSent(false);
       setCancelFailed(true);
@@ -112,12 +88,11 @@ export function PendingProjectRow({
         onDismiss={project.onDismiss}
         indicator={
           project.active !== false && (
-            <span
-              className="flex shrink-0 fg-tertiary"
-              data-testid={`sidebar-pending-project-spinner-${project.id}`}
-            >
-              <LoadingSpinner sizePx={14} />
-            </span>
+            <LoadingSpinner
+              sizePx={12}
+              tone="accent"
+              dataTestId={`sidebar-pending-project-spinner-${project.id}`}
+            />
           )
         }
       >

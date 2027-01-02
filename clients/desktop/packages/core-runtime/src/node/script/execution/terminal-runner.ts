@@ -1,6 +1,7 @@
 import { TERMINAL_USER_CLOSE_SIGNAL } from '@canopy/protocol/terminal';
 
 import type { WorkerTerminalPort } from '../../terminal/ports';
+import type { ScriptOutputMask } from './output-masking';
 import {
   MAX_SCRIPT_OUTPUT_BYTES,
   type ScriptProcessHost,
@@ -18,13 +19,11 @@ import {
   type ScriptShellCommand,
 } from './shell-command';
 
-/** The `worker.terminal` operations a terminal-backed run uses. */
 export type ScriptTerminalPort = Pick<
   WorkerTerminalPort,
   'create' | 'kill' | 'release' | 'lowerPriority' | 'addEventListener'
 >;
 
-/** The host facts a terminal-backed run reads, as the process runner does. */
 export type ScriptTerminalHost = Pick<
   ScriptProcessHost,
   | 'platform'
@@ -36,36 +35,23 @@ export type ScriptTerminalHost = Pick<
   | 'prepareLaunch'
   | 'assertStartAllowed'
 > & {
-  /**
-   * Whether the host's interfaces reveal a run's terminal when it starts:
-   * presentation intent, so the host decides it. Omitted, they do not.
-   */
   revealTerminal?(tracking: ScriptRunTracking): boolean;
 };
 
 export interface RunScriptTerminalOptions {
   script: string;
   cwd: string;
-  /**
-   * Exactly the terminal's environment, with nothing laid under it. Omitted,
-   * the terminal starts with the worktree's environment.
-   */
   env?: NodeJS.ProcessEnv;
   shell?: ScriptCommandShell;
-  /** `login` starts a POSIX shell with `-l` instead of `-li`. */
   shellStartup?: 'interactive' | 'login';
-  /** Null or omitted runs without a timeout. */
   timeoutMs?: number | null;
   onChunk?: (lines: string[]) => void;
+  mask?: ScriptOutputMask;
   signal?: AbortSignal;
-  /** The worktree owns the terminal; a run without one is refused. */
   tracking?: ScriptRunTracking;
   backgroundPriority?: boolean;
-  /** The terminal's title; defaults to the script's label. */
   title?: string;
-  /** Overrides the host's {@link ScriptTerminalHost.revealTerminal}. */
   focus?: boolean;
-  /** Called synchronously after the terminal is registered for teardown. */
   onProcessStarted?: () => void;
 }
 
@@ -98,16 +84,6 @@ function failedBeforeStart(
   };
 }
 
-/**
- * Run a script in a terminal the worker owns for its worktree (moved from
- * Electron main's interactive runner, CAN-5082), as the CAN-5062 goldens
- * pin: the managed command gets exactly `env` and `cwd`, output is kept to
- * 256 KiB and split into lines for observers, a timeout or stop kills the
- * terminal, and a terminal its user closed is cancelled. The terminal takes
- * its own `terminal` execution lease, so the run registers no script
- * process. A start the host's fences refuse throws; every other failure
- * resolves.
- */
 export async function runScriptTerminal(
   host: ScriptTerminalHost,
   loadTerminals: () => Promise<ScriptTerminalPort>,
@@ -115,6 +91,7 @@ export async function runScriptTerminal(
   options: RunScriptTerminalOptions,
 ): Promise<ScriptProcessOutcome> {
   const startTime = Date.now();
+  const { mask } = options;
   const tracking = options.tracking;
   if (!tracking?.projectId || !tracking.worktreeId) {
     return failedBeforeStart(
@@ -134,7 +111,7 @@ export async function runScriptTerminal(
     });
   } catch (error) {
     return failedBeforeStart(
-      String(error),
+      mask?.text(String(error)) ?? String(error),
       startTime,
       'shell-unavailable',
       options.onChunk,
@@ -161,8 +138,8 @@ export async function runScriptTerminal(
       exit.resolve = done;
     });
 
-    // PTY chunks can split a multibyte character; decode across them.
     const decoder = new TextDecoder();
+    const masked = mask?.stream();
     const appendText = (text: string): void => {
       if (Buffer.byteLength(output, 'utf8') < MAX_SCRIPT_OUTPUT_BYTES) {
         output = `${output}${text}`;
@@ -182,7 +159,7 @@ export async function runScriptTerminal(
       }
       if (lines.length > 0) options.onChunk?.(lines);
     };
-    const emitChunk = (chunk: Uint8Array): void => {
+    const emitChunk = (chunk: Buffer): void => {
       outputBytes += chunk.length;
       appendText(decoder.decode(chunk, { stream: true }));
     };
@@ -191,6 +168,7 @@ export async function runScriptTerminal(
       if (settled) return;
       settled = true;
       if (timeoutTimer) clearTimeout(timeoutTimer);
+      if (masked) emitChunk(masked.end(exitCode !== 0 || signal !== null));
       appendText(decoder.decode());
       if (lineBuffer.length > 0) options.onChunk?.([lineBuffer]);
       unsubscribeEvents();
@@ -226,7 +204,8 @@ export async function runScriptTerminal(
       if (terminalId === null) return;
       if (event.type === 'output') {
         if (event.payload.terminalId === terminalId) {
-          emitChunk(Buffer.from(event.payload.data));
+          const chunk = Buffer.from(event.payload.data);
+          emitChunk(masked ? masked.write(chunk) : chunk);
         }
       } else if (
         event.type === 'exit' &&
@@ -271,9 +250,6 @@ export async function runScriptTerminal(
             options.focus ?? host.revealTerminal?.(tracking) ?? false,
         },
         cwd: options.cwd,
-        // An explicit environment is an exact process boundary, not an
-        // overlay on the worktree's: shared-container runs keep Canopy-held
-        // and user-assigned secrets out of the terminal this way.
         ...(options.env ? { environment: options.env } : {}),
       });
       terminalId = session.id;
@@ -284,7 +260,7 @@ export async function runScriptTerminal(
       unsubscribeEvents();
       shell.cleanup?.();
       const failed = failedBeforeStart(
-        String(error),
+        mask?.text(String(error)) ?? String(error),
         startTime,
         'spawn-failed',
         options.onChunk,

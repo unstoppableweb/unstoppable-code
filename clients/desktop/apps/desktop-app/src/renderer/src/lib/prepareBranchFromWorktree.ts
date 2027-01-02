@@ -5,22 +5,18 @@ import { useBranchFromStore } from '@/stores/branchFromStore';
 export type BranchFromWorktreePreparation =
   | { status: 'ready' }
   | { status: 'cancelled' }
-  | { status: 'failed'; retryable: true };
+  | { status: 'failed'; retryable: true }
+  | { status: 'needs_person' };
 
 export interface PrepareBranchFromWorktreeOptions {
-  uncommittedChanges?: 'prompt' | 'leave-in-source';
+  uncommittedChanges?: 'prompt' | 'leave-in-source' | 'needs-person';
 }
 
-/**
- * Refreshes the source worktree's status. When that fails, says so under its
- * top bar, where branching started, unless a git action started meanwhile.
- */
 async function refreshSourceStatus(
   projectId: string,
   worktreeId: string,
   showFailure: boolean,
 ): Promise<boolean> {
-  // Load lazily: see the commit below.
   const { gitActionFailureRaiser } = await import('@/stores/githubStore');
   const raiseFailure = gitActionFailureRaiser(projectId, worktreeId);
   const refreshed = await useProjectsStore
@@ -35,10 +31,6 @@ async function refreshSourceStatus(
   return refreshed;
 }
 
-/**
- * Warn before branching from a dirty worktree and, when requested, finish the
- * existing local-only commit flow before allowing worktree creation to start.
- */
 export async function prepareBranchFromWorktree(
   projectId: string,
   worktreeId: string,
@@ -58,6 +50,9 @@ export async function prepareBranchFromWorktree(
   if (options.uncommittedChanges === 'leave-in-source') {
     return { status: 'ready' };
   }
+  if (options.uncommittedChanges === 'needs-person') {
+    return { status: 'needs_person' };
+  }
 
   const choice = await useBranchFromStore
     .getState()
@@ -65,9 +60,6 @@ export async function prepareBranchFromWorktree(
   if (choice === null) return { status: 'cancelled' };
   if (choice === 'do-not-commit') return { status: 'ready' };
 
-  // Load lazily to avoid adding githubStore to the chat/projects store module
-  // initialization cycle. This is the same commit-only flow used by the Git
-  // actions UI, including generated-message review when that preference is on.
   const { useGitHubStore } = await import('@/stores/githubStore');
   const gitHubState = useGitHubStore.getState();
   if (
@@ -81,9 +73,6 @@ export async function prepareBranchFromWorktree(
   }
   await useGitHubStore.getState().commitOnly(projectId, worktreeId);
 
-  // commitOnly resolves for cancellation and handled failures too. Re-read
-  // local Git state so branching proceeds only when every source repo is now
-  // clean.
   const refreshedAfterCommit = await refreshSourceStatus(
     projectId,
     worktreeId,

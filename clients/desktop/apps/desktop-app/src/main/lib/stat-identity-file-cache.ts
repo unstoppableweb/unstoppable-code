@@ -2,17 +2,6 @@ import type { BigIntStats } from 'node:fs';
 import { readFile, stat } from 'node:fs/promises';
 import { isMissingFileError } from './fs-utils';
 
-/**
- * CAN-6933: parsed files keyed by the identity of the file they came from.
- * Every request stats the file. Any change of device, inode, size,
- * modification or change time re-reads it, and a stat error drops the entry
- * and is never answered from the cache. A missing file is re-stated on every
- * request. A read or parse failure caches nothing, so the next call reads
- * again.
- *
- * Limit: a same-size rewrite that leaves the inode and both timestamps
- * unchanged is served stale.
- */
 const ENTRY_LIMIT = 512;
 
 export type CachedRead<T> =
@@ -26,16 +15,8 @@ export interface StatIdentityFileCache<T> {
 
 export interface StatIdentityFileCacheOptions<T> {
   parse: (raw: string, path: string) => T;
-  /** Called before every stat; lets a caller count metadata reads. */
   onStat?: () => void;
-  /** Called before every file read (a miss). */
   onRead?: () => void;
-  /**
-   * Concurrent misses for the same path and identity share one read and
-   * parse. Off by default. Every caller then receives its own
-   * `structuredClone`, so `T` must be structured-cloneable. A joined read
-   * that rejects reaches every joiner and leaves nothing in flight.
-   */
   joinInFlight?: boolean;
 }
 
@@ -43,7 +24,6 @@ function identityOf(info: BigIntStats): string {
   return `${info.dev}:${info.ino}:${info.size}:${info.mtimeNs}:${info.ctimeNs}`;
 }
 
-/** One cache per instance: entries, the entry limit and in-flight reads. */
 export function createStatIdentityFileCache<T>(
   options: StatIdentityFileCacheOptions<T>,
 ): StatIdentityFileCache<T> {
@@ -55,7 +35,6 @@ export function createStatIdentityFileCache<T>(
     string,
     { readonly identity: string; readonly read: Promise<CachedRead<T>> }
   >();
-  // Bumped by `clear()`, so a read that started before it stores nothing.
   let generation = 0;
 
   const remember = (
@@ -84,7 +63,6 @@ export function createStatIdentityFileCache<T>(
       throw error;
     }
     const value = options.parse(raw, path);
-    // A file replaced while it was read keeps no entry.
     const after = await stat(path, { bigint: true }).catch(() => null);
     if (after && identityOf(after) === identity && generation === started)
       remember(path, { identity, value: structuredClone(value) });
@@ -113,13 +91,11 @@ export function createStatIdentityFileCache<T>(
       entries.delete(path);
       if (cached?.identity === identity) {
         remember(path, cached);
-        // Callers own what they receive; the cached parse stays untouched.
         return { state: 'present', value: structuredClone(cached.value) };
       }
       if (!options.joinInFlight) return readAndParse(path, identity, started);
       const running = inFlight.get(path);
       if (running?.identity === identity) return copyOf(await running.read);
-      // A different identity starts its own read; the newest one is joinable.
       const read = readAndParse(path, identity, started);
       const slot = { identity, read };
       inFlight.set(path, slot);
@@ -127,8 +103,6 @@ export function createStatIdentityFileCache<T>(
         if (inFlight.get(path) === slot) inFlight.delete(path);
       };
       read.then(release, release);
-      // Joiners resume after this caller may already hold the value, so
-      // nobody receives the shared parse itself.
       return copyOf(await read);
     },
     clear() {

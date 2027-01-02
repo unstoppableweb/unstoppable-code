@@ -39,7 +39,6 @@ export async function assertCurrentCuratedCatalogCredentials(
   }
 }
 
-/** A network failure or a server-side (5xx) failure, nothing else. */
 export function catalogOutage(error: unknown): boolean {
   return (
     error instanceof CanopyCloudClientError &&

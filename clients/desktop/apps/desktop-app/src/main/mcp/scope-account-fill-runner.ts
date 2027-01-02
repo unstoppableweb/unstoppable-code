@@ -36,17 +36,8 @@ import {
 import { organizationLayerForWorkspace } from '../organization-capabilities/service';
 import { projectMayHoldSharedRun } from './shared-run-chats';
 
-// ---------------------------------------------------------------------------
-// Runs the "All projects" fill on this computer (CAN-7661): for every project
-// after each account list the cloud sends, and for a project whose config was
-// just written. One run at a time; nothing is shown to the person.
-// ---------------------------------------------------------------------------
-
-/** How old a list may be before a written project waits for a newer one. */
 const FRESH_MS = 60_000;
-/** While there are claims, how often every project is asked again. */
 const REWALK_MS = 10 * 60_000;
-/** How long a save between its exclusions and its claim holds other claims. */
 const HOLD_MS = 5 * 60_000;
 
 interface Read extends McpScopeAccountsSnapshot {
@@ -61,7 +52,6 @@ const written = new Set<string>();
 let chain: Promise<void> = Promise.resolve();
 let watchingWrites = false;
 
-/** A claim a Projects editor save is about to make (CAN-8553). */
 export interface McpScopeClaimHold {
   readonly accountId: string;
   readonly scopeKey: string;
@@ -69,7 +59,6 @@ export interface McpScopeClaimHold {
   readonly claimId: string;
 }
 
-/** Holds by scope and server; a second save's hold replaces the first's. */
 const holds = new Map<string, McpScopeClaimHold & { readonly until: number }>();
 
 function holdKey(
@@ -78,21 +67,10 @@ function holdKey(
   return `${hold.scopeKey}\n${hold.serverKey}`;
 }
 
-/**
- * Until the claim `hold` names is listed, or the save gives it up, this
- * computer applies no other claim of its scope and server. A save records
- * its left-out projects first, and each of those writes starts a fill: the
- * claim it replaces would otherwise answer them again, and the new claim
- * would then move them.
- */
 function holdMcpScopeClaims(hold: McpScopeClaimHold): void {
   holds.set(holdKey(hold), { ...hold, until: Date.now() + HOLD_MS });
 }
 
-/**
- * The save gave up its claim (refused): every claim applies again, and the
- * projects are asked again from the last list.
- */
 export function releaseMcpScopeClaimHold(
   hold: Pick<McpScopeClaimHold, 'scopeKey' | 'serverKey' | 'claimId'>,
 ): void {
@@ -102,16 +80,10 @@ export function releaseMcpScopeClaimHold(
   if (latest !== undefined) void mcpScopeAccountsRead(latest);
 }
 
-/**
- * Whether no hold keeps `claim` back from `accountId`'s projects now. Asked
- * inside each project's write, so a walk that started before a save still
- * sees its hold. Ended holds are dropped.
- */
 function admitted(accountId: string, claim: McpScopeClaim): boolean {
   const hold = holds.get(holdKey(claim));
   if (hold === undefined) return true;
   if (hold.until <= Date.now()) {
-    // Its save gave up long ago: the next list asks every project again.
     holds.delete(holdKey(claim));
     walked = undefined;
     return true;
@@ -119,7 +91,6 @@ function admitted(accountId: string, claim: McpScopeClaim): boolean {
   return hold.accountId !== accountId || hold.claimId === claim.claimId;
 }
 
-/** The list's content, whatever order it came in. */
 function digestOf(snapshot: McpScopeAccountsSnapshot): string {
   const claims = snapshot.claims.map((claim) =>
     [
@@ -141,13 +112,6 @@ function digestOf(snapshot: McpScopeAccountsSnapshot): string {
     .digest('hex');
 }
 
-/**
- * Queues `run` after every earlier one. Queued from outside the caller's
- * storage admission, commit scope and lock-free step: a project's write
- * announces itself from inside them, even under a manifest lock (a returning
- * chat's save), and its fill runs later, on its own, waiting for that lock
- * like any other writer.
- */
 function enqueue(run: () => Promise<void>): Promise<void> {
   chain = outsideStorageAdmission(() =>
     outsideW5CommitScope(() =>
@@ -161,12 +125,10 @@ function enqueue(run: () => Promise<void>): Promise<void> {
   return chain;
 }
 
-/** Each window reloads the project, so a save there starts from the fill. */
 function reloadInEveryWindow(workspaceId: string): void {
   sendToAllWindows(IPC_CHANNELS.workspaceWorktreesUpdated, { workspaceId });
 }
 
-/** Fills `projectIds` (every project when undefined) from `read`. */
 async function fill(
   read: Read,
   projectIds?: readonly string[],
@@ -177,8 +139,6 @@ async function fill(
       claims: read.claims,
       admits: (claim) => admitted(read.accountId, claim),
       connectionIds: read.connectionIds,
-      // Stops once the person signs in as someone else, or a list with other
-      // claims or accounts arrives.
       validateCurrent: async () => {
         const credentials = await resolveCanopyCloudCredentialContext();
         if (
@@ -196,11 +156,6 @@ async function fill(
   return failures;
 }
 
-/**
- * Takes one account list fetched from the cloud, or null for one without
- * claims to give (an older cloud, another account, signed out). Answers once
- * every run queued so far has ended.
- */
 export function mcpScopeAccountsRead(
   snapshot: McpScopeAccountsSnapshot | null,
 ): Promise<void> {
@@ -217,7 +172,6 @@ export function mcpScopeAccountsRead(
     readAt: Date.now(),
   };
   latest = read;
-  // A list naming the held claim ends the hold: its save landed.
   for (const claim of read.claims) {
     const hold = holds.get(holdKey(claim));
     if (hold?.claimId === claim.claimId && hold.accountId === read.accountId)
@@ -229,11 +183,8 @@ export function mcpScopeAccountsRead(
   }
   if (!walkDue(read) && failed.size === 0) return chain;
   return enqueue(async () => {
-    // A newer list with other content queued its own run.
     if (latest?.digest !== read.digest || latest.owner !== read.owner) return;
     if (walkDue(read)) {
-      // A walk cut off part way leaves projects of this list, so the next
-      // list walks again, whatever its content.
       walked = undefined;
       const failures = await fill(read);
       walked = { digest: read.digest, at: Date.now() };
@@ -247,7 +198,6 @@ export function mcpScopeAccountsRead(
   });
 }
 
-/** Every project is asked for new content, and again now and then. */
 function walkDue(read: Read): boolean {
   return (
     walked?.digest !== read.digest ||
@@ -255,7 +205,6 @@ function walkDue(read: Read): boolean {
   );
 }
 
-/** A project's config was written: a new, moved or edited project. */
 function projectWritten(workspaceId: string): void {
   if (!latest?.claims.length) return;
   written.add(workspaceId);
@@ -263,8 +212,6 @@ function projectWritten(workspaceId: string): void {
     const projectIds = [...written];
     written.clear();
     if (projectIds.length === 0) return;
-    // An old list can name a claim since ended: read a newer one first. One
-    // that can't be read leaves them for the next list.
     if (latest !== undefined && Date.now() - latest.readAt > FRESH_MS)
       await listAccountMcpConnections().catch((error: unknown) => {
         projectIds.forEach((id) => failed.add(id));
@@ -278,18 +225,10 @@ function projectWritten(workspaceId: string): void {
   });
 }
 
-/** Fills from every account list main fetches from now on. */
 export function startMcpScopeAccountFills(): void {
   subscribeMcpScopeAccounts(mcpScopeAccountsRead);
 }
 
-// ---------------------------------------------------------------------------
-// The Projects editor's "All projects" on this computer (CAN-8553): what each
-// project of a scope recorded for a connector's claims, and the exclusions a
-// save records before its claim.
-// ---------------------------------------------------------------------------
-
-/** The list the runner last took, while it is the signed-in account's. */
 async function signedInScopeAccounts(): Promise<Pick<
   McpScopeAccountsSnapshot,
   'accountId' | 'storedClaims' | 'connectionIds'
@@ -303,12 +242,6 @@ async function signedInScopeAccounts(): Promise<Pick<
     : null;
 }
 
-/**
- * The scope's stored claim of `serverKey`, whatever its account's state, so a
- * save names the claim it replaces: the claims the runner fills from leave
- * out one whose account is turned off or disconnected, yet the cloud refuses
- * a claim that doesn't name it.
- */
 function storedScopeClaim(
   accounts: Pick<McpScopeAccountsSnapshot, 'storedClaims'>,
   scopeKey: string,
@@ -321,14 +254,6 @@ function storedScopeClaim(
   );
 }
 
-/**
- * The selected scope's projects among `projectIds`, each with what it holds
- * for `serverKey`'s claims, and the scope's stored claim. Null without a
- * signed-in account whose cloud lists claims: the editor then offers no "All
- * projects".
- * `fresh` reads the account list again first, so the fill runner has the
- * claim a save just made or ended.
- */
 export async function readMcpScopeProjects(
   request: McpScopeProjectsRequest,
 ): Promise<McpScopeProjectsRead | null> {
@@ -377,7 +302,6 @@ export async function readMcpScopeProjects(
         ),
     });
   }
-  // A refresh under the same account can also replace the stored claim.
   if ((await signedInScopeAccounts()) !== accounts) return null;
   return {
     accountId: accounts.accountId,
@@ -391,22 +315,6 @@ function refused(message: string): WorkspacePluginsRefusedError {
   return new WorkspacePluginsRefusedError('invalid-change', message);
 }
 
-/**
- * Records each project as answered for a claim about to be made, without
- * its account (CAN-8553), before the claim exists: a save cut off between
- * them leaves the projects off, never filled. First the account list is read
- * again, and the save refused unless the scope's stored claim is still the
- * one it replaces, which the cloud requires of the claim. Each write checks
- * the signed-in account is the one the editor read, the project is still of
- * the claim's scope, and its record is still what the editor read: a fill
- * since refuses it, and the editor reads again. Until the claim is listed, no
- * other claim of the scope and server reaches a project here.
- *
- * A claim refused after this, by a change on another device meanwhile, leaves
- * its projects recorded for a claim that never lands: the claim they had
- * before then keeps each as it was, giving none an account it didn't have,
- * and only an account it was about to add stays off, as the person chose.
- */
 export async function excludeMcpScopeClaimProjects(
   request: McpScopeClaimProjectsExclusion,
 ): Promise<void> {
@@ -423,13 +331,11 @@ export async function excludeMcpScopeClaimProjects(
     await requireStoredClaim(request);
     await stampExclusions(request, validateCurrent);
   } catch (error) {
-    // No claim follows: every claim applies here again.
     releaseMcpScopeClaimHold({ scopeKey, serverKey, claimId });
     throw error;
   }
 }
 
-/** Refuses unless the scope's stored claim, read again now, is `expectedClaimId`. */
 async function requireStoredClaim({
   accountId,
   scopeKey,
@@ -476,8 +382,6 @@ async function stampExclusions(
       change: {
         kind: 'applyMcpScopeAccounts',
         apply: (config, { ownerMalformed }) => {
-          // Recheck the daemon's preimage and the editor's snapshot under
-          // the existing W5 manifest reservation. Never rebase a stale stamp.
           if (
             !row ||
             ownerMalformed ||

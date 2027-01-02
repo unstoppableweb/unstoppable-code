@@ -13,17 +13,10 @@ function errorCode(error: unknown): unknown {
 }
 
 export interface CoworkProjectMatcher {
-  /** Refreshes the cached id-map when the file's mtime/size changed. */
   refresh(): Promise<void>;
-  /** Whether a monitor's project matches a chat-scope project (including legacy cowork ids). */
   sameProject(monitorProjectId: string, scopeProjectId: string): boolean;
 }
 
-/**
- * Stat-cached read-only view of `<dataRoot>/cowork-migration-map.json` so
- * `core-daemon` Bot monitors can match legacy cowork project IDs to their
- * migrated workspace IDs without importing Electron main's map module.
- */
 export function createCoworkProjectMatcher(
   dataRoot: string,
 ): CoworkProjectMatcher {

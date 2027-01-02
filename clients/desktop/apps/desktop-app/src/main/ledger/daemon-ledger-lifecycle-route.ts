@@ -21,23 +21,10 @@ import { LEDGER_SYNC_CONTROL_ORDER_SCHEMA_REVISION } from '@canopy/protocol/cano
 import type { z } from 'zod';
 import { onLedgerStore } from './daemon-ledger-route';
 
-/*
- * Electron main's participants of the Agent Ledger lifecycle and session-end
- * sweep, sent to core-daemon, which runs them (CAN-9905 LG-3b1, Rulings
- * 16:18 and 16:56 UK Dec 14). Every one is a daemon call over main's own
- * proven-peer session, with nothing done in process: a daemon that cannot
- * take it refuses it as STORAGE_UNAVAILABLE, and the façades keep their
- * never-throwing contracts on top.
- *
- * LG-3b2 adds sync's controls, main's bookkeeping lookups and the title
- * orchestrator's four steps; LG-4 the Feed's three reads.
- */
-
 type CaptureParams = z.input<
   (typeof LEDGER_LIFECYCLE_QUERY_DEFINITIONS)['core.ledger.workspace.capture']['params']
 >;
 
-/** On main's Ledger connection, which holds `core.ledger.host`. */
 const onLedgerHost = <T>(
   operation: string,
   call: Parameters<typeof onLedgerStore<T>>[1],
@@ -124,12 +111,6 @@ export async function endLedgerSessionOnDaemon(
   return outcome;
 }
 
-/**
- * Sends one sync control. `order` (CAN-9905 A2b) goes out only with an On,
- * Off or stop, and only when the daemon advertises revision 2 or later of the
- * operation: an older daemon rejects unknown params, so it gets exactly the
- * control. Facts, request and guest rebind always go out unordered, as before.
- */
 export async function controlLedgerSyncOnDaemon(
   control: LedgerSyncControl,
   order?: LedgerSyncControlOrder,
@@ -149,7 +130,6 @@ export async function controlLedgerSyncOnDaemon(
   });
 }
 
-/** A container's or a workflow owner's scope, minting it on first use. */
 export async function resolveLedgerScopeOnDaemon(
   target:
     | {
@@ -189,7 +169,6 @@ type ScopeLookup = z.input<
   (typeof LEDGER_BOOKKEEPING_QUERY_DEFINITIONS)['core.ledger.scope.get']['params']
 >['lookup'];
 
-/** A stored scope, never minted; null when there is none. */
 export async function getLedgerScopeOnDaemon(
   lookup: ScopeLookup,
 ): Promise<LedgerBoundScopeValue | null> {
@@ -203,7 +182,6 @@ export async function getLedgerScopeOnDaemon(
   return scope;
 }
 
-/** Which of these Summary publication keys already hold a receipt. */
 export async function listLedgerPublishedKeysOnDaemon(
   ledgerId: string,
   idempotencyKeys: readonly string[],
@@ -220,11 +198,6 @@ export async function listLedgerPublishedKeysOnDaemon(
   return keys;
 }
 
-/**
- * Publishes one Summary snapshot on the daemon, which binds the Summary
- * helper for it (CAN-9905 sumpub). A projection the daemon rejects as
- * invalid stays a typed operation error, so the publisher stops retrying it.
- */
 export async function publishLedgerSummaryOnDaemon(
   scope: {
     readonly container: LedgerContainer;
@@ -253,7 +226,6 @@ export async function publishLedgerSummaryOnDaemon(
   );
 }
 
-/** The title orchestrator's four steps on the daemon (gap fix 3). */
 export const LEDGER_PENDING_TITLES_ON_DAEMON = {
   list: async (): Promise<
     TitleQuery<'core.ledger.pendingTitle.list'>['records']
@@ -309,7 +281,6 @@ export const LEDGER_PENDING_TITLES_ON_DAEMON = {
   },
 };
 
-/** The Feed's three reads (LG-4); a view error is the result's value. */
 export const LEDGER_FEED_ON_DAEMON = {
   search: (
     params: FeedParams<'core.ledger.feed.search'>,

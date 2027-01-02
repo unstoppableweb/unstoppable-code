@@ -3,12 +3,10 @@ import type { JSX, ReactNode } from 'react';
 export interface CustomizeInstalledUnavailableProps {
   readonly title: string;
   readonly body: string;
-  /** The host's existing pairing or sign-in control; omitted when neither applies. */
   readonly action?: ReactNode;
   readonly dataTestId?: string;
 }
 
-/** Capability-gated Installed state: inventory cannot be read on this host yet. */
 export function CustomizeInstalledUnavailable({
   title,
   body,

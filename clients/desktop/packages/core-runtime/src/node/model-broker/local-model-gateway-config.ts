@@ -11,10 +11,6 @@ export function localGatewayConfigRevision(
   return createHash('sha256').update(JSON.stringify(fields)).digest('hex');
 }
 
-/**
- * The config as the strict shared shape, which has no kind: the kind travels
- * beside it, as the hosted gateway's does.
- */
 export function projectLocalGatewayConfig(file: {
   organizationId: string;
   config?: StoredLocalGatewayConfig | undefined;

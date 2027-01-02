@@ -8,7 +8,6 @@ export const SESSION_RESUME_NOTICE_COPY = {
   action: 'New chat with message',
 };
 
-/** Same optional recovery on desktop and Portal; never submits a prompt. */
 export function SessionResumeNotice({
   onCreateChat,
   disabled = false,

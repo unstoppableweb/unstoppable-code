@@ -7,13 +7,6 @@ import {
 } from '@/stores/botUpdatesStore';
 import { ReviewBotUpdateModal } from './ReviewBotUpdateModal';
 
-/**
- * Update available on a shared Bot's page (CAN-9529): asks main whether the
- * creator shared a newer version when the Bot opens, then offers Review
- * update or Not now. CAN-10655: a copy whose share stopped, or that this
- * account can no longer see, says it isn't getting updates. A Bot not
- * added from a share shows nothing.
- */
 export function BotUpdateHost({
   botId,
   name,

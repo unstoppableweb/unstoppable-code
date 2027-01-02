@@ -1,4 +1,4 @@
-import { readFile } from 'node:fs/promises';
+import { lstat, readFile } from 'node:fs/promises';
 import {
   createWorkspaceApprovalsManifestReader,
   createWorkspaceApprovalsStore,
@@ -7,22 +7,17 @@ import {
 } from '@canopy/core-runtime/node/agent/approvals/approvals-persistence';
 import type { WorkspaceConfigFile } from '@canopy/desktop-shared/types';
 import { guardBotStorage } from '../bots/bot-entry-guard';
-import { getProjectConfigFileCandidates, readCanopyJson } from './canopy-json';
+import { getProjectConfigFileCandidates, parseCanopyJson } from './canopy-json';
+import { isMissingFileError } from './fs-utils';
 import { getChatWorkspaceRootDir } from './paths';
 import { resolveProjectReferenceRepoPath } from './project-reference-repo';
-import { readWorkspaceConfig } from './workspace-persistence';
+import { readWorkspaceConfigDetailed } from './workspace-persistence';
 import { resolveWorkspaceReferenceRepoPath } from './workspace-reference-repo';
 import { approvalRuleRevisions } from '../approvals/live-approval-modes';
 import { logMainProcessError } from './main-process-logging';
 
 export type { WorkspaceApprovalsManifest, WorkspaceApprovalsReadResult };
 
-/**
- * The core daemon is the only writer of `workspace_approvals` on macOS, Linux
- * and Windows (CAN-9909). Electron main keeps the store for reads, for the
- * per-workspace barriers that make its readers wait while a daemon mutation is
- * in flight, and for the unconfirmed-save latches; its file writes refuse.
- */
 function refuseWorkspaceApprovalsWrite(): Promise<never> {
   return Promise.reject(
     new Error(
@@ -58,26 +53,44 @@ async function resolveManifestRepoRoot(
   return undefined;
 }
 
+async function mayBeBrokenLink(filePath: string): Promise<boolean> {
+  try {
+    return (await lstat(filePath)).isSymbolicLink();
+  } catch (error) {
+    return !isMissingFileError(error);
+  }
+}
+
 const manifestReader = createWorkspaceApprovalsManifestReader({
   resolveRepoRoot: async (workspaceId) => {
-    const config = await readWorkspaceConfig(workspaceId);
+    const { config, authority } =
+      await readWorkspaceConfigDetailed(workspaceId);
+    if (authority === 'unreadable')
+      throw new Error('The project configuration could not be read.');
     return resolveManifestRepoRoot(config);
   },
   canopyJson: {
     candidates: (dirPath) => getProjectConfigFileCandidates(dirPath),
     async read(dirPath) {
-      try {
-        const file = await readCanopyJson(dirPath);
-        return file === null
-          ? { kind: 'missing' }
-          : { kind: 'valid', path: dirPath, file };
-      } catch (error) {
-        return {
-          kind: 'invalid',
-          path: dirPath,
-          message: error instanceof Error ? error.message : String(error),
-        };
+      for (const candidate of getProjectConfigFileCandidates(dirPath)) {
+        try {
+          const raw = await readFile(candidate, 'utf8');
+          return {
+            kind: 'valid',
+            path: candidate,
+            file: parseCanopyJson(raw, candidate),
+          };
+        } catch (error) {
+          if (isMissingFileError(error) && !(await mayBeBrokenLink(candidate)))
+            continue;
+          return {
+            kind: 'invalid',
+            path: candidate,
+            message: error instanceof Error ? error.message : String(error),
+          };
+        }
       }
+      return { kind: 'missing' };
     },
   },
   revisions: approvalRuleRevisions,

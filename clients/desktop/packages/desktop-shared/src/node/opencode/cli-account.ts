@@ -47,9 +47,6 @@ const accountSchema = z
 
 export type CliAccountSnapshot = z.infer<typeof accountSchema>;
 
-/** Hosted authority using the CLI's existing explicit cloud-key credential.
- * Never reads or rewrites Electron's encrypted account replica.
- */
 export class CliOpenCodeAccount {
   readonly origin: string;
   readonly identity: string;
@@ -179,7 +176,6 @@ export class CliOpenCodeAccount {
     return snapshot;
   }
 
-  /** Only trusted brokers call this; never include it in a worker request. */
   authorization(): string {
     return `Bearer ${this.apiKey}`;
   }
@@ -201,7 +197,6 @@ export function createCliOpenCodeAccount(): CliOpenCodeAccount | undefined {
   return new CliOpenCodeAccount({ origin, apiKey });
 }
 
-/** Cloud credentials belong to the host, never selected executable children. */
 export function stripCliAccountCredentials<T extends string | undefined>(
   environment: Readonly<Record<string, T>>,
 ): Record<string, T> {

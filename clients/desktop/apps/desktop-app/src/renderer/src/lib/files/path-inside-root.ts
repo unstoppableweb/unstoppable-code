@@ -1,7 +1,3 @@
-/**
- * `filePath`'s path inside `rootPath`: '' for the root itself,
- * null when it is outside. Windows drive and UNC roots compare without case.
- */
 export function pathInsideRoot(
   filePath: string,
   rootPath: string,
@@ -26,13 +22,6 @@ export function pathInsideRoot(
     : null;
 }
 
-/**
- * The innermost of `roots` that holds `filePath`, and the path inside it
- * ('' for the root itself), or undefined when none does. The file viewer
- * opens a file under this root, and every share surface (the in-app
- * browser's `file:` page, chat file chips, changed-file cards) names the
- * file by it, so they all read the same share state (CAN-8241).
- */
 export function innermostRootOf<Root extends { readonly absolutePath: string }>(
   filePath: string,
   roots: readonly Root[],

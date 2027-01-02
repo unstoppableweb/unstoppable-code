@@ -3,14 +3,31 @@ import {
   CLAUDE_PLAN_MODE_READ_ONLY_TOOLS,
 } from '@canopy/desktop-shared/node/claude/claude-approval-adapter';
 import type {
-  ApprovalOutcome,
-  ApprovalSessionHandle,
-} from './claude-worker-host';
+  ApprovalCheck,
+  ApprovalRequestDetails,
+  ApprovalRuleTarget,
+} from '@canopy/desktop-shared/types';
 
-/**
- * A PreToolUse answer, the shape both a terminal worker's hook script and an
- * SDK hook callback return.
- */
+interface ApprovalOutcome {
+  decision: 'allow' | 'deny';
+  message?: string;
+  stopTurn?: boolean;
+  grantedByModeChange?: true;
+}
+
+interface ApprovalSessionHandle {
+  check(
+    check: ApprovalCheck,
+    display: {
+      title: string;
+      details: ApprovalRequestDetails;
+      suggestedTarget?: ApprovalRuleTarget;
+      toolUseId?: string;
+    },
+  ): Promise<ApprovalOutcome>;
+  dispose(): void;
+}
+
 export interface ClaudeHostPreToolUseOutput {
   continue?: false;
   stopReason?: string;
@@ -21,13 +38,9 @@ export interface ClaudeHostPreToolUseOutput {
   };
 }
 
-/** How the host checks a launch's tools. */
 export interface ClaudeHostToolGuardPolicy {
-  /** The launch is in plan mode: read-only tools only. */
   readonly planMode: boolean;
-  /** Full access: every tool is allowed once the payload parses. */
   readonly fullAccess: boolean;
-  /** The workspace root tool paths are checked against. */
   readonly cwd: string;
 }
 
@@ -51,12 +64,6 @@ function deny(reason: string): ClaudeHostPreToolUseOutput {
   };
 }
 
-/**
- * The host's decision on one Claude tool call (CAN-9909): the check a Claude
- * terminal worker's PreToolUse hook makes, and the one a displaced SDK launch
- * gets from the displaced Claude launch gate. Fails closed: no session, an
- * unreadable payload, or any check that doesn't answer `allow` is a denial.
- */
 export async function decideClaudeHostToolUse(
   session: ApprovalSessionHandle | undefined,
   payload: unknown,
@@ -81,7 +88,9 @@ export async function decideClaudeHostToolUse(
       },
     };
   }
-  const approval = approvalCheckForClaudeTool(toolName, toolInput, policy.cwd);
+  const approval = approvalCheckForClaudeTool(toolName, toolInput, policy.cwd, {
+    toolFolder: stringField(payload, 'cwd'),
+  });
   if (approval.failClosedReason) {
     return deny(approval.failClosedReason);
   }

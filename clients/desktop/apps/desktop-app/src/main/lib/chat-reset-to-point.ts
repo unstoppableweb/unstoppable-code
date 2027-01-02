@@ -32,7 +32,7 @@ import {
   captureWorkingTreeSha,
   diffTreeObjects,
   setGitTreeSnapshotRuntime,
-} from './git-tree-snapshot';
+} from './desktop-git-tree-snapshot';
 import { getResolvedGitExecutableForSpawn } from './git-executable';
 import { guardBotEntry } from '../bots/bot-entry-guard';
 import { isBotProjectId } from '@canopy/protocol/chat-targets';
@@ -42,12 +42,6 @@ setGitTreeSnapshotRuntime({
   environment: () => process.env,
 });
 
-/**
- * A reset-to-point restore the daemon does not take (CAN-9912 L6, Ruling
- * 13:51 Q3): no route, an unadvertised op, an unrouted or unregistered home,
- * or a scope or tree the checkout schema refuses. Never run in main and
- * never retried.
- */
 export function restoreUnserved(): CanopyOperationError {
   return new CanopyOperationError({
     kind: 'unavailable',
@@ -236,9 +230,7 @@ async function computeRevertChanges(
           ...(target.repoName ? { repoName: target.repoName } : {}),
         });
       }
-    } catch {
-      // Diff failures are non-fatal; the revert_info banner just shows fewer files.
-    }
+    } catch {}
   }
   let totalInsertions = 0;
   let totalDeletions = 0;
@@ -254,6 +246,7 @@ export interface ChatResetToPointParams {
   worktreeId: string;
   chatId: string;
   userMessageId: string;
+  assertCanRemove?: () => void;
 }
 
 export async function resetChatToPoint(
@@ -261,11 +254,6 @@ export async function resetChatToPoint(
 ): Promise<PersistedChatTab> {
   const { projectId, worktreeId, chatId, userMessageId } = params;
 
-  // Worktree chats only — the feature is git-centric. Bot chats are not
-  // project checkouts: the app never makes a Bot home a repository and no
-  // Bot turn is snapshotted. Restoring a Bot home would reset the whole
-  // folder and rewrite or delete the Bot's AGENTS.md/CLAUDE.md instructions
-  // and its managed attachments and notes (CAN-9132).
   if (isCoworkWorkspace(projectId) || isBotProjectId(projectId)) {
     throw new Error('Revert is only supported for worktree chats');
   }
@@ -304,18 +292,11 @@ export async function resetChatToPoint(
 
   const repoTargets = await resolveRepoTargets(projectId, worktreeId, turnRefs);
 
-  // Capture pre-revert state so we can compute the diff that's being undone.
-  // Done before any restore so the snapshot reflects the user's actual
-  // pre-click state. Non-fatal on failure.
   const { preRevertTrees } = await captureRevertDiffs(repoTargets);
 
-  // CAN-9912 L6 (Ruling 13:51): a code-review or plan-explore chat restores
-  // the worktree it borrows; main never restores a checkout itself.
   const scopeIds = resolveWorktreeTargetIds(projectId, worktreeId);
 
-  // Restore is sequential; on per-repo failure surface which repos already
-  // restored so the user knows the workspace is partially restored.
-  // Validation above guarantees every repo has a captured snapshot.
+  params.assertCanRemove?.();
   for (let index = 0; index < repoTargets.length; index += 1) {
     const target = repoTargets[index];
     try {
@@ -348,11 +329,7 @@ export async function resetChatToPoint(
           '[chat-reset-to-point] repository restore failed',
           cause,
         );
-      } catch {
-        // Diagnostics must preserve the existing restore rejection.
-      }
-      // Nothing restored and nothing sent (CAN-9912): the typed refusal, so
-      // the window shows the outage and can retry.
+      } catch {}
       if (
         index === 0 &&
         (isCheckoutWriteUnsent(cause) || isRestoreUnserved(cause))
@@ -366,7 +343,6 @@ export async function resetChatToPoint(
       const error = new Error(
         `Failed to restore ${target.repoPath} (repo ${index + 1} of ${repoTargets.length}).${partial} Cause: ${detail}`,
       );
-      // `cause` would change readIpcOperationFailure and renderer behavior.
       Object.defineProperty(error, 'restoreError', {
         value: cause,
         enumerable: false,
@@ -375,8 +351,6 @@ export async function resetChatToPoint(
     }
   }
 
-  // Compute the diff that was rolled back: from pre-revert state back to the
-  // snapshot. Used both for the in-transcript banner and the attachment body.
   const { files, totalInsertions, totalDeletions } = await computeRevertChanges(
     repoTargets,
     preRevertTrees,
@@ -398,8 +372,6 @@ export async function resetChatToPoint(
       ),
     );
   } catch {
-    // Attachment generation is best-effort. The revert still completes; the
-    // next user message just won't carry the synthetic summary file.
     attachmentPath = undefined;
   }
 
@@ -422,9 +394,6 @@ export async function resetChatToPoint(
     timestamp,
   };
 
-  // Git restoration can outlive the snapshot read above. Apply the result
-  // against the latest canonical state so concurrent messages survive and
-  // question cleanup cannot be discarded as a stale compatibility write.
   const { getChatStateService } =
     await import('../services/chat-state-service');
   const updated = await getChatStateService().updateCompatibilityTabs(
@@ -464,7 +433,6 @@ export async function resetChatToPoint(
   return updatedTab;
 }
 
-// Exported for tests.
 export const __testing = {
   buildAttachmentMarkdown,
   summarizeFileLine,

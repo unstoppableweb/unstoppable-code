@@ -4,6 +4,7 @@ import { mkdir, open, readdir, rename, rm } from 'node:fs/promises';
 import { userInfo } from 'node:os';
 import { dirname, isAbsolute, join } from 'node:path';
 import { stripAmbientGitHubTokens } from './execution-hosts';
+import { scriptRunsCleaned, trackScriptRunCleanup } from './script-run-cleanup';
 import { withW5ProcessFileLocks } from '@canopy/core-platform/w5-process-file-lock';
 import {
   buildCmdCommandLine,
@@ -11,6 +12,8 @@ import {
   resolveWindowsGitBash,
 } from '@canopy/core-platform/windows-shells';
 import {
+  canopyCancelledError,
+  canopyDeadlineExceededError,
   defineRuntimeModule,
   type PlatformExecutionProcessServices,
   type PlatformOperatingSystem,
@@ -35,6 +38,7 @@ import { worktreeStorageKey } from '@canopy/core-runtime/node/w5/worktree-storag
 import {
   createWorkerScriptHandlers,
   isScriptRunChildProven,
+  isSetupRun,
   ScriptExecutionWorker,
   scriptContextDirectory,
   scriptContextUnavailableError,
@@ -69,15 +73,14 @@ import {
 } from '@canopy/protocol/canopy-core';
 import type { DaemonExecutionAccounting } from './execution';
 import { createDaemonScriptProcessHost } from './script-processes';
+import type { DaemonWorktreeSetups } from './worktree-setup';
 
-/** Every `worker.script.*` operation the daemon serves (CAN-5087). */
 export const DAEMON_SCRIPT_DEFINITIONS = {
   queries: WORKER_SCRIPT_QUERY_DEFINITIONS,
   instructions: WORKER_SCRIPT_INSTRUCTION_DEFINITIONS,
   streams: WORKER_SCRIPT_STREAM_DEFINITIONS,
 };
 
-/** The caller a daemon-internal service, such as CAN-4737's worktree setup, runs scripts as. */
 export function daemonScriptCoreCaller(
   authorityId: string,
 ): CanopyCallerDescriptor {
@@ -94,7 +97,6 @@ export interface DaemonScriptOptions {
   readonly os: PlatformOperatingSystem;
   readonly authorityId: string;
   readonly canonicalDataRoot: string;
-  /** The daemon's own environment snapshot; a run without `_execution` gets it. */
   readonly environment: Readonly<Record<string, string | undefined>>;
   readonly resolveScope: FilesystemScopeResolver;
   readonly processes: PlatformExecutionProcessServices;
@@ -106,7 +108,6 @@ export interface DaemonScriptOptions {
     | 'terminateIdentifiedProcess'
   >;
   readonly accounting?: DaemonExecutionAccounting;
-  /** The rows run-log writes are checked against; the compiled manifest by default. */
   readonly ownership?: readonly StorageOwnershipRow[];
 }
 
@@ -119,12 +120,10 @@ function stringEntries(
   return entries;
 }
 
-/** The account's login shell from the user database, when it has one. */
 function accountShell(): string | undefined {
   try {
     return userInfo().shell ?? undefined;
   } catch {
-    // No user database entry, as in some containers.
     return undefined;
   }
 }
@@ -163,17 +162,9 @@ async function writeFileAtomically(path: string, text: string): Promise<void> {
     } finally {
       await handle.close();
     }
-  } catch {
-    // The rename is in place; a directory sync is best effort.
-  }
+  } catch {}
 }
 
-/**
- * The daemon's script run writer fence (CAN-5087), which also identifies a
- * script's process as it starts and reaps it after a restart only when its
- * PID, process group, start identity and executable path all match what the
- * OS reports now (CAN-6482); exported for tests.
- */
 export function daemonScriptRunWriterFence(
   supervision: Pick<
     PlatformSupervisionServices,
@@ -212,11 +203,8 @@ export function daemonScriptRunWriterFence(
       identifyScriptRunChild(pid, supervision),
     reapChild: (child, options): Promise<ScriptRunChildReap> =>
       reapScriptRunChild(child, options, supervision),
-    // Never a signal by PID alone (CAN-7520).
     refusesUnidentifiedStop: true,
-    // A Stop ends only a run the daemon started.
     stopOwnership: 'own',
-    // A Windows record is identified by its start identity (CAN-9905).
     stopChild: (child, mode): Promise<ScriptRunChildStop> =>
       isScriptRunChildProven(child)
         ? stopScriptRunChild({ child, mode, supervision })
@@ -239,10 +227,6 @@ export function daemonScriptRunWriterFence(
   };
 }
 
-/**
- * The shared process and shell runner host for daemon-executed shell commands
- * (used by both `worker.script.*` and `core.initiatedWork.hookRun.*`).
- */
 export function createDaemonScriptProcessRunnerHost(options: {
   readonly os: PlatformOperatingSystem;
   readonly environment: Readonly<Record<string, string | undefined>>;
@@ -255,7 +239,6 @@ export function createDaemonScriptProcessRunnerHost(options: {
   });
   return {
     platform: () => options.os,
-    // Windows: cmd, PowerShell and Git Bash, resolved as Electron main does (CAN-5091).
     windowsGitBash: () =>
       options.os === 'win32'
         ? resolveWindowsGitBash(options.environment)
@@ -264,12 +247,9 @@ export function createDaemonScriptProcessRunnerHost(options: {
     cmdCommandLine: (scriptPath) => buildCmdCommandLine(scriptPath),
     loginShell: () => {
       if (options.os === 'win32') return undefined;
-      // launchd starts the daemon without SHELL; the account still names one.
       const shell = options.environment.SHELL ?? accountShell();
       return shell !== undefined && isAbsolute(shell) ? shell : undefined;
     },
-    // The daemon's own PATH is filtered to system folders on Windows; a run's
-    // PATH is the user's, so a user-installed pwsh.exe is found there.
     findExecutableInEnvironment: (name, environment) =>
       options.os === 'win32'
         ? findExecutableOnPath(name, {
@@ -305,7 +285,6 @@ export function createDaemonScriptProcessRunnerHost(options: {
   };
 }
 
-/** The trusted host of the daemon's script worker; exported for tests. */
 export function createDaemonScriptHost(
   options: DaemonScriptOptions,
 ): ScriptExecutionWorkerHost {
@@ -323,7 +302,6 @@ export function createDaemonScriptHost(
           'workspaces',
           projectId,
           'script-runs',
-          // Electron main names a run folder by the worktree's storage key.
           worktreeStorageKey(projectId, worktreeId),
         );
       },
@@ -331,9 +309,6 @@ export function createDaemonScriptHost(
     },
     logFiles: { writeFileAtomically },
     writerFence: daemonScriptRunWriterFence(options.supervision),
-    // Electron main writes the same run logs under the same lock (CAN-5839).
-    // Every write enters it, so it is the daemon's one check of `script_runs`
-    // (CAN-8965); a section that only reads the logs is not checked.
     logLock: {
       run: (runDir, work, access) => {
         const locked = (): ReturnType<typeof work> =>
@@ -360,8 +335,7 @@ export function createDaemonScriptHost(
       },
     },
     resolvePlace: async (scope, context, _secrets, execution) => {
-      // The daemon has no automation home, and shared-container runs are
-      // retired (CAN-10121).
+      await scriptRunsCleaned(options.canonicalDataRoot);
       if (
         context.kind === 'automation-home' ||
         context.kind === 'shared-container'
@@ -384,14 +358,11 @@ export function createDaemonScriptHost(
         );
         cwd = scriptContextDirectory(catalog, workspaceScope, context);
       } catch (error) {
-        // A catalog the system refused to read is not a missing checkout.
         if (isFilesystemSnapshotUnavailable(error))
           throw filesystemSnapshotFailure(error);
         throw scriptContextUnavailableError();
       }
       if (cwd === null) throw scriptContextUnavailableError();
-      // `_secrets` is always empty: the refusing source refuses any binding
-      // before the place is resolved.
       return {
         cwd,
         env: execution
@@ -415,13 +386,6 @@ async function childDirectories(path: string): Promise<string[]> {
   });
 }
 
-/**
- * One pass over every run the daemon's run logs record (CAN-7663), as the
- * daemon starts and before it serves a script read: each is reconciled as a
- * reap, so a proven process a dead core left is ended while get and list
- * never signal. A worktree that fails is logged and the pass carries on;
- * exported for tests.
- */
 export async function reapInterruptedScriptRuns(options: {
   readonly canonicalDataRoot: string;
   readonly logs: Pick<ScriptRunLogStore, 'reapRuns'>;
@@ -457,26 +421,25 @@ export async function reapInterruptedScriptRuns(options: {
   return totals;
 }
 
-/** The daemon's script worker, which the scripts module and the setup cancel share. */
+const workerDataRoots = new WeakMap<ScriptExecutionWorker, string>();
+
 export function createDaemonScriptWorker(
   options: DaemonScriptOptions,
 ): ScriptExecutionWorker {
-  return new ScriptExecutionWorker(createDaemonScriptHost(options));
+  const worker = new ScriptExecutionWorker(createDaemonScriptHost(options));
+  workerDataRoots.set(worker, options.canonicalDataRoot);
+  return worker;
 }
 
-/**
- * `worker.script.*` over a script worker in this process (CAN-5087). Runs are
- * detached from their requests: a run ends on a cancel from any leased
- * client, its timeout, or this module's phase 5 stop, which drains every run.
- * Runs hold no keep-alive obligation (D6), so an orphaned run ends at the
- * latest when the daemon idle-stops.
- */
 export function createDaemonScriptModule(
   options: DaemonScriptOptions,
-  /** Shared with the setup cancel, which drains this worker's runs. */
   worker = createDaemonScriptWorker(options),
 ): RuntimeModule {
   const handlers = createWorkerScriptHandlers(worker, { detached: true });
+  const streams = createWorkerScriptStreamHandlers(worker);
+  const { canonicalDataRoot } = options;
+  let cleanup: Promise<void> | undefined;
+  const cleaned = (): Promise<void> => scriptRunsCleaned(canonicalDataRoot);
   return defineRuntimeModule({
     name: 'worker.script',
     plane: 'worker',
@@ -484,18 +447,20 @@ export function createDaemonScriptModule(
       {
         name: 'worker.script.runs',
         plane: 'worker',
-        // Before any script read: a dead core's proven processes (CAN-7663).
-        start: async (signal): Promise<void> => {
-          await reapInterruptedScriptRuns({
-            canonicalDataRoot: options.canonicalDataRoot,
-            logs: worker.logs,
-            signal,
-          });
+        start: (signal): void => {
+          cleanup = trackScriptRunCleanup(
+            canonicalDataRoot,
+            reapInterruptedScriptRuns({
+              canonicalDataRoot,
+              logs: worker.logs,
+              signal,
+            }),
+          );
         },
         stop: {
           5: async (): Promise<void> => {
             try {
-              await worker.stop();
+              await Promise.all([worker.stop(), cleanup]);
             } finally {
               await options.processes.shutdown();
             }
@@ -505,58 +470,90 @@ export function createDaemonScriptModule(
     ],
     definitions: DAEMON_SCRIPT_DEFINITIONS,
     handlers: {
-      queries: handlers.queries,
-      instructions: handlers.instructions,
-      streams: createWorkerScriptStreamHandlers(worker),
+      queries: {
+        'worker.script.execution.get': async (params, context) => {
+          await cleaned();
+          return handlers.queries['worker.script.execution.get'](
+            params,
+            context,
+          );
+        },
+        'worker.script.execution.groupMembers': async (params, context) => {
+          await cleaned();
+          return handlers.queries['worker.script.execution.groupMembers'](
+            params,
+            context,
+          );
+        },
+        'worker.script.execution.list': async (params, context) => {
+          await cleaned();
+          return handlers.queries['worker.script.execution.list'](
+            params,
+            context,
+          );
+        },
+      },
+      instructions: {
+        'worker.script.execute': async (params, context) => {
+          await cleaned();
+          const { deadlineAt } = context.metadata;
+          if (deadlineAt !== undefined && Date.now() >= Date.parse(deadlineAt))
+            throw canopyDeadlineExceededError();
+          if (context.signal.aborted) throw canopyCancelledError();
+          return handlers.instructions['worker.script.execute'](
+            params,
+            context,
+          );
+        },
+        'worker.script.execution.cancel': async (params, context) => {
+          await cleaned();
+          return handlers.instructions['worker.script.execution.cancel'](
+            params,
+            context,
+          );
+        },
+        'worker.script.execution.clear': async (params, context) => {
+          await cleaned();
+          return handlers.instructions['worker.script.execution.clear'](
+            params,
+            context,
+          );
+        },
+        'worker.script.execution.stop': async (params, context) => {
+          await cleaned();
+          return handlers.instructions['worker.script.execution.stop'](
+            params,
+            context,
+          );
+        },
+      },
+      streams: {
+        'worker.script.execution.output': async (params, context, sink) => {
+          await cleaned();
+          return streams['worker.script.execution.output'](
+            params,
+            context,
+            sink,
+          );
+        },
+      },
     },
   });
 }
 
-const SETUP_SCRIPT_ROLES: ReadonlySet<string> = new Set([
-  'before-setup',
-  'setup',
-  'after-setup',
-]);
-
-/** Setup work, as Electron main's setup cancel names it: by invocation or by the script's setup role. */
-function isSetupRun(run: {
-  readonly invocation?: string;
-  readonly script?: { readonly lifecycle: string };
-}): boolean {
-  return (
-    run.invocation === 'automatic-setup' ||
-    run.invocation === 'workspace-lifecycle' ||
-    (run.script !== undefined && SETUP_SCRIPT_ROLES.has(run.script.lifecycle))
-  );
-}
-
-/**
- * The daemon's half of `core.worktree.setup.cancel` (CAN-4737): drains every
- * run of each script key the worktree's setup work holds, starting or live
- * in this worker or in its run log, settled rows included, since a later
- * manual run of a key can hide a live setup run. It settles once each run's
- * process tree has exited, and rejects after all settle if any drain failed.
- * Electron main runs the setup sequence until C1, so there is no preparation
- * to cancel here yet.
- */
 export async function cancelDaemonWorktreeSetup(
   worker: ScriptExecutionWorker,
   target: CoreWorktreeSetupCancelParams,
-  /** Whether the caller has given up; checked once the log is read. */
   expired: () => boolean = (): boolean => false,
+  setups?: Pick<DaemonWorktreeSetups, 'cancel'>,
 ): Promise<void> {
   const scope = {
     workspaceId: target.workspaceId,
     worktreeId: target.worktreeId,
   };
   const { runs } = await worker.list({ scope, tailLines: 0 });
-  // Past its deadline the caller's send fence may be down, so a run admitted
-  // since could be drained; the keys are drained synchronously from here.
   if (expired()) return;
-  // Read after the log, so a run that went live during the read is drained
-  // even if its first log write failed. A run still starting may be in
-  // neither yet (CAN-9997); a run leaves `startingRuns` as the registry takes
-  // it, so together they hold every run in flight.
+  const setup = setups?.cancel(target);
   const live = [
     ...worker.startingRuns(),
     ...worker.registry
@@ -573,11 +570,12 @@ export async function cancelDaemonWorktreeSetup(
   const logged = runs
     .filter(({ execution }) => isSetupRun(execution))
     .map(({ execution }) => execution.script.scriptKey);
-  const drains = await Promise.allSettled(
-    Array.from(new Set([...live, ...logged]), (scriptKey) =>
+  const drains = await Promise.allSettled([
+    ...Array.from(new Set([...live, ...logged]), (scriptKey) =>
       worker.cancel({ scope, scriptKey, drain: true }),
     ),
-  );
+    setup,
+  ]);
   const failed = drains.find((drain) => drain.status === 'rejected');
   if (failed) throw failed.reason;
 }
@@ -586,18 +584,22 @@ export const DAEMON_WORKTREE_SETUP_OPERATIONS: readonly string[] = [
   'core.worktree.setup.cancel',
 ];
 
-/**
- * `core.worktree.setup.cancel` over the daemon's script worker (CAN-4737).
- * It needs `core.worktree.write`, which the daemon grants the launching
- * desktop's proven peer only, never a window, the bridge or the CLI, so
- * compose it only where that grant is issued.
- */
 export function createDaemonWorktreeSetupModule(
   worker: ScriptExecutionWorker,
+  setups?: Pick<DaemonWorktreeSetups, 'cancel' | 'stop'>,
 ): RuntimeModule {
   return defineRuntimeModule({
     name: 'core.worktree.setup',
     plane: 'core',
+    ...(setups && {
+      services: [
+        {
+          name: 'core.worktree.setup.runs',
+          plane: 'core',
+          stop: { 4: (): Promise<void> => setups.stop() },
+        },
+      ],
+    }),
     definitions: {
       queries: {},
       instructions: CORE_WORKTREE_SETUP_INSTRUCTIONS,
@@ -611,13 +613,15 @@ export function createDaemonWorktreeSetupModule(
             context.metadata.deadlineAt === undefined
               ? undefined
               : Date.parse(context.metadata.deadlineAt);
-          // The dispatcher's deadline timer can fire late, so the clock is read too.
+          const dataRoot = workerDataRoots.get(worker);
+          if (dataRoot !== undefined) await scriptRunsCleaned(dataRoot);
           await cancelDaemonWorktreeSetup(
             worker,
             params,
             () =>
               context.signal.aborted ||
               (deadlineAt !== undefined && Date.now() >= deadlineAt),
+            setups,
           );
           return {};
         },

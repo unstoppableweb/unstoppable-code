@@ -21,16 +21,9 @@ import { Surface } from '@canopy/ui-shared/components';
 interface ProfileActivitySectionProps {
   orgId: string;
   userId: string;
-  /** The subject, used to resolve the actor avatar on every card. */
   subject: OrganizationMember;
 }
 
-/**
- * This member's slice of the team activity feed, fetched with `?actorId=` so
- * the server attributes items to the subject. A trimmed-down feed: newest page
- * plus a "Load more" affordance, no live stream or filters (the full feed lives
- * on the team page). Visible to every org member.
- */
 export function ProfileActivitySection({
   orgId,
   userId,
@@ -38,7 +31,6 @@ export function ProfileActivitySection({
 }: ProfileActivitySectionProps): JSX.Element {
   const client = useSettingsClient();
   const errorCopy = useSettingsErrorCopy(MEMBER_PROFILE_ERROR_SCOPE);
-  // Bumped by Retry to run the first-page load again.
   const [reloadToken, setReloadToken] = useState(0);
   const [items, setItems] = useState<FeedItem[]>([]);
   const [nextCursor, setNextCursor] = useState<string | null>(null);
@@ -49,8 +41,6 @@ export function ProfileActivitySection({
 
   useEffect(() => {
     let ignore = false;
-    // All state updates live inside the async closure (not the synchronous
-    // effect body) so the kickoff doesn't trigger a cascading re-render.
     void (async (): Promise<void> => {
       setInitialLoaded(false);
       setError(null);
@@ -101,7 +91,6 @@ export function ProfileActivitySection({
     }
   }, [client, orgId, userId, nextCursor, errorCopy]);
 
-  // A failed "Load more" retries that page; a failed first load starts over.
   const hasItems = items.length > 0;
   const retry = useCallback((): void => {
     if (hasItems && nextCursor !== null) {

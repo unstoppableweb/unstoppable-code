@@ -1,28 +1,5 @@
 import type { JSX, ReactNode } from 'react';
 import { ListRowFrame } from '../primitives/ListRow';
-import { SECONDARY_SURFACE_SHELL_CLASS } from '../lib/row-chips';
-
-export function OpenAppSplitSurface({
-  children,
-}: {
-  readonly children: ReactNode;
-}): JSX.Element {
-  return (
-    <div
-      className={`electron-no-drag inline-flex h-7 shrink-0 items-stretch overflow-hidden rounded-full ${SECONDARY_SURFACE_SHELL_CLASS}`}
-    >
-      {children}
-    </div>
-  );
-}
-
-export function WorktreeApplyControlSurface({
-  children,
-}: {
-  readonly children: ReactNode;
-}): JSX.Element {
-  return <div className="inline-flex rounded-full shadow-sm">{children}</div>;
-}
 
 export function RepositoryReadinessMark({
   ready,

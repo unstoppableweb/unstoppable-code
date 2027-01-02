@@ -15,14 +15,6 @@ import type {
 } from '@canopy/protocol/repo-rules';
 import type { CoreWorkspaceRepoRulesErrorCode } from '@canopy/protocol/canopy-core';
 
-/*
- * Repository-rule policy behind `core.workspace.repoRules.*`: review sessions,
- * selection and revision checks, review history and prompt rendering. The
- * host owns every effect: it resolves checkouts from trusted records, reads
- * checkouts through the worker port, and persists policy through the store.
- */
-
-/** An authorized checkout root; `prefix` is its path in rendered prompts. */
 export interface RepoRuleCheckout {
   repoId: string;
   root: string;
@@ -44,7 +36,6 @@ export interface RepoRulesReviewRecord {
   reviewedAt: string;
 }
 
-/** The persisted workspace policy (`workspace_repo_rules`). */
 export interface RepoRulesPolicyState {
   version: 1;
   enabled: boolean;
@@ -60,7 +51,6 @@ export interface RepoRulesPolicyRead extends RepoRulesPolicyState {
   diagnostic?: RepoRulesStatus['diagnostic'];
 }
 
-/** The policy writer. `update` serializes one writer per workspace. */
 export interface RepoRulesStorePort {
   read(workspaceId: string): Promise<RepoRulesPolicyRead>;
   update(
@@ -69,26 +59,16 @@ export interface RepoRulesStorePort {
   ): Promise<RepoRulesPolicyRead>;
 }
 
-/** Worker owns checkout access; core supplies authorized roots and policy. */
 export interface RepoRulesCheckoutReader {
   scan(repos: RepoRuleCheckout[]): Promise<RepoRulesRead>;
   readSession(
     repos: RepoRuleCheckout[],
     nestedDirectories: Record<string, string[]>,
   ): Promise<RepoRulesRead>;
-  /** The repository IDs whose checkout root no longer exists. */
   missingCheckouts(repos: RepoRuleCheckout[]): Promise<string[]>;
-  /**
-   * Settings' editor setup hint (CAN-9912): whether the checkouts hold
-   * Cursor rule files, from file metadata only; no rule is opened.
-   */
   presence(repos: RepoRuleCheckout[]): Promise<EditorSetupPresence>;
 }
 
-/**
- * The resolver's failure when the workspace record exists but cannot be read.
- * `check` reports it as `unavailable`, not as a missing checkout.
- */
 export class RepoRulesCheckoutsUnreadableError extends Error {
   constructor() {
     super('The code workspace is unavailable.');
@@ -100,17 +80,13 @@ export type RepoRulesCheckoutResolver = (
   request: RepoRulesScanRequest,
 ) => Promise<RepoRuleCheckout[]>;
 
-/** Largest serialized policy the store reads or writes. */
 export const REPO_RULES_POLICY_MAX_BYTES = 256 * 1024;
-/** Review records kept across checkouts, including the current scan's rules. */
 export const REVIEWED_HISTORY_LIMIT = 1000;
 const MAX_REVIEWS = 8;
 const REVIEW_TTL_MS = 10 * 60 * 1000;
 
 const policyErrorCodes = new WeakMap<Error, CoreWorkspaceRepoRulesErrorCode>();
 
-// Plain errors keep today's messages and the store's error handling; the code
-// is looked up when the handler types the failure.
 function policyError(
   message: string,
   code: CoreWorkspaceRepoRulesErrorCode,
@@ -120,7 +96,6 @@ function policyError(
   return error;
 }
 
-/** The typed code of an error the policy raised or classified, if any. */
 export function repoRulesPolicyErrorCode(
   error: unknown,
 ): CoreWorkspaceRepoRulesErrorCode | undefined {
@@ -139,13 +114,6 @@ export function policyStatus(state: RepoRulesPolicyRead): RepoRulesStatus {
 
 type ReviewHistory = RepoRulesPolicyState['reviewed'];
 
-/**
- * Adds the most recent reviews from other checkouts to `next`, which holds
- * this scan's reviews, while the record count and serialized policy stay
- * within their limits. A dropped record only makes that rule need review
- * again before a malformed version of it is used; saved disables are kept
- * separately and never depend on it.
- */
 function retainReviewHistory(
   previous: ReviewHistory,
   next: RepoRulesPolicyState,
@@ -158,7 +126,6 @@ function retainReviewHistory(
     .sort(([, a], [, b]) => b.reviewedAt.localeCompare(a.reviewedAt));
   for (const [id, record] of others) {
     if (count >= REVIEWED_HISTORY_LIMIT) break;
-    // A comma plus `"id":{...}`; never less than what the entry adds.
     const added = Buffer.byteLength(JSON.stringify({ [id]: record })) - 1;
     if (bytes + added > REPO_RULES_POLICY_MAX_BYTES) break;
     reviewed[id] = record;
@@ -185,11 +152,6 @@ export interface RepoRulesPolicyPorts {
   now?: () => number;
 }
 
-/**
- * Review sessions are in memory and bound to the caller session that scanned:
- * at most eight live at once, each for ten minutes, and a successful apply
- * consumes its review.
- */
 export class RepoRulesPolicy {
   private readonly reviews = new Map<string, Review>();
   private readonly store: RepoRulesStorePort;
@@ -205,13 +167,6 @@ export class RepoRulesPolicy {
   async status(workspaceId: string): Promise<RepoRulesStatus> {
     return policyStatus(await this.store.read(workspaceId));
   }
-  /**
-   * What a session read of the workspace's source checkouts can't use right
-   * now (CAN-6368): the same bounded read new chats run, without Git and
-   * without a scan. A checkout that is gone, or can't be resolved, is
-   * reported as missing-checkout rather than failing the call; an unreadable
-   * workspace record is reported as unavailable.
-   */
   async check(workspaceId: string): Promise<RepoRulesCheckResponse> {
     const state = await this.store.read(workspaceId);
     let checkouts: RepoRuleCheckout[];
@@ -236,10 +191,10 @@ export class RepoRulesPolicy {
       state.nestedDirectories,
     );
     const blocked: RepoRulesBlocked[] = [
-      ...Array.from(
-        missing,
-        (repoId): RepoRulesBlocked => ({ repoId, reason: 'missing-checkout' }),
-      ),
+      ...Array.from(missing, (repoId): RepoRulesBlocked => ({
+        repoId,
+        reason: 'missing-checkout',
+      })),
       ...read.skipped
         .filter((skip) => skip.path === '')
         .map(({ repoId, reason }) => ({ repoId, reason })),
@@ -260,15 +215,9 @@ export class RepoRulesPolicy {
   ): Promise<RepoRuleCheckout[]> {
     return this.classified(() => this.resolve(request));
   }
-  /**
-   * Settings' editor setup hint (CAN-9912) over the checkouts a scan would
-   * read: no policy is read and no review is opened; a resolver refusal is
-   * typed as an unavailable checkout.
-   */
   async presence(request: RepoRulesScanRequest): Promise<EditorSetupPresence> {
     return this.worker.presence(await this.checkouts(request));
   }
-  /** A resolver refusal is typed as an unavailable checkout. */
   private async classified(
     load: () => Promise<RepoRuleCheckout[]>,
   ): Promise<RepoRuleCheckout[]> {
@@ -292,7 +241,6 @@ export class RepoRulesPolicy {
     const repos = await this.checkouts(request);
     const read = await this.worker.scan(repos);
     for (const rule of read.rules) {
-      // A saved disable holds even after its review record left the history.
       if (state.disabledRuleIds.includes(rule.id)) rule.selected = false;
       else if (state.reviewed[rule.id]) rule.selected = true;
     }
@@ -422,8 +370,6 @@ export class RepoRulesPolicy {
             'Cursor rules changed since this review. Scan again.',
             'core.workspace.repoRules.checkoutChanged',
           );
-        // Expiry is checked again after asynchronous verification. The review
-        // is consumed only once the atomic policy write succeeds.
         this.reviewed(session, request.workspaceId, request.scanId);
         const time = new Date(this.now()).toISOString();
         return retainReviewHistory(current.reviewed, {
@@ -453,11 +399,6 @@ export class RepoRulesPolicy {
     if (request.scanId) this.reviews.delete(request.scanId);
     return policyStatus(result);
   }
-  /**
-   * The session prompt block for enabled policy. A failure rejects; the
-   * session's caller decides that a chat still starts without the block.
-   * `repos` may be a loader, which runs only once the policy is enabled.
-   */
   async compose(
     workspaceId: string,
     repos?: RepoRuleCheckout[] | (() => Promise<RepoRuleCheckout[]>),
@@ -486,7 +427,6 @@ export class RepoRulesPolicy {
 
 export const INLINE_BUDGET = 12 * 1024;
 export const TOTAL_BUDGET = 16 * 1024;
-/** JSON strings keep metadata on one line and prevent Markdown delimiters. */
 function quote(value: string): string {
   return JSON.stringify(value).replace(
     /[<>&`\u2028\u2029]/g,
@@ -538,7 +478,6 @@ export function renderRepoRules(
     else
       entry = `${label}Read ${quote(path)} only on an explicit user mention of this path.\n`;
     if (Buffer.byteLength(output + section + entry) > TOTAL_BUDGET - 128) {
-      // A fitting read instruction is preferable to dropping an always body.
       if (unconditional) {
         inlined = false;
         entry = `${label}Read ${quote(path)} before starting work.\n`;
@@ -559,32 +498,25 @@ export function renderRepoRules(
   return output;
 }
 
-/** Snapshot selection is independent of preference changes and repo policy. */
 export async function selectSessionInstructions(options: {
   provider: string;
   isInteractiveCode: boolean;
   resumed: boolean;
   saved?: string;
   active?: string;
-  /** Provider of the live session that holds `active`. */
   activeProvider?: string;
   currentGlobal: string;
   compose: () => Promise<string>;
-  /** Records why the repository rules couldn't be composed. */
   onComposeError: (error: unknown) => void;
 }): Promise<string> {
   if (options.resumed) return options.saved ?? options.active ?? '';
   if (options.provider === 'cursor') return options.currentGlobal;
-  // A live session of the same provider keeps its snapshot. One from another
-  // provider is being replaced, so the new session starts from fresh
-  // instructions instead of inheriting the old harness's block.
   if (
     options.active !== undefined &&
     options.activeProvider === options.provider
   )
     return options.active;
   if (!options.isInteractiveCode) return options.currentGlobal;
-  // Optional rules never stop a chat from starting, but a failure is recorded.
   const rules = await options.compose().catch((error: unknown) => {
     options.onComposeError(error);
     return '';

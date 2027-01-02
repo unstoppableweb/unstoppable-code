@@ -1,26 +1,3 @@
-// Per-chat account pins (CAN-10365). A chat in Automatic leaves the choice of
-// account to the proxy's own routing. A pinned chat sends every request its
-// harness session makes (turns, token counts, compaction, the harness's own
-// background calls) and its delegated runs' requests to one account: the
-// loopback broker rewrites the proxy-bound model to that account's own route
-// (`<prefix>/<model>`, see pin-routes.ts). The harness keeps its model and
-// session, so the conversation continues unchanged. The app's own helper
-// calls keep Automatic: the worktree's (branch names, commit messages,
-// summaries) and, today, a chat's one-time title from its first message.
-//
-// A pin names one credential on one connection. When that credential is
-// gone, replaced, turned off, signed out, or no longer has a route of its
-// own, the chat's requests are refused here with the reason. They never go
-// to another account or billing route. Core-daemon owns the file. The
-// broker mirrors it to apply pending choices at the reply boundary.
-//
-// A Claude chat can instead use the device's own Claude login (CAN-10320):
-// its session then starts without the proxy, on the user's subscription,
-// while other chats keep the proxy. The choices exclude each other: a pin,
-// the Claude login, or neither (Automatic). A choice made while the chat's
-// reply runs waits for that reply to end, so the reply keeps the route it
-// started on.
-
 import type {
   AccountProxyPinCandidate,
   AccountProxyPinState,
@@ -65,12 +42,6 @@ import {
 import type { canResumeAccountProxyChat } from './quota-recovery';
 import type { AccountProxyPinSnapshot } from './service';
 
-/**
- * What this module takes from main. It is built as its own file and loaded
- * on first use (`chat-pins-lazy.ts`), so main's stateful modules (the proxy
- * service, its key store, paths, logging) come in here instead of being
- * bundled a second time.
- */
 export interface ChatPinsIo {
   readonly daemon: Pick<
     typeof daemonAccountProxy,
@@ -82,10 +53,8 @@ export interface ChatPinsIo {
   readonly pinSnapshot: () => AccountProxyPinSnapshot | null;
   readonly readStatus: (options: {
     readonly refresh?: boolean;
-    /** A refresh this recent is shared instead of read again. */
     readonly maxAgeMs?: number;
   }) => Promise<AccountProxyStatus>;
-  /** The proxy's `/credentials/models` answer for one sign-in. */
   readonly credentialModels: (
     connectionId: string,
     fileName: string,
@@ -102,23 +71,14 @@ export interface ChatPinsIo {
     chatId: string,
   ) => string;
   readonly log: (message: string, details: Record<string, unknown>) => void;
-  /**
-   * Whether the chat's reply is running, or a message waits for one (the
-   * session's `pendingMessageCount`). Background tasks a reply started don't
-   * hold a choice back: like the chat's next turn, their later requests use
-   * the choice in effect when they are sent.
-   */
   readonly turnActive: (chat: ChatIds) => boolean;
-  /** Main's synchronous copy of which chats use their Claude login. */
   readonly publishNativeSignInChats: (keys: ReadonlySet<string>) => void;
-  /** Why the chat can't use the device's Claude login now; null if it can. */
   readonly nativeSignInBlocker: (
     chat: ChatIds,
     model: string | undefined,
   ) => Promise<AccountProxyDirectBlocker | null>;
 }
 
-/** The chat a pending choice belongs to. */
 interface ChatIds {
   readonly projectId: string;
   readonly worktreeId: string;
@@ -127,10 +87,8 @@ interface ChatIds {
 
 let io: ChatPinsIo | null = null;
 
-/** Main's account-proxy service reads each config's routes with this. */
 export { parseAccountProxyRouteFacts } from './pin-route-facts';
 
-/** Called once by the loader before any other export is used. */
 export function setChatPinsIo(next: ChatPinsIo): void {
   io = next;
 }
@@ -140,17 +98,13 @@ function deps(): ChatPinsIo {
   return io;
 }
 
-/** A pin as kept on disk. */
 interface StoredPin extends AccountProxyChatPin {
   readonly harness: AccountProxyHarness;
-  /** The route the pin was made on; requests use it. */
   readonly prefix: string;
 }
 
-/** A Claude chat that uses the device's own Claude login (CAN-10320). */
 interface StoredNativeSignIn {
   readonly harness: 'claude';
-  /** Epoch milliseconds. */
   readonly chosenAt: number;
 }
 
@@ -159,43 +113,29 @@ type StoredChoice =
   | { readonly kind: 'direct' }
   | { readonly kind: 'pin'; readonly pin: StoredPin };
 
-/** A choice made during a reply, applied when it ends. */
 interface StoredPending {
   readonly harness: AccountProxyHarness;
   readonly chat: ChatIds;
   readonly choice: StoredChoice;
-  /** Epoch milliseconds. */
   readonly requestedAt: number;
 }
 
-/** Every chat's choice, as the file holds it. */
 interface ChatRoutes {
   readonly pins: ReadonlyMap<string, StoredPin>;
   readonly direct: ReadonlyMap<string, StoredNativeSignIn>;
   readonly pending: ReadonlyMap<string, StoredPending>;
 }
 
-/** Bounds the file for apps that pin many short-lived chats. */
 const MAX_PINS = 5000;
-/** How long a read of the proxy's routes stands for a request's check. */
 const ROUTES_MAX_AGE_MS = 60_000;
-/** A read with routes it couldn't see stands only briefly. */
 const PARTIAL_ROUTES_MAX_AGE_MS = 10_000;
-/** How long a sign-in credential's model list is reused. */
 const CREDENTIAL_MODELS_MAX_AGE_MS = 60_000;
 const PROVISION_VERIFY_ATTEMPTS = 10;
 const PROVISION_VERIFY_DELAY_MS = 300;
 const QUOTA_POLL_MS = 5000;
-/** The longest pause between checks of a pinned account at its limit. */
 const QUOTA_POLL_MAX_MS = 60_000;
 const LOADED_AT = Date.now();
-/** A status message that names a quota, as quota-recovery.ts reads it. */
 const QUOTA_MESSAGE = /quota|usage.limit|rate.limit|429|model_cooldown/i;
-/**
- * How long an operator's prefix keeps serving a pin that can't be checked:
- * someone could give the prefix to another credential meanwhile. A prefix
- * this app gave is the credential's own id and needs no limit.
- */
 const UNCHECKED_GRACE_MS = 10 * 60_000;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -205,17 +145,13 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 let revision: string | null = null;
 let routes: ChatRoutes | null = null;
 let loading: Promise<ChatRoutes> | null = null;
-// A reply can end before the daemon confirms its choice. Remember that
-// exact request across reloads, even if another reply has already started.
 const appliedPending = new Map<string, StoredPending>();
-/** Every save, across chats, one at a time. */
 let saves: Promise<unknown> = Promise.resolve();
 
 function errnoCode(error: unknown): unknown {
   return isRecord(error) ? error.code : undefined;
 }
 
-/** Puts `next` in effect and tells main which chats use their sign-in. */
 function applyRoutes(next: ChatRoutes): void {
   const before = routes?.direct;
   routes = next;
@@ -227,15 +163,6 @@ function applyRoutes(next: ChatRoutes): void {
   deps().publishNativeSignInChats(new Set(next.direct.keys()));
 }
 
-/**
- * The pins file. Only a missing file means no pins: any other read error is
- * thrown and not remembered, so pinned chats are refused rather than sent
- * Automatic, and the next call tries again. A file that isn't JSON is moved
- * aside, not overwritten, as is one of another shape or version; a malformed
- * entry is dropped, so that chat is in Automatic again. A choice still
- * waiting for a reply that ended, such as one from before a restart, applies
- * as the file loads.
- */
 async function loadRoutes(): Promise<ChatRoutes> {
   if (routes) return routes;
   const current =
@@ -283,20 +210,16 @@ async function persist(current: ChatRoutes): Promise<void> {
   const applied = new Map(appliedPending);
   try {
     revision = (await deps().daemon.savePins(revision, state)).revision;
-    // Leave choices that took effect while this save was running alone.
     for (const [key, pending] of applied) {
       if (appliedPending.get(key) === pending) appliedPending.delete(key);
     }
   } catch (error) {
-    // A lost acknowledgement can mean the choice is already on disk.
-    // The next request must reload before choosing a billing route.
     routes = null;
     loading = null;
     throw error;
   }
 }
 
-/** `map` with `key` set last, the oldest entries dropped past the cap. */
 function withEntry<T>(
   map: ReadonlyMap<string, T>,
   key: string,
@@ -306,10 +229,6 @@ function withEntry<T>(
   const next = new Map(map);
   next.delete(key);
   next.set(key, value);
-  // A Claude login choice or a waiting choice is never dropped: that would
-  // move the chat's work back to the proxy without the person choosing it.
-  // New Claude login choices are refused at the cap instead (resolveChoice);
-  // waiting choices are bounded by the replies running.
   if (kind !== 'pin') return next;
   let evicted = 0;
   while (next.size > MAX_PINS) {
@@ -318,8 +237,6 @@ function withEntry<T>(
     next.delete(oldest);
     evicted += 1;
   }
-  // The least recently chosen chats go back to Automatic: the one place a
-  // choice is dropped without the person making it.
   if (evicted > 0)
     deps().log('[account-proxy] oldest chat choices dropped', {
       kind,
@@ -335,11 +252,6 @@ function without<T>(map: ReadonlyMap<string, T>, key: string): Map<string, T> {
   return next;
 }
 
-/**
- * The routes with `harness`'s `choice` in effect for the chat and nothing
- * pending. Only a Claude choice changes the chat's Claude login choice: a
- * chat that switches to Codex keeps it for when it switches back.
- */
 function withChoice(
   current: ChatRoutes,
   key: string,
@@ -385,11 +297,6 @@ function sameRoutes(a: ChatRoutes, b: ChatRoutes): boolean {
   );
 }
 
-/**
- * Saves first, then applies, so the choice in effect is the choice on disk.
- * Saves run one at a time, each from the state the one before left, so two
- * chats' changes never drop each other.
- */
 function saveRoutes(
   change: (current: ChatRoutes) => ChatRoutes,
 ): Promise<void> {
@@ -400,8 +307,6 @@ function saveRoutes(
       const next = change(current);
       if (sameRoutes(current, next)) return;
       await persist(next);
-      // A reply that ended meanwhile applied its choice in memory: keep it,
-      // with this change on top, and save that too.
       const latest = routes ?? current;
       const final = latest === current ? next : change(latest);
       applyRoutes(final);
@@ -411,12 +316,6 @@ function saveRoutes(
   return save;
 }
 
-/**
- * Applies each choice whose chat's reply has ended. Called on every change in
- * chat activity, so the next turn starts on the new choice. The change takes
- * effect here at once, before it is saved: a save that fails leaves the
- * choice pending on disk, and the next load applies it again.
- */
 export function applyEndedReplyChoices(): void {
   if (routes?.pending.size) applyReplyChoices(routes);
 }
@@ -436,10 +335,8 @@ function applyReplyChoices(current: ChatRoutes): ChatRoutes {
       choice: pending.choice.kind,
     });
   }
-  // Publish only the reconciled snapshot to the synchronous broker.
   if (next !== routes) applyRoutes(next);
   if (next === current) return next;
-  // Saved after any save already running, as the state is by then.
   saves = saves
     .catch(() => undefined)
     .then(() => (routes ? persist(routes) : undefined))
@@ -451,7 +348,6 @@ function applyReplyChoices(current: ChatRoutes): ChatRoutes {
   return next;
 }
 
-/** The pin as the renderer sees it, without this module's own fields. */
 function publicPin(pin: StoredPin): AccountProxyChatPin {
   return {
     connectionId: pin.connectionId,
@@ -463,7 +359,6 @@ function publicPin(pin: StoredPin): AccountProxyChatPin {
   };
 }
 
-/** The pin for a session or, for a run of its own, its parent chat's. */
 function pinFor(
   current: ReadonlyMap<string, StoredPin>,
   sessionKey: string,
@@ -476,9 +371,6 @@ function pinFor(
   );
 }
 
-// ---------------------------------------------------------------------------
-// The proxy's routes
-
 interface RouteCatalog {
   readonly connectionId: string;
   readonly at: number;
@@ -490,7 +382,6 @@ interface RouteCatalog {
 
 let catalog: RouteCatalog | null = null;
 let routesRead = false;
-/** Bumped when the routes change here, so an older read isn't kept. */
 let catalogGeneration = 0;
 let catalogRead: {
   connectionId: string;
@@ -521,7 +412,6 @@ async function credentialPrefix(
     fresh ||
     !cached ||
     Date.now() - cached.at >
-      // A credential that publishes nothing may be turned on again soon.
       (cached.ids.length === 0
         ? PARTIAL_ROUTES_MAX_AGE_MS
         : CREDENTIAL_MODELS_MAX_AGE_MS)
@@ -538,11 +428,6 @@ async function credentialPrefix(
   return detectCredentialPrefix(ids ?? [], forceModelPrefix);
 }
 
-/**
- * Every account's route on `connectionId`, from the last account list and a
- * read of each sign-in's published models. Reads that start together share
- * one.
- */
 async function readRouteCatalog(
   connectionId: string,
   options: { readonly fresh?: boolean } = {},
@@ -551,7 +436,6 @@ async function readRouteCatalog(
     !options.fresh &&
     catalog?.connectionId === connectionId &&
     Date.now() - catalog.at < catalog.maxAgeMs &&
-    // A newer read of the proxy's accounts may have moved a prefix.
     catalog.at >= (deps().pinSnapshot()?.refreshedAt ?? 0)
   )
     return catalog;
@@ -563,8 +447,6 @@ async function readRouteCatalog(
     return catalogRead.promise;
   const generation = catalogGeneration;
   const promise = (async (): Promise<RouteCatalog> => {
-    // Reads before this module loaded skipped the routes, so the first one
-    // here reads the server again.
     await deps().readStatus({ refresh: options.fresh === true || !routesRead });
     routesRead = true;
     const snap = deps().pinSnapshot();
@@ -595,7 +477,6 @@ async function readRouteCatalog(
       facts: facts ?? EMPTY_FACTS,
       credentialPrefixes: prefixes,
     });
-    // Without the server config, no API key's route is known.
     if (!facts) {
       for (const account of snap.accounts) {
         if (account.source === 'api-key')
@@ -630,14 +511,9 @@ async function readRouteCatalog(
   }
 }
 
-// ---------------------------------------------------------------------------
-// Pin state
-
-/** The model a chat's proxied requests last named, by session. */
 const requestModels = new Map<string, string>();
 const MAX_REQUEST_MODELS = 500;
 
-/** Records the model a session's turn asked the proxy for. */
 export function recordAccountProxyRequestModel(
   sessionKey: string,
   model: string,
@@ -651,18 +527,8 @@ export function recordAccountProxyRequestModel(
   }
 }
 
-/** A full model name, as opposed to a picker alias such as `opus`. */
 const FULL_MODEL_NAME = /^(claude|gpt)-/i;
 
-/**
- * The model to check configured model lists against (CAN-10448, first item):
- * the chat's own model when it is a full name. A picker alias such as `opus`
- * resolves to the model the chat's turns last named, but only one of that
- * alias's family: the harness's own background calls (often Haiku) and the
- * model before a switch use the same turn path, and must not rule an account
- * in or out. Anything else isn't compared, so no account is ruled out on a
- * guess.
- */
 function comparableModel(
   sessionKey: string,
   model: string | undefined,
@@ -670,7 +536,6 @@ function comparableModel(
   if (!model) return undefined;
   if (FULL_MODEL_NAME.test(model)) return model;
   const observed = requestModels.get(sessionKey);
-  // A variant such as `sonnet[1m]` names the same family.
   const alias = model.toLowerCase().replace(/\[[^\]]*\]$/, '');
   return observed &&
     FULL_MODEL_NAME.test(observed) &&
@@ -680,22 +545,13 @@ function comparableModel(
     : undefined;
 }
 
-/**
- * Pinned accounts that last answered 429, by connection and account: since
- * when, and how many checks have waited on it. The proxy's account list
- * reports cooldowns for sign-ins only, so this is how an API key's card says
- * it reached its limit, and how its pauses keep growing across the broker's
- * repeated waits. Its next success clears it.
- */
 const limitedAccounts = new Map<string, { since: number; checks: number }>();
-/** When each pinned account's own route was last confirmed. */
 const verifiedAt = new Map<string, number>();
 
 function accountKey(connectionId: string, authIndex: string): string {
   return `${connectionId}\n${authIndex}`;
 }
 
-/** The proxy answered; a success clears its account's limit. */
 export function noteAccountProxyResponse(
   connectionId: string,
   status: number,
@@ -706,13 +562,6 @@ export function noteAccountProxyResponse(
   if (trace) limitedAccounts.delete(accountKey(connectionId, trace.authIndex));
 }
 
-/**
- * Whether the account an id names is still the pinned credential. An API
- * key's id comes from the key itself, so the same id is the same key; its
- * label changes with its group's other keys. A sign-in's id comes from its
- * file, so a file signed in again as someone else keeps the id but not the
- * email.
- */
 function sameCredential(pin: StoredPin, account: AccountProxyAccount): boolean {
   return (
     account.provider === pin.provider &&
@@ -721,7 +570,6 @@ function sameCredential(pin: StoredPin, account: AccountProxyAccount): boolean {
   );
 }
 
-/** Whether a route read says the pin's own route is gone. */
 function routeGone(
   pin: StoredPin,
   route: AccountProxyPinRoute | undefined,
@@ -729,7 +577,6 @@ function routeGone(
   if (route === undefined) return false;
   if (route.kind === 'route') return route.prefix !== pin.prefix;
   if (route.kind === 'provision') return true;
-  // Unread routes can't say; the pin keeps its own, which only it serves.
   return route.blocker !== 'unknown' && route.blocker !== 'unverified';
 }
 
@@ -740,10 +587,6 @@ function clock(ms: number): string {
   });
 }
 
-/**
- * What stops a pin from serving now, from the last account list: null when
- * it can. `limited` doesn't stop requests; the proxy answers those.
- */
 function pinProblem(
   pin: StoredPin,
   connectionId: string | null,
@@ -823,12 +666,9 @@ function pinProblem(
   return null;
 }
 
-/** Model names are short; anything longer is not one. */
 const MAX_MODEL_LENGTH = 200;
-/** The proxy's account ids are 16 hex characters; allow some headroom. */
 const MAX_AUTH_INDEX_LENGTH = 64;
 
-/** Checks a renderer's request before anything reads it. */
 function parseChatPinRequest(value: unknown): AccountProxyChatPinRequest {
   if (!isRecord(value)) throw new Error('Invalid chat.');
   const { projectId, worktreeId, chatId, harness, model } = value;
@@ -884,11 +724,6 @@ function chatKey(request: AccountProxyChatPinRequest): string {
   return deps().chatKey(request.projectId, request.worktreeId, request.chatId);
 }
 
-/**
- * Whether the pin's own route was confirmed by this read (a limit doesn't
- * matter to that), and whether an operator's prefix has gone unconfirmed for
- * longer than {@link UNCHECKED_GRACE_MS}, after which the pin is refused.
- */
 function pinRouteStanding(
   pin: StoredPin,
   route: AccountProxyPinRoute | undefined,
@@ -899,11 +734,8 @@ function pinRouteStanding(
     (problem === null || problem.code === 'limited') &&
     route?.kind === 'route' &&
     route.prefix === pin.prefix;
-  // Any read that confirms the route counts, the popover's included.
   if (confirmed) verifiedAt.set(key, Date.now());
   const ownPrefix = pin.prefix === provisionedAccountProxyPrefix(pin.authIndex);
-  // Confirmations aren't kept across restarts, so the grace also runs from
-  // when this process started.
   const lastChecked = Math.max(pin.pinnedAt, verifiedAt.get(key) ?? LOADED_AT);
   return {
     confirmed,
@@ -941,7 +773,6 @@ function publicChoice(choice: StoredChoice): AccountProxyPendingChatRoute {
     : choice;
 }
 
-/** The chat's Claude login choice and any choice waiting on its reply. */
 async function chatRouteView(
   request: AccountProxyChatPinRequest,
   key: string,
@@ -960,7 +791,6 @@ async function chatRouteView(
   return { pending, direct };
 }
 
-/** Why the chat can't use the Claude login; an unknown answer is none. */
 async function nativeSignInBlocker(
   request: AccountProxyChatPinRequest,
 ): Promise<AccountProxyDirectBlocker | null> {
@@ -971,8 +801,6 @@ async function nativeSignInBlocker(
   }
 }
 
-// Project just the routing facts. No credential name, prefix, display
-// label, key or upstream config object is part of the decision request.
 function candidate(
   account: AccountProxyAccount,
   read: RouteCatalog,
@@ -982,8 +810,6 @@ function candidate(
     account.source === 'api-key'
       ? read.facts?.configRoutes.get(account.authIndex)?.models
       : null;
-  // A single oversized catalog must not prevent choosing another account
-  // or clearing a pin. Truncating it could give an incorrect model answer.
   const oversized =
     models && (models.length > 512 || models.some((name) => name.length > 512));
   return {
@@ -999,7 +825,6 @@ function candidate(
   };
 }
 
-/** A chat's pin and the accounts it can be pinned to. */
 export async function getAccountProxyChatPinView(
   value: unknown,
 ): Promise<AccountProxyChatPinView> {
@@ -1027,19 +852,14 @@ export async function getAccountProxyChatPinView(
   };
   if (!connection) {
     await choices([]);
-    // With the proxy off, every chat uses its usual billing; a choice made
-    // while it was on waits for it to come back.
     return unavailable;
   }
-  // The Claude login can be chosen even while the proxy can't be read.
   const route = await chatRouteView(request, key, current);
   let read: RouteCatalog;
   try {
     read = await readRouteCatalog(connection.id);
   } catch (error) {
     if (!(await choices([])).enabled) return unavailable;
-    // The chat keeps its Automatic choice and its pinned card, so a pin can
-    // always be changed, even while the proxy can't be read.
     const snap = deps().pinSnapshot();
     const known = snap?.connectionId === connection.id && !snap.failed;
     let problem: AccountProxyPinProblem | null = null;
@@ -1093,7 +913,6 @@ export async function getAccountProxyChatPinView(
   };
 }
 
-/** Waits until the proxy publishes `<prefix>/` routes for a credential. */
 async function verifyProvisionedPrefix(
   connectionId: string,
   account: AccountProxyAccount,
@@ -1107,14 +926,8 @@ async function verifyProvisionedPrefix(
   return false;
 }
 
-/** Each chat's changes, one at a time and in the order they were asked. */
 const chatPinChanges = new Map<string, Promise<unknown>>();
 
-/**
- * Pins an account to a chat, or returns the chat to Automatic. Only an
- * account the catalog offers can be pinned; a sign-in without a prefix is
- * given one first, and the pin is kept only once the proxy publishes it.
- */
 export function setAccountProxyChatPin(
   value: unknown,
 ): Promise<AccountProxyChatPinView> {
@@ -1142,12 +955,6 @@ async function changeChatPin(
   return getAccountProxyChatPinView(request);
 }
 
-/**
- * What the request chooses, checked now: the Claude login only when this
- * computer can use it for the chat, and only an account the catalog offers.
- * A sign-in account without a prefix is given one first, and the pin is kept
- * only once the proxy publishes it.
- */
 async function resolveChoice(
   key: string,
   request: AccountProxySetChatPinRequest,
@@ -1238,8 +1045,6 @@ async function resolveChoice(
     );
     if (!(await verifyProvisionedPrefix(connection.id, account, route.prefix)))
       throw new Error("The proxy didn't publish a route to this account.");
-    // Other chats see the new route on their next check, and a read that
-    // started before it isn't kept.
     catalog = null;
     catalogGeneration += 1;
   }
@@ -1264,7 +1069,6 @@ async function resolveChoice(
   };
 }
 
-/** Whether `harness`'s `choice` is what the chat uses now. */
 function inEffect(
   current: ChatRoutes,
   key: string,
@@ -1283,19 +1087,12 @@ function inEffect(
   );
 }
 
-/**
- * Applies the choice, or, while the chat's reply runs, keeps it until the
- * reply ends: the reply's remaining requests stay on the route it started
- * on. Choosing what the chat uses now drops a waiting choice.
- */
 async function saveChoice(
   key: string,
   request: AccountProxySetChatPinRequest,
   choice: StoredChoice,
 ): Promise<void> {
   const chat = chatIds(request);
-  // Decided as the save runs, after any save ahead of it, so a reply that
-  // started meanwhile keeps its route.
   let waits = false;
   await saveRoutes((current) => {
     waits = deps().turnActive(chat);
@@ -1318,14 +1115,9 @@ async function saveChoice(
       : '[account-proxy] chat choice applied',
     { harness: request.harness, choice: choice.kind },
   );
-  // The reply may have ended while this saved.
   if (waits) applyEndedReplyChoices();
 }
 
-/**
- * Whether a chat's session uses the device's own Claude login instead of
- * the proxy (CAN-10320), or, for a run of its own, its parent chat's.
- */
 export async function usesNativeClaudeSignIn(
   sessionKey: string,
   harness: AccountProxyHarness,
@@ -1339,34 +1131,33 @@ export async function usesNativeClaudeSignIn(
   );
 }
 
-/** Loads the chats' choices, so main's synchronous copy is current. */
+export async function hasWaitingChatChoice(
+  sessionKey: string,
+): Promise<boolean> {
+  return (await loadRoutes()).pending.has(sessionKey);
+}
+
+export async function chatChoicesSaved(): Promise<void> {
+  await saves.catch(() => undefined);
+}
+
 export async function loadAccountProxyChatRoutes(): Promise<void> {
   await loadRoutes();
 }
 
-// ---------------------------------------------------------------------------
-// Requests
-
-/** How one request of a session goes to the proxy. */
 export type AccountProxyPinnedRequest =
   | { readonly kind: 'automatic' }
   | {
       readonly kind: 'pinned';
       readonly pin: AccountProxyChatPin;
       readonly prefix: string;
+      readonly availableAt: number | null;
     }
   | { readonly kind: 'refused'; readonly message: string };
 
 const CHOOSE_AGAIN =
   'This chat stays pinned and nothing was sent to another account. Choose another account or Automatic from the usage indicator below the message box.';
 
-/**
- * Where a session's next request goes, checked against the latest account
- * list: Automatic, the pinned account's route, or a refusal saying why the
- * pinned account can't take it. A route the proxy no longer has is refused;
- * one that can't be checked right now keeps the pin's route, which only that
- * account serves.
- */
 export async function resolveAccountProxyPinnedRequest(options: {
   readonly sessionKey: string;
   readonly parentSessionKey?: string;
@@ -1377,7 +1168,6 @@ export async function resolveAccountProxyPinnedRequest(options: {
   try {
     current = await loadPins();
   } catch (error) {
-    // Whether this chat is pinned is unknown, so nothing is sent.
     deps().log('[account-proxy] chat pins unreadable', {
       code: errnoCode(error) ?? 'unknown',
     });
@@ -1421,8 +1211,6 @@ export async function resolveAccountProxyPinnedRequest(options: {
       message: `${uncheckedTooLongProblem(pin).message} ${CHOOSE_AGAIN}`,
     };
   }
-  // A limit is the proxy's to answer, and an unchecked pin keeps its route,
-  // which only its account serves.
   if (problem && problem.code !== 'limited' && problem.code !== 'unchecked') {
     deps().log('[account-proxy] pinned request refused', {
       harness: options.harness,
@@ -1431,16 +1219,14 @@ export async function resolveAccountProxyPinnedRequest(options: {
     });
     return { kind: 'refused', message: `${problem.message} ${CHOOSE_AGAIN}` };
   }
-  return { kind: 'pinned', pin: publicPin(pin), prefix: pin.prefix };
+  return {
+    kind: 'pinned',
+    pin: publicPin(pin),
+    prefix: pin.prefix,
+    availableAt: problem?.availableAt ?? null,
+  };
 }
 
-/**
- * A chat pinned to a proxy account never moves to its usual billing because
- * the proxy can't take it now: its work fails with the reason instead.
- * Turning the proxy off for the harness, or an organization that requires
- * its own gateway, still applies; the pin waits until the proxy routes the
- * chat again. Called only while the proxy routes the harness.
- */
 export async function refuseUnservedPin(
   options: {
     readonly harness: AccountProxyHarness;
@@ -1464,7 +1250,6 @@ export async function refuseUnservedPin(
   );
 }
 
-/** Whether a chat's session is pinned for `harness`, for route checks. */
 export async function hasAccountProxyChatPin(
   sessionKey: string,
   harness: AccountProxyHarness,
@@ -1474,10 +1259,6 @@ export async function hasAccountProxyChatPin(
   return pin && pin.harness === harness ? publicPin(pin) : null;
 }
 
-/**
- * The account a chat is pinned to on `connectionId` for `provider`, for
- * resume decisions; null in Automatic.
- */
 export async function accountProxyChatPinnedAuthIndex(chat: {
   readonly projectId: string;
   readonly worktreeId: string;
@@ -1513,13 +1294,6 @@ function samePin(
   );
 }
 
-/**
- * A pinned request's wait after its account answered 429: until that
- * account can serve again, or until the chat's pin changes, whichever is
- * first. The broker then asks for the request's route again, so a pin moved
- * meanwhile takes effect and a pin cleared meanwhile returns it to
- * Automatic. Other accounts' capacity never ends the wait.
- */
 export async function waitForPinnedAccountCapacity(
   options: {
     readonly sessionKey: string;
@@ -1530,14 +1304,10 @@ export async function waitForPinnedAccountCapacity(
   signal: AbortSignal,
 ): Promise<void> {
   const key = accountKey(options.pin.connectionId, options.pin.authIndex);
-  // Kept across waits: the broker sends again after each one, and an API
-  // key's cooldown isn't in the account list, so a key that stays limited
-  // would otherwise be retried every few seconds.
   const limit = limitedAccounts.get(key) ?? { since: Date.now(), checks: 0 };
   limitedAccounts.set(key, limit);
   const detectedAt = limit.since;
   for (;;) {
-    // Each check follows a pause that doubles, up to a minute.
     await delay(
       Math.min(
         QUOTA_POLL_MS * 2 ** Math.min(limit.checks, 4),
@@ -1553,7 +1323,6 @@ export async function waitForPinnedAccountCapacity(
       options.parentSessionKey,
     );
     if (!samePin(current, options.pin)) return;
-    // Chats waiting together share one read.
     const status = await deps().readStatus({
       refresh: true,
       maxAgeMs: QUOTA_POLL_MS,
@@ -1563,7 +1332,6 @@ export async function waitForPinnedAccountCapacity(
     const account = status.accounts.find(
       (candidate) => candidate.authIndex === options.pin.authIndex,
     );
-    // Gone or changed: the next route check refuses it with the reason.
     if (!account || account.status === 'disabled') return;
     if (
       deps().canResume(
@@ -1598,10 +1366,6 @@ export function resetAccountProxyChatPinsForTests(): void {
   saves = Promise.resolve();
 }
 
-// ---------------------------------------------------------------------------
-// Broker requests
-
-/** A refused pinned request, in the harness's own error shape. */
 function pinRefusal(
   harness: AccountProxyHarness,
   message: string,
@@ -1623,13 +1387,8 @@ function pinRefusal(
   };
 }
 
-/** Request bodies name the model first; a turn's body can be megabytes. */
 const MODEL_SCAN_BYTES = 4096;
 
-/**
- * The model a request body names, read from its start without parsing it all.
- * Only for recording which model a chat uses; never to route a request.
- */
 function scanRequestModel(body: Buffer): string | undefined {
   const head = body.subarray(0, MODEL_SCAN_BYTES).toString('utf8');
   const match = /"model"\s*:\s*"([^"\\]{1,200})"/.exec(head);
@@ -1638,12 +1397,6 @@ function scanRequestModel(body: Buffer): string | undefined {
 
 const MODEL_FIRST = Buffer.from('{"model":"');
 
-/**
- * The body with its top-level `model` renamed. Harness bodies start with
- * it, so the usual case splices those bytes without parsing a body that can
- * be megabytes; anything else is parsed. Undefined when the body names no
- * model.
- */
 function withPinnedModel(
   body: Buffer,
   prefix: string,
@@ -1654,13 +1407,11 @@ function withPinnedModel(
       end > MODEL_FIRST.length
         ? body.subarray(MODEL_FIRST.length, end).toString('utf8')
         : '';
-    // An escape inside the name, or no closing quote: take the slow path.
     if (model && !model.includes('\\')) {
       return {
         model,
         body: Buffer.concat([
           MODEL_FIRST,
-          // Escaped as a JSON string's contents, whatever the prefix holds.
           Buffer.from(
             JSON.stringify(pinnedModelName(prefix, model)).slice(1, -1),
             'utf8',
@@ -1683,23 +1434,15 @@ function withPinnedModel(
   return { model, body: Buffer.from(JSON.stringify(payload), 'utf8') };
 }
 
-/**
- * How one of a session's requests goes to the proxy: unchanged in
- * Automatic; for a pinned chat, with its model renamed to the pinned
- * account's own route, so the proxy can't serve it from another account on
- * any attempt or retry; or refused here when the pinned account can't take it.
- */
 export async function prepareChatPinRequest(
   options: {
     readonly harness: AccountProxyHarness;
     readonly sessionId: string;
     readonly parentSessionId?: string;
-    /** Agent steps persist their quota pause instead of waiting. */
     readonly checkpointQuota?: boolean;
   },
   connectionId: string,
   request: { readonly path: string; readonly body: Buffer },
-  /** The harness's turn path, as opposed to a token count's. */
   turnPath: string,
 ): Promise<GatewayPreparedRequest> {
   const { body } = request;
@@ -1737,7 +1480,6 @@ export async function prepareChatPinRequest(
   return {
     kind: 'forward',
     body: rewritten.body,
-    // Agent steps persist their quota pause; others wait for this account.
     ...(options.checkpointQuota
       ? {}
       : {

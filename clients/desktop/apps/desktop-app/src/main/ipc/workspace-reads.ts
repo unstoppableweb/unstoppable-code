@@ -13,13 +13,6 @@ import {
 } from '../canopy-runtime/desktop-runtime';
 import { LOCAL_DESKTOP_AUTHORITY_ID } from '../canopy-runtime/desktop-runtime-identity';
 
-/**
- * Dispatcher surface accepted by IPC workspace read helpers. Narrow IPC
- * handler dispatcher types (e.g. `WorkerCodeGraphDispatcher`,
- * `WorkerGitDispatcher`, `FilePreviewDispatcher`) satisfy `query` while
- * runtime-injected `DesktopCanopyDispatcher` instances also supply the legacy
- * workspace projection methods.
- */
 export type WorkspaceReadIpcDispatcher = {
   readonly query: (...args: never[]) => unknown;
 } & Partial<
@@ -29,7 +22,6 @@ export type WorkspaceReadIpcDispatcher = {
   >
 >;
 
-/** Optional runtime dispatcher and caller context for IPC workspace reads. */
 export interface WorkspaceReadIpcOptions {
   dispatcher?: WorkspaceReadIpcDispatcher;
   caller?: CanopyCallerDescriptor;
@@ -78,22 +70,12 @@ function rethrowLegacyWorkspaceError(error: unknown): never {
   throw error;
 }
 
-/** True when `core.workspace.get` refused the read because the workspace is absent. */
 export function isWorkspaceNotFoundError(error: unknown): boolean {
   return (
     error instanceof CanopyOperationError && error.payload.kind === 'not_found'
   );
 }
 
-/**
- * Read sidebar workspace items through `core.workspace.list` on the desktop
- * runtime dispatcher, wrapping the legacy `SidebarItem[]` projection.
- *
- * `queryWorkspaceListForLegacyIpc` runs inside a legacy projection context,
- * where `readWorkspaceListInDaemon` always answers in process on every host
- * (even though canonical `core.workspace.list` routes to core-daemon via W5 on
- * macOS, Linux, and Windows).
- */
 export async function readSidebarItemsForIpc(
   instanceId: string,
   options?: WorkspaceReadIpcOptions,
@@ -113,15 +95,6 @@ export async function readSidebarItemsForIpc(
   }
 }
 
-/**
- * Read one workspace configuration through `core.workspace.get` on the desktop
- * runtime dispatcher, wrapping the legacy `WorkspaceConfigFile` projection.
- *
- * `queryWorkspaceGetForLegacyIpc` runs inside a legacy projection context,
- * where `readWorkspaceGetInDaemon` always answers in process on every host
- * (even though canonical `core.workspace.get` routes to core-daemon via W5 on
- * macOS, Linux, and Windows).
- */
 export async function readWorkspaceConfigForIpc(
   workspaceId: string,
   instanceId: string,

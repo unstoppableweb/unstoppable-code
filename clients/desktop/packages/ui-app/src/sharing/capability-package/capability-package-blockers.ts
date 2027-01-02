@@ -14,41 +14,11 @@ import type {
   PipelinePackageReferenceDismissal,
 } from '@canopy/protocol/pipelines';
 
-/**
- * Pure presentation layer for publisher-facing dependency problems.
- *
- * The main process emits a typed `code` plus a `subject` (the token or member
- * the problem is about); every user-visible sentence is composed here, because
- * this copy is governed by `docs/ux-writing.md` and because grouping and
- * ordering need a stable identity that English prose is not. The legacy
- * `message` survives as a fallback and as the technical detail behind a
- * disclosure — it is never the headline.
- *
- * Display only: no fetching, no stores, no `window.api`.
- */
-
-/**
- * The one code a publisher may mark as "not a command". An allowlist rather
- * than a denylist, so a code added later is non-dismissible until someone
- * deliberately decides otherwise. Security findings are structurally
- * undismissible in the analyzer too — this is the second lock, not the only
- * one.
- */
-/**
- * The words in a dismissible problem's detail that the row turns into the
- * "not a command" link, so the action reads as part of the sentence.
- */
 export const DISMISS_INVOCATION_PHRASE = 'mark it as not a command';
 
 export const DISMISSIBLE_BLOCKER_CODES: ReadonlySet<PipelinePackageBlockerCode> =
   new Set<PipelinePackageBlockerCode>(['UNRESOLVED_INVOCATION']);
 
-/**
- * The pipeline-reference codes a publisher may dismiss, each with the words
- * in its detail that become the dismiss link. A name the prompt only
- * mentions is not a pipeline; a child chosen at run time is shared without
- * its child on purpose.
- */
 export const DISMISS_REFERENCE_PHRASES: Readonly<
   Partial<Record<PipelinePackageBlockerCode, string>>
 > = {
@@ -56,11 +26,6 @@ export const DISMISS_REFERENCE_PHRASES: Readonly<
   UNRESOLVED_CHILD_PIPELINE_REF: 'share without it',
 };
 
-/**
- * Severity order for a deterministic list: security findings first (they are
- * about what would leave the machine), then a dependency that vanished, then
- * ambiguity, then a token that did not resolve, then the whole-package check.
- */
 const SEVERITY_RANK: Record<PipelinePackageBlockerCode, number> = {
   SUSPECTED_SECRET: 0,
   SOURCE_PATH_ESCAPE: 1,
@@ -88,20 +53,15 @@ const SEVERITY_RANK: Record<PipelinePackageBlockerCode, number> = {
 };
 
 export interface CapabilityPackageProblem {
-  /** Stable, index-free key for React and for `data-testid` suffixes. */
   slug: string;
   code: PipelinePackageBlockerCode;
   subject?: string;
-  /** The headline sentence, without a trailing full stop. */
   title: string;
-  /** What to do about it, as one sentence. */
   detail: string;
-  /** Raw main-process prose, shown only behind the Details disclosure. */
   message: string;
   relativePath?: string;
   occurrences: ReadonlyArray<{ jobId: string; stepId: string }>;
   dismissal?: { provider: 'claude' | 'codex'; token: string };
-  /** Set on a dismissible pipeline-reference problem. */
   referenceDismissal?: PipelinePackageReferenceDismissal;
   dismissible: boolean;
 }
@@ -210,7 +170,6 @@ function titleFor(
   }
 }
 
-/** Shown instead of the dismiss link once the scope holds the most it can. */
 const DISMISSAL_LIMIT_DETAIL = `You can mark up to ${String(PIPELINE_PACKAGE_MAX_INVOCATION_DISMISSALS)} names as not commands.`;
 
 function detailFor(
@@ -285,7 +244,6 @@ function detailFor(
   }
 }
 
-/** Lowercase, hyphen-joined, ASCII-only slug fragment. */
 export function slugifyProblemPart(value: string): string {
   const slug = value
     .toLowerCase()
@@ -294,11 +252,6 @@ export function slugifyProblemPart(value: string): string {
   return slug.length > 0 ? slug.slice(0, 64) : 'item';
 }
 
-/**
- * Set equality for dismissal lists, ignoring order. Both share modals compare
- * their queued dismissals against main's echo to decide whether to re-issue
- * them, so the comparison lives here rather than in either caller.
- */
 export function sameInvocationSet(
   left: readonly PipelinePackageInvocationDismissal[],
   right: readonly PipelinePackageInvocationDismissal[],
@@ -310,7 +263,6 @@ export function sameInvocationSet(
   return left.every(({ provider, token }) => seen.has(`${provider}\0${token}`));
 }
 
-/** {@link sameInvocationSet} for pipeline-reference dismissals. */
 export function sameReferenceSet(
   left: readonly PipelinePackageReferenceDismissal[],
   right: readonly PipelinePackageReferenceDismissal[],
@@ -329,18 +281,9 @@ function stableProblemSlugSuffix(value: string): string {
   return (hash >>> 0).toString(36);
 }
 
-/**
- * Project the wire blockers into renderable problems: one row each, severity
- * ordered, with stable slugs. Order inside a severity tier follows the
- * analyzer's emission order so two runs over the same tree agree.
- */
 export function buildCapabilityPackageProblems(
   blockers: readonly PipelinePackageAnalysisBlocker[],
   options: {
-    /**
-     * The scope already holds the most "not a command" marks the store
-     * accepts, so another would fail every recheck.
-     */
     readonly invocationDismissalsFull?: boolean;
   } = {},
 ): CapabilityPackageProblem[] {
@@ -359,10 +302,6 @@ export function buildCapabilityPackageProblems(
   const problems = blockers.map((blocker, index): CapabilityPackageProblem => {
     const identity = identities[index] ?? blocker.message;
     const base = bases[index] ?? slugifyProblemPart(blocker.code);
-    // The analyzer has already deduplicated exact identities. When two
-    // different identities normalize to the same ASCII test-id fragment, use
-    // an identity-derived suffix rather than a list position so reordering
-    // cannot rename either row.
     const slug =
       (baseCounts.get(base) ?? 0) > 1
         ? `${base}-${stableProblemSlugSuffix(
@@ -372,8 +311,6 @@ export function buildCapabilityPackageProblems(
     const referenceDismissible =
       DISMISS_REFERENCE_PHRASES[blocker.code] !== undefined &&
       blocker.referenceDismissal !== undefined;
-    // The store rejects a whole set when one token fails its check, so a
-    // token it would refuse is never offered for dismissal.
     const invocationDismissible =
       DISMISSIBLE_BLOCKER_CODES.has(blocker.code) &&
       blocker.dismissal !== undefined &&

@@ -1,6 +1,5 @@
 import type { PreferencesCodec } from './codec';
 
-/** A document value with a frozen copy of whatever it stored for `K`. */
 export type WithStoredKeys<T extends object, K extends string> = T &
   Partial<Record<K, unknown>>;
 
@@ -8,7 +7,6 @@ function hasOwn(source: object, key: string): boolean {
   return Object.prototype.hasOwnProperty.call(source, key);
 }
 
-/** The values `value` holds for `keys`, as stored; absent keys stay absent. */
 export function pickStoredKeys(
   value: object,
   keys: readonly string[],
@@ -19,14 +17,6 @@ export function pickStoredKeys(
   return picked;
 }
 
-/**
- * Wraps a document codec so that `keys` keep exactly the values the stored
- * document holds (CAN-4472). No read, recovery, migration or save can change
- * them, add them where the document has none, or default them: a patch's
- * values for them are dropped, and whatever the inner codec does with them is
- * replaced by the stored copy. Users who skip releases keep the copy for
- * whichever build seeds from it, in any order of writers.
- */
 export function preserveStoredKeys<T extends object, K extends string>(
   inner: PreferencesCodec<T>,
   keys: readonly K[],

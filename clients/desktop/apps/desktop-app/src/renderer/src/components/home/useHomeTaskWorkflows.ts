@@ -9,13 +9,6 @@ import {
   type HomeSelectedWorkflow,
 } from '@/stores/homeComposerStore';
 
-/**
- * Whether an attached workflow still runs as it was inserted: turned on and,
- * for a saved or bundled workflow, still listed under the same definition,
- * unchanged since Insert and able to run in `scope`. A project workflow is
- * read from its checkout, which this list does not cover, so only its
- * enablement is checked here.
- */
 function attachmentStillFits(
   attached: HomeSelectedWorkflow,
   infos: readonly PipelineInfo[],
@@ -24,8 +17,6 @@ function attachmentStillFits(
 ): boolean {
   if (disabledIds.has(attached.id)) return false;
   if (attached.source !== 'user' && attached.source !== 'bundled') return true;
-  // The runner resolves an id to the user's definition first, so a bundled
-  // workflow a user workflow shadows is not the attached one.
   const shadowed =
     attached.source === 'bundled' &&
     infos.some((info) => info.source === 'user' && info.id === attached.id);
@@ -41,15 +32,6 @@ function attachmentStillFits(
   );
 }
 
-/**
- * Detaches the composer's attached workflow (CAN-7513) once it no longer
- * runs as it was inserted: deleted, turned off, changed since Insert, or not
- * runnable in the send target (such as a worktree-only workflow for a Cowork
- * folder), so the Workflow chip never names a run Send would not make.
- * Checked when the attachment or the target's scope changes, and when
- * `recheckKey` changes (the host passes what changes when it is shown again,
- * such as the active page, since Home stays mounted while hidden).
- */
 export function useDropUnfitWorkflowPick(
   attached: HomeSelectedWorkflow | null,
   scope: PipelineExecutionScope,
@@ -63,7 +45,6 @@ export function useDropUnfitWorkflowPick(
       loadDisabledPipelineIdsBestEffort(),
     ])
       .then(([listed, disabledIds]) => {
-        // A failed read proves nothing about the attachment: keep it.
         if (cancelled || !listed.success || !listed.data) return;
         if (
           !attachmentStillFits(attached, listed.data, disabledIds, scope) &&
@@ -73,7 +54,6 @@ export function useDropUnfitWorkflowPick(
         }
       })
       .catch((error: unknown) => {
-        // Send still runs it; a run that fails opens the dialog on it.
         reportClientAppError(error);
       });
     return (): void => {

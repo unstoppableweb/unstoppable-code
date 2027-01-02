@@ -1,6 +1,7 @@
 import { useMemo } from 'react';
 import type { CanopyCapabilities } from '@canopy/app-core';
 import { useCanopyClient } from '@canopy/app-state';
+import { CLIENT_FEATURE_FLAGS } from '@canopy/protocol/feature-flags';
 import { sharedArtifactSharePath } from '@canopy/protocol/shared-artifacts';
 import {
   sharedArtifactsHostFromCanopyClient,
@@ -12,6 +13,7 @@ import {
   loadDesktopShareAccount,
   subscribeDesktopAccountChanged,
 } from '@/components/shared/share/DesktopShareResourceDialog';
+import { useCanopyCloudAccountState } from '@/hooks/useCanopyCloudAccountState';
 import { useCanopyCloudConnected } from '@/hooks/useCanopyCloudConnected';
 import { copyTextToClipboard } from '@/lib/clipboard';
 import { useCloudAccountAvailable } from '@/lib/cloud-account';
@@ -19,17 +21,12 @@ import { useCloudOrigin } from '@/lib/cloud-origin';
 import { openAuthenticatedCloudPage } from '@/lib/openAuthenticatedCloudPage';
 import { resolveDesktopPdfPreviewAssets } from '@/lib/pdf-preview-assets';
 import { postShareToast } from '@/lib/share-toast';
+import { useFeatureFlagsStore } from '@/stores/featureFlagsStore';
 
 function openExternal(url: string): void {
   void window.api.browser.openExternal({ url });
 }
 
-/**
- * Whether this window may offer shared artifacts now (CAN-8018): a host with
- * a cloud account (off in a local-only build), a signed-in (non-guest) cloud
- * account and a known cloud origin to build links on. Main checks the
- * account again on every call, so this only decides what the UI offers.
- */
 export function useDesktopSharedArtifactsEnabled(): boolean {
   const cloudAccountAvailable = useCloudAccountAvailable();
   const connected = useCanopyCloudConnected();
@@ -37,36 +34,22 @@ export function useDesktopSharedArtifactsEnabled(): boolean {
   return cloudAccountAvailable && connected === true && origin !== null;
 }
 
-/**
- * The desktop `SharedArtifactsHost` (CAN-8018). Desktop's capability set is
- * fixed at startup, so this follows sign-in itself and hands
- * the shared UI `{ create: true, view: true }` only while both hold; it is
- * absent otherwise. Every link is built here from a validated id and the
- * configured cloud origin, never taken from a server response, and opens in
- * the system browser: desktop has no in-app viewer yet, and the Artifacts
- * page can't host a worktree's Browser panel.
- *
- * Opening an artifact, from the gallery or the share dialog's Open link,
- * signs that browser in to the desktop's account through a one-time auth
- * link, so a person signed in on desktop but not on the web lands on the
- * artifact instead of its sign-in gate. This is deliberate even when the
- * browser is signed in to another account: the consume route replaces that
- * session, because the desktop account is the one that listed or shared the
- * artifact. The auth link opens only externally: signing the
- * in-app browser in would hand that session to the agents that drive it.
- * Copied links stay plain share URLs.
- */
 export function useDesktopSharedArtifactsHost(): SharedArtifactsHost {
   const client = useCanopyClient();
   const enabled = useDesktopSharedArtifactsEnabled();
+  const live = useFeatureFlagsStore((state) =>
+    state.isEnabled(CLIENT_FEATURE_FLAGS.canopySharedLiveArtifacts.key),
+  );
+  const rename = useFeatureFlagsStore((state) =>
+    state.isEnabled(CLIENT_FEATURE_FLAGS.canopySharedArtifactRename.key),
+  );
   const origin = useCloudOrigin();
+  const userId = useCanopyCloudAccountState().account?.account?.id ?? null;
   return useMemo((): SharedArtifactsHost => {
-    // The static set carries no `sharedArtifacts`; it is added only while
-    // enabled, and the shared controls otherwise render hidden.
     const capabilities: CanopyCapabilities = enabled
       ? {
           ...client.capabilities,
-          sharedArtifacts: { create: true, view: true },
+          sharedArtifacts: { create: true, view: true, live, rename },
         }
       : client.capabilities;
     const absoluteUrl = (path: string): string =>
@@ -79,15 +62,16 @@ export function useDesktopSharedArtifactsHost(): SharedArtifactsHost {
           : { sharedArtifacts: client.sharedArtifacts }),
       },
       {
-        viewer: { signedIn: true, organizationIds: [] },
-        // Not exercised: desktop mounts no viewer. Still valid values.
+        viewer: {
+          signedIn: true,
+          organizationIds: [],
+          ...(userId === null ? {} : { userId }),
+        },
         frame: { network: 'none', openLink: openExternal },
         resolvePdfAssets: resolveDesktopPdfPreviewAssets,
         absoluteUrl,
         copyText: copyTextToClipboard,
         signInHref: (returnPath: string): string => absoluteUrl(returnPath),
-        // The page helper resolves the cloud origin in main and falls back
-        // to the plain page when no link can be minted.
         openArtifact: (artifactId: string): void => {
           openAuthenticatedCloudPage(sharedArtifactSharePath(artifactId));
         },
@@ -100,5 +84,5 @@ export function useDesktopSharedArtifactsHost(): SharedArtifactsHost {
         },
       },
     );
-  }, [client, enabled, origin]);
+  }, [client, enabled, live, origin, rename, userId]);
 }

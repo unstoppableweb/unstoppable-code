@@ -1,1368 +1,1036 @@
 import { createSecretProtectionServices } from './fixtures/authorized-native-loader';
-import type { PlatformSecretProtectionServices } from '@canopy/core-runtime';
-import {
-  createDarwinSecretProtection,
-  type KeychainNative,
-  type NativeOperation,
-} from '../secret-protection/darwin';
-import { type SecretProtectionOptions } from '../secret-protection';
-import {
-  createLinuxSecretProtection,
-  type SecretServiceNative,
-} from '../secret-protection/linux';
+import type {
+  PlatformKeySlotCallOptions,
+  PlatformSecretProtectionServices,
+} from '@canopy/core-runtime';
+import { createDarwinSecretProtection } from '../secret-protection/darwin';
+import { createLinuxSecretProtection } from '../secret-protection/linux';
+import { createWindowsSecretProtection } from '../secret-protection/win32';
 import { createNativeProtectionLifetime } from '../secret-protection/lifetime';
 import { createWindowsClosureWitness } from '../supervision/windows-closure';
+import {
+  chmod,
+  link,
+  mkdir,
+  mkdtemp,
+  readdir,
+  readFile,
+  realpath,
+  rename,
+  rm,
+  stat,
+  symlink,
+  writeFile,
+} from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { basename, dirname, join } from 'node:path';
+import { setImmediate as tick } from 'node:timers/promises';
+import { runSecretProtectionConformance } from '@canopy/core-runtime/platform/testing';
+import { createSecureFileServices } from '../secure-files';
+import {
+  createKeyFileSecretProtection,
+  serverKeyFileFolder,
+} from '../secret-protection/key-file';
+import {
+  createSecretProtectionOwner,
+  type NativeSecretProtectionOwner,
+} from '../secret-protection/owner';
+import {
+  readSecretProtectionSelection,
+  secretProtectionSelectionPath,
+  writeSecretProtectionSelection,
+} from '../secret-protection/selection';
+import { serverSecretProtectionSandboxDeniedReadPaths } from '../secret-protection/server';
 
-const namespace = {
-  service: 'canopy.stable.vault',
-  authorityId: 'a'.repeat(64),
-};
-const call = (): { signal: AbortSignal; interaction: 'never' } => ({
-  signal: new AbortController().signal,
-  interaction: 'never',
-});
+type Port = PlatformSecretProtectionServices;
+type Run = jest.Mock<Promise<unknown>, unknown[]>;
+type Load = () => { run: Run };
+type System = 'macOS' | 'Linux' | 'Windows';
+type Operation = 'read' | 'create' | 'replace' | 'delete';
+
+const authorityId = 'a'.repeat(64);
+const namespace = { service: 'canopy.stable.vault', authorityId };
+const principalSid = 'S-1-5-21-1-2-3-1001';
 const slot = { name: 'vault-test' };
-const options: SecretProtectionOptions = {
-  os: 'darwin',
-  nativePath: '/missing/keychain.node',
-  brandId: 'canopy',
-  build: 'stable',
-  authorityId: namespace.authorityId,
+const systems = ['macOS', 'Linux', 'Windows'] as const;
+const operations = ['read', 'create', 'replace', 'delete'] as const;
+const unavailable = { kind: 'blocked', reason: 'unavailable' };
+const failed = { state: 'unavailable', reason: 'backend_failed' };
+const uncertain = { kind: 'uncertain' };
+
+const adapters: Record<System, (load: Load) => Port> = {
+  macOS: (load) => createDarwinSecretProtection(load, namespace),
+  Linux: (load) => createLinuxSecretProtection(load, namespace),
+  Windows: (load) =>
+    createWindowsSecretProtection(load, { prefix: 'canopy/', principalSid }),
 };
 
-function held<T>(): { promise: Promise<T>; resolve: (value: T) => void } {
-  let resolve: (value: T) => void = (): void => {
-    throw new Error('not ready');
-  };
-  const promise = new Promise<T>((done) => {
-    resolve = done;
-  });
-  return { promise, resolve };
-}
+const call = (
+  signal = new AbortController().signal,
+  interaction: 'never' | 'allowed' = 'never',
+): PlatformKeySlotCallOptions => ({ signal, interaction });
 
-function harness(reply: unknown = { code: 'ok' }): {
-  port: PlatformSecretProtectionServices;
-  run: jest.Mock<Promise<unknown>, Parameters<KeychainNative['run']>>;
-} {
-  const run = jest.fn<Promise<unknown>, Parameters<KeychainNative['run']>>(() =>
-    Promise.resolve(reply),
-  );
-  return {
-    port: createDarwinSecretProtection(() => ({ run }), namespace),
-    run,
-  };
-}
+const act = (
+  port: Port,
+  operation: Operation,
+  options = call(),
+  material = new Uint8Array([1]),
+  target = slot,
+): Promise<object> =>
+  operation === 'read'
+    ? port.readKeySlot(target, options)
+    : operation === 'delete'
+      ? port.deleteKeySlot(target, options)
+      : port.writeKeySlot(target, material, { ...options, mode: operation });
 
-describe('macOS key slots: closed native outcome contract', () => {
-  test.each([
-    'locked',
-    'denied',
-    'interaction_required',
-    'unavailable',
-    'unsupported_session',
-  ])('%s never becomes absence', async (code) => {
-    const { port } = harness({ code, raw: 'sensitive' });
-    const reason = code === 'unsupported_session' ? 'unavailable' : code;
-    expect(await port.readKeySlot(slot, call())).toEqual({
-      kind: 'blocked',
-      reason,
-    });
-    expect(
-      await port.writeKeySlot(slot, new Uint8Array([1]), {
-        ...call(),
-        mode: 'create',
-      }),
-    ).toEqual({ kind: 'blocked', reason });
-    expect(await port.deleteKeySlot(slot, call())).toEqual({
-      kind: 'blocked',
-      reason,
-    });
-  });
-  test.each([
-    undefined,
-    null,
-    {},
-    { code: -25293 },
-    { code: 'new_failure', raw: 'sensitive' },
-  ])('unknown failures fail closed without diagnostics: %p', async (value) => {
-    const { port, run } = harness();
-    run.mockResolvedValue(value);
-    expect(await port.readKeySlot(slot, call())).toEqual({
-      kind: 'blocked',
-      reason: 'unavailable',
-    });
-    expect(await port.status(call())).toEqual({
-      state: 'unavailable',
-      reason: 'backend_failed',
-    });
-    expect(
-      await port.writeKeySlot(slot, new Uint8Array([1]), {
-        ...call(),
-        mode: 'create',
-      }),
-    ).toEqual({ kind: 'uncertain' });
-    expect(await port.deleteKeySlot(slot, call())).toEqual({
-      kind: 'uncertain',
-    });
-  });
-  test.each([
-    {
-      code: 'unknown',
-      read: 'blocked',
-      write: 'uncertain',
-      remove: 'uncertain',
-    },
-    { code: 'failed', read: 'blocked', write: 'failed', remove: 'uncertain' },
-    { code: 'absent', read: 'absent', write: 'uncertain', remove: 'absent' },
-    {
-      code: 'conflict',
-      read: 'blocked',
-      write: 'conflict',
-      remove: 'uncertain',
-    },
-  ])(
-    'completed $code outcomes are not invented',
-    async ({ code, read, write, remove }) => {
-      const { port } = harness({ code });
-      expect(await port.readKeySlot(slot, call())).toEqual(
-        read === 'blocked'
-          ? { kind: 'blocked', reason: 'unavailable' }
-          : { kind: read },
-      );
-      expect(
-        await port.writeKeySlot(slot, new Uint8Array([1]), {
-          ...call(),
-          mode: 'create',
-        }),
-      ).toEqual({ kind: write });
-      expect(await port.deleteKeySlot(slot, call())).toEqual({ kind: remove });
-    },
-  );
-  test.each([
-    { code: 'ok', expected: { state: 'available' } },
-    { code: 'locked', expected: { state: 'locked', evidence: 'reported' } },
-    { code: 'interaction_required', expected: { state: 'unknown' } },
-    {
-      code: 'absent',
-      expected: { state: 'unavailable', reason: 'backend_failed' },
-    },
-  ])(
-    'status observes protection, not slot presence: $code',
-    async ({ code, expected }) => {
-      const { port } = harness({ code });
-      expect(await port.status(call())).toEqual(expected);
-    },
-  );
-  test.each([0, 1025])(
-    'malformed recovered material is corrupt and erased (%i bytes)',
-    async (length) => {
-      const bytes = Buffer.alloc(length, 19);
-      const { port } = harness({ code: 'ok', material: bytes });
-      expect(await port.readKeySlot(slot, call())).toEqual({ kind: 'corrupt' });
-      expect(bytes.every((value) => value === 0)).toBe(true);
-    },
-  );
-  test('read results are fresh, and native material is erased even on failure', async () => {
-    const bytes = Buffer.from([1, 2, 3]);
-    const { port, run } = harness({ code: 'ok', material: bytes });
-    const value = await port.readKeySlot(slot, call());
-    expect(bytes).toEqual(Buffer.alloc(3));
-    expect(value.kind).toBe('present');
-    if (value.kind !== 'present') throw new Error('no material');
-    expect([...value.material]).toEqual([1, 2, 3]);
-    value.material.fill(0);
-    const failed = Buffer.from([19]);
-    run.mockResolvedValue({ code: 'unavailable', material: failed });
-    expect(await port.readKeySlot(slot, call())).toEqual({
-      kind: 'blocked',
-      reason: 'unavailable',
-    });
-    expect(failed[0]).toBe(0);
-  });
-  test('native errors and their secret diagnostics never escape', async () => {
-    const { port, run } = harness();
-    run.mockRejectedValue(new Error('secret OS failure with path'));
-    expect(await port.status(call())).toEqual({
-      state: 'unavailable',
-      reason: 'backend_failed',
-    });
-    expect(await port.readKeySlot(slot, call())).toEqual({
-      kind: 'blocked',
-      reason: 'unavailable',
-    });
-    expect(
-      await port.writeKeySlot(slot, new Uint8Array([1]), {
-        ...call(),
-        mode: 'create',
-      }),
-    ).toEqual({ kind: 'uncertain' });
-    expect(await port.deleteKeySlot(slot, call())).toEqual({
-      kind: 'uncertain',
-    });
-  });
+const done = (operation: Operation): object => ({
+  kind:
+    operation === 'read'
+      ? 'absent'
+      : operation === 'delete'
+        ? 'deleted'
+        : 'written',
 });
 
-describe('macOS key slots: validation, ownership and cancellation', () => {
-  test.each([
-    '',
-    '-leading',
-    'UPPER',
-    '../x',
-    'a/b',
-    'nul\0',
-    'x\n',
-    'x'.repeat(65),
-  ])('invalid name never reaches native: %p', async (name) => {
-    const { port, run } = harness();
-    await expect(port.readKeySlot({ name }, call())).rejects.toBeInstanceOf(
-      TypeError,
-    );
-    await expect(
-      port.writeKeySlot({ name }, new Uint8Array([1]), {
-        ...call(),
-        mode: 'create',
-      }),
-    ).rejects.toBeInstanceOf(TypeError);
-    await expect(port.deleteKeySlot({ name }, call())).rejects.toBeInstanceOf(
-      TypeError,
-    );
-    expect(run).not.toHaveBeenCalled();
+function trap(): object {
+  return Object.defineProperty({}, 'code', {
+    get: () => {
+      throw new Error('ran');
+    },
   });
-  test.each([0, 1025])(
-    'invalid size never reaches native: %i',
-    async (size) => {
-      const { port, run } = harness();
+}
+
+function harness(
+  system: System,
+  reply: unknown = { code: 'ok' },
+): { port: Port; run: Run; load: jest.Mock } {
+  const run: Run = jest.fn<Promise<unknown>, unknown[]>(() =>
+    reply instanceof Error ? Promise.reject(reply) : Promise.resolve(reply),
+  );
+  const load = jest.fn(() => ({ run }));
+  return { port: adapters[system](load), run, load };
+}
+
+const blocked = (reason: string): object => ({ kind: 'blocked', reason });
+const brief = (outcome: object): string => Object.values(outcome).join(' ');
+const broken = 'unavailable backend_failed';
+it.each<[string | object | null, string, string, string, string]>([
+  ['ok', 'available', 'corrupt', 'written', 'deleted'],
+  ['absent', broken, 'absent', 'uncertain', 'absent'],
+  ['corrupt', broken, 'corrupt', 'uncertain', 'uncertain'],
+  ['failed', broken, 'blocked unavailable', 'failed', 'uncertain'],
+  ['conflict', broken, 'blocked unavailable', 'conflict', 'uncertain'],
+  ...['future', new Error('secret path'), null, { code: 5 }, trap()].map(
+    (reply): [string | object | null, string, string, string, string] => [
+      reply,
+      typeof reply === 'string' || reply instanceof Error ? broken : '',
+      'blocked unavailable',
+      'uncertain',
+      'uncertain',
+    ],
+  ),
+  ...[
+    ['locked', 'locked reported', 'blocked locked'],
+    ['denied', 'denied', 'blocked denied'],
+    ['interaction_required', 'unknown', 'blocked interaction_required'],
+    ['unavailable', broken, 'blocked unavailable'],
+    [
+      'unsupported_session',
+      'unavailable unsupported_session',
+      'blocked unavailable',
+    ],
+  ].map(
+    ([code = '', status = '', refusal = '']): [
+      string,
+      string,
+      string,
+      string,
+      string,
+    ] => [code, status, refusal, refusal, refusal],
+  ),
+])(
+  'a key store answering %p never invents a missing or saved key, or leaks details',
+  async (answer, status, read, write, remove) => {
+    const reply =
+      typeof answer === 'string' ? { code: answer, raw: 'secret' } : answer;
+    for (const system of systems) {
+      const state = await harness(system, reply).port.status(call());
+      const outcomes = [system, brief(state)];
+      for (const operation of operations)
+        outcomes.push(brief(await act(harness(system, reply).port, operation)));
+      const unread = system === 'Windows' ? 'unknown' : broken;
+      expect(outcomes).toEqual([
+        system,
+        status || unread,
+        read,
+        write,
+        write,
+        remove,
+      ]);
+    }
+  },
+);
+
+describe.each(systems)('%s key slots', (system) => {
+  it('hands out its own copy of a key and wipes what the addon returned', async () => {
+    for (const size of [0, 1, 1024, 1025]) {
+      const material = Buffer.alloc(size, 8);
+      const { port } = harness(system, { code: 'ok', material });
+      expect(await act(port, 'read')).toEqual(
+        size === 1 || size === 1024
+          ? { kind: 'present', material: new Uint8Array(size).fill(8) }
+          : { kind: 'corrupt' },
+      );
+      expect(material.every((byte) => byte === 0)).toBe(true);
+    }
+    const material = Buffer.from([8]);
+    const refused = harness(system, { code: 'denied', material });
+    expect(await act(refused.port, 'read')).toEqual(blocked('denied'));
+    expect(material[0]).toBe(0);
+  });
+
+  it('refuses unsafe names, sizes and options, and cancelled calls, before the key store', async () => {
+    const { port, load } = harness(system);
+    for (const name of [
+      '',
+      '-x',
+      'UPPER',
+      '../x',
+      'x/y',
+      'x\n',
+      'x\0',
+      'x'.repeat(65),
+    ])
+      for (const operation of operations)
+        await expect(
+          act(port, operation, call(), new Uint8Array([1]), { name }),
+        ).rejects.toBeInstanceOf(TypeError);
+    for (const size of [0, 1025])
       await expect(
-        port.writeKeySlot(slot, new Uint8Array(size), {
-          ...call(),
-          mode: 'create',
-        }),
+        act(port, 'create', call(), new Uint8Array(size)),
       ).rejects.toBeInstanceOf(TypeError);
-      expect(run).not.toHaveBeenCalled();
-    },
-  );
-  test.each([1, 1024])(
-    'valid size with Buffer view is copied immediately and erased after completion: %i',
-    async (size) => {
-      const { port, run } = harness();
-      const input = Buffer.alloc(size + 2, 42).subarray(1, size + 1);
-      const pending = held<unknown>();
-      run.mockReturnValue(pending.promise);
-      const writing = port.writeKeySlot(slot, input, {
-        ...call(),
-        mode: 'create',
-      });
-      input.fill(20);
-      await Promise.resolve();
-      const owned = run.mock.calls[0]?.[3];
-      expect(owned).toEqual(new Uint8Array(size).fill(42));
-      pending.resolve({ code: 'ok' });
-      expect(await writing).toEqual({ kind: 'written' });
-      expect(owned).toEqual(new Uint8Array(size));
-      expect(input.every((value) => value === 20)).toBe(true);
-    },
-  );
-  test('pre-aborted calls start no native work', async () => {
-    const { port, run } = harness();
-    const control = new AbortController();
-    const reason = new Error('abort');
-    control.abort(reason);
-    const aborted = { ...call(), signal: control.signal };
-    await expect(port.status(aborted)).rejects.toBe(reason);
-    await expect(port.readKeySlot(slot, aborted)).rejects.toBe(reason);
-    await expect(
-      port.writeKeySlot(slot, new Uint8Array([1]), {
-        ...aborted,
-        mode: 'create',
-      }),
-    ).rejects.toBe(reason);
-    await expect(port.deleteKeySlot(slot, aborted)).rejects.toBe(reason);
-    expect(run).not.toHaveBeenCalled();
-  });
-  test('queued-aborted calls start no native work; serialization recovers', async () => {
-    const { port, run } = harness();
-    const pending = held<unknown>();
-    run.mockReturnValueOnce(pending.promise);
-    const first = port.readKeySlot(slot, call());
-    const control = new AbortController();
-    const reason = new Error('queued abort');
-    const queued = port.writeKeySlot(slot, Buffer.from([9]), {
-      ...call(),
-      signal: control.signal,
-      mode: 'create',
-    });
-    const rejected = expect(queued).rejects.toBe(reason);
-    control.abort(reason);
-    await Promise.resolve();
-    expect(run).toHaveBeenCalledTimes(1);
-    pending.resolve({ code: 'absent' });
-    await first;
-    await rejected;
-    await port.status(call());
-    expect(run).toHaveBeenCalledTimes(2);
-  });
-  test.each<NativeOperation>(['create', 'replace', 'delete'])(
-    'in-flight %s cancellation awaits actual native completion',
-    async (operation) => {
-      const { port, run } = harness();
-      const pending = held<unknown>();
-      run.mockReturnValueOnce(pending.promise);
-      const control = new AbortController();
-      const active = { ...call(), signal: control.signal };
-      const work =
-        operation === 'delete'
-          ? port.deleteKeySlot(slot, active)
-          : port.writeKeySlot(slot, new Uint8Array([9]), {
-              ...active,
-              mode: operation === 'create' ? 'create' : 'replace',
-            });
-      let settled = false;
-      void work.then(() => {
-        settled = true;
-      });
-      await Promise.resolve();
-      control.abort(new Error('in flight'));
-      await Promise.resolve();
-      expect(settled).toBe(false);
-      if (operation !== 'delete')
-        expect(run.mock.calls[0]?.[3]).toEqual(new Uint8Array([9]));
-      pending.resolve({ code: 'ok' });
-      expect(await work).toEqual({
-        kind: operation === 'delete' ? 'deleted' : 'written',
-      });
-      if (operation !== 'delete')
-        expect(run.mock.calls[0]?.[3]).toEqual(new Uint8Array([0]));
-    },
-  );
-  test('a completed uncertain mutation cannot land later and a later abort has no effect', async () => {
-    const { port, run } = harness({ code: 'uncertain' });
-    const control = new AbortController();
-    expect(
-      await port.writeKeySlot(slot, Buffer.from([1]), {
-        ...call(),
-        signal: control.signal,
-        mode: 'create',
-      }),
-    ).toEqual({ kind: 'uncertain' });
-    control.abort();
-    await Promise.resolve();
-    expect(run).toHaveBeenCalledTimes(1);
-    expect(run.mock.calls[0]?.[3]).toEqual(new Uint8Array([0]));
-  });
-  test('allowed access to an unlocked backend preserves namespace snapshots', async () => {
-    const { run } = harness();
-    const selected = { ...namespace };
-    const port = createDarwinSecretProtection(() => ({ run }), selected);
-    const name = { name: 'original' };
-    const work = port.readKeySlot(name, { ...call(), interaction: 'allowed' });
-    name.name = 'changed';
-    selected.service = 'canopy.internal.vault';
-    selected.authorityId = 'b'.repeat(64);
-    await work;
-    expect(run.mock.calls[0]).toEqual([
-      'read',
-      namespace.service,
-      `${namespace.service}/${namespace.authorityId}/original`,
-      new Uint8Array(),
-    ]);
-  });
-  test('invalid mode/interaction fails before the backend', async () => {
-    const { port, run } = harness();
     const loose: {
       readKeySlot(...args: unknown[]): Promise<unknown>;
       writeKeySlot(...args: unknown[]): Promise<unknown>;
+      deleteKeySlot(...args: unknown[]): Promise<unknown>;
     } = port;
-    await expect(
-      loose.readKeySlot(slot, { ...call(), interaction: 'ask' }),
-    ).rejects.toBeInstanceOf(TypeError);
-    await expect(
-      loose.writeKeySlot(slot, Buffer.from([1]), { ...call(), mode: 'upsert' }),
-    ).rejects.toBeInstanceOf(TypeError);
-    expect(run).not.toHaveBeenCalled();
+    const ask = { ...call(), interaction: 'ask', mode: 'create' };
+    for (const attempt of [
+      (): Promise<unknown> => loose.readKeySlot(slot, ask),
+      (): Promise<unknown> =>
+        loose.writeKeySlot(slot, new Uint8Array([1]), ask),
+      (): Promise<unknown> => loose.deleteKeySlot(slot, ask),
+      (): Promise<unknown> =>
+        loose.writeKeySlot(slot, new Uint8Array([1]), {
+          ...call(),
+          mode: 'upsert',
+        }),
+    ])
+      await expect(attempt()).rejects.toBeInstanceOf(TypeError);
+    const cancelled = call(AbortSignal.abort('cancelled'));
+    await expect(port.status(cancelled)).rejects.toBe('cancelled');
+    for (const operation of operations)
+      await expect(act(port, operation, cancelled)).rejects.toBe('cancelled');
+    expect(load).not.toHaveBeenCalled();
   });
-});
 
-describe('macOS key slots: trusted composition refuses unsupported access', () => {
-  test.each<Partial<SecretProtectionOptions>>([
-    { os: 'linux' },
-    { authorityId: undefined },
-    { nativePath: 'relative.node' },
-    {},
-  ])('unavailable composition never falls back: %p', async (overrides) => {
-    const port = createSecretProtectionServices({ ...options, ...overrides });
-    expect((await port.status(call())).state).toBe('unavailable');
-    expect(await port.readKeySlot(slot, call())).toEqual({
-      kind: 'blocked',
-      reason: 'unavailable',
-    });
-  });
-  test('malformed authority/brand identities reject before loading', () => {
-    expect(() =>
-      createSecretProtectionServices({ ...options, authorityId: '../root' }),
-    ).toThrow(TypeError);
-    expect(() =>
-      createSecretProtectionServices({ ...options, brandId: 'x/evil' }),
-    ).toThrow(TypeError);
-  });
-});
-
-describe('macOS key slots: V-3 and V-6 brand + build policy', () => {
-  const brands = ['canopy', 'unstoppable-code'] as const;
-  const builds = ['stable', 'internal', 'rc', 'dev'] as const;
-  test('all eight pairs have distinct service AND account names at the same authority', async () => {
-    const services = new Set<string>();
-    const accounts = new Set<string>();
-    let requests = 0;
-    const run = jest.fn<Promise<unknown>, Parameters<KeychainNative['run']>>(
-      () => Promise.resolve({ code: 'absent' }),
-    );
-    const load = jest.spyOn(process, 'dlopen').mockImplementation((module) => {
-      Object.defineProperty(module, 'exports', {
-        value: { fixture: false, run },
+  it.each([
+    ['create', 'ok'],
+    ['replace', 'uncertain'],
+    ['delete', 'ok'],
+  ] as const)(
+    'a %s cancelled midway still reports what the key store did (%s)',
+    async (operation, code) => {
+      const { port, run } = harness(system);
+      const started = Promise.withResolvers<unknown[]>();
+      const answer = Promise.withResolvers<unknown>();
+      run.mockImplementation((...args) => {
+        started.resolve(args);
+        return answer.promise;
       });
-    });
-    try {
-      for (const brandId of brands) {
-        for (const build of builds) {
-          const selected = {
-            ...options,
-            brandId,
-            build,
-            nativePath: '/missing/brand-build-isolation.node',
-          };
-          const port = createSecretProtectionServices(selected);
-          expect(await port.readKeySlot(slot, call())).toEqual({
-            kind: 'absent',
-          });
-          expect(run).toHaveBeenCalledTimes(++requests);
-          const request = run.mock.calls.at(-1);
-          expect(request?.[1]).toBe(`${brandId}.${build}.vault`);
-          expect(request?.[2]).toBe(
-            `${brandId}.${build}.vault/${options.authorityId}/${slot.name}`,
-          );
-          if (!request) throw new Error('No native request');
-          services.add(request[1]);
-          accounts.add(request[2]);
-          const second = createSecretProtectionServices(selected);
-          expect(await second.readKeySlot(slot, call())).toEqual({
-            kind: 'absent',
-          });
-          expect(run).toHaveBeenCalledTimes(++requests);
-          expect(run.mock.calls.at(-1)).toEqual(request);
-        }
-      }
-      expect(services.size).toBe(8);
-      expect(accounts.size).toBe(8);
-      expect(load).toHaveBeenCalledTimes(1);
-    } finally {
-      load.mockRestore();
-    }
-  });
-  test.each(builds)(
-    '%s loads the backend without a separate dev/signing gate',
-    async (build) => {
-      const run = jest.fn(() => Promise.resolve({ code: 'ok' }));
-      const load = jest
-        .spyOn(process, 'dlopen')
-        .mockImplementation((module) => {
-          Object.defineProperty(module, 'exports', {
-            value: { fixture: false, run },
-          });
-        });
-      try {
-        const port = createSecretProtectionServices({
-          ...options,
-          build,
-          nativePath: `/missing/${build}.node`,
-        });
-        expect(await port.status(call())).toEqual({ state: 'available' });
-        expect(load).toHaveBeenCalledTimes(1);
-        expect(run).toHaveBeenCalledTimes(1);
-        const second = createSecretProtectionServices({
-          ...options,
-          build,
-          nativePath: `/missing/${build}.node`,
-        });
-        expect(await second.status(call())).toEqual({ state: 'available' });
-        expect(load).toHaveBeenCalledTimes(1);
-        expect(run).toHaveBeenCalledTimes(2);
-      } finally {
-        load.mockRestore();
-      }
-    },
-  );
-  test.each([
-    { brandId: '' },
-    { brandId: 'Canopy' },
-    { brandId: 'other-brand' },
-    { brandId: 'canopy\0' },
-    { brandId: 'canopy\n' },
-    { build: '' },
-    { build: 'prod' },
-    { build: 'development' },
-    { build: 'stable/other' },
-    { build: 'stable\0' },
-    { build: 'stable\n' },
-    { brandId: undefined },
-    { build: undefined },
-    { authorityId: 'a'.repeat(64) + '\n' },
-    { authorityId: 'A'.repeat(64) },
-    { authorityId: '' },
-    { authorityId: 'a'.repeat(63) },
-    { authorityId: 'a'.repeat(65) },
-  ])('invalid brand/build rejects before backend loading: %p', (invalid) => {
-    const load = jest.spyOn(process, 'dlopen');
-    const loose = (value: object): unknown =>
-      Reflect.apply(createSecretProtectionServices, undefined, [value]);
-    try {
-      expect(() => loose({ ...options, ...invalid })).toThrow(TypeError);
-      expect(load).not.toHaveBeenCalled();
-    } finally {
-      load.mockRestore();
-    }
-  });
-});
-
-describe('macOS key slots: coalesced OS unlock phase', () => {
-  const allowed = (): { signal: AbortSignal; interaction: 'allowed' } => ({
-    ...call(),
-    interaction: 'allowed',
-  });
-  function lockedHarness(): {
-    run: jest.Mock<Promise<unknown>, Parameters<KeychainNative['run']>>;
-    make: () => PlatformSecretProtectionServices;
-    port: PlatformSecretProtectionServices;
-    answer: ReturnType<typeof held<unknown>>;
-    started: Promise<void>;
-  } {
-    const answer = held<unknown>();
-    const started = held<void>();
-    let locked = true;
-    const run = jest.fn<Promise<unknown>, Parameters<KeychainNative['run']>>(
-      async (operation) => {
-        if (operation === 'unlock') {
-          started.resolve(undefined);
-          const value = await answer.promise;
-          if (
-            typeof value === 'object' &&
-            value !== null &&
-            Reflect.get(value, 'code') === 'ok'
-          )
-            locked = false;
-          return value;
-        }
-        if (operation === 'status') return { code: locked ? 'locked' : 'ok' };
-        if (locked) return { code: 'locked' };
-        return { code: operation === 'read' ? 'absent' : 'ok' };
-      },
-    );
-    const make = (): PlatformSecretProtectionServices =>
-      createDarwinSecretProtection(() => ({ run }), namespace);
-    return { run, make, port: make(), answer, started: started.promise };
-  }
-  test.each(['read', 'create', 'replace', 'delete'] as const)(
-    '%s can unlock, then run the slot operation with a final outcome',
-    async (operation) => {
-      const { port, answer, started, run } = lockedHarness();
-      const work =
-        operation === 'read'
-          ? port.readKeySlot(slot, allowed())
-          : operation === 'delete'
-            ? port.deleteKeySlot(slot, allowed())
-            : port.writeKeySlot(slot, new Uint8Array([1]), {
-                ...allowed(),
-                mode: operation,
-              });
-      await started;
-      expect(run.mock.calls.map(([op]) => op)).toEqual([operation, 'unlock']);
-      expect(run.mock.calls[1]?.[3].byteLength).toBe(0);
-      answer.resolve({ code: 'ok' });
-      expect(await work).toEqual({
-        kind:
-          operation === 'read'
-            ? 'absent'
-            : operation === 'delete'
-              ? 'deleted'
-              : 'written',
-      });
-      expect(run.mock.calls.map(([op]) => op)).toEqual([
-        operation,
-        'unlock',
-        operation,
-      ]);
-    },
-  );
-  test.each(['locked', 'denied', 'unavailable', 'unknown'])(
-    'unlock %s never becomes absence, a conflict or an uncertain mutation',
-    async (code) => {
-      const { port, answer, started, run } = lockedHarness();
-      const work = port.writeKeySlot(slot, new Uint8Array([1]), {
-        ...allowed(),
-        mode: 'create',
-      });
-      await started;
+      const control = new AbortController();
+      const input = Buffer.alloc(1026, 7).subarray(1, 1025);
+      const work = act(port, operation, call(control.signal, 'allowed'), input);
+      input.fill(9);
+      const args = await started.promise;
+      const sent = operation === 'delete' ? 0 : 1024;
+      expect(args[3]).toEqual(new Uint8Array(sent).fill(7));
+      control.abort();
+      expect(await Promise.race([work, tick('waiting')])).toBe('waiting');
+      if (system === 'Linux')
+        expect(args.slice(4)).toEqual(['allowed', control.signal]);
+      if (system === 'Windows') expect(args[5]).toEqual(Uint32Array.of(1));
       answer.resolve({ code });
-      expect(await work).toEqual({
-        kind: 'blocked',
-        reason:
-          code === 'locked' || code === 'denied' ? 'locked' : 'unavailable',
-      });
-      expect(run.mock.calls.map(([op]) => op)).toEqual(['create', 'unlock']);
-      expect(run.mock.calls[0]?.[3]).toEqual(new Uint8Array([0]));
+      expect(await work).toEqual(code === 'ok' ? done(operation) : uncertain);
+      expect(args[3]).toEqual(new Uint8Array(sent));
+      expect(input.every((byte) => byte === 9)).toBe(true);
     },
   );
-  test('status bypasses an open dialog; queued never calls stay abortable and never reach native', async () => {
-    const { port, answer, started, run, make } = lockedHarness();
+});
+
+it.each(['macOS', 'Windows'] as const)(
+  '%s runs one key-store call at a time and never starts a cancelled one',
+  async (system) => {
+    const { port, run } = harness(system);
+    const answer = Promise.withResolvers<unknown>();
+    run.mockReturnValueOnce(answer.promise);
+    const first = act(port, 'read');
+    await tick();
     const control = new AbortController();
-    const work = port.writeKeySlot(slot, new Uint8Array([9]), {
-      ...allowed(),
-      signal: control.signal,
-      mode: 'replace',
+    const cancelled = act(port, 'create', call(control.signal));
+    const input = new Uint8Array([7]);
+    const queued = act(port, 'replace', call(), input);
+    input.fill(9);
+    control.abort('cancelled');
+    await expect(cancelled).rejects.toBe('cancelled');
+    expect(run).toHaveBeenCalledTimes(1);
+    let sent: unknown;
+    run.mockImplementationOnce((...args) => {
+      sent = structuredClone(args[3]);
+      return Promise.resolve({ code: 'ok' });
     });
-    await started;
-    const other = make();
+    answer.resolve({ code: 'absent' });
+    expect(await first).toEqual({ kind: 'absent' });
+    expect(await queued).toEqual({ kind: 'written' });
+    expect(sent).toEqual(new Uint8Array([7]));
+    expect(run.mock.calls.map(([operation]) => operation)).toEqual([
+      'read',
+      'replace',
+    ]);
+  },
+);
+
+describe('macOS Keychain unlock prompt', () => {
+  function locked(): {
+    run: Run;
+    port: Port;
+    other: Port;
+    prompt: PromiseWithResolvers<void>;
+    answer: PromiseWithResolvers<string>;
+    asked: () => unknown[];
+    retried: jest.Mock;
+  } {
+    const prompt = Promise.withResolvers<void>();
+    const answer = Promise.withResolvers<string>();
+    const retried = jest.fn();
+    let open = false;
+    const run: Run = jest.fn<Promise<unknown>, unknown[]>(async (operation) => {
+      if (operation === 'unlock') {
+        prompt.resolve();
+        const code = await answer.promise;
+        open = code === 'ok';
+        return { code };
+      }
+      if (!open) return { code: 'locked' };
+      retried();
+      await tick();
+      return { code: operation === 'read' ? 'absent' : 'ok' };
+    });
+    return {
+      run,
+      port: adapters.macOS(() => ({ run })),
+      other: adapters.macOS(() => ({ run })),
+      prompt,
+      answer,
+      asked: () => run.mock.calls.map(([operation]) => operation),
+      retried,
+    };
+  }
+
+  it.each(operations)(
+    'asks to unlock, then finishes the %s even if cancelled by then',
+    async (operation) => {
+      const { port, prompt, answer, asked, retried, run } = locked();
+      const control = new AbortController();
+      const work = act(port, operation, call(control.signal, 'allowed'));
+      await prompt.promise;
+      retried.mockImplementation(() => control.abort());
+      answer.resolve('ok');
+      expect(await work).toEqual(done(operation));
+      expect(asked()).toEqual([operation, 'unlock', operation]);
+      expect(run.mock.calls[2]?.[3]).not.toContain(1);
+    },
+  );
+
+  it.each([
+    ['locked', 'locked'],
+    ['denied', 'locked'],
+    ['interaction_required', 'interaction_required'],
+    ['unavailable', 'unavailable'],
+    ['unknown', 'unavailable'],
+  ])('a prompt answered %s blocks the save', async (code, reason) => {
+    const { port, prompt, answer, asked, run } = locked();
+    const work = act(port, 'create', call(undefined, 'allowed'));
+    await prompt.promise;
+    answer.resolve(code);
+    expect(await work).toEqual(blocked(reason));
+    expect(asked()).toEqual(['create', 'unlock']);
+    expect(run.mock.calls[0]?.[3]).toEqual(new Uint8Array([0]));
+  });
+
+  it('keeps status and cancelling responsive while the prompt is open', async () => {
+    const { port, other, prompt, answer, asked, run } = locked();
+    const control = new AbortController();
+    const work = act(port, 'replace', call(control.signal, 'allowed'));
+    await prompt.promise;
     expect(await other.status(call())).toEqual({
       state: 'locked',
       evidence: 'reported',
     });
     const queued = new AbortController();
-    const waiting = other.readKeySlot(slot, {
-      ...call(),
-      signal: queued.signal,
-    });
-    const reason = new Error('queued');
-    queued.abort(reason);
-    await expect(waiting).rejects.toBe(reason);
-    const aborted = new Error('unlock abort');
-    control.abort(aborted);
-    await expect(work).rejects.toBe(aborted);
+    const waiting = act(other, 'read', call(queued.signal));
+    queued.abort('queued');
+    await expect(waiting).rejects.toBe('queued');
+    control.abort('prompt');
+    await expect(work).rejects.toBe('prompt');
     expect(run.mock.calls[0]?.[3]).toEqual(new Uint8Array([0]));
-    expect(run.mock.calls.map(([op]) => op)).toEqual([
-      'replace',
-      'unlock',
-      'status',
-    ]);
-    answer.resolve({ code: 'ok' });
-    expect(await other.readKeySlot(slot, call())).toEqual({ kind: 'absent' });
-    expect(run.mock.calls.filter(([op]) => op === 'replace')).toHaveLength(1);
+    answer.resolve('ok');
+    expect(await act(other, 'read')).toEqual({ kind: 'absent' });
+    expect(asked()).toEqual(['replace', 'unlock', 'status', 'read']);
   });
-  test.each(['ok', 'locked'])(
-    'concurrent allowed calls join one %s unlock even after the first caller aborts',
+
+  it.each(['ok', 'locked'])(
+    'shows one prompt for everyone waiting, even after the first leaves (%s)',
     async (code) => {
-      const { port, make, answer, started, run } = lockedHarness();
+      const { port, other, prompt, answer, asked } = locked();
       const control = new AbortController();
-      const first = port.readKeySlot(slot, {
-        ...allowed(),
-        signal: control.signal,
-      });
-      await started;
-      control.abort('abort');
-      await expect(first).rejects.toBe('abort');
-      const second = make().readKeySlot(slot, allowed());
-      const third = make().deleteKeySlot(slot, allowed());
-      answer.resolve({ code });
-      expect(await second).toEqual(
-        code === 'ok'
-          ? { kind: 'absent' }
-          : { kind: 'blocked', reason: 'locked' },
+      const first = act(port, 'read', call(control.signal, 'allowed'));
+      await prompt.promise;
+      control.abort('left');
+      await expect(first).rejects.toBe('left');
+      const rest = (['read', 'delete'] as const).map((operation) =>
+        act(other, operation, call(undefined, 'allowed')),
       );
-      expect(await third).toEqual(
+      answer.resolve(code);
+      expect(await Promise.all(rest)).toEqual(
         code === 'ok'
-          ? { kind: 'deleted' }
-          : { kind: 'blocked', reason: 'locked' },
+          ? [done('read'), done('delete')]
+          : [blocked('locked'), blocked('locked')],
       );
-      expect(run.mock.calls.filter(([op]) => op === 'unlock')).toHaveLength(1);
-    },
-  );
-  test('an unlocked allowed mutation still awaits native completion on abort', async () => {
-    const { port, run } = harness();
-    const pending = held<unknown>();
-    run.mockReturnValueOnce(pending.promise);
-    const control = new AbortController();
-    const work = port.writeKeySlot(slot, new Uint8Array([9]), {
-      ...allowed(),
-      signal: control.signal,
-      mode: 'create',
-    });
-    await Promise.resolve();
-    control.abort();
-    pending.resolve({ code: 'ok' });
-    expect(await work).toEqual({ kind: 'written' });
-    expect(run.mock.calls.map(([op]) => op)).toEqual(['create']);
-  });
-  test.each(['ok', 'uncertain'])(
-    'after unlock, phase-B cancellation preserves the completed %s mutation',
-    async (code) => {
-      const { port, answer, started, run } = lockedHarness();
-      const mutation = held<unknown>();
-      const mutationStarted = held<void>();
-      const control = new AbortController();
-      const work = port.writeKeySlot(slot, new Uint8Array([9]), {
-        ...allowed(),
-        signal: control.signal,
-        mode: 'replace',
-      });
-      await started;
-      run.mockImplementationOnce(() => {
-        mutationStarted.resolve(undefined);
-        return mutation.promise;
-      });
-      answer.resolve({ code: 'ok' });
-      await mutationStarted.promise;
-      let settled = false;
-      void work.then(() => {
-        settled = true;
-      });
-      control.abort();
-      await Promise.resolve();
-      expect(settled).toBe(false);
-      mutation.resolve({ code });
-      expect(await work).toEqual({
-        kind: code === 'ok' ? 'written' : 'uncertain',
-      });
-      expect(run.mock.calls.map(([op]) => op)).toEqual([
-        'replace',
-        'unlock',
-        'replace',
-      ]);
-      expect(run.mock.calls[2]?.[3]).toEqual(new Uint8Array([0]));
+      expect(asked().filter((asking) => asking === 'unlock')).toHaveLength(1);
     },
   );
 });
 
-describe('Linux key slots: native phase ownership and closed results', () => {
-  function linuxHarness(reply: unknown = { code: 'ok' }): {
-    run: jest.Mock<Promise<unknown>, Parameters<SecretServiceNative['run']>>;
-    port: PlatformSecretProtectionServices;
-  } {
-    const run = jest.fn<
-      Promise<unknown>,
-      Parameters<SecretServiceNative['run']>
-    >(() => Promise.resolve(reply));
-    return {
-      run,
-      port: createLinuxSecretProtection(() => ({ run }), namespace),
-    };
-  }
+const hosts = {
+  darwin: { backend: 'macos_keychain', abi: undefined },
+  linux: {
+    backend: 'linux_secret_service',
+    abi: 'linux-secret-service-v1',
+  },
+  win32: {
+    backend: 'windows_credential_manager',
+    abi: 'windows-credential-v1',
+  },
+} as const;
+const hostNames = ['darwin', 'linux', 'win32'] as const;
+const compose = (options: object): Port =>
+  createSecretProtectionServices({
+    os: 'darwin',
+    nativePath: '/missing/addon.node',
+    brandId: 'canopy',
+    build: 'stable',
+    authorityId,
+    windowsPrincipalSid: principalSid,
+    applicationId: 'com.canopy.dev',
+    ...options,
+  });
+function installAddon(exports: object): jest.SpyInstance {
+  return jest.spyOn(process, 'dlopen').mockImplementation((module) => {
+    Object.defineProperty(module, 'exports', { value: exports });
+  });
+}
+afterEach(() => jest.spyOn(process, 'dlopen').mockRestore());
 
-  test.each([
-    'locked',
-    'denied',
-    'interaction_required',
-    'unavailable',
-    'unsupported_session',
-  ])('%s never becomes absence or uncertainty', async (code) => {
-    const { port } = linuxHarness({ code, diagnostic: 'secret path' });
-    const blocked = {
-      kind: 'blocked',
-      reason: code === 'unsupported_session' ? 'unavailable' : code,
-    };
-    expect(await port.readKeySlot(slot, call())).toEqual(blocked);
-    expect(
-      await port.writeKeySlot(slot, new Uint8Array([1]), {
-        ...call(),
-        mode: 'create',
-      }),
-    ).toEqual(blocked);
-    expect(await port.deleteKeySlot(slot, call())).toEqual(blocked);
-    if (code === 'unsupported_session')
-      expect(await port.status(call())).toEqual({
-        state: 'unavailable',
-        reason: 'unsupported_session',
+describe('Linux Secret Service', () => {
+  const linux = (run: Run, name: string): (() => Port) => {
+    installAddon({ fixture: false, abi: hosts.linux.abi, run });
+    return () => compose({ os: 'linux', nativePath: `/linux/${name}.node` });
+  };
+
+  it.each<[Operation, unknown]>([
+    ['create', { code: 'uncertain' }],
+    ['replace', new Error('sensitive transport detail')],
+    ['delete', { code: 'future-transport-failure' }],
+    ['read', new Error('sensitive transport detail')],
+  ])(
+    'stops using the key store everywhere once a %s may still land',
+    async (operation, reply) => {
+      const control = new AbortController();
+      const run: Run = jest.fn<Promise<unknown>, unknown[]>(() => {
+        control.abort();
+        return reply instanceof Error
+          ? Promise.reject(reply)
+          : Promise.resolve(reply);
       });
-  });
-  test.each(['', '-x', 'UPPER', '../x', 'x/y', 'x\n', 'x\0', 'x'.repeat(65)])(
-    'invalid name %p never reaches native',
-    async (name) => {
-      const { port, run } = linuxHarness();
-      await expect(port.readKeySlot({ name }, call())).rejects.toBeInstanceOf(
-        TypeError,
+      const make = linux(run, `latch-${operation}`);
+      const port = make();
+      expect(await act(port, operation, call(control.signal))).toEqual(
+        operation === 'read' ? unavailable : uncertain,
       );
-      await expect(
-        port.writeKeySlot({ name }, new Uint8Array([1]), {
-          ...call(),
-          mode: 'create',
-        }),
-      ).rejects.toBeInstanceOf(TypeError);
-      await expect(port.deleteKeySlot({ name }, call())).rejects.toBeInstanceOf(
-        TypeError,
-      );
-      expect(run).not.toHaveBeenCalled();
-    },
-  );
-  test.each([0, 1025])(
-    'invalid material size %i never reaches native',
-    async (length) => {
-      const { port, run } = linuxHarness();
-      await expect(
-        port.writeKeySlot(slot, new Uint8Array(length), {
-          ...call(),
-          mode: 'replace',
-        }),
-      ).rejects.toBeInstanceOf(TypeError);
-      expect(run).not.toHaveBeenCalled();
-    },
-  );
-  test.each([1, 1024])(
-    'writes own and erase a %i-byte Buffer view',
-    async (length) => {
-      const { port, run } = linuxHarness();
-      const answer = held<unknown>();
-      run.mockReturnValueOnce(answer.promise);
-      const input = Buffer.alloc(length + 2, 7).subarray(1, length + 1);
-      const work = port.writeKeySlot(slot, input, {
-        ...call(),
-        mode: 'create',
-      });
-      input.fill(9);
-      const owned = run.mock.calls[0]?.[3];
-      expect(owned).toEqual(new Uint8Array(length).fill(7));
-      answer.resolve({ code: 'ok' });
-      expect(await work).toEqual({ kind: 'written' });
-      expect(owned).toEqual(new Uint8Array(length));
-      expect(input.every((byte) => byte === 9)).toBe(true);
-    },
-  );
-  test.each([0, 1, 1024, 1025])(
-    'reads copy and erase native material of length %i',
-    async (length) => {
-      const material = new Uint8Array(length).fill(8);
-      const { port } = linuxHarness({ code: 'ok', material });
-      const result = await port.readKeySlot(slot, call());
-      expect(result).toEqual(
-        length === 1 || length === 1024
-          ? { kind: 'present', material: new Uint8Array(length).fill(8) }
-          : { kind: 'corrupt' },
-      );
-      expect(material).toEqual(new Uint8Array(length));
-    },
-  );
-  test('duplicate reads remain corrupt without cleanup', async () => {
-    const { port, run } = linuxHarness({ code: 'corrupt' });
-    expect(await port.readKeySlot(slot, call())).toEqual({ kind: 'corrupt' });
-    expect(run.mock.calls.map(([op]) => op)).toEqual(['read']);
-  });
-  test('duplicate mutation refusal does not prevent authoritative corrupt reads', async () => {
-    const { port, run } = linuxHarness({ code: 'corrupt' });
-    expect(
-      await port.writeKeySlot(slot, new Uint8Array([1]), {
-        ...call(),
-        mode: 'replace',
-      }),
-    ).toEqual({ kind: 'uncertain' });
-    expect(await port.deleteKeySlot(slot, call())).toEqual({
-      kind: 'uncertain',
-    });
-    expect(await port.readKeySlot(slot, call())).toEqual({ kind: 'corrupt' });
-    expect(run.mock.calls.map(([op]) => op)).toEqual([
-      'replace',
-      'delete',
-      'read',
-    ]);
-  });
-  test('pre-abort never even loads the backend', async () => {
-    const load = jest.fn();
-    const port = createLinuxSecretProtection(load, namespace);
-    const controller = new AbortController();
-    const reason = new Error('pre-abort');
-    controller.abort(reason);
-    const aborted = { ...call(), signal: controller.signal };
-    await expect(port.status(aborted)).rejects.toBe(reason);
-    await expect(port.readKeySlot(slot, aborted)).rejects.toBe(reason);
-    await expect(
-      port.writeKeySlot(slot, new Uint8Array([1]), {
-        ...aborted,
-        mode: 'create',
-      }),
-    ).rejects.toBe(reason);
-    await expect(port.deleteKeySlot(slot, aborted)).rejects.toBe(reason);
-    expect(load).not.toHaveBeenCalled();
-  });
-  test.each(['create', 'replace', 'delete'] as const)(
-    '%s abort drains native completion and forwards the real signal',
-    async (operation) => {
-      const { port, run } = linuxHarness();
-      const answer = held<unknown>();
-      run.mockReturnValueOnce(answer.promise);
-      const controller = new AbortController();
-      const active = {
-        signal: controller.signal,
-        interaction: 'allowed',
-      } as const;
-      const work =
-        operation === 'delete'
-          ? port.deleteKeySlot(slot, active)
-          : port.writeKeySlot(slot, new Uint8Array([1]), {
-              ...active,
-              mode: operation,
-            });
-      let settled = false;
-      void work.then(() => {
-        settled = true;
-      });
-      controller.abort();
-      await Promise.resolve();
-      expect(settled).toBe(false);
-      expect(run.mock.calls[0]?.slice(4)).toEqual([
-        'allowed',
-        controller.signal,
-      ]);
-      answer.resolve({ code: 'ok' });
-      expect(await work).toEqual({
-        kind: operation === 'delete' ? 'deleted' : 'written',
-      });
+      run.mockResolvedValue({ code: 'ok' });
+      for (const adapter of [port, make()]) {
+        expect(await adapter.status(call())).toEqual(failed);
+        for (const next of operations)
+          expect(await act(adapter, next)).toEqual(unavailable);
+      }
       expect(run).toHaveBeenCalledTimes(1);
     },
   );
-  test('native prompt-abort rejection is preserved without another unlock or dismiss', async () => {
-    const { port, run } = linuxHarness();
-    const reason = new Error('unlock abort');
-    run.mockImplementation(
-      (_op, _service, _account, _bytes, _interaction, signal) =>
-        new Promise((_resolve, reject) => {
-          signal.addEventListener('abort', () => reject(reason), {
-            once: true,
-          });
-        }),
-    );
-    const controller = new AbortController();
-    const work = port.writeKeySlot(slot, new Uint8Array([9]), {
-      signal: controller.signal,
-      interaction: 'allowed',
-      mode: 'create',
+
+  it('keeps reporting a duplicated key as corrupt after refusing to change it', async () => {
+    const { port } = harness('Linux', { code: 'corrupt' });
+    for (const operation of ['replace', 'delete'] as const)
+      expect(await act(port, operation)).toEqual(uncertain);
+    expect(await act(port, 'read')).toEqual({ kind: 'corrupt' });
+  });
+
+  it('lets each caller cancel its own unlock prompt and carries on afterwards', async () => {
+    const run: Run = jest.fn<Promise<unknown>, unknown[]>(async (...args) => {
+      const signal = args[5];
+      await new Promise<void>((resolve) => {
+        if (signal instanceof AbortSignal)
+          signal.addEventListener('abort', () => resolve());
+      });
+      if (signal instanceof AbortSignal) signal.throwIfAborted();
     });
-    controller.abort(reason);
-    await expect(work).rejects.toBe(reason);
-    expect(run).toHaveBeenCalledTimes(1);
+    const make = linux(run, 'prompts');
+    const head = new AbortController();
+    const second = new AbortController();
+    const saving = act(make(), 'create', call(head.signal, 'allowed'));
+    const reading = act(make(), 'read', call(second.signal));
+    second.abort('second');
+    await expect(reading).rejects.toBe('second');
+    expect(await Promise.race([saving, tick('waiting')])).toBe('waiting');
+    head.abort('head');
+    await expect(saving).rejects.toBe('head');
     expect(run.mock.calls[0]?.[3]).toEqual(new Uint8Array([0]));
     run.mockResolvedValue({ code: 'absent' });
-    expect(await port.readKeySlot(slot, call())).toEqual({ kind: 'absent' });
-  });
-  test.each(['reply', 'throw'] as const)(
-    'transport %s settles uncertain even on abort and latches every adapter sharing the binding',
-    async (failure) => {
-      const { port, run } = linuxHarness();
-      const controller = new AbortController();
-      run.mockImplementation(() => {
-        controller.abort(new Error('abort'));
-        return failure === 'throw'
-          ? Promise.reject(new Error('sensitive transport detail'))
-          : Promise.resolve({ code: 'uncertain' });
-      });
-      expect(
-        await port.writeKeySlot(slot, new Uint8Array([7]), {
-          ...call(),
-          signal: controller.signal,
-          mode: 'replace',
-        }),
-      ).toEqual({ kind: 'uncertain' });
-      const other = createLinuxSecretProtection(() => ({ run }), namespace);
-      expect(await other.status(call())).toEqual({
-        state: 'unavailable',
-        reason: 'backend_failed',
-      });
-      expect(await other.readKeySlot(slot, call())).toEqual({
-        kind: 'blocked',
-        reason: 'unavailable',
-      });
-      expect(await other.deleteKeySlot(slot, call())).toEqual({
-        kind: 'blocked',
-        reason: 'unavailable',
-      });
-      expect(
-        await other.writeKeySlot(slot, new Uint8Array([8]), {
-          ...call(),
-          mode: 'create',
-        }),
-      ).toEqual({ kind: 'blocked', reason: 'unavailable' });
-      expect(run).toHaveBeenCalledTimes(1);
-    },
-  );
-  test('read transport exception is unavailable, never absence; later calls stay blocked', async () => {
-    const { port, run } = linuxHarness();
-    run.mockRejectedValueOnce(new Error('secret transport path'));
-    expect(await port.readKeySlot(slot, call())).toEqual({
-      kind: 'blocked',
-      reason: 'unavailable',
-    });
-    expect(await port.status(call())).toEqual({
-      state: 'unavailable',
-      reason: 'backend_failed',
-    });
-    expect(run).toHaveBeenCalledTimes(1);
+    expect(await act(make(), 'read')).toEqual({ kind: 'absent' });
   });
 });
 
-describe('Linux key slots: trusted factory and V-3 identity', () => {
-  test.each(
-    (['create', 'replace', 'delete'] as const).flatMap((operation) =>
-      (
-        [
-          'unrecognized native reply',
-          'transport reply',
-          'transport rejection',
-        ] as const
-      ).map((failure) => ({ operation, failure })),
-    ),
-  )(
-    '$operation with $failure latches the cached factory binding',
-    async ({ operation, failure }) => {
-      const run = jest.fn<
-        Promise<unknown>,
-        Parameters<SecretServiceNative['run']>
-      >(() =>
-        failure === 'transport rejection'
-          ? Promise.reject(new Error('sensitive native transport detail'))
-          : Promise.resolve({
-              code:
-                failure === 'transport reply'
-                  ? 'uncertain'
-                  : 'future-transport-failure',
-            }),
-      );
-      const load = jest
-        .spyOn(process, 'dlopen')
-        .mockImplementation((module) => {
-          Object.defineProperty(module, 'exports', {
-            value: { fixture: false, abi: 'linux-secret-service-v1', run },
-          });
-        });
-      const make = (): PlatformSecretProtectionServices =>
-        createSecretProtectionServices({
-          ...options,
-          os: 'linux',
-          nativePath: `/missing/ambiguous-${operation}-${failure}.node`,
-        });
-      try {
-        const port = make();
-        const outcome =
-          operation === 'delete'
-            ? await port.deleteKeySlot(slot, call())
-            : await port.writeKeySlot(slot, new Uint8Array([7]), {
-                ...call(),
-                mode: operation,
-              });
-        expect(outcome).toEqual({ kind: 'uncertain' });
-        run.mockResolvedValue({ code: 'ok' });
-        const other = make();
-        for (const adapter of [port, other]) {
-          expect(await adapter.status(call())).toEqual({
-            state: 'unavailable',
-            reason: 'backend_failed',
-          });
-          expect(await adapter.readKeySlot(slot, call())).toEqual({
-            kind: 'blocked',
-            reason: 'unavailable',
-          });
-          for (const mode of ['create', 'replace'] as const)
-            expect(
-              await adapter.writeKeySlot(slot, new Uint8Array([8]), {
-                ...call(),
-                mode,
-              }),
-            ).toEqual({ kind: 'blocked', reason: 'unavailable' });
-          expect(await adapter.deleteKeySlot(slot, call())).toEqual({
-            kind: 'blocked',
-            reason: 'unavailable',
-          });
-        }
-        expect(load).toHaveBeenCalledTimes(1);
-        expect(run).toHaveBeenCalledTimes(1);
-      } finally {
-        load.mockRestore();
-      }
-    },
-  );
-  test('cached factory adapters leave prompt and queued abort phases with native', async () => {
-    const reason = new Error('native unlock abort');
-    const run = jest.fn<
-      Promise<unknown>,
-      Parameters<SecretServiceNative['run']>
-    >(
-      (_op, _service, _account, _bytes, _interaction, signal) =>
-        new Promise((_resolve, reject) => {
-          signal.addEventListener('abort', (): void => reject(reason), {
-            once: true,
-          });
-        }),
+describe.each(hostNames)('%s key store identity', (os) => {
+  const { backend, abi } = hosts[os];
+
+  it('keeps every brand and build apart, wherever the data or addon lives', async () => {
+    const run: Run = jest.fn<Promise<unknown>, unknown[]>(() =>
+      Promise.resolve({ code: 'absent' }),
     );
-    const load = jest.spyOn(process, 'dlopen').mockImplementation((module) => {
-      Object.defineProperty(module, 'exports', {
-        value: { fixture: false, abi: 'linux-secret-service-v1', run },
-      });
-    });
-    const make = (): PlatformSecretProtectionServices =>
-      createSecretProtectionServices({
-        ...options,
-        os: 'linux',
-        nativePath: '/missing/native-phase-owner.node',
-      });
-    const head = new AbortController();
-    const queued = new AbortController();
-    let headSettled = false;
-    try {
-      const first = make().writeKeySlot(slot, new Uint8Array([9]), {
-        signal: head.signal,
-        interaction: 'allowed',
-        mode: 'create',
-      });
-      const firstRejection = expect(first).rejects.toBe(reason);
-      void first.then(
-        (): void => {
-          headSettled = true;
-        },
-        (): void => {
-          headSettled = true;
-        },
-      );
-      const second = make().readKeySlot(slot, {
-        signal: queued.signal,
-        interaction: 'never',
-      });
-      expect(run.mock.calls.map(([op]) => op)).toEqual(['create', 'read']);
-      expect(run.mock.calls.map((args) => args[5])).toEqual([
-        head.signal,
-        queued.signal,
-      ]);
-      queued.abort(reason);
-      await expect(second).rejects.toBe(reason);
-      expect(headSettled).toBe(false);
-      head.abort(reason);
-      await firstRejection;
-      expect(run.mock.calls[0]?.[3]).toEqual(new Uint8Array([0]));
-      run.mockResolvedValue({ code: 'absent' });
-      expect(await make().readKeySlot(slot, call())).toEqual({
-        kind: 'absent',
-      });
-      expect(load).toHaveBeenCalledTimes(1);
-      expect(run).toHaveBeenCalledTimes(3);
-    } finally {
-      head.abort(reason);
-      queued.abort(reason);
-      load.mockRestore();
-    }
-  });
-  test.each([
-    { fixture: true, abi: 'linux-secret-service-v1' },
-    { fixture: false },
-    { fixture: false, abi: 'other-backend' },
-  ])('refuses a fixture or incompatible ABI: %p', async (properties) => {
-    const run = jest.fn();
-    const load = jest.spyOn(process, 'dlopen').mockImplementation((module) => {
-      Object.defineProperty(module, 'exports', {
-        value: { ...properties, run },
-      });
-    });
-    try {
-      const port = createSecretProtectionServices({
-        ...options,
-        os: 'linux',
-        nativePath: `/missing/refused-${JSON.stringify(properties)}.node`,
-      });
-      expect(port.backend).toBe('linux_secret_service');
-      expect(await port.status(call())).toEqual({
-        state: 'unavailable',
-        reason: 'backend_failed',
-      });
-      expect(await port.readKeySlot(slot, call())).toEqual({
-        kind: 'blocked',
-        reason: 'unavailable',
-      });
-      expect(run).not.toHaveBeenCalled();
-      expect(load).toHaveBeenCalledTimes(1);
-    } finally {
-      load.mockRestore();
-    }
-  });
-  test.each<Partial<SecretProtectionOptions>>([
-    { authorityId: undefined },
-    { nativePath: 'relative.node' },
-  ])(
-    'refuses incomplete host composition without loading: %p',
-    async (overrides) => {
-      const load = jest.spyOn(process, 'dlopen');
-      try {
-        const port = createSecretProtectionServices({
-          ...options,
-          os: 'linux',
-          ...overrides,
-        });
-        expect(await port.status(call())).toEqual({
-          state: 'unavailable',
-          reason:
-            overrides.authorityId === undefined && !overrides.nativePath
-              ? 'authority_unavailable'
-              : 'backend_failed',
-        });
-        expect(load).not.toHaveBeenCalled();
-      } finally {
-        load.mockRestore();
-      }
-    },
-  );
-  test('all eight brand/build pairs are distinct; data-root and addon location do not select storage identity', async () => {
-    const run = jest.fn<
-      Promise<unknown>,
-      Parameters<SecretServiceNative['run']>
-    >(() => Promise.resolve({ code: 'absent' }));
-    const load = jest.spyOn(process, 'dlopen').mockImplementation((module) => {
-      Object.defineProperty(module, 'exports', {
-        value: { fixture: false, abi: 'linux-secret-service-v1', run },
-      });
-    });
-    const services = new Set<string>();
-    const accounts = new Set<string>();
-    try {
-      for (const brandId of ['canopy', 'unstoppable-code']) {
-        for (const build of ['stable', 'internal', 'rc', 'dev'] as const) {
-          for (const root of ['/first/data', '/moved/data']) {
-            const port = createSecretProtectionServices({
-              ...options,
-              os: 'linux',
-              brandId,
-              build,
-              nativePath: `${root}/secret.node`,
-            });
-            expect(port.backend).toBe('linux_secret_service');
-            expect(await port.readKeySlot(slot, call())).toEqual({
-              kind: 'absent',
-            });
-            const request = run.mock.calls.at(-1);
-            expect(request?.[1]).toBe(`${brandId}.${build}.vault`);
-            expect(request?.[2]).toBe(
-              `${brandId}.${build}.vault/${namespace.authorityId}/${slot.name}`,
-            );
-            if (!request) throw new Error('No native request');
-            services.add(request[1]);
-            accounts.add(request[2]);
-          }
+    installAddon({ fixture: false, abi, run });
+    for (const brandId of ['canopy', 'unstoppable-code'])
+      for (const build of ['stable', 'internal', 'rc', 'dev'])
+        for (const root of ['/first', '/moved']) {
+          const port = compose({
+            os,
+            brandId,
+            build,
+            nativePath: `${root}/identity.node`,
+          });
+          expect(port.backend).toBe(backend);
+          expect(await act(port, 'read')).toEqual({ kind: 'absent' });
+          const service = `${brandId}.${build}.vault`;
+          const request = run.mock.calls.at(-1) ?? [];
+          if (os === 'win32')
+            expect([request[1], request[4]]).toEqual([
+              `canopy.vault.v1/${brandId}/${build}/${authorityId}/${slot.name}`,
+              principalSid,
+            ]);
+          else
+            expect(request.slice(1, 3)).toEqual([
+              service,
+              `${service}/${authorityId}/${slot.name}`,
+            ]);
         }
-      }
-      expect(services.size).toBe(8);
-      expect(accounts.size).toBe(8);
-      expect(load).toHaveBeenCalledTimes(2);
-    } finally {
-      load.mockRestore();
+  });
+
+  it('refuses a test addon or one built for something else', async () => {
+    const run = jest.fn();
+    for (const [index, metadata] of [
+      { fixture: true, abi },
+      ...(abi ? [{ fixture: false }, { fixture: false, abi: 'other' }] : []),
+    ].entries()) {
+      installAddon({ ...metadata, run });
+      const port = compose({ os, nativePath: `/refused/${index}.node` });
+      expect(await port.status(call())).toEqual(failed);
+      expect(await act(port, 'read')).toEqual(unavailable);
     }
+    expect(run).not.toHaveBeenCalled();
+  });
+
+  it('is unavailable, with no fallback, until the host is fully identified', async () => {
+    const load = jest.spyOn(process, 'dlopen');
+    const unidentified = {
+      state: 'unavailable',
+      reason: 'authority_unavailable',
+    };
+    for (const [missing, status] of [
+      [{ authorityId: undefined }, unidentified],
+      [{ nativePath: 'relative.node' }, failed],
+      ...(os === 'win32'
+        ? ([
+            [{ windowsPrincipalSid: undefined }, unidentified],
+            [{ brandId: undefined }, unidentified],
+            [{ build: undefined }, unidentified],
+            [{ os: 'freebsd' }, { state: 'unavailable', reason: 'no_backend' }],
+          ] as const)
+        : []),
+    ] as const) {
+      const port = compose({ os, ...missing });
+      expect(await port.status(call())).toEqual(status);
+      expect(await act(port, 'read')).toEqual(unavailable);
+    }
+    for (const invalid of [
+      { brandId: '' },
+      { brandId: 'Canopy' },
+      { brandId: 'x/evil' },
+      { brandId: 'canopy\n' },
+      { build: '' },
+      { build: 'prod' },
+      { build: 'stable\0' },
+      { authorityId: '' },
+      { authorityId: '../root' },
+      { authorityId: `${authorityId}\n` },
+      { authorityId: 'A'.repeat(64) },
+      { authorityId: 'a'.repeat(63) },
+      { authorityId: 'a'.repeat(65) },
+      ...(os === 'win32'
+        ? [{ windowsPrincipalSid: 'S-1-05' }, { applicationId: 'x/evil' }]
+        : [{ brandId: undefined }, { build: undefined }]),
+    ])
+      expect(() => compose({ os, ...invalid })).toThrow(TypeError);
+    expect(load).not.toHaveBeenCalled();
   });
 });
 
-describe('native owner closure', () => {
-  it('uses one run edge across more than 4096 completed native calls', async () => {
+describe('closing the key store', () => {
+  const never = (): AbortSignal => new AbortController().signal;
+  async function closing(
+    body: (
+      port: Port,
+      run: Run,
+      owner: ReturnType<typeof createNativeProtectionLifetime>,
+    ) => Promise<void>,
+  ): Promise<{ started: number; accepted: boolean }> {
     const witness = createWindowsClosureWitness();
     await witness.run(async () => {
       const owner = createNativeProtectionLifetime();
-      const backend = { run: jest.fn(() => Promise.resolve({ code: 'ok' })) };
-      const port = createDarwinSecretProtection(
-        () => backend,
-        namespace,
-        'backend_failed',
+      const run: Run = jest.fn<Promise<unknown>, unknown[]>(() =>
+        Promise.resolve({ code: 'ok' }),
+      );
+      await body(
+        createDarwinSecretProtection(
+          () => ({ run }),
+          namespace,
+          'backend_failed',
+          owner,
+        ),
+        run,
         owner,
       );
-      for (let callIndex = 0; callIndex < 4_100; callIndex++)
-        await port.status(call());
-      owner.closeAdmission();
-      expect(await owner.drain(new AbortController().signal)).toBe(true);
-      expect(await owner.drain(new AbortController().signal)).toBe(true);
-      expect(backend.run).toHaveBeenCalledTimes(4_100);
-      expect(() => owner.admit()).toThrow();
     });
     const report = witness.finalize();
-    expect(report).toMatchObject({ started: 1, pending: 0, unsafe: false });
-    expect(witness.accepts(report)).toBe(true);
+    return { started: report.started, accepted: witness.accepts(report) };
+  }
+
+  it('waits for a save already sent, wipes it, and admits nothing more', async () => {
+    const closed = await closing(async (port, run, owner) => {
+      for (let count = 0; count < 5; count++) await port.status(call());
+      const answer = Promise.withResolvers<unknown>();
+      run.mockReturnValueOnce(answer.promise);
+      const saving = act(port, 'create');
+      await tick();
+      const control = new AbortController();
+      const queued = act(port, 'replace', call(control.signal));
+      control.abort('queued');
+      await expect(queued).rejects.toBe('queued');
+      const draining = owner.drain(never());
+      expect(await Promise.race([draining, tick('waiting')])).toBe('waiting');
+      answer.resolve({ code: 'ok' });
+      expect(await saving).toEqual({ kind: 'written' });
+      expect(await draining).toBe(true);
+      expect(run.mock.lastCall?.[3]).toEqual(new Uint8Array([0]));
+      expect(() => owner.admit()).toThrow();
+      expect(await owner.drain(never())).toBe(true);
+    });
+    expect(closed).toEqual({ started: 1, accepted: true });
   });
 
-  it('waits for raw status after its public abort, and never upgrades expired closure', async () => {
-    const witness = createWindowsClosureWitness();
-    await witness.run(async () => {
-      const owner = createNativeProtectionLifetime();
-      const raw = held<unknown>();
-      const entered = held<void>();
-      const port = createDarwinSecretProtection(
-        () => ({
-          run: (): Promise<unknown> => {
-            entered.resolve();
-            return raw.promise;
-          },
-        }),
-        namespace,
-        'backend_failed',
-        owner,
-      );
-      const caller = new AbortController();
-      const status = port.status({ signal: caller.signal });
-      await entered.promise;
-      caller.abort();
-      await expect(status).rejects.toThrow();
+  it('never confirms once the deadline passed with a call still inside', async () => {
+    const closed = await closing(async (port, run, owner) => {
+      const answer = Promise.withResolvers<unknown>();
+      run.mockReturnValueOnce(answer.promise);
+      const control = new AbortController();
+      const status = port.status(call(control.signal));
+      await tick();
+      control.abort('left');
+      await expect(status).rejects.toBe('left');
       const deadline = new AbortController();
       const draining = owner.drain(deadline.signal);
       deadline.abort();
       expect(await draining).toBe(false);
-      raw.resolve({ code: 'ok' });
-      await Promise.resolve();
-      expect(await owner.drain(new AbortController().signal)).toBe(false);
+      answer.resolve({ code: 'ok' });
+      await tick();
+      expect(await owner.drain(never())).toBe(false);
     });
+    expect(closed.accepted).toBe(false);
+  });
+
+  it('never confirms a close asked for by another run', async () => {
+    let drain = (): Promise<boolean> => Promise.resolve(true);
+    const witness = createWindowsClosureWitness();
+    await witness.run(() => {
+      const owner = createNativeProtectionLifetime();
+      drain = (): Promise<boolean> => owner.drain(never());
+    });
+    expect(await drain()).toBe(false);
     expect(witness.accepts(witness.finalize())).toBe(false);
   });
+});
 
-  it('drains queued abort cleanup and submitted mutation before confirming', async () => {
-    const witness = createWindowsClosureWitness();
-    await witness.run(async () => {
-      const owner = createNativeProtectionLifetime();
-      const mutation = held<unknown>();
-      const entered = held<void>();
-      let submitted: Uint8Array | undefined;
-      const backend: KeychainNative = {
-        run: async (_op, _service, _account, bytes) => {
-          submitted = bytes;
-          entered.resolve();
-          return mutation.promise;
-        },
-      };
-      const port = createDarwinSecretProtection(
-        () => backend,
-        namespace,
-        'backend_failed',
-        owner,
-      );
-      const first = port.writeKeySlot(slot, new Uint8Array([19]), {
-        ...call(),
-        mode: 'create',
-      });
-      await entered.promise;
-      const queuedSignal = new AbortController();
-      const queued = port.writeKeySlot(slot, new Uint8Array([23]), {
-        signal: queuedSignal.signal,
-        interaction: 'never',
-        mode: 'replace',
-      });
-      queuedSignal.abort();
-      await expect(queued).rejects.toThrow();
-      owner.closeAdmission();
-      let drained = false;
-      const draining = owner.drain(new AbortController().signal).then((ok) => {
-        drained = ok;
-        return ok;
-      });
-      await Promise.resolve();
-      expect(drained).toBe(false);
-      mutation.resolve({ code: 'ok' });
-      await expect(first).resolves.toEqual({ kind: 'written' });
-      expect(await draining).toBe(true);
-      expect(submitted).toEqual(new Uint8Array([0]));
+function ownerOptions(
+  os: string,
+  secureDataRoot: string,
+  secureFiles: Parameters<typeof createSecretProtectionOwner>[0]['secureFiles'],
+): Parameters<typeof createSecretProtectionOwner>[0] {
+  return {
+    brandId: 'canopy',
+    build: 'stable',
+    authorityId,
+    canonicalDataRoot: '/data',
+    supervision: { inspectProcess: jest.fn() },
+    os,
+    secureFiles,
+    secureDataRoot,
+  };
+}
+function nativeOwner(): NativeSecretProtectionOwner {
+  return {
+    services: Promise.resolve(null),
+    failure: Promise.resolve(null),
+    closeAdmission: jest.fn(),
+    drain: jest.fn(() => Promise.resolve(true)),
+  };
+}
+
+it.each(['darwin', 'win32'])(
+  '%s always uses the system key store, never a key file',
+  async (os) => {
+    const secureFiles = { permissions: jest.fn(), syncDirectory: jest.fn() };
+    const options = ownerOptions(os, '/no/such/secure', secureFiles);
+    const owner = nativeOwner();
+    const native = jest.fn(() => owner);
+    expect(createSecretProtectionOwner(options, { native })).toBe(owner);
+    const { secureDataRoot, ...expected } = options;
+    expect(native).toHaveBeenCalledWith(expected);
+    const selection = { os, secureDataRoot, secureFiles };
+    expect(await readSecretProtectionSelection(selection)).toEqual({
+      kind: 'default',
     });
-    expect(witness.accepts(witness.finalize())).toBe(true);
-  });
-});
+    for (const choice of ['native', 'server_file'] as const)
+      expect(
+        await writeSecretProtectionSelection({ ...selection, choice }),
+      ).toEqual({ kind: 'unsupported' });
+    expect(
+      serverSecretProtectionSandboxDeniedReadPaths({
+        os,
+        secureDataRoot: () => secureDataRoot,
+      }),
+    ).toEqual([]);
+    expect(secureFiles.permissions).not.toHaveBeenCalled();
+  },
+);
 
-it('refuses local native closure after cross-context use, even without a Windows receipt', async () => {
-  const witness = createWindowsClosureWitness();
-  let drainOutside = (): Promise<boolean> => Promise.resolve(true);
-  await witness.run(() => {
-    const owner = createNativeProtectionLifetime();
-    drainOutside = (): Promise<boolean> =>
-      owner.drain(new AbortController().signal);
+if (process.platform !== 'win32')
+  describe('key file on a Linux server', () => {
+    let root = '';
+    let secure = '';
+    let folder = '';
+    let keyPath = '';
+    const kek = new Uint8Array(32).fill(7);
+    const present = { kind: 'present', material: kek };
+    const real = createSecureFileServices('linux');
+    type Files = Pick<typeof real, 'permissions' | 'syncDirectory'>;
+    const keyFile = (
+      overrides: Partial<
+        Parameters<typeof createKeyFileSecretProtection>[0]
+      > = {},
+    ): Port =>
+      createKeyFileSecretProtection({
+        secureDataRoot: secure,
+        namespace,
+        secureFiles: real,
+        ...overrides,
+      });
+    const save = (
+      port = keyFile(),
+      mode: 'create' | 'replace' = 'create',
+    ): Promise<unknown> => act(port, mode, call(), kek);
+    const read = (port = keyFile()): Promise<unknown> => act(port, 'read');
+    const syncing = (
+      before: (directory: string) => void | Promise<void>,
+    ): Files => ({
+      permissions: (request) => real.permissions(request),
+      syncDirectory: async (directory) => {
+        await before(directory);
+        return real.syncDirectory(directory);
+      },
+    });
+    const mode = async (path: string): Promise<number> =>
+      (await stat(path)).mode & 0o7777;
+
+    beforeEach(async () => {
+      root = await realpath(await mkdtemp(join(tmpdir(), 'key-file-')));
+      secure = join(root, 'secure-storage');
+      folder = serverKeyFileFolder(secure);
+      keyPath = join(folder, `${slot.name}.key`);
+      await mkdir(secure, { mode: 0o700 });
+    });
+    afterEach(() => rm(root, { recursive: true, force: true }));
+
+    runSecretProtectionConformance(
+      { describe, it: (name, body) => test(name, body, 30_000) },
+      () => ({ port: keyFile(), prompts: (): number => 0 }),
+      { withFaults: false, slotPrefix: 'server-file' },
+    );
+
+    it('is private whatever the umask, and unusable by another brand or authority', async () => {
+      const umask = process.umask(0o277);
+      try {
+        expect(await save()).toEqual({ kind: 'written' });
+      } finally {
+        process.umask(umask);
+      }
+      expect([await mode(folder), await mode(keyPath)]).toEqual([0o700, 0o600]);
+      expect(await read()).toEqual(present);
+      for (const other of [
+        { ...namespace, authorityId: 'b'.repeat(64) },
+        { ...namespace, service: 'canopy.dev.vault' },
+      ])
+        expect(await read(keyFile({ namespace: other }))).toEqual({
+          kind: 'corrupt',
+        });
+    });
+
+    it('reports a damaged file as corrupt, never as present or missing', async () => {
+      await save();
+      const good = await readFile(keyPath);
+      const flipped = Buffer.from(good);
+      flipped[60] = 255 - (flipped[60] ?? 0);
+      for (const bytes of [
+        good.subarray(0, -1),
+        flipped,
+        Buffer.alloc(0),
+        Buffer.alloc(4096, 1),
+      ]) {
+        await writeFile(keyPath, bytes);
+        expect(await read()).toEqual({ kind: 'corrupt' });
+      }
+    });
+
+    it('refuses a file or folder others could reach, own or swap, and does not repair it', async () => {
+      await save();
+      for (const wrong of [0o644, 0o000]) {
+        await chmod(keyPath, wrong);
+        expect(await read()).toEqual(unavailable);
+        expect(await mode(keyPath)).toBe(wrong);
+      }
+      await chmod(keyPath, 0o600);
+      await chmod(folder, 0o755);
+      expect(await read()).toEqual(unavailable);
+      expect(await keyFile().status(call())).toEqual(failed);
+      expect(await mode(folder)).toBe(0o755);
+      await chmod(folder, 0o700);
+      await link(keyPath, join(root, 'second'));
+      expect(await read()).toEqual(unavailable);
+      await rm(join(root, 'second'));
+      expect(await read()).toEqual(present);
+      const foreign = createSecureFileServices('linux', {
+        getuid: () => (process.getuid?.() ?? 0) + 1,
+      });
+      const secureFiles: Files = {
+        ...real,
+        permissions: (request) =>
+          (request.kind === 'file' ? foreign : real).permissions(request),
+      };
+      expect(await read(keyFile({ secureFiles }))).toEqual(unavailable);
+      await rename(keyPath, join(root, 'planted'));
+      await symlink(join(root, 'planted'), keyPath);
+      expect(await read()).toEqual(unavailable);
+    });
+
+    it('leaves nothing behind when a new key cannot be made durable', async () => {
+      const synced: string[] = [];
+      let fail = true;
+      const secureFiles = syncing((directory) => {
+        synced.push(directory);
+        if (fail && directory === folder) throw new Error('sync failed');
+      });
+      expect(await save(keyFile({ secureFiles }))).toEqual({
+        kind: 'failed',
+      });
+      expect(await readdir(folder)).toEqual([]);
+      fail = false;
+      synced.length = 0;
+      expect(await save(keyFile({ secureFiles }))).toEqual({
+        kind: 'written',
+      });
+      expect(synced).toEqual([secure, folder]);
+    });
+
+    it('does not trust a key whose failed save could not be undone, until it is saved again', async () => {
+      const aside = join(folder, 'aside');
+      let syncs = 0;
+      const secureFiles = syncing(async () => {
+        syncs += 1;
+        if (syncs === 2) {
+          await rename(keyPath, aside);
+          await mkdir(keyPath);
+          throw new Error('sync failed');
+        }
+        if (syncs === 3) {
+          await rm(keyPath, { recursive: true });
+          await rename(aside, keyPath);
+        }
+      });
+      const port = keyFile({ secureFiles });
+      expect(await save(port)).toEqual(uncertain);
+      expect(await read(port)).toEqual(unavailable);
+      expect(await read(port)).toEqual(unavailable);
+      expect(await read()).toEqual(present);
+      expect(await save(port, 'replace')).toEqual({ kind: 'written' });
+      expect(await read(port)).toEqual(present);
+    });
+
+    it('touches no file until the host has an authority', async () => {
+      const port = keyFile({ namespace: undefined });
+      expect(await port.status(call())).toEqual({
+        state: 'unavailable',
+        reason: 'authority_unavailable',
+      });
+      expect([await read(port), await save(port)]).toEqual([
+        unavailable,
+        unavailable,
+      ]);
+      expect(await readdir(secure)).toEqual([]);
+    });
+
+    describe('choosing where the key lives', () => {
+      let path = '';
+      const chosen = (): ReturnType<typeof readSecretProtectionSelection> =>
+        readSecretProtectionSelection({
+          os: 'linux',
+          secureDataRoot: secure,
+          secureFiles: real,
+        });
+      const choose = (
+        choice: 'native' | 'server_file' = 'server_file',
+        secureFiles: Files = real,
+      ): ReturnType<typeof writeSecretProtectionSelection> =>
+        writeSecretProtectionSelection({
+          os: 'linux',
+          secureDataRoot: secure,
+          secureFiles,
+          choice,
+        });
+      beforeEach(() => {
+        path = secretProtectionSelectionPath(secure);
+      });
+
+      it('is made once, stays private, and is not changed or guessed', async () => {
+        expect(await chosen()).toEqual({ kind: 'default' });
+        expect(await choose()).toEqual({ kind: 'written' });
+        expect(await chosen()).toEqual({
+          kind: 'selected',
+          choice: 'server_file',
+        });
+        const file = await stat(path);
+        expect([file.mode & 0o7777, file.nlink]).toEqual([0o600, 1]);
+        expect(await choose()).toEqual({ kind: 'unchanged' });
+        expect(await choose('native')).toEqual({ kind: 'conflict' });
+        expect(await readdir(secure)).toEqual([basename(path)]);
+        await chmod(path, 0o644);
+        expect(await chosen()).toEqual({ kind: 'invalid' });
+        expect(await choose()).toEqual({ kind: 'conflict' });
+      });
+
+      it('keeps a choice it does not understand, and replaces only one cut short', async () => {
+        const plant = (content: string): Promise<void> =>
+          writeFile(path, content, { mode: 0o600 });
+        for (const content of [
+          '[]',
+          '{"version":1,"protection":"server_tpm2"}',
+          '{"version":2,"protection":"server_file"}',
+          '{"version":1,"protection":"server_file","extra":1}',
+        ]) {
+          await plant(content);
+          expect(await chosen()).toEqual({ kind: 'invalid' });
+          expect(await choose()).toEqual({ kind: 'conflict' });
+          expect(await readFile(path, 'utf8')).toBe(content);
+        }
+        await writeFile(`${path}.0123456789abcdef.tmp`, '{"ver');
+        for (const content of ['', '{"version":1,"protection":"serv', '\0']) {
+          await plant(content);
+          expect(await chosen()).toEqual({ kind: 'invalid' });
+          expect(await choose()).toEqual({ kind: 'written' });
+        }
+        await plant('{');
+        await link(path, join(root, 'second'));
+        expect(await choose()).toEqual({ kind: 'conflict' });
+        expect(await readFile(path, 'utf8')).toBe('{');
+      });
+
+      it('is not confirmed until it is durable', async () => {
+        let fail = true;
+        const synced: string[] = [];
+        const files = syncing((directory) => {
+          synced.push(directory);
+          if (fail && directory === secure) throw new Error('EIO');
+        });
+        for (let attempt = 0; attempt < 2; attempt++)
+          await expect(choose('server_file', files)).rejects.toThrow();
+        fail = false;
+        synced.length = 0;
+        expect(await choose('server_file', files)).toEqual({
+          kind: 'unchanged',
+        });
+        expect(synced).toEqual([dirname(secure), secure]);
+      });
+
+      it('uses the system key store by default, the key file once chosen, and nothing if damaged', async () => {
+        const options = ownerOptions('linux', secure, real);
+        const drain = jest.fn(() => Promise.resolve(true));
+        const owner = { ...nativeOwner(), drain };
+        const native = jest.fn(() => owner);
+        const open = (): NativeSecretProtectionOwner =>
+          createSecretProtectionOwner(options, { native });
+        const signal = new AbortController().signal;
+        const desktop = open();
+        expect(await desktop.services).toBeNull();
+        const { secureDataRoot, ...expected } = options;
+        expect(native.mock.calls).toEqual([[expected]]);
+        expect(await desktop.drain(signal)).toBe(true);
+        expect(drain).toHaveBeenCalledTimes(1);
+
+        await choose();
+        const server = open();
+        const services = await server.services;
+        expect(await server.failure).toBeNull();
+        expect(services?.backend).toBe('server_file');
+        expect(await server.drain(signal)).toBe(true);
+        await expect(services?.status(call())).rejects.toThrow();
+
+        await writeFile(path, '[]');
+        const invalid = open();
+        expect(await invalid.services).toBeNull();
+        expect(await invalid.failure).toBe('owner_failed');
+        expect(native).toHaveBeenCalledTimes(1);
+        expect(
+          serverSecretProtectionSandboxDeniedReadPaths({
+            os: 'linux',
+            secureDataRoot: () => secureDataRoot,
+          }),
+        ).toEqual([folder]);
+      });
+    });
   });
-  expect(await drainOutside()).toBe(false);
-  expect(witness.accepts(witness.finalize())).toBe(false);
-});

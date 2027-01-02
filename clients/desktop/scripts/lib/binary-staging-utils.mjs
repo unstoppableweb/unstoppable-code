@@ -5,18 +5,24 @@ import https from 'node:https';
 import {
   chmodSync,
   closeSync,
+  constants,
+  copyFileSync,
   createReadStream,
   createWriteStream,
   existsSync,
+  mkdirSync,
   mkdtempSync,
   openSync,
+  readdirSync,
   readFileSync,
   readSync,
   renameSync,
   rmSync,
+  statSync,
+  utimesSync,
   writeFileSync,
 } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { pipeline } from 'node:stream/promises';
 import { fileURLToPath } from 'node:url';
@@ -137,16 +143,12 @@ export function codexExecutableNamesForTarget(target) {
   );
 }
 
-/** Helpers Codex's elevated Windows sandbox launches from the directory that
- * holds codex.exe. Desktop-only: the CLI never runs delegated workers. */
 export const CODEX_WINDOWS_SANDBOX_BASENAMES = [
   'codex-windows-sandbox-setup',
   'codex-command-runner',
 ];
 
-/** Codex executables staged for the desktop app on a target. */
 export function codexDesktopBasenamesForTarget(target) {
-  // Codex's Linux filesystem sandbox requires bwrap beside its executable.
   if (target.startsWith('linux-')) {
     return [...CODEX_BINARY_BASENAMES, 'bwrap'];
   }
@@ -246,9 +248,7 @@ function isPe32PlusFileForArch(filePath, arch) {
     if (fd !== undefined) {
       try {
         closeSync(fd);
-      } catch {
-        // Ignore close errors after read attempt.
-      }
+      } catch {}
     }
   }
 }
@@ -343,6 +343,193 @@ export function finalizeStagedBinary({
 
   console.log(`Staged ${label} ${target} at ${finalPath}`);
   return finalPath;
+}
+
+const SHARED_BINARY_CACHE_ENV = 'CANOPY_SHARED_BINARY_CACHE_DIR';
+export const REUSE_SHARED_BINARIES_ENV = 'CANOPY_REUSE_SHARED_BINARIES';
+const SHARED_BINARY_VERSIONS_KEPT = 3;
+const SHARED_BINARY_PARTIAL_MAX_AGE_MS = 60 * 60_000;
+
+class DamagedSharedBinaryError extends Error {}
+
+function sharedBinaryCacheRoot() {
+  if (process.env[REUSE_SHARED_BINARIES_ENV] !== 'true') return null;
+  return (
+    process.env[SHARED_BINARY_CACHE_ENV] ??
+    join(
+      process.env.XDG_CACHE_HOME || join(homedir(), '.cache'),
+      'canopy',
+      'staged-binaries',
+    )
+  );
+}
+
+function sharedBinaryEntry({ name, target, version }) {
+  const root = sharedBinaryCacheRoot();
+  return root ? join(root, target, name, version) : null;
+}
+
+export async function restoreSharedBinaries({ cacheRoot, version, binaries }) {
+  for (const binary of binaries) {
+    const { name, target } = binary;
+    const entry = sharedBinaryEntry({ name, target, version });
+    if (!entry || !existsSync(entry)) return false;
+    try {
+      await restoreSharedBinary({ ...binary, cacheRoot, version, entry });
+    } catch (error) {
+      console.warn(
+        `Could not reuse the shared ${name} ${version}, so it will be downloaded: ${error.message}`,
+      );
+      if (error instanceof DamagedSharedBinaryError) {
+        rmSync(entry, { recursive: true, force: true });
+      }
+      return false;
+    }
+  }
+  return true;
+}
+
+function readSharedBinary(entry, fileName) {
+  const sharedPath = join(entry, fileName);
+  if (!existsSync(sharedPath)) {
+    throw new DamagedSharedBinaryError('its file is missing');
+  }
+  try {
+    const { checksum, sha256 } = JSON.parse(
+      readFileSync(join(entry, 'record.json'), 'utf8'),
+    );
+    return { sharedPath, checksum, sha256 };
+  } catch (error) {
+    throw new DamagedSharedBinaryError(
+      `its record is unreadable: ${error.message}`,
+      { cause: error },
+    );
+  }
+}
+
+async function restoreSharedBinary({
+  cacheRoot,
+  version,
+  name,
+  target,
+  entry,
+  relativePath,
+  validate,
+}) {
+  const fileName = executableName(name, target);
+  const shared = readSharedBinary(entry, fileName);
+  if (validate && !validate(shared)) {
+    throw new DamagedSharedBinaryError('it does not match the pinned binary');
+  }
+  const { sharedPath, checksum, sha256 } = shared;
+  const targetDir = join(cacheRoot, target);
+  const finalPath = join(targetDir, relativePath ?? fileName);
+  const markerPath = join(targetDir, `.${name}-version`);
+  if (
+    !validate &&
+    isAlreadyStaged(finalPath, markerPath, version, checksum, { target })
+  ) {
+    console.log(`${name} ${target} already staged at ${finalPath}`);
+    return;
+  }
+
+  mkdirSync(dirname(finalPath), { recursive: true });
+  const tempPath = join(
+    dirname(finalPath),
+    `${fileName}.tmp-${process.pid}-${Date.now()}`,
+  );
+  try {
+    copyFileSync(sharedPath, tempPath, constants.COPYFILE_FICLONE);
+    if ((await sha256File(tempPath)) !== sha256) {
+      throw new DamagedSharedBinaryError('its contents changed');
+    }
+    finalizeStagedBinary({
+      extractedBinary: tempPath,
+      finalPath,
+      markerPath,
+      version,
+      checksum,
+      label: `shared ${name}`,
+      target,
+    });
+  } finally {
+    cleanupTempPaths([tempPath]);
+  }
+  const now = new Date();
+  utimesSync(entry, now, now);
+}
+
+export async function shareStagedBinary({
+  name,
+  target,
+  version,
+  checksum,
+  finalPath,
+}) {
+  const entry = sharedBinaryEntry({ name, target, version });
+  if (!entry || existsSync(entry)) return;
+
+  const partial = `${entry}.tmp-${process.pid}-${Date.now()}`;
+  try {
+    mkdirSync(partial, { recursive: true });
+    const copy = join(partial, executableName(name, target));
+    copyFileSync(finalPath, copy, constants.COPYFILE_FICLONE);
+    const sha256 = await sha256File(copy);
+    writeFileSync(
+      join(partial, 'record.json'),
+      `${JSON.stringify({ checksum, sha256 })}\n`,
+    );
+    publishSharedBinary(partial, entry);
+  } catch (error) {
+    console.warn(
+      `Could not share ${name} ${version} with other worktrees: ${error.message}`,
+    );
+    return;
+  } finally {
+    cleanupTempPaths([partial]);
+  }
+
+  try {
+    pruneSharedBinary(dirname(entry));
+  } catch (error) {
+    console.warn(
+      `Could not remove old shared ${name} versions: ${error.message}`,
+    );
+  }
+}
+
+function publishSharedBinary(partial, entry) {
+  try {
+    renameSync(partial, entry);
+  } catch (error) {
+    if (!existsSync(entry)) throw error;
+    console.log(`Another worktree already shared ${entry}`);
+  }
+}
+
+function pruneSharedBinary(directory) {
+  const entries = readdirSync(directory).flatMap((entryName) => {
+    const path = join(directory, entryName);
+    const stats = statSync(path, { throwIfNoEntry: false });
+    return stats
+      ? [
+          {
+            path,
+            partial: entryName.includes('.tmp-'),
+            usedAt: stats.mtimeMs,
+          },
+        ]
+      : [];
+  });
+  const abandoned = entries.filter(
+    ({ partial, usedAt }) =>
+      partial && Date.now() - usedAt > SHARED_BINARY_PARTIAL_MAX_AGE_MS,
+  );
+  const outdated = entries
+    .filter(({ partial }) => !partial)
+    .sort((left, right) => right.usedAt - left.usedAt)
+    .slice(SHARED_BINARY_VERSIONS_KEPT);
+  cleanupTempPaths([...abandoned, ...outdated].map(({ path }) => path));
 }
 
 const DEFAULT_DOWNLOAD_ATTEMPTS = 4;

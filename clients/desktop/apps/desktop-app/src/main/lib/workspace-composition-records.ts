@@ -50,7 +50,6 @@ export {
   type CompositionRecordRefusal,
 } from './worktree-record-decision-apply';
 
-/** CAN-3823 part A: in-process records only; Git and item movement stay in the callers. */
 export type CompositionRecordSource =
   | 'workspace_combine'
   | 'existing_worktree_join';
@@ -117,7 +116,6 @@ const EXISTING_LIST = {
   requireAuthoritativeRead: true,
   requireExistingList: true,
 };
-// A failed composition removal stays retryable with its row still visible.
 
 export interface JoinedWorktreeRecord extends CompositionRequest {
   worktreeId: string;
@@ -131,16 +129,13 @@ export interface JoinedWorktreeRecord extends CompositionRequest {
   joinedTrackedBranches?: WorktreeData['trackedRepoBaseBranches'];
 }
 export interface JoinedWorktreeUndo extends CompositionRowRequest {
-  /** Absent when this operation appended a new row. */
   before?: WorktreeData;
   written: WorktreeData;
 }
 export interface JoinedWorktreeOutcome {
   worktree: WorktreeData;
-  /** A retry that wrote nothing has nothing to undo. */
   undo?: JoinedWorktreeUndo;
 }
-/** Records the destination once. A retry keeps its current fields and never duplicates it. */
 export async function recordJoinedWorktree(
   request: JoinedWorktreeRecord,
 ): Promise<JoinedWorktreeOutcome> {
@@ -182,7 +177,6 @@ export async function recordJoinedWorktree(
   };
 }
 
-/** Undo only the appended incarnation or the composition fields of a reservation extended here. */
 export async function undoJoinedWorktree(
   request: JoinedWorktreeUndo,
 ): Promise<void> {
@@ -207,15 +201,24 @@ export async function undoJoinedWorktree(
   );
 }
 
+export function keepJoinedWorktree(request: JoinedWorktreeUndo): Promise<void> {
+  return undoJoinedWorktree({
+    ...request,
+    before: {
+      ...request.written,
+      adhocTransitionSource: undefined,
+      compatibilitySymlinks: undefined,
+    },
+  });
+}
+
 export interface CompositionRowRequest extends CompositionRequest {
   worktree: CompositionRowIdentity;
 }
 export interface RemovedCompositionRows {
   rows: WorktreeData[];
-  /** Identity-only anchors read under the removal lock; never a state snapshot. */
   order: string[];
 }
-/** Removes only the consumed incarnation and returns exactly the row removed under the lock. */
 export async function removeCompositionWorktree(
   request: CompositionRowRequest,
 ): Promise<RemovedCompositionRows> {
@@ -236,7 +239,6 @@ export interface CompositionRowsRestore extends CompositionRequest {
   rows: readonly WorktreeData[];
   order?: readonly string[];
 }
-/** Adds back only removed rows; current rows, fields and order survive rollback. */
 export async function restoreCompositionWorktrees(
   request: CompositionRowsRestore,
 ): Promise<void> {
@@ -264,7 +266,6 @@ export interface CompositionSourceRecord extends CompositionRowRequest {
   compatibilitySymlinks: NonNullable<WorktreeData['compatibilitySymlinks']>;
   transition: NonNullable<WorktreeData['adhocTransitionSource']>;
 }
-/** Marks the source's absorption of the joined worktree; other row fields stay current. */
 export async function recordCompositionSource(
   request: CompositionSourceRecord,
 ): Promise<CompositionSourceUndo> {
@@ -293,7 +294,6 @@ export async function recordCompositionSource(
     written: recorded.written,
   };
 }
-/** Compare each owned value before undoing it; competing edits of that field survive too. */
 export async function undoCompositionSource(
   request: CompositionSourceUndo,
 ): Promise<void> {
@@ -316,7 +316,6 @@ export async function undoCompositionSource(
 export interface CompositionRepositoriesUndo extends CompositionRequest {
   repositories: readonly WorkspaceRepoData[];
 }
-/** Undoes repository adds by their allocated id and path, without restoring an old manifest. */
 export async function undoCompositionRepositories(
   request: CompositionRepositoriesUndo,
 ): Promise<void> {
@@ -334,10 +333,6 @@ export interface TemporaryCompositionCreate {
   source: 'temporary_workspace_create';
   workspace: MultiRepoSidebarItem;
 }
-/**
- * Seeds only absent artifacts. Creating a temporary project never empties an
- * existing list. Admits the list and the manifest it creates under its lock.
- */
 export function createTemporaryCompositionRecords(
   ...args: Parameters<typeof createTemporaryCompositionRecordsAdmitted>
 ): Promise<void> {
@@ -390,7 +385,6 @@ async function createTemporaryCompositionRecordsAdmitted(
     stageTemporaryCompositionRecords,
   );
 }
-/** Indexes the temporary project without saving any other project's metadata. */
 export async function indexTemporaryCompositionWorkspace(
   request: TemporaryCompositionCreate,
 ): Promise<void> {
@@ -417,7 +411,6 @@ export interface CompositionDestinationCleanup {
   source: CompositionRecordSource | 'temporary_workspace_create';
   workspaceId: string;
 }
-/** The existing failed-create cleanup, with a targeted index removal (F8). */
 export async function cleanupCompositionDestination(
   request: CompositionDestinationCleanup,
   onCleanupError: (error: unknown) => void = () => undefined,
@@ -426,7 +419,6 @@ export async function cleanupCompositionDestination(
     ...COMBINE_SOURCES,
     'temporary_workspace_create',
   ]);
-  // As before, a refused index cleanup does not prevent the directory cleanup.
   await applyWorkspaceIndexRemoval(request.workspaceId, {
     kind: 'composition.destination.cleanup',
   }).catch(onCleanupError);
@@ -470,10 +462,6 @@ export interface TemporaryCompositionPromotion {
   name: string;
   sourceRepoPath: string;
 }
-/**
- * Promotes only this project's index entry and the composition fields of its
- * manifest. Admits both: the index entry is renamed inside the manifest queue.
- */
 export function promoteCompositionWorkspace(
   ...args: Parameters<typeof promoteCompositionWorkspaceAdmitted>
 ): Promise<void> {

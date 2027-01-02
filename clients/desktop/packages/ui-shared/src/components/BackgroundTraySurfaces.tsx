@@ -31,12 +31,14 @@ export function BackgroundTrayKindMark({
 }
 
 type TrayRowSurfaceProps = Omit<ComponentPropsWithRef<'li'>, 'className'> & {
+  readonly as?: 'li' | 'div';
   readonly modal: boolean;
   readonly open: boolean;
   readonly actionable: boolean;
 };
 
 export function TrayRowSurface({
+  as = 'li',
   modal,
   open,
   actionable,
@@ -44,7 +46,7 @@ export function TrayRowSurface({
 }: TrayRowSurfaceProps): JSX.Element {
   return (
     <ListRowFrame
-      as="li"
+      as={as}
       layout={modal ? 'tray-modal' : 'tray-drawer'}
       state={
         open ? 'tray-open' : !modal && actionable ? 'sidebar-idle' : 'resting'

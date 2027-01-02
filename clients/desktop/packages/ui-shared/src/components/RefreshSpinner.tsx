@@ -11,7 +11,6 @@ import {
 interface RefreshSpinnerProps {
   spinning?: boolean;
   size?: IconSize;
-  /** Ink. `inherit` (the default) takes the surrounding text color. */
   tone?: SpinnerTone;
   className?: string;
 }

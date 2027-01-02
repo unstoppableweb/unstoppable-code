@@ -17,14 +17,6 @@ import { pipelineStatusBadge } from '../utils';
 import { KeyValueTable } from './PipelineStepDetailParts';
 import { Button } from '@canopy/ui-shared/components';
 
-/**
- * One run fact. Its value stays on one line, so a timestamp never breaks
- * mid-token: the grid gives it a column wide enough, and a text value in a
- * column narrower than itself truncates with the full text as a tooltip.
- * Element values (a status pill, a live timer, the advisor ETA and its
- * refresh control) are short and are never clipped, so a focus ring inside
- * them stays visible.
- */
 function SummaryField({
   label,
   children,
@@ -61,23 +53,10 @@ function SummaryField({
   );
 }
 
-/**
- * Condensed, always-visible run metadata header for the pipeline Summary view.
- * Surfaces status/timing inline and tucks lower-signal metadata (working
- * directory, hook attribution, description, event inputs) behind a "More
- * details" toggle.
- */
 export function PipelineSummaryBar({
   state,
-  completedSlot,
 }: {
   state: ExecutionState;
-  /**
-   * Optional content for the "Completed" field — used to surface the advisor
-   * ETA while the run is still in progress. Falls back to the completed
-   * timestamp (or em dash) when not provided.
-   */
-  completedSlot?: JSX.Element;
 }): JSX.Element {
   const [expanded, setExpanded] = useState(false);
   const eventInputs = buildEventInputs(state);
@@ -92,16 +71,12 @@ export function PipelineSummaryBar({
   return (
     <Surface
       gap="item"
-      // A container, so the facts reflow with the width the bar is given (a
-      // narrow panel, a rail, a zoomed window), not the window's width.
       variant="subtle"
       padding="default"
       className="@container"
       data-testid="pipeline-summary-bar"
     >
       <div
-        // One column, two from 20rem, four from 42rem: each column stays wide
-        // enough for a full timestamp on one line.
         className="grid grid-cols-1 gap-x-4 gap-y-3 @xs:grid-cols-2 @2xl:grid-cols-4"
         data-testid="pipeline-summary-fields"
       >
@@ -126,10 +101,7 @@ export function PipelineSummaryBar({
           {formatTimingTimestamp(state.started_at)}
         </SummaryField>
         <SummaryField label="Completed">
-          {completedSlot ??
-            (state.completed_at
-              ? formatTimingTimestamp(state.completed_at)
-              : '—')}
+          {state.completed_at ? formatTimingTimestamp(state.completed_at) : '—'}
         </SummaryField>
       </div>
 

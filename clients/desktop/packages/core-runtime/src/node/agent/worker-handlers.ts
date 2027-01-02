@@ -10,6 +10,7 @@ import {
 } from './sign-in/worker-sign-in';
 import type { TurnEventSink } from './turns/core-chat-turn-runs';
 import {
+  agentRunLaunchUnavailableError,
   createWorkerAgentRunHandlers,
   createWorkerAgentTurnControlHandlers,
   type SubagentExecutionWorker,
@@ -28,11 +29,6 @@ export type WorkerAgentHandlers = {
     WorkerAgentSignInHandlers['instructions'];
 };
 
-/**
- * The turn and subagent run handlers for the daemon chat host's private
- * in-process local worker (CAN-6995 C1). The daemon host loads this via
- * the allowed handler-host import, keeping the low-level factory enclosed.
- */
 export function createWorkerChatHandlers(options: {
   turns: TurnExecutionWorker;
   subagents: SubagentExecutionWorker;
@@ -41,10 +37,6 @@ export function createWorkerChatHandlers(options: {
   return createWorkerAgentRunHandlers(options);
 }
 
-/**
- * The helper run alone, for a daemon's private in-process helper worker
- * (CAN-9909 B1).
- */
 export function createWorkerHelperHandlers(
   worker: HelperExecutionWorker,
 ): WorkerAgentHelperHandlers {
@@ -115,6 +107,38 @@ export function createWorkerAgentHandlers(options: {
           params,
           context,
         ),
+    },
+  };
+}
+
+export type WorkerAgentHandlersWithoutTurns = {
+  instructions: WorkerAgentHelperHandlers['instructions'] &
+    Pick<WorkerAgentRunHandlers['instructions'], 'worker.agent.subagent.run'> &
+    WorkerAgentSignInHandlers['instructions'];
+};
+
+export function createWorkerAgentHandlersWithoutTurns(options: {
+  loadHelpers: () => Promise<HelperExecutionWorker>;
+  loadSignInWorker: () => Promise<SignInExecutionWorker>;
+  loadSubagents: () => Promise<SubagentExecutionWorker>;
+}): WorkerAgentHandlersWithoutTurns {
+  const runsNoTurn = (): Promise<never> =>
+    Promise.reject(agentRunLaunchUnavailableError());
+  const { instructions } = createWorkerAgentHandlers({
+    loadHelpers: options.loadHelpers,
+    loadSignInWorker: options.loadSignInWorker,
+    loadRuns: async () => ({
+      turns: { run: runsNoTurn },
+      subagents: await options.loadSubagents(),
+      controls: { control: runsNoTurn },
+    }),
+    sinkFor: () => null,
+  });
+  return {
+    instructions: {
+      'worker.agent.helper.run': instructions['worker.agent.helper.run'],
+      'worker.agent.signIn.run': instructions['worker.agent.signIn.run'],
+      'worker.agent.subagent.run': instructions['worker.agent.subagent.run'],
     },
   };
 }

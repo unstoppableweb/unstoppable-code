@@ -44,6 +44,7 @@ import {
   searchActionsInputSchema,
   type SearchActionsInput,
 } from '../tools/search-actions';
+import { agentActionIssueMessages } from '../tools/issue-messages';
 import { agentActionDispatchJsonSchema } from './dispatch-schema';
 import type { AgentActionMemoryTools } from '../port/memory-port';
 import type { AgentFeedPort } from '../port/feed-port';
@@ -114,9 +115,7 @@ import type {
   AgentActionScopeField,
 } from './family';
 
-/** Host-side watcher operations behind the watcher tools. */
 export interface AgentActionWatcherPort<H, THook extends string = string> {
-  /** Hook triggers `worktree_hook_triggered` watchers may name. */
   hookTriggerNames: readonly THook[];
   search(
     input: SearchWatchersInput,
@@ -130,11 +129,6 @@ export interface AgentActionWatcherPort<H, THook extends string = string> {
     input: DeleteWatchersInput,
     call: AgentActionCall<H>,
   ): Promise<AgentActionToolResult>;
-  /**
-   * ScheduleWakeup: one wakeup of the calling chat after a delay, listed and
-   * deleted with the other watchers. The surface offers the tool only with
-   * this member and `scheduled_wakeup` among the host's watcher triggers.
-   */
   scheduleWakeup?(
     input: ScheduleWakeupInput,
     call: AgentActionCall<H>,
@@ -152,7 +146,6 @@ const SPLIT_AGENT_KINDS: Readonly<
   start_branched_agent: 'branched',
 };
 
-/** Host-side start of an independent forked or branched agent. */
 export interface AgentActionSplitPort<H> {
   start(
     kind: AgentSplitAgentKind,
@@ -167,26 +160,15 @@ export interface AgentActionSurfaceOptions<H, THook extends string> {
   families: readonly AgentActionFamily<H>[];
   watchers?: AgentActionWatcherPort<H, THook>;
   split?: AgentActionSplitPort<H>;
-  /** Backs GetGitHubPullRequestStatus when `capabilities.pullRequestStatus`. */
   pullRequestStatus?: AgentPullRequestStatusPort<H>;
-  /** Backs the memory tools when `capabilities.memory` is set. */
   memory?: AgentActionMemoryTools<H>;
-  /** Backs the Feed tools when `capabilities.feed`. */
   feed?: AgentFeedPort<H>;
-  /**
-   * Backs the managed delegation tools when `capabilities.managedDelegation`:
-   * the parent tools for a chat that may delegate, and RequestSteering for
-   * a delegate. A host decides both per calling chat.
-   */
   managedDelegation?: AgentManagedDelegationTools<H>;
 }
 
-/** The managed delegation tools one calling chat is offered. */
 export interface AgentManagedDelegationTools<H> {
   readonly port: AgentManagedDelegationPort<H>;
-  /** DelegateTask and the tools that read and control its delegates. */
   readonly parentTools: boolean;
-  /** RequestSteering, for a chat that is itself a delegate. */
   readonly requestSteering: boolean;
 }
 
@@ -218,7 +200,6 @@ function unavailable(key: AgentActionToolKey): AgentActionToolResult {
 const FIND_IDS =
   "This chat's own address is in its system prompt or hidden context, and projects.list_task_chats lists the others.";
 
-/** Retired actions and what replaces each; dispatching one names it. */
 const RETIRED_AGENT_ACTIONS: Readonly<Record<string, string>> = {
   'chat.create': `chat.create was removed. Use projects.create_task for a new task, or projects.create_task_chat with projectId and taskId for a chat in an existing task. ${FIND_IDS}`,
   'chat.send_message': `chat.send_message was removed. Use projects.send_message with projectId, taskId and chatId. ${FIND_IDS}`,
@@ -231,7 +212,6 @@ const RETIRED_AGENT_ACTIONS: Readonly<Record<string, string>> = {
     'chat.get was removed. Use projects.get_last_agent_response with projectId, taskId and chatId.',
 };
 
-/** Whether `type` names a retired action, which every host refuses. */
 export function isRetiredAgentActionType(type: string): boolean {
   return Object.prototype.hasOwnProperty.call(RETIRED_AGENT_ACTIONS, type);
 }
@@ -264,10 +244,6 @@ function actionTypeOf(value: unknown): unknown {
     : undefined;
 }
 
-/**
- * Project a generic catalog search onto the surface: the runtime-supplied
- * fields are hidden from every action and each of its examples.
- */
 function hideActionFields(
   result: AgentActionSearchResult,
   hiddenFields: ReadonlySet<string>,
@@ -285,10 +261,6 @@ interface FamilySearchResult {
   catalog: readonly AgentActionCatalogEntry[];
 }
 
-/**
- * Interleave several families' results by their generic score. Each family
- * keeps its own order; ties go to the earlier family.
- */
 function rankAcrossFamilies(
   input: SearchActionsInput,
   results: readonly FamilySearchResult[],
@@ -349,13 +321,8 @@ function mergeSearchResults(
   };
 }
 
-/**
- * Claude Code replaces a tool result over 50,000 characters with a file path
- * and a 2 KB preview, so the agent would not see the actions it searched for.
- */
 const SEARCH_RESULT_MAX_CHARS = 40_000;
 
-/** The search result as tool text, dropping its lowest-ranked actions to fit. */
 function searchResultText(result: AgentActionSearchResult): string {
   let actions = result.actions;
   for (;;) {
@@ -371,11 +338,6 @@ function searchResultText(result: AgentActionSearchResult): string {
   }
 }
 
-/**
- * The agent action tool surface for one host: tool definitions and the
- * execution of SearchActions, DispatchAction, the watcher tools, and the
- * split-agent tools over the host's action families and ports.
- */
 export function createAgentActionSurface<H, THook extends string = string>(
   options: AgentActionSurfaceOptions<H, THook>,
 ): AgentActionSurface<H> {
@@ -397,7 +359,6 @@ export function createAgentActionSurface<H, THook extends string = string>(
   const actionTypes = capabilities.actionTypes.filter((type) =>
     availableTypes.has(type),
   );
-  // The watcher port that schedules wakeups, when the host offers them.
   const wakeups =
     capabilities.scheduleWakeup === true &&
     capabilities.watcherTriggers.includes('scheduled_wakeup') &&
@@ -416,8 +377,6 @@ export function createAgentActionSurface<H, THook extends string = string>(
     triggers: setupTriggers,
     hookTriggerNames: watchers?.hookTriggerNames ?? [],
   });
-  // Action types of explicit-target families. Types are unique across
-  // families, so only the families that declare target fields are read.
   const explicitTargetTypes = new Set(
     families.flatMap((family) => (family.targetFields ? family.types : [])),
   );
@@ -566,7 +525,6 @@ export function createAgentActionSurface<H, THook extends string = string>(
             }
           : null;
       case 'get_github_pull_request_status':
-        // No host offers WatchGitHubItems through this surface yet.
         return pullRequestStatus
           ? {
               key,
@@ -576,8 +534,6 @@ export function createAgentActionSurface<H, THook extends string = string>(
             }
           : null;
       case 'schedule_wakeup':
-        // A server keeps wakeups scheduled through this surface; desktop
-        // keeps its own injected tool over the same schema.
         return wakeups
           ? {
               key,
@@ -675,13 +631,13 @@ export function createAgentActionSurface<H, THook extends string = string>(
     if (!parsed.success) {
       return invalidAgentActionArguments(
         AGENT_ACTION_TOOL_DISPLAY_NAMES.search_actions,
+        agentActionIssueMessages(parsed.error.issues),
       );
     }
     const input = parsed.data;
     const hidden = new Set(capabilities.searchHiddenActionTypes ?? []);
     const searchable = (type: string): boolean =>
       !hidden.has(type) || input.actionType === type;
-    // A family that offers no action here contributes no category either.
     const offering = families.filter(
       (family) =>
         family.search !== undefined ||
@@ -720,8 +676,6 @@ export function createAgentActionSurface<H, THook extends string = string>(
     rawArgs: unknown,
     call: AgentActionCall<H>,
   ): Promise<AgentActionToolResult> {
-    // A retired type is refused with its replacement before its payload is
-    // validated, so a stale call learns what replaced it.
     const rawType =
       typeof rawArgs === 'object' && rawArgs !== null && 'action' in rawArgs
         ? actionTypeOf(rawArgs.action)
@@ -736,7 +690,11 @@ export function createAgentActionSurface<H, THook extends string = string>(
     if (!parsed.success) {
       return invalidAgentActionArguments(
         AGENT_ACTION_TOOL_DISPLAY_NAMES.dispatch_action,
-        parsed.error.issues.map((issue) => issue.message),
+        parsed.error.issues.flatMap((issue) =>
+          issue.code === 'custom'
+            ? [issue.message]
+            : agentActionIssueMessages([issue]),
+        ),
       );
     }
     const routed = parsed.data.action;
@@ -769,7 +727,11 @@ export function createAgentActionSurface<H, THook extends string = string>(
   ): Promise<AgentActionToolResult> {
     if (!split || !offersSplitAgent(key)) return unavailable(key);
     const parsed = startSplitAgentInputSchema.safeParse(rawArgs);
-    if (!parsed.success) return invalidAgentActionArguments(key);
+    if (!parsed.success)
+      return invalidAgentActionArguments(
+        key,
+        agentActionIssueMessages(parsed.error.issues),
+      );
     return split.start(SPLIT_AGENT_KINDS[key], parsed.data, call);
   }
 
@@ -792,6 +754,7 @@ export function createAgentActionSurface<H, THook extends string = string>(
           if (!parsed.success) {
             return invalidAgentActionArguments(
               AGENT_ACTION_TOOL_DISPLAY_NAMES.search_watchers,
+              agentActionIssueMessages(parsed.error.issues),
             );
           }
           return watchers
@@ -803,9 +766,7 @@ export function createAgentActionSurface<H, THook extends string = string>(
           if (!parsed.success) {
             return invalidAgentActionArguments(
               AGENT_ACTION_TOOL_DISPLAY_NAMES.setup_watchers,
-              parsed.error.issues
-                .filter((issue) => issue.code === 'custom')
-                .map((issue) => issue.message),
+              agentActionIssueMessages(parsed.error.issues),
             );
           }
           return watchers
@@ -817,6 +778,7 @@ export function createAgentActionSurface<H, THook extends string = string>(
           if (!parsed.success) {
             return invalidAgentActionArguments(
               AGENT_ACTION_TOOL_DISPLAY_NAMES.delete_watchers,
+              agentActionIssueMessages(parsed.error.issues),
             );
           }
           return watchers
@@ -840,9 +802,7 @@ export function createAgentActionSurface<H, THook extends string = string>(
           if (!parsed.success) {
             return invalidAgentActionArguments(
               AGENT_ACTION_TOOL_DISPLAY_NAMES.schedule_wakeup,
-              parsed.error.issues.map(
-                (issue) => `${issue.path.join('.')}: ${issue.message}`,
-              ),
+              agentActionIssueMessages(parsed.error.issues),
             );
           }
           return (
@@ -870,14 +830,20 @@ export function createAgentActionSurface<H, THook extends string = string>(
                 },
                 call,
               )
-            : invalidAgentActionArguments(AGENT_ACTION_TOOL_DISPLAY_NAMES[key]);
+            : invalidAgentActionArguments(
+                AGENT_ACTION_TOOL_DISPLAY_NAMES[key],
+                agentActionIssueMessages(parsed.error.issues),
+              );
         }
         case 'save_memory': {
           if (!memory || capabilities.memoryReadOnly) return unavailable(key);
           const parsed = saveMemoryInputSchema.safeParse(rawArgs);
           return parsed.success
             ? memory.save(parsed.data, call)
-            : invalidAgentActionArguments(AGENT_ACTION_TOOL_DISPLAY_NAMES[key]);
+            : invalidAgentActionArguments(
+                AGENT_ACTION_TOOL_DISPLAY_NAMES[key],
+                agentActionIssueMessages(parsed.error.issues),
+              );
         }
         case 'search_memory': {
           if (!memory || capabilities.memoryWriteOnly) return unavailable(key);
@@ -888,7 +854,10 @@ export function createAgentActionSurface<H, THook extends string = string>(
           ).safeParse(rawArgs);
           return parsed.success
             ? memory.search(parsed.data, call)
-            : invalidAgentActionArguments(AGENT_ACTION_TOOL_DISPLAY_NAMES[key]);
+            : invalidAgentActionArguments(
+                AGENT_ACTION_TOOL_DISPLAY_NAMES[key],
+                agentActionIssueMessages(parsed.error.issues),
+              );
         }
         case 'read_memory': {
           if (!memory || capabilities.memoryWriteOnly) return unavailable(key);
@@ -899,7 +868,10 @@ export function createAgentActionSurface<H, THook extends string = string>(
           ).safeParse(rawArgs);
           return parsed.success
             ? memory.read(parsed.data, call)
-            : invalidAgentActionArguments(AGENT_ACTION_TOOL_DISPLAY_NAMES[key]);
+            : invalidAgentActionArguments(
+                AGENT_ACTION_TOOL_DISPLAY_NAMES[key],
+                agentActionIssueMessages(parsed.error.issues),
+              );
         }
         case 'add_ledger_entry':
         case 'search_ledger_entries':

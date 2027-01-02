@@ -23,8 +23,6 @@ interface Slot {
   restored?: boolean;
 }
 
-// Shared by the worker instruction and the Bot poller's live gate. Expiry
-// affects routing alone. A held slot needs an explicit release or settlement.
 export class ProviderUsageAuthority {
   private readonly slots = new Map<Provider, Slot>();
   constructor(
@@ -32,9 +30,30 @@ export class ProviderUsageAuthority {
     private readonly random: () => number = Math.random,
   ) {}
   locked(provider: Provider): boolean {
-    // Until the desktop presents its durable schedule, suppress paid polls.
     const slot = this.slots.get(provider);
     return !slot?.restored || slot.held !== undefined;
+  }
+  limitOf(provider: Provider): {
+    readonly restored: boolean;
+    readonly limit?: {
+      readonly reachedAt: number;
+      readonly resetsAt?: number;
+      readonly account?: string;
+      readonly nextCheckAt?: number;
+    };
+  } {
+    const slot = this.slots.get(provider);
+    const { account, nextCheckAt } = slot?.held ?? {};
+    return {
+      restored: slot?.restored === true,
+      ...(slot?.latch && {
+        limit: {
+          ...slot.latch,
+          ...(account !== undefined && { account }),
+          ...(nextCheckAt !== undefined && { nextCheckAt }),
+        },
+      }),
+    };
   }
   private jitter(): number {
     return 5000 + Math.floor(this.random() * 30000);
@@ -48,7 +67,6 @@ export class ProviderUsageAuthority {
     this.slots.set(provider, slot);
     if (slot.latch?.resetsAt !== undefined && slot.latch.resetsAt <= now)
       slot.latch = undefined;
-    // A lost host cannot strand a probe indefinitely.
     if (slot.check && now - slot.check.startedAt >= 35_000)
       slot.check = undefined;
     const reply: UsageLockReply = { accepted: true, checking: false };

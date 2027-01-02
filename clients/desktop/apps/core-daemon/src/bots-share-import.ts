@@ -1,7 +1,11 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { join } from 'node:path';
+import { isBotProvisionable } from '@canopy/core-runtime/node/bots/registry-store';
 import { flushDirectory } from '@canopy/core-platform/directory-flush';
-import type { PlatformOperatingSystem } from '@canopy/core-runtime';
+import {
+  CanopyOperationError,
+  type PlatformOperatingSystem,
+} from '@canopy/core-runtime';
 import {
   BotRegistryError,
   checkSharedBotDocumentInstallable,
@@ -18,6 +22,7 @@ import {
   type SharedBotImporter,
   type SharedBotPluginsOnComputer,
 } from '@canopy/core-runtime/node/bots';
+import type { LocalBotUpdateReader } from '@canopy/core-runtime/node/bots/shared-updates-module';
 import {
   applyCloudAccountHeader,
   echoes,
@@ -35,6 +40,8 @@ import {
 } from '@canopy/core-runtime/node/pipeline';
 import { publicShareSnapshotApiPath } from '@canopy/protocol';
 import {
+  serializeSharedBotForHash,
+  validateSharedBotDocument,
   SHARED_BOT_READER_VERSION,
   SHARED_BOT_READER_VERSION_HEADER,
 } from '@canopy/protocol/bots';
@@ -45,6 +52,7 @@ import type {
 import {
   canopyJsonObjectSchemaWithin,
   WORKER_PIPELINE_OWNER_SERVED_REVISIONS,
+  WorkerPipelineOwnerRequestSchema,
   type WorkerPipelineHostRequest,
   type WorkerPipelineOwnerResult,
 } from '@canopy/protocol/canopy-core';
@@ -129,12 +137,12 @@ async function readAccountBounded(
   });
   try {
     return await Promise.race([
-      authority.read({ settleMutations }).catch(
-        (): CloudAccountAuthorityRead => ({
+      authority
+        .read({ settleMutations })
+        .catch((): CloudAccountAuthorityRead => ({
           kind: 'unavailable',
           reason: 'unavailable',
-        }),
-      ),
+        })),
       deadline,
     ]);
   } finally {
@@ -225,16 +233,14 @@ function selectedPluginRefs(
 
 const wireRoutineRequestSchema = canopyJsonObjectSchemaWithin(256 * 1024);
 
-/**
- * Serializes a validated routine create request as a plain JSON object
- * for the `owner.bots.shareImport.createRoutine` wire request.
- */
 function toWireRoutineRequest(
   request: object,
 ): ReturnType<typeof wireRoutineRequestSchema.parse> {
   const parsed: unknown = JSON.parse(JSON.stringify(request));
   return wireRoutineRequestSchema.parse(parsed);
 }
+
+type ShareFetcher = typeof globalThis.fetch;
 
 export interface DaemonBotsShareImporterOptions {
   readonly dataRoot: string;
@@ -243,133 +249,65 @@ export interface DaemonBotsShareImporterOptions {
   readonly cloudAccount: Pick<DaemonCloudAccountServices, 'authority'>;
   readonly cloud: DaemonCloudEndpoint | null;
   readonly owner?: Pick<PipelineOwnerChannel, 'broker' | 'ownerSubscribed'>;
-  readonly fetch?: typeof globalThis.fetch;
+  readonly fetch?: ShareFetcher;
   readonly ownerRequestDeadlineMs?: number;
   readonly installPluginsDeadlineMs?: number;
   readonly now?: () => Date;
 }
 
-/**
- * Composes `createSharedBotImporter` in `core-daemon` (CAN-9910) for
- * `core.bots.share.inspectImport` and `core.bots.share.import`:
- * - `core-daemon` is the single writer of `bot-imports-pending.json`, the Bot
- *   registry, Bot instructions and Bot settings/provenance, fenced by
- *   `CloudAccountAuthority.withAccountFence`.
- * - Public and scoped share fetches and best-effort install beacons run under
- *   the daemon's own `CloudAccountAuthority` and `DaemonCloudEndpoint`.
- * - Main-owned plugin/skill resolution & install and Automations routine
- *   writes bridge through `owner.bots.shareImport.*`.
- */
-export function createDaemonBotsShareImporter(
-  options: DaemonBotsShareImporterOptions,
-): SharedBotImporter {
-  const { core, gate, provisionPrimary } = options.botsBundle;
+interface PersonCredential {
+  readonly account: string;
+  readonly accountId: string | null;
+  readonly apiKey: string;
+  readonly credentialGeneration: number;
+}
+
+type ShareCloudOptions = Pick<
+  DaemonBotsShareImporterOptions,
+  'cloudAccount' | 'cloud' | 'fetch'
+>;
+
+function shareTransport(
+  options: ShareCloudOptions,
+  settleMutations: () => boolean,
+  update?: {
+    readonly assertCurrent: () => Promise<void>;
+    readonly beforeSend: (credential: PersonCredential) => void;
+  },
+): {
+  resolvePersonCredential: () => Promise<PersonCredential | null>;
+  currentAccount: () => Promise<string | null>;
+  fetchSharedBot: (source: SharedBotSource) => Promise<FetchedSharedBot>;
+} {
   const { authority } = options.cloudAccount;
   const cloud = options.cloud;
   const fetcher = options.fetch ?? globalThis.fetch;
-  const owner = options.owner;
-  const ownerDeadlineMs =
-    options.ownerRequestDeadlineMs ?? OWNER_REQUEST_DEADLINE_MS;
-  const installPluginsDeadlineMs =
-    options.installPluginsDeadlineMs ?? OWNER_INSTALL_PLUGINS_DEADLINE_MS;
-  let inAccountFenceDepth = 0;
-
-  const syncDirectory = async (directoryPath: string): Promise<void> => {
-    await flushDirectory(directoryPath, { os: options.os });
-  };
-
-  const pendingImports = createFilePendingImportStore({
-    filePath: () => join(options.dataRoot, 'bot-imports-pending.json'),
-    writeAtomically: (filePath, contents) =>
-      writeBotFileAtomically(filePath, contents, {
-        mode: 0o600,
-        durable: true,
-        syncDirectory,
-      }),
-  });
-
-  const raiseOwner = async (
-    request: ShareImportOwnerRequest,
-    deadlineMs: number,
-  ): Promise<WorkerPipelineOwnerResult | null> => {
-    if (
-      !owner ||
-      !owner.ownerSubscribed() ||
-      !owner.broker.servesOwner(
-        request.action,
-        WORKER_PIPELINE_OWNER_SERVED_REVISIONS[request.action],
-      )
-    ) {
-      return null;
-    }
-    const deadline = AbortSignal.timeout(deadlineMs);
-    let settlement: Awaited<
-      ReturnType<PipelineOwnerChannel['broker']['raiseOwner']>
-    >;
-    try {
-      settlement = await owner.broker.raiseOwner(
-        {
-          requestId: randomUUID(),
-          executionId: BOT_OWNER_SCOPE,
-          jobId: '_run',
-          stepId: '_run',
-          childExecutionId: null,
-          attempt: 0,
-          iteration: 0,
-          owner: null,
-          deadlineAt: new Date(Date.now() + deadlineMs).toISOString(),
-          request,
-        },
-        deadline,
-      );
-    } catch (error) {
+  const resolvePersonCredential =
+    async (): Promise<PersonCredential | null> => {
+      if (cloud === null) return null;
+      const read = await readAccountBounded(authority, settleMutations());
+      if (read === null || read.kind !== 'ok') return null;
       if (
-        error instanceof PipelineHostUnavailableError ||
-        !owner.ownerSubscribed() ||
-        deadline.aborted
+        read.record === null ||
+        isCredentialRefused(read) ||
+        isGuestCloudAccount(read.record) ||
+        !hasCloudAccountCredential(read.record)
       ) {
         return null;
       }
-      throw error;
-    }
-    if (settlement.result.status !== 'owner') {
-      const message =
-        settlement.result.status === 'failure' && settlement.result.message
-          ? settlement.result.message
-          : `Desktop owner failed request ${request.action}.`;
-      throw new Error(message);
-    }
-    return settlement.result.value;
-  };
-
-  const resolvePersonCredential = async (): Promise<{
-    readonly account: string;
-    readonly apiKey: string;
-    readonly credentialGeneration: number;
-  } | null> => {
-    if (cloud === null) return null;
-    const read = await readAccountBounded(authority, inAccountFenceDepth === 0);
-    if (read === null || read.kind !== 'ok') return null;
-    if (
-      read.record === null ||
-      isCredentialRefused(read) ||
-      isGuestCloudAccount(read.record) ||
-      !hasCloudAccountCredential(read.record)
-    ) {
-      return null;
-    }
-    const apiKey = read.record.apiKey.trim();
-    if (apiKey.length === 0) return null;
-    return {
-      account: formatPersonAccount(
-        cloud.baseUrl,
-        read.record.accountId,
-        apiKey,
-      ),
-      apiKey: read.record.apiKey,
-      credentialGeneration: read.credentialGeneration,
+      const apiKey = read.record.apiKey.trim();
+      if (apiKey.length === 0) return null;
+      return {
+        account: formatPersonAccount(
+          cloud.baseUrl,
+          read.record.accountId,
+          apiKey,
+        ),
+        accountId: read.record.accountId,
+        apiKey: read.record.apiKey,
+        credentialGeneration: read.credentialGeneration,
+      };
     };
-  };
 
   const currentAccount = async (): Promise<string | null> =>
     (await resolvePersonCredential())?.account ?? null;
@@ -378,6 +316,7 @@ export function createDaemonBotsShareImporter(
     sendAttempt: () => Promise<unknown>,
   ): Promise<unknown> => {
     for (let attempt = 0; ; attempt += 1) {
+      if (update) await update.assertCurrent();
       try {
         return await sendAttempt();
       } catch (error) {
@@ -499,10 +438,7 @@ export function createDaemonBotsShareImporter(
             401,
           );
         }
-        const current = await readAccountBounded(
-          authority,
-          inAccountFenceDepth === 0,
-        );
+        const current = await readAccountBounded(authority, settleMutations());
         if (
           invalidated ||
           current === null ||
@@ -512,7 +448,8 @@ export function createDaemonBotsShareImporter(
           isGuestCloudAccount(current.record) ||
           !hasCloudAccountCredential(current.record) ||
           current.credentialGeneration !== credential.credentialGeneration ||
-          current.record.apiKey !== credential.apiKey
+          current.record.apiKey !== credential.apiKey ||
+          (update && current.record.accountId !== credential.accountId)
         ) {
           throw new DaemonBotImportFetchError(
             'The cloud account changed.',
@@ -530,6 +467,7 @@ export function createDaemonBotsShareImporter(
             401,
           );
         }
+        update?.beforeSend(credential);
         requestProbe = authority.beginProbe();
         try {
           responsePromise = Promise.resolve(
@@ -630,6 +568,7 @@ export function createDaemonBotsShareImporter(
     });
     if (
       !isRecord(body) ||
+      (update && body.id !== source.sharedBotId) ||
       typeof body.contentHash !== 'string' ||
       !('bot' in body)
     ) {
@@ -644,12 +583,198 @@ export function createDaemonBotsShareImporter(
     };
   };
 
-  const fetchSharedBot = (
-    source: SharedBotSource,
-  ): Promise<FetchedSharedBot> =>
+  const fetchSharedBot = (source: SharedBotSource): Promise<FetchedSharedBot> =>
     source.kind === 'public'
       ? fetchPublicShare(source.linkId ?? source.externalId)
       : fetchScopedShare(source);
+
+  return { resolvePersonCredential, currentAccount, fetchSharedBot };
+}
+
+export async function openDaemonBotUpdateReader(
+  options: ShareCloudOptions & {
+    readonly botsBundle: Pick<DaemonBotsCoreBundle, 'core' | 'gate'>;
+  },
+  getAccountEpoch: () => number,
+  liveEnabled: () => boolean,
+): Promise<LocalBotUpdateReader> {
+  const { core, gate } = options.botsBundle;
+  const epoch = getAccountEpoch();
+  const changed = (): CanopyOperationError =>
+    new CanopyOperationError({
+      kind: 'failed_precondition',
+      message: 'The Cloud account changed. Check for updates again.',
+      retry: { kind: 'never' },
+    });
+  const checkGate = (): void => {
+    if (getAccountEpoch() !== epoch) throw changed();
+    if (!gate.isEnabled() || !liveEnabled())
+      throw new BotRegistryError('experiment_off');
+  };
+  const identity = (
+    credential: PersonCredential,
+  ): { key: string; accountKey: string } => {
+    const accountKey = sha256(credential.account);
+    return {
+      key: `${accountKey}:${credential.credentialGeneration}:${epoch}`,
+      accountKey,
+    };
+  };
+  const readIdentity = async (): Promise<ReturnType<typeof identity>> => {
+    const credential = await transport.resolvePersonCredential();
+    if (getAccountEpoch() !== epoch) throw changed();
+    if (!credential)
+      throw new CanopyOperationError({
+        kind: 'failed_precondition',
+        message: 'No Cloud account is available. Log in to check shared Bots.',
+        retry: { kind: 'never' },
+      });
+    checkGate();
+    return identity(credential);
+  };
+  const assertCurrent = async (): Promise<void> => {
+    await gate.refresh();
+    if ((await readIdentity()).key !== key) throw changed();
+  };
+  const transport = shareTransport(options, () => true, {
+    assertCurrent,
+    beforeSend: (credential) => {
+      checkGate();
+      if (identity(credential).key !== key) throw changed();
+    },
+  });
+  const { key, accountKey } = await readIdentity();
+  return {
+    key,
+    assertCurrent,
+    cloud: {
+      currentAccount: () => Promise.resolve(accountKey),
+      cloudStatus: (error) => {
+        const status = fetchFailureStatus(error);
+        return status === 'missing_credential' || status === 401
+          ? 'login'
+          : (status ?? undefined);
+      },
+      fetch: async (source, botId) => {
+        WorkerPipelineOwnerRequestSchema.parse({
+          action: 'owner.bots.share.read',
+          botId,
+          source,
+        });
+        const installed = (await core.settings.read(botId)).installedFrom;
+        if (!installed || !sameSource(installed.source, source))
+          throw new Error('This Bot was not added from that share.');
+        const fetched = await transport.fetchSharedBot(installed.source);
+        await assertCurrent();
+        const checked = validateSharedBotDocument(fetched.document);
+        if (
+          sharedBotCloudId(fetched.source) !== sharedBotCloudId(source) ||
+          !checked.ok ||
+          sha256(serializeSharedBotForHash(checked.document)) !==
+            fetched.contentHash
+        )
+          throw new Error('The shared Bot does not match its version.');
+        return {
+          contentHash: fetched.contentHash,
+          reader: fetched.reader === null ? null : sha256(fetched.reader),
+        };
+      },
+    },
+  };
+}
+
+function sameSource(a: SharedBotSource, b: SharedBotSource): boolean {
+  return a.kind === 'shared'
+    ? b.kind === 'shared' && a.sharedBotId === b.sharedBotId
+    : b.kind === 'public' &&
+        a.externalId === b.externalId &&
+        a.linkId === b.linkId;
+}
+
+export function createDaemonBotsShareImporter(
+  options: DaemonBotsShareImporterOptions,
+): SharedBotImporter {
+  const { core, gate, provisionPrimary } = options.botsBundle;
+  const { authority } = options.cloudAccount;
+  const cloud = options.cloud;
+  const owner = options.owner;
+  const ownerDeadlineMs =
+    options.ownerRequestDeadlineMs ?? OWNER_REQUEST_DEADLINE_MS;
+  const installPluginsDeadlineMs =
+    options.installPluginsDeadlineMs ?? OWNER_INSTALL_PLUGINS_DEADLINE_MS;
+  let inAccountFenceDepth = 0;
+
+  const syncDirectory = async (directoryPath: string): Promise<void> => {
+    await flushDirectory(directoryPath, { os: options.os });
+  };
+
+  const pendingImports = createFilePendingImportStore({
+    filePath: () => join(options.dataRoot, 'bot-imports-pending.json'),
+    writeAtomically: (filePath, contents) =>
+      writeBotFileAtomically(filePath, contents, {
+        mode: 0o600,
+        durable: true,
+        syncDirectory,
+      }),
+  });
+
+  const raiseOwner = async (
+    request: ShareImportOwnerRequest,
+    deadlineMs: number,
+  ): Promise<WorkerPipelineOwnerResult | null> => {
+    if (
+      !owner ||
+      !owner.ownerSubscribed() ||
+      !owner.broker.servesOwner(
+        request.action,
+        WORKER_PIPELINE_OWNER_SERVED_REVISIONS[request.action],
+      )
+    ) {
+      return null;
+    }
+    const deadline = AbortSignal.timeout(deadlineMs);
+    let settlement: Awaited<
+      ReturnType<PipelineOwnerChannel['broker']['raiseOwner']>
+    >;
+    try {
+      settlement = await owner.broker.raiseOwner(
+        {
+          requestId: randomUUID(),
+          executionId: BOT_OWNER_SCOPE,
+          jobId: '_run',
+          stepId: '_run',
+          childExecutionId: null,
+          attempt: 0,
+          iteration: 0,
+          owner: null,
+          deadlineAt: new Date(Date.now() + deadlineMs).toISOString(),
+          request,
+        },
+        deadline,
+      );
+    } catch (error) {
+      if (
+        error instanceof PipelineHostUnavailableError ||
+        !owner.ownerSubscribed() ||
+        deadline.aborted
+      ) {
+        return null;
+      }
+      throw error;
+    }
+    if (settlement.result.status !== 'owner') {
+      const message =
+        settlement.result.status === 'failure' && settlement.result.message
+          ? settlement.result.message
+          : `Desktop owner failed request ${request.action}.`;
+      throw new Error(message);
+    }
+    return settlement.result.value;
+  };
+
+  const fetcher = options.fetch ?? globalThis.fetch;
+  const { resolvePersonCredential, currentAccount, fetchSharedBot } =
+    shareTransport(options, () => inAccountFenceDepth === 0);
 
   const botResumable = async (botId: BotId): Promise<boolean> =>
     (await core.visibility.readVisibleBots()).some(
@@ -742,13 +867,7 @@ export function createDaemonBotsShareImporter(
       return { ok: false, reason: 'offline' };
     }
     try {
-      const tombstoned = core.store
-        .snapshot()
-        .some(
-          (stored) =>
-            stored.botId === record.botId && stored.deletedAt !== null,
-        );
-      if (!tombstoned) {
+      if (isBotProvisionable(core.store, record.botId)) {
         await core.home.scaffoldNewCustomBotHome(record.botId);
         if (provisionPrimary) {
           await provisionPrimary(record, new AbortController().signal);
@@ -791,9 +910,7 @@ export function createDaemonBotsShareImporter(
         },
       );
       void response.body?.cancel().catch(() => undefined);
-    } catch {
-      // Best-effort install beacon.
-    }
+    } catch {}
   };
 
   const resolvePlugins = async (

@@ -1,10 +1,12 @@
 import { rename } from 'node:fs/promises';
 import { join } from 'node:path';
+import { reportMainAppError } from '@canopy/desktop-instrumentation/node';
 import {
   WorkflowWebhookAuthority,
   WorkflowWebhookStore,
   isWorkflowWebhookComputerCall,
   serveWorkflowWebhookCall,
+  type WorkflowWebhookBrowserUse,
   type WorkflowWebhookExecutionSnapshot,
   type WorkflowWebhookHostPorts,
   type WorkflowWebhookWorkflowSource,
@@ -19,6 +21,11 @@ import {
   damagedCopyPath,
   pruneDamagedCopies,
 } from '@canopy/execution-engine/node/lib/damaged-copies';
+import { BROWSER_ACTIONS_USES } from '@canopy/execution-engine/pipelines/host-browser-actions';
+import {
+  PIPELINE_HOST_FAILURE_REASON_OUTPUT,
+  type PipelineHostFailureReason,
+} from '@canopy/execution-engine/pipelines/host-actions';
 import type { PipelineAutomationAction } from '@canopy/desktop-shared/lib/automation-pipeline-target';
 import type { SidebarItem } from '@canopy/desktop-shared/types';
 import { isReservedProjectId } from '@canopy/protocol/chat-targets';
@@ -31,28 +38,11 @@ import {
   type WorkflowWebhookWorkflowRef,
 } from '@canopy/protocol/workflow-webhooks';
 import { writeFileAtomically } from '../lib/atomic-file';
+import { findFailedRun } from '../pipelines/failed-run';
 import { isExecutionRunningAnywhere } from '../pipelines/pipeline-execution-registry';
 import { logMainProcessWarn } from '../lib/main-process-logging';
 import { getDataDir, getWorkflowWebhookBindingsPath } from '../lib/paths';
 
-/**
- * The computer's workflow webhook binding authority, composed in Electron
- * main over the existing services (CAN personal webhook workflows):
- *
- * - definitions: the person's saved library workflows (including reviewed
- *   installed copies) and each code project's repository workflow files,
- *   read the way a run reads them;
- * - destinations: the sidebar's projects and their tasks;
- * - start: the automations service's Manual (`dispatch`) start, which
- *   resolves the target, authorizes the definition and starts it through
- *   `startPipelineExecutionFromMain`, under the authority's execution ID;
- * - executions: the persisted execution state.
- *
- * Nothing here loads until a `webhook-workflow` session makes its first
- * call, so startup pays nothing for it.
- */
-
-/** The flag that offers workflow webhooks to this computer's account. */
 export const WORKFLOW_WEBHOOKS_FLAG_KEY = 'canopy-desktop-webhook-workflows';
 
 const PROJECT_DISCOVERY_LIMITS = {
@@ -62,7 +52,6 @@ const PROJECT_DISCOVERY_LIMITS = {
   maxSerializedBytes: 4 * 1024 * 1024,
 } as const;
 
-/** The automation action a binding's run is, in the automations service's terms. */
 export function workflowWebhookAction(
   workflow: WorkflowWebhookWorkflowRef,
   destination: WorkflowWebhookDestination,
@@ -95,7 +84,6 @@ export function workflowWebhookAction(
   };
 }
 
-/** The authority's pause reasons from an execution's own records. */
 export function workflowWebhookPauseReasons(
   state: Pick<ExecutionState, 'status_reasons' | 'pending_pauses'>,
 ): WorkflowWebhookPauseReason[] {
@@ -113,7 +101,6 @@ export function workflowWebhookPauseReasons(
   return [...reasons];
 }
 
-/** A persisted execution as the authority reads it. */
 export function workflowWebhookExecutionSnapshot(
   state: ExecutionState,
   revision: number,
@@ -141,11 +128,45 @@ export function workflowWebhookExecutionSnapshot(
   };
 }
 
-/**
- * The `mtimeNs` of an execution state revision, in milliseconds. A revision
- * it can't read throws, so the read counts as unreadable rather than as an
- * older answer.
- */
+const NEEDS_SIGN_IN: PipelineHostFailureReason = 'needs_sign_in';
+
+function browserStepNeedsSignIn(state: ExecutionState): boolean {
+  if (state.status !== 'failure') return false;
+  return Object.entries(state.jobs).some(
+    ([jobId, job]) =>
+      (job.conclusion ?? job.status) === 'failure' &&
+      Object.entries(job.steps).some(
+        ([stepId, step]) =>
+          step.status === 'failure' &&
+          (step.conclusion ?? 'failure') === 'failure' &&
+          step.outputs[PIPELINE_HOST_FAILURE_REASON_OUTPUT] === NEEDS_SIGN_IN &&
+          state.job_definitions[jobId]?.steps.find(({ id }) => id === stepId)
+            ?.uses === BROWSER_ACTIONS_USES,
+      ),
+  );
+}
+
+async function workflowWebhookNeedsSignIn(
+  state: ExecutionState,
+  load: (executionId: string) => Promise<ExecutionState | null>,
+): Promise<boolean> {
+  return (
+    (await findFailedRun(state, load, browserStepNeedsSignIn)) !== undefined
+  );
+}
+
+async function browserUseOf(
+  pipelineId: string,
+  pipeline: Pipeline,
+): Promise<WorkflowWebhookBrowserUse | null> {
+  const [{ workflowBrowserUse }, { calledUserPipelineIdsIn }] =
+    await Promise.all([
+      import('../pipelines/pipeline-browser-step-approval'),
+      import('../automations/workflow-schedules'),
+    ]);
+  return workflowBrowserUse(pipeline, pipelineId, calledUserPipelineIdsIn);
+}
+
 function revisionMilliseconds(revision: string): number {
   const mtimeNs = revision.split(':')[2];
   if (mtimeNs === undefined || !/^\d+$/.test(mtimeNs))
@@ -261,7 +282,6 @@ async function sidebarItems(): Promise<readonly SidebarItem[]> {
   return (await readAllSidebarItems()).items;
 }
 
-/** The host ports over this computer's services. */
 export function createDesktopWorkflowWebhookPorts(
   available: () => boolean,
 ): WorkflowWebhookHostPorts {
@@ -282,6 +302,8 @@ export function createDesktopWorkflowWebhookPorts(
         workflowWebhookAction(workflow, destination),
       );
     },
+    browserUse: (workflow, pipeline) =>
+      browserUseOf(workflow.pipelineId, pipeline),
     listProjects: async () => destinations(await sidebarItems()),
     start: async (request) => {
       const { getAutomationsService } = await import('../automations/service');
@@ -301,22 +323,34 @@ export function createDesktopWorkflowWebhookPorts(
         },
       });
     },
-    // Null only when the state file doesn't exist; a read that fails now
-    // throws, so the authority never takes a live run for a gone one.
     readExecution: async (executionId) => {
       const loaded = await loadExecutionStateRevision(
         executionId,
         executionsDir(),
       );
-      return loaded === null
-        ? null
-        : workflowWebhookExecutionSnapshot(
-            loaded.state,
-            revisionMilliseconds(loaded.revision),
-          );
+      if (loaded === null) return null;
+      const needsSignIn = await workflowWebhookNeedsSignIn(
+        loaded.state,
+        async (id) => {
+          try {
+            const child = await loadExecutionStateRevision(id, executionsDir());
+            return child?.state ?? null;
+          } catch (error) {
+            reportMainAppError(error, {
+              source: 'workflow_webhook_child_run_read',
+            });
+            return null;
+          }
+        },
+      );
+      return {
+        ...workflowWebhookExecutionSnapshot(
+          loaded.state,
+          revisionMilliseconds(loaded.revision),
+        ),
+        ...(needsSignIn ? { failureReason: 'needs_sign_in' as const } : {}),
+      };
     },
-    // An exported value the secret scrubber would change is refused rather
-    // than sent to the caller (plan §5).
     isUnsafeOutput: (value) => redactSecrets(value) !== value,
     isExecutionLive: (executionId) => isExecutionRunningAnywhere(executionId),
   };
@@ -357,27 +391,32 @@ function desktopAuthority(): WorkflowWebhookAuthority {
   return authority;
 }
 
-/** Reads the flag; set on the first call, before the authority exists. */
 let flagReader: (() => boolean) | null = null;
 
 function workflowWebhooksAvailable(): boolean {
   return flagReader?.() ?? false;
 }
 
-/**
- * Serves one `workflow-webhooks:*` call for a verified `webhook-workflow`
- * session. The host session calls this only for that session's profile.
- */
+async function readyAuthority(): Promise<WorkflowWebhookAuthority> {
+  if (flagReader === null) {
+    const { getFeatureFlagService } = await import('../feature-flags/service');
+    flagReader = (): boolean =>
+      getFeatureFlagService().isEnabled(WORKFLOW_WEBHOOKS_FLAG_KEY);
+  }
+  return desktopAuthority();
+}
+
 export async function serveDesktopWorkflowWebhookCall(
   channel: string,
   argument: unknown,
 ): Promise<unknown> {
   if (!isWorkflowWebhookComputerCall(channel))
     throw new Error(`Unknown workflow webhook call: ${channel}`);
-  if (flagReader === null) {
-    const { getFeatureFlagService } = await import('../feature-flags/service');
-    flagReader = (): boolean =>
-      getFeatureFlagService().isEnabled(WORKFLOW_WEBHOOKS_FLAG_KEY);
-  }
-  return serveWorkflowWebhookCall(desktopAuthority(), channel, argument);
+  return serveWorkflowWebhookCall(await readyAuthority(), channel, argument);
+}
+
+export async function reviewedWebhookBrowserUse(
+  executionId: string,
+): ReturnType<WorkflowWebhookAuthority['reviewedBrowserUse']> {
+  return (await readyAuthority()).reviewedBrowserUse(executionId);
 }

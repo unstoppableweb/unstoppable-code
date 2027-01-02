@@ -10,7 +10,7 @@
     "./*": "./src/*"
   },
   "dependencies": {
-    "@agentclientprotocol/sdk": "1.4.0",
+    "@agentclientprotocol/sdk": "2.15.0",
     "@canopy/agent-actions": "workspace:*",
     "@canopy/agent-transcript": "workspace:*",
     "@canopy/copilot-recipient": "workspace:*",
@@ -20,9 +20,9 @@
     "@canopy/plugin-interop": "workspace:*",
     "@canopy/protocol": "workspace:*",
     "@modelcontextprotocol/sdk": "1.32.2",
-    "js-yaml": "^4.1.1",
-    "ws": "^8.20.0",
-    "zod": "4.3.6"
+    "js-yaml": "^4.3.3",
+    "ws": "^8.23.4",
+    "zod": "4.6.7"
   },
   "devDependencies": {
     "@types/ws": "^8.18.1"

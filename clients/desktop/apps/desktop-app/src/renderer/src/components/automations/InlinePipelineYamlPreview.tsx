@@ -4,11 +4,9 @@ import { CodeBlock } from '@canopy/ui-shared/components';
 interface InlinePipelineYamlPreviewProps {
   rawPipeline: string;
   testId: string;
-  /** The taller cap, for a modal whose main content is the YAML. */
   tall?: boolean;
 }
 
-/** Shared read-only YAML treatment for automation install and review flows. */
 export function InlinePipelineYamlPreview({
   rawPipeline,
   testId,

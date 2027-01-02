@@ -9,6 +9,7 @@ export interface ShutdownReport {
   reason: string;
   phases: Array<{
     id: number;
+    name: string;
     status: 'completed' | 'timed_out' | 'failed';
     elapsedMs: number;
     error?: string;
@@ -17,10 +18,8 @@ export interface ShutdownReport {
 
 type PhaseReport = ShutdownReport['phases'][number];
 
-// Larger setTimeout delays overflow and fire after 1ms.
 const MAX_TIMER_DELAY_MS = 2_147_483_647;
 
-// Formatting a hostile throw value must not abort the remaining phases.
 const describeError = (error: unknown): string => {
   try {
     return String(error instanceof Error ? error.message : error);
@@ -34,8 +33,6 @@ export function createShutdownSequence(options: {
   now?: () => number;
 }): { run(reason: string): Promise<ShutdownReport> } {
   const { now = Date.now } = options;
-  // Frozen snapshots are also the hook receiver, so later caller mutations
-  // cannot bypass validation or alter a run, even through `this`.
   const phases: readonly ShutdownPhase[] = options.phases.map((phase) => {
     let run: ShutdownPhase['run'] = () => undefined;
     const snapshot: ShutdownPhase = Object.freeze({
@@ -78,7 +75,6 @@ export function createShutdownSequence(options: {
       };
       schedule(phase.deadlineMs);
     });
-    // Handlers on both branches keep a late failure from going unhandled.
     const outcome = Promise.resolve()
       .then(() => phase.run(controller.signal))
       .then(
@@ -90,7 +86,12 @@ export function createShutdownSequence(options: {
       );
     const result = await Promise.race([outcome, timeout]);
     clearTimeout(timer);
-    return { id: phase.id, elapsedMs: now() - startedAt, ...result };
+    return {
+      id: phase.id,
+      name: phase.name,
+      elapsedMs: now() - startedAt,
+      ...result,
+    };
   };
 
   let pending: Promise<ShutdownReport> | undefined;

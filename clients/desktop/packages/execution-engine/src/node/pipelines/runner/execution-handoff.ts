@@ -44,79 +44,34 @@ import {
   type ArchiveFormat,
 } from './archive';
 
-/*
- * One run's handoff between cloud runner incarnations (CAN-6376, cloud
- * pipelines CP-74). A runner's data root is lost with its sandbox, so once a
- * checkpoint paused a run, its owner exports it
- * (`worker.pipeline.execution.handoff.export`) and, on the next incarnation,
- * imports it (`worker.pipeline.execution.handoff.import`) before it sends
- * the run's portable start again. The archive holds:
- *
- * - `executions/`: the run as `exportExecutionHandoff` lays it out
- *   (CAN-6198), `<id>.json`, a pending `<id>.cancel` and `<id>/`, whose
- *   host-step journals, step logs and outputs make a replay safe.
- * - `providers/claude/projects/<project>/`: each Claude Code session the
- *   run's state names, `<session>.jsonl` and its `<session>/` folder, from
- *   the Claude configuration folder the runner's steps use.
- * - `providers/codex/sessions/`: each Codex rollout the run's state names,
- *   `**\/rollout-*-<session>.jsonl`, from the runner's Codex home.
- * - `temp/`: the run's own folder under the host's run temporary root
- *   (`<tmp>/canopy-exec/<id>/`), where steps keep files their outputs name,
- *   such as an agent step's `text_response_file`, so a step after the resume
- *   still reads them.
- *
- * Only the sessions the run recorded move, so a chat sharing a worktree
- * sandbox keeps its own to itself, and an import writes nothing in either
- * store but session files. State paths are absolute: every incarnation of
- * a delegation uses the same data root and checkout paths, and Claude Code
- * finds a session under the project its checkout path names.
- */
-
-/** Where the runner's provider CLIs keep their sessions (CAN-6376). */
 export interface PipelineRunnerProviderStores {
-  /** The Claude Code configuration folder: `CLAUDE_CONFIG_DIR`, or `~/.claude`. */
   readonly claude: string;
-  /** The Codex home: `CODEX_HOME`, or `~/.codex`. */
   readonly codex: string;
 }
 
-/** Where one runner keeps what its runs leave outside its data root. */
 export interface PipelineRunnerHandoffStoreOptions {
-  /** The provider stores whose sessions a run's state names. */
   readonly providers?: PipelineRunnerProviderStores;
-  /**
-   * The pipeline host's run temporary root (`<tmp>/canopy-exec`), where each
-   * run keeps files under its own id that its step outputs name.
-   */
   readonly runTempRoot?: string;
 }
 
-/** What an import asks of the runner while it restores. */
 export interface PipelineRunnerHandoffImportContext {
-  /** Whether the incarnation still holds its delegation lease. */
   readonly leaseHeld?: () => boolean;
 }
 
-/** Where a runner keeps its runs: the pipeline host's executions folder. */
 export const PIPELINE_RUNNER_EXECUTIONS_DIR = 'pipeline-executions';
 
-/** Where a runner packs and unpacks handoffs, beside its store. */
 const HANDOFFS_DIR = 'pipeline-handoffs';
 
 const EXECUTIONS = 'executions';
 const TEMP = 'temp';
-/** Each child execution's own temporary folder, by its id (CAN-6868). */
 const CHILD_TEMP = 'child-temp';
 
-/** The most executions one handoff carries: the run and every child it ran (CAN-6868). */
 const HANDOFF_EXECUTIONS_MAX = 256;
 
-/** An execution id a handoff takes as a path segment: what the executor mints. */
 const EXECUTION_ID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/;
 const CLAUDE_PROJECTS = ['providers', 'claude', 'projects'] as const;
 const CODEX_SESSIONS = ['providers', 'codex', 'sessions'] as const;
 
-/** The most rollout files an export reads to find a run's Codex sessions. */
 const CODEX_ROLLOUTS_SCANNED_MAX = 50_000;
 
 const HANDOFF_ARCHIVE: ArchiveFormat = {
@@ -138,10 +93,6 @@ const HANDOFF_ARCHIVE: ArchiveFormat = {
   },
 };
 
-/**
- * A session id as both CLIs mint them, a UUID: nothing that could name a
- * path or a provider store's own folder, such as a Claude project's `memory`.
- */
 const SESSION_ID =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -151,14 +102,6 @@ function record(value: unknown): Readonly<Record<string, unknown>> | null {
     : null;
 }
 
-/**
- * The provider sessions a run's state names: each step's `session_id`
- * output, which a later `agent-resume` step continues, and each paused
- * agent step's recovery checkpoint, which its resume continues. Steps at
- * any depth count, matrix variants and composite children included. A
- * Claude step's result records no harness, so each id is looked for in
- * both stores, and only a session file of that id moves.
- */
 export function pipelineRunnerProviderSessions(state: unknown): string[] {
   const found = new Set<string>();
   const add = (sessionId: unknown): void => {
@@ -181,12 +124,6 @@ export function pipelineRunnerProviderSessions(state: unknown): string[] {
   return [...found];
 }
 
-/**
- * The child executions a run's state names: each `run-pipeline` step's
- * `child_execution_id`, at any depth, which a same-target child ran in the
- * run's own host under (CAN-6868). A resume of the run resumes them from
- * their own stored state, so they move with it.
- */
 export function pipelineRunnerChildExecutions(state: unknown): string[] {
   const found = new Set<string>();
   const visit = (value: unknown, depth: number): void => {
@@ -230,7 +167,6 @@ async function names(folder: string): Promise<string[]> {
   }
 }
 
-/** Copies a file or folder, keeping anything already at `to`. */
 async function copyKeeping(from: string, to: string): Promise<void> {
   await mkdir(path.dirname(to), { recursive: true });
   await cp(from, to, {
@@ -241,12 +177,6 @@ async function copyKeeping(from: string, to: string): Promise<void> {
   });
 }
 
-/**
- * Copies each regular file under `from` that is not yet under `to`, keeping
- * every file already there. Each file it makes goes into `made` as soon as
- * it exists, so a copy that fails partway leaves the caller a full list to
- * remove. A missing `from` copies nothing.
- */
 async function copyNewFiles(
   from: string,
   to: string,
@@ -270,8 +200,6 @@ async function copyNewFiles(
             fsConstants.COPYFILE_EXCL,
           );
         } catch (error) {
-          // A copy that failed partway may have left the file; one that
-          // found a file already there leaves that file alone.
           if (errorCode(error) !== 'EEXIST') made.push(target);
           throw error;
         }
@@ -282,7 +210,6 @@ async function copyNewFiles(
   await walk('');
 }
 
-/** Copies each Claude session's transcript and folder into `into`, by project. */
 async function exportClaudeSessions(
   configDir: string,
   sessionIds: readonly string[],
@@ -300,7 +227,6 @@ async function exportClaudeSessions(
   }
 }
 
-/** Copies each Codex session's rollouts into `into`, by their path under `sessions/`. */
 async function exportCodexSessions(
   codexHome: string,
   sessionIds: readonly string[],
@@ -332,18 +258,11 @@ async function exportCodexSessions(
   await walk('');
 }
 
-/** What a handoff holds: the run and the children its states name, and their sessions. */
 interface HandoffTree {
-  /** The run first, then each child whose state the archive holds. */
   readonly executions: readonly string[];
   readonly sessions: ReadonlySet<string>;
 }
 
-/**
- * The run among `entries` and the child executions its state names, then
- * theirs, each only where the archive holds its state; null when it holds
- * no state of the run, or one that doesn't parse.
- */
 function handoffTreeOf(
   entries: readonly ArchiveEntry[],
   executionId: string,
@@ -379,14 +298,6 @@ function handoffTreeOf(
   return { executions, sessions };
 }
 
-/**
- * Whether every entry is the named run or one of the sessions its state
- * names, as an export lays them out: the run's own store entries under
- * `executions/`, a Claude project's `<session>.jsonl` and `<session>/`, and
- * a Codex `rollout-*-<session>.jsonl`. An archive with anything else, such
- * as a Claude project's memory or settings, is not a handoff: an import
- * writes nothing into a provider store but a session the run recorded.
- */
 function isHandoffOf(
   entries: readonly ArchiveEntry[],
   executionId: string,
@@ -407,7 +318,6 @@ function isHandoffOf(
     path.join(...CLAUDE_PROJECTS),
     path.join(...CODEX_SESSIONS),
   ]);
-  // The segments below `prefix`, or null for a path outside it.
   const under = (
     prefix: readonly string[],
     segments: readonly string[],
@@ -422,7 +332,6 @@ function isHandoffOf(
     if (entry.type === 'dir' && folders.has(entry.path)) continue;
     const segments = entry.path.split(path.sep);
     const [top, first, ...rest] = segments;
-    // The run's temporary folder: whatever its steps left there.
     if (top === TEMP) continue;
     if (top === EXECUTIONS && first !== undefined) {
       if (rest.length === 0 && own.has(first)) {
@@ -432,7 +341,6 @@ function isHandoffOf(
       if (carried.has(first)) continue;
       return false;
     }
-    // A child's temporary folder: whatever its steps left there (CAN-6868).
     if (
       top === CHILD_TEMP &&
       first !== undefined &&
@@ -443,7 +351,6 @@ function isHandoffOf(
     const claude = under(CLAUDE_PROJECTS, segments);
     if (claude !== null) {
       const [, member] = claude;
-      // A project folder, or one of the run's sessions in it.
       if (member === undefined) {
         if (entry.type === 'dir') continue;
         return false;
@@ -495,25 +402,14 @@ function sameArchive(
   return a.sha256 === b.sha256 && a.byteSize === b.byteSize;
 }
 
-/**
- * The runs one runner hands off: what its exports packed and its imports
- * restored. The host module refuses either call while the run is pending
- * or running, an export of a run the runner does not hold, and an import
- * once the lease ended.
- */
 export class PipelineRunnerHandoffStore implements PipelineRunnerHandoffPort {
   readonly #dataRoot: string;
   readonly #providers: PipelineRunnerProviderStores | undefined;
   readonly #runTempRoot: string | undefined;
-  /** Imports still receiving chunks or restoring, by execution. */
   readonly #staging = new Map<string, Staging>();
-  /** Executions a start or control launched on this incarnation. */
   readonly #launched = new Set<string>();
-  /** Executions whose import is checking and restoring its last chunk. */
   readonly #finishing = new Set<string>();
-  /** The archive each execution's last import completed with. */
   readonly #imported = new Map<string, WorkerPipelineHandoffArchive>();
-  /** The last snapshot each execution's export packed, until the next. */
   readonly #snapshots = new Map<string, Snapshot>();
 
   constructor(
@@ -525,21 +421,10 @@ export class PipelineRunnerHandoffStore implements PipelineRunnerHandoffPort {
     this.#runTempRoot = options.runTempRoot;
   }
 
-  /**
-   * Whether an import of the run is unfinished: a start of it meanwhile
-   * would run it again from its first step, and the restore would then keep
-   * that run instead of the one handed off.
-   */
   restoring(executionId: string): boolean {
     return this.#staging.has(executionId) || this.#finishing.has(executionId);
   }
 
-  /**
-   * Records that this incarnation launched the run, as a start or a control
-   * resolves it: its store may hold the launched run before it reports, so
-   * an import of it from then on is refused rather than reported restored
-   * over a run that started here.
-   */
   noteLaunch(executionId: string): void {
     this.#launched.add(executionId);
   }
@@ -548,7 +433,6 @@ export class PipelineRunnerHandoffStore implements PipelineRunnerHandoffPort {
     return path.join(this.#dataRoot, PIPELINE_RUNNER_EXECUTIONS_DIR);
   }
 
-  /** A new folder beside the store, removed by `work` when it ends. */
   async #scratch<T>(work: (folder: string) => Promise<T>): Promise<T> {
     const folder = path.join(this.#dataRoot, HANDOFFS_DIR, randomUUID());
     await mkdir(folder, { recursive: true, mode: 0o700 });
@@ -593,18 +477,12 @@ export class PipelineRunnerHandoffStore implements PipelineRunnerHandoffPort {
     };
   }
 
-  /** The run's own folder under the host's run temporary root, if known. */
   #runTempDir(executionId: string): string | null {
     return this.#runTempRoot === undefined
       ? null
       : path.join(this.#runTempRoot, executionId);
   }
 
-  /**
-   * The run, its temporary folder and its sessions, laid out in `folder` and
-   * packed, with every child execution it ran in this host and theirs
-   * (CAN-6868).
-   */
   async #pack(executionId: string, folder: string): Promise<Buffer> {
     const executions = path.join(folder, EXECUTIONS);
     try {
@@ -636,7 +514,6 @@ export class PipelineRunnerHandoffStore implements PipelineRunnerHandoffPort {
       try {
         await exportExecutionHandoff(this.#executionsDir, childId, executions);
       } catch (error) {
-        // A child the step named before its executor stored it has nothing to move.
         if (errorCode(error) === 'ENOENT') continue;
         throw error;
       }
@@ -670,13 +547,10 @@ export class PipelineRunnerHandoffStore implements PipelineRunnerHandoffPort {
     context: PipelineRunnerHandoffImportContext = {},
   ): Promise<WorkerPipelineExecutionHandoffImportResult> {
     const { executionId, archive, offset } = params;
-    // One import of a run at a time: nothing replaces an import's staging
-    // while it restores, so an older import never lands over a newer one.
     if (this.#finishing.has(executionId) || this.#launched.has(executionId))
       throw pipelineHandoffBusyError();
     const chunk = decodeChunk(params.chunk);
     const imported = this.#imported.get(executionId);
-    // The last chunk sent again after it completed the import.
     if (
       imported &&
       sameArchive(imported, archive) &&
@@ -693,7 +567,6 @@ export class PipelineRunnerHandoffStore implements PipelineRunnerHandoffPort {
       throw pipelineHandoffRefusedError(
         "This workflow run's handoff must be restored from its first chunk.",
       );
-    // A chunk sent again after its reply was lost.
     if (
       offset + chunk.byteLength <= staging.received &&
       offset < staging.received
@@ -720,7 +593,6 @@ export class PipelineRunnerHandoffStore implements PipelineRunnerHandoffPort {
         throw pipelineHandoffRefusedError(
           "This workflow run's handoff does not match its digest.",
         );
-      // A start may have launched the run while its chunks arrived.
       if (this.#launched.has(executionId)) throw pipelineHandoffBusyError();
       const entries = parseArchive(bytes, HANDOFF_ARCHIVE);
       if (!isHandoffOf(entries, executionId))
@@ -739,14 +611,6 @@ export class PipelineRunnerHandoffStore implements PipelineRunnerHandoffPort {
     return { received: archive.byteSize, complete: true };
   }
 
-  /**
-   * Unpacks `entries` into `folder`, then restores the run and its sessions,
-   * each only while the lease holds: this process writes outside the host's
-   * lease fence, so it asks the supervisor before the run's temporary folder
-   * and directory, after them, as the state is installed, and after each
-   * provider store. A lease that ended meanwhile undoes what this restore
-   * installed, so the import never reports a run it did not keep.
-   */
   async #restore(
     executionId: string,
     entries: readonly ArchiveEntry[],
@@ -756,7 +620,6 @@ export class PipelineRunnerHandoffStore implements PipelineRunnerHandoffPort {
     const ended = (): boolean => leaseHeld?.() === false;
     const lapsed = (): Error =>
       pipelineHandoffRefusedError("This runner's lease has ended.");
-    // What this restore made, which a refused restore removes again.
     const made: string[] = [];
     try {
       await unpackArchive(entries, folder);
@@ -765,11 +628,8 @@ export class PipelineRunnerHandoffStore implements PipelineRunnerHandoffPort {
       if (runTemp !== null && (await kindOf(temp)) === 'dir') {
         if (ended()) throw lapsed();
         if ((await kindOf(runTemp)) === null) made.push(runTemp);
-        // Files the run's step outputs name, at the paths they name.
         await copyKeeping(temp, runTemp);
       }
-      // The run's children first, so its state is present only once theirs
-      // are: its resume resumes them from their own (CAN-6868).
       const tree = handoffTreeOf(entries, executionId);
       const children = tree?.executions.slice(1) ?? [];
       for (const childId of children) {
@@ -781,7 +641,6 @@ export class PipelineRunnerHandoffStore implements PipelineRunnerHandoffPort {
           await copyKeeping(carriedTemp, childTemp);
         }
       }
-      // The store keeps a run it already holds, directory and all.
       for (const id of [...children.reverse(), executionId]) {
         const restored = await restoreExecutionHandoff(
           path.join(folder, EXECUTIONS),
@@ -796,7 +655,6 @@ export class PipelineRunnerHandoffStore implements PipelineRunnerHandoffPort {
       }
       const providers = this.#providers;
       if (providers) {
-        // Sessions land beside what the stores hold; nothing there is replaced.
         for (const [from, to] of [
           [CLAUDE_PROJECTS, path.join(providers.claude, 'projects')],
           [CODEX_SESSIONS, path.join(providers.codex, 'sessions')],

@@ -6,28 +6,6 @@ import { diffWorkCounters, evaluateMainWithRetry } from './monitor.mjs';
 import { seededWorktreeId } from './seeded-worktree-ids.mjs';
 import { percentile } from './statistics.mjs';
 
-/*
- * CAN-5532 (B6) W5 store scenarios. Each launch runs under one W5 store arm
- * (`--w5-store`, `w5-store-arms.mjs`); the arms compare by these timings and
- * by main's `w5` work counters, taken per task here and over the measured
- * window by the monitor.
- *
- * Fixture: `w5StoreWorkspaces` workspaces whose ids match the capture's id
- * rule, the first with `w5StoreLargeWorkspaceWorktrees` rows and each other
- * with one, plus the default Chats workspace. Every row is settled, so
- * neither startup nor a reload writes: current-version chat badges (no
- * launch backfill) and the PR status the poller derives for a repository
- * without a GitHub remote (an equivalent observation writes nothing).
- *
- * `scenarios.mjs` passes its shared helpers to `w5StoreScenarios`, so this
- * module never imports it back.
- */
-
-/**
- * The W5 store scenario steps over `helpers`: `FatalWaitError`,
- * `readWorktreeSetupStatus`, `recordTask`, `seedWorkspace`,
- * `sidebarWorktreeRow`, `startupJourneyMilestones` and `waitUntil`.
- */
 export function w5StoreScenarios(helpers) {
   return {
     prepare: (userDataDir, config) =>
@@ -42,13 +20,7 @@ export function w5StoreScenarios(helpers) {
 const W5_ROW_SELECTOR =
   '[data-testid="app-sidebar"] [data-testid="worktree-row"]';
 const FIRST_ROW_TIMEOUT_MS = 60_000;
-/**
- * Projects the sidebar lists before "More" (`PROJECT_PAGE_SIZE` in
- * `@canopy/ui-app`'s `useProjectListPagination`). Startup waits for this page;
- * the rest stay unrendered until the user asks.
- */
 export const W5_SIDEBAR_PROJECT_PAGE = 10;
-// `CHAT_BADGES_SUMMARY_VERSION`: an older version is rewritten at launch.
 const SETTLED_BADGES = Object.freeze({
   version: 2,
   unreadChats: [],
@@ -64,11 +36,6 @@ const DEFAULT_CHATS_WORKSPACE = Object.freeze({
   collapsed: false,
 });
 
-/**
- * A fixture row's settled fields. The PR status is what the poller derives
- * for a checkout without a GitHub remote, keyed by the checkout directory
- * name, which is the row id; its `lastCheckedAt` is not compared.
- */
 export function settledW5Row(row) {
   return {
     ...row,
@@ -170,8 +137,6 @@ function prepareW5StoreScenario(helpers, userDataDir, config) {
       worktrees: [addWorktree(id, `${id}-wt`, 10_000 + workspace)],
     });
   }
-  // Seeded, so the first launch does not create it (an index and a manifest
-  // commit) inside the startup window.
   if (!index.workspaces.some(({ id }) => id === DEFAULT_CHATS_WORKSPACE.id)) {
     index.workspaces.push({
       ...DEFAULT_CHATS_WORKSPACE,
@@ -201,7 +166,6 @@ function prepareW5StoreScenario(helpers, userDataDir, config) {
   };
 }
 
-/** Main's `w5` counters now, or null in a build without the query. */
 async function readW5Counters(electronApp) {
   const snapshot = await evaluateMainWithRetry(() =>
     electronApp.evaluate(
@@ -213,14 +177,12 @@ async function readW5Counters(electronApp) {
     : null;
 }
 
-/** The `w5` counter change between two reads; null when either is missing. */
 function w5Delta(before, after) {
   return before && after && before.generation === after.generation
     ? diffWorkCounters(before.w5, after.w5)
     : null;
 }
 
-/** Host commits in a delta, excluding the `.us` and `.failed` totals. */
 function hostCommits(delta) {
   return Object.entries(delta ?? {})
     .filter(
@@ -232,19 +194,10 @@ function hostCommits(delta) {
     .reduce((sum, [, value]) => sum + value, 0);
 }
 
-/**
- * W5 commits attempted in a delta: host commits, or in the daemon arm the
- * record-port commits, which include the ones the authority refused.
- */
 export function w5CommitAttempts(delta) {
   return Math.max(hostCommits(delta), delta?.['port.commit'] ?? 0);
 }
 
-/**
- * A W5 write (a commit or a keyed reservation) the authority refused because
- * storage ownership does not admit the daemon writer: the daemon arm without
- * daemon-owned rows. Named, so the scenario fails with the mechanism.
- */
 export function w5WriteRefusal(delta) {
   return Object.keys(delta ?? {}).find((key) =>
     /^port\.\w+\.refused\.writeRefused(\.|$)/.test(key),
@@ -261,12 +214,6 @@ async function failOnWriteRefusal(electronApp, before, error) {
   );
 }
 
-/**
- * Launch to the first visible worktree row and to the first project page:
- * headers for `min(W5_SIDEBAR_PROJECT_PAGE, workspaces)` fixture workspaces.
- * Polls each frame, or every 16 ms while the document is hidden, where
- * frames may not run.
- */
 async function waitForSidebar(page, workspaceIds) {
   return page.evaluate(
     ({ selector, workspaceIds: ids, pageSize, timeoutMs }) =>
@@ -320,7 +267,6 @@ async function waitForSidebar(page, workspaceIds) {
   );
 }
 
-/** Main's W5 marks and J1 milestones, on main's clock (ms since process start). */
 async function readStartupMilestones(
   helpers,
   electronApp,
@@ -355,14 +301,6 @@ async function readStartupMilestones(
 const finite = (entries) =>
   Object.fromEntries(entries.filter(([, value]) => Number.isFinite(value)));
 
-/**
- * Startup to first sidebar row and to the first project page, plus the
- * eager-attach stand-in: `w5_store_ready_ms` (daemon arm only) and
- * `w5_first_read_served_ms`, both on main's clock (ms since main started).
- * The settled fixture makes startup read-only: `w5StartupCommits` counts W5
- * commits since the window opened at DOMContentLoaded (the monitor resets the
- * counters there), and must be 0.
- */
 async function runW5StoreStartup(
   helpers,
   { page, electronApp, tasks, fixture, launchStartedAt },
@@ -395,11 +333,6 @@ async function runW5StoreStartup(
   };
 }
 
-/**
- * Per-capture cost and commit-log history behind it (CAN-5562): each
- * capture's chain evidence aggregates every retained decision of each
- * captured path, so its cost grows with history. Means over a delta.
- */
 export function w5CaptureCost(delta) {
   const captures = delta?.['host.capture'] ?? 0;
   if (!delta || captures === 0)
@@ -417,10 +350,6 @@ export function w5CaptureCost(delta) {
   };
 }
 
-/**
- * K renderer reloads to the first worktree row, before the measured window.
- * Each task carries its `w5` delta; captures per reload are summarized.
- */
 async function reloadW5StoreSidebar(
   { recordTask },
   { page, electronApp, config, tasks },
@@ -443,7 +372,6 @@ async function reloadW5StoreSidebar(
   }
 }
 
-/** K `projects:load` calls, the sidebar's reload IPC, in the measured window. */
 async function runW5StoreReload(
   { recordTask },
   { page, electronApp, config, tasks },
@@ -471,7 +399,6 @@ async function runW5StoreReload(
   };
 }
 
-/** The sum of the tasks' `w5` deltas, or null when none has one. */
 export function sumW5Deltas(tasks) {
   const deltas = tasks.map((task) => task.w5).filter(Boolean);
   if (deltas.length === 0) return null;
@@ -482,11 +409,6 @@ export function sumW5Deltas(tasks) {
   return sum;
 }
 
-/**
- * W5 commits attempted during the read-only tasks of `kinds`. The settled
- * fixture makes these 0; anything else is a writer the reload numbers
- * include, and in the daemon arm a refusal and its recovery.
- */
 export function w5ReadOnlyCheck(tasks, kinds) {
   const counted = tasks.filter((task) => kinds.includes(task.kind) && task.w5);
   return {
@@ -498,10 +420,6 @@ export function w5ReadOnlyCheck(tasks, kinds) {
   };
 }
 
-/**
- * Host captures per task of `kind`, from the tasks' `w5` deltas: the median,
- * and how many tasks had counters. Expect about 2 per load in either arm.
- */
 export function w5CapturesPer(tasks, kind, name) {
   const captures = tasks
     .filter((task) => task.kind === kind && task.w5)
@@ -519,7 +437,6 @@ async function waitForRow({ sidebarWorktreeRow }, page, worktreeId, state) {
   });
 }
 
-/** Times one IPC and, separately, the IPC start to its sidebar effect. */
 async function timedIpcToRow(
   { recordTask },
   tasks,
@@ -550,14 +467,6 @@ async function timedIpcToRow(
   return value;
 }
 
-/**
- * N worktree create and archive cycles, then the write burst: an unrecorded
- * warm-up of `w5StoreBurstWarmup` label writes, `w5StoreBurstSequential`
- * sequential label toggles, and `w5StoreBurstConcurrent` concurrent ones.
- * Each label write is one `core.worktree.update` list commit. A timed
- * `projects:load` after the burst samples capture cost at the history the
- * run built.
- */
 async function runW5StoreWrites(
   helpers,
   { page, electronApp, config, tasks, fixture },
@@ -596,7 +505,6 @@ async function runW5StoreWrites(
     } catch (error) {
       await failOnWriteRefusal(electronApp, before, error);
     }
-    // Git setup is not part of the store's cost; archive once it settled.
     await waitUntil(
       async () => {
         const status = await readWorktreeSetupStatus(
@@ -644,8 +552,6 @@ async function runW5StoreWrites(
       worktreeId,
       label: value,
     });
-  // One list write mints every row's replica, so a short warm-up settles the
-  // list and warms the write path without growing its history much.
   const warmBefore = await readW5Counters(electronApp);
   try {
     for (const worktreeId of rowIds.slice(0, config.w5StoreBurstWarmup))
@@ -654,14 +560,11 @@ async function runW5StoreWrites(
     await failOnWriteRefusal(electronApp, warmBefore, error);
   }
 
-  // Each write's own `w5` delta, read between writes and outside its timing.
-  // The total is the sum of the writes, without the harness's work brackets.
   const sequentialBefore = await readW5Counters(electronApp);
   let previous = sequentialBefore;
   let sequentialTotalMs = 0;
   for (let write = 0; write < config.w5StoreBurstSequential; write += 1) {
     const worktreeId = rowIds[write % rowIds.length];
-    // Each pass over the rows writes the other value, so no write is a no-op.
     const pass = Math.floor(write / rowIds.length);
     await recordTask(
       tasks,
@@ -704,8 +607,6 @@ async function runW5StoreWrites(
     await readW5Counters(electronApp),
   );
 
-  // One captured read after the burst: capture cost at the history this run
-  // built on the hot list path (CAN-5562), which grows with every commit.
   const probeBefore = await readW5Counters(electronApp);
   await recordTask(tasks, 'w5_post_burst_projects_load', () =>
     page.evaluate(() => window.api.loadProjects().then(() => null)),
@@ -746,8 +647,6 @@ async function runW5StoreWrites(
       concurrent,
       concurrentRows.length,
     ),
-    // Host commits other than the label writes: background writers the burst
-    // timings include. The settled fixture makes this 0 in-process.
     w5BurstSequentialOtherCommits: sequential
       ? hostCommits(sequential) -
         (sequential['host.commit.core.worktree.update'] ?? 0)
@@ -756,7 +655,6 @@ async function runW5StoreWrites(
     w5BurstSequentialCommitSamples: commitMs.length,
     w5BurstSequentialRetries: sequential?.['retry.attempt'] ?? 0,
     w5BurstConcurrentRetries: concurrent?.['retry.attempt'] ?? 0,
-    // Captures during the burst (none expected) and in the read after it.
     w5BurstCaptureCost: w5CaptureCost(sequential),
     w5PostBurstRead: {
       commits: w5CommitAttempts(postBurstRead),
@@ -765,11 +663,6 @@ async function runW5StoreWrites(
   };
 }
 
-/**
- * Main-side commit time of one write, in ms: its record-port commit time in
- * the daemon arm, which contains the host commit, else its host commit time.
- * Null without counters or when the write committed nothing.
- */
 export function w5CommitMs(delta) {
   if (!delta) return null;
   const port = delta['port.commit.us'] ?? 0;

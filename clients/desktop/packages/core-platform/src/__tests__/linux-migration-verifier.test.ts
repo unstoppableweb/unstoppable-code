@@ -24,8 +24,6 @@ import {
   type OwnedChildLaunch,
 } from '../supervision/owned-child';
 
-// L2 native migration qualification with an injected prelaunch package policy,
-// NOT a signed Canopy package or a production prepared-trust producer.
 const suite = process.platform === 'linux' ? describe : describe.skip;
 const root = path.resolve(__dirname, '../../../..');
 let dir = '',
@@ -241,7 +239,6 @@ if(ptrace(PTRACE_DETACH,pid,0,0))return 33;puts("attached");return 0;}
     if (dir) rmSync(dir, { recursive: true, force: true });
   });
 
-  // Match L1's reaped-sender SCM_PIDFD/pidfs probe, not the kernel version.
   const capability =
     process.platform === 'linux'
       ? execFileSync(helper, ['probe'], {
@@ -400,7 +397,6 @@ if(ptrace(PTRACE_DETACH,pid,0,0))return 33;puts("attached");return 0;}
           expect(capture.current()).toBe(true);
           await item.channel.write(Buffer.from(command));
           await closed;
-          // No receive has observed EOF: liveness must come from the socket.
           expect(capture.current()).toBe(false);
         } finally {
           capture.close();
@@ -450,7 +446,6 @@ if(ptrace(PTRACE_DETACH,pid,0,0))return 33;puts("attached");return 0;}
     const item = await launch();
     await read(item);
     const capture = captured(item);
-    // Permit a sibling tracer only in this fixture; Yama scope 3 may still deny.
     await item.channel.write(Buffer.from('t'));
     await read(item);
     const outcome = execFileSync(tracer, [String(item.child.pid)], {
@@ -505,8 +500,6 @@ await channel.write(Buffer.from(result.verified?'verified':result.reason));verif
       const base = ['launcher', process.execPath, loader, script, config];
       const pin = image(helper, [helper, ...base, 'main']);
       const trust = trustFixture(pin, hash(script), hash(addon));
-      // This sidecar belongs only to the controlled fixture. Product code has
-      // no metadata-to-prepared-trust loader; L3 must authenticate real packages.
       writeFileSync(
         config,
         JSON.stringify({ expectations: trust.expectations, image: pin }),

@@ -21,12 +21,14 @@ import {
   sharedPluginName,
   SharedBotPreview,
   SharedBotTurnOnRoutines,
+  SUGGESTED_BOT_COPY,
 } from '@canopy/ui-app/bots';
 import {
   Button,
   ChoiceField,
   DelayedLoadingPlaceholder,
   DialogModal,
+  FieldError,
   Skeleton,
 } from '@canopy/ui-shared/components';
 import { reportClientAppError } from '@canopy/desktop-instrumentation/client';
@@ -51,13 +53,8 @@ import {
 
 const CLOUD_ACCOUNT_NAME = `${brandText.appName} Cloud`;
 
-/**
- * Desktop-only copy: the web page only links here (CAN-9526). The log-in
- * gate follows the Share dialog's (`DesktopShareResourceDialog`).
- */
 const COPY = {
   title: 'Add a shared Bot',
-  // The skeleton's status label, announced while the share is read.
   loading: 'Loading the shared Bot',
   loadFailed: 'Couldn’t load this Bot. Try again.',
   tryAgain: 'Try again',
@@ -65,33 +62,24 @@ const COPY = {
   add: 'Add Bot',
   adding: 'Adding…',
   addAnotherCopy: 'Add another copy',
-  // Rule S (CAN-9527): an earlier Add left a Bot unfinished; every Add
-  // finishes that Bot and makes no new one, so only finishing is offered.
   finishAdding: 'Finish adding',
   finishEarlierFirst: 'Finish adding your earlier copy first.',
   earlierFinished: 'Your earlier copy is finished. No new copy was added.',
   openExisting: 'Open it',
-  // CAN-10048: "Open it" with Install missing plugins ticked.
   installing: 'Installing plugins…',
   alreadyAdded: 'You already have this Bot.',
-  // Rule A: the Bots list's own words for where an archived Bot comes back.
   alreadyArchived:
     'You already have this Bot, but it’s archived. Unarchive it in the Bots list to use it.',
-  // Shown when this computer's plugins can't be read: nothing installs.
   pluginGuidance:
     'Adding this Bot doesn’t set these up. It works without them. To use them, install them from Plugins or Skills, then pick them in Bot settings › Plugins.',
-  // CAN-9774: what Add does with the shared plugins this computer has.
   pluginsPresent: 'These are on this computer. The Bot uses them.',
   pluginMissing: 'Not on this computer',
-  // CAN-9966: a missing plugin this computer already knows Add can't install.
   pluginUninstallable: 'Can’t be installed automatically',
   pluginsUninstallable:
     'The Bot works without the plugins that can’t be installed automatically. To use them, look for them in Plugins or Skills.',
   installMissing: 'Install missing plugins',
   installMissingOn:
     'Adds the plugins and skills marked as not on this computer, from the sources shown. A plugin’s source is also added to Plugins.',
-  // Every missing one is marked as not installable: their marketplace may have
-  // changed since.
   installMissingAgain:
     'Tries again to install them, in case their marketplace changed.',
   installMissingOff:
@@ -112,23 +100,16 @@ const COPY = {
 
 type Phase =
   | { readonly kind: 'loading' }
-  /** A Team or Organization share, opened by a guest or signed out. */
   | { readonly kind: 'login' }
   | { readonly kind: 'refused'; readonly message: string }
   | { readonly kind: 'ready'; readonly inspection: BotShareImportInspection };
 
 function sourceOf(link: DeepLinkShareOpenEvent): SharedBotSource {
-  // S4's page links a Team or Organization share by its shared Bot id.
   return link.audience === 'TEAM' || link.audience === 'ORGANIZATION'
     ? { kind: 'shared', sharedBotId: link.externalId }
     : { kind: 'public', externalId: link.externalId };
 }
 
-/**
- * Plain sample data for the measured loading skeleton: the preview's own
- * layout with a short name, description and instructions. Nothing in it is
- * shown or sent.
- */
 const SAMPLE_DOCUMENT: SharedBotDocument = {
   version: SHARED_BOT_DOCUMENT_VERSION,
   id: 'sample',
@@ -140,11 +121,6 @@ const SAMPLE_DOCUMENT: SharedBotDocument = {
   routines: [],
 };
 
-/**
- * Whether Add has anything to install: it installs from GitHub only. One it
- * couldn't install before is still offered, as its marketplace may have
- * changed.
- */
 function offersInstall(inspection: BotShareImportInspection): boolean {
   return inspection.document.plugins.some(
     (ref) =>
@@ -153,10 +129,6 @@ function offersInstall(inspection: BotShareImportInspection): boolean {
   );
 }
 
-/**
- * The names of the reviewed plugins this Add couldn't install, and of those
- * whose pinned commit couldn't be downloaded (CAN-10045).
- */
 function failedPluginNames(
   inspection: BotShareImportInspection,
   outcomes: readonly SharedBotPluginOutcome[],
@@ -190,30 +162,31 @@ interface InstallSharedBotModalProps {
   readonly link: DeepLinkShareOpenEvent;
   readonly origin: ShareInstallOrigin;
   readonly onClose: () => void;
+  readonly onHideSuggestion?: () => Promise<boolean>;
 }
 
-/**
- * The install review for a shared Bot (CAN-9527): the shared preview with
- * the plugins it uses, as shared, then one Add. Add sets none of them up
- * (Rule M). Add carries the content hash of the version shown, so a newer
- * version replaces the preview and needs another click. Main does the adding (`bots:share:import`); this
- * shell only shows its phases.
- */
 export function InstallSharedBotModal({
   link,
   origin,
   onClose,
+  onHideSuggestion,
 }: InstallSharedBotModalProps): JSX.Element {
   const [phase, setPhase] = useState<Phase>({ kind: 'loading' });
   const [importing, setImporting] = useState(false);
-  // CAN-10048: the running import is "Open it" installing first.
   const [opening, setOpening] = useState(false);
   const [message, setMessage] = useState<string | null>(null);
-  // CAN-9819: "Turn on routines", ticked by default.
   const [turnOnRoutines, setTurnOnRoutines] = useState(true);
   const [installMissing, setInstallMissing] = useState(true);
-  // Rule I: each read and Add belongs to one generation; a later read (an
-  // account change, Log in, Try again) makes every earlier reply stale.
+  const [hiding, setHiding] = useState(false);
+  const [hideFailed, setHideFailed] = useState(false);
+  const hidingNow = useRef(false);
+  const mounted = useRef(true);
+  useEffect(() => {
+    mounted.current = true;
+    return (): void => {
+      mounted.current = false;
+    };
+  }, []);
   const generation = useRef(0);
   const source = sourceOf(link);
   const sourceKind = source.kind;
@@ -224,9 +197,9 @@ export function InstallSharedBotModal({
     (notice: string | null = null): void => {
       generation.current += 1;
       const current = generation.current;
-      // The previous account's preview never stays on screen.
       setPhase({ kind: 'loading' });
       setMessage(notice);
+      setHideFailed(false);
       const request: SharedBotSource =
         sourceKind === 'public'
           ? { kind: 'public', externalId: sourceId }
@@ -248,8 +221,6 @@ export function InstallSharedBotModal({
 
   useEffect(reload, [reload]);
 
-  // Logging in, or out, elsewhere re-reads the share and its gate: in this
-  // window, or in main (a key save or the shared browser sign-in).
   useEffect(() => {
     window.addEventListener(CANOPY_CLOUD_ACCOUNT_CHANGED_EVENT, reload);
     const unsubscribeMain = subscribeMainProcessAccountChanges(reload);
@@ -259,7 +230,6 @@ export function InstallSharedBotModal({
     };
   }, [reload]);
 
-  // Rule R: an unmounted modal owns no request; a late reply is dropped.
   useEffect(
     () => (): void => {
       generation.current += 1;
@@ -271,11 +241,6 @@ export function InstallSharedBotModal({
   const requestConnect = useCloudConnectGateStore((s) => s.requestConnect);
   const logIn = (): void => {
     void (async (): Promise<void> => {
-      // A saved credential the cloud rejected (a 401 on the Team or
-      // Organization read) still reads as signed in, so the connect gate
-      // would only retry it. Check it again first: a rejected one logs in
-      // again the way the session-expired banner does, and the account
-      // change that follows reads the share again.
       const checked = await refreshCanopyCloudAccountData();
       const expiry =
         checked.status === 'refreshed'
@@ -307,13 +272,10 @@ export function InstallSharedBotModal({
     addAnotherCopy: boolean,
     openBotId?: BotId,
   ): Promise<void> => {
-    // Rule R: while Add runs, a newer share link waits (the shared busy
-    // gate), so this modal is not replaced halfway.
     const navigation = useNavigationStore.getState();
-    if (importing || navigation.shareInstallBusy) return;
+    if (importing || hidingNow.current || navigation.shareInstallBusy) return;
     navigation.setShareInstallBusy(true);
     let gateRaised = true;
-    // Lowers the gate once; true when no newer link arrived meanwhile.
     const settleGate = (): boolean => {
       const state = useNavigationStore.getState();
       const noNewerLink = state.heldShareInstall === undefined;
@@ -323,7 +285,6 @@ export function InstallSharedBotModal({
       }
       return noNewerLink;
     };
-    // CAN-9819 and CAN-9550: the checkbox covers chat routines only.
     const chatRoutineIds = inspection.document.routines.flatMap((routine) =>
       isSharedWorkflowRoutine(routine) ? [] : [routine.id],
     );
@@ -336,14 +297,8 @@ export function InstallSharedBotModal({
         source,
         expectedContentHash: inspection.contentHash,
         addAnotherCopy,
-        // Rule T: one create key per click, used only by a fresh create.
-        // Rule S: while an Add is unfinished, main finishes that Bot under
-        // its pending import's own key, whatever this click asked for.
         idempotencyKey: crypto.randomUUID(),
-        // CAN-9652 Rule I: the account this review was read as.
         reviewerDigest: inspection.reviewerDigest,
-        // CAN-9819: the person's consent, for the routines this dialog
-        // listed from this version; main checks both at the write.
         ...(turnOnRoutines && chatRoutineIds.length > 0
           ? {
               routinesConsent: {
@@ -352,8 +307,6 @@ export function InstallSharedBotModal({
               },
             }
           : {}),
-        // Rule O: main counts the install, as the account the Add started
-        // as; only an Add from a share link counts.
         ...(origin === 'deep-link'
           ? {
               linkAudience:
@@ -362,22 +315,16 @@ export function InstallSharedBotModal({
                   : 'PUBLIC',
             }
           : {}),
-        // CAN-9774 Rule C: the missing set this dialog listed, and the box.
         ...(inspection.missingRefs !== null
           ? {
               installMissing: {
                 reviewedMissingRefs: inspection.missingRefs,
-                // Only a listed, ticked set installs: none listed, none offered.
                 install: installMissing && offersInstall(inspection),
               },
             }
           : {}),
-        // CAN-10048: "Open it": main installs, then answers this Bot.
         ...(openBotId !== undefined ? { openBotId } : {}),
       });
-      // Rule R: a link that arrived during Add opens in place of this one.
-      // That link, a read started since (account change, Log in) or an
-      // unmount owns the screen now, so this reply navigates nowhere.
       const noNewerLink = settleGate();
       if (!noNewerLink || generation.current !== current) return;
       if (result.status === 'changed' || result.status === 'plugins_changed') {
@@ -388,7 +335,6 @@ export function InstallSharedBotModal({
         return;
       }
       if (result.status === 'refused') {
-        // Rule I: drop the scoped preview and read the share again.
         if (result.reason === 'login_required') {
           load();
           return;
@@ -397,23 +343,18 @@ export function InstallSharedBotModal({
           load(COPY.accountChanged);
           return;
         }
-        // Bots became unavailable: the review shows Close instead of Add.
         if (result.reason === 'experiment_off') {
           load();
           return;
         }
-        // Rule A: the copy was archived since the review; show it now.
         if (result.reason === 'archived_copy') {
           load(result.message);
           return;
         }
-        // This account can't see the share: its document leaves the screen.
         if (result.reason === 'not_found') {
           setPhase({ kind: 'refused', message: result.message });
           return;
         }
-        // Rule S: a failed Add may leave a Bot unfinished; the re-read
-        // shows it, and offers only finishing it.
         if (result.reason === 'failed') {
           load(result.message);
           return;
@@ -433,12 +374,9 @@ export function InstallSharedBotModal({
           {
             forceInApp: true,
             suppressOsNotification: true,
-            // The publisher's plugin and skill names.
             blockMessageFromReplay: true,
           },
         );
-      // Rule S: "Add another copy" finished an earlier Add's Bot instead,
-      // and made no new copy: the re-read offers the choices again.
       if (addAnotherCopy && result.finishedEarlierAdd) {
         load(COPY.earlierFinished);
         return;
@@ -449,7 +387,6 @@ export function InstallSharedBotModal({
       reportClientAppError(error);
       if (generation.current === current) setMessage(COPY.loadFailed);
     } finally {
-      // Every path lowers the gate; a link held meanwhile opens now.
       settleGate();
       setImporting(false);
       setOpening(false);
@@ -460,14 +397,39 @@ export function InstallSharedBotModal({
     inspection: BotShareImportInspection,
     botId: BotId,
   ): void => {
-    // CAN-10048: with the box ticked, main installs the reviewed plugins
-    // still missing, as Add does; the outcome shows as Add's, then it opens.
+    if (hidingNow.current) return;
     if (installMissing && offersInstall(inspection)) {
       void add(inspection, false, botId);
       return;
     }
     onClose();
     useAppAdvisorStore.getState().openBot(botId, { docked: true });
+  };
+
+  const hideSuggestion = async (
+    hideBound: () => Promise<boolean>,
+  ): Promise<void> => {
+    if (
+      importing ||
+      hidingNow.current ||
+      useNavigationStore.getState().shareInstallBusy
+    )
+      return;
+    hidingNow.current = true;
+    setHiding(true);
+    setHideFailed(false);
+    const hidden = await hideBound().catch((error: unknown) => {
+      reportClientAppError(error);
+      return false;
+    });
+    hidingNow.current = false;
+    if (hidden) {
+      if (!useNavigationStore.getState().shareInstallBusy) onClose();
+      return;
+    }
+    if (!mounted.current) return;
+    setHiding(false);
+    setHideFailed(true);
   };
 
   const loginGate = (
@@ -492,8 +454,6 @@ export function InstallSharedBotModal({
   );
 
   const renderReady = (inspection: BotShareImportInspection): JSX.Element => {
-    // Rule S: an unfinished earlier Add offers only finishing it. Rule A:
-    // only archived copies: no plain Add, only another copy.
     const choice = sharedBotAddChoice(inspection);
     const preview = (
       <SharedBotPreview
@@ -502,8 +462,6 @@ export function InstallSharedBotModal({
         variant="install"
       />
     );
-    // Bots unavailable first: logging in would not help (CAN-10543: no
-    // Labs row turns them on, only the flag).
     if (inspection.botsEnabled && !inspection.signedIn)
       return (
         <>
@@ -525,7 +483,7 @@ export function InstallSharedBotModal({
         type="button"
         variant="primary"
         data-testid="install-shared-bot-finish"
-        disabled={importing}
+        disabled={importing || hiding}
         loading={importing}
         loadingLabel={COPY.adding}
         onClick={() => void add(inspection, false)}
@@ -537,7 +495,7 @@ export function InstallSharedBotModal({
         type="button"
         variant="primary"
         data-testid="install-shared-bot-add-copy"
-        disabled={importing}
+        disabled={importing || hiding}
         loading={importing}
         loadingLabel={COPY.adding}
         onClick={() => void add(inspection, true)}
@@ -550,7 +508,7 @@ export function InstallSharedBotModal({
           type="button"
           variant="primary"
           data-testid="install-shared-bot-open-existing"
-          disabled={importing}
+          disabled={importing || hiding}
           loading={opening}
           loadingLabel={COPY.installing}
           onClick={() => openExisting(inspection, choice.botId)}
@@ -561,7 +519,7 @@ export function InstallSharedBotModal({
           type="button"
           variant="secondary"
           data-testid="install-shared-bot-add-copy"
-          disabled={importing}
+          disabled={importing || hiding}
           loading={importing && !opening}
           loadingLabel={COPY.adding}
           onClick={() => void add(inspection, true)}
@@ -574,7 +532,7 @@ export function InstallSharedBotModal({
         type="button"
         variant="primary"
         data-testid="install-shared-bot-add"
-        disabled={importing}
+        disabled={importing || hiding}
         loading={importing}
         loadingLabel={COPY.adding}
         onClick={() => void add(inspection, false)}
@@ -680,7 +638,30 @@ export function InstallSharedBotModal({
             />
           </>
         )}
+        {hideFailed && (
+          <FieldError
+            id="install-shared-bot-hide-failed"
+            announce
+            data-testid="install-shared-bot-hide-failed"
+          >
+            {SUGGESTED_BOT_COPY.hideFailed}
+          </FieldError>
+        )}
         <div className="flex items-center justify-end gap-2 pt-1">
+          {inspection.botsEnabled && onHideSuggestion !== undefined && (
+            <Button
+              type="button"
+              variant="secondary"
+              data-testid="install-shared-bot-hide-suggestion"
+              className="mr-auto"
+              disabled={importing || hiding}
+              loading={hiding}
+              loadingLabel={SUGGESTED_BOT_COPY.hiding}
+              onClick={() => void hideSuggestion(onHideSuggestion)}
+            >
+              {SUGGESTED_BOT_COPY.hideSuggestion}
+            </Button>
+          )}
           {actions}
         </div>
       </>

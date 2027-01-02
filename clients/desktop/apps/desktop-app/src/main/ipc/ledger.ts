@@ -1,6 +1,7 @@
 import type { IpcMainInvokeEvent } from 'electron';
 import { z } from 'zod';
 import {
+  LEDGER_ENTRY_GET_SCHEMA_REVISION,
   LEDGER_ENTRY_TYPES,
   LEDGER_GRANTS,
   LEDGER_LIMITS,
@@ -22,7 +23,6 @@ import {
   type LedgerContainer,
   type LedgerEntriesSearchParams,
   type LedgerEntriesSearchResult,
-  type LedgerOrigin,
 } from '@canopy/protocol/canopy-core';
 import {
   LEDGER_FEED_AUDIENCES,
@@ -40,7 +40,6 @@ import {
   type LedgerViewReceipt,
   type LedgerViewResult,
   type LedgerViewScope,
-  type LedgerViewSource,
 } from '@canopy/protocol/ledger-view';
 import { CLIENT_FEATURE_FLAGS } from '@canopy/protocol/feature-flags';
 import { CanopyOperationError } from '@canopy/core-runtime/runtime/errors';
@@ -52,11 +51,11 @@ import { LEDGER_USER_ACTOR_DISPLAY_NAME } from '../ledger/actor-directory';
 import {
   getLedgerCallerBindingRegistry,
   type LedgerCallerBindingRegistration,
-} from '../ledger/caller-bindings';
+} from '@canopy/core-runtime/node/ledger/caller-bindings';
 import {
   onLedgerEntryChanged,
   onLedgerSyncChanged,
-} from '../ledger/change-events';
+} from '@canopy/core-runtime/node/ledger/change-events';
 import { readLedgerGlobalAccountId } from '../ledger/core-ledger-adapter';
 import {
   getLedgerScopeOnDaemon,
@@ -64,7 +63,6 @@ import {
 } from '../ledger/daemon-ledger-lifecycle-route';
 import { ledgerDatabaseMayExist } from '../ledger/lifecycle';
 import { resolveLedgerContainerCreatedAt } from '../ledger/scope-bindings';
-import { resolveLedgerViewSource } from '../ledger/source-resolver';
 import {
   ledgerContainerForViewScope,
   ledgerViewScopeForContainer,
@@ -75,20 +73,7 @@ import { sendToAllWindows } from '../lib/window-send';
 import type { DesktopIpcCallerResolver } from './file-tree';
 import { registerIpcHandler } from './register';
 
-/*
- * The Ledger panel's reads (phase 10) and writes (phase 11). Each call goes
- * through the desktop dispatcher to `core.ledger.*` as the local user, with a
- * binding registered for that one call and only the grant its operation
- * needs, so the panel gets no shortcut into the Ledger service and every
- * write meets the same policy as an agent's. A write's request key is its
- * idempotency key, so retrying a draft never records it twice. Committed
- * changes reach every window as IDs and revisions only, at most once per
- * 100 ms.
- */
-
-/** A read's user binding outlives the read by at most this. */
 const USER_BINDING_TTL_MS = 60_000;
-/** Committed changes are coalesced and broadcast at most this often. */
 export const LEDGER_CHANGE_BROADCAST_INTERVAL_MS = 100;
 
 const USER_AUTHOR_DETAILS: LedgerAuthorDetails = {
@@ -101,7 +86,6 @@ const USER_AUTHOR_DETAILS: LedgerAuthorDetails = {
   unavailableReason: 'not_applicable',
 };
 
-/** No database means nothing was ever recorded, in any scope. */
 const EMPTY_SEARCH_RESULT: LedgerEntriesSearchResult = {
   entries: [],
   nextCursor: null,
@@ -109,45 +93,6 @@ const EMPTY_SEARCH_RESULT: LedgerEntriesSearchResult = {
   watermark: '0',
   actors: [],
 };
-
-/** What the handlers need from the app; tests substitute their own. */
-export interface LedgerIpcHost {
-  /** `canopy-ledger-enabled`. */
-  readonly isEnabled: () => boolean;
-  /** False only when the Ledger database has certainly never been created. */
-  readonly databaseMayExist: () => Promise<boolean>;
-  readonly registry: () => {
-    register(registration: LedgerCallerBindingRegistration): string;
-    revoke(bindingId: string): boolean;
-  };
-  readonly container: (scope: LedgerViewScope) => LedgerContainer | null;
-  /** Null when the container no longer exists. */
-  readonly containerCreatedAt: (
-    container: LedgerContainer,
-  ) => Promise<string | null>;
-  /**
-   * The creation time of the container's one archived scope, for reads once
-   * the container is gone from its registry. Null when there is none.
-   */
-  readonly archivedContainerCreatedAt: (
-    container: LedgerContainer,
-  ) => Promise<string | null>;
-  readonly resolveSource: (
-    scope: LedgerViewScope,
-    origin: LedgerOrigin,
-  ) => Promise<LedgerViewSource>;
-  /** A stored scope by its ledger ID, read without minting; null if none. */
-  readonly globalScope: (ledgerId: string) => Promise<{
-    readonly container: LedgerContainer;
-    readonly containerCreatedAt: string;
-    readonly accountId: string | null;
-  } | null>;
-  /**
-   * The account a global Ledger belongs to: the signed-in account's server
-   * ID, or null when signed out. Throws when the account cannot be read.
-   */
-  readonly accountId: () => Promise<string | null>;
-}
 
 function isLedgerFlagEnabled(): boolean {
   try {
@@ -159,23 +104,13 @@ function isLedgerFlagEnabled(): boolean {
   }
 }
 
-export const DESKTOP_LEDGER_IPC_HOST: LedgerIpcHost = {
-  isEnabled: isLedgerFlagEnabled,
-  databaseMayExist: ledgerDatabaseMayExist,
-  registry: getLedgerCallerBindingRegistry,
-  container: ledgerContainerForViewScope,
-  containerCreatedAt: resolveLedgerContainerCreatedAt,
-  archivedContainerCreatedAt: async (container): Promise<string | null> =>
-    (await ledgerDatabaseMayExist())
-      ? ((await getLedgerScopeOnDaemon({ kind: 'archived', container }))
-          ?.containerCreatedAt ?? null)
-      : null,
-  resolveSource: (scope, origin): Promise<LedgerViewSource> =>
-    resolveLedgerViewSource(scope, origin),
-  globalScope: (ledgerId) =>
-    getLedgerScopeOnDaemon({ kind: 'ledger', ledgerId }),
-  accountId: readLedgerGlobalAccountId,
-};
+async function archivedContainerCreatedAt(
+  container: LedgerContainer,
+): Promise<string | null> {
+  if (!(await ledgerDatabaseMayExist())) return null;
+  const scope = await getLedgerScopeOnDaemon({ kind: 'archived', container });
+  return scope?.containerCreatedAt ?? null;
+}
 
 type ScopeResolution =
   | {
@@ -184,7 +119,6 @@ type ScopeResolution =
       readonly container: LedgerContainer;
       readonly containerCreatedAt: string;
     }
-  /** Nothing was ever recorded: no database exists. */
   | { readonly kind: 'empty' }
   | { readonly kind: 'done'; readonly result: LedgerViewResult<never> };
 
@@ -192,7 +126,6 @@ function invalidRequest(message: string): LedgerViewResult<never> {
   return { status: 'error', reason: 'INVALID_INPUT', message };
 }
 
-/** A global (workflow) Ledger's view scope, as the renderer sends it. */
 const LedgerGlobalViewScopeSchema = z.strictObject({
   kind: z.literal('global'),
   owner: LedgerGlobalOwnerSchema,
@@ -215,37 +148,29 @@ function readViewScope(value: unknown): LedgerViewScope | null {
   return { projectId, worktreeId };
 }
 
-/**
- * The scope a panel call targets. There is deliberately no account check:
- * the panel reads this device's local canonical data whoever is signed in
- * (LD03), as the scope's chats, terminals and agent tools do. A scope's
- * account binding fences what it syncs (LD02) and what the Feed shows (LD03);
- * the renderer resets its retained views when the account changes.
- */
 async function resolveScope(
   value: unknown,
-  host: LedgerIpcHost,
   options: { readonly creates: boolean } = { creates: false },
 ): Promise<ScopeResolution> {
   const scope = readViewScope(value);
   if (scope === null) {
     return { kind: 'done', result: invalidRequest('Unknown Feed scope.') };
   }
-  if (!host.isEnabled()) {
+  if (!isLedgerFlagEnabled()) {
     return {
       kind: 'done',
       result: { status: 'unavailable', reason: 'disabled' },
     };
   }
-  if (!isLedgerTaskViewScope(scope)) return resolveGlobalScope(scope, host);
-  const container = host.container(scope);
+  if (!isLedgerTaskViewScope(scope)) return resolveGlobalScope(scope);
+  const container = ledgerContainerForViewScope(scope);
   const liveCreatedAt =
-    container === null ? null : await host.containerCreatedAt(container);
-  // An archived container is gone from its registry, yet its Ledger stays
-  // readable, as the Feed lists it. Writes still need the live container.
+    container === null
+      ? null
+      : await resolveLedgerContainerCreatedAt(container);
   const containerCreatedAt =
     container !== null && liveCreatedAt === null && !options.creates
-      ? await host.archivedContainerCreatedAt(container)
+      ? await archivedContainerCreatedAt(container)
       : liveCreatedAt;
   if (container === null || containerCreatedAt === null) {
     return {
@@ -253,33 +178,27 @@ async function resolveScope(
       result: { status: 'unavailable', reason: 'no_scope' },
     };
   }
-  // A write (or the owners a write offers) creates the database; a read of
-  // a database that was never created has nothing to find.
-  if (!options.creates && !(await host.databaseMayExist())) {
+  if (!options.creates && !(await ledgerDatabaseMayExist())) {
     return { kind: 'empty' };
   }
   return { kind: 'ready', scope, container, containerCreatedAt };
 }
 
-/**
- * A global (workflow) Ledger, addressed by its `ledgerId`. It is never
- * minted here: a view only reads, corrects or updates what agents recorded.
- * The stored scope must be a global one of the same owner, bound to the
- * signed-in account (or the signed-out one while signed out), or the view
- * has no scope: another account's Ledger never answers.
- */
 async function resolveGlobalScope(
   scope: LedgerGlobalViewScope,
-  host: LedgerIpcHost,
 ): Promise<ScopeResolution> {
   const noScope: ScopeResolution = {
     kind: 'done',
     result: { status: 'unavailable', reason: 'no_scope' },
   };
-  if (!(await host.databaseMayExist())) return noScope;
-  const stored = await host.globalScope(scope.ledgerId);
-  // An account that cannot be read is no account's: never the signed-out one.
-  const accountId = await host.accountId().catch((): undefined => undefined);
+  if (!(await ledgerDatabaseMayExist())) return noScope;
+  const stored = await getLedgerScopeOnDaemon({
+    kind: 'ledger',
+    ledgerId: scope.ledgerId,
+  });
+  const accountId = await readLedgerGlobalAccountId().catch(
+    (): undefined => undefined,
+  );
   if (
     stored === null ||
     stored.container.kind !== 'global' ||
@@ -296,7 +215,6 @@ async function resolveGlobalScope(
   };
 }
 
-/** Who one call is recorded as, and the caller it is made through. */
 interface LedgerCallActor {
   readonly actor: LedgerCallerBindingRegistration['actor'];
   readonly role: LedgerCallerBindingRegistration['role'];
@@ -319,18 +237,13 @@ function localUserActor(ipcCaller: CanopyCallerDescriptor): LedgerCallActor {
   };
 }
 
-/**
- * Runs one call in the scope as the given actor, through a binding registered
- * for that call only and holding only the given grant.
- */
 async function asBoundActor<Result>(
   resolution: Extract<ScopeResolution, { kind: 'ready' }>,
   actor: LedgerCallActor,
-  host: LedgerIpcHost,
   grant: CanopyCallerDescriptor['grants'][number],
   call: (caller: CanopyCallerDescriptor) => Promise<Result>,
 ): Promise<Result> {
-  const registry = host.registry();
+  const registry = getLedgerCallerBindingRegistry();
   const bindingId = registry.register({
     container: resolution.container,
     containerCreatedAt: resolution.containerCreatedAt,
@@ -356,11 +269,10 @@ async function asBoundActor<Result>(
 async function asLocalUser<Result>(
   resolution: Extract<ScopeResolution, { kind: 'ready' }>,
   ipcCaller: CanopyCallerDescriptor,
-  host: LedgerIpcHost,
   grant: CanopyCallerDescriptor['grants'][number],
   call: (caller: CanopyCallerDescriptor) => Promise<Result>,
 ): Promise<Result> {
-  return asBoundActor(resolution, localUserActor(ipcCaller), host, grant, call);
+  return asBoundActor(resolution, localUserActor(ipcCaller), grant, call);
 }
 
 function errorResult(error: unknown): LedgerViewResult<never> {
@@ -379,18 +291,16 @@ function errorResult(error: unknown): LedgerViewResult<never> {
   };
 }
 
-/** One page of a scope's entries, for the Ledger panel. */
 export async function searchLedgerEntriesForView(
   dispatcher: Pick<DesktopCanopyDispatcher, 'query'>,
   ipcCaller: CanopyCallerDescriptor,
   request: unknown,
-  host: LedgerIpcHost = DESKTOP_LEDGER_IPC_HOST,
 ): Promise<LedgerViewResult<LedgerEntriesSearchResult>> {
   if (!isRecord(request)) return invalidRequest('Missing Feed request.');
   const params = LedgerEntriesSearchParamsSchema.safeParse(request.params);
   if (!params.success) return invalidRequest('Invalid Feed search.');
   try {
-    const resolution = await resolveScope(request.scope, host);
+    const resolution = await resolveScope(request.scope);
     if (resolution.kind === 'done') return resolution.result;
     if (resolution.kind === 'empty') {
       return { status: 'ok', value: EMPTY_SEARCH_RESULT };
@@ -398,7 +308,6 @@ export async function searchLedgerEntriesForView(
     const value = await asLocalUser(
       resolution,
       ipcCaller,
-      host,
       LEDGER_GRANTS.read,
       (caller) =>
         dispatcher.query('core.ledger.entries.search', params.data, { caller }),
@@ -409,16 +318,15 @@ export async function searchLedgerEntriesForView(
   }
 }
 
-/** One entry with a page of its history and its source, for the detail. */
 export async function getLedgerEntryForView(
   dispatcher: Pick<DesktopCanopyDispatcher, 'query'>,
   ipcCaller: CanopyCallerDescriptor,
   request: unknown,
-  host: LedgerIpcHost = DESKTOP_LEDGER_IPC_HOST,
 ): Promise<LedgerViewResult<LedgerViewEntry>> {
   if (!isRecord(request)) return invalidRequest('Missing Feed request.');
   const params = LedgerEntryGetParamsSchema.safeParse({
     entryId: request.entryId,
+    revision: LEDGER_ENTRY_GET_SCHEMA_REVISION,
     includeHistory: true,
     ...(request.historyCursor === undefined
       ? {}
@@ -426,7 +334,7 @@ export async function getLedgerEntryForView(
   });
   if (!params.success) return invalidRequest('Invalid Feed entry.');
   try {
-    const resolution = await resolveScope(request.scope, host);
+    const resolution = await resolveScope(request.scope);
     if (resolution.kind === 'done') return resolution.result;
     if (resolution.kind === 'empty') {
       return {
@@ -435,39 +343,28 @@ export async function getLedgerEntryForView(
         message: 'This entry no longer exists.',
       };
     }
-    const entry = await asLocalUser(
+    const { source = null, ...entry } = await asLocalUser(
       resolution,
       ipcCaller,
-      host,
       LEDGER_GRANTS.read,
       (caller) =>
         dispatcher.query('core.ledger.entry.get', params.data, { caller }),
     );
-    let source: LedgerViewSource | null;
-    try {
-      source = await host.resolveSource(resolution.scope, entry.entry.origin);
-    } catch {
-      // The entry still reads; its source could not be checked right now.
-      source = null;
-    }
     return { status: 'ok', value: { entry, source } };
   } catch (error) {
     return errorResult(error);
   }
 }
 
-/** A write's request key, as the Ledger accepts an idempotency key. */
 function readRequestKey(value: unknown): string | null {
   const parsed = LedgerRequestKeySchema.safeParse(value);
   return parsed.success ? parsed.data : null;
 }
 
-/** Adds an entry as the person using the panel. */
 export async function addLedgerEntryForView(
   dispatcher: Pick<DesktopCanopyDispatcher, 'instruction'>,
   ipcCaller: CanopyCallerDescriptor,
   request: unknown,
-  host: LedgerIpcHost = DESKTOP_LEDGER_IPC_HOST,
 ): Promise<LedgerViewResult<LedgerViewReceipt>> {
   if (!isRecord(request)) return invalidRequest('Missing Feed request.');
   const requestKey = readRequestKey(request.requestKey);
@@ -475,7 +372,7 @@ export async function addLedgerEntryForView(
   const params = LedgerAddEntryParamsSchema.safeParse(request.params);
   if (!params.success) return invalidRequest('Invalid Feed entry.');
   try {
-    const resolution = await resolveScope(request.scope, host, {
+    const resolution = await resolveScope(request.scope, {
       creates: true,
     });
     if (resolution.kind !== 'ready') {
@@ -483,7 +380,6 @@ export async function addLedgerEntryForView(
         ? resolution.result
         : invalidRequest('Unknown Feed scope.');
     }
-    // Agents record a global (workflow) Ledger; people only correct it.
     if (
       !isLedgerTaskViewScope(resolution.scope) &&
       params.data.supersedesEntryId === undefined
@@ -493,7 +389,6 @@ export async function addLedgerEntryForView(
     const value = await asLocalUser(
       resolution,
       ipcCaller,
-      host,
       LEDGER_GRANTS.write,
       (caller) =>
         dispatcher.instruction(
@@ -508,10 +403,6 @@ export async function addLedgerEntryForView(
   }
 }
 
-/**
- * A chat acting in another work's Ledger: App Advisor's Feed actions
- * (CAN-6007), recorded as the advisor chat itself, never as the person.
- */
 export interface LedgerChatCaller {
   readonly chatId: string;
   readonly displayName: string;
@@ -532,16 +423,14 @@ function chatActor(chat: LedgerChatCaller): LedgerCallActor {
   };
 }
 
-/** One page of a work scope's entries, read as the chat. */
 export async function searchLedgerEntriesAsChat(
   dispatcher: Pick<DesktopCanopyDispatcher, 'query'>,
   chat: LedgerChatCaller,
   scope: LedgerTaskViewScope,
   params: LedgerEntriesSearchParams,
-  host: LedgerIpcHost = DESKTOP_LEDGER_IPC_HOST,
 ): Promise<LedgerViewResult<LedgerEntriesSearchResult>> {
   try {
-    const resolution = await resolveScope(scope, host);
+    const resolution = await resolveScope(scope);
     if (resolution.kind === 'done') return resolution.result;
     if (resolution.kind === 'empty') {
       return { status: 'ok', value: EMPTY_SEARCH_RESULT };
@@ -549,7 +438,6 @@ export async function searchLedgerEntriesAsChat(
     const value = await asBoundActor(
       resolution,
       chatActor(chat),
-      host,
       LEDGER_GRANTS.read,
       (caller) =>
         dispatcher.query('core.ledger.entries.search', params, { caller }),
@@ -560,19 +448,17 @@ export async function searchLedgerEntriesAsChat(
   }
 }
 
-/** Adds an entry to a work scope's Ledger as the chat; the key makes a retry add once. */
 export async function addLedgerEntryAsChat(
   dispatcher: Pick<DesktopCanopyDispatcher, 'instruction'>,
   chat: LedgerChatCaller,
   scope: LedgerTaskViewScope,
   requestKey: string,
   params: z.input<typeof LedgerAddEntryParamsSchema>,
-  host: LedgerIpcHost = DESKTOP_LEDGER_IPC_HOST,
 ): Promise<LedgerViewResult<LedgerViewReceipt>> {
   const parsed = LedgerAddEntryParamsSchema.safeParse(params);
   if (!parsed.success) return invalidRequest('Invalid Feed entry.');
   try {
-    const resolution = await resolveScope(scope, host, { creates: true });
+    const resolution = await resolveScope(scope, { creates: true });
     if (resolution.kind !== 'ready') {
       return resolution.kind === 'done'
         ? resolution.result
@@ -581,7 +467,6 @@ export async function addLedgerEntryAsChat(
     const value = await asBoundActor(
       resolution,
       chatActor(chat),
-      host,
       LEDGER_GRANTS.write,
       (caller) =>
         dispatcher.instruction(
@@ -596,12 +481,10 @@ export async function addLedgerEntryAsChat(
   }
 }
 
-/** Changes an entry's status or owner as the person using the panel. */
 export async function updateLedgerEntryForView(
   dispatcher: Pick<DesktopCanopyDispatcher, 'instruction'>,
   ipcCaller: CanopyCallerDescriptor,
   request: unknown,
-  host: LedgerIpcHost = DESKTOP_LEDGER_IPC_HOST,
 ): Promise<LedgerViewResult<LedgerViewReceipt>> {
   if (!isRecord(request)) return invalidRequest('Missing Feed request.');
   const requestKey = readRequestKey(request.requestKey);
@@ -609,7 +492,7 @@ export async function updateLedgerEntryForView(
   const params = LedgerUpdateEntryParamsSchema.safeParse(request.params);
   if (!params.success) return invalidRequest('Invalid Feed change.');
   try {
-    const resolution = await resolveScope(request.scope, host, {
+    const resolution = await resolveScope(request.scope, {
       creates: true,
     });
     if (resolution.kind !== 'ready') {
@@ -620,7 +503,6 @@ export async function updateLedgerEntryForView(
     const value = await asLocalUser(
       resolution,
       ipcCaller,
-      host,
       LEDGER_GRANTS.write,
       (caller) =>
         dispatcher.instruction(
@@ -635,12 +517,10 @@ export async function updateLedgerEntryForView(
   }
 }
 
-/** One page of the owners the person using the panel may assign. */
 export async function listLedgerOwnersForView(
   dispatcher: Pick<DesktopCanopyDispatcher, 'query'>,
   ipcCaller: CanopyCallerDescriptor,
   request: unknown,
-  host: LedgerIpcHost = DESKTOP_LEDGER_IPC_HOST,
 ): Promise<LedgerViewResult<LedgerViewOwnerPage>> {
   if (!isRecord(request)) return invalidRequest('Missing Feed request.');
   const params = LedgerOwnersListParamsSchema.safeParse({
@@ -649,7 +529,7 @@ export async function listLedgerOwnersForView(
   });
   if (!params.success) return invalidRequest('Invalid owner request.');
   try {
-    const resolution = await resolveScope(request.scope, host, {
+    const resolution = await resolveScope(request.scope, {
       creates: true,
     });
     if (resolution.kind !== 'ready') {
@@ -660,7 +540,6 @@ export async function listLedgerOwnersForView(
     const value = await asLocalUser(
       resolution,
       ipcCaller,
-      host,
       LEDGER_GRANTS.read,
       (caller) =>
         dispatcher.query('core.ledger.owners.list', params.data, { caller }),
@@ -676,7 +555,6 @@ const LedgerViewScopeSchema = z
   .strictObject({ projectId: z.string(), worktreeId: z.string() })
   .refine((scope) => readViewScope(scope) !== null);
 
-/** A Feed search as the renderer sends it. */
 const LedgerFeedRequestSchema = z.strictObject({
   scope: LedgerViewScopeSchema.optional(),
   audience: z.enum(LEDGER_FEED_AUDIENCES),
@@ -692,8 +570,6 @@ const LedgerFeedRequestSchema = z.strictObject({
   cursor: z.string().min(1).max(128).optional(),
   refresh: z.boolean().optional(),
   peek: z.boolean().optional(),
-  // Activity search filters across scopes; the rollup batch bound belongs to
-  // the worker call, not this potentially much larger list of scope IDs.
   ledgerIds: z.array(LedgerUuidSchema).optional(),
 });
 
@@ -708,7 +584,6 @@ const LedgerFeedEntryRequestSchema = z.strictObject({
   historyCursor: z.string().min(1).max(16).optional(),
 });
 
-/** A Feed read on core-daemon (LG-4); an outage is the given error. */
 async function onDaemonFeed<Value>(
   read: () => Promise<{ readonly result: LedgerViewResult<Value> }>,
   message: string,
@@ -720,16 +595,11 @@ async function onDaemonFeed<Value>(
   }
 }
 
-/**
- * One page of the global Feed, read on core-daemon: this device's scopes as
- * the local user, merged with the mirror's rows.
- */
 export function searchLedgerFeedForView(
   ipcCaller: CanopyCallerDescriptor,
   request: unknown,
-  host: Pick<LedgerIpcHost, 'isEnabled'> = DESKTOP_LEDGER_IPC_HOST,
 ): Promise<LedgerViewResult<LedgerFeedPage>> {
-  if (!host.isEnabled())
+  if (!isLedgerFlagEnabled())
     return Promise.resolve({ status: 'unavailable', reason: 'disabled' });
   const parsed = LedgerFeedRequestSchema.safeParse(request);
   if (!parsed.success)
@@ -744,13 +614,11 @@ export function searchLedgerFeedForView(
   );
 }
 
-/** This device's operations and top-level task rollups, for the Feed. */
 export function listLedgerFeedWorkForView(
   ipcCaller: CanopyCallerDescriptor,
   request: unknown,
-  host: Pick<LedgerIpcHost, 'isEnabled'> = DESKTOP_LEDGER_IPC_HOST,
 ): Promise<LedgerViewResult<LedgerFeedWorkPage>> {
-  if (!host.isEnabled())
+  if (!isLedgerFlagEnabled())
     return Promise.resolve({ status: 'unavailable', reason: 'disabled' });
   const parsed = LedgerFeedWorkRequestSchema.safeParse(request);
   if (!parsed.success)
@@ -765,12 +633,10 @@ export function listLedgerFeedWorkForView(
   );
 }
 
-/** A Feed row of another device or a teammate, for the read-only detail. */
 export function getLedgerFeedEntryForView(
   request: unknown,
-  host: Pick<LedgerIpcHost, 'isEnabled'> = DESKTOP_LEDGER_IPC_HOST,
 ): Promise<LedgerViewResult<LedgerViewEntry>> {
-  if (!host.isEnabled())
+  if (!isLedgerFlagEnabled())
     return Promise.resolve({ status: 'unavailable', reason: 'disabled' });
   const parsed = LedgerFeedEntryRequestSchema.safeParse(request);
   if (!parsed.success)
@@ -783,19 +649,12 @@ export function getLedgerFeedEntryForView(
 
 export interface LedgerChangeBroadcaster {
   push(change: LedgerViewChange): void;
-  /** A scope's entries, or every scope's, changed how they sync. */
   pushSyncChange(scope: LedgerViewScope | 'all'): void;
   dispose(): void;
 }
 
-/**
- * Coalesces committed changes: one event at most every `intervalMs`, carrying
- * each changed entry once at its latest revision and each scope whose sync
- * changed once, or `all` in place of every scope.
- */
 export function createLedgerChangeBroadcaster(
   send: (event: LedgerViewChangedEvent) => void,
-  intervalMs: number = LEDGER_CHANGE_BROADCAST_INTERVAL_MS,
 ): LedgerChangeBroadcaster {
   const pending = new Map<string, LedgerViewChange>();
   const syncChanged = new Map<string, LedgerViewScope>();
@@ -834,12 +693,12 @@ export function createLedgerChangeBroadcaster(
         key,
         titleResolved ? { ...latest, titleResolved: true } : latest,
       );
-      timer ??= setTimeout(flush, intervalMs);
+      timer ??= setTimeout(flush, LEDGER_CHANGE_BROADCAST_INTERVAL_MS);
     },
     pushSyncChange(scope): void {
       if (scope === 'all') allSyncChanged = true;
       else syncChanged.set(ledgerViewScopeKey(scope), scope);
-      timer ??= setTimeout(flush, intervalMs);
+      timer ??= setTimeout(flush, LEDGER_CHANGE_BROADCAST_INTERVAL_MS);
     },
     dispose(): void {
       if (timer !== undefined) clearTimeout(timer);

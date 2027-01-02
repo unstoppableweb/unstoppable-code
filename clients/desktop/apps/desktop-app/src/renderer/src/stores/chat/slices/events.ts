@@ -1,4 +1,11 @@
-import { readBotSilentTurnStamp } from '@canopy/agent-transcript/lib/bot-silence';
+import { queuedDraftOptions } from '../local-refusal';
+import { keepDequeuedTerminalPrompt } from '../kept-terminal-prompts';
+import { ownsLocalSend } from '../local-send-owner';
+import {
+  readBotQuietTurnStamp,
+  readBotSilentTurnStamp,
+} from '@canopy/agent-transcript/lib/bot-silence';
+import { CANOPY_SESSION_RESTART_EVENT_TYPE } from '@canopy/agent-transcript/types';
 import { activeChatSelection } from '../active-chat-selection';
 import { isAgentDelegationTranscript } from '@canopy/protocol/delegation';
 import { isPairedComputerId } from '@canopy/protocol/authority-qualified-id';
@@ -7,7 +14,6 @@ import { isBotChatSeen } from '@/lib/bots/bot-chat-seen';
 import { isPlanProposal } from '@canopy/desktop-shared/plan-review';
 import { useDelegationTranscriptStore } from '../../delegationTranscriptStore';
 import {
-  reconcilePendingQueueMessages,
   restoreDispatchedQueueRow,
   withdrawQueuedSends,
 } from '../optimistic-presentation';
@@ -42,6 +48,8 @@ import {
   confirmCanonicalTurn,
   type CanonicalTurnState,
 } from '../turn-confirmation';
+import { refreshQueuedHookStatus } from './approvals';
+import { hasPendingPlanMutation } from './plan';
 import { scheduleSendingLeaseExpiry } from './messaging';
 import { getEffectiveClaudeChatInterfaceMode } from '@/lib/claude-tui-chats';
 import {
@@ -96,6 +104,7 @@ import {
   getEventTurnUserMessageId,
   getLastCompletedTurnDuration,
   hasAssistantMessageAfterLastUser,
+  hasSessionRestartAfterLastUser,
   hasExplicitSessionExpirySignal,
   isForcedQueuedMessageCleanupTerminal,
   isNewResponseTurnEventData,
@@ -123,14 +132,19 @@ import {
   chatTabHasConversationContent,
   clearUsageLimitBannerForDispatchedUserMessage,
   firstMessageTitlePatch,
+  isPristineChatTab,
   shouldGenerateTitleFromFirstMessage,
 } from '../tab-utils';
 import {
   type ChatTab,
+  type QueuedChatMessage,
   type StreamingTabVerificationResult,
   type WorktreeChatState,
 } from '../types';
-import { scheduleTaskBranchNamingFromInitialInput } from '../tab-lifecycle';
+import {
+  saveKeptHookTab,
+  scheduleTaskBranchNamingFromInitialInput,
+} from '../tab-lifecycle';
 import {
   clearUnreadOnResumedTurn,
   getVisibleWorktreeKey,
@@ -159,16 +173,26 @@ import {
   triggerPlanDetectionScan,
 } from '../plan-utils';
 import { isVisiblePlanExploreChat } from '../plan-explore-registry';
-import { attachmentMetasFromPaths } from '../attachments';
+import { queuedSendAttachments } from '../attachments';
 import { isVisibleCodeReviewChat } from '../code-review-registry';
 import { useGitHubStore } from '../../githubStore';
-import { shouldDetectStaleSessionResume } from '../stale-session-detection';
+import {
+  isRefusedBeforeStartErrorData,
+  shouldDetectStaleSessionResume,
+  staleSessionTabPatch,
+} from '../stale-session-detection';
+import {
+  composerRecoveryKey,
+  composerRecoveryStore,
+} from '../../composerRecoveryStore';
 import {
   applyQueuedHookPlaceholderTabSettings,
   fromPersistedTab,
+  keepUnsentAttachments,
   relabelFileTabs,
 } from '../persisted-tabs';
 import {
+  changedQueuedRow,
   hostQueueViewsToQueuedMessages,
   preserveHostQueueSummaryForTab,
   preserveHostQueueMirror,
@@ -198,16 +222,36 @@ import { chatBackendFor } from '../backend';
 
 const pendingCodexCompletionResults = new Set<string>();
 
-/**
- * Minimum gap between two auth-status invalidations for the same provider
- * after a turn fails authentication. Invalidating the renderer cache re-reads
- * with `forceRefresh`, which bypasses main's TTL cache and spawns a fresh
- * probe, so without this every repeated failure would re-probe and defeat
- * main's own cooldown (`NATIVE_AUTH_FAILURE_REPROBE_COOLDOWN_MS` in
- * `main/auth/provider-auth-state.ts`; keep the two equal). The first failure
- * in a window joins main's in-flight forced probe, which main starts before
- * it emits the error.
- */
+function keepOpenEdit(previous: ChatTab, next: ChatTab): ChatTab {
+  const index = previous.editingQueuedMessageIndex;
+  if (index === undefined) return next;
+  const edited = previous.queuedMessages[index];
+  const editing = edited ? next.queuedMessages.indexOf(edited) : -1;
+  return {
+    ...next,
+    editingQueuedMessageIndex: editing < 0 ? undefined : editing,
+    editingQueuedMessageFocusAllowed:
+      editing < 0 ? undefined : previous.editingQueuedMessageFocusAllowed,
+  };
+}
+
+function withoutQueuedHook(
+  tab: ChatTab,
+  queuedMessages: QueuedChatMessage[],
+): ChatTab {
+  return {
+    ...keepOpenEdit(tab, { ...tab, queuedMessages }),
+    queuedMessages: queuedMessages.map((row) =>
+      changedQueuedRow(row, { leftByCancelledHook: true }),
+    ),
+    queuedHookPlaceholder: undefined,
+    queuedHookInfo: undefined,
+    ...(tab.interfaceMode === 'claude-code'
+      ? { interfaceMode: undefined }
+      : {}),
+  };
+}
+
 const AUTH_FAILURE_INVALIDATE_COOLDOWN_MS = 60_000;
 const lastAuthFailureInvalidateAtMs = new Map<'claude' | 'codex', number>();
 
@@ -221,20 +265,12 @@ function invalidateAuthStatusAfterFailure(provider: 'claude' | 'codex'): void {
   else invalidateCodexAuthStatusCache();
 }
 
-/**
- * The divergence detector subscribes to the assembled store, which registers
- * itself after the slices are created; install it lazily from the entry
- * points chat activity flows through. Idempotent.
- */
 function installRuntimeDivergenceDetectorSafely(): void {
   try {
     installRuntimeDivergenceDetector();
-  } catch {
-    // The store is not registered (an isolated slice in a test).
-  }
+  } catch {}
 }
 
-/** Claude terminal-mode turns are projected from the terminal, not runtime. */
 function isClaudeTerminalModeTab(tab: ChatTab): boolean {
   return (
     tab.claudeTerminal !== undefined ||
@@ -249,23 +285,12 @@ interface CanonicalVerification {
   projectId: string;
   worktreeId: string;
   chatId: string;
-  /** The cached runtime when the read started; a newer patch wins. */
   runtime: ChatRuntimeState | undefined;
   state: CanonicalTurnState;
 }
 
-/**
- * Main-owned sends (Portal, automations) persist their tab before broadcasting
- * `canopy_user_prompt`. A newly-created automation worktree can still be absent
- * from the renderer's project snapshot when that first event arrives, or its
- * temporary empty tab may already be marked hydrated. Keep the event burst
- * while we refresh the target and recover the durable tab instead of dropping
- * every event against an unknown chat id.
- */
 const externallyPersistedTabRecoveries = new Map<string, ChatEvent[]>();
 
-// A paired computer's queued events replay nothing once its access ends
-// (CAN-8042).
 registerPairedTeardown('chat event recoveries', (drops) => {
   for (const key of externallyPersistedTabRecoveries.keys())
     if (drops(key)) externallyPersistedTabRecoveries.delete(key);
@@ -309,8 +334,6 @@ function recoverExternallyPersistedChatTab(event: ChatEvent): void {
       return;
     }
 
-    // A paired computer's read across a sign-out, another account's sign-in
-    // or an unpair installs and replays nothing (CAN-8042).
     const fence = mintFenceTokenFor(event.projectId);
     const readFence = pairedReadFence();
     const persisted = await chatBackendFor(event).chat.loadTabs({
@@ -360,10 +383,7 @@ function recoverExternallyPersistedChatTab(event: ChatEvent): void {
       chatStoreApi().getState().handleChatEvent(queuedEvent);
     }
   })()
-    .catch(() => {
-      // The persisted tab remains authoritative and will hydrate on the next
-      // explicit selection even if this best-effort live recovery fails.
-    })
+    .catch(() => {})
     .finally(() => {
       externallyPersistedTabRecoveries.delete(recoveryKey);
     });
@@ -378,9 +398,6 @@ export const createEventsSlice: StateCreator<
   handleChatQueueUpdated: (event): void => {
     installRuntimeDivergenceDetectorSafely();
     const key = `${event.projectId}/${event.worktreeId}`;
-    // A queue event can arrive before the worktree's tabs hydrate. Queue it
-    // for replay-after-hydration like other pre-hydration chat events;
-    // snapshots are also pulled during hydration by every tab-load path.
     if (!get().worktreeChats[key] && !hydratedKeys.has(key)) {
       queuePendingHydrationEvent(key, { kind: 'chat-queue', event });
       ensureHydratedAndReplayPendingEvents(event.projectId, event.worktreeId);
@@ -400,8 +417,6 @@ export const createEventsSlice: StateCreator<
           (message) => message.hostQueueEntryId === undefined,
         );
         const mirroredRows = hostQueueViewsToQueuedMessages(event.queue);
-        // If the mirror wins the channel race, retain the old row until the
-        // canonical runtime transaction tells us dispatch versus cancellation.
         const canonicalIds =
           state.runtimeByChatId[tab.id]?.queuedMessageIds ?? [];
         const awaitingCanonical = tab.queuedMessages.filter(
@@ -430,10 +445,6 @@ export const createEventsSlice: StateCreator<
           {
             ...tab,
             queuedMessages,
-            pendingQueueMessages: reconcilePendingQueueMessages(
-              tab.pendingQueueMessages,
-              mirroredRows,
-            ),
           },
           event,
         );
@@ -456,8 +467,6 @@ export const createEventsSlice: StateCreator<
     installRuntimeDivergenceDetectorSafely();
     const key = `${event.projectId}/${event.worktreeId}`;
     const rawData = event.data;
-    // A logged delegate's progress is live-only: it is never committed, so
-    // its card reads it from here (`delegated-agent-transcript.ts`).
     if (
       isRecord(rawData) &&
       rawData.type === 'canopy_delegation' &&
@@ -485,18 +494,19 @@ export const createEventsSlice: StateCreator<
           ['turn.completed', 'turn.failed', 'error'].includes(
             String(rawData.event.type),
           )));
-    // Scopes owned by the revisioned canonical stream receive their durable
-    // transcript/lifecycle state exclusively through committed
-    // `chat:state-changed` deltas. Terminal and accepted boundaries still run
-    // through the compatibility reducer after that commit for renderer-only
-    // presentation effects (focus-aware unread toasts, notifications, and
-    // immediate banner dismissal); persistence is blocked for revisioned
-    // scopes, so they cannot overwrite canonical state.
     if (revisionedLive && !isPresentationBoundaryEvent) {
       if (!canReceiveWorktreeChatActivity(event.projectId, event.worktreeId)) {
         return;
       }
       if (isTurnDiffEventData(rawData)) {
+        set((state) => {
+          const scope = state.worktreeChats[key];
+          const updated =
+            scope && applyTurnDiffEventToWorktree(scope, event.chatId, rawData);
+          return updated
+            ? { worktreeChats: { ...state.worktreeChats, [key]: updated } }
+            : state;
+        });
         if (rawData.files.length > 0 && !isPairedComputerId(event.projectId)) {
           useProjectsStore
             .getState()
@@ -505,8 +515,6 @@ export const createEventsSlice: StateCreator<
         return;
       }
       if (isAiCreditsRoutingStatusEventData(rawData)) {
-        // Main reports the route it applied but never commits it, so no
-        // canonical delta carries it; the tab keeps it renderer-only.
         const accountProxyRouted = rawData.accountProxyRouted === true;
         set((state) => {
           const worktreeChat = state.worktreeChats[key];
@@ -526,6 +534,32 @@ export const createEventsSlice: StateCreator<
           };
         });
         return;
+      }
+      if (
+        isRecord(rawData) &&
+        rawData.type === CANOPY_SESSION_RESTART_EVENT_TYPE
+      ) {
+        set((state) => {
+          const scope = state.worktreeChats[key];
+          const current = scope?.tabs.find(({ id }) => id === event.chatId);
+          if (
+            !scope ||
+            current?.lastTurnWasResumeAttempt === undefined ||
+            isStaleTurnEvent(current, rawData)
+          )
+            return state;
+          const tabs = scope.tabs.map((tab) =>
+            tab === current
+              ? { ...tab, lastTurnWasResumeAttempt: undefined }
+              : tab,
+          );
+          return {
+            worktreeChats: {
+              ...state.worktreeChats,
+              [key]: { ...scope, tabs },
+            },
+          };
+        });
       }
       if (isRecord(rawData)) {
         const tab = get().worktreeChats[key]?.tabs.find(
@@ -580,7 +614,6 @@ export const createEventsSlice: StateCreator<
           worktreeChats: { ...state.worktreeChats, [key]: updated },
         };
       });
-      // Checkpoint-based changes for this turn -> fast-track a scoped refresh.
       if (rawData.files.length > 0 && !isPairedComputerId(event.projectId)) {
         useProjectsStore
           .getState()
@@ -623,10 +656,10 @@ export const createEventsSlice: StateCreator<
       (isTerminalResult &&
         !isCancellationResult &&
         !suppressDuplicateCodexResult);
-    // A Bot's silent turn (BOTS-05) completes without marking the chat
-    // unread or pinging: main stamps its root terminal event.
     const isUnreadBoundary =
-      isCompletedPresentationBoundary && readBotSilentTurnStamp(data) === null;
+      isCompletedPresentationBoundary &&
+      readBotSilentTurnStamp(data) === null &&
+      readBotQuietTurnStamp(data) === null;
     const memoryUsed = parseOrgMemoryUsedEvent(data);
     if (memoryUsed) {
       if (!get().worktreeChats[key]) {
@@ -642,16 +675,12 @@ export const createEventsSlice: StateCreator<
           if (tab.id !== chatId || memoryUsed.localChatId !== chatId) {
             return tab;
           }
-          // Main-owned queued sends can report the injected context before
-          // their user row reaches the renderer. Keep the bounded metadata in
-          // memory; serialization retains it only after that user row exists.
           changed = true;
           return {
             ...tab,
             memoryByMessageId: {
               ...tab.memoryByMessageId,
               [memoryUsed.localMessageId]: {
-                // The searched org scopes feedback (CAN-3457).
                 ...(memoryUsed.organizationExternalId
                   ? {
                       organizationExternalId: memoryUsed.organizationExternalId,
@@ -782,14 +811,6 @@ export const createEventsSlice: StateCreator<
     }
 
     if (data.type === CANOPY_USER_PROMPT_ACCEPTED_EVENT_TYPE) {
-      // Main-owned sends (Portal, automations, App Advisor) announce the user
-      // prompt before provider dispatch so the transcript opens immediately.
-      // Retire a scheduled-resume banner only after main confirms that the
-      // provider accepted the turn; rejected dispatches intentionally retain
-      // both the visible and persisted recovery state. The acceptance names
-      // the turn it started, so every window ends each earlier interruption's
-      // notice and keeps the one that turn's own limit raised, even when that
-      // limit arrived first (CAN-8555 I3).
       clearUsageLimitBannerForDispatchedUserMessage(
         event.projectId,
         event.worktreeId,
@@ -829,7 +850,6 @@ export const createEventsSlice: StateCreator<
       return;
     }
 
-    // A late failure for a closed chat has no tab left to clear it.
     if (
       currentTabForTurnEvent &&
       data.type === 'error' &&
@@ -843,16 +863,6 @@ export const createEventsSlice: StateCreator<
       });
     }
 
-    // A turn that failed provider authentication (a stale credential the
-    // cached status still reads as signed in): main forces one fresh probe for
-    // a native turn before it emits the error, so drop the renderer's cached
-    // status and re-read it. A confirmed sign-out then reaches billing
-    // readiness and the No billing source notice instead of waiting out the
-    // cache. The re-read forces a probe in main, so it is rate-limited here
-    // with the same cooldown main applies to its own forced probe. Native
-    // turns only, as in main: a turn main routed (AI Credits, a gateway, an
-    // account proxy) reports that route on the tab, and its auth failure says
-    // nothing about the native login.
     if (
       (data.type === 'error' ||
         (data.type === 'result' && data.is_error === true)) &&
@@ -871,12 +881,6 @@ export const createEventsSlice: StateCreator<
       if (authProvider !== null) invalidateAuthStatusAfterFailure(authProvider);
     }
 
-    // Un-archive on new response: if a content-bearing turn event arrives for a
-    // chat that is currently archived (no live tab), bring it back so the
-    // resumed turn streams into a live tab. Terminal/result events are excluded
-    // so a trailing event from the just-archived turn does not immediately
-    // un-archive. Once the tab is live, replay the triggering event so the
-    // first transcript payload is preserved too.
     if (
       !currentTabForTurnEvent &&
       isNewResponseTurnEventData(data) &&
@@ -940,8 +944,6 @@ export const createEventsSlice: StateCreator<
           if (tab.id !== chatId) {
             return tab;
           }
-          // Mirror TUI-initiated settings switches (`/model`,
-          // permission-mode) into the tab so the Canopy pickers follow.
           const settingsPatch: Partial<
             Pick<ChatTab, 'model' | 'planMode' | 'providerType'>
           > = {
@@ -1062,9 +1064,6 @@ export const createEventsSlice: StateCreator<
             return tab;
           }
           changed = true;
-          // Terminal-mode prompts can be typed directly into the TUI, so
-          // default-titled tabs adopt the first imported user message the
-          // same way Canopy-native sends do.
           return {
             ...reconciled,
             ...titlePatch,
@@ -1133,9 +1132,6 @@ export const createEventsSlice: StateCreator<
     const isCancellationTerminal =
       isTerminal && isUserCancellationTerminal(data);
 
-    // The internal interrupt used to rebuild a session during deferred tool
-    // loading is not the turn's terminal result. A real terminal event clears
-    // any stale reload marker before normal settlement continues.
     if (isTerminal) {
       const reloadTab = get().worktreeChats[key]?.tabs.find(
         (candidate) => candidate.id === chatId,
@@ -1209,11 +1205,6 @@ export const createEventsSlice: StateCreator<
 
     let unreadToast: UnreadChatToastOptions | null = null;
     let resultCoveredByPlanReview = false;
-    // OS-notification-only pings fired *unconditionally* on every result
-    // event; the central helper performs focus/context suppression. This path
-    // covers the background case (chat selected but window unfocused) that
-    // the existing first-transition toast misses, and also serves as the
-    // fallback when in-app chat banners are disabled.
     const osChatPings: UnreadChatToastOptions[] = [];
     const isReadOnlyAppAdvisorMirror = isReadOnlyAppAdvisorMirrorTarget(
       event.projectId,
@@ -1227,11 +1218,6 @@ export const createEventsSlice: StateCreator<
 
     dispatchActivityEvent(event.projectId, event.worktreeId, chatId, data);
     if (shouldReconcileBackgroundProcessesAfterTurn(data)) {
-      // Full resolution pass at the turn boundary: the audit-trail read can
-      // prove `completed`/`failed` with the provider's own summary, and the
-      // liveness check against main's live-task set settles anything the
-      // trail cannot account for, so a stale card never waits for the next
-      // hydration to be cleared.
       void useActivityStore
         .getState()
         .resolveBackgroundProcesses(event.projectId, event.worktreeId, [
@@ -1405,11 +1391,6 @@ export const createEventsSlice: StateCreator<
 
       const updatedTabs = wc.tabs.map((tab) => {
         if (tab.id !== chatId) return tab;
-        // Main has already reduced durable transcript and runtime state before
-        // emitting compatibility boundaries for revisioned scopes. Re-running
-        // the provider reducer here can append the same terminal error under a
-        // renderer-generated message id. Keep the compatibility pass limited
-        // to the renderer-only presentation effects below.
         const canonicalLastActivityAt = revisionedLive
           ? state.runtimeByChatId[chatId]?.lastActivityAt
           : undefined;
@@ -1458,15 +1439,10 @@ export const createEventsSlice: StateCreator<
               autoArchiveToggleVisible: undefined,
             }
           : resumedTurnUnreadCleared;
-        // Mark tab unread if a turn completed while user is viewing elsewhere
         if (isResult) {
           const eventProviderType = resolveResultNotificationProviderType(tab);
           const visibleKey = getVisibleWorktreeKey(activeChatSelection(state));
-          // Bot targets: unread unless the chat is seen (CAN-9868), focused
-          // or not.
           const isBotTarget = isBotProjectId(event.projectId);
-          // A collapsed chat panel is not on screen even when it is the
-          // worktree's active tab, so it is not exempt from unread.
           const activeChatHidden = state.hiddenChatTabIds.has(chatId);
           const planExploreActiveChatVisible =
             !isBotTarget &&
@@ -1529,16 +1505,11 @@ export const createEventsSlice: StateCreator<
                 agentResponsePreview,
                 providerType: eventProviderType,
                 requireUnreadBeforeDelivery: true,
-                // An auto-archive chat will be removed from the strip as soon as
-                // this turn finishes, so route the toast to the archive viewer.
                 ...(tab.autoArchive === true
                   ? { openArchivedTranscript: true }
                   : {}),
               };
             } else if (tab.unreadMarkedManually === true) {
-              // A reply on a chat the user marked unread replaces the mark
-              // with an automatic one, so its preview shows the reply. The
-              // chat was already unread: no second toast or worktree key.
               shouldPersistUnread = true;
             }
             return {
@@ -1559,7 +1530,6 @@ export const createEventsSlice: StateCreator<
         updatedTabs.some((tab, index) => tab !== wc.tabs[index]);
       const updated = tabsChanged ? { ...wc, tabs: updatedTabs } : wc;
 
-      // Purge pending plan exits for this chat on terminal events
       let nextPending = state.pendingPlanExits;
       if (isTerminal) {
         const filtered = { ...nextPending };
@@ -1573,9 +1543,6 @@ export const createEventsSlice: StateCreator<
         if (changed) nextPending = filtered;
       }
 
-      // Mark as unread if a turn completed while this worktree is not selected.
-      // Bot targets use the seen rule instead of selected-worktree
-      // visibility — the same predicate the per-tab branch above uses.
       const visibleKey = getVisibleWorktreeKey(activeChatSelection(state));
       const isBotTargetForKey = isBotProjectId(event.projectId);
       const planExploreActiveChatVisibleForKey =
@@ -1639,7 +1606,6 @@ export const createEventsSlice: StateCreator<
       );
     }
 
-    // While background agents run, the chat reports once it is idle again.
     const completionNotice = takeCompletionNotice(
       { projectId: event.projectId, worktreeId: event.worktreeId, chatId },
       { toast: unreadToast, pings: osChatPings },
@@ -1658,7 +1624,6 @@ export const createEventsSlice: StateCreator<
       );
     }
 
-    // Refresh diff stats when an agent turn completes
     if (isTerminal) {
       if (!isPairedComputerId(event.projectId)) {
         useProjectsStore
@@ -1674,19 +1639,10 @@ export const createEventsSlice: StateCreator<
     let updatedWc = get().worktreeChats[key];
     let updatedTab = updatedWc?.tabs.find((t) => t.id === chatId);
 
-    // Plan-detection scan: fire-and-forget after each completed turn so newly
-    // referenced file paths can be matched against detection rules. Additive;
-    // dedup inside scanDetectedPlans makes repeated calls safe.
     const isCompletedResult = isCompletedPresentationBoundary;
     if (isCompletedResult && updatedTab) {
       triggerPlanDetectionScan(updatedTab, event.projectId, event.worktreeId);
     }
-
-    // Detect stale session resume: the SDK tried to resume an expired session
-    // and completed almost instantly with zero assistant output. We exclude
-    // explicit UI cancels and known cancel result strings, but still accept any
-    // other result string because the SDK may emit its own terminal message
-    // before the safety-net finally block runs.
 
     const updatedTabProvider: AgentProviderType | undefined =
       updatedTab?.providerType ??
@@ -1712,7 +1668,11 @@ export const createEventsSlice: StateCreator<
         isTerminal,
         isCancellationTerminal,
         provider: updatedTabProvider,
-        lastTurnWasResumeAttempt: updatedTab.lastTurnWasResumeAttempt,
+        lastTurnWasResumeAttempt: hasSessionRestartAfterLastUser(
+          updatedTabMessages,
+        )
+          ? false
+          : updatedTab.lastTurnWasResumeAttempt,
         hasEmptyCompletionRecovery:
           updatedTab.emptyCompletionRecovery !== undefined,
         cancelRequestedByUser: updatedTab.cancelRequestedByUser,
@@ -1722,6 +1682,7 @@ export const createEventsSlice: StateCreator<
         hasExplicitExpirySignal,
         lastTurnDurationMs: () =>
           getLastCompletedTurnDuration(updatedTabMessages),
+        refusedBeforeStart: isRefusedBeforeStartErrorData(data),
       });
 
     if (shouldDetectStaleSession && updatedTab) {
@@ -1734,16 +1695,7 @@ export const createEventsSlice: StateCreator<
 
           const tabs = currentWc.tabs.map((tab) =>
             tab.id === chatId
-              ? {
-                  ...tab,
-                  sdkSessionId: undefined,
-                  claudeForkSessionOnNextSend: undefined,
-                  staleSessionDetected: staleSessionInfo,
-                  staleSessionResumeId: tab.sdkSessionId,
-                  lastTurnWasResumeAttempt: undefined,
-                  cancelRequestedByUser: undefined,
-                  readOnly: true,
-                }
+              ? { ...tab, ...staleSessionTabPatch(tab, staleSessionInfo) }
               : tab,
           );
           const updated = { ...currentWc, tabs };
@@ -1757,6 +1709,30 @@ export const createEventsSlice: StateCreator<
 
         updatedWc = get().worktreeChats[key];
         updatedTab = updatedWc?.tabs.find((t) => t.id === chatId);
+        if (updatedTab?.role === 'primary') {
+          const scope = {
+            projectId: event.projectId,
+            worktreeId: event.worktreeId,
+          };
+          if (isScopeRevisionedLive(get(), scope.projectId, scope.worktreeId))
+            void get().dispatchChatCommand(
+              scope,
+              {
+                type: 'chat.patch_tab_settings',
+                tabId: chatId,
+                patch: { sdkSessionId: null },
+              },
+              { quietIfUnavailable: true },
+            );
+          if (typeof data.canopy_turn_user_message_id === 'string')
+            composerRecoveryStore.recordAbort(
+              composerRecoveryKey({ ...scope, chatId }),
+              {
+                lastUserMessageId: data.canopy_turn_user_message_id,
+                userMessageCount: 0,
+              },
+            );
+        }
       }
     } else if (
       isTerminal &&
@@ -1795,14 +1771,6 @@ export const createEventsSlice: StateCreator<
       return;
     }
 
-    // Host-owned rows drain in the main process. When one is about to
-    // continue the conversation: drop a pending plan-exit card — the queued
-    // feedback supersedes it and main dispatches it as the next turn. In a
-    // legacy scope also keep the tab visibly working across the terminal (the
-    // legacy renderer drain re-sent synchronously, so the UI never flicked to
-    // idle). A revisioned scope never does: main writes `starting` when it
-    // dequeues the row, and a local `streaming` here would outlive a drain
-    // that never happens. An edit-locked head will not drain, so idle stands.
     if (
       (updatedTab?.status === 'idle' || updatedTab?.status === 'error') &&
       updatedTab.queuedMessages[0]?.hostQueueEntryId !== undefined
@@ -1811,8 +1779,6 @@ export const createEventsSlice: StateCreator<
         !revisionedScopeKnown &&
         updatedTab.status === 'idle' &&
         updatedTab.queuedMessages[0]?.editLocked !== true;
-      // Only the legacy optimistic start clears here. Revisioned scopes wait
-      // for main's accepted-start delta; an edit-locked head has not started.
       const retirePlanRequest =
         keepStreaming && retiresSupersededPlanExit(updatedTab);
       const clearPlanCard = retirePlanRequest;
@@ -1853,10 +1819,6 @@ export const createEventsSlice: StateCreator<
       }
     }
 
-    // Renderer-local drain for rows the host queue does not own (cowork
-    // chats stay renderer-queued in v1; host-owned rows carry
-    // hostQueueEntryId and drain in the main process). Mirrors the original
-    // terminal flush: short delay after error so the subprocess can clean up.
     if (
       (updatedTab?.status === 'idle' || updatedTab?.status === 'error') &&
       updatedTab.queuedMessages.length > 0 &&
@@ -1868,18 +1830,21 @@ export const createEventsSlice: StateCreator<
         const currentWc = get().worktreeChats[key];
         const currentTab = currentWc?.tabs.find((t) => t.id === chatId);
         if (!currentTab || currentTab.queuedMessages.length === 0) return;
-        if (currentTab.queuedMessages[0]?.hostQueueEntryId !== undefined) {
+        if (
+          currentTab.queuedMessages[0]?.hostQueueEntryId !== undefined ||
+          currentTab.queuedMessages[0]?.queuedHookQueueId !== undefined
+        ) {
           return;
         }
         if (currentTab.editingQueuedMessageIndex === 0) return;
 
         const [nextMessage, ...remaining] = currentTab.queuedMessages;
+        if (!ownsLocalSend(nextMessage.dispatchOptions?.localAccountEpoch))
+          return;
         const isForceQueuedMessageFlush =
           currentTab.forceQueuedMessageCancelPending === true;
-        const restoredAttachments = attachmentMetasFromPaths(
-          nextMessage.attachmentPaths,
-          nextMessage.attachmentPromptContexts,
-        );
+        const { pendingAttachments, options: attachmentOptions } =
+          queuedSendAttachments(currentTab.pendingAttachments, nextMessage);
         set((state) => {
           const wc2 = state.worktreeChats[key];
           if (!wc2) return state;
@@ -1893,7 +1858,7 @@ export const createEventsSlice: StateCreator<
             return {
               ...t,
               queuedMessages: remaining,
-              pendingAttachments: restoredAttachments,
+              pendingAttachments,
               forceQueuedMessageCancelPending: isForceQueuedMessageFlush
                 ? undefined
                 : t.forceQueuedMessageCancelPending,
@@ -1923,7 +1888,20 @@ export const createEventsSlice: StateCreator<
             chatId,
           },
           nextMessage.inputMode,
-          nextMessage.dispatchOptions,
+          keepDequeuedTerminalPrompt(
+            {
+              projectId: event.projectId,
+              worktreeId: event.worktreeId,
+              chatId,
+            },
+            nextMessage,
+            attachmentOptions
+              ? {
+                  ...queuedDraftOptions(nextMessage.dispatchOptions),
+                  ...attachmentOptions,
+                }
+              : queuedDraftOptions(nextMessage.dispatchOptions),
+          ),
         );
       };
 
@@ -1944,11 +1922,14 @@ export const createEventsSlice: StateCreator<
     recordWorktreeChatTouch(wtKey);
     installRuntimeDivergenceDetectorSafely();
     const queuedMessage = event.queuedMessage;
+    const hookRow: QueuedChatMessage | undefined = queuedMessage && {
+      text: queuedMessage.text,
+      reason: queuedMessage.reason,
+      queuedHookQueueId: queuedMessage.queueId,
+      ...(queuedMessage.forceLocked && { forceLocked: true }),
+    };
     const isQueuedPlaceholder = queuedMessage !== undefined;
     let insertedIntoLoadedWorktree = false;
-    // A real start in a revisioned scope takes its status from canonical
-    // runtime; until main reports the hook's turn it shows as starting
-    // through a lease. Legacy scopes keep the optimistic `streaming`.
     const canonicalOwnsStatus = isScopeRevisionedLive(
       get(),
       event.projectId,
@@ -1986,11 +1967,61 @@ export const createEventsSlice: StateCreator<
         !isQueuedPlaceholder &&
         existingTab?.queuedHookPlaceholder === true &&
         wc.activeTabId === event.chatId;
-      // The canonical change stream may have already projected this tab's
-      // prompt, live timer, or even its completed turn before the earlier
-      // hook-started payload reaches the renderer. Keep the newer canonical
-      // tab intact; this event can still select it. A queued hook placeholder
-      // is renderer-owned and must be replaced when its real tab starts.
+      if (
+        existingTab &&
+        (existingTab.queuedHookPlaceholder
+          ? existingTab.queuedHookChatCreated && hookRow?.forceLocked
+          : hookRow?.forceLocked ||
+            existingTab.queuedMessages.some(
+              (row) => row.queuedHookQueueId !== undefined,
+            ))
+      ) {
+        const otherRows = existingTab.queuedMessages.filter(
+          (row) => row.queuedHookQueueId === undefined,
+        );
+        const queuedMessages = hookRow ? [...otherRows, hookRow] : otherRows;
+        return {
+          worktreeChats: {
+            ...state.worktreeChats,
+            [wtKey]: {
+              ...wc,
+              tabs: wc.tabs.map((tab) =>
+                tab === existingTab
+                  ? keepOpenEdit(tab, { ...tab, queuedMessages })
+                  : tab,
+              ),
+            },
+          },
+        };
+      }
+      if (existingTab && queuedMessage) {
+        const mutationKey = `${wtKey}/${event.chatId}`;
+        const refreshed = refreshQueuedHookStatus(
+          existingTab,
+          event,
+          event.queuedHookStatusOnly
+            ? undefined
+            : {
+                snapshot: fromPersistedTab(event.tab),
+                get,
+                pendingPlan: hasPendingPlanMutation(get, mutationKey),
+                pendingModel:
+                  state.pendingModelChanges[mutationKey] !== undefined,
+              },
+        );
+        if (refreshed === existingTab) return state;
+        return {
+          worktreeChats: {
+            ...state.worktreeChats,
+            [wtKey]: {
+              ...wc,
+              tabs: wc.tabs.map((tab) =>
+                tab === existingTab ? refreshed : tab,
+              ),
+            },
+          },
+        };
+      }
       if (
         existingTab &&
         state.chatStateSync[wtKey]?.phase === 'live' &&
@@ -2006,8 +2037,6 @@ export const createEventsSlice: StateCreator<
           },
         };
       }
-      // Keep user follow-ups on repeated placeholder delivery and on start.
-      // Replace the hook bubble on replay; consume it when the chat starts.
       const preservedLocalQueuedMessages =
         existingTab?.queuedHookPlaceholder === true
           ? existingTab.queuedMessages.filter(
@@ -2016,34 +2045,32 @@ export const createEventsSlice: StateCreator<
                 message.hostQueueEntryId === undefined,
             )
           : [];
-      const nextLocalQueuedMessages = queuedMessage
-        ? [
-            {
-              text: queuedMessage.text,
-              reason: queuedMessage.reason,
-              queuedHookQueueId: queuedMessage.queueId,
-            },
-            ...preservedLocalQueuedMessages,
-          ]
+      const nextLocalQueuedMessages = hookRow
+        ? [hookRow, ...preservedLocalQueuedMessages]
         : preservedLocalQueuedMessages;
       const preservedQueuedMessages = preserveHostQueueMirror(
         existingTab?.queuedMessages,
         nextLocalQueuedMessages,
       );
+      const snapshot = fromPersistedTab(event.tab);
       const baseNextTab: ChatTab = queuedMessage
         ? {
-            ...fromPersistedTab(event.tab),
+            ...snapshot,
             status: 'idle',
             error: null,
             queuedMessages: preservedQueuedMessages,
             queuedHookPlaceholder: true,
+            queuedHookStatusOrder: queuedMessage.statusOrder,
             ...(queuedMessage.hookInfo
               ? { queuedHookInfo: queuedMessage.hookInfo }
               : {}),
             lastEventAt: Date.now(),
           }
         : {
-            ...fromPersistedTab(event.tab),
+            ...snapshot,
+            ...(existingTab?.queuedHookChatCreated
+              ? { approvalMode: existingTab.approvalMode }
+              : {}),
             status: startedStatus,
             error: startedError,
             ...(hookLease ? { sendingLease: hookLease } : {}),
@@ -2053,11 +2080,22 @@ export const createEventsSlice: StateCreator<
       hookLeaseIssued = hookLease !== undefined;
       const nextTabWithSettings = applyQueuedHookPlaceholderTabSettings(
         baseNextTab,
-        !isQueuedPlaceholder ? existingTab : undefined,
+        !isQueuedPlaceholder &&
+          !existingTab?.queuedMessages.some(
+            (row) => row.queuedHookQueueId && row.forceLocked,
+          )
+          ? existingTab
+          : undefined,
+      );
+      const nextTabWithInputs = keepUnsentAttachments(
+        nextTabWithSettings,
+        existingTab,
       );
       const nextTab = preserveHostQueueSummaryForTab(
         existingTab,
-        nextTabWithSettings,
+        existingTab
+          ? keepOpenEdit(existingTab, nextTabWithInputs)
+          : nextTabWithInputs,
       );
       const updatedTabs =
         existingIndex >= 0
@@ -2081,17 +2119,8 @@ export const createEventsSlice: StateCreator<
     }
 
     if (insertedIntoLoadedWorktree) {
-      // For queued placeholders, skip the save and the discovery request:
-      // the placeholder is transient until the matching start event arrives,
-      // and `toPersistedTabs` keeps it out of disk regardless. Discovery is
-      // deferred to the start event so an early reload does not fire a
-      // discovery request against a placeholder that may be cancelled.
       if (!isQueuedPlaceholder) {
         const updated = get().worktreeChats[wtKey];
-        // Opening the placeholder while it waited kept the selection local
-        // (main did not know the tab yet). Now that the chat is canonical,
-        // carry that selection over, or main's next refresh would snap the
-        // view back to its own active tab.
         if (
           selectedPlaceholderStarted &&
           !event.activateTab &&
@@ -2123,17 +2152,57 @@ export const createEventsSlice: StateCreator<
   handleHookQueueRemoved: (event): void => {
     const key = `${event.projectId}/${event.worktreeId}`;
     discardPendingHookPlaceholder(key, event.queueId);
+    const draft = get().getTabDraft(event.chatId);
+    let kept = false;
     set((state) => {
       const wc = state.worktreeChats[key];
       const tab = wc?.tabs.find((candidate) => candidate.id === event.chatId);
       if (
         !wc ||
-        tab?.queuedHookPlaceholder !== true ||
+        !tab ||
         !tab.queuedMessages.some(
           (message) => message.queuedHookQueueId === event.queueId,
         )
       )
         return state;
+      const queuedMessages = tab.queuedMessages.filter(
+        (row) => row.queuedHookQueueId !== event.queueId,
+      );
+      if (!tab.queuedHookPlaceholder) {
+        return {
+          worktreeChats: {
+            ...state.worktreeChats,
+            [key]: {
+              ...wc,
+              tabs: wc.tabs.map((candidate) =>
+                candidate === tab
+                  ? keepOpenEdit(tab, { ...tab, queuedMessages })
+                  : candidate,
+              ),
+            },
+          },
+        };
+      }
+      const rest = withoutQueuedHook(tab, queuedMessages);
+      kept =
+        !state.closingChatTabs[key]?.has(event.chatId) &&
+        !isPristineChatTab(rest, {
+          ...state,
+          tabDrafts: draft ? { [event.chatId]: draft } : {},
+        });
+      if (kept) {
+        return {
+          worktreeChats: {
+            ...state.worktreeChats,
+            [key]: {
+              ...wc,
+              tabs: wc.tabs.map((candidate) =>
+                candidate === tab ? rest : candidate,
+              ),
+            },
+          },
+        };
+      }
       const tabs = wc.tabs.filter((candidate) => candidate.id !== event.chatId);
       return {
         worktreeChats: {
@@ -2149,6 +2218,7 @@ export const createEventsSlice: StateCreator<
         },
       };
     });
+    if (kept) saveKeptHookTab(event, event.chatId, get);
   },
 
   handleSessionImported: (event): void => {
@@ -2157,9 +2227,6 @@ export const createEventsSlice: StateCreator<
     set((state) => {
       const wc = state.worktreeChats[wtKey];
       if (!wc || !hydratedKeys.has(wtKey)) {
-        // Main persisted the imported tab before broadcasting this event. An
-        // unopened worktree should hydrate from that durable copy instead of
-        // manufacturing a parallel renderer-only state entry.
         return state;
       }
 
@@ -2194,14 +2261,9 @@ export const createEventsSlice: StateCreator<
       }
 
       if (!event.activateTab) {
-        // Honor the event contract: a non-activating import must not yank
-        // the user away from whatever surface they are on.
         return;
       }
       if (isCoworkChatTarget(event.projectId)) {
-        // Break the chatStore -> events -> standaloneChatStore -> chatStore
-        // cycle while routing the imported Work Entry through Cowork's
-        // canonical navigation path.
         const { useStandaloneChatStore } =
           await import('../../standaloneChatStore');
         const standaloneStore = useStandaloneChatStore.getState();
@@ -2255,11 +2317,6 @@ export const createEventsSlice: StateCreator<
     const initial = get();
     const allChats = initial.worktreeChats;
 
-    // In a revisioned-live scope canonical runtime decides, from an awaited
-    // fresh read: a streaming tab, and an idle tab whose cached runtime says
-    // a turn is running. Legacy scopes, Claude terminal-mode chats (main does
-    // not project terminal turns) and chats main has no runtime for keep the
-    // session probe below.
     const canonicalTargets: {
       key: string;
       projectId: string;
@@ -2270,8 +2327,6 @@ export const createEventsSlice: StateCreator<
     const toVerify: { projectId: string; worktreeId: string; key: string }[] =
       [];
     for (const [key, wc] of Object.entries(allChats)) {
-      // Key format is "projectId/worktreeId" — use indexOf to handle
-      // any future key format safely
       const slashIdx = key.indexOf('/');
       const projectId = key.slice(0, slashIdx);
       const worktreeId = key.slice(slashIdx + 1);
@@ -2352,9 +2407,7 @@ export const createEventsSlice: StateCreator<
               state = (
                 await confirmCanonicalTurn({ projectId, worktreeId, chatId })
               ).state;
-            } catch {
-              // A failed read is unknown, and unknown changes nothing.
-            }
+            } catch {}
             return { key, projectId, worktreeId, chatId, runtime, state };
           },
         ),
@@ -2362,8 +2415,6 @@ export const createEventsSlice: StateCreator<
     ]);
 
     let anyStillPreserved = false;
-    // A dropped session or a terminal turn ends the root turn, not its
-    // background children: the live-task mirror decides which stay open.
     const liveTasks = useLiveBackgroundTaskStore.getState();
     set((state) => {
       let changed = false;
@@ -2375,8 +2426,6 @@ export const createEventsSlice: StateCreator<
           anyStillPreserved = true;
           continue;
         }
-        // A runtime patch that landed during the read is newer than it, and
-        // has already projected the tab.
         if (state.runtimeByChatId[result.chatId] !== result.runtime) continue;
         const wc = nextChats[result.key];
         if (!wc) continue;
@@ -2434,8 +2483,6 @@ export const createEventsSlice: StateCreator<
           if (canonicalChatKeys.has(`${key}/${tab.id}`)) return tab;
           if (activeSet.has(tab.id)) return tab;
           const runtime = state.runtimeByChatId[tab.id];
-          // Canonical turn ownership outlives a worker's startup/interrupt gap.
-          // Only main's terminal transition may settle an accepted live turn.
           if (
             runtime?.activeTurn &&
             ['starting', 'streaming', 'completing', 'awaiting_input'].includes(
@@ -2444,8 +2491,6 @@ export const createEventsSlice: StateCreator<
           ) {
             return tab;
           }
-          // Legacy scopes only: with no canonical runtime, the reload marker
-          // is the one record that the turn outlives its session gap.
           if (tab.deferredToolsReload) {
             anyStillPreserved = true;
             return tab;
@@ -2464,12 +2509,6 @@ export const createEventsSlice: StateCreator<
             anyStillPreserved = true;
             return tab;
           }
-          // The session dropping out of `activeChatIds` is exactly what
-          // happens the instant a tool-approval or ask-user prompt pauses
-          // the turn. The backend prompt promise has no timeout (fail
-          // closed by design — see docs/tool-approvals.md), so force-closing
-          // here would stamp a synthetic 'Cancelled' result and permanently
-          // hide the pending card. Skip the close and keep polling.
           if (
             hasPendingPromptForLiveTab(tab, {
               projectId,
@@ -2512,9 +2551,6 @@ export const createEventsSlice: StateCreator<
       return changed ? { worktreeChats: nextChats } : state;
     });
 
-    // If any streaming tab is still being preserved by the grace window,
-    // schedule another verification pass so it eventually settles once the
-    // window expires or a terminal event arrives.
     if (anyStillPreserved) {
       scheduleStreamingVerification();
     }

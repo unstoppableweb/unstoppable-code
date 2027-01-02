@@ -6,22 +6,9 @@ import type {
   DeliveredApprovalRequest,
 } from './approval-requests';
 
-/*
- * Approval requests served to an interface in another process, through its
- * client lease (CAN-6995 S4, ADR 22a rule 4). A request belongs to the lease
- * that asked for it. While that lease is bound to a connection the request is
- * shown there and only that connection may answer it. Inside the ADR 13a
- * reconnect grace nothing is bound, so the request waits unanswerable and is
- * shown again when the same client comes back with `previousLeaseId`. When
- * the lease ends, released or evicted, no eligible client remains and the
- * request is cancelled, which the approval session treats as a denial.
- */
-
 export const APPROVAL_LEASE_ENDED_REASON = 'approval_lease_ended';
 
-/** What a request needs of the daemon's client lease registry (`daemon/leases.ts`). */
 export interface ApprovalLeaseSource {
-  /** The bound connection; null inside the reconnect grace or once ended. */
   holder(leaseId: string): string | null;
   onEnd(
     listener: (
@@ -32,9 +19,7 @@ export interface ApprovalLeaseSource {
   onChange(listener: () => void): () => void;
 }
 
-/** Reaches the connection that holds a request's lease. */
 export interface LeaseApprovalSink<TPresentation> {
-  /** Shows the request on that connection; false when it could not be sent. */
   deliver(
     connectionId: string,
     request: DeliveredApprovalRequest<TPresentation>,
@@ -63,7 +48,6 @@ function until(
   });
 }
 
-/** The clients of one request: the connection holding `leaseId`. A responder is a connection id. */
 export function leaseApprovalPort<TPresentation>(
   leases: ApprovalLeaseSource,
   leaseId: string,
@@ -74,10 +58,6 @@ export function leaseApprovalPort<TPresentation>(
   const presence: ApprovalDeliveryPresence = {
     attached: () => holder() !== null,
     whenAttached: (signal) => until(leases, () => holder() !== null, signal),
-    // A lease that moves straight to another connection is a detach too, so
-    // the request is shown again on the connection that may now answer it.
-    // Compare with the holder seen when the wait starts, not the last
-    // delivery: a re-attach during revalidation delivers nothing.
     whenDetached: (signal) => {
       const seen = holder();
       return until(leases, () => holder() !== seen || seen === null, signal);
@@ -106,10 +86,6 @@ export function leaseApprovalPort<TPresentation>(
   return port;
 }
 
-/**
- * Cancels the open requests of each lease that ends (ADR 22a rule 4: zero
- * eligible leases denies). Returns the unsubscribe.
- */
 export function cancelApprovalsOnLeaseEnd<TPresentation>(
   leases: ApprovalLeaseSource,
   broker: Pick<CoreApprovalRequests<TPresentation>, 'pending' | 'cancel'>,
@@ -121,11 +97,6 @@ export function cancelApprovalsOnLeaseEnd<TPresentation>(
   });
 }
 
-/**
- * Chat-wait presence over leases: a scope has a client while the lease that
- * serves it is bound. A lease inside its reconnect grace is not, so a new
- * question or approval fails at once with no client.
- */
 export function leaseChatWaitPresence(
   leases: ApprovalLeaseSource,
   leaseFor: (scope: ChatWaitScope | null) => string | null,

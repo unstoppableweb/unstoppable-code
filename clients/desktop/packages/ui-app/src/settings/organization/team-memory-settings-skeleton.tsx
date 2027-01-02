@@ -19,17 +19,10 @@ import { ROLE_LABEL } from './team-role-label';
 import { useSettingsPrivacy } from '../host/settings-host';
 import type { MemoryParticipationMember } from './team-api';
 
-/**
- * The Memory participation card's rows and loading state, light so the
- * organization Settings route skeleton can draw it before the page's
- * sections load.
- */
-
 export const MEMORY_PARTICIPATION_TITLE = 'Memory participation';
 export const MEMORY_PARTICIPATION_SUBTITLE =
   'Choose whose organization conversations can be used to build shared memory.';
 
-/** The note at the top of the card's box. */
 export function MemoryParticipationNote(): JSX.Element {
   return (
     <p className="pt-2 text-xs fg-secondary">
@@ -41,7 +34,6 @@ export function MemoryParticipationNote(): JSX.Element {
 
 const noop = (): void => undefined;
 
-/** The sample rows when the member count is unknown. */
 const DEFAULT_SAMPLE_COUNT = 2;
 
 function sampleMember(index: number): MemoryParticipationMember {
@@ -55,16 +47,11 @@ function sampleMember(index: number): MemoryParticipationMember {
   };
 }
 
-/**
- * The member list while it loads: the real rows with sample members inside
- * `Skeleton`, one per member when the count is known.
- */
 export function MemoryParticipationSkeleton({
   orgName,
   count = DEFAULT_SAMPLE_COUNT,
 }: {
   orgName: string;
-  /** The organization's member count, when known. */
   count?: number;
 }): JSX.Element {
   return (
@@ -89,7 +76,6 @@ export function MemoryParticipationSkeleton({
   );
 }
 
-/** The whole card before the page loads. */
 export function MemoryParticipationCardSkeleton({
   orgName,
   count,
@@ -115,7 +101,6 @@ export function MemoryParticipationCardSkeleton({
   );
 }
 
-/** One member's row: who they are and whether memory includes them. */
 export function MemoryParticipationRow({
   member,
   orgName,
@@ -127,7 +112,6 @@ export function MemoryParticipationRow({
   busy: boolean;
   onToggle: (next: boolean) => void;
 }): JSX.Element {
-  // Replay blocks who the member is, as the host's privacy rules say.
   const { blockClassName } = useSettingsPrivacy();
   return (
     <li
@@ -156,11 +140,6 @@ export function MemoryParticipationRow({
   );
 }
 
-/**
- * Neutral, admin-only note that a member's chats have not reached organization
- * memory recently (CAN-3383). It reports this one metric and nothing else: no
- * cause, and no claim about the member's other work.
- */
 function QuietParticipationLabel({
   userId,
   orgName,
@@ -180,7 +159,8 @@ function QuietParticipationLabel({
         <ControlButton
           data-settings-control="disclosure"
           data-testid={`memory-participation-quiet-${userId}`}
-          presentation="participation-tooltip-trigger"
+          presentation="agent-block-output"
+          appearance={{ touch: 'contained' }}
         >
           No recent chat contributions
         </ControlButton>

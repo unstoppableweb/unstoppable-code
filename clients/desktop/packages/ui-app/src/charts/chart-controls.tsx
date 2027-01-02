@@ -22,7 +22,6 @@ export interface SegmentedPickerProps<T extends string> {
   value: T;
   options: ReadonlyArray<SegmentedPickerOption<T>>;
   testIdPrefix: string;
-  /** Accessible name for the group. */
   label: string;
   onChange: (value: T) => void;
 }

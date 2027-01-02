@@ -7,8 +7,6 @@ interface VisibilityRealm {
   readonly callbacks: Map<Element, (visible: boolean) => void>;
 }
 
-// One observer per window realm (main or popped-out), shared by every
-// reference label of every provider.
 const realms = new WeakMap<Window, VisibilityRealm>();
 
 function observeVisibility(
@@ -41,11 +39,6 @@ function observeVisibility(
   };
 }
 
-/**
- * Hold `watch(target)` while the element is on screen and release it when it
- * leaves. A new `epoch` (an identity reset dropped every registration)
- * registers again.
- */
 export function useWatchWhileVisible<T>(
   ref: RefObject<HTMLElement | null>,
   watch: (target: T) => () => void,

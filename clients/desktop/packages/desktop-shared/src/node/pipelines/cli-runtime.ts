@@ -3,7 +3,10 @@ import type { CopilotPromptHost } from './copilot-prompt-runner';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { createHash } from 'node:crypto';
-import { getCanopyDataDir } from '@canopy/execution-engine/canopy-paths';
+import {
+  getCanopyDataDir,
+  getCanopySecureDataDir,
+} from '@canopy/execution-engine/canopy-paths';
 import { readPreferencesEnvelopeRecord } from '@canopy/protocol/preferences';
 import {
   getCursorRuntimeRootDir,
@@ -38,7 +41,6 @@ import {
 } from '../cursor/runtime-metadata';
 import {
   codexTranscriptEventsHaveAgentActivity,
-  createCodexCapabilitySnapshotId,
   createCodexCapabilitySnapshotIds,
   configureCodexRuntimeHostHooks,
   createCodexRuntimeService,
@@ -54,7 +56,12 @@ import {
   isForeignThreadTokenUsageEvent,
   projectCodexRuntimeEvent,
 } from '@canopy/execution-engine/node/codex-runtime';
+import { daemonHostSandboxDeniedReadPaths } from '@canopy/execution-engine/node/codex-runtime/confined-sandbox';
 import { resolvePlugins } from '@canopy/execution-engine/node/plugins/plugin-resolver';
+import {
+  fillStandaloneMcpValues,
+  type StandaloneMcpValuesReader,
+} from '@canopy/execution-engine/node/plugins/standalone-mcp-values';
 import { resolveCodexMockAppServerOverride } from '@canopy/execution-engine/node/e2e-mock-env';
 import {
   CODEX_STRUCTURED_OUTPUT_RETRY_ATTEMPTS,
@@ -77,6 +84,7 @@ import { classifyAgentFailure } from '@canopy/execution-engine/agent-failures';
 import type { JsonValue } from '@canopy/execution-engine/node/codex-runtime/generated/serde_json/JsonValue';
 import { isJsonValue } from '@canopy/execution-engine/node/codex-runtime/rollout-seed';
 import { isRecord } from '@canopy/execution-engine/node/lib/type-guards';
+import { savedPairedDeviceProjects } from '@canopy/execution-engine/node/pipelines/paired-device-projects';
 import { buildCodexPipelineThreadConfig } from '@canopy/execution-engine/node/pipelines/codex-preferences';
 import {
   codexNativeMemoryThreadConfig,
@@ -100,78 +108,30 @@ import { buildCodexCompatibleOllamaConfig } from '../ollama';
 import { spawnProviderProcessDirect } from '../provider-process/spawn';
 
 export interface CliRuntimeArgs {
-  /** Execution-only host injection; construction acquires no resources. */
   pipelineHostActions?: PipelineHostActions;
-  /** Trusted host owns the live Copilot rollout, verified installation and selected account.
-   * Standalone CLI has no rollout authority and fails closed when this is absent. */
   copilotHost?: CopilotPromptHost;
   opencodeHost?: OpenCodePromptHost;
   cwd: string;
   pipelinePath?: string;
   executionsDir?: string;
   bundledActionsDir?: string;
-  /**
-   * Real organization model-policy gate, injected by a host that can read the
-   * encrypted cloud account (Electron main). Absent in a standalone CLI
-   * process — see {@link CLI_ORG_MODEL_POLICY_NOT_ENFORCEABLE_REASON}.
-   */
   isModelBlockedByOrgPolicy?: (modelId: string) => Promise<boolean>;
-  /**
-   * Real "is any org model policy active" signal, injected by the same host
-   * that can supply {@link CliRuntimeArgs.isModelBlockedByOrgPolicy}. Absent in
-   * a standalone CLI process for the identical reason — see
-   * {@link CLI_ORG_MODEL_POLICY_NOT_ENFORCEABLE_REASON}.
-   */
   isOrgModelPolicyActive?: () => Promise<boolean>;
+  readStandaloneMcpValues?: StandaloneMcpValuesReader;
 }
 
 interface CliRuntimeDependencies {
-  /** @internal Test seam for exercising pinned runtimes on unsupported CI hosts. */
   cursorHost?: {
     platform: string;
     arch: string;
   };
-  /**
-   * @internal Test seam: the pinned full-tree digest a staged fixture runtime
-   * must match, standing in for the manifest's `filesSha256` the way the
-   * desktop's E2E fixture archive carries its own digests. The tree is still
-   * hashed and compared; production never supplies this.
-   */
   cursorRuntimeDigest?: string;
 }
 
-/**
- * Why a standalone CLI process cannot evaluate the org model policy.
- *
- * The policy lives in the enforced-settings block of the cloud account file,
- * which is encrypted with Electron's `safeStorage` (see
- * `apps/desktop-app/src/main/lib/canopy-cloud-account-store.ts`). Decrypting it
- * requires the OS-keychain-backed `electron.safeStorage` key, and
- * `apps/desktop-cli` must never import Electron — `npm run
- * check:electron-boundary` fails the build if it does, because the packaged SEA
- * CLI has no Electron runtime. There is no plaintext projection of the policy
- * on disk for a non-Electron process to read.
- */
-export const CLI_ORG_MODEL_POLICY_NOT_ENFORCEABLE_REASON =
-  'The organization model policy is stored in the Electron safeStorage-encrypted cloud account and cannot be read without Electron.';
-
-/**
- * Deliberate, visible non-enforcement for standalone CLI runs. The
- * `ExecutionRuntime.isModelBlockedByOrgPolicy` member is required precisely so
- * this exemption has to be written down here rather than created by omission.
- */
 function cliOrgModelPolicyFallback(): Promise<boolean> {
   return Promise.resolve(false);
 }
 
-/**
- * Same deliberate, visible non-enforcement for the "is a policy active" signal.
- * A standalone CLI process cannot read the policy at all, so it cannot know one
- * is active either; reporting `false` keeps the CLI on the exact behavior it
- * has today (no default-model pinning) rather than pinning a model nobody
- * asked for. `ExecutionRuntime.isOrgModelPolicyActive` is required so this
- * exemption has to be written down here rather than created by omission.
- */
 function cliOrgModelPolicyActiveFallback(): Promise<boolean> {
   return Promise.resolve(false);
 }
@@ -208,7 +168,6 @@ export function createCliStdioMcpServerConfig(
   };
 }
 
-/** Set once by the CLI before any command runs (CAN-4117). */
 export function configureCliCodexRuntime(options: {
   mcpLauncher: CodexMcpLauncherCommand;
 }): void {
@@ -219,6 +178,12 @@ export function configureCliCodexRuntime(options: {
   };
 }
 
+function cliSandboxDeniedReadPaths(): readonly string[] {
+  return daemonHostSandboxDeniedReadPaths(getCanopyDataDir(), {
+    secureDataRoot: getCanopySecureDataDir(),
+  });
+}
+
 function getCliCodexRuntimeService(): CodexRuntimeService {
   const mcpLauncher = cliCodexMcpLauncher;
   if (!mcpLauncher) throw new CodexMcpLauncherUnavailableError();
@@ -227,12 +192,11 @@ function getCliCodexRuntimeService(): CodexRuntimeService {
     .then(() => undefined)
     .catch(() => undefined);
   const hooks = getCodexRuntimeHostHooks();
-  // CAN-10040: the share record, so the guard overrides only share-named
-  // marketplaces in the CLI's app-servers. A host that set it keeps its own.
-  if (!hooks.sharedPluginDataDir)
+  if (!hooks.sharedPluginDataDir || !hooks.sandboxDeniedReadPaths)
     configureCodexRuntimeHostHooks({
-      ...hooks,
       sharedPluginDataDir: getCanopyDataDir,
+      sandboxDeniedReadPaths: cliSandboxDeniedReadPaths,
+      ...hooks,
     });
   cliCodexRuntimeService ??= createCodexRuntimeService({
     capabilityStore: cliCodexCapabilityStore,
@@ -310,13 +274,6 @@ export function cliHttpMcpAuthorityId(
     .digest('hex');
 }
 
-export function createCliCodexCapabilitySnapshotId(
-  options: Parameters<typeof createCodexCapabilitySnapshotId>[0],
-): string {
-  return createCodexCapabilitySnapshotId(options);
-}
-
-/** The snapshot id, and fingerprint v1's for the same capabilities (CAN-6168). */
 export function createCliCodexCapabilitySnapshotIds(
   options: Parameters<typeof createCodexCapabilitySnapshotIds>[0],
 ): ReturnType<typeof createCodexCapabilitySnapshotIds> {
@@ -364,34 +321,14 @@ async function resolveCliOllamaPort(): Promise<number> {
     ) {
       return configuredPort;
     }
-  } catch {
-    // A missing/unreadable desktop preference uses the shared default.
-  }
+  } catch {}
   return DEFAULT_OLLAMA_SERVER_PORT;
 }
 
-/**
- * Whether a parsed `preferences.json` connects Cursor.
- *
- * The desktop writes `{ version, preferences: { ... } }` and treats any other
- * shape, including an unversioned flat object, as unsupported and recovers it
- * rather than reading `cursorEnabled` from it. This reads the same envelope
- * (`readPreferencesEnvelopeRecord`) and nothing else, so a flat, malformed,
- * unreadably versioned or non-`true` value is disconnected.
- */
 export function cursorEnabledInPreferencesFile(parsed: unknown): boolean {
   return readPreferencesEnvelopeRecord(parsed)?.cursorEnabled === true;
 }
 
-/**
- * Mirrors the desktop's `cursorConnectionStatus()` (`Boolean((await
- * readPreferencesFile()).cursorEnabled)`, `apps/desktop-app/src/main/cursor/
- * runtime-status.ts`): a user who explicitly disconnected Cursor in Settings
- * must not have headless Cursor pipeline steps execute through the CLI just
- * because the runtime files are still on disk. Fails closed (disabled) on a
- * missing, unreadable or malformed file and on anything but the envelope
- * `cursorEnabledInPreferencesFile` accepts.
- */
 async function readCliCursorEnabledPreference(): Promise<boolean> {
   try {
     const raw = await fs.promises.readFile(
@@ -470,6 +407,7 @@ async function resolveCliOllamaInvocation(
 
 async function runCliCodexPrompt(
   request: CodexPromptRunnerRequest,
+  readStandaloneMcpValues: StandaloneMcpValuesReader | undefined,
 ): Promise<CodexPromptRunnerResult> {
   const transcript: string[] = [];
   const transcriptEvents: unknown[] = [];
@@ -477,10 +415,7 @@ async function runCliCodexPrompt(
     transcript.push(line);
     try {
       request.onTranscriptLine?.(line);
-    } catch {
-      // Live forwarding is best-effort; the resolved transcript stays
-      // authoritative, and a listener failure must not fail the turn.
-    }
+    } catch {}
   };
   let handle: CodexThreadHandle | undefined;
   const failureProvider =
@@ -503,6 +438,7 @@ async function runCliCodexPrompt(
           request.stepId,
           {
             purpose: 'codex-session',
+            standaloneMcpValues: 'defer',
             runtimeDirs: {
               rootDir: pluginRuntimeRoot,
               claudePluginDir: path.join(
@@ -516,6 +452,19 @@ async function runCliCodexPrompt(
     for (const warning of resolved?.warnings ?? []) {
       pushTranscriptLine(JSON.stringify({ type: 'warning', message: warning }));
     }
+    const standalone = resolved
+      ? await fillStandaloneMcpValues(resolved, readStandaloneMcpValues, {
+          ...(request.signal ? { signal: request.signal } : {}),
+        })
+      : { mcpServers: {}, valuesUnavailable: [] };
+    for (const skipped of standalone.valuesUnavailable) {
+      pushTranscriptLine(
+        JSON.stringify({
+          type: 'warning',
+          message: `MCP server "${skipped.serverId}" skipped: ${skipped.message}`,
+        }),
+      );
+    }
     const roots = (
       await cliCodexCapabilityStore.publishSelectedRoots(
         resolved?.selectedCapabilityRoots ?? [],
@@ -523,9 +472,7 @@ async function runCliCodexPrompt(
     ).roots;
     const mcpServers: Record<string, JsonValue> = {};
     const httpMcpAuthorityIds: string[] = [];
-    for (const [name, rawServer] of Object.entries(
-      resolved?.mcpServers ?? {},
-    )) {
+    for (const [name, rawServer] of Object.entries(standalone.mcpServers)) {
       if (!isRecord(rawServer)) {
         continue;
       }
@@ -582,8 +529,6 @@ async function runCliCodexPrompt(
         : request.permissionPreset === 'none'
           ? ('workspace-write' as const)
           : ('read-only' as const);
-    // Global Instructions (Instructions settings), pipelines section: resolved from
-    // the step environment when the launcher provides the serialized config.
     const globalInstructionsBlock = request.resumeSessionId
       ? ''
       : buildPipelineGlobalInstructionsBlock(
@@ -606,13 +551,6 @@ async function runCliCodexPrompt(
           : {}),
       },
     );
-    // Merged last so the pipeline base config cannot drop the native-memory
-    // suppression applied while local memory is enabled (CAN-1969). The
-    // headless CLI has no preferences store: desktop-launched executions
-    // carry the opt-in preference through the branded
-    // `PREF_LOCAL_MEMORY_ENABLED` execution environment variable, and
-    // CLI-native executions treat local memory as OFF (the opt-in global
-    // default), leaving Codex-native memories on their canonical defaults.
     const nativeMemoryConfig = codexNativeMemoryThreadConfig(
       localMemoryEnabledFromEnv(request.environment),
     );
@@ -647,6 +585,11 @@ async function runCliCodexPrompt(
           legacyCapabilitySnapshotId: legacySnapshotId,
           capabilityLeaseKind: 'persisted-helper',
           profile,
+          ...(standalone.valuesUnavailable[0]
+            ? {
+                capabilitySnapshotMismatchHint: `MCP server "${standalone.valuesUnavailable[0].serverId}" was skipped: ${standalone.valuesUnavailable[0].message}`,
+              }
+            : {}),
         })
       : await service.startThread({
           params: {
@@ -670,20 +613,10 @@ async function runCliCodexPrompt(
       request.schema,
     );
     let lastError: Error | undefined;
-    // ONE deadline for the whole step — see the identical comment in the
-    // Electron runner (`apps/desktop-app/src/main/pipelines/execution-runtime.ts`)
-    // and the Cursor runner.
     const deadline = Date.now() + request.totalTimeoutMs;
     for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
       const remainingTimeoutMs = deadline - Date.now();
       if (remainingTimeoutMs <= 0) {
-        // Report the timeout, not the previous attempt's schema-validation
-        // error. Preferring `lastError` explained a step that genuinely
-        // exhausted its wall clock as a content problem, and gave the same
-        // declared `timeout_minutes` two different user-facing explanations on
-        // Codex and Cursor. The last error is
-        // still visible in the step's own attempt logs, so nothing is lost by
-        // reporting the reason the step actually ended.
         throw new Error(stepTimedOutMessage(request.totalTimeoutMs));
       }
       const outcome = await handle.runTurn({
@@ -705,9 +638,6 @@ async function runCliCodexPrompt(
           allowExternalMutation: request.permissionPreset === 'dangerous_all',
         }),
         onEvent: (event) => {
-          // Subagent threads registered against this handle also report token
-          // usage here; only the root thread's usage belongs in the canonical
-          // transcript that drives audit counters and the context meter.
           if (isForeignThreadTokenUsageEvent(event, rootThreadId)) {
             return;
           }
@@ -787,21 +717,12 @@ const CLI_CURSOR_CONNECT_MESSAGE =
 const CLI_CURSOR_VERIFY_MESSAGE =
   'Cursor runtime verification failed. Reconnect Cursor in the desktop app to restore it; the CLI reuses that installation.';
 
-// The CLI never downloads the Cursor runtime. It reuses the desktop's
-// installation and verifies the whole tree against the pinned digest before
-// running anything from it, as the desktop does before every launch.
 async function runCliCursorPrompt(
   request: CursorPromptRunnerRequest,
   cursorHost?: CliRuntimeDependencies['cursorHost'],
   cursorRuntimeDigest?: string,
 ): Promise<CursorPromptRunnerResult> {
-  // Same contract as the desktop runner: the budget starts at the TRUE entry,
-  // so the install probe and preference read below are charged to the step.
   const budgetStartedAt = request.budgetStartedAt ?? Date.now();
-  // Same enforcement as the desktop runner: the install probe and the
-  // preference read are filesystem work with no deadline of their own, so a
-  // cancelled or expired caller must stop waiting for them rather than
-  // discovering afterwards that it should have.
   const withdrawal = createSetupWithdrawal(
     request.signal ?? new AbortController().signal,
     budgetStartedAt + request.totalTimeoutMs - Date.now(),
@@ -830,10 +751,6 @@ async function runCliCursorPrompt(
             message: stepTimedOutMessage(request.totalTimeoutMs),
           },
         };
-  // One owner for the withdrawal's timer and listeners: every exit below —
-  // including a rejected install probe, preference read or dynamic import, and
-  // the `resolveCursorLaunch` catch, which all previously returned or threw
-  // past the release — goes through this `finally`.
   try {
     return await runCliCursorPromptInner();
   } finally {
@@ -867,8 +784,6 @@ async function runCliCursorPrompt(
         },
       };
     }
-    // Verified before anything in the tree runs: the vendor runtime, and the
-    // approval hook's Node runtime, which lives in the same tree.
     const expectedDigest =
       cursorRuntimeDigest ??
       getCursorRuntimeArtifact(cursorHost?.platform, cursorHost?.arch)
@@ -893,14 +808,8 @@ async function runCliCursorPrompt(
           message: CLI_CURSOR_VERIFY_MESSAGE,
         },
       };
-    // Keep the ESM-only ACP SDK chain out of consumers that only construct the
-    // CLI runtime. Jest and the packaged CommonJS entry points load this module
-    // eagerly, while Cursor execution is the only path that needs the driver.
     const { runCursorPromptWithDriver } =
       await import('./cursor-prompt-runner');
-    // Same contract as the desktop runner: resolution failing after the presence
-    // gate must still produce a structured Cursor failure rather than an
-    // exception the generic step catch stringifies unredacted.
     let launch;
     try {
       launch = resolveCursorLaunch(
@@ -909,7 +818,6 @@ async function runCliCursorPrompt(
         target,
       );
     } catch {
-      // Fixed copy: the resolver's message can name an absolute runtime path.
       return {
         status: 'failure',
         transcript: '',
@@ -1010,13 +918,15 @@ export function createCliExecutionRuntime(
     getProjectPipelinesDir,
     getProjectPipelinesDirCandidates,
     tempRootDir,
-    // Enforce the org model policy when the host can supply it; otherwise fall
-    // back to the explicitly documented CLI exemption above.
+    pairedDeviceProjects: savedPairedDeviceProjects(getCanopyDataDir()),
     isModelBlockedByOrgPolicy:
       args.isModelBlockedByOrgPolicy ?? cliOrgModelPolicyFallback,
     isOrgModelPolicyActive:
       args.isOrgModelPolicyActive ?? cliOrgModelPolicyActiveFallback,
-    codexPromptRunner: { runCodexPrompt: runCliCodexPrompt },
+    codexPromptRunner: {
+      runCodexPrompt: (request) =>
+        runCliCodexPrompt(request, args.readStandaloneMcpValues),
+    },
     cursorPromptRunner: {
       runCursorPrompt: (request) =>
         runCliCursorPrompt(
@@ -1075,6 +985,9 @@ export function createCliExecutionRuntime(
             createCliOpenCodeHost(request, {
               getMcpBroker: getCliCodexRuntimeService,
               getHttpProxy: getCliHttpMcpProxyService,
+              ...(args.readStandaloneMcpValues
+                ? { readStandaloneMcpValues: args.readStandaloneMcpValues }
+                : {}),
             }),
         );
       },

@@ -4,7 +4,6 @@ import { filesystemErrorCode } from '@canopy/core-runtime/node/workspace/cowork-
 import { requireCoworkFolderProject } from './cowork-folder-project';
 import { getCoworkWorkspaceRootDir } from './paths';
 
-/** Trusted host projection: callers supply an ID, never an arbitrary OS path. */
 export async function revealCoworkFolderLocation(
   projectId: string,
   openPath: (path: string) => Promise<string>,

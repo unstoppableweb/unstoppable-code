@@ -38,7 +38,6 @@ import {
   generateReviewLogicDiff,
   sanitizeReviewAnnotations,
 } from '../lib/code-review-generator';
-import { getCodeReviewTargetSync } from '../lib/code-review-registry';
 import { readPreferencesFile } from '../lib/preferences-store';
 import { sendToAllWindows } from '../lib/window-send';
 import {
@@ -106,12 +105,6 @@ const OBSERVED_TASKS: Record<
   },
 };
 
-/**
- * The desktop's effects for the core review scheduler, over the modules the
- * Electron scheduler called. Each port returns its call's promise as it is:
- * an extra async wrapper would move every later await by a turn and change
- * the order the equivalence golden compares.
- */
 export function createDesktopReviewSchedulerPorts(): DesktopReviewSchedulerPorts {
   return {
     store: {
@@ -191,7 +184,6 @@ export function createDesktopReviewSchedulerPorts(): DesktopReviewSchedulerPorts
       finalize: (taskKey, outcome, message, usage) =>
         finalizeObservedHelperTask(taskKey, outcome, message, usage),
     },
-    registry: { resolve: (scopeKey) => getCodeReviewTargetSync(scopeKey) },
     fence: {
       stopped: (scope) =>
         isCodeReviewScopeStopped(scope.projectId, scope.worktreeId),

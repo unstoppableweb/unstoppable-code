@@ -17,14 +17,12 @@ import {
 } from './live-replies';
 import { bareId, type WebCoreIds } from './translate';
 
-/** A chat by its qualified store ids. */
 export interface LiveChat {
   readonly projectId: string;
   readonly worktreeId: string;
   readonly chatId: string;
 }
 
-/** Live streams followed at once; a chat beyond it shows committed replies only. */
 export const LIVE_STREAM_LIMIT = 4;
 
 const TERMINAL_KINDS: ReadonlySet<CanopyErrorPayload['kind']> = new Set([
@@ -37,7 +35,6 @@ const TERMINAL_KINDS: ReadonlySet<CanopyErrorPayload['kind']> = new Set([
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === 'object' && value !== null && !Array.isArray(value);
 
-/** A stream end the web core marks final: the stream is not opened again. */
 export function isTerminalEnd(frame: unknown): boolean {
   if (!isRecord(frame) || frame.kind !== 'end') return false;
   const error = CanopyErrorPayloadSchema.safeParse(frame.error);
@@ -46,54 +43,34 @@ export function isTerminalEnd(frame: unknown): boolean {
 
 export interface LiveFollowerOptions {
   readonly invoker: () => CoreCoworkInvoker;
-  /** How the store names the web core's message ids. */
   readonly messageIds?: Pick<WebCoreIds, 'messageToStore'>;
-  /** A store chat id as the web core names it. */
   readonly chatToCore?: (id: string) => string;
-  /** Whether the chat's turn runs, as the committed runtime reports it. */
   readonly turnRuns: (chat: LiveChat) => boolean;
-  /** Publishes a chat's replies; an empty list clears them. */
   readonly publish: (key: string, chat: LiveChatState) => void;
-  /**
-   * The live stream says no turn runs. The committed runtime may not have
-   * caught up: the web core can commit a turn's last reply before Core ends
-   * the turn, and commit nothing after (CAN-6396).
-   */
   readonly onIdle?: (chat: LiveChat) => void;
   readonly now?: () => number;
-  /** Delay before reopening a live stream while its turn runs. */
   readonly reopenDelayMs?: number;
-  /** How long a finished reply waits for its committed message. */
   readonly holdMs?: number;
 }
 
 interface Followed {
   readonly chat: LiveChat;
   replies: readonly LiveReply[];
-  /** Whether its turn ran when the replies were last published. */
   publishedRuns: boolean;
   stream: CoreCoworkStream | null;
   opening: boolean;
   reopenTimer: ReturnType<typeof setTimeout> | null;
   holdTimer: ReturnType<typeof setTimeout> | null;
-  /** Turns whose reply waits out `holdMs`: their turn stopped. */
   readonly stopped: Set<string>;
-  /** The web core refused live replies here for good. */
   refused: boolean;
 }
 
 export interface LiveFollower {
-  /** The chats on screen: only these follow their live reply. */
   readonly setFocused: (chats: readonly LiveChat[]) => void;
-  /** Opens or ends streams after the committed runtime changed. */
   readonly refresh: () => void;
   readonly closeAll: () => void;
 }
 
-/**
- * Follows `core.chat.live.events` for the shown web core chats whose turn
- * runs, the way the web's thread follows it for its open chat (CAN-5984).
- */
 export function createLiveFollower(options: LiveFollowerOptions): LiveFollower {
   const now = options.now ?? Date.now;
   const reopenDelayMs = options.reopenDelayMs ?? 1_000;
@@ -103,12 +80,6 @@ export function createLiveFollower(options: LiveFollowerOptions): LiveFollower {
   const isFollowed = (entry: Followed): boolean =>
     followed.get(liveReplyKey(entry.chat)) === entry;
 
-  /**
-   * A reply whose turn stopped waits for its committed message: the
-   * transcript drops it once it commits, and this clears it after `holdMs`,
-   * finished or not (a stream can end before its finish frame). Each reply
-   * expires by its own turn, so the next turn starting keeps no stale reply.
-   */
   function armHold(entry: Followed): void {
     if (!options.turnRuns(entry.chat))
       for (const reply of entry.replies) entry.stopped.add(reply.turnId);
@@ -163,7 +134,6 @@ export function createLiveFollower(options: LiveFollowerOptions): LiveFollower {
     }, reopenDelayMs);
   }
 
-  /** One stream frame: read on, open again at once, stop, or stop for good. */
   function applyFrame(
     entry: Followed,
     frame: unknown,
@@ -173,12 +143,8 @@ export function createLiveFollower(options: LiveFollowerOptions): LiveFollower {
     const item = parseLiveItem(frame.item);
     if (item.chatId !== (options.chatToCore ?? bareId)(entry.chat.chatId))
       return 'next';
-    // The web's mid-turn files refresh (revision 3); no reply changes.
     if (item.kind === 'files') return 'next';
     if (item.kind === 'idle') options.onIdle?.(entry.chat);
-    // A turn that streams runs on: its reply no longer expires. A chat runs
-    // one turn at a time, so every other turn's reply has stopped, even
-    // when the chat never went idle between them (a lost finish frame).
     if (
       item.kind !== 'idle' &&
       !(item.kind === 'turn' && item.state === 'finished') &&
@@ -206,7 +172,6 @@ export function createLiveFollower(options: LiveFollowerOptions): LiveFollower {
         : item,
       now(),
     );
-    // A gap: attach again at once; the next open sends the whole reply.
     if (replies === null) return 'gap';
     publish(entry, replies);
     return 'next';

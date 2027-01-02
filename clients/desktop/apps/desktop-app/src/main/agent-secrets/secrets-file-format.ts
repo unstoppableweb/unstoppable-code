@@ -1,10 +1,5 @@
 import type { WriteSecretsFileFormat } from '@canopy/agent-actions';
 
-/*
- * The text WriteSecretsFile writes, per format. Pure functions: values come
- * in, file text goes out, and nothing here keeps or logs either.
- */
-
 export class SecretsFileFormatError extends Error {
   constructor(message: string) {
     super(message);
@@ -12,15 +7,7 @@ export class SecretsFileFormatError extends Error {
   }
 }
 
-/**
- * One dotenv value, quoted so a dotenv parser reads back exactly the value:
- * single quotes are literal, so they are preferred; a value that holds a
- * single quote uses backticks, which are also literal. A value with both, or
- * with a carriage return, cannot be written losslessly and is refused (use
- * json or raw).
- */
 export function quoteDotenvValue(value: string): string {
-  // Parsers turn a quoted CRLF into LF, so the value wouldn't read back.
   if (value.includes('\r'))
     throw new SecretsFileFormatError(
       'A secret holds a carriage return, which a .env file cannot hold exactly. Use format json or raw.',
@@ -33,17 +20,13 @@ export function quoteDotenvValue(value: string): string {
 }
 
 interface DotenvLine {
-  /** The key this line (or line group) assigns, if any. */
   key?: string;
-  /** The original text, inner line breaks included, exactly as in the file. */
   text: string;
-  /** The line break that ends it in the file (`\n`, `\r\n`), or '' at the end. */
   eol: string;
 }
 
 const ASSIGNMENT = /^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_.]*)\s*=\s*(.*)$/;
 
-/** The file's lines, each with the line break that ends it. */
 function physicalLines(text: string): Array<{ line: string; eol: string }> {
   const lines: Array<{ line: string; eol: string }> = [];
   let start = 0;
@@ -63,11 +46,6 @@ function physicalLines(text: string): Array<{ line: string; eol: string }> {
   return lines;
 }
 
-/**
- * Whether `text` holds the quote that closes a value opened with `quote`.
- * Inside double quotes a backslash escapes the next character, so `\"`
- * does not close it; single quotes and backticks are literal.
- */
 function closesQuote(text: string, quote: string): boolean {
   if (quote !== '"') return text.includes(quote);
   for (let index = 0; index < text.length; index++) {
@@ -77,12 +55,6 @@ function closesQuote(text: string, quote: string): boolean {
   return false;
 }
 
-/**
- * Splits an existing .env file into lines, keeping a quoted value that
- * spans several lines together, so a merge can replace whole assignments.
- * Every line keeps its own line breaks, so a merge writes what it doesn't
- * replace back byte for byte (a CRLF value stays CRLF).
- */
 export function splitDotenv(text: string): DotenvLine[] {
   const lines = physicalLines(text);
   const result: DotenvLine[] = [];
@@ -101,7 +73,6 @@ export function splitDotenv(text: string): DotenvLine[] {
       (quote === '"' || quote === "'" || quote === '`') &&
       !closesQuote(rest.slice(1), quote)
     ) {
-      // An open quote: the value continues to the line that closes it.
       let end = index + 1;
       while (end < lines.length && !closesQuote(lines[end]?.line ?? '', quote))
         end += 1;
@@ -129,7 +100,6 @@ function dotenvText(
     entries.map(([key, value]) => [key, `${key}=${quoteDotenvValue(value)}`]),
   );
   const lines = existing === null ? [] : splitDotenv(existing);
-  // New lines follow the file's own line breaks.
   const newline = lines.find((line) => line.eol)?.eol ?? '\n';
   let text = '';
   const written = new Set<string>();
@@ -139,7 +109,6 @@ function dotenvText(
       text += line.text + (line.eol || newline);
       continue;
     }
-    // The first assignment of a key takes the new value; later ones go.
     if (!written.has(line.key)) text += replacement + (line.eol || newline);
     written.add(line.key);
   }
@@ -172,10 +141,6 @@ function jsonText(
   return `${JSON.stringify(object, null, 2)}\n`;
 }
 
-/**
- * The file text for `entries` (key, value pairs). `existing` is the file's
- * current text for a merge, or null to replace it.
- */
 export function secretsFileText(
   format: WriteSecretsFileFormat,
   entries: ReadonlyArray<readonly [string, string]>,

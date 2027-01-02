@@ -26,7 +26,6 @@ const GATEWAY_MODEL = (id: string): unknown => ({
   supportedThinkingLevels: ['off'],
   toolSchemaProfile: 'standard',
 });
-/** The Personal list a server that keeps lists answers (CAN-10012). */
 const mockList = {
   organizationId: PERSONAL_ORG,
   gateways: [
@@ -57,22 +56,19 @@ const mockList = {
   useInCloudChats: true,
   canAddGateway: true,
 };
-const mockWrite = jest.fn(
-  (...request: unknown[]): Promise<unknown> =>
-    Promise.resolve(
-      request.length > 0 ? { ok: true, result: mockList } : { ok: false },
-    ),
+const mockWrite = jest.fn((...request: unknown[]): Promise<unknown> =>
+  Promise.resolve(
+    request.length > 0 ? { ok: true, result: mockList } : { ok: false },
+  ),
 );
 
-// The production core-daemon approval module behind main's route, in-process:
-// only the transport is replaced (CAN-9909).
 jest.mock(
   '../../canopy-runtime/daemon-approval-pending-route',
   (): unknown =>
     jest
-      .requireActual<
-        typeof InMemoryApprovalDaemonModule
-      >('../../__tests__/helpers/in-memory-approval-daemon')
+      .requireActual<typeof InMemoryApprovalDaemonModule>(
+        '../../__tests__/helpers/in-memory-approval-daemon',
+      )
       .sharedApprovalDaemon().route,
 );
 jest.mock('../../feature-flags', (): unknown => ({

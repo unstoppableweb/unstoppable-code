@@ -24,13 +24,12 @@ import {
 import {
   ledgerIncarnationRetiredByPurge,
   ledgerRestoreMappingOf,
-} from '../ledger/lifecycle-containers';
+} from '@canopy/core-runtime/node/ledger/lifecycle-containers';
 import { readBotSettingsForArchive } from '../bots/bot-settings';
 import { readAppAdvisorWorkspaceSettings } from './app-advisor-workspace';
 import {
   listArchivedContainerManifests,
   purgeArchivedContainer,
-  removeIncompleteArchivedContainers,
   withArchivedWorkspaceOperationLock,
 } from './archived-containers';
 import { getWorkspacesRootDir } from './paths';
@@ -50,15 +49,8 @@ import { readDestructiveRecoveryProtection } from './w5-destructive-recovery';
 export { DEFAULT_ARCHIVE_RETENTION_DAYS };
 
 const DAY_MS = 24 * 60 * 60 * 1_000;
-const INCOMPLETE_CAPTURE_MAX_AGE_MS = DAY_MS;
 const RETENTION_SWEEP_INTERVAL_MS = 12 * 60 * 60 * 1_000;
 
-/**
- * Days a "Deleted" container in `projectId` is kept before the sweep removes
- * it. Deletion retention is always on, so this never resolves to "off".
- * `strictRead` (BOTS-27, the purge of a deleted Bot) rejects when a custom
- * Bot's settings cannot be parsed instead of reading them as defaults.
- */
 export async function resolveContainerRetentionDays(
   projectId: string,
   options?: { readonly strictRead?: boolean },
@@ -118,21 +110,17 @@ async function listWorkspaceIds(): Promise<string[]> {
     entries = await readdir(getWorkspacesRootDir(), { withFileTypes: true });
   } catch (error) {
     if (isErrnoException(error) && error.code === 'ENOENT') {
-      // Default Bot only: the only Bot until the Bot registry lists the rest.
       return [APP_ADVISOR_PROJECT_ID];
     }
     throw error;
   }
-  // Default Bot only: the only Bot until the Bot registry lists the rest.
   const ids = new Set<string>([APP_ADVISOR_PROJECT_ID]);
   for (const entry of entries) {
     if (!entry.isDirectory()) continue;
     try {
       validateId(entry.name, 'workspaceId');
       ids.add(entry.name);
-    } catch {
-      // Ignore directories that cannot be addressed through workspace APIs.
-    }
+    } catch {}
   }
   return Array.from(ids);
 }
@@ -141,35 +129,18 @@ async function retryTemporaryWorkspaceCleanup(
   projectId: string,
 ): Promise<void> {
   if (isBotProjectId(projectId)) return;
-  // Break the retention ↔ worktree-service initialization cycle; cleanup is
-  // needed only after a purge makes a temporary workspace removable.
   const { retryDeferredTemporaryWorkspaceDeletion } =
     await import('./worktree-service');
   await retryDeferredTemporaryWorkspaceDeletion(projectId).catch(() => null);
 }
 
-/**
- * Tells the Ledger that retention purged an archived container, so its scope
- * retires. The participant returns at once, so no archive lock is held while
- * it waits on Ledger storage.
- */
 function notifyLedgerOfPurge(manifest: ArchivedContainerManifest): void {
   try {
     const retired = ledgerIncarnationRetiredByPurge(manifest);
     if (retired !== null) notifyLedgerContainerPurged(retired);
-  } catch {
-    // The participant never throws. A defect in it must not fail the sweep;
-    // startup reconciliation settles the scope.
-  }
+  } catch {}
 }
 
-/**
- * Before retention removes a partially restored archive, whose `restoredTo`
- * may still be the only lasting record of where its Ledger scope belongs,
- * makes that mapping durable in the Ledger intent journal and queues the
- * reattach. True when the archive may go; false keeps it for the next run.
- * Waits a bounded time, and only when the Ledger database exists.
- */
 async function secureLedgerRestoreMapping(
   manifest: ArchivedContainerManifest,
 ): Promise<boolean> {
@@ -188,14 +159,8 @@ async function secureLedgerRestoreMapping(
   }
 }
 
-/**
- * How long a listing leaves an expired container whose purge threw before it
- * tries again. The startup and periodic sweep always retries. In memory only:
- * a relaunch retries everything.
- */
 const EXPIRED_PURGE_RETRY_COOLDOWN_MS = 60 * 60 * 1_000;
 
-/** `projectId/containerId` -> wall-clock time of the last thrown purge. */
 const failedExpiredPurges = new Map<string, number>();
 
 function expiredPurgeKey(projectId: string, containerId: string): string {
@@ -206,16 +171,9 @@ function isInExpiredPurgeCooldown(key: string, nowMs: number): boolean {
   const failedAtMs = failedExpiredPurges.get(key);
   if (failedAtMs === undefined) return false;
   const ageMs = nowMs - failedAtMs;
-  // A negative age means the clock moved back; treat the cooldown as elapsed.
   return ageMs >= 0 && ageMs < EXPIRED_PURGE_RETRY_COOLDOWN_MS;
 }
 
-/**
- * Whether any of these expired containers is due a purge attempt: false when
- * the list is empty or every one failed within the cooldown. Also forgets
- * failures for this project's containers that are no longer expired-listed,
- * so the record stays bounded.
- */
 export function hasExpiredPurgeToAttempt(
   projectId: string,
   containerIds: readonly string[],
@@ -236,13 +194,6 @@ export function hasExpiredPurgeToAttempt(
   return false;
 }
 
-/**
- * Purges the workspace's expired archived containers. It lists and decides
- * under the archive operation lock that restore and purge also take, so each
- * decision rests on the manifest as it is: a restore cannot commit
- * `restoredTo`, nor a lock or unlock change expiry, between the read and the
- * purge.
- */
 export async function purgeExpiredArchivedContainersForWorkspace(
   projectId: string,
   now = Date.now(),
@@ -255,12 +206,6 @@ export async function purgeExpiredArchivedContainersForWorkspace(
       let count = 0;
       const recoveryProtection =
         await readDestructiveRecoveryProtection(projectId);
-      // Pending Work Entry generations whose row still exists in work-entries.json
-      // (for example after wipe succeeded but row removal failed) must keep their
-      // archive protected from automatic retention purge until the row is gone.
-      // Driven by the archive's `work-entry` kind rather than the in-memory
-      // workspace cache, so cold sweeps over unregistered Cowork workspaces
-      // still fail closed on unreadable registries and protect live rows.
       let pendingWorkEntryGenerations: ReadonlyMap<string, string> | undefined;
       let pendingWorkEntryLookupFailed = false;
       let pendingWorkEntryLookupDone = false;
@@ -277,16 +222,11 @@ export async function purgeExpiredArchivedContainersForWorkspace(
             pendingWorkEntryGenerations = new Map();
           }
         } catch {
-          // Fail closed for Work Entry archives when their registry cannot be read.
           pendingWorkEntryLookupFailed = true;
         }
       };
       for (const manifest of await listArchivedContainerManifests(projectId)) {
-        // Locked containers are exempt until the user unlocks them (which
-        // also restarts the retention window from the unlock time).
         if (!isArchivedContainerExpired(manifest, now)) continue;
-        // `now` is the expiry clock callers pass; failures are timed by the
-        // wall clock.
         const failureKey = expiredPurgeKey(projectId, manifest.id);
         if (
           options.skipRecentFailures === true &&
@@ -306,7 +246,6 @@ export async function purgeExpiredArchivedContainersForWorkspace(
             continue;
           }
         }
-        // Keep it until its Ledger mapping is durable elsewhere.
         if (!(await secureLedgerRestoreMapping(manifest))) continue;
         try {
           const removed = await purgeArchivedContainer(projectId, manifest.id);
@@ -317,8 +256,6 @@ export async function purgeExpiredArchivedContainersForWorkspace(
           }
         } catch (error) {
           failedExpiredPurges.set(failureKey, Date.now());
-          // One inaccessible archive must not prevent other expired archives
-          // from being purged or make archive listing fail.
           // eslint-disable-next-line no-console
           console.warn('Failed to purge expired archived container.', {
             projectId,
@@ -334,12 +271,6 @@ export async function purgeExpiredArchivedContainersForWorkspace(
   return purged;
 }
 
-/**
- * BOTS-27 (D6): the projects of deleted custom Bots. Their archives sit in
- * the Bot's folder, outside the workspaces root, so the sweep finds them in
- * the Bot registry. Nothing while Bots is off: the guards refuse every
- * custom Bot folder then.
- */
 async function listDeletedBotProjectIds(): Promise<string[]> {
   const [{ isBotsExperimentEnabled }, { getBotRegistryStore }] =
     await Promise.all([
@@ -355,11 +286,6 @@ async function listDeletedBotProjectIds(): Promise<string[]> {
     .map((record) => projectIdForBotId(record.botId));
 }
 
-/**
- * BOTS-27 (D6): a deleted Bot's expired archives go as anyone's do; then,
- * once its retention window has passed and none remain, its folder, memory
- * and tombstone go together, under the same lock a restore takes.
- */
 async function applyDeletedBotRetention(now: number): Promise<void> {
   let projectIds: string[];
   try {
@@ -391,17 +317,10 @@ export async function applyArchivedContainerRetention(
 ): Promise<void> {
   await applyDeletedBotRetention(now);
   for (const projectId of await listWorkspaceIds()) {
-    // Recovery re-enters normal worktree archival, whose activity fence must
-    // drain queued touches before that operation acquires this project lock.
     await recoverArchivedGitTeardownsForWorkspace(projectId).catch(
       () => undefined,
     );
     await withArchivedWorkspaceOperationLock(projectId, async () => {
-      await removeIncompleteArchivedContainers(
-        projectId,
-        INCOMPLETE_CAPTURE_MAX_AGE_MS,
-        now,
-      ).catch(() => 0);
       await purgeExpiredArchivedContainersForWorkspace(projectId, now).catch(
         () => 0,
       );

@@ -29,11 +29,6 @@ import {
   type GitHubWorkflowRunRowGraph,
 } from './github-workflow-definition-tiers';
 
-/**
- * Structural mirror of the desktop `GitHubWorkflowRunState` union. Declared
- * here so this package stays free of `@canopy/desktop-shared`; the desktop
- * card maps its typed snapshot into this shape.
- */
 export type GitHubWorkflowRunRowState =
   | { readonly kind: 'intermediate'; readonly status: string }
   | { readonly kind: 'terminal'; readonly conclusion: string }
@@ -61,21 +56,14 @@ export interface GitHubWorkflowRunRowData {
   readonly state: GitHubWorkflowRunRowState;
   readonly startedAt?: string;
   readonly observedAt: string;
-  /** Absent until the watcher's first jobs read. */
   readonly jobs?: readonly GitHubWorkflowRunRowJob[];
-  /**
-   * The run's declared job graph, when its workflow definition was read.
-   * Drives the tiers and shows jobs GitHub has not created yet as pending.
-   */
   readonly definition?: GitHubWorkflowRunRowGraph;
 }
 
 export interface GitHubWorkflowRunRowStatus {
-  /** Lower-case pill label matching the pipeline run pill vocabulary. */
   readonly label: string;
   readonly tone: StatusBadgeTone;
   readonly muted: boolean;
-  /** True while GitHub still reports the run as not completed. */
   readonly active: boolean;
 }
 
@@ -116,7 +104,6 @@ function terminalTone(conclusion: string): StatusBadgeTone {
   }
 }
 
-/** Run state → status pill presentation. */
 export function githubWorkflowRunRowStatus(
   state: GitHubWorkflowRunRowState,
 ): GitHubWorkflowRunRowStatus {
@@ -150,7 +137,6 @@ export function githubWorkflowRunRowStatus(
   };
 }
 
-/** `CI #42 · attempt 2`, falling back to the run id when GitHub gave no name. */
 export function githubWorkflowRunRowTitle(
   run: Pick<
     GitHubWorkflowRunRowData,
@@ -164,14 +150,12 @@ export function githubWorkflowRunRowTitle(
   return run.runAttempt > 1 ? `${lead} · attempt ${run.runAttempt}` : lead;
 }
 
-/** GitHub conclusions the shared job status folds into `skipped`. */
 const JOB_OUTCOME_LABELS: Readonly<Record<string, string>> = {
   skipped: 'Skipped',
   neutral: 'Neutral',
   stale: 'Stale',
 };
 
-/** The run's tiers and jobs, before outcome labels. */
 function githubWorkflowRunTiers(
   run: Pick<GitHubWorkflowRunRowData, 'definition' | 'jobs'>,
 ): { tiers: string[][]; jobs: Record<string, DagJobMeta> } {
@@ -196,12 +180,6 @@ function githubWorkflowRunTiers(
   };
 }
 
-/**
- * A run's jobs as the DAG progress bar draws them: tiers from its declared
- * job graph when known, else inferred from when GitHub created each job.
- * A job GitHub ended as skipped, neutral or stale carries that word, since
- * all three draw as one status.
- */
 export function githubWorkflowRunDag(
   run: Pick<GitHubWorkflowRunRowData, 'definition' | 'jobs'>,
 ): { tiers: string[][]; jobs: Record<string, DagJobMeta> } {
@@ -220,11 +198,6 @@ export function githubWorkflowRunDag(
   return { tiers: layout.tiers, jobs };
 }
 
-/**
- * The row's trailing glyph: the run's state as every other row draws it. A
- * run that ended without an outcome of its own (skipped, neutral, stale, or a
- * conclusion this app does not know) has none; its words say what it was.
- */
 function githubWorkflowRunGlyphState(
   status: GitHubWorkflowRunRowStatus,
 ): StatusGlyphState | null {
@@ -243,13 +216,8 @@ function githubWorkflowRunGlyphState(
   }
 }
 
-/**
- * Past this many jobs, or in a row under 28rem wide, the row names the
- * number of jobs instead of drawing a dot for each.
- */
 const MAX_JOB_DOTS = 12;
 
-/** A job's state in words, for the row's description. */
 const JOB_STATUS_WORDS: Readonly<
   Record<NonNullable<DagJobMeta['status']>, string>
 > = {
@@ -263,10 +231,6 @@ const JOB_STATUS_WORDS: Readonly<
   skipped: 'skipped',
 };
 
-/**
- * What the job dots show, in words: each job with its state in run order,
- * or a count per state when the run has more jobs than the row draws.
- */
 export function githubWorkflowRunJobsDescription(
   tiers: readonly (readonly string[])[],
   jobs: Readonly<Record<string, DagJobMeta>>,
@@ -294,31 +258,12 @@ export function githubWorkflowRunJobsDescription(
 
 export interface GitHubWorkflowRunRowProps {
   run: GitHubWorkflowRunRowData;
-  /** Opens the run on GitHub; the row's words are the affordance. */
   onOpen: () => void;
-  /**
-   * The run's jobs as a list, shown under the row when its jobs control is
-   * opened. Without it the dots and the count are plain marks.
-   */
   renderJobs?: () => ReactNode;
-  /** The run's watcher button, at the row's end. */
   renderWatcherButton?: () => ReactNode;
   dataTestId?: string;
 }
 
-/**
- * One watched GitHub Actions run as an Agent activity row, in the grammar of
- * the capability rows beside it: the GitHub mark, the workflow title, then
- * its state, repository and start time as details, with one dot per job (a
- * count past twelve jobs or in a narrow row) and the state's glyph at the
- * end. With the run's workflow definition the dots follow the declared
- * `needs` graph and jobs GitHub has not created yet show as pending
- * (`githubWorkflowDefinitionTiers`); without it, tiers are inferred from when
- * GitHub created each job (`githubWorkflowJobTiers`).
- *
- * The row's words open the run on GitHub. The dots are a second control: it
- * opens the list of jobs under the row, each with its name and state.
- */
 export const GitHubWorkflowRunRow = memo(function GitHubWorkflowRunRow({
   run,
   onOpen,
@@ -334,7 +279,6 @@ export const GitHubWorkflowRunRow = memo(function GitHubWorkflowRunRow({
   );
   const glyphState = githubWorkflowRunGlyphState(status);
   const details = [
-    // Named at the row's end instead when the outcome has no glyph.
     glyphState === null ? undefined : status.label,
     run.repository,
     run.startedAt ? formatRelativeTime(run.startedAt) : undefined,
@@ -342,8 +286,6 @@ export const GitHubWorkflowRunRow = memo(function GitHubWorkflowRunRow({
     .filter((part): part is string => typeof part === 'string' && part !== '')
     .join(' · ');
   const watcher = renderWatcherButton?.();
-  // What the row shows that its name does not: when the run started and
-  // what each dot stands for.
   const description = [
     run.startedAt ? `Started ${formatRelativeTime(run.startedAt)}.` : undefined,
     githubWorkflowRunJobsDescription(layout.tiers, layout.jobs),
@@ -355,8 +297,6 @@ export const GitHubWorkflowRunRow = memo(function GitHubWorkflowRunRow({
   const [jobsOpen, setJobsOpen] = useState(false);
   const jobCount = Object.keys(layout.jobs).length;
   const drawsDots = jobCount <= MAX_JOB_DOTS;
-  // The dots in a wide row; the count in a narrow one, and for a strip too
-  // long to sit beside the run's words.
   const jobMarks =
     jobCount === 0 ? null : (
       <>
@@ -374,8 +314,6 @@ export const GitHubWorkflowRunRow = memo(function GitHubWorkflowRunRow({
     );
   return (
     <div
-      // A container, so the row can trade its job dots for a count when it
-      // is too narrow to hold them beside the title.
       className="@container/run flex min-w-0 flex-col"
       data-testid={dataTestId ?? `github-workflow-run-card-${run.runId}`}
       data-run-status={status.label}
@@ -385,7 +323,7 @@ export const GitHubWorkflowRunRow = memo(function GitHubWorkflowRunRow({
           type="button"
           data-testid={`github-workflow-run-open-${run.runId}`}
           presentation="capability-trigger"
-          appearance={{ row: true }}
+          appearance={{ layout: 'row' }}
           onClick={onOpen}
           aria-label={`Open ${title} in ${run.repository} on GitHub, ${status.label}`}
           aria-describedby={description === '' ? undefined : descriptionId}
@@ -420,16 +358,12 @@ export const GitHubWorkflowRunRow = memo(function GitHubWorkflowRunRow({
         )}
         <span className="flex h-5 shrink-0 items-center pr-1">
           {glyphState === null ? (
-            // An outcome with no glyph of its own (skipped, neutral, stale) is named
-            // here, where it cannot be cut off with the details.
             <span className="text-xs fg-tertiary">{status.label}</span>
           ) : (
             <StatusGlyph state={glyphState} size={14} />
           )}
         </span>
         {description === '' ? null : (
-          // The dots are marks; this names the start time and each job's
-          // state for the link.
           <span id={descriptionId} className={`${REPLAY_BLOCK_CLASS} sr-only`}>
             {description}
           </span>
@@ -437,7 +371,6 @@ export const GitHubWorkflowRunRow = memo(function GitHubWorkflowRunRow({
         {watcher ? <div className="shrink-0">{watcher}</div> : null}
       </div>
       {jobsOpen && renderJobs !== undefined ? (
-        // Under the row's words: the jobs start where the title does.
         <div id={jobsListId} className="pt-1 pb-2 pl-6 text-xs">
           {renderJobs()}
         </div>

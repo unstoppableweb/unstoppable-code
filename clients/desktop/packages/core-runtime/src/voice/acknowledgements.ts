@@ -1,20 +1,7 @@
-/**
- * What the voice says the moment it takes a request, before any work is
- * done. A fixed line plays at once (the voice agent's own line would cost a
- * longer model run), so each kind keeps a large pool and a session never
- * repeats one of its recent lines: the same "Let me check." every time
- * sounds canned. None names an agent or talks about handing work off.
- *
- * A few lines carry a delivery cue for the cloud voice (a thoughtful "Hmm",
- * a warm "You got it"); most are plain, none laughs, and a cued line is
- * never followed by another of its kind.
- */
 import type { VoiceDeliveryCue } from '@canopy/protocol/canopy-core';
 
-/** What the person asked for, as its acknowledgement speaks it. */
 export type AcknowledgementKind = 'lookup' | 'think' | 'task';
 
-/** One authored acknowledgement: its words and, rarely, how it is said. */
 export interface AcknowledgementLine {
   readonly text: string;
   readonly cue?: VoiceDeliveryCue;
@@ -90,13 +77,6 @@ export const ACKNOWLEDGEMENTS: Readonly<
   Record<AcknowledgementKind, readonly AcknowledgementLine[]>
 > = { lookup: LOOKUP, think: THINK, task: TASK };
 
-/**
- * A line from `kind`'s pool that is not among `recent` (its texts, newest
- * last), chosen with `random` (from zero up to one). Right after a cued line
- * only plain ones are offered, so a cue stays rare even when chance favors
- * it. `recent` is updated, keeping about half a pool, so a session goes
- * through many lines before any comes back.
- */
 export function pickAcknowledgement(
   kind: AcknowledgementKind,
   recent: string[],

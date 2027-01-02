@@ -19,6 +19,7 @@ import {
   getElectronDaemonFilesContext,
 } from './electron-daemon-access';
 import { getElectronDaemonHealth } from './electron-daemon-health';
+import { isReadLeaseLost } from './daemon-read-lease';
 import type { ElectronDaemonClient } from './electron-daemon-host';
 
 const DAEMON_CURSOR_LIMIT = 256;
@@ -141,10 +142,6 @@ async function queryOnCallerSession<Result>(
   }
 }
 
-/**
- * Shared main-process read session for Electron-main-originated IPC reads.
- * Kept on a single fixed `clientInstanceId` owned by `owner.signal` for the lifetime of the app.
- */
 async function queryOnSharedSession<Result>(
   operation: string,
   send: DaemonSend<Result>,
@@ -196,7 +193,6 @@ export function errorPayload(error: unknown): CanopyErrorPayload | undefined {
     : undefined;
 }
 
-/** A lapsed lease: the code-free `not_found` lease-required refusal. */
 export function isLeaseRefusal(error: unknown): boolean {
   const payload = errorPayload(error);
   return (
@@ -210,7 +206,6 @@ function isCapabilityUnavailable(error: unknown): boolean {
   return errorPayload(error)?.kind === 'capability_unavailable';
 }
 
-/** A client refusal rethrown as the operation's own error. */
 export function asOperationError(error: unknown): unknown {
   return error instanceof CanopyClientError
     ? new CanopyOperationError(error.payload, error)
@@ -237,7 +232,7 @@ async function runOnDaemon<Result>(
       getElectronDaemonHealth().noteFallback('worktree_reads', reason);
       return null;
     }
-    if (isLeaseRefusal(error) || isCapabilityUnavailable(error)) return null;
+    if (isReadLeaseLost(error) || isCapabilityUnavailable(error)) return null;
     throw asOperationError(error);
   }
 }
@@ -249,7 +244,6 @@ export async function onDaemonShared<Result>(
   return runOnDaemon(() => queryOnSharedSession(operation, send));
 }
 
-/** The daemon cannot answer right now; nothing is read in process. */
 export function daemonWorktreeReadUnavailable(): CanopyOperationError {
   return new CanopyOperationError({
     kind: 'unavailable',
@@ -259,16 +253,6 @@ export function daemonWorktreeReadUnavailable(): CanopyOperationError {
   });
 }
 
-/**
- * Runs a read that fails closed (CAN-9913 PR 7.9n, 7.11o): a latched or
- * unreachable daemon (host setup included), a session that closes (or, for a
- * caller session, is evicted) under the read, or a lapsed lease is refused as
- * unavailable with nothing read in process. `null` still means "read in
- * process" for a daemon that does not advertise the operation or answers
- * `capability_unavailable`, and on the shared session `permission_denied` too
- * (an older daemon, or an attached, non-proven peer). Any other refusal
- * propagates as a `CanopyOperationError`.
- */
 async function failClosed<Result>(
   run: () => Promise<Result | null>,
   permissionDeniedInProcess: boolean,
@@ -284,7 +268,7 @@ async function failClosed<Result>(
       getElectronDaemonHealth().noteFallback('worktree_reads', reason);
       throw daemonWorktreeReadUnavailable();
     }
-    if (isLeaseRefusal(error)) throw daemonWorktreeReadUnavailable();
+    if (isReadLeaseLost(error)) throw daemonWorktreeReadUnavailable();
     const kind = errorPayload(error)?.kind;
     if (
       kind === 'capability_unavailable' ||
@@ -296,7 +280,6 @@ async function failClosed<Result>(
   }
 }
 
-/** Like {@link onDaemonShared}, but fail closed; see {@link failClosed}. */
 export async function onDaemonSharedFailClosed<Result>(
   operation: string,
   send: DaemonSend<Result>,
@@ -304,10 +287,6 @@ export async function onDaemonSharedFailClosed<Result>(
   return failClosed(() => queryOnSharedSession(operation, send), true);
 }
 
-/**
- * A read from this computer's own windows on that caller's own daemon
- * session, failing closed; see {@link failClosed}.
- */
 export async function onDaemonCallerFailClosed<Result>(
   caller: CanopyCallerDescriptor | undefined,
   grants: readonly CanopyCallerDescriptor['grants'][number][],
@@ -320,7 +299,6 @@ export async function onDaemonCallerFailClosed<Result>(
   );
 }
 
-/** Tests only: forget every daemon-issued cursor and per-caller session. */
 export function resetDaemonWorktreeSession(): void {
   daemonCursors.clear();
   for (const controller of callerOwners.values()) controller.abort();

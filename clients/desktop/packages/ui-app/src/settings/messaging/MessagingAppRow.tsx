@@ -28,14 +28,7 @@ import {
 import { MessagingChannelMark } from './MessagingChannelMark';
 import { useMessagingAppList } from './messaging-app-list';
 
-/**
- * A linked identity's More menu (the design review, 2026-12-03): Pause or
- * Resume, Change computer, then Disconnect. An action a row can't take is
- * left out; one that is the row's fix button is left out too, so a row never
- * offers the same action twice.
- */
 export interface MessagingAppMenu {
-  /** `true` offers Resume, `false` Pause; absent offers neither. */
   readonly paused?: boolean;
   readonly onPause?: () => void;
   readonly onResume?: () => void;
@@ -86,54 +79,22 @@ function menuItems(
 
 export interface MessagingAppRowProps {
   readonly channel: MessagingChannelId;
-  /** The identity or the channel: "Acme · Slack", "Slack". */
   readonly title: ReactNode;
-  /** Whether the title names a person or workspace, for replay privacy. */
   readonly privateTitle?: boolean;
-  /** The row's one line of state. */
   readonly state: ReactNode;
-  /**
-   * The state is a problem the person must fix (the link needs attention):
-   * drawn in the attention ink, with a red dot.
-   */
   readonly attention?: boolean;
-  /**
-   * The link starts work now: active, available, on an online computer that
-   * is listening. In the Connected list its dot is green; a paused, offline
-   * or not-listening row's dot is grey, and its state line says why.
-   */
   readonly working?: boolean;
-  /**
-   * Overrides the dot the row's list and state imply; `null` shows none,
-   * for a row whose state isn't known (its read failed).
-   */
   readonly dot?: ProviderStatusDotTone | null;
-  /** A short label after the state, such as "Needs update". */
   readonly badge?: ReactNode;
-  /** At most one button that fixes the row, or connects it. */
   readonly fix?: ReactNode;
-  /** A linked identity's More menu; absent on an Available row. */
   readonly menu?: MessagingAppMenu;
-  /**
-   * The menu's accessible name, such as the workspace's name. Where the
-   * host records replays it falls back to `menuFallbackName`.
-   */
   readonly menuName?: string;
   readonly menuFallbackName?: string;
   readonly testIdPrefix: string;
-  /** Extra attributes for tests, such as the link's status. */
   readonly status?: string;
-  /** Under the row: a failure or progress while it happens. */
   readonly children?: ReactNode;
 }
 
-/**
- * One row of Messaging apps: the channel's mark, its name (or the linked
- * identity's), one line of state, at most one fix button, and the More menu
- * for a linked identity. Every channel's rows use it, so each looks and
- * behaves the same (forms.md: a provider row is its name, one line of state
- * and its action).
- */
 export function MessagingAppRow({
   channel,
   title,
@@ -153,9 +114,6 @@ export function MessagingAppRow({
 }: MessagingAppRowProps): JSX.Element {
   const privacy = useSettingsPrivacy();
   const list = useMessagingAppList();
-  // The dot after the name (forms.md: a connection row shows its state as a
-  // dot after its name). An Available row was never connected: a ring.
-  // Outside the section (a lab), a row with a menu is a linked identity.
   const linked = list === null ? menu !== undefined : list === 'connected';
   const implied: ProviderStatusDotTone = !linked
     ? 'signed-out'

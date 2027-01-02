@@ -1,26 +1,6 @@
-// ---------------------------------------------------------------------------
-// OpenAI pricing API contract (Best-Effort Codex Observed Cost).
-//
-// This module owns the wire shape served by the unauthenticated public
-// pricing endpoint `GET /api/v1/[brandNamespace]/openai-pricing` (producer:
-// the web route; consumer: the desktop pricing cache client). It is the
-// single source of truth for every rate, threshold, multiplier, alias,
-// billable-tool price, and unpriced-model marker the desktop cost calculator
-// consumes — the desktop must never hardcode pricing constants.
-//
-// IMPORTANT: like every other protocol module, this file must stay
-// dependency-free (no node:crypto, no filesystem, no Prisma, no React, no
-// zod). The validator below is hand-written and structural only.
-// ---------------------------------------------------------------------------
-
-// ===========================================================================
-// Payload types (Contract 1).
-// ===========================================================================
-
 export type OpenAiPricingCurrency = 'usd';
 export type OpenAiPricingUnit = 'per_1m_tokens';
 
-/** Canonical service tier after alias resolution. */
 export type OpenAiPricingCanonicalTier = 'standard' | 'fast';
 
 export interface OpenAiPricingSourceInfo {
@@ -34,7 +14,6 @@ export interface OpenAiPricingSourceInfo {
 export interface OpenAiTokenRatesPerMillion {
   input: number;
   cachedInput: number;
-  /** Price for creating a cache entry. Falls back to `input` when omitted. */
   cacheWriteInput?: number;
   output: number;
 }
@@ -43,7 +22,6 @@ export interface OpenAiLongContextRule {
   inputTokenThresholdExclusive: number;
   inputMultiplier: number;
   cachedInputMultiplier: number;
-  /** Falls back to `inputMultiplier` when omitted. */
   cacheWriteInputMultiplier?: number;
   outputMultiplier: number;
 }
@@ -51,11 +29,6 @@ export interface OpenAiLongContextRule {
 export interface OpenAiCodexFastRule {
   supported: boolean;
   standardCostMultiplier?: number;
-  /**
-   * Which cost components the Fast multiplier scales. Omitted ⇒ ['tokens'] only.
-   * Include 'billable_tools' only when OpenAI docs state Fast also scales
-   * hosted-tool surcharges (e.g. web search).
-   */
   appliesTo?: Array<'tokens' | 'billable_tools'>;
   unsupportedReason?: string;
 }
@@ -105,15 +78,6 @@ export interface OpenAiPricingResponseV1 {
   unpricedModels: Record<string, OpenAiUnpricedModel>;
   billableTools: OpenAiBillableToolPricing;
 }
-
-// ===========================================================================
-// Validator (Contract 2).
-//
-// Canonical contract enforcer shared by BOTH sides: the web loader validates
-// before serving, and the desktop cache validates before caching. Throws on
-// the first malformed field; on success returns a value typed as
-// `OpenAiPricingResponseV1`.
-// ===========================================================================
 
 const VALIDATION_PREFIX = 'OpenAI pricing payload';
 
@@ -201,7 +165,6 @@ function ensureFiniteNumber(field: string, value: unknown): number {
   return value;
 }
 
-/** Finite and >= 0. Rejects negative rates and non-finite numbers. */
 function ensureNonNegativeNumber(field: string, value: unknown): number {
   const num = ensureFiniteNumber(field, value);
   if (num < 0) {
@@ -212,7 +175,6 @@ function ensureNonNegativeNumber(field: string, value: unknown): number {
   return num;
 }
 
-/** Finite and > 0. Used for multipliers and thresholds. */
 function ensurePositiveNumber(field: string, value: unknown): number {
   const num = ensureFiniteNumber(field, value);
   if (num <= 0) {
@@ -333,11 +295,6 @@ function parseServiceTierAliases(
         )}`,
       );
     }
-    // Forward compatibility: a newer payload may alias an optional tier to a
-    // canonical tier this client does not know (for example
-    // `ultrafast: "ultrafast"`). Drop that alias instead of rejecting every
-    // rate, and never coerce it to Standard or Fast: the cost calculator
-    // leaves the tier unpriced. A non-string or empty target is malformed.
     ensureNonEmptyString(field, target);
   }
 
@@ -434,13 +391,11 @@ function parseCodexFast(field: string, value: unknown): OpenAiCodexFastRule {
 
   let standardCostMultiplier: number | undefined;
   if (supported) {
-    // supported === true requires a finite positive standardCostMultiplier.
     standardCostMultiplier = ensurePositiveNumber(
       `${field}.standardCostMultiplier`,
       rule.standardCostMultiplier,
     );
   } else if (rule.standardCostMultiplier !== undefined) {
-    // When present alongside an unsupported rule it must still be sane.
     standardCostMultiplier = ensurePositiveNumber(
       `${field}.standardCostMultiplier`,
       rule.standardCostMultiplier,
@@ -549,14 +504,6 @@ function parseBillableTools(value: unknown): OpenAiBillableToolPricing {
   return result;
 }
 
-/**
- * Validate an unknown value as an {@link OpenAiPricingResponseV1}. Throws on
- * the first malformed field (unsupported version, negative/non-finite rates,
- * missing model keys, invalid timestamps, missing or retargeted required
- * aliases, non-string alias targets, bad `codexFast`, etc.). An optional alias
- * whose target is a canonical tier this client does not know is dropped, so
- * that tier stays unpriced. On success returns the value typed as the contract.
- */
 export function parseOpenAiPricingResponse(
   value: unknown,
 ): OpenAiPricingResponseV1 {

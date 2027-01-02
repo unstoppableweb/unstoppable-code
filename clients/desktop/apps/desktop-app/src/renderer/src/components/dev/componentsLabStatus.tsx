@@ -39,8 +39,6 @@ import {
 
 const noop = (): void => undefined;
 
-// ---------------------------------------------------------------- Skills
-
 function ready(
   overrides: Partial<Extract<SkillUpdateAction, { status: 'ready' }>>,
 ): SkillUpdateAction {
@@ -155,8 +153,6 @@ export function SkillUpdateSection(): JSX.Element {
   );
 }
 
-// -------------------------------------------------------- Stuck agent
-
 type CheckOutcome = StuckAgentCheckResult | 'fail';
 
 export function StuckAgentSection(): JSX.Element {
@@ -209,8 +205,6 @@ export function StuckAgentSection(): JSX.Element {
     </SpecimenPanel>
   );
 }
-
-// ------------------------------------------------ Starting point + chat
 
 export function StartingPointSection(): JSX.Element {
   const [selected, setSelected] = useState<string | null>('Web app');
@@ -342,8 +336,6 @@ export function StartChatSummarySection(): JSX.Element {
   );
 }
 
-// ------------------------------------------------- Status label + badges
-
 const LABEL_TONES: readonly StatusLabelTone[] = [
   'destructive',
   'attention',
@@ -446,8 +438,6 @@ export function StoreBadgeSection(): JSX.Element {
   );
 }
 
-// ------------------------------------------------------------ Slash menu
-
 export function SlashCommandSection(): JSX.Element {
   return (
     <SpecimenPanel title="Slash command primitives">
@@ -493,14 +483,10 @@ export function SlashCommandSection(): JSX.Element {
   );
 }
 
-// ---------------------------------------------------------- Presentation
-
 const STREAM_TEXT =
   'Smooth streaming reveals **whole words** on a steady beat, so a reply never\njumps. Half-typed markup such as `code` stays hidden until it closes.';
 
 function useStreamedText(run: number): { text: string; done: boolean } {
-  // The length belongs to a run, so a new run reads as unfinished on its first
-  // render, before the effect below resets it.
   const [streamed, setStreamed] = useState({ run, length: 0 });
   const length = streamed.run === run ? streamed.length : 0;
   useEffect(() => {
@@ -522,10 +508,6 @@ function useStreamedText(run: number): { text: string; done: boolean } {
   };
 }
 
-/**
- * Markdown picks its renderer when it mounts, so wait for the lazy smooth
- * renderer first, and remount on each run so Replay restarts the stream.
- */
 function StreamingReply({ run }: { readonly run: number }): JSX.Element {
   const { text, done } = useStreamedText(run);
   const [ready, setReady] = useState(() => loadedSmoothMarkdown() !== null);

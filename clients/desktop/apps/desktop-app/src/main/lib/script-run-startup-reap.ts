@@ -13,7 +13,6 @@ import {
   resolveScriptRunDir,
 } from './paths';
 
-/** What Electron main's start-up reap reads and calls. */
 export interface DesktopScriptRunStartupReapDeps {
   readonly loadLogs: () => Promise<Pick<ScriptRunLogStore, 'reapRuns'>>;
   readonly roots: () => {
@@ -47,10 +46,6 @@ async function childDirectories(dir: string): Promise<string[]> {
     .map((entry) => entry.name);
 }
 
-/**
- * The places whose run directory one of the `script_runs` layouts names and
- * the store resolves to, so `reapRuns` reads the same directory.
- */
 async function runPlaces(
   deps: DesktopScriptRunStartupReapDeps,
 ): Promise<RunPlace[]> {
@@ -80,12 +75,6 @@ async function runPlaces(
   return [...places.values()];
 }
 
-/**
- * Reaps the script runs an Electron main crash left behind, once per place
- * (CAN-6485). The store ends a run's process group only when Electron main
- * started the run and its PID, group, start identity and executable still
- * match; anything else reads orphaned or lost and nothing is signalled.
- */
 export async function reapDesktopScriptRunsAtStartup(
   deps: DesktopScriptRunStartupReapDeps = desktopDeps,
 ): Promise<ScriptRunReapPass> {
@@ -112,11 +101,6 @@ const started = new WeakMap<
   Promise<ScriptRunReapPass>
 >();
 
-/**
- * Starts the start-up reap once, after a macrotask so it never delays
- * startup, and never throws: a failure is logged and reads as nothing
- * checked.
- */
 export function startDesktopScriptRunStartupReap(
   deps: DesktopScriptRunStartupReapDeps = desktopDeps,
 ): Promise<ScriptRunReapPass> {

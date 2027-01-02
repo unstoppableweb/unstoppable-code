@@ -18,19 +18,8 @@ import {
 } from '../../errors';
 import { inherentOperationErrorSchema } from '../shared';
 
-/**
- * Only the launching desktop's proven peer holds this grant. Electron main's
- * watcher service owns the mutation queue, scheduler, and delivery while the
- * core daemon is the sole writer of `app-advisor-watchers.json` and
- * `app-advisor-watchers-canonical.json` (CAN-9910 advwatch S2).
- */
 export const WATCHER_STORE_GRANT = 'core.initiatedWork.watcher.store';
 
-/**
- * Aggregate UTF-8 byte cap enforced uniformly on both reads and commits before
- * any rename, so the daemon can never install a store file its own read API
- * cannot return.
- */
 export const WATCHER_STORE_MAX_FILE_BYTES = 16 * 1024 * 1024;
 
 export const WATCHER_STORE_ERROR_CODES = {
@@ -43,8 +32,14 @@ export const WATCHER_STORE_ERROR_CODES = {
 export const WATCHER_STORE_READ_OPERATION =
   'core.initiatedWork.watcher.store.read';
 export const WATCHER_STORE_READ_KNOWN_REVISION = 2;
+export const WATCHER_STORE_COMMIT_OPERATION =
+  'core.initiatedWork.watcher.store.commit';
+export const WATCHER_STORE_COMMIT_ROW_CHANGES_REVISION = 2;
 export const WATCHER_STORE_SCHEMA_REVISIONS: Readonly<Record<string, number>> =
-  { [WATCHER_STORE_READ_OPERATION]: WATCHER_STORE_READ_KNOWN_REVISION };
+  {
+    [WATCHER_STORE_READ_OPERATION]: WATCHER_STORE_READ_KNOWN_REVISION,
+    [WATCHER_STORE_COMMIT_OPERATION]: WATCHER_STORE_COMMIT_ROW_CHANGES_REVISION,
+  };
 
 const contentRevision = z.string().regex(/^[a-f0-9]{64}$/);
 const revision = contentRevision.nullable();
@@ -54,13 +49,6 @@ const meta = CanopyRequestMetadataSchema.optional();
 const queryMeta = CanopyQueryRequestMetadataSchema.optional();
 const empty = z.strictObject({});
 
-/**
- * Cross-process Bot admission fence checked by the daemon inside the Bot
- * registry file lock immediately before each atomic rename attempt
- * (CAN-9910 advwatch S2 Q2). Custom Bots are verified live while Bots are
- * enabled; when `primary` is supplied (custom Bot or Orchestrator), the Bot's
- * persisted `primaryChatId` and `primaryRevision` must match.
- */
 export const WatcherStoreBotFenceSchema = z.strictObject({
   rowId: z.string().min(1).max(256).optional(),
   botId: z.string().min(1).max(256),
@@ -127,34 +115,69 @@ export type WatcherStoreLegacyEnvelope = z.output<
   typeof WatcherStoreLegacyEnvelopeSchema
 >;
 
+const MAX_ROWS = 50_000;
+const rowIndex = z.number().int().min(0).max(MAX_ROWS);
+export const WatcherStoreRowChangesSchema = z
+  .array(
+    z.union([
+      z.strictObject({ keepFrom: rowIndex, count: rowIndex.min(1) }),
+      z.strictObject({ row: rowJson }),
+    ]),
+  )
+  .max(MAX_ROWS)
+  .refine(
+    (changes) =>
+      changes.reduce(
+        (rows, change) => rows + ('row' in change ? 1 : change.count),
+        0,
+      ) <= MAX_ROWS,
+    'Too many rows.',
+  );
+export type WatcherStoreRowChanges = z.output<
+  typeof WatcherStoreRowChangesSchema
+>;
+
 export const WatcherStoreCommitParamsSchema = z
   .strictObject({
     expectedCanonicalRevision: revision.optional(),
     expectedLegacyRevision: revision.optional(),
     canonicalRows: z.array(rowJson).max(50_000).optional(),
+    canonicalRowChanges: WatcherStoreRowChangesSchema.optional(),
     legacy: WatcherStoreLegacyEnvelopeSchema.optional(),
+    legacyRowChanges: z
+      .strictObject({
+        updatedAt: WatcherStoreLegacyEnvelopeSchema.shape.updatedAt,
+        rows: WatcherStoreRowChangesSchema,
+      })
+      .optional(),
     promotedCanonicalRows: z.array(rowJson).max(50_000).optional(),
     canonicalBotFences: z.array(WatcherStoreBotFenceSchema).max(500).optional(),
     legacyBotFences: z.array(WatcherStoreBotFenceSchema).max(500).optional(),
-    /**
-     * Request-scoped admission token confirmed with the live desktop owner
-     * inside the Bot registry lock immediately before each publishing rename
-     * attempt, closing post-dispatch Labs, sign-out, and access revocations.
-     */
     admissionToken: z.string().min(1).max(256).optional(),
     _meta: meta,
   })
   .superRefine((value, ctx) => {
-    if (value.canonicalRows === undefined && value.legacy === undefined) {
+    const sendsCanonical =
+      value.canonicalRows !== undefined ||
+      value.canonicalRowChanges !== undefined;
+    const sendsLegacy =
+      value.legacy !== undefined || value.legacyRowChanges !== undefined;
+    if (!sendsCanonical && !sendsLegacy) {
       ctx.addIssue({
         code: 'custom',
         message: 'At least one of canonicalRows or legacy must be provided.',
       });
     }
     if (
-      value.canonicalRows !== undefined &&
-      value.expectedCanonicalRevision === undefined
+      (value.canonicalRows && value.canonicalRowChanges) ||
+      (value.legacy && value.legacyRowChanges)
     ) {
+      ctx.addIssue({
+        code: 'custom',
+        message: 'A file is sent as its rows or as its row changes, not both.',
+      });
+    }
+    if (sendsCanonical && value.expectedCanonicalRevision === undefined) {
       ctx.addIssue({
         code: 'custom',
         path: ['expectedCanonicalRevision'],
@@ -162,10 +185,7 @@ export const WatcherStoreCommitParamsSchema = z
           'expectedCanonicalRevision is required when canonicalRows is provided.',
       });
     }
-    if (
-      value.legacy !== undefined &&
-      value.expectedLegacyRevision === undefined
-    ) {
+    if (sendsLegacy && value.expectedLegacyRevision === undefined) {
       ctx.addIssue({
         code: 'custom',
         path: ['expectedLegacyRevision'],

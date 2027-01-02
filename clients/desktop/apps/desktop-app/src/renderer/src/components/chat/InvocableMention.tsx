@@ -15,13 +15,11 @@ import { InvocableDetailsModal } from './InvocableDetailsModal';
 
 const DESCRIPTION_LIMIT = 200;
 
-/** What the card names the item as, by its inventory kind. */
 const KIND_LABEL: Partial<Record<InvocableInventoryEntry['kind'], string>> = {
   plugin_command: 'Command',
   inherited_command: 'Command',
 };
 
-/** The chip itself: the tooltip's wrapper has no box (`contents`). */
 function chipInsideTrigger(trigger: HTMLElement): Element | null {
   return trigger.firstElementChild;
 }
@@ -51,9 +49,6 @@ export const InvocableMention = memo(function InvocableMention({
 
   return (
     <>
-      {/* The whole chip opens the details, like every other chip in prose.
-          The preview is portaled out of the transcript's and composer's
-          replay blocks: the skill's name and description are recorded. */}
       <HoverCard
         content={
           <ReferenceHoverCard
@@ -72,7 +67,7 @@ export const InvocableMention = memo(function InvocableMention({
         <ControlButton
           ref={triggerRef}
           type="button"
-          presentation="prose-mention"
+          presentation="inline-mention"
           aria-label={`Open ${target.label} details`}
           onClick={(event) => {
             event.preventDefault();

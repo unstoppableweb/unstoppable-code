@@ -1,6 +1,8 @@
 import { lstat, realpath } from 'node:fs/promises';
+import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { hostOperatingSystem } from '@canopy/core-platform/host-platform';
+import { isHomePath } from '@canopy/core-runtime/node/agent/approvals/home-path';
 
 function errorCode(error: unknown): unknown {
   return typeof error === 'object' && error !== null && 'code' in error
@@ -8,12 +10,26 @@ function errorCode(error: unknown): unknown {
     : undefined;
 }
 
-/**
- * The canonical path `inputPath` names, resolved against `basePath` and
- * through the deepest existing ancestor. Undefined when an ancestor cannot
- * be read or a dangling symlink sits on the way, which a write could follow
- * out of the canonical boundary.
- */
+function expandHome(path: string): string {
+  return isHomePath(path, hostOperatingSystem())
+    ? join(homedir(), path.slice(2))
+    : path;
+}
+
+export function agentToolPath(path: string): string {
+  return expandHome(path.trim());
+}
+
+export function agentPathSpellings(path: string): string[] {
+  return Array.from(
+    new Set([path, path.trim(), expandHome(path), agentToolPath(path)]),
+  );
+}
+
+export function hasUnclearSpelling(path: string): boolean {
+  return agentToolPath(path) !== path;
+}
+
 export async function resolveExistingAncestorPath(
   inputPath: string,
   basePath: string,
@@ -62,11 +78,6 @@ function toggleFirstAlphabeticCase(value: string): string | undefined {
   return `${value.slice(0, index)}${toggled}${value.slice(index + 1)}`;
 }
 
-/**
- * Whether paths under a canonical root compare case-insensitively: always on
- * Windows, never on Linux, and on macOS as the volume holding the root
- * answers a probe with one letter's case toggled.
- */
 export async function isPathCaseInsensitiveAt(
   canonicalRoot: string | undefined,
 ): Promise<boolean> {

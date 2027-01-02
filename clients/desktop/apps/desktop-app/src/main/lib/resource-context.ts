@@ -29,11 +29,6 @@ export async function assertResourceContextSnapshot(
     throw new ResourceContextUnavailableError('context-mismatch');
 }
 
-/**
- * Capture the signed-in account for a request authorized with an explicit
- * caller context. The sidebar selection never authorizes those requests, so
- * unlike resourceContextSnapshot this ignores it.
- */
 export async function resourceAccountSnapshot(): Promise<number> {
   const service = getWorkspaceContextService();
   await service.initialize();
@@ -65,20 +60,13 @@ export async function assertResourceContext(
     throw new ResourceContextUnavailableError(decision.reason);
 }
 
-/**
- * Authorize an explicit trusted caller context through the background policy
- * path. Foreground policy deliberately resolves its own selected sidebar, so
- * it cannot be used for agent calls that carry an owner context.
- */
 export async function assertResourceContextForContext(
   resource: ResourceContextInput['resource'],
   context: WorkspaceContext,
-  target?: ResourceContextInput['target'],
 ): Promise<void> {
   if (!resourceContextEnabled()) return;
   const decision = await getResourceContextPolicyService().decide({
     resource,
-    ...(target ? { target } : {}),
     invocation: {
       mode: 'background',
       context,

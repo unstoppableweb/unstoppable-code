@@ -2,26 +2,44 @@ import {
   isWorkflowChatScope,
   WorkflowChatScopeAccessError,
 } from '../pipeline-editor/workflow-scope-access';
-import { stripPendingBind } from './remote-turn-pending-bind';
+import {
+  type CopiedChatTab,
+  stripPendingBind,
+} from '@canopy/core-runtime/node/chat/state/lib/remote-turn-pending-bind';
 import { keepRemoteSeedFields } from './remote-seed-tab-fields';
 import { clearTruncatedForkUsage } from './historical-fork-usage';
 import { prepareOpenCodeVisibleFork } from '@canopy/desktop-shared/lib/opencode-fork-context';
 import type { ModelHarness } from '@canopy/execution-engine/model-harnesses';
 import { randomUUID } from 'node:crypto';
 import { isAbsolute, join, relative, sep } from 'node:path';
+import { CanopyOperationError } from '@canopy/core-runtime';
+import {
+  CoreChatTabsForkWorktreeModelConfigSchema,
+  CoreChatTabsForkWorktreePluginTombstonesSchema,
+  CoreWorkspacePluginSelectionsSchema,
+  type CoreChatTabsForkWorktreeParams,
+  type CoreChatTabsForkWorktreeResult,
+} from '@canopy/protocol/canopy-core';
 import {
   getExecutionHarnessForModel,
   getModelSource,
+  type ApprovalMode,
   type ChatTabsFile,
   type PersistedChatTab,
 } from '@canopy/desktop-shared/types';
+import {
+  forkWorktreeTabsOnDaemon,
+  isUncheckedBranchRefusal,
+  resolveChatWorktreeForkRoute,
+  type ChatWorktreeForkRouteOptions,
+} from '../canopy-runtime/daemon-chat-worktree-fork-route';
 import {
   forkPanelLayoutForTabs,
   type ForkedPanelTabBinding,
 } from '@canopy/desktop-shared/panels/fork-layout';
 import type { SerializablePanelLayoutFile } from '@canopy/protocol/panels';
-import { forkCodexThreadByIdViaOneShot } from '@canopy/core-runtime/node/agent/providers/codex';
-import { settlePersistedForkMessages } from './persisted-chat-settle';
+import { forkCodexThreadForNewChat } from '../canopy-runtime/daemon-codex-thread-fork-route';
+import { settlePersistedForkMessages } from '@canopy/core-runtime/node/chat/state/lib/persisted-chat-settle';
 import { withWorktreeRelocationInstruction } from '@canopy/desktop-shared/lib/pending-system-instructions';
 import { withChatAddressChangedInstruction } from '@canopy/desktop-shared/lib/chat-address-prompt';
 import { agentChatAddress } from './agent-chat-address';
@@ -45,19 +63,14 @@ export interface ForkOpenWorktreeTabsRequest {
   projectId: string;
   sourceWorktreeId: string;
   destinationWorktreeId: string;
-  /**
-   * Fork the persisted panel layout alongside the tabs (Portal path). The
-   * desktop renderer passes false and forks its own live layout, which can be
-   * ahead of the persisted one.
-   */
   forkPanelLayout?: boolean;
   selectedTab?: {
     sourceTabId: string;
     destinationTab: PersistedChatTab;
     throughMessageId?: string;
   };
-  /** The selected tab comes from another computer (CAN-8896). */
   remoteCaller?: boolean;
+  onSelectedTabApprovalMode?: (mode: ApprovalMode) => void;
 }
 
 interface ForkOpenWorktreeTabsDependencies {
@@ -79,7 +92,7 @@ interface ForkOpenWorktreeTabsDependencies {
   ) => Promise<void>;
   resolveCwd: typeof resolveWorktreeCwd;
   getCurrentBranch: typeof getCurrentBranch;
-  forkCodexThread: typeof forkCodexThreadByIdViaOneShot;
+  forkCodexThread: typeof forkCodexThreadForNewChat;
   nextId: () => string;
   now: () => Date;
   loadPanelLayout: (projectId: string, worktreeId: string) => unknown;
@@ -89,6 +102,14 @@ interface ForkOpenWorktreeTabsDependencies {
     layout: SerializablePanelLayoutFile,
   ) => void | Promise<void>;
   nextAuxWindowId: () => string;
+  daemonRoute?: ChatWorktreeForkRouteOptions;
+  readMcpServersBefore: typeof readMcpServersBefore;
+  saveReturningChats: typeof saveReturningChats;
+  isRegistryPrimaryChat?: (
+    projectId: string,
+    worktreeId: string,
+    tabId: string,
+  ) => boolean;
 }
 
 const DEFAULT_DEPENDENCIES: ForkOpenWorktreeTabsDependencies = {
@@ -131,7 +152,7 @@ const DEFAULT_DEPENDENCIES: ForkOpenWorktreeTabsDependencies = {
     ),
   resolveCwd: resolveWorktreeCwd,
   getCurrentBranch,
-  forkCodexThread: forkCodexThreadByIdViaOneShot,
+  forkCodexThread: forkCodexThreadForNewChat,
   nextId: () => `chat-${randomUUID()}`,
   now: () => new Date(),
   loadPanelLayout: (projectId, worktreeId) =>
@@ -143,6 +164,8 @@ const DEFAULT_DEPENDENCIES: ForkOpenWorktreeTabsDependencies = {
       layout,
     ),
   nextAuxWindowId: () => `aux-${randomUUID()}`,
+  readMcpServersBefore,
+  saveReturningChats,
 };
 
 function rewriteFilePath(
@@ -172,8 +195,6 @@ function stripForkLifecycleState(
     prepareOpenCodeVisibleFork(tab);
     delete tab.pendingSystemInstructions;
   }
-  // A fork inherits transcript/configuration but none of the source tab's
-  // delivery, sharing, archive, attention, or error-banner lifecycle.
   delete tab.customTitle;
   delete tab.automaticTitleState;
   delete tab.mcpActivation;
@@ -193,8 +214,8 @@ function stripForkLifecycleState(
   delete tab.unreadMarkedManually;
   delete tab.markerRevision;
   delete tab.codexReconstructionSeedId;
+  delete tab.guessedSdkSessionId;
   delete tab.claudeTerminal;
-  // The source chat's parked provider sessions stay its own (CAN-6445).
   delete tab.providerSessions;
   if (options.stripApprovalState) {
     delete tab.approvalMode;
@@ -209,14 +230,13 @@ export function clonePersistedWorktreeTab(
   destinationRoot: string,
   id: string,
   createdAt: string,
-): PersistedChatTab | null {
+): CopiedChatTab | null {
   if (source.kind === 'file') {
     if (!source.filePath) return null;
     const filePath =
       rewriteFilePath(source.filePath, sourceRoot, destinationRoot) ??
       source.filePath;
-    const cloned: PersistedChatTab = {
-      // The source turn's pending bind isn't the fork's (CAN-8423).
+    const cloned: CopiedChatTab = {
       ...stripPendingBind(structuredClone(source)),
       id,
       filePath,
@@ -228,14 +248,10 @@ export function clonePersistedWorktreeTab(
     return cloned;
   }
 
-  const cloned: PersistedChatTab = {
-    // The source turn's pending bind isn't the fork's; the fork keeps the
-    // latch until a turn of its own clears it (CAN-8423).
+  const cloned: CopiedChatTab = {
     ...stripPendingBind(structuredClone(source)),
     id,
     createdAt,
-    // Settle a snapshot cloned out of a still-streaming source so the fork is
-    // an idle, independently editable record while the original turn runs on.
     messages: source.transcript
       ? []
       : settlePersistedForkMessages(
@@ -296,12 +312,6 @@ function resolvePersistedTabHarness(source: PersistedChatTab): ModelHarness {
   );
 }
 
-/**
- * Persist live tabs from a source worktree as independent forks in a newly
- * created sibling worktree, then copy its panel layout with the new tab ids.
- * Chat archives are stored separately and are never read by this helper, so
- * they remain attached only to the source worktree.
- */
 export async function forkOpenWorktreeTabs(
   request: ForkOpenWorktreeTabsRequest,
   dependencies: Partial<ForkOpenWorktreeTabsDependencies> = {},
@@ -313,12 +323,518 @@ export async function forkOpenWorktreeTabs(
     throw new WorkflowChatScopeAccessError();
   }
   const deps = { ...DEFAULT_DEPENDENCIES, ...dependencies };
+  const testStorageSeam =
+    process.env.NODE_ENV === 'test' &&
+    (dependencies.readTabs !== undefined ||
+      dependencies.writeTabs !== undefined ||
+      dependencies.copyTabs !== undefined);
+  if (
+    !testStorageSeam &&
+    resolveChatWorktreeForkRoute(dependencies.daemonRoute)() === 'daemon'
+  ) {
+    return forkOpenWorktreeTabsOnDaemon(
+      request,
+      deps,
+      dependencies.daemonRoute,
+    );
+  }
   return forkOpenWorktreeTabsLocked(request, deps);
 }
 
+const VALID_CODEX_SPEEDS: ReadonlySet<string> = new Set(['regular', 'fast']);
+
+function isValidCodexSpeed(value: unknown): value is 'regular' | 'fast' {
+  return typeof value === 'string' && VALID_CODEX_SPEEDS.has(value);
+}
+
+function isValidExecutionHarness(
+  value: unknown,
+): value is 'claude' | 'codex' | 'opencode' | 'cursor' | 'copilot' {
+  return (
+    value === 'claude' ||
+    value === 'codex' ||
+    value === 'opencode' ||
+    value === 'cursor' ||
+    value === 'copilot'
+  );
+}
+
+function buildSelectedTabOverride(
+  sourceTabId: string,
+  destinationTab: PersistedChatTab,
+  approvalMode: ApprovalMode,
+  remote: boolean,
+): NonNullable<CoreChatTabsForkWorktreeParams['tabOverrides']>[number] {
+  const cleaned = stripPendingBind(structuredClone(destinationTab));
+  const parsedModelConfig =
+    cleaned.modelConfig !== undefined
+      ? CoreChatTabsForkWorktreeModelConfigSchema.safeParse(cleaned.modelConfig)
+      : undefined;
+  const parsedPlugins =
+    remote && cleaned.pluginSelections !== undefined
+      ? CoreWorkspacePluginSelectionsSchema.safeParse(cleaned.pluginSelections)
+      : undefined;
+  const clearSdkSessionId = !remote && !cleaned.sdkSessionId;
+  return {
+    sourceTabId,
+    destinationTabId: cleaned.id,
+    approvalMode,
+    ...(clearSdkSessionId ? { clearSdkSessionId: true as const } : {}),
+    ...(typeof cleaned.title === 'string' ? { title: cleaned.title } : {}),
+    ...(!remote && typeof cleaned.description === 'string'
+      ? { description: cleaned.description }
+      : {}),
+    ...(cleaned.providerType !== undefined
+      ? { providerType: cleaned.providerType }
+      : {}),
+    ...(typeof cleaned.model === 'string' ? { model: cleaned.model } : {}),
+    ...(typeof cleaned.defaultStampModel === 'string'
+      ? { defaultStampModel: cleaned.defaultStampModel }
+      : {}),
+    ...(parsedModelConfig?.success
+      ? { modelConfig: parsedModelConfig.data }
+      : {}),
+    ...(cleaned.modelExplicitlyChosen !== undefined
+      ? { modelExplicitlyChosen: cleaned.modelExplicitlyChosen }
+      : {}),
+    ...(cleaned.billingExplicitlyChosen !== undefined
+      ? { billingExplicitlyChosen: cleaned.billingExplicitlyChosen }
+      : {}),
+    ...(!remote && isValidExecutionHarness(cleaned.executionHarness)
+      ? { executionHarness: cleaned.executionHarness }
+      : {}),
+    ...(!remote && cleaned.executionHarnessExplicitlyChosen !== undefined
+      ? {
+          executionHarnessExplicitlyChosen:
+            cleaned.executionHarnessExplicitlyChosen,
+        }
+      : {}),
+    ...(cleaned.planMode !== undefined ? { planMode: cleaned.planMode } : {}),
+    ...(cleaned.proposalMode !== undefined
+      ? { proposalMode: cleaned.proposalMode }
+      : {}),
+    ...(typeof cleaned.thinkingLevel === 'string'
+      ? { thinkingLevel: cleaned.thinkingLevel }
+      : {}),
+    ...(cleaned.codexFastModeEnabled !== undefined
+      ? { codexFastModeEnabled: cleaned.codexFastModeEnabled }
+      : {}),
+    ...(!remote && isValidCodexSpeed(cleaned.retainedCodexSpeed)
+      ? { retainedCodexSpeed: cleaned.retainedCodexSpeed }
+      : {}),
+    ...(cleaned.deferredToolsAllowed !== undefined
+      ? { deferredToolsAllowed: cleaned.deferredToolsAllowed }
+      : {}),
+    ...(cleaned.interfaceMode !== undefined
+      ? { interfaceMode: cleaned.interfaceMode }
+      : {}),
+    ...(cleaned.selectedRepoId !== undefined
+      ? { selectedRepoId: cleaned.selectedRepoId }
+      : {}),
+    ...(cleaned.subscriptionBillingOverride !== undefined
+      ? { subscriptionBillingOverride: cleaned.subscriptionBillingOverride }
+      : {}),
+    ...(cleaned.pinned !== undefined ? { pinned: cleaned.pinned } : {}),
+    ...(parsedPlugins?.success ? { pluginSelections: parsedPlugins.data } : {}),
+  };
+}
+
+type ForkPreflightTab = NonNullable<
+  CoreChatTabsForkWorktreeResult['preflightTabs']
+>[number];
+type ForkTabOverride = NonNullable<
+  CoreChatTabsForkWorktreeParams['tabOverrides']
+>[number];
+type ForkPluginFields = Pick<
+  ForkTabOverride,
+  | 'pluginSelections'
+  | 'disabledGlobalPluginSelections'
+  | 'inheritedPluginDefaultsVersion'
+>;
+
+function relativeCheckoutDir(root: string, cwd: string): string | undefined {
+  const relativePath = relative(root, cwd);
+  if (
+    relativePath === '' ||
+    relativePath === '..' ||
+    relativePath.startsWith(`..${sep}`) ||
+    isAbsolute(relativePath)
+  ) {
+    return undefined;
+  }
+  return relativePath.split(sep).join('/');
+}
+
+function pinnedPluginFields(
+  keep: (tab: PersistedChatTab) => PersistedChatTab,
+  sourceTabId: string,
+  fields: ForkPluginFields,
+): ForkPluginFields | undefined {
+  const basis: PersistedChatTab = {
+    id: sourceTabId,
+    title: '',
+    messages: [],
+    createdAt: '',
+    ...(fields.pluginSelections
+      ? { pluginSelections: structuredClone(fields.pluginSelections) }
+      : {}),
+    ...(fields.disabledGlobalPluginSelections
+      ? {
+          disabledGlobalPluginSelections: structuredClone(
+            fields.disabledGlobalPluginSelections,
+          ),
+        }
+      : {}),
+    ...(fields.inheritedPluginDefaultsVersion !== undefined
+      ? {
+          inheritedPluginDefaultsVersion: fields.inheritedPluginDefaultsVersion,
+        }
+      : {}),
+  };
+  const kept = keep(basis);
+  if (kept === basis) return undefined;
+  const selections =
+    kept.pluginSelections !== undefined
+      ? CoreWorkspacePluginSelectionsSchema.safeParse(kept.pluginSelections)
+      : undefined;
+  const tombstones = CoreChatTabsForkWorktreePluginTombstonesSchema.safeParse(
+    kept.disabledGlobalPluginSelections ?? {},
+  );
+  if (selections?.success === false || !tombstones.success) return undefined;
+  return {
+    ...(selections?.success ? { pluginSelections: selections.data } : {}),
+    disabledGlobalPluginSelections: tombstones.data,
+    ...(typeof kept.inheritedPluginDefaultsVersion === 'number'
+      ? { inheritedPluginDefaultsVersion: kept.inheritedPluginDefaultsVersion }
+      : {}),
+  };
+}
+
+async function forkOpenWorktreeTabsOnDaemon(
+  request: ForkOpenWorktreeTabsRequest,
+  deps: ForkOpenWorktreeTabsDependencies,
+  daemonRoute?: ChatWorktreeForkRouteOptions,
+): Promise<ReadonlyMap<string, ForkedPanelTabBinding>> {
+  const primaryChat = await import('../bots/primary-chat');
+  const { PrimaryChatProtectedError } = primaryChat;
+  const isRegistryPrimaryChat =
+    deps.isRegistryPrimaryChat ?? primaryChat.isRegistryPrimaryChat;
+  const forkError = (error: unknown): unknown => {
+    if (error instanceof CanopyOperationError) {
+      if (error.payload.code === 'core.chat.primaryProtected') {
+        return new PrimaryChatProtectedError('fork');
+      }
+      if (error.payload.code === 'core.chat.sourceApprovalChanged') {
+        return new SourceApprovalChangedDuringBranchError(
+          isUncheckedBranchRefusal(error.payload),
+        );
+      }
+    }
+    return error;
+  };
+  const dispatch = async (
+    params: CoreChatTabsForkWorktreeParams,
+  ): Promise<CoreChatTabsForkWorktreeResult> => {
+    let result: CoreChatTabsForkWorktreeResult | null;
+    try {
+      result = await forkWorktreeTabsOnDaemon(params, daemonRoute);
+    } catch (error) {
+      throw forkError(error);
+    }
+    if (result === null) {
+      throw new Error('The chat daemon route changed during a worktree fork.');
+    }
+    return result;
+  };
+
+  const before = await deps.readMcpServersBefore(request.projectId);
+
+  const selected = request.selectedTab;
+  const selectedParam = selected
+    ? {
+        sourceTabId: selected.sourceTabId,
+        destinationTabId: selected.destinationTab.id,
+        ...(selected.throughMessageId
+          ? { throughMessageId: selected.throughMessageId }
+          : {}),
+        ...(request.remoteCaller ? { remoteCaller: true } : {}),
+      }
+    : undefined;
+
+  const preflight = await dispatch({
+    projectId: request.projectId,
+    sourceWorktreeId: request.sourceWorktreeId,
+    destinationWorktreeId: request.destinationWorktreeId,
+    ...(selectedParam ? { selectedTab: selectedParam } : {}),
+    admitOnly: true,
+    _meta: { idempotencyKey: `worktree-fork-preflight:${randomUUID()}` },
+  });
+  const preflightTabs = preflight.preflightTabs ?? [];
+  if (preflightTabs.length === 0) return new Map();
+  if (
+    preflightTabs.some((tab) =>
+      isRegistryPrimaryChat(
+        request.projectId,
+        request.sourceWorktreeId,
+        tab.sourceTabId,
+      ),
+    )
+  ) {
+    throw new PrimaryChatProtectedError('fork');
+  }
+  const preflightById = new Map<string, ForkPreflightTab>(
+    preflightTabs.map((tab) => [tab.sourceTabId, tab]),
+  );
+
+  const repoIds = new Set<string>();
+  for (const tab of preflightTabs) {
+    if (tab.selectedRepoId) repoIds.add(tab.selectedRepoId);
+  }
+  if (selected?.destinationTab.selectedRepoId) {
+    repoIds.add(selected.destinationTab.selectedRepoId);
+  }
+  const sourceRootCwd = deps.resolveCwd(
+    request.projectId,
+    request.sourceWorktreeId,
+  );
+  const destinationRootCwd = deps.resolveCwd(
+    request.projectId,
+    request.destinationWorktreeId,
+  );
+  const repoCheckouts: NonNullable<
+    CoreChatTabsForkWorktreeParams['repoCheckouts']
+  > = [];
+  for (const repoId of repoIds) {
+    let sourceRelativeDir: string | undefined;
+    let destinationRelativeDir: string | undefined;
+    try {
+      sourceRelativeDir = relativeCheckoutDir(
+        sourceRootCwd,
+        deps.resolveCwd(request.projectId, request.sourceWorktreeId, repoId),
+      );
+      destinationRelativeDir = relativeCheckoutDir(
+        destinationRootCwd,
+        deps.resolveCwd(
+          request.projectId,
+          request.destinationWorktreeId,
+          repoId,
+        ),
+      );
+    } catch {
+      continue;
+    }
+    if (sourceRelativeDir === undefined && destinationRelativeDir === undefined)
+      continue;
+    repoCheckouts.push({
+      repoId,
+      ...(sourceRelativeDir !== undefined ? { sourceRelativeDir } : {}),
+      ...(destinationRelativeDir !== undefined
+        ? { destinationRelativeDir }
+        : {}),
+    });
+  }
+
+  const branchRepoIds = new Set<string | undefined>([undefined]);
+  for (const tab of preflightTabs) {
+    if (tab.selectedRepoId) branchRepoIds.add(tab.selectedRepoId);
+  }
+  const sourceBranches: Array<{ repoId?: string; branch: string }> = [];
+  await Promise.all(
+    Array.from(branchRepoIds).map(async (repoId) => {
+      const sourceCwd = deps.resolveCwd(
+        request.projectId,
+        request.sourceWorktreeId,
+        repoId,
+      );
+      const branch = await deps
+        .getCurrentBranch(sourceCwd)
+        .catch(() => undefined);
+      if (branch) {
+        sourceBranches.push({
+          ...(repoId !== undefined ? { repoId } : {}),
+          branch,
+        });
+      }
+    }),
+  );
+
+  const tabOverrides: ForkTabOverride[] = [];
+  let assertSelectedModeStillAllowed: (() => Promise<void>) | undefined;
+  if (selected) {
+    const preflightTab = preflightTabs[0];
+    const copiedMode =
+      clampToLiveApprovalMode(
+        request.projectId,
+        request.sourceWorktreeId,
+        selected.sourceTabId,
+        await resolvePersistedApprovalMode(
+          request.projectId,
+          request.sourceWorktreeId,
+          preflightTab?.approvalMode,
+        ),
+      ) ?? 'ask';
+    const approvalWasDefaultDerived = preflightTab?.approvalMode === undefined;
+    tabOverrides.push(
+      buildSelectedTabOverride(
+        selected.sourceTabId,
+        selected.destinationTab,
+        copiedMode,
+        request.remoteCaller === true,
+      ),
+    );
+    assertSelectedModeStillAllowed = async (): Promise<void> => {
+      const latestDefaultMode = approvalWasDefaultDerived
+        ? await resolvePersistedApprovalMode(
+            request.projectId,
+            request.sourceWorktreeId,
+          )
+        : undefined;
+      const liveClamped =
+        clampToLiveApprovalMode(
+          request.projectId,
+          request.sourceWorktreeId,
+          selected.sourceTabId,
+          copiedMode,
+        ) ?? 'ask';
+      const pendingMode = getPendingApprovalMode(
+        request.projectId,
+        request.sourceWorktreeId,
+        selected.sourceTabId,
+      );
+      const pendingClamped =
+        pendingMode !== undefined &&
+        isApprovalModeDowngrade(liveClamped, pendingMode)
+          ? pendingMode
+          : liveClamped;
+      const latestMode =
+        latestDefaultMode !== undefined &&
+        isApprovalModeDowngrade(pendingClamped, latestDefaultMode)
+          ? latestDefaultMode
+          : pendingClamped;
+      if (isApprovalModeDowngrade(copiedMode, latestMode)) {
+        throw new SourceApprovalChangedDuringBranchError();
+      }
+    };
+  } else {
+    for (const tab of preflightTabs) {
+      const destId = deps.nextId();
+      let codexThreadId: string | undefined;
+      if (tab.kind === 'chat' && tab.codexSourceThreadId) {
+        try {
+          codexThreadId = await deps.forkCodexThread({
+            projectId: request.projectId,
+            worktreeId: request.destinationWorktreeId,
+            chatId: destId,
+            ...(tab.selectedRepoId
+              ? { selectedRepoId: tab.selectedRepoId }
+              : {}),
+            sourceThreadId: tab.codexSourceThreadId,
+            ...(tab.modelConfig ? { modelConfig: tab.modelConfig } : {}),
+          });
+        } catch {
+          codexThreadId = undefined;
+        }
+      }
+      tabOverrides.push({
+        sourceTabId: tab.sourceTabId,
+        destinationTabId: destId,
+        ...(codexThreadId ? { codexThreadId } : {}),
+      });
+    }
+  }
+
+  const committed = await deps.saveReturningChats(
+    request.projectId,
+    before,
+    async (keep) => {
+      await assertSelectedModeStillAllowed?.();
+      return dispatch({
+        projectId: request.projectId,
+        sourceWorktreeId: request.sourceWorktreeId,
+        destinationWorktreeId: request.destinationWorktreeId,
+        ...(selectedParam ? { selectedTab: selectedParam } : {}),
+        tabOverrides: tabOverrides.map((override) => {
+          const source = preflightById.get(override.sourceTabId);
+          if (
+            !source ||
+            source.kind === 'file' ||
+            source.pluginStateUnportable === true
+          ) {
+            return override;
+          }
+          const pinned = pinnedPluginFields(keep, override.sourceTabId, {
+            ...((override.pluginSelections ?? source.pluginSelections)
+              ? {
+                  pluginSelections:
+                    override.pluginSelections ?? source.pluginSelections,
+                }
+              : {}),
+            ...(source.disabledGlobalPluginSelections
+              ? {
+                  disabledGlobalPluginSelections:
+                    source.disabledGlobalPluginSelections,
+                }
+              : {}),
+            ...(source.inheritedPluginDefaultsVersion !== undefined
+              ? {
+                  inheritedPluginDefaultsVersion:
+                    source.inheritedPluginDefaultsVersion,
+                }
+              : {}),
+          });
+          return pinned ? { ...override, ...pinned } : override;
+        }),
+        ...(sourceBranches.length > 0 ? { sourceBranches } : {}),
+        ...(repoCheckouts.length > 0 ? { repoCheckouts } : {}),
+        _meta: { idempotencyKey: `worktree-fork:${randomUUID()}` },
+      });
+    },
+  );
+  if (committed.selectedTabApprovalMode !== undefined) {
+    request.onSelectedTabApprovalMode?.(committed.selectedTabApprovalMode);
+  }
+
+  const tabBindings = new Map<string, ForkedPanelTabBinding>();
+  for (const binding of committed.tabBindings) {
+    const destinationFilePath =
+      binding.destinationRelativeFilePath !== undefined
+        ? binding.destinationRelativeFilePath === ''
+          ? destinationRootCwd
+          : join(
+              destinationRootCwd,
+              ...binding.destinationRelativeFilePath.split('/'),
+            )
+        : undefined;
+    tabBindings.set(binding.sourceTabId, {
+      destinationTabId: binding.destinationTabId,
+      ...(destinationFilePath !== undefined ? { destinationFilePath } : {}),
+    });
+  }
+
+  if (request.forkPanelLayout !== false) {
+    const panelLayout = forkPanelLayoutForTabs(
+      await deps.loadPanelLayout(request.projectId, request.sourceWorktreeId),
+      tabBindings,
+      { nextAuxWindowId: deps.nextAuxWindowId },
+    );
+    if (panelLayout !== null) {
+      await deps.savePanelLayout(
+        request.projectId,
+        request.destinationWorktreeId,
+        panelLayout,
+      );
+    }
+  }
+  return tabBindings;
+}
+
 export class SourceApprovalChangedDuringBranchError extends Error {
-  public constructor() {
-    super('Source approval mode became more restrictive while branching');
+  public constructor(public readonly unchecked = false) {
+    super(
+      unchecked
+        ? 'The new chat could not be checked against its source'
+        : 'Source approval mode became more restrictive while branching',
+    );
     this.name = 'SourceApprovalChangedDuringBranchError';
   }
 }
@@ -327,7 +843,6 @@ async function forkOpenWorktreeTabsLocked(
   request: ForkOpenWorktreeTabsRequest,
   deps: ForkOpenWorktreeTabsDependencies,
 ): Promise<ReadonlyMap<string, ForkedPanelTabBinding>> {
-  // Before the source: the defaults its chats ran under (CAN-7661).
   const before = await readMcpServersBefore(request.projectId);
   const source = await deps.readTabs(
     request.projectId,
@@ -368,7 +883,6 @@ async function forkOpenWorktreeTabsLocked(
   let selectedCopiedApprovalMode: PersistedChatTab['approvalMode'];
   let selectedDefaultApprovalMode: PersistedChatTab['approvalMode'];
   let selectedApprovalWasDefaultDerived = false;
-  // Resolve each source repository once even when many open chats share it.
   const sourceBranches = new Map<string, Promise<string | undefined>>();
 
   for (const sourceTab of sourceTabs) {
@@ -383,8 +897,6 @@ async function forkOpenWorktreeTabsLocked(
       createdAt,
     );
     if (!base) continue;
-    // Another computer chooses only settings: lineage, the session fork,
-    // instructions and plan state stay this computer's copy (CAN-8896).
     const remote = request.remoteCaller === true;
     const truncated =
       remote &&
@@ -402,8 +914,6 @@ async function forkOpenWorktreeTabsLocked(
             messages: [],
           }
         : base;
-    // The window copied the source's plugins before it made the worktree,
-    // so they can be older than this read. Another computer chooses them.
     if (callerTab && !remote) {
       cloned.pluginSelections = base.pluginSelections;
       cloned.disabledGlobalPluginSelections =
@@ -413,7 +923,6 @@ async function forkOpenWorktreeTabsLocked(
     }
     if (selected && sourceTab.kind !== 'file') {
       if (resolvePersistedTabHarness(sourceTab) === 'opencode') {
-        // Native IDs belong to the source profile; ordinary branches seed text.
         delete cloned.sdkSessionId;
         delete cloned.claudeForkSessionOnNextSend;
         cloned.forkedFrom = {
@@ -424,15 +933,9 @@ async function forkOpenWorktreeTabsLocked(
             selected.throughMessageId ?? base.forkedFrom?.atMessageId,
         };
       }
-      // Optional session fields are omitted from renderer persistence when the
-      // selected branch must start fresh. A spread cannot clear the base
-      // clone's carried source session, so honor that omission explicitly.
       if (remote) {
         if (cloned.forkedFrom && selected.throughMessageId)
           cloned.forkedFrom.atMessageId = selected.throughMessageId;
-        // A branch moved to another harness can't keep the source's harness
-        // pin: the caller's new model or provider decides it, and a selected
-        // OpenCode provider wins as it does when the session starts.
         const chosen = { ...cloned };
         delete chosen.executionHarness;
         delete chosen.executionHarnessExplicitlyChosen;
@@ -449,8 +952,6 @@ async function forkOpenWorktreeTabsLocked(
           delete cloned.executionHarness;
           delete cloned.executionHarnessExplicitlyChosen;
         }
-        // The session resumes only for the same provider and model source,
-        // so a local model's conversation never reaches a hosted one.
         if (
           harnessChanged ||
           providerChanged ||
@@ -466,9 +967,7 @@ async function forkOpenWorktreeTabsLocked(
           }
         }
         if (truncated) {
-          // As does usage from the replies it excludes.
           clearTruncatedForkUsage(cloned.usage);
-          // A pending plan can belong to a dropped turn, as in branchTab.
           for (const key of [
             'pendingPlanExit',
             'pendingPlanExitRequestId',
@@ -489,14 +988,7 @@ async function forkOpenWorktreeTabsLocked(
         delete cloned.sdkSessionId;
         delete cloned.claudeForkSessionOnNextSend;
       }
-      // The selected branch metadata crosses the renderer-to-main trust
-      // boundary. Strip host-owned approval state and re-apply the same
-      // lifecycle reset after the renderer metadata merge so it cannot
-      // restore fields removed from the source snapshot above.
       stripForkLifecycleState(cloned, { stripApprovalState: true });
-      // Put the trusted mode in the same destination commit as the transcript.
-      // A publish-boundary guard below rejects the commit if the source becomes
-      // more restrictive while the potentially long payload copy is prepared.
       cloned.approvalMode =
         clampToLiveApprovalMode(
           request.projectId,
@@ -536,7 +1028,6 @@ async function forkOpenWorktreeTabsLocked(
           ? structuredClone(sourceTab.pendingSystemInstructions)
           : undefined,
         sourceCwd,
-        // The branch's own repository, which another computer may choose.
         deps.resolveCwd(
           request.projectId,
           request.destinationWorktreeId,
@@ -544,8 +1035,6 @@ async function forkOpenWorktreeTabsLocked(
         ),
         {
           sourceBranch: await sourceBranch,
-          // Compared as checkouts, so an omitted repository and the
-          // workspace root's id are the same repository.
           ...(deps.resolveCwd(
             request.projectId,
             request.destinationWorktreeId,
@@ -588,28 +1077,18 @@ async function forkOpenWorktreeTabsLocked(
     ) {
       try {
         cloned.sdkSessionId = await deps.forkCodexThread({
-          cwd: deps.resolveCwd(
-            request.projectId,
-            request.destinationWorktreeId,
-            sourceTab.selectedRepoId,
-          ),
           projectId: request.projectId,
           worktreeId: request.destinationWorktreeId,
           chatId: id,
-          sourceThreadId: sourceTab.sdkSessionId,
-          sourceProjectId: request.projectId,
-          sourceWorktreeId: request.sourceWorktreeId,
-          sourceChatId: sourceTab.id,
-          ...(sourceTab.pluginSelections
-            ? { pluginSelections: sourceTab.pluginSelections }
+          ...(sourceTab.selectedRepoId
+            ? { selectedRepoId: sourceTab.selectedRepoId }
             : {}),
+          sourceThreadId: sourceTab.sdkSessionId,
           ...(sourceTab.modelConfig
             ? { modelConfig: sourceTab.modelConfig }
             : {}),
         });
       } catch {
-        // Match the renderer fork behavior: the transcript still transfers,
-        // and the destination starts a fresh Codex thread on its next turn.
         delete cloned.sdkSessionId;
       }
     }
@@ -633,10 +1112,6 @@ async function forkOpenWorktreeTabsLocked(
     const selected = request.selectedTab;
     const copiedMode = selectedCopiedApprovalMode;
     if (!selected || !copiedMode) return;
-    // This guard runs while the storage transaction already owns both scope
-    // leases. It must remain an in-memory check: re-reading canonical state or
-    // entering the approval queue here would invert those locks. Restrictive
-    // setters synchronously update the live registry before awaiting either.
     const liveClampedMode =
       clampToLiveApprovalMode(
         request.projectId,

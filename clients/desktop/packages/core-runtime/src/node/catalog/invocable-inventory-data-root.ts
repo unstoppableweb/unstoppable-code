@@ -1,8 +1,9 @@
 import { createHash } from 'node:crypto';
-import * as fs from 'node:fs';
-import { readdir, readFile } from 'node:fs/promises';
+import { realpath as realpathWithCallback } from 'node:fs';
+import { lstat, readdir, readFile, realpath, stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import * as path from 'node:path';
+import { promisify } from 'node:util';
 import type {
   CatalogInvocableInventoryResolveParams,
   CatalogInvocableInventoryResolveResult,
@@ -22,12 +23,17 @@ import type {
   PluginProviderFacet,
   PluginSkillInfo,
 } from '@canopy/protocol/plugins';
-import { readPreferencesEnvelopeRecord } from '@canopy/protocol/preferences';
+import {
+  readPreferencesEnvelopeRecord,
+  type PreferencesData,
+} from '@canopy/protocol/preferences';
 import {
   BUILT_IN_SKILL_SOURCE_ID,
   CUSTOM_SKILL_SOURCE_ID,
 } from '@canopy/protocol/skills';
 import type { RuntimeModule } from '../../kernel/runtime-profile-graph';
+import { resolveExplicitCodexHome } from '../external-projects/provider-paths';
+import { readClaudeSettingsFile } from '../claude-settings-file';
 import { isPathInside } from '../path-safety';
 import {
   createCoreInvocableInventoryRuntime,
@@ -45,7 +51,6 @@ import {
   cursorLoadsPluginMemberKind,
   discoverInheritedCursorCapabilities,
   discoverPluginCommandSources,
-  discoverPluginMarkdownMembers,
   discoverPluginSkills,
   emptyInheritedCursorCapabilities,
   getSkillSourceDirectoryName,
@@ -55,7 +60,6 @@ import {
   parseFrontmatterAndBody,
   readClaudeDisabledInstalledPlugins,
   sortCursorPluginMembers,
-  type ClaudeSkillSource,
   type CursorInvocationSource,
   type InheritedCursorCapabilities,
   type InheritedCursorRoots,
@@ -68,13 +72,6 @@ import {
   type InvocableInventoryCacheRecord,
 } from './invocable-inventory-store';
 
-/*
- * CAN-9911: `core-daemon` is the single writer of
- * `<data>/invocable-inventory-cache.json` (`invocable_inventory_cache`) and
- * serves `core.catalog.invocableInventory.{load,refresh,resolve}`.
- */
-
-/** The generated Codex capability root standalone selected skills load under. */
 export const BUILTIN_APP_PLUGIN_NAME = 'builtin-app-plugin';
 const LEGACY_CODEX_CHAT_PLUGIN_MARKETPLACE_NAME = 'canopy-chat-plugins';
 const SAFE_COLLECTION_ID = /^[a-f0-9-]+$/;
@@ -91,9 +88,7 @@ export interface DataRootInvocableInventoryOptions {
   ) => string | undefined;
   readonly flushDirectory?: (dirPath: string) => Promise<void>;
   readonly environment?: Readonly<Record<string, string | undefined>>;
-  /** Host OS, supplied by the composing process (platform boundary). */
   readonly os: NodeJS.Platform;
-  /** `chatList` (CAN-9911); read per call, so the composer may attach it later. */
   readonly listForChat?: () => CoreInvocableInventoryHost['listForChat'];
   readonly resolveForChat?: () => CoreInvocableInventoryHost['resolveForChat'];
   readonly now?: () => number;
@@ -227,48 +222,47 @@ function resolveInheritedRoots(
     env.CLAUDE_CONFIG_DIR?.trim() || path.join(baseHome, '.claude');
   const codexHome =
     resolveCodexHome?.(env, os) ??
-    env.CODEX_HOME?.trim() ??
+    resolveExplicitCodexHome(env) ??
     path.join(baseHome, '.codex');
   return { userHome, claudeConfigDir, codexHome };
 }
 
-function hashCanonicalPath(target: string): string {
-  let resolved: string;
-  try {
-    resolved = fs.realpathSync(target);
-  } catch {
-    resolved = path.resolve(target);
-  }
+const realpathAsMainSpellsIt = promisify(realpathWithCallback);
+
+async function hashCanonicalPath(target: string): Promise<string> {
+  const resolved = await realpathAsMainSpellsIt(target).catch(() =>
+    path.resolve(target),
+  );
   return createHash('sha256').update(resolved).digest('hex');
 }
 
-function isPluginInstallRoot(dir: string): boolean {
+async function isPluginInstallRoot(dir: string): Promise<boolean> {
   try {
-    return fs.statSync(dir).isDirectory();
+    return (await stat(dir)).isDirectory();
   } catch {
     return false;
   }
 }
 
-function realpathOrNull(target: string): string | null {
+async function realpathOrNull(target: string): Promise<string | null> {
   try {
-    return fs.realpathSync(target);
+    return await realpath(target);
   } catch {
     return null;
   }
 }
 
-function readJsonSyncSafe(filePath: string): unknown {
+async function readJsonSafe(filePath: string): Promise<unknown> {
   try {
-    return JSON.parse(fs.readFileSync(filePath, 'utf8'));
+    return JSON.parse(await readFile(filePath, 'utf8'));
   } catch {
     return null;
   }
 }
 
-function readClaudeJsonSyncSafe(filePath: string): unknown {
+async function readClaudeJsonSafe(filePath: string): Promise<unknown> {
   try {
-    return parseClaudeJsonFile(fs.readFileSync(filePath));
+    return parseClaudeJsonFile(await readClaudeSettingsFile(filePath));
   } catch {
     return null;
   }
@@ -495,15 +489,16 @@ function normalizeMarketplace(value: unknown): MarketplaceInfo | null {
   };
 }
 
-async function readPluginsCacheWithOverlay(
+function pluginsCachePath(dataRoot: string): string {
+  return path.join(dataRoot, 'plugins-cache.json');
+}
+
+async function readPluginsCache(
   dataRoot: string,
 ): Promise<DaemonPluginsCacheReadResult> {
   let rawBytes: string;
   try {
-    rawBytes = await readFile(
-      path.join(dataRoot, 'plugins-cache.json'),
-      'utf8',
-    );
+    rawBytes = await readFile(pluginsCachePath(dataRoot), 'utf8');
   } catch (error) {
     if (isErrnoCode(error, 'ENOENT')) {
       return { available: true, marketplaces: [] };
@@ -519,50 +514,128 @@ async function readPluginsCacheWithOverlay(
   if (!isRecord(parsed) || parsed.version !== 2) {
     return { available: false, marketplaces: [] };
   }
+  const marketplacesRaw = Array.isArray(parsed.marketplaces)
+    ? parsed.marketplaces
+    : [];
+  return {
+    available: true,
+    marketplaces: marketplacesRaw.flatMap((item) => {
+      const normalized = normalizeMarketplace(item);
+      return normalized ? [normalized] : [];
+    }),
+  };
+}
+
+async function readPluginsCacheWithOverlay(
+  dataRoot: string,
+): Promise<DaemonPluginsCacheReadResult> {
+  const cache = await readPluginsCache(dataRoot);
+  if (cache.marketplaces.length === 0) return cache;
   const prefs = await readPreferencesRecord(dataRoot);
   const disabledSet = new Set(
     stringList(prefs.codexCompatDisabledPlugins).map((entry) =>
       entry.toLowerCase(),
     ),
   );
-  const marketplacesRaw = Array.isArray(parsed.marketplaces)
-    ? parsed.marketplaces
-    : [];
-  const marketplaces: MarketplaceInfo[] = [];
-  for (const item of marketplacesRaw) {
-    const normalized = normalizeMarketplace(item);
-    if (!normalized) continue;
-    if (disabledSet.size > 0) {
-      for (const plugin of normalized.plugins) {
-        const key = `${normalized.id.toLowerCase()}/${plugin.name.toLowerCase()}`;
-        if (disabledSet.has(key)) {
-          plugin.codexCompatDisabled = true;
-        }
+  if (disabledSet.size === 0) return cache;
+  for (const marketplace of cache.marketplaces) {
+    for (const plugin of marketplace.plugins) {
+      const key = `${marketplace.id.toLowerCase()}/${plugin.name.toLowerCase()}`;
+      if (disabledSet.has(key)) {
+        plugin.codexCompatDisabled = true;
       }
     }
-    marketplaces.push(normalized);
   }
-  return { available: true, marketplaces };
+  return cache;
+}
+
+interface MarketplaceNamesRead {
+  readonly available: boolean;
+  readonly marketplaces: Parameters<typeof canonicalInstalledItemRef>[1];
+}
+
+type MarketplaceNamesReader = () => Promise<MarketplaceNamesRead>;
+
+function createMarketplaceNamesReader(
+  dataRoot: string,
+): MarketplaceNamesReader {
+  let held:
+    | {
+        readonly identity: string;
+        readonly read: Promise<MarketplaceNamesRead>;
+      }
+    | undefined;
+
+  const readNames = async (): Promise<MarketplaceNamesRead> => {
+    const { available, marketplaces } = await readPluginsCache(dataRoot);
+    return {
+      available,
+      marketplaces: marketplaces.map(({ id, name, providerStatus }) => ({
+        id,
+        name,
+        providerStatus: {
+          claude: { marketplaceName: providerStatus.claude.marketplaceName },
+          codex: { marketplaceName: providerStatus.codex.marketplaceName },
+        },
+      })),
+    };
+  };
+
+  return async () => {
+    let identity: string;
+    try {
+      const info = await stat(pluginsCachePath(dataRoot), { bigint: true });
+      identity = `${info.dev}:${info.ino}:${info.size}:${info.mtimeNs}:${info.ctimeNs}`;
+    } catch (error) {
+      held = undefined;
+      return { available: isErrnoCode(error, 'ENOENT'), marketplaces: [] };
+    }
+    if (held?.identity === identity) return held.read;
+    const entry = { identity, read: readNames() };
+    held = entry;
+    const result = await entry.read;
+    if (!result.available && held === entry) held = undefined;
+    return result;
+  };
 }
 
 const MAX_SKILL_MD_BYTES = 128 * 1024;
 
-function readSkillMeta(
+interface SkillMeta {
+  readonly description: string;
+  readonly userInvocable: boolean;
+}
+
+type SkillMetaReader = (
   rootDir: string,
   skillDir: string,
-): {
-  description: string;
-  userInvocable: boolean;
-} | null {
-  const realSkillDir = canonicalPathInside(rootDir, skillDir);
+) => Promise<SkillMeta | null>;
+
+function createSkillMetaReader(): SkillMetaReader {
+  const reads = new Map<string, Promise<SkillMeta | null>>();
+  return (rootDir, skillDir) => {
+    const key = `${rootDir}\u0000${skillDir}`;
+    const known = reads.get(key);
+    if (known) return known;
+    const read = readSkillMeta(rootDir, skillDir);
+    reads.set(key, read);
+    return read;
+  };
+}
+
+async function readSkillMeta(
+  rootDir: string,
+  skillDir: string,
+): Promise<SkillMeta | null> {
+  const realSkillDir = await canonicalPathInside(rootDir, skillDir);
   if (!realSkillDir) return null;
   const skillMd = path.join(realSkillDir, 'SKILL.md');
-  const realSkillMd = canonicalPathInside(realSkillDir, skillMd);
+  const realSkillMd = await canonicalPathInside(realSkillDir, skillMd);
   if (!realSkillMd) return null;
   try {
-    const info = fs.lstatSync(realSkillMd);
+    const info = await lstat(realSkillMd);
     if (!info.isFile() || info.size > MAX_SKILL_MD_BYTES) return null;
-    const raw = fs.readFileSync(realSkillMd, 'utf8');
+    const raw = await readFile(realSkillMd, 'utf8');
     const { frontmatter } = parseFrontmatterAndBody(raw);
     return {
       description:
@@ -581,8 +654,9 @@ async function scanDirectorySkills(
   dir: string,
   sourceId: string,
   sourceLabel: string,
+  readMeta: SkillMetaReader,
 ): Promise<LocalSkillRecord[]> {
-  const canonicalDir = canonicalPathInside(containmentRoot, dir);
+  const canonicalDir = await canonicalPathInside(containmentRoot, dir);
   if (!canonicalDir) return [];
   let entries;
   try {
@@ -595,7 +669,7 @@ async function scanDirectorySkills(
     if (entry.name.startsWith('.') || !entry.isDirectory()) continue;
     const skillDir = path.join(canonicalDir, entry.name);
     if (!isPathInside(canonicalDir, skillDir)) continue;
-    const meta = readSkillMeta(containmentRoot, skillDir);
+    const meta = await readMeta(containmentRoot, skillDir);
     if (!meta) continue;
     results.push({
       name: entry.name,
@@ -613,6 +687,7 @@ async function readLocalSkills(
   bundledSkillsDir: string | undefined,
   brandDisplayName: string,
   os: NodeJS.Platform,
+  readMeta: SkillMetaReader,
 ): Promise<LocalSkillRecord[]> {
   const skillsRoot = path.join(dataRoot, 'skills');
   const results: LocalSkillRecord[] = [];
@@ -639,11 +714,11 @@ async function readLocalSkills(
           continue;
         }
         const skillDir = path.join(skillsRoot, dirSegment, skillName);
-        const canonicalDir = canonicalPathInside(skillsRoot, skillDir);
+        const canonicalDir = await canonicalPathInside(skillsRoot, skillDir);
         if (!canonicalDir) {
           continue;
         }
-        const meta = readSkillMeta(skillsRoot, canonicalDir);
+        const meta = await readMeta(skillsRoot, canonicalDir);
         if (!meta) continue;
         const rawSource =
           typeof entry.source === 'string' && entry.source.trim().length > 0
@@ -658,9 +733,7 @@ async function readLocalSkills(
         });
       }
     }
-  } catch {
-    // Missing or unreadable lock file yields no lock-backed skills.
-  }
+  } catch {}
 
   if (bundledSkillsDir) {
     results.push(
@@ -669,6 +742,7 @@ async function readLocalSkills(
         bundledSkillsDir,
         BUILT_IN_SKILL_SOURCE_ID,
         `${brandDisplayName} (built-in)`,
+        readMeta,
       )),
     );
   }
@@ -684,6 +758,7 @@ async function readLocalSkills(
         path.join(skillsRoot, customDirSegment),
         CUSTOM_SKILL_SOURCE_ID,
         `${brandDisplayName} (custom)`,
+        readMeta,
       )),
     );
   }
@@ -692,18 +767,13 @@ async function readLocalSkills(
   return results;
 }
 
-/**
- * A selected skill's folder: the bundled skills for a built-in source, else
- * `<data>/skills/<source folder>/<skill>` under the platform's source folder
- * name (`getSkillSourceDirectoryName`), canonical and contained.
- */
-export function resolveSkillDirForRef(
+export async function resolveSkillDirForRef(
   dataRoot: string,
   bundledSkillsDir: string | undefined,
   os: NodeJS.Platform,
   ref: { sourceId: string; skillName: string },
   brandId?: string,
-): { root: string; dir: string } | null {
+): Promise<{ root: string; dir: string } | null> {
   if (
     !ref.skillName ||
     ref.skillName === '.' ||
@@ -717,7 +787,7 @@ export function resolveSkillDirForRef(
   if (isBuiltinSourceId(ref.sourceId, brandId)) {
     if (!bundledSkillsDir) return null;
     const dir = path.join(bundledSkillsDir, ref.skillName);
-    const canonicalDir = canonicalPathInside(bundledSkillsDir, dir);
+    const canonicalDir = await canonicalPathInside(bundledSkillsDir, dir);
     if (!canonicalDir) return null;
     return { root: bundledSkillsDir, dir: canonicalDir };
   }
@@ -725,19 +795,20 @@ export function resolveSkillDirForRef(
   const segment = getSkillSourceDirectoryName(ref.sourceId, os);
   if (!segment) return null;
   const dir = path.join(skillsRoot, segment, ref.skillName);
-  const canonicalDir = canonicalPathInside(skillsRoot, dir);
+  const canonicalDir = await canonicalPathInside(skillsRoot, dir);
   if (!canonicalDir) return null;
   return { root: skillsRoot, dir: canonicalDir };
 }
 
-function cursorSkillSourceDir(
+async function cursorSkillSourceDir(
   dataRoot: string,
   bundledSkillsDir: string | undefined,
   os: NodeJS.Platform,
   ref: { sourceId: string; skillName: string },
+  readMeta: SkillMetaReader,
   brandId?: string,
-): string | null {
-  const located = resolveSkillDirForRef(
+): Promise<string | null> {
+  const located = await resolveSkillDirForRef(
     dataRoot,
     bundledSkillsDir,
     os,
@@ -745,9 +816,9 @@ function cursorSkillSourceDir(
     brandId,
   );
   if (!located) return null;
-  if (readSkillMeta(located.root, located.dir) === null) return null;
-  const canonical = canonicalPathInside(located.root, located.dir);
-  if (!canonical || canonical === realpathOrNull(located.root)) {
+  if ((await readMeta(located.root, located.dir)) === null) return null;
+  const canonical = await canonicalPathInside(located.root, located.dir);
+  if (!canonical || canonical === (await realpathOrNull(located.root))) {
     return null;
   }
   return canonical;
@@ -759,21 +830,18 @@ function deduplicateName(name: string, used: Map<string, number>): string {
   return count === 0 ? name : `${name}-${count}`;
 }
 
-/**
- * Each selected standalone skill's generated name in Codex's aggregate
- * capability root (sanitized, collisions numbered), keyed `source/skill`.
- */
-export function codexAggregateSkillInvocationNamesForRefs(
+export async function codexAggregateSkillInvocationNamesForRefs(
   dataRoot: string,
   bundledSkillsDir: string | undefined,
   os: NodeJS.Platform,
   skillRefs: readonly { sourceId: string; skillName: string }[],
   brandId?: string,
-): Map<string, string> {
+  readMeta: SkillMetaReader = readSkillMeta,
+): Promise<Map<string, string>> {
   const explicitSkills: Array<{ key: string; name: string }> = [];
   const usedSkillNames = new Map<string, number>();
   for (const ref of skillRefs) {
-    const located = resolveSkillDirForRef(
+    const located = await resolveSkillDirForRef(
       dataRoot,
       bundledSkillsDir,
       os,
@@ -781,7 +849,7 @@ export function codexAggregateSkillInvocationNamesForRefs(
       brandId,
     );
     if (!located) continue;
-    if (readSkillMeta(located.root, located.dir) === null) continue;
+    if ((await readMeta(located.root, located.dir)) === null) continue;
     explicitSkills.push({
       key: `${ref.sourceId}/${ref.skillName}`,
       name: deduplicateName(ref.skillName, usedSkillNames),
@@ -800,10 +868,10 @@ export function codexAggregateSkillInvocationNamesForRefs(
 
 const MAX_PLUGIN_MANIFEST_BYTES = 512 * 1024;
 
-function readPluginManifestSync(
+async function readPluginManifest(
   pluginPath: string,
   provider: 'claude' | 'codex',
-): PluginManifest | null {
+): Promise<PluginManifest | null> {
   const toStringOrList = (value: unknown): string | string[] | undefined => {
     if (typeof value === 'string') return value;
     if (Array.isArray(value)) {
@@ -811,17 +879,17 @@ function readPluginManifestSync(
     }
     return undefined;
   };
-  const read = (relativePath: string): PluginManifest | null => {
+  const read = async (relativePath: string): Promise<PluginManifest | null> => {
     const candidate = path.join(pluginPath, relativePath);
-    const canonical = canonicalPathInside(pluginPath, candidate);
+    const canonical = await canonicalPathInside(pluginPath, candidate);
     if (!canonical) return null;
     try {
-      const info = fs.lstatSync(canonical);
+      const info = await lstat(canonical);
       if (!info.isFile() || info.size > MAX_PLUGIN_MANIFEST_BYTES) return null;
     } catch {
       return null;
     }
-    const parsed = readJsonSyncSafe(canonical);
+    const parsed = await readJsonSafe(canonical);
     if (!isRecord(parsed)) return null;
     const skills = toStringOrList(parsed.skills);
     const commands = toStringOrList(parsed.commands);
@@ -841,87 +909,31 @@ function readPluginManifestSync(
   };
   if (provider === 'codex') return read('.codex-plugin/plugin.json');
   return (
-    read('.claude-plugin/plugin.json') ?? read('.codex-plugin/plugin.json')
+    (await read('.claude-plugin/plugin.json')) ??
+    (await read('.codex-plugin/plugin.json'))
   );
 }
 
-function buildProjectionPlanFromFacet(
-  plugin: PluginInfo,
-  claudeFacet: PluginProviderFacet,
-): { generatedCommandNames: ReadonlyMap<string, string> } | null {
-  const pluginPath = claudeFacet.cachePath || claudeFacet.installLocation;
-  const details = claudeFacet.details;
-
-  let skills: Array<{
-    name: string;
-    description: string;
-    path: string;
-    userInvocable?: boolean;
-  }>;
-  let commands: Array<{ name: string; description: string; filePath: string }>;
-  let agents: Array<{ name: string; description: string; filePath: string }>;
-
-  if (!details && pluginPath && fs.existsSync(pluginPath)) {
-    const manifest = readPluginManifestSync(pluginPath, 'claude');
-    const diskSkills: ClaudeSkillSource[] = discoverPluginSkills(
-      pluginPath,
-      manifest,
-    );
-    const diskCommands = discoverPluginMarkdownMembers(
-      pluginPath,
-      manifest,
-      'commands',
-    );
-    const diskAgents = discoverPluginMarkdownMembers(
-      pluginPath,
-      manifest,
-      'agents',
-    );
-    skills = diskSkills.map((skill) => ({
-      name: skill.name,
-      description: skill.description,
-      path: skill.skillMdPath,
-      ...(typeof skill.metadata['user-invocable'] === 'boolean'
-        ? { userInvocable: skill.metadata['user-invocable'] }
-        : {}),
-    }));
-    commands = diskCommands;
-    agents = diskAgents;
-  } else if (details) {
-    skills = details.skills
-      .map((skill) => ({
-        name: skill.name.trim(),
-        description: skill.description.trim(),
-        path: skill.path,
-        ...(typeof skill.userInvocable === 'boolean'
-          ? { userInvocable: skill.userInvocable }
-          : {}),
-      }))
-      .sort((left, right) => left.name.localeCompare(right.name));
-    commands = details.commands
+function generatedCodexCommandNames(
+  details: NonNullable<PluginProviderFacet['details']>,
+): ReadonlyMap<string, string> {
+  return buildPluginMemberCodexNames({
+    skills: details.skills
+      .map((skill) => ({ name: skill.name.trim() }))
+      .sort((left, right) => left.name.localeCompare(right.name)),
+    commands: details.commands
       .map((command) => ({
         name: command.name.trim(),
-        description: command.description.trim(),
         filePath: command.filePath,
       }))
-      .sort((left, right) => left.filePath.localeCompare(right.filePath));
-    agents = details.agents
+      .sort((left, right) => left.filePath.localeCompare(right.filePath)),
+    agents: details.agents
       .map((agent) => ({
         name: agent.name.trim(),
-        description: agent.description.trim(),
         filePath: agent.filePath,
       }))
-      .sort((left, right) => left.filePath.localeCompare(right.filePath));
-  } else {
-    return null;
-  }
-
-  const codexNames = buildPluginMemberCodexNames({
-    skills,
-    commands,
-    agents,
-  });
-  return { generatedCommandNames: codexNames.commandNames };
+      .sort((left, right) => left.filePath.localeCompare(right.filePath)),
+  }).commandNames;
 }
 
 function facetPluginName(
@@ -1023,16 +1035,15 @@ function cursorPluginSources(plugin: PluginInfo): CursorPluginSource[] {
   return sortCursorPluginMembers(sources);
 }
 
-function cursorPluginSourcesAt(
+async function cursorPluginSourcesAt(
   root: string,
   provider: 'claude' | 'codex',
   marketplaceId: string,
   pluginName: string,
-): CursorPluginSource[] {
-  const manifest = readPluginManifestSync(root, provider);
-  const members: CursorPluginSource[] = discoverPluginSkills(
-    root,
-    manifest,
+): Promise<CursorPluginSource[]> {
+  const manifest = await readPluginManifest(root, provider);
+  const members: CursorPluginSource[] = (
+    await discoverPluginSkills(root, manifest)
   ).map((skill) => ({
     source: {
       kind: 'plugin_skill',
@@ -1047,7 +1058,7 @@ function cursorPluginSourcesAt(
     sourceDir: skill.sourceDir,
   }));
   if (cursorLoadsPluginMemberKind(provider, 'commands')) {
-    for (const command of discoverPluginCommandSources(root, manifest)) {
+    for (const command of await discoverPluginCommandSources(root, manifest)) {
       members.push({
         source: {
           kind: 'plugin_command',
@@ -1065,9 +1076,9 @@ function cursorPluginSourcesAt(
   return sortCursorPluginMembers(members);
 }
 
-function cursorPluginDiskSources(
+async function cursorPluginDiskSources(
   plugin: PluginInfo,
-): CursorPluginSource[] | null {
+): Promise<CursorPluginSource[] | null> {
   const member = cursorMemberFacet(plugin);
   if (!member) return null;
   const root = facetRoot(member.facet);
@@ -1183,8 +1194,7 @@ function addCodexPluginEntries(
   if (plugin.codexCompatDisabled === true) return;
   const claudeFacet = plugin.facets.claude;
   if (!claudeFacet?.details) return;
-  const projectionPlan = buildProjectionPlanFromFacet(plugin, claudeFacet);
-  if (!projectionPlan) return;
+  const generatedCommandNames = generatedCodexCommandNames(claudeFacet.details);
   const compatFacet = plugin.facets.codexCompatibility;
   const pluginName = facetPluginName(plugin, compatFacet ?? claudeFacet);
   const requiresCodexCompatPrepare = !compatFacet;
@@ -1218,7 +1228,7 @@ function addCodexPluginEntries(
 
   for (const command of claudeFacet.details.commands) {
     const generatedName =
-      projectionPlan.generatedCommandNames.get(command.name) ?? command.name;
+      generatedCommandNames.get(command.name) ?? command.name;
     const displayName = `$${pluginName}:${generatedName}`;
     entries.push({
       id: entryId([
@@ -1408,24 +1418,24 @@ function inheritedEntryForRow(
   return null;
 }
 
-function readClaudeEnabledPluginsWithScope(
+async function readClaudeEnabledPluginsWithScope(
   claudeConfigDir: string,
   projectScope?: InvocableInventoryClaudeProjectScope,
-): Map<string, string> | null {
+): Promise<Map<string, string> | null> {
   const installedFile = path.join(
     claudeConfigDir,
     'plugins',
     'installed_plugins.json',
   );
   try {
-    fs.statSync(installedFile);
+    await stat(installedFile);
   } catch (error) {
     if (isErrnoCode(error, 'ENOENT')) return new Map();
     return null;
   }
-  const parsed = readClaudeJsonSyncSafe(installedFile);
+  const parsed = await readClaudeJsonSafe(installedFile);
   if (!isRecord(parsed) || !isRecord(parsed.plugins)) return null;
-  const userSettingsRaw = readClaudeJsonSyncSafe(
+  const userSettingsRaw = await readClaudeJsonSafe(
     path.join(claudeConfigDir, 'settings.json'),
   );
   const userSettings =
@@ -1451,7 +1461,10 @@ function readClaudeEnabledPluginsWithScope(
             : typeof candidate.installLocation === 'string'
               ? candidate.installLocation
               : undefined;
-      if (installPath === undefined || !isPluginInstallRoot(installPath)) {
+      if (
+        installPath === undefined ||
+        !(await isPluginInstallRoot(installPath))
+      ) {
         continue;
       }
       const isUserScoped =
@@ -1460,7 +1473,7 @@ function readClaudeEnabledPluginsWithScope(
         if (
           projectScope === undefined ||
           typeof candidate.projectPath !== 'string' ||
-          hashCanonicalPath(candidate.projectPath) !==
+          (await hashCanonicalPath(candidate.projectPath)) !==
             projectScope.projectPathHash
         ) {
           continue;
@@ -1565,12 +1578,14 @@ interface DaemonDisabledPolicy extends InvocableInventoryDisabledPolicy {
 async function readDaemonDisabledPolicy(
   dataRoot: string,
   claudeConfigDir: string,
+  readMarketplaceNames: MarketplaceNamesReader,
   extraDisabledPluginRefs?: readonly {
     readonly marketplaceId: string;
     readonly pluginName: string;
   }[],
+  suppliedPreferences?: PreferencesData,
 ): Promise<DaemonDisabledPolicy> {
-  const prefs = await readPreferencesRecord(dataRoot);
+  const prefs = suppliedPreferences ?? (await readPreferencesRecord(dataRoot));
   const refs: InstalledItemRef[] = [];
   for (const key of stringList(prefs.disabledInstalledItems)) {
     const ref = parseInstalledItemKey(key);
@@ -1623,7 +1638,8 @@ async function readDaemonDisabledPolicy(
       }
     }
   }
-  for (const id of readClaudeDisabledInstalledPlugins(claudeConfigDir)) {
+  const claude = await readClaudeDisabledInstalledPlugins(claudeConfigDir);
+  for (const id of claude.ids) {
     const separator = id.lastIndexOf('@');
     if (separator > 0 && separator < id.length - 1) {
       refs.push({
@@ -1641,7 +1657,7 @@ async function readDaemonDisabledPolicy(
     });
   }
 
-  const cache = await readPluginsCacheWithOverlay(dataRoot);
+  const cache = await readMarketplaceNames();
   const canonical = (ref: InstalledItemRef): InstalledItemRef =>
     canonicalInstalledItemRef(ref, cache.marketplaces);
   const disabled = new Set(refs.map((ref) => installedItemKey(canonical(ref))));
@@ -1653,6 +1669,7 @@ async function readDaemonDisabledPolicy(
   });
   return {
     disabledPluginRefs,
+    claudePluginSettingsUnreadable: claude.unreadable,
     isDisabled(ref: InstalledItemRef): boolean {
       return (
         (ref.kind === 'plugin' && !cache.available) ||
@@ -1660,6 +1677,61 @@ async function readDaemonDisabledPolicy(
       );
     },
   };
+}
+
+export async function inheritedTurnPlugins(
+  dataRoot: string,
+  claudeConfigDir: string,
+  enabled: ReadonlyMap<string, string>,
+  selected: Parameters<typeof inheritedClaudePluginRefs>[1]['pluginRefs'],
+  turnedOff: Parameters<typeof inheritedClaudePluginRefs>[2],
+  preferences: PreferencesData,
+): Promise<ReturnType<typeof inheritedClaudePluginRefs> | string> {
+  const cache = await readPluginsCache(dataRoot);
+  if (!cache.available) return "The installed plugins couldn't be checked.";
+  const policy = await readDaemonDisabledPolicy(
+    dataRoot,
+    claudeConfigDir,
+    () => Promise.resolve(cache),
+    undefined,
+    preferences,
+  );
+  const refs = inheritedClaudePluginRefs(
+    cache.marketplaces,
+    { pluginRefs: selected },
+    turnedOff,
+    enabled,
+    policy.disabledPluginRefs,
+  ).filter(
+    ({ marketplaceId, pluginName }) =>
+      !policy.isDisabled({ kind: 'plugin', marketplaceId, pluginName }),
+  );
+  for (const ref of refs) {
+    const label = /^[\p{L}\p{N}][\p{L}\p{N}_. -]{0,99}$/u.test(ref.pluginName)
+      ? `The inherited plugin "${ref.pluginName}"`
+      : 'An inherited plugin with an invalid name';
+    let files: string[];
+    try {
+      files = await readdir(ref.installPath);
+    } catch {
+      return `${label} couldn't be loaded because its folder is missing or unreadable. Reinstall the plugin or turn it off, then send your message again.`;
+    }
+    const manifest = await readClaudeJsonSafe(
+      path.join(ref.installPath, '.claude-plugin', 'plugin.json'),
+    );
+    if (!isRecord(manifest))
+      return `${label} couldn't be loaded because its manifest is unreadable. Reinstall the plugin or turn it off, then send your message again.`;
+    if (
+      files.includes('settings.json') ||
+      'settings' in manifest ||
+      'env' in manifest ||
+      'environment' in manifest
+    )
+      return `${label} supplies settings or variables that could change the account paying for this turn. Nothing was sent.`;
+    if (files.includes('.mcp.json') || 'mcpServers' in manifest)
+      return `${label} has its own MCP servers, which can't be used in background turns yet.`;
+  }
+  return refs;
 }
 
 async function readCollectionMembers(
@@ -1798,16 +1870,25 @@ function refuseUnavailable(message: string): never {
   );
 }
 
-/**
- * Data-root composition for `core.catalog.invocableInventory.{load,refresh,resolve}`
- * (CAN-9911). Single writer of `<data>/invocable-inventory-cache.json`.
- */
+export function createDataRootDisabledPolicyReader(options: {
+  readonly dataRoot: string;
+  readonly environment: Readonly<Record<string, string | undefined>>;
+}): () => Promise<InvocableInventoryDisabledPolicy> {
+  const readMarketplaceNames = createMarketplaceNamesReader(options.dataRoot);
+  return () =>
+    readDaemonDisabledPolicy(
+      options.dataRoot,
+      options.environment.CLAUDE_CONFIG_DIR?.trim() ||
+        path.join(resolveHomeFromEnv(options.environment), '.claude'),
+      readMarketplaceNames,
+    );
+}
+
 export function createDataRootInvocableInventoryRuntime(
   options: DataRootInvocableInventoryOptions,
 ): {
   readonly module: RuntimeModule;
   readonly drain: () => Promise<void>;
-  /** The installed-item policy this inventory reads, for the catalog snapshot (CAN-9911 T05). */
   readonly readDisabledPolicy: (
     extraDisabledPluginRefs?: readonly {
       readonly marketplaceId: string;
@@ -1827,6 +1908,8 @@ export function createDataRootInvocableInventoryRuntime(
       : {}),
   });
 
+  const readMarketplaceNames = createMarketplaceNamesReader(options.dataRoot);
+
   async function discoverInherited(): Promise<InheritedCursorCapabilities> {
     try {
       return await discoverInheritedCursorCapabilities(
@@ -1845,22 +1928,26 @@ export function createDataRootInvocableInventoryRuntime(
   async function buildCache(): Promise<InvocableInventoryCacheRecord> {
     const entries: InvocableInventoryEntry[] = [];
     const bundledSkillsDir = resolveBundledDir();
+    const readMeta = createSkillMetaReader();
     const skills = await readLocalSkills(
       options.dataRoot,
       bundledSkillsDir,
       brandDisplayName,
       os,
+      readMeta,
     );
-    const codexGeneratedSkillNames = codexAggregateSkillInvocationNamesForRefs(
-      options.dataRoot,
-      bundledSkillsDir,
-      os,
-      skills.map((skill) => ({
-        sourceId: skill.sourceId,
-        skillName: skill.name,
-      })),
-      options.brandId,
-    );
+    const codexGeneratedSkillNames =
+      await codexAggregateSkillInvocationNamesForRefs(
+        options.dataRoot,
+        bundledSkillsDir,
+        os,
+        skills.map((skill) => ({
+          sourceId: skill.sourceId,
+          skillName: skill.name,
+        })),
+        options.brandId,
+        readMeta,
+      );
     for (const skill of skills) {
       if (skill.userInvocable) {
         for (const provider of ['claude', 'ollama'] as const) {
@@ -1991,6 +2078,7 @@ export function createDataRootInvocableInventoryRuntime(
     const policy = await readDaemonDisabledPolicy(
       options.dataRoot,
       roots.claudeConfigDir,
+      readMarketplaceNames,
       params.extraDisabledPluginRefs,
     );
     if (
@@ -2023,6 +2111,7 @@ export function createDataRootInvocableInventoryRuntime(
     }
 
     const bundledSkillsDir = resolveBundledDir();
+    const readMeta = createSkillMetaReader();
     const excludedSkills = new Set(params.excludedSkillKeys ?? []);
     const pluginsCache = await readPluginsCacheWithOverlay(options.dataRoot);
     const marketplaces = pluginsCache.available
@@ -2046,14 +2135,14 @@ export function createDataRootInvocableInventoryRuntime(
         if (excludedSkills.has(`${ref.sourceId}/${ref.skillName}`)) {
           refuseUnavailable('Skill unavailable (context-mismatch)');
         }
-        const located = resolveSkillDirForRef(
+        const located = await resolveSkillDirForRef(
           options.dataRoot,
           bundledSkillsDir,
           os,
           ref,
           options.brandId,
         );
-        const meta = located ? readSkillMeta(located.root, located.dir) : null;
+        const meta = located ? await readMeta(located.root, located.dir) : null;
         if (!meta) {
           refuseUnavailable('Selected skill is no longer installed.');
         }
@@ -2071,7 +2160,7 @@ export function createDataRootInvocableInventoryRuntime(
           entry.enableRef.marketplaceId,
           entry.enableRef.pluginName,
         );
-        const installed = plugin ? cursorPluginDiskSources(plugin) : null;
+        const installed = plugin ? await cursorPluginDiskSources(plugin) : null;
         if (!installed) {
           refuseUnavailable('Selected plugin is no longer installed.');
         }
@@ -2108,11 +2197,12 @@ export function createDataRootInvocableInventoryRuntime(
       const sources: CursorInvocationSource[] = [];
       const selectedSkillDirs = new Map<string, CursorInvocationSource>();
       for (const ref of effective.skillRefs) {
-        const dir = cursorSkillSourceDir(
+        const dir = await cursorSkillSourceDir(
           options.dataRoot,
           bundledSkillsDir,
           os,
           ref,
+          readMeta,
           options.brandId,
         );
         if (dir === null) continue;
@@ -2139,7 +2229,7 @@ export function createDataRootInvocableInventoryRuntime(
           ref.pluginName,
         );
         if (!plugin) continue;
-        addPluginSources(cursorPluginDiskSources(plugin) ?? []);
+        addPluginSources((await cursorPluginDiskSources(plugin)) ?? []);
       }
       for (const ref of providerType === 'antigravity'
         ? []
@@ -2147,15 +2237,15 @@ export function createDataRootInvocableInventoryRuntime(
             marketplaces,
             effective,
             params.chatTombstones,
-            readClaudeEnabledPluginsWithScope(
+            await readClaudeEnabledPluginsWithScope(
               roots.claudeConfigDir,
               params.claudeProjectScope,
             ),
             policy.disabledPluginRefs,
           )) {
-        if (!isPluginInstallRoot(ref.installPath)) continue;
+        if (!(await isPluginInstallRoot(ref.installPath))) continue;
         addPluginSources(
-          cursorPluginSourcesAt(
+          await cursorPluginSourcesAt(
             ref.installPath,
             'claude',
             ref.marketplaceId,
@@ -2194,14 +2284,14 @@ export function createDataRootInvocableInventoryRuntime(
       if (excludedSkills.has(`${ref.sourceId}/${ref.skillName}`)) {
         refuseUnavailable('Skill unavailable (context-mismatch)');
       }
-      const located = resolveSkillDirForRef(
+      const located = await resolveSkillDirForRef(
         options.dataRoot,
         bundledSkillsDir,
         os,
         ref,
         options.brandId,
       );
-      const meta = located ? readSkillMeta(located.root, located.dir) : null;
+      const meta = located ? await readMeta(located.root, located.dir) : null;
       if (!meta) {
         refuseUnavailable('Selected skill is no longer installed.');
       }
@@ -2219,12 +2309,13 @@ export function createDataRootInvocableInventoryRuntime(
         policy,
         excludedSkills,
       );
-      const generatedNames = codexAggregateSkillInvocationNamesForRefs(
+      const generatedNames = await codexAggregateSkillInvocationNamesForRefs(
         options.dataRoot,
         bundledSkillsDir,
         os,
         effective.skillRefs,
         options.brandId,
+        readMeta,
       );
       const generatedName = generatedNames.get(
         `${ref.sourceId}/${ref.skillName}`,
@@ -2297,7 +2388,6 @@ export function createDataRootInvocableInventoryRuntime(
       refuseUnavailable('Selected plugin skill is no longer available.');
     }
 
-    // Codex plugin_command
     if (
       plugin.providerSupport.codex === 'none' ||
       plugin.codexCompatDisabled === true
@@ -2310,14 +2400,12 @@ export function createDataRootInvocableInventoryRuntime(
       refuseUnavailable('Selected plugin command is not prepared for Codex.');
     }
     const command = findCommand(claudeFacet, entry.sourceName);
-    if (!command) {
+    if (!command || !claudeFacet.details) {
       refuseUnavailable('Selected plugin command is no longer available.');
     }
-    const plan = buildProjectionPlanFromFacet(plugin, claudeFacet);
-    if (!plan) {
-      refuseUnavailable('Selected plugin command source could not be read.');
-    }
-    const generatedName = plan.generatedCommandNames.get(entry.sourceName);
+    const generatedName = generatedCodexCommandNames(claudeFacet.details).get(
+      entry.sourceName,
+    );
     if (!generatedName || !findSkill(compatFacet, generatedName)) {
       refuseUnavailable('Selected plugin command is not available in Codex.');
     }
@@ -2338,6 +2426,7 @@ export function createDataRootInvocableInventoryRuntime(
     return readDaemonDisabledPolicy(
       options.dataRoot,
       roots.claudeConfigDir,
+      readMarketplaceNames,
       extra,
     );
   };
@@ -2365,10 +2454,4 @@ export function createDataRootInvocableInventoryRuntime(
     logWarn: options.logWarn,
   });
   return { ...runtime, readDisabledPolicy };
-}
-
-export function createDataRootInvocableInventoryModule(
-  options: DataRootInvocableInventoryOptions,
-): RuntimeModule {
-  return createDataRootInvocableInventoryRuntime(options).module;
 }

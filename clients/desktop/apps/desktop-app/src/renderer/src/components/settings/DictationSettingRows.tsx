@@ -30,10 +30,6 @@ const ENABLE_TOGGLE_ID = 'settings-dictation-enabled-toggle';
 const LABEL = 'Dictation';
 const DESCRIPTION = 'Adds a microphone button to the chat input.';
 
-/**
- * The `data-testid` of the Dictation row: the target a request for the old
- * Dictation section scrolls to (`catalog/aliases-app.ts`).
- */
 const DICTATION_SETTING_ROW_ID = 'settings-dictation';
 
 type SupportState =
@@ -43,10 +39,6 @@ type SupportState =
       readonly response: VoiceIsSupportedResponse;
     };
 
-/**
- * Why dictation can't work right now, said in the row's subtitle, and the
- * one action that fixes it when there is one.
- */
 interface DictationProblem {
   readonly text: string;
   readonly fix: { readonly label: string; readonly run: () => void } | null;
@@ -56,12 +48,6 @@ function openPrivacyPane(url: string): void {
   void window.api.voice.openSettings({ url });
 }
 
-/**
- * The first thing that stops dictation from working, or `null` when nothing
- * known does. A microphone macOS has not asked about yet is not a problem:
- * the first dictation asks. A missing speech model is shown by the Speech
- * model row under this one, with its download.
- */
 function readinessProblem(
   support: SupportState,
   microphone: VoiceMicrophoneAccess | null,
@@ -98,15 +84,6 @@ function readinessProblem(
   return null;
 }
 
-/**
- * Shortcuts → Dictation: one switch. What dictation needs (the speech
- * model, and on macOS the microphone permission) only matters when it
- * can't work, so then the row's subtitle says why with the one button that
- * fixes it. The microphone is read again when the window regains focus,
- * after a change in System Settings. The Speech model row follows it.
- *
- * Hidden where dictation does not run (Windows).
- */
 export function DictationSettingRows(): JSX.Element | null {
   const platform = localPlatform();
   if (!isVoiceDictationPlatform(platform)) return null;
@@ -146,13 +123,9 @@ function DictationRows({
     }
   }, [systemAccess]);
 
-  // The newest check wins, so an earlier one that answers late changes nothing.
   const supportCheck = useRef(0);
   const readSupport = useCallback(async (recheck: boolean): Promise<void> => {
     const check = ++supportCheck.current;
-    // A check after the first keeps the last answer on the row until the new
-    // one arrives: the subtitle and its button stay as they are instead of
-    // leaving for the moment the check takes.
     setSupport((current) =>
       current.status === 'resolved' ? current : { status: 'checking' },
     );
@@ -174,7 +147,6 @@ function DictationRows({
     void readMicrophone();
   }, [readMicrophone, readSupport]);
 
-  // A permission granted in System Settings shows when the person comes back.
   useEffect(() => {
     const onFocus = (): void => {
       void readMicrophone();
@@ -192,8 +164,6 @@ function DictationRows({
     async (next: boolean): Promise<void> => {
       const finish = beginVoiceDictationChange();
       await save(next, { voiceDictationEnabled: next });
-      // After a lost reply the row rechecks storage. Stay off until the
-      // host confirms the outcome of the latest toggle.
       finish(current() ?? false);
     },
     [current, save],

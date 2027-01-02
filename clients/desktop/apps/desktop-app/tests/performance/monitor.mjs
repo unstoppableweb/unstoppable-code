@@ -13,12 +13,8 @@ const EXPECTED_FRAME_MS = 1000 / 60;
 const APP_METRICS_CONTEXT_RETRY_LIMIT = 1;
 const execFileAsync = promisify(execFile);
 
-// `summarize` spreads its values into `Math.min` and `Math.max`, which throws
-// past about 120,000 arguments. A 17-minute window of 120 Hz frames exceeds
-// that, so frame series use `summarizeSeries`.
 const SPREAD_SAFE_VALUES = 50_000;
 
-/** `summarize`, for a series of any length. */
 export function summarizeSeries(values) {
   if (values.length <= SPREAD_SAFE_VALUES) return summarize(values);
   const finite = values.filter(Number.isFinite);
@@ -42,35 +38,15 @@ export function summarizeSeries(values) {
   };
 }
 
-/**
- * Frame budgets per bracketed streamed reply (methodology R5), advisory. The
- * counts are `requestAnimationFrame` callback intervals: a delayed-callback
- * count, not a compositor frame count, so they must be qualified against a
- * frame-timing trace before anything gates on them.
- */
 export const FRAME_BUDGETS_MS = Object.freeze({ hz60: 16.7, hz120: 8.33 });
-// One renderer timestamp quantum (0.1 ms). A 120 Hz frame interval of
-// 8.333 ms rounds to 8.3 or 8.4 ms, and a 60 Hz one to 16.6 or 16.7 ms, so an
-// interval counts as over budget only beyond that rounding.
 const FRAME_BUDGET_TOLERANCE_MS = 0.1;
 export const FRAME_BUDGET_METHOD =
   'requestAnimationFrame callback intervals: delayed-callback counts, not compositor frames; advisory until qualified against a frame-timing trace';
-// Long Animation Frames kept per run; later ones are counted as dropped.
 const MAX_LONG_ANIMATION_FRAMES = 2_000;
-// Scripts kept per Long Animation Frame, largest duration first.
 const MAX_LONG_ANIMATION_FRAME_SCRIPTS = 8;
 const TOP_LONG_ANIMATION_FRAME_SCRIPTS = 10;
-// Key and pointer presses kept per run for input-to-frame; later ones are
-// counted as dropped.
 const MAX_INPUT_EVENTS = 20_000;
 
-/**
- * `Performance.getMetrics` counters recorded as work. `LayoutCount` and
- * `RecalcStyleCount` count operations since `Performance.enable`; the others
- * are live-object gauges, so their bracket deltas are signed net changes that
- * also move when garbage is collected. The `*Duration` fields are timings and
- * are deliberately excluded.
- */
 export const CHROMIUM_WORK_METRICS = Object.freeze([
   'LayoutCount',
   'RecalcStyleCount',
@@ -91,11 +67,6 @@ export function selectChromiumWorkMetrics(metrics) {
   );
 }
 
-/**
- * Signed change of every counter observed in either sample, zero included: an
- * unchanged counter is a measurement, not an omission. A counter missing from
- * one sample counts as zero there.
- */
 export function diffWorkCounters(before = {}, after = {}) {
   const delta = {};
   const names = new Set([
@@ -109,12 +80,6 @@ export function diffWorkCounters(before = {}, after = {}) {
   return delta;
 }
 
-/**
- * App work-counter sources. E2E builds install a main-process query,
- * `globalThis.__CANOPY_WORK_COUNTERS__`, for the first three, and a renderer
- * React hook, `window.__CANOPY_REACT_WORK__`, for `react`. Both are reset at
- * the start of the measured window and snapshotted at each bracket.
- */
 export const MAIN_WORK_SOURCES = Object.freeze([
   'ipc',
   'chatStorage',
@@ -122,19 +87,8 @@ export const MAIN_WORK_SOURCES = Object.freeze([
 ]);
 export const APP_WORK_SOURCES = Object.freeze([...MAIN_WORK_SOURCES, 'react']);
 
-/**
- * Main's `route` counters say which backend served each opt-in routed read.
- * They are evidence, not work: the window's change is kept as
- * `summary.routeWork`, never bracketed per task or turned into metrics. A
- * build without them records nothing and no error.
- */
 export const ROUTE_EVIDENCE_SOURCE = 'route';
 
-/**
- * Main's `w5` counters (CAN-5532) count W5 store reads, captures, commits and
- * record-port calls. Like `route` they are evidence, kept as
- * `summary.w5Work`, never bracketed per task or turned into metrics.
- */
 export const W5_EVIDENCE_SOURCE = 'w5';
 
 const EVIDENCE_SOURCES = Object.freeze([
@@ -151,7 +105,6 @@ function isCounterMap(value) {
   );
 }
 
-/** `{ ipc, chatStorage, provider }` samples from one main snapshot. */
 function mainWorkSamples(snapshot) {
   if (!snapshot || !Number.isFinite(snapshot.generation)) return null;
   const samples = {};
@@ -172,7 +125,6 @@ function evidenceSample(snapshot, source) {
     : null;
 }
 
-/** `{ route, w5 }` evidence samples of one main snapshot, null where absent. */
 function evidenceSamples(snapshot) {
   return Object.fromEntries(
     EVIDENCE_SOURCES.map((source) => [
@@ -191,13 +143,9 @@ function reactWorkSample(snapshot) {
 }
 
 function readMainWorkCounters(electronApp, reset, estimateIpcBytes) {
-  // A repeated reset only starts the window at the reset whose snapshot
-  // arrives, so a lost result is safe to read again.
   return evaluateMainWithRetry(() =>
     electronApp.evaluate(
       (_electron, { shouldReset, estimateBytes }) => {
-        // A callback soon after this read reaches a microtask checkpoint, so
-        // the inspector delivers the result before a collection can lose it.
         globalThis.setImmediate?.(() => {});
         const query = globalThis.__CANOPY_WORK_COUNTERS__;
         if (!query) return null;
@@ -224,7 +172,6 @@ function defaultNewCDPSession(page) {
   return page.context().newCDPSession(page);
 }
 
-/** Settles like `promise`, but rejects as soon as `signal` aborts. */
 function abortable(promise, signal) {
   if (!signal) return promise;
   return new Promise((resolve, reject) => {
@@ -236,12 +183,6 @@ function abortable(promise, signal) {
   });
 }
 
-/**
- * Opens the renderer CDP session dedicated to work counters. It is separate
- * from the diagnostics-only session. The session is detached if
- * `Performance.enable` fails, or if `signal` aborts while it is still enabling
- * or before it opens; a session that opens after the abort is never enabled.
- */
 export async function openRendererWorkSession(
   page,
   { newCDPSession = defaultNewCDPSession, signal } = {},
@@ -411,14 +352,6 @@ function classifyPosixProcessTree(rows, rootPid, { argsByPid } = {}) {
     ),
   ];
 
-  // Classification order:
-  //   1. in-tree core daemon (and subtree) -> shell
-  //   2. Chromium child (`--type=*` flag or helper-bundle path) -> shell
-  //   3. other Electron/Chromium or root-app processes -> shell
-  //   4. git (and subtree) -> shell
-  //   5. anything else -> other
-  // Exiting rows remain in the raw tree for legacy supervisedTree totals but
-  // contribute to no role bucket.
   const roleByPid = new Map();
   if (effectiveRootPid !== undefined) {
     roleByPid.set(effectiveRootPid, 'shell');
@@ -469,16 +402,6 @@ function classifyPosixProcessTree(rows, rootPid, { argsByPid } = {}) {
   }));
 }
 
-/**
- * Partitions POSIX process-tree rows into `shell` (Electron main, Chromium
- * helpers, an in-tree core daemon, and git children, each with its subtree)
- * and `other` (unidentified children). Exiting rows get bucket `ignored` and
- * are excluded from both, while `processes` retains the full legacy tree.
- *
- * When every row already carries a valid `bucket` (the output of
- * `readPosixProcessTree`) and no `argsByPid` is supplied, those buckets are
- * kept as-is instead of being re-classified.
- */
 export function partitionPosixProcessTree(rows, rootPid, { argsByPid } = {}) {
   const input = Array.isArray(rows) ? rows : [];
   const hasPreclassifiedBuckets =
@@ -567,8 +490,6 @@ export async function readPosixProcessTree(
   const argsByPid = argsResult?.stdout
     ? parsePosixPsArgsOutput(argsResult.stdout)
     : undefined;
-  // Without full argv, classification falls back to (possibly truncated)
-  // `comm=`; let callers record that the buckets are less precise.
   if (!argsByPid) onArgsUnavailable?.();
   return partitionPosixProcessTree(treeRows, rootPid, { env, argsByPid })
     .processes;
@@ -616,23 +537,10 @@ function isTransientElectronEvaluationContextError(error) {
   return String(error).includes('Execution context was destroyed');
 }
 
-// Pauses before each further attempt at a repeatable main-process read.
 const MAIN_EVALUATE_RETRY_DELAYS_MS = Object.freeze([
   10, 50, 100, 250, 500, 1_000,
 ]);
 
-/**
- * Runs a main-process `electronApp.evaluate` again when it fails with
- * Playwright's "Execution context was destroyed" error. Playwright evaluates
- * with `awaitPromise`, so V8's inspector delivers even a synchronous result
- * through a promise it holds only weakly, and Electron's main process runs
- * that promise's callback only at its next microtask checkpoint. A garbage
- * collection in between answers "Promise was collected", which Playwright
- * reports under that message. The evaluated function did run, so only reads,
- * and operations that are safe to repeat, may use this; the pauses let a
- * collection cycle finish. A crashed or closed app fails with a different
- * error and is never retried.
- */
 export async function evaluateMainWithRetry(
   evaluate,
   {
@@ -758,11 +666,6 @@ function rendererCollectorRegistration(
         }
       }, configuredIntervalMs);
 
-      // Opt-in with frame budgets. A message posted from inside a frame's
-      // animation-frame callback runs as the next task, after that frame's
-      // style, layout, paint and commit, so its arrival ends the frame's
-      // main-thread work. That work, measured from the frame's own
-      // timestamp, does not depend on the display refresh rate.
       const frameWorkChannel =
         observeLongAnimationFrames && typeof MessageChannel === 'function'
           ? new MessageChannel()
@@ -796,9 +699,6 @@ function rendererCollectorRegistration(
       };
       animationFrameId = requestAnimationFrame(onFrame);
 
-      // Opt-in with frame budgets: every key and pointer press, with the
-      // event's own timestamp, so a frame window can report input to its
-      // next frame for clicks as well as typing.
       if (observeLongAnimationFrames) {
         state.inputEvents = [];
         state.inputEventsDropped = 0;
@@ -844,8 +744,6 @@ function rendererCollectorRegistration(
             if (!state.stopped) {
               const paintAt = performance.now();
               state.keyToPaintConfirmationMs.push(paintAt - keyAt);
-              // A scenario that sets this array gets each measured key's
-              // keydown and paint confirmation on the renderer clock.
               state.measuredKeyWindows?.push({ keyAt, paintAt });
             }
           });
@@ -885,9 +783,6 @@ function rendererCollectorRegistration(
         let timeoutId = 0;
         try {
           const result = await Promise.race([
-            // CAN-6935: a build with the E2E liveness ping times a round
-            // trip that does no app work; an older build falls back to a
-            // preferences read, which is real work.
             (typeof window.api.e2eLivenessPing === 'function'
               ? window.api.e2eLivenessPing()
               : window.api.loadPreferences()
@@ -938,9 +833,6 @@ function rendererCollectorRegistration(
         }
       }
 
-      // Opt-in, so other monitor callers keep their exact renderer footprint.
-      // Long Animation Frames are frames over 50 ms; each carries its
-      // blocking duration and the scripts that ran in it.
       let longAnimationFrameObserver = null;
       if (observeLongAnimationFrames) {
         state.longAnimationFrames = [];
@@ -1113,9 +1005,6 @@ export async function readRendererRegistration(page) {
         pageTrace?.bridgeResult !== 'completed' ||
         !Number.isInteger(registeredContentsId)))
   ) {
-    // Limit: a proof timeout after successful registration does not carry the
-    // native times in this error. The close record carries them in
-    // launchObservations.rendererPreload.main or monitoring.raw.rendererRegistration.evidence.main when complete.
     throw new Error(
       `Renderer observer registration was missing or later than DOMContentLoaded, or came from a different window: ${JSON.stringify({ ...registration, selectedContentsId, registeredContentsId, frameMatches, pidMatches })}${await nativeFailure()}`,
     );
@@ -1145,11 +1034,6 @@ function workErrorMessage(operation, result, timeoutMs) {
   }`;
 }
 
-/**
- * Work-counter collection for one measured page: a phase-boundary Chromium
- * sample at start and stop, plus `sample()` for task brackets. Failures are
- * recorded rather than thrown so timings are never lost to a counter problem.
- */
 async function startWorkCounters(
   page,
   { newCDPSession, timeoutMs, electronApp, estimateIpcBytes },
@@ -1168,8 +1052,6 @@ async function startWorkCounters(
     timeoutMs,
   );
   if (opened?.timeout || opened?.error) {
-    // A session still enabling, or one that opens after the deadline, is
-    // detached on abort, so it never stays attached for the workload.
     opening.abort();
     raw.errors.push({
       source: 'chromium',
@@ -1194,11 +1076,8 @@ async function startWorkCounters(
   else if (session)
     raw.errors.push({ source: 'chromium', message: start.error });
 
-  // Sources the window reset successfully; a source that failed is dropped
-  // for the whole scenario, so it is not sampled again.
   const appSources = new Set();
 
-  /** Resets (at the window start) or snapshots every live app source. */
   async function readAppWork(reset) {
     const operation = reset ? 'reset' : 'snapshot';
     const wanted = APP_WORK_SOURCES.filter(
@@ -1282,7 +1161,6 @@ async function startWorkCounters(
       sample.errors.push(...app.errors);
       return sample;
     },
-    /** Takes the phase-boundary samples that close the window. */
     async closeWindow() {
       const [end, app] = await Promise.all([
         session ? readChromium() : null,
@@ -1301,7 +1179,6 @@ async function startWorkCounters(
           });
         }
       }
-      // A reset in the window already reported its error for the main sources.
       for (const source of EVIDENCE_SOURCES) {
         const end = app.evidence[source];
         if (
@@ -1321,7 +1198,6 @@ async function startWorkCounters(
         timeoutMs,
       );
       if (detached?.timeout || detached?.error) {
-        // The counts are already read; a failed detach does not void them.
         raw.errors.push({
           source: 'cleanup',
           message: workErrorMessage('detach', detached, timeoutMs),
@@ -1657,12 +1533,6 @@ function shortScriptUrl(url) {
   return withoutQuery.slice(withoutQuery.lastIndexOf('/') + 1) || withoutQuery;
 }
 
-/**
- * Long Animation Frame attribution: counts, durations, blocking time, and
- * the scripts that spent the most time in frames over 50 ms. A script is
- * keyed by its invoker, function, and source location, with the source URL
- * shortened to its file name.
- */
 export function summarizeLongAnimationFrames(
   entries = [],
   { available = true, dropped = 0 } = {},
@@ -1715,13 +1585,6 @@ export function summarizeLongAnimationFrames(
   };
 }
 
-/**
- * Animation-frame callback intervals inside one renderer-clock window: how
- * many exceeded the 60 Hz and 120 Hz budgets and the longest one. An interval
- * belongs to the window when the frame that ends it does, so the frame just
- * before the window supplies the first interval. A gap still open when the
- * window ends is reported separately, not counted.
- */
 export function frameBudgetForWindow(
   frames,
   { startAtMs, endAtMs },
@@ -1749,9 +1612,6 @@ export function frameBudgetForWindow(
   const loaf = (longAnimationFrames ?? []).filter(
     (entry) => entry.startTime >= startAtMs && entry.startTime <= endAtMs,
   );
-  // Each frame's main-thread work: from its own timestamp to the end of its
-  // rendering steps. Refresh-independent, so it is judged against the 120 Hz
-  // budget whatever the display ran at.
   const frameWork = (frames ?? [])
     .filter(
       (frame) =>
@@ -1761,8 +1621,6 @@ export function frameBudgetForWindow(
         frame.timestampMs <= endAtMs,
     )
     .map((frame) => frame.renderEndMs - frame.timestampMs);
-  // A frame is dropped for each whole refresh interval that passed without
-  // one; an interval up to 1.5 refreshes long is one frame of jitter.
   const droppedFrames = Number.isFinite(vsyncMs)
     ? intervals.reduce(
         (total, interval) =>
@@ -1784,7 +1642,6 @@ export function frameBudgetForWindow(
     intervals: intervals.length,
     over16_7Ms: over(FRAME_BUDGETS_MS.hz60),
     over8_33Ms: over(FRAME_BUDGETS_MS.hz120),
-    // A long window holds far more intervals than a spread call accepts.
     longestIntervalMs: intervals.reduce(
       (longest, interval) =>
         longest === null || interval > longest ? interval : longest,
@@ -1826,11 +1683,6 @@ export function frameBudgetForWindow(
   };
 }
 
-/**
- * The advisory frame-budget report for a run's bracketed streamed replies,
- * with the display refresh rate the run used. `replies` holds renderer-clock
- * windows recorded by the scenario (`{ label, start, end }` renderer marks).
- */
 export function buildFrameBudgetReport(raw, replies = [], frameWindows = []) {
   const renderer = raw?.renderer;
   const frameGaps = renderer?.frameGapsMs ?? [];
@@ -1877,12 +1729,6 @@ export function buildFrameBudgetReport(raw, replies = [], frameWindows = []) {
   };
 }
 
-/**
- * The refresh rate a run actually rendered at, beside the one the display
- * reports. A hidden or throttled window can run at a different rate than its
- * display; interval counts, dropped frames and input-to-next-frame only mean
- * the same thing between runs at the same effective rate.
- */
 export function effectiveRefresh(display, observedFrameIntervalP50Ms) {
   const effectiveHz =
     Number.isFinite(observedFrameIntervalP50Ms) &&
@@ -1895,20 +1741,14 @@ export function effectiveRefresh(display, observedFrameIntervalP50Ms) {
       : null,
     effectiveHz,
     vsyncMs: Number.isFinite(effectiveHz) ? 1_000 / effectiveHz : null,
-    // The 120 Hz budget's interval and drop counts hold only at 120 Hz.
     matchesBudget:
       Number.isFinite(effectiveHz) &&
       Math.abs(effectiveHz - 120) / 120 <= REFRESH_MATCH_TOLERANCE,
   };
 }
 
-// Relative effective-refresh difference two runs may have and still be paired.
 export const REFRESH_MATCH_TOLERANCE = 0.1;
 
-/**
- * Why two runs' refresh rates make their frame and input timings
- * incomparable, or null when they match. Keyed by scenario name.
- */
 export function refreshRateMismatch(baselineRefresh, currentRefresh) {
   if (!baselineRefresh && !currentRefresh) return null;
   if (!baselineRefresh || !currentRefresh) return 'refresh rate missing';
@@ -1923,13 +1763,6 @@ export function refreshRateMismatch(baselineRefresh, currentRefresh) {
   return null;
 }
 
-/**
- * One 120 Hz verdict per focus area, over every frame of its windows. An
- * area holds 120 Hz when its frames' main-thread work fits the 8.33 ms budget
- * at p99, it drops no more than 1% of its frames, and it has no long task.
- * The drop rule needs a run that rendered at 120 Hz; at another rate the
- * verdict rests on frame work and long tasks alone and says so.
- */
 export function summarizeFrameAreas(renderer, windows, refresh) {
   const byArea = new Map();
   for (const window of windows) {
@@ -1990,7 +1823,6 @@ export function summarizeFrameAreas(renderer, windows, refresh) {
   return areas;
 }
 
-/** Console lines for a run's 120 Hz focus-area verdicts. */
 export function frameAreaLines(frameBudgets) {
   const areas = frameBudgets?.areas;
   if (!areas) return [];
@@ -2014,7 +1846,6 @@ export function frameAreaLines(frameBudgets) {
   ];
 }
 
-/** Each app source's change over the measured window, if collected cleanly. */
 function appWindowWork(work) {
   const failed = new Set((work.errors ?? []).map((error) => error.source));
   const result = {};
@@ -2034,10 +1865,6 @@ export function assertValidResourceSampling(summary) {
   const fatalErrorCount =
     summary.resourceFatalErrorCount ?? errorCount - transientErrorCount;
   const validCount = summary.resourceValidSampleCount ?? 0;
-  // Electron process churn can invalidate an evaluation context between two
-  // otherwise valid samples. Keep the allowance proportional and tightly
-  // bounded so long-running concurrency scenarios are not penalized merely
-  // for collecting more samples, while still rejecting a noisy monitor.
   const toleratedTransientErrors =
     validCount >= 10 ? Math.max(1, Math.floor(validCount * 0.02)) : 0;
   if (
@@ -2087,17 +1914,10 @@ export function assertValidTypingSampling(raw, tasks) {
   }
 }
 
-/**
- * The refresh rate of the display showing the measured window, from
- * Electron's `screen` module. Recorded with frame budgets because a 60 Hz and
- * a 120 Hz display give the same work different interval counts.
- */
 export async function readDisplayRefreshRate(electronApp, timeoutMs = 5_000) {
   const result = await raceWithTimeout(
     Promise.resolve().then(() =>
       electronApp.evaluate(({ BrowserWindow, screen }) => {
-        // Not a hidden Remote Control bridge window (a `data:` page that
-        // `--remote-control host` opens and getAllWindows may list first).
         const window = BrowserWindow.getAllWindows().find(
           (candidate) => !candidate.webContents.getURL().startsWith('data:'),
         );
@@ -2128,12 +1948,6 @@ export async function readDisplayRefreshRate(electronApp, timeoutMs = 5_000) {
   };
 }
 
-/**
- * Moves the measured window, at its own size, onto the attached display with
- * the highest refresh rate. A hidden window renders at the rate of the display
- * it sits on, so with a 60 Hz external monitor beside a 120 Hz panel the same
- * build can measure at either rate depending on where the window opened.
- */
 export async function placeWindowOnFastestDisplay(
   electronApp,
   timeoutMs = 5_000,
@@ -2141,8 +1955,6 @@ export async function placeWindowOnFastestDisplay(
   const result = await raceWithTimeout(
     Promise.resolve().then(() =>
       electronApp.evaluate(({ BrowserWindow, screen }) => {
-        // Not a hidden Remote Control bridge window (a `data:` page that
-        // `--remote-control host` opens and getAllWindows may list first).
         const window = BrowserWindow.getAllWindows().find(
           (candidate) => !candidate.webContents.getURL().startsWith('data:'),
         );
@@ -2233,8 +2045,6 @@ export async function startPerformanceMonitor({
     await delay(0);
     await initializeMainCollector();
   }
-  // Frame budgets are opt-in, so other monitor callers keep their exact
-  // renderer and main-process footprint.
   const placement = frameBudgets
     ? await placeWindowOnFastestDisplay(electronApp, probeTimeoutMs)
     : null;
@@ -2245,7 +2055,6 @@ export async function startPerformanceMonitor({
       }
     : null;
   if (!installRendererCollectorFirst) await installRenderer();
-  // Opt-in, so other monitor callers keep their exact CDP footprint.
   const work = workCounters
     ? await startWorkCounters(page, {
         newCDPSession,
@@ -2359,10 +2168,6 @@ export async function startPerformanceMonitor({
         await resourceLoop;
         await sampleResources();
       }
-      // Close the work window (the final Chromium, main, and React samples)
-      // at the stop boundary, read and stop the renderer collector right after
-      // it, and only then detach the counters session, so cleanup never lands
-      // inside either window. Neither step throws.
       await work?.closeWindow();
       const rendererSnapshot = raceWithTimeout(
         readAndStopRendererCollector(page),
@@ -2417,7 +2222,6 @@ export async function startPerformanceMonitor({
   };
 }
 
-/** Renderer clock boundaries in the primary collector, also retained without profiling. */
 export async function markRendererTask(page, label, payload = label) {
   const nodeBeforeMs = nodePerformance.now();
   let event;

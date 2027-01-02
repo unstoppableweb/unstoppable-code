@@ -8,7 +8,10 @@ import {
   CORE_AGENT_RESUME_QUEUE_INSTRUCTION_DEFINITIONS,
   CORE_AGENT_RESUME_QUEUE_OPERATIONS,
 } from '@canopy/protocol/canopy-core';
-import type { ResumeQueueSnapshot } from '@canopy/desktop-shared/types';
+import type {
+  ResumeQueueItem,
+  ResumeQueueSnapshot,
+} from '@canopy/desktop-shared/types';
 import type { z } from 'zod';
 import {
   getElectronDaemonConnections,
@@ -25,18 +28,9 @@ import type { ElectronDaemonClient } from './electron-daemon-host';
 import { getDaemonOwnerSession } from './electron-daemon-owner';
 import { getDataDir, isSameDataRoot } from '../lib/paths';
 
-/*
- * The resume queue on core-daemon, its single writer (CAN-9909, CAN-4708).
- * Electron main's services/resume-queue-storage.ts sends every load and save
- * here, as the launching desktop's proven peer: chat and pipeline IDs, never
- * a path. Fails closed, typed: every refusal is a CanopyOperationError, never
- * a file fallback.
- */
-
 type Definitions = typeof CORE_AGENT_RESUME_QUEUE_INSTRUCTION_DEFINITIONS;
 export type ResumeQueueOperation = keyof Definitions;
 
-/** One call, its params typed by its operation. */
 export type ResumeQueueCall = {
   [N in ResumeQueueOperation]: {
     readonly operation: N;
@@ -44,7 +38,13 @@ export type ResumeQueueCall = {
   };
 }[ResumeQueueOperation];
 
-/** Route input before schema validation; accepts desktop's ResumeQueueSnapshot. */
+export interface ResumeQueueDaemonEnqueueParams {
+  readonly items: readonly ResumeQueueItem[];
+  readonly automatic?: boolean;
+  readonly admissionBlocked?: boolean;
+  readonly dispatchingId?: string;
+}
+
 export type ResumeQueueRouteCall =
   | {
       readonly operation: 'core.agent.usageLimit.resumeQueue.load';
@@ -53,14 +53,20 @@ export type ResumeQueueRouteCall =
   | {
       readonly operation: 'core.agent.usageLimit.resumeQueue.save';
       readonly params: { readonly snapshot: ResumeQueueSnapshot };
+    }
+  | {
+      readonly operation: 'core.agent.usageLimit.resumeQueue.get';
+      readonly params: Record<string, never>;
+    }
+  | {
+      readonly operation: 'core.agent.usageLimit.resumeQueue.enqueue';
+      readonly params: ResumeQueueDaemonEnqueueParams;
     };
 
-/** Every desktop platform routes; Windows main is its daemon's proven peer. */
 export const DAEMON_RESUME_QUEUE_PLATFORMS: Readonly<
   Record<PlatformOperatingSystem, boolean>
 > = { darwin: true, linux: true, win32: true };
 
-/** A cold daemon start fits inside it; a stalled one never holds a caller. */
 export const DAEMON_RESUME_QUEUE_CALL_TIMEOUT_MS = 30_000;
 
 const NOT_SAVED = "Couldn't update the resume queue.";
@@ -88,7 +94,6 @@ function hostPlatform(): PlatformOperatingSystem | null {
 export interface DaemonResumeQueueRouteOptions {
   readonly platform?: PlatformOperatingSystem | null;
   readonly reachable: () => boolean;
-  /** Sends one validated call on main's route session. */
   readonly send: (call: ResumeQueueCall) => Promise<unknown>;
 }
 
@@ -103,7 +108,6 @@ function invalidArgument(cause: unknown): CanopyOperationError {
   );
 }
 
-/** Checks a call before any send; the caller validates the reply. */
 export function createDaemonResumeQueueRoute(
   options: DaemonResumeQueueRouteOptions,
 ): (call: ResumeQueueRouteCall) => Promise<unknown> {
@@ -118,28 +122,51 @@ export function createDaemonResumeQueueRoute(
       });
     if (!options.reachable())
       throw unavailable(`${NOT_SAVED} The background service isn't running.`);
-    if (call.operation === 'core.agent.usageLimit.resumeQueue.load') {
-      const parsed = CORE_AGENT_RESUME_QUEUE_INSTRUCTION_DEFINITIONS[
-        'core.agent.usageLimit.resumeQueue.load'
-      ].params.safeParse(call.params);
-      if (!parsed.success) throw invalidArgument(parsed.error);
-      return options.send({
-        operation: 'core.agent.usageLimit.resumeQueue.load',
-        params: parsed.data,
-      });
+    switch (call.operation) {
+      case 'core.agent.usageLimit.resumeQueue.load': {
+        const parsed = CORE_AGENT_RESUME_QUEUE_INSTRUCTION_DEFINITIONS[
+          'core.agent.usageLimit.resumeQueue.load'
+        ].params.safeParse(call.params);
+        if (!parsed.success) throw invalidArgument(parsed.error);
+        return options.send({
+          operation: 'core.agent.usageLimit.resumeQueue.load',
+          params: parsed.data,
+        });
+      }
+      case 'core.agent.usageLimit.resumeQueue.save': {
+        const parsed = CORE_AGENT_RESUME_QUEUE_INSTRUCTION_DEFINITIONS[
+          'core.agent.usageLimit.resumeQueue.save'
+        ].params.safeParse(call.params);
+        if (!parsed.success) throw invalidArgument(parsed.error);
+        return options.send({
+          operation: 'core.agent.usageLimit.resumeQueue.save',
+          params: parsed.data,
+        });
+      }
+      case 'core.agent.usageLimit.resumeQueue.get': {
+        const parsed = CORE_AGENT_RESUME_QUEUE_INSTRUCTION_DEFINITIONS[
+          'core.agent.usageLimit.resumeQueue.get'
+        ].params.safeParse(call.params);
+        if (!parsed.success) throw invalidArgument(parsed.error);
+        return options.send({
+          operation: 'core.agent.usageLimit.resumeQueue.get',
+          params: parsed.data,
+        });
+      }
+      case 'core.agent.usageLimit.resumeQueue.enqueue': {
+        const parsed = CORE_AGENT_RESUME_QUEUE_INSTRUCTION_DEFINITIONS[
+          'core.agent.usageLimit.resumeQueue.enqueue'
+        ].params.safeParse(call.params);
+        if (!parsed.success) throw invalidArgument(parsed.error);
+        return options.send({
+          operation: 'core.agent.usageLimit.resumeQueue.enqueue',
+          params: parsed.data,
+        });
+      }
     }
-    const parsed = CORE_AGENT_RESUME_QUEUE_INSTRUCTION_DEFINITIONS[
-      'core.agent.usageLimit.resumeQueue.save'
-    ].params.safeParse(call.params);
-    if (!parsed.success) throw invalidArgument(parsed.error);
-    return options.send({
-      operation: 'core.agent.usageLimit.resumeQueue.save',
-      params: parsed.data,
-    });
   };
 }
 
-/** Main's shared-lane route session; the daemon refuses a late call. */
 export function resumeQueueSender(
   host: Omit<
     ElectronDaemonRouteSessionOptions<ElectronDaemonClient>,
@@ -150,7 +177,7 @@ export function resumeQueueSender(
     rpcTimeoutMs: DAEMON_RESUME_QUEUE_CALL_TIMEOUT_MS,
     ...host,
     operations: [...CORE_AGENT_RESUME_QUEUE_OPERATIONS],
-    clientInstanceId: 'electron-main:usage-limited-chats',
+    clientInstanceId: 'electron-main:resume-queue',
     grants: [CORE_AGENT_RESUME_QUEUE_GRANTS.host],
     unavailable: (busy) =>
       unavailable(
@@ -184,6 +211,18 @@ export function resumeQueueSender(
                   call.params,
                   options,
                 );
+              case 'core.agent.usageLimit.resumeQueue.get':
+                return session.instruction(
+                  'core.agent.usageLimit.resumeQueue.get',
+                  call.params,
+                  options,
+                );
+              case 'core.agent.usageLimit.resumeQueue.enqueue':
+                return session.instruction(
+                  'core.agent.usageLimit.resumeQueue.enqueue',
+                  call.params,
+                  options,
+                );
             }
           },
         );
@@ -203,10 +242,6 @@ export function resumeQueueSender(
 
 let route: ((call: ResumeQueueRouteCall) => Promise<unknown>) | undefined;
 
-/**
- * Sends one resume-queue call to core-daemon. The reply is unchecked here;
- * each caller parses it with its operation's result schema.
- */
 export function sendResumeQueueCall(
   call: ResumeQueueRouteCall,
 ): Promise<unknown> {
@@ -217,7 +252,6 @@ export function sendResumeQueueCall(
       connections: getElectronDaemonConnections,
       filesContext: getElectronDaemonFilesContext,
       sameDataRoot: (root) => isSameDataRoot(root, getDataDir()),
-      // Resume queue storage has no in-process fallback to note.
       health: {
         isLatched: () => getElectronDaemonHealth().isLatched(),
         enableConsumer: () => undefined,

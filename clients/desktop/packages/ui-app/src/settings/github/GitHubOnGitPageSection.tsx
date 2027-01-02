@@ -9,12 +9,6 @@ import {
 } from '@canopy/ui-shared/components';
 import { useSettingsNavigation } from '../host';
 
-/**
- * Connections' route to GitHub, which moved to the Git page. Shipped
- * desktops still open `/account/integrations` to link GitHub ("Continue in
- * browser", review approvals' Link GitHub), so the page keeps one row that
- * says where it went.
- */
 export function GitHubOnGitPageSection(): JSX.Element {
   const navigation = useSettingsNavigation();
   return (

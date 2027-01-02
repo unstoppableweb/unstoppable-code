@@ -6,7 +6,6 @@ import {
 
 export const CANOPY_CLIENT_PROTOCOL_VERSIONS = [1] as const;
 
-/** Payload message limit enforced by `CanopyErrorPayloadSchema`. */
 export const MAX_ERROR_MESSAGE_LENGTH = 4_096;
 
 export class CanopyClientError extends Error {
@@ -40,7 +39,6 @@ function typedPayload(error: unknown): CanopyErrorPayload | null {
   return parsed.success ? parsed.data : null;
 }
 
-/** Normalizes any thrown value; only schema-valid payloads keep their taxonomy. */
 export function toCanopyClientError(error: unknown): CanopyClientError {
   if (error instanceof CanopyClientError) return error;
   const payload = typedPayload(error);
@@ -56,7 +54,6 @@ export function toCanopyClientError(error: unknown): CanopyClientError {
   return internalError(error instanceof Error ? error.message : '');
 }
 
-/** Decodes a JSON-RPC `error` object; a malformed one fails closed as `internal`. */
 export function decodeCanopyClientResponseError(
   error: unknown,
 ): CanopyClientError {

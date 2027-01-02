@@ -1,35 +1,23 @@
 import { z } from 'zod';
 
-// Results use `z.object`, so the dispatcher strips undeclared result fields
-// (including any planted secret) before they reach the wire. Params, refs and
-// error details are strict: the dispatcher forwards a valid error payload
-// unchanged, so nothing nested in one may carry extra fields.
-
 const VaultOpaqueIdSchema = z.string().min(1).max(512);
 const VaultTimestampSchema = z.iso.datetime({ offset: true });
 
-/** Store-chosen per-entry compare-and-swap value; starts fresh at create. */
 export const VaultRevisionSchema = z.number().int().nonnegative();
 export type VaultRevision = z.output<typeof VaultRevisionSchema>;
 
-/**
- * Durable, revision-free reference. `vaultId` is minted when an authority's
- * vault is initialized; `entryId` is minted by the store and never reissued.
- */
 export const VaultSecretRefSchema = z.strictObject({
   vaultId: VaultOpaqueIdSchema,
   entryId: VaultOpaqueIdSchema,
 });
 export type VaultSecretRef = z.output<typeof VaultSecretRefSchema>;
 
-/** Binds a reference to one confirmed revision. */
 export const VaultSecretPinSchema = z.strictObject({
   ref: VaultSecretRefSchema,
   revision: VaultRevisionSchema,
 });
 export type VaultSecretPin = z.output<typeof VaultSecretPinSchema>;
 
-/** Bounded identifier; the family allowlist and its writers are V5's. */
 export const VaultFamilySchema = z
   .string()
   .min(1)
@@ -38,10 +26,6 @@ export const VaultFamilySchema = z
 
 export const VaultLabelSchema = z.string().min(1).max(256);
 
-/**
- * Bounded backend identifier, open so web core (ADR 26) can share the wire.
- * Adapters must never report plaintext storage under any identifier.
- */
 export const VaultBackendSchema = z
   .string()
   .min(1)
@@ -53,6 +37,7 @@ export const VAULT_BACKENDS = {
   windowsCredentialManager: 'windows_credential_manager',
   windowsDpapi: 'windows_dpapi',
   linuxSecretService: 'linux_secret_service',
+  serverFile: 'server_file',
 } as const;
 
 export const VAULT_PROTECTION_UNAVAILABLE_REASONS = [
@@ -62,7 +47,6 @@ export const VAULT_PROTECTION_UNAVAILABLE_REASONS = [
   'authority_unavailable',
 ] as const;
 
-/** Closed reason a shipped protection backend did not load; never a message. */
 export const VAULT_PROTECTION_LOAD_FAILURES = [
   'identity_mismatch',
   'prepare_failed',
@@ -88,7 +72,6 @@ const unavailableProtection = {
   loadFailure: z.enum(VAULT_PROTECTION_LOAD_FAILURES).optional(),
 };
 
-/** Vault-wide protection, served from the last observation; never prompts. */
 export const VaultProtectionStatusSchema = z.discriminatedUnion('state', [
   z.object({
     state: z.literal('unknown'),
@@ -105,7 +88,6 @@ export type VaultProtectionStatus = z.output<
 >;
 export type VaultProtectionState = VaultProtectionStatus['state'];
 
-/** The protection that refused a call, as carried in strict error details. */
 export const VaultBlockingProtectionSchema = z.discriminatedUnion('state', [
   z.strictObject(lockedProtection),
   z.strictObject(deniedProtection),
@@ -115,11 +97,6 @@ export type VaultBlockingProtection = z.output<
   typeof VaultBlockingProtectionSchema
 >;
 
-/**
- * Closed entry states. `unconfirmed`: a create or replace whose save is not
- * confirmed. `delete_unconfirmed`: a delete whose outcome is not confirmed.
- * In both, no revision of the entry is usable or admitted.
- */
 export const VAULT_ENTRY_STATES = [
   'available',
   'locked',
@@ -134,7 +111,6 @@ export const VAULT_ENTRY_STATES = [
 export const VaultEntryStateSchema = z.enum(VAULT_ENTRY_STATES);
 export type VaultEntryState = z.output<typeof VaultEntryStateSchema>;
 
-/** Redacted entry metadata; readable while the backend is locked. */
 export const VaultEntryMetadataSchema = z.object({
   ref: VaultSecretRefSchema,
   family: VaultFamilySchema,
@@ -147,7 +123,6 @@ export const VaultEntryMetadataSchema = z.object({
 });
 export type VaultEntryMetadata = z.output<typeof VaultEntryMetadataSchema>;
 
-/** Allowlist projection: copies only the redacted metadata fields. */
 export function toVaultEntryMetadata(
   record: VaultEntryMetadata,
 ): VaultEntryMetadata {
@@ -166,16 +141,12 @@ export function toVaultEntryMetadata(
 export const VAULT_LIST_PAGE_MAX = 500;
 const VaultCursorSchema = z.string().min(1).max(2_048);
 
-// Write params carry no `_meta`: every host splits it off before dispatch and
-// passes it as request metadata, where the dispatcher requires the idempotency
-// key. The composed wire envelope adds `_meta` with a required key to each
-// params branch.
-
 export const VaultStatusGetParamsSchema = z.strictObject({});
 
 export const VaultStatusGetResultSchema = z.object({
   protection: VaultProtectionStatusSchema,
   observedAt: VaultTimestampSchema.nullable(),
+  initialized: z.boolean().nullable().optional(),
 });
 export type VaultStatusGetResult = z.output<typeof VaultStatusGetResultSchema>;
 
@@ -201,7 +172,6 @@ const VaultSecretMaterialSchema = z
   .max(1_000_000)
   .meta({ writeOnly: true });
 
-/** Create: the store mints the entry ID; callers never choose it. */
 export const VaultEntryCreateParamsSchema = z.strictObject({
   entryId: z.null(),
   expectedRevision: z.null(),
@@ -211,7 +181,6 @@ export const VaultEntryCreateParamsSchema = z.strictObject({
   expiresAt: VaultTimestampSchema.nullable(),
 });
 
-/** Replace: compare-and-swap on an existing entry; its family is fixed. */
 export const VaultEntryReplaceParamsSchema = z.strictObject({
   ref: VaultSecretRefSchema,
   expectedRevision: VaultRevisionSchema,

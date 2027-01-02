@@ -35,7 +35,6 @@ import {
 import {
   evaluateReadRoute,
   resolveReadRoutePlatform,
-  type ReadRoutePlatform,
 } from '../canopy-runtime/daemon-read-route-guard';
 import {
   isDaemonRoutableCaller,
@@ -82,50 +81,19 @@ import { readWorkspaceWorktrees } from './workspace-persistence';
 import { getWorkspaceType, isMultiRepoWorkspace } from './workspace-registry';
 import { listWorkspaceWorktreeRepoEntries } from './worktree-repo-entries';
 
-/**
- * A window's code review read on the daemon (CAN-8939; Windows since
- * CAN-10349). On every host main asks the daemon for `core.review.get` on
- * the window's own session, with the Git environment main's own reads run
- * with, when every check passes before any daemon contact:
- *
- * - the shared read-route guard finds this exact window's trusted caller and
- *   a registered single-repo or multi-repo worktree (the caller identity is
- *   positive only: a Remote Control bridge, an agent action, the renderer
- *   relay and every other principal read in process, and the daemon is
- *   never asked);
- * - every repository the review covers has a tracked base branch on the
- *   worktree row, which is all the daemon serves.
- *
- * A selected read fails closed (CAN-9913 PR 7.11aa): a daemon latched or
- * found unreachable (its host setup included), a session that closes under
- * the read, and a read refused for a lapsed lease (`not_found`) answer
- * `unavailable` and read nothing in process. Fallback is an exact allowlist:
- * a daemon that doesn't serve the read (`capability_unavailable`) and the
- * daemon's own `core.review.untrackedBase` refusal, which guards a row edited
- * between main's check and the daemon's read. Each reads in process and logs
- * its reason and code only. Any other refusal, a fingerprint Git couldn't
- * produce completely among them, is the answer and never falls back.
- */
-
-/** Which hosts send window review reads to the daemon. */
 export const DAEMON_REVIEW_READ_PLATFORMS: Readonly<
   Record<PlatformOperatingSystem, boolean>
 > = {
   darwin: true,
   linux: true,
-  // CAN-9905: Windows main is the proven peer of the daemon it spawned
-  // (CAN-5771 D19, #13001). CAN-10349 qualified core.review.get on Windows in
-  // READ_ROUTE_TABLE, so Windows window reads go to the daemon too.
   win32: true,
 };
 
-/** As the Git reads: the daemon's records hold none of these scopes. */
 const EXCLUDED_WORKSPACES: ReadonlySet<string> = new Set([
   CODE_REVIEW_CHAT_PROJECT_ID,
   PLAN_EXPLORE_CHAT_PROJECT_ID,
   SHARED_CONTAINER_VIEWER_PROJECT_ID,
 ]);
-/** The daemon's recorded review host refuses cowork records. */
 const ROUTED_WORKSPACE_TYPES: ReadonlySet<WorkspaceType> = new Set([
   'single-repo',
   'multi-repo',
@@ -133,22 +101,16 @@ const ROUTED_WORKSPACE_TYPES: ReadonlySet<WorkspaceType> = new Set([
 
 export type DaemonReviewGetResult = z.output<typeof ReviewGetResultSchema>;
 
-/** The IPC event's sender: its id binds the caller, its document owns the session. */
 export interface DaemonReviewRouteSender extends CallerLifetimeSender {
   readonly id: number;
 }
 
-/**
- * Local lookups only, never daemon contact: whether this window's read of
- * `scope` may leave for the daemon. The guard's alias resolution must keep
- * the ids, so the daemon reads the very scope the window named.
- */
 export function selectDaemonReviewRead(
   scope: ReviewScope,
   caller: CanopyCallerDescriptor,
   senderId: number,
-  platform: ReadRoutePlatform | null = resolveReadRoutePlatform(),
 ): boolean {
+  const platform = resolveReadRoutePlatform();
   if (platform === null || !DAEMON_REVIEW_READ_PLATFORMS[platform])
     return false;
   const target = evaluateReadRoute({
@@ -171,12 +133,6 @@ export function selectDaemonReviewRead(
   );
 }
 
-/**
- * Whether every repository the review covers has a tracked base branch, read
- * from the worktree row the daemon reads too. Main's in-process read
- * resolves an untracked base from the remote's default branch, which the
- * daemon doesn't serve. Any failure reads in process.
- */
 export async function everyReviewBaseTracked(
   scope: ReviewScope,
 ): Promise<boolean> {
@@ -212,17 +168,12 @@ async function getOnSession(
   try {
     ({ authorityId } = await getElectronDaemonFilesContext());
   } catch (error) {
-    // Without a trusted host no daemon can start.
     throw markUnreachable(error, 'host_unavailable');
   }
   const owner = getElectronDaemonCallerLifetime().ownerFor(sender);
   const session = (
     await getElectronDaemonConnections().get({ ...caller, authorityId }, owner)
   ).client;
-  // A daemon that holds no review read grant for this peer, such as one this
-  // app attached to but did not launch, advertises none (as the archive list
-  // route checks). It is never asked: its answer is the capability_unavailable
-  // fallback below.
   if (!session.manifest.has('operations', 'core.review.get'))
     throw new CanopyOperationError({
       kind: 'capability_unavailable',
@@ -233,7 +184,6 @@ async function getOnSession(
     return await session.query(
       'core.review.get',
       { scope },
-      // The patch's lazy fetch runs with main's repository read environment.
       { execution: daemonGitRequestExecution('repository-read') },
     );
   } catch (error) {
@@ -243,7 +193,6 @@ async function getOnSession(
   }
 }
 
-/** The daemon's own untracked-base refusal, matched exactly. */
 export function isUntrackedBaseRefusal(error: unknown): boolean {
   const payload =
     error instanceof CanopyClientError || error instanceof CanopyOperationError
@@ -269,7 +218,6 @@ function isLapsedLease(error: unknown): boolean {
   );
 }
 
-/** A daemon that doesn't serve the read, matched by kind only. */
 function isCapabilityUnavailable(error: unknown): boolean {
   return (
     (error instanceof CanopyClientError ||
@@ -278,7 +226,6 @@ function isCapabilityUnavailable(error: unknown): boolean {
   );
 }
 
-/** Never the refusal's message, which can carry a path. */
 function logFallback(reason: string, code?: string): void {
   logMainProcessWarn(
     '[review-reads] read in process',
@@ -286,11 +233,6 @@ function logFallback(reason: string, code?: string): void {
   );
 }
 
-/**
- * A window's `core.review.get`: the daemon's answer when the read is selected
- * and every base is tracked, else `inProcess`. A selected read whose daemon
- * is out answers `unavailable` (CAN-9913 PR 7.11aa).
- */
 export async function getReviewInDaemon(
   scope: ReviewScope,
   caller: CanopyCallerDescriptor,
@@ -309,14 +251,7 @@ export async function getReviewInDaemon(
       getElectronDaemonHealth().noteFallback('review_reads', reason);
       throw daemonWorktreeReadUnavailable();
     }
-    // The read never answers not_found, so one means the session's lease
-    // was gone when the daemon took the read.
     if (isLapsedLease(error)) throw daemonWorktreeReadUnavailable();
-    // An addition to the exact allowlist in the module comment: a daemon
-    // that doesn't serve the read (an older one, or one that advertises no
-    // core.review.get to this peer) reads in process. Matched by kind only;
-    // `internal`, with or without a code, and every other refusal stay the
-    // answer.
     if (isCapabilityUnavailable(error)) {
       logFallback('capability_unavailable', 'capability_unavailable');
       return inProcess();
@@ -331,10 +266,6 @@ export async function getReviewInDaemon(
   }
 }
 
-/**
- * Which hosts send window code-review generation (`core.review.create`) and
- * open-view polling (`core.review.view.setOpen`) to core-daemon (CAN-9910).
- */
 export const DAEMON_REVIEW_CONTROL_PLATFORMS: Readonly<
   Record<PlatformOperatingSystem, boolean>
 > = {
@@ -357,9 +288,9 @@ interface ReviewLeaseEntry {
   readonly consumerId?: string;
 }
 
-let controlLifetime = new AbortController();
+const controlLifetime = new AbortController();
 let ownerHandlerInstalled = false;
-let ownerWatchCleanup: (() => void) | null = null;
+let ownerWatchInstalled = false;
 let resyncRetryTimer: ReturnType<typeof setTimeout> | null = null;
 const viewOpenChains = new Map<string, Promise<void>>();
 const leaseGenerations = new Map<string, number>();
@@ -368,15 +299,13 @@ const pendingCloseLeases = new Map<string, ReviewLeaseEntry>();
 const leasesNeedingResync = new Set<string>();
 const inProcessOpenLeases = new Set<string>();
 
-/** Local lookup only: whether this window's review control call leaves for the daemon. */
-function selectDaemonReviewControl(
-  caller: CanopyCallerDescriptor,
-  senderId: number,
-  platform: ReadRoutePlatform | null = resolveReadRoutePlatform(),
-): boolean {
-  if (platform === null || !DAEMON_REVIEW_CONTROL_PLATFORMS[platform])
-    return false;
-  return isDaemonRoutableWindowSender(caller, senderId);
+function reviewControlDown(): boolean {
+  const platform = resolveReadRoutePlatform();
+  return (
+    platform === null ||
+    !DAEMON_REVIEW_CONTROL_PLATFORMS[platform] ||
+    getElectronDaemonHealth().isLatched()
+  );
 }
 
 function isReviewStateFailure(value: unknown): value is ReviewStateFailure {
@@ -634,45 +563,27 @@ function flushLeaseSync(): void {
   }
 }
 
-export interface CodeReviewOwnerHandlers {
+interface CodeReviewOwnerHandlers {
   refresh(
     scope: ReviewScope,
     signal: AbortSignal,
   ): Promise<CodeReviewGenerationResult>;
   noteActivity(scope: ReviewScope): void | Promise<void>;
-  arm?(
+  arm(
     scope: ReviewScope,
     signal: AbortSignal,
   ): Promise<CodeReviewGenerationResult>;
-  upsertComments?(input: ReviewCommentsUpsert): Promise<CodeReviewFile>;
-  replyComment?(input: ReviewCommentReply): Promise<CodeReviewFile | null>;
-  isStopped?(scope: ReviewScope): boolean;
-  publish?(change: DispatchedReviewChange): Promise<void>;
+  upsertComments(input: ReviewCommentsUpsert): Promise<CodeReviewFile>;
+  replyComment(input: ReviewCommentReply): Promise<CodeReviewFile | null>;
+  isStopped(scope: ReviewScope): boolean;
+  publish(change: DispatchedReviewChange): Promise<void>;
 }
 
-export type ReviewSchedulerModule = Pick<
-  typeof CoreReviewScheduler,
-  | 'armCodeReview'
-  | 'requestManualCodeReviewRefresh'
-  | 'noteWorktreeActivityForCodeReview'
->;
-
-export type ReviewSchedulerLoader = () => Promise<ReviewSchedulerModule>;
-
-const defaultReviewSchedulerLoader: ReviewSchedulerLoader = () =>
-  import('../canopy-runtime/core-review-scheduler');
-
-let reviewSchedulerLoader: ReviewSchedulerLoader = defaultReviewSchedulerLoader;
-
-// Loaded lazily so daemon-review-route.ts (imported by core-review-adapter.ts
-// during desktop-runtime initialization) does not statically pull
-// core-review-scheduler -> code-review-generator -> mcp/canopy-route-tools ->
-// app-advisor/tool-executor into a TDZ import cycle.
-async function loadReviewScheduler(): Promise<ReviewSchedulerModule> {
-  return reviewSchedulerLoader();
+function loadReviewScheduler(): Promise<typeof CoreReviewScheduler> {
+  return import('../canopy-runtime/core-review-scheduler');
 }
 
-const defaultOwnerHandlers: Required<CodeReviewOwnerHandlers> = {
+const ownerHandlers: CodeReviewOwnerHandlers = {
   refresh: async (scope, signal) => {
     const { requestManualCodeReviewRefresh } = await loadReviewScheduler();
     return requestManualCodeReviewRefresh(scope, () => null, signal);
@@ -706,41 +617,8 @@ function parseOwnerThreads(
   return result;
 }
 
-/**
- * Registers the `core:review` owner scope handler on `daemon-pipeline-owner`
- * so core-daemon can dispatch `owner.review.{refresh,pollTick,arm,
- * comment.upsert,comment.reply}` back to Electron main's single-writer
- * code-review scheduler and persistence.
- */
-export function serveCodeReviewOwnerRequests(
-  handlers: CodeReviewOwnerHandlers = defaultOwnerHandlers,
-): void {
+export function serveCodeReviewOwnerRequests(): void {
   const BAD = { status: 'failure' as const, failureReason: null, outputs: {} };
-  const resolved: Required<CodeReviewOwnerHandlers> = {
-    refresh: (scope, signal) => handlers.refresh(scope, signal),
-    noteActivity: (scope) => handlers.noteActivity(scope),
-    arm: (scope, signal) =>
-      handlers.arm
-        ? handlers.arm(scope, signal)
-        : defaultOwnerHandlers.arm(scope, signal),
-    upsertComments: (input) =>
-      handlers.upsertComments
-        ? handlers.upsertComments(input)
-        : defaultOwnerHandlers.upsertComments(input),
-    replyComment: (input) =>
-      handlers.replyComment
-        ? handlers.replyComment(input)
-        : defaultOwnerHandlers.replyComment(input),
-    isStopped: (scope) =>
-      handlers.isStopped
-        ? handlers.isStopped(scope)
-        : defaultOwnerHandlers.isStopped(scope),
-    publish: (change) =>
-      handlers.publish
-        ? handlers.publish(change)
-        : defaultOwnerHandlers.publish(change),
-  };
-
   setDaemonPipelineOwnerScopeHandler(
     'core:review',
     async ({ request }, signal) => {
@@ -754,7 +632,7 @@ export function serveCodeReviewOwnerRequests(
           };
         }
         try {
-          const result = await resolved.refresh(request.scope, signal);
+          const result = await ownerHandlers.refresh(request.scope, signal);
           if (signal.aborted) {
             return {
               result: {
@@ -840,7 +718,7 @@ export function serveCodeReviewOwnerRequests(
           };
         }
         try {
-          const result = await resolved.arm(request.scope, signal);
+          const result = await ownerHandlers.arm(request.scope, signal);
           if (signal.aborted) {
             return {
               result: {
@@ -905,7 +783,7 @@ export function serveCodeReviewOwnerRequests(
               },
             };
           }
-          if (resolved.isStopped(request.scope)) {
+          if (ownerHandlers.isStopped(request.scope)) {
             return {
               result: {
                 status: 'owner',
@@ -954,7 +832,7 @@ export function serveCodeReviewOwnerRequests(
             },
           };
         }
-        if (resolved.isStopped(request.scope)) {
+        if (ownerHandlers.isStopped(request.scope)) {
           return {
             result: {
               status: 'owner',
@@ -967,7 +845,7 @@ export function serveCodeReviewOwnerRequests(
           };
         }
         try {
-          const saved = await resolved.upsertComments({
+          const saved = await ownerHandlers.upsertComments({
             scope: request.scope,
             commentThreads,
             ...(request.baseCommentThreadIds === undefined
@@ -975,7 +853,7 @@ export function serveCodeReviewOwnerRequests(
               : { baseCommentThreadIds: request.baseCommentThreadIds }),
             ...(baseCommentThreads === undefined ? {} : { baseCommentThreads }),
           });
-          await resolved.publish({ scope: request.scope, review: saved });
+          await ownerHandlers.publish({ scope: request.scope, review: saved });
           const reviewJson = JSON.stringify(reviewRecord(saved).review);
           if (reviewJson.length > OWNER_REVIEW_JSON_MAX_CHARS) {
             logMainProcessWarn(
@@ -1016,7 +894,7 @@ export function serveCodeReviewOwnerRequests(
               },
             };
           }
-          if (resolved.isStopped(request.scope)) {
+          if (ownerHandlers.isStopped(request.scope)) {
             return {
               result: {
                 status: 'owner',
@@ -1048,7 +926,7 @@ export function serveCodeReviewOwnerRequests(
             },
           };
         }
-        if (resolved.isStopped(request.scope)) {
+        if (ownerHandlers.isStopped(request.scope)) {
           return {
             result: {
               status: 'owner',
@@ -1061,7 +939,7 @@ export function serveCodeReviewOwnerRequests(
           };
         }
         try {
-          const saved = await resolved.replyComment({
+          const saved = await ownerHandlers.replyComment({
             scope: request.scope,
             threadId: request.threadId,
             body: request.body,
@@ -1076,14 +954,14 @@ export function serveCodeReviewOwnerRequests(
                 value: {
                   kind: 'review.comment.reply',
                   outcome: 'refused',
-                  reason: resolved.isStopped(request.scope)
+                  reason: ownerHandlers.isStopped(request.scope)
                     ? 'STOPPED'
                     : 'THREAD_NOT_FOUND',
                 },
               },
             };
           }
-          await resolved.publish({ scope: request.scope, review: saved });
+          await ownerHandlers.publish({ scope: request.scope, review: saved });
           const reviewJson = JSON.stringify(reviewRecord(saved).review);
           if (reviewJson.length > OWNER_REVIEW_JSON_MAX_CHARS) {
             logMainProcessWarn(
@@ -1124,7 +1002,7 @@ export function serveCodeReviewOwnerRequests(
               },
             };
           }
-          if (resolved.isStopped(request.scope)) {
+          if (ownerHandlers.isStopped(request.scope)) {
             return {
               result: {
                 status: 'owner',
@@ -1156,7 +1034,8 @@ export function serveCodeReviewOwnerRequests(
             },
           };
         }
-        for (const scope of request.scopes) await resolved.noteActivity(scope);
+        for (const scope of request.scopes)
+          await ownerHandlers.noteActivity(scope);
         return {
           result: {
             status: 'owner',
@@ -1176,12 +1055,10 @@ export function serveCodeReviewOwnerRequests(
     },
   );
   ownerHandlerInstalled = true;
-  if (!ownerWatchCleanup) {
-    const offClose = onDaemonPipelineOwnerClosed(() => {
+  if (!ownerWatchInstalled) {
+    onDaemonPipelineOwnerClosed(() => {
       for (const leaseKey of activeOpenLeases.keys())
         leasesNeedingResync.add(leaseKey);
-      // Owner epoch end already cleared all daemon-side open views, so
-      // pending closes from the previous epoch are satisfied.
       for (const [leaseKey, entry] of Array.from(
         pendingCloseLeases.entries(),
       )) {
@@ -1189,11 +1066,11 @@ export function serveCodeReviewOwnerRequests(
         cleanupLeaseGeneration(leaseKey, entry.generation);
       }
     });
-    const offOpen = onDaemonPipelineOwnerOpened(() => {
+    onDaemonPipelineOwnerOpened(() => {
       if (leasesNeedingResync.size > 0 || pendingCloseLeases.size > 0)
         flushLeaseSync();
     });
-    const offHealth = getElectronDaemonHealth().onStatusChanged((status) => {
+    getElectronDaemonHealth().onStatusChanged((status) => {
       if (
         status.state === 'ok' &&
         (leasesNeedingResync.size > 0 || pendingCloseLeases.size > 0)
@@ -1201,11 +1078,7 @@ export function serveCodeReviewOwnerRequests(
         flushLeaseSync();
       }
     });
-    ownerWatchCleanup = (): void => {
-      offClose();
-      offOpen();
-      offHealth();
-    };
+    ownerWatchInstalled = true;
   }
 }
 
@@ -1213,20 +1086,14 @@ function ensureOwnerHandlerInstalled(): void {
   if (!ownerHandlerInstalled) serveCodeReviewOwnerRequests();
 }
 
-/**
- * A window's `code-review:generate` routed to core-daemon's `core.review.create`
- * on macOS, Linux and Windows (CAN-9910). Selected local-window requests fail
- * closed on daemon outages; only `capability_unavailable` falls back in process.
- */
 export async function createReviewInDaemon(
   scope: ReviewScope,
   caller: CanopyCallerDescriptor,
   sender: DaemonReviewRouteSender,
   inProcess: () => Promise<CodeReviewGenerationResult>,
 ): Promise<CodeReviewGenerationResult> {
-  if (!selectDaemonReviewControl(caller, sender.id)) return inProcess();
-  if (getElectronDaemonHealth().isLatched())
-    throw daemonWorktreeReadUnavailable();
+  if (!isDaemonRoutableWindowSender(caller, sender.id)) return inProcess();
+  if (reviewControlDown()) throw daemonWorktreeReadUnavailable();
   ensureOwnerHandlerInstalled();
   try {
     const session = await connectReviewControlSession();
@@ -1277,18 +1144,13 @@ export async function createReviewInDaemon(
   }
 }
 
-/**
- * A window's `code-review:modal-open` routed to core-daemon's
- * `core.review.view.setOpen` on macOS, Linux and Windows (CAN-9910), serialized
- * per lease key so rapid open/close and window teardown never reorder.
- */
 export async function setReviewViewOpenInDaemon(
   request: CodeReviewModalOpenRequest,
   caller: CanopyCallerDescriptor,
   sender: DaemonReviewRouteSender,
   inProcess: () => void,
 ): Promise<void> {
-  if (!selectDaemonReviewControl(caller, sender.id)) {
+  if (!isDaemonRoutableWindowSender(caller, sender.id)) {
     inProcess();
     return;
   }
@@ -1326,8 +1188,7 @@ export async function setReviewViewOpenInDaemon(
         inProcess();
         return;
       }
-      if (getElectronDaemonHealth().isLatched())
-        throw daemonWorktreeReadUnavailable();
+      if (reviewControlDown()) throw daemonWorktreeReadUnavailable();
       ensureOwnerHandlerInstalled();
       const session = await connectReviewControlSession();
       if (!session.manifest.has('operations', 'core.review.view.setOpen')) {
@@ -1408,24 +1269,6 @@ type ReviewStateWriteOperation =
   | 'core.review.comment.upsert'
   | 'core.review.comment.reply';
 
-/**
- * Local lookup only: whether this caller's review state write leaves for
- * core-daemon (main's own windows via IPC or renderer relay on darwin, linux,
- * and win32). Remote Control bridges and non-window principals stay in process.
- */
-function selectDaemonReviewStateWrite(
-  caller: CanopyCallerDescriptor | undefined,
-  platform: ReadRoutePlatform | null = resolveReadRoutePlatform(),
-): caller is CanopyCallerDescriptor {
-  if (platform === null || !DAEMON_REVIEW_CONTROL_PLATFORMS[platform])
-    return false;
-  return isDaemonRoutableCaller(caller);
-}
-
-/**
- * Scopes a caller's idempotency key to the operation and caller identity so
- * concurrent windows sharing `electron-main:review` never collide.
- */
 export function forwardedReviewKey(
   operation: ReviewStateWriteOperation,
   caller: CanopyCallerDescriptor,
@@ -1465,9 +1308,8 @@ async function runReviewStateWriteInDaemon<T>(
   inProcess: () => Promise<T>,
   options: { readonly projectModelUnavailable?: boolean } = {},
 ): Promise<T> {
-  if (!selectDaemonReviewStateWrite(context.caller)) return inProcess();
-  if (getElectronDaemonHealth().isLatched())
-    throw reviewStateUnavailable('same_idempotency_key');
+  if (!isDaemonRoutableCaller(context.caller)) return inProcess();
+  if (reviewControlDown()) throw reviewStateUnavailable('same_idempotency_key');
   ensureOwnerHandlerInstalled();
   const idempotencyKey = forwardedReviewKey(
     operation,
@@ -1547,10 +1389,6 @@ async function runReviewStateWriteInDaemon<T>(
   }
 }
 
-/**
- * Routes `core.review.arm` for main's own windows and renderer relay to
- * core-daemon on macOS, Linux and Windows (CAN-9910).
- */
 export function armReviewInDaemon(
   params: ReviewArmParams,
   context: CanopyHandlerContext,
@@ -1571,10 +1409,6 @@ export function armReviewInDaemon(
   );
 }
 
-/**
- * Routes `core.review.comment.upsert` for main's own windows and renderer
- * relay to core-daemon on macOS, Linux and Windows (CAN-9910).
- */
 export function upsertReviewCommentsInDaemon(
   params: ReviewCommentUpsertParams,
   context: CanopyHandlerContext,
@@ -1594,10 +1428,6 @@ export function upsertReviewCommentsInDaemon(
   );
 }
 
-/**
- * Routes `core.review.comment.reply` for main's own windows and renderer relay
- * to core-daemon on macOS, Linux and Windows (CAN-9910).
- */
 export function replyReviewCommentInDaemon(
   params: ReviewCommentReplyParams,
   context: CanopyHandlerContext,
@@ -1615,44 +1445,4 @@ export function replyReviewCommentInDaemon(
       }),
     inProcess,
   );
-}
-
-/** Resets module-level route state between isolated tests. */
-export function resetDaemonReviewControlRouteForTests(): void {
-  controlLifetime.abort();
-  controlLifetime = new AbortController();
-  clearLeaseSyncRetry();
-  ownerWatchCleanup?.();
-  ownerWatchCleanup = null;
-  ownerHandlerInstalled = false;
-  reviewSchedulerLoader = defaultReviewSchedulerLoader;
-  viewOpenChains.clear();
-  leaseGenerations.clear();
-  activeOpenLeases.clear();
-  pendingCloseLeases.clear();
-  leasesNeedingResync.clear();
-  inProcessOpenLeases.clear();
-  setDaemonPipelineOwnerScopeHandler('core:review', null);
-}
-
-/** Overrides the lazy review-scheduler loader for isolated route tests. */
-export function setReviewSchedulerLoaderForTests(
-  loader: ReviewSchedulerLoader | null,
-): void {
-  reviewSchedulerLoader = loader ?? defaultReviewSchedulerLoader;
-}
-
-/** Exposes bookkeeping map sizes for isolated route unit tests. */
-export function getDaemonReviewControlRouteStateForTests(): {
-  readonly leaseGenerations: number;
-  readonly activeOpenLeases: number;
-  readonly pendingCloseLeases: number;
-  readonly leasesNeedingResync: number;
-} {
-  return {
-    leaseGenerations: leaseGenerations.size,
-    activeOpenLeases: activeOpenLeases.size,
-    pendingCloseLeases: pendingCloseLeases.size,
-    leasesNeedingResync: leasesNeedingResync.size,
-  };
 }

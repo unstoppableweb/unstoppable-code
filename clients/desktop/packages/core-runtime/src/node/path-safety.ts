@@ -1,11 +1,8 @@
 import * as path from 'node:path';
 import { constants as fsConstants } from 'node:fs';
 import { lstat, open, realpath, type FileHandle } from 'node:fs/promises';
+import { isErrnoException } from './type-guards';
 
-/**
- * Check whether `childPath` is inside (or equal to) `parentDir`.
- * Both paths are resolved and normalized before comparison.
- */
 export function isPathInside(parentDir: string, childPath: string): boolean {
   const relative = path.relative(
     path.resolve(parentDir),
@@ -17,8 +14,38 @@ export function isPathInside(parentDir: string, childPath: string): boolean {
   );
 }
 
-// Windows has no O_NOFOLLOW or O_NONBLOCK; there the component walk and the
-// identity check below still refuse links and swaps.
+const WINDOWS_PATH = /^(?:[A-Za-z]:[\\/]|\\\\[^\\/])/;
+
+const windowsSpelling = (value: string): string =>
+  value.replace(/\//g, '\\').toLowerCase();
+
+export function pathTailInFolder(
+  folder: string,
+  filePath: string,
+): string | null {
+  const windows = WINDOWS_PATH.test(folder);
+  const head = filePath.slice(0, folder.length);
+  const tail = filePath.slice(folder.length);
+  const inFolder = windows
+    ? windowsSpelling(head) === windowsSpelling(folder) &&
+      (tail === '' || /^[\\/]/.test(tail))
+    : head === folder && (tail === '' || tail.startsWith('/'));
+  if (!inFolder) return null;
+  let depth = 0;
+  for (const segment of tail.split(/[\\/]/)) {
+    if (segment === '..') depth -= 1;
+    else if (segment !== '' && segment !== '.') depth += 1;
+    if (depth < 0) return null;
+  }
+  return tail;
+}
+
+export function filePathIdentity(filePath: string): string {
+  return WINDOWS_PATH.test(filePath)
+    ? path.win32.normalize(filePath).toLowerCase()
+    : filePath;
+}
+
 const NO_FOLLOW_FLAG: number =
   'O_NOFOLLOW' in fsConstants ? fsConstants.O_NOFOLLOW : 0;
 const NON_BLOCK_FLAG: number =
@@ -30,10 +57,6 @@ export type ContainedPathRefusal =
   | 'symbolic-link'
   | 'not-a-file';
 
-/**
- * A refused contained-path access. The message carries only the reason code,
- * never the path or a link target, so callers can log it safely.
- */
 export class ContainedPathRefusedError extends Error {
   readonly reason: ContainedPathRefusal;
 
@@ -44,13 +67,6 @@ export class ContainedPathRefusedError extends Error {
   }
 }
 
-/**
- * Resolves `candidate` inside `root` without following a symbolic link (or a
- * Windows junction, which `lstat` reports as one) anywhere from `root` down to
- * the candidate itself, then confirms the real paths agree. A missing root or
- * component rejects with its ENOENT error so callers keep their not-found
- * handling.
- */
 export async function resolveContainedRealPath(
   root: string,
   candidate: string,
@@ -72,20 +88,12 @@ export async function resolveContainedRealPath(
       throw new ContainedPathRefusedError('symbolic-link');
     }
   }
-  // Real path against real path only, so case folding and junction or drive
-  // aliasing resolve the same way on both sides.
   if (!isPathInside(await realpath(resolvedRoot), await realpath(current))) {
     throw new ContainedPathRefusedError('outside-root');
   }
   return resolvedCandidate;
 }
 
-/**
- * Resolves `candidate` inside `root` by real path alone: a link anywhere
- * below the root is followed, and the candidate passes only when its real
- * path is the root's or inside it. Returns the candidate as given, not its
- * target. A missing root or candidate rejects with its ENOENT error.
- */
 export async function resolveRealPathInside(
   root: string,
   candidate: string,
@@ -100,7 +108,26 @@ export async function resolveRealPathInside(
   return resolvedCandidate;
 }
 
-/** Inside or equal, where an entry whose name starts with `..` is inside. */
+export function isMissingPathError(error: unknown): boolean {
+  return isErrnoException(error) && error.code === 'ENOENT';
+}
+
+export async function realPathOrMissing(file: string): Promise<string> {
+  try {
+    return await realpath(file);
+  } catch (error) {
+    const folder = path.dirname(file);
+    if (!isMissingPathError(error) || folder === file) throw error;
+    if (path.basename(file) === '..') throw error;
+    const entry = await lstat(file).catch((reason: unknown) => {
+      if (isMissingPathError(reason)) return null;
+      throw reason;
+    });
+    if (entry !== null) throw error;
+    return path.join(await realPathOrMissing(folder), path.basename(file));
+  }
+}
+
 function isEntryInside(parentDir: string, childPath: string): boolean {
   const relative = path.relative(parentDir, childPath);
   return (
@@ -111,24 +138,36 @@ function isEntryInside(parentDir: string, childPath: string): boolean {
   );
 }
 
-/**
- * Opens a regular file inside `root` through {@link resolveContainedRealPath}.
- * The open refuses a final symbolic link where the platform supports it.
- * Containment is then checked again with the file held open: the walk must
- * still pass, and the file it reaches must be the one opened. A parent swapped
- * for a link before the open sends the open outside the root, so the held file
- * no longer matches the file inside it.
- */
+const REPLACED_FILE_OPEN_ATTEMPTS = 5;
+
 export async function withContainedFile<T>(
   root: string,
   candidate: string,
   read: (handle: FileHandle) => Promise<T>,
 ): Promise<T> {
+  for (let attempt = 1; ; attempt += 1) {
+    const handle = await openContainedFile(root, candidate);
+    if (handle === 'replaced') {
+      if (attempt < REPLACED_FILE_OPEN_ATTEMPTS) continue;
+      throw new ContainedPathRefusedError('symbolic-link');
+    }
+    try {
+      return await read(handle);
+    } finally {
+      await handle.close();
+    }
+  }
+}
+
+async function openContainedFile(
+  root: string,
+  candidate: string,
+): Promise<FileHandle | 'replaced'> {
   const filePath = await resolveContainedRealPath(root, candidate);
   if (!(await lstat(filePath)).isFile()) {
     throw new ContainedPathRefusedError('not-a-file');
   }
-  let handle;
+  let handle: FileHandle;
   try {
     handle = await open(
       filePath,
@@ -140,17 +179,19 @@ export async function withContainedFile<T>(
     }
     throw error;
   }
+  let accepted = false;
   try {
     const opened = await handle.stat();
     if (!opened.isFile()) throw new ContainedPathRefusedError('not-a-file');
     await resolveContainedRealPath(root, filePath);
     const reached = await lstat(filePath);
     if (opened.dev !== reached.dev || opened.ino !== reached.ino) {
-      throw new ContainedPathRefusedError('symbolic-link');
+      return 'replaced';
     }
-    return await read(handle);
+    accepted = true;
+    return handle;
   } finally {
-    await handle.close();
+    if (!accepted) await handle.close();
   }
 }
 

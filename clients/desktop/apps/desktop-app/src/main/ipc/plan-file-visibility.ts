@@ -12,15 +12,8 @@ import {
   type PlanFileRef,
 } from '../lib/plan-file-sync';
 
-/**
- * Live visibility leases per sending renderer, keyed by `planFileKey(ref)` +
- * `consumerId`. Mirrors the code-review sender-lease pattern
- * (`ipc/code-review.ts`).
- */
 const visibilityLeases = new WeakMap<WebContents, Map<string, () => void>>();
 
-/** The lease bookkeeping map for `sender`, wiring its bulk-release triggers
- * the first time this sender is seen. */
 function leaseMapFor(sender: WebContents): Map<string, () => void> {
   const existing = visibilityLeases.get(sender);
   if (existing) {
@@ -34,9 +27,6 @@ function leaseMapFor(sender: WebContents): Map<string, () => void> {
   };
   sender.once('destroyed', release);
   sender.on('render-process-gone', release);
-  // A same-document navigation (hash/history change) keeps the same views
-  // mounted; only a main-frame cross-document navigation (reload, address
-  // change) tears down every React tree that could hold a lease.
   sender.on('did-start-navigation', (details) => {
     if (details.isMainFrame && !details.isSameDocument) {
       release();
@@ -45,17 +35,6 @@ function leaseMapFor(sender: WebContents): Map<string, () => void> {
   return leases;
 }
 
-/**
- * Registers the `tracked-plans:file-visibility` handler that lets a plan
- * document/diagram view (or the plan-explore takeover) tell
- * the daemon it is on screen. The daemon schedules file checks and decides
- * whether the sampled working copy can become a revision.
- * Leases are tracked per sending `WebContents` and released in bulk when that
- * renderer is destroyed, its process is gone, or its main frame navigates to
- * a new document — see {@link leaseMapFor}. Ignored for scopes without
- * tracked-plan storage (Cowork, assistant/app-managed sentinels, the
- * shared-container viewer).
- */
 export function registerPlanFileVisibilityHandlers(): void {
   registerIpcHandler<[TrackedPlanFileVisibilityRequest], void>(
     IPC_CHANNELS.trackedPlansFileVisibility,

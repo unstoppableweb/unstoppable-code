@@ -41,7 +41,6 @@ import {
   relocationWorkingPath,
 } from './working-root';
 
-/** Worker-host Git execution; the offline core never launches a process. */
 export type RelocationGit = (
   cwd: string,
   args: readonly string[],
@@ -51,7 +50,6 @@ export interface RelocationGitCheckout {
   readonly commonDirectory: string;
   readonly head: string;
   readonly branch: string;
-  /** sha256:<UTF-8 byte length>:<digest>; legacy journals contain porcelain text. */
   readonly status: string;
 }
 export interface RelocationBacklink {
@@ -60,7 +58,6 @@ export interface RelocationBacklink {
 }
 export interface RelocationGitPlan {
   readonly checkouts: readonly RelocationGitCheckout[];
-  /** Individual-file preimages for B's journal or optional backups; never whole trees. */
   readonly backlinks: readonly RelocationBacklink[];
 }
 
@@ -101,7 +98,6 @@ async function observe(
   const branch = entry?.includes('detached')
     ? 'HEAD'
     : entry?.find((field) => field.startsWith('branch '))?.slice(7);
-  // The listing represents unborn HEAD with a zero OID; rev-parse HEAD refuses it.
   if (!head || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(head) || !branch)
     throw new RelocationRefusedError('unreadable-git-checkout', path);
   return {
@@ -129,7 +125,6 @@ async function observe(
   };
 }
 
-/** A missing prunable entry has no checkout or backlink to relocate. */
 export async function isMissingPrunableGitWorktree(
   fields: readonly string[],
   reported?: Set<string>,
@@ -162,7 +157,6 @@ export async function isMissingPrunableGitWorktree(
   }
 }
 
-/** Run before copying, under B's cold-maintenance proof. No file is changed. */
 export async function prepareRelocationGit(
   git: RelocationGit,
   paths: readonly string[],
@@ -259,7 +253,6 @@ export async function prepareRelocationGit(
       }
     }
   }
-  // Every linked checkout must be inventoried, including ones outside the root.
   for (const common of new Set(checkouts.map((row) => row.commonDirectory))) {
     const checkout = checkouts.find((row) => row.commonDirectory === common);
     if (!checkout)
@@ -310,17 +303,13 @@ export async function prepareRelocationGit(
   };
 }
 
-/** A failed write leaves a complete preimage; a failed publish is safe to resume. */
 async function replaceBacklink(image: RelocationBacklink): Promise<void> {
   const temp = join(
     dirname(image.path),
     `.${basename(image.path)}.relocation-${randomUUID()}.tmp`,
   );
-  // CopyFile preserves Windows attributes (notably Git's hidden .git files).
-  // CREATE_ALWAYS cannot overwrite hidden files; update only the private temp.
   const windows = sep === '\\';
   const mode = (await lstat(image.path)).mode & 0o777;
-  // Establish ownership without yielding: even a lost open completion must clean up.
   if (windows) copyFileSync(image.path, temp, constants.COPYFILE_EXCL);
   const fd = windows ? undefined : openSync(temp, 'wx', 0o600);
   try {
@@ -330,7 +319,6 @@ async function replaceBacklink(image: RelocationBacklink): Promise<void> {
         : fstatSync(fd, { bigint: true });
     const cleanupOnExit = (): void => {
       const current = lstatSync(temp, { bigint: true, throwIfNoEntry: false });
-      // A completed rename may have lost its callback; the path could be reused.
       if (current?.dev === identity.dev && current.ino === identity.ino)
         rmSync(temp, { force: true });
     };
@@ -349,7 +337,6 @@ async function replaceBacklink(image: RelocationBacklink): Promise<void> {
           await handle.close();
         }
       } else {
-        // Keep the exclusive descriptor: a writable parent permits path substitution.
         await promisify(writeFile)(fd, image.contents);
         await promisify(fchmod)(fd, mode);
         await promisify(fsync)(fd);
@@ -370,7 +357,6 @@ async function replaceBacklink(image: RelocationBacklink): Promise<void> {
   }
 }
 
-/** Repair only inventoried backlink files; Git repair would persist staging paths. */
 export async function repairRelocationGit(
   transition: RelocationTransition,
   plan: RelocationGitPlan,
@@ -408,11 +394,9 @@ export async function repairRelocationGit(
   }
 }
 
-/** Frozen final-path postimages, shared by repair and read-only verification. */
 export async function projectRelocationBacklinks(
   transition: RelocationTransition,
   plan: RelocationGitPlan,
-  /** Recovery projects frozen images even when a checkout/admin target was pruned. */
   allowMissingTargets = false,
 ): Promise<readonly RelocationBacklink[]> {
   const expected: RelocationBacklink[] = [];
@@ -457,7 +441,6 @@ export async function projectRelocationBacklinks(
   return expected;
 }
 
-/** No optional index writes: the trusted worker's Git port disables optional locks. */
 export async function qualifyRelocationGit(
   git: RelocationGit,
   transition: RelocationTransition,
@@ -469,7 +452,6 @@ export async function qualifyRelocationGit(
 ): Promise<void> {
   const expected = plan.checkouts.map((row) => ({
     ...row,
-    // Normalize only for comparison: rewriting old plans breaks sidecar fingerprints.
     status: /^sha256:\d+:[a-f0-9]{64}$/.test(row.status)
       ? row.status
       : statusEvidence(row.status),
@@ -502,13 +484,11 @@ async function present(path: string): Promise<boolean> {
 }
 
 function resolveGitBacklink(parent: string, text: string): string {
-  // Drive-relative and device namespace names are not Git-owned path evidence.
   if (sep === '\\' && (/^[A-Za-z]:(?![\\/])/.test(text) || /^[\\/]/.test(text)))
     throw new RelocationRefusedError('noncanonical-git-backlink', parent);
   return resolve(parent, text);
 }
 
-/** Git accepts an absolute cross-drive target when relative() cannot express it. */
 export function gitBacklinkText(
   parent: string,
   target: string,
@@ -524,7 +504,6 @@ async function canonicalGitPath(
   allowMissing = false,
 ): Promise<string> {
   if (sep === '\\') {
-    // Git's separators, case and 8.3 names are spellings, not link evidence.
     if (
       path.includes('\0') ||
       !/^(?:[A-Za-z]:[\\/]|[\\/]{2}(?![?.][\\/])[^\\/]+[\\/]+[^\\/])/.test(path)

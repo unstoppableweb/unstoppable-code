@@ -116,6 +116,7 @@ export function approvePlanForPipelineRun(request: {
     planId: request.planId,
     reviewStatus: 'approved',
     approvedAt: request.approvedAt,
+    dismissedAt: null,
     linkedExecutionId: request.executionId,
     ...(request.chatId !== undefined ? { chatId: request.chatId } : {}),
     ...(request.initiationSource !== undefined

@@ -7,10 +7,6 @@ import {
   matchesCheckedFolderStats,
 } from './store-root';
 
-/**
- * Opens the checked folder, not a configured alias, for the host's flush port.
- * The port owns sync and close, and must report failure from either.
- */
 export async function openCheckedFolderForFlush(
   folder: CheckedFolder,
   flags: 'r' | 'r+',

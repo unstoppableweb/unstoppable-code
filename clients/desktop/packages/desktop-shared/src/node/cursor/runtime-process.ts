@@ -8,13 +8,11 @@ import type {
 import { terminateProcessTree } from './process-tree';
 import type { CursorLaunch } from './runtime-launch';
 
-/** How a Cursor caller starts its children (CAN-4118). */
 export interface CursorProviderProcess {
   readonly spawner: ProviderProcessSpawner;
   readonly owner: ProviderProcessOwner;
 }
 
-/** Bounded Cursor setup command; cancellation always drains its owned process group. */
 export function runCursorRuntimeCommand(
   launch: CursorLaunch,
   args: string[],
@@ -29,18 +27,11 @@ export function runCursorRuntimeCommand(
       [...launch.prefix, '--disable-auto-update', ...args],
       {
         env,
-        // Windows has no process groups; its tree is reclaimed with
-        // taskkill /T, and detaching there would only risk a console window.
         detached: process.platform !== 'win32',
-        // Electron main is a GUI process on Windows, so spawning the
-        // console-subsystem node.exe would flash a console window.
         windowsHide: true,
         stdio: ['ignore', 'pipe', 'pipe'],
       },
     );
-    // Retain only a bounded tail of stdout. `login` may print status text for
-    // minutes while it waits on the browser, and every reader (the sign-in URL
-    // matcher, the version and status parsers) only needs recent output.
     const MAX_RETAINED_BYTES = 32 * 1024;
     const chunks: Buffer[] = [];
     let retainedBytes = 0;
@@ -61,8 +52,6 @@ export function runCursorRuntimeCommand(
     signal.addEventListener('abort', abort, { once: true });
     child.once('error', (error) => {
       failure = error;
-      // A failed spawn has no pid and may never emit 'close'; settle here so
-      // callers (including quit-time shutdown) are not left pending.
       if (!child.pid) finish(null);
     });
     child.stdout.on('data', (data: Buffer) => {
@@ -90,10 +79,8 @@ export function runCursorRuntimeCommand(
         stop();
       }
     });
-    // Drain stderr but never log credential/login output.
     child.stderr.resume();
     let settled = false;
-    // Hoisted so the spawn 'error' handler above never depends on ordering.
     function finish(code: number | null): void {
       if (settled) return;
       settled = true;
@@ -111,7 +98,6 @@ export function runCursorRuntimeCommand(
   });
 }
 
-/** Drain an owned detached group, even if its parent exits before its children. */
 export async function stopCursorProcessGroup(
   pid: number | undefined,
   closed: Promise<void> | undefined,
@@ -130,18 +116,14 @@ export async function stopCursorProcessGroup(
     ]);
   } finally {
     if (timer) clearTimeout(timer);
-    // Parent closure does not imply group closure: terminate surviving tools
-    // before reporting the turn idle or removing its private hook directory.
     signalGroup('SIGKILL');
   }
   await closed;
 }
 
-/** Where a desktop user reinstalls the pinned runtime. */
 export const DESKTOP_CURSOR_REINSTALL_GUIDANCE =
   'Reconnect Cursor in Settings to reinstall the pinned runtime.';
 
-/** Safe probe metadata. Never includes the environment, paths or CLI output. */
 export interface CursorVersionProbeDiagnostic {
   outcome:
     | 'verified'
@@ -160,12 +142,6 @@ export interface CursorVersionProbeDiagnostic {
   errorCode?: string;
 }
 
-/**
- * Refuse any runtime whose `--version` is not the pinned string.
- *
- * `recovery` says where the caller's user fixes it: desktop Settings for the
- * app, the desktop app itself for the CLI, which reuses that installation.
- */
 export async function verifyCursorRuntimeVersion(
   providerProcess: CursorProviderProcess,
   launch: CursorLaunch,
@@ -175,8 +151,6 @@ export async function verifyCursorRuntimeVersion(
   recovery: string = DESKTOP_CURSOR_REINSTALL_GUIDANCE,
   onDiagnostic?: (diagnostic: CursorVersionProbeDiagnostic) => void,
 ): Promise<void> {
-  // A cold CLI launch may exceed ten seconds during worktree setup. Retry only
-  // the read-only version probe, after its process closes, with more time.
   for (let index = 0; index < 2; index++) {
     const timeoutMs = index === 0 ? 10_000 : 30_000;
     const startedAt = Date.now();
@@ -205,8 +179,6 @@ export async function verifyCursorRuntimeVersion(
           errorCode,
         });
       };
-      // Function declarations allow the pre-spawn cancellation path to settle
-      // without registering an abort listener or starting any process.
       function abort(): void {
         failure = 'cancelled';
         void child.stop({ graceMs: 0 });
@@ -265,9 +237,7 @@ export async function verifyCursorRuntimeVersion(
     if (probe.outcome !== 'verified' || index > 0) {
       try {
         onDiagnostic?.(probe);
-      } catch {
-        // Diagnostics must not change verification or cancellation behavior.
-      }
+      } catch {}
     }
     if (signal.aborted || probe.outcome === 'cancelled')
       throw new Error('Cursor version check cancelled.');

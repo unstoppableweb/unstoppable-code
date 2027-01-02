@@ -52,13 +52,9 @@ import {
 } from './resolve';
 
 export interface GitReadTiming {
-  /** Window for held pipes to close after the root exits. */
   readonly drainMs: number;
-  /** Time kept before the request deadline to stop, reap and drain. */
   readonly cleanupReserveMs: number;
-  /** Graceful stops escalate to a forced group kill after this delay. */
   readonly escalateMs: number;
-  /** One deadline across every `check-ignore` chunk (desktop git.ts:84). */
   readonly requestDeadlineMs: number;
 }
 
@@ -69,42 +65,21 @@ const DEFAULT_TIMING: GitReadTiming = {
   requestDeadlineMs: 30_000,
 };
 const CHECK_IGNORE_CHUNK_SIZE = 5_000;
-// setTimeout overflows above this; longer waits re-arm.
 const MAX_TIMER_MS = 2 ** 31 - 1;
 
 export interface GitReadRunnerOptions {
   readonly os: PlatformOperatingSystem;
-  /**
-   * The staged CAN-5140 addon that holds Windows repository commands in jobs.
-   * A command its launch does not start runs uncontained through Node spawn.
-   */
   readonly nativePath?: string;
-  /** Host-only custody seam; production always creates native job services. */
   readonly createWindowsProcesses?: (
     onRootTreeEmpty: NonNullable<ExecutionProcessOperations['onRootTreeEmpty']>,
   ) => PlatformExecutionProcessServices;
-  /** Aborting it stops every in-flight request and refuses new ones. */
   readonly hostSignal?: AbortSignal;
-  /** Test seams; production uses NODE_SUPERVISION. */
   readonly operations?: Partial<SupervisionOperations>;
   readonly timing?: Partial<GitReadTiming>;
-  /** Test seam for the bare-init scratch directory. */
   readonly scratch?: Partial<ScratchOperations>;
-  /** Test seam for PATH resolution of a bare command. */
   readonly isExecutable?: ExecutableProbe;
-  /**
-   * Test seam: `executableIdentity` of the file now at `file`, `undefined`
-   * when it cannot be read. Synchronous, so nothing runs between the checks
-   * and the spawn they bracket.
-   */
   readonly imageIdentity?: (file: string) => string | undefined;
-  /** A failed scratch removal; it never replaces the request's result. */
   readonly onScratchCleanupFailure?: (error: unknown) => void;
-  /**
-   * A group kill still running when its request settled
-   * (`cleanup_unconfirmed`), and its failure after that (`failed`). Neither
-   * changes the settled request.
-   */
   readonly onKillCleanup?: (outcome: 'failed' | 'cleanup_unconfirmed') => void;
 }
 
@@ -119,10 +94,8 @@ const NODE_SCRATCH: ScratchOperations = {
 };
 
 export interface GitReadRequest {
-  /** Every command runs in an explicit directory. */
   readonly cwd: string;
   readonly environment: GitReadEnvironment;
-  /** Monotonic `performance.now()` time by which the request settles. */
   readonly deadlineAt: number;
   readonly signal?: AbortSignal;
 }
@@ -134,7 +107,6 @@ export interface GitReadOutput {
   readonly stdoutBytes?: Uint8Array;
   readonly stdoutTruncated?: boolean;
   readonly stderr: string;
-  /** `abandoned`: a group member still held a pipe after the drain window. */
   readonly pipes: 'closed' | 'abandoned';
 }
 
@@ -142,52 +114,30 @@ export interface GitCheckIgnoreSelection {
   readonly cwd: string;
   readonly paths: readonly string[];
   readonly environment: GitReadEnvironment;
-  /** Monotonic; set before the first selection and shared by every chunk. */
   readonly deadlineAt: number;
   readonly signal: AbortSignal;
-  /**
-   * The executable for chunk `chunk` (0-based), awaited before that chunk
-   * runs. While it is awaited, a request or host abort, or the cleanup
-   * reserve, aborts its signal and rejects the request. A bare path carries
-   * no version, so its Win32 plan gets no fsmonitor discharge.
-   */
   readonly executableForChunk: (
     chunk: number,
     signal: AbortSignal,
     deadlineAt: number,
   ) => Promise<string | SelectedGit>;
-  /**
-   * Chunk `chunk`'s `check-ignore` process started with `started`, its
-   * selected executable and version. Not called when the chunk is aborted,
-   * fails planning or fails to spawn before then. A throw is ignored.
-   */
   readonly onChunkStarted?: (chunk: number, started: SelectedGit) => void;
 }
 
 export interface GitIgnoredListingSelection {
   readonly cwd: string;
   readonly environment: GitReadEnvironment;
-  /** Monotonic; set before the selection and shared with the listing. */
   readonly deadlineAt: number;
   readonly signal: AbortSignal;
-  /**
-   * The executable, awaited before the listing runs, under the same abort
-   * and cleanup-reserve rules as a `check-ignore` chunk's selection.
-   */
   readonly selectExecutable: (
     signal: AbortSignal,
     deadlineAt: number,
   ) => Promise<string | SelectedGit>;
-  /** The listing's process started with `started`. A throw is ignored. */
   readonly onStarted?: (started: SelectedGit) => void;
 }
 
 export interface GitReadRunner {
   run(command: GitReadCommand, request: GitReadRequest): Promise<GitReadOutput>;
-  /**
-   * Desktop `checkIgnoredPaths`: sequential 5,000-path chunks; exit 1 is an
-   * empty chunk; any other failure rejects and discards earlier chunks.
-   */
   checkIgnoredPathsWith(
     executable: string | SelectedGit,
     cwd: string,
@@ -195,22 +145,12 @@ export interface GitReadRunner {
     environment: GitReadEnvironment,
     signal?: AbortSignal,
   ): Promise<Set<string>>;
-  /** `checkIgnoredPathsWith`, selecting the executable before each chunk. */
   checkIgnoredPathsSelected(
     request: GitCheckIgnoreSelection,
   ): Promise<Set<string>>;
-  /**
-   * Desktop `listIgnoredPathEntries`: one `ls-files` listing; any exit but
-   * 0 rejects, as desktop's execFile did.
-   */
   listIgnoredPathsSelected(
     request: GitIgnoredListingSelection,
   ): Promise<string[]>;
-  /**
-   * `idle` once no request is in flight and no owned root (until its 'close'),
-   * continuing kill or scratch creation or removal remains; `pending` if
-   * `signal` aborts first.
-   */
   whenIdle(signal: AbortSignal): Promise<'idle' | 'pending'>;
 }
 
@@ -224,7 +164,6 @@ type Waited<T> =
   | { readonly aborted: unknown }
   | { readonly expired: true };
 
-/** Runs `run` at monotonic time `at`; returns a cancel function. */
 function timerAt(at: number, run: () => void): () => void {
   let timer: ReturnType<typeof setTimeout> | undefined;
   const arm = (): void => {
@@ -238,7 +177,6 @@ function timerAt(at: number, run: () => void): () => void {
   return () => clearTimeout(timer);
 }
 
-/** Counts outstanding work; `whenIdle` waits for none to remain. */
 function createActivity(): {
   begin(): () => void;
   track<T>(work: Promise<T>): Promise<T>;
@@ -279,7 +217,6 @@ function createActivity(): {
   return { begin, track, whenIdle };
 }
 
-/** Desktop's execFile `maxBuffer`: bytes of the UTF-8-decoded chunks, per stream. */
 class StreamCapture {
   private readonly decoder = new StringDecoder('utf8');
   private readonly chunks: string[] = [];
@@ -288,7 +225,6 @@ class StreamCapture {
 
   constructor(private readonly limit: number) {}
 
-  /** Returns true when this chunk first crosses the limit. */
   write(chunk: Buffer): boolean {
     return this.add(this.decoder.write(chunk));
   }
@@ -310,7 +246,6 @@ class StreamCapture {
   }
 }
 
-/** Raw byte capture for binary blob reads, with optional clean prefix cap. */
 class BinaryCapture {
   private readonly chunks: Buffer[] = [];
   private total = 0;
@@ -322,7 +257,6 @@ class BinaryCapture {
     private readonly truncateOnLimit: boolean,
   ) {}
 
-  /** Returns true when this chunk first crosses `limit`. */
   write(chunk: Buffer): boolean {
     if (this.overflowed || this.truncated || chunk.byteLength === 0)
       return false;
@@ -353,10 +287,6 @@ class BinaryCapture {
   }
 }
 
-/**
- * Planning validates `executable`; anything but a string version or identity
- * is none.
- */
 function versioned(selected: string | SelectedGit): SelectedGit {
   if (typeof selected !== 'object' || selected === null)
     return { executable: selected, version: undefined };
@@ -376,10 +306,6 @@ function nodeImageIdentity(file: string): string | undefined {
   }
 }
 
-/**
- * taskkill's SystemRoot comes from the child's environment, never ambient
- * state, and is the variant the child sees.
- */
 export function supervisionFor(
   environment: GitReadEnvironment,
   overrides?: Partial<SupervisionOperations>,
@@ -405,7 +331,6 @@ export function createGitReadRunner(
     lifetime: 'owned',
   });
   const activity = createActivity();
-  // The addon owns native instances until host exit; reuse its lazy load across reads.
   const windowsLauncher =
     os === 'win32' && options.nativePath !== undefined
       ? createJobLauncher({ os, nativePath: options.nativePath })
@@ -414,9 +339,7 @@ export function createGitReadRunner(
   function reportKill(outcome: 'failed' | 'cleanup_unconfirmed'): void {
     try {
       options.onKillCleanup?.(outcome);
-    } catch {
-      // A failing reporter must not change the request or surface as unhandled.
-    }
+    } catch {}
   }
 
   function signalsOf(request: GitReadRequest): AbortSignal[] {
@@ -425,10 +348,6 @@ export function createGitReadRunner(
     );
   }
 
-  /**
-   * Settles once; abort reasons are arbitrary values, so failures resolve
-   * too. `identity`: the check-ignore image its version was parsed from.
-   */
   function execute(
     kind: GitReadCommand['kind'],
     plan: GitReadPlan,
@@ -449,15 +368,7 @@ export function createGitReadRunner(
         plan.timeoutMs !== undefined && startedAt + plan.timeoutMs <= stopBy;
 
       const closure = os === 'win32' ? observeWindowsClosure('git') : undefined;
-      // A Windows repository read spawns here only when no job holds it.
       if (isRepositoryCommand(kind)) closure?.unsafe();
-      // check-ignore may start an fsmonitor daemon that outlives it (E3)
-      // unless its plan carries the discharge, which planning adds only for
-      // an audited Git for Windows version. That version vouches only for
-      // the file validation stat'ed, so the file's identity must hold on both
-      // sides of the spawn. Node cannot hold the image against replacement:
-      // a swap undone between the two checks stays unseen, as does a swap of
-      // an image the file starts (Git for Windows' cmd\git.exe launcher).
       const discharged =
         closure !== undefined && readsWorkingTree(kind)
           ? dischargesFsmonitor(plan.args) && imageIs(plan.file, identity)
@@ -477,17 +388,12 @@ export function createGitReadRunner(
         return reject(error);
       }
       if (discharged && !imageIs(plan.file, identity)) closure?.unsafe();
-      // Outstanding until 'close', which follows 'exit' or a spawn 'error', so
-      // idle means its edge closed. An unconfirmed root outlives settlement.
       const rootEnded = activity.begin();
-      // Node emits 'spawn' only for a process that started; else 'error'.
       if (onSpawned)
         child.once('spawn', () => {
           try {
             onSpawned();
-          } catch {
-            // A failing observer must not change the request.
-          }
+          } catch {}
         });
       child.once('close', (code, signal) => {
         if (signal !== null || code === null || code === 259) closure?.unsafe();
@@ -510,7 +416,6 @@ export function createGitReadRunner(
       let pipesClosed = false;
       let exit: { code: number | null; signal: string | null } | undefined;
       let spawnError: unknown;
-      // The first failure or abort decides the result; later ones are dropped.
       let cause: { readonly error: unknown } | undefined;
       let aborted = false;
       let killFailure: unknown;
@@ -535,8 +440,6 @@ export function createGitReadRunner(
 
       const finish = (): void => {
         if (settled) return;
-        // Windows taskkill is asynchronous: settle after it, within the
-        // reserve. One still running then continues within the port's bound.
         if (killsInFlight > 0 && !cleanupExpired) {
           finishPending = true;
           return;
@@ -548,11 +451,9 @@ export function createGitReadRunner(
         timers.forEach(clearTimeout);
         const confirmed = exit !== undefined || spawnError !== undefined;
         if (spawnError !== undefined) cause ??= { error: spawnError };
-        // stdin stays open for commands without input, as in desktop.
         child.stdin?.destroy();
         child.stdout?.destroy();
         child.stderr?.destroy();
-        // An unconfirmed root must not keep the host alive.
         if (!confirmed) child.unref();
         const failure = killFailure ?? cause?.error;
         const truncatedStdout = binaryStdout?.truncated === true;
@@ -569,9 +470,6 @@ export function createGitReadRunner(
           stderr: stderr.text(),
           pipes: pipesClosed ? 'closed' : 'abandoned',
         });
-        // A confirmed root closes once its pipes are destroyed. Settling at
-        // 'close' keeps the runner idle at settlement with every edge closed;
-        // an abort until then still rejects a success.
         const deliver = (): void => {
           listeners.forEach(([signal, listener]) =>
             signal.removeEventListener('abort', listener),
@@ -580,7 +478,6 @@ export function createGitReadRunner(
             reject(
               new GitReadError('cleanup_unconfirmed', {
                 failure,
-                // The expiry outlives a kill failure (CAN-9912).
                 expired: gitReadExpiryOf(cause?.error),
               }),
             );
@@ -591,8 +488,6 @@ export function createGitReadRunner(
         else child.once('close', deliver);
       };
 
-      // Only from a timer or setImmediate turn: never an exit/close listener
-      // or a continuation of one, where a reaped root still reads as live.
       const signalGroup = (mode: 'graceful' | 'force'): void => {
         if (settled || child.exitCode !== null || child.signalCode !== null)
           return;
@@ -601,7 +496,6 @@ export function createGitReadRunner(
         closure?.unsafe();
         killsInFlight += 1;
         const killEnded = activity.begin();
-        // No signal: an aborted one would end taskkill and leave the tree.
         killProcessTree(os, { pid, mode }, ops)
           .catch((error: unknown) => {
             if (!settled) killFailure ??= error;
@@ -623,7 +517,6 @@ export function createGitReadRunner(
           request.deadlineAt,
         );
         setImmediate(() => signalGroup(plan.killMode));
-        // taskkill always forces on Windows.
         if (plan.killMode === 'graceful' && os !== 'win32')
           after(performance.now() + timing.escalateMs, () =>
             signalGroup('force'),
@@ -667,27 +560,21 @@ export function createGitReadRunner(
         };
         stream?.on('data', (chunk: Buffer) => overflow(sink.write(chunk)));
         stream?.on('end', () => overflow(sink.end()));
-        // Destroyed or failed pipes end the capture; exit decides the result.
         stream?.on('error', () => undefined);
       };
       capture(child.stdout, stdoutSink, 'stdout');
       capture(child.stderr, stderr, 'stderr');
 
-      // A stdin failure before the pipes close wins and settles promptly, as
-      // desktop's EPIPE does; a root still reading nothing is stopped.
       child.stdin?.on('error', (error) => {
         if (pipesClosed || settled) return;
         fail(error);
         stop();
       });
-      // An empty write to a root that already closed stdin fails with EPIPE
-      // though nothing was lost, so empty input only ends the stream.
       if (plan.input?.byteLength) child.stdin?.end(plan.input);
       else if (plan.input) child.stdin?.end();
 
       child.on('error', (error) => {
         if (child.pid !== undefined) return;
-        // A discarded probe stays unsafe: its spawn-failure close is negative.
         closure?.unsafe();
         spawnError = error;
         finish();
@@ -695,7 +582,6 @@ export function createGitReadRunner(
       child.once('exit', (code, signal) => {
         exit = { code, signal };
         if (aborted) return finish();
-        // Group members left running after a normal exit stay alone.
         const drainEnd = Math.min(
           performance.now() + timing.drainMs,
           stopping ? cleanupEnd : request.deadlineAt,
@@ -707,7 +593,6 @@ export function createGitReadRunner(
         if (exit !== undefined) finish();
       });
 
-      // Once the root has exited, only the drain window remains.
       const expire = (code: 'timeout' | 'deadline_exceeded'): void => {
         if (exit !== undefined) return;
         fail(new GitReadError(code));
@@ -730,10 +615,6 @@ export function createGitReadRunner(
     return validateEnvironment(request.environment);
   }
 
-  /**
-   * Resolves a bare command through the supplied PATH by the request's stop
-   * time, unless aborted. Nothing has started, so nothing needs cleanup.
-   */
   async function resolved(
     plan: GitReadPlan,
     request: GitReadRequest,
@@ -744,8 +625,6 @@ export function createGitReadRunner(
     const stopBy = request.deadlineAt - timing.cleanupReserveMs;
     if (stopBy <= performance.now())
       throw new GitReadError('deadline_exceeded');
-    // A PATH stat (notably where.exe on a UNC share) cannot be cancelled.
-    // Charge the raw lookup through settlement, even if waitWithin wins.
     const lookup = trackSelection(
       resolveBareCommand(
         os,
@@ -773,12 +652,6 @@ export function createGitReadRunner(
     return settlement.output;
   }
 
-  /**
-   * Repository helpers stay in an uncommitted, no-breakaway Windows job. A
-   * launch that does not start the command (no addon, or a job, pipe or
-   * process creation failure) runs it uncontained, as desktop's execFile did,
-   * rather than refusing the read; its closure evidence is then unsafe.
-   */
   async function executeWindowsRepository(
     kind: GitReadCommand['kind'],
     plan: GitReadPlan,
@@ -790,7 +663,6 @@ export function createGitReadRunner(
     const startedAt = performance.now();
     const stopBy = request.deadlineAt - timing.cleanupReserveMs;
     if (stopBy <= startedAt) throw new GitReadError('deadline_exceeded');
-    // POSIX registers the request timer first, so it wins an exact tie.
     const probeLimited =
       plan.timeoutMs !== undefined && startedAt + plan.timeoutMs < stopBy;
     const closure = observeWindowsClosure('git');
@@ -800,7 +672,6 @@ export function createGitReadRunner(
       recordExit = resolve;
     });
     const observe = (empty: boolean, exit: ExecutionProcessRootExit): void => {
-      // Even successful later cleanup cannot upgrade a surviving helper's evidence.
       if (!empty) closure?.unsafe();
       recordExit(exit);
     };
@@ -869,7 +740,6 @@ export function createGitReadRunner(
                 capture(child.stderr, stderr, 'stderr'),
               ]).then(() => undefined),
             );
-            // The execution outcome itself waits for credited output, not just exit.
             const completed = child.outcome.then(
               (outcome): ExecutionProcessRootExit => {
                 if (outcome.kind === 'lost' || outcome.output !== 'complete') {
@@ -894,8 +764,6 @@ export function createGitReadRunner(
               closure?.unsafe();
             return { outcome, captured };
           },
-          // Every typed start failure, a refused request shape included,
-          // precedes the child's resume: nothing ran.
           (error: unknown): NotStarted => {
             if (error instanceof ExecutionProcessError)
               return { notStarted: error };
@@ -930,7 +798,6 @@ export function createGitReadRunner(
           }),
         };
       } else {
-        // Like POSIX, exit ends the command cap; only the drain window remains.
         const drained = await waitWithin(
           root.captured,
           Math.min(performance.now() + timing.drainMs, request.deadlineAt),
@@ -980,7 +847,6 @@ export function createGitReadRunner(
       signal.addEventListener('abort', listener, { once: true });
       if (signal.aborted) listener();
     });
-    // Always stop, including after root exit: closed pipes are not tree closure.
     const cleanup = activity.track(
       processes.shutdown().then(
         () => {
@@ -989,7 +855,6 @@ export function createGitReadRunner(
         },
         (error: unknown) => {
           closure?.unsafe();
-          // Failed proof latches non-idle; only host exit can discharge lost custody.
           reportKill('failed');
           throw error;
         },
@@ -1012,39 +877,30 @@ export function createGitReadRunner(
       const { value } = result;
       if ('notStarted' in value) {
         if (cleanupAbort) throw cleanupAbort.reason;
-        // CAN-9912: nothing ran; a contained-only read is refused, never run
-        // outside the job.
         if (containedOnly) throw new GitReadError('unsupported_command');
-        // Unconfirmed launch records keep the runner non-idle; the read still runs.
         return outputOf(
           execute(
             kind,
-            // NUL stdin, as in the job: end the pipe at once.
             { ...plan, input: plan.input ?? new Uint8Array() },
             request,
           ),
         );
       }
-      // An abort during cleanup still rejects a success, as on POSIX.
       if (cleanupAbort)
         throw confirmed
           ? cleanupAbort.reason
           : new GitReadError('cleanup_unconfirmed', {
               failure: 'error' in cleaned ? cleaned.error : cleanupAbort.reason,
             });
-      // Git's own result stands (q-28); unconfirmed custody stays non-idle,
-      // is reported above, and leaves the closure evidence unsafe.
       return value;
     }
     if (!confirmed)
       throw new GitReadError('cleanup_unconfirmed', {
         failure: 'error' in cleaned ? cleaned.error : failure,
-        // The expiry outlives a failed shutdown (CAN-9912).
         expired: 'expired' in result ? gitReadExpiryOf(failure) : undefined,
       });
     if ('aborted' in result) throw result.aborted;
     if ('expired' in result) throw failure;
-    // Failures after the start; a start failure ran uncontained above.
     if (result.error instanceof ExecutionProcessError) {
       switch (result.error.code) {
         case 'invalid_argument':
@@ -1060,7 +916,6 @@ export function createGitReadRunner(
     throw result.error;
   }
 
-  /** `work`'s outcome, the first abort, or expiry at `at`; `work` runs on. */
   function waitWithin<T>(
     work: Promise<T>,
     at: number,
@@ -1095,16 +950,12 @@ export function createGitReadRunner(
     });
   }
 
-  /** Cleanup problems are reported, never thrown: the request's result stands. */
   function reportScratchFailure(error: unknown): void {
     try {
       options.onScratchCleanupFailure?.(error);
-    } catch {
-      // A failing reporter must not surface as an unhandled rejection.
-    }
+    } catch {}
   }
 
-  /** Outstanding until it settles, past the request when its bound ends first. */
   function removeScratch(directory: string): Promise<void> {
     return activity.track(
       Promise.resolve()
@@ -1113,10 +964,6 @@ export function createGitReadRunner(
     );
   }
 
-  /**
-   * Waits for `removal` until `at`, reporting one still pending then as
-   * `cleanup_unconfirmed`. An abort does not cut removal short; it is returned.
-   */
   async function awaitRemoval(
     removal: Promise<void>,
     at: number,
@@ -1129,18 +976,11 @@ export function createGitReadRunner(
     return 'aborted' in first ? first : undefined;
   }
 
-  /**
-   * Desktop parity: the smoke writes, then removes, a scratch directory. Both
-   * run under the request's deadline and abort, and removal never replaces
-   * the result. Creation or removal still pending at its bound continues
-   * after settlement; a late directory is removed when it appears.
-   */
   async function runBareInitSmoke(
     command: Extract<GitReadCommand, { kind: 'git-bare-init-smoke' }>,
     request: GitReadRequest,
   ): Promise<GitReadOutput> {
     const { environment } = request;
-    // Validates and resolves the command before anything is written.
     const { file } = await resolved(
       planGitReadCommand(os, command, environment, command.temporaryRoot),
       request,
@@ -1150,7 +990,6 @@ export function createGitReadRunner(
     const stopBy = request.deadlineAt - timing.cleanupReserveMs;
     if (stopBy <= performance.now())
       throw new GitReadError('deadline_exceeded');
-    // One reserve from the first abort covers the stop and the removal.
     let abortedAt: number | undefined;
     const noteAbort = (): void => {
       abortedAt ??= performance.now();
@@ -1171,7 +1010,6 @@ export function createGitReadRunner(
       const created = await waitWithin(creating, stopBy, signals);
       if ('error' in created) throw created.error;
       if (!('value' in created)) {
-        // A late directory, and its removal, stay outstanding.
         const removal = activity.track(
           creating.then(removeScratch, () => undefined),
         );
@@ -1194,7 +1032,6 @@ export function createGitReadRunner(
           ),
         )
         .catch((error: unknown): Settlement => ({ error }));
-      // As in the drain, an abort before settlement wins over a success.
       const aborted = await awaitRemoval(
         removeScratch(directory),
         cleanupEnd(),
@@ -1210,7 +1047,6 @@ export function createGitReadRunner(
     }
   }
 
-  /** Outstanding from the call until it settles. */
   async function tracked<T>(work: () => Promise<T>): Promise<T> {
     checkClosureContext?.();
     const end = activity.begin();
@@ -1263,11 +1099,6 @@ export function createGitReadRunner(
     return tracked(() => runUntracked(command, request));
   }
 
-  /**
-   * The caller's executable for one chunk or listing, awaited until the stop
-   * time or an abort. The selection's signal then aborts; its late result is
-   * ignored.
-   */
   async function selectExecutable(
     deadlineAt: number,
     choose: (signal: AbortSignal) => Promise<string | SelectedGit>,
@@ -1312,7 +1143,6 @@ export function createGitReadRunner(
     signals.forEach((each) => each.throwIfAborted());
     const ignored = new Set<string>();
     if (paths.length === 0) return ignored;
-    // The whole request is checked before the caller's first selection.
     const environment = validateRequest(request);
     if (os === 'win32') windowsChildEnvironment(environment);
     const { onChunkStarted } = request;
@@ -1371,7 +1201,6 @@ export function createGitReadRunner(
     const { cwd, deadlineAt, signal, onStarted } = request;
     const signals = signalsOf(request);
     signals.forEach((each) => each.throwIfAborted());
-    // The whole request is checked before the caller's selection.
     const environment = validateRequest(request);
     if (os === 'win32') windowsChildEnvironment(environment);
     const selected = versioned(
@@ -1404,7 +1233,6 @@ export function createGitReadRunner(
     return tracked(() => listIgnoredPathsUntracked(request));
   }
 
-  /** One request deadline across every chunk (desktop git.ts:84). */
   function checkIgnoredPathsWith(
     executable: string | SelectedGit,
     cwd: string,

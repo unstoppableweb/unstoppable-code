@@ -23,15 +23,6 @@ import {
 import { readMemorySyncState } from './replica-files';
 import type { MemoryReplicaRegistry } from './replica-registry';
 
-/*
- * The local store's note writes, turned into outbox operations for the
- * replicas the registry knows (design §10.2, §10.3). A note that cannot
- * travel (no ID, no body) stays on this device as a local-only note, so a
- * later snapshot never moves it aside, and so does every edit of a note that
- * already stays here. An edit that would make a synced note one that cannot
- * travel is refused instead: the cloud would keep the note it replaced.
- */
-
 function noteOp(
   change: LocalMemoryNoteChange,
   device: MemoryDeviceRef,
@@ -55,10 +46,6 @@ function noteOp(
     : { op: 'put', note };
 }
 
-/**
- * Whether the note an edit replaces syncs: it can travel and is not kept on
- * this device only. An unreadable sync state counts as syncing.
- */
 async function replacesSyncedNote(
   scopeDir: string,
   change: Extract<LocalMemoryNoteChange, { kind: 'replace' }>,
@@ -76,7 +63,6 @@ async function replacesSyncedNote(
   return !(state?.localOnlyNoteIds.includes(previousId) ?? false);
 }
 
-/** The file a change removes or replaces, as it read it. */
 function retiredFile(
   change: LocalMemoryNoteChange,
 ): MemoryRetiredNoteFile | null {
@@ -164,7 +150,6 @@ export function createMemoryReplicaHooks(
       await settleMemoryLocalChanges(scopeDir, now());
     },
     async dropNoteChange(scopeDir, noteId) {
-      // Also once a sign-out unregistered it: the replica's own binding.
       const binding =
         registry.entryForDir(scopeDir)?.binding ??
         (await readMemorySyncState(scopeDir))?.binding;

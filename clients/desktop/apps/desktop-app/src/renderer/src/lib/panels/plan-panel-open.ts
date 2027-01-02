@@ -1,14 +1,3 @@
-/**
- * Open, split, and reveal plan workspace panels.
- *
- * A plan's document panel (`plan`) is its permanent identity: opening a plan
- * always targets it, revealing it wherever it already lives in the owning
- * worktree's layout family, or placing it through the shared content-panel
- * opener. Splitting creates (or reveals) one `plan-diagram` panel beside the
- * document, and Add Panel can open (or reveal) the diagram alone in a chosen
- * group. Merging needs no code: closing the diagram panel is the merge,
- * because the document derives its split state from the live layout.
- */
 import type {
   ActivitySectionId,
   TrackedPlanData,
@@ -54,25 +43,17 @@ import {
   type PlanPanelKind,
 } from './plan-panel-identity';
 
-/** The worktree that owns a tracked plan. */
 export interface PlanPanelScope {
   readonly projectId: string;
   readonly worktreeId: string;
 }
 
-/**
- * `auto` places an absent document with the open-file placement policy (the
- * origin's content group, else the layout default); a group intent places it
- * in exactly that group (Add Panel), in `layoutKey` (the worktree's main
- * layout when omitted). An open document is revealed either way.
- */
 export type PlanPanelIntent =
   | 'auto'
   | { readonly groupId: string; readonly layoutKey?: string };
 
 export interface OpenPlanPanelOptions {
   readonly intent?: PlanPanelIntent;
-  /** Where an `auto` open started (the owning worktree's active chat). */
   readonly origin?: ContentPanelOrigin;
 }
 
@@ -92,10 +73,6 @@ function isOpened(
   return result.status === 'revealed' || result.status === 'placed';
 }
 
-/**
- * The plan, from the store or fetched on its own. `null` when the scope
- * cannot host plan panels or the plan does not exist.
- */
 async function resolvePlan(
   scope: PlanPanelScope,
   planId: string,
@@ -110,7 +87,6 @@ async function resolvePlan(
   }
 }
 
-/** Select a combined plan panel's inner tab (no-op while no view is open). */
 function selectInnerTab(
   scope: PlanPanelScope,
   planId: string,
@@ -141,14 +117,6 @@ function toContentIntent(
     : { kind: 'group', groupId: intent.groupId, layoutKey: intent.layoutKey };
 }
 
-/**
- * Open a tracked plan's document panel in its owning worktree, or reveal it
- * where it already is (never moving it, and never touching a split diagram).
- * A diagram left open after its document was closed stays where it is; the
- * document is recreated per `intent`. The document's Document inner tab is
- * selected. Resolves `unavailable` when the scope cannot host plan panels or
- * the plan does not exist.
- */
 export async function openPlanPanel(
   scope: PlanPanelScope,
   planId: string,
@@ -167,15 +135,6 @@ export async function openPlanPanel(
   return result;
 }
 
-/**
- * Open a tracked plan's diagram panel in one explicit group (Add Panel), in
- * `intent.layoutKey` (the worktree's main layout when omitted). An open
- * diagram panel is revealed where it is instead (never moved or duplicated).
- * A diagram needs no open document: closing the document later leaves the
- * diagram alone. Resolves `unavailable` when the scope cannot host plan
- * panels or the plan does not exist, and `failed` when the group cannot take
- * the panel.
- */
 export async function openPlanDiagramPanel(
   scope: PlanPanelScope,
   planId: string,
@@ -190,17 +149,10 @@ export async function openPlanDiagramPanel(
     planDiagramSeed(plan),
     { intent: toContentIntent(options.intent) },
   );
-  // A split diagram leaves the document on its Document tab (as Split does).
   if (result.status === 'placed') selectInnerTab(scope, planId, 'document');
   return result;
 }
 
-/**
- * Split the diagram off to the right of the document's group, in the same
- * layout (main or auxiliary). Reuses the deterministic panel id when it is
- * free in the family. `null` when the layout refuses the split (a Minimal
- * layout's fixed topology).
- */
 function splitBesideDocument(
   worktreeKey: string,
   document: PanelInstanceLocation,
@@ -228,11 +180,6 @@ function splitBesideDocument(
     : { layoutKey: document.layoutKey, groupId, panelId };
 }
 
-/**
- * Minimal layouts cannot split, so the diagram goes to the other flexible
- * group: the Bottom Drawer for a document in the Side Panel, and the Side
- * Panel for a document in the Bottom Drawer.
- */
 async function placeInOtherMinimalGroup(
   worktreeKey: string,
   document: PanelInstanceLocation,
@@ -248,14 +195,6 @@ async function placeInOtherMinimalGroup(
   });
 }
 
-/**
- * Open the plan's diagram in its own panel beside the document. An existing
- * diagram panel is only revealed (splitting twice never duplicates). Needs
- * an open document panel; the document keeps its identity and shows its
- * Document tab afterwards. Resolves `unavailable` when the scope cannot host
- * plan panels or the plan does not exist, and `failed` when there is no
- * document or no place for the diagram.
- */
 export async function splitPlanDiagram(
   scope: PlanPanelScope,
   planId: string,
@@ -283,7 +222,6 @@ export async function splitPlanDiagram(
   return result;
 }
 
-/** Reveal the plan's split diagram panel. `false` when it is not split. */
 export function revealPlanDiagram(
   scope: PlanPanelScope,
   planId: string,
@@ -294,11 +232,6 @@ export function revealPlanDiagram(
   return true;
 }
 
-/**
- * Show a diagram node for a plan (a comment's diagram jump): reveal the split
- * diagram panel, or switch the combined panel to its Diagram tab, then ask
- * the diagram to reveal the node.
- */
 export function revealPlanDiagramNode(
   scope: PlanPanelScope,
   planId: string,
@@ -317,11 +250,6 @@ export function revealPlanDiagramNode(
     );
 }
 
-/**
- * The placement origin for an `auto` plan open: the owning worktree's active
- * chat tab, as file opens use. `undefined` when its active tab is a file tab
- * or its chats are not loaded.
- */
 export function planPanelOriginForWorktree(
   worktreeKey: string,
 ): ContentPanelOrigin | undefined {
@@ -331,8 +259,6 @@ export function planPanelOriginForWorktree(
   if (active !== undefined && active.kind !== 'file') {
     return { chatTabId: active.id };
   }
-  // Opening a file (for example from a chat mention) makes its tab the active
-  // one; the plan still belongs beside the chat the user was working in.
   const lastChat = worktree.tabs.find(
     (tab) =>
       tab.id === worktree.lastActiveEditableChatId && tab.kind !== 'file',
@@ -340,15 +266,8 @@ export function planPanelOriginForWorktree(
   return lastChat === undefined ? undefined : { chatTabId: lastChat.id };
 }
 
-/**
- * How long a chat reveal waits for the chat/panel bridge to place the chat's
- * panel. The bridge places it on its next pass (a microtask) for a worktree it
- * reconciles; the bound keeps a worktree it does not reconcile from holding a
- * subscription.
- */
 const CHAT_PANEL_WAIT_MS = 5_000;
 
-/** The pending chat reveal per worktree; a newer reveal supersedes it. */
 const pendingChatPanelReveals = new Map<string, () => void>();
 
 function findChatPanel(
@@ -361,7 +280,6 @@ function findChatPanel(
   );
 }
 
-/** Reveal `chatId`'s panel once the chat/panel bridge places it. */
 function revealChatPanelWhenPlaced(worktreeKey: string, chatId: string): void {
   let unsubscribe = (): void => undefined;
   let timer: ReturnType<typeof setTimeout> | null = null;
@@ -380,8 +298,6 @@ function revealChatPanelWhenPlaced(worktreeKey: string, chatId: string): void {
   unsubscribe = usePanelLayoutStore.subscribe((): void => {
     if (findChatPanel(worktreeKey, chatId) === null) return;
     stopWatching();
-    // The bridge places the panel in the middle of its pass; reveal once
-    // that pass has settled, unless a newer reveal took over meanwhile.
     queueMicrotask((): void => {
       if (pendingChatPanelReveals.get(worktreeKey) !== cancel) return;
       cancel();
@@ -392,15 +308,6 @@ function revealChatPanelWhenPlaced(worktreeKey: string, chatId: string): void {
   timer = setTimeout(cancel, CHAT_PANEL_WAIT_MS);
 }
 
-/**
- * Reveal the panel of a chat in the plan's owning worktree (when Implement or
- * a comment submission chose it): leave another group's maximize, expand its
- * collapsed group, select its tab, and focus its group. A chat the worktree
- * has but whose panel the chat/panel bridge has not placed yet (a chat just
- * created or made active) is revealed once the bridge places it. A newer
- * reveal in the same worktree supersedes a pending one. `false` when the
- * worktree has no such chat.
- */
 export function revealWorktreeChatPanel(
   scope: PlanPanelScope,
   chatId: string,
@@ -422,17 +329,8 @@ export function revealWorktreeChatPanel(
   return true;
 }
 
-/** The activity card that lists a worktree's pipeline runs. */
 const PIPELINE_RUNS_SECTION_ID: ActivitySectionId = 'pipeline-runs';
 
-/**
- * Reveal where the owning worktree's pipeline runs appear (after a plan
- * started one): its Pipeline Runs section tab when one exists, else its
- * Activity panel (expanding a collapsed group and a collapsed Pipeline runs
- * section), else the Activity card on the chat that hosts it, revealing that
- * chat (a maximized plan panel would hide it). `false` when the worktree has no
- * chat.
- */
 export function revealWorktreeActivityPanel(scope: PlanPanelScope): boolean {
   const worktreeKey = worktreeKeyOf(scope);
   const card = findPanelByInstanceKey(
@@ -459,7 +357,6 @@ export function revealWorktreeActivityPanel(scope: PlanPanelScope): boolean {
   }
   const cardStore = useActivityCardStore.getState();
   const layout = usePanelLayoutStore.getState().layouts[worktreeKey];
-  // No chat shows (the main group shows a plan, say): its first chat will.
   const firstMainChat = layout?.groups[DEFAULT_CHAT_GROUP_ID]?.tabs.find(
     (tab) => tab.kind === 'chat' && tab.instance?.chatTabId !== undefined,
   );
@@ -473,7 +370,6 @@ export function revealWorktreeActivityPanel(scope: PlanPanelScope): boolean {
           chatTabId: firstMainChat.instance.chatTabId,
         });
   if (host === null) return false;
-  // Shown for the run, not as the person's choice.
   cardStore.revealForSession(worktreeKey);
   revealPanel({
     layoutKey: worktreeKey,

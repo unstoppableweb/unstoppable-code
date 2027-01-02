@@ -1,5 +1,3 @@
-// Unread-chat toasts, OS notifications, and delayed Claude unread
-// notification scheduling. Owns the delayed-notification timer registry.
 import {
   CHAT_LABEL,
   ORCHESTRATOR_LABEL,
@@ -88,30 +86,12 @@ export interface UnreadChatToastOptions {
   agentResponsePreview?: string;
   providerType?: AgentProviderType;
   requireUnreadBeforeDelivery?: boolean;
-  /**
-   * The chat auto-archives once its turn finishes, so by the time the user
-   * clicks the toast it is no longer a live tab. Route the click to the archive
-   * transcript viewer in the owning worktree instead of `switchTab`.
-   */
   openArchivedTranscript?: boolean;
-  /** The turn ended in an error rather than completing (activity only). */
   failed?: boolean;
-  /**
-   * Local time the triggering occurrence happened. Stamped when delivery is
-   * first requested, so a delayed delivery is judged against the space's
-   * notification choice at the time the work happened, not when it fires.
-   */
   occurredAt?: number;
-  /** See {@link WorktreeChatNavigationTarget.pairedAccountGeneration}. */
   pairedAccountGeneration?: number;
 }
 
-/**
- * The originating space and typed meaning of a chat notification (CAN-3615).
- * Questions and plans awaiting review need the user; a finished turn is
- * routine unless it failed. Bot chats belong to no space.
- * Plan-explore and code-review chats count toward their real worktree.
- */
 export function chatNotificationScope(
   options: UnreadChatToastOptions,
 ): ScopedNotificationDescriptor | undefined {
@@ -122,7 +102,6 @@ export function chatNotificationScope(
       : options.projectId === CODE_REVIEW_CHAT_PROJECT_ID
         ? findCodeReviewTarget(options.worktreeId)
         : { projectId: options.projectId, worktreeId: options.worktreeId };
-  // A synthetic scope whose real worktree is gone has no space to consult.
   if (!target) return undefined;
   return {
     projectId: target.projectId,
@@ -149,10 +128,6 @@ function withOccurrenceTime(
   );
 }
 
-/**
- * Records which account a paired computer's chat notification was raised
- * under (CAN-8042), so a click after another account signed in opens nothing.
- */
 function raisedUnderCurrentAccount<T extends WorktreeChatNavigationTarget>(
   target: T,
 ): T {
@@ -167,8 +142,6 @@ const delayedClaudeUnreadChatNotificationTimers = new Map<
   ReturnType<typeof setTimeout>
 >();
 
-// A pending delivery would raise a paired chat's notice after its access
-// ended (CAN-8042). Keys read `kind:projectId/…`.
 registerPairedTeardown('delayed unread notifications', (drops) => {
   for (const [key, timer] of delayedClaudeUnreadChatNotificationTimers)
     if (drops(key.slice(key.indexOf(':') + 1))) {
@@ -266,11 +239,6 @@ export function cancelDelayedUnreadChatNotificationsForWorktree(
   });
 }
 
-/**
- * An agent response proves a session the renderer marked stale is alive.
- * `canonicalStatus` is set for revisioned scopes, where canonical runtime
- * already projects the tab's status and error; only legacy scopes write them.
- */
 export function reinstateStaleSessionOnAgentResponse(
   tab: ChatTab,
   data: Record<string, unknown>,
@@ -313,9 +281,6 @@ export function clearUnreadOnResumedTurn(
 export function getVisibleWorktreeKey(
   selection: WorktreeSelection | null,
 ): string | null {
-  // The docked Orchestrator page, an open live share and Settings cover
-  // whichever page is open; the chat under them stays mounted but is out of
-  // view.
   if (
     !selection ||
     isMainContentCovered() ||
@@ -324,9 +289,6 @@ export function getVisibleWorktreeKey(
     return null;
   }
 
-  // Cowork chats render on the 'chat' page: the selected work entry's chats
-  // are the on-screen set there. The Code-page chat-panel visibility pref
-  // below does not apply to the cowork panel grid.
   if (isCoworkChatTarget(selection.projectId)) {
     return useNavigationStore.getState().activePage === 'chat' &&
       !isStandaloneChatArchiveOverlayOpen()
@@ -364,21 +326,13 @@ export function tabsStillNeedAttention(tabs: ChatTab[]): boolean {
   );
 }
 
-/**
- * "a Bot" reads "A Bot" where it starts a title or a sentence. A Bot's own
- * name is user-authored and shows as written.
- */
 function sentenceStart(name: string): string {
   return name === UNNAMED_BOT_LABEL ? 'A Bot' : name;
 }
 
 export function getUnreadChatToastContext(
   options: UnreadChatToastOptions,
-  {
-    // The in-app toast's headline already names the worktree; an OS
-    // notification has no such headline, so its body keeps the branch.
-    includeWorktreeName = true,
-  }: { includeWorktreeName?: boolean } = {},
+  { includeWorktreeName = true }: { includeWorktreeName?: boolean } = {},
 ): {
   project:
     | ReturnType<typeof useProjectsStore.getState>['projects'][number]
@@ -394,11 +348,8 @@ export function getUnreadChatToastContext(
         worktreeId: options.worktreeId,
       })
     ]?.tabs.find((entry) => entry.id === options.chatId);
-  // Name the chat as its tab does: a rename, then the generated description,
-  // then the raw title callers pass.
   const chatTitle = tab ? chatTabLabel(tab) : options.chatTitle;
   if (isBotProjectId(options.projectId)) {
-    // A custom Bot's chat names that Bot, not the Orchestrator (CAN-8615).
     const botName = botChatName(options.projectId);
     const chatLabel = getUnreadChatLabel(chatTitle);
     const message = options.agentResponsePreview
@@ -407,7 +358,6 @@ export function getUnreadChatToastContext(
           reason: options.reason,
           chatLabel,
           worktreeName: botName,
-          isAppAdvisor: options.projectId === APP_ADVISOR_PROJECT_ID,
         });
     return { project: undefined, worktreeName: botName, message };
   }
@@ -464,17 +414,12 @@ export function getUnreadChatToastContext(
     const coworkProject = useProjectsStore
       .getState()
       .projects.find((entry) => entry.id === options.projectId);
-    // Approximate the work-entry row title (derived main-side from the
-    // latest chat's label) without importing the standalone store — the
-    // completing chat is that "latest chat" in practice. Skip the chat label
-    // when it would just repeat the entry name.
     const trimmedTitle = chatTitle?.trim();
     const entryName = trimmedTitle || coworkProject?.name || CHAT_LABEL;
     const coworkChatLabel =
       trimmedTitle && trimmedTitle !== entryName
         ? getUnreadChatLabel(chatTitle)
         : '';
-    // The in-app headline names the entry, as it names a worktree.
     const lead = includeWorktreeName
       ? `${entryName}${coworkChatLabel}`
       : coworkChatLabel.slice(2);
@@ -486,15 +431,12 @@ export function getUnreadChatToastContext(
           reason: options.reason,
           chatLabel: coworkChatLabel,
           worktreeName: includeWorktreeName ? entryName : undefined,
-          isAppAdvisor: false,
         });
     return { project: coworkProject, worktreeName: entryName, message };
   }
 
   const projects = useProjectsStore.getState().projects;
   const project = projects.find((entry) => entry.id === options.projectId);
-  // A paired computer's task is never in this computer's projects store, and
-  // its qualified id names no branch, and names a computer.
   const worktreeName = isPairedComputerId(options.worktreeId)
     ? (pairedTaskBranch(options) ?? CHAT_LABEL)
     : worktreeNameForId({
@@ -504,7 +446,6 @@ export function getUnreadChatToastContext(
         liveName: (row) => row.branchName,
       });
   const chatLabel = getUnreadChatLabel(chatTitle);
-  // Without the branch, the chat title leads (dropping the label's `: `).
   const lead = includeWorktreeName
     ? `${worktreeName}${chatLabel}`
     : chatLabel.slice(2);
@@ -516,13 +457,11 @@ export function getUnreadChatToastContext(
         reason: options.reason,
         chatLabel,
         worktreeName: includeWorktreeName ? worktreeName : undefined,
-        isAppAdvisor: false,
       });
 
   return { project, worktreeName, message };
 }
 
-/** A paired task's branch, from its computer's last snapshot (CAN-8042). */
 function pairedTaskBranch(
   target: Pick<UnreadChatToastOptions, 'projectId' | 'worktreeId'>,
 ): string | undefined {
@@ -540,30 +479,14 @@ function pairedTaskBranch(
     )?.branch;
 }
 
-/** Target for {@link navigateToWorktreeChat}. */
 export interface WorktreeChatNavigationTarget {
   projectId: string;
   worktreeId: string;
   chatId: string;
-  /**
-   * The chat is archived — open the read-only archive transcript viewer for it
-   * instead of switching to a (nonexistent) live tab.
-   */
   openArchivedTranscript?: boolean;
-  /**
-   * A paired computer's chat only: the paired account generation its
-   * notification was raised under. Navigation refuses it once that changed.
-   */
   pairedAccountGeneration?: number;
 }
 
-/**
- * Navigate to a worktree chat: select its worktree on the main page, then
- * either switch to the live tab (revealing its panel) or dispatch the archive
- * transcript request for an archived chat. Guarded against non-existent /
- * unhydrated worktrees. Shared by the unread-chat toast and the unified command
- * palette so both stay behaviorally identical.
- */
 export async function navigateToWorktreeChat(
   target: WorktreeChatNavigationTarget,
   isCurrent: () => boolean = () => true,
@@ -584,9 +507,6 @@ export async function navigateToWorktreeChat(
     return;
   }
 
-  // Explicit navigation to a live worktree chat dismisses the page-like
-  // archived viewer (programmatic activations must not, so this lives on the
-  // navigation helpers rather than the selectWorktree funnel).
   dismissPageLikeViewers();
   useNavigationStore.getState().navigate('main');
   await chatStoreApi()
@@ -595,8 +515,6 @@ export async function navigateToWorktreeChat(
   await waitForWorktreeHydration(
     worktreeKey({ projectId: target.projectId, worktreeId: target.worktreeId }),
   );
-  // The one-window switch may have gone off while the tabs loaded: then a
-  // paired computer's task opens nowhere.
   if (
     !isCurrent() ||
     (isPairedComputerId(target.projectId) &&
@@ -606,9 +524,6 @@ export async function navigateToWorktreeChat(
     return;
   chatStoreApi().getState().selectWorktree(target.projectId, target.worktreeId);
   if (target.openArchivedTranscript) {
-    // Auto-archived chat: it is no longer a live tab, so ask the tab bar to
-    // open the archive transcript viewer for it. A frame's delay lets the
-    // worktree selection settle so the tab bar is mounted for the target.
     const detail: WorktreeChatOpenArchiveTranscriptDetail = {
       projectId: target.projectId,
       worktreeId: target.worktreeId,
@@ -624,9 +539,6 @@ export async function navigateToWorktreeChat(
     return;
   }
   chatStoreApi().getState().switchTab(target.chatId);
-  // Reveal the chat's panel: switchTab clears unread but, when the chat is
-  // already this worktree's active tab (it went unread while collapsed), does
-  // not change activeTabId, so the panel bridge would not expand it.
   requestChatPanelReveal(target.projectId, target.worktreeId, target.chatId);
 }
 
@@ -634,9 +546,6 @@ export async function navigateToUnreadChat(
   options: WorktreeChatNavigationTarget,
 ): Promise<void> {
   if (isBotProjectId(options.projectId)) {
-    // A custom Bot's chat names its Bot, so main finds it in that Bot's
-    // workspace, not the Orchestrator's (CAN-8614, CAN-9103). Without a
-    // Bot the request names the Orchestrator's chats, as before.
     const botId = botIdForProjectId(options.projectId);
     try {
       await window.api.appAdvisor.openWindow({
@@ -646,17 +555,11 @@ export async function navigateToUnreadChat(
         focusComposer: true,
       });
     } catch (error) {
-      // Main refuses a Bot that is deleted or unavailable, or a chat that is
-      // none of the Bot's: the click opens nothing (fail closed) and the
-      // refusal is recorded, as the Bot window's own opener records it.
       reportClientAppError(error);
     }
     return;
   }
 
-  // A legacy plan chat has no surface of its own: open its plan's Plan panel
-  // in the owning worktree instead (the opener navigates there first). The
-  // dynamic import breaks the module cycle (the opener reads the chat store).
   if (options.projectId === PLAN_EXPLORE_CHAT_PROJECT_ID) {
     const target = findPlanExploreTarget(options.worktreeId);
     if (!target) {
@@ -667,9 +570,6 @@ export async function navigateToUnreadChat(
     return;
   }
 
-  // Code-review chats live in the takeover modal, not the worktree chat view.
-  // Navigate to the owning worktree, then open the review modal. `worktreeId`
-  // here is the composite scope key, so recover the real target from the registry.
   if (options.projectId === CODE_REVIEW_CHAT_PROJECT_ID) {
     const target = findCodeReviewTarget(options.worktreeId);
     if (!target) {
@@ -686,11 +586,6 @@ export async function navigateToUnreadChat(
     return;
   }
 
-  // Cowork chats live on the 'chat' page under a work entry, not the
-  // worktree view. The dynamic import breaks the module cycle
-  // (standaloneChatStore statically imports the chat store), matching how
-  // projectsStore reaches it. Mirrors the command palette's cowork open
-  // path.
   if (isCoworkChatTarget(options.projectId)) {
     const { useStandaloneChatStore } = await import('../standaloneChatStore');
     await useStandaloneChatStore
@@ -698,8 +593,6 @@ export async function navigateToUnreadChat(
       .openWorkEntryFromSidebar(options.projectId, options.worktreeId);
     useNavigationStore.getState().navigate('chat');
     if (options.openArchivedTranscript) {
-      // Auto-archived chat: no live tab to switch to — ask the (shared) tab
-      // bar to open the archive transcript viewer once selection settles.
       const detail: WorktreeChatOpenArchiveTranscriptDetail = {
         projectId: options.projectId,
         worktreeId: options.worktreeId,
@@ -729,15 +622,6 @@ export async function navigateToUnreadChat(
   await navigateToWorktreeChat(options);
 }
 
-/**
- * Which window raises a Bot chat's alerts (CAN-8640). Main sends every Bot
- * chat event to both windows, so only one may alert or every toast shows
- * twice. The main window raises them while its page is up: App Advisor
- * floats or docks there, or its own window is closed. App Advisor's own
- * window raises them while it is open, and also once the main window is down
- * (macOS keeps the app running, or its page crashed or reloads). Both windows
- * read the same window state from main, so they agree.
- */
 export function mainWindowRaisesBotAlerts(): boolean {
   const navigation = useNavigationStore.getState();
   return (
@@ -746,17 +630,11 @@ export function mainWindowRaisesBotAlerts(): boolean {
   );
 }
 
-/**
- * Whether this window leaves an alert to the other window: App Advisor's
- * renderer every alert while the main window raises Bot alerts, and the main
- * window a Bot chat's alert while App Advisor's own window raises them.
- */
 function alertBelongsToOtherWindow(projectId: string): boolean {
   if (__chatStoreSurface === 'app-advisor') return mainWindowRaisesBotAlerts();
   return isBotProjectId(projectId) && !mainWindowRaisesBotAlerts();
 }
 
-/** The main window's state when a delayed alert was scheduled. */
 interface AlertSchedule {
   mainWindowOpen: boolean;
   mainWindowDownCount: number;
@@ -770,13 +648,6 @@ function captureAlertSchedule(): AlertSchedule {
   };
 }
 
-/**
- * Whether this window raises a delayed alert once it is due: the window that
- * raises it then does, so a layout change mid-delay still alerts once.
- * App Advisor's renderer also raises one the main window cannot: a reply that
- * finished while the main page was down never reached it, and a page that
- * goes down mid-delay, even briefly, takes its own pending timer with it.
- */
 function raisesDelayedAlertHere(
   projectId: string,
   scheduled: AlertSchedule,
@@ -827,21 +698,10 @@ function deliverUnreadChatToast(options: UnreadChatToastOptions): void {
   });
 }
 
-/**
- * A finished turn (successful or failed) in a worktree, Cowork, automation,
- * plan-explore, or code-review chat. Plans and questions wait on the user, and
- * Bot chats are excluded from the notification offer (CAN-4005).
- */
 function isChatTurnCompletion(options: UnreadChatToastOptions): boolean {
   return options.reason === 'activity' && !isBotProjectId(options.projectId);
 }
 
-/**
- * Attributes a toast to one chat: the toast header names the chat's workspace
- * and links its worktree, and clicking the toast opens the chat. The caller
- * picks the category, which also routes the toast through notification
- * preferences.
- */
 export function getChatToastAttribution(target: WorktreeChatNavigationTarget): {
   meta: ToastMeta;
   onClick: () => void;
@@ -851,14 +711,9 @@ export function getChatToastAttribution(target: WorktreeChatNavigationTarget): {
     void navigateToUnreadChat(raised);
   };
   if (isBotProjectId(target.projectId)) {
-    // No projectId: githubStore titles the OS notification "Orchestrator" only
-    // for chat toasts without one. A custom Bot's toast is titled with its
-    // own name (CAN-8615).
     const botName = botChatName(target.projectId);
     return {
       meta:
-        // CAN-10062: a renamed Orchestrator's toast is titled with its name,
-        // as a custom Bot's is.
         target.projectId === APP_ADVISOR_PROJECT_ID &&
         botName === ORCHESTRATOR_LABEL
           ? { workspaceName: ORCHESTRATOR_LABEL }
@@ -866,10 +721,6 @@ export function getChatToastAttribution(target: WorktreeChatNavigationTarget): {
       onClick,
     };
   }
-  // Plan-explore and code-review chats live under synthetic scopes, so point
-  // the toast's worktree target at the real worktree. This makes the toast
-  // navigable (the navigation guard validates against the sidebar) and shows
-  // the real worktree branch instead of the raw synthetic id.
   const planExploreTarget =
     target.projectId === PLAN_EXPLORE_CHAT_PROJECT_ID
       ? findPlanExploreTarget(target.worktreeId)
@@ -916,14 +767,6 @@ export function maybeShowUnreadChatToast(
     deliverUnreadChatToast(options);
 }
 
-/**
- * OS notification path for chat turn-completion / plan-ready events. This is
- * used both for standalone OS-notification-only flows and as the fallback when
- * the in-app banner is suppressed. Deliberately does NOT insert a toast:
- * `showUnreadChatToast` remains responsible for that. The central helper
- * suppresses this when the Canopy window is focused AND the user is already
- * looking at the exact chat (same worktreeKey + chatId).
- */
 export function fireChatActivityNotification(
   options: UnreadChatToastOptions,
 ): void {
@@ -934,10 +777,6 @@ export function fireChatActivityNotification(
 function deliverChatActivityNotification(
   options: UnreadChatToastOptions,
 ): void {
-  // Mirror active-chat behavior: when a synthetic-scope chat is on screen and
-  // the window is focused, suppress the OS ping. When the window is
-  // unfocused the user is away, so still notify (as any active chat would).
-  // Neither predicate holds today: no surface shows these chats any more.
   if (
     (isVisiblePlanExploreChat(options.projectId, options.worktreeId) ||
       isVisibleCodeReviewChat(options.projectId, options.worktreeId)) &&
@@ -953,7 +792,6 @@ function deliverChatActivityNotification(
 
   const isBotToast = isBotProjectId(options.projectId);
   const { message: body } = getUnreadChatToastContext(options);
-  // A banner clicked after another account signs in opens nothing.
   const raised = raisedUnderCurrentAccount(options);
 
   maybeFireOsNotification({

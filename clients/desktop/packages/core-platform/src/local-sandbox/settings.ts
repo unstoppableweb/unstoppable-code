@@ -1,13 +1,3 @@
-export function resolveLocalSandboxEnabled({
-  global,
-  projectOverride,
-}: {
-  global?: boolean;
-  projectOverride?: boolean;
-}): boolean {
-  return projectOverride ?? global ?? false;
-}
-
 export type LocalSandboxScopeKind =
   | 'worktree'
   | 'directory-workflow'

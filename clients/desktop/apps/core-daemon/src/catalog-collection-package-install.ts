@@ -101,12 +101,6 @@ import {
 } from '@canopy/protocol/plugins';
 import { probeRequirementInDaemon } from './pipeline-packages';
 
-/**
- * Narrow daemon-side skill-store port passed by `daemon.ts` from the composed
- * `skill-store-host` bundle (CAN-9911 L5). Declared structurally here so no
- * Collection module imports `./skill-store-host` or `@canopy/core-runtime`'s
- * skill-store writer directly.
- */
 export interface DaemonSkillCollectionPort {
   materializePackage(input: {
     readonly packageDigest: string;
@@ -202,29 +196,6 @@ export interface DaemonSkillCollectionPort {
   readRawSkill(skillId: string, signal?: AbortSignal): Promise<string>;
 }
 
-/*
- * CAN-9911 L5: Collection capability package install and shared-update
- * orchestration on core-daemon.
- *
- * Uses only daemon-owned stores and ports:
- * - CollectionStore (`<data>/collections`)
- * - DaemonSkillCollectionPort (`<data>/skills`, single skill mutation queue)
- * - PipelinePackageInstallWriter (`<data>/pipeline-package-installs.json`, #14659)
- * - McpServerDiskRepository (`<data>/mcp-servers`)
- * - DaemonCloudAccountServices + DaemonCloudEndpoint (private & public HTTP)
- * - PluginReads + CoreCatalogPluginWriteHost (`plugins_cache` / marketplace CLIs)
- *
- * Blobs are downloaded, size- and SHA-256-verified in memory, and passed via
- * `verifiedBlobs` straight to `skillPort.materializePackage`, so core-daemon
- * never writes `<data>/pipeline-packages/v1` (which remains legacy electron_main).
- *
- * Under enforcement main conditionally binds the final revision over the
- * proven peer's lease before any publish. Without that responder we decline
- * before admission. Main also keeps a shared update's pinned `claude_plugin` revision
- * and an entry.import manifest's `model`/`ollama` requirement (pinned shared
- * plugin refs and model-gateway probes stay in main).
- */
-
 const REQUEST_TIMEOUT_MS = 30_000;
 const MAX_JSON_BYTES = 64 * 1024 * 1024;
 const MAX_ERROR_BYTES = 16 * 1024;
@@ -257,10 +228,6 @@ export interface CapturedCollectionContextFence {
   ) => Promise<void>;
   readonly context: WorkspaceContext;
   readonly priorSource?: { remoteId: string; fromPublicShare: boolean };
-  /**
-   * Main's `assertStoredSkillContext` for an existing custom skill (by
-   * receipt, reauthorizing its remote owner) under the captured context.
-   */
   readonly assertStoredSkill: (
     localId: string,
     readRemoteOwner: (remoteId: string) => Promise<unknown>,
@@ -410,13 +377,6 @@ function cachedPluginHasSkills(plugin: CachedPlugin): boolean {
   return false;
 }
 
-/**
- * True only when a cached plugin row already carries an explicit skill list
- * (either top-level `details.skills` or `facets.claude.details.skills`) AND
- * that list is empty. An uncached external listing without `details.skills`
- * returns `false` so Apply pre-declines before any write instead of discovering
- * skills late after materialization (CAN-9911 I-R2.2).
- */
 function cachedPluginHasVerifiedNoSkills(plugin: CachedPlugin): boolean {
   if (cachedPluginHasSkills(plugin)) return false;
   const topDetails = isRecord(plugin.details) ? plugin.details : null;
@@ -1255,7 +1215,6 @@ export function createDaemonCollectionPackageService(
     });
   }
 
-  /** The owner of a hosted custom skill, as main's stored-skill check reads it. */
   async function readSharedSkillOwner(
     remoteId: string,
     fence: CapturedCollectionContextFence,
@@ -1288,12 +1247,6 @@ export function createDaemonCollectionPackageService(
     return raw.owner;
   }
 
-  /**
-   * CAN-9911 SEC-I2 / I-R4.2: the publication gate over the reserved-folder
-   * list. Every existing skill folder the install would reuse (and add files
-   * to) must pass main's stored-skill check under the captured context; a
-   * refusal rolls the reservations back before any file is copied.
-   */
   async function authorizeReusedFolders(
     folders: readonly unknown[],
     fence: CapturedCollectionContextFence,
@@ -1739,9 +1692,7 @@ export function createDaemonCollectionPackageService(
       try {
         const view = await repo.loadServerView(match.id);
         firstConfigId = view.server.configs[0]?.id ?? firstConfigId;
-      } catch {
-        // Fall back to index entry configs, matching missingServerStatus.
-      }
+      } catch {}
       if (!firstConfigId) {
         unmetRequirements.push(requirement);
         continue;
@@ -2012,8 +1963,6 @@ export function createDaemonCollectionPackageService(
       existing = read;
     }
     input.signal?.throwIfAborted();
-    // SEC C1 + I-R3.3: always authorize the live Collection source (owner and
-    // supplied create contentHash) BEFORE downloading package manifests/blobs.
     const live =
       input.live ??
       (await fetchLiveShare(input.collectionId, input.fromPublicShare, {
@@ -2046,8 +1995,6 @@ export function createDaemonCollectionPackageService(
         });
       }
     }
-    // Updates retain the target's origin, even after a local edit removed
-    // sharedSource. Never rebind an old copy to the incoming package owner.
     const source =
       input.createCollection?.sharedSource ??
       existing?.sharedSource ??
@@ -2184,8 +2131,6 @@ export function createDaemonCollectionPackageService(
               }
             : {}),
         };
-        // A hosted create reserves its ID in memory. Publish only the
-        // complete config, never an empty Collection with no receipt.
         if (fence.enforced) initial = created;
         else {
           const written = await writeCollectionFenced(
@@ -2228,9 +2173,6 @@ export function createDaemonCollectionPackageService(
         }
       };
 
-      // Binding may wait behind another publication. Recheck the authorized
-      // source before publishing any folders, including a target whose prior
-      // origin differs from the incoming package.
       const recheckSource = async (
         remoteId: string,
         fromPublicShare: boolean,
@@ -2353,7 +2295,6 @@ export function createDaemonCollectionPackageService(
       savedCollection = writtenFinal.collection;
       if (input.createCollection) ownedWrite = savedCollection;
 
-      // SEC I4: recheck fence + bound credential before ledger upsert & rollback disarm.
       checkLive();
       await fence.assertCurrent();
       await assertBoundAuthCurrent(boundAuth, fence);
@@ -2417,8 +2358,6 @@ export function createDaemonCollectionPackageService(
         if (input.createCollection && ownedWrite) {
           tasks.push(rollbackNewCollection());
         } else if (savedCollection && existing) {
-          // METH minor 6: restored under a fresh revision, so neither the
-          // failed write's token nor the one it replaced is valid again.
           tasks.push(
             options.store.write(
               {
@@ -2691,7 +2630,6 @@ export function createDaemonCollectionPackageService(
         );
       }
       const source = initial.sharedSource;
-      // SEC I4: keep ONE immutable context fence for the entire shared update.
       const scopedFence = fence;
       const boundAuth = source.fromPublicShare
         ? undefined
@@ -2741,8 +2679,6 @@ export function createDaemonCollectionPackageService(
       }
       requireReceiptPort(context, scopedFence, true);
 
-      // Pre-write capability & member preflight: decide every daemon hand-off
-      // BEFORE the first write so Electron main never replays over partial state.
       const uniqueItems: Array<SharedCollectionDocument['items'][number]> = [];
       const seenPreflight = new Set<string>();
       for (const item of snapshot.collection.items) {
@@ -2783,17 +2719,12 @@ export function createDaemonCollectionPackageService(
         );
       }
 
-      // No-write skill member preflight: confirm custom skill snapshots and
-      // skill inventory readability before any package/ledger/skill write.
       if (needsSkills && options.skillPort) {
         if (!snapshot.package) {
           const hasUnpackagedCustomSkill = uniqueItems.some(
             (item) => item.type === 'custom_skill',
           );
           if (hasUnpackagedCustomSkill && scopedFence.enforced) {
-            // SEC I1 + METH Minor 1: under hosted enforcement, unpackaged custom
-            // skills need Main's skill-receipt provenance and allowedLocalIds
-            // reuse check before writing disk.
             decline(
               'Unpackaged custom skill shared updates run in the desktop app.',
             );
@@ -2820,9 +2751,6 @@ export function createDaemonCollectionPackageService(
         }
       }
 
-      // No-write plugin member preflight: hand off Codex/non-built-in
-      // marketplaces, external plugins containing skills, and shared-pinned
-      // plugins before the first write.
       if (needsPlugins) {
         const preflightCatalog = await loadMarketplaces(context);
         const preflightIndex = await readPluginCacheIndexPreflight(
@@ -3246,7 +3174,6 @@ export function createDaemonCollectionPackageService(
           skills.set(JSON.stringify([ref.sourceId, ref.skillName]), ref);
           continue;
         }
-        // Plugin item (claude_plugin | codex_plugin)
         const writeHost = options.pluginWriteHost;
         if (
           !writeHost?.addMarketplace ||
@@ -3435,9 +3362,7 @@ export function createDaemonCollectionPackageService(
           uninstalledResourceLabels = uninstalledResourceLabels.filter(
             (label) => !byLabel.get(label),
           );
-        } catch {
-          // Keep all labels when the catalog cannot be read.
-        }
+        } catch {}
       }
 
       return {
@@ -3458,7 +3383,6 @@ export function createDaemonCollectionPackageService(
         const rev = savedUpdateRevision;
         savedUpdateRevision = undefined;
         try {
-          // METH minor 6: a fresh revision, so the stale tokens stay stale.
           await options.store.write(
             {
               ...initialForRollback,
@@ -3510,8 +3434,6 @@ export function createDaemonCollectionPackageService(
         error instanceof CanopyOperationError &&
         error.payload.kind === 'capability_unavailable'
       ) {
-        // Re-emit without any foreign pluginWrite.* code so dispatcher passes
-        // the typed hand-off straight to Electron main (CAN-9911 I-R2.2).
         decline(error.message);
       }
       if (
@@ -3687,7 +3609,6 @@ export function createDaemonCollectionPackageService(
         )
           throw error;
         if (context.signal.aborted) throw canopyCancelledError();
-        // Never forward server text, credential-bearing causes, or filesystem paths.
         const kind =
           error instanceof PackageInstallDeclinedError
             ? 'capability_unavailable'
@@ -3780,8 +3701,6 @@ export function createDaemonCollectionPackageService(
             retry: { kind: 'never' },
           });
         }
-        // SEC-I1 / I-R4.1: before the key is admitted. A create saves the
-        // share as its source; so does a target that already has one.
         if (fence.enforced) {
           const target =
             request.targetLocalId === undefined
@@ -3969,7 +3888,6 @@ export function createDaemonCollectionPackageService(
       if (!options.cloud) {
         return { status: 'refused', refusal: 'remoteAccessDenied' };
       }
-      // Admitted: a decline here would be recorded under the key (SEC-I4).
       if (!options.skillPort || !options.packageInstallWriter) {
         return { status: 'refused', refusal: 'remoteUnavailable' };
       }
@@ -4106,11 +4024,6 @@ export function createDaemonCollectionPackageService(
           keptLocalFiles: installed.keptLocalFiles,
         };
       } catch (error) {
-        // SEC-I4 / METH minor 3: this runs inside the admitted keyed effect,
-        // whose failure the key records. A check that newly can't confirm
-        // access (a lagging membership refresh, custody) is never the
-        // desktop hand-off here: main could only replay it. It is this
-        // operation's own refusal, after the rollback above.
         if (
           error instanceof PackageInstallDeclinedError ||
           (error instanceof CanopyOperationError &&
@@ -4285,8 +4198,6 @@ export function createDaemonCollectionPackageService(
         params.collectionId,
         context.lease?.leaseId,
       ]);
-      // SEC Minor 2: wait for any draining aborted update on this key to finish
-      // its rollback before starting a fresh retry.
       const pendingDrain = drainingUpdates.get(key);
       if (pendingDrain) {
         await pendingDrain;
@@ -4325,8 +4236,6 @@ export function createDaemonCollectionPackageService(
         };
         void result.then(cleanup, cleanup);
       }
-      // Isolate each caller's abort from sibling coalesced waiters; abort the
-      // underlying update only once every waiter has cancelled (security Minor 4).
       entry.waiters += 1;
       const currentEntry = entry;
       const releaseWaiter = (): void => {

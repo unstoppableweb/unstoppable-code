@@ -12,6 +12,7 @@
 //   cursor → CursorLogo
 //   hermesAgent → HermesLogo
 //   ibmBob → IbmBobLogo
+//   jira → JiraLogo
 //   linear → LinearLogo
 //   linkedin → LinkedInLogo
 //   litellm → LiteLLMLogo
@@ -24,7 +25,24 @@
 //   slack → SlackLogo
 import React, { type JSX } from 'react';
 import { AppIconBase, type AppIconBaseProps } from './AppIconBase';
-import { IconMergeQueue, IconShimmer } from './CanopyGlyphs';
+import {
+  IconMergeQueue,
+  IconOtherProviders,
+  IconProjectGit,
+  IconProjectMemory,
+  IconResourceAgent,
+  IconResourceAppProcesses,
+  IconResourceBackgroundTab,
+  IconResourceBrowser,
+  IconResourceGpu,
+  IconResourceGraph,
+  IconResourceMain,
+  IconResourceRenderer,
+  IconResourceService,
+  IconResourceTerminal,
+  IconResourceUtility,
+  IconShimmer,
+} from './CanopyGlyphs';
 
 /** Every generated glyph accepts the shared base props. */
 export type AppGlyph = React.ComponentType<AppIconBaseProps>;
@@ -3654,6 +3672,29 @@ const LucideRefreshCw = /* @__PURE__ */ React.memo(function LucideRefreshCw(
   );
 });
 
+const LucideRepeat = /* @__PURE__ */ React.memo(function LucideRepeat(
+  props: AppIconBaseProps,
+): JSX.Element {
+  return (
+    <AppIconBase
+      {...props}
+      viewBox="0 0 24 24"
+      artworkFamily="lucide"
+      fill={props.fill ?? 'none'}
+      stroke="currentColor"
+      strokeWidth={2}
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      data-glyph="repeat"
+    >
+      <path d="m17 2 4 4-4 4" />
+      <path d="M3 11v-1a4 4 0 0 1 4-4h14" />
+      <path d="m7 22-4-4 4-4" />
+      <path d="M21 13v1a4 4 0 0 1-4 4H3" />
+    </AppIconBase>
+  );
+});
+
 const LucideRocket = /* @__PURE__ */ React.memo(function LucideRocket(
   props: AppIconBaseProps,
 ): JSX.Element {
@@ -5121,6 +5162,7 @@ export const IconRaisedHand: AppGlyph = LucideHand;
 export const IconRecord: AppGlyph = LucideCircleDot;
 export const IconReddit: AppGlyph = SimpleIconsRedditInset2;
 export const IconRedo: AppGlyph = LucideRedo2;
+export const IconRepeat: AppGlyph = LucideRepeat;
 export const IconReplay: AppGlyph = LucideRotateCcw;
 export const IconRequestClosed: AppGlyph = LucideGitPullRequestClosed;
 export const IconReviewFilled: AppGlyph = LucideStarFill1;
@@ -5187,4 +5229,21 @@ export const IconZai: AppGlyph = LobehubZaiInset2;
 export const IconZap: AppGlyph = LucideZap;
 export const IconZapFilled: AppGlyph = LucideZapFill1;
 
-export { IconMergeQueue, IconShimmer };
+export {
+  IconMergeQueue,
+  IconOtherProviders,
+  IconProjectGit,
+  IconProjectMemory,
+  IconResourceAgent,
+  IconResourceAppProcesses,
+  IconResourceBackgroundTab,
+  IconResourceBrowser,
+  IconResourceGpu,
+  IconResourceGraph,
+  IconResourceMain,
+  IconResourceRenderer,
+  IconResourceService,
+  IconResourceTerminal,
+  IconResourceUtility,
+  IconShimmer,
+};

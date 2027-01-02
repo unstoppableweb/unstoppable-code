@@ -1,16 +1,3 @@
-// Whole-app Code Review registry workload (CAN-4495). The sidebar and
-// archive UI drive the removal routes that read or rewrite the legacy
-// review-chat registry.
-//
-// Routes, as wired at the time of writing:
-// - Delete with the checkout present archives a retained "Deleted" container;
-//   its cleanup returns before the registry is read (a control).
-// - Delete permanently from "Archived and deleted" purges that container and
-//   removes the worktree's registry rows inside the purge IPC.
-// - Delete with the checkout missing is a hard delete whose sidecar cleanup
-//   removes the rows inside the archive IPC. The sidebar hides the row before
-//   main finishes, so its user-visible row timing excludes the registry work;
-//   the main handler time is the completion measure.
 import { execFileSync } from 'node:child_process';
 import {
   existsSync,
@@ -26,10 +13,6 @@ import path from 'node:path';
 import { expect } from '@playwright/test';
 import { seedDemoWorkspaces } from '../electron/demoWorkspaces.mjs';
 import { seededWorktreeId } from './seeded-worktree-ids.mjs';
-
-export const CODE_REVIEW_REGISTRY_SCENARIO = 'code-review-registry-cleanup';
-export const CODE_REVIEW_REGISTRY_TRACE_SCENARIO =
-  'code-review-registry-cleanup-trace';
 
 const REGISTRY_DIR_SEGMENTS = ['app-workspaces', 'code-review-chat', 'chats'];
 const REGISTRY_FILE = 'registry.json';
@@ -59,13 +42,6 @@ function positiveInteger(value, name) {
   return value;
 }
 
-/**
- * Seeded registry rows. Each removed worktree owns `matchingRows` rows: its
- * composite scope key plus synthetic legacy-form keys. Unrelated rows are the
- * kept worktree's row, one same-worktree-id row owned by another project per
- * removed worktree (owner pairs, not ids, decide ownership), then synthetic
- * owners. Row counts are synthetic, not usage data.
- */
 export function buildCodeReviewRegistryFixture({
   workspaceId,
   keepWorktreeId,
@@ -119,7 +95,6 @@ export function buildCodeReviewRegistryFixture({
   };
 }
 
-/** Registry bytes as production writes them (two-space JSON, no newline). */
 export function serializeRegistry(file) {
   return JSON.stringify(file, null, 2);
 }
@@ -155,7 +130,6 @@ function legacyTabsFile(chatId) {
   };
 }
 
-/** Refuses any path that is not strictly inside `root` after resolution. */
 export function assertInsideRoot(root, candidate, label) {
   const resolvedRoot = realpathSync(root);
   const parent = realpathSync(path.dirname(candidate));
@@ -264,9 +238,6 @@ export function prepareCodeReviewRegistry(userDataDir, config) {
       worktrees.worktrees.find((worktree) => worktree.id === id).createdAt,
     ),
   );
-  // Every checkout exists at launch. Boot recovery archives a row whose
-  // checkout is already gone, so the missing route deletes its checkout only
-  // once the app is up (`removeMissingCheckout`).
 
   const registry = buildCodeReviewRegistryFixture({
     workspaceId: workspace.id,
@@ -281,7 +252,6 @@ export function prepareCodeReviewRegistry(userDataDir, config) {
   const registryPath = codeReviewRegistryPath(userDataDir);
   const seededRegistryText = serializeRegistry(registry.file);
   writeFileSync(registryPath, seededRegistryText, 'utf8');
-  // Each removed row had a review chat; the kept row's chat must survive.
   const legacyTabKeys = [
     registry.keepKey,
     ...Object.values(registry.matchingKeys).flat(),
@@ -323,21 +293,16 @@ function missingCheckoutPath(fixture, id) {
   return checkout;
 }
 
-/** Fails when a missing-route checkout is already gone before the run. */
 export function assertMissingCheckoutsPresent(fixture) {
   const gone = fixture.missingIds.filter(
     (id) => !existsSync(missingCheckoutPath(fixture, id)),
   );
   if (gone.length > 0)
     throw new Error(
-      `The ${gone.join(', ')} checkout(s) were gone at launch; boot recovery archives such rows, so they must be removed while the app runs`,
+      `The ${gone.join(', ')} checkout(s) were gone at launch; this scenario removes them while the app runs`,
     );
 }
 
-/**
- * Deletes one missing-route checkout outside the app, as in the CAN-3039
- * report. Call it only after the app has shown the row healthy.
- */
 export function removeMissingCheckout(fixture, id) {
   const checkout = missingCheckoutPath(fixture, id);
   if (!existsSync(checkout))
@@ -360,7 +325,6 @@ export function readRegistry(registryPath) {
   return { text, file, mtimeMs: statSync(registryPath).mtimeMs };
 }
 
-/** Throws with a bounded key-level diff when the rows differ. */
 export function assertRegistryTargets(actual, expected, label) {
   const actualKeys = Object.keys(actual);
   const expectedKeys = Object.keys(expected);
@@ -440,21 +404,6 @@ function firstDirEvent(dirEvents, claimed, op, from, until) {
   );
 }
 
-/**
- * Attributes traced registry I/O to one main IPC handler window. A registry
- * access starts at a registry read and owns the registry-file events up to
- * the next read. The registry directory is shared with review-chat writers,
- * so a directory event is claimed only in the registry's own sequence: the
- * `mkdir` between the read and the first write, and the open, sync and close
- * right after the rename. Other directory events are reported unattributed;
- * one that starts inside a claimed flush makes the claim ambiguous.
- * `registrySpanMs` runs from each access's read to its last claimed event, so
- * its non-I/O part is parse, serialize and queue hops; handler time outside
- * the spans is the rest of the cleanup. With sequential accesses the parts
- * add up: handler = non-registry + registry non-I/O + read + mkdir + write
- * install + durable flush, where the flush is the file fsync plus the
- * directory open, fsync and close that only a durable write performs.
- */
 export function attributeRegistryWindow(events, window) {
   const inWindow = events
     .filter(
@@ -531,8 +480,6 @@ export function attributeRegistryWindow(events, window) {
     (sum, event) => sum + event.ms,
     0,
   );
-  // A foreign directory event inside the registry's own flush could have been
-  // claimed in place of the registry's; the split is then unknown.
   const ambiguousDirEvents = unattributed.filter((event) =>
     flushSpans.some(
       ([start, end]) => event.startedAt >= start && event.startedAt <= end,
@@ -612,11 +559,6 @@ const TRACE_TIMING_FIELDS = Object.freeze([
   ['syncLookupMs', 'sync_lookup'],
 ]);
 
-/**
- * Registry file events outside every probed handler window, sync lookups
- * excluded. A write there means a cleanup the routes did not account for,
- * such as a duplicate external-snapshot cleanup, ran during the workload.
- */
 export function registryEventsOutsideWindows(events, windows) {
   const outside = events.filter(
     (event) =>
@@ -643,7 +585,6 @@ function median(values) {
     : (sorted[middle - 1] + sorted[middle]) / 2;
 }
 
-/** Per-launch medians as `<route>_<field>_ms` timing entries. */
 export function traceTimings(attributionsByRoute) {
   const timings = {};
   for (const [route, attributions] of Object.entries(attributionsByRoute)) {
@@ -655,19 +596,10 @@ export function traceTimings(attributionsByRoute) {
   return timings;
 }
 
-/**
- * Installs pass-through wrappers on the probed IPC handlers (both arms; one
- * closure per call) and, for the trace arm only, on the fs functions the
- * registry uses, recording just calls whose path is in the registry
- * directory. Nothing is mocked: every wrapper calls the original. Runs in
- * Electron main through `evaluate`, so it uses only its arguments and globals.
- */
 export function codeReviewRegistryProbeMain({ ipcMain }, options) {
   if (globalThis[options.probeGlobal])
     throw new Error('The code review registry probe is already installed');
   const now = () => performance.timeOrigin + performance.now();
-  // `waiters` are in-main completion callbacks, so the driver never polls
-  // main while a measured handler runs.
   const probe = { ipc: [], events: [], missing: [], waiters: new Set() };
   globalThis[options.probeGlobal] = probe;
   const handlers = ipcMain._invokeHandlers;
@@ -837,7 +769,6 @@ export function codeReviewRegistryProbeMain({ ipcMain }, options) {
   return { fsTrace: true, missing: probe.missing };
 }
 
-/** Options for `codeReviewRegistryProbeMain`, which runs in Electron main. */
 export function registryProbeOptions(fsTrace) {
   return {
     fsTrace,
@@ -856,7 +787,6 @@ function installRegistryProbe(electronApp, { fsTrace }) {
   );
 }
 
-/** Probe records, optionally only the fs events that start in one window. */
 function readProbe(electronApp, window = null) {
   return electronApp.evaluate(
     (_electron, { probeGlobal, window }) => {
@@ -876,11 +806,6 @@ function readProbe(electronApp, window = null) {
   );
 }
 
-/**
- * Runs in Electron main: resolves with the one ended entry for a channel and
- * target, woken by the probe's own handler wrapper rather than by polling.
- * A second call for the same target fails instead of being ignored.
- */
 export function waitForProbedHandlerMain(
   _electron,
   { probeGlobal, channel, target, timeoutMs },
@@ -914,7 +839,6 @@ export function waitForProbedHandlerMain(
   });
 }
 
-/** The single ended handler entry for one channel and target. */
 async function waitForHandler(electronApp, channel, target, timeoutMs) {
   const entry = await electronApp.evaluate(waitForProbedHandlerMain, {
     probeGlobal: PROBE_GLOBAL,
@@ -927,12 +851,6 @@ async function waitForHandler(electronApp, channel, target, timeoutMs) {
   return entry;
 }
 
-/**
- * Renderer-clock timer: the committing click's pointer-down event time to
- * the frame after `goneSelector` leaves the DOM. Pointer-down, because menu
- * items may act before or without a click event. `rearm` restarts it before
- * a confirmation click so only the committing click counts.
- */
 async function armRemovalTimer(page, label, goneSelector) {
   await page.evaluate(
     ({ timerGlobal, label, goneSelector }) => {
@@ -954,8 +872,6 @@ async function armRemovalTimer(page, label, goneSelector) {
         );
       });
       document.addEventListener('pointerdown', onPointerDown, true);
-      // Only the attributes the selector reads, so unrelated renders do not
-      // run the check.
       observer.observe(document.body, {
         childList: true,
         subtree: true,
@@ -995,16 +911,11 @@ async function readRemovalTimer(page, label, timeoutMs) {
   return {
     paintConfirmedMs: round(state.paintAt - state.clickAt),
     domRemovedMs: round(state.goneAt - state.clickAt),
-    // Epoch clock, comparable with main's handler entries.
     clickEpochMs: state.timeOrigin + state.clickAt,
     paintEpochMs: state.timeOrigin + state.paintAt,
   };
 }
 
-/**
- * Runs in the renderer: back-to-back preferences IPC while an operation
- * runs. `active` is the round trip in flight, so a stop can wait for it.
- */
 export function startMainPingRenderer(pingGlobal) {
   const ping = { samples: [], errors: [], stopped: false, active: null };
   globalThis[pingGlobal] = ping;
@@ -1032,11 +943,6 @@ export function startMainPingRenderer(pingGlobal) {
   })();
 }
 
-/**
- * Runs in the renderer: starts no further round trips, then waits for the
- * one in flight, which is the slowest when main was blocked at the end.
- * One that never settles fails the measurement instead of being dropped.
- */
 export async function stopMainPingRenderer({ pingGlobal, timeoutMs }) {
   const ping = globalThis[pingGlobal];
   ping.stopped = true;
@@ -1059,10 +965,6 @@ function startMainPing(page) {
   return page.evaluate(startMainPingRenderer, PING_GLOBAL);
 }
 
-/**
- * Stops the ping and keeps the round trips that started inside the
- * operation, from the committing pointer-down to its completion (epoch ms).
- */
 async function stopMainPing(page, route, operation) {
   const { samples, errors } = await page.evaluate(stopMainPingRenderer, {
     pingGlobal: PING_GLOBAL,
@@ -1120,18 +1022,12 @@ async function expandWorkspace(page, workspace) {
     await header.click();
 }
 
-/**
- * Removal toasts stay until dismissed and can cover the Archived viewer's
- * header actions; dismiss them through their own control, as
- * archived-containers.spec.mjs does, before any timer is armed.
- */
 async function dismissToasts(page) {
   const dismiss = page.locator('[data-testid="toast-dismiss"]:visible');
   while ((await dismiss.count()) > 0) {
     try {
       await dismiss.first().click({ timeout: 2_000 });
     } catch (error) {
-      // A toast may expire during its exit animation; only that is accepted.
       if ((await dismiss.count()) > 0) throw error;
     }
   }
@@ -1143,11 +1039,6 @@ async function returnToKeptWorktree(app, page, fixture) {
   await app.selectWorktree(fixture.keepWorktreeId);
 }
 
-/**
- * Opens the row menu and chooses Delete. Returns once the removal has been
- * committed: by the menu item when no confirmation is needed, otherwise by
- * the dialog's action. The timer counts only the committing click.
- */
 async function deleteFromSidebar(page, worktreeId, timerLabel) {
   const row = sidebarRow(page, worktreeId);
   await expect(row).toBeVisible({ timeout: 30_000 });
@@ -1167,15 +1058,11 @@ async function deleteFromSidebar(page, worktreeId, timerLabel) {
   const confirmDialogShown = await dialog.isVisible();
   if (confirmDialogShown) {
     await rearmRemovalTimer(page, timerLabel);
-    // The action's test id names its branch outcome, so this finds it only
-    // while the switch keeps the local branch (its default), as in
-    // archive-missing-worktree-chat.spec.mjs.
     await dialog.getByTestId('worktree-removal-preserve-branch').click();
   }
   return { confirmDialogShown };
 }
 
-/** The listed rows' IDs: a version 2 row's uuid, a version 1 row's derived one. */
 function readWorktreeIds(fixture) {
   return JSON.parse(readFileSync(fixture.worktreesPath, 'utf8')).worktrees.map(
     (worktree) =>
@@ -1184,7 +1071,6 @@ function readWorktreeIds(fixture) {
   );
 }
 
-/** An archive's container is named by the worktree's ID when archived. */
 function containerManifestPath(fixture, worktreeId) {
   return path.join(
     fixture.workspaceRoot,
@@ -1211,7 +1097,6 @@ function assertTraceShape(route, attribution, expectedMutations) {
 
 const HANDLER_TIMEOUT_MS = 120_000;
 
-/** Run state shared by the route steps of one launch. */
 function createRun({ page, app, electronApp, tasks, fixture }, trace) {
   return {
     page,
@@ -1228,8 +1113,6 @@ function createRun({ page, app, electronApp, tasks, fixture }, trace) {
     },
     traceAttributions: { purge: [], missing_delete: [] },
     pings: { purge: [], missing_delete: [] },
-    // Which click committed each sidebar removal; the bypass depends on
-    // diff stats having loaded, so both arms report the paths they took.
     confirmDialogs: {
       delete_retained: { shown: 0, skipped: 0 },
       missing_delete: { shown: 0, skipped: 0 },
@@ -1241,7 +1124,6 @@ function countConfirmDialog(run, route, shown) {
   run.confirmDialogs[route][shown ? 'shown' : 'skipped'] += 1;
 }
 
-/** Fails when a route's rows were removed before its own operation ran. */
 function assertRowsPresent(run, id, label) {
   const { targets } = readRegistry(run.fixture.registryPath).file;
   const missing = run.fixture.registry.matchingKeys[id].filter(
@@ -1254,10 +1136,6 @@ function assertRowsPresent(run, id, label) {
   assertRegistryNow(run, label);
 }
 
-/**
- * The traced arm's attribution of one handler window. `expectedMutations`
- * null marks the retained-delete control, which must not write the registry.
- */
 async function attributeHandler(run, route, entry, expectedMutations) {
   if (!run.trace) return {};
   const { events } = await readProbe(run.electronApp, entry);
@@ -1284,7 +1162,6 @@ function handlerDuration(entry) {
   return round(entry.endedAt - entry.startedAt);
 }
 
-/** Control: Delete with the checkout present retains a container. */
 async function measureRetainedDelete(run, id, iteration) {
   const { page, fixture, tasks } = run;
   const before = readRegistry(fixture.registryPath);
@@ -1324,7 +1201,6 @@ async function measureRetainedDelete(run, id, iteration) {
   run.handlerMs.delete_retained.push(handlerMs);
 }
 
-/** From the committing pointer-down to the later of paint and main's end. */
 function operationWindow(timer, entry) {
   return {
     fromEpochMs: timer.clickEpochMs,
@@ -1332,11 +1208,6 @@ function operationWindow(timer, entry) {
   };
 }
 
-/**
- * Delete permanently from the More page's archived worktree: the purge route. The
- * viewer closes only after the purge IPC resolves, and the purge awaits the
- * registry removals, so the user-visible measure includes them.
- */
 async function measurePurge(run, id, iteration) {
   const { page, fixture, tasks } = run;
   const archivedLink = page.getByTestId(
@@ -1344,7 +1215,6 @@ async function measurePurge(run, id, iteration) {
   );
   await expect(archivedLink).toBeVisible({ timeout: 30_000 });
   await archivedLink.click();
-  // The More page opens an archived worktree from its card's ⋯ menu.
   const actions = page.getByTestId(`more-worktrees-actions-${id}`);
   await expect(actions).toBeVisible({ timeout: 30_000 });
   await actions.click();
@@ -1406,15 +1276,6 @@ async function measurePurge(run, id, iteration) {
   run.handlerMs.purge.push(handlerMs);
 }
 
-/**
- * Delete with the checkout missing: a hard delete. As in
- * archive-missing-worktree-chat.spec.mjs, the row is shown healthy, then its
- * checkout is deleted while the app runs, before any timer starts; the
- * health result is delivered as the sidebar's poll would (hidden windows
- * pause it), and the row's issue indicator must show before Delete. The row
- * hides before main finishes, so main's handler time is the completion
- * measure.
- */
 async function measureMissingDelete(run, id, iteration) {
   const { page, fixture, tasks } = run;
   const row = sidebarRow(page, id);
@@ -1441,8 +1302,6 @@ async function measureMissingDelete(run, id, iteration) {
     );
   await run.electronApp.evaluate(
     ({ BrowserWindow }, event) => {
-      // Not a hidden Remote Control bridge window (a `data:` page that
-      // `--remote-control host` opens and getAllWindows may list first).
       const mainWindow = BrowserWindow.getAllWindows().find(
         (candidate) => !candidate.webContents.getURL().startsWith('data:'),
       );
@@ -1509,7 +1368,6 @@ async function measureMissingDelete(run, id, iteration) {
   run.handlerMs.missing_delete.push(handlerMs);
 }
 
-/** Per-launch foreground and trace timings; fails when a probe saw nothing. */
 function recordRunTimings(run) {
   const foreground = {};
   for (const [route, samples] of Object.entries(run.pings)) {
@@ -1521,11 +1379,6 @@ function recordRunTimings(run) {
   run.tasks.timings.registry_foreground = foreground;
 }
 
-/**
- * Trace arm only: the per-launch attribution medians, after checking that
- * the trace saw registry I/O and that nothing outside the probed handlers
- * wrote the registry while the workload ran.
- */
 async function recordTraceTimings(run) {
   if (!run.trace) return null;
   if (

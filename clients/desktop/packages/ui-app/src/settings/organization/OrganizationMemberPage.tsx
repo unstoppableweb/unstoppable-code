@@ -4,11 +4,6 @@ import type { JSX } from 'react';
 import type { SettingsPageProps } from '../pages/page-props';
 import { MemberProfilePage } from './profile/MemberProfilePage';
 
-/**
- * `/organization/[orgId]/members/[userId]`: a read-only member profile,
- * viewable by any member. Its usage block follows the organization's
- * `usageStatsMinRole`.
- */
 export function OrganizationMemberPage({
   page,
 }: SettingsPageProps<'organization.member'>): JSX.Element {

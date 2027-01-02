@@ -20,6 +20,16 @@ import {
   OPERATION_TRACKING_LOST_NOTICE_DISMISS_LABEL,
   OPERATION_TRACKING_LOST_NOTICE_MESSAGE,
   OPERATION_TRACKING_LOST_NOTICE_TITLE,
+  OWNER_REFUSAL_NOTICE_COPY,
+  OWNER_REFUSAL_NOTICE_DISMISS_LABEL,
+  OWN_LOGIN_NOTICE_DISMISS_LABEL,
+  OWN_LOGIN_NOTICE_ELSEWHERE_MESSAGE,
+  OWN_LOGIN_NOTICE_ELSEWHERE_TITLE,
+  OWN_LOGIN_NOTICE_MESSAGE,
+  OWN_LOGIN_NOTICE_TITLE,
+  SERVICE_CHATS_UNAVAILABLE_TITLE,
+  SERVICE_CHATS_UNAVAILABLE_MESSAGE,
+  SERVICE_CHATS_UNAVAILABLE_ELSEWHERE_MESSAGE,
   backgroundServiceCopyAction,
   backgroundServiceDiagnostics,
   backgroundServiceRetryHelps,
@@ -35,48 +45,18 @@ import { ToastCardNotice } from '../primitives/ToastNotice';
 import { TRY_AGAIN_LABEL, TRYING_AGAIN_LABEL } from '../primitives/useRetry';
 
 export interface BackgroundServiceNoticeProps {
-  /** The owning computer's health and independent startup-backup advisory. */
   readonly status?: BackgroundServiceStatus;
-  /** The host's branded repair command, for `endpoint_repair_required`. */
   readonly repairCommand?: string;
-  /**
-   * This computer's data folder, for `data_folder_shared`: local text the
-   * host supplies, never part of the status Portal receives.
-   */
   readonly dataFolder?: string;
-  /**
-   * For `security_policy_blocked`: what IT needs to write an allow rule
-   * (paths, signing identity, the observed error). Local text the host
-   * supplies, never part of the status Portal receives. With it, Copy
-   * details for IT replaces Copy diagnostics and includes them.
-   */
   readonly itDetails?: string;
-  /** For `security_policy_blocked`: the page that tells IT what to allow. */
   readonly helpUrl?: string;
-  /** Opens `helpUrl` where the host opens links; defaults to the anchor. */
   readonly onOpenHelp?: (url: string) => void;
-  /**
-   * Try again, where this host can run it. Without it, the copy points to
-   * the app on the computer that runs the service.
-   */
   readonly onRetry?: () => Promise<unknown>;
-  /** Restart app; resolves whether the restart was scheduled. */
   readonly onRestart?: () => Promise<boolean>;
-  /** Workspace recovery status, summarized in Copy diagnostics. */
   readonly recovery?: W5RecoveryStatus;
-  /** Host clipboard writer; defaults to the browser clipboard. */
   readonly writeClipboard?: (text: string) => Promise<boolean>;
 }
 
-/**
- * The background service notice (CAN-5541, CAN-7061), the same on desktop
- * and Portal: the failure, the action that applies where the person is (Try
- * again, or Restart app after a degraded startup handoff) and Copy
- * diagnostics. A closed notice stays closed until the service is reached
- * and lost again. Settings changes kept for the service (CAN-8237) add a
- * line to an outage, or show on their own while the service is reached.
- * Operation tracking recovery (CAN-9518) does the same.
- */
 export function BackgroundServiceNotice(
   props: BackgroundServiceNoticeProps,
 ): JSX.Element {
@@ -86,6 +66,8 @@ export function BackgroundServiceNotice(
       <StartupBackupNotice {...props} />
       <SettingsHeldNotice {...props} />
       <OperationTrackingLostNotice {...props} />
+      <OwnerRefusalNotice {...props} />
+      <OwnLoginNotice {...props} />
     </>
   );
 }
@@ -97,7 +79,6 @@ function StartupBackupNotice({
   writeClipboard,
 }: BackgroundServiceNoticeProps): JSX.Element | null {
   const [closed, setClosed] = useState(false);
-  // An actual outage takes priority; never describe an unavailable service as healthy.
   if (closed || status?.state !== 'ok' || status.backupWarning === undefined)
     return null;
   return (
@@ -116,7 +97,6 @@ function StartupBackupNotice({
           })}
           label={BACKGROUND_SERVICE_COPY_DIAGNOSTICS_LABEL}
           variant="secondary"
-          // The toast's 28px action row, like the buttons beside it.
           size="sm"
           dataTestId="startup-backup-notice-copy-diagnostics"
           {...(writeClipboard === undefined ? {} : { write: writeClipboard })}
@@ -128,13 +108,8 @@ function StartupBackupNotice({
   );
 }
 
-// Outlasts the drain that follows a reach, which would otherwise flash it.
 const SETTINGS_HELD_NOTICE_DELAY_MS = 3_000;
 
-/**
- * Reached but not saving settings yet, as while an earlier version's service
- * is still running after an update: the app waits for it on its own.
- */
 function SettingsHeldNotice({
   status,
   recovery,
@@ -143,12 +118,10 @@ function SettingsHeldNotice({
 }: BackgroundServiceNoticeProps): JSX.Element | null {
   const [closed, setClosed] = useState(false);
   const held = status?.settingsHeld === true;
-  // An outage says it in its own notice; `reconnecting` stays hidden.
   const waiting = useDelayedFlag(
     held && status.state === 'ok',
     SETTINGS_HELD_NOTICE_DELAY_MS,
   );
-  // Saved: the next held change shows again. A restart alone keeps it closed.
   if (!held && closed) setClosed(false);
   if (closed || !waiting) return null;
   return (
@@ -167,7 +140,6 @@ function SettingsHeldNotice({
           })}
           label={BACKGROUND_SERVICE_COPY_DIAGNOSTICS_LABEL}
           variant="secondary"
-          // The toast's 28px action row, like the buttons beside it.
           size="sm"
           dataTestId="settings-held-notice-copy-diagnostics"
           {...(writeClipboard === undefined ? {} : { write: writeClipboard })}
@@ -179,15 +151,8 @@ function SettingsHeldNotice({
   );
 }
 
-// Outlasts a quick re-registration so a brief flap never shows the notice.
 const OPERATION_TRACKING_LOST_NOTICE_DELAY_MS = 3_000;
 
-/**
- * Reached, or reconnecting, while the operation ledger's event stream
- * recovers on its own (CAN-9518): scheduled automations and new runs may not
- * start until it does. The delay measures the advisory, not the transport,
- * so a stream that is still stabilizing can show it after a quick reconnect.
- */
 function OperationTrackingLostNotice({
   status,
   recovery,
@@ -197,9 +162,7 @@ function OperationTrackingLostNotice({
   const [closed, setClosed] = useState(false);
   const lost = status?.operationTrackingLost === true;
   const waiting = useDelayedFlag(lost, OPERATION_TRACKING_LOST_NOTICE_DELAY_MS);
-  // Restored: the next loss is a new episode and shows again.
   if (!lost && closed) setClosed(false);
-  // An outage says it in its own notice, beside its own controls.
   if (closed || !waiting || status?.state === 'unavailable') return null;
   return (
     <ToastCardNotice
@@ -217,7 +180,6 @@ function OperationTrackingLostNotice({
           })}
           label={BACKGROUND_SERVICE_COPY_DIAGNOSTICS_LABEL}
           variant="secondary"
-          // The toast's 28px action row, like the buttons beside it.
           size="sm"
           dataTestId="operation-tracking-lost-notice-copy-diagnostics"
           {...(writeClipboard === undefined ? {} : { write: writeClipboard })}
@@ -225,6 +187,92 @@ function OperationTrackingLostNotice({
       }
     >
       <p>{OPERATION_TRACKING_LOST_NOTICE_MESSAGE}</p>
+    </ToastCardNotice>
+  );
+}
+
+const OWNER_REFUSAL_NOTICE_DELAY_MS = 3_000;
+
+function OwnerRefusalNotice({
+  status,
+  recovery,
+  onRetry,
+  writeClipboard,
+}: BackgroundServiceNoticeProps): JSX.Element | null {
+  const refusal = status?.ownerRefusal;
+  const [closed, setClosed] = useState<typeof refusal>();
+  if (refusal === undefined && closed !== undefined) setClosed(undefined);
+  const lasting = useDelayedFlag(
+    refusal !== undefined && status?.state === 'ok',
+    OWNER_REFUSAL_NOTICE_DELAY_MS,
+  );
+  if (refusal === undefined || refusal === closed || !lasting) return null;
+  const { title, message } = OWNER_REFUSAL_NOTICE_COPY[refusal];
+  return (
+    <ToastCardNotice
+      intent="attention"
+      title={title}
+      onDismiss={() => setClosed(refusal)}
+      dismissLabel={OWNER_REFUSAL_NOTICE_DISMISS_LABEL}
+      data-testid="owner-refusal-notice"
+      actions={
+        <CopyButton
+          value={backgroundServiceDiagnostics({
+            status,
+            recovery,
+            place: onRetry === undefined ? 'remote-control' : 'this-computer',
+          })}
+          label={BACKGROUND_SERVICE_COPY_DIAGNOSTICS_LABEL}
+          variant="secondary"
+          size="sm"
+          dataTestId="owner-refusal-notice-copy-diagnostics"
+          {...(writeClipboard === undefined ? {} : { write: writeClipboard })}
+        />
+      }
+    >
+      <p>{message}</p>
+    </ToastCardNotice>
+  );
+}
+
+function OwnLoginNotice({
+  status,
+  onRetry,
+}: BackgroundServiceNoticeProps): JSX.Element | null {
+  const [dismissed, setDismissed] = useState<string | null>(null);
+  const unavailable = status?.serviceChatsUnavailable === true;
+  const own = status?.ownLogin === true || unavailable;
+  const noticeId = status?.chatNoticeId ?? '';
+  if (!own && dismissed === '') setDismissed(null);
+  if (!own || status?.state !== 'ok' || dismissed === noticeId) return null;
+  const elsewhere = onRetry === undefined;
+  return (
+    <ToastCardNotice
+      intent="neutral"
+      title={
+        unavailable
+          ? SERVICE_CHATS_UNAVAILABLE_TITLE
+          : elsewhere
+            ? OWN_LOGIN_NOTICE_ELSEWHERE_TITLE
+            : OWN_LOGIN_NOTICE_TITLE
+      }
+      onDismiss={() => setDismissed(noticeId)}
+      dismissLabel={
+        unavailable
+          ? 'Dismiss Claude chat notice'
+          : OWN_LOGIN_NOTICE_DISMISS_LABEL
+      }
+      data-testid="own-login-notice"
+    >
+      <p>
+        {unavailable
+          ? elsewhere
+            ? SERVICE_CHATS_UNAVAILABLE_ELSEWHERE_MESSAGE
+            : SERVICE_CHATS_UNAVAILABLE_MESSAGE
+          : elsewhere
+            ? OWN_LOGIN_NOTICE_ELSEWHERE_MESSAGE
+            : OWN_LOGIN_NOTICE_MESSAGE}
+      </p>
     </ToastCardNotice>
   );
 }
@@ -246,7 +294,6 @@ function BackgroundServiceUnavailableNotice({
   const [restarting, setRestarting] = useState(false);
   const [restartUnavailable, setRestartUnavailable] = useState(false);
   const unavailable = status?.state === 'unavailable';
-  // Reached again: a later loss shows its notice even if this one was closed.
   if (!unavailable && closed) setClosed(false);
   if (!unavailable || closed) return null;
   const restartApp = status.recovery === 'restart_app';
@@ -300,7 +347,6 @@ function BackgroundServiceUnavailableNotice({
             value={copyAction.value}
             label={copyAction.label}
             variant="secondary"
-            // The toast's 28px action row, like the buttons beside it.
             size="sm"
             dataTestId={
               copyAction.forIt
@@ -340,7 +386,6 @@ function BackgroundServiceUnavailableNotice({
         </>
       }
     >
-      {/* The repair command is one token; it wraps instead of running under the actions. */}
       <p
         className={
           includesRepairCommand
@@ -351,7 +396,6 @@ function BackgroundServiceUnavailableNotice({
         {copy.message}
       </p>
       {dataFolderShared && !elsewhere && dataFolder ? (
-        // The path names the account; replay records a placeholder.
         <p
           className={`break-all ${REPLAY_BLOCK_CLASS}`}
           data-testid="background-service-notice-data-folder"
@@ -378,7 +422,6 @@ function BackgroundServiceUnavailableNotice({
           </TextLink>
         </p>
       ) : null}
-      {/* The outage's own copy and action say what to do next. */}
       {status.settingsHeld ? (
         <p data-testid="background-service-notice-settings-held">
           {SETTINGS_HELD_MESSAGE}

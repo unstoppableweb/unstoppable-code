@@ -3,7 +3,6 @@ import type {
   CanopyStartupClaimPort,
 } from './launcher-ports';
 
-/** Only the transport operations needed by the trusted cleanup adapter. */
 export interface CanopyRetainedStartupClaimPort {
   tryAcquire(
     signal: AbortSignal,
@@ -18,7 +17,6 @@ export interface CanopyRetainedStartupClaimPort {
   ): ReturnType<CanopyStartupClaimPort['release']>;
 }
 
-/** Eligibility is armed only by the launcher's confirmed-cleanup release path. */
 export function createRecoverableCanopyStartupClaim(
   port: () => Promise<CanopyRetainedStartupClaimPort>,
 ): CanopyStartupClaimPort {
@@ -34,7 +32,6 @@ export function createRecoverableCanopyStartupClaim(
         ...(eligible && { recoverOwnHandle: eligible }),
       });
       if (result.kind === 'acquired') {
-        // Return late capabilities for cleanup without making them retry-eligible.
         latest = signal.aborted ? undefined : result.handle;
         eligible = undefined;
       }

@@ -25,20 +25,11 @@ function currentLaunchPlatform(): 'darwin' | 'linux' | 'win32' {
   return host === 'win32' || host === 'darwin' ? host : 'linux';
 }
 
-/**
- * Retained Electron Claude worker/terminal paths share the daemon runner's
- * single `.claude.json` trust writer (CAN-9909 B4 Batch 2): one cross-process
- * lock around every read-modify-rename, so daemon and Electron launches cannot
- * drop each other's trust entries during the mixed rollout.
- */
 export async function ensureClaudeWorkspaceTrust(
   cwd: string,
   options: EnsureClaudeWorkspaceTrustOptions = {},
 ): Promise<EnsureClaudeWorkspaceTrustResult> {
   const requestedConfigPath = options.configPath ?? claudeGlobalConfigPath();
-  // Keep a user's symlinked (dotfile-managed) config working on the retained
-  // Electron path: write through to the link target, which the shared writer
-  // then locks and replaces as a regular file.
   const configPath = await realpath(requestedConfigPath).catch(
     () => requestedConfigPath,
   );

@@ -1,36 +1,19 @@
-import { ControlButton } from '@canopy/ui-shared/components';
-import {
-  SplitActionDivider,
-  WorkflowCreateCluster,
-} from '@canopy/ui-shared/components';
 import { type JSX, useId, useRef, useState } from 'react';
 import { Menu } from '@canopy/ui-shared';
+import { SplitButton } from '@canopy/ui-shared/primitives';
 import {
   ActionMenuItems,
   ActionMenuRowStyle,
 } from '@canopy/ui-shared/components';
-import { ChevronDownIcon } from '@canopy/ui-shared/icons';
 import { Hammer2Icon } from '@canopy/ui-shared/icons/AppIcons';
 
 export interface CreatePipelineSplitButtonProps {
-  /** Main action: start the AI interview in a new Cowork chat (CAN-3487). */
   onStartInterview: () => void;
-  /** Chevron menu action: open the manual pipeline builder. */
   onBuildManually: () => void;
-  /** Disables the split action while the interview chat is being created. */
   interviewPending?: boolean;
-  /**
-   * Prefix for the three stable test ids: `<prefix>` (main action),
-   * `<prefix>-menu` (chevron) and `<prefix>-manual` (Build manually row).
-   */
   testIdPrefix: string;
 }
 
-/**
- * The Pipelines tab's "New pipeline" split action. The main button
- * starts an AI interview in a normal Cowork chat; the chevron keeps the
- * manual builder one step away behind "Build manually".
- */
 export function CreatePipelineSplitButton({
   onStartInterview,
   onBuildManually,
@@ -43,38 +26,30 @@ export function CreatePipelineSplitButton({
   const menuId = useId();
 
   return (
-    <WorkflowCreateCluster
+    <div
       ref={clusterRef}
+      className="inline-flex"
       data-testid={`${testIdPrefix}-split`}
     >
-      <ControlButton
-        type="button"
+      <SplitButton
+        ref={chevronRef}
+        variant="primary"
+        size="sm"
         onClick={() => {
           setMenuOpen(false);
           onStartInterview();
         }}
         disabled={interviewPending}
-        aria-busy={interviewPending}
+        busy={interviewPending}
         data-testid={testIdPrefix}
-        presentation="workflow-create"
+        menuLabel="More ways to create a workflow"
+        menuOpen={menuOpen}
+        onMenuToggle={() => setMenuOpen((open) => !open)}
+        menuId={menuId}
+        menuTestId={`${testIdPrefix}-menu`}
       >
         New workflow
-      </ControlButton>
-      <SplitActionDivider />
-      <ControlButton
-        ref={chevronRef}
-        type="button"
-        onClick={() => setMenuOpen((open) => !open)}
-        aria-label="More ways to create a workflow"
-        aria-haspopup="menu"
-        aria-expanded={menuOpen}
-        aria-controls={menuOpen ? menuId : undefined}
-        disabled={interviewPending}
-        data-testid={`${testIdPrefix}-menu`}
-        presentation="workflow-create-menu"
-      >
-        <ChevronDownIcon size="sm" aria-hidden="true" />
-      </ControlButton>
+      </SplitButton>
       <Menu
         id={menuId}
         open={menuOpen}
@@ -106,6 +81,6 @@ export function CreatePipelineSplitButton({
           />
         </ActionMenuRowStyle>
       </Menu>
-    </WorkflowCreateCluster>
+    </div>
   );
 }

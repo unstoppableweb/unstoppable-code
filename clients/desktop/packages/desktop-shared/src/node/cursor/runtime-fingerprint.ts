@@ -7,23 +7,8 @@ import {
   MAX_UNPACKED_BYTES,
 } from '../../lib/cursor-runtime-limits';
 
-/** One verification at a time bounds disk and CPU pressure. */
 let pending: Promise<void> = Promise.resolve();
 
-/**
- * The full-tree digest of an installed Cursor runtime, for a process that
- * cannot load the desktop's bundled hash worker (the CLI).
- *
- * It computes exactly what the desktop's `runtime-hash-worker.ts` computes, so
- * the same pinned `filesSha256` verifies both: every regular file's SHA-256,
- * keyed by its `/`-separated relative path, sorted and hashed as JSON. Links
- * and other entry types are refused, required executables must be executable,
- * and the byte and entry limits match the installer's. A cross-check test in
- * `cursor-runtime.test.ts` pins the two together.
- *
- * It runs asynchronously in the calling process and stops between reads when
- * `signal` aborts. One verification runs at a time, as on the desktop.
- */
 export async function fingerprintCursorRuntime(
   directory: string,
   executables: readonly string[],

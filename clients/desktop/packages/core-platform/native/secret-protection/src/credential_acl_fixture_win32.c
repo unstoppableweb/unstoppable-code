@@ -1,4 +1,3 @@
-/* Test-only handle holder over the production mutex constructor. Never packaged. */
 #include "credential_context_win32.h"
 #include <node_api.h>
 #include <stdbool.h>
@@ -65,7 +64,6 @@ static napi_value corrupt(napi_env env, napi_callback_info info) {
   credential.Type = CRED_TYPE_GENERIC;
   credential.Persist = CRED_PERSIST_LOCAL_MACHINE;
   credential.TargetName = target;
-  /* Only the qualification fixture can create this malformed zero-byte item. */
   if (!CredWriteW(&credential, 0)) {
     napi_throw_error(env, NULL, "Corrupt-slot fixture write failed."); return NULL;
   }

@@ -11,6 +11,8 @@ import {
   type CanopyRetryDirective,
   type PublicationCommentEvent,
   type PublicationCommentListResult,
+  type PublicationRunShareParams,
+  type PublicationRunShareResult,
   type PublicationRunUnshareResult,
   type SharedRunCommentState,
 } from '@canopy/protocol/canopy-core';
@@ -21,46 +23,29 @@ import {
 import { CanopyOperationError } from '../../runtime/errors';
 import type { CanopyHandlerContext } from '../../runtime/types';
 import type { CloudAccountRequestPort } from '../cloud-account/request-port';
+import { SHARED_RUN_DELETE_BY_ID_CAPABILITY } from '@canopy/protocol/canopy-server';
 import { KeyedOutcomes } from '../operations/keyed-outcomes';
 import {
+  sharedRunCommentKey,
   sharedRunIdempotencyKey,
   type SharedRunCommentTarget,
 } from './run-comment-keys';
 import {
   countUnreadComments,
+  isHiddenFrom,
   type SharedRunCommentEntry,
   type SharedRunCommentRegistry,
 } from './run-comment-registry';
 import { commentStateOf, validatedMessage } from './run-comment-writes';
+import { createRunShares, type RunSharePorts } from './run-share';
 
-/*
- * The shared-run comment watch on core-daemon (CAN-10301 A2): the daemon is
- * the single writer of the comments registry, polls the watched runs through
- * the CAN-6997 Cloud account request port, and streams each change as
- * `core.publication.comment.events`, which Electron main relays to its
- * windows as runs:comments:updated. `list` reads a chat's comments and its
- * seen marker; `markSeen` advances that marker. The poll keeps main's former
- * poller's shape: slow by design, a bounded rotating window per tick, and a
- * run the Cloud no longer has (404 or 410) stops being watched.
- */
-
-/** Slow by design: comments are a review-loop signal, not a live channel. */
 export const COMMENT_POLL_INTERVAL_MS = 5 * 60_000;
-/** Runs polled per tick, so a heavy sharer cannot flood the Cloud. */
 export const MAX_RUNS_PER_TICK = 20;
-/** Minimum spacing between requested (focus) polls. */
 export const POLL_REQUEST_THROTTLE_MS = 60_000;
-/** How long a run whose reply was unreadable is left alone, first. */
+export const DELETED_CHAT_CONFIRM_MS = 60_000;
 export const UNREADABLE_RUN_BACKOFF_MS = 60 * 60_000;
-/** The longest such a run is left alone. */
 export const UNREADABLE_RUN_BACKOFF_MAX_MS = 24 * 60 * 60_000;
 
-/**
- * Runs whose reply the request port refused as unreadable: over its 5 MiB
- * cap (a Known limit, CAN-10309) or not JSON. Each is left alone for an hour,
- * doubling to a day, and logged once; its badge state is never touched, and
- * the other runs poll on (review 2).
- */
 export interface UnreadableRunBackoff {
   blocked(externalId: string): boolean;
   hit(chat: SharedRunCommentTarget, externalId: string): void;
@@ -83,8 +68,6 @@ export function createUnreadableRunBackoff(
         ? Math.min(previous.delayMs * 2, UNREADABLE_RUN_BACKOFF_MAX_MS)
         : UNREADABLE_RUN_BACKOFF_MS;
       runs.set(externalId, { until: now() + delayMs, delayMs });
-      // The port does not say how large the reply was, only that it was
-      // refused: the cap is named instead.
       if (!previous)
         report?.({
           chat,
@@ -97,13 +80,11 @@ export function createUnreadableRunBackoff(
     },
   };
 }
-/** markSeen writes one module holds at once, timed-out ones included. */
 const MAX_PENDING_MARKS = 512;
 
 const RUN_COMMENTS_CAPABILITY = 'run-comments-v1';
-/** Hosted run CRUD, which the unshare's delete needs. */
 const RUNS_CAPABILITY = 'runs-crud-v1';
-/** How long an unshare waits to drop its watch, as main's unwatch did. */
+const CONFIRM_BATCH = 20;
 export const UNSHARE_UNWATCH_BUDGET_MS = 10_000;
 
 const NEVER: CanopyRetryDirective = { kind: 'never' };
@@ -128,70 +109,50 @@ function operationError(
   });
 }
 
-/** A poll failure worth a diagnostic: the badge lags until a later tick. */
 export interface CommentPollFailure {
   readonly chat: SharedRunCommentTarget;
   readonly error: string;
 }
 
+export type SharedChatStanding = 'kept' | 'deleted' | 'unknown';
+
 export interface PublicationCommentWatchPorts {
   readonly requests: CloudAccountRequestPort;
-  /** `/api/v1/{apiNamespace}`: the hosted runs routes sit under it. */
   readonly apiPrefix: string;
-  /**
-   * As the writes' port: null when the account holds no capability list, or
-   * the answer is unknown (a failed refresh). With `account`, the answer is
-   * for that account only: another held account answers null, with no
-   * refresh under its key (review 9).
-   */
   supports(capability: string, account?: string): Promise<boolean | null>;
-  /**
-   * The hosted run id in the chat's committed share metadata, or null when
-   * the chat is not shared. Throws `capability_unavailable` for a chat scope
-   * this daemon does not serve.
-   */
   sharedRun(chat: SharedRunCommentTarget): Promise<string | null>;
+  chatStandings(
+    chats: readonly SharedRunCommentTarget[],
+  ): Promise<readonly SharedChatStanding[]>;
   readonly registry: SharedRunCommentRegistry;
+  readonly prepareShare: RunSharePorts['prepare'];
+  readonly shareRegistrations: RunSharePorts['registrations'];
   readonly reportPollFailure?: (failure: CommentPollFailure) => void;
+  readonly reportSweepFailure?: (error: unknown) => void;
   readonly now?: () => number;
   readonly intervalMs?: number;
-  /** Called once each poll pass ends, whatever it found. */
   readonly onPollSettled?: () => void;
 }
 
-/** What one poll of a run found. */
 type PollOutcome =
   | { readonly kind: 'detail'; readonly body: unknown }
-  // The Cloud no longer has the run, or this account lost it.
   | { readonly kind: 'gone' }
-  // No account to poll with: the whole tick stops, quietly.
   | { readonly kind: 'halt' }
-  // The reply could not be read: over the cap, or not JSON.
   | { readonly kind: 'unreadable' }
   | { readonly kind: 'failed'; readonly error: string };
 
 export interface CommentWatchPoller {
+  boundAccount(): string | undefined;
   start(): void;
   stop(): void;
-  /** One pass; never throws. */
   pollOnce(): Promise<void>;
-  /** A throttled early pass: false when one ran recently or is running. */
   request(): boolean;
-  /**
-   * A desktop relay's listener, under the account it names. The poll runs only
-   * while relays are listening under one account, and reads as that account.
-   */
   subscribe(
     listener: (event: PublicationCommentEvent) => void,
     account: string | undefined,
   ): () => void;
 }
 
-/**
- * The run's comments-only reply (CAN-10309): its messages, threads, revision
- * and viewer, never its diff or transcript, so a large run stays under the
- * request port's 5 MiB cap. An older Cloud ignores the query.
- */
 function runCommentsPath(apiPrefix: string, externalId: string): string {
   return `${apiPrefix}/runs/${encodeURIComponent(externalId)}?view=comments`;
 }
@@ -208,10 +169,6 @@ export function createCommentWatchPoller(
     (event: PublicationCommentEvent) => void,
     string | undefined
   >();
-  // The account every listening relay names, or none: no relay listening,
-  // one naming no account (signed out), or two that disagree. Without it the
-  // poll waits, so nothing polled goes unheard, and a signed-out desktop's
-  // key is never used (review 2).
   const boundAccount = (): string | undefined => {
     const accounts = new Set(listeners.values());
     if (accounts.size !== 1) return undefined;
@@ -251,7 +208,6 @@ export function createCommentWatchPoller(
           return { kind: 'failed', error: `request refused: ${result.reason}` };
       }
     }
-    // A gateway's 404 is not the Cloud's: only its JSON refusal drops a run.
     if (
       (result.status === 404 || result.status === 410) &&
       validatedMessage(result.body) !== undefined
@@ -262,7 +218,6 @@ export function createCommentWatchPoller(
     return { kind: 'detail', body: result.body };
   };
 
-  /** Sends an event only to the listeners bound to the account it was read as. */
   const emit = (event: PublicationCommentEvent, account: string): void => {
     for (const [listener, bound] of Array.from(listeners.entries()))
       if (bound === account) listener(event);
@@ -273,23 +228,14 @@ export function createCommentWatchPoller(
     account: string,
   ): Promise<boolean> => {
     if (backoff.blocked(entry.externalId)) return true;
-    // The account's last listener may have gone while the tick waited: no
-    // hosted read under a key it no longer holds (review 11).
     if (boundAccount() !== account) return false;
     const outcome = await fetchRun(entry.externalId, account);
-    // The account switched during the fetch: nothing read as the old one is
-    // recorded, and the tick ends (review 2).
     if (boundAccount() !== account) return false;
     switch (outcome.kind) {
       case 'halt':
         return false;
       case 'gone':
-        // Dropped only while the account it was read as is still bound,
-        // checked just before the write (review 4).
-        await ports.registry.unregister(
-          entry,
-          () => boundAccount() === account,
-        );
+        await ports.registry.hide(entry, account);
         return true;
       case 'failed':
         ports.reportPollFailure?.({ chat: entry, error: outcome.error });
@@ -310,11 +256,18 @@ export function createCommentWatchPoller(
     }
     const detail = parsed.data;
     backoff.clear(entry.externalId);
+    if (
+      entry.accountId === undefined &&
+      detail.viewerUserId !== null &&
+      detail.author?.userId === detail.viewerUserId &&
+      (await ports.sharedRun(entry).catch(() => null)) === entry.externalId
+    )
+      await ports.registry.register(
+        { ...entry, accountId: account },
+        { ifWatched: true },
+      );
     if (detail.commentRevision <= entry.lastPolledCommentRevision) return true;
     const { unreadCount, ownCommentsOnly } = countUnreadComments(detail, entry);
-    // Committed only while the account the run was read as is still bound,
-    // checked just before the file is replaced: a switch while the write
-    // waited or ran records nothing (reviews 3 and 4).
     const updated = await ports.registry.recordPolled(
       entry,
       {
@@ -324,9 +277,7 @@ export function createCommentWatchPoller(
       },
       () => boundAccount() === account,
     );
-    if (!updated) return false;
-    // Decide from the row as it is now: a markSeen that landed during the
-    // fetch must not relight the badge it just cleared.
+    if (!updated) return boundAccount() === account;
     if (detail.commentRevision <= updated.lastSeenCommentRevision) return true;
     emit(
       {
@@ -350,12 +301,13 @@ export function createCommentWatchPoller(
     try {
       const account = boundAccount();
       if (account === undefined) return;
-      // Cheapest gate first: nothing watched means no capability read.
       if (!(await ports.registry.hasEntries())) return;
-      // Then a Cloud without comments skips the tick and its cursor advance.
       if ((await ports.supports(RUN_COMMENTS_CAPABILITY, account)) === false)
         return;
-      const window = await ports.registry.claimWindow(MAX_RUNS_PER_TICK);
+      const window = await ports.registry.claimWindow(
+        MAX_RUNS_PER_TICK,
+        account,
+      );
       for (const entry of window) {
         let more: boolean;
         try {
@@ -370,8 +322,6 @@ export function createCommentWatchPoller(
         if (!more) return;
       }
     } catch {
-      // A registry read degrades to empty and a write failure ends the tick;
-      // the next tick retries. A background poll never throws.
     } finally {
       running = false;
       ports.onPollSettled?.();
@@ -379,12 +329,12 @@ export function createCommentWatchPoller(
   };
 
   return {
+    boundAccount,
     start(): void {
       if (timer) return;
       timer = setInterval(() => {
         void pollOnce();
       }, ports.intervalMs ?? COMMENT_POLL_INTERVAL_MS);
-      // A pending poll never keeps the daemon alive.
       timer.unref?.();
     },
     stop(): void {
@@ -427,11 +377,6 @@ function keyReused(): CanopyOperationError {
   );
 }
 
-/**
- * `core.publication.comment.list`, `.markSeen`, `.watch`, `.unwatch`,
- * `.poll` and `.events` over one registry and one poller, and
- * `core.publication.run.unshare`, which ends the run's watch as it deletes it.
- */
 export function createCorePublicationCommentWatchModule(
   ports: PublicationCommentWatchPorts,
 ): RuntimeModule {
@@ -440,6 +385,24 @@ export function createCorePublicationCommentWatchModule(
     ports.reportPollFailure,
   );
   const poller = createCommentWatchPoller(ports, backoff);
+  const now = ports.now ?? ((): number => Date.now());
+  const runShares = createRunShares({
+    requests: ports.requests,
+    apiPrefix: ports.apiPrefix,
+    supports: (capability, account) => ports.supports(capability, account),
+    prepare: ports.prepareShare,
+    register: (target) => ports.registry.register(target),
+    unregister: (target, externalId) =>
+      ports.registry.unregister(target, undefined, externalId),
+    registrations: ports.shareRegistrations,
+    reportRegistrationFailure: (chat, error) =>
+      ports.reportPollFailure?.({
+        chat,
+        error: `shared run registration: ${
+          error instanceof Error ? error.message : String(error)
+        }`,
+      }),
+  });
 
   const expectedAccount = (
     context: CanopyHandlerContext,
@@ -448,13 +411,11 @@ export function createCorePublicationCommentWatchModule(
     return raw ? { expectedAccountId: raw } : {};
   };
 
-  /** The run's comments now, as one hosted read; null when signed out. */
   const readComments = async (
     chat: SharedRunCommentTarget,
     externalId: string,
     context: CanopyHandlerContext,
   ): Promise<SharedRunCommentState | null> => {
-    // A run whose reply was unreadable reads as no comments, quietly.
     if (backoff.blocked(externalId)) return null;
     const result = await ports.requests.request({
       audience: {
@@ -468,13 +429,9 @@ export function createCorePublicationCommentWatchModule(
     });
     if (result.kind === 'refused') {
       switch (result.reason) {
-        // No account: "no comments", so a signed-out chat UI never breaks.
         case 'inactive':
         case 'no_cloud':
           return null;
-        // This list names an account the daemon doesn't hold yet (its
-        // credential is still arriving after a sign-in): retry, never "no
-        // comments" (review 11).
         case 'signed_out':
           throw operationError(
             'unavailable',
@@ -515,7 +472,6 @@ export function createCorePublicationCommentWatchModule(
       }
     }
     if (result.status === 404 && validatedMessage(result.body) !== undefined)
-      // Hosted answers a lost grant and a missing run with the same 404.
       throw operationError(
         'not_found',
         validatedMessage(result.body) ?? 'The shared run was not found.',
@@ -534,6 +490,22 @@ export function createCorePublicationCommentWatchModule(
     return comments;
   };
 
+  const tolerateRegistryFailure = async (
+    chat: SharedRunCommentTarget,
+    update: Promise<void>,
+  ): Promise<void> => {
+    try {
+      await update;
+    } catch (error) {
+      ports.reportPollFailure?.({
+        chat,
+        error: `registry update: ${
+          error instanceof Error ? error.message : String(error)
+        }`,
+      });
+    }
+  };
+
   const list = async (
     params: SharedRunCommentTarget,
     context: CanopyHandlerContext,
@@ -544,8 +516,6 @@ export function createCorePublicationCommentWatchModule(
     try {
       externalId = await ports.sharedRun(params);
     } catch (error) {
-      // A scope this daemon does not serve reads as "no comments", as a
-      // Cloud without comment routes does (a Known limit, CAN-10301).
       if (
         error instanceof CanopyOperationError &&
         error.payload.kind === 'capability_unavailable'
@@ -555,36 +525,38 @@ export function createCorePublicationCommentWatchModule(
     }
     if (!externalId) return { comments: null, lastSeenCommentRevision };
     const expectedAccountId = context.metadata.expectedCloudAccountId;
-    // A list naming no account makes no hosted request, a capability
-    // refresh included; a named one is checked for that account (review 9).
     if (
       expectedAccountId !== undefined &&
       (await ports.supports(RUN_COMMENTS_CAPABILITY, expectedAccountId)) ===
         false
     )
       return { comments: null, lastSeenCommentRevision };
-    // Backfill a run shared before comments shipped, best effort: a failed
-    // write must never turn "show me the comments" into an error. A chat
-    // that watches another run keeps it: sharing watches the new run, and
-    // this call's run may be the stale one (review 4). A run the row does
-    // not name starts unseen.
     const watched = entry?.externalId === externalId;
     if (!entry)
       await ports.registry
-        .register({ ...params, externalId }, { ifUnwatched: true })
+        .register(
+          {
+            ...params,
+            externalId,
+          },
+          { ifUnwatched: true },
+        )
         .catch(() => undefined);
     const seen = watched ? lastSeenCommentRevision : 0;
-    // No account named: no hosted read, so a key the daemon still holds
-    // while a sign-out settles never answers for a signed-out desktop.
     if (expectedAccountId === undefined)
       return { comments: null, lastSeenCommentRevision: seen };
-    return {
-      comments: await readComments(params, externalId, context),
-      lastSeenCommentRevision: seen,
-    };
+    const comments = await readComments(params, externalId, context);
+    if (comments && entry && watched && isHiddenFrom(entry, expectedAccountId))
+      await tolerateRegistryFailure(
+        params,
+        ports.registry.register(
+          { ...params, externalId },
+          { shownTo: expectedAccountId },
+        ),
+      );
+    return { comments, lastSeenCommentRevision: seen };
   };
 
-  // Only a failure that offers a retry may run again under its key.
   const marks = new KeyedOutcomes<{
     seenRevision: number;
     unreadCount: number;
@@ -606,7 +578,6 @@ export function createCorePublicationCommentWatchModule(
     context: CanopyHandlerContext,
   ): Promise<{ seenRevision: number; unreadCount: number }> =>
     marks.run(context, params, async () => {
-      // A deadline frees the call but not its queued write: bound them.
       if (pending >= MAX_PENDING_MARKS)
         throw operationError(
           'unavailable',
@@ -619,8 +590,6 @@ export function createCorePublicationCommentWatchModule(
           params.publicationId,
           params.throughRevision,
           () => {
-            // A cancelled call writes nothing; a deadline only means the
-            // caller stopped waiting, so the mark still lands.
             if (context.signal.aborted && context.signal.reason !== 'deadline')
               throw operationError(
                 'cancelled',
@@ -640,21 +609,6 @@ export function createCorePublicationCommentWatchModule(
       }
     });
 
-  /**
-   * `core.publication.run.unshare` (CAN-9910): the hosted run is hard-deleted
-   * by the chat's clientLocalRunId (never a stored externalId, which can be
-   * stale), as the account the caller names, then the chat stops being
-   * watched. The Cloud answers a missing run and one this account may not
-   * delete with the same 404, which is `unshared: false`, so a chat unshared
-   * from another device still converges.
-   *
-   * Nothing is sent for a caller that names no account, a Cloud whose run
-   * CRUD is not confirmed (`runs-crud-v1` must be listed, as main's client
-   * required, so a proxy's 404 never reads as an unshare), or a call that
-   * ended first. A failure before the send may be retried as is. One after
-   * it is never retried: the delete may have landed, and a re-share reuses
-   * the chat's clientLocalRunId, so a blind retry could delete the new run.
-   */
   const unshareRun = async (
     params: SharedRunCommentTarget,
     context: CanopyHandlerContext,
@@ -666,14 +620,57 @@ export function createCorePublicationCommentWatchModule(
         'An unshare must name the signed-in cloud account.',
         NEVER,
       );
-    // A deadline could end a delete that may have landed as a retryable
-    // deadline_exceeded, and a re-share reuses the run key. Main sends none.
     if (context.metadata.deadlineAt !== undefined)
       throw operationError(
         'invalid_argument',
         'An unshare takes no deadline.',
         NEVER,
       );
+    return runShares.stop(params, expectedAccountId, () =>
+      sendUnshare(params, expectedAccountId, context.signal),
+    );
+  };
+
+  const shareRun = (
+    params: PublicationRunShareParams,
+    context: CanopyHandlerContext,
+  ): Promise<PublicationRunShareResult> => {
+    const { expectedAccountId } = expectedAccount(context);
+    if (expectedAccountId === undefined)
+      throw operationError(
+        'failed_precondition',
+        'A share must name the signed-in cloud account.',
+        NEVER,
+      );
+    if (context.metadata.deadlineAt !== undefined)
+      throw operationError(
+        'invalid_argument',
+        'A share takes no deadline.',
+        NEVER,
+      );
+    if (
+      (params.shareScope === 'team' && params.teamId === undefined) ||
+      (params.shareScope === 'organization' &&
+        params.organizationId === undefined)
+    )
+      throw operationError(
+        'invalid_argument',
+        'A share must name the team or organization it goes to.',
+        NEVER,
+      );
+    return runShares.share(params, expectedAccountId, context.signal);
+  };
+
+  const notSharedBy = new Set<string>();
+  const sweepKey = (account: string, externalId: string): string =>
+    `${account}\n${externalId}`;
+
+  const sendUnshare = async (
+    params: SharedRunCommentTarget & { readonly accountId?: string },
+    expectedAccountId: string,
+    signal: AbortSignal,
+    deletedRunId?: string,
+  ): Promise<PublicationRunUnshareResult> => {
     const supported = await ports.supports(RUNS_CAPABILITY, expectedAccountId);
     if (supported === false)
       throw operationError(
@@ -687,19 +684,19 @@ export function createCorePublicationCommentWatchModule(
         'Shared runs could not be confirmed on this server. Try again.',
         SAME_REQUEST,
       );
-    if (context.signal.aborted)
+    if (signal.aborted)
       throw operationError(
         'cancelled',
         'The unshare was cancelled before it was sent.',
         NEVER,
       );
-    const clientLocalRunId = sharedRunIdempotencyKey(
-      params.projectId,
-      params.worktreeId,
-      params.chatId,
-    );
-    // The row as the delete found it: cleanup drops only this watch, never
-    // one a concurrent share installed meanwhile.
+    const runId =
+      deletedRunId ??
+      sharedRunIdempotencyKey(
+        params.projectId,
+        params.worktreeId,
+        params.chatId,
+      );
     const watchedBefore = await ports.registry.find(params).catch(() => null);
     const result = await ports.requests.request({
       audience: {
@@ -707,10 +704,10 @@ export function createCorePublicationCommentWatchModule(
         key: randomUUID(),
       },
       method: 'DELETE',
-      path: `${ports.apiPrefix}/runs/${encodeURIComponent(clientLocalRunId)}`,
+      path: `${ports.apiPrefix}/runs/${encodeURIComponent(runId)}`,
       expectedAccountId,
       requireValidated401: true,
-      signal: context.signal,
+      signal,
     });
     const uncertain = (): CanopyOperationError =>
       operationError(
@@ -719,6 +716,8 @@ export function createCorePublicationCommentWatchModule(
         NEVER,
       );
     let unshared: boolean;
+    let unsharedId: unknown;
+    let answeredById = false;
     if (result.kind === 'refused') {
       switch (result.reason) {
         case 'inactive':
@@ -728,14 +727,12 @@ export function createCorePublicationCommentWatchModule(
             'The background service has no cloud account for shared runs.',
             NEVER,
           );
-        // Custody is still catching up with a sign-in: nothing was sent.
         case 'signed_out':
           throw operationError(
             'unavailable',
             'The background service is still signing in to your cloud account. Try again.',
             SAME_REQUEST,
           );
-        // Custody could not be read or moved: nothing was sent.
         case 'unavailable':
         case 'stale':
         case 'source_failed':
@@ -744,7 +741,6 @@ export function createCorePublicationCommentWatchModule(
             'The cloud account is unavailable. Try again.',
             SAME_REQUEST,
           );
-        // Before the send, or the Cloud's own 401: nothing was deleted.
         case 'session_expired':
         case 'rejected':
           throw operationError(
@@ -767,13 +763,10 @@ export function createCorePublicationCommentWatchModule(
             'The unshare request could not be sent.',
             NEVER,
           );
-        // `revoked`, `unreachable`, `invalid_response`: the request may have
-        // reached the Cloud.
         default:
           throw uncertain();
       }
     }
-    // A gateway's 404 is not the Cloud's: only its JSON refusal means gone.
     const refusedWith = validatedMessage(result.body);
     if (result.status === 404 && refusedWith !== undefined) {
       unshared = false;
@@ -781,7 +774,6 @@ export function createCorePublicationCommentWatchModule(
       (result.status === 400 || result.status === 403) &&
       refusedWith !== undefined
     ) {
-      // The Cloud's own refusal: nothing was deleted.
       throw operationError(
         result.status === 400 ? 'invalid_argument' : 'permission_denied',
         refusedWith,
@@ -790,32 +782,61 @@ export function createCorePublicationCommentWatchModule(
     } else if (result.status < 200 || result.status > 299) {
       throw uncertain();
     } else {
-      const answered: unknown =
+      const body =
         typeof result.body === 'object' &&
         result.body !== null &&
         !Array.isArray(result.body)
-          ? Reflect.get(result.body, 'unshared')
-          : undefined;
+          ? result.body
+          : {};
+      const answered: unknown = Reflect.get(body, 'unshared');
       if (typeof answered !== 'boolean') throw uncertain();
       unshared = answered;
+      unsharedId = Reflect.get(body, 'externalId');
+      answeredById = deletedRunId !== undefined && unsharedId === deletedRunId;
     }
-    await dropWatchAfterUnshare(params, watchedBefore?.externalId ?? null);
+    if (deletedRunId === undefined) {
+      if (
+        watchedBefore &&
+        (watchedBefore.accountId === expectedAccountId ||
+          (watchedBefore.accountId === undefined &&
+            unshared &&
+            (unsharedId === undefined ||
+              watchedBefore.externalId === unsharedId)))
+      )
+        await dropWatchAfterUnshare(params, watchedBefore.externalId);
+      else
+        await tolerateRegistryFailure(
+          params,
+          dropReplacedAfterUnshare(params, expectedAccountId, unsharedId),
+        );
+    } else if (
+      unshared ||
+      (answeredById && params.accountId === expectedAccountId)
+    ) {
+      await dropWatchAfterUnshare(params, deletedRunId);
+      await ports.registry.dropReplaced(deletedRunId);
+    } else notSharedBy.add(sweepKey(expectedAccountId, deletedRunId));
     return { unshared };
   };
 
-  /**
-   * The threads cascaded away with the run, so its watch goes too: only the
-   * run the delete found watched, compared in the registry's own serialized
-   * update, never a run a concurrent share watched since. Nothing watched
-   * before the delete means nothing to drop. Best effort and bounded, as
-   * main's unwatch was: the unshare is already done, and a row left behind
-   * is dropped by its next poll (404).
-   */
+  const dropReplacedAfterUnshare = async (
+    chat: SharedRunCommentTarget,
+    account: string,
+    unsharedId: unknown,
+  ): Promise<void> => {
+    for (const run of await ports.registry.replaced())
+      if (
+        sharedRunCommentKey(run) === sharedRunCommentKey(chat) &&
+        (run.accountId === account ||
+          (run.accountId === undefined && run.externalId === unsharedId))
+      )
+        await ports.registry.dropReplaced(run.externalId);
+  };
+
   const dropWatchAfterUnshare = async (
     chat: SharedRunCommentTarget,
-    externalIdBefore: string | null,
+    externalIdBefore: string,
   ): Promise<void> => {
-    if (externalIdBefore === null) return;
     let timer: ReturnType<typeof setTimeout> | undefined;
     const bounded = new Promise<void>((resolve) => {
       timer = setTimeout(resolve, UNSHARE_UNWATCH_BUDGET_MS);
@@ -831,6 +852,112 @@ export function createCorePublicationCommentWatchModule(
     clearTimeout(timer);
   };
 
+  const deletedSince = new Map<string, number>();
+  let sweeping: AbortController | null = null;
+  let confirmTimer: ReturnType<typeof setTimeout> | null = null;
+
+  const unshareDeletedChats = async (): Promise<void> => {
+    if (sweeping) return;
+    const account = poller.boundAccount();
+    if (account === undefined) return;
+    const sweep = new AbortController();
+    sweeping = sweep;
+    try {
+      const listed = [
+        ...(await ports.registry.entries()),
+        ...(await ports.registry.replaced()),
+      ];
+      const deletedPages = async (
+        runs: typeof listed,
+      ): Promise<Set<string>> => {
+        const pages = new Set(runs.map(({ externalId }) => externalId));
+        const chats = listed.filter(({ externalId }) => pages.has(externalId));
+        const standings = await ports.chatStandings(chats);
+        chats.forEach(({ externalId }, index) => {
+          if (standings[index] !== 'deleted') pages.delete(externalId);
+        });
+        return pages;
+      };
+      const owned = listed.filter(
+        ({ accountId, externalId }) =>
+          accountId === account &&
+          !notSharedBy.has(sweepKey(account, externalId)),
+      );
+      if (
+        owned.length > 0 &&
+        (await ports.supports(SHARED_RUN_DELETE_BY_ID_CAPABILITY, account)) !==
+          true
+      ) {
+        deletedSince.clear();
+        return;
+      }
+      const keys = await deletedPages(owned);
+      const at = now();
+      const deleted = owned.filter(({ externalId }) => keys.has(externalId));
+      for (const key of Array.from(deletedSince.keys()))
+        if (!keys.has(key)) deletedSince.delete(key);
+      const due = deleted.filter(({ externalId }) => {
+        const since = deletedSince.get(externalId);
+        if (since === undefined) deletedSince.set(externalId, at);
+        return since !== undefined && at - since >= DELETED_CHAT_CONFIRM_MS;
+      });
+      let confirmed = new Set<string>();
+      for (const [index, chat] of due.entries()) {
+        const key = chat.externalId;
+        if (index % CONFIRM_BATCH === 0)
+          confirmed = await deletedPages(
+            due.slice(index, index + CONFIRM_BATCH),
+          );
+        if (!confirmed.has(key)) continue;
+        if (sweep.signal.aborted || poller.boundAccount() !== account) return;
+        await sendUnshare(chat, account, sweep.signal, chat.externalId).then(
+          () => {
+            deletedSince.delete(key);
+          },
+          (error: unknown) =>
+            ports.reportPollFailure?.({
+              chat,
+              error: `unshare after delete: ${
+                error instanceof Error ? error.message : String(error)
+              }`,
+            }),
+        );
+      }
+      if (due.length < deleted.length && !sweep.signal.aborted) confirmSoon();
+    } catch (error) {
+      ports.reportSweepFailure?.(error);
+    } finally {
+      sweeping = null;
+    }
+  };
+
+  const confirmSoon = (): void => {
+    if (confirmTimer) return;
+    confirmTimer = setTimeout(() => {
+      confirmTimer = null;
+      void unshareDeletedChats();
+    }, DELETED_CHAT_CONFIRM_MS);
+    confirmTimer.unref?.();
+  };
+
+  let sweepTimer: ReturnType<typeof setInterval> | null = null;
+
+  const startSweeps = (): void => {
+    sweepTimer ??= setInterval(() => {
+      void unshareDeletedChats();
+    }, ports.intervalMs ?? COMMENT_POLL_INTERVAL_MS);
+    sweepTimer.unref?.();
+  };
+
+  const stopSweeps = (): void => {
+    if (sweepTimer) clearInterval(sweepTimer);
+    if (confirmTimer) clearTimeout(confirmTimer);
+    sweepTimer = null;
+    confirmTimer = null;
+    sweeping?.abort();
+    deletedSince.clear();
+  };
+
   return defineRuntimeModule({
     name: 'core.publication.comment.watch',
     plane: 'core',
@@ -838,8 +965,18 @@ export function createCorePublicationCommentWatchModule(
       {
         name: 'core.publication.comment.watch',
         plane: 'core',
-        start: (): void => poller.start(),
-        stop: { 4: (): void => poller.stop() },
+        start: (): void => {
+          poller.start();
+          startSweeps();
+          void runShares.start();
+        },
+        stop: {
+          4: async (): Promise<void> => {
+            stopSweeps();
+            poller.stop();
+            await runShares.close();
+          },
+        },
       },
     ],
     definitions: {
@@ -860,15 +997,27 @@ export function createCorePublicationCommentWatchModule(
           markSeen(params, context),
         'core.publication.comment.watch': async (
           params,
+          context,
         ): Promise<{ watched: true }> => {
-          await ports.registry.register(params);
+          const { expectedAccountId } = expectedAccount(context);
+          await ports.registry.register({
+            ...params,
+            ...(expectedAccountId === undefined
+              ? {}
+              : { accountId: expectedAccountId }),
+          });
           return { watched: true };
         },
         'core.publication.comment.unwatch': async (params) => ({
           removed: await ports.registry.unregister(params),
         }),
-        'core.publication.comment.poll': () =>
-          Promise.resolve({ started: poller.request() }),
+        'core.publication.comment.poll': () => {
+          const started = poller.request();
+          if (started) void unshareDeletedChats();
+          return Promise.resolve({ started });
+        },
+        'core.publication.run.share': async (params, context) =>
+          shareRun(params, context),
         'core.publication.run.unshare': (params, context) =>
           unshareRun(params, context),
       },

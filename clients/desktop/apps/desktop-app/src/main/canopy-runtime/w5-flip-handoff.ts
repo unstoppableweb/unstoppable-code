@@ -35,41 +35,20 @@ import {
 import type { W5FlipHandoffInput } from './w5-flip-handoff-sequence';
 import type { W5BackupRefusal } from '@canopy/core-runtime/node/w5/backup';
 
-/*
- * TRANSITIONAL (CAN-5543, GB12): the flip launch's W5 startup. Installs the
- * W5 store at once, so no W5 call reaches the in-process commit log, and runs
- * the handoff behind it; W5 calls wait for it while the rest of startup goes
- * on (Q3(b)). It runs on every launch of a flip build, never assuming what
- * ran before, so a launch that skipped releases walks the whole migration.
- * Remove at W15.
- */
-
 export type W5FlipHandoffStatus =
   | { readonly state: 'pending' | 'ready' }
-  /**
-   * Direct reads, no writes; `daemon_unavailable` is its own warning. Never
-   * retried in process: the in-process host stays stopped, so the backup
-   * cannot rerun; the next launch retries. A `ready` store's session
-   * reconnects through its lease.
-   */
   | {
       readonly state: 'degraded';
       readonly reason: W5HandoffFailure;
       readonly detail?: string;
     };
 
-/** A handoff code missing from the notice's contract fails to compile here. */
 function handoffFailureCode(
   reason: Exclude<W5HandoffFailure, 'cancelled'>,
 ): BackgroundServiceHandoffFailure {
   return reason;
 }
 
-/**
- * The launch facts the notice's diagnostics carry (CAN-8317). A value missing
- * from the notice's contract fails to compile here. The claim `cause` stays
- * in the log.
- */
 function handoffLaunchFacts(
   launch: CanopyLaunchDetails & {
     readonly stage?: W5HandoffStage;
@@ -89,8 +68,6 @@ function handoffLaunchFacts(
     ...(signal && { signal }),
     ...(nativeStage && { nativeStage }),
     ...(win32Error !== undefined && { win32Error }),
-    // The notice's Remote Control contract has no pre-spawn step; that fact
-    // stays in main.log and background-service.log (CAN-10181).
     ...(operation && operation !== 'pre_spawn' && { operation }),
     ...(privacy && { privacy }),
     ...(portKind && { portKind }),
@@ -102,12 +79,10 @@ let status: W5FlipHandoffStatus | undefined;
 let settled: Promise<void> | undefined;
 const owner = new AbortController();
 
-/** `undefined` until a flip build starts it; the GB4 warning's input. */
 export function getW5FlipHandoffStatus(): W5FlipHandoffStatus | undefined {
   return status;
 }
 
-/** Every backup refusal: a `Record` so a new refusal must be listed here. */
 const BACKUP_REFUSAL_CODES: Record<W5BackupRefusal, true> = {
   'incomplete-backup': true,
   'corrupt-backup': true,
@@ -119,11 +94,6 @@ const BACKUP_REFUSAL_CODES: Record<W5BackupRefusal, true> = {
   'exclusive-required': true,
 };
 
-/**
- * Path-free handoff sub-reasons the diagnostic may keep verbatim: the backup
- * refusals and the flip step's and store's own codes. Anything else is
- * `other`, since `detail` is an open string (CAN-7316).
- */
 const W5_HANDOFF_DETAIL_CODES: ReadonlySet<string> = new Set([
   ...Object.keys(BACKUP_REFUSAL_CODES),
   'completion-invalid',
@@ -133,7 +103,6 @@ const W5_HANDOFF_DETAIL_CODES: ReadonlySet<string> = new Set([
   'handoff-not-started',
 ]);
 
-/** `<stage or unknown>: <failure>[: <detail code>]`, from closed codes only. */
 function w5HandoffDegradedReason(failure: W5DaemonHandoffError): string {
   const { detail } = failure;
   const code =
@@ -143,11 +112,6 @@ function w5HandoffDegradedReason(failure: W5DaemonHandoffError): string {
   return `${failure.stage ?? 'unknown'}: ${failure.reason}${code}`;
 }
 
-/**
- * Persists the failure to app-events, which feedback bundles include on every
- * platform, unlike `main.log` on win32 (CAN-7316). Best effort and never
- * awaited: a diagnostics failure cannot change or delay the handoff outcome.
- */
 function recordW5HandoffDegraded(failure: W5DaemonHandoffError): void {
   void import('../observability')
     .then(({ getObservabilityService }) =>
@@ -162,11 +126,6 @@ function recordW5HandoffDegraded(failure: W5DaemonHandoffError): void {
     .catch(() => undefined);
 }
 
-/**
- * After W11 admission and before any W5 call. With legacy rows it does
- * nothing: no store, no daemon contact, no backup or marker read. The
- * returned promise settles with the handoff; it never rejects.
- */
 export function startW5FlipHandoff(input: W5FlipHandoffInput): Promise<void> {
   if (!isW5DaemonFlipCompiled()) return Promise.resolve();
   if (settled) return settled;
@@ -180,7 +139,6 @@ export function startW5FlipHandoff(input: W5FlipHandoffInput): Promise<void> {
       (store) => {
         status = { state: 'ready' };
         noteElectronW5Handoff('ready');
-        // CAN-7155: warm the read cache; first readers wait on the warm.
         void import('./w5-read-cache')
           .then((readCache) =>
             readCache.isDesktopW5ReadCacheSelected()
@@ -208,8 +166,6 @@ export function startW5FlipHandoff(input: W5FlipHandoffInput): Promise<void> {
             : (failure.underlying ?? failure);
         if (failure.reason === 'cancelled') noteElectronW5Handoff('cancelled');
         else {
-          // Content-free on every platform: the failing step, errno, port kind
-          // (CAN-7137) and any private-path cause (CAN-7917).
           const launch = {
             stage: failure.stage,
             errorKind: toCanopyClientError(launchError).payload.kind,
@@ -218,8 +174,6 @@ export function startW5FlipHandoff(input: W5FlipHandoffInput): Promise<void> {
           };
           noteElectronW5Handoff(
             'degraded',
-            // A restart alone can't help while another account can reach
-            // the folder, or while a security policy blocks the service.
             canopyPathSharedWithAnotherAccount(launchError)
               ? 'data_folder_shared'
               : noteSecurityPolicyBlock(launchError)
@@ -234,8 +188,6 @@ export function startW5FlipHandoff(input: W5FlipHandoffInput): Promise<void> {
               reason: failure.reason,
               detail: failure.detail,
               ...w5FailureDiagnostics(failure),
-              // Closed values: why the record guard gave up, which a
-              // cause-less refusal otherwise hides (CAN-10181).
               ...(failure.underlying instanceof W5AuthorityUnreachableError && {
                 unreachable: failure.underlying.reason,
                 unreachableCertainty: failure.underlying.certainty,
@@ -258,19 +210,10 @@ export function startW5FlipHandoff(input: W5FlipHandoffInput): Promise<void> {
   return settled;
 }
 
-/**
- * Quit, before the W5 writers drain: a handoff still pending ends `cancelled`,
- * so their calls refuse at once instead of holding quit for its wait.
- */
 export function cancelPendingW5FlipHandoff(): void {
   if (status?.state === 'pending') owner.abort();
 }
 
-/**
- * Quit, after the last W5 writer: releases the W5 record lease, then every
- * daemon session and the W5e observation, which a flip build's Files slot
- * leaves open. A no-op with legacy rows.
- */
 export async function disposeW5FlipHandoff(): Promise<void> {
   if (!isW5DaemonFlipCompiled()) return;
   owner.abort();

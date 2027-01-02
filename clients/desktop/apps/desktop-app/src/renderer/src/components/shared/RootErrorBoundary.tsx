@@ -9,7 +9,6 @@ interface RootErrorBoundaryProps {
   children: ReactNode;
 }
 
-/** Starts in a chain so a native reload that throws also gets the fallback. */
 function reloadWindow(): Promise<void> {
   return Promise.resolve()
     .then(async () => {
@@ -20,7 +19,6 @@ function reloadWindow(): Promise<void> {
     });
 }
 
-/** The fallback sits outside the app's provider, and reporting needs one. */
 function withReportClient(fallback: JSX.Element): JSX.Element {
   return (
     <CanopyClientProvider client={ipcCanopyClient}>

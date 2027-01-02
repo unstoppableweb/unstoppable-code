@@ -11,6 +11,10 @@ import {
   TranscriptFileLink,
 } from '@canopy/ui-shared/components';
 import {
+  FileLinkStatus,
+  type FileLinkFailure,
+} from '@canopy/ui-app/file-link-status';
+import {
   SpecimenCell,
   SpecimenGrid,
   SpecimenPanel,
@@ -18,8 +22,38 @@ import {
 
 const noop = (): void => undefined;
 
-// Inline sources keep the lab off the network: one that renders, and one that
-// is not a decodable image, so the browser fires `error` and the fallback shows.
+const FILE_LINK_FAILURES: readonly {
+  readonly label: string;
+  readonly failure: FileLinkFailure;
+  readonly opening?: boolean;
+  readonly actionLabel?: string;
+}[] = [
+  {
+    label: "Outside the chat's folder, with its action",
+    failure: { kind: 'outside' },
+  },
+  {
+    label: 'Opening in its default app',
+    failure: { kind: 'outside' },
+    opening: true,
+  },
+  {
+    label: 'A folder, with its action',
+    failure: { kind: 'outside-folder' },
+    actionLabel: 'Show in Finder',
+  },
+  { label: 'Missing file', failure: { kind: 'missing' } },
+  { label: "Can't open from a chat", failure: { kind: 'not-allowed' } },
+  { label: 'No app for a link', failure: { kind: 'no-handler' } },
+  { label: "A link that didn't open", failure: { kind: 'link-failed' } },
+  { label: "Outside a cloud task's folder", failure: { kind: 'refused' } },
+  {
+    label: 'Sandbox asleep',
+    failure: { kind: 'not-awake', message: 'This project is asleep' },
+  },
+  { label: 'Failed', failure: { kind: 'failed' } },
+];
+
 const LOADED_IMAGE_SRC =
   'data:image/svg+xml,' +
   encodeURIComponent(
@@ -27,11 +61,6 @@ const LOADED_IMAGE_SRC =
   );
 const BROKEN_IMAGE_SRC = 'data:image/png;base64,AAAA';
 
-/**
- * A button's own shortcut chip and the transcript markdown pieces: links that
- * navigate or stay inert, images and their unavailable fallback, and the
- * scrolling table frame.
- */
 export function KeysAndMarkdownSpecimen(): JSX.Element {
   return (
     <div className="flex flex-col gap-6">
@@ -100,6 +129,31 @@ export function KeysAndMarkdownSpecimen(): JSX.Element {
               example.ts
             </TranscriptFileLink>
           </SpecimenCell>
+          {FILE_LINK_FAILURES.map(
+            ({ label, failure, opening, actionLabel }) => (
+              <SpecimenCell key={label} label={label}>
+                <FileLinkStatus
+                  failure={failure}
+                  defaultApp={{
+                    onOpen: noop,
+                    opening: opening === true,
+                    ...(actionLabel === undefined
+                      ? {}
+                      : { label: actionLabel }),
+                  }}
+                >
+                  <TranscriptFileLink
+                    href="/Users/me/Obsidian Vault/Q4 plan with a long name.md"
+                    location={null}
+                    opening={false}
+                    onClick={noop}
+                  >
+                    Q4 plan with a long name
+                  </TranscriptFileLink>
+                </FileLinkStatus>
+              </SpecimenCell>
+            ),
+          )}
           <SpecimenCell label="In-page fragment">
             <TranscriptMarkdownAnchor href="#details">
               Jump to details

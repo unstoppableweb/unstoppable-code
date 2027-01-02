@@ -9,26 +9,15 @@ import { withW5RepositoryLock } from './repository-locks';
 import { equalW5Contents } from './revision-diff';
 import type { W5StorageTarget } from './storage-target';
 
-/** One read of a workspace's `workspace.json`. */
 export type WorkspaceManifestRead =
   | { authority: 'absent' }
   | { authority: 'unreadable'; error?: Error }
   | { authority: 'ok'; document: Record<string, unknown>; raw: string };
 
-/** The manifest fields the repository itself reads: each repository's id. */
 export interface W5WorkspaceManifestConfig {
   repos: readonly { id: string }[];
 }
 
-/**
- * The single reader and writer of `<data>/workspaces/{id}/workspace.json`
- * (CAN-3800). It owns the file, not its meaning: callers normalize what
- * {@link read} returns and build the config to write.
- *
- * {@link replace} keeps every field of the manifest it replaces that this
- * version does not know, at the top level and in each repository it keeps
- * (matched by id), and never replaces a manifest that could not be read.
- */
 export interface WorkspaceManifestRepository<
   Config extends W5WorkspaceManifestConfig = W5WorkspaceManifestConfig,
 > {
@@ -37,25 +26,12 @@ export interface WorkspaceManifestRepository<
     signal?: AbortSignal,
   ): Promise<WorkspaceManifestRead>;
   remove(workspaceId: string): Promise<void>;
-  /**
-   * Runs `work` after every earlier queued task for this workspace settles,
-   * so a read-modify-write inside it cannot interleave with another.
-   */
   serialize<T>(workspaceId: string, work: () => Promise<T>): Promise<T>;
-  /**
-   * Replaces the manifest with `config`. `previous` is the read `config` was
-   * built from, made inside the same {@link serialize} task.
-   */
   replace(
     workspaceId: string,
     config: Config,
     previous: WorkspaceManifestRead,
   ): Promise<void>;
-  /**
-   * Replaces the manifest with `document`, a raw manifest derived from
-   * `previous` (made inside the same {@link serialize} task). For callers that
-   * edit the raw JSON, such as marketplace plugin reference pruning.
-   */
   replaceDocument(
     workspaceId: string,
     document: Record<string, unknown>,
@@ -67,9 +43,7 @@ export interface WorkspaceManifestRepositoryDeps {
   store: W5FileStore;
   filePath: (workspaceId: string) => string;
   storage: W5StorageTarget;
-  /** Top-level manifest fields this version reads. */
   knownFields: ReadonlySet<string>;
-  /** Fields of a `repos[]` entry this version reads. */
   knownRepoFields: ReadonlySet<string>;
 }
 
@@ -164,9 +138,6 @@ export function createWorkspaceManifestRepository<
       config: Config,
       previous: WorkspaceManifestRead,
     ): Promise<void> {
-      // An atomic replace needs no read permission, so nothing else stops a
-      // write over a file this process cannot read; whatever the caller
-      // built, it was not built from that file (CAN-3563).
       if (previous.authority === 'unreadable') {
         throw new WorkspaceConfigUnreadableError(previous.error);
       }

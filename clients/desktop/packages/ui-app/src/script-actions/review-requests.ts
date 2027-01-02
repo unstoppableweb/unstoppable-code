@@ -2,7 +2,6 @@
 
 import { useEffect, useRef } from 'react';
 
-/** Who asked to open script review; review never opens on its own. */
 export type ScriptActionsReviewSource =
   | 'composer'
   | 'toast'
@@ -19,10 +18,6 @@ type Listener = (request: ScriptActionsReviewOpenRequest) => void;
 
 const listeners = new Set<Listener>();
 
-/**
- * Ask the mounted review host to open the review dialog. Returns false when no
- * host is mounted, so callers can fall back (for example to settings).
- */
 export function requestScriptActionsReview(
   request: ScriptActionsReviewOpenRequest,
 ): boolean {
@@ -31,7 +26,6 @@ export function requestScriptActionsReview(
   return true;
 }
 
-/** Register the host that opens the review dialog. Mount one per window. */
 export function useScriptActionsReviewRequests(
   handler: (request: ScriptActionsReviewOpenRequest) => void,
 ): void {

@@ -46,7 +46,6 @@ function gitExitCode(error: unknown): unknown {
 export async function workspaceRemote(
   repoPath: string,
 ): Promise<string | null> {
-  // An absent origin is normal; a broken repository is not absence.
   const names = await workspaceGit(['remote'], repoPath);
   return names.split(/\r?\n/).includes('origin')
     ? workspaceGit(['remote', 'get-url', 'origin'], repoPath)
@@ -80,7 +79,6 @@ export async function workspacePathExists(file: string): Promise<boolean> {
   }
 }
 
-/** Source files are not W5 records. Absence is proved without swallowing I/O errors. */
 export async function readWorkspaceSource(
   folder: string,
 ): Promise<CanopyJsonFile | null> {
@@ -99,7 +97,6 @@ export async function readWorkspaceSource(
   return null;
 }
 
-/** Never truncate a config created between discovery and creation. */
 export async function ensureWorkspaceSource(
   folder: string,
   signal: AbortSignal,
@@ -153,10 +150,6 @@ export async function acquireWorkspacePath(
   await mkdir(folder);
 }
 
-/**
- * CAN-7209: Git couldn't read the branch a fresh clone's HEAD names. Thrown
- * into provisioning's existing failure path; the clone is left as evidence.
- */
 export class ClonedHeadUnreadableError extends Error {
   readonly code = 'invalid-remote-default-branch';
 
@@ -175,16 +168,9 @@ export async function cloneWorkspaceSource(
 ): Promise<void> {
   signal.throwIfAborted();
   await workspaceGit(['clone', '--', normalizeRepositoryCloneUrl(url), folder]);
-  // No abort check here: a finished clone is always checked before it is kept.
   await neutralizeClonedHead(folder);
 }
 
-/**
- * CAN-7209: checks the branch a clone checked out with the shared validator.
- * Clone drops or fails on names Git's ref format refuses, so a refused name
- * here is one Git accepts (a leading '-', or HEAD) and the clone still
- * succeeds. An option-like name is taken off HEAD so HEAD reads never return it.
- */
 async function neutralizeClonedHead(folder: string): Promise<void> {
   let head: string;
   try {
@@ -192,8 +178,6 @@ async function neutralizeClonedHead(folder: string): Promise<void> {
       await workspaceGitOutput(['symbolic-ref', '--quiet', 'HEAD'], folder)
     ).replace(/\r?\n$/, '');
   } catch (error) {
-    // 1: a detached HEAD. 128: Git can't read HEAD's target, as every later
-    // command that reads it would also find.
     if (gitExitCode(error) === 1) return;
     if (gitExitCode(error) === 128) throw new ClonedHeadUnreadableError(folder);
     throw error;
@@ -204,7 +188,6 @@ async function neutralizeClonedHead(folder: string): Promise<void> {
   if (parseRemoteDefaultBranch(branch, 'clone-head') || !branch.startsWith('-'))
     return;
   if (await clonedHeadHasCommit(folder)) {
-    // Detached at the same commit; the tree and the local branch are kept.
     await workspaceGit(
       [
         'update-ref',
@@ -218,7 +201,6 @@ async function neutralizeClonedHead(folder: string): Promise<void> {
     );
     return;
   }
-  // An unborn HEAD can't detach; it takes the branch `git init` would use.
   await workspaceGit(
     [
       'symbolic-ref',
@@ -242,8 +224,6 @@ async function clonedHeadHasCommit(folder: string): Promise<boolean> {
 }
 
 async function initialBranchName(folder: string): Promise<string> {
-  // What `git init` reads on every Git version; older Git has no
-  // `git var GIT_DEFAULT_BRANCH`. 'master' is Git's built-in default.
   const configured = await workspaceGit(
     ['config', '--get', 'init.defaultBranch'],
     folder,

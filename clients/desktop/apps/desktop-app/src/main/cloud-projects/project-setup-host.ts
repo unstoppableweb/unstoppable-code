@@ -14,7 +14,7 @@ import {
   writeFile,
 } from 'node:fs/promises';
 import { join } from 'node:path';
-import type { RepoFingerprint } from '@canopy/protocol/memory-sync';
+import type { RepoFingerprint } from '@canopy/protocol/project-identity';
 import type {
   CloudProjectSetupCatalog,
   CloudProjectSetupOptions,
@@ -72,15 +72,6 @@ import type {
   WorkspaceOwnershipRecordStatus,
 } from '../lib/worktree-record-decisions';
 
-/*
- * Electron main's host for setting a cloud project up on this device
- * (CAN-5192): journals under `<data>/project-setups`, clones through the
- * shared Git helper (hooks off, no checkout filters, the user's own
- * credentials), workspaces through the W5 creation boundary, and the
- * `cloudBinding` writer. The launch sweep resumes or retires interrupted
- * setups and never clones.
- */
-
 const listeners = new Set<(progress: CloudProjectSetupProgress) => void>();
 
 export function subscribeCloudProjectSetupProgress(
@@ -92,19 +83,6 @@ export function subscribeCloudProjectSetupProgress(
   };
 }
 
-type AfterSetupHook = (input: {
-  workspaceId: string;
-  projectId: string;
-  accountId: string;
-}) => Promise<void>;
-
-/** CAN-5191 replaces this with the project memory pull. */
-let afterSetupHook: AfterSetupHook = (): Promise<void> => Promise.resolve();
-
-export function setCloudProjectAfterSetupHook(hook: AfterSetupHook): void {
-  afterSetupHook = hook;
-}
-
 function isMissing(error: unknown): boolean {
   return (
     isErrnoException(error) &&
@@ -112,7 +90,6 @@ function isMissing(error: unknown): boolean {
   );
 }
 
-/** Whether the path is there; a disk that cannot answer rejects. */
 async function exists(path: string): Promise<boolean> {
   try {
     await lstat(path);
@@ -144,7 +121,6 @@ async function readJournals(): Promise<{
         value: JSON.parse(await readFile(join(directory, name), 'utf8')),
       });
     } catch {
-      // It authorizes nothing, and is kept and reported.
       unreadable.push(name);
     }
   }
@@ -183,10 +159,6 @@ async function cloneUrl(fingerprint: RepoFingerprint): Promise<string> {
     : `https://${host}/${repository}.git`;
 }
 
-/**
- * The workspace index's entries, or null when the index cannot prove which
- * workspaces it has (unreadable, or partly read).
- */
 async function indexedWorkspaceIds(): Promise<string[] | null> {
   const index = await readWorkspaceIndexStoredDetailed();
   return index.authority === 'ok' || index.authority === 'absent'
@@ -194,11 +166,6 @@ async function indexedWorkspaceIds(): Promise<string[] | null> {
     : null;
 }
 
-/**
- * `bound` once any manifest holds a live binding to the project. Otherwise
- * `unbound` only when the index and every manifest in it were read (a
- * missing manifest binds nothing), and `indeterminate` when any could not be.
- */
 async function boundTo(
   projectId: string,
   accountId: string,
@@ -226,12 +193,6 @@ async function boundTo(
   return { status: proven ? 'unbound' : 'indeterminate' };
 }
 
-/**
- * The workspace IDs this device's setup journals hold, for the workspace ID
- * allocator: a setup keeps its reserved ID across launches until its journal
- * goes. A journal that cannot be read names no ID; one that is cannot be
- * listed holds none rather than stopping every project creation.
- */
 async function journaledWorkspaceIds(): Promise<string[]> {
   try {
     return (await readJournals()).found.flatMap(({ value }) => {
@@ -247,11 +208,6 @@ async function journaledWorkspaceIds(): Promise<string[]> {
   }
 }
 
-/**
- * Registration under the reserved ID; an ID another workspace holds is
- * refused. It answers the workspace the registration used, which the
- * single-repository boundary may de-duplicate onto another ID.
- */
 async function registerUnder(
   register: () => Promise<{ id: string }>,
 ): Promise<WorkspaceRegistration> {
@@ -392,7 +348,6 @@ function getSetup(): CloudProjectSetup {
     progress: (event): void => {
       for (const listener of listeners) listener(event);
     },
-    afterSetup: (input): Promise<void> => afterSetupHook(input),
     failure: cloudProjectFailure,
     now: (): Date => new Date(),
     randomUUID,
@@ -439,10 +394,6 @@ function sweep(): Promise<void> {
     );
 }
 
-/**
- * The launch sweep, run again when the signed-in account changes so a setup
- * kept while signed out finishes; it never clones and never blocks startup.
- */
 export function startCloudProjectSetupSweep(): void {
   if (unsubscribe) return;
   unsubscribe = subscribeCanopyCloudAccountChanges((): void => {

@@ -7,14 +7,8 @@ interface BrowserDownloadNoticesProps {
   browserId: string;
 }
 
-/** Matches the app's default toast lifetime. */
 const DOWNLOAD_TOAST_LIFETIME_MS = 15_000;
 
-/**
- * Download notices for one browser pane: blocked automatic downloads, and
- * the completion toast. They sit under the browser bar, in the pane's flow,
- * because the native page view covers anything layered over the page.
- */
 export function BrowserDownloadNotices({
   browserId,
 }: BrowserDownloadNoticesProps): JSX.Element {

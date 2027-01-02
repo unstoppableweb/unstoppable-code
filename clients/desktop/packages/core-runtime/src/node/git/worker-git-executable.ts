@@ -14,10 +14,6 @@ import {
   type WorkerGitServedSelection,
 } from './worker-git-selection';
 
-/**
- * What the host's detection reported. Its path and message reach only a
- * revision 2 request (CAN-9905).
- */
 export interface WorkerGitExecutableObservation {
   readonly status: {
     readonly platform: string;
@@ -27,20 +23,12 @@ export interface WorkerGitExecutableObservation {
     readonly source: WorkerGitExecutableSource;
     readonly wingetAvailable: boolean;
     readonly checkedAt: string;
-    /** The selected Git; null or absent when none is. */
     readonly path?: string | null;
-    /** Why Git is not ready, for people; ignored when it is. */
     readonly error?: string;
   };
-  /** Why the status is not ready; ignored when it is. */
   readonly issue: WorkerGitExecutableIssue | null;
 }
 
-/**
- * Host port for `worker.git.executable.get`. The host detects Git with its
- * own preference, environment and filesystem; the handler sees only the
- * observation.
- */
 export interface WorkerGitExecutableHost extends WorkerGitServedSelection {
   detect(
     request: { readonly recheck: boolean },
@@ -55,7 +43,6 @@ export interface WorkerGitExecutableHandlers {
   >;
 }
 
-/** A path over the bound is not reported rather than cut short. */
 function boundedPath(path: string | null | undefined): string | null {
   return path && path.length <= WORKER_GIT_EXECUTABLE_PATH_MAX_LENGTH
     ? path
@@ -70,11 +57,6 @@ function boundedMessage(message: string | undefined): string | null {
 }
 
 export interface WorkerGitExecutableOptions {
-  /**
-   * The `worker.git.executable.get` revision this runtime advertises on its
-   * manifest (CAN-9905: the daemon's 2). Absent, a request for any revision
-   * is refused as unserved.
-   */
   readonly executableRevision?: typeof WORKER_GIT_EXECUTABLE_SCHEMA_REVISION;
 }
 
@@ -88,8 +70,6 @@ export function createWorkerGitExecutableHandlers(
       context,
     ): Promise<WorkerGitExecutableGetResult> => {
       assertWorkerGitServedSelection(scope, host);
-      // A runtime serves only the revision it advertises; the desktop's
-      // in-process one advertises none.
       if (revision !== undefined && revision !== options.executableRevision)
         throw new CanopyOperationError({
           kind: 'capability_unavailable',
@@ -105,7 +85,6 @@ export function createWorkerGitExecutableHandlers(
         observation = await host.detect({ recheck }, context);
       } catch (error) {
         if (error instanceof CanopyOperationError) throw error;
-        // The cause stays the runtime cause for in-process projections.
         throw new CanopyOperationError(
           {
             kind: 'internal',

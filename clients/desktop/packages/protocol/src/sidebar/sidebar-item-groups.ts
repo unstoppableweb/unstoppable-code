@@ -1,4 +1,3 @@
-/** Browser-safe sidebar membership contracts; item order remains host-owned. */
 import {
   SIDEBAR_ITEM_GROUP_COLORS,
   SIDEBAR_ITEM_GROUP_LIMIT,
@@ -11,20 +10,12 @@ export const SIDEBAR_ITEM_GROUP_NAME_LIMIT = 80;
 
 export interface SidebarItemGroup {
   id: string;
-  /** Always non-empty once normalized; menus reference the group by it. */
   name: string;
   color: SidebarItemGroupColor;
   collapsed: boolean;
-  /** Keep the name out of the left nav; omitted means the label is shown. */
   labelHidden?: boolean;
-  /** Keep the group in the left nav once its last member leaves; omitted deletes it. */
   keepWhenEmpty?: boolean;
-  /**
-   * Host-maintained for kept groups: the item right after the group's rows,
-   * so an emptied group keeps its slot above it. Absent places it last.
-   */
   emptyAnchorId?: string;
-  /** Only independent roots belong here; descendants travel with their root. */
   memberIds: string[];
 }
 
@@ -40,7 +31,6 @@ export type SidebarItemGroupScope =
 export interface SidebarItemGroupCreateRequest {
   scope: SidebarItemGroupScope;
   itemId: string;
-  /** Blank or absent stores the default name (`Group 2`) with the label hidden. */
   name?: string;
   color?: SidebarItemGroupColor;
   labelHidden?: boolean;
@@ -49,7 +39,6 @@ export interface SidebarItemGroupCreateRequest {
 export interface SidebarItemGroupUpdateRequest {
   scope: SidebarItemGroupScope;
   groupId: string;
-  /** Blank stores the default name (`Group 2`) with the label hidden. */
   name?: string;
   color?: SidebarItemGroupColor;
   collapsed?: boolean;
@@ -57,7 +46,6 @@ export interface SidebarItemGroupUpdateRequest {
   keepWhenEmpty?: boolean;
 }
 
-/** Exactly one anchor or neither; hosts also validate untrusted wire input. */
 export type SidebarItemGroupPosition =
   | { before: string; after?: never }
   | { after: string; before?: never }
@@ -74,15 +62,12 @@ export type SidebarItemGroupMoveRequest = SidebarItemGroupPosition & {
   groupId: string;
 };
 
-/** Hosts wire this optional create field only after itemGrouping is enabled. */
 export interface SidebarItemGroupCreationOptions {
   sidebarItemGroupId?: string;
 }
 
 export interface SidebarItemGroupInventory {
-  /** Complete authoritative inventory, never a paged/filtered UI projection. */
   liveItemIds: readonly string[];
-  /** Pinned, hidden, and stack-child ids supplied by the owning host. */
   ineligibleItemIds?: readonly string[];
 }
 
@@ -100,7 +85,6 @@ export function isSidebarItemGroupColor(
   return SIDEBAR_ITEM_GROUP_COLORS.some((color) => color === value);
 }
 
-/** Repairs recoverable membership data without mutating the input. */
 export function normalizeSidebarItemGroups(
   value: unknown,
   inventory: SidebarItemGroupInventory,
@@ -163,8 +147,9 @@ function normalizeGroups(
         ? { labelHidden: true }
         : {}),
       ...(candidate.keepWhenEmpty === true ? { keepWhenEmpty: true } : {}),
-      ...(candidate.keepWhenEmpty === true &&
+      ...((candidate.keepWhenEmpty === true || memberIds.length > 0) &&
       typeof candidate.emptyAnchorId === 'string' &&
+      candidate.emptyAnchorId.length > 0 &&
       (projected || live.has(candidate.emptyAnchorId))
         ? { emptyAnchorId: candidate.emptyAnchorId }
         : {}),
@@ -172,7 +157,6 @@ function normalizeGroups(
     });
     if (groups.length === SIDEBAR_ITEM_GROUP_LIMIT) break;
   }
-  // Legacy unnamed groups keep their labelless look under a stable default name.
   for (const group of groups) {
     if (group.name) continue;
     group.name = defaultSidebarItemGroupName(groups);
@@ -181,7 +165,6 @@ function normalizeGroups(
   return groups;
 }
 
-/** Retained groups follow empty-state transitions, preserving manual toggles otherwise. */
 export function resolveSidebarItemGroupCollapsed(
   group: Pick<SidebarItemGroup, 'collapsed' | 'keepWhenEmpty' | 'memberIds'>,
   previousMemberCount: number,
@@ -192,14 +175,24 @@ export function resolveSidebarItemGroupCollapsed(
     : group.collapsed;
 }
 
-/** False once a group that deletes when empty has lost its last member. */
 export function isSidebarItemGroupRetained(
   group: Pick<SidebarItemGroup, 'memberIds' | 'keepWhenEmpty'>,
 ): boolean {
   return group.memberIds.length > 0 || group.keepWhenEmpty === true;
 }
 
-/** Trims and clamps a candidate name; non-strings become ''. */
+export function isSidebarItemGroupWithoutInFlowMembers(
+  group: Pick<SidebarItemGroup, 'memberIds' | 'keepWhenEmpty'>,
+  pinnedItemIds?: ReadonlySet<string>,
+): boolean {
+  return (
+    (group.keepWhenEmpty === true && group.memberIds.length === 0) ||
+    (group.memberIds.length > 0 &&
+      pinnedItemIds !== undefined &&
+      group.memberIds.every((id) => pinnedItemIds.has(id)))
+  );
+}
+
 export function normalizeSidebarItemGroupName(value: unknown): string {
   return typeof value === 'string'
     ? Array.from(value.trim())
@@ -209,21 +202,18 @@ export function normalizeSidebarItemGroupName(value: unknown): string {
     : '';
 }
 
-/** Theme-independent swatch name; categorical hues vary by theme. */
 export function sidebarItemGroupColorLabel(
   color: SidebarItemGroupColor,
 ): string {
   return color === 'neutral' ? 'Neutral' : `Color ${color.slice(-1)}`;
 }
 
-/** Case- and whitespace-insensitive identity used to match groups by name. */
 export function sidebarItemGroupNameKey(name: string): string {
   return normalizeSidebarItemGroupName(name)
     .replace(/\s+/g, ' ')
     .toLocaleLowerCase();
 }
 
-/** Names are not unique: the first match in list order wins. */
 export function findSidebarItemGroupByName<T extends SidebarItemGroup>(
   groups: readonly T[],
   name: string,
@@ -233,10 +223,8 @@ export function findSidebarItemGroupByName<T extends SidebarItemGroup>(
   return groups.find((group) => sidebarItemGroupNameKey(group.name) === key);
 }
 
-/** Prefix of generated names: `Group 1`, `Group 2`, … */
 const DEFAULT_SIDEBAR_ITEM_GROUP_NAME_PREFIX = 'Group';
 
-/** `Group <n>`, using the lowest n from 1 that no group name already uses. */
 export function defaultSidebarItemGroupName(
   groups: readonly Pick<SidebarItemGroup, 'name'>[],
 ): string {
@@ -249,7 +237,6 @@ export function defaultSidebarItemGroupName(
   }
 }
 
-/** True when `name` has the generated default format, e.g. `Group 2`. */
 export function isDefaultSidebarItemGroupName(name: string): boolean {
   const prefix =
     `${DEFAULT_SIDEBAR_ITEM_GROUP_NAME_PREFIX} `.toLocaleLowerCase();
@@ -260,20 +247,12 @@ export function isDefaultSidebarItemGroupName(name: string): boolean {
 }
 
 export interface SidebarItemGroupLabelInput {
-  /** Requested name; undefined keeps `previous.name`, blank requests the default. */
   name?: string;
   labelHidden?: boolean;
-  /** Absent when creating. */
   previous?: Pick<SidebarItemGroup, 'name' | 'labelHidden'>;
-  /** Every other group in the scope, excluding this one. */
   others: readonly Pick<SidebarItemGroup, 'name'>[];
 }
 
-/**
- * Single label policy for every host: names are required, a blank name stores
- * the default name (`Group 2`), and a name in the default format is always
- * hidden.
- */
 export function resolveSidebarItemGroupLabel(
   input: SidebarItemGroupLabelInput,
 ): { name: string; labelHidden: boolean } {
@@ -284,7 +263,6 @@ export function resolveSidebarItemGroupLabel(
       : normalizeSidebarItemGroupName(input.name);
   const previousIsDefault =
     previous !== undefined && isDefaultSidebarItemGroupName(previous.name);
-  // Blanking a group that already has a default name keeps that name.
   if (requested === '' && previous !== undefined && previousIsDefault)
     return { name: previous.name, labelHidden: true };
   if (
@@ -297,7 +275,6 @@ export function resolveSidebarItemGroupLabel(
     };
   }
   const name = requested ?? previous?.name ?? '';
-  // A name in the default format is the generated name, which never shows.
   if (isDefaultSidebarItemGroupName(name)) return { name, labelHidden: true };
   if (requested === undefined)
     return {
@@ -314,7 +291,6 @@ export function resolveSidebarItemGroupLabel(
   };
 }
 
-/** Random color, preferring ones no group uses, then the least-used ones. */
 export function pickSidebarItemGroupColor(
   groups: readonly Pick<SidebarItemGroup, 'color'>[],
   random: () => number = Math.random,
@@ -335,7 +311,6 @@ export function pickSidebarItemGroupColor(
   return candidates[index] ?? 'neutral';
 }
 
-/** Read-only transport projection. Off-page members are retained; only the owner reconciles inventory. */
 export function readProjectedSidebarItemGroups(
   value: unknown,
 ): SidebarItemGroup[] {
@@ -357,7 +332,6 @@ export type SidebarItemGroupsParseResult =
   | { status: 'unsupported-version'; version: number }
   | { status: 'ok'; value: SidebarItemGroupsFile };
 
-/** Distinguishes future data so a host cannot overwrite it as version 1. */
 export function parseSidebarItemGroupsFile(
   value: unknown,
   inventory: SidebarItemGroupInventory,
@@ -383,7 +357,6 @@ export function parseSidebarItemGroupsFile(
   };
 }
 
-/** Starts with the first palette key; reuses it once every key is in use. */
 export function nextSidebarItemGroupColor(
   groups: readonly SidebarItemGroup[],
 ): SidebarItemGroupColor {
@@ -394,15 +367,10 @@ export function nextSidebarItemGroupColor(
 }
 
 export interface SidebarItemGroupOrderOptions {
-  /** Complete units, root first and descendants in their existing sibling order. */
   stackUnits?: readonly (readonly string[])[];
+  pinnedItemIds?: ReadonlySet<string> | readonly string[];
 }
 
-/**
- * Points each non-empty kept group at the first eligible item after its last
- * row in `order`, so it holds that slot once it empties. An empty group keeps
- * its anchor, moving past it only once it is pinned, hidden or a stack child.
- */
 export function anchorKeptSidebarItemGroups(
   groups: readonly SidebarItemGroup[],
   order: readonly string[],
@@ -412,25 +380,51 @@ export function anchorKeptSidebarItemGroups(
   const rootOf = new Map<string, string>();
   for (const unit of options.stackUnits ?? [])
     for (const id of unit) if (unit[0]) rootOf.set(id, unit[0]);
-  const ineligible = new Set(options.ineligibleItemIds);
+  const nonFlow = new Set([
+    ...(options.ineligibleItemIds ?? []),
+    ...(options.pinnedItemIds ?? []),
+  ]);
+  const pinned = new Set(options.pinnedItemIds ?? []);
   return groups.map((group) => {
-    if (group.keepWhenEmpty !== true) return group;
     const members = new Set(group.memberIds);
     let from = -1;
+    let hasUnpinnedMember = false;
     if (members.size > 0) {
       order.forEach((id, index) => {
-        if (members.has(rootOf.get(id) ?? id)) from = index + 1;
+        const root = rootOf.get(id) ?? id;
+        if (!pinned.has(id) && !pinned.has(root) && members.has(root)) {
+          hasUnpinnedMember = true;
+          from = index + 1;
+        }
       });
-    } else if (
-      group.emptyAnchorId !== undefined &&
-      ineligible.has(group.emptyAnchorId)
-    ) {
-      from = order.indexOf(group.emptyAnchorId);
     }
-    if (from < 0) return group;
+    if (group.keepWhenEmpty !== true) {
+      if (hasUnpinnedMember) {
+        if (group.emptyAnchorId === undefined) return group;
+        const cleared = { ...group };
+        delete cleared.emptyAnchorId;
+        return cleared;
+      }
+      if (
+        group.emptyAnchorId !== undefined &&
+        nonFlow.has(group.emptyAnchorId)
+      ) {
+        from = order.indexOf(group.emptyAnchorId);
+      }
+      if (from < 0) return group;
+    } else {
+      if (
+        !hasUnpinnedMember &&
+        group.emptyAnchorId !== undefined &&
+        nonFlow.has(group.emptyAnchorId)
+      ) {
+        from = order.indexOf(group.emptyAnchorId);
+      }
+      if (from < 0) return group;
+    }
     const anchor = order
       .slice(from)
-      .find((id) => !ineligible.has(id) && !members.has(rootOf.get(id) ?? id));
+      .find((id) => !nonFlow.has(id) && !members.has(rootOf.get(id) ?? id));
     const anchored = { ...group };
     delete anchored.emptyAnchorId;
     if (anchor !== undefined) anchored.emptyAnchorId = anchor;
@@ -438,10 +432,6 @@ export function anchorKeptSidebarItemGroups(
   });
 }
 
-/**
- * Stable block rewrite at each group's first root slot, carrying all
- * descendants. Stack child slots do not anchor a unit; its root's slot does.
- */
 export function normalizeGroupedOrder(
   orderIds: readonly string[],
   groups: readonly SidebarItemGroup[],
@@ -449,16 +439,21 @@ export function normalizeGroupedOrder(
 ): string[] {
   const order = Array.from(new Set(orderIds));
   const live = new Set(order);
+  const pinned = new Set(options.pinnedItemIds ?? []);
   const unitFor = new Map<string, readonly string[]>();
   for (const rawUnit of options.stackUnits ?? []) {
-    // A root must be present; malformed or overlapping units cannot consume rows.
     if (
       !rawUnit[0] ||
       !live.has(rawUnit[0]) ||
       rawUnit.some((id) => unitFor.has(id))
     )
       continue;
-    const unit = Array.from(new Set(rawUnit)).filter((id) => live.has(id));
+    const root = rawUnit[0];
+    const unit = pinned.has(root)
+      ? [root]
+      : Array.from(new Set(rawUnit)).filter(
+          (id) => live.has(id) && !pinned.has(id),
+        );
     for (const id of unit) unitFor.set(id, unit);
   }
   const units: (readonly string[])[] = [];
@@ -466,8 +461,6 @@ export function normalizeGroupedOrder(
   for (const id of order) {
     if (seen.has(id)) continue;
     const unit = unitFor.get(id) ?? [id];
-    // A stack's complete unit is emitted where its root appears, even when a
-    // newly prepended descendant occurs earlier in the registry.
     if (unit[0] !== id) continue;
     units.push(unit);
     for (const member of unit) seen.add(member);
@@ -482,13 +475,18 @@ export function normalizeGroupedOrder(
   const result: string[] = [];
   for (const unit of units) {
     const root = unit[0];
-    const group = root === undefined ? undefined : groupFor.get(root);
+    const group =
+      root === undefined || pinned.has(root) ? undefined : groupFor.get(root);
     if (!group) result.push(...unit);
     else if (!emitted.has(group)) {
       emitted.add(group);
       for (const other of units) {
         const otherRoot = other[0];
-        if (otherRoot !== undefined && groupFor.get(otherRoot) === group)
+        if (
+          otherRoot !== undefined &&
+          !pinned.has(otherRoot) &&
+          groupFor.get(otherRoot) === group
+        )
           result.push(...other);
       }
     }

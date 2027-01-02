@@ -15,24 +15,10 @@ import {
   shareTargetFromEnableRef,
   type ShareTarget,
   type SkillShareTarget,
-} from '@canopy/desktop-shared/lib/skill-share-nudge';
+} from '@canopy/desktop-shared/lib/share-target';
 import type { SharedPluginSummary } from '@canopy/protocol/plugins';
 import type { SelectableShareAudience } from '@canopy/ui-shared/components';
 
-/**
- * Chat-side share targets (CAN-3611).
- *
- * A standalone skill shares as itself; a plugin-owned skill or command shares
- * as its whole plugin. Every chat entry point resolves through this module so
- * the artifact card, mention details, the activity rail, the usage nudge and
- * the agent action agree on what can be shared and with whom it already is.
- *
- * `null` inventory means "not loaded yet" and resolves to `unknown`, never to
- * a permanent "cannot share": only a fully loaded inventory that lacks the
- * target makes it ineligible.
- */
-
-/** The standalone-skill Share rule the Skills tab applies. */
 export function canShareSkill(
   skill: Pick<InstalledSkillInfo, 'custom' | 'builtIn' | 'sourceId'>,
 ): boolean {
@@ -42,20 +28,17 @@ export function canShareSkill(
   );
 }
 
-/** What the matching share dialog needs for a resolved target. */
 export type ResolvedShareTarget =
   | {
       kind: 'skill';
       target: Extract<ShareTarget, { kind: 'skill' }>;
       skill: InstalledSkillInfo;
-      /** Name shown in copy and accessible labels. */
       displayName: string;
     }
   | {
       kind: 'plugin';
       target: Extract<ShareTarget, { kind: 'plugin' }>;
       pluginRef: ShareablePluginRef;
-      /** Every key an earlier share of it may carry (CAN-10032). */
       refKeys: readonly string[];
       description: string | null;
       displayName: string;
@@ -63,9 +46,7 @@ export type ResolvedShareTarget =
 
 export type ShareTargetResolution =
   | { status: 'resolved'; resolved: ResolvedShareTarget }
-  /** Inventory is still loading or failed to load. */
   | { status: 'unknown' }
-  /** Inventory is loaded and the target is missing or cannot be shared. */
   | { status: 'ineligible' };
 
 function findInstalledSkill(
@@ -85,9 +66,6 @@ function findPlugin(
 ): { marketplace: MarketplaceInfo; plugin: PluginInfo } | undefined {
   const marketplace = marketplaces.find((entry) => entry.id === marketplaceId);
   if (!marketplace) return undefined;
-  // The complete identity is marketplace id + plugin name. Selection refs may
-  // carry a lower-cased name, so an exact match wins and a case-insensitive
-  // match inside the same marketplace is the fallback.
   const plugin =
     marketplace.plugins.find((entry) => entry.name === pluginName) ??
     marketplace.plugins.find(
@@ -96,15 +74,11 @@ function findPlugin(
   return plugin ? { marketplace, plugin } : undefined;
 }
 
-/** Resolves a canonical target against the installed inventory. */
 export function resolveShareTarget(
   target: ShareTarget,
   installedSkills: readonly InstalledSkillInfo[] | null,
   marketplaces: readonly MarketplaceInfo[] | null,
 ): ShareTargetResolution {
-  // Saved pipeline locators resolve asynchronously through pipelineDocument;
-  // installed inventory is never authoritative for them. Artifact sources
-  // (CAN-8018) resolve in main.
   if (target.kind === 'pipeline' || target.kind === 'artifact')
     return { status: 'unknown' };
   if (target.kind === 'skill') {
@@ -142,11 +116,6 @@ export function resolveShareTarget(
   };
 }
 
-/**
- * The share target for an inventory row: the row's standalone skill when it
- * passes the Skills tab rule, or the owning plugin when its shareable
- * reference resolves. `null` covers both "not loaded" and "cannot share".
- */
 export function shareTargetForEntry(
   entry: Pick<InvocableInventoryEntry, 'enableRef'>,
   installedSkills: readonly InstalledSkillInfo[] | null,
@@ -160,7 +129,6 @@ export function shareTargetForEntry(
     : null;
 }
 
-/** The share target for an installed standalone skill, by installed identity. */
 export function shareTargetForInstalledSkill(
   sourceId: string,
   skillName: string,
@@ -172,7 +140,6 @@ export function shareTargetForInstalledSkill(
     : null;
 }
 
-/** The plugin a plugin-owned row belongs to, as shown in `From <plugin>`. */
 export function pluginDisplayName(
   target: Extract<ShareTarget, { kind: 'plugin' }>,
   marketplaces: readonly MarketplaceInfo[] | null,
@@ -184,42 +151,26 @@ export function pluginDisplayName(
 }
 
 export type ShareAudienceState =
-  /** Shared somewhere. `audience` is absent when no label applies (curated). */
   | {
       status: 'shared';
       audience?: SelectableShareAudience;
       teamName?: string | null;
     }
-  /** Confirmed unshared at every scope. */
   | { status: 'unshared' }
-  /** Loading, signed out, or the audience request failed. */
   | { status: 'unknown' };
 
 export interface ShareAudienceInputs {
   installedSkills: readonly InstalledSkillInfo[] | null;
   marketplaces: readonly MarketplaceInfo[] | null;
-  /** `null` until the shared-plugin list has loaded for `accountId`. */
   sharedPlugins: readonly SharedPluginSummary[] | null;
-  /** The connected cloud account; `null` when signed out or unresolved. */
   accountId: string | null;
-  /** Account-specific skill metadata has finished loading for this identity. */
   skillAudienceReady?: boolean;
 }
 
-/**
- * Who a target is already shared with.
- *
- * A skill reads its author-side link (`remote.shareScope`, plus a public
- * link). A plugin matches this account's own share by reference key, exactly
- * as `SharePluginModal.loadExistingShare` does; a curated Marketplace plugin
- * counts as shared but carries no team or organization label.
- */
 export function shareAudienceForTarget(
   target: ShareTarget,
   inputs: ShareAudienceInputs,
 ): ShareAudienceState {
-  // The pipeline dialog's account-scoped preflight loads its actual audience;
-  // an artifact source's state comes from main's source index (CAN-8018).
   if (target.kind === 'pipeline' || target.kind === 'artifact')
     return { status: 'unknown' };
   if (target.kind === 'skill') {
@@ -263,7 +214,6 @@ export function shareAudienceForTarget(
   const own = inputs.sharedPlugins.filter(
     (candidate) => candidate.createdBy.id === inputs.accountId,
   );
-  // An older share named it by its own name (CAN-10032).
   const existing =
     own.find((candidate) => candidate.refKey === refKey) ??
     own.find((candidate) => refKeys.includes(candidate.refKey));

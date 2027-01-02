@@ -4,7 +4,6 @@ import type {
   PairingTelemetryRecorder,
 } from '@canopy/desktop-instrumentation/pairing';
 
-/** Isolate injected callbacks as well as the production recorder. */
 export function beginPairingTelemetry(
   recorder: PairingTelemetryRecorder | undefined,
   context: PairingTelemetryContext,
@@ -19,9 +18,7 @@ export function beginPairingTelemetry(
         finished = true;
         try {
           attempt.end(outcome);
-        } catch {
-          /* Best effort. */
-        }
+        } catch {}
       },
     };
   } catch {

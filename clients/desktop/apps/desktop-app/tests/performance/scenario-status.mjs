@@ -1,4 +1,5 @@
-export function performanceScenarioStatus(_counters, responsiveness) {
+export function performanceScenarioStatus(counters, responsiveness) {
+  if (counters?.delivery?.passed === false) return 'error';
   return responsiveness.passed ? 'ok' : 'unresponsive';
 }
 

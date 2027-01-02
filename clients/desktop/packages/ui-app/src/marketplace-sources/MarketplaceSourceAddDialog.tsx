@@ -42,8 +42,6 @@ export function MarketplaceSourceAddDialog({
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
   const boundPhase = binding?.snapshot.phase;
-  // A session the host invalidated (an account or client change) closes
-  // itself; tell the host so its open state does not outlive the dialog.
   useEffect(() => {
     if (boundPhase !== 'closed' || closing.current) return;
     closing.current = true;
@@ -95,8 +93,6 @@ export function MarketplaceSourceAddDialog({
         {phase !== 'complete' && (
           <>
             <p className="text-xs fg-secondary">
-              {/* One lead sentence on every host; the rest names what this
-                  client supports (capability-gated, CAN-4267). */}
               {session.mode === 'revision-review'
                 ? `${ADD_SOURCE_LEAD} You can also use a skills repository or a skills.sh link. Preview the contents, then confirm the revision.`
                 : `${ADD_SOURCE_LEAD} The repository is checked for Claude and Codex plugins when you add it.`}

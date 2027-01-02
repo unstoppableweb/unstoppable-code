@@ -11,11 +11,8 @@ export interface CustomMcpHeaderRow {
 }
 
 export interface CustomMcpHeadersCheck {
-  /** The headers to send; empty rows are dropped. */
   readonly headers: Record<string, string>;
-  /** Problems keyed by row id. */
   readonly rowErrors: Readonly<Record<number, string>>;
-  /** A problem that belongs to no single row. */
   readonly error: string | null;
 }
 
@@ -28,7 +25,6 @@ const PUBLIC_URL_REQUIRED =
 const PRIVATE_HOST_SUFFIX =
   /(?:^|\.)(?:local|internal|localhost|lan|home|invalid|test)$/;
 
-/** The URL's hostname, used to prefill an empty name. */
 export function customMcpNameFromUrl(value: string): string | null {
   try {
     return new URL(value.trim()).hostname.replace(/\.$/, '') || null;
@@ -37,10 +33,6 @@ export function customMcpNameFromUrl(value: string): string | null {
   }
 }
 
-/**
- * The name to prefill from a URL, only while the name is empty and the user
- * has not typed in it. `null` leaves the name alone.
- */
 export function prefilledCustomMcpName(
   name: string,
   nameTouched: boolean,
@@ -51,18 +43,12 @@ export function prefilledCustomMcpName(
   return customMcpNameFromUrl(url)?.slice(0, maxLength) ?? null;
 }
 
-/** The closed Advanced summary: which choices differ, never their values. */
 export function customMcpAdvancedHint(
   choices: readonly (string | false | undefined)[],
 ): string | undefined {
   return choices.filter(Boolean).join(' · ') || undefined;
 }
 
-/**
- * What is wrong with a custom MCP server URL, mirroring the broker's
- * `validateUpstreamUrl` rules so most mistakes are caught before a request.
- * The broker stays authoritative.
- */
 export function customMcpUrlProblem(value: string): string | null {
   const trimmed = value.trim();
   if (trimmed === '') return 'Enter the server URL.';
@@ -118,10 +104,6 @@ function headerProblemMessage(
   }
 }
 
-/**
- * Checks the header rows with the same rules the broker applies, placing each
- * problem on the row it belongs to. The broker stays authoritative.
- */
 export function checkCustomMcpHeaders(
   rows: readonly CustomMcpHeaderRow[],
 ): CustomMcpHeadersCheck {
@@ -135,7 +117,6 @@ export function checkCustomMcpHeaders(
       rowErrors: { [unnamed.id]: 'Enter a header name.' },
       error: null,
     };
-  // A duplicate is reported on its later row.
   const seen = new Map<string, number>();
   for (const row of filled) {
     const lower = row.name.toLowerCase();

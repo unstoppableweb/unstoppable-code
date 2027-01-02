@@ -8,7 +8,6 @@ interface SubscriptionUsageContext {
   nowMs?: number;
 }
 
-/** Known Claude families have aliases as well as versioned model identifiers. */
 function modelFamily(model: string): string | undefined {
   const normalized = model.toLowerCase();
   for (const family of ['sonnet', 'opus', 'haiku', 'fable']) {
@@ -17,7 +16,6 @@ function modelFamily(model: string): string | undefined {
   return undefined;
 }
 
-/** Whether a provider-reported surface names Claude Code (`cli` included). */
 export function isClaudeCodeSurface(surface: string): boolean {
   return surfaceFamily(surface) === 'claude-code';
 }
@@ -30,7 +28,6 @@ function surfaceFamily(surface: string): string | undefined {
   return undefined;
 }
 
-/** Overage funding is independent of included subscription allowance. */
 export function subscriptionUsageLimits({
   provider,
   rateLimits,
@@ -61,7 +58,6 @@ export function subscriptionUsageLimits({
 
 export interface SubscriptionUsageAvailability {
   status: 'available' | 'limited' | 'unknown';
-  /** Only present when every blocking window has a valid future reset. */
   resetsAt?: number;
 }
 
@@ -78,7 +74,6 @@ function resetTime(value: string | number | undefined): number | undefined {
     : undefined;
 }
 
-/** A successful fresh fetch is required separately before using headroom to clear fallback. */
 export function classifySubscriptionUsage(
   context: SubscriptionUsageContext,
 ): SubscriptionUsageAvailability {

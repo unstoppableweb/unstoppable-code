@@ -1,6 +1,3 @@
-// CAN-9905 (CAN-5920 q-27): core-daemon resolves the user's PATH and login
-// shell itself, for user-facing spawns only. The daemon's own env stays the
-// system-only one supervision/child.ts builds.
 export {
   CAPTURE_MAX_BYTES,
   LOGIN_SHELL_TIMEOUT_MS,

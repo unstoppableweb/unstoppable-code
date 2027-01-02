@@ -12,11 +12,9 @@ import { PLUGIN_HARNESSES } from './harness-support';
 import { opencodeSupportsCommandHook } from './opencode-support';
 import type { PluginHookMember } from './types';
 
-// Type-only protocol imports keep this package usable without its runtime.
 export const COMPATIBILITY_WIRE_VERSION: typeof HARNESS_COMPATIBILITY_VERSION = 1;
 export const COMPATIBILITY_RULES_VERSION: typeof HARNESS_COMPATIBILITY_RULES_VERSION = 1;
 
-// Experimental Antigravity support is not a qualified compatibility target.
 const HARNESSES = PLUGIN_HARNESSES.filter(
   (id): id is HarnessCompatibilityHarness => id !== 'antigravity',
 );
@@ -32,14 +30,11 @@ const PARTS: readonly HarnessCompatibilityPart[] = [
   'lspServers',
 ];
 
-/** Only original, publisher-origin files belong here, never installed/generated trees. */
 export interface PublisherPluginManifest {
-  /** Canonical POSIX plugin-root-relative path. */
   path: string;
   manifest: unknown;
 }
 
-/** Copilot's published plugin convention; OpenCode has no recognized manifest. */
 const NATIVE_PATHS: Partial<Record<HarnessCompatibilityHarness, string>> = {
   claude: '.claude-plugin/plugin.json',
   codex: '.codex-plugin/plugin.json',
@@ -47,7 +42,6 @@ const NATIVE_PATHS: Partial<Record<HarnessCompatibilityHarness, string>> = {
   copilot: '.github/plugin/plugin.json',
 };
 
-/** Presence alone is insufficient: require a JSON object with a plugin name. */
 export function publisherNativeHarnesses(
   manifests: readonly PublisherPluginManifest[],
 ): HarnessCompatibilityHarness[] {
@@ -65,7 +59,6 @@ export function publisherNativeHarnesses(
   );
 }
 
-/** Structural inventory shared by server ingestion and desktop scan adapters. */
 export interface CompatibilityInventory {
   skills: readonly unknown[];
   commands: readonly unknown[];
@@ -78,21 +71,12 @@ export interface CompatibilityInventory {
 }
 
 export interface CompatibilityFacetEvidence {
-  /** False for missing bytes, failed parsing or an incomplete source listing. */
   complete: boolean;
-  /**
-   * The inventory may leave a part out, or list one some harness skips. What
-   * it lists still rates Partial or Unsupported, but no harness rates Full.
-   */
   mayOmitParts?: boolean;
   inventory: CompatibilityInventory;
-  /** Root .app.json is content even though older inventories omit it. */
   rootApp: boolean;
-  /** Cursor-family discovery uses children-only roots rather than direct skills. */
   cursorSkillCount?: number;
-  /** Extra discovered skills cannot offset an omitted original skill. */
   cursorMissingSkills?: boolean;
-  /** Per-member loading restrictions, in inventory order; undefined means unknown. */
   mcpHarnesses?: readonly (
     | readonly HarnessCompatibilityHarness[]
     | undefined
@@ -104,13 +88,7 @@ export type HarnessCompatibilityEvidence =
   | {
       kind: 'plugin';
       publisherManifests: readonly PublisherPluginManifest[];
-      /**
-       * Recognized native manifest paths the source lists but whose bytes
-       * were not read. Native cannot be ruled out, so those harnesses stay
-       * unknown instead of falling through to a derived result.
-       */
       unreadPublisherManifests?: readonly string[];
-      /** Original facets only. Presence controls target-specific source precedence. */
       facets: {
         claude?: CompatibilityFacetEvidence;
         codex?: CompatibilityFacetEvidence;
@@ -121,7 +99,6 @@ export type HarnessCompatibilityEvidence =
       kind: 'mcp';
       complete: boolean;
       hasContent: boolean;
-      /** Supplied from catalog transport/connector evidence, never current credentials. */
       supportedHarnesses: readonly HarnessCompatibilityHarness[];
       providerAccountOnly: boolean;
     };
@@ -157,9 +134,6 @@ function classifyFacet(
     lspServers: 0,
   };
   if (target === 'claude' && provider === 'codex') {
-    // A Claude session converts a Codex plugin's skills and MCP servers
-    // (CAN-6816); Codex apps and hooks do not run there. Generated web trees
-    // are deliberately not evidence of this desktop capability.
     loaded.skills = counts.skills;
     loaded.mcpServers = counts.mcpServers;
   } else if (target === 'claude') {
@@ -170,7 +144,6 @@ function classifyFacet(
     if (provider === 'claude') {
       loaded.commands = counts.commands;
       loaded.agents = counts.agents;
-      // Only the root app configuration is emitted by the implemented projection.
       loaded.apps = Number(evidence.rootApp);
     } else {
       loaded.apps = counts.apps;
@@ -180,8 +153,6 @@ function classifyFacet(
       if (cursorLoadsPluginMemberKind(provider, part))
         loaded[part] = counts[part];
     }
-    // Children-only discovery decides what a Cursor-family session finds.
-    // Extra nested skills never offset an omitted source skill.
     loaded.skills = Math.min(
       counts.skills,
       evidence.cursorSkillCount ?? counts.skills,
@@ -228,7 +199,6 @@ function classifyFacet(
   return evidence.mayOmitParts ? undefined : { level: 'full' };
 }
 
-/** Pure derivation. Call only at ingestion/refresh, never while projecting UI rows. */
 export function classifyHarnessCompatibility(
   evidence: HarnessCompatibilityEvidence,
 ): HarnessCompatibility | undefined {
@@ -292,7 +262,6 @@ interface RatedFacet {
   readonly details?: PluginDetails | null;
 }
 
-/** A plugin's catalog rating and scanned facets, from any host's listing. */
 export interface RatedPlugin {
   readonly facets: {
     readonly claude?: RatedFacet;
@@ -304,8 +273,6 @@ export interface RatedPlugin {
 function detailsEvidence(details: PluginDetails): CompatibilityFacetEvidence {
   return {
     complete: true,
-    // Full claims every part loads, so it needs a scan that looked for all of
-    // them. Details saved before the scan recorded `rootApp` never did.
     mayOmitParts: details.rootApp === undefined || details.scanGaps === true,
     rootApp: details.rootApp === true,
     inventory: {
@@ -318,27 +285,10 @@ function detailsEvidence(details: PluginDetails): CompatibilityFacetEvidence {
       mcpServers: details.mcpServers,
       lspServers: details.lspServers,
     },
-    // Every harness loads these transports. A server one of them skips (turned
-    // off, or with no command to start) is a scan gap.
     mcpHarnesses: details.mcpServers.map(() => HARNESSES),
   };
 }
 
-/**
- * The plugin's rating as this app's sessions load it: the catalog's, with
- * two corrections from the same rules over the scanned Claude and native
- * Codex facets, or those rules alone when the catalog has no rating. One Add
- * (CAN-6816) and the Works with support labels read this one rating.
- *
- * - A rating made before Claude Code converted Codex plugins (CAN-6816) still
- *   says `no_conversion`; the local rule replaces it.
- * - A Cursor-family session projects the Claude or Codex facet and never
- *   loads a publisher's Cursor or Copilot manifest, so a `native` rating
- *   there is replaced by what the facet rule says that session loads.
- * - Claude and Codex run their own version only where the listing has one. A
- *   `native` rating read from the repository's other manifest is replaced the
- *   same way: from Claude's marketplace, Codex gets a converted copy.
- */
 export function pluginHarnessCompatibility(
   plugin: RatedPlugin,
 ): HarnessCompatibility | undefined {

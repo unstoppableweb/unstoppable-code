@@ -41,6 +41,7 @@ import { ProjectsReloadRequiredError } from '../lib/sidebar-save-errors';
 import { projectsLoadRevisions } from '../lib/projects-load-revisions';
 import type { ProjectsLoadResult } from '@canopy/desktop-shared/workspace-read-revisions';
 import { resolveRemoteBridgeSender } from '../remote-control/host/bridge-window';
+import { remoteBridgeRemovalCheck } from '../remote-control/host/removal-authorization';
 import { recordMetadataWork } from '@canopy/desktop-shared/node/work-counters';
 import { saveSidebarItems } from '../lib/sidebar-save-adapter';
 import { routeWorktreePipelineResultsMarkSeen } from '../lib/daemon-worktree-settings-route';
@@ -61,19 +62,12 @@ import {
   type LoadedProjectionOffer,
 } from '../lib/worktree-branch-watcher';
 import { syncWorktreesFileWatchers } from '../lib/worktrees-file-watcher';
-import {
-  reconcileExternalWorktreeSnapshot,
-  rememberWorktreeRows,
-} from '../lib/worktree-registry-reconciliation';
+import { reconcileExternalWorktreeSnapshot } from '../lib/worktree-registry-reconciliation';
 import {
   startReferenceRepoStatusEvents,
   syncTrackedWorkspaces,
 } from '../lib/workspace-reference-repo';
 import { recordWorkspaceCrudTelemetry } from '../lib/desktop-telemetry';
-import {
-  startCodeGraphBaseMaintenance,
-  syncCodeGraphBaseRepositories,
-} from '../code-graph/base-maintenance-runs';
 import { backfillMissingWorktreeChatBadges } from '../lib/chat-badge-sync';
 import { registerIpcHandler } from './register';
 import { readSidebarItemsForIpc } from './workspace-reads';
@@ -93,10 +87,6 @@ import {
   trackDetachedWork,
 } from '@canopy/desktop-shared/node/lib/detached-work';
 
-// ---------------------------------------------------------------------------
-// IPC handlers
-// ---------------------------------------------------------------------------
-
 function isVisibleSidebarItem(item: SidebarItem): boolean {
   return !isRetiredTemporaryWorkspace(item);
 }
@@ -115,18 +105,10 @@ function rootRepairWorkspaceIds(items: readonly SidebarItem[]): string[] {
 
 interface RootRepairBatch {
   workspaceIds: readonly string[];
-  /** The newest load's read; older batches it replaced publish none. */
   offer: LoadedProjectionOffer;
   settled: Array<() => void>;
 }
 
-/**
- * Repairs source-backed workspace roots off the `projects:load` response
- * path, then publishes `projects-loaded`, so the branch observer syncs only
- * after repair, as when loads awaited it. Single-flight: a load during a
- * batch replaces the queued one, and each batch publishes when it settles.
- * The returned promise settles once a batch at least as new has published.
- */
 function createRootRepairQueue(): (
   workspaceIds: readonly string[],
   offer: LoadedProjectionOffer,
@@ -170,7 +152,6 @@ function createRootRepairQueue(): (
       };
       if (running) return;
       running = true;
-      // The drain serves later loads too, so it holds no load's admission.
       detachedWorkCallback(drain)();
     });
 }
@@ -425,17 +406,9 @@ function observeFirstProjectsLoadMain(
     if (isPromiseLike(result)) {
       trackDetachedWork(() => Promise.resolve(result).catch(() => undefined));
     }
-  } catch {
-    /* E2E observation must never enter the product error path. */
-  }
+  } catch {}
 }
 
-/**
- * CAN-6933: local sidebar reads no longer resolve each worktree's own scripts
- * and hooks. A remote-control session still receives them in today's shape,
- * because a paired mobile build falls back to the project's scripts when a
- * worktree has no entry (CAN-6962 moves it to the per-worktree read).
- */
 function withRemoteWorktreeEffective(
   load: (event: IpcMainInvokeEvent) => Promise<ProjectsLoadResult>,
 ): (event: IpcMainInvokeEvent) => Promise<ProjectsLoadResult> {
@@ -493,31 +466,12 @@ export function registerProjectHandlers(
   };
   startReferenceRepoStatusEvents(getWindow);
   recordRealisticStartupPerformanceEvent('startup:github-poller:started');
-  startCodeGraphBaseMaintenance();
   let didReconcileGitPendingWorktrees = false;
   let didScheduleChatBadgeBackfill = false;
   let startupRecoveryWork: Promise<void> = Promise.resolve();
   let startupBadgeWork: Promise<void> = Promise.resolve();
   let startupRecoverySequence = getElectronDaemonHealth().getRecoverySequence();
   const repairRootsThenPublish = createRootRepairQueue();
-  const reconcileExternalSnapshot = (
-    workspaceId: string,
-    worktrees: Parameters<typeof reconcileExternalWorktreeSnapshot>[1],
-    previousWorktrees?: Parameters<typeof reconcileExternalWorktreeSnapshot>[2],
-  ): void => {
-    // The async body handles cleanup errors, but a synchronous throw before
-    // its first await would otherwise become an unhandled rejection.
-    trackDetachedWork(() =>
-      reconcileExternalWorktreeSnapshot(
-        workspaceId,
-        worktrees,
-        previousWorktrees,
-      ).catch(() => {
-        // Reconciliation is retried on the next watcher event; never crash main.
-      }),
-    );
-  };
-
   registerIpcHandler(
     IPC_CHANNELS.projectsLoad,
     withRemoteWorktreeEffective(async (event: IpcMainInvokeEvent) => {
@@ -548,15 +502,12 @@ export function registerProjectHandlers(
           }),
         );
       try {
-        // Authenticated once, before any await: `senderFrame` is null once the
-        // page navigates, so a late re-check refuses a request sent while trusted.
         const caller = resolveCaller(event);
         const sequence = worktreeLifecycleSequence();
         const { legacyResult: refreshed, legacyAuthority } =
           await withW5ProjectionOnlyRead(W5_PROJECTION_ONLY_READ, () =>
             dispatcher.queryWorkspaceListForLegacyIpc({}, { caller }),
           );
-        // A stale projection may only be delivered, never reconciled or remembered.
         if (refreshed.stale) {
           markNeedsReload(event, generation);
           return {
@@ -568,13 +519,6 @@ export function registerProjectHandlers(
         const refreshedFailedWorkspaceIds = getFailedWorkspaceIds(refreshed);
         syncTrackedGitHubWorktrees(refreshedItems, refreshedFailedWorkspaceIds);
         syncTrackedWorkspaces(refreshedItems, refreshedFailedWorkspaceIds);
-        syncCodeGraphBaseRepositories(
-          refreshedItems,
-          refreshedFailedWorkspaceIds,
-        );
-        // Repair writes only checkouts, which the projection does not read.
-        // Main's branch observer lists from this read after repair unless a
-        // list write or membership signal landed after the read began.
         const rootsRepaired = repairRootsThenPublish(
           rootRepairWorkspaceIds(refreshedItems),
           {
@@ -585,13 +529,8 @@ export function registerProjectHandlers(
         );
         if (!didReconcileGitPendingWorktrees) {
           didReconcileGitPendingWorktrees = true;
-          // Recovery may copy an interrupted archive for minutes. It owns its
-          // existing lifecycle locks and publishes changes when it finishes;
-          // loading the project inventory must not wait for that maintenance.
           const previous = startupRecoveryWork;
           trackDetachedWork(() => {
-            // A recovery reload must not overlap an archive still being copied
-            // or the root repair this load started.
             startupRecoveryWork = previous
               .then(() => rootsRepaired)
               .then(() => reconcileGitPendingWorktrees(getWindow))
@@ -605,8 +544,6 @@ export function registerProjectHandlers(
             return startupRecoveryWork;
           });
         }
-        // Watcher events go to the main window, so only the rows it applies
-        // (its current load, not a remote bridge's) are known to it.
         const mainWindow = getWindow();
         const deliveredToWindow =
           event?.sender !== undefined &&
@@ -614,20 +551,15 @@ export function registerProjectHandlers(
           !mainWindow.isDestroyed() &&
           mainWindow.webContents === event.sender &&
           projectsLoadGenerations.get(event.sender) === generation;
-        for (const item of refreshedItems)
-          if (item.type !== 'cowork')
-            rememberWorktreeRows(item.id, item.worktrees);
         syncWorktreesFileWatchers(
           refreshedItems,
           getWindow,
           refreshedFailedWorkspaceIds,
-          reconcileExternalSnapshot,
+          reconcileExternalWorktreeSnapshot,
           deliveredToWindow,
         );
         if (!didScheduleChatBadgeBackfill) {
           didScheduleChatBadgeBackfill = true;
-          // Background trickle deriving chatBadges for legacy worktrees so the
-          // renderer can skip eager transcript hydration for them next launch.
           const previous = startupBadgeWork;
           const backfill = (): Promise<void> =>
             backfillMissingWorktreeChatBadges(refreshedItems);
@@ -657,7 +589,6 @@ export function registerProjectHandlers(
               ),
             }),
           );
-        // The renderer discards superseded loads; their edit baselines must too.
         if (
           event?.sender &&
           projectsLoadGenerations.get(event.sender) === generation
@@ -704,7 +635,6 @@ export function registerProjectHandlers(
           worktreeIds.push(id);
         }
       }
-      // CAN-9912: the daemon's read; main only writes the bindings it needs.
       return resolveWorktreeEffectiveOnDaemon(projectId, worktreeIds);
     },
   );
@@ -736,6 +666,7 @@ export function registerProjectHandlers(
           color: request.color,
           pinned: request.pinned,
           itemSortMode: request.itemSortMode,
+          issueTracker: request.issueTracker,
         },
         source: 'desktop_canopy_client',
         expectedRevision: request.expectedRevision,
@@ -749,8 +680,6 @@ export function registerProjectHandlers(
       validateId(request.activeWorkspaceId, 'activeWorkspaceId');
       validateId(request.overWorkspaceId, 'overWorkspaceId');
       validateOptionalRevision(request.expectedRevision, 'expectedRevision');
-      // Authenticated once before any await so a mid-request navigation does
-      // not detach `event.senderFrame` before `saveOrder`.
       const caller = resolveCaller(event);
       const [items, preferences] = await settleAll([
         readSidebarItemsForIpc('ipc-projects', {
@@ -786,15 +715,7 @@ export function registerProjectHandlers(
     async (event, request: SetTrackedBaseBranchRequest): Promise<void> => {
       validateId(request.workspaceId, 'workspaceId');
       validateId(request.worktreeId, 'worktreeId');
-      // Source-backed workspaces address the workspace root through the
-      // synthetic `WORKSPACE_ROOT_REPO_ID`, which is not a plain slug.
       validateOptionalRepoId(request.repoId, 'repoId');
-      // `null` is a deliberate clear, not a missing value: the renderer's
-      // in-memory clear has to reach disk through this channel too, because a
-      // wholesale `saveProjects()` can no longer carry the removal past
-      // `preserveMainOwnedWorktreeMetadata`. The `core.worktree.update`
-      // boundary persists a scalar clear as `null`, drops a cleared
-      // repository's entry, and clears the merge-retarget grouping parent.
       const baseBranch = request.baseBranch;
       try {
         await guardedCommands(event).updateWorktree({
@@ -823,16 +744,11 @@ export function registerProjectHandlers(
     IPC_CHANNELS.projectsSave,
     async (event, items: SidebarItem[], options?: SidebarItemsSaveOptions) => {
       refuseUntilReloaded(event);
-      // Legacy and duplicate rows this window was delivered are admitted and
-      // preserved, so they never block saving the other projects (CAN-7357).
-      // An early refusal only: the adapter's check inside the queue, against
-      // the same delivered snapshot, decides what is preserved.
       admitSidebarItems(
         items,
         event?.sender ? deliveredSidebarItems.get(event.sender) : undefined,
       );
       options?.preserveWorkspaceIds?.forEach(validatePreservedWorkspaceId);
-      // Resolved before any write, so an untrusted sender changes nothing.
       const caller = resolveCaller(event);
       const commands = metadataCommands(event);
       const worktreeCommands = guardedCommands(event);
@@ -847,8 +763,6 @@ export function registerProjectHandlers(
             items,
             options,
             previousItems,
-            // Only the daemon decides these (CAN-9912 C1), for this
-            // window or Remote Control bridge alike (Ruling 19:32).
             updateWorkspaceMetadata: (update) =>
               commands.saveMetadata({ ...update, source: 'projects_save' }),
             saveWorkspaceOrder: (order) => commands.saveWorkspaceOrder(order),
@@ -857,13 +771,7 @@ export function registerProjectHandlers(
               routeWorktreePipelineResultsMarkSeen(update, caller),
           });
           const preservedWorkspaceIds = getFailedWorkspaceIds(result);
-          // The store ignores the save response and retains its submitted view.
-          // Keep that view as the next edit baseline, not the newer disk
-          // projection, except for workspaces this save preserved: their edits
-          // were not applied, so they keep the baseline they were edited from.
           if (event?.sender) {
-            // Every delivered row per id, so a duplicate-id row stays delivered
-            // as often as it was and stays preserved on the next save.
             const previousById = new Map<string, SidebarItem[]>();
             for (const item of previousItems ?? [])
               previousById.set(item.id, [
@@ -882,16 +790,12 @@ export function registerProjectHandlers(
             );
           }
           syncTrackedWorkspaces(result.items, preservedWorkspaceIds);
-          syncCodeGraphBaseRepositories(result.items, preservedWorkspaceIds);
           publishWorktreeLifecycleChange('projects-saved');
-          for (const item of result.items)
-            if (item.type !== 'cowork')
-              rememberWorktreeRows(item.id, item.worktrees);
           syncWorktreesFileWatchers(
             result.items,
             getWindow,
             preservedWorkspaceIds,
-            reconcileExternalSnapshot,
+            reconcileExternalWorktreeSnapshot,
           );
           recordWorkspaceCrudTelemetry({
             action: 'save',
@@ -899,9 +803,6 @@ export function registerProjectHandlers(
           });
           return result;
         },
-        // projectsStore.saveProjects applies sidebar edits optimistically and
-        // only logs rejections without retrying or reverting, so projects:save
-        // must wait for its turn rather than dropping edits on a busy timeout.
         { deadlineMs: Number.POSITIVE_INFINITY },
       );
     },
@@ -913,8 +814,6 @@ export function registerProjectHandlers(
       validateId(request.projectId, 'project id');
       const commands = guardedCommands(event);
       const metadata = metadataCommands(event);
-      // Ordered with the other project operations, as before; only this
-      // project's manifest is written.
       return serializeChatProjectOperation(() =>
         saveDefaultPluginsAndVisibility(
           request,
@@ -971,14 +870,14 @@ export function registerProjectHandlers(
   registerIpcHandler(
     IPC_CHANNELS.projectDelete,
     async (event, request: DeleteProjectRequest): Promise<void> => {
+      const assertCanRemove = remoteBridgeRemovalCheck(event.sender);
       validateId(request.projectId, 'projectId');
       if (request.supersedeInterruptedDeletion !== undefined)
         validateId(
           request.supersedeInterruptedDeletion,
           'supersedeInterruptedDeletion',
         );
-      // The full workspace deletion (CAN-3799 B6): it refuses anything but a
-      // single-repo project and also removes an app-created managed repo.
+      assertCanRemove?.();
       const outcome = await projectedWorkspaceLifecycleCommands({
         dispatcher,
         caller: resolveCaller(event),
@@ -989,10 +888,9 @@ export function registerProjectHandlers(
           singleRepoProject: true,
           supersedeInterruptedDeletion: request.supersedeInterruptedDeletion,
           discardPendingRecovery: request.discardPendingRecovery,
+          ...(assertCanRemove && { assertCanRemove }),
         }),
       );
-      // This channel has always failed when the managed repository could not
-      // be removed; keep that visible although the project itself is gone.
       const repository = outcome.cleanup.managedRepository;
       if (repository.status === 'failed') {
         throw repository.error instanceof Error

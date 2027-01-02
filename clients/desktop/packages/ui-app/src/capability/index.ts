@@ -43,14 +43,14 @@ export {
 export * from './SkillEditWithAIButton';
 export * from './CollectionReadDetail';
 export * from './MarketplaceUnshareAction';
-export * from './SharedByYouSection';
-export * from './sharedByYouCopyLinkMenuItem';
 export * from './CuratedMcpDetail';
 export * from './McpServerReadDetail';
 export * from './McpServerManagement';
 export * from './CloudReachBackSection';
 export * from './ReachBackApprovalDialog';
 export * from './ProviderConnectorDetail';
+export * from './ClaudeCodeMcpDetail';
+export * from './useClaudeCodeMcpSignIn';
 export * from './ClaudeConnectorRoutingGuidance';
 
 export {

@@ -21,19 +21,16 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-/** The `agentBlockId` of a delegation generation's card; child rows link to it. */
 export function delegationBlockId(id: string, generation: number): string {
   return `delegated-agent-${id}${generation > 1 ? `-run-${generation}` : ''}`;
 }
 
-/** Child-only persisted metadata; primary messages remain unchanged. */
 export type DelegationChildRow = PersistedChatMessage & {
   itemRevision: number;
   final: boolean;
   truncated?: true;
 };
 
-/** Only stream-backed cards receive mutable descriptor state. */
 export function overlayStreamBackedDelegationCard(
   card: DelegatedAgentCallBlock,
   state: CardState | null,
@@ -113,8 +110,6 @@ export function overlayStreamBackedDelegationCard(
         : { effectiveThinkingLevel: route.effectiveThinkingLevel }),
     };
   }
-  // A descriptor preview replaces the card's answer string, so the card's
-  // reference to a different body no longer describes it.
   const { partialTextRef, finalTextRef, ...rest } = displayCard;
   return {
     ...rest,
@@ -135,11 +130,6 @@ export function overlayStreamBackedDelegationCard(
   };
 }
 
-/**
- * A delegate's transcript items as child rows of its card, `agentBlockId`.
- * The same rows whether they come from a live snapshot, a parent transcript
- * written before delegate logs, or a delegate log.
- */
 export function delegationChildMessages(
   agentBlockId: string,
   items: readonly AgentDelegationTranscriptItem[],
@@ -186,12 +176,10 @@ export function delegationChildMessages(
   });
 }
 
-/** Normalize once, at the shared parser boundary; neither provider owns these messages. */
 export function delegationTranscriptMessages(
   value: AgentDelegationTranscript,
 ): PersistedChatMessage[] {
   const { snapshot: sourceSnapshot, task, transcript } = value;
-  // Display observations cannot enter creation or legacy rewrite bytes.
   const snapshot: typeof sourceSnapshot & { streamRevision?: number } = {
     ...sourceSnapshot,
   };
@@ -235,8 +223,6 @@ export function delegationTranscriptMessages(
   ];
 }
 
-// Known authored fields come from the new projection, including omission. Only
-// opaque extensions and references to unchanged bodies survive a rewrite.
 const LEGACY_ROW_FIELDS = {
   id: true,
   role: true,
@@ -263,13 +249,17 @@ const LEGACY_ROW_FIELDS = {
   truncated: true,
   agentSent: true,
   botModeOrigins: true,
+  botModeOriginsUnrecorded: true,
   remoteInput: true,
+  writtenByPerson: true,
+  scopedCaller: true,
+  voiceHandoff: true,
+  continuesAutomated: true,
   cancelled: true,
   silent: true,
   silentInput: true,
   contextProjectId: true,
   handoffPending: true,
-  // Read results only; a rewrite never carries one forward.
   blocksOmitted: true,
 } satisfies Record<Exclude<keyof DelegationChildRow, 'blocksRef'>, true>;
 
@@ -376,7 +366,6 @@ export function applyDelegationTranscriptEvent(
   const messages = state.messages.filter(
     (message) => message.id !== id && message.parentBlockId !== id,
   );
-  // Recovery may arrive in a later root turn. Keep it beside its originating tool/turn.
   let insertAt = existingIndex;
   if (insertAt < 0) {
     const toolIndex = messages.findIndex((message) =>
@@ -389,8 +378,6 @@ export function applyDelegationTranscriptEvent(
     const turnIndex = messages.findIndex(
       (message) => message.id === value.parentTurnId,
     );
-    // A user follow-up has no root turn or tool call of its own; its
-    // delegate's earlier run card places it (below).
     const hasEarlierRun = messages.some((message) =>
       message.blocks.some(
         (block) =>
@@ -409,8 +396,6 @@ export function applyDelegationTranscriptEvent(
           : messages.length;
   }
   if (existingIndex < 0) {
-    // Generations may share their originating parent turn. Keep prior results
-    // beside their child content, even when recovery arrives out of order.
     for (let index = 0; index < messages.length; index += 1) {
       const sibling = messages[index].blocks.find(
         (block) =>
@@ -437,7 +422,6 @@ export function applyDelegationTranscriptEvent(
   return { ...state, messages };
 }
 
-/** Persistence readers validate owned blocks through the same public contract. */
 export function isDelegatedAgentCallBlock(
   value: unknown,
 ): value is DelegatedAgentCallBlock {
@@ -490,7 +474,6 @@ export function isDelegatedAgentCallBlock(
   );
 }
 
-/** Hide children only when the owning card is present; retain orphaned historical output. */
 export function delegationRootMessages(
   messages: readonly PersistedChatMessage[],
 ): PersistedChatMessage[] {

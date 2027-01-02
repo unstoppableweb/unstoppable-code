@@ -1,20 +1,3 @@
-/**
- * Workflow webhook semantics over the existing workflow document: how a
- * binding's inputs are validated and handed to the Manual (`dispatch`)
- * start, and how its selected job outputs become named results. Pure and
- * environment-neutral: the hosted service validates a request early against
- * a binding's published manifest, and the computer validates it again
- * against the approved revision before starting, with these same functions.
- *
- * Input rules mirror the execution engine's `resolvePipelineInputs` and
- * `parsePipelineInputValue`: declared inputs only; numbers finite and within
- * `min`/`max`; booleans; choices among `options`; JSON values JSON-safe. A
- * request carries typed JSON values. The start still takes the launch
- * contract's strings, so each value is encoded exactly once here
- * ({@link encodeWorkflowWebhookLaunchValue}) and the engine parses it back
- * with its own rules; no second interpretation of defaults or types exists.
- */
-
 import {
   WORKFLOW_WEBHOOK_LIMITS,
   type WorkflowWebhookInputDef,
@@ -28,7 +11,6 @@ import {
 import type { PipelineInputDef } from './document';
 import { isPipelineInputValue } from './json-values';
 
-/** The wire form of one declared input. */
 export function workflowWebhookInputDefFrom(
   definition: PipelineInputDef,
 ): WorkflowWebhookInputDef {
@@ -64,15 +46,10 @@ function fieldError(
   return { input, issue, message };
 }
 
-/** Whether a `model` choice value is an alias the engine resolves itself. */
 function isModelAlias(name: string, value: string): boolean {
   return name === 'model' && value.startsWith('$');
 }
 
-/**
- * One value against one declared input. Returns the problem, or null when
- * the value is acceptable.
- */
 export function workflowWebhookInputValueIssue(
   name: string,
   definition: WorkflowWebhookInputDef,
@@ -124,10 +101,6 @@ export function workflowWebhookInputValueIssue(
   }
 }
 
-/**
- * A record's own entry. Input names come from callers and workflow authors,
- * so `constructor` or `toString` must never resolve to an inherited member.
- */
 export function ownEntry<T>(
   record: Readonly<Record<string, T>>,
   name: string,
@@ -141,7 +114,6 @@ function hasOwnEntry(record: object, name: string): boolean {
   return Object.prototype.hasOwnProperty.call(record, name);
 }
 
-/** Sets an own entry, so a name like `__proto__` never reaches a setter. */
 export function setOwnEntry<T>(
   record: Record<string, T>,
   name: string,
@@ -159,12 +131,6 @@ function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-/**
- * A request's inputs against a binding's contract: only exposed inputs, none
- * of the fixed ones, every required exposed input present unless it has a
- * default or a fixed value. `fixedNames` are the binding's fixed inputs;
- * their values are never needed here.
- */
 export function validateWorkflowWebhookRequestInputs(
   contract: {
     readonly exposedInputs: Readonly<Record<string, WorkflowWebhookInputDef>>;
@@ -224,7 +190,6 @@ export function validateWorkflowWebhookRequestInputs(
   return errors.length > 0 ? { ok: false, errors } : { ok: true, values };
 }
 
-/** The launch contract's string for one value: JSON is encoded once. */
 export function encodeWorkflowWebhookLaunchValue(
   value: WorkflowWebhookInputValue,
 ): string {
@@ -234,12 +199,6 @@ export function encodeWorkflowWebhookLaunchValue(
   return JSON.stringify(value);
 }
 
-/**
- * The computer's final input check and the start's inputs: the caller's
- * values (validated against the exposed inputs as declared now) merged with
- * the binding's fixed values, encoded for the Manual start. A declared input
- * neither sent nor fixed keeps its default through the engine's resolution.
- */
 export function workflowWebhookLaunchInputs(
   declared: Readonly<Record<string, PipelineInputDef>>,
   policy: WorkflowWebhookInputPolicy,
@@ -297,10 +256,6 @@ export function workflowWebhookLaunchInputs(
   return errors.length > 0 ? { ok: false, errors } : { ok: true, launch };
 }
 
-/**
- * Problems with an input policy against the declared inputs: every exposed
- * or fixed name declared, every fixed value valid for its type.
- */
 export function workflowWebhookInputPolicyErrors(
   declared: Readonly<Record<string, PipelineInputDef>>,
   policy: WorkflowWebhookInputPolicy,
@@ -325,7 +280,6 @@ export function workflowWebhookInputPolicyErrors(
   return errors;
 }
 
-/** The manifest the hosted service validates requests against. */
 export function workflowWebhookManifest(
   declared: Readonly<Record<string, PipelineInputDef>>,
   policy: WorkflowWebhookInputPolicy,
@@ -350,15 +304,12 @@ export function workflowWebhookManifest(
   };
 }
 
-/** A declared job output a binding may select. */
 export interface WorkflowWebhookDeclaredOutput {
   readonly jobId: string;
   readonly output: string;
-  /** A matrix job has one value per variant, so a selector is ambiguous. */
   readonly matrix: boolean;
 }
 
-/** Problems with an output mapping against the declared job outputs. */
 export function workflowWebhookOutputMappingErrors(
   mapping: WorkflowWebhookOutputMapping,
   declared: readonly WorkflowWebhookDeclaredOutput[],
@@ -385,7 +336,6 @@ export function workflowWebhookOutputMappingErrors(
   return errors;
 }
 
-/** What the projector reads for one selected job. */
 export type WorkflowWebhookJobOutputs =
   | {
       readonly kind: 'single';
@@ -413,13 +363,6 @@ function outputError(
   };
 }
 
-/**
- * A succeeded execution's named results: each selected job output, decoded
- * as a string or strictly as JSON. Optional missing outputs are omitted; a
- * required missing one, invalid JSON, an unsafe value (`isUnsafe`, the
- * host's secret check) or results over the size limit fail publication with
- * an `output_*` error. Never parses prose or evaluates expressions.
- */
 export function projectWorkflowWebhookOutputs(
   mapping: WorkflowWebhookOutputMapping,
   read: (jobId: string) => WorkflowWebhookJobOutputs,
@@ -430,8 +373,6 @@ export function projectWorkflowWebhookOutputs(
       readonly values: Readonly<Record<string, WorkflowWebhookInputValue>>;
     }
   | { readonly ok: false; readonly error: WorkflowWebhookRunError } {
-  // Collected as entries: `Object.fromEntries` defines own properties, so a
-  // result named `__proto__` stays a result.
   const entries: [string, WorkflowWebhookInputValue][] = [];
   for (const [name, selector] of Object.entries(mapping)) {
     const job = read(selector.jobId);

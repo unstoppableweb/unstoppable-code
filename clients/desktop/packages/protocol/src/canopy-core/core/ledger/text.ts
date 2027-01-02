@@ -26,11 +26,6 @@ export function containsDisallowedControlCharacters(
   return false;
 }
 
-/**
- * The title an entry gets when its author wrote none: the start of its
- * content on one line, cut to the title limit by code point. The content's
- * line breaks and tabs become single spaces.
- */
 export function ledgerProvisionalTitle(content: string): string {
   const oneLine = content.replace(/\s+/g, ' ').trim();
   return Array.from(oneLine)
@@ -65,8 +60,6 @@ export function utf8ByteLength(value: string): number {
 export function isWithinLedgerRequestLimit(value: unknown): boolean {
   try {
     const serialized: string | undefined = JSON.stringify(value);
-    // UTF-8 never uses fewer bytes than UTF-16 code units, so a long string is
-    // rejected without encoding it.
     return (
       serialized !== undefined &&
       serialized.length <= LEDGER_LIMITS.requestMaxBytes &&

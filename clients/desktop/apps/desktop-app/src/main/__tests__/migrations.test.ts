@@ -1,6 +1,11 @@
 import { mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
+import {
+  ensurePrivateLockDirectory,
+  withOwnerLockFile,
+} from '@canopy/core-platform/owner-lock-file';
+import { withMigrationRecordLock } from '@canopy/core-runtime/node/preferences/migration-ledger';
 import type * as AtomicFileModule from '../lib/atomic-file';
 import type * as LedgerModule from '../lib/migrations';
 
@@ -63,7 +68,6 @@ async function exists(path: string): Promise<boolean> {
   );
 }
 
-/** A fresh module instance: what the next launch sees. */
 async function restart(): Promise<Ledger> {
   let ledger: Ledger | undefined;
   await jest.isolateModulesAsync(async (): Promise<void> => {
@@ -170,6 +174,27 @@ describe('overlapping writes', () => {
       Object.fromEntries([['version', 1], ...keys.map((key) => [key, true])]),
     );
     await expect(read(lastGood())).resolves.toBe(await read(primary()));
+  });
+
+  it('keeps a marker another process adds while it holds the record (CAN-10760)', async () => {
+    await writeFile(primary(), ledgerText({ version: 1 }));
+    let marked: Promise<void> | undefined;
+
+    await withMigrationRecordLock(
+      dataDir,
+      { ensurePrivateLockDirectory, withOwnerLockFile },
+      1_000,
+      async () => {
+        marked = markMigrationRun('mine');
+        await new Promise((resolve) => setTimeout(resolve, 100));
+        await writeFile(primary(), ledgerText({ version: 1, theirs: true }));
+      },
+    );
+    await marked;
+
+    await expect(read(primary())).resolves.toBe(
+      ledgerText({ version: 1, theirs: true, mine: true }),
+    );
   });
 
   it('answers a read that follows a mark with the new marker', async () => {

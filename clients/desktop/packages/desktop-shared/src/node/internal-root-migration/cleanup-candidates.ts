@@ -76,7 +76,6 @@ export interface InternalRootCleanupReport {
 
 const idPattern = /^[A-Za-z0-9_-]+$/;
 const appManagedWorkspaceIds = new Set([
-  // Default Bot only: its legacy migration data is tied to the old app root.
   APP_ADVISOR_PROJECT_ID,
   CODE_REVIEW_CHAT_PROJECT_ID,
   PIPELINE_EDITOR_PROJECT_ID,
@@ -97,7 +96,6 @@ const w5Owned = new Set([
   'quarantined-lifecycles',
 ]);
 
-/** Never follows directory links, including links in an ancestor. */
 async function canonicalDirectory(path: string): Promise<boolean> {
   const stat = await statIfPresent(path);
   return !!stat?.isDirectory() && (await realpath(path)) === path;
@@ -115,7 +113,6 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-/** A row may retain external checkouts; absence of the conventional folder is not enough. */
 function rowCheckoutPaths(row: Record<string, unknown>): string[] | null {
   const paths: unknown[] = row.path === undefined ? [] : [row.path];
   if (row.creation !== undefined) {
@@ -144,7 +141,6 @@ function rowCheckoutPaths(row: Record<string, unknown>): string[] | null {
   return paths;
 }
 
-/** Logical file bytes, not allocated blocks; hard links count once per path. */
 async function size(path: string): Promise<number> {
   const stat = await lstat(path);
   internalRootMigrationProgress('sizing cleanup candidates');
@@ -161,7 +157,6 @@ export async function collectInternalRootCleanupCandidates(
     readonly abandonCheckouts?: readonly string[];
     readonly applied: boolean;
     readonly git: RelocationGit;
-    /** Reuse the migration inventory; never walk the restore root just to size it. */
     readonly sourceBytes?: number;
   },
 ): Promise<InternalRootCleanupReport> {
@@ -445,8 +440,6 @@ export async function collectInternalRootCleanupCandidates(
               warn(workspaceRoot);
               continue;
             }
-            // Plugin owners can outlive both their index entry and workspace directory.
-            // Reserved app scopes have no Git worktree, even with no local metadata.
             if (appManagedWorkspaceIds.has(id)) continue;
             const workspace = join(workspaceRoot, id);
             if (
@@ -463,7 +456,6 @@ export async function collectInternalRootCleanupCandidates(
               warn(join(workspace, 'workspace.json'));
               continue;
             }
-            // Cowork membership is not represented by worktrees.json.
             if (
               index.entries.some(
                 (entry) => entry.id === id && entry.type === 'cowork',
@@ -507,7 +499,6 @@ export async function collectInternalRootCleanupCandidates(
             for (const row of rows) {
               if (typeof row.path === 'string') await inspectGit(row.path);
             }
-            // Local unindexed sidecars are already sized by the opaque workspace entry.
             const localSidecars = indexedIds.has(id)
               ? ['worktree-data', 'attachments', 'script-runs', 'cost'].map(
                   (name) => join(workspace, name),
@@ -557,7 +548,6 @@ export async function collectInternalRootCleanupCandidates(
                   continue;
                 }
                 const row = matchingRows[0];
-                // A retained row alone is not proof of a live worktree.
                 if (row) {
                   const paths = rowCheckoutPaths(row);
                   if (
@@ -640,7 +630,6 @@ export async function collectInternalRootCleanupCandidates(
         }
       }
       const visit = async (path: string): Promise<string[]> => {
-        // Size opaque candidates once, without scanning their contents again.
         if (entries.has(path) || opaqueDirectories.has(path)) return [];
         try {
           const children = await readdir(path, { withFileTypes: true });
@@ -671,7 +660,6 @@ export async function collectInternalRootCleanupCandidates(
           return [];
         }
       };
-      // Bound directory/Git work; ordinary checkout files need no per-file stat.
       for (const path of abandonedCheckouts.keys())
         if (path.startsWith(`${root}${sep}`)) await inspectGit(path);
       const pending = [root];
@@ -683,7 +671,6 @@ export async function collectInternalRootCleanupCandidates(
       warn(root);
     }
   }
-  // Remove nested candidates, including Git records already covered by an opaque folder.
   const sorted = [...entries.values()].sort((a, b) =>
     a.path.localeCompare(b.path),
   );
@@ -721,7 +708,6 @@ export async function collectInternalRootCleanupCandidates(
   };
 }
 
-/** Human-readable diagnostics belong on stderr; stdout remains machine-readable JSON. */
 export function formatInternalRootCleanupReport(
   report: InternalRootCleanupReport,
 ): string {
@@ -753,7 +739,6 @@ export function formatInternalRootCleanupReport(
   return `${lines.join('\n')}\n`;
 }
 
-/** Caller holds migration coordination; neither payload tree is written. */
 export async function saveInternalRootCleanupReport(
   report: InternalRootCleanupReport,
   host: InternalRootFilesystemHost,
@@ -786,14 +771,11 @@ export async function saveInternalRootCleanupReport(
         stat,
         identity: await migrationNodeIdentity(path, stat),
       });
-    } catch {
-      // Unsafe or disappearing entries are not abandoned report outputs.
-    }
+    } catch {}
   }
   await durableJson(report.reportPath, report, host, {
     removeTempOnFailure: true,
   });
-  // Process death can bypass durableJson's failure cleanup. Preserve unsafe nodes.
   for (const prior of staging) {
     try {
       const stat = await assertPrivateMigrationFile(prior.path, host);
@@ -808,7 +790,6 @@ export async function saveInternalRootCleanupReport(
       // eslint-disable-next-line admitted-writers/no-unadmitted-write -- removes an abandoned cleanup-report staging file in the report directory; it only stats work-entries.json; remove when cleanup stops naming the Work Entry registry.
       await rm(prior.path, { force: true });
     } catch {
-      // A concurrent replacement or removal must not fail the saved report.
       continue;
     }
   }

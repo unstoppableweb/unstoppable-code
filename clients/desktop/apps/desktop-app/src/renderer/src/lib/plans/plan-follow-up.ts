@@ -1,3 +1,5 @@
+import { resolveSendIdentity } from '@/stores/workspaceContextStore';
+import { localSendOwner, ownsLocalSend } from '@/stores/chat/local-send-owner';
 import type { TrackedPlanData } from '@canopy/desktop-shared/types';
 import { CURSOR_PLAN_EXECUTION_UNAVAILABLE } from '@canopy/desktop-shared/plan-review';
 import { isCursorPlanExecutionUnavailable } from '@canopy/app-core/client';
@@ -17,17 +19,9 @@ import {
   updateTrackedPlanReview,
 } from '@/stores/chat/plan-utils';
 
-/** Shown when no chat a remote Execute could use is free for the plan. */
 export const REMOTE_PLAN_CHAT_UNAVAILABLE_MESSAGE =
   'No chat in this worktree can run this plan: each follows another plan or is in Plan mode. Start a new chat, then run it again.';
 
-/**
- * Another computer implements only a chat's own plan (CAN-8727), so a remote
- * window's Execute goes to the chat that tracks it and is out of Plan mode:
- * the active one, else the first. A plan no chat tracks goes to the chat the owning-chat policy picks,
- * or the first chat, when it tracks no plan and is out of Plan mode
- * (CAN-9264).
- */
 async function resolveRemotePlanChatId(
   plan: TrackedPlanData,
 ): Promise<string | null> {
@@ -41,7 +35,6 @@ async function resolveRemotePlanChatId(
   );
   const tracking = tabs.filter((tab) => tab.trackedPlanId === plan.id);
   if (tracking.length > 0) {
-    // A chat still in Plan mode would plan instead of implementing.
     const ready = tracking.filter((tab) => !tab.planMode);
     const chosen =
       ready.find((tab) => tab.id === worktree?.activeTabId) ?? ready[0];
@@ -56,31 +49,15 @@ async function resolveRemotePlanChatId(
   return free.id;
 }
 
-/** Shown when the plan could not be approved before its linked send. */
 export const PLAN_APPROVAL_FAILED_MESSAGE =
   "Couldn't approve this plan. Try again.";
 
 export interface ImplementTrackedPlanOptions {
-  /**
-   * Called once with the chat that will receive the request, as soon as it is
-   * chosen and before the send settles (for example to show it right away).
-   */
   readonly onChatChosen?: (chatId: string) => void;
 }
 
-// One pending implementation per reviewed revision: a repeated click or a retry from
-// the overflow menu joins the request already in flight.
 const implementationsInFlight = new Map<string, Promise<{ chatId: string }>>();
 
-/**
- * Implement a tracked plan in its own worktree's chat (never the globally
- * selected worktree's). The send carries a new attempt identity that main
- * registers durably with admission, so the Plans surfaces can follow that
- * exact turn. Main admits the link only for an approved revision, so a
- * plan awaiting review is approved first; a refused send then leaves it
- * Approved with Execute available. Resolves with the chat that received
- * the request; rejects when the message could not be sent.
- */
 export function implementTrackedPlan(
   plan: TrackedPlanData,
   options: ImplementTrackedPlanOptions = {},
@@ -106,17 +83,26 @@ async function implementLinkedPlan(
   options: ImplementTrackedPlanOptions,
 ): Promise<{ chatId: string }> {
   const { projectId, worktreeId } = plan;
-  // Snapshot the revision being implemented, and the message naming it from
-  // the same plan, before any asynchronous step: a revision arriving midway
-  // must not pair one revision's number with another's body.
+  const localAccountEpoch = localSendOwner(projectId);
   const attempt = createTrackedPlanImplementation(
     plan.id,
     plan.latestRevisionNumber,
   );
+  const { reviewStatus } = plan;
   const text = buildImplementPlanMessage(plan.content, attempt.revisionNumber);
+  const composerOwner =
+    localAccountEpoch === undefined
+      ? undefined
+      : await resolveSendIdentity(localAccountEpoch);
+  if (!ownsLocalSend(localAccountEpoch))
+    throw new Error(OWNING_CHAT_UNAVAILABLE_MESSAGE);
+  if (composerOwner === null)
+    throw new Error(OWNING_CHAT_SEND_REJECTED_MESSAGE);
   const chatId = isRemoteWindow()
     ? await resolveRemotePlanChatId(plan)
     : await resolveOwningWorktreeChatId({ projectId, worktreeId });
+  if (!ownsLocalSend(localAccountEpoch))
+    throw new Error(OWNING_CHAT_UNAVAILABLE_MESSAGE);
   if (!chatId) {
     throw new Error(OWNING_CHAT_UNAVAILABLE_MESSAGE);
   }
@@ -124,24 +110,31 @@ async function implementLinkedPlan(
   store.switchTab(chatId, { projectId, worktreeId });
   try {
     options.onChatChosen?.(chatId);
-  } catch {
-    // Reporting the chosen chat (for example showing it) is best-effort and
-    // must never keep the message from being sent.
-  }
-  if (plan.reviewStatus !== 'approved') {
+  } catch {}
+  if (!ownsLocalSend(localAccountEpoch))
+    throw new Error(OWNING_CHAT_UNAVAILABLE_MESSAGE);
+  if (reviewStatus !== 'approved') {
     const approved = await updateTrackedPlanReview(
       {
         projectId,
         worktreeId,
         targetChatId: chatId,
-        tab: { trackedPlanId: plan.id },
+        tab: {
+          trackedPlanId: attempt.planId,
+          latestRevisionNumber: attempt.revisionNumber,
+        },
       },
       'approved',
+      'implement',
+      composerOwner,
     );
+    if (typeof approved === 'object') throw new Error(approved.refused);
     if (approved === 'update-failed' || approved === 'skipped') {
       throw new Error(PLAN_APPROVAL_FAILED_MESSAGE);
     }
   }
+  if (!ownsLocalSend(localAccountEpoch))
+    throw new Error(OWNING_CHAT_UNAVAILABLE_MESSAGE);
   const disposition = await useChatStore.getState().dispatchChatCommand(
     { projectId, worktreeId },
     {
@@ -151,8 +144,7 @@ async function implementLinkedPlan(
       text,
       trackedPlanImplementation: attempt,
     },
-    // The thrown refusal below is this follow-up's own report.
-    { callerReportsFailure: true },
+    { callerReportsFailure: true, localAccountEpoch },
   );
   if (disposition !== 'accepted') {
     throw new Error(OWNING_CHAT_SEND_REJECTED_MESSAGE);

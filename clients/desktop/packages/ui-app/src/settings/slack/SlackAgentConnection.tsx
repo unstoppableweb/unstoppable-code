@@ -42,17 +42,6 @@ import {
 import { useSlackLinkHost, useSlackThisComputer } from './slack-settings-host';
 import { useSlackLinks } from './use-slack-links';
 
-// ---------------------------------------------------------------------------
-// The Slack connection row at the top of an agent's Slack tab: whether Slack
-// reaches the computer the agent runs on, and the one button that connects
-// it or fixes it. It runs the Connections page's own link controller and
-// Connect dialog (`useSlackLinks`, `ConnectDialog`), so connecting here is
-// connecting there: on desktop the one-click flow for this computer, on web
-// the Connections page in the browser. Linked workspaces are managed on
-// that page; this row only says which one reaches the agent.
-// ---------------------------------------------------------------------------
-
-/** The link that reaches the computer: working first, then paused. */
 const STATUS_ORDER: Readonly<Record<SlackAccountLink['status'], number>> = {
   active: 0,
   paused: 1,
@@ -70,16 +59,9 @@ function computerLink(
 }
 
 export interface SlackAgentConnectionProps {
-  /** The signed-in account's key; a change starts the row over. */
   readonly userId: string;
-  /**
-   * The relay device id of the computer the agent runs on; absent, the
-   * computer the host runs on.
-   */
   readonly computerDeviceId?: string | null;
-  /** Whether that computer listens for Slack, from its terms read. */
   readonly listening: boolean;
-  /** A link landed or listening changed: the tab reads its terms again. */
   readonly onChanged: () => void;
   readonly testIdPrefix: string;
 }
@@ -108,8 +90,6 @@ export function SlackAgentConnection({
     computerDeviceId === undefined ||
     (deviceId !== null && deviceId === thisComputer.deviceId);
 
-  // A new link, or this computer starting or stopping to listen, changes
-  // what the agent's computer shares: read its terms again.
   const { connectedCount } = controller;
   const hereListening = here ? thisComputer.listening : null;
   const seen = useRef({ connectedCount, hereListening });
@@ -125,8 +105,6 @@ export function SlackAgentConnection({
 
   const data = controller.data;
   if (data === null) {
-    // Still loading: nothing yet. A failed read says so, with Try again,
-    // since the row may be the tab's only way to act.
     if (controller.loadError === null) return null;
     return (
       <MessagingAppRow
@@ -134,7 +112,6 @@ export function SlackAgentConnection({
         title={SLACK_CARD_TITLE}
         state={SLACK_AGENT_LOAD_FAILED_TEXT}
         attention
-        // The link wasn't read, so the row can't say whether it's connected.
         dot={null}
         testIdPrefix={prefix}
         status="failed"
@@ -158,11 +135,7 @@ export function SlackAgentConnection({
   const paired: SlackLinkComputer | undefined =
     deviceId === null
       ? undefined
-      : // Matches the agent's computer by relay device id, this one or not.
-        data.computers.find((computer) => isThisComputer(computer, deviceId));
-  // The computer Connect links: this one, which the desktop connects
-  // itself, or the agent's by its remote id. Without it, a browser hand-off
-  // host lets the Connections page pick.
+      : data.computers.find((computer) => isThisComputer(computer, deviceId));
   const target =
     host.kind === 'thisComputer' && here
       ? { remoteId: null, name: null }
@@ -213,9 +186,6 @@ export function SlackAgentConnection({
         { kind: 'attention', reason: link.attentionReason },
         brand.displayName,
       );
-      // The Connections page's fix for each reason: the app missing from the
-      // workspace needs Add to Slack first; moving an unpaired link stays on
-      // the Connections page.
       if (link.attentionReason === 'not_installed')
         fix = (
           <Button
@@ -258,7 +228,6 @@ export function SlackAgentConnection({
             variant="secondary"
             onClick={(): void => {
               setListenFailed(false);
-              // The listening effect above reads the terms again.
               setListening(true).catch(() => setListenFailed(true));
             }}
             data-testid={`${prefix}-turn-on`}
@@ -267,7 +236,6 @@ export function SlackAgentConnection({
           </Button>
         );
     } else if (!here && !link.computer.online) {
-      // A desktop knows it's on itself, as the Connections page says.
       state = slackShortStateText(
         { kind: 'offline', computerName: link.computer.name },
         brand.displayName,
@@ -278,10 +246,6 @@ export function SlackAgentConnection({
     }
   }
 
-  // The Connected list's dot fits a link; with none yet the row is not
-  // connected, or connecting while a connect or the browser hand-off runs.
-  // `null` leaves the row's own dot, which `MessagingAppRow` tells from
-  // passing no `dot` at all.
   const noLinkDot: ProviderStatusDotTone | null =
     link !== undefined
       ? null

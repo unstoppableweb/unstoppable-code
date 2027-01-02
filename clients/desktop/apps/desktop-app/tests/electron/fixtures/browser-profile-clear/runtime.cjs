@@ -1,6 +1,4 @@
 /* eslint-disable @typescript-eslint/no-require-imports -- Standalone Electron CommonJS entry, launched outside the app bundle. */
-// Adversarial native capability evidence for browser profile clear. Synthetic only.
-// The product must still enforce preview authorization, fencing and recovery.
 const { app, BrowserWindow, WebContentsView, session } = require('electron');
 const assert = require('node:assert/strict');
 const { createServer } = require('node:http');
@@ -20,7 +18,6 @@ const [root, output] = process.argv.slice(-2);
 assert.match(path.basename(root), /^browser-profile-clear-/);
 assert(path.isAbsolute(root));
 app.setPath('userData', path.join(root, 'user-data'));
-// Only this isolated probe process resolves these reserved synthetic hosts.
 app.commandLine.appendSwitch(
   'host-resolver-rules',
   'MAP embedded.test 127.0.0.1, MAP first.test 127.0.0.1, MAP second.test 127.0.0.1',
@@ -36,7 +33,6 @@ const windows = [];
 const servers = [];
 const diagnosticReleases = [];
 let writerPhaseSnapshot;
-// Public service-worker console events, synthetic Session/source/marker only.
 function observeWriterPhases(native, origins) {
   const marker = '__PROFILE_CLEAR_OPFS_PHASE__';
   const records = [];
@@ -55,8 +51,6 @@ function observeWriterPhases(native, origins) {
     observation:
       'Latest delivered console phase, not an atomic worker shutdown snapshot; console observer adds scheduling overhead.',
   });
-  // Include array separators, the reserved first/latest records, every label and
-  // counter in the same serialized-byte budget; Unicode/JSON escaping count too.
   const snapshotBytes = () =>
     serializedBytes({ records: [], first: null, latest: [], ...envelope() }) +
     size +
@@ -128,7 +122,6 @@ function observeWriterPhases(native, origins) {
       trim();
     } catch {
       dropped++;
-      // A counter gaining another digit also belongs to the serialized budget.
       trim();
     }
   };
@@ -378,7 +371,6 @@ app
       ]) {
         try {
           const value = await control.debugger.sendCommand(command, parameters);
-          // Retain capability/counts only, never storage keys or values.
           result[key] =
             key === 'quota'
               ? { usage: value.usage, usageBreakdown: value.usageBreakdown }
@@ -432,9 +424,7 @@ app
       immediateFailure = error;
       evidence.immediateAssertionFailure = error.stack ?? String(error);
     }
-    // Repeated observations belong only to the failed immediate assertion.
     if (immediateFailure) {
-      // Retain the original immediate sample and assertion; never retry to pass.
       evidence.postStopSamples = [];
       const sampleStartedAt = Date.now();
       for (const afterMs of [100, 500]) {
@@ -562,8 +552,6 @@ app
         ).indexed > before.indexed,
       'other profile continues writing',
     );
-    // Intercept HTTPS only in a third synthetic Session: no DNS/TLS/network access.
-    // Chromium still computes the real PSL domain and native cookie clear scope.
     const c = session.fromPartition('persist:clear-capability-domains');
     c.protocol.handle(
       'https',

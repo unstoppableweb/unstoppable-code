@@ -4,6 +4,10 @@ export {
 } from './WorktreeDiscardHost';
 export { ProjectDeletionDiscardHost } from './ProjectDeletionDiscardHost';
 export {
+  useProjectRepositoryReview,
+  type ProjectRepositoryReviewOutcome,
+} from './useProjectRepositoryReview';
+export {
   WorktreeRecoveryPanel,
   type WorktreeRecoverySnapshot,
 } from './WorktreeRecoveryPanel';

@@ -24,12 +24,6 @@ function forgetIfDone(key: string, setup: WorktreeGitSetup): void {
   }
 }
 
-/**
- * Records a worktree whose Git setup runs after its reservation is
- * returned. The returned function settles it exactly once. A setup that
- * fails or is cancelled is kept until a send claims it or the worktree is
- * torn down; one that is ready is forgotten.
- */
 export function beginWorktreeGitSetup(
   workspaceId: string,
   worktreeId: string,
@@ -54,13 +48,6 @@ export function beginWorktreeGitSetup(
   return setup.settle;
 }
 
-/**
- * Settles the worktree's current Git setup when something other than its
- * deferred Phase B decides the outcome, such as a needs-repair detour that
- * the user completes. A no-op when no setup is pending, except that a repair
- * readying a worktree whose setup already ended unready forgets that
- * outcome: the repaired worktree has nothing left for a send to wait on.
- */
 export function settleWorktreeGitSetup(
   workspaceId: string,
   worktreeId: string,
@@ -76,12 +63,14 @@ export function settleWorktreeGitSetup(
   setup.settle(outcome);
 }
 
-/**
- * The outcome of a worktree's Git setup that something must wait for
- * without ending it, such as a terminal launch that a send may follow.
- * Unlike {@link claimWorktreeGitSetup} it leaves a failed or cancelled
- * outcome for the send to claim. Undefined when there is none.
- */
+export function isWorktreeGitSetupPending(
+  workspaceId: string,
+  worktreeId: string,
+): boolean {
+  const setup = setups.get(setupKey(workspaceId, worktreeId));
+  return setup !== undefined && setup.settled === undefined;
+}
+
 export function waitForWorktreeGitSetup(
   workspaceId: string,
   worktreeId: string,
@@ -89,12 +78,6 @@ export function waitForWorktreeGitSetup(
   return setups.get(setupKey(workspaceId, worktreeId))?.outcome;
 }
 
-/**
- * The outcome of a worktree's Git setup that a send must wait for and end
- * with: one still running in this process, or one that failed or was
- * cancelled and that no send has claimed yet. Undefined when there is none.
- * Synchronous.
- */
 export function claimWorktreeGitSetup(
   workspaceId: string,
   worktreeId: string,
@@ -107,11 +90,6 @@ export function claimWorktreeGitSetup(
   return setup.outcome;
 }
 
-/**
- * Forgets the worktree's Git setup when it is torn down. A setup still
- * pending, such as one waiting on a repair the user dismissed, settles
- * cancelled so nothing waits on it forever.
- */
 export function endWorktreeGitSetup(
   workspaceId: string,
   worktreeId: string,

@@ -44,7 +44,6 @@ export interface InstalledUpdateNotifier {
   onDetected(rawVersion: string, version: string): Promise<void>;
   onBaselineRestored(): void;
   beginRelaunch(): void;
-  withdraw(): void;
   dispose(): void;
 }
 
@@ -86,8 +85,6 @@ export function createInstalledUpdateNotifier(
 
   function onObserved(rawVersion: string): void {
     if (relaunching) return;
-    // A return to an already-decided version must still cancel the version
-    // we left. Repeated observations of the same pending version must not.
     if (rawVersion !== observed) {
       observed = rawVersion;
       invalidate();
@@ -130,8 +127,6 @@ export function createInstalledUpdateNotifier(
       }
       if (!canPresent(token, rawVersion)) return;
 
-      // Close is deliberately called even after a click or dismissal; the host
-      // owns the already-closed no-op. Failed shows leave this identity unchanged.
       if (open !== null) deps.close(open.id);
       if (!canPresent(token, rawVersion)) return;
       const id = `${INSTALLED_UPDATE_NOTIFICATION_ID_PREFIX}${rawVersion}:${token}`;
@@ -145,8 +140,6 @@ export function createInstalledUpdateNotifier(
         },
         (): void => {
           failed = true;
-          // An old presentation failure cannot clear a later occurrence, even
-          // for the same raw version in a new baseline epoch.
           if (open?.id === id) open = null;
           deps.log('failed', rawVersion);
         },
@@ -190,7 +183,6 @@ export function createInstalledUpdateNotifier(
     onDetected,
     onBaselineRestored: resetEpoch,
     beginRelaunch,
-    withdraw,
     dispose: resetEpoch,
   };
 }

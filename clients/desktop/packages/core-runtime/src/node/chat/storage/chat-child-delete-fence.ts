@@ -1,4 +1,3 @@
-/** Parent-owned deletion fence shared by legacy logs and format-4 child writes. */
 interface ParentDeleteState {
   generation: number;
   deleted: boolean;

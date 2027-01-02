@@ -11,7 +11,6 @@ import { isStorageOutcomeUnknownError } from '@canopy/core-runtime/storage';
 import type { CORE_CATALOG_SKILL_STORE_WRITE_DEFINITIONS } from '@canopy/protocol/canopy-core';
 import { isProvenSkillHostPeer } from './skill-host-channel';
 
-/** CAN-9911 B' PR3c-2: unrouted organization skill copy writes (row 21). */
 export interface SkillOrgCopyStore {
   getSkillsRootDir(): string;
   getSourceDir(sourceId: string): string;
@@ -79,7 +78,6 @@ async function orgCopyDir(
   return dir;
 }
 
-/** Synchronous commit boundary immediately before the first fs mutation. */
 function commit(context: CanopyHandlerContext): void {
   if (context.signal.aborted) throw canopyCancelledError();
   if (Date.parse(context.metadata.deadlineAt ?? '') <= Date.now())
@@ -102,7 +100,6 @@ async function mutate(
   return {};
 }
 
-/** Uncalled until PR3c wires it; the caller binds the skill store first. */
 export function createSkillOrgCopyHandlers(
   store: SkillOrgCopyStore,
 ): OrgCopyHandlers {

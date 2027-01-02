@@ -297,12 +297,6 @@ export function buildScriptEntries(
   return entries;
 }
 
-/**
- * CAN-6933: `project` as Launch sees `worktreeId` once that worktree's own
- * scripts have been read: those scripts alone, even an empty map, so the
- * Launch shown always matches what runs. A row not read yet keeps the
- * project's scripts.
- */
 export function launchScriptsProject(
   project: SingleRepoSidebarItem | MultiRepoSidebarItem,
   worktreeId: string,
@@ -348,52 +342,4 @@ export function hasRunScripts(
     return Boolean(getScriptCommand(effectiveScripts, 'launch'));
   }
   return hasWorkspaceLifecycle(project, worktreeId, 'launch');
-}
-
-export function countConfiguredScripts(
-  projects: SidebarItem[],
-  projectId: string | null,
-  worktreeId: string | null,
-  appliedProjectWorktreeScripts: AppliedProjectWorktreeScripts,
-): number {
-  if (!projectId) return 0;
-  const project = projects.find((p) => p.id === projectId);
-  if (!project) return 0;
-  if (project.type === 'cowork') return 0;
-  const wtOverrides = worktreeId
-    ? project.worktreeEffective?.[worktreeId]
-    : undefined;
-
-  if (project.type === 'single-repo') {
-    if (!worktreeId) {
-      return 0;
-    }
-    const effectiveScripts = getDisplayScripts(
-      getSingleRepoWorktreeEffectiveScripts(
-        project,
-        worktreeId,
-        appliedProjectWorktreeScripts,
-      ),
-      wtOverrides?.effectiveScripts,
-    );
-    return listRunnableScripts(effectiveScripts).length;
-  }
-
-  let count = listRunnableScripts(
-    getDisplayScripts(project.effectiveScripts, wtOverrides?.effectiveScripts),
-  ).length;
-  for (const repo of project.repos) {
-    count += listRunnableScripts(
-      getDisplayScripts(
-        repo.effectiveScripts,
-        wtOverrides?.repos?.[repo.id]?.effectiveScripts,
-      ),
-    ).length;
-  }
-  for (const lifecycle of WORKSPACE_LIFECYCLE_SCRIPT_NAMES) {
-    if (hasWorkspaceLifecycle(project, worktreeId, lifecycle)) {
-      count += 1;
-    }
-  }
-  return count;
 }

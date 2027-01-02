@@ -3,21 +3,9 @@ import { Button, Surface } from '@canopy/ui-shared/components';
 import { FolderIcon } from '@canopy/ui-shared/icons/AppIcons';
 import { REPLAY_MASK_CLASS } from '@canopy/ui-shared/lib/replay-privacy';
 
-/**
- * An indexed project the host could not load: its settings could not be read,
- * so no workspace row exists (CAN-7883). The host decides which projects get a
- * row (only those it can place in the selected context) and what Reload does;
- * this is presentation. The row is not selectable, draggable, or a context
- * menu target, and it never claims the project's folder is missing.
- */
 export interface SidebarUnavailableProject {
   readonly id: string;
   readonly name: string;
-  /**
-   * Reloads the project list. The row disables Reload until the promise
-   * settles; the host's next snapshot removes the row once the project loads.
-   * The host reports a failed reload itself and resolves, keeping the row.
-   */
   readonly onReload?: () => Promise<void>;
 }
 
@@ -31,8 +19,6 @@ export function UnavailableProjectRow({
   const reload = (): void => {
     if (onReload === undefined || reloading) return;
     setReloading(true);
-    // A failed reload keeps the row, so Reload is offered again. The host
-    // reports the failure; the row only stops waiting.
     void onReload().finally((): void => {
       setReloading(false);
     });
@@ -48,7 +34,6 @@ export function UnavailableProjectRow({
       data-unavailable-project-row=""
       data-testid={`sidebar-unavailable-project-${project.id}`}
     >
-      {/* Dashed like the pending project row: the project is not here. */}
       <Surface
         as="span"
         variant="dashed"
@@ -76,7 +61,6 @@ export function UnavailableProjectRow({
             className="break-words text-xs fg-secondary"
             data-testid={`sidebar-unavailable-project-status-${project.id}`}
           >
-            {/* The settings failed to read; the folder may be fine. */}
             Couldn't load. This project's settings couldn't be read.
           </div>
         </div>

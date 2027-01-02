@@ -20,11 +20,6 @@ function openSecurityPolicyHelp(url: string): void {
   void window.api.browser.openExternal({ url }).catch(reportClientAppError);
 }
 
-/**
- * The notice's IT help link on the web origin this build talks to, as the
- * Terms and Privacy links are, opened in the person's browser. None until
- * that origin resolves, or in a local-only build.
- */
 export function useSecurityPolicyHelpProps(): Pick<
   BackgroundServiceNoticeProps,
   'helpUrl' | 'onOpenHelp'
@@ -42,22 +37,10 @@ export function useSecurityPolicyHelpProps(): Pick<
   );
 }
 
-/**
- * Restart app on this computer: resolves whether the restart was scheduled
- * (`false` in a dev build, or while a workflow has unsaved edits). The one
- * restart call for the background service notice and the Restart app action
- * beside a background-service error (CAN-7137).
- */
 export function restartLocalApp(): Promise<boolean> {
   return window.api.restartApp();
 }
 
-/**
- * This computer's background service status for the shared notice
- * (CAN-5541, CAN-7061), with Try again and Restart app. Never calls the
- * blocked channels in a window that shows another computer: `local` false
- * returns nothing.
- */
 export function useLocalBackgroundServiceNotice(
   local: boolean,
 ): Omit<BackgroundServiceNoticeProps, 'recovery'> | undefined {
@@ -67,10 +50,8 @@ export function useLocalBackgroundServiceNotice(
   const help = useSecurityPolicyHelpProps();
   const [itDetails, setItDetails] = useState<string | undefined>();
   const securityPolicyBlocked = status?.reason === 'security_policy_blocked';
-  // The details name the tool the probe found, so they follow it.
   const securityTools = status?.securityTools?.join(',');
 
-  // Pushes, the first read and retry answers can land in any order.
   const accept = useCallback((next: BackgroundServiceStatus): void => {
     setStatus((previous) =>
       previous && previous.sequence >= next.sequence ? previous : next,
@@ -81,12 +62,10 @@ export function useLocalBackgroundServiceNotice(
     const api = local ? getApi() : undefined;
     if (!api) return undefined;
     const unsubscribe = api.onStatusChanged(accept);
-    // Off the critical path: the notice is never needed for first paint.
     api.getStatus().then(accept, () => undefined);
     return unsubscribe;
   }, [local, accept]);
 
-  // The folder stays local: main's status carries codes only (CAN-7917).
   useEffect(() => {
     if (!local || !dataFolderShared || dataFolder !== undefined)
       return undefined;
@@ -102,7 +81,6 @@ export function useLocalBackgroundServiceNotice(
     };
   }, [local, dataFolderShared, dataFolder]);
 
-  // Paths and signing identity stay local: main reads them on request.
   useEffect(() => {
     if (!local || !securityPolicyBlocked) return undefined;
     let current = true;

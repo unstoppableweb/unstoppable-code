@@ -19,6 +19,7 @@ import type {
   CanonicalChatAddress,
   CanonicalChatTerminalEvent,
 } from '@canopy/protocol/app-advisor-watchers/chat-watchers';
+import type { BotModeOrigins } from '@canopy/protocol/bots/bot-mode-origins';
 import type { ProjectChatAddress, ProjectType } from './project-discovery';
 import type { BotChatAddress } from './bot-discovery';
 
@@ -65,8 +66,6 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-// These are unresolved historical facts, not canonical addresses. In particular
-// a cowork completion has no taskId until C resolves its real owning entry.
 type LegacyMetadata = {
   label?: string;
   followUpInstruction?: string;
@@ -115,11 +114,6 @@ export type ResolvedChatWatcherTarget =
     }
   | { kind: 'bot'; address: BotChatAddress | BotChatScope };
 
-/**
- * The lifecycle facts a raw provider or chat-state terminal payload stamps
- * (`canopy_turn_unaccepted`, `canopy_turn_abandoned`, `canopy_turn_resumes`),
- * in the canonical terminal's shape. Unknown or malformed stamps are ignored.
- */
 export function chatTerminalLifecycle(
   data: unknown,
 ): Pick<CanonicalChatTerminalEvent, 'endReason' | 'resumesInputIds'> {
@@ -143,7 +137,6 @@ export type ChatWatcherStore =
   | { store: 'v1'; legacy: UnresolvedLegacyChatWatcher }
   | { store: 'sidecar' };
 
-/** Lossless old-matcher encoding only. Never widen a cowork task scope. */
 export function storeFor(
   trigger: CanonicalChatWatcherTrigger,
   target: ResolvedChatWatcherTarget,
@@ -215,44 +208,10 @@ export function storeFor(
   return { store: 'sidecar' };
 }
 
-/** Reverse adapter for a newly validated entry; preserves setup metadata. */
-export function canonicalChatWatcherToLegacy(
-  entry: CanonicalChatWatcherEntry,
-  projectType: ProjectType,
-): ChatWatcherStore {
-  const target: ResolvedChatWatcherTarget =
-    'projectId' in entry.target
-      ? { kind: 'project', projectType, address: entry.target }
-      : { kind: 'bot', address: entry.target };
-  const encoding = storeFor(entry.trigger, target);
-  if (encoding.store === 'sidecar') return encoding;
-  const metadata = {
-    label: entry.label,
-    followUpInstruction: entry.followUpInstruction,
-    allowDuplicate: entry.allowDuplicate,
-  };
-  if (
-    'armForNextCompletion' in entry &&
-    (encoding.legacy.trigger === 'worktree_chat_completion' ||
-      encoding.legacy.trigger === 'standalone_chat_completion')
-  ) {
-    return {
-      store: 'v1',
-      legacy: {
-        ...encoding.legacy,
-        ...metadata,
-        armForNextCompletion: entry.armForNextCompletion,
-      },
-    };
-  }
-  return { store: 'v1', legacy: { ...encoding.legacy, ...metadata } };
-}
-
 export type LegacyChatWatcherResolution =
   | { ok: true; entry: CanonicalChatWatcherEntry }
   | { ok: false; reason: 'migration_required' };
 
-/** The caller supplies trusted, already-resolved parent and project type. */
 export function legacyChatWatcherToCanonical(
   legacy: UnresolvedLegacyChatWatcher,
   resolved: ResolvedChatWatcherTarget,
@@ -318,7 +277,6 @@ export function legacyChatWatcherToCanonical(
   return { ok: false, reason: 'migration_required' };
 }
 
-/** Call after legacy resolution; recipient/context is supplied by main. */
 export function canonicalChatWatcherEquivalenceKey(
   entry: CanonicalChatWatcherEntry,
   recipientKey = '',
@@ -353,10 +311,6 @@ export interface ActiveChatInputProvider {
     state: 'active' | 'pending' | 'idle' | 'unknown';
   }>;
 }
-/**
- * Target is the receiving root chat, or null when it has no canonical address.
- * Only chat watcher deliveries need one; others pass through.
- */
 export type WatcherDeliveryIngressCheck = (
   deliveryId: string,
   target: CanonicalChatAddress | null,
@@ -365,20 +319,14 @@ export type TrustedChatWatcherRecipient = {
   destination: AppAdvisorWatcherDestination;
   recipient: { kind: 'root' } | { kind: 'delegate'; delegationId: string };
 };
-/** Legacy entries arrive already normalized; the batch applies atomically in order. */
 export type CanonicalChatWatcherSetupInput = TrustedChatWatcherRecipient & {
   watchers: Array<
     CanonicalChatWatcherEntry | SetupAppAdvisorWatchersInput['watchers'][number]
   >;
-  /** The creating tool call, so scoped DeleteWatchers can cancel these rows. */
   createdByToolUseId?: string;
-  /**
-   * The arming runtime's declaration (CAN-10162 C4): rows carry a Bot mode
-   * stamp only for a declared chat turn or a Bot's chat. Never stored.
-   */
   chatTurn: boolean;
+  startedByBots?: BotModeOrigins;
 };
-/** Never include target-derived information on an unavailable projection. */
 export type CanonicalChatWatcherProjection = {
   id: string;
   trigger: CanonicalChatWatcherTrigger;

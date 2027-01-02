@@ -32,7 +32,12 @@ import type {
   MemoryReportKind,
   MemoryReportSummary,
 } from '@canopy/desktop-shared/types';
-import type { Session as InspectorSession } from 'node:inspector';
+import {
+  holdAllocationSampler,
+  mainAllocationSampler,
+  releaseAllocationSampler,
+} from '../memory-log';
+
 import {
   captureNativeMemory,
   NATIVE_DUMP_WAIT_MS,
@@ -40,16 +45,12 @@ import {
   type NativeMemorySummary,
 } from './native-memory';
 
+const MEMORY_DIAGNOSTICS_SAMPLER = 'memory-diagnostics';
+
 const AUTO_DUMP_INTERVAL_MS = 15_000;
 const AUTO_DUMP_MIN_INTERVAL_MS = 5 * 60 * 1000;
 const AUTO_DUMP_HEAP_THRESHOLD = 0.8;
-/**
- * V8 needs roughly the heap's size again to write a snapshot, and fails fatally
- * (killing the process) when it can't. Above this fraction of the heap limit the
- * manual report skips main's snapshot rather than risk that crash.
- */
 const MAIN_SNAPSHOT_MAX_HEAP_FRACTION = 0.5;
-const SAMPLING_INTERVAL_BYTES = 512 * 1024;
 const GIBIBYTE_BYTES = 1024 * 1024 * 1024;
 const ESTIMATED_SECONDS_PER_GIBIBYTE = 25;
 const FALLBACK_RENDERER_MEMORY_BYTES = 256 * 1024 * 1024;
@@ -59,10 +60,6 @@ const DIRECTORY_MODE = 0o700;
 const FILE_MODE = 0o600;
 const REPORT_ID_PATTERN = /^report-\d{8}T\d{6}Z(?:-[1-9]\d*)?$/;
 const AUTO_DUMP_ID_PATTERN = /^auto-\d{8}T\d{6}Z(?:-[1-9]\d*)?$/;
-
-interface InspectorProfileResult {
-  readonly profile: object;
-}
 
 interface ActiveRenderer {
   readonly label: string;
@@ -142,11 +139,6 @@ interface MemoryDiagnosticsProcessHistory {
 
 type MainSnapshotSkippedReason = 'insufficient-heap-headroom';
 
-/**
- * The main-snapshot decision and the heap reading it used, taken just before
- * the snapshot (after the renderer snapshots), so it can differ from
- * `heapStatistics`.
- */
 type MainSnapshotSummary =
   | {
       readonly included: true;
@@ -181,9 +173,7 @@ interface MemoryDiagnosticsSummaryFile {
   readonly rendererMemoryEstimate: RendererMemoryEstimate;
   readonly rendererSnapshots: readonly RendererSnapshotSummary[];
   readonly processHistory?: MemoryDiagnosticsProcessHistory;
-  /** Manual reports only: one Chromium memory-infra dump, before any snapshot. */
   readonly nativeMemory?: NativeMemorySummary;
-  /** Manual reports only, set once main's snapshot is written or skipped. */
   readonly mainSnapshot?: MainSnapshotSummary;
   readonly sampling: {
     readonly active: boolean;
@@ -200,16 +190,6 @@ interface CreatedReportDirectory {
 }
 
 let lastGeneratedTimestamp = 0;
-
-function isInspectorProfileResult(
-  value: object,
-): value is InspectorProfileResult {
-  return (
-    'profile' in value &&
-    typeof value.profile === 'object' &&
-    value.profile !== null
-  );
-}
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -341,32 +321,8 @@ async function readRendererStatistics(
   } finally {
     try {
       debuggerClient.detach();
-    } catch {
-      // Detach must not prevent the renderer snapshot from being written.
-    }
+    } catch {}
   }
-}
-
-function inspectorCommand(
-  session: InspectorSession,
-  method: string,
-  params?: object,
-): Promise<object> {
-  return new Promise((resolveCommand, rejectCommand) => {
-    const callback = (error: Error | null, result?: object): void => {
-      if (error !== null) {
-        rejectCommand(error);
-        return;
-      }
-      resolveCommand(result ?? {});
-    };
-
-    if (params === undefined) {
-      session.post(method, callback);
-      return;
-    }
-    session.post(method, params, callback);
-  });
 }
 
 function errorMessage(error: unknown, fallback: string): string {
@@ -376,10 +332,6 @@ function errorMessage(error: unknown, fallback: string): string {
   return error.message.slice(0, 240);
 }
 
-/**
- * A failed capture records why and never fails the report, except a raw trace
- * that could not be deleted: that fails the report and removes its folder.
- */
 async function readNativeMemory(
   tracePath: string,
   appMetrics: readonly ProcessMetric[],
@@ -483,10 +435,6 @@ function getMetricBytes(metric: ProcessMetric): {
   readonly bytes: number;
   readonly source: MetricBackedRendererMemorySource;
 } | null {
-  // Electron's renderer process metrics are KiB-based, not JS heap sizes. The
-  // private-memory value is preferred; workingSetSize is the documented
-  // fallback when the private estimate is missing. Both are intentionally
-  // approximate and include renderer memory beyond V8's managed heap.
   const privateBytes = metric.memory.privateBytes;
   if (
     typeof privateBytes === 'number' &&
@@ -556,9 +504,6 @@ function estimateRendererMemory(
         : metricsByProcessId.get(renderer.processId);
     const estimate = metric === undefined ? null : getMetricBytes(metric);
     if (estimate === null) {
-      // Electron metrics can be absent during process startup or teardown. A
-      // 256 MiB per-process fallback is deliberately conservative so disk
-      // checks and freeze-time estimates do not treat an unknown renderer as 0.
       bytes += FALLBACK_RENDERER_MEMORY_BYTES;
       sources.add('conservativeFallback');
     } else {
@@ -622,8 +567,6 @@ function makeMemoryReportSummary(
 async function ensureReportsRoot(): Promise<string> {
   const reportsPath = resolve(getMemoryReportsDir());
   await mkdir(reportsPath, { recursive: true, mode: DIRECTORY_MODE });
-  // The reports folder itself must not be a symlink. Its ancestors may be (for
-  // example a symlinked home), so the canonical path becomes the trust root.
   if (!isRealDirectory(reportsPath)) {
     throw new Error('Memory report storage is not a directory.');
   }
@@ -796,8 +739,6 @@ async function pruneOutputDirectories(
   kind: MemoryReportKind | 'auto',
   keepCount: number,
 ): Promise<void> {
-  // Retention is best-effort: a stuck old folder (for example a snapshot open
-  // in a viewer) must not fail, or delete, the capture that was just written.
   const entries = await readdir(root, { withFileTypes: true }).catch(
     (error: unknown) => {
       logMainProcessError(
@@ -844,13 +785,6 @@ async function pruneOutputDirectories(
   }
 }
 
-function getProfileFileContents(value: object): string | null {
-  if (!isInspectorProfileResult(value)) {
-    return null;
-  }
-  return JSON.stringify(value.profile) ?? null;
-}
-
 class MemoryDiagnosticsServiceImpl {
   private enabled = false;
   private disposed = false;
@@ -864,7 +798,6 @@ class MemoryDiagnosticsServiceImpl {
   private mainSnapshotsWritten = 0;
   private generation = 0;
   private timer: NodeJS.Timeout | null = null;
-  private samplingSession: InspectorSession | null = null;
   private samplingQueue: Promise<void> | null = null;
   private writeQueue: Promise<void> = Promise.resolve();
 
@@ -1100,113 +1033,25 @@ class MemoryDiagnosticsServiceImpl {
     if (!this.isCurrentGeneration(generation)) {
       return;
     }
-    let session: InspectorSession | null = null;
-    let profilerEnabled = false;
-    let samplingStarted = false;
-    try {
-      // Packaged main runs as bytecode through vm.Script without a dynamic import callback, so getBuiltinModule keeps inspector loading lazy without import() failing.
-      const inspectorModule = process.getBuiltinModule('node:inspector');
-      if (!this.isCurrentGeneration(generation)) {
-        return;
-      }
-      session = new inspectorModule.Session();
-      this.samplingSession = session;
-      session.connect();
-      await inspectorCommand(session, 'HeapProfiler.enable');
-      profilerEnabled = true;
-      if (!this.isCurrentGeneration(generation)) {
-        await this.stopSamplingSession(session, false);
-        return;
-      }
-      await inspectorCommand(session, 'HeapProfiler.startSampling', {
-        samplingInterval: SAMPLING_INTERVAL_BYTES,
-      });
-      samplingStarted = true;
-      if (!this.isCurrentGeneration(generation)) {
-        await this.stopSamplingSession(session, true);
-        return;
-      }
-      this.samplingActive = true;
-      this.samplingUnavailableReason = null;
-    } catch (error) {
-      if (session !== null) {
-        if (this.samplingSession === session) {
-          this.samplingSession = null;
-        }
-        this.samplingActive = false;
-        await this.stopSamplingSession(
-          session,
-          samplingStarted,
-          profilerEnabled,
-        );
-      }
-      if (this.isCurrentGeneration(generation)) {
-        this.samplingUnavailableReason = errorMessage(
-          error,
-          'The allocation sampling profiler could not start.',
-        );
-      }
-      logMainProcessError(
+    const started = await holdAllocationSampler(MEMORY_DIAGNOSTICS_SAMPLER);
+    if (!this.isCurrentGeneration(generation)) {
+      return;
+    }
+    this.samplingActive = started;
+    this.samplingUnavailableReason = started
+      ? null
+      : (mainAllocationSampler().unavailableReason() ??
+        'The allocation sampling profiler could not start.');
+    if (!started) {
+      logMainProcessWarn(
         'Memory diagnostics allocation sampling could not start',
-        error,
       );
     }
   }
 
-  private async stopSampling(): Promise<void> {
-    const session = this.samplingSession;
-    this.samplingSession = null;
+  private stopSampling(): Promise<void> {
     this.samplingActive = false;
-    if (session !== null) {
-      await this.stopSamplingSession(session, true);
-    }
-  }
-
-  private async stopSamplingSession(
-    session: InspectorSession,
-    samplingStarted: boolean,
-    profilerEnabled = true,
-  ): Promise<void> {
-    if (samplingStarted) {
-      try {
-        await inspectorCommand(session, 'HeapProfiler.stopSampling');
-      } catch (error) {
-        logMainProcessError(
-          'Memory diagnostics sampling could not stop',
-          error,
-        );
-      }
-    }
-    if (profilerEnabled) {
-      try {
-        await inspectorCommand(session, 'HeapProfiler.disable');
-      } catch (error) {
-        logMainProcessError(
-          'Memory diagnostics profiler could not disable',
-          error,
-        );
-      }
-    }
-    try {
-      if (this.samplingSession === session) {
-        this.samplingSession = null;
-      }
-      try {
-        session.disconnect();
-      } catch (error) {
-        logMainProcessError(
-          'Memory diagnostics inspector session could not disconnect',
-          error,
-        );
-      }
-      if (!this.enabled) {
-        this.samplingActive = false;
-      }
-    } finally {
-      if (this.samplingSession === session) {
-        this.samplingSession = null;
-      }
-    }
+    return releaseAllocationSampler(MEMORY_DIAGNOSTICS_SAMPLER);
   }
 
   private isCurrentGeneration(generation: number): boolean {
@@ -1214,19 +1059,12 @@ class MemoryDiagnosticsServiceImpl {
   }
 
   private async readSamplingProfile(): Promise<string | null> {
-    if (
-      !this.enabled ||
-      !this.samplingActive ||
-      this.samplingSession === null
-    ) {
+    if (!this.enabled || !this.samplingActive) {
       return null;
     }
     try {
-      const result = await inspectorCommand(
-        this.samplingSession,
-        'HeapProfiler.getSamplingProfile',
-      );
-      return getProfileFileContents(result);
+      const profile = await mainAllocationSampler().readProfile();
+      return profile === null ? null : JSON.stringify(profile);
     } catch (error) {
       this.samplingUnavailableReason = errorMessage(
         error,
@@ -1392,7 +1230,6 @@ class MemoryDiagnosticsServiceImpl {
       const processHistory = this.getProcessHistory();
       directory = await createOutputDirectory(root, 'report');
       const summaryPath = safeDirectChild(directory.path, 'summary.json');
-      // Before any snapshot, whose own allocations would skew the numbers.
       const nativeMemory = await readNativeMemory(
         safeDirectChild(directory.path, 'native-memory.trace.json'),
         measurements.appMetrics,
@@ -1456,10 +1293,6 @@ class MemoryDiagnosticsServiceImpl {
         });
       }
 
-      // Read the heap again: `measurements` predates the native dump and the
-      // renderer snapshots. A snapshot needs about the heap's size again, and
-      // V8 aborts the whole process when it runs out, so skip main's snapshot
-      // when headroom is low or the limit is unknown.
       const mainHeap = getHeapStatistics();
       const usedHeapBytes = mainHeap.used_heap_size;
       const heapLimitBytes = mainHeap.heap_size_limit;
@@ -1469,8 +1302,6 @@ class MemoryDiagnosticsServiceImpl {
         usedHeapBytes <= heapLimitBytes * MAIN_SNAPSHOT_MAX_HEAP_FRACTION;
       let mainSnapshot: MainSnapshotSummary;
       if (mainSnapshotAllowed) {
-        // Renderer snapshots have already consumed disk space. Re-check that
-        // enough remains for the main snapshot before asking V8 to write it.
         const remainingFilesystem = await statfs(root);
         const remainingBytes =
           remainingFilesystem.bavail * remainingFilesystem.bsize;
@@ -1489,7 +1320,6 @@ class MemoryDiagnosticsServiceImpl {
           'main.heapsnapshot',
         );
         const writtenSnapshotPath = writeHeapSnapshot(mainSnapshotPath);
-        // Even a report that later fails has left V8's main snapshot pages behind.
         this.mainSnapshotsWritten += 1;
         if (resolve(writtenSnapshotPath) !== resolve(mainSnapshotPath)) {
           throw new Error(
@@ -1604,9 +1434,7 @@ class MemoryDiagnosticsServiceImpl {
       ) {
         await rm(canonicalDirectory, { recursive: true, force: true });
       }
-    } catch {
-      // Leave a partial report alone if its current path cannot be verified.
-    }
+    } catch {}
   }
 }
 

@@ -14,7 +14,6 @@ import type {
 import type { SkillInstallOutcome } from '@canopy/core-runtime/node/catalog/skill-store/skill-service';
 import type {
   SaveCustomSkillRequest,
-  SkillUpdateProgress,
   WriteRawSkillRequest,
 } from '@canopy/desktop-shared/types/skills';
 import type { IPCResultWithAppError } from '@canopy/execution-engine/types/pipeline';
@@ -39,6 +38,7 @@ import {
 } from '../canopy-runtime/electron-daemon-connection';
 import { getElectronDaemonHealth } from '../canopy-runtime/electron-daemon-health';
 import type { ElectronDaemonClient } from '../canopy-runtime/electron-daemon-host';
+import { scopedRemovalCheck } from '../canopy-runtime/removal-check-scope';
 import { refreshInvocableInventoryAfterMutation } from '../plugins/invocable-inventory-service';
 import {
   outsideSkillMutationTurn,
@@ -60,14 +60,6 @@ import { getDataDir, isSameDataRoot } from './paths';
 function outsideSkillWriteCallerContext<T>(run: () => Promise<T>): Promise<T> {
   return outsideSkillRemoveAdmission(() => outsideSkillMutationTurn(run));
 }
-
-/**
- * Electron main's sole `<data>/skills` writer client on `core-daemon`
- * (CAN-9911). All skill store writes route over main's pinned proven peer on
- * macOS, Linux, and Windows (`win32: true`). No write falls back in process:
- * an unreachable or latched daemon, mismatched data root, or missing operation
- * fails closed with a typed unavailable error.
- */
 
 export const DAEMON_SKILL_WRITE_PLATFORMS: Readonly<
   Record<PlatformOperatingSystem, boolean>
@@ -188,7 +180,6 @@ async function acquireSession(operation: string): Promise<SkillWriteSession> {
 }
 
 async function ensureBridge(operation: string): Promise<SkillWriteSession> {
-  // A connection's socket callbacks keep the async context it was opened in.
   const session = await outsideSkillWriteCallerContext(() =>
     acquireSession(operation),
   );
@@ -211,9 +202,6 @@ async function ensureBridge(operation: string): Promise<SkillWriteSession> {
       return pending;
     }
   }
-  // Opened outside any caller's remove admission or mutation turn: the
-  // pinned connection's responder callbacks inherit this async context for
-  // its whole life, and must never carry the first caller's admission.
   const open = outsideSkillWriteCallerContext(
     async (): Promise<SkillWriteSession> => {
       detachBridge();
@@ -228,19 +216,12 @@ async function ensureBridge(operation: string): Promise<SkillWriteSession> {
           'The skill host connection closed while opening.',
         );
       }
-      // `session.client` throws once `session.signal` has aborted
-      // (electron-daemon-connection). close() runs inside that abort, so
-      // the client signal is captured while the session is still live.
       const clientSignal = session.client.signal;
       const onAbort = (): void => {
         if (activeBridge?.session === session) detachBridge();
       };
       session.signal.addEventListener('abort', onAbort, { once: true });
       clientSignal.addEventListener('abort', onAbort, { once: true });
-      // A frame the stream delivers while it attaches (onFrame drains a
-      // buffer synchronously) is held until the bridge is in place; an end
-      // among them means the stream is already gone, so no dead bridge is
-      // ever cached.
       let attached = false;
       let endedWhileAttaching = false;
       const held: SkillHostRequest[] = [];
@@ -300,6 +281,10 @@ async function ensureBridge(operation: string): Promise<SkillWriteSession> {
   }
 }
 
+export async function openSkillHostBridge(): Promise<void> {
+  await ensureBridge('core.catalog.skill.remove');
+}
+
 function toOperationError(error: unknown): CanopyOperationError {
   if (error instanceof CanopyOperationError) return error;
   if (error instanceof CanopyClientError) {
@@ -310,14 +295,6 @@ function toOperationError(error: unknown): CanopyOperationError {
   return unavailableError(message);
 }
 
-/*
- * Electron main sends every `<data>/skills` write, so its own skill mutation
- * queue orders them as the in-process writer did: a package install's
- * receipt finalization, which runs in main after the daemon publishes, never
- * interleaves with a remove or another write main sends meanwhile. A caller
- * already inside its turn (a package install, a collection write) goes
- * straight through; the update check (long, GitHub reads) is not queued.
- */
 const UNQUEUED_OPERATIONS: ReadonlySet<string> = new Set([
   'core.catalog.skill.updates.check',
 ]);
@@ -358,15 +335,6 @@ type SkillWriteHandlers = CanopyDispatcherInstructionHandlerMap<
   typeof CORE_CATALOG_SKILL_INSTRUCTION_DEFINITIONS
 >;
 
-/**
- * Wraps the five catalog skill write instructions for `core-catalog-adapter.ts`.
- * Routes every call fail-closed to `core-daemon` on all platforms (`win32: true`).
- */
-/**
- * Once the request is about to go to the daemon its effects may land, so
- * the outer instruction is marked dispatched: a later deadline or error is
- * then reported as outcome-unknown, never as "nothing changed".
- */
 function sent(
   context: { readonly markDispatched?: () => void },
   session: SkillWriteSession,
@@ -375,10 +343,6 @@ function sent(
   return session;
 }
 
-/**
- * The outer call's deadline travels to the daemon, which aborts its own work
- * at it (an abandoned client reply alone does not stop the daemon).
- */
 function withCallerDeadline<P extends { readonly _meta?: object }>(
   params: P,
   context: { readonly metadata: { readonly deadlineAt?: string } },
@@ -423,22 +387,22 @@ export function createDaemonSkillCatalogWriteHandlers(): SkillWriteHandlers {
     },
     'core.catalog.skill.remove': async (params, context) => {
       const { sourceId, skillName } = params.skill;
-      // The daemon's prepareSkillUninstall callback binds to this admission,
-      // keyed by this request so no other remove's callback can.
+      const assertCanRemove = scopedRemovalCheck();
       const result = await runAdmittedSkillRemove(
         sourceId,
         skillName,
         { requestKey: params._meta.idempotencyKey },
         () =>
-          callDaemonWrite('core.catalog.skill.remove', (session) =>
-            sent(context, session).client.instruction(
+          callDaemonWrite('core.catalog.skill.remove', async (session) => {
+            assertCanRemove?.();
+            return sent(context, session).client.instruction(
               'core.catalog.skill.remove',
               withCallerDeadline(params, context),
               {
                 signal: context.signal,
               },
-            ),
-          ),
+            );
+          }),
       );
       refreshInvocableInventoryAfterMutation('core.catalog.skill.remove');
       return result;
@@ -534,10 +498,6 @@ export async function installSkillsInDaemon(
   }
 }
 
-/**
- * The finished outcomes a partial install failure carries: the daemon sends
- * `{ reason: 'partial', outcomes }`, so only `outcomes` is parsed (strictly).
- */
 export function partialInstallOutcomes(
   details: unknown,
 ): ReturnType<typeof CatalogSkillInstallReportingResultSchema.safeParse> {
@@ -568,8 +528,6 @@ export async function installSkillsReportingInDaemon(
     return { success: true, data: result.outcomes };
   } catch (error) {
     const opError = toOperationError(error);
-    // CAN-9911: a failure part way keeps the outcomes of the skills it
-    // finished, as the in-process installer reported them.
     const partial = partialInstallOutcomes(opError.payload.details);
     if (partial.success && partial.data.outcomes.length > 0) {
       refreshInvocableInventoryAfterMutation('skills:install');
@@ -583,38 +541,6 @@ export async function installSkillsReportingInDaemon(
   }
 }
 
-export async function updateSkillInDaemon(
-  sourceId: string,
-  skillName: string,
-  abort?: {
-    readonly signal?: AbortSignal;
-    readonly beforeCommit?: () => void;
-  },
-): Promise<IPCResultWithAppError<void>> {
-  try {
-    await callDaemonWrite('core.catalog.skill.update', (session) =>
-      session.client.instruction(
-        'core.catalog.skill.update',
-        {
-          skill: { sourceId, skillName },
-          _meta: keyedMeta('skill-update'),
-        },
-        abort?.signal ? { signal: abort.signal } : undefined,
-      ),
-    );
-    refreshInvocableInventoryAfterMutation('skills:update');
-    return { success: true };
-  } catch (error) {
-    const opError = toOperationError(error);
-    return { success: false, error: opError.message };
-  }
-}
-
-/**
- * Every remove the daemon performs calls back `prepareSkillUninstall`, which
- * the responder serves only for an active FIFO admission of that localId
- * (CAN-9911 S2a). Both remove entry points run their daemon call inside one.
- */
 export function runAdmittedSkillRemove<T>(
   sourceId: string,
   skillName: string,
@@ -634,9 +560,6 @@ export async function removeSkillInDaemon(
   context?: WorkspaceContext,
   recheck?: () => Promise<void>,
 ): Promise<IPCResultWithAppError<void>> {
-  // CAN-9911: the admitted scope and its revalidation stay bound to this
-  // remove; the daemon's pre-commit context callback runs them (responder).
-  // A scoped remove of the same skill waits its turn (FIFO per localId).
   const meta = keyedMeta('skill-remove');
   return runAdmittedSkillRemove(
     sourceId,
@@ -696,43 +619,6 @@ export async function saveCustomSkillInDaemon(
   }
 }
 
-export async function checkSkillUpdatesInDaemon(
-  onProgress?: (progress: SkillUpdateProgress) => void,
-  abort?: {
-    readonly signal?: AbortSignal;
-    readonly beforeCommit?: () => void;
-  },
-): Promise<IPCResultWithAppError<Record<string, boolean>>> {
-  void onProgress;
-  try {
-    const result = await callDaemonWrite(
-      'core.catalog.skill.updates.check',
-      (session) =>
-        session.client.instruction(
-          'core.catalog.skill.updates.check',
-          {
-            _meta: keyedMeta('skill-updates-check'),
-          },
-          abort?.signal ? { signal: abort.signal } : undefined,
-        ),
-    );
-    const map: Record<string, boolean> = {};
-    for (const row of result.updates) {
-      map[`${row.sourceId}/${row.skillName}`] = row.updateAvailable;
-    }
-    return { success: true, data: map };
-  } catch (error) {
-    const opError = toOperationError(error);
-    return { success: false, error: opError.message };
-  }
-}
-
-/*
- * CAN-9911: the daemon types a raw write's refusal in `details.reason`; the
- * `skills:write-raw` callers (shared import's recovery, the catalog host's
- * refusal check) read main's established message text. The allowlisted
- * reasons are projected back into that text; the payload is otherwise kept.
- */
 const RAW_WRITE_REASONS: ReadonlySet<string> = new Set([
   'replacement-unsupported',
   'invalid-replacement',
@@ -750,12 +636,9 @@ const RAW_CONTEXT_MESSAGES: Readonly<Record<string, string>> = {
 };
 
 function rawWriteRefusal(error: unknown): unknown {
-  if (
-    !(
-      error instanceof CanopyOperationError ||
-      error instanceof CanopyClientError
-    )
-  )
+  if (!(
+    error instanceof CanopyOperationError || error instanceof CanopyClientError
+  ))
     return error;
   const payload = error.payload;
   const details = payload.details;
@@ -854,7 +737,6 @@ export async function writeDirectRawSkillInDaemon(
 export async function writeSkillRemoteMetadataInDaemon(
   localId: string,
   remote: ShareRemoteMetadata,
-  // CAN-9911: the host-clock stamp read before the skill was (link log).
   linkSince = skillLinkStamp(),
   options: { replaceOnly?: boolean } = {},
 ): Promise<void> {
@@ -914,17 +796,6 @@ export async function setCloudCopyConsentInDaemon(
   );
 }
 
-export async function clearCloudCopyConsentInDaemon(
-  remoteId: string,
-): Promise<void> {
-  await callDaemonWrite('core.catalog.skill.cloudConsent.clear', (session) =>
-    session.client.instruction('core.catalog.skill.cloudConsent.clear', {
-      remoteId,
-      _meta: keyedMeta('skill-consent-clear'),
-    }),
-  );
-}
-
 export async function writeOrgSkillCopyInDaemon(
   organizationId: string,
   skillName: string,
@@ -961,10 +832,6 @@ export async function materializeSkillPackageInDaemon(
   signal?: AbortSignal,
   deadlineAtMs?: number,
 ): Promise<MaterializeSkillPackageResult> {
-  // A cancel before dispatch stops here; after dispatch the publish gate
-  // (main's callback inside the daemon's commit window) checks it again.
-  // Cancelling an already-sent instruction needs the shared control-plane
-  // cancel, which is not on develop (documented gap, CAN-9911).
   return callDaemonWrite('core.catalog.skill.package.materialize', (session) =>
     session.client.instruction(
       'core.catalog.skill.package.materialize',
@@ -999,7 +866,6 @@ export async function materializeSkillPackageInDaemon(
         verifyStoredContext: input.verifyStoredContext,
         _meta: {
           ...keyedMeta('skill-package-materialize'),
-          // The daemon aborts its copy at the caller's deadline and rolls back.
           ...(deadlineAtMs !== undefined &&
             Number.isFinite(deadlineAtMs) && {
               deadlineAt: new Date(deadlineAtMs).toISOString(),
@@ -1023,20 +889,4 @@ export async function rollbackSkillPackageInDaemon(
       }),
   );
   return result.rolledBack;
-}
-
-export async function removeMaterializedSkillFolderInDaemon(
-  localName: string,
-  files: readonly { readonly path: string; readonly sha256: string }[],
-): Promise<'removed' | 'kept' | 'missing'> {
-  const result = await callDaemonWrite(
-    'core.catalog.skill.package.removeFolder',
-    (session) =>
-      session.client.instruction('core.catalog.skill.package.removeFolder', {
-        localName,
-        files: files.map((file) => ({ path: file.path, sha256: file.sha256 })),
-        _meta: keyedMeta('skill-package-remove-folder'),
-      }),
-  );
-  return result.outcome;
 }

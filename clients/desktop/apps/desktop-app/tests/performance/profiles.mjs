@@ -45,7 +45,6 @@ export function assertDelegationEligibility({
   return true;
 }
 
-// Use /tmp on macOS to leave room for the daemon's 103-byte socket path.
 export function performanceDataRootParent(
   env = process.env,
   platform = process.platform,
@@ -59,10 +58,6 @@ export function performanceDataRootParent(
   return parent;
 }
 
-/**
- * What `shared-artifact-publish` publishes (CAN-8294): the ~40 KiB HTML file,
- * or a PDF, a PNG or a 50-page site at the 8 MiB publish limit.
- */
 export const SHARED_ARTIFACT_PAYLOADS = Object.freeze([
   'html',
   'pdf',
@@ -127,7 +122,7 @@ const WORKLOAD_PROFILES = Object.freeze({
     realisticStartupWorktrees: 8,
     realisticStartupWorkspaces: 4,
     realisticStartupRepositories: 3,
-    realisticStartupGraphFilesPerRepo: 300,
+    realisticStartupSourceFilesPerRepo: 300,
     realisticStartupObserveMs: 20_000,
     powerUserWorkspaces: 8,
     powerUserWorktrees: 12,
@@ -142,10 +137,8 @@ const WORKLOAD_PROFILES = Object.freeze({
     powerUserFiredWatchers: 100,
     powerUserAutomations: 8,
     powerUserAutomationRuns: 10,
-    powerUserGraphFilesPerRepo: 150,
+    powerUserSourceFilesPerRepo: 150,
     powerUserObserveMs: 15_000,
-    // CAN-6932: a desktop holding many retained worktrees, mostly in
-    // one project, with chats and fired watchers.
     retainedWorktrees: 30,
     retainedSettleMs: 10_000,
     retainedIdleMs: 10_000,
@@ -216,8 +209,6 @@ const WORKLOAD_PROFILES = Object.freeze({
     w5StoreBurstSequential: 20,
     w5StoreBurstWarmup: 5,
     w5StoreBurstConcurrent: 5,
-    codeGraphBuildWorktrees: 3,
-    codeGraphFixtureFilesPerWorktree: 1_200,
     ledgerScopeEntries: 1_000,
     ledgerOtherScopes: 9,
     ledgerOtherScopeEntries: 100,
@@ -250,29 +241,16 @@ const WORKLOAD_PROFILES = Object.freeze({
     ownedAutomationListSamples: 3,
     ownedAutomationWrites: 2,
     sharedArtifactPublishSamples: 3,
-    // No added latency: timings are the app's own work (CAN-8238).
     sharedArtifactLatencyMs: 0,
     sharedArtifactPayload: 'html',
-    // Turns of the shared turn card chat (CAN-8249); see the scenario.
     turnCardsSharingTurns: 12,
     pipelineDefinitions: 50,
     pipelineDefinitionSamples: 5,
-    // Chained jobs of 10 steps (CAN-4224): 400 steps, and the Designer's
-    // 4,000-step cap.
     workflowDesignerJobs: 40,
     delegationCyclesDelegates: 3,
     delegationCyclesChildSteps: 60,
     delegationCyclesChildStepMs: 500,
     delegationCyclesParentStreamMs: 90_000,
-    codeGraphQueuedRefreshes: 3,
-    codeGraphNewWorktreeFiles: 300,
-    codeGraphAgentReadsLaterTurns: 6,
-    codeGraphAgentReadsFixtureFiles: 120,
-    codeGraphSmallEditSmallFiles: 100,
-    codeGraphSmallEditLargeFiles: 1_300,
-    claudeGraphOrientationLaterTurns: 6,
-    claudeGraphOrientationSearchesPerTurn: 6,
-    claudeGraphOrientationFixtureFiles: 120,
     sampleIntervalMs: 250,
   }),
   baseline: Object.freeze({
@@ -323,7 +301,7 @@ const WORKLOAD_PROFILES = Object.freeze({
     realisticStartupWorktrees: 44,
     realisticStartupWorkspaces: 22,
     realisticStartupRepositories: 8,
-    realisticStartupGraphFilesPerRepo: 1_200,
+    realisticStartupSourceFilesPerRepo: 1_200,
     realisticStartupObserveMs: 60_000,
     powerUserWorkspaces: 25,
     powerUserWorktrees: 45,
@@ -338,10 +316,8 @@ const WORKLOAD_PROFILES = Object.freeze({
     powerUserFiredWatchers: 1_108,
     powerUserAutomations: 34,
     powerUserAutomationRuns: 42,
-    powerUserGraphFilesPerRepo: 600,
+    powerUserSourceFilesPerRepo: 600,
     powerUserObserveMs: 60_000,
-    // CAN-6932: a desktop holding many retained worktrees, mostly in
-    // one project, with chats and fired watchers.
     retainedWorktrees: 110,
     retainedSettleMs: 20_000,
     retainedIdleMs: 30_000,
@@ -412,8 +388,6 @@ const WORKLOAD_PROFILES = Object.freeze({
     w5StoreBurstSequential: 200,
     w5StoreBurstWarmup: 20,
     w5StoreBurstConcurrent: 20,
-    codeGraphBuildWorktrees: 9,
-    codeGraphFixtureFilesPerWorktree: 3_000,
     ledgerScopeEntries: 10_000,
     ledgerOtherScopes: 99,
     ledgerOtherScopeEntries: 910,
@@ -446,7 +420,6 @@ const WORKLOAD_PROFILES = Object.freeze({
     ownedAutomationListSamples: 10,
     ownedAutomationWrites: 5,
     sharedArtifactPublishSamples: 8,
-    // No added latency: timings are the app's own work (CAN-8238).
     sharedArtifactLatencyMs: 0,
     sharedArtifactPayload: 'html',
     turnCardsSharingTurns: 40,
@@ -457,15 +430,6 @@ const WORKLOAD_PROFILES = Object.freeze({
     delegationCyclesChildSteps: 80,
     delegationCyclesChildStepMs: 600,
     delegationCyclesParentStreamMs: 90_000,
-    codeGraphQueuedRefreshes: 6,
-    codeGraphNewWorktreeFiles: 1_200,
-    codeGraphAgentReadsLaterTurns: 12,
-    codeGraphAgentReadsFixtureFiles: 400,
-    codeGraphSmallEditSmallFiles: 1_000,
-    codeGraphSmallEditLargeFiles: 13_000,
-    claudeGraphOrientationLaterTurns: 12,
-    claudeGraphOrientationSearchesPerTurn: 8,
-    claudeGraphOrientationFixtureFiles: 400,
     sampleIntervalMs: 200,
   }),
   stress: Object.freeze({
@@ -516,7 +480,7 @@ const WORKLOAD_PROFILES = Object.freeze({
     realisticStartupWorktrees: 125,
     realisticStartupWorkspaces: 40,
     realisticStartupRepositories: 9,
-    realisticStartupGraphFilesPerRepo: 3_000,
+    realisticStartupSourceFilesPerRepo: 3_000,
     realisticStartupObserveMs: 120_000,
     powerUserWorkspaces: 40,
     powerUserWorktrees: 75,
@@ -531,10 +495,8 @@ const WORKLOAD_PROFILES = Object.freeze({
     powerUserFiredWatchers: 2_000,
     powerUserAutomations: 60,
     powerUserAutomationRuns: 100,
-    powerUserGraphFilesPerRepo: 1_200,
+    powerUserSourceFilesPerRepo: 1_200,
     powerUserObserveMs: 120_000,
-    // CAN-6932: a desktop holding many retained worktrees, mostly in
-    // one project, with chats and fired watchers.
     retainedWorktrees: 170,
     retainedSettleMs: 30_000,
     retainedIdleMs: 60_000,
@@ -605,8 +567,6 @@ const WORKLOAD_PROFILES = Object.freeze({
     w5StoreBurstSequential: 400,
     w5StoreBurstWarmup: 40,
     w5StoreBurstConcurrent: 40,
-    codeGraphBuildWorktrees: 15,
-    codeGraphFixtureFilesPerWorktree: 6_000,
     ledgerScopeEntries: 20_000,
     ledgerOtherScopes: 99,
     ledgerOtherScopeEntries: 1_820,
@@ -639,7 +599,6 @@ const WORKLOAD_PROFILES = Object.freeze({
     ownedAutomationListSamples: 20,
     ownedAutomationWrites: 10,
     sharedArtifactPublishSamples: 16,
-    // No added latency: timings are the app's own work (CAN-8238).
     sharedArtifactLatencyMs: 0,
     sharedArtifactPayload: 'html',
     turnCardsSharingTurns: 60,
@@ -650,23 +609,10 @@ const WORKLOAD_PROFILES = Object.freeze({
     delegationCyclesChildSteps: 100,
     delegationCyclesChildStepMs: 600,
     delegationCyclesParentStreamMs: 90_000,
-    codeGraphQueuedRefreshes: 10,
-    codeGraphNewWorktreeFiles: 3_000,
-    codeGraphAgentReadsLaterTurns: 20,
-    codeGraphAgentReadsFixtureFiles: 1_000,
-    codeGraphSmallEditSmallFiles: 1_000,
-    codeGraphSmallEditLargeFiles: 13_000,
-    claudeGraphOrientationLaterTurns: 20,
-    claudeGraphOrientationSearchesPerTurn: 8,
-    claudeGraphOrientationFixtureFiles: 1_000,
     sampleIntervalMs: 150,
   }),
 });
 
-/**
- * One chat streams while its own composer is typed into, in a local chat and
- * in a chat on a paired computer (CAN-7934); they share their sizing.
- */
 export const STREAM_TYPING_SCENARIOS = Object.freeze([
   'chat-stream-typing',
   'paired-chat-stream-typing',
@@ -687,11 +633,6 @@ const DELEGATION_RESTART_CYCLES_SCENARIOS = Object.freeze([
   'delegation-restart-cycles',
 ]);
 
-/**
- * W5 store arms (CAN-5532): the launch's W5 store, a treatment rather than
- * workload configuration (`w5-store-arms.mjs`). Kept here so the release
- * study's helper closure gains no file.
- */
 export const W5_STORE_ARMS = Object.freeze([
   'in-process',
   'daemon-record-port',
@@ -703,25 +644,37 @@ export function parseW5StoreArm(value, option = '--w5-store') {
   return value;
 }
 
-/** W5 store arm workloads (CAN-5532): startup, sidebar reloads, writes. */
 export const W5_STORE_SCENARIOS = Object.freeze([
   'w5-store-startup',
   'w5-store-reload',
   'w5-store-writes',
 ]);
 
-/** The uninstrumented workload and its separately named traced variant. */
+export const MCP_OAUTH_SERVER_SCENARIOS = Object.freeze([
+  'chats',
+  'startup-realistic',
+]);
+export const MIN_MCP_OAUTH_SERVERS = 2;
+export const MAX_MCP_OAUTH_SERVERS = 10;
+
+export function parseMcpOAuthServers(value, option = '--mcp-oauth-servers') {
+  const parsed = /^\d+$/.test(value) ? Number(value) : Number.NaN;
+  if (
+    !Number.isInteger(parsed) ||
+    (parsed !== 0 &&
+      (parsed < MIN_MCP_OAUTH_SERVERS || parsed > MAX_MCP_OAUTH_SERVERS))
+  )
+    throw new Error(
+      `${option} expects 0 or an integer from ${MIN_MCP_OAUTH_SERVERS} to ${MAX_MCP_OAUTH_SERVERS}`,
+    );
+  return parsed;
+}
+
 const CODE_REVIEW_REGISTRY_SCENARIOS = Object.freeze([
   'code-review-registry-cleanup',
   'code-review-registry-cleanup-trace',
 ]);
 
-/**
- * Sizing keys that only these scenarios read. A key enters a run's `config`
- * only when one of its scenarios runs, so adding an opt-in scenario leaves
- * every other run's configuration, and with it the comparator's workload
- * check and the work ratchet's `configSha256`, unchanged.
- */
 export const SCENARIO_SCOPED_CONFIG_KEYS = Object.freeze({
   retainedWorktrees: Object.freeze(['retained-worktrees-idle']),
   retainedSettleMs: Object.freeze(['retained-worktrees-idle']),
@@ -729,7 +682,6 @@ export const SCENARIO_SCOPED_CONFIG_KEYS = Object.freeze({
   retainedActiveMs: Object.freeze(['retained-worktrees-idle']),
   retainedStaleIntervalMs: Object.freeze(['retained-worktrees-idle']),
   retainedFocusIntervalMs: Object.freeze(['retained-worktrees-idle']),
-  // Opt-in, so no profile sizes it and default runs keep their fingerprint.
   retainedActiveChatWatchers: Object.freeze(['retained-worktrees-idle']),
   browserActionWarmups: Object.freeze(['browser-actions']),
   browserActionIterations: Object.freeze(['browser-actions']),
@@ -775,24 +727,13 @@ export const SCENARIO_SCOPED_CONFIG_KEYS = Object.freeze({
   delegationCyclesChildSteps: DELEGATION_RESTART_CYCLES_SCENARIOS,
   delegationCyclesChildStepMs: DELEGATION_RESTART_CYCLES_SCENARIOS,
   delegationCyclesParentStreamMs: DELEGATION_RESTART_CYCLES_SCENARIOS,
-  codeGraphQueuedRefreshes: Object.freeze(['code-graph-new-worktree']),
-  codeGraphNewWorktreeFiles: Object.freeze(['code-graph-new-worktree']),
-  codeGraphAgentReadsLaterTurns: Object.freeze(['code-graph-agent-reads']),
-  codeGraphAgentReadsFixtureFiles: Object.freeze(['code-graph-agent-reads']),
-  codeGraphSmallEditSmallFiles: Object.freeze(['code-graph-small-edit']),
-  codeGraphSmallEditLargeFiles: Object.freeze(['code-graph-small-edit']),
-  claudeGraphOrientationLaterTurns: Object.freeze(['claude-graph-orientation']),
-  claudeGraphOrientationSearchesPerTurn: Object.freeze([
-    'claude-graph-orientation',
-  ]),
-  claudeGraphOrientationFixtureFiles: Object.freeze([
-    'claude-graph-orientation',
-  ]),
+  mcpOAuthServers: MCP_OAUTH_SERVER_SCENARIOS,
   menuSurfacesIterations: Object.freeze(['menu-surfaces']),
   frameSmoothnessIterations: Object.freeze(['frame-smoothness']),
   frameSmoothnessSidebarEntries: Object.freeze(['frame-smoothness']),
   streamTypingReplyMs: STREAM_TYPING_SCENARIOS,
   streamTypingSteps: STREAM_TYPING_SCENARIOS,
+  chatDeviceMcpServers: Object.freeze(['chat-stream-typing', 'chats']),
   ledgerScopeEntries: Object.freeze(['ledger-panel', 'ledger-feed-overview']),
   ledgerOtherScopes: Object.freeze(['ledger-panel', 'ledger-feed-overview']),
   ledgerOtherScopeEntries: Object.freeze([
@@ -823,34 +764,80 @@ export const SCENARIO_SCOPED_CONFIG_KEYS = Object.freeze({
   w5StoreBurstConcurrent: Object.freeze(['w5-store-writes']),
 });
 
-/**
- * The command-line options that set a scenario-scoped key, by the override key
- * they set. A caller that forwards options to one scenario at a time (the
- * interleaved compare driver) passes each of these only to the scenarios that
- * own its key: `parsePerformanceArgs` rejects the rest.
- */
+export const MAX_MULTI_CHAT_STREAMING_CHATS = 150;
+const MAX_MULTI_CHAT_QUICK_COMMANDS = 4_096;
+const MAX_MULTI_CHAT_STREAMING_TOOL_INTERVAL_MS = 100_000;
+export const MULTI_CHAT_CLAUDE_MAX_STEPS = 150;
+
+export function multiChatClaudeStepCount(config) {
+  return Math.min(
+    MULTI_CHAT_CLAUDE_MAX_STEPS,
+    Math.max(
+      3,
+      Math.floor(
+        config.multiChatStreamingMs / config.multiChatStreamingToolIntervalMs,
+      ),
+    ),
+  );
+}
+
+export function multiChatCodexQuickCommands(config) {
+  const outputMs =
+    config.multiChatStreamingCommandOutputDeltas *
+    config.multiChatStreamingCommandOutputIntervalMs;
+  return Math.max(
+    2,
+    Math.floor(
+      (config.multiChatStreamingMs - outputMs) /
+        config.multiChatStreamingToolIntervalMs,
+    ),
+  );
+}
+
 export const SCENARIO_SCOPED_OPTIONS = Object.freeze({
   '--browser-actions-iterations': 'browserActionIterations',
   '--menu-surfaces-iterations': 'menuSurfacesIterations',
   '--browser-agent-actions-iterations': 'browserAgentActionsIterations',
+  '--multi-chat-streaming-chats': 'multiChatStreamingChats',
   '--multi-chat-streaming-ms': 'multiChatStreamingMs',
-  '--code-graph-queued-refreshes': 'codeGraphQueuedRefreshes',
+  '--multi-chat-streaming-tool-interval-ms': 'multiChatStreamingToolIntervalMs',
+  '--mcp-oauth-servers': 'mcpOAuthServers',
   '--w5-store-workspaces': 'w5StoreWorkspaces',
   '--retained-active-watchers': 'retainedActiveChatWatchers',
+  '--chat-device-mcp-servers': 'chatDeviceMcpServers',
   '--shared-artifact-latency-ms': 'sharedArtifactLatencyMs',
   '--shared-artifact-payload': 'sharedArtifactPayload',
 });
 
-/** Opt-in switches only some scenarios read; no profile sizes them. */
 export const SCENARIO_SCOPED_SWITCHES = Object.freeze({
   '--cold-background-streams': Object.freeze(['background-streaming']),
   '--chat-switch-hover-ms': Object.freeze(['chat-switch-catch-up']),
 });
 
-/**
- * Heavy workloads that run only when selected with `--scenarios`, so the
- * default suite and `perf:desktop:smoke` keep their current duration.
- */
+export const STAGED_DAEMON_SCENARIO_NAMES = Object.freeze([
+  'linear-reference-transcripts',
+  'retained-worktrees-idle',
+  'power-user-active',
+  'transcript-active-turn-tools',
+  'chat-stream-typing',
+  'archive-responsiveness',
+  'chats',
+  'mixed-provider-agent-concurrency',
+  ...MANAGED_DELEGATION_SCENARIOS,
+  ...DELEGATION_RESTART_CYCLES_SCENARIOS,
+  ...MULTI_CHAT_STREAMING_SCENARIOS,
+  'many-chat-residency',
+  'worktree-concurrency',
+  'large-transcript-concurrency',
+]);
+
+export function needsStagedDaemon(scenarios, releaseLike = false) {
+  return (
+    !releaseLike &&
+    scenarios.some((name) => STAGED_DAEMON_SCENARIO_NAMES.includes(name))
+  );
+}
+
 export const OPT_IN_SCENARIO_NAMES = Object.freeze([
   'sidebar-reorder',
   'cloud-cowork-first-open',
@@ -863,10 +850,6 @@ export const OPT_IN_SCENARIO_NAMES = Object.freeze([
   ...MULTI_CHAT_STREAMING_SCENARIOS,
   ...MANAGED_DELEGATION_SCENARIOS,
   ...DELEGATION_RESTART_CYCLES_SCENARIOS,
-  'code-graph-new-worktree',
-  'code-graph-agent-reads',
-  'code-graph-small-edit',
-  'claude-graph-orientation',
   'linear-reference-transcripts',
   'frame-smoothness',
   ...STREAM_TYPING_SCENARIOS,
@@ -894,24 +877,12 @@ export const OPT_IN_SCENARIO_NAMES = Object.freeze([
   ...W5_STORE_SCENARIOS,
 ]);
 
-/**
- * The most unmeasured launches `--warm-launches` runs on a startup
- * scenario's profile before its measured launch. Chromium writes a script's
- * code cache on its second load and reads it from the third, so two warm
- * launches leave a measured launch that can consume it.
- */
 const MAX_WARM_LAUNCHES = 3;
 
-/** The most launches `--repeat` runs of each scenario. */
 export const MAX_REPEAT = 100;
 
-/** The work-counter ratchet profile; see `work-ratchet.mjs`. */
 export const WORK_RATCHET_PROFILE = 'counters';
 
-/**
- * The ratchet's fixed scenario set (methodology R3), run at smoke size. Its
- * ceilings in `work-ceilings.json` hold only for this workload.
- */
 export const WORK_RATCHET_SCENARIO_NAMES = Object.freeze([
   'startup-settle',
   'loaded-ui',
@@ -979,15 +950,9 @@ export const SCENARIO_NAMES = Object.freeze([
   'worktrees',
   'worktree-concurrency',
   'large-transcript-concurrency',
-  'code-graph-concurrency',
-  'code-graph-background-concurrency',
   'ledger-panel',
   'ledger-feed-overview',
   'ledger-disabled-idle',
-  'code-graph-new-worktree',
-  'code-graph-agent-reads',
-  'code-graph-small-edit',
-  'claude-graph-orientation',
   'cost-index-first-build',
   'skill-suggestions-backfill',
   'lab-transcript-onscreen',
@@ -1028,17 +993,11 @@ export const DEFAULT_SCENARIO_NAMES = Object.freeze(
   ),
 );
 
-/** Startup scenarios that record the J1 milestones and App Advisor opening. */
 export const STARTUP_JOURNEY_SCENARIO_NAMES = Object.freeze([
   'startup-settle',
   'startup-realistic',
 ]);
 
-/**
- * The run's workload configuration: the profile's values and the command
- * line's overrides, without the scoped keys of scenarios this run does not
- * select.
- */
 export function scopedScenarioConfig(profileValues, scenarios, overrides = {}) {
   const config = { ...profileValues, ...overrides };
   for (const [key, owners] of Object.entries(SCENARIO_SCOPED_CONFIG_KEYS)) {
@@ -1086,7 +1045,6 @@ export function parsePerformanceArgs(argv, { mode = 'candidate' } = {}) {
     releaseLike: false,
     releaseLikeRoot: '',
     e2eRoot: '',
-    // The W5 store arm (`w5-store-arms.mjs`); a launch treatment, not config.
     w5Store: '',
     repeat: 1,
     overrides: {},
@@ -1095,7 +1053,6 @@ export function parsePerformanceArgs(argv, { mode = 'candidate' } = {}) {
   let explicitHeadless = false;
   let explicitHeaded = false;
   let explicitScenarios = false;
-  // `--remote-control*`; validated once every option is read.
   const remoteControlOptions = {};
   for (let index = 0; index < argv.length; index += 1) {
     const raw = argv[index];
@@ -1142,6 +1099,12 @@ export function parsePerformanceArgs(argv, { mode = 'candidate' } = {}) {
           `--shared-artifact-payload expects one of ${SHARED_ARTIFACT_PAYLOADS.join(', ')}`,
         );
       options.overrides.sharedArtifactPayload = result.value;
+    } else if (option === '--mcp-oauth-servers') {
+      const result = readOptionValue(argv, index, option);
+      index = result.nextIndex;
+      const value = parseMcpOAuthServers(result.value, option);
+      if (value > 0) options.overrides.mcpOAuthServers = value;
+      else delete options.overrides.mcpOAuthServers;
     } else if (option === '--release-like') {
       options.releaseLike = true;
     } else if (isRemoteControlOption(option)) {
@@ -1198,7 +1161,7 @@ export function parsePerformanceArgs(argv, { mode = 'candidate' } = {}) {
       option === '--realistic-startup-worktrees' ||
       option === '--realistic-startup-workspaces' ||
       option === '--realistic-startup-repositories' ||
-      option === '--realistic-startup-graph-files' ||
+      option === '--realistic-startup-source-files' ||
       option === '--realistic-startup-observe-ms' ||
       option === '--pipeline-history-executions' ||
       option === '--pipeline-history-bytes' ||
@@ -1208,13 +1171,13 @@ export function parsePerformanceArgs(argv, { mode = 'candidate' } = {}) {
       option === '--browser-actions-iterations' ||
       option === '--menu-surfaces-iterations' ||
       option === '--browser-agent-actions-iterations' ||
-      option === '--code-graph-worktrees' ||
-      option === '--code-graph-files' ||
-      option === '--code-graph-queued-refreshes' ||
+      option === '--multi-chat-streaming-chats' ||
       option === '--multi-chat-streaming-ms' ||
+      option === '--multi-chat-streaming-tool-interval-ms' ||
       option === '--chat-switch-hover-ms' ||
       option === '--w5-store-workspaces' ||
       option === '--retained-active-watchers' ||
+      option === '--chat-device-mcp-servers' ||
       option === '--shared-artifact-latency-ms' ||
       option === '--sample-interval-ms' ||
       option === '--repeat'
@@ -1222,7 +1185,6 @@ export function parsePerformanceArgs(argv, { mode = 'candidate' } = {}) {
       const result = readOptionValue(argv, index, option);
       index = result.nextIndex;
       const value = parsePositiveInteger(result.value, option);
-      // Samples are not workload: `repeat` stays out of `config`.
       if (option === '--repeat') options.repeat = value;
       if (option === '--chats') options.overrides.concurrentChats = value;
       if (option === '--chat-switch-hover-ms')
@@ -1254,8 +1216,8 @@ export function parsePerformanceArgs(argv, { mode = 'candidate' } = {}) {
       if (option === '--realistic-startup-repositories') {
         options.overrides.realisticStartupRepositories = value;
       }
-      if (option === '--realistic-startup-graph-files') {
-        options.overrides.realisticStartupGraphFilesPerRepo = value;
+      if (option === '--realistic-startup-source-files') {
+        options.overrides.realisticStartupSourceFilesPerRepo = value;
       }
       if (option === '--realistic-startup-observe-ms') {
         options.overrides.realisticStartupObserveMs = value;
@@ -1284,23 +1246,23 @@ export function parsePerformanceArgs(argv, { mode = 'candidate' } = {}) {
       if (option === '--browser-agent-actions-iterations') {
         options.overrides.browserAgentActionsIterations = value;
       }
-      if (option === '--code-graph-worktrees') {
-        options.overrides.codeGraphBuildWorktrees = value;
-      }
-      if (option === '--code-graph-files') {
-        options.overrides.codeGraphFixtureFilesPerWorktree = value;
-      }
-      if (option === '--code-graph-queued-refreshes') {
-        options.overrides.codeGraphQueuedRefreshes = value;
+      if (option === '--multi-chat-streaming-chats') {
+        options.overrides.multiChatStreamingChats = value;
       }
       if (option === '--multi-chat-streaming-ms') {
         options.overrides.multiChatStreamingMs = value;
+      }
+      if (option === '--multi-chat-streaming-tool-interval-ms') {
+        options.overrides.multiChatStreamingToolIntervalMs = value;
       }
       if (option === '--w5-store-workspaces') {
         options.overrides.w5StoreWorkspaces = value;
       }
       if (option === '--retained-active-watchers') {
         options.overrides.retainedActiveChatWatchers = value;
+      }
+      if (option === '--chat-device-mcp-servers') {
+        options.overrides.chatDeviceMcpServers = value;
       }
       if (option === '--shared-artifact-latency-ms') {
         options.overrides.sharedArtifactLatencyMs = value;
@@ -1394,6 +1356,23 @@ export function parsePerformanceArgs(argv, { mode = 'candidate' } = {}) {
       'The chatSwitchHoverMs override requires the chat-switch-catch-up scenario',
     );
   }
+  if (
+    options.overrides.multiChatStreamingChats !== undefined &&
+    options.scenarios.includes('chat-switch-catch-up')
+  ) {
+    throw new Error(
+      '--multi-chat-streaming-chats cannot be used with chat-switch-catch-up, which always streams two chats',
+    );
+  }
+  if (
+    options.overrides.multiChatStreamingToolIntervalMs !== undefined &&
+    (options.scenarios.includes('multi-chat-streaming-sequential') ||
+      options.scenarios.includes('chat-switch-catch-up'))
+  ) {
+    throw new Error(
+      '--multi-chat-streaming-tool-interval-ms cannot be used with multi-chat-streaming-sequential or chat-switch-catch-up, which advance tools manually',
+    );
+  }
   for (const key of Object.keys(options.overrides)) {
     const owners = SCENARIO_SCOPED_CONFIG_KEYS[key];
     if (
@@ -1418,15 +1397,10 @@ export function parsePerformanceArgs(argv, { mode = 'candidate' } = {}) {
     startupBackgroundMode: options.liveStartupBackground
       ? 'live'
       : 'suppressed',
-    // Present only when requested, so untraced runs keep their fingerprint.
     ...(options.startupTrace ? { startupTraceMode: 'v8-compile' } : {}),
-    // Repeat-state startup is a different workload from a first launch;
-    // present only when requested, like the trace mode.
     ...(options.warmLaunches > 0
       ? { startupWarmLaunches: options.warmLaunches }
       : {}),
-    // Remote Control connected is a different workload; present only when
-    // requested, so unconnected runs keep their fingerprint.
     ...(remoteControl ? { remoteControl } : {}),
   };
   if (
@@ -1478,18 +1452,6 @@ export function parsePerformanceArgs(argv, { mode = 'candidate' } = {}) {
     throw new Error('--preexisting-worktrees must be greater than 50');
   }
   if (
-    options.scenarios.some((scenario) =>
-      ['code-graph-concurrency', 'code-graph-background-concurrency'].includes(
-        scenario,
-      ),
-    ) &&
-    config.codeGraphBuildWorktrees < 3
-  ) {
-    throw new Error(
-      'code-graph-concurrency requires at least three worktrees so running and queued builds overlap',
-    );
-  }
-  if (
     W5_STORE_SCENARIOS.some((scenario) =>
       options.scenarios.includes(scenario),
     ) &&
@@ -1505,11 +1467,19 @@ export function parsePerformanceArgs(argv, { mode = 'candidate' } = {}) {
     );
   }
   if (
-    options.scenarios.includes('code-graph-new-worktree') &&
-    config.codeGraphQueuedRefreshes < 2
+    config.multiChatStreamingChats < 4 ||
+    config.multiChatStreamingChats > MAX_MULTI_CHAT_STREAMING_CHATS
   ) {
     throw new Error(
-      'code-graph-new-worktree requires at least two queued refreshes so the new worktree waits behind running and queued work',
+      `--multi-chat-streaming-chats must be 4 to ${MAX_MULTI_CHAT_STREAMING_CHATS}`,
+    );
+  }
+  if (
+    config.multiChatStreamingToolIntervalMs >
+    MAX_MULTI_CHAT_STREAMING_TOOL_INTERVAL_MS
+  ) {
+    throw new Error(
+      `--multi-chat-streaming-tool-interval-ms must be at most ${MAX_MULTI_CHAT_STREAMING_TOOL_INTERVAL_MS}, below the 2 minutes after which Claude stops a command`,
     );
   }
   if (
@@ -1520,6 +1490,15 @@ export function parsePerformanceArgs(argv, { mode = 'candidate' } = {}) {
   ) {
     throw new Error(
       '--multi-chat-streaming-ms must be at least 5000 so every chat streams a tool loop and a command output',
+    );
+  }
+
+  if (
+    config.multiChatStreamingMs !== undefined &&
+    multiChatCodexQuickCommands(config) > MAX_MULTI_CHAT_QUICK_COMMANDS
+  ) {
+    throw new Error(
+      `Shorten --multi-chat-streaming-ms or increase --multi-chat-streaming-tool-interval-ms to keep each Codex script within ${MAX_MULTI_CHAT_QUICK_COMMANDS} quick commands`,
     );
   }
 
@@ -1559,7 +1538,7 @@ export function performanceUsage() {
 
 Options:
   --profile <smoke|baseline|stress|counters> Workload size (default baseline); counters runs the smoke-sized work-counter ratchet
-  --scenarios <csv>                  sidebar-reorder,cloud-cowork-first-open,cowork-switch-parity,shared-artifact-publish,turn-cards-sharing,projects-retention,startup-settle,startup-realistic,power-user-idle,power-user-active,loaded-ui,pipeline-history,large-transcripts,stress-transcript,transcript-streaming-tail,transcript-streaming-history,transcript-active-turn,transcript-active-turn-stop,transcript-active-turn-tools,transcript-retention-cycle,math-transcripts,linear-reference-transcripts,frame-smoothness,chat-search-indexing,plugin-picker,menu-surfaces,file-explorer,browser-panels,browser-actions,browser-agent-actions,inner-panels-collapse,plan-open,chats,mixed-provider-agent-concurrency,managed-delegation-concurrency,delegation-restart-cycles,multi-chat-streaming,multi-chat-streaming-sequential,background-streaming,chat-switch-catch-up,pipelines,scripts,worktrees,worktree-concurrency,large-transcript-concurrency,code-graph-concurrency,code-graph-background-concurrency,code-graph-new-worktree,code-graph-small-edit,claude-graph-orientation,ledger-panel,ledger-feed-overview,ledger-disabled-idle,cost-index-first-build,skill-suggestions-backfill,lab-transcript-onscreen,lab-transcript-offscreen,lab-transcript-checkpoint,many-chat-residency,many-worktree-file-index,scope-residency,projects-reload-retention,owned-automations-list,delegation-heavy-history,attachments-list-scroll,workflow-designer-tree,workflow-designer-list,workflow-designer-step-open,workflow-designer-tree-direct,workflow-designer-list-direct,code-review-registry-cleanup,code-review-registry-cleanup-trace,w5-store-startup,w5-store-reload,w5-store-writes
+  --scenarios <csv>                  sidebar-reorder,cloud-cowork-first-open,cowork-switch-parity,shared-artifact-publish,turn-cards-sharing,projects-retention,startup-settle,startup-realistic,power-user-idle,power-user-active,loaded-ui,pipeline-history,large-transcripts,stress-transcript,transcript-streaming-tail,transcript-streaming-history,transcript-active-turn,transcript-active-turn-stop,transcript-active-turn-tools,transcript-retention-cycle,math-transcripts,linear-reference-transcripts,frame-smoothness,chat-search-indexing,plugin-picker,menu-surfaces,file-explorer,browser-panels,browser-actions,browser-agent-actions,inner-panels-collapse,plan-open,chats,mixed-provider-agent-concurrency,managed-delegation-concurrency,delegation-restart-cycles,multi-chat-streaming,multi-chat-streaming-sequential,background-streaming,chat-switch-catch-up,pipelines,scripts,worktrees,worktree-concurrency,large-transcript-concurrency,ledger-panel,ledger-feed-overview,ledger-disabled-idle,cost-index-first-build,skill-suggestions-backfill,lab-transcript-onscreen,lab-transcript-offscreen,lab-transcript-checkpoint,many-chat-residency,many-worktree-file-index,scope-residency,projects-reload-retention,owned-automations-list,delegation-heavy-history,attachments-list-scroll,workflow-designer-tree,workflow-designer-list,workflow-designer-step-open,workflow-designer-tree-direct,workflow-designer-list-direct,code-review-registry-cleanup,code-review-registry-cleanup-trace,w5-store-startup,w5-store-reload,w5-store-writes
   --output <path>                    JSON result path
   --label <text>                     Human-readable run label
   --repeat <n>                       Run every scenario n times, each a fresh launch, and keep every sample (default 1)
@@ -1573,7 +1552,7 @@ Options:
   --realistic-startup-worktrees <n>  Override realistic startup worktree count
   --realistic-startup-workspaces <n> Override realistic startup workspace count
   --realistic-startup-repositories <n> Override realistic startup repository count (maximum 9)
-  --realistic-startup-graph-files <n> Override generated files per startup shadow graph
+  --realistic-startup-source-files <n> Override generated source files per startup repository
   --realistic-startup-observe-ms <ms> Override realistic startup observation window
   --pipeline-history-executions <n>  Override persisted pipeline execution count
   --pipeline-history-bytes <bytes>   Override aggregate execution-state bytes
@@ -1583,10 +1562,11 @@ Options:
   --menu-surfaces-iterations <n>     Override menu-surfaces passes over each surface (baseline 20)
   --browser-actions-iterations <n>   Override measured browser action cycles (baseline 50; 3 warmups excluded)
   --browser-agent-actions-iterations <n> Override measured browser page-model builds per group (baseline 30; 3 warmups excluded)
-  --code-graph-worktrees <count>     Override concurrent Code Graph build requests (minimum 3)
-  --code-graph-files <count>         Override generated source files per graph worktree
-  --code-graph-queued-refreshes <n>  Override refreshes queued ahead of code-graph-new-worktree (minimum 2)
-  --multi-chat-streaming-ms <ms>     Override the multi-chat-streaming event script length
+  --mcp-oauth-servers <n>            chats, startup-realistic: seed n signed-in OAuth HTTP MCP servers (0, the default, or ${MIN_MCP_OAUTH_SERVERS}-${MAX_MCP_OAUTH_SERVERS})
+  --multi-chat-streaming-chats <n>   Override the number of streaming chats (default 5, 4-${MAX_MULTI_CHAT_STREAMING_CHATS}): all at once in multi-chat-streaming, one after another in multi-chat-streaming-sequential, not checked for overlap in background-streaming. Above 10, use an isolated machine
+  --multi-chat-streaming-ms <ms>     Override the event script length (up to ${MAX_MULTI_CHAT_QUICK_COMMANDS} quick commands per Codex chat)
+  --multi-chat-streaming-tool-interval-ms <ms>
+                                    multi-chat-streaming and background-streaming: time between tool calls (default 300, at most ${MAX_MULTI_CHAT_STREAMING_TOOL_INTERVAL_MS})
   --shared-artifact-latency-ms <ms>  Add latency to every shared-artifact-publish mock request (default 0)
   --shared-artifact-payload <kind>   shared-artifact-publish payload: html (~40 KiB, default), or pdf, image or site at the 8 MiB limit
   --sample-interval-ms <ms>          IPC/resource sampling interval
@@ -1606,6 +1586,7 @@ Options:
   --w5-store <${W5_STORE_ARMS.join('|')}> Launch every scenario with this W5 store arm (E2E builds only; recorded as the result's treatment)
   --w5-store-workspaces <n>          w5-store-* scenarios: seeded workspaces (at least 2; above 127 passes the capture limit)
   --retained-active-watchers <n>     retained-worktrees-idle: seed n active chat-completion watchers on retained worktree chats (default none)
+  --chat-device-mcp-servers <n>      chat-stream-typing, chats: select n saved-value device HTTP and n command MCP servers in the first chat (default none)
 ${REMOTE_CONTROL_USAGE}
   --release-like                     Launch the existing production bundle under the deterministic scenario driver
   --release-like-root <path>         Checkout containing the production out/ bundle (default current checkout)

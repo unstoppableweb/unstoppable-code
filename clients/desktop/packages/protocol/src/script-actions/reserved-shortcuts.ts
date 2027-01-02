@@ -1,6 +1,5 @@
 import { ORCHESTRATOR_LABEL } from '../ui-labels';
 
-/** Host-independent desktop command/panel reservations. Keep the drift guard green when commands change. */
 export const SCRIPT_ACTION_RESERVED_SHORTCUTS = [
   {
     id: 'open-command-palette',
@@ -111,6 +110,12 @@ export const SCRIPT_ACTION_RESERVED_SHORTCUTS = [
     other: 'Control+U',
   },
   {
+    id: 'stash-prompt',
+    title: 'Stash or Restore Draft',
+    darwin: 'Command+S',
+    other: 'Control+S',
+  },
+  {
     id: 'close-chat-tab',
     title: 'Close Tab',
     darwin: 'Command+W',
@@ -124,7 +129,7 @@ export const SCRIPT_ACTION_RESERVED_SHORTCUTS = [
   },
   {
     id: 'open-app-advisor-quick-prompt',
-    title: `${ORCHESTRATOR_LABEL} Quick Prompt`,
+    title: 'Quick Prompt',
     darwin: 'Command+Shift+L',
     other: 'Control+Shift+L',
   },
@@ -278,7 +283,6 @@ export const SCRIPT_ACTION_RESERVED_SHORTCUTS = [
     darwin: 'Command+Shift+[',
     other: 'Control+Shift+Tab',
   },
-  // Windows/Linux alternates; darwin repeats the primary chord.
   {
     id: 'panel-select-next-tab-alternate',
     title: 'Select Next Tab',

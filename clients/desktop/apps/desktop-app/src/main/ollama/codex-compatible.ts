@@ -9,15 +9,6 @@ import { isOllamaSupportedOnPlatform } from '@canopy/desktop-shared/platform-cap
 import { getOllamaService } from './index';
 import { OLLAMA_UNSUPPORTED_PLATFORM_MESSAGE } from './service';
 
-/**
- * Guard message for a non-Ollama model reaching the Ollama harness resolver.
- *
- * Deliberately module-local. Callers that rewrite this function's rejection
- * into user-facing guidance must gate that rewrite positively on
- * `isOllamaServerUnavailableError`, not enumerate the failures to pass through
- * — the enumeration silently misclassifies every failure added later (missing
- * model, missing capabilities, too-old server) as "the server is down".
- */
 const CODEX_OLLAMA_MODEL_REQUIRED_MESSAGE =
   'Codex-compatible Ollama invocation requires an Ollama model';
 

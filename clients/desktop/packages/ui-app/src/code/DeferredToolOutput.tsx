@@ -15,14 +15,12 @@ import {
   stripHookErrorPrefix,
 } from '@canopy/ui-shared/components';
 
-/** One byte range of a stored tool output, as every host's reader returns it. */
 export interface ToolOutputPage {
   text: string;
   nextOffset?: number;
   byteLength: number;
 }
 
-/** A stored artifact reference, or a body located by its stored row block. */
 export type ToolOutputIdentity =
   | {
       readonly kind: 'reference';
@@ -41,7 +39,6 @@ interface TranscriptFieldReaderCopy {
   readonly openLabel: string;
   readonly loadingLabel: string;
   readonly unavailableMessage: string;
-  /** A read that failed; its raw reason goes behind Copy details. */
   readonly failedMessage: string;
 }
 
@@ -81,14 +78,12 @@ const TRANSCRIPT_FIELD_READER_COPY: Record<
   },
 };
 
-/** Field-specific fallback for hosts that cannot read a transcript field. */
 export function transcriptFieldUnavailable(
   field: TranscriptContentField,
 ): string {
   return TRANSCRIPT_FIELD_READER_COPY[field].unavailableMessage;
 }
 
-/** Host transport for full tool output; absent where the host cannot read it. */
 export type ToolOutputReader = (
   identity: ToolOutputIdentity,
   offset: number,
@@ -162,7 +157,6 @@ export const DeferredToolOutput = memo(function DeferredToolOutput({
       if (request.current === token) {
         const message =
           failure instanceof Error ? failure.message : String(failure);
-        // Hosts that can't read a field say so with our own sentence.
         if (
           message === "Couldn't load full output in this view." ||
           message === transcriptFieldUnavailable(field)

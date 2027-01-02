@@ -5,6 +5,7 @@ export {
   buildAppErrorPostHogProperties,
 } from './app-error-telemetry';
 export type { DesktopOperationName } from './operations';
+export { redactUrlQueries } from './privacy';
 export type {
   DesktopInstrumentationClientInitOptions,
   DesktopInstrumentationContext,

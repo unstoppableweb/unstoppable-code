@@ -53,7 +53,6 @@ export const archiveRecoveryInventorySchema = z.object({
     }),
   ),
 });
-/** Content evidence stays exact; only the persisted root's device may drift on macOS. */
 export function matchesRecordedArchiveRecoveryInventory(
   recorded: z.infer<typeof archiveRecoveryInventorySchema> | null,
   live: z.infer<typeof archiveRecoveryInventorySchema> | null,
@@ -174,7 +173,6 @@ async function hashRecoveryFile(
   try {
     if (!unchangedRecoveryFile(expected, await file.stat()))
       throw new ArchiveRecoveryRefusedError('Recovery payload changed.');
-    // Bound memory and main-thread hashing work between asynchronous reads.
     const buffer = Buffer.alloc(64 * 1024);
     const hash = createHash('sha256');
     let size = 0;
@@ -198,7 +196,6 @@ async function hashRecoveryFile(
   }
 }
 
-/** Links inside the retained tree are evidence, never traversal targets. */
 export async function inventoryArchiveRecoveryTree(
   path: string,
 ): Promise<z.infer<typeof archiveRecoveryInventorySchema> | null> {
@@ -245,7 +242,6 @@ async function readArchiveRecoveryTree(
         await visit(child, relative, info);
       } else if (info.isFile() && info.nlink === 1) {
         await access(child, constants.R_OK);
-        // Metadata evidence is rechecked with its directory's members below.
         entries.push({
           path: relative,
           kind: 'file',
@@ -258,8 +254,6 @@ async function readArchiveRecoveryTree(
           'Unsupported or aliased recovery payload.',
         );
     }
-    // Linux timestamps are too coarse to reveal a member added, removed,
-    // replaced or resized during the visit, so recheck names and members.
     if (!isDeepStrictEqual((await readdir(directory)).sort(), names))
       throw new ArchiveRecoveryRefusedError('Recovery staging changed.');
     for (const [index, name] of names.entries()) {
@@ -273,7 +267,6 @@ async function readArchiveRecoveryTree(
       if (!member || !visited || !unchangedRecoveryMember(visited, member))
         throw new ArchiveRecoveryRefusedError('Recovery staging changed.');
     }
-    // File identity alone misses aliased ancestor directories.
     const live = await lstat(directory);
     if (
       !live.isDirectory() ||
@@ -328,7 +321,6 @@ function assertRecoveryCopies(receipt: ArchiveRecoveryPreparation): void {
     record.worktreeId !== receipt.worktreeId ||
     record.createdAt !== receipt.createdAt ||
     record.operation !== 'worktree-archive' ||
-    // `active`: a crashed journal; admission proves it ownerless (CAN-7014).
     (record.state !== 'recovery-required' && record.state !== 'active')
   )
     throw new ArchiveRecoveryRefusedError('Recovery source identity mismatch.');
@@ -377,7 +369,6 @@ export interface ArchiveRecoveryClassification {
   payloadRule: 'source' | 'absent' | 'subset' | 'exact';
 }
 
-/** Lifecycle policy is projected from the same stage/effect classification as settlement. */
 export function classifyArchiveRecovery(
   receipt: ArchiveRecoveryReceipt,
   effects?: Pick<ArchiveRecoveryInspection, 'reset' | 'copies' | 'payload'>,
@@ -408,7 +399,6 @@ export function classifyArchiveRecovery(
   };
 }
 
-/** Worker-side durable ownership. The caller owns mutation, archive and journal admission. */
 export class ArchiveRecoveryStore {
   public constructor(private readonly dataRoot: string) {}
 
@@ -474,7 +464,6 @@ export class ArchiveRecoveryStore {
     );
   }
 
-  /** Requires the existing exclusive writer or cold relocation lease. Never called by readers. */
   public async normalize(
     workspaceId: string,
     operationId: string,
@@ -588,7 +577,6 @@ export class ArchiveRecoveryStore {
     };
   }
 
-  /** Read-only admission for Keep/Release; the writer still rechecks before effects. */
   public async assertWorkspaceNormalizable(workspaceId: string): Promise<void> {
     for (const name of await this.normalizationOperationIds(workspaceId))
       await this.inspectNormalization(workspaceId, name);
@@ -617,12 +605,10 @@ export class ArchiveRecoveryStore {
     });
   }
 
-  /** Exclusive writer only. Missing sources alone never prove another owner's completion. */
   private async settleSupersededCancellations(
     workspaceId: string,
   ): Promise<void> {
     for (const receipt of await this.supersededCancellations(workspaceId)) {
-      // The completing journal remains the durable replay proof if unlink or directory removal is interrupted.
       await unlink(join(this.directory(receipt), 'receipt.json'));
       await syncDirectory(this.directory(receipt));
       await rmdir(this.directory(receipt));
@@ -647,7 +633,6 @@ export class ArchiveRecoveryStore {
         record.worktreeId === source.worktreeId &&
         record.createdAt === source.createdAt &&
         (record.directoryIdentity === source.directoryIdentity ||
-          // A fresh successor may observe a renumbered device; journal bytes stay exact below.
           matchesRecordedDirectoryIdentity(
             source.directoryIdentity,
             record.directoryIdentity,
@@ -657,7 +642,6 @@ export class ArchiveRecoveryStore {
       const sources = records.filter(
         (record) => record.operationId === source.operationId,
       );
-      // An original history copy still protects the source, even after the slot advanced.
       if (
         sources.some(
           (record) =>
@@ -745,7 +729,6 @@ export class ArchiveRecoveryStore {
       const retired = await this.journalContents(
         join(this.directory(receipt), 'journals', copy.name),
       );
-      // A proven retired copy permits reuse of the original source slot by another operation.
       if (retired === copy.contents) {
         const original = await this.journalContents(
           join(this.dataRoot, 'w5', 'destructive-lifecycles', copy.name),
@@ -826,7 +809,6 @@ export class ArchiveRecoveryStore {
     };
   }
 
-  /** The caller must first qualify all retained refs; cancellation never withdraws source journals. */
   public async restartCancelled(
     receipt: ArchiveRecoveryReceipt,
   ): Promise<ArchiveRecoveryReceipt> {
@@ -897,7 +879,6 @@ export class ArchiveRecoveryStore {
         )
           temporaryLinks += 1;
       }
-      // Exclusive atomic publication links the fully written sibling before unlinking it.
       if (info.nlink !== temporaryLinks + 1)
         throw new ArchiveRecoveryRefusedError(
           'Aliased archive recovery receipt.',
@@ -942,7 +923,6 @@ export class ArchiveRecoveryStore {
           operationId: name,
         });
         await this.assertOwnedPath(operationDirectory);
-        // Before publication no effect is authorized, including after a partial sibling write.
         const unpublished = await readdir(operationDirectory, {
           withFileTypes: true,
         });
@@ -961,7 +941,6 @@ export class ArchiveRecoveryStore {
     return receipts;
   }
 
-  /** Metadata-only offer admission; never returns evidence usable by the writer. */
   public async readOfferPreparation(
     input: ArchiveRecoveryPreparation,
   ): Promise<{ existing: ArchiveRecoveryReceipt | null }> {
@@ -969,7 +948,6 @@ export class ArchiveRecoveryStore {
     return { existing };
   }
 
-  /** Execution and selected-entry checks read exact contents, unlike passive offers. */
   public async readAdmittedPreparation(
     input: ArchiveRecoveryPreparation,
   ): Promise<{
@@ -1045,7 +1023,6 @@ export class ArchiveRecoveryStore {
     const { receipt, existing } = await this.readAdmittedPreparation(input);
     if (existing) {
       if (!existing.cancelled) return existing;
-      // The admitted replacement retains the same protection in one durable write.
       await writeFileAtomically(
         join(this.directory(existing), 'receipt.json'),
         JSON.stringify(receipt),
@@ -1185,7 +1162,6 @@ export class ArchiveRecoveryStore {
       throw new ArchiveRecoveryRefusedError(
         'Missing or replaced retained recovery payload.',
       );
-    // Re-flush both parents even on replay after an unacknowledged rename.
     if (intent.staging !== null) {
       await syncDirectory(dirname(source));
       await syncDirectory(dirname(target));
@@ -1202,7 +1178,6 @@ export class ArchiveRecoveryStore {
     return this.writeStage(intent, 'staging-reset');
   }
 
-  /** Called under exclusive lifecycle-journal access; never writes the current slot. */
   public async withdrawJournals(
     receipt: ArchiveRecoveryReceipt,
   ): Promise<ArchiveRecoveryReceipt> {
@@ -1250,7 +1225,6 @@ export class ArchiveRecoveryStore {
     const targetDirectory = join(this.directory(intent), 'journals');
     await this.assertOwnedPath(targetDirectory);
     await createDirectoryDurably(targetDirectory, { dataRoot: this.dataRoot });
-    // Verify every preimage before the first move. On replay, the exact retained copy proves a previous move.
     for (const copy of intent.copies) {
       if (archiveRecoveryDigest(copy.contents) !== copy.digest)
         throw new ArchiveRecoveryRefusedError(
@@ -1265,13 +1239,11 @@ export class ArchiveRecoveryStore {
       const target = join(targetDirectory, copy.name);
       const original = await this.journalContents(source);
       const retained = await this.journalContents(target);
-      if (
-        !(
-          (original === copy.contents && retained === null) ||
-          (isReusedSourceSlot(original, intent.operationId) &&
-            retained === copy.contents)
-        )
-      )
+      if (!(
+        (original === copy.contents && retained === null) ||
+        (isReusedSourceSlot(original, intent.operationId) &&
+          retained === copy.contents)
+      ))
         throw new ArchiveRecoveryRefusedError(
           'Missing, replaced or duplicated source journal.',
         );
@@ -1305,7 +1277,6 @@ export class ArchiveRecoveryStore {
     return this.writeStage(intent, 'withdrawn');
   }
 
-  /** Requires the caller's durable, canonically committed project-deletion adoption. */
   public async beginProjectDeletionDiscard(
     receipt: ArchiveRecoveryReceipt,
   ): Promise<ArchiveRecoveryReceipt> {
@@ -1363,7 +1334,6 @@ export class ArchiveRecoveryStore {
     return updated;
   }
 
-  /** Called only after all retained ref deletions have settled. The receipt remains a tombstone. */
   public async deletePayload(
     receipt: ArchiveRecoveryReceipt,
   ): Promise<ArchiveRecoveryReceipt> {

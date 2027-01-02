@@ -1,16 +1,5 @@
 import type { JSX } from 'react';
 
-/**
- * macOS window controls (close, minimize, zoom) in the system's own colors,
- * for a drawing of an app window: the marketing page's and the Appearance
- * preview's. These are Apple's vendor colors, not a role of ours, and they
- * stay the same in every theme, so they are literal SVG fills here, in one
- * place, and nowhere in a stylesheet.
- *
- * `pitch` is the distance between the dots' centers: 20px in the compact
- * drawing, 22px in the marketing window. The dots are 12px, and the mark is
- * drawn at that size unless a stylesheet says otherwise.
- */
 export function MacWindowControls({
   pitch = 20,
   className,

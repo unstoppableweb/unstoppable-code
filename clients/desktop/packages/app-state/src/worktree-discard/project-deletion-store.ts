@@ -10,24 +10,11 @@ import type {
 import { describesRetainedArchive, failedAttempt } from './discard-store';
 import type { ProjectDeletionDiscardOffer } from './project-deletion-offer';
 
-/**
- * CAN-5337 (CAN-4995 E): one confirmation for every item that keeps a
- * project's deletion from finishing. After the person confirms, it supersedes
- * the interrupted deletion when one is listed (every discard refuses while it
- * is in place), discards each item through the worktree discard with its own
- * token, then runs the ordinary deletion again. Earlier discards are final: a
- * stop keeps them, and confirming again continues with what remains. Nothing
- * is discarded without a confirmation.
- */
-
-/** How far one item got in the current run. */
 export type ProjectDeletionDiscardProgress =
   | 'pending'
   | 'discarding'
   | 'discarded'
-  /** The ordinary deletion removes it after all, or it is already gone. */
   | 'skipped'
-  /** The run stopped on it; confirming again retries it. */
   | 'stopped';
 
 export interface ProjectDeletionDiscardRow {
@@ -35,9 +22,9 @@ export interface ProjectDeletionDiscardRow {
   readonly worktreeName?: string;
   readonly description: WorktreeDiscardDescription;
   readonly progress: ProjectDeletionDiscardProgress;
+  readonly finishWithProject?: true;
 }
 
-/** Why the run stopped. Reason codes only: the shared UI owns the copy. */
 export type ProjectDeletionDiscardError =
   | {
       readonly kind: 'refused';
@@ -48,7 +35,6 @@ export type ProjectDeletionDiscardError =
   | {
       readonly kind: 'failed';
       readonly message: string | null;
-      /** The host already recorded this failure. */
       readonly recorded?: true;
     };
 
@@ -63,43 +49,26 @@ export type ProjectDeletionDiscardView =
       readonly offer: ProjectDeletionDiscardOffer;
       readonly description: ProjectDeletionDiscardDescription;
       readonly rows: readonly ProjectDeletionDiscardRow[];
-      /** The interrupted deletion was superseded in this confirmation. */
       readonly superseded: boolean;
-      /** Names discarded in an earlier confirmation of this deletion. */
       readonly earlierDiscarded: readonly string[];
       readonly busy: boolean;
       readonly error: ProjectDeletionDiscardError | null;
     };
 
-/** A finished item's report for the host's own list and panel cleanup. */
 export interface ProjectDeletionItemDiscarded {
   readonly workspaceId: string;
   readonly worktreeId: string;
   readonly warnings: readonly string[];
-  /** CAN-5338: a retained archive, not a listed row. */
   readonly retainedArchive?: true;
   readonly removedTemporaryWorkspaceId?: string;
 }
 
 export interface ProjectDeletionDiscardState {
   readonly view: ProjectDeletionDiscardView;
-  /**
-   * Opens `offer`, describing it first when it came without a description.
-   * Resolves `false`, and stays closed, when nothing can be discarded.
-   */
   readonly open: (offer: ProjectDeletionDiscardOffer) => Promise<boolean>;
-  /**
-   * Runs the confirmed sequence. `onItemDiscarded` runs after each finished
-   * discard, before the next one and before the deletion runs again, so the
-   * host's state never lists a discarded worktree.
-   */
   readonly confirm: (
     onItemDiscarded: (discarded: ProjectDeletionItemDiscarded) => void,
   ) => Promise<void>;
-  /**
-   * Discards only `worktreeId`, under the same confirmation. The rest stay
-   * listed; once none is left, the deletion runs again as `confirm` does.
-   */
   readonly discardItem: (
     worktreeId: string,
     onItemDiscarded: (discarded: ProjectDeletionItemDiscarded) => void,
@@ -111,7 +80,6 @@ export type ProjectDeletionDiscardStore = UseBoundStore<
   StoreApi<ProjectDeletionDiscardState>
 >;
 
-/** An ordinary deletion finishes these itself; the run goes on. */
 const SKIPPED: ReadonlySet<WorktreeDiscardRefusal> = new Set([
   'retry-available',
   'no-broken-removal',
@@ -152,8 +120,6 @@ function createProjectDeletionDiscardStore(
   client: CanopyClient,
 ): ProjectDeletionDiscardStore {
   let generation = 0;
-  // Discarded in a confirmation that then ran the deletion again; shown by
-  // the next confirmation of the same project.
   let earlier: { workspaceId: string; names: string[] } | null = null;
   return create<ProjectDeletionDiscardState>()((set, get) => {
     const update = (
@@ -168,7 +134,12 @@ function createProjectDeletionDiscardStore(
     const setRow = (
       current: number,
       worktreeId: string,
-      row: Partial<Pick<ProjectDeletionDiscardRow, 'description' | 'progress'>>,
+      row: Partial<
+        Pick<
+          ProjectDeletionDiscardRow,
+          'description' | 'progress' | 'finishWithProject'
+        >
+      >,
     ): boolean =>
       update(current, (view) => ({
         ...view,
@@ -196,8 +167,6 @@ function createProjectDeletionDiscardStore(
           description.status === 'refused' &&
           view.rows.some((row) => !finished(row))
         ) {
-          // A refusal omits removal bindings still needed to retry.
-          // Keep those reviewed bindings, not cancelled recovery permission.
           return {
             ...view,
             description: {
@@ -225,11 +194,6 @@ function createProjectDeletionDiscardStore(
         };
       });
     };
-    /**
-     * Every discard refuses while the interrupted deletion is in place, so it
-     * is superseded first. The deletion it runs refuses again while items
-     * remain; with none, it deletes the project.
-     */
     const supersedeFirst = async (
       current: number,
       opened: OpenView,
@@ -255,8 +219,6 @@ function createProjectDeletionDiscardStore(
           return update(current, (view) => ({ ...view, superseded: true }))
             ? 'continue'
             : 'done';
-        // With nothing listed, this was the deletion run again: its refusal
-        // is described again, and anything new needs a new confirmation.
         const fresh = await client
           .command('workspace.delete.discard.describe', {
             workspaceId: offer.workspaceId,
@@ -275,7 +237,6 @@ function createProjectDeletionDiscardStore(
       offer.onDeleted?.();
       return 'done';
     };
-    /** Discards one row unless it already finished; `stop` ends the run. */
     const discardRow = async (
       current: number,
       row: ProjectDeletionDiscardRow,
@@ -319,7 +280,6 @@ function createProjectDeletionDiscardStore(
         return 'stop';
       }
       if (result.status === 'discarded') {
-        // Reported even after a newer opening: the host must drop the row.
         onItemDiscarded({
           workspaceId,
           worktreeId: latest.worktreeId,
@@ -336,7 +296,12 @@ function createProjectDeletionDiscardStore(
           : 'stop';
       }
       if (result.reason !== 'changed' && SKIPPED.has(result.reason))
-        return setRow(current, latest.worktreeId, { progress: 'skipped' })
+        return setRow(current, latest.worktreeId, {
+          progress: 'skipped',
+          ...(result.description.refusal?.retry === 'delete-project'
+            ? { finishWithProject: true as const }
+            : {}),
+        })
           ? 'next'
           : 'stop';
       const error: ProjectDeletionDiscardError =
@@ -352,8 +317,6 @@ function createProjectDeletionDiscardStore(
         view.description.pendingRecovery?.length ||
         view.description.interruptedDeletion
       ) {
-        // Supersession may have cancelled receipts even when this row's
-        // failure is unrelated to the interrupted deletion.
         const fresh = await client
           .command('workspace.delete.discard.describe', {
             workspaceId,
@@ -366,9 +329,6 @@ function createProjectDeletionDiscardStore(
         }
       }
       if (result.reason === 'project-deletion-pending') {
-        // The interrupted deletion is still in place, so the supersede didn't
-        // reach the host: confirming again supersedes it again. The listed
-        // description still binds, as it was made as if it were superseded.
         update(current, (view) => ({
           ...view,
           superseded: false,
@@ -378,10 +338,7 @@ function createProjectDeletionDiscardStore(
               : candidate,
           ),
         }));
-      }
-      // Otherwise the fresh description replaces the confirmed one; confirming
-      // again is the person's choice, never automatic.
-      else
+      } else
         setRow(current, latest.worktreeId, {
           progress: 'stopped',
           description: result.description,
@@ -389,7 +346,6 @@ function createProjectDeletionDiscardStore(
       stop(current, error);
       return 'stop';
     };
-    /** Nothing listed is left: the ordinary deletion runs again. */
     const retryDeletion = (finishedView: OpenView): void => {
       earlier = {
         workspaceId: finishedView.offer.workspaceId,
@@ -402,7 +358,11 @@ function createProjectDeletionDiscardStore(
       };
       generation += 1;
       set({ view: { phase: 'closed' } });
-      finishedView.offer.retry();
+      finishedView.offer.retry(
+        finishedView.rows
+          .filter((row) => row.finishWithProject)
+          .map((row) => row.worktreeId),
+      );
     };
     return {
       view: { phase: 'closed' },
@@ -416,7 +376,6 @@ function createProjectDeletionDiscardStore(
         let description = offer.description;
         if (!description) {
           set({ view: { phase: 'describing', offer } });
-          // CAN-5338: an older host ignores the opt-in and refuses as before.
           description = await client
             .command('workspace.delete.discard.describe', {
               workspaceId: offer.workspaceId,
@@ -464,9 +423,6 @@ function createProjectDeletionDiscardStore(
         if (current !== generation || after.phase !== 'open') return;
         if (after.description.pendingRecovery?.length) {
           try {
-            // Supersession can cancel effect-free receipts before refusing on
-            // sibling rows. Only unchanged members of the confirmed set remain
-            // authorized after those separate requests.
             const fresh = await client.command(
               'workspace.delete.discard.describe',
               { workspaceId: opened.offer.workspaceId, retainedArchives: true },
@@ -479,8 +435,6 @@ function createProjectDeletionDiscardStore(
               });
               return;
             }
-            // A refused discard description can leave only ordinary archive
-            // retry to do. The deletion still runs its own admission checks.
             if (
               fresh.items.length > 0 ||
               fresh.pendingRecovery?.some(
@@ -569,7 +523,6 @@ function createProjectDeletionDiscardStore(
 
 const storesByClient = new WeakMap<CanopyClient, ProjectDeletionDiscardStore>();
 
-/** One project deletion discard confirmation per client. */
 export function projectDeletionDiscardStoreFor(
   client: CanopyClient,
 ): ProjectDeletionDiscardStore {

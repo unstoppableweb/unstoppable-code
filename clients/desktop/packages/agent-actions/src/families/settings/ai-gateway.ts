@@ -52,7 +52,6 @@ const patchSchema = z
     (patch) => patch.models === undefined || patch.addDiscovered === undefined,
     'Use explicit models or discovery, not both.',
   );
-/** Owner-level switches: they apply to every gateway, so never take a gatewayId. */
 const OWNER_LEVEL_FIELDS = [
   'onlyThisGateway',
   'promptCachePassthrough',
@@ -70,9 +69,7 @@ export const aiGatewayActionSchema = z.discriminatedUnion('type', [
       scope: gatewayScopeSchema,
       baseUrl: gatewayBaseUrlSchema,
       gatewayKind: gatewayKindSchema.optional(),
-      /** One of the owner's gateways from get; omitted means the default. */
       gatewayId: z.uuid().optional(),
-      /** Connect a gateway to add beside the existing ones. */
       newGateway: z.literal(true).optional(),
     })
     .refine(
@@ -86,9 +83,7 @@ export const aiGatewayActionSchema = z.discriminatedUnion('type', [
       expectedRevision: z.string().min(1).max(128),
       patch: patchSchema,
       discoveryId: z.uuid().optional(),
-      /** One of the owner's gateways from get; omitted means the default. */
       gatewayId: z.uuid().optional(),
-      /** Add a gateway from a newGateway connect's discovery. */
       newGateway: z.literal(true).optional(),
     })
     .refine(

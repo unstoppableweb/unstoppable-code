@@ -28,7 +28,6 @@ import { Surface } from '@canopy/ui-shared/components';
 
 export interface BackgroundProcessesSectionBodyProps {
   readonly tasks: readonly BackgroundTask[];
-  /** Where a task's Stop is sent; absent, or null for a task, means no Stop. */
   readonly stopTarget?: (
     task: BackgroundTask,
   ) => BackgroundTaskStopRequest | null;
@@ -36,7 +35,6 @@ export interface BackgroundProcessesSectionBodyProps {
   readonly onOpenDetail: (task: BackgroundTask) => void;
 }
 
-/** Names what a background task's Stop ends; the card and its detail share it. */
 export function backgroundTaskStopAccessibleLabel(
   kind: BackgroundTask['kind'],
 ): string {
@@ -78,19 +76,10 @@ function RowStop({
   );
 }
 
-/**
- * Rows a list shows at first, and how many more each Show more reveals: a
- * paired task's 1,000 tasks would otherwise build every row in one renderer
- * task (CAN-8994).
- */
 const INITIAL_ROWS = 50;
 const REVEAL_STEP = 100;
 const countFormat = new Intl.NumberFormat();
 
-/**
- * A list's window, plus its focused row when a live re-sort moved it past
- * the window, so focus isn't dropped and the window doesn't grow.
- */
 function windowRows(
   list: readonly BackgroundTask[],
   limit: number,
@@ -143,7 +132,6 @@ export function BackgroundProcessesSectionBody(
   );
 }
 
-/** The Activity card's Stop: the same stop request as the panel's chip. */
 function CardTaskStop({
   task,
   target,
@@ -185,11 +173,6 @@ function CardShowMore({
   );
 }
 
-/**
- * The Activity card's form: one row per process, its status glyph on the
- * left and Stop on the right, stopped ones under a `Stopped` label. A row
- * opens the process's detail. Lists page like the panel's, 50 at a time.
- */
 function BackgroundProcessesCardBody({
   tasks,
   stopTarget,
@@ -215,7 +198,6 @@ function BackgroundProcessesCardBody({
         key={task.id}
         testId="activity-bg-item"
         icon={glyph === null ? undefined : <StatusGlyph state={glyph} />}
-        // Titles fall back to the command or prompt, so replay blocks them.
         label={<span className={REPLAY_BLOCK_CLASS}>{task.title}</span>}
         onClick={(): void => onOpenDetail(task)}
         actions={
@@ -256,8 +238,6 @@ function BackgroundProcessesStackBody({
   const [stoppedExpanded, setStoppedExpanded] = useState(false);
   const [activeLimit, setActiveLimit] = useState(INITIAL_ROWS);
   const [stoppedLimit, setStoppedLimit] = useState(INITIAL_ROWS);
-  // A reveal hands focus to its first new row, as Changed files does, so
-  // the last one, which removes its control, drops no keyboard user.
   const revealedRef = useRef<{ group: string; index: number } | null>(null);
   const focusIfRevealed =
     (group: string, index: number) =>
@@ -301,7 +281,6 @@ function BackgroundProcessesStackBody({
 
   return (
     <Stack gap="inline" data-testid="activity-bg-body">
-      {/* Active processes */}
       {activeShown.map((process, index) => (
         <Surface
           ref={focusIfRevealed('active', index)}
@@ -333,8 +312,6 @@ function BackgroundProcessesStackBody({
                     {process.status}
                   </Badge>
                 </div>
-                {/* Descriptions fall back to the command or prompt, and
-                  summaries quote agent output, so replay blocks them. */}
                 <div
                   className={`${REPLAY_BLOCK_CLASS} pt-1 truncate text-xs font-medium fg-primary/80`}
                 >
@@ -381,7 +358,6 @@ function BackgroundProcessesStackBody({
         }}
       />
 
-      {/* Stopped processes (collapsible) */}
       {stoppedProcesses.length > 0 && (
         <div className="pt-1">
           <Disclosure

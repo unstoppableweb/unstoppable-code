@@ -2,16 +2,6 @@ import { transform, type TransformOptions } from 'esbuild';
 import type { SourceMapInput } from 'rollup';
 import type { Plugin } from 'vite';
 
-/**
- * Release minification for renderer chunks.
- *
- * Vite's own `vite:esbuild-transpile` `renderChunk` runs after every user
- * plugin, `enforce: 'post'` included. With a Chrome `build.target` and
- * `build.minify: false` (electron-vite's renderer default), it re-prints every
- * chunk in esbuild's readable, indented form. This pass runs last
- * (`order: 'post'`) and gives every chunk the full esbuild minification Vite
- * applies with `build.minify: 'esbuild'`.
- */
 const RENDERER_CHUNK_MINIFY_OPTIONS: TransformOptions = {
   minify: true,
   treeShaking: true,
@@ -81,7 +71,6 @@ export interface MinifiedRendererChunk {
   map: SourceMapInput | null;
 }
 
-/** Minifies one rendered chunk with esbuild. */
 export async function minifyRendererChunk(
   code: string,
   options: {
@@ -124,8 +113,6 @@ function rendererMinifyPlugin(): Plugin {
         '__CANOPY_DESKTOP_SIDEBAR_SHADOW__',
         '__CANOPY_E2E__',
       ];
-      // Standalone minifier users need no product defines. Desktop builds
-      // supply all three; never publish guessed defaults in release evidence.
       if (defines.some((key) => resolvedDefines[key] !== undefined)) {
         const values = defines.map((key) => {
           const value: unknown = resolvedDefines[key];
@@ -156,8 +143,6 @@ function rendererMinifyPlugin(): Plugin {
           target,
           sourcemap: sourcemapEnabled,
         });
-        // Append after the final minifier, so identifier mangling and constant
-        // folding cannot erase the evidence. Appending preserves map offsets.
         if (chunk.isEntry && buildEvidence) {
           result.code += `/* canopy-renderer-build-config:${buildEvidence} */\n`;
         }
@@ -167,10 +152,6 @@ function rendererMinifyPlugin(): Plugin {
   };
 }
 
-/**
- * The renderer output plugins: a final per-chunk minification pass. Worker
- * bundles are separate Rollup builds and take their own instance.
- */
 export function rendererOutputPlugins(): Plugin[] {
   return [rendererMinifyPlugin()];
 }

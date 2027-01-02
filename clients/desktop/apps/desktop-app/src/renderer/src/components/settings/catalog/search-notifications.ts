@@ -1,11 +1,6 @@
 import { CHAT_UNIT_LABEL_PLURAL } from '@canopy/protocol';
 import type { DesktopSettingsSearchEntry } from './types';
 
-/**
- * Search entries for the notifications tab. The promotional rows are left
- * out: they show only while the activation journey runs, and an entry for a
- * hidden row would open the tab with nothing to bring into view.
- */
 export const NOTIFICATIONS_SEARCH_ENTRIES: readonly DesktopSettingsSearchEntry[] =
   [
     {
@@ -28,8 +23,6 @@ export const NOTIFICATIONS_SEARCH_ENTRIES: readonly DesktopSettingsSearchEntry[]
       label: 'Sound',
       tabId: 'notifications',
       keywords: 'Show notifications audio chime mute default sound',
-      // The dropdown shows only while "On this computer" is on, so land on
-      // the switch that holds it.
       scrollTo: 'notifications-toggle-master',
     },
     {

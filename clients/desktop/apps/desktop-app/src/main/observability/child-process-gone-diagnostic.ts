@@ -10,11 +10,10 @@ export interface ChildProcessGoneDiagnosticDetails {
 
 export function buildChildProcessGoneDiagnostic(
   details: ChildProcessGoneDiagnosticDetails,
-  timestamp: string = new Date().toISOString(),
 ): AppDiagnosticRecord {
   return {
     version: 1,
-    timestamp,
+    timestamp: new Date().toISOString(),
     kind: 'child_process_gone',
     reason: details.reason,
     exitCode: details.exitCode,

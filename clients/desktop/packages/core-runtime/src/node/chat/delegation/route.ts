@@ -5,7 +5,6 @@ import type {
 import type { StandardThinkingLevel } from '@canopy/protocol/thinking';
 import type { ResolvedAgentRouteSnapshot } from './types';
 
-/** Detach host-owned snapshots from mutable registries before crossing awaits. */
 export function retainAgentRoute(
   route: ResolvedAgentRouteSnapshot,
 ): ResolvedAgentRouteSnapshot {
@@ -47,7 +46,6 @@ export function retainAgentRoute(
   });
 }
 
-/** Never spread the protected snapshot into renderer/transcript/export data. */
 export function projectAgentRoute(
   route: ResolvedAgentRouteSnapshot,
 ): PersistedAgentRouteSnapshot {

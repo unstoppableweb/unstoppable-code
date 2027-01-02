@@ -1,6 +1,5 @@
 import type { CanopyCapabilities } from './capabilities';
 
-/** Cursor execution stays closed until exact-revision admission is supported. */
 export function isCursorPlanExecutionUnavailable(
   plan: { readonly source?: unknown } | null | undefined,
 ): boolean {
@@ -27,7 +26,6 @@ export type ChatWorkflowTarget =
   | 'code-review'
   | 'cloud';
 
-/** Callers resolve omitted stored providers through their canonical defaults first. */
 export function deriveChatWorkflowCapabilities(input: {
   readonly resolvedProvider: string | undefined;
   readonly interfaceMode: string | undefined;

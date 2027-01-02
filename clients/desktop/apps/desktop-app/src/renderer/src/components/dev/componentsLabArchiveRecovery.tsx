@@ -6,6 +6,7 @@ import {
 } from '@canopy/ui-app/worktree-discard/presentation';
 import { Button } from '@canopy/ui-shared/components';
 import { ProjectDeletionDiscardDialog } from '@canopy/ui-shared/components/ProjectDeletionDiscardDialog';
+import { ProjectRepositoriesDeletionDialog } from '@canopy/ui-shared/components/ProjectRepositoriesDeletionDialog';
 import { worktreeRecoveryResultCopy } from '@canopy/ui-shared/lib/worktree-discard-copy';
 import type {
   WorktreeRecoveryFinishResult,
@@ -44,7 +45,6 @@ type DialogCase = {
   readonly check?: Parameters<typeof multiCopySetAsideRecovery>[0];
 };
 
-/** CAN-7284: several copies move into one set-aside folder. */
 function folderSetAsideResult(): WorktreeRecoverySetAsideResult {
   const folder = `set-aside-${'a'.repeat(64)}-${'b'.repeat(64)}-20261128T120000000Z-1a2b3c4d-${archiveOperationId}`;
   const putBackCopies = [
@@ -106,7 +106,6 @@ function unsuccessfulResult(
     status === 'refused'
       ? { status, check: 'resolution-not-admitted' as const }
       : { status, check: 'resume-exact-resolution' as const };
-  // Finish refusals and interruptions do not carry an operation ID.
   return action === 'finish'
     ? (failure satisfies WorktreeRecoveryFinishResult)
     : ({
@@ -284,7 +283,6 @@ const dialogCases: readonly DialogCase[] = [
   },
 ];
 
-/** Real dialogs, fixture-only callbacks; opening a case focuses its dialog. */
 export function WorktreeRecoverySpecimen(): JSX.Element {
   const [selected, setSelected] = useState<DialogCase | null>(null);
   const close = (): void => setSelected(null);
@@ -504,6 +502,82 @@ export function ProjectDeletionRecoverySpecimen(): JSX.Element {
           }
           errorRecordingDisabled
           onConfirm={close}
+          onCancel={close}
+        />
+      ) : null}
+    </SpecimenPanel>
+  );
+}
+
+type RepositoriesCase = Pick<
+  ComponentProps<typeof ProjectRepositoriesDeletionDialog>,
+  'review'
+> & {
+  readonly label: string;
+  readonly projectName?: string;
+  readonly busy?: boolean;
+  readonly errorMessage?: string;
+};
+const twoRepositories: RepositoriesCase['review'] = {
+  repositories: [{ path: 'code/api' }, { path: 'code/website' }],
+  search: 'complete',
+};
+const repositoriesCases: readonly RepositoriesCase[] = [
+  { label: 'checking', review: null },
+  {
+    label: 'one repository',
+    review: { repositories: [{ path: '.' }], search: 'complete' },
+  },
+  { label: 'two repositories', review: twoRepositories },
+  {
+    label: 'many repositories, unfinished check',
+    projectName: recoveryProjectName,
+    review: {
+      repositories: Array.from({ length: 24 }, (_, index) => ({
+        path: `clients/a-folder-with-a-long-name/repository-${index + 1}`,
+      })),
+      search: 'limit',
+    },
+  },
+  {
+    label: 'nothing found, unfinished check',
+    review: { repositories: [], search: 'unreadable' },
+  },
+  { label: 'deleting', review: twoRepositories, busy: true },
+  {
+    label: 'list changed',
+    review: twoRepositories,
+    errorMessage:
+      'The repositories in this project changed. Review the list, then delete again.',
+  },
+  {
+    label: 'check failed',
+    review: null,
+    errorMessage:
+      "Couldn't check this project for Git repositories. Nothing was deleted.",
+  },
+];
+export function ProjectRepositoriesDeletionSpecimen(): JSX.Element {
+  const [selected, setSelected] = useState<RepositoriesCase | null>(null);
+  const close = (): void => setSelected(null);
+  return (
+    <SpecimenPanel title="Project deletion: repositories in the project's folder">
+      {repositoriesCases.map((state) => (
+        <SpecimenCell key={state.label} label={state.label}>
+          <Button size="compact" onClick={() => setSelected(state)}>
+            Open {state.label}
+          </Button>
+        </SpecimenCell>
+      ))}
+      {selected ? (
+        <ProjectRepositoriesDeletionDialog
+          projectName={selected.projectName ?? 'Project'}
+          review={selected.review}
+          busy={selected.busy === true}
+          errorMessage={selected.errorMessage ?? null}
+          errorRecordingDisabled
+          onConfirm={close}
+          onRetryCheck={close}
           onCancel={close}
         />
       ) : null}

@@ -30,12 +30,6 @@ function isType(value: string): value is TriggerInputType {
   return TRIGGER_INPUT_TYPES.some((type) => type.value === value);
 }
 
-/**
- * A trigger entry's inputs as rows (CAN-7836 phase 07, Asks for): one block
- * per input, with its name, type, description and the settings its type
- * takes. Each change hands every row back; `problems` says why a row can't
- * be written yet.
- */
 export function TriggerInputRows({
   rows,
   problems,
@@ -49,7 +43,6 @@ export function TriggerInputRows({
   readonly onRowsChange: (rows: readonly TriggerInputRow[]) => void;
   readonly readonly: boolean;
   readonly testId: string;
-  /** Reads a `model` input's choices and default as the workflow does. */
   readonly resolveModel?: ModelChoiceResolver;
 }): JSX.Element {
   const change = (index: number, patch: Partial<TriggerInputRow>): void =>
@@ -66,7 +59,6 @@ export function TriggerInputRows({
           .filter((line) => line !== '');
         return (
           <div
-            // Rows have no identity but their place.
             key={name}
             className="flex flex-col gap-3"
             data-testid={`${testId}-row`}
@@ -101,7 +93,6 @@ export function TriggerInputRows({
                       options={TRIGGER_INPUT_TYPES}
                       onValueChange={(next): void => {
                         if (!isType(next) || next === row.type) return;
-                        // A default of another type doesn't carry over.
                         change(index, {
                           type: next,
                           typed: true,
@@ -207,9 +198,6 @@ export function TriggerInputRows({
                             : NO_DEFAULT
                     }
                     disabled={readonly}
-                    // Choices are authored: replay blocks their labels, and
-                    // they're chosen by their place (option values are
-                    // recorded).
                     blockLabelsInReplay={row.type === 'choice'}
                     options={[
                       { value: NO_DEFAULT, label: 'No default' },

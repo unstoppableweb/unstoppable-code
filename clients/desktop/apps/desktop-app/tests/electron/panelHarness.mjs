@@ -1,22 +1,3 @@
-// Panel-grid test harness (Phase 3 panel cutover).
-//
-// The worktree content area is a VS Code-style panel grid: `worktree-part`
-// hosts `panel-grid-root`, whose default layout is two groups with stable
-// group ids — `group-chat` (the worktree's chat tabs as per-tab bound
-// panels) and `group-terminal` (panel `panel-terminal`, kind `terminal`)
-// split below the chat. Activity is the card in the chat, not a panel.
-// Chat/file panels are instance-bound with
-// DERIVED panel ids (`panel-chat-<chatTabId>` / `panel-file-<fileTabId>`);
-// this harness seeds one chat tab with a fixed id so the default chat panel
-// id is deterministic (`DEFAULT_PANEL_IDS.chat`). Group roots carry
-// `data-testid="panel-group-<groupId>"`; each mounted panel's content frame
-// carries `data-testid="panel-content-<kind>"`.
-//
-// E2E builds install `window.__canopyPanelTestApi` whenever a worktree is
-// selected on the main page. Every op dispatches through the same panel layout
-// store the real chrome buttons and DnD use. The helpers here are thin wrappers
-// over that API plus the common seed-and-select launch flow.
-
 import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import os from 'node:os';
@@ -32,17 +13,13 @@ import { seedDemoWorkspaces } from './demoWorkspaces.mjs';
 import { seedWorktreeChat } from './seeders/seedWorktreeChat.mjs';
 import { closeCanopy, getMainWindow, launchCanopy } from './launchCanopy.mjs';
 
-/** Stable ids of the default per-worktree layout (default-layout.ts). */
 export const DEFAULT_GROUP_IDS = {
   chat: 'group-chat',
   terminal: 'group-terminal',
 };
 
-/** Chat tab id seeded by {@link seedPanelWorktree} — fixed so the bound
- * chat panel id (`panel-chat-<tabId>`) is deterministic. */
 export const SEEDED_CHAT_TAB_ID = 'seed-chat';
 
-/** Stable/derived panel ids of the default per-worktree layout. */
 export const DEFAULT_PANEL_IDS = {
   chat: `panel-chat-${SEEDED_CHAT_TAB_ID}`,
   terminal: 'panel-terminal',
@@ -155,9 +132,6 @@ function recordDefaultFixtureCatalog(record, phase, capture) {
     recordedFileCount: 0,
     truncated: false,
   };
-  // Each phase gets its own budget so a large prelaunch catalog cannot erase
-  // failure-time evidence. Reserve envelope/summary space and leave the real
-  // recorder's remaining capacity available to page and cleanup boundaries.
   const lineBytes = (stage, details) =>
     Buffer.byteLength(JSON.stringify({ stage, ...details })) + 256;
   const rows = [];
@@ -259,20 +233,6 @@ function captureDefaultPanelSetupEvidence(context, boundary, workspaceIds) {
   });
 }
 
-/**
- * Launches the app with a seeded demo workspace plus one fixed-id chat tab
- * (`SEEDED_CHAT_TAB_ID`, so the default chat panel id is deterministic),
- * opens the main page, selects the worktree, and waits for the panel grid
- * (and the panel test API) to be ready. Returns
- * `{ electronApp, userDataDir, window, app, demoSeed }`; the caller still
- * owns teardown via `closeCanopy(electronApp, userDataDir)`.
- *
- * Options: `apps` (demo app ids, default `['ts-pnpm-vite']`), `branch`
- * (worktree row to select, default `demo-main`),
- * `onSelectWorktreeFailure` (optional best-effort diagnostic callback), plus
- * any extra `launchCanopy` options. Callers passing their own `userDataDir`
- * (two-phase seeding) own their own demo/chat seeding.
- */
 export async function seedPanelWorktree(options = {}) {
   const {
     apps = ['ts-pnpm-vite'],
@@ -296,8 +256,6 @@ export async function seedPanelWorktree(options = {}) {
 
   let launched;
   if (launchOptions.userDataDir === undefined) {
-    // Two-phase seed: demo workspaces + one fixed-id chat tab BEFORE launch,
-    // so the default layout binds `panel-chat-<SEEDED_CHAT_TAB_ID>`.
     const userDataDir = mkdtempSync(path.join(os.tmpdir(), 'canopy-panels-'));
     const demoSeed = seedDemoWorkspaces({ userDataDir, apps });
     seedWorktreeChat({
@@ -332,9 +290,7 @@ export async function seedPanelWorktree(options = {}) {
         userDataDir,
         workspaceIds,
       });
-    } catch {
-      /* Fixture observation only. */
-    }
+    } catch {}
     launched = {
       ...(await launchCanopy({
         userDataDir,
@@ -386,10 +342,6 @@ export async function seedPanelWorktree(options = {}) {
       .toBe(true);
 
     if (launchOptions.userDataDir === undefined) {
-      // The seeded chat tab's bound panel may materialize asynchronously (the
-      // ensure-layout path can run before chat hydration seeds it, in which
-      // case the sync bridge adds it on its next sweep) — wait until it exists
-      // so specs can assert the settled default layout.
       await expect
         .poll(
           async () => {
@@ -414,9 +366,7 @@ export async function seedPanelWorktree(options = {}) {
     if (onSetupFailure) {
       try {
         await onSetupFailure(context);
-      } catch {
-        /* The original setup failure remains authoritative. */
-      }
+      } catch {}
     } else if (ownsFreshSetup) {
       const workspaceIds = apps.map((id) => `demo-${id}`);
       await reportOwnedSetupFailure(context, error, {
@@ -439,14 +389,6 @@ export async function seedPanelWorktree(options = {}) {
   }
 }
 
-/**
- * The VISIBLE chat panel content frame. Every open chat tab keeps its
- * `panel-content-chat` frame mounted (hidden-tab no-remount contract), so a
- * bare `getByTestId('panel-content-chat')` violates strict mode as soon as a
- * worktree has more than one chat tab; scope to the one actually shown.
- * Optionally pass `chatTabId` to address a specific bound panel
- * (`panel-chat-<chatTabId>`) instead of visibility.
- */
 export function chatPanelLocator(page, chatTabId = null) {
   if (chatTabId !== null) {
     return page.locator(
@@ -456,51 +398,12 @@ export function chatPanelLocator(page, chatTabId = null) {
   return page.locator('[data-testid="panel-content-chat"]:visible');
 }
 
-/**
- * Reads the serialized layout of the visible worktree's grid, or `null` when
- * the test API is not installed (no worktree selected / non-E2E build).
- * Shape: `{ root, width, height, activeGroupId }` where `root` is a
- * leaf/branch tree (`SerializedPanelLayout`, doc-09 projection).
- */
 export function getLayout(page) {
   return page.evaluate(
     () => window.__canopyPanelTestApi?.getSerializedLayout() ?? null,
   );
 }
 
-/**
- * Waits for the selected worktree's panel test seam and required groups to
- * expose one coherent serialized layout. Use this before reading geometry or
- * mutating layout immediately after navigation/reload.
- */
-export async function waitForPanelLayout(
-  page,
-  { requiredGroupIds = [], timeout = 15_000 } = {},
-) {
-  let settledLayout = null;
-  await expect
-    .poll(
-      async () => {
-        const layout = await getLayout(page);
-        const groupIds = new Set(
-          layout ? collectLeaves(layout.root).map((leaf) => leaf.groupId) : [],
-        );
-        if (
-          layout &&
-          requiredGroupIds.every((groupId) => groupIds.has(groupId))
-        ) {
-          settledLayout = layout;
-          return true;
-        }
-        return false;
-      },
-      { timeout },
-    )
-    .toBe(true);
-  return settledLayout;
-}
-
-/** Flattens a serialized node tree into its leaves, in document order. */
 export function collectLeaves(node) {
   if (!node) {
     return [];
@@ -511,23 +414,17 @@ export function collectLeaves(node) {
   return node.children.flatMap((child) => collectLeaves(child));
 }
 
-/** Counts the leaf groups of the visible worktree's grid. */
 export async function countLeaves(page) {
   const layout = await getLayout(page);
   return layout ? collectLeaves(layout.root).length : 0;
 }
 
-/** The active (focused) group id, or `null`. */
 export function getActiveGroupId(page) {
   return page.evaluate(
     () => window.__canopyPanelTestApi?.getActiveGroupId() ?? null,
   );
 }
 
-/**
- * Splits `groupId` in `direction` ('up' | 'down' | 'left' | 'right') via the
- * test API and returns the new group's id.
- */
 export function splitViaApi(page, groupId, direction) {
   return page.evaluate(
     ([id, dir]) => {
@@ -541,10 +438,6 @@ export function splitViaApi(page, groupId, direction) {
   );
 }
 
-/**
- * Moves `panelId` onto `targetGroupId` at `edge`
- * ('top' | 'bottom' | 'left' | 'right' | 'center') via the test API.
- */
 export function movePanelViaApi(page, panelId, targetGroupId, edge) {
   return page.evaluate(
     ([id, target, dropEdge]) => {
@@ -558,60 +451,20 @@ export function movePanelViaApi(page, panelId, targetGroupId, edge) {
   );
 }
 
-/**
- * Creates a real browser through the preload API and places that exact browser
- * in the visible worktree through the E2E panel-placement bridge. Optionally
- * moves it to an explicit group and edge using the same layout operation as
- * DnD.
- */
-export async function seedVisibleBrowserPanel(
-  page,
-  request,
-  {
-    originChatTabId = SEEDED_CHAT_TAB_ID,
-    moveToGroupId,
-    moveEdge = 'center',
-  } = {},
-) {
-  const { browser, placed } = await page.evaluate(
-    async ({ createRequest, chatTabId }) => {
-      const api = window.__canopyPanelTestApi;
-      if (!api) {
-        throw new Error('__canopyPanelTestApi is not installed');
-      }
-      const browser = await api.createBrowser(createRequest);
-      const placed = await api.requestBrowserPanel(browser.id, chatTabId);
-      return { browser, placed };
-    },
-    { createRequest: request, chatTabId: originChatTabId },
-  );
-  const panelId = `panel-browser-${browser.id}`;
-  if (!placed) {
-    throw new Error(`Failed to place browser panel ${panelId}`);
-  }
-  if (moveToGroupId) {
-    await movePanelViaApi(page, panelId, moveToGroupId, moveEdge);
-  }
-  return { browser, panelId };
-}
-
-/** Reveals the default terminal through a user gesture and awaits its spawn. */
 export async function spawnPanelTerminal(window, { timeout = 20_000 } = {}) {
-  const expand = window.locator(
-    `[data-testid="panel-group-expand-${DEFAULT_GROUP_IDS.terminal}"]:visible, ` +
-      `[data-testid="panel-branch-expand-${DEFAULT_GROUP_IDS.terminal}"]:visible`,
-  );
-  if ((await expand.count()) > 0) {
-    await expand.first().click();
-  } else {
-    await window.getByTestId(`panel-tab-${DEFAULT_PANEL_IDS.terminal}`).click();
-  }
+  await window
+    .locator(
+      '[data-testid="workspace-layout-terminal-toggle"][aria-pressed="false"]:visible, ' +
+        `[data-testid="panel-group-expand-${DEFAULT_GROUP_IDS.terminal}"]:visible, ` +
+        `[data-testid="panel-branch-expand-${DEFAULT_GROUP_IDS.terminal}"]:visible, ` +
+        `[data-testid="panel-tab-${DEFAULT_PANEL_IDS.terminal}"]:visible`,
+    )
+    .first()
+    .click();
 
   const surface = window.getByTestId('terminal-panel-surface');
   await expect(surface).toBeVisible();
   const pane = window.getByTestId('terminal-pane');
-  // Reveal already requests a spawn. A disabled Start button is its pending
-  // state, not another action; retrying Start can also hide a real failure.
   await expect(pane).toBeVisible({ timeout });
   return pane;
 }

@@ -1,20 +1,10 @@
 import type { ArchivedGitStagedDescriptor } from '../lib/archived-container-git';
 
-/**
- * The staged Git quarantine of an archive of this worktree incarnation, read
- * from the container the archive staged it in: one started before the UUID
- * switch staged it under the row's old name. As the archive does, an
- * unfinished destructive journal of this incarnation names the container;
- * otherwise `archivedContainerIdOfWorktree` looks it up. `'unresolved'` when
- * the journal cannot be read, where the archive refuses too: the caller keeps
- * the task fenced.
- */
 export async function readWorktreeStagedGitQuarantine(
   projectId: string,
   worktreeId: string,
   ownerCreatedAt: string,
 ): Promise<ArchivedGitStagedDescriptor | null | 'unresolved'> {
-  // Deferred: only retirement recovery needs the Git/archive modules.
   const [
     { readArchivedGitStagedDescriptor },
     { archivedContainerIdOfWorktree },

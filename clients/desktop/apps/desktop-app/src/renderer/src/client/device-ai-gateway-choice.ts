@@ -10,10 +10,6 @@ async function settle<T>(
   return response.value;
 }
 
-/**
- * The sign-in choice between the account's AI gateway and the one set up on
- * this computer while signed out, which main keeps until the user decides.
- */
 export const desktopDeviceAiGatewayChoice: DeviceAiGatewayChoicePort = {
   read: () => settle(window.api.localModelGateway.readMigrationChoice()),
   choose: async (decision, accountRevision) => {

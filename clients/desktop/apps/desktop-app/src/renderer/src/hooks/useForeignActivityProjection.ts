@@ -15,9 +15,8 @@ export function useForeignActivityProjection(
     let active = true;
     const accept = (next: ForeignActivityProjection): void => {
       if (active)
-        setProjection(
-          (previous): ForeignActivityProjection =>
-            next.sequence > previous.sequence ? next : previous,
+        setProjection((previous): ForeignActivityProjection =>
+          next.sequence > previous.sequence ? next : previous,
         );
     };
     const unsubscribe = window.api.foreignActivity.onChanged(accept);

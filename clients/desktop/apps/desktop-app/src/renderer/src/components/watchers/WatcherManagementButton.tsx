@@ -1,18 +1,3 @@
-// Compact eye-tracking icon button used by pipeline cards, the pipeline
-// details modal, and chat panels. The button is intentionally driven by a
-// prop-supplied watcher list so the caller controls filtering and the
-// component stays stateless apart from local tooltip/modal toggles.
-//
-// The button:
-//  - renders nothing when `watchers.length === 0` (so unwatched surfaces
-//    don't reserve dead space),
-//  - shows a count badge when the surface has more than one matching
-//    watcher,
-//  - opens a hover/focus preview (the shared `HoverCard`) listing up
-//    to five rows so the user can decide whether to click in,
-//  - opens the shared `WatcherManagementModal` on click, which handles all
-//    jump and delete interactions.
-
 import { Button } from '@canopy/ui-shared/primitives/Button';
 import { useCallback, useEffect, useMemo, useState, type JSX } from 'react';
 import { useShallow } from 'zustand/react/shallow';
@@ -22,6 +7,8 @@ import {
   DrawerWatcherControl,
   HoverCard,
 } from '@canopy/ui-shared';
+import { useBotIdentityDirectory } from '@canopy/ui-shared/components';
+import { POSTHOG_REPLAY_MASK_CLASS } from '@canopy/desktop-instrumentation/posthog-replay-privacy';
 import { AppAdvisorWatcherIcon, WatcherEyeIcon } from '@canopy/ui-shared/icons';
 import { useChatSidebarStore } from '@/stores/chatSidebarStore';
 import {
@@ -38,44 +25,22 @@ import { formatRelativeTime } from '@/lib/format';
 import { WatcherManagementModal } from './WatcherManagementModal';
 
 export interface WatcherManagementButtonProps {
-  /** Pre-filtered watcher list this button manages. */
   watchers: AppAdvisorWatcherSummary[];
-  /** Title rendered in the management modal header. */
   modalTitle: string;
-  /** Body text rendered in the modal when no watchers remain. */
   modalEmptyMessage: string;
-  /** Accessible label for the icon button. */
   ariaLabel: string;
-  /** Optional visible label for the drawer action. */
   actionLabel?: string;
-  /** `data-testid` for the button. */
   dataTestId: string;
-  /** Icon used in the button. Defaults to the target-side eye tracking icon. */
   icon?: 'eye' | 'bigtop';
-  /** Upper tooltip title. Defaults to the target-side copy. */
   tooltipTitle?: string;
-  /** Extra classes appended to the button container (optional). */
   className?: string;
-  /**
-   * `composer-chip` draws the chat composer's capsule chip beside +, the
-   * Plan chip's shape: the glyph alone in a circle for one watcher, the
-   * glyph and the count past one. `icon` (the default) is the compact icon
-   * button other surfaces use.
-   */
   appearance?: 'icon' | 'composer-chip' | 'drawer';
-  /**
-   * Optional override for the jump-to-chat handler. Forwarded to the modal.
-   * Useful for the Automations Watchers tab which wants a different
-   * close/navigation flow than the default management button.
-   */
   onJumpToChat?: (
     watcher: AppAdvisorWatcherSummary,
   ) => { ok: true } | { ok: false; error: string };
 }
 
 const MAX_TOOLTIP_ROWS = 5;
-// One grouped GitHub watcher is a single tooltip row; inside that row we sample
-// at most three of its watched runs before collapsing the rest into `+N more`.
 const MAX_TOOLTIP_SAMPLE_RUNS = 3;
 
 export function WatcherManagementButton({
@@ -105,10 +70,11 @@ export function WatcherManagementButton({
       ),
     ),
   );
+  const botDirectory = useBotIdentityDirectory();
+  const botName = (botId: string): string | undefined =>
+    botDirectory?.get(botId)?.name;
   const overflowCount = Math.max(0, watchers.length - MAX_TOOLTIP_ROWS);
 
-  // When the underlying list goes empty (e.g. the last watcher was deleted
-  // while the modal was open) close the modal so the caller can unmount us.
   useEffect(() => {
     if (watchers.length === 0) {
       setTooltipOpen(false);
@@ -153,7 +119,7 @@ export function WatcherManagementButton({
               name: watcher.label || target.title,
               details: [
                 triggerTitle(watcher.trigger),
-                `Subscribed chat: ${watcherDestinationDisplay(watcher.destination, liveDestinationTitles[index])}`,
+                `Subscribed chat: ${watcherDestinationDisplay(watcher.destination, liveDestinationTitles[index], botName)}`,
                 ...(owner
                   ? [
                       `Delegate: ${owner.name}${owner.detail ? ` · ${owner.detail}` : ''}`,
@@ -209,10 +175,13 @@ export function WatcherManagementButton({
                 data-testid={`${dataTestId}-destination-${watcher.id}`}
               >
                 Subscribed chat:{' '}
-                {watcherDestinationDisplay(
-                  watcher.destination,
-                  liveDestinationTitles[index],
-                )}
+                <span className={POSTHOG_REPLAY_MASK_CLASS}>
+                  {watcherDestinationDisplay(
+                    watcher.destination,
+                    liveDestinationTitles[index],
+                    botName,
+                  )}
+                </span>
               </span>
               {owner && (
                 <span
@@ -271,8 +240,6 @@ export function WatcherManagementButton({
         content={preview}
       >
         {appearance === 'composer-chip' ? (
-          // The wrapper carries the hover preview and stops the click from
-          // reaching the composer, which would refocus its editor.
           <span
             className="inline-flex shrink-0"
             onClick={(event): void => event.stopPropagation()}
@@ -315,10 +282,6 @@ export function WatcherManagementButton({
               aria-label={ariaLabel}
               data-testid={dataTestId}
               onClick={(event): void => {
-                // Pipeline rows and chat panels treat the surrounding click area as
-                // their own selection target — stop propagation so opening the
-                // watcher modal does not also open the pipeline detail modal /
-                // refocus the chat composer.
                 event.stopPropagation();
                 openModal();
               }}

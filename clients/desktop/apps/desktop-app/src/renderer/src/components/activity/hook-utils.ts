@@ -54,12 +54,6 @@ export function hasActivePrForHookEntry(
   );
 }
 
-/**
- * Whether a PR event in one repository would run a hook for `triggerName`:
- * a hook is configured at the repository's scope and is not paused in this
- * worktree. Mirrors the main process, which fires a repository's PR hooks
- * from the project, the workspace root, or that workspace repository.
- */
 export function isPrHookActiveForRepo(args: {
   entries: readonly HookEntry[];
   pausedHookKeys: readonly string[];
@@ -198,11 +192,6 @@ export function buildHookEntries(
     return entries;
   }
 
-  // Multi-repo: workspace root hooks only exist when the workspace root is a
-  // real tracked repo. Some older source-backed workspaces may be missing
-  // sourceRepoPath locally, but their selected worktree still resolves root
-  // hooks from canopy.json correctly, so use the worktree-resolved hooks as a
-  // fallback signal.
   const wsRootHooks = getDisplayHooks(
     project.effectiveHooks,
     wtOverrides?.effectiveHooks,
@@ -226,7 +215,6 @@ export function buildHookEntries(
     }
   }
 
-  // Multi-repo: per-repo hooks
   for (const repo of project.repos) {
     const repoHooks = getDisplayHooks(
       repo.effectiveHooks,
@@ -254,53 +242,4 @@ export function buildHookEntries(
   }
 
   return entries;
-}
-
-export function countConfiguredHooks(
-  projects: SidebarItem[],
-  projectId: string | null,
-  worktreeId: string | null,
-  appliedProjectWorktreeHooks: AppliedProjectWorktreeHooks,
-): number {
-  if (!projectId) return 0;
-  const project = projects.find((p) => p.id === projectId);
-  if (!project) return 0;
-  if (project.type === 'cowork') return 0;
-  const wtOverrides = worktreeId
-    ? project.worktreeEffective?.[worktreeId]
-    : undefined;
-
-  if (project.type === 'single-repo') {
-    if (!worktreeId) return 0;
-    const effectiveHooks = getDisplayHooks(
-      getSingleRepoWorktreeEffectiveHooks(
-        project,
-        worktreeId,
-        appliedProjectWorktreeHooks,
-      ),
-      wtOverrides?.effectiveHooks,
-      project.hooks,
-    );
-    return listRunnableHooks(effectiveHooks).length;
-  }
-
-  let count = hasWorkspaceRootHooks(project, wtOverrides)
-    ? listRunnableHooks(
-        getDisplayHooks(
-          project.effectiveHooks,
-          wtOverrides?.effectiveHooks,
-          project.hooks,
-        ),
-      ).length
-    : 0;
-  for (const repo of project.repos) {
-    count += listRunnableHooks(
-      getDisplayHooks(
-        repo.effectiveHooks,
-        wtOverrides?.repos?.[repo.id]?.effectiveHooks,
-        repo.hooks,
-      ),
-    ).length;
-  }
-  return count;
 }

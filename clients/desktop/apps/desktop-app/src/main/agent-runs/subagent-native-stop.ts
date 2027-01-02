@@ -1,6 +1,5 @@
 import type { SubagentNativeStopTarget } from '@canopy/core-runtime/node/agent/turns';
 
-/** Thrown when the broker refuses to stop a delegated run. */
 export class SubagentNativeStopRefusedError extends Error {
   constructor() {
     super('The delegated run could not be stopped.');
@@ -8,7 +7,6 @@ export class SubagentNativeStopRefusedError extends Error {
   }
 }
 
-/** Stop the delegated run behind a cancelled core.agent.subagent.run through the broker's user stop (CAN-4112). */
 export async function stopSubagentNatively(
   target: SubagentNativeStopTarget,
 ): Promise<void> {

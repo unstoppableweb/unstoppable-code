@@ -102,7 +102,6 @@ export function useUpdateState(): UseUpdateStateResult {
       .getState()
       .then((currentState) => {
         if (disposed.current || revision !== eventRevision.current) return;
-        // A completed rollback read also supersedes any older hydration.
         snapshotRevision.current++;
         stateRef.current = currentState;
         setState(currentState);
@@ -124,8 +123,6 @@ export function useUpdateState(): UseUpdateStateResult {
     setAppVersion(nextVersion);
     setDependencyVersions(nextDepVersions);
     if (snapshot === snapshotRevision.current) {
-      // Pending events carry no phase/info: layer the latest one over the
-      // snapshot rather than discarding the only authoritative hydration.
       const pending = pendingEvent.current;
       const buffered = pending && pending.revision > revision ? pending : null;
       const hydratedState = buffered
@@ -160,8 +157,6 @@ export function useUpdateState(): UseUpdateStateResult {
       const nextState = applyUpdateEvent(previousState, event);
       stateRef.current = nextState;
       setState(nextState);
-      // A package rollback cancels the relaunch through this existing event.
-      // Read the authoritative idle state without pretending a feed check ran.
       if (
         event.type === 'install-pending' &&
         !event.pending &&

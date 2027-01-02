@@ -18,13 +18,6 @@ import {
 import { unwrapDataKey } from './vault-keys';
 import { zeroBytes } from './zero-bytes';
 
-/*
- * Q4 (plan r4): the vault status comes from one prompt-free read of its key
- * slot plus an unwrap of the data key. A `status()` observation only refines
- * lock evidence and the unavailable reason; a bare `unknown` never sets one.
- */
-
-/** One per-vault slot; V1 never replaces or deletes it. */
 export function vaultKeySlot(vaultId: string): PlatformKeySlot {
   if (typeof vaultId !== 'string' || !VAULT_ID_PATTERN.test(vaultId))
     throw new TypeError('Invalid vault ID.');
@@ -33,17 +26,13 @@ export function vaultKeySlot(vaultId: string): PlatformKeySlot {
 
 export type VaultKeySlotObservation =
   | { readonly kind: 'not_probed' }
-  /** The slot was present and its KEK unwrapped the data key. */
   | { readonly kind: 'unwrapped' }
   | { readonly kind: 'absent' }
-  /** Step `slot` when the platform reports it; otherwise the unwrap failure. */
   | VaultIntegrityFailure
   | PlatformKeySlotBlocked
-  /** The read rejected, was aborted or timed out. */
   | { readonly kind: 'rejected' };
 
 export type VaultKeySlotRead =
-  /** The caller owns `dataKey`: it derives the subkeys, then zeroes it. */
   | {
       readonly observation: { readonly kind: 'unwrapped' };
       readonly dataKey: Uint8Array;
@@ -56,11 +45,6 @@ export type VaultKeySlotRead =
       readonly dataKey: null;
     };
 
-/**
- * Reduces one resolved slot read to mapper input, unwrapping the header with
- * a present KEK and zeroing the slot material. A corrupt slot and every
- * unwrap failure leave as the same integrity failure.
- */
 export function observeVaultKeySlotRead(
   read: PlatformKeySlotReadResult,
   wrapped: VaultSealedBox,
@@ -84,7 +68,6 @@ export function observeVaultKeySlotRead(
   }
 }
 
-// Mirrors the wire `VaultProtectionStatus`, kept local while D0 amends contracts.
 export type VaultKeySlotProtection =
   | {
       readonly state: 'unknown' | 'available' | 'denied' | 'key_missing';
@@ -109,14 +92,12 @@ export type VaultKeySlotEntryBlock =
 
 export interface VaultKeySlotOutcome {
   readonly protection: VaultKeySlotProtection;
-  /** Null: the data key is held, so normal entry precedence applies. */
   readonly entryBlock: VaultKeySlotEntryBlock | null;
 }
 
 export interface VaultKeySlotOutcomeInput {
   readonly backend: PlatformSecretProtectionBackend;
   readonly observation: VaultKeySlotObservation;
-  /** Null when no `status()` result is at hand. */
   readonly status: PlatformSecretProtectionState | null;
 }
 
@@ -147,7 +128,6 @@ export function mapVaultKeySlotOutcome(
       };
     case 'unwrapped':
       return { protection: { state: 'available', backend }, entryBlock: null };
-    // Absent, and every integrity step alike; `step` only explains the cause.
     case 'absent':
     case 'corrupt':
       return keyMissing;
@@ -156,8 +136,6 @@ export function mapVaultKeySlotOutcome(
     case 'blocked':
       switch (observation.reason) {
         case 'locked':
-          // A locked `status()` keeps its own evidence; anything else means
-          // only the failed read implied the lock.
           return locked(
             status?.state === 'locked' ? status.evidence : 'inferred',
           );

@@ -1,10 +1,150 @@
-import type { ChatMessage, ChatTab, QueuedChatMessage } from './types';
+import { getAppErrorDefinition } from '@canopy/protocol/app-errors';
+import { DELIVERY_UNKNOWN_SUFFIX } from '@canopy/desktop-shared/lib/turn-utils';
+import type { ChatRuntimeState } from '@canopy/desktop-shared/types';
+import type {
+  ChatMessage,
+  ChatTab,
+  LocalSubmission,
+  QueuedChatMessage,
+  SendMessageDispatchOptions,
+} from './types';
 
-/** Keep pending user echoes across a metadata refresh or a stale history page. */
+const copyOf = (code: Parameters<typeof getAppErrorDefinition>[0]): string => {
+  const { title, description } = getAppErrorDefinition(code).copy;
+  return [title, description].join(' ');
+};
+export const LOCAL_DELIVERY_UNKNOWN = copyOf(
+  'external.chat_message_delivery_unknown',
+);
+export const TURN_NOT_STARTED = copyOf('external.service_unavailable');
+
+export function clearAcceptedQueuedComposerAttachments(
+  tab: ChatTab,
+  submittedAttachments: NonNullable<ChatTab['pendingAttachments']>,
+  submittedRevertAttachmentPath: string | undefined,
+): ChatTab {
+  const submittedAttachmentInstances = new Set(submittedAttachments);
+  const currentAttachments = tab.pendingAttachments ?? [];
+  const remainingAttachments = currentAttachments.filter(
+    (attachment) => !submittedAttachmentInstances.has(attachment),
+  );
+  const attachmentsChanged =
+    remainingAttachments.length !== currentAttachments.length;
+  const revertAttachmentChanged =
+    submittedRevertAttachmentPath !== undefined &&
+    tab.pendingRevertAttachmentPath === submittedRevertAttachmentPath;
+
+  if (!attachmentsChanged && !revertAttachmentChanged) {
+    return tab;
+  }
+
+  const next = { ...tab };
+  if (attachmentsChanged) {
+    next.pendingAttachments =
+      remainingAttachments.length > 0 ? remainingAttachments : undefined;
+  }
+  if (revertAttachmentChanged) {
+    delete next.pendingRevertAttachmentPath;
+  }
+  return next;
+}
+
+type PendingRows = Pick<
+  ChatTab,
+  'pendingUserMessages' | 'pendingQueueMessages' | 'provisionalFirstSend'
+>;
+
+export function retainUnconfirmedSend(tab: ChatTab, id: string): ChatTab {
+  const local =
+    tab.pendingUserMessages?.find((row) => row.id === id)?.localSend ??
+    tab.pendingQueueMessages?.find((row) => row.userMessageId === id)
+      ?.localSend;
+  if (!local) return tab;
+  const { pendingAttachments, revertAttachmentPath, ...ownership } = local;
+  if (pendingAttachments)
+    tab = clearAcceptedQueuedComposerAttachments(
+      tab,
+      pendingAttachments,
+      revertAttachmentPath,
+    );
+  const retained: LocalSubmission = { ...ownership, unconfirmed: true };
+  const first = tab.provisionalFirstSend;
+  const next: ChatTab = {
+    ...endLocalTurn(tab, id, local),
+    ...(first?.userMessageId === id
+      ? { provisionalFirstSend: { ...first, phase: 'unconfirmed' } }
+      : {}),
+    pendingUserMessages: tab.pendingUserMessages?.map((row) =>
+      row.id === id ? { ...row, localSend: retained } : row,
+    ),
+    pendingQueueMessages: tab.pendingQueueMessages?.map((row) =>
+      row.userMessageId === id
+        ? {
+            ...row,
+            localSend: retained,
+            hidden: undefined,
+            message: { ...row.message, reason: LOCAL_DELIVERY_UNKNOWN },
+          }
+        : row,
+    ),
+  };
+  return next;
+}
+
+export function isSameChat(
+  earlier: Pick<ChatTab, 'createdAt' | 'datedHere'>,
+  later: Pick<ChatTab, 'createdAt'>,
+): boolean {
+  return earlier.createdAt === later.createdAt || earlier.datedHere === true;
+}
+
+function endLocalTurn(
+  tab: ChatTab,
+  id: string,
+  local?: LocalSubmission,
+): ChatTab {
+  const ownsTurn = tab.pendingTurn?.userMessageId === id;
+  const timer =
+    local?.timerId ?? (ownsTurn ? tab.pendingTurn?.timerMessage.id : undefined);
+  const ownsLease = tab.sendingLease?.userMessageId === id;
+  if (!ownsTurn && !ownsLease && !timer) return tab;
+  return {
+    ...tab,
+    ...(ownsTurn ? { pendingTurn: undefined } : {}),
+    ...(ownsLease ? { sendingLease: undefined } : {}),
+    ...(local?.optimisticStreaming && ownsTurn && tab.status === 'streaming'
+      ? { status: 'idle' }
+      : {}),
+    messages: timer
+      ? tab.messages.filter((row) => row.id !== timer)
+      : tab.messages,
+  };
+}
+
+export function retirePendingSubmission<T extends PendingRows>(
+  tab: T,
+  id: string,
+): T {
+  const users = tab.pendingUserMessages?.filter((row) => row.id !== id);
+  const queue = tab.pendingQueueMessages?.filter(
+    (row) => row.userMessageId !== id,
+  );
+  const first = tab.provisionalFirstSend;
+  return {
+    ...tab,
+    ...(first?.userMessageId === id && first.phase === 'unconfirmed'
+      ? { provisionalFirstSend: undefined }
+      : {}),
+    pendingUserMessages: users?.length ? users : undefined,
+    pendingQueueMessages: queue?.length ? queue : undefined,
+  };
+}
+
 export function preservePendingUserMessages<
   T extends {
     messages: ChatMessage[];
-    pendingUserMessages?: ChatMessage[];
+    provisionalFirstSend?: ChatTab['provisionalFirstSend'];
+    pendingUserMessages?: ChatTab['pendingUserMessages'];
     pendingTurn?: ChatTab['pendingTurn'];
     pendingQueueDispatch?: ChatTab['pendingQueueDispatch'];
     pendingQueueMessages?: ChatTab['pendingQueueMessages'];
@@ -20,60 +160,72 @@ export function preservePendingUserMessages<
   messages = tab.messages;
   if (!tab.pendingUserMessages?.length && !tab.pendingQueueMessages?.length)
     return { ...tab, messages };
-  const confirmed = new Set(authoritativeMessages.map((message) => message.id));
-  const pendingUserMessages = (tab.pendingUserMessages ?? []).filter(
-    (message) => !confirmed.has(message.id),
+  const confirmed = new Map(
+    authoritativeMessages.map((message) => [message.id, message]),
   );
+  for (const row of tab.pendingUserMessages ?? []) {
+    const saved = confirmed.get(row.id);
+    if (!saved) continue;
+    if (messages !== authoritativeMessages)
+      messages = messages.map((message) =>
+        message.id === saved.id ? saved : message,
+      );
+    tab = retirePendingSubmission(tab, row.id);
+  }
+  for (const row of tab.pendingQueueMessages ?? []) {
+    if (confirmed.has(row.userMessageId))
+      tab = retirePendingSubmission(tab, row.userMessageId);
+  }
   const visible = new Set(messages.map((message) => message.id));
-  const missing = pendingUserMessages.filter(
-    (message) => !visible.has(message.id),
-  );
+  const missing = (tab.pendingUserMessages ?? [])
+    .filter((message) => !visible.has(message.id))
+    .map((row) => {
+      if (!row.localSend?.timerId) return row;
+      const message = { ...row };
+      delete message.localSend;
+      return message;
+    });
   return {
     ...tab,
-    pendingUserMessages: pendingUserMessages.length
-      ? pendingUserMessages
-      : undefined,
-    pendingQueueMessages: tab.pendingQueueMessages?.filter(
-      (entry) => !confirmed.has(entry.userMessageId),
-    ),
     messages: missing.length ? [...messages, ...missing] : messages,
   };
 }
 
-/** Queue views expose host row ids rather than user-message ids. Match new
- * desktop rows one-to-one against the submitted payload, excluding every row
- * already present at submission. Identical consecutive sends remain distinct. */
-export function reconcilePendingQueueMessages(
-  pending: ChatTab['pendingQueueMessages'],
-  rows: QueuedChatMessage[],
-): ChatTab['pendingQueueMessages'] {
-  if (!pending?.length) return pending;
+function reconcilePendingQueueMessages(
+  tab: ChatTab,
+  rows: readonly QueuedChatMessage[],
+): ChatTab {
+  const pending = tab.pendingQueueMessages;
+  if (!pending?.length) return tab;
   const consumed = new Set<string>();
-  const remaining = pending.filter((entry) => {
+  for (const entry of pending) {
     const match = rows.find(
       (row) =>
         row.hostQueueEntryId !== undefined &&
-        row.origin === 'desktop' &&
         !consumed.has(row.hostQueueEntryId) &&
-        !entry.previousHostIds.includes(row.hostQueueEntryId) &&
-        row.text === entry.message.text &&
-        JSON.stringify(row.fileReferences ?? []) ===
-          JSON.stringify(entry.message.fileReferences ?? []) &&
-        JSON.stringify(row.attachmentPaths ?? []) ===
-          JSON.stringify(entry.message.attachmentPaths ?? []),
+        (row.supersedesUserMessageId !== undefined
+          ? row.supersedesUserMessageId === entry.userMessageId
+          : row.origin === 'desktop' &&
+            !entry.previousHostIds.includes(row.hostQueueEntryId) &&
+            row.text === entry.message.text &&
+            JSON.stringify(row.fileReferences ?? []) ===
+              JSON.stringify(entry.message.fileReferences ?? []) &&
+            JSON.stringify(row.attachmentPaths ?? []) ===
+              JSON.stringify(entry.message.attachmentPaths ?? [])),
     );
-    if (!match?.hostQueueEntryId) return true;
+    if (!match?.hostQueueEntryId) continue;
     consumed.add(match.hostQueueEntryId);
-    return false;
-  });
+    tab = retirePendingSubmission(tab, entry.userMessageId);
+  }
   return consumed.size === 0
-    ? pending
-    : remaining.length
-      ? remaining.map((entry) => ({
+    ? tab
+    : {
+        ...tab,
+        pendingQueueMessages: tab.pendingQueueMessages?.map((entry) => ({
           ...entry,
           previousHostIds: [...entry.previousHostIds, ...Array.from(consumed)],
-        }))
-      : undefined;
+        })),
+      };
 }
 
 const projectedQueues = new WeakMap<ChatTab, QueuedChatMessage[]>();
@@ -83,18 +235,20 @@ export function presentedQueueMessages(tab: ChatTab): QueuedChatMessage[] {
   if (cached) return cached;
   const result = [
     ...tab.queuedMessages,
-    ...(tab.pendingQueueMessages ?? []).map((entry) => entry.message),
+    ...tab.pendingQueueMessages.flatMap((entry) =>
+      entry.hidden ? [] : [entry.message],
+    ),
   ];
   projectedQueues.set(tab, result);
   return result;
 }
 
-/** A user echo is not proof that the timer arrived. Retire the bridge only
- * when this turn has a canonical timer, and remove its local timer atomically. */
 export function reconcilePendingTurn<
   T extends {
     messages: ChatMessage[];
     pendingTurn?: ChatTab['pendingTurn'];
+    turnSubmissions?: ChatTab['turnSubmissions'];
+    provisionalFirstSend?: ChatTab['provisionalFirstSend'];
   },
 >(tab: T): T {
   const pending = tab.pendingTurn;
@@ -106,16 +260,31 @@ export function reconcilePendingTurn<
   const following = tab.messages.slice(userIndex + 1);
   const nextUser = following.findIndex((message) => message.role === 'user');
   const turn = nextUser < 0 ? following : following.slice(0, nextUser);
-  if (
-    !turn.some(
-      (message) =>
-        message.id !== pending.timerMessage.id &&
-        message.blocks.some((block) => block.type === 'turn_timer'),
-    )
-  )
-    return tab;
+  const execution = turn.find(
+    (message) =>
+      message.id !== pending.timerMessage.id &&
+      message.blocks.some((block) => block.type === 'turn_timer'),
+  );
+  if (!execution) return tab;
+  const firstSend = tab.provisionalFirstSend;
+  const retryStart =
+    firstSend?.userMessageId === pending.userMessageId
+      ? firstSend.retryStartedAt
+      : undefined;
+  const startedAt =
+    retryStart ??
+    pending.timerMessage.blocks.find((block) => block.type === 'turn_timer')
+      ?.startedAt;
+  const turnSubmissions =
+    startedAt === undefined
+      ? tab.turnSubmissions
+      : new Map(tab.turnSubmissions).set(execution.id, {
+          userMessageId: pending.userMessageId,
+          startedAt,
+        });
   return {
     ...tab,
+    turnSubmissions,
     pendingTurn: undefined,
     messages: tab.messages.filter(
       (message) => message.id !== pending.timerMessage.id,
@@ -123,71 +292,198 @@ export function reconcilePendingTurn<
   };
 }
 
-/** A removed prompt never runs, so its bridge and live timer retire with it. */
 export function retireRemovedPendingTurn(
   tab: ChatTab,
   userMessageId: string,
 ): ChatTab {
-  const pending = tab.pendingTurn;
-  if (pending?.userMessageId !== userMessageId) return tab;
-  const users = tab.pendingUserMessages?.filter(
-    (message) => message.id !== userMessageId,
+  const user = tab.pendingUserMessages?.find((row) => row.id === userMessageId);
+  const queue = tab.pendingQueueMessages?.find(
+    (row) => row.userMessageId === userMessageId,
   );
-  return {
-    ...tab,
-    pendingTurn: undefined,
-    pendingUserMessages: users?.length ? users : undefined,
-    messages: tab.messages.filter(
-      (message) => message.id !== pending.timerMessage.id,
-    ),
-  };
+  const first = tab.provisionalFirstSend;
+  if (
+    !user &&
+    !queue &&
+    tab.pendingTurn?.userMessageId !== userMessageId &&
+    tab.sendingLease?.userMessageId !== userMessageId &&
+    first?.userMessageId !== userMessageId
+  )
+    return tab;
+  const local = user?.localSend ?? queue?.localSend;
+  const next = retirePendingSubmission(
+    endLocalTurn(tab, userMessageId, local),
+    userMessageId,
+  );
+  const title = first?.userMessageId === userMessageId ? first : local;
+  if (
+    title?.ownedTitle &&
+    title.priorTitle &&
+    !tab.customTitle &&
+    tab.title === title.ownedTitle.title &&
+    tab.automaticTitleState === title.ownedTitle.automaticTitleState
+  ) {
+    Object.assign(next, title.priorTitle);
+  }
+  if (first?.userMessageId === userMessageId) delete next.provisionalFirstSend;
+  if (user)
+    next.messages = next.messages.filter((row) => row.id !== userMessageId);
+  return next;
 }
 
-/**
- * A prompt this window showed as sent that its host queued behind another
- * turn instead: a queued row names it by the id it was sent under
- * (CAN-6689). It leaves the transcript, with its pending turn and sending
- * state, so the running turn's reply stays under that turn's own prompt, as a
- * reload shows it; the prompt comes back when its own turn starts. The head
- * of the queue while no turn runs is the turn starting now, which Core also
- * lists as queued: it stays, with its timer and Stop (CAN-6592), unless main
- * holds it for background work, so it isn't starting (CAN-8465). A prompt the
- * transcript already holds for good is never taken out.
- */
+export interface UnansweredSend {
+  readonly userMessageId: string;
+  readonly text: string;
+  readonly fileReferences?: QueuedChatMessage['fileReferences'];
+  readonly attachmentPaths?: QueuedChatMessage['attachmentPaths'];
+}
+
+export const isPersonalSend = (
+  options: SendMessageDispatchOptions | undefined,
+  inputMode: ChatMessage['inputMode'],
+): boolean =>
+  options?.watcherDeliveryId === undefined &&
+  options?.watcherFired === undefined &&
+  (options?.initiationSource ?? 'user') === 'user' &&
+  !options?.acceptedInputId &&
+  !options?.agentSent &&
+  (options?.assistantMode === undefined ||
+    (options.assistantMode === 'app-advisor' &&
+      (inputMode !== undefined || options.personalPrompt === true)));
+
+export function unansweredSends(
+  tab: Pick<
+    ChatTab,
+    | 'pendingUserMessages'
+    | 'pendingQueueMessages'
+    | 'provisionalFirstSend'
+    | 'queuedMessages'
+  >,
+  owner: number,
+): readonly UnansweredSend[] {
+  const first = tab.provisionalFirstSend;
+  const waitingId =
+    first?.phase === 'preparing' || first?.phase === 'failed'
+      ? first.userMessageId
+      : undefined;
+  return [
+    ...(tab.pendingUserMessages ?? []).flatMap((row) =>
+      !row.localSend?.textKeptByCaller &&
+      (row.localSend?.unconfirmed ||
+        row.localSend?.personal ||
+        row.id === waitingId)
+        ? [
+            {
+              userMessageId: row.id,
+              text: row.blocks
+                .flatMap((block) => (block.type === 'text' ? block.text : []))
+                .join('\n\n'),
+              fileReferences: row.blocks.flatMap((block) =>
+                block.type === 'file_references' ? block.references : [],
+              ),
+              attachmentPaths: row.attachmentPaths,
+            },
+          ]
+        : [],
+    ),
+    ...(tab.pendingQueueMessages ?? []).flatMap(
+      ({ userMessageId, message, localSend }) =>
+        localSend && !localSend.textKeptByCaller
+          ? [
+              {
+                userMessageId,
+                text: message.text,
+                fileReferences: message.fileReferences,
+                attachmentPaths: message.attachmentPaths,
+              },
+            ]
+          : [],
+    ),
+    ...tab.queuedMessages.flatMap(
+      ({
+        hostQueueEntryId,
+        dispatchOptions,
+        text,
+        fileReferences,
+        attachmentPaths,
+      }) =>
+        hostQueueEntryId === undefined &&
+        dispatchOptions?.localAccountEpoch === owner &&
+        !dispatchOptions.textKeptByCaller &&
+        dispatchOptions.acceptedInputId === undefined
+          ? [
+              {
+                userMessageId:
+                  dispatchOptions.userMessageId ?? crypto.randomUUID(),
+                text,
+                fileReferences,
+                attachmentPaths,
+              },
+            ]
+          : [],
+    ),
+  ];
+}
+
+export function clearLocalSubmissions(tab: ChatTab): ChatTab {
+  for (const row of tab.pendingUserMessages ?? []) {
+    if (row.localSend || row.id === tab.provisionalFirstSend?.userMessageId)
+      tab = retireRemovedPendingTurn(tab, row.id);
+  }
+  for (const row of tab.pendingQueueMessages ?? []) {
+    if (!row.localSend) continue;
+    tab = clearAcceptedQueuedComposerAttachments(
+      tab,
+      row.localSend.pendingAttachments ?? [],
+      row.localSend.revertAttachmentPath,
+    );
+    tab = retireRemovedPendingTurn(tab, row.userMessageId);
+  }
+  return tab;
+}
+
 export function withdrawQueuedSends(
   tab: ChatTab,
   rows: readonly QueuedChatMessage[],
 ): ChatTab {
   const turnRuns = tab.status === 'streaming';
   for (const [index, row] of rows.entries()) {
-    if (index === 0 && !turnRuns && row.blockedByBackgroundWork !== true)
-      continue;
     const id = row.supersedesUserMessageId;
-    if (
-      id === undefined ||
-      !tab.pendingUserMessages?.some((message) => message.id === id)
-    )
+    if (id === undefined) continue;
+    const pending = tab.pendingUserMessages?.find(
+      (message) => message.id === id,
+    );
+    if (!pending) continue;
+    const held =
+      row.blockedByBackgroundWork === true ||
+      row.waitingReason === 'memory' ||
+      row.waitingReason === 'turn_limit' ||
+      row.waitingReason === 'worktree_setup';
+    if (index === 0 && !turnRuns && !held && !pending.localSend?.unconfirmed)
       continue;
-    const retired = retireRemovedPendingTurn(tab, id);
-    const users = retired.pendingUserMessages?.filter(
-      (message) => message.id !== id,
+    const retired = retirePendingSubmission(
+      endLocalTurn(tab, id, pending.localSend),
+      id,
     );
     tab = {
       ...retired,
-      messages: retired.messages.filter((message) => message.id !== id),
-      pendingUserMessages: users?.length ? users : undefined,
-      ...(retired.sendingLease?.userMessageId === id
-        ? { sendingLease: undefined }
+      ...(retired.provisionalFirstSend?.userMessageId === id
+        ? { provisionalFirstSend: undefined }
         : {}),
+      messages: retired.messages.filter((message) => message.id !== id),
     };
   }
-  return tab;
+  return reconcilePendingQueueMessages(tab, rows);
 }
 
 const projectedMessages = new WeakMap<ChatTab, ChatMessage[]>();
 function firstSendTimestamps(tab: ChatTab): ChatMessage[] {
   const firstSend = tab.provisionalFirstSend;
-  if (!firstSend || firstSend.phase === 'queued') return tab.messages;
+  if (
+    !firstSend ||
+    firstSend.phase === 'queued' ||
+    firstSend.phase === 'unconfirmed'
+  )
+    return tab.messages;
   const start = tab.messages.findIndex(
     (message) =>
       message.id ===
@@ -200,26 +496,21 @@ function firstSendTimestamps(tab: ChatTab): ChatMessage[] {
     messages = [...messages];
     messages[start] = { ...user, timestamp: firstSend.submittedAt };
   }
+  const startedAt = firstSend.retryStartedAt ?? firstSend.submittedAt;
   for (let index = start + 1; index < tab.messages.length; index += 1) {
     const message = tab.messages[index];
     if (message.role === 'user') break;
-    if (
-      !message.blocks.some(
-        (block) =>
-          block.type === 'turn_timer' &&
-          block.startedAt !== firstSend.submittedAt,
-      )
-    )
-      continue;
+    const timer = message.blocks.find((block) => block.type === 'turn_timer');
+    if (!timer) continue;
+    if (timer.startedAt === startedAt) break;
     if (messages === tab.messages) messages = [...tab.messages];
     messages[index] = {
       ...message,
       blocks: message.blocks.map((block) =>
-        block.type === 'turn_timer'
-          ? { ...block, startedAt: firstSend.submittedAt }
-          : block,
+        block === timer ? { ...timer, startedAt } : block,
       ),
     };
+    break;
   }
   return messages;
 }
@@ -232,26 +523,62 @@ export function presentedMessages(tab: ChatTab): ChatMessage[] {
   ) {
     return presentedQueuedHookBanner(tab, tab.queuedHookInfo);
   }
-  if (tab.status === 'error') return tab.messages;
   const cached = projectedMessages.get(tab);
   if (cached) return cached;
-  const base = firstSendTimestamps(tab);
-  if (!tab.pendingTurn) {
-    projectedMessages.set(tab, base);
-    return base;
+  let messages = firstSendTimestamps(tab);
+  if (tab.pendingUserMessages?.some((row) => row.localSend?.unconfirmed)) {
+    const ids = new Set(
+      tab.pendingUserMessages
+        .filter((row) => row.localSend?.unconfirmed)
+        .map((row) => row.id),
+    );
+    messages = messages.flatMap((message): ChatMessage[] =>
+      ids.has(message.id)
+        ? [
+            message,
+            {
+              id: message.id + DELIVERY_UNKNOWN_SUFFIX,
+              role: 'system',
+              timestamp: message.timestamp,
+              blocks: [{ type: 'text', text: LOCAL_DELIVERY_UNKNOWN }],
+            },
+          ]
+        : [message],
+    );
   }
-  const timer = tab.pendingTurn.timerMessage;
-  const messages = base.some((message) => message.id === timer.id)
-    ? base
-    : [...base, timer];
+  const timer = tab.pendingTurn?.timerMessage;
+  if (
+    tab.status !== 'error' &&
+    timer &&
+    !messages.some((message) => message.id === timer.id)
+  )
+    messages = [...messages, timer];
   projectedMessages.set(tab, messages);
   return messages;
 }
 
-/** A turn main started that has no visible output or timer yet. */
 export interface StartingCanonicalTurn {
   userMessageId: string;
   startedAt: number;
+}
+
+const RUNNING_STATUSES: ReadonlySet<ChatRuntimeState['status']> = new Set([
+  'starting',
+  'streaming',
+  'awaiting_input',
+  'completing',
+]);
+
+export function runningCanonicalTurn(
+  tab: Pick<ChatTab, 'pendingTurn'>,
+  runtime: Pick<ChatRuntimeState, 'status' | 'activeTurn'> | undefined,
+): StartingCanonicalTurn | undefined {
+  const active = runtime?.activeTurn;
+  if (!active || !RUNNING_STATUSES.has(runtime.status)) return undefined;
+  return runtime.status !== 'starting' &&
+    tab.pendingTurn?.userMessageId === active.userMessageId
+    ? undefined
+    : active;
 }
 
 export function startingTurnTimerMessageId(userMessageId: string): string {
@@ -263,12 +590,6 @@ const startingTimerProjections = new WeakMap<
   { turn: StartingCanonicalTurn; messages: ChatMessage[] }
 >();
 
-/**
- * Gives a starting canonical turn its timer slot when the renderer minted no
- * provisional send for it (a turn main holds for its worktree's setup, or a
- * Portal or agent send), so the turn renders its starting status. Display
- * only: the canonical timer replaces it when the turn runs.
- */
 export function withStartingTurnTimer(
   messages: ChatMessage[],
   turn: StartingCanonicalTurn,
@@ -303,12 +624,10 @@ export function withStartingTurnTimer(
   return projected;
 }
 
-/** Reused prompts reconcile by the host's canonical identity. Ordinary queue
- * entries match only a new user message, never an earlier identical prompt. */
 export function reconcileQueueDispatch<
   T extends {
     messages: ChatMessage[];
-    pendingUserMessages?: ChatMessage[];
+    pendingUserMessages?: ChatTab['pendingUserMessages'];
     pendingTurn?: ChatTab['pendingTurn'];
     pendingQueueDispatch?: ChatTab['pendingQueueDispatch'];
   },
@@ -359,8 +678,6 @@ export function presentDequeuedMessage(
   timestamp: number,
 ): ChatTab {
   if (!row.hostQueueEntryId) return tab;
-  // Credit Retry keeps its canonical prompt. A synthetic echo could never
-  // reconcile against that already-present identity and would remain twice.
   if (
     row.supersedesUserMessageId !== undefined &&
     tab.messages.some(
@@ -409,7 +726,6 @@ export function presentDequeuedMessage(
   };
 }
 
-/** Auth/pre-dispatch refusal can put the same row back in the host queue. */
 export function restoreDispatchedQueueRow(
   tab: ChatTab,
   rows: QueuedChatMessage[],
@@ -433,9 +749,6 @@ export function restoreDispatchedQueueRow(
   };
 }
 
-/** A queued hook chat has no transcript until it starts; present the same
- * banner its started transcript opens with so the hook origin shows at once.
- * Cached by the hook info object, which survives placeholder setting edits. */
 const queuedHookBanners = new WeakMap<
   NonNullable<ChatTab['queuedHookInfo']>,
   ChatMessage[]

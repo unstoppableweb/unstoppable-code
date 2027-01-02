@@ -2,26 +2,8 @@ import { basename, resolve } from 'node:path';
 import { build, type Metafile } from 'esbuild';
 import type { Plugin } from 'vite';
 
-/**
- * Builds the preloads of sandboxed windows as single self-contained files.
- *
- * A sandboxed renderer's preload can `require` only `electron` and a few
- * Node built-ins, never another file. In the shared preload build, Rollup
- * moves any module two preloads import into `chunks/` and has each preload
- * `require` it, so a sandboxed preload that shares a module with the main
- * preload throws `module not found` before it runs, and its window silently
- * does nothing. That is how phone and web voice calls stopped answering
- * once the main preload started importing the call window's media channels.
- *
- * Each entry here is bundled on its own by esbuild, with everything but
- * `electron` inlined, and the build fails if one ever loads anything else.
- * The files land in the preload output beside the shared entries, under the
- * same names, so windows load them by the same paths.
- */
 export interface SandboxedPreloadEntry {
-  /** Absolute path of the preload source. */
   readonly entry: string;
-  /** Output file name, for example `voice-call-media.js`. */
   readonly fileName: string;
 }
 
@@ -32,13 +14,8 @@ export interface SandboxedPreloadOptions {
   readonly sourcemap: boolean;
 }
 
-/** The only module a sandboxed preload may load. */
 const SANDBOX_REQUIRABLE = 'electron';
 
-/**
- * What `metafile` says the output loads besides its own code, as messages;
- * empty when it loads only `electron`.
- */
 export function sandboxedPreloadViolations(
   fileName: string,
   metafile: Metafile,
@@ -75,7 +52,6 @@ export function sandboxedPreloadsPlugin(
         const result = await build({
           absWorkingDir: workingDir,
           entryPoints: [entry],
-          // Names the output; nothing is written, Rollup emits it below.
           outfile: fileName,
           write: false,
           bundle: true,
@@ -95,8 +71,6 @@ export function sandboxedPreloadsPlugin(
           result.metafile,
         );
         if (violations.length > 0) throw new Error(violations.join('\n'));
-        // Dev watch rebuilds when any inlined file changes, and the E2E
-        // input guard sees every file this preload was built from.
         for (const input of Object.keys(result.metafile.inputs))
           this.addWatchFile(resolve(workingDir, input));
         for (const file of result.outputFiles)

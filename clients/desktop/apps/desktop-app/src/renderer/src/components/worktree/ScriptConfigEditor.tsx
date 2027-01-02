@@ -47,13 +47,6 @@ import {
   type CommandRuntimeMode,
 } from './RuntimeModePicker';
 
-/**
- * Tri-state for the timeout segmented control:
- *
- *   - `default`  → `timeoutSeconds === undefined` (use the global default).
- *   - `custom`   → `timeoutSeconds` is a positive integer.
- *   - `disabled` → `timeoutSeconds === null` (no timeout).
- */
 export type ScriptTimeoutMode = 'default' | 'custom' | 'disabled';
 
 export interface ScriptConfigEditorProps {
@@ -70,38 +63,12 @@ export interface ScriptConfigEditorProps {
   placeholder?: string;
   rows?: number;
   defaultTimeoutSeconds: number;
-  /**
-   * Editor-side dev-server pattern list for this script. `undefined` means
-   * "no patterns configured" (the user has never touched the section);
-   * an empty array means "an explicitly empty list" — both canonicalize back
-   * to `undefined` on save.
-   */
   devServerPatterns?: EditableDevServerPattern[];
-  /**
-   * Receive an updated dev-server pattern list. Pass `undefined` to clear the
-   * list back to the un-configured state.
-   */
   onDevServerPatternsChange?: (
     next: EditableDevServerPattern[] | undefined,
   ) => void;
-  /**
-   * Surfaces row-level validity to the parent so the parent can disable Save.
-   * Empty array means "all rows are valid (or trivially empty)". Non-empty
-   * array lists offending row ids. When patterns are not configured, the
-   * editor reports an empty array so the parent can clear stale validity state.
-   */
   onDevServerPatternsValidityChange?: (invalidRowIds: string[]) => void;
-  /**
-   * Stable identifier for the parent validity bucket represented by this
-   * editor. When local/source settings swap in-place, this lets the editor
-   * clear the old bucket before reporting rows for the new one.
-   */
   devServerPatternsValidityScopeKey?: string;
-  /**
-   * `stack` is the modal form. `settings` lays the options out as rows under
-   * the command, for a settings page: Runtime, Timeout and each shell are a
-   * labeled row with the control on the trailing edge.
-   */
   layout?: 'stack' | 'settings';
 }
 
@@ -198,10 +165,6 @@ export function ScriptConfigEditor({
     ? 'disabled'
     : deriveMode(timeoutSeconds);
 
-  // Track a local draft of the Custom number input so users can type
-  // freely (including clearing the field to retype) without churning the
-  // upstream model on every keystroke. Synced to props when the configured
-  // timeoutSeconds changes externally.
   const [customDraft, setCustomDraft] = useState<string>(() =>
     getCustomTimeoutDraft(timeoutSeconds),
   );
@@ -268,9 +231,6 @@ export function ScriptConfigEditor({
       onTimeoutSecondsChange(null);
       return;
     }
-    // Switching to Custom commits whatever the user previously typed,
-    // falling back to the global default so the saved value is meaningful
-    // even before the user touches the input.
     const parsed = parseCustomTimeoutDraft(customDraft);
     if (parsed !== undefined) {
       onTimeoutSecondsChange(parsed);
@@ -286,23 +246,15 @@ export function ScriptConfigEditor({
     }
     setCustomDraft(raw);
     if (raw.length === 0) {
-      // Allow temporary blank state while editing; do not collapse the mode.
       return;
     }
     onTimeoutSecondsChange(parsed);
   };
 
-  // Teardown lifecycles always use the background runner because archival
-  // makes their worktree terminal inaccessible. Lock the picker to Background
-  // and keep their real timeout visible even if older configuration persisted
-  // `interactive: true`.
   const interactiveSupported = isScriptInteractiveSupported(scriptName);
   const runtimeMode: CommandRuntimeMode =
     interactive && interactiveSupported ? 'interactive' : 'background';
   const showTimeoutControl = runtimeMode === 'background';
-  // Teardown editors are rendered without an `onInteractiveChange` handler
-  // because there is nothing to change; the locked picker still renders so the
-  // forced runtime is visible rather than silently missing.
   const showRuntimePicker =
     Boolean(onInteractiveChange) || !interactiveSupported;
 
@@ -330,9 +282,6 @@ export function ScriptConfigEditor({
           onChange={(event) => handleCustomInputChange(event.target.value)}
           onBlur={() => {
             if (customDraft.trim().length === 0) {
-              // Snap back to the last committed numeric value (or the
-              // global default if we never had one) so the input is
-              // never left visually empty in Custom mode.
               const fallback =
                 typeof timeoutSeconds === 'number'
                   ? timeoutSeconds
@@ -527,7 +476,6 @@ function updateShellPlatform(
 const SHELL_PLATFORM_OPTIONS: ReadonlyArray<{
   readonly platform: 'mac' | 'windows' | 'linux';
   readonly rowLabel: string;
-  /** The short label over the dropdown in the stacked layout. */
   readonly stackLabel: string;
   readonly ariaSuffix: string;
   readonly options: ReadonlyArray<{
@@ -571,7 +519,6 @@ const SHELL_PLATFORM_OPTIONS: ReadonlyArray<{
   },
 ];
 
-/** The stacked layout keeps its original Windows, Mac, Linux order. */
 const STACK_SHELL_PLATFORM_ORDER = ['windows', 'mac', 'linux'] as const;
 
 function ShellSelectionSection({
@@ -595,9 +542,6 @@ function ShellSelectionSection({
     value: string,
   ): void => {
     const next = updateShellPlatform(shellRef.current, platform, value);
-    // React may batch platform selects before the parent rerenders.
-    // Retain the eagerly emitted value so each change merges with the
-    // first instead of rebuilding from a stale prop snapshot.
     shellRef.current = next;
     onChange(next);
   };

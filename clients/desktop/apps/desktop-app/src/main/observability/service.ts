@@ -2,6 +2,7 @@ import {
   isTrackedPipelineProvider,
   projectAuditTranscript,
 } from '@canopy/core-runtime/node/audit-transcript';
+import type { QueuedMessageStallReason } from '@canopy/protocol/remote-control/shell';
 import { isErrnoException } from '../lib/type-guards';
 import {
   isCodexAccountCutoverPending,
@@ -77,13 +78,7 @@ import {
 import { basename, dirname, join } from 'node:path';
 import { BRAND } from '@canopy/brand/current';
 import { hostPlatformOperatingSystem } from '@canopy/core-platform';
-import type { CodeGraphBuildTimings } from '@canopy/desktop-shared/types/code-graph';
 import type { BrowserDownloadSource } from '@canopy/execution-engine/types/browser';
-import type { CodeGraphReadFailure } from '@canopy/desktop-shared/types/code-graph-tools';
-import type {
-  CodeGraphGenerationColdFallbackReason,
-  CodeGraphGenerationFailureClass,
-} from '@canopy/core-runtime/node/code-graph';
 import { sanitizeAppDiagnosticRecord } from './app-diagnostic-privacy';
 import type {
   AgentAuditBillingBasis,
@@ -107,6 +102,7 @@ import {
 import {
   CANOPY_ACCOUNT_PROXY_SWITCH_EVENT_TYPE,
   CANOPY_CLAUDE_MODS_SKIPPED_EVENT_TYPE,
+  CANOPY_SESSION_RESTART_EVENT_TYPE,
 } from '@canopy/agent-transcript/types';
 import {
   labelForPlanKey,
@@ -234,11 +230,6 @@ import {
   isCodexSubagentThreadStarted,
   MAX_CODEX_SUBAGENTS_PER_ENTRY,
 } from './codex-subagent-usage';
-import { finalizeModelRoutingSavings } from '@canopy/desktop-shared/lib/model-routing-savings';
-import {
-  benchmarkModelRoutingUsage,
-  priceModelRoutingUsage,
-} from '@canopy/protocol/model-routing';
 import type { GetAccountRateLimitsResponse } from '@canopy/execution-engine/node/codex-runtime/generated/v2/GetAccountRateLimitsResponse';
 import type { GetAccountResponse } from '@canopy/execution-engine/node/codex-runtime/generated/v2/GetAccountResponse';
 import type {
@@ -274,9 +265,7 @@ import { PLAN_MODE_DEVELOPER_INSTRUCTIONS } from '@canopy/execution-engine/codex
 import type { TranscriptIndexRecord } from './types';
 import {
   mayPruneAuditDayFile,
-  notifyAuditEntryEnqueued,
   sameAuditDayFileIdentity,
-  type AuditEntryEnqueueCause,
 } from './audit-stream-hooks';
 import { appendJsonlLines } from './jsonl-append';
 import {
@@ -320,12 +309,23 @@ import {
   upsertUsageEventById,
   USAGE_EVENT_RETENTION_DAYS,
   type CanonicalChatTurnDuration,
+  type ChatTurnAuditOwner,
   type ObservabilityInstrumentationPort,
   type ObservabilityOperationName,
   type ObservabilityPricingState,
   type StatisticsEvent,
 } from '@canopy/core-runtime/observability';
 import { ManagedDelegationCapture } from './managed-delegation-capture';
+import {
+  DAEMON_TURN_STATUSES,
+  daemonChatEvent,
+  daemonTurnEntryId,
+  daemonTurnFailure,
+  daemonRunRouting,
+  DaemonRunAccountProxyUsage,
+  type DaemonChatTurnImport,
+  type EndedDaemonRun,
+} from './daemon-chat-turn';
 import {
   getClaudeSessionCostLedger,
   readClaudeRunningTotals,
@@ -374,12 +374,8 @@ import type { DesktopSignInErrorCode } from '@canopy/protocol/canopy-server/desk
 import type { ObservabilityAuditEventsItem } from '@canopy/protocol/canopy-core';
 
 const RECENT_ENTRY_LIMIT = 200;
-/** CAN-5828: interface tool call provenance kept per audit entry. */
 const INTERFACE_TOOL_CALLS_PER_ENTRY = 64;
-/** Delivered calls awaiting settlement whose entry is remembered. */
 const INTERFACE_TOOL_CALL_BINDINGS = 1_024;
-// Every chat kind whose waits pause the canonical turn reducer (CAN-5096,
-// CAN-5827 for App Advisor and the Pipeline Editor).
 const CANONICAL_DURATION_EVENT_TYPES: ReadonlySet<AgentAuditEventType> =
   new Set([
     'worktree_chat',
@@ -389,7 +385,6 @@ const CANONICAL_DURATION_EVENT_TYPES: ReadonlySet<AgentAuditEventType> =
     'pipeline_editor',
   ]);
 
-/** The chat turn a plan usage event is counted on. */
 interface PlanUsageTarget {
   entry: AgentAuditEntry;
   open: boolean;
@@ -422,7 +417,6 @@ const FLUSH_BYTE_TRIGGER = 256 * 1024;
 const APPEND_BATCH_MAX_BYTES = 256 * 1024;
 const TRANSCRIPT_MAX_BYTES = WORKFLOW_TRANSCRIPT_MAX_BYTES;
 const TRANSCRIPT_MARKER_RESERVATION_BYTES = 512;
-// Delegation records may use this much of a turn's file; root records keep the rest.
 const TRANSCRIPT_DELEGATION_MAX_BYTES = 4 * 1024 * 1024;
 const TRANSCRIPT_DELEGATION_STATUS_RESERVATION_BYTES = 256 * 1024;
 const CHAT_TURN_OPERATION_NAME = 'canopy.chat_turn';
@@ -490,7 +484,6 @@ function claudeSubscriptionWindowKey(
   return limitId;
 }
 
-/** Unknown resets remain required; known elapsed windows cannot block a fresh read. */
 function claudeSubscriptionWindowPending(
   snapshot: ProviderRateLimitSnapshot,
   nowMs: number,
@@ -551,8 +544,6 @@ const REMOTE_APP_DIAGNOSTIC_KINDS = new Set<AppDiagnosticRecord['kind']>([
   'cloud_oauth_login_failed',
   'main_uncaught_exception',
   'main_unhandled_rejection',
-  // Their reasons are closed codes (see `closedForwardedReason`); the free
-  // `error` text is never forwarded for these kinds.
   'renderer_origin_storage_migration_failed',
   'ledger_sync_failed',
   'ledger_lifecycle_failed',
@@ -574,20 +565,14 @@ const LEDGER_LIFECYCLE_OPERATIONS = new Set([
   'purge',
   'restore',
   'move',
-  'external_removal',
   'workspace_deletion',
   'intent_journal',
   'reconcile',
   'session_end_sweep',
 ]);
 
-/** A constant-style code (`FULL`, `EACCES`), never prose, a path or an id. */
 const CLOSED_REASON_CODE = /^[A-Z][A-Z0-9_]{0,63}$/;
 
-/**
- * The reason sent to telemetry. Ledger sync details are free text and
- * lifecycle reasons are plain strings, so only the closed part leaves.
- */
 function closedForwardedReason(event: AppDiagnosticRecord): string | undefined {
   if (event.kind === 'ledger_sync_failed') {
     const code = event.reason?.split(':')[0] ?? '';
@@ -601,8 +586,6 @@ function closedForwardedReason(event: AppDiagnosticRecord): string | undefined {
   return event.reason;
 }
 
-/** Kinds whose `error` holds a described main-process error (name and stack
- * frames, no message), so the remote exception keeps its type and frames. */
 const MAIN_PROCESS_ERROR_KINDS = new Set<AppDiagnosticRecord['kind']>([
   'main_uncaught_exception',
   'main_unhandled_rejection',
@@ -647,8 +630,6 @@ const NON_ERROR_CLOUD_OAUTH_OUTCOMES = new Set<CloudOAuthDiagnosticOutcome>([
   'cancelled',
   'replaced',
   'timeout',
-  // A server refusal (wrong password, pending account, closed sign-up) is an
-  // expected answer the person sees in the app, not a product fault.
   'refused',
 ]);
 
@@ -656,7 +637,6 @@ interface PendingAutonomousTurn {
   id: string;
   startedAtMs: number;
   userMessageId?: string;
-  /** No longer current at receipt; its frames may still be arriving. */
   ended: boolean;
 }
 
@@ -664,12 +644,7 @@ interface OpenAuditEntry {
   entry: AgentAuditEntry;
   providerAccountIdentity: ProviderAccountIdentity | null;
   billingAccountKind: ProviderBillingAccountKind;
-  /** The account proxy served this turn, so no native account is credited. */
   accountProxyRouted?: boolean;
-  /**
-   * A pipeline step's account counts by broker route: a step that paused
-   * and resumed has a route for each run, under the same entry.
-   */
   accountProxyRoutes?: Map<string, AgentAuditAccountProxyUsage>;
   seenCodexItems: Set<string>;
   seenBillableToolItemIds: Set<string>;
@@ -679,46 +654,25 @@ interface OpenAuditEntry {
   seenManualPrCreateKeys: Set<string>;
   currentPauseStartedAtMs?: number;
   pausedDurationMs: number;
-  /**
-   * The canonical turn reducer's durations for this chat turn, by canonical
-   * turn id (CAN-5096). A tools reload continues the entry as a second
-   * canonical turn, so the entry's duration is their sum.
-   */
   canonicalDurations?: Map<string, { durationMs: number; pausedMs: number }>;
   seenCompactionIds: Set<string>;
   contextEndTokens?: number;
-  /**
-   * Legacy/fallback terminal usage keyed by provider turn id. Used only when
-   * Codex did not provide a cumulative thread snapshot for that turn.
-   */
   codexTurnTokenUsage?: Map<string, CodexTurnTokenUsage>;
-  /** Latest cumulative snapshot per provider thread. */
   codexCumulativeTokenUsage?: Map<string, CodexTurnTokenUsage>;
-  /** Provider turns already accounted from cumulative snapshots. */
   codexCumulativeUsageTurnIds?: Set<string>;
-  /**
-   * The part of `entry.tokens` from requests whose own input passed the
-   * model's long-context threshold. Set only when every request of the entry
-   * was observed here, so pricing can apply the long rate per request.
-   * shortcut: in memory only, so an entry revived after a restart is priced
-   * on its summed input; persist it on the entry if that case matters.
-   */
   codexLongContextTokens?: CodexTurnTokenUsage;
-  /** Whether the split's first request, the one a model switch's cache miss falls on, was long-context. */
-  codexFirstRequestLongContext?: boolean;
-  /** Root provider turn currently eligible for streamed token accounting. */
   codexActiveProviderTurn?: { threadId: string; turnId: string };
-  /** Provider-native child usage; chat state survives turns, pipeline state does not. */
   codexSubagentUsageTracker?: CodexSubagentUsageTracker;
-  /** The last `builtin/agent-loop` iteration seen for a pipeline step. */
   agentLoopIteration?: number;
-  /** Chat turns only: who started the turn, sent as `trigger_type`. */
   turnTrigger?: UsageInitiationSource;
-  /** Chat turns only: events that may explain why the turn failed. */
   failureEvidence?: ChatTurnFailureEvidence;
 }
 
-/** Per-turn identities only; never retain another copy of streamed content. */
+interface ProviderStartSnapshot {
+  readonly providerAccountIdentity: ProviderAccountIdentity | null;
+  readonly billingAccountKind: ProviderBillingAccountKind;
+}
+
 interface CursorAuditMessage {
   revision: number;
   counted: boolean;
@@ -733,7 +687,6 @@ interface CodexTurnTokenUsage {
   reasoningOutputTokens?: number;
 }
 
-/** The entry's per-request long-context split, as costing takes it. */
 function codexLongContextCostInput(
   openEntry: OpenAuditEntry,
 ): Pick<CodexObservedCostInput, 'longContextTokens'> {
@@ -748,34 +701,6 @@ function codexLongContextCostInput(
         },
       }
     : {};
-}
-
-/** The long-context split with the benchmark's cache adjustment applied. */
-function benchmarkLongContextCostInput(
-  openEntry: OpenAuditEntry,
-  cacheMissContextTokens: number | undefined,
-): Pick<CodexObservedCostInput, 'longContextTokens'> {
-  const longContext = codexLongContextCostInput(openEntry);
-  const split = longContext.longContextTokens;
-  // A model switch misses the cache on the turn's first request, so the
-  // adjustment belongs to the split only when that request was long-context.
-  if (!split || !openEntry.codexFirstRequestLongContext) return longContext;
-  const usage = benchmarkModelRoutingUsage(
-    {
-      input: split.input,
-      output: split.output,
-      cacheReadInput: split.cacheReadInputTokens,
-      cacheCreationInput: split.cacheCreationInputTokens,
-    },
-    cacheMissContextTokens,
-  );
-  return {
-    longContextTokens: {
-      ...split,
-      cacheReadInputTokens: usage.cacheReadInput,
-      cacheCreationInputTokens: usage.cacheCreationInput,
-    },
-  };
 }
 
 function hasCodexTokenUsage(usage: CodexTurnTokenUsage): boolean {
@@ -841,7 +766,6 @@ function codexCumulativeTokenUsageDelta(
   };
 }
 
-/** The cost history repair starts after start-up settles, like the cost index. */
 const COST_HISTORY_REPAIR_DELAY_MS = 60_000;
 const COST_HISTORY_REPAIR_MAX_ATTEMPTS = 10;
 
@@ -885,7 +809,6 @@ export interface TranscriptSeedOptions {
   injectedPrompts?: AgentTranscriptInjectedPrompt[];
   userMessageId?: string;
   steering?: { startsTurn: boolean; rootUserMessageId?: string };
-  /** Local observability markers; intentionally not part of shared API DTOs. */
   internalRow?: ChatInternalRow;
   managedDelegationDeliveryId?: string;
 }
@@ -904,41 +827,22 @@ export interface ChatTranscriptStartOptions {
   injectedPrompts?: AgentTranscriptInjectedPrompt[];
   orgMemoryBlock?: string;
   isStandalone: boolean;
-  /**
-   * Renderer-minted per-turn user message id for this turn. Recorded on the
-   * audit entry so turn-level feedback (CAN-1521) can correlate a rating with
-   * the turn it rates. Absent for surfaces with no renderer message id.
-   */
   userMessageId?: string;
-  /** Local observability markers; intentionally not part of shared API DTOs. */
   internalRow?: ChatInternalRow;
   managedDelegationDeliveryId?: string;
-  /** Resolved cowork workspace id used to build standalone-chat navigation. */
   standaloneProjectId?: string;
   assistantMode?: AssistantMode;
   initiationSource?: UsageInitiationSource;
-  /** Who started the turn, from `classifyTurnSource`. */
   turnSource?: AgentTurnSource;
   selectedRepoId?: string;
   workspaceLabel?: string;
   repoId?: string;
   repoLabel?: string;
-  /**
-   * Which chat surface executes this turn. `'terminal'` covers the managed
-   * Claude Code terminal (both `'claude-code'` and `'auto'` interface
-   * modes). Defaults to `'canopy'`.
-   */
   chatMode?: AgentAuditChatMode;
-  /**
-   * An explicit, user-authored turn that may count toward repeat-task skill
-   * suggestions (CAN-385). Unset for helpers, App Advisor, the Pipeline
-   * Editor, terminal chats, continuations and hidden-context turns.
-   */
   skillSuggestionEligible?: boolean;
 }
 
 interface TranscriptSidecarState {
-  /** Masks this sidecar's raw events; made for its first one. */
   redactor?: ToolInputEventRedactor;
   workflowIdentity?: WorkflowTranscriptIdentity;
   key: string;
@@ -958,12 +862,6 @@ interface TranscriptSidecarState {
   delegationStatus?: AgentDelegationTranscript['snapshot']['status'];
 }
 
-/**
- * `event` with the input of each Codex item it carries, its own or its
- * turn's, masked as a routed chat's is; `event` itself when none was. An
- * app-server notification's `method` names the input its params hold when
- * they carry no item: typed text, a patch, the turn's diff (CAN-9978).
- */
 function maskedCodexItems(
   event: Record<string, unknown>,
   method?: string,
@@ -984,20 +882,10 @@ function maskedCodexItems(
     : { ...event, turn: { ...turn, items } };
 }
 
-/**
- * The records to store for a raw provider event: its tool inputs, and the
- * parts of its tool results that repeat them, masked as a routed chat's are
- * (CAN-9904). Helper, pipeline and terminal events never pass the session
- * event router; a routed event is already masked and comes back the same.
- *
- * A pipeline step stores a Codex event bare, and a helper stores the
- * app-server's notification, with the event in its `params` (CAN-9972).
- */
 function maskedTranscriptRecords(
   state: TranscriptSidecarState,
   payload: unknown,
 ): unknown[] {
-  // A truncated sidecar stores nothing more, so its record is not masked.
   if (state.budget.truncated) return [payload];
   const redactor = (state.redactor ??= new ToolInputEventRedactor());
   if (
@@ -1057,11 +945,6 @@ interface ClaudeAuthStatus {
   authMethod?: string;
   email?: string;
   subscriptionType?: string;
-  /**
-   * Enriched plan/tier string from `checkClaudeAuthStatusObserved`
-   * (`enrichClaudePlanTypeWithTier`), e.g. `default_claude_max_20x` or
-   * `team-premium`. Preferred over the coarse `subscriptionType` when labeling.
-   */
   planType?: string;
 }
 
@@ -1074,7 +957,6 @@ type ClaudeUsageDetailsReadResult =
       status: 'failure';
       error: string;
       errorInfo: ProviderUsageErrorInfo;
-      /** Present only for an HTTP 429 from the Claude usage endpoint. */
       retryAfter?: string | null;
     };
 
@@ -1090,17 +972,11 @@ interface ClaudeUsageWindowPatch {
   resetsAt?: ClaudeUsageFieldPatch<string>;
 }
 
-/** The counts one crash-dump retention sweep pass records. */
 export interface AppDiagnosticCrashDumpSweepCounts {
-  /** Dump files the sweep found. */
   listed: number;
-  /** Dumps discarded because the crash-dump filter attributed them elsewhere. */
   discardedForeign: number;
-  /** Dumps deleted for exceeding the retention age or count. */
   deletedByRetention: number;
-  /** Dumps left in place. */
   kept: number;
-  /** Files the sweep could not inspect or delete. */
   errors: number;
 }
 
@@ -1113,19 +989,8 @@ export interface AppDiagnosticRecord {
     | 'renderer_reload_started'
     | 'renderer_reload_finished'
     | 'renderer_did_fail_load'
-    /**
-     * Settings → Labs → "Open windows faster": main moved the
-     * renderer's origin-keyed storage between `file://` and the renderer
-     * scheme before loading, or that copy failed. Origins, outcome and key
-     * counts only; never keys or values.
-     */
     | 'renderer_origin_storage_migrated'
     | 'renderer_origin_storage_migration_failed'
-    /**
-     * A window could not load over the renderer scheme, so the launch went
-     * back to `file://` and turned the experiment off. Reason and Chromium
-     * error text only.
-     */
     | 'renderer_code_cache_scheme_fallback'
     | 'renderer_console_error'
     | 'renderer_console_warning'
@@ -1133,92 +998,26 @@ export interface AppDiagnosticRecord {
     | 'renderer_responsive'
     | 'resource_pressure_warning'
     | 'resource_pressure_critical'
-    /**
-     * The Electron main thread missed its event-loop timer for at least one
-     * second, or ran at a 99th-percentile delay of at least 200 ms, within one
-     * sampling window. Numeric delays plus code-graph queue counts only.
-     */
     | 'main_event_loop_stall'
     | 'renderer_frame_summary'
     | 'remote_push_summary'
-    /**
-     * What one remote session's requests cost this computer in about 30 s:
-     * per request kind counts and durations, and process-wide read phases.
-     * See `remoteRequestSummary`.
-     */
     | 'remote_request_summary'
-    /**
-     * Remote control's relay connection on this computer opened, closed or
-     * could not get a token; durations, counts and close codes only. See
-     * `remoteRelayConnection`.
-     */
     | 'remote_relay_connection'
-    /** An encrypted remote session ended; see `remoteSessionClosed`. */
     | 'remote_session_closed'
-    /** Remote control stopped its relay connection; see `remoteRelayStopped`. */
     | 'remote_relay_stopped'
     | 'resource_guard_blocked_chat'
     | 'resource_guard_blocked_pipeline'
     | 'resource_codex_idle_suspended'
     | 'resource_codex_app_server_stopped'
     | 'resource_codex_app_server_suspend_skipped'
-    /**
-     * One owner's Codex notification admission (its durable chat commit)
-     * stayed pending, or the shared app-server stdout was paused at the
-     * retained-frame byte cap, for at least 5 seconds. Durations, counts and
-     * bytes only; never message content, prompts, paths, or thread ids. Not
-     * worktree-scoped: the pooled app-server is shared across chats.
-     */
     | 'codex_app_server_stdout_hold'
-    /**
-     * A Codex `thread/resume` was rejected because the app-server was still
-     * closing that thread, and the connection waited to retry it. An outcome,
-     * a duration and counts only; never a thread id.
-     */
     | 'codex_app_server_thread_close_wait'
-    /**
-     * The Codex app-server did not answer a JSON-RPC request within its
-     * deadline. The protocol method name, durations and counts only.
-     */
     | 'codex_app_server_request_timeout'
-    /**
-     * The shared Codex app-server was terminated to stop one chat's turn. The
-     * trigger and counts of other chats recovered or failed only.
-     */
     | 'codex_app_server_shared_restart'
-    /**
-     * A Codex `thread/resume` was refused because another app-server process
-     * held the thread's writer, and the pool tried to free it. An outcome and
-     * a duration only.
-     */
     | 'codex_app_server_writer_handoff'
-    /**
-     * A Codex app-server process survived the bounded termination escalation
-     * and the connection forgot it. Content-free: the app and app-server
-     * process IDs only. Join the app-server process ID with
-     * `resource_codex_app_server_stopped` or `codex_app_server_shared_restart`
-     * to find the trigger.
-     */
     | 'codex_app_server_termination_failed'
-    /**
-     * The chat transcript planner rewrote a chat's whole committed history
-     * because an upsert patched or a removal deleted committed rows, or a
-     * commit mixed committed and active rows, materialized a run, or replaced
-     * existing committed row data. Rate-limited to one record per
-     * chat per minute with a suppressed count. Counts, bytes and block type
-     * names only; the chat key is an opaque digest. Never message ids, text,
-     * paths, or workspace, worktree or chat ids.
-     */
     | 'chat_transcript_full_rewrite'
-    /** Device-local, content-free rewrite rate alert: an opaque chat key and counts. */
     | 'chat_transcript_rewrite_rate_exceeded'
-    /**
-     * The Codex marketplace staging janitor reclaimed leaked
-     * `marketplace-{add,upgrade,backup}-*` checkouts. Counts only, never
-     * paths or marketplace names, so "did staging stop accumulating?" is
-     * answerable from app-events instead of by hand on a user's disk. Not
-     * worktree-scoped: the Codex state directory is account-wide.
-     */
     | 'codex_marketplace_staging_swept'
     | 'resource_monitor_config_warning'
     | 'wake_lock_acquired'
@@ -1235,226 +1034,64 @@ export interface AppDiagnosticRecord {
     | 'portal_channel_stalled'
     | 'portal_structural_sync_failed'
     | 'child_process_gone'
-    /**
-     * Report-only: one foreign crash-dump filter classification per record.
-     * The verdict and its reason, the location rule's shadow verdict, and the
-     * executable's base name only when either verdict discards. Never a path.
-     */
     | 'crash_dump_filter_verdict'
-    /**
-     * One pass of the local crash-dump retention sweep. Counts only, never a
-     * path or file name.
-     */
     | 'crash_dump_sweep'
     | 'telemetry_upload_failed'
-    /**
-     * The telemetry outbox gave up on a batch after a bounded run of
-     * consecutive server rejections (CAN-3106). Previously an unpersistable or
-     * persistently-refused batch re-armed its 60s timer forever, so the queue
-     * never drained and the failure was invisible past the first upload
-     * diagnostic. No worktree id, per the app-diagnostics boundary.
-     */
     | 'telemetry_upload_abandoned'
     | 'implicit_plan_approval_failed'
     | 'provider_auth_probe_failed'
-    /**
-     * Cursor discovery could not read the per-model options listing
-     * (`cursor/list_available_models`), so thinking support stays unknown and
-     * the composer hides the effort control for every Cursor model. Carries
-     * the method and error message only; no model names, paths, or ids.
-     */
     | 'cursor_model_listing_unavailable'
     | 'cloud_oauth_login_stage'
     | 'cloud_oauth_login_failed'
     | 'cloud_oauth_callback_rejected'
     | 'shared_run_comments_registry_unreadable'
-    /**
-     * The org-enforced telemetry policy could not be read (locked keychain,
-     * unavailable `safeStorage`, corrupt account file). The read fails through
-     * to "nothing enforced", so the entire CLIENT-side half of enforcement is
-     * off for the session — the server backstop still rejects prohibited
-     * ingest, but without this the local gate goes down with no trace. Never
-     * worktree-scoped: the policy is account-wide.
-     */
     | 'telemetry_enforcement_read_failed'
     | 'model_policy_read_failed'
     | 'model_gateway_read_failed'
     | 'model_enforcement_owner_unknown'
-    /**
-     * Preparing a Blueprint's capabilities (adding marketplaces, installing
-     * plugins, writing custom skills) threw, so the curated seed degraded to a
-     * project with no selections. The create deliberately still succeeds —
-     * "unmet requirements warn, never block" — which is exactly why the failure
-     * needs a trace: without one, a real regression in template resolution is
-     * indistinguishable from an ordinary offline run. Carries the error message
-     * only, never a workspace or worktree id.
-     */
     | 'blueprint_template_prep_failed'
-    /**
-     * A sidebar save was refused because the workspace index could not be
-     * read; rewriting it would have dropped every project (CAN-3329).
-     */
     | 'workspace_index_write_refused'
-    /**
-     * The W5 startup handoff failed, so workspace records are read-only for
-     * the process's life (CAN-7316). Recorded once per failed handoff, never
-     * for a cancelled one. `reason` is `<stage or unknown>: <failure>[:
-     * <detail code>]` from closed codes only (an unknown detail is `other`);
-     * `errorName`/`errorCode` are the allowlisted W5 failure diagnostics. No
-     * `error` text, message, path or launch facts.
-     */
     | 'w5_handoff_degraded'
-    /**
-     * `chat-project:list` rejected (CAN-7316). `reason` is the failing step
-     * (`sidebar_read` or `default_provision`); `error` is the privacy-safe
-     * error description (name, code, frames; no message). Deduplicated per
-     * process by step and error, since the renderer retries the list.
-     */
     | 'chat_project_list_failed'
-    /**
-     * An Agent Ledger lifecycle step (archive, delete, purge, restore, move,
-     * external removal, workspace deletion, the intent journal, or startup
-     * reconciliation) did not complete. Archive, restore and deletion never
-     * wait on it beyond a bounded intent write; the next startup pass settles
-     * the scope. `reason` is `<operation>: <reason code>` only: never
-     * workspace, worktree, entry or ledger ids, paths, or entry text.
-     */
     | 'ledger_lifecycle_failed'
-    /**
-     * Agent Ledger sync stopped short (LD01, LD02, LD10): a scope needs
-     * repair, the mirror refused the account, a deleted scope was purged
-     * before its outbox drained, a merged guest's scopes could not move, or
-     * a pass failed unexpectedly. `reason` is `<code>: <reason code or
-     * count>` only, and repeats at most every ten minutes: never workspace,
-     * worktree, entry or ledger ids, paths, or entry text. A network failure
-     * is retried and never recorded.
-     */
     | 'ledger_sync_failed'
-    /**
-     * Ledger-publishable Summary snapshots that can no longer publish (LD06).
-     * `reason` is one of:
-     * - `aged_out: <count>`: the 50-entry summary history dropped them
-     *   before they published;
-     * - `aged_out_unverified: <count>`: their receipts could not be read;
-     * - `rejected: <count>`: the Ledger rejected their projection;
-     * - `journal_replaced: 1`: a summary file that did not parse was
-     *   replaced, with whatever it held;
-     * - `journal_unreadable: 1` / `journal_future_version: 1`: a write was
-     *   skipped to keep a file it could not read or a newer app wrote;
-     * - `journal_entries_dropped: <count>`: a write dropped history entries
-     *   that did not validate;
-     * - `provenance_stripped: <count>` (or `_unverified`): a write kept
-     *   snapshots unpublishable because their provenance did not validate.
-     * Counts only, never workspace, worktree or snapshot ids, or summary
-     * text.
-     */
     | 'ledger_summary_publication_gap'
-    /**
-     * A read-modify-write of a workspace's `workspace.json` was refused
-     * because the file could not be read; writing the default config back
-     * would have erased its repositories and settings (CAN-3563).
-     */
     | 'workspace_config_write_refused'
     | 'org_default_chats_provision_failed'
-    /**
-     * The server refused, or could not be reached for, a move of a
-     * checkout's uploaded activity to its organization (CAN-3418, CAN-3517
-     * repair). Previously swallowed, so a move refused on every launch was
-     * invisible (CAN-3601). `reason` is the server's code (`not_personal`,
-     * `repository_mismatch`, ...), `http_<status>`, or `network`; carries
-     * the error message only, never workspace or project ids.
-     */
     | 'org_project_activity_move_failed'
-    /**
-     * A LaunchDarkly start failed or timed out, so flags stay on their
-     * enabled-but-unavailable fallback (or this process's last live values)
-     * until the next retry (CAN-3511). One record per failed attempt; the
-     * backoff caps at ten minutes. Carries the SDK error message only.
-     */
     | 'feature_flags_unavailable'
-    /** A LaunchDarkly start succeeded after one or more failed attempts. */
     | 'feature_flags_recovered'
-    /**
-     * Telemetry sync should be running but is not (CAN-3512): the oldest
-     * queued item has waited past the stall threshold with no upload since.
-     * `reason` is `queue_stalled`. One record per pause in this process;
-     * counts and timestamps only, never worktree ids.
-     */
     | 'telemetry_sync_paused'
-    /** A `telemetry_sync_paused` condition cleared; `reason` is the old one. */
     | 'telemetry_sync_resumed'
-    /**
-     * An organization's one-time automatic conversion pass (hybrid model)
-     * started on first sight of the membership, or completed. Organization
-     * id and counts only; never workspace ids, names or paths.
-     */
     | 'org_project_migration_pass'
-    /**
-     * Canonical chat storage's work across every scope over roughly one
-     * minute, recorded only when some scope was active. Counts, bytes and
-     * durations only: the per-scope breakdown carries worktree ids, so it is a
-     * `chat_storage_diagnostic` session event instead.
-     */
     | 'chat_storage_activity_summary'
-    /**
-     * The startup sweep reaped a hosted CLI that a crashed run left running
-     * and that no chat owned (`reason` `previous_run`). PID and uptime only;
-     * chat-owned survivors are session diagnostics instead.
-     */
     | 'claude_process_untracked'
     | 'before_quit'
     | 'runtime_cleanup_stage'
-    /**
-     * An IPC request failed (CAN-7137). Local only: never forwarded to
-     * telemetry, so it exists with error capture off. Carries `referenceId`,
-     * `ipcSource` (absent for a private channel), `appErrorCode`, an
-     * allowlisted `errorName`, `errorCode` (errno), a closed `reason` and
-     * `handoffStage`, `operationStatus`, `operationCode` and
-     * `suppressedCount`; never a message, path or argument. One record per
-     * source, code, name and reason per minute, so a reference id may match
-     * only the first failure in a window.
-     */
     | 'ipc_request_failed';
-  /** `claude_process_untracked` only: the reaped process. */
   claudeProcessId?: number;
-  /** Shutdown stage identifiers and timing only; never work identities or raw errors. */
   cleanupStage?: string;
   cleanupStatus?: 'started' | 'completed' | 'failed' | 'stalled' | 'timed_out';
   cleanupElapsedMs?: number;
   reason?: string;
-  /** Telemetry-only bounded metadata; legacy version-1 records may omit it. */
   errorName?: string;
   errorCode?: string;
-  /** `ipc_request_failed` only: the AppError reference id the user may quote. */
   referenceId?: string;
-  /** `ipc_request_failed` only: `ipc:<channel>`, absent for a private channel. */
   ipcSource?: string;
-  /** `ipc_request_failed` only: the catalog code the rejection carries. */
   appErrorCode?: string;
-  /** `ipc_request_failed` only: the Core operation failure's kind. */
   operationStatus?: string;
-  /** `ipc_request_failed` only: the Core operation failure's dotted code. */
   operationCode?: string;
-  /** `ipc_request_failed` only: the W5 startup handoff stage that failed. */
   handoffStage?: string;
-  /**
-   * `ipc_request_failed` only: same-key failures not recorded in the last
-   * window. A lower bound once more than 200 keys churn.
-   */
   suppressedCount?: number;
   failureKind?: ProviderAuthFailureKind;
   exitCode?: number | null;
   processType?: string;
-  /** `child_process_gone` only: Electron's utility `serviceName`. */
   serviceName?: string;
-  /** `child_process_gone` only: Electron's process `name`. */
   processName?: string;
-  /** `crash_dump_filter_verdict` only. */
   crashDumpVerdict?: 'process' | 'discard';
   crashDumpVerdictReason?: string;
   crashDumpLocationVerdict?: 'process' | 'discard';
   crashDumpExecutableName?: string;
-  /** `crash_dump_sweep` only: non-negative counts for one sweep pass. */
   crashDumpSweep?: AppDiagnosticCrashDumpSweepCounts;
   rendererSurface?: 'main_window' | 'app_advisor_window';
   error?: string;
@@ -1468,58 +1105,25 @@ export interface AppDiagnosticRecord {
   mainExternalBytes?: number;
   mainArrayBufferBytes?: number;
   cpuPercent?: number;
-  /** `renderer_frame_summary` only; local, content-free window aggregates. */
   rendererSummary?: RendererDiagnosticsSummary;
-  /** `remote_push_summary` only; local per-session aggregate without identity. */
   remotePushSummary?: RemotePushSummary;
-  /** `remote_request_summary` only; fixed vocabularies, no identity or arguments. */
   remoteRequestSummary?: RemoteRequestSummary;
-  /** `remote_relay_connection` only; no device, account or token. */
   remoteRelayConnection?: RelayClientDiagnostic;
-  /** `remote_session_closed` only; no device or session identifier. */
   remoteSessionClosed?: SessionClosedEvent;
-  /** `remote_relay_stopped` only; no account key or device identifier. */
   remoteRelayStopped?: RemoteRelayStoppedDiagnostic;
-  /** `main_event_loop_stall` only: the sampling window length. */
   eventLoopWindowMs?: number;
-  /** `main_event_loop_stall` only: delays beyond the sampling interval. */
   eventLoopDelayMaxMs?: number;
   eventLoopDelayP99Ms?: number;
   eventLoopDelayP50Ms?: number;
-  /** `main_event_loop_stall` only: code-graph generation queue at record time. */
-  runningCodeGraphBuildCount?: number;
-  queuedCodeGraphBuildCount?: number;
-  /**
-   * `main_event_loop_stall` only, and local only. Share of the window the main
-   * thread was busy (0–1), and how it was measured: `main-thread-cpu` in
-   * Electron's main process, where libuv's loop accounting is unavailable.
-   */
   eventLoopUtilization?: number;
   eventLoopUtilizationSource?: 'libuv' | 'main-thread-cpu';
-  /**
-   * `main_event_loop_stall` only, local only: latency of a trivial `fs.stat`
-   * issued every two seconds through libuv's thread pool. Rising values mean
-   * full syncs are starving the pool. `Count` probes completed in the window;
-   * `PendingMs` is the age of one still unfinished when it closed.
-   */
   threadPoolProbeCount?: number;
   threadPoolProbeP50Ms?: number;
   threadPoolProbeP99Ms?: number;
   threadPoolProbeMaxMs?: number;
   threadPoolProbePendingMs?: number;
-  /**
-   * Agent turns running at record time (`main_event_loop_stall`, local only).
-   * Kept apart from `activeChatTurnCount`, which the resource diagnostics
-   * record from the chat-turn guard.
-   */
   activeTurnCount?: number;
-  /**
-   * Chat-storage commits in the record's window: the stall window for
-   * `main_event_loop_stall`, the summary window for
-   * `chat_storage_activity_summary`.
-   */
   chatStorageCommitCount?: number;
-  /** `chat_storage_activity_summary` only: aggregate over every scope. */
   chatStorageWindowMs?: number;
   chatStorageScopeCount?: number;
   chatStorageMutationCount?: number;
@@ -1532,11 +1136,6 @@ export interface AppDiagnosticRecord {
   pressureLevel?: ResourcePressureLevel;
   processCount?: number;
   suspendedCodexPoolCount?: number;
-  /**
-   * `resource_pressure_critical` only: idle Claude-harness sessions whose
-   * release was requested. Each releases after a short quiet period unless
-   * activity resumes.
-   */
   idleClaudeSessionReleaseCount?: number;
   sweptRemoved?: number;
   sweptStagingRemoved?: number;
@@ -1546,85 +1145,49 @@ export interface AppDiagnosticRecord {
   skippedReason?: 'minimum-process-lifetime' | 'pressure-backoff';
   processUptimeMs?: number;
   retryAfterMs?: number;
-  /** `codex_app_server_stdout_hold` only: which hold was long. */
   holdKind?: 'owner-admission' | 'stdout-byte-cap';
-  /** `codex_app_server_stdout_hold` only: how the hold ended. */
   holdOutcome?: 'released' | 'detached' | 'failed' | 'discarded';
-  /** `codex_app_server_stdout_hold` only. */
   holdDurationMs?: number;
-  /** `codex_app_server_stdout_hold` only: peak retained frames. */
   queuedFrameCount?: number;
-  /** `codex_app_server_stdout_hold` only: peak retained wire bytes. */
   queuedFrameBytes?: number;
-  /** `codex_app_server_stdout_hold` only: a JSON-RPC response was retained. */
   responseQueued?: boolean;
-  /** `codex_app_server_thread_close_wait` only: how the wait ended. */
   closeWaitOutcome?: 'resumed' | 'exhausted' | 'aborted' | 'failed';
-  /** `codex_app_server_thread_close_wait` only. */
   closeWaitDurationMs?: number;
-  /** `codex_app_server_thread_close_wait` only: `thread/resume` retries. */
   closeWaitRetryCount?: number;
-  /** `codex_app_server_thread_close_wait` only: `thread/closed` was seen. */
   closedNotificationObserved?: boolean;
-  /** `codex_app_server_request_timeout` only: the JSON-RPC method name. */
   requestMethod?: string;
-  /** `codex_app_server_request_timeout` only: the deadline that elapsed. */
   requestTimeoutMs?: number;
-  /** `codex_app_server_request_timeout` only: other owners with live work. */
   busyPeerCount?: number;
-  /** `codex_app_server_request_timeout` only: requests still pending. */
   pendingRequestCount?: number;
-  /** `codex_app_server_request_timeout` only: stdout was at the byte cap. */
   stdoutPaused?: boolean;
-  /** `codex_app_server_shared_restart` only: why the process was stopped. */
   restartTrigger?:
     | 'turn-cancelled'
     | 'session-destroyed'
     | 'turn-start-timeout'
     | 'other';
-  /** `codex_app_server_shared_restart` only: peers sent to recovery. */
   recoveredPeerCount?: number;
-  /** `codex_app_server_shared_restart` only: peers failed instead. */
   failedPeerCount?: number;
-  /** `codex_app_server_writer_handoff` only: how the handoff ended. */
   writerHandoffOutcome?: 'released' | 'holder-busy' | 'no-local-holder';
-  /** `codex_app_server_writer_handoff` only. */
   writerHandoffDurationMs?: number;
-  /** Rewrite diagnostics only: opaque digest correlating one chat. */
   chatTranscriptRewriteChatKey?: string;
-  /** `chat_transcript_rewrite_rate_exceeded` only: its rolling window in milliseconds. */
   chatTranscriptRewriteRateWindowMs?: number;
-  /** `chat_transcript_rewrite_rate_exceeded` only: bytes needed to trigger it. */
   chatTranscriptRewriteRateThresholdBytes?: number;
-  /** `chat_transcript_rewrite_rate_exceeded` only: committed bytes in the window. */
   chatTranscriptRewriteRateCommittedBytes?: number;
-  /** `chat_transcript_rewrite_rate_exceeded` only: rewrite count in the window. */
   chatTranscriptRewriteRateRewrites?: number;
-  /** `chat_transcript_rewrite_rate_exceeded` only: sorted distinct reasons. */
   chatTranscriptRewriteRateReasons?: string[];
-  /** `chat_transcript_full_rewrite` only: committed rows before the rewrite. */
   chatTranscriptRewriteCommittedRows?: number;
-  /** `chat_transcript_full_rewrite` only: committed JSONL bytes before it. */
   chatTranscriptRewriteCommittedBytes?: number;
-  /** JSONL bytes written by the replacement, excluding a cloned prefix. */
   chatTranscriptRewriteBytesWritten?: number;
-  /** Serialized operation duration through publication/indexes, excluding queue wait. */
   chatTranscriptRewriteDurationMs?: number;
-  /** Transcript write-rate warnings only: opaque scope digest, never raw ids. */
   chatTranscriptWriteScopeDigest?: string;
   chatTranscriptWriteRateBytesPerSecond?: number;
   chatTranscriptWriteRateThresholdBytesPerSecond?: number;
   chatTranscriptWriteRateObservedMs?: number;
   chatTranscriptWriteRateSampleCount?: number;
-  /** `chat_transcript_full_rewrite` only: committed rows patched in place. */
   chatTranscriptRewritePatchedRows?: number;
-  /** `chat_transcript_full_rewrite` only: committed rows removed. */
   chatTranscriptRewriteRemovedRows?: number;
-  /** `chat_transcript_full_rewrite` only: sorted block types, at most 8. */
   chatTranscriptRewritePatchedBlockTypes?: string[];
-  /** `chat_transcript_full_rewrite` only: the rewrite kept a live tail. */
   chatTranscriptRewriteActiveTail?: boolean;
-  /** `chat_transcript_full_rewrite` only: rewrites suppressed since the last record. */
   chatTranscriptRewriteSuppressedCount?: number;
   trigger?:
     | 'idle-timeout'
@@ -1649,53 +1212,18 @@ export interface AppDiagnosticRecord {
   droppedCount?: number;
   droppedChatEventCount?: number;
   droppedRangeCount?: number;
-  /**
-   * Superseded portal snapshots reclaimed from the outbox (a newer snapshot
-   * for the same scope+target was queued behind them). Not loss: reported so
-   * a reclaimed pileup is distinguishable from dropped state.
-   */
   coalescedSnapshotCount?: number;
-  /** `portal_outbox_overflow_trimmed` only: budget that forced the drops. */
   trimReason?: 'count' | 'bytes';
-  /** `portal_outbox_overflow_trimmed` only: dropped events by type. */
   droppedEventTypes?: Record<string, number>;
-  /** `portal_outbox_overflow_trimmed` only: dropped split-snapshot chunks. */
   droppedChunkCount?: number;
-  /** `portal_outbox_overflow_trimmed` only: state requests dropped whole. */
   droppedCommandGroupCount?: number;
-  /**
-   * `portal_outbox_overflow_trimmed` only: queued completions of dropped
-   * state requests replaced with retryable failures.
-   */
   failedCommandCount?: number;
   maxEvents?: number;
   maxBytes?: number;
-  /**
-   * HTTP status for a `telemetry_upload_failed` diagnostic (null when the
-   * failure had no status, e.g. a network/timeout error).
-   */
   telemetryUploadStatus?: number | null;
-  /**
-   * Resolved share scope for a `telemetry_upload_failed` diagnostic. Scope is a
-   * non-worktree-scoped string ('private' | 'team' | 'organization'); no
-   * worktree id is stored here, honoring the app-diagnostics boundary.
-   */
   telemetryShareScope?: string;
-  /**
-   * `telemetry_upload_abandoned` only: how many consecutive server rejections
-   * the batch accumulated before the outbox dropped it.
-   */
   telemetryConsecutiveServerRejections?: number;
-  /**
-   * `telemetry_upload_abandoned` only: when the first rejection in that
-   * unbroken run was observed, so the abandoned window is reconstructable.
-   */
   telemetryFirstRejectionAt?: string;
-  /**
-   * Privacy-bounded Cloud OAuth diagnostics. These fields must never contain
-   * raw OAuth state, authorization codes, PKCE verifiers, tokens, or callback
-   * URLs. The loopback port and client device id remain local-only.
-   */
   cloudOAuthStage?: CloudOAuthDiagnosticStage;
   cloudOAuthOutcome?: CloudOAuthDiagnosticOutcome;
   cloudOAuthFailureClass?: CloudOAuthFailureClass;
@@ -1707,136 +1235,32 @@ export interface AppDiagnosticRecord {
   cloudOAuthAppVersion?: string | null;
   cloudOAuthLoopbackPort?: number;
   cloudOAuthClientDeviceId?: string;
-  /** In-app sign-in method (CAN-10018); a closed vocabulary. */
   cloudOAuthMethod?: CloudOAuthMethod;
-  /** Closed server refusal code for a `refused` outcome (CAN-10018). */
   cloudOAuthRefusal?: DesktopSignInErrorCode;
-  /** `feature_flags_*` only: consecutive failed LaunchDarkly starts. */
   featureFlagFailedAttempts?: number;
-  /**
-   * `feature_flags_unavailable` only: `unavailable_fallback` when every flag is
-   * on its in-code fallback, `last_live` when this process keeps live values.
-   */
   featureFlagValuesSource?: 'unavailable_fallback' | 'last_live';
-  /** `feature_flags_recovered` only: time since the first failed start. */
   featureFlagOutageMs?: number;
-  /** `feature_flags_recovered` only: what started the successful attempt. */
   featureFlagRecoveryTrigger?:
     | 'backoff'
     | 'window_focus'
     | 'power_resume'
     | 'context_refresh';
-  /** `telemetry_sync_paused` only: queued items waiting to upload. */
   telemetrySyncPendingCount?: number;
-  /** `telemetry_sync_paused` only: age of the oldest dated queued item. */
   telemetrySyncOldestPendingAgeMs?: number | null;
-  /** `telemetry_sync_paused` only: last successful upload, null if never. */
   telemetrySyncLastSyncedAt?: string | null;
-  /** `telemetry_sync_resumed` only: how long the pause lasted. */
   telemetrySyncPausedMs?: number;
-  /** `org_project_migration_pass` only. */
   orgProjectMigrationPassOutcome?: OrgProjectMigrationPassEvent['outcome'];
-  /** `org_project_migration_pass` only: account-scoped, not worktree-scoped. */
   orgProjectMigrationPassOrganizationId?: string;
-  /** `org_project_migration_pass` `started` only: workspaces it may move. */
   orgProjectMigrationPassWorkspaceCount?: number;
-  /** `org_project_migration_pass` `completed` only. */
   orgProjectMigrationPassCompletion?: Extract<
     OrgProjectMigrationPassEvent,
     { outcome: 'completed' }
   >['completion'];
 }
 
-/** One code-graph generation, as recorded by a `code_graph_build` event. */
-export type CodeGraphBuildDiagnosticFailureReason =
-  | 'timeout'
-  | 'canceled'
-  | 'unavailable'
-  | 'worker-exit'
-  | 'spawn-failed'
-  | 'post-failed'
-  | 'malformed-response'
-  | 'worker-response'
-  | 'unknown'
-  | CodeGraphReadFailure;
-
-export interface CodeGraphBuildDiagnosticDetail {
-  scope: 'worktree' | 'base';
-  /** Why the generation ran, e.g. `worktree-created` or `shadow-maintenance`. */
-  trigger: string;
-  outcome: 'success' | 'failure' | 'deferred';
-  /** Failures only: the generation stage that failed. */
-  failureStage?: string;
-  /** Existing coalesced `BuildRecord.id`; absent when admission never happened. */
-  attemptId?: string;
-  /** Bounded classification only; never a raw worker error or SQL message. */
-  failureReason?: CodeGraphBuildDiagnosticFailureReason;
-  /** Build worker queue wait measured at actual dispatch, when available. */
-  queueWaitMs?: number;
-  /**
-   * Worktree builds: the queue class the worker build used. `first-build`
-   * marks a worktree that had no completed graph yet.
-   */
-  queuePriority?: 'agent' | 'first-build' | 'worktree';
-  /** Base builds: the repository the shadow graph covers. */
-  repoId?: string;
-  /** Main's wall time for the whole generation, from request to settlement. */
-  totalMs: number;
-  filesScanned?: number;
-  filesParsed?: number;
-  factsChanged?: boolean;
-  /**
-   * The worker's timings, including the prelude main measured before the
-   * worker started. The same values persist in the graph's metadata.
-   */
-  timings?: CodeGraphBuildTimings;
-  /** Worktree builds: the fingerprint read after the build, and its write. */
-  endFingerprintMs?: number;
-  fingerprintPersistMs?: number;
-  /** Metadata persistence is ancillary after a successful graph publication. */
-  fingerprintPersistOutcome?: 'persisted' | 'unstable' | 'busy' | 'error';
-  fingerprintPersistFailure?: CodeGraphReadFailure;
-  /** Base builds: main's rename-and-manifest publication of the generation. */
-  installMs?: number;
-  /** Failures only: the I/O failure's closed class and its errno code. */
-  failureClass?: CodeGraphGenerationFailureClass;
-  errno?: string;
-  /** Worktree builds: the first cold fallback's closed reason and class. */
-  coldFallbackReason?: CodeGraphGenerationColdFallbackReason;
-  coldFallbackFailureClass?: CodeGraphGenerationFailureClass;
-}
-
-export interface CodeGraphReadDiagnosticRepository {
-  repoId: string;
-  state: 'ready' | 'pending' | 'missing' | 'error';
-  readFailure?: CodeGraphReadFailure;
-  fileCount?: number;
-  symbolCount?: number;
-  edgeCount?: number;
-}
-
-/** Bounded local aggregate for one code-graph read kind; never sent remotely. */
-export type CodeGraphReadDiagnosticDetail = {
-  kind: string;
-  outcome: 'success' | 'error' | 'timeout' | 'canceled';
-  requestCount: number;
-  queueDurationMsTotal: number;
-  queueDurationMsMax: number;
-  executionDurationMsTotal: number;
-  executionDurationMsMax: number;
-  failureCounts: Partial<Record<CodeGraphReadFailure, number>>;
-  repositories?: CodeGraphReadDiagnosticRepository[];
-  /** Repository outcomes omitted by the local 64-repository cap. */
-  omittedRepositoryCount?: number;
-  /** New diagnostic keys dropped by the local per-window key cap. */
-  omittedKeyCount?: number;
-};
-
 export interface SessionDiagnosticRecord {
-  /** Fixed ACP kinds and saturated counts, no provider payloads. Local only. */
   opencodeUpdates?: OpenCodeUpdateDiagnostics;
   opencodeRuntimeVersion?: string;
-  /** Bounded Claude fallback outcome; no provider text or response body. */
   claudeAiCredits402Outcome?: 'inferred_no_billing_source' | 'unmatched';
   turnUserMessageId?: string;
   version: 1;
@@ -1856,28 +1280,14 @@ export interface SessionDiagnosticRecord {
     | 'chat_event_dropped'
     | 'chat_input_delivery_outcome'
     | 'claude_event_receipt_backlog'
-    /**
-     * Provider contract runtime guard (turn-state phase 43a): an SDK frame the
-     * lifecycle tables don't classify (once per session and label), a missing
-     * `session_state_changed` gate (once per CLI process), and the harness
-     * version a process reports. Bounded identifiers only, never payload text.
-     */
     | 'provider_contract_unknown_event'
     | 'provider_contract_gate_missing'
     | 'provider_harness_version'
-    /**
-     * Turn-state phase 43c: a committed turn state disagrees with its timer
-     * rows (an open timer with no running turn, or two open timers). Once per
-     * chat and invariant; ids and counts only.
-     */
     | 'turn_state_invariant_violation'
-    /**
-     * Host reconciliation is waiting on a chat whose received turn state
-     * keeps failing to commit. Once per stall; ids only.
-     */
     | 'turn_state_commit_stalled'
     | 'chat_queue_gate_stale'
     | 'chat_queue_drain_declined'
+    | 'chat_queue_stalled'
     | 'chat_wait_phase'
     | 'ask_user_request_undelivered'
     | 'codex_process_started'
@@ -1892,12 +1302,6 @@ export interface SessionDiagnosticRecord {
     | 'terminal_turn_idle'
     | 'terminal_turn_diff_capture_open_failure'
     | 'terminal_compaction_appended'
-    /**
-     * A chat's Claude CLI under the Claude process host: started (the host
-     * reported its PID), exited, or untracked, which means killed by the
-     * owner consistency check or reaped at startup from a previous run.
-     * `pid` and `sessionInstanceId` identify the process and its session.
-     */
     | 'claude_process_started'
     | 'claude_process_exited'
     | 'claude_process_untracked'
@@ -1917,36 +1321,14 @@ export interface SessionDiagnosticRecord {
     | 'worktree_stats_timing'
     | 'model_policy_refused'
     | 'resource_context_denied'
-    /**
-     * Main could not tell whether Personal workspaces link to the current
-     * organization's catalog. The record uses empty session identifiers and
-     * carries only a bounded reason, never paths, names, or workspace ids.
-     */
     | 'org_project_links_unknown'
-    /**
-     * Automatic Personal-to-organization project conversion (CAN-3416): one
-     * record per conversion, per refusal, and per skip decision (skips once
-     * per workspace and reason per session). `projectId` is the converted
-     * workspace; `worktreeId` and `chatId` are empty. Carries organization
-     * and organization-project ids and bounded codes, never paths, names or
-     * repository URLs.
-     */
     | 'org_project_auto_conversion'
     | 'background_execution_context_rebound'
-    /**
-     * A Claude point-in-time fork resume (`resumeSessionAt`) was refused by
-     * the CLI and the turn was retried once as a fresh session. The retry init
-     * is tagged so persisted fork provenance discloses the lost model context.
-     */
     | 'claude_fork_resume_point_rejected'
     | 'claude_ai_credits_402'
     | 'codex_gateway_proxy_retry'
     | 'codex_gateway_proxy_failed'
     | 'codex_gateway_no_billing_source'
-    /**
-     * The harness closed its loopback connection to the gateway proxy before
-     * the relay finished (CAN-9084). Carries timings and byte counts only.
-     */
     | 'codex_gateway_client_disconnected'
     | 'chat_storage_diagnostic'
     | 'chat_command_failed'
@@ -1955,36 +1337,10 @@ export interface SessionDiagnosticRecord {
     | 'telemetry_target_dropped_cross_org'
     | 'telemetry_target_dropped_ownership_unknown'
     | 'archive_io_operation'
-    /**
-     * A finalized audit entry's duration exceeded
-     * {@link MAX_TELEMETRY_TURN_DURATION_MS} (7 days) — a stale `startedAt`, an
-     * entry that was never finalized, or a bogus provider-supplied
-     * `duration_ms`. The locally recorded value is kept for audit-trail
-     * fidelity and the telemetry mapper omits it from the wire; this is the
-     * root-cause instrumentation that says WHICH of those produced it
-     * (CAN-3106). Worktree/chat-scoped, so it belongs in session-events.
-     */
     | 'implausible_turn_duration'
     | 'turn_dispatch_slow'
-    /**
-     * One code-graph generation (a worktree build, or a workspace-shadow base
-     * build with an empty `worktreeId`): its outcome and phase timings from
-     * the queue through publication. Local only; nothing is reported
-     * remotely.
-     */
-    | 'code_graph_build'
-    /** Bounded local read-worker aggregate; not an app event or remote metric. */
-    | 'code_graph_read'
-    /**
-     * The full text of a main-process `unhandledRejection` or
-     * `uncaughtException`, whose global app-events record keeps only the
-     * error's name, code and stack frames. The text can quote worktree or chat
-     * identifiers, so it belongs here. Unscoped: its ids are empty.
-     */
     | 'main_error_detail';
-  /** `main_error_detail` only: the app-events record it details. */
   mainErrorKind?: 'main_unhandled_rejection' | 'main_uncaught_exception';
-  /** Bounded diagnostic reason; never resource content or provenance. */
   reason?:
     | 'context-mismatch'
     | 'access-removed'
@@ -1995,39 +1351,23 @@ export interface SessionDiagnosticRecord {
     | 'plugin-catalog-damaged'
     | OrgProjectLinksUnknownReason
     | 'request-failed';
-  /** `resource_context_denied` only: safe display identity for the refused capability. */
   resourceKind?: 'plugin' | 'skill' | 'mcp';
-  /** `resource_context_denied` only: bounded to 200 characters at the producer. */
   resourceName?: string;
   sessionKey: string;
   projectId: string;
   worktreeId: string;
   chatId: string;
   providerType: AgentProviderType | 'cursor' | 'unknown';
-  /** `turn_dispatch_slow` only: elapsed prompt-to-provider time, without text. */
   totalMs?: number;
-  /** `session_recreate_deferred` only: why recreation waits; names, never values. */
   recreateReasons?: string[];
-  /** `turn_dispatch_slow` only: provider handoff or first output milestone. */
   endpoint?: 'enqueued' | 'first_event';
-  /** `turn_dispatch_slow` only: bounded phase durations, without content. */
   phases?: Array<{ phase: TurnDispatchPhase; elapsedMs: number }>;
-  /**
-   * Names the registered provider session instance: session lifecycle kinds
-   * and the `claude_process_*` kinds carry it.
-   */
   sessionInstanceId?: string;
-  /** `claude_process_*` only: the delegated run whose CLI this is. */
   delegationId?: string;
-  /**
-   * `claude_process_untracked` only: its owning session instance was no
-   * longer registered, or the CLI survived a previous run.
-   */
   claudeProcessUntrackedReason?: 'owner_unregistered' | 'previous_run';
   model?: ChatModel;
   delegationMetric?: DelegationMetric;
   turnActive?: boolean;
-  /** Transient host-gate evidence; never request or provider content. */
   queueGateSource?:
     | 'adopted-provider-activity'
     | 'queued-dispatch'
@@ -2036,7 +1376,6 @@ export interface SessionDiagnosticRecord {
     | 'revived-root';
   queueGateOwnerId?: string;
   queueGateAgeMs?: number;
-  /** Content-free local wait timing; phases and operation names are fixed by callers. */
   waitOperationId?: string;
   waitOperation?: string;
   waitScope?: {
@@ -2047,9 +1386,7 @@ export interface SessionDiagnosticRecord {
     botId?: string;
   };
   waitPhase?: string;
-  /** Phase owned when a recovery flag was acquired or released. */
   waitAwaitingPhase?: string;
-  /** Time since recovery ownership was claimed, excluding pre-claim checks. */
   waitRecoveryElapsedMs?: number;
   waitStartedAtMs?: number;
   waitElapsedMs?: number;
@@ -2062,7 +1399,6 @@ export interface SessionDiagnosticRecord {
   waitGateOwnerInputId?: string;
   waitProjectInventoryCalls?: number;
   waitPhaseDurationsMs?: Record<string, number>;
-  /** Why a non-empty queue stood down and what will wake it. */
   queueDrainGuard?:
     | 'provider-foreground'
     | 'host-gate'
@@ -2075,6 +1411,8 @@ export interface SessionDiagnosticRecord {
     | 'background-work'
     | 'turn-ownership';
   queueDrainRetryAtMs?: number;
+  queueStallReason?: QueuedMessageStallReason;
+  queueStalledMs?: number;
   queueDrainWakeEvent?:
     | 'provider-terminal-or-session-activity'
     | 'gate-reconcile'
@@ -2087,21 +1425,15 @@ export interface SessionDiagnosticRecord {
     | 'turn-ownership-admits';
   turnCount?: number;
   pendingMessageCount?: number;
-  /** Names of incompatible options only; never their values. */
   changedOptions?: string[];
-  /** `org_project_auto_conversion` only (CAN-3416). */
   orgProjectAutoConversionOutcome?: OrgProjectAutoConversionEvent['outcome'];
   orgProjectAutoConversionReason?:
     | OrgProjectAutoConversionSkipReason
     | OrgProjectConversionErrorCode;
-  /** Whether a later trigger retries a failed conversion. */
   orgProjectAutoConversionRetry?: 'later' | 'never-this-session';
   orgProjectAutoConversionOrganizationId?: string;
-  /** Organization project (tracked workspace) external id. */
   orgProjectAutoConversionProjectId?: string;
-  /** `ambiguous-organizations` only: how many organizations matched. */
   orgProjectAutoConversionOrganizationCount?: number;
-  /** Ownership-change repair of an unattended executable item (CAN-3543). */
   backgroundExecutionRebindItemType?: 'automation' | 'watcher' | 'hook';
   backgroundExecutionRebindItemId?: string;
   backgroundExecutionRebindPreviousContext?: string;
@@ -2138,21 +1470,12 @@ export interface SessionDiagnosticRecord {
     | 'reattached'
     | 'replayed'
     | 'continued';
-  /** `ingestion_lag` only: one content-free per-session lag transition. */
   outcome?: 'entered' | 'drained' | 'aborted';
   lagMs?: number;
   peakLagMs?: number;
   episodeMs?: number;
   thresholdMs?: number;
-  /** `ingestion_lag`: which stream lagged; `browser_download_*`: who started it. */
   source?: 'provider' | 'receipt' | BrowserDownloadSource;
-  /**
-   * `ingestion_lag` without `outcome`: periodic, content-free admission window.
-   * Latency runs from provider receipt (router admission when unavailable) to
-   * settlement: persisted, ignored or failed, not necessarily durable success.
-   * Backlog covers routed active + waiting events; upstream provider queue
-   * depth remains in provider-specific diagnostics.
-   */
   admissionLatencyP50Ms?: number;
   admissionLatencyP95Ms?: number;
   admissionSampleCount?: number;
@@ -2163,7 +1486,6 @@ export interface SessionDiagnosticRecord {
   backlogOldestAgeMs?: number;
   error?: string;
   eventType?: string;
-  /** `chat_event_dropped`: the gate that dropped a provider event. */
   chatEventDropGate?:
     | 'router_stamp_mismatch'
     | 'router_no_route'
@@ -2177,9 +1499,7 @@ export interface SessionDiagnosticRecord {
     | 'codex_root_output_stale'
     | 'canonical_admission_rejected'
     | 'agent_secret_redaction_unavailable';
-  /** `chat_event_dropped`: a short fixed reason code, never provider text. */
   chatEventDropReason?: string;
-  /** `chat_input_delivery_outcome`: one record per attempt, at its first settlement. */
   inputAttemptId?: string;
   inputGeneration?: string;
   inputOrigin?: 'typed' | 'watcher' | 'answer' | 'internal';
@@ -2193,7 +1513,6 @@ export interface SessionDiagnosticRecord {
     | 'unknown-restart'
     | 'history-delivered'
     | 'history-not-delivered';
-  /** Elapsed from the attempt's creation to each phase that was observed. */
   inputPhaseTimingsMs?: {
     admitted?: number;
     pickedUp?: number;
@@ -2201,23 +1520,15 @@ export interface SessionDiagnosticRecord {
     completed?: number;
     uncertain?: number;
   };
-  /** A refusal or failure kind and its bounded code; never provider or error text. */
   inputErrorClass?: 'refusal' | 'timeout' | 'transport' | 'restart';
   inputErrorCode?: string;
-  /** The fixed summary for that code. */
   inputErrorSummary?: string;
-  /** `claude_event_receipt_backlog`: the receipt queue filled; counts only. */
   claudeReceiptQueueDepth?: number;
-  /** The unclassified frame or missing gate, as a bounded identifier. */
   providerContractEvent?: string;
-  /** The provider harness version a process reported, bounded. */
   providerHarnessVersion?: string;
-  /** `turn_state_invariant_violation`: which invariant the commit broke. */
   turnStateInvariant?: 'settled_runtime_open_timer' | 'two_open_timers';
-  /** `turn_state_invariant_violation`: the chat's open timer rows. */
   openTimerCount?: number;
   claudeReceiptOldestWaitMs?: number;
-  /** The Canopy turn the dropped event was tagged with. */
   eventTurnUserMessageId?: string;
   providerThreadId?: string;
   providerTurnId?: string;
@@ -2250,20 +1561,12 @@ export interface SessionDiagnosticRecord {
   codexGatewayIdleMs?: number;
   codexGatewayBytesRelayed?: number;
   codexGatewayDownstreamProxied?: boolean;
-  /**
-   * `chat_command_failed` only: the revisioned chat command that did not
-   * commit. `rejected` means main durably refused it; `threw` means the
-   * command escaped the service with an error. Both surface the same
-   * “couldn’t save this chat change” banner, which otherwise leaves no
-   * trace of which command failed or why.
-   */
   chatCommandType?: ChatCommand['type'];
   chatCommandId?: string;
   chatCommandOutcome?: 'rejected' | 'threw';
-  /** `empty_turn_completion` only: the user message anchoring the empty turn. */
   emptyCompletionTurnUserMessageId?: string;
-  /** Provider-reported elapsed time, when available. */
   emptyCompletionDurationMs?: number;
+  emptyCompletionSuppressed?: 'background_input';
   chatStorageKind?:
     | 'journal_loaded'
     | 'journal_growth'
@@ -2275,35 +1578,18 @@ export interface SessionDiagnosticRecord {
     | 'artifact_maintenance_failed'
     | 'transcript_preview_close_failed'
     | 'legacy_chat_revision_gap_recovered'
-    /** A delta-journal record from a newer build stopped the scope's load. */
     | 'delta_journal_newer_format'
-    /** An unacknowledged delta-journal tail excluded from replay. */
     | 'delta_journal_torn_tail_dropped'
-    /** Startup recovery quarantined active rows it couldn't reconcile. */
     | 'delta_journal_conflicting_echo_quarantined'
-    /** The scope moved to the delta journal (manifest version 3). */
     | 'delta_journal_promoted'
-    /** Promotion failed; the scope stays version 2. */
     | 'delta_journal_promotion_failed'
-    /** The scope returned to version 2 storage. */
     | 'delta_journal_demoted'
-    /** Demotion failed; the scope stays version 3 and is retried. */
     | 'delta_journal_demotion_failed'
-    /** The scope moved from format 3 to format 4 (manifest version 4). */
     | 'format4_promoted'
-    /** A format 4 promotion attempt failed; the scope stays format 3. */
     | 'format4_promotion_failed'
-    /** Every format 4 promotion retry is spent until the next process. */
     | 'format4_promotion_exhausted'
-    /** About one minute of one scope's canonical storage work. */
     | 'activity_summary';
   chatStorageAuthority?: 'v1' | 'v2';
-  /**
-   * `activity_summary` only: the scope's canonical chat-storage work over
-   * `chatStorageWindowMs`. Commit durations run from the scope's commit queue
-   * admission to its applied indexes; `QueueWait` is the wait for the scope's
-   * previous transaction.
-   */
   chatStorageWindowMs?: number;
   chatStorageCommitCount?: number;
   chatStorageMutationCount?: number;
@@ -2313,10 +1599,6 @@ export interface SessionDiagnosticRecord {
   chatStorageCommitMsTotal?: number;
   chatStorageCommitMsMax?: number;
   chatStorageQueueWaitMsMax?: number;
-  /** `code_graph_build` only. */
-  codeGraphBuild?: CodeGraphBuildDiagnosticDetail;
-  /** `code_graph_read` only. Local aggregate, bounded by the read recorder. */
-  codeGraphRead?: CodeGraphReadDiagnosticDetail;
   chatStorageJournalBytes?: number;
   chatStorageRecordBytes?: number;
   chatStorageRecordCount?: number;
@@ -2324,30 +1606,14 @@ export interface SessionDiagnosticRecord {
   chatStorageMeanRecordBytes?: number;
   chatStorageCheckpointDurationMs?: number;
   chatStorageCheckpointAbortCount?: number;
-  /**
-   * `delta_journal_torn_tail_dropped` only: why the journal tail was not a
-   * frame (`incomplete` or `checksum_mismatch`).
-   */
   chatStorageJournalTailReason?: 'incomplete' | 'checksum_mismatch';
-  /**
-   * `artifact_maintenance_failed` only: the failure's category, never its
-   * message.
-   */
   chatStorageMaintenanceReason?:
     | 'io'
     | 'capacity'
     | 'pending_replay'
     | 'invalid_sidecar'
     | 'unknown';
-  /**
-   * `delta_journal_torn_tail_dropped` only: base name of the quarantine copy
-   * in the scope directory. Never a path or content.
-   */
   chatStorageJournalQuarantineFile?: string;
-  /**
-   * `legacy_chat_revision_gap_recovered` only: the legacy v1 revision chain
-   * the migration recovered across (revisions and counts, never content).
-   */
   chatStorageGapExpectedRevision?: number;
   chatStorageGapFoundRevision?: number;
   chatStorageGapNewestRevision?: number;
@@ -2355,64 +1621,25 @@ export interface SessionDiagnosticRecord {
   chatStorageGapArchiveRevision?: number;
   chatStorageGapStaleComponent?: 'tabs' | 'archives' | 'journal';
   chatStorageGapSkippedMutationCount?: number;
-  /**
-   * `implausible_turn_duration` only (CAN-3106). `implausibleDurationMs` is the
-   * finalized, pause-adjusted value; the remaining fields are the inputs that
-   * produced it, so a 57-day "turn" can be attributed to a stale `startedAt`,
-   * an unfinalized entry, or a provider-supplied `duration_ms` without
-   * guessing.
-   */
   implausibleDurationMs?: number;
   implausibleDurationStartedAt?: string;
   implausibleDurationCompletedAt?: string;
   implausibleDurationPausedMs?: number;
   implausibleDurationProviderSupplied?: boolean;
-  /**
-   * `auth_resume_outcome` only: how the attempt to re-drive a turn that an
-   * authentication failure stopped ended (CAN-1814).
-   *
-   * Every outcome was previously invisible — `resumeChatAfterAuthRecovery`
-   * swallowed dispatch failures in a bare `catch {}` and its caller `void`ed the
-   * statuses — so a resume that silently never happened looked identical to one
-   * that was never attempted.
-   */
   authResumeStatus?:
     | 'resumed'
     | 'requires-explicit-retry'
     | 'chat-busy'
     | 'dispatch-failed';
-  /** `auth_resume_outcome` only: `auto` is Canopy deciding, `user` is a retry. */
   authResumeTrigger?: 'auto' | 'user';
-  /** `auth_resume_outcome` only: dependency ids the stopped turn was blocked on. */
   authResumeDependencyIds?: string[];
   importedEventCount?: number;
   transcriptPath?: string;
   compactionAppended?: boolean;
-  /** `approval_decision` only: the resolved decision for the check. */
   decision?: 'allow' | 'deny';
-  /** `approval_decision` only: the rule scope the decision resolved through. */
   scope?: ApprovalRuleScope | 'once';
-  /** `approval_decision` only: the kind of the approval target that was checked. */
   targetKind?: ApprovalCheck['kind'];
-  /**
-   * `approval_decision` only: what actually produced the decision. Without it
-   * a `scope: 'once'` allow conflates the user clicking "Allow once" with a
-   * policy-driven auto-approval, which is precisely the distinction an audit
-   * trail of privileged actions has to keep (CAN-3083). Absent on entries
-   * written before the field existed; treat that as `'prompt'`. Safety policy
-   * denials use `'safety-rule'`, never an attribution to the user.
-   */
   approvalDecisionSource?: 'prompt' | 'mode-widened' | 'safety-rule';
-  /**
-   * `approval_stale_deny_observed` only: a deny rule now matches a prompt that
-   * is still standing in the renderer. `promptForDecision` honours the user's
-   * click without re-consulting rules, so if they press Allow the deny rule is
-   * bypassed. Pre-existing behaviour (CAN-3083 is simply the first code that
-   * can observe it); recorded rather than acted on. The hazard, and why this
-   * change deliberately observes it without fixing it, are written up under
-   * "Stale deny rules" in `docs/tool-approvals.md`; this counter is the
-   * evidence that would justify acting on it.
-   */
   approvalStaleDenyRequestId?: string;
   diffStatsElapsedMs?: number;
   worktreeStatsSkipFetch?: boolean;
@@ -2445,11 +1672,6 @@ interface ChatTurnOperationContext {
   subAgentFailure?: ChatTurnFailure;
 }
 
-/**
- * A failed turn always carries a category; an abandoned one only when a cause
- * was seen, so a plain cancel is not reported as a failure. A sub-agent
- * failure is reported on any outcome. Only a failed turn carries a code.
- */
 function resolveChatTurnFailures(
   openEntry: OpenAuditEntry,
   status: AgentAuditStatus,
@@ -2502,14 +1724,9 @@ function buildAuditOperationContext(
     event_type: entry.eventType,
     provider: entry.provider,
     status,
-    // `model` is the model that served the turn; `requested_model` is the
-    // selection the turn started with. The allowlist keeps the latter on
-    // chat turns only.
     model: entry.model,
     requested_model: entry.requestedModel,
     has_transcript: entry.hasTranscript,
-    // Always present so PostHog can split credits turns from own-account
-    // turns; organization gateway turns are routed through AI credits too.
     is_ai_credits_routed: entry.aiCreditsRouted === true,
     tool_use_count: entry.toolUseCount,
     sub_agent_count: entry.subAgentCount,
@@ -2559,8 +1776,6 @@ function reportAppDiagnosticToDesktopInstrumentation(
   instrumentation: ObservabilityInstrumentationPort,
   event: AppDiagnosticRecord,
 ): void {
-  // Expected sign-in outcomes (cancelled, replaced, timed out, or access
-  // denied at the provider) stay local; only real failures are errors.
   const isNonErrorCloudOAuthOutcome =
     event.kind === 'cloud_oauth_login_failed' &&
     ((event.cloudOAuthOutcome !== undefined &&
@@ -2592,9 +1807,6 @@ function reportAppDiagnosticToDesktopInstrumentation(
     buildAppDiagnosticError(mainDetails, errorMessage),
     {
       context: {
-        // Synthetic diagnostics are all `Error`s whose stack is this reporting
-        // path, and main frames shift every build, so group them by kind.
-        // Main-process exceptions keep PostHog's frame-based grouping.
         ...(!MAIN_PROCESS_ERROR_KINDS.has(event.kind) && {
           $exception_fingerprint: `app-diagnostic:${event.kind}`,
         }),
@@ -2667,7 +1879,6 @@ function writeObservabilityError(message: string, error: unknown): void {
   process.stderr.write(`${message}\n${details}\n`);
 }
 
-/** A chat's audit metadata, without any per-turn counters or outcome. */
 function chatEntryMetadata(
   entry: AgentAuditEntry,
 ): Omit<
@@ -2694,7 +1905,6 @@ function chatEntryMetadata(
     ...(entry.model ? { model: entry.model } : {}),
     ...(entry.agentId ? { agentId: entry.agentId } : {}),
     ...(entry.requestedModel ? { requestedModel: entry.requestedModel } : {}),
-    ...(entry.modelRouting ? { modelRouting: entry.modelRouting } : {}),
     ...(entry.serviceTier ? { serviceTier: entry.serviceTier } : {}),
     ...(entry.aiCreditsRouted ? { aiCreditsRouted: true } : {}),
     ...(entry.modelGatewayRouted ? { modelGatewayRouted: true } : {}),
@@ -2712,10 +1922,59 @@ function chatEntryMetadata(
   };
 }
 
-/**
- * The `chat:` session keys a saved entry of this chat may begin with, the
- * current one first: an entry ID holds the worktree ID of when it was made.
- */
+function chatSessionKey(
+  projectId: string,
+  worktreeId: string,
+  chatId: string,
+  daemonRunId?: string,
+): string {
+  const key = `chat:${projectId}/${worktreeId}/${chatId}`;
+  return daemonRunId === undefined ? key : `${key}#${daemonRunId}`;
+}
+
+function chatTurnStartedEvent(
+  entry: AgentAuditEntry,
+  options: Pick<
+    ChatTranscriptStartOptions,
+    | 'projectId'
+    | 'worktreeId'
+    | 'chatId'
+    | 'provider'
+    | 'workspaceLabel'
+    | 'repoId'
+    | 'repoLabel'
+    | 'initiationSource'
+  >,
+): ChatTurnUsageEvent {
+  return {
+    version: 1,
+    id: `chat-turn-started:${entry.id}`,
+    type: 'chat_turn_started',
+    timestamp: entry.startedAt,
+    workspaceId: options.projectId,
+    workspaceLabel: options.workspaceLabel,
+    worktreeId: options.worktreeId,
+    repoId: options.repoId,
+    repoLabel: options.repoLabel,
+    provider: options.provider,
+    initiationSource: options.initiationSource ?? 'unknown',
+    chatId: options.chatId,
+    auditEntryId: entry.id,
+    model: entry.model,
+    ...(entry.agentId ? { agentId: entry.agentId } : {}),
+    turnStartedAt: entry.startedAt,
+  };
+}
+
+async function readDayFile(path: string): Promise<string> {
+  try {
+    return await readFile(path, 'utf8');
+  } catch (error) {
+    if (isErrnoException(error) && error.code === 'ENOENT') return '';
+    throw error;
+  }
+}
+
 function savedChatKeys(
   projectId: string,
   worktreeId: string,
@@ -2726,7 +1985,6 @@ function savedChatKeys(
   );
 }
 
-/** `savedChatKeys` for a session key; any other key is only itself. */
 function savedChatKeysOfKey(key: string): readonly string[] {
   const match = /^chat:([^/]+)\/([^/]+)\/(.+)$/.exec(key);
   const [, projectId, worktreeId, chatId] = match ?? [];
@@ -2742,10 +2000,6 @@ function startsWithSavedChatKey(
   return keys.some((key) => entry.id.startsWith(`${key}:`));
 }
 
-/**
- * Matches a saved owner ID that names this worktree (see
- * `worktreeSavedReferences`); with no worktree, an absent owner.
- */
 function savedWorktreeOwnerMatcher(
   projectId: string,
   worktreeId: string | undefined,
@@ -2755,11 +2009,6 @@ function savedWorktreeOwnerMatcher(
   return (owner) => owner !== undefined && savedReferences.includes(owner);
 }
 
-/**
- * An entry as the service publishes it: an owner saved under a worktree's
- * older ID, and a worktree link target's, name the worktree by its current ID.
- * The entry's own ID and transcript path keep their saved form.
- */
 function withCurrentWorktreeOwner(entry: AgentAuditEntry): AgentAuditEntry {
   const { projectId, worktreeId, linkTarget } = entry;
   const currentWorktreeId =
@@ -2788,7 +2037,6 @@ function withCurrentWorktreeOwner(entry: AgentAuditEntry): AgentAuditEntry {
   };
 }
 
-/** Matches a record of this worktree, saved under its ID or an older one. */
 function savedWorktreeRecordMatcher(
   projectId: string,
   worktreeId: string,
@@ -3217,7 +2465,6 @@ async function readClaudeAuthStatus(
 ): Promise<ClaudeAuthStatus | null> {
   try {
     const status = await host.claude.checkAuthStatus('usage-refresh');
-    // An answer that could not verify the account is unknown, not signed out.
     if (status.probeFailed === true) return null;
     const detailParts = status.detail?.match(/^(.*?)\s+\((.*)\)$/);
     return {
@@ -3232,14 +2479,6 @@ async function readClaudeAuthStatus(
   }
 }
 
-/**
- * Resolve the friendly full subscription label for the Claude Usage card. Picks
- * the richest available raw plan string — preferring the enriched tier
- * (`planType`, which distinguishes Max 5x/20x and Team/Team Premium) over the
- * coarse `subscriptionType` and the raw `rateLimitTier` — then runs it through
- * the shared catalog so it renders as e.g. `Claude Max 20x`. Unknown strings
- * fall through to a title-cased passthrough, so nothing is silently dropped.
- */
 function claudeSubscriptionLabel(
   authStatus: ClaudeAuthStatus | null,
   usageDetails: ClaudeUsageDetails | null,
@@ -3253,23 +2492,12 @@ function claudeSubscriptionLabel(
     : undefined;
 }
 
-/**
- * Friendly Codex/ChatGPT subscription label, or undefined when the plan type is
- * absent or unrecognized. Mirrors `claudeSubscriptionLabel`'s guard so a
- * `chatgpt` account with a null or `'unknown'` plan type renders a clean card
- * instead of an editorialized `ChatGPT Unknown` suffix.
- */
 function codexSubscriptionLabel(
   rawPlanType: string | null | undefined,
 ): string | undefined {
   return subscriptionLabelForPlanType('codex', rawPlanType) ?? undefined;
 }
 
-/**
- * Resolve the Claude usage endpoint. Production always uses the real Anthropic
- * URL; under the build-time E2E gate (Doc 6 §3, Doc 11) it points at the mock
- * server's `/api/oauth/usage`. Dead-code-eliminated from production.
- */
 function resolveClaudeUsageUrl(): string {
   if (__CANOPY_E2E__) {
     const mockBaseUrl = process.env.CANOPY_MOCK_LLM_BASE_URL;
@@ -3313,13 +2541,6 @@ function claudeCredentialFailureMessage(
   }
 }
 
-/**
- * Kind counterpart of {@link claudeCredentialFailureMessage}: credential
- * store failures are auth problems (signing in again rewrites the stored
- * credential), while a platform without a supported store can never provide
- * live usage and an unreadable OS username is environmental, not fixable by
- * re-auth.
- */
 function claudeCredentialFailureKind(
   reason: ClaudeOauthCredentialsReadFailureReason,
 ): ProviderUsageErrorInfo['kind'] {
@@ -3426,16 +2647,6 @@ export interface PipelineExecutionStateSyncInput {
   jobs: ExecutionState['jobs'];
 }
 
-/**
- * Iteration number for a retry attempt's *final* (non-historical) steps.
- *
- * A `RetryAttempt` snapshot carries no `iteration_count` (unlike the live job),
- * so it must be derived from the recorded history. Derive it from the highest
- * explicit `iteration` rather than `history.length + 1`: a `CANOPY_JOB_RESTART`
- * resets `iteration_count`, so numbering is not guaranteed contiguous or
- * 1-based, and a length-based guess could collide with an earlier iteration's
- * observability key and silently merge two iterations' audit entries.
- */
 function finalIterationForAttempt(
   iterationHistory: readonly { iteration: number }[] | undefined,
 ): number {
@@ -3449,15 +2660,9 @@ function finalIterationForAttempt(
   return Math.max(1, highest) + 1;
 }
 
-/** Bounds the responses held for chats whose turn ended; see revival. */
 const MAX_HELD_ACCOUNT_PROXY_RESPONSES = 256;
 const MAX_HELD_ACCOUNT_PROXY_CHATS = 200;
 
-/**
- * The resumed attempt a step state or output belongs to: 0 before any
- * recovery. The runner leaves `recovery` off output before the first
- * recovery, so a missing number is recovery 0.
- */
 function pipelineStepRecovery(recovery: number | undefined): number {
   return recovery !== undefined &&
     Number.isSafeInteger(recovery) &&
@@ -3466,11 +2671,6 @@ function pipelineStepRecovery(recovery: number | undefined): number {
     : 0;
 }
 
-/**
- * One audit entry per step attempt, iteration and resumed attempt
- * (CAN-7305): a step resumed after a pause bills on its own route, so it
- * gets its own entry. Keys before any recovery are unchanged.
- */
 function buildPipelineStepObservabilityKey(options: {
   executionId: string;
   jobId: string;
@@ -3484,11 +2684,9 @@ function buildPipelineStepObservabilityKey(options: {
   return `pipeline:${options.executionId}/${options.jobId}/${options.stepId}/${String(options.attempt)}${iteration >= 2 ? `/i${String(iteration)}` : ''}${recovery >= 1 ? `/r${String(recovery)}` : ''}`;
 }
 
-/** Output a resumed attempt wrote before its running state arrived. */
 const MAX_HELD_RECOVERY_OUTPUT_KEYS = 16;
 const MAX_HELD_RECOVERY_OUTPUT_BYTES = 64 * 1024;
 
-/** The basis a known step route bills on; the route decides it alone. */
 function stepRouteBillingBasis(
   route: StepBillingRoute,
 ): AgentAuditBillingBasis {
@@ -3502,7 +2700,6 @@ function stepRouteBillingBasis(
   }
 }
 
-/** The audit status a terminal step state closes its entry with. */
 function pipelineStepAuditStatus(
   status: StepResult['status'],
 ): AgentAuditStatus {
@@ -3524,9 +2721,6 @@ function serializedSnapshotForComparison(
   snapshot: AgentObservabilitySnapshot,
 ): SerializedObservabilitySnapshot {
   const text = JSON.stringify(snapshot, null, 2);
-  // Only the direct usage.updatedAt value is volatile. Match the exact
-  // top-level JSON layout and encoded value; an unexpected shape must take
-  // the normal write path rather than accidentally ignore retained content.
   const marker = '\n  "usage": {\n    "updatedAt": ';
   const markerAt = text.indexOf(marker);
   if (markerAt < 0 || text.indexOf(marker, markerAt + marker.length) >= 0) {
@@ -3575,8 +2769,6 @@ function snapshotOwnedFileIdentity(info: {
   size: bigint;
   mtimeNs: bigint;
 }): string {
-  // Rename can update ctime. These fields identify the staged inode and its
-  // written contents across that rename; retain destination ctime afterward.
   return `${info.dev}:${info.ino}:${info.size}:${info.mtimeNs}`;
 }
 
@@ -3623,8 +2815,6 @@ function estimatePendingRecordBytes(value: unknown): number {
         return FLUSH_BYTE_TRIGGER;
       }
       let bytes = 64;
-      // Enumerate lazily and inspect descriptors, so enqueue never evaluates
-      // arbitrary diagnostic getters or materializes every child value.
       for (const key in current) {
         if (!Object.prototype.hasOwnProperty.call(current, key)) continue;
         const descriptor = Object.getOwnPropertyDescriptor(current, key);
@@ -3681,15 +2871,8 @@ export function sanitizeTurnDispatchSlowDiagnostic(
   };
 }
 
-/** Bounded history re-reads when a worktree purge races the probe. */
 const HISTORY_PURGE_RETRIES = 3;
 
-/**
- * A workflow scope's transcript leaves main only for its pinned owner, under
- * the selection the request was admitted with: a switch away and back during
- * the read changes the revision even though the owner matches again. Other
- * projects' transcripts do not depend on the selection.
- */
 async function assertWorkflowAuditTranscriptAccess(
   projectId: string,
   worktreeId: string | undefined,
@@ -3713,38 +2896,29 @@ export interface ObservabilityReadRouteState {
   readonly generation: number;
 }
 
+const MAX_DAEMON_RUN_STARTS = 256;
+
+const UNKNOWN_PROVIDER_START: ProviderStartSnapshot = {
+  providerAccountIdentity: null,
+  billingAccountKind: 'unknown',
+};
+
 export class ObservabilityService {
   private readonly codexAccountListeners = new Set<() => void>();
-  /**
-   * Monotonic Codex account fence generation (CAN-9909). Every transition
-   * fence advances this generation and invalidates in-flight Codex usage
-   * reads; only a read started at the current generation after cutover is
-   * confirmed can advance `codexAccountUsageClearedGeneration` to clear it.
-   */
   private codexAccountFenceGeneration = 0;
   private codexAccountUsageClearedGeneration = 0;
-  /**
-   * Monotonic cutover generations (CAN-9909): a failed or skipped suspend
-   * latches `codexAccountUnconfirmedCutoverGeneration` unless superseded by a
-   * confirmed cutover at a newer generation, blocking all Codex usage reads
-   * until a later confirmed cutover replaces the shared app-server.
-   */
   private codexAccountConfirmedCutoverGeneration = 0;
   private codexAccountUnconfirmedCutoverGeneration = 0;
   private readonly listeners = new Set<
     (event: AgentObservabilityUpdateEvent) => void
   >();
   private readonly openEntries = new Map<string, OpenAuditEntry>();
-  /** CAN-5828: the audit entry each delivered interface tool call belongs to. */
   private readonly interfaceToolCallEntryIds = new Map<string, string>();
-  /** Canonical turn state, not raw items, decides undispatched turns' entries. */
   private turnStateAudit = false;
-  /** Each chat's autonomous turns awaiting their first root output. */
   private readonly pendingAutonomousTurns = new Map<
     string,
     PendingAutonomousTurn[]
   >();
-  /** The last autonomous turn each chat opened an entry for. */
   private readonly openedAutonomousTurnIds = new Map<string, string>();
   private readonly codexSubagentUsageByChat = new Map<
     string,
@@ -3764,17 +2938,11 @@ export class ObservabilityService {
   private readonly retiringTranscriptStates = new Set<TranscriptSidecarState>();
   private pendingTranscriptIndexRecords: TranscriptIndexRecord[] = [];
   private readonly finalizedPipelineStepKeys = new Set<string>();
-  /**
-   * Output of a resumed attempt that arrived before the state that opens its
-   * entry, by step key; replayed when the entry opens (CAN-7305).
-   */
   private readonly heldRecoveryOutputs = new Map<
     string,
     { chunks: string[]; bytes: number }
   >();
   private readonly pipelineOutputBuffers = new Map<string, string>();
-  private droppedPipelineOutputChunks = 0;
-  private droppedPipelineOutputBytes = 0;
   private recentEntries: AgentAuditEntry[] = [];
   private pendingPersistedEntries: AgentAuditEntry[] = [];
   private pendingUsageMetricEvents: UsageMetricEvent[] = [];
@@ -3790,20 +2958,12 @@ export class ObservabilityService {
     string,
     ChatTurnUsageEvent
   >();
-  // CAN-9905: core-daemon writes the diagnostics log; main only sends.
   private readonly diagnosticsOutbox = new DaemonDiagnosticsOutbox();
-  // Earlier-process entries have no transcript state; reopening one corrupts it.
   private readonly finalizedChatEntryIdsInProcess = new Set<string>();
   private usageProviders = {
     claude: createEmptyProviderUsage('claude'),
     codex: createEmptyProviderUsage('codex'),
   };
-  /**
-   * When the usage read behind each published Claude/Codex summary started
-   * (CAN-9814 rule 1): consumers judge a
-   * summary by its read's start, not by when it was published. A summary no
-   * read produced has none.
-   */
   private readonly usageReadBySummary = new WeakMap<
     ProviderUsageSummary,
     QuotaObservation
@@ -3827,7 +2987,6 @@ export class ObservabilityService {
   >();
   private claudeUsageEventOrder = 0;
   private claudeUsageAuthDisagreement = false;
-  /** The latest Claude auth answer could not verify the account. */
   private claudeUsageAuthInconclusive = false;
   private claudeUsageRefreshDebounce: {
     trailing: ReturnType<typeof setTimeout> | null;
@@ -3838,10 +2997,14 @@ export class ObservabilityService {
   private copilotUsage: ProviderUsageSummary | null = null;
   private unsubscribeCopilotUsage: (() => void) | null = null;
   private unsubscribeAccountProxyResponses: (() => void) | null = null;
-  /**
-   * Proxied responses of a chat whose turn had already ended, by audit key,
-   * kept in case a late event reopens that turn.
-   */
+  private readonly importedDaemonRuns = new Set<string>();
+  private readonly daemonRunProxyUsage = new DaemonRunAccountProxyUsage();
+  private readonly daemonRunStarts = new Map<
+    string,
+    Readonly<Record<'claude' | 'codex', ProviderStartSnapshot>>
+  >();
+  private readonly unpublishedEntryIds = new Set<string>();
+  private readonly worktreePurgedAt = new Map<string, number>();
   private readonly closedTurnAccountProxyResponses = new Map<
     string,
     AccountProxyResponse[]
@@ -3877,7 +3040,6 @@ export class ObservabilityService {
     PipelineExecutionLineage
   >();
   private readonly observedTaskEntryIdsByKey = new Map<string, string>();
-  /** Pipeline task rows can outlive the bounded recent list while lineage loads. */
   private readonly retainedPipelineEntriesByKey = new Map<
     string,
     AgentAuditEntry
@@ -3886,17 +3048,8 @@ export class ObservabilityService {
     string,
     AgentAuditEntry
   >();
-  /**
-   * Plan usage event ids already counted on some audit entry, rebuilt from
-   * the stored `planEvents.eventIds` on start. Unlike the bounded recent
-   * entries, it still knows an id after its turn has been evicted.
-   */
   private readonly countedPlanUsageEventIds = new Set<string>();
   private storedStateLoad: Promise<void> | null = null;
-  /**
-   * Plan events recorded while `start()` loads that index. They are counted
-   * once it is complete, so a replay during start-up is still recognized.
-   */
   private plansAwaitingCountedIds: Array<{
     event: PlanUsageEvent;
     target: PlanUsageTarget | null;
@@ -3973,7 +3126,6 @@ export class ObservabilityService {
           ? this.host.accounts.peekBillingAccountKind(provider)
           : undefined,
     });
-    // Turns can start before the service's own start finishes loading.
     this.unsubscribeAccountProxyResponses = this.host.accountProxy.onResponse(
       (response): void => {
         this.observeAccountProxyResponse(response);
@@ -3986,12 +3138,9 @@ export class ObservabilityService {
       return;
     }
     this.started = true;
-    // Hold plan events from the first await, while dispose() can wait.
     this.plansAwaitingCountedIds = [];
     this.storedStateLoad = this.loadStoredStateAndCountPlans();
     await this.storedStateLoad;
-    // A local-only build reads usage only when the user opens a surface
-    // that shows it (refreshProviderUsage).
     if (allowsAutomaticCall('usage.anthropic-poll')) {
       await this.refreshUsageAdapters();
     }
@@ -4005,8 +3154,6 @@ export class ObservabilityService {
   private workflowAvailabilityHydration: Promise<void> | undefined;
 
   private async hydrateStartupWorkflowAvailability(): Promise<void> {
-    // Never put a vault/sidecar read on start()'s critical path. One file at a
-    // time bounds I/O, with a macrotask gap before and between files.
     const entries = this.recentEntries.filter(isWorkflowAuditTranscript);
     for (const entry of entries) {
       await yieldToEventLoop();
@@ -4047,10 +3194,6 @@ export class ObservabilityService {
     this.host.pricing.prewarm();
   }
 
-  /**
-   * Loads the stored entries and counted plan ids, then counts the plan
-   * events held meanwhile. `dispose()` waits for it so none are lost.
-   */
   private async loadStoredStateAndCountPlans(): Promise<void> {
     try {
       await this.startHostServices();
@@ -4068,10 +3211,8 @@ export class ObservabilityService {
     } finally {
       const awaiting = this.plansAwaitingCountedIds ?? [];
       this.plansAwaitingCountedIds = null;
-      // One object per turn, so two held events for it add up.
       const pinnedById = new Map<string, PlanUsageTarget>();
       for (const { event, target } of awaiting) {
-        // An event no turn matched when it arrived is not counted, as before.
         if (!target) continue;
         const pinned = pinnedById.get(target.entry.id) ?? target;
         pinnedById.set(pinned.entry.id, pinned);
@@ -4081,11 +3222,6 @@ export class ObservabilityService {
     }
   }
 
-  /**
-   * Runs the one-time cost history repair in the background, after start-up
-   * work settles. Waits for the OpenAI price list so old Codex delegations
-   * are not marked repaired while still unpriced.
-   */
   private scheduleCostHistoryRepair(attempt = 0): void {
     this.costHistoryRepairTimer = setTimeout((): void => {
       this.costHistoryRepairTimer = null;
@@ -4111,17 +3247,11 @@ export class ObservabilityService {
             : undefined,
         commit: (): Promise<void> => this.commitCostRepairs(),
         isCancelled: (): boolean => this.disposing,
-      }).catch((): void => {
-        /* No marker is written on failure, so the next start retries. */
-      });
+      }).catch((): void => {});
     }, COST_HISTORY_REPAIR_DELAY_MS);
     this.costHistoryRepairTimer.unref?.();
   }
 
-  /**
-   * Applies a repaired cost only when the live entry still matches the
-   * scanned snapshot, so a turn that moved on keeps its newer state.
-   */
   private appendCostRepair(repaired: AgentAuditEntry): void {
     const live = this.recentEntries.find((entry) => entry.id === repaired.id);
     if (
@@ -4137,8 +3267,6 @@ export class ObservabilityService {
       this.enqueueAuditEntry(repaired);
       return;
     }
-    // Take only the repaired cost fields; the live entry may hold newer
-    // metadata (plan events, context) recorded while the repair ran.
     const merged: AgentAuditEntry = {
       ...live,
       ...(repaired.totalCostUsd === undefined
@@ -4173,7 +3301,6 @@ export class ObservabilityService {
         (entry) => entry.costRepair !== undefined,
       );
     await this.flush();
-    // The first flush may only await a write that began before the repairs.
     if (pendingRepair()) await this.flush();
     if (pendingRepair()) {
       throw new Error('Cost history repair entries were not written');
@@ -4189,13 +3316,6 @@ export class ObservabilityService {
     };
   }
 
-  /**
-   * The native Codex sign-in changed (`account/updated`, or a transition
-   * main applied; see {@link noteCodexAccountTransition}). Listeners run
-   * before the replacement usage read starts, while the overview still holds
-   * the previous account's Codex summary (CAN-9909); see
-   * {@link isCodexAccountUsagePending}.
-   */
   onCodexAccountUpdated(listener: () => void): () => void {
     this.codexAccountListeners.add(listener);
     return (): void => {
@@ -4210,11 +3330,6 @@ export class ObservabilityService {
     );
   }
 
-  /**
-   * Whether the Codex summary may still describe the account before the last
-   * sign-in change: true until a confirmed post-cutover usage read of the new
-   * account settles.
-   */
   isCodexAccountUsagePending(): boolean {
     return (
       this.codexAccountUsageClearedGeneration <
@@ -4225,16 +3340,6 @@ export class ObservabilityService {
     );
   }
 
-  /**
-   * A Codex sign-in change main applied itself (a managed or terminal
-   * sign-in, or a confirmed auth transition), which `account/updated` on the
-   * admin connection may never report. Always fences the cached Codex summary
-   * with a monotonic generation; latches an unconfirmed cutover generation when
-   * `cutoverConfirmed === false` (failed/skipped suspend), clears it when a
-   * same-or-newer `cutoverConfirmed === true` settles, and starts a
-   * replacement usage read only once no drain or unconfirmed cutover remains
-   * (CAN-9909).
-   */
   noteCodexAccountTransition(options?: {
     readonly cutoverConfirmed?: boolean;
     readonly cutoverGeneration?: number;
@@ -4267,15 +3372,11 @@ export class ObservabilityService {
 
   private fenceCodexAccountUsage(): void {
     this.codexAccountFenceGeneration += 1;
-    // Supersede any in-flight Codex usage read started before this fence so
-    // it can never clear the fence or republish the previous account.
     this.beginProviderUsageRefresh('codex');
     for (const listener of Array.from(this.codexAccountListeners)) {
       try {
         listener();
       } catch (error) {
-        // A failing subscriber must not strand the sign-in transition or skip
-        // masking the usage overview.
         logMainProcessWarn(
           'observability: codex account fence listener failed',
           {
@@ -4290,8 +3391,6 @@ export class ObservabilityService {
         try {
           listener({ type: 'usage', usage: overview });
         } catch (error) {
-          // A failing usage subscriber must not prevent sign-in cutover or
-          // worker suspension from proceeding (CAN-9909).
           logMainProcessWarn(
             'observability: codex account fence usage subscriber failed',
             {
@@ -4303,7 +3402,6 @@ export class ObservabilityService {
     }
   }
 
-  /** Current usage overview without copying the audit history. */
   getUsageOverview(): AgentUsageOverview {
     return this.buildUsageOverview();
   }
@@ -4317,7 +3415,6 @@ export class ObservabilityService {
     return this.usageProviders[provider];
   }
 
-  /** When the current native usage summary's read started. */
   nativeUsageReadObservation(
     provider: MergedUsageRefreshProvider,
   ): QuotaObservation | undefined {
@@ -4327,7 +3424,6 @@ export class ObservabilityService {
     return this.usageReadBySummary.get(this.usageProviders[provider]);
   }
 
-  /** Carry a summary's read observation onto the summary that replaces it. */
   private carryUsageReadObservation(
     from: ProviderUsageSummary,
     to: ProviderUsageSummary,
@@ -4349,7 +3445,6 @@ export class ObservabilityService {
     return { ...this.loadAuditOverview(), usage: this.buildUsageOverview() };
   }
 
-  /** The snapshot without provider account usage, which stays host-fed. */
   loadAuditOverview(): Omit<AgentObservabilitySnapshot, 'usage'> {
     const overview = this.savedAuditOverview();
     return {
@@ -4358,12 +3453,6 @@ export class ObservabilityService {
     };
   }
 
-  /**
-   * An audit events item from core-daemon's feed, whose rows main published
-   * earlier, as main publishes them now: current transcript availability,
-   * which can change without an audit change, and current worktree owners
-   * (CAN-9905).
-   */
   projectFeedItem(
     item: ObservabilityAuditEventsItem,
   ): ObservabilityAuditEventsItem {
@@ -4392,7 +3481,6 @@ export class ObservabilityService {
     return withCurrentWorktreeOwner(this.projectTranscriptAvailability(entry));
   }
 
-  /** The overview as persisted: entries keep the owners they were saved with. */
   private savedAuditOverview(): Omit<AgentObservabilitySnapshot, 'usage'> {
     return {
       version: 1,
@@ -4404,18 +3492,10 @@ export class ObservabilityService {
     };
   }
 
-  /**
-   * `probeTranscriptAvailability: false` is for metadata-only callers such as
-   * Share Run: workflow rows report only already-authenticated availability,
-   * so no sealed sidecar is opened for rows the caller will discard.
-   */
   async loadHistory(
     request: AgentAuditHistoryRequest,
     options: { probeTranscriptAvailability?: boolean } = {},
   ): Promise<AgentAuditHistoryResponse> {
-    // The availability probe awaits vault and sealed-file I/O after the
-    // persisted rows are read. A worktree purge that completes meanwhile makes
-    // those rows stale, so read again; the bounded last attempt skips the probe.
     for (let attempt = 1; ; attempt += 1) {
       const generation = this.persistedHistoryGeneration;
       const response = await this.loadHistoryPage(
@@ -4431,20 +3511,10 @@ export class ObservabilityService {
     }
   }
 
-  /**
-   * Bumped when a worktree purge completes. History, viewer reads and
-   * availability probes that awaited across a purge discard their result.
-   */
   private persistedHistoryGeneration = 0;
 
-  /** The generation at which each sealed scope (worktree id) was last purged. */
   private readonly scopePurgeGenerations = new Map<string, number>();
 
-  /**
-   * Read-only state for the daemon observability read route (CAN-9905). While
-   * Electron main stays the single writer, any pending write, active turn or
-   * generation advance during a daemon read sends the caller back in process.
-   */
   readRouteState(): ObservabilityReadRouteState {
     return {
       pendingWrites:
@@ -4461,12 +3531,6 @@ export class ObservabilityService {
     };
   }
 
-  /**
-   * Scoped durability check for Share Run (CAN-9905): returns true only when
-   * the last flush failed or unflushed audit/transcript records exist for the
-   * target `(projectId, worktreeId, chatId)` session. Unrelated active turns
-   * in other chats never block sharing a fully persisted session.
-   */
   hasPendingSessionWrites(
     projectId: string,
     worktreeId: string,
@@ -4495,11 +3559,6 @@ export class ObservabilityService {
     return false;
   }
 
-  /**
-   * Bump the history generation for every purge. Sealed scopes are keyed by
-   * worktree id alone, so only a workflow-project purge clears that scope's
-   * availability or invalidates its in-flight reads.
-   */
   private finishWorktreePurge(projectId: string, worktreeId: string): void {
     this.routeReadGeneration += 1;
     this.persistedHistoryGeneration += 1;
@@ -4510,19 +3569,10 @@ export class ObservabilityService {
     this.scopePurgeGenerations.set(worktreeId, this.persistedHistoryGeneration);
   }
 
-  /** Whether this sealed scope was purged after `generation` was captured. */
   private scopePurgedSince(scopeId: string, generation: number): boolean {
     return (this.scopePurgeGenerations.get(scopeId) ?? 0) > generation;
   }
 
-  /**
-   * A history page the daemon read from the persisted audit rows (CAN-9905),
-   * as main publishes it: workflow transcript availability is probed and
-   * projected (Vault-sealed sidecars stay in main, CAN-9055), and the context
-   * workspace and current worktree owners are set, exactly as for a page read
-   * in process. The daemon route discards the result if a write or purge
-   * lands meanwhile.
-   */
   async enrichHistoryPage(
     page: AgentAuditHistoryResponse,
   ): Promise<AgentAuditHistoryResponse> {
@@ -4534,7 +3584,6 @@ export class ObservabilityService {
     };
   }
 
-  /** One history row as the service publishes it. */
   private publishHistoryEntry(entry: AgentAuditEntry): AgentAuditEntry {
     const projected = this.projectTranscriptAvailability(entry);
     const contextWorkspaceId = resolveAuditContextWorkspaceId(projected);
@@ -4551,7 +3600,6 @@ export class ObservabilityService {
   ): Promise<AgentAuditHistoryResponse> {
     await this.loadRetentionDaysFromPreferences();
 
-    // A worktree's history includes entries saved under its older ID.
     const matchesSavedOwner =
       request.projectId && request.worktreeId
         ? savedWorktreeOwnerMatcher(request.projectId, request.worktreeId)
@@ -4568,9 +3616,7 @@ export class ObservabilityService {
     let filenames: string[] = [];
     try {
       filenames = await readdir(auditDir);
-    } catch {
-      // No audit directory yet.
-    }
+    } catch {}
 
     const auditDayWindow = buildAuditDayWindow(
       request.startDate,
@@ -4605,9 +3651,7 @@ export class ObservabilityService {
             persistedEntries.set(entry.id, entry);
           }
         }
-      } catch {
-        // Ignore corrupt day files.
-      }
+      } catch {}
 
       const deduped = new Map<string, AgentAuditEntry>(persistedEntries);
       for (const entry of this.recentEntries) {
@@ -4650,9 +3694,6 @@ export class ObservabilityService {
     if (probeTranscriptAvailability)
       for (const entry of selectPage().page)
         await this.hydrateWorkflowTranscriptAvailability(entry);
-    // A turn can finalize while the probe is pending. Select, filter and page
-    // again from live rows, so the response neither regresses a finalized row
-    // nor returns a row that no longer matches the request.
     const { filtered, startIndex, page } = selectPage();
     const entries = page.map((entry) => this.publishHistoryEntry(entry));
     const nextCursor =
@@ -4673,9 +3714,7 @@ export class ObservabilityService {
       let filenames: string[] = [];
       try {
         filenames = await readdir(auditDir);
-      } catch {
-        // No audit directory yet.
-      }
+      } catch {}
       const auditDayWindow = buildAuditDayWindow(
         request.startDate,
         request.endDate,
@@ -4710,9 +3749,7 @@ export class ObservabilityService {
               entriesById.set(entry.id, entry);
             }
           }
-        } catch {
-          // Ignore corrupt day files.
-        }
+        } catch {}
       }
       for (const entry of this.recentEntries) {
         if (this.isEntryWithinRetention(entry)) {
@@ -4736,15 +3773,12 @@ export class ObservabilityService {
       request.startDate,
       request.endDate,
       {
-        // Token tab counts intentionally hydrate older chat-turn events that
-        // predate inline usage-event token persistence.
         hydrateChatTurnTokens:
           dataset.kind === 'tab-counts' && dataset.tab === 'tokens',
         hydrateChatTurnCost:
           dataset.kind === 'tab-counts' && dataset.tab === 'cost',
       },
     );
-    // The charts add the same delegation spend as the summary and table.
     const events =
       dataset.tab === 'cost' || dataset.tab === 'tokens'
         ? [
@@ -4828,9 +3862,7 @@ export class ObservabilityService {
           if (!event || !isUsageEventWithinRetention(event)) continue;
           upsertUsageEventById(eventsById, event);
         }
-      } catch {
-        // skip corrupt day files
-      }
+      } catch {}
     }
 
     for (const event of this.pendingUsageMetricEvents) {
@@ -5027,9 +4059,7 @@ export class ObservabilityService {
             entriesById.set(entry.id, entry);
           }
         }
-      } catch {
-        // Ignore corrupt day files.
-      }
+      } catch {}
     }
 
     return entriesById;
@@ -5044,9 +4074,7 @@ export class ObservabilityService {
     let filenames: string[] = [];
     try {
       filenames = await readdir(usageDir);
-    } catch {
-      // No usage-event directory yet.
-    }
+    } catch {}
 
     const window = buildAuditDayWindow(request.startDate, request.endDate);
     const eventsById = new Map<string, UsageMetricEvent>();
@@ -5085,9 +4113,7 @@ export class ObservabilityService {
             addEvent(event);
           }
         }
-      } catch {
-        // Ignore corrupt or disappearing day files.
-      }
+      } catch {}
     }
 
     for (const event of this.pendingUsageMetricEvents) {
@@ -5151,9 +4177,7 @@ export class ObservabilityService {
     let filenames: string[] = [];
     try {
       filenames = await readdir(auditDir);
-    } catch {
-      // Pending and recent entries below remain queryable without disk.
-    }
+    } catch {}
 
     const sortedFiles = filenames
       .filter((name) => isAuditFileInsideWindow(name, {}))
@@ -5172,9 +4196,7 @@ export class ObservabilityService {
             entriesById.set(entry.id, entry);
           }
         });
-      } catch {
-        // Ignore corrupt or disappearing audit day files.
-      }
+      } catch {}
     }
 
     for (const entry of this.pendingPersistedEntries) {
@@ -5219,11 +4241,6 @@ export class ObservabilityService {
     this.loadedManagedDelegationAuditDays.add(day);
   }
 
-  /**
-   * Whether the audit entry an Audit Trail transcript belongs to is a Bot's
-   * (CAN-8201), so a remote copy can drop its Bot memory text. An entry this
-   * computer cannot find is unknown.
-   */
   async auditTranscriptBotMemoryOrigin(
     request: unknown,
   ): Promise<BotMemoryOrigin> {
@@ -5264,16 +4281,9 @@ export class ObservabilityService {
     return botMemoryOriginForAuditEntry(found);
   }
 
-  // Only successful sealed content writes or authenticated cold reads establish
-  // availability. Neither plaintext audit flags nor transcript indexes do.
   private readonly workflowTranscriptAvailability = new Map<string, boolean>();
   private readonly workflowTranscriptWrites = new Set<string>();
   private workflowTranscriptWriteEpoch = 0;
-  /**
-   * The write epoch of each sealed path's latest write. Probes and viewer reads
-   * compare only their own path, so a flush of another transcript never
-   * discards a result. One number per sealed path written in this process.
-   */
   private readonly workflowTranscriptLastWrite = new Map<string, number>();
 
   private bumpWorkflowTranscriptWrite(path: string): void {
@@ -5310,9 +4320,7 @@ export class ObservabilityService {
       available =
         this.workflowTranscriptAvailability.get(auditTranscriptPath(entry)) ===
         true;
-    } catch {
-      // Invalid retained scope identity is unavailable, never a plaintext read.
-    }
+    } catch {}
     return { ...entry, hasTranscript: available };
   }
 
@@ -5335,8 +4343,6 @@ export class ObservabilityService {
         identity,
         (): boolean => this.disposing,
       );
-      // Cache positive facts only: a temporarily unavailable vault or file can
-      // recover on a later user-triggered history read without a new append.
       if (
         available &&
         !this.workflowTranscriptWrittenSince(path, epoch) &&
@@ -5346,9 +4352,7 @@ export class ObservabilityService {
         !this.workflowTranscriptAvailability.has(path)
       )
         this.rememberWorkflowTranscriptAvailability(path, true);
-    } catch {
-      // Fail closed; do not cache key/open failures so a recovered vault retries.
-    }
+    } catch {}
   }
 
   async loadTranscript(
@@ -5380,9 +4384,6 @@ export class ObservabilityService {
           entry.startedAt === request.startedAt &&
           entry.eventType === request.eventType,
       );
-      // A legacy workflow turn may be labelled as an ordinary chat; its id
-      // still names the workflow project, so it resolves like other workflow
-      // rows and is never read from a plaintext sidecar.
       const workflowProjectChat = isWorkflowProjectChatRequest(request);
       const needsAuditIdentity =
         request.eventType === 'pipeline_editor' ||
@@ -5419,8 +4420,6 @@ export class ObservabilityService {
           (workflowProjectChat && !identity))
       )
         return { type: 'not_available' };
-      // CAN-8244 phase 01f2: a workflow scope's transcript only for its
-      // pinned owner, checked before the read and again after it.
       if (retained?.projectId !== undefined) {
         retainedScope = {
           projectId: retained.projectId,
@@ -5440,7 +4439,6 @@ export class ObservabilityService {
             'utf8',
           );
     } catch {
-      // Like the success path, a stale read must not override a newer write.
       if (
         sealedPath &&
         !this.workflowTranscriptWrites.has(sealedPath) &&
@@ -5459,7 +4457,6 @@ export class ObservabilityService {
     } catch {
       return { type: 'not_available' };
     }
-    // A purge that completed during the read removed this sealed transcript.
     if (
       sealedPath &&
       this.scopePurgedSince(basename(dirname(sealedPath)), readGeneration)
@@ -5484,7 +4481,6 @@ export class ObservabilityService {
         state.request.eventType === request.eventType &&
         state.request.startedAt === request.startedAt,
     );
-    // For sealed workflow transcripts only authenticated lines may contribute prompts.
     return projectAuditTranscript(
       contents,
       TRANSCRIPT_MAX_BYTES,
@@ -5493,11 +4489,6 @@ export class ObservabilityService {
     );
   }
 
-  /**
-   * The active audit-retention window in days. Exposed so callers that build on
-   * audit data (e.g. run sharing) can explain *why* a session has no entries
-   * rather than reporting a bare absence.
-   */
   getRetentionDays(): number {
     return this.retentionDays;
   }
@@ -5514,9 +4505,6 @@ export class ObservabilityService {
   }
 
   recordAppDiagnostic(event: AppDiagnosticRecord): void {
-    // `app-events/` and the error reports forwarded to PostHog are global: no
-    // worktree or chat identifier may reach either, whatever the caller
-    // assembled.
     const sanitized = sanitizeAppDiagnosticRecord(event);
     reportAppDiagnosticToDesktopInstrumentation(
       this.host.instrumentation,
@@ -5544,7 +4532,6 @@ export class ObservabilityService {
       event.type === 'plan_approved'
     ) {
       if (this.plansAwaitingCountedIds) {
-        // Pin the turn now: a later turn may be current when it is counted.
         this.plansAwaitingCountedIds.push({
           event,
           target: this.findPlanUsageTarget(event),
@@ -5565,10 +4552,6 @@ export class ObservabilityService {
     }
   }
 
-  /**
-   * Reads the counted ids from every stored audit line, and restores plan
-   * counts a stale snapshot is missing so a skipped replay loses nothing.
-   */
   private async loadCountedPlanUsageEventIds(): Promise<void> {
     let filenames: string[];
     try {
@@ -5625,10 +4608,8 @@ export class ObservabilityService {
     if (event.type === 'plan_updated') {
       return;
     }
-    // A replay may target a newer turn than the one that counted it.
     if (this.countedPlanUsageEventIds.has(event.id)) return;
 
-    // A pinned turn that has since left the recent entries is still counted.
     const target = pinned
       ? (this.findPlanUsageTarget({
           ...event,
@@ -5637,7 +4618,6 @@ export class ObservabilityService {
       : this.findPlanUsageTarget(event);
     if (!target || !countPlanUsageEvent(target.entry, event)) return;
     this.countedPlanUsageEventIds.add(event.id);
-    // Late transcript publication rewrites the turn from its own copy.
     for (const state of [
       ...Array.from(this.transcriptStates.values()),
       ...Array.from(this.retiringTranscriptStates),
@@ -5656,7 +4636,6 @@ export class ObservabilityService {
     }
   }
 
-  /** The chat turn a plan event belongs to: its explicit entry, else the current one. */
   private findPlanUsageTarget(event: PlanUsageEvent): PlanUsageTarget | null {
     const isChatTurnEntry = (entry: AgentAuditEntry): boolean =>
       entry.eventType === 'worktree_chat' ||
@@ -5789,47 +4768,41 @@ export class ObservabilityService {
     options: ChatTranscriptStartOptions & {
       model?: string;
       agentId?: string;
-      /**
-       * The selection the turn started with; pass it when it differs from
-       * `model` (an Agent id, for example). Defaults to `model`, so every
-       * chat entry with a model records it. Set once here; the served-model
-       * overwrites of `model` never touch it.
-       */
       requestedModel?: string;
       modelSource?: AgentAuditEntry['modelSource'];
       executionHarness?: AgentAuditEntry['executionHarness'];
       serviceTier?: string;
       aiCreditsRouted?: boolean;
-      /**
-       * The account proxy serves the turn (CAN-4020). Its billing basis stays
-       * unknown until proxy accounting lands (CAN-4022).
-       */
       accountProxyRouted?: boolean;
-      modelRouting?: AgentAuditEntry['modelRouting'];
-      /**
-       * Who started the turn for analytics, when that differs from the
-       * `initiationSource` that drives dispatch behavior.
-       */
       turnTrigger?: UsageInitiationSource;
+      daemonRun?: EndedDaemonRun;
     },
   ): void {
-    const key = `chat:${options.projectId}/${options.worktreeId}/${options.chatId}`;
+    const { daemonRun } = options;
+    const key = chatSessionKey(
+      options.projectId,
+      options.worktreeId,
+      options.chatId,
+      daemonRun?.turnRunId,
+    );
     if (this.openEntries.has(key)) {
       this.finalizeOpenEntry(key, 'interrupted', 'Superseded by a new turn');
     }
-    // A dispatched turn supersedes wakes whose output has not arrived.
     this.pendingAutonomousTurns.delete(key);
-    // A new turn closes the last one for good.
     this.closedTurnAccountProxyResponses.delete(key);
-    const providerSnapshot = this.captureProviderStartSnapshot(
-      options.provider,
-      options.accountProxyRouted === true,
-    );
+    const daemonStart = daemonRun && this.takeDaemonRunStart(daemonRun);
+    const providerSnapshot =
+      daemonStart && options.accountProxyRouted !== true
+        ? daemonStart
+        : this.captureProviderStartSnapshot(
+            options.provider,
+            options.accountProxyRouted === true,
+          );
 
-    const startedAt = new Date().toISOString();
+    const startedAt = new Date(
+      daemonRun?.startedAtMs ?? Date.now(),
+    ).toISOString();
     const isPlanExplore = options.projectId === PLAN_EXPLORE_CHAT_PROJECT_ID;
-    // Every chat in the workflow project is a workflow assistant turn, even a
-    // steering turn whose earlier audit row has aged out of recent history.
     const eventType: AgentAuditEventType =
       options.assistantMode === 'app-advisor'
         ? 'app_advisor'
@@ -5842,10 +4815,11 @@ export class ObservabilityService {
               ? 'standalone_chat'
               : 'worktree_chat';
     const timestampId = `${key}:${startedAt}`;
-    // Very short consecutive turns may start in the same millisecond.
-    const auditId = this.recentEntries.some((entry) => entry.id === timestampId)
-      ? `${timestampId}:${randomUUID()}`
-      : timestampId;
+    const auditId = daemonRun
+      ? daemonTurnEntryId(daemonRun)
+      : this.recentEntries.some((entry) => entry.id === timestampId)
+        ? `${timestampId}:${randomUUID()}`
+        : timestampId;
     const codexSubagentUsageTracker =
       options.provider === 'codex'
         ? this.getOrCreateCodexSubagentChatTracker(key)
@@ -5884,7 +4858,6 @@ export class ObservabilityService {
       ...(requestedModel !== undefined ? { requestedModel } : {}),
       serviceTier: options.serviceTier,
       ...(options.aiCreditsRouted ? { aiCreditsRouted: true } : {}),
-      ...(options.modelRouting ? { modelRouting: options.modelRouting } : {}),
       ...(usedOrganizationGateway(options) ? { modelGatewayRouted: true } : {}),
       tokens: defaultTokens(),
       messageCount: 0,
@@ -5918,10 +4891,7 @@ export class ObservabilityService {
                 chatId: options.chatId,
               }
             : isPlanExplore
-              ? // The plan-explore chat lives inside the Explore modal under the
-                // synthetic plan-explore scope, which is not a navigable
-                // worktree-chat target, so it carries no Inspect link.
-                undefined
+              ? undefined
               : options.isStandalone
                 ? buildStandaloneChatLinkTarget(
                     options.standaloneProjectId ?? options.worktreeId,
@@ -5986,29 +4956,212 @@ export class ObservabilityService {
     startAuditOperation(this.host, key, entry);
     this.upsertRecentEntry(entry);
 
-    const startedUsageEvent: ChatTurnUsageEvent = {
-      version: 1,
-      id: `chat-turn-started:${entry.id}`,
-      type: 'chat_turn_started',
-      timestamp: startedAt,
-      workspaceId: options.projectId,
-      workspaceLabel: options.workspaceLabel,
-      worktreeId: options.worktreeId,
-      repoId: options.repoId,
-      repoLabel: options.repoLabel,
-      provider: options.provider,
-      initiationSource: options.initiationSource ?? 'unknown',
-      chatId: options.chatId,
-      auditEntryId: entry.id,
-      model: entry.model,
-      ...(entry.agentId ? { agentId: entry.agentId } : {}),
-      turnStartedAt: startedAt,
-    };
+    const startedUsageEvent = chatTurnStartedEvent(entry, options);
     this.chatTurnUsageStartsByAuditEntryId.set(entry.id, startedUsageEvent);
     this.recordUsageMetricEvent(startedUsageEvent);
   }
 
-  /** One SDK query can span several user turns; its session totals survive teardown. */
+  noteDaemonChatTurnStarted(turnRunId: string): void {
+    for (const oldest of this.daemonRunStarts.keys()) {
+      if (this.daemonRunStarts.size < MAX_DAEMON_RUN_STARTS) break;
+      this.daemonRunStarts.delete(oldest);
+    }
+    this.daemonRunStarts.set(turnRunId, {
+      claude: this.peekProviderStartSnapshot('claude'),
+      codex: this.peekProviderStartSnapshot('codex'),
+    });
+  }
+
+  private takeDaemonRunStart(run: EndedDaemonRun): ProviderStartSnapshot {
+    const { provider, turnRunId } = run;
+    const start = this.daemonRunStarts.get(turnRunId);
+    this.daemonRunStarts.delete(turnRunId);
+    if (provider !== 'claude' && provider !== 'codex')
+      return UNKNOWN_PROVIDER_START;
+    this.host.accounts.warmIdentity(provider, 'audit-entry-start');
+    return start?.[provider] ?? UNKNOWN_PROVIDER_START;
+  }
+
+  async recordDaemonChatTurn(turn: DaemonChatTurnImport): Promise<boolean> {
+    const { run } = turn;
+    const entryId = daemonTurnEntryId(run);
+    if (!this.importedDaemonRuns.has(run.turnRunId)) {
+      await this.storedStateLoad?.catch((): void => undefined);
+      await getClaudeSessionCostLedger().load();
+      const stored = await this.readStoredDaemonTurn(run, entryId);
+      const usageOnly =
+        turn.usageOnly ||
+        (this.worktreePurgedAt.get(
+          `${run.scope.workspaceId}/${run.scope.worktreeId}`,
+        ) ?? -1) >= run.startedAtMs;
+      if (!stored.usage || (!stored.entry && !usageOnly)) {
+        const options = {
+          ...turn.start,
+          projectId: run.scope.workspaceId,
+          worktreeId: run.scope.worktreeId,
+          chatId: run.scope.chatId,
+          provider: run.provider,
+          initiationSource: run.initiationSource,
+        };
+        if (stored.entry) {
+          const started = chatTurnStartedEvent(stored.entry, options);
+          this.chatTurnUsageStartsByAuditEntryId.set(entryId, started);
+          this.recordUsageMetricEvent(started);
+          this.recordChatTurnCompletedUsageEvent(stored.entry);
+        } else this.replayDaemonChatTurn({ ...turn, usageOnly }, options);
+      }
+      this.importedDaemonRuns.add(run.turnRunId);
+      this.daemonRunProxyUsage.forget(run);
+    }
+    for (let tries = 0; tries < 2; tries += 1) {
+      await this.flush();
+      if (!this.holdsDaemonTurnWrites(entryId)) {
+        await getClaudeSessionCostLedger()
+          .flush()
+          .catch((): void => undefined);
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private async readStoredDaemonTurn(
+    run: EndedDaemonRun,
+    entryId: string,
+  ): Promise<{ readonly entry?: AgentAuditEntry; readonly usage: boolean }> {
+    const [audit, usage] = await Promise.all([
+      readDayFile(
+        getAgentObservabilityAuditDayFilePath(
+          toIsoDay(new Date(run.startedAtMs)),
+        ),
+      ),
+      readDayFile(
+        getAgentObservabilityUsageEventsDayFilePath(
+          toIsoDay(new Date(run.end.endedAtMs)),
+        ),
+      ),
+    ]);
+    const entry = audit
+      .split('\n')
+      .filter((line) => line.includes(run.turnRunId))
+      .map((line) => {
+        const parsed = safeJsonParse(line);
+        return parsed ? normalizeAuditEntry(parsed) : null;
+      })
+      .filter((each) => each?.id === entryId && each.status !== 'running')
+      .pop();
+    return {
+      ...(entry && { entry }),
+      usage: usage.includes(
+        JSON.stringify(`chat-turn-completed:${entryId}`).slice(1, -1),
+      ),
+    };
+  }
+
+  private replayDaemonChatTurn(
+    { run, frames, start, usageOnly }: DaemonChatTurnImport,
+    options: Pick<
+      ChatTranscriptStartOptions,
+      'projectId' | 'worktreeId' | 'chatId' | 'provider' | 'initiationSource'
+    >,
+  ): void {
+    const { projectId, worktreeId, chatId } = options;
+    const entryId = daemonTurnEntryId(run);
+    const key = chatSessionKey(projectId, worktreeId, chatId, run.turnRunId);
+    this.unpublishedEntryIds.add(entryId);
+    try {
+      this.startChatTurn({
+        ...options,
+        ...start,
+        submittedText: start.originalUserText,
+        planMode: run.planMode,
+        turnSource: run.turnSource,
+        executionHarness: run.executionHarness,
+        ...(run.model !== null ? { model: run.model } : {}),
+        ...(run.requestedModel !== null
+          ? { requestedModel: run.requestedModel }
+          : {}),
+        ...(run.serviceTier !== null ? { serviceTier: run.serviceTier } : {}),
+        ...(run.sdkSessionId !== null
+          ? { sdkSessionId: run.sdkSessionId }
+          : {}),
+        ...(run.userMessageId !== null
+          ? { userMessageId: run.userMessageId }
+          : {}),
+        skillSuggestionEligible:
+          !usageOnly &&
+          run.turnSource === 'person' &&
+          start.originalUserText.length > 0,
+        ...daemonRunRouting(run),
+        daemonRun: run,
+      });
+      const served = this.daemonRunProxyUsage.of(run);
+      const started = this.openEntries.get(key);
+      if (started && served) started.entry.accountProxy = served;
+      if (usageOnly) this.transcriptStates.delete(key);
+      if (run.provider === 'claude')
+        this.beginClaudeQuery(key, run.startedFrom);
+      for (const frame of frames)
+        try {
+          this.observeChatEvent(
+            projectId,
+            worktreeId,
+            chatId,
+            daemonChatEvent(run.executionHarness, frame),
+            undefined,
+            run.turnRunId,
+          );
+        } catch (error) {
+          writeObservabilityError(
+            '[observability] failed to read a frame of a daemon chat turn',
+            error,
+          );
+        }
+      const openEntry = this.openEntries.get(key);
+      if (openEntry) {
+        openEntry.entry.completedAt = new Date(run.end.endedAtMs).toISOString();
+        openEntry.canonicalDurations = new Map([
+          [
+            run.turnId,
+            { durationMs: run.end.durationMs, pausedMs: run.end.pausedMs },
+          ],
+        ]);
+      }
+      if (!usageOnly) this.unpublishedEntryIds.delete(entryId);
+      this.finalizeOpenEntry(
+        key,
+        DAEMON_TURN_STATUSES[run.end.outcome],
+        run.end.error ??
+          (run.end.outcome === 'failed'
+            ? daemonTurnFailure(frames)
+            : undefined),
+      );
+    } finally {
+      this.unpublishedEntryIds.delete(entryId);
+      this.openEntries.delete(key);
+      this.finalizedChatEntryIdsInProcess.delete(entryId);
+      if (run.provider === 'claude') this.endClaudeQuery(key);
+      this.claudeTaskTrackers.delete(key);
+      this.codexSubagentUsageByChat.delete(key);
+    }
+  }
+
+  private holdsDaemonTurnWrites(entryId: string): boolean {
+    return (
+      this.pendingPersistedEntries.some(({ id }) => id === entryId) ||
+      this.pendingUsageMetricEvents.some(
+        (event) => 'auditEntryId' in event && event.auditEntryId === entryId,
+      ) ||
+      [
+        ...Array.from(this.transcriptStates.values()),
+        ...Array.from(this.retiringTranscriptStates),
+      ].some(
+        ({ request, queuedLines }) =>
+          request.id === entryId && queuedLines.length > 0,
+      )
+    );
+  }
+
   beginClaudeQuery(
     queryId: string,
     startedFrom?: { sessionId: string; fork: boolean },
@@ -6032,8 +5185,6 @@ export class ObservabilityService {
   ): boolean {
     const sessionId = readString(data, 'session_id')?.trim();
     const totals = readClaudeRunningTotals(data);
-    // Terminal-worker synthetic results have no session identity and keep
-    // their existing direct-assignment accounting outside the session ledger.
     if (!sessionId || !totals) return false;
     const cost = getClaudeSessionCostLedger().recordResult(key, {
       sessionId,
@@ -6076,7 +5227,6 @@ export class ObservabilityService {
     return true;
   }
 
-  /** Called only after the canonical ledger has committed a correlated pickup. */
   observeSteeringInput(
     options: Pick<
       ChatTranscriptStartOptions,
@@ -6097,7 +5247,6 @@ export class ObservabilityService {
   ): void {
     const key = `chat:${options.projectId}/${options.worktreeId}/${options.chatId}`;
     if (!options.startsTurn) {
-      // In-turn pickup extends the existing prompt stream, never its root identity.
       if (this.openEntries.has(key))
         this.seedTranscript(key, {
           provider: options.provider,
@@ -6129,8 +5278,6 @@ export class ObservabilityService {
       ...options,
       model: previous?.model,
       agentId: previous?.agentId,
-      // An entry written before `requestedModel` existed has none, so its
-      // steer inherits the served model as the requested one.
       requestedModel: previous?.requestedModel ?? previous?.model,
       modelSource: previous?.modelSource,
       executionHarness: previous?.executionHarness,
@@ -6270,14 +5417,29 @@ export class ObservabilityService {
     );
   }
 
+  private matchesChatTurn(key: string, owner?: ChatTurnAuditOwner): boolean {
+    if (owner?.expectedUserMessageId === undefined) return true;
+    const entry = this.openEntries.get(key)?.entry;
+    if (entry?.autonomous && owner.expectedExecutionTurnId !== undefined)
+      return (
+        this.openedAutonomousTurnIds.get(key) === owner.expectedExecutionTurnId
+      );
+    return entry?.userMessageId === owner.expectedUserMessageId;
+  }
+
   observeChatEvent(
     projectId: string,
     worktreeId: string,
     chatId: string,
     data: unknown,
+    owner?: ChatTurnAuditOwner,
+    daemonRunId?: string,
   ): void {
-    const key = `chat:${projectId}/${worktreeId}/${chatId}`;
-    if (!isRecord(data)) {
+    const key = chatSessionKey(projectId, worktreeId, chatId, daemonRunId);
+    if (
+      !isRecord(data) ||
+      (this.openEntries.has(key) && !this.matchesChatTurn(key, owner))
+    ) {
       return;
     }
     skillSuggestionTurnRecorder.observe(key, data);
@@ -6306,8 +5468,6 @@ export class ObservabilityService {
       const ownedKey = `${key}:delegation:${child.delegationId}`;
       let owned = this.transcriptStates.get(ownedKey);
       const openParent = this.openEntries.get(key)?.entry;
-      // An autonomous wake reports the previous prompt's message id as the
-      // parent, so a run created after the open turn started belongs to it.
       const launchedInOpenTurn =
         openParent !== undefined &&
         child.createdAt >= Date.parse(openParent.startedAt);
@@ -6326,8 +5486,6 @@ export class ObservabilityService {
             candidate.chatId === chatId &&
             candidate.userMessageId === child.parentTurnId,
         );
-      // A parent id no entry records (Claude's turn id before any prompt was
-      // dispatched) keeps the open-turn compatibility path.
       const parentEntry = matchedParentEntry ?? openParent;
       const ownedEntry =
         owned?.delegationRunGeneration === child.runGeneration
@@ -6352,14 +5510,10 @@ export class ObservabilityService {
         },
         child,
       );
-      // Retained snapshots can settle managed audit entries after a restart,
-      // but are not live output belonging in any parent transcript.
       if (replay) return;
       const entry = ownedEntry ?? parentEntry;
       if (!entry) return;
       if (!owned || owned.delegationRunGeneration !== child.runGeneration) {
-        // A retained delegation can launch another generation from a new
-        // parent turn. Keep any queued old writes on their original sidecar.
         this.initializeTranscriptState(ownedKey, entry);
         owned = this.transcriptStates.get(ownedKey);
         if (!owned) return;
@@ -6372,7 +5526,6 @@ export class ObservabilityService {
       const priorItems = owned.delegationItems;
       if (owned.closed) delete owned.delegationItems;
 
-      // Once content no longer fits the delegation share, record status only.
       const statusOnlyRecord = {
         ...data,
         delegation: { ...child, transcriptMode: 'patch', transcript: [] },
@@ -6454,9 +5607,6 @@ export class ObservabilityService {
         (openEntryForCodexEvent.entry.provider !== 'codex' &&
           openEntryForCodexEvent.entry.executionHarness !== 'codex'))
     ) {
-      // Native child events may arrive after a turn closes or during an
-      // unrelated provider's turn. Keep them pending without reviving a chat
-      // or relabeling/mutating that provider's audit entry.
       this.observeIdleCodexSubagentEvent(key, idleCodexEvent);
       return;
     }
@@ -6472,15 +5622,12 @@ export class ObservabilityService {
         isTerminalChatEventData(data) &&
         this.pendingAutonomousTurns.get(key)?.[0]?.ended === true
       ) {
-        // A turn that ended with no root output still sends its terminal.
         this.pendingAutonomousTurns.get(key)?.shift();
       }
     }
 
     const openEntry = this.openEntries.get(key);
     if (!openEntry) {
-      // A late Claude child frame never reopens a completed entry, but its
-      // output still belongs in that entry's transcript.
       if (isClaudeChildFrame(data))
         void this.appendFinalizedChatTranscriptRecord(
           projectId,
@@ -6510,27 +5657,19 @@ export class ObservabilityService {
         undefined,
     );
 
-    // Provider-agnostic and ahead of the provider dispatch, because a
-    // structured auth failure is Canopy's own event: it matches neither
-    // `isClaudeEventShape` nor `isCodexEventShape` nor the normalized `error`
-    // branch below, so without this it was dropped here and the web Portal —
-    // which reconstructs a shared run from this sidecar's JSONL — could never
-    // replay one, whatever `parseAgentTranscriptLines` allowlists (CAN-1814).
-    // Deliberately scoped to this one type so nothing else changes shape.
     if (data.type === CANOPY_AUTH_FAILURE_EVENT_TYPE) {
       this.appendTranscriptRecord(key, data);
       return;
     }
 
-    // Where the account proxy moved the chat to another account (CAN-4021):
-    // kept in the sidecar so a replayed transcript shows the line too.
-    if (data.type === CANOPY_ACCOUNT_PROXY_SWITCH_EVENT_TYPE) {
+    if (
+      data.type === CANOPY_ACCOUNT_PROXY_SWITCH_EVENT_TYPE ||
+      data.type === CANOPY_SESSION_RESTART_EVENT_TYPE
+    ) {
       this.appendTranscriptRecord(key, data);
       return;
     }
 
-    // Keep actual Claude launch skips in sidecar replays without recording
-    // plugin paths or admission digests.
     if (data.type === CANOPY_CLAUDE_MODS_SKIPPED_EVENT_TYPE) {
       this.appendTranscriptRecord(key, data);
       return;
@@ -6554,10 +5693,6 @@ export class ObservabilityService {
       return;
     }
 
-    // Codex emits this Canopy-owned compatibility envelope when the runtime
-    // fails before (or instead of) a native turn.failed event. Preserve only
-    // the validated failure shape so transcript replayers can surface the
-    // durable error without widening the Codex sidecar allowlist.
     if (provider === 'codex' && isSyntheticCodexErrorResult(data)) {
       this.appendTranscriptRecord(key, data);
       return;
@@ -6598,7 +5733,6 @@ export class ObservabilityService {
         }
         return;
       }
-      // Cursor shares only the normalized session-init and error paths below.
       if (data.type !== 'system' && data.type !== 'error') return;
     }
 
@@ -6665,17 +5799,6 @@ export class ObservabilityService {
     const timestamp = new Date().toISOString();
     const repoLabel = sourceEntry.repoLabel ?? repoLabelFromPrUrl(pr.prUrl);
     const entry: AgentAuditEntry = {
-      // Build a bounded id from the stable, short PR number rather than the
-      // slugified full PR URL. `sourceEntry.id` is already long, and appending a
-      // ~100-char URL slug pushed the result past the 128-char telemetry
-      // `clientTurnId` limit. A bare PR number is not unique across repos
-      // (different repos in the same worktree routinely share PR numbers), so we
-      // also include the short `repoLabel` (owner/repo) to avoid cross-repo
-      // collisions when two repos produce a PR in the same chat turn from the
-      // same `sourceEntry`. When `repoLabel` is unavailable we fall back to the
-      // full PR URL, which is unique per repo; the mapping-layer `clampId`
-      // remains the bounding safety net. `seenManualPrCreateKeys` still keys on
-      // the full `dedupeKey` for dedupe fidelity.
       id: `${sourceEntry.id}:manual-pr:${repoLabel ?? pr.prUrl}:${pr.prNumber}`,
       eventType: 'pr_generation',
       status: 'success',
@@ -6819,7 +5942,7 @@ export class ObservabilityService {
           openEntry &&
           subtype === 'task_notification'
         ) {
-          this.enqueueAuditEntry(openEntry.entry, 'subagent_ended');
+          this.enqueueAuditEntry(openEntry.entry);
         }
       }
     }
@@ -6937,8 +6060,6 @@ export class ObservabilityService {
               toolUseId &&
               (toolName === 'Bash' ||
                 toolName === 'bash' ||
-                // Windows Claude sessions expose `PowerShell` in place of
-                // `Bash`; `gh pr create` looks the same either way.
                 toolName === 'PowerShell') &&
               commandText &&
               commandLooksLikePrCreate(commandText)
@@ -7021,8 +6142,6 @@ export class ObservabilityService {
           }
         }
         if (provider === 'antigravity' && usage) {
-          // The native turn reports reasoning as a subset of output, and its
-          // counters are per prompt. Keep the provider and do not add it twice.
           openEntry.entry.tokens.reasoningOutputTokens = readNumber(
             usage,
             'reasoning_tokens',
@@ -7150,8 +6269,6 @@ export class ObservabilityService {
       itemType === 'collab_agent_tool_call' &&
       readString(item, 'tool') === 'spawnAgent'
     ) {
-      // Receiver ids and the requested model can arrive only on completion.
-      // Counters stay with item.started; this records child metadata only.
       openEntry.codexSubagentUsageTracker?.observeSpawnItem(item);
       this.updateCodexSubagentAudit(openEntry);
       return;
@@ -7275,19 +6392,6 @@ export class ObservabilityService {
     }
   }
 
-  /**
-   * Live token accounting from streamed `thread.token_usage.updated` records
-   * (the pipeline runners project these from raw app-server notifications).
-   *
-   * Codex `tokenUsage.last` is one upstream response completion, while
-   * `tokenUsage.total` is a cumulative thread snapshot. A provider turn can
-   * contain several responses, and one audit entry can contain several turns,
-   * so audit totals advance by the cumulative snapshot delta. A cumulative
-   * reset starts a new epoch and contributes the latest response once.
-   *
-   * Older projected records without cumulative fields retain the turn-keyed
-   * replacement behavior as a compatibility fallback.
-   */
   private observeCodexTokenUsage(
     openEntry: OpenAuditEntry,
     event: Record<string, unknown>,
@@ -7351,26 +6455,20 @@ export class ObservabilityService {
         : hasCodexTokenUsage(latestUsage)
           ? latestUsage
           : cumulativeUsage;
-      // OpenAI bills the long-context rate per request: `latestUsage` is this
-      // one request, so its input decides where its tokens go. The split only
-      // starts on an entry with no earlier usage, so it covers every request.
-      const firstRequest =
+      if (
         openEntry.codexLongContextTokens === undefined &&
         openEntry.entry.tokens.input === 0 &&
-        openEntry.entry.tokens.output === 0;
-      if (firstRequest) openEntry.codexLongContextTokens = {};
+        openEntry.entry.tokens.output === 0
+      )
+        openEntry.codexLongContextTokens = {};
       const threshold = codexLongContextThreshold(
         openEntry.entry.model,
         this.host.pricing.current(),
       );
       if (openEntry.codexLongContextTokens !== undefined) {
         if (threshold === undefined) {
-          // Pricing isn't loaded (or the model has no rule), so this request
-          // can't be classified: an incomplete split must not be trusted, and
-          // pricing falls back to the summed input.
           delete openEntry.codexLongContextTokens;
         } else if ((latestUsage.inputTokens ?? 0) > threshold) {
-          if (firstRequest) openEntry.codexFirstRequestLongContext = true;
           openEntry.codexLongContextTokens = addCodexTokenUsage(
             openEntry.codexLongContextTokens,
             increment,
@@ -7410,8 +6508,6 @@ export class ObservabilityService {
     if (!hasCodexTokenUsage(usage)) {
       return;
     }
-    // Usage records without an id share one compatibility bucket, preserving
-    // the historical single-turn overwrite behavior.
     const turnId = readCodexEventTurnId(event) ?? '';
     const perTurnUsage = (openEntry.codexTurnTokenUsage ??= new Map<
       string,
@@ -7428,8 +6524,6 @@ export class ObservabilityService {
     };
     perTurnUsage.set(turnId, updated);
 
-    // Adjust only this compatibility bucket so cumulative contributions from
-    // other provider turns and threads remain intact.
     openEntry.entry.tokens.input +=
       (updated.inputTokens ?? 0) - (previous?.inputTokens ?? 0);
     openEntry.entry.tokens.output +=
@@ -7600,17 +6694,10 @@ export class ObservabilityService {
     this.upsertRecentEntry(openEntry.entry);
   }
 
-  /** From now on canonical turn state decides undispatched turns' entries. */
   enableTurnStateAudit(): void {
     this.turnStateAudit = true;
   }
 
-  /**
-   * Receipt turn state announces each autonomous turn, such as a wake, before
-   * its provider frames arrive. A dispatched Claude turn starts autonomous
-   * until it binds to its prompt, and a stopped turn delivers nothing more,
-   * so neither keeps its place.
-   */
   observeTurnState(
     scope: { projectId: string; worktreeId: string; chatId: string },
     state: Pick<PersistedChatTurnState, 'current' | 'lastEnded'>,
@@ -7642,7 +6729,6 @@ export class ObservabilityService {
         ended: false,
       });
     }
-    // Bounded: a dispatch clears the rest.
     if (pending.length > 0)
       this.pendingAutonomousTurns.set(key, pending.slice(-4));
     else this.pendingAutonomousTurns.delete(key);
@@ -7654,18 +6740,11 @@ export class ObservabilityService {
     chatId: string,
     status: AgentAuditStatus,
     error?: string,
-    /**
-     * `setupFailure`: the turn failed before its provider ran, so an
-     * unrecognized failure is reported as `setup` rather than `other`.
-     */
-    options?: { setupFailure?: boolean },
+    options?: ChatTurnAuditOwner & { setupFailure?: boolean },
   ): void {
-    this.finalizeOpenEntry(
-      `chat:${projectId}/${worktreeId}/${chatId}`,
-      status,
-      error,
-      options,
-    );
+    const key = `chat:${projectId}/${worktreeId}/${chatId}`;
+    if (!this.matchesChatTurn(key, options)) return;
+    this.finalizeOpenEntry(key, status, error, options);
   }
 
   pauseChatTurn(projectId: string, worktreeId: string, chatId: string): void {
@@ -7753,8 +6832,6 @@ export class ObservabilityService {
     const openEntry = this.openEntries.get(
       `chat:${projectId}/${worktreeId}/${chatId}`,
     );
-    // Only the entry that was open when the call was delivered records it;
-    // a later turn of the chat never does, even one started in the same ms.
     if (!openEntry || openEntry.entry.id !== entryId) return;
     const calls = (openEntry.entry.interfaceToolCalls ??= []);
     if (calls.length < INTERFACE_TOOL_CALLS_PER_ENTRY) calls.push({ ...call });
@@ -7888,8 +6965,6 @@ export class ObservabilityService {
               .then((text) => Buffer.byteLength(text))
               .catch(async (error: unknown): Promise<number | undefined> => {
                 if (isErrnoException(error) && error.code === 'ENOENT') {
-                  // ENOENT can also come from a vault dependency. Establish
-                  // that the sidecar itself is absent before treating it as new.
                   return stat(path).then(
                     (): undefined => undefined,
                     (missing: unknown): number | undefined =>
@@ -7898,8 +6973,6 @@ export class ObservabilityService {
                         : undefined,
                   );
                 }
-                // A vault/corruption/permission failure is not an empty file.
-                // Drop this late record; retry discovery for the next one.
                 return undefined;
               })
           : await stat(path)
@@ -7942,11 +7015,6 @@ export class ObservabilityService {
     this.enqueueTranscriptRecord(transcriptState, payload);
   }
 
-  /**
-   * A wake's first root output opens its own entry with the chat's metadata
-   * and fresh counters. Its terminal frame closes it, as a dispatched turn's
-   * does, so the entry keeps the terminal's usage and cost.
-   */
   private openAutonomousTurnEntry(
     key: string,
     projectId: string,
@@ -7988,7 +7056,6 @@ export class ObservabilityService {
       ...(turn.userMessageId ? { userMessageId: turn.userMessageId } : {}),
     };
     const accountProxyRouted = previous.billingBasis === 'account_proxy';
-    // A new turn closes the last one for good.
     this.closedTurnAccountProxyResponses.delete(key);
     const providerSnapshot = this.captureProviderStartSnapshot(
       entry.provider,
@@ -8004,7 +7071,6 @@ export class ObservabilityService {
       providerAccountIdentity: providerSnapshot.providerAccountIdentity,
       billingAccountKind: providerSnapshot.billingAccountKind,
       ...(accountProxyRouted ? { accountProxyRouted: true } : {}),
-      // A wake continues on its own, with no new prompt from anyone.
       turnTrigger: 'automation',
       seenCodexItems: new Set<string>(),
       seenBillableToolItemIds: new Set<string>(),
@@ -8077,7 +7143,6 @@ export class ObservabilityService {
       seenCompactionIds: new Set<string>(),
       ...(codexSubagentUsageTracker ? { codexSubagentUsageTracker } : {}),
     });
-    // Responses the reopened turn sent before the event that reopened it.
     for (const response of this.closedTurnAccountProxyResponses.get(key) ??
       []) {
       entry.accountProxy = addAccountProxyResponse(
@@ -8101,8 +7166,6 @@ export class ObservabilityService {
   private initializeTranscriptState(key: string, entry: AgentAuditEntry): void {
     const previous = this.transcriptStates.get(key);
     if (previous && previous.queuedLines.length > 0) {
-      // Keep the closed sidecar reachable until its queued/in-flight append
-      // finishes, even if a new root starts before the scheduled flush.
       previous.closed = true;
       delete previous.delegationItems;
       this.retiringTranscriptStates.add(previous);
@@ -8239,8 +7302,6 @@ export class ObservabilityService {
     transcriptState.firstAppendSucceeded = true;
     const openEntry = this.openEntries.get(transcriptState.key);
     if (openEntry && !transcriptState.closed) {
-      // Legacy rows already advertise a transcript. Their first sealed append
-      // must still replace legacy-format provenance, independently of that bit.
       if (transcriptState.workflowIdentity || !openEntry.entry.hasTranscript)
         this.enqueueTranscriptIndexRecord(openEntry.entry, transcriptState);
       if (!openEntry.entry.hasTranscript) {
@@ -8265,8 +7326,6 @@ export class ObservabilityService {
         transcriptState,
       );
     if (!transcriptState.finalizedEntry.hasTranscript) {
-      // A late plan/context/lineage upsert may precede the first sidecar write.
-      // Preserve that newer audit snapshot when publishing transcript availability.
       const latestEntry = this.recentEntries.find(
         (entry) => entry.id === transcriptState.finalizedEntry?.id,
       );
@@ -8365,7 +7424,6 @@ export class ObservabilityService {
             historyLimit: MAX_CODEX_SUBAGENTS_PER_ENTRY,
           })
         : undefined;
-    // A restored step keeps the child usage it already recorded.
     codexSubagentUsageTracker?.beginEntry(observedEntry.subagents ?? []);
     if (codexSubagentUsageTracker) {
       this.codexPipelineSubagentTrackerKeys.add(key);
@@ -8407,14 +7465,6 @@ export class ObservabilityService {
     this.upsertRecentEntry(observedEntry);
   }
 
-  /**
-   * Records the model that actually served a chat turn when the session
-   * swapped it after dispatch (a credits-routed Codex turn whose picked native
-   * model becomes the credits gateway model). `requestedModel` keeps the
-   * selection the turn started with. Like `updateObservedTask`, only
-   * `modelGatewayRouted` is recomputed: the swap never runs on an
-   * organization gateway route, so `billingBasis` cannot change here.
-   */
   setChatTurnServedModel(sessionKey: string, model: string): void {
     const openEntry = this.openEntries.get(`chat:${sessionKey}`);
     if (!openEntry || openEntry.entry.model === model) {
@@ -8432,11 +7482,6 @@ export class ObservabilityService {
     this.enqueueAuditEntry(openEntry.entry);
   }
 
-  /**
-   * Records the route a chat session actually applied once it settles: the
-   * turn's audit entry starts from the decision made when the session was
-   * created, and the proxy may have stopped being ready before spawn.
-   */
   setChatTurnAccountProxyRouted(sessionKey: string, routed: boolean): void {
     const openEntry = this.openEntries.get(`chat:${sessionKey}`);
     if (!openEntry || (openEntry.accountProxyRouted === true) === routed) {
@@ -8445,12 +7490,11 @@ export class ObservabilityService {
     this.applyAccountProxyRoute(openEntry, routed);
   }
 
-  /**
-   * One proxied response of a chat session: its open turn records the account
-   * that served it (CAN-4021). Subagents in the chat's own process share its
-   * route, so their requests count for the turn too.
-   */
   private observeAccountProxyResponse(response: AccountProxyResponse): void {
+    if (response.daemonTurn) {
+      this.daemonRunProxyUsage.hold(response, Date.now());
+      return;
+    }
     const key = `chat:${response.sessionId}`;
     const openEntry = this.openEntries.get(key);
     if (!openEntry) {
@@ -8468,7 +7512,6 @@ export class ObservabilityService {
     response: AccountProxyResponse,
   ): void {
     const held = this.closedTurnAccountProxyResponses.get(key) ?? [];
-    // Map order is insertion order; re-inserting marks the chat most recent.
     this.closedTurnAccountProxyResponses.delete(key);
     if (held.length < MAX_HELD_ACCOUNT_PROXY_RESPONSES) held.push(response);
     this.closedTurnAccountProxyResponses.set(key, held);
@@ -8481,12 +7524,6 @@ export class ObservabilityService {
     }
   }
 
-  /**
-   * The account proxy served this task, found out after it started (a
-   * helper's route, a pipeline step's outputs). Its billing basis stays
-   * unknown and no native account is credited until proxy accounting lands
-   * (CAN-4022).
-   */
   markObservedTaskAccountProxyRouted(key: string): void {
     const openEntry = this.openEntries.get(key);
     if (!openEntry) return;
@@ -8671,6 +7708,7 @@ export class ObservabilityService {
     projectId: string,
     worktreeId: string,
   ): Promise<void> {
+    this.worktreePurgedAt.set(`${projectId}/${worktreeId}`, Date.now());
     if (this.flushTimer) {
       clearTimeout(this.flushTimer);
       this.flushTimer = null;
@@ -8679,7 +7717,6 @@ export class ObservabilityService {
     await this.enqueuePersistenceTask(async (): Promise<void> => {
       await this.runFlush();
 
-      // Records saved under the worktree's older ID are the worktree's too.
       const ownsRecord = savedWorktreeRecordMatcher(projectId, worktreeId);
       const chatKeyPrefixes = worktreeSavedReferences(
         projectId,
@@ -8760,8 +7797,6 @@ export class ObservabilityService {
         (entry) => !ownsRecord(entry),
       );
       this.removePendingSessionDiagnostics(ownsRecord);
-      // Usage metrics intentionally survive worktree archive/deletion so
-      // deletion outcomes remain computable after worktree-scoped data is gone.
       this.recentEntries = this.recentEntries.filter(
         (entry) => !ownsRecord(entry),
       );
@@ -8785,15 +7820,11 @@ export class ObservabilityService {
     this.emitSnapshot();
   }
 
-  /**
-   * The persisted-only worktree purge, serialized with this service's writes.
-   * It also drops the worktree's session diagnostics not yet written, so they
-   * are not appended after the purge; live audit state is left to its owner.
-   */
   async purgePersistedWorktreeData(
     projectId: string,
     worktreeId: string,
   ): Promise<void> {
+    this.worktreePurgedAt.set(`${projectId}/${worktreeId}`, Date.now());
     if (projectId === PIPELINE_EDITOR_PROJECT_ID)
       for (const path of this.workflowTranscriptAvailability.keys())
         if (basename(dirname(path)) === worktreeId)
@@ -8809,12 +7840,6 @@ export class ObservabilityService {
     }
   }
 
-  /**
-   * Removes the session diagnostics of a worktree purged before an operation
-   * on it finished. Its pending records always go; its persisted session
-   * events are rewritten only when some of the operation's `records` were
-   * already written. Audit and transcript data are left alone.
-   */
   async purgeLateWorktreeSessionDiagnostics(
     projectId: string,
     worktreeId: string,
@@ -8910,27 +7935,6 @@ export class ObservabilityService {
           });
         }
       }
-      // At an iteration boundary the executor persists an intermediate state in
-      // which `iteration_count` has already advanced to N+1 while `job.steps`
-      // still holds iteration N's terminal results: `job-runner.ts` pushes the
-      // snapshot into `iteration_history`, advances the count, sets
-      // `status: 'restarting'` and calls `saveState()` BEFORE
-      // `resetJobForRestart` clears `job.steps`. Every save emits
-      // `execution.updated` into this method, so syncing the live steps in that
-      // window would key iteration N's already-recorded result to iteration N+1
-      // and mint a phantom terminal entry with no usage — which
-      // `getAgentWorkByUser` counts as a real agent turn.
-      //
-      // Nothing is lost by skipping: those results were just snapshotted above,
-      // and `resetJobForRestart` clears `job.steps` immediately afterward.
-      //
-      // This keys on the status string, so it depends on nothing rewriting a
-      // `restarting` job's status while leaving the duplicated `job.steps` in
-      // place. `markRemainingJobsCancelled` rewrites non-terminal jobs to
-      // `cancelled`, but none of its call sites can observe a live `restarting`
-      // job today. If that changes, this guard and its twin in
-      // `pipeline-usage-events.ts` must become structural (compare the last
-      // `iteration_history` entry against `job.steps`) rather than status-based.
       if (job.status !== 'restarting') {
         for (const [stepId, stepValue] of Object.entries(job.steps)) {
           this.syncPipelineStep({
@@ -9057,17 +8061,6 @@ export class ObservabilityService {
     }
   }
 
-  /** Content-free counters for output that cannot be matched to a live step. */
-  getPipelineOutputDiagnostics(): {
-    droppedOutputChunks: number;
-    droppedOutputBytes: number;
-  } {
-    return {
-      droppedOutputChunks: this.droppedPipelineOutputChunks,
-      droppedOutputBytes: this.droppedPipelineOutputBytes,
-    };
-  }
-
   observePipelineOutput(event: {
     executionId: string;
     jobId: string;
@@ -9087,20 +8080,12 @@ export class ObservabilityService {
       ) {
         return;
       }
-      this.droppedPipelineOutputChunks += 1;
-      this.droppedPipelineOutputBytes += Buffer.byteLength(event.data, 'utf8');
       this.pipelineOutputBuffers.delete(key);
       return;
     }
     this.parsePipelineOutput(key, openEntry, event.data);
   }
 
-  /**
-   * Holds a resumed attempt's output until the state that opens its entry
-   * arrives. False when the chunk is over the bounds; it is then dropped. A
-   * new key evicts the oldest held key when the map is full, so output held
-   * for an attempt whose entry never opens can't stop later holds.
-   */
   private holdRecoveryOutput(key: string, data: string): boolean {
     const bytes = Buffer.byteLength(data, 'utf8');
     const held = this.heldRecoveryOutputs.get(key);
@@ -9114,10 +8099,8 @@ export class ObservabilityService {
     if (this.heldRecoveryOutputs.size >= MAX_HELD_RECOVERY_OUTPUT_KEYS) {
       const oldest = this.heldRecoveryOutputs.entries().next().value;
       if (oldest !== undefined) {
-        const [oldestKey, evicted] = oldest;
+        const [oldestKey] = oldest;
         this.heldRecoveryOutputs.delete(oldestKey);
-        this.droppedPipelineOutputChunks += evicted.chunks.length;
-        this.droppedPipelineOutputBytes += evicted.bytes;
       }
     }
     this.heldRecoveryOutputs.set(key, { chunks: [data], bytes });
@@ -9184,7 +8167,6 @@ export class ObservabilityService {
           iteration !== openEntry.agentLoopIteration
         ) {
           openEntry.agentLoopIteration = iteration;
-          // Each iteration is a fresh query whose running total starts at 0.
           if (openEntry.entry.provider === 'claude') {
             getClaudeSessionCostLedger().noteConversationReset(key);
           }
@@ -9215,24 +8197,6 @@ export class ObservabilityService {
         continue;
       }
       if (openEntry.entry.provider === 'cursor') {
-        // Cursor pipeline steps stream the same tagged
-        // canopy_assistant_patch/canopy_cursor_usage lines as interactive
-        // Cursor chat (cursor-prompt-runner.ts's `emit`), but this pipeline
-        // ingestion path previously had no case for them, so a Cursor step's
-        // transcript, message/tool counts, and token usage were all silently
-        // dropped. The event handling below follows observeChatEvent's Cursor
-        // branch, but deliberately does MORE than it: this path also applies
-        // the turn's token counters to the entry, which the chat branch does
-        // not. That asymmetry is intentional and documented in
-        // docs/cursor-chat.md — a pipeline step is exactly one bounded turn,
-        // so its latest response snapshot IS the step's total, whereas an
-        // interactive chat spans many turns, forks, and resumes that one
-        // snapshot cannot represent. It includes
-        // the branch's explicit handling of the Claude-shaped
-        // `result`/`system` (init)/`error` lines Cursor's headless host also
-        // emits — those
-        // types satisfy isClaudeEventShape below, which would otherwise
-        // reset entry.provider back to 'claude' via observeClaudeEvent.
         if (parsed.type === 'canopy_cursor_usage') {
           const reported = parseCursorReportedUsage(parsed.usage);
           if (parsed.usage === null || reported) {
@@ -9243,24 +8207,6 @@ export class ObservabilityService {
             });
           }
           if (reported) {
-            // Cursor reports the latest snapshot for the turn, not a delta
-            // (see CursorReportedUsage), so the audit tokens are SET to the
-            // newest report rather than accumulated, mirroring how
-            // usageToHelperUsage uses only the turn's last usage event.
-            //
-            // Cursor's `inputTokens` already includes cache reads/writes
-            // (parseCursorReportedUsage enforces
-            // `cacheReadTokens + cacheWriteTokens <= inputTokens`), unlike
-            // Claude, where input and cache are independent counters. Codex
-            // is actually the same shape as Cursor here (OpenAI's
-            // `input_tokens` also includes the cached portion — see
-            // `openai-pricing/cost-calculator.ts`'s `uncachedInput`
-            // subtraction), but that pre-existing behavior is out of scope
-            // for this fix. The Usage page sums input + output + cache into
-            // one total for every provider, so storing the raw inputTokens
-            // here would double-count the cached portion; store the
-            // non-cached remainder instead so the shared total formula
-            // stays correct.
             const cachePortion =
               (reported.cacheReadTokens ?? 0) +
               (reported.cacheWriteTokens ?? 0);
@@ -9356,8 +8302,6 @@ export class ObservabilityService {
     this.flushWindowStartedAt = null;
     this.scheduledWriteBytes = 0;
 
-    // A thrown persistence task is a failure until runFlush explicitly
-    // reports otherwise; never arm an automatic retry for an unknown error.
     let failed = true;
     const flushPromise = this.enqueuePersistenceTask(
       async (): Promise<void> => {
@@ -9386,8 +8330,6 @@ export class ObservabilityService {
 
   async dispose(): Promise<void> {
     this.disposing = true;
-    // Records already on their way are written by the flush below; nothing
-    // recorded after dispose arms another (CAN-10210).
     await settleLocalSessionDiagnostics();
     await this.storedStateLoad?.catch((): void => undefined);
     await this.workflowAvailabilityHydration;
@@ -9490,20 +8432,9 @@ export class ObservabilityService {
       status !== 'running' &&
       !isTerminalStatus
     ) {
-      // A resume raises `recovery_count` while the step is still paused, with
-      // the paused attempt's `started_at`: only the resumed attempt's running
-      // (or terminal) state opens its entry.
       return;
     }
     if (!this.openEntries.has(key)) {
-      // The in-process finalized set is only a fast path. On restart the
-      // canonical audit row may have a different startedAt from the executor's
-      // eventual StepResult (metadata was published before that timestamp).
-      // Match the whole stable step key, including attempt and iteration,
-      // rather than inventing a second, empty row for terminal replay.
-      // shortcut: restart deduplication sees only the recent 200 audit entries,
-      // upgrade to a compact durable identity index when older terminal replay
-      // needs deduplication; do not scan audit days on the startup hot path.
       const recorded =
         this.retainedPipelineEntriesByKey.get(key) ??
         this.recentEntries.find(
@@ -9527,10 +8458,6 @@ export class ObservabilityService {
           ? this.earlierRecoveryEntry(options, recovery)
           : undefined;
       if (earlier !== undefined) {
-        // The resumed attempt's own state and output were never seen: an
-        // empty row would bill nothing. An earlier attempt still open (a
-        // resume cancelled before it ran) ends with this state; a closed one
-        // is left as it ran rather than rebilled on this attempt's route.
         this.finalizedPipelineStepKeys.add(key);
         const earlierEntry = this.openEntries.get(earlier.key);
         if (earlier.open && earlierEntry) {
@@ -9550,8 +8477,6 @@ export class ObservabilityService {
         id: `${key}:${startedAt}`,
         eventType: 'pipeline_agent_turn',
         status: 'running',
-        // Legacy agent steps omit the provider; explicit unknown values were
-        // rejected above and must never acquire Claude account metadata.
         provider: provider ?? 'claude',
         modelSource: model ? getModelSource(model) : undefined,
         executionHarness:
@@ -9590,8 +8515,6 @@ export class ObservabilityService {
         Object.assign(entry, recorded, { status: 'running' });
         delete entry.completedAt;
         delete entry.error;
-        // Earlier versions recorded agent-hinted Copilot steps as Claude. The
-        // step's explicit provider wins, without the other account's stamp.
         if (provider !== undefined && entry.provider !== provider) {
           entry.provider = provider;
           delete entry.providerAccountKey;
@@ -9600,8 +8523,6 @@ export class ObservabilityService {
         }
       }
       if (entry.provider === 'claude') {
-        // builtin/agent-resume's resolved input is not in StepResult. Its
-        // returned session_id reuses the earlier attempt's durable ledger row.
         const resumeSessionId = options.step.agent_recovery?.session_id?.trim();
         this.beginClaudeQuery(
           key,
@@ -9610,7 +8531,6 @@ export class ObservabilityService {
             : undefined,
         );
       }
-      // The paused attempt ends where the resumed one starts.
       for (let earlier = recovery - 1; earlier >= 0; earlier -= 1) {
         this.finalizeOpenEntry(
           buildPipelineStepObservabilityKey({ ...options, recovery: earlier }),
@@ -9638,15 +8558,12 @@ export class ObservabilityService {
     const route = stepBillingRoute(options.step.outputs);
     this.applyPipelineStepRoute(openEntry, route, options.step.outputs);
     if (route === 'account_proxy') {
-      // Each attempt has a route of its own, so the route's whole count is
-      // the step's.
       const routeSessionId =
         options.step.outputs[ACCOUNT_PROXY_SESSION_OUTPUT_KEY];
       const usage = routeSessionId
         ? this.host.accountProxy.sessionUsage(routeSessionId)
         : null;
       if (routeSessionId && usage) {
-        // Reading a route again replaces its count, never adds to it.
         const routes =
           openEntry.accountProxyRoutes ??
           new Map<string, AgentAuditAccountProxyUsage>();
@@ -9674,11 +8591,6 @@ export class ObservabilityService {
     }
   }
 
-  /**
-   * Applies a step's route, read once through `stepBillingRoute` so the
-   * audit record and the step's billing line agree, and recomputes the
-   * billing basis as soon as a route flag changes (CAN-7305).
-   */
   private applyPipelineStepRoute(
     openEntry: OpenAuditEntry,
     route: StepBillingRoute | undefined,
@@ -9696,8 +8608,6 @@ export class ObservabilityService {
         entry.aiCreditsRouted = true;
       } else {
         entry.modelGatewayRouted = true;
-        // A gateway step also carries the AI Credits key; record it as the
-        // step's outputs say, as capture always has.
         if (outputs[AI_CREDITS_ROUTED_OUTPUT_KEY] === 'true') {
           entry.aiCreditsRouted = true;
         }
@@ -9717,12 +8627,6 @@ export class ObservabilityService {
     }
   }
 
-  /**
-   * A step record closed before its route was known (a shutdown closes open
-   * entries as interrupted) is rebilled when a terminal state for the same
-   * attempt names the route. Only the route flags and basis change; a record
-   * that already carries a route is left as it was finalized.
-   */
   private correctReplayedStepBillingRoute(
     key: string,
     recorded: AgentAuditEntry,
@@ -9730,7 +8634,6 @@ export class ObservabilityService {
   ): void {
     const route = stepBillingRoute(step.outputs);
     if (route === undefined) return;
-    // As in live capture, a record without a basis gets none.
     if (recorded.billingBasis === undefined) return;
     if (
       recorded.billingBasis === 'org_gateway' ||
@@ -9753,8 +8656,6 @@ export class ObservabilityService {
       }
     }
     if (corrected.aiCreditsRouted === true || route === 'account_proxy') {
-      // Live capture credits no native account for AI Credits or proxy work
-      // (`stampProviderAccountIdentity`, `captureProviderStartSnapshot`).
       delete corrected.providerAccountKey;
       delete corrected.providerAccountEmail;
       delete corrected.providerPlanType;
@@ -9766,10 +8667,6 @@ export class ObservabilityService {
     }
   }
 
-  /**
-   * The latest earlier resumed attempt of the step that has an entry, open
-   * or closed; undefined when none does.
-   */
   private earlierRecoveryEntry(
     options: {
       executionId: string;
@@ -9889,9 +8786,6 @@ export class ObservabilityService {
       openEntry.currentPauseStartedAtMs === undefined
         ? 0
         : Math.max(0, completedAtMs - openEntry.currentPauseStartedAtMs);
-    // The canonical turn reducer is the one source of a chat turn's duration
-    // (CAN-5096); the audit's own pause tally is the fallback when no
-    // matching canonical record reached this entry.
     const canonical =
       key.startsWith('chat:') && openEntry.canonicalDurations
         ? Array.from(openEntry.canonicalDurations.values()).reduce(
@@ -9909,11 +8803,6 @@ export class ObservabilityService {
       openEntry.entry.durationMs ?? Math.max(0, completedAtMs - startedAtMs);
     openEntry.entry.durationMs =
       canonical?.durationMs ?? Math.max(0, rawDurationMs - pausedDurationMs);
-    // Keep the locally recorded value for audit-trail fidelity — the wire
-    // mapper is what omits it — but leave a trail naming the inputs, because a
-    // multi-day duration is always a bug somewhere upstream and we could not
-    // tell a stale `startedAt` from a bogus provider `duration_ms` after the
-    // fact (CAN-3106).
     if (
       openEntry.entry.durationMs > MAX_TELEMETRY_TURN_DURATION_MS &&
       openEntry.entry.projectId &&
@@ -9963,7 +8852,6 @@ export class ObservabilityService {
     if (
       openEntry.entry.provider === 'codex' &&
       openEntry.entry.modelGatewayRouted !== true &&
-      // A restored or revived entry's estimate predates any new usage.
       (openEntry.entry.observedCost === undefined || openEntry.usageObserved)
     ) {
       const observedCost = computeCodexObservedCost(
@@ -9983,94 +8871,6 @@ export class ObservabilityService {
       } else {
         delete openEntry.entry.totalCostUsd;
       }
-    }
-
-    if (openEntry.entry.modelRouting !== undefined) {
-      const attribution = openEntry.entry.modelRouting;
-      // The benchmark stays on one model, so it reads any context a switch
-      // made the selected model re-read uncached from its warm cache instead.
-      const benchmarkUsage = benchmarkModelRoutingUsage(
-        {
-          input: openEntry.entry.tokens.input,
-          output: openEntry.entry.tokens.output,
-          cacheReadInput: openEntry.entry.tokens.cacheReadInputTokens,
-          cacheCreationInput: openEntry.entry.tokens.cacheCreationInputTokens,
-        },
-        attribution.cacheMissContextTokens,
-      );
-      const benchmarkTokens = {
-        ...openEntry.entry.tokens,
-        cacheReadInputTokens: benchmarkUsage.cacheReadInput,
-        cacheCreationInputTokens: benchmarkUsage.cacheCreationInput,
-      };
-      let benchmark:
-        | {
-            status: 'priced';
-            costUsd: number;
-            pricingRevision: string;
-          }
-        | { status: 'unpriced_model' }
-        | undefined;
-      if (
-        attribution.benchmarkModelId !== undefined &&
-        (openEntry.entry.executionHarness === 'codex' ||
-          openEntry.entry.provider === 'codex')
-      ) {
-        const pricingState = this.host.pricing.current();
-        const benchmarkCost = computeCodexObservedCost(
-          {
-            model: attribution.benchmarkModelId,
-            serviceTier: openEntry.entry.serviceTier,
-            usageObserved: openEntry.usageObserved,
-            tokens: benchmarkTokens,
-            billableToolCounts: openEntry.entry.billableToolCounts,
-            // The same requests ran on the benchmark, so the same ones are
-            // long, with the same cache adjustment as the totals.
-            ...benchmarkLongContextCostInput(
-              openEntry,
-              attribution.cacheMissContextTokens,
-            ),
-          },
-          pricingState,
-        );
-        benchmark =
-          benchmarkCost.status === 'priced' &&
-          benchmarkCost.totalUsd !== undefined &&
-          pricingState.payload !== undefined
-            ? {
-                status: 'priced',
-                costUsd: benchmarkCost.totalUsd,
-                pricingRevision: `openai-v1:${pricingState.payload.source.fetchedAt}`,
-              }
-            : { status: 'unpriced_model' };
-      } else if (attribution.benchmarkModelId !== undefined) {
-        const benchmarkCost = priceModelRoutingUsage(
-          attribution.benchmarkModelId,
-          benchmarkUsage,
-        );
-        benchmark =
-          benchmarkCost.status === 'priced'
-            ? {
-                status: 'priced',
-                costUsd: benchmarkCost.costUsd,
-                pricingRevision: benchmarkCost.pricingRevision,
-              }
-            : benchmarkCost;
-      }
-      openEntry.entry.modelRouting = finalizeModelRoutingSavings({
-        attribution,
-        usageComplete: openEntry.usageObserved,
-        ...(openEntry.entry.totalCostUsd !== undefined
-          ? { selectedExecutionCostUsd: openEntry.entry.totalCostUsd }
-          : {}),
-        // Desktop provider telemetry reprices observed usage locally. It is an
-        // API-equivalent estimate even when the provider request ran through
-        // AI Credits; only the cloud billing receipt owns `gateway_actual`.
-        // The shared finalizer therefore records AI Credits desktop turns as
-        // incomparable instead of publishing a false actual-cost claim.
-        selectedCostBasis: 'api_equivalent',
-        ...(benchmark ? { benchmark } : {}),
-      });
     }
 
     finishAuditOperation(
@@ -10099,43 +8899,28 @@ export class ObservabilityService {
     void this.flush();
   }
 
-  /**
-   * Snapshot the provider identity at entry-start and then fire-and-forget a
-   * cache warm for future entries. The snapshot is generation-bound to the
-   * turn: a passive account transition may preserve the active session while
-   * replacing the global auth cache.
-   */
   private captureProviderStartSnapshot(
     provider: AgentProviderType,
     accountProxyRouted = false,
-  ): {
-    providerAccountIdentity: ProviderAccountIdentity | null;
-    billingAccountKind: ProviderBillingAccountKind;
-  } {
-    // A proxy account served the turn, not the user's own login.
-    if (accountProxyRouted) {
-      return { providerAccountIdentity: null, billingAccountKind: 'unknown' };
-    }
+  ): ProviderStartSnapshot {
+    if (accountProxyRouted) return UNKNOWN_PROVIDER_START;
     if (provider === 'claude' || provider === 'codex') {
-      const providerAccountIdentity = this.host.accounts.peekIdentity(provider);
-      const billingAccountKind =
-        this.host.accounts.peekBillingAccountKind(provider);
+      const snapshot = this.peekProviderStartSnapshot(provider);
       this.host.accounts.warmIdentity(provider, 'audit-entry-start');
-      return { providerAccountIdentity, billingAccountKind };
+      return snapshot;
     }
+    return UNKNOWN_PROVIDER_START;
+  }
+
+  private peekProviderStartSnapshot(
+    provider: 'claude' | 'codex',
+  ): ProviderStartSnapshot {
     return {
-      providerAccountIdentity: null,
-      billingAccountKind: 'unknown',
+      providerAccountIdentity: this.host.accounts.peekIdentity(provider),
+      billingAccountKind: this.host.accounts.peekBillingAccountKind(provider),
     };
   }
 
-  /**
-   * Stamp the entry-start provider subscription snapshot at finalize time.
-   * Skips AI-Credits-routed runs (those are billed to UD credits, not a native
-   * subscription) and entries already stamped. When the auth cache was not
-   * filled at entry-start, the entry stays unattributed rather than risking
-   * attribution to an account observed during the turn.
-   */
   private stampProviderAccountIdentity(
     entry: AgentAuditEntry,
     identity: ProviderAccountIdentity | null,
@@ -10251,10 +9036,6 @@ export class ObservabilityService {
         !this.disposing &&
         this.pendingProviderUsageRefreshes.delete(provider)
       ) {
-        // Each completed turn requests a refresh. Codex keeps its existing
-        // newer-read behavior; Claude's account gate may join an HTTP read or
-        // satisfy this from fresh timing while the newest auth version owns
-        // publication.
         await this.startProviderUsageRefresh(provider, claudeFreshnessMs).catch(
           (): void => undefined,
         );
@@ -10325,6 +9106,7 @@ export class ObservabilityService {
   }
 
   private upsertRecentEntry(entry: AgentAuditEntry): void {
+    if (this.unpublishedEntryIds.has(entry.id)) return;
     this.routeReadGeneration += 1;
     const nextEntries = this.recentEntries.filter(
       (existingEntry) => existingEntry.id !== entry.id,
@@ -10373,7 +9155,6 @@ export class ObservabilityService {
     );
   }
 
-  /** The Antigravity plan label, from cached discovery metadata. */
   private antigravityAccountOverview(): Pick<
     AgentUsageOverview,
     'antigravityAccount'
@@ -10414,17 +9195,13 @@ export class ObservabilityService {
     this.emit({ type: 'snapshot', snapshot: this.loadSnapshot() });
   }
 
-  private enqueueAuditEntry(
-    entry: AgentAuditEntry,
-    cause?: AuditEntryEnqueueCause,
-  ): void {
-    // Workflow assistant rows reach disk only in their content-free form.
+  private enqueueAuditEntry(entry: AgentAuditEntry): void {
+    if (this.unpublishedEntryIds.has(entry.id)) return;
     const pending = projectWorkflowAuditEntry({
       ...this.projectTranscriptAvailability(entry),
     });
     this.pendingPersistedEntries.push(pending);
     this.routeReadGeneration += 1;
-    // A held plan event counts on the latest version of its pinned turn.
     for (const held of this.plansAwaitingCountedIds ?? []) {
       if (held.target?.entry.id === entry.id && held.target.entry !== entry) {
         held.target = { entry: { ...entry }, open: false };
@@ -10435,19 +9212,13 @@ export class ObservabilityService {
       this.managedDelegationEntryIdsUpdatedInProcess.add(pending.id);
     }
     this.scheduleFlush(estimatePendingRecordBytes(pending));
-    notifyAuditEntryEnqueued(pending, cause);
   }
 
   private scheduleFlush(addedBytes = 0): void {
-    // Dispose ends with its own flush; a disposed service writes nothing
-    // more on its own (CAN-10210).
     if (this.disposing) return;
     const now = Date.now();
     this.flushWindowStartedAt ??= now;
     this.scheduledWriteBytes += addedBytes;
-    // The in-flight flush drains new records in its own bounded batches.
-    // Keep one pending window without arming timers whose callbacks would all
-    // await the same held write.
     if (this.flushPromise) return;
     if (this.flushTimer) {
       clearTimeout(this.flushTimer);
@@ -10588,9 +9359,7 @@ export class ObservabilityService {
           getAgentObservabilityAuditDayFilePath(day),
           'utf8',
         );
-      } catch {
-        // A missing or unreadable day file means there is no journal row to adopt.
-      }
+      } catch {}
       const stillRecoverableIds = new Set<string>();
       candidateIds.forEach((id) => {
         if (this.getRecoverableRunningEntry(id)) {
@@ -10624,8 +9393,6 @@ export class ObservabilityService {
       const liveEntry = this.getRecoverableRunningEntry(candidate.id);
       if (!liveEntry) continue;
       if (liveEntry.hasTranscript) {
-        // A malformed workflow identity throws synchronously. Treat it as an
-        // unknown mtime so recovery and the retention sweep after it still run.
         transcriptMtimeMs = await Promise.resolve()
           .then(() => stat(auditTranscriptPath(liveEntry)))
           .then((stats) => stats.mtimeMs)
@@ -10668,7 +9435,6 @@ export class ObservabilityService {
     return this.accountProxyUsageInitialization;
   }
 
-  /** Canonical per-account quota projection; never performs I/O. */
   public getAccountProxyUsage(
     connectionId: string,
     authIndex: string,
@@ -10676,7 +9442,6 @@ export class ObservabilityService {
     return this.accountProxyQuotaUsage.get(connectionId, authIndex);
   }
 
-  /** Explicit provider quota read, separate from inventory/recovery refreshes. */
   public async refreshAccountProxyUsage(
     options: {
       readonly interactive?: boolean;
@@ -10691,15 +9456,6 @@ export class ObservabilityService {
     }
   }
 
-  /**
-   * Refresh one provider's usage on request. Claude defaults to a newer,
-   * versioned auth check, then keys HTTP single-flight and 30-second freshness
-   * by normalized account email; a changed account bypasses freshness so the
-   * canonical summary is refreshed. Portal's `joinInFlight` path joins the
-   * newest merged auth/read refresh. Codex keeps its default supersede and
-   * `joinInFlight` behavior without Claude's gate; Cursor reads remain
-   * single-flight.
-   */
   async refreshProviderUsage(
     provider: AgentProviderType,
     options: { joinInFlight?: boolean } = {},
@@ -10750,13 +9506,6 @@ export class ObservabilityService {
     }
   }
 
-  /**
-   * Joins only the newest merged auth/read refresh. Claude auth checks remain
-   * versioned before entering its per-account HTTP gate; Codex app-server
-   * notifications and desktop refreshes retain their existing supersede
-   * behavior. Main has no Claude account-change notification, so desktop
-   * refresh after login starts the newer auth check.
-   */
   private joinProviderUsageRefresh(
     provider: MergedUsageRefreshProvider,
   ): Promise<void> {
@@ -10770,7 +9519,6 @@ export class ObservabilityService {
     return this.startMergedProviderUsageRefresh(provider);
   }
 
-  /** Starts a newer auth/versioned refresh that later Portal requests join. */
   private startMergedProviderUsageRefresh(
     provider: MergedUsageRefreshProvider,
   ): Promise<void> {
@@ -10790,7 +9538,6 @@ export class ObservabilityService {
   }
 
   private async refreshUsageAdapters(): Promise<void> {
-    // Optional managed harness probes must not delay app startup.
     void this.refreshCursorUsage();
     void this.refreshCopilotUsage();
     await Promise.all([
@@ -10799,7 +9546,6 @@ export class ObservabilityService {
     ]).catch(() => {});
   }
 
-  /** Clear immediately on connection changes; an older fetch cannot republish. */
   invalidateCursorUsage(): void {
     this.beginProviderUsageRefresh('cursor');
     this.cursorUsageRefresh?.controller.abort();
@@ -10856,7 +9602,6 @@ export class ObservabilityService {
     return done;
   }
 
-  /** Invalidate before changing accounts; cancelled reads cannot republish. */
   invalidateCopilotUsage(): void {
     const hadUsage = this.copilotUsage !== null;
     this.beginProviderUsageRefresh('copilot');
@@ -10922,8 +9667,6 @@ export class ObservabilityService {
       return;
     }
 
-    // An unverifiable answer keeps the signed-in summary it cannot disprove,
-    // but automated resume waits until an answer verifies it.
     this.claudeUsageAuthInconclusive = authStatus === null;
     if (
       authStatus === null &&
@@ -10931,8 +9674,6 @@ export class ObservabilityService {
     )
       return;
     if (authStatus?.loggedIn !== true) {
-      // Match passive auth transitions: one disagreeing probe must not erase
-      // signed-in usage while a usable provider credential is still present.
       const previousSummary = this.usageProviders.claude;
       if (
         previousSummary.authState === 'authenticated' &&
@@ -11101,11 +9842,6 @@ export class ObservabilityService {
         readOrder,
         usageResult.details.rateLimits,
       );
-      // Only this completed successful HTTP read can restore subscription
-      // allowance. Cached, failed and 429 snapshots retain displayed numbers
-      // but are never recovery evidence. Requiring coverage of prior known
-      // windows avoids treating a partial five-hour response as proof that an
-      // omitted weekly or model-scoped limit recovered.
       const fetchedSubscriptionLimits = subscriptionUsageLimits({
         provider: 'claude',
         rateLimits: usageResult.details.rateLimits,
@@ -11264,8 +10000,6 @@ export class ObservabilityService {
         !claudeSubscriptionWindowPending(snapshot, startedAt)
       )
         continue;
-      // Keep omitted windows until a confirmed reset or equivalent replacement;
-      // repeated partial reads alone are never recovery evidence.
       merged.splice(Math.min(index, merged.length), 0, snapshot);
       fetchedIds.add(claudeSubscriptionWindowKey(snapshot));
     }
@@ -11351,7 +10085,6 @@ export class ObservabilityService {
           : { resetsAt: { value: window.resetsAt, at, order } }),
       });
     }
-    // Unchanged observations still fence older HTTP reads without a UI update.
     const patched = observation.rateLimits;
     if (patched === null) return;
     const patchedSummary: ProviderUsageSummary = {
@@ -11370,8 +10103,6 @@ export class ObservabilityService {
       isCodexAccountTransitionDraining() ||
       isCodexAccountCutoverPending()
     ) {
-      // Never query the shared app-server while old sessions drain or a
-      // cutover failed/was skipped: it may still answer for the old account.
       this.beginProviderUsageRefresh('codex');
       return;
     }
@@ -11470,9 +10201,6 @@ export class ObservabilityService {
         hasRemainingLimits: false,
         rateLimits: undefined,
         error: rawMessage,
-        // The Codex app-server relays upstream HTTP failures as opaque
-        // JSON-RPC error strings, so the kind is classified from the message
-        // and the raw text is preserved as the diagnostics detail.
         errorInfo: {
           kind: classifyUsageFetchErrorMessage(rawMessage),
           detail: rawMessage,
@@ -11483,16 +10211,6 @@ export class ObservabilityService {
     }
   }
 
-  /**
-   * Read the Codex account + rate-limit sources. Production reads them from the
-   * codex app-server (JSON-RPC `account/read` + `account/rateLimits/read`).
-   * Under the build-time E2E gate (Doc 6 §3, Doc 11) it fetches the mock
-   * server's control-plane endpoints instead — the app-server is NOT redirected
-   * by the model base URL, so this seam is required. The gate is inlined at the
-   * call site and the shared control-plane client is internally gated, so the
-   * branch and every mock string literal are dead-code-eliminated from
-   * production builds. A runtime env var can never reach it in a shipped app.
-   */
   private async readCodexUsageSources(isCurrentRead: () => boolean): Promise<{
     account: GetAccountResponse;
     rateLimits: GetAccountRateLimitsResponse | null;
@@ -11513,10 +10231,6 @@ export class ObservabilityService {
       if (!account) {
         throw new Error('Invalid mock Codex account payload');
       }
-      // The app-server's rate-limit method requires a Codex account. Once
-      // account/read has authoritatively confirmed there is none, asking for
-      // rate limits can only produce an authentication error and needlessly
-      // contend with the auth/account-change probes that let the user recover.
       if (account.account === null) {
         return { account, rateLimits: null };
       }
@@ -11630,7 +10344,6 @@ export class ObservabilityService {
     };
     unsubscribes.push(
       admin.onAccountUpdated((notification) => {
-        // Routing discovery for the same signed-in owner is no account change.
         if (notification.reason !== 'workspaceRoutingReady') {
           this.fenceCodexAccountUsage();
         }
@@ -11674,7 +10387,6 @@ export class ObservabilityService {
     return this.diagnosticsOutbox.hasPending();
   }
 
-  /** Drops a purged worktree's session diagnostics not yet sent. */
   private removePendingSessionDiagnostics(
     ownsRecord: (record: SessionDiagnosticRecord) => boolean,
   ): void {
@@ -11685,10 +10397,6 @@ export class ObservabilityService {
     );
   }
 
-  /**
-   * While start-up holds plan events, their usage events wait too, so a crash
-   * cannot store an event whose plan count was never written.
-   */
   private holdsUsageMetricWrites(): boolean {
     return (this.plansAwaitingCountedIds?.length ?? 0) > 0;
   }
@@ -11749,8 +10457,6 @@ export class ObservabilityService {
               ) {
                 break;
               }
-              // Keep a single oversized JSONL line in one append request.
-              // The sidecar producer caps the complete transcript at 8 MiB.
               lines.push(line);
               batchBytes += lineBytes;
               if (batchBytes >= APPEND_BATCH_MAX_BYTES) break;
@@ -11768,8 +10474,6 @@ export class ObservabilityService {
                 this.workflowTranscriptAvailability.delete(
                   transcriptState.path,
                 );
-                // Drop sealed failures, never retry plaintext or starve other sinks.
-                // A dropped marker must not permanently disable a recovered vault.
                 if (
                   lines.some((line) =>
                     line.includes('"type":"canopy_transcript_truncated"'),
@@ -11797,8 +10501,6 @@ export class ObservabilityService {
           }
         } finally {
           if (cursor > 0) {
-            // New lines may arrive during append; remove only the captured
-            // prefix whose append calls succeeded, once per state.
             const removedBytes = transcriptState.queuedLines
               .slice(0, cursor)
               .reduce((sum, line) => sum + Buffer.byteLength(`${line}\n`), 0);
@@ -11870,8 +10572,6 @@ export class ObservabilityService {
               lookahead = candidate;
               break;
             }
-            // A single oversized record gets its own append request, so its
-            // size is the effective floor for this batch target.
             lines.push(candidate.line);
             batchBytes += candidate.bytes;
             lookahead = undefined;
@@ -11909,10 +10609,6 @@ export class ObservabilityService {
       pathForDay: getAgentObservabilityAuditDayFilePath,
       errorMessage: '[observability] failed to append audit entries',
     });
-  }
-
-  async flushUsageMetricEvents(): Promise<boolean> {
-    return this.enqueuePersistenceTask(() => this.flushUsageMetricQueue());
   }
 
   private async flushUsageMetricQueue(): Promise<boolean> {
@@ -11955,10 +10651,8 @@ export class ObservabilityService {
     snapshot.recentEntries = snapshot.recentEntries.map(
       projectWorkflowAuditEntry,
     );
-    // Native account labels are volatile and must never be restored from disk.
     delete snapshot.usage.openCodeAccounts;
     delete snapshot.usage.antigravityAccount;
-    // Rollout visibility affects renderer payloads, not retained account data.
     snapshot.usage.accountSnapshots = pruneRetainedAccountSnapshots(
       Array.from(this.retainedAccountSnapshots.values()),
       Date.now(),
@@ -11973,10 +10667,7 @@ export class ObservabilityService {
           await stat(snapshotPath, { bigint: true }),
         );
         if (current === this.persistedSnapshotIdentity) return;
-      } catch {
-        // A missing or unverifiable destination must be restored by this
-        // write, even when the in-memory snapshot content is unchanged.
-      }
+      } catch {}
     }
     const tempPath = `${snapshotPath}.tmp`;
     try {
@@ -11987,9 +10678,7 @@ export class ObservabilityService {
         stagedIdentity = snapshotOwnedFileIdentity(
           await stat(tempPath, { bigint: true }),
         );
-      } catch {
-        // The replacement can still succeed; leave no-op identity unknown.
-      }
+      } catch {}
       await rename(tempPath, snapshotPath);
       this.persistedSnapshot = serializedSnapshot;
       this.persistedSnapshotIdentity = null;
@@ -11999,10 +10688,7 @@ export class ObservabilityService {
           if (snapshotOwnedFileIdentity(destination) === stagedIdentity) {
             this.persistedSnapshotIdentity = snapshotFileIdentity(destination);
           }
-        } catch {
-          // A later flush will retry when the new destination cannot be
-          // verified as the file we staged.
-        }
+        } catch {}
       }
     } catch (error) {
       this.persistedSnapshotIdentity = null;
@@ -12085,7 +10771,6 @@ export class ObservabilityService {
           if (fileDayTime === null || fileDayTime >= cutoffTime) {
             return;
           }
-          // A reader of the audit stream may still need this file.
           const decision = await mayPruneAuditDayFile({
             dayFilename: filename,
             fileDayTime,
@@ -12101,9 +10786,6 @@ export class ObservabilityService {
             await rm(filePath, { force: true });
             return;
           }
-          // The guard runs outside the persistence queue, since a refresh it
-          // waits for may flush observability. Delete inside the queue, and
-          // only the file the reader consumed: an entry appended since keeps it.
           await this.enqueuePersistenceTask(async (): Promise<void> => {
             const current = await stat(filePath);
             if (
@@ -12146,7 +10828,6 @@ export class ObservabilityService {
         }),
     ).catch(() => {});
 
-    // The daemon prunes the diagnostics log (CAN-9905); an empty append asks it now.
     void appendDiagnosticsOnDaemon([]).catch(() => undefined);
 
     await retainWorkflowTranscripts(cutoffTime).catch(() => {});

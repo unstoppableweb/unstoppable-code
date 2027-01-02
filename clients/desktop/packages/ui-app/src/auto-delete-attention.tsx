@@ -38,7 +38,6 @@ function openJournalReview(
   );
 }
 
-/** Stable ids survive restart; callbacks and evidence are rebuilt at activation. */
 export async function openAutoDeleteAttention(
   client: CanopyClient,
   attention: AutoDeleteAttention,
@@ -58,8 +57,6 @@ export async function openAutoDeleteAttention(
   };
   try {
     const fresh = await client.command('worktree.discard.describe', request);
-    // A withdrawn teardown journal loses its step, not its history. Current
-    // retained facts and action admission still come entirely from main.
     const description =
       fresh.recovery?.stoppingPoint.phase === 'unknown' &&
       attention.reason.stoppingPoint.phase !== 'unknown'
@@ -79,7 +76,6 @@ export async function openAutoDeleteAttention(
       );
       return;
     }
-    // Never use an old incident to offer deletion of a replacement worktree.
     if (
       description.createdAt &&
       description.createdAt !== attention.createdAt
@@ -109,8 +105,6 @@ export async function openAutoDeleteAttention(
           })
           .then(
             (result) => {
-              // Older clients acknowledge Archive with void. Never turn a
-              // successful acknowledgement back into the incident's old error.
               if (archiveRefusalOutcome(result))
                 return openAutoDeleteAttention(client, attention, notifyReason);
             },
@@ -129,7 +123,6 @@ function notificationMessage(attention: AutoDeleteAttention): string {
     : "Couldn't check the previous removal.";
 }
 
-/** The footer is the durable reopening path, independent of the toast's lifetime. */
 export function AutoDeleteAttentionPanel({
   client,
   attention,
@@ -160,8 +153,6 @@ export function AutoDeleteAttentionPanel({
     );
   };
   useEffect(() => {
-    // Advisor exposes the standing review, but must not acknowledge a popup
-    // that only the main window can actually insert.
     if (!announce) return;
     for (const incident of attention) {
       if (delivered.current.has(incident.id)) continue;
@@ -177,7 +168,6 @@ export function AutoDeleteAttentionPanel({
             reasonRef.current(reason),
           ),
       });
-      // Acknowledgement follows synchronous insertion into the host's toast store.
       delivered.current.add(incident.id);
       client.autoDeleteAttentionReceipts?.markShown(incident.id);
     }

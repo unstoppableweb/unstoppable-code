@@ -89,8 +89,6 @@ function findPluginInCache(
   ref: Exclude<ShareablePluginRef, { type: 'skill' }>,
   cache: PluginsCache,
 ): CatalogPluginMatch | null {
-  // As listed, or by an installed plugin's own name, as an older link named
-  // it (CAN-10001).
   const rows = cache.marketplaces.flatMap((marketplace) =>
     marketplace.plugins.map((plugin) => ({ marketplace, plugin })),
   );
@@ -177,14 +175,8 @@ function findCodexPlugin(
   return null;
 }
 
-/** Whether installing a shared ref ran an install or found it in place. */
 export type SharedPluginInstallOutcome = 'installed' | 'already-available';
 
-/**
- * Install a pinned portable plugin ref without accepting source URLs from the
- * share. GitHub refs register only their normalized owner/repo marketplace;
- * provider commands resolve the actual source from the local catalog.
- */
 export async function installSharedPluginRef(
   port: SharedImportPort,
   ref: ShareablePluginRef,
@@ -192,10 +184,6 @@ export async function installSharedPluginRef(
   return (await installSharedPluginRefWithOutcome(port, ref)).target;
 }
 
-/**
- * {@link installSharedPluginRef}, also saying whether anything was installed
- * so the install review can say when nothing ran (CAN-5017).
- */
 export async function installSharedPluginRefWithOutcome(
   port: SharedImportPort,
   ref: PinnedShareablePluginRef,
@@ -210,15 +198,11 @@ export async function installSharedPluginRefWithOutcome(
     const cache = await loadPluginCache(port, true);
     const found = cache ? findPluginInCache(ref, cache) : null;
     const existing = cache ? findInstalledPluginInCache(ref, cache) : null;
-    // CAN-10044: a pinned plugin fetched from its own source goes on to
-    // main, which keeps the person's own copy and otherwise downloads the pin.
     const pinned =
       ref.type !== 'codex_plugin' &&
       ref.revision !== undefined &&
       found?.plugin.externalSource !== undefined;
     if (found && existing && !pinned) {
-      // A plugin its marketplace hosts is recorded even when it is in place
-      // (CAN-10027).
       if (ref.type !== 'codex_plugin')
         await recordSharedHostedPlugin(
           port,
@@ -256,7 +240,6 @@ export async function installSharedPluginRefWithOutcome(
     if (!found) {
       throw new Error('This Codex plugin is not available in this version.');
     }
-    // Read before installing: afterwards the plugin no longer needs it.
     const needsInstall = pluginNeedsInstall(found.plugin);
     if (needsInstall) {
       const source = found.plugin.externalSource;
@@ -295,7 +278,6 @@ export async function installSharedPluginRefWithOutcome(
   }
 
   if (ref.marketplace.type === 'builtin') {
-    // A built-in plugin has no commit to pin: invalid, never dropped.
     if (ref.revision !== undefined)
       throw new Error(SHARED_PLUGIN_PIN_UNAVAILABLE);
     const cache = await loadPluginCache(port);
@@ -346,7 +328,6 @@ export async function installSharedPluginRefWithOutcome(
     };
   }
 
-  // CAN-10044: a commit the share pins goes to the install with it.
   const imported = await importSharedMarketplacePlugin(
     port,
     ref.marketplace,

@@ -1,4 +1,6 @@
+import { reportClientAppError } from '@canopy/desktop-instrumentation/client';
 import type { TerminalShellProfileId } from '@canopy/desktop-shared/types';
+import type { BrowserProfileSelection } from '@canopy/protocol/browser-profiles';
 import {
   beginTerminalPlacement,
   requireTerminalClient,
@@ -7,7 +9,11 @@ import { isWebCoreScope } from '@/lib/chat-authority';
 import { cloudTerminalsEnabled } from '@/lib/web-core-scope-capabilities';
 import { useFeatureFlagsStore } from '@/stores/featureFlagsStore';
 import { useBrowserStore } from '@/stores/browserStore';
-import { useGitHubStore } from '@/stores/githubStore';
+import {
+  failureDetails,
+  raiseActionFailure,
+  worktreeFailurePlace,
+} from '@/stores/actionFailureStore';
 import {
   getAuxPanelLayoutOwnerKey,
   usePanelLayoutStore,
@@ -25,7 +31,6 @@ import {
   clearTerminalFocusRequest,
   requestTerminalFocus,
 } from '@/lib/terminal-focus-intent';
-import { extractIpcErrorMessage } from '@/lib/errors';
 
 const splitKey = (key: string): { projectId: string; worktreeId: string } => {
   const separator = key.indexOf('/');
@@ -35,20 +40,16 @@ const splitKey = (key: string): { projectId: string; worktreeId: string } => {
   };
 };
 
-/**
- * Adds a Browser panel bound to a new session. The panel is placed
- * immediately; the backend session is created in the background while the
- * pane shows its opening spinner (or an inline Retry if creation fails).
- */
 export async function createBrowserPanel(
   worktreeKey: string,
   requestedGroupId: string,
+  selection?: BrowserProfileSelection,
 ): Promise<boolean> {
   const ownerKey = getAuxPanelLayoutOwnerKey(worktreeKey) ?? worktreeKey;
   const { projectId, worktreeId } = splitKey(ownerKey);
-  const opened = useBrowserStore.getState().openBrowser(projectId, worktreeId);
-  // Unavailable in a window that shows another computer; the add menus do
-  // not offer it there.
+  const opened = useBrowserStore
+    .getState()
+    .openBrowser(projectId, worktreeId, selection ? { selection } : undefined);
   if (opened === null) {
     return false;
   }
@@ -70,12 +71,11 @@ export async function createBrowserPanel(
   }
   if (added === null) {
     await discardOpenedBrowser(projectId, worktreeId, browserId);
-    useGitHubStore
-      .getState()
-      .addToast('Unable to open Browser', 'error', undefined, {
-        projectId,
-        worktreeId,
-      });
+    raiseActionFailure(worktreeFailurePlace({ projectId, worktreeId }), {
+      source: 'browser-panel-open',
+      message: "Couldn't open the browser.",
+      retry: () => createBrowserPanel(worktreeKey, requestedGroupId, selection),
+    });
     return false;
   }
   void useBrowserStore
@@ -97,8 +97,6 @@ export async function createTerminalPanel(
   if (!isCurrent()) return false;
   const ownerKey = getAuxPanelLayoutOwnerKey(worktreeKey) ?? worktreeKey;
   const { projectId, worktreeId } = splitKey(ownerKey);
-  // A cloud task's shell runs in its sandbox through the bound scoped client;
-  // main's local terminal host never gets a cloud id (CAN-6542, CAN-6395).
   const cloud = isWebCoreScope(worktreeId);
   let terminalId: string | null = null;
   let client: ReturnType<typeof requireTerminalClient> | null = null;
@@ -120,7 +118,6 @@ export async function createTerminalPanel(
       projectId,
       worktreeId,
       terminalProfileId,
-      // A cloud terminal runs no startup command.
       ...(initialCommand && !cloud ? { initialCommand } : {}),
       cols: 80,
       rows: 24,
@@ -129,8 +126,6 @@ export async function createTerminalPanel(
     if (!isCurrent()) throw new Error('Terminal opening superseded');
     onSpawned?.(terminalId);
     useTerminalStore.getState().addGroupWithTerminal(session);
-    // Creating a terminal is an explicit user gesture, so the new pane may
-    // claim the caret once it mounts (CAN-2309).
     requestTerminalFocus(terminalId, ownerDocument, isCurrent);
     const store = usePanelLayoutStore.getState();
     const added =
@@ -146,9 +141,7 @@ export async function createTerminalPanel(
     if (added === null) throw new Error('Terminal bind failed');
     return true;
   } catch (error: unknown) {
-    // A shell that cannot start stays failed: the toast carries the main
-    // process reason and nothing opens with a different shell.
-    let message = 'Unable to open Terminal';
+    const spawned = terminalId !== null;
     if (terminalId !== null) {
       clearTerminalFocusRequest(terminalId);
       useTerminalActivityStore.getState().markUserInitiatedClose(terminalId);
@@ -158,15 +151,24 @@ export async function createTerminalPanel(
       useTerminalStore
         .getState()
         .removeTerminal(projectId, worktreeId, terminalId);
-    } else if (error instanceof Error && error.message) {
-      message = `${message}. ${extractIpcErrorMessage(error)}`;
     }
-    if (isCurrent())
-      useGitHubStore.getState().addToast(message, 'error', undefined, {
-        caught: error,
-        projectId,
-        worktreeId,
-        blockMessageFromReplay: message !== 'Unable to open Terminal',
+    if (!isCurrent()) return false;
+    if (onSpawned !== undefined)
+      reportClientAppError(error, { source: 'terminal-panel-open' });
+    else
+      raiseActionFailure(worktreeFailurePlace({ projectId, worktreeId }), {
+        source: 'terminal-panel-open',
+        message: "Couldn't open the terminal.",
+        ...(spawned ? { caught: error } : failureDetails(error)),
+        retry: () =>
+          createTerminalPanel(
+            worktreeKey,
+            requestedGroupId,
+            terminalProfileId,
+            title,
+            initialCommand,
+            ownerDocument,
+          ),
       });
     return false;
   } finally {

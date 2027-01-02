@@ -1,16 +1,3 @@
-/**
- * Pure collapse-eligibility algorithm for the panel grid.
- *
- * Leaves collapse on their parent's axis. A branch with no expanded leaves
- * becomes one bar on its own parent's axis. The root retains an expanded leaf.
- *
- * Batch affordances share one O(nodes) index. Geometry comes from the engine;
- * no DOM measurement or pixel-matching between unrelated branches is needed.
- *
- * Engine-layer purity: no React, no stores, no runtime deps; the
- * `@canopy/protocol` import is type-only.
- */
-
 import type { PanelCollapseEdge } from '@canopy/protocol';
 import {
   type Grid,
@@ -20,29 +7,12 @@ import {
   Orientation,
 } from './grid';
 
-/**
- * Fixed extent, in px, of a collapsed group's bar along its collapse axis.
- *
- * Sized so a collapsed BOTTOM bar's top hairline lands on the same line as the
- * sidebar account section's divider, since the two sit edge to edge along the
- * window's bottom: the account band is its `border-t` plus 8px, a 32px row and
- * the footer's 8px bottom padding. That makes it 1.5px taller than the
- * expanded title bar (46.5px), so a bottom group's controls shift by that much
- * when it collapses — the cross-surface alignment reads as the more visible of
- * the two.
- */
 export const PANEL_COLLAPSED_BAR_SIZE = 48;
 
-/** Border-adjacency tolerance, in px, for layout rounding. */
 const COLLAPSE_BORDER_EPSILON = 1;
 
-/**
- * Layout axis of a branch: `'horizontal'` lays children side by side
- * (splitview HORIZONTAL); `'vertical'` stacks them (splitview VERTICAL).
- */
 export type CollapseBranchOrientation = 'horizontal' | 'vertical';
 
-/** Absolute box of a node within the laid-out grid, in px. */
 export interface CollapseNodeBox {
   readonly top: number;
   readonly left: number;
@@ -54,7 +24,6 @@ export interface CollapseSnapshotLeaf {
   readonly type: 'leaf';
   readonly groupId: string;
   readonly box: CollapseNodeBox;
-  /** Edge this leaf is currently collapsed toward, or `null` if expanded. */
   readonly collapsedEdge: PanelCollapseEdge | null;
   readonly tabCount: number;
 }
@@ -69,14 +38,12 @@ export type CollapseSnapshotNode =
   | CollapseSnapshotLeaf
   | CollapseSnapshotBranch;
 
-/** Geometry + collapse-state snapshot of one grid container. */
 export interface CollapseSnapshot {
   readonly root: CollapseSnapshotNode;
   readonly width: number;
   readonly height: number;
 }
 
-/** The collapse affordance of one group, driving chrome rendering. */
 export type PanelCollapseAffordance =
   | { readonly state: 'none' }
   | {
@@ -88,7 +55,6 @@ export type PanelCollapseAffordance =
 
 const NONE: PanelCollapseAffordance = { state: 'none' };
 
-/** The axis a collapse toward `edge` shrinks the panel along. */
 export function collapseEdgeAxis(
   edge: PanelCollapseEdge,
 ): CollapseBranchOrientation {
@@ -301,7 +267,6 @@ function affordanceWithOverrides(
   return { state: 'enabled', edge: resolvedEdge };
 }
 
-/** Computes every group's affordance with one linear tree traversal. */
 export function getCollapseAffordances(
   snapshot: CollapseSnapshot,
 ): ReadonlyMap<string, PanelCollapseAffordance> {
@@ -317,7 +282,6 @@ export function getCollapseAffordances(
   return result;
 }
 
-/** Computes the collapse affordance of `groupId` against the snapshot. */
 export function getCollapseAffordance(
   snapshot: CollapseSnapshot,
   groupId: string,
@@ -331,11 +295,6 @@ export function getCollapseAffordance(
   );
 }
 
-/**
- * Preferred expanded sibling subtree for an INNER collapse/expand operation.
- * Outer panels keep the engine's existing distribution policy. On expand,
- * prefer the saved direction, falling back if that sibling is now collapsed.
- */
 export function getInnerCollapseSibling(
   snapshot: CollapseSnapshot,
   groupId: string,
@@ -370,11 +329,6 @@ export function getInnerCollapseSibling(
     : (index.firstExpanded.get(receiving)?.groupId ?? null);
 }
 
-/**
- * Replay persisted claims with all requested leaves provisionally expanded.
- * Invalid claims degrade to expanded. Restore is infrequent; each accepted
- * claim gets a fresh index so subsequent claims see the updated constraints.
- */
 export function planRestoredCollapses(
   snapshot: CollapseSnapshot,
   requested: ReadonlyMap<string, PanelCollapseEdge>,
@@ -398,17 +352,11 @@ export function planRestoredCollapses(
   return accepted;
 }
 
-/** Per-leaf metadata resolver used by {@link buildCollapseSnapshotFromGrid}. */
 export interface CollapseLeafMeta {
   readonly collapsedEdge: PanelCollapseEdge | null;
   readonly tabCount: number;
 }
 
-/**
- * Builds a {@link CollapseSnapshot} from a live grid. Returns `null` before
- * the grid's first real layout (zero-sized root box). The grid's own
- * `orientation` is the root branch axis; children alternate with depth.
- */
 export function buildCollapseSnapshotFromGrid<
   T extends IView & { readonly id: string },
 >(

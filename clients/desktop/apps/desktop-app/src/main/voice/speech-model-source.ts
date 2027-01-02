@@ -1,23 +1,13 @@
 import { readFile, stat } from 'node:fs/promises';
 import { join, posix } from 'node:path';
-import { hostPlatformOperatingSystem } from '@canopy/core-platform';
 import {
   DEFAULT_SPEECH_MODEL,
-  LEGACY_LINUX_DICTATION_MODELS,
   type SpeechModelFile,
   type StoredSpeechModel,
 } from '@canopy/core-runtime/dictation';
 import { DEFAULT_VOICE_MODEL } from '@canopy/core-runtime/voice';
 import type { AsrModelFiles } from '../voice-call/config';
 import { getDictationModelsDir } from '../lib/paths';
-
-/*
- * Read-only speech model directory resolution in Electron main (CAN-9909).
- * core-daemon owns every download, verification, cancellation, and removal
- * under `<dataDir>/dictation/models`. Main only checks the verified marker
- * before handing a directory to native speech/synthesis engines, and does
- * not import the daemon's speech model writer module.
- */
 
 const VERIFIED_MARKER = '.verified.json';
 const MODEL_ID = /^[a-z0-9][a-z0-9._-]*$/;
@@ -77,9 +67,7 @@ async function readMarker(directory: string): Promise<VerifiedMarker | null> {
         ),
       };
     }
-  } catch {
-    // Missing or unreadable: not verified.
-  }
+  } catch {}
   return null;
 }
 
@@ -114,16 +102,11 @@ async function isVerifiedSpeechModelInstalled(
   return true;
 }
 
-/** A verified recognition model directory and its architecture. */
 export interface InstalledSpeechModel {
   readonly directory: string;
   readonly architecture: string;
 }
 
-/**
- * The directory and architecture of this version's speech model, or null
- * when no verified copy is installed. No engine receives a partial download.
- */
 export async function resolveInstalledSpeechModel(): Promise<InstalledSpeechModel | null> {
   const modelsDir = getDictationModelsDir();
   const model = DEFAULT_SPEECH_MODEL;
@@ -134,22 +117,6 @@ export async function resolveInstalledSpeechModel(): Promise<InstalledSpeechMode
   };
 }
 
-/** The verified legacy copy for Linux dictation's migration fallback. */
-export async function resolveInstalledLegacyDictationModel(): Promise<InstalledSpeechModel | null> {
-  if (hostPlatformOperatingSystem() !== 'linux') return null;
-  const modelsDir = getDictationModelsDir();
-  for (const model of LEGACY_LINUX_DICTATION_MODELS) {
-    if (await isVerifiedSpeechModelInstalled(modelsDir, model)) {
-      return {
-        directory: join(modelsDir, model.id),
-        architecture: model.architecture,
-      };
-    }
-  }
-  return null;
-}
-
-/** The shared recognition model, as the speech worker loads it. */
 export async function installedAsrModel(): Promise<AsrModelFiles | null> {
   const model = await resolveInstalledSpeechModel();
   if (model === null) return null;
@@ -159,11 +126,6 @@ export async function installedAsrModel(): Promise<AsrModelFiles | null> {
   };
 }
 
-/**
- * The directory of this version's verified voices, or null when none is
- * installed. The speech engine is only ever given a directory whose marker
- * matches the manifest.
- */
 export async function resolveInstalledVoiceModel(): Promise<string | null> {
   const modelsDir = getDictationModelsDir();
   if (!(await isVerifiedSpeechModelInstalled(modelsDir, DEFAULT_VOICE_MODEL))) {

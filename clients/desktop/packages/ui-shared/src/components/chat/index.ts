@@ -1,7 +1,3 @@
-// Pure display chat primitives shared between the desktop renderer and the
-// web portal. All components in this barrel are display-only and free of
-// stores, IPC, Electron, Node, or Next dependencies. Hosts wrap them with
-// the runtime state they need (copy buttons, revert handlers, store subs).
 export * from './tool-display-info';
 export * from './exit-plan-mode-plan';
 export * from './tool-display';
@@ -41,6 +37,7 @@ export * from './StatusAnnouncer';
 export * from './QueuedMessageBubble';
 export * from './QueuedWatcherRow';
 export * from './QueuedMessageSettingsHeldWarning';
+export * from './QueuedMessagesStallNotice';
 export * from './FirstSendFailedNotice';
 export * from './UserBubbleCancelledNote';
 export * from './TurnResumeNotice';
@@ -86,6 +83,7 @@ export {
 } from './DelegatedAgentCapabilities';
 export * from './delegated-agent-copy';
 export * from './CompactionInfoBlock';
+export * from './SessionRestartNotice';
 export * from './AccountProxySwitchLine';
 export * from './DeferredAccountProxySwitchPart';
 export * from './ClaudeModsSkippedNotice';

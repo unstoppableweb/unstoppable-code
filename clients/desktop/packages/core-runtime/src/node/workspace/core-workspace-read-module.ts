@@ -24,12 +24,6 @@ import type {
   CoreWorkspaceReadsOptions,
 } from './core-workspace-read-handlers';
 
-/*
- * The daemon's workspace and worktree list and get (CAN-8350). The read
- * model and projection load on the first query, so none of it enters the
- * daemon's startup import graph, and nothing captures before a query.
- */
-
 export type { CoreWorkspaceReadsOptions } from './core-workspace-read-handlers';
 export type { W5DaemonReadWork } from '../w5/daemon-read-model';
 
@@ -38,17 +32,14 @@ export const CORE_WORKSPACE_READ_OPERATIONS: readonly string[] = [
   'core.workspace.get',
   'core.worktree.list',
   'core.worktree.get',
-  // CAN-9910: lease-bound like the reads above; its own module, below.
   'core.workspace.drift.summary.get',
-  // CAN-9912: lease-bound workspace reads, own modules.
+  'core.workspace.task.get',
   'core.workspace.personalUpgrade.list',
   'core.workspace.adhocMultiRepoJoinOptions.list',
 ];
 
-/** The read model and projection, loaded once on first use and shared. */
 export interface CoreWorkspaceReadsLoader {
   readonly load: () => Promise<CoreWorkspaceReads>;
-  /** Teardown: stops the reads if they loaded, and any that load later. */
   readonly stop: () => Promise<void>;
 }
 
@@ -60,7 +51,6 @@ export function createCoreWorkspaceReadsLoader(
   const load = (): Promise<CoreWorkspaceReads> => {
     reads ??= import('./core-workspace-read-handlers').then((loaded) => {
       const created = loaded.createCoreWorkspaceReads(options);
-      // A query that loaded it during teardown leaves nothing running.
       if (stopped) created.stop();
       return created;
     });
@@ -87,7 +77,6 @@ export function createCoreWorkspaceReadModule(
       {
         name: 'core.workspace.reads',
         plane: 'core',
-        // Before the W5 host stops (phase 7): no refill outlives its worker.
         stop: { 4: loader.stop },
       },
     ],
@@ -118,27 +107,17 @@ export function createCoreWorkspaceReadModule(
   });
 }
 
-/** What `core.workspace.drift.summary.get` reads with (CAN-9910). */
 export interface CoreWorkspaceDriftReadOptions {
-  /** The canonical data root the daemon serves. */
   readonly dataRoot: string;
-  /** The manifest normalizer Electron main reads with. */
   readonly normalizer: Pick<
     WorkspaceConfigNormalizer,
     'normalizeWorkspaceConfig'
   >;
   readonly canopyJson: Pick<CanopyJsonSourcePort, 'candidates' | 'read'>;
-  /** The reference checkout of a configured path; may throw. */
   readonly repoRoot: (configured: string) => Promise<string>;
-  /** The product name drift issue messages use. */
   readonly productName: string;
 }
 
-/**
- * The daemon's `core.workspace.drift.summary.get` (CAN-9910): a worktree's
- * drift counts, computed by the shared pure check over the W5 manifest image
- * and the worktree's root config file. It writes nothing and fetches nothing.
- */
 export function createCoreWorkspaceDriftReadModule(
   options: CoreWorkspaceDriftReadOptions,
 ): RuntimeModule {
@@ -170,7 +149,6 @@ export function createCoreWorkspaceDriftReadModule(
           workspaceId,
           worktreeId,
         }) => {
-          // Both ids name directories; refuse any outside the id charset.
           if (!isValidId(workspaceId) || !isValidId(worktreeId))
             throw new CanopyOperationError({
               kind: 'invalid_argument',

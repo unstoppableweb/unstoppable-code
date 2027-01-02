@@ -7,11 +7,6 @@ import type {
 import type { RemoteControlState } from '@canopy/desktop-shared/types/remote-control';
 import { toAdvisorJson } from './advisor-json';
 
-/**
- * CAN-6008: App Advisor's credential and remote-access actions that call
- * main owners, run only while the session binds the main window's lease
- * (the router refuses them otherwise).
- */
 export const ADVISOR_CREDENTIAL_ACTION_TYPES = [
   'canopy_cloud.load_account',
   'canopy_cloud.validate_api_key',
@@ -42,7 +37,6 @@ export type OpenCodeOperation = Extract<
   { type: 'opencode.connection' }
 >['operation'];
 
-/** The main owners the window's Settings IPC handlers call. */
 export interface AdvisorCredentialActionHost {
   loadCloudAccount(): Promise<unknown>;
   validateCloudApiKey(request: { apiKey?: string }): Promise<unknown>;
@@ -51,17 +45,14 @@ export interface AdvisorCredentialActionHost {
   startCloudOAuthLogin(): Promise<unknown>;
   cancelCloudOAuthLogin(): Promise<void>;
   disconnectCloudAccount(): Promise<unknown>;
-  /** Device-to-device remote control; null before it starts. */
   remoteControl(): {
     getState(): Promise<RemoteControlState>;
     setAllowIncoming(allow: boolean): Promise<RemoteControlState>;
   } | null;
-  /** OpenCode's Settings operations, owned by the main window. */
   openCode(
     operation: OpenCodeOperation,
     signal?: AbortSignal,
   ): Promise<unknown>;
-  /** Best effort: Settings at the Ollama section in the main window. */
   revealOllamaSettings(): Promise<void>;
   installOllama(): Promise<OllamaState>;
 }
@@ -70,11 +61,6 @@ type Response = Omit<AppAdvisorActionResponse, 'requestId'>;
 
 const REDACTED = '[redacted]';
 
-/**
- * The forms of a key the action carried that could be said back: as sent,
- * and trimmed as Settings uses it. Longest first, so the padded form goes
- * before the trimmed one inside it.
- */
 function secretsOf(apiKey: string | undefined): string[] {
   if (apiKey === undefined) return [];
   return [...new Set([apiKey, apiKey.trim()])]
@@ -89,7 +75,6 @@ function redactText(text: string, secrets: readonly string[]): string {
   );
 }
 
-/** Removes a credential the action carried from anything said back. */
 function redact(
   value: AppAdvisorJson,
   secrets: readonly string[],
@@ -122,7 +107,6 @@ function failure(
   };
 }
 
-/** What App Advisor may see: no pairing codes or connection errors. */
 function summarizeRemoteControlState(
   state: RemoteControlState,
 ): AppAdvisorJson {
@@ -156,7 +140,6 @@ const REMOTE_CONTROL_UNAVAILABLE: Response = {
   },
 };
 
-/** What a Remote Control action asks for. */
 type RemoteControlRequest =
   | { kind: 'get_state' }
   | { kind: 'set_allow_incoming'; enabled: boolean };

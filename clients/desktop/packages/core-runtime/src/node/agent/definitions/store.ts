@@ -59,7 +59,6 @@ import { findPackageInstallByAgentId } from '../../pipeline/package-installs/rea
 const FILE_VERSION = 1;
 const AGENT_MODELS_FILE_NAME = 'agent-models.json';
 const DEFAULT_BRAND_INTERNAL_NAME = 'canopy';
-/** `CoreAgentDefinitionsListResultSchema`'s bound on listed Agents. */
 const MAX_LISTED_AGENTS = 2_000;
 
 export type AgentDefinitionChangeReason =
@@ -77,27 +76,12 @@ export interface AgentDefinitionChangeEvent {
 
 export interface AgentDefinitionsStoreOptions {
   readonly dataRoot: string;
-  /**
-   * Checks whether a concrete provider base model is selectable for an Agent.
-   * Without it the store only refuses Agent ids as base models. The daemon
-   * passes none: its write grant is the proven desktop peer only, and Electron
-   * main checks availability (assertBaseModel) and workspace context before
-   * every write it sends.
-   */
   readonly isBaseModelSelectable?: (baseModel: string) => boolean;
-  /**
-   * The running brand's internal name (`BRAND.internalName`, the daemon's
-   * `brandId`). The portable normalizer folds `builtin:<name>` skill sources
-   * into `builtin:app` exactly as the canonical one does. Default `canopy`.
-   */
   readonly brandInternalName?: string;
-  /** Canonical plugin-selections normalizer; falls back to the portable normalizer. */
   readonly normalizePluginSelections?: (
     input: unknown,
   ) => CoreAgentPluginSelections;
-  /** Optional clock override for deterministic tests. */
   readonly now?: () => string;
-  /** Invoked after any write mutating `agent-models.json`. */
   readonly onChange?: (event: AgentDefinitionChangeEvent) => void;
 }
 
@@ -283,11 +267,6 @@ function unreadableFileError(): CanopyOperationError {
   });
 }
 
-/**
- * A read of a file that exists but can't be read (or isn't a version-1 Agent
- * list): unavailable and retried, never answered as an empty list, so a
- * caller never reads a stored Agent as missing (CAN-9909).
- */
 function unreadableFileReadError(): CanopyOperationError {
   return new CanopyOperationError({
     kind: 'unavailable',
@@ -620,7 +599,6 @@ function byteLength(value: string): number {
   return new TextEncoder().encode(value).length;
 }
 
-/** `CoreAgentDefinitionSchema.name`'s bound: a longer name could be stored but never read back. */
 const MAX_AGENT_NAME_LENGTH = 512;
 
 function normalizeName(name: string): string {
@@ -785,11 +763,6 @@ const DECLARED_AGENT_KEYS: ReadonlySet<string> = new Set(
   Object.keys(CoreAgentDefinitionSchema.shape),
 );
 
-/**
- * A changed row written over its stored entry keeps the stored entry's keys
- * the schema doesn't declare (written by a newer build), so saving an Agent
- * never strips another version's fields. Declared keys come from `agent` only.
- */
 export function withStoredExtraFields<T extends object>(
   stored: unknown,
   agent: T,
@@ -801,13 +774,8 @@ export function withStoredExtraFields<T extends object>(
   return Object.keys(extras).length === 0 ? agent : { ...extras, ...agent };
 }
 
-/** A temp file older than this was left by a writer that crashed mid-write. */
 const STALE_TEMP_MS = 10 * 60_000;
 
-/**
- * Removes `agent-models.json.*.tmp` files a crashed writer left. Call only
- * while holding {@link withAgentModelsLock}, so no live write owns one.
- */
 export async function sweepStaleAgentModelsTemps(
   filePath: string,
 ): Promise<void> {
@@ -827,10 +795,6 @@ export async function sweepStaleAgentModelsTemps(
   );
 }
 
-/**
- * The raw `agents` entries of an agent-models.json: `[]` when it does not
- * exist, `null` when it can't be read or isn't a version-1 agent list.
- */
 export async function readAgentModelsEntries(
   filePath: string,
 ): Promise<unknown[] | null> {
@@ -853,26 +817,10 @@ export async function readAgentModelsEntries(
 }
 
 export interface AgentModelsWriteOptions {
-  /** Each row read in this lock hold mapped to its stored entry. */
   readonly storedEntryOf: WeakMap<object, unknown>;
-  /** Whether this writer can read (show) a stored entry. */
   readonly isReadable: (entry: unknown) => boolean;
 }
 
-/**
- * The one write routine agent-models.json's writer uses (core-daemon's
- * store, its only writer on every platform since CAN-9909). Call
- * it only while holding {@link withAgentModelsLock}, after reading the rows
- * with the same lock held. It:
- * - refuses when the current file can't be read (never writes over it);
- * - keeps rows this writer can't read in their stored position, and refuses
- *   a row that reuses one of their ids;
- * - writes untouched rows back exactly as stored, and changed rows with the
- *   stored entry's undeclared (newer build) keys;
- * - refuses a new or changed row the result schema could not return, so list
- *   and get never hide a row ("ghost" Agent);
- * - writes a temp file, fsyncs, renames, and sweeps temps a crash left.
- */
 export async function writeAgentModelsEntries(
   filePath: string,
   agents: readonly { readonly id: string }[],
@@ -903,8 +851,6 @@ export async function writeAgentModelsEntries(
   const byId = new Map(agents.map((agent) => [agent.id, agent]));
   const written = new Set<string>();
   const entries: unknown[] = [];
-  // Walk the stored order: unreadable rows stay where they were, kept rows
-  // keep their place (as stored when untouched), new rows go last.
   for (const entry of current) {
     if (!options.isReadable(entry)) {
       if (
@@ -939,7 +885,6 @@ export async function writeAgentModelsEntries(
         `${JSON.stringify({ version: FILE_VERSION, agents: entries }, null, 2)}\n`,
         'utf8',
       );
-      // Durable before the rename, so a crash never leaves a truncated file.
       await handle.sync();
     } finally {
       await handle.close();
@@ -955,8 +900,6 @@ export function createAgentDefinitionsStore(
   options: AgentDefinitionsStoreOptions,
 ): AgentDefinitionsStore {
   const filePath = join(options.dataRoot, AGENT_MODELS_FILE_NAME);
-  // CAN-3166: serialize each write through the in-process queue AND the
-  // cross-process file lock (CAN-9909: this store is the file's only writer).
   const serializeWrite = <T>(action: () => Promise<T>): Promise<T> =>
     serializeForPath(filePath, () => withAgentModelsLock(filePath, action));
   const normalizeSelections =
@@ -1012,24 +955,13 @@ export function createAgentDefinitionsStore(
         ? { publicShareContentHash: value.publicShareContentHash }
         : {}),
     };
-    // A row the result schema would refuse (an oversized field written by an
-    // older build) is skipped rather than failing every list; writes keep it.
     return CoreAgentDefinitionSchema.safeParse(agent).success ? agent : null;
   }
 
-  /**
-   * The file's raw `agents` entries: `[]` when the file does not exist, and
-   * `null` when it can't be read or isn't a version-1 agent list.
-   */
   function readRawAgentEntries(): Promise<unknown[] | null> {
     return readAgentModelsEntries(filePath);
   }
 
-  /**
-   * Each read row's stored entry. A write puts back the stored entry for every
-   * row it did not change, so one writer's normalizer or hash recomputation
-   * never rewrites another Agent.
-   */
   const storedEntryOf = new WeakMap<object, unknown>();
 
   function normalizeEntries(
@@ -1052,11 +984,8 @@ export function createAgentDefinitionsStore(
     return normalizeEntries(entries, resourceContextEnabled);
   }
 
-  /** Ids of stored rows a write read but could not show, per read. */
   const hiddenIdsOf = new WeakMap<readonly CoreAgentDefinition[], string[]>();
 
-  /** Every id a new Agent must not take: shown rows and rows this build can't read. */
-  /** `list`'s result bound: one more Agent could never be listed. */
   function assertRoomForAnotherAgent(
     agents: readonly CoreAgentDefinition[],
   ): void {
@@ -1081,7 +1010,6 @@ export function createAgentDefinitionsStore(
     return normalizeAgent(entry, resourceContextEnabled) === null;
   }
 
-  /** The read behind a write: an unreadable file refuses instead of reading as empty. */
   async function readAgentsFileForWrite(
     resourceContextEnabled: boolean,
   ): Promise<CoreAgentDefinition[]> {
@@ -1101,11 +1029,6 @@ export function createAgentDefinitionsStore(
     return agents;
   }
 
-  /**
-   * Rewrites the file under the write lock. It refuses when the current file
-   * can't be read or parsed, so a transient or corrupt read never replaces
-   * every stored Agent, and it carries over entries this build can't read.
-   */
   async function writeAgentsFile(
     agents: CoreAgentDefinition[],
     resourceContextEnabled: boolean,
@@ -1806,9 +1729,6 @@ export function createAgentDefinitionsStore(
           return;
         }
 
-        // Preserve concurrent user edits made while package installation ran:
-        // only restore `existingBeforeImport` if the Agent still matches the
-        // pre-rollback content hash (and unchanged imported hash when scoped).
         if (currentHash !== input.rollbackContentHash) {
           return;
         }
@@ -1874,8 +1794,6 @@ export function createAgentDefinitionsStore(
         });
         updated.importedContentHash = updated.contentHash;
         await input.onRecordInstall(input.id);
-        // Re-read after awaiting receipt recording to preserve any edit that
-        // landed via another path while recording.
         const latest = await readAgentsFileForWrite(false);
         const current = latest.find((agent) => agent.id === input.id);
         if (
@@ -1922,20 +1840,10 @@ export function createAgentDefinitionsStore(
   };
 }
 
-/** Stale lock: if the lock file is older than this, another process crashed holding it. */
 const STALE_LOCK_MS = 30_000;
 const RETRY_DELAY_MS = 25;
-/**
- * 40 s of retries before giving up: longer than {@link STALE_LOCK_MS}, so a
- * lock left by a crashed holder is broken before waiters give up.
- */
 const MAX_RETRIES = 1_600;
 
-/**
- * Lock-acquire errors that mean "held by someone else" rather than a failure.
- * Windows reports EPERM/EBUSY while another process is deleting the lock, so
- * those count as contention whenever the lock file is still there.
- */
 async function isContention(
   error: unknown,
   lockPath: string,
@@ -1949,25 +1857,15 @@ async function isContention(
   );
 }
 
-/** A breaker older than this belongs to a waiter that died mid-break. */
 const STALE_BREAKER_MS = 5_000;
-/** A live holder refreshes the lock's mtime this often, well inside {@link STALE_LOCK_MS}. */
 const HEARTBEAT_MS = 5_000;
 
-/**
- * Removes a stale lock. Only the waiter holding `<lock>.break` (exclusive
- * create) may remove it, and only after re-checking that the lock is still
- * the same file (same inode) and still stale. The lock path is never absent
- * while a fresh lock exists, so a lock taken after the inspection is never
- * removed. A live holder's heartbeat keeps its lock from ever looking stale.
- */
 async function breakStaleLock(lockPath: string): Promise<void> {
   let inspected;
   try {
-    // bigint: Windows inode numbers can exceed Number precision.
     inspected = await stat(lockPath, { bigint: true });
   } catch {
-    return; // released between the failed open and the stat
+    return;
   }
   if (Date.now() - Number(inspected.mtimeMs) <= STALE_LOCK_MS) return;
   const breakerPath = `${lockPath}.break`;
@@ -1979,7 +1877,7 @@ async function breakStaleLock(lockPath: string): Promise<void> {
     if (old && Date.now() - old.mtimeMs > STALE_BREAKER_MS) {
       await unlink(breakerPath).catch(() => undefined);
     }
-    return; // another waiter is breaking it
+    return;
   }
   try {
     await breaker.close();
@@ -1999,36 +1897,11 @@ async function breakStaleLock(lockPath: string): Promise<void> {
   }
 }
 
-/**
- * Releases the lock only while it is still this holder's lock. The token read
- * and the unlink are two steps; they can only race a waiter that broke this
- * lock as stale, which the heartbeat rules out while this holder runs (see
- * the best-effort bound on withAgentModelsLock).
- */
 async function releaseLock(lockPath: string, token: string): Promise<void> {
   const current = await readFile(lockPath, 'utf8').catch(() => undefined);
   if (current === token) await unlink(lockPath).catch(() => undefined);
 }
 
-/**
- * Cross-process write lock for agent-models.json. core-daemon's store calls
- * this around every read-modify-write (CAN-3166 security fix); since CAN-9909
- * it is the file's only writer, and the lock still keeps a second daemon
- * instance over the same root, or a crashed holder, from interleaving.
- *
- * The lock file is `<filePath>.lock`; `open` with the exclusive-create flag is
- * the atomic guard. The file holds a per-acquisition token, so a holder only
- * ever removes its own lock. The holder refreshes the lock's mtime every 5 s;
- * a lock untouched for 30 s is treated as stale (the holder crashed) and
- * broken under a breaker lock before retrying.
- *
- * Bound: `operation` must be a short local read-modify-write of the file.
- * Every caller keeps network and account checks outside the lock, so a live
- * holder stays far below the 30 s stale threshold. Exclusion is best effort
- * past that bound: a holder whose event loop stops for over 30 s (a suspended
- * machine, a long synchronous stall) can have its lock broken, and the two
- * writers' atomic renames then leave one update, never a torn file.
- */
 export async function withAgentModelsLock<T>(
   filePath: string,
   operation: () => Promise<T>,
@@ -2037,11 +1910,8 @@ export async function withAgentModelsLock<T>(
   const lockPath = `${filePath}.lock`;
   const token = `${String(process.pid)}:${randomUUID()}`;
   for (let attempt = 0; attempt < MAX_RETRIES; attempt++) {
-    // Only the lock acquisition is retried on contention. Once we hold the
-    // lock, any error from operation() propagates directly.
     let fd;
     try {
-      // 'wx' = exclusive create: fails with EEXIST if the lock is held.
       fd = await open(lockPath, 'wx');
     } catch (error) {
       if (!(await isContention(error, lockPath))) throw error;
@@ -2056,8 +1926,6 @@ export async function withAgentModelsLock<T>(
       await unlink(lockPath).catch(() => undefined);
       throw writeErr;
     }
-    // The heartbeat touches this holder's own lock file through its handle,
-    // never whatever file sits at the lock path.
     const held = fd;
     const heartbeat = setInterval(() => {
       const now = new Date();
@@ -2068,7 +1936,6 @@ export async function withAgentModelsLock<T>(
       return await operation();
     } finally {
       clearInterval(heartbeat);
-      // Closed before release: Windows can't unlink a file this process holds open.
       await held.close().catch(() => undefined);
       await releaseLock(lockPath, token);
     }
@@ -2098,7 +1965,6 @@ async function probeExecutableOnPath(
   executable: string,
   os: PlatformOperatingSystem,
 ): Promise<RequirementAvailabilityResult> {
-  // A leading '-' would reach which/where as an option.
   if (!/^[A-Za-z0-9._+][A-Za-z0-9._+-]*$/.test(executable)) {
     return UNKNOWN_REQUIREMENT;
   }
@@ -2136,7 +2002,6 @@ export function createDefaultProbeRequirement(
 export const defaultProbeRequirement: RequirementProbe =
   createDefaultProbeRequirement('linux');
 
-/** At most this many `which`/`where` probes run at once per request. */
 const MAX_CONCURRENT_PROBES = 4;
 
 async function mapWithConcurrency<Item, Result>(

@@ -1,27 +1,10 @@
-/**
- * Bot modes UI on desktop (CAN-10158): reads what decides a Bot's mode and
- * shows it through `resolveBotMode`, the one resolver main also enforces
- * with (`apps/desktop-app/src/main/bots/bot-mode.ts`). Saves go through S1
- * (a Bot's own mode, the Orchestrator's included, through
- * `bots:settings:save`; the `defaultBotMode` preference); the organization's
- * values are read through the hosted settings client, the same
- * `organization.settings.config` read main makes.
- *
- * Every stored value is parsed at read time: a garbled one is "not set", and
- * an organization policy that can't be read is `UNKNOWN_ORG_BOT_MODE_POLICY`
- * with `known: false`, so the UI never blames the organization for a failed
- * read. Nothing is cached across launches. Reads are keyed by the Bot, the
- * workspace context and the account, and run again on focus, on a
- * preferences broadcast, on a Bots change broadcast and after any save in
- * this window; a late reply for
- * an older key or an older read is dropped.
- */
 import { useCallback, useEffect, useState, useSyncExternalStore } from 'react';
 import { useShallow } from 'zustand/shallow';
 import {
   BOT_MODE_DEFAULT,
   orgBotModePolicyFromConfig,
   parseBotMode,
+  parseStoredBotMode,
   resolveBotMode,
   UNKNOWN_ORG_BOT_MODE_POLICY,
   type BotMode,
@@ -38,18 +21,15 @@ import { useFeatureFlagsStore } from '@/stores/featureFlagsStore';
 import { useWorkspaceContextStore } from '@/stores/workspaceContextStore';
 import { saveDesktopBotMode } from './desktop-bots-client';
 
-/** Whether Bot modes are rolled out (`canopy-desktop-bot-modes`). */
 export function useDesktopBotModesEnabled(): boolean {
   return useFeatureFlagsStore((store) =>
     store.isEnabled(CLIENT_FEATURE_FLAGS.canopyDesktopBotModes.key),
   );
 }
 
-// Any save in this window reads every shown mode again.
 let saveVersion = 0;
 const saveListeners = new Set<() => void>();
 
-/** Reads every mode shown in this window again, after a save elsewhere here. */
 export function noteBotModeSaved(): void {
   saveVersion += 1;
   for (const listener of saveListeners) listener();
@@ -76,11 +56,10 @@ interface OrgPolicyRead {
 }
 
 interface BotModeInputs {
-  /** Absent when no Bot was asked for (the settings page). */
   readonly override: Read<BotMode | null> | null;
   readonly personalDefault: Read<BotMode | undefined>;
-  /** `null` in Personal. */
   readonly org: OrgPolicyRead | null;
+  readonly limitKnown: boolean;
 }
 
 async function settled<T>(read: () => Promise<T>): Promise<Read<T>> {
@@ -92,30 +71,39 @@ async function settled<T>(read: () => Promise<T>): Promise<Read<T>> {
   }
 }
 
-/**
- * The Bot's own mode. The Orchestrator has no settings file and keeps its
- * own in preferences (CAN-10427); every other Bot in its settings.
- */
 async function readOverride(botId: string): Promise<BotMode | null> {
   if (botId === APP_ADVISOR_BOT_ID) {
     const preferences = await window.api.loadPreferences();
-    // Stand-ins from a failed read are no answer.
     if (!holdsStoredPreferences(preferences))
       throw new Error('Preferences could not be read.');
-    return parseBotMode(preferences.appAdvisorBotMode) ?? null;
+    return parseStoredBotMode(preferences.appAdvisorBotMode) ?? null;
   }
   const bots = window.api?.bots;
   if (!bots) throw new Error('Bot settings are not available here.');
   const settings = await bots.loadSettings({ botId });
-  return parseBotMode(settings.botMode) ?? null;
+  return parseStoredBotMode(settings.botMode) ?? null;
 }
 
 async function readPersonalDefault(): Promise<BotMode | undefined> {
   const preferences = await window.api.loadPreferences();
-  // Stand-ins from a failed read are no answer.
   if (!holdsStoredPreferences(preferences))
     throw new Error('Preferences could not be read.');
-  return parseBotMode(preferences.defaultBotMode);
+  return parseStoredBotMode(preferences.defaultBotMode);
+}
+
+async function readLimitKnown(botId: string): Promise<boolean> {
+  const read = await settled(async () => {
+    const bots = window.api?.bots;
+    if (!bots) throw new Error('Bot settings are not available here.');
+    return (await bots.loadModeLimit({ botId })).known;
+  });
+  return read.ok && read.value;
+}
+
+async function readModeInForce(botId: string): Promise<BotMode> {
+  const bots = window.api?.bots;
+  if (!bots) throw new Error('Bot settings are not available here.');
+  return (await bots.loadModeInForce({ botId })).mode;
 }
 
 async function readOrgPolicy(organizationId: string): Promise<OrgPolicyRead> {
@@ -137,32 +125,46 @@ async function readInputs(
   botId: string | null,
   organizationId: string | null,
 ): Promise<BotModeInputs> {
-  const [override, personalDefault, org] = await Promise.all([
+  const [override, personalDefault, org, limitKnown] = await Promise.all([
     botId === null ? Promise.resolve(null) : settled(() => readOverride(botId)),
     settled(readPersonalDefault),
     organizationId === null
       ? Promise.resolve(null)
       : readOrgPolicy(organizationId),
+    botId === null ? Promise.resolve(true) : readLimitKnown(botId),
   ]);
-  return { override, personalDefault, org };
+  return { override, personalDefault, org, limitKnown };
 }
 
 interface BotModeReads {
   readonly context: WorkspaceContext;
   readonly orgName: string | null;
-  /** `null` until this key's first read returns. */
   readonly inputs: BotModeInputs | null;
+  readonly contextFailed: boolean;
   readonly retry: () => void;
+}
+
+function useConfirmedAccount(): string {
+  return useWorkspaceContextStore((store) =>
+    [
+      store.messageOwner ?? '',
+      ...store.state.organizations.map((organization) => organization.id),
+    ].join('\n'),
+  );
 }
 
 function useBotModeReads(botId: string | null, enabled: boolean): BotModeReads {
   const hydrated = useWorkspaceContextStore((store) => store.hydrated);
+  const contextFailed = useWorkspaceContextStore(
+    (store) => !store.hydrated && store.hydrateFailed,
+  );
   const accountEpoch = useWorkspaceContextStore((store) => store.accountEpoch);
   const context = useWorkspaceContextStore(
     useShallow((store) => store.state.context),
   );
   const organizationId =
     context.kind === 'organization' ? context.organizationId : null;
+  const confirmed = useConfirmedAccount();
   const orgName = useWorkspaceContextStore((store) =>
     organizationId === null
       ? null
@@ -178,7 +180,6 @@ function useBotModeReads(botId: string | null, enabled: boolean): BotModeReads {
   const key = `${botId ?? ''}\n${organizationId ?? ''}\n${accountEpoch}`;
 
   useEffect(() => {
-    // Before main's context arrives the window would resolve in Personal.
     if (!enabled || !hydrated) return undefined;
     let cancelled = false;
     let latest = 0;
@@ -191,10 +192,7 @@ function useBotModeReads(botId: string | null, enabled: boolean): BotModeReads {
     };
     load();
     const stopPreferences = window.api.onPreferencesChanged(load);
-    // A Bot's own mode saved in another window or the docked Bot view: main
-    // tells every window when a Bot's settings change (CAN-10161).
     const stopBots = window.api.bots?.onChanged(load);
-    // The organization's may change in another window.
     window.addEventListener('focus', load);
     return (): void => {
       cancelled = true;
@@ -202,22 +200,31 @@ function useBotModeReads(botId: string | null, enabled: boolean): BotModeReads {
       stopBots?.();
       window.removeEventListener('focus', load);
     };
-  }, [enabled, hydrated, key, botId, organizationId, version, attempt]);
+  }, [
+    enabled,
+    hydrated,
+    key,
+    botId,
+    organizationId,
+    version,
+    attempt,
+    confirmed,
+  ]);
 
-  const retry = useCallback((): void => setAttempt((value) => value + 1), []);
+  const retry = useCallback((): void => {
+    const store = useWorkspaceContextStore.getState();
+    if (!store.hydrated) void store.hydrate();
+    setAttempt((value) => value + 1);
+  }, []);
   return {
     context,
     orgName,
     inputs: reads?.key === key ? reads.inputs : null,
+    contextFailed,
     retry,
   };
 }
 
-/**
- * A saved choice shown until the next read arrives, so the picker doesn't
- * snap back between the reply and the read. Dropped on failure; the read
- * that follows the save replaces it either way.
- */
 interface ShownChoice<T> {
   readonly basis: BotModeInputs | null;
   readonly value: T;
@@ -244,55 +251,72 @@ function orgScopeName(orgName: string | null): string {
 }
 
 export interface DesktopBotModeState {
-  /** `null` while it is read, or when the Bot's settings couldn't be read. */
   readonly view: BotModeView | null;
+  readonly limitKnown: boolean;
   readonly loadFailed: boolean;
+  readonly readsFailed: boolean;
   readonly saving: boolean;
   readonly saveFailed: boolean;
   readonly retry: () => void;
   readonly save: (mode: BotMode | null) => void;
+  readonly dismissFailure: () => void;
 }
 
-/** One Bot's mode for its chat-header badge and Bot mode dialog. */
 export function useDesktopBotMode(
   botId: string,
   enabled: boolean,
 ): DesktopBotModeState {
-  const { context, orgName, inputs, retry } = useBotModeReads(botId, enabled);
+  const { context, orgName, inputs, contextFailed, retry } = useBotModeReads(
+    botId,
+    enabled,
+  );
   const [saving, setSaving] = useState(false);
-  const [saveFailed, setSaveFailed] = useState(false);
+  const [failedOver, setFailedOver] = useState<
+    readonly (BotMode | null | undefined)[] | null
+  >(null);
   const [shown, show, drop] = useShownChoice<BotMode | null>(inputs);
+
+  const stored = inputs?.override?.ok ? inputs.override.value : undefined;
+  if (
+    failedOver !== null &&
+    stored !== undefined &&
+    !failedOver.includes(stored)
+  )
+    setFailedOver(null);
+  const saveFailed = failedOver !== null;
 
   const save = useCallback(
     (mode: BotMode | null): void => {
       setSaving(true);
-      setSaveFailed(false);
+      setFailedOver(null);
       show(mode);
       saveDesktopBotMode(botId, mode)
         .then((saved) => {
           if (saved !== mode) {
             drop();
-            setSaveFailed(true);
+            setFailedOver([stored, saved]);
           }
         })
         .catch((error: unknown) => {
           reportClientAppError(error);
           drop();
-          setSaveFailed(true);
+          setFailedOver([stored]);
         })
         .finally(() => {
           setSaving(false);
-          // What is saved decides what shows, including after a lost reply.
           noteBotModeSaved();
         });
     },
-    [botId, show, drop],
+    [botId, show, drop, stored],
   );
 
+  const dismissFailure = useCallback((): void => setFailedOver(null), []);
+
   const override = inputs?.override ?? null;
-  const loadFailed =
+  const readsFailed =
     inputs !== null &&
     ((override !== null && !override.ok) || !inputs.personalDefault.ok);
+  const loadFailed = (enabled && contextFailed) || readsFailed;
   let view: BotModeView | null = null;
   if (
     inputs !== null &&
@@ -302,7 +326,12 @@ export function useDesktopBotMode(
   ) {
     const orgPolicy = inputs.org?.policy;
     const personalDefault = inputs.personalDefault.value;
-    const resolverInput = { context, personalDefault, orgPolicy };
+    const resolverInput = {
+      context,
+      personalDefault,
+      orgPolicy,
+      readFailed: !inputs.limitKnown,
+    };
     const botMode = shown === null ? override.value : shown.value;
     view = {
       effective: resolveBotMode({ ...resolverInput, botMode }),
@@ -314,22 +343,29 @@ export function useDesktopBotMode(
           : { name: orgScopeName(orgName), known: inputs.org.known },
     };
   }
-  return { view, loadFailed, saving, saveFailed, retry, save };
+  return {
+    view,
+    limitKnown: inputs?.limitKnown === true,
+    loadFailed,
+    readsFailed,
+    saving,
+    saveFailed,
+    retry,
+    save,
+    dismissFailure,
+  };
 }
 
 export interface DesktopBotModeDefaultsState {
-  /** Your default; `null` while it is read or when it couldn't be. */
   readonly value: BotMode | null;
   readonly loadFailed: boolean;
   readonly saving: boolean;
   readonly saveFailed: boolean;
   readonly retry: () => void;
   readonly save: (mode: BotMode) => void;
-  /** The organization you work in; `null` in Personal or while read. */
   readonly org: BotModeOrgValues | null;
 }
 
-/** Settings › Permissions › Bot modes: your default and the org's values. */
 export function useDesktopBotModeDefaults(
   enabled: boolean,
 ): DesktopBotModeDefaultsState {
@@ -346,7 +382,6 @@ export function useDesktopBotModeDefaults(
       window.api
         .savePreferences({ defaultBotMode: mode })
         .then((reply) => {
-          // A reply holding stand-ins is no answer: the read decides.
           if (
             holdsStoredPreferences(reply) &&
             parseBotMode(reply.defaultBotMode) !== mode
@@ -372,7 +407,6 @@ export function useDesktopBotModeDefaults(
   const stored =
     personal?.ok === true ? (personal.value ?? BOT_MODE_DEFAULT) : null;
   return {
-    // Never set is the built-in default.
     value: stored === null ? null : (shown?.value ?? stored),
     loadFailed: personal?.ok === false,
     saving,
@@ -391,23 +425,18 @@ export function useDesktopBotModeDefaults(
   };
 }
 
-/**
- * CAN-10162 R5: the current mode of each of `botIds`, for a workflow's
- * preflight, read and resolved as {@link useDesktopBotMode} reads one. A
- * Bot whose mode isn't read yet, or couldn't be, is missing: the preflight
- * reads that as unknown, never as allowed.
- */
 export function useDesktopBotModes(
   botIds: readonly string[],
   enabled: boolean,
 ): ReadonlyMap<string, BotMode> {
   const hydrated = useWorkspaceContextStore((store) => store.hydrated);
   const accountEpoch = useWorkspaceContextStore((store) => store.accountEpoch);
-  const context = useWorkspaceContextStore(
-    useShallow((store) => store.state.context),
+  const organizationId = useWorkspaceContextStore((store) =>
+    store.state.context.kind === 'organization'
+      ? store.state.context.organizationId
+      : null,
   );
-  const organizationId =
-    context.kind === 'organization' ? context.organizationId : null;
+  const confirmed = useConfirmedAccount();
   const version = useSaveVersion();
   const ids = [...new Set(botIds)].sort().join('\n');
   const key = `${ids}\n\n${organizationId ?? ''}\n${accountEpoch}`;
@@ -424,33 +453,16 @@ export function useDesktopBotModes(
       latest += 1;
       const mine = latest;
       const wanted = ids.split('\n');
-      void Promise.all([
-        settled(readPersonalDefault),
-        organizationId === null
-          ? Promise.resolve(null)
-          : readOrgPolicy(organizationId),
-        Promise.all(
-          wanted.map(async (botId) => ({
-            botId,
-            override: await settled(() => readOverride(botId)),
-          })),
-        ),
-      ]).then(([personalDefault, org, overrides]) => {
+      void Promise.all(
+        wanted.map(async (botId) => ({
+          botId,
+          mode: await settled(() => readModeInForce(botId)),
+        })),
+      ).then((reads) => {
         if (cancelled || mine !== latest) return;
         const modes = new Map<string, BotMode>();
-        if (personalDefault.ok)
-          for (const { botId, override } of overrides) {
-            if (!override.ok) continue;
-            modes.set(
-              botId,
-              resolveBotMode({
-                context,
-                botMode: override.value,
-                personalDefault: personalDefault.value,
-                orgPolicy: org?.policy,
-              }).mode,
-            );
-          }
+        for (const { botId, mode } of reads)
+          if (mode.ok) modes.set(botId, mode.value);
         setReads({ key, modes });
       });
     };
@@ -464,7 +476,7 @@ export function useDesktopBotModes(
       stopBots?.();
       window.removeEventListener('focus', load);
     };
-  }, [enabled, hydrated, key, ids, organizationId, context, version]);
+  }, [enabled, hydrated, key, ids, version, confirmed]);
 
   return reads?.key === key ? reads.modes : NO_MODES;
 }

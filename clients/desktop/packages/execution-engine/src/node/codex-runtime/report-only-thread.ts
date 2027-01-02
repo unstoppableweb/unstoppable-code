@@ -3,13 +3,6 @@ import type { CodexSpawnProfileRequest } from './profile';
 import type { ThreadStartParams } from './generated/v2/ThreadStartParams';
 import { applyCodexMultiAgentConfig } from '../../lib/codex-multi-agent';
 
-/*
- * The report-only Codex thread posture (CAN-9909): no tools, no MCP server,
- * no network and no filesystem beyond Codex's minimal runtime paths. Both
- * hosts that run Codex helpers apply it: Electron main and the core daemon's
- * agent host, each through its own Codex runtime.
- */
-
 const CODEX_REPORT_ONLY_PERMISSION_PROFILE = 'canopy_report_only';
 
 function isRecordValue(value: unknown): value is Record<string, unknown> {
@@ -33,25 +26,14 @@ function codexReportOnlyPermissionConfig(
   return {
     permissions: {
       [CODEX_REPORT_ONLY_PERMISSION_PROFILE]: {
-        // Codex needs its platform-minimal runtime paths to launch sandboxed
-        // processes. Every other path is denied by the restricted profile's
-        // default-deny semantics.
         filesystem: { ':minimal': 'read' },
         network: { enabled: false },
       },
     },
-    // Native ChatGPT workspace routing rebuilds the configuration without
-    // the typed `permissions` selection. A config that defines a profile but
-    // names no default fails that rebuild on every request (Codex 0.169,
-    // CAN-7253); this keeps the rebuild on the report-only profile.
     default_permissions: CODEX_REPORT_ONLY_PERMISSION_PROFILE,
-    // Empty MCP replacement tables do not suppress named servers inherited
-    // from canonical Codex config, so explicitly disable every effective
-    // ambient server discovered through config/read.
     mcp_servers: Object.fromEntries(
       ambientMcpServerNames.map((name) => [name, { enabled: false }]),
     ),
-    // Remove provider-native tool surfaces which do not live in mcp_servers.
     'features.apps': false,
     'features.browser_use': false,
     'features.browser_use_external': false,
@@ -72,7 +54,6 @@ function codexReportOnlyPermissionConfig(
   };
 }
 
-/** The thread params a report-only Codex helper starts with. */
 export async function prepareCodexReportOnlyThreadParams(
   admin: CodexRuntimeAdmin,
   cwd: string,

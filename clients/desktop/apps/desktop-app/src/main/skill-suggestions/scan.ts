@@ -29,6 +29,7 @@ import {
   type ChatChainFingerprint,
   type FingerprintRow,
   type FingerprintStore,
+  type RetainedChats,
   type TurnFingerprint,
 } from './fingerprint-store';
 import { isOwnerAvailable, type MemberOrganizations } from './owners';
@@ -42,11 +43,6 @@ import { SUGGESTION_IDLE_EXPIRY_MS } from '@canopy/core-runtime/node/catalog/ski
 import type { SkillSuggestionStatePort } from './daemon-client';
 import type { TimeSlicer } from '@canopy/core-runtime/node/catalog/skill-suggestions/time-slicer';
 
-/**
- * One idle scan pass over every partition (CAN-385). Each partition runs at
- * most once a day and only with ten new requests since its last scan (waived
- * until the first backfill finishes). Partitions are never combined.
- */
 export const SCAN_INTERVAL_MS = 24 * 60 * 60 * 1000;
 export const MIN_NEW_FINGERPRINTS = 10;
 
@@ -68,23 +64,19 @@ export interface ScanGenerator {
 
 export interface ScanDeps {
   store: FingerprintStore;
-  /**
-   * Core-daemon's suggestion state (CAN-9911): every write is a typed
-   * instruction there, refused once the gate moved since the pass started.
-   */
   state: SkillSuggestionStatePort;
   slicer: TimeSlicer;
   now: () => number;
-  /** The gate; re-checked before every write so a closed gate discards work. */
   isAllowed: () => boolean;
   readPreferences: () => Promise<PreferencesData>;
   readOrganizations: () => Promise<MemberOrganizations>;
   loadInventory: () => Promise<InventorySkill[]>;
   loadGenerator: () => Promise<ScanGenerator>;
-  /** Workspaces that still exist, or `null` to keep every row. */
   liveProjectIds: () => Promise<ReadonlySet<string> | null>;
-  /** Chats that still exist, or `null` to keep every row. */
-  liveChatIds?: (now: number) => Promise<ReadonlySet<string> | null>;
+  retainedChats?: (
+    now: number,
+    isAllowed: () => boolean,
+  ) => Promise<RetainedChats | null>;
   onPartitionScanned?: (
     outcome: PartitionScanOutcome,
     candidateCount: number,
@@ -92,11 +84,9 @@ export interface ScanDeps {
 }
 
 export interface ScanPassOptions {
-  /** The first pass after backfill skips the new-request minimum. */
   waiveMinimum: boolean;
 }
 
-/** A partition never scanned skips the minimum too, even after a cancel. */
 function waivesMinimum(
   options: ScanPassOptions,
   lastScanAt: Readonly<Record<string, number>>,
@@ -109,7 +99,6 @@ function newTurnCount(rows: readonly TurnFingerprint[], since: number): number {
   return rows.filter((row) => row.createdAt > since).length;
 }
 
-/** Whether any partition is due, read before compaction or chat enumeration. */
 async function hasDuePartition(
   deps: ScanDeps,
   now: number,
@@ -124,7 +113,6 @@ async function hasDuePartition(
   for (const row of rows) {
     const lastScan = state.lastScanAt[row.partition] ?? 0;
     if (now - lastScan < SCAN_INTERVAL_MS) continue;
-    // The scan loop skips these partitions, so they never make a pass due.
     const partition = parsePartitionKey(row.partition);
     if (!partition || !isOwnerAvailable(partition.owner, organizations))
       continue;
@@ -137,29 +125,26 @@ async function hasDuePartition(
   return false;
 }
 
-/** Runs every due partition. Returns `cancelled` when the slicer stops. */
 export async function runScanPass(
   deps: ScanDeps,
   options: ScanPassOptions,
 ): Promise<'done' | 'cancelled'> {
   const now = deps.now();
   if (!deps.isAllowed()) return 'cancelled';
-  // Every write of this pass carries the gate epoch it started under.
   const epoch = deps.state.epoch();
   const organizations = await deps.readOrganizations();
-  // Left organizations and stale suggestions expire before anything runs;
-  // the daemon applies it and tells open lists.
+  if (!deps.isAllowed()) return 'cancelled';
   const expired = await deps.state.expireStale(epoch, now, organizations);
   if (!expired.applied) return 'cancelled';
 
-  // Compaction and chat enumeration only run when a partition will scan.
   if (!(await hasDuePartition(deps, now, options, organizations)))
     return 'done';
-  const rows = await deps.store.compact({
-    now,
+  const live = {
     liveProjectIds: await deps.liveProjectIds(),
-    liveChatIds: (await deps.liveChatIds?.(now)) ?? null,
-  });
+    retainedChats: (await deps.retainedChats?.(now, deps.isAllowed)) ?? null,
+  };
+  if (!deps.isAllowed() || deps.slicer.stopped) return 'cancelled';
+  const rows = await deps.store.compact({ now, ...live });
   if (!deps.isAllowed()) return 'cancelled';
 
   const byPartition = new Map<string, FingerprintRow[]>();
@@ -206,7 +191,6 @@ export async function runScanPass(
     if (outcome === 'cancelled') return 'cancelled';
     deps.onPartitionScanned?.(outcome, candidateCount);
     if (!deps.isAllowed()) return 'cancelled';
-    // Finished, skipped and failed scans wait a day; cancelled ones do not.
     if (!(await deps.state.markScanned(epoch, key, now))) return 'cancelled';
   }
   return 'done';
@@ -245,12 +229,6 @@ function newStoredSuggestion(
   };
 }
 
-/**
- * Drops requests from workspaces deleted since the scan read its rows, and
- * the whole suggestion when it no longer meets its group rules or belongs to
- * a deleted private workspace. Examples carry no workspace, so any loss
- * drops them too.
- */
 function withoutDeletedWorkspaces(
   entry: ValidatedSuggestion,
   partition: SkillSuggestionPartition,
@@ -299,8 +277,6 @@ async function scanPartition(
   const existing = suggestions.filter(
     (entry) => entry.partition === partition.key,
   );
-  // Open, accepted and dismissed suggestions keep their requests out of new
-  // candidates; only expired ones may be proposed again.
   const active = existing.filter((entry) => entry.state !== 'expired');
   const excludeTurnIds = new Set(
     active.flatMap((entry) => entry.matchedTurnIds),
@@ -312,8 +288,6 @@ async function scanPartition(
     });
   if (allPromptCandidates === null)
     return { outcome: 'cancelled', candidateCount: 0 };
-  // A group whose newest request is past the idle expiry would expire before
-  // it could surface, so it never reaches the model.
   const freshSince = deps.now() - SUGGESTION_IDLE_EXPIRY_MS;
   const promptCandidates = allPromptCandidates.filter(
     (candidate) =>
@@ -330,7 +304,6 @@ async function scanPartition(
       freshSince,
   );
   const candidateCount = promptCandidates.length + chainCandidates.length;
-  // No candidates: the model is never called.
   if (candidateCount === 0) return { outcome: 'no_candidates', candidateCount };
   if (!deps.isAllowed() || deps.slicer.stopped)
     return { outcome: 'cancelled', candidateCount };
@@ -340,9 +313,6 @@ async function scanPartition(
     await deps.readPreferences(),
     partition,
   );
-  // A signed-out provider with no billing source (CAN-7062) counts as not
-  // run, like a cancelled scan: `lastScanAt` does not advance, so these turns
-  // still count once the user signs in, and no warning is logged per pass.
   if (choice.kind === 'skip' && choice.noBillingSource === true) {
     return { outcome: 'cancelled', candidateCount };
   }
@@ -375,19 +345,21 @@ async function scanPartition(
   });
   let run: ScanModelRun;
   try {
-    run = await enqueueBackgroundHelperTask({
+    const result = await enqueueBackgroundHelperTask({
       priority: BACKGROUND_HELPER_PRIORITIES.skillSuggestions,
-      task: () =>
-        generator.runSkillSuggestionScanModel(prepared, choice, partition),
+      task: async () =>
+        deps.isAllowed()
+          ? generator.runSkillSuggestionScanModel(prepared, choice, partition)
+          : null,
     });
+    if (!result) return { outcome: 'cancelled', candidateCount };
+    run = result;
   } catch (error) {
-    // Refused before any spawn on a cold auth cache (CAN-7062): not run.
     if (isHelperNoBillingSourceError(error)) {
       return { outcome: 'cancelled', candidateCount };
     }
     throw error;
   }
-  // A gate closed mid-run throws the result away before anything is written.
   if (!deps.isAllowed()) {
     run.finalize(
       'failure',
@@ -398,14 +370,11 @@ async function scanPartition(
   const inventoryNames = new Set(
     (await deps.loadInventory()).map((skill) => skill.name),
   );
-  // Read after the model call: a workspace deleted meanwhile is left out.
   const liveProjects = await deps.liveProjectIds();
   const now = deps.now();
   let confirmed = 0;
   let gateClosed = false;
   try {
-    // Validated against the daemon's state as it is now, then committed
-    // there; the daemon re-checks each reused id and the gate epoch.
     if (!deps.isAllowed()) {
       gateClosed = true;
     } else {
@@ -422,7 +391,6 @@ async function scanPartition(
         const live = withoutDeletedWorkspaces(entry, partition, liveProjects);
         return live ? [newStoredSuggestion(live, partition, now)] : [];
       });
-      // Checked again here: the reads above can span a gate change.
       if (!deps.isAllowed()) {
         gateClosed = true;
       } else if (kept.length > 0) {

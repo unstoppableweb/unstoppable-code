@@ -26,17 +26,20 @@ import {
   type WorkerScriptExecuteParams,
   type WorkerScriptExecuteResult,
   type WorkerScriptExecution,
+  type WorkerScriptOutputSecrets,
   type WorkerScriptExecutionStopParams,
   type WorkerScriptExecutionStopResult,
 } from '@canopy/protocol/canopy-core';
 import {
   daemonUnreachableReason,
   markUnreachable,
+  type ElectronDaemonGetOptions,
   type ElectronDaemonSession,
 } from '../canopy-runtime/electron-daemon-connection';
 import {
   getElectronDaemonConnections,
   getElectronDaemonFilesContext,
+  isAdmittedAnotherBuildDaemon,
 } from '../canopy-runtime/electron-daemon-access';
 import type { ElectronDaemonClient } from '../canopy-runtime/electron-daemon-host';
 import { getElectronDaemonHealth } from '../canopy-runtime/electron-daemon-health';
@@ -53,17 +56,6 @@ import { resolveScriptRunDir } from './paths';
 import { desktopScriptWorker, setExternalScriptRuns } from './script-runner';
 import { assertWorkspaceTargetRuntimeStartAllowed } from './workspace-target-exclusion';
 
-/**
- * Routing of renderer script runs to the daemon's script worker (CAN-5087),
- * by default on eligible hosts (CAN-5960), and of main's lifecycle runs:
- * worktree setup and workspace lifecycle (CAN-4737). Teardown, pipelines,
- * agent actions, Portal, gates and the remote-control bridge keep Electron
- * main's worker. Electron main still records the run, redeems its secrets
- * and sends its complete environment as `_execution`; the daemon writes the
- * run log.
- */
-
-/** Which hosts may run renderer scripts in the daemon. Windows since CAN-5091. */
 export const DAEMON_SCRIPT_PLATFORMS: Readonly<
   Record<PlatformOperatingSystem, boolean>
 > = {
@@ -72,18 +64,14 @@ export const DAEMON_SCRIPT_PLATFORMS: Readonly<
   win32: true,
 };
 
-/** Set by the `script:run` handler, from the trusted event, and by main's lifecycle runs. */
 export interface DaemonScriptRouteContext {
-  /** The sender is one of this app's own windows, not the remote-control bridge. */
   readonly localWindow: boolean;
-  /** Main's own setup or workspace lifecycle run, whoever started it (CAN-4737). */
   readonly lifecycle?: boolean;
 }
 
 export interface DaemonScriptRouteInput {
   readonly platform: PlatformOperatingSystem | null;
   readonly context: DaemonScriptRouteContext | undefined;
-  /** Main's record says the daemon cannot be reached right now. */
   readonly daemonLatched: boolean;
 }
 
@@ -93,7 +81,6 @@ function isDaemonScriptPlatformEligible(
   return platform !== null && DAEMON_SCRIPT_PLATFORMS[platform] === true;
 }
 
-/** Why a renderer run stays in process, or `null` when it may go to the daemon. */
 export function daemonScriptRouteExclusion(
   input: DaemonScriptRouteInput,
 ): 'platform' | 'caller' | 'latched' | null {
@@ -104,13 +91,6 @@ export function daemonScriptRouteExclusion(
   return null;
 }
 
-/** Whether a renderer run may go to the daemon, as code. */
-export function isDaemonScriptRouteEligible(
-  input: DaemonScriptRouteInput,
-): boolean {
-  return daemonScriptRouteExclusion(input) === null;
-}
-
 function hostPlatform(): PlatformOperatingSystem | null {
   try {
     return hostPlatformOperatingSystem();
@@ -119,7 +99,6 @@ function hostPlatform(): PlatformOperatingSystem | null {
   }
 }
 
-/** Reads only local state: the platform and the health latch. */
 export function selectDaemonScripts(
   context: DaemonScriptRouteContext | undefined,
 ): boolean {
@@ -132,7 +111,6 @@ export function selectDaemonScripts(
   return exclusion === null;
 }
 
-/** As `noteDaemonCodeGraphFallback`, for the `scripts` consumer. */
 export function noteDaemonScriptFallback(error: unknown): boolean {
   const reason = daemonUnreachableReason(error);
   if (reason === null) return false;
@@ -142,41 +120,118 @@ export function noteDaemonScriptFallback(error: unknown): boolean {
 
 const owner = new AbortController();
 
-/** Main's own script session with the daemon, under its verified authority. */
-async function scriptSession(): Promise<
-  ElectronDaemonSession<ElectronDaemonClient>
-> {
+async function scriptCaller(
+  clientInstanceId: string,
+  grants: CanopyCallerDescriptor['grants'],
+): Promise<CanopyCallerDescriptor> {
   getElectronDaemonHealth().setConsumerEnabled('scripts', true);
   let authorityId: string;
   try {
     ({ authorityId } = await getElectronDaemonFilesContext());
   } catch (error) {
-    // Without a trusted host no daemon can start, so it reads as unreachable.
     throw markUnreachable(error, 'host_unavailable');
   }
-  const caller: CanopyCallerDescriptor = {
+  return {
     principalId: 'local-desktop-user',
-    clientInstanceId: 'electron-main:scripts',
+    clientInstanceId,
     authorityId,
     interfaceKind: 'desktop',
-    grants: [
+    grants,
+  };
+}
+
+async function scriptSession(): Promise<
+  ElectronDaemonSession<ElectronDaemonClient>
+> {
+  return getElectronDaemonConnections().get(
+    await scriptCaller('electron-main:scripts', [
       WORKER_SCRIPT_GRANTS.execute,
       WORKER_SCRIPT_GRANTS.read,
       CORE_SCRIPT_GRANTS.read,
       CORE_SCRIPT_GRANTS.write,
-    ],
-  };
-  return getElectronDaemonConnections().get(caller, owner.signal);
+    ]),
+    owner.signal,
+  );
 }
 
 async function client(): Promise<ElectronDaemonClient> {
   return (await scriptSession()).client;
 }
 
-/** A call on a fresh session; one the session dropped under reads as unreachable. */
+async function scriptDefinitionSession(
+  options?: ElectronDaemonGetOptions<ElectronDaemonClient>,
+): Promise<ElectronDaemonSession<ElectronDaemonClient>> {
+  return getElectronDaemonConnections().get(
+    await scriptCaller('electron-main:script-actions', [
+      CORE_SCRIPT_GRANTS.write,
+    ]),
+    owner.signal,
+    options,
+  );
+}
+
+export async function daemonScriptDefinitionSession(): Promise<ElectronDaemonClient> {
+  return (await scriptDefinitionSession()).client;
+}
+
+export type DaemonScriptDefinitionWrite =
+  | 'core.script.definition.upsert'
+  | 'core.script.definition.delete';
+
+const SCRIPT_DEFINITION_CLAIM_BOUND_MS = 10_000;
+
+async function claimScriptDefinitionSession(
+  operation: DaemonScriptDefinitionWrite,
+  signal: AbortSignal,
+): Promise<ElectronDaemonClient | null> {
+  const { adoptSurvivingDaemonOwner } =
+    await import('../canopy-runtime/daemon-linear-issue-search-route');
+  if (!(await adoptSurvivingDaemonOwner())) return null;
+  const current = await scriptDefinitionSession();
+  if (current.client.manifest.has('operations', operation))
+    return current.client;
+  while (!signal.aborted) {
+    try {
+      const replaced = await scriptDefinitionSession({
+        reprobe: true,
+        replacing: [current],
+      });
+      return replaced.client;
+    } catch (error) {
+      if (
+        typeof error !== 'object' ||
+        error === null ||
+        !(await getElectronDaemonConnections().idle?.(error, signal))
+      )
+        throw error;
+    }
+  }
+  return null;
+}
+
+export async function provenDaemonScriptDefinitionSession(
+  operation: DaemonScriptDefinitionWrite,
+): Promise<ElectronDaemonClient | null> {
+  const bound = new AbortController();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      claimScriptDefinitionSession(operation, bound.signal).catch(() => null),
+      new Promise<null>((resolve) => {
+        timer = setTimeout(
+          () => resolve(null),
+          SCRIPT_DEFINITION_CLAIM_BOUND_MS,
+        );
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+    bound.abort();
+  }
+}
+
 async function onSession<T>(
   call: (session: ElectronDaemonClient) => Promise<T>,
-  /** Told when no session could be had, so `call` never ran. */
   unsent?: (error: unknown) => void,
 ): Promise<T> {
   const session = await client().catch((error: unknown) => {
@@ -192,12 +247,10 @@ async function onSession<T>(
   }
 }
 
-/** Main's script session, for a write that must know whether it was sent (CAN-7663). */
 export function daemonScriptSession(): Promise<ElectronDaemonClient> {
   return client();
 }
 
-/** As `onSession`, for the script reads and writes main routes (CAN-7663). */
 export function onDaemonScriptSession<T>(
   call: (session: ElectronDaemonClient) => Promise<T>,
 ): Promise<T> {
@@ -224,13 +277,8 @@ export function scriptStopOutcomeUnknownError(): CanopyOperationError {
   });
 }
 
-/** How long a Stop's resend waits for its session to reconnect. */
 const SCRIPT_STOP_RESEND_RECONNECT_MS = 10_000;
 
-/**
- * Resolves once the session's lease is live on a connected client. After a
- * dropped connection, the session is reused while its lease reconnects.
- */
 function reconnected(
   session: ElectronDaemonSession<ElectronDaemonClient>,
 ): Promise<void> {
@@ -257,7 +305,6 @@ function reconnected(
       return;
     }
     session.signal.addEventListener('abort', ended, { once: true });
-    // A live lease issues the registration before register returns.
     const remove = session.lease.register(
       `script-stop-resend:${randomUUID()}`,
       (_lease, connected) => {
@@ -269,8 +316,6 @@ function reconnected(
   });
 }
 
-// A reply lost after the send gets one resend with the same key, which the
-// daemon replays, once the session has reconnected.
 export async function stopScriptInDaemon(
   params: WorkerScriptExecutionStopParams,
   idempotencyKey: string,
@@ -333,14 +378,12 @@ function transportFor(
         ended = true;
         onFrame({ kind: 'end', completed });
       };
-      // A dropped connection ends the stream without an end frame.
       const dropped = (): void => end(false);
       session.signal.addEventListener('abort', dropped, { once: true });
       const unsubscribe = handle.onFrame((frame) => {
         if (ended) return;
         if (frame.kind === 'end') {
           session.signal.removeEventListener('abort', dropped);
-          // `completed`: the run finished, so no output follows.
           end(frame.outcome === 'completed');
           return;
         }
@@ -359,9 +402,6 @@ function transportFor(
       let sent = true;
       return onSession(
         (session) => {
-          // The last check before the send, with nothing awaited between: a
-          // setup cancel's sweep that began meanwhile, or the caller's abort
-          // while the session was awaited, ends the run unsent (CAN-4737).
           if (fenced()) {
             sent = false;
             onUnsent('fenced');
@@ -372,14 +412,11 @@ function transportFor(
             execution: options.execution,
           });
         },
-        // No session for the send: nothing was sent (CAN-5087 D12).
         (error) => {
           sent = false;
           onUnsent('session', error);
         },
       ).catch((error: unknown) => {
-        // An unsent run has no outcome to follow up: an error that reads as
-        // unreachable would have the caller poll the run log for it.
         throw sent ? error : new Error('The run was not sent.');
       });
     },
@@ -389,7 +426,6 @@ function transportFor(
           metadata: { idempotencyKey: options.idempotencyKey },
         }),
       ),
-    // The same run-log files the daemon writes, read in process.
     readRun: async (scope, scriptKey) =>
       (await worker.get({ scope, scriptKey, tailLines: 0 })).run?.execution ??
       null,
@@ -397,7 +433,10 @@ function transportFor(
   };
 }
 
-function hostExecution(env: NodeJS.ProcessEnv): CanopyHostExecution | null {
+function hostExecution(
+  env: NodeJS.ProcessEnv,
+  scriptSecrets: WorkerScriptOutputSecrets | undefined,
+): CanopyHostExecution | null {
   const childEnvironment: Record<string, string> = {};
   for (const [key, value] of Object.entries(env)) {
     if (typeof value !== 'string') continue;
@@ -405,7 +444,10 @@ function hostExecution(env: NodeJS.ProcessEnv): CanopyHostExecution | null {
     if (value.includes('\0')) continue;
     childEnvironment[key] = value;
   }
-  const parsed = CanopyHostExecutionSchema.safeParse({ childEnvironment });
+  const parsed = CanopyHostExecutionSchema.safeParse({
+    childEnvironment,
+    ...(scriptSecrets && { scriptSecrets }),
+  });
   return parsed.success ? parsed.data : null;
 }
 
@@ -417,7 +459,6 @@ async function canonical(path: string): Promise<string | null> {
   }
 }
 
-/** D9's run-log half: the worktree's run logs are where the daemon keeps them. */
 export function isDaemonScriptRunLogPlace(scope: {
   readonly workspaceId: string;
   readonly worktreeId: string;
@@ -440,7 +481,6 @@ export function isDaemonScriptRunLogPlace(scope: {
   }
 }
 
-/** D9: the run logs and starts where it would in process, or it stays in process. */
 async function samePlace(
   params: WorkerScriptExecuteParams,
   scope: { readonly workspaceId: string; readonly worktreeId: string },
@@ -475,7 +515,6 @@ function withoutSecrets(
   return forwarded;
 }
 
-/** The dispatcher's daemon branch for one claimed run (D12), recorded once (CAN-5093). */
 export function executeScriptInDaemon(
   args: Parameters<typeof executeScriptRoute>[0],
 ): ReturnType<typeof executeScriptRoute> {
@@ -488,7 +527,6 @@ async function executeScriptRoute(
   args: {
     readonly params: WorkerScriptExecuteParams;
     readonly signal: AbortSignal;
-    /** The in-process worker: its observers get the relay, and it runs the fallback. */
     readonly worker: ScriptExecutionWorker;
   },
   note: DaemonRouteNote<'scripts'>,
@@ -497,7 +535,6 @@ async function executeScriptRoute(
   readonly servedByDaemon: boolean;
 }> {
   const { params, signal, worker } = args;
-  // The grant is one-shot: redeemed here, it serves the fallback too.
   const redeemed = await redeemExecutionSecrets(
     getDesktopExecutionSecrets(),
     { operation: 'worker.script.execute', key: params.executionId },
@@ -527,7 +564,10 @@ async function executeScriptRoute(
     note('scope');
     return inProcess();
   }
-  const execution = hostExecution(place.env);
+  const hidden = await worker.secretsToHide(params.scope, redeemed, place.cwd);
+  const scriptSecrets =
+    hidden.state === 'known' && hidden.values.length === 0 ? undefined : hidden;
+  const execution = hostExecution(place.env, scriptSecrets);
   if (execution === null) {
     note('environment');
     return inProcess();
@@ -537,15 +577,18 @@ async function executeScriptRoute(
     note('place');
     return inProcess();
   }
+  let session: ElectronDaemonClient;
   try {
-    await client();
+    session = await client();
   } catch (error) {
     note(noteDaemonScriptFallback(error) ? 'unreachable' : 'refused');
     return inProcess();
   }
+  if (scriptSecrets && isAdmittedAnotherBuildDaemon(session.identity)) {
+    note('refused');
+    return inProcess();
+  }
 
-  // The worktree fences again after the awaits above, with nothing awaited
-  // before the run is mirrored: a drain either sees it or refuses it.
   assertWorkspaceTargetRuntimeStartAllowed(workspaceId, worktreeId);
   const entry = daemonScriptRuns.begin({
     projectId: workspaceId,
@@ -564,8 +607,6 @@ async function executeScriptRoute(
   });
   try {
     const relay = worker.relay(params.executionId);
-    // A stop, or a drain that came first or is still under way, ends the
-    // run here: nothing runs.
     const cancelled = (): {
       result: WorkerScriptExecuteResult;
       servedByDaemon: boolean;
@@ -611,7 +652,6 @@ async function executeScriptRoute(
         signal: AbortSignal.any([signal, entry.signal]),
         relay: {
           started: (): void => {
-            // The daemon runs it from here, however it later ends.
             note('served');
             relay.processStarted();
             entry.markStarted();
@@ -622,8 +662,6 @@ async function executeScriptRoute(
       },
     ).catch((error: unknown): RemoteScriptRunOutcome | null => {
       if (unsent === null) throw error;
-      // Nothing reached the daemon: a fenced run ends cancelled below, any
-      // other takes the never-sent path.
       return unsent === 'fenced'
         ? null
         : {
@@ -643,7 +681,6 @@ async function executeScriptRoute(
         logMainProcessWarn(
           'Daemon scripts are unavailable; running the script in the app.',
         );
-      // As at the send: a fenced or caller-aborted run never starts here.
       if (entry.fenced() || signal.aborted) return cancelled();
       entry.end();
       return await inProcess(AbortSignal.any([signal, entry.signal]));
@@ -671,17 +708,6 @@ async function executeScriptRoute(
   }
 }
 
-/**
- * The run-log pass of a worktree drain: drains the script keys of running
- * runs this process does not run itself, including the ones it mirrors. The
- * log keeps only each key's latest run, so the drain names the key, not a
- * run, and the daemon drains every run of it there. A drain answers once
- * each run's whole process tree has exited (CAN-5839); a mirrored run's own
- * abort only stops it, which answers when its shell exits. `include` picks
- * the rows whose keys are drained: by default, running ones this process
- * does not run itself. A setup cancel also names settled and local setup
- * rows, since a later run of the key can hide a live one (CAN-4737).
- */
 async function sweepDaemonScriptRuns(
   projectId: string,
   worktreeId: string,
@@ -706,7 +732,6 @@ async function sweepDaemonScriptRuns(
         .map(({ execution }) => execution.script.scriptKey),
     );
     if (scriptKeys.size === 0) return;
-    // Bounds the connection as well as the cancels.
     const deadline = AbortSignal.timeout(10_000);
     const expired = new Promise<never>((_resolve, reject) => {
       deadline.addEventListener(
@@ -718,8 +743,6 @@ async function sweepDaemonScriptRuns(
       );
     });
     expired.catch(() => undefined);
-    // Every key's drain settles before this returns, so one refusal cannot let
-    // teardown start while another key's tree is still exiting (CAN-4737).
     const drains = await Promise.race([
       expired,
       Promise.allSettled(
@@ -749,20 +772,14 @@ async function sweepDaemonScriptRuns(
   }
 }
 
-/**
- * Where a setup cancel goes to the daemon before main's sweep (CAN-4737):
- * where main's lifecycle runs go there, which is macOS only
- * (`runDesktopScript`). Elsewhere they run, and stop, in process.
- */
 export const DAEMON_SETUP_CANCEL_PLATFORMS: Readonly<
   Record<PlatformOperatingSystem, boolean>
 > = {
   darwin: true,
-  linux: false,
-  win32: false,
+  linux: true,
+  win32: true,
 };
 
-/** Main's setup cancel session: this app's proven peer, which alone the daemon grants `core.worktree.write`. */
 async function setupCancelSession(): Promise<ElectronDaemonClient> {
   getElectronDaemonHealth().setConsumerEnabled('scripts', true);
   const { authorityId } = await getElectronDaemonFilesContext();
@@ -777,14 +794,6 @@ async function setupCancelSession(): Promise<ElectronDaemonClient> {
     .client;
 }
 
-/**
- * The daemon's half of a setup cancel (CAN-4737): it drains the worktree's
- * setup runs from its starting and live runs as well as its log. Main's
- * per-key sweep follows whatever this answers, since the operation names the
- * worktree only
- * and main can know a setup key the daemon does not; both are idempotent and
- * run one after the other. Bounded like the sweep; never rejects.
- */
 async function cancelDaemonWorktreeSetup(
   projectId: string,
   worktreeId: string,
@@ -796,8 +805,6 @@ async function cancelDaemonWorktreeSetup(
     getElectronDaemonHealth().isLatched()
   )
     return;
-  // The daemon gets the same deadline: past it, it drains nothing, so it
-  // never stops a run sent once this cancel's fence is down.
   const deadlineAt = Date.now() + 10_000;
   const deadline = AbortSignal.timeout(deadlineAt - Date.now());
   const call = (async (): Promise<void> => {
@@ -806,7 +813,6 @@ async function cancelDaemonWorktreeSetup(
       'core.worktree.setup.cancel',
       { workspaceId: projectId, worktreeId },
       {
-        // Inherently idempotent: its wire metadata takes no idempotency key.
         metadata: { deadlineAt: new Date(deadlineAt).toISOString() },
         signal: deadline,
       },
@@ -831,22 +837,8 @@ async function cancelDaemonWorktreeSetup(
   }
 }
 
-/** Electron main's daemon script runs, registered with `setExternalScriptRuns` when this module loads. */
 export const daemonScriptRuns: DaemonScriptRuns = new DaemonScriptRuns({
   sweep: sweepDaemonScriptRuns,
   cancelSetup: cancelDaemonWorktreeSetup,
 });
 setExternalScriptRuns(daemonScriptRuns);
-
-/** Worktree removal: ends this worktree's daemon runs, mirrored or not (D17). Never rejects. */
-export async function drainDaemonScriptWorktree(
-  projectId: string,
-  worktreeId: string,
-): Promise<void> {
-  if (!isDaemonScriptPlatformEligible(hostPlatform())) return;
-  await daemonScriptRuns.drainWorktree(projectId, worktreeId).catch(() => {
-    logMainProcessWarn('Daemon script runs were not drained.', {
-      reason: 'daemon refused or unreachable',
-    });
-  });
-}

@@ -21,7 +21,7 @@ import {
 } from './send-orchestration';
 import {
   buildAgentSenderRequest,
-  sendingTurnBotModeOrigins,
+  sendingTurnBotRecord,
   isAgentSenderContextError,
 } from './sender-context';
 import { resolveAuthorizedChatTarget } from '../project-discovery/chat-target';
@@ -39,18 +39,9 @@ type AgentChatScheduleContext = Pick<
   AgentChatSendContext,
   'caller' | 'admission'
 > & {
-  /**
-   * The calling turn's stop signal. Nothing asks the person before a message
-   * is scheduled (headless, 2026-12-11), so a windowless turn schedules too;
-   * a stopped turn schedules nothing.
-   */
   signal?: AbortSignal;
 };
 
-/**
- * Capture trusted sender facts once; the automation revalidates them at
- * delivery. A root sender's admission is read now and again at delivery.
- */
 export async function dispatchAgentChatSchedule(
   action: ProjectsScheduleMessageAction,
   context: AgentChatScheduleContext,
@@ -78,12 +69,6 @@ export async function dispatchAgentChatSchedule(
   }
 }
 
-/**
- * CAN-10290 R11s: a Bot may not schedule a message into a held task. Its
- * scheduled send is delivered on the native automation path, past `send()`'s
- * R11 check, so it is refused here, before anything is saved. A held store
- * that can't be read refuses too. Fixed text; nothing from the request.
- */
 async function refuseBotScheduleToHeldTask(scope: {
   workspaceId: string;
   worktreeId: string;
@@ -120,7 +105,6 @@ async function scheduleMessage(
       'Expected projects.schedule_message.',
     );
   const action = parsed.action;
-  // A run sends now or not at all; scheduling stays an agent action.
   if (trustedCaller.kind === 'pipeline')
     throw new AgentChatSendError(
       'unsupported_action',
@@ -187,16 +171,13 @@ async function scheduleMessage(
     source,
     randomUUID(),
     target.scope.workspaceId,
-    await sendingTurnBotModeOrigins(source),
+    await sendingTurnBotRecord(source),
   );
   if (!fields.agentSent || !fields.agentSenderProvenance)
     throw new AgentChatSendError(
       'validation_failed',
       'The scheduled sender context is incomplete.',
     );
-  // Headless (2026-12-11, replacing CAN-7370's card): the schedule is saved
-  // without asking, so a windowless turn can schedule a message. A stopped
-  // turn still writes nothing.
   const name = action.name?.trim() ?? 'Scheduled message';
   if (context.signal?.aborted)
     throw new AgentChatSendError(
@@ -227,8 +208,10 @@ async function scheduleMessage(
         version: 1,
         agentSent: fields.agentSent,
         provenance: fields.agentSenderProvenance,
+        ...(fields.agentSenderProvenance.botModeOrigins && {
+          botModeOriginsChecked: true as const,
+        }),
       },
-      // Allow can arrive before runAt while the create is still queued.
       authorize: () => {
         expiredBeforeWrite = !getNextAutomationTriggerRun(trigger, new Date());
         return Promise.resolve(!expiredBeforeWrite);

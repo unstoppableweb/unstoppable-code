@@ -13,13 +13,6 @@ import {
   TRANSCRIPT_CARD_TILE_CLASS,
 } from './transcript-card';
 
-/**
- * A settled card in the chat transcript, drawn like the changed-files card:
- * full column width, the page fill inside the house hairline, the 16px
- * corner. Lay the content out with {@link TranscriptCardHeader} and
- * {@link TranscriptCardHeading}, or {@link TranscriptCardFold} for a card
- * whose body opens from its title row.
- */
 export function TranscriptCard({
   children,
   ...rest
@@ -27,8 +20,6 @@ export function TranscriptCard({
   readonly children: ReactNode;
 }): JSX.Element {
   return (
-    // `data-transcript-card` lets a transcript's shrink-to-fit message
-    // column take the full width when it holds a card.
     <div
       {...rest}
       data-transcript-card=""
@@ -40,19 +31,12 @@ export function TranscriptCard({
 }
 
 export interface TranscriptCardHeadingProps {
-  /** The card's glyph, drawn at 16px in the 36px tile. */
   readonly icon: ReactNode;
   readonly title: ReactNode;
-  /** The quiet line under the title. */
   readonly detail?: ReactNode;
-  /** The detail line's id, so a toggle can name it as its description. */
   readonly detailId?: string;
 }
 
-/**
- * The 36px tile, then the title over its quiet detail line: text on the
- * column's 60px line, as the changed-files card's title. Place it in a row.
- */
 export function TranscriptCardHeading({
   icon,
   title,
@@ -76,7 +60,6 @@ export function TranscriptCardHeading({
   );
 }
 
-/** A transcript card's title row that does not open anything: 12px inset. */
 export function TranscriptCardHeader({
   children,
 }: {
@@ -89,12 +72,6 @@ export function TranscriptCardHeader({
   );
 }
 
-/**
- * Whether a card's title row shows its hover fill. Embedded browsers may keep
- * CSS :hover after the pointer leaves the window, so the fill follows the
- * pointer events and clears on blur, leaving the window and hiding; the
- * listeners exist only while the row is hovered.
- */
 export function useTranscriptCardHover(): readonly [
   boolean,
   (hovered: boolean) => void,
@@ -121,18 +98,11 @@ export function useTranscriptCardHover(): readonly [
 export interface TranscriptCardToggleProps extends TranscriptCardHeadingProps {
   readonly expanded: boolean;
   readonly onToggle: () => void;
-  /** The body's id. */
   readonly bodyId: string;
-  /** Names the toggle for assistive tech, e.g. "Expand workflow run". */
   readonly label: string;
-  /** Below 32rem the row gives its actions a line of their own. */
   readonly wrapping?: boolean;
 }
 
-/**
- * A card's title row as its toggle: the heading, with the step rows' one
- * chevron at the end, right when closed and turned down open.
- */
 export function TranscriptCardToggle({
   expanded,
   onToggle,
@@ -141,7 +111,6 @@ export function TranscriptCardToggle({
   wrapping = false,
   ...heading
 }: TranscriptCardToggleProps): JSX.Element {
-  // The label names the toggle; the visible detail line describes it.
   const detailId = useId();
   return (
     <DisclosureToggle
@@ -166,18 +135,11 @@ export function TranscriptCardToggle({
 export interface TranscriptCardFoldProps extends TranscriptCardHeadingProps {
   readonly expanded: boolean;
   readonly onToggle: () => void;
-  /** Names the toggle for assistive tech, e.g. "Expand workflow run". */
   readonly label: string;
-  /** Passive status at the end of the title row, before the chevron. */
   readonly end?: ReactNode;
-  /** The body under the title row's hairline, mounted while expanded. */
   readonly children: ReactNode;
 }
 
-/**
- * The changed-files card's title row and body: the row is the toggle, its
- * hover fill 4px inside the card, and the body opens under a hairline.
- */
 export function TranscriptCardFold({
   expanded,
   onToggle,
@@ -207,7 +169,6 @@ export function TranscriptCardFold({
             label={label}
           />
           {end !== undefined ? (
-            // Passive status: clicks fall through to the toggle under it.
             <span className="pointer-events-none relative flex shrink-0 items-center gap-2 text-2xs fg-secondary">
               {end}
             </span>

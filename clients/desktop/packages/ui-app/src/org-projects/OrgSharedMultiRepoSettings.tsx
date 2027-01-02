@@ -10,7 +10,6 @@ import {
   type OrgSharedMultiRepoSetupProps,
 } from './OrgSharedMultiRepoSetup';
 
-/** Existing settings container chooses the entry point; the setup unit is shared. */
 export function OrgSharedMultiRepoSettings({
   sources,
   hostClient,

@@ -4,12 +4,6 @@ import {
   type OrganizationSettingsNavTab,
 } from './navigation';
 
-/**
- * Hosted account and organization settings destinations, shared by the web
- * routes and the desktop Settings overlay. A route names a page and its
- * detail identifiers only; it never carries a URL, so no host can be steered
- * to an arbitrary destination through it.
- */
 export const ACCOUNT_SETTINGS_PAGES = [
   'account',
   'profile',
@@ -47,11 +41,6 @@ export const ORGANIZATION_SETTINGS_SUBTABS = [
 export type OrganizationSettingsSubtab =
   (typeof ORGANIZATION_SETTINGS_SUBTABS)[number];
 
-/**
- * The page a Settings subtab shows. Connectors merged into Integrations
- * (CAN-8437); `connectors` stays a known subtab so old `?tab=connectors`
- * links and clients still land, on Integrations.
- */
 export function canonicalOrganizationSettingsSubtab(
   subtab: OrganizationSettingsSubtab,
 ): OrganizationSettingsSubtab {
@@ -62,7 +51,6 @@ export const ORGANIZATION_MEMORY_VIEWS = ['facts', 'graph', 'ops'] as const;
 
 export type OrganizationMemoryView = (typeof ORGANIZATION_MEMORY_VIEWS)[number];
 
-/** The in-page tabs of the organization Transcripts page. */
 export const ORGANIZATION_TRANSCRIPT_VIEWS = [
   'sessions',
   'exports',
@@ -74,7 +62,6 @@ export type OrganizationTranscriptView =
 
 const SETTINGS_ROUTE_ID = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,191}$/;
 
-/** An identifier that may appear in one settings route path segment. */
 export const settingsRouteIdSchema = z
   .string()
   .regex(SETTINGS_ROUTE_ID)
@@ -185,7 +172,6 @@ export type OrganizationsSettingsRoute = z.infer<
 export type OrganizationSettingsRoute = z.infer<typeof organizationRouteSchema>;
 export type SettingsRoute = z.infer<typeof settingsRouteSchema>;
 
-/** Validate an untrusted value as a {@link SettingsRoute}. */
 export function parseSettingsRoute(value: unknown): SettingsRoute | null {
   const parsed = settingsRouteSchema.safeParse(value);
   return parsed.success ? parsed.data : null;
@@ -352,14 +338,6 @@ function parseOrganizationSegments(
   }
 }
 
-/**
- * Parse an existing web settings URL into a route. Returns `null` for paths
- * outside account and organization settings and for unknown sub-routes, so a
- * caller never marks an unrelated destination current. Only the Settings
- * `tab` query parameter is part of a route; an unknown `tab` falls back to the
- * default subtab exactly as the web page does. Other query parameters are
- * validated by the page that owns them.
- */
 export function parseSettingsRoutePath(
   pathname: string,
   search: string | URLSearchParams = '',
@@ -377,17 +355,12 @@ export function parseSettingsRoutePath(
   return parseOrganizationSegments(organizationId, organizationRest, params);
 }
 
-/** The account rail key a route lights, or `null` outside account scope. */
 export function accountSettingsNavKeyForRoute(
   route: SettingsRoute | null,
 ): AccountSettingsPage | null {
   return route?.scope === 'account' ? route.page : null;
 }
 
-/**
- * The organization rail tab a route lights within ONE organization, or `null`
- * for any other organization or scope. Invoice details light Settings.
- */
 export function organizationSettingsNavTabForRoute(
   route: SettingsRoute | null,
   organizationId: string,
@@ -398,11 +371,6 @@ export function organizationSettingsNavTabForRoute(
     : null;
 }
 
-/**
- * The page an old account route now shows (CAN-8439 follow-up): Model
- * providers and Delegation are sections of Cloud chats, so their links open
- * Cloud chats at that section. `null` for every other route.
- */
 export function cloudChatsSectionForRoute(
   route: SettingsRoute,
 ): CloudChatsSection | null {
@@ -412,5 +380,4 @@ export function cloudChatsSectionForRoute(
   return null;
 }
 
-/** The sections of the Cloud chats page, as their anchor ids. */
 export type CloudChatsSection = 'api-keys' | 'delegation';

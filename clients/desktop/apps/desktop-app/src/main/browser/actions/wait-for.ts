@@ -17,7 +17,6 @@ export interface BrowserWaitForProbe {
   readyState: 'loading' | 'interactive' | 'complete';
 }
 
-/** Injectable task-files watcher; the service captures task and browser identity. */
 export interface BrowserDownloadWaitOptions {
   downloadId?: string;
   since: number;
@@ -39,7 +38,6 @@ export interface BrowserWaitForOptions {
   readonly isRuntimeCurrent: () => boolean;
   readonly isNavigating?: () => boolean;
   readonly getPendingDialog: () => BrowserJavaScriptDialog | undefined;
-  readonly pollIntervalMs?: number;
   readonly waitForDownload?: (
     options: BrowserDownloadWaitOptions,
   ) => Promise<BrowserDownloadTransfer | undefined>;
@@ -80,7 +78,7 @@ function observedUrl(url: string): string | undefined {
   }
 }
 
-function globMatches(pattern: string, value: string): boolean {
+export function globMatches(pattern: string, value: string): boolean {
   let patternIndex = 0;
   let valueIndex = 0;
   let starIndex = -1;
@@ -152,8 +150,6 @@ function conditionAttempt(
       }
       return { probe: await options.probe(signal, deadline) };
     };
-    // The next-download watcher must be installed before yielding: an
-    // admission later in this tick must not enter the store's existing set.
     void (
       options.command.download !== undefined
         ? read()
@@ -244,7 +240,6 @@ function result(
   };
 }
 
-/** Polls a browser condition without entering the state-changing input lane. */
 export async function waitForBrowserCondition(
   options: BrowserWaitForOptions,
 ): Promise<BrowserWaitForOutcome> {
@@ -275,7 +270,6 @@ export async function waitForBrowserCondition(
     () => stop('timeout'),
     Math.max(0, options.timeoutMs),
   );
-  // Reads run at most once per 100 ms; callers cannot request a busy loop.
   const interval = 100;
   let lifecycleTimer: ReturnType<typeof setTimeout> | undefined;
   const checkLifecycle = (): void => {
@@ -496,7 +490,6 @@ export async function waitForBrowserCondition(
     clearTimeout(timeout);
     clearTimeout(lifecycleTimer);
     options.signal.removeEventListener('abort', onAbort);
-    // Stop any host probe still pending on runtime/dialog shutdown.
     controller.abort();
   }
 }

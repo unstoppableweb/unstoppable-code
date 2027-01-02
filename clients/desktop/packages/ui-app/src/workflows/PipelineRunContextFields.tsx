@@ -12,11 +12,6 @@ import {
 } from '@canopy/ui-shared/components';
 import { NO_PROJECT_LABEL } from './workflow-run-model';
 
-/**
- * Where a pipeline run goes and who owns it (CAN-4542). Hosts load owners and
- * pipeline metadata; this renders the choice once for every host that can
- * start a run with no project.
- */
 export type PipelineRunLocation = 'global' | 'current-task';
 
 export const PIPELINE_RUN_CONTEXT_COPY = {
@@ -38,35 +33,20 @@ export const PIPELINE_RUN_CONTEXT_COPY = {
   cloudDetail: 'Runs in the cloud, even while this computer is off.',
   cloudSourceUnavailable:
     "Only shared, curated and a task's project workflows can run in the cloud for now.",
-  // CAN-6869: a task runs in the cloud at its pushed branch, which needs a
-  // Git worktree; a Cowork task has none.
   cloudDestinationUnavailable: `Cloud runs need ${NO_PROJECT_LABEL} or a task's Git worktree. Choose ${NO_PROJECT_LABEL}, or run on this computer.`,
 } as const;
 
-/**
- * Where a run executes (CAN-6187, decision P6): on this computer or in the
- * cloud. Its own field, apart from where the run goes ({@link
- * PipelineRunLocation}) and from a run chat.
- */
 export type PipelineRunOn = 'local' | 'cloud';
 
 export interface PipelineRunOnField {
-  /**
-   * The CAN-6085 axis: the field shows only while the host's web core
-   * reports cloud runs available.
-   */
   readonly capabilities: Pick<CanopyCapabilities, 'pipelineCloudRuns'>;
   readonly value: PipelineRunOn;
   readonly onChange: (value: PipelineRunOn) => void;
-  /** Why this workflow can't run in the cloud at all; Cloud can't be chosen. */
   readonly cloudUnavailableReason?: string;
-  /** Why the chosen Cloud can't run with the chosen destination. */
   readonly cloudBlockedReason?: string;
 }
 
-/** The owner field's state, as the host resolved it. */
 export type PipelineRunOwnerField =
-  /** The pipeline has a saved owner; it is shown and cannot change. */
   | { readonly kind: 'fixed'; readonly label: string }
   | { readonly kind: 'loading' }
   | { readonly kind: 'error'; readonly onRetry: () => void }
@@ -75,23 +55,18 @@ export type PipelineRunOwnerField =
       readonly options: readonly SelectOption[];
       readonly value: string | null;
       readonly onChange: (value: string) => void;
-      /** The earlier choice is no longer available and was cleared. */
       readonly stale: boolean;
     };
 
 export interface PipelineRunLocationField {
   readonly value: PipelineRunLocation;
   readonly onChange: (value: PipelineRunLocation) => void;
-  /** No selected task can run this pipeline. */
   readonly currentTaskUnavailable: boolean;
 }
 
 export interface PipelineRunContextFieldsProps {
-  /** Shown only for a pipeline that can run with or without a project. */
   readonly location?: PipelineRunLocationField;
-  /** Shown only where the host can run workflows in the cloud. */
   readonly runOn?: PipelineRunOnField;
-  /** Shown only for a run with no project. */
   readonly owner?: PipelineRunOwnerField;
   readonly disabled?: boolean;
 }
@@ -151,10 +126,6 @@ export function PipelineRunContextFields({
         </div>
       ) : null}
       {runOn ? <RunOnControl runOn={runOn} disabled={disabled} /> : null}
-      {/*
-       * CAN-3379 (#5803): the run-chat destination goes here, after where
-       * the run goes and where it executes, as its own field.
-       */}
       {owner ? (
         <div className="flex flex-col gap-1.5">
           <span id={ownerLabelId} className="text-s font-medium fg-primary">
@@ -188,11 +159,8 @@ function RunOnControl({
     unavailable === undefined ? runOn.value : 'local';
   const blocked = value === 'cloud' ? runOn.cloudBlockedReason : undefined;
   const choose = (next: PipelineRunOn): void => {
-    // A radio row: pressing the chosen row changes nothing.
     if (next !== value) runOn.onChange(next);
   };
-  // Radio rows, not a segmented control: Cloud can be unavailable with a
-  // reason (docs/design/forms.md).
   return (
     <div className="flex flex-col gap-1.5">
       <span id={labelId} className="text-s font-medium fg-primary">
@@ -266,7 +234,6 @@ function OwnerControl({
     case 'fixed':
       return (
         <p
-          // A generic paragraph can't take a name; a group announces Owner.
           role="group"
           aria-labelledby={labelId}
           aria-describedby={helperId}

@@ -8,13 +8,6 @@ import {
   toolShapeEntry,
 } from '@canopy/core-runtime/node/catalog/skill-suggestions/normalize';
 
-/**
- * Live-turn taps for repeat-task skill suggestions (CAN-385), called from the
- * observability service. `observe` runs on every streamed event, so it is one
- * map lookup unless a turn is open for that key. Nothing here can throw into
- * the service; completed turns are handed to an async sink off the
- * streaming path.
- */
 export interface TurnRecorderBeginOptions {
   projectId: string;
   worktreeId: string;
@@ -32,11 +25,9 @@ export interface RecordedTurn {
   chatId: string;
   userMessageId: string;
   auditEntryId: string;
-  /** Capped at {@link MAX_PROMPT_INPUT_CHARS}; redacted before storage. */
   promptText: string;
   startedAt: number;
   completedAt: number;
-  /** Ordered, de-duplicated; subagent calls excluded. */
   tools: string[];
   status: AgentAuditStatus;
 }
@@ -65,14 +56,8 @@ function readString(
   return typeof field === 'string' && field.length > 0 ? field : null;
 }
 
-/**
- * The one provider event table. Claude-shaped `assistant` events (Claude and
- * providers that reuse its shape) and Codex `item.started` events are read;
- * every other shape is ignored without parsing.
- */
 export function toolEntriesFromEvent(data: Record<string, unknown>): string[] {
   if (data.type === 'assistant') {
-    // Subagent turns carry the parent tool use id.
     if (readString(data, 'parent_tool_use_id')) return [];
     const message = isRecord(data.message) ? data.message : null;
     const content = Array.isArray(message?.content) ? message.content : [];
@@ -119,11 +104,6 @@ export class SkillSuggestionTurnRecorder {
   private sink: RecordedTurnSink | null = null;
   private loggedFailure = false;
 
-  constructor(
-    private readonly isEnabled: () => boolean = isSkillSuggestionsEnabled,
-    private readonly now: () => number = Date.now,
-  ) {}
-
   setSink(sink: RecordedTurnSink | null): void {
     this.sink = sink;
   }
@@ -147,7 +127,7 @@ export class SkillSuggestionTurnRecorder {
         options.chatMode === 'terminal' ||
         !options.userMessageId ||
         !this.sink ||
-        !this.isEnabled()
+        !isSkillSuggestionsEnabled()
       )
         return;
       const promptText = options.originalUserText.slice(
@@ -164,7 +144,7 @@ export class SkillSuggestionTurnRecorder {
         userMessageId: options.userMessageId,
         auditEntryId,
         promptText,
-        startedAt: this.now(),
+        startedAt: Date.now(),
         tools,
       });
     } catch (error) {
@@ -184,7 +164,6 @@ export class SkillSuggestionTurnRecorder {
     }
   }
 
-  /** No-op for a key with no open record or a different audit entry. */
   complete(key: string, auditEntryId: string, status: AgentAuditStatus): void {
     const record = this.open.get(key);
     if (!record) return;
@@ -192,14 +171,13 @@ export class SkillSuggestionTurnRecorder {
     try {
       if (record.auditEntryId !== auditEntryId) return;
       const sink = this.sink;
-      if (!sink || !this.isEnabled()) return;
+      if (!sink || !isSkillSuggestionsEnabled()) return;
       const turn: RecordedTurn = {
         ...record,
         tools: [...record.tools],
-        completedAt: this.now(),
+        completedAt: Date.now(),
         status,
       };
-      // Off the finalization path; the sink owns its own error handling.
       setImmediate(() => {
         Promise.resolve()
           .then(() => sink(turn))
@@ -210,13 +188,8 @@ export class SkillSuggestionTurnRecorder {
     }
   }
 
-  /** The gate closed: open turn records are dropped. */
   dropOpenTurns(): void {
     this.open.clear();
-  }
-
-  hasOpenTurn(key: string): boolean {
-    return this.open.has(key);
   }
 }
 

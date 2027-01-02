@@ -18,7 +18,6 @@ export const SharedChatAuthorHeader = memo(function SharedChatAuthorHeader({
       data-testid="shared-chat-turn-author"
     >
       <DisplayAvatar name={author.name} image={author.image} size="sm" />
-      {/* A person's name: replay records a same-size box. */}
       <span className={REPLAY_BLOCK_CLASS}>{author.name}</span>
     </span>
   );

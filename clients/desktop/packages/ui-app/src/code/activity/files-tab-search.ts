@@ -30,14 +30,12 @@ function nodesOf(parent: Directory): FilesTabSearchNode[] {
   return [
     ...Array.from(parent.directories.values())
       .sort((a, b): number => a.name.localeCompare(b.name))
-      .map(
-        (child): FilesTabSearchDirectory => ({
-          kind: 'directory',
-          name: child.name,
-          relativePath: child.relativePath,
-          children: nodesOf(child),
-        }),
-      ),
+      .map((child): FilesTabSearchDirectory => ({
+        kind: 'directory',
+        name: child.name,
+        relativePath: child.relativePath,
+        children: nodesOf(child),
+      })),
     ...parent.files.sort((a, b): number => a.name.localeCompare(b.name)),
   ];
 }

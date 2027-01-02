@@ -27,14 +27,12 @@ type WindowsClosureEdgeFactory = (
   family: WindowsClosureFamily,
 ) => WindowsClosureEdge;
 
-/** Relative-import qualification seam, inert outside an explicitly owned run. */
 export function observeWindowsClosure(
   family: WindowsClosureFamily,
 ): WindowsClosureEdge | undefined {
   return scope.getStore()?.begin(family);
 }
 
-/** A preexisting/cross-context creator cannot silently contribute partial evidence. */
 export function captureWindowsClosureContext(): () => boolean {
   const owner = scope.getStore();
   return (): boolean => {
@@ -48,11 +46,6 @@ export function captureWindowsClosureContext(): () => boolean {
   };
 }
 
-/**
- * A necessary closure gate, NOT a lineage certificate: the caller must bind
- * executable/configuration semantics and close every creation-capable owner.
- * Reports are usable only with this live instance's accepts(), never as JSON.
- */
 export function createWindowsClosureWitness(): {
   run<T>(work: () => T | Promise<T>): Promise<T>;
   finalize(): WindowsClosureReport;
@@ -66,7 +59,6 @@ export function createWindowsClosureWitness(): {
   let ran = false;
   let report: WindowsClosureReport | undefined;
   const begin: WindowsClosureEdgeFactory = () => {
-    // Constant memory; exhaustion never truncates to success.
     if (report || !running || started >= 4096) unsafe = true;
     if (started < 4096) started++;
     pending++;
@@ -110,7 +102,6 @@ export function createWindowsClosureWitness(): {
     },
     finalize(): WindowsClosureReport {
       if (report || !ran || running) unsafe = true;
-      // An early failure is frozen: later cleanup cannot upgrade it.
       report ??= Object.freeze({ runId, started, pending, unsafe });
       return report;
     },

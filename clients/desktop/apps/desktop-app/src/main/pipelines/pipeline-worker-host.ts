@@ -1,10 +1,10 @@
+import { access } from 'node:fs/promises';
 import {
   assertScheduleLaunchAllowed,
   whenRollbackDisabledLoaded,
 } from '../automations/schedule-fail-closed-hold';
 import type { RedeemedExecutionSecrets } from '@canopy/core-runtime/node/execution-secrets';
 import {
-  PipelineDrainTimeoutError,
   pipelineCheckpointFailedError,
   pipelineControlFailedError,
   pipelineExecutionNotFoundError,
@@ -14,7 +14,10 @@ import {
   type PipelineExecutionObserver,
   type PipelineExecutionWorker,
 } from '@canopy/core-runtime/node/pipeline';
-import type { WorkerPipelineControlOutcome } from '@canopy/protocol/canopy-core';
+import type {
+  WorkerPipelineControlOutcome,
+  WorkerPipelineExecution,
+} from '@canopy/protocol/canopy-core';
 import { CanopyOperationError } from '@canopy/core-runtime/runtime/errors';
 import {
   cancelPipelineExecution,
@@ -30,13 +33,18 @@ import {
   type ExecutionOptions,
   type StepOutputEvent,
 } from '@canopy/execution-engine/node/pipelines/executor';
-import { requestExecutionCancellation } from '@canopy/execution-engine/node/pipelines/executor/execution-state';
-import { supersedeInterruptedRuns } from '@canopy/execution-engine/node/pipelines/executor/interrupted-run-supersession';
 import {
   childExecutionIdsOf,
+  executionStoreEntries,
+  isExecutionCancellationRequested,
+} from '@canopy/execution-engine/node/pipelines/executor/execution-state';
+import { supersedeInterruptedRuns } from '@canopy/execution-engine/node/pipelines/executor/interrupted-run-supersession';
+import {
+  cancelPausedExecutionState,
+  createInitialState,
   isTerminalExecutionStatus,
 } from '@canopy/execution-engine/node/pipelines/executor/pipeline-executor';
-import type { ExecutionRuntime } from '@canopy/execution-engine/node/pipelines/executor/types';
+import { normalizePipeline } from '@canopy/execution-engine/pipelines/normalize-pipeline';
 import type {
   ExecutionState,
   Pipeline,
@@ -47,9 +55,26 @@ import {
 } from '@canopy/execution-engine/node/pipelines/execution-projection';
 import { listPipelineExecutionPage } from '@canopy/execution-engine/node/pipelines/execution-list';
 import { getDaemonPipelineExecutionHandle } from './daemon-pipeline-execution';
-import { resolvePipelineDaemonRoute } from './daemon-pipeline-route-context';
+import {
+  PIPELINE_DAEMON_UNAVAILABLE_CODE,
+  resolvePipelineDaemonRoute,
+} from './daemon-pipeline-route-context';
 import { logMainProcessWarn } from '../lib/main-process-logging';
+import {
+  recordDaemonRoute,
+  type DaemonRouteReason,
+} from '../canopy-runtime/daemon-route-telemetry';
+import {
+  listUnsentPipelineCancels,
+  removeUnsentPipelineCancel,
+  saveUnsentPipelineCancel,
+} from './unsent-pipeline-cancels';
 import type { DaemonPipelineLaunch } from './daemon-pipeline-route';
+import { PipelineControlUnconfirmedError } from './pipeline-control-unconfirmed';
+import {
+  finishPipelineExecutionTelemetry,
+  startPipelineExecutionTelemetry,
+} from './instrumentation';
 export {
   definitionSourceOf,
   projectPipelineExecution,
@@ -60,61 +85,34 @@ import {
   pauseAllActivePipelineExecutions,
 } from './pipeline-execution-registry';
 
-/*
- * The desktop's local pipeline worker (CAN-4140): `worker.pipeline.execution.*`
- * over the existing Electron execution runtime. Core's start path resolves,
- * authorizes and admits a run, stages its launch here, then dispatches the
- * start through the local worker. The launch keeps what the executor needs
- * that is not portable yet (public environment, packages, observers); secrets
- * are redeemed bindings. The daemon route replaces the staged launch (CAN-5086).
- */
-
-/** What core prepared for one execution: the admitted snapshot and options. */
 export interface PipelineLaunch {
   readonly pipeline: Pipeline;
   readonly options: ExecutionOptions;
-  /** The host-local launch for the daemon, when the start's route took it (CAN-5086). */
   readonly daemon?: DaemonPipelineLaunch;
 }
 
-/** What one recovery control did on the host. */
 export interface PipelineControlSettlement {
   readonly outcome: WorkerPipelineControlOutcome;
   readonly state: ExecutionState;
-  /** The daemon saved the cancel paused so the app can resume separately. */
   readonly resumeAfterCancel?: true;
 }
 
-/**
- * What core prepared for one recovery control (CAN-4141): the host side of
- * the existing entry point, which still holds what isn't portable yet (the
- * public environment, working folder and observers). It acts on the
- * command it is given, which is the dispatched one.
- */
 export type PipelineControlLaunch = (
   control: PipelineControlRequest,
   signal: AbortSignal,
   secrets: RedeemedExecutionSecrets,
 ) => Promise<PipelineControlSettlement>;
 
-/** Host-side results of a dispatched request, for the legacy callers. */
 interface HostCapture {
   handle?: ExecutionHandle;
   state?: ExecutionState;
   error?: unknown;
 }
 
-/** A settled cancel, numbered so a caller reads only one it waited for. */
 interface CancelCapture extends HostCapture {
   readonly sequence: number;
 }
 
-/**
- * Subscribers of each execution. They outlive one executor handle: a resume
- * runs on a new handle, which `attachPipelineHandle` joins them to, and a
- * durable cancel of a paused execution, which no handle reports, reaches
- * them from the cancel.
- */
 interface Subscriber {
   readonly observer: PipelineExecutionObserver;
   readonly handles: Map<ExecutionHandle, () => void>;
@@ -129,7 +127,6 @@ function attachSubscriber(
   const { observer } = subscriber;
   subscriber.handles.set(
     handle,
-    // A handle also carries its nested runs' events; those are theirs.
     handle.addObservers({
       onEvent: (event) => {
         if (event.executionId !== handle.id) return;
@@ -150,10 +147,8 @@ function attachSubscriber(
   );
 }
 
-/** Handles whose nested runs' events reach those runs' subscribers. */
 const routed = new WeakSet<ExecutionHandle>();
 
-/** Subscribers of a nested run that no handle of its own reports to. */
 function nestedSubscribers(executionId: string): Subscriber[] {
   return Array.from(subscribers.get(executionId) ?? []).filter((subscriber) =>
     Array.from(subscriber.handles.keys()).every(
@@ -162,11 +157,6 @@ function nestedSubscribers(executionId: string): Subscriber[] {
   );
 }
 
-/**
- * A nested run starts inside its parent's step, with no handle here; its
- * events arrive on the parent's handle, so deliver them to its own
- * subscribers.
- */
 function routeNestedRuns(handle: ExecutionHandle): void {
   if (routed.has(handle) || !handle.addObservers) return;
   routed.add(handle);
@@ -191,25 +181,17 @@ function routeNestedRuns(handle: ExecutionHandle): void {
   });
 }
 
-/** Join an execution's subscribers to a handle that runs it, such as a resume's. */
 export function attachPipelineHandle(handle: ExecutionHandle): void {
   routeNestedRuns(handle);
+  const cancel = cancelling.get(handle.id);
+  if (cancel) cancel.resumed = handle;
   for (const subscriber of Array.from(subscribers.get(handle.id) ?? []))
     attachSubscriber(subscriber, handle);
 }
 
-/**
- * How the desktop's windows, watchers and observers see the executions this
- * worker runs, whichever caller started them (CAN-4142).
- */
 export interface PipelineExecutionFanOut {
-  /** Every execution event, nested runs' included, as the executor reports it. */
   onEvent(event: ExecutionEvent): void;
   onStepOutput(event: StepOutputEvent): void;
-  /**
-   * Each pause as reported, and each terminal outcome once, in the state
-   * the execution store settled it with.
-   */
   onSettled(event: ExecutionEvent): void;
 }
 
@@ -221,7 +203,6 @@ export function setPipelineExecutionFanOut(
   fanOut = next;
 }
 
-/** The outcome each execution last settled with, the oldest dropped first. */
 const settledOutcomes = new Map<string, string>();
 const SETTLED_OUTCOMES_MAX = 256;
 
@@ -229,11 +210,6 @@ function outcomeKey(state: ExecutionState): string {
   return `${state.status}:${state.completed_at ?? ''}`;
 }
 
-/**
- * The state an ended execution settled with: the stored terminal state wins
- * over the one a handle reported, as it does for `get`, since a forced
- * cancel persists its outcome while the handle still runs.
- */
 async function canonicalTerminalState(
   state: ExecutionState,
   executionsDir: string | undefined,
@@ -257,19 +233,11 @@ function deliverSettled(event: ExecutionEvent): void {
   fanOut?.onSettled(event);
 }
 
-/** Where a reported state came from, for {@link settlePipelineExecutionEvent}. */
 export interface SettledEventSource {
-  /** The execution store the execution lives in, when the caller knows it. */
   readonly executionsDir?: string;
-  /** The state is the one the store settled, as a cancel's is. */
   readonly stored?: boolean;
 }
 
-/**
- * Hand a pause or terminal event to the fan-out's settled channel. A
- * terminal outcome is delivered once, in its canonical state: a cancel's
- * broadcast and the cancelled handle's own report are one outcome.
- */
 export async function settlePipelineExecutionEvent(
   event: ExecutionEvent,
   source: SettledEventSource = {},
@@ -286,7 +254,6 @@ export async function settlePipelineExecutionEvent(
   deliverSettled(state === event.state ? event : { ...event, state });
 }
 
-/** A daemon run's event, through the same fan-out as an in-process run's (CAN-5086). */
 export function deliverDaemonPipelineEvent(
   event: ExecutionEvent,
   source: SettledEventSource,
@@ -294,29 +261,19 @@ export function deliverDaemonPipelineEvent(
   deliverEvent(event, source);
 }
 
-/** A daemon run's step output, through the desktop fan-out (CAN-5086). */
 export function deliverDaemonPipelineOutput(event: StepOutputEvent): void {
   try {
     fanOut?.onStepOutput(event);
-  } catch {
-    // Reported by the observer itself.
-  }
+  } catch {}
 }
 
 function deliverEvent(event: ExecutionEvent, source: SettledEventSource): void {
-  // An observer's failure never reaches the executor or the cancel.
   try {
     fanOut?.onEvent(event);
-  } catch {
-    // Reported by the observer itself.
-  }
+  } catch {}
   void settlePipelineExecutionEvent(event, source).catch(() => undefined);
 }
 
-/**
- * The options a launch runs with: the desktop fan-out sees every event
- * first, then the caller's own observers do.
- */
 function withFanOut<
   Options extends Pick<
     ExecutionOptions,
@@ -334,19 +291,12 @@ function withFanOut<
     onStepOutput: (event) => {
       try {
         fanOut?.onStepOutput(event);
-      } catch {
-        // Reported by the observer itself.
-      }
+      } catch {}
       onStepOutput?.(event);
     },
   };
 }
 
-/**
- * The executor's recovery entry points, for the launches of the controls
- * core dispatches to this worker (CAN-4141). Each runs with the desktop
- * fan-out, as a start does.
- */
 export const pipelineExecutorControls = {
   resume: (
     executionId: string,
@@ -379,10 +329,6 @@ function cancelEventType(
     : null;
 }
 
-/**
- * Every cancel goes through this worker, whichever client sent it, so its
- * settled state reaches the fan-out here, once per cancel.
- */
 function broadcastCancel(state: ExecutionState): void {
   const type = cancelEventType(state.status);
   if (type === null) return;
@@ -400,7 +346,6 @@ function broadcastCancel(state: ExecutionState): void {
 function notifySubscribers(executionId: string, state: ExecutionState): void {
   const listening = Array.from(subscribers.get(executionId) ?? []);
   if (listening.length === 0 || !TERMINAL_STATUSES.has(state.status)) return;
-  // A notification's failure never fails the cancel.
   try {
     const execution = projectPipelineExecution(state);
     for (const { observer } of listening)
@@ -412,21 +357,48 @@ function notifySubscribers(executionId: string, state: ExecutionState): void {
 
 const launches = new Map<string, PipelineLaunch>();
 const captures = new Map<string, HostCapture>();
-/** Cancels in flight; a concurrent cancel of the same execution joins one. */
-const cancelling = new Map<
-  string,
-  { readonly sequence: number; readonly capture: Promise<CancelCapture> }
->();
-/** The latest settled cancel of each execution, the oldest dropped first. */
+interface CancelInFlight {
+  readonly sequence: number;
+  readonly capture: Promise<CancelCapture>;
+  resumed?: ExecutionHandle;
+}
+const cancelling = new Map<string, CancelInFlight>();
+const cancelsAsked = new Set<{ readonly executionId: string }>();
 const cancelled = new Map<string, CancelCapture>();
 const CANCEL_CAPTURES_MAX = 256;
 let cancelSequence = 0;
-/**
- * Handles this worker started, until they settle. The start path registers
- * a handle in the active registry only after the start returns, and core
- * watches the run from the start's reply.
- */
 const started = new Map<string, ExecutionHandle>();
+
+const daemonStarts = new Map<string, AbortController>();
+
+export function stopUnsentPipelineStart(executionId: string): void {
+  daemonStarts.get(executionId)?.abort();
+}
+
+export function holdUnsentPipelineStart(executionId: string): {
+  readonly signal: AbortSignal;
+  release(): void;
+} {
+  const stop = new AbortController();
+  daemonStarts.set(executionId, stop);
+  return {
+    signal: stop.signal,
+    release: (): void => {
+      if (daemonStarts.get(executionId) === stop)
+        daemonStarts.delete(executionId);
+    },
+  };
+}
+
+export function cancelledUnstartedExecution(
+  pipeline: Pipeline,
+  options: ExecutionOptions,
+  executionId: string,
+): ExecutionState {
+  return cancelPausedExecutionState(
+    createInitialState(normalizePipeline(pipeline), options, executionId),
+  );
+}
 
 function liveHandle(executionId: string): ExecutionHandle | undefined {
   return (
@@ -436,10 +408,6 @@ function liveHandle(executionId: string): ExecutionHandle | undefined {
   );
 }
 
-/**
- * Stage a launch for the next start of `executionId`. The worker takes it
- * once; `take` returns what that start produced and forgets the launch.
- */
 export function stagePipelineLaunch(
   executionId: string,
   launch: PipelineLaunch,
@@ -463,11 +431,6 @@ interface ControlCapture {
 }
 const controlCaptures = new Map<string, ControlCapture>();
 
-/**
- * Stage the launch of the control dispatched as `requestId`. The worker
- * takes it once; `take` returns what it produced and forgets the launch. A
- * control core replayed from its record never runs its launch again.
- */
 export function stagePipelineControl(
   requestId: string,
   launch: PipelineControlLaunch,
@@ -485,12 +448,10 @@ export function stagePipelineControl(
 }
 
 interface RecoveryCapture {
-  /** The checkpoint's own error. */
   error?: unknown;
 }
 const recoveryCaptures = new Map<string, RecoveryCapture>();
 
-/** The host-side outcome of the checkpoint dispatched as `requestId`. */
 export function takePipelineRecoveryCapture(
   requestId: string,
 ): RecoveryCapture {
@@ -499,7 +460,13 @@ export function takePipelineRecoveryCapture(
   return capture;
 }
 
-/** An execution's stored state, as the store holds it now. */
+export async function pipelineExecutionFolder(
+  executionId: string,
+): Promise<string> {
+  const { executionsDir } = await monitoredRuntime();
+  return executionStoreEntries(executionId, executionsDir).directory;
+}
+
 export async function readStoredPipelineExecution(
   executionId: string,
 ): Promise<ExecutionState | null> {
@@ -509,10 +476,33 @@ export async function readStoredPipelineExecution(
   );
 }
 
-/**
- * Stored root executions paused now, for the transient-retry startup re-arm
- * (CAN-4175).
- */
+export function holdPipelineCancelAsked(executionId: string): () => void {
+  const asked = { executionId };
+  cancelsAsked.add(asked);
+  return (): void => {
+    cancelsAsked.delete(asked);
+  };
+}
+
+export function isPipelineCancelAsked(executionId: string): boolean {
+  return (
+    cancelling.has(executionId) ||
+    [...cancelsAsked].some((asked) => asked.executionId === executionId)
+  );
+}
+
+export async function isPipelineCancelRequested(
+  executionId: string,
+): Promise<boolean> {
+  if (
+    isPipelineCancelAsked(executionId) ||
+    (await listUnsentPipelineCancels()).includes(executionId)
+  )
+    return true;
+  const { executionsDir } = await monitoredRuntime();
+  return isExecutionCancellationRequested(executionId, executionsDir);
+}
+
 export async function listPausedPipelineExecutions(): Promise<
   ExecutionState[]
 > {
@@ -527,19 +517,30 @@ export async function listPausedPipelineExecutions(): Promise<
   return paused;
 }
 
-/**
- * A mark to pass to {@link readPipelineCancelCapture} before cancelling
- * `executionId`; a cancel already in flight, which this one will join, counts.
- */
 export function pipelineCancelMark(executionId: string): number {
   const inFlight = cancelling.get(executionId);
   return inFlight === undefined ? cancelSequence : inFlight.sequence - 1;
 }
 
-/**
- * The full state and original error of the latest cancel of `executionId`
- * that started after `mark`. Every caller that joined that cancel reads it.
- */
+const CANCEL_SETTLE_LIMIT_MS = 600_000;
+
+export async function waitForPipelineCancel(
+  executionId: string,
+): Promise<void> {
+  const capture = cancelling.get(executionId)?.capture;
+  if (!capture) return;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const limit = new Promise<void>((resolve) => {
+    timer = setTimeout(resolve, CANCEL_SETTLE_LIMIT_MS);
+  });
+  const settled = capture.then(
+    () => undefined,
+    () => undefined,
+  );
+  await Promise.race([settled, limit]);
+  clearTimeout(timer);
+}
+
 export function readPipelineCancelCapture(
   executionId: string,
   mark: number,
@@ -553,18 +554,18 @@ function runCancel(executionId: string): Promise<CancelCapture> {
   if (existing) return existing.capture;
   cancelSequence += 1;
   const sequence = cancelSequence;
-  const pending = cancelExecution(executionId).then(
+  const own = ownHandle(executionId);
+  const pending = cancelExecution(executionId, own).then(
     (state): CancelCapture => ({ sequence, state }),
     (error: unknown): CancelCapture => ({ sequence, error }),
   );
-  const settled = pending.then((capture) => {
+  const settled = pending.then(async (capture) => {
+    const reported = own !== undefined && sawEnd(own);
+    if (reported) await own.waitForCompletion().catch(() => undefined);
     cancelling.delete(executionId);
     cancelled.delete(executionId);
     cancelled.set(executionId, capture);
-    if (capture.state) {
-      notifySubscribers(executionId, capture.state);
-      broadcastCancel(capture.state);
-    }
+    if (capture.state && !reported) reportCancelled(capture.state);
     for (const key of Array.from(cancelled.keys())) {
       if (cancelled.size <= CANCEL_CAPTURES_MAX) break;
       cancelled.delete(key);
@@ -579,23 +580,16 @@ const TERMINAL_STATUSES: ReadonlySet<ExecutionState['status']> = new Set<
   ExecutionState['status']
 >(['success', 'failure', 'cancelled']);
 
-/** The stored state, or the live handle's while the run isn't terminal. */
 async function currentState(
   executionId: string,
   executionsDir: string,
 ): Promise<ExecutionState | null> {
   const stored = await loadExecutionState(executionId, executionsDir);
-  // A forced cancel persists a terminal state while the handle still runs.
   return stored && TERMINAL_STATUSES.has(stored.status)
     ? stored
     : (liveHandle(executionId)?.getState() ?? stored);
 }
 
-/*
- * The execution runtime, resource monitor and Ledger load on first use: the
- * pipeline handlers import this module through the dispatch path, and the
- * runtime's module graph is large.
- */
 async function monitoredRuntime(): Promise<ExecutionOptions['runtime']> {
   const [{ createElectronExecutionRuntime }, { getResourceMonitorService }] =
     await Promise.all([
@@ -607,107 +601,395 @@ async function monitoredRuntime(): Promise<ExecutionOptions['runtime']> {
   return runtime;
 }
 
-/** How long a drain waits for a live run's processes to stop. */
-const DRAIN_TIMEOUT_MS = 10_000;
+const CANCEL_REASONS = [
+  'served',
+  'cancelled_in_app',
+] as const satisfies readonly DaemonRouteReason<'workflow_controls'>[];
+type CancelReason = (typeof CANCEL_REASONS)[number];
+type NoteCancelled = (
+  before: ExecutionState['status'],
+  after: ExecutionState['status'],
+  reason: CancelReason,
+) => void;
 
-function withinDrainWindow<T>(promise: Promise<T>): Promise<T> {
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  const timeout = new Promise<never>((_resolve, reject) => {
-    timer = setTimeout(
-      () => reject(new PipelineDrainTimeoutError()),
-      DRAIN_TIMEOUT_MS,
-    );
-  });
-  return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
-}
+const cancelCounts = new Map<string, { open: number; strongest: number }>();
 
-/**
- * Archive teardown's cancel: stop the execution's live processes and wait
- * for them, never writing a terminal state itself. `null` when the
- * execution is gone.
- */
-export async function drainPipelineExecution(
+async function countingCancel<T>(
   executionId: string,
-  runtime: ExecutionRuntime,
-): Promise<ExecutionState | null> {
-  const handle = getActiveExecutionHandle(executionId);
-  if (handle) {
-    await requestExecutionCancellation(executionId, runtime.executionsDir);
-    // The handle resolves only after the executor has aborted and awaited
-    // its child processes. If this bounded wait expires, leave both the
-    // durable cancellation marker and running state intact: the still-live
-    // handle owns eventual settlement, and a later archive retry must not
-    // mistake a force-written terminal snapshot for a completed drain.
-    return withinDrainWindow(handle.cancel());
+  work: (noteCancelled: NoteCancelled) => Promise<T>,
+): Promise<T> {
+  const count = cancelCounts.get(executionId) ?? { open: 0, strongest: -1 };
+  count.open += 1;
+  cancelCounts.set(executionId, count);
+  try {
+    return await work((before, after, reason) => {
+      if (!TERMINAL_STATUSES.has(before) && after === 'cancelled')
+        count.strongest = Math.max(
+          count.strongest,
+          CANCEL_REASONS.indexOf(reason),
+        );
+    });
+  } finally {
+    count.open -= 1;
+    if (count.open === 0) {
+      cancelCounts.delete(executionId);
+      const reason = CANCEL_REASONS[count.strongest];
+      if (reason) void recordDaemonRunCancel(executionId, reason);
+    }
   }
-  // Nested pipeline executions do not have renderer registry handles, and a
-  // just-settled execution may lose its handle after the summary scan.
-  // Re-read first so that race is already drained; otherwise use the
-  // executor's durable cancellation path, which polls the marker before
-  // applying its bounded recovered-execution fallback.
-  const current = await loadExecutionState(executionId, runtime.executionsDir);
-  if (!current || TERMINAL_STATUSES.has(current.status)) return current;
-  return cancelPipelineExecution(executionId, runtime, {
-    allowRecoveredFallback: false,
+}
+
+async function recordDaemonRunCancel(
+  executionId: string,
+  reason: CancelReason,
+): Promise<void> {
+  try {
+    const { executionsDir } = await monitoredRuntime();
+    const { readDaemonRunMark } = await resolvePipelineDaemonRoute();
+    if (await readDaemonRunMark(executionsDir, executionId))
+      recordDaemonRoute('workflow_controls', reason);
+  } catch {}
+}
+
+async function drainInDaemon(
+  executionId: string,
+  noteCancelled: NoteCancelled,
+): Promise<WorkerPipelineExecution> {
+  const { cancelPipelineInDaemon } = await resolvePipelineDaemonRoute();
+  const own = ownHandle(executionId);
+  const before = await readStoredPipelineExecution(executionId).catch(
+    () => null,
+  );
+  const ended = await cancelPipelineInDaemon(executionId, 'drain');
+  if (before) noteCancelled(before.status, ended.status, endedBy(own));
+  return ended;
+}
+
+function ownHandle(executionId: string): ExecutionHandle | undefined {
+  return getDaemonPipelineExecutionHandle(executionId)
+    ? undefined
+    : (getActiveExecutionHandle(executionId) ?? started.get(executionId));
+}
+
+function sawEnd(own: ExecutionHandle): boolean {
+  return TERMINAL_STATUSES.has(own.getState().status);
+}
+
+function endedBy(own: ExecutionHandle | undefined): CancelReason {
+  return own && sawEnd(own) ? 'cancelled_in_app' : 'served';
+}
+
+function isExecutedHere(state: ExecutionState): boolean {
+  if (getDaemonPipelineExecutionHandle(state.id)) return false;
+  return (
+    ownHandle(state.id) !== undefined ||
+    ((state.status === 'running' || state.status === 'pending') &&
+      state.owner_pid === process.pid)
+  );
+}
+
+function isWaiting(state: ExecutionState): boolean {
+  return state.status === 'paused' || state.status === 'pending';
+}
+
+function recordDaemonEnd(before: ExecutionState, ended: ExecutionState): void {
+  startPipelineExecutionTelemetry(before);
+  finishPipelineExecutionTelemetry(ended);
+}
+
+const UNSENT_CANCEL_RETRY_MS = 60_000;
+export const PIPELINE_CANCEL_WAITING_MESSAGE =
+  'The background service is unavailable, so this workflow run is still going. The app will stop it once the service is back.';
+export const PIPELINE_PAUSED_CANCEL_WAITING_MESSAGE =
+  'The background service is unavailable, so this workflow run is not cancelled yet. The app will cancel it once the service is back.';
+export const PIPELINE_CONTROL_CANCEL_WAITING_MESSAGE =
+  'This workflow run is still waiting to be stopped. The app stops it once the background service is back.';
+
+let unsentTimer: ReturnType<typeof setTimeout> | undefined;
+let watchingDaemon = false;
+
+function sendUnsentCancelsLater(): void {
+  if (unsentTimer === undefined) {
+    unsentTimer = setTimeout(() => {
+      unsentTimer = undefined;
+      void sendUnsentPipelineCancels();
+    }, UNSENT_CANCEL_RETRY_MS);
+    unsentTimer.unref?.();
+  }
+  if (watchingDaemon) return;
+  watchingDaemon = true;
+  void import('../canopy-runtime/electron-daemon-access')
+    .then(({ onElectronDaemonLeaseActive }) =>
+      onElectronDaemonLeaseActive(() => void sendUnsentPipelineCancels()),
+    )
+    .catch(() => {
+      watchingDaemon = false;
+    });
+}
+
+export async function sendUnsentPipelineCancels(): Promise<void> {
+  const waiting = await listUnsentPipelineCancels().catch((error: unknown) => {
+    noteUnsentCancel(error);
+    return [];
+  });
+  if (waiting.length === 0) return;
+  sendUnsentCancelsLater();
+  await Promise.all(waiting.map((executionId) => runCancel(executionId)));
+}
+
+function noteUnsentCancel(error: unknown): void {
+  logMainProcessWarn('A waiting workflow cancel could not be read or saved', {
+    error:
+      error instanceof Error
+        ? `${error.name}: ${error.message}`
+        : String(error),
   });
 }
 
-/**
- * Cancel one execution as the desktop always has: retire its paused agents
- * as Ledger owners first, ask a live handle to stop, then take the durable
- * cancellation path, which force-finalizes a wedged run after its bounded
- * cooperative window.
- */
-async function cancelExecution(executionId: string): Promise<ExecutionState> {
-  const runtime = await monitoredRuntime();
-  const { retireLedgerPipelineExecutionTree } =
-    await import('../ledger/pipeline-agent-owners');
-  await retireLedgerPipelineExecutionTree(executionId, async (id) => {
-    const state = await loadExecutionState(id, runtime.executionsDir);
-    return state === null ? [] : childExecutionIdsOf(state);
-  });
-  if (getDaemonPipelineExecutionHandle(executionId)) {
-    const { cancelPipelineInDaemon } = await resolvePipelineDaemonRoute();
-    const before = await loadExecutionState(executionId, runtime.executionsDir);
-    const unfinished = before
-      ? await unfinishedDescendants(before, runtime.executionsDir)
-      : [];
-    await cancelPipelineInDaemon(executionId, 'finalize');
-    const stored = await loadExecutionState(executionId, runtime.executionsDir);
-    if (!stored) throw new Error(`Execution "${executionId}" not found`);
-    // The daemon reports only runs it follows, so each other child its
-    // cancel ended reaches the fan-out from here, once.
-    for (const childId of unfinished) {
-      if (getDaemonPipelineExecutionHandle(childId)) continue;
-      const child = await loadExecutionState(
-        childId,
-        runtime.executionsDir,
+async function waitingCancelsAround(executionId: string): Promise<string[]> {
+  const waiting = new Set(await listUnsentPipelineCancels());
+  if (waiting.size === 0) return [];
+  const { executionsDir } = await monitoredRuntime();
+  const related = new Set([executionId]);
+  const read = (id: string): Promise<ExecutionState | null> =>
+    loadExecutionState(id, executionsDir).catch(() => null);
+  const stored = await read(executionId);
+  if (stored)
+    for (const child of await unfinishedDescendants(stored, executionsDir))
+      related.add(child.id);
+  let parent = stored?.parent_execution_id;
+  while (parent !== undefined && !related.has(parent)) {
+    related.add(parent);
+    parent = (await read(parent))?.parent_execution_id;
+  }
+  return Array.from(related).filter((id) => waiting.has(id));
+}
+
+export async function clearPipelineCancelsForControl(
+  executionId: string,
+): Promise<void> {
+  await waitForPipelineCancel(executionId);
+  if (cancelling.has(executionId))
+    throw new Error('The workflow run is still stopping. Try again.');
+  for (const waiting of await waitingCancelsAround(executionId))
+    await runCancel(waiting);
+  if ((await waitingCancelsAround(executionId)).length > 0)
+    throw new Error(PIPELINE_CONTROL_CANCEL_WAITING_MESSAGE);
+}
+
+function isDaemonUnavailable(error: unknown): error is CanopyOperationError {
+  return (
+    error instanceof CanopyOperationError &&
+    error.payload.code === PIPELINE_DAEMON_UNAVAILABLE_CODE
+  );
+}
+
+async function waitingCancelMessage(
+  executionId: string,
+  own: ExecutionHandle | undefined,
+  executionsDir: string,
+): Promise<string | null> {
+  const state =
+    own?.getState() ?? (await loadExecutionState(executionId, executionsDir));
+  if (!state || TERMINAL_STATUSES.has(state.status)) return null;
+  if (isWaiting(state)) return PIPELINE_PAUSED_CANCEL_WAITING_MESSAGE;
+  const { isExecutedElsewhere } = await resolvePipelineDaemonRoute();
+  return own || isExecutedHere(state) || isExecutedElsewhere(state)
+    ? PIPELINE_CANCEL_WAITING_MESSAGE
+    : PIPELINE_PAUSED_CANCEL_WAITING_MESSAGE;
+}
+
+async function cancelExecution(
+  executionId: string,
+  own: ExecutionHandle | undefined,
+): Promise<ExecutionState> {
+  const { executionsDir } = await monitoredRuntime();
+  const restoreLedgerAgents = await retireLedgerAgents(
+    executionId,
+    executionsDir,
+  );
+  try {
+    return await countingCancel(executionId, (noteCancelled) =>
+      settleCancel(executionId, own, executionsDir, noteCancelled),
+    );
+  } catch (error) {
+    await restoreLedgerAgents();
+    if (isDaemonUnavailable(error)) {
+      const message = await waitingCancelMessage(
+        executionId,
+        own,
+        executionsDir,
       ).catch(() => null);
-      if (child?.status !== 'cancelled') continue;
-      notifySubscribers(child.id, child);
-      broadcastCancel(child);
+      if (message !== null) {
+        await saveUnsentPipelineCancel(executionId).catch(
+          (saveError: unknown) => {
+            noteUnsentCancel(saveError);
+            throw error;
+          },
+        );
+        sendUnsentCancelsLater();
+        throw new CanopyOperationError({ ...error.payload, message }, error);
+      }
     }
+    throw error;
+  }
+}
+
+async function confirmCancelSent(executionId: string): Promise<void> {
+  await removeUnsentPipelineCancel(executionId).catch(noteUnsentCancel);
+}
+
+async function settleCancel(
+  executionId: string,
+  own: ExecutionHandle | undefined,
+  executionsDir: string,
+  noteCancelled: NoteCancelled,
+): Promise<ExecutionState> {
+  const { cancelPipelineInDaemon } = await resolvePipelineDaemonRoute();
+  if (own)
+    void import('./daemon-pipeline-owner')
+      .then((owner) => owner.ensureDaemonPipelineOwnerSettlement())
+      .catch(() => undefined);
+  let before: ExecutionState | null;
+  try {
+    before = await loadExecutionState(executionId, executionsDir);
+  } catch (error) {
+    if (own) await cancelPipelineInDaemon(executionId, 'finalize');
+    throw error;
+  }
+  if (!before) {
+    const gone = new Error(`Execution "${executionId}" not found`);
+    if (!(await listUnsentPipelineCancels()).includes(executionId)) throw gone;
+    try {
+      await cancelPipelineInDaemon(executionId, 'finalize');
+    } catch (error) {
+      if (
+        !(error instanceof CanopyOperationError) ||
+        error.payload.code !== 'worker.pipeline.executionNotFound'
+      )
+        throw error;
+    }
+    await confirmCancelSent(executionId);
+    throw gone;
+  }
+  const wasFollowed =
+    getDaemonPipelineExecutionHandle(executionId) !== undefined;
+  const unfinished = await unfinishedDescendants(before, executionsDir);
+  let failure: { readonly error: unknown } | undefined;
+  try {
+    await cancelPipelineInDaemon(executionId, 'finalize');
+  } catch (error) {
+    failure = { error };
+  }
+  const stored = await loadExecutionState(executionId, executionsDir);
+  if (!stored) throw new Error(`Execution "${executionId}" not found`);
+  if (!TERMINAL_STATUSES.has(stored.status)) {
+    if (failure) throw failure.error;
+    if (isExecutedHere(stored))
+      throw new Error('The workflow run is still stopping. Try again.');
     return stored;
   }
-  const active = getActiveExecutionHandle(executionId);
-  if (active) void active.cancel().catch(() => undefined);
-  return cancelPipelineExecution(executionId, runtime, {
-    // A paused run's cancel also settles its paused child runs; each reaches
-    // the fan-out as its own cancel would.
-    onDescendantSettled: (child) => {
-      notifySubscribers(child.id, child);
-      broadcastCancel(child);
-    },
-  });
+  if (!failure) await confirmCancelSent(executionId);
+  const followed =
+    wasFollowed || cancelling.get(executionId)?.resumed !== undefined;
+  const endedPaused = own
+    ? own.getState().status === 'paused'
+    : isWaiting(before);
+  if (stored.status === 'cancelled' && !followed && endedPaused)
+    recordDaemonEnd(before, stored);
+  for (const child of unfinished) {
+    if (getDaemonPipelineExecutionHandle(child.id)) continue;
+    if (own && sawEnd(own) && !isWaiting(child)) continue;
+    await cancelling.get(child.id)?.capture;
+    const ended = await loadExecutionState(child.id, executionsDir).catch(
+      () => null,
+    );
+    if (ended?.status !== 'cancelled') continue;
+    if (settledOutcomes.get(child.id) === outcomeKey(ended)) continue;
+    if (!followed && (isWaiting(child) || (own && endedPaused)))
+      recordDaemonEnd(child, ended);
+    reportCancelled(ended);
+  }
+  const reason = endedBy(own);
+  if (!failure || reason !== 'served')
+    noteCancelled(before.status, stored.status, reason);
+  return stored;
 }
 
-/** The child runs under `parent`, at any depth, that have not ended yet. */
+export type PipelineRunEndOutcome =
+  | 'ended'
+  | 'not_executed_here'
+  | 'still_running';
+
+export async function endPipelineRunForDaemon(
+  executionId: string,
+): Promise<PipelineRunEndOutcome> {
+  const runtime = await monitoredRuntime();
+  const { executionsDir } = runtime;
+  const stored = await loadExecutionState(executionId, executionsDir);
+  if (stored && TERMINAL_STATUSES.has(stored.status)) return 'ended';
+  if (!stored || !isExecutedHere(stored)) return 'not_executed_here';
+  const { cancellation } = executionStoreEntries(executionId, executionsDir);
+  const asked = await access(cancellation).then(
+    () => true,
+    () => false,
+  );
+  if (!asked) return 'not_executed_here';
+  const ended = await countingCancel(executionId, async (noteCancelled) => {
+    const state = await cancelPipelineExecution(executionId, runtime, {
+      windowElapsed: true,
+      onDescendantSettled: reportCancelled,
+    });
+    noteCancelled(stored.status, state.status, 'cancelled_in_app');
+    return state;
+  });
+  if (!TERMINAL_STATUSES.has(ended.status)) return 'still_running';
+  if (!cancelling.has(executionId)) reportCancelled(ended);
+  return 'ended';
+}
+
+function reportCancelled(state: ExecutionState): void {
+  notifySubscribers(state.id, state);
+  broadcastCancel(state);
+}
+
+async function retireLedgerAgents(
+  executionId: string,
+  executionsDir: string,
+): Promise<() => Promise<void>> {
+  const { getLedgerPipelineAgentOwners, retireLedgerPipelineExecutionTree } =
+    await import('@canopy/core-runtime/node/ledger/pipeline-agent-owners');
+  const owners = getLedgerPipelineAgentOwners();
+  const agents = owners.snapshot();
+  await retireLedgerPipelineExecutionTree(executionId, async (id) => {
+    const state = await loadExecutionState(id, executionsDir);
+    return state === null ? [] : childExecutionIdsOf(state);
+  });
+  const retired = agents.filter(
+    (agent) => owners.find(agent.agentSessionId) === undefined,
+  );
+  return async () => {
+    for (const agent of retired) {
+      const state = await loadExecutionState(
+        agent.executionId,
+        executionsDir,
+      ).catch(() => null);
+      if (
+        (state?.status === 'paused' || state?.status === 'running') &&
+        state.jobs[agent.jobId]?.status === 'paused' &&
+        owners.find(agent.agentSessionId) === undefined
+      )
+        owners.notePaused(agent);
+    }
+  };
+}
+
 async function unfinishedDescendants(
   parent: ExecutionState,
   executionsDir: string,
   seen: Set<string> = new Set([parent.id]),
-): Promise<string[]> {
-  const ids: string[] = [];
+): Promise<ExecutionState[]> {
+  const unfinished: ExecutionState[] = [];
   for (const childId of childExecutionIdsOf(parent)) {
     if (seen.has(childId)) continue;
     seen.add(childId);
@@ -723,24 +1005,19 @@ async function unfinishedDescendants(
         return null;
       },
     );
-    // As the engine's cascade: an ended child and what is under it are left.
     if (
       child?.parent_execution_id !== parent.id ||
       isTerminalExecutionStatus(child.status)
     )
       continue;
-    ids.push(childId);
-    ids.push(...(await unfinishedDescendants(child, executionsDir, seen)));
+    unfinished.push(child);
+    unfinished.push(
+      ...(await unfinishedDescendants(child, executionsDir, seen)),
+    );
   }
-  return ids;
+  return unfinished;
 }
 
-/**
- * `interrupted_runs: supersede`: once a top-level run has started, the
- * earlier runs it supersedes are cancelled here, where the cancels of runs
- * no host follows settle, and each reaches the fan-out as a cancel does. A
- * failure leaves those runs paused, as they were, and never fails the start.
- */
 function supersedeAfterStart(state: ExecutionState): void {
   if (
     TERMINAL_STATUSES.has(state.status) ||
@@ -750,14 +1027,11 @@ function supersedeAfterStart(state: ExecutionState): void {
     return;
   void (async (): Promise<void> => {
     const { retireLedgerPipelineExecutionTree } =
-      await import('../ledger/pipeline-agent-owners');
+      await import('@canopy/core-runtime/node/ledger/pipeline-agent-owners');
     const settled = await supersedeInterruptedRuns(
       state,
       await monitoredRuntime(),
       {
-        // As a cancel does, before the run's state changes.
-        // No nested runs to walk: the pass settles each child separately,
-        // with its own beforeSettle.
         beforeSettle: (executionId) =>
           retireLedgerPipelineExecutionTree(executionId, () =>
             Promise.resolve([]),
@@ -791,7 +1065,6 @@ function supersedeAfterStart(state: ExecutionState): void {
 
 export const desktopPipelineWorker: PipelineExecutionWorker = {
   async start(params, signal, secrets, _execution) {
-    // Host-local launches are a daemon worker's; this worker runs only the launch core staged (CAN-5086).
     void _execution;
     const launch = launches.get(params.executionId);
     if (!launch) throw pipelineLaunchUnavailableError();
@@ -800,6 +1073,7 @@ export const desktopPipelineWorker: PipelineExecutionWorker = {
     captures.set(params.executionId, capture);
     let handle: ExecutionHandle;
     if (launch.daemon) {
+      const stop = holdUnsentPipelineStart(params.executionId);
       try {
         handle = await (
           await resolvePipelineDaemonRoute()
@@ -808,12 +1082,15 @@ export const desktopPipelineWorker: PipelineExecutionWorker = {
           launch: launch.daemon,
           secrets,
           options: launch.options,
+          signal: AbortSignal.any([signal, stop.signal]),
         });
       } catch (error) {
         capture.error = error;
         throw error instanceof CanopyOperationError
           ? error
           : pipelineStartFailedError(error);
+      } finally {
+        stop.release();
       }
       capture.handle = handle;
       attachPipelineHandle(handle);
@@ -821,7 +1098,6 @@ export const desktopPipelineWorker: PipelineExecutionWorker = {
       return projectPipelineExecution(handle.getState());
     }
     try {
-      // The failed-rollback records are read before admission checks them.
       await whenRollbackDisabledLoaded();
       const admitStart = (): void => {
         assertScheduleLaunchAllowed(
@@ -847,12 +1123,10 @@ export const desktopPipelineWorker: PipelineExecutionWorker = {
     }
     capture.handle = handle;
     attachPipelineHandle(handle);
-    // Core cancelled the start while the executor was starting it.
     if (signal.aborted) void handle.cancel().catch(() => undefined);
     const state = handle.getState();
     if (!TERMINAL_STATUSES.has(state.status) && handle.addObservers) {
       started.set(params.executionId, handle);
-      // A paused or ended run is read from the store, not this handle.
       const release = handle.addObservers({
         onEvent: (event) => {
           if (event.state.status === 'running') return;
@@ -862,7 +1136,6 @@ export const desktopPipelineWorker: PipelineExecutionWorker = {
         },
       });
     }
-    // A start core cancelled while it was starting supersedes nothing.
     if (!signal.aborted) supersedeAfterStart(state);
     return projectPipelineExecution(state);
   },
@@ -887,10 +1160,11 @@ export const desktopPipelineWorker: PipelineExecutionWorker = {
         error.message === `Execution "${executionId}" not found`
       )
         throw pipelineExecutionNotFoundError();
-      throw pipelineControlFailedError(error);
+      throw error instanceof PipelineControlUnconfirmedError
+        ? error
+        : pipelineControlFailedError(error);
     }
     capture.settlement = settlement;
-    // Core cancelled the control while its host side was starting the run.
     if (signal.aborted && settlement.outcome === 'started')
       void getActiveExecutionHandle(settlement.state.id)
         ?.cancel()
@@ -901,13 +1175,10 @@ export const desktopPipelineWorker: PipelineExecutionWorker = {
     };
   },
   async sweep(params) {
-    // Defer the owner module until recovery to break its runtime import cycle.
     return (await import('./daemon-pipeline-owner')).sweepInDaemon(params);
   },
   async checkpoint({ requestId }) {
     const localCount = getInProcessPipelineExecutionCount();
-    // Close admission immediately. Wait for both owners even on failure so
-    // quit cannot tear down the runtime while either is still pausing.
     const [local, daemon] = await Promise.allSettled([
       pauseAllActivePipelineExecutions(),
       import('./daemon-pipeline-owner').then(({ checkpointInDaemon }) =>
@@ -950,18 +1221,10 @@ export const desktopPipelineWorker: PipelineExecutionWorker = {
     );
   },
   async cancel(executionId, mode) {
-    if (mode === 'drain') {
-      if (getDaemonPipelineExecutionHandle(executionId)) {
-        const { cancelPipelineInDaemon } = await resolvePipelineDaemonRoute();
-        return cancelPipelineInDaemon(executionId, 'drain');
-      }
-      const drained = await drainPipelineExecution(
-        executionId,
-        await monitoredRuntime(),
+    if (mode === 'drain')
+      return countingCancel(executionId, (noteCancelled) =>
+        drainInDaemon(executionId, noteCancelled),
       );
-      if (!drained) throw pipelineExecutionNotFoundError();
-      return projectPipelineExecution(drained);
-    }
     const capture = await runCancel(executionId);
     if (capture.state) return projectPipelineExecution(capture.state);
     const { error } = capture;

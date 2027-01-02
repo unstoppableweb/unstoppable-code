@@ -53,12 +53,6 @@ function slotName(
   return slot.name;
 }
 
-/**
- * q-28: this noninteractive path has no OS unlock/consent prompt to dismiss.
- * Queued aborts reject immediately. In-flight CredReadW settles when it returns
- * (q-27 gap 2's bounded residual), not after user interaction. Submitted mutations
- * report their true outcome (q-27).
- */
 export function createWindowsSecretProtection(
   native: () => CredentialNative | undefined,
   namespace: CredentialNamespace,
@@ -74,7 +68,6 @@ export function createWindowsSecretProtection(
   ): Promise<T> {
     if (signal.aborted) {
       clean();
-      // Preserve caller-owned AbortSignal reasons, including non-Errors.
       // eslint-disable-next-line @typescript-eslint/prefer-promise-reject-errors
       return Promise.reject(signal.reason);
     }
@@ -101,7 +94,6 @@ export function createWindowsSecretProtection(
             try {
               resolve(await run(cancellation));
             } catch (error) {
-              // AbortSignal.throwIfAborted may throw a caller-owned non-Error.
               // eslint-disable-next-line @typescript-eslint/prefer-promise-reject-errors
               reject(error);
             } finally {
@@ -165,7 +157,6 @@ export function createWindowsSecretProtection(
           options.signal,
           cancel,
         );
-        // Session support is not proof that an arbitrary credential can be read.
         if (nativeCode(result) === 'unknown') return { state: 'unknown' };
         return statusResult(result);
       }),

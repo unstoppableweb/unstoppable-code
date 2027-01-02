@@ -42,7 +42,6 @@ export interface GitHubBrokerRequestOptions<
   credential?: GitHubBrokerCredentialLease;
 }
 
-/** The core broker, typed for Electron main's Octokit and credential leases. */
 export interface GitHubBroker extends Omit<
   CoreGitHubBroker<Octokit>,
   'execute' | 'currentQuota'
@@ -60,7 +59,6 @@ export interface GitHubBroker extends Omit<
   ): GitHubQuotaSnapshot | undefined;
 }
 
-/** The leases-only view of the port that core receives: no `authorize`. */
 function credentialLeases(
   port: GitHubBrokerCredentialPort,
 ): GitHubBrokerCredentialLeases {
@@ -85,10 +83,4 @@ export function getGitHubBroker(): GitHubBroker {
     });
   }
   return singleton;
-}
-
-/** Test-only reset for fresh singleton state between isolated module tests. */
-export function resetGitHubBrokerForTests(): void {
-  singleton?.shutdown();
-  singleton = null;
 }

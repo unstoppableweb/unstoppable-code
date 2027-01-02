@@ -14,46 +14,24 @@ import { normalizeUuid } from '@canopy/protocol/workspace-owner';
 import { normalizePersonalOrganizationId } from '@canopy/protocol/workspace-context';
 import type { CloudAccountRecord } from '../cloud-account/record';
 
-/*
- * CAN-10597 (G-1): the `model-gateway` family's document and the pure slot
- * model, ported from Electron main's `model-gateway-credential-store.ts`
- * unchanged in meaning (CAN-10012 slots, staged endpoints, the default-slot
- * move, the removed-gateway clears and claim-legacy; adopting the device key
- * is G-1b's). The vault holds the plaintext: every record carries `apiKey`
- * where main's file carries `encryptedApiKeyBase64`. Main keeps its own copy
- * until G-2 retires it.
- */
-
-/** One stored key, keyed in the document exactly as main keys it. */
 export interface ModelGatewayRecord {
   accountId: string;
   organizationId: string;
   apiKey: string;
   baseUrlAtSave: string;
   updatedAt: string;
+  savedAt?: string;
+  adoptedFrom?: string;
   lastValidatedAt?: string;
-  /** A successful validation, independent of routing rejection state. */
   validated?: boolean;
   lastError?: string;
-  /** The gateway the key was saved for (CAN-10012); absent on older keys. */
   gatewayId?: string;
-  /**
-   * Set when the legacy claim named the gateway on a key saved without one
-   * (main's file has none): a lease issued before it named the key with a
-   * null gateway, and that rejection still matches it.
-   */
   claimedFromLegacy?: true;
 }
 
-/** The whole account file, every account's slots. */
 export interface ModelGatewayDocument {
   version: 2;
   records: Record<string, ModelGatewayRecord>;
-  /**
-   * The newest credential version the document has held, kept across clears
-   * (main's file has none): a new key's version is always later, so a late
-   * 401 for a cleared key never matches a key saved after it.
-   */
   lastCredentialVersion?: string;
 }
 
@@ -68,7 +46,6 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 const optionalString = (value: unknown): boolean =>
   value === undefined || typeof value === 'string';
 
-/** The newest of these versions, or undefined when none is a time. */
 export function newestCredentialVersion(
   versions: Iterable<string | undefined>,
 ): string | undefined {
@@ -80,12 +57,7 @@ export function newestCredentialVersion(
   return Number.isFinite(newest) ? new Date(newest).toISOString() : undefined;
 }
 
-/**
- * Issue a new key's version: `now`, but strictly after every version the
- * document has held (its high-water mark and its current keys); recorded as
- * the new high-water mark.
- */
-function issueCredentialVersion(
+export function issueCredentialVersion(
   document: { lastCredentialVersion?: string },
   held: Iterable<string | undefined>,
   now: Date,
@@ -102,6 +74,22 @@ function issueCredentialVersion(
   return version;
 }
 
+function modelGatewaySavedAt(record: ModelGatewayRecord): number {
+  return Date.parse(record.savedAt ?? record.updatedAt);
+}
+
+function slotSaveTime(
+  owned: Iterable<readonly [string, ModelGatewayRecord]>,
+  now: Date,
+): string {
+  const times = Array.from(owned, ([, record]) =>
+    modelGatewaySavedAt(record),
+  ).filter(Number.isFinite);
+  return new Date(
+    Math.max(now.getTime(), ...times.map((time) => time + 1)),
+  ).toISOString();
+}
+
 function storedRecord(value: unknown): ModelGatewayRecord | null {
   if (
     !isRecord(value) ||
@@ -110,6 +98,8 @@ function storedRecord(value: unknown): ModelGatewayRecord | null {
     typeof value.apiKey !== 'string' ||
     typeof value.baseUrlAtSave !== 'string' ||
     typeof value.updatedAt !== 'string' ||
+    !optionalString(value.savedAt) ||
+    !optionalString(value.adoptedFrom) ||
     !optionalString(value.lastValidatedAt) ||
     !(value.validated === undefined || typeof value.validated === 'boolean') ||
     !optionalString(value.lastError) ||
@@ -123,6 +113,10 @@ function storedRecord(value: unknown): ModelGatewayRecord | null {
     apiKey: value.apiKey,
     baseUrlAtSave: value.baseUrlAtSave,
     updatedAt: value.updatedAt,
+    ...(typeof value.savedAt === 'string' ? { savedAt: value.savedAt } : {}),
+    ...(typeof value.adoptedFrom === 'string'
+      ? { adoptedFrom: value.adoptedFrom }
+      : {}),
     ...(typeof value.lastValidatedAt === 'string'
       ? { lastValidatedAt: value.lastValidatedAt }
       : {}),
@@ -139,10 +133,6 @@ function storedRecord(value: unknown): ModelGatewayRecord | null {
   };
 }
 
-/**
- * The document, or null for anything else: whole or nothing. Main's ownerless
- * `version: 1` file is never a document, so it is never seeded.
- */
 export function parseModelGatewayDocument(
   text: string,
 ): ModelGatewayDocument | null {
@@ -165,7 +155,6 @@ export function parseModelGatewayDocument(
     if (!record) return null;
     records[key] = record;
   }
-  // Derived on read, so the next write keeps the mark even if it clears.
   const lastCredentialVersion = newestCredentialVersion([
     typeof parsed.lastCredentialVersion === 'string'
       ? parsed.lastCredentialVersion
@@ -191,7 +180,6 @@ export function encodeModelGatewayDocument(
   });
 }
 
-/** The account fields that say which gateways an owner has. */
 export interface ModelGatewayOwnerFields extends ModelGatewayAccountFields {
   readonly accountId: string | null;
   readonly capabilities: readonly string[];
@@ -202,10 +190,6 @@ export interface ModelGatewayOwnerFields extends ModelGatewayAccountFields {
   readonly enforcedSettings: readonly CanopyOrgEnforcedSettings[];
 }
 
-/**
- * The owner fields of the daemon's Cloud account record, normalized from the
- * stored entry by the same protocol normalizers main's account store applies.
- */
 export function modelGatewayOwnerFields(
   record: CloudAccountRecord,
 ): ModelGatewayOwnerFields {
@@ -226,11 +210,6 @@ export function modelGatewayOwnerFields(
   };
 }
 
-/**
- * Main's `accountModelGatewayBaseUrls`: the gateway URLs the account record
- * itself names, every organization `model-gateway` policy across all
- * memberships and the Personal gateway while it is on. Never the device's.
- */
 export function accountModelGatewayBaseUrls(
   owner: ModelGatewayOwnerFields | null,
 ): string[] {
@@ -246,20 +225,12 @@ export function accountModelGatewayBaseUrls(
   return baseUrls;
 }
 
-/**
- * The device AI gateway applies while the account names no Personal
- * organization: signed out, a guest, or before the Personal id arrives.
- */
 export function accountUsesDeviceModelGateway(
   owner: { readonly personalOrganizationId?: string | null } | null,
 ): boolean {
   return normalizeUuid(owner?.personalOrganizationId) === null;
 }
 
-/**
- * The fingerprint the account reports for a gateway's URL: the lowercase hex
- * SHA-256 of the normalized URL, or null for an unusable URL.
- */
 export function gatewayUrlFingerprint(baseUrl: string): string | null {
   const normalized = normalizeModelGatewayBaseUrl(baseUrl);
   return normalized === null
@@ -271,11 +242,6 @@ function listsGateways(owner: ModelGatewayOwnerFields): boolean {
   return owner.capabilities.includes(AI_GATEWAY_LIST_CAPABILITY);
 }
 
-/**
- * The URL fingerprint `owner` reports for an organization's gateway: a
- * string, null when it reports no such gateway, or undefined when it cannot
- * say (an older server). Without `gatewayId` it is the default's.
- */
 export function reportedGatewayFingerprint(
   owner: ModelGatewayOwnerFields,
   organizationId: string,
@@ -311,11 +277,6 @@ export function reportedGatewayFingerprint(
   );
 }
 
-/**
- * A key's slot. The default gateway keeps the legacy `[account,
- * organization]` slot, which older builds read; every other gateway has
- * `[account, organization, 'gateway', gatewayId]` (CAN-10012).
- */
 export function modelGatewayCredentialKey(
   accountId: string,
   organizationId: string,
@@ -326,7 +287,6 @@ export function modelGatewayCredentialKey(
     : JSON.stringify([accountId, organizationId]);
 }
 
-/** A key staged for a new endpoint until the hosted config saves it. */
 function stagedCredentialKey(
   accountId: string,
   organizationId: string,
@@ -381,11 +341,6 @@ function isLegacySlot(
   );
 }
 
-/**
- * The gateway a stored record's key belongs to, as a lease names it: its own
- * gateway slot's id, else the id the record carries, else null (a key an
- * earlier build saved into the legacy slot).
- */
 export function modelGatewayRecordGatewayId(
   key: string,
   record: ModelGatewayRecord,
@@ -424,7 +379,6 @@ function ownerGatewayPolicies(
     );
 }
 
-/** The owner's default gateway id, when the account names it. */
 export function defaultModelGatewayId(
   owner: ModelGatewayOwnerFields | null,
   organizationId: string,
@@ -453,7 +407,6 @@ function defaultModelGatewayFingerprint(
     : undefined;
 }
 
-/** The URL the account routes a gateway at, the default's when unnamed. */
 export function configuredModelGatewayBaseUrl(
   owner: ModelGatewayOwnerFields | null,
   organizationId: string,
@@ -467,11 +420,6 @@ export function configuredModelGatewayBaseUrl(
   )?.baseUrl;
 }
 
-/**
- * The preset a configured gateway names, for its key probe: main's
- * `currentModelGatewayKind`, only while `baseUrl` is the URL the account
- * routes that gateway at.
- */
 export function configuredModelGatewayKind(
   owner: ModelGatewayOwnerFields | null,
   organizationId: string,
@@ -490,10 +438,6 @@ export function configuredModelGatewayKind(
     : undefined;
 }
 
-/**
- * Where a gateway's key lives. `legacy` is true for the default (or an
- * unnamed gateway), whose key is the legacy slot's.
- */
 export interface ModelGatewayCredentialSlot {
   readonly accountId: string;
   readonly key: string;
@@ -533,8 +477,6 @@ function recordBelongsToSlot(
     record.organizationId !== organizationId
   )
     return false;
-  // The gateway's own slot key names it, so the record belongs whatever
-  // `gatewayId` it carries, as in main's `recordBelongsToSlot` (parity).
   if (
     slot.gatewayId &&
     isGatewaySlot(key, slot.accountId, organizationId, slot.gatewayId)
@@ -546,11 +488,6 @@ function recordBelongsToSlot(
     : record.gatewayId === slot.gatewayId;
 }
 
-/**
- * The account that may hold a key for this organization's gateway, and the
- * slot it lives in; null when the account may not. A URL is checked against
- * the named gateway's own policy, never another's at the same URL.
- */
 export function resolveModelGatewayCredentialOwner(
   owner: ModelGatewayOwnerFields | null,
   organizationId: string,
@@ -581,15 +518,37 @@ export function resolveModelGatewayCredentialOwner(
     : null;
 }
 
+export function modelGatewayLeaseSelection(
+  owner: ModelGatewayOwnerFields | null,
+  request: { readonly organizationId: string; readonly gatewayId?: string },
+): {
+  readonly endpoint: string | null;
+  readonly slot: ModelGatewayCredentialSlot;
+} | null {
+  const slot = resolveModelGatewayCredentialOwner(
+    owner,
+    request.organizationId,
+    undefined,
+    request.gatewayId,
+  );
+  if (!slot) return null;
+  return {
+    slot,
+    endpoint: normalizeModelGatewayBaseUrl(
+      configuredModelGatewayBaseUrl(
+        owner,
+        request.organizationId,
+        request.gatewayId,
+      ),
+    ),
+  };
+}
+
 const byNewest = (
   left: ModelGatewayRecord,
   right: ModelGatewayRecord,
 ): number => Date.parse(right.updatedAt) - Date.parse(left.updatedAt);
 
-/**
- * The newest of a gateway's stored keys for `endpoint`, or with no endpoint
- * known, the key in its active slot; with its document key.
- */
 export function pickModelGatewayRecord(
   document: ModelGatewayDocument,
   organizationId: string,
@@ -657,7 +616,6 @@ function moveForeignLegacyRecords(
   return moved;
 }
 
-/** Thrown for a key saved for a URL that isn't a usable gateway endpoint. */
 export class ModelGatewayEndpointError extends Error {
   constructor() {
     super('Invalid gateway endpoint');
@@ -665,12 +623,6 @@ export class ModelGatewayEndpointError extends Error {
   }
 }
 
-/**
- * Save (or, with a blank key, clear) the slot's key: main's
- * `saveModelGatewayCredential` mutation. A different endpoint than the active
- * slot's is staged beside it; `updatedAt` strictly increases over every
- * version the document has held, cleared keys' included.
- */
 export function applyModelGatewaySave(
   document: ModelGatewayDocument,
   slot: ModelGatewayCredentialSlot,
@@ -692,7 +644,6 @@ export function applyModelGatewaySave(
     recordBelongsToSlot(key, record, organizationId, slot),
   );
   if (!apiKey) {
-    // Clearing one gateway's key leaves the owner's other gateways'.
     owned.forEach(([key]) => delete document.records[key]);
     return 'cleared';
   }
@@ -713,6 +664,7 @@ export function applyModelGatewaySave(
     Object.values(document.records).map((record) => record.updatedAt),
     now,
   );
+  const savedAt = slotSaveTime(owned, now);
   if (key === slot.key) delete document.records[stagedKey];
   const gatewayId = slot.gatewayId;
   if (slot.legacy && gatewayId)
@@ -731,6 +683,7 @@ export function applyModelGatewaySave(
     apiKey,
     baseUrlAtSave: baseUrl ?? input.baseUrlAtSave,
     updatedAt,
+    savedAt,
     ...(input.lastValidatedAt === undefined
       ? {}
       : { lastValidatedAt: input.lastValidatedAt }),
@@ -741,11 +694,6 @@ export function applyModelGatewaySave(
   return 'saved';
 }
 
-/**
- * Delete stored keys after a gateway was removed: every key of the
- * organization, or with `gatewayId` only that gateway's (main's
- * `clearModelGatewayCredential` mutation). True when one was deleted.
- */
 export function applyModelGatewayClear(
   document: ModelGatewayDocument,
   owner: ModelGatewayCredentialSlot,
@@ -773,12 +721,6 @@ export function applyModelGatewayClear(
   return deleted;
 }
 
-/**
- * Delete the account's keys saved for the URL with `baseUrlFingerprint` once
- * the gateway moved off it (main's `clearModelGatewayCredentialsForEndpoint`
- * mutation, run against the account read under the queue). The newest
- * remaining key takes over an emptied active slot.
- */
 export function applyModelGatewayClearForEndpoint(
   document: ModelGatewayDocument,
   owner: ModelGatewayOwnerFields | null,
@@ -803,8 +745,6 @@ export function applyModelGatewayClearForEndpoint(
       }
     : null;
   if (!owner || owner.accountId?.trim() !== input.accountId) return false;
-  // The gateway may have come back to this URL, or the account may no
-  // longer say where it is: either keeps the key.
   const reported = reportedGatewayFingerprint(
     owner,
     input.organizationId,
@@ -856,7 +796,6 @@ export function applyModelGatewayClearForEndpoint(
   return deleted;
 }
 
-/** Every gateway this account holds a key for under `organizationId`, by id. */
 export function listModelGatewayIds(
   document: ModelGatewayDocument,
   accountId: string,
@@ -885,11 +824,6 @@ export function listModelGatewayIds(
   return [...ids];
 }
 
-/**
- * Delete every key this account holds for a gateway its owner removed (main's
- * `clearModelGatewayCredentialsForRemovedGateway` mutation); a gateway the
- * account still routes or names as the default keeps its keys.
- */
 export function applyModelGatewayClearForRemovedGateway(
   document: ModelGatewayDocument,
   owner: ModelGatewayOwnerFields | null,
@@ -921,14 +855,16 @@ export function applyModelGatewayClearForRemovedGateway(
   return deleted;
 }
 
-/**
- * Name the default gateway on keys earlier builds saved into the legacy slot,
- * and move a default's key from its own slot into the legacy slot (main's
- * `claimLegacyModelGatewayCredentials` mutation). True when it changed.
- */
+export interface ModelGatewayClaimDefault {
+  readonly organizationId: string;
+  readonly gatewayId: string;
+  readonly baseUrlFingerprint: string;
+}
+
 export function applyModelGatewayClaimLegacy(
   document: ModelGatewayDocument,
   owner: ModelGatewayOwnerFields | null,
+  named?: readonly ModelGatewayClaimDefault[],
 ): boolean {
   const accountId = owner?.accountId?.trim();
   if (!owner || !accountId) return false;
@@ -943,11 +879,20 @@ export function applyModelGatewayClaimLegacy(
     ),
     ...owner.enforcedSettings.map((org) => org.organizationId),
   ]);
-  for (const organizationId of organizationIds) {
-    const gatewayId = defaultModelGatewayId(owner, organizationId);
-    const fingerprint = defaultModelGatewayFingerprint(owner, organizationId);
-    if (gatewayId && fingerprint)
-      defaults.set(organizationId, { gatewayId, fingerprint });
+  if (named) {
+    for (const { organizationId, gatewayId, baseUrlFingerprint } of named)
+      if (organizationIds.has(organizationId))
+        defaults.set(organizationId, {
+          gatewayId,
+          fingerprint: baseUrlFingerprint,
+        });
+  } else {
+    for (const organizationId of organizationIds) {
+      const gatewayId = defaultModelGatewayId(owner, organizationId);
+      const fingerprint = defaultModelGatewayFingerprint(owner, organizationId);
+      if (gatewayId && fingerprint)
+        defaults.set(organizationId, { gatewayId, fingerprint });
+    }
   }
   if (defaults.size === 0) return false;
   let changed = false;
@@ -989,30 +934,112 @@ export function applyModelGatewayClaimLegacy(
   return changed;
 }
 
-/** The exact key a rejection names (CAN-10597 G-1). */
+export interface AdoptedDeviceKey {
+  readonly apiKey: string;
+  readonly updatedAt: string;
+  readonly savedAt?: string;
+  readonly lastValidatedAt?: string;
+  readonly validated?: boolean;
+  readonly lastError?: string;
+}
+
+export function heldModelGatewayKey(
+  document: ModelGatewayDocument,
+  slot: ModelGatewayCredentialSlot,
+  organizationId: string,
+  baseUrl: string,
+): { readonly key: string; readonly record: ModelGatewayRecord } | undefined {
+  const [held] = Object.entries(document.records)
+    .filter(
+      ([key, record]) =>
+        recordBelongsToSlot(key, record, organizationId, slot) &&
+        normalizeModelGatewayBaseUrl(record.baseUrlAtSave) ===
+          normalizeModelGatewayBaseUrl(baseUrl),
+    )
+    .sort(([, a], [, b]) => modelGatewaySavedAt(b) - modelGatewaySavedAt(a));
+  return held && { key: held[0], record: held[1] };
+}
+
+function modelGatewayKeyCovers(
+  held: ModelGatewayRecord,
+  local: AdoptedDeviceKey,
+): boolean {
+  return modelGatewaySavedAt(held) >= deviceKeySavedAt(local);
+}
+
+function deviceKeySavedAt(local: AdoptedDeviceKey): number {
+  return Date.parse(local.savedAt ?? local.updatedAt);
+}
+
+function modelGatewayAdoption(
+  held: ModelGatewayRecord | undefined,
+  local: AdoptedDeviceKey,
+): 'adopt' | 'exists' | 'copied' {
+  if (!held) return 'adopt';
+  const copiedFrom = held.adoptedFrom;
+  if (copiedFrom === local.updatedAt && held.apiKey === local.apiKey)
+    return 'copied';
+  if (Date.parse(local.updatedAt) > Date.parse(copiedFrom ?? ''))
+    return 'adopt';
+  return modelGatewayKeyCovers(held, local) ? 'exists' : 'adopt';
+}
+
+export function applyModelGatewayAdopt(
+  document: ModelGatewayDocument,
+  slot: ModelGatewayCredentialSlot,
+  input: {
+    readonly organizationId: string;
+    readonly baseUrl: string;
+    readonly local: AdoptedDeviceKey;
+  },
+  now: Date,
+): 'adopted' | 'exists' | 'copied' {
+  const { organizationId, baseUrl, local } = input;
+  const held = heldModelGatewayKey(document, slot, organizationId, baseUrl);
+  const adoption = modelGatewayAdoption(held?.record, local);
+  if (adoption !== 'adopt') return adoption;
+  const updatedAt = issueCredentialVersion(
+    document,
+    Object.values(document.records).map((record) => record.updatedAt),
+    now,
+  );
+  const savedAt = new Date(
+    Math.max(now.getTime(), deviceKeySavedAt(local) || 0),
+  ).toISOString();
+  moveForeignLegacyRecords(document, organizationId, slot);
+  const key =
+    held?.key ??
+    (document.records[slot.key]
+      ? stagedCredentialKey(slot.accountId, organizationId, null, baseUrl)
+      : slot.key);
+  document.records[key] = {
+    accountId: slot.accountId,
+    organizationId,
+    apiKey: local.apiKey,
+    baseUrlAtSave: baseUrl,
+    updatedAt,
+    savedAt,
+    adoptedFrom: local.updatedAt,
+    ...(local.lastValidatedAt
+      ? { lastValidatedAt: local.lastValidatedAt }
+      : {}),
+    ...(local.validated === undefined ? {} : { validated: local.validated }),
+    ...(local.lastError ? { lastError: local.lastError } : {}),
+    ...(slot.gatewayId ? { gatewayId: slot.gatewayId } : {}),
+  };
+  return 'adopted';
+}
+
 export interface ModelGatewayRejectionIdentity {
   readonly accountId: string;
   readonly organizationId: string;
-  /** As the lease named it; null for a key no gateway id names. */
   readonly gatewayId: string | null;
-  /** The normalized endpoint the key was saved for. */
   readonly endpoint: string;
-  /** The key's `updatedAt` the lease handed out. */
   readonly credentialVersion: string;
 }
 
-/** The text a recorded 401 leaves, as main records it. */
 export const MODEL_GATEWAY_REJECTION_ERROR = 'Gateway returned HTTP 401.';
 
-/**
- * Record a gateway 401 against the one record of this exact identity: a key
- * saved since (another `updatedAt`), another endpoint or another gateway's
- * key at the same URL is never touched. True when one was marked.
- *
- * A lease names a legacy-slot key saved without a gateway with a null one;
- * the one-time legacy claim names the gateway on that record without
- * changing its key or version, so that null identity still matches it.
- */
 export function applyModelGatewayRejection(
   records: Record<string, ModelGatewayRecord>,
   identity: ModelGatewayRejectionIdentity,

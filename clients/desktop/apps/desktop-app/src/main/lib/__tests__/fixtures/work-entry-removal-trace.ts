@@ -1,23 +1,5 @@
-/**
- * CAN-9998: a trace recorder for a Work Entry removal (the automatic
- * archive, `archiveWorkEntry`, and the manual delete, `deleteWorkEntry`).
- *
- * It spies on the modules the Electron removal files import, so the same
- * spies hold once their bodies run in core-runtime behind a host port, and
- * records each effect in order. The chat scope route is pinned per trace
- * (`in_process` or a scripted `daemon`); the capture, the archive commit
- * and the registry row removal are the real ones. The persisted-data
- * cleanup is a stand-in: the real one reaches the daemon's code graph, the
- * search worker and the browser store, and its own goldens pin it. The
- * stand-in records every option and keeps the on-disk effects `disk()`
- * reads (the live chats unless already wiped, and the entry's data).
- *
- * Install it after the test's workspace and rows exist, and dispose it in
- * the test's `finally`. Its spies are restored by the caller's
- * `jest.restoreAllMocks()`. The caller mocks
- * `services/desktop-structure-signal` with a factory, as the CAN-4476
- * equivalence golden does.
- */
+import { standIn } from '@canopy/core-runtime/platform/testing';
+import type * as FsPromises from 'node:fs/promises';
 import { mkdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { CanopyOperationError } from '@canopy/core-runtime';
@@ -25,8 +7,8 @@ import * as SessionManager from '@canopy/core-runtime/node/agent/session';
 import { createChatStateServiceFixture } from '../../../__tests__/helpers/chat-state-service-fixture';
 import * as AgentSecrets from '../../../agent-secrets/lifecycle';
 import * as Watchers from '../../../app-advisor/watchers';
-import * as IoRunner from '../../../archive/archive-io-runner';
-import { executeArchiveIoRequest } from '../../../archive/archive-io-engine';
+import * as IoRunner from '../../../archive/desktop-archive-io-runner';
+import { executeArchiveIoRequest } from '../../../__tests__/helpers/desktop-archive-io-engine';
 import * as QueueDeletion from '../../../canopy-runtime/daemon-chat-scope-queue-deletion';
 import * as ScopeRoutes from '../../../canopy-runtime/daemon-chat-scope-route';
 import * as CostLifecycle from '../../../cost-index/lifecycle';
@@ -48,36 +30,26 @@ import * as McpDefaults from '../../inherited-plugin-defaults-normalization';
 import { getArchivedContainerDir, getWorktreeDataDir } from '../../paths';
 import * as WorktreeDataCleanup from '../../worktree-data-cleanup';
 import * as DataPurgeQueue from '../../worktree-data-purge-queue';
+import { legacyW5StorageControls } from './w5-legacy-storage';
 
 const FENCE_EXPIRY = '2026-11-20T11:00:00.000Z';
 
 export type RemovalRoute = 'in_process' | 'daemon';
 
-/** The failures a trace can inject; each names where it fires. */
 export interface RemovalFaults {
-  /** `assertWorktreeCanBeRemoved` throws on this call (1-based). */
   activeWorkOnCall?: number;
-  /** Listing the entry's live sessions throws. */
   sessionList?: Error;
-  /** Each session's teardown cause mark throws. */
   causeMark?: Error;
-  /** `destroyWorktreeSessions` rejects. */
   sessionDestroy?: Error;
-  /** `resolveContainerRetentionDays` rejects. */
   retention?: Error;
-  /** Inside the real capture, after its watcher cancel. */
   capture?: Error;
-  /** `cleanupPersistedWorktreeData` rejects once. */
   cleanupOnce?: Error;
-  /** The warnings `cleanupPersistedWorktreeData` returns. */
   cleanupWarnings?: readonly string[];
-  /** The watcher cancellation commit after row removal rejects. */
+  daemonCapture?: 'refused' | 'lost' | 'interrupted';
+  daemonAbort?: Error;
   watcherCommit?: Error;
-  /** The scripted daemon refuses the capture. */
-  daemonCapture?: 'refused';
-  /** The scripted daemon's wipe: throws, or answers `rejected`. */
+  watcherRelease?: Error;
   daemonWipe?: 'fails' | 'rejected';
-  /** The scripted daemon's service fence complete throws. */
   daemonServiceComplete?: Error;
 }
 
@@ -87,25 +59,20 @@ export interface RemovalOutcome {
 }
 
 export interface RemovalDisk {
-  /** The registry's row ids, or `missing`. */
   rows: readonly string[] | 'missing';
-  /** `archived-containers/<id>/container.json`. */
   archive:
     | 'none'
     | { locked: boolean; chatCount: number; archivedChatCount: number };
-  /** The entry's data directory. */
   entryData: boolean;
-  /** The entry's live chat storage. */
   liveChats: boolean;
 }
 
 export interface RemovalTrace {
   readonly effects: string[];
   readonly faults: RemovalFaults;
-  /** Records a caller's own effect, such as its admission or revalidation. */
-  readonly record: (effect: string) => void;
   outcome(run: () => Promise<unknown>): Promise<RemovalOutcome>;
   disk(): Promise<RemovalDisk>;
+  addChat(id: string, text: string): Promise<void>;
   dispose(): Promise<void>;
 }
 
@@ -115,86 +82,75 @@ function describeError(error: unknown): { class: string; message: string } {
     : { class: typeof error, message: String(error) };
 }
 
-/**
- * Records a removal of `entryId` from `workspace`. `sessions` are the entry's
- * live chat sessions; `chats` creates live chat storage for the entry first.
- * Under `in_process` main's queue is admitted unless `mainQueue` is false;
- * under `daemon` main holds no queue and no ChatStateService.
- */
 export async function traceWorkEntryRemoval(options: {
   route: RemovalRoute;
   workspace: { id: string; root: string };
   entryId: string;
-  sessions?: readonly string[];
-  chats?: boolean;
-  mainQueue?: boolean;
   faults?: RemovalFaults;
 }): Promise<RemovalTrace> {
   const { route, workspace, entryId } = options;
   const scope = { projectId: workspace.id, worktreeId: entryId };
   const effects: string[] = [];
   const faults: RemovalFaults = { ...options.faults };
-  // Off while the stand-in cleanup runs: its effects are not the removal's.
-  let recording = true;
   const record = (effect: string): void => {
-    if (recording) effects.push(effect);
+    effects.push(effect);
   };
 
-  // Chats are created before the route is pinned, on the fixture's own
-  // in-process route, as the S27b rows do. Canonical paths keep a custom
-  // Bot's chats inside its folder, where its storage guard wants them.
-  const chats = createChatStateServiceFixture({ canonicalPaths: true });
-  if (options.chats !== false) await chats.createChat(scope);
+  const daemonRoute = route === 'daemon';
+  if (!daemonRoute)
+    legacyW5StorageControls().setAgentHostInProcessForTest(true);
+  const chats = createChatStateServiceFixture({
+    canonicalPaths: true,
+    ...(daemonRoute && {
+      daemonStorage: true as const,
+      scopeRoute: ScopeRoutes.createChatScopeRoute({
+        route: () => 'in_process',
+      }),
+    }),
+  });
+  await chats.createChat(scope);
   await mkdir(getWorktreeDataDir(workspace.id, entryId), { recursive: true });
   await writeFile(
     join(getWorktreeDataDir(workspace.id, entryId), 'marker'),
     'data',
   );
 
-  // Sessions and active work.
-  const sessions = options.sessions ?? ['chat-1'];
   jest.spyOn(SessionManager, 'getActiveSessionInfos').mockImplementation(() => {
     if (faults.sessionList) throw faults.sessionList;
-    return sessions.map((chatId) => ({ chatId })) as unknown as ReturnType<
-      typeof SessionManager.getActiveSessionInfos
-    >;
+    return standIn<ReturnType<typeof SessionManager.getActiveSessionInfos>>([
+      { chatId: 'chat-1' },
+    ]);
   });
   jest
     .spyOn(SessionManager, 'markSessionTeardownCause')
-    .mockImplementation((key, cause) => {
-      record(`cause(${key.replace(workspace.id, '<ws>')},${String(cause)})`);
+    .mockImplementation(() => {
       if (faults.causeMark) throw faults.causeMark;
     });
   jest
     .spyOn(SessionManager, 'destroyWorktreeSessions')
-    .mockImplementation(() => {
-      record('sessions.destroy');
-      return faults.sessionDestroy
+    .mockImplementation(() =>
+      faults.sessionDestroy
         ? Promise.reject(faults.sessionDestroy)
-        : Promise.resolve();
-    });
+        : Promise.resolve(),
+    );
   let activeWorkCalls = 0;
   jest
     .spyOn(SessionManager, 'assertWorktreeCanBeRemoved')
     .mockImplementation(() => {
       activeWorkCalls += 1;
-      record('activeWork.check');
       if (faults.activeWorkOnCall === activeWorkCalls)
         throw new SessionManager.LiveDelegationsError(
           SessionManager.BACKGROUND_WORK_REMOVAL_REFUSAL,
         );
     });
 
-  // The chat queue half: the real one, its commit and rollback recorded.
-  const daemonRoute = route === 'daemon';
   jest
     .spyOn(ChatQueue, 'isMainChatQueueAdmitted')
-    .mockReturnValue(!daemonRoute && options.mainQueue !== false);
+    .mockReturnValue(!daemonRoute);
   const beginQueue = QueueDeletion.beginChatQueueScopeDeletion;
   jest
     .spyOn(QueueDeletion, 'beginChatQueueScopeDeletion')
     .mockImplementation((key) => {
-      record('queue.begin');
       const deletion = beginQueue(key);
       return {
         commit: (): void => {
@@ -210,25 +166,22 @@ export async function traceWorkEntryRemoval(options: {
       };
     });
 
-  // The pinned chat scope route.
   let fences = 0;
   let captures = 0;
   const pinned = ScopeRoutes.createChatScopeRoute({
     route: () => route,
     platform: () => 'darwin',
-    daemon: async (name, params, attempt) => {
+    daemon: async (name, params, attempt): Promise<never> => {
       attempt.markReached();
       attempt.markDispatched();
       if (name === 'core.chat.scope.deletion.begin' && 'fence' in params) {
-        record(`daemon.begin(${params.fence})`);
         fences += 1;
-        return {
+        return standIn<never>({
           fenceId: `${params.fence}-${String(fences)}`,
           expiresAt: FENCE_EXPIRY,
-        } as never;
+        });
       }
       if (name === 'core.chat.scope.capture') {
-        record('daemon.capture');
         if (faults.daemonCapture === 'refused')
           throw new CanopyOperationError({
             kind: 'failed_precondition',
@@ -240,30 +193,51 @@ export async function traceWorkEntryRemoval(options: {
         const key = params._meta?.idempotencyKey;
         if (!key) throw new Error('Expected a capture idempotency key');
         const root = getArchivedContainerDir(workspace.id, entryId);
-        return (await withArchiveCaptureWriter(root, key, async () => {
-          const saved = await chats.repository.captureArchivedScope(
-            scope,
-            root,
-            captures > 1,
-            await chats.repository.scopeStorageMissing(scope),
-            { check: () => {}, beforePublish: () => {}, checkCount: () => {} },
-          );
-          return {
-            location: {
-              kind: 'archivedContainer',
-              projectId: workspace.id,
-              containerId: entryId,
-            },
-            capturedChatIds: saved.tabsFile.tabs.map((tab) => tab.id),
-            capturedArchiveIds: saved.archivesFile.archived.map(
-              (archived) => archived.tab.id,
-            ),
-          };
-        })) as never;
+        const fs = jest.requireActual<typeof FsPromises>('node:fs/promises');
+        const move = fs.rename.bind(fs);
+        const interrupted =
+          faults.daemonCapture === 'interrupted'
+            ? jest
+                .spyOn(fs, 'rename')
+                .mockImplementation((from, to) =>
+                  String(to).startsWith(root) &&
+                  String(to).endsWith('live-index.json')
+                    ? Promise.reject(new Error('Interrupted'))
+                    : move(from, to),
+                )
+            : undefined;
+        const answer = standIn<never>(
+          await withArchiveCaptureWriter(root, key, async () => {
+            const saved = await chats.repository.captureArchivedScope(
+              scope,
+              root,
+              captures > 1,
+              await chats.repository.scopeStorageMissing(scope),
+              {
+                check: () => {},
+                beforePublish: () => {},
+                checkCount: () => {},
+              },
+            );
+            return {
+              location: {
+                kind: 'archivedContainer',
+                projectId: workspace.id,
+                containerId: entryId,
+              },
+              capturedChatIds: saved.tabsFile.tabs.map((tab) => tab.id),
+              capturedArchiveIds: saved.archivesFile.archived.map(
+                (archived) => archived.tab.id,
+              ),
+            };
+          }).finally(() => interrupted?.mockRestore()),
+        );
+        if (faults.daemonCapture === 'lost') throw new Error('Answer lost');
+        return answer;
       }
       if (name === 'core.chat.scope.deletion.abort') {
-        record('daemon.abort');
-        return {} as never;
+        if (faults.daemonAbort) throw faults.daemonAbort;
+        return standIn({});
       }
       if ('wipe' in params) {
         record(`daemon.complete(wipe=${String(params.wipe)})`);
@@ -277,106 +251,63 @@ export async function traceWorkEntryRemoval(options: {
             retry: { kind: 'never' },
           });
         if (params.wipe && faults.daemonWipe === 'rejected')
-          return {
+          return standIn<never>({
             outcome: 'rejected',
             refusal: { code: 'primary_chat_protected', operation: 'archive' },
             removedChatIds: [],
-          } as never;
+          });
         if (params.wipe) await chats.service.deleteScope(scope);
-        return { outcome: 'applied', removedChatIds: [] } as never;
+        return standIn<never>({ outcome: 'applied', removedChatIds: [] });
       }
       throw new Error(`Unscripted daemon call ${name}`);
     },
   });
   jest.spyOn(ScopeRoutes, 'createChatScopeRoute').mockReturnValue(pinned);
-  if (daemonRoute) {
-    jest.spyOn(ChatState, 'getChatStateService').mockImplementation(() => {
-      throw new Error('Main cannot open chat state');
-    });
-  } else {
-    const service = chats.service;
-    const lifecycle = service.runWithScopeDeletionLifecycle.bind(service);
-    const deletion = service.runWithScopeDeletion.bind(service);
-    jest
-      .spyOn(service, 'runWithScopeDeletionLifecycle')
-      .mockImplementation(async (key, run) => {
-        record('local.lifecycle{');
-        try {
-          return await lifecycle(key, run);
-        } finally {
-          record('local.lifecycle}');
-        }
-      });
-    jest
-      .spyOn(service, 'runWithScopeDeletion')
-      .mockImplementation(async (key, run) => {
-        record('local.scopeDeletion{');
-        try {
-          return await deletion(key, run);
-        } finally {
-          record('local.scopeDeletion}');
-        }
-      });
-    jest.spyOn(ChatState, 'getChatStateService').mockReturnValue(service);
-  }
-  jest.spyOn(AgentSecrets, 'revokeScopeChatSecrets').mockImplementation(() => {
-    record('secrets.revoke');
-    return Promise.resolve();
+  jest.spyOn(ChatState, 'getChatStateService').mockImplementation(() => {
+    if (daemonRoute) throw new Error('Main cannot open chat state');
+    return chats.service;
   });
+  jest
+    .spyOn(AgentSecrets, 'revokeScopeChatSecrets')
+    .mockImplementation((): Promise<void> => {
+      record('secrets.revoke');
+      return Promise.resolve();
+    });
 
-  // The layout-mode hold, the data hold and the telemetry drain.
   const modes = LayoutModes.panelLayoutModePersistenceStore;
   const suspend = modes.suspendForCleanup.bind(modes);
   jest
     .spyOn(modes, 'suspendForCleanup')
     .mockImplementation(async (projectId, worktreeId) => {
-      record('mode.suspend');
       const hold = await suspend(projectId, worktreeId);
       return {
         commitDiscard: async (): Promise<void> => {
           record('mode.discard');
           await hold.commitDiscard();
         },
-        release: (): void => {
-          record('mode.release');
-          hold.release();
-        },
+        release: (): void => hold.release(),
       };
     });
   const holdData = DataPurgeQueue.holdWorktreeDataForCleanup;
   jest
     .spyOn(DataPurgeQueue, 'holdWorktreeDataForCleanup')
-    .mockImplementation(async (projectId, worktreeId) => {
+    .mockImplementation((projectId, worktreeId) => {
       record('data.hold');
-      const release = await holdData(projectId, worktreeId);
-      return (): void => {
-        record('data.release');
-        release();
-      };
+      return holdData(projectId, worktreeId);
     });
   jest
     .spyOn(TelemetrySync.getTelemetrySyncService(), 'drainWorktreeForDeletion')
-    .mockImplementation(() => {
-      record('telemetry.drain');
-      return Promise.resolve();
-    });
+    .mockResolvedValue(undefined);
 
-  // Retention and the real capture.
   jest
     .spyOn(ArchiveRetention, 'resolveContainerRetentionDays')
-    .mockImplementation(() => {
-      record('retention.read');
-      return faults.retention
-        ? Promise.reject(faults.retention)
-        : Promise.resolve(7);
-    });
+    .mockImplementation(() =>
+      faults.retention ? Promise.reject(faults.retention) : Promise.resolve(7),
+    );
   const capture = ArchiveCapture.captureWorkEntryArchivedContainer;
   jest
     .spyOn(ArchiveCapture, 'captureWorkEntryArchivedContainer')
     .mockImplementation(async (input) => {
-      record(
-        `capture(retention=${String(input.retentionDays)},lock=${String(input.lockAfterArchive === true)},routed=${String(input.captureChats !== undefined)})`,
-      );
       await capture(input);
       record('capture.committed');
     });
@@ -397,34 +328,19 @@ export async function traceWorkEntryRemoval(options: {
     }),
   );
 
-  // The stand-in cleanup records every option it is passed and keeps the two
-  // effects `disk()` reads: the chat state task (skipped once the archive
-  // wiped the chats) and the entry's data directory.
   jest
     .spyOn(WorktreeDataCleanup, 'cleanupPersistedWorktreeData')
     .mockImplementation(async (projectId, worktreeId, cleanup) => {
-      record(
-        `cleanup(${Object.entries(cleanup ?? {})
-          .map(([key, value]) => `${key}=${String(value)}`)
-          .sort()
-          .join(',')})`,
-      );
       if (faults.cleanupOnce) {
         const error = faults.cleanupOnce;
         faults.cleanupOnce = undefined;
         throw error;
       }
-      if (!cleanup?.archivedChatsWiped) {
-        recording = false;
-        try {
-          await ChatState.getChatStateService().deleteScope({
-            projectId,
-            worktreeId,
-          });
-        } finally {
-          recording = true;
-        }
-      }
+      if (!cleanup?.archivedChatsWiped)
+        await ChatState.getChatStateService().deleteScope({
+          projectId,
+          worktreeId,
+        });
       await rm(getWorktreeDataDir(projectId, worktreeId), {
         recursive: true,
         force: true,
@@ -439,33 +355,25 @@ export async function traceWorkEntryRemoval(options: {
       return removeRow(projectId, id);
     });
 
-  // Past the commit point.
   jest
     .spyOn(LedgerLifecycle, 'notifyLedgerContainerArchived')
-    .mockImplementation((_incarnation, { retained }) => {
-      record(`ledger(retained=${String(retained)})`);
-    });
-  jest.spyOn(LiveShare, 'endLiveShareOfRemovedEntry').mockImplementation(() => {
-    record('liveShare.end');
-  });
-  jest.spyOn(Watchers, 'getAppAdvisorWatcherService').mockReturnValue({
-    cancelLocalScope: () => {
-      record('watcher.cancel');
-      return Promise.resolve();
-    },
-    commitLocalScopeCancellation: () => {
-      record('watcher.commit');
-      return faults.watcherCommit
-        ? Promise.reject(faults.watcherCommit)
-        : Promise.resolve();
-    },
-    releaseLocalScopeFence: () => {
-      record('watcher.release');
-      return Promise.resolve();
-    },
-  } as unknown as ReturnType<typeof Watchers.getAppAdvisorWatcherService>);
-  // The caller mocks the signal with a factory, and a namespace import of a
-  // factory mock is a per-file copy: spy on the module its importers share.
+    .mockImplementation(() => undefined);
+  jest
+    .spyOn(LiveShare, 'endLiveShareOfRemovedEntry')
+    .mockImplementation(() => undefined);
+  jest.spyOn(Watchers, 'getAppAdvisorWatcherService').mockReturnValue(
+    standIn<ReturnType<typeof Watchers.getAppAdvisorWatcherService>>({
+      cancelLocalScope: () => Promise.resolve(),
+      commitLocalScopeCancellation: (): Promise<void> =>
+        faults.watcherCommit
+          ? Promise.reject(faults.watcherCommit)
+          : Promise.resolve(),
+      releaseLocalScopeFence: () =>
+        faults.watcherRelease
+          ? Promise.reject(faults.watcherRelease)
+          : Promise.resolve(),
+    }),
+  );
   jest
     .spyOn(
       jest.requireMock<typeof StructureSignal>(
@@ -473,14 +381,10 @@ export async function traceWorkEntryRemoval(options: {
       ),
       'scheduleDesktopStructureChanged',
     )
-    .mockImplementation((source) => {
-      record(`structure(${source})`);
-    });
+    .mockImplementation(() => undefined);
   jest
     .spyOn(StandaloneChats, 'emitStandaloneChatRemovals')
-    .mockImplementation(() => {
-      record('standalone.emit');
-    });
+    .mockImplementation(() => undefined);
   jest
     .spyOn(ArchivedContainers, 'broadcastArchivedContainersChanged')
     .mockImplementation(() => {
@@ -490,7 +394,6 @@ export async function traceWorkEntryRemoval(options: {
   return {
     effects,
     faults,
-    record,
     async outcome(run): Promise<RemovalOutcome> {
       try {
         return { result: await run() };
@@ -505,8 +408,8 @@ export async function traceWorkEntryRemoval(options: {
           await readFile(join(workspace.root, 'work-entries.json'), 'utf8'),
         ) as { entries: { id: string }[] };
         rows = file.entries.map((row) => row.id);
-      } catch {
-        rows = 'missing';
+      } catch (error) {
+        if (Reflect.get(Object(error), 'code') !== 'ENOENT') throw error;
       }
       let archive: RemovalDisk['archive'] = 'none';
       try {
@@ -528,18 +431,49 @@ export async function traceWorkEntryRemoval(options: {
           chatCount: manifest.chatCount,
           archivedChatCount: manifest.archivedChatCount,
         };
-      } catch {
-        archive = 'none';
+      } catch (error) {
+        if (Reflect.get(Object(error), 'code') !== 'ENOENT') throw error;
       }
       const entryData = await stat(
         join(getWorktreeDataDir(workspace.id, entryId), 'marker'),
       ).then(
         () => true,
-        () => false,
+        (error: unknown): false => {
+          if (Reflect.get(Object(error), 'code') !== 'ENOENT') throw error;
+          return false;
+        },
       );
       const liveChats = !(await chats.repository.scopeStorageMissing(scope));
       return { rows, archive, entryData, liveChats };
     },
-    dispose: () => chats.dispose(),
+    async addChat(id, text): Promise<void> {
+      const createdAt = '2026-11-20T10:00:00.000Z';
+      const blocks = [{ type: 'text' as const, text }];
+      const message = { id: `${id}-1`, role: 'user' as const, blocks };
+      const timestamp = Date.parse(createdAt);
+      await chats.repository.transact(
+        scope,
+        [
+          {
+            type: 'tab.created',
+            tab: {
+              id,
+              title: id,
+              createdAt,
+              messages: [{ ...message, timestamp }],
+            },
+          },
+        ],
+        { source: 'renderer-command', mutationId: `add-${id}` },
+      );
+    },
+    async dispose(): Promise<void> {
+      try {
+        await chats.dispose();
+      } finally {
+        if (!daemonRoute)
+          legacyW5StorageControls().setAgentHostInProcessForTest(false);
+      }
+    },
   };
 }

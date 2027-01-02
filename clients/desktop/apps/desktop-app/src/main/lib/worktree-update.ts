@@ -36,7 +36,6 @@ import {
   WorktreeRegistryUnreadableError,
 } from './workspace-persistence';
 
-// The update policy lives in core-runtime (CAN-4097); its callers import it here.
 export {
   WorktreeUpdateRefusedError,
   type WorktreeBranchGroupingOverride,
@@ -44,37 +43,19 @@ export {
   type WorktreeUpdateRefusal,
 } from '@canopy/core-runtime/node/worktree/update-policy';
 
-/**
- * The closed request of the in-process `core.worktree.update` boundary: any
- * other key, top-level or in `patch`, is refused `invalid-patch` before its
- * idempotency key is looked up (CAN-5526). `expectedCreatedAt` and
- * `worktreeOrder` are `core.worktree.update`'s schema revision 2 fields
- * (CAN-9912): the daemon decides them with the patch when it advertises it.
- */
 export interface WorktreeUpdateRequest extends W5BoundaryOptions {
   workspaceId: string;
   worktreeId: string;
-  /** `projects_save` may edit only the incarnation it was shown. */
   expectedCreatedAt?: string;
   patch: WorktreeMetadataPatch;
-  /**
-   * Branch grouping's full manual order, applied in the same write as its
-   * override, last writer wins. Ids that are not in the list are ignored.
-   */
   worktreeOrder?: readonly string[];
 }
 
 export interface WorktreeUpdateOutcome {
-  /** The persisted row after the update. */
   worktree: WorktreeData;
-  /**
-   * False when the patch matched the stored row's fields. A `worktreeOrder`
-   * can still have moved it.
-   */
   changed: boolean;
 }
 
-/** The durable W5 projection of a live row. */
 export function w5WorktreeOutcomeFromRow(row: WorktreeData): W5WorktreeOutcome {
   return {
     id: row.uuid,
@@ -104,7 +85,6 @@ export function w5WorktreeOutcomeFromRow(row: WorktreeData): W5WorktreeOutcome {
   };
 }
 
-/** Projects a stored W5 row outcome into the current desktop row shape. */
 export function worktreeDataFromW5Outcome(
   workspaceId: string,
   outcome: W5WorktreeOutcome,
@@ -118,7 +98,6 @@ export function worktreeDataFromW5Outcome(
       ...(storageKey === undefined ? {} : { storageKey }),
     };
   }
-  // A listed row keeps its own UUID, which a restore may have carried over.
   const listed = worktreeIdForSavedReference(workspaceId, id);
   const identity = readWorktreeRowIdentity(workspaceId, 1, {
     id,
@@ -132,11 +111,6 @@ export function worktreeDataFromW5Outcome(
   return { ...rest, ...identity };
 }
 
-/**
- * The row a metadata command returns. An unkeyed call returns the live row it
- * wrote, as before UUID IDs; a keyed one returns its saved outcome's row, the
- * same on a replay.
- */
 export function returnedWorktreeRow(
   workspaceId: string,
   saved: W5WorktreeOutcome,
@@ -148,11 +122,6 @@ export function returnedWorktreeRow(
     : worktreeDataFromW5Outcome(workspaceId, saved);
 }
 
-/**
- * The closed move request of `core.worktree.reorder`; its wire spec mirrors
- * it at registration. Group membership is desktop-only (A22(a)): a membership
- * field is an unknown key, refused before any key lookup or read.
- */
 export const worktreeMoveRequestSchema = z.strictObject({
   workspaceId: z.string(),
   activeWorktreeId: z.string(),
@@ -163,12 +132,10 @@ export const worktreeMoveRequestSchema = z.strictObject({
 
 export type WorktreeMoveRequest = z.infer<typeof worktreeMoveRequestSchema>;
 
-// `satisfies` keeps both key sets equal to their interfaces.
 const worktreeUpdateRequestSchema = z.strictObject({
   workspaceId: z.string(),
   worktreeId: z.string(),
   expectedCreatedAt: z.string().optional(),
-  // Closed and checked field by field in `admitWorktreeMetadataPatch`.
   patch: z.unknown(),
   worktreeOrder: z.array(z.string()).optional(),
   expectedRevision: z.number().optional(),
@@ -178,16 +145,10 @@ const worktreeUpdateRequestSchema = z.strictObject({
 const isWorktreeUpdateRefusal = (error: unknown): boolean =>
   error instanceof WorktreeUpdateRefusedError;
 
-/**
- * Both boundaries' in-process receipts name `desktop-host:worktree-metadata`;
- * a wire call's name its principal (`worktreeMetadataRunner`). A refused
- * attempt wrote no sidecar (P14), so each call is a decision-only unit.
- */
 const runWorktreeMetadataCommand = withW5DecisionOnlyRetry(
   createW5SingleDecisionOperation<'worktree-metadata'>(isWorktreeUpdateRefusal),
 );
 
-/** The runner for one call: a wire call's receipts name its principal. */
 function worktreeMetadataRunner(
   wire: W5WireDecisionCall<never> | undefined,
 ): typeof runWorktreeMetadataCommand {
@@ -212,17 +173,6 @@ function admitScope(workspaceId: string): void {
   }
 }
 
-/**
- * The typed in-process worktree update boundary (CAN-3810). The renderer's
- * label, hidden, pinned and branch-grouping changes go through it, so the
- * patch semantics of `core.worktree.update` live in one place. Admission
- * (ids, the read-only shared-container scope, the closed request and patch)
- * runs before the worktree list is read; the patch is applied under the
- * per-workspace list lock in one commit, with optional revisions. A keyed
- * update's receipt and outcome join that commit, so a same-key retry replays
- * it (CAN-3805, CAN-4393). `wire` is the registered operation's wire call
- * (W7b-1b); compatibility callers omit it.
- */
 export async function updateWorktree(
   request: WorktreeUpdateRequest,
   wire?: W5WireDecisionCall<W5WorktreeUpdateOutcome>,
@@ -326,13 +276,6 @@ export async function updateWorktree(
   };
 }
 
-/**
- * Moves one visible row onto another's position (`core.worktree.reorder`),
- * keeping hidden rows in their slots. Refuses when either row is unknown or
- * hidden; a move onto itself writes nothing. A keyed move's receipt joins the
- * list commit, so a same-key retry never moves the row again (CAN-4393).
- * `wire` is the registered operation's wire call (W7b-1b).
- */
 export async function moveWorktree(
   request: WorktreeMoveRequest,
   wire?: W5WireDecisionCall<void>,
@@ -354,7 +297,6 @@ export async function moveWorktree(
       parameters: () => parameters,
     },
     () => Promise.resolve(),
-    // The saved outcome is `null`; it replays as `undefined`.
     (): void => undefined,
     (_admitted, options, save) => {
       async function stageWorktreeMove(): Promise<void> {
@@ -392,26 +334,16 @@ export async function moveWorktree(
   );
 }
 
-/** The worktree order part of a desktop sidebar group transaction (CAN-3818). */
 export interface WorktreeGroupMembershipReorderRequest {
   source: 'sidebar_item_groups';
   workspaceId: string;
-  /** Both membership and order are decided from the rows under the list lock. */
   decide: (rows: readonly WorktreeData[]) => Promise<{
     order: readonly string[];
     commitMembership: () => Promise<void>;
-    /** Stack children the move unstacked from their base to group them. */
     ungroupItemIds?: readonly string[];
   }>;
 }
 
-/**
- * A desktop-only, unkeyed host command, not part of `core.worktree.reorder`
- * (A22(a), CAN-4718): commits the group membership before publishing its
- * order. A failed membership reconciliation leaves the list unchanged. The
- * two files are not atomic: a later list write failure can leave the sidecar
- * advanced, the retained compatibility behavior.
- */
 export async function reorderWorktreeGroupMembership(
   request: WorktreeGroupMembershipReorderRequest,
 ): Promise<void> {
@@ -436,7 +368,6 @@ export async function reorderWorktreeGroupMembership(
             'Sidebar order contains an unknown item',
           );
         }
-        // No list change reaches storage if the sidecar cannot be reconciled.
         await commitMembership();
         const ungrouped = new Set(ungroupItemIds);
         return reorderWorktreesById(rows, order).map((row) =>

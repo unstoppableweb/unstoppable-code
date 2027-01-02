@@ -1,5 +1,3 @@
-/* Artwork pigments preserve the user-approved Figma illustrations, an intentional
- exception to DESIGN.md semantic-color and decorative-gradient rules for this picker. */
 .workspace-layout-toggle-reveal {
   display: inline-flex;
   flex: none;
@@ -21,22 +19,12 @@
   opacity: 0;
 }
 .workspace-layout-toggle-reveal[data-open='true'] {
-  /* Two shared 28px titlebar buttons, their gap, and the trailing gap. */
   width: 64px;
-  /* Not `visible`: that would show the toggles through a hidden ancestor,
-     such as the main window while Settings covers it. */
   visibility: inherit;
 }
 .workspace-layout-toggle-reveal[data-open='true']
   .workspace-layout-toggle-reveal-content {
   opacity: 1;
-}
-.workspace-layout-toggle-reveal-content[data-highlight-pressed='true']
-  button[aria-pressed='true'] {
-  /* A visible Side Panel or Bottom Drawer keeps its toggle in the hover
-     look: the titlebar buttons' muted surface and primary ink. */
-  background-color: var(--bg-muted);
-  color: var(--fg-primary);
 }
 .workspace-layout-toggle-reveal[data-open='true']:focus-within {
   overflow: visible;

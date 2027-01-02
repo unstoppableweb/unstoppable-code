@@ -31,11 +31,6 @@ import {
   type TranscriptRangePreset,
 } from './transcripts-format';
 
-/**
- * The Transcripts views' display parts, so each view and its loading
- * skeleton draw the same ones. Reads and actions stay in the views.
- */
-
 const VIEWS: ReadonlyArray<{
   readonly key: OrganizationTranscriptView;
   readonly label: string;
@@ -47,11 +42,6 @@ const VIEWS: ReadonlyArray<{
 
 const noop = (): void => undefined;
 
-/**
- * A Transcripts view under the organization page header: the Sessions /
- * Exports / Access history tabs, then the view. Without `onViewChange` the
- * tabs are an inert copy, for the view's loading skeleton.
- */
 export function TranscriptViewFrame({
   view,
   onViewChange,
@@ -92,7 +82,6 @@ export function TranscriptViewFrame({
   );
 }
 
-/** The member cell: avatar with initials, the name, and "Former member". */
 export function TranscriptMemberCell({
   member,
 }: {
@@ -119,7 +108,6 @@ export function TranscriptMemberCell({
   );
 }
 
-/** The Sessions table's columns. */
 export function transcriptSessionColumns(
   maskClassName: string,
 ): ReadonlyArray<DataTableColumn<OrgTranscriptSessionSummary>> {
@@ -190,7 +178,6 @@ export function transcriptSessionColumns(
   ];
 }
 
-/** The filter value that applies no filter. */
 export const ALL_TRANSCRIPTS = 'all';
 
 export interface TranscriptSessionFilterSelects {
@@ -200,7 +187,6 @@ export interface TranscriptSessionFilterSelects {
   readonly models: readonly SettingsSelectOption[];
 }
 
-/** The filter bar's options; before the first page only "All" for each. */
 export function transcriptSessionFilterSelects(
   filterOptions: OrgTranscriptFilterOptions | null,
 ): TranscriptSessionFilterSelects {
@@ -247,7 +233,6 @@ export interface TranscriptSessionsFilterBarProps {
   readonly onExport: () => void;
 }
 
-/** Sessions' filters (member, project, date range, model) and Export. */
 export function TranscriptSessionsFilterBar({
   selects,
   memberUserId,
@@ -319,10 +304,6 @@ export function TranscriptSessionsFilterBar({
   );
 }
 
-/**
- * The Exports table's columns without their cells, so the loading skeleton
- * draws the same heads and widths the view's table does.
- */
 export const TRANSCRIPT_EXPORT_COLUMN_HEADS = {
   export: { key: 'export', header: 'Export', overflow: 'wrap' },
   requested: { key: 'requested', header: 'Requested', showFrom: 'sm' },
@@ -338,16 +319,13 @@ export const TRANSCRIPT_EXPORT_COLUMN_HEADS = {
   Omit<DataTableColumn<OrgTranscriptExport>, 'render'>
 >;
 
-/** What follows the Exports table: its load-more sentinel and its note. */
 export function TranscriptExportsTail({
   sentinelRef,
 }: {
-  /** The load-more sentinel; the skeleton draws it without one. */
   readonly sentinelRef?: Ref<HTMLDivElement>;
 }): JSX.Element {
   return (
     <>
-      {/* Zero height, but a flex item, so the gap above the note matches. */}
       <div ref={sentinelRef} aria-hidden="true" />
       <p className="text-xs text-pretty fg-secondary">
         Any owner can download a Ready export. Only one export can run at a time
@@ -357,7 +335,6 @@ export function TranscriptExportsTail({
   );
 }
 
-/** One access history row: who did what, and when. */
 export function AccessEventRow({
   event,
 }: {

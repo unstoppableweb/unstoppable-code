@@ -1,45 +1,23 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { SettingsSaveState } from '@canopy/ui-shared/components';
 
-/** How long a settled change keeps saying "Saved" before the line rests. */
 export const AUTOSAVE_SAVED_HOLD_MS = 2400;
 
-/** Quiet time after the last edit before it is written. */
 export const AUTOSAVE_DELAY_MS = 600;
 
 export interface UseAutosaveOptions {
-  /**
-   * The unsaved draft, serialized, or null when nothing differs from what is
-   * saved. Each new value restarts the delay, so typing saves once it pauses.
-   */
   readonly pending: string | null;
-  /**
-   * False holds the save, for a draft that cannot be written yet: an invalid
-   * field, or an editor that is still busy. The draft stays pending.
-   */
   readonly enabled?: boolean;
   readonly delayMs?: number;
-  /** Writes the current draft. A rejection is reported as the error. */
   readonly save: () => Promise<void>;
 }
 
 export interface AutosaveResult {
   readonly state: SettingsSaveState;
   readonly error: string | null;
-  /**
-   * Writes a pending draft now, such as when the page closes. Resolves false
-   * when the write failed, or when a draft is pending but held (`enabled` is
-   * false), so the caller can keep the draft on screen.
-   */
   readonly flush: () => Promise<boolean>;
 }
 
-/**
- * Saves a settings draft a moment after each change, one write at a time.
- * A change made while a write is in flight is written right after it. A
- * failed write keeps the draft and reports the error; the next change tries
- * again.
- */
 export function useAutosave({
   pending,
   enabled = true,
@@ -59,9 +37,6 @@ export function useAutosave({
   const inFlightRef = useRef<Promise<boolean> | null>(null);
   const rerunRef = useRef(false);
   const mountedRef = useRef(true);
-  // The draft the last successful write stored, until the saved value
-  // reloads (pending turns null). The same draft is not written twice while
-  // that reload is on its way.
   const writtenRef = useRef<string | null>(null);
   if (pending === null) writtenRef.current = null;
 
@@ -85,8 +60,6 @@ export function useAutosave({
       rerunRef.current = true;
       return inFlightRef.current;
     }
-    // Nothing to write is a success; a held draft is not written, so it is
-    // not one.
     const writing = pendingRef.current;
     if (writing === null || writing === writtenRef.current) {
       return Promise.resolve(true);
@@ -152,8 +125,6 @@ export function useAutosave({
   }, [delayMs, enabled, pending, run]);
 
   const flush = useCallback(async (): Promise<boolean> => {
-    // A running save that fails is a failed flush, even when the failure
-    // also dropped the draft and nothing is left for `run` to write.
     if (inFlightRef.current && !(await inFlightRef.current)) return false;
     return run();
   }, [run]);
@@ -161,10 +132,6 @@ export function useAutosave({
   return { state, error, flush };
 }
 
-/**
- * Combines the save lines of a page's independent writers (the page draft,
- * a section with its own store) into the one line beside the page title.
- */
 export function combineSaveStates(
   states: readonly SettingsSaveState[],
 ): SettingsSaveState {

@@ -1,12 +1,23 @@
+import { isUtf8 } from 'node:buffer';
+import { createHash, randomUUID } from 'node:crypto';
+import { createReadStream, type Stats } from 'node:fs';
 import {
-  cp,
+  access,
+  chmod,
+  constants,
+  copyFile,
+  link,
+  lstat,
   mkdir,
+  open,
   readFile,
   readdir,
+  readlink,
   rename,
   rm,
   rmdir,
   stat,
+  unlink,
   writeFile,
 } from 'node:fs/promises';
 import {
@@ -15,7 +26,11 @@ import {
   isAbsolute as isAbsolutePath,
   join,
   relative,
+  sep,
 } from 'node:path';
+import { pipeline } from 'node:stream/promises';
+import { isDeepStrictEqual } from 'node:util';
+import { flushDirectory } from '@canopy/core-platform/directory-flush';
 import {
   getCoworkArtifactsIndexFilePath,
   getCoworkManagedSubdir,
@@ -29,7 +44,18 @@ import {
   type CoworkWorkspaceSettings,
   type StandaloneProjectFile,
 } from '@canopy/desktop-shared/types';
+import {
+  isValidId,
+  isWindowsDeviceName,
+} from '@canopy/core-runtime/node/identifiers';
 import { hasMigrationRun, markMigrationRun } from './migrations';
+import { scaffoldChatHistoryOnDaemon } from '../canopy-runtime/daemon-chat-history-route';
+import {
+  assertRealFolders,
+  moveHistoryChatToDaemon,
+  restoreRetiredHistory,
+  type LegacyHistoryFolder,
+} from './legacy-history-retirement';
 import { relocateChatPluginDir } from './daemon-chat-plugin-route';
 import {
   loadCoworkMigrationMapCache,
@@ -42,22 +68,28 @@ import {
   getChatProjectHistoryDir,
   getChatProjectsFilePath,
   getStandaloneChatDir,
-  getWorkspaceChatHistoryDir,
   getWorkspaceChatTabsFilePath,
+  getWorkspaceDir,
   getWorkspaceHomeDir,
+  getWorkspacesRootDir,
 } from './paths';
 import { recordMigratedCoworkWorkspace } from './cowork-workspace-records';
 import { readStandaloneProjectFile } from './standalone-project-state';
 import { ensureAgentsMdSymlink } from './instruction-files';
+import { logMainProcessWarn } from './main-process-logging';
 import { isErrnoException, isRecord } from './type-guards';
+import {
+  hasV2ChatStorage,
+  noteCoworkTabsPayload,
+  noteLateCoworkTabs,
+  setAwaitedCoworkTabs,
+  wereCoworkTabsConverted,
+} from './cowork-late-tabs';
 
 export const COWORK_WORKSPACES_MIGRATION_KEY = 'cowork_workspaces';
 const COWORK_DEFAULT_WORKSPACE_ID = DEFAULT_COWORK_WORKSPACE_ID;
 
-// ---------------------------------------------------------------------------
-// Generic fs helpers (EXDEV-safe move + non-destructive merge), mirroring
-// app-managed-workspaces.ts.
-// ---------------------------------------------------------------------------
+class LegacyProjectRefusedError extends Error {}
 
 async function pathExists(path: string): Promise<boolean> {
   try {
@@ -71,40 +103,201 @@ async function pathExists(path: string): Promise<boolean> {
   }
 }
 
-async function movePath(source: string, destination: string): Promise<void> {
-  await mkdir(dirname(destination), { recursive: true });
+async function lstatIfPresent(path: string): Promise<Stats | null> {
   try {
-    await rename(source, destination);
+    return await lstat(path);
   } catch (error) {
-    if (!isErrnoException(error) || error.code !== 'EXDEV') {
-      throw error;
-    }
-    await cp(source, destination, { recursive: true, force: false });
-    await rm(source, { recursive: true, force: true });
+    if (isErrnoException(error) && error.code === 'ENOENT') return null;
+    throw error;
   }
 }
 
-/**
- * Writes `content` to `filePath` atomically: the payload lands fully-formed
- * in a temp file in the SAME directory as `filePath` (so the later `rename`
- * stays on one filesystem and is therefore atomic), then that temp file is
- * renamed over the final path. A process crash/interrupt can only ever leave
- * either the untouched original `filePath` or a stray, harmless temp file
- * behind — it can never leave a truncated/partial file at `filePath` itself.
- * Callers that gate a source deletion on the destination's existence can
- * therefore trust that an existing destination is complete.
- */
+async function ensureRealFolder(path: string, mode?: number): Promise<void> {
+  const root = getWorkspacesRootDir();
+  const below = relativeInside(root, path);
+  if (below === null) throw new Error('Not a folder of a workspace');
+  const levels = below === '' ? [] : below.split(sep);
+  for (let depth = 0; depth <= levels.length; depth += 1) {
+    const folder = join(root, ...levels.slice(0, depth));
+    if ((await lstatIfPresent(folder)) === null) {
+      const options = depth === levels.length && mode ? { mode } : {};
+      await mkdir(folder, { ...options, recursive: depth === 0 }).catch(
+        (error: unknown) => {
+          if (!isErrnoException(error) || error.code !== 'EEXIST') throw error;
+        },
+      );
+    }
+    if (!(await lstat(folder)).isDirectory())
+      throw new LegacyProjectRefusedError(
+        'A folder in the workspace is a link or no folder.',
+      );
+  }
+}
+
+async function contentHash(path: string): Promise<string> {
+  const hash = createHash('sha256');
+  await pipeline(createReadStream(path), hash);
+  return hash.digest('hex');
+}
+
+async function isSameFile(left: string, right: string): Promise<boolean> {
+  const a = await lstat(left, { bigint: true });
+  const b = await lstat(right, { bigint: true });
+  if (!a.isFile() || !b.isFile()) return false;
+  if (a.dev === b.dev && a.ino === b.ino) return true;
+  return (
+    a.size === b.size &&
+    (await contentHash(left)) === (await contentHash(right))
+  );
+}
+
+async function publishFile(
+  temp: string,
+  destination: string,
+): Promise<boolean> {
+  try {
+    await link(temp, destination);
+  } catch (error) {
+    if (isErrnoException(error) && error.code === 'EEXIST') return false;
+    if ((await lstatIfPresent(destination)) !== null) return false;
+    await rename(temp, destination);
+  }
+  await flushDirectory(dirname(destination));
+  return true;
+}
+
+async function withTempFile<T>(
+  destination: string,
+  run: (temp: string) => Promise<T>,
+): Promise<T> {
+  const temp = join(dirname(destination), `.${randomUUID()}.migrate-tmp`);
+  try {
+    return await run(temp);
+  } finally {
+    await rm(temp, { force: true });
+  }
+}
+
+async function flushFile(path: string): Promise<void> {
+  const file = await open(path, 'r+').catch(() => open(path, 'r'));
+  try {
+    await file.sync();
+  } finally {
+    await file.close();
+  }
+}
+
+async function placeFile(
+  source: string,
+  destination: string,
+): Promise<boolean> {
+  try {
+    await link(source, destination);
+    return true;
+  } catch (error) {
+    if (isErrnoException(error) && error.code === 'EEXIST') return false;
+  }
+  return withTempFile(destination, async (temp) => {
+    await copyFile(source, temp, constants.COPYFILE_EXCL);
+    await flushFile(temp);
+    return publishFile(temp, destination);
+  });
+}
+
+async function moveEntry(source: string, destination: string): Promise<number> {
+  const info = await lstatIfPresent(source);
+  if (info === null) return 0;
+  await ensureRealFolder(dirname(destination));
+  const there = await lstatIfPresent(destination);
+  if (info.isSymbolicLink()) {
+    const target = await readlink(source);
+    if (
+      there !== null ||
+      !isAbsolutePath(target) ||
+      relativeInside(getStandaloneChatDir(), target) !== null
+    )
+      return 1;
+    try {
+      await rename(source, destination);
+    } catch (error) {
+      if (!isErrnoException(error) || error.code !== 'EXDEV') throw error;
+      return 1;
+    }
+    return 0;
+  }
+  if (info.isDirectory()) {
+    if (there === null) {
+      try {
+        await rename(source, destination);
+        return 0;
+      } catch (error) {
+        if (!isErrnoException(error) || error.code !== 'EXDEV') throw error;
+      }
+      await ensureRealFolder(destination, (info.mode & 0o777) | 0o700);
+    } else if (!there.isDirectory()) return 1;
+    const left = await moveFolderEntries(source, destination);
+    await removeIfEmpty(source);
+    return left;
+  }
+  if (!info.isFile()) return 1;
+  if (there === null) await placeFile(source, destination);
+  if (!(await isSameFile(source, destination))) return 1;
+  await unlink(source);
+  return 0;
+}
+
+async function moveFolderEntries(
+  sourceDir: string,
+  destinationDir: string,
+  except: readonly string[] = [],
+): Promise<number> {
+  if (!(await lstat(sourceDir)).isDirectory()) return 1;
+  let left = 0;
+  for (const name of await readdir(sourceDir))
+    if (!except.includes(name))
+      left += await moveEntry(
+        join(sourceDir, name),
+        join(destinationDir, name),
+      );
+  return left;
+}
+
 async function writeFileAtomic(
   filePath: string,
   content: string,
+  expected?: string | null,
 ): Promise<void> {
-  await mkdir(dirname(filePath), { recursive: true });
-  const tempPath = `${filePath}.migrate-tmp`;
-  await writeFile(tempPath, content, 'utf8');
+  const tempPath = `${filePath}.${randomUUID()}.migrate-tmp`;
+  await writeFile(tempPath, content, {
+    encoding: 'utf8',
+    flag: 'wx',
+    mode: 0o600,
+  });
+  if (expected !== undefined && (await readIfPresent(filePath)) !== expected) {
+    await rm(tempPath, { force: true });
+    throw new Error('A legacy file changed while it was rewritten');
+  }
+  await flushFile(tempPath);
   await rename(tempPath, filePath);
+  await flushDirectory(dirname(filePath));
+}
+
+async function readIfPresent(path: string): Promise<string | null> {
+  try {
+    return await readFile(path, 'utf8');
+  } catch (error) {
+    if (isErrnoException(error) && error.code === 'ENOENT') return null;
+    throw error;
+  }
+}
+
+async function readExactText(path: string): Promise<string | null> {
+  const bytes = await readFile(path);
+  return isUtf8(bytes) ? bytes.toString('utf8') : null;
 }
 
 async function removeIfEmpty(path: string): Promise<void> {
+  if ((await lstatIfPresent(path))?.isDirectory() !== true) return;
   try {
     await rmdir(path);
   } catch (error) {
@@ -115,45 +308,17 @@ async function removeIfEmpty(path: string): Promise<void> {
   }
 }
 
-async function mergeMissingEntries(
-  sourceDir: string,
-  destinationDir: string,
-): Promise<void> {
-  await mkdir(destinationDir, { recursive: true });
-  const entries = await readdir(sourceDir, { withFileTypes: true });
-  for (const entry of entries) {
-    const source = join(sourceDir, entry.name);
-    const destination = join(destinationDir, entry.name);
-    if (!(await pathExists(destination))) {
-      await movePath(source, destination);
-      continue;
-    }
-    if (entry.isDirectory()) {
-      const destinationStat = await stat(destination);
-      if (destinationStat.isDirectory()) {
-        await mergeMissingEntries(source, destination);
-        await removeIfEmpty(source);
-      }
-    }
-  }
-  await removeIfEmpty(sourceDir);
-}
-
 async function listDirectoryNames(dir: string): Promise<string[]> {
   try {
     const entries = await readdir(dir, { withFileTypes: true });
     return entries
       .filter((entry) => entry.isDirectory())
       .map((entry) => entry.name);
-  } catch {
-    return [];
+  } catch (error) {
+    if (isErrnoException(error) && error.code === 'ENOENT') return [];
+    throw error;
   }
 }
-
-// ---------------------------------------------------------------------------
-// Path rewriting for persisted absolute paths that pointed inside the old
-// project directory.
-// ---------------------------------------------------------------------------
 
 function relativeInside(parent: string, child: string): string | null {
   const rel = relative(parent, child);
@@ -166,11 +331,6 @@ function relativeInside(parent: string, child: string): string | null {
   return rel;
 }
 
-/**
- * Rewrites an absolute path that pointed inside the legacy chat-project
- * directory to its new home-relative location. Non-absolute paths and paths
- * outside the legacy project dir are returned unchanged.
- */
 function rewriteLegacyProjectPath(
   path: string,
   legacyProjectDir: string,
@@ -209,19 +369,6 @@ function rewriteLegacyProjectPath(
   return path;
 }
 
-// ---------------------------------------------------------------------------
-// Generic JSON-record path rewriting for persisted chat data. Operates on
-// plain `Record<string, unknown>` shapes (rather than the strong
-// `PersistedChatTab`/`PersistedChatMessage` types) so unknown/extra fields are
-// preserved untouched via spread, without needing unsafe casts.
-// ---------------------------------------------------------------------------
-
-/**
- * `Array.isArray` narrows an `unknown` value to `any[]`, which then leaks
- * `any` through every `.map()` callback below. Routing through an explicit
- * type predicate narrows to `unknown[]` instead, so downstream `typeof`/
- * `isRecord` checks stay fully typed.
- */
 function isUnknownArray(value: unknown): value is unknown[] {
   return Array.isArray(value);
 }
@@ -281,10 +428,6 @@ function rewriteChatTabsFileRecord(
   };
 }
 
-function getTabId(tab: unknown): string | null {
-  return isRecord(tab) && typeof tab.id === 'string' ? tab.id : null;
-}
-
 function isChatTabsFileRecord(
   value: unknown,
 ): value is Record<string, unknown> {
@@ -296,114 +439,81 @@ function isChatTabsFileRecord(
   );
 }
 
-function getPendingQuestionRequestId(question: unknown): string | null {
-  return isRecord(question) && typeof question.requestId === 'string'
-    ? question.requestId
-    : null;
+const FILE_CHOICES: ReadonlySet<string> = new Set([
+  'version',
+  'revision',
+  'activeTabId',
+  'lastActiveEditableChatId',
+  'lastActiveChatProvider',
+]);
+
+function idOf(value: unknown, key: string): string | null {
+  const id = isRecord(value) ? value[key] : undefined;
+  return typeof id === 'string' ? id : null;
 }
 
-function getPendingQuestionChatId(question: unknown): string | null {
-  return isRecord(question) && typeof question.chatId === 'string'
-    ? question.chatId
-    : null;
+function holdsAll(held: unknown, items: unknown): boolean {
+  if (!isUnknownArray(held) || !isUnknownArray(items))
+    return isDeepStrictEqual(held, items);
+  const byId = new Map(held.map((item) => [idOf(item, 'id'), item]));
+  return items.every((item) => {
+    const id = idOf(item, 'id');
+    return id === null
+      ? held.some((other) => isDeepStrictEqual(other, item))
+      : isDeepStrictEqual(byId.get(id), item);
+  });
 }
 
-function mergePendingQuestions(
+function holdsTab(holder: unknown, tab: unknown): boolean {
+  if (!isRecord(holder) || !isRecord(tab))
+    return isDeepStrictEqual(holder, tab);
+  return Object.entries(tab).every(([field, value]) =>
+    field === 'messages'
+      ? holdsAll(holder.messages, value)
+      : isDeepStrictEqual(holder[field], value),
+  );
+}
+
+function mergeById(
   destination: unknown,
   source: unknown,
-  chatIds: ReadonlySet<string>,
-): unknown[] {
-  const merged: unknown[] = [];
-  const seen = new Set<string>();
-
-  for (const question of [
-    ...(isUnknownArray(destination) ? destination : []),
-    ...(isUnknownArray(source) ? source : []),
-  ]) {
-    const requestId = getPendingQuestionRequestId(question);
-    const chatId = getPendingQuestionChatId(question);
-    if (requestId === null || chatId === null) {
-      continue;
-    }
-    if (seen.has(requestId) || !chatIds.has(chatId)) {
-      continue;
-    }
-    seen.add(requestId);
-    merged.push(question);
+  key: string,
+  holds: (holder: unknown, item: unknown) => boolean,
+): unknown[] | null {
+  const merged = isUnknownArray(destination) ? [...destination] : [];
+  for (const item of isUnknownArray(source) ? source : []) {
+    const id = idOf(item, key);
+    const same = merged.filter((other) =>
+      id === null ? isDeepStrictEqual(other, item) : idOf(other, key) === id,
+    );
+    if (same.length === 0) merged.push(item);
+    else if (!same.some((other) => holds(other, item))) return null;
   }
-
   return merged;
 }
 
-/**
- * Union two `ChatTabsFile` records by tab id. Destination tabs win on an id
- * collision and keep their order; legacy source tabs not already present are
- * appended after them. The destination's `activeTabId` is preserved (it
- * reflects the live session that already wrote `home.json`), falling back to
- * the source's only when the destination has none.
- *
- * File-level pending ask-user prompts are merged in the same destination-first
- * order, deduped by request id, and filtered to prompts whose chat tab still
- * exists after the tab merge.
- *
- * This exists so {@link moveChatTabs} can safely reconcile a legacy
- * `chat-tabs.json` with a `home.json` that a different code path already
- * created (most notably the always-present default cowork workspace, whose
- * `home.json` is written by ordinary chat provisioning independent of this
- * migration). Merging — rather than skipping and deleting the source — is what
- * prevents a pre-existing/starter `home.json` from silently discarding a
- * legacy project's live conversations.
- */
 function mergeChatTabsRecords(
   destination: Record<string, unknown>,
   source: Record<string, unknown>,
-): Record<string, unknown> {
-  const destinationTabs = isUnknownArray(destination.tabs)
-    ? destination.tabs
-    : [];
-  const sourceTabs = isUnknownArray(source.tabs) ? source.tabs : [];
-
-  const seen = new Set<string>();
-  for (const tab of destinationTabs) {
-    const id = getTabId(tab);
-    if (id !== null) {
-      seen.add(id);
-    }
-  }
-
-  const mergedTabs = [...destinationTabs];
-  for (const tab of sourceTabs) {
-    const id = getTabId(tab);
-    if (id !== null && seen.has(id)) {
-      continue;
-    }
-    if (id !== null) {
-      seen.add(id);
-    }
-    mergedTabs.push(tab);
-  }
-
-  const activeTabId =
-    typeof destination.activeTabId === 'string'
-      ? destination.activeTabId
-      : source.activeTabId;
-  const pendingQuestions = mergePendingQuestions(
+): Record<string, unknown> | null {
+  const tabs = mergeById(destination.tabs, source.tabs, 'id', holdsTab);
+  const questions = mergeById(
     destination.pendingQuestions,
     source.pendingQuestions,
-    seen,
+    'requestId',
+    isDeepStrictEqual,
   );
-  const merged: Record<string, unknown> = {
-    ...destination,
-    tabs: mergedTabs,
-    ...(activeTabId !== undefined ? { activeTabId } : {}),
-  };
-  if (pendingQuestions.length > 0) {
-    merged.pendingQuestions = pendingQuestions;
-  } else {
-    delete merged.pendingQuestions;
-  }
-
-  return merged;
+  if (tabs === null || questions === null) return null;
+  const merged: Record<string, unknown> = { ...source, ...destination, tabs };
+  if (questions.length > 0) merged.pendingQuestions = questions;
+  const kept = Object.entries(source).every(
+    ([field, value]) =>
+      field === 'tabs' ||
+      field === 'pendingQuestions' ||
+      FILE_CHOICES.has(field) ||
+      isDeepStrictEqual(merged[field], value),
+  );
+  return kept ? merged : null;
 }
 
 function rewritePinnedContextArray(
@@ -442,54 +552,34 @@ function rewriteConversationRecord(
   };
 }
 
-/**
- * Rewrites a JSON file in place. The read/parse and the write are handled
- * separately and deliberately conservatively:
- *  - A missing file (`ENOENT`) is the expected "nothing to rewrite" case and
- *    is skipped silently.
- *  - A file that exists but fails to parse is NOT treated the same as a
- *    missing file: it means the data predates this migration in a broken
- *    state (this function's own writes are atomic via `writeFileAtomic` and
- *    can never produce a truncated file here). Rather than risk destroying
- *    user data by writing over it with a best-effort partial rewrite, the
- *    file is left completely untouched and the caller is allowed to proceed
- *    (e.g. move the containing directory as-is) instead of throwing the
- *    whole migration out.
- *  - The write itself goes through {@link writeFileAtomic} so an interrupted
- *    process can never leave a half-written file at `filePath`.
- */
 async function rewriteJsonFileInPlace(
   filePath: string,
   transform: (record: Record<string, unknown>) => Record<string, unknown>,
+  shared = false,
 ): Promise<void> {
-  let raw: string;
+  let raw: string | null;
   try {
-    raw = await readFile(filePath, 'utf8');
+    raw = await readExactText(filePath);
   } catch (error) {
     if (isErrnoException(error) && error.code === 'ENOENT') {
       return;
     }
-    // Some other read failure (e.g. a permission error). Leave whatever is
-    // on disk untouched rather than throwing the whole migration out.
     return;
   }
+  if (raw === null) return;
   let parsed: unknown;
   try {
     parsed = JSON.parse(raw);
   } catch {
-    // Existing-but-corrupt file: leave it untouched (see doc comment above).
     return;
   }
   if (!isRecord(parsed)) {
     return;
   }
-  const rewritten = transform(parsed);
-  await writeFileAtomic(filePath, `${JSON.stringify(rewritten, null, 2)}\n`);
+  const rewritten = `${JSON.stringify(transform(parsed), null, 2)}\n`;
+  if (rewritten === raw) return;
+  await writeFileAtomic(filePath, rewritten, shared ? raw : undefined);
 }
-
-// ---------------------------------------------------------------------------
-// Legacy chat-project enumeration
-// ---------------------------------------------------------------------------
 
 async function readLegacyProjectsIndexEntries(): Promise<
   Array<{ id: string; name: string }>
@@ -523,19 +613,22 @@ async function readLegacyProjectsIndexEntries(): Promise<
 async function listOrderedLegacyProjectIds(): Promise<{
   legacyIds: string[];
   fallbackNameById: Map<string, string>;
+  complete: boolean;
 }> {
   const fallbackNameById = new Map<string, string>();
   for (const entry of await readLegacyProjectsIndexEntries()) {
     fallbackNameById.set(entry.id, entry.name);
   }
 
-  const defaultExists = await pathExists(
-    getChatProjectDir(DEFAULT_CHAT_PROJECT_ID),
-  );
+  const defaultExists =
+    (await lstatIfPresent(getChatProjectDir(DEFAULT_CHAT_PROJECT_ID))) !== null;
 
-  const dirIds = new Set(
-    await listDirectoryNames(join(getStandaloneChatDir(), 'projects')),
-  );
+  const projects = join(getStandaloneChatDir(), 'projects');
+  const names = await listDirectoryNames(projects).catch(() => null);
+  const reachable =
+    (await pathExists(getStandaloneChatDir())) &&
+    ((await lstatIfPresent(projects)) === null || (await pathExists(projects)));
+  const dirIds = new Set(names);
   for (const id of Array.from(fallbackNameById.keys())) {
     if (id !== DEFAULT_CHAT_PROJECT_ID) {
       dirIds.add(id);
@@ -551,12 +644,9 @@ async function listOrderedLegacyProjectIds(): Promise<{
       ? [DEFAULT_CHAT_PROJECT_ID, ...otherIds]
       : otherIds,
     fallbackNameById,
+    complete: names !== null && reachable,
   };
 }
-
-// ---------------------------------------------------------------------------
-// Workspace id allocation
-// ---------------------------------------------------------------------------
 
 function candidateWorkspaceId(legacyId: string): string {
   return legacyId === DEFAULT_CHAT_PROJECT_ID
@@ -564,27 +654,16 @@ function candidateWorkspaceId(legacyId: string): string {
     : legacyId;
 }
 
-// ---------------------------------------------------------------------------
-// Cowork settings construction
-// ---------------------------------------------------------------------------
-
 function buildCoworkSettings(
   projectFile: StandaloneProjectFile | null,
   legacyProjectId: string,
 ): CoworkWorkspaceSettings | undefined {
-  // Migrated workspaces carry legacy chat-history snapshots and per-chat
-  // archives. Seed `null` (not an explicit day count) so the container layer
-  // still gets the default-on resolution while `applyArchiveRetention` never
-  // retroactively purges data the legacy install preserved indefinitely.
   if (!projectFile) {
     return legacyProjectId === DEFAULT_CHAT_PROJECT_ID
       ? { archiveRetentionDays: null }
       : undefined;
   }
 
-  // Legacy `projectPinnedContext`/`ui`/`searchIndexingEnabled` fields are
-  // intentionally dropped: the pinned-context, cowork UI-state, and search
-  // features they configured no longer exist.
   return {
     createdAt: projectFile.createdAt,
     description: projectFile.description,
@@ -600,9 +679,10 @@ function buildCoworkSettings(
   };
 }
 
-// ---------------------------------------------------------------------------
-// Per-project data moves
-// ---------------------------------------------------------------------------
+class LegacyTabsRefusedError extends LegacyProjectRefusedError {}
+
+const NEWER_CHAT_STORAGE =
+  'The workspace has newer chat storage, which the old chats cannot join.';
 
 async function moveChatTabs(
   legacyId: string,
@@ -616,57 +696,109 @@ async function moveChatTabs(
     COWORK_HOME_WORKTREE_ID,
   );
 
-  if (!(await pathExists(source))) {
-    return;
-  }
+  if ((await lstatIfPresent(source)) === null) return;
 
   const rewrite = (path: string): string =>
     rewriteLegacyProjectPath(path, legacyProjectDir, home);
 
-  let sourceRaw: string;
+  let sourceRaw: string | null;
   try {
-    sourceRaw = await readFile(source, 'utf8');
+    sourceRaw = await readExactText(source);
   } catch {
-    return;
+    throw new LegacyProjectRefusedError(
+      'The old chat tabs file cannot be read.',
+    );
   }
 
-  // Source exists but is corrupt: never delete it, so its data survives for
-  // manual recovery / a future retry rather than being silently dropped.
-  const sourceParsed: unknown = JSON.parse(sourceRaw);
-
-  if (!isChatTabsFileRecord(sourceParsed)) {
-    throw new Error(`Invalid legacy chat tabs file: ${source}`);
-  }
-
-  const rewrittenSource = rewriteChatTabsFileRecord(sourceParsed, rewrite);
-
-  // A destination `home.json` can already exist for reasons unrelated to a
-  // completed prior migration — most importantly the always-present default
-  // cowork workspace, whose `home.json` is written by ordinary chat/starter
-  // provisioning before this migration runs. Blindly skipping + deleting the
-  // source in that case is how a starter `home.json` silently discarded a
-  // legacy project's live conversations. Instead, MERGE the legacy tabs into
-  // whatever is already there (union by tab id; live destination tabs win).
-  let payload: unknown = rewrittenSource;
-  let destinationParsed: unknown = null;
+  let sourceParsed: unknown = null;
   try {
-    destinationParsed = JSON.parse(await readFile(destination, 'utf8'));
-  } catch {
-    // Missing or corrupt destination: fall back to writing the valid legacy
-    // source verbatim — never worse than the pre-existing state, and it
-    // recovers the source data into a usable `home.json`.
-    destinationParsed = null;
-  }
-  if (isChatTabsFileRecord(destinationParsed)) {
-    payload = mergeChatTabsRecords(destinationParsed, rewrittenSource);
+    sourceParsed = JSON.parse(sourceRaw ?? '');
+  } catch {}
+
+  if (sourceRaw === null || !isChatTabsFileRecord(sourceParsed)) {
+    throw new LegacyTabsRefusedError('The old chat tabs file is damaged.');
   }
 
-  // Write the destination atomically FIRST, then only delete the source once
-  // that write has fully landed. If the process is interrupted mid-write, the
-  // destination is left unchanged (never truncated) and the source is still
-  // intact, so a retry starts from the same safe state and never loses tabs.
-  await writeFileAtomic(destination, `${JSON.stringify(payload, null, 2)}\n`);
-  await rm(source, { force: true });
+  const rewrittenSource: unknown = JSON.parse(
+    JSON.stringify(rewriteChatTabsFileRecord(sourceParsed, rewrite)),
+  );
+  if (!isChatTabsFileRecord(rewrittenSource))
+    throw new LegacyTabsRefusedError('The old chat tabs file is damaged.');
+
+  if (await hasV2ChatStorage(workspaceId, COWORK_HOME_WORKTREE_ID)) {
+    if (
+      (isUnknownArray(rewrittenSource.tabs) &&
+        rewrittenSource.tabs.length === 0) ||
+      (await wereCoworkTabsConverted(legacyId, workspaceId, sourceRaw))
+    )
+      return;
+    throw new LegacyTabsRefusedError(NEWER_CHAT_STORAGE);
+  }
+
+  await ensureRealFolder(dirname(destination));
+  const destinationInfo = await lstatIfPresent(destination);
+  if (destinationInfo !== null && !destinationInfo.isFile())
+    throw new LegacyTabsRefusedError(
+      'The chat tabs file of the workspace is a link or no file.',
+    );
+  const destinationRaw =
+    destinationInfo === null ? null : await readExactText(destination);
+  delete rewrittenSource.revision;
+  let payload = `${JSON.stringify(rewrittenSource, null, 2)}\n`;
+  if (destinationInfo !== null) {
+    let there: unknown = null;
+    try {
+      there = JSON.parse(destinationRaw ?? '');
+    } catch {}
+    if (!isChatTabsFileRecord(there))
+      throw new LegacyTabsRefusedError(
+        'The chat tabs file of the workspace is damaged.',
+      );
+    const merged = mergeChatTabsRecords(there, rewrittenSource);
+    if (merged === null)
+      throw new LegacyTabsRefusedError(
+        'The workspace has another version of an old chat.',
+      );
+    payload = isDeepStrictEqual(merged, there)
+      ? (destinationRaw ?? '')
+      : `${JSON.stringify(merged, null, 2)}\n`;
+  }
+
+  const assertSourceUnchanged = async (): Promise<void> => {
+    if ((await readIfPresent(source)) !== sourceRaw)
+      throw new Error('The legacy chat tabs changed while they were moved');
+  };
+  await assertSourceUnchanged();
+  await noteLateCoworkTabs(workspaceId);
+  await noteCoworkTabsPayload(legacyId, sourceRaw, payload);
+  if (payload !== destinationRaw)
+    await writeFileAtomic(destination, payload, destinationRaw);
+  await ensureRealFolder(dirname(destination));
+  if (
+    !(await lstat(destination)).isFile() ||
+    (await readIfPresent(destination)) !== payload
+  )
+    throw new Error('The chat tabs file changed while it was written');
+  if (await hasV2ChatStorage(workspaceId, COWORK_HOME_WORKTREE_ID))
+    throw new LegacyTabsRefusedError(NEWER_CHAT_STORAGE);
+  await assertSourceUnchanged();
+  await unlink(source);
+}
+
+function legacyHistoryFolder(
+  legacyId: string,
+  legacyProjectDir: string,
+): LegacyHistoryFolder {
+  return {
+    historyDir: getChatProjectHistoryDir(legacyId),
+    parents: [
+      getStandaloneChatDir(),
+      ...(legacyId === DEFAULT_CHAT_PROJECT_ID
+        ? []
+        : [join(getStandaloneChatDir(), 'projects')]),
+      legacyProjectDir,
+    ],
+  };
 }
 
 async function moveOneHistoryChat(
@@ -676,106 +808,120 @@ async function moveOneHistoryChat(
   legacyProjectDir: string,
   home: string,
 ): Promise<void> {
+  if (
+    ![legacyId, workspaceId, chatId].every(
+      (id) => isValidId(id) && !isWindowsDeviceName(id),
+    )
+  )
+    throw new Error('Invalid archive identifier');
   const sourceDir = join(getChatProjectHistoryDir(legacyId), chatId);
   if (!(await pathExists(sourceDir))) {
     return;
   }
 
+  const legacy = legacyHistoryFolder(legacyId, legacyProjectDir);
+  await assertRealFolders([...legacy.parents, legacy.historyDir, sourceDir]);
+  for (const file of ['meta.json', 'conversation.json']) {
+    const info = await lstat(join(sourceDir, file)).catch((error: unknown) => {
+      if (isErrnoException(error) && error.code === 'ENOENT') return null;
+      throw error;
+    });
+    if (info && (!info.isFile() || info.nlink !== 1))
+      throw new Error('Unsafe legacy history file');
+  }
+
   const rewrite = (path: string): string =>
     rewriteLegacyProjectPath(path, legacyProjectDir, home);
 
-  await rewriteJsonFileInPlace(join(sourceDir, 'meta.json'), (record) =>
-    rewriteChatMetaRecord(record, rewrite),
+  await rewriteJsonFileInPlace(
+    join(sourceDir, 'meta.json'),
+    (record) => rewriteChatMetaRecord(record, rewrite),
+    true,
   );
-  await rewriteJsonFileInPlace(join(sourceDir, 'conversation.json'), (record) =>
-    rewriteConversationRecord(record, rewrite),
+  await rewriteJsonFileInPlace(
+    join(sourceDir, 'conversation.json'),
+    (record) => rewriteConversationRecord(record, rewrite),
+    true,
   );
 
-  const destinationDir = getWorkspaceChatHistoryDir(workspaceId, chatId);
-  if (await pathExists(destinationDir)) {
-    await mergeMissingEntries(sourceDir, destinationDir);
-    return;
-  }
-  await movePath(sourceDir, destinationDir);
+  await moveHistoryChatToDaemon({ workspaceId, legacyId, chatId }, legacy);
 }
 
-async function moveHistoryDirs(
+export async function moveHistoryDirs(
   legacyId: string,
   workspaceId: string,
   legacyProjectDir: string,
   home: string,
-): Promise<void> {
+): Promise<number> {
   const historyDir = getChatProjectHistoryDir(legacyId);
-  const chatIds = await listDirectoryNames(historyDir);
-  for (const chatId of chatIds) {
-    await moveOneHistoryChat(
-      legacyId,
-      workspaceId,
-      chatId,
-      legacyProjectDir,
-      home,
+  if ((await lstatIfPresent(historyDir)) === null) return 0;
+  const waiting = new Set<string>();
+  try {
+    const restored = await restoreRetiredHistory(
+      legacyHistoryFolder(legacyId, legacyProjectDir),
     );
+    for (const chatId of restored) waiting.add(chatId);
+    for (const entry of await readdir(historyDir, { withFileTypes: true })) {
+      if (entry.name.startsWith('.')) continue;
+      if (entry.isSymbolicLink()) waiting.add(entry.name);
+      if (!entry.isDirectory()) continue;
+      if (waiting.has(entry.name)) continue;
+      await moveOneHistoryChat(
+        legacyId,
+        workspaceId,
+        entry.name,
+        legacyProjectDir,
+        home,
+      ).catch(() => waiting.add(entry.name));
+    }
+    await removeIfEmpty(historyDir);
+  } catch {
+    return Math.max(waiting.size, 1);
   }
-  await removeIfEmpty(historyDir);
-}
-
-async function moveManagedSubdirIfPresent(
-  source: string,
-  destination: string,
-): Promise<void> {
-  if (!(await pathExists(source))) {
-    return;
-  }
-  if (await pathExists(destination)) {
-    await mergeMissingEntries(source, destination);
-    return;
-  }
-  await movePath(source, destination);
+  return waiting.size;
 }
 
 async function allocateNonCollidingName(
   dir: string,
   name: string,
 ): Promise<string> {
-  if (!(await pathExists(join(dir, name)))) {
-    return name;
-  }
   const ext = extname(name);
   const base = ext ? name.slice(0, -ext.length) : name;
-  let suffix = 2;
-  let candidate = `${base}-migrated-${suffix}${ext}`;
-  while (await pathExists(join(dir, candidate))) {
-    suffix += 1;
+  let candidate = name;
+  for (
+    let suffix = 2;
+    (await lstatIfPresent(join(dir, candidate))) !== null;
+    suffix += 1
+  )
     candidate = `${base}-migrated-${suffix}${ext}`;
-  }
   return candidate;
 }
 
-/**
- * Moves each top-level artifact into the `home/` root, renaming on
- * collision. Returns a rename map (old name -> new name) so the caller can
- * keep `artifacts-index.json`'s `relativePath` entries in sync — otherwise a
- * collision-renamed artifact would silently desync from its index entry.
- */
 async function moveArtifactsToHomeRoot(
   artifactsDir: string,
   home: string,
-): Promise<Map<string, string>> {
+): Promise<{ renames: Map<string, string>; left: number }> {
   const renames = new Map<string, string>();
-  if (!(await pathExists(artifactsDir))) {
-    return renames;
-  }
-  const entries = await readdir(artifactsDir, { withFileTypes: true });
-  for (const entry of entries) {
-    const source = join(artifactsDir, entry.name);
-    const destinationName = await allocateNonCollidingName(home, entry.name);
-    if (destinationName !== entry.name) {
-      renames.set(entry.name, destinationName);
-    }
-    await movePath(source, join(home, destinationName));
+  let left = 0;
+  const folder = await lstatIfPresent(artifactsDir);
+  if (folder === null) return { renames, left };
+  if (!folder.isDirectory()) return { renames, left: 1 };
+  for (const name of await readdir(artifactsDir)) {
+    const source = join(artifactsDir, name);
+    const info = await lstat(source);
+    const place = join(home, name);
+    const there = await lstatIfPresent(place);
+    const newName =
+      there === null ||
+      info.isSymbolicLink() ||
+      (await isSameFile(source, place))
+        ? name
+        : await allocateNonCollidingName(home, name);
+    if (newName !== name) renames.set(name, newName);
+    left += await moveEntry(source, join(home, newName));
   }
   await removeIfEmpty(artifactsDir);
-  return renames;
+  return { renames, left };
 }
 
 function rewriteArtifactIndexItems(
@@ -797,76 +943,107 @@ function rewriteArtifactIndexItems(
   return { ...record, items };
 }
 
-async function restructureHomeInPlace(home: string): Promise<void> {
-  const workspaceDir = join(home, 'workspace');
+const ARTIFACTS_INDEX_NAME = 'artifacts-index.json';
 
-  await moveManagedSubdirIfPresent(
-    join(workspaceDir, 'notes'),
-    getCoworkManagedSubdir(home, 'notes'),
-  );
-  await moveManagedSubdirIfPresent(
-    join(workspaceDir, 'prompts'),
-    getCoworkManagedSubdir(home, 'prompts'),
-  );
-  await moveManagedSubdirIfPresent(
-    join(workspaceDir, 'attachments'),
-    getCoworkManagedSubdir(home, 'attachments'),
-  );
-  const artifactRenames = await moveArtifactsToHomeRoot(
-    join(workspaceDir, 'artifacts'),
-    home,
-  );
-
-  const artifactsIndexSource = join(home, 'artifacts-index.json');
-  const artifactsIndexDestination = getCoworkArtifactsIndexFilePath(home);
-  if (await pathExists(artifactsIndexSource)) {
-    if (artifactRenames.size > 0) {
-      await rewriteJsonFileInPlace(artifactsIndexSource, (record) =>
-        rewriteArtifactIndexItems(record, artifactRenames),
-      );
+async function moveLegacyLayout(from: string, home: string): Promise<number> {
+  const workspaceDir = join(from, 'workspace');
+  const workspace = await lstatIfPresent(workspaceDir);
+  let left = 0;
+  let renames = new Map<string, string>();
+  if (workspace?.isDirectory() === true) {
+    for (const name of ['notes', 'prompts', 'attachments'] as const) {
+      const source = join(workspaceDir, name);
+      left += await moveEntry(source, getCoworkManagedSubdir(home, name));
     }
-    if (await pathExists(artifactsIndexDestination)) {
-      await rm(artifactsIndexSource, { force: true });
-    } else {
-      await movePath(artifactsIndexSource, artifactsIndexDestination);
-    }
+    const artifacts = await moveArtifactsToHomeRoot(
+      join(workspaceDir, 'artifacts'),
+      home,
+    );
+    left += artifacts.left;
+    ({ renames } = artifacts);
   }
 
-  await rm(join(home, 'derived'), { recursive: true, force: true });
-  await rm(join(home, '.git'), { recursive: true, force: true });
-  await rm(join(home, 'project.json'), { force: true });
-  await removeIfEmpty(workspaceDir);
+  const index = join(from, ARTIFACTS_INDEX_NAME);
+  const newIndex = getCoworkArtifactsIndexFilePath(home);
+  if ((await lstatIfPresent(newIndex)) === null) {
+    if (renames.size === 0) await moveEntry(index, newIndex);
+    else await writeRenamedIndex(index, newIndex, renames);
+  }
+  if (workspace?.isDirectory() === true) await removeIfEmpty(workspaceDir);
+  return left;
+}
+
+async function writeRenamedIndex(
+  index: string,
+  newIndex: string,
+  renames: Map<string, string>,
+): Promise<void> {
+  if ((await lstatIfPresent(index))?.isFile() !== true) return;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse((await readExactText(index)) ?? '');
+  } catch {
+    return;
+  }
+  if (!isRecord(parsed)) return;
+  const content = `${JSON.stringify(rewriteArtifactIndexItems(parsed, renames), null, 2)}\n`;
+  await ensureRealFolder(dirname(newIndex));
+  await withTempFile(newIndex, async (temp) => {
+    await writeFile(temp, content, {
+      encoding: 'utf8',
+      flag: 'wx',
+      mode: 0o600,
+    });
+    await flushFile(temp);
+    await publishFile(temp, newIndex);
+  });
+}
+
+const NEVER_MOVED = [
+  'history',
+  ARTIFACTS_INDEX_NAME,
+  'chat-tabs.json',
+  'derived',
+  '.git',
+  'project.json',
+];
+
+async function moveProjectFolder(
+  legacyId: string,
+  legacyProjectDir: string,
+  home: string,
+): Promise<number> {
+  let left = 0;
+  await assertProjectIsOurs(legacyId, legacyProjectDir);
+  const old = await lstatIfPresent(legacyProjectDir);
+  if (old !== null) {
+    if ((await lstatIfPresent(home)) === null) {
+      const mode = (old.mode & 0o777) | 0o700;
+      await ensureRealFolder(home, mode);
+      await chmod(home, mode);
+    }
+    await ensureRealFolder(home);
+    left += await moveLegacyLayout(legacyProjectDir, home);
+    const agents = await lstatIfPresent(join(legacyProjectDir, 'AGENTS.md'));
+    left += await moveFolderEntries(legacyProjectDir, home, [
+      ...NEVER_MOVED,
+      ...(agents?.isSymbolicLink() ? ['AGENTS.md'] : []),
+    ]);
+  } else if ((await lstatIfPresent(home)) !== null) {
+    await ensureRealFolder(home);
+    left += await moveLegacyLayout(home, home);
+  } else return left;
 
   try {
     await ensureAgentsMdSymlink(home);
-  } catch {
-    // AGENTS.md compatibility-file creation is non-fatal: CLAUDE.md itself is
-    // authoritative. Windows uses a hard link or copy and never a symlink.
-  }
-}
-
-async function moveAndRestructureFolder(
-  legacyProjectDir: string,
-  home: string,
-): Promise<void> {
-  if (await pathExists(legacyProjectDir)) {
-    if (await pathExists(home)) {
-      await mergeMissingEntries(legacyProjectDir, home);
-    } else {
-      await movePath(legacyProjectDir, home);
-    }
-  }
-  if (await pathExists(home)) {
-    await restructureHomeInPlace(home);
-  }
+  } catch {}
+  return left;
 }
 
 async function moveChatPluginsDir(
   legacyId: string,
   workspaceId: string,
 ): Promise<void> {
-  // Core-daemon owns `<data>/chat-plugins` (CAN-9911). Best-effort: installed
-  // chat capability assets re-resolve on next use if this move is skipped.
   await relocateChatPluginDir(
     [STANDALONE_CHAT_PROJECT_ID, legacyId],
     [workspaceId, COWORK_HOME_WORKTREE_ID],
@@ -874,14 +1051,59 @@ async function moveChatPluginsDir(
   );
 }
 
-// ---------------------------------------------------------------------------
-// Per-project orchestration
-// ---------------------------------------------------------------------------
+async function assertProjectIsOurs(
+  legacyId: string,
+  legacyProjectDir: string,
+): Promise<void> {
+  for (const folder of legacyHistoryFolder(legacyId, legacyProjectDir)
+    .parents) {
+    const info = await lstatIfPresent(folder);
+    if (info === null) return;
+    if (info.isDirectory()) continue;
+    const what =
+      folder === legacyProjectDir
+        ? 'The old project folder'
+        : 'A folder above the old project';
+    throw new LegacyProjectRefusedError(
+      `${what} is ${info.isSymbolicLink() ? 'a link' : 'not a folder'}. Put the real folder in its place.`,
+    );
+  }
+  const workspace = join(legacyProjectDir, 'workspace');
+  for (const name of ['', 'notes', 'prompts', 'attachments', 'artifacts'])
+    if ((await lstatIfPresent(join(workspace, name)))?.isSymbolicLink())
+      throw new LegacyProjectRefusedError(
+        'A folder in the old project is a link. Put the real folder in its place.',
+      );
+  await access(
+    dirname(legacyProjectDir),
+    constants.W_OK | constants.X_OK,
+  ).catch(() => {
+    throw new LegacyProjectRefusedError(
+      'The folder above the old project does not allow changes.',
+    );
+  });
+}
+
+async function mayBringChats(legacyId: string): Promise<boolean> {
+  try {
+    if (!(await stat(getChatProjectDir(legacyId))).isDirectory()) return true;
+    return (
+      (await lstatIfPresent(getChatProjectChatTabsFilePath(legacyId))) !== null
+    );
+  } catch {
+    return true;
+  }
+}
+
+async function removeEmptyProjectFolder(legacyId: string): Promise<void> {
+  await removeIfEmpty(getChatProjectDir(legacyId)).catch(() => undefined);
+}
 
 async function migrateOneProject(
   legacyId: string,
   fallbackName: string | undefined,
-): Promise<string> {
+  awaited: Map<string, string>,
+): Promise<{ workspaceId: string; waiting: number; left: number }> {
   const legacyProjectDir = getChatProjectDir(legacyId);
 
   const projectFile = await readStandaloneProjectFile(legacyId);
@@ -896,57 +1118,72 @@ async function migrateOneProject(
     color: projectFile?.color,
     cowork: buildCoworkSettings(projectFile, legacyId),
   });
+  if (awaited.has(legacyId)) awaited.set(legacyId, workspaceId);
   const home = getWorkspaceHomeDir(workspaceId);
 
+  await assertProjectIsOurs(legacyId, legacyProjectDir);
+  await scaffoldChatHistoryOnDaemon({ workspaceId });
   await moveChatTabs(legacyId, workspaceId, legacyProjectDir, home);
-  await moveHistoryDirs(legacyId, workspaceId, legacyProjectDir, home);
-  await moveAndRestructureFolder(legacyProjectDir, home);
+  awaited.delete(legacyId);
+  const waiting = await moveHistoryDirs(
+    legacyId,
+    workspaceId,
+    legacyProjectDir,
+    home,
+  );
+  const left = await moveProjectFolder(legacyId, legacyProjectDir, home);
   await moveChatPluginsDir(legacyId, workspaceId);
 
-  return workspaceId;
+  return { workspaceId, waiting, left };
 }
 
-// ---------------------------------------------------------------------------
-// Finalize
-// ---------------------------------------------------------------------------
+async function retryWaitingArchives(
+  legacyId: string,
+  workspaceId: string,
+): Promise<number> {
+  if ((await lstatIfPresent(getChatProjectHistoryDir(legacyId))) === null)
+    return 0;
+  if (await pathExists(getWorkspaceDir(workspaceId)))
+    await scaffoldChatHistoryOnDaemon({ workspaceId });
+  else throw new Error('The workspace of the waiting archives is gone');
+  return moveHistoryDirs(
+    legacyId,
+    workspaceId,
+    getChatProjectDir(legacyId),
+    getWorkspaceHomeDir(workspaceId),
+  );
+}
+
+function reportWaiting(legacyId: string, archives: number): void {
+  logMainProcessWarn('[cowork-migration] Legacy archives wait', {
+    legacyId,
+    archives,
+  });
+}
 
 async function finalizeStandaloneChatTree(): Promise<void> {
   const standaloneDir = getStandaloneChatDir();
-  await rm(getChatProjectsFilePath(), { force: true });
-  await rm(join(standaloneDir, '.git'), { recursive: true, force: true });
-  await rm(join(standaloneDir, '.gitignore'), { force: true });
-  await rm(join(standaloneDir, 'CLAUDE.md'), { force: true });
+  const index = getChatProjectsFilePath();
+  const retired = `${index}.migrated`;
+  if (
+    (await lstatIfPresent(standaloneDir))?.isDirectory() === true &&
+    (await lstatIfPresent(index)) !== null &&
+    (await lstatIfPresent(retired)) === null
+  )
+    await rename(index, retired);
   await removeIfEmpty(join(standaloneDir, 'projects'));
   await removeIfEmpty(standaloneDir);
 }
 
-// ---------------------------------------------------------------------------
-// Entry point
-// ---------------------------------------------------------------------------
-
-/**
- * One-time startup migration that converts legacy standalone-chat projects
- * (`standalone-chat/default` and `standalone-chat/projects/{id}`) into cowork
- * workspaces under the unified `workspaces/` layout. Guarded by
- * `hasMigrationRun('cowork_workspaces')`; the marker is written only after
- * every legacy project has been migrated and the legacy tree removed, so an
- * interrupted run is safely retried in full on the next launch (each
- * individual move is itself idempotent — see `recordMigratedCoworkWorkspace`
- * and the per-file/per-dir existence checks throughout this module).
- *
- * Each project is migrated in isolation: one project failing (an unexpected
- * fs error, a corrupt legacy file, etc.) must not abort every other
- * project's migration. `finalizeStandaloneChatTree` and `markMigrationRun`
- * are only reached when every project in this run succeeded, so a partial
- * failure leaves the failed project's legacy directory in place to be
- * retried on the next launch, while every project that already succeeded
- * stays fully migrated (its files are moved and its id-map entry is already
- * durably persisted per-project below).
- */
 export async function migrateStandaloneChatToCowork(): Promise<void> {
+  setAwaitedCoworkTabs({
+    workspaceIds: new Set([COWORK_DEFAULT_WORKSPACE_ID]),
+    complete: false,
+  });
   await loadCoworkMigrationMapCache();
 
   if (await hasMigrationRun(COWORK_WORKSPACES_MIGRATION_KEY)) {
+    setAwaitedCoworkTabs();
     return;
   }
 
@@ -954,34 +1191,62 @@ export async function migrateStandaloneChatToCowork(): Promise<void> {
     ...(await readCoworkMigrationMap()).idMap,
   };
 
-  const failedLegacyIds: string[] = [];
+  let unfinished = false;
+  const awaited = new Map<string, string>();
+  let complete = true;
 
-  if (await pathExists(getStandaloneChatDir())) {
-    const { legacyIds, fallbackNameById } = await listOrderedLegacyProjectIds();
+  if ((await lstatIfPresent(getStandaloneChatDir())) !== null) {
+    const listed = await listOrderedLegacyProjectIds();
+    const { legacyIds, fallbackNameById } = listed;
+    ({ complete } = listed);
+    if (!complete) {
+      unfinished = true;
+      logMainProcessWarn('[cowork-migration] Legacy projects not listed');
+    }
     for (const legacyId of legacyIds) {
       try {
-        const workspaceId = await migrateOneProject(
+        const moved = new Map(Object.entries(idMap)).get(legacyId);
+        if (moved !== undefined) {
+          const left = await retryWaitingArchives(legacyId, moved);
+          if (left > 0) reportWaiting(legacyId, left);
+          unfinished ||= left > 0;
+          await removeEmptyProjectFolder(legacyId);
+          continue;
+        }
+        if (await mayBringChats(legacyId))
+          awaited.set(legacyId, candidateWorkspaceId(legacyId));
+        const { workspaceId, waiting, left } = await migrateOneProject(
           legacyId,
           fallbackNameById.get(legacyId),
+          awaited,
         );
+        if (waiting > 0) reportWaiting(legacyId, waiting);
+        unfinished ||= waiting > 0;
         idMap[legacyId] = workspaceId;
-        // Persisted after every project (not just once at the end): a project
-        // that already migrated its legacy dir away is no longer re-discovered
-        // by `listOrderedLegacyProjectIds` on a later retry, so its mapping
-        // would otherwise be silently lost if a crash landed between this
-        // project's completion and the final write below.
         await writeCoworkMigrationMap(idMap);
-      } catch {
-        failedLegacyIds.push(legacyId);
+        await removeEmptyProjectFolder(legacyId);
+        if (left > 0)
+          logMainProcessWarn('[cowork-migration] Old files stay', {
+            legacyId,
+            entries: left,
+          });
+      } catch (error) {
+        unfinished = true;
+        if (error instanceof LegacyTabsRefusedError) awaited.delete(legacyId);
+        logMainProcessWarn('[cowork-migration] A legacy project waits', {
+          legacyId,
+          ...(error instanceof LegacyProjectRefusedError && {
+            reason: error.message,
+          }),
+        });
       }
     }
-    if (failedLegacyIds.length === 0) {
-      await finalizeStandaloneChatTree();
-    }
   }
+  setAwaitedCoworkTabs({ workspaceIds: new Set(awaited.values()), complete });
 
+  if (!unfinished) await finalizeStandaloneChatTree();
   await writeCoworkMigrationMap(idMap);
-  if (failedLegacyIds.length === 0) {
+  if (!unfinished) {
     await markMigrationRun(COWORK_WORKSPACES_MIGRATION_KEY);
   }
 }

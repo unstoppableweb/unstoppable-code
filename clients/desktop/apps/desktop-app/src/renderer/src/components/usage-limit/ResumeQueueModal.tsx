@@ -1,3 +1,4 @@
+import { useBotIdentityDirectory } from '@canopy/ui-shared/components';
 import { useEffect, useRef, useState, type JSX } from 'react';
 import {
   Button,
@@ -30,6 +31,7 @@ import { useCurrentUiStateReporter } from '@/hooks/useCurrentUiStateReporter';
 import { ProgressBar } from '@canopy/ui-shared/components';
 import {
   openResumeQueueEntry,
+  resumeQueueEntryDestination,
   resumeQueueEntryDestinationLabel,
   soleResumedChatEntry,
 } from '@/lib/usage-limit/open-resumed-session';
@@ -45,9 +47,6 @@ const labels: Record<ResumeQueueEntry['status'], string> = {
 
 type PendingAction = 'control' | 'navigation' | null;
 
-// A lone entry gets a sentence about its own handoff instead of batch counts.
-// The queue records handoffs, not live turns, so a resumed entry has started,
-// not finished.
 function singleEntrySentence(
   entry: ResumeQueueEntry,
   held: boolean,
@@ -85,6 +84,7 @@ export function ResumeQueueModal(): JSX.Element | null {
       clearNavigationError: state.clearNavigationError,
     })),
   );
+  const botDirectory = useBotIdentityDirectory();
   const selecting = useUsageLimitResumePromptStore((state) => state.isOpen);
   const [pendingAction, setPendingAction] = useState<PendingAction>(null);
   const pending = pendingAction !== null;
@@ -146,8 +146,6 @@ export function ResumeQueueModal(): JSX.Element | null {
       if (mountedRef.current) setPendingAction(null);
     }
   };
-  // Opening a session leaves the queue running; the dialog stays as the
-  // retry route until the destination opens.
   const openEntry = async (entry: ResumeQueueEntry): Promise<void> => {
     if (pendingRef.current) return;
     pendingRef.current = 'navigation';
@@ -163,8 +161,6 @@ export function ResumeQueueModal(): JSX.Element | null {
       if (mountedRef.current) setPendingAction(null);
     }
   };
-  // Done opens the only resumed chat before dismissing, so an unavailable
-  // chat leaves its queue entry in place to retry.
   const done = async (): Promise<void> => {
     if (pendingRef.current) return;
     const entry = snapshot ? soleResumedChatEntry(snapshot) : null;
@@ -198,17 +194,12 @@ export function ResumeQueueModal(): JSX.Element | null {
   const status = snapshot ? resumeQueueStatusLabel(snapshot) : null;
   const active = progress?.active ?? false;
   const total = progress?.total ?? 0;
-  // Paused or errored queues make no promise that starts are continuing.
   const held = Boolean(snapshot?.paused || snapshot?.error);
   const [soleEntry] = total === 1 ? (snapshot?.entries ?? []) : [];
   const sentence = soleEntry ? singleEntrySentence(soleEntry, held) : null;
   const statusGlyph = status ? resumeQueueStatusGlyphState(status) : null;
-  // The bar shows how far an active batch has come; a terminal batch would
-  // always read full, so it drops the bar.
   const showProgress = progress !== null && total > 1 && active;
   const footer = (
-    // A terminal queue has one footer action; ✕ and Escape still close it
-    // through the guarded onClose path.
     <div
       data-testid="resume-queue-footer"
       className="flex flex-1 items-center gap-2"
@@ -259,14 +250,12 @@ export function ResumeQueueModal(): JSX.Element | null {
     <DialogModal
       inset="flush"
       title="Resume queue"
-      // An agent action or a failed resume can open it while someone types.
       initialFocus="dialog"
       onClose={() => {
         if (pendingRef.current !== 'navigation') close();
       }}
       maxWidth="lg"
       footer={footer}
-      // On the card, so the footer actions sit inside the queue's test scope.
       dataTestId="resume-queue-modal"
     >
       <div className="flex flex-col">
@@ -291,8 +280,6 @@ export function ResumeQueueModal(): JSX.Element | null {
             </div>
           )}
           {showProgress && (
-            // The bar tracks how much of the queue has been handled, not how
-            // many entries started.
             <ProgressBar
               value={progress.percentage}
               label="Resume progress"
@@ -377,7 +364,19 @@ export function ResumeQueueModal(): JSX.Element | null {
                           void openEntry(entry);
                         }}
                       >
-                        {resumeQueueEntryDestinationLabel(entry)}
+                        <span
+                          className={
+                            resumeQueueEntryDestination(entry).kind ===
+                            'app-advisor-chat'
+                              ? POSTHOG_REPLAY_MASK_CLASS
+                              : undefined
+                          }
+                        >
+                          {resumeQueueEntryDestinationLabel(
+                            entry,
+                            (botId) => botDirectory?.get(botId)?.name,
+                          )}
+                        </span>
                         <ChevronRightIcon size={12} aria-hidden />
                       </Button>
                     </div>

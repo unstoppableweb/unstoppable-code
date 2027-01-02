@@ -46,6 +46,8 @@ import {
   resolveOwnerGatewayModelId,
 } from '@canopy/execution-engine/lib/gateway-model-availability';
 import { appendUserOverallPreferencesBlock } from '@canopy/execution-engine/lib/global-instructions';
+import { claudeStarts } from '@canopy/execution-engine/node/claude/claude-query';
+import { createClaudeSessionSettings } from '@canopy/core-runtime/node/agent/agent-settings/claude-session-settings';
 import { mcpHttpAuthTargetKey } from '@canopy/execution-engine/lib/mcp-http-auth';
 import { getRawOpenCodeModelId } from '@canopy/execution-engine/lib/opencode-models';
 import { normalizePluginSelections } from '@canopy/execution-engine/lib/plugin-selections-normalization';
@@ -150,8 +152,6 @@ function pluginSelectionsSignature(
     | 'artifactRepublishAutomationId'
   >,
 ): string {
-  // An automation's turn resolves accounts unattended (CAN-6232); a session
-  // resolved for a person never serves it, nor the reverse.
   const revisionSuffix = `${
     opts.applyGlobalPluginDefaults
       ? `@defaults:${String(agentSessionHostPort().getInheritedPluginDefaultsRevision(opts))}`
@@ -204,7 +204,6 @@ interface LiveBackgroundTaskUsage {
   durationMs?: number;
 }
 
-/** Metadata Canopy retains for one live provider background task. */
 interface LiveBackgroundTask {
   toolUseId?: string;
   description?: string;
@@ -217,13 +216,12 @@ interface LiveBackgroundTask {
   summary?: string;
   usage?: LiveBackgroundTaskUsage;
   stoppable?: false;
-  /** A workflow's `wf_` run id, from its launch receipt (CAN-9441). */
   runId?: string;
 }
 
 export interface CodexLiveBackgroundTaskInput {
   taskId: string;
-  taskType: 'local_agent' | 'local_bash'; // a Codex child is an agent, a terminal is a shell
+  taskType: 'local_agent' | 'local_bash';
   description?: string;
   toolUseId?: string;
 }
@@ -237,38 +235,21 @@ export interface ClaudeNativeSubagentTask {
   backgrounded: boolean;
 }
 
-/**
- * Session crons (CronCreate, /loop, ScheduleWakeup) that the Claude CLI keeps
- * inside its process and fires as new turns. The Stop hook's `session_crons`
- * list is authoritative; cron tool uses since the last list count as pending.
- */
 interface ClaudeSessionCrons {
-  /** Cron tool uses that no Stop-hook list has accounted for yet. */
   unconfirmedToolUseIds: Set<string>;
-  /** Tool uses a list already accounted for; a late stream copy is ignored. */
   confirmedToolUseIds: Set<string>;
-  /** Entries in the last Stop-hook list. */
   scheduledCount: number;
-  /** A Stop hook arrived without a readable list. */
   listUnreadable: boolean;
 }
 
-/**
- * Everything the live background-task reducer touches. Narrower than
- * {@link ActiveSession} on purpose: the deterministic E2E chat-event ingress
- * has no provider session to attach state to, and this lets it reduce the
- * identical event stream into its own holder instead of forking the rules.
- */
 interface LiveBackgroundTaskStateOwner {
   liveBackgroundTasks: Map<string, LiveBackgroundTask>;
   foregroundTaskMetadata: Map<string, LiveBackgroundTask>;
   activeBackgroundTaskIds?: Set<string>;
   unknownTaskTypesLogged: Set<string>;
-  /** Receipts' run ids whose task hasn't started yet, by tool use. */
   pendingWorkflowRunIds?: Map<string, string>;
 }
 
-/** Current session or E2E ingress owner and its renderer-safe live tasks. */
 export interface LiveBackgroundTaskOwner {
   sessionKey: string;
   projectId: string;
@@ -277,7 +258,6 @@ export interface LiveBackgroundTaskOwner {
   liveTasks: ActivityLiveBgTask[];
 }
 
-/** Why a session's live background tasks stopped, for the stop record. */
 export type SessionStopCause =
   | 'stop'
   | 'recycle'
@@ -286,12 +266,6 @@ export type SessionStopCause =
   | 'external_signal'
   | 'session_ended';
 
-/**
- * Why a session must be recreated at its next turn. `stop`: the provider query
- * was aborted and cannot take another turn. `approval`: the live approval
- * registry already applies the change, so only launch flags lag. Every other
- * reason (and `unspecified`) changes what the session runs with.
- */
 export type SessionRecreateReason =
   | 'stop'
   | 'approval'
@@ -305,9 +279,7 @@ export type SessionRecreateReason =
   | 'bot_instructions'
   | 'unspecified';
 
-/** What changed between a live session and the settings its next turn uses. */
 export interface SessionSteerSettingsCheck {
-  /** The session is still the chat's registered session. */
   readonly current: boolean;
   readonly recreateOnNextTurn: boolean;
   readonly recreateReasons?: ReadonlySet<SessionRecreateReason>;
@@ -316,12 +288,6 @@ export interface SessionSteerSettingsCheck {
   readonly routingMatches: boolean;
 }
 
-/**
- * A settings, sign-in or routing change may need a new process on the next
- * ordinary turn, so the old turn never takes a steer. When that change is
- * the only thing in the way, say so (CAN-7356); a Stop or a replaced session
- * gives no reason.
- */
 export function steerCapabilitiesForSessionSettings(
   capabilities: ChatSteeringCapabilities,
   check: SessionSteerSettingsCheck,
@@ -351,7 +317,6 @@ export function steerCapabilitiesForSessionSettings(
 export type SessionTurnSettings = Pick<
   ChatSendMessageRequest,
   | 'model'
-  | 'modelSelectionMode'
   | 'providerType'
   | 'executionHarness'
   | 'pluginSelections'
@@ -371,7 +336,6 @@ function cloneSessionTurnSettings(
 ): SessionTurnSettings {
   return {
     model: settings.model,
-    modelSelectionMode: settings.modelSelectionMode,
     providerType: settings.providerType,
     executionHarness: settings.executionHarness,
     pluginSelections: settings.pluginSelections
@@ -400,74 +364,36 @@ interface ActiveSession {
   providerType: AgentProviderType;
   executionHarness?: AgentSessionOptions['executionHarness'];
   executionContext?: string;
-  /** Immutable owner scope resolved when this provider session was created. */
   workOwnerKey: string;
   authGeneration: number;
   model?: ChatModel;
   selectedModel?: ChatModel;
-  /** Provider-reported model used for display when the caller omitted one. */
   reportedModel?: ChatModel;
   systemPromptAppend?: string;
   globalInstructionsSnapshot?: string;
   pluginSelectionsSignature: string;
   deferredToolsAllowed: boolean;
   pluginSelections?: ChatTabPluginSelections;
-  /** Inherited plugin-defaults revision the session was created under. */
   inheritedPluginDefaultsRevision?: number;
-  /**
-   * AI Credits routing signature the session was created under (CAN-838).
-   * `'native'` or `routed:<model>`. When the effective routing decision changes
-   * (e.g. on-quota trips, the quota window resets, or the selected model moves
-   * between a natively-billable and a gateway-only one), the signature no longer
-   * matches and `getOrCreateSession` recreates the session so the new decision
-   * takes effect. Applies uniformly to every chat surface.
-   */
   aiCreditsRoutingSignature: string;
-  /**
-   * The account proxy serves this session (CAN-4020). Set from the decision
-   * made at creation, then replaced by the route the session actually applied.
-   */
   accountProxyRouted?: boolean;
+  nativeLogin?: boolean;
   recreateOnNextTurn: boolean;
-  /** Why `recreateOnNextTurn` is set; empty or absent reads as `unspecified`. */
   recreateReasons?: ReadonlySet<SessionRecreateReason>;
-  /** {@link sessionPolicyRevision} as its latest acquisition began (CAN-9961). */
   policyRevision: number;
   managedDelegationSurface?: AgentSessionOptions['managedDelegationSurface'];
   managedDelegationMode?: AgentSessionOptions['managedDelegationMode'];
-  /** Turn options captured at activation for dispatch orchestration overlays. */
   turnSettings?: SessionTurnSettings;
-  /** True while the session is actively processing a turn (between message dequeue and result/error event). */
   turnActive: boolean;
-  /**
-   * User message the provider dequeued for its current turn, when supplied.
-   * Exact-turn Stop reads canonical turn state first; this record covers only
-   * a chat canonical state has no turn for (see `providerTurnUserMessageId`).
-   */
   activeUserMessageId: string | undefined;
-  /** The user message whose stop was already requested, to avoid duplicates. */
   cancelRequestedUserMessageId: string | undefined;
-  /**
-   * The root Codex turn that is currently allowed to resume after pausing for
-   * user input. Binding the permission to both IDs prevents stale prior-turn or
-   * subagent events from consuming it.
-   */
   codexContinuationRevivalTurn?: CodexTurnIdentity;
   codexRootThreadId?: string;
   codexRootTurnId?: string;
-  /** Task tool_use ids correlated to native subagent tasks on this query. */
   claudeNativeSubagentTasks: Map<string, ClaudeNativeSubagentTask>;
   claudeSessionCrons: ClaudeSessionCrons;
-  /** Receiver ids correlated to this root's Codex multi-agent items. */
   codexNativeSubagentThreadIds: Set<string>;
-  /** Active child turns correlated to the receiver ids above. */
   codexNativeSubagentTurns: Map<string, string>;
-  /**
-   * Child thread turns running on this session's Codex client, keyed by
-   * thread id. Unlike the interrupt correlation above, an entry outlives the
-   * root turn that spawned the child: it ends only at the child's own
-   * terminal event, or when the client re-establishes its thread.
-   */
   codexLiveNativeSubagentTurns: Map<string, string>;
   createdAt: number;
   lastActivityAt: number;
@@ -477,45 +403,19 @@ interface ActiveSession {
   pendingMessageCount: number;
   activeBackgroundTaskIds: Set<string>;
   continuationToolUseIds: Set<string>;
-  /** Shell tools excluded by the finite-background heuristic (notably servers). */
   nonBusyBackgroundToolUseIds: Set<string>;
-  /**
-   * Every background task the provider has reported as live for this session's
-   * current CLI process, keyed by task id.
-   *
-   * Deliberately separate from `activeBackgroundTaskIds`, which holds only the
-   * Workflow and finite background shell continuations. Busy guards also
-   * inspect non-ambient live tasks below. This set is the complete picture the
-   * activity panel needs, so it
-   * also holds persistent services and tasks Canopy never correlated to a tool
-   * use. Reset whenever the session's CLI process (re)starts, because
-   * `background_tasks_changed` emits nothing at startup.
-   */
   liveBackgroundTasks: Map<string, LiveBackgroundTask>;
-  /** Each background task's provider-reported output file (CAN-8752). */
   taskOutputs: TaskOutputRecords;
-  /** Current Codex snapshot producer; identity gates delayed updates. */
   codexBackgroundOwnerToken?: CodexBackgroundOwnerToken;
-  /** Last snapshot revision accepted from the current Codex owner. */
   codexBackgroundOwnerRevision?: number;
-  /** Task ids in the shared live-task map owned by the current Codex producer. */
   codexBackgroundTaskIds: Set<string>;
-  /** Bounded correlation retained until a foreground task is promoted. */
   foregroundTaskMetadata: Map<string, LiveBackgroundTask>;
-  /** Task types are untrusted provider data; warn once per type and session. */
   unknownTaskTypesLogged: Set<string>;
-  /** Why this session's provider process is ending; the first cause recorded wins. */
   teardownCause?: SessionStopCause;
   lastEventType?: string;
   assistantMode: AssistantMode;
   toolProfileHash: string;
-  codeGraphToolsAdvertised: boolean;
-  /** Interface tools bound when the session was created (CAN-4131). */
   interfaceTools?: readonly InterfaceToolName[];
-  /**
-   * The session rule list the session was created with. Providers check
-   * approvals against this array and add the session's grants to it.
-   */
   sessionApprovalRules?: ApprovalRule[];
 }
 
@@ -547,9 +447,7 @@ function detachHostSubscriptions(): void {
   for (const unsubscribe of hostSubscriptionsCleanup) {
     try {
       unsubscribe();
-    } catch {
-      // Best-effort teardown on test host reset.
-    }
+    } catch {}
   }
   hostSubscriptionsCleanup = [];
 }
@@ -585,17 +483,12 @@ function attachHostSubscriptions(
 onAgentSessionHostPortConfigured((host) => {
   detachHostSubscriptions();
   const generation = hostSubscriptionsGeneration;
-  // Defer attachment by one microtask so host modules that participate in
-  // startup cycles (e.g. `ai-credits-routing` ↔ `desktop-runtime`) finish
-  // their top-level declarations before subscriptions register.
   queueMicrotask(() => {
     if (generation !== hostSubscriptionsGeneration) return;
     attachHostSubscriptions(host);
   });
 }, detachHostSubscriptions);
 const providerAuthGenerations = new Map<AgentProviderType, number>();
-// Session recreation can follow a passive observation without withdrawing
-// the authority captured by delegates that are already doing work.
 const providerSessionAuthGenerations = new Map<AgentProviderType, number>();
 const chatSessionActivityListeners = new Set<ChatSessionActivityListener>();
 const liveBackgroundTasksListeners = new Set<LiveBackgroundTasksListener>();
@@ -607,10 +500,6 @@ function notifyAllSteeringEligibilityChanged(): void {
   }
 }
 
-/**
- * Why chat session activity listeners were told (CAN-6970), with the counter
- * key each reason is recorded under, built once.
- */
 const CHAT_ACTIVITY_KEYS = {
   'turn-sync': 'chat-activity.turn-sync',
   'session-removed': 'chat-activity.session-removed',
@@ -646,15 +535,11 @@ function notifyChatSessionActivityListeners(
 }
 
 function notifyLiveBackgroundTasksListeners(key: string): void {
-  // Codex task snapshots change live tasks outside `recordSessionEvent`.
   evaluateIdleSessionRelease(key);
   for (const listener of Array.from(liveBackgroundTasksListeners)) {
     try {
       listener(key);
-    } catch {
-      // Background-task observers are read-only side channels. A renderer or
-      // test listener must never interrupt provider event reduction.
-    }
+    } catch {}
   }
 }
 
@@ -717,8 +602,6 @@ function resolveExecutionHarness(
       throw new Error(
         'OpenCode requires a model from its connected providers.',
       );
-    // The runtime admits the captured funding route and checks its protocol.
-    // Keep the explicit harness even when this model also has a native route.
     return 'opencode';
   }
   if (opts.model && getModelSource(opts.model) === 'opencode-managed')
@@ -739,8 +622,6 @@ function resolveExecutionHarness(
   if (opts.model) {
     const source = getModelSource(opts.model);
     if (wantsCursor && source !== 'cursor-managed') {
-      // A Cursor tab carrying a Claude or Codex model must not quietly run on
-      // that model's harness; the provider the user chose would be ignored.
       throw new Error(
         'Cursor requires its managed model. Select Cursor default and try again.',
       );
@@ -750,8 +631,6 @@ function resolveExecutionHarness(
     if (source === 'cursor-managed') return 'cursor';
   }
   if (!opts.model && wantsCursor) {
-    // Cursor has exactly one managed model. A provider-only request must not
-    // fall through to the Claude default below and silently switch providers.
     throw new Error(
       'Cursor requires its managed model. Select Cursor default and try again.',
     );
@@ -789,8 +668,6 @@ async function createProvider(
   providerType: AgentProviderType,
   interfacePort: AgentInterfacePort,
 ): Promise<AgentProvider> {
-  // Harnesses with a worker-owned runtime construct their providers there
-  // (CAN-4116 Claude; CAN-4117 Codex).
   const workerRuntime =
     await agentSessionHostPort().workerProviderRuntimeFor(harness);
   if (workerRuntime)
@@ -811,9 +688,6 @@ async function ensureProviderAuthBaselineForSession(
   );
 }
 
-// A loggable name for the session-instance identity that registration and
-// teardown compare (the AgentSession object), so a diagnostic line, such as a
-// hosted CLI's PID, maps back to one instance without a join.
 const sessionInstanceIds = new WeakMap<AgentSession, string>();
 
 export function getSessionInstanceId(session: AgentSession): string {
@@ -882,8 +756,6 @@ function hasBusyBackgroundWork(entry: ActiveSession): boolean {
   for (const task of Array.from(entry.liveBackgroundTasks.values())) {
     if (task.toolUseId && entry.nonBusyBackgroundToolUseIds.has(task.toolUseId))
       continue;
-    // Snapshots can omit tool-use correlation; retain the known-server
-    // description heuristic rather than letting a dev server block forever.
     if (
       !task.toolUseId &&
       isPersistentBackgroundService('', task.description ?? '')
@@ -906,28 +778,12 @@ function hasActiveTurnOrNativeBackgroundWork(entry: ActiveSession): boolean {
   return hasActiveSessionWork(entry) || entry.liveBackgroundTasks.size > 0;
 }
 
-/** Chats whose canonical ownership (D, S, T, removal, background) needs wake. */
 const canonicalWakeKeys = new Set<string>();
-/**
- * Chats whose session reported work at its own last sync. A canonical change
- * never recomputes this at another moment, so it can only add a hold.
- */
 const sessionWakeKeys = new Set<string>();
-/** Chat-level, not per session: a removed session cannot drop a needed hold. */
 const heldChatWakeKeys = new Set<string>();
-/** Chats whose receipt-time canonical state has a current turn. */
 const canonicalForegroundKeys = new Set<string>();
-/**
- * Chats holding an accepted dispatch (D) that has not reached its start
- * receipt. Tracked by scope, so a chat without a session yet still counts.
- */
 const canonicalDispatchKeys = new Set<string>();
 
-/**
- * Hold a chat's wake lock while its canonical ownership needs it, including
- * before a session exists and while a removed one settles, or while its
- * session last reported work.
- */
 export function syncWakeLockForChat(
   scope: { projectId: string; worktreeId: string; chatId: string },
   snapshot: ChatTurnOwnershipSnapshot,
@@ -938,7 +794,6 @@ export function syncWakeLockForChat(
   applyChatWake(key);
 }
 
-/** Recompute the session's share of the hold at one of its own sync points. */
 function syncChatWake(key: string): void {
   const entry = sessions.get(key);
   if (entry !== undefined && hasActiveSessionWork(entry))
@@ -959,28 +814,18 @@ function applyChatWake(key: string): void {
   }
 }
 
-/**
- * Session turn activity: receipt-time canonical `current` once canonical turn
- * state owns root turns, else the session's own bookkeeping.
- */
 function sessionTurnActive(key: string, entry: ActiveSession): boolean {
-  // Bound ownership means canonical turn state decides; unbound, the session.
   return getChatTurnOwnership().isBound()
     ? canonicalForegroundKeys.has(key)
     : entry.turnActive;
 }
 
-/**
- * Track receipt-time canonical foreground, which session turn activity
- * projects once canonical turn state owns root turns (contracts §3).
- */
 export function syncSessionTurnForChat(
   scope: { projectId: string; worktreeId: string; chatId: string },
   snapshot: ChatTurnOwnershipSnapshot,
 ): void {
   const key = sessionKey(scope.projectId, scope.worktreeId, scope.chatId);
   const dispatching = snapshot.dispatchOwners.length > 0;
-  // Hooks queued behind a dispatch wake when it starts, retires or releases.
   const dispatchChanged = dispatching !== canonicalDispatchKeys.has(key);
   if (dispatching) canonicalDispatchKeys.add(key);
   else canonicalDispatchKeys.delete(key);
@@ -998,7 +843,6 @@ export function syncSessionTurnForChat(
     notifyChatSessionActivityListeners('turn-sync');
 }
 
-/** With `expected`, removes the key's entry only while it is still that one. */
 function removeSessionEntry(
   key: string,
   expected?: ActiveSession,
@@ -1010,7 +854,6 @@ function removeSessionEntry(
 
   sessions.delete(key);
   clearClaudeSessionIdleTimer(key);
-  // Canonical removal-awaiting-settle and surviving owners keep the hold.
   syncChatWake(key);
   notifyLiveBackgroundTasksListeners(key);
   notifySteeringEligibilityChanged(key);
@@ -1029,17 +872,12 @@ function removeSessionEntry(
   });
   notifyChatSessionActivityListeners('session-removed');
 
-  // Drain any pending telemetry for this worktree immediately (bypassing the
-  // debounce) when a chat tab closes / a session is killed (CAN-402). No-ops
-  // when telemetry sync is off or for non-worktree (standalone) sessions.
   try {
     const { projectId, worktreeId } = parseSessionKey(key);
     void agentSessionHostPort()
       .backgroundAndQueue.flushTelemetryWorktreeNow(projectId, worktreeId)
       .catch(() => undefined);
-  } catch {
-    // Non-standard key shape — nothing to flush.
-  }
+  } catch {}
 
   return entry;
 }
@@ -1053,7 +891,6 @@ export function subscribeChatSessionActivity(
   };
 }
 
-/** Subscribe to live background-task changes; listeners should re-read state. */
 export function subscribeLiveBackgroundTasks(
   listener: LiveBackgroundTasksListener,
 ): () => void {
@@ -1074,7 +911,6 @@ export function hasActiveChatTurns(): boolean {
 }
 
 export function hasActiveChatWork(): boolean {
-  // Queued delegated work holds no slot, but an install would cancel it.
   if (hasLiveDelegations()) return true;
   for (const entry of Array.from(sessions.values())) {
     if (hasActiveSessionWork(entry)) {
@@ -1085,7 +921,6 @@ export function hasActiveChatWork(): boolean {
   return false;
 }
 
-/** Safety guard for destructive worktree operations, not the foreground queue gate. */
 export function hasActiveChatWorkForWorktree(
   projectId: string,
   worktreeId: string,
@@ -1117,13 +952,6 @@ export function getChatSessionLiveness(
   };
 }
 
-/**
- * Whether anything could still run a turn for the chat: a live registered
- * session, one being created or prepared, one still tearing down (its process
- * may still emit), or a registered runner such as the Claude terminal. An
- * accepted prompt lives only in the session that took it, so with none of
- * these it can never start (CAN-9948).
- */
 export function hasLiveChatProviderSession(
   projectId: string,
   worktreeId: string,
@@ -1135,9 +963,36 @@ export function hasLiveChatProviderSession(
     (entry !== undefined && entry.session.isDisposed?.() !== true) ||
     preparingTurnCounts.has(key) ||
     hasPendingSessionCreation(key) ||
-    (sessionTeardownCounts.get(key) ?? 0) > 0 ||
+    sessionTeardowns.has(key) ||
     anyChatTurnLivenessProbe(projectId, worktreeId, chatId)
   );
+}
+
+export function getUnsettledChatSessions(
+  projectId: string,
+): { worktreeId: string; chatId: string; starting: boolean }[] {
+  const starting = new Map<string, boolean>();
+  for (const key of Array.from(sessionTeardowns.keys()))
+    starting.set(key, false);
+  for (const key of Array.from(preparingTurnCounts.keys()))
+    starting.set(key, true);
+  for (const opts of Array.from(pendingSessionCreations.values()))
+    starting.set(
+      sessionKey(opts.projectId, opts.worktreeId, opts.chatId),
+      true,
+    );
+  return Array.from(starting.entries()).flatMap(([key, isStarting]) => {
+    const parsed = parseSessionKey(key);
+    return parsed.projectId === projectId
+      ? [
+          {
+            worktreeId: parsed.worktreeId,
+            chatId: parsed.chatId,
+            starting: isStarting,
+          },
+        ]
+      : [];
+  });
 }
 
 export function getChatTurnConcurrencySnapshot(): ChatTurnConcurrencySnapshot {
@@ -1179,8 +1034,6 @@ export function hasActiveChatTurnsForWorktree(
       return true;
     }
   }
-  // An accepted dispatch owns the chat before its start receipt (§6), so a
-  // hook fired in that window queues behind it.
   return (
     getChatTurnOwnership().isBound() &&
     Array.from(canonicalDispatchKeys).some((key) => key.startsWith(prefix))
@@ -1200,18 +1053,12 @@ let pendingShutdownEntries: InterruptedChatRecord[] = [];
 const pendingSessionCreations = new Map<symbol, AgentSessionOptions>();
 
 interface SessionAcquisitionLifecycle {
+  reloadSignal?: AbortSignal;
   onRemoved?: () => void;
   drainEventsBeforeRemoval?: () => Promise<void>;
-  /**
-   * The send chose, at this policy revision, to keep a session an
-   * organization change retired, for its running background work. A later
-   * change voids the choice.
-   */
   keepsRetiredSessionAtRevision?: number;
 }
 
-// A backstop for a caller outside a turn run, which holds no turn preparation:
-// an idle release also yields to one that may have read the session it would end.
 function hasPendingSessionCreation(key: string): boolean {
   for (const opts of Array.from(pendingSessionCreations.values())) {
     if (sessionKey(opts.projectId, opts.worktreeId, opts.chatId) === key)
@@ -1251,10 +1098,6 @@ async function getOrCreateSessionWithoutStartReservation(
   }
 }
 
-/**
- * A bare gateway id saved before gateway ids were namespaced runs on the
- * session owner's own gateway row, not whichever gateway shares the id.
- */
 function withOwnerGatewayModel(
   opts: AgentSessionOptions,
   owner: WorkOwner | undefined,
@@ -1285,8 +1128,6 @@ async function getOrCreateSessionImpl(
 ): Promise<AgentSession> {
   if (sessionShutdownStarted)
     throw new Error('Application is stopping. Resume this chat after restart.');
-  // Read before any policy or route check below: a change during them leaves
-  // the session with an old stamp, so no prompt is handed to it.
   const policyRevision = sessionPolicyRevision;
   let opts = requestedOpts;
   if (
@@ -1325,7 +1166,6 @@ async function getOrCreateSessionImpl(
     : (opts.globalInstructionsBlock ?? '');
   const effectiveOpts: AgentSessionOptions = {
     ...sessionIdentityOpts,
-    // CAN-8019 (A3): a turn holding a republish grant is told the action.
     systemPromptAppend: withArtifactRepublishRunNote(
       appendUserOverallPreferencesBlock(
         opts.systemPromptAppend,
@@ -1335,8 +1175,6 @@ async function getOrCreateSessionImpl(
     ),
   };
   const host = agentSessionHostPort();
-  // Stale session routing reaches neither the account proxy choice nor the
-  // spawned session (CAN-4200).
   if (
     !host.effectiveTabAiCreditsRouting(
       effectiveOpts.aiCreditsRouting,
@@ -1346,10 +1184,6 @@ async function getOrCreateSessionImpl(
     delete effectiveOpts.aiCreditsRouting;
   }
   await ensureProviderAuthBaselineForSession(providerType);
-  // A chat that chose its Claude sign-in over the account proxy (CAN-10320)
-  // bills it like "My subscription": never AI Credits. Its choice joins the
-  // routing signature, so changing it recreates only this chat's session, at
-  // its next turn.
   if (providerType === 'claude' || providerType === 'codex') {
     await host.prepareAccountProxyChatRoutes(providerType);
     if (host.accountProxyChatUsesNativeSignIn(providerType, key))
@@ -1382,16 +1216,8 @@ async function getOrCreateSessionImpl(
     throw new Error(
       'The account proxy connection for this continuation is unavailable.',
     );
-  // The policy gate runs before the session-reuse branch on purpose. A chat
-  // opened while a model was still allowed keeps a live, option-matching entry
-  // in `sessions` forever; checking only on the create/teardown path would let
-  // that chat run on a now-blocked model indefinitely, because the background
-  // policy re-probe only refreshes in-memory policy state and never inspects
-  // the sessions map. Refusing here also tears the stale entry down so the next
-  // turn cannot resurrect it.
   if (await host.isModelBlockedByStoredPolicy(selectedModel, workOwner)) {
-    // Only the session this request read: one registered during the check
-    // runs on a model the verdict never covered.
+    lifecycle?.reloadSignal?.throwIfAborted();
     const blocked = sessions.get(key);
     if (existing && blocked?.session === existing.session) {
       await destroySessionEntry(key, blocked, 'getOrCreateSession');
@@ -1414,10 +1240,6 @@ async function getOrCreateSessionImpl(
     });
     throw new Error('This model is blocked by your organization policy.');
   }
-  // The final, per-turn recheck. The send funnels refuse the same route
-  // before saving; this one runs after the message is saved, so its refusal
-  // carries the `session` stage, which no send boundary or queue treats as a
-  // pre-save refusal: it never hands the draft back or replays the message.
   await host.assertTurnModelGatewayRoute(
     selectedModel,
     providerType,
@@ -1425,9 +1247,7 @@ async function getOrCreateSessionImpl(
     'session',
   );
 
-  // Decide against the key's entry as it is now: during the awaits above
-  // another teardown may have detached the one read at entry, and a successor
-  // may have registered in its place.
+  lifecycle?.reloadSignal?.throwIfAborted();
   const current = sessions.get(key);
   if (current) {
     const retired =
@@ -1448,8 +1268,6 @@ async function getOrCreateSessionImpl(
       current.managedDelegationMode = effectiveOpts.managedDelegationMode;
       return current.session;
     }
-    // Persist field names only. Prompts, environment values, credentials and
-    // routing signatures must not appear in this replacement diagnostic.
     recordSessionDiagnostic(key, current, {
       kind: 'session_replaced',
       changedOptions: [
@@ -1462,15 +1280,11 @@ async function getOrCreateSessionImpl(
       ],
     });
     markSessionTeardownCause(key, 'recycle');
-    // A retired session is replaced under the turn being prepared, so the
-    // chat's open turn record is that turn's, not the old session's.
     await destroySessionEntry(key, current, 'getOrCreateSession', {
       keepsOpenTurn: retired,
     });
   }
 
-  // Decided once here, with the session's own owner, and handed to the
-  // session, so its billing label and its route cannot disagree.
   const accountProxyRouting: 'proxy' | 'off' =
     (providerType === 'claude' || providerType === 'codex') &&
     !host.isAiCreditsChosenOverAccountProxy(
@@ -1498,8 +1312,6 @@ async function getOrCreateSessionImpl(
     providerType,
     interfacePort,
   );
-  // Checked after the last await, so a stop or a Codex sign-in that began
-  // while either await was pending still keeps this session from starting.
   if (sessionShutdownStarted)
     throw new Error('Application is stopping. Resume this chat after restart.');
   if (
@@ -1507,20 +1319,28 @@ async function getOrCreateSessionImpl(
     authenticationEpoch !== codexAuthenticationEpoch
   )
     throw new Error('Chat paused for Codex sign-in.');
+  lifecycle?.reloadSignal?.throwIfAborted();
+  const starts = executionHarness === 'claude' ? claudeStarts() : undefined;
   const session = provider.createSession(
-    { ...effectiveOpts, accountProxyRouting },
+    {
+      ...effectiveOpts,
+      accountProxyRouting,
+      ...(starts && {
+        agentSettings: createClaudeSessionSettings({
+          gate: starts.gate,
+          folder: effectiveOpts.cwd,
+          tell: (notice) => starts.tellChat(effectiveOpts, notice),
+        }),
+      }),
+    },
     onEvent,
     interfacePort,
   );
-  // The provider registers the session synchronously inside createSession;
-  // stamp the routing signature it was created under so the next turn can detect
-  // an effective routing change (on-quota trip / reset, mode flip) and recreate.
   const created = sessions.get(key);
   if (created) {
     created.onRemoved = lifecycle?.onRemoved;
     created.drainEventsBeforeRemoval = lifecycle?.drainEventsBeforeRemoval;
     created.policyRevision = policyRevision;
-    // It may have read part of the old policy, and no running judgement saw it.
     if (
       sessionPolicyChangesInProgress > 0 ||
       policyRevision !== sessionPolicyRevision
@@ -1564,7 +1384,6 @@ async function getOrCreateSessionImpl(
       > => {
         const capabilities = readSteeringCapabilities();
         const current = sessions.get(key);
-        // Withdrawal and Interrupt remain available for its already-owned input.
         if (current?.session !== session) {
           return steerCapabilitiesForSessionSettings(capabilities, {
             current: false,
@@ -1600,14 +1419,6 @@ async function getOrCreateSessionImpl(
 
 const sessionCreationLanes = new Map<string, Promise<void>>();
 
-/**
- * Runs one chat's session creations one at a time, in arrival order
- * (CAN-4833). The slot is taken synchronously, so the order matches the order
- * in which `getOrCreateRoutedSession` installed its event routes and the
- * latest request's session ends up registered. Teardowns never take a lane: a
- * creation awaits teardowns, and its auth baseline check can invalidate
- * sessions from inside the lane.
- */
 async function withSessionCreationLane<T>(
   key: string,
   operation: () => Promise<T>,
@@ -1703,12 +1514,6 @@ function createSessionMatchContext(
   };
 }
 
-/**
- * Resolve the owner a read-only comparison would use without binding it into
- * the session-capture map. Background sends have a persisted execution context
- * that may supersede a previously captured owner; interactive sends retain the
- * existing capture and only peek at it.
- */
 async function resolveReadOnlySessionWorkOwner(
   opts: AgentSessionOptions,
   existing: ActiveSession,
@@ -1760,7 +1565,6 @@ function getSessionChangedOptionNames(
   existing: ActiveSession,
   opts: AgentSessionOptions,
   context: SessionMatchContext,
-  includeCapabilitySnapshot = true,
 ): string[] {
   const comparisons: [string, unknown, unknown][] = [
     [
@@ -1808,25 +1612,18 @@ function getSessionChangedOptionNames(
     ['authGeneration', existing.authGeneration, context.currentAuthGeneration],
     ['routing', existing.aiCreditsRoutingSignature, context.routingSignature],
   );
-  if (includeCapabilitySnapshot) {
-    comparisons.push(
-      [
-        'systemPromptAppend',
-        existing.systemPromptAppend,
-        opts.systemPromptAppend,
-      ],
-      [
-        'codeGraphToolsAdvertised',
-        existing.codeGraphToolsAdvertised,
-        opts.codeGraphToolsAdvertised ?? false,
-      ],
-      [
-        'sessionApprovalRules',
-        true,
-        sessionApprovalRulesReusable(existing, opts),
-      ],
-    );
-  }
+  comparisons.push(
+    [
+      'systemPromptAppend',
+      existing.systemPromptAppend,
+      opts.systemPromptAppend,
+    ],
+    [
+      'sessionApprovalRules',
+      true,
+      sessionApprovalRulesReusable(existing, opts),
+    ],
+  );
   return comparisons
     .filter(([, before, after]) => before !== after)
     .map(([name]) => name);
@@ -1840,12 +1637,6 @@ function sessionMatchesOptions(
   return getSessionChangedOptionNames(existing, opts, context).length === 0;
 }
 
-/**
- * Whether the session's live rules have the same effect as the requested
- * rules. A revoked grant or a new deny rule replaces the session, and so does
- * one narrowed for an earlier turn, so a later turn gets the chat's grants
- * back. Options that name no rules leave them unchecked.
- */
 function sessionApprovalRulesReusable(
   existing: ActiveSession,
   opts: AgentSessionOptions,
@@ -1860,11 +1651,6 @@ function sessionApprovalRulesReusable(
   );
 }
 
-/**
- * Narrows a live session's rules, in place, to `rules`: removes the allow
- * rules `rules` does not hold and adds its deny rules. Grants `rules` holds
- * that the session lacks are not added.
- */
 export function restrictSessionApprovalRules(
   projectId: string,
   worktreeId: string,
@@ -1880,7 +1666,6 @@ export function restrictSessionApprovalRules(
   live.push(...sendDenyRulesBeyond(live, rules));
 }
 
-/** The looser of two modes; an unknown mode (undefined) is the loosest. */
 function looserApprovalMode(
   a: ApprovalMode | undefined,
   b: ApprovalMode | undefined,
@@ -1889,18 +1674,6 @@ function looserApprovalMode(
   return isStricterApprovalMode(a, b) ? b : a;
 }
 
-/**
- * Records the approval authority the session has applied, read to decide
- * what may steer into it and what its agent may do (CAN-4821).
- * `getAppliedApprovalRules` returns `rules`, the live list the provider's
- * approvals read and `restrictSessionApprovalRules` narrows in place. Every
- * `setApprovalMode` call goes through `getAppliedApprovalMode`'s record.
- * Providers can apply a switch before it settles, or keep part of a failed
- * one, so while calls are pending, and after a window of overlapping calls in
- * which one failed, it reports the loosest mode in play. Once every call in a
- * window succeeds it reports the loosest mode they set, since the order the
- * provider applied them is unknown.
- */
 function trackAppliedApproval(
   session: AgentSession,
   createdWith: ApprovalMode | undefined,
@@ -1946,16 +1719,6 @@ function trackAppliedApproval(
   };
 }
 
-function sessionIdentityMatchesOptions(
-  existing: ActiveSession,
-  opts: AgentSessionOptions,
-  context: SessionMatchContext,
-): boolean {
-  return (
-    getSessionChangedOptionNames(existing, opts, context, false).length === 0
-  );
-}
-
 function isRecognizedManagedDelegationSurface(
   surface: AgentSessionOptions['managedDelegationSurface'],
 ): boolean {
@@ -1977,12 +1740,6 @@ function managedDelegationModesShareProviderSession(
   );
 }
 
-/**
- * Returns whether {@link getOrCreateSession} would reuse the current logical
- * session for these exact options. Callers that snapshot immutable session
- * capabilities can use this before carrying a prior snapshot into a turn that
- * may instead replace the provider session.
- */
 export async function canReuseSession(
   opts: AgentSessionOptions,
 ): Promise<boolean> {
@@ -1997,12 +1754,6 @@ export async function canReuseSession(
   );
 }
 
-/**
- * Compare the live session with dispatch options without changing its owner
- * capture or probing provider authentication. The latter can call the raw
- * provider status endpoint and publish auth invalidation; normal dispatch
- * performs that baseline check before making its reuse decision.
- */
 export async function getSessionChangedOptions(
   opts: AgentSessionOptions,
 ): Promise<string[]> {
@@ -2016,32 +1767,6 @@ export async function getSessionChangedOptions(
     : [];
 }
 
-/**
- * Returns whether the current session still has the same logical identity when
- * only its injected prompt or immutable Code Graph capability snapshot differs.
- * This lets callers recreate a provider session for live prompt changes without
- * accidentally replacing the logical session's captured capability.
- */
-export async function canPreserveSessionCapabilitySnapshot(
-  opts: AgentSessionOptions,
-): Promise<boolean> {
-  const comparison = await getReadOnlySessionComparison(opts);
-  return (
-    comparison !== undefined &&
-    sessionIdentityMatchesOptions(
-      comparison.existing,
-      comparison.options,
-      comparison.context,
-    )
-  );
-}
-
-/**
- * Compute the AI Credits routing signature a session should be created under, so
- * a changed effective decision (on-quota trip/reset, mode flip, per-session
- * override) forces recreation. Only Claude/Codex participate; other providers
- * are always `'native'`. Cheap: reads cached mode + in-memory quota state.
- */
 export function resolveSessionRoutingSignature(
   opts: AgentSessionOptions,
   providerType: AgentProviderType,
@@ -2049,11 +1774,6 @@ export function resolveSessionRoutingSignature(
   if (providerType !== 'claude' && providerType !== 'codex')
     return resolveAiCreditsRoutingSignature(opts, providerType);
   const host = agentSessionHostPort();
-  // A chat on its Claude login (CAN-10320) is billed like "My
-  // subscription", and says so, so choosing it or leaving it recreates the
-  // session even when the subscription choice was already on. Synchronous:
-  // getOrCreateSessionImpl loads the choices first, and a read-only
-  // comparison only ever meets a session created that way.
   const nativeSignIn = host.accountProxyChatUsesNativeSignIn(
     providerType,
     sessionKey(opts.projectId, opts.worktreeId, opts.chatId),
@@ -2062,9 +1782,6 @@ export function resolveSessionRoutingSignature(
     nativeSignIn ? { ...opts, subscriptionBillingOverride: true } : opts,
     providerType,
   );
-  // The account proxy settings join the signature, so turning the proxy or
-  // keep-on-one-account on or off recreates the session (CAN-4020). Whether
-  // the proxy took the session is recorded on its registry entry instead.
   const proxy = host.accountProxySettingsSignature(providerType);
   const signature = `${proxy ? `${base}|${proxy}` : base}${
     nativeSignIn ? '|claude-sign-in' : ''
@@ -2074,12 +1791,6 @@ export function resolveSessionRoutingSignature(
     : signature;
 }
 
-/**
- * The signature of a session routed through an owner's AI gateway. It names
- * the organization, the gateway (CAN-10012), its URL and the model, so a
- * chat that moves to another gateway, even one serving the same upstream
- * vendor at the same URL, gets a fresh session with that gateway's key.
- */
 function orgGatewayRoutingSignature(
   route: Pick<GatewayModelEntry, 'organizationId' | 'aiGatewayId' | 'baseUrl'>,
   model: string | undefined,
@@ -2103,40 +1814,17 @@ function resolveAiCreditsRoutingSignature(
     return 'native';
   }
   const host = agentSessionHostPort();
-  // Stale session routing leaves the routed bucket, so the session recreates
-  // on the subscription lane (CAN-4200).
   const aiCreditsRouting = host.effectiveTabAiCreditsRouting(
     opts.aiCreditsRouting,
     billedProviderFor(providerType),
   );
-  // A gateway-only model has no native provider that could bill it, so the
-  // session running it is routed by definition — `resolveCodexAiCreditsRouting`
-  // forces the gateway for exactly this case regardless of mode or native auth,
-  // and the renderer's `resolveChatBillingFramework` locks the picker to AI
-  // Credits for the same reason. Without this branch the signature is
-  // model-independent (`'native'` for a signed-in user with routing off), so
-  // switching a live chat from a natively-billable model to a gateway-only one
-  // matched the stale signature, reused the session, and never re-ran its
-  // one-time routing preparation. The turn then reached the native app-server
-  // as a raw model id and came back as "The '<model>' model is not supported
-  // when using Codex with a ChatGPT account."
-  //
-  // Placed above the subscription override on purpose: an override cannot be
-  // honored for a model no subscription can pay for, so `'native-forced'` would
-  // report native while the spawn routes through the gateway anyway.
   if (isGatewayOnlyModel(opts.model)) {
     const route = resolveGatewayModelEntry(opts.model);
     return route?.origin === 'org-gateway'
       ? orgGatewayRoutingSignature(route, opts.model)
       : `routed:${opts.model ?? ''}`;
   }
-  // An explicit per-chat subscription override forces native billing and beats
-  // the global mode. Use a distinct bucket so flipping the toggle recreates the
-  // live session instead of reusing a stale routed/native session; the
-  // authoritative async resolution still runs at spawn.
-  //
   if (opts.subscriptionBillingOverride) return 'native-forced';
-  // Explicit subscription selection takes precedence over stale session routing.
   if (aiCreditsRouting?.active) {
     const model = aiCreditsRouting.modelId ?? opts.model;
     const route = resolveGatewayModelEntry(model);
@@ -2149,19 +1837,6 @@ function resolveAiCreditsRoutingSignature(
     providerType,
   );
   if (!activation) {
-    // No mode-driven activation, but a confirmed missing native login changes
-    // the outcome, so the signature must say so. In any mode except `off` it
-    // routes through AI Credits (`no-native-auth`); otherwise a credits-routed session
-    // would report `'native'` and mis-attribute its account scope and
-    // `aiCreditsRouted` turn metadata. In `off` mode the turn is refused with
-    // `no_billing_source` (CAN-7062); its own bucket recreates the session after
-    // either remedy (signing in moves it to `'native'`, choosing credits or
-    // switching off `off` moves it to `routed:`). The bucket does not start
-    // with `routed:`, so it counts as not routed.
-    //
-    // `peekSignedOutBillingRoute` is cache-only and synchronous, honoring
-    // this function's cheapness contract, and degrades to today's `'native'`
-    // when the auth cache is cold or probe-failed or the mode is unloaded.
     const signedOut = host.peekSignedOutBillingRoute(providerType);
     if (signedOut === 'routes') return `routed:${opts.model ?? ''}`;
     return signedOut;
@@ -2177,8 +1852,6 @@ export function getSession(
   return sessions.get(sessionKey(projectId, worktreeId, chatId))?.session;
 }
 
-/** The selections materialized into the current provider session. */
-/** Whether the chat's registered session allows deferred tools (CAN-8830). */
 export function getSessionDeferredToolsAllowed(
   projectId: string,
   worktreeId: string,
@@ -2197,11 +1870,6 @@ export function getSessionPluginSelections(
     ?.pluginSelections;
 }
 
-/**
- * Inherited plugin-defaults revision (global plus the chat's workspace, see
- * `getInheritedPluginDefaultsRevision`) the current session was created
- * under, or `undefined` for surfaces that do not inherit defaults.
- */
 export function getSessionGlobalPluginDefaultsRevision(
   projectId: string,
   worktreeId: string,
@@ -2211,7 +1879,6 @@ export function getSessionGlobalPluginDefaultsRevision(
     ?.inheritedPluginDefaultsRevision;
 }
 
-/** Drain the existing event owner without disposing a reusable provider query. */
 export async function drainChatSessionEvents(
   projectId: string,
   worktreeId: string,
@@ -2239,13 +1906,6 @@ export function getSessionExecutionHarness(
     ?.executionHarness;
 }
 
-/**
- * True iff the live session for a chat is routing its LLM traffic through the
- * AI Credits gateway proxy rather than the native provider subscription. Read
- * from the session's routing signature (`routed:<model>`); `'native'` and
- * `'native-forced'` (explicit subscription override) both return `false`.
- * Returns `false` when there is no live session.
- */
 export function isSessionAiCreditsRouted(
   projectId: string,
   worktreeId: string,
@@ -2254,18 +1914,6 @@ export function isSessionAiCreditsRouted(
   return getSessionAiCreditsRoutedState(projectId, worktreeId, chatId) === true;
 }
 
-/**
- * Tri-state form of {@link isSessionAiCreditsRouted}: `true`/`false` when a
- * live session reports its routing decision, `undefined` when no session is
- * registered.
- *
- * The distinction matters wherever "not routed" is acted on rather than merely
- * recorded. A chat is routinely idle with no session — restart the app, then
- * edit plugin or tool selections before sending anything — and collapsing that
- * absence into `false` makes an AI Credits chat look native, which downgrades
- * its persisted Codex reasoning route family and strips cached reasoning from
- * the rebuilt thread.
- */
 export function getSessionAiCreditsRoutedState(
   projectId: string,
   worktreeId: string,
@@ -2273,31 +1921,38 @@ export function getSessionAiCreditsRoutedState(
 ): boolean | undefined {
   const active = sessions.get(sessionKey(projectId, worktreeId, chatId));
   if (!active) return undefined;
-  // A session the account proxy took is billed to a proxy account.
   if (active.accountProxyRouted) return false;
   return active.aiCreditsRoutingSignature.startsWith('routed:');
 }
 
-/**
- * Record the route a session actually applied. Accounts can stop being ready
- * between creation and spawn, and a model only AI Credits serves skips the
- * proxy, so the creation-time decision is only a starting point.
- */
 export function recordSessionAccountProxyRoute(
   key: string,
   routed: boolean,
 ): void {
   const entry = sessions.get(key);
-  if (entry) entry.accountProxyRouted = routed;
-  // The open turn's audit entry was started from the creation-time decision.
+  if (entry) {
+    entry.accountProxyRouted = routed;
+    entry.nativeLogin = undefined;
+  }
   getExecutionObservabilityIngest().setChatTurnAccountProxyRouted(key, routed);
 }
 
-/**
- * True when the account proxy serves this chat's live session. Its failures
- * belong to a proxy account, so they must never be treated as the user's own
- * provider sign-in or quota running out.
- */
+export function recordSessionNativeLogin(key: string, native: boolean): void {
+  const entry = sessions.get(key);
+  if (entry) entry.nativeLogin = native;
+}
+
+export function isSessionNativeLogin(
+  projectId: string,
+  worktreeId: string,
+  chatId: string,
+): boolean {
+  return (
+    sessions.get(sessionKey(projectId, worktreeId, chatId))?.nativeLogin ===
+    true
+  );
+}
+
 export function isSessionAccountProxyRouted(
   projectId: string,
   worktreeId: string,
@@ -2309,17 +1964,6 @@ export function isSessionAccountProxyRouted(
   );
 }
 
-/**
- * Return chat IDs for sessions that are actively processing a foreground turn.
- * Sessions that are registered but idle between turns are excluded so
- * that a renderer reload does not incorrectly restore 'streaming' status.
- * A queued-but-not-yet-dequeued message is included because the renderer
- * has already accepted the user's message and should keep the turn visible
- * while provider startup work completes.
- * Background-only work is intentionally excluded here: `hasActiveChatWork()`
- * and `activeBackgroundTaskCount` still protect unloads and diagnostics, but a
- * terminal foreground result should not restore a chat tab as streaming.
- */
 export function getActiveChatIds(
   projectId: string,
   worktreeId: string,
@@ -2337,10 +1981,6 @@ export function getActiveChatIds(
   return chatIds;
 }
 
-/**
- * True while a Codex root turn is paused for user input and may resume when
- * the provider emits its continuation event.
- */
 export function hasPendingCodexContinuation(
   projectId: string,
   worktreeId: string,
@@ -2352,19 +1992,6 @@ export function hasPendingCodexContinuation(
   );
 }
 
-/**
- * Return a `ChatActiveSessionInfo` entry for every live session registered
- * with the session manager under the given project/worktree, regardless of
- * whether the session is actively processing a turn. Idle (between-turn)
- * sessions are included with `turnActive: false` so the renderer can
- * distinguish "no live session" from "live but idle session" during
- * post-crash restore.
- *
- * Each entry's `projectId`, `worktreeId`, and `chatId` are parsed from the
- * session key via `parseSessionKey(...)` — not stored separately on
- * `ActiveSession`. `providerType` always reflects the true provider for the
- * session (never a hardcoded default).
- */
 function toChatActiveSessionInfo(
   key: string,
   entry: ActiveSession,
@@ -2404,7 +2031,6 @@ function toChatActiveSessionInfo(
   };
 }
 
-/** The applied settings of a running turn, for a pending-change comparison. */
 function turnSettingsInfo(
   key: string,
   entry: ActiveSession,
@@ -2436,29 +2062,15 @@ export function getActiveSessionCapabilityProfile(
   projectId: string,
   worktreeId: string,
   chatId: string,
-):
-  | Pick<
-      ActiveSession,
-      'assistantMode' | 'codeGraphToolsAdvertised' | 'interfaceTools'
-    >
-  | undefined {
+): Pick<ActiveSession, 'assistantMode' | 'interfaceTools'> | undefined {
   const session = sessions.get(buildSessionKey(projectId, worktreeId, chatId));
   if (!session) return undefined;
   return {
     assistantMode: session.assistantMode,
-    codeGraphToolsAdvertised: session.codeGraphToolsAdvertised,
     interfaceTools: session.interfaceTools ?? [],
   };
 }
 
-/**
- * Return a `ChatActiveSessionInfo` entry for every live session registered
- * with the session manager, across all projects/worktrees. Unlike
- * `getActiveSessionInfos`, this is not scoped to a single project/worktree —
- * it is used by cross-workspace surfaces (e.g. the usage-limited-chats list
- * IPC backing the account-change resume modal) that need to know about live
- * sessions anywhere in the app, not just within one worktree.
- */
 export function getAllActiveSessionInfos(): ChatActiveSessionInfo[] {
   const infos: ChatActiveSessionInfo[] = [];
 
@@ -2469,11 +2081,6 @@ export function getAllActiveSessionInfos(): ChatActiveSessionInfo[] {
   return infos;
 }
 
-/**
- * Queue an MCP reload on every live Codex session that owns the just-authorized
- * proxy route. Active turns are then steered so the agent can opt into the
- * Codex-only immediate restart when the current request needs that server.
- */
 export async function refreshCodexSessionsAfterMcpOAuth(input: {
   serverId: string;
   configId: string;
@@ -2499,8 +2106,6 @@ export async function refreshCodexSessionsAfterMcpOAuth(input: {
           '<system_instruction>An MCP server is now connected and its refresh is queued for the next Codex turn. If the current request actually needs the newly connected MCP, end this turn by calling ImmediateTurnRestart. Otherwise continue normally and do not call the restart tool.</system_instruction>',
         );
       } catch (error) {
-        // A session can finish or its worker can exit between OAuth callback
-        // and refresh. Other matching sessions must still be refreshed.
         logMainProcessWarn(
           `[session-manager] Failed to refresh MCP ${input.serverId}/${input.configId} for a Codex session`,
           error,
@@ -2516,63 +2121,65 @@ export async function destroySession(
   chatId: string,
   options?: {
     suppressObservabilityInterrupt?: boolean;
-    /**
-     * A recycle (model, provider, approval-mode or plugin change, or a
-     * recreate-on-next-turn) replaces only the provider session. The chat's
-     * managed delegations belong to the chat, so the old session detaches from
-     * them and the next session attaches. Without it, destroying the session
-     * also closes the chat's delegation scope, as closing a chat does.
-     */
+    ifCurrentRoute?: { session: AgentSession; onRemoved: () => void };
     retainDelegations?: boolean;
+    closesChat?: boolean;
+    isStillMeant?: () => boolean;
   },
 ): Promise<void> {
+  const isMeant = (): boolean =>
+    options?.closesChat === true || options?.isStillMeant?.() !== false;
+  if (!isMeant()) return;
+  const key = sessionKey(projectId, worktreeId, chatId);
+  const named = sessions.get(key);
   if (
     options?.retainDelegations !== true &&
     needsDelegationScopeClose({ projectId, worktreeId })
   )
     await closeDelegationScope({ projectId, worktreeId, chatId });
-  suppressCodexAuthenticationRecovery({ projectId, worktreeId, chatId });
-  const key = sessionKey(projectId, worktreeId, chatId);
   const entry = sessions.get(key);
+  if (entry && entry !== named && options?.closesChat !== true) return;
+  if (!isMeant()) return;
+  const expected = options?.ifCurrentRoute;
+  if (
+    expected &&
+    (entry?.session !== expected.session ||
+      entry.onRemoved !== expected.onRemoved)
+  )
+    return;
+  void suppressCodexAuthenticationRecovery({ projectId, worktreeId, chatId });
   if (!entry) return Promise.resolve();
   const finishRemoval = detachSessionForTeardown(key, entry);
   rejectAllForSession(key);
-  // The provider can take seconds to exit, and a successor may register under
-  // the key meanwhile; the key-scoped steps below are then the successor's.
-  return (
-    entry.session
-      .destroy()
-      // After the provider exits, so the tail its tasks wrote on the way out
-      // still reaches the renderer before the pollers are discarded.
-      .finally(() =>
-        isSessionKeyReplaced(key, entry)
-          ? undefined
-          : flushAndStopOutputPollingForSession(key),
-      )
-      .finally(() => notifySessionEndedBackgroundTasks(key, entry))
-      .finally(() => {
-        if (
-          options?.suppressObservabilityInterrupt !== true &&
-          !isSessionKeyReplaced(key, entry)
-        ) {
-          getExecutionObservabilityIngest().interruptMatchingEntries(
-            `chat:${key}`,
-          );
-        }
-      })
-      .finally(finishRemoval)
-      .finally(() => {
-        if (!isSessionKeyReplaced(key, entry))
-          agentSessionHostPort().cleanupChatSkillPluginDir(
-            projectId,
-            worktreeId,
-            chatId,
-          );
-      })
-  );
+  return entry.session
+    .destroy()
+    .finally(() =>
+      isSessionKeyReplaced(key, entry)
+        ? undefined
+        : flushAndStopOutputPollingForSession(key),
+    )
+    .finally(() => notifySessionEndedBackgroundTasks(key, entry))
+    .finally(() => {
+      if (
+        options?.suppressObservabilityInterrupt !== true &&
+        !isSessionKeyReplaced(key, entry)
+      ) {
+        getExecutionObservabilityIngest().interruptMatchingEntries(
+          `chat:${key}`,
+        );
+      }
+    })
+    .finally(finishRemoval)
+    .finally(() => {
+      if (!isSessionKeyReplaced(key, entry))
+        agentSessionHostPort().cleanupChatSkillPluginDir(
+          projectId,
+          worktreeId,
+          chatId,
+        );
+    });
 }
 
-/** Destroy all sessions for a given worktree (called before worktree deletion). */
 export async function destroyWorktreeSessions(
   projectId: string,
   worktreeId: string,
@@ -2591,9 +2198,6 @@ export async function destroyWorktreeSessions(
   for (const { key, entry } of toDestroy) {
     const onRemoved = entry.onRemoved;
     const drainEventsBeforeRemoval = entry.drainEventsBeforeRemoval;
-    // Remove the session from the active map immediately, but keep its event
-    // router installed while provider teardown emits and durably commits any
-    // terminal events.
     entry.onRemoved = undefined;
     removeSessionEntry(key);
     rejectAllForSession(key);
@@ -2630,11 +2234,9 @@ export async function destroyWorktreeSessions(
     }
   }
 
-  // Clean up synthesized skill-plugin directories for this worktree
   agentSessionHostPort().cleanupWorktreeChatPluginDirs(projectId, worktreeId);
 }
 
-/** Stop providers, drain their terminal events, then record interrupted work. */
 export async function destroyAllSessions(
   options: { recordInterrupted?: boolean } = {},
 ): Promise<void> {
@@ -2643,10 +2245,8 @@ export async function destroyAllSessions(
   if (options.recordInterrupted) {
     await Promise.all(
       entries.map(async ([key, entry]) => {
-        const drainEventsBeforeRemoval = entry.drainEventsBeforeRemoval;
-        entry.drainEventsBeforeRemoval = undefined;
         try {
-          await drainEventsBeforeRemoval?.();
+          await entry.drainEventsBeforeRemoval?.();
         } catch (error) {
           // eslint-disable-next-line no-console
           console.error(
@@ -2666,11 +2266,9 @@ export async function destroyAllSessions(
         Boolean(entry.codexContinuationRevivalTurn),
     )
     .map(([key, entry]) => {
-      // Resume recognizes its own accepted prompt only by the interrupted turn.
       const interruptedUserMessageId = providerTurnUserMessageId(key, entry);
       return {
         entry,
-        // Read before teardown ends the turn (CAN-10059).
         turnActive: entry.turnActive,
         interruptedChat: {
           ...parseSessionKey(key),
@@ -2717,12 +2315,8 @@ export async function destroyAllSessions(
       }
     }),
   );
-  // Catch pollers whose sessions were already removed before shutdown began.
   agentSessionHostPort().backgroundAndQueue.stopAllOutputPolling();
   claudeDurableCronIds.clear();
-  // CAN-10059: every chat whose turn was running, never one waiting for the
-  // person, before the registry write can fail. The next launch keeps only a
-  // Bot's: a Bot project's chat or a Bot-created task's (CAN-10390 R2).
   if (options.recordInterrupted)
     agentSessionHostPort().backgroundAndQueue.noteInterruptedBotChats?.(
       interrupted
@@ -2747,8 +2341,6 @@ export async function destroyAllSessions(
   }
   const failures = stopped.filter((result) => result.status === 'rejected');
   if (failures.length) {
-    // Provider transports may already be gone during app shutdown. Interrupted
-    // work has been recorded above, so disposal remains best-effort.
     // eslint-disable-next-line no-console
     console.error(
       'Failed to stop one or more chat sessions:',
@@ -2757,12 +2349,11 @@ export async function destroyAllSessions(
   }
 }
 
-/** A manual Stop wins over an in-flight sign-in checkpoint write. */
 export function suppressCodexAuthenticationRecovery(target: {
   projectId: string;
   worktreeId: string;
   chatId: string;
-}): void {
+}): Promise<boolean> {
   const recovery = authenticationRecovery;
   const key = sessionKey(target.projectId, target.worktreeId, target.chatId);
   let activeAttemptId: string | undefined;
@@ -2770,15 +2361,17 @@ export function suppressCodexAuthenticationRecovery(target: {
     recovery.suppressed.add(key);
     activeAttemptId = recovery.attemptId;
   }
-  void Promise.resolve()
+  let ended = false;
+  return Promise.resolve()
     .then(async () => {
       const backgroundAndQueue = agentSessionHostPort().backgroundAndQueue;
       const attemptId =
-        activeAttemptId ??
-        backgroundAndQueue.releaseAuthenticationPauseForStop(target);
+        (await backgroundAndQueue.releaseAuthenticationPauseForStop(
+          target,
+          activeAttemptId,
+        )) ?? activeAttemptId;
       if (!attemptId) return;
-      if (activeAttemptId)
-        backgroundAndQueue.releaseAuthenticationPause(target, activeAttemptId);
+      ended = true;
       await backgroundAndQueue.clearAuthenticationInterruptedChat(
         target,
         attemptId,
@@ -2786,7 +2379,8 @@ export function suppressCodexAuthenticationRecovery(target: {
     })
     .catch((error: unknown) =>
       logMainProcessWarn('Could not clear login recovery after Stop.', error),
-    );
+    )
+    .then(() => ended);
 }
 
 export function getCodexAuthenticationActiveWorkCount(): number {
@@ -2805,7 +2399,6 @@ export function getCodexAuthenticationActiveWorkCount(): number {
   );
 }
 
-/** Close session admission synchronously; retain interrupted work before login. */
 export function pauseCodexSessionsForAuthentication(attemptId: string): {
   paused: Promise<number>;
   release: () => void;
@@ -2856,7 +2449,6 @@ export function pauseCodexSessionsForAuthentication(attemptId: string): {
       chatTitle: '',
     }));
     for (const [key, entry] of entries) {
-      // Let already delivered terminal events settle before selecting work.
       await entry.drainEventsBeforeRemoval?.();
       if (sessions.get(key) !== entry) continue;
       if (
@@ -2879,11 +2471,19 @@ export function pauseCodexSessionsForAuthentication(attemptId: string): {
         });
       }
     }
-    await Promise.all(
+    const pauses = await Promise.allSettled(
       interrupted.map((target) =>
         backgroundAndQueue.pauseForAuthentication(target, attemptId),
       ),
     );
+    const refused = pauses.find((result) => result.status === 'rejected');
+    if (refused?.status === 'rejected') {
+      for (const target of interrupted)
+        backgroundAndQueue.releaseAuthenticationPause(target, attemptId);
+      throw refused.reason instanceof Error
+        ? refused.reason
+        : new Error(String(refused.reason));
+    }
     const recorded = interrupted.filter(
       (target) =>
         isRealWorkspaceTarget(target) &&
@@ -2896,7 +2496,6 @@ export function pauseCodexSessionsForAuthentication(attemptId: string): {
         sessionKey(target.projectId, target.worktreeId, target.chatId),
       ),
     );
-    // Record before stopping: a crash during teardown still leaves recovery.
     try {
       await backgroundAndQueue.recordInterruptedChats(recorded);
     } catch (error) {
@@ -2916,8 +2515,6 @@ export function pauseCodexSessionsForAuthentication(attemptId: string): {
     const results = await Promise.allSettled(
       entries.map(async ([key, entry]) => {
         if (sessions.get(key) !== entry) return;
-        // A terminal callback may have completed while the durable record was
-        // being written. Retire the idle worker without offering a new turn.
         if (
           !entry.turnActive &&
           entry.pendingMessageCount === 0 &&
@@ -2992,20 +2589,32 @@ async function destroyMatchingSessions(
   }
 }
 
-/**
- * Another instance registered under `key` after `entry` was detached. Its
- * key-scoped state (pollers, audit entries, plugin files) is the successor's.
- */
 function isSessionKeyReplaced(key: string, entry: ActiveSession): boolean {
   const current = sessions.get(key);
   return current !== undefined && current !== entry;
 }
 
-/**
- * Detach from lookup immediately, but retain delivery until teardown writes
- * drain. Removal compares the entry, so a teardown that started from a stale
- * read never drops a successor registered under the same key.
- */
+const QUIT_LATE_EVENT_DRAIN_MS = 5_000;
+
+async function waitForQuitDrain(
+  key: string,
+  drained: Promise<void> | undefined,
+): Promise<void> {
+  if (!drained) return;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const expired = new Promise<'expired'>((resolve) => {
+    timer = setTimeout(() => resolve('expired'), QUIT_LATE_EVENT_DRAIN_MS);
+  });
+  try {
+    if ((await Promise.race([drained, expired])) === 'expired')
+      logMainProcessWarn(
+        `[session-manager] Quit stopped waiting for session events of ${key}`,
+      );
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 function detachSessionForTeardown(
   key: string,
   entry: ActiveSession,
@@ -3013,42 +2622,78 @@ function detachSessionForTeardown(
 ): () => Promise<void> {
   if (sessions.get(key) === entry) clearPresentationTurn(key);
   const { onRemoved, drainEventsBeforeRemoval } = entry;
-  // Until removal finishes, the detached process may still emit its turn.
-  sessionTeardownCounts.set(key, (sessionTeardownCounts.get(key) ?? 0) + 1);
-  let tornDown = false;
-  const endTeardown = (): void => {
-    if (tornDown) return;
-    tornDown = true;
-    const remaining = (sessionTeardownCounts.get(key) ?? 1) - 1;
-    if (remaining > 0) sessionTeardownCounts.set(key, remaining);
-    else sessionTeardownCounts.delete(key);
+  let markEnded = (): void => undefined;
+  const ended = new Promise<void>((resolve) => {
+    markEnded = resolve;
+  });
+  const teardowns = sessionTeardowns.get(key) ?? new Set<SessionTeardown>();
+  const teardown: SessionTeardown = {
+    entry,
+    ended,
+    end: () => {
+      if (!teardowns.delete(teardown)) return;
+      try {
+        if (options.deferRemoval) removeSessionEntry(key, entry);
+        onRemoved?.();
+      } catch (error) {
+        logMainProcessWarn(
+          `[session-manager] Session removal callback failed for ${key}`,
+          error,
+        );
+      } finally {
+        if (teardowns.size === 0 && sessionTeardowns.get(key) === teardowns)
+          sessionTeardowns.delete(key);
+        markEnded();
+      }
+    },
   };
+  teardowns.add(teardown);
+  sessionTeardowns.set(key, teardowns);
   entry.onRemoved = undefined;
   if (!options.deferRemoval) removeSessionEntry(key, entry);
   return async (): Promise<void> => {
     try {
-      await drainEventsBeforeRemoval?.();
+      const drained = drainEventsBeforeRemoval?.();
+      await (options.deferRemoval ? waitForQuitDrain(key, drained) : drained);
     } catch (error) {
       logMainProcessWarn(
         `[session-manager] Failed to drain session events for ${key}`,
         error,
       );
     } finally {
-      try {
-        if (options.deferRemoval) removeSessionEntry(key, entry);
-        try {
-          onRemoved?.();
-        } catch (error) {
-          logMainProcessWarn(
-            `[session-manager] Session removal callback failed for ${key}`,
-            error,
-          );
-        }
-      } finally {
-        endTeardown();
-      }
+      teardown.end();
     }
   };
+}
+
+export async function forceEndSessionTeardowns(
+  projectId: string,
+  worktreeId: string,
+  chatId: string,
+  endProcesses: (sessionInstanceId: string) => Promise<void>,
+  settleMs: number,
+): Promise<boolean> {
+  const closing = Array.from(
+    sessionTeardowns.get(sessionKey(projectId, worktreeId, chatId)) ?? [],
+  );
+  const closed = await Promise.all(
+    closing.map(async ({ entry, ended, end }) => {
+      entry.abortController.abort();
+      const onClaudeCli = sessionRunsClaudeCli(entry);
+      if (onClaudeCli) await endProcesses(getSessionInstanceId(entry.session));
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const settled = await Promise.race([
+        ended.then(() => true),
+        new Promise<boolean>((resolve) => {
+          timer = setTimeout(() => resolve(false), settleMs);
+        }),
+      ]);
+      clearTimeout(timer);
+      if (onClaudeCli) end();
+      return settled || onClaudeCli;
+    }),
+  );
+  return closed.length > 0 && closed.every(Boolean);
 }
 
 async function destroySessionEntry(
@@ -3057,8 +2702,6 @@ async function destroySessionEntry(
   logPrefix: string,
   options: { keepsOpenTurn?: boolean } = {},
 ): Promise<void> {
-  // Pending requests are keyed by chat; once a successor holds the key, the
-  // remaining ones are its own.
   const registered = sessions.get(key);
   const ownsKeyRequests = registered === undefined || registered === entry;
   const finishRemoval = detachSessionForTeardown(key, entry);
@@ -3078,22 +2721,14 @@ async function destroySessionEntry(
   }
 }
 
-/**
- * Turns being prepared, from before they acquire a session until their prompt
- * is active on it. Every chat turn's run holds one (`desktopTurnWorker`). The
- * session is neither turn-active nor queued yet, but its prompt is committed to
- * it; tearing it down would silently drop the turn. An idle release always
- * yields to one; only invalidations that opt in preserve these sessions.
- */
 const preparingTurnCounts = new Map<string, number>();
-/** Detached sessions whose removal has not finished, by key (CAN-9948). */
-const sessionTeardownCounts = new Map<string, number>();
+interface SessionTeardown {
+  readonly entry: ActiveSession;
+  readonly ended: Promise<void>;
+  readonly end: () => void;
+}
+const sessionTeardowns = new Map<string, Set<SessionTeardown>>();
 
-/**
- * Moves when an organization policy or AI gateway change begins, and again
- * when every session has been judged against it (CAN-9961). An acquisition
- * stamps its session with the value it began at.
- */
 let sessionPolicyRevision = 0;
 let sessionPolicyChangesInProgress = 0;
 const sessionPolicyChangeWaiters = new Set<() => void>();
@@ -3102,11 +2737,6 @@ export function currentSessionPolicyRevision(): number {
   return sessionPolicyRevision;
 }
 
-/**
- * Call before applying any part of a changed policy or gateway. Until the
- * returned end runs, no prepared prompt is handed to any session. The end is
- * idempotent and must run on every path.
- */
 export function beginSessionPolicyChange(): () => void {
   sessionPolicyRevision += 1;
   sessionPolicyChangesInProgress += 1;
@@ -3122,7 +2752,6 @@ export function beginSessionPolicyChange(): () => void {
   };
 }
 
-/** True once no policy change is in progress; false if that takes too long. */
 export function sessionPolicyChangesSettled(
   timeoutMs: number,
 ): Promise<boolean> {
@@ -3144,13 +2773,6 @@ function retiredByPolicyChange(entry: ActiveSession): boolean {
   return entry.recreateReasons?.has('organization') === true;
 }
 
-/**
- * The one check before a prepared prompt is handed to its session: true while
- * a policy or gateway change since the session was acquired, or still being
- * applied, means it may follow the old one. The turn must then acquire a
- * session again. Synchronous, so it runs in the tick of the send. A chat with
- * no registered session answers false: its closed session passes nothing on.
- */
 export function chatSessionAwaitsNewRoute(key: string): boolean {
   const entry = sessions.get(key);
   return (
@@ -3160,7 +2782,6 @@ export function chatSessionAwaitsNewRoute(key: string): boolean {
   );
 }
 
-/** Hold the session through turn preparation; the release is idempotent. */
 export function beginSessionTurnPreparation(key: string): () => void {
   preparingTurnCounts.set(key, (preparingTurnCounts.get(key) ?? 0) + 1);
   let released = false;
@@ -3173,14 +2794,8 @@ export function beginSessionTurnPreparation(key: string): () => void {
   };
 }
 
-/**
- * Preparations whose prompt was handed to the provider but whose turn is not
- * active yet. A provider may still await work (Claude reads its inventory)
- * between dequeuing the prompt and marking the turn active.
- */
 const handedOffTurnPreparations = new Map<string, Array<() => void>>();
 
-/** Keep a preparation hold until the session's next turn activation. */
 export function releaseSessionTurnPreparationOnActivation(
   key: string,
   release: () => void,
@@ -3205,15 +2820,6 @@ function releaseHandedOffTurnPreparations(
   for (const release of released) release();
 }
 
-/**
- * True while the session can produce a turn with no new user input, or holds
- * work that destroying it would drop or surface in the chat: a running,
- * queued or preparing turn (by the session's or canonical turn state's
- * account), undelivered steering input, a session being acquired, a turn
- * paused for user input, live background tasks, running native subagents,
- * live delegations, scheduled prompts the provider process will fire, or an
- * unanswered approval or question.
- */
 function sessionCanStartTurnOnItsOwn(
   key: string,
   entry: ActiveSession,
@@ -3237,19 +2843,6 @@ function sessionCanStartTurnOnItsOwn(
   );
 }
 
-/**
- * Durable crons (CronCreate `durable: true`) by chat. The CLI persists them to
- * `.claude/scheduled_tasks.json` but fires them only from a live process, so
- * they keep the session. Kept across Claude session replacement, since a
- * replacement process resuming the same conversation takes them over; a
- * session on another harness drops them.
- *
- * Only crons created by this app process are known. Durable crons a resumed
- * CLI reloads from disk after an app restart do not block release: a released
- * chat is left as a restarted one always was, with no CLI until its next
- * message (CAN-4834 known gap). Revisit if released chats must fire them on
- * time.
- */
 const claudeDurableCronIds = new Map<string, Set<string>>();
 
 function claudeSessionHasScheduledPrompts(
@@ -3277,11 +2870,6 @@ function noteClaudeCronToolUse(
   crons.unconfirmedToolUseIds.add(toolUseId);
 }
 
-/**
- * Stream form of the cron tool-use signal. It still counts when repository
- * settings disable hooks, which also silences the Stop hook that would clear
- * it, so such a session is kept.
- */
 function updateClaudeSessionCronToolUses(
   entry: ActiveSession,
   data: unknown,
@@ -3305,13 +2893,6 @@ function updateClaudeSessionCronToolUses(
   }
 }
 
-/**
- * Feed a Claude hook input into the session's scheduled-prompt state:
- * PreToolUse marks a cron tool use pending, PostToolUse records durable crons
- * and their deletion, and the main thread's Stop hook replaces the pending
- * state with its `session_crons` list. A Stop hook without a readable list
- * keeps the session.
- */
 export function recordClaudeSessionCronHookInput(
   key: string,
   input: unknown,
@@ -3368,7 +2949,6 @@ function recordClaudeDurableCronChange(
     : undefined;
   const responseId = response ? readRecordString(response, 'id') : undefined;
   if (toolName === 'CronCreate') {
-    // An unreadable answer to a durable request counts as durable.
     const durable =
       response?.durable === true ||
       (toolInput?.durable === true && response?.durable !== false);
@@ -3388,10 +2968,6 @@ function recordClaudeDurableCronChange(
   if (ids.size === 0) claudeDurableCronIds.delete(key);
 }
 
-/**
- * Provider-neutral form of {@link sessionCanStartTurnOnItsOwn}. A chat with no
- * live session cannot start a turn by itself.
- */
 export function chatSessionCanStartTurnOnItsOwn(
   projectId: string,
   worktreeId: string,
@@ -3402,17 +2978,10 @@ export function chatSessionCanStartTurnOnItsOwn(
   return entry !== undefined && sessionCanStartTurnOnItsOwn(key, entry);
 }
 
-/**
- * What the chat's owner says about a release once its session has gone quiet:
- * release it now, keep waiting for chat-level work to settle, or keep the
- * session and stop watching (the chat is no longer eligible).
- */
 export type IdleChatSessionReleaseDecision = 'release' | 'wait' | 'retain';
 
 interface IdleSessionRelease {
   target: { projectId: string; worktreeId: string; chatId: string };
-  // The provider session, not its entry: re-registering the same session
-  // replaces the entry with a new one around it.
   session: AgentSession;
   confirm: () => Promise<IdleChatSessionReleaseDecision>;
   timer?: ReturnType<typeof setTimeout>;
@@ -3421,27 +2990,12 @@ interface IdleSessionRelease {
   providerOutputs: number;
 }
 
-// Quiet period before release when nothing has happened since the request.
 const IDLE_SESSION_RELEASE_SETTLE_MS = 5_000;
-// Quiet period once the session was blocked or produced output: a provider
-// continuation (for example Claude answering a finished background Bash) can
-// take a full model round trip to show its first output, and must keep the
-// session.
 const IDLE_SESSION_RELEASE_ACTIVE_SETTLE_MS = 30_000;
-// Re-check for blockers that settle without an activity signal: approvals,
-// questions, delegations, turn preparations and chat-level waits.
 const IDLE_SESSION_RELEASE_RECHECK_MS = 30_000;
 
 const idleSessionReleases = new Map<string, IdleSessionRelease>();
 
-/**
- * Destroy the chat's provider session once it cannot start a turn by itself
- * and `confirm` agrees. The release keeps the chat's delegations and records
- * no interruption, so it emits nothing into the chat; the next send resumes
- * the provider session through `getOrCreateSession`. Provider activity before
- * the release keeps the session. Replaces any earlier request for the chat,
- * and ends without releasing if the session is removed or replaced first.
- */
 export function releaseChatSessionWhenIdle(
   target: { projectId: string; worktreeId: string; chatId: string },
   confirm: () => Promise<IdleChatSessionReleaseDecision>,
@@ -3487,7 +3041,6 @@ function armIdleSessionReleaseTimer(
   release.timer.unref?.();
 }
 
-/** The chat's live entry while it still holds the session the release watches. */
 function releaseSessionEntry(
   key: string,
   release: IdleSessionRelease,
@@ -3523,7 +3076,6 @@ function evaluateIdleSessionRelease(
     }
     return;
   }
-  // Provider output restarts the quiet period; other notifications do not.
   if (options.providerActivity === true) {
     release.settleMs = IDLE_SESSION_RELEASE_ACTIVE_SETTLE_MS;
   }
@@ -3552,8 +3104,6 @@ async function attemptIdleSessionRelease(
   try {
     decision = await release.confirm();
   } catch (error) {
-    // Keeping the session is today's behaviour, so an unanswerable check
-    // fails safe.
     logMainProcessWarn(
       `[session-manager] Idle session release check failed for ${key}`,
       error,
@@ -3575,7 +3125,6 @@ async function attemptIdleSessionRelease(
     armIdleSessionReleaseTimer(key, release, 'blocked');
     return;
   }
-  // Output during the check restarts the quiet period instead.
   if (release.providerOutputs !== outputsBeforeConfirm) {
     release.settleMs = IDLE_SESSION_RELEASE_ACTIVE_SETTLE_MS;
     armIdleSessionReleaseTimer(key, release, 'settling');
@@ -3603,18 +3152,9 @@ async function attemptIdleSessionRelease(
   await teardown;
 }
 
-/**
- * Released sessions whose provider cleanup is still running. That cleanup
- * clears per-chat state by chat key (Claude's query loop unregisters the
- * session and its MCP routes), so a restored chat's replacement session must
- * not register until it ends. CAN-4833 makes that cleanup instance-guarded for
- * every teardown.
- */
 const idleReleaseTeardowns = new Map<string, Promise<void>>();
 
 async function waitForIdleReleaseTeardown(key: string): Promise<void> {
-  // Each teardown removes itself before settling; a later release of the
-  // same chat installs a new one.
   for (
     let teardown = idleReleaseTeardowns.get(key);
     teardown !== undefined;
@@ -3630,17 +3170,8 @@ const claudeSessionIdleTimers = new Map<
   string,
   ReturnType<typeof setTimeout>
 >();
-/**
- * When each Claude session was last seen busy. Blockers such as delegations,
- * approvals and steering clear without touching `lastActivityAt`, so the idle
- * period also starts from here.
- */
 const claudeSessionBusySeenAt = new Map<string, number>();
 
-/**
- * The session runs a `claude` CLI, whatever its provider: Claude chats and
- * Ollama chats on the Claude harness. The Claude idle release keys on this.
- */
 function sessionRunsClaudeCli(
   entry: ActiveSession | undefined,
 ): entry is ActiveSession {
@@ -3652,27 +3183,17 @@ function startClaudeSessionIdleWatch(key: string): void {
   armClaudeSessionIdleTimer(key, claudeSessionIdleTimeoutMs);
 }
 
-/**
- * A removed session has nothing to release. Its pending timer would otherwise
- * keep this module alive for the whole idle timeout.
- */
 function clearClaudeSessionIdleTimer(key: string): void {
   clearTimeout(claudeSessionIdleTimers.get(key));
   claudeSessionIdleTimers.delete(key);
   claudeSessionBusySeenAt.delete(key);
 }
 
-/** A session on another harness has no Claude watch or durable crons. */
 function clearClaudeSessionIdleState(key: string): void {
   clearClaudeSessionIdleTimer(key);
   claudeDurableCronIds.delete(key);
 }
 
-/**
- * Re-applies the Claude idle state once getOrCreateSession stamps the harness,
- * which can differ from the one the session registered with. A Claude session
- * keeps the watch registerSession started.
- */
 function syncClaudeIdleStateToStampedHarness(key: string): void {
   if (!sessionRunsClaudeCli(sessions.get(key))) {
     clearClaudeSessionIdleState(key);
@@ -3681,12 +3202,6 @@ function syncClaudeIdleStateToStampedHarness(key: string): void {
   }
 }
 
-/**
- * Release an open chat's `claude` process (see {@link sessionRunsClaudeCli})
- * once the session has had no activity for the idle timeout and is idle (see
- * {@link claudeSessionIdleReleaseBlocked}). The timer is re-armed from the
- * session's last activity, so streaming never touches it.
- */
 function armClaudeSessionIdleTimer(key: string, delayMs: number): void {
   const previous = claudeSessionIdleTimers.get(key);
   if (previous !== undefined) clearTimeout(previous);
@@ -3703,15 +3218,11 @@ function armClaudeSessionIdleTimer(key: string, delayMs: number): void {
 }
 
 function claudeSessionBusyRecheckMs(): number {
-  // Often enough that the idle period after a blocker clears is at least nine
-  // tenths of the timeout.
   return Math.min(60_000, claudeSessionIdleTimeoutMs / 10);
 }
 
-// Retry spacing after a failed idle check; bounds its warnings per chat.
 const CLAUDE_SESSION_FAILED_IDLE_CHECK_RETRY_MS = 60_000;
 
-/** A check that throws counts as busy, so the watch continues. */
 function checkClaudeSessionIdleTimeoutSafely(key: string): void {
   try {
     checkClaudeSessionIdleTimeout(key);
@@ -3728,7 +3239,6 @@ function checkClaudeSessionIdleTimeoutSafely(key: string): void {
 
 function checkClaudeSessionIdleTimeout(key: string): void {
   const entry = sessions.get(key);
-  // Re-read on every check: the harness can be stamped after registration.
   if (!sessionRunsClaudeCli(entry)) {
     claudeSessionBusySeenAt.delete(key);
     return;
@@ -3746,8 +3256,6 @@ function checkClaudeSessionIdleTimeout(key: string): void {
     return;
   }
   requestIdleClaudeSessionRelease(key, entry, 'timeout');
-  // A release that activity or the chat call off waits for another idle
-  // period.
   armClaudeSessionIdleTimer(key, claudeSessionIdleTimeoutMs);
 }
 
@@ -3755,11 +3263,6 @@ function claudeSessionIdleSince(key: string, entry: ActiveSession): number {
   return Math.max(entry.lastActivityAt, claudeSessionBusySeenAt.get(key) ?? 0);
 }
 
-/**
- * The session can start a turn on its own (which covers steering input in
- * flight), or already has a pending release (an archived chat's, which stays
- * in charge).
- */
 function claudeSessionIdleReleaseBlocked(
   key: string,
   entry: ActiveSession,
@@ -3769,21 +3272,10 @@ function claudeSessionIdleReleaseBlocked(
   );
 }
 
-/**
- * Confirm callbacks of the pending releases the idle timeout requested, which
- * a timeout change withdraws and measures again. Memory pressure and
- * archived-chat releases are not in it.
- */
 const claudeIdleTimeoutReleaseConfirms = new WeakSet<
   () => Promise<IdleChatSessionReleaseDecision>
 >();
 
-/**
- * Hand an idle Claude session to {@link releaseChatSessionWhenIdle} unless
- * {@link claudeSessionIdleReleaseBlocked}. Memory pressure instead takes over
- * a pending timeout release of an idle session, so a timeout change no longer
- * withdraws it. True when a release was requested or taken over.
- */
 function requestIdleClaudeSessionRelease(
   key: string,
   entry: ActiveSession,
@@ -3828,7 +3320,6 @@ function confirmIdleClaudeSessionRelease(
   const entry = sessions.get(
     sessionKey(target.projectId, target.worktreeId, target.chatId),
   );
-  // Activity since the request starts a new idle period.
   return Promise.resolve(
     entry?.lastActivityAt !== activityAt ||
       entry.session.hasPendingSteeringInput?.() === true ||
@@ -3840,11 +3331,6 @@ function confirmIdleClaudeSessionRelease(
   );
 }
 
-/**
- * Applies to existing Claude-harness sessions, measured from their last
- * activity. A release the old timeout queued is measured again, so it is
- * requested anew only if the new timeout has also passed.
- */
 export function updateClaudeSessionIdleTimeoutMinutes(minutes: number): void {
   if (!Number.isFinite(minutes) || minutes <= 0) return;
   const timeoutMs = Math.round(minutes * 60_000);
@@ -3856,15 +3342,6 @@ export function updateClaudeSessionIdleTimeoutMinutes(minutes: number): void {
   }
 }
 
-/**
- * Critical memory pressure: release idle sessions that run a `claude` CLI
- * ({@link sessionRunsClaudeCli}) now instead of at their idle timeout. Busy
- * sessions, and sessions active within the last
- * {@link IDLE_SESSION_RELEASE_ACTIVE_SETTLE_MS} (a provider continuation may
- * still be on its way), are untouched; the next sweep reconsiders them.
- * Returns how many releases were requested; each completes after the
- * release's quiet period unless activity resumes first.
- */
 export function releaseIdleClaudeSessionsForMemoryPressure(): number {
   const quietSince = Date.now() - IDLE_SESSION_RELEASE_ACTIVE_SETTLE_MS;
   let requested = 0;
@@ -3880,7 +3357,6 @@ export function releaseIdleClaudeSessionsForMemoryPressure(): number {
         requested += 1;
       }
     } catch (error) {
-      // Keep this session; the rest of the sweep still runs.
       logMainProcessWarn(
         `[session-manager] Memory pressure release check failed for ${key}`,
         error,
@@ -3894,19 +3370,7 @@ export async function invalidateProviderAuthSessions(
   providerType: Extract<AgentProviderType, 'claude' | 'codex'>,
   reason: string,
   options: {
-    /**
-     * Passive status probes preserve in-flight/queued work and mark those
-     * sessions for recreation at the next turn boundary. Explicit user auth
-     * actions may interrupt immediately.
-     */
     activeTurnPolicy?: 'interrupt' | 'preserve';
-    /**
-     * Also preserve sessions whose turn is still being prepared. Only for a
-     * passive account-identity confirmation, which the turn's own start-up
-     * can cause and which changes no route: the prompt leaves on the kept
-     * session. A policy or gateway change retires the route instead, so its
-     * prompt is prepared again on a new session (`closeRetiredSessions`).
-     */
     preservePreparingTurns?: boolean;
   } = {},
 ): Promise<void> {
@@ -3959,7 +3423,6 @@ export async function invalidateProviderAuthSessions(
   }
 }
 
-/** Whether a session's routing signature sends it through an organization's AI gateway. */
 function routesThroughModelGateway(
   routingSignature: string,
   organizationId: string,
@@ -3969,8 +3432,6 @@ function routesThroughModelGateway(
   const signature = routingSignature.toLowerCase();
   if (!signature.startsWith(prefix)) return false;
   if (gatewayId === undefined) return true;
-  // A named gateway's key changed: its sessions, and a session from before
-  // gateway lists (no gateway in its signature), which ran on the default.
   const rest = signature.slice(prefix.length);
   return (
     rest.startsWith(`gateway=${gatewayId.toLowerCase()}:`) ||
@@ -3978,18 +3439,11 @@ function routesThroughModelGateway(
   );
 }
 
-/**
- * Retire the sessions that route through an organization's AI gateway, after
- * this computer's key for it changed. Gateway routes read the key on every
- * request, so this only starts their next turn on a fresh session; sessions
- * on any other route keep running.
- */
 export async function invalidateModelGatewaySessions(
   organizationId: string,
   reason: string,
   options: {
     activeTurnPolicy?: 'interrupt' | 'preserve';
-    /** Only this gateway's sessions; omitted retires the whole owner's. */
     gatewayId?: string;
   } = {},
 ): Promise<void> {
@@ -4018,14 +3472,6 @@ export async function invalidateModelGatewaySessions(
   );
 }
 
-/**
- * Closes the sessions a policy or gateway change retired, all marked already.
- * With `preserve`, one with a turn active, queued or being prepared, or with
- * native background work, stays until its next turn: a running turn finishes
- * on it, and an unsent prompt is never handed to it
- * ({@link chatSessionAwaitsNewRoute}). Each is looked at again here, since a
- * turn can begin while an earlier one closes.
- */
 async function closeRetiredSessions(
   retired: readonly { key: string; entry: ActiveSession }[],
   logPrefix: string,
@@ -4060,15 +3506,11 @@ export async function invalidateSessionsForOrganizations(
   try {
     for (const [key, entry] of Array.from(sessions.entries())) {
       const [projectId, worktreeId, chatId] = key.split('/');
-      // Map through the enforcement owner, as the gates do: with org projects
-      // off every session reads as Personal but is governed by the union, so
-      // it must be retired like an unknown owner.
       const host = agentSessionHostPort();
       const owner = host.resolveEnforcementOwner(
         projectId && worktreeId && chatId
           ? await host
               .peekSessionWorkOwner({ projectId, worktreeId, chatId })
-              // An owner that can't be read is unknown, so it is affected.
               .catch(() => undefined)
           : undefined,
       );
@@ -4100,10 +3542,6 @@ export async function invalidateSessionsForOrganizations(
   );
 }
 
-/**
- * `'already-finished'` means the provider accepted the request but reported the
- * task was not running, so no terminal notification will ever arrive for it.
- */
 export type StopBackgroundTaskOutcome = 'stopped' | 'already-finished';
 
 interface E2eStopTaskRequest {
@@ -4139,11 +3577,6 @@ function recordE2eStopTaskRequest(request: E2eStopTaskRequest): void {
   Reflect.set(globalThis, globalKey, [request]);
 }
 
-/**
- * The context-window breakdown for a live chat. Only Claude sessions report
- * categories; other harnesses and chats without a live session resolve
- * `null`, and the composer falls back to the plain meter.
- */
 export async function getContextUsageForSession(
   projectId: string,
   worktreeId: string,
@@ -4213,20 +3646,11 @@ export async function stopTaskForSession(
   return outcome;
 }
 
-/**
- * A registration found another live instance under its key, which would
- * otherwise keep running, and keep its CLI, with nothing tracking it. Detach
- * and destroy it before the new entry exists, so the synchronous part of its
- * teardown still owns the key. Key-scoped output pollers and observability
- * entries pass to the successor and are left alone.
- */
 function tearDownDisplacedSession(key: string, displaced: ActiveSession): void {
   logMainProcessWarn(
     `[session-manager] Registration displaced a live session for ${key}; destroying it`,
   );
   const finishRemoval = detachSessionForTeardown(key, displaced);
-  // Now, not once destroy() settles: that waits for the old query loop to
-  // exit, and nothing updates a detached entry's tasks meanwhile.
   notifySessionEndedBackgroundTasks(key, displaced);
   rejectAllForSession(key);
   let destroyed: Promise<void>;
@@ -4247,10 +3671,6 @@ function tearDownDisplacedSession(key: string, displaced: ActiveSession): void {
     .finally(finishRemoval);
 }
 
-/**
- * Register an active session. Called by providers when creating a session.
- * A live entry under the same key is torn down, never silently overwritten.
- */
 export function registerSession(
   key: string,
   session: AgentSession,
@@ -4259,7 +3679,6 @@ export function registerSession(
   model?: ChatModel,
   assistantMode: AssistantMode = 'default',
   toolProfileHash = 'default',
-  codeGraphToolsAdvertised = false,
   executionHarness?: AgentSessionOptions['executionHarness'],
 ): void {
   const previous = sessions.get(key);
@@ -4284,8 +3703,6 @@ export function registerSession(
     selectedModel: model,
     pluginSelectionsSignature: 'null',
     deferredToolsAllowed: true,
-    // Defaults to native; getOrCreateSession stamps the resolved signature
-    // right after the provider registers the session.
     aiCreditsRoutingSignature: 'native',
     policyRevision: sessionPolicyRevision,
     recreateOnNextTurn: false,
@@ -4317,9 +3734,7 @@ export function registerSession(
     codexLiveNativeSubagentTurns: new Map<string, string>(),
     assistantMode,
     toolProfileHash,
-    codeGraphToolsAdvertised,
   });
-  // A replaced session's work no longer counts; canonical owners still do.
   syncChatWake(key);
   if (previous || e2eIngestedLiveBackgroundTasks.has(key)) {
     notifyLiveBackgroundTasksListeners(key);
@@ -4336,16 +3751,6 @@ export function registerSession(
   notifyChatSessionActivityListeners('register');
 }
 
-export function getSessionCodeGraphToolsAdvertised(
-  projectId: string,
-  worktreeId: string,
-  chatId: string,
-): boolean | undefined {
-  return sessions.get(sessionKey(projectId, worktreeId, chatId))
-    ?.codeGraphToolsAdvertised;
-}
-
-/** The instructions (system prompt append) the active session runs with. */
 export function getSessionSystemPromptAppend(
   projectId: string,
   worktreeId: string,
@@ -4364,10 +3769,6 @@ export function getSessionGlobalInstructionsSnapshot(
     ?.globalInstructionsSnapshot;
 }
 
-// Entry mutators below update in place: the entry object is the registration
-// identity that teardowns and successor checks compare (CAN-4833).
-
-/** Capture the settings overlay for an active provider session. */
 export function setSessionTurnSettings(
   projectId: string,
   worktreeId: string,
@@ -4380,7 +3781,6 @@ export function setSessionTurnSettings(
   entry.turnSettings = cloneSessionTurnSettings(settings);
 }
 
-/** Read a defensive copy of the active session's captured turn settings. */
 export function getSessionTurnSettings(
   projectId: string,
   worktreeId: string,
@@ -4404,7 +3804,6 @@ function updateSessionTurnSettingsModelByKey(
   });
 }
 
-/** Update the model in an active session's captured settings overlay. */
 export function updateSessionTurnSettingsModel(
   projectId: string,
   worktreeId: string,
@@ -4465,7 +3864,6 @@ function markSessionEntryForNextTurnRecreation(
   notifySteeringEligibilityChanged(key);
 }
 
-/** Refresh both parent harnesses at the next turn boundary, without interrupting root work. */
 export function markManagedDelegationSessionsForNextTurnRecreation(
   nextMode: AgentSessionOptions['managedDelegationMode'],
 ): void {
@@ -4504,11 +3902,6 @@ export function markCodexSessionsForNextTurnRecreation(
   }
 }
 
-/**
- * Reload Claude sessions at their next turn after a Mod admission change, so
- * the relaunch decides admission again. `skipped` reaches only sessions whose
- * launch skipped a Mod; a change that can turn a Mod off reaches every one.
- */
 export function markClaudeSessionsForModAdmissionChange(
   scope: 'skipped' | 'all',
 ): void {
@@ -4519,11 +3912,6 @@ export function markClaudeSessionsForModAdmissionChange(
   }
 }
 
-/**
- * A Bot's instructions were saved (CAN-8696): its live chat sessions read
- * the old file when they started, so each restarts at its next turn and
- * reads the new one. A running turn finishes undisturbed.
- */
 export function markBotSessionsForInstructionsChange(projectId: string): void {
   for (const [key, entry] of Array.from(sessions.entries())) {
     if (parseSessionKey(key).projectId !== projectId) continue;
@@ -4541,7 +3929,6 @@ export function shouldRecreateSessionOnNextTurn(
   );
 }
 
-/** Why the live session is marked for recreation; empty when it is not. */
 export function getSessionRecreateReasons(
   projectId: string,
   worktreeId: string,
@@ -4553,12 +3940,6 @@ export function getSessionRecreateReasons(
   return reasons.length > 0 ? reasons : ['unspecified'];
 }
 
-/**
- * Whether the chat's provider process owns live native background work that a
- * session restart would stop: any live provider task (ambient tasks are never
- * recorded) or busy background tool use. Managed delegations never count;
- * they survive a recycle.
- */
 export function chatHasNativeBackgroundWork(
   projectId: string,
   worktreeId: string,
@@ -4571,7 +3952,6 @@ export function chatHasNativeBackgroundWork(
   );
 }
 
-/** A settings setter must not patch or replace this session right now. */
 export function sessionHasActiveTurnOrNativeWork(
   projectId: string,
   worktreeId: string,
@@ -4611,8 +3991,6 @@ export function updateCodexSessionIdleTimeoutMinutes(minutes: number): void {
         });
       }
     } catch (error: unknown) {
-      // Keep updating remaining Codex sessions if one session rejects
-      // synchronously.
       warnCodexIdleTimeoutPropagationFailure(
         'Codex idle-timeout propagation threw synchronously.',
         error,
@@ -4621,7 +3999,6 @@ export function updateCodexSessionIdleTimeoutMinutes(minutes: number): void {
   }
 }
 
-/** Mark a session as actively processing a turn (called when a message is dequeued). */
 export function markTurnActive(key: string, userMessageId?: string): void {
   const entry = sessions.get(key);
   if (!entry) {
@@ -4667,8 +4044,6 @@ function markTurnIdleState(
   const wasTurnActive = entry.turnActive;
   const hadPendingMessages = entry.pendingMessageCount > 0;
   entry.turnActive = false;
-  // Awaiting user input is a temporary idle segment of the same message, so
-  // preserve its identity until a provider continuation or terminal idle.
   if (!continuationRevivalAllowed) {
     entry.activeUserMessageId = undefined;
     entry.cancelRequestedUserMessageId = undefined;
@@ -4734,8 +4109,6 @@ function markProviderOwnedRunIdle(key: string, entry: ActiveSession): boolean {
   }
   entry.lastActivityAt = now;
   entry.turnStartedAt = undefined;
-  // A provider-owned run does not consume or clear messages queued for the
-  // ordinary send loop.
   recordSessionDiagnostic(key, entry, { kind: 'turn_idle' });
   syncChatWake(key);
   return true;
@@ -4769,16 +4142,6 @@ function isProviderOwnedTerminalEvent(
   );
 }
 
-/**
- * The user message that owns the chat's provider turn (D14). Canonical turn
- * state decides once it owns root turns: its receipt-time `current` stays
- * current while the turn pauses for user input, and a turn it ended is never
- * stopped. The session's dequeue record answers only when canonical state has
- * no turn for the chat, or has not yet bound its turn to a prompt: OpenCode
- * publishes no lifecycle, a provider can mark a dequeued turn active before
- * its TurnStarted (Codex's turn.started), and a native Claude turn binds only
- * when the provider echoes its prompt.
- */
 function providerTurnUserMessageId(
   key: string,
   entry: ActiveSession,
@@ -4800,12 +4163,6 @@ function providerTurnUserMessageId(
     : entry.activeUserMessageId;
 }
 
-/**
- * Request cancellation only when the requested user message owns the
- * provider turn, including while that turn is paused for user input. The
- * provider is notified synchronously; completion remains owned by its normal
- * terminal-event path.
- */
 export function cancelActiveChatTurn(
   key: string,
   userMessageId: string,
@@ -4820,16 +4177,12 @@ export function cancelActiveChatTurn(
   }
 
   entry.cancelRequestedUserMessageId = userMessageId;
-  // A RunWithSecrets command must not outlive the turn: whatever signal its
-  // provider passes, the chat's Stop ends it.
   const [projectId = '', worktreeId = '', ...chatIdParts] = key.split('/');
   stopRunningSecretCommands({
     projectId,
     worktreeId,
     chatId: chatIdParts.join('/'),
   });
-  // Claude-compatible providers stop by aborting the session-wide query, as
-  // the chat Stop does; the next turn must start a fresh session.
   if (entry.providerType === 'claude' || entry.providerType === 'ollama') {
     entry.recreateOnNextTurn = true;
   }
@@ -4850,12 +4203,6 @@ export function cancelActiveChatTurn(
   return true;
 }
 
-/**
- * Stops whatever turn the chat's provider is running now, as the chat's Stop
- * does. For a tool that must end its own turn, such as an agent secret use
- * the person denied with "Deny and stop". False when no turn is running.
- */
-/** The user message whose turn the chat's provider session is running, if any. */
 export function getProviderTurnUserMessageId(
   projectId: string,
   worktreeId: string,
@@ -4881,16 +4228,8 @@ export function cancelCurrentChatTurn(
     : false;
 }
 
-/**
- * Exact-turn stops requested before the provider marked their turn active,
- * by session key. Each applies only to its own user message.
- */
 const pendingTurnCancels = new Map<string, Set<string>>();
 
-/**
- * Stop the named turn now if it owns the provider turn, or as soon as the
- * provider marks it active. It never stops any other turn.
- */
 export function requestChatTurnCancel(
   key: string,
   userMessageId: string,
@@ -4901,11 +4240,6 @@ export function requestChatTurnCancel(
   pendingTurnCancels.set(key, pending);
 }
 
-/**
- * Apply a pending exact-turn stop when its turn starts: at the provider's
- * dequeue or its canonical TurnStarted, whichever makes it the owner first.
- * It stays pending until it applies, and it runs after the caller returns.
- */
 function applyPendingTurnCancel(key: string, userMessageId: string): void {
   if (!pendingTurnCancels.get(key)?.has(userMessageId)) return;
   void Promise.resolve()
@@ -4913,15 +4247,10 @@ function applyPendingTurnCancel(key: string, userMessageId: string): void {
     .catch(() => undefined);
 }
 
-/** Mark a session as idle between turns (called when a result/error event is emitted). */
 export function markTurnIdle(key: string): void {
   markTurnIdleState(key, false);
 }
 
-/**
- * Mark a turn as temporarily idle while it awaits user input. A subsequent
- * provider continuation event may revive this same turn.
- */
 export function markTurnAwaitingUser(key: string): void {
   markTurnIdleState(key, true);
 }
@@ -4990,8 +4319,6 @@ export function recordSessionEvent(key: string, data: unknown): void {
     (entry.codexRootThreadId !== descriptor.threadId ||
       entry.codexRootTurnId !== descriptor.turnId)
   ) {
-    // An authenticated terminal can still be stale relative to this session's
-    // current owner. Do not let it replace identity or idle a newer run.
     return;
   }
 
@@ -5048,8 +4375,6 @@ export function recordSessionEvent(key: string, data: unknown): void {
     notifyChatSessionActivityListeners('provider-transition');
   }
   syncChatWake(key);
-  // Live-task and native-subagent sets change without an activity signal.
-  // Phase markers are main's own bookkeeping, not provider output.
   evaluateIdleSessionRelease(key, {
     providerActivity: !(isPlainRecord(data) && data.type === 'phase'),
   });
@@ -5087,9 +4412,6 @@ function reviveTurnForAgentContinuation(
   if (entry.turnActive || !isAgentContinuationEvent(data)) {
     return false;
   }
-  // A backgrounded Claude subagent keeps streaming child frames after the
-  // root result. The transcript never reopens a settled turn for them, so the
-  // session must not report it live either (Portal `turnActive`).
   if (isPlainRecord(data) && typeof data.parent_tool_use_id === 'string') {
     return false;
   }
@@ -5097,8 +4419,6 @@ function reviveTurnForAgentContinuation(
     return false;
   }
 
-  // Keep the same message identity while a provider resumes a turn that was
-  // temporarily idle for user input; only its terminal idle clears the ID.
   entry.turnActive = true;
   entry.codexContinuationRevivalTurn = undefined;
   entry.turnStartedAt = Date.now();
@@ -5139,9 +4459,6 @@ function updateCodexRootTurnIdentity(
       entry.codexNativeSubagentThreadIds.clear();
       entry.codexNativeSubagentTurns.clear();
     }
-    // The client emits `init` only when it (re)establishes its thread: after
-    // a new client or an app-server restart. Children of the earlier client
-    // can no longer report a terminal event here.
     entry.codexLiveNativeSubagentTurns.clear();
     entry.codexRootThreadId = data.session_id;
     entry.codexRootTurnId = undefined;
@@ -5158,9 +4475,6 @@ function updateCodexRootTurnIdentity(
       entry.codexRootTurnId !== undefined &&
       entry.codexRootTurnId !== identity.turnId
     ) {
-      // Receiver ids belong to the root turn that announced them. Retire them
-      // before accepting events from a later turn so stale UI ids cannot be
-      // mistaken for a current child.
       entry.codexNativeSubagentThreadIds.clear();
       entry.codexNativeSubagentTurns.clear();
     }
@@ -5197,9 +4511,6 @@ function updateClaudeNativeSubagentTasks(
     const toolUseId = readRecordString(data, 'tool_use_id');
     const taskType = readRecordString(data, 'task_type');
     const subagentType = readRecordString(data, 'subagent_type');
-    // `task_type` is the provider's stable discriminant. Older SDKs may omit
-    // it while still publishing `subagent_type`, which is specific to Task
-    // tool subagents. Do not index Bash or other background tasks.
     if (
       !toolUseId ||
       (taskType !== 'local_agent' && subagentType === undefined)
@@ -5353,12 +4664,6 @@ function updateCodexNativeSubagentTurns(
   }
 }
 
-/**
- * Track child turns for release liveness. The connection routes a child
- * thread's notifications only to the client that owns its root, so every
- * non-root turn on this session belongs to one of its children, whether or not
- * a receiver item correlated it.
- */
 function updateCodexLiveNativeSubagentTurns(
   entry: ActiveSession,
   data: unknown,
@@ -5379,8 +4684,6 @@ function updateCodexLiveNativeSubagentTurns(
   const turnId = readRecordString(event, 'turn_id');
 
   if (eventType === 'turn.started') {
-    // '' stands for a turn the provider did not name; any terminal event of
-    // the thread ends it.
     entry.codexLiveNativeSubagentTurns.delete(threadId);
     entry.codexLiveNativeSubagentTurns.set(threadId, turnId ?? '');
     while (
@@ -5396,7 +4699,6 @@ function updateCodexLiveNativeSubagentTurns(
     return;
   }
 
-  // A non-retrying `error` can be a turn's only terminal signal (quota).
   if (
     eventType !== 'turn.completed' &&
     eventType !== 'turn.failed' &&
@@ -5450,7 +4752,6 @@ export type CodexNativeSubagentInterruptState =
   | 'not_running'
   | 'running';
 
-/** Resolve a Codex receiver only from its owning root's correlated events. */
 export function getCodexNativeSubagentInterruptState(
   projectId: string,
   worktreeId: string,
@@ -5500,24 +4801,10 @@ function canReviveCodexTurn(entry: ActiveSession, data: unknown): boolean {
   );
 }
 
-/** A `task_updated` patch only reports a terminal state when it names one. */
 function isTerminalTaskUpdatePatchStatus(status: string | undefined): boolean {
   return status !== undefined && isTerminalTaskStatus(status);
 }
 
-/**
- * Maintain the session's complete live background-task set.
- *
- * The SDK describes background tasks with a level signal
- * (`background_tasks_changed`, REPLACE semantics over the full live set) plus
- * an edge stream (`task_started`, `task_updated`, `task_notification`). Neither
- * is sufficient alone: nothing is emitted at CLI startup, so a resumed process
- * must start empty and repopulate, while a task that is backgrounded mid-turn
- * only shows up as an edge until the next level signal.
- *
- * `ambient` tasks are excluded: they are provider housekeeping and must never
- * appear as agent activity.
- */
 function updateLiveBackgroundTaskState(
   entry: LiveBackgroundTaskStateOwner,
   data: unknown,
@@ -5528,10 +4815,6 @@ function updateLiveBackgroundTaskState(
 
   const subtype = readRecordString(data, 'subtype');
 
-  // `system`/`init` is NOT a process boundary: the CLI emits a top-level init at
-  // the start of every turn inside one long-lived process. Process lifecycle is
-  // signalled by `resetSessionLiveBackgroundTasks` at query start and by
-  // teardown, both of which main owns directly.
   if (data.ambient === true) {
     return false;
   }
@@ -5554,8 +4837,6 @@ function updateLiveBackgroundTaskState(
       if (metadata.taskType !== undefined) {
         warnForUnknownBackgroundTaskType(entry, metadata.taskType);
       }
-      // The level signal owns membership, not metadata: old CLIs send only ids,
-      // so retain every known field for an id that survives replacement.
       replacement.set(
         taskId,
         mergeLiveBackgroundTaskMetadata(previous, metadata),
@@ -5621,8 +4902,6 @@ function updateLiveBackgroundTaskState(
     const patchMetadata = readLiveBackgroundTaskMetadata(patch);
     const current = entry.liveBackgroundTasks.get(taskId);
     if (current) {
-      // A snapshot can list the task before its promotion; keep the foreground
-      // correlation (its tool_use_id) that the snapshot does not carry.
       const foreground = entry.foregroundTaskMetadata.get(taskId);
       entry.foregroundTaskMetadata.delete(taskId);
       rememberLiveBackgroundTask(entry, taskId, {
@@ -5632,7 +4911,6 @@ function updateLiveBackgroundTaskState(
       return changed();
     }
 
-    // A foreground task that outran its timeout is moved to the background.
     if (patch.is_backgrounded === true) {
       const foreground = entry.foregroundTaskMetadata.get(taskId);
       entry.foregroundTaskMetadata.delete(taskId);
@@ -5854,7 +5132,6 @@ function rememberForegroundTaskMetadata(
   }
 }
 
-/** The run id a tool result's Workflow launch receipt names, if valid. */
 function workflowReceiptRunId(content: unknown): string | undefined {
   const body = Array.isArray(content)
     ? content
@@ -5872,11 +5149,6 @@ function workflowReceiptRunId(content: unknown): string | undefined {
     : undefined;
 }
 
-/**
- * Puts a Workflow launch receipt's run id on the live task started for its
- * tool use (CAN-9441), so a paired window can read the run before the chat's
- * transcript loads. A receipt that comes before its task waits, bounded.
- */
 function noteWorkflowRunIds(
   entry: LiveBackgroundTaskStateOwner,
   data: unknown,
@@ -5921,25 +5193,14 @@ function rememberLiveBackgroundTask(
   );
 }
 
-/**
- * Tell every still-live background task's consumers that the provider session
- * that owned them is gone. The CLI process dies with the session and
- * takes its background tasks with it, but the SDK emits no terminal bookend for
- * them, so without this the renderer, the transcript sidecar, and the portal
- * tracker keep showing them as running forever.
- */
 function notifySessionEndedBackgroundTasks(
   key: string,
   entry: ActiveSession,
   options: { notifyListeners?: boolean } = {},
 ): void {
   const stopCause = entry.teardownCause ?? 'session_ended';
-  // The cause belongs to this provider process only. Consume it even if the
-  // process had no remaining tasks or the session key is malformed.
   entry.teardownCause = undefined;
   const tasks = Array.from(entry.liveBackgroundTasks.entries());
-  // Cleared before delivery so a second teardown pass over the same entry
-  // cannot emit a duplicate notification.
   entry.liveBackgroundTasks = new Map<string, LiveBackgroundTask>();
   if (options.notifyListeners !== false) {
     notifyLiveBackgroundTasksListeners(key);
@@ -5966,13 +5227,6 @@ function notifySessionEndedBackgroundTasks(
   }
 }
 
-/**
- * Record why the current session for `key` is about to end, before the
- * cancellation or destruction that ends it. The first cause recorded wins, so
- * an intentional Stop, archive or recycle outranks the abort or exit it
- * triggers. Stored on the session entry: a replacement session under the same
- * key is unaffected. The stop record consumes it.
- */
 export function markSessionTeardownCause(
   key: string,
   cause: SessionStopCause,
@@ -5981,15 +5235,6 @@ export function markSessionTeardownCause(
   if (entry && entry.teardownCause === undefined) entry.teardownCause = cause;
 }
 
-/**
- * A fresh provider CLI process is starting for this session. Any task
- * the previous process reported is gone with it, so flush whatever is left —
- * nothing is left once teardown has already notified — and start empty.
- *
- * Called by the provider at query start because that, not any event, is the real
- * process boundary: the Claude CLI emits a top-level `system`/`init` at the
- * start of every turn within one long-lived process.
- */
 export function resetSessionLiveBackgroundTasks(key: string): void {
   const entry = sessions.get(key);
   const e2eOwner = e2eIngestedLiveBackgroundTasks.get(key);
@@ -6019,11 +5264,6 @@ export function resetSessionLiveBackgroundTasks(key: string): void {
   }
 }
 
-/**
- * Task ids the provider currently reports as live background work for one chat.
- * `undefined` means the chat has no live provider session at all, which the
- * renderer must distinguish from a live session with no background tasks.
- */
 export function getSessionLiveBackgroundTaskIds(
   projectId: string,
   worktreeId: string,
@@ -6043,10 +5283,6 @@ function toActivityLiveBackgroundTasks(
   }));
 }
 
-/**
- * Live background-task state for every chat with a provider session under the
- * given project/worktree. Chats without a session are absent from the result.
- */
 export function getLiveBackgroundTaskSnapshot(
   projectId: string,
   worktreeId: string,
@@ -6057,8 +5293,6 @@ export function getLiveBackgroundTaskSnapshot(
   for (const [key, entry] of Array.from(sessions.entries())) {
     if (!key.startsWith(prefix)) continue;
     const chatId = key.slice(prefix.length);
-    // A session key is exactly three segments, so anything else is not a chat
-    // under this worktree and must not answer for one.
     if (!chatId || chatId.includes('/')) continue;
     chats[chatId] = {
       sessionActive: true,
@@ -6073,7 +5307,6 @@ export function getLiveBackgroundTaskSnapshot(
       if (!key.startsWith(prefix)) continue;
       const chatId = key.slice(prefix.length);
       if (!chatId || chatId.includes('/')) continue;
-      // A real session always wins: it is the authority whenever one exists.
       if (chats[chatId]) continue;
       chats[chatId] = {
         sessionActive: true,
@@ -6085,25 +5318,11 @@ export function getLiveBackgroundTaskSnapshot(
   return chats;
 }
 
-/**
- * Live background-task state for chats driven by the deterministic E2E
- * chat-event ingress rather than a real provider CLI process.
- *
- * UI automation has no provider session, so `sessions` is empty and every chat
- * it injects events into would read as "no live session" — which the renderer
- * correctly treats as proof that a rebuilt `running` card is stale. That makes
- * the *positive* branch of the liveness pass (a background process the session
- * still reports live must survive its turn completing) unreachable from a
- * spec. Injected `system` events are reduced here through the very same
- * {@link updateLiveBackgroundTaskState} rules main applies to provider events,
- * so a spec proves the real reducer rather than a test double.
- */
 const e2eIngestedLiveBackgroundTasks = new Map<
   string,
   LiveBackgroundTaskStateOwner
 >();
 
-/** Live provider or E2E task owners, with real sessions authoritative by key. */
 export function listLiveBackgroundTaskOwners(): LiveBackgroundTaskOwner[] {
   const owners: LiveBackgroundTaskOwner[] = [];
 
@@ -6133,7 +5352,6 @@ export function listLiveBackgroundTaskOwners(): LiveBackgroundTaskOwner[] {
   return owners;
 }
 
-/** One task's recorded output file, and whether it still runs (CAN-8752). */
 export function getRecordedTaskOutput(
   projectId: string,
   worktreeId: string,
@@ -6147,7 +5365,6 @@ export function getRecordedTaskOutput(
     : undefined;
 }
 
-/** Live provider or E2E tasks for one chat; absent owners return undefined. */
 export function getLiveBackgroundTasksForChat(
   projectId: string,
   worktreeId: string,
@@ -6221,14 +5438,11 @@ export function replaceCodexLiveBackgroundTasks(
       !entry.codexBackgroundTaskIds.has(task.taskId) &&
       entry.liveBackgroundTasks.has(task.taskId)
     ) {
-      // A task id already owned by another provider event stays untouched; the
-      // single shared map cannot represent two owners for the same id.
       continue;
     }
     snapshotTasks.set(task.taskId, {
       taskType: task.taskType,
       status: 'running',
-      // Codex task stop is refused (turn-state D10), so no Stop control.
       stoppable: false,
       ...(task.description === undefined
         ? {}
@@ -6298,7 +5512,6 @@ export function retireCodexLiveBackgroundTasks(
   return true;
 }
 
-/** Snapshot child tool correlation at the moment a parent terminal is received. */
 export function getChildToolLiveness(
   projectId: string,
   worktreeId: string,
@@ -6322,10 +5535,6 @@ export function getChildToolLiveness(
   };
 }
 
-/**
- * Record one injected provider event against the E2E live background-task
- * replica. Build-time gated, so production builds drop it entirely.
- */
 export function applyE2eIngestedLiveBackgroundTaskEvent(
   projectId: string,
   worktreeId: string,
@@ -6383,10 +5592,6 @@ function updateBackgroundTaskState(
       liveTaskIds.add(liveTaskId);
     }
 
-    // This session state intentionally tracks only finite background Bash
-    // continuations selected by task_started/tool_use correlation. The level
-    // signal includes persistent services too, so use it to remove missing
-    // tracked tasks without adding unrelated task ids.
     let changed = false;
     for (const activeTaskId of Array.from(entry.activeBackgroundTaskIds)) {
       if (liveTaskIds.has(activeTaskId)) continue;
@@ -6446,9 +5651,6 @@ function rememberToolUseNames(
           readRecordString(input, 'description') ?? '',
         )
       ) {
-        // Only known servers stay out of busy accounting. A finite command
-        // started in the foreground can be promoted to the background when it
-        // outruns its timeout, and it is still work in flight.
         entry.nonBusyBackgroundToolUseIds.add(id);
       }
     }
@@ -6462,7 +5664,6 @@ function isContinuationToolUse(
   if (name === 'Workflow') {
     return true;
   }
-  // Windows Claude sessions expose `PowerShell` in place of `Bash`.
   return (
     (name === 'Bash' || name === 'PowerShell') && isFiniteBackgroundBash(input)
   );
@@ -6540,13 +5741,6 @@ export function createSessionPhaseTimer(
   };
 }
 
-/**
- * How a provider session instance relates to its key: `registered` while it is
- * the key's entry, `released` once nothing is registered there (it was
- * detached for teardown or unregistered), and `replaced` once another instance
- * has registered. Key-scoped teardown by a `replaced` instance would destroy
- * live state of its successor.
- */
 export type SessionKeyOwnership = 'registered' | 'released' | 'replaced';
 
 export function getSessionKeyOwnership(
@@ -6558,11 +5752,6 @@ export function getSessionKeyOwnership(
   return entry.session === session ? 'registered' : 'replaced';
 }
 
-/**
- * Remove a session from the active map. Called by providers when a session ends.
- * With `session`, only while the key's entry is still that instance: a late
- * teardown must not drop a successor registered under the same key.
- */
 export function unregisterSession(key: string, session?: AgentSession): void {
   if (session !== undefined && sessions.get(key)?.session !== session) return;
   clearPresentationTurn(key);
@@ -6573,9 +5762,6 @@ export function unregisterSession(key: string, session?: AgentSession): void {
   });
 }
 
-/**
- * Build a session key from components (exposed for providers).
- */
 export function buildSessionKey(
   projectId: string,
   worktreeId: string,
@@ -6584,9 +5770,6 @@ export function buildSessionKey(
   return sessionKey(projectId, worktreeId, chatId);
 }
 
-/**
- * Check if a model change crosses provider boundaries.
- */
 export function isProviderChangeAllowed(
   projectId: string,
   worktreeId: string,
@@ -6599,14 +5782,9 @@ export function isProviderChangeAllowed(
   const newHarness = requestedHarness ?? getExecutionHarnessForModel(newModel);
   if (!newHarness) return false;
 
-  // Reject if explicitly locked to a different execution harness.
   if (lockedHarness && lockedHarness !== newHarness) return false;
-  // An in-place provider switch (CAN-6445) recycles the live session after
-  // parking it, so the active harness does not block it.
   if (options.recyclesActiveSession === true) return true;
 
-  // Active sessions can be recreated when the model source changes, but an
-  // execution-harness change would invalidate provider conversation state.
   const entry = sessions.get(sessionKey(projectId, worktreeId, chatId));
   const activeHarness = entry?.executionHarness;
   if (activeHarness && activeHarness !== newHarness) return false;

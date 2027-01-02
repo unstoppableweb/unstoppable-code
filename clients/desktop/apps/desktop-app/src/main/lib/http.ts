@@ -1,27 +1,20 @@
 import * as https from 'node:https';
 
+const MAX_REDIRECTS = 5;
+
 interface HttpsRequestOptions {
   headers?: Record<string, string>;
   timeoutMs?: number;
-  maxRedirects?: number;
 }
 
-/**
- * Make an HTTPS GET request and return the response as a Buffer.
- * Handles redirects (stripping auth headers on cross-origin redirects).
- */
 export function httpsGetBuffer(
   url: string,
   options: HttpsRequestOptions = {},
 ): Promise<Buffer> {
-  const { headers = {}, timeoutMs = 15000, maxRedirects = 5 } = options;
-  return doRequest(url, headers, timeoutMs, maxRedirects);
+  const { headers = {}, timeoutMs = 15000 } = options;
+  return doRequest(url, headers, timeoutMs, MAX_REDIRECTS);
 }
 
-/**
- * Make an HTTPS GET request and return the response as a string.
- * Handles redirects (stripping auth headers on cross-origin redirects).
- */
 export async function httpsGet(
   url: string,
   options: HttpsRequestOptions = {},
@@ -58,7 +51,6 @@ function doRequest(
           res.headers.location
         ) {
           const redirectUrl = new URL(res.headers.location);
-          // Strip auth header on cross-origin redirect to avoid token leakage
           const redirectHeaders =
             redirectUrl.hostname !== parsedUrl.hostname
               ? Object.fromEntries(

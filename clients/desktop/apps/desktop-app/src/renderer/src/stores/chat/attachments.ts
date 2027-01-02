@@ -1,4 +1,3 @@
-// Pending-attachment helpers for chat composer state.
 import type {
   AttachmentMeta,
   ChatAttachmentPromptContext,
@@ -87,6 +86,43 @@ export function attachmentMetasFromPaths(
       ...(promptKind ? { promptKind } : {}),
     };
   });
+}
+
+export function queuedSendAttachments(
+  unsent: AttachmentMeta[] | undefined,
+  message: {
+    attachmentPaths?: string[];
+    attachmentPromptContexts?: ChatAttachmentPromptContext[];
+    dispatchOptions?: { acceptedInputId?: string };
+  },
+): {
+  pendingAttachments: AttachmentMeta[] | undefined;
+  options:
+    | {
+        attachmentPaths?: string[];
+        attachmentPromptContexts?: ChatAttachmentPromptContext[];
+        composerAttachmentsReserved: true;
+      }
+    | undefined;
+} {
+  const { attachmentPaths, attachmentPromptContexts, dispatchOptions } =
+    message;
+  return unsent?.length || dispatchOptions?.acceptedInputId !== undefined
+    ? {
+        pendingAttachments: unsent,
+        options: {
+          attachmentPaths,
+          attachmentPromptContexts,
+          composerAttachmentsReserved: true,
+        },
+      }
+    : {
+        pendingAttachments: attachmentMetasFromPaths(
+          attachmentPaths,
+          attachmentPromptContexts,
+        ),
+        options: undefined,
+      };
 }
 
 export function appendUniquePendingAttachments(

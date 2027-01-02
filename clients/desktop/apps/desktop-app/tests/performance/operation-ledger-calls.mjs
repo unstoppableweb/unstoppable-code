@@ -1,16 +1,3 @@
-// CAN-8634: what each operation ledger call costs before L5 moves the ledger
-// into the daemon. One chat turn's ledger calls run two ways over the same
-// fresh, seeded ledger: in process, as Electron main runs them today, and
-// through RemoteOperationService over a real daemon owner connection, with
-// the ledger row flipped to the daemon by the trusted test seam (CAN-5092).
-// The daemon runs in its own process (operation-ledger-calls-host.mjs).
-//
-//   node --import tsx apps/desktop-app/tests/performance/operation-ledger-calls.mjs
-//     [--rounds 7] [--turns 30] [--warmup 20] [--progress 5] [--batch 5]
-//     [--seed 1000] [--out <file.json>] [--no-check]
-//
-// Rounds alternate which arm goes first. It prints p50 and p95 per call and
-// per turn for each arm, and fails when a remote p95 is over its ceiling.
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { fork } from 'node:child_process';
 import {
@@ -44,11 +31,6 @@ import {
 } from '@canopy/protocol/canopy-core';
 import { percentile } from './statistics.mjs';
 
-/**
- * Remote p95 ceilings in milliseconds, per call and per turn, set from the
- * first measuring run (recorded on CAN-8634) with headroom for a shared CI
- * runner. A remote p95 over its ceiling fails the run.
- */
 export const REMOTE_P95_CEILINGS_MS = {
   admit: 10,
   transition: 10,
@@ -130,7 +112,6 @@ function options() {
   };
 }
 
-/** A keyed request, as a chat turn's admission is. */
 function keyedRequest(status = 'queued') {
   const idempotencyKey = randomUUID();
   return {
@@ -147,7 +128,6 @@ function keyedRequest(status = 'queued') {
   };
 }
 
-/** Settled history, so get and list read a ledger that has been used. */
 async function seed(service, count) {
   for (let done = 0; done < count; done += 100) {
     const runs = Array.from({ length: Math.min(100, count - done) }, () => ({
@@ -158,10 +138,6 @@ async function seed(service, count) {
   }
 }
 
-/**
- * Resolves when the subscriber sees the operation's terminal event: the
- * stream delivering the turn's last event to Electron main.
- */
 function terminalEvent(service) {
   const waiting = new Map();
   const unsubscribe = service.subscribe((event) => {
@@ -185,7 +161,6 @@ async function timed(samples, name, call) {
   return result;
 }
 
-/** One chat turn's ledger calls, in order, plus a batch and a recovery read. */
 async function turn(arm, settings, samples) {
   const { service, events, listUnfinished } = arm;
   const started = performance.now();
@@ -291,8 +266,6 @@ async function remoteArm(root, settings) {
     ownerProof: (connectionId) =>
       createCanopyOwnerProof(ownerSecret, connectionId, dataRootHash),
   });
-  // The daemon expires a lease that is not renewed, so the run holds one
-  // that renews itself for as long as it measures.
   const lease = createCanopyClientLease({
     client,
     attach: async () => {
@@ -374,7 +347,6 @@ function report(result) {
 
 async function main() {
   const settings = options();
-  // A socket path stays under the Unix limit only in a short directory.
   const base = platform() === 'win32' ? tmpdir() : '/tmp';
   const root = await realpath(await mkdtemp(join(base, 'oplc-')));
   const arms = [];

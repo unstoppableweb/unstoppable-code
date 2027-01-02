@@ -14,7 +14,6 @@ import {
   type GitHubRawResponse,
 } from './index';
 
-/** Workflow files larger than this are not read; the graph stays unavailable. */
 export const MAX_WORKFLOW_DEFINITION_BYTES = 256 * 1024;
 const COMMIT_SHA_PATTERN = /^[0-9a-f]{40}$/;
 
@@ -30,7 +29,6 @@ function isCachedWorkflowFileText(value: unknown): value is WorkflowFileText {
   return isRecord(value) && typeof value.text === 'string';
 }
 
-/** Decode GitHub's contents response for one file into its UTF-8 text. */
 export function normalizeGitHubWorkflowFile(value: unknown): WorkflowFileText {
   if (
     !isRecord(value) ||
@@ -61,13 +59,6 @@ interface WorkflowFileLocator {
   sha: string;
 }
 
-/**
- * Resolve a `uses:` value to a pinned file. Local calls (`./path`) read the
- * same repository at the run's commit; remote calls (`owner/repo/path@ref`)
- * use the commit GitHub recorded in `referenced_workflows`, or the ref itself
- * when it already is a commit. Anything else stays unresolved so the caller
- * collapses into one dynamic node instead of reading a guessed file.
- */
 export function resolveGitHubWorkflowCall(
   uses: string,
   repository: string,
@@ -105,7 +96,6 @@ async function fetchWorkflowFile(
   options: {
     priority: 'interactive' | 'watcher';
     signal?: AbortSignal;
-    timeoutMs?: number;
     caller?: string;
   },
 ): Promise<string> {
@@ -140,11 +130,10 @@ async function fetchWorkflowFile(
       ...(options.caller ? { caller: options.caller } : {}),
       operation: 'read',
       idempotency: 'safe',
-      // Pinned to a commit, so the cached body never goes stale.
       resourceKey: `workflow-definition:${locator.repository}/${locator.path}@${locator.sha}`,
       conditional: true,
       isCachedData: isCachedWorkflowFileText,
-      timeoutMs: options.timeoutMs ?? 20_000,
+      timeoutMs: 20_000,
       ...(options.signal ? { signal: options.signal } : {}),
     },
   );
@@ -157,20 +146,11 @@ async function fetchWorkflowFile(
   return result.data.text;
 }
 
-/**
- * Read the run's workflow file and every reusable workflow it calls, pinned
- * to the commits GitHub recorded, and build the bounded job graph. The root
- * file must be readable; a called file that cannot be read collapses its
- * caller into one dynamic node. Returns null when the definition yields no
- * usable graph, so callers fall back to timestamp-inferred tiers.
- */
 export async function fetchGitHubWorkflowDefinitionGraph(options: {
   repository: string;
   source: GitHubWorkflowDefinitionSource;
   priority: 'interactive' | 'watcher';
   signal?: AbortSignal;
-  timeoutMs?: number;
-  /** Spend-summary label for the broker. */
   caller?: string;
 }): Promise<GitHubWorkflowDefinitionGraph | null> {
   const root = await fetchWorkflowFile(
@@ -197,7 +177,6 @@ export async function fetchGitHubWorkflowDefinitionGraph(options: {
       called.set(uses, await fetchWorkflowFile(locator, options));
     } catch (error) {
       if (options.signal?.aborted) throw error;
-      // Best-effort: the caller collapses into a dynamic node.
     }
   }
   return buildGitHubWorkflowDefinitionGraph({

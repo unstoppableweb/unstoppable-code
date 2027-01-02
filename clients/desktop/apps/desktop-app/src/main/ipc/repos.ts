@@ -20,6 +20,7 @@ import {
   type GetRemoteUrlResponse,
   type InitLocalRepoRequest,
   type LinkRemoteRequest,
+  type LocalRepoSelection,
   type ProbeCloneDestinationRequest,
   type ProbeCloneDestinationResponse,
   type RepoBrowseRequest,
@@ -40,7 +41,7 @@ import {
 } from '../lib/daemon-local-repository-route';
 import { showOpenDialogForEvent } from '../lib/dialog-window';
 import { registerIpcHandler } from './register';
-import { resolveRemoteBridgeSender } from '../remote-control/host/bridge-window';
+import { remoteBridgeCommitGuard } from '../remote-control/host/bridge-window';
 import { reserveUniqueDestination } from '../lib/unique-destination';
 import { readRepositoryRemoteUrl } from '../canopy-runtime/worker-git-dispatch';
 import { remoteUrlForCaller } from '../canopy-runtime/remote-url-redaction';
@@ -74,11 +75,6 @@ function isValidRepoName(name: string): boolean {
   );
 }
 
-/**
- * The checkout repo:add-remote and repo:init-local just created (CAN-4096
- * keeps both in main). repo:browse and repo:add-local check their folder on
- * the daemon instead (core.workspace.localRepository.selection.resolve).
- */
 async function validateAndReturnRepo(repoPath: string): Promise<RepoSelection> {
   const valid = await isGitRepo(repoPath);
   if (!valid) {
@@ -89,28 +85,29 @@ async function validateAndReturnRepo(repoPath: string): Promise<RepoSelection> {
   return { name, path: repoPath };
 }
 
-/** The Remote Control device behind an IPC call, or null for this computer's windows. */
-function remoteControllerOf(sender: unknown): string | null {
-  return typeof sender === 'object' &&
-    sender !== null &&
-    'id' in sender &&
-    typeof sender.id === 'number'
-    ? resolveRemoteBridgeSender({ id: sender.id })
-    : null;
+function selectionAccess(
+  event: Parameters<DesktopIpcCallerResolver>[0],
+  resolveCaller: DesktopIpcCallerResolver,
+): { controller: string | null; check: () => void } {
+  const caller = resolveCaller(event);
+  const bridge = remoteBridgeOfCaller(caller);
+  const authorized = bridge && remoteBridgeCommitGuard(event.sender);
+  const check = (current = resolveCaller(event)): void => {
+    if (
+      current.principalId !== caller.principalId ||
+      current.clientInstanceId !== caller.clientInstanceId ||
+      (bridge && !authorized?.())
+    )
+      throw new CanopyOperationError({
+        kind: 'permission_denied',
+        message: 'This device is no longer authorized to select folders.',
+        retry: { kind: 'never' },
+      });
+  };
+  check(caller);
+  return { controller: bridge?.controllerDeviceId ?? null, check };
 }
 
-/**
- * The recorded scope a repo:link-remote request runs on core-daemon
- * (CAN-9912), or null to link in process as before. Only a recorded,
- * non-temporary project qualifies, and only when `repoPath` is the
- * repository worker.git.remote.attach writes for it. The daemon takes the
- * project's own repository (a single-repo `repoPath`, a multi-repo
- * `sourceRepoPath`), runs Git at it as `resolve` spells it, and writes
- * its main checkout instead when that is recorded. So only a location that
- * is its own main checkout routes, compared in that same spelling, and both
- * sides name one directory; a linked checkout links in process. The daemon
- * resolves it from its own records, so the path never crosses.
- */
 async function recordedLinkScope(
   workspaceId: string | undefined,
   repoPath: string,
@@ -142,10 +139,6 @@ async function recordedLinkScope(
   return (await samePath(mainCheckout, daemonLocation)) ? scope.data : null;
 }
 
-/**
- * Whether two paths name one existing directory once every symbolic link is
- * resolved. A path that does not resolve matches nothing, even itself.
- */
 async function samePath(left: string, right: string): Promise<boolean> {
   const [realLeft, realRight] = await Promise.all([
     realpath(left).catch(() => null),
@@ -154,7 +147,6 @@ async function samePath(left: string, right: string): Promise<boolean> {
   return realLeft !== null && realLeft === realRight;
 }
 
-/** The daemon's refusal of a repository that already has an origin. */
 function isOriginAlreadyLinked(error: unknown): boolean {
   return (
     error instanceof CanopyOperationError &&
@@ -172,12 +164,8 @@ export function registerRepoHandlers(runtime: {
   dispatcher: WorkerGitDispatcher & WorkerGitRepositoryCreationDispatcher;
   resolveCaller: DesktopIpcCallerResolver;
 }): void {
-  // CAN-9912: the add-repository local reads, including the folder checks of
-  // repo:browse and repo:add-local, are the daemon's
-  // (core.workspace.localRepository.*); nothing here reads them in process.
-  registerIpcHandler(
-    IPC_CHANNELS.repoDefaultCloneDir,
-    (): Promise<string> => readDefaultCloneDirectoryInDaemon(),
+  registerIpcHandler(IPC_CHANNELS.repoDefaultCloneDir, (): Promise<string> =>
+    readDefaultCloneDirectoryInDaemon(),
   );
 
   registerIpcHandler(
@@ -194,45 +182,44 @@ export function registerRepoHandlers(runtime: {
     async (
       event,
       request?: RepoBrowseRequest,
-    ): Promise<RepoSelection | null> => {
-      // Attributed before the picker: a controller whose bridge closes
-      // while its picker is open never falls through to this computer's
-      // own session.
-      const controller = remoteControllerOf(event.sender);
+    ): Promise<LocalRepoSelection | null> => {
+      const access = selectionAccess(event, runtime.resolveCaller);
       const result = await showOpenDialogForEvent(event, {
         title: 'Select local repository',
         properties: ['openDirectory'],
       });
 
-      if (
-        result.canceled ||
-        result.filePaths.length === 0 ||
-        (controller !== null && remoteControllerOf(event.sender) !== controller)
-      ) {
-        return null;
-      }
+      if (result.canceled || result.filePaths.length === 0) return null;
 
-      // The dialog is Electron's; the folder check is the daemon's. A
-      // non-Git folder becomes a Cowork project further down the add flow
-      // (see `importWorkspaceFromRepoPath`) when the caller allows it.
-      return resolveRepositorySelectionInDaemon(
+      access.check();
+      const selection = await resolveRepositorySelectionInDaemon(
         result.filePaths[0],
         request?.allowNonGit === true,
-        controller,
+        access.controller,
+        request?.includeOrigin === true,
       );
+      access.check();
+      return selection;
     },
   );
 
   registerIpcHandler(
     IPC_CHANNELS.repoAddLocal,
-    (event, repoPath: unknown): Promise<RepoSelection> =>
-      // A non-string path reaches the daemon empty: the same invalidPath
-      // refusal as any other path that is not absolute.
-      resolveRepositorySelectionInDaemon(
+    async (
+      event,
+      repoPath: unknown,
+      request?: RepoBrowseRequest,
+    ): Promise<LocalRepoSelection> => {
+      const access = selectionAccess(event, runtime.resolveCaller);
+      const selection = await resolveRepositorySelectionInDaemon(
         typeof repoPath === 'string' ? repoPath : '',
-        false,
-        remoteControllerOf(event.sender),
-      ),
+        request?.allowNonGit === true,
+        access.controller,
+        request?.includeOrigin === true,
+      );
+      access.check();
+      return selection;
+    },
   );
 
   registerIpcHandler(
@@ -299,7 +286,6 @@ export function registerRepoHandlers(runtime: {
           { dispatcher: runtime.dispatcher, caller },
         );
       } catch (error) {
-        // A failed `git clone` empties the directory it was given but keeps it.
         await rmdir(destinationPath).catch(() => undefined);
         throw error;
       }
@@ -333,14 +319,13 @@ export function registerRepoHandlers(runtime: {
     },
   );
 
-  // ---- Remote URL (worker.git.remote.get) ----
   registerIpcHandler(
     IPC_CHANNELS.repoGetRemoteUrl,
     async (
       event,
       request: GetRemoteUrlRequest,
     ): Promise<GetRemoteUrlResponse> => {
-      const repoPath = request.repoPath.trim();
+      const repoPath = request.repoPath;
       if (!repoPath || !isAbsolute(repoPath)) {
         throw new Error('Repository path must be an absolute path');
       }
@@ -351,7 +336,6 @@ export function registerRepoHandlers(runtime: {
         caller,
         repoPath,
       );
-      // A paired controller gets the redacted URL (CAN-7017).
       return { remoteUrl: remoteUrlForCaller(caller, remoteUrl) };
     },
   );
@@ -368,8 +352,6 @@ export function registerRepoHandlers(runtime: {
       if (!remoteUrl) {
         throw new Error('Remote URL is required');
       }
-      // workspace:attach-origin's check: no ext:: or option-like URL. An
-      // input refusal, so it never shows as an unexpected failure.
       if (!isSafeWorkerGitRemoteUrl(remoteUrl)) {
         throw classifyError(
           new Error('Invalid remote URL.'),
@@ -385,8 +367,6 @@ export function registerRepoHandlers(runtime: {
         await addRemoteAndSync(repoPath, remoteUrl);
       };
       const caller = runtime.resolveCaller(event);
-      // A paired controller links in process exactly as before; the route
-      // would send it there anyway, so its request is never looked up.
       const scope =
         remoteBridgeOfCaller(caller) === null
           ? await recordedLinkScope(request.workspaceId, repoPath, {
@@ -398,9 +378,6 @@ export function registerRepoHandlers(runtime: {
         await linkDirect();
         return;
       }
-      // As workspace:attach-origin: a window's link for a recorded project
-      // runs on the daemon. A daemon refusal or failure after the request
-      // is sent surfaces; the route never retries it in process.
       try {
         await routeWindowRemoteAttach(
           caller,
@@ -409,8 +386,6 @@ export function registerRepoHandlers(runtime: {
           linkDirect,
         );
       } catch (error) {
-        // Worded as the in-process path words it, so Project Settings shows
-        // one message whichever path linked.
         if (isOriginAlreadyLinked(error))
           throw new Error('Repository already has an origin remote');
         throw error;

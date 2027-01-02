@@ -3,22 +3,12 @@ import type { PendingSystemInstruction } from '../types';
 const RESERVED_SYSTEM_INSTRUCTION_CLOSE = '</system_instruction>';
 const WORKTREE_RELOCATION_INSTRUCTION_ID = 'worktree-relocation';
 
-/**
- * Replace any unconsumed relocation note with the latest worktree move.
- *
- * Provider-native forks and archive restores retain their source conversation
- * (including compacted summaries and old environment context), so changing the
- * runtime cwd alone does not reliably teach the model that the chat moved. This
- * one-shot instruction makes the new location authoritative on the first
- * destination turn while preserving unrelated pending instructions.
- */
 export function withWorktreeRelocationInstruction(
   instructions: PendingSystemInstruction[] | undefined,
   sourceCwd: string,
   destinationCwd: string,
   branchContext?: {
     sourceBranch?: string;
-    /** The destination is another repository: its paths don't correspond. */
     otherRepository?: true;
   },
 ): PendingSystemInstruction[] {
@@ -56,20 +46,6 @@ export function withWorktreeRelocationInstruction(
   ];
 }
 
-/**
- * Make arbitrary text safe to carry as a pending system instruction.
- *
- * {@link formatPendingSystemInstructionBlock} DROPS an instruction containing
- * the reserved closing delimiter rather than escaping it, which is the right
- * call for a wrapper that must not be breakable from inside. But a caller
- * building an instruction out of model output or user text needs a way to keep
- * its instruction instead of silently losing it: without this, a summary that
- * merely quotes the delimiter is discarded whole, and the send path then clears
- * the pending list, so the instruction is gone with nothing to show for it.
- *
- * Neutralizes the delimiter (case-insensitively, matching the filter) while
- * leaving the surrounding text readable.
- */
 export function sanitizeSystemInstructionText(text: string): string {
   return text.replace(
     /<\/system_instruction>/gi,

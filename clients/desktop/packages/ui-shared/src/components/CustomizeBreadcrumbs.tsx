@@ -1,4 +1,4 @@
-import { CUSTOMIZE_CRUMB_CLASS } from '../primitives/control-button-shared';
+import { barPickerClassName } from '../primitives/control-button-shared';
 import { ControlButton } from '../primitives/Button';
 import type { JSX, ReactNode } from 'react';
 import { ChevronRightMediumIcon } from '../icons/AppIcons';
@@ -6,28 +6,20 @@ import { REPLAY_MASK_CLASS } from '../lib/replay-privacy';
 import { Tooltip } from '../primitives/Tooltip';
 
 export interface CustomizeBreadcrumbItem {
-  /** Stable React key. */
   readonly key: string;
   readonly label: string;
   readonly testId?: string;
-  /** Navigates in place (desktop). */
   readonly onSelect?: () => void;
-  /** Navigates by URL (web); rendered through `renderLink`. */
   readonly href?: string;
-  /** Full text for a label that may truncate. */
   readonly title?: string;
-  /** User-authored text: masked in session replay. */
   readonly privateLabel?: boolean;
-  /** Lets a long label shrink so the following crumbs stay visible. */
   readonly shrink?: boolean;
   readonly entryKind?: string;
 }
 
 export interface CustomizeBreadcrumbsProps {
-  /** The trail; the last item is the current page. */
   readonly items: readonly CustomizeBreadcrumbItem[];
   readonly testId?: string;
-  /** Renders an `href` crumb with the host's router link. */
   readonly renderLink?: (props: {
     href: string;
     className: string;
@@ -38,11 +30,6 @@ export interface CustomizeBreadcrumbsProps {
   }) => ReactNode;
 }
 
-/**
- * The Customize location trail shared by desktop and web: chevron-separated
- * crumbs on one row, ending at the current page. The first crumb's padding
- * sits outside the content edge, so its text aligns with the column below.
- */
 export function CustomizeBreadcrumbs({
   items,
   testId,
@@ -67,7 +54,7 @@ export function CustomizeBreadcrumbs({
             item.label
           );
           const width = item.shrink || current ? 'min-w-0' : 'shrink-0';
-          const navigable = `${CUSTOMIZE_CRUMB_CLASS} ${item.shrink ? 'max-w-full' : ''}`;
+          const extent = item.shrink ? 'container' : 'content';
           let crumb: ReactNode;
           if (current) {
             crumb = (
@@ -75,7 +62,7 @@ export function CustomizeBreadcrumbs({
                 aria-current="page"
                 data-testid={item.testId}
                 data-entry-kind={item.entryKind}
-                className="flex h-7 min-w-0 items-center truncate whitespace-nowrap px-1.5 fg-primary"
+                className="flex h-7 min-w-0 items-center truncate whitespace-nowrap px-2 fg-primary"
               >
                 {label}
               </span>
@@ -83,7 +70,7 @@ export function CustomizeBreadcrumbs({
           } else if (item.href && renderLink) {
             crumb = renderLink({
               href: item.href,
-              className: navigable,
+              className: barPickerClassName({ extent }),
               shrink: item.shrink === true,
               testId: item.testId,
               entryKind: item.entryKind,
@@ -96,8 +83,8 @@ export function CustomizeBreadcrumbs({
                 onClick={item.onSelect}
                 data-testid={item.testId}
                 data-entry-kind={item.entryKind}
-                presentation="customize-breadcrumb"
-                appearance={{ shrink: !!item.shrink }}
+                presentation="bar-picker"
+                appearance={{ extent }}
               >
                 {label}
               </ControlButton>
@@ -107,7 +94,7 @@ export function CustomizeBreadcrumbs({
               <span
                 data-testid={item.testId}
                 data-entry-kind={item.entryKind}
-                className="flex h-7 items-center whitespace-nowrap px-1.5 fg-secondary"
+                className="flex h-7 items-center whitespace-nowrap px-2 fg-secondary"
               >
                 {label}
               </span>

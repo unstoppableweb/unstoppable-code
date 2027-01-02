@@ -10,18 +10,72 @@ import {
   type FilesystemNativeWatch,
   type FilesystemScopeResolver,
   type FilesystemWatchDiagnostic,
+  type FilesystemWatchRegistryOptions,
   type FilesystemWatchResolutionPort,
   type FilesystemWatchTarget,
   type FilesystemWatchUnavailablePolicy,
   type WorkerFilesystemWatchHandler,
   type WorkerFilesystemWatchHandlerOptions,
 } from '@canopy/core-runtime/node';
+import type { CanopyHandlerContext } from '@canopy/core-runtime';
+import { canopyPermissionDeniedError } from '@canopy/core-runtime/runtime/errors';
 import { parseGitDirectoryFile } from '@canopy/core-runtime/node/git';
+import {
+  WORKER_FILESYSTEM_GRANTS,
+  type CanopyWorkspaceScope,
+} from '@canopy/protocol/canopy-core';
+import {
+  APP_ADVISOR_PROJECT_ID,
+  isBotProjectId,
+} from '@canopy/protocol/chat-targets';
+import {
+  daemonBotStorageAuthority,
+  DaemonRepositoryPortRefusalError,
+} from './chat-repository-port';
+
+export interface DaemonBotWatchHomes {
+  readonly authorityId: string;
+  readonly home: (projectId: string) => Promise<string>;
+}
+
+export function daemonBotWatchHomes(
+  dataRoot: string,
+  authorityId: string,
+): DaemonBotWatchHomes {
+  const bots = daemonBotStorageAuthority(dataRoot);
+  return {
+    authorityId,
+    home: (projectId) =>
+      projectId === APP_ADVISOR_PROJECT_ID
+        ? Promise.resolve(join(dataRoot, 'app-workspaces', projectId, 'home'))
+        : bots.gitHome(projectId),
+  };
+}
+
+export function refuseUnadmittedBotWatch(
+  operation: string,
+  params: unknown,
+  { caller }: Pick<CanopyHandlerContext, 'caller'>,
+): void {
+  if (operation !== 'worker.filesystem.watch') return;
+  const scope: unknown = Reflect.get(Object(params), 'scope');
+  const workspaceId: unknown = Reflect.get(Object(scope), 'workspaceId');
+  if (typeof workspaceId !== 'string' || !isBotProjectId(workspaceId)) return;
+  if (
+    caller.interfaceKind !== 'desktop' ||
+    !caller.grants.includes(WORKER_FILESYSTEM_GRANTS.bridgeOrigin)
+  )
+    throw canopyPermissionDeniedError();
+}
 
 export interface DaemonFilesystemWatchOptions {
   readonly watch?: FilesystemNativeWatch;
   readonly lstat?: (path: string) => Promise<unknown>;
   readonly unavailable?: FilesystemWatchUnavailablePolicy;
+  readonly timing?: Pick<
+    FilesystemWatchRegistryOptions,
+    'retryMinMs' | 'retryMaxMs' | 'availableAfterMs'
+  >;
   readonly onDiagnostic?: (diagnostic: FilesystemWatchDiagnostic) => void;
   readonly onAttached?: WorkerFilesystemWatchHandlerOptions['onAttached'];
 }
@@ -34,7 +88,10 @@ const UNAVAILABLE: FilesystemWatchUnavailablePolicy = {
     ['ENOSPC', 'EMFILE', 'ENFILE', 'EACCES', 'EPERM'].includes(
       String(error.code),
     ),
-  // No native UI in the daemon; CAN-5892 records the missing session warning.
+  reason: (error) => {
+    const code: unknown = Reflect.get(Object(error), 'code');
+    return code === 'EACCES' || code === 'EPERM' ? 'permission' : 'limit';
+  },
   report: (error): void => {
     process.stderr.write(
       `${JSON.stringify({ level: 'warn', message: 'Filesystem watch unavailable', error: String(error) })}\n`,
@@ -56,12 +113,56 @@ async function headPath(checkout: string): Promise<string> {
   return head;
 }
 
-/** Trusted catalogs and directory entries, never caller-supplied host paths. */
+async function botWatchTarget(
+  scope: CanopyWorkspaceScope,
+  workspaceId: string,
+  fileRootId: string,
+  bots: DaemonBotWatchHomes | undefined,
+): Promise<FilesystemWatchTarget> {
+  if (
+    !bots ||
+    scope.worktreeId === undefined ||
+    scope.repoId !== undefined ||
+    scope.organizationId !== undefined ||
+    scope.targetId !== undefined ||
+    (scope.authorityId !== undefined && scope.authorityId !== bots.authorityId)
+  )
+    throw filesystemWatchError('invalidState');
+  if (fileRootId !== workspaceId) throw filesystemWatchError('notFound');
+  let home: string;
+  try {
+    home = await bots.home(workspaceId);
+  } catch (error) {
+    if (error instanceof DaemonRepositoryPortRefusalError)
+      throw filesystemWatchError('invalidState', error.message, error);
+    throw error;
+  }
+  return {
+    kind: 'tree',
+    rootPath: home,
+    rootMayBeAbsent: false,
+    scopePaths: [{ path: home, mayBeAbsent: false }],
+  };
+}
+
 export function createDaemonFilesystemWatchPort(
   resolveScope: FilesystemScopeResolver,
+  bots?: DaemonBotWatchHomes,
 ): FilesystemWatchResolutionPort {
   return {
     resolveWatchTarget: async (request): Promise<FilesystemWatchTarget> => {
+      const { workspaceId } = request.scope;
+      if (
+        workspaceId !== undefined &&
+        isBotProjectId(workspaceId) &&
+        request.subject === 'tree'
+      )
+        return botWatchTarget(
+          request.scope,
+          workspaceId,
+          request.fileRootId,
+          bots,
+        );
       const catalog = await readFilesystemScope(
         request.scope,
         await resolveScope(request.scope, 'roots'),
@@ -82,8 +183,6 @@ export function createDaemonFilesystemWatchPort(
           visible?.gitAware || visible?.kind === 'workspace-root'
             ? visible.absolutePath
             : undefined;
-        // Preserve the branch observer's unlisted repos/ checkouts, including
-        // names colliding with the attachments root, without joining an input id.
         if (!checkout && workspace) {
           const repos = join(workspace.absolutePath, 'repos');
           const entries = await readdir(repos, { withFileTypes: true }).catch(
@@ -127,12 +226,13 @@ export function createDaemonFilesystemWatchPort(
   };
 }
 
-/** One shared native backend for every watch served by this worker. */
 export function createDaemonFilesystemWatch(
   resolveScope: FilesystemScopeResolver,
   options: DaemonFilesystemWatchOptions = {},
+  bots?: DaemonBotWatchHomes,
 ): WorkerFilesystemWatchHandler {
   const registry = createFilesystemWatchRegistry({
+    ...options.timing,
     watch:
       options.watch ??
       ((path, options, listener): ReturnType<FilesystemNativeWatch> =>
@@ -143,7 +243,7 @@ export function createDaemonFilesystemWatch(
   });
   return createWorkerFilesystemWatchHandler({
     registry,
-    port: createDaemonFilesystemWatchPort(resolveScope),
+    port: createDaemonFilesystemWatchPort(resolveScope, bots),
     ...(options.onAttached && { onAttached: options.onAttached }),
   });
 }

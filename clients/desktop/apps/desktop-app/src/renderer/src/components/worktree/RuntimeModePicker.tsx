@@ -3,41 +3,16 @@ import { TerminalBorderedIcon, TerminalIcon } from '@canopy/ui-shared/icons';
 import { SegmentedControl } from '@canopy/ui-shared';
 import { HoverCard } from '@canopy/ui-shared/components';
 
-/**
- * Runtime selection for a command that can either stream its output into the
- * activity panel (`background`) or run inside a workspace terminal so it can
- * accept input (`interactive`). Purely a presentation of the persisted
- * `interactive` boolean — `background` is the default (`interactive` unset).
- */
 export type CommandRuntimeMode = 'background' | 'interactive';
 
 export interface RuntimeModePickerProps {
   mode: CommandRuntimeMode;
   onChange: (next: CommandRuntimeMode) => void;
-  /**
-   * Shown below the picker while `interactive` is selected, explaining what the
-   * terminal-backed run means for this surface.
-   */
   interactiveDescription: string;
-  /**
-   * Locks the picker to the supplied mode. Used where the runner cannot honor
-   * the other mode, so the control must not imply a choice.
-   */
   disabled?: boolean;
-  /**
-   * Reason the picker is locked. Rendered as a hover/focus tooltip over the
-   * whole control, plus a screen-reader-only description — disabled buttons
-   * are not focusable, so the tooltip alone would be unreachable by assistive
-   * tech.
-   */
   disabledReason?: string;
-  /** Distinguishes the script and hook pickers for tests. */
   testId: string;
   ariaLabel: string;
-  /**
-   * Show the "Runtime" label beside the picker. A settings row that already
-   * names the setting hides it.
-   */
   showLabel?: boolean;
 }
 
@@ -62,7 +37,6 @@ export function RuntimeModePicker({
 }: RuntimeModePickerProps): JSX.Element {
   const descriptionId = useId();
   const lockedReason = disabled ? disabledReason : undefined;
-  // A settings row shows the description itself, beside its label.
   const showInteractiveDescription =
     showLabel && !disabled && mode === 'interactive';
 
@@ -113,8 +87,6 @@ export function RuntimeModePicker({
         )}
       </div>
       {lockedReason ? (
-        // Disabled buttons emit no focus events, so the hover tooltip alone
-        // never reaches keyboard/screen-reader users.
         <span id={descriptionId} className="sr-only">
           {lockedReason}
         </span>

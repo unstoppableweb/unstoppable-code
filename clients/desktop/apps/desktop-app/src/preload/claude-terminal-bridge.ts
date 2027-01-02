@@ -1,12 +1,12 @@
 import type { IpcRendererEvent } from 'electron';
 import {
-  ClaudeTerminalLaunchError,
   IPC_CHANNELS,
   isClaudeTerminalLaunchRejectedResponse,
   type ClaudeTerminalApi,
   type ClaudeTerminalCleanupRequest,
   type ClaudeTerminalErrorEvent,
   type ClaudeTerminalInterruptRequest,
+  type ClaudeTerminalLaunchRejectedResponse,
   type ClaudeTerminalLaunchRequest,
   type ClaudeTerminalLaunchResponse,
   type ClaudeTerminalRuntimeState,
@@ -15,11 +15,6 @@ import {
   type TranscriptSyncResult,
 } from '@canopy/desktop-shared/types';
 
-/**
- * Minimal subset of {@link IpcRenderer} used by the Claude Code terminal
- * preload bridge. Extracted so unit tests can supply a lightweight fake
- * without having to mock the entire Electron module.
- */
 export interface ClaudeTerminalIpcRenderer {
   invoke(channel: string, ...args: unknown[]): Promise<unknown>;
   on(
@@ -83,14 +78,6 @@ function isClaudeTerminalSyncTranscriptResponse(
   );
 }
 
-/**
- * Construct the renderer-facing {@link ClaudeTerminalApi} object that is
- * exposed on `window.api.claudeTerminal`.
- *
- * The bridge is the ONLY sanctioned surface for the renderer — renderer code
- * MUST NOT reach for `ipcRenderer` directly. The `npm run check:electron-boundary`
- * job enforces this rule by scanning renderer imports.
- */
 export function createClaudeTerminalBridge(
   ipc: ClaudeTerminalIpcRenderer,
 ): ClaudeTerminalApi {
@@ -99,8 +86,6 @@ export function createClaudeTerminalBridge(
     listener: (payload: Payload) => void,
   ): () => void {
     const handler = (_event: IpcRendererEvent, data: unknown): void => {
-      // Single producer (main-process Claude terminal session service); we
-      // trust the wire shape and cast through the shared transport type.
       listener(data as Payload);
     };
     ipc.on(channel, handler);
@@ -112,17 +97,14 @@ export function createClaudeTerminalBridge(
   return {
     launch: async (
       request: ClaudeTerminalLaunchRequest,
-    ): Promise<ClaudeTerminalLaunchResponse> => {
+    ): Promise<
+      ClaudeTerminalLaunchResponse | ClaudeTerminalLaunchRejectedResponse
+    > => {
       const response = await ipc.invoke(
         IPC_CHANNELS.claudeTerminalLaunch,
         request,
       );
-      if (isClaudeTerminalLaunchRejectedResponse(response)) {
-        throw new ClaudeTerminalLaunchError(
-          response.error.code,
-          response.error.message,
-        );
-      }
+      if (isClaudeTerminalLaunchRejectedResponse(response)) return response;
       return response as ClaudeTerminalLaunchResponse;
     },
     cleanup: (request: ClaudeTerminalCleanupRequest) =>

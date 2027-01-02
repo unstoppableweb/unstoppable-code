@@ -1,16 +1,5 @@
 #!/usr/bin/env node
 
-/**
- * Builds the peer-identity addon (packages/core-platform/native/peer-identity)
- * the same way as the owned-child addon. Building does not sign or enable
- * migration. Linux CLI staging reuses the owned-child payload: L1/L2 peer
- * custody lives there, not in the Darwin verifier.
- *
- * Usage: node scripts/build-peer-identity.mjs [--out <file>]
- * Default output: .cache/native-peer-identity/<platform>-<arch>/
- * core-peer-identity.node on Darwin; core-owned-child.node on Linux.
- */
-
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
@@ -38,7 +27,6 @@ export const PEER_IDENTITY_DEFAULT_OUTPUT = join(
   process.platform === 'linux' ? OWNED_CHILD_FILE : PEER_IDENTITY_FILE,
 );
 
-/** Returns the peer payload path, or null off Darwin/Linux. */
 export function buildPeerIdentity({ out } = {}) {
   if (process.platform === 'linux')
     return buildOwnedChild({ out: out ?? PEER_IDENTITY_DEFAULT_OUTPUT });

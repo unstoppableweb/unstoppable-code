@@ -27,20 +27,12 @@ import {
   type WorkerGitServedSelection,
 } from './worker-git-selection';
 
-/** The message the caller refusal carries. */
 export const WORKER_GIT_SYNC_CALLER_REFUSED_MESSAGE =
   'Git fetch and pull are available only from the desktop app on this machine.';
 
-/**
- * Host port for `worker.git.fetch` and `worker.git.pull`. The host maps the
- * scope to a checkout from trusted records and supplies its Git port;
- * checkout handles and paths never leave the host. Commands are never handed
- * the dispatcher's signal: a started fetch or pull runs to completion.
- */
 export interface WorkerGitSyncWriteHost<
   Checkout,
 > extends WorkerGitServedSelection {
-  /** Throws {@link WorkerGitScopeError} for a refused scope. */
   resolveCheckout(
     scope: WorkerGitCheckoutScope,
     context: CanopyHandlerContext,
@@ -81,15 +73,11 @@ const PULL_CODES: FamilyCodes<WorkerGitPullErrorCode> = {
   headChanged: 'worker.git.pull.headChanged',
 };
 
-// Refreshing the checkout's branch state is what makes a retry meaningful.
 const REFRESH = {
   kind: 'after_refresh',
   resource: 'worker.git.branch.list',
 } as const;
 
-// The host's own error stays the runtime cause, so in-process projections can
-// rethrow it with its exact message. Unclassified Git failures are `internal`,
-// with the write host's value-free details when it has them (CAN-7113).
 function typedError<Code extends WorkerGitSyncErrorCode>(
   error: unknown,
   codes: FamilyCodes<Code>,
@@ -123,7 +111,6 @@ function typedError<Code extends WorkerGitSyncErrorCode>(
           },
           error.hostCause ?? error,
         );
-  // CAN-7169: a branch name Git would not accept never reaches the pull.
   if (error instanceof GitBranchWriteRefusal && error.reason === 'invalid-name')
     return new CanopyOperationError(
       {
@@ -150,11 +137,6 @@ function typedError<Code extends WorkerGitSyncErrorCode>(
   return gitWriteOperationError(error);
 }
 
-/**
- * `worker.git.fetch` and `worker.git.pull` over a host's checkout port. The
- * caller and the served selection are checked before the scope is resolved or
- * any Git runs; the caller allowlist is the branch writes' (CAN-4108 Q8).
- */
 export function createWorkerGitSyncWriteHandlers<Checkout>(
   host: WorkerGitSyncWriteHost<Checkout>,
 ): WorkerGitSyncWriteHandlers {

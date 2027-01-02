@@ -78,19 +78,11 @@ export interface PluginMemberInventory {
   skills: PluginSkillMember[];
   commands: PluginMarkdownMember[];
   agents: PluginMarkdownMember[];
-  /** Optional for inventories persisted before compatibility version 5. */
   apps?: PluginMarkdownMember[];
   hooks: PluginHookMember[];
-  /** Optional for inventories persisted before Mod members were inventoried. */
   mods?: PluginModMember[];
   mcpServers: PluginMcpServerMember[];
   lspServers: PluginLspServerMember[];
-  /**
-   * Claude command/agent member key (`command:<name>` / `agent:<name>`) to
-   * the deterministic skill name emitted by the Codex projection.
-   * Materialized inventories persist this so invocation menus never need to
-   * re-read or re-project the plugin tree.
-   */
   codexGeneratedSkillNames?: Record<string, string>;
 }
 

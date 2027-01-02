@@ -12,20 +12,12 @@ import {
   type WorkflowLibraryRow,
 } from '../workflow-library-model';
 
-/**
- * A workflow a cloud run can use (CAN-6341), as a Workflows › Library row:
- * a curated one is built in, the account's own is yours, and one its teams
- * or organizations own is shared. Run opens the cloud Run dialog; a
- * workflow that only starts from a plan or a task can't be started there.
- */
-
 const KEY_PREFIX = 'cloud-definition:';
 
 export function cloudDefinitionLibraryKey(definitionId: string): string {
   return `${KEY_PREFIX}${definitionId}`;
 }
 
-/** The definition id a cloud Library row stands for, or undefined. */
 export function cloudDefinitionIdOfRow(
   row: Pick<WorkflowLibraryRow, 'key'>,
 ): string | undefined {
@@ -51,10 +43,6 @@ function lastRunOf(execution: WorkerPipelineExecution): WorkflowLastRun {
   };
 }
 
-/**
- * Each workflow's newest listed cloud run, by definition id: a cloud run's
- * `pipelineId` is the definition it started from.
- */
 export function cloudDefinitionLastRuns(
   views: readonly WorkerPipelineExecutionView[],
 ): ReadonlyMap<string, WorkflowLastRun> {
@@ -77,9 +65,7 @@ export function cloudDefinitionLastRuns(
 
 export function cloudDefinitionLibraryRow(
   summary: PipelineDefinitionSummary,
-  /** The organization a shared row belongs to, for its source label. */
   organizationName: (organizationId: string) => string | undefined,
-  /** Its newest cloud run, from {@link cloudDefinitionLastRuns}. */
   lastRun?: WorkflowLastRun,
 ): WorkflowLibraryRow {
   const triggers = pipelineTriggerKinds(summary.triggerTypes);
@@ -96,8 +82,6 @@ export function cloudDefinitionLibraryRow(
     triggers,
     triggerText: describePipelineTriggers(triggers),
     steps: [],
-    // No `runsIn` (CAN-8107): the definition summary carries no steps, so
-    // the Library has no target to derive; the cell shows a dash.
     summary: summary.description,
     ...(summary.description ? { description: summary.description } : {}),
     source:
@@ -113,7 +97,6 @@ export function cloudDefinitionLibraryRow(
       ? {}
       : { changedAt: Date.parse(summary.updatedAt) }),
     ...(lastRun === undefined ? {} : { lastRun }),
-    // Run shows disabled, with why, for a workflow it can't start.
     ...(runnable
       ? { actions: ['run', 'view-runs'] }
       : {

@@ -25,7 +25,6 @@ export type WorkflowHistoryState =
 
 export interface WorkflowHistoryProps {
   readonly state: WorkflowHistoryState;
-  /** Opens the chat that made a change. */
   readonly onOpenChat: (
     chat: Extract<WorkflowHistoryRowChat, { kind: 'open' }>['chat'],
   ) => void;
@@ -40,7 +39,6 @@ function ActorText({
     case 'you':
       return 'You';
     case 'bot':
-      // A Bot's name is user-authored, so session replay masks it.
       return (
         <>
           <span className={REPLAY_MASK_CLASS}>{actor.name}</span>
@@ -51,7 +49,6 @@ function ActorText({
       return actor.projectName === undefined ? (
         'An agent'
       ) : (
-        // A project's title is user-authored, so session replay masks it.
         <>
           An agent in{' '}
           <span className={REPLAY_MASK_CLASS}>{actor.projectName}</span>
@@ -92,7 +89,6 @@ function HistoryRow({
             {row.change}
           </span>
           {row.schedule !== undefined ? (
-            // A schedule's name is user-authored.
             <span
               className={`min-w-0 truncate fg-secondary ${REPLAY_MASK_CLASS}`}
               data-testid="workflow-history-schedule"
@@ -108,7 +104,6 @@ function HistoryRow({
               data-testid="workflow-history-chat"
               onClick={(): void => onOpenChat(chat.chat)}
             >
-              {/* A chat's title is user-authored. */}
               <span className={`min-w-0 truncate ${REPLAY_MASK_CLASS}`}>
                 {chat.title}
               </span>
@@ -133,11 +128,6 @@ function HistoryRow({
   );
 }
 
-/**
- * The Workflow page's History (BOTS-17): who changed the workflow and its
- * schedules, newest first. An agent or Bot row links to the chat that made
- * the change while that chat is still there.
- */
 export function WorkflowHistory({
   state,
   onOpenChat,

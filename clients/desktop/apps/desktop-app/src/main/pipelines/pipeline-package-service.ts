@@ -76,7 +76,6 @@ import {
 } from '@canopy/desktop-shared/node/pipelines/automation-pipeline-references';
 import { canonicalizeSharedAutomationPrompt } from '@canopy/protocol/automations';
 import {
-  computePipelinePackageDigestSync,
   buildPipelinePackageOverlay,
   filterPackageOverlayForBindingKey,
   hashPipelinePackageYaml,
@@ -139,12 +138,7 @@ import {
 import { isCuratedCatalogKey } from '@canopy/protocol/plugin-catalog';
 import { isSafeCapabilityRelativePath } from '@canopy/protocol/capability-files';
 import {
-  CUSTOM_SKILL_SOURCE_ID,
   extractSkillDependencies,
-  packagedSkillSecretMessage,
-  scanSharedSkillForSecrets,
-  sharedSkillSecretMessage,
-  type SharedSkillSecretFinding,
   skillDependenciesToEnvironmentRequirements,
 } from '@canopy/protocol/skills';
 import { BRAND } from '@canopy/brand/current';
@@ -168,6 +162,7 @@ import {
 } from '@canopy/desktop-shared/node/pipelines/child-pipeline-ref';
 import {
   getStoredPipelinePathWithSource,
+  readStoredPipelinePresence,
   type StoredPipelineInfo,
 } from '@canopy/execution-engine/pipelines/store-read';
 import {
@@ -210,6 +205,8 @@ import {
   type PackagedAutomationPipeline,
 } from './automation-pipeline-sources';
 import {
+  WORKFLOW_STATE_UNAVAILABLE,
+  markUserPipelineInstalledCopy,
   recordUserPipelineOwner,
   setUserPipelinePersonApproval,
   readUserPipelineMetadata,
@@ -219,7 +216,6 @@ import {
   selectedOwnerContext,
 } from './pipeline-owner-policy';
 import {
-  commitPipelinePackageUpload,
   createSharedPipeline,
   authorizeSharedPipelineCreate,
   getPublicPipelinePackage,
@@ -234,10 +230,12 @@ import {
   getPublicAutomationPackageBlob,
   getSharedPipeline,
   PACKAGE_REQUEST_TIMEOUT_MS,
-  preparePipelinePackageUpload,
   updateSharedPipeline,
-  uploadPipelinePackageBlob,
 } from './canopy-server-client';
+import {
+  scanCapabilityPackage,
+  startScannedPackageUpload,
+} from './scanned-package-upload';
 import { getPublicPipelineShareSnapshot } from '../canopy-cloud/public-share-client';
 import { cloudAccountCredentialDigest } from '../canopy-cloud/daemon-account-route';
 import {
@@ -291,7 +289,6 @@ import {
   getProjectPipelinesDirCandidates,
 } from './config-paths';
 import {
-  bindPipelinePackageRetirementInStore,
   clearPendingPipelineDetach,
   findPipelinePackageInstall,
   findCapabilityPackageInstallByOwner,
@@ -323,21 +320,11 @@ import {
 import { sendToWebContents } from '../lib/web-contents-send';
 import type { GitIgnoredAnswer } from './cloud-copy-git-ignored';
 
-/** Attempts per blob PUT. Writes are content-addressed, so repeats are safe. */
 const RETRY_ATTEMPTS = 3;
-/** Attempts to prepare an upload; an abandoned prepared upload expires. */
 const PREPARE_ATTEMPTS = 2;
-/**
- * Attempts to commit the same upload id. Safe because the server returns the
- * existing result for an already `COMMITTED` upload.
- */
 const COMMIT_ATTEMPTS = 2;
 const UPLOAD_CONCURRENCY = 4;
 const RETRY_AFTER_CAP_MS = 5_000;
-/**
- * Overall bound for one package attempt, including backoff: a base plus a
- * per-blob allowance so large legitimate uploads are not cut off, capped.
- */
 const PACKAGE_DEADLINE_BASE_MS = 120_000;
 const PACKAGE_DEADLINE_PER_BLOB_MS = 10_000;
 const PACKAGE_DEADLINE_MAX_MS = 10 * 60_000;
@@ -346,40 +333,22 @@ const PACKAGE_DEADLINE_MESSAGE =
 const AUTOMATION_ACTION_BINDING_JOB_ID = 'automation';
 const AUTOMATION_ACTION_BINDING_STEP_ID = 'action';
 const AUTOMATION_ACTION_BINDING_KEY = `${AUTOMATION_ACTION_BINDING_JOB_ID}\0${AUTOMATION_ACTION_BINDING_STEP_ID}`;
-/** Resources an automation install materializes rather than hands an agent. */
 const AUTOMATION_INSTALLED_RESOURCE_KINDS: ReadonlySet<
   PipelinePackageResource['kind']
 > = new Set<PipelinePackageResource['kind']>([
   'automation_pipeline',
   'file_asset',
 ]);
-/**
- * What a cloud copy analysis was made for (CAN-6176). A publish to the cloud
- * reads only an analysis made for exactly the item it publishes, never one
- * made for sharing, a reference review or another item that happens to
- * include it.
- */
 export interface CloudCopySubject {
   kind: 'plugin';
   marketplaceId: string;
   pluginName: string;
 }
 
-export const cloudCopySubjectMatches = (
-  recorded: CloudCopySubject | undefined,
-  expected: CloudCopySubject,
-): boolean =>
-  recorded !== undefined &&
-  recorded.kind === expected.kind &&
-  recorded.marketplaceId === expected.marketplaceId &&
-  recorded.pluginName === expected.pluginName;
-
 interface PackageAnalysisRegistrationExtras {
   shareSource?: PipelineShareSource;
   shareBytes?: string;
-  /** Set only by an analysis made for a cloud copy of this item. */
   cloudCopy?: CloudCopySubject;
-  /** The skill a skill analysis read its folder from, and its SKILL.md. */
   skill?: {
     sourceId: string;
     skillName: string;
@@ -388,10 +357,6 @@ interface PackageAnalysisRegistrationExtras {
   };
 }
 
-/**
- * Registers a completed analysis in `core-daemon`, the sole owner of the live
- * package analysis registry (CAN-9911). Zero in-memory copy is kept in main.
- */
 async function registerAnalysisInDaemon(
   analysis: PipelinePackageAnalysisInternal,
   extras: PackageAnalysisRegistrationExtras = {},
@@ -400,9 +365,6 @@ async function registerAnalysisInDaemon(
     sha256,
     dataBase64: Buffer.from(bytes).toString('base64'),
   }));
-  // Only a ready analysis is ever checked for staleness, so a blocked one
-  // (for example over the file budget) registers without its snapshot and
-  // keeps its actionable review instead of exceeding the protocol bounds.
   const ready = analysis.summary.state === 'ready';
   await registerPackageAnalysisInDaemon({
     summary: analysis.summary,
@@ -486,14 +448,8 @@ function emitProgress(
   }
 }
 
-/** Above this many input combinations a model expression is not enumerated. */
 const MAX_MODEL_EXPRESSION_VARIANTS = 32;
 
-/**
- * The provider a configured model id runs under, after pipeline model aliases
- * and built-in `$` references such as `$sol`. A model no provider claims keeps
- * the Claude default; `undefined` means the model-id validator rejected it.
- */
 function providerForConfiguredModel(
   pipeline: Pipeline,
   configuredModel: string,
@@ -501,10 +457,6 @@ function providerForConfiguredModel(
   const alias = pipeline.model_aliases?.find(
     (candidate) => candidate.id === configuredModel,
   );
-  // An alias without defaults has no model until a run's preference supplies
-  // one, so its provider can't be known here. A preference can also override
-  // an alias that has defaults; those defaults are what the pipeline ships
-  // with, so they stay the analyzed (confirmed) model.
   if (alias && !alias.defaults) return undefined;
   const concreteModel =
     alias?.defaults &&
@@ -515,27 +467,17 @@ function providerForConfiguredModel(
         ? alias.defaults.agent_id
         : configuredModel;
   try {
-    // Package analysis distinguishes Codex from Claude-runtime dependencies
-    // only; other harnesses (Cursor, Copilot, Ollama) keep the Claude side,
-    // as they always have here.
     return getProviderForModel(
       resolvePipelineModelAliasLenient(concreteModel),
     ) === 'codex'
       ? 'codex'
       : 'claude';
   } catch (error) {
-    // Malformed ids (for example, ones with whitespace) are rejected by
-    // throwing. Anything else is a real failure for the caller to report.
     if (error instanceof ModelHarnessPolicyError) return undefined;
     throw error;
   }
 }
 
-/**
- * The values an input is analyzed with. A `closed` domain is every value the
- * input can take; an open one is only its default, since a run can supply
- * any other value. `absent` adds the run where the input has no value at all.
- */
 interface InputDomain {
   values: readonly PipelineInputValue[];
   closed: boolean;
@@ -543,8 +485,6 @@ interface InputDomain {
 }
 
 function inputDomain(definition: PipelineInputDef): InputDomain | undefined {
-  // A run resolves an input it isn't given to its default; without one, an
-  // optional input stays absent.
   const absent = definition.default === undefined && !definition.required;
   if (definition.type === 'choice' && definition.options?.length) {
     return { values: definition.options, closed: true, absent };
@@ -589,11 +529,6 @@ function declareInputDomain(
   );
 }
 
-/**
- * Domains per trigger input across the pipeline's triggers. An input is
- * unknown when any declaration of it has no values, and open when any is
- * open. A trigger that doesn't declare an input runs without it.
- */
 function pipelineInputDomains(
   pipeline: Pipeline,
 ): Map<string, InputDomain | undefined> {
@@ -615,10 +550,6 @@ function pipelineInputDomains(
   return domains;
 }
 
-/**
- * Every combination of the named inputs' values. An absent input is left out
- * of the combination, as a run leaves it out of `inputs`.
- */
 function inputCombinations(
   names: readonly string[],
   domains: ReadonlyMap<string, InputDomain | undefined>,
@@ -639,7 +570,6 @@ function inputCombinations(
   return combinations;
 }
 
-/** The closed inputs a variant was selected with, present or absent. */
 type InputSelection = Pick<
   PipelinePackageStepVariant,
   'inputs' | 'absentInputs'
@@ -658,11 +588,6 @@ function stepVariant(
   };
 }
 
-/**
- * A step whose model could not be resolved keeps the Claude analysis it has
- * always had and is also analyzed for Codex, unconfirmed: Codex dependencies
- * that resolve are packaged, but a missing one does not block the share.
- */
 function unresolvedModelVariants(
   selection?: InputSelection,
 ): PipelinePackageStepVariant[] {
@@ -672,13 +597,6 @@ function unresolvedModelVariants(
   ];
 }
 
-/**
- * Resolve a `${{ }}` model to the provider of every value it can take, by
- * interpolating it exactly as a run would, once per combination of the inputs
- * it reads. A choice or boolean input is enumerated in full. Any other input
- * is analyzed with its default, and because a run can supply another value,
- * the provider its default doesn't select is added as unconfirmed.
- */
 function resolveModelExpressionVariants(
   pipeline: Pipeline,
   model: string,
@@ -692,10 +610,6 @@ function resolveModelExpressionVariants(
   if (!combinations) return unresolvedModelVariants();
   const closedNames = names.filter((name) => domains.get(name)?.closed);
   const variants = combinations.flatMap((combination) => {
-    // Only a closed selection is substituted into the step's prompt; an open
-    // input's default would hide text another value could produce.
-    // An absent input is part of the selection too: the run leaves it out,
-    // so its expressions render empty rather than as authored.
     const present = closedNames.filter((name) =>
       Object.prototype.hasOwnProperty.call(combination, name),
     );
@@ -719,7 +633,6 @@ function resolveModelExpressionVariants(
     } catch {
       return unresolvedModelVariants(selection);
     }
-    // An empty model runs on the default model, as a step without one does.
     const provider = providerForConfiguredModel(
       pipeline,
       value || DEFAULT_CLAUDE_MODEL,
@@ -827,12 +740,7 @@ function portableRepoRuntimeName(cwd: string): string {
   return `${sanitized.slice(0, 246) || 'repo'}-${suffix}`;
 }
 
-const DISMISSAL_SUBJECT_KINDS = [
-  'collection',
-  'agent',
-  'blueprint',
-  'plugin-reference',
-] as const;
+const DISMISSAL_SUBJECT_KINDS = ['collection', 'agent', 'blueprint'] as const;
 
 function projectDismissalWorktree(worktree: PackageWorktreeContext): {
   projectId: string;
@@ -901,11 +809,6 @@ async function replaceDismissalsIfCurrent(
   }
 }
 
-/**
- * Saves a request's dismissals and returns the scope's current ones. When the
- * store refuses the save (a newer or unreadable file), the request's own
- * dismissals still apply to this analysis.
- */
 async function resolveDismissedInvocations(
   scope: PipelinePackageDismissalScope,
   scopeKey: string,
@@ -956,8 +859,6 @@ async function buildRepoLocalInvocables(
     worktree.worktreeId,
     worktree.repoId,
   );
-  // The analysis keeps the files it reads for upload: a custom Bot's home
-  // passes the Bot entry guard before any file is discovered.
   await guardBotEntry(worktree.projectId, [cwd]);
   const discovered = await discoverProjectInvocableSources(cwd);
   const sourceLabel = path.basename(cwd);
@@ -1018,9 +919,7 @@ async function firstExistingPath(
     try {
       await access(candidate);
       return candidate;
-    } catch {
-      // Continue through the same ordered roots used by the executor.
-    }
+    } catch {}
   }
   return undefined;
 }
@@ -1031,11 +930,8 @@ export interface PortablePipelineDiscovery {
   promptSources: CapabilityPackagePromptSource[];
   environmentRequirements: PipelinePackageEnvironmentRequirement[];
   capabilityInventoryEntryIdsByKey: Record<string, string[]>;
-  /** Child refs that can't be resolved before a run, not dismissed. */
   blockers: PipelinePackageAnalysisBlocker[];
-  /** Child ref dismissals that matched a ref, so the child was left out. */
   dismissedReferences: PipelinePackageReferenceDismissal[];
-  /** Authored refs of packaged children that declare their own `assets`. */
   childrenWithAssets: string[];
 }
 
@@ -1052,10 +948,6 @@ function emptyPortablePipelineDiscovery(): PortablePipelineDiscovery {
   };
 }
 
-/**
- * Only a pipeline that gets a local id on install resolves `assets` (v1), so
- * a packaged child that declares them can't be shared with its parent.
- */
 function childAssetsBlockers(
   childRefs: readonly string[],
 ): PipelinePackageAnalysisBlocker[] {
@@ -1073,7 +965,6 @@ function declaresAssets(pipeline: Pipeline): boolean {
 
 type PipelineEnv = Pipeline['env'];
 
-/** What a `builtin/run-pipeline` step's `with.pipeline` resolves to before a run. */
 function childPipelineRefResolution(
   step: { env?: PipelineEnv; with?: Record<string, unknown> },
   pipelineEnv: PipelineEnv,
@@ -1097,11 +988,6 @@ function unresolvedChildPipelineRefMessage(
   return `Step ${location} picks its child pipeline with ${raw}, which is only known when the pipeline runs, so the child can't be shared with it. Define the pipeline ID as a literal in \`env\` and reference it as \`\${{ env.NAME }}\`, or dismiss this to share without the child.`;
 }
 
-/**
- * A user pipeline the store resolves `ref` to, as a run resolves a child by
- * id before any file root. Only a file named for one of the candidate refs
- * is returned: the packaged child is found again by that name at run time.
- */
 function storedUserChildPipelinePath(
   ref: string,
   candidateRefs: readonly string[],
@@ -1122,7 +1008,6 @@ export async function buildPortablePipelineResources(input: {
   pipelineFileDir?: string;
   repoPath?: string;
   bindingKey?: string;
-  /** Env a parent run passes down to this (child) pipeline. */
   inheritedEnv?: Record<string, string>;
   dismissedReferences?: readonly PipelinePackageReferenceDismissal[];
   visited?: Set<string>;
@@ -1198,9 +1083,6 @@ export async function buildPortablePipelineResources(input: {
         });
         continue;
       }
-      // The display name stays the authored ref; the share UI and save-time
-      // repackaging match on it. A run looks the child up by the value it
-      // interpolates.
       const displayName = resolution.raw;
       const childRef =
         resolution.kind === 'resolved' ? resolution.evaluated : resolution.raw;
@@ -1299,7 +1181,6 @@ export async function buildPortablePipelineResources(input: {
             input.inventory,
           ),
         );
-        // A child run starts from the env of the step that launched it.
         const nested = await buildPortablePipelineResources({
           pipeline: childPipeline,
           inventory: input.inventory,
@@ -1323,15 +1204,12 @@ export async function buildPortablePipelineResources(input: {
         discovered.blockers.push(...nested.blockers);
         discovered.dismissedReferences.push(...nested.dismissedReferences);
         discovered.childrenWithAssets.push(...nested.childrenWithAssets);
-      } catch {
-        // The normal analyzer reports the missing/invalid child resource.
-      }
+      } catch {}
     }
   }
   return discovered;
 }
 
-/** Dismissals in first-seen order, one per kind and token. */
 function uniqueReferenceDismissals(
   dismissals: readonly PipelinePackageReferenceDismissal[],
 ): PipelinePackageReferenceDismissal[] {
@@ -1365,8 +1243,6 @@ export async function analyzePackageRequest(
     validateId(input.worktree.worktreeId, 'worktreeId');
     validateOptionalRepoId(input.worktree.repoId, 'repoId');
   }
-  // Saved pipelines retain dismissals by id. Unsaved drafts use their content
-  // hash, so editing the draft intentionally starts a fresh dismissal scope.
   const pipelineScope = input.pipelineId
     ? { pipelineId: input.pipelineId }
     : { draftHash: hashPipelinePackageYaml(input.rawPipeline) };
@@ -1376,7 +1252,6 @@ export async function analyzePackageRequest(
         pipeline: pipelineScope,
       }
     : pipelineScope;
-  // Request correlation is process-local; only the daemon builds persisted keys.
   const scopeKey = JSON.stringify(dismissalScope);
   const requestToken = Symbol(scopeKey);
   if (options.persistDismissals !== false)
@@ -1440,8 +1315,6 @@ export async function analyzePackageRequest(
       additionalEnvironmentRequirements: portable.environmentRequirements,
       hostBlockers: [
         ...portable.blockers,
-        // Assets install into a pipeline's data dir, which only an automation
-        // install sets up in v1.
         ...(declaresAssets(pipeline)
           ? [
               {
@@ -1483,46 +1356,23 @@ export interface AnalyzeAutomationCapabilityPackageInput {
   rawContent: string;
   activityId?: string;
   selections: ChatTabPluginSelections;
-  /**
-   * The automation action's prompt. Scanned for invocation tokens exactly as a
-   * pipeline step prompt is, so a `/skill` the author typed is packaged even
-   * when it was never added to `selections`, and an unresolvable one blocks.
-   * Also scanned for pipeline references; spans index into the canonical,
-   * untrimmed prompt the shared document carries.
-   */
   promptText?: string;
   worktree?: PackageWorktreeContext;
   pipelineContent?: string;
   dismissedInvocations?: PipelinePackageInvocationDismissal[];
-  /** The automation's stored `dependencies.pipelines` plus manual adds. */
   pipelineDependencies?: AutomationPipelineDependency[];
-  /** Keys of the optional (name-matched) pipelines the author selected. */
   pipelineSelections?: string[];
-  /** Share audience; Public shares can't carry file assets. */
   audience?: 'private' | 'team' | 'organization' | 'public';
-  /** Reference blockers the author dismissed. */
   dismissedReferences?: PipelinePackageReferenceDismissal[];
-  /** False when the server can't publish v5 documents: no pipelines travel. */
   packagePipelines?: boolean;
 }
 
-/**
- * Trusted host facts for an automation analysis. Main derives them; they are
- * never read from the renderer's request.
- */
 export interface AnalyzeAutomationCapabilityPackageOptions {
-  /**
-   * The stored `worktree_pipeline` action's own pipeline, when it is a user
-   * or project pipeline. Its YAML (`pipelineContent`) then travels as the
-   * `action` packaged pipeline, with its children, actions and assets.
-   */
   actionPipeline?: {
     source: AutomationPipelineSource;
     pipelineId: string;
     name?: string;
   };
-  /** Home folder asset paths expand against; defaults to the user's. */
-  homedir?: string;
 }
 
 function storedPipelineFilePath(pipelineId: string): string | undefined {
@@ -1530,7 +1380,6 @@ function storedPipelineFilePath(pipelineId: string): string | undefined {
   return stored.success ? stored.data : undefined;
 }
 
-/** A pipeline whose children, actions, skills and assets travel with it. */
 interface PackagedPipelineSource extends PackagedAutomationPipeline {
   fileDir?: string;
 }
@@ -1555,7 +1404,6 @@ export async function analyzeAutomationCapabilityPackage(
         automation: automationScope,
       }
     : automationScope;
-  // Request correlation is process-local; only the daemon builds persisted keys.
   const scopeKey = JSON.stringify(dismissalScope);
   const requestToken = Symbol(scopeKey);
   activeAnalysisRequests.set(scopeKey, requestToken);
@@ -1571,7 +1419,7 @@ export async function analyzeAutomationCapabilityPackage(
           input.worktree.repoId,
         )
       : undefined;
-    const homedir = options.homedir ?? os.homedir();
+    const homedir = os.homedir();
     const effectiveSelections = await resolveEffectivePluginSelectionRefs(
       input.selections,
     );
@@ -1596,18 +1444,12 @@ export async function analyzeAutomationCapabilityPackage(
       })),
     );
     const promptSources: CapabilityPackagePromptSource[] = [];
-    /** Selections that stay on this machine, beyond the action's own. */
     const unpackageableLabels: string[] = [];
     const environmentRequirements: PipelinePackageEnvironmentRequirement[] = [];
     const portableResources: CapabilityPackagePortableResourceInput[] = [];
     const hostBlockers: PipelinePackageAnalysisBlocker[] = [];
     const childReferenceDismissals: PipelinePackageReferenceDismissal[] = [];
-    // Without server support for v5 documents the share keeps its pre-v5
-    // shape: no pipeline is detected or packaged, and the action pipeline
-    // takes the inline path below.
     const packagePipelines = input.packagePipelines !== false;
-    // The canonical prompt, untrimmed: pipeline reference spans index into the
-    // exact string the shared document carries. A blank prompt is no source.
     const promptText =
       input.promptText === undefined
         ? undefined
@@ -1656,7 +1498,6 @@ export async function analyzeAutomationCapabilityPackage(
       try {
         rawPipeline = await readFile(resolved.path, 'utf8');
       } catch {
-        // The analyzer reports a selected pipeline it gets no YAML for.
         continue;
       }
       automationPipelines.push({
@@ -1667,7 +1508,6 @@ export async function analyzeAutomationCapabilityPackage(
         bindingKey: AUTOMATION_ACTION_BINDING_KEY,
         sourcePath: resolved.path,
       });
-      // Unselected suggestions only feed the summary.
       if (!resolved.selected) continue;
       try {
         const selected = parsePipelineText(rawPipeline);
@@ -1694,8 +1534,6 @@ export async function analyzeAutomationCapabilityPackage(
         ? options.actionPipeline
         : undefined;
       if (actionPipeline) {
-        // A user or project action pipeline travels as the `action` packaged
-        // pipeline, so its children, actions and assets come along.
         const actionPath =
           actionPipeline.source === 'user'
             ? storedPipelineFilePath(actionPipeline.pipelineId)
@@ -1720,9 +1558,6 @@ export async function analyzeAutomationCapabilityPackage(
           pipeline,
           fileDir: pipelineFileDir(actionPath),
         });
-        // The skills and plugins its collections take on this machine, such
-        // as a converted chat automation's local `chat_plugins` selections,
-        // travel bound to the steps that use them.
         if (actionPipeline.source === 'user') {
           const local = await localCollectionSelectionRequests(
             pipeline,
@@ -1734,8 +1569,6 @@ export async function analyzeAutomationCapabilityPackage(
           unpackageableLabels.push(...local.unpackageableLabels);
         }
       } else {
-        // Shared and other pipelines keep the inline handling: their skills
-        // and plugins travel under their real step bindings.
         const pipelineSources = buildPipelineCapabilityPackageSources(
           pipeline,
           resolvePipelinePackageProviderByStep(pipeline),
@@ -1753,17 +1586,12 @@ export async function analyzeAutomationCapabilityPackage(
     const fileAssets: FileAssetPortableInput[] = [];
     const childrenWithAssets: string[] = [];
     for (const packaged of packagedPipelines) {
-      // Each packaged pipeline keeps its own job/step bindings, as an inline
-      // pipeline does; the `automation_pipeline` resource itself is bound to
-      // the automation action.
       const pipelineSources = buildPipelineCapabilityPackageSources(
         packaged.pipeline,
         resolvePipelinePackageProviderByStep(packaged.pipeline),
       );
       requests.push(...pipelineSources.requests);
       promptSources.push(...pipelineSources.promptSources);
-      // Declared `local_runtime` / `local_package` dependencies surface as
-      // setup requirements, next to connectors and MCP servers.
       environmentRequirements.push(...pipelineSources.environmentRequirements);
       mergeInventoryEntryIds(
         await capabilityInventoryEntryIdsByKey(packaged.pipeline, inventory),
@@ -1788,7 +1616,6 @@ export async function analyzeAutomationCapabilityPackage(
       hostBlockers.push(...portable.blockers);
       childReferenceDismissals.push(...portable.dismissedReferences);
       childrenWithAssets.push(...portable.childrenWithAssets);
-      // Public shares carry no files, so their assets are never collected.
       if (input.audience === 'public') continue;
       const assets = packagedPipelineFileAssets(packaged, homedir);
       if (assets.ok) fileAssets.push(...assets.assets);
@@ -1805,10 +1632,6 @@ export async function analyzeAutomationCapabilityPackage(
       input.dismissedInvocations,
     );
     const analysis = await analyzeCapabilityPackage({
-      // Pipeline-driving automations execute these exact bundled YAML bytes.
-      // Keying the manifest to them lets the normal pipeline executor verify
-      // and snapshot the package at run time. Prompt automations retain their
-      // existing automation-document key.
       rawContent: input.pipelineContent ?? input.rawContent,
       invocableInventory: inventory,
       capabilityInventoryEntryIdsByKey: inventoryEntryIdsByKey,
@@ -1872,10 +1695,6 @@ type PackageInventory = Awaited<
   ReturnType<typeof loadPipelinePackageInventorySources>
 >['inventory'];
 
-/**
- * The inventory keys an effective selection set requests, each with the
- * inventory entries that can satisfy it.
- */
 function selectionInventoryKeys(
   selections: Pick<EffectivePluginSelectionRefs, 'skillRefs' | 'pluginRefs'>,
   inventory: PackageInventory,
@@ -1906,20 +1725,6 @@ function selectionInventoryKeys(
   return { keys: Object.keys(entryIdsByKey), entryIdsByKey };
 }
 
-/**
- * Requests for what a stored user pipeline's plugin collections take on this
- * machine, outside its YAML: each collection preference's extra selections,
- * Collections expanded, bound to the steps that use the collection. MCP
- * servers and selections that can't resolve stay on this machine and are
- * named, as a chat automation's are.
- */
-/**
- * The providers a step's local collection selections are packaged for. A send
- * step with no model starts its chat on the destination's default model,
- * which may be Codex, so its Codex variants are packaged too, as a chat
- * automation's selections were. Codex stays unconfirmed: a variant found is
- * packaged, one missing never blocks the share.
- */
 function collectionSelectionProviderByStep(
   pipeline: Pipeline,
 ): Record<string, PipelinePackageStepProviders> {
@@ -1989,13 +1794,9 @@ export interface AnalyzeSubjectCapabilityPackageInput {
   scopeKey: string;
   selections: ChatTabPluginSelections;
   promptTexts?: string[];
-  environmentRequirements?: PipelinePackageEnvironmentRequirement[];
   dismissedInvocations?: PipelinePackageInvocationDismissal[];
-  /** Reference review discovers setup requirements but never packages files. */
-  mode?: 'package' | 'reference';
 }
 
-/** Analyze a step-less Agent, Collection or Blueprint through the shared package engine. */
 export async function analyzeSubjectCapabilityPackage(
   input: AnalyzeSubjectCapabilityPackageInput,
 ): Promise<PipelinePackageAnalysisSummary> {
@@ -2032,8 +1833,6 @@ export async function analyzeSubjectCapabilityPackage(
         )
         .map((entry) => entry.id);
     }
-    // One device index read for the analysis's MCP selections. It runs before
-    // the dismissal save, so a refused read leaves saved dismissals unchanged.
     const mcpLookup = portableMcpMetadataLookupOnce();
     const mcpRequirements = await Promise.all(
       effectiveSelections.mcpServerRefs.map((server) =>
@@ -2064,10 +1863,7 @@ export async function analyzeSubjectCapabilityPackage(
           provider: 'claude' as const,
           text,
         })),
-      environmentRequirements: [
-        ...(input.environmentRequirements ?? []),
-        ...mcpRequirements,
-      ],
+      environmentRequirements: mcpRequirements,
       dismissedInvocations,
     });
     await replaceDismissalsIfCurrent(
@@ -2077,37 +1873,10 @@ export async function analyzeSubjectCapabilityPackage(
       analysis.summary.dismissedInvocations ?? [],
     );
     await registerAnalysisInDaemon(analysis);
-    const summary: PipelinePackageAnalysisSummary = {
+    return {
       ...analysis.summary,
       ...(effectiveSelections.warnings.length > 0
         ? { unpackageableSelectionLabels: effectiveSelections.warnings }
-        : {}),
-    };
-    if (input.mode !== 'reference') return summary;
-    return {
-      ...summary,
-      state: 'ready',
-      blockers: [],
-      ...(summary.manifest
-        ? {
-            manifest: {
-              ...summary.manifest,
-              resources: [],
-              bindings: [],
-              totalFiles: 0,
-              totalBytes: 0,
-            },
-          }
-        : {}),
-      ...(summary.package
-        ? {
-            package: {
-              ...summary.package,
-              resources: [],
-              totalFiles: 0,
-              totalBytes: 0,
-            },
-          }
         : {}),
     };
   } finally {
@@ -2119,43 +1888,18 @@ export async function analyzeSubjectCapabilityPackage(
 }
 
 export interface AnalyzeSkillCapabilityPackageInput {
-  /** Local skill source, e.g. `custom:app`. */
   sourceId: string;
   skillName: string;
-  /** Exact SKILL.md bytes, the same ones the share hashes. */
   rawSkill: string;
   worktree?: PackageWorktreeContext;
   dismissedInvocations?: PipelinePackageInvocationDismissal[];
-  /**
-   * A cloud copy (CAN-6176): files a share blocks on are withheld instead,
-   * with git-ignored ones, and listed in the summary.
-   */
   cloudCopy?: true;
-  /**
-   * Optional immediate account/audience binding for trusted server-driven
-   * cloud-copy analyses (such as keep-in-step skill republishing).
-   */
   cloudCopyBinding?: {
     accountId: string;
     audience: CloudCopyAudience;
   };
 }
 
-/**
- * Analyze what travels with a shared skill.
- *
- * The skill being shared is itself a packaged resource: an inventory skill
- * entry already points at its whole folder, so the supporting files the share
- * modal could previously only *detect* are collected by the same code that
- * collects a pipeline's dependencies. Its SKILL.md body is a prompt source, so
- * a sibling skill or command it invokes is packaged transitively. Everything
- * binds to the subject rather than to a synthetic step, because a skill has no
- * steps.
- *
- * MCP and plugin names extracted from the body become environment
- * requirements: disclosed, never blocking, and never carrying configuration or
- * credentials.
- */
 export async function analyzeSkillCapabilityPackage(
   input: AnalyzeSkillCapabilityPackageInput,
   options: { persistDismissals?: boolean } = {},
@@ -2173,7 +1917,6 @@ export async function analyzeSkillCapabilityPackage(
         skill: skillScope,
       }
     : { skill: skillScope };
-  // Request correlation is process-local; only the daemon builds persisted keys.
   const scopeKey = JSON.stringify(dismissalScope);
   const requestToken = Symbol(scopeKey);
   if (options.persistDismissals !== false)
@@ -2227,8 +1970,6 @@ export async function analyzeSkillCapabilityPackage(
       promptSources: [
         {
           target: 'subject',
-          // Unprefixed tokens read as Claude; a `$`-prefixed one still
-          // self-selects Codex, matching the per-step rule pipelines use.
           provider: 'claude',
           text: input.rawSkill,
         },
@@ -2278,24 +2019,15 @@ function skillEnvironmentRequirements(
   );
 }
 
-/** The skill a live skill analysis covered and the content hash it was made over. */
 export interface SkillAnalysisSubject {
   sourceId: string;
   skillName: string;
   contentHash: string;
-  /** The account a cloud copy analysis was issued for; null otherwise. */
   accountId: string | null;
-  /** The audience its consent dialog showed; null when it was never shown. */
   audience: CloudCopyAudience | null;
-  /** Made for a cloud copy, with what a share blocks on withheld. */
   cloudCopy: boolean;
 }
 
-/**
- * Each packaged member's git-ignored paths, from its own folder: a plugin's
- * members from the plugin's root, a standalone skill (the subject or a skill
- * it invokes) from its own skill folder. Asked once per folder.
- */
 function memberGitIgnored(): (
   descriptor: PipelinePackageSourceDescriptor,
 ) => Promise<GitIgnoredAnswer> {
@@ -2316,11 +2048,6 @@ function memberGitIgnored(): (
   };
 }
 
-/**
- * Analyze an installed plugin for its cloud copy (CAN-6176 D13): its members
- * and their files, with what a share would block on withheld instead and
- * git-ignored files left out, for the consent dialog and then the upload.
- */
 export async function analyzePluginForCloudCopy(input: {
   marketplaceId: string;
   pluginName: string;
@@ -2334,8 +2061,6 @@ export async function analyzePluginForCloudCopy(input: {
       entry.enableRef.pluginName === input.pluginName,
   );
   const entryIds = members.map((entry) => entry.id);
-  // Only the providers the plugin has entries for: a Claude-only plugin,
-  // with Codex compatibility off, has no Codex tree to require.
   const providers = (['claude', 'codex'] as const).filter((provider) =>
     members.some((entry) => entry.provider === provider),
   );
@@ -2365,13 +2090,6 @@ export async function analyzePluginForCloudCopy(input: {
   return analysis.summary;
 }
 
-/**
- * What a live skill analysis covered, or null when it expired, never existed
- * or analysed a pipeline. A skill publish (CAN-6176) checks both against the
- * skill it publishes and its local file before committing: the caller chose
- * the skill and supplied the content separately, so an analysis of one skill's
- * folder must not vouch for another skill's bytes.
- */
 export async function skillAnalysisSubject(
   analysisId: string,
 ): Promise<SkillAnalysisSubject | null> {
@@ -2379,10 +2097,6 @@ export async function skillAnalysisSubject(
   return inspected.found ? inspected.skillSubject : null;
 }
 
-/**
- * Records the account a cloud copy analysis was issued for, so its publish
- * goes only to that account (CAN-6176). Nothing for any other analysis.
- */
 export async function bindCloudCopyAnalysis(
   analysisId: string,
   accountId: string,
@@ -2400,24 +2114,12 @@ export async function bindCloudCopyAnalysis(
 
 export interface PackageConsentFacts {
   contentHash: string;
-  /** False when the analysis found something that blocks the package. */
   ready: boolean;
-  /** `resourceId|provider|root/path` for each file the package would carry. */
   files: string[];
-  /** `assetId/relativePath` for each file the analysis left out. */
   withheld: string[];
-  /**
-   * A cloud copy's refusal of a SKILL.md or plugin.json that looks like it
-   * holds a secret (CAN-7226), as the person reads it.
-   */
   secretRefusal?: string;
 }
 
-/**
- * The files a live analysis would package with the given optional resources,
- * and the ones it left out, so a later republish can be held to the same
- * consent. Null when the analysis expired or never existed.
- */
 export async function packageAnalysisConsentFacts(
   analysisId: string,
   selectedOptionalResourceIds: readonly string[],
@@ -2429,7 +2131,6 @@ export async function packageAnalysisConsentFacts(
   return inspected.found ? inspected.consentFacts : null;
 }
 
-/** An analysis's package resources by local id; null once it expired. */
 export async function packageAnalysisResources(
   analysisId: string,
 ): Promise<PipelinePackageManifestV1['resources'] | null> {
@@ -2437,54 +2138,10 @@ export async function packageAnalysisResources(
   return inspected.found ? inspected.resources : null;
 }
 
-/**
- * The consent facts of an analysis summary. `withheld` names both kinds of
- * file left out: a share's asset files and a cloud copy's member files (a
- * skill's or plugin's own secret-looking, git-ignored or linked files), so
- * a file newly left out of either changes the facts and asks again.
- */
-export function consentFactsOf(
-  summary: PipelinePackageAnalysisSummary,
-  selectedOptionalResourceIds: readonly string[],
-): PackageConsentFacts {
-  const manifest = summary.manifest
-    ? selectPipelinePackageManifest(
-        summary.manifest,
-        selectedOptionalResourceIds,
-      )
-    : null;
-  return {
-    contentHash: summary.pipelineContentHash,
-    ready: summary.state === 'ready' && summary.blockers.length === 0,
-    files: (manifest?.resources ?? [])
-      .flatMap((resource) =>
-        resource.trees.flatMap((tree) =>
-          tree.entries.map(
-            (entry) =>
-              `${resource.id}|${tree.provider}|${tree.rootName}/${entry.path}`,
-          ),
-        ),
-      )
-      .sort(),
-    withheld: [
-      ...(summary.withheldFiles ?? []).map(
-        (file) => `${file.assetId}/${file.relativePath}`,
-      ),
-      ...(summary.withheldMemberFiles ?? []).map(
-        (file) => `member:${file.rootName}/${file.relativePath}`,
-      ),
-    ].sort(),
-  };
-}
-
 export function cancelPackageAnalysis(analysisId: string): Promise<void> {
   const promise = cancelPackageAnalysisInDaemon({ analysisId }).then(
     () => undefined,
   );
-  // Attach a rejection observer so legacy fire-and-forget callers (notably
-  // `skills:package-cancel-analysis` while `skill-handlers.ts` is owned by a
-  // parallel PR) cannot trigger an unhandled main-process rejection, while
-  // awaiting callers still observe the exact daemon failure.
   void promise.catch((error: unknown) => {
     logMainProcessWarn('[pipelines] Package analysis cancellation failed', {
       analysisId,
@@ -2608,10 +2265,6 @@ export function selectPipelinePackageManifest(
   return selectedManifest;
 }
 
-/**
- * Whether a package request failure is transient: a network failure, timeout,
- * throttle, or server error. Refusals and validation failures never retry.
- */
 function retryable(error: unknown): boolean {
   return (
     error instanceof CanopyCloudClientError &&
@@ -2624,12 +2277,7 @@ function retryable(error: unknown): boolean {
 }
 
 interface PackageAttempt {
-  /** Epoch ms after which no further request or backoff may start. */
   readonly deadline: number;
-  /**
-   * The caller's own budget, checked before every request and retry; it
-   * throws once that budget is spent, so nothing more is sent.
-   */
   readonly stillInTime?: () => void;
   readonly credentialContext?: CanopyCloudCredentialContext;
   readonly getWindow?: () => BrowserWindow | null;
@@ -2656,7 +2304,6 @@ function retryDelayMs(error: unknown, attempt: number): number {
   return 100 * 2 ** (attempt - 1) + Math.floor(Math.random() * 75);
 }
 
-/** Sanitized diagnostics: no credentials, contents, or local paths. */
 function logPackageRequestFailure(
   stage: ShareFailureStage,
   attempt: number,
@@ -2664,7 +2311,6 @@ function logPackageRequestFailure(
   error: unknown,
   willRetry: boolean,
 ): void {
-  // Package prepare, upload and commit requests are themselves writes.
   const failure = shareFailureFromError(error, stage, { writeSent: true });
   logMainProcessInfo('[pipelines] Package request failed', {
     stage,
@@ -2681,12 +2327,6 @@ function logPackageRequestFailure(
   });
 }
 
-/**
- * Run one package request with bounded retries of transient failures,
- * honoring Retry-After (capped) and the attempt's overall deadline. Each
- * request's timeout is bounded by the remaining time. Exhausting the deadline
- * is a connection failure for the stage in progress; it never restarts.
- */
 async function withRetry<T>(
   stage: ShareFailureStage,
   attempts: number,
@@ -2714,8 +2354,6 @@ async function withRetry<T>(
         Date.now() + delay < packageAttempt.deadline;
       logPackageRequestFailure(stage, attempt, startedAt, error, willRetry);
       if (!willRetry) {
-        // Tag the original failure with its stage rather than replacing it,
-        // so its request id, status and Retry-After still reach the dialog.
         throw new ShareStageError(stage, error);
       }
       emitProgress(packageAttempt.getWindow, { stage: 'Retrying upload…' });
@@ -2744,12 +2382,6 @@ async function runBounded<T>(
   );
 }
 
-/**
- * The selected manifest of a live, ready analysis whose sources are unchanged,
- * with its analysed bytes. Refuses an expired, blocked or stale analysis with
- * `dependency-review`, deleting a stale one, and, for a cloud copy, one that
- * wasn't made for a cloud copy of exactly `cloudCopyOf`.
- */
 async function prepareAnalyzedCapabilityPackageInDaemon(request: {
   analysisId: string;
   selectedOptionalResourceIds: readonly string[];
@@ -2833,79 +2465,13 @@ export async function readAnalyzedCapabilityPackage(request: {
   analysisId: string;
   selectedOptionalResourceIds: readonly string[];
   cloudCopyOf?: CloudCopySubject;
-  /** With `cloudCopyOf`: the account the analysis must have been issued for. */
   cloudCopyAccountId?: string;
-  /** With `cloudCopyOf`: the consented audience the analysis was bound to. */
   cloudCopyAudience?: CloudCopyAudience;
 }): Promise<{
   manifest: PipelinePackageManifestV1;
   readBlob: (sha256: string) => Promise<Uint8Array>;
 }> {
   return prepareAnalyzedCapabilityPackageInDaemon(request);
-}
-
-/**
- * A skill's package carries its SKILL.md, so one that looks like it holds a
- * secret is refused before anything uploads, whoever commits it (CAN-7226).
- */
-function assertSkillPackageHoldsNoSecret(
-  skill: { skillName: string; rawSkill: string } | undefined,
-  message: (
-    finding: SharedSkillSecretFinding,
-  ) => string = sharedSkillSecretMessage,
-): void {
-  if (skill === undefined) return;
-  const finding = scanSharedSkillForSecrets({
-    skillName: skill.skillName,
-    files: [{ path: 'SKILL.md', text: skill.rawSkill }],
-  });
-  if (finding !== null)
-    throw new SkillSecretDetectedError(message(finding), 'prepare');
-}
-
-/**
- * Each custom skill's SKILL.md as the package would upload it, checked like a
- * single skill's. Plugin and built-in skills aren't the publisher's text.
- */
-async function assertCustomSkillsHoldNoSecret(
-  manifest: PipelinePackageManifestV1,
-  readBlob: (sha256: string) => Uint8Array | Promise<Uint8Array>,
-): Promise<void> {
-  const checked = new Set<string>();
-  for (const resource of manifest.resources) {
-    const ref = resource.installedItemRef;
-    if (
-      resource.kind !== 'standalone_skill' ||
-      ref?.kind !== 'skill' ||
-      ref.sourceId !== CUSTOM_SKILL_SOURCE_ID
-    )
-      continue;
-    let carriesSkillFile = false;
-    for (const tree of resource.trees)
-      for (const entry of tree.entries) {
-        // A volume may store any casing.
-        if (entry.path.toLowerCase() !== 'skill.md') continue;
-        carriesSkillFile = true;
-        // Provider twins carry the same name and bytes, so they're checked
-        // once; every distinct name is checked, even over identical bytes.
-        const key = `${ref.skillName}\u0000${entry.sha256}`;
-        if (checked.has(key)) continue;
-        checked.add(key);
-        assertSkillPackageHoldsNoSecret(
-          {
-            skillName: ref.skillName,
-            rawSkill: new TextDecoder().decode(await readBlob(entry.sha256)),
-          },
-          packagedSkillSecretMessage,
-        );
-      }
-    // The name travels in the manifest even without a SKILL.md entry.
-    if (!carriesSkillFile)
-      assertSkillPackageHoldsNoSecret(
-        { skillName: ref.skillName, rawSkill: '' },
-        packagedSkillSecretMessage,
-      );
-  }
 }
 
 async function commitAnalyzedCapabilityPackage(
@@ -2941,29 +2507,16 @@ export async function commitCapabilityPackageUpload(
   readBlob: (sha256: string) => Uint8Array | Promise<Uint8Array>,
   getWindow?: () => BrowserWindow | null,
   beforeCommit?: () => Promise<void>,
-  /** The publishing account's context; resolved here when absent. */
   givenCredentialContext?: CanopyCloudCredentialContext,
-  /** The caller's budget, checked before preparing and every request. */
   stillInTime?: () => void,
 ): Promise<{ uploadId: string; packageRef: PipelinePackageRef }> {
-  // Every desktop package upload passes here, so each custom skill's SKILL.md
-  // is checked before anything uploads, whatever carries it (CAN-7226).
-  await assertCustomSkillsHoldNoSecret(manifest, readBlob);
+  const scanned = await scanCapabilityPackage(manifest, readBlob);
   stillInTime?.();
   const startedAt = Date.now();
   emitProgress(getWindow, { stage: 'Preparing files…' });
-  // One credential context for every package request (prepare, blobs,
-  // commit), so an account switch mid-upload cannot split the package across
-  // accounts. The publication that follows resolves its own credentials; the
-  // server only attaches an upload owned by the publishing account. When the
-  // context can't be resolved here, each request resolves (and fails) on its
-  // own.
   const credentialContext =
     givenCredentialContext ??
     (await resolveCanopyCloudCredentialContext().catch(() => undefined));
-  const digest = computePipelinePackageDigestSync(manifest);
-  // The deadline scales with the blob count, which is unknown until the
-  // upload is prepared; preparation runs under the base allowance.
   const prepareAttempt: PackageAttempt = {
     deadline: packageDeadline(0, startedAt),
     ...(stillInTime === undefined ? {} : { stillInTime }),
@@ -2972,10 +2525,7 @@ export async function commitCapabilityPackageUpload(
   };
   const upload = await withShareStage('prepare', () =>
     withRetry('prepare', PREPARE_ATTEMPTS, prepareAttempt, (timeoutMs) =>
-      preparePipelinePackageUpload(
-        { manifest, expectedDigest: digest },
-        { timeoutMs, credentialContext },
-      ),
+      startScannedPackageUpload(scanned, { timeoutMs, credentialContext }),
     ),
   );
   const packageAttempt: PackageAttempt = {
@@ -2988,12 +2538,9 @@ export async function commitCapabilityPackageUpload(
     emitProgress(getWindow, { stage: 'Uploading files…', completed, total });
     await withShareStage('upload', () =>
       runBounded(upload.missingBlobs, async (sha256) => {
-        const bytes = await readBlob(sha256);
+        const sendBlob = await upload.readBlob(sha256);
         await withRetry('upload', RETRY_ATTEMPTS, packageAttempt, (timeoutMs) =>
-          uploadPipelinePackageBlob(upload.uploadId, sha256, bytes, {
-            timeoutMs,
-            credentialContext,
-          }),
+          sendBlob({ timeoutMs, credentialContext }),
         );
         completed += 1;
         emitProgress(getWindow, {
@@ -3008,10 +2555,7 @@ export async function commitCapabilityPackageUpload(
   emitProgress(getWindow, { stage: 'Finishing upload…' });
   const committed = await withShareStage('commit', () =>
     withRetry('commit', COMMIT_ATTEMPTS, packageAttempt, (timeoutMs) =>
-      commitPipelinePackageUpload(upload.uploadId, {
-        timeoutMs,
-        credentialContext,
-      }),
+      upload.commit({ timeoutMs, credentialContext }),
     ),
   );
   return {
@@ -3020,11 +2564,6 @@ export async function commitCapabilityPackageUpload(
   };
 }
 
-/**
- * Every resource with files is reachable from a binding: bound directly, or
- * a dependency of a reachable resource (a `file_asset` is listed by its
- * `automation_pipeline` resource, never bound itself).
- */
 function automationPackageHasValidBindings(
   manifest: PipelinePackageManifestV1,
 ): boolean {
@@ -3056,10 +2595,6 @@ function assertAutomationPackageHasValidBindings(
   }
 }
 
-/**
- * The verified manifest of the package installed for an automation, and its
- * cache path, once the install still pins the content the share expects.
- */
 async function verifiedInstalledAutomationPackage(request: {
   localAutomationId: string;
   packageRef: PipelinePackageRef;
@@ -3103,9 +2638,6 @@ async function verifiedInstalledAutomationPackage(request: {
       'The installed workflow capability package is missing or invalid. Reinstall the workflow.',
     );
   }
-  // Packaged pipelines and files install only through the `packaged` refs of
-  // the document they came with. A re-share rebuilds the document without
-  // them, so its recipients would never install them.
   if (
     manifest.resources.some(
       (resource) =>
@@ -3139,15 +2671,6 @@ async function commitInstalledAutomationCapabilityPackage(
   );
 }
 
-/**
- * Shares a packaged install as the workflow it runs (CAN-6455): rebuilds the
- * installed package for that workflow with `rebindChatAutomationPackage` (the
- * same files, bound to the send step, keyed to the workflow's YAML) and
- * uploads it. The server already holds the files, so usually nothing is
- * uploaded but the manifest. `workflowPipelineId` comes from the saved
- * automation, never the request; the YAML the share carries must be its
- * stored bytes.
- */
 export async function createReboundAutomationCapabilityPackage(
   request: {
     localAutomationId: string;
@@ -3216,9 +2739,6 @@ export async function createPackagedSharedPipeline(
   const inspected = await inspectPackageAnalysisInDaemon({
     analysisId: request.analysisId,
   });
-  // A used, evicted or pre-restart analysis is gone: the share is
-  // refused either way, as a review to redo rather than an unknown owner
-  // (CAN-10122). The provenance check below is unchanged.
   if (!inspected.found) throw new PackageAnalysisMissingError();
   if (scoped && (source || inspected.shareSource)) {
     if (
@@ -3243,9 +2763,8 @@ export async function createPackagedSharedPipeline(
     throw new Error('Workflow unavailable (unknown-provenance)');
   const authorize = async (): Promise<void> => {
     if (source)
-      await authorizeSharedPipelineCreate(
-        request,
-        (): Promise<string> => Promise.resolve(rawPipeline),
+      await authorizeSharedPipelineCreate(request, (): Promise<string> =>
+        Promise.resolve(rawPipeline),
       );
     else await authorizeSharedPipelineCreate(request);
   };
@@ -3308,7 +2827,6 @@ function hasUnresolvedPortableResourceReference(
         job.env,
       );
       if (!resolution) return false;
-      // A ref only a run can resolve has nothing to bind to.
       if (resolution.kind === 'unresolved') return true;
       const childRef =
         resolution.kind === 'resolved' ? resolution.evaluated : resolution.raw;
@@ -3322,21 +2840,6 @@ function hasUnresolvedPortableResourceReference(
   );
 }
 
-/**
- * Saves new YAML to a shared pipeline without demoting a `package` share.
- *
- * The server detaches the package on any YAML update that does not carry a
- * new one, because the package pins the previous content hash. Every in-place
- * save (pipeline editor, app actions, MCP) goes through here, so a package
- * share is re-analyzed and re-uploaded with its edit instead of silently
- * becoming `definition_only`, which the Run dialog would then refuse.
- *
- * The author consented to the previous package only. A save that needs a
- * fresh review — unresolved blockers, or a private or local resource the
- * previous package did not already carry — is refused rather than
- * downgraded, and points them at the Share dialog. Optional resources the
- * previous package included stay included.
- */
 export async function updateSharedPipelinePreservingPackage(
   remoteId: string,
   rawPipeline: string,
@@ -3376,9 +2879,6 @@ export async function updateSharedPipelinePreservingPackage(
     if (hasUnresolvedPortableResourceReference(rawPipeline, summary.manifest)) {
       throw new Error(SHARED_PACKAGE_REVIEW_REQUIRED_MESSAGE);
     }
-    // The server summary lists provider twins (one skill folder packaged for
-    // Claude and Codex) as a single row named by its lead, so a twin of a
-    // previously carried resource counts as carried too.
     const summaryResourceIds = new Set(
       (currentDetail.package?.resources ?? []).map((resource) => resource.id),
     );
@@ -3430,8 +2930,6 @@ export async function createPackagedAutomationCapabilityPackage(
   capabilityPackage: PipelinePackageRef;
   committedPackageUploadId: string;
 }> {
-  // A rebuilt package needs the automation's stored workflow, which only the
-  // IPC handler resolves (`createReboundAutomationCapabilityPackage`).
   if ('reboundWorkflow' in request)
     throw new ShareOperationError(
       'unavailable',
@@ -3448,42 +2946,24 @@ export async function createPackagedAutomationCapabilityPackage(
           getWindow,
         )
       : await commitInstalledAutomationCapabilityPackage(request, getWindow);
-  // The package commit is only the first half of an automation share. Keep the
-  // analysis until the modal cancels it so a failed create/update can retry
-  // with the same reviewed dependency set.
   return {
     capabilityPackage: committed.packageRef,
     committedPackageUploadId: committed.uploadId,
   };
 }
 
-/**
- * Commit a reviewed analysis for any step-less subject.
- *
- * The analysis already carries everything the subject contributed, so the
- * commit is subject-agnostic: it uploads the blobs and returns the ref the
- * share writer attaches. Like the automation path, the analysis is retained so
- * a failed share can retry with the same reviewed dependency set rather than
- * re-analyzing and possibly producing a different one.
- */
 export async function createSubjectCapabilityPackage(
   request: {
     analysisId: string;
     selectedOptionalResourceIds?: string[];
   },
   getWindow?: () => BrowserWindow | null,
-  /** The publishing account's context, so the package lands in that account. */
   credentialContext?: CanopyCloudCredentialContext,
-  /** Checked before preparing and every request; throwing stops it. */
   stillInTime?: () => void,
 ): Promise<{
   capabilityPackage: PipelinePackageRef;
   committedPackageUploadId: string;
 }> {
-  // Generic entry, reached from renderer IPC: only these two fields are ever
-  // projected, so caller-supplied cloud-copy context never reaches the daemon
-  // and a cloud-copy review can only be committed through
-  // `createSkillCloudCopyCapabilityPackage` (CAN-9911).
   const committed = await commitAnalyzedCapabilityPackage(
     {
       analysisId: request.analysisId,
@@ -3502,11 +2982,6 @@ export async function createSubjectCapabilityPackage(
   };
 }
 
-/**
- * Commit a skill cloud-copy review (CAN-6176, CAN-9911). Main-process only:
- * the account comes from the pinned upload credentials, never from a caller,
- * so the package always lands in the account the review was bound to.
- */
 export async function createSkillCloudCopyCapabilityPackage(
   request: {
     analysisId: string;
@@ -3558,31 +3033,59 @@ export async function listPackageInstalls(): Promise<
 }
 
 export async function removePackageInstall(
-  localPipelineId: string,
-  observed?: PipelinePackageInstallRecordV1,
+  observed: PipelinePackageInstallRecordV1,
 ): Promise<void> {
-  if (observed) {
-    const ifRecord = pipelineInstallAsCapabilityRecord(observed);
-    await removePackageInstallInDaemon(ifRecord.owner, { ifRecord });
-    return;
-  }
-  // An unpublished copy has no observed row. Read its current binding
-  // before requesting removal so a retry cannot unlink a replacement.
-  const owner = { kind: 'pipeline' as const, localPipelineId };
-  const held = await findCapabilityPackageInstallByOwner(getDataDir(), owner);
-  if (held && !(await restorePackageInstallInDaemon(owner, held, null)))
-    throw new Error('The workflow package changed during cleanup.');
+  const ifRecord = pipelineInstallAsCapabilityRecord(observed);
+  await removePackageInstallInDaemon(ifRecord.owner, { ifRecord });
 }
 
-/**
- * Remove a stale workflow install only while the
- * ledger still holds exactly the row the caller read (compare-and-swap), so a
- * resend whose first attempt never reached the daemon cannot remove a row a
- * reinstall wrote meanwhile (CAN-9910).
- */
+export async function keepInstalledWorkflowMark(
+  localPipelineId: string,
+): Promise<void> {
+  if (readStoredPipelinePresence(localPipelineId) === 'absent') return;
+  if (!(await markUserPipelineInstalledCopy(localPipelineId)))
+    throw new PipelineDefinitionSourceError(
+      'core.pipeline.sourceUnavailable',
+      WORKFLOW_STATE_UNAVAILABLE,
+    );
+}
+
+export async function schedulePackageDigests(
+  localPipelineId: string,
+): Promise<string[]> {
+  const text = localPipelineService.getPipelineText(localPipelineId);
+  if (!text.success || text.data === undefined) return [];
+  const contentHash = hashPipelinePackageYaml(text.data);
+  const [{ getAutomationsService }, { possibleStoredSchedulePipelineId }] =
+    await Promise.all([
+      import('../automations/service'),
+      import('../automations/workflow-schedules'),
+    ]);
+  const schedules = new Set(
+    (await getAutomationsService().allActivities())
+      .filter(
+        (activity) =>
+          possibleStoredSchedulePipelineId(activity) === localPipelineId,
+      )
+      .map(({ id }) => id),
+  );
+  const digests = new Set<string>();
+  for (const record of await listCapabilityPackageInstalls(getDataDir()))
+    if (
+      record.owner.kind === 'automation' &&
+      schedules.has(record.owner.localAutomationId) &&
+      record.distributionMode !== 'definition_only' &&
+      record.packageDigest !== undefined &&
+      record.pipelineContentHash === contentHash
+    )
+      digests.add(record.packageDigest);
+  return [...digests].sort();
+}
+
 async function dropStalePipelineInstall(
   install: PipelinePackageInstallRecordV1,
 ): Promise<void> {
+  await keepInstalledWorkflowMark(install.localPipelineId);
   await restorePackageInstallInDaemon(
     { kind: 'pipeline', localPipelineId: install.localPipelineId },
     pipelineInstallAsCapabilityRecord(install),
@@ -3590,47 +3093,11 @@ async function dropStalePipelineInstall(
   );
 }
 
-// Track active detach retry timers so tests simulating a desktop restart
-// can cancel in-process retries without waiting on daemon recovery.
-const pendingDetachTimers = new Set<NodeJS.Timeout>();
-
-export function cancelPendingDetachRetriesForTests(): void {
-  for (const timer of pendingDetachTimers) clearTimeout(timer);
-  pendingDetachTimers.clear();
-}
-
-/**
- * CAN-9910: durably records the ledger row for `localPipelineId` before an
- * edit or delete commits, keyed by its full `(op, ownerKey)` replay identity.
- */
-export async function bindPipelinePackageRetirement(
-  localPipelineId: string,
-  replay: PipelinePackageRetirementReplay,
-): Promise<void> {
-  await bindPipelinePackageRetirementInStore(
-    getDataDir(),
-    localPipelineId,
-    replay,
-  );
-}
-
-// An edit retires even a package whose YAML still matches. Persist the exact
-// retired row to a pending-detach marker before returning so a desktop restart
-// during a daemon outage cannot reactivate it, and keep it out of resolution
-// until the daemon confirms removal or a competing write replaces it.
 export async function dropPackageInstallInBackground(
   localPipelineId: string,
-  /**
-   * CAN-9910: a keyed write's full replay identity (`op` + `ownerKey`). Its
-   * pre-commit binding is required; a missing binding refuses the retry closed
-   * instead of falling back to reading the current ledger row.
-   */
   replay?: PipelinePackageRetirementReplay,
 ): Promise<void> {
   const root = getDataDir();
-  // CAN-9910: the bound row's read is registered as retiring before it is
-  // awaited, so a run resolving packages meanwhile never selects the row this
-  // write retires; a failed or missing binding fails those reads closed too.
   const boundRow =
     replay === undefined
       ? undefined
@@ -3658,7 +3125,6 @@ export async function dropPackageInstallInBackground(
     observed = await detach.observed;
   } catch (error) {
     detach.settled();
-    // A keyed write whose binding can't be read refuses its retry closed.
     if (error instanceof PendingPackageDetachNotRecordedError) throw error;
     logMainProcessWarn(
       '[pipelines] Could not read a package install record',
@@ -3689,7 +3155,6 @@ export async function dropPackageInstallInBackground(
   const attempt = async (delayMs: number): Promise<void> => {
     if (getDataDir() !== root) return detach.settled();
     try {
-      // False is terminal here: the original row has already gone.
       await restorePackageInstallInDaemon(observed.owner, observed, null, key);
       await clearPendingPipelineDetach(root, localPipelineId, observed).catch(
         (error: unknown) => {
@@ -3704,22 +3169,16 @@ export async function dropPackageInstallInBackground(
       if (delayMs === 1000)
         logMainProcessWarn('[pipelines] Retrying package detach', error);
       const timer = setTimeout(() => {
-        pendingDetachTimers.delete(timer);
         void attempt(Math.min(60000, delayMs * 2));
       }, delayMs);
-      pendingDetachTimers.add(timer);
       timer.unref?.();
     }
   };
   void attempt(1000);
-  // The retired row stays out of resolution in this process and its removal
-  // is retried, but without the marker a restart before the daemon removes it
-  // could bring it back. Tell the caller instead of reporting a clean save.
   if (markerError !== undefined)
     throw new PendingPackageDetachNotRecordedError(markerError);
 }
 
-/** An edit or delete retired a package, but could not record it on disk. */
 export class PendingPackageDetachNotRecordedError extends Error {
   declare readonly cause?: unknown;
 
@@ -3732,10 +3191,6 @@ export class PendingPackageDetachNotRecordedError extends Error {
   }
 }
 
-/**
- * Drains durable pending-detach markers left by edits/deletes during a daemon
- * outage (including across a desktop restart) through guarded CAS removals.
- */
 export async function flushPendingPipelinePackageDetaches(
   signal: AbortSignal,
   skipPipelineIds?: ReadonlySet<string>,
@@ -3746,9 +3201,8 @@ export async function flushPendingPipelinePackageDetaches(
     if (entry.record.owner.kind !== 'pipeline') continue;
     const localPipelineId = entry.record.owner.localPipelineId;
     if (skipPipelineIds?.has(localPipelineId)) continue;
-    // One marker the daemon cannot settle must not stop the others; the
-    // marker stays and keeps its row out of resolution until a later pass.
     try {
+      await keepInstalledWorkflowMark(localPipelineId);
       await restorePackageInstallInDaemon(
         entry.record.owner,
         entry.record,
@@ -3763,19 +3217,6 @@ export async function flushPendingPipelinePackageDetaches(
   }
 }
 
-/**
- * The installed package a stored run executes with. With the document core
- * admitted, the install record must bind exactly that document; without one
- * the stored file is read, as for a run core has no definition for.
- */
-/**
- * CAN-5782: the digest of the package a start of `localPipelineId` would
- * resolve, read-only: unlike the start's resolution it never removes an
- * install record, so a list or an approval can read it while an install
- * replaces the binding. `undefined` for none (or one the stored YAML no
- * longer matches, which a start would drop); throws when the cached package
- * fails verification, as a start would.
- */
 export async function installedPipelinePackageDigest(
   localPipelineId: string,
 ): Promise<string | undefined> {
@@ -3812,6 +3253,7 @@ export async function resolveInstalledPipelinePackageForExecution(
       rawPipeline: string;
       manifest: PipelinePackageManifestV1;
       cachedPackagePath: string;
+      source: { kind: 'pipeline'; localPipelineId: string };
     }
   | undefined
 > {
@@ -3839,8 +3281,6 @@ export async function resolveInstalledPipelinePackageForExecution(
     cachedPackagePath,
     install.packageDigest,
   );
-  // A pipeline an automation install materialized runs under the automation's
-  // package, which carries its YAML as an `automation_pipeline` resource.
   if (
     !manifest ||
     !pipelinePackageCarriesPipeline(manifest, install.pipelineContentHash)
@@ -3854,6 +3294,7 @@ export async function resolveInstalledPipelinePackageForExecution(
     rawPipeline,
     manifest,
     cachedPackagePath,
+    source: { kind: 'pipeline', localPipelineId },
   };
 }
 
@@ -3870,11 +3311,6 @@ export interface DownloadedAutomationCapabilityPackage {
   fetchBlob: (sha256: string) => Promise<Uint8Array>;
 }
 
-/**
- * Fetch an automation's package manifest from its source and check it is the
- * reviewed package. Writes nothing; {@link cacheAutomationCapabilityPackage}
- * stores it.
- */
 export async function downloadAutomationCapabilityPackage(
   input: AutomationCapabilityPackageSource,
 ): Promise<DownloadedAutomationCapabilityPackage> {
@@ -3921,7 +3357,6 @@ export async function downloadAutomationCapabilityPackage(
   };
 }
 
-/** Verify and store a downloaded package in the cache; idempotent. */
 export async function cacheAutomationCapabilityPackage(
   download: DownloadedAutomationCapabilityPackage,
 ): Promise<string> {
@@ -3933,50 +3368,19 @@ export async function cacheAutomationCapabilityPackage(
   });
 }
 
-/**
- * Stage B of an automation install: record the automation-owner install.
- * When this replaces an install of another package (an update), the
- * pipelines the old package materialized lose their link to it once nothing
- * else references it; a dependency the new share still lists was already
- * relinked to the new package by Stage A.
- */
-/** How an automation package write treats its release check on failure. */
 export interface AutomationPackageWriteOptions {
-  /**
-   * The caller puts the automation's previous ledger row back itself when
-   * the write fails (a shared install's rollback), so the old package's
-   * pipelines are unlinked only after a confirmed write; unlinking them
-   * after a failure would strip the package the restored row names.
-   */
   readonly restoresOnFailure?: boolean;
-  /**
-   * Told after each attempt which row the write replaces (`previous`,
-   * null: none) and the row it sends (`wrote`, null: the owner's row is
-   * removed). The write is a compare-and-swap against `previous`, so once it
-   * lands `previous` is exactly the row it replaced under the ledger lock,
-   * and the caller's undo puts that row back only while the ledger still
-   * holds `wrote` (CAN-9910).
-   */
   readonly onWrite?: (write: AutomationPackageInstallWrite) => void;
 }
 
-/** One automation package write, as `onWrite` is told it. */
 export interface AutomationPackageInstallWrite {
   readonly previous: CapabilityPackageInstallRecordV1 | null;
   readonly wrote: CapabilityPackageInstallRecordV1 | null;
-  /** A definitive refusal cannot be undone, even if a competitor wrote the same value. */
   readonly refused: boolean;
 }
 
-/** Compare-and-swap attempts before a write a concurrent one keeps moving fails. */
 const AUTOMATION_PACKAGE_SWAP_ATTEMPTS = 3;
 
-/**
- * Replaces the automation's ledger row with `next` (null: removes it) by a
- * compare-and-swap against the row read just before each attempt, never a
- * snapshot from before a download, so two overlapping updates can never
- * make an undo restore the wrong old pin. Answers the row it replaced.
- */
 async function swapAutomationPackageInstall(
   owner: { kind: 'automation'; localAutomationId: string },
   next: CapabilityPackageInstallRecordV1 | null,
@@ -3989,7 +3393,6 @@ async function swapAutomationPackageInstall(
     try {
       restored = await restorePackageInstallInDaemon(owner, previous, next);
     } finally {
-      // A lost reply still needs an undo. A negative acknowledgement does not.
       options.onWrite?.({ previous, wrote: next, refused: restored === false });
     }
     if (restored) return previous;
@@ -4000,42 +3403,36 @@ async function swapAutomationPackageInstall(
   }
 }
 
-/**
- * Runs the release check after a package write: always after a confirmed
- * write, and after a failed one too unless the caller restores the previous
- * row itself. After a failure it never replaces the write's own error. A
- * caller that restores on failure never sees a release failure after a
- * confirmed write: the release is one atomic daemon write that either
- * happened or did not, and it must not undo a pin that is already in place.
- */
 async function releaseAfterWrite(
   packageDigest: string,
   written: boolean,
   options: AutomationPackageWriteOptions,
+  releasingAutomationId: string,
 ): Promise<void> {
   if (written) {
     if (options.restoresOnFailure !== true) {
-      await releaseAutomationPackagePipelineInstalls(packageDigest);
+      await releaseAutomationPackagePipelineInstalls(
+        packageDigest,
+        releasingAutomationId,
+      );
       return;
     }
-    // A pipeline row left linked to a package nothing else installs is
-    // harmless; execution drops it once its content changes.
-    await releaseAutomationPackagePipelineInstalls(packageDigest).catch(
-      (error: unknown) => {
-        logMainProcessWarn(
-          '[pipelines] Releasing a replaced automation package failed; its workflows stay linked',
-          error,
-        );
-      },
-    );
+    await releaseAutomationPackagePipelineInstalls(
+      packageDigest,
+      releasingAutomationId,
+    ).catch((error: unknown) => {
+      logMainProcessWarn(
+        '[pipelines] Releasing a replaced automation package failed; its workflows stay linked',
+        error,
+      );
+    });
     return;
   }
   if (options.restoresOnFailure === true) return;
-  // Not skipped for good after a write that committed with its reply lost:
-  // it unlinks nothing while the automation row still names the package.
-  await releaseAutomationPackagePipelineInstalls(packageDigest).catch(
-    () => undefined,
-  );
+  await releaseAutomationPackagePipelineInstalls(
+    packageDigest,
+    releasingAutomationId,
+  ).catch(() => undefined);
 }
 
 export async function installAutomationCapabilityPackage(
@@ -4070,11 +3467,6 @@ export async function installAutomationCapabilityPackage(
   }
 }
 
-/**
- * Records an automation's package install row (its package already cached)
- * and then releases the package it replaces, by the rules of
- * `releaseAfterWrite`. `options.onWrite` records each attempt, including a lost reply.
- */
 export async function writeAutomationCapabilityPackageInstall(
   row: CapabilityPackageInstallRecordV1 & {
     owner: { kind: 'automation'; localAutomationId: string };
@@ -4099,25 +3491,19 @@ export async function writeAutomationCapabilityPackageInstall(
       previous.distributionMode !== 'definition_only' &&
       previous.packageDigest !== row.packageDigest
     ) {
-      await releaseAfterWrite(previous.packageDigest, written, options);
+      await releaseAfterWrite(
+        previous.packageDigest,
+        written,
+        options,
+        row.owner.localAutomationId,
+      );
     }
   }
 }
 
-/**
- * Unlink the pipelines an automation install materialized for
- * `packageDigest` once no automation (or other non-pipeline owner) install
- * references that package. The local pipelines stay; only their
- * pipeline-owner records go, so they run as plain user pipelines.
- *
- * One daemon write (CAN-9910): under the ledger lock, and only while no
- * other owner installs the package, the rows read here go together, or none
- * do, so a failure never leaves some workflows unlinked; a row an install
- * wrote since this read (a new link to the same package) is not one of them
- * and stays.
- */
 export async function releaseAutomationPackagePipelineInstalls(
   packageDigest: string,
+  releasingAutomationId?: string,
 ): Promise<void> {
   const dataRoot = getDataDir();
   const records = await listCapabilityPackageInstalls(dataRoot);
@@ -4131,19 +3517,33 @@ export async function releaseAutomationPackagePipelineInstalls(
   ) {
     return;
   }
+  const [{ getAutomationsService }, { possibleStoredSchedulePipelineId }] =
+    await Promise.all([
+      import('../automations/service'),
+      import('../automations/workflow-schedules'),
+    ]);
+  const scheduled = new Set(
+    (await getAutomationsService().allActivities())
+      .filter((activity) => activity.id !== releasingAutomationId)
+      .map(possibleStoredSchedulePipelineId),
+  );
   const observed = records.filter(
-    (record) => record.owner.kind === 'pipeline' && isPackageRecord(record),
+    (record) =>
+      record.owner.kind === 'pipeline' &&
+      isPackageRecord(record) &&
+      !scheduled.has(record.owner.localPipelineId),
   );
   if (observed.length === 0) return;
   if (observed.length > PIPELINE_PACKAGE_RELEASE_MAX_ROWS) {
-    // Past the bound the release is refused whole rather than split, so it
-    // never unlinks part of a package; the rows stay, which is harmless.
     logMainProcessWarn(
       '[pipelines] A package links more workflows than one release takes; they stay linked',
       { packageDigest, rows: observed.length },
     );
     return;
   }
+  for (const { owner } of observed)
+    if (owner.kind === 'pipeline')
+      await keepInstalledWorkflowMark(owner.localPipelineId);
   await releasePackageInstallsInDaemon(packageDigest, observed);
 }
 
@@ -4181,9 +3581,6 @@ export async function resolveInstalledAutomationPackageOverlay(
       'The installed workflow capability package is missing or invalid. Reinstall the workflow.',
     );
   }
-  // Packaged pipelines and their assets are bound to the action for display
-  // and validation, but they install as local pipelines; the prompt's agent
-  // sees only skills and plugins.
   const overlay = filterPackageOverlayForBindingKey(
     buildPipelinePackageOverlay(install.packageDigest, packagePath, manifest),
     manifest.bindings,
@@ -4193,9 +3590,6 @@ export async function resolveInstalledAutomationPackageOverlay(
     overlay?.resources.filter(
       (resource) => !AUTOMATION_INSTALLED_RESOURCE_KINDS.has(resource.kind),
     ) ?? [];
-  // A package may hold nothing for the action (a prompt automation whose
-  // only content is pipelines). It is invalid only when a resource the action
-  // binding names, with files, is missing from the overlay.
   const boundResourceIds = new Set(
     manifest.bindings
       .filter(
@@ -4230,12 +3624,6 @@ export async function resolveInstalledAutomationPackageOverlay(
     : undefined;
 }
 
-/**
- * Resolve an automation-owned package for execution by its bundled pipeline.
- * The manifest keeps the pipeline's real job/step bindings, so handing the
- * normal package input to the executor preserves its per-step filtering and
- * execution snapshot behavior.
- */
 export async function resolveInstalledAutomationPipelinePackage(
   localAutomationId: string,
   localPipelineId: string,
@@ -4286,15 +3674,10 @@ export async function resolveInstalledAutomationPipelinePackage(
     rawPipeline,
     manifest,
     cachedPackagePath,
+    source: { kind: 'automation', localAutomationId },
   };
 }
 
-/**
- * Moves an automation's package install to `next` local content while it
- * still pins `expected`, so a re-share of the automation, which hashes what
- * the automation now shows, still matches its install (CAN-5479: a converted
- * chat automation shows the chat action its own workflow stands for).
- */
 export async function repinAutomationCapabilityPackageContent(
   localAutomationId: string,
   expected: string,
@@ -4307,12 +3690,6 @@ export async function repinAutomationCapabilityPackageContent(
   );
 }
 
-/**
- * CAN-6065: gives `toAutomationId` the package install `fromAutomationId`
- * has, when a workflow's installed schedule hands it to another. Resolves to
- * whether `to` holds it, read back; with nothing to copy, `to` holds what
- * `from` did. `from`'s own install stays until its record is deleted.
- */
 export async function copyAutomationCapabilityPackageInstall(
   fromAutomationId: string,
   toAutomationId: string,
@@ -4332,11 +3709,6 @@ export async function copyAutomationCapabilityPackageInstall(
   }
 }
 
-/**
- * Remove an automation's package install. The pipelines its install
- * materialized stay as local pipelines; their pipeline-owner records go
- * when no other install references the same package.
- */
 export async function removeAutomationCapabilityPackageInstall(
   localAutomationId: string,
   options: AutomationPackageWriteOptions = {},
@@ -4355,7 +3727,12 @@ export async function removeAutomationCapabilityPackageInstall(
     written = true;
   } finally {
     if (previous && previous.distributionMode !== 'definition_only') {
-      await releaseAfterWrite(previous.packageDigest, written, options);
+      await releaseAfterWrite(
+        previous.packageDigest,
+        written,
+        options,
+        localAutomationId,
+      );
     }
   }
 }
@@ -4538,6 +3915,7 @@ export async function downloadSharedPipelinePackageForExecution(input: {
     rawPipeline: input.rawPipeline,
     manifest: download.manifest,
     cachedPackagePath,
+    source: { kind: 'shared', remoteId: input.remoteId },
   };
 }
 
@@ -4569,11 +3947,6 @@ export async function copyPackageInstall(
   );
 }
 
-/**
- * A writable local pipeline with exactly this YAML and no package link, so an
- * install can adopt it instead of saving a duplicate. A copy another install
- * is still creating is not adopted: its rollback would remove it.
- */
 export async function findReusableUnlinkedPipeline(
   pipelineContentHash: string,
   excludedPipelineIds: ReadonlySet<string> = new Set(),
@@ -4654,18 +4027,14 @@ interface PipelineInstallTransaction {
   ) => void;
 }
 
-/** The share an install from a share link subscribes to for update emails. */
 type PublicPackageShareSubscription = Pick<
   SharedItemInstallRecord,
   'remoteId' | 'sourceKind' | 'contentHash'
 >;
 
-/** A public share install the queue is running, which its remote serves. */
 interface PublicShareInstallSession {
   readonly remoteDefinitionId: string;
-  /** The install's intent record (CAN-5633), finished or rolled back by the queue. */
   readonly intent: PipelineInstallIntent;
-  /** Package leases held until the install record names the package. */
   readonly leases: PipelinePackageLease[];
   readonly transaction?: PipelineInstallTransaction;
   readonly getWindow?: () => BrowserWindow | null;
@@ -4674,13 +4043,11 @@ interface PublicShareInstallSession {
   written?: CommittedMarkerClear;
 }
 
-/** Installs are queued one at a time, so at most one session is running. */
 let activePublicShareInstall: PublicShareInstallSession | undefined;
 
 const PUBLIC_SHARE_CHANGED_MESSAGE =
   'This shared workflow changed. Return to the share page to review the updated dependencies.';
 
-/** Where a public share install lands, chosen once its pin has passed. */
 type PublicShareInstallPlan =
   | {
       kind: 'existing';
@@ -4696,17 +4063,6 @@ type PublicShareInstallPlan =
   | { kind: 'reuse'; localPipelineId: string }
   | { kind: 'create' };
 
-/**
- * A public share, addressed by its external id, as a remote core installs
- * from (`public-share:<externalId>`). Its version holds the document, the
- * distribution mode and the package the share page reviewed, which the
- * public resolve itself also refuses to serve once changed. The install
- * lands in the copy an earlier install of the share left unchanged, in that
- * copy's update, in an identical unlinked copy, or in a new one; it installs
- * the share's package (its skills, plugins and MCP servers) before the
- * definition, and records the package install, receipt and subscription
- * with it, rolling back with the running install's transaction.
- */
 export async function readPublicPipelineShareRemote(
   remoteDefinitionId: string,
   expectedRemoteVersion: string | null,
@@ -4737,8 +4093,6 @@ export async function readPublicPipelineShareRemote(
     pipelineResourceContextEnabled() && snapshot.sourceRemoteId
       ? await getSharedPipeline(snapshot.sourceRemoteId)
       : undefined;
-  // A share link can resolve to a team or organization pipeline rather than
-  // a Public share; that install follows the pipeline itself.
   const subscription: PublicPackageShareSubscription = scopedDetail
     ? {
         remoteId: scopedDetail.id,
@@ -4750,7 +4104,6 @@ export async function readPublicPipelineShareRemote(
         sourceKind: 'public',
         contentHash: snapshot.contentHash,
       };
-  // A resolve that names no distribution mode matches no reviewed pin.
   if (snapshot.distributionMode === undefined)
     throw new PipelineDefinitionSourceError(
       'core.pipeline.remoteVersionConflict',
@@ -4763,8 +4116,6 @@ export async function readPublicPipelineShareRemote(
   const pipeline = parsePipelineText(snapshot.rawPipeline);
   let plan: PublicShareInstallPlan = { kind: 'create' };
 
-  // An unchanged earlier install, checked before the package downloads so
-  // its verified cache is reused.
   const findExistingInstall = async (): Promise<
     PublicShareInstallPlan | undefined
   > => {
@@ -4803,7 +4154,6 @@ export async function readPublicPipelineShareRemote(
         pipelineContentHash: snapshot.contentHash,
         packageDigest,
       });
-      // A copy an unfinished install created is that install's to roll back.
       const existing =
         recorded && !isPipelineDefinitionClaimed(recorded.localPipelineId)
           ? recorded
@@ -4843,8 +4193,6 @@ export async function readPublicPipelineShareRemote(
     return undefined;
   };
 
-  // Where a new revision lands, read after the package downloads so the
-  // copy it updates is the current one.
   const planInstallTarget = async (): Promise<PublicShareInstallPlan> => {
     const updateTarget = await findPackageUpdateTarget(externalId);
     if (updateTarget)
@@ -4888,8 +4236,6 @@ export async function readPublicPipelineShareRemote(
       completed: 0,
       total: download.manifest.totalFiles,
     });
-    // Held until the install record names the package, so a concurrent
-    // install's rollback cannot remove the directory under this one.
     const lease = leasePipelinePackage(
       getPipelinePackagesDir(),
       download.digest,
@@ -4975,7 +4321,6 @@ export async function readPublicPipelineShareRemote(
               sharePackage?.resources.length ??
               0,
           };
-    // A definition the caller named replaces whatever copy this remote chose.
     const target =
       write.replaces &&
       (plan.kind === 'create' || plan.localPipelineId !== localPipelineId)
@@ -4998,8 +4343,6 @@ export async function readPublicPipelineShareRemote(
       if (session) session.outcome = outcome();
       return { info: storedPipelineInfo(localPipelineId) };
     }
-    // Core holds the definition's lock from here; an edit saved since the
-    // copy was chosen is kept rather than overwritten.
     if (
       target.kind === 'update' &&
       localPipelineService.getPipelineText(localPipelineId).data !==
@@ -5011,16 +4354,12 @@ export async function readPublicPipelineShareRemote(
     const created = target.kind === 'create';
     const updated = target.kind === 'update';
     await transaction?.check();
-    // Each write is noted first, so an exit partway is rolled back at the
-    // next start instead of leaving a copy a reinstall would duplicate.
     const change = created ? 'created' : updated ? 'replaced' : 'linked';
     await intent.noteDefinition({
       definitionId: localPipelineId,
       change,
       contentHash: hashPipelinePackageYaml(write.text),
     });
-    // Check the bytes again after claiming. The daemon also checks the
-    // prepared revision in case an already admitted edit commits later.
     if (
       target.kind === 'update' &&
       localPipelineService.getPipelineText(localPipelineId).data !==
@@ -5116,14 +4455,10 @@ export async function readPublicPipelineShareRemote(
       : { info: storedPipelineInfo(localPipelineId) };
   };
 
-  // Without a queued session (whose queue settles its intent and leases),
-  // the install keeps its own.
   const install = async (
     write: PipelineDefinitionInstall,
   ): Promise<PipelineInfo> => {
     if (session) {
-      // The queue checks the caller context again before committing its intent.
-      // The internal import's replay key is scoped to this invocation.
       const installed = await installWith(session.intent, write);
       await session.transaction?.check();
       session.written = installed.written;
@@ -5166,7 +4501,6 @@ export async function readPublicPipelineShareRemote(
   };
 }
 
-/** A public share as the desktop's remote reader hands it to core. */
 export interface PublicPipelineShareRemote {
   readonly name: string;
   readonly description: string;
@@ -5198,22 +4532,24 @@ function finishPublicShareIntent(
     : intent.finish();
 }
 
-/** Reinstalling a workflow keeps its previous owner. */
 export async function recordInstalledPipelineOwner(
   localPipelineId: string,
   created: boolean,
   transaction?: PipelineInstallTransaction,
   writtenRevision?: number,
+  ownerContext?: string,
 ): Promise<void> {
   const revision =
     writtenRevision ?? storedPipelineInfo(localPipelineId).revision;
-  // An unconfirmed legacy binding must reach the install intent's rollback.
   const previous = created
     ? undefined
     : (await getUserPipelineOwnerAndMetadata(localPipelineId)).previous;
   try {
     if (created)
-      recordUserPipelineOwner(localPipelineId, await selectedOwnerContext());
+      recordUserPipelineOwner(
+        localPipelineId,
+        ownerContext ?? (await selectedOwnerContext()),
+      );
     if (revision !== undefined)
       await setUserPipelinePersonApproval(localPipelineId, null, revision);
     if (previous?.personApprovedDigest) {
@@ -5222,7 +4558,6 @@ export async function recordInstalledPipelineOwner(
         const expectedRevision =
           writtenRevision === undefined ? revision : restoredRevision;
         if (expectedRevision === undefined) return;
-        // Read here, then written fenced on that revision (CAN-9910 O3a).
         const restored = localPipelineService.getPipeline(localPipelineId).data;
         const current = await readUserPipelineMetadata(localPipelineId);
         if (!current)
@@ -5343,14 +4678,11 @@ export async function installPublicPackageShare(
           await intent.rollBack((revision) => {
             restoredRevision = revision;
           });
-          // Report an unconfirmed approval without skipping package cleanup.
           try {
             await undoOwner?.(restoredRevision);
           } catch (rollbackError) {
             failures.push(rollbackError);
           }
-          // A retained definition may keep its package record. Check leases
-          // and records only after the journal has settled the definition.
           for (const undo of undos.reverse()) {
             try {
               await undo();
@@ -5389,7 +4721,6 @@ export async function installPublicPackageShare(
   return operation;
 }
 
-/** Core's refusal worded as the share page has always shown it. */
 function publicShareInstallError(error: unknown): Error {
   if (!(error instanceof CanopyOperationError))
     return error instanceof Error ? error : new Error(String(error));
@@ -5398,16 +4729,6 @@ function publicShareInstallError(error: unknown): Error {
   return new Error(error.payload.message);
 }
 
-/**
- * Readiness for a shared pipeline whose detail the caller already holds.
- *
- * `getPackageReadiness` fetches the detail itself, which is the right shape
- * for the IPC handler but a second round trip for a caller that just fetched
- * it (`runPipeline` reads `distributionMode` off the same detail to decide
- * whether readiness is even relevant). Taking the detail as an argument keeps
- * the wire request type unchanged while letting that caller pay for one fetch
- * instead of two.
- */
 export async function getSharedPackageReadinessFromDetail(
   detail: SharedPipelineDetail,
 ): Promise<PipelinePackageReadiness> {
@@ -5467,11 +4788,6 @@ export function assertSharedPipelineMatchesAutomationInstallPin(
   }
 }
 
-/**
- * CAN-9910: the daemon reads the shared workflow and decides the pin on its
- * Cloud account; main keeps the caller's resource context check on the
- * owner it reports. An E2E build without daemon Cloud custody reads it here.
- */
 export async function getSharedPipelineAutomationInstallPin(
   remoteId: string,
 ): Promise<{ installPin: PipelineShareInstallPin; rawPipeline: string }> {
@@ -5524,11 +4840,6 @@ async function resolveInstallPinInMain(
   };
 }
 
-/**
- * CAN-9910: the daemon compares the pin with the shared workflow and, for a
- * package, with the manifest the Cloud serves for it. Nothing is cached
- * here: the run that uses the package downloads and checks its files.
- */
 export async function verifySharedPipelineAutomationInstallPin(
   remoteId: string,
   expected: PipelineShareInstallPin,
@@ -5623,9 +4934,6 @@ export async function getPackageReadiness(
   }
   const daemonReadiness =
     await getPipelinePackageReadinessInDaemon(localPipelineId);
-  // Readiness is read-only. A daemon lookup can be stale during replacement
-  // or differ from main's resolver; only edit/delete and execution cleanup
-  // may remove the main-owned install binding.
   const readiness: PipelinePackageReadiness = {
     status: daemonReadiness.status,
     requirements: daemonReadiness.requirements,
@@ -5639,10 +4947,6 @@ export async function getPackageReadiness(
   return refineDaemonPackageReadiness(readiness);
 }
 
-/**
- * Refines daemon-evaluated package readiness with main's authoritative model,
- * MCP, connector, Ollama, and enhanced-PATH probes.
- */
 async function refineDaemonPackageReadiness(
   readiness: PipelinePackageReadiness,
   options?: { readonly allowCloudCredentials?: boolean },
@@ -5650,8 +4954,6 @@ async function refineDaemonPackageReadiness(
   if (readiness.status === 'invalid' || readiness.requirements.length === 0) {
     return readiness;
   }
-  // Main's execution PATH is authoritative for desktop runs. Re-probe here
-  // even when the daemon's result differs; its probe serves protocol callers.
   const probe = batchedRequirementProbe((requirement, batch) =>
     probePipelinePackageRequirement(requirement, { ...options, ...batch }),
   );
@@ -5691,20 +4993,12 @@ export type RequirementAvailability = Pick<
   'status' | 'detail'
 >;
 
-/** A readiness batch's shared reads, each made once on first use. */
 export interface RequirementProbeBatch {
-  /** The device MCP index, so a batch's MCP requirements read it once. */
   readonly mcpIndex: McpDeviceIndex;
-  /** Ends the batch's daemon MCP reads early; see {@link RequirementBatchOptions}. */
   readonly mcpReadSignal?: AbortSignal;
 }
 
 export interface RequirementBatchOptions {
-  /**
-   * Once it aborts, the batch's daemon MCP reads refuse and every MCP row
-   * still pending reads unknown, so no MCP lookup can outlast the caller's
-   * own deadline.
-   */
   readonly mcpReadSignal?: AbortSignal;
 }
 
@@ -5713,13 +5007,8 @@ export type PipelinePackageRequirementProbe = (
   batch: RequirementProbeBatch,
 ) => Promise<RequirementAvailability>;
 
-/** Requirement probes one batch keeps in flight at once. */
 export const REQUIREMENT_PROBE_CONCURRENCY = 8;
 
-/**
- * Of those, the most MCP probes: they wait on the daemon, so a stalled read
- * never holds a slot another probe needs.
- */
 const MCP_REQUIREMENT_PROBE_CONCURRENCY = REQUIREMENT_PROBE_CONCURRENCY / 2;
 
 function probeSlots(limit: number): {
@@ -5733,7 +5022,6 @@ function probeSlots(limit: number): {
       if (taken < limit) taken += 1;
       else await new Promise<void>((resolve) => waiting.push(resolve));
     },
-    // A freed slot goes straight to the next probe waiting.
     free: () => {
       const next = waiting.shift();
       if (next) next();
@@ -5742,10 +5030,6 @@ function probeSlots(limit: number): {
   };
 }
 
-/**
- * `answer`, or unknown as soon as `signal` aborts. The abandoned probe runs
- * on in the background; nothing waits for it.
- */
 async function unknownOnAbort(
   answer: Promise<RequirementAvailability>,
   signal: AbortSignal,
@@ -5781,14 +5065,6 @@ function limitPackageProbes<T extends PackageProbe, R>(
   };
 }
 
-/**
- * One readiness batch's probe (CAN-10589): `probe` once per kind and name
- * (all a probe reads), at most {@link REQUIREMENT_PROBE_CONCURRENCY} at a
- * time, every MCP requirement sharing one device index read. A manifest may
- * list any number of requirements, and each MCP one is a daemon read. MCP
- * probes hold at most half the slots, and once `mcpReadSignal` aborts every
- * MCP probe still pending reads unknown, whatever it waits on.
- */
 export function batchedRequirementProbe(
   probe: PipelinePackageRequirementProbe,
   options: RequirementBatchOptions = {},
@@ -5846,7 +5122,6 @@ export const UNKNOWN_REQUIREMENT: RequirementAvailability = {
   detail: 'Availability could not be verified automatically.',
 };
 
-/** How a local MCP server's state reads as a requirement, for any subject. */
 export function mcpRequirementAvailability(
   status: McpServerStatusEntry | null,
 ): RequirementAvailability {
@@ -5906,15 +5181,10 @@ async function observePipelinePackageModel(
   };
 }
 
-/**
- * One requirement's availability; any failed probe, a refused device MCP
- * read included, is unknown.
- */
 export async function probePipelinePackageRequirement(
   requirement: PipelinePackageEnvironmentRequirement,
   options?: {
     readonly allowCloudCredentials?: boolean;
-    /** The batch's device MCP index; see {@link batchedRequirementProbe}. */
     readonly mcpIndex?: McpDeviceIndex;
     readonly mcpReadSignal?: AbortSignal;
   },
@@ -5925,8 +5195,6 @@ export async function probePipelinePackageRequirement(
   );
 }
 
-// The daemon has already coalesced the plan by kind and name. Preserve the
-// shared device index and both concurrency limits for this batch too.
 export async function observeTemplatePackageProbes(
   probes: readonly PackageProbe[],
 ): Promise<PipelinePackageProbeFact[]> {

@@ -1,14 +1,3 @@
-/**
- * RunApprovedAction (CAN-10157 S6c): runs the one call the person approved,
- * at most once. It runs the STORED call, never model input: the model names
- * only the approval. Before it claims the grant it reads the Bot, the mode
- * and the chat's context again (R7); the claim is the store's locked
- * `approved -> claimed` write, which also compares the context key (R4, R5). The stored call then runs through the
- * normal tool route, whose gate lets exactly that call past "needs approval".
- *
- * Every answer is a fixed sentence: nothing from the call or the arguments
- * is echoed (R10).
- */
 import {
   APP_ADVISOR_TOOL_KEYS,
   type AppAdvisorToolKey,
@@ -34,26 +23,23 @@ import {
 } from './bot-mode-gate';
 import { dispatchActionSchema, runApprovedActionSchema } from './definitions';
 import {
+  forgetRealCall,
+  forgetSettledCall,
+  realCallOf,
+  takeRealCall,
+} from './held-real-calls';
+import {
   appAdvisorCallTransport,
   type AppAdvisorCallTransport,
 } from './streamed-calls';
 
-/** The MCP proxy's transport for a RunApprovedAction call (S6c review r2). */
 export interface ApprovedRunTransport {
   readonly transport: AppAdvisorCallTransport;
-  /** The stored call it was picked for; null when none could be read. */
   readonly fingerprint: string | null;
 }
 
-/** How this RunApprovedAction call's reply travels (S6c review r2). */
 export interface ApprovedRunReply {
-  /**
-   * Set by the MCP proxy: the stored call whose direct transport this
-   * reply has, or null when it couldn't read one. A different stored call
-   * is refused before its claim. Absent off the proxy (no HTTP reply).
-   */
   readonly transportFor?: string | null;
-  /** Aborts when the turn stops, or when the client leaves for a call whose direct call stops then. */
   readonly signal?: AbortSignal;
 }
 
@@ -71,6 +57,8 @@ const TEXT = Object.freeze({
     "This Bot's mode couldn't be read, so the approved action didn't run.",
   unavailable:
     "Approvals couldn't be read, so the approved action didn't run. Try again later.",
+  upload:
+    "This approval is for a file upload, which RunApprovedAction can't run. If the upload call already returned, make the same upload call again; it's allowed once.",
   notFound: 'No approval with that id exists in this chat. Nothing ran.',
   pending:
     "The person hasn't answered this approval yet. Nothing ran; you'll get a message when they answer.",
@@ -84,13 +72,14 @@ const TEXT = Object.freeze({
   noToolUseId:
     "This call has no call id, so the approval can't be used. Nothing ran.",
   cannotRun: "This approval's stored action can't run. Nothing ran.",
+  inputGone:
+    'This action used a saved secret, and the app no longer has its real input, for example after a restart. Nothing ran. Call the action again, then run this approval.',
   outcomeUnknown:
     "The approval couldn't be confirmed, so the action didn't run. The approval may already be used.",
   transportStale:
     "This approval's action couldn't be matched to this call's connection. Nothing ran; the approval stays unused. Call RunApprovedAction again.",
   stopped:
     'This call was stopped before the approval was used. Nothing ran; the approval stays unused.',
-  /** Added to a failed run's answer: the grant was spent by the claim. */
   spent:
     'This approval is now used; call the action again if it is still needed, to ask again.',
 });
@@ -103,16 +92,11 @@ function blocked(mode: keyof typeof BOT_MODE_LABELS): string {
   return `This Bot is on ${BOT_MODE_LABELS[mode]}, which doesn't allow this action now. Nothing ran; the approval stays unused.`;
 }
 
-/** The stored call's tool, or null for an unknown tool or RunApprovedAction itself. */
 export function storedToolKey(toolKey: string): AppAdvisorToolKey | null {
   const key = APP_ADVISOR_TOOL_KEYS.find((candidate) => candidate === toolKey);
   return key === undefined || key === 'run_approved_action' ? null : key;
 }
 
-/**
- * The stored call's class now, and whether the action-runs ledger replays
- * it. The "Waiting for you" row reads the same class (CAN-10159 U6).
- */
 export function classifyStoredCall(
   key: AppAdvisorToolKey,
   call: unknown,
@@ -127,7 +111,6 @@ export function classifyStoredCall(
   };
 }
 
-/** Why a row can't be claimed by this call, or null when it can be tried. */
 function rowRefusal(
   row: BotApprovalRow,
   toolUseId: string | undefined,
@@ -140,7 +123,6 @@ function rowRefusal(
     case 'declined':
       return TEXT.declined;
     case 'claimed':
-      // A re-delivered call: the claim decides whether it joins a replay.
       return toolUseId && row.claimedBy?.toolUseId === toolUseId
         ? null
         : TEXT.used;
@@ -150,13 +132,6 @@ function rowRefusal(
   }
 }
 
-/**
- * The transport a RunApprovedAction call takes: its approval's stored call's
- * direct transport (`appAdvisorCallTransport`). The MCP proxy reads this to
- * pick the transport before the call runs, and passes the fingerprint on;
- * `runApprovedAction` runs only that stored call, so a wrong or missing
- * pick spends nothing.
- */
 export async function approvedRunTransport(
   chat: BotChat,
   rawArgs: unknown,
@@ -205,8 +180,6 @@ export async function runApprovedAction(
   try {
     botId = await deps.resolveActingBot(chat.projectId);
     const context = await deps.readContext(botId);
-    // The lowest mode of this Bot and the Bots that started its turn
-    // (CAN-10162), so a starter lowered since the approval keeps it unused.
     mode = (await readCarriedBotMode(chat, botId, context, deps)).mode;
     contextKey = botApprovalContextKey(
       botId,
@@ -234,17 +207,18 @@ export async function runApprovedAction(
       candidate.chat.chatId === chat.chatId,
   );
   if (!row) return refuse(TEXT.notFound);
+  if (row.upload !== undefined) return refuse(TEXT.upload);
+  forgetSettledCall(row);
   const notClaimable = rowRefusal(row, toolUseId);
   if (notClaimable !== null) return refuse(notClaimable);
   const key = storedToolKey(row.toolKey);
-  const stored = key === null ? null : classifyStoredCall(key, row.call);
+  const real = realCallOf(row);
+  if (real === undefined)
+    return refuse(row.state === 'claimed' ? TEXT.used : TEXT.inputGone);
+  const stored = key === null ? null : classifyStoredCall(key, real);
   if (key === null || stored === null) return refuse(TEXT.cannotRun);
-  // R7: a mode that now blocks the call leaves the grant unclaimed.
   if (!botModeAllowsGrant(stored.actionClass, mode))
     return refuse(row.state === 'claimed' ? TEXT.used : blocked(mode));
-  // R11: the reply travels as a direct call of the stored action would, so
-  // it runs only the stored call its transport was picked for. Both refusals
-  // below come before the claim, so the grant stays unused.
   if (
     reply.transportFor !== undefined &&
     reply.transportFor !== row.fingerprint
@@ -267,22 +241,20 @@ export async function runApprovedAction(
       replayable: stored.replayable,
     });
   } catch {
+    forgetRealCall(approvalId);
     return refuse(TEXT.outcomeUnknown);
   }
   switch (claim.kind) {
     case 'claimed': {
-      // Run the row the locked claim returned, and only if it is still the
-      // call that was classified above.
       const claimed = claim.row;
+      const input = takeRealCall(row);
+      if (input === undefined) return refuse(TEXT.used);
       if (
         claimed.toolKey !== key ||
         botCallFingerprint(key, claimed.call) !== row.fingerprint
       )
         return refuse(TEXT.cannotRun);
-      const result = await run(key, claimed.call, {
-        key,
-        args: claimed.call,
-      });
+      const result = await run(key, input, { key, args: input });
       return result.isError === true
         ? { ...result, text: `${result.text}\n${TEXT.spent}` }
         : result;
@@ -294,6 +266,7 @@ export async function runApprovedAction(
         case 'context_changed':
           return refuse(TEXT.contextChanged);
         case 'not_approved':
+          forgetRealCall(approvalId);
           return refuse(TEXT.lapsed);
         case 'already_used':
           return refuse(TEXT.used);
@@ -304,6 +277,7 @@ export async function runApprovedAction(
     case 'unavailable':
       return refuse(TEXT.unavailable);
     case 'outcome_unknown':
+      forgetRealCall(approvalId);
       return refuse(TEXT.outcomeUnknown);
   }
 }

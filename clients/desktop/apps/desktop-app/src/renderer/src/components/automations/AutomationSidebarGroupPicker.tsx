@@ -7,8 +7,6 @@ import {
   type SidebarItemGroupScope,
 } from '@canopy/protocol/sidebar';
 import { sidebarItemGroupColor } from '@canopy/ui-shared/components';
-// Imported by path, not from the components barrel, so the web bundle does not
-// carry a picker that only the desktop automation editor mounts.
 import {
   CreatablePickerSelect,
   type CreatablePickerOption,
@@ -43,7 +41,6 @@ function groupColorDot(color: SidebarItemGroup['color']): JSX.Element {
 
 export interface AutomationSidebarGroupPickerProps {
   scope: SidebarItemGroupScope;
-  /** Empty string means that the automation will not assign a group. */
   value: string;
   onChange: (name: string) => void;
   disabled?: boolean;
@@ -84,8 +81,6 @@ export function AutomationSidebarGroupPicker({
     });
   }, [scopeKey, stableScope]);
 
-  // Runs match a group by name and take the first in sidebar order, so
-  // same-named groups collapse into the one option a run would join.
   const options = useMemo(() => {
     const seen = new Set<string>();
     return groups.flatMap((group) => {

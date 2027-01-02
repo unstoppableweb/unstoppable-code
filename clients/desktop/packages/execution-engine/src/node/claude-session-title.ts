@@ -1,0 +1,3 @@
+export const CLAUDE_SESSION_TITLE_OPT_OUT_ENV = Object.freeze({
+  CLAUDE_CODE_DISABLE_TERMINAL_TITLE: '1',
+});

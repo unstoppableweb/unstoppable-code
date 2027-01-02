@@ -1,11 +1,5 @@
 import http from 'node:http';
 
-/**
- * Receives the E2E build's external opens. `openExternalGuarded` never
- * reaches `shell.openExternal` in E2E builds; it POSTs `{ url }` to
- * `CANOPY_E2E_EXTERNAL_OPEN_CAPTURE_URL` instead, so patching `shell` from a
- * spec observes nothing. Pass `env` to `launchCanopy` and read `opened`.
- */
 export async function startExternalOpenCapture() {
   const opened = [];
   const server = http.createServer((request, response) => {
@@ -16,16 +10,12 @@ export async function startExternalOpenCapture() {
     request.on('end', () => {
       try {
         opened.push(JSON.parse(body).url);
-      } catch {
-        // The caller's assertion reports malformed or missing requests.
-      }
+      } catch {}
       response.writeHead(204);
       response.end();
     });
   });
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
-  // A spec whose launch throws before its `finally` never closes this server;
-  // unref keeps a leaked listener from holding the worker process open.
   server.unref();
   const address = server.address();
   if (address === null || typeof address === 'string') {

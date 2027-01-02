@@ -14,6 +14,10 @@ import {
 } from '@canopy/core-runtime/node/git/ref-name';
 import type { CanopyJsonSourcePort } from '@canopy/core-runtime/node/script/canopy-json-port';
 import {
+  worktreeRemovalHeldError,
+  type WorktreeRemovalSlots,
+} from './worktree-removal-slots';
+import {
   createWorktreeDiscardService,
   isArchiveRecoveryRefHeld,
   type WorktreeDiscardExecutorPort,
@@ -27,6 +31,7 @@ import {
 } from '@canopy/core-runtime/node/worktree/discard-module';
 import {
   evaluateStorageWrite,
+  evaluateDaemonStorageWrite,
   STORAGE_OWNERSHIP,
   type StorageHostPlatform,
   type StorageOwnershipRow,
@@ -35,32 +40,6 @@ import {
   CANOPY_DAEMON_LEASED_PRINCIPAL_ID,
   CORE_WORKTREE_DISCARD_GRANTS,
 } from '@canopy/protocol/canopy-core';
-
-/*
- * CAN-9912 L6: core-daemon host for `core.worktree.discard.describe`,
- * `core.workspace.delete.discard.describe`, and `core.worktree.discard`.
- *
- * Security & single-writer invariants:
- * - Only the launching desktop's proven peer receives these grants
- *   (`connectionCaller`); windows, renderer relays, agents, MCP, CLI, and
- *   unproven peers are refused before the handler and again inside it.
- * - Read-only describe operations (`core.worktree.discard.describe`,
- *   `core.workspace.delete.discard.describe`) are always composed on
- *   core-daemon across macOS, Linux, and Windows (`win32: true`) and honor
- *   `context.signal` cancellation throughout inspection and Git probes.
- * - Mutating discard (`core.worktree.discard`) is composed ONLY when compiled
- *   `STORAGE_OWNERSHIP` assigns `archived_containers` and
- *   `w5_destructive_lifecycles` to `daemon`, AND fails closed with typed
- *   `unavailable` until authoritative W5 removal envelope, live-resource
- *   drain, session/split admission, watcher fence, persisted-data
- *   finalization, and W5 commit-log row removal ports (`executeDiscard`) are
- *   supplied. There is no parallel executor and no private `worktrees.json`
- *   rewriter.
- * - Snapshot ref cleanup uses the canonical `refs/app/archived-containers/`
- *   contract (including generation-qualified refs), enforces archive recovery
- *   holds and expected-commit compare-and-swap, and NEVER invokes
- *   `git worktree remove --force`, `git worktree prune`, or branch deletion.
- */
 
 const GIT_PROBE_TIMEOUT_MS = 10_000;
 const STATUS_PROBE_TIMEOUT_MS = 5_000;
@@ -91,6 +70,15 @@ export function isDaemonWorktreeDiscardExecuteAdmitted(
   return DISCARD_OWNED_STORES.every(
     (rowId) =>
       evaluateStorageWrite(rowId, 'daemon', ownership, platform).allowed,
+  );
+}
+
+export function isDaemonRemovalHostAdmitted(
+  platform: StorageHostPlatform,
+  ownership: readonly StorageOwnershipRow[],
+): boolean {
+  return DISCARD_OWNED_STORES.every(
+    (id) => evaluateDaemonStorageWrite(id, ownership, platform).allowed,
   );
 }
 
@@ -215,7 +203,6 @@ export function createDaemonWorktreeDiscardGitPort(options: {
         return await options.selectGitExecutable(combined);
       } catch (error) {
         if (isAbortError(error, signal)) throw cancelledError();
-        // Minimal test compositions without a pre-selected git fall back to PATH git.
       }
     }
     return 'git';
@@ -453,6 +440,21 @@ export interface DaemonWorktreeDiscardDescribeOptions {
     repoPath: string,
     signal?: AbortSignal,
   ) => Promise<string>;
+  readonly removalSlots?: Pick<
+    WorktreeRemovalSlots,
+    'settled' | 'holds' | 'operationIds'
+  >;
+}
+
+async function runningRemovals(
+  slots: DaemonWorktreeDiscardDescribeOptions['removalSlots'],
+  reported: readonly string[] | undefined,
+): Promise<{ readonly inFlightOperationIds?: readonly string[] }> {
+  await slots?.settled();
+  const held = slots?.operationIds() ?? new Set<string>();
+  return reported === undefined && held.size === 0
+    ? {}
+    : { inFlightOperationIds: [...(reported ?? []), ...held] };
 }
 
 export function createDaemonWorktreeDiscardDescribeModule(
@@ -472,6 +474,7 @@ export function createDaemonWorktreeDiscardDescribeModule(
     ...(options.canopyJson ? { canopyJson: options.canopyJson } : {}),
     resolveReferenceRepoPath:
       options.resolveReferenceRepoPath ?? createReferenceRepoResolver(git),
+    isRemovalHeld: options.removalSlots?.holds,
   });
   return createCoreWorktreeDiscardDescribeModule({
     describeWorktreeDiscard: async (params, context) => {
@@ -486,12 +489,14 @@ export function createDaemonWorktreeDiscardDescribeModule(
         ...(params.retainedArchives !== undefined
           ? { retainedArchives: params.retainedArchives }
           : {}),
+        ...(params.review ? { review: params.review } : {}),
         ...(params.ignoreInterruptedDeletion !== undefined
           ? { ignoreInterruptedDeletion: params.ignoreInterruptedDeletion }
           : {}),
-        ...(params.inFlightOperationIds !== undefined
-          ? { inFlightOperationIds: params.inFlightOperationIds }
-          : {}),
+        ...(await runningRemovals(
+          options.removalSlots,
+          params.inFlightOperationIds,
+        )),
         signal: context.signal,
       });
     },
@@ -506,21 +511,18 @@ export function createDaemonWorktreeDiscardDescribeModule(
         ...(params.retainedArchives !== undefined
           ? { retainedArchives: params.retainedArchives }
           : {}),
-        ...(params.inFlightOperationIds !== undefined
-          ? { inFlightOperationIds: params.inFlightOperationIds }
-          : {}),
+        ...(await runningRemovals(
+          options.removalSlots,
+          params.inFlightOperationIds,
+        )),
         signal: context.signal,
       });
     },
   });
 }
 
-export interface DaemonWorktreeDiscardExecuteOptions {
-  readonly dataRoot: string;
-  readonly os: PlatformOperatingSystem;
+export interface DaemonWorktreeDiscardExecuteOptions extends DaemonWorktreeDiscardDescribeOptions {
   readonly ownership?: readonly StorageOwnershipRow[];
-  readonly selectGitExecutable?: (signal: AbortSignal) => Promise<string>;
-  readonly git?: WorktreeDiscardGitPort;
   readonly executeDiscard?: WorktreeDiscardExecutorPort;
 }
 
@@ -539,12 +541,16 @@ export function createDaemonWorktreeDiscardExecuteModule(
     dataRoot: options.dataRoot,
     os: options.os,
     git,
+    canopyJson: options.canopyJson,
+    resolveReferenceRepoPath:
+      options.resolveReferenceRepoPath ?? createReferenceRepoResolver(git),
+    isRemovalHeld: options.removalSlots?.holds,
     ...(options.executeDiscard
       ? { executeDiscard: options.executeDiscard }
       : {}),
   });
   return createCoreWorktreeDiscardExecuteModule({
-    discardWorktree: async (params, context) => {
+    discardWorktree: async (params, context, execute) => {
       assertDesktopPeerCaller(
         context,
         CORE_WORKTREE_DISCARD_GRANTS.execute,
@@ -553,7 +559,11 @@ export function createDaemonWorktreeDiscardExecuteModule(
       if (context.signal.aborted) {
         throw cancelledError();
       }
-      if (!isDaemonWorktreeDiscardExecuteAdmitted(options.os, ownership)) {
+      if (
+        !isDaemonRemovalHostAdmitted(options.os, ownership) ||
+        (options.executeDiscard &&
+          !isDaemonWorktreeDiscardExecuteAdmitted(options.os, ownership))
+      ) {
         throw new CanopyOperationError({
           kind: 'failed_precondition',
           message:
@@ -561,18 +571,27 @@ export function createDaemonWorktreeDiscardExecuteModule(
           retry: { kind: 'never' },
         });
       }
-      return service.discardWorktree({
-        workspaceId: params.workspaceId,
-        worktreeId: params.worktreeId,
-        confirmation: params.confirmation,
-        ...(params.retainedArchives !== undefined
-          ? { retainedArchives: params.retainedArchives }
-          : {}),
-        ...(params.inFlightOperationIds !== undefined
-          ? { inFlightOperationIds: params.inFlightOperationIds }
-          : {}),
-        signal: context.signal,
-      });
+      return service.discardWorktree(
+        {
+          workspaceId: params.workspaceId,
+          worktreeId: params.worktreeId,
+          confirmation: params.confirmation,
+          ...(params.retainedArchives !== undefined
+            ? { retainedArchives: params.retainedArchives }
+            : {}),
+          ...(await runningRemovals(
+            options.removalSlots,
+            params.inFlightOperationIds,
+          )),
+          signal: context.signal,
+        },
+        execute,
+      );
+    },
+    async assertWorkspaceRemovable(workspaceId) {
+      await options.removalSlots?.settled();
+      if (options.removalSlots?.holds(workspaceId) === true)
+        throw worktreeRemovalHeldError();
     },
   });
 }

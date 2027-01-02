@@ -1,4 +1,5 @@
-import { createHash } from 'node:crypto';
+import { join } from 'node:path';
+import { TranscriptMaskingRunner } from '@canopy/core-runtime/node/transcript-masking/runner';
 import {
   MAX_TELEMETRY_CLIENT_ID_LENGTH,
   MAX_TELEMETRY_LABEL_LENGTH,
@@ -8,21 +9,26 @@ import {
   type TelemetryAttentionState,
   type TelemetryPullRequestPayload,
 } from '@canopy/protocol';
-import type { CoreConfigTelemetrySyncIngestEventParams } from '@canopy/protocol/canopy-core';
+import {
+  TelemetryPlanWirePayloadSchema,
+  type CoreConfigTelemetrySyncIngestEventParams,
+} from '@canopy/protocol/canopy-core';
+import {
+  CODE_REVIEW_CHAT_PROJECT_ID,
+  PLAN_EXPLORE_CHAT_PROJECT_ID,
+  STANDALONE_CHAT_PROJECT_ID,
+} from '@canopy/protocol/chat-targets';
 import { redactSecrets } from '@canopy/protocol/secret-redaction';
 import {
   clampId,
   mapAuditEntryToTurnPayload,
   mapPipelineRunUsageEventToPayload,
-  mapTrackedPlanToPlanPayload,
   mapWorktreePrStatusToPayloads,
   mapWorktreeSummaryToText,
 } from '@canopy/desktop-shared/lib/telemetry-mapping';
 import type { OrgTelemetryEnforcement } from '@canopy/desktop-shared/lib/telemetry-enforcement';
 import type {
-  TelemetryScopeKey,
   TelemetrySharingVisibility,
-  TelemetrySyncStatus,
   TrackedPlanData,
   WorktreeSummaryData,
 } from '@canopy/desktop-shared/types';
@@ -32,7 +38,7 @@ import type {
   AgentAuditTranscriptInjectedPromptRecord,
   AgentObservabilityUpdateEvent,
 } from '@canopy/execution-engine/types/observability';
-import type { WorkspaceContext } from '@canopy/protocol/workspace-context';
+import { z } from 'zod';
 import {
   clearTelemetryHostContextProvider,
   drainTelemetryWorktreeForDeletionInDaemon,
@@ -41,19 +47,15 @@ import {
   flushTelemetryWorktreeNowInDaemon,
   getTelemetryReconcileStateInDaemon,
   ingestTelemetryEventInDaemon,
-  ingestTelemetrySessionForShareInDaemon,
   recordTelemetryAttentionInDaemon,
-  recordTelemetryUserActivityInDaemon,
   refreshTelemetryPreferencesInDaemon,
   refreshTelemetryWorktreeMetadataInDaemon,
   registerTelemetrySyncBeforeTeardownFlush,
   setTelemetryHostContextProvider,
   subscribeDaemonTelemetrySyncReconnected,
   subscribeTelemetrySyncSnapshotsInDaemon,
-  syncTelemetryNowInDaemon,
   type TelemetryHostContextPayload,
 } from '../lib/daemon-telemetry-sync-route';
-import { getWorkspaceContextService } from '../lib/workspace-context-service';
 import { logMainProcessWarn } from '../lib/main-process-logging';
 import {
   addPipelineRunCompletionListener,
@@ -78,10 +80,13 @@ import {
 import { allowsAutomaticCall } from '../local-only/policy';
 import {
   botMemoryOriginForAuditEntry,
+  botMemoryOriginForProject,
   redactBotMemoryTranscript,
+  scrubBotMemoryText,
 } from '../memory/local/bot-memory-remote';
 import { resolveLocalMemoryPolicy } from '../memory/local/policy';
 import { getObservabilityService } from '../observability';
+import { allowlistedErrorName } from '../observability/telemetry-error-details';
 import { projectWorkflowAuditEntry } from '../observability/workflow-audit-projection';
 import { isWorkflowAuditTranscript } from '../observability/workflow-transcripts';
 import {
@@ -90,24 +95,22 @@ import {
   reconcilePullRequests,
   type PrReconciliationResult,
 } from './pr-telemetry-reconciler';
-import type { TelemetrySyncHealthSnapshot } from './telemetry-sync-pause';
+import type { TelemetryMaskingJob } from './telemetry-masking-worker';
 
-export const TELEMETRY_SYNC_DEBOUNCE_MS = 60_000;
-export const TELEMETRY_SYNC_RETRY_DELAYS_MS: readonly number[] = [
-  60_000, 120_000, 240_000, 480_000, 900_000,
-];
-export const MAX_TELEMETRY_CONSECUTIVE_SERVER_REJECTIONS = 10;
+const CHATS_OF_ANY_PROJECT: ReadonlySet<string | undefined> = new Set([
+  STANDALONE_CHAT_PROJECT_ID,
+  PLAN_EXPLORE_CHAT_PROJECT_ID,
+  CODE_REVIEW_CHAT_PROJECT_ID,
+]);
+
+function withoutBotMemory(projectId: string, text: string): string {
+  return CHATS_OF_ANY_PROJECT.has(projectId) ||
+    botMemoryOriginForProject(projectId) !== 'other'
+    ? scrubBotMemoryText(text)
+    : text;
+}
+
 export { TELEMETRY_SCOPE_PROHIBITED_CODE };
-
-export type IngestSessionForShareResult =
-  | { status: 'ok'; workspaceLocalId: string; worktreeLocalId: string }
-  | { status: 'no-activity' }
-  | {
-      status: 'blocked-by-org-policy';
-      scope: TelemetryScopeKey;
-      organizationNames: string[];
-    }
-  | { status: 'incomplete'; reason: string };
 
 export interface TelemetrySummariesSharing {
   readonly visibility: TelemetrySharingVisibility;
@@ -125,21 +128,13 @@ export type TelemetryTurnWakeSource = (turn: {
 export interface TelemetrySyncServiceDeps {
   getRelayDeviceId?: () => string | null;
   turnArmedWake?: TelemetryTurnWakeSource;
+  masking?: TranscriptMaskingRunner;
 }
 
-function sha256(text: string): string {
-  return createHash('sha256').update(text, 'utf8').digest('hex');
-}
-
-const DEFAULT_STATUS: TelemetrySyncStatus = {
-  isSyncing: false,
-  pendingCount: 0,
-  sharingActive: false,
-  lastSyncedAt: null,
-  lastErrorAt: null,
-  lastError: null,
-  pausedReason: null,
-};
+const MaskedTranscriptSchema = z.strictObject({
+  body: z.string(),
+  contentHash: z.string(),
+});
 
 const DEFAULT_SUMMARIES_SHARING: TelemetrySummariesSharing = {
   visibility: 'off',
@@ -151,6 +146,7 @@ const MAX_IN_MEMORY_RETRY_BYTES = 4 * 1024 * 1024;
 const MAX_PENDING_DELETION_DRAINS = 512;
 const MAX_CONCURRENT_FORWARDS = 4;
 const MAX_PENDING_FORWARD_TASKS = 64;
+const MASKING_QUIT_WAIT_MS = 5_000;
 const RETRY_BUFFER_DELAYS_MS = [1_000, 2_000, 5_000, 10_000] as const;
 
 function estimateRetryHandoverBytes(item: RetryableTelemetryHandover): number {
@@ -217,6 +213,35 @@ function retryCoalesceKey(item: RetryableTelemetryHandover): string | null {
   return null;
 }
 
+function forwardEventKind(key: string | null): string {
+  const colonIdx = key?.indexOf(':') ?? -1;
+  return key === null || colonIdx === -1 ? 'unkeyed' : key.slice(0, colonIdx);
+}
+
+function reportSkippedForward(key: string | null, error: unknown): void {
+  const eventKind = forwardEventKind(key);
+  try {
+    const errorName = allowlistedErrorName(
+      error instanceof Error ? error.name : undefined,
+    );
+    logMainProcessWarn('[telemetry-sync] Skipped an item before upload', {
+      eventKind,
+      errorName,
+    });
+    getObservabilityService().recordAppDiagnostic({
+      version: 1,
+      timestamp: new Date().toISOString(),
+      kind: 'telemetry_upload_failed',
+      reason: `telemetry item skipped before upload (item=${eventKind})`,
+      errorName,
+    });
+  } catch {
+    logMainProcessWarn('[telemetry-sync] Could not record a skipped item', {
+      eventKind,
+    });
+  }
+}
+
 function scrubAndClampAttentionDetail(
   detail: string | undefined,
 ): string | undefined {
@@ -228,26 +253,16 @@ function scrubAndClampAttentionDetail(
     : cleaned.slice(0, MAX_TELEMETRY_LABEL_LENGTH);
 }
 
-/**
- * Thin Electron main proxy to core-daemon's single-writer telemetry sync
- * engine (CAN-9905).
- *
- * This module owns NO durable queue, NO sync map, and NEVER writes
- * `sync-map.json` or `queue.jsonl`. It forwards main-process producers
- * (observability turns, plans, summaries, PR status, pipeline runs, host
- * context, PR reconciliation sweep) and main callers to
- * `core.config.telemetrySync.*`, and mirrors read-only status/summaries
- * snapshots from `core.config.telemetrySync.status.events`.
- */
 export class TelemetrySyncService {
   private readonly getRelayDeviceId: () => string | null;
   private readonly turnArmedWake: TelemetryTurnWakeSource;
+  private readonly masking: TranscriptMaskingRunner;
+  private maskingQuitTimer: NodeJS.Timeout | null = null;
 
   private started = false;
   private disposing = false;
   private disposed = false;
 
-  private status: TelemetrySyncStatus = DEFAULT_STATUS;
   private summariesSharing: TelemetrySummariesSharing =
     DEFAULT_SUMMARIES_SHARING;
   private lastSummariesSharingKey = 'off:true';
@@ -271,22 +286,12 @@ export class TelemetrySyncService {
     readonly approxBytes: number;
   }> = [];
   private retryBufferBytes = 0;
-  /**
-   * Dedicated non-evictable replay set for failed worktree deletion drains so
-   * ordinary retry traffic can never evict a deletion fence. Replayed with
-   * `fenceOnly: true` for instant local disk fencing on reconnect/teardown.
-   */
   private readonly pendingDeletionDrains = new Map<
     string,
     { readonly projectId: string; readonly worktreeId: string }
   >();
   private readonly attentionSendChains = new Map<string, Promise<void>>();
   private readonly latestKeySeq = new Map<string, number>();
-  /**
-   * Per-key live superseding fences for in-flight forwards and retry drains so
-   * a newer update (such as an attention `clear`) fences only its own key even
-   * after `latestKeySeq` evicts older keys, without affecting unrelated chats.
-   */
   private readonly activeKeyFences = new Map<
     string,
     Set<{ superseded: boolean }>
@@ -297,13 +302,6 @@ export class TelemetrySyncService {
   private activeRetryDrainPromise: Promise<void> | null = null;
   private readonly inFlightForwards = new Set<Promise<void>>();
   private activeForwardCount = 0;
-  /**
-   * Non-evictable high-priority queue for awaited control forwards
-   * (`recordAttention`, PR reconciliation) so bursts of background producer
-   * events can never silently evict an attention clear or reconcile write.
-   * Repeated updates for the same key coalesce in place and share a single
-   * promise/resolver until the latest task completes.
-   */
   private readonly pendingPriorityForwards: Array<{
     fn: () => Promise<void>;
     readonly key: string | null;
@@ -318,9 +316,6 @@ export class TelemetrySyncService {
   }> = [];
   private producersQuiesced = false;
 
-  private readonly statusListeners = new Set<
-    (status: TelemetrySyncStatus) => void
-  >();
   private readonly summariesSharingListeners = new Set<() => void>();
 
   private unsubscribeObservability: (() => void) | null = null;
@@ -335,8 +330,11 @@ export class TelemetrySyncService {
     this.getRelayDeviceId = deps.getRelayDeviceId ?? ((): null => null);
     this.turnArmedWake =
       deps.turnArmedWake ?? ((): Promise<boolean> => Promise.resolve(false));
-    // Register before start(): a deletion drain, share or reconcile that runs
-    // before the service starts must still ACK host context, never skip it.
+    this.masking =
+      deps.masking ??
+      new TranscriptMaskingRunner(
+        join(__dirname, 'telemetry-masking-worker.js'),
+      );
     setTelemetryHostContextProvider(this.hostContextProvider);
   }
 
@@ -358,9 +356,6 @@ export class TelemetrySyncService {
       return;
     }
     if (this.disposing) {
-      // During teardown, drop queued background producer events, but keep
-      // draining already-admitted priority forwards (such as attention clears)
-      // so dispose() never settles a queued clear unsent.
       this.settleQueuedForwards(this.pendingForwardQueue);
     }
     while (
@@ -373,7 +368,9 @@ export class TelemetrySyncService {
         (this.disposing ? undefined : this.pendingForwardQueue.shift());
       if (!next) break;
       this.activeForwardCount += 1;
-      const run = next.fn().catch(() => undefined);
+      const run = next.fn().catch((error: unknown) => {
+        reportSkippedForward(next.key, error);
+      });
       const done = (): void => {
         this.activeForwardCount = Math.max(0, this.activeForwardCount - 1);
         next.resolve();
@@ -412,16 +409,12 @@ export class TelemetrySyncService {
     if (priority === 'normal' && queue.length >= MAX_PENDING_FORWARD_TASKS) {
       const dropped = queue.shift();
       if (dropped) {
-        const colonIdx = dropped.key?.indexOf(':') ?? -1;
-        const eventKind =
-          dropped.key === null
-            ? 'unkeyed'
-            : colonIdx === -1
-              ? dropped.key
-              : dropped.key.slice(0, colonIdx);
         logMainProcessWarn(
           '[telemetry-sync] Background forward queue at capacity; dropping oldest queued event',
-          { eventKind, limit: MAX_PENDING_FORWARD_TASKS },
+          {
+            eventKind: forwardEventKind(dropped.key),
+            limit: MAX_PENDING_FORWARD_TASKS,
+          },
         );
         dropped.resolve();
       }
@@ -506,6 +499,10 @@ export class TelemetrySyncService {
   private quiesceProducers(): void {
     if (this.producersQuiesced) return;
     this.producersQuiesced = true;
+    this.maskingQuitTimer = setTimeout(
+      () => this.masking.stop(),
+      MASKING_QUIT_WAIT_MS,
+    );
     this.unsubscribeObservability?.();
     this.unsubscribeObservability = null;
     removePlanContentChangeListener(this.planContentListener);
@@ -532,7 +529,7 @@ export class TelemetrySyncService {
 
     this.unsubscribeDaemonSnapshots = subscribeTelemetrySyncSnapshotsInDaemon(
       (snapshot) => {
-        this.applySnapshot(snapshot.status, snapshot.summariesSharing);
+        this.applySnapshot(snapshot.summariesSharing);
       },
     );
     this.unsubscribeDaemonReconnect = subscribeDaemonTelemetrySyncReconnected(
@@ -543,10 +540,6 @@ export class TelemetrySyncService {
     );
     this.unregisterPreTeardownFlush = registerTelemetrySyncBeforeTeardownFlush(
       async () => {
-        // Quiesce producers first, then replay non-evictable deletion fences
-        // BEFORE awaiting in-flight forwards or buffered retries so a slow
-        // forward or GitHub PR sweep can never starve durable disk fencing
-        // inside the 2s pre-teardown budget.
         this.quiesceProducers();
         await this.drainPendingDeletionFences().catch(() => undefined);
         if (this.inFlightForwards.size > 0) {
@@ -585,18 +578,7 @@ export class TelemetrySyncService {
     return Promise.resolve();
   }
 
-  private applySnapshot(
-    nextStatus: TelemetrySyncStatus,
-    nextSummariesSharing: TelemetrySummariesSharing,
-  ): void {
-    this.status = nextStatus;
-    for (const listener of Array.from(this.statusListeners)) {
-      try {
-        listener(nextStatus);
-      } catch {
-        // Isolate subscriber errors.
-      }
-    }
+  private applySnapshot(nextSummariesSharing: TelemetrySummariesSharing): void {
     this.summariesSharing = nextSummariesSharing;
     const key = `${nextSummariesSharing.visibility}:${String(nextSummariesSharing.prohibited)}`;
     if (key !== this.lastSummariesSharingKey) {
@@ -604,9 +586,7 @@ export class TelemetrySyncService {
       for (const listener of Array.from(this.summariesSharingListeners)) {
         try {
           listener();
-        } catch {
-          // Isolate subscriber errors.
-        }
+        } catch {}
       }
     }
   }
@@ -622,9 +602,7 @@ export class TelemetrySyncService {
     this.ensureHostContextProviderRegistered();
     try {
       await ensureTelemetryHostContextInDaemon();
-    } catch {
-      // Dependent RPCs automatically ensure host context on the exact client.
-    }
+    } catch {}
   }
 
   private trackActiveKeyFence(key: string): { superseded: boolean } {
@@ -690,7 +668,6 @@ export class TelemetrySyncService {
     const key = retryCoalesceKey(item);
     const seq =
       existingSeq !== undefined ? existingSeq : this.supersedeBufferedKey(key);
-    // Drop if a newer update has already superseded this item.
     if (this.isSupersededKeySeq(key, seq)) {
       return;
     }
@@ -784,9 +761,6 @@ export class TelemetrySyncService {
   }
 
   private async drainPendingDeletionFences(): Promise<boolean> {
-    // Drain non-evictable deletion fences using `fenceOnly: true` so
-    // core-daemon durably persists each tombstone immediately without
-    // consuming the teardown handover budget on remote cloud uploads.
     for (const [key, pending] of Array.from(
       this.pendingDeletionDrains.entries(),
     )) {
@@ -822,8 +796,6 @@ export class TelemetrySyncService {
       if (this.retryBuffer.length === 0) return;
       this.ensureHostContextProviderRegistered();
       while (this.retryBuffer.length > 0) {
-        // Dequeue head before awaiting so concurrent overflow can never shift
-        // an unrelated entry when this send finishes.
         const entry = this.retryBuffer.shift();
         if (!entry) break;
         this.retryBufferBytes = Math.max(
@@ -897,10 +869,6 @@ export class TelemetrySyncService {
     }
   }
 
-  /**
-   * Record a failed worktree deletion drain in the dedicated non-evictable set
-   * so core-daemon receives the durable deletion fence on reconnect/teardown.
-   */
   recordPendingDeletionDrain(projectId: string, worktreeId: string): void {
     if (this.disposed) return;
     const key = `${projectId}\0${worktreeId}`;
@@ -930,7 +898,8 @@ export class TelemetrySyncService {
         return undefined;
       }
       const { lines, injectedPrompts } =
-        botMemoryOriginForAuditEntry(entry) === 'other'
+        botMemoryOriginForAuditEntry(entry) === 'other' &&
+        !CHATS_OF_ANY_PROJECT.has(entry.projectId)
           ? transcript
           : redactBotMemoryTranscript(transcript);
       const anchorLines = injectedPrompts
@@ -956,14 +925,20 @@ export class TelemetrySyncService {
     const { projectId, worktreeId } = entry;
     if (!projectId || !worktreeId) return;
     this.ensureHostContextProviderRegistered();
-    const transcriptBody = await this.loadTranscriptBody(entry);
     const payload = mapAuditEntryToTurnPayload(
       projectWorkflowAuditEntry(entry),
-      { transcriptBody },
     );
     if (payload === null) return;
-    if (payload.body !== undefined) {
-      payload.contentHash = sha256(payload.body);
+    const masked = await this.masking.run(
+      async (): Promise<TelemetryMaskingJob | undefined> => {
+        const transcript = await this.loadTranscriptBody(entry);
+        return transcript ? { transcript } : undefined;
+      },
+      (reply) => MaskedTranscriptSchema.safeParse(reply).data,
+    );
+    if (masked) {
+      payload.body = masked.body;
+      payload.contentHash = masked.contentHash;
     }
     if (entry.chatId !== undefined && payload.turnSource !== undefined) {
       try {
@@ -1001,10 +976,18 @@ export class TelemetrySyncService {
     const { projectId, worktreeId } = plan;
     if (!projectId || !worktreeId) return;
     this.ensureHostContextProviderRegistered();
-    const payload = mapTrackedPlanToPlanPayload(plan);
-    if (payload.body !== undefined) {
-      payload.contentHash = sha256(payload.body);
-    }
+    const payload = await this.masking.run(
+      (): Promise<TelemetryMaskingJob> =>
+        Promise.resolve({
+          plan: {
+            ...plan,
+            title: withoutBotMemory(projectId, plan.title),
+            content: withoutBotMemory(projectId, plan.content),
+          },
+        }),
+      (reply) => TelemetryPlanWirePayloadSchema.safeParse(reply).data,
+    );
+    if (!payload) return;
     await this.sendIngestEventWithRetry({
       kind: 'plan',
       projectId,
@@ -1023,7 +1006,9 @@ export class TelemetrySyncService {
   }): Promise<void> {
     if (this.disposing || this.disposed) return;
     this.ensureHostContextProviderRegistered();
-    const text = mapWorktreeSummaryToText(event.summary);
+    const text = mapWorktreeSummaryToText(event.summary, (summary) =>
+      withoutBotMemory(event.projectId, summary),
+    );
     await this.sendIngestEventWithRetry({
       kind: 'summary',
       projectId: event.projectId,
@@ -1168,9 +1153,7 @@ export class TelemetrySyncService {
             '[telemetry-sync] PR reconciliation sweep failed',
             error,
           );
-        } catch {
-          // Logger unavailable.
-        }
+        } catch {}
         return null;
       } finally {
         this.prReconciliationRunning = false;
@@ -1184,7 +1167,7 @@ export class TelemetrySyncService {
       () => null,
     );
     if (snapshot) {
-      this.applySnapshot(snapshot.status, snapshot.summariesSharing);
+      this.applySnapshot(snapshot.summariesSharing);
     }
   }
 
@@ -1209,33 +1192,6 @@ export class TelemetrySyncService {
     return (): void => {
       this.summariesSharingListeners.delete(listener);
     };
-  }
-
-  getHealthSnapshot(): TelemetrySyncHealthSnapshot {
-    return {
-      sharingWanted: this.status.sharingActive,
-      pendingCount: this.status.pendingCount,
-      oldestPendingAt: null,
-      lastSyncedAt: this.status.lastSyncedAt,
-    };
-  }
-
-  subscribeStatus(listener: (status: TelemetrySyncStatus) => void): () => void {
-    this.statusListeners.add(listener);
-    listener(this.status);
-    return (): void => {
-      this.statusListeners.delete(listener);
-    };
-  }
-
-  getStatus(): TelemetrySyncStatus {
-    return this.status;
-  }
-
-  async flushAll(options: { userInitiated?: boolean } = {}): Promise<void> {
-    this.ensureHostContextProviderRegistered();
-    const snapshot = await syncTelemetryNowInDaemon(options);
-    this.applySnapshot(snapshot.status, snapshot.summariesSharing);
   }
 
   async refreshWorktreeMetadata(
@@ -1278,8 +1234,6 @@ export class TelemetrySyncService {
     };
     const item: RetryableTelemetryHandover = { kind: 'attention', params };
     const chatKey = attentionChatKey(projectId, worktreeId, chatId);
-    // Supersede any buffered older attention synchronously on admission so an
-    // already-in-flight or queued `needs_input` retry can never beat `clear`.
     const seq = this.supersedeBufferedKey(chatKey);
     const fence = this.trackActiveKeyFence(chatKey);
     return this.trackForward(
@@ -1307,14 +1261,6 @@ export class TelemetrySyncService {
     );
   }
 
-  recordUserActivity(projectId: string, worktreeId: string, at?: string): void {
-    if (this.disposing || this.disposed) return;
-    if (projectId.length === 0 || worktreeId.length === 0) return;
-    void recordTelemetryUserActivityInDaemon(projectId, worktreeId, at).catch(
-      () => undefined,
-    );
-  }
-
   async flushWorktreeNow(projectId: string, worktreeId: string): Promise<void> {
     this.ensureHostContextProviderRegistered();
     await flushTelemetryWorktreeNowInDaemon(projectId, worktreeId);
@@ -1328,15 +1274,11 @@ export class TelemetrySyncService {
     await drainTelemetryWorktreeForDeletionInDaemon(projectId, worktreeId);
   }
 
-  async ingestSessionForShare(
+  async flushSessionForShare(
     projectId: string,
     worktreeId: string,
     chatId: string,
-    selectedContext?: WorkspaceContext | null,
-  ): Promise<IngestSessionForShareResult> {
-    // Scoped durability barrier: ensure finished audit entries and transcript
-    // sidecars for THIS session are flushed to disk before core-daemon reads
-    // them, without letting unrelated active turns in other chats block sharing.
+  ): Promise<void> {
     const obs = getObservabilityService();
     const hasPendingForTarget = (): boolean => {
       if (typeof obs.hasPendingSessionWrites === 'function') {
@@ -1353,22 +1295,8 @@ export class TelemetrySyncService {
         );
       }
     }
-    const effectiveContext =
-      selectedContext === undefined
-        ? getWorkspaceContextService().getState().context
-        : selectedContext;
-    const selectedOrganizationId =
-      effectiveContext?.kind === 'organization'
-        ? effectiveContext.organizationId
-        : null;
     this.ensureHostContextProviderRegistered();
-    return ingestTelemetrySessionForShareInDaemon({
-      projectId,
-      worktreeId,
-      chatId,
-      useSelectedContext: true,
-      selectedOrganizationId,
-    });
+    await ensureTelemetryHostContextInDaemon();
   }
 
   async dispose(): Promise<void> {
@@ -1390,6 +1318,11 @@ export class TelemetrySyncService {
     if (this.inFlightForwards.size > 0) {
       await Promise.allSettled(Array.from(this.inFlightForwards));
     }
+    if (this.maskingQuitTimer) {
+      clearTimeout(this.maskingQuitTimer);
+      this.maskingQuitTimer = null;
+    }
+    this.masking.stop();
     await this.drainRetryBuffer().catch(() => undefined);
     clearTelemetryHostContextProvider(this.hostContextProvider);
     this.retryBuffer.length = 0;

@@ -49,21 +49,13 @@ interface PipelineCatalogDetailProps {
   pipeline: PipelineInfo;
   onOpenEditor: () => void;
   onOpenEntry?: (entryId: string) => void;
-  /**
-   * New Customize: the shared workflow page (Jobs, YAML) with the tile's
-   * identity and its Run, read from the stored definition.
-   */
   layout?: {
-    /** The tile's name and description, so the header matches the row. */
     readonly title: string;
     readonly description: string;
     readonly logo: ReactNode;
     readonly publisher: ReactNode;
-    /** The Source row, from the tile's entry. */
     readonly source?: string;
-    /** The Source names a person: masked in session replay. */
     readonly sourceIsPerson?: boolean;
-    /** The stored definition to read, given the active worktree's path. */
     readonly lookupFor: (cwd: string | null) => PipelineLookupRequest | null;
     readonly run: {
       readonly available: boolean;
@@ -73,7 +65,6 @@ interface PipelineCatalogDetailProps {
   };
 }
 
-/** Read-only Marketplace summary for a pipeline before entering its editor. */
 export function PipelineCatalogDetail({
   pipeline,
   onOpenEditor,
@@ -247,11 +238,6 @@ export function PipelineCatalogDetail({
   );
 }
 
-/**
- * New Customize's workflow page: the stored definition on the shared
- * `PipelineReadDetail` layout, Run as the primary (the tile's action) and
- * Open in editor as the secondary.
- */
 function PipelineLayoutPage({
   pipeline,
   layout,
@@ -273,19 +259,15 @@ function PipelineLayoutPage({
   const [attempt, setAttempt] = useState(0);
   const [running, setRunning] = useState(false);
   const [runError, setRunError] = useState('');
-  // Read again only when the definition it names changes, not each render.
   const lookupKey = JSON.stringify(lookup);
   const lookupRef = useRef(lookup);
   lookupRef.current = lookup;
   useEffect(() => {
     const current = lookupRef.current;
-    // A new lookup (another worktree, a retry) starts from loading, never
-    // from the previous workflow's jobs or error.
     // eslint-disable-next-line react-hooks/set-state-in-effect
     setDefinition(null);
     setLoadError('');
     if (current === null) {
-      // No definition to read without a project; the page says so.
       // eslint-disable-next-line react-hooks/set-state-in-effect
       setLoadError('Open a project to read this workflow.');
       return;
@@ -358,8 +340,6 @@ function PipelineLayoutPage({
           )
         }
       />
-      {/* The page keeps its layout while the definition loads or fails:
-          the header and facts from the row, the state in Jobs. */}
       <PipelineReadDetail
         definition={
           definition ?? {
@@ -397,7 +377,6 @@ function PipelineLayoutPage({
                       error={loadError}
                       testId="pipeline-detail-load-error"
                     />
-                    {/* Opening a project is the way on, not a retry. */}
                     {lookup !== null && (
                       <>
                         <span aria-hidden>·</span>

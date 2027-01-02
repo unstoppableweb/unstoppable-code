@@ -25,30 +25,12 @@ export interface DirectoryPickerOption {
 }
 
 interface DirectoryPickerProps {
-  /**
-   * Currently selected repo id. `undefined` is equivalent to
-   * `WORKSPACE_ROOT_REPO_ID` and renders as "Project root".
-   */
   currentRepoId: string | undefined;
-  /** Child repos in the workspace (workspace root is added automatically). */
   childRepos: DirectoryPickerOption[];
-  /** Locked once a session has started — picker becomes a non-interactive label. */
   disabled?: boolean;
-  /**
-   * When true, the picker is disabled because the chat session has started and
-   * the cwd is bound to the live session. Surface a lock explanation in the
-   * tooltip so the user knows a new chat is required to change it.
-   */
   sessionLocked?: boolean;
   hideLabel?: boolean;
-  /** Uses the shared composer control geometry. */
   capsule?: boolean;
-  /**
-   * Sits in the settings row under the chat composer, beside effort: the
-   * row's chevronless trigger (folder glyph, then the name, which truncates
-   * as the row narrows) and its menu over the trigger. Wins over `capsule`
-   * and `hideLabel`.
-   */
   statusRow?: boolean;
   onSelect: (repoId: string | undefined) => void;
 }
@@ -104,9 +86,7 @@ export function DirectoryPicker({
     <>
       <FolderIcon size="sm" />
       {!hideLabel && <span className="truncate">{currentName}</span>}
-      {!disabled && (
-        <ChevronDownMediumIcon size="sm" className={capsule ? '' : 'ml-0.5'} />
-      )}
+      {!disabled && <ChevronDownMediumIcon size="sm" />}
     </>
   );
 
@@ -124,8 +104,6 @@ export function DirectoryPicker({
 
   return (
     <div className={statusRow ? 'relative min-w-0' : 'relative'}>
-      {/* On the tooltip layer, so composer toolbars that clip overflow
-          cannot cut it off; hidden while the menu is open. */}
       <HoverCard
         content={tooltipContent}
         suppressed={open}
@@ -141,14 +119,12 @@ export function DirectoryPicker({
             className="max-w-full"
             {...triggerProps}
           >
-            {/* The model picker's glyph: secondary ink, 6px before the name. */}
             <FolderIcon size="sm" className="mr-0.5 shrink-0 fg-secondary" />
             <span className="min-w-0 truncate fg-primary">{currentName}</span>
           </PickerTrigger>
         ) : capsule ? (
           <ComposerIconButton
             ref={triggerRef}
-            capsule
             wide={hideLabel}
             autoWidth={!hideLabel}
             constrainLabel={!hideLabel}
@@ -160,8 +136,8 @@ export function DirectoryPicker({
           <ControlButton
             ref={triggerRef}
             type="button"
-            presentation="directory-compact-picker"
-            appearance={disabled}
+            presentation="bar-picker"
+            appearance={{}}
             {...triggerProps}
           >
             {triggerContents}
@@ -175,8 +151,6 @@ export function DirectoryPicker({
         onOpenChange={setOpen}
         anchorRef={triggerRef}
         placement="top-left"
-        // In the settings row it opens 4px over its trigger, 8px left of the
-        // trigger's edge, like the effort panel beside it.
         {...(statusRow
           ? { gap: COMPOSER_ROW_MENU_GAP, alignOffset: -8 }
           : { gap: PICKER_GAP })}

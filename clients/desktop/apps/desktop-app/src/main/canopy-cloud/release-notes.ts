@@ -27,11 +27,6 @@ async function readContext(): Promise<{
   }
 }
 
-/**
- * Credentials stay in main; the server independently evaluates this viewer
- * (its active-user checks). A local-only build has no hosted release notes,
- * so it answers "no notes" without a request.
- */
 export async function loadCloudReleaseNotes(
   value: unknown,
 ): Promise<readonly ReleaseNotesEntry[] | null> {
@@ -42,7 +37,6 @@ export async function loadCloudReleaseNotes(
     const context = await readContext();
     const url = new URL(RELEASE_NOTES_API_PATH, context.baseUrl);
     url.searchParams.set('version', version.normalized);
-    // A fresh bounded reader avoids sharing cached results across accounts.
     const read = createReleaseNotesReader({
       fetchImpl: (input, init) =>
         fetch(input, {

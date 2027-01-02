@@ -11,7 +11,6 @@ export {
   type ScriptActionsReviewOpenRequest,
   type ScriptActionsReviewSource,
 } from './review-requests';
-// Feature areas own their own barrels: review/, typeahead/, run/.
 export * from './run';
 export * from './review';
 export * from './typeahead';

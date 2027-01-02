@@ -1,3 +1,6 @@
+import { messagesForRecall } from '@/stores/chat/local-refusal';
+import { localSendOwner, ownsLocalSend } from '@/stores/chat/local-send-owner';
+import { resolveSendIdentity } from '@/stores/workspaceContextStore';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type {
   AutomationMutationResponse,
@@ -19,32 +22,19 @@ import {
 import { sessionResumeReadiness } from '@/lib/usage-limit/resume-availability';
 import { interruptedSessionKey } from '@/components/usage-limit/sessionRowModel';
 
-/**
- * A resume created by one scheduling call. Undo deletes only this activity,
- * and only while it is still a pending resume for `target`.
- */
 export interface OwnedInterruptedResume {
-  /** The created activity, as returned before any store broadcast. */
   activity: ScheduledActivity;
-  /** The resolved target; a pipeline's includes every applicable reason. */
   target: UsageLimitedSessionItem;
 }
 
 export type ScheduleInterruptedResumeResult =
-  /**
-   * `owned` is null when an existing schedule already covered the session,
-   * or when the store did not return a newly created matching activity.
-   */
   | { kind: 'scheduled'; owned: OwnedInterruptedResume | null }
-  /** The limit cleared during the refresh; the session can resume now. */
   | { kind: 'cleared' }
-  /** Another schedule or undo for this session is still in flight. */
   | { kind: 'busy' }
   | { kind: 'failed'; error: string };
 
 export type UnscheduleInterruptedResumeResult =
   | { kind: 'removed' }
-  /** The owned activity is gone or no longer a pending resume; nothing ran. */
   | { kind: 'missing' }
   | { kind: 'busy' }
   | { kind: 'failed'; error: string };
@@ -69,10 +59,6 @@ function isFutureRun(activity: ScheduledActivity, nowMs: number): boolean {
   return Number.isFinite(next) && next > nowMs;
 }
 
-/**
- * An enabled, pending one-time resume for exactly this session: the same
- * chat, or the same pipeline execution, provider, and paused reasons.
- */
 export function matchesInterruptedResumeActivity(
   activity: ScheduledActivity,
   session: UsageLimitedSessionItem,
@@ -103,7 +89,6 @@ export function matchesInterruptedResumeActivity(
   );
 }
 
-/** This session's first matching pending resume activity, if any. */
 export function findScheduledInterruptedResumeActivity(
   activities: readonly ScheduledActivity[],
   session: UsageLimitedSessionItem | null,
@@ -117,7 +102,6 @@ export function findScheduledInterruptedResumeActivity(
   );
 }
 
-/** The run time of this session's matching scheduled resume, if any. */
 export function findScheduledInterruptedResume(
   activities: readonly ScheduledActivity[],
   session: UsageLimitedSessionItem | null,
@@ -129,15 +113,6 @@ export function findScheduledInterruptedResume(
   );
 }
 
-/**
- * Delete exactly the owned activity, after confirming from the latest store
- * state that it is still a pending resume for its recorded target. A missing
- * or changed activity is never replaced by another match. This cancels a
- * pending schedule; it cannot roll back a resume that already started.
- *
- * `awaitingListing` means the store has not listed the activity since its
- * create response; the response then stands in for it until the store does.
- */
 export async function deleteOwnedInterruptedResume(
   owned: OwnedInterruptedResume,
   { awaitingListing = false }: { awaitingListing?: boolean } = {},
@@ -169,7 +144,6 @@ async function loadPipelineUsageReasons(
   const result = await window.pipelines.getExecution(session.executionId);
   if (!result.success || !result.data) return null;
   const reasons = result.data.status_reasons ?? [];
-  // A stale or incomplete execution must not authorize a partial resume.
   if (
     session.statusReasonIds.some(
       (id) =>
@@ -186,8 +160,6 @@ async function loadPipelineUsageReasons(
         reason.kind === 'provider_sign_in' ||
         reason.kind === 'app_shutdown' ||
         reason.kind === 'core_lost') &&
-      // The listing authorizes its own records. Newly discovered native
-      // interruptions may expand the target, but another account must not.
       (session.statusReasonIds.includes(reason.id) ||
         reason.account_scope === 'native' ||
         reason.kind === 'provider_sign_in' ||
@@ -224,7 +196,6 @@ function pipelineTargetKey(session: UsageLimitedPipelineSessionItem): string {
 const PIPELINE_REASONS_ERROR =
   'Couldn’t find this workflow’s paused steps. Open the run to schedule its resume.';
 
-/** Rechecked from the latest store state right before each create. */
 function hasScheduledResume(session: UsageLimitedSessionItem): boolean {
   return (
     findScheduledInterruptedResume(
@@ -235,19 +206,12 @@ function hasScheduledResume(session: UsageLimitedSessionItem): boolean {
   );
 }
 
-/** Activity ids the store knew before a create, read synchronously. */
 function knownActivityIds(): ReadonlySet<string> {
   return new Set(
     useAutomationsStore.getState().activities.map((activity) => activity.id),
   );
 }
 
-/**
- * Main can return an existing activity for a duplicate pipeline target even
- * before this renderer sees it. Only main's affirmative creation provenance
- * authorizes pipeline Undo; a missing marker from an older host fails closed.
- * Chat creation always creates a new identity on the existing backend path.
- */
 function mutationResult(
   response: AutomationMutationResponse,
   target: UsageLimitedSessionItem,
@@ -274,15 +238,19 @@ async function createChatResume(
   runAt: string,
   providerName: string,
   workspaceName: string,
+  composerOwner: number | undefined,
 ): Promise<ScheduleInterruptedResumeResult> {
   const tab = useChatStore
     .getState()
-    .worktreeChats[
-      `${session.projectId}/${session.worktreeId}`
-    ]?.tabs.find((candidate) => candidate.id === session.chatId);
-  const prompt = computeUsageLimitResumePrompt(tab?.messages ?? []);
+    .worktreeChats[`${session.projectId}/${session.worktreeId}`]?.tabs.find(
+      (candidate) => candidate.id === session.chatId,
+    );
+  const prompt = computeUsageLimitResumePrompt(
+    messagesForRecall(tab?.messages ?? [], tab?.pendingUserMessages),
+  );
   const knownIds = knownActivityIds();
   const response = await useAutomationsStore.getState().createActivity({
+    composerOwner,
     name: `Resume chat after ${providerName} usage reset`,
     schedule: { kind: 'one_time', runAt, timezone: 'local' },
     action: {
@@ -356,17 +324,14 @@ async function createPipelineResume(
   return mutationResult(response, target, knownIds);
 }
 
-/**
- * Refresh the provider snapshot, then create the matching one-time resume
- * unless the limit cleared, a matching schedule exists, or no future reset is
- * known.
- */
 async function scheduleAtReset(
   session: UsageLimitedSessionItem,
   workspaceName: string,
 ): Promise<ScheduleInterruptedResumeResult> {
   const provider = session.provider;
   if (!provider) return { kind: 'failed', error: NO_RESET_ERROR };
+  const owner =
+    session.kind === 'chat' ? localSendOwner(session.projectId) : undefined;
   const usage = await useObservabilityStore
     .getState()
     .refreshProviderUsageSnapshot(provider);
@@ -375,8 +340,6 @@ async function scheduleAtReset(
   if (readiness.state === 'ready') {
     return { kind: 'cleared' };
   }
-  // The selector skips windows without a reset; when any blocking window has
-  // none, readiness carries no `resetMs` and no single time clears the block.
   const providerRunAt =
     readiness.resetMs === undefined
       ? null
@@ -386,6 +349,10 @@ async function scheduleAtReset(
     .hydrate()
     .catch(() => undefined);
   if (session.kind === 'chat') {
+    const composerOwner =
+      owner === undefined ? undefined : await resolveSendIdentity(owner);
+    if (!ownsLocalSend(owner) || composerOwner === null)
+      return { kind: 'failed', error: SCHEDULE_ERROR };
     if (hasScheduledResume(session)) return { kind: 'scheduled', owned: null };
     return providerRunAt && Date.parse(providerRunAt) > Date.now()
       ? createChatResume(
@@ -393,6 +360,7 @@ async function scheduleAtReset(
           providerRunAt,
           getModelCatalogProviderLabel(provider),
           workspaceName,
+          composerOwner,
         )
       : { kind: 'failed', error: NO_RESET_ERROR };
   }
@@ -402,20 +370,6 @@ async function scheduleAtReset(
   return createPipelineResume(session, provider, providerRunAt, workspaceName);
 }
 
-/**
- * Schedules a one-time "resume at reset" for an interrupted session through
- * the same automations the chat banner and pipeline notice create, and undoes
- * exactly the schedule a call created. The provider snapshot is refreshed
- * first; the run time always comes from that snapshot (or the pipeline's own
- * reasons), never from display fallback. One schedule or undo per session is
- * in flight at a time, guarded in this renderer only; the store deduplicates
- * pipeline execution/provider/reason sets in main. Chat deduplication remains
- * local to this renderer.
- *
- * `generation` identifies the host's current opening. Changing it clears row
- * errors, and an operation started under an earlier generation never reports
- * its error into the new one.
- */
 export function useScheduleInterruptedResume(
   active: boolean,
   generation: number,
@@ -438,8 +392,6 @@ export function useScheduleInterruptedResume(
     options?: { awaitingListing?: boolean },
   ) => Promise<UnscheduleInterruptedResumeResult>;
 } {
-  // Inactive hosts (the always-mounted closed dialog) don't re-render on
-  // automation changes.
   const activities = useAutomationsStore((state) =>
     active ? state.activities : NO_ACTIVITIES,
   );
@@ -463,8 +415,6 @@ export function useScheduleInterruptedResume(
     return unsubscribe;
   }, [active]);
 
-  // Resolve every applicable interruption before claiming an existing
-  // automation covers the row; usage reasons select time, not target identity.
   const [pipelineTargets, setPipelineTargets] = useState<
     ReadonlyMap<string, UsageLimitedPipelineSessionItem>
   >(() => new Map());
@@ -529,11 +479,6 @@ export function useScheduleInterruptedResume(
     [],
   );
 
-  /**
-   * Runs one operation under the shared per-session guard. A duplicate call
-   * returns `busy` without touching the active operation's pending or error
-   * state; a failure is reported only into the opening that started it.
-   */
   const runExclusive = useCallback(
     async <Result extends { kind: string; error?: string }>(
       session: UsageLimitedSessionItem,

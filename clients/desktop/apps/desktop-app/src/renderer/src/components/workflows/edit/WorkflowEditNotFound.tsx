@@ -14,15 +14,10 @@ const NOT_FOUND_COPY: Readonly<Record<'automation' | 'pipeline', string>> = {
 
 export interface WorkflowEditNotFoundProps {
   readonly kind: 'automation' | 'pipeline';
-  /** The item may still arrive: its list has not loaded yet. */
   readonly loading?: boolean;
   readonly backLabel?: string;
 }
 
-/**
- * The edit shell's target is gone: deleted from another surface, or a stale
- * history entry. Back is the only way on, and there is nothing to save.
- */
 export function WorkflowEditNotFound({
   kind,
   loading = false,

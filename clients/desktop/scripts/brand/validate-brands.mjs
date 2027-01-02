@@ -1,6 +1,4 @@
 #!/usr/bin/env node
-// Validates all brand manifests, required assets, optional assets, and global uniqueness.
-// Usage: pnpm run brand:validate
 
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { dirname, extname, join, relative, resolve } from 'node:path';
@@ -163,8 +161,6 @@ function validateAssets(brand, manifest, errors) {
       'an ICNS file',
     );
   }
-  // An Icon Composer `.icon` is a directory bundle, so it can't go through
-  // assertAsset's file check.
   const macIconComposer = brand.__paths.macIconComposer;
   if (macIconComposer !== undefined) {
     const rel = relative(root, macIconComposer);
@@ -207,11 +203,6 @@ function validateAssets(brand, manifest, errors) {
   }
 }
 
-// internalName doubles as the brand's custom URL scheme: the mobile OAuth
-// callback (`<scheme>://auth`, scripts/brand/generate-mobile-brand.mjs) and
-// the desktop share deep links (`<scheme>://share/...`, CAN-2361 —
-// packages/protocol/src/share-deep-link). Both silently break on a
-// non-scheme-safe token, so enforce the shape here for every brand.
 const URL_SCHEME_SAFE_PATTERN = /^[a-z][a-z0-9+.-]*$/;
 
 function validateInternalNameSchemeSafety(brand, errors) {
@@ -263,13 +254,6 @@ export function validateGlobalUniqueness(brands, errors) {
       errors,
       'desktopIntegration.tokenEnvVar',
       brand.desktopIntegration.tokenEnvVar,
-      brand.id,
-    );
-    addUnique(
-      seen,
-      errors,
-      'dictation.binaryName',
-      brand.dictation.binaryName,
       brand.id,
     );
     addUnique(

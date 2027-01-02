@@ -1,17 +1,9 @@
-/**
- * The daemon's account probe (CAN-6997): the desktop probe's request
- * sequence, used to verify a key before `connectWithKey` saves it.
- */
-
-/** Whether a request can carry this key as its bearer credential. */
 export function isCloudAccountBearerKey(key: string): boolean {
   return /^[\x20-\x7e]+$/.test(key.trimEnd());
 }
 
-// Private so the authorization port can own the exported header helper.
 function applyBearerHeader(headers: Headers, key: string): void {
   headers.delete('authorization');
-  // Validate before Headers.set: its TypeError can quote the credential.
   if (!isCloudAccountBearerKey(key))
     throw new Error('Cloud account authorization is unavailable.');
   headers.set('authorization', `Bearer ${key.trimEnd()}`);
@@ -21,24 +13,15 @@ export type CloudAccountProbe =
   | {
       readonly kind: 'authenticated';
       readonly capabilities: readonly string[];
-      /**
-       * True when either `/account` or `/.well-known/*` explicitly returned a
-       * `capabilities` array; false when neither did (inconclusive discovery).
-       */
       readonly capabilitiesConfirmed?: boolean;
-      /** The account response body; never logged. */
       readonly payload: unknown;
     }
-  /** 401: the credential was deleted, expired or never valid. */
   | { readonly kind: 'rejected' }
-  /** 403: inactive user or out-of-scope key; the snapshot is kept. */
   | { readonly kind: 'forbidden' }
-  /** Network failure, timeout or non-auth server error: inconclusive. */
   | { readonly kind: 'offline' };
 
 export interface CloudAccountProbeOptions {
   readonly fetch: typeof fetch;
-  /** Throws when no Cloud is configured (local-only builds). */
   readonly baseUrl: () => string;
   readonly wellKnownPath: string;
   readonly accountPath: string;
@@ -61,12 +44,10 @@ async function boundedFetch(
     redirect: 'error',
     signal: signal ? AbortSignal.any([signal, deadline]) : deadline,
   });
-  // Auth rejection is conclusive even when its body fails or never finishes.
   if (response.status < 200 || response.status > 299) {
     void response.body?.cancel().catch(() => undefined);
     return { status: response.status, body: null };
   }
-  // Keep the deadline active through the body, as the desktop probe does.
   const text = await response.text();
   let body: unknown = null;
   if (text.length > 0) {
@@ -79,7 +60,6 @@ async function boundedFetch(
   return { status: response.status, body };
 }
 
-/** The desktop probe's request sequence: well-known capabilities, then account. */
 export async function probeCloudAccount(
   options: CloudAccountProbeOptions,
   apiKey: string,

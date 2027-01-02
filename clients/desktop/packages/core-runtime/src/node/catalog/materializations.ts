@@ -20,11 +20,6 @@ import type { LocalWorkerExecution } from '../operations/local-worker';
 import type { OperationServicePort } from '../operations/service';
 import { catalogMaterializationIdentity } from './revision';
 
-/*
- * Catalog materialization (CAN-4123): the core resolves a chat's selection
- * strictly and the local worker materializes it under a content-addressed id
- * it never rewrites. Nothing here reads or writes a selection store.
- */
 export const CORE_CATALOG_MATERIALIZATION_KIND = 'core.catalog.materialization';
 export const WORKER_CATALOG_MATERIALIZE = 'worker.catalog.materialize';
 export const WORKER_CATALOG_RELEASE = 'worker.catalog.materialization.release';
@@ -46,19 +41,15 @@ const NOT_DISPATCHED: CanopyErrorPayload = {
 export interface CatalogMaterializationResolution {
   selection: { revision: number; selectedItemIds: string[] };
   items: CatalogMaterializationItemDescriptor[];
-  /** Selected entries of kinds this version does not materialize (CAN-4125). */
   deferred: { entryId: string; entryKind: 'mcp_server' }[];
-  /** Selected entries left out before materialization. */
   unavailable: {
     entryId: string;
     reason: 'disabled' | 'missing' | 'incompatible';
   }[];
-  /** Resolution warnings (Canopy-authored text), as warning diagnostics. */
   warnings: string[];
 }
 
 export interface CatalogMaterializationResolver {
-  /** Strict (D9): throws CatalogSelectionNotFoundError or CatalogSelectionUnavailableError. */
   resolve(scope: {
     workspaceId: string;
     worktreeId: string;
@@ -116,7 +107,6 @@ function warningDiagnostics(
   }));
 }
 
-/** A materialized outcome described by the current resolution of its selection. */
 function withResolution(
   outcome: CatalogMaterializationOutcome,
   resolution: CatalogMaterializationResolution,
@@ -136,9 +126,7 @@ function withResolution(
 }
 
 export class CoreCatalogMaterializations {
-  /** Attempts that hold a staged grant, by id; a release does not detach these. */
   private readonly granted = new Map<string, Promise<unknown>>();
-  /** Attempts in flight by id; concurrent calls for one id share a dispatch. */
   private readonly inFlight = new Map<
     string,
     Promise<CatalogMaterializationOutcome>
@@ -149,7 +137,6 @@ export class CoreCatalogMaterializations {
       operations: OperationServicePort;
       localWorker: LocalWorkerExecution;
       resolver: CatalogMaterializationResolver;
-      /** Stages the MCP secret grant each dispatched attempt redeems (CAN-4125). */
       secrets: ExecutionSecretStager;
     },
   ) {
@@ -164,11 +151,6 @@ export class CoreCatalogMaterializations {
     });
   }
 
-  /**
-   * Materializes a chat's selection on the in-process worker. The worker owns
-   * every materialization: each call that joins no attempt in flight
-   * dispatches, and the worker answers an id it holds unchanged.
-   */
   async materialize(request: {
     scope: { workspaceId: string; worktreeId: string; chatId: string };
     origin: OperationOrigin;
@@ -199,7 +181,6 @@ export class CoreCatalogMaterializations {
     }
   }
 
-  /** Releases a materialization on the worker once no session uses it. */
   async release(request: {
     materializationId: string;
     origin: OperationOrigin;
@@ -207,8 +188,6 @@ export class CoreCatalogMaterializations {
   }): Promise<{ released: boolean }> {
     const { operations, localWorker } = this.options;
     const { materializationId } = request;
-    // A call after this release dispatches again instead of joining an
-    // attempt whose reply may arrive after the bundle is gone.
     this.inFlight.delete(materializationId);
     const { operation: parent } = await operations.admit({
       kind: CORE_CATALOG_MATERIALIZATION_RELEASE_KIND,
@@ -260,13 +239,9 @@ export class CoreCatalogMaterializations {
     const { resolution, materializationId } = request;
     const bindings = catalogMaterializationSecretBindings(resolution.items);
     if (bindings.length === 0) return this.dispatchAttempt(request, bindings);
-    // One grant per materialization id at a time: an attempt a release
-    // detached keeps its grant until it settles, so a later attempt waits.
     const previous = this.granted.get(materializationId);
     const run = (async (): Promise<CatalogMaterializationOutcome> => {
       await previous?.catch(() => undefined);
-      // Staged before admission so a refusal admits nothing; revoked once the
-      // attempt ends, whether or not the worker redeemed it.
       const grant = this.options.secrets.stage(
         { operation: WORKER_CATALOG_MATERIALIZE, key: materializationId },
         bindings,

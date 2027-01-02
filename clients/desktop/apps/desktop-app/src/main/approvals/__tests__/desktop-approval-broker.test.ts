@@ -1,26 +1,28 @@
-import type * as ApprovalPendingRouteModule from '../../canopy-runtime/daemon-approval-pending-route';
-import type * as ApprovalPendingHealthModule from '../../canopy-runtime/electron-daemon-health';
-import type * as ApprovalPendingPlatformModule from '@canopy/core-platform';
-import type { CoreApprovalPendingEventItem } from '@canopy/protocol/canopy-core';
-import type * as InMemoryApprovalDaemonModule from '../../__tests__/helpers/in-memory-approval-daemon';
+import { standIn } from '@canopy/core-runtime/platform/testing';
 import { EventEmitter } from 'node:events';
-import type { WebContents } from 'electron';
+import type * as PlatformModule from '@canopy/core-platform';
+import type { ApprovalRevalidation } from '@canopy/core-runtime/node/agent/approvals';
 import type {
   ApprovalPromptDecision,
   ApprovalRequestEvent,
 } from '@canopy/desktop-shared/types';
-import type { ApprovalRevalidation } from '@canopy/core-runtime/node/agent/approvals';
 import { CORE_APPROVAL_PENDING_INSTRUCTION_DEFINITIONS } from '@canopy/protocol/canopy-core';
+import type { WebContents } from 'electron';
+import type * as InMemoryApprovalDaemonModule from '../../__tests__/helpers/in-memory-approval-daemon';
 import {
   APPROVAL_DAEMON_ACTIVE_REQUESTS,
   sharedApprovalDaemon,
 } from '../../__tests__/helpers/in-memory-approval-daemon';
+import type * as RouteModule from '../../canopy-runtime/daemon-approval-pending-route';
+import type * as HealthModule from '../../canopy-runtime/electron-daemon-health';
 import {
   resetDesktopChatWaitsForTest,
   setDesktopChatWaitPresence,
 } from '../../chat-waits/desktop-chat-waits';
+import { registerWindowFilePathSuite } from '../../canopy-runtime/__tests__/window-file-path-suite';
 import { hostRendererInView } from '../../lib/renderer-surface';
 import { createPendingRequest } from '../../mcp/pending-requests';
+import { isApprovalPromptDecision } from '../approval-decision-validation';
 import {
   cancelApproval,
   dismissApproval,
@@ -36,7 +38,6 @@ import {
   subscribePendingApprovalChanges,
   syncApprovalPolicyToDaemon,
 } from '../pending-approvals';
-import { isApprovalPromptDecision } from '../approval-decision-validation';
 import {
   ApprovalRequestEndedError,
   requestApprovalDecision,
@@ -45,23 +46,21 @@ import {
   advanceApprovalAuthorityRevision,
   getApprovalAuthorityRevision,
 } from '../rule-revisions';
+import { registerApprovalReceiptSaveSuite } from './approval-receipt-save-suite';
+import { describeDaemonRequestCards } from './daemon-request-cards-suite';
+import { describeDaemonTurnRequests } from './daemon-turn-requests-suite';
 
 const mockAppEvents = new EventEmitter();
-
 jest.mock('electron', (): unknown => ({
   app: {
-    on: (event: string, listener: () => void): void => {
-      mockAppEvents.on(event, listener);
-    },
-    removeListener: (event: string, listener: () => void): void => {
-      mockAppEvents.removeListener(event, listener);
-    },
+    on: (event: string, listener: () => void) =>
+      mockAppEvents.on(event, listener),
+    removeListener: (event: string, listener: () => void) =>
+      mockAppEvents.removeListener(event, listener),
   },
   BrowserWindow: {},
 }));
-
 const mockAttention = { mark: jest.fn(), clear: jest.fn() };
-
 jest.mock('../../observability/ingest', (): unknown => ({
   getExecutionObservabilityIngest: () => ({
     pauseChatTurn: jest.fn(),
@@ -69,24 +68,32 @@ jest.mock('../../observability/ingest', (): unknown => ({
     recordSessionDiagnostic: jest.fn(),
   }),
 }));
-
 jest.mock('../../services/attention-tracker', (): unknown => ({
   getAttentionTracker: () => mockAttention,
 }));
-
 jest.mock('../../lib/main-process-logging', (): unknown => ({
   logMainProcessWarn: jest.fn(),
 }));
-
-// The production core-daemon approval module behind main's route, in-process:
-// only the transport is replaced (CAN-9909).
+jest.mock('../../services/chat-state-service', (): unknown => ({
+  getChatStateService: (): object => ({
+    updateCompatibilityTab: (
+      _scope: unknown,
+      _chatId: string,
+      _update: unknown,
+      mutationId: string,
+    ): Promise<unknown> =>
+      mutationId.startsWith('approval-turn-timer')
+        ? Promise.resolve({ updated: false })
+        : Promise.reject(new Error('the service owns the chat')),
+  }),
+}));
 jest.mock(
   '../../canopy-runtime/daemon-approval-pending-route',
   (): unknown =>
     jest
-      .requireActual<
-        typeof InMemoryApprovalDaemonModule
-      >('../../__tests__/helpers/in-memory-approval-daemon')
+      .requireActual<typeof InMemoryApprovalDaemonModule>(
+        '../../__tests__/helpers/in-memory-approval-daemon',
+      )
       .sharedApprovalDaemon().route,
 );
 
@@ -96,16 +103,20 @@ const IDENTITY = {
   worktreeId: 'worktree-1',
   chatId: 'chat-1',
 };
-const EVENT: Omit<ApprovalRequestEvent, 'requestId' | 'policyRevision'> = {
-  ...IDENTITY,
-  provider: 'claude',
-  title: 'Run ls',
-  details: { kind: 'tool', toolName: 'Bash' },
-};
 const ALLOW: ApprovalPromptDecision = { behavior: 'allow', scope: 'once' };
 const DENY: ApprovalPromptDecision = { behavior: 'deny', scope: 'once' };
+const OPEN = 'core.approval.pending.open';
+const openParams = CORE_APPROVAL_PENDING_INSTRUCTION_DEFINITIONS[OPEN].params;
 
-interface FakeWindow {
+type AskOptions = Parameters<typeof requestApprovalDecision>[0];
+type Responder = Parameters<typeof resolveApproval>[2];
+
+async function flush(): Promise<void> {
+  for (let i = 0; i < 10; i += 1)
+    await new Promise<void>((resolve) => setImmediate(resolve));
+}
+
+function fakeWindow(id: number): {
   isDestroyed(): boolean;
   destroy(): void;
   webContents: {
@@ -117,1141 +128,177 @@ interface FakeWindow {
     once(event: 'destroyed', listener: () => void): void;
     removeListener(event: 'destroyed', listener: () => void): void;
   };
-}
-
-let nextWindowId = 1;
-
-function fakeWindow(): FakeWindow {
+} {
   const events = new EventEmitter();
   let destroyed = false;
-  const window: FakeWindow = {
-    isDestroyed: () => destroyed,
+  const isDestroyed = (): boolean => destroyed;
+  return {
+    isDestroyed,
     destroy: () => {
       destroyed = true;
       events.emit('destroyed');
     },
     webContents: {
-      id: nextWindowId++,
-      isDestroyed: () => destroyed,
+      id,
+      isDestroyed,
       isCrashed: () => false,
       send: jest.fn<void, [string, ...unknown[]]>(),
-      mainFrame: { detached: false, isDestroyed: () => destroyed },
-      once: (event, listener) => {
-        events.once(event, listener);
-      },
-      removeListener: (event, listener) => {
-        events.removeListener(event, listener);
-      },
+      mainFrame: { detached: false, isDestroyed },
+      once: (event, listener) => void events.once(event, listener),
+      removeListener: (event, listener) =>
+        void events.removeListener(event, listener),
     },
   };
-  return window;
 }
+type FakeWindow = ReturnType<typeof fakeWindow>;
+const at = (to: FakeWindow): { id: string; owners: object[] } => ({
+  id: `webcontents:${to.webContents.id}`,
+  owners: [to.webContents],
+});
 
-function sent(window: FakeWindow, channel: string): unknown[] {
-  return window.webContents.send.mock.calls
+function sent(to: FakeWindow, channel: string): unknown[] {
+  return to.webContents.send.mock.calls
     .filter(([name]) => name === channel)
-    .map(([, payload]): unknown => payload);
+    .map(([, payload]) => payload);
 }
-
-function requestsTo(window: FakeWindow): ApprovalRequestEvent[] {
-  return sent(window, 'approval:request').filter(
+const closedCards = (to: FakeWindow): unknown[] =>
+  sent(to, 'approval:cancelled');
+const cardsIn = (to: FakeWindow): ApprovalRequestEvent[] =>
+  sent(to, 'approval:request').filter(
     (payload): payload is ApprovalRequestEvent =>
       typeof payload === 'object' && payload !== null && 'requestId' in payload,
   );
+function cardIn(to: FakeWindow): ApprovalRequestEvent {
+  const card = cardsIn(to).at(-1);
+  if (!card) throw new Error('no card');
+  return card;
 }
 
-function responder(
-  window: FakeWindow,
-  extra: object[] = [],
-): {
-  id: string;
-  owners: object[];
-} {
-  return {
-    id: `webcontents:${window.webContents.id}`,
-    owners: [...extra, window.webContents],
-  };
-}
-
-// Daemon calls, stream frames and main's revise all settle across several
-// promise turns; let every pending one run.
-async function flush(): Promise<void> {
-  for (let i = 0; i < 10; i += 1) {
-    await new Promise<void>((resolve) => setImmediate(resolve));
-  }
-}
-
-let mainWindow: FakeWindow | null;
-
-function open(
-  getWindow: () => FakeWindow | null,
-  options: {
-    revalidate?: () => Promise<ApprovalRevalidation>;
-    timeoutMs?: number;
-    localWindowOnly?: boolean;
-  } = {},
-): Promise<Awaited<ReturnType<typeof requestApprovalDecision>>> {
-  return requestApprovalDecision({
-    sessionKey: SESSION,
-    event: EVENT,
-    getWindow,
-    localWindowOnly: options.localWindowOnly,
-    revalidate:
-      options.revalidate ??
-      ((): Promise<ApprovalRevalidation> => Promise.resolve('prompt')),
-    ...(options.timeoutMs !== undefined
-      ? { timeoutMs: options.timeoutMs }
-      : {}),
-  });
-}
-
-describe('desktop approvals through the core-daemon broker', () => {
+describe('asking a person to approve', () => {
   const daemon = sharedApprovalDaemon();
+  const route = daemon.route as {
+    selectApprovalPendingHost: () => Promise<unknown>;
+    listApprovalsPendingInDaemon: (params: object) => Promise<{
+      pending: { requestId: string }[];
+    }>;
+  };
+  const chooseDaemon = route.selectApprovalPendingHost;
+  let window: FakeWindow;
+  let mainWindow: FakeWindow | null;
+
+  const mirrored = (
+    to: FakeWindow,
+  ): Responder & { owners: object[]; remote: true } => ({
+    id: 'webcontents:bridge',
+    owners: [{}, to.webContents],
+    remote: true,
+  });
+  const ask = (
+    options: Partial<Omit<AskOptions, 'event'>> = {},
+    event: Partial<AskOptions['event']> = {},
+  ): ReturnType<typeof requestApprovalDecision> => {
+    const decision = requestApprovalDecision({
+      sessionKey: SESSION,
+      event: {
+        ...IDENTITY,
+        provider: 'claude',
+        title: 'Run ls',
+        details: { kind: 'tool', toolName: 'Bash' },
+        ...event,
+      },
+      getWindow: () => window,
+      revalidate: () => Promise.resolve('prompt'),
+      ...options,
+    });
+    void decision.catch((error: unknown): void => {
+      expect(error).toBeInstanceOf(ApprovalRequestEndedError);
+    });
+    return decision;
+  };
+  const answer = (
+    card: ApprovalRequestEvent,
+    by: Responder = at(window),
+    decision = ALLOW,
+  ): Promise<boolean> =>
+    resolveApproval(
+      card.requestId,
+      decision,
+      by,
+      IDENTITY,
+      card.policyRevision,
+    );
+  const dismiss = (
+    card: ApprovalRequestEvent,
+    by = at(window),
+  ): Promise<boolean> => dismissApproval(card.requestId, by, IDENTITY);
+  const calls = (operation: string): unknown[] =>
+    daemon.calls
+      .filter(({ op }) => op === operation)
+      .map((call) => call.params);
+  const waitingInDaemon = async (): Promise<string[]> =>
+    (
+      await route.listApprovalsPendingInDaemon({ ...IDENTITY, chatId: null })
+    ).pending.map(({ requestId }) => requestId);
 
   beforeEach(() => {
-    mainWindow = fakeWindow();
+    window = fakeWindow(1);
+    mainWindow = window;
     mockAttention.mark.mockClear();
-    mockAttention.clear.mockClear();
     resetDesktopChatWaitsForTest();
     setDesktopChatWaitPresence({
       getMainWindow: () => mainWindow,
       remoteControllerAttached: () => false,
     });
   });
-
   afterEach(async () => {
+    route.selectApprovalPendingHost = chooseDaemon;
     resetPendingApprovalsForTests();
     daemon.disconnect();
     daemon.calls.length = 0;
     setDesktopChatWaitPresence(null);
-    mockAppEvents.removeAllListeners();
     jest.useRealTimers();
     await flush();
   });
 
-  // queueMicrotask projects the scoped wait only after registration.
-  it('projects broker approval changes into Tasks chat summaries', async () => {
-    const statuses: boolean[] = [];
+  it('marks the chat as waiting until the turn ends, then closes the card and denies', async () => {
+    const waiting: boolean[] = [];
     const unsubscribe = subscribePendingApprovalChanges((identity) => {
       expect(identity).toEqual(IDENTITY);
-      statuses.push(hasPendingApprovalForChat(identity));
+      waiting.push(hasPendingApprovalForChat(identity));
     });
-    const decision = open(() => mainWindow);
+    const decision = ask();
+    const question = jest.fn();
+    createPendingRequest('q-open', SESSION, { scope: IDENTITY }).then(
+      question,
+      question,
+    );
     await flush();
-    expect(hasPendingApprovalForChat(IDENTITY)).toBe(true);
     expect(hasPendingApprovalForChat({ ...IDENTITY, chatId: 'other' })).toBe(
       false,
     );
-    expect(statuses).toEqual([true]);
-    rejectAllApprovalsForSession(SESSION);
-    await expect(decision).rejects.toThrow();
-    await flush();
-    expect(statuses).toEqual([true, false]);
-    unsubscribe();
-    const next = open(() => mainWindow);
-    await flush();
-    rejectAllApprovalsForSession(SESSION);
-    await expect(next).rejects.toThrow();
-    expect(statuses).toEqual([true, false]);
-  });
-
-  it('opens with exactly the strict open params; the abort signal stays a call option', async () => {
-    const decision = open(() => mainWindow);
-    await flush();
-    const openCall = daemon.calls.find(
-      ({ op }) => op === 'core.approval.pending.open',
-    );
-    expect(openCall).toBeDefined();
-    const schema =
-      CORE_APPROVAL_PENDING_INSTRUCTION_DEFINITIONS[
-        'core.approval.pending.open'
-      ].params;
-    expect(schema.safeParse(openCall?.params).success).toBe(true);
-    expect(Object.keys(openCall?.params ?? {}).sort()).toEqual([
-      'delivery',
-      'presentation',
-      'requestId',
-      'sessionKey',
-      'timeoutMs',
-    ]);
-    // Main holds no call per waiting request: the settlement comes on the
-    // worktree's shared events subscription.
-    expect(openCall?.params).toMatchObject({ delivery: 'events' });
-    // An extra top-level field is refused by the same schema.
-    expect(
-      schema.safeParse({ ...(openCall?.params ?? {}), signal: {} }).success,
-    ).toBe(false);
-    rejectAllApprovalsForSession(SESSION);
-    await expect(decision).rejects.toThrow(ApprovalRequestEndedError);
-  });
-
-  it('a request delivered to one window is recovered and answered from the window that replaced it', async () => {
-    const windowA = mainWindow;
-    if (!windowA) throw new Error('no window');
-    let current: FakeWindow | null = windowA;
-    const decision = open(() => current);
-    await flush();
-    const [delivered] = requestsTo(windowA);
-    expect(typeof delivered?.policyRevision).toBe('number');
-
-    windowA.destroy();
-    current = null;
-    await flush();
-    expect(hasPendingApprovalForSession(SESSION)).toBe(true);
-
-    const windowB = fakeWindow();
-    current = windowB;
-    mainWindow = windowB;
-    // The replacement window's renderer hydrates its open cards on load.
-    const [recovered] = pendingApprovalRequests(responder(windowB).owners);
-    expect(recovered?.requestId).toBe(delivered?.requestId);
-    expect(pendingApprovalRequests(responder(windowA).owners)).toEqual([]);
-    await expect(
-      resolveApproval(
-        delivered?.requestId ?? '',
-        ALLOW,
-        responder(windowB),
-        IDENTITY,
-        recovered?.policyRevision,
-      ),
-    ).resolves.toBe(true);
-    await expect(decision).resolves.toMatchObject({
-      kind: 'decision',
-      by: 'client',
-    });
-    expect(sent(windowB, 'approval:cancelled')).toEqual([
-      { requestId: delivered?.requestId },
-    ]);
-  });
-
-  it('the renderer an App Advisor window hosts answers and recovers its cards', async () => {
-    const window = mainWindow;
-    if (!window) throw new Error('no window');
-    const hostedView = fakeWindow().webContents;
-    const unhost = hostRendererInView(
-      window.webContents as unknown as WebContents,
-      () => hostedView as unknown as WebContents,
-    );
-    try {
-      const decision = open(() => window);
-      await flush();
-      const [card] = pendingApprovalRequests([hostedView]);
-      expect(card).toBeDefined();
-      expect(pendingApprovalRequests([window.webContents])).toEqual([]);
-      await expect(
-        resolveApproval(
-          card?.requestId ?? '',
-          ALLOW,
-          { id: `webcontents:${hostedView.id}`, owners: [hostedView] },
-          IDENTITY,
-          card?.policyRevision,
-        ),
-      ).resolves.toBe(true);
-      await expect(decision).resolves.toMatchObject({ kind: 'decision' });
-    } finally {
-      unhost();
-    }
-  });
-
-  it('with no eligible client a new approval and a new question both fail at once', async () => {
-    const window = mainWindow;
-    mainWindow = null;
-
-    await expect(open(() => window)).rejects.toThrow(
-      new ApprovalRequestEndedError('approval_no_client'),
-    );
-    expect(window?.webContents.send).not.toHaveBeenCalled();
-    expect(mockAttention.mark).not.toHaveBeenCalled();
-
-    await expect(
-      createPendingRequest('q1', SESSION, { scope: IDENTITY }),
-    ).rejects.toThrow('ask_user_no_client');
-  });
-
-  it('an approval whose own window is absent is denied at once while another client is present', async () => {
-    let settled = false;
-    const decision = open(() => null);
-    decision.then(
-      () => {
-        settled = true;
-      },
-      () => {
-        settled = true;
-      },
-    );
-    await flush();
-
-    expect(settled).toBe(true);
-    await expect(decision).rejects.toThrow(
-      new ApprovalRequestEndedError('approval_no_client'),
-    );
-    expect(hasPendingApprovalForSession(SESSION)).toBe(false);
-    expect(mockAttention.mark).not.toHaveBeenCalled();
-    expect(daemon.calls.map(({ op }) => op)).not.toContain(
-      'core.approval.pending.open',
-    );
-  });
-
-  it('an allow for a card the window never received is refused', async () => {
-    const window = mainWindow;
-    if (!window) throw new Error('no window');
-    window.webContents.mainFrame.detached = true;
-    const decision = open(() => window);
-    await flush();
-    expect(requestsTo(window)).toEqual([]);
-    const [view] = pendingApprovalRequests(responder(window).owners);
-    if (!view) throw new Error('no pending request');
-
-    await expect(
-      resolveApproval(
-        view.requestId,
-        ALLOW,
-        responder(window),
-        IDENTITY,
-        view.policyRevision,
-      ),
-    ).resolves.toBe(false);
-
-    window.webContents.mainFrame.detached = false;
-    await expect(
-      resolveApproval(
-        view.requestId,
-        ALLOW,
-        responder(window),
-        IDENTITY,
-        view.policyRevision,
-      ),
-    ).resolves.toBe(false);
-    expect(requestsTo(window)).toHaveLength(1);
-    await expect(
-      resolveApproval(
-        view.requestId,
-        ALLOW,
-        responder(window),
-        IDENTITY,
-        view.policyRevision,
-      ),
-    ).resolves.toBe(true);
-    await expect(decision).resolves.toMatchObject({ kind: 'decision' });
-  });
-
-  it('an allow from an older revision is refused and the card is shown again', async () => {
-    const window = mainWindow;
-    if (!window) throw new Error('no window');
-    const decision = open(() => window);
-    await flush();
-    const [first] = requestsTo(window);
-    const firstRevision = first?.policyRevision ?? -1;
-
-    advanceApprovalAuthorityRevision();
-    await flush();
-
-    await expect(
-      resolveApproval(
-        first?.requestId ?? '',
-        ALLOW,
-        responder(window),
-        IDENTITY,
-        firstRevision,
-      ),
-    ).resolves.toBe(false);
-    const latest = requestsTo(window).at(-1);
-    expect(latest?.requestId).toBe(first?.requestId);
-    expect(latest?.policyRevision ?? -1).toBeGreaterThan(firstRevision);
-    await expect(
-      resolveApproval(
-        first?.requestId ?? '',
-        ALLOW,
-        responder(window),
-        IDENTITY,
-        latest?.policyRevision,
-      ),
-    ).resolves.toBe(true);
-    await expect(decision).resolves.toMatchObject({ kind: 'decision' });
-  });
-
-  it('a deny rule saved while a card is up settles the request denied, and a later allow is refused', async () => {
-    const window = mainWindow;
-    if (!window) throw new Error('no window');
-    let verdict: ApprovalRevalidation = 'prompt';
-    const decision = open(() => window, {
-      revalidate: () => Promise.resolve(verdict),
-    });
-    await flush();
-    const [delivered] = requestsTo(window);
-
-    verdict = 'deny';
-    advanceApprovalAuthorityRevision();
-    // Clicked before main's revise reached the daemon: the allow waits for
-    // it, then meets a cancelled request.
-    const lateAllow = resolveApproval(
-      delivered?.requestId ?? '',
-      ALLOW,
-      responder(window),
-      IDENTITY,
-      delivered?.policyRevision,
-    );
-
-    await expect(decision).resolves.toEqual({ kind: 'policy_denied' });
-    await expect(lateAllow).resolves.toBe(false);
-    expect(sent(window, 'approval:cancelled')).toEqual([
-      { requestId: delivered?.requestId },
-    ]);
-    const revise = daemon.calls.find(
-      ({ op }) => op === 'core.approval.pending.revise',
-    );
-    expect(revise?.params).toMatchObject({
-      verdicts: [{ requestId: delivered?.requestId, result: 'deny' }],
-    });
-  });
-
-  it('a deny rule saved while the daemon session is set up refuses the Allow, and the deny wins', async () => {
-    const window = mainWindow;
-    if (!window) throw new Error('no window');
-    let verdict: ApprovalRevalidation = 'prompt';
-    const decision = open(() => window, {
-      revalidate: () => Promise.resolve(verdict),
-    });
-    await flush();
-    const [card] = requestsTo(window);
-    // The rule is saved after main synced the broker, while the route still
-    // waits for its daemon session: its revise has not reached the broker.
-    daemon.beforeNextDispatch(() => {
-      verdict = 'deny';
-      advanceApprovalAuthorityRevision();
-    });
-    await expect(
-      resolveApproval(
-        card?.requestId ?? '',
-        ALLOW,
-        responder(window),
-        IDENTITY,
-        card?.policyRevision,
-      ),
-    ).resolves.toBe(false);
-    expect(
-      daemon.calls.filter(({ op }) => op === 'core.approval.pending.respond'),
-    ).toEqual([]);
-    await expect(decision).resolves.toEqual({ kind: 'policy_denied' });
-  });
-
-  it('a deny rule saved while the policy sync is in flight refuses the Allow, and the deny wins', async () => {
-    const window = mainWindow;
-    if (!window) throw new Error('no window');
-    let verdict: ApprovalRevalidation = 'prompt';
-    let ruleSaved = false;
-    const decision = open(() => window, {
-      revalidate: () => {
-        // The first policy check runs inside the sync the Allow waits for;
-        // the deny rule lands right then.
-        if (!ruleSaved) {
-          ruleSaved = true;
-          verdict = 'deny';
-          advanceApprovalAuthorityRevision();
-          return Promise.resolve('prompt');
-        }
-        return Promise.resolve(verdict);
-      },
-    });
-    await flush();
-    const [card] = requestsTo(window);
-    advanceApprovalAuthorityRevision();
-    await expect(
-      resolveApproval(
-        card?.requestId ?? '',
-        ALLOW,
-        responder(window),
-        IDENTITY,
-        card?.policyRevision,
-      ),
-    ).resolves.toBe(false);
-    expect(ruleSaved).toBe(true);
-    await expect(decision).resolves.toEqual({ kind: 'policy_denied' });
-  });
-
-  it('a deny reason over the protocol cap still settles, and main keeps the full reason', async () => {
-    const window = mainWindow;
-    if (!window) throw new Error('no window');
-    const decision = open(() => window);
-    await flush();
-    const [card] = requestsTo(window);
-    const deny: ApprovalPromptDecision = {
-      behavior: 'deny',
-      scope: 'once',
-      message: 'r'.repeat(5000),
-      stopTurn: true,
-    };
-    await expect(
-      resolveApproval(
-        card?.requestId ?? '',
-        deny,
-        responder(window),
-        IDENTITY,
-        undefined,
-      ),
-    ).resolves.toBe(true);
-    await expect(decision).resolves.toEqual({
-      kind: 'decision',
-      decision: deny,
-      by: 'client',
-    });
-  });
-
-  it('more than 64 pending approvals share one events stream, and answer and dismiss still settle', async () => {
-    const window = mainWindow;
-    if (!window) throw new Error('no window');
-    const count = 80;
-    const decisions = Array.from({ length: count }, (_, index) =>
-      requestApprovalDecision({
-        sessionKey: SESSION,
-        event: { ...EVENT, chatId: `chat-${index}` },
-        getWindow: () => window,
-        revalidate: () => Promise.resolve('prompt'),
-      }),
-    );
-    for (const decision of decisions) decision.catch(() => undefined);
-    await flush();
-    const cards = requestsTo(window);
-    expect(new Set(cards.map(({ requestId }) => requestId)).size).toBe(count);
-    // One subscription for the worktree; no call is held per waiting request
-    // (the in-memory connection admits APPROVAL_DAEMON_ACTIVE_REQUESTS).
-    expect(
-      daemon.calls.filter(({ op }) => op === 'core.approval.pending.events'),
-    ).toHaveLength(1);
-    expect(count * 2).toBeGreaterThan(APPROVAL_DAEMON_ACTIVE_REQUESTS);
-
-    const [first, second] = cards;
-    if (!first || !second) throw new Error('missing cards');
-    await expect(
-      resolveApproval(
-        first.requestId,
-        ALLOW,
-        responder(window),
-        { ...IDENTITY, chatId: first.chatId },
-        first.policyRevision,
-      ),
-    ).resolves.toBe(true);
-    await expect(
-      dismissApproval(second.requestId, responder(window), {
-        ...IDENTITY,
-        chatId: second.chatId,
-      }),
-    ).resolves.toBe(true);
-    const settledFirst = decisions[cards.indexOf(first)];
-    const settledSecond = decisions[cards.indexOf(second)];
-    await expect(settledFirst).resolves.toMatchObject({
-      kind: 'decision',
-      decision: ALLOW,
-    });
-    await expect(settledSecond).resolves.toMatchObject({
-      kind: 'decision',
-      decision: DENY,
-    });
-    rejectAllApprovalsForSession(SESSION);
-    await flush();
-    expect(hasPendingApprovalForSession(SESSION)).toBe(false);
-  });
-
-  it('Always allow Bot changes (CAN-9953) is taken only at this computer, only on a card that offers it, and never reaches the daemon', async () => {
-    const window = mainWindow;
-    if (!window) throw new Error('no window');
-    const always = { ...ALLOW, botAlwaysAllow: true as const };
-    const bridge = {
-      id: 'webcontents:bridge',
-      owners: [{}, window.webContents],
-      remote: true,
-    };
-    const plain = open(() => window);
-    const offered = requestApprovalDecision({
-      sessionKey: SESSION,
-      event: { ...EVENT, offersBotAlwaysAllow: true },
-      getWindow: () => window,
-      revalidate: () => Promise.resolve('prompt'),
-    });
-    await flush();
-    const [plainCard, offeredCard] = requestsTo(window);
-    const answer = (
-      card: ApprovalRequestEvent | undefined,
-      by: typeof bridge | ReturnType<typeof responder>,
-    ): Promise<boolean> =>
-      resolveApproval(
-        card?.requestId ?? '',
-        always,
-        by,
-        IDENTITY,
-        card?.policyRevision,
-      );
-    expect(offeredCard?.offersBotAlwaysAllow).toBe(true);
-    await expect(answer(plainCard, responder(window))).resolves.toBe(false);
-    await expect(answer(offeredCard, bridge)).resolves.toBe(false);
-    await expect(answer(offeredCard, responder(window))).resolves.toBe(true);
-    await expect(offered).resolves.toMatchObject({
-      by: 'client',
-      decision: always,
-    });
-    expect(JSON.stringify(daemon.calls)).not.toContain('lwaysAllow');
-    // No tool rule can come with it, and a Deny can't carry it.
-    expect(isApprovalPromptDecision(always)).toBe(true);
-    for (const forged of [
-      { behavior: 'deny', scope: 'once', botAlwaysAllow: true },
-      {
-        behavior: 'allow',
-        scope: 'global',
-        target: { kind: 'tool', toolName: 'x' },
-        botAlwaysAllow: true,
-      },
-    ])
-      expect(isApprovalPromptDecision(forged)).toBe(false);
-    await expect(
-      dismissApproval(plainCard?.requestId ?? '', responder(window), IDENTITY),
-    ).resolves.toBe(true);
-    await plain;
-  });
-
-  it('a description over the protocol cap still shows its full card', async () => {
-    const window = mainWindow;
-    if (!window) throw new Error('no window');
-    const description = 'x'.repeat(10_000);
-    const decision = requestApprovalDecision({
-      sessionKey: SESSION,
-      event: { ...EVENT, description },
-      getWindow: () => window,
-      revalidate: () => Promise.resolve('prompt'),
-    });
-    await flush();
-    const [card] = requestsTo(window);
-    expect(card?.description).toBe(description);
-    const openCall = daemon.calls.find(
-      ({ op }) => op === 'core.approval.pending.open',
-    );
-    const sent = JSON.stringify(openCall?.params ?? {});
-    expect(sent.length).toBeLessThan(description.length);
-    await expect(
-      dismissApproval(card?.requestId ?? '', responder(window), IDENTITY),
-    ).resolves.toBe(true);
-    await expect(decision).resolves.toMatchObject({ kind: 'decision' });
-  });
-
-  it('a policy check that fails while a card is up ends the request as revalidation_failed', async () => {
-    const window = mainWindow;
-    if (!window) throw new Error('no window');
-    let fail = false;
-    const decision = open(() => window, {
-      revalidate: () =>
-        fail
-          ? Promise.reject(new Error('rules unreadable'))
-          : Promise.resolve('prompt'),
-    });
-    await flush();
-    fail = true;
-    advanceApprovalAuthorityRevision();
-    await expect(decision).resolves.toEqual({ kind: 'revalidation_failed' });
-  });
-
-  it('an answer to a request this process never opened changes nothing', async () => {
-    const window = mainWindow;
-    if (!window) throw new Error('no window');
-    await expect(
-      resolveApproval('unknown', ALLOW, responder(window), IDENTITY, 0),
-    ).resolves.toBe(false);
-
-    const decision = open(() => window);
-    await flush();
-    const [delivered] = requestsTo(window);
-    daemon.disconnect();
-    await expect(decision).rejects.toThrow(ApprovalRequestEndedError);
-
-    await expect(
-      resolveApproval(
-        delivered?.requestId ?? '',
-        ALLOW,
-        responder(window),
-        IDENTITY,
-        delivered?.policyRevision,
-      ),
-    ).resolves.toBe(false);
-    expect(pendingApprovalRequests(responder(window).owners)).toEqual([]);
-  });
-
-  it('cancellation fans out to the window and settles the check denied', async () => {
-    const window = mainWindow;
-    if (!window) throw new Error('no window');
-    const decision = open(() => window);
-    const question = createPendingRequest('q-open', SESSION, {
-      scope: IDENTITY,
-    });
-    await flush();
-    const [delivered] = requestsTo(window);
-
+    const { requestId } = cardIn(window);
     rejectAllApprovalsForSession(SESSION, 'turn_cancelled');
-
     await expect(decision).rejects.toThrow(
       new ApprovalRequestEndedError('turn_cancelled'),
     );
     await flush();
-    expect(sent(window, 'approval:cancelled')).toEqual([
-      { requestId: delivered?.requestId },
-    ]);
+    expect(waiting).toEqual([true, false]);
+    expect(closedCards(window)).toEqual([{ requestId }]);
     expect(hasPendingApprovalForSession(SESSION)).toBe(false);
-    let questionSettled = false;
-    void question.then(
-      () => {
-        questionSettled = true;
-      },
-      () => {
-        questionSettled = true;
-      },
-    );
+    expect(question).not.toHaveBeenCalled();
+    unsubscribe();
+    void ask();
     await flush();
-    expect(questionSettled).toBe(false);
+    expect(waiting).toEqual([true, false]);
   });
 
-  it('a mirrored Remote Control sender lists and answers, App Advisor windows stay local', async () => {
-    const main = mainWindow;
-    if (!main) throw new Error('no window');
-    const advisor = fakeWindow();
-    const bridgeSender = {};
-    const owners = {
-      id: 'webcontents:bridge',
-      owners: [bridgeSender, main.webContents],
-      remote: true,
-    };
-
-    const mainDecision = open(() => main);
-    const advisorDecision = open(() => advisor);
-    await flush();
-    const [mainCard] = requestsTo(main);
-    const [advisorCard] = requestsTo(advisor);
-
-    // A paired device that connects while the card is up hydrates it.
-    expect(
-      pendingApprovalRequests(owners.owners).map(({ requestId }) => requestId),
-    ).toEqual([mainCard?.requestId]);
-    await expect(
-      resolveApproval(
-        mainCard?.requestId ?? '',
-        ALLOW,
-        owners,
-        IDENTITY,
-        mainCard?.policyRevision,
-      ),
-    ).resolves.toBe(true);
-    await expect(
-      resolveApproval(
-        advisorCard?.requestId ?? '',
-        ALLOW,
-        owners,
-        IDENTITY,
-        advisorCard?.policyRevision,
-      ),
-    ).resolves.toBe(false);
-    await expect(mainDecision).resolves.toMatchObject({ kind: 'decision' });
-    rejectAllApprovalsForSession(SESSION);
-    await expect(advisorDecision).rejects.toThrow(ApprovalRequestEndedError);
-  });
-
-  it('a remote answer is not forwarded once its pairing ends during the await', async () => {
-    const main = mainWindow;
-    if (!main) throw new Error('no window');
-    const decision = open(() => main);
-    await flush();
-    const [card] = requestsTo(main);
-    let paired = true;
-    // A policy change in flight makes the allow wait for main's revise.
-    advanceApprovalAuthorityRevision();
-    const answer = resolveApproval(
-      card?.requestId ?? '',
-      ALLOW,
-      {
-        id: 'webcontents:bridge',
-        owners: [{}, main.webContents],
-        remote: true,
-        stillAuthorized: () => paired,
-      },
-      IDENTITY,
-      card?.policyRevision,
-    );
-    paired = false;
-    await expect(answer).resolves.toBe(false);
-    expect(
-      daemon.calls.filter(({ op }) => op === 'core.approval.pending.respond'),
-    ).toEqual([]);
-    expect(hasPendingApprovalForSession(SESSION)).toBe(true);
-    rejectAllApprovalsForSession(SESSION);
-    await expect(decision).rejects.toThrow(ApprovalRequestEndedError);
-  });
-
-  it('local-only requests reject mirrored answers without settling', async () => {
-    const window = mainWindow;
-    if (!window) throw new Error('no window');
-    const decision = open(() => window, { localWindowOnly: true });
-    await flush();
-    const [card] = requestsTo(window);
-    const respond = (id: string, owners: object[]): Promise<boolean> =>
-      resolveApproval(
-        card?.requestId ?? '',
-        ALLOW,
-        { id, owners },
-        IDENTITY,
-        card?.policyRevision,
-      );
-
-    await expect(respond('bridge', [{}, window.webContents])).resolves.toBe(
-      false,
-    );
-    expect(pendingApprovalRequests([{}, window.webContents])).toEqual([]);
-    await expect(respond('local', [window.webContents])).resolves.toBe(true);
-    await expect(decision).resolves.toMatchObject({
-      kind: 'decision',
-      by: 'client',
-    });
-  });
-
-  it('a dismiss denies at any revision', async () => {
-    const window = mainWindow;
-    if (!window) throw new Error('no window');
-    const decision = open(() => window);
-    await flush();
-
-    const [delivered] = requestsTo(window);
-    await expect(
-      dismissApproval(delivered?.requestId ?? '', responder(window), IDENTITY),
-    ).resolves.toBe(true);
-    await expect(decision).resolves.toEqual({
-      kind: 'decision',
-      decision: DENY,
-      by: 'client',
-    });
-  });
-
-  it('a remote controller cannot dismiss a non-chat approval', async () => {
-    const window = mainWindow;
-    if (!window) throw new Error('no window');
-    const decision = requestApprovalDecision({
-      sessionKey: SESSION,
-      event: { ...EVENT, surface: 'non-chat' },
-      getWindow: () => window,
-      revalidate: () => Promise.resolve('prompt'),
-    });
-    await flush();
-    const [card] = requestsTo(window);
-    await expect(
-      dismissApproval(
-        card?.requestId ?? '',
-        { id: 'bridge', owners: [{}, window.webContents], remote: true },
-        IDENTITY,
-      ),
-    ).resolves.toBe(false);
-    expect(hasPendingApprovalForSession(SESSION)).toBe(true);
-    await expect(
-      dismissApproval(card?.requestId ?? '', responder(window), IDENTITY),
-    ).resolves.toBe(true);
-    await expect(decision).resolves.toMatchObject({ kind: 'decision' });
-  });
-
-  it('a session allow keeps its desktop file-write rule target', async () => {
-    const window = mainWindow;
-    if (!window) throw new Error('no window');
-    const target = { kind: 'file-write' as const, path: 'src/**' };
-    const decision = requestApprovalDecision({
-      sessionKey: SESSION,
-      event: {
-        ...EVENT,
-        details: { kind: 'file-write', path: 'src/a.ts' },
-        suggestedTarget: target,
-      },
-      getWindow: () => window,
-      revalidate: () => Promise.resolve('prompt'),
-    });
-    await flush();
-    const [card] = requestsTo(window);
-    expect(card?.suggestedTarget).toEqual(target);
-    const allow: ApprovalPromptDecision = {
-      behavior: 'allow',
-      scope: 'session',
-      target,
-    };
-    await expect(
-      resolveApproval(
-        card?.requestId ?? '',
-        allow,
-        responder(window),
-        IDENTITY,
-        card?.policyRevision,
-      ),
-    ).resolves.toBe(true);
-    await expect(decision).resolves.toEqual({
-      kind: 'decision',
-      decision: allow,
-      by: 'client',
-    });
-  });
-
-  it('a secret is accepted only from the owning local window, at the card revision', async () => {
-    const window = mainWindow;
-    if (!window) throw new Error('no window');
-    const other = fakeWindow();
-    const consumed: string[] = [];
-    const bindingId = '6f1d8f62-1c3e-4c8c-9a59-0b4d6b0f1a11';
-    const decision = requestApprovalDecision({
-      sessionKey: SESSION,
-      event: {
-        ...EVENT,
-        secretInput: { kind: 'secret-input', bindingId, label: 'API key' },
-      },
-      getWindow: () => window,
-      revalidate: () => Promise.resolve('prompt'),
-      onRegistered: (id) => {
-        registerApprovalSecretConsumer(id, (secret) => consumed.push(secret));
-      },
-    });
-    await flush();
-    const [card] = requestsTo(window);
-    const submit = (
-      owners: object[],
-      policyRevision: number | undefined,
-      remote = false,
-    ): Promise<boolean> =>
-      resolveApprovalSecretInput(
-        {
-          ...IDENTITY,
-          requestId: card?.requestId ?? '',
-          bindingId,
-          secret: 'sk-test',
-          policyRevision,
-        },
-        { id: 'sender', owners, remote },
-      );
-
-    await expect(
-      submit([other.webContents], card?.policyRevision),
-    ).resolves.toBe(false);
-    await expect(
-      submit([{}, window.webContents], card?.policyRevision, true),
-    ).resolves.toBe(false);
-    await expect(
-      resolveApproval(
-        card?.requestId ?? '',
-        ALLOW,
-        responder(window),
-        IDENTITY,
-        card?.policyRevision,
-      ),
-    ).resolves.toBe(false);
-
-    advanceApprovalAuthorityRevision();
-    await flush();
-    await expect(
-      submit([window.webContents], card?.policyRevision),
-    ).resolves.toBe(false);
-    expect(consumed).toEqual([]);
-    const latest = requestsTo(window).at(-1);
-    await expect(
-      submit([window.webContents], latest?.policyRevision),
-    ).resolves.toBe(true);
-    await expect(decision).resolves.toMatchObject({
-      kind: 'decision',
-      decision: { behavior: 'allow' },
-    });
-    expect(consumed).toEqual(['sk-test']);
-  });
-
-  it('a mode-widening release is refused once a newer authority revision reached the daemon', async () => {
-    const window = mainWindow;
-    if (!window) throw new Error('no window');
-    const decision = open(() => window);
-    await flush();
-    const [card] = requestsTo(window);
-    const decidedUnder = getApprovalAuthorityRevision();
-    // A narrowing lands before the release reaches the daemon.
-    advanceApprovalAuthorityRevision();
-    await expect(
-      resolveApprovalFromMain(
-        card?.requestId ?? '',
-        SESSION,
-        ALLOW,
-        decidedUnder,
-      ),
-    ).resolves.toBe(false);
-    expect(hasPendingApprovalForSession(SESSION)).toBe(true);
-    await expect(
-      resolveApprovalFromMain(
-        card?.requestId ?? '',
-        SESSION,
-        ALLOW,
-        getApprovalAuthorityRevision(),
-      ),
-    ).resolves.toBe(true);
-    await expect(decision).resolves.toEqual({
-      kind: 'decision',
-      decision: ALLOW,
-      by: 'host',
-    });
-    // A host release replaces the card with the auto-resolved notice.
-    expect(sent(window, 'approval:cancelled')).toEqual([]);
-  });
-
-  it('the caller deadline settles expired and denies', async () => {
-    jest.useFakeTimers({
-      doNotFake: ['setImmediate', 'queueMicrotask', 'nextTick'],
-    });
-    const window = mainWindow;
-    if (!window) throw new Error('no window');
-    const decision = open(() => window, { timeoutMs: 1000 });
-    await flush();
-    const [delivered] = requestsTo(window);
-
-    jest.advanceTimersByTime(1000);
-
-    await expect(decision).rejects.toThrow(
-      new ApprovalRequestEndedError('approval_timeout'),
-    );
-    expect(sent(window, 'approval:cancelled')).toEqual([
-      { requestId: delivered?.requestId },
-    ]);
-  });
-
-  it('a revise deny arriving before its open still denies the request and blocks Allow', async () => {
-    const window = mainWindow;
-    if (!window) throw new Error('no window');
-    let verdict: ApprovalRevalidation = 'prompt';
-    const gate = daemon.holdNextOpen();
-    let openedId = '';
-    const decision = requestApprovalDecision({
-      sessionKey: SESSION,
-      event: EVENT,
-      getWindow: () => window,
-      revalidate: () => Promise.resolve(verdict),
-      onRegistered: (id) => {
-        openedId = id;
-      },
-    });
-    await gate.reached;
-    expect(openedId).not.toBe('');
-
-    // Save a deny rule and sync revise to the broker while open is still in flight.
-    verdict = 'deny';
-    advanceApprovalAuthorityRevision();
-    await syncApprovalPolicyToDaemon();
-
-    // Release open after revise already bumped the broker's policyRevision.
-    gate.release();
-    await expect(decision).resolves.toEqual({ kind: 'policy_denied' });
-    expect(requestsTo(window)).toEqual([]);
-    await expect(
-      resolveApproval(openedId, ALLOW, responder(window), IDENTITY, 1),
-    ).resolves.toBe(false);
-    const listed = (
-      await (
-        daemon.route.listApprovalsPendingInDaemon as (params: {
-          projectId: string;
-          worktreeId: string;
-          chatId: string | null;
-        }) => Promise<{ pending: { requestId: string }[] }>
-      )({ ...IDENTITY, chatId: null })
-    ).pending;
-    expect(listed).toEqual([]);
-  });
-
-  it('a cancel arriving before an events-mode open leaves no orphaned request in the broker', async () => {
-    const window = mainWindow;
-    if (!window) throw new Error('no window');
-    // A sibling approval keeps the shared worktree events subscription alive.
-    const sibling = open(() => window);
-    await flush();
-    const [siblingCard] = requestsTo(window);
-    if (!siblingCard) throw new Error('missing sibling card');
-
-    const gate = daemon.holdNextOpen();
-    let cancelledId = '';
-    const decision = requestApprovalDecision({
-      sessionKey: SESSION,
-      event: { ...EVENT, chatId: 'chat-2' },
-      getWindow: () => window,
-      revalidate: () => Promise.resolve('prompt'),
-      onRegistered: (id) => {
-        cancelledId = id;
-      },
-    });
-    await gate.reached;
-    expect(cancelledId).not.toBe('');
-
-    // Cancel reaches the broker while open is still in flight.
-    expect(cancelApproval(cancelledId, 'turn_cancelled')).toBe(true);
-    await flush();
-
-    // Release the in-flight open; the broker applies the early cancel tombstone.
-    gate.release();
-    await expect(decision).rejects.toThrow(
-      new ApprovalRequestEndedError('turn_cancelled'),
-    );
-    await flush();
-
-    const listed = (
-      await (
-        daemon.route.listApprovalsPendingInDaemon as (params: {
-          projectId: string;
-          worktreeId: string;
-          chatId: string | null;
-        }) => Promise<{ pending: { requestId: string }[] }>
-      )({ ...IDENTITY, chatId: null })
-    ).pending;
-    expect(listed.map(({ requestId }) => requestId)).toEqual([
-      siblingCard.requestId,
-    ]);
-
-    rejectAllApprovalsForSession(SESSION);
-    await expect(sibling).rejects.toThrow(ApprovalRequestEndedError);
-  });
-
-  it('strips host paths from agent-secret-use details on the daemon copy while keeping them on main cards', async () => {
-    const window = mainWindow;
-    if (!window) throw new Error('no window');
-    const details = {
-      kind: 'agent-secret-use' as const,
-      tool: 'RunWithSecrets' as const,
-      command: 'echo $SECRET',
-      cwd: '/Users/alice/repo',
-      path: '/Users/alice/repo/.env',
-      secretNames: ['API_KEY'],
-    };
-    const decision = requestApprovalDecision({
-      sessionKey: SESSION,
-      event: { ...EVENT, details },
-      getWindow: () => window,
-      revalidate: () => Promise.resolve('prompt'),
-    });
-    await flush();
-    const [card] = requestsTo(window);
-    expect(card?.details).toEqual(details);
-    const openCall = daemon.calls.find(
-      ({ op }) => op === 'core.approval.pending.open',
-    );
-    expect(openCall?.params).toMatchObject({
-      presentation: {
-        details: {
-          kind: 'agent-secret-use',
-          tool: 'RunWithSecrets',
-          command: 'echo $SECRET',
-          secretNames: ['API_KEY'],
-        },
-      },
-    });
-    const wireJson = JSON.stringify(openCall?.params ?? {});
-    expect(wireJson).not.toContain('/Users/alice/repo');
-
-    rejectAllApprovalsForSession(SESSION);
-    await expect(decision).rejects.toThrow(ApprovalRequestEndedError);
-  });
-
-  it('sends schema-valid portable details without host paths for every details kind', async () => {
-    const window = mainWindow;
-    if (!window) throw new Error('no window');
+  it('shows the whole request here and sends the service a copy without paths on this computer', async () => {
+    const folder = '/Users/alice/repo';
     const variants: ApprovalRequestEvent['details'][] = [
-      { kind: 'command', command: 'ls', cwd: '/Users/alice/repo', reason: 'r' },
+      { kind: 'command', command: 'ls', cwd: folder, reason: 'r' },
       {
         kind: 'file-write',
-        path: '/Users/alice/repo/a.ts',
+        path: `${folder}/a.ts`,
         displayPath: 'a.ts',
         change: { kind: 'write', content: 'hi' },
       },
@@ -1260,7 +307,7 @@ describe('desktop approvals through the core-daemon broker', () => {
       {
         kind: 'tool',
         toolName: 'Read',
-        path: '/Users/alice/repo/b.ts',
+        path: `${folder}/b.ts`,
         displayPath: 'b.ts',
       },
       {
@@ -1276,516 +323,819 @@ describe('desktop approvals through the core-daemon broker', () => {
       },
       {
         kind: 'agent-secret-use',
+        tool: 'RunWithSecrets',
+        command: 'echo $SECRET',
+        cwd: folder,
+        path: `${folder}/.env`,
+        secretNames: ['API_KEY'],
+      },
+      {
+        kind: 'agent-secret-use',
         tool: 'WriteSecretsFile',
-        cwd: '/Users/alice/repo',
-        path: '/Users/alice/repo/.env',
-        secretNames: ['TOKEN'],
+        path: 'config/.env.local',
+        cwd: 'packages/api',
+        secretNames: ['API_KEY'],
       },
     ];
+    const description = 'x'.repeat(10_000);
     for (const details of variants) {
-      const decision = requestApprovalDecision({
-        sessionKey: SESSION,
-        event: { ...EVENT, details },
-        getWindow: () => window,
-        revalidate: () => Promise.resolve('prompt'),
-      });
+      void ask({}, { details, description });
       await flush();
-      rejectAllApprovalsForSession(SESSION);
-      await expect(decision).rejects.toThrow(ApprovalRequestEndedError);
+      expect(cardIn(window)).toMatchObject({ details, description });
     }
-    const openCalls = daemon.calls.filter(
-      ({ op }) => op === 'core.approval.pending.open',
-    );
-    expect(openCalls).toHaveLength(variants.length);
-    expect(JSON.stringify(openCalls)).not.toContain('/Users/alice/repo');
+    const opened = calls(OPEN);
+    expect(opened).toHaveLength(variants.length);
+    for (const params of opened) {
+      expect(openParams.safeParse(params).success).toBe(true);
+      expect(JSON.stringify(params).length).toBeLessThan(description.length);
+    }
+    expect(JSON.stringify(opened)).not.toContain(folder);
+    expect(opened.slice(-2)).toMatchObject([
+      {
+        delivery: 'events',
+        presentation: {
+          details: {
+            kind: 'agent-secret-use',
+            tool: 'RunWithSecrets',
+            command: 'echo $SECRET',
+            secretNames: ['API_KEY'],
+          },
+        },
+      },
+      {
+        presentation: {
+          details: {
+            displayPath: 'config/.env.local',
+            displayFolder: 'packages/api',
+          },
+        },
+      },
+    ]);
   });
 
-  describe('while the host is chosen (CAN-9905)', () => {
-    type HostChoice = () => Promise<unknown>;
-    const route = daemon.route as { selectApprovalPendingHost: HostChoice };
-    const chooseDaemon = route.selectApprovalPendingHost;
-    let choose: (host: unknown) => void = () => undefined;
+  it('can be answered in the window that replaced the first, or the view a window hosts', async () => {
+    let current: FakeWindow | null = window;
+    const decision = ask({ getWindow: () => current });
+    await flush();
+    const delivered = cardIn(window);
+    window.destroy();
+    current = null;
+    await flush();
+    expect(hasPendingApprovalForSession(SESSION)).toBe(true);
+    const replacement = fakeWindow(2);
+    current = replacement;
+    mainWindow = replacement;
+    const [recovered] = pendingApprovalRequests([replacement.webContents]);
+    if (!recovered) throw new Error('not recovered');
+    expect(recovered.requestId).toBe(delivered.requestId);
+    expect(pendingApprovalRequests([window.webContents])).toEqual([]);
+    expect(await answer(recovered, at(replacement))).toBe(true);
+    expect(await decision).toMatchObject({ kind: 'decision', by: 'client' });
+    expect(closedCards(replacement)).toEqual([
+      { requestId: delivered.requestId },
+    ]);
 
-    function holdHostChoice(): void {
-      route.selectApprovalPendingHost = (): Promise<unknown> =>
-        new Promise((resolve) => {
-          choose = resolve;
-        });
+    const view = fakeWindow(3);
+    const unhost = hostRendererInView(
+      standIn<WebContents>(replacement.webContents),
+      () => standIn<WebContents>(view.webContents),
+    );
+    try {
+      const hosted = ask({ getWindow: () => replacement });
+      await flush();
+      const [card] = pendingApprovalRequests([view.webContents]);
+      if (!card) throw new Error('not hosted');
+      expect(pendingApprovalRequests([replacement.webContents])).toEqual([]);
+      expect(await answer(card, at(view))).toBe(true);
+      expect(await hosted).toMatchObject({ kind: 'decision' });
+    } finally {
+      unhost();
     }
+  });
 
-    afterEach(() => {
-      route.selectApprovalPendingHost = chooseDaemon;
-    });
+  it('is denied at once when nobody could see it', async () => {
+    const noClient = new ApprovalRequestEndedError('approval_no_client');
+    await expect(ask({ getWindow: () => null })).rejects.toThrow(noClient);
+    mainWindow = null;
+    await expect(ask()).rejects.toThrow(noClient);
+    await expect(
+      createPendingRequest('q1', SESSION, { scope: IDENTITY }),
+    ).rejects.toThrow('ask_user_no_client');
+    expect(hasPendingApprovalForSession(SESSION)).toBe(false);
+    expect(window.webContents.send).not.toHaveBeenCalled();
+    expect(mockAttention.mark).not.toHaveBeenCalled();
+    expect(calls(OPEN)).toEqual([]);
+  });
 
-    it('a session cancel reaches the request, and nothing opens', async () => {
-      holdHostChoice();
-      const decision = open(() => mainWindow);
-      await flush();
-      expect(hasPendingApprovalForSession(SESSION)).toBe(true);
-      rejectAllApprovalsForSession(SESSION);
-      choose(await chooseDaemon());
-      await expect(decision).rejects.toThrow(ApprovalRequestEndedError);
-      expect(hasPendingApprovalForSession(SESSION)).toBe(false);
-      expect(daemon.calls).toEqual([]);
-      if (!mainWindow) throw new Error('no window');
-      expect(requestsTo(mainWindow)).toEqual([]);
-    });
+  it('takes no Allow for a card the window never got, or one shown before the rules changed', async () => {
+    window.webContents.mainFrame.detached = true;
+    const decision = ask();
+    await flush();
+    expect(cardsIn(window)).toEqual([]);
+    const [unseen] = pendingApprovalRequests([window.webContents]);
+    if (!unseen) throw new Error('no pending request');
+    expect(await answer(unseen)).toBe(false);
+    window.webContents.mainFrame.detached = false;
+    expect(await answer(unseen)).toBe(false);
+    const shown = cardIn(window);
 
-    it('a deny rule saved meanwhile is checked before the request waits', async () => {
-      holdHostChoice();
-      const revalidate = jest.fn(
-        (): Promise<ApprovalRevalidation> => Promise.resolve('deny'),
-      );
-      const decision = open(() => mainWindow, { revalidate });
-      await flush();
+    advanceApprovalAuthorityRevision();
+    await flush();
+    expect(await answer(shown)).toBe(false);
+    const latest = cardIn(window);
+    expect(latest.requestId).toBe(shown.requestId);
+    expect(latest.policyRevision).toBeGreaterThan(shown.policyRevision ?? 0);
+    expect(await answer(latest)).toBe(true);
+    expect(await decision).toMatchObject({ kind: 'decision', decision: ALLOW });
+  });
+
+  it.each([
+    'before the Allow',
+    'as the Allow is sent',
+    'while the rules are being sent',
+  ])('is denied by a deny rule saved %s', async (when) => {
+    let verdict: ApprovalRevalidation = 'prompt';
+    let saveDuringCheck = false;
+    const saveDenyRule = (): void => {
+      verdict = 'deny';
       advanceApprovalAuthorityRevision();
-      choose(await chooseDaemon());
-      await expect(decision).resolves.toEqual({ kind: 'policy_denied' });
-      expect(revalidate).toHaveBeenCalled();
+    };
+    const decision = ask({
+      revalidate: () => {
+        const checked = verdict;
+        if (saveDuringCheck) {
+          saveDuringCheck = false;
+          saveDenyRule();
+        }
+        return Promise.resolve(checked);
+      },
     });
+    await flush();
+    const card = cardIn(window);
+    if (when === 'before the Allow') saveDenyRule();
+    else if (when === 'as the Allow is sent')
+      daemon.beforeNextDispatch(saveDenyRule);
+    else {
+      saveDuringCheck = true;
+      advanceApprovalAuthorityRevision();
+    }
+    expect(await answer(card)).toBe(false);
+    expect(await decision).toEqual({ kind: 'policy_denied' });
+    expect(closedCards(window)).toEqual([{ requestId: card.requestId }]);
+    expect(calls('core.approval.pending.respond')).toEqual([]);
+    if (when === 'before the Allow')
+      expect(calls('core.approval.pending.revise')[0]).toMatchObject({
+        verdicts: [{ requestId: card.requestId, result: 'deny' }],
+      });
+  });
 
-    it('an owner handover moves later requests to the daemon; an open one settles where it opened', async () => {
-      const window = mainWindow;
-      if (!window) throw new Error('no window');
-      const { getInProcessApprovalPendingHost } = jest.requireActual<{
-        getInProcessApprovalPendingHost: () => unknown;
-      }>('../in-process-approval-host');
-      // Attached only: the request opens on the in-process broker.
-      route.selectApprovalPendingHost = (): Promise<unknown> =>
-        Promise.resolve(getInProcessApprovalPendingHost());
-      const before = open(() => window);
-      await flush();
-      const [card] = requestsTo(window);
-      if (!card) throw new Error('no card delivered');
-      expect(daemon.calls).toEqual([]);
+  it('is denied by a rule saved before it even opened, and never shown', async () => {
+    let verdict: ApprovalRevalidation = 'prompt';
+    let requestId = '';
+    const gate = daemon.holdNextOpen();
+    const decision = ask({
+      revalidate: () => Promise.resolve(verdict),
+      onRegistered: (id) => {
+        requestId = id;
+      },
+    });
+    await gate.reached;
+    verdict = 'deny';
+    advanceApprovalAuthorityRevision();
+    await syncApprovalPolicyToDaemon();
+    gate.release();
+    expect(await decision).toEqual({ kind: 'policy_denied' });
+    expect(cardsIn(window)).toEqual([]);
+    expect(
+      await resolveApproval(requestId, ALLOW, at(window), IDENTITY, 1),
+    ).toBe(false);
+    expect(await waitingInDaemon()).toEqual([]);
 
-      // The handover completed: the next request opens on the daemon.
-      route.selectApprovalPendingHost = chooseDaemon;
-      const after = open(() => window);
-      await flush();
-      const opened = daemon.calls.filter(
-        ({ op }) => op === 'core.approval.pending.open',
+    const chosen = Promise.withResolvers<unknown>();
+    route.selectApprovalPendingHost = (): Promise<unknown> => chosen.promise;
+    const early = ask({ revalidate: () => Promise.resolve('deny') });
+    await flush();
+    advanceApprovalAuthorityRevision();
+    chosen.resolve(await chooseDaemon());
+    expect(await early).toEqual({ kind: 'policy_denied' });
+  });
+
+  it('ends without an Allow when the rules cannot be read, time runs out or the service goes away', async () => {
+    jest.useFakeTimers({
+      doNotFake: ['setImmediate', 'queueMicrotask', 'nextTick'],
+    });
+    const late = ask({ timeoutMs: 1000 });
+    await flush();
+    const { requestId } = cardIn(window);
+    jest.advanceTimersByTime(1000);
+    await expect(late).rejects.toThrow(
+      new ApprovalRequestEndedError('approval_timeout'),
+    );
+    expect(closedCards(window)).toEqual([{ requestId }]);
+
+    let readable = true;
+    const unreadable = ask({
+      revalidate: () =>
+        readable
+          ? Promise.resolve('prompt')
+          : Promise.reject(new Error('rules unreadable')),
+    });
+    await flush();
+    readable = false;
+    advanceApprovalAuthorityRevision();
+    expect(await unreadable).toEqual({ kind: 'revalidation_failed' });
+
+    const lost = ask();
+    await flush();
+    const card = cardIn(window);
+    daemon.disconnect();
+    await expect(lost).rejects.toThrow(ApprovalRequestEndedError);
+    expect(await answer(card)).toBe(false);
+    expect(await answer({ ...card, requestId: 'unknown' })).toBe(false);
+    expect(pendingApprovalRequests([window.webContents])).toEqual([]);
+  });
+
+  it('leaves nothing waiting when the turn is stopped before it opened', async () => {
+    const sibling = ask();
+    await flush();
+    const { requestId } = cardIn(window);
+    const gate = daemon.holdNextOpen();
+    let cancelled = '';
+    const decision = ask(
+      {
+        onRegistered: (id) => {
+          cancelled = id;
+        },
+      },
+      { chatId: 'chat-2' },
+    );
+    await gate.reached;
+    expect(cancelApproval(cancelled, 'turn_cancelled')).toBe(true);
+    await flush();
+    gate.release();
+    await expect(decision).rejects.toThrow('turn_cancelled');
+    await flush();
+    expect(await waitingInDaemon()).toEqual([requestId]);
+    rejectAllApprovalsForSession(SESSION);
+    await expect(sibling).rejects.toThrow(ApprovalRequestEndedError);
+    await flush();
+
+    daemon.calls.length = 0;
+    const chosen = Promise.withResolvers<unknown>();
+    route.selectApprovalPendingHost = (): Promise<unknown> => chosen.promise;
+    const early = ask();
+    await flush();
+    expect(hasPendingApprovalForSession(SESSION)).toBe(true);
+    rejectAllApprovalsForSession(SESSION);
+    chosen.resolve(await chooseDaemon());
+    await expect(early).rejects.toThrow(ApprovalRequestEndedError);
+    expect(hasPendingApprovalForSession(SESSION)).toBe(false);
+    expect(daemon.calls).toEqual([]);
+  });
+
+  it('gives the agent exactly the answer the person gave', async () => {
+    const target = { kind: 'file-write' as const, path: 'src/**' };
+    const answers: ApprovalPromptDecision[] = [
+      { ...DENY, message: 'r'.repeat(5000), stopTurn: true },
+      { behavior: 'allow', scope: 'session', target },
+    ];
+    for (const decision of answers) {
+      const asked = ask(
+        {},
+        {
+          details: { kind: 'file-write', path: 'src/a.ts' },
+          suggestedTarget: target,
+        },
       );
-      expect(opened).toHaveLength(1);
-      expect(opened[0]?.params).not.toMatchObject({
-        requestId: card.requestId,
-      });
-
-      // The answer to the first request goes to its own broker, once.
-      await expect(
-        resolveApproval(
-          card.requestId,
-          ALLOW,
-          responder(window),
-          IDENTITY,
-          card.policyRevision,
-        ),
-      ).resolves.toBe(true);
-      await expect(before).resolves.toMatchObject({
-        kind: 'decision',
-        by: 'client',
-      });
-      expect(
-        daemon.calls.filter(
-          ({ params }) =>
-            typeof params === 'object' &&
-            params !== null &&
-            (params as { requestId?: string }).requestId === card.requestId,
-        ),
-      ).toEqual([]);
-      expect(hasPendingApprovalForSession(SESSION)).toBe(true);
-
-      rejectAllApprovalsForSession(SESSION);
-      await expect(after).rejects.toThrow(ApprovalRequestEndedError);
-      expect(
-        daemon.calls.some(({ op }) => op === 'core.approval.pending.cancel'),
-      ).toBe(true);
+      await flush();
+      const card = cardIn(window);
+      expect(card.suggestedTarget).toEqual(target);
+      expect(await answer(card, at(window), decision)).toBe(true);
+      expect(await asked).toEqual({ kind: 'decision', decision, by: 'client' });
+    }
+    const dismissed = ask();
+    await flush();
+    expect(await dismiss(cardIn(window))).toBe(true);
+    expect(await dismissed).toEqual({
+      kind: 'decision',
+      decision: DENY,
+      by: 'client',
     });
+  });
+
+  it('says a Deny and stop came too late once a Deny was given', async () => {
+    const decision = ask();
+    await flush();
+    const card = cardIn(window);
+    expect(await answer(card, at(window), DENY)).toBe(true);
+    await decision;
+    const stop = { ...DENY, stopTurn: true as const };
+    expect(await answer(card, at(window), stop)).toBe(false);
+    expect(await answer(card, at(window), DENY)).toBe(true);
+  });
+
+  it('still settles each of many at once', async () => {
+    const count = 80;
+    expect(count * 2).toBeGreaterThan(APPROVAL_DAEMON_ACTIVE_REQUESTS);
+    const decisions = Array.from({ length: count }, () => ask());
+    await flush();
+    const cards = cardsIn(window);
+    expect(new Set(cards.map(({ requestId }) => requestId)).size).toBe(count);
+    expect(calls('core.approval.pending.events')).toHaveLength(1);
+    const [first, second] = cards;
+    if (!first || !second) throw new Error('missing cards');
+    expect(await answer(first)).toBe(true);
+    expect(await dismiss(second)).toBe(true);
+    expect(await Promise.all(decisions.slice(0, 2))).toMatchObject([
+      { decision: ALLOW },
+      { decision: DENY },
+    ]);
+    rejectAllApprovalsForSession(SESSION);
+    await Promise.all(
+      decisions
+        .slice(2)
+        .map((decision) =>
+          expect(decision).rejects.toThrow(ApprovalRequestEndedError),
+        ),
+    );
+    await flush();
+    expect(hasPendingApprovalForSession(SESSION)).toBe(false);
+  });
+
+  it('can be answered from a paired device only where its window is mirrored and while it stays paired', async () => {
+    const advisor = fakeWindow(2);
+    const decision = ask();
+    void ask({ getWindow: () => advisor });
+    void ask({}, { surface: 'non-chat' });
+    await flush();
+    const cards = cardsIn(window);
+    const card = cards.find(({ surface }) => surface === undefined);
+    const notChat = cards.find(({ surface }) => surface === 'non-chat');
+    if (!card || !notChat) throw new Error('missing cards');
+    const remote = mirrored(window);
+    const mirroredIds = pendingApprovalRequests(remote.owners).map(
+      ({ requestId }) => requestId,
+    );
+    expect(mirroredIds).toContain(card.requestId);
+    expect(mirroredIds).not.toContain(cardIn(advisor).requestId);
+    expect(await answer(cardIn(advisor), remote)).toBe(false);
+    expect(await dismiss(notChat, remote)).toBe(false);
+    expect(await dismiss(notChat)).toBe(true);
+
+    let paired = true;
+    const answered = calls('core.approval.pending.respond').length;
+    advanceApprovalAuthorityRevision();
+    const unpaired = answer(card, {
+      ...remote,
+      stillAuthorized: () => paired,
+    });
+    paired = false;
+    expect(await unpaired).toBe(false);
+    expect(calls('core.approval.pending.respond')).toHaveLength(answered);
+    expect(hasPendingApprovalForSession(SESSION)).toBe(true);
+    const latest = cardsIn(window)
+      .filter(({ requestId }) => requestId === card.requestId)
+      .at(-1);
+    expect(await answer(latest ?? card, remote)).toBe(true);
+    expect(await decision).toMatchObject({ kind: 'decision', by: 'client' });
+  });
+
+  it('can be answered only at this computer when it is local only', async () => {
+    const decision = ask({ localWindowOnly: true });
+    await flush();
+    expect(calls(OPEN)).toMatchObject([{ desktopOnly: true }]);
+    const card = cardIn(window);
+    const { id, owners } = mirrored(window);
+    expect(await answer(card, { id, owners })).toBe(false);
+    expect(pendingApprovalRequests(owners)).toEqual([]);
+    expect(await answer(card)).toBe(true);
+    expect(await decision).toMatchObject({ kind: 'decision', by: 'client' });
+  });
+
+  it('takes Always allow Bot changes only here, on a card that offers it, and keeps it here', async () => {
+    const always = { ...ALLOW, botAlwaysAllow: true as const };
+    void ask();
+    const offered = ask({}, { offersBotAlwaysAllow: true });
+    await flush();
+    const [plain, offer] = cardsIn(window);
+    if (!plain || !offer) throw new Error('missing cards');
+    expect(offer.offersBotAlwaysAllow).toBe(true);
+    expect(await answer(plain, at(window), always)).toBe(false);
+    expect(await answer(offer, mirrored(window), always)).toBe(false);
+    expect(await answer(offer, at(window), always)).toBe(true);
+    expect(await offered).toMatchObject({ by: 'client', decision: always });
+    expect(JSON.stringify(daemon.calls)).not.toContain('lwaysAllow');
+    expect(
+      [
+        always,
+        { ...DENY, botAlwaysAllow: true },
+        {
+          ...always,
+          scope: 'global',
+          target: { kind: 'tool', toolName: 'x' },
+        },
+      ].map((decision) => isApprovalPromptDecision(decision)),
+    ).toEqual([true, false, false]);
+  });
+
+  it('takes a typed secret only from its own window, on the latest card', async () => {
+    const consumed: string[] = [];
+    const bindingId = '6f1d8f62-1c3e-4c8c-9a59-0b4d6b0f1a11';
+    const decision = ask(
+      {
+        onRegistered: (id) => {
+          registerApprovalSecretConsumer(id, (secret) => consumed.push(secret));
+        },
+      },
+      { secretInput: { kind: 'secret-input', bindingId, label: 'API key' } },
+    );
+    await flush();
+    const card = cardIn(window);
+    const type = (
+      by: Responder,
+      { requestId, policyRevision } = card,
+    ): Promise<boolean> =>
+      resolveApprovalSecretInput(
+        {
+          ...IDENTITY,
+          requestId,
+          bindingId,
+          secret: 'sk-test',
+          policyRevision,
+        },
+        by,
+      );
+    expect(await type(at(fakeWindow(2)))).toBe(false);
+    expect(await type(mirrored(window))).toBe(false);
+    expect(await answer(card)).toBe(false);
+    advanceApprovalAuthorityRevision();
+    await flush();
+    expect(await type(at(window))).toBe(false);
+    expect(consumed).toEqual([]);
+    expect(await type(at(window), cardIn(window))).toBe(true);
+    expect(await decision).toMatchObject({ decision: { behavior: 'allow' } });
+    expect(consumed).toEqual(['sk-test']);
+  });
+
+  it('is released by a wider access mode only when no newer rule was saved', async () => {
+    const decision = ask();
+    await flush();
+    const { requestId } = cardIn(window);
+    const decidedUnder = getApprovalAuthorityRevision();
+    advanceApprovalAuthorityRevision();
+    const release = (revision: number): Promise<boolean> =>
+      resolveApprovalFromMain(requestId, SESSION, ALLOW, revision);
+    expect(await release(decidedUnder)).toBe(false);
+    expect(hasPendingApprovalForSession(SESSION)).toBe(true);
+    expect(await release(getApprovalAuthorityRevision())).toBe(true);
+    expect(await decision).toEqual({
+      kind: 'decision',
+      decision: ALLOW,
+      by: 'host',
+    });
+  });
+
+  it('settles where it opened when the background service takes over', async () => {
+    const { getInProcessApprovalPendingHost } = jest.requireActual<{
+      getInProcessApprovalPendingHost: () => unknown;
+    }>('../in-process-approval-host');
+    route.selectApprovalPendingHost = (): Promise<unknown> =>
+      Promise.resolve(getInProcessApprovalPendingHost());
+    const before = ask();
+    await flush();
+    const card = cardIn(window);
+    expect(daemon.calls).toEqual([]);
+    route.selectApprovalPendingHost = chooseDaemon;
+    const after = ask();
+    await flush();
+    expect(calls(OPEN)).toHaveLength(1);
+    expect(await answer(card)).toBe(true);
+    expect(await before).toMatchObject({ kind: 'decision', by: 'client' });
+    expect(JSON.stringify(daemon.calls)).not.toContain(card.requestId);
+    expect(hasPendingApprovalForSession(SESSION)).toBe(true);
+    rejectAllApprovalsForSession(SESSION);
+    await expect(after).rejects.toThrow(ApprovalRequestEndedError);
+    expect(calls('core.approval.pending.cancel').length).toBeGreaterThan(0);
   });
 });
 
-describe('pending approval route selection (CAN-9909)', () => {
-  const mockGet = jest.fn<Promise<{ client: unknown }>, [unknown, unknown]>();
-  let mockLatched = false;
-  let mockPlatform = 'darwin';
-  // Whether this process is the launching peer (spawned or took over).
+describe('where approvals wait', () => {
+  const mockGet = jest.fn<Promise<unknown>, [{ clientInstanceId: string }]>();
   let mockSpawned = false;
-  let route: typeof ApprovalPendingRouteModule;
-  let health: typeof ApprovalPendingHealthModule;
-  let platform: typeof ApprovalPendingPlatformModule;
-  const MOCKED = ['../../canopy-runtime/electron-daemon-access'] as const;
+  let latched = false;
+  let os: ReturnType<typeof PlatformModule.hostPlatformOperatingSystem>;
+  let route: typeof RouteModule;
   const spies: jest.SpyInstance[] = [];
+  const ids = { projectId: 'p', worktreeId: 'w', chatId: 'c' };
+  const request = {
+    requestId: 'r1',
+    presentation: {
+      ...ids,
+      provider: 'claude',
+      title: 'Run ls',
+      details: { kind: 'tool' as const, toolName: 'Bash' },
+    },
+    sessionKey: 's1',
+    timeoutMs: null,
+  };
+  const denied = {
+    requestId: 'r1',
+    ...ids,
+    decision: { behavior: 'deny' as const, scope: 'once' as const },
+    policyRevision: 0,
+    _meta: { idempotencyKey: 'k1' },
+  };
 
   beforeAll(async () => {
     jest.doMock('../../canopy-runtime/electron-daemon-access', () => ({
-      getElectronDaemonConnections: (): unknown => ({
-        get: (caller: unknown, signal: unknown) => mockGet(caller, signal),
+      getElectronDaemonConnections: (): { get: typeof mockGet } => ({
+        get: mockGet,
       }),
-      getElectronDaemonFilesContext: (): Promise<unknown> =>
+      getElectronDaemonFilesContext: (): Promise<{
+        authorityId: string;
+        canonicalDataRoot: string;
+      }> =>
         Promise.resolve({ authorityId: 'local', canonicalDataRoot: '/data' }),
-      peekElectronDaemonHost: (): unknown => ({
+      peekElectronDaemonHost: (): { owner: { hasSpawned: () => boolean } } => ({
         owner: { hasSpawned: (): boolean => mockSpawned },
       }),
     }));
     await jest.isolateModulesAsync(async () => {
-      health = await import('../../canopy-runtime/electron-daemon-health');
-      platform = await import('@canopy/core-platform');
-      // This file mocks the route with the in-memory daemon; the selection
-      // tests need the real one.
-      route = jest.requireActual<typeof ApprovalPendingRouteModule>(
+      const health: typeof HealthModule =
+        await import('../../canopy-runtime/electron-daemon-health');
+      const platform: typeof PlatformModule =
+        await import('@canopy/core-platform');
+      route = jest.requireActual<typeof RouteModule>(
         '../../canopy-runtime/daemon-approval-pending-route',
+      );
+      spies.push(
+        jest.spyOn(health, 'getElectronDaemonHealth').mockReturnValue(
+          standIn<ReturnType<typeof health.getElectronDaemonHealth>>({
+            setConsumerEnabled: () => undefined,
+            isLatched: () => latched,
+          }),
+        ),
+        jest
+          .spyOn(platform, 'hostPlatformOperatingSystem')
+          .mockImplementation(() => os),
       );
     });
   });
-
   beforeEach(() => {
     mockGet.mockReset();
-    mockLatched = false;
-    mockPlatform = 'darwin';
     mockSpawned = false;
-    spies.push(
-      jest.spyOn(health, 'getElectronDaemonHealth').mockReturnValue({
-        setConsumerEnabled: (): void => undefined,
-        isLatched: (): boolean => mockLatched,
-      } as unknown as ReturnType<typeof health.getElectronDaemonHealth>),
-      jest
-        .spyOn(platform, 'hostPlatformOperatingSystem')
-        .mockImplementation(
-          () =>
-            mockPlatform as ReturnType<
-              typeof platform.hostPlatformOperatingSystem
-            >,
-        ),
-    );
+    latched = false;
+    os = 'darwin';
   });
-
-  afterEach(() => {
-    for (const spy of spies.splice(0)) spy.mockRestore();
-  });
-
   afterAll(() => {
-    for (const name of MOCKED) jest.dontMock(name);
+    for (const spy of spies) spy.mockRestore();
+    jest.dontMock('../../canopy-runtime/electron-daemon-access');
   });
 
-  /**
-   * The approval lanes' sessions as the connection service keeps them: one
-   * per lane until closed. A session reaches the broker only when it attached
-   * while this process was the launching peer, as the daemon grants it.
-   */
-  function approvalSessionPool({ broker = true } = {}): {
-    readonly sessions: { peer: boolean; close: jest.Mock }[];
-    readonly instruction: jest.Mock;
+  function connections(broker = true): {
+    closed: () => boolean[];
+    instruction: jest.Mock;
   } {
-    const sessions: { peer: boolean; close: jest.Mock }[] = [];
+    const sessions: { closed: boolean }[] = [];
     const live = new Map<string, unknown>();
     const instruction = jest.fn(() => Promise.resolve({ state: 'expired' }));
-    mockGet.mockImplementation((caller) => {
-      const lane = (caller as { clientInstanceId: string }).clientInstanceId;
+    mockGet.mockImplementation(({ clientInstanceId: lane }) => {
       const cached = live.get(lane);
-      if (cached !== undefined) return Promise.resolve(cached as never);
-      const peer = mockSpawned;
-      const record = {
-        peer,
-        close: jest.fn(() => {
-          if (live.get(lane) === session) live.delete(lane);
-          return Promise.resolve();
-        }),
-      };
+      if (cached !== undefined) return Promise.resolve(cached);
+      const trusted = mockSpawned;
+      const record = { closed: false };
+      sessions.push(record);
       const session = {
         client: {
           instruction,
           signal: new AbortController().signal,
           manifest: {
             has: (kind: string, name: string): boolean =>
-              peer &&
+              trusted &&
               broker &&
               name.startsWith('core.approval.pending.') &&
               (kind === 'streams') ===
                 (name === 'core.approval.pending.events'),
           },
         },
-        close: record.close,
+        close: (): Promise<void> => {
+          record.closed = true;
+          if (live.get(lane) === session) live.delete(lane);
+          return Promise.resolve();
+        },
       };
-      sessions.push(record);
       live.set(lane, session);
       return Promise.resolve(session);
     });
-    return { sessions, instruction };
+    return { closed: () => sessions.map(({ closed }) => closed), instruction };
   }
+  const chosen = async (): Promise<string> =>
+    (await route.selectApprovalPendingHost()).kind;
 
-  it('selects every platform; the host choice checks the manifest', () => {
-    expect(route.DAEMON_APPROVAL_PENDING_PLATFORMS).toEqual({
-      darwin: true,
-      linux: true,
-      win32: true,
-    });
-  });
-
-  it.each(['darwin', 'linux', 'win32'])(
-    'opens approvals on the daemon on %s for the proven launching peer',
-    async (os) => {
-      mockPlatform = os;
+  it('is the background service this app started, on every platform, once it has', async () => {
+    for (os of ['darwin', 'linux', 'win32'] as const) {
+      mockSpawned = false;
+      const pool = connections();
+      if (os === 'win32') {
+        expect(await chosen()).toBe('in-process');
+        expect(pool.closed()).toEqual([false, false]);
+      }
+      const attached = pool.closed().map(() => true);
       mockSpawned = true;
-      const pool = approvalSessionPool();
-      await expect(route.selectApprovalPendingHost()).resolves.toBe(
-        route.DAEMON_APPROVAL_PENDING_HOST,
-      );
-      expect(pool.sessions.map(({ peer }) => peer)).toEqual([true, true]);
-      expect(
-        pool.sessions.every(({ close }) => close.mock.calls.length === 0),
-      ).toBe(true);
-    },
-  );
-
-  it('keeps a Windows desktop that only attached in process, and sends nothing', async () => {
-    mockPlatform = 'win32';
-    const pool = approvalSessionPool();
-    const host = await route.selectApprovalPendingHost();
-    expect(host.kind).toBe('in-process');
-    // Not the launching peer: its sessions are kept, not reconnected.
-    expect(pool.sessions).toHaveLength(2);
-    expect(
-      pool.sessions.every(({ close }) => close.mock.calls.length === 0),
-    ).toBe(true);
-    expect(pool.instruction).not.toHaveBeenCalled();
-  });
-
-  it('opens approvals in process while the daemon is latched or unreachable', async () => {
-    mockSpawned = true;
-    mockLatched = true;
-    await expect(route.selectApprovalPendingHost()).resolves.toMatchObject({
-      kind: 'in-process',
-    });
-    expect(mockGet).not.toHaveBeenCalled();
-    mockLatched = false;
-    mockGet.mockRejectedValue(new Error('unreachable'));
-    await expect(route.selectApprovalPendingHost()).resolves.toMatchObject({
-      kind: 'in-process',
-    });
-  });
-
-  it('after an owner handover, later requests open on the daemon and an open one settles in process', async () => {
-    mockPlatform = 'win32';
-    const pool = approvalSessionPool();
-    const before = await route.selectApprovalPendingHost();
-    expect(before.kind).toBe('in-process');
-    const ids = {
-      projectId: 'handover-ws',
-      worktreeId: 'handover-wt',
-      chatId: 'handover-chat',
-    };
-    const events: CoreApprovalPendingEventItem[] = [];
-    const unsubscribe = await before.openEvents({
-      ...ids,
-      onEvent: (event) => events.push(event),
-    });
-    try {
-      const settled = before.open({
-        requestId: 'handover-request',
-        presentation: {
-          ...ids,
-          provider: 'claude',
-          title: 'Run ls',
-          details: { kind: 'tool', toolName: 'Bash' },
-        },
-        sessionKey: 'handover-session',
-        timeoutMs: null,
-      });
-      for (let i = 0; i < 50 && events.length === 0; i += 1)
-        await new Promise((resolve) => setImmediate(resolve));
-      const [delivered] = events;
-      if (delivered?.kind !== 'deliver') throw new Error('no card delivered');
-
-      // The CAN-6986 takeover completes: the attached sessions carry no peer
-      // proof, so each lane is closed and attached again, once, as the peer.
-      mockSpawned = true;
-      await expect(route.selectApprovalPendingHost()).resolves.toBe(
-        route.DAEMON_APPROVAL_PENDING_HOST,
-      );
-      expect(pool.sessions.map(({ peer }) => peer)).toEqual([
-        false,
-        false,
-        true,
-        true,
-      ]);
-      expect(pool.sessions.map(({ close }) => close.mock.calls.length)).toEqual(
-        [1, 1, 0, 0],
-      );
-      await expect(route.selectApprovalPendingHost()).resolves.toBe(
-        route.DAEMON_APPROVAL_PENDING_HOST,
-      );
-      expect(pool.sessions).toHaveLength(4);
-
-      // The request opened before the handover stays on its broker: it is
-      // answered there once, and never reaches the daemon.
-      await expect(
-        before.respond({
-          requestId: 'handover-request',
-          ...ids,
-          decision: { behavior: 'allow', scope: 'once' },
-          policyRevision: delivered.policyRevision,
-          _meta: { idempotencyKey: 'handover-answer' },
-        }),
-      ).resolves.toEqual({ settled: true });
-      await expect(settled).resolves.toMatchObject({
-        state: 'allowed',
-        by: 'client',
-      });
+      for (let again = 0; again < 2; again += 1)
+        expect(await route.selectApprovalPendingHost()).toBe(
+          route.DAEMON_APPROVAL_PENDING_HOST,
+        );
+      expect(pool.closed()).toEqual([...attached, false, false]);
       expect(pool.instruction).not.toHaveBeenCalled();
-      await expect(before.list(ids)).resolves.toEqual({ pending: [] });
-    } finally {
-      unsubscribe();
     }
   });
 
-  it('keeps a peer whose daemon offers no broker in process, after one reconnect per lane', async () => {
-    // A daemon of a build without the approval broker; this process is its
-    // launching peer from the start, so the reconnect cannot help.
+  it('is this app when the service failed, cannot be reached or does not offer approvals', async () => {
     mockSpawned = true;
-    const pool = approvalSessionPool({ broker: false });
-    await expect(route.selectApprovalPendingHost()).resolves.toMatchObject({
-      kind: 'in-process',
-    });
-    // Each lane: the cached session, closed, then one fresh attach.
-    expect(pool.sessions.map(({ close }) => close.mock.calls.length)).toEqual([
-      1, 1, 0, 0,
-    ]);
-    // Later requests reuse the fresh sessions: no further close or attach.
-    await expect(route.selectApprovalPendingHost()).resolves.toMatchObject({
-      kind: 'in-process',
-    });
-    await expect(route.selectApprovalPendingHost()).resolves.toMatchObject({
-      kind: 'in-process',
-    });
-    expect(pool.sessions).toHaveLength(4);
-    expect(pool.sessions.map(({ close }) => close.mock.calls.length)).toEqual([
-      1, 1, 0, 0,
-    ]);
+    latched = true;
+    expect(await chosen()).toBe('in-process');
+    expect(mockGet).not.toHaveBeenCalled();
+    latched = false;
+    mockGet.mockRejectedValue(new Error('unreachable'));
+    expect(await chosen()).toBe('in-process');
+    const pool = connections(false);
+    for (let again = 0; again < 3; again += 1)
+      expect(await chosen()).toBe('in-process');
+    expect(pool.closed()).toEqual([true, true, false, false]);
     expect(pool.instruction).not.toHaveBeenCalled();
   });
 
-  it('the daemon route sends exactly the strict open params and keeps the abort signal a call option', async () => {
+  it('receives open, rule changes, cancel and answers in order on one connection, and who may see a card if it reads that', async () => {
     const instruction = jest.fn<Promise<unknown>, [string, unknown, unknown]>(
-      () => Promise.resolve({ state: 'expired' }),
+      () => Promise.resolve({ state: 'open' }),
     );
-    mockGet.mockResolvedValue({
-      client: { instruction, signal: new AbortController().signal },
-    });
-    const abort = new AbortController();
-    const params = {
-      requestId: 'route-request',
-      presentation: {
-        projectId: 'p',
-        worktreeId: 'w',
-        chatId: 'c',
-        provider: 'claude',
-        title: 'Run ls',
-        details: { kind: 'tool' as const, toolName: 'Bash' },
-      },
-      sessionKey: 'route-session',
-      timeoutMs: null,
+    const connect = (revisions: [string, number][]): void => {
+      mockGet.mockResolvedValue({
+        client: {
+          instruction,
+          openStream: () =>
+            Promise.resolve({
+              onFrame: () => (): undefined => undefined,
+              close: () => undefined,
+            }),
+          signal: new AbortController().signal,
+          manifest: { schemaRevisions: new Map(revisions) },
+        },
+      });
     };
-    await expect(
-      route.openApprovalInDaemon({ ...params, signal: abort.signal }),
-    ).resolves.toEqual({ state: 'expired' });
-    expect(instruction).toHaveBeenCalledTimes(1);
-    const [op, wire, options] = instruction.mock.calls[0] ?? [];
-    expect(op).toBe('core.approval.pending.open');
-    expect(wire).toEqual(params);
-    expect(
-      CORE_APPROVAL_PENDING_INSTRUCTION_DEFINITIONS[
-        'core.approval.pending.open'
-      ].params.safeParse(wire).success,
-    ).toBe(true);
-    expect(options).toEqual({ signal: abort.signal });
-  });
-
-  it('the daemon route drops an answer whose responder lapsed while its session was set up', async () => {
-    const instruction = jest.fn(() => Promise.resolve({ settled: true }));
-    mockGet.mockResolvedValue({
-      client: { instruction, signal: new AbortController().signal },
-    });
-    let eligible = true;
-    const answer = route.respondApprovalInDaemon(
-      {
-        requestId: 'route-request',
-        projectId: 'p',
-        worktreeId: 'w',
-        chatId: 'c',
-        decision: { behavior: 'allow', scope: 'once' },
-        policyRevision: 0,
-        _meta: { idempotencyKey: 'route-key' },
-      },
-      () => eligible,
-    );
-    // The pairing ends while the session is being acquired.
-    eligible = false;
-    await expect(answer).rejects.toBeInstanceOf(
-      route.ApprovalResponderIneligibleError,
-    );
-    expect(instruction).not.toHaveBeenCalled();
-  });
-
-  it('sends open, revise, cancel and respond on the same control connection and keeps events on its own lane', async () => {
-    const instruction = jest.fn(() => Promise.resolve({ state: 'open' }));
-    const openStream = jest.fn(() =>
-      Promise.resolve({
-        onFrame: () => (): void => undefined,
-        close: (): void => undefined,
-      }),
-    );
-    mockGet.mockResolvedValue({
-      client: {
-        instruction,
-        openStream,
-        signal: new AbortController().signal,
-      },
-    });
-    const base = {
-      projectId: 'p',
-      worktreeId: 'w',
-      chatId: 'c',
-    };
-    await route.openApprovalInDaemon({
-      requestId: 'r1',
-      presentation: {
-        ...base,
-        provider: 'claude',
-        title: 'Run ls',
-        details: { kind: 'tool', toolName: 'Bash' },
-      },
-      sessionKey: 's1',
-      timeoutMs: null,
-      delivery: 'events',
-    });
+    connect([]);
+    const { signal } = new AbortController();
+    await route.openApprovalInDaemon({ ...request, desktopOnly: true, signal });
+    expect(instruction.mock.calls).toEqual([[OPEN, request, { signal }]]);
+    expect(openParams.safeParse(request).success).toBe(true);
     await route.reviseApprovalPolicyInDaemon({
       verdicts: [{ requestId: 'r1', result: 'deny' }],
       authorityRevision: 1,
     });
     await route.cancelApprovalInDaemon('r1', 'turn_cancelled');
-    await route.respondApprovalInDaemon({
-      requestId: 'r1',
-      ...base,
-      decision: { behavior: 'deny', scope: 'once' },
-      policyRevision: 0,
-      _meta: { idempotencyKey: 'k1' },
-    });
-    const unsub = await route.subscribeApprovalEventsFromDaemon({
-      ...base,
+    await route.respondApprovalInDaemon(denied);
+    const unsubscribe = await route.subscribeApprovalEventsFromDaemon({
+      ...ids,
       chatId: null,
       onEvent: () => undefined,
     });
-    unsub();
-
-    const clients = mockGet.mock.calls.map(
-      ([caller]) => (caller as { clientInstanceId?: string }).clientInstanceId,
-    );
-    expect(clients).toEqual([
-      'electron-main:approval-host',
-      'electron-main:approval-host',
-      'electron-main:approval-host',
-      'electron-main:approval-host',
+    unsubscribe();
+    expect(
+      mockGet.mock.calls.map(([caller]) => caller.clientInstanceId),
+    ).toEqual([
+      ...Array.from({ length: 4 }, () => 'electron-main:approval-host'),
       'electron-main:approval-events',
     ]);
+    connect([[OPEN, 2]]);
+    await route.openApprovalInDaemon({ ...request, desktopOnly: true });
+    expect(instruction.mock.lastCall?.[1]).toEqual({
+      ...request,
+      desktopOnly: true,
+    });
+  });
+
+  it('lists every open request only from a service that can, saying when a paired device asks', async () => {
+    const every = { projectId: null, worktreeId: null, chatId: null };
+    for (const [revisions, forPairedDevice, listed, asked] of [
+      [[], true, null, []],
+      [[['core.approval.pending.list', 2]], false, [], [every]],
+      [
+        [['core.approval.pending.list', 2]],
+        true,
+        [],
+        [{ ...every, forPairedDevice: true }],
+      ],
+    ] as const) {
+      const query = jest.fn<Promise<unknown>, [string, unknown]>(() =>
+        Promise.resolve({ pending: [] }),
+      );
+      mockGet.mockResolvedValue({
+        client: {
+          query,
+          signal: new AbortController().signal,
+          manifest: { schemaRevisions: new Map(revisions) },
+        },
+      });
+      expect(
+        await route.listEveryApprovalPendingInDaemon({ forPairedDevice }),
+      ).toEqual(listed);
+      expect(query.mock.calls.map(([, params]) => params)).toEqual(asked);
+    }
+  });
+
+  it.each([true, false])(
+    'names the file of a secret only to a service that reads it (%s)',
+    async (reads) => {
+      const older = {
+        kind: 'agent-secret-use' as const,
+        tool: 'WriteSecretsFile' as const,
+        secretNames: ['API_KEY'],
+      };
+      const details = { ...older, displayPath: '.env.local' };
+      const sent: unknown[] = [];
+      const replies =
+        (reply: object) =>
+        (_operation: string, params: unknown): Promise<object> => {
+          sent.push(params);
+          return Promise.resolve(reply);
+        };
+      mockGet.mockResolvedValue({
+        client: {
+          instruction: replies({ state: 'expired' }),
+          query: replies({ pending: [] }),
+          openStream: replies({
+            onFrame: () => (): undefined => undefined,
+            close: () => undefined,
+          }),
+          signal: new AbortController().signal,
+          manifest: {
+            schemaRevisions: new Map([
+              [OPEN, reads ? 3 : 2],
+              ['core.approval.pending.list', reads ? 3 : 2],
+              ['core.approval.pending.events', reads ? 2 : 1],
+            ]),
+          },
+        },
+      });
+      await route.openApprovalInDaemon({
+        ...request,
+        presentation: { ...request.presentation, details },
+      });
+      await route.listApprovalsPendingInDaemon(ids);
+      await route.listEveryApprovalPendingInDaemon({ forPairedDevice: false });
+      const unsubscribe = await route.subscribeApprovalEventsFromDaemon({
+        ...ids,
+        onEvent: () => undefined,
+      });
+      unsubscribe();
+      const [opened, ...asked] = sent;
+      expect(opened).toHaveProperty(
+        'presentation.details',
+        reads ? details : older,
+      );
+      expect(asked).toHaveLength(3);
+      for (const params of asked)
+        if (reads) expect(params).toHaveProperty('secretPlaces', true);
+        else expect(params).not.toHaveProperty('secretPlaces');
+    },
+  );
+
+  it('gets no answer from someone who lost the right to give it meanwhile', async () => {
+    const pool = connections();
+    let eligible = true;
+    const answer = route.respondApprovalInDaemon(
+      { ...denied, decision: { behavior: 'allow', scope: 'once' } },
+      () => eligible,
+    );
+    eligible = false;
+    await expect(answer).rejects.toBeInstanceOf(
+      route.ApprovalResponderIneligibleError,
+    );
+    expect(pool.instruction).not.toHaveBeenCalled();
   });
 });
+
+let nextWindowId = 100;
+const harness = {
+  daemon: sharedApprovalDaemon(),
+  fakeWindow: (): FakeWindow => fakeWindow((nextWindowId += 1)),
+  requestsTo: cardsIn,
+  responder: at,
+  flush,
+  setClientWindow: (window: FakeWindow | null): void =>
+    setDesktopChatWaitPresence(
+      window && { getMainWindow: (): FakeWindow => window },
+    ),
+  attention: mockAttention,
+};
+describeDaemonRequestCards({
+  ...harness,
+  sent,
+  windowCreated: () => {
+    mockAppEvents.emit('browser-window-created');
+  },
+});
+describeDaemonTurnRequests(harness);
+registerApprovalReceiptSaveSuite();
+registerWindowFilePathSuite();

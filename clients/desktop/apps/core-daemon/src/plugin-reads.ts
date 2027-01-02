@@ -7,13 +7,6 @@ import {
   type DataRootPluginReadHostOptions,
 } from '@canopy/core-runtime/node/catalog/plugin-read-handlers';
 
-/*
- * CAN-3166 S8: the daemon's read-only plugin and marketplace read module and
- * operation-progress stream (`core.catalog.plugin.*`). Reads exclusively from
- * the daemon's own `dataRoot` (and read-only bundled resources) without
- * writing, publishing reader leases, or making outbound network requests.
- */
-
 const VALID_BRAND_ID = /^[a-z][a-z0-9]*(?:[-_][a-z0-9]+)*$/;
 const DEV_WALK_MAX_DEPTH = 4;
 
@@ -23,14 +16,6 @@ function normalizeBrandId(brandId: string | undefined): string | undefined {
 
 type BundledResourceFolder = 'skills' | 'plugins';
 
-/**
- * Mirrors desktop's `findDevResourcesDir` lookup order (bounded to 4 ancestor
- * levels):
- * 1. `<root>/.cache/brand/<brandId>/resources/<folder>` (where
- *    `scripts/brand/render-branded-resources.mjs` renders bundled resources in dev)
- * 2. `<root>/packages/desktop-shared/resources/<folder>`
- * 3. `<root>/resources/<folder>`
- */
 function findDevBundledResourceDir(
   folder: BundledResourceFolder,
   startDir: string,
@@ -76,11 +61,6 @@ type BundledResourceOptions = {
   readonly pathExists?: (candidate: string) => boolean;
 };
 
-/**
- * The bundled plugins folder, looked up on its own (CAN-10544): the dev daemon
- * stages only its skills beside the binary, so a sibling of the skills folder
- * would name a folder main never uses, and the catalog fence would refuse it.
- */
 export function resolveDaemonBundledPluginsDir(
   options: BundledResourceOptions = {},
 ): string | undefined {
@@ -109,9 +89,6 @@ function resolveDaemonBundledResourceDir(
   const parentDir = resolve(execDir, '..');
   const execDirName = basename(execDir).toLowerCase();
   const parentDirName = basename(parentDir).toLowerCase();
-  // Packaged Electron launches the core daemon from `Resources/bin` (macOS) or
-  // `resources/bin` (Linux/Windows); packaged CLI layouts may also use `cli`.
-  // Skip the dev walk whenever a packaged layout is detected.
   if (
     (execDirName === 'bin' || execDirName === 'cli') &&
     parentDirName === 'resources'
@@ -122,11 +99,6 @@ function resolveDaemonBundledResourceDir(
   const siblingResources = join(execDir, 'resources', folder);
   if (pathExists(siblingResources)) return siblingResources;
 
-  // Unpackaged desktop development launches the compiled daemon from
-  // `dist/core-daemon/<name>` (2 levels below checkout root), while source runs
-  // execute from `apps/core-daemon/src/*` (3 levels below checkout root). Walk
-  // upward up to 4 levels from `execDir` and `entryDir`, mirroring desktop's
-  // dev resource lookup order (`.cache/brand/<id>/resources/<folder>` first).
   const brandId =
     normalizeBrandId(options.brandId) ??
     normalizeBrandId(env.CANOPY_BRAND) ??

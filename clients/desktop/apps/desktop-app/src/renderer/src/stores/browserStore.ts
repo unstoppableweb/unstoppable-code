@@ -1,25 +1,6 @@
-// ---------------------------------------------------------------------------
-// In-app browser store (renderer-only, per-worktree)
-// ---------------------------------------------------------------------------
-//
-// Owns the renderer-side state for the repeatable Browser panels:
-//   - the flat ordered session list per worktree (`browserOrder`) and the
-//     explicitly active session (`activeBrowserId`)
-//   - authoritative `BrowserSessionSnapshot` mirror per browser id
-//   - lazy hydration of persisted worktree browser state (restored as inert
-//     entries; a live `WebContentsView` is (re)created when a visible
-//     `BrowserPane` mounts — see `ensureLiveView`)
-//   - bounded console / network / recording ring buffers per browser
-//   - inspector visibility + selected inspector tab per browser
-//
-// The main process owns the authoritative session table AND its persistence;
-// this store mirrors it from `browser:event` snapshots and IPC responses.
-// Panel placement is persisted separately in `panel-layout.json`; permanent
-// destruction is driven by the panel lifecycle coordinator
-// (`lib/panels/browser-panel-sync.ts`) calling `destroyBrowser`.
-
 import { create } from 'zustand';
 import { BROWSER_PAGE_CLOSED_MESSAGE } from '@canopy/desktop-shared/browser-profile-error';
+import type { BrowserProfileSelection } from '@canopy/protocol/browser-profiles';
 import type {
   BrowserConsoleEntry,
   BrowserDownloadTransfer,
@@ -51,25 +32,15 @@ import { isWebCoreScope } from '@/lib/chat-authority';
 import { isPairedComputerId } from '@canopy/protocol/authority-qualified-id';
 import { webCoreUnavailable } from '@/stores/chat/web-core/web-core-chat-backend';
 
-/** Scopes main keeps no browser sessions or state for. */
 function hasNoLocalBrowser(projectId: string): boolean {
   return isWebCoreScope(projectId) || isPairedComputerId(projectId);
 }
 
-// ---------------------------------------------------------------------------
-// Constants
-// ---------------------------------------------------------------------------
-
-/** Ring-buffer cap for console entries (mirrors the backend cap). */
 const MAX_CONSOLE_ENTRIES = 500;
-/** Ring-buffer cap for network entries (mirrors the backend cap). */
 const MAX_NETWORK_ENTRIES = 1000;
-/** Ring-buffer cap for recording steps (mirrors the backend cap). */
 const MAX_RECORDING_STEPS = 1000;
-/** Transfers kept per browser (the largest page `listTransfers` returns). */
 const MAX_TRANSFERS = 100;
 
-/** Inspector sub-panels, in display (tab) order. */
 export type BrowserInspectorTabId =
   | 'console'
   | 'network'
@@ -79,52 +50,29 @@ export type BrowserInspectorTabId =
 
 export const DEFAULT_BROWSER_INSPECTOR_TAB: BrowserInspectorTabId = 'console';
 
-/** A captured screenshot surfaced in the inspector's Snapshots panel. */
 export interface BrowserScreenshotEntry {
   id: string;
   filename: string;
   attachmentPath?: string;
   dataUrl?: string;
   capturedAt: number;
-  /** Whether this snapshot has already been staged on the chat draft. */
   attached: boolean;
 }
 
-// ---------------------------------------------------------------------------
-// Types
-// ---------------------------------------------------------------------------
-
-/**
- * Per-worktree browser session state: the normalized flat order, the
- * explicitly active session, the snapshot mirror, and which sessions have a
- * live `WebContentsView` right now.
- */
 export interface WorktreeBrowserBucket {
-  /** Browser ids in stable order (mirrors persisted `browserOrder`). */
   browserOrder: string[];
-  /** Explicitly active browser id, or `null` when none was ever selected. */
   activeBrowserId: string | null;
-  /** Authoritative-ish snapshot mirror keyed by browser id. */
   browsers: Record<string, BrowserSessionSnapshot>;
-  /** Browser ids with a live `WebContentsView` right now. */
   live: ReadonlySet<string>;
-  /** Renderer has been rehydrated from persisted worktree state. */
   hydrated: boolean;
-  /** Present when the last hydration attempt failed (corrupt/future state). */
   hydrationError?: string;
 }
 
-/**
- * Renderer mirror of main's pending browser handoff for one worktree. Main owns
- * the lifecycle; `revision` orders hydration against live events so an older
- * snapshot can never resurrect a released handoff.
- */
 export interface BrowserHandoffMirror {
   handoff: BrowserHandoff | null;
   revision: number;
 }
 
-/** How a handoff event changed the mirror. Only `requested` may draw focus. */
 export type BrowserHandoffEventOutcome =
   | 'requested'
   | 'duplicate'
@@ -134,81 +82,41 @@ export type BrowserHandoffEventOutcome =
 export interface OpenBrowserOptions {
   url?: string;
   themeMode?: BrowserThemeMode;
-  /** An id main allocated for the tab, as for a page's new-window open. */
   browserId?: string;
+  selection?: BrowserProfileSelection;
 }
 
 interface BrowserState {
-  /** Current global URL policy preference for in-app browser navigation. */
   localServersOnly: boolean;
-  /**
-   * Routes ordinary app content links into the selected worktree's built-in
-   * browser. Authentication and explicit external actions bypass it.
-   */
   openAppLinksInBuiltInBrowser: boolean;
-  /** Asks the OS to make this app the default browser for other apps' links. */
   useAsSystemDefaultBrowser: boolean;
-  /** The Browser bar's search engine: a built-in id or a custom engine's. */
   searchEngineId: string;
-  /** Search engines the user added in Settings → Browser. */
   customSearchEngines: readonly BrowserSearchEngine[];
   browserPreferencesLoaded: boolean;
-  /** Keyed by `${projectId}/${worktreeId}`. */
   worktrees: Record<string, WorktreeBrowserBucket>;
-  /** Console ring buffers keyed by browser id. */
   consoleEntries: Record<string, BrowserConsoleEntry[]>;
-  /** Network ring buffers keyed by browser id (upserted by `requestId`). */
   networkEntries: Record<string, BrowserNetworkEntry[]>;
-  /** Recording state keyed by browser id. */
   recordings: Record<string, BrowserRecordingResult>;
-  /** Captured screenshots keyed by browser id (newest last). */
   screenshots: Record<string, BrowserScreenshotEntry[]>;
-  /** App-owned JavaScript dialogs currently blocking a browser page. */
   dialogs: Record<string, BrowserJavaScriptDialog>;
-  /** File choosers an agent's action opened, waiting for an answer. */
   fileChoosers: Record<string, BrowserFileChooser>;
-  /** Prints a page asked for during an agent's action, waiting for an answer. */
   printRequests: Record<string, BrowserPrintRequest>;
-  /** HTTP sign-ins a page waits on, for the user to answer. */
   authRequests: Record<string, BrowserAuthRequest>;
-  /** Inspector visibility keyed by browser id. */
   inspectorOpen: Record<string, boolean>;
-  /** Selected inspector tab keyed by browser id. */
   inspectorTab: Record<string, BrowserInspectorTabId>;
-  /** Last viewed diagnostic timestamps keyed by browser id. */
   diagnosticsSeenAt: Record<string, { console?: number; network?: number }>;
-  /**
-   * This browser's task transfers keyed by browser id, newest first. Kept
-   * across a profile switch: a record belongs to the task, and its owner was
-   * captured when the download started.
-   */
   transfers: Record<string, BrowserTransfer[]>;
-  /** Blocked automatic downloads awaiting **Allow more downloads**. */
   blockedDownloads: Record<string, number>;
-  /** The download whose completion the pane is announcing. */
   downloadToasts: Record<string, BrowserDownloadTransfer>;
-  /**
-   * Browser ids whose backend session is still being created (a renderer
-   * `openBrowser`, a main-driven agent open, or an `ensureLiveView`
-   * rematerialization). Their panes show the opening spinner.
-   */
   openingBrowserIds: Readonly<Record<string, true>>;
-  /** Pending handoffs keyed by `${projectId}/${worktreeId}` (main-owned). */
   browserHandoffs: Readonly<Record<string, BrowserHandoffMirror>>;
 
-  // -- Hydration -------------------------------------------------------------
   hydrateWorktree: (projectId: string, worktreeId: string) => Promise<void>;
-  /**
-   * Re-runs a failed hydration. Clears/replaces the recorded error only when
-   * hydration succeeds, then completes any pending panel-layout migration
-   * recovery for the worktree (see `setBrowserHydrationRecoveryHandler`).
-   */
   retryHydration: (projectId: string, worktreeId: string) => Promise<void>;
   loadBrowserPreferences: () => Promise<void>;
   setLocalServersOnly: (enabled: boolean) => void;
   setOpenAppLinksInBuiltInBrowser: (enabled: boolean) => void;
   setUseAsSystemDefaultBrowser: (enabled: boolean) => void;
-  /** Mirrors the saved search engine choice and the user's own engines. */
   applySearchPreferences: (
     preferences: Pick<
       PreferencesData,
@@ -216,135 +124,54 @@ interface BrowserState {
     >,
   ) => void;
 
-  // -- Session lifecycle -----------------------------------------------------
-  /**
-   * Creates a new backend browser session and mirrors it locally only after
-   * backend success. Never introduces duplicate `browserOrder` entries.
-   */
   createBrowser: (
     projectId: string,
     worktreeId: string,
     options?: { url?: string; themeMode?: BrowserThemeMode },
   ) => Promise<BrowserSessionSnapshot>;
-  /**
-   * Renderer-first open: publishes a placeholder session (URL prefilled)
-   * under a fresh id synchronously, so a bound panel can be placed on the
-   * same frame as the click, then creates the backend session in the
-   * background. `ready` resolves to the live snapshot, or `null` when the
-   * open was cancelled (the tab was closed) or failed (the placeholder then
-   * carries `status: 'failed'` and `lastError`). `ready` never rejects.
-   * Returns `null`, opening nothing, where the in-app browser is unavailable
-   * (a window that shows another computer).
-   */
   openBrowser: (
     projectId: string,
     worktreeId: string,
     options?: OpenBrowserOptions,
   ) => PendingBrowserOpen | null;
-  /**
-   * Publishes a placeholder for a session the MAIN process is creating
-   * (agent `browser.open`), announced by an `open-pending` push event. The
-   * matching `open-requested` event (or `destroyed` on failure) settles it
-   * through {@link BrowserState.settleExternalBrowserOpen}.
-   */
   trackExternalBrowserOpen: (target: {
     projectId: string;
     worktreeId: string;
     browserId: string;
     url?: string;
   }) => void;
-  /** Settles an open tracked by {@link BrowserState.trackExternalBrowserOpen}. */
   settleExternalBrowserOpen: (browserId: string) => void;
-  /**
-   * The user submitted `url` in a tab whose session does not exist yet: show
-   * it loading now. Blank snapshots from the in-flight create keep showing it
-   * until the navigation reports a real URL or fails. Returns whether the
-   * navigation was recorded (false for a live tab, which navigates directly).
-   */
   startPendingNavigation: (browserId: string, url: string) => boolean;
-  /** Drops a pending navigation that never reached the backend. */
   clearPendingNavigation: (browserId: string) => void;
-  /**
-   * Permanently destroys exactly the given session (exact-ID, idempotent).
-   * Local snapshot + keyed UI state are removed after the backend confirms
-   * (destroy errors for an already-gone session are treated as success).
-   */
   destroyBrowser: (
     projectId: string,
     worktreeId: string,
     browserId: string,
   ) => Promise<void>;
-  /**
-   * Explicitly selects (or clears, with `null`) the worktree's active
-   * browser. Deduplicates repeated selections; a failed IPC call does not
-   * claim durable success, so the next focus event naturally retries.
-   */
   setActiveBrowser: (
     projectId: string,
     worktreeId: string,
     browserId: string | null,
   ) => Promise<void>;
-  /**
-   * Release every native view owned by a worktree while retaining the
-   * persisted browser metadata. Used when the last Browser panel for the
-   * worktree unmounts so reopening can recreate fresh views without leaving
-   * Chromium renderer processes behind.
-   */
   releaseWorktreeViews: (projectId: string, worktreeId: string) => void;
-  /**
-   * Ensure a live `WebContentsView` exists for a (persisted or freshly
-   * created) browser id, recreating it via `browser.create` reusing the same
-   * id so saved panel/session references stay valid. Exact-ID; call only for
-   * visible panes or explicit actions that require a view.
-   */
   ensureLiveView: (
     projectId: string,
     worktreeId: string,
     browserId: string,
   ) => Promise<void>;
-  /**
-   * Opens a failed tab again. A tab main already dropped (its page closed
-   * after a profile switch stopped waiting) may still be marked live: it is
-   * rebuilt in a new view that loads its URL, or `url` when given, once, and
-   * this resolves true so the caller loads nothing more. Any other failed
-   * tab keeps its view and resolves false: the caller loads it there. Also
-   * false when it joins a rebuild already under way for an earlier request.
-   */
   reopenLiveView: (
     projectId: string,
     worktreeId: string,
     browserId: string,
     url?: string,
   ) => Promise<boolean>;
-  /**
-   * Mirrors a main-supplied snapshot into the bucket (open-requested push
-   * events), appending it to `browserOrder` when new. Marks the id live.
-   */
   registerBrowserSnapshot: (snapshot: BrowserSessionSnapshot) => void;
-  /**
-   * Drops one session's local snapshot, order entry, live flag, and keyed UI
-   * state WITHOUT calling the backend (used after backend-confirmed
-   * destruction and for independent `destroyed` push events).
-   */
   dropBrowserSession: (
     projectId: string,
     worktreeId: string,
     browserId: string,
   ) => void;
-  /**
-   * Forgets everything held for a worktree, WITHOUT calling the backend, so
-   * its next mount hydrates from persisted state again. Used when main may
-   * replace that state while the worktree is unmounted: sessions kept here
-   * would otherwise be rebound into the restored layout.
-   */
   forgetWorktree: (projectId: string, worktreeId: string) => void;
-  /**
-   * Dev-server / link `Open`: opens a new tab with the URL prefilled through
-   * {@link BrowserState.openBrowser}. Returns synchronously with the targeted
-   * browser id (for immediate exact-ID panel activation), whether this call
-   * created it (for safe rollback), and the background `ready` promise, or
-   * `null` where the in-app browser is unavailable.
-   */
   openUrlFromDevServer: (
     projectId: string,
     worktreeId: string,
@@ -355,7 +182,6 @@ interface BrowserState {
     ready: Promise<BrowserSessionSnapshot | null>;
   } | null;
 
-  // -- Event ingestion (from `browser:event`) --------------------------------
   applySnapshot: (snapshot: BrowserSessionSnapshot) => void;
   appendConsoleEntry: (browserId: string, entry: BrowserConsoleEntry) => void;
   upsertNetworkEntry: (browserId: string, entry: BrowserNetworkEntry) => void;
@@ -380,45 +206,34 @@ interface BrowserState {
     request: BrowserAuthRequest | null,
   ) => void;
 
-  // -- Diagnostics controls --------------------------------------------------
   clearConsole: (browserId: string) => void;
   clearNetwork: (browserId: string) => void;
   clearRecording: (browserId: string) => void;
   acknowledgeConsoleErrors: (browserId: string) => void;
   acknowledgeNetworkFailures: (browserId: string) => void;
 
-  // -- Screenshots -----------------------------------------------------------
   addScreenshot: (browserId: string, entry: BrowserScreenshotEntry) => void;
   markScreenshotAttached: (browserId: string, screenshotId: string) => void;
   removeScreenshot: (browserId: string, screenshotId: string) => void;
 
-  // -- Handoffs --------------------------------------------------------------
-  /** Applies a live handoff push event; never focuses anything itself. */
   applyBrowserHandoffEvent: (
     event: BrowserHandoffEvent,
   ) => BrowserHandoffEventOutcome;
-  /** Restores protection from hydration without replaying any focus. */
   applyBrowserHandoffHydration: (
     projectId: string,
     worktreeId: string,
     hydration: BrowserHandoffHydration,
   ) => void;
 
-  // -- Inspector UI ----------------------------------------------------------
   setInspectorOpen: (browserId: string, open: boolean) => void;
   toggleInspector: (browserId: string) => void;
   setInspectorTab: (browserId: string, tab: BrowserInspectorTabId) => void;
-  /** Opens the inspector on the Files tab (the browser bar's Downloads). */
   openFilesPanel: (browserId: string) => void;
 
-  // -- Transfers ---------------------------------------------------------------
-  /** Loads this browser's transfers from main and merges live updates. */
   hydrateTransfers: (browserId: string) => Promise<void>;
-  /** Applies a `transfer` event or a command result. */
   upsertTransfer: (browserId: string, transfer: BrowserTransfer) => void;
   noteDownloadsBlocked: (browserId: string, blockedCount: number) => void;
   dismissDownloadsBlocked: (browserId: string) => void;
-  /** Resets the page's download rate window and clears the notice. */
   allowMoreDownloads: (browserId: string) => Promise<void>;
   dismissDownloadToast: (browserId: string, transferId: string) => void;
   runTransferCommand: (
@@ -426,32 +241,20 @@ interface BrowserState {
   ) => Promise<BrowserTransferCommandResult>;
 }
 
-/** Result of {@link BrowserState.openBrowser}. */
 export interface PendingBrowserOpen {
   browserId: string;
-  /** Live snapshot once the backend session exists; `null` if cancelled/failed. */
   ready: Promise<BrowserSessionSnapshot | null>;
 }
 
-// ---------------------------------------------------------------------------
-// Helpers
-// ---------------------------------------------------------------------------
-
 const hydrationPromises = new Map<string, Promise<void>>();
 
-/**
- * Backend creations for placeholder sessions, keyed by browser id. `cancelled`
- * is set synchronously by `destroyBrowser` so a create that has not been sent
- * yet is never sent (a destroy that reaches main first would otherwise be
- * followed by a create nobody wants). `settled` resolves when the backend
- * session exists or the open ends.
- */
 interface PendingOpenRecord {
   cancelled: boolean;
   settled: Promise<void>;
   settle: () => void;
 }
 const pendingOpens = new Map<string, PendingOpenRecord>();
+const requestedSelections = new Map<string, BrowserProfileSelection>();
 
 function newPendingOpenRecord(): PendingOpenRecord {
   let settle = (): void => undefined;
@@ -461,12 +264,10 @@ function newPendingOpenRecord(): PendingOpenRecord {
   return { cancelled: false, settled, settle };
 }
 
-/** Whether this placeholder browser was closed while it was still opening. */
 export function isBrowserOpenCancelled(browserId: string): boolean {
   return pendingOpens.get(browserId)?.cancelled === true;
 }
 
-/** Session shown while the backend creates it: URL prefilled, not live. */
 function placeholderSnapshot(
   projectId: string,
   worktreeId: string,
@@ -494,29 +295,18 @@ function placeholderSnapshot(
   };
 }
 
-/**
- * URLs submitted in tabs whose session did not exist yet, keyed by browser id.
- * Blank snapshots (the session being created without a URL) must not replace
- * the submitted URL and its loading state before the navigation lands.
- */
 const pendingNavigations = new Map<string, string>();
 
 function isBlankBrowserUrl(url: string): boolean {
   return url.length === 0 || url === 'about:blank';
 }
 
-/**
- * The latest URL submitted before the session existed that is still waiting
- * to be loaded. Undefined once a snapshot reported that URL (or its failure),
- * i.e. the session's own create already loaded it.
- */
 export function pendingBrowserNavigationUrl(
   browserId: string,
 ): string | undefined {
   return pendingNavigations.get(browserId);
 }
 
-/** Keeps a submitted URL visible over a blank snapshot; clears it otherwise. */
 function withPendingNavigation(
   snapshot: BrowserSessionSnapshot,
 ): BrowserSessionSnapshot {
@@ -529,16 +319,10 @@ function withPendingNavigation(
       (snapshot.loading || snapshot.status !== 'idle')) ||
     (snapshot.status === 'failed' && isBlankBrowserUrl(snapshot.url))
   ) {
-    // The session is loading, loaded or failed to load the submitted URL
-    // itself, or could not be created at all. An idle snapshot that merely
-    // shows the same address (a rebuilt tab's saved one, before it loads an
-    // earlier request) leaves it pending.
     pendingNavigations.delete(snapshot.id);
     return snapshot;
   }
   if (!isBlankBrowserUrl(snapshot.url)) {
-    // A different page (the tab's original URL) is loading; the submitted
-    // URL is navigated once the session exists.
     return snapshot;
   }
   return { ...snapshot, url, status: 'loading', loading: true };
@@ -561,14 +345,11 @@ function withOpening(
   return next;
 }
 interface ActiveSelectionCoordinator {
-  /** Last value confirmed by the main-process persistence authority. */
   confirmedValue: string | null;
-  /** Latest optimistic renderer request. */
   latestValue: string | null;
   latestOk: boolean;
   latestPending: boolean;
   sequence: number;
-  /** Serializes IPC writes so an older slow write cannot win last. */
   tail: Promise<void>;
 }
 
@@ -616,7 +397,6 @@ function browserSearchPreferences(
   };
 }
 
-/** The engine the Browser bar searches with, falling back to Google. */
 export function selectActiveSearchEngine(
   state: Pick<BrowserState, 'searchEngineId' | 'customSearchEngines'>,
 ): BrowserSearchEngine {
@@ -657,7 +437,6 @@ function withLive(
   return next;
 }
 
-/** Restores a persisted snapshot as an inert entry (no live view yet). */
 function inertSnapshot(
   snapshot: BrowserSessionSnapshot,
 ): BrowserSessionSnapshot {
@@ -678,7 +457,6 @@ function errorMessage(error: unknown, fallback: string): string {
     : fallback;
 }
 
-/** Find the `${projectId}/${worktreeId}` bucket containing a browser id. */
 export function findWorktreeKeyForBrowser(
   state: Pick<BrowserState, 'worktrees'>,
   browserId: string,
@@ -721,13 +499,11 @@ function disposeBrowserView(browserId: string): Promise<void> {
     }, 0);
   });
 }
-/** Records a failed backend create on its placeholder (kept, not live). */
 function markBrowserOpenFailed(
   key: string,
   browserId: string,
   message: string,
 ): void {
-  // The submitted URL stays on the tab, so Retry opens it.
   pendingNavigations.delete(browserId);
   useBrowserStore.setState((state) => {
     const bucket = state.worktrees[key];
@@ -757,10 +533,6 @@ function markBrowserOpenFailed(
   });
 }
 
-// ---------------------------------------------------------------------------
-// Migration-recovery seam
-// ---------------------------------------------------------------------------
-
 type HydrationRecoveryHandler = (
   projectId: string,
   worktreeId: string,
@@ -768,20 +540,11 @@ type HydrationRecoveryHandler = (
 
 let hydrationRecoveryHandler: HydrationRecoveryHandler | null = null;
 
-/**
- * Installed by the browser panel-layout migration module so a successful
- * hydration Retry also completes any pending migration recovery (rebinding
- * the recovery placeholder panel and resuming layout persistence).
- */
 export function setBrowserHydrationRecoveryHandler(
   handler: HydrationRecoveryHandler | null,
 ): void {
   hydrationRecoveryHandler = handler;
 }
-
-// ---------------------------------------------------------------------------
-// Store
-// ---------------------------------------------------------------------------
 
 export const useBrowserStore = create<BrowserState>((set, get) => ({
   localServersOnly: false,
@@ -853,14 +616,10 @@ export const useBrowserStore = create<BrowserState>((set, get) => ({
   hydrateWorktree: async (projectId, worktreeId): Promise<void> => {
     const key = worktreeKey(projectId, worktreeId);
     if (get().worktrees[key] === undefined) {
-      // A genuinely fresh bucket must not inherit settled coordinator state
-      // from an earlier lifetime of the same worktree key.
       activeSelectionCoordinators.delete(key);
     }
     let response: LoadWorktreeBrowserStateResponse;
     try {
-      // main keeps browser state for local worktrees only; a web core scope
-      // has none to restore (CAN-6175 D1), nor a paired computer's (CAN-8042).
       response = hasNoLocalBrowser(projectId)
         ? { status: 'missing', state: null }
         : await window.api.browser.loadWorktreeState({
@@ -868,9 +627,6 @@ export const useBrowserStore = create<BrowserState>((set, get) => ({
             worktreeId,
           });
     } catch (error) {
-      // Corrupt/future persisted state (or IPC failure). Record the error so
-      // Browser surfaces can show the recoverable-hydration-failure state; the
-      // persisted file is never rewritten from here.
       const message = errorMessage(
         error,
         'Browser state could not be restored.',
@@ -924,8 +680,6 @@ export const useBrowserStore = create<BrowserState>((set, get) => ({
 
     set((state) => {
       const previous = state.worktrees[key];
-      // Already-live buckets win over a (re)hydrate so we never clobber live
-      // session ids; only fill in when nothing is hydrated yet.
       if (previous?.hydrated) {
         return state;
       }
@@ -952,14 +706,12 @@ export const useBrowserStore = create<BrowserState>((set, get) => ({
         browsers[browserId] = inertSnapshot(snapshot);
         browserOrder.push(browserId);
       }
-      // Defensive: keep snapshots the normalized order somehow missed.
       for (const snapshot of persisted.browsers) {
         if (browsers[snapshot.id] === undefined) {
           browsers[snapshot.id] = inertSnapshot(snapshot);
           browserOrder.push(snapshot.id);
         }
       }
-      // Sessions created locally before hydration finished stay tracked.
       for (const browserId of base.browserOrder) {
         const pending = base.browsers[browserId];
         if (pending !== undefined && browsers[browserId] === undefined) {
@@ -968,8 +720,6 @@ export const useBrowserStore = create<BrowserState>((set, get) => ({
         }
       }
 
-      // A tab the user just opened (still being created) and selected while
-      // hydration ran keeps its selection; it is persisted once it exists.
       const locallyOpenedActive =
         base.activeBrowserId !== null &&
         pendingOpens.has(base.activeBrowserId) &&
@@ -1000,8 +750,6 @@ export const useBrowserStore = create<BrowserState>((set, get) => ({
     });
     const coordinator = activeSelectionCoordinators.get(key);
     if (coordinator !== undefined && !coordinator.latestPending) {
-      // A fresh authoritative hydration supersedes any settled selection
-      // bookkeeping retained for this worktree key.
       activeSelectionCoordinators.delete(key);
     }
   },
@@ -1013,8 +761,6 @@ export const useBrowserStore = create<BrowserState>((set, get) => ({
     if (!bucket?.hydrated) {
       return;
     }
-    // Success: also complete any pending panel-layout migration recovery so
-    // the recovery placeholder panel is replaced with real bound panels.
     await hydrationRecoveryHandler?.(projectId, worktreeId);
   },
 
@@ -1037,9 +783,6 @@ export const useBrowserStore = create<BrowserState>((set, get) => ({
   },
 
   openBrowser: (projectId, worktreeId, options): PendingBrowserOpen | null => {
-    // No placeholder for a session that can never be created here: its tab
-    // could not render, and its rollback would need the blocked destroy.
-    // A web core scope has no main-side browser sessions either.
     if (!isInAppBrowserAvailable() || hasNoLocalBrowser(projectId)) {
       return null;
     }
@@ -1048,6 +791,8 @@ export const useBrowserStore = create<BrowserState>((set, get) => ({
     const url = options?.url ?? '';
     const record = newPendingOpenRecord();
     pendingOpens.set(browserId, record);
+    if (options?.selection)
+      requestedSelections.set(browserId, options.selection);
     set((state) => {
       const bucket = state.worktrees[key] ?? emptyBucket();
       return {
@@ -1075,8 +820,6 @@ export const useBrowserStore = create<BrowserState>((set, get) => ({
         ),
       };
     });
-    // A view created after the worktree released its views (the user left
-    // before the backend finished) is disposed again, as in `ensureLiveView`.
     const epoch = liveViewEpochs.get(key) ?? 0;
     const tracked = (): BrowserSessionSnapshot | undefined =>
       get().worktrees[key]?.browsers[browserId];
@@ -1096,7 +839,9 @@ export const useBrowserStore = create<BrowserState>((set, get) => ({
           browserId,
           ...(url.length > 0 ? { url } : {}),
           ...(options?.themeMode ? { themeMode: options.themeMode } : {}),
+          ...(options?.selection ? { selection: options.selection } : {}),
         });
+        requestedSelections.delete(browserId);
       } catch (error) {
         if (!record.cancelled) {
           markBrowserOpenFailed(
@@ -1123,7 +868,6 @@ export const useBrowserStore = create<BrowserState>((set, get) => ({
                 ...bucket,
                 browsers: {
                   ...bucket.browsers,
-                  // Keep a URL the user submitted so the recreated view loads it.
                   [browserId]: inertSnapshot(withPendingNavigation(snapshot)),
                 },
                 live: withLive(bucket.live, browserId, false),
@@ -1249,19 +993,14 @@ export const useBrowserStore = create<BrowserState>((set, get) => ({
   },
 
   destroyBrowser: async (projectId, worktreeId, browserId): Promise<void> => {
-    // Closing a tab that is still opening: a create that has not been sent
-    // is never sent. One already in flight is cancelled by main's destroy.
     const pendingOpen = pendingOpens.get(browserId);
     if (pendingOpen !== undefined) {
       pendingOpen.cancelled = true;
     }
-    // Hide/detach presentation first, then request permanent destruction.
+    requestedSelections.delete(browserId);
     await window.api.browser
       .setVisible({ browserId, visible: false })
       .catch(() => undefined);
-    // The service treats an already-destroyed/unknown id as success. Any
-    // rejection is therefore a material persistence/cleanup failure and
-    // must leave renderer state intact so destruction remains retryable.
     await window.api.browser.destroy({ browserId });
     get().dropBrowserSession(projectId, worktreeId, browserId);
   },
@@ -1270,15 +1009,11 @@ export const useBrowserStore = create<BrowserState>((set, get) => ({
     const key = worktreeKey(projectId, worktreeId);
     const bucket = get().worktrees[key];
     if (browserId !== null && bucket?.browsers[browserId] === undefined) {
-      // Unknown ids are not selections. Do not optimistically mutate and do
-      // not send a guaranteed-to-reject ownership request to the backend.
       return;
     }
     const pendingOpen =
       browserId !== null ? pendingOpens.get(browserId) : undefined;
     if (browserId !== null && pendingOpen !== undefined) {
-      // Main does not know this id until its create lands. Select it locally
-      // now and persist once it exists, unless the user moved on meanwhile.
       set((state) => {
         const current = state.worktrees[key];
         if (!current || current.activeBrowserId === browserId) {
@@ -1298,8 +1033,6 @@ export const useBrowserStore = create<BrowserState>((set, get) => ({
         settled.live.has(browserId) &&
         !pendingOpens.has(browserId)
       ) {
-        // The local selection above never reached the backend; do not let
-        // the dedupe treat it as confirmed.
         const coordinator = activeSelectionCoordinatorFor(key, browserId);
         if (
           coordinator.latestValue === browserId &&
@@ -1323,8 +1056,6 @@ export const useBrowserStore = create<BrowserState>((set, get) => ({
         return;
       }
       if (coordinator.latestPending) {
-        // Pointer + focus capture commonly report the same interaction. Share
-        // the queued request instead of appending duplicate persistence work.
         return coordinator.tail;
       }
     }
@@ -1360,9 +1091,6 @@ export const useBrowserStore = create<BrowserState>((set, get) => ({
         if (coordinator.sequence !== sequence) {
           return;
         }
-        // The latest write failed. Restore the last value that actually
-        // reached the backend; an earlier queued failure never rolls back a
-        // newer optimistic tab selection.
         coordinator.latestOk = false;
         coordinator.latestPending = false;
         const confirmedValue = coordinator.confirmedValue;
@@ -1442,9 +1170,6 @@ export const useBrowserStore = create<BrowserState>((set, get) => ({
     const release = Promise.all(
       browserIds.map((browserId) => disposeBrowserView(browserId)),
     ).then(() => {
-      // A final native title/load event can publish a snapshot while main
-      // persists and closes the views, marking them live again. Complete the
-      // release before ensureLiveView checks whether recreation is needed.
       if (liveViewEpochs.get(key) !== epoch) {
         return;
       }
@@ -1480,9 +1205,6 @@ export const useBrowserStore = create<BrowserState>((set, get) => ({
     url,
   ): Promise<boolean> => {
     const key = worktreeKey(projectId, worktreeId);
-    // Only a tab main already dropped is rebuilt. An ordinary failed load
-    // keeps its view, and its page's own unload handling: the caller loads
-    // it again there.
     if (
       get().worktrees[key]?.browsers[browserId]?.lastError !==
       BROWSER_PAGE_CLOSED_MESSAGE
@@ -1490,7 +1212,6 @@ export const useBrowserStore = create<BrowserState>((set, get) => ({
       await get().ensureLiveView(projectId, worktreeId, browserId);
       return false;
     }
-    // A rebuild already under way loads an earlier request's address.
     const joined = ensureViewPromises.has(browserId);
     set((state) => {
       const current = state.worktrees[key];
@@ -1502,11 +1223,8 @@ export const useBrowserStore = create<BrowserState>((set, get) => ({
         },
       };
     });
-    // A typed address replaces the saved one before the view is built.
     if (url !== undefined) get().startPendingNavigation(browserId, url);
     await get().ensureLiveView(projectId, worktreeId, browserId);
-    // The newest typed address wins: a later one stays pending for its own
-    // request.
     if (url !== undefined && pendingBrowserNavigationUrl(browserId) === url)
       get().clearPendingNavigation(browserId);
     return !joined && get().worktrees[key]?.live.has(browserId) === true;
@@ -1520,8 +1238,6 @@ export const useBrowserStore = create<BrowserState>((set, get) => ({
     }
     const pendingOpen = pendingOpens.get(browserId);
     if (pendingOpen !== undefined) {
-      // The session is being opened; its outcome (live, failed, or closed)
-      // is final for this call. A failed open is retried explicitly.
       await pendingOpen.settled;
       return;
     }
@@ -1543,6 +1259,7 @@ export const useBrowserStore = create<BrowserState>((set, get) => ({
     }
     const desiredUrl = bucket.browsers[browserId]?.url;
     const themeMode = bucket.browsers[browserId]?.themeMode;
+    const requestedSelection = requestedSelections.get(browserId);
     const request = { epoch, promise: Promise.resolve() };
     set((state) => ({
       openingBrowserIds: withOpening(state.openingBrowserIds, browserId, true),
@@ -1555,7 +1272,9 @@ export const useBrowserStore = create<BrowserState>((set, get) => ({
           browserId,
           ...(desiredUrl && desiredUrl.length > 0 ? { url: desiredUrl } : {}),
           ...(themeMode ? { themeMode } : {}),
+          ...(requestedSelection ? { selection: requestedSelection } : {}),
         });
+        requestedSelections.delete(browserId);
         if ((liveViewEpochs.get(key) ?? 0) !== epoch) {
           await disposeBrowserView(browserId);
           return;
@@ -1674,6 +1393,7 @@ export const useBrowserStore = create<BrowserState>((set, get) => ({
       pendingOpens.delete(browserId);
       pendingOpen.settle();
     }
+    requestedSelections.delete(browserId);
     pendingNavigations.delete(browserId);
     discardDiagnostics(browserId);
     discardTransfers(browserId);
@@ -1688,8 +1408,6 @@ export const useBrowserStore = create<BrowserState>((set, get) => ({
     createdNewSession: boolean;
     ready: Promise<BrowserSessionSnapshot | null>;
   } | null => {
-    // The task default profile is resolved by main for each new logical tab.
-    // URL equality alone cannot select an existing tab's account.
     const opened = get().openBrowser(projectId, worktreeId, { url: hit.url });
     return opened === null ? null : { ...opened, createdNewSession: true };
   },
@@ -1715,7 +1433,6 @@ export const useBrowserStore = create<BrowserState>((set, get) => ({
       const key = worktreeKey(snapshot.projectId, snapshot.worktreeId);
       const bucket = state.worktrees[key];
       if (!bucket || bucket.browsers[snapshot.id] === undefined) {
-        // Snapshot for a browser we do not track (already removed) — ignore.
         return state;
       }
       return {
@@ -1904,8 +1621,6 @@ export const useBrowserStore = create<BrowserState>((set, get) => ({
   },
 
   clearNetwork: (browserId): void => {
-    // No backend "clear network" channel exists; the inspector renders the
-    // renderer-side mirror, so clearing the local ring buffer is sufficient.
     set((state) => {
       if (state.networkEntries[browserId] === undefined) {
         return state;
@@ -2031,7 +1746,6 @@ export const useBrowserStore = create<BrowserState>((set, get) => ({
       outcome = 'released';
       handoff = null;
     } else {
-      // A stale release must never clear a replacement handoff.
       outcome = 'ignored';
       handoff = previous;
     }
@@ -2088,8 +1802,6 @@ export const useBrowserStore = create<BrowserState>((set, get) => ({
 
   hydrateTransfers: async (browserId): Promise<void> => {
     const requestedAt = transferUpdateSequence;
-    // The newest page, and every download that can still finish, however
-    // old: those keep their row and their Cancel.
     const [newest, running, interrupted] = await Promise.all([
       window.api.browser.listTransfers({ browserId, limit: MAX_TRANSFERS }),
       listUnfinishedTransfers(browserId, 'in_progress'),
@@ -2100,8 +1812,6 @@ export const useBrowserStore = create<BrowserState>((set, get) => ({
       const byId = new Map(current.map((transfer) => [transfer.id, transfer]));
       for (const listed of [...newest.transfers, ...running, ...interrupted]) {
         const existing = byId.get(listed.id);
-        // An event that arrived while the list was loading is newer than
-        // the listed record.
         const updatedSince =
           (transferUpdatedAt.get(transferKey(browserId, listed.id)) ?? -1) >=
           requestedAt;
@@ -2203,10 +1913,6 @@ export const useBrowserStore = create<BrowserState>((set, get) => ({
   },
 }));
 
-/**
- * Monotonic counter stamped on each live transfer update, so a list that was
- * requested before an update cannot overwrite it when it resolves.
- */
 let transferUpdateSequence = 0;
 const transferUpdatedAt = new Map<string, number>();
 
@@ -2226,7 +1932,6 @@ function isFinalTransfer(transfer: BrowserTransfer): boolean {
   );
 }
 
-/** A finished record never moves back to a running state. */
 function mergeTransfer(
   existing: BrowserTransfer | undefined,
   incoming: BrowserTransfer,
@@ -2237,10 +1942,6 @@ function mergeTransfer(
   return incoming;
 }
 
-/**
- * Newest first, capped at MAX_TRANSFERS. The cap drops only finished records:
- * a running download stays listed, with its Cancel, however old it is.
- */
 function orderTransfers(transfers: BrowserTransfer[]): BrowserTransfer[] {
   const sorted = [...transfers].sort((a, b) => b.startedAt - a.startedAt);
   let finishedRoom =
@@ -2253,13 +1954,8 @@ function orderTransfers(transfers: BrowserTransfer[]): BrowserTransfer[] {
   });
 }
 
-/** How many pages of one status a load reads, at most. */
 const MAX_TRANSFER_PAGES = 50;
 
-/**
- * Every transfer with this status that can still finish, read page by page:
- * an interrupted list mixes resumable downloads with finished ones.
- */
 async function listUnfinishedTransfers(
   browserId: string,
   status: 'in_progress' | 'interrupted',
@@ -2280,7 +1976,6 @@ async function listUnfinishedTransfers(
   return unfinished;
 }
 
-/** Drop the transfer mirror for a removed browser id. */
 function discardTransfers(browserId: string): void {
   Array.from(transferUpdatedAt.keys())
     .filter((key) => key.startsWith(`${browserId}\0`))
@@ -2296,7 +1991,6 @@ function discardTransfers(browserId: string): void {
   });
 }
 
-/** Drop all diagnostics/inspector state for a removed browser id. */
 function discardDiagnostics(browserId: string): void {
   useBrowserStore.setState((state) => {
     const consoleEntries = { ...state.consoleEntries };
@@ -2343,9 +2037,13 @@ function latestConsoleErrorTimestamp(
 ): number | undefined {
   return state.consoleEntries[browserId]
     ?.filter((entry) => entry.level === 'error')
-    .reduce<
-      number | undefined
-    >((latest, entry) => (latest === undefined ? entry.timestamp : Math.max(latest, entry.timestamp)), undefined);
+    .reduce<number | undefined>(
+      (latest, entry) =>
+        latest === undefined
+          ? entry.timestamp
+          : Math.max(latest, entry.timestamp),
+      undefined,
+    );
 }
 
 function latestNetworkFailureTimestamp(
@@ -2354,14 +2052,14 @@ function latestNetworkFailureTimestamp(
 ): number | undefined {
   return state.networkEntries[browserId]
     ?.filter((entry) => entry.failed === true)
-    .reduce<
-      number | undefined
-    >((latest, entry) => (latest === undefined ? entry.timestamp : Math.max(latest, entry.timestamp)), undefined);
+    .reduce<number | undefined>(
+      (latest, entry) =>
+        latest === undefined
+          ? entry.timestamp
+          : Math.max(latest, entry.timestamp),
+      undefined,
+    );
 }
-
-// ---------------------------------------------------------------------------
-// Selectors / derived helpers
-// ---------------------------------------------------------------------------
 
 export function selectBrowserBucket(
   state: BrowserState,
@@ -2371,7 +2069,6 @@ export function selectBrowserBucket(
   return state.worktrees[worktreeKey(projectId, worktreeId)];
 }
 
-/** The worktree's pending browser handoff, if main reported one. */
 export function selectBrowserHandoff(
   state: Pick<BrowserState, 'browserHandoffs'>,
   projectId: string,
@@ -2382,7 +2079,6 @@ export function selectBrowserHandoff(
   );
 }
 
-/** One browser's snapshot, resolved by exact id within its worktree bucket. */
 export function selectBrowserSnapshot(
   state: Pick<BrowserState, 'worktrees'>,
   projectId: string,
@@ -2394,11 +2090,6 @@ export function selectBrowserSnapshot(
   ];
 }
 
-/**
- * Whether exactly this browser is loading a navigation with a live view.
- * Per-browser on purpose: one session's loading state must not rerender or
- * light up unrelated Browser tabs.
- */
 export function useBrowserLoading(browserId: string | undefined): boolean {
   return useBrowserStore((state) => {
     if (browserId === undefined) {
@@ -2407,8 +2098,6 @@ export function useBrowserLoading(browserId: string | undefined): boolean {
     for (const bucket of Object.values(state.worktrees)) {
       const snapshot = bucket.browsers[browserId];
       if (snapshot !== undefined) {
-        // Not while the session itself is still being set up: the pane shows
-        // that state, and the tab dot is for page loads only.
         return (
           snapshot.loading &&
           bucket.live.has(browserId) &&
@@ -2420,7 +2109,6 @@ export function useBrowserLoading(browserId: string | undefined): boolean {
   });
 }
 
-/** Count of recent console entries at `error` level for a browser. */
 export function selectConsoleErrorCount(
   state: BrowserState,
   browserId: string,
@@ -2432,7 +2120,6 @@ export function selectConsoleErrorCount(
   return entries.filter((entry) => entry.level === 'error').length;
 }
 
-/** Count of recent failed network requests for a browser. */
 export function selectFailedRequestCount(
   state: BrowserState,
   browserId: string,
@@ -2472,10 +2159,6 @@ export function selectUnreadFailedRequestCount(
   ).length;
 }
 
-/**
- * Downloads still in flight for a browser: running, paused, or interrupted
- * with a resume available this session.
- */
 export function isActiveTransfer(transfer: BrowserTransfer): boolean {
   return !isFinalTransfer(transfer);
 }

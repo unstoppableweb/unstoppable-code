@@ -1,10 +1,3 @@
-/*
- * Reusable host/runtime port slot for provider boundaries (CAN-9909, Lane 3 PR 6).
- *
- * Matches the single-host configuration and Jest lazy-resolver semantics of
- * `AgentSessionHostPort` / `AgentSessionRuntimePort`.
- */
-
 export interface PortSlot<T> {
   configure(value: T): void;
   has(): boolean;

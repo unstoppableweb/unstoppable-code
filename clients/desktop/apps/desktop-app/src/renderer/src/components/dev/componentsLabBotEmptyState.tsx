@@ -1,101 +1,85 @@
 import type { JSX } from 'react';
-import { EMPTY_BOT_TRIGGER_SETTINGS } from '@canopy/protocol/bots/bot-triggers';
-import {
-  BOT_EMPTY_STATE_COPY,
-  BotEmptyState,
-  NOTHING_STARTS_BOT,
-  botStartsWhen,
-  type BotEmptyStateProps,
-} from '@canopy/ui-app/bots';
+import { APP_ADVISOR_BOT_ID } from '@canopy/protocol/chat-targets';
+import { BotEmptyState, type BotEmptyStateProps } from '@canopy/ui-app/bots';
 import { BotGlyph } from '@canopy/ui-shared/components';
 import { SpecimenCell, SpecimenPanel } from './componentsLabParts';
 
 const noop = (): void => undefined;
 
-/** The Web Portal's: nothing can be changed there. */
 const READ_ONLY: BotEmptyStateProps = {
-  avatar: <BotGlyph value={{ kind: 'default' }} size="md" />,
+  avatar: <BotGlyph value={{ kind: 'default' }} botId="ci-fixer" size="xl" />,
   name: 'CI fixer',
   isDefault: false,
   description:
     'Looks into failed CI runs, finds the cause and fixes real failures.',
-  pinCount: 2,
-  pinNames: ['canopy', 'web'],
-  startsWhen: NOTHING_STARTS_BOT,
-  triggersTab: true,
-  hint: BOT_EMPTY_STATE_COPY.hint,
 };
 
 const CUSTOM: BotEmptyStateProps = { ...READ_ONLY, onEdit: noop };
-
-const STARTED = botStartsWhen({
-  triggers: {
-    ...EMPTY_BOT_TRIGGER_SETTINGS,
-    github: {
-      events: { ci_failed: true, pr_merged: false, review_requested: true },
-    },
-  },
-  answersTelegram: true,
-  schedules: [
-    {
-      id: 'routine-1',
-      name: 'Standup summary',
-      kind: 'chat',
-      schedule: { kind: 'cron', expression: '0 9 * * 1-5' },
-      status: { kind: 'on' },
-      local: true,
-      switchable: true,
-    },
-  ],
-});
 
 const states: readonly {
   readonly label: string;
   readonly props: BotEmptyStateProps;
 }[] = [
   {
-    label: 'Orchestrator: no pencil on Starts when or Works in',
+    label: 'Orchestrator with its default job',
     props: {
       ...CUSTOM,
+      avatar: (
+        <BotGlyph
+          value={{ kind: 'default' }}
+          botId={APP_ADVISOR_BOT_ID}
+          size="xl"
+        />
+      ),
       name: 'Orchestrator',
       isDefault: true,
       description: null,
-      pinCount: 0,
-      pinNames: [],
     },
   },
-  { label: 'Custom Bot, only messages start it', props: CUSTOM },
   {
-    label: 'Triggers, Telegram and a schedule; Mode (Bot modes on)',
+    label: 'Custom Bot with a description',
+    props: CUSTOM,
+  },
+  {
+    label: 'Bot mode',
     props: {
       ...CUSTOM,
-      startsWhen: STARTED,
       mode: { label: 'Asks first', onEdit: noop },
     },
   },
   {
-    label: 'No job, no project',
-    props: { ...CUSTOM, description: null, pinCount: 0, pinNames: [] },
+    label: 'Bot mode still loading',
+    props: { ...CUSTOM, mode: 'loading' },
   },
   {
-    label: 'Long text; pins whose names are unknown',
+    label: 'Bot mode without Customize',
+    props: { ...READ_ONLY, mode: { label: 'Asks first', onEdit: noop } },
+  },
+  {
+    label: 'Bot mode that is read only',
+    props: { ...READ_ONLY, mode: { label: 'Asks first' } },
+  },
+  {
+    label: 'First message prompt',
+    props: { ...CUSTOM, description: null },
+  },
+  {
+    label: 'Long name and description',
     props: {
       ...CUSTOM,
       name: 'A Bot with a very long name that keeps going past the header',
+      mode: { label: 'Decides small things', onEdit: noop },
       description:
         'Reads every deploy notice across all of the projects it is pinned to, checks each rollout went out cleanly, compares error rates before and after, and flags anything that looks off.',
-      pinCount: 3,
-      pinNames: null,
-      startsWhen: STARTED,
     },
   },
   {
-    label: 'Web Portal: read only, no pencils or Mode',
-    props: {
-      ...READ_ONLY,
-      startsWhen: STARTED,
-      hint: BOT_EMPTY_STATE_COPY.hintPlain,
-    },
+    label: 'Web Portal with a description',
+    props: READ_ONLY,
+  },
+  {
+    label: 'Web Portal with a first message prompt',
+    props: { ...READ_ONLY, description: null },
   },
 ];
 
@@ -103,7 +87,7 @@ export function BotEmptyStateSpecimen(): JSX.Element {
   return (
     <SpecimenPanel
       title="Bot empty state"
-      hint="An empty Bot chat. Hover or focus a pencil to read Edit in settings; the grid takes 1, 2 or 3 columns with its width."
+      hint="Customize opens the Bot's settings. The Web Portal has no Customize button because Bot settings are read only there."
     >
       {states.map((state) => (
         <SpecimenCell key={state.label} label={state.label}>

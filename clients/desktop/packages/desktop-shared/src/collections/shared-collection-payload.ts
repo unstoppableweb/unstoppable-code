@@ -1,32 +1,7 @@
-// ---------------------------------------------------------------------------
-// Shared Collection conversion + editable-state helpers.
-//
-// This module is the renderer's bridge between three Collection
-// representations:
-//
-//   1. Local `CollectionConfig`         (window.collections.loadCollection)
-//   2. Remote `SharedCollectionDetail`  (window.collections.getShared)
-//   3. `EditableSharedCollection`       (UI edit state in the renderer)
-//
-// The Edit flow operates on `EditableSharedCollection` and not on the local
-// `CollectionConfig`, because hydrating from a local config would lose every
-// linked custom skill's remote `skillId` — the next PUT would silently fork
-// each one into a new draft custom skill. The `EditableSharedCollection`
-// preserves the remote identity for linked custom skills and exposes a
-// distinct `EditableDraftCustomSkillItem` for genuinely new entries.
-//
-// `buildSharedCollectionPayload` is the single entrypoint that converts an
-// editable (or local first-time-share) collection into the
-// `SharedCollectionWriteDocument` + `customSkills` pair expected by
-// `window.collections.{createShared,updateShared}`. It enforces the MCP
-// blocking rule with the exact required copy.
-// ---------------------------------------------------------------------------
-
 import {
   MCP_SHARE_BLOCKED_MESSAGE,
   type SharedCollectionCustomSkillPayload,
   type SharedCollectionDetail,
-  type SharedCollectionItem,
   type SharedCollectionWriteDocument,
   type SharedCollectionWriteItem,
 } from '@canopy/protocol/collections';
@@ -34,9 +9,8 @@ import type {
   CollectionConfig,
   CollectionSkillRef,
   CollectionPluginRef,
-  CollectionMcpRef,
 } from '../types/collections';
-import type { InstalledSkillInfo, SharedSkillDetail } from '../types/skills';
+import type { InstalledSkillInfo } from '../types/skills';
 import type { ShareablePluginSource } from '../types/plugin-refs';
 import {
   BUILTIN_PLUGIN_MARKETPLACE_SOURCE_URL,
@@ -52,16 +26,6 @@ import type { PipelinePackageEnvironmentRequirement } from '@canopy/protocol/pip
 
 export { MCP_SHARE_BLOCKED_MESSAGE };
 
-// ---------------------------------------------------------------------------
-// Editable state types.
-//
-// `kind` is the renderer-side discriminator. It is intentionally distinct from
-// the wire shape's `type` so the conversion helper can tell a freshly added
-// draft custom skill (`draft_custom_skill`) apart from a previously linked
-// shared skill (`linked_custom_skill`). The latter must round-trip with its
-// remote `skillId` so the server does not re-create a fork.
-// ---------------------------------------------------------------------------
-
 export interface EditableExternalSkillItem {
   kind: 'external_skill';
   source: ShareablePluginSource;
@@ -76,12 +40,6 @@ export interface EditableExternalPluginItem {
   required?: boolean;
 }
 
-/**
- * Previously linked custom skill. Carries the remote `skillId`, the latest
- * `contentHash` we last fetched, and the skill name as stored on the server.
- * On save this becomes a `{ type: 'custom_skill', skillId, ... }` write-side
- * item — no payload entry — preserving link identity.
- */
 export interface EditableLinkedCustomSkillItem {
   kind: 'linked_custom_skill';
   skillId: string;
@@ -90,18 +48,10 @@ export interface EditableLinkedCustomSkillItem {
   required?: boolean;
 }
 
-/**
- * Newly added custom skill (during edit, or first-time share). No remote
- * identity yet. The renderer assigns a stable `clientKey` per UI item so
- * retries do not fork the draft; the server resolves the draft into a stored
- * `CustomSkill` on persist.
- */
 export interface EditableDraftCustomSkillItem {
   kind: 'draft_custom_skill';
   clientKey: string;
-  /** Local custom-skill id (e.g. `custom:app/<name>`) for `readRawSkill`. */
   localSkillId: string;
-  /** Local custom-skill name; used as the wire `skill_name` field. */
   skillName: string;
   required?: boolean;
 }
@@ -113,16 +63,11 @@ export type EditableCollectionItem =
   | EditableDraftCustomSkillItem;
 
 export interface EditableSharedCollection {
-  /** `SharedCollectionSummary.id` — empty string when not yet persisted. */
   remoteId: string;
   name: string;
   description: string;
   items: EditableCollectionItem[];
 }
-
-// ---------------------------------------------------------------------------
-// Hydration: SharedCollectionDetail -> EditableSharedCollection.
-// ---------------------------------------------------------------------------
 
 export interface HydrationWarning {
   index: number;
@@ -134,18 +79,6 @@ export interface HydratedEditableSharedCollection {
   warnings: HydrationWarning[];
 }
 
-/**
- * Hydrate a remote `SharedCollectionDetail` into renderer edit state.
- *
- * Each linked custom skill becomes an `EditableLinkedCustomSkillItem` carrying
- * the remote `skillId` and `contentHash`. The matching entry in
- * `detail.customSkills` is consumed only by the read-only viewer; it is NOT
- * converted to a draft. This is the critical step that prevents the share
- * conversion from emitting duplicate drafts on save.
- *
- * Unknown item types are dropped from the editable state but surfaced as
- * warnings so the Edit UI can refuse to save until the user removes them.
- */
 export function hydrateEditableSharedCollection(
   detail: SharedCollectionDetail,
 ): HydratedEditableSharedCollection {
@@ -209,47 +142,19 @@ export function hydrateEditableSharedCollection(
   };
 }
 
-// ---------------------------------------------------------------------------
-// Share conversion.
-// ---------------------------------------------------------------------------
-
 export interface SharedCollectionConversionInput {
-  /** Display name and description forwarded into the wire document. */
   name: string;
   description: string;
-  /** Editable items (preserve order; canonical JSON preserves it on the wire). */
   items: EditableCollectionItem[];
-  /**
-   * Catalog of locally installed custom skills used to read raw bytes for
-   * `draft_custom_skill` items. The caller supplies this to keep the helper
-   * pure (no `window.skills` access in this module).
-   */
   customSkillReader: (localSkillId: string) => Promise<string>;
 }
 
 export interface SharedCollectionConversionResult {
   rawCollection: string;
   customSkills: SharedCollectionCustomSkillPayload[];
-  /** The document `rawCollection` serializes. */
   document: SharedCollectionWriteDocument;
 }
 
-/**
- * Build the wire payload for `window.collections.{createShared,updateShared}`.
- *
- * Behavior:
- *   - draft custom skills are read through the supplied `customSkillReader`
- *     (which must call `window.skills.readRawSkill` — the exact SKILL.md bytes
- *     are what the server hashes);
- *   - previously linked custom skills are emitted as `{ type: 'custom_skill',
- *     skillId, ... }` items with no payload entry, preserving link identity;
- *   - canonical JSON preserves item order.
- *
- * Throws on:
- *   - any item type that cannot be expressed as a portable share ref;
- *   - duplicate `clientKey`s across draft items (the server pairs payloads to
- *     items by `clientKey`).
- */
 export async function buildSharedCollectionPayload(
   input: SharedCollectionConversionInput,
 ): Promise<SharedCollectionConversionResult> {
@@ -326,29 +231,11 @@ export async function buildSharedCollectionPayload(
   };
 }
 
-// ---------------------------------------------------------------------------
-// Local -> editable conversion (first-time share path).
-// ---------------------------------------------------------------------------
-
 export interface ConvertLocalCollectionInput {
   config: CollectionConfig;
-  /** Local custom-skill metadata catalog (from `window.skills.loadSkills`). */
   installedSkills: InstalledSkillInfo[];
-  /**
-   * Marketplace catalog used to resolve portable plugin refs. Its `plugins`
-   * give a plugin's listed name (CAN-10032).
-   */
   marketplaces: ReadonlyArray<CollectionShareMarketplace>;
-  /**
-   * Optional plugin catalog used to look up plugin metadata when only the
-   * marketplace id is recorded (current local Collections store
-   * `{ marketplaceId, pluginName }`).
-   */
   plugins?: PluginInfo[];
-  /**
-   * Generator for stable client keys. Defaults to `crypto.randomUUID` when
-   * available. Pass a deterministic stub from tests.
-   */
   generateClientKey?: () => string;
 }
 
@@ -357,23 +244,6 @@ export interface ConvertLocalCollectionResult {
   environmentRequirements: PipelinePackageEnvironmentRequirement[];
 }
 
-/**
- * Convert a local `CollectionConfig` into an `EditableSharedCollection` for
- * first-time sharing. The resulting editable state contains:
- *
- *   - `external_skill` items for built-in / GitHub-backed skills (resolved
- *     through the installed-skill catalog's `shareableSource`);
- *   - `draft_custom_skill` items for `custom:app/...` and local-filesystem
- *     skills (each with a fresh client key);
- *   - `external_plugin` items for built-in or GitHub-backed marketplace
- *     plugins.
- *
- * MCP server refs become named environment requirements; their configuration
- * and credentials are never embedded in the shared Collection.
- *
- * Throws on any unshareable skill / plugin ref other than a local-filesystem skill
- *     (for example, an unsupported marketplace).
- */
 export function convertLocalCollectionToEditable(
   input: ConvertLocalCollectionInput,
 ): ConvertLocalCollectionResult {
@@ -458,7 +328,6 @@ function skillRefToEditable(
   };
 }
 
-/** A marketplace as a Collection share reads it. */
 export interface CollectionShareMarketplace {
   readonly id: string;
   readonly sourceUrl: string;
@@ -477,8 +346,6 @@ function pluginRefToEditable(
       `Cannot share Collection: marketplace for plugin "${ref.pluginName}" is not installed locally.`,
     );
   }
-  // Named as its marketplace lists it, which another computer can install
-  // (CAN-10032).
   const row = marketplace.plugins?.find(({ name }) => name === ref.pluginName);
   const pluginName =
     row === undefined
@@ -494,12 +361,6 @@ function pluginRefToEditable(
       pluginName,
     };
   }
-  // STRICT parse, not the permissive `parseGitHubRepo`: a shared Collection is
-  // uploaded to Cloud and read by recipients, so a marketplace URL carrying
-  // userinfo, a query or a fragment must be REFUSED rather than normalized
-  // into a public reference. The error deliberately omits `sourceUrl` — it is
-  // the very thing that may hold the credential, and this message reaches the
-  // browser (review on #3180).
   const repo = parseShareableGitHubSource(marketplace.sourceUrl);
   if (!repo) {
     throw new Error(
@@ -513,50 +374,8 @@ function pluginRefToEditable(
   };
 }
 
-// ---------------------------------------------------------------------------
-// Post-save rehydration helper. Used after `updateShared` succeeds to refresh
-// the editable state with the now-assigned remote skillIds for any drafts.
-// ---------------------------------------------------------------------------
-
 export function rehydrateAfterSave(
   detail: SharedCollectionDetail,
 ): EditableSharedCollection {
   return hydrateEditableSharedCollection(detail).editable;
-}
-
-// ---------------------------------------------------------------------------
-// Import resolution data shapes.
-//
-// The Collection import flow (`Phase F2 Step 11`) needs to resolve every item
-// before saving the local Collection. These shapes describe the per-item
-// resolution state so the UI can render progress and the orchestrator can
-// short-circuit on the first failure.
-// ---------------------------------------------------------------------------
-
-export type ImportItemStatus = 'pending' | 'resolved' | 'failed';
-
-export interface ImportItemState {
-  /** Wire item being imported. */
-  item: SharedCollectionItem;
-  status: ImportItemStatus;
-  /** Populated on success. For skills this is the local `sourceId/name`. */
-  resolvedRef?:
-    | { kind: 'skill'; sourceId: string; skillName: string }
-    | { kind: 'plugin'; marketplaceId: string; pluginName: string };
-  /** Populated on failure. */
-  error?: string;
-}
-
-export interface CustomSkillImportSpec {
-  detail: SharedSkillDetail;
-}
-
-/**
- * Local-Collection-ref output of the import resolver. The renderer save path
- * passes this to `window.collections.saveCollection` once every item resolves.
- */
-export interface ResolvedCollectionRefs {
-  skills: CollectionSkillRef[];
-  plugins: CollectionPluginRef[];
-  mcpServers: CollectionMcpRef[];
 }

@@ -16,7 +16,6 @@ import type {
 import { Tooltip } from '@canopy/ui-shared';
 import {
   Button,
-  ControlButton,
   SegmentedControl,
   type SegmentedControlOption,
 } from '@canopy/ui-shared/components';
@@ -38,35 +37,25 @@ interface PipelineToolbarProps {
   onBack: () => void;
   onAddJob: () => void;
   readonly?: boolean;
-  /** Read-only definition detail owns its own content toggle controls. */
   readDetail?: boolean;
   readDetailView?: ReadView;
   onReadDetailViewChange?: (view: ReadView) => void;
-  /**
-   * When provided the toolbar renders a `Share` button. Only `source: 'user'`
-   * pipelines get the entry point — bundled / project / shared pipelines are
-   * either read-only or already remote.
-   */
   onShare?: () => void;
   headerAction?: ReactNode;
 }
 
 export type PipelineViewModeControlsProps =
   | {
-      /** A read-only definition toggles its Flow and Details views. */
       readonly mode: 'read';
       readonly view: ReadView;
       readonly onViewChange: (view: ReadView) => void;
     }
   | {
-      /** An editable pipeline toggles Designer, Map, Jobs and YAML. */
       readonly mode: 'edit';
       readonly view: MainView;
       readonly onViewChange: (view: MainView) => void;
     };
 
-// The Designer is every pipeline's default view (CAN-4224 phase 05). Map is
-// the job graph, and YAML the raw text; their test IDs are unchanged.
 const DESIGNER_OPTION = {
   value: 'designer',
   label: 'Designer',
@@ -91,7 +80,6 @@ const EDIT_VIEW_OPTIONS: readonly SegmentedControlOption<MainView>[] = [
   { value: 'raw', label: 'YAML', dataTestId: 'pipeline-mode-raw' },
 ];
 
-/** The segmented view switch: Designer/Map/Details when read-only, else Designer/Map/Jobs/YAML. */
 export function PipelineViewModeControls(
   props: PipelineViewModeControlsProps,
 ): JSX.Element {
@@ -132,7 +120,6 @@ export function PipelineAddJobButton({
 }
 
 export interface PipelineSettingsToggleProps {
-  /** The settings panel is open. */
   readonly open: boolean;
   readonly onToggle: () => void;
 }
@@ -143,16 +130,18 @@ export function PipelineSettingsToggle({
 }: PipelineSettingsToggleProps): JSX.Element {
   return (
     <Tooltip label="Workflow settings" delay="long">
-      <ControlButton
-        presentation="icon-toggle"
-        appearance={{ pressed: open }}
+      <Button
+        variant="ghost"
+        size="sm"
+        iconOnly
+        iconShape="nested"
         aria-pressed={open}
         aria-label="Workflow settings"
         onClick={onToggle}
         data-testid="pipeline-editor-settings-toggle"
       >
-        {<AppCatalogSettingsIcon size="sm" />}
-      </ControlButton>
+        <AppCatalogSettingsIcon size="sm" />
+      </Button>
     </Tooltip>
   );
 }
@@ -164,7 +153,6 @@ export interface PipelineHistoryControlsProps {
   readonly onRedo: () => void;
 }
 
-/** Undo and Redo, labelled with their shortcuts. */
 export function PipelineHistoryControls({
   canUndo,
   canRedo,
@@ -234,7 +222,6 @@ export function PipelineToolbar({
       gap="item"
       className="shrink-0 items-center"
     >
-      {/* Back button */}
       <Button
         variant="ghost"
         size="compact"
@@ -246,7 +233,6 @@ export function PipelineToolbar({
         <AppCatalogChevronLeftMediumIcon size="xl" />
       </Button>
 
-      {/* Pipeline name (inline editable, or static label when readonly) */}
       {readonly ? (
         <span className="text-s font-medium fg-primary px-1 py-0.5">
           {name || 'Untitled workflow'}
@@ -266,7 +252,6 @@ export function PipelineToolbar({
 
       {headerAction}
 
-      {/* View toggles */}
       {readDetail ? (
         <PipelineViewModeControls
           mode="read"
@@ -281,12 +266,10 @@ export function PipelineToolbar({
         />
       )}
 
-      {/* Add Job (hidden in Raw, and in the Designer until CAN-4224 phase 02) */}
       {!readonly && mainView !== 'raw' && mainView !== 'designer' && (
         <PipelineAddJobButton onAddJob={onAddJob} />
       )}
 
-      {/* Settings toggle */}
       {!readDetail && (
         <PipelineSettingsToggle
           open={activePanel === 'settings'}
@@ -298,8 +281,6 @@ export function PipelineToolbar({
         />
       )}
 
-      {/* Sharing is offered for any pipeline when enabled; non-user pipelines
-          share a snapshot copy. */}
       {onShare && (
         <Button size="compact" onClick={onShare} data-testid="pipeline-share">
           <ShareIcon size="sm" />
@@ -313,7 +294,6 @@ export function PipelineToolbar({
             <Divider orientation="vertical" />
           </div>
 
-          {/* Undo/Redo (hidden in raw mode — textarea has native undo) */}
           {mainView !== 'raw' && (
             <PipelineHistoryControls
               canUndo={canUndo}
@@ -323,7 +303,6 @@ export function PipelineToolbar({
             />
           )}
 
-          {/* Save */}
           <Button
             variant="primary"
             size="compact"

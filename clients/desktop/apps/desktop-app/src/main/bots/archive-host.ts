@@ -4,10 +4,11 @@ import type {
   AutomationsService,
   BotScheduleTurnOffAttempt,
 } from '../automations/service';
-import type { ChatQueueService } from '../services/chat-queue-service';
 import type * as DaemonScopeQueueModule from '../canopy-runtime/daemon-chat-scope-queue-deletion';
+import { mapWithConcurrency } from '../lib/concurrency';
 import { logMainProcessWarn } from '../lib/main-process-logging';
 import {
+  BOT_ARCHIVE_STEP_TIMEOUT_MS,
   BotTurnsRunningError,
   createBotArchiveService,
   type BotActivityStop,
@@ -19,16 +20,12 @@ import { isBotsExperimentEnabled } from './gate';
 import { getBotRegistryStore } from './store-runtime';
 import {
   destroySession,
+  forceEndSessionTeardowns,
   getAllActiveSessionInfos,
+  getUnsettledChatSessions,
 } from '@canopy/core-runtime/node/agent/session';
 import { BOT_PRIMARY_SCOPE_ID } from '@canopy/protocol/chat-targets';
 import { selectAgentHostRoute } from '@canopy/desktop-shared/node/agent-host-route/selector';
-
-/**
- * BOTS-56: the archive's stops in Electron main, each through the path the
- * app already uses for that kind of activity. Every service is imported on
- * first use, so building the Bots host loads none of them.
- */
 
 function noop(): Promise<void> {
   return Promise.resolve();
@@ -50,9 +47,6 @@ function schedulesStop(
         await automations.turnOffBotSchedules(target.botId, attempt);
     },
     commit: noop,
-    // The schedules were on before; the Bot is active again, so they are
-    // turned back on unless changed since. The restore runs in the same
-    // queue after a turn-off that timed out, so it undoes that one too.
     rollback: async () => (await service()).restoreBotSchedules(attempt),
   };
 }
@@ -107,7 +101,77 @@ function workflowRunsStop(
 }
 
 interface SharedAttemptState {
-  sessionsDestroyed: boolean;
+  readonly endedChats: Set<string>;
+  readonly daemon: DaemonBotScopes;
+}
+
+interface BotChatScope {
+  readonly projectId: string;
+  readonly worktreeId: string;
+}
+
+async function botChatScopes(projectId: string): Promise<BotChatScope[]> {
+  const { readWorkEntriesFile } = await import('../lib/cowork-work-entries');
+  const { entries } = await readWorkEntriesFile(projectId, { strict: true });
+  return [BOT_PRIMARY_SCOPE_ID, ...entries.map(({ id }) => id)].map(
+    (worktreeId) => ({ projectId, worktreeId }),
+  );
+}
+
+type DaemonScopeQueue = typeof DaemonScopeQueueModule;
+
+interface DaemonBotScopes {
+  list<T>(
+    measure: (
+      queue: DaemonScopeQueue,
+      scope: BotChatScope,
+    ) => Promise<readonly T[]>,
+  ): Promise<T[]>;
+  hold(
+    isBusy: (queue: DaemonScopeQueue, scope: BotChatScope) => Promise<boolean>,
+  ): Promise<void>;
+  release(commit: boolean): Promise<void>;
+}
+
+function daemonBotScopes(
+  target: BotArchiveTarget,
+  signal: AbortSignal,
+): DaemonBotScopes {
+  const holds = new Map<string, (commit: boolean) => Promise<void>>();
+  const unheld = async (): Promise<[DaemonScopeQueue, BotChatScope[]]> => {
+    const queue =
+      await import('../canopy-runtime/daemon-chat-scope-queue-deletion');
+    const scopes = await botChatScopes(target.projectId);
+    return [queue, scopes.filter(({ worktreeId }) => !holds.has(worktreeId))];
+  };
+  return {
+    list: async <T>(
+      measure: (
+        queue: DaemonScopeQueue,
+        scope: BotChatScope,
+      ) => Promise<readonly T[]>,
+    ): Promise<T[]> => {
+      const [queue, scopes] = await unheld();
+      const found: T[] = [];
+      for (const scope of scopes) found.push(...(await measure(queue, scope)));
+      return found;
+    },
+    hold: async (isBusy) => {
+      const [queue, scopes] = await unheld();
+      for (const scope of scopes) {
+        if (signal.aborted) return;
+        if (!(await isBusy(queue, scope)) || signal.aborted) continue;
+        const settle = await queue.holdDaemonScopeQueue(scope);
+        if (signal.aborted) return settle(false);
+        holds.set(scope.worktreeId, settle);
+      }
+    },
+    release: async (commit) => {
+      const held = [...holds.values()];
+      holds.clear();
+      await Promise.all(held.map((settle) => settle(commit)));
+    },
+  };
 }
 
 function queuedMessagesStop(
@@ -115,102 +179,127 @@ function queuedMessagesStop(
   signal: AbortSignal,
   shared: SharedAttemptState,
 ): BotActivityStop {
-  // The route main's queue admission follows (isMainChatQueueAdmitted).
-  if (selectAgentHostRoute() === 'daemon')
-    return daemonQueuedMessagesStop(target, signal);
-  const freezes: { commit(): void; rollback(options?: object): void }[] = [];
-  const queue = async (): Promise<ChatQueueService> =>
-    (await import('../services/chat-queue-service')).getChatQueueService();
-  return {
-    kind: 'queued_messages',
-    count: async () =>
-      (await queue()).countUnfrozenQueuedMessages(target.projectId),
-    // Frozen before the turns stop, so a stopped turn cannot send the next
-    // queued message; discarded only once the Bot is archived.
-    stop: async () => {
-      const service = await queue();
-      // A freeze placed after the rollback would never be released.
-      if (signal.aborted) return;
-      for (const worktreeId of service.worktreeIdsWithEntries(target.projectId))
-        freezes.push(
-          service.beginWorktreeDeletion(target.projectId, worktreeId),
-        );
-    },
-    commit: () => {
-      for (const freeze of freezes.splice(0)) freeze.commit();
-      return Promise.resolve();
-    },
-    rollback: () => {
-      for (const freeze of freezes.splice(0))
-        freeze.rollback({ sessionsDestroyed: shared.sessionsDestroyed });
-      return Promise.resolve();
-    },
-  };
-}
-
-/**
- * CAN-9913 7.11bq: under the daemon agent host route main holds no chat
- * queue (CQ-1); the Bot's queued messages are on core-daemon, in its Primary
- * scope and each of its Work Entries. Each scope with rows is held under a
- * `service` scope fence: commit discards its queued sends, rollback restores
- * them, and a held scope counts 0, as a frozen one does in process. A daemon
- * that cannot be read or fenced (unreachable, latched, an older build, or a
- * live turn refusing the fence) fails the step typed, so the archive rolls
- * back; nothing falls back to main. A send queued after the stop in a scope
- * it did not hold fails the recount, so the archive fails closed.
- */
-function daemonQueuedMessagesStop(
-  target: BotArchiveTarget,
-  signal: AbortSignal,
-): BotActivityStop {
-  const holds = new Map<string, (commit: boolean) => Promise<void>>();
-  const unheld = async (): Promise<
-    [typeof DaemonScopeQueueModule, { projectId: string; worktreeId: string }[]]
-  > => {
-    // Destructured straight off the import so the CAN-4727 writer-caller scan
-    // sees a named read, not the whole module.
-    const { listWorkEntryIds } = await import('../lib/cowork-work-entries');
-    const queue =
-      await import('../canopy-runtime/daemon-chat-scope-queue-deletion');
-    const ids = [
-      BOT_PRIMARY_SCOPE_ID,
-      ...(await listWorkEntryIds(target.projectId)),
-    ];
-    return [
-      queue,
-      ids
-        .filter((id) => !holds.has(id))
-        .map((worktreeId) => ({ projectId: target.projectId, worktreeId })),
-    ];
-  };
-  const release = async (commit: boolean): Promise<void> => {
-    const held = [...holds.values()];
-    holds.clear();
-    await Promise.all(held.map((settle) => settle(commit)));
-  };
+  const scopes = shared.daemon;
   return {
     kind: 'queued_messages',
     count: async () => {
-      const [queue, scopes] = await unheld();
-      let count = 0;
-      for (const scope of scopes)
-        count += await queue.countDaemonScopeQueue(scope);
-      return count;
+      const counts = await scopes.list(async (queue, scope) => [
+        await queue.countDaemonScopeQueue(scope),
+      ]);
+      return counts.reduce((sum, count) => sum + count, 0);
     },
     stop: async () => {
-      const [queue, scopes] = await unheld();
-      for (const scope of scopes) {
-        // A fence placed after the rollback would never be released.
-        if (signal.aborted) return;
-        if ((await queue.countDaemonScopeQueue(scope)) === 0) continue;
-        const settle = await queue.holdDaemonScopeQueue(scope);
-        if (signal.aborted) return settle(false);
-        holds.set(scope.worktreeId, settle);
-      }
+      await endMainSessions(target, signal, shared);
+      await scopes.hold(
+        async (queue, scope) => (await queue.countDaemonScopeQueue(scope)) > 0,
+      );
     },
-    commit: () => release(true),
-    rollback: () => release(false),
+    commit: () => scopes.release(true),
+    rollback: () => scopes.release(false),
   };
+}
+
+const chatKey = (worktreeId: string, chatId: string): string =>
+  JSON.stringify([worktreeId, chatId]);
+
+const liveMainSessions = (
+  target: BotArchiveTarget,
+): ReturnType<typeof getAllActiveSessionInfos> =>
+  getAllActiveSessionInfos().filter(
+    (info) => info.projectId === target.projectId,
+  );
+
+const SESSION_SETTLE_POLL_MS = 100;
+const SESSION_CLOSE_LIMIT_MS = 10_000;
+const SESSION_SETTLE_MIN_MS = 5_000;
+const stepEnd = (): number => Date.now() + BOT_ARCHIVE_STEP_TIMEOUT_MS - 2_000;
+
+async function allEnded(work: readonly Promise<void>[]): Promise<void> {
+  await Promise.allSettled(work);
+  await Promise.all(work);
+}
+
+async function endedInTime(work: () => Promise<unknown>): Promise<boolean> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      (async (): Promise<boolean> => {
+        await work();
+        return true;
+      })(),
+      new Promise<boolean>((resolve) => {
+        timer = setTimeout(() => resolve(false), SESSION_CLOSE_LIMIT_MS);
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function forceSessionClosed(
+  { projectId, worktreeId, chatId }: BotChatScope & { readonly chatId: string },
+  endBy: number,
+): Promise<boolean> {
+  const { endHostedClaudeProcesses } =
+    await import('@canopy/execution-engine/node/agent-host/process/claude-process-registry');
+  return forceEndSessionTeardowns(
+    projectId,
+    worktreeId,
+    chatId,
+    endHostedClaudeProcesses,
+    Math.max(endBy - Date.now(), SESSION_SETTLE_MIN_MS),
+  );
+}
+
+async function endMainSessions(
+  target: BotArchiveTarget,
+  signal: AbortSignal,
+  shared: SharedAttemptState,
+): Promise<void> {
+  const { stopChatForUser } = await import('../ipc/chat');
+  const endBy = stepEnd();
+  const endOne = async (
+    info: ReturnType<typeof liveMainSessions>[number],
+  ): Promise<void> => {
+    const request = {
+      projectId: info.projectId,
+      worktreeId: info.worktreeId,
+      chatId: info.chatId,
+    };
+    if (signal.aborted) return;
+    if (info.turnActive) await endedInTime(() => stopChatForUser(request));
+    if (signal.aborted) return;
+    const closed = destroySession(
+      request.projectId,
+      request.worktreeId,
+      request.chatId,
+      { closesChat: true },
+    );
+    while (!(await endedInTime(() => closed)))
+      if (await forceSessionClosed(request, endBy)) break;
+    shared.endedChats.add(chatKey(request.worktreeId, request.chatId));
+  };
+  const endLive = (): Promise<void> =>
+    allEnded(liveMainSessions(target).map(endOne));
+  await endLive();
+  const waitingSince = Date.now();
+  while (!signal.aborted) {
+    const unsettled = getUnsettledChatSessions(target.projectId);
+    if (unsettled.length === 0) return;
+    if (Date.now() - waitingSince >= SESSION_CLOSE_LIMIT_MS)
+      await allEnded(
+        unsettled
+          .filter(({ starting }) => !starting)
+          .map(async ({ worktreeId, chatId }) => {
+            await forceSessionClosed(
+              { projectId: target.projectId, worktreeId, chatId },
+              endBy,
+            );
+          }),
+      );
+    await new Promise((resolve) => setTimeout(resolve, SESSION_SETTLE_POLL_MS));
+    await endLive();
+  }
 }
 
 function turnsStop(
@@ -218,60 +307,56 @@ function turnsStop(
   signal: AbortSignal,
   shared: SharedAttemptState,
 ): BotActivityStop {
-  const live = (): ReturnType<typeof getAllActiveSessionInfos> =>
-    getAllActiveSessionInfos().filter(
-      (info) => info.projectId === target.projectId,
-    );
   return {
     kind: 'turns',
-    count: () => Promise.resolve().then(() => live().length),
-    // The person's Stop settles each running turn, then the session ends as
-    // when its chat is closed, which also ends crons living in the provider
-    // process. The transcript stays and the chat resumes on its next send.
+    count: async () => {
+      const inDaemon = await shared.daemon.list(async (queue, scope) =>
+        (await queue.daemonScopeTurnChats(scope)).map((chatId) =>
+          chatKey(scope.worktreeId, chatId),
+        ),
+      );
+      return new Set([
+        ...liveMainSessions(target).map(({ worktreeId, chatId }) =>
+          chatKey(worktreeId, chatId),
+        ),
+        ...getUnsettledChatSessions(target.projectId).map(
+          ({ worktreeId, chatId }) => chatKey(worktreeId, chatId),
+        ),
+        ...shared.endedChats,
+        ...inDaemon,
+      ]).size;
+    },
     stop: async () => {
-      const [{ stopChatForUser }, { getMainWindow }, { getChatQueueService }] =
-        await Promise.all([
-          import('../ipc/chat'),
-          import('../lib/main-window-focus'),
-          import('../services/chat-queue-service'),
-        ]);
-      for (const info of live()) {
-        const request = {
-          projectId: info.projectId,
-          worktreeId: info.worktreeId,
-          chatId: info.chatId,
-        };
-        if (signal.aborted) return;
-        if (info.turnActive) await stopChatForUser(request, getMainWindow);
-        if (signal.aborted) return;
-        shared.sessionsDestroyed = true;
-        await destroySession(
-          request.projectId,
-          request.worktreeId,
-          request.chatId,
-        );
-        getChatQueueService().onTurnTerminal(request, 'cancelled');
-      }
+      await endMainSessions(target, signal, shared);
+      shared.endedChats.clear();
+      await shared.daemon.hold(
+        async (queue, scope) =>
+          (await queue.daemonScopeTurnChats(scope)).length > 0,
+      );
     },
     commit: noop,
     rollback: noop,
   };
 }
 
-/**
- * BOTS-27 (D6): a delete's first step. It stops nothing: a Bot with a turn
- * running fails the attempt before any other stop runs, so the delete is
- * refused with everything still in place. The Bot is already `archiving`,
- * so no new turn starts behind the check.
- */
+export async function countRunningBotTurns(projectId: string): Promise<number> {
+  const inMain =
+    getAllActiveSessionInfos().filter(
+      (info) => info.projectId === projectId && info.turnActive,
+    ).length +
+    getUnsettledChatSessions(projectId).filter(({ starting }) => starting)
+      .length;
+  if (inMain > 0 || selectAgentHostRoute() !== 'daemon') return inMain;
+  const { daemonScopeRunsTurn } =
+    await import('../canopy-runtime/daemon-chat-scope-queue-deletion');
+  let running = 0;
+  for (const scope of await botChatScopes(projectId))
+    if (await daemonScopeRunsTurn(scope)) running += 1;
+  return running;
+}
+
 function runningTurnsGuard(target: BotArchiveTarget): BotActivityStop {
-  const running = (): Promise<number> =>
-    Promise.resolve().then(
-      () =>
-        getAllActiveSessionInfos().filter(
-          (info) => info.projectId === target.projectId && info.turnActive,
-        ).length,
-    );
+  const running = (): Promise<number> => countRunningBotTurns(target.projectId);
   return {
     kind: 'turns',
     count: running,
@@ -306,10 +391,6 @@ function watchersStop(
   return {
     kind: 'watchers',
     count: async () => (await owned()).watchers.length,
-    // Last, because a deleted watcher cannot come back: an earlier failure
-    // keeps every watcher. Wakeups and command watches are watchers too; a
-    // delete also stops their local scheduler. After a timeout only the
-    // delete already under way can still finish.
     stop: async () => {
       const { service, watchers } = await owned();
       for (const watcher of watchers) {
@@ -317,8 +398,6 @@ function watchersStop(
         await service.deleteWatcher(watcher.id);
       }
     },
-    // BOTS-21: once the Bot is archived its task monitors end, with any
-    // update not yet sent. Rollback keeps them: the Bot is active again.
     commit: async () => {
       const { endBotMonitorsForBotInDaemon } =
         await import('../lib/daemon-bots-route');
@@ -328,12 +407,36 @@ function watchersStop(
   };
 }
 
+const unfinishedStops = new Map<string, Set<Promise<void>>>();
+
+const stopsKey = (
+  { projectId }: BotArchiveTarget,
+  { kind }: BotActivityStop,
+): string => JSON.stringify([projectId, kind]);
+
+function untilStopped(key: string, run: () => Promise<void>): Promise<void> {
+  const stops = unfinishedStops.get(key) ?? new Set<Promise<void>>();
+  unfinishedStops.set(key, stops);
+  const work = run();
+  stops.add(work);
+  const ended = (): void => {
+    stops.delete(work);
+    if (stops.size === 0 && unfinishedStops.get(key) === stops)
+      unfinishedStops.delete(key);
+  };
+  void work.then(ended, ended);
+  return work;
+}
+
 export function beginBotActivityStops(
   target: BotArchiveTarget,
   signal: AbortSignal,
   options: BotArchiveOptions = {},
 ): BotActivityStop[] {
-  const shared: SharedAttemptState = { sessionsDestroyed: false };
+  const shared: SharedAttemptState = {
+    endedChats: new Set(),
+    daemon: daemonBotScopes(target, signal),
+  };
   return [
     ...(options.refuseRunningTurns === true ? [runningTurnsGuard(target)] : []),
     schedulesStop(target, signal),
@@ -341,7 +444,49 @@ export function beginBotActivityStops(
     queuedMessagesStop(target, signal, shared),
     turnsStop(target, signal, shared),
     watchersStop(target, signal),
-  ];
+  ].map((stop) => {
+    const key = stopsKey(target, stop);
+    const earlier = Promise.allSettled([...(unfinishedStops.get(key) ?? [])]);
+    return {
+      ...stop,
+      stop: () =>
+        untilStopped(key, async () => {
+          await earlier;
+          if (!signal.aborted) await stop.stop();
+        }),
+    };
+  });
+}
+
+const DISCARD_CONCURRENCY = 4;
+
+export async function discardBotQueuedMessages(
+  target: BotArchiveTarget,
+  assertWanted: () => Promise<void>,
+): Promise<void> {
+  if (selectAgentHostRoute() !== 'daemon') return;
+  const { discardDaemonScopeQueue } =
+    await import('../canopy-runtime/daemon-chat-scope-queue-deletion');
+  const scopes = new Map(
+    (await botChatScopes(target.projectId)).map((scope) => [
+      scope.worktreeId,
+      scope,
+    ]),
+  );
+  const failures: unknown[] = [];
+  await mapWithConcurrency(
+    [...scopes.values()],
+    DISCARD_CONCURRENCY,
+    async (scope) => {
+      if (failures.length > 0) return;
+      try {
+        await discardDaemonScopeQueue(scope, assertWanted);
+      } catch (error) {
+        failures.push(error);
+      }
+    },
+  );
+  if (failures.length > 0) throw failures[0];
 }
 
 let singleton: BotArchiveService | null = null;
@@ -350,6 +495,7 @@ export function getBotArchiveService(): BotArchiveService {
   return (singleton ??= createBotArchiveService({
     store: getBotRegistryStore(),
     beginStops: beginBotActivityStops,
+    discardQueuedMessages: discardBotQueuedMessages,
     isEnabled: isBotsExperimentEnabled,
     log: (message, error) => logMainProcessWarn(`[bots] ${message}`, error),
   }));

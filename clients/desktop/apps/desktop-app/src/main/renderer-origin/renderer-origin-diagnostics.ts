@@ -5,15 +5,10 @@ export interface RendererOriginDiagnosticRecorder {
   recordAppDiagnostic(event: AppDiagnosticRecord): void;
 }
 
-export interface RecordRendererOriginDiagnosticOptions {
-  timestamp?: string;
-  warn?: (message: string) => void;
-}
-
-export function formatRendererOriginDiagnostic(
+function formatRendererOriginDiagnostic(
   event: RendererOriginDiagnostic,
-  timestamp: string = new Date().toISOString(),
 ): AppDiagnosticRecord {
+  const timestamp = new Date().toISOString();
   if (event.kind === 'migrated') {
     return {
       version: 1,
@@ -45,18 +40,12 @@ export function formatRendererOriginDiagnostic(
 export function recordRendererOriginDiagnostic(
   recorder: RendererOriginDiagnosticRecorder,
   event: RendererOriginDiagnostic,
-  options?: RecordRendererOriginDiagnosticOptions,
 ): void {
-  recorder.recordAppDiagnostic(
-    formatRendererOriginDiagnostic(event, options?.timestamp),
-  );
+  recorder.recordAppDiagnostic(formatRendererOriginDiagnostic(event));
   if (event.kind === 'fallback') {
-    const message = `Renderer scheme fell back to file:// (${event.reason}); the experiment was turned off.`;
-    if (options?.warn) {
-      options.warn(message);
-    } else {
-      // eslint-disable-next-line no-console
-      console.warn(message);
-    }
+    // eslint-disable-next-line no-console
+    console.warn(
+      `Renderer scheme fell back to file:// (${event.reason}); the experiment was turned off.`,
+    );
   }
 }

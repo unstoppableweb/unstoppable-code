@@ -1,9 +1,13 @@
-import type { WorkerAgentTurnLaunch } from '@canopy/protocol/canopy-core';
+import type {
+  WorkerAgentTurnLaunch,
+  WorkerAgentTurnRunParams,
+} from '@canopy/protocol/canopy-core';
 import type { CodexProviderHostAiCreditsPort } from '@canopy/core-runtime/node/agent/providers/codex';
 import {
   CLIENT_FEATURE_FLAGS,
   type CoreFeatureFlagKey,
 } from '@canopy/protocol/feature-flags';
+import { isOllamaModel } from '../../../model-catalog';
 
 export interface ClaudeTurnRouting {
   isFeatureFlagEnabled(key: CoreFeatureFlagKey): boolean;
@@ -18,8 +22,26 @@ export interface ClaudeTurnRouting {
   };
 }
 
-/** Run-local answers for the host's runtime and session ports. Never install
- * a process-global quota latch or let a reused host retain the previous run. */
+const LOCAL_ROUTING: NonNullable<WorkerAgentTurnLaunch['routing']> = {
+  route: 'native_subscription',
+  quota: 'clear',
+  userCredential: false,
+  nativeAccountChangedAtMs: null,
+  modAdmission: false,
+  modSurface: false,
+};
+
+export function claudeTurnRoutingOf(
+  params: Pick<WorkerAgentTurnRunParams, 'launch' | 'model'>,
+): ClaudeTurnRouting | undefined {
+  const routing =
+    params.launch?.routing ??
+    (params.model !== null && isOllamaModel(params.model)
+      ? LOCAL_ROUTING
+      : undefined);
+  return routing && createClaudeTurnRouting(routing);
+}
+
 export function createClaudeTurnRouting(
   routing: NonNullable<WorkerAgentTurnLaunch['routing']>,
 ): ClaudeTurnRouting {

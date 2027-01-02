@@ -9,11 +9,6 @@ import {
 } from '../../types';
 import { isRecord } from '@canopy/core-runtime/node/type-guards';
 
-/**
- * Command-boundary check for a requested Codex speed. A legacy boolean-only
- * config stays valid; an exact speed must be supported and its `fastMode`
- * projection, when sent, must agree with it.
- */
 function assertCodexSpeedInput(modelConfig: unknown): void {
   if (!isRecord(modelConfig) || modelConfig.speed === undefined) return;
   if (!isCodexSpeed(modelConfig.speed)) {
@@ -27,12 +22,6 @@ function assertCodexSpeedInput(modelConfig: unknown): void {
   }
 }
 
-/**
- * A send's model config as ordinary dispatch reads it: the speed is validated
- * before it is normalized, then the legacy fields fill what the config omits.
- * Throws on a speed dispatch refuses. A typed steer resolves its follow-up
- * through this same function (CAN-9617).
- */
 export function buildModelConfigInput(
   modelConfig: unknown,
   legacy: {

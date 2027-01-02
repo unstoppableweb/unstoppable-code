@@ -4,11 +4,6 @@ import {
   useRemoteControlStore,
 } from '@/stores/remoteControlStore';
 
-/**
- * This computer's relay device id, which names it among the person's
- * computers: undefined until main's remote access state has loaded (the
- * tab waits), null when it has none (Remote Control never used here).
- */
 export function useDesktopThisDeviceId(): string | null | undefined {
   useRemoteControlSubscription();
   const deviceId = useRemoteControlStore(

@@ -8,11 +8,12 @@ import {
 } from '@canopy/core-runtime';
 import type { HelperExecutionWorker } from '@canopy/core-runtime/node/agent/helpers';
 import type { SignInExecutionWorker } from '@canopy/core-runtime/node/agent/sign-in';
-import type {
-  SubagentExecutionWorker,
-  TurnControlWorker,
-  TurnEventSink,
-  TurnExecutionWorker,
+import {
+  agentRunLaunchUnavailableError,
+  type SubagentExecutionWorker,
+  type TurnControlWorker,
+  type TurnEventSink,
+  type TurnExecutionWorker,
 } from '@canopy/core-runtime/node/agent/turns';
 import { createWorkerAgentHandlers } from '@canopy/core-runtime/node/agent/worker-handlers';
 import {
@@ -23,26 +24,10 @@ import {
   type WorkerAgentTurnEventsParams,
 } from '@canopy/protocol/canopy-core';
 
-/*
- * The daemon's agent runs (CAN-6995 S5c-1, CAN-9909): `worker.agent.turn.run`
- * with its `worker.agent.turn.events` stream, and `worker.agent.subagent.run`,
- * on the agent worker's serving host. This is the only daemon module that
- * builds agent-run handlers. `worker.agent.turn.control` is served for the
- * running turns' question waits (CAN-9909 S2) and withdrawals, and
- * `worker.agent.turn.steer` for their steers (S1). Helper and sign-in runs
- * stay unregistered, as does the subagent events stream. The
- * daemon composes it only behind the agent host gate, and no build opens the
- * gate yet. A run is served only from its launch; the daemon has no staged
- * closure to serve one without it.
- */
-
-// Turn and subagent runs, both from their launch, and the running turns'
-// controls and steers.
 const DAEMON_AGENT_TURN_RUN_DEFINITIONS = {
   ...WORKER_AGENT_RUN_INSTRUCTION_DEFINITIONS,
   ...WORKER_AGENT_TURN_CONTROL_INSTRUCTION_DEFINITIONS,
 };
-// The subagent events stream stays unregistered: no worker emits them yet.
 const {
   'worker.agent.subagent.events': unservedSubagentEvents,
   ...DAEMON_AGENT_TURN_EVENT_DEFINITIONS
@@ -54,7 +39,6 @@ export {
   DAEMON_AGENT_TURN_EVENT_DEFINITIONS,
 };
 
-/** How many settled runs' envelopes stay for a late or resuming reader. */
 export const DAEMON_AGENT_TURN_EVENT_RETAINED_RUNS = 64;
 
 function runNotFoundError(): CanopyOperationError {
@@ -77,16 +61,10 @@ function eventsExpiredError(): CanopyOperationError {
 
 interface LoggedRun {
   readonly events: WorkerAgentTurnEvent[];
-  readonly listeners: Set<(event: WorkerAgentTurnEvent) => void>;
+  readonly listeners: Set<(event: WorkerAgentTurnEvent | null) => void>;
   terminal: boolean;
 }
 
-/**
- * Each run's envelopes, in order, for `worker.agent.turn.events`. A stream
- * opened with a cursor resumes after it; a cursor from another epoch, such
- * as a previous daemon start's, answers `eventsExpired`. Memory only: a
- * turn run does not outlive its daemon (S8a-1).
- */
 class TurnEventLog {
   private readonly runs = new Map<string, LoggedRun>();
   private readonly settled: string[] = [];
@@ -94,17 +72,15 @@ class TurnEventLog {
   constructor(private readonly epoch: string) {}
 
   sink(turnRunId: string): TurnEventSink {
-    // Pre-register the entry so serve() can subscribe before the first event.
-    if (!this.runs.has(turnRunId)) {
-      this.runs.set(turnRunId, {
-        events: [],
-        listeners: new Set(),
-        terminal: false,
-      });
-    }
+    if (this.runs.has(turnRunId)) throw agentRunLaunchUnavailableError();
+    const run: LoggedRun = {
+      events: [],
+      listeners: new Set(),
+      terminal: false,
+    };
+    this.runs.set(turnRunId, run);
     return (event) => {
-      const run = this.runs.get(turnRunId);
-      if (!run || run.terminal) return Promise.resolve();
+      if (run.terminal) return Promise.resolve();
       run.events.push(event);
       if (event.kind === 'terminal') {
         run.terminal = true;
@@ -113,6 +89,18 @@ class TurnEventLog {
       for (const listener of [...run.listeners]) listener(event);
       return Promise.resolve();
     };
+  }
+
+  assertLive(turnRunId: string): void {
+    const run = this.runs.get(turnRunId);
+    if (!run || run.terminal) throw runNotFoundError();
+  }
+
+  finish(turnRunId: string): void {
+    const run = this.runs.get(turnRunId);
+    if (!run || run.terminal) return;
+    this.runs.delete(turnRunId);
+    for (const listener of run.listeners) listener(null);
   }
 
   serve(
@@ -135,7 +123,12 @@ class TurnEventLog {
     }
     const after = cursor?.sequence ?? -1;
     let open = true;
-    const deliver = (event: WorkerAgentTurnEvent): void => {
+    const deliver = (event: WorkerAgentTurnEvent | null): void => {
+      if (!event) {
+        if (open) sink.end('error', runNotFoundError().payload);
+        open = false;
+        return;
+      }
       if (!open || event.sequence <= after || context.signal.aborted) return;
       if (
         sink.emitAt(
@@ -153,6 +146,10 @@ class TurnEventLog {
     };
     for (const event of run.events) deliver(event);
     if (!open) return;
+    if (run.terminal) {
+      sink.end('completed');
+      return;
+    }
     run.listeners.add(deliver);
     return () => {
       open = false;
@@ -172,12 +169,7 @@ class TurnEventLog {
 const unserved = (): Promise<never> =>
   Promise.reject(canopyCapabilityUnavailableError());
 
-/**
- * The daemon's agent-run module over the agent worker's turns and subagents.
- * `epoch` names this start, so a cursor from another start is refused.
- */
 export function createDaemonAgentTurnModule(options: {
-  /** Without `control`, every turn control answers capability_unavailable. */
   readonly turns: TurnExecutionWorker & Partial<TurnControlWorker>;
   readonly subagents: SubagentExecutionWorker;
   readonly epoch: string;
@@ -188,20 +180,32 @@ export function createDaemonAgentTurnModule(options: {
     loadSignInWorker: (): Promise<SignInExecutionWorker> => unserved(),
     loadRuns: () =>
       Promise.resolve({
-        turns: options.turns,
+        turns: {
+          run: async (params, signal, sink) => {
+            try {
+              return await options.turns.run(params, signal, sink);
+            } finally {
+              log.finish(params.turnRunId);
+            }
+          },
+        },
         subagents: options.subagents,
         controls: {
-          control: (params, signal, markDispatched) =>
-            options.turns.control?.(params, signal, markDispatched) ??
-            unserved(),
-          steer: (params, signal) =>
-            options.turns.steer?.(params, signal) ?? unserved(),
+          control: (params, signal, markDispatched) => {
+            log.assertLive(params.turnRunId);
+            return (
+              options.turns.control?.(params, signal, markDispatched) ??
+              unserved()
+            );
+          },
+          steer: (params, signal) => {
+            log.assertLive(params.turnRunId);
+            return options.turns.steer?.(params, signal) ?? unserved();
+          },
         },
       }),
     sinkFor: (turnRunId) => log.sink(turnRunId),
   });
-  // Only the turn and subagent runs, turn control and steer are registered;
-  // helper and sign-in instructions never reach a handler here.
   const {
     'worker.agent.helper.run': unservedHelper,
     'worker.agent.signIn.run': unservedSignIn,

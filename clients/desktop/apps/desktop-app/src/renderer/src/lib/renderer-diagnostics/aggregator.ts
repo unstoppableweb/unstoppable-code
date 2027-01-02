@@ -1,15 +1,3 @@
-/**
- * Per-window aggregation of this renderer's frame and delivery diagnostics,
- * sent to main as one `RendererDiagnosticsSummary` per window. Counts,
- * durations, row-count buckets and values from fixed vocabularies only: no
- * chat, path, URL, source or function name leaves this file. The host supplies
- * the clock, visibility and transport, so this file has no DOM, store or IPC
- * imports.
- *
- * The record methods are the hot path: a few counter increments and no
- * allocation per delivered message, plus fixed-ring writes and one pending
- * delivery-tail microtask.
- */
 import type {
   ChatEvent,
   ChatInterestChatRef,
@@ -24,25 +12,13 @@ import {
   type RendererLongFrameScript,
 } from '@canopy/execution-engine/types/observability';
 
-/** Length of one diagnostic window. */
 export const RENDERER_DIAGNOSTICS_WINDOW_MS = 30_000;
-/** Most frame durations one window keeps for its p95 (reservoir sample). */
 export const FRAME_SAMPLE_LIMIT = 256;
-/**
- * Main rejects a summary whose window is longer than this. A longer window
- * means the timer was suspended (for example the computer slept), so its
- * data is dropped instead of reported.
- */
 export const MAX_WINDOW_MS = 120_000;
-/** Long animation frames begin at one second. */
 export const LONG_FRAME_MIN_MS = 1_000;
-/** Longest animation frames retained for one window. */
 export const LONG_FRAME_LIMIT = 3;
-/** Longest Chromium-attributed scripts retained for one frame. */
 export const LONG_FRAME_SCRIPT_LIMIT = 3;
-/** Delivery history retained so delayed LoAF entries can find their deliveries. */
 export const DELIVERY_RING_SIZE = 1_024;
-/** Main's bound for every count. */
 const MAX_COUNT = 10_000_000;
 
 export interface RendererDiagnosticsInterest {
@@ -51,58 +27,34 @@ export interface RendererDiagnosticsInterest {
 }
 
 export interface RendererDiagnosticsHost {
-  /** Monotonic milliseconds (`performance.now`). */
   readonly now: () => number;
-  /** The document is hidden: the window's data is dropped, not sent. */
   readonly isHidden: () => boolean;
-  /** This renderer shows another computer (a remote access window). */
   readonly remoteWindow: boolean;
   readonly send: (summary: RendererDiagnosticsSummary) => void;
-  /** Uniform in [0, 1); for the frame sample. Defaults to `Math.random`. */
   readonly random?: () => number;
-  /** Queues the delivery tail microtask. Defaults to the global `queueMicrotask`. */
   readonly queueMicrotask?: (callback: () => void) => void;
-  /** Largest committed row count among focused chats, read only for retained long frames. */
   readonly focusedChatRowCount?: () => number | null;
 }
 
 export interface RendererDiagnosticsAggregator {
-  /**
-   * The window's focused and warm chats. `null` (no interest known yet)
-   * counts every chat as on screen: main delivers everything to a window
-   * that has not declared, and the window shows what it receives.
-   */
   readonly setInterest: (interest: RendererDiagnosticsInterest | null) => void;
-  /** One `chat:state-changed` message and the time its apply took. */
   readonly recordChatState: (
     event: ChatStateChangedEvent,
     startedAt: number,
     applyMs: number,
   ) => void;
-  /** One `chat:event` and the time its apply took. */
   readonly recordChatEvent: (
     event: ChatEvent,
     startedAt: number,
     applyMs: number,
   ) => void;
-  /**
-   * One terminal output subscriber's handling of a delivery. Consecutive
-   * calls for the same `terminalId` and `seq` are one delivery reaching
-   * several subscribers: it counts once, and their apply times add up.
-   */
   readonly recordTerminalOutput: (
     terminalId: string,
     seq: number,
     startedAt: number,
     applyMs: number,
   ) => void;
-  /** `long-animation-frame` entries; anything else is ignored. */
   readonly recordFrameEntries: (entries: readonly unknown[]) => void;
-  /**
-   * End the current window and start the next. Sends and returns its
-   * summary when it has something to report and the document is visible;
-   * otherwise drops it and returns `null`.
-   */
   readonly flush: () => RendererDiagnosticsSummary | null;
 }
 
@@ -178,7 +130,6 @@ function hasData(counts: WindowCounts): boolean {
   );
 }
 
-/** Chat ids by project, then worktree: an O(1), allocation-free lookup. */
 type OnScreenChats = Map<string, Map<string, Set<string>>>;
 
 function buildOnScreenChats(
@@ -230,7 +181,6 @@ function count(value: number): number {
   return Math.min(MAX_COUNT, value);
 }
 
-/** A focused chat's committed row count as the lower bound of its bucket. */
 export function chatRowsBucket(rows: number): RendererChatRowsBucket {
   if (rows < 1_000) return 0;
   if (rows < 5_000) return 1_000;
@@ -307,7 +257,6 @@ interface LongFrameScriptCandidate {
   readonly script: RendererLongFrameScript;
 }
 
-/** One Chromium script entry reduced to the fixed vocabularies, or `null`. */
 function longFrameScript(
   candidate: unknown,
   order: number,
@@ -340,7 +289,6 @@ function longFrameScript(
   };
 }
 
-/** The longest attributed scripts of one frame, longest first. */
 function topLongFrameScripts(entryScripts: unknown): RendererLongFrameScript[] {
   if (!isEntryList(entryScripts)) return [];
   const candidates: LongFrameScriptCandidate[] = [];
@@ -357,7 +305,6 @@ function topLongFrameScripts(entryScripts: unknown): RendererLongFrameScript[] {
     .map((candidate) => candidate.script);
 }
 
-/** Nearest-rank 95th percentile of `samples[0..length)`. */
 function percentile95(samples: Float64Array, length: number): number {
   if (length === 0) return 0;
   const sorted = Array.from(samples.subarray(0, length)).sort((a, b) => a - b);
@@ -379,9 +326,6 @@ export function createRendererDiagnosticsAggregator(
   let lastTerminalSlot = -1;
   let longFrameRecords: LongFrameRecord[] = [];
 
-  // LoAF entries arrive after their frame ends, often after the IPC burst
-  // queued during a freeze. Keep 1,024 time-keyed deliveries; overflow
-  // overwrites the oldest and undercounts that history.
   const deliveryStarts = new Float64Array(DELIVERY_RING_SIZE);
   deliveryStarts.fill(Number.NaN);
   const deliveryDurations = new Float64Array(DELIVERY_RING_SIZE);
@@ -399,11 +343,6 @@ export function createRendererDiagnosticsAggregator(
     deliveryDurations[lastDeliverySlot] += tailMs;
   };
 
-  // The first delivery queues the tail; later deliveries' microtasks in the
-  // same task follow it. React's immediate store render is queued by the first
-  // update and batches later updates, so it is included. Streamed chat content
-  // publishes on the next frame via stores/chat/frame-batched-store-view.ts
-  // and stores/chat/render-cadence.ts, so its render belongs to renderMs.
   const ensureDeliveryTail = (): void => {
     if (deliveryTailPending) return;
     deliveryTailPending = true;
@@ -545,8 +484,6 @@ export function createRendererDiagnosticsAggregator(
     if ('blockingDuration' in entry) {
       counts.frameBlockingMs += nonNegativeNumber(entry.blockingDuration);
     }
-    // Reservoir sample: every frame of the window is equally likely to be
-    // kept, so the p95 stays unbiased with a fixed buffer.
     if (frameSampleLength < FRAME_SAMPLE_LIMIT) {
       frameSamples[frameSampleLength] = duration;
       frameSampleLength += 1;
@@ -583,8 +520,6 @@ export function createRendererDiagnosticsAggregator(
         }
       }
     }
-    // Keep sub-second frames on the old path: no script sanitization or host
-    // callback reads until a >=1 s frame is known to enter the top three.
     if (duration >= LONG_FRAME_MIN_MS) retainLongFrame(entry, duration);
   };
 
@@ -615,8 +550,6 @@ export function createRendererDiagnosticsAggregator(
       }
       counts.onScreenChanges += onScreen;
       counts.offScreenChanges += offScreen;
-      // A message with only scope-level changes (no chat) applies to what
-      // the window shows, so it lands in the on-screen bucket.
       if (offScreen === 0) {
         counts.onScreenMessages += 1;
         counts.stateOnScreenApplyMs += applyMs;
@@ -631,7 +564,6 @@ export function createRendererDiagnosticsAggregator(
 
     recordChatEvent: (event, startedAt, applyMs): void => {
       recordDelivery(startedAt, applyMs, 1);
-      // Delegate card events are their own class, whichever chat they are in.
       if (isDelegationEvent(event.data)) {
         counts.delegationEvents += 1;
         counts.eventDelegationApplyMs += applyMs;
@@ -645,9 +577,6 @@ export function createRendererDiagnosticsAggregator(
     },
 
     recordTerminalOutput: (terminalId, seq, startedAt, applyMs): void => {
-      // Every subscriber's listener runs synchronously for one IPC delivery
-      // before the next one arrives, so a repeat of the last delivery's
-      // terminal and sequence is the same delivery.
       if (terminalId !== lastTerminalId || seq !== lastTerminalSeq) {
         lastTerminalId = terminalId;
         lastTerminalSeq = seq;

@@ -10,12 +10,6 @@ interface ProviderUsageLimitsIpcRuntime {
   resolveCaller: DesktopIpcCallerResolver;
 }
 
-/**
- * `provider-usage:limits-get` is served by core-daemon
- * (`worker.agent.usageLimits.get`, CAN-9909) on darwin, linux and win32 from
- * Electron main's passive published snapshot, with no in-process fallback.
- * Resolve the invoking surface for every call before routing.
- */
 export function registerProviderUsageLimitsHandlers(
   runtime: ProviderUsageLimitsIpcRuntime,
 ): void {
@@ -40,7 +34,6 @@ export function registerProviderUsageLimitsHandlers(
         });
       }
 
-      // Admits only tracked desktop windows and authorized bridge senders.
       runtime.resolveCaller(event);
       return getUsageLimitsDaemonRoute().get();
     },

@@ -17,7 +17,6 @@ import type {
   PipelineShareSource,
   PipelineDistributionMode,
   PipelinePackageManifestV1,
-  PipelinePackageSummary,
   SharedPipelineDetail,
   SharedPipelinePublicShareInfo,
   SharedPipelineSummary,
@@ -39,6 +38,7 @@ import {
   type CanopyCloudCredentialContext,
 } from '../canopy-cloud/client';
 import { assertShareScopeTarget } from '../lib/share-scope-target';
+import type { DialogReadBound } from './daemon-share-targets-route';
 import { readCanopyCloudAccountWithStatus } from '../lib/canopy-cloud-account-store';
 
 export { CanopyCloudClientError };
@@ -50,13 +50,7 @@ interface SharedPipelineListPayload {
 
 const API_PREFIX = `/api/v1/${BRAND.web.apiNamespace}`;
 
-/**
- * Request shape passed to `createSharedPipeline`. This replaces the older
- * raw-pipeline-only signature so callers can opt the new pipeline into a
- * `team`/`organization` ownership scope.
- */
 export interface CreateSharedPipelineRequest {
-  /** Only the share dialog requests a local link in this instruction. */
   link?: PipelineSharedCreateParams['link'];
   sourcePipeline?: PipelineShareSource;
   sourcePipelineId?: string;
@@ -70,21 +64,16 @@ export interface CreateSharedPipelineRequest {
 
 const PACKAGE_API_PREFIX = '/api/v1';
 
-/**
- * Per-request timeout for package upload requests. Larger than the global
- * Cloud default because blob PUTs carry file bytes; callers may lower it to
- * fit an overall package deadline.
- */
 export const PACKAGE_REQUEST_TIMEOUT_MS = 30_000;
 
-/** Per-attempt options for package upload requests. */
 export interface PackageUploadRequestOptions {
   timeoutMs?: number;
-  /** Credential context resolved once for the whole package attempt. */
   credentialContext?: CanopyCloudCredentialContext;
 }
 
-function packageUploadInit(options: PackageUploadRequestOptions | undefined): {
+export function packageUploadInit(
+  options: PackageUploadRequestOptions | undefined,
+): {
   timeoutMs: number;
   credentialContext?: CanopyCloudCredentialContext;
 } {
@@ -100,15 +89,6 @@ const packageHeaders = (version: number): Record<string, string> => ({
 });
 const PACKAGE_HEADERS = packageHeaders(PIPELINE_PACKAGE_CLIENT_VERSION);
 
-/**
- * The older version a server is asking us to speak, or `null` when the error
- * is not a downgrade request.
- *
- * A server older than this client reports its OWN maximum, which is not
- * necessarily 1. Matching only `=== 1` meant every client-version bump
- * hard-failed all existing package downloads until web deployed; retrying at
- * whatever the server reports degrades instead.
- */
 function legacyPackageVersionRequired(error: unknown): number | null {
   if (
     !(error instanceof CanopyCloudClientError) ||
@@ -140,27 +120,11 @@ async function withLegacyPackageVersionFallback<T>(
   }
 }
 
-/**
- * Send an authenticated capability-package request with the newest supported
- * client version and retry once when the server asks for an older version.
- * Subject clients use this for negotiated detail reads as well as downloads.
- */
 export async function withPackageVersionNegotiation<T>(
   request: (headers: Record<string, string>) => Promise<T>,
+  allowLegacy = true,
 ): Promise<T> {
-  return withLegacyPackageVersionFallback(request);
-}
-
-export interface PreparedPipelinePackageUpload {
-  uploadId: string;
-  expiresAt: string;
-  missingBlobs: string[];
-}
-
-export interface CommittedPipelinePackageUpload {
-  uploadId: string;
-  digest: string;
-  package: PipelinePackageSummary;
+  return withLegacyPackageVersionFallback(request, allowLegacy);
 }
 
 export interface PipelinePackageDownload {
@@ -168,12 +132,10 @@ export interface PipelinePackageDownload {
   manifest: PipelinePackageManifestV1;
 }
 
-/** Wire-compatible response shape for the dedicated Cloud organizations endpoint. */
 export interface ListSharedOrganizationsPayload {
   data: CanopyOrganizationSummary[];
 }
 
-/** Wire-compatible response shape for the dedicated Cloud teams endpoint. */
 export interface ListSharedTeamsPayload {
   data: CanopyTeamSummary[];
 }
@@ -188,7 +150,6 @@ export async function listSharedPipelines(
       return sharedPipelineDaemon.list(params);
     if (options.personalOnly)
       return sharedPipelineDaemon.list({ ...params, shareScope: 'private' });
-    // Each lane keeps its page and ETag here; the daemon only revalidates.
     return listPipelineLanes(params, (lane, cursor, etag) =>
       sharedPipelineDaemon.listConditional(
         {
@@ -285,7 +246,6 @@ export async function getSharedPipeline(
   return detail;
 }
 
-/** Background read bound to account identity; the caller authorizes its owner. */
 export async function getSharedPipelineForExecutionContext(
   remoteId: string,
 ): Promise<SharedPipelineDetail> {
@@ -304,8 +264,6 @@ export async function getSharedPipelineForExecutionContext(
       'invalid-response',
       'Cloud account unavailable',
     );
-  // The daemon route fences the credential itself, so a same-account renewal
-  // it retried through is a lag; only an account change removes access.
   if (
     after.entry?.account?.id !== before.entry.account.id ||
     (!daemonSharing && after.entry.apiKey !== before.entry.apiKey)
@@ -323,7 +281,6 @@ export async function authorizeSharedPipelineCreate(
     : undefined;
   let rawPipeline = request.rawPipeline;
   if (pipelineResourceContextEnabled()) {
-    // Break the cycle: pipeline-install-context imports getSharedPipeline from this module.
     const {
       assertPipelineShareSourceContext,
       readPipelineShareSource,
@@ -364,8 +321,6 @@ export async function authorizeSharedPipelineCreate(
             source.kind === 'stored' ? source.id : source.pipelineFilePath,
           )
         : await readPipelineShareSource(source);
-      // Loading may await filesystem or cloud I/O; the source must still be
-      // authorized when those bytes are ready to leave this process.
       await assertPipelineShareSourceContext(
         source,
         request.shareScope === 'team' && owner
@@ -394,8 +349,6 @@ export async function createSharedPipeline(
     ? await pipelineContextSnapshot()
     : undefined;
   const rawPipeline = await authorizeSharedPipelineCreate(request, loadSource);
-  // Build the wire-format envelope. Only forward scope-targeting fields
-  // when they are meaningful for the chosen share scope.
   const body: {
     rawPipeline: string;
     shareScope?: PipelineShareScope;
@@ -431,67 +384,6 @@ export async function createSharedPipeline(
     method: 'POST',
     body: JSON.stringify(body),
   });
-}
-
-export async function preparePipelinePackageUpload(
-  request: {
-    manifest: PipelinePackageManifestV1;
-    expectedDigest: string;
-  },
-  options?: PackageUploadRequestOptions,
-): Promise<PreparedPipelinePackageUpload> {
-  const requiresPublisherNotes = Object.prototype.hasOwnProperty.call(
-    request.manifest,
-    'publisherNotes',
-  );
-  return withLegacyPackageVersionFallback(
-    (headers) =>
-      requestJson<PreparedPipelinePackageUpload>(
-        `${PACKAGE_API_PREFIX}/pipeline-packages/uploads`,
-        {
-          method: 'POST',
-          headers,
-          body: JSON.stringify(request),
-          ...packageUploadInit(options),
-        },
-      ),
-    !requiresPublisherNotes,
-  );
-}
-
-export async function uploadPipelinePackageBlob(
-  uploadId: string,
-  sha256: string,
-  bytes: Uint8Array,
-  options?: PackageUploadRequestOptions,
-): Promise<void> {
-  await withLegacyPackageVersionFallback((headers) =>
-    requestNoContent(
-      `${PACKAGE_API_PREFIX}/pipeline-packages/uploads/${encodeURIComponent(uploadId)}/blobs/${encodeURIComponent(sha256)}`,
-      {
-        method: 'PUT',
-        headers: {
-          ...headers,
-          'Content-Type': 'application/octet-stream',
-          'Content-Length': String(bytes.byteLength),
-        },
-        body: Buffer.from(bytes),
-        ...packageUploadInit(options),
-      },
-    ),
-  );
-}
-
-export async function commitPipelinePackageUpload(
-  uploadId: string,
-  options?: PackageUploadRequestOptions,
-): Promise<CommittedPipelinePackageUpload> {
-  return withLegacyPackageVersionFallback((headers) =>
-    requestJson<CommittedPipelinePackageUpload>(
-      `${PACKAGE_API_PREFIX}/pipeline-packages/uploads/${encodeURIComponent(uploadId)}/commit`,
-      { method: 'POST', headers, ...packageUploadInit(options) },
-    ),
-  );
 }
 
 export async function getPublicPipelinePackage(
@@ -667,11 +559,6 @@ export async function getCuratedAutomationPackageBlob(
   );
 }
 
-/**
- * Replaces a shared pipeline's YAML. Omitting `packageAttachment` makes the
- * server detach any existing package, because a package pins the previous
- * content hash; pass a freshly committed upload to keep a `package` share.
- */
 export async function updateSharedPipeline(
   remoteId: string,
   rawPipeline: string,
@@ -718,7 +605,10 @@ export async function updateSharedPipeline(
 
 export async function deleteSharedPipeline(
   remoteId: string,
-  { clearLinks = false }: { clearLinks?: boolean } = {},
+  {
+    clearLinks = false,
+    assertCanRemove,
+  }: { clearLinks?: boolean; assertCanRemove?: () => void } = {},
 ): Promise<void> {
   const snapshot = pipelineResourceContextEnabled()
     ? await pipelineContextSnapshot()
@@ -739,30 +629,22 @@ export async function deleteSharedPipeline(
       remoteId,
       snapshot,
       clearLinks ? (missing ? 'ifMissing' : 'afterDelete') : undefined,
+      assertCanRemove,
     );
-  else
+  else {
+    assertCanRemove?.();
     await requestNoContent(
       `${API_PREFIX}/pipelines/${encodeURIComponent(remoteId)}`,
       { method: 'DELETE' },
     );
+  }
   const { retireDeletedWorkflowChatScopesInBackground } =
     await import('../pipeline-editor/workflow-chat-registry');
   retireDeletedWorkflowChatScopesInBackground({ kind: 'shared', remoteId });
 }
 
-/**
- * What the workflow service answers, with a 404, for a share that doesn't
- * exist or that the caller can't see (`apps/web` `pipeline-service.ts`).
- */
 const SHARED_WORKFLOW_NOT_FOUND = 'Workflow not found';
 
-/**
- * Deletes a share that may already be gone (CAN-9910): a delete whose
- * earlier attempt removed the share in the cloud, but not its local link,
- * finds it missing, and the caller goes on to clear the link rather than
- * stranding it. Any other failure is thrown, as from
- * {@link deleteSharedPipeline}.
- */
 export async function deleteSharedPipelineIfPresent(
   remoteId: string,
   remove: (remoteId: string) => Promise<unknown> = deleteSharedPipeline,
@@ -771,13 +653,10 @@ export async function deleteSharedPipelineIfPresent(
     await remove(remoteId);
     return 'deleted';
   } catch (error) {
-    // Only the workflow service's own not-found: a 404 from anything else
-    // on the way, such as an unknown brand route, leaves the link alone.
     if (
       error instanceof CanopyCloudClientError &&
       error.code === 'http-error' &&
       error.status === 404 &&
-      // The client error reads `HTTP <status>: <the server's message>`.
       error.message === `HTTP 404: ${SHARED_WORKFLOW_NOT_FOUND}`
     )
       return 'gone';
@@ -832,9 +711,12 @@ export async function revokePipelinePublicShare(
 
 export async function listSharedOrganizations(
   params: ListSharedOrganizationsRequest,
-  /** A dialog's bound (`withDialogReadBound`, CAN-9628); none otherwise. */
-  bound?: { readonly timeoutMs: number; readonly signal: AbortSignal },
+  bound?: DialogReadBound,
 ): Promise<ListSharedOrganizationsPayload> {
+  if (daemonSharing)
+    return (
+      await import('./daemon-share-targets-route')
+    ).pipelineShareTargetsDaemon.organizations(params, bound);
   const query = new URLSearchParams();
   if (params.limit !== undefined) {
     query.set('limit', String(params.limit));
@@ -852,9 +734,12 @@ export async function listSharedOrganizations(
 
 export async function listSharedTeams(
   params: ListSharedTeamsRequest,
-  /** A dialog's bound (`withDialogReadBound`, CAN-9628); none otherwise. */
-  bound?: { readonly timeoutMs: number; readonly signal: AbortSignal },
+  bound?: DialogReadBound,
 ): Promise<ListSharedTeamsPayload> {
+  if (daemonSharing)
+    return (
+      await import('./daemon-share-targets-route')
+    ).pipelineShareTargetsDaemon.teams(params, bound);
   const query = new URLSearchParams();
   if (params.id) query.set('id', params.id);
   if (params.limit !== undefined) {

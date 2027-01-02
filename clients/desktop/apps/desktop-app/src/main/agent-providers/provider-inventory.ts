@@ -38,14 +38,11 @@ export type ProviderAuthStates = Readonly<
 export interface ProviderInventoryInputs {
   readonly registry: ModelRegistrySnapshot;
   readonly supported: ProviderSupport;
-  /** One entry per supported provider; a missing entry reads as `error`. */
   readonly authStates: ProviderAuthStates;
   readonly checkedAt: string;
   readonly usage: RemoteControlProviderUsageProjection | null;
-  /** True when the organization's model policy blocks the model. */
   readonly isBlocked: (modelId: string) => boolean;
-  /** Receives the one warning a truncated model list logs. */
-  readonly warn?: (message: string, context: Record<string, unknown>) => void;
+  readonly warn: (message: string, context: Record<string, unknown>) => void;
 }
 
 type ModelSource = 'native' | 'ai-gateway' | 'ollama';
@@ -164,7 +161,6 @@ function modelSources(
   readonly entries: readonly RegistryModelEntry[];
   readonly source: ModelSource;
 }[] {
-  // API-only rows carry no origin; their route records an org gateway.
   const orgGatewayIds = new Set(
     (registry.gatewayRoutes ?? [])
       .filter((route) => route.origin === 'org-gateway')
@@ -231,7 +227,7 @@ function projectModels(
     }
   }
   if (dropped > 0)
-    inputs.warn?.('[agent-providers] provider model list truncated', {
+    inputs.warn('[agent-providers] provider model list truncated', {
       provider,
       dropped,
     });
@@ -340,7 +336,6 @@ export function projectProviderUsageLimit(
   };
 }
 
-/** Claude and Codex: from an observed auth status (probe) or the cached boolean (peek). */
 export function nativeAuthState(
   observation: AgentProviderAuthStatus | boolean | undefined,
   userSuppliedCredential: boolean,
@@ -350,12 +345,10 @@ export function nativeAuthState(
   if (typeof observation === 'boolean')
     return observation || userSuppliedCredential ? 'ready' : 'missing';
   if (userSuppliedCredential) return 'ready';
-  // A failed probe keeps the last confirmed status; it is unknown, as the peek reads it.
   if (observation.probeFailed === true) return 'error';
   return observation.authenticated ? 'ready' : 'missing';
 }
 
-/** Cursor, Copilot, OpenCode: a runtime availability value. */
 export function availabilityAuthState(
   available: boolean | undefined,
 ): WorkerAgentProviderAuthState {

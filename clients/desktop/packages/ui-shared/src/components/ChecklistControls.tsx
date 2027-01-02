@@ -9,7 +9,6 @@ interface ChecklistDismissProps {
   onDismiss: () => void;
 }
 
-/** Dismisses a suggestion independently of its row's primary action. */
 export function ChecklistDismiss({
   label,
   testId,
@@ -32,27 +31,17 @@ export function ChecklistDismiss({
   );
 }
 
-/** Shared hover surface and containing block for the stretched primary CTA. */
 export const CHECKLIST_ROW_CLASS_NAME =
   'group/checklist relative transition-colors hover:bg-secondary';
 
 interface ChecklistActionProps {
   label: string;
-  /**
-   * Tooltip text when it should differ from the accessible name. With
-   * `fillRow`, the stretched overlay owns the hit test across the whole row, so
-   * this tooltip is what a hover anywhere in the row opens — which makes it the
-   * only reachable place to reveal row content the layout had to truncate. The
-   * accessible name stays `label` either way; a screen reader announcing the
-   * row's text instead of the action it performs would be a regression.
-   */
   tooltipLabel?: string;
   testId: string;
   onClick: () => void;
   disabled?: boolean;
   retry?: boolean;
   variant?: 'prominent' | 'compact';
-  /** Expand the primary button hit area to its positioned row. */
   fillRow?: boolean;
 }
 

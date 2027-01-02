@@ -5,16 +5,6 @@ import {
 } from '@canopy/ui-shared/components/chat/ChatSecretsChip';
 import type { ComposerAgentSecrets } from '@/hooks/useChatAgentSecrets';
 
-/*
- * The local chat's Secrets chip and Codex's Restart to apply (agent secret
- * requests, U3). The chip hides while the chat holds nothing.
- */
-
-/**
- * The status-row Secrets chip (the shared `ChatSecretsChip` the web cloud
- * chat mounts too), with this host's ambient line and Restart to apply. It
- * renders nothing while the chat holds no secret.
- */
 export function AgentSecretsComposerControl({
   secrets,
   agentName,
@@ -59,7 +49,6 @@ export function AgentSecretsComposerControl({
   );
 }
 
-/** Codex's Restart to apply, above the composer, while it applies. */
 export function AgentSecretsComposerRestartNotice({
   secrets,
   agentName,

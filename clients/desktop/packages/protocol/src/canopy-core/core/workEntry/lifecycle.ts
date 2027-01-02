@@ -17,27 +17,16 @@ import {
 } from '../../errors';
 import { keyedOperationErrorSchema } from '../shared';
 
-/*
- * Work Entry lifecycle writes use the shared registry repository.
- * The desktop peer sends creation and archived removal to core-daemon.
- * Desktop retains its teardown and layout effects.
- */
-
-// The workspace, worktree and repository id charset (`validateId`), with the
-// catalog's 512-character identifier bound.
 const WorkEntryIdSchema = z
   .string()
   .min(1)
   .max(512)
   .regex(/^[a-z0-9][a-z0-9-]*$/);
 
-/** A Cowork project, a custom Bot's project (`bot--…`) or `app-advisor`. */
 const WorkEntryWorkspaceIdSchema = WorkEntryIdSchema;
 
-/** The Default Bot's legacy global slot (desktop's `APP_ADVISOR_WORKTREE_ID`). */
 const APP_ADVISOR_LEGACY_GLOBAL_ENTRY_ID = 'global';
 
-/** `readWithRevision`'s opaque value: membership, row identity and order. */
 export const WorkEntryRegistryRevisionSchema = z.string().min(1).max(128);
 
 const SidebarItemGroupIdSchema = z
@@ -46,12 +35,6 @@ const SidebarItemGroupIdSchema = z
   .max(512)
   .regex(/^grp-[a-z0-9][a-z0-9-]*$/);
 
-/*
- * The catalog publishes these schemas as JSON Schema, which drops zod
- * refinements, so every rule here is a pattern, literal or union branch.
- * Reserved ids are a lookahead over the id charset: the literal ids carry no
- * regex metacharacters, and the custom Bot project id is itself a pattern.
- */
 const ID_CHARSET = '[a-z0-9][a-z0-9-]*';
 const idExcept = (...reserved: readonly string[]): z.ZodString =>
   z
@@ -59,14 +42,9 @@ const idExcept = (...reserved: readonly string[]): z.ZodString =>
     .min(1)
     .max(512)
     .regex(new RegExp(`^(?!(?:${reserved.join('|')})$)${ID_CHARSET}$`));
-// `isBotProjectId`'s custom Bot shape: `bot--` and a lowercase ULID.
 const CUSTOM_BOT_PROJECT_ID = `${BOT_PROJECT_ID_PREFIX}[0-9a-hjkmnp-tv-z]{26}`;
 
-// Titles and order lists carry no length bound: today's writer accepts any,
-// and a new bound would refuse a working call.
 const createFields = {
-  // Desktop inspects live summaries, unopened history and layout. The daemon
-  // only reuses an inspected row while the registry still matches that read.
   reuseInspection: z
     .strictObject({
       fingerprint: z.string().regex(/^[a-f0-9]{64}$/),
@@ -77,12 +55,6 @@ const createFields = {
   title: z.string().optional(),
   sidebarItemGroupId: SidebarItemGroupIdSchema.optional(),
 };
-/*
- * The scopes delete and archive never remove are refused as `entryId`: a
- * custom Bot's Primary chat scope and the Default Bot's legacy global slot.
- * Neither is ever a Work Entry, no caller sends either today, and such a row
- * could never be removed. One closed branch per workspace kind, disjoint.
- */
 export const CoreWorkEntryCreateParamsSchema = z.union([
   z.strictObject({
     workspaceId: z.literal(APP_ADVISOR_PROJECT_ID),
@@ -118,10 +90,6 @@ export const CoreWorkEntryUpdateResultSchema = z.strictObject({
   updated: z.boolean(),
 });
 
-/**
- * The most ids one reorder may name. Hosts refuse a longer or sparse list
- * before validating its items.
- */
 export const CORE_WORK_ENTRY_REORDER_MAX_ENTRY_IDS = 10_000;
 
 export const CoreWorkEntryReorderParamsSchema = z.strictObject({
@@ -131,9 +99,6 @@ export const CoreWorkEntryReorderParamsSchema = z.strictObject({
     .max(CORE_WORK_ENTRY_REORDER_MAX_ENTRY_IDS),
   expectedRevision: WorkEntryRegistryRevisionSchema.optional(),
 });
-// A write answers the revision of the rows it installed, which the sidebar
-// reconciler may have reordered; only a call that leaves a Bot registry absent
-// answers `written: false`, with no revision.
 export const CoreWorkEntryReorderResultSchema = z.discriminatedUnion(
   'written',
   [
@@ -146,7 +111,6 @@ export const CoreWorkEntryReorderResultSchema = z.discriminatedUnion(
 );
 
 export const CoreWorkEntryDeleteParamsSchema = z.strictObject({
-  // Only the trusted retirement host supplies the archived incarnation.
   expectedCreatedAt: z.string().min(1).max(128).optional(),
   workspaceId: WorkEntryWorkspaceIdSchema,
   entryId: WorkEntryIdSchema,
@@ -168,17 +132,11 @@ export const CoreWorkEntryArchiveResultSchema = z.strictObject({
   warnings: z.array(z.string()),
 });
 
-/**
- * `core.workEntry.list` (CAN-9912 L6 W5): the registry's rows and revision,
- * read only. A row is what the registry codec keeps, so its display fields
- * and derived summary pass through unchanged for the caller's projection.
- */
 export const CORE_WORK_ENTRY_READ_GRANT = 'core.workEntry.read';
 export const CoreWorkEntryListParamsSchema = z.strictObject({
   workspaceId: WorkEntryWorkspaceIdSchema,
   _meta: CanopyQueryRequestMetadataSchema.optional(),
 });
-// As loose as the registry codec: the caller's own codec checks each row.
 export const CoreWorkEntryListRowSchema = z.looseObject({
   id: z.string(),
   createdAt: z.string(),
@@ -226,14 +184,11 @@ export type CoreWorkEntryArchiveResult = z.output<
   typeof CoreWorkEntryArchiveResultSchema
 >;
 
-// Every write: the target workspace and the keyed replay contract.
 const STORE_CODES = [
   'core.workEntry.idempotencyKeyReused',
   'core.workEntry.requestInProgress',
   'core.workEntry.workspaceNotFound',
 ] as const;
-// The IPC writes resolve the workspace through the index. Auto Delete's
-// archive takes its workspace from the scheduler and, as today, checks neither.
 const WORKSPACE_CODES = [
   ...STORE_CODES,
   'core.workEntry.notWorkEntryWorkspace',
@@ -279,12 +234,6 @@ export const CORE_WORK_ENTRY_ERROR_CODES = {
   ],
 } as const;
 
-/*
- * The two codes whose pages promise `details` and a fixed kind and retry get
- * their own closed branch, so the published schema requires those fields: a
- * caller recovers from them through those fields. The other branch never
- * admits either code, so the branches are disjoint.
- */
 const RevisionConflictErrorSchema = CanopyErrorPayloadSchema.extend({
   kind: z.literal('conflict'),
   code: z.literal(REVISION_CONFLICT),
@@ -299,7 +248,6 @@ const FolderMissingErrorSchema = CanopyErrorPayloadSchema.extend({
   kind: z.literal('failed_precondition'),
   code: z.literal(FOLDER_MISSING),
   retry: CanopyRetryDirectiveSchema.options[0],
-  // Unbounded, as `CoworkFolderMissingSchema.folderName` is.
   details: z.strictObject({ folderName: z.string().min(1) }),
 });
 
@@ -309,7 +257,6 @@ const LIST_CODES = [
   'core.workEntry.registryUnreadable',
 ] as const;
 
-/** The registry read core-daemon serves Electron main (CAN-9912 L6 W5). */
 export const CORE_WORK_ENTRY_QUERY_DEFINITIONS = defineCanopyQueryRegistry(
   'core',
   {
@@ -329,7 +276,6 @@ export const CORE_WORK_ENTRY_QUERY_DEFINITIONS = defineCanopyQueryRegistry(
   },
 );
 
-/** Work Entry operations shared by desktop and the daemon. */
 export const CORE_WORK_ENTRY_INSTRUCTION_DEFINITIONS =
   defineCanopyInstructionRegistry('core', {
     'core.workEntry.create': defineCanopyInstruction({

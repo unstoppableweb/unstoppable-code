@@ -6,7 +6,6 @@ import ts from 'typescript';
 export const WEB_THEME_IDS = ['default', 'unstoppable'];
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
 
-/** Dynamic named themes must be resolved here before their CSS can be removed. */
 export function checkWebThemeSource(source, file = 'source.tsx') {
   const tree = ts.createSourceFile(file, source, ts.ScriptTarget.Latest, true);
   const errors = [];
@@ -100,14 +99,11 @@ export function checkWebThemeUsage(checkout = root) {
       }
     }
   }
-  // Conservative: every browser-safe shared component may mount on the web.
   for (const directory of [
     'packages/ui-app/src',
     'packages/ui-shared/src',
     'packages/ui-rich/src',
   ]) {
-    // The public desktop source export omits the hosted web app. Shared UI
-    // remains mandatory and is checked even when the host is absent.
     if (
       directory === 'apps/web/src' &&
       !existsSync(resolve(checkout, 'apps/web'))

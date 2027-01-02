@@ -27,7 +27,6 @@ import type {
   PluginsCache,
   ResolvePortablePluginRefsResponse,
 } from '@canopy/execution-engine/types/plugins';
-import { catalogRefreshState } from '../canopy-runtime/core-catalog-mutation-host';
 import {
   daemonUnreachableReason,
   markUnreachable,
@@ -53,11 +52,11 @@ import {
   projectDaemonPluginCatalog,
   projectDaemonRecommendedPluginsResult,
 } from '../services/catalog-account-mcp-rows';
+import { marketplaceRefreshState } from './daemon-marketplace-progress';
 import { logMainProcessWarn } from './main-process-logging';
 import { getDataDir, isSameDataRoot } from './paths';
 import { loadWorkspaceWorktreeCheckoutRoot } from './workspace-persistence';
 
-/** CAN-3166 S8: Electron main's daemon route for `core.catalog.plugin.*` reads. */
 export const DAEMON_PLUGIN_READ_PLATFORMS: Readonly<
   Record<PlatformOperatingSystem, boolean>
 > = { darwin: true, linux: true, win32: true };
@@ -74,7 +73,7 @@ type Q = (typeof ELECTRON_DAEMON_DEFINITIONS)['queries'];
 type ReadOp = keyof typeof CORE_CATALOG_PLUGIN_READ_QUERY_DEFINITIONS;
 type Params<K extends ReadOp> = CanopySchemaOutput<Q[K]['params']>;
 type Result<K extends ReadOp> = CanopySchemaOutput<Q[K]['result']>;
-type Fallback<T> = (outage?: boolean) => Promise<T>; // outage: latched, unreachable, dropped or lapsed (CAN-9913 PR 7.11v)
+type Fallback<T> = (outage?: boolean) => Promise<T>;
 type IpcPromise<T> = Promise<IPCResult<T>>;
 type ComponentResult = PluginComponentContent & { truncated?: true };
 
@@ -83,7 +82,6 @@ const IN_PROCESS = Symbol();
 const UNAVAILABLE = 'core.catalog.pluginReadUnavailable';
 const COMPONENT_FALLBACK = ['core.catalog.pluginComponentInvalid', UNAVAILABLE];
 
-/** Reads only local state: a selected host and the daemon not latched unreachable. */
 export function selectDaemonPluginReads(): boolean {
   try {
     return (
@@ -123,12 +121,10 @@ async function runInDaemon<TResult>(
   if (!selectDaemonPluginReads()) {
     return inProcess(getElectronDaemonHealth().isLatched());
   }
-  const before = catalogRefreshState();
+  const before = marketplaceRefreshState();
   if (before.running) {
     return fall('refresh_running', 'a catalog refresh is running');
   }
-  // Null on a data root mismatch: that fallback runs after the try, so its
-  // in-process failure is never taken for an unreachable daemon.
   let session: ElectronDaemonClient | null;
   try {
     getElectronDaemonHealth().setConsumerEnabled('catalog_plugin_reads', true);
@@ -190,7 +186,7 @@ async function runInDaemon<TResult>(
       : wrapped;
   }
   if (answer === IN_PROCESS) return inProcess();
-  if (catalogRefreshState().generation !== before.generation) {
+  if (marketplaceRefreshState().generation !== before.generation) {
     return fall('refresh_changed', 'a catalog refresh started or ended');
   }
   return answer;
@@ -213,7 +209,6 @@ function queryDaemon<K extends ReadOp, TResult>(
   );
 }
 
-/** Best-effort progress stream subscription for the duration of a read. */
 export async function subscribePluginOperationProgressInDaemon(
   session: ElectronDaemonClient,
   onProgress: (progress: MarketplaceOperationProgress) => void,
@@ -384,9 +379,6 @@ export const inspectRecommendedPluginsInDaemon = async (
   params: Params<'core.catalog.plugin.recommended.inspect'>,
   inProcess: Fallback<InspectRecommendedPluginsResponse>,
 ): Promise<InspectRecommendedPluginsResponse> => {
-  // The projection derives the checkout path synchronously; load the
-  // workspace's recorded checkout root first so a `worktrees.noindex`
-  // workspace does not resolve to `worktrees/`.
   await loadWorkspaceWorktreeCheckoutRoot(params.workspaceId);
   return queryDaemon(
     'core.catalog.plugin.recommended.inspect',

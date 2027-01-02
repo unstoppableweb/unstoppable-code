@@ -5,7 +5,6 @@ import {
   type TryItCapability,
 } from '@canopy/protocol/try-it';
 
-/** Catalog selections stay visible while installation or authorization is pending. */
 export function UnresolvedCapabilitySelection({
   capabilities,
 }: {

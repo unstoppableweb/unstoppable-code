@@ -1,5 +1,7 @@
 import { randomUUID } from 'node:crypto';
+import { daemonRunsStepsForItself } from './daemon-agent-custody';
 import { hostPlatformOperatingSystem } from '@canopy/core-platform';
+import { CLAUDE_WORKER_NETWORK_ENV } from '@canopy/core-runtime/node/agent/claude-worker-launch/env';
 import {
   CanopyOperationError,
   type PlatformOperatingSystem,
@@ -33,24 +35,12 @@ import {
   type CoreAgentClaudeWorkerStageResult,
   type WorkerAgentClaudeWorkerResult,
 } from '@canopy/protocol/canopy-core';
+import { isAdmittedAnotherBuildDaemon } from './electron-daemon-access';
 import {
   ensureDaemonAgentOwnerSettlement,
   getDaemonPipelineOwnerClient,
   type ElectronDaemonOwnerClient,
 } from './electron-daemon-owner';
-
-/*
- * Desktop route for the daemon Claude worker runner (CAN-9909 B4 Batch 1).
- *
- * Sends all 5 Batch 1 operations over Electron main's proven owner connection
- * (`ensureDaemonAgentOwnerSettlement` + `getDaemonPipelineOwnerClient`) so
- * the staging, run, result, get, and cancel calls share one `owning-core`
- * principal and keep B2 `claudeWorker.approval.*` settlement active on the
- * same owner subscription.
- *
- * Fails closed with typed `CanopyOperationError`: never falls back to an
- * in-process runner here. Batch 2 handles caller switchover.
- */
 
 const STAGE = 'core.agent.claudeWorker.stage';
 const CANCEL = 'core.agent.claudeWorker.cancel';
@@ -60,10 +50,8 @@ const RETRY = 'core.agent.claudeWorker.retry';
 const EVENTS = 'core.agent.claudeWorker.events';
 const RUN = 'worker.agent.claudeWorker.run';
 const RESULT = 'worker.agent.claudeWorker.result';
-/** Longest single daemon wait; an abandoned poll holds a waiter this long. */
 const RESULT_WAIT_SLICE_MS = 5_000;
 
-/** Every desktop platform routes; Windows main is its daemon's proven owner. */
 export const DAEMON_CLAUDE_WORKER_RUNNER_PLATFORMS: Readonly<
   Record<PlatformOperatingSystem, boolean>
 > = { darwin: true, linux: true, win32: true };
@@ -121,11 +109,6 @@ export interface DaemonClaudeWorkerRunnerRoute {
     params?: CoreAgentClaudeWorkerListParams,
     options?: { readonly signal?: AbortSignal },
   ): Promise<CoreAgentClaudeWorkerListResult>;
-  /**
-   * Keyed and not abortable: the owner transport has no request-scoped
-   * cancellation, so a local abort could not stop an admission already in
-   * flight. Replay with the same idempotency key to learn the outcome.
-   */
   retry(
     params: CoreAgentClaudeWorkerRetryParams,
     options?: {
@@ -144,12 +127,35 @@ export interface DaemonClaudeWorkerRunnerRoute {
 export type DaemonClaudeWorkerRunnerClient = Pick<
   ElectronDaemonOwnerClient,
   'instruction' | 'query' | 'openStream'
->;
+> & {
+  readonly runtime?: Pick<ElectronDaemonOwnerClient['runtime'], 'agentCustody'>;
+  readonly identity?: ElectronDaemonOwnerClient['identity'];
+};
 
-export interface DaemonClaudeWorkerRunnerRouteOptions {
-  readonly platform?: PlatformOperatingSystem | null;
-  readonly ensureOwnerSettlement?: () => Promise<void>;
-  readonly getClient?: () => Promise<DaemonClaudeWorkerRunnerClient>;
+function hasNetworkSettings(): boolean {
+  return Object.entries(process.env).some(
+    ([name, value]) =>
+      Boolean(value) &&
+      (CLAUDE_WORKER_NETWORK_ENV.includes(name) ||
+        CLAUDE_WORKER_NETWORK_ENV.includes(name.toUpperCase())),
+  );
+}
+
+function requireWorkerService(client: DaemonClaudeWorkerRunnerClient): void {
+  if (daemonRunsStepsForItself(client))
+    throw new CanopyOperationError({
+      kind: 'capability_unavailable',
+      message:
+        'This app does not start workers on a background service that uses its own login.',
+      retry: { kind: 'never' },
+    });
+  if (isAdmittedAnotherBuildDaemon(client.identity) && hasNetworkSettings())
+    throw new CanopyOperationError({
+      kind: 'capability_unavailable',
+      message:
+        'The background service is from another version of the app and may not use your proxy or certificate settings. Restart the app, then try again.',
+      retry: { kind: 'never' },
+    });
 }
 
 function hostPlatform(): PlatformOperatingSystem | null {
@@ -172,29 +178,17 @@ function unavailable(message: string, cause?: unknown): CanopyOperationError {
   );
 }
 
-export function createDaemonClaudeWorkerRunnerRoute(
-  options: DaemonClaudeWorkerRunnerRouteOptions = {},
-): DaemonClaudeWorkerRunnerRoute {
-  const resolvePlatform = (): PlatformOperatingSystem | null =>
-    options.platform !== undefined ? options.platform : hostPlatform();
-  const ensureSettlement =
-    options.ensureOwnerSettlement ??
-    ((): Promise<void> => ensureDaemonAgentOwnerSettlement(() => true));
-  const getClient =
-    options.getClient ??
-    ((): Promise<DaemonClaudeWorkerRunnerClient> =>
-      getDaemonPipelineOwnerClient());
-
+function createDaemonClaudeWorkerRunnerRoute(): DaemonClaudeWorkerRunnerRoute {
   const connect = async (): Promise<DaemonClaudeWorkerRunnerClient> => {
-    const os = resolvePlatform();
+    const os = hostPlatform();
     if (!os || !DAEMON_CLAUDE_WORKER_RUNNER_PLATFORMS[os]) {
       throw unavailable(
         'The background service Claude worker runner is unavailable on this platform.',
       );
     }
     try {
-      await ensureSettlement();
-      return await getClient();
+      await ensureDaemonAgentOwnerSettlement(() => true);
+      return await getDaemonPipelineOwnerClient();
     } catch (error) {
       if (error instanceof CanopyOperationError) throw error;
       throw unavailable(
@@ -211,6 +205,7 @@ export function createDaemonClaudeWorkerRunnerRoute(
     ): Promise<CoreAgentClaudeWorkerStageResult> {
       const parsed = CoreAgentClaudeWorkerStageParamsSchema.parse(params);
       const client = await connect();
+      requireWorkerService(client);
       const raw = await client.instruction(STAGE, parsed, {
         metadata: {
           idempotencyKey: callOptions?.idempotencyKey ?? randomUUID(),
@@ -226,6 +221,7 @@ export function createDaemonClaudeWorkerRunnerRoute(
     ): Promise<{ readonly workerRunId: string; readonly workerId: string }> {
       const parsed = WorkerAgentClaudeWorkerRunParamsSchema.parse(params);
       const client = await connect();
+      requireWorkerService(client);
       const raw = await client.instruction(RUN, parsed, {
         metadata: {
           idempotencyKey: callOptions?.idempotencyKey ?? randomUUID(),
@@ -239,9 +235,6 @@ export function createDaemonClaudeWorkerRunnerRoute(
       const parsed = WorkerAgentClaudeWorkerResultParamsSchema.parse(params);
       const client = await connect();
       const signal = callOptions?.signal;
-      // The control plane cannot tell the daemon that a query was abandoned,
-      // so a long wait is split into short slices: an aborted poll leaves a
-      // daemon waiter for at most one slice, never the whole wait.
       const deadline = Date.now() + (parsed.waitMs ?? 0);
       for (;;) {
         signal?.throwIfAborted();
@@ -306,6 +299,7 @@ export function createDaemonClaudeWorkerRunnerRoute(
     ): Promise<CoreAgentClaudeWorkerRetryResult> {
       const parsed = CoreAgentClaudeWorkerRetryParamsSchema.parse(params);
       const client = await connect();
+      requireWorkerService(client);
       const raw = await client.instruction(RETRY, parsed, {
         metadata: {
           idempotencyKey: callOptions?.idempotencyKey ?? randomUUID(),

@@ -1,14 +1,9 @@
 import { isReadableLegacyWorkflowArchiveScopeId } from '@canopy/protocol/chat-targets';
-// Sealed registry of workflow assistant chat scopes (workflow assistant
-// history plan, phase 01a and phase 01h1). Each workflow, or unsaved draft,
-// maps to an opaque `wf-<uuid>` scope whose owner is pinned when the scope is
-// created. Draft staging, receipt-derived promotion (with immutable
-// `promotedRevision`), post-promotion receipts, and `interruptedUpsertConflict`
-// reconciliation state live only inside this sealed file, never in a path.
 
 import { randomUUID } from 'node:crypto';
 import { mkdir, readFile } from 'node:fs/promises';
 import { dirname } from 'node:path';
+import { WORKFLOW_CHAT_REGISTRY_AAD } from '@canopy/core-runtime/node/workflow/attachment-blobs';
 import type { WorkflowChatLocator } from '@canopy/desktop-shared/types';
 import { classifyError } from '@canopy/protocol/app-errors/classification';
 import {
@@ -30,7 +25,6 @@ import { invalidateWorkflowScopeOwnerCache } from './workflow-scope-access';
 export interface WorkflowChatScope {
   readonly scopeId: string;
   readonly owner: WorkspaceContext;
-  /** `null` for an owner's legacy archive, which belongs to no one workflow. */
   readonly locator: WorkflowChatLocator | null;
 }
 
@@ -111,12 +105,10 @@ export interface PromotedDraftWorkflowRecord {
   readonly scopeId: string;
   readonly owner: WorkspaceContext;
   readonly promotedDefinitionId: string;
-  /** Strictly immutable once promotion commits. */
   readonly promotedRevision: number;
   readonly promotedChecksum: string;
   readonly promotedEnabled: boolean;
   readonly stagedCreate: StagedDraftWorkflowCreate;
-  /** Keyed by `requestFingerprint`. */
   readonly postPromotionReceipts: Readonly<
     Record<string, DraftPostPromotionReceipt>
   >;
@@ -158,9 +150,7 @@ export interface PromoteDraftWorkflowChatScopeInput {
     readonly enabled: boolean;
     readonly kind: 'upsert' | 'import';
   };
-  /** Used when promotion runs directly from a recovered receipt without prior staging. */
   readonly stagedCreate?: StagedDraftWorkflowCreate;
-  /** Reconciliation must still be adopting the staged save it verified. */
   readonly expectedStagedScopeId?: string;
   readonly beforeCommit?: () => void | Promise<void>;
 }
@@ -170,19 +160,9 @@ export interface AcknowledgeWorkflowDraftReconciliationInput {
   readonly owner: WorkspaceContext;
   readonly definitionId: string;
   readonly reconciledRevision: number;
-  /**
-   * Main's live read of the stored definition's current revision (`null` when
-   * missing or unreadable). Runs inside the registry's serialized mutation
-   * queue so no newer conflict can race with clearing.
-   */
   readonly readStoredRevision: (
     definitionId: string,
   ) => Promise<number | null> | number | null;
-  /**
-   * Optional commit-point guard checked right before the atomic registry
-   * install (and before each rename retry). A throw aborts the commit and
-   * leaves the on-disk conflict latch intact.
-   */
   readonly beforeCommit?: () => void | Promise<void>;
 }
 
@@ -196,19 +176,11 @@ export interface WorkflowChatScopeResolveOptions {
   readonly replaceOtherOwner?: boolean;
 }
 
-/** A resolved scope, and whether this call minted it. */
 export interface ResolvedWorkflowChatScope extends WorkflowChatScope {
   readonly created: boolean;
 }
 
 export interface WorkflowChatRegistry {
-  /**
-   * The locator's active scope for `owner`, minting one when there is none.
-   * `admit` runs only when a scope is about to be minted, before anything is
-   * written: a throw leaves the registry unchanged. With `replaceOtherOwner`
-   * an active scope pinned to another owner is retired and replaced in the
-   * same write; otherwise it is refused.
-   */
   resolveOrCreateWorkflowChatScope(
     locator: WorkflowChatLocator,
     owner: WorkspaceContext,
@@ -227,24 +199,19 @@ export interface WorkflowChatRegistry {
   getLegacyWorkflowArchiveScope(
     owner: WorkspaceContext,
   ): Promise<WorkflowChatScope | null>;
-  /** `null` for an unknown or retired scope. */
   getWorkflowChatScope(scopeId: string): Promise<WorkflowChatScope | null>;
   retireWorkflowChatScope(scopeId: string): Promise<void>;
-  /** Retires every scope of a definition, whichever owner each is pinned to. */
   retireWorkflowChatScopesForLocator(
     locator: WorkflowChatLocator,
   ): Promise<void>;
-  /** Retires every active project workflow scope bound to `(projectId, worktreeId)`. */
   retireWorkflowChatScopesForWorktree(
     projectId: string,
     worktreeId: string,
   ): Promise<void>;
-  /** Returns the active scope bound to `draft:<draftKey>` for `owner`, or `null`. */
   getActiveDraftScope(
     draftKey: string,
     owner: WorkspaceContext,
   ): Promise<WorkflowChatScope | null>;
-  /** Reads the staged create or promoted draft record for `draftKey`, owner-checked. */
   getDraftWorkflowState(
     draftKey: string,
     owner: WorkspaceContext,
@@ -253,7 +220,6 @@ export interface WorkflowChatRegistry {
     definitionId: string,
     owner: WorkspaceContext,
   ): Promise<DraftReconciliationCandidates>;
-  /** Stages a draft's first save/import before sending it to the definition writer. */
   stageDraftWorkflowCreate(
     draftKey: string,
     owner: WorkspaceContext,
@@ -263,36 +229,19 @@ export interface WorkflowChatRegistry {
     readonly scopeId: string;
     readonly stagedCreate: StagedDraftWorkflowCreate;
   }>;
-  /**
-   * Promotes an active `draft:<draftKey>` scope to `user:<definitionId>` from
-   * a committed receipt, keeping the same `scopeId` and immutable
-   * `promotedRevision`.
-   */
   promoteDraftWorkflowChatScope(
     input: PromoteDraftWorkflowChatScopeInput,
   ): Promise<PromotedDraftWorkflowRecord>;
-  /** Records a post-promotion update receipt without changing `promotedRevision`. */
   recordDraftPostPromotionReceipt(
     draftKey: string,
     owner: WorkspaceContext,
     receipt: DraftPostPromotionReceipt,
   ): Promise<PromotedDraftWorkflowRecord>;
-  /** Called under the promoted definition's write guard. Leaves `promotedRevision` intact. */
   recordDraftInterruptedUpsertConflict(
     draftKey: string,
     owner: WorkspaceContext,
     conflict: DraftInterruptedUpsertConflict,
   ): Promise<PromotedDraftWorkflowRecord>;
-  /** Unconditionally refuses saves while `interruptedUpsertConflict` is latched. */
-  assertDraftSaveNotBlockedByConflict(
-    draftKey: string,
-    owner: WorkspaceContext,
-  ): Promise<void>;
-  /**
-   * Verifies `owner`, `promotedDefinitionId`, and live `storedRevision ===
-   * reconciledRevision >= conflict.observedRevision`, then clears
-   * `interruptedUpsertConflict` while keeping `promotedRevision` immutable.
-   */
   acknowledgeWorkflowDraftReconciliation(
     input: AcknowledgeWorkflowDraftReconciliationInput,
   ): Promise<AcknowledgeWorkflowDraftReconciliationResult>;
@@ -300,7 +249,6 @@ export interface WorkflowChatRegistry {
 
 interface RegistryEntry {
   scopeId: string;
-  /** `serializeWorkspaceContext` form. */
   owner: string;
   locator: WorkflowChatLocator | null;
   state: 'active' | 'retired';
@@ -329,17 +277,11 @@ interface StoredPromotedDraft {
 interface RegistryFile {
   version: 1;
   scopes: Record<string, RegistryEntry>;
-  /** Active scope for each owner-qualified locator key. */
   scopeIdByLocatorKey: Record<string, string>;
-  /** Active legacy archive scope for each serialized owner. */
   legacyArchiveScopeIdByOwner: Record<string, string>;
-  /** Staged first creates/imports for unpromoted drafts, keyed by `draftKey`. */
   stagedDraftCreates: Record<string, StoredStagedDraftCreate>;
-  /** Promoted draft aliases, keyed by `draftKey`. */
   promotedDrafts: Record<string, StoredPromotedDraft>;
 }
-
-const REGISTRY_AAD = { purpose: 'workflow-chat-registry' } as const;
 
 function emptyRegistry(): RegistryFile {
   return {
@@ -608,7 +550,6 @@ function normalizeRelativePath(relativePath: string): string {
   return relativePath.replace(/\\/g, '/').replace(/^(\.\/)+/, '');
 }
 
-/** The definition a locator names, whichever owner looks at it. */
 function definitionKey(locator: WorkflowChatLocator): string {
   switch (locator.kind) {
     case 'user':
@@ -631,24 +572,12 @@ function definitionKey(locator: WorkflowChatLocator): string {
   }
 }
 
-/**
- * The workflow a locator names, whichever owner looks at it: the target key a
- * workflow assistant turn is bound to (phase 01f3). `null` for an owner's
- * Library drawer chat, which names no one workflow (phase 01g2).
- */
 export function workflowChatTargetKey(
   locator: WorkflowChatLocator,
 ): string | null {
   return locator.kind === 'library' ? null : definitionKey(locator);
 }
 
-/**
- * A person's own saved workflow has one scope, whoever opens it. Everything
- * else has one per owner: a definition several owners can open (shared,
- * bundled, curated, project), and a draft, whose key the editor mints, so a
- * draft scope left pinned to one owner (a withdrawal that could not be
- * written) never keeps another owner from the draft (phase 01g1).
- */
 function locatorKey(locator: WorkflowChatLocator, owner: string): string {
   return locator.kind === 'user'
     ? definitionKey(locator)
@@ -668,7 +597,6 @@ function ownValue(map: Record<string, string>, key: string): string | null {
 }
 
 function setOwn<T>(map: Record<string, T>, key: string, value: T): void {
-  // Define an own key even when `key` is `__proto__`.
   Object.defineProperty(map, key, {
     value,
     enumerable: true,
@@ -775,10 +703,8 @@ type Mutation<T> = (
 export function createWorkflowChatRegistry(options: {
   filePath: string;
   sealedStorage: WorkflowSealedStorage;
-  /** Tests inject write and flush failures. */
   writeFile?: typeof writeFileAtomically;
   flushDirectory?: (directoryPath: string) => Promise<void>;
-  /** Invoked after durable retirement commits so synchronous caches drop them. */
   onScopesRetired?: (scopeIds: readonly string[]) => void;
 }): WorkflowChatRegistry {
   const { filePath, sealedStorage, onScopesRetired } = options;
@@ -789,14 +715,7 @@ export function createWorkflowChatRegistry(options: {
       await flushDirectory(directoryPath);
     });
   let mutationQueue: Promise<void> = Promise.resolve();
-  // A write that may be visible but not yet durable: its rename can land
-  // before the directory flush fails. Until a flush confirms it, a call that
-  // finds what it wrote flushes first, so no scope is handed out that a crash
-  // could still lose (phase 01g1). An earlier process may have left one, so a
-  // registry starts unconfirmed and its first lookup flushes.
   let unconfirmedWrite = true;
-  // Scope ids retired by a write whose flush did not confirm yet; evicted once
-  // a retry or later durable commit confirms those entries are retired on disk.
   const pendingRetiredScopeIds = new Set<string>();
 
   function flushPendingRetirements(file: RegistryFile): void {
@@ -827,7 +746,6 @@ export function createWorkflowChatRegistry(options: {
     if (evicted.length > 0) onScopesRetired?.(evicted);
   }
 
-  /** `null` when no registry has been written; reading it needs no keys. */
   async function read(): Promise<RegistryFile | null> {
     let envelope: Buffer;
     try {
@@ -838,7 +756,7 @@ export function createWorkflowChatRegistry(options: {
     }
     const plaintext = await sealedStorage.open(
       'metadata',
-      REGISTRY_AAD,
+      WORKFLOW_CHAT_REGISTRY_AAD,
       envelope,
     );
     return parseRegistry(plaintext.toString('utf8'));
@@ -861,7 +779,7 @@ export function createWorkflowChatRegistry(options: {
       }
       const envelope = await sealedStorage.seal(
         'metadata',
-        REGISTRY_AAD,
+        WORKFLOW_CHAT_REGISTRY_AAD,
         serializeRegistry(file),
       );
       await mkdir(dirname(filePath), { recursive: true });
@@ -916,7 +834,6 @@ export function createWorkflowChatRegistry(options: {
 
   const registry: WorkflowChatRegistry = {
     resolveOrCreateWorkflowChatScope(locator, owner, resolveOptions = {}) {
-      // Copy before waiting: the caller can't change what gets pinned.
       const pinnedOwner = serializeWorkspaceContext(owner);
       const pinnedLocator: WorkflowChatLocator =
         locator.kind === 'project'
@@ -1290,7 +1207,6 @@ export function createWorkflowChatRegistry(options: {
               'Promoted workflow chat scope is no longer active.',
             );
           }
-          // `promotedRevision` is strictly immutable once promotion commits.
           return {
             result: toPromotedRecord(existingPromoted),
             changed: false,
@@ -1353,11 +1269,7 @@ export function createWorkflowChatRegistry(options: {
             throw new WorkflowDraftPromotionError(
               'Target workflow already has a different active chat scope.',
             );
-          // Verified reconciliation redirects the saved locator to the
-          // original draft. The other scope keeps its ID and history.
         }
-        // Re-bind the live draft scope to the saved user workflow while
-        // keeping the draft locator alias pointing at the same scopeId.
         scope.locator = userLocator;
         setOwn(file.scopeIdByLocatorKey, userLocatorKey, scope.scopeId);
         setOwn(file.scopeIdByLocatorKey, stateKey, scope.scopeId);
@@ -1444,24 +1356,9 @@ export function createWorkflowChatRegistry(options: {
             'Observed conflict revision cannot be older than promotedRevision.',
           );
         }
-        // Keep `promotedRevision` strictly immutable when latching a conflict.
         promoted.interruptedUpsertConflict = copy;
         return { result: toPromotedRecord(promoted), changed: true };
       });
-    },
-
-    async assertDraftSaveNotBlockedByConflict(draftKey, owner) {
-      if (!isString(draftKey))
-        throw new WorkflowDraftPromotionError('Invalid draftKey.');
-      const state = await registry.getDraftWorkflowState(draftKey, owner);
-      if (state.kind === 'promoted' && state.interruptedUpsertConflict) {
-        throw new WorkflowDraftInterruptedConflictError({
-          draftKey: state.draftKey,
-          promotedDefinitionId: state.promotedDefinitionId,
-          promotedRevision: state.promotedRevision,
-          conflict: state.interruptedUpsertConflict,
-        });
-      }
     },
 
     acknowledgeWorkflowDraftReconciliation(input) {
@@ -1524,7 +1421,6 @@ export function createWorkflowChatRegistry(options: {
               'Reconciled revision is older than the observed conflict revision.',
             );
           }
-          // Clear only the conflict latch; `promotedRevision` stays strictly immutable.
           delete promoted.interruptedUpsertConflict;
           return {
             result: { cleared: true, record: toPromotedRecord(promoted) },
@@ -1540,7 +1436,6 @@ export function createWorkflowChatRegistry(options: {
 
 const registryByFilePath = new Map<string, WorkflowChatRegistry>();
 
-/** The app's registry, keyed on the current data directory. */
 export function getWorkflowChatRegistry(): WorkflowChatRegistry {
   const filePath = getWorkflowChatRegistryFilePath();
   let registry = registryByFilePath.get(filePath);
@@ -1555,10 +1450,6 @@ export function getWorkflowChatRegistry(): WorkflowChatRegistry {
   return registry;
 }
 
-/**
- * A deleted workflow's assistant chats stop resolving. The definition is
- * already gone, so a failure here only leaves an unreachable scope behind.
- */
 export function retireDeletedWorkflowChatScopesInBackground(
   locator: WorkflowChatLocator,
 ): void {
@@ -1572,7 +1463,6 @@ export function retireDeletedWorkflowChatScopesInBackground(
     });
 }
 
-/** Convenience wrapper for deleted local user workflows (phase 01a). */
 export function retireDeletedUserWorkflowChatScopesInBackground(
   pipelineId: string,
 ): void {

@@ -58,9 +58,9 @@ async function waitForPendingCreation(worktreeKey: string): Promise<boolean> {
   const pending = (): boolean =>
     useChatStore
       .getState()
-      .worktreeChats[
-        worktreeKey
-      ]?.tabs.some((tab) => tab.pendingInitialCreation === true) ?? false;
+      .worktreeChats[worktreeKey]?.tabs.some(
+        (tab) => tab.pendingInitialCreation === true,
+      ) ?? false;
   if (!pending()) return true;
   return new Promise<boolean>((resolve) => {
     let unsubscribe = (): void => undefined;
@@ -100,10 +100,6 @@ async function waitUntilChatScopeLive(
   });
 }
 
-/**
- * A file tab's panel is materialized by the chat-panel sync on a later
- * microtask, so it does not exist yet when `openFileTab` returns.
- */
 async function waitForPanel(
   worktreeKey: string,
   instanceKey: string,
@@ -159,12 +155,6 @@ function placeFirst(
   });
 }
 
-/**
- * Whether the user is still where the freshly opened file tab left them.
- * Opening the tab either made its panel the active one, or, when it opened
- * in another group, left the active panel alone. Anything else means the
- * user has moved on, and the start page must not pull them back.
- */
 function fileStartPageStillWanted(
   worktreeKey: string,
   instanceKey: string,
@@ -178,7 +168,6 @@ function fileStartPageStillWanted(
   return active === panelBefore && layout?.activeGroupId !== opened.groupId;
 }
 
-/** Opens a configured start page only for a layout created in this hydration. */
 export async function maybeOpenStartPage(
   worktreeKey: string,
   generation: number,
@@ -190,8 +179,6 @@ export async function maybeOpenStartPage(
     !createdLayout ||
     isBotProjectId(projectId) ||
     isWebCoreScope(projectId) ||
-    // A paired computer's task (CAN-8042): its Start Page is that computer's,
-    // and this computer's workspace IPC refuses its ids.
     isPairedComputerId(projectId) ||
     consumeStartPageSuppressed(worktreeKey)
   ) {
@@ -315,9 +302,6 @@ export async function maybeOpenStartPage(
       .openFileTab({ absolutePath, filename }, { projectId, worktreeId });
     if (!tabId) return;
     const instanceKey = `file-diff:${tabId}`;
-    // `canActivateStartPage` no longer applies: opening the tab is what changed
-    // the active panel. The tab stays where it is if the hydration was
-    // superseded, a conversation started, or the user moved on meanwhile.
     if (
       !(await waitForPanel(worktreeKey, instanceKey)) ||
       !isPanelHydrationGenerationCurrent(worktreeKey, generation) ||

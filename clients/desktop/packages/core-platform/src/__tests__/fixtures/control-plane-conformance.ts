@@ -32,9 +32,7 @@ export async function echo(channel: CanopyByteChannel): Promise<void> {
   try {
     for (let chunk = await channel.read(); chunk; chunk = await channel.read())
       await channel.write(chunk);
-  } catch {
-    // The channel closed mid-echo.
-  }
+  } catch {}
 }
 
 export const HOLD = { accept: (): void => undefined };

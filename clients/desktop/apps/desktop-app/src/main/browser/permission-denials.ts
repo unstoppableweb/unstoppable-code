@@ -7,11 +7,6 @@ type PermissionDeniedListener = (
 
 const listeners = new Set<PermissionDeniedListener>();
 
-/**
- * The in-app browser's permission policy: every request is denied. Each
- * denial is reported so an agent's action can list it in
- * `effects.permissionDenied` (CAN-1570 phase 09c).
- */
 export function denyPermission(
   contents: WebContents,
   permission: string,

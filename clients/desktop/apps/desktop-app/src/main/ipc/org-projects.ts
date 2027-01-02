@@ -29,6 +29,7 @@ import { BrowserWindow } from 'electron';
 import { isAbsolute } from 'node:path';
 import {
   IPC_CHANNELS,
+  MAX_CHECKED_REPOSITORIES,
   isWorkspaceContext,
   type DesktopOrgProjectCatalogSnapshot,
   type OrgProjectsListRequest,
@@ -41,6 +42,7 @@ import {
 } from '@canopy/protocol/org-projects';
 import { validateAbsolutePath, validateId } from '../lib/validation';
 import { getOrgProjectCatalogService } from '../services/org-project-catalog-service';
+import { remoteBridgeRemovalCheck } from '../remote-control/host/removal-authorization';
 import { registerIpcHandler } from './register';
 import { sendToWebContents } from '../lib/web-contents-send';
 import { getOrgMemberCodeEligibility } from '../lib/org-cowork-binding-deps';
@@ -128,10 +130,8 @@ function parseFolderRequest(value: unknown): {
   };
 }
 
-/** Host paths stay on the desktop-only request. */
 const MAX_OWNER_LOOKUP_PATH_LENGTH = 4096;
 
-/** Exactly one of an absolute folder path or a bounded clone URL. */
 function parseRepositoryOwnerRequest(
   value: unknown,
 ): OrgRepositoryOwnerRequest {
@@ -211,8 +211,6 @@ function parseCreateMultiRepoRequest(
   };
 }
 
-/** Settings lists at most this many repositories to check at once. */
-const MAX_CHECKED_REPOSITORIES = 500;
 const MAX_CHECKED_REPOSITORY_LENGTH = 4096;
 
 function parseCheckedStrings(
@@ -326,8 +324,6 @@ export function registerOrgProjectsHandlers(): void {
       return inspectOrgMemberFolderInDaemon(parsed.organizationId, parsed.path);
     },
   );
-  // The hybrid model's create-time nudge: advisory, so the lookup answers
-  // `none` on every failure and only a malformed request rejects.
   registerIpcHandler<[unknown], OrgRepositoryOwnerLookup>(
     IPC_CHANNELS.orgProjectsFindRepositoryOwner,
     async (_event, request) =>
@@ -414,7 +410,6 @@ export function registerOrgProjectsHandlers(): void {
     IPC_CHANNELS.orgProjectsSetupStart,
     async (_event, request: unknown): Promise<OrgProjectSetupProgress> => {
       const { projectId } = parseSetupRequest(request);
-      // Filesystem validation and typed failures belong to the coordinator.
       const destinationRoot =
         isRecord(request) && typeof request.destinationRoot === 'string'
           ? request.destinationRoot
@@ -427,13 +422,16 @@ export function registerOrgProjectsHandlers(): void {
     async (_event, request: unknown) =>
       materialization.cancelSetup(parseSetupRequest(request).projectId),
   );
-  // The sidebar's Move to organization: the member picks the organization in
-  // the dialog. The mover checks membership-scoped eligibility per
-  // organization, so the selected context never widens or switches.
   registerIpcHandler<[unknown], OrgProjectMoveResult>(
     IPC_CHANNELS.orgProjectsMoveWorkspace,
-    async (_event, request: unknown): Promise<OrgProjectMoveResult> =>
-      getOrgProjectMover().move(parseMoveRequest(request)),
+    async (event, request: unknown): Promise<OrgProjectMoveResult> => {
+      const assertCanMove = remoteBridgeRemovalCheck(event.sender);
+      assertCanMove?.();
+      return getOrgProjectMover().move(
+        parseMoveRequest(request),
+        assertCanMove,
+      );
+    },
   );
   stopMaterializationOwnershipBroadcast?.();
   stopAccessLossOwnershipBroadcast?.();
@@ -458,8 +456,6 @@ export function registerOrgProjectsHandlers(): void {
     }
   });
 
-  // Async handlers so a validation failure rejects the invoke instead of
-  // throwing synchronously into the IPC dispatcher.
   registerIpcHandler<[unknown], DesktopOrgProjectCatalogSnapshot>(
     IPC_CHANNELS.orgProjectsList,
     async (_event, request): Promise<DesktopOrgProjectCatalogSnapshot> => {

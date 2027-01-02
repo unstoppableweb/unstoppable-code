@@ -39,34 +39,16 @@ import {
 } from '@/components/plan-explore/usePlanImplementationState';
 
 export interface PlanViewHeaderProps {
-  /** The latest tracked plan. */
   plan: TrackedPlanData;
   actions: PlanFollowUpActions;
-  /** Revision on screen; `null` is Latest. */
   viewedRevision: number | null;
   onViewedRevisionChange: (revision: number | null) => void;
-  /** Read-only views hide every follow-up. */
   readOnly: boolean;
-  /**
-   * Prefix for the header's test ids: `<prefix>-status-badge`,
-   * `-revision-select`, `-executions`, `-execute`, `-execute-implement`,
-   * `-share`, … (`plan-explore` in the takeover, `plan-panel` in a panel).
-   */
   testIdPrefix: string;
-  /** Controls placed before the status badge (e.g. a panel toggle). */
   leading?: ReactNode;
-  /** Controls placed after the follow-up actions (e.g. a panel toggle). */
   trailing?: ReactNode;
-  /**
-   * Fit the header to a resizable view (plan panels): the source and
-   * revision text truncates rather than pushing controls onto another line,
-   * and the follow-up actions wrap below the plan details when they no
-   * longer fit. The takeover omits it and keeps its single fixed row.
-   */
   responsive?: boolean;
-  /** Open a linked pipeline run. */
   onOpenExecution: (executionId: string) => void;
-  /** Bring up a chat in the plan's worktree; omitted hides View chat. */
   onOpenChat?: (chatId: string) => void;
 }
 
@@ -112,8 +94,6 @@ function LinkedExecutionsMenu({
         className="min-w-50 max-w-96"
       >
         <ActionMenuRowStyle>
-          {/* Every row opens a linked run, so the rows share one icon and
-              only the first shows it. */}
           {executions.map((execution, index) => (
             <MenuItem
               key={execution.id}
@@ -123,8 +103,6 @@ function LinkedExecutionsMenu({
                 {index === 0 ? <PipelineIcon /> : null}
               </MenuItemIcon>
               <span className="min-w-0 truncate">{execution.label}</span>
-              {/* One trailing slot keeps the status beside the dispatched
-                  time instead of splitting the row's free space. */}
               <MenuItemTrailing className="flex items-center">
                 {execution.status}
                 <PipelineDispatchedTime
@@ -180,11 +158,9 @@ interface PlanFollowUpDialogsProps {
   plan: TrackedPlanData;
   actions: PlanFollowUpActions;
   ownerDocument: Document | undefined;
-  /** The Share button the panel anchors to. */
   shareAnchorRef?: RefObject<HTMLButtonElement | null>;
 }
 
-/** The pipeline, share, and cloud sign-in dialogs behind the header actions. */
 function PlanFollowUpDialogs({
   plan,
   actions,
@@ -222,13 +198,6 @@ function PlanFollowUpDialogs({
   );
 }
 
-/**
- * A plan view's header row: review status, source and revision, the revision
- * picker, linked pipeline runs, and the follow-up actions
- * (Implement, pipeline, share) with their dialogs. Shared by the plan takeover
- * and the plan panels; each view supplies its own `leading`/`trailing`
- * controls and test id prefix.
- */
 export function PlanViewHeader({
   plan,
   actions,
@@ -242,8 +211,6 @@ export function PlanViewHeader({
   onOpenExecution,
   onOpenChat,
 }: PlanViewHeaderProps): JSX.Element {
-  // Dialogs open in the document hosting this header, so a header inside a
-  // popped-out panel window opens them in that window.
   const [ownerDocument, setOwnerDocument] = useState<Document | undefined>();
   const shareState = usePlanShareButtonState(plan.share);
   const shareButtonRef = useRef<HTMLButtonElement>(null);
@@ -261,8 +228,6 @@ export function PlanViewHeader({
     [onOpenExecution, setExecutionsOpen],
   );
   const reviewedRevisionNumber = viewedRevision ?? plan.latestRevisionNumber;
-  // Any numbered selection is pinned, even one equal to the latest: only
-  // Latest shares or executes, so an arriving revision never enables it.
   const isPinnedRevision = viewedRevision !== null;
   const implementation = usePlanImplementationState(plan);
   const openNoteTarget = (target: PlanStatusNoteTarget): void => {
@@ -344,8 +309,6 @@ export function PlanViewHeader({
             />
           )}
 
-          {/* In a responsive header the actions wrap in reverse, so they keep
-            the upper line of their group when they no longer fit. */}
           <div
             className={
               responsive

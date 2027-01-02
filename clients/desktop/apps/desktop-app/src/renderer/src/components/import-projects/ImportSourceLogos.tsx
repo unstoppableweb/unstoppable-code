@@ -5,10 +5,6 @@ import { ClaudeLogo, CodexLogo, OpenCodeLogo } from '@canopy/ui-shared/icons';
 import { TerminalIcon } from '@canopy/ui-shared/icons/AppIcons';
 import { importSourcesList, providerDisplayName } from './importProjectsCopy';
 
-/**
- * A tool's mark. T3 Code publishes no mark the icon rules let us vendor, so
- * it takes the neutral terminal glyph; its tooltip and label name it.
- */
 function SourceLogo({
   provider,
 }: {
@@ -26,10 +22,6 @@ function SourceLogo({
   }
 }
 
-/**
- * The tools a project was used with, as their logos, each named in a
- * tooltip. Shared by the first-run page and the import modal's rows.
- */
 export function ImportSourceLogos({
   providers,
   dataTestId,
@@ -37,7 +29,6 @@ export function ImportSourceLogos({
   providers: readonly ExternalProjectProvider[];
   dataTestId?: string;
 }): JSX.Element | null {
-  // A picked folder has no tool of its own.
   if (providers.length === 0) return null;
   return (
     <span

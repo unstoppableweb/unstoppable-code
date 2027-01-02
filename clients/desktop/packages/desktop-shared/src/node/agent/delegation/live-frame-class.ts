@@ -45,7 +45,6 @@ function sameState(
   );
 }
 
-/** Classifies live snapshots without retaining their transcript contents. */
 export class DelegationLiveFrameClassifier {
   private readonly runs = new Map<string, DelegationLiveState>();
 
@@ -62,7 +61,6 @@ export class DelegationLiveFrameClassifier {
     return !previous || !sameState(previous, current) ? 'essential' : 'detail';
   }
 
-  /** Drops retained snapshots when their chat root is closed. */
   clear(): void {
     this.runs.clear();
   }

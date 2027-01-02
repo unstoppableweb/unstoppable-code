@@ -12,7 +12,6 @@ export function getBundledDelegationFileBrokerPath(): string {
   return binDir ? path.join(binDir, executable) : executable;
 }
 
-/** Shared promised members plus the desktop-only delegation file broker. */
 export type DesktopBundledBinaryMember =
   | BundledBinaryMember
   | 'canopy-file-broker';
@@ -22,7 +21,6 @@ export interface MissingDesktopBundledBinary {
   path: string;
 }
 
-/** Promised desktop bundle members whose staged file is absent. */
 export function listMissingDesktopBundledBinaries(): MissingDesktopBundledBinary[] {
   const missing: MissingDesktopBundledBinary[] =
     listMissingBundledBinaries().map(({ member, path: expectedPath }) => ({
@@ -52,6 +50,7 @@ export {
   getBundledPipelinesDir,
   getBundledSkillDir,
   getBundledSkillsDir,
+  filterChildEnvironment,
   getEnhancedEnv,
   getLoginShellPath,
   getProjectActionsDir,

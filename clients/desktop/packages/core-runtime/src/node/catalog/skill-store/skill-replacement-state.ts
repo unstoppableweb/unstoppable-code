@@ -1,10 +1,8 @@
 import { lstat } from 'node:fs/promises';
 import { join } from 'node:path';
+import { SKILL_REPLACEMENT_JOURNAL } from '../skill-source-directory';
 import { getSkillDir, CUSTOM_SOURCE_ID } from './paths';
 
-export const SKILL_REPLACEMENT_JOURNAL = '.canopy-shared-update.json';
-
-/** Even matching bytes may need receipt/subscription recovery after a crash. */
 export async function hasPendingSkillReplacement(
   skillName: string,
 ): Promise<boolean> {

@@ -61,27 +61,12 @@ export interface WorkspaceEnvironmentTabProps {
   workspaceName: string;
   workspaceKind?: 'code' | 'cowork';
   onManageEnvironments: () => void;
-  /**
-   * `panel` is the modal tab with its own Save button. `settings` is a page
-   * of grouped rows where each choice saves as it is made.
-   */
   layout?: 'panel' | 'settings';
-  /** Reports each save, for a page that shows one save line. */
   onSaveStateChange?: (state: SettingsSaveState) => void;
-  /**
-   * Whether a choice is waiting and cannot be written now: a failed save,
-   * or one held while secure storage waits for Retry.
-   */
   onUnsavedChange?: (unsaved: boolean) => void;
-  /**
-   * Gives the page a function that waits for running saves and resolves
-   * false when the last one failed with a choice still waiting, so closing
-   * the page can wait for it. Called with null on unmount.
-   */
   onRegisterFlush?: (flush: (() => Promise<boolean>) | null) => void;
 }
 
-/** Settings-page copy: "workflow" in the interface, never "pipeline". */
 const SETTINGS_RUNTIME_LABELS: Record<EnvironmentRuntime, string> = {
   canopy: `${brandText.shortName} runtime`,
   agent: 'Agent runtime',
@@ -145,13 +130,6 @@ function sortEnvironments(
   return [...environments].sort(compareEnvironmentDefinitions);
 }
 
-/**
- * Shared assignment tab rendered by both single-repo
- * (`ProjectSettingsModal`) and multi-repo (`WorkspaceSettingsModal`)
- * settings modals. Selecting a runtime's "Global default (...)" option
- * removes the per-runtime key; clearing all three drops the workspace
- * entry entirely so the global default is the single source of truth.
- */
 export function WorkspaceEnvironmentTab({
   workspaceId,
   workspaceName,
@@ -183,7 +161,6 @@ export function WorkspaceEnvironmentTab({
   const [saveStatus, setSaveStatus] = useState<
     'idle' | 'saving' | 'saved' | 'error'
   >('idle');
-  // The raw save failure, offered through Copy details and never shown.
   const [saveError, setSaveError] = useState<string | null>(null);
   const savedTimerRef = useRef<number | null>(null);
   const mountedRef = useRef(true);
@@ -192,8 +169,6 @@ export function WorkspaceEnvironmentTab({
   const onSaveStateChangeRef = useRef(onSaveStateChange);
   onSaveStateChangeRef.current = onSaveStateChange;
   const handleSaveRef = useRef<() => Promise<void>>(() => Promise.resolve());
-  // The save running now (a follow-up replaces it), and whether the last
-  // save failed.
   const savingRef = useRef<Promise<void> | null>(null);
   const lastSaveFailedRef = useRef(false);
   const runSave = useCallback((): Promise<void> => {
@@ -213,17 +188,12 @@ export function WorkspaceEnvironmentTab({
         const waiting = Object.keys(pendingOverridesRef.current).length > 0;
         if (!waiting) return true;
         if (lastSaveFailedRef.current) return false;
-        // A choice made during the last save: write it now rather than
-        // leave it to an autosave that may not run before the page closes.
-        // One held for secure storage Retry is reported through
-        // onUnsavedChange instead.
         const store = useEnvironmentsStore.getState();
         if (store.secureStorageFailure !== null || store.pendingSave !== null) {
           return true;
         }
         const before = pendingOverridesRef.current;
         await runSave();
-        // Nothing could be written (no loaded config): do not spin.
         if (pendingOverridesRef.current === before) return false;
       }
     };
@@ -252,7 +222,6 @@ export function WorkspaceEnvironmentTab({
     [data, workspaceId],
   );
 
-  // Only a different workspace invalidates all local overrides.
   useEffect(() => {
     pendingOverridesRef.current = {};
     setPendingOverrides({});
@@ -308,8 +277,6 @@ export function WorkspaceEnvironmentTab({
 
   const handleSave = useCallback(async (): Promise<void> => {
     if (!data) return;
-    // The choices this save writes. A choice made meanwhile stays pending
-    // and is written by the next save.
     const writing = pendingOverridesRef.current;
     setSaveStatus('saving');
     setSaveError(null);
@@ -327,9 +294,6 @@ export function WorkspaceEnvironmentTab({
       }
       const persisted = response.data;
       const persistedAssignment = findAssignment(persisted, workspaceId);
-      // Merge persisted runtimes with pending overrides into the canonical
-      // "what should be saved" map. `null` removes the runtime from the
-      // assignment.
       const mergedRuntimes: Partial<Record<EnvironmentRuntime, string | null>> =
         {
           ...persistedAssignment?.runtimes,
@@ -382,10 +346,6 @@ export function WorkspaceEnvironmentTab({
       lastSaveFailedRef.current = false;
       const queued = Object.keys(remaining).length > 0;
       if (!mountedRef.current) {
-        // The page moved on while this save ran: nothing else will pick up a
-        // choice made meanwhile, so write it now and report to the page.
-        // Only where choices save as they are made; with a Save button, a
-        // choice the user never saved is dropped on leaving, as before.
         const store = useEnvironmentsStore.getState();
         if (
           queued &&
@@ -416,11 +376,6 @@ export function WorkspaceEnvironmentTab({
   }, [data, runSave, saveWorkspaceAssignments, workspaceId]);
   handleSaveRef.current = handleSave;
 
-  // On a settings page each choice saves as it is made. A failed save keeps
-  // the choice pending until the next change, so it does not retry in a loop.
-  // While a failed environment save waits for Retry, the choice stays
-  // pending: writing assignments then would replace the waiting save and
-  // drop the environment it holds. It saves once Retry clears the failure.
   const storageBlocked = secureStorageFailure !== null || pendingSave !== null;
   const autosaveRef = useRef({ handleSave, saving: false });
   autosaveRef.current = { handleSave, saving: saveStatus === 'saving' };

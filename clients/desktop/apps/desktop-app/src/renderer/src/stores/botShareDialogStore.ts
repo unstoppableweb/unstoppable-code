@@ -1,13 +1,6 @@
 import { create } from 'zustand';
 
-/**
- * The Bot whose Share dialog is open (CAN-9525). The row menu and the
- * `sharing.open_dialog` agent action ask here; the mounted
- * `BotShareDialogHost` renders the dialog. Opening only shows the dialog:
- * nothing is shared until the person confirms in it.
- */
 interface BotShareDialogState {
-  /** Mounted hosts; an agent's request is refused while there is none. */
   hostCount: number;
   botId: string | null;
   registerHost: () => () => void;

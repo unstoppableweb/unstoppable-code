@@ -7,8 +7,6 @@ export const MANY_CHAT_RESIDENCY = Object.freeze({
   seed: 'many-chat-residency-v1',
   chatCount: 30,
   rowsPerChat: 360,
-  // Inline outputs stay under the 64 KiB artifact threshold, so the renderer
-  // holds them in full: about 1 MB per chat, as field chats are.
   shortToolOutputBytes: 32_768,
   longToolOutputBytes: 49_152,
   longToolOutputCount: 6,
@@ -20,7 +18,6 @@ export const MANY_CHAT_RESIDENCY_CHAT_PREFIX = 'many-chat-residency-';
 export const MANY_CHAT_RESIDENCY_RENDER_MARKER = 'MANY_CHAT_RESIDENCY_READY';
 
 const MANY_CHAT_TIMESTAMP = Date.parse('2026-10-01T12:00:00.000Z');
-// One tool result every 12 rows; the last ones carry the long outputs.
 const MANY_CHAT_TOOL_ROWS = Object.freeze(
   Array.from(
     {
@@ -92,7 +89,6 @@ function buildChatMessages(seed, chatOrdinal) {
   });
 }
 
-/** Build the fixed-size canonical transcript corpus and a content digest. */
 export function buildManyChatResidencyFixture(seed = MANY_CHAT_RESIDENCY.seed) {
   if (typeof seed !== 'string' || seed.trim() === '') {
     throw new TypeError('many-chat residency seed must be a non-empty string');
@@ -130,10 +126,6 @@ export function buildManyChatResidencyFixture(seed = MANY_CHAT_RESIDENCY.seed) {
   };
 }
 
-/**
- * Seed the single worktree's fixed transcript corpus straight into canonical
- * ChatStorageV2 before the performance runner launches Electron.
- */
 export async function seedManyChatResidencyFixture(userDataDir) {
   if (typeof userDataDir !== 'string' || userDataDir.trim() === '') {
     throw new TypeError('seedManyChatResidencyFixture requires userDataDir');
@@ -160,42 +152,43 @@ export async function seedManyChatResidencyFixture(userDataDir) {
   );
   const createdAt = '2026-10-01T12:00:00.000Z';
   try {
-    await storage.migrate(async () => ({
-      revision: 1,
-      index: {
-        activeTabId: fixture.chats[0].id,
-        runtimeByChatId: {},
-      },
-      recovery: {
-        receipts: [],
-        mutationIds: [],
-        removedTabIds: [],
-        removedArchiveEntryIds: [],
-        removedMessageIds: [],
-      },
-      chats: (async function* () {
-        for (const chat of fixture.chats) {
-          yield {
-            metadata: {
-              id: chat.id,
-              title: chat.title,
-              createdAt,
-              kind: 'chat',
-              providerType: 'claude',
-              model: 'claude-sonnet-4-6',
-              approvalMode: 'full-access',
-            },
-            messages: (async function* () {
-              yield* chat.messages;
-            })(),
-          };
-        }
-      })(),
-    }));
+    await storage.migrate(
+      async () => ({
+        revision: 1,
+        index: {
+          activeTabId: fixture.chats[0].id,
+          runtimeByChatId: {},
+        },
+        recovery: {
+          receipts: [],
+          mutationIds: [],
+          removedTabIds: [],
+          removedArchiveEntryIds: [],
+          removedMessageIds: [],
+        },
+        chats: (async function* () {
+          for (const chat of fixture.chats) {
+            yield {
+              metadata: {
+                id: chat.id,
+                title: chat.title,
+                createdAt,
+                kind: 'chat',
+                providerType: 'claude',
+                model: 'claude-sonnet-4-6',
+                approvalMode: 'full-access',
+              },
+              messages: (async function* () {
+                yield* chat.messages;
+              })(),
+            };
+          }
+        })(),
+      }),
+      undefined,
+      { writerPrincipal: 'daemon' },
+    );
   } finally {
-    // The seed takes the scope's cross-process writer lock, which this harness
-    // process would hold until it exits; hand it back so main can write the
-    // scope after launch.
     await releaseChatScopeWriterLock(storage.directory);
   }
 

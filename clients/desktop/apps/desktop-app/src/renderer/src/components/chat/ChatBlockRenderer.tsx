@@ -66,9 +66,11 @@ import {
   ChatRebaseResolutionMarker,
   ChatRevertMarker,
   ClaudeTerminalSyncWarningNotice,
+  SessionRestartNotice,
   TranscriptEventRow,
   TRANSCRIPT_PROSE_CLASS,
   TRANSCRIPT_PROSE_OPTIONS,
+  selectInlineCodeOnDoubleClick,
   useTranscriptBlockWindow,
   useSmoothStreaming,
   withSoftLineBreaks,
@@ -84,8 +86,9 @@ import {
   ChatVisualBlock,
   ClaudeModsSkippedNoticeView,
   GitHubReferencePreview,
-  LinearReferencePreview,
+  IssueReferencePreview,
   ManagedDelegationCard,
+  useIssueReferenceRegistry,
   overlayManagedDelegationSnapshot,
   type ChatVisualOwner,
 } from '@canopy/ui-app';
@@ -137,6 +140,7 @@ import { PluginMention } from './PluginMention';
 import { isPairedComputerId } from '@canopy/protocol/authority-qualified-id';
 import { ChatMarkdownFileTargetContext } from './chat-markdown-file-target';
 import { ChatMarkdownLink } from './ChatMarkdownLink';
+import { isSupportedAppLink } from '@canopy/desktop-shared/lib/default-app-links';
 import { openOrchestratorResponseLink } from './chat-message-link-actions';
 import { APP_ADVISOR_PROJECT_ID } from '@canopy/protocol/chat-targets';
 import { detectChatStoreSurface } from '@/stores/chat/surface';
@@ -151,16 +155,16 @@ import {
 import {
   decorateReferences,
   isGeneratedGitHubLinkLabel,
-  isGeneratedLinearLabel,
-  linearReferenceFromHref,
+  isGeneratedIssueLabel,
+  issueReferenceFromHref,
   scanGitHubCandidates,
-  scanLinearCandidates,
+  scanIssueCandidates,
   useGitHubDecoration,
-  useLinearDecoration,
+  useIssueDecoration,
   type GitHubCandidates,
   type GitHubDecoration,
-  type LinearCandidates,
-  type LinearDecoration,
+  type IssueCandidates,
+  type IssueDecoration,
 } from './referencePreviewDecoration';
 import {
   isSafeCodexInlineImage,
@@ -176,7 +180,9 @@ import {
 } from '@/stores/chat/paired-computer/image-seam';
 import { pairedImageBlockOrdinal } from '@/stores/chat/paired-computer/translate';
 import { AuthRecoveryCard } from './AuthRecoveryCard';
+import { copilotTurnRefusal } from '@canopy/desktop-shared/lib/copilot-vault-refusals';
 import { CanopyProxyErrorNotice } from './CanopyProxyErrorNotice';
+import { CopilotTurnRefusalNotice } from './CopilotRefusalNotice';
 import { CanopyProxyErrorSummary } from '@canopy/ui-shared/components';
 import {
   CreditsNotice,
@@ -201,16 +207,6 @@ import {
 } from './managed-delegation-stop';
 import { useSubagentOpenChatCallback } from '@/components/subagents/subagent-entry-actions';
 
-/**
- * Conservative fast path for the common one-line prose blocks that Markdown
- * renders as a single paragraph. Anything with block syntax, inline emphasis,
- * links/autolinks, math dollars, escapes, HTML, entities, or line breaks stays
- * on the full parser. Mention and file-path decoration is applied separately
- * below.
- */
-// The transcript's credit refusal (CAN-5160) only says why the chat stopped:
-// the composer's notice owns the payment choice, so the line names no wallet
-// and offers no purchase.
 const STOP_LINE_OWNER: CreditsNoticeOwner = { kind: 'unknown' };
 const STOP_LINE_PURCHASE: CreditsNoticePurchase = { kind: 'elsewhere' };
 
@@ -253,9 +249,6 @@ function isAbsoluteLocalImageSource(source: string): boolean {
   return /^\/(?!\/)/.test(source) || /^[a-zA-Z]:[\\/]/.test(source);
 }
 
-// `//host/...` and `\\host\...` resolve against the renderer's `file:` or
-// custom-scheme origin, never the web, and on Windows reach SMB. No source of
-// that shape is a loadable chat image, so it never becomes a request.
 export function isNetworkPathImageSource(source: string): boolean {
   return /^[\\/]{2}/.test(source.trimStart());
 }
@@ -267,8 +260,6 @@ const ChatMarkdownImage = memo(function ChatMarkdownImage({
 }: ComponentPropsWithoutRef<'img'>): JSX.Element {
   const rawSrc = typeof src === 'string' ? src : '';
   const target = useContext(ChatMarkdownFileTargetContext);
-  // A local-only build loads no remote images in chat; the image shows as
-  // unavailable instead of the transcript making a request.
   const remoteImages = useRemoteImagesAllowed();
   const [resolvedSrc, setResolvedSrc] = useState<string | null | undefined>();
   const isPairedScope = target !== null && isPairedComputerId(target.projectId);
@@ -307,9 +298,6 @@ const ChatMarkdownImage = memo(function ChatMarkdownImage({
   }, [rawSrc, shouldResolve, target]);
 
   const trimmedSrc = rawSrc.trimStart();
-  // A paired computer's images load only over HTTPS or inline, never in
-  // plain HTTP that anyone on the network path can read or swap: the rule
-  // web Remote Control applies too (CAN-9485).
   const isAllowedPairedImageSource = isRemoteContentImageSource(rawSrc);
   if (
     isNetworkPathImageSource(rawSrc) ||
@@ -335,7 +323,6 @@ interface ChatImageBlockProps {
   path: string;
   dataUrl?: string;
   alt: string;
-  /** A paired image's chat and message, read from that computer (CAN-9186). */
   originChatTabId?: string;
   originMessageId?: string;
 }
@@ -352,7 +339,6 @@ const ChatImageBlock = memo(function ChatImageBlock({
   const pairedImagesServed =
     usePairedImageReads(target?.projectId ?? '') === 'served';
   const [src, setSrc] = useState<string | null | undefined>();
-  // A read fenced by an account check is tried again once it's confirmed.
   const [accountConfirmations, setAccountConfirmations] = useState(0);
   useEffect(
     () =>
@@ -371,7 +357,6 @@ const ChatImageBlock = memo(function ChatImageBlock({
       setSrc(isSafeCodexInlineImage(dataUrl) ? dataUrl : null);
       return;
     }
-    // A paired saved image is read from that computer by ids (CAN-9186).
     const ordinal = pairedImageBlockOrdinal(path);
     const source = pairedImageSource();
     if (
@@ -383,9 +368,6 @@ const ChatImageBlock = memo(function ChatImageBlock({
       originChatTabId !== undefined &&
       originMessageId !== undefined
     ) {
-      // A read the paired computer turned away as busy is asked again while
-      // the block is shown: after 1, 2, 4 and 8 s, then it stays unavailable.
-      // Each new read starts with the full count (CAN-9639).
       let retry: ReturnType<typeof setTimeout> | undefined;
       let busyRetries = 0;
       const read = (): void => {
@@ -525,11 +507,6 @@ function decorateFilePathText(
   });
 }
 
-/**
- * The file chip for inline code whose whole text is one file path, labelled
- * with the file name and line only (reference chips name the ID, the tooltip
- * keeps the full path), or null for any other code.
- */
 function wholeFilePathMention(
   decorators: MentionDecorators,
   children: ReactNode,
@@ -539,8 +516,6 @@ function wholeFilePathMention(
   const pieces = splitTextByFilePathMentions(text, decorators.filePathIndex);
   const piece = pieces.length === 1 ? pieces[0] : undefined;
   if (piece?.type !== 'file' || piece.text !== text) return null;
-  // Keep the line suffix as written (`:12`, `#L12-L20`): what follows the
-  // file name the scanner matched, which may itself contain `:12`.
   const { filename } = piece.target;
   const suffix = piece.location
     ? text.slice(text.lastIndexOf(filename) + filename.length)
@@ -636,7 +611,7 @@ function decorateMentionChildren(
   pluginIndex: PluginMentionIndex | null | undefined,
   keyPrefix: string,
   originChatTabId: string | undefined,
-  linear: LinearDecoration | null = null,
+  issues: IssueDecoration | null = null,
   github: GitHubDecoration | null = null,
 ): ReactNode {
   const mentions = hasTextDecorators(
@@ -644,8 +619,8 @@ function decorateMentionChildren(
     filePathIndex,
     pluginIndex,
   );
-  const teamKeys = linear?.teamKeys ?? null;
-  if (!mentions && !teamKeys && !github) return children;
+  const issueKeys = issues?.resolutions ?? null;
+  if (!mentions && !issueKeys && !github) return children;
   return Children.toArray(children).map((child, childIndex) => {
     if (typeof child === 'string') {
       const key = `${keyPrefix}-${childIndex}`;
@@ -662,15 +637,8 @@ function decorateMentionChildren(
           : text;
       return (
         <Fragment key={key}>
-          {teamKeys || github
-            ? decorateReferences(
-                child,
-                key,
-                decorateText,
-                teamKeys,
-                github,
-                linear?.mode,
-              )
+          {issueKeys || github
+            ? decorateReferences(child, key, decorateText, issues, github)
             : decorateText(child)}
         </Fragment>
       );
@@ -685,9 +653,7 @@ interface MentionDecorators {
   pluginIndex: PluginMentionIndex | null | undefined;
   originChatTabId: string | undefined;
   openWebLinksExternally: boolean;
-  /** Settled prose whose Linear references are eligible for decoration. */
-  linear: LinearDecoration | null;
-  /** Settled prose whose GitHub references are eligible for decoration. */
+  issues: IssueDecoration | null;
   github: GitHubDecoration | null;
 }
 
@@ -697,29 +663,14 @@ const NO_MENTION_DECORATORS: MentionDecorators = {
   pluginIndex: undefined,
   originChatTabId: undefined,
   openWebLinksExternally: false,
-  linear: null,
+  issues: null,
   github: null,
 };
 
-/**
- * Mention indexes for the Markdown elements of one text block.
- *
- * The indexes reach the element overrides through context so the overrides
- * keep one identity. An override that changes identity is a different
- * component type to React: when a file index loaded after a transcript was
- * shown, every paragraph, heading and table cell of every visible message was
- * unmounted and rebuilt (and re-styled and laid out), only to render the same
- * text with its mentions decorated.
- */
 const MentionDecoratorsContext = createContext<MentionDecorators>(
   NO_MENTION_DECORATORS,
 );
 
-/**
- * True inside a fenced or indented block. A block's `code` has no language
- * class when the fence names none, so the class alone can't tell it apart
- * from inline code.
- */
 const InCodeBlockContext = createContext(false);
 
 function decorateWithMentions(
@@ -735,7 +686,7 @@ function decorateWithMentions(
     decorators.pluginIndex,
     keyPrefix,
     decorators.originChatTabId,
-    references ? decorators.linear : null,
+    references ? decorators.issues : null,
     references ? decorators.github : null,
   );
 }
@@ -766,14 +717,13 @@ const MENTION_MARKDOWN_COMPONENTS: MarkdownOverrides = {
     props: ComponentPropsWithoutRef<'a'>,
   ): JSX.Element {
     const decorators = useContext(MentionDecoratorsContext);
-    // A link label never nests a reference trigger, including in its emphasis.
     const labelDecorators = useMemo(
-      (): MentionDecorators => ({ ...decorators, linear: null, github: null }),
+      (): MentionDecorators => ({ ...decorators, issues: null, github: null }),
       [decorators],
     );
-    const linear =
-      decorators.linear?.urls === true && typeof props.href === 'string'
-        ? linearReferenceFromHref(props.href)
+    const issue =
+      decorators.issues && typeof props.href === 'string'
+        ? issueReferenceFromHref(props.href, decorators.issues.linkTrackers)
         : null;
     const github =
       decorators.github && typeof props.href === 'string'
@@ -798,19 +748,19 @@ const MENTION_MARKDOWN_COMPONENTS: MarkdownOverrides = {
           >
             {props.children}
           </GitHubReferencePreview>
-        ) : linear && typeof props.href === 'string' ? (
-          <LinearReferencePreview
-            {...linear}
-            mode={decorators.linear?.mode}
+        ) : issue && typeof props.href === 'string' ? (
+          <IssueReferencePreview
+            {...issue}
+            mode={decorators.issues?.modeOf(issue.providerId)}
             href={props.href}
-            expandTitle={isGeneratedLinearLabel(
+            expandTitle={isGeneratedIssueLabel(
               props.children,
               props.href,
-              linear.identifier,
+              issue.identifier,
             )}
           >
             {props.children}
-          </LinearReferencePreview>
+          </IssueReferencePreview>
         ) : (
           <ChatMarkdownLink
             {...props}
@@ -862,16 +812,10 @@ const MENTION_MARKDOWN_COMPONENTS: MarkdownOverrides = {
       inBlock ||
       (typeof className === 'string' &&
         (className.includes('lang-') || className.includes('language-')));
-    // Fenced code stays literal, so it is never scanned for mentions: a large
-    // generated block would otherwise pay for a decoration it then drops.
-    // Inline code that is only a file path is the file chip alone, never a
-    // chip boxed inside a code pill.
     const file = isCodeBlock
       ? null
       : wholeFilePathMention(decorators, children);
     if (file) return file;
-    // Other inline code keeps skill and plugin mentions, but never a file
-    // chip or a reference link inside its box.
     return (
       <code className={className} {...props}>
         {isCodeBlock
@@ -935,42 +879,36 @@ const MENTION_MARKDOWN_COMPONENTS: MarkdownOverrides = {
   },
 };
 
-const MENTION_MARKDOWN_OPTIONS = markdownOptions(MENTION_MARKDOWN_COMPONENTS, {
+const CHAT_LINK_TARGETS = {
   allowLocalFileLinks: true,
-});
+  allowFileUrlLinks: true,
+  keepLinkTarget: isSupportedAppLink,
+} as const;
+
+const MENTION_MARKDOWN_OPTIONS = markdownOptions(
+  MENTION_MARKDOWN_COMPONENTS,
+  CHAT_LINK_TARGETS,
+);
 const MENTION_MARKDOWN_OPTIONS_WITH_LINE_BREAKS = withSoftLineBreaks(
   MENTION_MARKDOWN_OPTIONS,
 );
 
-const MARKDOWN_OPTIONS = markdownOptions(MARKDOWN_COMPONENTS, {
-  allowLocalFileLinks: true,
-});
+const MARKDOWN_OPTIONS = markdownOptions(
+  MARKDOWN_COMPONENTS,
+  CHAT_LINK_TARGETS,
+);
 
-/**
- * A chat's Markdown options, whose images obey the chat's file target: a
- * paired computer's images load only from `https:` or `data:image/`, and a
- * network path never loads. Text shown outside a chat that came from a paired
- * computer, such as its workflow run's result, renders with these under its
- * target (CAN-9219).
- */
 // eslint-disable-next-line react-refresh/only-export-components -- Shared with surfaces that show a paired computer's run.
 export const CHAT_MARKDOWN_OPTIONS = MARKDOWN_OPTIONS;
 
 const EMPTY_PENDING: PendingQuestion[] = [];
 const EMPTY_WAITING_DELEGATIONS: ReadonlySet<string> = new Set();
 
-/** Delegations whose request to this chat still waits in its queue. */
 // eslint-disable-next-line react-refresh/only-export-components -- The parent message list owns this provider.
 export const WaitingDelegationsContext = createContext<ReadonlySet<string>>(
   EMPTY_WAITING_DELEGATIONS,
 );
 
-/**
- * The compaction marker. In a Bot's chat while Bots is on it also offers
- * "Search history": that Bot's history in the command palette (CAN-7402).
- * The App Advisor window has no palette, so it is offered in the main
- * window only.
- */
 const CompactionBlockView = memo(function CompactionBlockView({
   block,
 }: {
@@ -986,11 +924,6 @@ const CompactionBlockView = memo(function CompactionBlockView({
     if (historyProjectId === null) return;
     useNavigationStore.getState().openCommandPalette('', { historyProjectId });
   }, [historyProjectId]);
-  // Compaction banner copy is keyed off both provider and interface mode
-  // so native Codex events do not inherit the Claude-specific fallback;
-  // the rule is shared with the portal transcript. The block is
-  // append-only — earlier transcript content is never rewritten by the
-  // renderer.
   return (
     <CompactionInfoBlock
       headline={compactionHeadline(block.provider, block.interfaceMode)}
@@ -1001,10 +934,6 @@ const CompactionBlockView = memo(function CompactionBlockView({
   );
 });
 
-/**
- * The skipped-Mod notice for this chat: its context names the chat and the
- * repository it has selected, so the desktop finds the chat's skills folder.
- */
 const ClaudeModsSkippedBlockView = memo(function ClaudeModsSkippedBlockView({
   block,
 }: {
@@ -1038,7 +967,6 @@ const ClaudeModsSkippedBlockView = memo(function ClaudeModsSkippedBlockView({
       openClaudeModPluginDetails(details),
     [],
   );
-  // Another computer's chat: its Mods are that computer's (CAN-8572).
   const fileTarget = useContext(ChatMarkdownFileTargetContext);
   const paired =
     fileTarget !== null && isPairedComputerId(fileTarget.projectId);
@@ -1056,11 +984,6 @@ function copyNativeSessionId(id: string): void {
   void copyTextToClipboard(id);
 }
 
-/**
- * The delegated-task card with the host's Stop. Only this component reads
- * the stop context, so a change in live delegations re-renders the delegated
- * cards, never the rest of the transcript.
- */
 const DelegatedAgentCallCard = memo(function DelegatedAgentCallCard({
   block: committed,
   renderSubBlock,
@@ -1068,15 +991,11 @@ const DelegatedAgentCallCard = memo(function DelegatedAgentCallCard({
   block: Extract<DisplayBlock, { type: 'delegated_agent_call' }>;
   renderSubBlock: (subBlock: DisplayBlock, index: number) => ReactNode;
 }): JSX.Element {
-  // A logged card's progress and children come from its live snapshots or
-  // its delegate log rather than from committed child rows.
   const block = useDelegatedAgentTranscript(committed);
   const hint = useDelegationStreamHint(block);
   const source = useContext(DelegationTranscriptSourceContext);
   const pairedSource = useContext(PairedDelegationReadSourceContext);
   const chatTarget = useContext(ChatMarkdownFileTargetContext);
-  // A paired chat's card shows as that computer committed it, and reads its
-  // messages there where that computer serves them (CAN-9185).
   const pairedReads =
     useScopeCapabilities({ projectId: pairedSource?.scope.workspaceId ?? '' })
       .delegationTranscriptReads === true;
@@ -1110,8 +1029,6 @@ const DelegatedAgentCallCard = memo(function DelegatedAgentCallCard({
   const waitingDelegations = useContext(WaitingDelegationsContext);
   const target = stopControls?.target;
   const delegationId = block.delegationId;
-  // A cloud card keeps its first state; the web core's read is current
-  // (CAN-7245).
   const shown = useMemo(
     () =>
       stopControls?.liveSnapshots === undefined
@@ -1122,8 +1039,6 @@ const DelegatedAgentCallCard = memo(function DelegatedAgentCallCard({
           ),
     [block, delegationId, stopControls?.liveSnapshots],
   );
-  // A cloud delegate has no stream hint here: its lifecycle reloads its
-  // open pages, as on the web.
   const liveEpoch = stopControls?.liveEpochs?.get(delegationId);
   const pagesHint = useMemo(
     () =>
@@ -1143,7 +1058,6 @@ const DelegatedAgentCallCard = memo(function DelegatedAgentCallCard({
     block.description,
   );
   const live = shown.status === 'pending' || shown.status === 'running';
-  // A cloud chat stops only the delegates on its own cards (CAN-7245).
   const ownDelegationIds = stopControls?.ownDelegationIds;
   const owned =
     ownDelegationIds === undefined || ownDelegationIds.has(delegationId);
@@ -1158,8 +1072,6 @@ const DelegatedAgentCallCard = memo(function DelegatedAgentCallCard({
   const revision = block.workspaceDiscarded
     ? undefined
     : block.isolatedWorkspace?.revision;
-  // Only a scope that reads a delegate's retained worktree here offers Load
-  // changes; a cloud scope's doesn't (CAN-7245).
   const worktreeDetails = stopControls?.worktreeDetails === true;
   const onLoadChanges = useMemo(
     () =>
@@ -1218,7 +1130,6 @@ const LARGE_TRANSCRIPT_MARKDOWN_PROGRESSIVE_OPTIONS = Object.freeze({
 
 const visualOwners = new WeakMap<ToolResult, ChatVisualOwner>();
 
-/** Share owner identity across ordinary and collapsed visual mounts. */
 export function ChatVisualResult({
   result,
   variant,
@@ -1258,7 +1169,7 @@ interface TranscriptProseProps {
   markdownOptions: typeof MENTION_MARKDOWN_OPTIONS;
   streaming: boolean;
   progressiveMarkdown: boolean;
-  linear: LinearDecoration | null;
+  issues: IssueDecoration | null;
   github: GitHubDecoration | null;
 }
 
@@ -1273,13 +1184,9 @@ function TranscriptProse({
   markdownOptions,
   streaming,
   progressiveMarkdown,
-  linear,
+  issues,
   github,
 }: TranscriptProseProps): JSX.Element {
-  // Smooth streaming (Labs) paces text inside `Markdown`, so a block that
-  // mounts streaming with it on stays on that path, even as plain prose,
-  // until it unmounts; switching paths at the end would cut its last words
-  // short. Decided at mount, like `Markdown`'s own choice.
   const smoothStreaming = useSmoothStreaming();
   const [smoothStreamed] = useState(() => streaming && smoothStreaming);
   const target = useContext(ChatMarkdownFileTargetContext);
@@ -1294,7 +1201,7 @@ function TranscriptProse({
       pluginIndex: pluginMentionIndex,
       originChatTabId,
       openWebLinksExternally,
-      linear,
+      issues,
       github,
     }),
     [
@@ -1303,7 +1210,7 @@ function TranscriptProse({
       pluginMentionIndex,
       originChatTabId,
       openWebLinksExternally,
-      linear,
+      issues,
       github,
     ],
   );
@@ -1314,7 +1221,13 @@ function TranscriptProse({
     text,
   );
   return (
-    <div ref={blockWindow} className={TRANSCRIPT_PROSE_CLASS}>
+    <div
+      ref={blockWindow}
+      className={TRANSCRIPT_PROSE_CLASS}
+      onMouseDown={
+        isAssistantMessage ? selectInlineCodeOnDoubleClick : undefined
+      }
+    >
       {!smoothStreamed && canRenderAsPlainParagraph(text) ? (
         <p>
           {decorateMentionChildren(
@@ -1324,7 +1237,7 @@ function TranscriptProse({
             pluginMentionIndex,
             'p',
             originChatTabId,
-            linear,
+            issues,
             github,
           )}
         </p>
@@ -1347,29 +1260,24 @@ function TranscriptProse({
   );
 }
 
-/**
- * Smooth-streamed prose: one component whether or not the block has settled,
- * decorating what its candidates allow once it has.
- */
 function SmoothTranscriptProse({
-  linearCandidates,
+  issueCandidates,
   githubCandidates,
   ...props
 }: TranscriptProseProps & {
-  linearCandidates: LinearCandidates | null;
+  issueCandidates: IssueCandidates | null;
   githubCandidates: GitHubCandidates | null;
 }): JSX.Element {
   const target = useContext(ChatMarkdownFileTargetContext);
   return (
     <TranscriptProse
       {...props}
-      linear={useLinearDecoration(linearCandidates)}
+      issues={useIssueDecoration(issueCandidates, target?.projectId ?? null)}
       github={useGitHubDecoration(githubCandidates, target)}
     />
   );
 }
 
-/** Settled prose with GitHub candidates: decorate what the origin allows. */
 function GitHubTranscriptProse({
   candidates,
   ...props
@@ -1383,24 +1291,24 @@ function GitHubTranscriptProse({
   );
 }
 
-/** Settled prose with Linear candidates: decorate what the catalog allows. */
-function LinearTranscriptProse({
+function IssueTranscriptProse({
   candidates,
   githubCandidates,
   ...props
 }: TranscriptProseProps & {
-  candidates: LinearCandidates;
+  candidates: IssueCandidates;
   githubCandidates: GitHubCandidates | null;
 }): JSX.Element {
-  const linear = useLinearDecoration(candidates);
+  const target = useContext(ChatMarkdownFileTargetContext);
+  const issues = useIssueDecoration(candidates, target?.projectId ?? null);
   return githubCandidates ? (
     <GitHubTranscriptProse
       {...props}
-      linear={linear}
+      issues={issues}
       candidates={githubCandidates}
     />
   ) : (
-    <TranscriptProse {...props} linear={linear} />
+    <TranscriptProse {...props} issues={issues} />
   );
 }
 
@@ -1427,43 +1335,18 @@ export const ChatBlockRenderer = memo(function ChatBlockRenderer({
   chatPendingQuestions?: PendingQuestion[];
   invocableMentionIndex?: InvocableMentionIndex | null;
   filePathMentionIndex?: FilePathMentionIndex | null;
-  /**
-   * Whole-plugin `@` mentions of THIS message (built from its
-   * `file_references` block), rendered as inline chips.
-   */
   pluginMentionIndex?: PluginMentionIndex | null;
   originChatTabId?: string;
   originMessageId?: string;
-  /** True inside a Code Review sidecar chat — forwarded to `ToolCallBlock`
-   * so the shared plan/review comment tools pick the code-flavored icon. */
   isCodeReviewChat?: boolean;
-  /** Strip opaque provider citation markers from assistant-authored text. */
   stripAgentCitations?: boolean;
-  /** Enables narrowly classified recovery UI for host-generated errors. */
   isSystemMessage?: boolean;
   isAssistantMessage?: boolean;
-  /**
-   * Render single newlines in text blocks as line breaks (CAN-2811). Set for
-   * user-authored bubbles, where a typed newline is deliberate; agent prose
-   * keeps standard markdown soft-break handling.
-   */
   preserveLineBreaks?: boolean;
-  /** Progressively commit top-level blocks for large, completed transcript text. */
   progressiveMarkdown?: boolean;
-  /**
-   * The block's text is final, so references may be decorated. Defaults to
-   * `!streaming`; a streaming turn's earlier blocks pass `true`.
-   */
   settled?: boolean;
-  /**
-   * The owning turn is authoritatively settled, so a tool call with no
-   * result renders interrupted rather than pending.
-   */
   turnSettled?: boolean;
 }): JSX.Element | null {
-  // Smooth streaming (Labs): a text block that mounts streaming with it on
-  // renders through one component for its lifetime, so settling (a later
-  // block arriving) never re-mounts it and restarts or cuts its reveal.
   const smoothStreaming = useSmoothStreaming();
   const legacySearch = useContext(LegacyTranscriptSearchContext);
   const revealSearchMatch = useContext(TranscriptSearchRevealContext);
@@ -1474,7 +1357,6 @@ export const ChatBlockRenderer = memo(function ChatBlockRenderer({
     ? MENTION_MARKDOWN_OPTIONS_WITH_LINE_BREAKS
     : MENTION_MARKDOWN_OPTIONS;
   const chatTarget = useContext(ChatMarkdownFileTargetContext);
-  // Only a reference this chat can read routes to the tool row (CAN-9186).
   const fullOutputRef = useServedFullOutputRef(
     block.type === 'tool_use' ? block.result?.fullOutputRef : undefined,
   );
@@ -1482,23 +1364,18 @@ export const ChatBlockRenderer = memo(function ChatBlockRenderer({
     (chatTarget !== null && isPairedComputerId(chatTarget.projectId)) ||
     (originChatTabId !== undefined && isPairedComputerId(originChatTabId));
   const blockText = block.type === 'text' ? block.text : '';
-  // Pure scans, once per settled text; prose without reference candidates
-  // never reads preview state. Paired transcripts stay isolated from local
-  // Linear/GitHub probes.
-  const linearCandidates = useMemo(
-    () => (settled && !isPairedScope ? scanLinearCandidates(blockText) : null),
-    [blockText, isPairedScope, settled],
+  const { trackers: issueTrackers } = useIssueReferenceRegistry();
+  const issueCandidates = useMemo(
+    () =>
+      settled && !isPairedScope
+        ? scanIssueCandidates(blockText, issueTrackers)
+        : null,
+    [blockText, isPairedScope, issueTrackers, settled],
   );
   const githubCandidates = useMemo(
     () => (settled && !isPairedScope ? scanGitHubCandidates(blockText) : null),
     [blockText, isPairedScope, settled],
   );
-  // Recursive sub-block renderer passed down to AgentBlock so the AgentBlock
-  // module does not need to import ChatBlockRenderer (which would create a
-  // mutually-recursive import cycle). Same chatPendingQuestions is propagated
-  // so nested ask-user prompts continue to resolve correctly. Tool-approval
-  // prompts no longer thread through here — they render in `ToolApprovalDock`
-  // above the composer instead of anchoring to a transcript block.
   const renderSubBlock = (
     subBlock: DisplayBlock,
     index: number,
@@ -1597,9 +1474,6 @@ export const ChatBlockRenderer = memo(function ChatBlockRenderer({
         );
         return (
           <>
-            {/* Clean chat look: the answers card says it all; the question
-                step itself folds into the work line before it. */}
-
             <AnsweredQuestionsBlock answers={displayAnswers} />
           </>
         );
@@ -1609,7 +1483,6 @@ export const ChatBlockRenderer = memo(function ChatBlockRenderer({
           (question) => question.requestId === block.asyncQuestion?.requestId,
         );
         if (pending && pending.dismissedAt === undefined) {
-          // Active controls live above the composer; completed answers stay here.
           return null;
         }
       }
@@ -1631,12 +1504,6 @@ export const ChatBlockRenderer = memo(function ChatBlockRenderer({
       const text = stripAgentCitations
         ? stripProposedPlanEnvelope(stripOpaqueAgentCitationMarkers(block.text))
         : block.text;
-      // A Codex turn the ChatGPT account was refused for its model (CAN-4716).
-      // Structured, validated data stamped from the terminal event (or restored
-      // from a Portal part or import), so not gated on `isSystemMessage`; the
-      // raw `Error:` text is not rendered for it. The action re-checks live
-      // tab state before it resends. In a chat on another computer, the switch
-      // and the resend go to that computer (CAN-9186).
       if (block.modelAccessFailure) {
         return (
           <CodexAccountModelNoticeAction
@@ -1646,12 +1513,6 @@ export const ChatBlockRenderer = memo(function ChatBlockRenderer({
           />
         );
       }
-      // Checked BEFORE the harness-connection check: a structured AI Credits
-      // proxy failure gets its own notice, and its `credentials_unavailable`
-      // case must not fall through to a provider sign-in CTA. A body without
-      // the proxy marker parses to `null` and keeps today's rendering, so this
-      // is the single switch between the two paths.
-      // The desktop's own account proxy failure: only proxy settings fix it.
       if (isSystemMessage && isAccountProxySettingsFailure(text)) {
         return isPairedScope ? (
           <ChatAppNote text={text} />
@@ -1663,7 +1524,6 @@ export const ChatBlockRenderer = memo(function ChatBlockRenderer({
         isSystemMessage || (isAssistantMessage && isCanopyProxyErrorBody(text))
           ? parseCanopyProxyError(text)
           : null;
-      // The stop line reads its turn's outcome by this row's id (CAN-8894).
       const refusal =
         originMessageId !== undefined
           ? { refusalMessageId: originMessageId }
@@ -1694,12 +1554,6 @@ export const ChatBlockRenderer = memo(function ChatBlockRenderer({
           />
         );
       }
-      // Structured data (CAN-1814) wins over the text heuristic below, and is
-      // NOT gated on `isSystemMessage`: main attached this verdict to the
-      // block itself, so there is nothing to guess at. Re-validated here for
-      // the same reason `ToolCallBlock` re-validates — the persisted read path
-      // passes `authFailure` through unchecked, so a hand-edited chat file
-      // could otherwise pair a non-recoverable class with a login recovery.
       const structuredAuthFailures = readAuthDependencyFailures(block).failures;
       if (structuredAuthFailures.length > 0) {
         return (
@@ -1707,6 +1561,19 @@ export const ChatBlockRenderer = memo(function ChatBlockRenderer({
             failures={structuredAuthFailures}
             originChatTabId={originChatTabId}
             sourceMessageId={originMessageId}
+          />
+        );
+      }
+      const copilotRefusal =
+        isSystemMessage && !isPairedScope
+          ? copilotTurnRefusal(text)
+          : undefined;
+      if (copilotRefusal) {
+        return (
+          <CopilotTurnRefusalNotice
+            refusal={copilotRefusal}
+            sourceText={block.text}
+            originChatTabId={originChatTabId}
           />
         );
       }
@@ -1721,8 +1588,6 @@ export const ChatBlockRenderer = memo(function ChatBlockRenderer({
           />
         );
       }
-      // Clean chat look: the app's own messages read as a quiet note, not as
-      // the agent talking.
       if (isSystemMessage) {
         return <ChatAppNote text={text} />;
       }
@@ -1737,23 +1602,23 @@ export const ChatBlockRenderer = memo(function ChatBlockRenderer({
         markdownOptions: textMarkdownOptions,
         streaming,
         progressiveMarkdown,
-        linear: null,
+        issues: null,
         github: null,
       };
       if (smoothTextBlock) {
         return (
           <SmoothTranscriptProse
             {...proseProps}
-            linearCandidates={linearCandidates}
+            issueCandidates={issueCandidates}
             githubCandidates={githubCandidates}
           />
         );
       }
-      if (linearCandidates) {
+      if (issueCandidates) {
         return (
-          <LinearTranscriptProse
+          <IssueTranscriptProse
             {...proseProps}
-            candidates={linearCandidates}
+            candidates={issueCandidates}
             githubCandidates={githubCandidates}
           />
         );
@@ -1804,9 +1669,7 @@ export const ChatBlockRenderer = memo(function ChatBlockRenderer({
             if ('raw_command' in p && typeof p.raw_command === 'string')
               rawCommand = p.raw_command;
           }
-        } catch {
-          // ignore
-        }
+        } catch {}
         if (rawCommand.length > 0) {
           return (
             <ToolCallBlock
@@ -1820,14 +1683,10 @@ export const ChatBlockRenderer = memo(function ChatBlockRenderer({
             />
           );
         }
-        // Only a name the inventory resolves becomes a details button; an
-        // unknown name stays plain text rather than guessing a target.
         const skillTarget = findInvocableMentionTarget(
           invocableMentionIndex,
           skillName,
         );
-        // A step row like the web's Skill row: the words shimmer while the
-        // skill loads, with no spinner.
         return (
           <StepRow
             step
@@ -1850,10 +1709,6 @@ export const ChatBlockRenderer = memo(function ChatBlockRenderer({
       }
 
       if (isAskUserQuestionToolName(block.toolName)) {
-        // The shared resolver owns precedence between the tool result and the
-        // chat's question record (see `ask-user-question-presentation.ts`).
-        // A restored question whose turn ended can lack a result, or carry a
-        // synthetic `Cancelled` one; its answered record still settles it.
         const resultAnswers =
           block.result && !block.result.isError
             ? parseAnsweredQuestions(block.input, block.result.output)
@@ -1877,7 +1732,6 @@ export const ChatBlockRenderer = memo(function ChatBlockRenderer({
         );
         switch (presentation.kind) {
           case 'awaiting':
-            // The composer owns the unanswered prompt.
             return null;
           case 'preparing':
             return <AskUserQuestionPreparingRow />;
@@ -1900,7 +1754,6 @@ export const ChatBlockRenderer = memo(function ChatBlockRenderer({
               />
             );
           case 'result':
-            // Errors and other results use the generic tool row below.
             break;
         }
       }
@@ -1965,10 +1818,6 @@ export const ChatBlockRenderer = memo(function ChatBlockRenderer({
       );
 
     case 'codex_agent': {
-      // Codex `codex_agent` blocks never produce a Claude-shaped tool_result,
-      // so we drive the AgentBlock spinner / error label off `status` and
-      // `agentsStates` via the `*Override`props. Without these the spinner
-      // would be permanent (Phase F3 §4).
       const { running: isRunningOverride, error: isErrorOverride } =
         codexAgentState(block);
       return (
@@ -2001,14 +1850,10 @@ export const ChatBlockRenderer = memo(function ChatBlockRenderer({
           resumedAt={block.resumedAt}
           accumulatedPausedDurationMs={block.accumulatedPausedDurationMs}
           completedAt={block.completedAt}
-          // Inline timer blocks (subagent transcripts, standalone messages)
-          // are not a turn's footer and have no `group/turn` scope to reveal
-          // them, so they stay visible at rest (CAN-4278).
         />
       );
 
     case 'wake_boundary':
-      // `ChatMessageItem` renders a wake's head row, with its turn link.
       return null;
 
     case 'hook_info':
@@ -2046,6 +1891,16 @@ export const ChatBlockRenderer = memo(function ChatBlockRenderer({
         />
       );
 
+    case 'session_restart_info':
+      return (
+        <SessionRestartNotice
+          {...(block.provider !== undefined
+            ? { provider: block.provider }
+            : {})}
+          timestamp={block.timestamp}
+        />
+      );
+
     case 'account_proxy_switch':
       return (
         <AccountProxySwitchLine
@@ -2064,14 +1919,9 @@ export const ChatBlockRenderer = memo(function ChatBlockRenderer({
       return <CompactionBlockView block={block} />;
 
     case 'pending_setup_info':
-      // Older persisted transcripts still contain this supported legacy
-      // block. It read as a setup error, so it is no longer shown; the queued
-      // bubble explains a setup wait while it happens.
       return null;
 
     case 'approval_safety_denied_info':
-      // Placed after its denied tool row by `placeSafetyDenialReceipts`;
-      // unmatched receipts render where they were committed.
       return (
         <ApprovalSafetyDeniedNotice
           reason={block.reason}
@@ -2079,26 +1929,9 @@ export const ChatBlockRenderer = memo(function ChatBlockRenderer({
         />
       );
 
-    // A pending approval card was released without a click because the user
-    // widened the chat's approval mode while it was on screen (CAN-3083).
-    // Quiet by design: the user already made this decision in the composer,
-    // so this is a receipt, not a thing to act on.
     case 'approval_resolution_info': {
       const modeLabel = APPROVAL_MODE_PROSE_LABELS[block.mode];
       const requestCount = block.titles.length;
-      // Only claim a switch when one is actually recorded. Main omits
-      //`previousMode` when it cannot name a real widening — the live-authority
-      // clamp settled on the mode the chat was already in or on a narrower
-      // one, or the registration-window fallback had no prior mode stashed.
-      // Saying "by switching to" there would describe a transition that did
-      // not happen.
-      //
-      // Note this is a mode-direction test, not an authority test. A rule that
-      // landed while the card sat there can be what granted the allow, and a
-      // genuine widening around it still reports `previousMode` and still
-      // reads "by switching to" — intended, since without the widening the
-      // card would still be standing. The `approval_decision` diagnostic
-      // carries the real granting tier for the audit trail.
       const releasedBySwitch = block.previousMode !== undefined;
       const summary =
         requestCount === 1
@@ -2135,10 +1968,6 @@ export const ChatBlockRenderer = memo(function ChatBlockRenderer({
           timestamp={block.timestamp}
         />
       );
-
-    // Note: the raw `codex_agent_call` block never reaches this renderer —
-    // `mergeToolResults` folds it into the `codex_agent` display variant
-    // before grouping. The `case 'codex_agent'` arm above handles it.
 
     case 'rebase_resolution_info':
       return (

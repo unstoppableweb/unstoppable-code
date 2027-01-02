@@ -99,8 +99,6 @@ async function handle(
     reservations.set(revision, check);
     return;
   }
-  // Normalize only the already verified owner. Never re-fetch a different
-  // revision, or take an identity or a local path from a renderer.
   const owner =
     binding.ownerContext.kind === 'organization'
       ? {
@@ -146,12 +144,9 @@ async function open(
     controller.abort();
     bridges.delete(client);
     client.signal.removeEventListener('abort', close);
-    // Let a bind already queued in main finish before checking for recovery.
     void tail.then(recover, recover);
   };
   client.signal.addEventListener('abort', close, { once: true });
-  // Serialize the durable bind with its settlement, including after a lost
-  // acknowledgement. The daemon excludes a replacement until the old call drains.
   const reservations = new Map<string, () => Promise<void>>();
   let tail = settleCollectionReceipt();
   stream.onFrame((frame) => {

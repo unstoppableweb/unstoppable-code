@@ -1,37 +1,37 @@
-import { readFile } from 'node:fs/promises';
+import { realpath } from 'node:fs/promises';
+import { isInsideFolder } from '@canopy/core-runtime/node/agent/secrets';
 import {
   ENVIRONMENT_SECRET_RECORD,
   environmentSecretSlot,
   type ExecutionSecretRead,
   type ExecutionSecretReader,
+  type RedeemedExecutionSecrets,
 } from '@canopy/core-runtime/node/execution-secrets';
-import type { ExecutionSecretSourceRef } from '@canopy/protocol/canopy-core';
+import type {
+  ExecutionSecretIntegration,
+  ExecutionSecretSourceRef,
+  WorkerScriptExecuteParams,
+  WorkerScriptOutputSecrets,
+} from '@canopy/protocol/canopy-core';
+import { RUN_ISSUE_TRACKER_IDS } from '../canopy-runtime/issue-tracker-rollout';
 import { readEnvironmentConfig } from '../lib/user-environment-store';
+import { readSavedEnvironmentSecrets } from '../lib/user-environment-runtime';
 import { readGitHubPatForExecution } from '../lib/github-pat-env';
-import { resolveLinearToken } from '../lib/linear-auth';
-import { LINEAR_TOKEN_OWNED_CUSTODY } from '../lib/linear-token-owned-custody';
+import { logMainProcessWarn } from '../lib/main-process-logging';
 import { storedSecretRef } from '../lib/stored-secrets';
-import { getMcpServerFilePath } from '../lib/paths';
 import { getChatSecretStore } from '../agent-secrets/chat-secret-store';
-import {
-  classifyServerDocument,
-  readDocument,
-  requireMutableState,
-} from '../mcp/config-repository-format';
-import {
-  MCP_OAUTH_CLIENT_SECRET_SLOT,
-  mcpServerStoredSecretSlots,
-} from '../mcp/server-secret-view';
 
 type StoredSource = Extract<
   ExecutionSecretSourceRef,
   { kind: 'stored-secret' }
 >;
+type MainStoredFamily = Exclude<StoredSource['family'], 'mcp.server'>;
 async function storedValues(
+  family: MainStoredFamily,
   source: StoredSource,
 ): Promise<ReadonlyMap<string, string>> {
   const values = new Map<string, string>();
-  if (source.family === 'environment') {
+  if (family === 'environment') {
     const { data } = await readEnvironmentConfig();
     for (const environment of data.environments) {
       for (const entry of environment.variables) {
@@ -46,58 +46,30 @@ async function storedValues(
           );
       }
     }
-  } else if (source.family === 'mcp.server') {
-    // Strict read (CAN-4125 D9): damaged state throws, which the grants
-    // report as unavailable. The OAuth client secret is never mapped.
-    const document = requireMutableState(
-      'server',
-      classifyServerDocument(
-        await readDocument(() =>
-          readFile(getMcpServerFilePath(source.record), 'utf8'),
-        ),
-        source.record,
-      ),
-    );
-    if (document === undefined) return values;
-    for (const slot of mcpServerStoredSecretSlots(document.file.server)) {
-      if (slot.slot !== MCP_OAUTH_CLIENT_SECRET_SLOT)
-        values.set(
-          storedSecretRef('mcp.server', source.record, slot.slot),
-          slot.value,
-        );
-    }
-  } else if (source.family === 'shared_container.run_env') {
-    // Retired with whole-workspace sharing (CAN-10121): no value, so the
-    // binding reports unavailable.
+  } else if (family === 'shared_container.run_env') {
     return values;
-  } else if (source.family === 'agent.chat') {
-    // Decrypts only the ref this binding names.
+  } else if (family === 'agent.chat') {
     return getChatSecretStore().readForExecution(source.record, [source.ref]);
   } else {
-    const family: never = source.family;
-    throw new Error(`Unknown stored secret family: ${String(family)}`);
+    const unknown: never = family;
+    throw new Error(`Unknown stored secret family: ${String(unknown)}`);
   }
   return values;
 }
 
 async function readIntegrationToken(
-  provider: 'linear' | 'github-pat',
+  provider: ExecutionSecretIntegration,
   signal: AbortSignal,
 ): Promise<ExecutionSecretRead> {
-  // CAN-10593: under owned custody only the daemon holds the Linear key; a
-  // refusal or an unreachable daemon throws, which the grants report.
-  if (provider === 'linear' && LINEAR_TOKEN_OWNED_CUSTODY) {
-    const { readLinearTokenForExecutionOnDaemon } =
+  const tracker = RUN_ISSUE_TRACKER_IDS.find((id) => id === provider);
+  if (tracker !== undefined) {
+    const { readIssueTrackerCredentialForExecutionOnDaemon } =
       await import('../canopy-runtime/daemon-linear-token-route');
-    return readLinearTokenForExecutionOnDaemon(signal);
+    return readIssueTrackerCredentialForExecutionOnDaemon(tracker, signal);
   }
-  const value =
-    provider === 'linear'
-      ? await resolveLinearToken()
-      : readGitHubPatForExecution();
-  return value === null || (provider === 'linear' && value === '')
-    ? { status: 'missing' }
-    : { status: 'ok', value };
+  if (provider !== 'github-pat') return { status: 'notGranted' };
+  const value = readGitHubPatForExecution();
+  return value === null ? { status: 'missing' } : { status: 'ok', value };
 }
 
 export const desktopExecutionSecretReader: ExecutionSecretReader = {
@@ -119,21 +91,25 @@ export const desktopExecutionSecretReader: ExecutionSecretReader = {
         reads.push(read);
         continue;
       }
+      const { family } = source;
+      if (family === 'mcp.server') {
+        reads.push({ status: 'unsupported' });
+        continue;
+      }
       if (
-        source.family === 'environment' &&
+        family === 'environment' &&
         source.record !== ENVIRONMENT_SECRET_RECORD
       ) {
         reads.push({ status: 'missing' });
         continue;
       }
-      // A chat-secret read decrypts only the ref it names, so it caches per ref.
       const key =
-        source.family === 'agent.chat'
-          ? `${source.family}\0${source.record}\0${source.ref}`
-          : `${source.family}\0${source.record}`;
+        family === 'agent.chat'
+          ? `${family}\0${source.record}\0${source.ref}`
+          : `${family}\0${source.record}`;
       let values = stored.get(key);
       if (!values) {
-        values = storedValues(source);
+        values = storedValues(family, source);
         stored.set(key, values);
       }
       const value = (await values).get(source.ref);
@@ -144,3 +120,36 @@ export const desktopExecutionSecretReader: ExecutionSecretReader = {
     return reads;
   },
 };
+
+export async function readSavedScriptSecrets(request: {
+  readonly scope: WorkerScriptExecuteParams['scope'];
+  readonly cwd: string;
+  readonly given: RedeemedExecutionSecrets;
+}): Promise<WorkerScriptOutputSecrets> {
+  const { scope, cwd, given } = request;
+  try {
+    const values = readSavedEnvironmentSecrets();
+    if (given.env.GH_TOKEN === undefined) {
+      const token = readGitHubPatForExecution();
+      if (token !== null) values.push({ name: 'GH_TOKEN', value: token });
+    }
+    const chats = await getChatSecretStore().guardState();
+    const root = await realpath(cwd).catch(() => cwd);
+    const isUnreadableHere = chats.blocked.some(
+      ({ projectId, worktreeId, path }) =>
+        (projectId === scope.workspaceId && worktreeId === scope.worktreeId) ||
+        (path !== undefined && isInsideFolder(root, path)),
+    );
+    if (chats.readable && !isUnreadableHere)
+      return { state: 'known', values: [...values, ...chats.values] };
+    logMainProcessWarn(
+      "[execution-secrets] A chat secret couldn't be read; the script's output is hidden",
+    );
+  } catch (error) {
+    logMainProcessWarn(
+      "[execution-secrets] Saved secrets couldn't be read; the script's output is hidden",
+      { error: error instanceof Error ? error.name : 'unknown error' },
+    );
+  }
+  return { state: 'unreadable' };
+}

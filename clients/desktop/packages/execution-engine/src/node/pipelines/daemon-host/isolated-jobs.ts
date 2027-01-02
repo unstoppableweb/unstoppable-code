@@ -24,31 +24,9 @@ import {
   type PipelineOwnerStep,
 } from './owner-client';
 
-/*
- * Read-only job variants in sandboxes of their own (CAN-6892 part 2), over
- * the run's owner: a cloud runner's web core.
- *
- * - The parent (`isolatedJobs: 'owner'`) writes a variant's request in
- *   chunks (`owner.isolatedJob.write`), asks its owner to run it
- *   (`owner.isolatedJob.run`), which starts a `job` child run as the parent
- *   started (its recorded workflow, inputs and event) in a sandbox cut from
- *   the request's commit and settles once the child ended, and reads the
- *   variant's outcome back (`owner.isolatedJob.read`).
- * - The variant's own host (`isolatedJobs: 'variant'`) is checked as its
- *   parent's was, runs only `isolatedVariantJob`, reads the request its
- *   owner holds for it, runs it, and writes its outcome.
- *
- * Both are JSON documents checked against their SHA-256 when read. The
- * files they carry go through the owner's run storage, never a step's
- * outputs. An owner that can't place a variant answers `unavailable`, and
- * the parent runs it in its own sandbox; so does an owner that doesn't
- * answer these requests yet.
- */
-
 type Kind = WorkerPipelineOwnerResult['kind'];
 type ResultOf<K extends Kind> = Extract<WorkerPipelineOwnerResult, { kind: K }>;
 
-/** An owner that answers none of these yet: the variant runs in place. */
 class OwnerCannotPlace extends Error {}
 
 function expectKind<K extends Kind>(
@@ -87,7 +65,6 @@ interface Endpoint {
 
 type Side = 'request' | 'outcome';
 
-/** Writes one document in order, in chunks the relay carries. */
 async function writeDocument(
   endpoint: Endpoint,
   side: Side,
@@ -97,7 +74,6 @@ async function writeDocument(
 ): Promise<{ readonly sha256: string; readonly byteSize: number }> {
   const payload = { sha256: sha256Hex(bytes), byteSize: bytes.byteLength };
   let offset = 0;
-  // A document is never empty, so at least one chunk is written.
   do {
     const end = Math.min(
       offset + WORKER_PIPELINE_ISOLATED_JOB_CHUNK_MAX_BYTES,
@@ -128,7 +104,6 @@ async function writeDocument(
   return payload;
 }
 
-/** Reads one document whole, and checks it against its digest. */
 async function readDocument(
   endpoint: Endpoint,
   side: Side,
@@ -199,10 +174,6 @@ type CompletedOutcome = Extract<
   { kind: 'completed' }
 >;
 
-/**
- * A variant's outcome, as far as the parent reads it; its paths are checked
- * again as each file is written (`runIsolatedJob`).
- */
 function isCompletedOutcome(value: unknown): value is CompletedOutcome {
   return (
     isRecord(value) &&
@@ -215,7 +186,6 @@ function isCompletedOutcome(value: unknown): value is CompletedOutcome {
   );
 }
 
-/** A variant's request, as far as its host reads it. */
 function isVariantRequest(value: unknown): value is PipelineIsolatedJobRequest {
   return (
     isRecord(value) &&
@@ -248,12 +218,6 @@ function parseRequest(bytes: Buffer): PipelineIsolatedJobRequest {
   throw new Error("The read-only job's request can't be read.");
 }
 
-/**
- * What a variant's own run leaves out of its job: what schedules it, and
- * the job controls and values its parent resolves from its needs and
- * matrix, which the variant's run doesn't have. The variant runs from the
- * request, which keeps them.
- */
 const SCHEDULING_KEYS: ReadonlySet<string> = new Set([
   'needs',
   'strategy',
@@ -266,15 +230,6 @@ const SCHEDULING_KEYS: ReadonlySet<string> = new Set([
   'outputs',
 ]);
 
-/**
- * What a variant's own run executes (`isolatedJobs: 'variant'`): its
- * parent's workflow, which its start was checked as, with every job and
- * step still there, so what the workflow names of them (a dependency's
- * steps) still resolves. The variant's job runs, less what schedules it;
- * every other job keeps only its steps and never runs (`if: false`). Its
- * triggers and inputs stay the parent's. Null when the workflow has no such
- * job.
- */
 export function isolatedJobVariantPipeline(
   pipeline: Pipeline,
   logicalJobId: string,
@@ -304,7 +259,6 @@ export function isolatedJobVariantPipeline(
   }
 }
 
-/** The step every request of a variant is raised for: the run's own. */
 function runStep(
   executionId: string,
   owner: WorkerPipelineHostRequest['owner'],
@@ -323,12 +277,6 @@ function runStep(
   };
 }
 
-/**
- * The parent's port (`isolatedJobs: 'owner'`): each variant of the run's own
- * read-only jobs runs as a child run its owner places. A child workflow's
- * variants, and a request over the owner's limits, run in the run's own
- * sandbox.
- */
 export function createDaemonIsolatedJobPort(
   client: PipelineOwnerClient,
   run: {
@@ -361,8 +309,6 @@ export function createDaemonIsolatedJobPort(
         request: payload,
         logicalJobId: request.logicalJobId,
       };
-      // A run the owner request can't carry (a commit it can't name) runs
-      // here, before anything is written.
       if (!WorkerPipelineHostActionRequestSchema.safeParse(runBody).success)
         return {
           kind: 'unavailable',
@@ -375,8 +321,6 @@ export function createDaemonIsolatedJobPort(
       const short = endpoint(PIPELINE_OWNER_DEADLINE_MS.short);
       try {
         await writeDocument(short, 'request', variantId, bytes, signal);
-        // Settles once the child ended; a withdrawal (a cancel, fail_fast,
-        // a checkpoint) cancels the child.
         const ran = expectKind(
           await client.request(
             runBody,
@@ -405,10 +349,6 @@ export function createDaemonIsolatedJobPort(
   };
 }
 
-/**
- * A variant's own host (`isolatedJobs: 'variant'`): the request its owner
- * holds for this run, and where its outcome goes.
- */
 export function createDaemonIsolatedJobVariantSource(
   client: PipelineOwnerClient,
   run: {

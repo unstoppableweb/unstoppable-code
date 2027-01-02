@@ -1,33 +1,4 @@
-// Canopy Cloud memory sync surface (CAN-5188), for the Electron flows of the
-// Memory settings and panel. It serves the routes the desktop engine calls
-// (apps/desktop-app/src/main/memory/sync/transport.ts) with the contract in
-// packages/protocol/src/memory-sync and the design's §7:
-//
-//   GET/PUT  /api/v1/memory-sync/settings
-//   POST     /api/v1/memory-sync/devices/register
-//   POST     /api/v1/memory-sync/scopes/resolve
-//   GET      /api/v1/memory-sync/scopes/:id/snapshot
-//   GET      /api/v1/memory-sync/scopes/:id/changes
-//   POST     /api/v1/memory-sync/scopes/:id/notes
-//   POST     /api/v1/memory-sync/scopes/:id/lease/{acquire,renew,release}
-//   POST     /api/v1/memory-sync/scopes/:id/commits
-//   GET      /api/v1/memory-sync/scopes/:id/revisions
-//   POST     /api/v1/memory-sync/scopes/:id/restore
-//   POST     /api/v1/memory-sync/scopes/:id/usage
-//   POST     /api/v1/memory-sync/purge
-//   GET      /api/v1/memory-sync/stream   → 404, so the desktop relies on pulls
-//
-// A key opts in with a `memorySync` slice in its registered scenario
-// (`{ memorySync: { enabled } }`); any other key gets 404 on every route, as a
-// server with the rollout off. State lives on the scenario object, so it is
-// dropped with it. `GET /__mock/memory-sync/:key` returns the scope's
-// documents, notes and revisions for assertions.
-//
-// Deliberate simplifications: one user scope per key, no retention, no
-// quotas, no secret scan, and leases never expire (a test runs well inside
-// the 90 s TTL).
-
-import { createHash, randomUUID } from 'node:crypto';
+import { randomUUID } from 'node:crypto';
 import { getScenario, keyFromBearer } from '../control-plane.mjs';
 
 const PREFIX = '/api/v1/memory-sync/';
@@ -61,29 +32,10 @@ async function readBody(request) {
   }
 }
 
-function sha256(text) {
-  return createHash('sha256').update(text, 'utf8').digest('hex');
-}
-
 function identity(path) {
   return path === 'MEMORY.md' ? path : path.toLowerCase();
 }
 
-function ulid() {
-  const alphabet = '0123456789ABCDEFGHJKMNPQRSTVWXYZ';
-  let time = Date.now();
-  let encoded = '';
-  for (let index = 0; index < 10; index += 1) {
-    encoded = alphabet[time % 32] + encoded;
-    time = Math.floor(time / 32);
-  }
-  for (let index = 0; index < 16; index += 1) {
-    encoded += alphabet[Math.floor(Math.random() * 32)];
-  }
-  return encoded;
-}
-
-/** The key's memory sync state, created on first use. */
 function stateFor(key) {
   const scenario = getScenario(key);
   const slice = scenario.memorySync;
@@ -573,9 +525,4 @@ export async function handleMemorySyncRequest(request, response, url) {
   }
   failure(response, 404, 'memory_scope_not_found', 'never');
   return true;
-}
-
-/** The SHA-256 a document put carries, for tests that seed documents. */
-export function memorySyncContentHash(content) {
-  return sha256(content);
 }

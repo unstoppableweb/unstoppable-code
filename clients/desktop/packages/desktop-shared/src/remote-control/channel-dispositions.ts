@@ -1,29 +1,3 @@
-/**
- * Remote-control disposition of every renderer IPC channel.
- *
- * When this computer controls another one, the window showing the other
- * computer runs the normal renderer and preload. The preload routes each IPC
- * call and subscription by the channel's disposition:
- *
- * - `tunnel`: forwarded to the controlled computer's main process; its push
- *   events are forwarded back. Handlers there that raise a file dialog ask
- *   the controlling computer to show a picker instead.
- * - `local`: handled by this computer's main process (window chrome, updates,
- *   notifications, voice, the remote-control feature itself).
- * - `blocked`: unavailable while controlling another computer. Invokes reject
- *   and pushes are not forwarded.
- *
- * Every catalog table is a mapped type over its channel catalog, so adding a
- * channel without classifying it fails type checking. Unknown channels are
- * blocked at runtime.
- *
- * Tunneled channels form the contract between two releases: changing one can
- * require bumping the remote-control protocol version, and
- * `pnpm run check:remote-control-contract` fails until the change is recorded.
- * See docs/remote-control-protocol.md.
- *
- * Design: docs/planning/2026-10-05-device-remote-control/README.md
- */
 import { IPC_CHANNELS } from '../types';
 import { PIPELINE_CHANNELS } from '../constants/ipc-channels';
 import { MCP_SERVER_CHANNELS } from '../constants/mcp-server-channels';
@@ -32,7 +6,6 @@ import { PLUGINS_CHANNELS } from '../constants/plugin-channels';
 import { COLLECTIONS_CHANNELS } from '../constants/collection-channels';
 import { INVOCABLE_INVENTORY_CHANNELS } from '../constants/invocable-inventory-channels';
 import { INSTALLED_ITEM_CHANNELS } from '../types/installed-items';
-import { SKILL_SHARE_NUDGE_CHANNELS } from '../lib/skill-share-nudge';
 import { SKILL_SUGGESTION_CHANNELS } from '../lib/skill-suggestions';
 
 export type RemoteChannelDisposition = 'tunnel' | 'local' | 'blocked';
@@ -43,12 +16,7 @@ type RemoteDispositions<Catalog extends Record<string, string>> = {
 
 export const IPC_REMOTE_DISPOSITIONS: RemoteDispositions<typeof IPC_CHANNELS> =
   {
-    // The generic relay admits only tracked local renderer surfaces. Remote
-    // calls use compatibility IPC, so a controlling window reads its feature
-    // flags over the tunneled feature-flags:* channels (CAN-4181 F5).
     canopyCoreRelay: 'blocked',
-    // A controlling desktop gets each worktree's scripts and hooks in the
-    // tunneled projects:load (CAN-6933); this on-demand read stays local.
     worktreeEffectiveGet: 'blocked',
     scriptActionsList: 'tunnel',
     scriptActionsRescan: 'tunnel',
@@ -60,14 +28,11 @@ export const IPC_REMOTE_DISPOSITIONS: RemoteDispositions<typeof IPC_CHANNELS> =
     scriptActionsChanged: 'tunnel',
     scriptActionsFound: 'tunnel',
 
-    // The account proxy routes the controlled computer's provider calls, so
-    // it is that computer's setting, like the provider connections around it.
     accountProxyStatus: 'tunnel',
     accountProxyChanged: 'tunnel',
     accountProxyConnect: 'tunnel',
     accountProxyDisconnect: 'tunnel',
     accountProxySessionAccounts: 'tunnel',
-    // A chat's pinned account is the controlled computer's, like its route.
     accountProxyChatPin: 'tunnel',
     accountProxySetChatPin: 'tunnel',
     accountProxySetAccountDisabled: 'tunnel',
@@ -76,7 +41,6 @@ export const IPC_REMOTE_DISPOSITIONS: RemoteDispositions<typeof IPC_CHANNELS> =
     accountProxySetUpLocal: 'tunnel',
     accountProxyControlLocal: 'tunnel',
     accountProxySignIn: 'tunnel',
-    // Model access belongs to the controlled computer's account and work owner.
     modelLibraryWatch: 'tunnel',
     modelLibraryUnwatch: 'tunnel',
     modelLibraryChanged: 'tunnel',
@@ -86,12 +50,7 @@ export const IPC_REMOTE_DISPOSITIONS: RemoteDispositions<typeof IPC_CHANNELS> =
     opencodeConnectionCancel: 'tunnel',
     opencodeConnectionDisconnect: 'tunnel',
     opencodeConnectionProgress: 'tunnel',
-    // The managed Antigravity CLI runs on the controlled computer, so its
-    // install, cancel and progress go there too, like the Cursor, Copilot and
-    // OpenCode connects that download their runtimes.
     antigravityRuntimeStatus: 'tunnel',
-    // Whether the controlled computer pins a CLI, so the controller's picker
-    // and Settings rows follow that computer.
     antigravityRuntimeHostSupport: 'tunnel',
     antigravityRuntimeInstall: 'tunnel',
     antigravityRuntimeCancel: 'tunnel',
@@ -112,9 +71,6 @@ export const IPC_REMOTE_DISPOSITIONS: RemoteDispositions<typeof IPC_CHANNELS> =
     personalOrganizationUpgradeConvert: 'tunnel',
     personalOrganizationUpgradeStatus: 'tunnel',
     personalOrganizationUpgradeInviteStatus: 'tunnel',
-    // Hosted settings stream to the calling window and open payment pages in
-    // the browser of the computer that runs them, so they are not offered
-    // while controlling another computer.
     accountOrganizationSettingsRead: 'blocked',
     accountOrganizationSettingsWrite: 'blocked',
     accountOrganizationSettingsSubscribe: 'blocked',
@@ -123,50 +79,32 @@ export const IPC_REMOTE_DISPOSITIONS: RemoteDispositions<typeof IPC_CHANNELS> =
     accountOrganizationSettingsPaymentHandoff: 'blocked',
     accountOrganizationSettingsPaymentHandoffAvailability: 'blocked',
     accountOrganizationSettingsOpen: 'blocked',
-    // A save dialog and a write on the local person's computer, with the
-    // local account's credential; other people's transcripts never tunnel.
     accountOrganizationSettingsDownloadTranscript: 'blocked',
     referencePreviewGitHubScope: 'tunnel',
     referencePreviewGitHubOrigin: 'tunnel',
     referencePreviewGitHub: 'tunnel',
-    // The App Advisor window that shows another computer has no floating
-    // panel and no docked page.
     appAdvisorWindowSetFloatingSize: 'blocked',
     appAdvisorWindowSetDock: 'blocked',
-    // reloads the physical window
     appWindowReload: 'local',
-    // relaunches this machine's app
     appWindowRestart: 'local',
-    // the dictionary for a selection in this machine's window
     appWindowLookUpSelection: 'local',
-    // unsaved-edit report for this machine's main window
+    appWindowAlignmentFeedback: 'local',
     appWindowSetUnsavedChanges: 'local',
-    // asks this machine's main window before close or quit
     appWindowConfirmClose: 'local',
-    // this machine's main window answers its close or quit prompt
     appWindowConfirmCloseResponse: 'local',
-    // app startup lifecycle signal of this machine
     appStartupUnlocked: 'local',
     appWorkspaceStartupWait: 'local',
-    // global focus shortcut is OS-level on this machine
     globalFocusShortcutGetStatus: 'local',
-    // global focus shortcut is OS-level on this machine
     globalFocusShortcutUpdate: 'local',
-    // global focus shortcut status push for this window
     globalFocusShortcutStatusChanged: 'local',
     launchAtLoginGetStatus: 'tunnel',
-    // changes B OS login item
     launchAtLoginSetEnabled: 'blocked',
-    // opens B OS settings on its screen
     launchAtLoginOpenSystemSettings: 'blocked',
     launchAtLoginStatusChanged: 'tunnel',
-    // This computer's own daemon health; a window showing another computer
-    // reads Files through the bridge, never a daemon (CAN-5541).
     w5RecoveryStatus: 'blocked',
     w5RecoveryPrepare: 'blocked',
     backgroundServiceStatus: 'blocked',
     backgroundServiceRetry: 'blocked',
-    // This computer's paths and signing identity, for its own IT.
     backgroundServiceItDetails: 'blocked',
     backgroundServiceStatusChanged: 'blocked',
     codexSpeedRead: 'tunnel',
@@ -181,25 +119,15 @@ export const IPC_REMOTE_DISPOSITIONS: RemoteDispositions<typeof IPC_CHANNELS> =
     preferencesAcknowledgeLoadError: 'tunnel',
     preferencesSave: 'tunnel',
     preferencesSetPipelineDisabled: 'tunnel',
-    // A controlling desktop's Turn on for a messaging channel (CAN-9039).
-    // An older host refuses it; the window then falls back to the
-    // read-and-save it used before.
     preferencesSetMessagingChannelListening: 'tunnel',
     preferencesUpdateSuggestions: 'tunnel',
     preferencesUpdateOnboardingTips: 'tunnel',
-    // The controlled computer's Mod admission preferences.
     claudeModsGet: 'tunnel',
     claudeModsUpdate: 'tunnel',
-    // A chat's Mod surface (CAN-7436). The host withholds composer requests
-    // and withdrawals from every controller and refuses `composer-answer`
-    // and `composer-use` commands, so a Mod's composer reads stay on the
-    // host's own window.
     claudeModSurfacePush: 'tunnel',
     claudeModSurfaceCommand: 'tunnel',
     preferencesSetApprovalDefault: 'tunnel',
-    // creates B install data dir and adoption marker; install-level
     preferencesCreatePrimaryDataDir: 'blocked',
-    // shell.openPath on B (preferences.ts:511)
     preferencesOpenMemoryDir: 'blocked',
     localMemoryList: 'tunnel',
     localMemoryRead: 'tunnel',
@@ -213,6 +141,8 @@ export const IPC_REMOTE_DISPOSITIONS: RemoteDispositions<typeof IPC_CHANNELS> =
     localMemoryConsolidationStatus: 'tunnel',
     localMemoryConsolidate: 'tunnel',
     copilotConnectionModels: 'tunnel',
+    copilotConnectionRepairCheck: 'blocked',
+    copilotConnectionRepair: 'blocked',
     copilotConnectionStatus: 'tunnel',
     copilotConnectionConnect: 'tunnel',
     copilotConnectionCancel: 'tunnel',
@@ -247,8 +177,6 @@ export const IPC_REMOTE_DISPOSITIONS: RemoteDispositions<typeof IPC_CHANNELS> =
     trackedPlansSaveComments: 'tunnel',
     trackedPlansGenerateDiagrams: 'tunnel',
     trackedPlansShare: 'tunnel',
-    // CAN-5904: stopping sharing is not tunneled yet, so the remote-control
-    // contract and its protocol version are unchanged.
     trackedPlansUnshare: 'blocked',
     trackedPlansImport: 'tunnel',
     detectedPlansScan: 'tunnel',
@@ -276,8 +204,6 @@ export const IPC_REMOTE_DISPOSITIONS: RemoteDispositions<typeof IPC_CHANNELS> =
     activityStartOutputPolling: 'tunnel',
     activityStopOutputPolling: 'tunnel',
     activityReadFullOutput: 'tunnel',
-    // By task id from the host's own record, so the separate Remote Control
-    // window reads it (CAN-8752); a path read is refused there (CAN-9010).
     activityReadTaskOutput: 'tunnel',
     activityListLiveBgTasks: 'tunnel',
     activityLiveBgTasksChanged: 'tunnel',
@@ -298,14 +224,8 @@ export const IPC_REMOTE_DISPOSITIONS: RemoteDispositions<typeof IPC_CHANNELS> =
     repoBrowseDir: 'tunnel',
     worktreeCreate: 'tunnel',
     worktreeArchive: 'tunnel',
-    // A worktree's plan, script, hook, pipeline and summary rows: the
-    // entities Portal's worktree snapshot carries (CAN-5985).
     worktreeActivityEntities: 'tunnel',
     worktreeCheckRemovalAdmission: 'tunnel',
-    // CAN-7439: the list is a read under the bridge's `core.worktree.read`.
-    // CAN-7444, CAN-7014: Resolve, Finish and Set aside admit the local user and a bridge caller
-    // as archive recovery reviewers; the controller profile lists keep them
-    // to browser and desktop controllers.
     worktreeRecoveryList: 'tunnel',
     worktreeRecoveryResolve: 'tunnel',
     worktreeRecoveryFinish: 'tunnel',
@@ -418,19 +338,13 @@ export const IPC_REMOTE_DISPOSITIONS: RemoteDispositions<typeof IPC_CHANNELS> =
     desktopSessionSnapshot: 'tunnel',
     desktopSessionSnapshotStale: 'tunnel',
     desktopSessionSnapshotInvalidate: 'tunnel',
-    // OS deep link delivered to this machine window
     deepLinkShareOpen: 'local',
-    // remote-control deep link, feature itself
     deepLinkRemoteControlOpen: 'local',
-    // OS deep link delivered to this machine window
     deepLinkSettingsOpen: 'local',
     deepLinkBillingUnlocked: 'local',
     deepLinkPrivacyOptInOpen: 'local',
-    // OS deep link delivered to this machine window
     deepLinkOrgProjectOpen: 'local',
-    // resolves share link opened on this machine
     deepLinkResolveShare: 'local',
-    // handoff telemetry for deep link on this machine
     deepLinkReportHandoffEvent: 'local',
     workspaceUpdateMetadata: 'tunnel',
     workspaceReorder: 'tunnel',
@@ -446,8 +360,6 @@ export const IPC_REMOTE_DISPOSITIONS: RemoteDispositions<typeof IPC_CHANNELS> =
     scriptStop: 'tunnel',
     scriptCancelWorktreeSetup: 'tunnel',
     scriptLoadWorktreeRuns: 'tunnel',
-    // One run's log tail for browser controllers, the read Portal's log
-    // request runs (CAN-5985).
     scriptReadRunLog: 'tunnel',
     scriptOutput: 'tunnel',
     scriptComplete: 'tunnel',
@@ -459,8 +371,6 @@ export const IPC_REMOTE_DISPOSITIONS: RemoteDispositions<typeof IPC_CHANNELS> =
     hookStarted: 'tunnel',
     hookStop: 'tunnel',
     hookLoadWorktreeRuns: 'tunnel',
-    // Pause or resume hooks on the latest worktree row, as Portal's
-    // hook pause applies it (CAN-5985).
     hookChangePause: 'tunnel',
     hookOutput: 'tunnel',
     hookComplete: 'tunnel',
@@ -484,15 +394,7 @@ export const IPC_REMOTE_DISPOSITIONS: RemoteDispositions<typeof IPC_CHANNELS> =
     chatReadImageBlock: 'tunnel',
     chatCancelToolOutput: 'tunnel',
     chatReadVisual: 'tunnel',
-    // A paired phone's attachment pictures (PM 262): a compatibility
-    // projection over `core.chat.attachmentPreview.read`, served only for a
-    // file the named message lists. The local renderer never calls it.
     chatReadAttachmentPreview: 'tunnel',
-    // Delegate transcript reads that exist for controllers (CAN-7432): a
-    // compatibility projection over `core.chat.transcript.page`,
-    // `core.chat.content.read` and `core.chat.transcript.blocks.page`,
-    // narrowed to delegation targets. The local renderer reads through
-    // `canopy-core:relay` and never calls them.
     chatReadDelegationPage: 'tunnel',
     chatReadDelegationContent: 'tunnel',
     chatReadDelegationBlocks: 'tunnel',
@@ -510,7 +412,6 @@ export const IPC_REMOTE_DISPOSITIONS: RemoteDispositions<typeof IPC_CHANNELS> =
     chatTransientRetryCancel: 'tunnel',
     chatTransientRetryGetSnapshot: 'tunnel',
     chatEvent: 'tunnel',
-    // B renderer executes it; forwarding would apply twice
     chatWindowCommand: 'blocked',
     chatLoadTabs: 'tunnel',
     chatFlushScope: 'tunnel',
@@ -557,19 +458,12 @@ export const IPC_REMOTE_DISPOSITIONS: RemoteDispositions<typeof IPC_CHANNELS> =
     mcpAnswerUser: 'tunnel',
     mcpDismissUser: 'tunnel',
     mcpExpireAskUser: 'tunnel',
-    // Values go only from the local window to this computer's store. A
-    // paired browser or phone answers with the `secret-request.settle`
-    // session method instead (U7), never through a tunneled channel.
     secretRequestSubmit: 'blocked',
     secretRequestDecline: 'blocked',
-    // Only the local window lists, revokes or restarts: the Secrets chip on
-    // paired devices is a follow-up.
     agentSecretsList: 'blocked',
     agentSecretsRevoke: 'blocked',
     agentSecretsRestart: 'blocked',
     agentSecretsChanged: 'blocked',
-    // A pasted value goes only from the local window to this computer's
-    // store.
     agentSecretsStorePasted: 'blocked',
     approvalRequest: 'tunnel',
     approvalCancelled: 'tunnel',
@@ -585,8 +479,6 @@ export const IPC_REMOTE_DISPOSITIONS: RemoteDispositions<typeof IPC_CHANNELS> =
     approvalRuleRemove: 'tunnel',
     approvalRuleAdd: 'tunnel',
     planExitRequest: 'tunnel',
-    planExitApprove: 'tunnel',
-    planExitDeny: 'tunnel',
     planModeToggle: 'tunnel',
     chatCodexFastModeToggle: 'tunnel',
     thinkingLevelToggle: 'tunnel',
@@ -631,7 +523,6 @@ export const IPC_REMOTE_DISPOSITIONS: RemoteDispositions<typeof IPC_CHANNELS> =
     standaloneChatReadArchive: 'tunnel',
     standaloneChatResumeArchive: 'tunnel',
     standaloneChatMetaUpdated: 'tunnel',
-    // Agent Ledger: the controlled computer's entries.
     ledgerSearchEntries: 'tunnel',
     ledgerGetEntry: 'tunnel',
     ledgerAddEntry: 'tunnel',
@@ -642,16 +533,12 @@ export const IPC_REMOTE_DISPOSITIONS: RemoteDispositions<typeof IPC_CHANNELS> =
     ledgerFeedGetEntry: 'tunnel',
     ledgerFeedWork: 'tunnel',
     workEntriesList: 'tunnel',
-    // A cowork project's archived and deleted Work Entries, read only: the
-    // overview Portal's archived list served (CAN-5986).
     workEntriesListArchived: 'tunnel',
     workEntriesCreate: 'tunnel',
     workEntriesUpdate: 'tunnel',
     workEntriesReorder: 'tunnel',
     workEntriesDelete: 'tunnel',
     workEntriesResolveChat: 'tunnel',
-    // Agent-armed auto-delete is not in the remote-control contract yet; a
-    // controlling window shows no armed badges until these are tunneled.
     workEntryAutoDeleteList: 'blocked',
     workEntryAutoDeleteDisarm: 'blocked',
     workEntryAutoDeleteResolveBranch: 'blocked',
@@ -660,24 +547,15 @@ export const IPC_REMOTE_DISPOSITIONS: RemoteDispositions<typeof IPC_CHANNELS> =
     settingsProviderCarryover: 'tunnel',
     settingsCodexAuthStatus: 'tunnel',
     settingsGitHubCliStatus: 'tunnel',
-    // the star is a personal action of the person at the keyboard: it runs
-    // with the controlling computer's gh account, never the controlled one's
     settingsStarSourceRepository: 'local',
     settingsGitHubPermissions: 'tunnel',
-    // returns raw secret/API key to caller
     settingsLoadGitHubPat: 'blocked',
     settingsSaveGitHubPat: 'tunnel',
     settingsRefreshGitHubCredentials: 'tunnel',
-    // returns raw secret/API key to caller
     settingsLoadLinearToken: 'blocked',
     settingsSaveLinearToken: 'tunnel',
     settingsValidateLinearToken: 'tunnel',
-    // returns raw secret/API key to caller
     modelGatewayLoadCredential: 'blocked',
-    // The device AI gateway's config belongs to this computer: a controller
-    // never reads or edits it. Key save and validate below tunnel as for any
-    // gateway the host routes, so a paired controller can set the key for the
-    // host's active Personal gateway, device or account, but never read it.
     localModelGatewayRead: 'blocked',
     localModelGatewayUpdate: 'blocked',
     localModelGatewayConnect: 'blocked',
@@ -685,8 +563,6 @@ export const IPC_REMOTE_DISPOSITIONS: RemoteDispositions<typeof IPC_CHANNELS> =
     localModelGatewayMigrationConflict: 'blocked',
     localModelGatewayMigrationChoiceRead: 'blocked',
     localModelGatewayMigrationChoose: 'blocked',
-    // "Use on this computer" is the host's own choice (CAN-7644); a controller
-    // has no device row for it, so it never reads or changes it.
     modelGatewayDeviceUseRead: 'blocked',
     modelGatewayDeviceUseSet: 'blocked',
     modelGatewayDeviceUseChanged: 'blocked',
@@ -695,10 +571,8 @@ export const IPC_REMOTE_DISPOSITIONS: RemoteDispositions<typeof IPC_CHANNELS> =
     modelGatewayCredentialChanged: 'tunnel',
     settingsLoadCanopyCloudAccount: 'tunnel',
     canopyCloudAccountChanged: 'local',
-    // Local invalidation cannot accompany an account read tunneled to another host.
     settingsCanopyCloudSessionStatusChanged: 'blocked',
     settingsGetCanopyCloudBaseUrl: 'tunnel',
-    // opens authenticated URL in system browser on A
     settingsOpenAuthenticatedCloudPage: 'local',
     settingsLoadCanopyCloudAiCredits: 'tunnel',
     settingsLoadCanopyCloudEntitlements: 'tunnel',
@@ -711,29 +585,26 @@ export const IPC_REMOTE_DISPOSITIONS: RemoteDispositions<typeof IPC_CHANNELS> =
     settingsSaveArtifactShareEmailPreference: 'tunnel',
     canopyCloudMobileActivationLoad: 'tunnel',
     settingsLoadNativeAiCreditsAvailability: 'tunnel',
-    // returns raw secret/API key to caller
     settingsLoadCanopyCloudApiKey: 'blocked',
-    // Re-checks this computer's credential store; never another host's.
     secureStorageRecheck: 'local',
     settingsSaveCanopyCloudApiKey: 'tunnel',
-    // would sever B's cloud identity, breaking the remote session
     settingsClearCanopyCloudApiKey: 'blocked',
-    // OAuth browser/callback happens on B's machine
     settingsStartCanopyCloudOAuthLogin: 'blocked',
-    // OAuth browser/callback happens on B's machine
     settingsCancelCanopyCloudOAuthLogin: 'blocked',
-    // B's sign-in methods; only B's own account screen asks
     settingsCanopyCloudSignInMethods: 'blocked',
-    // signs B in to another account, or carries B's password or second factor
     settingsCanopyCloudSignInStep: 'blocked',
-    // would sever B's cloud identity, breaking the remote session
     settingsDisconnectCanopyCloudAccount: 'blocked',
-    // would sever B's cloud identity, breaking the remote session
     settingsResetUnreadableCanopyCloudAccount: 'blocked',
     settingsStartCanopyGuestSession: 'tunnel',
     settingsValidateCanopyCloudApiKey: 'tunnel',
     settingsRefreshCanopyCloudEnforcedSettings: 'tunnel',
     settingsSearchLinearIssues: 'tunnel',
+    issueTrackerSearchIssues: 'tunnel',
+    issueTrackerListConnections: 'tunnel',
+    issueTrackerConnectSite: 'tunnel',
+    issueTrackerDisconnectSite: 'tunnel',
+    referencePreviewIssue: 'tunnel',
+    referencePreviewIssueKeys: 'tunnel',
     referencePreviewLinearScope: 'tunnel',
     referencePreviewLinearIssue: 'tunnel',
     referencePreviewLinearTeams: 'tunnel',
@@ -743,6 +614,7 @@ export const IPC_REMOTE_DISPOSITIONS: RemoteDispositions<typeof IPC_CHANNELS> =
     feedbackDiagnosticsRelease: 'tunnel',
     feedbackReportSubmit: 'tunnel',
     feedbackDiagnosticsCapabilities: 'tunnel',
+    feedbackCrashReportAvailability: 'blocked',
     feedbackPrepare: 'tunnel',
     feedbackSubmit: 'tunnel',
     turnFeedbackRate: 'tunnel',
@@ -751,41 +623,24 @@ export const IPC_REMOTE_DISPOSITIONS: RemoteDispositions<typeof IPC_CHANNELS> =
     turnFeedbackList: 'tunnel',
     orgMemoryFeedbackSubmit: 'tunnel',
     orgMemoryFeedbackGet: 'tunnel',
-    // installs/inspects app CLI on PATH of user's own machine
     cliGetStatus: 'local',
-    // installs/inspects app CLI on PATH of user's own machine
     cliInstallToPath: 'local',
-    // installs/inspects app CLI on PATH of user's own machine
     cliUninstallFromPath: 'local',
-    // app updater/version of machine in use
     updateCheck: 'local',
-    // app updater/version of machine in use
     updateCheckVersion: 'local',
-    // app updater/version of machine in use
     updateListVersions: 'local',
-    // app updater/version of machine in use
     updateDownload: 'local',
-    // app updater/version of machine in use
     updateInstall: 'local',
-    // app updater/version of machine in use
     updateSchedule: 'local',
-    // app updater/version of machine in use
     updateCancelScheduled: 'local',
-    // Software Updater opens on the computer in use, never the remote host.
     updateOpenSystemUpdater: 'local',
     updateGetLinuxPackageStatus: 'local',
-    // app updater/version of machine in use
     updateReportBusy: 'local',
-    // app updater/version of machine in use
     updateGetVersion: 'local',
-    // app updater/version of machine in use
     updateGetDependencyVersions: 'local',
-    // app updater/version of machine in use
     updateGetState: 'local',
-    // app updater/version of machine in use
     updateEvent: 'local',
     telemetrySyncGetStatus: 'tunnel',
-    // The sync being retried is the controlled computer's, like its status.
     telemetrySyncSyncNow: 'tunnel',
     telemetrySyncRecordActivity: 'tunnel',
     telemetrySyncStatusEvent: 'tunnel',
@@ -797,25 +652,15 @@ export const IPC_REMOTE_DISPOSITIONS: RemoteDispositions<typeof IPC_CHANNELS> =
     observabilityLoadUsageMetricsView: 'tunnel',
     observabilityLoadUsageTabSummary: 'tunnel',
     observabilityRefreshUsage: 'tunnel',
-    // renderer PostHog/diagnostics identity of this window
     observabilityRecordDesktopInstrumentationInitFailure: 'local',
-    // A remote window's renderer diagnostics stay on the controlling computer.
     observabilityRecordRendererSummary: 'local',
-    // renderer PostHog/diagnostics identity of this window
     observabilityGetPostHogAnonymousId: 'local',
-    // renderer PostHog/diagnostics identity of this window
     observabilityGetPostHogEmailDomain: 'local',
-    // renderer PostHog/diagnostics identity of this window
     observabilityPostHogEmailDomainUpdate: 'local',
-    // renderer PostHog/diagnostics identity of this window
     observabilityGetPostHogSession: 'local',
-    // renderer PostHog/diagnostics identity of this window
     observabilityReportPostHogSessionRotation: 'local',
-    // renderer PostHog/diagnostics identity of this window
     observabilityPostHogSessionUpdate: 'local',
-    // this computer's effective usage-data policy for its own telemetry
     observabilityGetUsageDataPolicy: 'local',
-    // this computer's effective usage-data policy for its own telemetry
     observabilityUsageDataPolicyChanged: 'local',
     observabilityEvent: 'tunnel',
     githubCreatePr: 'tunnel',
@@ -861,29 +706,21 @@ export const IPC_REMOTE_DISPOSITIONS: RemoteDispositions<typeof IPC_CHANNELS> =
     githubSplitLockState: 'tunnel',
     githubGetMergeQueue: 'tunnel',
     githubGetPrState: 'tunnel',
-    // lists B's apps for open-in, which is blocked
     worktreeDetectApps: 'blocked',
-    // lists B's apps for open-in, which is blocked
     worktreeRefreshDetectedApps: 'blocked',
-    // opens path in external app on B's screen
     worktreeOpenIn: 'blocked',
     worktreeGetPath: 'tunnel',
     worktreeListRepoEntries: 'tunnel',
-    // opens path in external app on B's screen
     fileShowInFinder: 'blocked',
-    // opens path in external app on B's screen; the controller copies the
-    // file with `file.read` and opens it itself (RemoteControlService)
     fileOpenExternal: 'blocked',
+    chatLinkOpenInDefaultApp: 'blocked',
     fileReadPreview: 'tunnel',
     fileReadContent: 'tunnel',
     fileReadDocumentBytes: 'tunnel',
-    // A paired phone's file downloads, one byte range at a time over
-    // `worker.filesystem.documentBytes.read`. The local renderer never calls it.
     fileReadRange: 'tunnel',
     fileSaveContent: 'tunnel',
     modelRegistryGet: 'tunnel',
     providerUsageLimitsGet: 'tunnel',
-    // The curated quota projection and its refresh (CAN-7433).
     providerUsageLoad: 'tunnel',
     providerUsageRefresh: 'tunnel',
     modelRegistryUpdated: 'tunnel',
@@ -912,7 +749,6 @@ export const IPC_REMOTE_DISPOSITIONS: RemoteDispositions<typeof IPC_CHANNELS> =
     agentsPublicSharePublish: 'tunnel',
     agentsPublicShareRevoke: 'tunnel',
     agentsChanged: 'tunnel',
-    // Cost views read the controlled computer's chats and pipeline runs.
     costGetScope: 'tunnel',
     costGetChat: 'tunnel',
     costGetPipelineRun: 'tunnel',
@@ -923,6 +759,8 @@ export const IPC_REMOTE_DISPOSITIONS: RemoteDispositions<typeof IPC_CHANNELS> =
     resourceMonitorGetSnapshot: 'tunnel',
     resourceMonitorSnapshot: 'tunnel',
     memoryDiagnosticsGetStatus: 'blocked',
+    crashReportsPending: 'blocked',
+    crashReportsDecide: 'blocked',
     memoryDiagnosticsCreateReport: 'blocked',
     memoryDiagnosticsRevealReport: 'blocked',
     wakeLockGetState: 'tunnel',
@@ -945,68 +783,35 @@ export const IPC_REMOTE_DISPOSITIONS: RemoteDispositions<typeof IPC_CHANNELS> =
     gitExecutableInstallWinget: 'tunnel',
     gitExecutableInstallXcode: 'tunnel',
     gitExecutableInstallProgress: 'tunnel',
-    // OS notification display/permission on this machine
     osNotificationShow: 'local',
-    // OS notification display/permission on this machine
     osNotificationOptIn: 'local',
-    // OS notification display/permission on this machine
     osNotificationOpenSystemSettings: 'local',
-    // OS notification display/permission on this machine
     osNotificationClicked: 'local',
-    // OS notification display/permission on this machine
     osNotificationClosed: 'local',
-    // Closes banners this machine showed (CAN-8306)
     osNotificationClose: 'local',
-    // OS notification click navigation push to main window
     activationCampaignNavigate: 'local',
-    // voice dictation/microphone on this machine
     voiceIsSupported: 'local',
-    // voice dictation/microphone on this machine
     voiceResetSupport: 'local',
-    // voice dictation/microphone on this machine
     voiceGetMicrophoneAccess: 'local',
-    // voice dictation/microphone on this machine
     voiceRequestSystemAccess: 'local',
-    // voice dictation/microphone on this machine
     voiceStart: 'local',
-    // voice dictation/microphone on this machine
     voicePushAudio: 'local',
-    // voice dictation/microphone on this machine
     voiceStop: 'local',
-    // voice dictation/microphone on this machine
     voiceCancel: 'local',
-    // voice dictation/microphone on this machine
     voiceEvent: 'local',
-    // voice dictation/microphone on this machine
     voiceOpenSettings: 'local',
-    // speech model download and removal on this machine
     voiceSpeechModelStatus: 'local',
-    // speech model download and removal on this machine
     voiceSpeechModelInstall: 'local',
-    // speech model download and removal on this machine
     voiceSpeechModelCancel: 'local',
-    // speech model download and removal on this machine
     voiceSpeechModelRemove: 'local',
-    // the voices' download and removal on this machine
     voiceModel: 'local',
-    // read aloud plays on this machine's speakers
     voiceReadAloud: 'local',
-    // read aloud plays on this machine's speakers
     voiceReadAloudEvent: 'local',
-    // whether this machine's speech can use the paid cloud voice (its Voice
-    // tab; remote calls hear it through the call's audio)
-    // A paired phone's voice call (mobile controllers only): signaling in,
-    // that call's events out. controllerInvokeDecision refuses other kinds
-    // and main refuses this computer's own windows.
     voiceCallSignal: 'tunnel',
     voiceCallEvent: 'tunnel',
-    // Desktop voice mode uses this computer's own microphone and speakers.
     voiceCallLocal: 'local',
-    // Desktop voice mode uses this computer's own microphone and speakers.
     voiceCallLocalEvent: 'local',
-    // Desktop voice mode uses this computer's own microphone and speakers.
     voiceCallLocalMedia: 'local',
-    // Desktop voice mode uses this computer's own microphone and speakers.
     voiceCallLocalMediaEvent: 'local',
     terminalSpawn: 'tunnel',
     terminalRestore: 'tunnel',
@@ -1018,8 +823,6 @@ export const IPC_REMOTE_DISPOSITIONS: RemoteDispositions<typeof IPC_CHANNELS> =
     terminalSaveWorktreeState: 'tunnel',
     terminalList: 'tunnel',
     terminalListProfiles: 'tunnel',
-    // A task's own shells; a one-window controller reaches them only under
-    // `terminal` (CAN-7779).
     terminalTaskSpawn: 'tunnel',
     terminalTaskWrite: 'tunnel',
     terminalTaskResize: 'tunnel',
@@ -1028,19 +831,14 @@ export const IPC_REMOTE_DISPOSITIONS: RemoteDispositions<typeof IPC_CHANNELS> =
     terminalTaskReadOutput: 'tunnel',
     terminalGetSettings: 'tunnel',
     terminalUpdateSettings: 'tunnel',
-    // daemon window admission for this machine's own windows (CAN-8068)
     terminalWindowConnect: 'local',
-    // daemon window admission for this machine's own windows (CAN-8068)
     terminalWindowRoute: 'local',
-    // daemon window admission for this machine's own windows (CAN-8070)
     terminalWindowRelease: 'local',
-    // byte-free output position for this machine's own admitted windows (CAN-8070)
     terminalOutputProgress: 'local',
     panelLayoutLoad: 'tunnel',
     panelLayoutSave: 'tunnel',
     panelLayoutDelete: 'tunnel',
     panelLayoutLoadMode: 'tunnel',
-    panelLayoutInitializeMode: 'tunnel',
     panelLayoutSaveMode: 'tunnel',
     panelLayoutSaveDefault: 'tunnel',
     panelLayoutLoadDefault: 'tunnel',
@@ -1071,10 +869,6 @@ export const IPC_REMOTE_DISPOSITIONS: RemoteDispositions<typeof IPC_CHANNELS> =
     claudeTerminalScheduledPrompt: 'tunnel',
     claudeTerminalSyncCompleted: 'tunnel',
     claudeTerminalError: 'tunnel',
-    // Each sign-in attempt belongs to the window that started it
-    // (ipc/codex-login.ts). A remote window may start only the device-code
-    // method, then show the code and open the page on its own computer.
-    // Opening the controlled computer's browser stays blocked.
     codexLoginStart: 'tunnel',
     codexLoginCancel: 'tunnel',
     codexLoginRetryVerification: 'tunnel',
@@ -1086,222 +880,113 @@ export const IPC_REMOTE_DISPOSITIONS: RemoteDispositions<typeof IPC_CHANNELS> =
     authTerminalStop: 'tunnel',
     authTerminalOutput: 'tunnel',
     authTerminalExit: 'tunnel',
-    // in-app browser native view not available remotely
     browserProfiles: 'blocked',
-    // in-app browser native view not available remotely
     browserSwitchProfile: 'blocked',
-    // in-app browser native view not available remotely
     browserCreate: 'blocked',
-    // a paired computer's preview tab in this computer's dock (CAN-8744);
-    // main allows only that computer's preview tabs (ipc/browser.ts)
     browserDestroy: 'local',
-    // a paired computer's preview tab in this computer's dock (CAN-8744);
-    // main allows only that computer's preview tabs (ipc/browser.ts)
     browserDisposeLiveView: 'local',
-    // in-app browser native view not available remotely
     browserLoadWorktreeState: 'blocked',
-    // in-app browser native view not available remotely
     browserSaveWorktreeState: 'blocked',
-    // a paired computer's preview tab in this computer's dock (CAN-8744);
-    // main allows only that computer's preview tabs (ipc/browser.ts)
     browserSetActive: 'local',
-    // a paired computer's preview tab in this computer's dock (CAN-8744);
-    // main allows only that computer's preview tabs (ipc/browser.ts)
     browserSetBounds: 'local',
-    // a paired computer's preview tab in this computer's dock (CAN-8744);
-    // main allows only that computer's preview tabs (ipc/browser.ts)
     browserSetVisible: 'local',
-    // native overlay layer views are local window presentation
     overlayLayerSetBounds: 'blocked',
-    // native overlay layer views are local window presentation
     overlayLayerFocus: 'blocked',
-    // a paired computer's preview tab in this computer's dock (CAN-8744);
-    // main allows only that computer's preview tabs (ipc/browser.ts)
     browserNavigate: 'local',
-    // a paired computer's preview tab in this computer's dock (CAN-8744);
-    // main allows only that computer's preview tabs (ipc/browser.ts)
     browserBack: 'local',
-    // a paired computer's preview tab in this computer's dock (CAN-8744);
-    // main allows only that computer's preview tabs (ipc/browser.ts)
     browserForward: 'local',
-    // a paired computer's preview tab in this computer's dock (CAN-8744);
-    // main allows only that computer's preview tabs (ipc/browser.ts)
     browserReload: 'local',
-    // a paired computer's preview tab in this computer's dock (CAN-8744);
-    // main allows only that computer's preview tabs (ipc/browser.ts)
     browserStop: 'local',
-    // a paired computer's preview tab in this computer's dock (CAN-8744);
-    // main allows only that computer's preview tabs (ipc/browser.ts)
     browserSetTheme: 'local',
-    // in-app browser native view not available remotely
     browserSetPickMode: 'blocked',
-    // in-app browser native view not available remotely
     browserOpenLink: 'blocked',
-    // in-app browser native view not available remotely
     browserReportLinkBrowserTarget: 'blocked',
-    // in-app browser native view not available remotely
     browserResolveOpenLinkRequest: 'blocked',
-    // in-app browser native view not available remotely
     browserGetDefaultRegistrationStatus: 'blocked',
-    // in-app browser native view not available remotely
     browserDefaultRegistrationStatusChanged: 'blocked',
-    // in-app browser native view not available remotely
     browserOpenExternal: 'blocked',
-    // in-app browser native view not available remotely
     browserGetConsole: 'blocked',
-    // in-app browser native view not available remotely
     browserGetNetwork: 'blocked',
-    // a paired computer's preview tab in this computer's dock (CAN-8744);
-    // main allows only that computer's preview tabs (ipc/browser.ts)
     browserScreenshot: 'local',
-    // in-app browser native view not available remotely
     browserInputSnapshot: 'blocked',
-    // in-app browser native view not available remotely
     browserInspect: 'blocked',
-    // a paired computer's preview tab in this computer's dock (CAN-8744);
-    // main allows only that computer's preview tabs (ipc/browser.ts)
     browserGetDialog: 'local',
-    // a paired computer's preview tab in this computer's dock (CAN-8744);
-    // main allows only that computer's preview tabs (ipc/browser.ts)
     browserHandleDialog: 'local',
-    // in-app browser native view not available remotely
     browserAutomation: 'blocked',
-    // in-app browser native view not available remotely
     browserStartRecording: 'blocked',
-    // in-app browser native view not available remotely
     browserStopRecording: 'blocked',
-    // a paired computer's preview tab in this computer's dock (CAN-8744);
-    // main allows only that computer's preview tabs (ipc/browser.ts)
     browserFindInPage: 'local',
-    // a paired computer's preview tab in this computer's dock (CAN-8744);
-    // main allows only that computer's preview tabs (ipc/browser.ts)
     browserStopFindInPage: 'local',
-    // in-app browser native view not available remotely
     browserClearRecording: 'blocked',
-    // in-app browser native view not available remotely
     browserGetRecording: 'blocked',
-    // in-app browser native view not available remotely
     browserListTransfers: 'blocked',
-    // in-app browser native view not available remotely
     browserTransferCommand: 'blocked',
-    // in-app browser native view not available remotely
     browserSaveDownload: 'blocked',
-    // a paired computer's preview tab in this computer's dock (CAN-8744);
-    // main allows only that computer's preview tabs (ipc/browser.ts)
     browserAnswerFileChooser: 'local',
-    // a paired computer's preview tab in this computer's dock (CAN-8744);
-    // main allows only that computer's preview tabs (ipc/browser.ts)
     browserGetFileChooser: 'local',
-    // in-app browser native view not available remotely
     browserSavePdf: 'blocked',
-    // a paired computer's preview tab in this computer's dock (CAN-8744);
-    // main allows only that computer's preview tabs (ipc/browser.ts)
     browserGetPrintRequest: 'local',
-    // a paired computer's preview tab in this computer's dock (CAN-8744);
-    // main allows only that computer's preview tabs (ipc/browser.ts)
     browserAnswerPrintRequest: 'local',
-    // a paired computer's preview tab in this computer's dock (CAN-8744);
-    // main allows only that computer's preview tabs (ipc/browser.ts)
     browserGetAuthRequest: 'local',
-    // a paired computer's preview tab in this computer's dock (CAN-8744);
-    // main allows only that computer's preview tabs (ipc/browser.ts)
     browserAnswerAuthRequest: 'local',
-    // a paired computer's certificate prompt in this computer's dock
-    // (CAN-8745); main takes it only from that computer's main window
     browserAnswerCertificateRequest: 'local',
-    // a paired computer's preview tab in this computer's dock (CAN-8744);
-    // main allows only that computer's preview tabs (ipc/browser.ts)
     browserEvent: 'local',
-    // The organization layer a remote-controlled renderer's pickers show (CAN-6237).
     organizationCapabilitiesGetLayer: 'tunnel',
     organizationCapabilitiesLayerChanged: 'tunnel',
     recommendedConnectorsList: 'local',
     recommendedConnectorsDismiss: 'local',
-    // The organization's suggested Bots that aren't added on this computer
-    // (CAN-9817), for web Remote Control's Bots list (CAN-9877). A browser
-    // gets ids and names and an empty cue; every other controller is refused
-    // both (`controller-profile.ts`).
     organizationSuggestedBotsList: 'tunnel',
     organizationSuggestedBotsChanged: 'tunnel',
-    // Use here writes this computer's project defaults for the signed-in
-    // account's Needs you (CAN-8460); a paired browser's Use here is 04c.
     recommendedConnectorsUseHere: 'local',
-    // CAN-8133: answering a Bot proposal acts as this computer's person, so
-    // only this computer's own windows reach it; main refuses bridges too.
     botProposalGet: 'blocked',
     botProposalAnswer: 'blocked',
-    // CAN-10156: an Override is the person's own click on this computer.
     botDecisionOverride: 'blocked',
-    // CAN-10159: answering an approval acts as this computer's person, and
-    // the rows hold the Bot's stored calls.
     botApprovalsList: 'blocked',
     botApprovalsAnswer: 'blocked',
     botApprovalsChanged: 'blocked',
-    // CAN-7400: the visible Bots, read as the controller's own principal
-    // with only the Bots read grant.
+    botRulesList: 'blocked',
+    botRulesRemove: 'blocked',
+    botRulesChanged: 'blocked',
+    botWorkList: 'blocked',
+    botWorkApply: 'blocked',
+    botWorkOpenPanel: 'blocked',
+    botWorkPanelOpen: 'local',
+    botDecisionsList: 'tunnel',
+    botDecisionsAnswer: 'tunnel',
+    botDecisionsReadArtifact: 'tunnel',
+    botSignInsList: 'blocked',
+    botSignInsResolve: 'blocked',
+    botSignInNeeded: 'local',
     botsList: 'tunnel',
-    // CAN-8299: Archive, Unarchive and the running archive of a custom Bot,
-    // as the controller's own principal with only the Bots archive grant.
     botsArchive: 'tunnel',
     botsArchiveProgress: 'tunnel',
     botsUnarchive: 'tunnel',
-    // CAN-10466: a custom Bot's triggers for web Remote Control's read-only
-    // Bot settings: stored events and label, and only whether the webhook
-    // has a URL. Browsers only (`controller-profile.ts`); main serves only
-    // the bridge.
     botsTriggersRead: 'tunnel',
-    // CAN-10512: a custom Bot's schedules for web Remote Control's read-only
-    // Bot settings: names, when they run, status and last result, never a
-    // prompt, run message or inputs. Browsers only (`controller-profile.ts`);
-    // main serves only the bridge.
     botsSchedulesRead: 'tunnel',
-    // CAN-9847: the controlled computer's agents' Slack interest terms are
-    // that computer's, as is the block list a removal writes.
+    botWorkRead: 'tunnel',
+    botModeRead: 'tunnel',
+    botSignInsRead: 'tunnel',
+    botSignInsAnswer: 'tunnel',
     slackInterestListTerms: 'tunnel',
     slackInterestRemoveTerm: 'tunnel',
-    // CAN-8304: re-reads this computer's own Bot list after a registry commit.
-    // CAN-10020: a phone reads the Orchestrator's name and avatar again from
-    // `bots:list` on it, and the host also sends it to a phone when a Bot
-    // picture's upload finishes or the sign-in changes. A payloadless cue,
-    // for phones only (`controller-profile.ts`).
     botsChanged: 'tunnel',
-    // CAN-7405: the New Bot dialog creates a Bot as this computer's person,
-    // so only this computer's own windows reach it; main refuses bridges too.
-    // A browser create route is a separate decision (parity registry).
     botsCreate: 'blocked',
-    // CAN-9555: migrating a legacy Orchestrator task creates a Bot and
-    // archives the task as this computer's person, as `botsCreate` does.
     botsMigrateLegacyTask: 'blocked',
     botsLegacyTaskMigrationState: 'blocked',
     botsLegacyTaskMigrations: 'blocked',
-    // CAN-7405: Bot settings edit, delete and read a custom Bot as this
-    // computer's person, so only this computer's own windows reach them; main
-    // refuses bridges too. The web shows Bot settings read-only.
     botsEdit: 'blocked',
     botsDelete: 'blocked',
     botsSettingsLoad: 'blocked',
     botsSettingsSave: 'blocked',
-    // CAN-10506: the Gmail poller's status and check now are this computer's
-    // own; a check now runs a paid poll. The web reads the status, never
-    // checks, through `botsTriggersRead`.
     botsGmailStatusRead: 'blocked',
     botsGmailStatusCheck: 'blocked',
-    // CAN-9946: an avatar is generated on this computer's helper model for
-    // its own Bot settings and New Bot; the web edits no Bot identity.
     botsGenerateAvatar: 'blocked',
     botsGenerateAvatarCancel: 'blocked',
-    // CAN-9525: sharing a Bot publishes it as this computer's person, so only
-    // this computer's own windows reach it; main refuses bridges too.
     botsShareGetState: 'blocked',
     botsSharePublish: 'blocked',
     botsShareStop: 'blocked',
-    // CAN-10030: fixing sends Bot instruction lines to this computer's
-    // helper model; only this computer's own windows reach it.
     botsShareFixLines: 'blocked',
-    // CAN-10625: describing a typed job sends it to this computer's helper
-    // model; only this computer's own windows reach it.
     botsSuggestJob: 'blocked',
-    // CAN-9527: adding a shared Bot writes a Bot and installs plugins.
     botsShareInspectImport: 'blocked',
     botsShareImport: 'blocked',
     experimentsGetSnapshot: 'tunnel',
@@ -1336,22 +1021,13 @@ export const IPC_REMOTE_DISPOSITIONS: RemoteDispositions<typeof IPC_CHANNELS> =
     orgProjectsSetupCancel: 'tunnel',
     orgProjectsSetupProgress: 'tunnel',
     orgProjectsMoveWorkspace: 'tunnel',
-    // Linking a workspace to its cloud project (CAN-5190) stays on the
-    // computer whose checkout it is, until a controlled link is designed.
     cloudProjectsFindLink: 'blocked',
     cloudProjectsLink: 'blocked',
-    // Setting a cloud project up clones onto this computer with its own Git
-    // credentials (CAN-5192); a remote controller cannot start it.
     cloudProjectsSetupCatalog: 'blocked',
     cloudProjectsSetupOptions: 'blocked',
     cloudProjectsStartSetup: 'blocked',
     cloudProjectsSetupProgress: 'blocked',
-    // A cloud session remint is the local person's action (CAN-4185).
     cloudChatsReconnect: 'blocked',
-    // Shared artifacts publish this computer's files and visuals under its
-    // own account (CAN-8018); a window showing another computer never does.
-    // Live share (CAN-10120) is its own session over the relay, admitted by
-    // grant; a window showing another computer never shares or views here.
     liveShareOwner: 'blocked',
     liveShareViewer: 'blocked',
     liveShareEvent: 'blocked',
@@ -1366,20 +1042,19 @@ export const IPC_REMOTE_DISPOSITIONS: RemoteDispositions<typeof IPC_CHANNELS> =
     sharedArtifactsReadPoster: 'blocked',
     sharedArtifactsUpdateAudience: 'blocked',
     sharedArtifactsSetPublic: 'blocked',
+    sharedArtifactsRename: 'blocked',
     sharedArtifactsUnshare: 'blocked',
     sharedArtifactsTakedown: 'blocked',
+    sharedArtifactsLiveShare: 'blocked',
+    sharedArtifactsLiveServed: 'blocked',
+    sharedArtifactsPeople: 'blocked',
     cloudReachBackList: 'blocked',
     cloudReachBackActivity: 'blocked',
     cloudReachBackAllow: 'blocked',
     cloudReachBackDisallow: 'blocked',
-    // Bytes from the local person's own file pick (CAN-5972).
     cloudChatsUploadAttachment: 'blocked',
-    // A save dialog and a write on the local person's computer (CAN-6587).
     cloudChatsDownloadFile: 'blocked',
-    // Wakes, and bills, a cloud chat this window has open (CAN-6724).
     cloudChatsWakeFiles: 'blocked',
-    // Adds to a cloud project's shared files from the local person's own
-    // file pick (CAN-7008).
     cloudChatsUploadWorkspaceFile: 'blocked',
     cloudCopyAnalyze: 'blocked',
     orgProjectsOwnershipChanged: 'tunnel',
@@ -1389,8 +1064,6 @@ export const IPC_REMOTE_DISPOSITIONS: RemoteDispositions<typeof IPC_CHANNELS> =
     orgProjectsRefresh: 'tunnel',
     orgProjectsSetPreference: 'tunnel',
     orgProjectsChanged: 'tunnel',
-    // The controlled computer addresses each request to one window: its own,
-    // or the controller's window for a chat driven from there.
     appAdvisorToolRequest: 'tunnel',
     appAdvisorToolRequestCancelled: 'tunnel',
     appAdvisorToolResponse: 'tunnel',
@@ -1398,8 +1071,6 @@ export const IPC_REMOTE_DISPOSITIONS: RemoteDispositions<typeof IPC_CHANNELS> =
     appAdvisorStateChanged: 'tunnel',
     appAdvisorSettingsLoad: 'tunnel',
     appAdvisorSettingsSave: 'tunnel',
-    // The Orchestrator settings Portal's settings get and save serve
-    // (CAN-5985).
     appAdvisorSettingsView: 'tunnel',
     appAdvisorSettingsPatch: 'tunnel',
     appAdvisorSettingsChanged: 'tunnel',
@@ -1407,8 +1078,6 @@ export const IPC_REMOTE_DISPOSITIONS: RemoteDispositions<typeof IPC_CHANNELS> =
     appAdvisorSaveClaudeMd: 'tunnel',
     appAdvisorReportWindowUiState: 'tunnel',
     appAdvisorWindowUiStateChanged: 'tunnel',
-    // The controlled computer keeps an App Advisor window per controller and
-    // asks the controller to show it.
     appAdvisorWindowOpen: 'tunnel',
     appAdvisorWindowEnsure: 'tunnel',
     appAdvisorWindowClose: 'tunnel',
@@ -1418,12 +1087,8 @@ export const IPC_REMOTE_DISPOSITIONS: RemoteDispositions<typeof IPC_CHANNELS> =
     appAdvisorWindowRendererReady: 'tunnel',
     appAdvisorWindowCommand: 'tunnel',
     appAdvisorOpenAgentArtifact: 'tunnel',
-    // CAN-7371: a local Orchestrator window opens a draft in this
-    // computer's own main window.
     appAdvisorOpenWorkflowDraft: 'blocked',
     appAdvisorWorkflowDraftOpen: 'local',
-    // CAN-10626: a local Bot proposal card opens the New Bot setup in this
-    // computer's own main window.
     appAdvisorOpenNewBotSetup: 'blocked',
     appAdvisorNewBotSetupOpen: 'local',
     appAdvisorOpenTurnFile: 'tunnel',
@@ -1437,28 +1102,17 @@ export const IPC_REMOTE_DISPOSITIONS: RemoteDispositions<typeof IPC_CHANNELS> =
     appAdvisorWatcherReleaseFiring: 'tunnel',
     appAdvisorWatchersChanged: 'tunnel',
     appAdvisorWatcherMessageDelivery: 'tunnel',
-    // Main asks one renderer to edit its open pipeline; a controller's
-    // renderer would edit and save its own.
     pipelineEditorToolRequest: 'blocked',
     pipelineEditorToolResponse: 'blocked',
-    // A workflow chat scope is created in this computer's sealed registry for
-    // the owner selected here; a controller's editor resolves its own.
     pipelineEditorResolveWorkflowChatScope: 'blocked',
-    // Promoted draft reconciliation checks this computer's sealed registry and
-    // local workflow store for the owner selected here.
     pipelineEditorAcknowledgeWorkflowDraftReconciliation: 'blocked',
     automationsList: 'tunnel',
-    // A paired desktop controller already reads every schedule through
-    // `automationsList`; this narrower projection adds nothing it can't see.
-    // Browsers get it only by the hello feature and an exact-shape policy.
     automationsListArchiveImpact: 'tunnel',
     automationsListRuns: 'tunnel',
     automationsCreate: 'tunnel',
     automationsUpdate: 'tunnel',
     automationsDelete: 'tunnel',
     automationsRunNow: 'tunnel',
-    // A schedule moves to the cloud from this computer's own Trigger tab,
-    // which reads its projects and signed-in account (CAN-6917).
     automationsMoveSchedule: 'blocked',
     automationsCancelRun: 'tunnel',
     automationsGenerateCron: 'tunnel',
@@ -1483,15 +1137,12 @@ export const IPC_REMOTE_DISPOSITIONS: RemoteDispositions<typeof IPC_CHANNELS> =
     automationsSharedPipelinePinResolve: 'tunnel',
     automationsSharedPipelineReviewApprove: 'tunnel',
     externalProjectsDiscover: 'tunnel',
-    // Local consent authorizes ongoing rule reads, not remote filesystem access.
     repoRulesScan: 'blocked',
     repoRulesApply: 'blocked',
     repoRulesStatus: 'blocked',
     repoRulesCheck: 'blocked',
     repoRulesPreview: 'blocked',
     editorSetupPresence: 'blocked',
-    // Read-only menus and the picker catalog Portal's executor serves; the
-    // invocable resolve writes nothing (CAN-5985).
     editorListSlashCommands: 'tunnel',
     editorListInvocables: 'tunnel',
     editorResolveInvocable: 'tunnel',
@@ -1510,20 +1161,8 @@ export const IPC_REMOTE_DISPOSITIONS: RemoteDispositions<typeof IPC_CHANNELS> =
     workerExited: 'tunnel',
     environmentConfigLoad: 'tunnel',
     environmentConfigSave: 'tunnel',
-    codeGraphBuildStatusChanged: 'tunnel',
-    codeGraphGetWorktreeSummary: 'tunnel',
-    codeGraphBuildWorktree: 'tunnel',
-    codeGraphSchedulePerformanceBuild: 'tunnel',
-    codeGraphGetWorkspaceSummary: 'tunnel',
-    codeGraphBuildWorkspace: 'tunnel',
-    codeGraphGetGenerationQueue: 'tunnel',
-    codeGraphReorderGenerationQueue: 'tunnel',
-    codeGraphGenerationQueueChanged: 'tunnel',
     localMemoryRebuild: 'tunnel',
     localMemoryListSnapshots: 'tunnel',
-    // Memory sync is the account's consent and a computer's own cloud
-    // binding: it is turned on, merged and deleted on that computer, not
-    // from another one controlling it (CAN-5188).
     memorySyncGetState: 'blocked',
     memorySyncChanged: 'blocked',
     memorySyncUpdateSettings: 'blocked',
@@ -1537,10 +1176,7 @@ export const IPC_REMOTE_DISPOSITIONS: RemoteDispositions<typeof IPC_CHANNELS> =
     memorySyncSetProjectMemory: 'blocked',
     workspaceCheckAddFromFolder: 'tunnel',
     chatSetStateScopes: 'tunnel',
-    // A remote window's interest reaches the host that publishes to it.
     chatSetInterest: 'tunnel',
-    // This computer encodes the `chat:event` pushes it forwards to each
-    // window, so a window's reset request resets this computer's encoder.
     chatEventOutputReset: 'local',
     spaceNotificationsGetSnapshot: 'tunnel',
     spaceNotificationsRefresh: 'tunnel',
@@ -1553,15 +1189,13 @@ export const IPC_REMOTE_DISPOSITIONS: RemoteDispositions<typeof IPC_CHANNELS> =
     sidebarItemGroupsMoveItem: 'tunnel',
     sidebarItemGroupsMoveGroup: 'tunnel',
     sidebarItemGroupsChanged: 'tunnel',
-    // Remote-control plumbing and machine management run on the controller.
     remoteControlGetState: 'local',
     remoteControlStateChanged: 'local',
     remoteControlOpenMachine: 'local',
     remoteControlSetAllowIncoming: 'local',
+    remoteControlSetComputerName: 'local',
     remoteControlSetAllowRemoteUpdates: 'local',
-    // Consent to web preview is the host user's choice, like updates.
     remoteControlSetAllowWebPreview: 'local',
-    // Data sharing is the host user's choice: a controller never changes it.
     remoteControlSetInventorySyncEnabled: 'local',
     remoteControlStartPairing: 'local',
     remoteControlCancelPairing: 'local',
@@ -1576,54 +1210,28 @@ export const IPC_REMOTE_DISPOSITIONS: RemoteDispositions<typeof IPC_CHANNELS> =
     remoteControlPathPickerRequest: 'local',
     remoteControlPathPickerResolve: 'local',
     remoteControlListDirectory: 'tunnel',
-    // The main window's per-computer API (CAN-7761) reaches paired computers
-    // from this computer only. Never tunnelled, so a paired computer acting
-    // here can't use this computer to reach a third one; main also refuses
-    // bridge senders and windows showing another computer.
     remoteControlComputerHold: 'local',
     remoteControlComputerRelease: 'local',
     remoteControlComputerInvoke: 'local',
-    remoteControlComputerSend: 'local',
-    remoteControlComputerState: 'local',
     remoteControlComputerUpdate: 'local',
     remoteControlComputerProjectFacts: 'local',
     remoteControlComputerEvent: 'local',
-    // The pairing window is this computer's own opt-in surface.
     remoteControlOpenPairingWindow: 'local',
     remoteControlClosePairingWindow: 'local',
     remoteControlPairingEvent: 'local',
-    // An agent's request to show this computer's own Remote Control dialog.
     remoteControlDialogRequest: 'local',
-    // The controlled computer's stable install identifier; controllers
-    // (hosted MCP pairing) read it after authorization.
     remoteControlInstallId: 'tunnel',
-    // Connect Slack pairs and links this computer as the person sitting at
-    // it (CAN-7606); never reachable from a controller or hosted session.
     slackConnectThisComputer: 'local',
-    // Its channel-neutral setup, the same way: only the person at this
-    // computer sets it up for a channel, never a controller or an agent.
     messagingPrepareThisComputer: 'local',
-    // Served by the host session itself to a Slack session (CAN-7604), never
-    // through the bridge window; every other controller is refused it.
     appAdvisorSlackTurnStatus: 'tunnel',
-    // Its channel-neutral twin (CAN-9004), the same way, to any messaging
-    // channel's session.
     appAdvisorMessagingTurnStatus: 'tunnel',
-    // A Slack session's relevance check (CAN-9803), the same way: served by
-    // the host session itself, Slack sessions only.
     appAdvisorSlackRelevance: 'tunnel',
-    // The workflow webhook binding authority's calls, served by the host
-    // session itself to a `webhook-workflow` session only, never through the
-    // bridge window; every other controller is refused them.
     workflowWebhooksCatalog: 'tunnel',
     workflowWebhooksPublish: 'tunnel',
     workflowWebhooksDisable: 'tunnel',
     workflowWebhooksHealth: 'tunnel',
     workflowWebhooksStart: 'tunnel',
     workflowWebhooksStatus: 'tunnel',
-    // The cloud's Bot trigger events (CAN-10221), served by the host session
-    // itself to a `bot-triggers` session only, never through the bridge
-    // window; every other controller is refused it.
     botTriggersDeliver: 'tunnel',
   };
 
@@ -1636,19 +1244,13 @@ export const PIPELINE_REMOTE_DISPOSITIONS: RemoteDispositions<
   CURATED_IMPORT: 'tunnel',
   DISCOVER_PROJECT: 'tunnel',
   GET: 'tunnel',
-  // CAN-7409: only the desktop Workflow page shows a workflow's History; no
-  // controller shows it yet, so it stays off the remote-control contract.
   HISTORY: 'blocked',
   SAVE: 'tunnel',
-  // CAN-5782: no controller shows the Approve for schedules button yet, so
-  // the approval stays off the remote-control contract until one does.
   APPROVE_FOR_SCHEDULES: 'blocked',
+  APPROVE_BROWSER_STEPS: 'blocked',
   DELETE: 'tunnel',
   DUPLICATE: 'tunnel',
-  RESOLVE_ACTION: 'tunnel',
-  LIST_ACTIONS: 'tunnel',
   EXECUTE: 'tunnel',
-  // The controlled computer starts a cloud run, so its web core decides.
   CLOUD_RUNS_AVAILABILITY: 'tunnel',
   RESUME: 'tunnel',
   RESUME_AUTOMATION: 'tunnel',
@@ -1693,10 +1295,6 @@ export const PIPELINE_REMOTE_DISPOSITIONS: RemoteDispositions<
   PIPELINE_QUEUE_EVENT: 'tunnel',
   LIST_QUEUED_EXECUTIONS: 'tunnel',
   CANCEL_QUEUED_EXECUTION: 'tunnel',
-  RUN_ADVISOR: 'tunnel',
-  GET_ADVISOR: 'tunnel',
-  LIST_ADVISORS: 'tunnel',
-  ADVISOR_EVENT: 'tunnel',
 };
 
 export const MCP_SERVER_REMOTE_DISPOSITIONS: RemoteDispositions<
@@ -1712,15 +1310,12 @@ export const MCP_SERVER_REMOTE_DISPOSITIONS: RemoteDispositions<
   SET_ACCOUNT_TOOLS: 'tunnel',
   LIST_ACCOUNT_UPSTREAM_TOOLS: 'tunnel',
   AWAIT_ACCOUNT: 'tunnel',
-  // "All projects" saves its claim over the relay, which a controlling window
-  // can't use: its Projects editor offers no "All projects" (CAN-8553).
   READ_SCOPE_PROJECTS: 'blocked',
   EXCLUDE_SCOPE_CLAIM_PROJECTS: 'blocked',
   LOAD_INDEX: 'tunnel',
   LOAD_SERVER: 'tunnel',
   SAVE_SERVER: 'tunnel',
   DELETE_SERVER: 'tunnel',
-  // No desktop-to-desktop negotiation for stronger repair semantics.
   REMOVAL_CANDIDATES: 'blocked',
   INSPECT_REMOVAL: 'blocked',
   FORCE_REMOVAL: 'blocked',
@@ -1728,9 +1323,6 @@ export const MCP_SERVER_REMOTE_DISPOSITIONS: RemoteDispositions<
   TEST_CONNECTION: 'tunnel',
   LIST_DETECTED: 'tunnel',
   CANCEL_OAUTH_LOGIN: 'tunnel',
-  // CAN-7788: a desktop window's sign-in opens in A's browser, and A sends
-  // the redirect back over the session; B keeps the verifier and the tokens.
-  // A host without `features.mcpSignIn` is never sent it.
   START_OAUTH_LOGIN: 'tunnel',
   CLEAR_OAUTH_TOKEN: 'tunnel',
   GET_PROXY_STATE: 'tunnel',
@@ -1738,14 +1330,14 @@ export const MCP_SERVER_REMOTE_DISPOSITIONS: RemoteDispositions<
   PROXY_STATUS: 'tunnel',
   AUTH_CHANGED: 'tunnel',
   LIST_PROVIDER_CONNECTORS: 'tunnel',
-  // opens https URL in system browser (mcp-servers.ts:1879)
   OPEN_PROVIDER_CONNECTOR_SETTINGS: 'local',
+  SIGN_IN_CLAUDE_CODE_SERVER: 'blocked',
+  CANCEL_CLAUDE_CODE_SIGN_IN: 'blocked',
   LIST_CURATED: 'tunnel',
   REFRESH_CURATED: 'tunnel',
   RESOLVE_REMOTE_IMAGE: 'tunnel',
   LIST_STATUS: 'tunnel',
   GET_TOOLS: 'tunnel',
-  // One Add for every harness (CAN-6815); older hosts refuse them.
   INSTALL_FOR_HARNESSES: 'tunnel',
   RETRY_HARNESS_INSTALL: 'tunnel',
 };
@@ -1801,7 +1393,6 @@ export const PLUGINS_REMOTE_DISPOSITIONS: RemoteDispositions<
   INSTALL_BUILT_IN_PLUGIN: 'tunnel',
   PREPARE_CODEX_COMPATIBILITY: 'tunnel',
   SET_CODEX_COMPAT_DISABLED: 'tunnel',
-  // One Add for every harness (CAN-6816); older hosts refuse them.
   INSTALL_FOR_HARNESSES: 'tunnel',
   RETRY_HARNESS_INSTALL: 'tunnel',
   SHARED_LIST: 'tunnel',
@@ -1833,7 +1424,6 @@ export const COLLECTIONS_REMOTE_DISPOSITIONS: RemoteDispositions<
   PACKAGE_ANALYZE: 'tunnel',
   PACKAGE_CANCEL_ANALYSIS: 'tunnel',
   PACKAGE_COMMIT: 'tunnel',
-  IMPORT_READINESS: 'tunnel',
   PACKAGE_INSTALL: 'tunnel',
 };
 
@@ -1855,17 +1445,6 @@ export const INSTALLED_ITEM_REMOTE_DISPOSITIONS: RemoteDispositions<
   CHANGED: 'tunnel',
 };
 
-export const SKILL_SHARE_NUDGE_REMOTE_DISPOSITIONS: RemoteDispositions<
-  typeof SKILL_SHARE_NUDGE_CHANNELS
-> = {
-  getPending: 'tunnel',
-  resolve: 'tunnel',
-  changed: 'tunnel',
-};
-
-// Repeat-task skill suggestions (CAN-385) are desktop-only for now: the
-// banner and modal are not mounted on Remote Control, and blocking keeps
-// prompt excerpts off the tunnel.
 export const SKILL_SUGGESTION_REMOTE_DISPOSITIONS: RemoteDispositions<
   typeof SKILL_SUGGESTION_CHANNELS
 > = {
@@ -1907,11 +1486,6 @@ function buildChannelDispositions(): ReadonlyMap<
   addCatalog(map, INSTALLED_ITEM_CHANNELS, INSTALLED_ITEM_REMOTE_DISPOSITIONS);
   addCatalog(
     map,
-    SKILL_SHARE_NUDGE_CHANNELS,
-    SKILL_SHARE_NUDGE_REMOTE_DISPOSITIONS,
-  );
-  addCatalog(
-    map,
     SKILL_SUGGESTION_CHANNELS,
     SKILL_SUGGESTION_REMOTE_DISPOSITIONS,
   );
@@ -1921,7 +1495,6 @@ function buildChannelDispositions(): ReadonlyMap<
 let channelDispositions: ReadonlyMap<string, RemoteChannelDisposition> | null =
   null;
 
-/** Every classified channel and its disposition. */
 export function getRemoteChannelDispositions(): ReadonlyMap<
   string,
   RemoteChannelDisposition
@@ -1930,7 +1503,6 @@ export function getRemoteChannelDispositions(): ReadonlyMap<
   return channelDispositions;
 }
 
-/** Disposition for a channel; unclassified channels are blocked. */
 export function getRemoteChannelDisposition(
   channel: string,
 ): RemoteChannelDisposition {

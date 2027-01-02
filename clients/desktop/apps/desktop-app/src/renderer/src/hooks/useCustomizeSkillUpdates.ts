@@ -6,12 +6,10 @@ import {
   type UnifiedPluginEntry,
 } from '@canopy/ui-shared/lib';
 
-/** Page-scoped checks and successful mutations are separate from list freshness. */
 export function useCustomizeSkillUpdates(refresh: () => Promise<void>): {
   project: (entry: UnifiedPluginEntry) => UnifiedPluginEntry;
   update: (entry: UnifiedPluginEntry) => Promise<void>;
   error: string | null;
-  /** Main already recorded the failures `error` shows, so its banner records nothing. */
   errorRecorded: boolean;
   reportFailures: (failures: readonly { error: unknown }[]) => void;
 } {
@@ -21,7 +19,6 @@ export function useCustomizeSkillUpdates(refresh: () => Promise<void>): {
   const [errorRecorded, setErrorRecorded] = useState(false);
   useEffect(() => {
     let cancelled = false;
-    // This is deliberately nonblocking and runs once per page mount.
     void window.skills
       .checkUpdates()
       .then((result) => {
@@ -62,8 +59,6 @@ export function useCustomizeSkillUpdates(refresh: () => Promise<void>): {
           new Error(result.error || `Couldn’t update ${entry.name}.`),
           { appError: result.appError },
         );
-      // Keep the successful marker through stale lists and a late check, even
-      // if refreshing fails. A new page mount may discover a subsequent version.
       completed.current.add(key);
       setChecked((previous) => ({ ...previous, [key]: false }));
       try {
@@ -79,9 +74,6 @@ export function useCustomizeSkillUpdates(refresh: () => Promise<void>): {
   );
   const reportFailures = useCallback(
     (failures: readonly { error: unknown }[]): void => {
-      // A failure main recorded is linked to this session, not recorded again.
-      // With one among them the banner records nothing, so the others are
-      // recorded here instead.
       const recorded = failures.some(({ error: failure }) =>
         recordedErrorOf(failure),
       );

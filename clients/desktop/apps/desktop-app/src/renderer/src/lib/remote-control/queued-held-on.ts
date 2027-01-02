@@ -6,12 +6,6 @@ import {
   useRemoteControlStore,
 } from '@/stores/remoteControlStore';
 
-/**
- * Set when this desktop controls the computer a chat runs on (a window in
- * remote mode, or a paired computer's chat in one window): a row that
- * computer holds after a restart can only be sent there (CAN-7947). The
- * name is this desktop's own pairing record for it, never host-sent text.
- */
 export function useQueuedHeldOn(
   projectId: string | undefined,
 ): QueuedMessageHeldOn | undefined {

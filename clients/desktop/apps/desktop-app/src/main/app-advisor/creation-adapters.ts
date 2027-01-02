@@ -20,7 +20,6 @@ import {
 } from './presentation-held-back';
 import type { AppAdvisorToolRuntimeSurfaces } from './runtime';
 
-/** Compatibility projection: create in main, reveal in the UI, then send. */
 export async function dispatchLegacyChatCreation(
   action:
     | Extract<AppAdvisorAction, { type: 'standalone-chat.create_chat' }>
@@ -28,7 +27,6 @@ export async function dispatchLegacyChatCreation(
   context: {
     destination: AppAdvisorWatcherDestination;
     surfaces: AppAdvisorToolRuntimeSurfaces;
-    /** The calling session's or route's bound interface tools. */
     boundTools?: readonly InterfaceToolName[];
     requestId: string;
     expectedUiRevision?: number;
@@ -60,13 +58,11 @@ export async function dispatchLegacyChatCreation(
     if (signal?.aborted)
       return failure('execution_failed', 'Chat creation was cancelled.');
 
-    // Deferred: orchestration imports the App Advisor runtime transitively.
     const { dispatchAgentChatCreation } =
       await import('../agent-messaging/creation-orchestration');
     const sendContext: AgentChatSendContext = {
       caller: { kind: 'app_advisor', source: destination },
       watcherDestination: destination,
-      // App Advisor's own chat (CAN-10162 C4).
       watcherChatTurn: true,
       surfaces,
       toolUseId: requestId,
@@ -87,8 +83,6 @@ export async function dispatchLegacyChatCreation(
         'execution_failed',
         'The created project chat address is unavailable.',
       );
-    // A cancelled reveal leaves the durable empty chat available for discovery;
-    // never compensate by deleting a chat or sending into an unseen destination.
     if (signal?.aborted)
       return failure(
         'execution_failed',
@@ -114,8 +108,6 @@ export async function dispatchLegacyChatCreation(
       ...(signal ? { signal } : {}),
     });
     if (!response.ok) return { ...response, requestId };
-    // CAN-10533: a turn the person didn't start creates the chat but never
-    // opens it; the window's projection was never asked for.
     const heldBack = isPresentationDeferred(response);
     if (action.type === 'standalone-chat.create_chat') {
       if (heldBack)
@@ -158,15 +150,12 @@ export async function dispatchLegacyChatCreation(
           'execution_failed',
           'Chat creation was cancelled before sending. The chat remains available.',
         );
-      // No queueForSetup: the legacy tool never supplied the nested Home flow's
-      // setup-queue intent. That retained renderer-only flow is unchanged.
       const receipt = await dispatchAgentChatSend(
         {
           type: 'projects.send_message',
           ...address,
           text: action.initialMessage,
         },
-        // CAN-10290 R13: a first message into a held task is held.
         { ...sendContext, acceptsHeld: true },
       );
       if (receipt.disposition === 'held')

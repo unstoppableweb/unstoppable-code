@@ -19,6 +19,7 @@ import {
   getPersonalUpgradeStatusOnDaemon,
   unavailablePersonalUpgradeError,
 } from '../lib/daemon-personal-upgrade-conversion-route';
+import { remoteBridgeRemovalCheck } from '../remote-control/host/removal-authorization';
 import { registerIpcHandler } from './register';
 import type { PersonalOrganizationUpgradeService } from '../services/personal-organization-upgrade';
 
@@ -97,9 +98,14 @@ export function registerPersonalOrganizationUpgradeHandlers(): void {
   );
   registerIpcHandler(
     IPC_CHANNELS.personalOrganizationUpgradeConvert,
-    async (_event, value: unknown) => {
+    async (event, value: unknown) => {
+      const assertCanRemove = remoteBridgeRemovalCheck(event.sender);
       const request = PersonalProjectConversionRequestSchema.parse(value);
-      const reply = await convertPersonalProjectsOnDaemon({ request });
+      assertCanRemove?.();
+      const reply = await convertPersonalProjectsOnDaemon({
+        request,
+        ...(assertCanRemove && { assertCanRemove }),
+      });
       if (reply === null) throw unavailablePersonalUpgradeError();
       return PersonalProjectOperationSchema.parse(reply.operation);
     },

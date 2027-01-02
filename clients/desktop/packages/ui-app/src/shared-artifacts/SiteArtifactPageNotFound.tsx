@@ -5,11 +5,6 @@ import { Button, Stack } from '@canopy/ui-shared/components';
 import { Heading } from '@canopy/ui-shared/primitives';
 import { SHARED_ARTIFACT_COPY } from './shared-artifact-copy';
 
-/**
- * A page address a site artifact doesn't have, or any page address on an
- * artifact that isn't a site (CAN-8079). It sits in the content area, so the
- * chrome stays, and renders only once the viewer has access.
- */
 export function SiteArtifactPageNotFound({
   onOpenEntry,
 }: {

@@ -1,23 +1,3 @@
-/**
- * Brings the panel bound to one chat into view, wherever it lives.
- *
- * Sending a message to a chat from another surface (a pipeline run's Chat
- * follow-up) must leave that chat visible. Selecting the chat in the chat
- * store is not enough: the chat↔panel bridge reveals only when the active
- * chat tab CHANGES, so a chat that is already the worktree's active tab stays
- * hidden behind another tab, inside a collapsed group, behind a maximized
- * sibling, or in a pulled-out window.
- *
- * The lookup spans the owner's whole layout family, so the chat is found in
- * an auxiliary window as well as the main layout, and the reveal itself is
- * `revealPanel` (exit a conflicting maximize, expand, select, focus, and bring
- * the owning OS window forward). It never moves the tab.
- *
- * A chat tab whose panel is not in the layout yet (the owner's layout has not
- * loaded, or the sync bridge has not materialized a new tab's panel) is waited
- * for, briefly: the bridge owns materialization, exactly as when a chat is
- * selected normally.
- */
 import {
   findPanelByInstanceKey,
   getPanelInstanceKey,
@@ -35,7 +15,6 @@ export interface ChatPanelRevealTarget {
 }
 
 export interface RevealChatPanelOptions {
-  /** How long to wait for a missing panel to appear. Defaults to 2 seconds. */
   readonly timeoutMs?: number;
 }
 
@@ -52,10 +31,6 @@ function locate(target: ChatPanelRevealTarget): PanelInstanceLocation | null {
   );
 }
 
-/**
- * Reveals the chat's panel. Resolves `true` once the panel was revealed and
- * `false` when it never appeared within the timeout (nothing is mutated).
- */
 export async function revealChatPanel(
   target: ChatPanelRevealTarget,
   options: RevealChatPanelOptions = {},

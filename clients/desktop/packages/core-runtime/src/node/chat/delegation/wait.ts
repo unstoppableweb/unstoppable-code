@@ -8,12 +8,10 @@ import {
 import { isDelegationTerminal } from './lifecycle';
 
 export interface DelegationWaitSource {
-  /** Must be scoped by the host to the authenticated parent. */
   getSnapshot(delegationId: string): AgentDelegationSnapshot | undefined;
   subscribe(listener: () => void): () => void;
 }
 
-/** Event-driven lookup only: never consumes delivery or cancels child work. */
 export async function waitForDelegations(
   request: AgentDelegationWaitRequest,
   source: DelegationWaitSource,
@@ -34,9 +32,7 @@ export async function waitForDelegations(
       if (timer !== undefined) clearTimeout(timer);
       try {
         unsubscribe?.();
-      } catch {
-        // A host cleanup fault must not strand an already-settled wait.
-      }
+      } catch {}
       signal?.removeEventListener('abort', onAbort);
       resolve(result);
     };

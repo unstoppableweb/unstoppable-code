@@ -1,18 +1,6 @@
 'use client';
 
-/**
- * A custom Bot's schedules, read only (CAN-10489 slice 2, CAN-10510): the
- * routines that start this Bot on a schedule, as the web shows them over
- * Remote Control. Presentational: the host reads the Bot's schedules into
- * S1's rows (`botScheduleRows`). Desktop changes them in its Triggers table
- * (CAN-10653), so nothing here offers an action (CAN-10654).
- *
- * - Each schedule is a settings row (`SettingsRowsRow`) with its words,
- *   status and times; a neutral notice says where to change them.
- * - Times name the computer's zone (`timeZone`), never the viewer's, and the
- *   foot says which zone that is.
- */
-import { useMemo, type JSX, type ReactNode } from 'react';
+import { Fragment, useMemo, type JSX, type ReactNode } from 'react';
 import type { BotScheduleRow } from '@canopy/protocol/bots/bot-schedules';
 import { describeSchedule } from '@canopy/ui-shared/lib/schedule-presets';
 import { formatRelativeTime } from '@canopy/ui-shared/lib/format-relative-time';
@@ -25,6 +13,7 @@ import {
   SettingsRowsSection,
   Skeleton,
   Stack,
+  StatusLabel,
 } from '@canopy/ui-shared/components';
 import { ScheduleIcon } from '@canopy/ui-shared/icons/AppIcons';
 import {
@@ -36,48 +25,28 @@ import {
   formatOneTimeTrigger,
 } from '../../workflows/workflow-time';
 import { BOT_SCHEDULES_COPY as COPY } from '../bots-copy';
-import { friendlyTimeZone } from './friendly-time-zone';
+import { friendlyTimeZone, knowsTimeZone } from './friendly-time-zone';
 
-/** What the host knows about the Bot's schedules, as the Portal read answers. */
 export type BotSchedulesState =
   | { readonly status: 'loading' }
   | { readonly status: 'ok'; readonly rows: readonly BotScheduleRow[] }
-  /** Bots are off on the computer that runs them. */
   | { readonly status: 'off' }
-  /** The read failed; Retry reads again. */
   | { readonly status: 'unreadable' };
 
-/** What the person can ask for in the desktop's Triggers table. */
 export interface BotScheduleActions {
-  /** Pause or resume a row whose `switchable` is true. */
   readonly setEnabled: (id: string, enabled: boolean) => void;
-  /** Review and turn on, for a held row: opens its editor. */
   readonly review: (id: string) => void;
   readonly edit: (id: string) => void;
-  /** Delete a chat row, after the person confirmed it. */
   readonly remove: (id: string) => void;
-  /** New schedule, for this Bot. */
   readonly create: () => void;
 }
 
 export interface BotSchedulesPanelProps {
   readonly schedules: BotSchedulesState;
-  /** The IANA zone of the computer that runs the schedules. */
   readonly timeZone: string;
-  /** One clock for every row's next and last run, ticked by the host. */
   readonly now: number;
   readonly onRetry: () => void;
   readonly testIdPrefix: string;
-}
-
-/** Whether this browser can name times in `timeZone`. */
-function knowsTimeZone(timeZone: string): boolean {
-  try {
-    new Intl.DateTimeFormat(undefined, { timeZone });
-    return true;
-  } catch {
-    return false;
-  }
 }
 
 export function BotSchedulesPanel(props: BotSchedulesPanelProps): JSX.Element {
@@ -120,8 +89,6 @@ export function BotSchedulesPanel(props: BotSchedulesPanelProps): JSX.Element {
     case 'ok':
       body =
         schedules.rows.length === 0 ? (
-          // A third of the way down, with the time zone inside the centred
-          // block (CAN-10616 P4/P5).
           <div className="flex min-h-64 flex-col items-center pb-8 pt-16">
             <EmptyState
               testId={`${prefix}-empty`}
@@ -189,7 +156,6 @@ function ScheduleRow({
 }: {
   readonly row: BotScheduleRow;
   readonly now: number;
-  /** Null when this browser can't name times in the computer's zone. */
   readonly zone: string | null;
   readonly prefix: string;
 }): JSX.Element {
@@ -209,7 +175,6 @@ function ScheduleRow({
   );
 }
 
-/** When the schedule runs: words, the cron itself, or a one-time date. */
 function whenLine(row: BotScheduleRow, zone: string | null): ReactNode {
   const described = describeSchedule(row.schedule);
   switch (described.kind) {
@@ -240,13 +205,12 @@ function whenLine(row: BotScheduleRow, zone: string | null): ReactNode {
   }
 }
 
-/** Whether it runs, why not, when next and how it last went. */
 function statusLine(
   row: BotScheduleRow,
   now: number,
   zone: string | null,
-): string {
-  const parts: string[] = [];
+): ReactNode {
+  const parts: ReactNode[] = [];
   const { status } = row;
   switch (status.kind) {
     case 'held':
@@ -258,6 +222,13 @@ function statusLine(
       break;
     case 'waiting-for-usage-limit':
       parts.push(COPY.waitingForUsageLimit);
+      break;
+    case 'waiting-for-credits':
+      parts.push(
+        <StatusLabel key="credits" tone="attention">
+          {COPY.waitingForCredits}
+        </StatusLabel>,
+      );
       break;
     case 'on':
       parts.push(COPY.statusOn);
@@ -271,5 +242,9 @@ function statusLine(
     const age = formatRelativeTime(row.lastResult.completedAt, now);
     parts.push(COPY.lastRun[row.lastResult.status](age));
   }
-  return parts.join(' · ');
+  return parts.flatMap((part, index) =>
+    index === 0
+      ? [part]
+      : [<Fragment key={`sep-${String(index)}`}> · </Fragment>, part],
+  );
 }

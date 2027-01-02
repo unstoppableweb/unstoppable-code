@@ -40,13 +40,6 @@ import {
 import { createHelperTranscriptObserver } from '../lib/helper-transcript-observer';
 import { getMainWindow } from '../lib/main-window-focus';
 
-/*
- * The desktop host of the core plan diagram scheduler (CAN-4167 PR 3b): the
- * diagram model from preferences, the worktree the generators run in, the
- * worker helper runs, their observed-task bookkeeping, and the
- * `tracked-plans:updated` push to the window that scheduled the run.
- */
-
 type WindowTarget = () => BrowserWindow | null;
 
 interface DiagramRunSettings {
@@ -67,7 +60,6 @@ const TASK_LABELS: Record<PlanDiagramKey, string> = {
 const diagramModelUnavailableMessage = (model: ChatModel): string =>
   `No execution harness is available for diagram model "${model}".`;
 
-/** The diagram model's settings, or why no harness serves it. */
 async function readDiagramSettings(): Promise<
   | {
       model: ChatModel;
@@ -114,7 +106,6 @@ function generatorOptions(run: DiagramRun): {
 }
 
 function emitPlanUpdated(plan: TrackedPlanData, getWindow: WindowTarget): void {
-  // A plan saved before UUID worktree IDs names its worktree by the old id.
   const worktreeId = worktreeIdForSavedReference(
     plan.projectId,
     plan.worktreeId,
@@ -180,12 +171,6 @@ const scheduler = createPlanDiagramScheduler<
   planUpdated: emitPlanUpdated,
 });
 
-/**
- * Schedules a plan's diagrams after a content change, pushing each change to
- * `getWindow`. Always debounced and never a person's request, so it never
- * falls back to AI Credits for lack of a native login: only
- * `requestPlanDiagramGeneration` can be attended.
- */
 export function schedulePlanDiagramGeneration(
   plan: TrackedPlanData,
   getWindow: WindowTarget,
@@ -193,11 +178,6 @@ export function schedulePlanDiagramGeneration(
   scheduler.schedule(plan, getWindow);
 }
 
-/**
- * Schedules the debounced background run after every plan content change,
- * whichever writer made it: the core.plan operations, an external edit of the
- * plan file, or a writer still beside the dispatcher. Returns the unsubscribe.
- */
 export function followPlanContentChanges(getWindow: WindowTarget): () => void {
   const listener = (plan: TrackedPlanData): void =>
     schedulePlanDiagramGeneration(plan, getWindow);
@@ -205,10 +185,6 @@ export function followPlanContentChanges(getWindow: WindowTarget): () => void {
   return () => removePlanContentChangeListener(listener);
 }
 
-/**
- * `core.plan.diagram.generate`: runs at once and pushes to the main window,
- * as the channel did. `attended` comes from the caller's principal.
- */
 export function requestPlanDiagramGeneration(
   plan: TrackedPlanData,
   attended: boolean,
@@ -220,13 +196,9 @@ export function requestPlanDiagramGeneration(
   return status === 'queued' ? 'queued' : 'started';
 }
 
-/** The diagram model's harness is available, or why not. */
 export async function planDiagramModelUnavailable(): Promise<string | null> {
   const settings = await readDiagramSettings();
   if ('unavailable' in settings) return settings.unavailable;
-  // A local (Ollama) diagram model that cannot run right now is kept as
-  // chosen, never swapped for a hosted one: refuse the request up front. A
-  // background run reaches the helper, which refuses the model per diagram.
   return isUnavailableLocalModel(settings.model)
     ? diagramModelUnavailableMessage(settings.model)
     : null;

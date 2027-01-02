@@ -57,14 +57,6 @@ interface PromptView {
   onClick?: () => void;
 }
 
-/**
- * Sidebar footer banner covering the full update lifecycle: available (click
- * to download), starting/downloading progress, downloaded (click to restart,
- * trailing action to queue the install for when all agents are idle), queued
- * install (click to restart now, trailing action to cancel the schedule), and
- * download/check errors (click to retry). Only the idle, checking, and
- * not-available phases render nothing.
- */
 export function UpdatePrompt(): JSX.Element {
   const { state } = useUpdateState();
   const updateOffer = `${state.phase}:${state.info?.version ?? ''}`;
@@ -95,10 +87,6 @@ export function UpdatePrompt(): JSX.Element {
     message: string;
     code?: AppErrorCode;
   } | null>(null);
-  // Local click acknowledgement. The updater phase only advances once the
-  // main process emits its next event — the first download-progress event can
-  // lag several seconds behind the click — so reflect the requested action
-  // immediately instead of leaving the banner looking inert.
   const [pendingAction, setPendingAction] = useState<PendingAction | null>(
     null,
   );
@@ -157,7 +145,6 @@ export function UpdatePrompt(): JSX.Element {
           opened = result.opened;
         } catch (error: unknown) {
           if (!isCurrent()) return;
-          // Still offer the terminal and Settings after an unexpected failure.
           reportClientAppError(error);
         }
       }
@@ -259,8 +246,6 @@ export function UpdatePrompt(): JSX.Element {
                   onClick: (): void => {
                     setPendingAction('download');
                     void window.api.update.downloadUpdate().catch(() => {
-                      // Failures surface through the updater state stream as an
-                      // error event, which re-renders this banner.
                       setPendingAction(null);
                     });
                   },
@@ -378,9 +363,6 @@ export function UpdatePrompt(): JSX.Element {
           title: state.message ?? 'The update could not be completed.',
           onClick: (): void => {
             setPendingAction('retry');
-            // A failed download/check leaves the updater outside the
-            // downloadable phases, so recover by re-checking; a successful
-            // check re-enters the available flow (and auto-download).
             void window.api.update.checkForUpdates().catch(() => {
               setPendingAction(null);
             });

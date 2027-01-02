@@ -65,23 +65,16 @@ export function ChatVisualDialog({
       }),
     [document, theme, owner.reference.title, ownerDocument, network],
   );
-  // Share as artifact (CAN-8018), in the same states as the inline frame's
-  // action. Sharing closes this dialog first, so the share dialog never
-  // stacks on a focus-trapped modal.
   const shareControl = useSharedArtifactShareControl(host.share !== undefined);
   const share = useCallback((): void => {
     onClose();
     host.share?.(owner);
   }, [host, onClose, owner]);
-  // The one labeled Share button, top right, with the visual's audience on
-  // its glyph (CAN-8230).
   const shareSource = useMemo(
     () => host.shareSource?.(owner) ?? null,
     [host, owner],
   );
   return (
-    // Portalled out of the transcript and the Chat visuals panel, so their
-    // session replay blocks do not reach the title or the source below.
     <DialogModal
       title={<span className={REPLAY_MASK_CLASS}>{owner.reference.title}</span>}
       onClose={onClose}
@@ -89,7 +82,6 @@ export function ChatVisualDialog({
       maxWidth="full"
       maxHeight="100%"
       height="min(90vh, 90dvh)"
-      // The tabs stay put and the Source view scrolls inside the card.
       scrollableBody={false}
       trapFocus
       ownerDocument={ownerDocument}
@@ -117,7 +109,6 @@ export function ChatVisualDialog({
       }
     >
       <div className="flex h-full min-h-0 flex-col gap-3">
-        {/* A row, so the track keeps its own width. */}
         <div className="flex">
           <SegmentedControl
             value={tab}

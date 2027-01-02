@@ -16,13 +16,6 @@ import {
   defineCanopyStreamRegistry,
 } from '../../definitions';
 
-/*
- * `core.workspace.context.*` (CAN-9912): the account-scoped navigation context
- * (Personal or one organization) served by the core daemon. Selecting a
- * context never grants access or changes execution ownership; authorization is
- * always re-derived from live membership.
- */
-
 const id = z.string().min(1).max(512);
 
 export const CORE_WORKSPACE_CONTEXT_GRANTS = {
@@ -104,18 +97,12 @@ export type CoreWorkspaceContextEvent = z.output<
   typeof CoreWorkspaceContextEventSchema
 >;
 
-/**
- * Minor schema revision 2 of `core.workspace.context.get` (protocol rule 5,
- * CAN-10242): a caller that sends `revision: 2` also gets the context's
- * `instanceId`, drawn each time the core's context starts. A restart starts
- * the revision and `accountEpoch` over, never the instance. Send it only to
- * a core that advertises the revision; an older core's strict params refuse
- * it.
- */
 const CORE_WORKSPACE_CONTEXT_GET_INSTANCE_REVISION = 2;
+export const CORE_WORKSPACE_CONTEXT_ACCOUNT_REVISION = 2;
 export const CORE_WORKSPACE_CONTEXT_SCHEMA_REVISIONS: Readonly<
   Record<string, number>
 > = {
+  'core.workspace.context.syncAccount': CORE_WORKSPACE_CONTEXT_ACCOUNT_REVISION,
   'core.workspace.context.get': CORE_WORKSPACE_CONTEXT_GET_INSTANCE_REVISION,
 };
 
@@ -131,10 +118,6 @@ export type CoreWorkspaceContextGetParams = z.output<
 
 export const CoreWorkspaceContextInstanceSnapshotSchema =
   CoreWorkspaceContextSnapshotSchema.extend({ instanceId: id });
-/**
- * Optional on the wire so the result stays compatible at version 1; a
- * revision 2 caller checks it with the strict instance schema.
- */
 const CoreWorkspaceContextGetResultSchema =
   CoreWorkspaceContextSnapshotSchema.extend({ instanceId: id.optional() });
 
@@ -162,6 +145,7 @@ export type CoreWorkspaceContextReconcile = z.output<
 >;
 
 export const CoreWorkspaceContextSyncAccountParamsSchema = z.strictObject({
+  accountUnavailable: z.boolean().optional(),
   accountId: id.nullable(),
   personalOrganizationId: id.nullable().optional(),
   organizations: z

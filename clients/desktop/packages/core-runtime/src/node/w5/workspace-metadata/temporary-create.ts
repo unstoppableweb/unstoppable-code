@@ -131,8 +131,6 @@ async function resolveSelection(
   const matches = (other: readonly string[]): boolean =>
     other.length === keys.length &&
     [...other].sort().every((key, i) => keys[i] === key);
-  // A single project wins over a saved combination, then an empty temporary
-  // combination can be reused even though it is hidden from the join menu.
   const items = await reader.list(signal, true);
   for (const kind of ['single', 'saved', 'temporary']) {
     for (const item of items) {
@@ -206,7 +204,6 @@ export type TemporaryCreate = (
   context: CanopyHandlerContext,
 ) => Promise<CoreWorkspaceCreateResult>;
 
-/** One selection per proven desktop peer, serialized through lookup and publication. */
 export function createTemporaryProjectCommand(
   host: TemporaryCreateHost,
 ): TemporaryCreate {
@@ -317,8 +314,6 @@ export function createTemporaryProjectCommand(
             });
             checkActive(context);
             if (!reuse && (await host.isOccupied(directory))) occupied();
-            // W5 creates the directory itself. No mkdir or sidecar precedes the
-            // identity reservation, cancellation check and atomic record decision.
             await host.store.withCommit(
               {
                 ...commit,
@@ -379,8 +374,6 @@ export function createTemporaryProjectCommand(
                 const previous = await host.list.read(id);
                 if (previous.authority !== 'absent') occupied();
                 await host.list.replace(id, [], previous);
-                // Keep all three W5 locks until the project instructions exist.
-                // Exclusive creation never replaces an existing instruction.
                 await afterW5Apply(() =>
                   scaffold(directory, params.name, host.reads.os),
                 );

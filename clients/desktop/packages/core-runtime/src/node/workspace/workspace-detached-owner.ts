@@ -11,7 +11,6 @@ function readTimestamp(value: unknown): string | null {
     : null;
 }
 
-/** Historical ownership is never an authorization or configuration source. */
 export function normalizeWorkspaceDetachedOwner(
   value: unknown,
 ): WorkspaceDetachedOwner | undefined {
@@ -31,7 +30,6 @@ export function normalizeWorkspaceDetachedOwner(
     )
   )
     return undefined;
-  // Date.parse accepts overflowing calendar dates such as February 30.
   const day = detachedAt.slice(0, 10);
   if (new Date(`${day}T00:00:00.000Z`).toISOString().slice(0, 10) !== day)
     return undefined;

@@ -8,6 +8,7 @@ import {
   cursorPluginFacetProvider,
   type CursorLoadablePluginMemberKind,
 } from '@canopy/desktop-shared/lib/cursor-capabilities';
+import { missingPicks, NOT_FOUND_LABEL } from './missingPicks';
 import type { CapabilityUnavailable } from '@canopy/protocol/capability-bundle';
 import {
   INHERITED_DEFAULT_BADGE_LABELS,
@@ -33,6 +34,8 @@ import { UnifiedTableDetailOverlays } from '../pages/UnifiedTableDetailOverlays'
 import { useUnifiedTableDetailView } from '../pages/unifiedTableDetailView';
 import { UnifiedChoiceList, UnifiedTable } from './UnifiedTable';
 import { normalizePluginSelections } from '@canopy/execution-engine/lib/plugin-selections-normalization';
+import { accountMcpPinnedServerKey } from '@canopy/desktop-shared/lib/effective-plugin-selections';
+import type { McpServerRef } from '@canopy/protocol/mcp-servers';
 import {
   getUnsupportedReason,
   type PluginSelectorProviderScope,
@@ -43,12 +46,6 @@ import type { OrganizationLayerItem } from '@canopy/desktop-shared/lib/organizat
 
 export type { PluginSelectorProviderScope };
 
-/**
- * What a Cursor-style session (Cursor, Copilot) loads from a plugin, for the
- * row's member preview: the facet it reads (Claude first, else native Codex),
- * less the member kinds that never load there. Same rule as the detail
- * page's Cursor row and the resolver, read from the shared export.
- */
 function cursorPreviewDetails(
   plugin: PluginInfo,
 ): Pick<PluginDetails, 'skills' | 'commands' | 'mcpServers'> | undefined {
@@ -64,11 +61,9 @@ function cursorPreviewDetails(
   };
 }
 
-/** Default layers a chat inherits, for badging matching picker rows. */
 export interface PluginSelectorInheritedDefaults {
   project?: ChatTabPluginSelections;
   global?: ChatTabPluginSelections;
-  /** The organization's shared set for the project (CAN-6237). */
   organization?: ChatTabPluginSelections;
 }
 
@@ -86,63 +81,40 @@ const PROVIDER_SCOPE_LABELS: Record<PluginSelectorProviderScope, string> = {
 interface PluginSelectorProps {
   selections: ChatTabPluginSelections;
   onChange: (selections: ChatTabPluginSelections) => void;
-  /** What selecting means in this picker; words only. */
   selectionCopy?: SelectionTableCopy;
-  /**
-   * Scope hint controlling which plugin rows are selectable. Defaults to
-   * `'mixed'` (every plugin enabled). `undefined` is treated identically to
-   * `'mixed'`.
-   */
   providerScope?: PluginSelectorProviderScope;
-  /**
-   * Provider-scoped selections with unsupported plugin refs removed. Used by
-   * modal save buttons so stale selections from a previous provider cannot be
-   * persisted again just because the user opened and saved the picker.
-   */
   onSanitizedChange?: (selections: ChatTabPluginSelections) => void;
-  /**
-   * Skills that are forced on for the surface and cannot be removed. Matching
-   * skill rows render checked + disabled (`toggleMode: 'locked'`) regardless of
-   * provider scope. Used by the embedded pipeline-editor chat drawer to surface
-   * its required brand-specific pipeline-writing skill as a locked entry.
-   */
   lockedSkillRefs?: { sourceId: string; skillName: string }[];
-  /**
-   * Selections inherited from the current assistant. These rows stay checked
-   * and cannot be removed while that assistant remains selected.
-   */
   lockedSelections?: ChatTabPluginSelections;
-  /**
-   * Default layers the chat inherits. Matching rows get a neutral badge
-   * naming the layer (the project layer wins when both supply a row). The
-   * rows stay toggleable.
-   */
   inheritedDefaults?: PluginSelectorInheritedDefaults;
-  /**
-   * Records of selected capabilities the chat can no longer use. Matching rows
-   * get their status and a Remove action, and a selected one the inventory no
-   * longer lists gets a row of its own. Desktop chats do not record any yet.
-   */
   unavailable?: readonly CapabilityUnavailable[];
-  /**
-   * Pads the selector inside its own `px-6 py-3` gutter. Defaults to `true`
-   * for full-bleed dialogs; pass `false` when the host panel already pads.
-   */
+  notFoundRemoveLabel?: string;
+  onMissingPicks?: (missing: ChatTabPluginSelections) => void;
   inset?: boolean;
-  /**
-   * The organization's shared items for the chat's workspace (CAN-6237);
-   * its skills get rows, since the skill inventory does not list them.
-   */
   organizationItems?: readonly OrganizationLayerItem[];
-  /**
-   * `table` (the default) is the full table: sources, dates, each plugin's
-   * capabilities and View. `list` is the short form for a picker that only
-   * needs to tick items: a search and a tick list of a name over one line.
-   */
   layout?: 'table' | 'list';
 }
 
 const NO_UNAVAILABLE: readonly CapabilityUnavailable[] = [];
+
+function mcpRefKey(ref: Pick<McpServerRef, 'serverId' | 'configId'>): string {
+  return mcpSelectionKey(
+    accountMcpPinnedServerKey(ref.serverId) ?? ref.serverId,
+    ref.configId,
+  );
+}
+
+function pinnedRefsByKey(
+  refs: readonly McpServerRef[] | undefined,
+): Map<string, McpServerRef> {
+  return new Map(
+    (refs ?? []).flatMap((ref): [string, McpServerRef][] =>
+      accountMcpPinnedServerKey(ref.serverId) !== undefined && !ref.owner
+        ? [[mcpRefKey(ref), { serverId: ref.serverId, configId: ref.configId }]]
+        : [],
+    ),
+  );
+}
 
 function selectionRowKeys(
   selections: ChatTabPluginSelections | undefined,
@@ -157,9 +129,7 @@ function selectionRowKeys(
     ...normalized.pluginRefs.map((r) =>
       pluginSelectionKey(r.marketplaceId, r.pluginName),
     ),
-    ...(normalized.mcpServerRefs ?? []).map((r) =>
-      mcpSelectionKey(r.serverId, r.configId),
-    ),
+    ...(normalized.mcpServerRefs ?? []).map(mcpRefKey),
   ];
 }
 
@@ -182,6 +152,7 @@ function buildSelections(
   skills: Set<string>,
   plugins: Set<string>,
   mcpKeys: Set<string>,
+  pins?: ReadonlyMap<string, McpServerRef>,
 ): ChatTabPluginSelections {
   return {
     collectionIds: Array.from(collections).sort(),
@@ -206,6 +177,8 @@ function buildSelections(
     mcpServerRefs: Array.from(mcpKeys)
       .sort()
       .map((k) => {
+        const pin = pins?.get(k);
+        if (pin) return pin;
         const slash = k.indexOf('/');
         return {
           serverId: k.slice(0, slash),
@@ -250,7 +223,9 @@ export function PluginSelector({
   lockedSkillRefs,
   lockedSelections,
   inheritedDefaults,
-  unavailable = NO_UNAVAILABLE,
+  unavailable: reported = NO_UNAVAILABLE,
+  notFoundRemoveLabel,
+  onMissingPicks,
   inset = true,
   selectionCopy,
   organizationItems,
@@ -314,9 +289,7 @@ export function PluginSelector({
         ...normalizedLocked.pluginRefs.map(
           (r) => `${r.marketplaceId}/${r.pluginName}`,
         ),
-        ...(normalizedLocked.mcpServerRefs ?? []).map(
-          (r) => `${r.serverId}/${r.configId}`,
-        ),
+        ...(normalizedLocked.mcpServerRefs ?? []).map(mcpRefKey),
       ]),
     [lockedSkillKeys, normalizedLocked],
   );
@@ -334,12 +307,7 @@ export function PluginSelector({
     [normalizedLocked.pluginRefs],
   );
   const lockedMcpKeys = useMemo(
-    () =>
-      new Set(
-        (normalizedLocked.mcpServerRefs ?? []).map(
-          (ref) => `${ref.serverId}/${ref.configId}`,
-        ),
-      ),
+    () => new Set((normalizedLocked.mcpServerRefs ?? []).map(mcpRefKey)),
     [normalizedLocked.mcpServerRefs],
   );
   const providerIconScope: ProviderSupportScope =
@@ -349,16 +317,18 @@ export function PluginSelector({
         ? 'claude'
         : 'mixed';
 
-  // Always funnel inbound selections through the shared normalization helper
-  // so legacy `bundleIds` payloads still hydrate as `collectionIds` even when
-  // an upstream caller has not yet been migrated.
   const normalized = useMemo(
     () => normalizePluginSelections(selections),
     [selections],
   );
-  // Under the `cursor` scope, skills cannot be added, but the ones the chat
-  // already carries stay persisted (rendered checked, and removable only by
-  // unchecking) so they return when the chat leaves Cursor.
+  const mcpPins = useMemo(
+    () =>
+      new Map([
+        ...pinnedRefsByKey(normalizedLocked.mcpServerRefs),
+        ...pinnedRefsByKey(normalized.mcpServerRefs),
+      ]),
+    [normalizedLocked.mcpServerRefs, normalized.mcpServerRefs],
+  );
   const persistedKeys = useMemo(
     () =>
       new Set<string>([
@@ -384,17 +354,9 @@ export function PluginSelector({
       ),
   );
   const [selectedMcpKeys, setSelectedMcpKeys] = useState<Set<string>>(
-    () =>
-      new Set(
-        (normalized.mcpServerRefs ?? []).map(
-          (r) => `${r.serverId}/${r.configId}`,
-        ),
-      ),
+    () => new Set((normalized.mcpServerRefs ?? []).map(mcpRefKey)),
   );
 
-  // Resync internal state when the parent changes the selections prop. The
-  // normalization helper still funnels any legacy `bundleIds` into
-  // `collectionIds` before we read.
   useEffect(() => {
     setSelectedCollectionIds(new Set(normalized.collectionIds));
     setSelectedSkillKeys(
@@ -406,11 +368,7 @@ export function PluginSelector({
       ),
     );
     setSelectedMcpKeys(
-      new Set(
-        (normalized.mcpServerRefs ?? []).map(
-          (r) => `${r.serverId}/${r.configId}`,
-        ),
-      ),
+      new Set((normalized.mcpServerRefs ?? []).map(mcpRefKey)),
     );
   }, [normalized]);
 
@@ -450,7 +408,6 @@ export function PluginSelector({
 
   const { refresh: refreshCollections } = useCollectionList();
 
-  // Unified table data (skills + plugins + Collections)
   const retainedDisabledKeys = useMemo(
     () =>
       new Set([
@@ -466,24 +423,28 @@ export function PluginSelector({
       selectedMcpKeys,
     ],
   );
-  const { rows, sourceOptions, loading } = useUnifiedTableData({
+  const { rows, listedKeys, sourceOptions, loading } = useUnifiedTableData({
     retainedDisabledKeys,
     includeCollections: true,
     includeMcp: true,
-    // The picker is the surface where "checked" means "active in this
-    // session", which is what a linked connector is.
     includeProviderConnectors: true,
-    // Breaks duplicate-collapse ties, so a plugin the saved configuration
-    // refers to is never the copy hidden — which would leave a key selected
-    // with no row to uncheck it from. Deliberately the raw plugin selection
-    // rather than the combined `selectedKeys` memo below, which is derived
-    // from `rows` and would make this circular.
     collapseDuplicates: true,
     selectedKeys: selectedPluginKeys,
     ...(organizationItems ? { organizationItems } : {}),
   });
-  // Each account row's key, to every account row key of its connector, for a
-  // connector the person holds several accounts of (CAN-6229).
+  const missing = useMemo(
+    () => missingPicks(normalized, listedKeys, lockedSelectionKeys),
+    [normalized, listedKeys, lockedSelectionKeys],
+  );
+  const unavailable = useMemo(
+    () => [...reported, ...missing.unavailable],
+    [missing, reported],
+  );
+  const unlistedPicks = missing.unlisted;
+  const notFoundServers = missing.notFound;
+  useEffect(() => {
+    onMissingPicks?.(missing.selections);
+  }, [missing, onMissingPicks]);
   const accountSiblingKeys = useMemo(() => {
     const byConnector = new Map<string, string[]>();
     for (const row of rows) {
@@ -501,9 +462,6 @@ export function PluginSelector({
     const siblings = new Map<string, readonly string[]>();
     for (const [serverKey, keys] of byConnector) {
       if (keys.length < 2) continue;
-      // A saved `default` ref with no account under that config reaches the
-      // default account, so it is one of the connector's accounts too, as in
-      // `withMcpServerAccount`.
       const alias = `${serverKey}/default`;
       const group = keys.includes(alias) ? keys : [...keys, alias];
       for (const key of keys) siblings.set(key, group);
@@ -511,9 +469,6 @@ export function PluginSelector({
     return siblings;
   }, [rows]);
 
-  // Annotate plugin rows with unsupported toggle state when the picker's
-  // provider scope cannot resolve them. Rows that were already selected stay
-  // checked + interactive (so users can opt out) but cannot be re-checked.
   const providerScopedRows = useMemo<UnifiedTableRow[]>(() => {
     if (effectiveScope === 'mixed' && lockedSelectionKeys.size === 0) {
       return rows;
@@ -521,8 +476,6 @@ export function PluginSelector({
 
     return rows.map((row) => {
       if (row.installedItemDisabled) return row;
-      // Required/inherited selections are locked on regardless of provider
-      // scope so the user cannot remove configuration owned by the assistant.
       if (lockedSelectionKeys.has(row.key)) {
         return {
           ...row,
@@ -531,13 +484,8 @@ export function PluginSelector({
         } satisfies UnifiedTableRow;
       }
       if (effectiveScope === 'mixed') return row;
-      // A connector linked on the other provider is not active here. It stays
-      // unselectable either way, but `locked` renders it CHECKED, and checked
-      // on this surface means "active in this session".
       if (row.sourceId === PROVIDER_CONNECTOR_SOURCE_ID) {
         if (row.toggleMode !== 'locked') return row;
-        // Connectors authenticate through a Claude or Codex account; a local
-        // Cursor chat has neither, so a linked connector is never live there.
         if (effectiveScope === 'cursor') {
           return {
             ...row,
@@ -546,12 +494,6 @@ export function PluginSelector({
               'Linked on a provider account, so it is not available in Cursor chats.',
           } satisfies UnifiedTableRow;
         }
-        // Branch on `codex`, defaulting everything else to the Claude check:
-        // `ollama` sessions reuse the Claude resolver path, the same aliasing
-        // `getUnsupportedReason` applies. Written the other way round, an
-        // Ollama chat fell into the Codex branch and showed a connector linked
-        // only on Codex as checked — a claim that it is active in a session
-        // that never reaches Codex at all.
         const live =
           effectiveScope === 'codex'
             ? row.providerSupport?.codex === 'native'
@@ -563,9 +505,6 @@ export function PluginSelector({
           toggleReason: `Linked on your other provider account, so it is not available in this ${effectiveScope === 'codex' ? 'Codex' : 'Claude'} project.`,
         } satisfies UnifiedTableRow;
       }
-      // Skill and Collection rows are selectable on every scope: a Cursor
-      // chat loads skills from its private Cursor root, and a Collection
-      // expands into skills, plugins, and MCP servers a session loads.
       if (row.kind !== 'plugin') return row;
       const reason = getUnsupportedReason(row.providerSupport, effectiveScope);
       if (!reason) return row;
@@ -578,14 +517,36 @@ export function PluginSelector({
   }, [rows, effectiveScope, lockedSelectionKeys]);
 
   const unavailableProjection = useMemo(() => {
-    if (unavailable.length === 0)
+    const goneRow = (
+      row: Pick<UnifiedTableRow, 'kind' | 'key' | 'name'>,
+      label: string,
+    ): UnifiedTableRow => ({
+      rowOrigin: 'unavailable',
+      ...row,
+      description: '',
+      source: '',
+      sourceSubtitle: '',
+      sourceIcon: 'none',
+      lastUpdated: '',
+      viewDisabled: true,
+      toggleMode: 'unsupported',
+      toggleReason: label,
+      badges: [{ label, tone: 'warning' }],
+    });
+    const added = [
+      ...unlistedPicks.map(({ label, ...row }) => goneRow(row, label)),
+      ...notFoundServers.map(({ key, name }) =>
+        goneRow({ kind: 'mcp', key, name }, NOT_FOUND_LABEL),
+      ),
+    ];
+    if (unavailable.length === 0 && added.length === 0)
       return { rows: providerScopedRows, removableKeys: new Set<string>() };
     const selectedByKind = {
       skill: selectedSkillKeys,
       plugin: selectedPluginKeys,
       mcp: selectedMcpKeys,
     };
-    return withUnavailableRows(providerScopedRows, unavailable, {
+    const projected = withUnavailableRows(providerScopedRows, unavailable, {
       rowKey: (selection) => selection.key,
       isSelected: (selection) =>
         selectedByKind[selection.kind].has(selection.key),
@@ -600,28 +561,24 @@ export function PluginSelector({
         viewDisabled: true,
       }),
     });
+    return {
+      rows: [...projected.rows, ...added],
+      removableKeys: new Set([
+        ...projected.removableKeys,
+        ...added.map(({ key }) => key),
+      ]),
+    };
   }, [
     providerScopedRows,
     unavailable,
+    unlistedPicks,
+    notFoundServers,
     selectedSkillKeys,
     selectedPluginKeys,
     selectedMcpKeys,
   ]);
   const scopedRows = unavailableProjection.rows;
 
-  // Every locked row, not only connectors — the name says rows because the
-  // filter is deliberately broad. Rows locked by an assistant requirement are
-  // already in `selectedKeys` via `lockedSelectionKeys`, so including them
-  // again is a no-op; narrowing the filter to connectors would just be a second
-  // rule to keep in sync.
-  //
-  // Rows the table renders as locked must also be in `selectedKeys`, because
-  // the selection counts and the Selected/Not selected filter read only that
-  // set. A linked connector is rendered `locked` (checked) but is never routed
-  // into a selection set — so without this it showed a ticked box while the
-  // count said it was not selected, hid under "Selected", and appeared ticked
-  // under "Not selected". Every other locked row comes from `lockedSelectionKeys`,
-  // which is already in this set; these were the first to break that.
   const lockedRowKeys = useMemo(
     () =>
       new Set(
@@ -632,7 +589,6 @@ export function PluginSelector({
     [scopedRows],
   );
 
-  // Combined selected keys for the table
   const selectedKeys = useMemo(
     () =>
       new Set([
@@ -671,8 +627,15 @@ export function PluginSelector({
         unionSets(skills, lockedSkillKeys),
         unionSets(plugins, lockedPluginKeys),
         unionSets(mcpKeys, lockedMcpKeys),
+        mcpPins,
       ),
-    [lockedCollectionIds, lockedSkillKeys, lockedPluginKeys, lockedMcpKeys],
+    [
+      lockedCollectionIds,
+      lockedSkillKeys,
+      lockedPluginKeys,
+      lockedMcpKeys,
+      mcpPins,
+    ],
   );
 
   const sanitizedSelections = useMemo(() => {
@@ -686,11 +649,13 @@ export function PluginSelector({
     }
 
     const rowsByKey = new Map(scopedRows.map((row) => [row.key, row]));
+    const goesOnlyWhenRemoved = unavailableProjection.removableKeys;
     const supportedOnly = (keys: Set<string>): Set<string> => {
       const allowed = new Set<string>();
       for (const key of Array.from(keys)) {
         if (
           rowsByKey.get(key)?.toggleMode === 'unsupported' &&
+          !goesOnlyWhenRemoved.has(key) &&
           !(effectiveScope === 'cursor' && persistedKeys.has(key))
         )
           continue;
@@ -709,6 +674,7 @@ export function PluginSelector({
     effectiveScope,
     persistedKeys,
     scopedRows,
+    unavailableProjection.removableKeys,
     selectedCollectionIds,
     selectedSkillKeys,
     selectedPluginKeys,
@@ -735,9 +701,6 @@ export function PluginSelector({
         )
           return row;
         const plugin: PluginInfo = row.original;
-        // Ollama uses the Claude resolver; Cursor and Copilot read one facet
-        // through the Cursor projection and load only some of its member
-        // kinds, so their preview is narrowed first.
         const details:
           | Pick<PluginDetails, 'skills' | 'commands' | 'mcpServers'>
           | null
@@ -777,8 +740,6 @@ export function PluginSelector({
   function handleToggle(key: string): void {
     const row = scopedRows.find((r) => r.key === key);
     if (!row) return;
-    // `disabled` too: an unlinked connector row must not be smuggled into a
-    // persisted selection by a caller that rebuilds the row list.
     if (row.toggleMode === 'locked' || row.toggleMode === 'disabled') return;
 
     if (row.kind === 'collection') {
@@ -797,8 +758,6 @@ export function PluginSelector({
         ),
       );
     } else if (row.kind === 'skill') {
-      // Same rule as plugins below: an unsupported, unchecked skill row
-      // cannot be checked, but a persisted selection can still be removed.
       if (row.toggleMode === 'unsupported' && !selectedSkillKeys.has(key))
         return;
       const next = new Set(selectedSkillKeys);
@@ -814,11 +773,6 @@ export function PluginSelector({
         ),
       );
     } else if (row.kind === 'plugin') {
-      // Provider-scope sanitization: never auto-add unsupported plugins. If
-      // a row is unsupported and currently unchecked, the toggle is treated
-      // as a no-op. (UnifiedTable already disables the checkbox in that
-      // state, but we belt-and-suspenders here so callers that rebuild the
-      // row list cannot smuggle an unsupported row through.)
       const isUnsupported = row.toggleMode === 'unsupported';
       const alreadyChecked = selectedPluginKeys.has(key);
       if (isUnsupported && !alreadyChecked) {
@@ -837,8 +791,6 @@ export function PluginSelector({
         ),
       );
     } else if (row.kind === 'mcp') {
-      // Picking an account of a connector unchecks its other accounts, so
-      // the chat acts as the one picked (CAN-6229).
       const next = toggledAccountSelection(
         selectedMcpKeys,
         key,
@@ -857,6 +809,7 @@ export function PluginSelector({
   }
 
   const { removableKeys } = unavailableProjection;
+  const notFoundKeys = new Set(notFoundServers.map(({ key }) => key));
   const tableRows =
     removableKeys.size === 0
       ? browserRows
@@ -867,6 +820,10 @@ export function PluginSelector({
                 rowAction: (
                   <UnavailableRemoveAction
                     name={row.name}
+                    {...(notFoundKeys.has(row.key) &&
+                      notFoundRemoveLabel !== undefined && {
+                        label: notFoundRemoveLabel,
+                      })}
                     onRemove={(): void => handleToggle(row.key)}
                   />
                 ),
@@ -876,7 +833,6 @@ export function PluginSelector({
 
   return (
     <>
-      {/* Unified table */}
       <div
         className={`flex flex-1 flex-col min-h-0${inset ? ' px-6 py-3' : ''}`}
       >
@@ -900,6 +856,7 @@ export function PluginSelector({
             loading={loading}
             providerIconScope={providerIconScope}
             autoFocusSearch
+            actionsWidth={notFoundKeys.size > 0 ? '11rem' : undefined}
             selectionCopy={selectionCopy}
             toolbarTrailing={
               <Badge
@@ -931,6 +888,7 @@ export function PluginSelector({
                   selectedSkillKeys,
                   selectedPluginKeys,
                   selectedMcpKeys,
+                  mcpPins,
                 ),
               );
             }

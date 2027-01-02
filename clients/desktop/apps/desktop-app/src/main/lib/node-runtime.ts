@@ -6,7 +6,6 @@ import {
 import { app } from 'electron';
 import { join, resolve } from 'node:path';
 
-/** Host-selected, private interpreter; never Electron, the SEA CLI or PATH. */
 export async function getDesktopNodeRuntime(): Promise<{
   nodeProcess: { command: string };
   tsxCli: string;

@@ -6,14 +6,6 @@ import {
 } from '@canopy/protocol/canopy-core/core';
 import { firstMarkdownLine } from '../../lib/markdown-plain-text';
 
-/**
- * What the Bot proposal card shows (CAN-8133), derived only from the
- * proposal record the host reads and the answer this card is sending. Pure,
- * so a reopened chat and its golden see the same state the record holds.
- *
- * Structurally the desktop's `BotProposalView` (`@canopy/desktop-shared`);
- * this package keeps its own copy so it stays free of desktop types.
- */
 export type BotProposalCardRefusal =
   | 'name_conflict'
   | 'revision_conflict'
@@ -30,24 +22,26 @@ export type BotProposalCardRefusal =
   | 'wake_check_secret'
   | 'wake_check_invisible'
   | 'wake_check_blank'
-  | 'wake_check_too_long';
+  | 'wake_check_too_long'
+  | 'unknown_browser_profile'
+  | 'browser_profile_agent_access_off'
+  | 'browser_profile_not_created';
 
-/**
- * A wake check change (CAN-9816): the proposed command verbatim (null
- * removes it), and the check it replaces. `previousCommand` is null when
- * there was none or it is not shown; `previousCommandHidden` says which, and
- * is null too once the change is applied or the proposal is closed (rule V).
- */
+export interface BotProposalCardBrowserProfile {
+  readonly choice: 'own' | 'named' | 'new' | 'per_task';
+  readonly profileName: string | null;
+  readonly profileUnchecked?: true;
+  readonly newProfileKept?: true;
+}
+
 export interface BotProposalCardWakeCheck {
   readonly routineName: string | null;
   readonly command: string | null;
-  /** The routine had a check when the proposal read it. */
   readonly replacesCheck: boolean;
   readonly previousCommand: string | null;
   readonly previousCommandHidden: 'secret' | 'changed' | null;
 }
 
-/** An instructions change: what it adds, replaces or removes (CAN-8696). */
 export type BotProposalCardInstructionsEdit =
   | { readonly op: 'append'; readonly text: string }
   | {
@@ -58,7 +52,12 @@ export type BotProposalCardInstructionsEdit =
   | { readonly op: 'remove'; readonly find: string };
 
 export interface BotProposalCardSource {
-  readonly kind: 'create' | 'update' | 'instructions' | 'wake_check';
+  readonly kind:
+    | 'create'
+    | 'update'
+    | 'instructions'
+    | 'wake_check'
+    | 'browser_profile';
   readonly state: 'open' | 'accepted' | 'declined' | 'expired';
   readonly botName: string | null;
   readonly name?: string;
@@ -69,30 +68,21 @@ export interface BotProposalCardSource {
   readonly showInSidebar?: boolean;
   readonly pinnedToTop?: boolean;
   readonly instructions?: string;
-  /** CAN-9952: a new Bot's brief, sent as its first message on accept. */
   readonly brief?: string;
-  /** CAN-9952: where the brief is, once the Bot was created. */
   readonly briefState?: 'pending' | 'sent' | 'not_delivered' | 'unknown';
   readonly instructionsEdit?: BotProposalCardInstructionsEdit;
   readonly wakeCheck?: BotProposalCardWakeCheck;
+  readonly browserProfile?: BotProposalCardBrowserProfile;
   readonly expiresAt: string;
   readonly acceptInterrupted: boolean;
   readonly refusal: BotProposalCardRefusal | null;
-  /**
-   * Applied at once because the person's Always allow covers it (CAN-9953).
-   */
   readonly appliedWithoutAsking?: boolean;
-  /** CAN-9953: whether that change can be undone here, or was. */
   readonly undo?: 'available' | 'undone';
-  /** CAN-9953: the host offers Always allow on this card. */
   readonly offersAlwaysAllow?: boolean;
-  /** CAN-9953: the Bot a create made without a card. */
   readonly createdBotId?: string;
-  /** CAN-9969: what a change that was only partly applied did. */
   readonly savedPart?: BotProposalSavedPart;
 }
 
-/** The card's own pending answer and the last failure not about the proposal. */
 export interface BotProposalCardLocal {
   readonly pending: 'accept' | 'decline' | 'undo' | null;
   readonly error:
@@ -115,33 +105,19 @@ export type BotProposalCardPhase =
   | 'outcome_unknown'
   | 'unavailable';
 
-/**
- * Long text a card shows as one plain line (CAN-8925); the preview button
- * opens it in full, rendered as markdown. Text that is sent as a message once
- * the person applies (CAN-9952) is `verbatim` instead: markdown can hide
- * part of it, such as an unused link definition.
- */
 export type BotProposalCardPreview = {
-  /** The icon button's accessible name, such as "Preview instructions". */
   readonly buttonLabel: string;
 } & ({ readonly markdown: string } | { readonly verbatim: string });
 
 export interface BotProposalCardRow {
   readonly label: string;
-  /**
-   * One line of plain text; the card truncates it with an ellipsis. A
-   * `command` row instead shows every character, wrapped, in monospace.
-   */
   readonly value: string;
-  /** Present when the line leaves text out. */
   readonly preview?: BotProposalCardPreview;
-  /** A shell command shown verbatim (CAN-9816): never truncated. */
   readonly command?: true;
 }
 
 export interface BotProposalCardAction {
   readonly label: string;
-  /** `always_allow`: accept, and turn on Always allow (CAN-9953). */
   readonly answer: 'accept' | 'always_allow' | 'decline';
   readonly disabled: boolean;
   readonly busy: boolean;
@@ -149,43 +125,19 @@ export interface BotProposalCardAction {
 
 export interface BotProposalCardModel {
   readonly phase: BotProposalCardPhase;
-  /**
-   * `note`: one compact line for a proposal applied without asking
-   * (CAN-8925), "Applied: instructions for Docs", or "Undone: …" once the
-   * person took it back (CAN-9953); `card` otherwise.
-   */
   readonly variant: 'card' | 'note';
   readonly title: string;
   readonly glyph: BotGlyph | null;
   readonly rows: readonly BotProposalCardRow[];
-  /**
-   * A new Bot's description, shown as one plain line under its name without
-   * a label (CAN-8707); null for changes to an existing Bot, which keep a
-   * labelled Description row.
-   */
   readonly summary: string | null;
-  /** The full description, when the summary line leaves text out. */
   readonly summaryPreview: BotProposalCardPreview | null;
-  /**
-   * The note's preview: the first long text of the change, so an applied
-   * instructions change can still be read in full.
-   */
   readonly notePreview: BotProposalCardPreview | null;
-  /** One sentence about the state; null while the proposal waits. */
   readonly message: string | null;
   readonly intent: 'neutral' | 'attention' | 'positive';
-  /** Alternatives first, the primary last. Empty once answered. */
   readonly actions: readonly BotProposalCardAction[];
-  /** What Always allow covers; null where the card doesn't offer it. */
   readonly alwaysAllowHint: string | null;
-  /**
-   * CAN-9953: the note's Undo, or Open settings for a Bot created without a
-   * card; on a closed card, Undo for the part that was saved (CAN-9969).
-   * Null when neither is offered.
-   */
   readonly undo: {
     readonly label: string;
-    /** Names what it takes back: a chat may show several. */
     readonly accessibleLabel: string;
     readonly busy: boolean;
   } | null;
@@ -199,38 +151,37 @@ export const BOT_PROPOSAL_CARD_LABELS = {
   notNow: 'Not now',
   tryAgain: 'Try again',
   tryingAgain: 'Trying again…',
-  // CAN-9953: the consent on a Bot's and a routine's card. It must say it
-  // covers every Bot: the card it is on is about one.
   alwaysAllow: 'Always allow',
   alwaysAllowHint:
     'Always allow covers most changes to all your Bots and their routines, not just this one. Turn it off in Settings › Permissions.',
   openSettings: 'Open settings',
   appliedPrefix: 'Applied: ',
-  // CAN-9953: taking back a change that applied without asking.
   undonePrefix: 'Undone: ',
   undo: 'Undo',
   undoChanged:
     "Changed since, so it wasn't undone. Edit this Bot in its settings.",
   undoGone: 'This change can no longer be undone.',
   undoFailed: "Couldn't finish undoing this. Select Undo again.",
-  // CAN-9816: what a routine's wake check does, in the card's words.
   wakeCheckEffect:
     'Runs before each scheduled run. If it exits non-zero, the run is skipped.',
   wakeCheckRemoved: 'The routine runs on its schedule without a check.',
-  // The replaced check is shown only after the secret screen (rule S).
   wakeCheckHiddenSecret: 'Not shown because it may hold a secret.',
   wakeCheckHiddenChanged: "Not shown because the routine's wake check changed.",
-  // CAN-9969: a new Bot that was created without all it was proposed with.
+  browserProfileOwn: "This Bot's own profile",
+  browserProfileOwnEffect: "All of this Bot's chats share its logins.",
+  browserProfilePerTask: 'A separate profile for each task',
+  browserProfilePerTaskEffect: 'Each task logs in on its own.',
+  browserProfileNamedUnknown: 'A profile that was deleted',
+  browserProfileNamedUnchecked: "A profile that couldn't be checked",
+  browserProfileEffect: "Every agent in this Bot's chats uses its logins.",
+  browserProfileAgentAccess: "Required for every agent in this Bot's chats",
+  browserProfileNewAgentAccess: "Turned on for every agent in this Bot's chats",
+  browserProfileNewKept: 'Already made and kept; Apply uses it',
   finishInSettings: "Finish it in the Bot's settings.",
   placementChangedMeanwhile:
     'This Bot changed while the changes were being applied. Apply them again.',
 } as const;
 
-/**
- * Whether a card only changes an existing Bot's pins or sidebar placement
- * (CAN-8702): it applies over the Bot as it is now, so a Bot changed during
- * Apply can take Apply again.
- */
 export function isBotProposalCardPlacementOnly(
   source: BotProposalCardSource,
 ): boolean {
@@ -262,7 +213,6 @@ const REFUSAL_MESSAGES: Record<BotProposalCardRefusal, string> = {
     "The Bot's instructions changed after the proposal was made, so it can't be applied as written. Ask for a new proposal.",
   instructions_too_long:
     'This change would make the instructions longer than 200,000 characters. Ask for a shorter change.',
-  // CAN-9816: a wake check's routine, and rule R: the screen at Apply.
   unknown_routine:
     'This routine was deleted or no longer runs on this computer, so there is nothing to change.',
   not_own_routine:
@@ -277,9 +227,14 @@ const REFUSAL_MESSAGES: Record<BotProposalCardRefusal, string> = {
     "This wake check can't be applied because it is empty. To remove a wake check, ask for a proposal that removes it.",
   wake_check_too_long:
     "This wake check can't be applied because it is longer than 20,000 characters. Ask for a shorter one.",
+  unknown_browser_profile:
+    'This browser profile was deleted, so the Bot can no longer use it. Ask for a new proposal.',
+  browser_profile_agent_access_off:
+    "Agents can't use this browser profile. Turn on agent access for it in Settings, then select Apply again.",
+  browser_profile_not_created:
+    "The new browser profile couldn't be made, so nothing changed. Ask for a new proposal.",
 };
 
-/** CAN-9952: an accepted new Bot's sentence, by where its brief is. */
 const BRIEF_MESSAGES = {
   none: 'Bot created.',
   pending: 'Bot created. Sending its first message…',
@@ -289,17 +244,8 @@ const BRIEF_MESSAGES = {
     'Bot created. Check its chat to see whether its first message arrived.',
 } as const;
 
-/**
- * A plain line longer than this may not fit the card's one line, so it gets
- * a preview button too.
- */
 export const BOT_PROPOSAL_CARD_LINE_CHARS = 80;
 
-/**
- * Long author-written text as one plain line (CAN-8925): its first line
- * that shows text, markdown removed. A preview carries the full text when
- * the line leaves anything out.
- */
 function longText(
   label: string,
   text: string,
@@ -313,7 +259,6 @@ function longText(
     : { label, value };
 }
 
-/** A new Bot's brief: the line as any long text, the preview exact. */
 function briefRow(brief: string): BotProposalCardRow {
   const { label, value, preview } = longText(
     'First message',
@@ -353,7 +298,6 @@ function instructionRows(
   }
 }
 
-/** Refusals another click can get past once the person fixes the cause. */
 const RETRYABLE_REFUSALS: ReadonlySet<BotProposalCardRefusal> = new Set([
   'name_conflict',
   'unknown_project',
@@ -370,10 +314,6 @@ function placement(source: BotProposalCardSource): string | null {
   return `${value.charAt(0).toUpperCase()}${value.slice(1)}`;
 }
 
-/**
- * The replaced check's row value: the command verbatim, or why it is not
- * shown; null when the routine had none.
- */
 function previousWakeCheckRow(
   check: BotProposalCardWakeCheck,
   label: string,
@@ -390,7 +330,6 @@ function previousWakeCheckRow(
   };
 }
 
-/** A wake check's rows (CAN-9816): every shown command verbatim. */
 function wakeCheckRows(check: BotProposalCardWakeCheck): BotProposalCardRow[] {
   const removed = check.command === null;
   const previous = previousWakeCheckRow(
@@ -416,7 +355,54 @@ function wakeCheckRows(check: BotProposalCardWakeCheck): BotProposalCardRow[] {
   ];
 }
 
+function browserProfileRows(
+  change: BotProposalCardBrowserProfile,
+): BotProposalCardRow[] {
+  const labels = BOT_PROPOSAL_CARD_LABELS;
+  switch (change.choice) {
+    case 'own':
+      return [
+        { label: 'Browser profile', value: labels.browserProfileOwn },
+        { label: 'What it does', value: labels.browserProfileOwnEffect },
+      ];
+    case 'per_task':
+      return [
+        { label: 'Browser profile', value: labels.browserProfilePerTask },
+        { label: 'What it does', value: labels.browserProfilePerTaskEffect },
+      ];
+    case 'named':
+      return [
+        {
+          label: 'Browser profile',
+          value:
+            change.profileName ??
+            (change.profileUnchecked === true
+              ? labels.browserProfileNamedUnchecked
+              : labels.browserProfileNamedUnknown),
+        },
+        { label: 'What it does', value: labels.browserProfileEffect },
+        { label: 'Agent access', value: labels.browserProfileAgentAccess },
+      ];
+    case 'new':
+      return [
+        {
+          label: 'New browser profile',
+          value: change.profileName ?? 'New profile',
+        },
+        { label: 'What it does', value: labels.browserProfileEffect },
+        { label: 'Agent access', value: labels.browserProfileNewAgentAccess },
+        ...(change.newProfileKept === true
+          ? [{ label: 'Profile', value: labels.browserProfileNewKept }]
+          : []),
+      ];
+  }
+}
+
 function rows(source: BotProposalCardSource): BotProposalCardRow[] {
+  if (source.kind === 'browser_profile')
+    return source.browserProfile === undefined
+      ? []
+      : browserProfileRows(source.browserProfile);
   if (source.kind === 'wake_check')
     return source.wakeCheck === undefined
       ? []
@@ -428,7 +414,6 @@ function rows(source: BotProposalCardSource): BotProposalCardRow[] {
   const result: BotProposalCardRow[] = [];
   if (source.kind === 'update' && source.name !== undefined)
     result.push({ label: 'New name', value: source.name });
-  // A new Bot's description is the card's summary line, not a row.
   if (source.kind === 'update' && source.description !== undefined)
     result.push(
       source.description === null || source.description.trim() === ''
@@ -444,8 +429,6 @@ function rows(source: BotProposalCardSource): BotProposalCardRow[] {
     });
   if (source.pinsRemoved.length > 0)
     result.push({ label: 'Unpin from', value: source.pinsRemoved.join(', ') });
-  // A new Bot shows in the sidebar, not at the top, unless asked otherwise;
-  // that default needs no row (CAN-8707).
   const defaultPlacement =
     source.kind === 'create' &&
     source.showInSidebar !== false &&
@@ -463,15 +446,12 @@ function rows(source: BotProposalCardSource): BotProposalCardRow[] {
   return result;
 }
 
-/**
- * What a change applied without asking changed (CAN-9953), such as
- * "description and avatar"; never the new text itself.
- */
 function changedFields(source: BotProposalCardSource): string {
   const placementFields =
     source.showInSidebar !== undefined || source.pinnedToTop !== undefined;
   const fields = [
     ...(source.kind === 'instructions' ? ['instructions'] : []),
+    ...(source.kind === 'browser_profile' ? ['browser profile'] : []),
     ...(source.name !== undefined ? ['name'] : []),
     ...(source.description !== undefined ? ['description'] : []),
     ...(source.glyph !== undefined ? ['avatar'] : []),
@@ -483,14 +463,12 @@ function changedFields(source: BotProposalCardSource): string {
   return joinChangedFields(fields);
 }
 
-/** "name", "name and prompt", "name, schedule and prompt". */
 export function joinChangedFields(fields: readonly string[]): string {
   const last = fields.at(-1) ?? 'changes';
   const rest = fields.slice(0, -1);
   return rest.length === 0 ? last : `${rest.join(', ')} and ${last}`;
 }
 
-/** The note's sentence after an Undo that didn't go through. */
 function undoMessage(error: BotProposalCardLocal['error']): string | null {
   switch (error) {
     case null:
@@ -504,7 +482,6 @@ function undoMessage(error: BotProposalCardLocal['error']): string | null {
   }
 }
 
-/** Undo, unless it was refused for good: gone until the chat is read again. */
 function undoButton(
   source: BotProposalCardSource,
   local: BotProposalCardLocal,
@@ -534,14 +511,12 @@ function phaseOf(
     return source.refusal === 'chat_archived' ? 'refused' : 'expired';
   if (source.acceptInterrupted || local.error === 'outcome_unknown')
     return 'outcome_unknown';
-  // Lapsed since it was read; main marks it expired on its next read.
   if (Date.parse(source.expiresAt) <= nowMs) return 'expired';
   if (local.error === 'unavailable') return 'unavailable';
   if (source.refusal !== null) return 'refused';
   return 'open';
 }
 
-/** The card for one proposal; `nowMs` decides only a lapsed expiry. */
 export function deriveBotProposalCardModel(
   source: BotProposalCardSource,
   local: BotProposalCardLocal,
@@ -557,7 +532,9 @@ export function deriveBotProposalCardModel(
       ? `Instructions for ${source.botName ?? 'a Bot'}`
       : source.kind === 'wake_check'
         ? `Wake check for ${source.wakeCheck?.routineName ?? 'a routine'}`
-        : `Changes to ${source.botName ?? 'a Bot'}`;
+        : source.kind === 'browser_profile'
+          ? `Browser profile for ${source.botName ?? 'a Bot'}`
+          : `Changes to ${source.botName ?? 'a Bot'}`;
   const primary = (
     busy: boolean,
     disabled: boolean,
@@ -579,7 +556,6 @@ export function deriveBotProposalCardModel(
     disabled,
     busy: false,
   });
-  /** The waiting card's buttons, Always allow only where it is offered. */
   const answers = (
     busy: boolean,
     disabled: boolean,
@@ -624,8 +600,6 @@ export function deriveBotProposalCardModel(
     alwaysAllowHint: null,
     undo: null,
   } as const;
-  // CAN-9969: a card for a change that was only partly applied says so in
-  // every state that says anything, never that nothing changed.
   const part = source.savedPart;
   const saved =
     part === undefined
@@ -633,7 +607,6 @@ export function deriveBotProposalCardModel(
       : botProposalSavedSentence(part, source.undo === 'undone');
   const afterSaved = (message: string): string =>
     saved === null ? message : `${saved} ${message}`;
-  // The saved part's Undo, once the card is closed, and why it didn't work.
   const undoError =
     saved !== null && source.undo === 'available'
       ? undoMessage(local.error)
@@ -652,7 +625,6 @@ export function deriveBotProposalCardModel(
   });
   switch (phase) {
     case 'accepting':
-      // Both disabled while the answer is out, so a second click sends nothing.
       return {
         ...base,
         message: null,
@@ -678,8 +650,6 @@ export function deriveBotProposalCardModel(
         ...answers(false, true),
       };
     case 'accepted':
-      // CAN-8925: applied without asking, it is one compact line. A new Bot
-      // has no undo: deleting it stays in its settings (CAN-9953).
       if (create && source.appliedWithoutAsking === true) {
         const name = source.name ?? 'a Bot';
         return {
@@ -774,13 +744,10 @@ export function deriveBotProposalCardModel(
     case 'refused': {
       const refusal = source.refusal ?? 'invalid_input';
       const final = source.state !== 'open';
-      // A pins and sidebar change rereads the Bot on every Apply, so a Bot
-      // that changed during the last one can take the next (CAN-8702).
       const placementRetry = placementOnly && refusal === 'revision_conflict';
       const retry =
         !final && (placementRetry || RETRYABLE_REFUSALS.has(refusal));
       const message =
-        // A Bot that was created needs no new proposal.
         create && part !== undefined && part.saved.length > 0 && !final
           ? `${saved} ${BOT_PROPOSAL_CARD_LABELS.finishInSettings}`
           : afterSaved(

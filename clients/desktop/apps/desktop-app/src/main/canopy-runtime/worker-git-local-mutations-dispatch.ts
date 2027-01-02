@@ -7,7 +7,6 @@ export type WorkerGitLocalMutationDispatcher = Pick<
 >;
 let activeLocalGitDispatcher: DesktopCanopyDispatcher | null = null;
 
-/** Composition owns admission; an older runtime cannot clear a newer one. */
 export function registerLocalGitMutationDispatcher(
   dispatcher: DesktopCanopyDispatcher,
 ): () => void {
@@ -18,7 +17,6 @@ export function registerLocalGitMutationDispatcher(
   };
 }
 
-/** The registered desktop dispatcher, or an unavailable error. */
 export function activeLocalGitMutationDispatcher(): WorkerGitLocalMutationDispatcher {
   if (activeLocalGitDispatcher?.state !== 'accepting')
     throw canopyUnavailableError(

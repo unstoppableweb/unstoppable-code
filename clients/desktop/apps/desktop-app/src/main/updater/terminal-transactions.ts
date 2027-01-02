@@ -5,7 +5,6 @@ interface TerminalTransactionTrackerOptions {
   terminal: Pick<WorkerTerminalPort, 'addEventListener' | 'list'>;
   transactionProcessNames: readonly string[];
   onIdle: () => void;
-  /** Readiness must reset its debounce when a transaction starts, too. */
   onBusyChange?: (busy: boolean) => void;
 }
 
@@ -14,8 +13,6 @@ export interface TerminalTransactionTracker {
   dispose(): void;
 }
 
-// Same normalization as core-runtime's terminal/running-detector.ts. Keep the
-// tracker independent of the engine and its native PTY dependencies.
 function normalizeProcessName(value: string | null | undefined): string {
   return win32
     .basename(posix.basename(value?.trim() ?? ''))
@@ -23,7 +20,6 @@ function normalizeProcessName(value: string | null | undefined): string {
     .replace(/\.exe$/, '');
 }
 
-/** Tracks both in-process and daemon terminals without replacing the IPC sink. */
 export function createTerminalTransactionTracker({
   terminal,
   transactionProcessNames,
@@ -57,8 +53,6 @@ export function createTerminalTransactionTracker({
       update(event.payload.terminalId, false, null);
     }
   });
-  // Subscribe before taking the one-time snapshot so list()'s own synchronous
-  // runningChanged events are not lost. Never list on an idle/readiness check.
   try {
     for (const session of terminal.list()) {
       update(session.id, session.running === true, session.processName);

@@ -28,7 +28,7 @@ import { resolveCachedConnectorScope } from '../plugins/connector-scope';
 import { readInstalledOverlayInDaemon } from '../lib/daemon-organization-layer-route';
 import { pluginDefaultsWorkspaceId } from '../plugins/plugin-defaults-revision';
 import { observeOrganizationLayer } from '../organization-capabilities/service';
-import { disabledInstalledItemIntentKeys } from './disabled-installed-item-intents';
+import { disabledInstalledItemIntentKeys } from '@canopy/core-runtime/node/catalog/installed-items/disabled-installed-item-intents';
 
 const VALID_COLLECTION_ID = /^[a-f0-9-]+$/;
 type McpServerRef = NonNullable<
@@ -76,7 +76,6 @@ export async function scopePluginSelections(
   requested: WorkspaceContext | null | undefined,
   preferences: PreferencesData,
 ): Promise<ChatTabPluginSelections> {
-  // undefined follows the applied host context. null is explicitly unscoped.
   const context =
     requested === undefined ? getWorkspaceScopingContext() : requested;
   const contextService = getWorkspaceContextService();
@@ -131,8 +130,6 @@ export async function scopePluginSelections(
     undefined,
   ).selections;
 
-  // Index entries carry no ownership. Resolve it once per project, then give
-  // the same value to the chat resolver so scope and inheritance agree.
   const entries = await readWorkspaceIndexEntries();
   const projectIds = Array.from(
     new Set(
@@ -161,8 +158,6 @@ export async function scopePluginSelections(
     ) {
       return undefined;
     }
-    // A changed owner, lost grant or failed verification excludes this
-    // project's entire layer. Other projects can still contribute.
     observeOrganizationLayer(projectId, workspaceScope);
     const overlay = await readInstalledOverlayInDaemon(
       projectId,
@@ -180,8 +175,6 @@ export async function scopePluginSelections(
       allowed,
     ).selections;
   });
-  // Collect the project refs first so union deduplication runs once, even
-  // when hundreds of projects inherit the same global layer.
   const projectSelections = {
     collectionIds: layers.flatMap((layer) => layer?.collectionIds ?? []),
     pluginRefs: layers.flatMap((layer) => layer?.pluginRefs ?? []),

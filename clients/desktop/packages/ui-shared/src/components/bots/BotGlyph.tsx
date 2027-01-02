@@ -1,55 +1,56 @@
 'use client';
 
-import { useRef, useState, type JSX } from 'react';
+import {
+  useEffect,
+  useMemo,
+  useState,
+  type JSX,
+  type ReactNode,
+  type Ref,
+} from 'react';
 import {
   botGlyphColor,
-  botImageSource,
+  botPictureSource,
   type BotGlyph as BotGlyphValue,
 } from '@canopy/protocol/bot-glyph';
 import { AppAdvisorIcon, Bot } from '../../icons/AppIcons';
 import type { IconSize } from '../../icons/icon-size';
-import { deriveBotColors } from '../../lib/bot-colors';
+import { deriveBotColors, type BotColorTheme } from '../../lib/bot-colors';
+import { useContinuousMotion } from '../../lib/continuous-motion';
 import {
   REPLAY_BLOCK_CLASS,
   REPLAY_MASK_CLASS,
 } from '../../lib/replay-privacy';
+import { BotShapeMark } from './BotShapeMark';
+import { bitmapAvatarSource } from './bot-portraits';
+import { BOT_GLYPH_STROKE, readBotShape } from './bot-shapes';
+import { botTileAvatarSvg } from './bot-tile-avatar';
 import { BOT_ICON_OPTIONS } from './bot-icons';
+import { useBotImagesWithheld } from './BotIdentityDirectory';
 import { useBotColorTheme } from './useBotColorTheme';
 
 export type BotGlyphSize = 'xs' | 'sm' | 'md' | 'lg' | 'xl';
 export interface BotGlyphProps {
   readonly value: BotGlyphValue;
   readonly size?: BotGlyphSize;
-  /** Omit beside a visible Bot name; decorative by default. */
   readonly label?: string;
-  /**
-   * `false` draws an emoji on its own, without the muted tile behind it, as
-   * a sidebar row does. The default and icon glyphs keep their tiles.
-   */
-  readonly emojiTile?: boolean;
+  readonly botId?: string;
+  readonly standIn?: boolean;
+  readonly working?: boolean;
+  readonly fallback?: ReactNode;
 }
 const SIDE = {
   xs: 'h-4 w-4',
   sm: 'h-5 w-5',
   md: 'h-8 w-8',
   lg: 'h-12 w-12',
-  // A shared Bot's landing card (CAN-10052).
   xl: 'h-16 w-16',
 } as const;
-const CORNER = {
-  xs: 'rounded',
-  sm: 'rounded-md',
-  md: 'rounded-lg',
-  lg: 'rounded-xl',
-  xl: 'rounded-2xl',
-} as const;
-// The DESIGN.md scale takes precedence over the mock's off-scale 11/13/26px.
 const ICON: Readonly<Record<BotGlyphSize, IconSize>> = {
   xs: 'xs',
   sm: 'xs',
   md: 'lg',
   lg: '2xl',
-  // The icon scale stops at 24px.
   xl: '2xl',
 };
 const EMOJI = {
@@ -60,57 +61,134 @@ const EMOJI = {
   xl: 'text-3xl',
 } as const;
 
-/**
- * User identity exception: an emoji is content, never a control/status icon.
- * The emoji field is user text, so session replay masks it, as it masks the
- * Bot name; manifest icons are fixed artwork and stay visible. An image
- * avatar (CAN-9943) is user content too: replay blocks it, and it draws in
- * a circle. Its bytes were checked when the glyph was read; an image whose
- * body still fails to decode falls back to the default mark.
- */
-export function BotGlyph({
+function WorkingRing(): JSX.Element {
+  const motionRef = useContinuousMotion<HTMLSpanElement>();
+  return (
+    <span
+      ref={motionRef}
+      className="pointer-events-none absolute -inset-1/8 animate-ring-spin fg-primary motion-reduce:animate-none"
+      aria-hidden="true"
+    >
+      <svg
+        viewBox="0 0 40 40"
+        className="size-full -rotate-90"
+        fill="none"
+        stroke="currentColor"
+        strokeWidth={1.5}
+      >
+        <circle cx="20" cy="20" r="18.75" opacity=".2" />
+        <circle
+          cx="20"
+          cy="20"
+          r="18.75"
+          strokeLinecap="round"
+          strokeDasharray="35 83"
+        />
+      </svg>
+    </span>
+  );
+}
+
+export function BotGlyph(props: BotGlyphProps): JSX.Element {
+  const [host, setHost] = useState<HTMLSpanElement | null>(null);
+  const hostRef = useMemo(() => ({ current: host }), [host]);
+  const theme = useBotColorTheme(hostRef);
+  const color = botGlyphColor(props.value);
+  return (
+    <BotGlyphTile
+      {...props}
+      ref={setHost}
+      theme={theme}
+      accent={color && theme ? deriveBotColors(color, theme).swatch : undefined}
+    />
+  );
+}
+
+export function BotGlyphTile({
+  ref,
+  theme,
+  accent,
+  appearance = 'avatar',
   value,
+  botId,
+  working = false,
   size = 'sm',
   label,
-  emojiTile = true,
-}: BotGlyphProps): JSX.Element {
-  const ref = useRef<HTMLSpanElement>(null);
-  const theme = useBotColorTheme(ref);
+  standIn = false,
+  fallback,
+}: BotGlyphProps & {
+  readonly ref?: Ref<HTMLSpanElement>;
+  readonly theme?: BotColorTheme | null;
+  readonly accent?: string;
+  readonly appearance?: 'avatar' | 'choice';
+}): JSX.Element {
+  const withheld = useBotImagesWithheld();
   const [brokenSource, setBrokenSource] = useState<string | null>(null);
-  const source = value.kind === 'image' ? botImageSource(value) : null;
+  useEffect(() => {
+    if (brokenSource === null) return undefined;
+    const retry = (): void => setBrokenSource(null);
+    window.addEventListener('online', retry);
+    return (): void => window.removeEventListener('online', retry);
+  }, [brokenSource]);
+  const stored = botPictureSource(value);
+  const picture = stored !== null && stored !== brokenSource ? stored : null;
+  const tiled =
+    value.kind === 'default' &&
+    picture === null &&
+    botId !== undefined &&
+    (standIn || !withheld);
+  const botShape = readBotShape(value);
+  const drawn = useMemo(
+    () =>
+      tiled && botId && theme
+        ? `data:image/svg+xml;charset=utf-8,${encodeURIComponent(botTileAvatarSvg(botId, theme))}`
+        : null,
+    [tiled, botId, theme],
+  );
+  const source = picture ?? drawn ?? bitmapAvatarSource(value) ?? null;
   const image = source !== null && source !== brokenSource ? source : null;
-  const color = botGlyphColor(value);
-  const colors = color && theme ? deriveBotColors(color, theme) : null;
   const Glyph =
-    value.kind === 'icon'
+    value.kind === 'icon' && !image
       ? (BOT_ICON_OPTIONS.find((option) => option.name === value.name)?.icon ??
         Bot)
       : value.kind === 'emoji' || image
         ? null
         : AppAdvisorIcon;
-  const tile =
-    (value.kind === 'emoji' && !emojiTile) || image ? '' : 'bg-muted ';
-  const shape = image ? 'overflow-hidden rounded-full' : CORNER[size];
-  return (
+  if (fallback !== undefined && value.kind === 'default' && !image && !tiled)
+    return <>{fallback}</>;
+  const surface =
+    image && value.kind !== 'icon'
+      ? ''
+      : value.kind === 'default' || value.kind === 'image'
+        ? 'bg-muted fg-secondary'
+        : appearance === 'choice'
+          ? 'bg-depth fg-primary'
+          : 'bg-accent fg-emphasis';
+  const avatar = (
     <span
       ref={ref}
       role={label ? 'img' : undefined}
       aria-label={label}
       aria-hidden={label ? undefined : true}
-      className={`inline-flex shrink-0 select-none items-center justify-center ${tile}fg-secondary leading-none ${SIDE[size]} ${shape}`}
-      style={
-        colors && value.kind === 'icon'
-          ? { color: colors.ink, backgroundColor: colors.tile }
-          : undefined
-      }
+      className={`inline-flex shrink-0 select-none items-center justify-center overflow-hidden rounded-full leading-none ${SIDE[size]} ${surface}`}
+      style={{
+        backgroundColor: appearance === 'avatar' ? accent : undefined,
+      }}
     >
-      {Glyph ? (
-        <Glyph size={ICON[size]} aria-hidden="true" />
+      {botShape ? (
+        <BotShapeMark shape={botShape} working={working} />
+      ) : Glyph ? (
+        <Glyph
+          size={ICON[size]}
+          drawnStrokeWidth={BOT_GLYPH_STROKE}
+          aria-hidden="true"
+        />
       ) : image ? (
         <img
           src={image}
           alt=""
           draggable={false}
+          referrerPolicy="no-referrer"
           className={`h-full w-full object-cover ${REPLAY_BLOCK_CLASS}`}
           onError={() => setBrokenSource(image)}
         />
@@ -119,6 +197,13 @@ export function BotGlyph({
           {value.emoji}
         </span>
       ) : null}
+    </span>
+  );
+  if (!botId) return avatar;
+  return (
+    <span className="relative inline-flex">
+      {avatar}
+      {working && !botShape && <WorkingRing />}
     </span>
   );
 }

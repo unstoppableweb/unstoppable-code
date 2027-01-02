@@ -1,5 +1,4 @@
 import { CanopyClientError } from '@canopy/core-client';
-import { hostPlatformOperatingSystem } from '@canopy/core-platform';
 import {
   CanopyOperationError,
   type PlatformOperatingSystem,
@@ -34,32 +33,11 @@ import {
   daemonUnreachableReason,
   markUnreachable,
 } from '../canopy-runtime/electron-daemon-connection';
+import { isReadLeaseLost } from '../canopy-runtime/daemon-read-lease';
 import { getElectronDaemonHealth } from '../canopy-runtime/electron-daemon-health';
 import type { ElectronDaemonClient } from '../canopy-runtime/electron-daemon-host';
 import { isAppManagedChatWorkspace } from './paths';
 
-/**
- * Electron main's daemon route for worktree activity reads (CAN-9912):
- * - `worktree:activity-entities` -> `core.worktree.activityEntities.list`
- * - `activity:file-diff` -> `core.worktree.activityFileDiff.get`
- * - `activity:turn-file-diff` -> `core.worktree.activityTurnFileDiff.get`
- * - `activity:read-workflow-run` -> `core.worktree.activityWorkflowRun.read`
- * - `activity:read-workflow-agent-transcript` ->
- *   `core.worktree.activityWorkflowAgentTranscript.read`
- * - `activity:read-full-output` -> `core.worktree.activityFullOutput.read`
- *   (CAN-8398; main checks the caller and path first)
- *
- * Pure read-only route selected on macOS, Linux, and Windows. An unselected
- * host, a viewer or sentinel workspace, an older daemon that does not
- * advertise the operation (or answers `capability_unavailable`), or a
- * non-proven attached peer (`permission_denied`) reads Electron main's
- * in-process projection. A latched or unreachable daemon (host setup
- * included), a session that closes under the read, or a lapsed lease is
- * refused as unavailable and runs nothing in process (CAN-9913 PR 7.11c).
- * Any other typed refusal propagates unchanged.
- */
-
-/** Which hosts read worktree activity from the daemon. macOS, Linux and Windows. */
 export const DAEMON_WORKTREE_ACTIVITY_PLATFORMS: Readonly<
   Record<PlatformOperatingSystem, boolean>
 > = {
@@ -75,26 +53,7 @@ const WORKFLOW_RUN_OPERATION = 'core.worktree.activityWorkflowRun.read';
 const WORKFLOW_AGENT_TRANSCRIPT_OPERATION =
   'core.worktree.activityWorkflowAgentTranscript.read';
 const FULL_OUTPUT_OPERATION = 'core.worktree.activityFullOutput.read';
-const LEASE_REQUIRED_MESSAGE =
-  'This operation requires a live client lease on this connection.';
-
 let owner = new AbortController();
-
-function hostPlatform(): PlatformOperatingSystem | null {
-  try {
-    return hostPlatformOperatingSystem();
-  } catch {
-    return null;
-  }
-}
-
-/** Reads only local state: a host the table selects. */
-export function selectDaemonWorktreeActivity(): boolean {
-  const platform = hostPlatform();
-  return (
-    platform !== null && DAEMON_WORKTREE_ACTIVITY_PLATFORMS[platform] === true
-  );
-}
 
 function unavailableActivityError(operation: string): CanopyOperationError {
   const codeByOperation: Readonly<
@@ -122,11 +81,6 @@ function unavailableActivityError(operation: string): CanopyOperationError {
   });
 }
 
-/**
- * A workspace whose activity data lives under `<dataRoot>/workspaces/<id>/`.
- * Viewer replicas, bots, reserved sentinels, and app-managed chat projects stay
- * on Electron main's in-process path.
- */
 export function isDaemonWorktreeActivityWorkspaceId(
   workspaceId: unknown,
 ): workspaceId is string {
@@ -149,20 +103,9 @@ function errorPayload(error: unknown): CanopyErrorPayload | undefined {
     : undefined;
 }
 
-/** An older daemon or a non-proven attached peer: read in process. */
 function isFallbackRefusal(error: unknown): boolean {
   const kind = errorPayload(error)?.kind;
   return kind === 'capability_unavailable' || kind === 'permission_denied';
-}
-
-/** A lapsed lease, which no activity read answers on its own. */
-function isLeaseRefusal(error: unknown): boolean {
-  const payload = errorPayload(error);
-  return (
-    payload?.kind === 'not_found' &&
-    payload.code === undefined &&
-    payload.message === LEASE_REQUIRED_MESSAGE
-  );
 }
 
 async function acquireSession(): Promise<ElectronDaemonClient> {
@@ -219,7 +162,7 @@ async function runActivityQuery<T>(
       getElectronDaemonHealth().noteFallback('worktree_activity', reason);
       throw unavailableActivityError(operation);
     }
-    if (isLeaseRefusal(error)) throw unavailableActivityError(operation);
+    if (isReadLeaseLost(error)) throw unavailableActivityError(operation);
     if (isFallbackRefusal(error)) return inProcess();
     throw error instanceof CanopyClientError
       ? new CanopyOperationError(error.payload, error)
@@ -228,10 +171,6 @@ async function runActivityQuery<T>(
   return outcome.answered ? outcome.value : inProcess();
 }
 
-/**
- * Worktree activity entities: the daemon's answer where selected and eligible,
- * else `inProcess`.
- */
 export async function readWorktreeActivityEntitiesInDaemon(
   params: {
     readonly workspaceId: string;
@@ -242,8 +181,7 @@ export async function readWorktreeActivityEntitiesInDaemon(
 ): Promise<RemoteControlEntityEnvelope[]> {
   if (
     !isDaemonWorktreeActivityWorkspaceId(params.workspaceId) ||
-    !isValidId(params.worktreeId) ||
-    !selectDaemonWorktreeActivity()
+    !isValidId(params.worktreeId)
   ) {
     return inProcess();
   }
@@ -263,10 +201,6 @@ export async function readWorktreeActivityEntitiesInDaemon(
   );
 }
 
-/**
- * Activity file diff (`activity:file-diff`): the daemon's answer where
- * selected and eligible, else `inProcess`.
- */
 export async function readActivityFileDiffInDaemon(
   params: {
     readonly workspaceId: string;
@@ -280,8 +214,7 @@ export async function readActivityFileDiffInDaemon(
 ): Promise<CoreWorktreeActivityFileDiffResult> {
   if (
     !isDaemonWorktreeActivityWorkspaceId(params.workspaceId) ||
-    !isValidId(params.worktreeId) ||
-    !selectDaemonWorktreeActivity()
+    !isValidId(params.worktreeId)
   ) {
     return inProcess();
   }
@@ -302,10 +235,6 @@ export async function readActivityFileDiffInDaemon(
   );
 }
 
-/**
- * Activity turn file diff (`activity:turn-file-diff`): the daemon's answer
- * where selected and eligible, else `inProcess`.
- */
 export async function readActivityTurnFileDiffInDaemon(
   params: {
     readonly workspaceId: string;
@@ -319,8 +248,7 @@ export async function readActivityTurnFileDiffInDaemon(
 ): Promise<CoreWorktreeActivityFileDiffResult> {
   if (
     !isDaemonWorktreeActivityWorkspaceId(params.workspaceId) ||
-    !isValidId(params.worktreeId) ||
-    !selectDaemonWorktreeActivity()
+    !isValidId(params.worktreeId)
   ) {
     return inProcess();
   }
@@ -339,10 +267,6 @@ export async function readActivityTurnFileDiffInDaemon(
   );
 }
 
-/**
- * Activity workflow run read (`activity:read-workflow-run`): the daemon's
- * answer where selected, else `inProcess`.
- */
 export async function readActivityWorkflowRunInDaemon(
   params: {
     readonly transcriptDir: string;
@@ -350,9 +274,6 @@ export async function readActivityWorkflowRunInDaemon(
   },
   inProcess: () => Promise<CoreWorktreeActivityWorkflowRunState | null>,
 ): Promise<CoreWorktreeActivityWorkflowRunState | null> {
-  if (!selectDaemonWorktreeActivity()) {
-    return inProcess();
-  }
   return runActivityQuery(
     WORKFLOW_RUN_OPERATION,
     async (session) => {
@@ -366,11 +287,6 @@ export async function readActivityWorkflowRunInDaemon(
   );
 }
 
-/**
- * Activity workflow agent transcript read
- * (`activity:read-workflow-agent-transcript`): the daemon's answer where
- * selected, else `inProcess`.
- */
 export async function readActivityWorkflowAgentTranscriptInDaemon(
   params: {
     readonly transcriptDir: string;
@@ -378,9 +294,6 @@ export async function readActivityWorkflowAgentTranscriptInDaemon(
   },
   inProcess: () => Promise<ActivityReadWorkflowAgentTranscriptResponse>,
 ): Promise<ActivityReadWorkflowAgentTranscriptResponse> {
-  if (!selectDaemonWorktreeActivity()) {
-    return inProcess();
-  }
   return runActivityQuery(
     WORKFLOW_AGENT_TRANSCRIPT_OPERATION,
     async (session) => {
@@ -400,19 +313,10 @@ export async function readActivityWorkflowAgentTranscriptInDaemon(
   );
 }
 
-/**
- * A background output file's newest lines (`activity:read-full-output`,
- * CAN-8398): the daemon's answer where selected, else `inProcess`. The path
- * is one main already checked for a local caller; the daemon checks it again
- * against its own temp folders.
- */
 export async function readActivityFullOutputInDaemon(
   params: { readonly outputFile: string },
   inProcess: () => Promise<ActivityReadFullOutputResponse>,
 ): Promise<ActivityReadFullOutputResponse> {
-  if (!selectDaemonWorktreeActivity()) {
-    return inProcess();
-  }
   return runActivityQuery(
     FULL_OUTPUT_OPERATION,
     async (session) => {
@@ -425,7 +329,6 @@ export async function readActivityFullOutputInDaemon(
   );
 }
 
-/** Tests only: abort and reset the shared main-process activity read session. */
 export function resetDaemonWorktreeActivitySessionForTests(): void {
   owner.abort();
   owner = new AbortController();

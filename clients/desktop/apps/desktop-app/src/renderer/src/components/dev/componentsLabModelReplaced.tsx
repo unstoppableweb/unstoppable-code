@@ -79,15 +79,6 @@ const cases: readonly Case[] = [
     dismissible: false,
   },
   {
-    label: 'Workflow monitor row, unavailable',
-    storedModelLabel: 'Claude Opus 4.1',
-    inUseModelLabel: 'Claude Haiku 4.5',
-    status: 'unavailable',
-    localModel: false,
-    scope: 'workflowMonitor',
-    dismissible: false,
-  },
-  {
     label: 'Credits chats, unavailable, long names at narrow width',
     storedModelLabel: 'Qwen 2.5 Coder 32B Instruct (quantized)',
     inUseModelLabel: 'Claude Sonnet 4.5 (1M context)',

@@ -1,44 +1,22 @@
 import { StringDecoder } from 'node:string_decoder';
-import { MergedSecretRedactor } from './merged-redactor';
+import { MergedSecretRedactor } from '@canopy/core-runtime/node/agent/secrets/merged-redactor';
 
-/**
- * The most a RunWithSecrets stream returns, as Claude's Bash tool caps its
- * output (30,000 characters). Longer output keeps its start and its end.
- */
 export const RUN_WITH_SECRETS_OUTPUT_MAX_CHARS = 30_000;
 
-/**
- * The most raw text a stream keeps until the command ends, so it can be
- * redacted again if the chat's secrets change while the command runs.
- */
 export const RUN_WITH_SECRETS_RAW_MAX_CHARS = 1_000_000;
 
-/** Returned instead of output that can't be checked against new secrets. */
 export const RUN_WITH_SECRETS_OUTPUT_WITHHELD_LONG =
   "[Output withheld: this chat's secrets changed while the command ran, and its output was too long to check again.]";
 
-/** Returned instead of output when a value it must hide can't be read back. */
 export const RUN_WITH_SECRETS_OUTPUT_WITHHELD_UNREADABLE =
   "[Output withheld: a secret this chat holds couldn't be read back to hide it.]";
 
-/** Keeps the first and the last half of `text` past the output cap. */
 function truncate(text: string): string {
   if (text.length <= RUN_WITH_SECRETS_OUTPUT_MAX_CHARS) return text;
   const half = RUN_WITH_SECRETS_OUTPUT_MAX_CHARS / 2;
   return `${text.slice(0, half)}\n\n[${text.length - RUN_WITH_SECRETS_OUTPUT_MAX_CHARS} characters of output truncated]\n\n${text.slice(text.length - half)}`;
 }
 
-/**
- * One output stream of a RunWithSecrets command. Bytes are decoded and
- * passed through the secret redactor as they arrive; only redacted text is
- * kept for the result, bounded to its first and last half past the cap.
- *
- * The raw text is also kept, up to {@link RUN_WITH_SECRETS_RAW_MAX_CHARS},
- * until the command ends, and never leaves this object: when the chat came
- * to hold new values while the command ran, the result is the raw text
- * redacted once against every value, then cut, so a new value is matched
- * against the original text and not against text already redacted or cut.
- */
 export class RedactedOutput {
   private readonly decoder = new StringDecoder('utf8');
   private readonly redactor: MergedSecretRedactor;
@@ -56,7 +34,6 @@ export class RedactedOutput {
     this.redactor = new MergedSecretRedactor(groups);
   }
 
-  /** Values redacted from the returned text. */
   get redactions(): number {
     return this.finalRedactions ?? this.redactor.redactions;
   }
@@ -65,10 +42,6 @@ export class RedactedOutput {
     this.take(this.decoder.write(chunk));
   }
 
-  /**
-   * Flushes the decoder and the redactor's carry and returns the stream.
-   * `fresh` holds the values the chat came to hold while the command ran.
-   */
   finish(fresh: ReadonlyArray<Readonly<Record<string, string>>> = []): string {
     this.take(this.decoder.end());
     this.keep(this.redactor.flush());

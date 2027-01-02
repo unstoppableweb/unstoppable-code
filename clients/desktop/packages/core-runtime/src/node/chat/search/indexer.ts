@@ -23,7 +23,6 @@ import type {
 import { requireSqliteRow } from './sqlite-rows';
 import { isRecord } from '../../type-guards';
 
-/** Minimal fields of ArchivedContainerManifest the search index accesses. */
 interface ArchivedContainerManifestSearch {
   projectId: string;
   id: string;
@@ -41,7 +40,6 @@ interface ArchivedContainerManifestSearch {
   originalEntry?: { title?: string };
 }
 
-/** Minimal fields of WorktreeSummaryData the search index accesses. */
 interface WorktreeSummarySearch {
   title?: string;
   description?: string;
@@ -50,7 +48,6 @@ interface WorktreeSummarySearch {
 
 let _getProviderForModel: ((model: string) => string | undefined) | undefined;
 
-/** Inject `getProviderForModel` before using `buildChatSearchDoc`. */
 export function configureSearchIndexer(deps: {
   getProviderForModel: (model: string) => string | undefined;
 }): void {
@@ -63,24 +60,13 @@ export interface ChatSearchDoc extends ChatSearchCatalogEntry {
   documentKind: ChatSearchDocumentKind;
   body: string;
   expiresAt: number | null;
-  /** Present only when the body was projected from a canonical transcript. */
   transcriptFingerprint?: string;
-  /**
-   * Set when `body` holds exactly this committed transcript prefix and any
-   * in-flight text is `activeBody`, a separate FTS row under the same doc id.
-   * An active-sidecar revision then replaces that row without rewriting the
-   * committed one.
-   */
   committedFingerprint?: string;
-  /** Text of the transcript's in-flight (active sidecar) rows. */
   activeBody?: string;
-  /** Present only for a child transcript, whose owner remains a parent chat. */
   parentDocId?: string;
-  /** Identity of the registered delegation target represented by this row. */
   childLocator?: ChatSearchChildLocator;
 }
 
-/** Indexed text a scope replacement can carry forward unchanged. */
 export interface IndexedChatSearchBodies {
   body: string;
   activeBody?: string;
@@ -177,11 +163,6 @@ function isChatSearchDoc(value: unknown): value is ChatSearchDoc {
   );
 }
 
-/**
- * The subset of `TrackedPlanData` the index needs. `TrackedPlanData` is
- * assignable to this shape, and the service's tolerant disk reader can build
- * it without validating the full plan schema.
- */
 export interface TrackedPlanIndexEntry {
   id: string;
   title: string;
@@ -206,19 +187,11 @@ function withImmediateTransaction<T>(db: DatabaseSync, fn: () => T): T {
   } catch (error) {
     try {
       db.exec('ROLLBACK;');
-    } catch {
-      // Preserve the original write failure.
-    }
+    } catch {}
     throw error;
   }
 }
 
-/**
- * The `chat_fts` rowids of the docs `docIds` selects. FTS5 cannot index
- * `doc_id`, so a `doc_id` filter reads every indexed row; `chat_docs` records
- * each doc's body and in-flight rowids instead. Read them before deleting or
- * rewriting the `chat_docs` rows.
- */
 function ftsRowidsOf(docIds: string): string {
   return `WITH docs AS (${docIds})
     SELECT body_fts_rowid AS fts_rowid FROM chat_docs
@@ -251,11 +224,6 @@ function getUpdatedAt(tab: PersistedChatTab, archivedAt?: string): number {
   return parseTimestamp(archivedAt) ?? parseTimestamp(tab.createdAt) ?? 0;
 }
 
-/**
- * Role-prefixed transcript text and tool output enter FTS; V2 callers resolve
- * full output. In a Bot chat, Bot memory text is marked so a paired query
- * can leave it out (CAN-8201); local results strip the marks.
- */
 export function extractChatSearchBody(
   messages: PersistedChatMessage[],
   projectId?: string,
@@ -302,8 +270,6 @@ export function extractChatSearchBody(
                 memoryCalls.has(block.toolUseId))
               ? markBotMemoryForIndex(block.output.trim())
               : block.output.trim();
-          // A card whose children are in the delegate log has no child rows
-          // here: its task and result stand in for them.
           if (
             block.type === 'delegated_agent_call' &&
             block.transcriptStore === 'chat-log-v1'
@@ -361,7 +327,6 @@ export function buildChatSearchDoc(
   };
 }
 
-/** Builds one independently owned FTS document for a registered child run. */
 export function buildChatChildSearchDoc(
   parent: ChatSearchDoc,
   target: TranscriptTarget,
@@ -414,12 +379,6 @@ function childSearchDocId(
   ])}`;
 }
 
-/**
- * Identity of the transcript text an indexed body was projected from.
- * Committed counts and digest identify the durable prefix. Preview projection
- * also reads the active sidecar, so its revision must invalidate reuse while
- * active. Once the sidecar is gone, revisions alone do not change the body.
- */
 export function transcriptFingerprint(
   transcript: NonNullable<PersistedChatTab['transcript']>,
 ): string {
@@ -433,7 +392,6 @@ export function transcriptFingerprint(
   ]);
 }
 
-/** Identity of the committed transcript prefix alone, without the sidecar. */
 export function committedTranscriptFingerprint(
   transcript: NonNullable<PersistedChatTab['transcript']>,
 ): string {
@@ -603,8 +561,80 @@ function plansToDocs(
     .map((plan) => buildPlanSearchDoc(projectId, worktreeId, plan));
 }
 
+const CHAT_SCOPE_MARK_FORMAT = 1;
+
+export interface ChatScopeMember {
+  readonly chatId: string;
+  readonly source: Extract<ChatSearchSource, 'live' | 'worktree-archive'>;
+  readonly messageCount: number | undefined;
+}
+
 export class ChatSearchIndexer {
   constructor(private readonly db: DatabaseSync) {}
+
+  getScopeMark(projectId: string, worktreeId: string): number | null {
+    const result: unknown = this.db
+      .prepare(
+        `SELECT revision FROM chat_scope_marks
+         WHERE project_id = ? AND worktree_id = ? AND format = ?`,
+      )
+      .get(projectId, worktreeId, CHAT_SCOPE_MARK_FORMAT);
+    if (result === undefined) return null;
+    const { revision } = requireSqliteRow(result);
+    return typeof revision === 'number' && Number.isSafeInteger(revision)
+      ? revision
+      : null;
+  }
+
+  setScopeMark(projectId: string, worktreeId: string, revision: number): void {
+    this.db
+      .prepare(
+        `INSERT INTO chat_scope_marks (project_id, worktree_id, format, revision)
+         VALUES (?, ?, ?, ?)
+         ON CONFLICT(project_id, worktree_id) DO UPDATE SET
+           format = excluded.format,
+           revision = excluded.revision`,
+      )
+      .run(projectId, worktreeId, CHAT_SCOPE_MARK_FORMAT, revision);
+  }
+
+  deleteScopeMark(projectId: string, worktreeId: string): void {
+    this.db
+      .prepare(
+        'DELETE FROM chat_scope_marks WHERE project_id = ? AND worktree_id = ?',
+      )
+      .run(projectId, worktreeId);
+  }
+
+  hasScopeMembers(
+    projectId: string,
+    worktreeId: string,
+    members: readonly ChatScopeMember[],
+  ): boolean {
+    const rows: unknown[] = this.db
+      .prepare(
+        `SELECT chat_id, source, message_count FROM chat_docs
+         WHERE project_id = ? AND worktree_id = ? AND document_kind = 'chat'
+           AND source IN ('live', 'worktree-archive')`,
+      )
+      .all(projectId, worktreeId);
+    const counts = new Map(
+      rows.map((result) => {
+        const row = requireSqliteRow(result);
+        return [`${String(row.source)}/${String(row.chat_id)}`, row] as const;
+      }),
+    );
+    return (
+      counts.size === members.length &&
+      members.every(({ chatId, source, messageCount }) => {
+        const row = counts.get(`${source}/${chatId}`);
+        return (
+          row !== undefined &&
+          (messageCount === undefined || row.message_count === messageCount)
+        );
+      })
+    );
+  }
 
   replaceLiveTabs(
     projectId: string,
@@ -664,10 +694,6 @@ export class ChatSearchIndexer {
         expiresAt,
       ),
       ...chatDocs,
-      // Work-entry archives cannot capture tracked plans, and their viewer has
-      // no Plans tab. Keep that invariant explicit and defensively avoid
-      // publishing an unreachable deep link if a malformed archive contains
-      // plan data.
       ...(manifest.kind === 'worktree' ? plans : [])
         .filter((plan) => plan.hidden !== true)
         .map((plan) =>
@@ -806,10 +832,6 @@ export class ChatSearchIndexer {
       .run(key, value);
   }
 
-  /** Stage each projected chat separately in SQLite. A failed transcript read
-   * leaves the complete old search scope intact; no aggregate body array and
-   * no transaction held open across disk awaits.
-   */
   public async replaceStreamedScope(
     projectId: string,
     worktreeId: string,
@@ -879,7 +901,6 @@ export class ChatSearchIndexer {
     this.db.prepare('DELETE FROM chat_search_staging WHERE job = ?').run(job);
   }
 
-  /** Creates a retained-set stage owned by one indexed parent chat. */
   public beginChildDocumentStage(parentDocId: string): string {
     if (parentDocId.length === 0)
       throw new Error('A child-document stage requires a parent document');
@@ -906,7 +927,6 @@ export class ChatSearchIndexer {
     return job;
   }
 
-  /** Records a fingerprint match without reading the stored FTS body back. */
   public reuseChildDocument(
     job: string,
     childDocId: string,
@@ -925,7 +945,6 @@ export class ChatSearchIndexer {
     return true;
   }
 
-  /** Stages a newly read child body; it is not visible until the whole set commits. */
   public stageChildDocument(job: string, doc: ChatSearchDoc): void {
     const parentDocId = this.childDocumentStageParent(job);
     if (
@@ -946,7 +965,6 @@ export class ChatSearchIndexer {
       .run(job, doc.docId, JSON.stringify(doc), doc.transcriptFingerprint);
   }
 
-  /** Atomically replaces exactly one parent's child set if that parent still exists. */
   public commitChildDocumentStage(job: string): boolean {
     const parentDocId = this.childDocumentStageParent(job);
     try {
@@ -1077,7 +1095,6 @@ export class ChatSearchIndexer {
     return row.parent_doc_id;
   }
 
-  /** Validates ownership and identity without projecting any indexed body text. */
   private isReusableChildDocument(
     childDocId: string,
     parentDocId: string,
@@ -1184,18 +1201,15 @@ export class ChatSearchIndexer {
   public upsertDoc(doc: ChatSearchDoc): void {
     if (!isChatSearchDoc(doc)) throw new Error('Invalid chat search document');
     withImmediateTransaction(this.db, () => {
-      this.deleteFtsRows('SELECT ?', doc.docId);
-      this.writeDoc(doc);
+      if (!this.keepCommittedRow(doc)) {
+        this.deleteFtsRows('SELECT ?', doc.docId);
+        this.writeDoc(doc);
+      }
       if (doc.documentKind !== 'chat-child')
         this.updateChildMetadataFromParent(doc.docId);
     });
   }
 
-  /**
-   * The indexed text for `docId` when it was projected from the same
-   * transcript and its FTS row still exists; otherwise null. Lets scope
-   * replacements carry unchanged chats forward without re-reading transcripts.
-   */
   public getIndexedBodiesIfTranscriptUnchanged(
     docId: string,
     fingerprint: string,
@@ -1230,7 +1244,6 @@ export class ChatSearchIndexer {
     return typeof row.body === 'string' ? row.body : null;
   }
 
-  /** The committed prefix identity whose text the doc's body row holds. */
   public getIndexedCommittedFingerprint(docId: string): string | null {
     const result: unknown = this.db
       .prepare('SELECT committed_fingerprint FROM chat_docs WHERE doc_id = ?')
@@ -1242,12 +1255,6 @@ export class ChatSearchIndexer {
       : null;
   }
 
-  /**
-   * Replaces a transcript's in-flight row and its metadata while the index
-   * still holds the committed text `doc.committedFingerprint` identifies.
-   * `doc.body` is ignored. False means nothing changed and the caller must
-   * project the whole transcript.
-   */
   public replaceActiveBodyIfCommittedUnchanged(doc: ChatSearchDoc): boolean {
     const expected = doc.committedFingerprint;
     if (expected === undefined) return false;
@@ -1285,7 +1292,6 @@ export class ChatSearchIndexer {
     });
   }
 
-  /** Atomically refresh metadata only when a matching full body is already indexed. */
   public updateDocMetadataIfTranscriptUnchanged(doc: ChatSearchDoc): boolean {
     if (!doc.transcriptFingerprint) return false;
     const result = this.db
@@ -1314,8 +1320,6 @@ export class ChatSearchIndexer {
       expires_at: doc.expiresAt,
       review_status: doc.reviewStatus ?? null,
     };
-    // Provider events often only update runtime state. Avoid opening a write
-    // transaction (and a disk commit) when the searchable metadata is identical.
     if (Object.entries(expected).every(([key, value]) => row[key] === value))
       return true;
     return withImmediateTransaction(this.db, () => {
@@ -1325,6 +1329,27 @@ export class ChatSearchIndexer {
       this.updateChildMetadataFromParent(doc.docId);
       return true;
     });
+  }
+
+  private keepCommittedRow(doc: ChatSearchDoc): boolean {
+    const result: unknown = this.db
+      .prepare(
+        `SELECT d.active_fts_rowid
+         FROM chat_docs d JOIN chat_fts f ON f.rowid = d.body_fts_rowid
+         WHERE d.doc_id = ? AND f.doc_id = d.doc_id
+           AND d.active_fts_rowid IS NOT d.body_fts_rowid
+           AND f.title = ? AND f.body = ?`,
+      )
+      .get(doc.docId, doc.title, doc.body);
+    if (result === undefined) return false;
+    const activeRowid = sqliteRowid(requireSqliteRow(result).active_fts_rowid);
+    if (activeRowid !== null)
+      this.db
+        .prepare('DELETE FROM chat_fts WHERE rowid = ? AND doc_id = ?')
+        .run(activeRowid, doc.docId);
+    this.writeDocMetadata(doc);
+    this.writeActiveRow(doc);
+    return true;
   }
 
   private writeDoc(doc: ChatSearchDoc): void {
@@ -1338,7 +1363,6 @@ export class ChatSearchIndexer {
     this.writeActiveRow(doc);
   }
 
-  /** Inserts the in-flight row, if any, and records how the doc is split. */
   private writeActiveRow(doc: ChatSearchDoc): void {
     const activeRowid = doc.activeBody
       ? this.db
@@ -1405,7 +1429,6 @@ export class ChatSearchIndexer {
       );
   }
 
-  /** Keep a parent's current display and retention metadata on its children. */
   private updateChildMetadataFromParent(parentDocId: string): void {
     this.db
       .prepare(
@@ -1462,10 +1485,6 @@ export class ChatSearchIndexer {
       );
   }
 
-  /**
-   * Rowids are read before the rows are written: one FTS5 statement that both
-   * selects and deletes many rows ran 10-40x slower than one delete per rowid.
-   */
   private ftsRowids(
     docIds: string,
     params: SQLInputValue[],
@@ -1484,7 +1503,6 @@ export class ChatSearchIndexer {
     for (const rowid of this.ftsRowids(docIds, params)) remove.run(rowid);
   }
 
-  /** Rewriting an FTS5 row re-tokenizes its body, so unchanged titles are skipped. */
   private setFtsTitle(
     title: string,
     docIds: string,

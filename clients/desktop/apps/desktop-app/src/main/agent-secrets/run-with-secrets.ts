@@ -13,6 +13,7 @@ import {
 import { getEnhancedEnv } from '@canopy/execution-engine/pipelines/config-paths';
 import { findExecutableOnPath } from '@canopy/execution-engine/node/lib/path-lookup';
 import { buildCmdCommandLine } from '@canopy/execution-engine/node/lib/windows-process';
+import { SecretToolUnavailableError } from '@canopy/execution-engine/node/canopy-tools/secret-tools';
 import { killChildProcessGroup } from '../lib/process-kill';
 import { resolveWindowsGitBash } from '../lib/windows-git-bash';
 import {
@@ -38,34 +39,10 @@ import {
   type AgentSecretToolHost,
 } from './secret-tool-host';
 
-/*
- * RunWithSecrets on desktop (CONTRACTS.md §2–§5). The command runs in the
- * person's login shell in the chat's worktree, with the named secrets only
- * in its environment (and optionally its stdin). The values come from one
- * single-use execution-secret grant. Both output streams pass through the
- * agent secret redactor, covering every value the chat holds, before any
- * text leaves this module, so the model, the transcript and logs only see
- * `[secret:NAME]`.
- */
-
-/** How long a stopped command gets to exit before it is killed outright. */
 const KILL_GRACE_MS = 2_000;
 
-/**
- * How long after the kill a call waits for its output to close. A process
- * that left the group can hold the pipes open; past this the call settles
- * and lets go of them.
- */
 const SETTLE_GRACE_MS = 1_000;
 
-export class SecretToolUnavailableError extends Error {
-  constructor() {
-    super('Secret requests are unavailable in this session.');
-    this.name = 'SecretToolUnavailableError';
-  }
-}
-
-/** SHA-256 of a command, for the metadata-only audit log. */
 export function commandDigest(command: string): string {
   return createHash('sha256').update(command).digest('hex');
 }
@@ -92,9 +69,6 @@ export async function runWithSecrets(
       redactions: 0,
       missing,
     };
-  // The chat's Stop ends the call from here on, whatever signal its
-  // provider passes: before approval, between the read and the spawn, and
-  // while the command runs.
   const stopped = new AbortController();
   const unregister = registerRunningSecretCommand(host.scope, () =>
     stopped.abort(),
@@ -116,11 +90,6 @@ export async function runWithSecrets(
       },
       { ...options, signal },
     );
-    // Every value the chat holds or held before (revoked or replaced,
-    // CONTRACTS.md §4a), and every value written to a secrets file in its
-    // worktree, is redacted, not only the ones passed in: a command can reach
-    // those through a file or an earlier command's output. A value that
-    // can't be read back stops the call.
     let chatGroups: Array<Record<string, string>>;
     try {
       chatGroups = store.redactionGroups(host.scope, { strict: true, root });
@@ -177,10 +146,6 @@ export async function runWithSecrets(
   }
 }
 
-/**
- * The values in `current` that `initial` didn't have: ones the chat came to
- * hold while a command ran.
- */
 function freshGroups(
   initial: ReadonlyArray<Readonly<Record<string, string>>>,
   current: ReadonlyArray<Readonly<Record<string, string>>>,
@@ -195,7 +160,6 @@ function freshGroups(
     .filter((group) => Object.keys(group).length > 0);
 }
 
-/** Runs one shell command; resolves once it and its output have ended. */
 export function execute(request: {
   command: string;
   cwd: string;
@@ -203,12 +167,6 @@ export function execute(request: {
   stdin?: string;
   timeoutMs: number;
   redactionGroups: ReadonlyArray<Readonly<Record<string, string>>>;
-  /**
-   * The chat's values when the command ends. A value given while it ran,
-   * which it can't have received but can echo from elsewhere, is redacted
-   * from its output too. Throws when one can't be read back, and then no
-   * output is returned.
-   */
   currentGroups?: () => ReadonlyArray<Readonly<Record<string, string>>>;
   signal?: AbortSignal;
 }): Promise<RunWithSecretsResult> {
@@ -234,22 +192,11 @@ export function execute(request: {
       cwd: request.cwd,
       env: request.env,
       stdio: ['pipe', 'pipe', 'pipe'],
-      // An owned child: on POSIX it leads its own process group, so a stop
-      // reaches everything it started.
       ...createChildServices(hostPlatformOperatingSystem()).childProcessOptions(
         { lifetime: 'owned' },
       ),
     });
     let stopping = false;
-    // Ends everything the command started: its own process group. The kill
-    // follows even after the pipes close, since a child can ignore SIGTERM
-    // and let go of them. It also runs when the command finishes, so nothing
-    // it left in the background keeps the secrets in its environment. A
-    // process that deliberately leaves the group (setsid, a daemon that
-    // double-forks) keeps what it was given, as a command that writes the
-    // value to a file does: the person approved giving the value to this
-    // command, and this covers the background children it leaves behind,
-    // not one that hides from it.
     let exited: {
       code: number | null;
       signal: NodeJS.Signals | null;
@@ -262,8 +209,6 @@ export function execute(request: {
         () => killChildProcessGroup(child, 'SIGKILL'),
         KILL_GRACE_MS,
       ).unref();
-      // A process outside the group can hold the pipes open: settle anyway,
-      // and let go of them.
       setTimeout(() => {
         if (settled) return;
         child.stdout.destroy();
@@ -316,14 +261,11 @@ export function execute(request: {
     child.on('error', () =>
       finish(null, null, "The command's shell couldn't start."),
     );
-    // When the shell ends, so does everything it left in its group; the
-    // output then closes.
     child.on('exit', (code, signal) => {
       exited = { code, signal };
       stop();
     });
     child.on('close', (code, signal) => finish(code, signal));
-    // A command that never reads stdin closes the pipe first.
     child.stdin.on('error', () => undefined);
     if (request.stdin !== undefined) child.stdin.end(request.stdin);
     else child.stdin.end();

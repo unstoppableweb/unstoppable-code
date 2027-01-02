@@ -1,8 +1,3 @@
-// The code review scheduler: when an armed review regenerates its artifacts,
-// and how. The host supplies every effect through the ports below. Each port
-// returns its underlying call's promise as it is, so a run awaits exactly what
-// the desktop scheduler awaited, in the same order.
-
 export interface ReviewSchedulerScope {
   projectId: string;
   worktreeId: string;
@@ -10,7 +5,6 @@ export interface ReviewSchedulerScope {
 
 export type ReviewArtifactKey = 'annotations' | 'logicDiff' | 'dataModelDiff';
 
-/** Each artifact's data, as the host's store types it. */
 export interface ReviewArtifactData {
   annotations: unknown;
   logicDiff: unknown;
@@ -25,7 +19,6 @@ export interface ReviewArtifact<Data> {
   error?: string;
 }
 
-/** An artifact the scheduler writes. */
 export interface WrittenReviewArtifact<Data> extends ReviewArtifact<Data> {
   status: 'generating' | 'ready' | 'error';
 }
@@ -34,7 +27,6 @@ export type ReviewArtifactWrite<D extends ReviewArtifactData> = {
   [K in ReviewArtifactKey]: { key: K; artifact: WrittenReviewArtifact<D[K]> };
 }[ReviewArtifactKey];
 
-/** The review as the scheduler reads it; the store owns the full shape. */
 export interface ReviewFileView<D extends ReviewArtifactData> {
   armed: boolean;
   annotations?: ReviewArtifact<D['annotations']>;
@@ -80,10 +72,8 @@ export interface ReviewDiffPort<Repo extends ReviewRepoRef> {
   bundle(repos: Repo[]): Promise<{ text: string }>;
 }
 
-/** The host's model choice for review runs; opaque to the scheduler. */
 export interface ReviewSettingsPort<Settings, Selection> {
   read(): Promise<Settings>;
-  /** Throws when the configured model has no way to run. */
   select(settings: Settings): Selection;
 }
 
@@ -129,7 +119,6 @@ export interface ReviewGeneratorPort<
   ): Promise<ReviewGenerated<ReviewDataModelValue<D['dataModelDiff']>, Usage>>;
 }
 
-/** Observability for one artifact run; never throws. */
 export interface ReviewObservePort<Selection, Usage> {
   start(
     key: ReviewArtifactKey,
@@ -145,11 +134,6 @@ export interface ReviewObservePort<Selection, Usage> {
   ): void;
 }
 
-export interface ReviewRegistryPort {
-  /** The real scope a turn's composite key names, or null. */
-  resolve(scopeKey: string): ReviewSchedulerScope | null;
-}
-
 export interface ReviewFencePort {
   stopped(scope: ReviewSchedulerScope): boolean;
   run<T>(
@@ -161,14 +145,12 @@ export interface ReviewFencePort {
 }
 
 export interface ReviewPublishPort<File> {
-  /** Announces a durable write; never throws. */
   publish(scope: ReviewSchedulerScope, review: File, fingerprint: string): void;
 }
 
 export interface ReviewClockPort<Timer> {
   setTimeout(run: () => void, ms: number): Timer;
   clearTimeout(handle: Timer): void;
-  /** The host keeps an idle interval from holding the process open. */
   setInterval(run: () => void, ms: number): Timer;
   clearInterval(handle: Timer): void;
   nowIso(): string;
@@ -192,7 +174,6 @@ export interface ReviewSchedulerPorts<
   settings: ReviewSettingsPort<Settings, Selection>;
   generator: ReviewGeneratorPort<D, Repo, Selection, Usage>;
   observe: ReviewObservePort<Selection, Usage>;
-  registry: ReviewRegistryPort;
   fence: ReviewFencePort;
   publish: ReviewPublishPort<File>;
   clock: ReviewClockPort<Timer>;
@@ -209,15 +190,12 @@ export interface ReviewScheduler {
     signal?: AbortSignal,
   ): Promise<ReviewGenerationResult>;
   noteActivity(scope: ReviewSchedulerScope): void;
-  turnStart(scopeKey: string): void;
-  turnEnd(scopeKey: string): void;
   setViewOpen(
     scope: ReviewSchedulerScope,
     open: boolean,
     consumerId?: string,
   ): void;
   drain(scope: ReviewSchedulerScope): Promise<void>;
-  /** Clears every timer and all state; for tests and shutdown. */
   reset(): void;
 }
 
@@ -230,13 +208,8 @@ const DATA_MODEL_DIFF_HINT_PATTERN =
 interface ScopeState<Timer> {
   scope: ReviewSchedulerScope;
   idleTimer: Timer | null;
-  activeTurns: number;
-  pendingWhileTurnActive: boolean;
   inFlight: boolean;
   pendingRerun: boolean;
-  // The attendedness of the calls that queued the rerun, not of the run in
-  // flight: sticky-true, so a queued user request is never downgraded and a
-  // background trigger never inherits a user's permission.
   pendingRerunUserInitiated: boolean;
   lastGeneratedFingerprint: string | null;
   consumers: Set<string>;
@@ -268,8 +241,6 @@ export function createReviewScheduler<
       state = {
         scope: { projectId: scope.projectId, worktreeId: scope.worktreeId },
         idleTimer: null,
-        activeTurns: 0,
-        pendingWhileTurnActive: false,
         inFlight: false,
         pendingRerun: false,
         pendingRerunUserInitiated: false,
@@ -338,10 +309,6 @@ export function createReviewScheduler<
     if (state.idleTimer !== null) clock.clearTimeout(state.idleTimer);
     state.idleTimer = clock.setTimeout(() => {
       state.idleTimer = null;
-      if (state.activeTurns > 0) {
-        state.pendingWhileTurnActive = true;
-        return;
-      }
       void track(scope, async () => {
         await runNow(scope);
       });
@@ -708,8 +675,6 @@ export function createReviewScheduler<
     const bundle = await diff.bundle(repos);
     if (signal?.aborted) return { status: 'stopped' };
     if (bundle.text.length === 0) {
-      // An armed review with nothing to review settles here instead of
-      // rebuilding the bundle on every poll; any change moves the fingerprint.
       state.lastGeneratedFingerprint = fingerprint;
       return { status: 'empty' };
     }
@@ -793,8 +758,6 @@ export function createReviewScheduler<
       dataModelDiff: false,
     };
 
-    // A first data-model run writes its result directly: a placeholder would
-    // strand a 'generating' entry when the model answers not applicable.
     await persist(
       scope,
       {
@@ -875,8 +838,6 @@ export function createReviewScheduler<
     ]);
     emit(scope, review, fingerprint);
     if (signal?.aborted) return { status: 'stopped' };
-    // The run owns freshness: an unchanged fingerprint or an empty diff must
-    // leave ready artifacts as they are, so nothing is marked stale here.
     return runNow(scope, true, signal);
   }
 
@@ -889,13 +850,10 @@ export function createReviewScheduler<
         () => ({ status: 'stopped' }),
       );
     },
-    // async like the desktop's refresh, so a caller's await settles on the
-    // same turn and an equivalence run interleaves identically.
     async refresh(scope, signal) {
       if (signal?.aborted) return { status: 'stopped' };
       const state = stateOf(scope);
       clearIdle(state);
-      state.pendingWhileTurnActive = false;
       return fence.run(
         scope,
         () => runNow(scope, true, signal),
@@ -903,27 +861,6 @@ export function createReviewScheduler<
       );
     },
     noteActivity,
-    turnStart(scopeKey) {
-      const scope = ports.registry.resolve(scopeKey);
-      if (!scope) return;
-      stateOf(scope).activeTurns += 1;
-    },
-    turnEnd(scopeKey) {
-      const resolved = ports.registry.resolve(scopeKey);
-      if (!resolved) return;
-      const state = stateOf(resolved);
-      state.activeTurns = Math.max(0, state.activeTurns - 1);
-      if (state.activeTurns === 0 && state.pendingWhileTurnActive) {
-        state.pendingWhileTurnActive = false;
-        const scope = {
-          projectId: resolved.projectId,
-          worktreeId: resolved.worktreeId,
-        };
-        void track(scope, async () => {
-          await runNow(scope);
-        });
-      }
-    },
     setViewOpen(scope, open, consumerId = 'legacy') {
       if (fence.stopped(scope)) return;
       const state = stateOf(scope);
@@ -941,7 +878,6 @@ export function createReviewScheduler<
       if (state) {
         clearIdle(state);
         state.pendingRerun = false;
-        state.pendingWhileTurnActive = false;
         state.consumers.clear();
       }
       stopPollIfIdle();

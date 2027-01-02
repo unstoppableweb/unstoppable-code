@@ -1,4 +1,3 @@
-/** Compatibility path: this module lives in `@canopy/core-runtime/node/preferences/domain`. */
 export {
   APPROVAL_DEFAULTS_FULL_ACCESS_MIGRATION_KEY,
   CLAUDE_WORKER_MODES_CANOPY_MIGRATION_KEY,

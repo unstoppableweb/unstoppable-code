@@ -61,16 +61,70 @@ const CALLED: ArchiveScheduleImpact[] = [
   },
 ];
 
-type DialogCase = 'chat' | 'chats' | 'task-delete' | 'no-editor';
+const takeover = (
+  pipelineId: string,
+  agentGranted?: true,
+): NonNullable<ArchiveScheduleImpact['takeover']> => ({
+  pipelineId,
+  revision: 1,
+  contentDigest: `sha256:${pipelineId}`,
+  packageDigest: null,
+  ...(agentGranted && { agentGranted }),
+});
+
+const TAKEOVER: ArchiveScheduleImpact[] = [
+  {
+    scheduleId: 'sweep',
+    scheduleName: 'Foreman worktree sweep',
+    workflowName: 'Foreman worktree sweep',
+    takeover: takeover('sweep'),
+  },
+  {
+    scheduleId: 'check-in',
+    scheduleName: 'Foreman status check-in',
+    workflowName: 'Foreman status check-in',
+    takeover: takeover('check-in', true),
+  },
+];
+
+const TAKEOVER_MIXED: ArchiveScheduleImpact[] = [
+  ...TAKEOVER.slice(0, 1),
+  ...MESSAGE,
+];
+
+type DialogCase =
+  | 'chat'
+  | 'chats'
+  | 'task-delete'
+  | 'no-editor'
+  | 'make-yours'
+  | 'make-yours-mixed'
+  | 'make-yours-failed';
 
 const CASES: readonly (readonly [DialogCase, string])[] = [
   ['chat', 'One chat, one schedule'],
   ['chats', 'Several chats, many schedules'],
   ['task-delete', 'Delete a task'],
   ['no-editor', 'No workflow editor (web)'],
+  ['make-yours', 'Make yours'],
+  ['make-yours-mixed', 'Make yours with a scheduled message'],
+  ['make-yours-failed', 'Make yours failed'],
 ];
 
-/** The archive schedule warning, inline and as the confirmation dialog. */
+function dialogSchedules(open: DialogCase): ArchiveScheduleImpact[] {
+  switch (open) {
+    case 'chats':
+      return MANY;
+    case 'make-yours':
+    case 'make-yours-failed':
+      return TAKEOVER;
+    case 'make-yours-mixed':
+      return TAKEOVER_MIXED;
+    default:
+      return ONE;
+  }
+}
+
 export function ArchiveScheduleSection(): JSX.Element {
   const [open, setOpen] = useState<DialogCase | null>(null);
   const close = (): void => setOpen(null);
@@ -119,6 +173,31 @@ export function ArchiveScheduleSection(): JSX.Element {
             onOpenWorkflow={noop}
           />
         </SpecimenCell>
+        <SpecimenCell label="inline, Make yours offered">
+          <ArchiveScheduleWarning
+            schedules={TAKEOVER}
+            scope="chat"
+            onOpenWorkflow={noop}
+            makeYours
+          />
+        </SpecimenCell>
+        <SpecimenCell label="inline, Make yours and a scheduled message">
+          <ArchiveScheduleWarning
+            schedules={TAKEOVER_MIXED}
+            scope="chat"
+            onOpenWorkflow={noop}
+            makeYours
+          />
+        </SpecimenCell>
+        <SpecimenCell label="inline, after a partial Make yours">
+          <ArchiveScheduleWarning
+            schedules={MESSAGE}
+            scope="chat"
+            onOpenWorkflow={noop}
+            makeYours
+            madeYoursCount={2}
+          />
+        </SpecimenCell>
         <SpecimenCell label="inline, bulk removal selection">
           <ArchiveScheduleWarning schedules={MANY} scope="selection" />
         </SpecimenCell>
@@ -135,7 +214,7 @@ export function ArchiveScheduleSection(): JSX.Element {
       </SpecimenCell>
       {open === null ? null : (
         <ArchiveScheduleConfirmDialog
-          schedules={open === 'chats' ? MANY : ONE}
+          schedules={dialogSchedules(open)}
           scope={
             open === 'chats'
               ? 'chats'
@@ -147,6 +226,12 @@ export function ArchiveScheduleSection(): JSX.Element {
           onOpenWorkflow={open === 'no-editor' ? undefined : close}
           onConfirm={close}
           onCancel={close}
+          {...(open.startsWith('make-yours') ? { onMakeYours: close } : {})}
+          makeYoursError={
+            open === 'make-yours-failed'
+              ? 'This workflow changed since it was loaded. Reload it first.'
+              : null
+          }
         />
       )}
     </SpecimenPanel>

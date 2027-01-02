@@ -28,10 +28,6 @@ function formatReasoningEffort(reasoningEffort: string): string {
   return reasoningEffort.charAt(0).toUpperCase() + reasoningEffort.slice(1);
 }
 
-/**
- * Optional usage stats grid displayed under the agent header. All fields are
- * optional so hosts only render what they have.
- */
 export interface AgentBlockUsage {
   inputTokens?: number;
   outputTokens?: number;
@@ -47,76 +43,33 @@ export interface AgentBlockUsage {
 }
 
 export interface AgentBlockCardProps {
-  /** Subagent type identifier, e.g. `general-purpose`, `code-reviewer`. */
   subagentType: string;
-  /** Optional short description rendered as a preview after the header. */
   description?: string;
-  /** Whether the agent was kicked off as a background task. */
   runInBackground?: boolean;
-  /** Optional usage stats grid for the expanded view. */
   usage?: AgentBlockUsage;
-  /** Optional result text displayed in a collapsible Result section. */
   result?: string;
-  /** Optional prompt text displayed in a collapsible Prompt section. */
   prompt?: string;
-  /** Latest configured model/effort, separate from measured usage. */
   model?: string;
   reasoningEffort?: string;
-  /** Whether the result should be rendered with destructive coloring. */
   isError?: boolean;
-  /**
-   * Pre-rendered sub-block children. Hosts (desktop renderer / web portal)
-   * pass their own recursive sub-block render output here so this primitive
-   * does not need to import either runtime's chat-block renderer.
-   */
   subBlocks?: ReactNode;
-  /** True when the agent is still running. Drives the running step state. */
   isRunning?: boolean;
-  /** Test ID hook for automation. */
   dataTestId?: string;
-  /**
-   * The call's stable step identity, exposed as `data-tool-use-id` so a host
-   * can reveal and focus this row (a turn summary landing on a failed step).
-   */
   toolUseId?: string;
-  /**
-   * Replaces the default usage cells (context, output, tool uses, API calls,
-   * duration, model) for a host whose usage is not an agent's model usage,
-   * such as a workflow agent's progress counters.
-   */
   usageOverride?: ReactNode;
-  /** Optional host metadata, using the same expanded container. */
   metadata?: ReactNode;
-  /** Opens this subagent's chat from its expanded details. */
   onOpenChat?: () => void;
-  /** Reports committed expansion changes and a final collapse on unmount. */
   onExpandedChange?: (expanded: boolean) => void;
-  /** Leading header content, rendered before the agent label. */
   headerStatus?: ReactNode;
-  /**
-   * The agent's state in words ("Queued", "Waiting for approval"), in the
-   * row's status slot right after its words, where "Failed" sits.
-   */
   headerTrailing?: ReactNode;
-  /**
-   * Interactive control beside the header, outside its disclosure button so
-   * activating it never expands or collapses the card. Always visible.
-   */
   headerAction?: ReactNode;
   expandLabel?: string;
   collapseLabel?: string;
-  /** Holds the card open, as for the find bar's selected match. */
   forceExpanded?: boolean;
 }
 
-/** Window assumed when a host reports context fill without the model's window. */
 const DEFAULT_CONTEXT_WINDOW = 200_000;
 
-/**
- * The desktop agent card's usage cells: context fill, output, tool uses, API
- * calls, duration, model. A host that counts API calls shows no row until the
- * first one; a host that cannot count them (cloud tasks) shows the cells it has.
- */
 function defaultUsageCells(usage: AgentBlockUsage): ReactNode {
   const contextTokens = usage.contextTokens ?? 0;
   const outputTokens = usage.outputTokens ?? 0;
@@ -143,7 +96,6 @@ function defaultUsageCells(usage: AgentBlockUsage): ReactNode {
   return items.length > 0 ? items : null;
 }
 
-/** `5 tool uses`, `1 API call`; nothing for zero. */
 function countCell(
   key: string,
   count: number,
@@ -159,7 +111,6 @@ function countCell(
   );
 }
 
-/** `48.2k / 200.0k context (24.1%)`, assuming a 200k window when unknown. */
 function contextCell(
   contextTokens: number,
   reportedWindow: number | undefined,
@@ -174,10 +125,6 @@ function contextCell(
   );
 }
 
-/**
- * One of an opened agent's quiet toggles (Show result, Show prompt) with the
- * box it opens under it.
- */
 function AgentBodyToggle({
   open,
   onToggle,
@@ -198,6 +145,7 @@ function AgentBodyToggle({
         aria-expanded={open}
         onClick={onToggle}
         presentation="agent-block-output"
+        appearance={{}}
       >
         {open ? hideLabel : showLabel}
       </ControlButton>
@@ -214,13 +162,6 @@ function AgentBodyToggle({
   );
 }
 
-/**
- * Pure display agent-block card. Renders an icon + subagent header with an
- * optional background badge and inline description preview, an expand state
- * that reveals (when present) its model and usage, the host's sub-block
- * children, and Show result / Show prompt toggles. The opened body is the
- * plain step body: it starts under the row's words, with no box around it.
- */
 export function AgentBlockCard({
   subagentType,
   description,
@@ -283,7 +224,6 @@ export function AgentBlockCard({
   const usageCells = usage ? (usageOverride ?? defaultUsageCells(usage)) : null;
   const shouldShowSubagentType = subagentType.trim().toLowerCase() !== 'agent';
 
-  // The helper agent reads like any other step row.
   const displayResult =
     result === undefined
       ? null
@@ -368,8 +308,6 @@ export function AgentBlockCard({
             )}
 
             {subBlocks != null ? (
-              // The agent's steps, row after row with no gap, as in any
-              // opened group.
               <div className={STEP_GROUP_BODY_CLASS}>{subBlocks}</div>
             ) : isRunning && description ? (
               <p className={`${REPLAY_BLOCK_CLASS} fg-secondary`}>

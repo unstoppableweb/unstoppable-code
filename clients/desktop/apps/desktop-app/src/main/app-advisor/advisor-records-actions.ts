@@ -28,13 +28,9 @@ import type {
   AppAdvisorWatcherSummary,
   ArchivedContainerRestoreResponse,
 } from '@canopy/desktop-shared/types';
+import { storedNameInRequest } from '../approvals/daemon-turn-requests';
 import { toAdvisorJson } from './advisor-json';
 
-/**
- * CAN-6007: App Advisor's Feed, watcher and archive actions, in Electron
- * main. Feed entries are recorded as the advisor chat; another chat's or a
- * person's watcher, and unlocking an archive, need a person's confirmation.
- */
 export const ADVISOR_RECORDS_ACTION_TYPES = [
   'ledger.search',
   'ledger.add_entry',
@@ -60,13 +56,9 @@ export function isAdvisorRecordsAction(
 
 export type PersonConfirmation = 'confirmed' | 'declined' | 'no_person';
 
-/** The owners these actions use; tests substitute their own. */
 export interface AdvisorRecordsActionHost {
-  /** The advisor chat, whose own watchers it may delete unasked. */
   readonly chatId: string;
-  /** The idempotency key of this tool call, for its keyed writes. */
   readonly callKey: string;
-  /** Epoch milliseconds, for `olderThanDays`. */
   now(): number;
   searchFeed(
     scope: LedgerTaskViewScope,
@@ -77,18 +69,14 @@ export interface AdvisorRecordsActionHost {
     requestKey: string,
     params: AddEntryParams,
   ): Promise<LedgerViewResult<LedgerViewReceipt>>;
-  /** Every watcher, read-only. */
   listWatchers(): Promise<AppAdvisorWatcherSummary[]>;
-  /** `core.initiatedWork.watcher.delete` for the advisor's own watcher. */
   deleteOwnWatcher(
     watcherId: string,
   ): Promise<
     | { ok: true }
     | { ok: false; reason: 'busy' | 'not_found' | 'failed'; message: string }
   >;
-  /** The watcher service's delete, the one the window's Delete uses. */
   deleteWatcher(watcherId: string, notifySubscriber: boolean): Promise<boolean>;
-  /** One AskUserQuestion; only a person's answer can confirm. */
   confirm(
     question: string,
     options: { confirm: string; decline: string },
@@ -100,7 +88,6 @@ export interface AdvisorRecordsActionHost {
     chatId: string,
     limit: number,
   ): Promise<ArchiveChatGetResult>;
-  /** `itemKey` names one consented change of one archive. */
   setArchiveLocked(
     workspaceId: string,
     archiveId: string,
@@ -147,7 +134,6 @@ function failure(
   return { ok: false, error: { code, message, retryable } };
 }
 
-/** The scope the action names; the advisor has no selected work to fall back on. */
 function namedScope(action: {
   readonly projectId?: string;
   readonly worktreeId?: string;
@@ -162,7 +148,6 @@ const NO_SCOPE = failure(
   'Name the project and worktree whose Feed to use.',
 );
 
-/** A Feed read's failure, as the window's actions report it. */
 function fromLedgerResult(
   result: Exclude<LedgerViewResult<unknown>, { status: 'ok' }>,
 ): Response {
@@ -189,10 +174,6 @@ function fromLedgerResult(
   }
 }
 
-/**
- * The Feed request key for this tool call: its key, or a SHA-256 of a key too
- * long for the Ledger, so every attempt of the call adds one entry.
- */
 function feedRequestKey(callKey: string): string {
   const plain = `advisor:${callKey}`;
   if (plain.length <= REQUEST_KEY_MAX_LENGTH) return plain;
@@ -305,18 +286,12 @@ async function deleteWatcher(
   );
   if (!watcher)
     return failure('not_found', `Watcher ${action.id} was not found.`);
-  // Core's agent delete removes only a watcher an agent of this chat set
-  // up, but sends no notice; a delete that must tell the subscriber goes to
-  // the person and the watcher service below, whoever set it up.
   if (
     watcher.destination.chatId === host.chatId &&
     action.notifySubscriber !== true
   ) {
     const deleted = await host.deleteOwnWatcher(action.id);
     if (deleted.ok) return { ok: true, result: { id: action.id } };
-    // Core deletes only watchers an agent of this chat set up; a listed one
-    // it doesn't find, such as one a person set up for this chat, is
-    // someone else's and goes to the person below.
     if (deleted.reason !== 'not_found')
       return failure(
         'execution_failed',
@@ -324,9 +299,8 @@ async function deleteWatcher(
         deleted.reason === 'busy',
       );
   }
-  // Another chat's or a person's watcher: only a person may remove it.
   const answer = await host.confirm(
-    `Delete the watcher "${watcher.label}"? A person or another chat set it up, and it stops for them too.`,
+    `Delete the watcher "${await storedNameInRequest(watcher.label)}"? A person or another chat set it up, and it stops for them too.`,
     { confirm: DELETE_WATCHER, decline: KEEP_WATCHER },
   );
   if (answer !== 'confirmed')
@@ -360,12 +334,10 @@ function archiveContainerResult(
   };
 }
 
-/** What the card summarised: the stored state a write may still change. */
 function storedState(container: ArchiveContainerSummary): string {
   return `${container.locked}|${container.lockedAt ?? ''}|${container.archivedAt}`;
 }
 
-/** Newest first, then by id; the list's order and its cursor's. */
 function newestFirst(
   a: Pick<ArchiveContainerSummary, 'archivedAt' | 'archiveId'>,
   b: Pick<ArchiveContainerSummary, 'archivedAt' | 'archiveId'>,
@@ -378,11 +350,8 @@ function newestFirst(
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 const LIST_DEFAULT_LIMIT = 50;
-/** The most items one call writes; the rest are reported as remaining. */
 const BATCH_MAX = 1000;
-/** Items written per fresh re-read, so a long batch never writes on an old one. */
 const RECHECK_CHUNK = 25;
-/** The most skipped or failed items a batch response lists. */
 const REPORT_MAX = 50;
 
 function cutoffFor(
@@ -399,7 +368,6 @@ function archivedBefore(
   return Date.parse(container.archivedAt) < cutoff;
 }
 
-/** The list's keyset position and the filters it was read with. */
 const ListCursorSchema = z.strictObject({
   archivedAt: z.string(),
   archiveId: z.string(),
@@ -429,8 +397,6 @@ async function listArchives(
   let after: ListCursor | null = null;
   if (action.cursor !== undefined) {
     after = readCursor(action.cursor);
-    // A page continues only the list it came from: same filters, and the
-    // first page's cutoff, so the set never drifts between pages.
     if (
       after === null ||
       after.locked !== locked ||
@@ -492,15 +458,18 @@ type SetLockedAction = Extract<
   { type: 'archived.set_locked' }
 >;
 
-function unlockQuestion(
+const shownName = ({ name }: ArchiveContainerSummary): Promise<string> =>
+  storedNameInRequest(name || 'Untitled');
+
+async function unlockQuestion(
   action: SetLockedAction,
   targets: readonly ArchiveContainerSummary[],
   remaining: number,
-): { question: string; confirm: string } {
+): Promise<{ question: string; confirm: string }> {
   const [only] = targets;
   if (targets.length === 1 && only !== undefined)
     return {
-      question: `Unlock the archived "${only.name || 'Untitled'}"? It can then be deleted when its retention period ends.`,
+      question: `Unlock the archived "${await shownName(only)}"? It can then be deleted when its retention period ends.`,
       confirm: UNLOCK_ARCHIVE,
     };
   const which =
@@ -509,10 +478,8 @@ function unlockQuestion(
       : action.olderThanDays === 0
         ? 'in this project'
         : `archived more than ${action.olderThanDays} days ago`;
-  const shown = targets
-    .slice(0, 3)
-    .map((entry) => `"${entry.name || 'Untitled'}"`)
-    .join(', ');
+  const names = await Promise.all(targets.slice(0, 3).map(shownName));
+  const shown = names.map((name) => `"${name}"`).join(', ');
   const more = targets.length > 3 ? ` and ${targets.length - 3} more` : '';
   const dates = targets.map((entry) => entry.archivedAt.slice(0, 10)).sort();
   const left =
@@ -523,7 +490,6 @@ function unlockQuestion(
   };
 }
 
-/** One item's failure: its mapped code, and fixed text. */
 function itemError(error: unknown): AppAdvisorActionError {
   const mapped = operationFailure(error, '').error;
   return {
@@ -539,11 +505,6 @@ type ItemOutcome =
   | { kind: 'changed_since' }
   | { kind: 'failed'; error: AppAdvisorActionError };
 
-/**
- * Writes each target only while its stored state still equals what the card
- * summarised, re-reading before every chunk. An item gone or changed since
- * is skipped; one already in the requested state is left alone.
- */
 async function applyLocked(
   action: SetLockedAction,
   targets: readonly ArchiveContainerSummary[],
@@ -560,7 +521,6 @@ async function applyLocked(
         ]),
       );
     } catch (error) {
-      // Nothing more is written; what was written stays reported.
       for (const target of targets.slice(index))
         outcomes.set(target.archiveId, {
           kind: 'failed',
@@ -582,8 +542,6 @@ async function applyLocked(
             action.workspaceId,
             target.archiveId,
             action.locked,
-            // A new consent for a changed item is a new write, never the
-            // replay of an earlier one under the same call key.
             createHash('sha256')
               .update(`${target.archiveId}\n${storedState(target)}`)
               .digest('hex')
@@ -640,12 +598,10 @@ async function setArchivesLocked(
       'not_found',
       'That archived container was not found in this project.',
     );
-  // The set is fixed here: re-reads may drop items, never add them.
   const pending = selected.filter((entry) => entry.locked !== action.locked);
   const targets = pending.slice(0, BATCH_MAX);
   if (!action.locked && targets.length > 0) {
-    // Unlocking lets retention delete them: only a person may, once per call.
-    const card = unlockQuestion(
+    const card = await unlockQuestion(
       action,
       targets,
       pending.length - targets.length,
@@ -689,8 +645,6 @@ async function setArchivesLocked(
         containerId: only.archiveId,
         locked: outcome.container.locked,
         lockedAt: outcome.container.lockedAt,
-        // Meaningful when unlocked: the retention window restarted from the
-        // unlock time.
         expiresAt: outcome.container.expiresAt,
       },
     };
@@ -798,8 +752,6 @@ async function run(
           restoredEntryId: restored.restoredEntryId ?? null,
           branchName: restored.branchName ?? null,
           warnings: restored.warnings,
-          // True when pipeline imports are still pending (partial restore);
-          // `archived.restore` on the same container retries the import.
           pending,
         },
       };

@@ -1,4 +1,14 @@
 import type { BrowserWindow } from 'electron';
+import { remoteBridgeOfCaller } from '../canopy-runtime/desktop-ipc-caller';
+import { pairedTaskRowOpen } from '../remote-control/host/paired-chat-access';
+import {
+  pairedUsageMetrics,
+  pairedUsageMetricsView,
+} from '../remote-control/host/paired-usage-rows';
+import {
+  isWorkflowAuditTranscript,
+  isWorkflowProjectChatRequest,
+} from '../observability/workflow-transcripts';
 import { withoutHiddenWorkflowRows } from '../pipeline-editor/workflow-scope-access';
 import {
   adoptDesktopPostHogSession,
@@ -148,11 +158,6 @@ type ObservabilityQueryName = Extract<
   `core.observability.${string}`
 >;
 
-/**
- * The audit and usage channels are compatibility projections over
- * `core.observability.*` (CAN-4137). A failed read rejects with the error the
- * read itself raised, as the channels did before they went through core.
- */
 export async function queryObservability<Name extends ObservabilityQueryName>(
   dispatcher: Pick<DesktopCanopyDispatcher, 'query'>,
   caller: CanopyCallerDescriptor,
@@ -180,50 +185,58 @@ export function registerObservabilityHandlers(
   registerRendererDiagnosticsHandler(getExecutionObservabilityIngest());
 
   service.subscribe((update) => {
-    // CAN-8244 phase 01f2: live rows of a workflow assistant scope reach a
-    // window only while its pinned owner is selected.
     const event = withoutHiddenWorkflowRows(update);
     if (event === null) return;
     sendToWindow(getWindow(), IPC_CHANNELS.observabilityEvent, event);
-    // The Orchestrator's page shows usage too: its composer ring re-reads a
-    // plan's usage when a turn ends, which it learns from these entries.
     const orchestrator = getOrchestratorWindow();
     if (orchestrator !== null) {
       sendToWindow(orchestrator, IPC_CHANNELS.observabilityEvent, event);
     }
   });
 
-  // Provider account usage stays with the desktop host (CAN-4180); core
-  // serves the audit part of the snapshot.
   registerIpcHandler(
     IPC_CHANNELS.observabilityLoadSnapshot,
     async (event): Promise<AgentObservabilitySnapshot> => {
+      const caller = resolveCaller(event);
       const summary = await queryObservability(
         dispatcher,
-        resolveCaller(event),
+        caller,
         'core.observability.summary.get',
         { kind: 'overview' },
       );
       if (summary.kind !== 'overview') {
         throw new Error('The audit overview could not be read.');
       }
-      return { ...summary.overview, usage: service.getUsageOverview() };
+      const { recentEntries } = summary.overview;
+      return {
+        ...summary.overview,
+        recentEntries: remoteBridgeOfCaller(caller)
+          ? recentEntries.filter(pairedTaskRowOpen)
+          : recentEntries,
+        usage: service.getUsageOverview(),
+      };
     },
   );
 
   registerIpcHandler(
     IPC_CHANNELS.observabilityLoadHistory,
-    (
+    async (
       event,
       request: AgentAuditHistoryRequest,
     ): Promise<AgentAuditHistoryResponse> => {
       validateHistoryRequestIds(request);
-      return queryObservability(
+      const caller = resolveCaller(event);
+      const paired = remoteBridgeOfCaller(caller);
+      if (paired && !pairedTaskRowOpen(request)) return { entries: [] };
+      const history = await queryObservability(
         dispatcher,
-        resolveCaller(event),
+        caller,
         'core.observability.audit.list',
         request,
       );
+      return paired
+        ? { ...history, entries: history.entries.filter(pairedTaskRowOpen) }
+        : history;
     },
   );
 
@@ -287,16 +300,19 @@ export function registerObservabilityHandlers(
       }
       validateUsageMetricProvider(request.provider);
       validateUsageMetricInitiationSource(request.initiationSource);
+      const caller = resolveCaller(event);
       const usage = await queryObservability(
         dispatcher,
-        resolveCaller(event),
+        caller,
         'core.observability.usage.query',
         { kind: 'metrics', request },
       );
       if (usage.kind !== 'metrics') {
         throw new Error('The usage metrics could not be read.');
       }
-      return usage.result;
+      return remoteBridgeOfCaller(caller)
+        ? pairedUsageMetrics(usage.result)
+        : usage.result;
     },
   );
 
@@ -327,16 +343,19 @@ export function registerObservabilityHandlers(
         parseUsageTimeseriesDate(window.start, 'window.start');
         parseUsageTimeseriesDate(window.end, 'window.end');
       }
+      const caller = resolveCaller(event);
       const usage = await queryObservability(
         dispatcher,
-        resolveCaller(event),
+        caller,
         'core.observability.usage.query',
         { kind: 'view', request },
       );
       if (usage.kind !== 'view') {
         throw new Error('The usage metric view could not be read.');
       }
-      return usage.result;
+      return remoteBridgeOfCaller(caller)
+        ? pairedUsageMetricsView(usage.result)
+        : usage.result;
     },
   );
 
@@ -380,9 +399,16 @@ export function registerObservabilityHandlers(
         const result: AgentAuditTranscriptResponse = { type: 'not_available' };
         return Promise.resolve(result);
       }
+      const caller = resolveCaller(event);
+      if (
+        remoteBridgeOfCaller(caller) &&
+        (isWorkflowAuditTranscript(params.data) ||
+          isWorkflowProjectChatRequest(params.data))
+      )
+        return Promise.resolve({ type: 'not_available' });
       return queryObservability(
         dispatcher,
-        resolveCaller(event),
+        caller,
         'core.observability.audit.transcript.get',
         params.data,
       );
@@ -404,11 +430,6 @@ export function registerObservabilityHandlers(
           new Error(`Invalid provider: ${String(provider)}`),
         );
       }
-      // CAN-9905: the same worker.agent.providerUsage.refresh coordinator as
-      // provider-usage:refresh. core-daemon owns single-flight and the
-      // epoch and revision fences and tickets main's native read (Claude,
-      // Codex, Cursor and Copilot credentials stay in main; OpenCode and
-      // Antigravity discovery runs on the daemon). An outage refuses typed.
       return getProviderUsageDaemonRoute()
         .refresh(provider, { scope: 'native' })
         .then((): void => undefined);
@@ -437,7 +458,6 @@ export function registerObservabilityHandlers(
 
   registerIpcHandler(
     IPC_CHANNELS.observabilityGetPostHogAnonymousId,
-    // A local-only build has no PostHog identity to hand out.
     async (): Promise<string | null> =>
       allowsAutomaticCall('telemetry.anonymous-id')
         ? getStablePostHogAnonymousKey()

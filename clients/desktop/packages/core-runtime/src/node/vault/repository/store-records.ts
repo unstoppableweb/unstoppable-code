@@ -14,13 +14,11 @@ import { isWellFormedText } from './canonical-encoding';
 import type { VaultSealedBox } from './record-format';
 
 const EntryIdSchema = VaultSecretRefSchema.shape.entryId;
-// Matches the bound `receipts.ts` puts on the key it binds.
 const IDEMPOTENCY_KEY_MAX_LENGTH = 512;
 const RECEIPT_BYTES = 32;
 
 export interface VaultHeaderDraft {
   readonly vaultId: string;
-  /** The data key wrapped under the slot KEK. */
   readonly wrappedDataKey: VaultSealedBox;
 }
 
@@ -33,21 +31,17 @@ export interface VaultIntentDraft {
   readonly family: string;
   readonly idempotencyKey: string;
   readonly entryId: string;
-  /** Null only for a put that creates its entry. */
   readonly expectedRevision: number | null;
-  /** The put receipt MAC or the delete receipt hash; never the secret. */
   readonly receipt: Uint8Array;
 }
 
 export interface VaultStoredIntent extends VaultIntentDraft {
   readonly sequence: number;
   readonly state: 'pending' | 'committed';
-  /** The committed pin or tombstone revision; null while pending. */
   readonly outcomeRevision: number | null;
   readonly recordedAt: string;
 }
 
-/** The authenticated fields of one revision, without the store's vault ID. */
 export interface VaultEntryDraft extends Omit<VaultSealedFields, 'vaultId'> {
   readonly sealed: VaultSealedBox;
 }
@@ -61,7 +55,6 @@ export interface VaultStoredTombstone {
   readonly entryId: string;
   readonly family: string;
   readonly revision: number;
-  /** The delete intent that committed it. */
   readonly sequence: number;
   readonly committedAt: string;
 }
@@ -78,7 +71,6 @@ function isIdempotencyKey(value: unknown): value is string {
   );
 }
 
-/** A plain snapshot of a valid intent; anything else is a TypeError. */
 export function snapshotIntent(draft: VaultIntentDraft): VaultIntentDraft {
   const { kind, family, idempotencyKey, entryId, expectedRevision, receipt } =
     draft;
@@ -106,7 +98,6 @@ export function snapshotIntent(draft: VaultIntentDraft): VaultIntentDraft {
   };
 }
 
-/** A plain snapshot of a valid committed revision; anything else is a TypeError. */
 export function snapshotEntry(
   draft: VaultEntryDraft,
   vaultId: string,
@@ -139,8 +130,6 @@ export function snapshotEntry(
 
 export type VaultStoreRow = Record<string, SQLOutputValue>;
 
-// STRICT tables enforce these types, so a mismatch means the file changed
-// outside SQLite: the read throws and fails closed.
 function malformed(column: string): Error {
   return new Error(`The vault store column ${column} is malformed.`);
 }
@@ -156,10 +145,8 @@ function nullableText(row: VaultStoreRow, column: string): string | null {
 }
 
 const utf8Encoder = new TextEncoder();
-// `ignoreBOM` keeps a leading U+FEFF, which a default decoder strips.
 const utf8Decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 
-/** The bytes a BLOB text column stores; null for text UTF-8 cannot hold. */
 export function utf8Bytes(value: string): Uint8Array | null {
   return isWellFormedText(value) ? utf8Encoder.encode(value) : null;
 }
@@ -215,7 +202,6 @@ export function decodeIntent(row: VaultStoreRow): VaultStoredIntent {
   };
 }
 
-/** Stored fields stay untrusted: the sealed-secret check decides `corrupt`. */
 export function decodeEntry(row: VaultStoreRow): VaultStoredEntry {
   return {
     entryId: utf8Text(row, 'entry_id'),

@@ -8,12 +8,6 @@ export interface GuestSessionCountDeps<TAccount = unknown> {
   ) => Promise<unknown>;
 }
 
-/**
- * Increment the persisted guest-session counter once per app launch when the
- * saved cloud credential is a guest credential (CAN-936, WS3). Runs in the main
- * process so renderer double-mounts cannot double-count. Best-effort: any
- * failure is logged and swallowed so it never blocks startup.
- */
 export async function incrementGuestSessionCountOnLaunchWithDeps<
   TAccount = unknown,
 >(deps: GuestSessionCountDeps<TAccount>): Promise<void> {

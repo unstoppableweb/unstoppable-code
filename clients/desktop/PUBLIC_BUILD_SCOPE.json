@@ -18,7 +18,6 @@
     "packages/core-transport",
     "packages/core-client",
     "packages/copilot-recipient",
-    "packages/code-graph",
     "packages/execution-engine",
     "packages/desktop-shared",
     "packages/desktop-instrumentation",
@@ -49,11 +48,6 @@
     "omitted daemon/VM peer-identity consumer audit rows",
     "daemon operation route golden requiring apps/core-daemon",
     "Windows, macOS and Linux native vault SEA qualification requiring private release/signing helpers",
-    "agent secret execution golden requiring recorded Claude lifecycle fixtures",
-    "daemon workspace record-port fixture requiring apps/core-daemon",
-    "Windows qualification requiring the daemon and build helpers",
-    "daemon pipeline definition route golden requiring apps/core-daemon",
-    "two audits against the planning census",
-    "feature flag check that reads the desktop CLI launch source"
+    "agent secret execution golden requiring recorded Claude lifecycle fixtures"
   ]
 }

@@ -6,7 +6,7 @@ import {
   createOrgMemberFolderInspector,
   type GitTopLevelProbe,
   type OrgMemberFolderInspector,
-} from '@canopy/core-runtime/node/org-projects/folder-inspection';
+} from '@canopy/core-runtime/node/org-projects/folder-inspection-policy';
 import type {
   OrgMemberFolderInspection,
   SidebarItem,
@@ -40,9 +40,8 @@ export {
   type OrgMemberFolderInspector,
   type OrgMemberFolderInspectorDeps,
   type OrgMemberFolderPlacementOptions,
-} from '@canopy/core-runtime/node/org-projects/folder-inspection';
+} from '@canopy/core-runtime/node/org-projects/folder-inspection-policy';
 
-/** The daemon serves `core.orgProject.folder.inspect` on every platform (CAN-9912). */
 export const DAEMON_ORG_PROJECT_FOLDER_INSPECTION_PLATFORMS = {
   darwin: true,
   linux: true,
@@ -78,7 +77,6 @@ function session(): Promise<Session> {
   return pending;
 }
 
-/** Fail-closed daemon route for `org-projects:inspect-folder` (CAN-9912). */
 export async function inspectOrgMemberFolderInDaemon(
   organizationId: string,
   path: string,

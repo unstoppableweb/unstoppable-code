@@ -27,9 +27,9 @@ export function BrowserSnapshotsPanel({
     if (!entry.attachmentPath) {
       return;
     }
-    if (await stageBrowserScreenshot(entry.attachmentPath)) {
-      markAttached(browserId, entry.id);
-    }
+    await stageBrowserScreenshot(browserId, entry.attachmentPath, () =>
+      markAttached(browserId, entry.id),
+    );
   };
 
   if (snapshots.length === 0) {

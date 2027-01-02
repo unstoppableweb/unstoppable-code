@@ -55,10 +55,6 @@ export interface ChangedFileRow extends RemoteControlChangedFile {
   readonly source: 'uncommitted' | 'committed';
 }
 
-/**
- * Split a path into its muted directory prefix (with trailing slash) and the
- * emphasized filename, mirroring the desktop `ChangedFilesSection.splitPath`.
- */
 function splitPath(filePath: string): { dir: string; name: string } {
   const lastSlash = Math.max(
     filePath.lastIndexOf('/'),
@@ -78,8 +74,6 @@ function displayPath(file: ChangedFileRow, showRepoName = false): string {
     showRepoName && file.repoName && previousPath
       ? `${file.repoName}/${previousPath}`
       : previousPath;
-  // Both status vocabularies are live on the wire (word statuses and
-  // porcelain codes); normalise before the rename check.
   return toDiffFileStatus(file.status) === 'renamed' && previousDisplayPath
     ? `${previousDisplayPath} → ${currentPath}`
     : currentPath;
@@ -102,10 +96,6 @@ const NOTICE_COPY: Record<RemoteControlChangedFilesNotice['kind'], string> = {
   sleeping: 'Project is sleeping. Changes load when it wakes.',
 };
 
-/**
- * Why the lists are incomplete (REG-3024), one quiet line per notice. A
- * producer that reports none (desktop) renders nothing here.
- */
 function ChangedFilesNotices({
   notices,
   showRepoName,
@@ -114,8 +104,6 @@ function ChangedFilesNotices({
   readonly showRepoName: boolean;
 }): JSX.Element | null {
   if (notices.length === 0) return null;
-  // The shared inline Notice (DESIGN.md): neutral, the glyph carries the
-  // meaning; announced politely when a refresh changes the answer.
   return (
     <div className="flex flex-col gap-2 px-3">
       {notices.map((notice, index) => (
@@ -134,23 +122,11 @@ function ChangedFilesNotices({
   );
 }
 
-/**
- * Read-only changed-files list for the activity panel (uncommitted +
- * committed). Each row mirrors the desktop-native row: a `px-3 py-1`,
- * keyboard-operable line with a muted directory / foreground filename split,
- * the shared {@link FileChangeMetadata} status dot, and a hover-revealed
- * {@link FileRevertButton}. Selecting a row calls the injected
- * {@link ChangedFilesSectionProps.onSelectFile} (host opens the diff); the
- * revert affordance renders only when the host can write
- * (`fileSystemAccess === 'read-write'`) and a handler is injected.
- */
 export interface ChangedFilesSectionProps {
   readonly changedFiles: RemoteControlChangedFiles | undefined;
-  /** True when the host can revert (desktop); hides Revert otherwise. */
   readonly canRevert?: boolean;
   readonly workspaceLocalId?: string;
   readonly worktreeLocalId?: string;
-  /** Prefix paths with repo names when the selected workspace has >1 repo. */
   readonly showRepoName?: boolean;
   readonly onSelectFile?: (selection: RemoteControlCodeViewerSelection) => void;
   readonly onFileClick?: (file: ChangedFileRow) => void;
@@ -159,15 +135,12 @@ export interface ChangedFilesSectionProps {
     point: { clientX: number; clientY: number },
   ) => void;
   readonly onRevertFile?: (file: ChangedFileRow) => void;
-  /** Request the next bounded page after locally revealed rows are exhausted. */
   readonly onLoadMore?: (group: RemoteControlChangedFilesGroup) => void;
   readonly hasMore?: Partial<Record<RemoteControlChangedFilesGroup, boolean>>;
   readonly loadingMore?: Partial<
     Record<RemoteControlChangedFilesGroup, boolean>
   >;
-  /** Defaults to the portal's existing empty-state copy; pass null for blank. */
   readonly emptyState?: ReactNode;
-  /** Applies the native rail's inner scroll cap. */
   readonly scrollable?: boolean;
   readonly openDataTestId?: string;
 }
@@ -202,8 +175,6 @@ function FileRow({
   const renderedPath = filePathForDisplay(file, showRepoName);
   const { dir, name } = splitPath(renderedPath);
   const tooltip = displayPath(file, showRepoName);
-  // Only wire selection when the complete diff-selection identity is present:
-  // a handler plus both workspace and worktree ids.
   const selectFromRemoteControl =
     onSelectFile && workspaceLocalId && worktreeLocalId
       ? (): void =>
@@ -258,9 +229,6 @@ function FileRow({
           ? (event: KeyboardEvent<HTMLDivElement>): void => {
               if (event.key === 'Enter' || event.key === ' ') {
                 event.preventDefault();
-                // Defensive: keep row activation keys out of ancestor
-                // keyboard handlers (e.g. a future dnd-kit sensor), matching
-                // ExecutionActionButton.
                 event.stopPropagation();
                 select();
               }
@@ -268,8 +236,6 @@ function FileRow({
           : undefined
       }
     >
-      {/* Keep full paths readable on hover and keyboard focus. A selectable
-          row is already the tab stop, so the path adds no second one. */}
       <Tooltip
         replayBlock
         label={tooltip}
@@ -314,12 +280,6 @@ function FileRow({
   );
 }
 
-/**
- * Capped list body. When it scrolls it goes behind the shared
- * OverlayScrollArea like every other surface, so its scrollbar is the same
- * overlay thumb — the native one was a 15px track that also ate 15px of the
- * card's width, which is why it read as thicker and different.
- */
 interface ChangedFilesBodyProps {
   readonly scrollable: boolean;
   readonly children: ReactNode;
@@ -804,9 +764,6 @@ function VirtualizedChangedFilesItems({
   const mayReveal = items[items.length - 1]?.kind === 'show-more';
   const revealMore = useCallback(
     (group: ChangedFilesGroup, focusAfterReveal = true): void => {
-      // Manual reveals and automatic reveals both establish the new baseline.
-      // A page inserted before the last group must not consume that group's
-      // budget just because its sentinel is still intersecting.
       progressRef.current.lastReveal = progressRef.current.forward;
       onRevealMore(group, focusAfterReveal);
     },
@@ -929,9 +886,6 @@ function VirtualizedChangedFilesItems({
     scrollMargin,
     rangeExtractor,
     onChange: (_instance, sync): void => {
-      // `sync` can also mean TanStack just corrected scrollTop after a
-      // measurement. Do not treat that as user progress; suppress its matching
-      // scroll event before the browser delivers it.
       if (sync && !scrollEventPendingRef.current) {
         const view = scrollElement.ownerDocument.defaultView;
         ignoredCorrectionScrollTopRef.current = scrollElement.scrollTop;
@@ -1113,7 +1067,6 @@ function ChangedFilesLargeBody(props: ChangedFilesListProps): JSX.Element {
           moreCount: hasLocalRowsToReveal
             ? Math.min(REVEAL_PAGE_SIZE, files.length - budget)
             : Math.max(0, total - files.length),
-          // A paged group counts rows still on the desktop, not just loaded ones.
           remaining: hasLocalRowsToReveal
             ? total - budget
             : Math.max(0, total - files.length),
@@ -1218,8 +1171,6 @@ function ChangedFilesLargeBody(props: ChangedFilesListProps): JSX.Element {
     onFocusRow(focusedRowIdentity(nextItem.group, nextItem.file));
   }, [focusedRow, items, onFocusRow]);
 
-  // Load more replaces its button with a status, so focus goes to the first
-  // loaded row once it arrives, as Show more focuses the first revealed row.
   const pendingLoadFocusRef = useRef<{
     readonly group: ChangedFilesGroup;
     readonly index: number;
@@ -1233,7 +1184,6 @@ function ChangedFilesLargeBody(props: ChangedFilesListProps): JSX.Element {
     const files = pending.group === 'uncommitted' ? uncommitted : committed;
     const firstLoaded = files[pending.index];
     if (firstLoaded === undefined) {
-      // The load ended without new rows (a stale cursor or a failure).
       if (pending.sawLoading && !loading) pendingLoadFocusRef.current = null;
       return;
     }
@@ -1344,7 +1294,6 @@ function ChangedFilesLargeBody(props: ChangedFilesListProps): JSX.Element {
   );
 }
 
-/** Opens a row's diff the way the side panel's row does, when it can. */
 function changedFileSelectHandler(
   file: ChangedFileRow,
   {
@@ -1373,7 +1322,6 @@ function changedFileSelectHandler(
     });
 }
 
-/** The card row's label: the file name, or `old → new` for a rename. */
 function changedFileCardLabel(file: ChangedFileRow): string {
   const { name } = splitPath(file.filePath);
   const previousPath = file.renamedFrom ?? file.previousPath;
@@ -1383,7 +1331,6 @@ function changedFileCardLabel(file: ChangedFileRow): string {
   return name;
 }
 
-/** The card row's right end: a state word where line counts say little. */
 function changedFileCardState(file: ChangedFileRow): ReactNode {
   if (file.binary === true)
     return <ActivityCardState>Binary</ActivityCardState>;
@@ -1423,12 +1370,6 @@ interface ChangedFilesCardBodyProps extends Pick<
   readonly showEmptyState: boolean;
 }
 
-/**
- * The Activity card's form of Changes: `Uncommitted` and `Committed` groups
- * of one-line file rows, every loaded file listed, then `Show more`, which
- * loads the next page; the side panel's paging carries over.
- * The notices (`Not every changed file is listed.`) close the section.
- */
 function ChangedFilesCardBody({
   uncommitted,
   committed,
@@ -1478,8 +1419,6 @@ function ChangedFilesCardBody({
         : hasMore?.committed === true
           ? 'committed'
           : undefined;
-  // Every loaded file is listed and the section scrolls; past the last
-  // loaded page, `Show more` fetches the next one.
   const showMore =
     loadGroup !== undefined ? (
       loadingMore?.[loadGroup] === true ? (
@@ -1770,8 +1709,6 @@ export function ChangedFilesSection({
     committed.length === 0 &&
     page === undefined
   ) {
-    // A notice explains an incomplete answer; "no changed files" would claim
-    // a complete one.
     return notices.length > 0 ? (
       <Stack gap="inline" data-testid="activity-changed-files">
         {noticeList}

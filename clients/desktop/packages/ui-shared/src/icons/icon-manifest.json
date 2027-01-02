@@ -1099,6 +1099,13 @@
       "class": "approximate",
       "note": "Lucide rectangle-ellipsis, 2px stroke. Replaces text_fields; regular 20px, compact 14px."
     },
+    "jira": {
+      "source": "repo",
+      "name": "JiraLogo",
+      "fill": 0,
+      "class": "identity",
+      "note": "Repository logo, drawn from the Simple Icons mark."
+    },
     "kanbanView": {
       "source": "lucide",
       "name": "kanban",
@@ -1418,6 +1425,13 @@
       "class": "direct",
       "note": "Lucide orbit, 2px stroke. Orchestrator; regular 20px, compact 14px."
     },
+    "otherProviders": {
+      "source": "canopy",
+      "name": "IconOtherProviders",
+      "fill": 0,
+      "class": "direct",
+      "note": "Central IconDotGrid1x3Horizontal, round outlined, radius 3, stroke 2. Shared by the grouped provider usage control."
+    },
     "package": {
       "source": "lucide",
       "name": "package",
@@ -1558,6 +1572,20 @@
       "class": "direct",
       "note": "Lucide plus, 2px stroke. Replaces add; regular 20px, compact 14px."
     },
+    "projectGit": {
+      "source": "canopy",
+      "name": "IconProjectGit",
+      "fill": 0,
+      "class": "direct",
+      "note": "Git in New project, vendored from Central IconBranchSimple (Iconists)."
+    },
+    "projectMemory": {
+      "source": "canopy",
+      "name": "IconProjectMemory",
+      "fill": 0,
+      "class": "direct",
+      "note": "Private memory in New project, vendored from Central IconLock (Iconists)."
+    },
     "pullRequest": {
       "source": "lucide",
       "name": "git-pull-request",
@@ -1622,12 +1650,96 @@
       "class": "approximate",
       "note": "Lucide rotate-ccw, 2px stroke. Replaces replay; regular 20px, compact 14px."
     },
+    "repeat": {
+      "source": "lucide",
+      "name": "repeat",
+      "fill": 0,
+      "class": "direct",
+      "note": "Lucide repeat, 2px stroke. Repeating Bot work after its title; regular 20px, compact 14px."
+    },
     "requestClosed": {
       "source": "lucide",
       "name": "git-pull-request-closed",
       "fill": 0,
       "class": "direct",
       "note": "Lucide git-pull-request-closed, 2px stroke; regular 20px, compact 14px. Replaces the Octicon git-pull-request-closed so Git states match the rest of the Lucide set (2026-11-03)."
+    },
+    "resourceAgent": {
+      "source": "canopy",
+      "name": "IconResourceAgent",
+      "fill": 0,
+      "class": "identity",
+      "note": "Resources process icon, vendored from Central IconRobot (Iconists)."
+    },
+    "resourceAppProcesses": {
+      "source": "canopy",
+      "name": "IconResourceAppProcesses",
+      "fill": 0,
+      "class": "identity",
+      "note": "App processes total, vendored from Central IconBlocks (Iconists)."
+    },
+    "resourceBackgroundTab": {
+      "source": "canopy",
+      "name": "IconResourceBackgroundTab",
+      "fill": 0,
+      "class": "identity",
+      "note": "Resources process icon, vendored from Central IconBrowserTabs (Iconists)."
+    },
+    "resourceBrowser": {
+      "source": "canopy",
+      "name": "IconResourceBrowser",
+      "fill": 0,
+      "class": "identity",
+      "note": "Resources process icon, vendored from Central IconGlobe (Iconists)."
+    },
+    "resourceGpu": {
+      "source": "canopy",
+      "name": "IconResourceGpu",
+      "fill": 0,
+      "class": "identity",
+      "note": "Resources process icon, vendored from Central IconChip (Iconists)."
+    },
+    "resourceGraph": {
+      "source": "canopy",
+      "name": "IconResourceGraph",
+      "fill": 0,
+      "class": "identity",
+      "note": "Resources process icon, vendored from Central IconCodeTree (Iconists)."
+    },
+    "resourceMain": {
+      "source": "canopy",
+      "name": "IconResourceMain",
+      "fill": 0,
+      "class": "identity",
+      "note": "Resources process icon, vendored from Central IconApps (Iconists)."
+    },
+    "resourceRenderer": {
+      "source": "canopy",
+      "name": "IconResourceRenderer",
+      "fill": 0,
+      "class": "identity",
+      "note": "Resources process icon, vendored from Central IconLayersThree (Iconists)."
+    },
+    "resourceService": {
+      "source": "canopy",
+      "name": "IconResourceService",
+      "fill": 0,
+      "class": "identity",
+      "note": "Resources process icon, vendored from Central IconServer (Iconists)."
+    },
+    "resourceTerminal": {
+      "source": "canopy",
+      "name": "IconResourceTerminal",
+      "fill": 0,
+      "class": "identity",
+      "note": "Resources process icon, vendored from Central IconConsoleSimple (Iconists)."
+    },
+    "resourceUtility": {
+      "source": "canopy",
+      "name": "IconResourceUtility",
+      "fill": 0,
+      "class": "identity",
+      "note": "Resources process icon, vendored from Central IconToolbox (Iconists)."
     },
     "reviewFilled": {
       "source": "lucide",
@@ -1746,7 +1858,7 @@
       "name": "IconShimmer",
       "fill": 0,
       "class": "identity",
-      "note": "Canopy-authored: the earlier Central shimmer (three diagonal waves) redrawn as a 2px Lucide-style stroke. AutoModelIcon; Lucide has no equivalent."
+      "note": "Canopy-authored: the earlier Central shimmer (three diagonal waves) redrawn as a 2px Lucide-style stroke. Lucide has no equivalent."
     },
     "shortcut": {
       "source": "lucide",

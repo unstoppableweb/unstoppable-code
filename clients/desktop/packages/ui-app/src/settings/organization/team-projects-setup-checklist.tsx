@@ -17,7 +17,6 @@ interface SetupStep {
   label: string;
   status: SetupStepStatus;
   description?: ReactNode;
-  /** The step's one button, on the row's trailing edge. */
   action?: ReactNode;
   testId: string;
 }
@@ -31,18 +30,10 @@ const STATUS_TEXT: Record<SetupStepStatus, string> = {
 interface ProjectsSetupChecklistProps {
   detail: OrganizationDetail;
   replayBlock: string;
-  /**
-   * This desktop's statuses for this list's projects (the host's progress
-   * can span organizations); null when the host can't set projects up.
-   */
   localStatuses: readonly OrgProjectLocalStatus[] | null;
   onAdd: () => void;
 }
 
-/**
- * The first-run steps, one row per task: its state, what it is, and its
- * button. Only the first pending step carries a button.
- */
 export function ProjectsSetupChecklist({
   detail,
   replayBlock,
@@ -120,34 +111,32 @@ export function ProjectsSetupChecklist({
   }
   return (
     <ol className={SETTINGS_GROUP_CLASS}>
-      {steps.map(
-        (step): JSX.Element => (
-          <li
-            key={step.key}
-            data-testid={step.testId}
-            data-step-status={step.status}
-            className="flex items-center gap-3"
-          >
-            <SetupStepIndicator status={step.status} />
-            <span className="sr-only">{STATUS_TEXT[step.status]}</span>
-            <div className="min-w-0 flex-1">
-              <p
-                className={
-                  step.status === 'completed'
-                    ? 'text-s fg-secondary'
-                    : 'text-s font-medium fg-primary'
-                }
-              >
-                {step.label}
-              </p>
-              {step.description && (
-                <p className="text-xs fg-secondary">{step.description}</p>
-              )}
-            </div>
-            {step.action && <div className="shrink-0">{step.action}</div>}
-          </li>
-        ),
-      )}
+      {steps.map((step): JSX.Element => (
+        <li
+          key={step.key}
+          data-testid={step.testId}
+          data-step-status={step.status}
+          className="flex items-center gap-3"
+        >
+          <SetupStepIndicator status={step.status} />
+          <span className="sr-only">{STATUS_TEXT[step.status]}</span>
+          <div className="min-w-0 flex-1">
+            <p
+              className={
+                step.status === 'completed'
+                  ? 'text-s fg-secondary'
+                  : 'text-s font-medium fg-primary'
+              }
+            >
+              {step.label}
+            </p>
+            {step.description && (
+              <p className="text-xs fg-secondary">{step.description}</p>
+            )}
+          </div>
+          {step.action && <div className="shrink-0">{step.action}</div>}
+        </li>
+      ))}
     </ol>
   );
 }

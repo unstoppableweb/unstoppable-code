@@ -20,16 +20,12 @@ export interface W5RecoveryHostOptions {
   readonly children: CanopyOwnedDaemonChildren;
   readonly endpointFor: (name: string) => string;
   readonly signal?: AbortSignal;
-  /** The host's platform: win32 selects a named pipe and the longer startup deadline. */
   readonly platform: NodeJS.Platform;
 }
 export interface W5RecoveryLaunchOptions extends W5RecoveryHostOptions {
   readonly request: CoreW5MaintenanceRequest;
 }
 const STARTUP_MS = 10_000;
-// Before binding, the Windows daemon runs sequential ACL reads, each capped at
-// 15 s (core-platform windows-acl.ts): an internal build's storage admission
-// reads about three, recovery two more. The 10 s still covers the rest.
 const WINDOWS_ACL_READ_MS = 15_000;
 const WINDOWS_STARTUP_MS = STARTUP_MS + 5 * WINDOWS_ACL_READ_MS;
 const definitions = {
@@ -73,7 +69,6 @@ export function executeW5Recovery(
   );
 }
 
-/** Owns the cold child until its observed exit; it never creates an ordinary lease. */
 async function withRecoveryClient<T>(
   options: W5RecoveryHostOptions,
   send: (client: RecoveryClient) => Promise<T>,
@@ -141,12 +136,10 @@ async function withRecoveryClient<T>(
           const reason = exit.signal
             ? undefined
             : w5RecoveryRefusalFromExitCode(exit.code);
-          // Decode after deadline redaction; only our fixed status codes carry reasons.
           throw reason ? Object.assign(failure, { reason }) : failure;
         }
       }
     }
-    // Startup is bounded separately; maintenance retains the worker's own bounds.
     deadline.dispose();
     const reply = await send(client);
     await client.close();

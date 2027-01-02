@@ -21,7 +21,6 @@ export function isCopilotCapabilitySnapshot(
   );
 }
 
-/** Persist only the digest, never capability contents, host paths or credentials. */
 export function createCopilotCapabilitySnapshot(
   manifest: unknown,
 ): CopilotCapabilitySnapshot {

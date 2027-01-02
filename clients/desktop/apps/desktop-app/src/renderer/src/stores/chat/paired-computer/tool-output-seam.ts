@@ -5,7 +5,6 @@ import type {
 import type { PersistedToolOutputReference } from '@canopy/protocol/canopy-core/core';
 import type { ToolOutputPage, ToolOutputReader } from '@canopy/ui-app';
 
-/** One page of a paired tool result's full output, read there by ids. */
 export interface PairedToolOutputRead {
   readonly messageId: string;
   readonly toolUseId: string;
@@ -15,17 +14,11 @@ export interface PairedToolOutputRead {
   readonly limit: number;
 }
 
-/** One byte range of a paired tool result's visual, read there by ids. */
 export type PairedVisualRead = Pick<
   ChatVisualReadRequest,
   'messageId' | 'toolUseId' | 'reference' | 'offset' | 'limit'
 >;
 
-/**
- * A paired chat's full tool output (CAN-9186) and visuals (CAN-9383) pass from the paired backend
- * to the chat's output reader through this seam rather than an import, as a
- * paired chat's workflow run does.
- */
 export interface PairedToolOutputSource {
   readonly read: (
     chat: {
@@ -61,11 +54,6 @@ export function pairedToolOutputSource(): PairedToolOutputSource | null {
   return source;
 }
 
-/**
- * A paired chat's full tool output, read from its computer by ids
- * (CAN-9186); null where that computer doesn't serve it, so the view keeps
- * saying it can't load there.
- */
 export function pairedToolOutputReader(
   served: boolean,
   chat: { projectId: string; worktreeId: string; chatId: string },
@@ -94,11 +82,6 @@ export function pairedToolOutputReader(
   };
 }
 
-/**
- * A paired chat's visual ranges, read from its computer by ids (CAN-9383);
- * null where that computer doesn't serve them, so the card keeps its
- * placeholder.
- */
 export function pairedVisualRangeReader(
   served: boolean,
   chat: { projectId: string; worktreeId: string; chatId: string },

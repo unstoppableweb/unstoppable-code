@@ -45,19 +45,9 @@ export type ResourceContextDecision =
         | 'unknown-provenance'
         | 'missing-dependency'
         | 'unsupported-target'
-        /**
-         * The local plugin catalog can't be used until something outside the
-         * run changes it, so retrying won't help (CAN-6900): a newer build
-         * wrote it, or it is damaged.
-         */
         | 'plugin-catalog-newer'
         | 'plugin-catalog-damaged';
-      /**
-       * Verification could not complete (cloud unreachable or an outage), so
-       * this is not a verdict on the resource. Callers may retry later.
-       */
       transient?: true;
-      /** Safe display identity for the capability that could not be classified. */
       subject?: ResourceContextSubject;
     };
 export interface ResourceContextInput {
@@ -70,12 +60,10 @@ export interface ResourceContextInput {
     mode: 'foreground' | 'background';
     context: WorkspaceContext;
     boundBindingId?: string;
-    /** Serialized binding supplied by a trusted background host. */
     executionContext?: string;
   };
   target?: {
     workspaceOwner: WorkspaceContext;
-    /** Organizations whose sidebar currently exposes this Personal workspace. */
     linkedOrganizationIds?: readonly string[];
   };
 }
@@ -107,7 +95,6 @@ const portableRules: Record<
   unknown: () => ({ allow: false, reason: 'unknown-provenance' }),
 };
 
-/** Strict by default; only a trusted host may select legacy compatibility. */
 export function decideResourceContext(
   input: ResourceContextInput,
   {
@@ -175,7 +162,6 @@ const dependencyRules: Record<
     child.id === parent.id,
 };
 
-/** Validate every persisted edge, including nested graphs; cycles fail closed. */
 export function validateDependencyGraph(
   parentOwner: unknown,
   deps: readonly ResourceDependency[],

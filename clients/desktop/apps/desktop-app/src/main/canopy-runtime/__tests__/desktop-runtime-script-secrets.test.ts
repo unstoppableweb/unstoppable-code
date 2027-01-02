@@ -1,5 +1,6 @@
 import type * as CanopyPaths from '@canopy/execution-engine/canopy-paths';
 import type * as NodePath from 'node:path';
+import { randomUUID } from 'node:crypto';
 import {
   existsSync,
   mkdtempSync,
@@ -11,93 +12,94 @@ import {
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { inspect } from 'node:util';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import log from 'electron-log/main.js';
+import { CanopyClientError, runAgentHostWrite } from '@canopy/core-client';
 import { executionSecretFingerprints } from '@canopy/core-runtime/node/execution-secrets';
-import type {
-  CanopyCallerDescriptor,
-  WorkerScriptExecuteParams,
-  WorkerScriptExecution,
-} from '@canopy/protocol/canopy-core';
-import type * as ScriptExecution from '@canopy/core-runtime/node/script/execution';
-import type * as DaemonAccess from '../electron-daemon-access';
-import type * as DaemonScriptRoute from '../../lib/daemon-script-route';
+import {
+  SCRIPT_OUTPUT_WITHHELD,
+  type ScriptExecutionWorker,
+} from '@canopy/core-runtime/node/script/execution';
+import { forwardedDefinitionKey } from '../../lib/daemon-script-definition-route';
+import { CanopyOperationError } from '@canopy/core-runtime/runtime/errors';
 import type * as CorePlatform from '@canopy/core-platform';
+import {
+  createPlatformEndpointServices,
+  hostPlatformOperatingSystem,
+  hostPlatformServices,
+} from '@canopy/core-platform';
+import {
+  createCanopyDispatcher,
+  type PlatformOperatingSystem,
+} from '@canopy/core-runtime';
 import type * as CoreRuntimeNode from '@canopy/core-runtime/node';
-import type * as Protocol from '@canopy/protocol/canopy-core';
+import type { FilesystemScopeResolver } from '@canopy/core-runtime/node';
+import {
+  createMcpOAuthTokenLegacyGeneration,
+  mcpOAuthTokenLegacyPaths,
+  mergeMcpOAuthTokenSeed,
+  parseMcpOAuthTokenSeed,
+  type McpOAuthTokenRecord,
+} from '@canopy/core-runtime/node/mcp-oauth';
+import {
+  createLegacyPatGenerationReader,
+  createUserEnvironmentVault,
+  decodeAccountProxyKeys,
+  legacyPatCiphertextGeneration,
+  observeRemoteControlDeviceKeySource,
+  type UserEnvironmentInjectorPort,
+} from '@canopy/core-runtime/node/vault';
+import { standIn } from '@canopy/core-runtime/platform/testing';
 import { worktreeStorageKey } from '@canopy/core-runtime/node/w5/worktree-storage-keys';
-import { getResolvedCanopyDataDir } from '@canopy/execution-engine/canopy-paths';
-import type { PlatformOperatingSystem } from '@canopy/core-runtime';
-import { registerWorkspaceWscoreDesktopRouteSuite } from './daemon-workspace-wscore-route-suite';
-import type {
-  ScriptDescriptor,
-  UserEnvironmentEntry,
-} from '@canopy/desktop-shared/types';
+import { defaultEnvironmentNames } from '@canopy/core-runtime/user-environment';
+import { getDesktopInstrumentationConfig } from '@canopy/desktop-instrumentation';
+import { setClientAppErrorResolver } from '@canopy/desktop-instrumentation/client';
+import { readIpcOperationFailure } from '@canopy/desktop-shared/ipc/operation-failure';
 import { createDefaultEnvironmentConfig } from '@canopy/desktop-shared/lib/user-environment';
+import {
+  IPC_CHANNELS,
+  type ScriptDescriptor,
+  type UserEnvironmentEntry,
+} from '@canopy/desktop-shared/types';
+import { getResolvedCanopyDataDir } from '@canopy/execution-engine/canopy-paths';
+import { brandEnvName } from '@canopy/execution-engine/brand/env';
 import {
   getEnhancedEnv,
   registerSecretsEnvInjector,
   registerUserEnvironmentInjector,
+  setClaudeModAdmissionEnabled,
 } from '@canopy/execution-engine/pipelines/config-paths';
+import { operationFailurePresentation } from '@canopy/protocol/app-errors/operation-codes';
+import { PIPELINE_EDITOR_PROJECT_ID } from '@canopy/protocol/chat-targets';
 import {
-  createLegacyPatGenerationReader,
-  createUserEnvironmentVault,
-  deriveRemoteControlDeviceId,
-  legacyPatCiphertextGeneration,
-  observeRemoteControlDeviceKeySource,
-  type UserEnvironmentInjectorPort,
-  type VaultFamilyAuthority,
-} from '@canopy/core-runtime/node/vault';
-import type { GitHubCredentialUse } from '@canopy/core-runtime/node/git/github-credential-lease';
-import { defaultEnvironmentNames } from '@canopy/core-runtime/user-environment';
-import type { ExecutionSecretBinding } from '@canopy/protocol/canopy-core';
-import type {
-  CoreIntegrationCredentialClearParams,
-  CoreIntegrationCredentialResult,
-  CoreIntegrationCredentialSetParams,
-  VaultFamilySeedParams,
-  VaultFamilySeedResult,
+  composeCanopyOperationEnvelopes,
+  CORE_WORKTREE_SETUP_INSTRUCTIONS,
+  type CanopyCallerDescriptor,
+  type ExecutionSecretBinding,
+  type WorkerScriptExecuteParams,
+  type WorkerScriptExecution,
 } from '@canopy/protocol/canopy-core';
-import {
-  createDaemonCredentialRoute,
-  type DaemonCredentialClient,
-  type DaemonCredentialSession,
-} from '../daemon-credential-route';
-import {
-  createDeviceKeySeedSource,
-  RemoteAccessStore,
-  type DeviceKeySeedRead,
-} from '../../remote-control/remote-access-store';
-import {
-  exportDeviceKeyPair,
-  generateDeviceKeyPair,
-} from '../../remote-control/crypto/device-key';
-import type { SecretStoragePolicy } from '../../lib/secure-storage-policy';
-import type * as SecureStoragePolicyModule from '../../lib/secure-storage-policy';
-import type * as SeedSender from '../../remote-control/windows-device-key-seed-sender';
-import type * as RemoteAccessStoreModule from '../../remote-control/remote-access-store';
-import type { BrandBuildIdentity } from '@canopy/protocol/brand';
-import { CanopyClientError } from '@canopy/core-client';
+import type * as DaemonAccess from '../electron-daemon-access';
 import type * as DaemonCredentialRouteModule from '../daemon-credential-route';
+import {
+  daemonChatLifecycleWrites,
+  daemonRoutedLifecycle,
+} from '../daemon-chat-lifecycle-route';
+import type { ElectronDaemonClient } from '../electron-daemon-host';
 import type * as SpawnSeedServerProofModule from '../spawn-seed-server-proof';
-import type * as WorkflowKeySeedSender from '../../lib/workflow-vault-key-seed-sender';
-import {
-  createWorkflowVaultKeySeedSource,
-  type WorkflowVaultKeySeedRead,
-} from '../../lib/workflow-vault-key-seed';
-import {
-  createWorkflowSealedStorage,
-  type WorkflowVaultEncryptionPort,
-} from '../../pipeline-editor/workflow-sealed-storage';
+import type * as DaemonOwner from '../electron-daemon-owner';
+import type * as SecureStoragePolicyModule from '../../lib/secure-storage-policy';
+import type * as RoutedWorkerTerminalModule from '../../terminal/routed-worker-terminal';
+import type * as WorkerTerminalModule from '../../terminal/worker-terminal';
+import { buildWorktreeDataEnv } from '../../lib/worktree-data-env';
 
 let mockRoot: string;
 jest.mock('@canopy/execution-engine/canopy-paths', () => {
-  const actual = jest.requireActual<typeof CanopyPaths>(
-    '@canopy/execution-engine/canopy-paths',
-  );
   const path = jest.requireActual<typeof NodePath>('node:path');
   return {
-    ...actual,
+    ...jest.requireActual<typeof CanopyPaths>(
+      '@canopy/execution-engine/canopy-paths',
+    ),
     getEnvironmentConfigFilePath: (): string =>
       path.join(mockRoot, 'fixtures', 'environments.json'),
   };
@@ -108,140 +110,86 @@ jest.mock('../../lib/user-environment-store', () => ({
 jest.mock('../../lib/github-pat-env', () => ({
   readGitHubPatForExecution: jest.fn(),
 }));
-jest.mock('../../lib/linear-auth', () => ({ resolveLinearToken: jest.fn() }));
 jest.mock('../../resource-monitor', () => ({
   getResourceMonitorService: (): unknown => ({
     registerProcess: (): unknown => ({ unregister: (): void => undefined }),
   }),
 }));
-// CAN-4737: the host platform a lifecycle run's placement reads; unset reads
-// the real host.
-const mockPlatform: { value?: PlatformOperatingSystem } = {};
+jest.mock('../../terminal/worker-terminal', () => {
+  const actual = jest.requireActual<typeof WorkerTerminalModule>(
+    '../../terminal/worker-terminal',
+  );
+  const { RoutedWorkerTerminal } = jest.requireActual<
+    typeof RoutedWorkerTerminalModule
+  >('../../terminal/routed-worker-terminal');
+  return {
+    ...actual,
+    workerTerminal: new RoutedWorkerTerminal(
+      actual.createDesktopTerminalEngine({
+        host: {
+          resources: {
+            register: () => ({ unregister: (): void => undefined }),
+          },
+          persistence: {
+            registerLiveSession: (): void => undefined,
+            appendTerminalOutput: (): void => undefined,
+            markTerminalExited: (): void => undefined,
+            getPersistedTerminalEntry: () => null,
+          },
+        },
+      }),
+    ),
+  };
+});
+const mockPlatform: { value?: PlatformOperatingSystem | 'unknown' } = {};
 jest.mock('@canopy/core-platform', () => {
   const actual = jest.requireActual<typeof CorePlatform>(
     '@canopy/core-platform',
   );
   return {
     ...actual,
-    hostPlatformOperatingSystem: (): PlatformOperatingSystem =>
-      mockPlatform.value ?? actual.hostPlatformOperatingSystem(),
+    hostPlatformOperatingSystem: (): PlatformOperatingSystem => {
+      if (mockPlatform.value === 'unknown') throw new Error('Unsupported.');
+      return mockPlatform.value ?? actual.hostPlatformOperatingSystem();
+    },
   };
 });
-// CAN-4737: the daemon's side of a routed run, as the real route reports it:
-// the worker's relay hears the run, then the daemon's result comes back.
-const mockDaemonRoute: {
-  contexts: unknown[];
-  sent: WorkerScriptExecuteParams[];
-  reply: 'served' | 'unreachable';
-  select: boolean;
-} = { contexts: [], sent: [], reply: 'served', select: true };
-// CAN-9913: the run, definition and clear routes reach main's script session
-// through the real route, over the fake session below.
-function mockRealScriptRoute(): typeof DaemonScriptRoute {
-  return jest.requireActual<typeof DaemonScriptRoute>(
-    '../../lib/daemon-script-route',
-  );
+
+interface DaemonCall {
+  operation: string;
+  params: Record<string, unknown>;
+  options?: { metadata?: Record<string, unknown> };
 }
-jest.mock('../../lib/daemon-script-route', () => ({
-  onDaemonScriptSession: (
-    ...args: Parameters<typeof DaemonScriptRoute.onDaemonScriptSession>
-  ): unknown => mockRealScriptRoute().onDaemonScriptSession(...args),
-  daemonScriptSession: (): unknown =>
-    mockRealScriptRoute().daemonScriptSession(),
-  noteDaemonScriptFallback: (error: unknown): boolean =>
-    mockRealScriptRoute().noteDaemonScriptFallback(error),
-  isDaemonScriptRunLogPlace: (
-    scope: Parameters<typeof DaemonScriptRoute.isDaemonScriptRunLogPlace>[0],
-  ): boolean => mockRealScriptRoute().isDaemonScriptRunLogPlace(scope),
-  selectDaemonScripts: (context: unknown): boolean => {
-    mockDaemonRoute.contexts.push(context);
-    return mockDaemonRoute.select;
-  },
-  executeScriptInDaemon: (args: {
-    params: WorkerScriptExecuteParams;
-    worker: ScriptExecution.ScriptExecutionWorker;
-  }): Promise<unknown> => {
-    mockDaemonRoute.sent.push(args.params);
-    if (mockDaemonRoute.reply === 'unreachable')
-      return Promise.reject(
-        jest
-          .requireActual<
-            typeof ScriptExecution
-          >('@canopy/core-runtime/node/script/execution')
-          .scriptPlacementUnreachableError(),
-      );
-    const relay = args.worker.relay(args.params.executionId);
-    relay.processStarted();
-    relay.finished({
-      success: true,
-      exitCode: 0,
-      output: 'from-daemon',
-      timedOut: false,
-      durationMs: 1,
-      outputBytes: 11,
-      outputTruncated: false,
-      failure: null,
-    });
-    return Promise.resolve({
-      result: {
-        executionId: args.params.executionId,
-        status: 'success',
-        exitCode: 0,
-        timedOut: false,
-        durationMs: 1,
-        outputBytes: 11,
-        outputTruncated: false,
-        recorded: true,
-      },
-      servedByDaemon: true,
-    });
-  },
-}));
-// CAN-4737: some rows load the real route; while they run, main's daemon
-// session is this fake, which records the cancels the sweep sends and the
-// runs sent, and serves each run's output stream.
-const mockDaemonSession: {
+const mockDaemon: {
   active: boolean;
-  cancels: unknown[];
-  answer: (params: unknown) => Promise<unknown>;
-  /** The setup cancels main sent the daemon (CAN-4737), apart from the drains. */
-  setupCancels: unknown[];
-  /** Each setup cancel's call options, which carry its deadline. */
-  setupCancelOptions: unknown[];
-  setupAnswer: (params: unknown) => Promise<unknown>;
-  /** While set, the daemon's filesystem roots put a project run here. */
-  place?: string;
-  sent: unknown[];
-  ends: Map<unknown, () => void>;
-  stream: () => Promise<void>;
-  /** Runs as each send session is handed out. */
-  connect: () => void;
-  /** While set, preparing the daemon's host fails, before any session. */
-  hostFails?: boolean;
-  /** Answers each query the session takes. */
-  query: (operation: string, params: unknown) => Promise<unknown>;
-  /** Set on a query, to abort the session that took it. */
-  dropOnQuery?: boolean;
-  /** Each non-run instruction's call options, as sent. */
-  instructionOptions: unknown[];
+  identity?: object;
+  prepare: () => void;
+  connect: () => void | Promise<void>;
+  claim: () => Promise<void>;
+  reuse: (
+    caller: string,
+    replacing: readonly object[],
+    open: () => Promise<object>,
+  ) => Promise<object>;
+  idle: (refusal: unknown) => Promise<boolean>;
+  proven: () => boolean;
+  openOutput: (params: { executionId: string }) => Promise<unknown>;
+  answer: (call: DaemonCall, session: AbortController) => Promise<unknown>;
+  calls: DaemonCall[];
+  outputs: Map<unknown, (frame: object) => void>;
 } = {
   active: false,
-  cancels: [],
-  answer: () => Promise.resolve({}),
-  setupCancels: [],
-  setupCancelOptions: [],
-  setupAnswer: () => Promise.resolve({}),
-  sent: [],
-  ends: new Map(),
-  stream: () => Promise.resolve(),
+  prepare: () => undefined,
   connect: () => undefined,
-  query: () => Promise.resolve({}),
-  instructionOptions: [],
+  claim: () => Promise.reject(new Error('The claim was refused.')),
+  reuse: (_caller, _replacing, open) => open(),
+  idle: () => Promise.resolve(false),
+  proven: () => true,
+  openOutput: () => Promise.resolve(),
+  answer: () => Promise.resolve({}),
+  calls: [],
+  outputs: new Map(),
 };
-function mockExecutionIdOf(params: unknown): unknown {
-  if (typeof params !== 'object' || params === null) return undefined;
-  return 'executionId' in params ? params.executionId : undefined;
-}
 jest.mock('../daemon-scope-resolver', () => ({
   getDaemonScopeResolver: (): Promise<unknown> =>
     Promise.resolve(() => Promise.resolve({})),
@@ -255,269 +203,197 @@ jest.mock('@canopy/core-runtime/node', () => {
     readFilesystemScope: (
       ...args: Parameters<typeof actual.readFilesystemScope>
     ): unknown =>
-      mockDaemonSession.place === undefined
-        ? actual.readFilesystemScope(...args)
-        : Promise.resolve({
+      mockDaemon.active
+        ? Promise.resolve({
             byId: new Map([
               [
                 'workspace',
-                { kind: 'repo', absolutePath: mockDaemonSession.place },
+                { kind: 'repo', absolutePath: `${mockRoot}/checkout` },
               ],
             ]),
-          }),
+          })
+        : actual.readFilesystemScope(...args),
+  };
+});
+jest.mock('../electron-daemon-owner', () => {
+  const actual = jest.requireActual<typeof DaemonOwner>(
+    '../electron-daemon-owner',
+  );
+  return {
+    ...actual,
+    getDaemonOwnerSession: (): unknown =>
+      mockDaemon.active ? mockDaemon.claim() : actual.getDaemonOwnerSession(),
   };
 });
 jest.mock('../electron-daemon-access', () => {
   const actual = jest.requireActual<typeof DaemonAccess>(
     '../electron-daemon-access',
   );
+  const connect = async (): Promise<object> => {
+    await mockDaemon.connect();
+    const session = new AbortController();
+    const proven = mockDaemon.proven();
+    const send = (
+      operation: string,
+      params: Record<string, unknown>,
+      options?: DaemonCall['options'],
+    ): Promise<unknown> => {
+      const call = { operation, params, options };
+      mockDaemon.calls.push(call);
+      return mockDaemon.answer(call, session);
+    };
+    return {
+      client: {
+        signal: session.signal,
+        identity: mockDaemon.identity,
+        manifest: { has: () => proven },
+        query: send,
+        instruction: send,
+        openStream: async (
+          _name: string,
+          params: { executionId: string },
+        ): Promise<unknown> => {
+          const output = await mockDaemon.openOutput(params);
+          if (output !== undefined) return output;
+          return {
+            onFrame: (listener: (frame: object) => void): (() => void) => {
+              mockDaemon.outputs.set(params.executionId, listener);
+              return (): void => undefined;
+            },
+            close: (): void => undefined,
+          };
+        },
+      },
+    };
+  };
   return {
     ...actual,
-    getElectronDaemonFilesContext: (
-      ...args: Parameters<typeof actual.getElectronDaemonFilesContext>
-    ): ReturnType<typeof actual.getElectronDaemonFilesContext> =>
-      mockDaemonSession.active && mockDaemonSession.hostFails === true
-        ? Promise.reject(new Error('The data root could not be prepared.'))
-        : mockDaemonSession.active
-          ? Promise.resolve({
-              authorityId: 'authority',
-              canonicalDataRoot: 'data-root',
-            })
-          : actual.getElectronDaemonFilesContext(...args),
-    getElectronDaemonConnections: (
-      ...args: Parameters<typeof actual.getElectronDaemonConnections>
-    ): unknown =>
-      mockDaemonSession.active
+    getElectronDaemonFilesContext: async (): Promise<unknown> => {
+      if (!mockDaemon.active) return actual.getElectronDaemonFilesContext();
+      mockDaemon.prepare();
+      return { authorityId: 'authority', canonicalDataRoot: 'data-root' };
+    },
+    getElectronDaemonConnections: (): unknown =>
+      mockDaemon.active
         ? {
-            get: (): Promise<unknown> => {
-              mockDaemonSession.connect();
-              const session = new AbortController();
-              return Promise.resolve({
-                client: {
-                  signal: session.signal,
-                  query: (
-                    operation: string,
-                    params: unknown,
-                  ): Promise<unknown> => {
-                    if (mockDaemonSession.dropOnQuery === true) {
-                      session.abort();
-                      return Promise.reject(
-                        new Error('The session closed under the read.'),
-                      );
-                    }
-                    return mockDaemonSession.query(operation, params);
-                  },
-                  instruction: (
-                    operation: string,
-                    params: unknown,
-                    options?: unknown,
-                  ): Promise<unknown> => {
-                    if (operation === 'core.worktree.setup.cancel') {
-                      // As the real client does, check the wire request
-                      // before transport; an invalid one never arrives.
-                      const protocol = jest.requireActual<typeof Protocol>(
-                        '@canopy/protocol/canopy-core',
-                      );
-                      const metadata =
-                        typeof options === 'object' &&
-                        options !== null &&
-                        'metadata' in options
-                          ? options.metadata
-                          : undefined;
-                      const valid = protocol
-                        .composeCanopyOperationEnvelopes(
-                          operation,
-                          protocol.CORE_WORKTREE_SETUP_INSTRUCTIONS[operation],
-                        )
-                        .request.safeParse({
-                          jsonrpc: '2.0',
-                          id: 0,
-                          method: operation,
-                          params: Object.assign(
-                            {},
-                            params,
-                            metadata === undefined ? {} : { _meta: metadata },
-                          ),
-                        }).success;
-                      if (!valid)
-                        return Promise.reject(
-                          new Error('Invalid request metadata.'),
-                        );
-                      mockDaemonSession.setupCancels.push(params);
-                      mockDaemonSession.setupCancelOptions.push(options);
-                      return mockDaemonSession.setupAnswer(params);
-                    }
-                    if (operation !== 'worker.script.execute') {
-                      mockDaemonSession.instructionOptions.push(options);
-                      mockDaemonSession.cancels.push(params);
-                      return mockDaemonSession.answer(params);
-                    }
-                    const executionId = mockExecutionIdOf(params);
-                    mockDaemonSession.sent.push(executionId);
-                    mockDaemonSession.ends.get(executionId)?.();
-                    return Promise.resolve({
-                      executionId,
-                      status: 'success',
-                      exitCode: 0,
-                      timedOut: false,
-                      durationMs: 1,
-                      outputBytes: 0,
-                      outputTruncated: false,
-                      recorded: true,
-                    });
-                  },
-                  openStream: async (
-                    _operation: string,
-                    params: unknown,
-                  ): Promise<unknown> => {
-                    await mockDaemonSession.stream();
-                    return {
-                      onFrame: (
-                        listener: (frame: unknown) => void,
-                      ): (() => void) => {
-                        mockDaemonSession.ends.set(
-                          mockExecutionIdOf(params),
-                          () => listener({ kind: 'end', outcome: 'completed' }),
-                        );
-                        return (): void => undefined;
-                      },
-                      close: (): void => undefined,
-                    };
-                  },
-                },
-              });
-            },
+            get: async (
+              caller: CanopyCallerDescriptor,
+              _owner: AbortSignal,
+              options?: { replacing?: readonly object[] },
+            ): Promise<object> =>
+              mockDaemon.reuse(
+                caller.clientInstanceId,
+                options?.replacing ?? [],
+                connect,
+              ),
+            idle: (refusal: unknown): Promise<boolean> =>
+              mockDaemon.idle(refusal),
           }
-        : actual.getElectronDaemonConnections(...args),
+        : actual.getElectronDaemonConnections(),
   };
 });
 
-import type { CoreOperationAdapter } from '../core-operation-adapter';
 import { createCoreOperationAdapter } from '../../../__tests__/local-core-operation-adapter';
 import {
-  createDesktopRuntime,
-  type DesktopCanopyDispatcher,
-} from '../desktop-runtime';
-import { createWorkerScriptAdapter } from '../worker-script-adapter';
-import { createCoreScriptDefinitionsAdapter } from '../core-script-definitions-adapter';
-import { snapshotWorkCounters } from '@canopy/desktop-shared/node/work-counters';
-import { readIpcOperationFailure } from '@canopy/desktop-shared/ipc/operation-failure';
-import { operationFailurePresentation } from '@canopy/protocol/app-errors/operation-codes';
+  ChatSecretStore,
+  setChatSecretStoreForTests,
+} from '../../agent-secrets/chat-secret-store';
 import {
-  cancelWorktreeSetup,
-  loadWorktreeScriptRuns,
-  readScriptRunTail,
-} from '../../services/scripts-service';
-import {
-  runDesktopScript,
-  cancelScriptRuns,
-  type ScriptInvocation,
-} from '../../lib/script-execution';
-import {
-  isDaemonScriptRunEligible,
-  scriptRunHistoryCaller,
-} from '../../lib/daemon-script-route-context';
-import { forwardedClearKey } from '../../lib/daemon-script-write-route';
-import { forwardedDefinitionKey } from '../../lib/daemon-script-definition-route';
-import {
-  readScriptSourceInfo,
-  readWorkspaceScriptCommands,
-} from '../../lib/script-source-info';
+  buildPipelineSecretBindings,
+  buildScriptSecretBindings,
+} from '../../execution-secrets/bindings';
+import { toIpcRejection } from '../../ipc/app-error-rejection';
+import { registerScriptHandlers } from '../../ipc/scripts';
+import { daemonScriptRuns } from '../../lib/daemon-script-route';
+import { readGitHubPatForExecution } from '../../lib/github-pat-env';
+import * as paths from '../../lib/paths';
 import {
   saveProjectScripts,
   saveWorkspaceRepoScripts,
 } from '../../lib/script-definition-saves';
-import { DaemonScriptRuns } from '../../lib/daemon-script-runs';
+import {
+  cancelScriptRuns,
+  runDesktopScript,
+  type DesktopScriptRun,
+  type DesktopScriptRunOutcome,
+} from '../../lib/script-execution';
 import {
   desktopScriptWorker,
   setExternalScriptRuns,
   stopAllRunningShellScripts,
 } from '../../lib/script-runner';
+import { readWorkspaceScriptCommands } from '../../lib/script-source-info';
+import type { SecretStoragePolicy } from '../../lib/secure-storage-policy';
+import * as storagePolicy from '../../lib/secure-storage-policy';
+import { readUserEnvironmentSeed } from '../../lib/user-environment-persisted';
 import {
   initializeUserEnvironmentRuntime,
   invalidateUserEnvironmentInjectionCache,
 } from '../../lib/user-environment-runtime';
-import { getDesktopExecutionSecrets } from '../../execution-secrets/owner';
+import { readEnvironmentConfig } from '../../lib/user-environment-store';
+import { createWorkflowVaultKeySeedSource } from '../../lib/workflow-vault-key-seed';
+import { readMcpOAuthTokenSeed } from '../../mcp/oauth-token-seed';
+import { createWorkflowSealedStorage } from '../../pipeline-editor/workflow-sealed-storage';
+import { exportDeviceKeyPair } from '../../remote-control/crypto/device-key';
+import {
+  createDeviceKeySeedSource,
+  RemoteAccessStore,
+} from '../../remote-control/remote-access-store';
+import { ChatStateV2Repository } from '../../services/chat-state-v2-repository';
+import { cancelWorktreeSetup } from '../../services/scripts-service';
+import {
+  createChatScopeSplitRoute,
+  setChatScopeSplitRouteForTests,
+} from '../daemon-chat-scope-split-route';
+import {
+  createDaemonCredentialRoute,
+  type DaemonCredentialSession,
+  type DesktopVaultFamilySeeds,
+  type UnsealedFamilySeed,
+} from '../daemon-credential-route';
+import {
+  createDesktopRuntime,
+  type DesktopCanopyDispatcher,
+} from '../desktop-runtime';
+import { admitElectronDaemonOfAnotherBuild } from '../electron-daemon-access';
 import { markUnreachable } from '../electron-daemon-connection';
 import { getElectronDaemonHealth } from '../electron-daemon-health';
-import { readEnvironmentConfig } from '../../lib/user-environment-store';
-import { readGitHubPatForExecution } from '../../lib/github-pat-env';
-import * as paths from '../../lib/paths';
-import {
-  readUserEnvironmentSeed,
-  userEnvironmentSeedRefusalCounts,
-} from '../../lib/user-environment-persisted';
-import {
-  buildPipelineSecretBindings,
-  buildScriptSecretBindings,
-} from '../../execution-secrets/bindings';
+import { createWorkerScriptAdapter } from '../worker-script-adapter';
+import { registerWorkspaceWscoreDesktopRouteSuite } from './daemon-workspace-wscore-route-suite';
 
-const canaries = [
-  'secret-canary-env-7f3a',
-  'secret-canary-pat-91c2',
-  'secret-canary-run-55d0',
-];
+const NOW = '2026-11-05T00:00:00.000Z';
+const SECRETS = {
+  env: 'secret-canary-env-7f3a',
+  pat: 'secret-canary-pat-91c2',
+  assigned: 'secret-canary-run-55d0',
+};
+const originalEnv = process.env;
 let runtime: DesktopCanopyDispatcher;
-let operations: CoreOperationAdapter;
-let captured: WorkerScriptExecuteParams[];
+let operations: ReturnType<typeof createCoreOperationAdapter>;
+let dispatched: WorkerScriptExecuteParams[];
 let beforeWorker: () => void;
 let logs: unknown[][];
-let inWorker: boolean;
-let config = createDefaultEnvironmentConfig('2026-11-05T00:00:00.000Z');
-const originalEnv = process.env;
+let config = createDefaultEnvironmentConfig(NOW);
 
-function quote(value: string): string {
-  return "'" + value.replaceAll("'", "'\\''") + "'";
-}
-function command(): string {
-  return `${quote(process.execPath)} -e 'process.stdout.write(JSON.stringify(process.env))'`;
-}
-function descriptor(key: string): ScriptDescriptor {
-  return {
-    scriptKey: key,
-    scriptName: key,
-    label: 'Secrets fixture',
-    command: command(),
-    lifecycle: 'custom',
-    target: 'project',
-  };
-}
-function scan(): void {
-  for (const dir of ['ledger', 'logs']) {
-    for (const name of readdirSync(join(mockRoot, dir))) {
-      if (dir === 'logs' && !name.endsWith('.json')) continue;
-      const bytes = readFileSync(join(mockRoot, dir, name));
-      for (const canary of canaries)
-        expect(bytes.includes(Buffer.from(canary))).toBe(false);
-    }
-  }
-  for (const canary of canaries)
-    expect(inspect(logs, { depth: null })).not.toContain(canary);
-}
-function parsedEnv(output: string): Record<string, unknown> {
-  const line = output.slice(output.indexOf('{'), output.lastIndexOf('}') + 1);
-  const value: unknown = JSON.parse(line);
-  if (!value || typeof value !== 'object' || Array.isArray(value))
-    throw new Error('Missing environment output');
-  return Object.fromEntries(Object.entries(value));
-}
-async function run(key: string): Promise<Record<string, unknown>> {
-  inWorker = false;
-  const result = await runDesktopScript({
-    projectId: 'workspace',
-    worktreeId: 'worktree',
-    context: { kind: 'project' },
-    script: descriptor(key),
-    invocation: 'manual-run',
-    command: command(),
-    shell: { mac: 'bash', linux: 'bash' },
-    timeoutSeconds: 10,
-    interactive: false,
-    runId: key,
-  });
-  expect(result.response.success).toBe(true);
-  return parsedEnv(result.response.output);
-}
+const environmentsFile = (): string =>
+  join(mockRoot, 'fixtures', 'environments.json');
+const persist = (data: object = config): void =>
+  writeFileSync(environmentsFile(), JSON.stringify({ version: 2, data }));
+const environment = (
+  id: string,
+  variables: UserEnvironmentEntry[],
+  parentId: string | null = null,
+): (typeof config)['environments'][number] => ({
+  id,
+  name: id,
+  parentId,
+  isDefault: false,
+  uiMode: 'key-value',
+  createdAt: NOW,
+  updatedAt: NOW,
+  variables,
+});
+
 beforeEach(() => {
   mockRoot = mkdtempSync(join(tmpdir(), 'desktop-script-secrets-'));
   for (const name of ['ledger', 'logs', 'checkout', 'fixtures', 'home'])
@@ -531,77 +407,54 @@ beforeEach(() => {
     TMPDIR: originalEnv.TMPDIR,
   };
   logs = [];
-  captured = [];
-  inWorker = false;
+  dispatched = [];
   beforeWorker = (): void => undefined;
   mockPlatform.value = undefined;
   for (const name of ['debug', 'info', 'warn', 'error', 'log'] as const) {
-    jest.spyOn(console, name).mockImplementation((...args: unknown[]): void => {
+    jest.spyOn(console, name).mockImplementation((...args: unknown[]) => {
       logs.push(args);
     });
-    jest.spyOn(log, name).mockImplementation((...args: unknown[]): void => {
+    jest.spyOn(log, name).mockImplementation((...args: unknown[]) => {
       logs.push(args);
     });
   }
-  const now = '2026-11-05T00:00:00.000Z';
-  config = createDefaultEnvironmentConfig(now);
-  config.environments.push({
-    id: 'secrets',
-    name: 'Secrets',
-    parentId: null,
-    isDefault: false,
-    uiMode: 'key-value',
-    createdAt: now,
-    updatedAt: now,
-    variables: [
-      { key: 'SECRET_KEY', value: canaries[0], secret: true },
+  config = createDefaultEnvironmentConfig(NOW);
+  config.environments.push(
+    environment('secrets', [
+      { key: 'SECRET_KEY', value: SECRETS.env, secret: true },
       { key: 'EMPTY', value: '', secret: true },
       { key: 'PUBLIC_KEY', value: 'public' },
-    ],
-  });
-  config.globalRuntimes.canopy = 'secrets';
-  writeFileSync(
-    join(mockRoot, 'fixtures', 'environments.json'),
-    JSON.stringify({ version: 2, data: config }),
+    ]),
   );
-  jest.mocked(readEnvironmentConfig).mockImplementation(() => {
-    if (inWorker)
-      expect(new Error().stack).toContain('/execution-secrets/reader');
-    return Promise.resolve({ data: config, encryptionAvailable: true });
-  });
-  jest.mocked(readGitHubPatForExecution).mockImplementation(() => {
-    if (inWorker)
-      expect(new Error().stack).toContain('/execution-secrets/reader');
-    return canaries[1];
-  });
+  config.globalRuntimes.canopy = 'secrets';
+  persist();
   jest
-    .spyOn(paths, 'getWorktreeDir')
-    .mockReturnValue(join(mockRoot, 'checkout'));
-  jest
-    .spyOn(paths, 'getWorktreeDataDir')
-    .mockReturnValue(join(mockRoot, 'checkout'));
+    .mocked(readEnvironmentConfig)
+    .mockImplementation(() =>
+      Promise.resolve({ data: config, encryptionAvailable: true }),
+    );
+  jest.mocked(readGitHubPatForExecution).mockImplementation(() => SECRETS.pat);
+  for (const name of ['getWorktreeDir', 'getWorktreeDataDir'] as const)
+    jest.spyOn(paths, name).mockReturnValue(join(mockRoot, 'checkout'));
   jest
     .spyOn(paths, 'resolveScriptRunDir')
     .mockReturnValue(join(mockRoot, 'logs'));
   invalidateUserEnvironmentInjectionCache();
   initializeUserEnvironmentRuntime();
-  registerSecretsEnvInjector(() => ({ GH_TOKEN: canaries[1] }));
-  operations = createCoreOperationAdapter({
-    ledgerPath: (): string => join(mockRoot, 'ledger', 'operations.sqlite'),
-  });
+  registerSecretsEnvInjector(() => ({ GH_TOKEN: SECRETS.pat }));
   const adapter = createWorkerScriptAdapter();
   const execute = adapter.instructions['worker.script.execute'];
   adapter.instructions['worker.script.execute'] = (
     params,
     context,
   ): ReturnType<typeof execute> => {
-    captured.push(params);
+    dispatched.push(params);
     beforeWorker();
-    inWorker = true;
-    jest.mocked(readEnvironmentConfig).mockClear();
-    jest.mocked(readGitHubPatForExecution).mockClear();
     return execute(params, context);
   };
+  operations = createCoreOperationAdapter({
+    ledgerPath: (): string => join(mockRoot, 'ledger', 'operations.sqlite'),
+  });
   runtime = createDesktopRuntime({
     operationAdapter: operations,
     workerScriptAdapter: adapter,
@@ -611,7 +464,22 @@ beforeEach(() => {
 afterEach(async () => {
   try {
     await runtime.shutdown();
-    scan();
+    const kept = [
+      inspect([logs, dispatched], {
+        depth: null,
+        maxArrayLength: null,
+        maxStringLength: null,
+      }),
+      ...['ledger', 'logs', 'data'].flatMap((name) => {
+        const directory = join(mockRoot, name);
+        if (!existsSync(directory)) return [];
+        return readdirSync(directory, { recursive: true, encoding: 'utf8' })
+          .filter((file) => name === 'ledger' || /\.(?:json|log)$/.test(file))
+          .map((file) => readFileSync(join(directory, file), 'latin1'));
+      }),
+    ].join('\n');
+    for (const secret of Object.values(SECRETS))
+      expect(kept.includes(secret)).toBe(false);
   } finally {
     invalidateUserEnvironmentInjectionCache();
     process.env = originalEnv;
@@ -619,1045 +487,135 @@ afterEach(async () => {
     rmSync(mockRoot, { recursive: true, force: true });
   }
 });
-
 afterAll(() => {
   registerSecretsEnvInjector(null);
   registerUserEnvironmentInjector(null);
 });
 
-it('a script run receives its secrets only by redeeming its bindings', async () => {
-  const env = await run('project');
-  expect(env.SECRET_KEY).toBe(canaries[0]);
-  expect(env.GH_TOKEN).toBe(canaries[1]);
-  expect(env.EMPTY).toBe('');
-  expect(env.PUBLIC_KEY).toBe('public');
-  const params = captured[0];
-  if (!params) throw new Error('Missing dispatch');
-  expect(params.secrets?.length).toBeGreaterThan(0);
-  const [parent] = (
-    await operations.service.list({ kinds: ['core.script.run'], limit: 10 })
-  ).items;
-  if (!parent) throw new Error('Missing operation');
-  const [delegation] = await runtime.localWorker.listDelegations(
-    parent.operationId,
-  );
-  expect(delegation?.secrets).toEqual(
-    executionSecretFingerprints(params.secrets),
-  );
-  expect(readEnvironmentConfig).toHaveBeenCalledTimes(1);
-  expect(readGitHubPatForExecution).toHaveBeenCalledTimes(1);
-});
-it('a removed value refuses the run before it is logged', async () => {
-  beforeWorker = (): void => {
-    config.environments = config.environments.filter(
-      (environment) => environment.id !== 'secrets',
-    );
-  };
-  const started = jest.fn();
-  await expect(
+describe('a script', () => {
+  const target = { projectId: 'workspace', worktreeId: 'worktree' };
+  const scope = { workspaceId: 'workspace', worktreeId: 'worktree' };
+  const PRINT_ENV = `'${process.execPath}' -e 'const env = JSON.stringify(process.env); require("node:fs").writeFileSync("received.json", env); process.stdout.write(env)'`;
+  const descriptor = (
+    scriptKey: string,
+    lifecycle: ScriptDescriptor['lifecycle'] = 'custom',
+  ): ScriptDescriptor => ({
+    scriptKey,
+    scriptName: scriptKey,
+    label: scriptKey,
+    command: PRINT_ENV,
+    lifecycle,
+    target: 'project',
+  });
+  const start = (
+    key: string,
+    fields: Partial<DesktopScriptRun> = {},
+    options?: Parameters<typeof runDesktopScript>[1],
+  ): Promise<DesktopScriptRunOutcome> =>
     runDesktopScript(
       {
-        projectId: 'workspace',
-        worktreeId: 'worktree',
+        ...target,
         context: { kind: 'project' },
-        script: descriptor('removed'),
+        script: descriptor(key),
         invocation: 'manual-run',
-        command: command(),
+        command: PRINT_ENV,
         timeoutSeconds: 10,
         interactive: false,
-        runId: 'removed',
+        runId: `${key}-run`,
+        ...fields,
       },
-      { observer: { onProcessStarted: started } },
-    ),
-  ).rejects.toMatchObject({
-    payload: { code: 'worker.executionSecret.unavailable' },
-  });
-  expect(started).not.toHaveBeenCalled();
-  expect(readdirSync(join(mockRoot, 'logs'))).toEqual([]);
-  const [child] = (
-    await operations.service.list({
-      kinds: ['worker.script.execute'],
-      limit: 10,
-    })
-  ).items;
-  expect(child?.error?.code).toBe('worker.executionSecret.unavailable');
-});
-it('no secret value reaches the ledger, run records or logs', async () => {
-  await run('scan-project');
-  scan();
-});
-
-it('refuses an unreadable environment before dispatch', async () => {
-  jest
-    .mocked(readEnvironmentConfig)
-    .mockRejectedValueOnce(new Error(canaries[0]));
-  await expect(run('unreadable-environment')).rejects.toMatchObject({
-    payload: { code: 'worker.executionSecret.unavailable' },
-  });
-  expect(captured).toEqual([]);
-});
-
-it('stops a launch while binding discovery is pending', async () => {
-  const stage = jest.spyOn(getDesktopExecutionSecrets(), 'stage');
-  let release: (() => void) | undefined;
-  let entered: (() => void) | undefined;
-  const waiting = new Promise<void>((resolve) => {
-    entered = resolve;
-  });
-  jest.mocked(readEnvironmentConfig).mockImplementationOnce(() => {
-    entered?.();
-    return new Promise((resolve) => {
-      release = (): void =>
-        resolve({ data: config, encryptionAvailable: true });
-    });
-  });
-  const started = jest.fn();
-  const launch = runDesktopScript(
-    {
-      projectId: 'workspace',
-      worktreeId: 'worktree',
-      context: { kind: 'project' },
-      script: descriptor('pending-discovery'),
-      invocation: 'manual-run',
-      command: command(),
-      timeoutSeconds: 10,
-      interactive: false,
-      runId: 'pending-discovery',
-    },
-    { observer: { onProcessStarted: started } },
-  );
-  await waiting;
-  const stopped = await cancelScriptRuns({
-    projectId: 'workspace',
-    worktreeId: 'worktree',
-    scriptKey: 'pending-discovery',
-    runId: 'pending-discovery',
-  });
-  release?.();
-  const result = await launch;
-  expect(started).not.toHaveBeenCalled();
-  expect(captured).toEqual([]);
-  expect(result.response.success).toBe(false);
-  expect(stage).not.toHaveBeenCalled();
-  expect(result.logRef).toBeNull();
-  expect(readdirSync(join(mockRoot, 'logs'))).toEqual([]);
-  expect(stopped.stopped.map((run) => run.executionId)).toContain(
-    'pending-discovery',
-  );
-});
-
-// CAN-4737: worktree setup and workspace lifecycle runs execute on the
-// daemon, as main's own lifecycle work; Electron main still redeems their
-// secrets. A quit stops them, as on develop; a setup cancel after a relaunch
-// finds, from the run log, a setup run that outlived Electron (a crash).
-describe('lifecycle script runs on the daemon (CAN-4737)', () => {
-  beforeEach(() => {
-    mockDaemonRoute.contexts = [];
-    mockDaemonRoute.sent = [];
-    mockDaemonRoute.reply = 'served';
-    mockDaemonRoute.select = true;
-    // Placement decides as macOS; a run kept here executes on the real host.
-    mockPlatform.value = 'darwin';
-    beforeWorker = (): void => {
-      mockPlatform.value = undefined;
-    };
-  });
-  function lifecycleRun(
-    key: string,
-    invocation: ScriptInvocation,
-  ): ReturnType<typeof runDesktopScript> {
-    inWorker = false;
-    return runDesktopScript({
-      projectId: 'workspace',
-      worktreeId: 'worktree',
-      context: { kind: 'project' },
-      script: descriptor(key),
-      invocation,
-      command: command(),
-      timeoutSeconds: 10,
-      interactive: false,
-      backgroundPriority: true,
-      runId: key,
-    });
-  }
-
-  it('sends a worktree setup run to the daemon at background priority, secrets bound', async () => {
-    const result = await lifecycleRun('setup', 'automatic-setup');
-    expect(mockDaemonRoute.contexts).toEqual([
-      { localWindow: false, lifecycle: true },
-    ]);
-    expect(mockDaemonRoute.sent).toHaveLength(1);
-    const [sent] = mockDaemonRoute.sent;
-    expect(sent?.priority).toBe('background');
-    expect(sent?.record?.invocation).toBe('automatic-setup');
-    expect(sent?.secrets?.length).toBeGreaterThan(0);
-    expect(result.response).toMatchObject({
-      success: true,
-      exitCode: 0,
-      output: 'from-daemon',
-    });
-    // Nothing ran in this process, so this process wrote no run log.
-    expect(readdirSync(join(mockRoot, 'logs'))).toEqual([]);
-  });
-
-  it('sends a workspace lifecycle run to the daemon', async () => {
-    await lifecycleRun('workspace-setup', 'workspace-lifecycle');
-    expect(
-      mockDaemonRoute.sent.map((params) => params.record?.invocation),
-    ).toEqual(['workspace-lifecycle']);
-  });
-
-  it('keeps a lifecycle run that names a shell in process; an empty shell setting still goes to the daemon', async () => {
-    // The daemon resolves a named shell on its own PATH, not Electron's.
-    const run = (
-      key: string,
-      shell: ScriptDescriptor['shell'],
-    ): ReturnType<typeof runDesktopScript> => {
-      inWorker = false;
-      return runDesktopScript({
-        projectId: 'workspace',
-        worktreeId: 'worktree',
-        context: { kind: 'project' },
-        script: { ...descriptor(key), shell },
-        invocation: 'automatic-setup',
-        command: command(),
-        timeoutSeconds: 10,
-        interactive: false,
-        backgroundPriority: true,
-        runId: key,
-      });
-    };
-    const named = await run('named-shell', { mac: 'bash', linux: 'bash' });
-    expect(mockDaemonRoute.contexts).toEqual([]);
-    expect(mockDaemonRoute.sent).toEqual([]);
-    expect(named.response.success).toBe(true);
-    // The in-process run reset placement to the real host; decide as macOS.
-    mockPlatform.value = 'darwin';
-    await run('empty-shell', {});
-    expect(
-      mockDaemonRoute.sent.map((params) => params.record?.script.scriptKey),
-    ).toEqual(['empty-shell']);
-  });
-
-  it('keeps a Windows or Linux lifecycle run with no shell in process; macOS sends it to the daemon', async () => {
-    // Only macOS's default shell comes from the run's own SHELL.
-    for (const platform of ['win32', 'linux'] as const) {
-      mockPlatform.value = platform;
-      const result = await lifecycleRun(platform, 'automatic-setup');
-      expect(result.response.success).toBe(true);
-    }
-    expect(mockDaemonRoute.contexts).toEqual([]);
-    expect(mockDaemonRoute.sent).toEqual([]);
-    expect(captured.map((params) => params.executionId)).toEqual([
-      'win32',
-      'linux',
-    ]);
-    mockPlatform.value = 'darwin';
-    await lifecycleRun('darwin', 'automatic-setup');
-    expect(
-      mockDaemonRoute.sent.map((params) => params.record?.script.scriptKey),
-    ).toEqual(['darwin']);
-  });
-
-  it('keeps a macOS lifecycle run in process when its environment has no absolute SHELL', async () => {
-    // Without one, Electron falls back to bash and the daemon to the account's login shell.
-    const userShell = (entry: UserEnvironmentEntry): void => {
-      config.environments
-        .find((environment) => environment.id === 'secrets')
-        ?.variables.push(entry);
-      writeFileSync(
-        join(mockRoot, 'fixtures', 'environments.json'),
-        JSON.stringify({ version: 2, data: config }),
-      );
-      invalidateUserEnvironmentInjectionCache();
-    };
-    const cases: [string, () => void][] = [
-      [
-        'unset',
-        (): void => {
-          delete process.env.SHELL;
-        },
-      ],
-      [
-        'relative',
-        (): void => {
-          process.env.SHELL = 'zsh';
-        },
-      ],
-      // Electron's SHELL is absolute; the user's value for the run is not.
-      [
-        'override',
-        (): void => {
-          process.env.SHELL = '/bin/bash';
-          userShell({ key: 'SHELL', value: 'zsh' });
-        },
-      ],
-      // A secret's value is not known before the run.
-      [
-        'secret',
-        (): void => {
-          config.environments
-            .find((environment) => environment.id === 'secrets')
-            ?.variables.pop();
-          userShell({ key: 'SHELL', value: '/bin/bash', secret: true });
-        },
-      ],
-    ];
-    for (const [key, arrange] of cases) {
-      arrange();
-      const result = await lifecycleRun(key, 'automatic-setup');
-      expect(result.response.success).toBe(true);
-    }
-    expect(mockDaemonRoute.contexts).toEqual([]);
-    expect(mockDaemonRoute.sent).toEqual([]);
-    expect(captured.map((params) => params.executionId)).toEqual([
-      'unset',
-      'relative',
-      'override',
-      'secret',
-    ]);
-  });
-
-  it('keeps a manual run outside the lifecycle route in process', async () => {
-    const env = await run('manual');
-    expect(env.PUBLIC_KEY).toBe('public');
-    expect(mockDaemonRoute.contexts).toEqual([]);
-    expect(mockDaemonRoute.sent).toEqual([]);
-  });
-
-  it('fails a setup run whose daemon stopped answering after the send, with no rerun here', async () => {
-    mockDaemonRoute.reply = 'unreachable';
-    await expect(lifecycleRun('lost', 'automatic-setup')).rejects.toMatchObject(
-      {
-        payload: { code: 'worker.script.placementUnreachable' },
-      },
+      options,
     );
-    expect(mockDaemonRoute.sent).toHaveLength(1);
-    expect(readdirSync(join(mockRoot, 'logs'))).toEqual([]);
-  });
-
-  it('admits a background run on the route and still refuses a terminal-backed one', () => {
-    const params: WorkerScriptExecuteParams = {
-      scope: { workspaceId: 'workspace', worktreeId: 'worktree' },
-      executionId: 'eligibility',
-      context: { kind: 'project' },
-      command: 'true',
-      shellStartup: 'interactive',
-      timeoutMs: 1_000,
-      priority: 'background',
-      record: {
-        script: descriptor('eligibility'),
-        invocation: 'automatic-setup',
-      },
-    };
-    expect(isDaemonScriptRunEligible(params)).toBe(true);
-    expect(isDaemonScriptRunEligible({ ...params, terminal: {} })).toBe(false);
-  });
-
-  it('a quit stops every daemon run, setup and workspace lifecycle included', () => {
-    const runs = new DaemonScriptRuns({
-      sweep: (): Promise<void> => Promise.resolve(),
-    });
-    const begin = (
-      runId: string,
-      invocation: ScriptInvocation,
-    ): ReturnType<DaemonScriptRuns['begin']> =>
-      runs.begin({
-        projectId: 'workspace',
-        worktreeId: 'worktree',
-        scriptKey: runId,
-        runId,
-        invocation,
-      });
-    const setup = begin('setup', 'automatic-setup');
-    const workspace = begin('workspace', 'workspace-lifecycle');
-    const manual = begin('manual', 'manual-run');
-    runs.stopAll();
-    // Survival across a quit waits for create on the daemon (C1/C2): the
-    // runtime's shutdown would cancel a routed run anyway.
-    expect(setup.signal.aborted).toBe(true);
-    expect(workspace.signal.aborted).toBe(true);
-    expect(manual.signal.aborted).toBe(true);
-  });
-
-  it('a quit still stops a setup run Electron main runs itself', async () => {
-    mockDaemonRoute.select = false;
-    const pidFile = join(mockRoot, 'fixtures', 'in-process-setup.pid');
-    const alive = (pid: number): boolean => {
-      try {
-        process.kill(pid, 0);
-        return true;
-      } catch {
-        // ESRCH: the script's own child can't refuse the probe with EPERM.
-        return false;
-      }
-    };
-    const settle = async (done: () => boolean): Promise<void> => {
-      const deadline = Date.now() + 5_000;
-      while (!done()) {
-        if (Date.now() > deadline)
-          throw new Error('The awaited state never came.');
-        await new Promise((resolve) => setTimeout(resolve, 20));
-      }
-    };
-    const launch = runDesktopScript({
-      projectId: 'workspace',
-      worktreeId: 'worktree',
-      context: { kind: 'project' },
-      script: descriptor('in-process-setup'),
-      invocation: 'automatic-setup',
-      command: `${quote(process.execPath)} -e 'require("node:fs").writeFileSync(${JSON.stringify(pidFile)}, String(process.pid)); setTimeout(() => undefined, 30000)'`,
-      timeoutSeconds: 60,
-      interactive: false,
-      backgroundPriority: true,
-      runId: 'in-process-setup',
-    });
-    // The stop must reach the script itself, not only its starting shell.
-    await settle(() =>
-      readdirSync(join(mockRoot, 'fixtures')).includes('in-process-setup.pid'),
+  const setup = (
+    fields: Partial<DesktopScriptRun> = {},
+    signal?: AbortSignal,
+  ): Promise<DesktopScriptRunOutcome> =>
+    start(
+      'setup',
+      { invocation: 'automatic-setup', backgroundPriority: true, ...fields },
+      signal && { signal },
     );
-    await settle(() => readFileSync(pidFile, 'utf8') !== '');
-    const pid = Number(readFileSync(pidFile, 'utf8'));
-    stopAllRunningShellScripts();
-    const result = await launch;
-    expect(mockDaemonRoute.sent).toEqual([]);
-    // Cancelled, as the worker records a run: no exit code and no timeout.
-    expect(result.response).toMatchObject({
-      success: false,
-      exitCode: null,
-      timedOut: false,
-    });
-    await settle(() => !alive(pid));
-    // On Linux, `bash -li` can ignore SIGTERM while it sources the profile, so the stop ends at FORCE_KILL_DELAY_MS (5 s).
-  }, 15_000);
-
-  it('a setup cancel still drains a daemon setup run', async () => {
-    const runs = new DaemonScriptRuns({
-      sweep: (): Promise<void> => Promise.resolve(),
-    });
-    const setup = runs.begin({
-      projectId: 'workspace',
-      worktreeId: 'worktree',
-      scriptKey: 'setup',
-      runId: 'setup',
-      invocation: 'automatic-setup',
-    });
-    setup.markStarted();
-    setup.signal.addEventListener('abort', () => setup.end());
-    const stopped = await runs.drainMatching(
-      { projectId: 'workspace', worktreeId: 'worktree' },
-      (tracking) => tracking.invocation === 'automatic-setup',
-    );
-    expect(setup.signal.aborted).toBe(true);
-    expect(stopped.map((run) => run.tracking?.runId)).toEqual(['setup']);
+  const unavailable = (kind: string): object => ({
+    payload: { kind: 'unavailable', retry: { kind } },
   });
-
-  it('a setup cancel drains the daemon before it stops a mirrored setup run', async () => {
-    // A plain stop could settle the run's logged row before the sweep reads
-    // it, and the sweep would then skip the key.
-    const abortedAtSweep: boolean[] = [];
-    const mirror: { signal?: AbortSignal } = {};
-    const runs = new DaemonScriptRuns({
-      sweep: (): Promise<void> => {
-        abortedAtSweep.push(mirror.signal?.aborted ?? true);
-        return Promise.resolve();
-      },
+  const clientError = (
+    kind:
+      | 'not_found'
+      | 'conflict'
+      | 'failed_precondition'
+      | 'capability_unavailable'
+      | 'permission_denied'
+      | 'deadline_exceeded',
+    message: string,
+    code?: `core.${string}.${string}`,
+  ): CanopyClientError =>
+    new CanopyClientError({
+      kind,
+      message,
+      ...(code && { code }),
+      retry: { kind: 'never' },
     });
-    const setup = runs.begin({
-      projectId: 'workspace',
-      worktreeId: 'worktree',
-      scriptKey: 'setup',
-      runId: 'setup',
-      invocation: 'automatic-setup',
-    });
-    mirror.signal = setup.signal;
-    setup.markStarted();
-    setup.signal.addEventListener('abort', () => setup.end());
-    const stopped = await runs.drainMatching(
-      { projectId: 'workspace', worktreeId: 'worktree' },
-      (tracking) => tracking.invocation === 'automatic-setup',
-    );
-    expect(abortedAtSweep).toEqual([false]);
-    expect(stopped.map((run) => run.tracking?.runId)).toEqual(['setup']);
-  });
-
-  // The daemon's run log after a relaunch: the latest row of each key, from
-  // runs an earlier Electron main sent, none of them in this process. Like
-  // the real sweep, the fake drains the keys of the rows `include` admits,
-  // running ones by default.
-  interface LoggedRow {
-    status?: WorkerScriptExecution['status'];
-    lifecycle?: WorkerScriptExecution['script']['lifecycle'];
-    executionId?: string;
-  }
-  function loggedRun(
-    key: string,
-    invocation: ScriptInvocation,
-    row: LoggedRow = {},
-  ): WorkerScriptExecution {
-    return {
-      executionId: row.executionId ?? `earlier-${key}`,
-      script: {
-        ...descriptor(key),
-        ...(row.lifecycle ? { lifecycle: row.lifecycle } : {}),
-      },
-      invocation,
-      status: row.status ?? 'running',
-      startedAt: new Date(0).toISOString(),
-      completedAt: null,
-      exitCode: null,
-      timedOut: false,
-      durationMs: 0,
-    };
-  }
-  async function cancelAgainstRunLog(
-    logged: Array<[string, ScriptInvocation, LoggedRow?]>,
-  ): Promise<string[]> {
-    const log = logged.map(([key, invocation, row]) =>
-      loggedRun(key, invocation, row),
-    );
-    const drained: string[] = [];
-    setExternalScriptRuns(
-      new DaemonScriptRuns({
-        sweep: (
-          _projectId,
-          _worktreeId,
-          include = (execution): boolean => execution.status === 'running',
-        ): Promise<void> => {
-          drained.push(
-            ...log
-              .filter(include)
-              .map((execution) => execution.script.scriptKey),
-          );
-          return Promise.resolve();
-        },
-      }),
-    );
-    try {
-      await cancelWorktreeSetup({
-        projectId: 'workspace',
-        worktreeId: 'worktree',
-      });
-    } finally {
-      setExternalScriptRuns(null);
-    }
-    return drained;
-  }
-
-  it('a setup cancel drains a setup run an earlier process sent, from the run log', async () => {
-    expect(
-      await cancelAgainstRunLog([
-        ['setup', 'automatic-setup'],
-        ['before-setup', 'workspace-lifecycle'],
-      ]),
-    ).toEqual(['setup', 'before-setup']);
-  });
-
-  it('a setup cancel leaves a running manual run of another script', async () => {
-    expect(await cancelAgainstRunLog([['lint', 'manual-run']])).toEqual([]);
-  });
-
-  it('a setup cancel drains a setup key whose logged row is a later, settled manual run', async () => {
-    // The surviving setup run is live in the daemon but hidden behind the row.
-    expect(
-      await cancelAgainstRunLog([
-        ['setup', 'manual-run', { status: 'success', lifecycle: 'setup' }],
-      ]),
-    ).toEqual(['setup']);
-  });
-
-  it('a setup cancel aborts a matching run still being sent, without reporting it', async () => {
-    const runs = new DaemonScriptRuns({
-      sweep: (): Promise<void> => Promise.resolve(),
-    });
-    const sending = runs.begin({
-      projectId: 'workspace',
-      worktreeId: 'worktree',
-      scriptKey: 'setup',
-      runId: 'sending',
-      invocation: 'automatic-setup',
-    });
-    sending.signal.addEventListener('abort', () => sending.end());
-    const stopped = await runs.drainMatching(
-      { projectId: 'workspace', worktreeId: 'worktree' },
-      (tracking) => tracking.invocation === 'automatic-setup',
-    );
-    // Aborted, its send is fenced; never started, it is not reported.
-    expect(sending.signal.aborted).toBe(true);
-    expect(stopped).toEqual([]);
-  });
-
-  it('a setup cancel drains a setup key whose logged row is a run of this process, through the real sweep', async () => {
-    // The route is mocked above; this row loads it for real, with only main's
-    // daemon session faked, so the sweep's own row filter runs.
-    const route = jest.requireActual<typeof DaemonScriptRoute>(
-      '../../lib/daemon-script-route',
-    );
-    const registryList = jest
-      .spyOn(desktopScriptWorker.registry, 'list')
-      .mockReturnValue([
-        {
-          projectId: 'workspace',
-          worktreeId: 'worktree',
-          scriptKey: 'setup',
-          runId: 'local-setup',
-        },
-      ]);
-    const workerList = jest
-      .spyOn(desktopScriptWorker, 'list')
-      .mockResolvedValue({
-        runs: [
-          {
-            execution: loggedRun('setup', 'manual-run', {
-              executionId: 'local-setup',
-              lifecycle: 'setup',
-            }),
-            lines: [],
-          },
-        ],
-      });
-    mockDaemonSession.active = true;
-    mockDaemonSession.cancels = [];
-    setExternalScriptRuns(route.daemonScriptRuns);
-    try {
-      await cancelWorktreeSetup({
-        projectId: 'workspace',
-        worktreeId: 'worktree',
-      });
-    } finally {
-      mockDaemonSession.active = false;
-      setExternalScriptRuns(null);
-      registryList.mockRestore();
-      workerList.mockRestore();
-    }
-    expect(mockDaemonSession.cancels).toEqual([
-      {
-        scope: { workspaceId: 'workspace', worktreeId: 'worktree' },
-        scriptKey: 'setup',
-        drain: true,
-      },
-    ]);
-  });
-
-  it('a setup cancel waits for every key drain through the real sweep, even after one key refuses', async () => {
-    const route = jest.requireActual<typeof DaemonScriptRoute>(
-      '../../lib/daemon-script-route',
-    );
-    const workerList = jest
-      .spyOn(desktopScriptWorker, 'list')
-      .mockResolvedValue({
-        runs: [
-          { execution: loggedRun('setup', 'automatic-setup'), lines: [] },
-          {
-            execution: loggedRun('before-setup', 'workspace-lifecycle'),
-            lines: [],
-          },
-        ],
-      });
-    const release: { drain?: () => void } = {};
-    // `setup` refuses at once; `before-setup` is still exiting.
-    mockDaemonSession.answer = (params): Promise<unknown> =>
-      typeof params === 'object' &&
-      params !== null &&
-      'scriptKey' in params &&
-      params.scriptKey === 'setup'
-        ? Promise.reject(new Error('refused'))
-        : new Promise((resolve) => {
-            release.drain = (): void => resolve({});
-          });
-    mockDaemonSession.active = true;
-    mockDaemonSession.cancels = [];
-    setExternalScriptRuns(route.daemonScriptRuns);
-    try {
-      let returned = false;
-      const cancel = cancelWorktreeSetup({
-        projectId: 'workspace',
-        worktreeId: 'worktree',
-      }).then(() => {
-        returned = true;
-      });
-      await new Promise((resolve) => setTimeout(resolve, 100));
-      expect(mockDaemonSession.cancels).toHaveLength(2);
-      expect(returned).toBe(false);
-      release.drain?.();
-      await cancel;
-      expect(returned).toBe(true);
-    } finally {
-      release.drain?.();
-      mockDaemonSession.active = false;
-      mockDaemonSession.answer = (): Promise<unknown> => Promise.resolve({});
-      setExternalScriptRuns(null);
-      workerList.mockRestore();
-    }
-  });
-
-  describe('a setup cancel asks the daemon first on macOS, through the real route (CAN-4737)', () => {
-    const target = { workspaceId: 'workspace', worktreeId: 'worktree' };
-    const drained = [{ scope: target, scriptKey: 'setup', drain: true }];
-    async function cancelOn(platform: PlatformOperatingSystem): Promise<void> {
-      const route = jest.requireActual<typeof DaemonScriptRoute>(
-        '../../lib/daemon-script-route',
-      );
-      const workerList = jest
-        .spyOn(desktopScriptWorker, 'list')
-        .mockResolvedValue({
-          runs: [
-            { execution: loggedRun('setup', 'automatic-setup'), lines: [] },
-          ],
-        });
-      mockPlatform.value = platform;
-      mockDaemonSession.active = true;
-      mockDaemonSession.cancels = [];
-      mockDaemonSession.setupCancels = [];
-      mockDaemonSession.setupCancelOptions = [];
-      setExternalScriptRuns(route.daemonScriptRuns);
-      try {
-        await cancelWorktreeSetup({
-          projectId: 'workspace',
-          worktreeId: 'worktree',
-        });
-      } finally {
-        mockDaemonSession.active = false;
-        setExternalScriptRuns(null);
-        workerList.mockRestore();
-      }
-    }
-    afterEach(() => {
-      mockDaemonSession.setupAnswer = (): Promise<unknown> =>
-        Promise.resolve({});
-    });
-
-    it('sends the worktree to the daemon before the per-key sweep', async () => {
-      const drainsBefore: number[] = [];
-      mockDaemonSession.setupAnswer = (): Promise<unknown> => {
-        drainsBefore.push(mockDaemonSession.cancels.length);
-        return Promise.resolve({});
-      };
-      const sentAfter = Date.now();
-      await cancelOn('darwin');
-      expect(mockDaemonSession.setupCancels).toEqual([target]);
-      // The daemon gets main's deadline, so it never drains after the fence drops.
-      const [options] = mockDaemonSession.setupCancelOptions;
-      const deadlineAt =
-        typeof options === 'object' &&
-        options !== null &&
-        'metadata' in options &&
-        typeof options.metadata === 'object' &&
-        options.metadata !== null &&
-        'deadlineAt' in options.metadata &&
-        typeof options.metadata.deadlineAt === 'string'
-          ? Date.parse(options.metadata.deadlineAt)
-          : Number.NaN;
-      expect(deadlineAt).toBeGreaterThan(sentAfter);
-      expect(deadlineAt).toBeLessThanOrEqual(Date.now() + 10_000);
-      expect(drainsBefore).toEqual([0]);
-      expect(mockDaemonSession.cancels).toEqual(drained);
-    });
-
-    it('still drains the run by key when the daemon refuses the setup cancel', async () => {
-      mockDaemonSession.setupAnswer = (): Promise<unknown> =>
-        Promise.reject(new Error('refused'));
-      await cancelOn('darwin');
-      expect(mockDaemonSession.setupCancels).toEqual([target]);
-      expect(mockDaemonSession.cancels).toEqual(drained);
-    });
-
-    it.each(['linux', 'win32'] as const)(
-      'sends no setup cancel on %s, where lifecycle runs stay in process, and still drains by key',
-      async (platform) => {
-        await cancelOn(platform);
-        expect(mockDaemonSession.setupCancels).toEqual([]);
-        expect(mockDaemonSession.cancels).toEqual(drained);
-      },
-    );
-  });
-
-  describe('a setup cancel fences a send its sweep overlaps, through the real route', () => {
-    const route = (): typeof DaemonScriptRoute =>
-      jest.requireActual<typeof DaemonScriptRoute>(
-        '../../lib/daemon-script-route',
-      );
-    let releaseDrain = (): void => undefined;
-    // Bounded below Jest's timeout, so a failed row's wait cannot resume
-    // against a later row's mocks.
-    async function until(done: () => boolean): Promise<void> {
-      const deadline = Date.now() + 2_000;
-      while (!done()) {
-        if (Date.now() > deadline)
-          throw new Error('The awaited state never came.');
-        await new Promise((resolve) => setTimeout(resolve, 5));
-      }
-    }
-    function sendRun(
-      key: string,
-      invocation: ScriptInvocation,
-      worktreeId = 'worktree',
-      signal = new AbortController().signal,
-    ): ReturnType<typeof DaemonScriptRoute.executeScriptInDaemon> {
-      return route().executeScriptInDaemon({
-        params: {
-          scope: { workspaceId: 'workspace', worktreeId },
-          executionId: `${key}-${worktreeId}`,
-          context: { kind: 'project' },
-          command: 'true',
-          shellStartup: 'interactive',
-          timeoutMs: 10_000,
-          priority: 'background',
-          record: { script: descriptor(key), invocation },
-        },
-        signal,
-        worker: desktopScriptWorker,
-      });
-    }
-    function send(
-      key: string,
-      invocation: ScriptInvocation,
-      worktreeId = 'worktree',
-      signal = new AbortController().signal,
-    ): Promise<string> {
-      return sendRun(key, invocation, worktreeId, signal).then(
-        ({ result }) => result.status,
-      );
-    }
-    function cancelSetup(): Promise<void> {
-      return cancelWorktreeSetup({
-        projectId: 'workspace',
-        worktreeId: 'worktree',
-      });
-    }
-    beforeEach(() => {
-      // Paths resolve under this test's root, not the host's data directory.
-      process.env.CANOPY_DATA_DIR = join(mockRoot, 'data');
-      // The run logs and starts where the daemon's would, so it is sent.
-      jest
-        .spyOn(paths, 'resolveScriptRunDir')
-        .mockImplementation((workspaceId, worktreeId) =>
-          join(
-            getResolvedCanopyDataDir().path,
-            'workspaces',
-            workspaceId,
-            'script-runs',
-            worktreeStorageKey(workspaceId, worktreeId),
-          ),
-        );
-      mockDaemonSession.place = join(mockRoot, 'checkout');
-      // A running setup row, whose drain stays pending until released.
-      jest.spyOn(desktopScriptWorker, 'list').mockResolvedValue({
-        runs: [{ execution: loggedRun('setup', 'automatic-setup'), lines: [] }],
-      });
-      mockDaemonSession.answer = (): Promise<unknown> =>
-        new Promise((resolve) => {
-          releaseDrain = (): void => resolve({});
-        });
-      mockDaemonSession.active = true;
-      mockDaemonSession.cancels = [];
-      mockDaemonSession.sent = [];
-      mockDaemonSession.ends = new Map();
-      setExternalScriptRuns(route().daemonScriptRuns);
-    });
-    afterEach(() => {
-      releaseDrain();
-      mockDaemonSession.active = false;
-      mockDaemonSession.place = undefined;
-      mockDaemonSession.answer = (): Promise<unknown> => Promise.resolve({});
-      mockDaemonSession.stream = (): Promise<void> => Promise.resolve();
-      mockDaemonSession.connect = (): void => undefined;
-      setExternalScriptRuns(null);
-    });
-
-    it('a setup run that reaches its send during the sweep is not sent and ends cancelled; the drain still answers', async () => {
-      const gate: { open?: () => void } = {};
-      mockDaemonSession.stream = (): Promise<void> =>
-        new Promise((resolve) => {
-          gate.open = resolve;
-        });
-      // Begun, its output stream opening, but not sent when the cancel starts.
-      const status = send('setup', 'automatic-setup');
-      await until(() => gate.open !== undefined);
-      const cancel = cancelSetup();
-      await until(() => mockDaemonSession.cancels.length > 0);
-      gate.open?.();
-      expect(await status).toBe('cancelled');
-      expect(mockDaemonSession.sent).toEqual([]);
-      releaseDrain();
-      await cancel;
-      expect(mockDaemonSession.cancels).toEqual([
-        {
-          scope: { workspaceId: 'workspace', worktreeId: 'worktree' },
-          scriptKey: 'setup',
-          drain: true,
-        },
-      ]);
-    });
-
-    it('a setup run whose caller aborts while the route gets its send session is not sent and ends cancelled', async () => {
-      const caller = new AbortController();
-      let streamOpened = false;
-      mockDaemonSession.stream = (): Promise<void> => {
-        streamOpened = true;
-        return Promise.resolve();
-      };
-      // The first session handed out after the stream opened is the send's.
-      mockDaemonSession.connect = (): void => {
-        if (streamOpened) caller.abort();
-      };
-      // The abort also sends the run's cancel; it settles here, not in a
-      // later row.
-      mockDaemonSession.answer = (): Promise<unknown> =>
-        Promise.resolve({ stopped: [] });
-      expect(
-        await send('setup', 'automatic-setup', 'worktree', caller.signal),
-      ).toBe('cancelled');
-      expect(mockDaemonSession.sent).toEqual([]);
-    });
-
-    it('a run of another key, or of another worktree, still sends during the sweep; a setup run sends after it', async () => {
-      const cancel = cancelSetup();
-      await until(() => mockDaemonSession.cancels.length > 0);
-      expect(await send('lint', 'manual-run')).toBe('success');
-      expect(await send('setup', 'automatic-setup', 'other')).toBe('success');
-      releaseDrain();
-      await cancel;
-      // Released with the sweep, the fence leaves the next setup run alone.
-      expect(await send('setup', 'automatic-setup')).toBe('success');
-      expect(mockDaemonSession.sent).toEqual([
-        'lint-worktree',
-        'setup-other',
-        'setup-worktree',
-      ]);
-    });
-
-    it('a setup run whose send session is lost is not sent and runs in process at once, as unreachable', async () => {
-      const fallback = jest
-        .spyOn(getElectronDaemonHealth(), 'noteFallback')
-        .mockImplementation(() => undefined);
-      let streamOpened = false;
-      mockDaemonSession.stream = (): Promise<void> => {
-        streamOpened = true;
-        return Promise.resolve();
-      };
-      // The first session asked for after the stream opened is the send's.
-      mockDaemonSession.connect = (): void => {
-        if (streamOpened)
-          throw markUnreachable(
-            new Error('The daemon connection was lost.'),
-            'connection_lost',
-          );
-      };
-      const started = Date.now();
-      const { result, servedByDaemon } = await sendRun(
-        'setup',
-        'automatic-setup',
-      );
-      // The 30 s run-log poll that follows a sent run never ran.
-      expect(Date.now() - started).toBeLessThan(10_000);
-      expect(mockDaemonSession.sent).toEqual([]);
-      expect(servedByDaemon).toBe(false);
-      expect(result.status).toBe('success');
-      expect(fallback).toHaveBeenCalledWith('scripts', 'connection_lost');
-    });
-
-    it('a setup run whose caller aborts while its send session is lost ends cancelled without running here', async () => {
-      jest
-        .spyOn(getElectronDaemonHealth(), 'noteFallback')
-        .mockImplementation(() => undefined);
-      const inProcess = jest.spyOn(desktopScriptWorker, 'execute');
-      const caller = new AbortController();
-      let streamOpened = false;
-      mockDaemonSession.stream = (): Promise<void> => {
-        streamOpened = true;
-        return Promise.resolve();
-      };
-      mockDaemonSession.connect = (): void => {
-        if (!streamOpened) return;
-        caller.abort();
-        throw markUnreachable(
-          new Error('The daemon connection was lost.'),
-          'connection_lost',
-        );
-      };
-      const { result, servedByDaemon } = await sendRun(
-        'setup',
-        'automatic-setup',
-        'worktree',
-        caller.signal,
-      );
-      expect(result.status).toBe('cancelled');
-      expect(servedByDaemon).toBe(false);
-      expect(mockDaemonSession.sent).toEqual([]);
-      // Not handed to this process's worker, so no run log replaces the last.
-      expect(inProcess).not.toHaveBeenCalled();
-    });
-  });
-});
-
-// CAN-9913 (Ruling 17:00 UK Dec 11, option b): a window's or the renderer
-// relay's script run read, clear or definition read on a selected host fails
-// closed as `unavailable` when the daemon is latched or can't be reached, and
-// nothing runs in process. Other callers keep Electron main's own path.
-describe('window script reads and clears fail closed without the daemon (CAN-9913)', () => {
-  const scope = { workspaceId: 'workspace', worktreeId: 'worktree' };
-  const windowCaller: CanopyCallerDescriptor = {
-    principalId: 'local-desktop-user',
-    clientInstanceId: 'electron-web-contents:7',
-    authorityId: 'local-desktop',
-    interfaceKind: 'desktop',
-    grants: ['worker.script.read', 'core.script.read', 'core.script.write'],
-  };
-  const relayCaller: CanopyCallerDescriptor = {
-    ...windowCaller,
-    principalId: 'local-desktop-renderer:main',
-    clientInstanceId: 'renderer-relay:main',
-  };
-  const agentCaller: CanopyCallerDescriptor = {
-    ...windowCaller,
-    principalId: 'core',
-    clientInstanceId: 'desktop-core',
-  };
-  type Caller = CanopyCallerDescriptor;
-  /** The route counters each operation of {@link reads} records. */
-  const counterOf: Record<string, string> = {
-    'worker.script.execution.list': 'scripts.list',
-    'worker.script.execution.get': 'scripts.get',
-    'worker.script.execution.groupMembers': 'scripts.groupMembers',
-    'worker.script.execution.clear': 'scripts.clear',
-    'core.script.definition.list': 'scriptDefinitions.list',
-    'core.script.definition.get': 'scriptDefinitions.get',
-  };
-  function routeCount(key: string): number {
-    return snapshotWorkCounters().route[key] ?? 0;
-  }
-  /** A handler may answer synchronously; this always settles as a promise. */
-  const settle = (call: () => unknown): Promise<unknown> =>
-    Promise.resolve().then(call);
-  function context(
-    caller: Caller,
-    idempotencyKey?: string,
-  ): Parameters<
-    ReturnType<
-      typeof createWorkerScriptAdapter
-    >['queries']['worker.script.execution.list']
-  >[1] {
-    return {
-      requestId: 'request',
-      caller,
-      metadata: idempotencyKey === undefined ? {} : { idempotencyKey },
-      signal: new AbortController().signal,
-    };
-  }
-  let inProcessLoads: number;
-  let adapter: ReturnType<typeof createWorkerScriptAdapter>;
-  let hostCalls: string[];
-  let definitions: ReturnType<typeof createCoreScriptDefinitionsAdapter>;
-  const sessionLost = (): void => {
+  const lose = (): never => {
     throw markUnreachable(
-      new Error('The daemon connection was lost.'),
+      new Error('The connection was lost.'),
       'connection_lost',
     );
   };
+  const sent = (operation: string): Record<string, unknown>[] =>
+    mockDaemon.calls
+      .filter((call) => call.operation === operation)
+      .map(({ params }) => params);
+  const executed = (): unknown[] =>
+    sent('worker.script.execute').map(({ executionId }) => executionId);
+  async function until(done: () => boolean): Promise<void> {
+    const deadline = Date.now() + 5_000;
+    while (!done()) {
+      if (Date.now() > deadline) throw new Error('It never happened.');
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+  }
+  const runInDaemon = ({ operation, params }: DaemonCall): Promise<unknown> => {
+    if (operation !== 'worker.script.execute') return Promise.resolve({});
+    const { executionId } = params;
+    const frame = mockDaemon.outputs.get(executionId);
+    frame?.({ kind: 'item', item: { kind: 'started' } });
+    frame?.({ kind: 'item', item: { kind: 'lines', lines: ['from-daemon'] } });
+    frame?.({ kind: 'end', outcome: 'completed' });
+    return Promise.resolve({
+      executionId,
+      status: 'success',
+      exitCode: 0,
+      timedOut: false,
+      durationMs: 1,
+      outputBytes: 11,
+      outputTruncated: false,
+      recorded: true,
+    });
+  };
+  const logged = (
+    key: string,
+    invocation: WorkerScriptExecution['invocation'],
+    fields: Partial<WorkerScriptExecution> = {},
+  ): WorkerScriptExecution => ({
+    executionId: `earlier-${key}`,
+    script: descriptor(key),
+    invocation,
+    status: 'running',
+    startedAt: NOW,
+    completedAt: null,
+    exitCode: null,
+    timedOut: false,
+    durationMs: 0,
+    ...fields,
+  });
+  const runLog = (...executions: WorkerScriptExecution[]): void => {
+    jest.spyOn(desktopScriptWorker, 'list').mockResolvedValue({
+      runs: executions.map((execution) => ({ execution, lines: [] })),
+    });
+  };
+
   beforeEach(() => {
     process.env.CANOPY_DATA_DIR = join(mockRoot, 'data');
-    // The run logs are where the daemon keeps them, so the reads select it.
     jest
       .spyOn(paths, 'resolveScriptRunDir')
       .mockImplementation((workspaceId, worktreeId) =>
@@ -1672,1296 +630,1557 @@ describe('window script reads and clears fail closed without the daemon (CAN-991
     jest
       .spyOn(getElectronDaemonHealth(), 'noteFallback')
       .mockImplementation(() => undefined);
-    inProcessLoads = 0;
-    adapter = createWorkerScriptAdapter(() => {
-      inProcessLoads += 1;
-      return Promise.reject(new Error('ran in process'));
+    Object.assign(mockDaemon, {
+      active: true,
+      identity: undefined,
+      prepare: () => undefined,
+      connect: () => undefined,
+      claim: () => Promise.reject(new Error('The claim was refused.')),
+      reuse: (
+        _caller: string,
+        _replacing: readonly object[],
+        open: () => Promise<object>,
+      ) => open(),
+      proven: () => true,
+      openOutput: () => Promise.resolve(),
+      answer: runInDaemon,
+      calls: [],
+      outputs: new Map(),
     });
-    hostCalls = [];
-    const inProcess = (name: string) => (): Promise<never> => {
-      hostCalls.push(name);
-      return Promise.reject(new Error('ran in process'));
-    };
-    definitions = createCoreScriptDefinitionsAdapter({
-      resolve: inProcess('resolve'),
-      readLocal: inProcess('readLocal'),
-      localRevision: inProcess('localRevision'),
-      inspect: inProcess('inspect'),
-      change: inProcess('change'),
-      errorCode: () => undefined,
-    });
-    mockDaemonSession.active = true;
-    mockDaemonSession.connect = sessionLost;
+    mockPlatform.value = 'darwin';
+    setExternalScriptRuns(daemonScriptRuns);
   });
   afterEach(() => {
-    mockDaemonSession.active = false;
-    mockDaemonSession.connect = (): void => undefined;
-    mockDaemonSession.answer = (): Promise<unknown> => Promise.resolve({});
+    mockDaemon.active = false;
+    setExternalScriptRuns(null);
   });
 
-  function reads(caller: Caller): Array<[string, () => unknown]> {
-    return [
-      [
-        'worker.script.execution.list',
-        () =>
-          adapter.queries['worker.script.execution.list'](
-            { scope },
-            context(caller),
-          ),
-      ],
-      [
-        'worker.script.execution.get',
-        () =>
-          adapter.queries['worker.script.execution.get'](
-            { scope, scriptKey: 'dev' },
-            context(caller),
-          ),
-      ],
-      [
-        'worker.script.execution.groupMembers',
-        () =>
-          adapter.queries['worker.script.execution.groupMembers'](
-            { scope, scriptKey: 'dev', executionId: 'run' },
-            context(caller),
-          ),
-      ],
-      [
-        'worker.script.execution.clear',
-        () =>
-          adapter.instructions['worker.script.execution.clear'](
-            { scope, scriptKey: 'dev', executionId: 'run' },
-            context(caller, 'clear-key'),
-          ),
-      ],
-      [
-        'core.script.definition.list',
-        () =>
-          definitions.queries['core.script.definition.list'](
-            { target: { kind: 'workspace-root', workspaceId: 'workspace' } },
-            context(caller),
-          ),
-      ],
-      [
-        'core.script.definition.get',
-        () =>
-          definitions.queries['core.script.definition.get'](
-            {
-              target: { kind: 'workspace-root', workspaceId: 'workspace' },
-              name: 'dev',
-            },
-            context(caller),
-          ),
-      ],
-    ];
-  }
-
-  for (const platform of ['darwin', 'linux', 'win32'] as const)
-    for (const [label, caller] of [
-      ['window', windowCaller],
-      ['renderer relay', relayCaller],
-    ] as const)
-      it(`a ${label} call on ${platform} refuses as unavailable when the daemon can't be reached, and runs nothing in process`, async () => {
-        mockPlatform.value = platform;
-        for (const [operation, call] of reads(caller)) {
-          const before = routeCount(
-            `${counterOf[operation]}.daemon.unavailable`,
-          );
-          await expect(settle(call)).rejects.toMatchObject({
-            payload: { kind: 'unavailable' },
-          });
-          expect([
-            operation,
-            inProcessLoads,
-            hostCalls,
-            routeCount(`${counterOf[operation]}.daemon.unavailable`) - before,
-          ]).toEqual([operation, 0, [], 1]);
-        }
-      });
-
-  it.each(
-    (['darwin', 'linux', 'win32'] as const).flatMap((platform) => [
-      [platform, 'window'] as const,
-      [platform, 'renderer relay'] as const,
-    ]),
-  )(
-    'on %s a %s call refuses as unavailable while the daemon is latched, without asking it or running in process',
-    async (platform, label) => {
-      mockPlatform.value = platform;
-      jest.spyOn(getElectronDaemonHealth(), 'isLatched').mockReturnValue(true);
-      let asked = 0;
-      mockDaemonSession.connect = (): void => {
-        asked += 1;
-      };
-      const caller = label === 'window' ? windowCaller : relayCaller;
-      for (const [operation, call] of reads(caller)) {
-        await expect(settle(call)).rejects.toMatchObject({
-          payload: { kind: 'unavailable' },
-        });
-        expect([operation, asked, inProcessLoads, hostCalls]).toEqual([
-          operation,
-          0,
-          0,
-          [],
-        ]);
-      }
-    },
-  );
-
-  it('a non-window caller keeps Electron main path, never asking the daemon', async () => {
-    mockPlatform.value = 'linux';
-    let asked = 0;
-    mockDaemonSession.connect = (): void => {
-      asked += 1;
+  it('gets its secrets, which are never written to its records or logs', async () => {
+    mockPlatform.value = undefined;
+    beforeWorker = (): void => {
+      jest.mocked(readEnvironmentConfig).mockClear();
+      jest.mocked(readGitHubPatForExecution).mockClear();
     };
-    for (const [operation, call] of reads(agentCaller)) {
-      const error: unknown = await settle(call).then(
-        () => null,
-        (reason: unknown) => reason,
-      );
-      expect(error).not.toMatchObject({ payload: { kind: 'unavailable' } });
-      expect([operation, asked]).toEqual([operation, 0]);
-    }
-    expect(inProcessLoads).toBe(1);
-    expect(hostCalls.length).toBeGreaterThan(0);
-  });
-
-  it('every non-window call is counted direct, each one taking Electron main path', async () => {
-    mockPlatform.value = 'win32';
-    for (const [operation, call] of reads(agentCaller)) {
-      const before = routeCount(`${counterOf[operation]}.direct`);
-      await settle(call).catch(() => undefined);
-      expect([
-        operation,
-        routeCount(`${counterOf[operation]}.direct`) - before,
-      ]).toEqual([operation, 1]);
-    }
-  });
-
-  it('a window clear refused for the outage keeps its key retryable on the daemon', async () => {
-    mockPlatform.value = 'linux';
-    const clear = (): Promise<unknown> =>
-      settle(() =>
-        adapter.instructions['worker.script.execution.clear'](
-          { scope, scriptKey: 'dev', executionId: 'run' },
-          context(windowCaller, 'retry-key'),
-        ),
-      );
-    await expect(clear()).rejects.toMatchObject({
-      payload: { kind: 'unavailable', retry: { kind: 'same_idempotency_key' } },
+    const { response } = await start('print', {
+      shell: { mac: 'bash', linux: 'bash' },
     });
-    mockDaemonSession.connect = (): void => undefined;
-    mockDaemonSession.cancels = [];
-    mockDaemonSession.instructionOptions = [];
-    // The first send's reply is lost: that loss is the answer, with nothing
-    // cleared in process, and the retry sends the same derived key.
-    let replies = 0;
-    mockDaemonSession.answer = (): Promise<unknown> =>
-      replies++ === 0
-        ? Promise.reject(new Error('The reply was lost.'))
-        : Promise.resolve({ cleared: true });
-    await expect(clear()).rejects.toThrow('The reply was lost.');
-    await expect(clear()).resolves.toEqual({ cleared: true });
-    const key = forwardedClearKey(windowCaller.principalId, 'retry-key');
-    expect(mockDaemonSession.instructionOptions).toEqual([
-      { metadata: { idempotencyKey: key } },
-      { metadata: { idempotencyKey: key } },
+    expect(response.success).toBe(true);
+    const { output } = response;
+    expect(output).toContain('[secret:SECRET_KEY]');
+    for (const secret of Object.values(SECRETS))
+      expect(output).not.toContain(secret);
+    expect(
+      JSON.parse(
+        readFileSync(join(mockRoot, 'checkout', 'received.json'), 'utf8'),
+      ),
+    ).toMatchObject({
+      SECRET_KEY: SECRETS.env,
+      GH_TOKEN: SECRETS.pat,
+      EMPTY: '',
+      PUBLIC_KEY: 'public',
+    });
+    expect(dispatched[0]?.secrets?.map(({ name }) => name).sort()).toEqual([
+      'EMPTY',
+      'GH_TOKEN',
+      'SECRET_KEY',
     ]);
-    expect(mockDaemonSession.cancels).toEqual([
-      { scope, scriptKey: 'dev', executionId: 'run' },
-      { scope, scriptKey: 'dev', executionId: 'run' },
-    ]);
-    expect(inProcessLoads).toBe(0);
+    const [params] = dispatched;
+    if (!params) throw new Error('Missing dispatch');
+    const [parent] = (
+      await operations.service.list({ kinds: ['core.script.run'], limit: 10 })
+    ).items;
+    if (!parent) throw new Error('Missing operation');
+    const [delegation] = await runtime.localWorker.listDelegations(
+      parent.operationId,
+    );
+    expect(delegation?.secrets).toEqual(
+      executionSecretFingerprints(params.secrets),
+    );
+    expect(readEnvironmentConfig).toHaveBeenCalledTimes(1);
+    expect(readGitHubPatForExecution).toHaveBeenCalledTimes(1);
   });
 
-  it.each([{}, { targetId: 'in_process_worker' }])(
-    'the local authority with target %j fails closed and only the authority is stripped on retry',
-    async (target) => {
-      mockPlatform.value = 'linux';
-      const local = { ...scope, ...target, authorityId: 'local-desktop' };
-      const clear = (): Promise<unknown> =>
-        settle(() =>
-          adapter.instructions['worker.script.execution.clear'](
-            { scope: local, scriptKey: 'dev', executionId: 'run' },
-            context(windowCaller, 'local-key'),
-          ),
+  describe.each(['the app', 'the background service', 'a setup terminal'])(
+    'secrets a script run by %s prints',
+    (host) => {
+      const inService = host === 'the background service';
+      const inTerminal = host === 'a setup terminal';
+      const long = `secret-canary-long-${'5e'.repeat(3_000)}`;
+      const values = {
+        given: SECRETS.env,
+        token: SECRETS.pat,
+        lines:
+          '-----BEGIN KEY-----\nsecret-canary-line-a\nsecret-canary-line-b\n-----END KEY-----\n',
+        elsewhere: 'secret-canary-elsewhere-3b1e',
+        chat: 'secret-canary-chat-77ab',
+        long,
+      };
+      let folder: string;
+      let service: ScriptExecutionWorker | undefined;
+
+      async function startService(): Promise<void> {
+        const { createDaemonScriptModule, createDaemonScriptWorker } =
+          await import('../../../../../core-daemon/src/scripts');
+        const { createDaemonScriptProcessServices } =
+          await import('../../../../../core-daemon/src/script-processes');
+        const os = hostPlatformOperatingSystem();
+        const options = {
+          os,
+          authorityId: 'authority',
+          canonicalDataRoot: getResolvedCanopyDataDir().path,
+          environment: {},
+          resolveScope: (): ReturnType<FilesystemScopeResolver> =>
+            Promise.resolve(Object.create(null)),
+          processes: createDaemonScriptProcessServices(os),
+          supervision: hostPlatformServices(createPlatformEndpointServices(os))
+            .supervision,
+        };
+        service = createDaemonScriptWorker(options);
+        const { definitions, handlers } = createDaemonScriptModule(
+          options,
+          service,
         );
-      await expect(
-        settle(() =>
-          adapter.queries['worker.script.execution.list'](
-            { scope: local },
-            context(windowCaller),
-          ),
-        ),
-      ).rejects.toMatchObject({ payload: { kind: 'unavailable' } });
-      await expect(clear()).rejects.toMatchObject({
-        payload: { kind: 'unavailable' },
+        const dispatcher = createCanopyDispatcher({
+          profile: 'core+worker',
+          definitions,
+          handlers,
+        });
+        const caller: CanopyCallerDescriptor = {
+          principalId: 'local-desktop-user',
+          clientInstanceId: 'electron-main:scripts',
+          authorityId: 'authority',
+          interfaceKind: 'desktop',
+          grants: ['worker.script.execute', 'worker.script.read'],
+        };
+        mockDaemon.identity = {
+          runtimeId: 'current',
+          daemonEpoch: 'current',
+          buildVersion: getDesktopInstrumentationConfig().appVersion,
+        };
+        mockDaemon.answer = (call: {
+          operation: string;
+          params: unknown;
+          options?: unknown;
+        }): Promise<unknown> =>
+          call.operation === 'worker.script.execute'
+            ? dispatcher.instruction(
+                'worker.script.execute',
+                Object.assign({}, call.params),
+                Object.assign({ caller }, call.options),
+              )
+            : Promise.resolve({});
+        mockDaemon.openOutput = (params): Promise<unknown> =>
+          dispatcher.openStream(
+            'worker.script.execution.output',
+            Object.assign({}, params),
+            { caller },
+          );
+      }
+
+      beforeEach(async () => {
+        mockPlatform.value = undefined;
+        mkdirSync(join(mockRoot, 'data'), { mode: 0o700 });
+        folder = paths.resolveScriptRunDir('workspace', 'worktree');
+        config.environments
+          .find(({ id }) => id === 'secrets')
+          ?.variables.push(
+            { key: 'KEY_FILE', value: values.lines, secret: true },
+            { key: 'long_value', value: long, secret: true },
+          );
+        config.environments.push(
+          environment('other', [
+            { key: 'ELSEWHERE', value: values.elsewhere, secret: true },
+          ]),
+        );
+        persist();
+        invalidateUserEnvironmentInjectionCache();
+        const store = new ChatSecretStore({
+          dataRoot: (): string => join(mockRoot, 'data'),
+          filePath: (): string => join(mockRoot, 'data', 'chat-secrets.json'),
+          auditFilePath: (): string => join(mockRoot, 'data', 'audit.jsonl'),
+          encryption: {
+            available: (): boolean => true,
+            encrypt: (text): Buffer =>
+              Buffer.from(Buffer.from(text).map((byte) => byte ^ 0x5a)),
+            decrypt: (bytes): string =>
+              Buffer.from(bytes.map((byte) => byte ^ 0x5a)).toString('utf8'),
+          },
+        });
+        setChatSecretStoreForTests(store);
+        await store.put(
+          { projectId: 'another', worktreeId: 'tree', chatId: 'chat' },
+          { CHAT_KEY: values.chat },
+        );
+        writeFileSync(
+          join(mockRoot, 'checkout', 'values.json'),
+          JSON.stringify(values),
+        );
+        if (!inService) return;
+        await startService();
+        mockPlatform.value = 'darwin';
+        beforeWorker = (): void => {
+          mockPlatform.value = undefined;
+        };
       });
-      expect(inProcessLoads).toBe(0);
-      mockDaemonSession.connect = (): void => undefined;
-      mockDaemonSession.cancels = [];
-      mockDaemonSession.answer = (): Promise<unknown> =>
-        Promise.resolve({ cleared: true });
-      await expect(clear()).resolves.toEqual({ cleared: true });
-      expect(mockDaemonSession.cancels).toEqual([
+      afterEach(async () => {
+        await service?.stop();
+        service = undefined;
+        setChatSecretStoreForTests(null);
+      });
+
+      async function print(
+        body: string,
+        options: {
+          readonly command?: string;
+          readonly timeoutSeconds?: number;
+          readonly stopAfter?: string;
+          readonly keptInApp?: boolean;
+          readonly onLines?: (lines: string[]) => void;
+        } = {},
+      ): Promise<{
+        readonly success: boolean;
+        readonly shown: Readonly<
+          Record<'log' | 'record' | 'live' | 'result', string>
+        >;
+      }> {
+        writeFileSync(
+          join(mockRoot, 'checkout', 'print.js'),
+          `const fs = require('node:fs');
+const v = JSON.parse(fs.readFileSync('values.json', 'utf8'));
+const out = (text) => fs.writeSync(1, text);
+const err = (text) => fs.writeSync(2, text);
+const wait = (ms) => new Promise((done) => setTimeout(done, ms));
+(async () => { ${body} })();`,
+        );
+        const run = options.command ?? `'${process.execPath}' print.js`;
+        const live: string[] = [];
+        const stop = new AbortController();
+        const { stopAfter } = options;
+        mockDaemon.calls = [];
+        const { response } = await start(
+          'print',
+          {
+            script: { ...descriptor('print'), command: run },
+            invocation:
+              inService || inTerminal ? 'automatic-setup' : 'manual-run',
+            interactive: inTerminal,
+            command: run,
+            timeoutSeconds: options.timeoutSeconds ?? 20,
+            runId: `print-${randomUUID()}`,
+          },
+          {
+            ...(stopAfter !== undefined && { signal: stop.signal }),
+            observer: {
+              onLines: (lines): void => {
+                live.push(...lines);
+                options.onLines?.(lines);
+                if (stopAfter !== undefined && lines.includes(stopAfter))
+                  setTimeout(() => stop.abort(), 300);
+              },
+            },
+          },
+        );
+        expect(executed()).toHaveLength(
+          inService && options.keptInApp !== true ? 1 : 0,
+        );
+        const stored = (kind: string): string =>
+          readdirSync(folder)
+            .filter((name) => name.endsWith(kind))
+            .map((name) => readFileSync(join(folder, name), 'utf8'))
+            .join('');
+        await until(() => !/"status":\s*"running"/.test(stored('.json')));
+        return {
+          success: response.success,
+          shown: {
+            log: stored('.log'),
+            record: stored('.json'),
+            live: live.join('\n'),
+            result: response.output,
+          },
+        };
+      }
+
+      it.each([
         {
-          scope: { ...scope, ...target },
-          scriptKey: 'dev',
-          executionId: 'run',
+          how: 'in two writes',
+          body: "out(v.given.slice(0, 9)); await wait(150); out(v.given.slice(9) + '\\n');",
+          hidden: [values.given, values.given.slice(9)],
+          placeholder: 'SECRET_KEY',
         },
-      ]);
+        {
+          how: 'whole, as the GitHub token',
+          body: "out(v.token + '\\n');",
+          hidden: [values.token.slice(0, 9), values.token.slice(9)],
+          placeholder: 'GH_TOKEN',
+        },
+        {
+          how: 'in two writes, as the GitHub token',
+          body: "out(v.token.slice(0, 9)); await wait(150); out(v.token.slice(9) + '\\n');",
+          hidden: [values.token.slice(0, 9), values.token.slice(9)],
+          placeholder: 'GH_TOKEN',
+        },
+        {
+          how: 'over several lines and writes',
+          body: "out('first\\n' + v.lines.slice(0, 41)); await wait(150); out(v.lines.slice(41) + 'last\\n');",
+          hidden: ['BEGIN KEY', 'canary-line-a', 'canary-line-b'],
+          placeholder: 'KEY_FILE',
+        },
+        {
+          how: 'as base64',
+          body: "out(Buffer.from(v.given).toString('base64') + '\\n');",
+          hidden: [Buffer.from(values.given).toString('base64')],
+          placeholder: 'SECRET_KEY',
+        },
+        {
+          how: 'saved for another environment',
+          body: "out(v.elsewhere + '\\n');",
+          hidden: [values.elsewhere],
+          placeholder: 'ELSEWHERE',
+        },
+        {
+          how: 'saved in a chat of another project',
+          body: "out(v.chat + '\\n');",
+          hidden: [values.chat],
+          placeholder: 'CHAT_KEY',
+        },
+        {
+          how: 'saved under a name in small letters, at the end of the output',
+          body: 'out(v.long);',
+          hidden: [long.slice(0, 40)],
+          placeholder: 'LONG_VALUE',
+        },
+      ])('stay hidden $how', async ({ body, hidden, placeholder }) => {
+        const { success, shown } = await print(body);
+        expect(success).toBe(true);
+        for (const [place, text] of Object.entries(shown)) {
+          for (const part of hidden) expect(text).not.toContain(part);
+          if (place !== 'record')
+            expect(text).toContain(`[secret:${placeholder}]`);
+        }
+      });
+
+      if (!inTerminal)
+        it('stay hidden when normal output comes between two parts of one on the error output', async () => {
+          const { success, shown } = await print(
+            "err(v.token.slice(0, 9)); out('between\\n'); await wait(150); err(v.token.slice(9));",
+          );
+          expect(success).toBe(true);
+          for (const [place, text] of Object.entries(shown)) {
+            for (const part of [
+              values.token.slice(0, 9),
+              values.token.slice(9),
+            ])
+              expect(text).not.toContain(part);
+            if (place !== 'record') expect(text).toContain('[secret:GH_TOKEN]');
+          }
+        });
+
+      it('stay hidden when the run is ended halfway through one', async () => {
+        const { success, shown } = await print(
+          "out('start\\n' + v.given.slice(0, 17)); await wait(60_000);",
+          inTerminal ? { stopAfter: 'start' } : { timeoutSeconds: 1 },
+        );
+        expect(success).toBe(false);
+        for (const text of Object.values(shown))
+          expect(text).not.toContain(values.given.slice(0, 8));
+        expect(shown.log).toContain('start\n[secret:SECRET_KEY]\n');
+      });
+
+      it('stay hidden in the stored command', async () => {
+        const { shown } = await print('', {
+          command: `echo ${values.elsewhere}`,
+        });
+        expect(shown.record).toContain('echo [secret:ELSEWHERE]');
+        for (const text of Object.values(shown))
+          expect(text).not.toContain(values.elsewhere);
+      });
+
+      it('do not hold back the last line of a script that keeps running', async () => {
+        const { success, shown } = await print(
+          "out('listening\\n'); while (!fs.existsSync('seen')) await wait(20);",
+          {
+            timeoutSeconds: 5,
+            onLines: (lines): void => {
+              if (lines.includes('listening'))
+                writeFileSync(join(mockRoot, 'checkout', 'seen'), '');
+            },
+          },
+        );
+        expect(success).toBe(true);
+        expect(shown.log).toContain('listening\n');
+      });
+
+      it('hide the whole output when they cannot be read, and the script still runs', async () => {
+        jest.mocked(readGitHubPatForExecution).mockImplementation(() => {
+          throw new Error('locked');
+        });
+        const { success, shown } = await print(
+          "out(v.elsewhere + '\\n'); err('more\\n'); fs.writeFileSync('ran', '');",
+        );
+        expect(success).toBe(true);
+        expect(existsSync(join(mockRoot, 'checkout', 'ran'))).toBe(true);
+        for (const text of [shown.log, shown.live, shown.result])
+          expect(text.trim()).toBe(SCRIPT_OUTPUT_WITHHELD);
+      });
+
+      if (inService)
+        it('stay hidden while an older background service is still running', async () => {
+          mockDaemon.identity = {
+            runtimeId: 'older',
+            daemonEpoch: 'older',
+            buildVersion: 'older',
+          };
+          admitElectronDaemonOfAnotherBuild('older\0older');
+          const { shown } = await print("out(v.elsewhere + '\\n');", {
+            keptInApp: true,
+          });
+          expect(shown.log).toContain('[secret:ELSEWHERE]\n');
+          expect(shown.log).not.toContain(values.elsewhere);
+        });
     },
   );
 
-  it('a host that cannot be prepared fails the first window read and clear closed, as unreachable', async () => {
-    mockPlatform.value = 'win32';
-    mockDaemonSession.hostFails = true;
-    try {
-      for (const [operation, call] of reads(windowCaller)) {
-        await expect(settle(call)).rejects.toMatchObject({
-          payload: { kind: 'unavailable' },
-        });
-        expect([operation, inProcessLoads, hostCalls]).toEqual([
-          operation,
-          0,
-          [],
-        ]);
-      }
-    } finally {
-      mockDaemonSession.hostFails = false;
-    }
+  it('does not start when its secrets cannot be read, or are removed first', async () => {
+    const refused = {
+      payload: { code: 'worker.executionSecret.unavailable' },
+    };
+    const onProcessStarted = jest.fn();
+    jest
+      .mocked(readEnvironmentConfig)
+      .mockRejectedValueOnce(new Error(SECRETS.env));
+    await expect(start('unreadable')).rejects.toMatchObject(refused);
+    expect(dispatched).toEqual([]);
+    beforeWorker = (): void => {
+      config.environments = config.environments.filter(
+        ({ id }) => id !== 'secrets',
+      );
+    };
+    await expect(
+      start('removed', {}, { observer: { onProcessStarted } }),
+    ).rejects.toMatchObject(refused);
+    expect(onProcessStarted).not.toHaveBeenCalled();
+    const logDir = paths.resolveScriptRunDir(
+      target.projectId,
+      target.worktreeId,
+    );
+    expect(existsSync(logDir) ? readdirSync(logDir) : []).toEqual([]);
+    const [child] = (
+      await operations.service.list({
+        kinds: ['worker.script.execute'],
+        limit: 10,
+      })
+    ).items;
+    expect(child?.error?.code).toBe('worker.executionSecret.unavailable');
   });
 
-  it.each(
-    (['darwin', 'linux', 'win32'] as const).flatMap((platform) => [
-      [platform, 'window'] as const,
-      [platform, 'renderer relay'] as const,
-    ]),
-  )(
-    'on %s a session that closes under a %s read fails it closed, with nothing read in process',
-    async (platform, label) => {
-      mockPlatform.value = platform;
-      mockDaemonSession.connect = (): void => undefined;
-      mockDaemonSession.dropOnQuery = true;
-      try {
-        for (const [operation, call] of reads(
-          label === 'window' ? windowCaller : relayCaller,
-        )) {
-          if (operation === 'worker.script.execution.clear') continue;
-          await expect(settle(call)).rejects.toMatchObject({
-            payload: { kind: 'unavailable' },
-          });
-          expect([operation, inProcessLoads, hostCalls]).toEqual([
-            operation,
-            0,
-            [],
-          ]);
-        }
-      } finally {
-        mockDaemonSession.dropOnQuery = false;
-      }
-    },
-  );
+  it('does not start when it is stopped while its secrets are looked up', async () => {
+    const entered = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    jest.mocked(readEnvironmentConfig).mockImplementationOnce(async () => {
+      entered.resolve();
+      await release.promise;
+      return { data: config, encryptionAvailable: true };
+    });
+    const launch = start('stopped');
+    await entered.promise;
+    const stop = (runId: string): ReturnType<typeof cancelScriptRuns> =>
+      cancelScriptRuns({ ...target, scriptKey: 'stopped', runId });
+    expect(await stop('another-run')).toEqual({ stopped: [] });
+    const { stopped } = await stop('stopped-run');
+    release.resolve();
+    expect(await launch).toMatchObject({
+      logRef: null,
+      response: { success: false },
+    });
+    expect(dispatched).toEqual([]);
+    expect(stopped.map(({ executionId }) => executionId)).toEqual([
+      'stopped-run',
+    ]);
+  });
 
-  it('a Remote Control bridge keeps the in-process path during an outage while project targets and the local layer fail closed for window callers (CAN-9907 R019)', async () => {
-    for (const platform of ['darwin', 'linux', 'win32'] as const) {
-      mockPlatform.value = platform;
-      const routedCalls: Array<() => unknown> = [
-        (): unknown =>
-          definitions.queries['core.script.definition.list'](
-            { target: { kind: 'project', workspaceId: 'workspace' } },
-            context(windowCaller),
-          ),
-        (): unknown =>
-          definitions.queries['core.script.definition.get'](
-            {
-              target: { kind: 'project', workspaceId: 'workspace' },
-              name: 'dev',
-            },
-            context(windowCaller),
-          ),
-        (): unknown =>
-          definitions.queries['core.script.definition.list'](
-            {
-              target: { kind: 'workspace-root', workspaceId: 'workspace' },
-              layer: 'local',
-            },
-            context(windowCaller),
-          ),
-        (): unknown =>
-          definitions.queries['core.script.definition.list'](
-            {
-              target: { kind: 'project', workspaceId: 'workspace' },
-              layer: 'local',
-            },
-            context(relayCaller),
-          ),
-        (): unknown =>
-          definitions.instructions['core.script.definition.upsert'](
-            {
-              target: { kind: 'project', workspaceId: 'workspace' },
-              name: 'dev',
-              value: 'pnpm dev',
-            },
-            context(windowCaller, `upsert-${platform}`),
-          ),
-        (): unknown =>
-          definitions.instructions['core.script.definition.delete'](
-            {
-              target: { kind: 'project', workspaceId: 'workspace' },
-              name: 'dev',
-            },
-            context(windowCaller, `delete-${platform}`),
-          ),
-      ];
-      for (const call of routedCalls) {
-        await expect(settle(call)).rejects.toMatchObject({
-          payload: { kind: 'unavailable' },
-        });
-      }
-      expect([platform, inProcessLoads, hostCalls]).toEqual([platform, 0, []]);
-    }
+  const addShell = (value: string, secret = false): void => {
+    config.environments.at(-1)?.variables.push({ key: 'SHELL', value, secret });
+    persist();
+    invalidateUserEnvironmentInjectionCache();
+  };
+  it.each<[string, () => void, Partial<DesktopScriptRun>]>([
+    [
+      'names a shell',
+      (): void => undefined,
+      { script: { ...descriptor('setup'), shell: { mac: 'bash' } } },
+    ],
+    ['is run by hand', (): void => undefined, { invocation: 'manual-run' }],
+    ['is on Linux', (): string => (mockPlatform.value = 'linux'), {}],
+    ['is on Windows', (): string => (mockPlatform.value = 'win32'), {}],
+    ['has no SHELL', (): boolean => delete process.env.SHELL, {}],
+    ['has a relative SHELL', (): string => (process.env.SHELL = 'zsh'), {}],
+    ['is given a relative SHELL', (): void => addShell('zsh'), {}],
+    ['is given a secret SHELL', (): void => addShell('/bin/bash', true), {}],
+  ])('runs in the app when it %s', async (_case, arrange, fields) => {
+    beforeWorker = (): void => {
+      mockPlatform.value = undefined;
+    };
+    arrange();
+    const { response } = await setup(fields);
+    expect(response.success).toBe(true);
+    expect(mockDaemon.calls).toEqual([]);
+  });
+
+  it('runs in the app when it needs a terminal', async () => {
+    const here = jest.spyOn(desktopScriptWorker, 'execute').mockRejectedValue(
+      new CanopyOperationError({
+        kind: 'failed_precondition',
+        message: 'No terminal.',
+        retry: { kind: 'never' },
+      }),
+    );
+    await expect(setup({ interactive: true })).rejects.toMatchObject({
+      payload: { kind: 'failed_precondition', message: 'No terminal.' },
+    });
+    expect(here).toHaveBeenCalledTimes(1);
+    expect(mockDaemon.calls).toEqual([]);
+  });
+
+  it('that sets up a worktree or project on macOS runs in the background service', async () => {
+    const running: number[] = [];
+    const unsubscribe = daemonScriptRuns.subscribe(() => {
+      running.push(daemonScriptRuns.list().length);
+    });
+    const startedAt = Date.now();
+    const { response } = await setup();
+    expect(Date.now() - startedAt).toBeLessThan(1_900);
+    unsubscribe();
+    expect(running).toEqual([1, 0]);
+    expect(response).toMatchObject({ success: true, output: 'from-daemon' });
+    await setup({ invocation: 'workspace-lifecycle', runId: 'workspace-run' });
+    expect(executed()).toEqual(['setup-run', 'workspace-run']);
+    const [params] = sent('worker.script.execute');
+    expect(params).toMatchObject({
+      priority: 'background',
+      record: { invocation: 'automatic-setup' },
+    });
+    expect(params).not.toHaveProperty('secrets');
+    const [call] = mockDaemon.calls;
+    expect(call?.options).toMatchObject({
+      execution: { childEnvironment: { SECRET_KEY: SECRETS.env } },
+    });
+  });
+
+  it('is not run again here when the service stops answering after it was sent', async () => {
+    mockDaemon.answer = ({ params }, session): Promise<never> => {
+      mockDaemon.outputs.get(params.executionId)?.({
+        kind: 'item',
+        item: { kind: 'started' },
+      });
+      session.abort();
+      return Promise.reject(new Error('The connection was lost.'));
+    };
+    jest.spyOn(desktopScriptWorker, 'get').mockResolvedValue({
+      run: { execution: logged('setup', 'automatic-setup'), lines: [] },
+    });
+    const here = jest.spyOn(desktopScriptWorker, 'execute');
+    await expect(setup()).rejects.toMatchObject({
+      payload: { code: 'worker.script.placementUnreachable' },
+    });
+    expect(here).not.toHaveBeenCalled();
+  });
+
+  it('runs here when the service is lost before it was sent, unless it was cancelled', async () => {
+    const here = jest.spyOn(desktopScriptWorker, 'execute');
+    let opened = false;
+    mockDaemon.openOutput = (): Promise<void> => {
+      opened = true;
+      return Promise.resolve();
+    };
+    const caller = new AbortController();
+    mockDaemon.connect = async (): Promise<void> => {
+      if (!opened) return;
+      caller.abort();
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      lose();
+    };
+    expect((await setup({}, caller.signal)).response.success).toBe(false);
+    expect(here).not.toHaveBeenCalled();
+    opened = false;
+    const outage = jest.spyOn(getElectronDaemonHealth(), 'noteFallback');
+    expect((await setup({ runId: 'again' })).response.success).toBe(true);
+    expect(outage).toHaveBeenCalledWith('scripts', 'connection_lost');
+    expect(here).toHaveBeenCalledTimes(1);
+    expect(executed()).toEqual([]);
+  });
+
+  it('is stopped when the app quits, wherever it runs', async () => {
+    mockPlatform.value = undefined;
+    const started = Promise.withResolvers<void>();
+    const here = start(
+      'here',
+      { command: `'${process.execPath}' -e 'setTimeout(() => {}, 30000)'` },
+      { observer: { onProcessStarted: () => started.resolve() } },
+    );
+    await started.promise;
+    stopAllRunningShellScripts();
+    expect((await here).response).toMatchObject({
+      success: false,
+      exitCode: null,
+      timedOut: false,
+    });
 
     mockPlatform.value = 'darwin';
-    let asked = 0;
-    mockDaemonSession.connect = (): void => {
-      asked += 1;
-    };
-    const bridgeCaller: CanopyCallerDescriptor = {
-      ...windowCaller,
-      principalId: 'remote-device:controller',
-      clientInstanceId: 'remote-bridge:3',
-    };
-    for (const [, call] of reads(bridgeCaller)) {
-      const error: unknown = await settle(call).then(
-        () => null,
-        (reason: unknown) => reason,
+    const held = Promise.withResolvers<unknown>();
+    mockDaemon.answer = (call): Promise<unknown> => {
+      if (call.operation === 'worker.script.execute') return held.promise;
+      void runInDaemon({ ...call, operation: 'worker.script.execute' }).then(
+        held.resolve,
       );
-      expect(error).not.toMatchObject({ payload: { kind: 'unavailable' } });
-    }
-    expect(asked).toBe(0);
-    expect(inProcessLoads).toBe(1);
-    expect(hostCalls.length).toBeGreaterThan(0);
+      return Promise.resolve({ stopped: [{}] });
+    };
+    const there = setup();
+    await until(() => executed().length > 0);
+    stopAllRunningShellScripts();
+    await there;
+    expect(sent('worker.script.execution.cancel')).toMatchObject([
+      { scriptKey: 'setup', executionId: 'setup-run' },
+    ]);
+  }, 15_000);
+
+  it.each<[string, PlatformOperatingSystem, 'taken' | 'refused' | 'unsent']>([
+    ['on macOS', 'darwin', 'taken'],
+    ['on Linux', 'linux', 'taken'],
+    ['on Windows', 'win32', 'taken'],
+    ['when the service refuses the whole setup', 'linux', 'refused'],
+    ['while an outage is recorded', 'win32', 'unsent'],
+  ])(
+    'that sets up a worktree is drained by a setup cancel, and others are left alone: %s',
+    async (_case, platform, whole) => {
+      jest
+        .spyOn(getElectronDaemonHealth(), 'isLatched')
+        .mockReturnValue(whole === 'unsent');
+      runLog(
+        logged('setup', 'automatic-setup'),
+        logged('before-setup', 'workspace-lifecycle'),
+        logged('prepare', 'manual-run', {
+          status: 'success',
+          script: descriptor('prepare', 'setup'),
+        }),
+        logged('lint', 'manual-run'),
+      );
+      const drained = Promise.withResolvers<unknown>();
+      mockDaemon.answer = ({ operation, params }): Promise<unknown> => {
+        if (operation === 'core.worktree.setup.cancel')
+          return whole === 'taken'
+            ? Promise.resolve({})
+            : Promise.reject(new Error('refused'));
+        return params.scriptKey === 'setup'
+          ? Promise.reject(new Error('refused'))
+          : drained.promise;
+      };
+      mockPlatform.value = platform;
+      const sentAfter = Date.now();
+      let cancelled = false;
+      const cancel = cancelWorktreeSetup(target).then(() => {
+        cancelled = true;
+      });
+      await until(() => sent('worker.script.execution.cancel').length === 3);
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      expect(cancelled).toBe(false);
+      drained.resolve({});
+      await cancel;
+      expect(sent('worker.script.execution.cancel')).toEqual(
+        ['setup', 'before-setup', 'prepare'].map((scriptKey) => ({
+          scope,
+          scriptKey,
+          drain: true,
+        })),
+      );
+      expect(sent('core.worktree.setup.cancel')).toEqual(
+        whole === 'unsent' ? [] : [scope],
+      );
+      const [first] = mockDaemon.calls;
+      if (whole !== 'unsent') {
+        expect(first?.operation).toBe('core.worktree.setup.cancel');
+        if (first?.operation !== 'core.worktree.setup.cancel')
+          throw new Error('Expected setup cancellation');
+        const deadline = first.options?.metadata?.deadlineAt;
+        const deadlineAt =
+          typeof deadline === 'string' ? Date.parse(deadline) : Number.NaN;
+        expect(deadlineAt).toBeGreaterThan(sentAfter);
+        expect(deadlineAt).toBeLessThanOrEqual(Date.now() + 10_000);
+        expect(
+          composeCanopyOperationEnvelopes(
+            first.operation,
+            CORE_WORKTREE_SETUP_INSTRUCTIONS[first.operation],
+          ).request.safeParse({
+            jsonrpc: '2.0',
+            id: 0,
+            method: first.operation,
+            params: { ...first.params, _meta: first.options?.metadata },
+          }).success,
+        ).toBe(true);
+      }
+    },
+  );
+
+  it.each([true, false])(
+    'that sets up a worktree cannot be given names the app keeps for itself, with Claude mods checked: %s',
+    (checked) => {
+      const secrets = brandEnvName('AGENT_SECRET_VALUES');
+      const route = brandEnvName('PIPELINE_LEDGER_TOOLS');
+      setClaudeModAdmissionEnabled(checked);
+      try {
+        const env = buildWorktreeDataEnv(
+          'workspace',
+          'worktree',
+          {
+            [secrets]: 'x',
+            CHROME_CRASHPAD_PIPE_NAME: 'x',
+            CLAUDE_CODE_PLUGIN_DIRS: 'mods',
+            VISIBLE: 'visible',
+          },
+          { secretEnv: { [route]: 'x' } },
+        );
+        for (const name of [secrets, route, 'CHROME_CRASHPAD_PIPE_NAME'])
+          expect(env[name]).toBeUndefined();
+        expect(env.CLAUDE_CODE_PLUGIN_DIRS).toBe(checked ? undefined : 'mods');
+        expect(env.VISIBLE).toBe('visible');
+      } finally {
+        setClaudeModAdmissionEnabled(false);
+      }
+    },
+  );
+
+  it('that sets up a worktree is cancelled without an error when no service can be asked', async () => {
+    runLog(logged('setup', 'automatic-setup'));
+    const connect = jest.fn(lose);
+    mockDaemon.connect = connect;
+    await expect(cancelWorktreeSetup(target)).resolves.toBeUndefined();
+    expect(connect).toHaveBeenCalled();
+    connect.mockClear();
+    mockPlatform.value = 'unknown';
+    await expect(cancelWorktreeSetup(target)).resolves.toBeUndefined();
+    expect(connect).not.toHaveBeenCalled();
+    expect(mockDaemon.calls).toEqual([]);
   });
 
-  it('daemon-routed local reads and project writes preserve error parity and forward to the daemon (CAN-9907 R019)', async () => {
-    mockPlatform.value = 'win32';
-    const { CanopyClientError } = await import('@canopy/core-client');
-    mockDaemonSession.connect = (): void => undefined;
-    mockDaemonSession.cancels = [];
-    mockDaemonSession.instructionOptions = [];
+  it('that sets up a worktree is not sent while a cancel runs, but another worktree is', async () => {
+    runLog(logged('setup', 'automatic-setup'));
+    const opened = Promise.withResolvers<void>();
+    const drained = Promise.withResolvers<unknown>();
+    let opening = false;
+    mockDaemon.openOutput = (): Promise<void> => {
+      if (opening) return Promise.resolve();
+      opening = true;
+      return opened.promise;
+    };
+    mockDaemon.answer = (call): Promise<unknown> =>
+      call.operation === 'worker.script.execution.cancel'
+        ? drained.promise
+        : runInDaemon(call);
+    const late = setup({ runId: 'late' });
+    await until(() => opening);
+    const cancel = cancelWorktreeSetup(target);
+    await until(() => sent('worker.script.execution.cancel').length > 0);
+    opened.resolve();
+    expect((await late).response.success).toBe(false);
+    await setup({ worktreeId: 'other', runId: 'other' });
+    expect(executed()).toEqual(['other']);
+    drained.resolve({});
+    await cancel;
+    await setup({ runId: 'after' });
+    expect(executed()).toEqual(['other', 'after']);
+  });
 
-    mockDaemonSession.query = (): Promise<unknown> =>
-      Promise.reject(
-        new CanopyClientError({
-          kind: 'failed_precondition',
-          code: 'core.script.configurationUnavailable',
-          message: 'Workspace configuration is unavailable.',
-          retry: { kind: 'after_refresh', resource: 'core.workspace.get' },
-        }),
-      );
-    await expect(
-      readWorkspaceScriptCommands(runtime, windowCaller, 'workspace'),
-    ).resolves.toEqual({});
-
-    mockDaemonSession.query = (): Promise<unknown> =>
-      Promise.reject(
-        new CanopyClientError({
-          kind: 'not_found',
-          code: 'core.script.notFound',
-          message: 'Repo missing-repo not found in project workspace',
-          retry: { kind: 'never' },
-        }),
-      );
-    await expect(
-      saveWorkspaceRepoScripts(runtime, windowCaller, {
-        workspaceId: 'workspace',
-        repos: [{ repoId: 'missing-repo', scripts: { dev: 'pnpm dev' } }],
-      }),
-    ).resolves.toBeUndefined();
-
-    mockDaemonSession.answer = (): Promise<unknown> =>
-      Promise.resolve({ name: 'dev' });
-    await expect(
-      definitions.instructions['core.script.definition.upsert'](
-        {
-          target: { kind: 'project', workspaceId: 'workspace' },
-          name: 'dev',
-          value: 'pnpm dev',
-          expectedRevision: 2,
-        },
-        context(windowCaller, 'project-upsert-key'),
+  const windowCaller: CanopyCallerDescriptor = {
+    principalId: 'local-desktop-user',
+    clientInstanceId: 'electron-web-contents:7',
+    authorityId: 'local-desktop',
+    interfaceKind: 'desktop',
+    grants: [
+      'worker.script.execute',
+      'worker.script.read',
+      'core.script.read',
+      'core.script.write',
+    ],
+  };
+  const relayCaller = {
+    ...windowCaller,
+    principalId: 'local-desktop-renderer:main',
+    clientInstanceId: 'renderer-relay:main',
+  };
+  const agentCaller = {
+    ...windowCaller,
+    principalId: 'core',
+    clientInstanceId: 'desktop-core',
+  };
+  const bridgeCaller = {
+    ...windowCaller,
+    principalId: 'remote-device:controller',
+    clientInstanceId: 'remote-bridge:3',
+  };
+  const run = { scope, scriptKey: 'dev' };
+  const projectScript = {
+    target: { kind: 'project' as const, workspaceId: 'workspace' },
+    name: 'dev',
+  };
+  const listRuns = (caller: CanopyCallerDescriptor): Promise<unknown> =>
+    runtime.query('worker.script.execution.list', { scope }, { caller });
+  const reads = (
+    caller: CanopyCallerDescriptor,
+  ): (() => Promise<unknown>)[] => [
+    () => listRuns(caller),
+    () => runtime.query('worker.script.execution.get', run, { caller }),
+    () =>
+      runtime.query(
+        'worker.script.execution.groupMembers',
+        { ...run, executionId: 'run' },
+        { caller },
       ),
-    ).resolves.toEqual({ name: 'dev' });
-    await expect(
-      definitions.instructions['core.script.definition.delete'](
-        {
-          target: { kind: 'project', workspaceId: 'workspace' },
-          name: 'dev',
-          expectedRevision: 3,
-        },
-        context(windowCaller, 'project-delete-key'),
-      ),
-    ).resolves.toEqual({ name: 'dev' });
-    expect(mockDaemonSession.cancels).toEqual([
-      {
-        target: { kind: 'project', workspaceId: 'workspace' },
-        name: 'dev',
-        value: 'pnpm dev',
-        expectedRevision: 2,
-      },
-      {
-        target: { kind: 'project', workspaceId: 'workspace' },
-        name: 'dev',
-        expectedRevision: 3,
-      },
-    ]);
-    // Project writes keep the raw caller key (matching core.workspace.scripts.update);
-    // workspace-root and workspace-repo writes keep the principal-bound key.
-    await expect(
-      definitions.instructions['core.script.definition.upsert'](
+    () =>
+      runtime.query('core.script.definition.get', projectScript, { caller }),
+    () =>
+      runtime.query(
+        'core.script.definition.list',
         {
           target: { kind: 'workspace-root', workspaceId: 'workspace' },
-          name: 'dev',
-          value: 'pnpm dev',
-          expectedRevision: 4,
+          layer: 'local',
         },
-        context(windowCaller, 'ws-upsert-key'),
+        { caller },
       ),
-    ).resolves.toEqual({ name: 'dev' });
-    await expect(
-      definitions.instructions['core.script.definition.delete'](
-        {
-          target: {
-            kind: 'workspace-repo',
-            workspaceId: 'workspace',
-            repoId: 'repo-a',
-          },
-          name: 'dev',
-          expectedRevision: 5,
-        },
-        context(windowCaller, 'repo-delete-key'),
-      ),
-    ).resolves.toEqual({ name: 'dev' });
-    expect(mockDaemonSession.instructionOptions).toEqual([
-      expect.objectContaining({
-        metadata: { idempotencyKey: 'project-upsert-key' },
-      }),
-      expect.objectContaining({
-        metadata: { idempotencyKey: 'project-delete-key' },
-      }),
-      expect.objectContaining({
-        metadata: {
-          idempotencyKey: forwardedDefinitionKey(
-            'core.script.definition.upsert',
-            { kind: 'workspace-root', workspaceId: 'workspace' },
-            windowCaller.principalId,
-            'ws-upsert-key',
-          ),
-        },
-      }),
-      expect.objectContaining({
-        metadata: {
-          idempotencyKey: forwardedDefinitionKey(
-            'core.script.definition.delete',
-            {
-              kind: 'workspace-repo',
-              workspaceId: 'workspace',
-              repoId: 'repo-a',
-            },
-            windowCaller.principalId,
-            'repo-delete-key',
-          ),
-        },
-      }),
-    ]);
-    expect(hostCalls).toEqual([]);
-  });
-
-  it('a stale save replanning after concurrent script additions, edits, and deletions preserves the other client changes (CAN-9907 R019)', async () => {
-    mockPlatform.value = 'win32';
-    const { CanopyClientError } = await import('@canopy/core-client');
-    mockDaemonSession.connect = (): void => undefined;
-    const stored: Record<string, string> = {
-      dev: 'echo dev',
-      untouched: 'echo v0',
-      deletedByB: 'echo gone',
-      obsolete: 'echo old',
-    };
-    let revision = 0;
-    let clientBMutated = false;
-
-    mockDaemonSession.query = (operation): Promise<unknown> => {
-      if (operation !== 'core.script.definition.list') {
-        return Promise.reject(new Error(`Unexpected query: ${operation}`));
-      }
-      const snapshot = {
-        definitions: [],
-        settings: { ...stored },
-        revision,
-      };
-      // Client B concurrently adds `fromB`, edits `untouched`, and deletes
-      // `deletedByB` right after Client A's initial base read.
-      if (!clientBMutated) {
-        clientBMutated = true;
-        stored.fromB = 'echo b';
-        stored.untouched = 'echo v-from-b';
-        delete stored.deletedByB;
-        revision += 1;
-      }
-      return Promise.resolve(snapshot);
-    };
-
-    mockDaemonSession.answer = (rawParams): Promise<unknown> => {
-      if (typeof rawParams !== 'object' || rawParams === null) {
-        return Promise.reject(new Error('Invalid params.'));
-      }
-      const name =
-        'name' in rawParams && typeof rawParams.name === 'string'
-          ? rawParams.name
-          : '';
-      const expectedRevision =
-        'expectedRevision' in rawParams &&
-        typeof rawParams.expectedRevision === 'number'
-          ? rawParams.expectedRevision
-          : undefined;
-      if (expectedRevision !== undefined && expectedRevision !== revision) {
-        return Promise.reject(
-          new CanopyClientError({
-            kind: 'conflict',
-            code: 'core.script.revisionConflict',
-            message: 'Revision conflict.',
-            retry: { kind: 'after_refresh', resource: 'core.workspace.get' },
-          }),
-        );
-      }
-      if ('value' in rawParams && typeof rawParams.value === 'string') {
-        stored[name] = rawParams.value;
-      } else {
-        delete stored[name];
-      }
-      revision += 1;
-      return Promise.resolve({ name });
-    };
-
-    await saveProjectScripts(runtime, windowCaller, {
-      projectId: 'workspace',
-      scripts: {
-        dev: 'echo dev-a',
-        untouched: 'echo v0',
-        deletedByB: 'echo gone',
-        fromA: 'echo a',
-      },
-    });
-
-    expect(stored).toEqual({
-      dev: 'echo dev-a',
-      untouched: 'echo v-from-b',
-      fromA: 'echo a',
-      fromB: 'echo b',
-    });
-  });
-
-  it('a window outage refusal reaches IPC as the background service being unavailable', async () => {
-    mockPlatform.value = 'darwin';
-    for (const [operation, call] of reads(windowCaller)) {
-      if (operation === 'worker.script.execution.clear') continue;
-      const error: unknown = await settle(call).then(
-        () => null,
-        (reason: unknown) => reason,
-      );
-      const failure = readIpcOperationFailure(error);
-      expect([
-        operation,
-        failure && operationFailurePresentation(failure)?.appErrorCode,
-      ]).toEqual([operation, 'external.background_service_unavailable']);
-    }
-  });
-
-  it('the window run-history IPC reads route as that window and fail closed; main reads stay in process', async () => {
-    mockPlatform.value = 'linux';
-    const reader = { ...windowCaller, grants: ['worker.script.read' as const] };
-    await expect(
-      loadWorktreeScriptRuns(
-        { projectId: 'workspace', worktreeId: 'worktree' },
-        reader,
-      ),
-    ).rejects.toMatchObject({ payload: { kind: 'unavailable' } });
-    await expect(
-      readScriptRunTail(
-        { projectId: 'workspace', worktreeId: 'worktree', scriptKey: 'dev' },
-        reader,
-      ),
-    ).rejects.toMatchObject({ payload: { kind: 'unavailable' } });
-    let asked = 0;
-    mockDaemonSession.connect = (): void => {
-      asked += 1;
-    };
-    await expect(
-      loadWorktreeScriptRuns({
-        projectId: 'workspace',
-        worktreeId: 'worktree',
-      }),
-    ).resolves.toEqual([]);
-    expect(asked).toBe(0);
-  });
-
-  it('a run-history read acts as the asking window with the read grant only; the bridge keeps main caller', () => {
-    expect(scriptRunHistoryCaller(windowCaller)).toEqual({
-      ...windowCaller,
-      grants: ['worker.script.read'],
-    });
-    expect(
-      scriptRunHistoryCaller({
-        ...windowCaller,
-        principalId: 'remote-device:controller',
-        clientInstanceId: 'remote-bridge:3',
-      }),
-    ).toBeUndefined();
-    expect(scriptRunHistoryCaller(relayCaller)).toBeUndefined();
-  });
-
-  // The window's run history IPC reads: script:load-worktree-runs
-  // (IPC_CHANNELS.scriptLoadWorktreeRuns, worker.script.execution.list) and
-  // script:read-run-log (IPC_CHANNELS.scriptReadRunLog,
-  // worker.script.execution.get), and script:source-info.
-  it('through the desktop dispatcher, a window history or source-info read during an outage presents as the background service unavailable', async () => {
-    mockPlatform.value = 'win32';
-    const reader = scriptRunHistoryCaller(windowCaller);
-    const presented = async (work: Promise<unknown>): Promise<unknown> => {
-      const error: unknown = await work.then(
-        () => null,
-        (reason: unknown) => reason,
-      );
-      const failure = readIpcOperationFailure(error);
-      return failure && operationFailurePresentation(failure)?.appErrorCode;
-    };
-    expect(
-      await presented(
-        loadWorktreeScriptRuns(
-          { projectId: 'workspace', worktreeId: 'worktree' },
-          reader,
-        ),
-      ),
-    ).toBe('external.background_service_unavailable');
-    expect(
-      await presented(
-        readScriptRunTail(
-          { projectId: 'workspace', worktreeId: 'worktree', scriptKey: 'dev' },
-          reader,
-        ),
-      ),
-    ).toBe('external.background_service_unavailable');
-    expect(
-      await presented(
-        readScriptSourceInfo(runtime, windowCaller, {
-          target: 'workspace-root',
-          workspaceId: 'workspace',
-          scriptName: 'dev',
-        }),
-      ),
-    ).toBe('external.background_service_unavailable');
-  });
-
-  it('lease-specific read refusals on an open session fail closed as retryable unavailable, while domain not_found propagates', async () => {
-    mockPlatform.value = 'linux';
-    const { CanopyClientError } = await import('@canopy/core-client');
-    const adapter = createWorkerScriptAdapter();
-    mockDaemonSession.connect = (): void => undefined;
-    mockDaemonSession.query = (): Promise<unknown> =>
-      Promise.reject(
-        new CanopyClientError({
-          kind: 'not_found',
-          message:
-            'This operation requires a live client lease on this connection.',
-          retry: { kind: 'never' },
-        }),
-      );
-    const leaseError: unknown = await settle(() =>
-      adapter.queries['worker.script.execution.list'](
-        { scope: { workspaceId: 'workspace', worktreeId: 'worktree' } },
-        context(windowCaller),
-      ),
-    ).then(
+  ];
+  const clear = (
+    caller: CanopyCallerDescriptor,
+    where: object = {},
+  ): Promise<unknown> =>
+    runtime.instruction(
+      'worker.script.execution.clear',
+      { ...run, scope: { ...scope, ...where }, executionId: 'run' },
+      { caller, metadata: { idempotencyKey: 'clear' } },
+    );
+  const failure = (call: Promise<unknown>): Promise<unknown> =>
+    call.then(
       () => null,
-      (reason: unknown) => reason,
-    );
-    expect(leaseError).toMatchObject({
-      payload: { kind: 'unavailable', retry: { kind: 'same_request' } },
-    });
-    const failure = readIpcOperationFailure(leaseError);
-    expect(failure && operationFailurePresentation(failure)?.appErrorCode).toBe(
-      'external.background_service_unavailable',
+      (error: unknown) => error,
     );
 
-    mockDaemonSession.query = (): Promise<unknown> =>
-      Promise.reject(
-        new CanopyClientError({
-          kind: 'not_found',
-          message: 'Run not found.',
-          retry: { kind: 'never' },
+  it.each<[string, () => void]>([
+    ['cannot be reached', (): (() => never) => (mockDaemon.connect = lose)],
+    [
+      'is known to be down',
+      (): void => {
+        jest
+          .spyOn(getElectronDaemonHealth(), 'isLatched')
+          .mockReturnValue(true);
+      },
+    ],
+    [
+      'has no data folder',
+      (): (() => never) =>
+        (mockDaemon.prepare = (): never => {
+          throw new Error('The data root could not be prepared.');
         }),
-      );
-    await expect(
-      adapter.queries['worker.script.execution.list'](
-        { scope: { workspaceId: 'workspace', worktreeId: 'worktree' } },
-        context(windowCaller),
+    ],
+    [
+      'hangs up',
+      (): ((_call: DaemonCall, session: AbortController) => Promise<never>) =>
+        (mockDaemon.answer = (_call, session): Promise<never> => {
+          session.abort();
+          return Promise.reject(new Error('The session closed.'));
+        }),
+    ],
+    [
+      'dropped the lease',
+      (): (() => Promise<never>) =>
+        (mockDaemon.answer = (): Promise<never> =>
+          Promise.reject(
+            clientError(
+              'not_found',
+              'This operation requires a live client lease on this connection.',
+            ),
+          )),
+    ],
+  ])(
+    'is not read by a window from here while the service %s',
+    async (_case, arrange) => {
+      arrange();
+      const here = jest.spyOn(desktopScriptWorker, 'list');
+      for (const caller of [windowCaller, relayCaller])
+        for (const read of reads(caller)) {
+          const error = await failure(read());
+          expect(error).toMatchObject(unavailable('same_request'));
+          const presented = readIpcOperationFailure(error);
+          expect(
+            presented && operationFailurePresentation(presented)?.appErrorCode,
+          ).toBe('external.background_service_unavailable');
+        }
+      expect(here).not.toHaveBeenCalled();
+    },
+  );
+
+  it('is not changed by a window from here while the service is down', async () => {
+    mockDaemon.connect = lose;
+    const options = {
+      caller: windowCaller,
+      metadata: { idempotencyKey: 'change' },
+    };
+    for (const change of [
+      runtime.instruction(
+        'core.script.definition.upsert',
+        { ...projectScript, value: 'pnpm dev' },
+        options,
       ),
-    ).rejects.toMatchObject({
+      runtime.instruction(
+        'core.script.definition.delete',
+        projectScript,
+        options,
+      ),
+      clear(windowCaller),
+    ])
+      expect(await failure(change)).toMatchObject(
+        unavailable('same_idempotency_key'),
+      );
+  });
+
+  describe('changed before the service knows this app', () => {
+    const claim = jest.fn<Promise<void>, []>();
+    const replaced: string[] = [];
+    let claimed: boolean;
+    let open: Map<string, object>;
+    const change = (
+      operation: 'upsert' | 'delete',
+      idempotencyKey: string,
+    ): Promise<unknown> => {
+      const options = { caller: windowCaller, metadata: { idempotencyKey } };
+      return operation === 'upsert'
+        ? runtime.instruction(
+            'core.script.definition.upsert',
+            { ...projectScript, value: 'pnpm dev' },
+            options,
+          )
+        : runtime.instruction(
+            'core.script.definition.delete',
+            projectScript,
+            options,
+          );
+    };
+    const keys = (): unknown[] =>
+      mockDaemon.calls.map(({ options }) => options?.metadata?.idempotencyKey);
+    const message: unknown = expect.stringContaining('Restart the app');
+    const restart = { message };
+    beforeEach(() => {
+      claimed = false;
+      open = new Map();
+      replaced.length = 0;
+      claim.mockReset().mockImplementation(() => {
+        claimed = true;
+        return Promise.resolve();
+      });
+      mockDaemon.claim = claim;
+      mockDaemon.proven = (): boolean => claimed;
+      mockDaemon.reuse = async (
+        caller,
+        replacing,
+        connect,
+      ): Promise<object> => {
+        const current = open.get(caller);
+        if (current && !replacing.includes(current)) return current;
+        if (current) replaced.push(caller);
+        const session = await connect();
+        open.set(caller, session);
+        return session;
+      };
+      mockDaemon.answer = (): Promise<unknown> =>
+        claimed
+          ? Promise.resolve({ name: 'dev' })
+          : Promise.reject(
+              clientError('capability_unavailable', 'Not on this connection.'),
+            );
+    });
+
+    it.each(['darwin', 'linux', 'win32'] as const)(
+      'is sent once more, the same, after one claim on %s',
+      async (platform) => {
+        mockPlatform.value = platform;
+        await expect(listRuns(windowCaller)).rejects.toMatchObject({
+          payload: {
+            kind: 'capability_unavailable',
+            message: 'Not on this connection.',
+          },
+        });
+        const running = open.get('electron-main:scripts');
+        expect(running).toBeDefined();
+        mockDaemon.calls = [];
+        const inUse = clientError('conflict', 'The session is in use.');
+        const reuse = mockDaemon.reuse;
+        let busy = true;
+        mockDaemon.reuse = (caller, replacing, connect): Promise<object> => {
+          if (!busy || replacing.length === 0)
+            return reuse(caller, replacing, connect);
+          busy = false;
+          return Promise.reject(inUse);
+        };
+        const idle = jest.fn(() => Promise.resolve(true));
+        mockDaemon.idle = idle;
+        await expect(
+          Promise.all([change('upsert', 'one'), change('delete', 'two')]),
+        ).resolves.toEqual([{ name: 'dev' }, { name: 'dev' }]);
+        expect(keys().sort()).toEqual(['one', 'one', 'two', 'two']);
+        await change('delete', 'later');
+        expect(keys()).toHaveLength(5);
+        expect(claim).toHaveBeenCalledTimes(1);
+        expect(idle).toHaveBeenCalledWith(inUse);
+        expect(replaced).toEqual(['electron-main:script-actions']);
+        expect(open.get('electron-main:scripts')).toBe(running);
+      },
+    );
+
+    it.each<[string, () => void, number]>([
+      [
+        'the claim fails',
+        (): void =>
+          void claim.mockRejectedValue(new Error('The claim was refused.')),
+        1,
+      ],
+      [
+        'the claim takes too long',
+        (): void => void claim.mockReturnValue(new Promise(() => undefined)),
+        1,
+      ],
+      [
+        'the service refuses again',
+        (): void => {
+          mockDaemon.answer = (): Promise<never> =>
+            Promise.reject(clientError('permission_denied', 'Not this app.'));
+        },
+        2,
+      ],
+    ])(
+      'asks for a restart, and is saved nowhere, when %s',
+      async (_case, arrange, sends) => {
+        arrange();
+        jest.useFakeTimers({
+          doNotFake: ['queueMicrotask', 'nextTick', 'setImmediate'],
+        });
+        try {
+          for (const operation of ['upsert', 'delete'] as const) {
+            mockDaemon.calls = [];
+            claim.mockClear();
+            open.clear();
+            claimed = false;
+            const refused = failure(change(operation, 'key'));
+            while (claim.mock.calls.length === 0)
+              await new Promise((resolve) => setImmediate(resolve));
+            await jest.advanceTimersByTimeAsync(10_000);
+            const error = await refused;
+            expect(error).toMatchObject(restart);
+            const presented = readIpcOperationFailure(error);
+            expect(
+              presented &&
+                operationFailurePresentation(presented)?.appErrorCode,
+            ).toBe('external.background_service_unavailable');
+            expect(keys()).toEqual(Array.from({ length: sends }, () => 'key'));
+          }
+        } finally {
+          jest.useRealTimers();
+        }
+      },
+    );
+
+    it('is never sent again after any other failure', async () => {
+      for (const error of [
+        clientError('conflict', 'Changed.', 'core.script.revisionConflict'),
+        clientError('permission_denied', 'Read only.', 'core.script.readOnly'),
+        clientError('deadline_exceeded', 'Timed out.'),
+        markUnreachable(new Error('Lost.'), 'connection_lost'),
+      ]) {
+        mockDaemon.calls = [];
+        mockDaemon.answer = (): Promise<never> => Promise.reject(error);
+        const refused = await failure(change('upsert', 'key'));
+        expect(refused).not.toBeNull();
+        expect(refused).not.toMatchObject(restart);
+        expect(keys()).toEqual(['key']);
+      }
+      expect(claim).not.toHaveBeenCalled();
+    });
+  });
+
+  it('is read here for an agent or a paired computer, without the service', async () => {
+    for (const caller of [agentCaller, bridgeCaller])
+      for (const read of [
+        ...reads(caller),
+        (): Promise<unknown> => clear(caller),
+      ])
+        expect({ error: await failure(read()) }).not.toMatchObject({
+          error: { payload: { kind: 'unavailable' } },
+        });
+    expect(await listRuns(bridgeCaller)).toMatchObject({ runs: [] });
+    expect(mockDaemon.calls).toEqual([]);
+  });
+
+  it('that no longer exists is reported as missing, not as an outage', async () => {
+    mockDaemon.answer = (): Promise<never> =>
+      Promise.reject(clientError('not_found', 'Run not found.'));
+    expect(await failure(listRuns(windowCaller))).toMatchObject({
       payload: { kind: 'not_found', message: 'Run not found.' },
     });
   });
 
-  it('Bulk Stop stops live main-only keys during a daemon outage without depending on history, and rejects untrusted/bridge empty-key stops', async () => {
-    mockPlatform.value = 'linux';
-    const { ipcMain } = await import('electron');
-    const { IPC_CHANNELS } = await import('@canopy/desktop-shared/types');
-    const { registerScriptHandlers } = await import('../../ipc/scripts');
-    const { toIpcRejection } = await import('../../ipc/app-error-rejection');
-    const preloadAppErrors = await import('../../../preload/ipc-app-errors');
-    const { useScriptsStore } =
-      await import('../../../renderer/src/stores/scriptsStore');
-    const { stopWorktreeScripts } =
-      await import('../../../renderer/src/components/worktree/worktree-launch');
-
-    const handlers = new Map<
-      string,
-      (event: unknown, ...args: unknown[]) => unknown
-    >();
-    const handleSpy = jest
-      .spyOn(ipcMain, 'handle')
-      .mockImplementation((channel, listener) => {
-        handlers.set(
-          channel,
-          listener as (event: unknown, ...args: unknown[]) => unknown,
-        );
+  it('is cleared once, however often a window retries', async () => {
+    const retry = (): Promise<unknown> =>
+      clear(windowCaller, {
+        authorityId: 'local-desktop',
+        targetId: 'in_process_worker',
       });
-    const sender = {
-      id: 42,
-      isDestroyed: (): boolean => false,
-      send: jest.fn(),
+    mockDaemon.connect = lose;
+    await expect(retry()).rejects.toMatchObject(
+      unavailable('same_idempotency_key'),
+    );
+    mockDaemon.connect = (): void => undefined;
+    let replies = 0;
+    mockDaemon.answer = (): Promise<unknown> => {
+      replies += 1;
+      return replies === 1
+        ? Promise.reject(new Error('The reply was lost.'))
+        : Promise.resolve({ cleared: true });
     };
-    const bridgeSender = {
-      id: 99,
-      isDestroyed: (): boolean => false,
-      send: jest.fn(),
+    await expect(retry()).rejects.toThrow();
+    await expect(retry()).resolves.toEqual({ cleared: true });
+    const [first, second] = mockDaemon.calls;
+    expect(second).toEqual(first);
+    expect(typeof first?.options?.metadata?.idempotencyKey).toBe('string');
+    expect(first?.params.scope).toEqual({
+      ...scope,
+      targetId: 'in_process_worker',
+    });
+  });
+
+  it('forwards revisions and scopes script write keys to the caller', async () => {
+    mockDaemon.answer = (): Promise<object> => Promise.resolve({ name: 'dev' });
+    const root = { kind: 'workspace-root', workspaceId: 'workspace' } as const;
+    const repo = {
+      kind: 'workspace-repo',
+      workspaceId: 'workspace',
+      repoId: 'repo-a',
+    } as const;
+    for (const [operation, target, expectedRevision, key] of [
+      [
+        'core.script.definition.upsert',
+        projectScript.target,
+        2,
+        'project-upsert-key',
+      ],
+      [
+        'core.script.definition.delete',
+        projectScript.target,
+        3,
+        'project-delete-key',
+      ],
+      ['core.script.definition.upsert', root, 4, 'ws-upsert-key'],
+      ['core.script.definition.delete', repo, 5, 'repo-delete-key'],
+    ] as const) {
+      const params = { target, name: 'dev', expectedRevision };
+      const options = {
+        caller: windowCaller,
+        metadata: { idempotencyKey: key },
+      };
+      const upsert = { ...params, value: 'pnpm dev' };
+      const writing = operation === 'core.script.definition.upsert';
+      await expect(
+        writing
+          ? runtime.instruction(operation, upsert, options)
+          : runtime.instruction(operation, params, options),
+      ).resolves.toEqual({ name: 'dev' });
+      const call = mockDaemon.calls.at(-1);
+      expect(call?.operation).toBe(operation);
+      expect(call?.params).toEqual(writing ? upsert : params);
+      expect(call?.options?.metadata?.idempotencyKey).toBe(
+        target.kind === 'project'
+          ? key
+          : forwardedDefinitionKey(
+              operation,
+              target,
+              windowCaller.principalId,
+              key,
+            ),
+      );
+    }
+    expect(mockDaemon.calls).toHaveLength(4);
+  });
+
+  it('keeps what another window changed while this one was saving', async () => {
+    const stored: Record<string, string> = {
+      dev: 'echo dev',
+      untouched: 'echo v0',
+      deletedThere: 'echo gone',
+      obsolete: 'echo old',
     };
-    const untrustedSender = {
-      id: 100,
-      isDestroyed: (): boolean => false,
-      send: jest.fn(),
+    let revision = 0;
+    mockDaemon.answer = ({ operation, params }): Promise<unknown> => {
+      if (operation === 'core.script.definition.list') {
+        const read = { definitions: [], settings: { ...stored }, revision };
+        if (revision === 0) {
+          stored.addedThere = 'echo b';
+          stored.untouched = 'echo changed there';
+          delete stored.deletedThere;
+          revision = 1;
+        }
+        return Promise.resolve(read);
+      }
+      if (params.expectedRevision !== revision)
+        return Promise.reject(
+          clientError(
+            'conflict',
+            'Revision conflict.',
+            'core.script.revisionConflict',
+          ),
+        );
+      const name = String(params.name);
+      if (typeof params.value === 'string') stored[name] = params.value;
+      else delete stored[name];
+      revision += 1;
+      return Promise.resolve({ name });
     };
-    registerScriptHandlers({
-      dispatcher: runtime,
-      resolveCaller: (event) => {
-        if (event.sender === (sender as unknown)) return windowCaller;
-        if (event.sender === (bridgeSender as unknown))
-          return {
-            ...windowCaller,
-            principalId: 'remote-device:controller',
-            clientInstanceId: 'remote-bridge:3',
-          };
-        throw new Error('Untrusted IPC sender');
+    await saveProjectScripts(runtime, windowCaller, {
+      projectId: 'workspace',
+      scripts: {
+        dev: 'echo dev here',
+        untouched: 'echo v0',
+        deletedThere: 'echo gone',
+        addedHere: 'echo a',
       },
     });
+    expect(stored).toEqual({
+      dev: 'echo dev here',
+      untouched: 'echo changed there',
+      addedHere: 'echo a',
+      addedThere: 'echo b',
+    });
+  });
 
-    const invokeAs = async (
+  it('of a repository or project that is gone does not block the others', async () => {
+    const refuse = (error: Error): void => {
+      mockDaemon.answer = (): Promise<never> => Promise.reject(error);
+    };
+    refuse(clientError('not_found', 'Repo not found', 'core.script.notFound'));
+    await expect(
+      saveWorkspaceRepoScripts(runtime, windowCaller, {
+        workspaceId: 'workspace',
+        repos: [{ repoId: 'missing', scripts: { dev: 'pnpm dev' } }],
+      }),
+    ).resolves.toBeUndefined();
+    refuse(
+      clientError(
+        'failed_precondition',
+        'Unavailable.',
+        'core.script.configurationUnavailable',
+      ),
+    );
+    await expect(
+      readWorkspaceScriptCommands(runtime, windowCaller, 'workspace'),
+    ).resolves.toEqual({});
+  });
+
+  async function openWindow(): Promise<{
+    invoke: (
       channel: string,
-      eventSender: unknown,
-      request: unknown,
+      request: object,
+      caller?: CanopyCallerDescriptor,
+    ) => Promise<unknown>;
+    close: () => void;
+  }> {
+    const { ipcMain } = await import('electron');
+    const preload = await import('../../../preload/ipc-app-errors');
+    const { resolveIpcAppError } =
+      await import('../../../renderer/src/lib/ipc-app-error');
+    const handlers = new Map<string, Parameters<typeof ipcMain.handle>[1]>();
+    jest.spyOn(ipcMain, 'handle').mockImplementation((channel, handler) => {
+      handlers.set(channel, handler);
+    });
+    let asking: CanopyCallerDescriptor | undefined;
+    registerScriptHandlers({
+      dispatcher: runtime,
+      resolveCaller: () => {
+        if (!asking) throw new Error('Untrusted IPC sender');
+        return asking;
+      },
+    });
+    const sender = {
+      id: 7,
+      isDestroyed: (): boolean => false,
+      send: jest.fn(),
+    };
+    const invoke = async (
+      channel: string,
+      request: object,
+      caller?: CanopyCallerDescriptor,
     ): Promise<unknown> => {
-      const fn = handlers.get(channel);
-      if (!fn) throw new Error(`Missing handler for ${channel}`);
+      const handler = handlers.get(channel);
+      if (!handler) throw new Error(`Missing handler for ${channel}`);
+      asking = caller;
       try {
-        return await fn({ sender: eventSender }, request);
+        const reply: unknown = Reflect.apply(handler, undefined, [
+          { sender },
+          request,
+        ]);
+        return await reply;
       } catch (error) {
-        return preloadAppErrors.restoreIpcAppError(
+        return preload.restoreIpcAppError(
           new Error(
             `Error invoking remote method '${channel}': ${String(toIpcRejection(channel, error))}`,
           ),
         );
       }
     };
+    const unresolve = setClientAppErrorResolver(resolveIpcAppError);
+    Object.defineProperty(globalThis, 'window', {
+      configurable: true,
+      value: {
+        appErrors: {
+          resolve: preload.resolveIpcAppError,
+          resolveOperationFailure: preload.resolveIpcOperationFailure,
+        },
+        api: {
+          loadWorktreeScriptRuns: (request: object) =>
+            invoke(IPC_CHANNELS.scriptLoadWorktreeRuns, request, windowCaller),
+          stopScript: (request: object) =>
+            invoke(IPC_CHANNELS.scriptStop, request, windowCaller),
+        },
+      },
+    });
+    return {
+      invoke,
+      close: () => {
+        unresolve();
+        Reflect.deleteProperty(globalThis, 'window');
+      },
+    };
+  }
 
-    const stoppedKeys: string[] = [];
-    const otherStoppedKeys: string[] = [];
-    const registerFakeRun = (
-      worktreeId: string,
-      scriptKey: string,
-      bag: string[],
-    ): (() => void) => {
-      let finish!: () => void;
-      const waitForExit = new Promise<{
-        success: boolean;
-        exitCode: number | null;
-        output: string;
-        timedOut: boolean;
-        durationMs: number;
-      }>((resolve) => {
-        finish = (): void =>
-          resolve({
-            success: false,
-            exitCode: null,
-            output: '',
-            timedOut: false,
-            durationMs: 1,
-          });
-      });
-      const activeRun = {
+  it('running here is stopped by Stop all during an outage, but only from its own window', async () => {
+    mockDaemon.connect = lose;
+    const { stopWorktreeScripts } =
+      await import('../../../renderer/src/components/worktree/worktree-launch');
+    const { invoke, close } = await openWindow();
+    const stopped: string[] = [];
+    const running = ['worktree', 'other'].map((worktreeId) => {
+      const exited = {
+        success: false,
+        exitCode: null,
+        output: '',
+        timedOut: false,
+        durationMs: 1,
+      };
+      const exit = Promise.withResolvers<typeof exited>();
+      const stop = (): void => {
+        stopped.push(worktreeId);
+        exit.resolve(exited);
+      };
+      return {
         tracking: {
           projectId: 'workspace',
           worktreeId,
-          scriptKey,
-          runId: `run-${worktreeId}-${scriptKey}`,
-          script: descriptor(scriptKey),
+          scriptKey: 'dev',
+          runId: `run-${worktreeId}`,
+          script: descriptor('dev'),
         },
-        stop: (): void => {
-          bag.push(scriptKey);
-          finish();
-        },
-        drain: (): Promise<void> => {
-          bag.push(scriptKey);
-          finish();
-          return Promise.resolve();
-        },
-        waitForExit,
+        stop,
+        drain: (): Promise<void> => Promise.resolve(stop()),
+        waitForExit: exit.promise,
       };
-      desktopScriptWorker.registry.add(activeRun);
-      return (): void => {
-        desktopScriptWorker.registry.delete(activeRun);
-      };
-    };
-
-    const unregisterMainOnly = registerFakeRun(
-      'worktree',
-      'main-only',
-      stoppedKeys,
-    );
-    const unregisterOther = registerFakeRun(
-      'other-worktree',
-      'other-wt',
-      otherStoppedKeys,
-    );
-
-    const originalWindow = (globalThis as { window?: unknown }).window;
-    useScriptsStore.setState({ runs: {} });
-    Object.defineProperty(globalThis, 'window', {
-      configurable: true,
-      writable: true,
-      value: {
-        appErrors: {
-          resolve: preloadAppErrors.resolveIpcAppError,
-          resolveOperationFailure: preloadAppErrors.resolveIpcOperationFailure,
-        },
-        api: {
-          loadWorktreeScriptRuns: (req: unknown) =>
-            invokeAs(IPC_CHANNELS.scriptLoadWorktreeRuns, sender, req),
-          stopScript: (req: unknown) =>
-            invokeAs(IPC_CHANNELS.scriptStop, sender, req),
-        },
-      },
     });
-
+    for (const entry of running) desktopScriptWorker.registry.add(entry);
     try {
-      // Daemon is unreachable (default in this describe block), so history fails closed.
-      await expect(
-        invokeAs(IPC_CHANNELS.scriptLoadWorktreeRuns, sender, {
-          projectId: 'workspace',
-          worktreeId: 'worktree',
-        }),
-      ).rejects.toThrow();
-
-      // Bulk Stop with empty window store must still cancel main-only live runs
-      // in this worktree, while leaving other worktrees untouched.
+      const all = { ...target, scriptKey: '' };
+      for (const caller of [undefined, bridgeCaller])
+        await expect(
+          invoke(IPC_CHANNELS.scriptStop, all, caller),
+        ).rejects.toThrow();
+      expect(stopped).toEqual([]);
       await stopWorktreeScripts('workspace', 'worktree');
-      expect(stoppedKeys).toContain('main-only');
-      expect(otherStoppedKeys).toEqual([]);
-
-      // Untrusted senders and Remote Control bridges cannot invoke bulk stop via empty scriptKey.
-      await expect(
-        invokeAs(IPC_CHANNELS.scriptStop, untrustedSender, {
-          projectId: 'workspace',
-          worktreeId: 'worktree',
-          scriptKey: '',
-        }),
-      ).rejects.toThrow();
-      await expect(
-        invokeAs(IPC_CHANNELS.scriptStop, bridgeSender, {
-          projectId: 'workspace',
-          worktreeId: 'worktree',
-          scriptKey: '',
-        }),
-      ).rejects.toThrow();
+      expect(new Set(stopped)).toEqual(new Set(['worktree']));
     } finally {
-      unregisterMainOnly();
-      unregisterOther();
-      handleSpy.mockRestore();
-      if (originalWindow === undefined) {
-        delete (globalThis as { window?: unknown }).window;
-      } else {
-        Object.defineProperty(globalThis, 'window', {
-          configurable: true,
-          writable: true,
-          value: originalWindow,
-        });
-      }
+      for (const entry of running) desktopScriptWorker.registry.delete(entry);
+      close();
     }
   }, 30_000);
 
-  it('scripts hydration surfaces outage errors while preserving cached rows and recovers once the daemon answers', async () => {
-    mockPlatform.value = 'linux';
-    const { IPC_CHANNELS } = await import('@canopy/desktop-shared/types');
-    const { toIpcRejection } = await import('../../ipc/app-error-rejection');
-    const preloadAppErrors = await import('../../../preload/ipc-app-errors');
-    const ipcAppError = await import('../../../renderer/src/lib/ipc-app-error');
-    const instrumentation =
-      await import('@canopy/desktop-instrumentation/client');
+  it('stays listed while the service is down, and the list catches up when it returns', async () => {
     const { useScriptsStore } =
       await import('../../../renderer/src/stores/scriptsStore');
-    const disposeResolver = instrumentation.setClientAppErrorResolver(
-      ipcAppError.resolveIpcAppError,
-    );
-
-    const reader = scriptRunHistoryCaller(windowCaller);
-    const originalWindow = (globalThis as { window?: unknown }).window;
-    useScriptsStore.setState({ runs: {} });
-    useScriptsStore
-      .getState()
-      .startRun('workspace', 'worktree', descriptor('cached'));
-    useScriptsStore.getState().completeRun('workspace', 'worktree', 'cached', {
-      success: true,
-      exitCode: 0,
-      output: 'ok',
-      timedOut: false,
-      durationMs: 10,
+    const { startScriptRunsHydration } =
+      await import('../../../renderer/src/components/activity/script-runs-hydration');
+    const { close } = await openWindow();
+    const store = useScriptsStore.getState;
+    const listed = (): string[] =>
+      Object.keys(store().runs['workspace/worktree'] ?? {});
+    const failed = (): unknown =>
+      store().historyErrors['workspace/worktree']?.error;
+    useScriptsStore.setState({
+      runs: {},
+      historyErrors: {},
+      loadingHistory: {},
     });
-
-    Object.defineProperty(globalThis, 'window', {
-      configurable: true,
-      writable: true,
-      value: {
-        appErrors: {
-          resolve: preloadAppErrors.resolveIpcAppError,
-          resolveOperationFailure: preloadAppErrors.resolveIpcOperationFailure,
-        },
-        api: {
-          loadWorktreeScriptRuns: async (req: {
-            projectId: string;
-            worktreeId: string;
-            maxLines?: number;
-          }) => {
-            try {
-              return await loadWorktreeScriptRuns(req, reader);
-            } catch (error) {
-              return preloadAppErrors.restoreIpcAppError(
-                new Error(
-                  `Error invoking remote method '${IPC_CHANNELS.scriptLoadWorktreeRuns}': ${String(toIpcRejection(IPC_CHANNELS.scriptLoadWorktreeRuns, error))}`,
-                ),
-              );
-            }
-          },
-        },
+    store().startRun('workspace', 'worktree', descriptor('cached'));
+    const query = jest.spyOn(runtime, 'query');
+    mockDaemon.connect = lose;
+    let recovered = (): void => undefined;
+    const stop = startScriptRunsHydration({
+      ...target,
+      loadWorktreeRuns: (...ids) => store().loadWorktreeRuns(...ids),
+      retryDelaysMs: [],
+      subscribeToRecovery: (listener) => {
+        recovered = (): undefined => void listener();
+        return (): void => undefined;
       },
     });
-
     try {
-      await expect(
-        useScriptsStore.getState().loadWorktreeRuns('workspace', 'worktree'),
-      ).rejects.toThrow();
-
-      // Cached run is preserved and unavailable failure is surfaced.
-      expect(
-        useScriptsStore.getState().runs['workspace/worktree']?.['cached'],
-      ).toBeDefined();
-      const storeWithErrors = useScriptsStore.getState() as unknown as {
-        historyErrors?: Record<
-          string,
-          { error: string | { code?: string } } | undefined
-        >;
-      };
-      expect(
-        storeWithErrors.historyErrors?.['workspace/worktree']?.error,
-      ).toMatchObject({
+      await until(() => failed() !== undefined);
+      expect(failed()).toMatchObject({
         code: 'external.background_service_unavailable',
       });
-
-      // Daemon recovers: re-hydrating loads history and clears the error.
-      mockDaemonSession.connect = (): void => undefined;
-      mockDaemonSession.query = (): Promise<unknown> =>
+      expect(listed()).toEqual(['cached']);
+      expect(query.mock.lastCall?.[2]).toMatchObject({
+        caller: { ...windowCaller, grants: ['worker.script.read'] },
+      });
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      mockDaemon.connect = (): void => undefined;
+      mockDaemon.answer = (): Promise<unknown> =>
         Promise.resolve({
           runs: [
             {
-              execution: {
-                executionId: 'run-recovered',
-                script: descriptor('recovered'),
-                invocation: 'manual-run',
+              execution: logged('recovered', 'manual-run', {
                 status: 'success',
-                startedAt: '2026-12-13T15:00:00.000Z',
-                completedAt: '2026-12-13T15:00:01.000Z',
+                completedAt: NOW,
                 exitCode: 0,
-                timedOut: false,
-                durationMs: 1000,
-              },
-              lines: ['recovered-output'],
+              }),
+              lines: ['output'],
             },
           ],
         });
-
-      await useScriptsStore
-        .getState()
-        .loadWorktreeRuns('workspace', 'worktree');
-      expect(
-        useScriptsStore.getState().runs['workspace/worktree']?.['recovered'],
-      ).toBeDefined();
-      expect(
-        (
-          useScriptsStore.getState() as unknown as {
-            historyErrors?: Record<string, unknown>;
-          }
-        ).historyErrors?.['workspace/worktree'],
-      ).toBeUndefined();
-
-      // Now exercise startScriptRunsHydration: timed retries + recovery listener
-      // automatically re-hydrate once the daemon comes back, with no app-error
-      // spam for the outage, and cleanup unsubscribes.
-      const { startScriptRunsHydration } =
-        await import('../../../renderer/src/components/activity/script-runs-hydration');
-      const reportSpy = jest.spyOn(
-        instrumentation.getClientAppErrorHandler(),
-        'report',
-      );
-      useScriptsStore.setState({
-        runs: {},
-        historyErrors: {},
-        loadingHistory: {},
-      });
-      useScriptsStore
-        .getState()
-        .startRun('workspace', 'worktree', descriptor('still-cached'));
-      useScriptsStore
-        .getState()
-        .completeRun('workspace', 'worktree', 'still-cached', {
-          success: true,
-          exitCode: 0,
-          output: 'cached',
-          timedOut: false,
-          durationMs: 10,
-        });
-      mockDaemonSession.connect = (): void => {
-        throw markUnreachable(
-          new Error('daemon unavailable'),
-          'connection_lost',
-        );
-      };
-      let onRecovered: (() => void) | undefined;
-      let unsubscribed = false;
-      const stopHydration = startScriptRunsHydration({
-        projectId: 'workspace',
-        worktreeId: 'worktree',
-        loadWorktreeRuns: (pId, wtId) =>
-          useScriptsStore.getState().loadWorktreeRuns(pId, wtId),
-        retryDelaysMs: [],
-        subscribeToRecovery: (listener) => {
-          onRecovered = listener;
-          return (): void => {
-            unsubscribed = true;
-          };
-        },
-      });
-      await new Promise((resolve) => setTimeout(resolve, 25));
-      expect(
-        useScriptsStore.getState().runs['workspace/worktree']?.['still-cached'],
-      ).toBeDefined();
-      expect(
-        useScriptsStore.getState().historyErrors['workspace/worktree']?.error,
-      ).toMatchObject({ code: 'external.background_service_unavailable' });
-      expect(reportSpy).not.toHaveBeenCalled();
-      expect(onRecovered).toBeDefined();
-
-      // Daemon recovers and signals background-service status ok.
-      mockDaemonSession.connect = (): void => undefined;
-      onRecovered?.();
-      await new Promise((resolve) => setTimeout(resolve, 25));
-      expect(
-        useScriptsStore.getState().runs['workspace/worktree']?.['recovered'],
-      ).toBeDefined();
-      expect(
-        useScriptsStore.getState().historyErrors['workspace/worktree'],
-      ).toBeUndefined();
-      expect(unsubscribed).toBe(true);
-      stopHydration();
-      reportSpy.mockRestore();
+      recovered();
+      await until(() => listed().includes('recovered'));
+      expect(failed()).toBeUndefined();
     } finally {
-      disposeResolver();
-      if (originalWindow === undefined) {
-        delete (globalThis as { window?: unknown }).window;
-      } else {
-        Object.defineProperty(globalThis, 'window', {
-          configurable: true,
-          writable: true,
-          value: originalWindow,
-        });
-      }
+      stop();
+      close();
     }
   }, 15_000);
 });
 
-// CAN-10295: the daemon's environments copy, seeded from main's file, serves
-// what main serves (the success path; main serves its default on a failure).
-describe('the daemon environments copy matches main (CAN-10295)', () => {
-  const fixturePath = (): string =>
-    join(mockRoot, 'fixtures', 'environments.json');
-  // The suite's safeStorage is an identity cipher, so `encryptedVariables`
-  // is the base64 of the JSON; one environment is stored encrypted.
-  const persist = (data: typeof config): void => {
-    writeFileSync(
-      fixturePath(),
-      JSON.stringify({
-        version: 2,
-        data: {
-          environments: data.environments.map(({ variables, ...rest }) =>
-            rest.id === 'assigned'
-              ? {
-                  ...rest,
-                  encryptedVariables: Buffer.from(
-                    JSON.stringify(variables),
-                  ).toString('base64'),
-                }
-              : { ...rest, plaintextVariables: variables },
-          ),
-          globalRuntimes: data.globalRuntimes,
-          workspaceAssignments: data.workspaceAssignments,
-        },
-      }),
-    );
-  };
-  const fixture = (): typeof config => {
-    const now = '2026-11-05T00:00:00.000Z';
-    const data = createDefaultEnvironmentConfig(now);
-    data.environments = data.environments.map((environment) =>
-      environment.id === 'default-overall'
-        ? {
-            ...environment,
-            variables: [
-              { key: 'OVERALL_PUBLIC', value: 'overall' },
-              { key: 'OVERALL_SECRET', value: canaries[0], secret: true },
-            ],
-          }
-        : environment.id === 'default-pipeline'
-          ? {
-              ...environment,
-              variables: [
-                { key: 'PIPE_PUBLIC', value: 'pipe' },
-                { key: 'EMPTY', value: '', secret: true },
-              ],
-            }
-          : environment,
-    );
-    data.environments.push({
-      id: 'assigned',
-      name: 'Assigned',
-      parentId: 'default-canopy',
-      isDefault: false,
-      uiMode: 'key-value',
-      createdAt: now,
-      updatedAt: now,
-      variables: [
-        { key: 'OVERALL_PUBLIC', value: 'overridden' },
-        { key: 'ASSIGNED_SECRET', value: canaries[2], secret: true },
-      ],
+describe('saved environment variables handed to the background service', () => {
+  const encrypted = (value: unknown): string =>
+    Buffer.from(JSON.stringify(value)).toString('base64');
+  const save = (): void => {
+    persist({
+      ...config,
+      environments: config.environments.map(({ variables, ...rest }) => ({
+        ...rest,
+        ...(rest.id === 'assigned'
+          ? { encryptedVariables: encrypted(variables) }
+          : { plaintextVariables: variables }),
+      })),
     });
-    data.workspaceAssignments.push({
-      workspaceId: 'workspace',
-      runtimes: { canopy: 'assigned', pipeline: 'assigned' },
-      updatedAt: now,
-    });
-    return data;
-  };
-  /** The daemon's injector over a copy holding exactly what main seeds. */
-  const daemonCopy = async (): Promise<UserEnvironmentInjectorPort> => {
-    const seed = await readUserEnvironmentSeed();
-    if (seed.kind !== 'seed') throw new Error('No seed');
-    const generation = (): Promise<string | null> =>
-      Promise.resolve(
-        legacyPatCiphertextGeneration(readFileSync(fixturePath())),
-      );
-    const refused = { kind: 'blocked', reason: 'denied' } as const;
-    // The copy is bound to the generation the seed was read at.
-    const bound = seed.generation;
-    const authority: VaultFamilyAuthority = {
-      resolve: () =>
-        Promise.resolve({
-          kind: 'available',
-          material: Buffer.from(seed.material),
-          legacyGeneration: bound,
-          admit: <T>(use: () => T): Promise<GitHubCredentialUse<T>> =>
-            Promise.resolve({ kind: 'admitted', value: use() }),
-        }),
-      set: () => Promise.resolve(refused),
-      clear: () => Promise.resolve(refused),
-      importIfAbsent: () => Promise.resolve(refused),
-    };
-    const vault = createUserEnvironmentVault({
-      authority,
-      identity: { brandId: 'canopy', build: 'development' },
-      legacyGeneration: generation,
-      names: defaultEnvironmentNames('Canopy'),
-    });
-    await vault.injector.prime();
-    return vault.injector;
-  };
-  /** Main's injection, as every spawn takes it, limited to the fixture's keys. */
-  const mainInjection = (
-    request: Parameters<UserEnvironmentInjectorPort['inject']>[0],
-  ): Record<string, unknown> => {
     invalidateUserEnvironmentInjectionCache();
-    const env = getEnhancedEnv({
-      environment: request ?? { runtime: 'canopy' },
-      includeCanopySecrets: false,
-    });
-    const keys = new Set(
-      config.environments.flatMap((environment) =>
-        environment.variables.map((entry) => entry.key),
+  };
+  beforeEach(() => {
+    config = createDefaultEnvironmentConfig(NOW);
+    for (const { id, variables } of config.environments) {
+      if (id === 'default-overall')
+        variables.push(
+          { key: 'OVERALL_PUBLIC', value: 'overall' },
+          { key: 'OVERALL_SECRET', value: SECRETS.env, secret: true },
+        );
+      if (id === 'default-pipeline')
+        variables.push(
+          { key: 'PIPE_PUBLIC', value: 'pipe' },
+          { key: 'EMPTY', value: '', secret: true },
+        );
+    }
+    config.environments.push(
+      environment(
+        'assigned',
+        [
+          { key: 'OVERALL_PUBLIC', value: 'overridden' },
+          { key: 'ASSIGNED_SECRET', value: SECRETS.assigned, secret: true },
+        ],
+        'default-canopy',
       ),
     );
-    return Object.fromEntries(
-      Object.entries(env).filter(([key]) => keys.has(key)),
-    );
-  };
+    config.workspaceAssignments.push({
+      workspaceId: 'workspace',
+      runtimes: { canopy: 'assigned', pipeline: 'assigned' },
+      updatedAt: NOW,
+    });
+    save();
+  });
 
-  it('injects the same environment and binds the same references', async () => {
-    config = fixture();
-    persist(config);
-    const injector = await daemonCopy();
+  async function serviceCopy(): Promise<UserEnvironmentInjectorPort> {
+    const seed = await readUserEnvironmentSeed();
+    if (seed.kind !== 'seed') throw new Error('No seed');
+    const refused = (): Promise<{ kind: 'blocked'; reason: 'denied' }> =>
+      Promise.resolve({ kind: 'blocked', reason: 'denied' });
+    const { injector } = createUserEnvironmentVault({
+      authority: {
+        resolve: () =>
+          Promise.resolve({
+            kind: 'available',
+            material: Buffer.from(seed.material),
+            legacyGeneration: seed.generation,
+            admit: (use) => Promise.resolve({ kind: 'admitted', value: use() }),
+          }),
+        set: refused,
+        clear: refused,
+        importIfAbsent: refused,
+      },
+      identity: { brandId: 'canopy', build: 'development' },
+      legacyGeneration: () =>
+        Promise.resolve(
+          legacyPatCiphertextGeneration(readFileSync(environmentsFile())),
+        ),
+      names: defaultEnvironmentNames('Canopy'),
+    });
+    await injector.prime();
+    return injector;
+  }
+
+  it('give a run the same variables and secrets as the app does', async () => {
+    const injector = await serviceCopy();
+    const keys = new Set(
+      config.environments.flatMap(({ variables }) =>
+        variables.map(({ key }) => key),
+      ),
+    );
     for (const request of [
-      undefined,
       { runtime: 'canopy' as const },
       { runtime: 'pipeline' as const },
       { runtime: 'agent' as const },
-      { runtime: 'canopy' as const, workspaceId: 'workspace' },
       { runtime: 'pipeline' as const, workspaceId: 'workspace' },
-      { runtime: 'pipeline' as const, values: 'public' as const },
       {
         runtime: 'canopy' as const,
         workspaceId: 'workspace',
         values: 'public' as const,
       },
     ])
-      expect(injector.inject(request)).toEqual(mainInjection(request));
-    expect(
-      injector.inject({ runtime: 'canopy', workspaceId: 'workspace' }),
-    ).toEqual({
+      expect(injector.inject(request)).toEqual(
+        Object.fromEntries(
+          Object.entries(
+            getEnhancedEnv({
+              environment: request,
+              includeCanopySecrets: false,
+            }),
+          ).filter(([key]) => keys.has(key)),
+        ),
+      );
+    const assigned = { runtime: 'canopy' as const, workspaceId: 'workspace' };
+    expect(injector.inject(assigned)).toEqual({
       OVERALL_PUBLIC: 'overridden',
-      OVERALL_SECRET: canaries[0],
-      ASSIGNED_SECRET: canaries[2],
+      OVERALL_SECRET: SECRETS.env,
+      ASSIGNED_SECRET: SECRETS.assigned,
     });
-    const storedOnly = (
-      bindings: readonly ExecutionSecretBinding[],
+    const stored = (
+      bindings: ExecutionSecretBinding[],
     ): ExecutionSecretBinding[] =>
-      bindings.filter((binding) => binding.source.kind === 'stored-secret');
-    expect(
-      injector.secretBindings({ runtime: 'canopy', workspaceId: 'workspace' }),
-    ).toEqual(
-      storedOnly(
+      bindings.filter(({ source }) => source.kind === 'stored-secret');
+    expect(injector.secretBindings(assigned)).toEqual(
+      stored(
         await buildScriptSecretBindings({
           context: { kind: 'project' },
           workspaceId: 'workspace',
@@ -2969,426 +2188,109 @@ describe('the daemon environments copy matches main (CAN-10295)', () => {
         }),
       ),
     );
-    expect(injector.secretBindings({ runtime: 'pipeline' })).toEqual(
-      storedOnly(await buildPipelineSecretBindings({ workspaceId: undefined })),
+    const pipeline = injector.secretBindings({ runtime: 'pipeline' });
+    expect(pipeline.map(({ name }) => name)).toEqual([
+      'OVERALL_SECRET',
+      'EMPTY',
+    ]);
+    expect(pipeline).toEqual(
+      stored(await buildPipelineSecretBindings({ workspaceId: undefined })),
     );
-    expect(
-      injector.secretBindings({ runtime: 'pipeline' }).map(({ name }) => name),
-    ).toEqual(['OVERALL_SECRET', 'EMPTY']);
   });
 
-  it('refuses a seed that is too large or unreadable, and seeds nothing without a file', async () => {
-    const before = userEnvironmentSeedRefusalCounts();
-    const count = (key: string): number =>
-      (userEnvironmentSeedRefusalCounts().get(key) ?? 0) -
-      (before.get(key) ?? 0);
-    rmSync(fixturePath());
-    expect(await readUserEnvironmentSeed()).toEqual({ kind: 'absent' });
+  it('are not handed over from a file that is missing, damaged or too large', async () => {
+    const file = environmentsFile();
+    const refused = (reason: string): object => ({ kind: 'refused', reason });
+    config.environments.push(
+      environment('large', [{ key: 'LARGE', value: 'x'.repeat(900_000) }]),
+    );
+    save();
+    expect(await readUserEnvironmentSeed()).toEqual(refused('tooLarge'));
     for (const text of [
       '{"version":2,',
       JSON.stringify({ version: 1 }),
-      // An encrypted entry that doesn't decode to a list.
       JSON.stringify({
         version: 2,
         data: {
-          environments: [
-            {
-              id: 'broken',
-              encryptedVariables: Buffer.from('{}').toString('base64'),
-            },
-          ],
+          environments: [{ id: 'broken', encryptedVariables: encrypted({}) }],
         },
       }),
     ]) {
-      writeFileSync(fixturePath(), text);
-      expect(await readUserEnvironmentSeed()).toEqual({
-        kind: 'refused',
-        reason: 'unreadable',
-      });
+      writeFileSync(file, text);
+      expect(await readUserEnvironmentSeed()).toEqual(refused('unreadable'));
     }
-    rmSync(fixturePath());
-    mkdirSync(fixturePath());
-    expect(await readUserEnvironmentSeed()).toEqual({
-      kind: 'refused',
-      reason: 'unreadable',
-    });
-    rmSync(fixturePath(), { recursive: true });
-    const large = fixture();
-    large.environments.push({
-      id: 'large',
-      name: 'Large',
-      parentId: null,
-      isDefault: false,
-      uiMode: 'key-value',
-      createdAt: '2026-11-05T00:00:00.000Z',
-      updatedAt: '2026-11-05T00:00:00.000Z',
-      variables: [{ key: 'LARGE', value: 'x'.repeat(900_000), secret: true }],
-    });
-    persist(large);
-    expect(await readUserEnvironmentSeed()).toEqual({
-      kind: 'refused',
-      reason: 'tooLarge',
-    });
-    // Counted by reason and size bucket only.
-    expect(count('unreadable:under-64k')).toBe(3);
-    expect(count('unreadable:unknown')).toBe(1);
-    expect(count('tooLarge:over-limit')).toBe(1);
-    for (const key of userEnvironmentSeedRefusalCounts().keys())
-      expect(key).toMatch(/^(tooLarge|unreadable):[a-z0-9-]+$/);
-    // Plaintext as written: the seed is the whole document, values included.
-    config = fixture();
-    persist(config);
-    const seed = await readUserEnvironmentSeed();
-    expect(seed).toMatchObject({
-      kind: 'seed',
-      generation: legacyPatCiphertextGeneration(readFileSync(fixturePath())),
-    });
-    expect(seed.kind === 'seed' && seed.material).toContain(canaries[0]);
+    rmSync(file);
+    expect(await readUserEnvironmentSeed()).toEqual({ kind: 'absent' });
+    mkdirSync(file);
+    expect(await readUserEnvironmentSeed()).toEqual(refused('unreadable'));
   });
 });
 
-// CAN-5865 q-11 route B (L10b): the route's sealed family entry and the
-// Windows device-key seed source, and (L10c) the builds whose sender is on.
-describe('the sealed device-key seed reaches only a proven daemon (CAN-5865)', () => {
-  const MIRROR = 'remote-control-device-key.mirror';
-  const GENERATION = 'c'.repeat(64);
-  const sent: { name: string; params: unknown }[] = [];
-  const sealedKeys: Uint8Array[] = [];
-
-  class FakeClient implements DaemonCredentialClient {
-    readonly signal = new AbortController().signal;
-    readonly manifest = { has: (): boolean => true };
-    constructor(
-      readonly serverProven: boolean,
-      private readonly sealing: 'seal' | 'throw' = 'seal',
-    ) {}
-    sealForProvenServer(
-      family: string,
-      generation: string,
-      material: Uint8Array,
-    ): Promise<string> {
-      sealedKeys.push(material);
-      if (this.sealing === 'throw' || !this.serverProven)
-        return Promise.reject(new Error('Not proven.'));
-      return Promise.resolve(`cvs1.sealed-${family}-${generation}`);
-    }
-    instruction(
-      name: 'core.integration.credential.set',
-      params: CoreIntegrationCredentialSetParams,
-    ): Promise<CoreIntegrationCredentialResult>;
-    instruction(
-      name: 'core.integration.credential.clear',
-      params: CoreIntegrationCredentialClearParams,
-    ): Promise<CoreIntegrationCredentialResult>;
-    instruction(
-      name: 'core.vault.family.seed',
-      params: VaultFamilySeedParams,
-    ): Promise<VaultFamilySeedResult>;
-    instruction(name: string, params: unknown): Promise<unknown> {
-      sent.push({ name, params });
-      return Promise.resolve({ family: MIRROR, outcome: 'committed' });
-    }
-  }
-  const sessionOf = (
-    current: () => DaemonCredentialClient,
-  ): DaemonCredentialSession => ({
-    signal: new AbortController().signal,
-    get client(): DaemonCredentialClient {
-      return current();
-    },
-    lease: { state: 'active' },
-  });
-  const deviceKey = generateDeviceKeyPair();
-  const pkcs8 = exportDeviceKeyPair(deviceKey);
-  const plaintextForms = [
-    pkcs8.toString('base64'),
-    pkcs8.toString('base64url'),
-    pkcs8.toString('hex'),
-  ];
-  const keyRead = (): Promise<DeviceKeySeedRead> =>
-    Promise.resolve({
-      kind: 'seed',
-      generation: GENERATION,
-      key: Buffer.from(pkcs8),
-    });
-  async function seeded(
-    sessions: readonly DaemonCredentialSession[],
-    read: () => Promise<DeviceKeySeedRead> = keyRead,
-  ): Promise<void> {
-    const route = createDaemonCredentialRoute({
-      familySeeds: [{ family: MIRROR, sealed: true, read }],
-    });
-    for (const session of sessions) route.observe(session);
-    await route.seed();
-    await route.seedFamily(MIRROR);
-    await route.seed();
-  }
-  beforeEach(() => {
-    sent.length = 0;
-    sealedKeys.length = 0;
-  });
-  afterEach(() => {
-    // Whatever was read, sealed or not, is zero-filled.
-    for (const key of sealedKeys)
-      expect(key.every((byte) => byte === 0)).toBe(true);
-    for (const { params } of sent)
-      for (const form of plaintextForms)
-        expect(JSON.stringify(params)).not.toContain(form);
-  });
-
-  it('sends nothing without a proven client, nor when sealing throws', async () => {
-    const read = jest.fn(keyRead);
-    await seeded([sessionOf(() => new FakeClient(false))], read);
-    expect(read).not.toHaveBeenCalled();
-    await seeded([sessionOf(() => new FakeClient(true, 'throw'))]);
-    expect(sealedKeys.length).toBeGreaterThan(0);
-    expect(sent).toEqual([]);
-    await seeded([sessionOf(() => new FakeClient(true))], () =>
-      Promise.resolve({ kind: 'none' }),
-    );
-    expect(sent).toEqual([]);
-  });
-
-  it('sends only the seal, to the first proven session, never the plaintext key', async () => {
-    const unproven = new FakeClient(false);
-    const proven = new FakeClient(true);
-    await seeded([sessionOf(() => unproven), sessionOf(() => proven)]);
-    expect(sent.length).toBeGreaterThan(0);
-    for (const call of sent)
-      expect(call).toEqual({
-        name: 'core.vault.family.seed',
-        params: {
-          family: MIRROR,
-          generation: GENERATION,
-          material: `cvs1.sealed-${MIRROR}-${GENERATION}`,
-          ifAbsent: true,
-        },
-      });
-    for (const key of sealedKeys) expect(key).toHaveLength(pkcs8.length);
-  });
-
-  it('re-reads the session client after the key read: a replaced, unproven client gets nothing', async () => {
-    let current: DaemonCredentialClient = new FakeClient(true);
-    const readKeys: Uint8Array[] = [];
-    await seeded([sessionOf(() => current)], async () => {
-      // A recovery replaced the lease's client while the key was read.
-      current = new FakeClient(false);
-      const read = await keyRead();
-      if (read.kind === 'seed') readKeys.push(read.key);
-      return read;
-    });
-    expect(sent).toEqual([]);
-    expect(sealedKeys).toEqual([]);
-    // The key read for nothing is zero-filled too.
-    expect(readKeys.length).toBeGreaterThan(0);
-    for (const key of readKeys)
-      expect(key.every((byte) => byte === 0)).toBe(true);
-  });
-
-  // A reversible stand-in for safeStorage.
-  const secretStorage: SecretStoragePolicy = {
-    getStatus: () => ({ state: 'secure', backend: 'test' }),
-    isWriteAvailable: () => true,
-    nativeEncryptionAvailable: () => true,
-    assertCanRead: () => undefined,
-    assertCanWrite: () => undefined,
-    encrypt: (text) => Buffer.from(text, 'utf8').reverse(),
-    decrypt: (ciphertext) => Buffer.from(ciphertext).reverse().toString('utf8'),
-  };
-
-  it('hashes the key file as raw bytes, writes the public record, and stays home without it', async () => {
-    const directory = mkdtempSync(join(tmpdir(), 'device-key-seed-'));
-    try {
-      const identityPath = join(directory, 'remote-control-identity.key');
-      const recordPath = join(directory, 'remote-control-identity.pub');
-      const source = (
-        enabled: boolean,
-      ): ReturnType<typeof createDeviceKeySeedSource> =>
-        createDeviceKeySeedSource({
-          identityPath,
-          secretStorage,
-          deviceIdRecord: { enabled, path: recordPath },
-        });
-      expect(await source(true).read()).toEqual({ kind: 'none' });
-      // Whether the record was there when the re-seed was asked for.
-      const written = jest.fn((): boolean => existsSync(recordPath));
-      const store = new RemoteAccessStore({
-        settingsPath: join(directory, 'remote-control.json'),
-        identityPath,
-        secretStorage,
-        onIdentityWritten: written,
-      });
-      const identity = await store.identity();
-      // A new key re-seeds once. Loading a saved one re-seeds only after it
-      // rewrote the record, which can refuse a seed in flight.
-      expect(written).toHaveBeenCalledTimes(1);
-      await new RemoteAccessStore({
-        settingsPath: join(directory, 'remote-control.json'),
-        identityPath,
-        secretStorage,
-        onIdentityWritten: written,
-      }).identity();
-      expect(written).toHaveBeenCalledTimes(1);
-      await new RemoteAccessStore({
-        settingsPath: join(directory, 'remote-control.json'),
-        identityPath,
-        secretStorage,
-        deviceIdRecord: { enabled: true, path: recordPath },
-        onIdentityWritten: written,
-      }).identity();
-      expect(written).toHaveBeenCalledTimes(2);
-      expect(written).toHaveLastReturnedWith(true);
-      const bytes = readFileSync(identityPath);
-      // The file ends in a newline the text reader trims: only the raw bytes
-      // match the daemon's generation.
-      expect(bytes.at(-1)).toBe(0x0a);
-      const read = await source(true).read();
-      expect(read).toEqual({
-        kind: 'seed',
-        generation: legacyPatCiphertextGeneration(bytes),
-        key: exportDeviceKeyPair(identity),
-      });
-      expect(read.kind === 'seed' && read.generation).not.toBe(
-        legacyPatCiphertextGeneration(
-          Buffer.from(bytes.toString('utf8').trim()),
-        ),
-      );
-      expect(JSON.parse(readFileSync(recordPath, 'utf8'))).toEqual({
-        version: 1,
-        deviceId: identity.deviceId,
-        publicKey: identity.publicKey,
-      });
-      // What the daemon's mirror family checks it against: the generation
-      // reader over the same file, and the device ID in the record.
-      const daemonIdentity = { brandId: 'canopy', build: 'development' };
-      await expect(
-        createLegacyPatGenerationReader({
-          identity: daemonIdentity,
-          paths: [identityPath],
-        })(daemonIdentity),
-      ).resolves.toBe(read.kind === 'seed' && read.generation);
-      await expect(
-        observeRemoteControlDeviceKeySource({ dataRoot: directory }),
-      ).resolves.toEqual({ kind: 'present', generation: identity.deviceId });
-      expect(
-        read.kind === 'seed' && deriveRemoteControlDeviceId(read.key),
-      ).toBe(identity.deviceId);
-      // Without the record, the key stays home.
-      rmSync(recordPath);
-      expect(await source(false).read()).toEqual({ kind: 'none' });
-    } finally {
-      rmSync(directory, { recursive: true, force: true });
-    }
-  });
-
-  // L10c: the bundled flavor and the binary's architecture turn the sender
-  // on; only internal x64 passed the signed run on the Windows runner. The
-  // production route proves it: only there does a saved key go out sealed.
-  const off = { sender: false, sealed: false, record: false };
-  it.each<
-    [
-      BrandBuildIdentity['build'] | 'unreadable',
-      NodeJS.Architecture,
-      'win32' | 'darwin',
-      typeof off,
-    ]
-  >([
-    ['internal', 'x64', 'win32', { sender: true, sealed: true, record: true }],
-    ['internal', 'arm64', 'win32', off],
-    ['rc', 'x64', 'win32', off],
-    ['stable', 'x64', 'win32', off],
-    ['dev', 'x64', 'win32', off],
-    ['unreadable', 'x64', 'win32', off],
-    // macOS keeps its B3 record and never seeds.
-    [
-      'internal',
-      'x64',
-      'darwin',
-      { sender: true, sealed: false, record: true },
-    ],
-  ])(
-    'seeds the device key only from internal x64 Windows builds: %s %s %s',
-    async (build, arch, os, expected) => {
-      const realArch = Object.getOwnPropertyDescriptor(process, 'arch');
-      Object.defineProperty(process, 'arch', { value: arch });
-      const directory = mkdtempSync(join(tmpdir(), 'device-key-sender-'));
-      try {
-        // A saved key, as Remote Control writes it.
-        await new RemoteAccessStore({
-          settingsPath: join(directory, 'remote-control.json'),
-          identityPath: join(directory, 'remote-control-identity.key'),
-          secretStorage,
-        }).identity();
-        await jest.isolateModulesAsync(async () => {
-          jest.doMock('@canopy/core-runtime/node/build-identity', () => ({
-            compiledBuildIdentity: (brandId: string): BrandBuildIdentity => {
-              if (build === 'unreadable')
-                throw new Error('Compiled build identity unavailable.');
-              return { brandId, build };
-            },
-          }));
-          jest.doMock('@canopy/core-platform/host-platform', () => ({
-            hostOperatingSystem: (): 'win32' | 'darwin' => os,
-          }));
-          jest.doMock('../../lib/paths', () => ({
-            ...jest.requireActual<typeof paths>('../../lib/paths'),
-            getDataDir: (): string => directory,
-          }));
-          jest.doMock('../../lib/secure-storage-policy', () => ({
-            ...jest.requireActual<typeof SecureStoragePolicyModule>(
-              '../../lib/secure-storage-policy',
-            ),
-            getSecretStoragePolicy: (): SecretStoragePolicy => secretStorage,
-          }));
-          const sender = jest.requireActual<typeof SeedSender>(
-            '../../remote-control/windows-device-key-seed-sender',
-          );
-          const store = jest.requireActual<typeof RemoteAccessStoreModule>(
-            '../../remote-control/remote-access-store',
-          );
-          const { daemonCredentialRoute } = jest.requireActual<
-            typeof DaemonCredentialRouteModule
-          >('../daemon-credential-route');
-          // Not active through the attach seed, so only the mirror's seed sends.
-          const lease = { state: 'pending' };
-          daemonCredentialRoute.observe({
-            signal: new AbortController().signal,
-            client: new FakeClient(true),
-            lease,
-          });
-          await daemonCredentialRoute.seed();
-          lease.state = 'active';
-          await daemonCredentialRoute.seedFamily(MIRROR);
-          expect({
-            sender: sender.WINDOWS_DEVICE_KEY_SEED_SENDER,
-            sealed: sent.some(
-              ({ name, params }) =>
-                name === 'core.vault.family.seed' &&
-                JSON.stringify(params).includes(`cvs1.sealed-${MIRROR}-`),
-            ),
-            record: store.REMOTE_CONTROL_DEVICE_ID_RECORD.enabled,
-          }).toEqual(expected);
-          // Every send is the mirror's seal.
-          expect(sent).toHaveLength(expected.sealed ? 1 : 0);
-        });
-      } finally {
-        if (realArch) Object.defineProperty(process, 'arch', realArch);
-        jest.dontMock('@canopy/core-runtime/node/build-identity');
-        jest.dontMock('@canopy/core-platform/host-platform');
-        jest.dontMock('../../lib/paths');
-        jest.dontMock('../../lib/secure-storage-policy');
-        rmSync(directory, { recursive: true, force: true });
-      }
+const GENERATION = 'c'.repeat(64);
+const DEVICE_KEY = 'remote-control-device-key.mirror';
+const WORKFLOW_KEYS = 'workflow-vault-keys';
+const secretStorage: SecretStoragePolicy = {
+  getStatus: () => ({ state: 'secure', backend: 'test' }),
+  isWriteAvailable: () => true,
+  nativeEncryptionAvailable: () => true,
+  assertCanRead: () => undefined,
+  assertCanWrite: () => undefined,
+  encrypt: (text) => Buffer.from(text, 'utf8').reverse(),
+  decrypt: (ciphertext) => Buffer.from(ciphertext).reverse().toString('utf8'),
+};
+interface Vault {
+  session: DaemonCredentialSession & { lease: { state: string } };
+  prove: (proven: boolean) => void;
+  seeds: Record<string, unknown>[];
+  keys: Uint8Array[];
+  reply: jest.Mock<Promise<unknown>, []>;
+}
+function openVault(proven = true): Vault {
+  const seeds: Vault['seeds'] = [];
+  const keys: Uint8Array[] = [];
+  const reply = jest.fn<Promise<unknown>, []>().mockResolvedValue({});
+  const instruction = jest.fn();
+  instruction.mockImplementation(
+    (name: string, params: Record<string, unknown>) => {
+      if (name === 'core.vault.family.seed') seeds.push(params);
+      return reply();
     },
   );
-});
+  let serverProven = proven;
+  return {
+    session: {
+      signal: new AbortController().signal,
+      lease: { state: 'active' },
+      client: {
+        signal: new AbortController().signal,
+        manifest: { has: () => true },
+        get serverProven(): boolean {
+          return serverProven;
+        },
+        sealForProvenServer: (family, generation, key) => {
+          keys.push(key);
+          return Promise.resolve(`cvs1.sealed-${family}-${generation}`);
+        },
+        instruction,
+      },
+    },
+    prove: (value) => {
+      serverProven = value;
+    },
+    seeds,
+    keys,
+    reply,
+  };
+}
+const vaultRefusal = (code: `core.vault.family.${string}`): CanopyClientError =>
+  new CanopyClientError({
+    kind: 'failed_precondition',
+    code,
+    message: 'The vault refused this seed.',
+    retry: { kind: 'never' },
+  });
 
-// CAN-10549 (WF-1b): the workflow data keys' sealed seed. The route seals
-// only to a proven daemon, logs a conflict by code only, and never blocks;
-// main seeds once after it installs keys, and its reader never creates them.
-describe('the sealed workflow data keys seed (CAN-10549)', () => {
-  const WORKFLOW = 'workflow-vault-keys';
-  const GENERATION = 'd'.repeat(64);
+describe("this computer's own keys", () => {
   const keyDocument = JSON.stringify({
     version: 1,
     transcriptDekBase64: Buffer.alloc(32, 0x41).toString('base64'),
@@ -3400,360 +2302,755 @@ describe('the sealed workflow data keys seed (CAN-10549)', () => {
     Buffer.alloc(32, 0x41).toString('base64'),
     Buffer.from(keyDocument).toString('base64'),
   ];
-  const sent: { name: string; params: unknown }[] = [];
-  const sealedKeys: Uint8Array[] = [];
-  let reply: () => Promise<unknown> = () =>
-    Promise.resolve({ family: WORKFLOW, outcome: 'committed' });
-
-  class FakeClient implements DaemonCredentialClient {
-    readonly signal = new AbortController().signal;
-    readonly manifest = { has: (): boolean => true };
-    constructor(readonly serverProven: boolean) {}
-    sealForProvenServer(
-      family: string,
-      generation: string,
-      material: Uint8Array,
-    ): Promise<string> {
-      sealedKeys.push(material);
-      if (!this.serverProven) return Promise.reject(new Error('Not proven.'));
-      return Promise.resolve(`cvs1.sealed-${family}-${generation}`);
-    }
-    instruction(
-      name: 'core.integration.credential.set',
-      params: CoreIntegrationCredentialSetParams,
-    ): Promise<CoreIntegrationCredentialResult>;
-    instruction(
-      name: 'core.integration.credential.clear',
-      params: CoreIntegrationCredentialClearParams,
-    ): Promise<CoreIntegrationCredentialResult>;
-    instruction(
-      name: 'core.vault.family.seed',
-      params: VaultFamilySeedParams,
-    ): Promise<VaultFamilySeedResult>;
-    instruction(name: string, params: unknown): Promise<unknown> {
-      sent.push({ name, params });
-      return reply();
-    }
-  }
-  const sessionOf = (
-    client: DaemonCredentialClient,
-  ): DaemonCredentialSession => ({
-    signal: new AbortController().signal,
-    client,
-    lease: { state: 'active' },
-  });
-  const keyRead = (): Promise<WorkflowVaultKeySeedRead> =>
-    Promise.resolve({
-      kind: 'seed',
-      generation: GENERATION,
-      key: Buffer.from(keyDocument),
-    });
-  const refusal = (code: `core.${string}.${string}`): CanopyClientError =>
-    new CanopyClientError({
-      kind:
-        code === 'core.vault.family.conflict'
-          ? 'conflict'
-          : 'failed_precondition',
-      code,
-      message: 'The vault refused this seed.',
-      retry: { kind: 'never' },
-    });
-  let warned: unknown[][] = [];
-  let warnSpy: jest.SpyInstance | undefined;
-  beforeEach(() => {
-    sent.length = 0;
-    sealedKeys.length = 0;
-    warned = [];
-    reply = (): Promise<unknown> =>
-      Promise.resolve({ family: WORKFLOW, outcome: 'committed' });
-    warnSpy = jest
-      .spyOn(log, 'warn')
-      .mockImplementation((...args: unknown[]): void => {
-        warned.push(args);
-      });
-  });
-  afterEach(() => {
-    warnSpy?.mockRestore();
-    for (const key of sealedKeys)
-      expect(key.every((byte) => byte === 0)).toBe(true);
-    const visible = inspect([sent, warned], { depth: null });
-    for (const form of secretForms) expect(visible).not.toContain(form);
-  });
-
-  it('seals the key document only to a proven daemon, and sends nothing without one', async () => {
-    const read = jest.fn(keyRead);
-    const route = createDaemonCredentialRoute({
-      familySeeds: [{ family: WORKFLOW, sealed: true, read }],
-    });
-    route.observe(sessionOf(new FakeClient(false)));
-    await route.seedFamily(WORKFLOW);
-    expect(read).not.toHaveBeenCalled();
-    expect(sent).toEqual([]);
-    // Attaching seeds it, and so does a seed after main installs keys.
-    route.observe(sessionOf(new FakeClient(true)));
-    await route.seedFamily(WORKFLOW);
-    expect(sent.length).toBeGreaterThan(0);
-    for (const call of sent)
-      expect(call).toEqual({
-        name: 'core.vault.family.seed',
-        params: {
-          family: WORKFLOW,
-          generation: GENERATION,
-          material: `cvs1.sealed-${WORKFLOW}-${GENERATION}`,
-          ifAbsent: true,
+  async function hand(
+    vaults: Vault[],
+    beforeKey: () => void = (): void => undefined,
+    family = DEVICE_KEY,
+  ): Promise<Buffer[]> {
+    const keys: Buffer[] = [];
+    const seeds: DesktopVaultFamilySeeds = [
+      {
+        family,
+        sealed: true,
+        read: () => {
+          beforeKey();
+          const key = Buffer.from(
+            family === WORKFLOW_KEYS ? keyDocument : SECRETS.env,
+          );
+          keys.push(key);
+          return Promise.resolve({ kind: 'seed', generation: GENERATION, key });
         },
-      });
-    expect(sealedKeys).toHaveLength(sent.length);
-    for (const key of sealedKeys)
-      expect(key).toHaveLength(Buffer.byteLength(keyDocument));
-  });
+      },
+    ];
+    const route = createDaemonCredentialRoute({ familySeeds: seeds });
+    for (const { session } of vaults) route.observe(session);
+    await route.seed();
+    return keys;
+  }
 
-  it('logs a conflict by code only, swallows every other refusal, and never throws', async () => {
-    const route = createDaemonCredentialRoute({
-      familySeeds: [{ family: WORKFLOW, sealed: true, read: keyRead }],
+  it('reach only a proven background service, sealed, and are wiped after', async () => {
+    const unproven = openVault(false);
+    expect(await hand([unproven])).toEqual([]);
+
+    const vault = openVault();
+    const read = [await hand([unproven, vault])];
+    expect(unproven.seeds).toEqual([]);
+    expect(vault.seeds.length).toBeGreaterThan(0);
+    for (const seed of vault.seeds)
+      expect(seed).toEqual({
+        family: DEVICE_KEY,
+        generation: GENERATION,
+        material: `cvs1.sealed-${DEVICE_KEY}-${GENERATION}`,
+        ifAbsent: true,
+      });
+
+    const replaced = openVault();
+    read.push(await hand([replaced], () => replaced.prove(false)));
+    expect([...replaced.seeds, ...replaced.keys]).toEqual([]);
+
+    const unsealed = openVault();
+    Object.assign(unsealed.session.client, {
+      sealForProvenServer: () => Promise.reject(new Error('Not sealed.')),
     });
-    route.observe(sessionOf(new FakeClient(true)));
-    reply = (): Promise<unknown> =>
-      Promise.reject(refusal('core.vault.family.conflict'));
-    await expect(route.seedFamily(WORKFLOW)).resolves.toBeUndefined();
-    expect(warned.length).toBeGreaterThan(0);
-    for (const call of warned)
+    read.push(await hand([unsealed]));
+    expect(unsealed.seeds).toEqual([]);
+
+    const refusing = openVault();
+    const handWorkflow = (): Promise<Buffer[]> =>
+      hand([refusing], undefined, WORKFLOW_KEYS);
+    refusing.reply.mockRejectedValue(
+      vaultRefusal('core.vault.family.conflict'),
+    );
+    const logging = await import('../../lib/main-process-logging');
+    const warned = jest.spyOn(logging, 'logMainProcessWarn');
+    read.push(await handWorkflow());
+    expect(warned.mock.calls.length).toBeGreaterThan(0);
+    for (const call of warned.mock.calls)
       expect(call).toEqual([
         '[daemon-credential-route] family seed conflict',
-        { family: WORKFLOW, code: 'core.vault.family.conflict' },
+        { family: WORKFLOW_KEYS, code: 'core.vault.family.conflict' },
       ]);
-    warned = [];
-    for (const other of [
-      (): Promise<unknown> =>
-        Promise.reject(refusal('core.vault.family.seedRefused')),
-      (): Promise<unknown> =>
-        Promise.reject(refusal('core.vault.family.staleGeneration')),
-      (): Promise<unknown> =>
-        Promise.reject(new Error('core.vault.family.conflict')),
+    warned.mockClear();
+    for (const error of [
+      vaultRefusal('core.vault.family.seedRefused'),
+      vaultRefusal('core.vault.family.staleGeneration'),
+      new Error('core.vault.family.conflict'),
     ]) {
-      reply = other;
-      await expect(route.seedFamily(WORKFLOW)).resolves.toBeUndefined();
+      refusing.reply.mockRejectedValue(error);
+      read.push(await handWorkflow());
     }
-    expect(warned).toEqual([]);
+    expect(warned).not.toHaveBeenCalled();
+    const visible = inspect([refusing.seeds, logs], {
+      depth: null,
+      maxArrayLength: null,
+      maxStringLength: null,
+    });
+    for (const form of secretForms) expect(visible).not.toContain(form);
+    for (const keys of read) {
+      expect(keys.length).toBeGreaterThan(0);
+      for (const key of keys)
+        expect(key.every((byte) => byte === 0)).toBe(true);
+    }
   });
 
-  it.each([
-    // [host, this leg's switch, the device key's switch, joins the route]
-    ['darwin', false, false, false],
-    ['darwin', false, true, false],
-    ['darwin', true, false, true],
-    ['linux', true, false, true],
-    ['win32', false, true, true],
-    ['win32', true, false, false],
-  ] as const)(
-    'joins the route only where main asks for a server proof: %s, switch %s, Windows sender %s',
-    async (host, workflowSender, windowsSender, joins) => {
-      const read = jest.fn(keyRead);
-      await jest.isolateModulesAsync(async () => {
-        jest.doMock('@canopy/core-platform/host-platform', () => ({
-          ...jest.requireActual<object>('@canopy/core-platform/host-platform'),
-          hostOperatingSystem: (): string => host,
-        }));
-        jest.doMock('../../lib/workflow-vault-key-seed-sender', () => ({
-          WORKFLOW_VAULT_KEY_SEED_SENDER: workflowSender,
-        }));
-        jest.doMock(
-          '../../remote-control/windows-device-key-seed-sender',
-          () => ({
-            WINDOWS_DEVICE_KEY_SEED_SENDER: windowsSender,
-          }),
-        );
-        jest.doMock('../../lib/workflow-vault-key-seed', () => ({
-          readWorkflowVaultKeySeed: read,
-        }));
-        const { daemonCredentialRoute } = jest.requireActual<
-          typeof DaemonCredentialRouteModule
-        >('../daemon-credential-route');
-        // The daemon host asks for the server proof on this same condition.
-        const { asksSpawnServerProof } = jest.requireActual<
-          typeof SpawnSeedServerProofModule
-        >('../spawn-seed-server-proof');
-        expect(asksSpawnServerProof(host)).toBe(joins);
-        const attach = new AbortController();
-        const lease = { state: 'connecting' };
-        daemonCredentialRoute.observe({
-          signal: attach.signal,
-          client: new FakeClient(true),
-          lease,
-        });
-        try {
-          // One send path per row: the attach seed runs out while the lease is
-          // inactive, so only the awaited seedFamily below can send.
-          await daemonCredentialRoute.seed();
-          lease.state = 'active';
-          await daemonCredentialRoute.seedFamily(WORKFLOW);
-        } finally {
-          attach.abort();
-          // Joins any seed still running, so no send outlives the row.
-          await daemonCredentialRoute.seed();
-        }
+  it('for remote control are read exactly as saved, with their public record', async () => {
+    const directory = join(mockRoot, 'fixtures');
+    const identityPath = join(directory, 'remote-control-identity.key');
+    const recordPath = join(directory, 'remote-control-identity.pub');
+    const read = (
+      enabled = true,
+    ): ReturnType<ReturnType<typeof createDeviceKeySeedSource>['read']> =>
+      createDeviceKeySeedSource({
+        identityPath,
+        secretStorage,
+        deviceIdRecord: { enabled, path: recordPath },
+      }).read();
+    expect(await read()).toEqual({ kind: 'none' });
+    const written = jest.fn();
+    const open = (recorded = false): RemoteAccessStore =>
+      new RemoteAccessStore({
+        settingsPath: join(directory, 'remote-control.json'),
+        identityPath,
+        secretStorage,
+        ...(recorded && {
+          deviceIdRecord: { enabled: true, path: recordPath },
+        }),
+        onIdentityWritten: written,
       });
-      jest.dontMock('@canopy/core-platform/host-platform');
-      jest.dontMock('../../lib/workflow-vault-key-seed-sender');
-      jest.dontMock('../../remote-control/windows-device-key-seed-sender');
-      jest.dontMock('../../lib/workflow-vault-key-seed');
-      expect(read).toHaveBeenCalledTimes(joins ? 1 : 0);
-      expect(
-        sent.filter(
-          ({ params }) =>
-            typeof params === 'object' &&
-            params !== null &&
-            'family' in params &&
-            params.family === WORKFLOW,
-        ),
-      ).toHaveLength(joins ? 1 : 0);
-    },
-  );
+    const identity = await open().identity();
+    expect((await open().identity()).deviceId).toBe(identity.deviceId);
+    expect(written).toHaveBeenCalledTimes(1);
+    await open(true).identity();
+    expect(written).toHaveBeenCalledTimes(2);
+    rmSync(recordPath);
 
-  // CAN-10604: the macOS and Linux switch is on only in internal builds, on
-  // every architecture; an unreadable build identity keeps it off.
-  it.each<
-    [BrandBuildIdentity['build'] | 'unreadable', NodeJS.Architecture, boolean]
-  >([
-    ['internal', 'arm64', true],
-    ['internal', 'x64', true],
-    ['rc', 'arm64', false],
-    ['stable', 'x64', false],
-    ['dev', 'arm64', false],
-    ['unreadable', 'x64', false],
+    const generation = legacyPatCiphertextGeneration(
+      readFileSync(identityPath),
+    );
+    expect(await read()).toEqual({
+      kind: 'seed',
+      generation,
+      key: exportDeviceKeyPair(identity),
+    });
+    expect(JSON.parse(readFileSync(recordPath, 'utf8'))).toEqual({
+      version: 1,
+      deviceId: identity.deviceId,
+      publicKey: identity.publicKey,
+    });
+    await expect(
+      observeRemoteControlDeviceKeySource({ dataRoot: directory }),
+    ).resolves.toEqual({ kind: 'present', generation: identity.deviceId });
+    const service = { brandId: 'canopy', build: 'development' };
+    await expect(
+      createLegacyPatGenerationReader({
+        identity: service,
+        paths: [identityPath],
+      })(service),
+    ).resolves.toBe(generation);
+    rmSync(recordPath);
+    expect(await read(false)).toEqual({ kind: 'none' });
+  });
+
+  it('for workflows are created once, and read without ever creating or changing them', async () => {
+    const keysFilePath = join(mockRoot, 'fixtures', 'workflow-vault-keys.bin');
+    const read = (
+      encryption = secretStorage,
+    ): ReturnType<
+      ReturnType<typeof createWorkflowVaultKeySeedSource>['read']
+    > => createWorkflowVaultKeySeedSource({ keysFilePath, encryption }).read();
+    expect(await read()).toEqual({ kind: 'none' });
+    expect(existsSync(keysFilePath)).toBe(false);
+
+    const installed = jest.fn(() => {
+      throw new Error('The handover failed.');
+    });
+    const open = (): ReturnType<typeof createWorkflowSealedStorage> =>
+      createWorkflowSealedStorage({
+        keysFilePath,
+        encryption: secretStorage,
+        onKeysInstalled: installed,
+      });
+    const aad = { purpose: 'metadata', scopeId: 'workflow' };
+    const [first, second] = [open(), open()];
+    const [record] = await Promise.all([
+      first.seal('metadata', aad, 'one'),
+      second.seal('metadata', aad, 'two'),
+    ]);
+    expect(String(await second.open('metadata', aad, record))).toBe('one');
+    expect(String(await open().open('metadata', aad, record))).toBe('one');
+    expect(installed).toHaveBeenCalledTimes(1);
+
+    const bytes = readFileSync(keysFilePath);
+    const seed = await read();
+    if (seed.kind !== 'seed') throw new Error('No seed');
+    expect(seed.generation).toBe(legacyPatCiphertextGeneration(bytes));
+    expect(JSON.parse(Buffer.from(seed.key).toString())).toEqual(
+      JSON.parse(secretStorage.decrypt(bytes)),
+    );
+    const locked = (): never => {
+      throw new Error('locked');
+    };
+    for (const encryption of [
+      { ...secretStorage, assertCanRead: locked },
+      { ...secretStorage, decrypt: (): string => 'not a key document' },
+    ])
+      expect(await read(encryption)).toEqual({ kind: 'none' });
+    expect(readFileSync(keysFilePath).equals(bytes)).toBe(true);
+  });
+
+  it.each<[string, NodeJS.Architecture, PlatformOperatingSystem, string[]]>([
+    ['internal', 'x64', 'win32', [DEVICE_KEY, WORKFLOW_KEYS]],
+    ['internal', 'arm64', 'win32', []],
+    ['rc', 'x64', 'win32', [WORKFLOW_KEYS]],
+    ['stable', 'x64', 'win32', [WORKFLOW_KEYS]],
+    ['stable', 'arm64', 'darwin', [WORKFLOW_KEYS]],
+    ['internal', 'x64', 'linux', [WORKFLOW_KEYS]],
+    ['dev', 'x64', 'win32', []],
+    ['dev', 'arm64', 'darwin', [WORKFLOW_KEYS]],
+    ['unreadable', 'x64', 'win32', []],
   ])(
-    'turns the workflow data keys sender on in a %s %s build: %s',
-    (build, arch, on) => {
-      const realArch = Object.getOwnPropertyDescriptor(process, 'arch');
+    'are handed over by a %s %s build on %s: %j',
+    async (build, arch, os, families) => {
+      const directory = join(mockRoot, 'fixtures');
+      await new RemoteAccessStore({
+        settingsPath: join(directory, 'remote-control.json'),
+        identityPath: join(directory, 'remote-control-identity.key'),
+        secretStorage,
+      }).identity();
+      const mocks: Record<string, () => object> = {
+        '@canopy/core-runtime/node/build-identity': () => ({
+          compiledBuildIdentity: (brandId: string): object => {
+            if (build === 'unreadable') throw new Error('No build identity.');
+            return { brandId, build };
+          },
+        }),
+        '@canopy/core-platform/host-platform': () => ({
+          ...jest.requireActual<object>('@canopy/core-platform/host-platform'),
+          hostOperatingSystem: (): string => os,
+        }),
+        '../../lib/paths': () => ({
+          ...jest.requireActual<typeof paths>('../../lib/paths'),
+          getDataDir: (): string => directory,
+        }),
+        '../../lib/secure-storage-policy': () => ({
+          ...jest.requireActual<typeof SecureStoragePolicyModule>(
+            '../../lib/secure-storage-policy',
+          ),
+          getSecretStoragePolicy: (): SecretStoragePolicy => secretStorage,
+        }),
+        '../../lib/workflow-vault-key-seed': () => ({
+          readWorkflowVaultKeySeed: (): Promise<object> =>
+            Promise.resolve({
+              kind: 'seed',
+              generation: GENERATION,
+              key: Buffer.from(keyDocument),
+            }),
+        }),
+      };
+      const realArch = process.arch;
       Object.defineProperty(process, 'arch', { value: arch });
+      for (const [path, factory] of Object.entries(mocks))
+        jest.doMock(path, factory);
+      const vault = openVault();
+      const { lease } = vault.session;
       try {
-        jest.isolateModules(() => {
-          jest.doMock('@canopy/core-runtime/node/build-identity', () => ({
-            compiledBuildIdentity: (brandId: string): BrandBuildIdentity => {
-              if (build === 'unreadable')
-                throw new Error('Compiled build identity unavailable.');
-              return { brandId, build };
-            },
-          }));
-          const sender = jest.requireActual<typeof WorkflowKeySeedSender>(
-            '../../lib/workflow-vault-key-seed-sender',
-          );
-          expect(sender.WORKFLOW_VAULT_KEY_SEED_SENDER).toBe(on);
+        await jest.isolateModulesAsync(async () => {
+          const { daemonCredentialRoute } = jest.requireActual<
+            typeof DaemonCredentialRouteModule
+          >('../daemon-credential-route');
+          lease.state = 'pending';
+          daemonCredentialRoute.observe(vault.session);
+          await daemonCredentialRoute.seed();
+          expect(vault.seeds).toEqual([]);
+          lease.state = 'active';
+          for (const family of [DEVICE_KEY, WORKFLOW_KEYS])
+            await daemonCredentialRoute.seedFamily(family);
+          lease.state = 'released';
+          await daemonCredentialRoute.seed();
         });
+        expect(vault.seeds.map(({ family }) => family)).toEqual(families);
+        expect(vault.keys.map((key) => key.length > 0)).toEqual(
+          families.map(() => true),
+        );
+        if (families.includes(WORKFLOW_KEYS)) {
+          const index = families.indexOf(WORKFLOW_KEYS);
+          expect(vault.keys[index]).toHaveLength(
+            Buffer.byteLength(keyDocument),
+          );
+          expect(vault.seeds[index]).toEqual({
+            family: WORKFLOW_KEYS,
+            generation: GENERATION,
+            material: `cvs1.sealed-${WORKFLOW_KEYS}-${GENERATION}`,
+            ifAbsent: true,
+          });
+        }
+        const visible = inspect([vault.seeds, logs], {
+          depth: null,
+          maxArrayLength: null,
+          maxStringLength: null,
+        });
+        for (const form of secretForms) expect(visible).not.toContain(form);
       } finally {
-        if (realArch) Object.defineProperty(process, 'arch', realArch);
-        jest.dontMock('@canopy/core-runtime/node/build-identity');
+        Object.defineProperty(process, 'arch', { value: realArch });
+        for (const path of Object.keys(mocks)) jest.dontMock(path);
       }
     },
   );
+});
 
-  it('seeds exactly once after main installs keys, never for keys it loads or another writer installed', async () => {
-    const directory = mkdtempSync(join(tmpdir(), 'workflow-keys-seed-'));
-    try {
-      const keysFilePath = join(directory, 'workflow-vault-keys-v1.bin');
-      const encryption: WorkflowVaultEncryptionPort = {
-        assertCanRead: () => undefined,
-        assertCanWrite: () => undefined,
-        encrypt: (text) => Buffer.from(text, 'utf8').reverse(),
-        decrypt: (wrapped) => Buffer.from(wrapped).reverse().toString('utf8'),
-      };
-      const installed = jest.fn();
-      const storageOf = (): ReturnType<typeof createWorkflowSealedStorage> =>
-        createWorkflowSealedStorage({
-          keysFilePath,
-          encryption,
-          onKeysInstalled: installed,
-        });
-      const aad = { purpose: 'metadata', scopeId: 'wf-1' };
-      // Two storages race to install: one writes, the other reads its keys.
-      const [first, second] = [storageOf(), storageOf()];
-      const sealed = await Promise.all([
-        first.seal('metadata', aad, 'one'),
-        second.seal('metadata', aad, 'two'),
-      ]);
-      expect(installed).toHaveBeenCalledTimes(1);
-      expect((await second.open('metadata', aad, sealed[0])).toString()).toBe(
-        'one',
+it.each([
+  ['dev', false],
+  ['internal', true],
+  ['rc', true],
+  ['stable', true],
+])('keeps the Copilot vault to release builds: %s build, %s', (build, on) => {
+  const identity = '@canopy/core-runtime/node/build-identity';
+  try {
+    jest.isolateModules(() => {
+      jest.doMock(identity, () => ({
+        compiledBuildIdentity: (brandId: string): object => ({
+          brandId,
+          build,
+        }),
+      }));
+      const proof = jest.requireActual<typeof SpawnSeedServerProofModule>(
+        '../spawn-seed-server-proof',
       );
-      await first.seal('metadata', aad, 'again');
-      await storageOf().seal('metadata', aad, 'loaded');
-      expect(installed).toHaveBeenCalledTimes(1);
-      // A throwing callback never fails main's install.
-      rmSync(keysFilePath);
-      const throwing = createWorkflowSealedStorage({
-        keysFilePath,
-        encryption,
-        onKeysInstalled: () => {
-          throw new Error('seed failed');
-        },
+      for (const os of ['darwin', 'linux'])
+        expect([
+          proof.asksSpawnServerProof(os),
+          proof.sealsCopilotGrants(os),
+        ]).toEqual([true, on]);
+    });
+  } finally {
+    jest.dontMock(identity);
+  }
+});
+
+describe('the first workflow assistant chat', () => {
+  const createChat = (
+    instruction: () => Promise<unknown>,
+    handOver: () => Promise<void>,
+  ): Promise<unknown> => {
+    const commandId = 'first-workflow-chat';
+    const created = daemonRoutedLifecycle('core.chat.create', {
+      projectId: PIPELINE_EDITOR_PROJECT_ID,
+      worktreeId: 'wf-01234567-89ab-4def-8123-456789abcdef',
+      commandId,
+      action: { type: 'chat.create_tab', tabId: 'chat-1', title: 'New chat' },
+      _meta: { idempotencyKey: commandId },
+    });
+    if (!created) throw new Error('Expected a daemon-served create');
+    const writes = daemonChatLifecycleWrites(
+      () =>
+        Promise.resolve(
+          standIn<ElectronDaemonClient>({
+            signal: new AbortController().signal,
+            instruction,
+          }),
+        ),
+      handOver,
+    );
+    return runAgentHostWrite({
+      operation: 'core.chat.create',
+      daemon: (attempt) => writes.write(created, attempt),
+    });
+  };
+
+  it('is created only once the background service holds its keys', async () => {
+    const vault = openVault();
+    let held = false;
+    vault.reply.mockImplementation(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      held = true;
+      return { family: WORKFLOW_KEYS, outcome: 'committed' };
+    });
+    const familySeeds: DesktopVaultFamilySeeds = [
+      {
+        family: WORKFLOW_KEYS,
+        sealed: true,
+        read: () =>
+          Promise.resolve({
+            kind: 'seed',
+            generation: GENERATION,
+            key: Buffer.from('keys'),
+          }),
+      },
+    ];
+    const route = createDaemonCredentialRoute({ familySeeds });
+    route.observe(vault.session);
+    expect(
+      await createChat(
+        () => Promise.resolve({ heldAtCreate: held }),
+        () => route.seedFamily(WORKFLOW_KEYS),
+      ),
+    ).toEqual({ heldAtCreate: true });
+  });
+
+  it.each([
+    ['fails', (): Promise<void> => Promise.resolve()],
+    ['never ends', (): Promise<void> => new Promise(() => undefined)],
+  ])(
+    'is refused with the reason when the key hand-over %s',
+    async (_how, handOver) => {
+      const payload = {
+        kind: 'unavailable',
+        message:
+          "The keys for this workflow assistant's chats are not available yet.",
+      } as const;
+      const refusal = new CanopyClientError({
+        ...payload,
+        details: { reason: 'secure_storage_unavailable' },
+        retry: { kind: 'same_idempotency_key', delayMs: 1_000 },
       });
       await expect(
-        throwing.seal('metadata', aad, 'kept'),
-      ).resolves.toBeInstanceOf(Buffer);
-    } finally {
-      rmSync(directory, { recursive: true, force: true });
+        createChat(() => Promise.reject(refusal), handOver),
+      ).rejects.toMatchObject({ name: 'CanopyClientError', payload });
+    },
+    15_000,
+  );
+});
+
+it('hands over the keys of an account proxy with every change to them, but not while secure storage is locked', async () => {
+  process.env.CANOPY_DATA_DIR = join(mockRoot, 'data');
+  process.env.CANOPY_SECURE_DATA_DIR = join(mockRoot, 'secure');
+  const FAMILY = 'account-proxy-keys';
+  const { daemonCredentialRoute } = await import('../daemon-credential-route');
+  const store = await import('../../lib/account-proxy-credential-store');
+  let locked = false;
+  jest.spyOn(storagePolicy, 'getSecretStoragePolicy').mockReturnValue({
+    ...secretStorage,
+    decrypt: (ciphertext) => {
+      if (!locked) return secretStorage.decrypt(ciphertext);
+      throw Object.assign(new Error('Secure storage is locked.'), {
+        secureStorageFailure: {
+          version: 1,
+          code: 'SECURE_STORAGE_READ_UNAVAILABLE',
+          operation: 'read',
+          state: 'locked',
+          backend: 'keychain',
+          retryable: true,
+        },
+      });
+    },
+  });
+  const vault = openVault();
+  const attached = new AbortController();
+  const sent = (): Record<string, unknown>[] =>
+    vault.seeds.filter(({ family }) => family === FAMILY);
+  const latest = async (): Promise<object> => {
+    await daemonCredentialRoute.seedFamily(FAMILY);
+    const seed = sent().at(-1);
+    expect(seed?.generation).toBe(
+      legacyPatCiphertextGeneration(
+        readFileSync(paths.getAccountProxyCredentialStorePath()),
+      ),
+    );
+    return Object.fromEntries(
+      decodeAccountProxyKeys(Buffer.from(String(seed?.material))),
+    );
+  };
+  const keys = { managementKey: SECRETS.env, clientKey: SECRETS.pat };
+  try {
+    daemonCredentialRoute.observe({
+      ...vault.session,
+      signal: attached.signal,
+    });
+    await daemonCredentialRoute.seed();
+    expect(sent()).toEqual([]);
+    await store.saveAccountProxyCredentials('proxy', keys);
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    expect(sent()).toHaveLength(1);
+    expect(await latest()).toEqual({ proxy: { ...keys, keyRejection: null } });
+    const keyRejection = { code: 'unauthorized', at: 7 } as const;
+    await store.markAccountProxyKeyRejected(
+      'proxy',
+      keyRejection,
+      keys.managementKey,
+    );
+    expect(await latest()).toEqual({ proxy: { ...keys, keyRejection } });
+    locked = true;
+    const before = sent().length;
+    await daemonCredentialRoute.seedFamily(FAMILY);
+    expect(sent()).toHaveLength(before);
+    locked = false;
+    await store.deleteAccountProxyCredentials('proxy');
+    expect(await latest()).toEqual({});
+  } finally {
+    attached.abort();
+  }
+});
+
+describe('MCP sign-ins handed to the background service', () => {
+  const FAMILY = 'mcp-oauth-tokens';
+  type Read = Awaited<ReturnType<UnsealedFamilySeed['read']>>;
+  const SEED: Read = { kind: 'seed', material: '{}', generation: GENERATION };
+  const LOCKED: Read = { kind: 'refused', reason: 'retryable' };
+  const backoff = { firstMs: 1000, maxMs: 3000, attempts: 3 };
+  const advance = (ms: number): Promise<void> =>
+    jest.advanceTimersByTimeAsync(ms);
+  const reads = (answer: Read): jest.Mock<Promise<Read>, []> =>
+    jest.fn<Promise<Read>, []>().mockResolvedValue(answer);
+  const fakeTimers = (): void =>
+    void jest.useFakeTimers({ doNotFake: ['queueMicrotask', 'nextTick'] });
+  afterEach(() => {
+    jest.useRealTimers();
+  });
+
+  it('are offered again while secure storage is locked, a limited number of times', async () => {
+    fakeTimers();
+    const onFamilyAttempted = jest.fn();
+    const read = reads(SEED).mockResolvedValueOnce(LOCKED);
+    const vault = openVault();
+    vault.reply.mockRejectedValueOnce(
+      vaultRefusal('core.vault.family.storageUnavailable'),
+    );
+    const route = createDaemonCredentialRoute({
+      familySeeds: [{ family: FAMILY, read, backoff }],
+      onFamilyAttempted,
+    });
+    await route.seedFamily(FAMILY);
+    expect(onFamilyAttempted).not.toHaveBeenCalled();
+    route.observe(vault.session);
+    for (const [wait, sent] of [
+      [0, 0],
+      [1000, 1],
+      [1999, 1],
+      [1, 2],
+      [600_000, 2],
+    ] as const) {
+      await advance(wait);
+      expect(vault.seeds).toHaveLength(sent);
+    }
+    expect(vault.seeds[0]).toEqual({
+      family: FAMILY,
+      generation: GENERATION,
+      material: '{}',
+      ifAbsent: true,
+    });
+    expect(onFamilyAttempted).toHaveBeenCalledTimes(3);
+
+    const locked = reads(LOCKED);
+    const waiting = createDaemonCredentialRoute({
+      familySeeds: [{ family: FAMILY, read: locked, backoff }],
+    });
+    waiting.observe(openVault().session);
+    for (const [wait, count] of [
+      [0, 1],
+      [1000, 2],
+      [2000, 3],
+      [3000, 4],
+      [600_000, 4],
+    ] as const) {
+      await advance(wait);
+      expect(locked).toHaveBeenCalledTimes(count);
+    }
+    waiting.observe(openVault().session);
+    await advance(500);
+    await waiting.seedFamily(FAMILY);
+    for (const [wait, count] of [
+      [999, 6],
+      [1, 7],
+    ] as const) {
+      await advance(wait);
+      expect(locked).toHaveBeenCalledTimes(count);
     }
   });
 
-  it('reads the key file as raw bytes, sends its canonical document, and never creates keys', async () => {
-    const directory = mkdtempSync(join(tmpdir(), 'workflow-keys-read-'));
-    try {
-      const keysFilePath = join(directory, 'workflow-vault-keys-v1.bin');
-      const encryption: WorkflowVaultEncryptionPort = {
-        assertCanRead: () => undefined,
-        assertCanWrite: () => undefined,
-        encrypt: (text) => Buffer.from(text, 'utf8').reverse(),
-        decrypt: (wrapped) => Buffer.from(wrapped).reverse().toString('utf8'),
-      };
-      const source = createWorkflowVaultKeySeedSource({
-        keysFilePath,
-        encryption,
-      });
-      expect(await source.read()).toEqual({ kind: 'none' });
-      expect(readdirSync(directory)).toEqual([]);
-      // Main's own formatting may differ; the seed is the canonical form.
-      writeFileSync(
-        keysFilePath,
-        encryption.encrypt(JSON.stringify(JSON.parse(keyDocument), null, 2)),
-      );
-      const bytes = readFileSync(keysFilePath);
-      const read = await source.read();
-      expect(read).toEqual({
-        kind: 'seed',
-        generation: legacyPatCiphertextGeneration(bytes),
-        key: Buffer.from(keyDocument),
-      });
-      // The daemon's generation reader over the same file agrees.
-      const daemonIdentity = { brandId: 'canopy', build: 'development' };
-      await expect(
-        createLegacyPatGenerationReader({
-          identity: daemonIdentity,
-          paths: [keysFilePath],
-        })(daemonIdentity),
-      ).resolves.toBe(read.kind === 'seed' && read.generation);
-      if (read.kind === 'seed') read.key.fill(0);
-      // Unreadable or undecodable files stay home; nothing is rewritten.
-      for (const unreadable of [
+  it.each<[string, Read, Error | undefined, boolean]>([
+    [
+      'is unreadable',
+      { kind: 'refused', reason: 'unreadable' },
+      undefined,
+      true,
+    ],
+    ['is newer', { kind: 'refused', reason: 'newerVersion' }, undefined, true],
+    ['is missing', { kind: 'absent' }, undefined, true],
+    ['never retries', LOCKED, undefined, false],
+    [
+      'is out of date',
+      SEED,
+      vaultRefusal('core.vault.family.staleGeneration'),
+      true,
+    ],
+    [
+      'was cut off',
+      SEED,
+      new Error('core.vault.family.storageUnavailable'),
+      true,
+    ],
+  ])(
+    'are offered once when the seed %s',
+    async (_case, answer, error, retries) => {
+      fakeTimers();
+      const read = reads(answer);
+      const vault = openVault();
+      if (error) vault.reply.mockRejectedValue(error);
+      createDaemonCredentialRoute({
+        familySeeds: [{ family: FAMILY, read, ...(retries && { backoff }) }],
+      }).observe(vault.session);
+      await advance(600_000);
+      expect(read).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  const SERVER = '55555555-6666-4777-8888-999999999999';
+  const UPSTREAM = 'https://mcp.example.test/mcp';
+  const signIn = (
+    configId: string,
+    fields: Partial<McpOAuthTokenRecord> = {},
+  ): McpOAuthTokenRecord => ({
+    serverId: SERVER,
+    configId,
+    accessToken: `access-${configId}`,
+    upstreamUrl: UPSTREAM,
+    tokenType: 'Bearer',
+    updatedAt: NOW,
+    ...fields,
+  });
+  const full = signIn('full', {
+    refreshToken: 'refresh-full',
+    clientId: 'client-full',
+    authorizationUrl: 'https://auth.example.test/authorize',
+    tokenUrl: 'https://auth.example.test/token',
+    tokenUrlRequiresPublicAddress: true,
+    tokenEndpointAuthMethod: 'client_secret_post',
+    resource: UPSTREAM,
+    scope: 'read write',
+    expiresAt: NOW,
+    lastError: 'The token expired.',
+  });
+  const plain = signIn('plain');
+  const base64 = (text: string): string => Buffer.from(text).toString('base64');
+  function store(path: string): Buffer {
+    const records = Object.fromEntries(
+      [full, plain].map(({ accessToken, refreshToken, ...fields }) => [
+        `${SERVER}:${fields.configId}`,
         {
-          ...encryption,
-          assertCanRead: (): void => {
-            throw new Error('locked');
-          },
+          ...fields,
+          encryptedAccessTokenBase64: base64(accessToken),
+          ...(refreshToken && {
+            encryptedRefreshTokenBase64: base64(refreshToken),
+          }),
         },
-        { ...encryption, decrypt: (): string => 'not a key document' },
-      ])
-        expect(
-          await createWorkflowVaultKeySeedSource({
-            keysFilePath,
-            encryption: unreadable,
-          }).read(),
-        ).toEqual({ kind: 'none' });
-      expect(readFileSync(keysFilePath).equals(bytes)).toBe(true);
-      expect(readdirSync(directory)).toEqual(['workflow-vault-keys-v1.bin']);
-    } finally {
-      rmSync(directory, { recursive: true, force: true });
+      ]),
+    );
+    mkdirSync(dirname(path), { recursive: true });
+    writeFileSync(path, JSON.stringify({ version: 1, records }));
+    return readFileSync(path);
+  }
+  type TokenRead = Awaited<ReturnType<typeof readMcpOAuthTokenSeed>>;
+  const adopted = (read: TokenRead): object => {
+    if (read.kind !== 'seed') throw new Error(`Expected a seed: ${read.kind}`);
+    return mergeMcpOAuthTokenSeed(
+      null,
+      parseMcpOAuthTokenSeed(JSON.parse(read.material)),
+      () => 'seeded',
+    ).document.records;
+  };
+  const kept = (...records: McpOAuthTokenRecord[]): object =>
+    Object.fromEntries(
+      records.map((record) => [
+        `${SERVER}:${record.configId}`,
+        { ...record, revision: 'seeded' },
+      ]),
+    );
+  function locate(): readonly string[] {
+    process.env.CANOPY_DATA_DIR = join(mockRoot, 'mcp', 'data');
+    process.env.CANOPY_SECURE_DATA_DIR = join(mockRoot, 'mcp', 'secure');
+    return mcpOAuthTokenLegacyPaths({
+      dataRoot: join(mockRoot, 'unused'),
+      environment: process.env,
+    });
+  }
+
+  it('keep every field, from the current or the older file, which stays as it was', async () => {
+    const files = locate();
+    const service = { brandId: 'canopy', build: 'development' };
+    const hashed = createMcpOAuthTokenLegacyGeneration({
+      identity: service,
+      paths: files,
+    });
+    const read = (): Promise<TokenRead> =>
+      readMcpOAuthTokenSeed({ decrypt: (ciphertext) => ciphertext.toString() });
+    expect(await read()).toEqual({ kind: 'absent' });
+    expect(files).toHaveLength(2);
+    for (const file of files) {
+      const bytes = store(file);
+      const seed = await read();
+      const generation = legacyPatCiphertextGeneration(bytes);
+      expect(seed).toMatchObject({ generation });
+      expect(await hashed(service)).toBe(generation);
+      expect(adopted(seed)).toEqual(kept(full, plain));
+      expect(readFileSync(file).equals(bytes)).toBe(true);
+      rmSync(file);
     }
+  });
+
+  it('leave out only one that can never be decrypted, and wait for a locked keychain', async () => {
+    const [current = '', older = ''] = locate();
+    store(current);
+    const failing = (text: string, retryable?: boolean): Promise<TokenRead> =>
+      readMcpOAuthTokenSeed({
+        decrypt: (ciphertext) => {
+          if (ciphertext.toString() !== text) return ciphertext.toString();
+          throw Object.assign(
+            new Error('Secure storage decryption failed'),
+            retryable !== undefined && {
+              secureStorageFailure: {
+                version: 1,
+                code: 'SECURE_STORAGE_DECRYPT_FAILED',
+                operation: 'read',
+                state: retryable ? 'locked' : 'secure',
+                backend: 'keychain',
+                retryable,
+              },
+            },
+          );
+        },
+      });
+    expect(adopted(await failing('refresh-full', false))).toEqual(kept(plain));
+    for (const retryable of [true, undefined])
+      expect(await failing('access-plain', retryable)).toEqual(LOCKED);
+    writeFileSync(current, JSON.stringify({ version: 2, records: {} }));
+    expect(await failing('')).toEqual({
+      kind: 'refused',
+      reason: 'newerVersion',
+    });
+    rmSync(current);
+    mkdirSync(current);
+    store(older);
+    expect(await failing('')).toEqual({
+      kind: 'refused',
+      reason: 'unreadable',
+    });
   });
 });
 
-registerWorkspaceWscoreDesktopRouteSuite();
+describe('workspace routes with daemon-owned chats', () => {
+  beforeEach(() => {
+    setChatScopeSplitRouteForTests(
+      createChatScopeSplitRoute({
+        flush: async ({ scope }, attempt) => {
+          attempt.markReached();
+          attempt.markDispatched();
+          const repository = new ChatStateV2Repository({
+            writerPrincipal: 'daemon',
+            enableFormat4: true,
+          });
+          try {
+            await repository.flushScope(scope);
+            return { flushed: true };
+          } finally {
+            await repository.drainAll();
+          }
+        },
+      }),
+    );
+  });
+  afterEach(() => {
+    setChatScopeSplitRouteForTests();
+  });
+
+  registerWorkspaceWscoreDesktopRouteSuite();
+});

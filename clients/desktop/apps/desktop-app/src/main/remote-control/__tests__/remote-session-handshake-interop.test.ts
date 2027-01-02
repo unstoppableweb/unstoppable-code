@@ -7,6 +7,23 @@ import {
   sign,
   verify,
 } from 'node:crypto';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { z } from 'zod';
+import { CanopyClientError } from '@canopy/core-client';
+import {
+  CanopyOperationError,
+  createCanopyDispatcher,
+} from '@canopy/core-runtime';
+import * as appErrorRecording from '@canopy/desktop-instrumentation/node';
+import { readIpcOperationFailure } from '@canopy/desktop-shared/ipc/operation-failure';
+import {
+  AppErrorSchema,
+  classifyError,
+  type AppError,
+} from '@canopy/protocol/app-errors';
+import { projectDeletionRefusalMessage } from '@canopy/protocol/app-errors/ipc-rejection';
+import { WORKER_FILESYSTEM_QUERY_DEFINITIONS } from '@canopy/protocol/canopy-core';
 import {
   DEVICE_RELAY_FEATURE_DEVICE_KIND,
   DEVICE_RELAY_SUBPROTOCOL,
@@ -19,28 +36,26 @@ import {
   PAIRED_SESSION_REFRESH_RESOURCE,
   REMOTE_METHODS,
   REMOTE_PROTOCOL_VERSION,
-  RemoteTransportDisconnectedError,
+  WEB_CONTROLLER_MIN_PROTOCOL_VERSION,
   hostedDelegationSigningBytes,
-  type BrowserRemoteIpcTransport,
   type HelloResult,
   type HostedDelegation,
 } from '@canopy/protocol/remote-control';
+import { decodeEnvelope, encodeEnvelope } from '../transport/envelope';
+import { REMOTE_IPC_CHANNELS } from '@canopy/protocol/remote-control/channels';
 import {
   HANDSHAKE_PROTOCOL,
-  HandshakeError,
   HandshakeInitiator,
   HandshakeResponder,
   HostUnsupportedError,
+  MAX_PENDING_RPC_REQUESTS,
   RelayClient,
   RelayUnsupportedError,
   RemoteControllerConnection,
-  RemoteSessionError,
   RemoteSessionManager,
   RpcClosedError,
-  MAX_PENDING_RPC_REQUESTS,
   RpcPeer,
   computePairProof,
-  decodeBase64Url,
   encodeBase64Url,
   exportDeviceIdentityPkcs8,
   generateDeviceIdentity,
@@ -54,306 +69,267 @@ import {
   webControllerProfile,
   type ControllerProfile,
   type DeviceIdentity,
-  type HandshakeResult,
   type IncomingSessionAuthorization,
   type RelaySocket,
   type RelaySocketHandlers,
-  type SchedulerPort,
   type SecureSession,
 } from '@canopy/remote-session';
+import * as preloadAppErrors from '../../../preload/ipc-app-errors';
+import * as rendererAppErrors from '../../../renderer/src/lib/ipc-app-error';
+import { normalizeDaemonFilesError } from '../../canopy-runtime/daemon-files-route';
+import * as appErrorPolicy from '../../ipc/app-error-policy';
+import { toIpcRejection } from '../../ipc/app-error-rejection';
+import { rethrowLegacyFileReadError } from '../../ipc/file-preview';
+import {
+  rethrowLegacyFileIndexError,
+  rethrowLegacyFileTreeError,
+} from '../../ipc/file-tree';
+import { WorkspaceDeletionRefusedError } from '../../lib/workspace-deletion-refusal';
+import { WorktreeArchiveRefusedError } from '../../lib/worktree-archive-refusal';
 import {
   exportDeviceKeyPair,
   generateDeviceKeyPair,
   importDeviceKeyPair,
   type DeviceKeyPair,
 } from '../crypto/device-key';
+import type * as BridgeWindowModule from '../host/bridge-window';
+import type * as HostSessionModule from '../host/host-session';
+import type * as CoreAccessModule from '../host/remote-core-access';
+import type * as UploadsModule from '../host/uploads';
+import {
+  RpcPeer as DesktopRpcPeer,
+  RpcPublicError,
+} from '../transport/rpc-peer';
+import type * as RpcPeerModule from '../transport/rpc-peer';
 import {
   RemoteSessionManager as DesktopSessionManager,
   type SecureSession as DesktopSecureSession,
   type SessionGrant,
 } from '../transport/session-manager';
+import { ipcResultCorpus } from './helpers/ipc-result-corpus';
+import {
+  ManualScheduler,
+  MemoryRelayHub,
+  flush,
+  type FrameEvent,
+  type MemoryRelayEndpoint,
+} from './helpers/remote-session-harness';
 
-/** A desktop controller's grant, as the host gives a legacy pin. */
 const DESKTOP_GRANT: SessionGrant = {
   kind: 'desktop',
   kindAuthenticated: false,
   rootDeviceId: null,
   expiresAt: null,
 };
-import {
-  RpcPeer as DesktopRpcPeer,
-  RpcPublicError,
-} from '../transport/rpc-peer';
-import { toIpcRejection } from '../../ipc/app-error-rejection';
-import {
-  rethrowLegacyFileIndexError,
-  rethrowLegacyFileTreeError,
-} from '../../ipc/file-tree';
-import { rethrowLegacyFileReadError } from '../../ipc/file-preview';
-import { carriedDaemonError } from '../../canopy-runtime/daemon-error-carrier';
-import { normalizeDaemonFilesError } from '../../canopy-runtime/daemon-files-route';
-import { readIpcOperationFailure } from '@canopy/desktop-shared/ipc/operation-failure';
-import type * as BridgeWindowModule from '../host/bridge-window';
-import * as appErrorRecording from '@canopy/desktop-instrumentation/node';
-import { AppErrorSchema, classifyError } from '@canopy/protocol/app-errors';
-import { ipcResultCorpus } from './helpers/ipc-result-corpus';
-import { CanopyClientError } from '@canopy/core-client';
-import { CanopyOperationError } from '@canopy/core-runtime';
-import type { AppError } from '@canopy/protocol/app-errors';
-import * as preloadAppErrors from '../../../preload/ipc-app-errors';
-import * as rendererAppErrors from '../../../renderer/src/lib/ipc-app-error';
-import type * as RpcPeerModule from '../transport/rpc-peer';
-import type * as HostSessionModule from '../host/host-session';
-import type * as UploadsModule from '../host/uploads';
-import type * as CoreAccessModule from '../host/remote-core-access';
-import type { HostBridge } from '../host/bridge-window';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
-import { z } from 'zod';
-import { createCanopyDispatcher } from '@canopy/core-runtime';
-import { WORKER_FILESYSTEM_QUERY_DEFINITIONS } from '@canopy/protocol/canopy-core';
-import { REMOTE_IPC_CHANNELS } from '@canopy/protocol/remote-control/channels';
-import {
-  ManualScheduler,
-  MemoryRelayHub,
-  flush,
-  type MemoryRelayEndpoint,
-} from './helpers/remote-session-harness';
-
-/**
- * Handshake, session and controller interop between the portable stack and
- * the desktop's Node implementation, in both directions, over an in-memory
- * relay; plus fixed identity/proof vectors and the lifecycle limits.
- */
-
-const FIXED_PKCS8 =
-  '302e020100300506032b6570042204200102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20';
+const FIXED_PKCS8 = Buffer.from(
+  '302e020100300506032b6570042204200102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20',
+  'hex',
+);
 const FIXED_PUBLIC_KEY = 'ebVWLo_mVPlAeLES6KmLp5AfhTrmlb7X4OORC60ElmQ';
 const FIXED_DEVICE_ID = 'ZbYGc9btiEvwHCwiLYKtoA';
+const NEW_REFERENCE = /^ERR-[0-9A-HJKMNP-TV-Z]{8}$/;
+const NO_CONNECTIONS = { sessions: 0, initiators: 0, responders: 0 };
 
-function lengthPrefixed(bytes: Uint8Array): Buffer {
-  const length = Buffer.alloc(4);
-  length.writeUInt32BE(bytes.byteLength, 0);
-  return Buffer.concat([length, bytes]);
-}
+const cleanups: Array<() => unknown> = [];
+afterEach(async () => {
+  jest.restoreAllMocks();
+  for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
+  Reflect.deleteProperty(globalThis, 'window');
+});
 
-/** Independent transcript oracle written from the protocol description. */
-function oracleTranscript(fields: {
-  purpose: string;
-  sessionId: Uint8Array;
-  initiatorKey: string;
-  responderKey: string;
-  commitment: string;
-  initiatorEphemeral: string;
-  initiatorNonce: string;
-  responderEphemeral: string;
-  responderNonce: string;
-}): Buffer {
-  const hash = createHash('sha256');
-  for (const part of [
-    Buffer.from(HANDSHAKE_PROTOCOL),
-    Buffer.from(fields.purpose),
-    fields.sessionId,
-    Buffer.from(fields.initiatorKey, 'base64url'),
-    Buffer.from(fields.responderKey, 'base64url'),
-    Buffer.from(fields.commitment, 'base64url'),
-    Buffer.from(fields.initiatorEphemeral, 'base64url'),
-    Buffer.from(fields.initiatorNonce, 'base64url'),
-    Buffer.from(fields.responderEphemeral, 'base64url'),
-    Buffer.from(fields.responderNonce, 'base64url'),
-  ]) {
-    hash.update(lengthPrefixed(part));
-  }
-  return hash.digest();
-}
-
-function oracleCommitment(ephemeral: string, nonce: string): string {
-  return createHash('sha256')
-    .update('commit')
-    .update(Buffer.from(ephemeral, 'base64url'))
-    .update(Buffer.from(nonce, 'base64url'))
-    .digest('base64url');
-}
-
-function frameJson(event: { payload: Buffer }): Record<string, unknown> {
-  const value: unknown = JSON.parse(
-    event.payload.subarray(17).toString('utf8'),
-  );
-  if (typeof value !== 'object' || value === null)
-    throw new Error('Not a JSON object.');
-  return Object.fromEntries(Object.entries(value));
-}
-
-function stringField(record: Record<string, unknown>, key: string): string {
-  const value = record[key];
-  if (typeof value !== 'string') throw new Error(`Missing ${key}.`);
-  return value;
-}
-
-interface Pair {
-  hub: MemoryRelayHub;
-  desktopKey: DeviceKeyPair;
-  portableIdentity: DeviceIdentity;
-  desktopEndpoint: MemoryRelayEndpoint;
-  portableEndpoint: MemoryRelayEndpoint;
-  desktop: DesktopSessionManager;
-  portable: RemoteSessionManager;
-  desktopIncoming: DesktopSecureSession[];
-  portableIncoming: SecureSession[];
-  desktopAllows: { value: boolean };
-  portableAuthorizations: IncomingSessionAuthorization[];
-}
-
-async function createPair(
-  options: {
-    portableAuthorize?: (
-      request: IncomingSessionAuthorization,
-    ) => boolean | Promise<boolean>;
-    scheduler?: ManualScheduler;
-  } = {},
-): Promise<Pair> {
-  const hub = new MemoryRelayHub();
-  const desktopKey = generateDeviceKeyPair();
-  const portableIdentity = await generateDeviceIdentity();
-  const desktopEndpoint = hub.endpoint(desktopKey.deviceId);
-  const portableEndpoint = hub.endpoint(portableIdentity.deviceId);
-  const desktopIncoming: DesktopSecureSession[] = [];
-  const portableIncoming: SecureSession[] = [];
-  const desktopAllows = { value: true };
-  const portableAuthorizations: IncomingSessionAuthorization[] = [];
-  const desktop = new DesktopSessionManager({
-    transport: desktopEndpoint,
-    identity: (): DeviceKeyPair => desktopKey,
-    authorize: ({ purpose, initiatorKey }): SessionGrant | null =>
-      desktopAllows.value &&
-      (purpose === 'pair' || initiatorKey === portableIdentity.publicKey)
-        ? DESKTOP_GRANT
-        : null,
-    onIncomingSession: (session): void => {
-      desktopIncoming.push(session);
-    },
-  });
-  const portable = new RemoteSessionManager({
-    transport: portableEndpoint,
-    identity: (): DeviceIdentity => portableIdentity,
-    authorize: (request): boolean | Promise<boolean> => {
-      portableAuthorizations.push(request);
-      return options.portableAuthorize
-        ? options.portableAuthorize(request)
-        : request.initiatorKey === desktopKey.publicKey;
-    },
-    onIncomingSession: (session): void => {
-      portableIncoming.push(session);
-    },
-    ...(options.scheduler ? { scheduler: options.scheduler } : {}),
-  });
-  return {
-    hub,
-    desktopKey,
-    portableIdentity,
-    desktopEndpoint,
-    portableEndpoint,
-    desktop,
-    portable,
-    desktopIncoming,
-    portableIncoming,
-    desktopAllows,
-    portableAuthorizations,
-  };
-}
+const ignore = (): void => undefined;
+const caught = (call: Promise<unknown>): Promise<unknown> =>
+  call.catch((error: unknown) => error);
 
 async function waitFor<T>(
-  read: () => T | undefined,
+  read: () => T | undefined | false,
   label: string,
 ): Promise<T> {
-  // Crypto and compression finish on worker threads. Immediate turns can
-  // drain before those workers run on a busy CI host, so bound elapsed time.
   const deadline = Date.now() + 5_000;
   while (Date.now() < deadline) {
     const value = read();
-    if (value !== undefined) return value;
+    if (value !== undefined && value !== false) return value;
     await new Promise<void>((resolve) => setTimeout(resolve, 5));
   }
   throw new Error(`Timed out waiting for ${label}.`);
 }
 
-function expectSameHandshake(
-  portable: HandshakeResult,
-  desktop: DesktopSecureSession['handshake'],
-): void {
-  expect(portable.shortAuthenticationString).toMatch(/^\d{6}$/);
-  expect(portable.shortAuthenticationString).toBe(
-    desktop.shortAuthenticationString,
+type Hello = Record<string, string>;
+
+function frameJson(event: FrameEvent | undefined): Hello {
+  if (!event) throw new Error('No frame.');
+  return z
+    .looseObject({})
+    .transform((value) =>
+      Object.fromEntries(
+        Object.entries(value).map(([key, entry]) => [
+          key,
+          typeof entry === 'string' ? entry : JSON.stringify(entry),
+        ]),
+      ),
+    )
+    .parse(JSON.parse(event.payload.subarray(17).toString('utf8')));
+}
+
+function oracleTranscript(
+  purpose: string,
+  sessionId: Uint8Array,
+  hello1: { initiatorKey: string; commitment: string },
+  hello2: { responderKey: string; ephemeral: string; nonce: string },
+  hello3: { ephemeral: string; nonce: string },
+): Buffer {
+  const hash = createHash('sha256');
+  const keyed = [
+    hello1.initiatorKey,
+    hello2.responderKey,
+    hello1.commitment,
+    hello3.ephemeral,
+    hello3.nonce,
+    hello2.ephemeral,
+    hello2.nonce,
+  ].map((field) => Buffer.from(field, 'base64url'));
+  for (const part of [
+    Buffer.from(HANDSHAKE_PROTOCOL),
+    Buffer.from(purpose),
+    sessionId,
+    ...keyed,
+  ]) {
+    const length = Buffer.alloc(4);
+    length.writeUInt32BE(part.byteLength, 0);
+    hash.update(length).update(part);
+  }
+  return hash.digest();
+}
+
+const oracleCommitment = (ephemeral: string, nonce: string): string =>
+  createHash('sha256')
+    .update('commit')
+    .update(Buffer.from(ephemeral, 'base64url'))
+    .update(Buffer.from(nonce, 'base64url'))
+    .digest('base64url');
+
+const signedBy = (
+  publicKey: string,
+  message: Uint8Array,
+  signature: string,
+): boolean =>
+  verify(
+    null,
+    message,
+    createPublicKey({
+      key: { kty: 'OKP', crv: 'Ed25519', x: publicKey },
+      format: 'jwk',
+    }),
+    Buffer.from(signature, 'base64url'),
   );
-  expect(Buffer.from(portable.transcriptHash)).toEqual(desktop.transcriptHash);
-  expect(Buffer.from(portable.sendKey)).toEqual(desktop.receiveKey);
-  expect(Buffer.from(portable.receiveKey)).toEqual(desktop.sendKey);
-  expect(portable.purpose).toBe(desktop.purpose);
+
+interface Pair {
+  hub: MemoryRelayHub;
+  desktopKey: DeviceKeyPair;
+  webIdentity: DeviceIdentity;
+  desktopEndpoint: MemoryRelayEndpoint;
+  webEndpoint: MemoryRelayEndpoint;
+  desktop: DesktopSessionManager;
+  web: RemoteSessionManager;
+  desktopIncoming: DesktopSecureSession[];
+  webIncoming: SecureSession[];
+  desktopAllows: { value: boolean };
+  webAuthorizations: IncomingSessionAuthorization[];
 }
 
-function echoDesktopPeer(session: DesktopSecureSession): DesktopRpcPeer {
-  return new DesktopRpcPeer(session, {
-    onRequest: (_method, params): Promise<unknown> => Promise.resolve(params),
-    onEvent: (): void => undefined,
+async function createPair(scheduler?: ManualScheduler): Promise<Pair> {
+  const hub = new MemoryRelayHub();
+  const desktopKey = generateDeviceKeyPair();
+  const webIdentity = await generateDeviceIdentity();
+  const desktopEndpoint = hub.endpoint(desktopKey.deviceId);
+  const webEndpoint = hub.endpoint(webIdentity.deviceId);
+  const desktopIncoming: DesktopSecureSession[] = [];
+  const webIncoming: SecureSession[] = [];
+  const desktopAllows = { value: true };
+  const webAuthorizations: IncomingSessionAuthorization[] = [];
+  const desktop = new DesktopSessionManager({
+    transport: desktopEndpoint,
+    identity: (): DeviceKeyPair => desktopKey,
+    authorize: ({ purpose, initiatorKey }): SessionGrant | null =>
+      desktopAllows.value &&
+      (purpose === 'pair' || initiatorKey === webIdentity.publicKey)
+        ? DESKTOP_GRANT
+        : null,
+    onIncomingSession: (session): number => desktopIncoming.push(session),
   });
+  const web = new RemoteSessionManager({
+    transport: webEndpoint,
+    identity: (): DeviceIdentity => webIdentity,
+    authorize: (request): boolean => {
+      webAuthorizations.push(request);
+      return request.initiatorKey === desktopKey.publicKey;
+    },
+    onIncomingSession: (session): number => webIncoming.push(session),
+    ...(scheduler ? { scheduler } : {}),
+  });
+  cleanups.push(
+    () => desktop.dispose(),
+    () => web.dispose(),
+  );
+  return {
+    hub,
+    desktopKey,
+    webIdentity,
+    desktopEndpoint,
+    webEndpoint,
+    desktop,
+    web,
+    desktopIncoming,
+    webIncoming,
+    desktopAllows,
+    webAuthorizations,
+  };
 }
 
-describe('identity, delegation and proof vectors', () => {
-  it('imports desktop PKCS#8 keys non-extractably and derives the same device ID', async () => {
-    const identity = await importDeviceIdentityPkcs8(
-      Buffer.from(FIXED_PKCS8, 'hex'),
-    );
-    expect(identity.publicKey).toBe(FIXED_PUBLIC_KEY);
-    expect(identity.deviceId).toBe(FIXED_DEVICE_ID);
+describe('device identities, pairing proofs and hosted delegations', () => {
+  it('reads the same identity on the web and desktop, and keeps an imported key non-exportable', async () => {
+    const identity = await importDeviceIdentityPkcs8(FIXED_PKCS8);
+    const desktop = importDeviceKeyPair(FIXED_PKCS8);
+    const { kty, crv, x, d } = createPrivateKey({
+      key: FIXED_PKCS8,
+      format: 'der',
+      type: 'pkcs8',
+    }).export({ format: 'jwk' });
+    const fromJwk = await importDeviceIdentityJwk({ kty, crv, x, d });
+    for (const { publicKey, deviceId } of [identity, desktop, fromJwk])
+      expect([publicKey, deviceId]).toEqual([
+        FIXED_PUBLIC_KEY,
+        FIXED_DEVICE_ID,
+      ]);
     expect(identity.privateKey.extractable).toBe(false);
     await expect(exportDeviceIdentityPkcs8(identity)).rejects.toThrow(
       'cannot be exported',
     );
-    const desktop = importDeviceKeyPair(Buffer.from(FIXED_PKCS8, 'hex'));
-    expect([desktop.publicKey, desktop.deviceId]).toEqual([
-      FIXED_PUBLIC_KEY,
-      FIXED_DEVICE_ID,
-    ]);
-    // Ed25519 is deterministic: identical signatures, verifiable by Node.
+    expect(Buffer.from(exportDeviceKeyPair(desktop))).toEqual(FIXED_PKCS8);
     const message = Buffer.from('responderx');
-    const signature = await signWithIdentity(identity, message);
-    expect(Buffer.from(signature)).toEqual(
+    expect(Buffer.from(await signWithIdentity(identity, message))).toEqual(
       sign(null, message, desktop.privateKey),
     );
-    const jwk = createPrivateKey({
-      key: Buffer.from(FIXED_PKCS8, 'hex'),
-      format: 'der',
-      type: 'pkcs8',
-    }).export({ format: 'jwk' });
-    const fromJwk = await importDeviceIdentityJwk({
-      kty: jwk.kty,
-      crv: jwk.crv,
-      x: jwk.x,
-      d: jwk.d,
-    });
-    expect(fromJwk.deviceId).toBe(FIXED_DEVICE_ID);
     const extractable = await generateDeviceIdentity({ extractable: true });
-    const exported = await exportDeviceIdentityPkcs8(extractable);
-    const roundTrip = importDeviceKeyPair(Buffer.from(exported));
-    expect([roundTrip.publicKey, roundTrip.deviceId]).toEqual([
-      extractable.publicKey,
-      extractable.deviceId,
-    ]);
+    expect(
+      importDeviceKeyPair(
+        Buffer.from(await exportDeviceIdentityPkcs8(extractable)),
+      ),
+    ).toMatchObject({
+      publicKey: extractable.publicKey,
+      deviceId: extractable.deviceId,
+    });
     await expect(
       importDeviceIdentityJwk({
-        ...jwk,
-        kty: 'OKP',
-        crv: 'Ed25519',
-        x: FIXED_PUBLIC_KEY,
+        kty,
+        crv,
+        x,
         d: encodeBase64Url(new Uint8Array(32)),
       }),
     ).rejects.toThrow('does not match');
-    expect(Buffer.from(exportDeviceKeyPair(desktop)).toString('hex')).toBe(
-      FIXED_PKCS8,
-    );
   });
 
-  it('computes the transcript-bound pairing proof', async () => {
+  it('computes the fixed pairing proof and refuses a short secret', async () => {
     const secret = Buffer.from(
       Array.from({ length: 32 }, (_, index) => 0xa0 + (index % 16)),
     );
@@ -368,903 +344,782 @@ describe('identity, delegation and proof vectors', () => {
     ).rejects.toThrow('32 bytes');
   });
 
-  it('signs and verifies hosted delegations over the protocol signing bytes', async () => {
+  it('accepts a hosted delegation only for its session key, time and trusted root', async () => {
     const root = await generateDeviceIdentity();
     const session = await generateDeviceIdentity();
     const now = 1_762_560_000_000;
+    const expiresAt = now + 60_000;
     const delegation = await signHostedDelegation(
       root,
       session.publicKey,
-      now + 60_000,
+      expiresAt,
     );
-    const rootKey = createPublicKey({
-      key: { kty: 'OKP', crv: 'Ed25519', x: root.publicKey },
-      format: 'jwk',
-    });
     expect(
-      verify(
-        null,
-        hostedDelegationSigningBytes(session.publicKey, now + 60_000),
-        rootKey,
-        Buffer.from(delegation.signature, 'base64url'),
+      signedBy(
+        root.publicKey,
+        hostedDelegationSigningBytes(session.publicKey, expiresAt),
+        delegation.signature,
       ),
     ).toBe(true);
-    const trusted = (key: string): boolean => key === root.publicKey;
-    const check = (
-      value: unknown,
-      at = now,
-      initiatorKey = session.publicKey,
-    ): ReturnType<typeof verifyHostedDelegation> =>
-      verifyHostedDelegation(value, {
-        initiatorKey,
-        now: at,
-        isTrustedRoot: trusted,
-      });
-    expect(await check(delegation)).toEqual({
-      ok: true,
-      rootPublicKey: root.publicKey,
-      expiresAt: now + 60_000,
-    });
-    expect(await check(delegation, now + 60_000)).toEqual({
-      ok: false,
-      reason: 'expired',
-    });
-    expect(await check(delegation, now, root.publicKey)).toEqual({
-      ok: false,
-      reason: 'session_key_mismatch',
-    });
     const far = await signHostedDelegation(
       root,
       session.publicKey,
       now + HOSTED_DELEGATION_MAX_MS + 1,
     );
-    expect(await check(far)).toEqual({ ok: false, reason: 'expiry_too_far' });
-    expect(
-      await verifyHostedDelegation(delegation, {
-        initiatorKey: session.publicKey,
-        now,
-        isTrustedRoot: () => false,
-      }),
-    ).toEqual({ ok: false, reason: 'root_not_trusted' });
-    const forged = { ...delegation, expiresAt: now + 61_000 };
-    expect(await check(forged)).toEqual({ ok: false, reason: 'bad_signature' });
-    expect(await check({ ...delegation, signature: 'short' })).toEqual({
-      ok: false,
-      reason: 'malformed',
+    const valid = {
+      initiatorKey: session.publicKey,
+      now,
+      isTrustedRoot: (key: string): boolean => key === root.publicKey,
+    };
+    expect(await verifyHostedDelegation(delegation, valid)).toEqual({
+      ok: true,
+      rootPublicKey: root.publicKey,
+      expiresAt,
     });
+    for (const [reason, value, change] of [
+      ['expired', delegation, { now: expiresAt }],
+      ['session_key_mismatch', delegation, { initiatorKey: root.publicKey }],
+      ['expiry_too_far', far, {}],
+      ['root_not_trusted', delegation, { isTrustedRoot: (): boolean => false }],
+      ['bad_signature', { ...delegation, expiresAt: expiresAt + 1 }, {}],
+      ['malformed', { ...delegation, signature: 'short' }, {}],
+    ] as const)
+      expect(
+        await verifyHostedDelegation(value, { ...valid, ...change }),
+      ).toEqual({ ok: false, reason });
   });
 });
 
-describe('handshake interop with the desktop', () => {
-  it('portable initiator ↔ desktop responder: same SAS, transcript and keys; RPC both ways', async () => {
-    const pair = await createPair();
-    const session = await pair.portable.connect({
-      peerDeviceId: pair.desktopKey.deviceId,
-      purpose: 'control',
-      pinnedPeerPublicKey: pair.desktopKey.publicKey,
-    });
-    const desktopSession = await waitFor(
-      () => pair.desktopIncoming[0],
-      'desktop session',
-    );
-    expectSameHandshake(session.handshake, desktopSession.handshake);
-    expect(session.peerDeviceId).toBe(pair.desktopKey.deviceId);
-    expect(desktopSession.handshake.peerPublicKey).toBe(
-      pair.portableIdentity.publicKey,
-    );
-    // The transcript matches an independent oracle over the observed hellos,
-    // and both role-prefixed signatures verify under Node.
-    const hello1 = frameJson(
-      pair.portableEndpoint.sent[0] ?? { payload: Buffer.alloc(0) },
-    );
-    const hello2 = frameJson(
-      pair.desktopEndpoint.sent[0] ?? { payload: Buffer.alloc(0) },
-    );
-    const hello3 = frameJson(
-      pair.portableEndpoint.sent[1] ?? { payload: Buffer.alloc(0) },
-    );
-    const hello4 = frameJson(
-      pair.desktopEndpoint.sent[1] ?? { payload: Buffer.alloc(0) },
-    );
-    const transcript = oracleTranscript({
-      purpose: 'control',
-      sessionId: session.sessionId,
-      initiatorKey: stringField(hello1, 'initiatorKey'),
-      responderKey: stringField(hello2, 'responderKey'),
-      commitment: stringField(hello1, 'commitment'),
-      initiatorEphemeral: stringField(hello3, 'ephemeral'),
-      initiatorNonce: stringField(hello3, 'nonce'),
-      responderEphemeral: stringField(hello2, 'ephemeral'),
-      responderNonce: stringField(hello2, 'nonce'),
-    });
-    expect(Buffer.from(session.handshake.transcriptHash)).toEqual(transcript);
-    expect(stringField(hello1, 'commitment')).toBe(
-      oracleCommitment(
-        stringField(hello3, 'ephemeral'),
-        stringField(hello3, 'nonce'),
-      ),
-    );
-    const portableKey = createPublicKey({
-      key: { kty: 'OKP', crv: 'Ed25519', x: pair.portableIdentity.publicKey },
-      format: 'jwk',
-    });
-    expect(
-      verify(
-        null,
-        Buffer.concat([Buffer.from('initiator'), transcript]),
-        portableKey,
-        Buffer.from(stringField(hello3, 'signature'), 'base64url'),
-      ),
-    ).toBe(true);
-    const desktopKey = createPublicKey({
-      key: { kty: 'OKP', crv: 'Ed25519', x: pair.desktopKey.publicKey },
-      format: 'jwk',
-    });
-    expect(
-      verify(
-        null,
-        Buffer.concat([Buffer.from('responder'), transcript]),
-        desktopKey,
-        Buffer.from(stringField(hello4, 'signature'), 'base64url'),
-      ),
-    ).toBe(true);
-
-    // Classified host failures (CAN-8365): text with its catalog code.
-    const classified = new Map<string, [string, string]>([
-      [
-        'editor-refusal',
-        ['Open it there.', 'input.remote_pipeline_editor_refused'],
-      ],
-      [
-        'restart-refusal',
-        ['Host text.', 'external.background_service_unavailable'],
-      ],
-      ['forged-refusal', ['Forged.', 'external.forged']],
-    ]);
-    // Concurrent RPC in both directions over one session, including large
-    // compressed multi-fragment messages and the allowlisted IPC corpus.
-    const respond = (method: string, params: unknown): Promise<unknown> => {
-      const failure = classified.get(method);
-      if (failure) return Promise.reject(new RpcPublicError(...failure));
-      if (method === 'typed-refusal') {
-        return Promise.reject(
-          Object.assign(new RpcPublicError('Safe refusal.'), {
-            operationFailure: {
-              status: 'unavailable',
-              code: 'private-provider-detail',
-              effects: { diagnostic: 'private-provider-detail' },
-              retry: {
-                kind: 'after_refresh',
-                resource: 'private-provider-detail',
-                delayMs: 12,
-              },
-            },
-          }),
-        );
-      }
-      // A refused plan write's advice (CAN-8569 part 3b-1).
-      if (method === 'conflict-refusal') {
-        return Promise.reject(
-          Object.assign(new RpcPublicError('Plan changed.'), {
-            operationFailure: {
-              status: 'conflict',
-              code: 'core.plan.revisionConflict',
-              retry: { kind: 'after_refresh', resource: 'core.plan' },
-            },
-          }),
-        );
-      }
-      if (method === 'legacy-refusal') {
-        return Promise.reject(new RpcPublicError('Legacy refusal.'));
-      }
-      if (method === 'never-refusal') {
-        return Promise.reject(
-          Object.assign(new RpcPublicError('Never refusal.'), {
-            operationFailure: {
-              status: 'unavailable',
-              code: 'private-provider-detail',
-              retry: { kind: 'never' },
-            },
-          }),
-        );
-      }
-      return Promise.resolve({ method, params });
-    };
-    const desktopEvents: unknown[] = [];
-    const desktopPeer = new DesktopRpcPeer(desktopSession, {
-      onRequest: respond,
-      onEvent: (name, payload): void => {
-        desktopEvents.push([name, payload]);
-      },
-    });
-    const portableEvents: unknown[] = [];
-    const portablePeer = new RpcPeer(session, {
-      onRequest: respond,
-      onEvent: (name, payload): void => {
-        portableEvents.push([name, payload]);
-      },
-    });
-    // New peers preserve only portable retry advice. Legacy refusals remain
-    // readable in both directions without requiring the optional field.
-    for (const peer of [desktopPeer, portablePeer]) {
-      const refusal: unknown = await peer
-        .request('typed-refusal', {})
-        .catch((error: unknown) => error);
-      expect(refusal).toMatchObject({
-        message: 'Safe refusal.',
-        operationFailure: {
-          status: 'unavailable',
-          retry: { kind: 'after_refresh', delayMs: 12 },
-        },
-      });
-      expect(JSON.stringify(refusal)).not.toContain('private-provider-detail');
-      await expect(peer.request('legacy-refusal', {})).rejects.toMatchObject({
-        message: 'Legacy refusal.',
-        code: undefined,
-        operationFailure: undefined,
-      });
-      // Browser and desktop controllers both receive the code with the text.
-      for (const [method, [message, code]] of classified)
-        await expect(peer.request(method, {})).rejects.toMatchObject({
-          message,
-          code,
-        });
-    }
-    // The desktop controller shows its own copy for a code safe to show,
-    // carrying main's one record so the renderer doesn't record it again.
-    // The host's background-service outage, whose Restart app would act
-    // here, becomes the controller's own code (CAN-10254). A forged code and
-    // an older reply without one keep the host's text and carry no app error.
-    const report = jest
-      .spyOn(appErrorRecording, 'reportMainAppError')
-      .mockImplementation((value) => ({
-        error: { ...AppErrorSchema.parse(value), recordedBy: 'main' as const },
-        disposition: 'counted',
-      }));
-    const shown = async (method: string): Promise<unknown> =>
-      JSON.parse(
-        toIpcRejection(
-          'remote:call',
-          await desktopPeer
-            .request(method, {})
-            .catch((error: unknown) => error),
-        ).message,
+describe('encrypted sessions between the web client and the desktop', () => {
+  it.each([
+    ['web', 'control'],
+    ['web', 'pair'],
+    ['desktop', 'control'],
+    ['desktop', 'pair'],
+  ] as const)(
+    'opens a session the %s starts for %s: same code and keys, signed by both, with every value, event and ending intact',
+    async (starter, purpose) => {
+      const pair = await createPair();
+      const webStarts = starter === 'web';
+      const delegation = await signHostedDelegation(
+        await generateDeviceIdentity(),
+        pair.webIdentity.publicKey,
+        Date.now() + 60_000,
       );
-    expect(await shown('editor-refusal')).toMatchObject({
-      legacy: 'RpcRemoteError: Open it there.',
-      appError: {
-        code: 'input.remote_pipeline_editor_refused',
-        recordedBy: 'main',
-        copy: {
-          title: 'The Pipeline Editor takes messages only on this computer.',
-        },
-      },
-    });
-    expect(await shown('restart-refusal')).toMatchObject({
-      legacy: 'RpcRemoteError: Host text.',
-      appError: {
-        code: 'external.remote_background_service_unavailable',
-        recordedBy: 'main',
-      },
-    });
-    for (const [method, legacy] of [
-      ['forged-refusal', 'Forged.'],
-      ['legacy-refusal', 'Legacy refusal.'],
-    ]) {
-      const rejection = await shown(method);
-      expect(rejection).toMatchObject({ legacy: `RpcRemoteError: ${legacy}` });
-      expect(rejection).not.toHaveProperty('appError');
-      expect(rejection).not.toHaveProperty('operationFailure');
-    }
-    // The controller carries the host's status and retry advice (CAN-8603)
-    // with unknown effects, since effects and codes never cross. After-refresh
-    // advice arrives without its resource, so it names the paired session's
-    // refresh (CAN-8569 part 3b-1): a refused plan write reads as conflict.
-    expect(await shown('never-refusal')).toEqual({
-      v: 1,
-      legacy: 'RpcRemoteError: Never refusal.',
-      operationFailure: {
-        status: 'unavailable',
-        retry: { kind: 'never' },
-        effects: 'unknown',
-      },
-    });
-    expect(await shown('typed-refusal')).toEqual({
-      v: 1,
-      legacy: 'RpcRemoteError: Safe refusal.',
-      operationFailure: {
-        status: 'unavailable',
-        retry: {
-          kind: 'after_refresh',
-          resource: PAIRED_SESSION_REFRESH_RESOURCE,
-          delayMs: 12,
-        },
-        effects: 'unknown',
-      },
-    });
-    expect(await shown('conflict-refusal')).toEqual({
-      v: 1,
-      legacy: 'RpcRemoteError: Plan changed.',
-      operationFailure: {
-        status: 'conflict',
-        retry: {
-          kind: 'after_refresh',
-          resource: PAIRED_SESSION_REFRESH_RESOURCE,
-        },
-        effects: 'unknown',
-      },
-    });
-    // One main record per catalog code: the editor and restart refusals.
-    expect(report).toHaveBeenCalledTimes(2);
-    report.mockRestore();
-    const corpus = ipcResultCorpus().map((entry) => entry.value);
-    const big = {
-      text: 'compressible line\n'.repeat(30_000),
-      bytes: new Uint8Array(randomBytes(150_000)),
-    };
-    const payloads = [...corpus, big, ...corpus, big];
-    const results = await Promise.all([
-      ...payloads.map((params, index) =>
-        portablePeer.request(`p${index}`, params),
-      ),
-      ...payloads.map((params, index) =>
-        desktopPeer.request(`d${index}`, params),
-      ),
-    ]);
-    results.forEach((result, index) => {
-      const local = index < payloads.length;
-      const position = local ? index : index - payloads.length;
-      expect(result).toEqual({
-        method: `${local ? 'p' : 'd'}${position}`,
-        params: payloads[position],
-      });
-    });
-    for (let index = 0; index < 20; index += 1) {
-      portablePeer.notify('ev', index);
-      desktopPeer.notify('ev', index);
-    }
-    await waitFor(
-      () =>
-        desktopEvents.length === 20 && portableEvents.length === 20
-          ? true
-          : undefined,
-      'events',
-    );
-    // Events arrive in send order on each side.
-    expect(desktopEvents).toEqual(
-      Array.from({ length: 20 }, (_, index) => ['ev', index]),
-    );
-    expect(portableEvents).toEqual(
-      Array.from({ length: 20 }, (_, index) => ['ev', index]),
-    );
-    portablePeer.close();
-    await waitFor(
-      () => (desktopPeer.isClosed ? true : undefined),
-      'desktop close',
-    );
-    pair.desktop.dispose();
-    pair.portable.dispose();
-  });
-
-  it('desktop initiator ↔ portable responder, for control and pair sessions', async () => {
-    const pair = await createPair();
-    for (const purpose of ['control', 'pair'] as const) {
-      const desktopSession = await pair.desktop.connect({
-        peerDeviceId: pair.portableIdentity.deviceId,
+      const pin = (key: string): string | null =>
+        purpose === 'control' ? key : null;
+      const started = webStarts
+        ? await pair.web.connect({
+            peerDeviceId: pair.desktopKey.deviceId,
+            purpose,
+            pinnedPeerPublicKey: pin(pair.desktopKey.publicKey),
+            delegation,
+          })
+        : null;
+      const answered = webStarts
+        ? null
+        : await pair.desktop.connect({
+            peerDeviceId: pair.webIdentity.deviceId,
+            purpose,
+            pinnedPeerPublicKey: pin(pair.webIdentity.publicKey),
+          });
+      const web =
+        started ?? (await waitFor(() => pair.webIncoming[0], 'web session'));
+      const desktop =
+        answered ??
+        (await waitFor(() => pair.desktopIncoming[0], 'desktop session'));
+      const [first, second] = webStarts
+        ? [pair.webEndpoint, pair.desktopEndpoint]
+        : [pair.desktopEndpoint, pair.webEndpoint];
+      const { initiatorKey = '', commitment = '' } = frameJson(first.sent[0]);
+      const {
+        responderKey = '',
+        ephemeral = '',
+        nonce = '',
+      } = frameJson(second.sent[0]);
+      const hello3 = frameJson(first.sent[1]);
+      const revealed = {
+        ephemeral: hello3.ephemeral ?? '',
+        nonce: hello3.nonce ?? '',
+      };
+      const transcript = oracleTranscript(
         purpose,
-        pinnedPeerPublicKey:
-          purpose === 'control' ? pair.portableIdentity.publicKey : null,
-      });
-      const portableSession = await waitFor(
-        () =>
-          pair.portableIncoming.find(
-            (candidate) => candidate.purpose === purpose,
+        web.sessionId,
+        { initiatorKey, commitment },
+        { responderKey, ephemeral, nonce },
+        revealed,
+      );
+      expect(commitment).toBe(
+        oracleCommitment(revealed.ephemeral, revealed.nonce),
+      );
+      for (const [role, key, signature] of [
+        ['initiator', initiatorKey, hello3.signature],
+        ['responder', responderKey, frameJson(second.sent[1]).signature],
+      ] as const)
+        expect(
+          signedBy(
+            key,
+            Buffer.concat([Buffer.from(role), transcript]),
+            signature ?? '',
           ),
-        `${purpose} session`,
-      );
-      expectSameHandshake(portableSession.handshake, desktopSession.handshake);
-      const desktopPeer = echoDesktopPeer(desktopSession);
-      const portablePeer = new RpcPeer(portableSession, {
-        onRequest: (_method, params): Promise<unknown> =>
-          Promise.resolve(params),
-        onEvent: (): void => undefined,
+        ).toBe(true);
+      expect(web.handshake.shortAuthenticationString).toMatch(/^\d{6}$/);
+      expect({
+        code: web.handshake.shortAuthenticationString,
+        purpose: web.handshake.purpose,
+        transcript: Buffer.from(web.handshake.transcriptHash),
+        send: Buffer.from(web.handshake.sendKey),
+        receive: Buffer.from(web.handshake.receiveKey),
+        desktopKey: web.handshake.peerPublicKey,
+        webKey: pair.webIdentity.publicKey,
+      }).toEqual({
+        code: desktop.handshake.shortAuthenticationString,
+        purpose,
+        transcript,
+        send: desktop.handshake.receiveKey,
+        receive: desktop.handshake.sendKey,
+        desktopKey: pair.desktopKey.publicKey,
+        webKey: desktop.handshake.peerPublicKey,
       });
-      const value = { purpose, at: new Date(0), list: [1, 'two', null] };
-      expect(await desktopPeer.request('echo', value)).toEqual(value);
-      expect(await portablePeer.request('echo', value)).toEqual(value);
-      desktopPeer.close();
-      await waitFor(
-        () => (portablePeer.isClosed ? true : undefined),
-        'portable close',
+      expect(desktop.handshake.transcriptHash).toEqual(transcript);
+      expect(web.peerDeviceId).toBe(pair.desktopKey.deviceId);
+      expect(desktop.peerDeviceId).toBe(pair.webIdentity.deviceId);
+      if (webStarts) expect(web.handshake.delegation).toEqual(delegation);
+      else
+        expect(
+          pair.webAuthorizations.map(
+            ({ stage, purpose: requested, transcriptHash }): unknown[] => [
+              requested,
+              stage,
+              transcriptHash && Buffer.from(transcriptHash),
+            ],
+          ),
+        ).toEqual([
+          [purpose, 'hello1', null],
+          [purpose, 'hello3', transcript],
+        ]);
+
+      const events: unknown[] = [];
+      const handlers = {
+        onRequest: (method: string, params: unknown): Promise<unknown> =>
+          Promise.resolve({ method, params }),
+        onEvent: (name: string, payload: unknown): void => {
+          events.push([name, payload]);
+        },
+      };
+      const shared = new RpcPeer(web, handlers);
+      const peers = [new DesktopRpcPeer(desktop, handlers), shared];
+      const payloads = [
+        ...ipcResultCorpus().map((entry) => entry.value),
+        {
+          text: 'compressible line\n'.repeat(30_000),
+          bytes: new Uint8Array(randomBytes(150_000)),
+        },
+      ];
+      for (const peer of peers) {
+        const answers = await Promise.all(
+          payloads.map((params, index) => peer.request(`m${index}`, params)),
+        );
+        expect(answers).toEqual(
+          payloads.map((params, index) => ({ method: `m${index}`, params })),
+        );
+        events.length = 0;
+        for (let index = 0; index < 5; index += 1) peer.notify('ev', index);
+        await waitFor(() => events.length === 5, 'events');
+        expect(events).toEqual([0, 1, 2, 3, 4].map((index) => ['ev', index]));
+      }
+      events.length = 0;
+      const withdrawn = new AbortController();
+      const lines = 'compressible line\n'.repeat(30_000);
+      for (const text of [lines, 'waiting'])
+        shared.notify('ev', text, withdrawn.signal);
+      await Promise.resolve();
+      withdrawn.abort();
+      shared.notify('ev', 'next');
+      await waitFor(() => events.length > 0, 'the next event');
+      expect(events).toEqual([['ev', 'next']]);
+      const closes: string[] = [];
+      const [ender, other] = webStarts ? [peers[1], desktop] : [peers[0], web];
+      other.onClose((reason) => closes.push(reason));
+      ender?.close();
+      await waitFor(() => closes.length > 0, 'the other side to close');
+      expect(closes).toEqual(['peer_closed']);
+    },
+  );
+
+  it.each(['downgraded hello1', 'altered hello3', 'replayed hello3'])(
+    'refuses %s before granting control',
+    async (change): Promise<void> => {
+      const pair = await createPair();
+      const connect = (): Promise<SecureSession> =>
+        pair.web.connect({
+          peerDeviceId: pair.desktopKey.deviceId,
+          purpose: 'control',
+          pinnedPeerPublicKey: pair.desktopKey.publicKey,
+        });
+      if (change === 'replayed hello3') await connect();
+      const previous = pair.webEndpoint.sent.find(
+        ({ payload }): boolean => decodeEnvelope(payload)?.type === 'hello3',
       );
-    }
-    // Both authorization checks ran for each session, the second with the transcript.
-    expect(
-      pair.portableAuthorizations.map((request) => [
-        request.stage,
-        request.purpose,
-        request.transcriptHash !== null,
-      ]),
-    ).toEqual([
-      ['hello1', 'control', false],
-      ['hello3', 'control', true],
-      ['hello1', 'pair', false],
-      ['hello3', 'pair', true],
-    ]);
-    pair.desktop.dispose();
-    pair.portable.dispose();
-  });
+      const accepted = pair.desktopIncoming.length;
+      let changed = false;
+      pair.hub.filter = (event): Buffer<ArrayBufferLike>[] => {
+        const frame = decodeEnvelope(event.payload);
+        if (
+          frame?.type !== (change === 'downgraded hello1' ? 'hello1' : 'hello3')
+        )
+          return [event.payload];
+        const message = frameJson(event);
+        if (frame.type === 'hello1')
+          message.protocol = 'canopy-remote-control/0';
+        else if (change === 'replayed hello3') {
+          if (!previous) throw new Error('Missing previous hello3');
+          Object.assign(message, frameJson(previous));
+        } else message.signature = Buffer.alloc(64).toString('base64url');
+        changed = true;
+        return [
+          encodeEnvelope(
+            frame.type,
+            frame.sessionId,
+            Buffer.from(JSON.stringify(message)),
+          ),
+        ];
+      };
+      await expect(connect()).rejects.toMatchObject({
+        code: 'unauthorized_peer',
+      });
+      expect(changed).toBe(true);
+      expect(pair.desktopIncoming).toHaveLength(accepted);
+    },
+  );
 
-  it('pair sessions from the portable side, with a hello1 delegation an older desktop ignores', async () => {
+  it('refuses a computer whose key changed and one that does not allow this device', async () => {
     const pair = await createPair();
-    const root = await generateDeviceIdentity();
-    const delegation = await signHostedDelegation(
-      root,
-      pair.portableIdentity.publicKey,
-      Date.now() + 60_000,
-    );
-    const session = await pair.portable.connect({
-      peerDeviceId: pair.desktopKey.deviceId,
-      purpose: 'pair',
-      pinnedPeerPublicKey: null,
-      delegation,
-    });
-    const desktopSession = await waitFor(
-      () => pair.desktopIncoming[0],
-      'desktop session',
-    );
-    expectSameHandshake(session.handshake, desktopSession.handshake);
-    expect(session.handshake.delegation).toEqual(delegation);
-    expect(
-      frameJson(pair.portableEndpoint.sent[0] ?? { payload: Buffer.alloc(0) })
-        .delegation,
-    ).toEqual(delegation);
-    pair.desktop.dispose();
-    pair.portable.dispose();
-  });
-
-  it('refuses a mismatched pin and an unauthorized initiator', async () => {
-    const pair = await createPair();
-    const other = generateDeviceKeyPair();
-    const mismatch: unknown = await pair.portable
-      .connect({
-        peerDeviceId: pair.desktopKey.deviceId,
-        purpose: 'control',
-        pinnedPeerPublicKey: other.publicKey,
-      })
-      .catch((error: unknown) => error);
-    expect(mismatch).toMatchObject({ code: 'peer_key_mismatch' });
-    // A wrong pin is this side's refusal, not the host forgetting this device.
-    expect(isPeerRefusal(mismatch)).toBe(false);
+    const connect = (pinnedPeerPublicKey: string): Promise<unknown> =>
+      caught(
+        pair.web.connect({
+          peerDeviceId: pair.desktopKey.deviceId,
+          purpose: 'control',
+          pinnedPeerPublicKey,
+        }),
+      );
+    const changed = await connect(generateDeviceKeyPair().publicKey);
+    expect(changed).toMatchObject({ code: 'peer_key_mismatch' });
+    expect(isPeerRefusal(changed)).toBe(false);
     pair.desktopAllows.value = false;
-    const refused: unknown = await pair.portable
-      .connect({
-        peerDeviceId: pair.desktopKey.deviceId,
-        purpose: 'control',
-        pinnedPeerPublicKey: pair.desktopKey.publicKey,
-      })
-      .catch((error: unknown) => error);
+    const refused = await connect(pair.desktopKey.publicKey);
     expect(refused).toMatchObject({
       name: 'HandshakeError',
       code: 'unauthorized_peer',
     });
-    // Browsers report this as "pair again" instead of retrying.
     expect(isPeerRefusal(refused)).toBe(true);
     await flush();
-    expect(pair.portable.counts).toEqual({
-      sessions: 0,
-      initiators: 0,
-      responders: 0,
-    });
-    pair.desktop.dispose();
-    pair.portable.dispose();
+    expect(pair.web.counts).toEqual(NO_CONNECTIONS);
   });
 
-  it('maps degenerate X25519 keys to weak_key on both handshake roles', async () => {
-    const desktopKey = importDeviceKeyPair(Buffer.from(FIXED_PKCS8, 'hex'));
-    const portableIdentity = await generateDeviceIdentity();
-    const lowOrderPoints = [
-      new Uint8Array(32),
-      Uint8Array.of(1, ...new Uint8Array(31)),
-    ];
-    for (const point of lowOrderPoints) {
+  it.each([0, 1])(
+    'refuses the weak X25519 point %i in both handshake roles',
+    async (firstByte) => {
+      const desktopKey = importDeviceKeyPair(FIXED_PKCS8);
+      const identity = await generateDeviceIdentity();
+      const point = new Uint8Array(32);
+      point[0] = firstByte;
       const weak = encodeBase64Url(point);
       const nonce = encodeBase64Url(new Uint8Array(randomBytes(32)));
-      // Responder role: a signed hello3 carrying a low-order ephemeral key.
       const sessionId = new Uint8Array(randomBytes(16));
+      const signed = (role: string, transcript: Buffer): string =>
+        sign(
+          null,
+          Buffer.concat([Buffer.from(role), transcript]),
+          desktopKey.privateKey,
+        ).toString('base64url');
+
       const responder = await HandshakeResponder.create({
         sessionId,
-        identity: portableIdentity,
+        identity,
         peerDeviceId: desktopKey.deviceId,
         authorize: () => true,
       });
-      const commitment = oracleCommitment(weak, nonce);
-      const hello2 = await responder.receiveHello1({
+      const offer: Parameters<HandshakeResponder['receiveHello1']>[0] = {
         protocol: HANDSHAKE_PROTOCOL,
         purpose: 'control',
         initiatorKey: desktopKey.publicKey,
-        commitment,
-      });
-      const transcript = oracleTranscript({
-        purpose: 'control',
-        sessionId,
-        initiatorKey: desktopKey.publicKey,
-        responderKey: hello2.responderKey,
-        commitment,
-        initiatorEphemeral: weak,
-        initiatorNonce: nonce,
-        responderEphemeral: hello2.ephemeral,
-        responderNonce: hello2.nonce,
-      });
-      const signature = sign(
-        null,
-        Buffer.concat([Buffer.from('initiator'), transcript]),
-        desktopKey.privateKey,
-      ).toString('base64url');
+        commitment: oracleCommitment(weak, nonce),
+      };
+      const hello2 = await responder.receiveHello1(offer);
+      const revealed = { ephemeral: weak, nonce };
       await expect(
-        responder.receiveHello3({ ephemeral: weak, nonce, signature }),
-      ).rejects.toMatchObject({
-        name: 'HandshakeError',
-        code: 'weak_key',
-      });
-      // Initiator role: a correctly signed hello4 after a low-order hello2.
-      const initiatorSession = new Uint8Array(randomBytes(16));
+        responder.receiveHello3({
+          ...revealed,
+          signature: signed(
+            'initiator',
+            oracleTranscript('control', sessionId, offer, hello2, revealed),
+          ),
+        }),
+      ).rejects.toMatchObject({ name: 'HandshakeError', code: 'weak_key' });
+
       const initiator = await HandshakeInitiator.create({
-        sessionId: initiatorSession,
+        sessionId,
         purpose: 'control',
-        identity: portableIdentity,
+        identity,
         peerDeviceId: desktopKey.deviceId,
         pinnedPeerPublicKey: desktopKey.publicKey,
       });
       const hello1 = await initiator.start();
-      const hello3 = await initiator.receiveHello2({
-        responderKey: desktopKey.publicKey,
-        ephemeral: weak,
-        nonce,
+      const answer = { responderKey: desktopKey.publicKey, ...revealed };
+      const hello3 = await initiator.receiveHello2(answer);
+      const hello4 = {
+        signature: signed(
+          'responder',
+          oracleTranscript('control', sessionId, hello1, answer, hello3),
+        ),
+      };
+      await expect(initiator.receiveHello4(hello4)).rejects.toMatchObject({
+        code: 'weak_key',
       });
-      const initiatorTranscript = oracleTranscript({
-        purpose: 'control',
-        sessionId: initiatorSession,
-        initiatorKey: portableIdentity.publicKey,
-        responderKey: desktopKey.publicKey,
-        commitment: hello1.commitment,
-        initiatorEphemeral: hello3.ephemeral,
-        initiatorNonce: hello3.nonce,
-        responderEphemeral: weak,
-        responderNonce: nonce,
+      await expect(initiator.receiveHello4(hello4)).rejects.toMatchObject({
+        code: 'unexpected_message',
       });
-      const hello4Signature = sign(
-        null,
-        Buffer.concat([Buffer.from('responder'), initiatorTranscript]),
-        desktopKey.privateKey,
-      ).toString('base64url');
-      await expect(
-        initiator.receiveHello4({ signature: hello4Signature }),
-      ).rejects.toBeInstanceOf(HandshakeError);
-      await expect(
-        initiator.receiveHello4({ signature: hello4Signature }),
-      ).rejects.toMatchObject({ code: 'unexpected_message' });
-    }
-    // A fresh initiator surfaces the weak_key code itself.
-    const sessionId = new Uint8Array(randomBytes(16));
-    const initiator = await HandshakeInitiator.create({
-      sessionId,
-      purpose: 'pair',
-      identity: portableIdentity,
-      peerDeviceId: desktopKey.deviceId,
-      pinnedPeerPublicKey: null,
-    });
-    const hello1 = await initiator.start();
-    const nonce = encodeBase64Url(new Uint8Array(randomBytes(32)));
-    const weak = encodeBase64Url(new Uint8Array(32));
-    const hello3 = await initiator.receiveHello2({
-      responderKey: desktopKey.publicKey,
-      ephemeral: weak,
-      nonce,
-    });
-    const transcript = oracleTranscript({
-      purpose: 'pair',
-      sessionId,
-      initiatorKey: portableIdentity.publicKey,
-      responderKey: desktopKey.publicKey,
-      commitment: hello1.commitment,
-      initiatorEphemeral: hello3.ephemeral,
-      initiatorNonce: hello3.nonce,
-      responderEphemeral: weak,
-      responderNonce: nonce,
-    });
-    const signature = sign(
-      null,
-      Buffer.concat([Buffer.from('responder'), transcript]),
-      desktopKey.privateKey,
-    ).toString('base64url');
-    await expect(initiator.receiveHello4({ signature })).rejects.toMatchObject({
-      code: 'weak_key',
-    });
-  });
-});
+    },
+  );
 
-describe('delegated handshakes between the two authorization checks', () => {
-  async function delegatedSetup(
-    authorizeAt: (
-      request: IncomingSessionAuthorization,
-      state: { now: number; roots: Set<string> },
-    ) => void,
-  ): Promise<{
-    hostManager: RemoteSessionManager;
-    controller: RemoteSessionManager;
-    connect: () => Promise<SecureSession>;
-    verdicts: unknown[];
-    delegation: HostedDelegation;
-    host: DeviceIdentity;
-  }> {
-    const hub = new MemoryRelayHub();
-    const host = await generateDeviceIdentity();
-    const root = await generateDeviceIdentity();
-    const sessionIdentity = await generateDeviceIdentity();
-    const state = { now: 1_762_560_000_000, roots: new Set([root.publicKey]) };
-    const verdicts: unknown[] = [];
-    const hostManager = new RemoteSessionManager({
-      transport: hub.endpoint(host.deviceId),
-      identity: (): DeviceIdentity => host,
-      authorize: async (request): Promise<boolean> => {
-        const verdict = await verifyHostedDelegation(request.delegation, {
-          initiatorKey: request.initiatorKey,
-          now: state.now,
-          isTrustedRoot: (key): boolean => state.roots.has(key),
-        });
-        verdicts.push([request.stage, verdict.ok ? 'ok' : verdict.reason]);
-        authorizeAt(request, state);
-        return verdict.ok;
+  type HostState = { now: number; roots: Set<string> };
+  it.each<
+    [
+      string,
+      {
+        between?: (state: HostState) => void;
+        send?: (valid: HostedDelegation, other: string) => unknown;
+        verdicts: string[][];
       },
-    });
-    const controller = new RemoteSessionManager({
-      transport: hub.endpoint(sessionIdentity.deviceId),
-      identity: (): DeviceIdentity => sessionIdentity,
-    });
-    const delegation = await signHostedDelegation(
-      root,
-      sessionIdentity.publicKey,
-      state.now + 60_000,
-    );
-    const connect = (): Promise<SecureSession> =>
-      controller.connect({
-        peerDeviceId: host.deviceId,
-        purpose: 'control',
-        pinnedPeerPublicKey: host.publicKey,
-        delegation,
+    ]
+  >([
+    ['valid at both checks', { verdicts: [['hello1'], ['hello3']] }],
+    [
+      'expired after the first check',
+      {
+        between: (state): number => (state.now += 60_000),
+        verdicts: [['hello1'], ['hello3', 'expired']],
+      },
+    ],
+    [
+      'from a root revoked after the first check',
+      {
+        between: (state): void => state.roots.clear(),
+        verdicts: [['hello1'], ['hello3', 'root_not_trusted']],
+      },
+    ],
+    [
+      'missing',
+      { send: (): null => null, verdicts: [['hello1', 'malformed']] },
+    ],
+    [
+      'made for another session',
+      {
+        send: (valid, sessionPublicKey): HostedDelegation => ({
+          ...valid,
+          sessionPublicKey,
+        }),
+        verdicts: [['hello1', 'session_key_mismatch']],
+      },
+    ],
+  ])(
+    'checks a hosted delegation twice before a session opens: %s',
+    async (_name, { between, send, verdicts }) => {
+      const hub = new MemoryRelayHub();
+      const host = await generateDeviceIdentity();
+      const root = await generateDeviceIdentity();
+      const hosted = await generateDeviceIdentity();
+      const state = {
+        now: 1_762_560_000_000,
+        roots: new Set([root.publicKey]),
+      };
+      const seen: string[][] = [];
+      const hostManager = new RemoteSessionManager({
+        transport: hub.endpoint(host.deviceId),
+        identity: (): DeviceIdentity => host,
+        authorize: async (request): Promise<boolean> => {
+          const verdict = await verifyHostedDelegation(request.delegation, {
+            initiatorKey: request.initiatorKey,
+            now: state.now,
+            isTrustedRoot: (key) => state.roots.has(key),
+          });
+          seen.push([request.stage, ...(verdict.ok ? [] : [verdict.reason])]);
+          if (request.stage === 'hello1') between?.(state);
+          return verdict.ok;
+        },
       });
-    return {
-      hostManager,
-      controller,
-      connect,
-      verdicts,
-      delegation,
-      host,
-    };
-  }
+      const controller = new RemoteSessionManager({
+        transport: hub.endpoint(hosted.deviceId),
+        identity: (): DeviceIdentity => hosted,
+      });
+      cleanups.push(
+        () => hostManager.dispose(),
+        () => controller.dispose(),
+      );
+      const valid = await signHostedDelegation(
+        root,
+        hosted.publicKey,
+        state.now + 60_000,
+      );
+      const other = (await generateDeviceIdentity()).publicKey;
+      const opened = await caught(
+        controller.connect({
+          peerDeviceId: host.deviceId,
+          purpose: 'control',
+          pinnedPeerPublicKey: host.publicKey,
+          delegation: send
+            ? z.custom<HostedDelegation | null>().parse(send(valid, other))
+            : valid,
+        }),
+      );
+      expect(seen).toEqual(verdicts);
+      if (verdicts.every((verdict) => verdict.length === 1)) {
+        expect(opened).toMatchObject({ handshake: { delegation: valid } });
+      } else {
+        expect(opened).toMatchObject({ code: 'unauthorized_peer' });
+        expect(hostManager.counts).toEqual(NO_CONNECTIONS);
+      }
+    },
+  );
 
-  it('accepts a valid delegation at both checks', async () => {
-    const setup = await delegatedSetup(() => undefined);
-    const session = await setup.connect();
-    expect(session.handshake.delegation).toEqual(setup.delegation);
-    expect(setup.verdicts).toEqual([
-      ['hello1', 'ok'],
-      ['hello3', 'ok'],
-    ]);
-    setup.controller.dispose();
-    setup.hostManager.dispose();
-  });
-
-  it('refuses at hello3 when the delegation expires after hello1', async () => {
-    const setup = await delegatedSetup((request, state) => {
-      if (request.stage === 'hello1') state.now += 60_000;
-    });
-    await expect(setup.connect()).rejects.toMatchObject({
-      code: 'unauthorized_peer',
-    });
-    expect(setup.verdicts).toEqual([
-      ['hello1', 'ok'],
-      ['hello3', 'expired'],
-    ]);
-    expect(setup.hostManager.counts).toEqual({
-      sessions: 0,
-      initiators: 0,
-      responders: 0,
-    });
-    setup.controller.dispose();
-    setup.hostManager.dispose();
-  });
-
-  it('refuses at hello3 when the root is revoked after hello1', async () => {
-    const setup = await delegatedSetup((request, state) => {
-      if (request.stage === 'hello1') state.roots.clear();
-    });
-    await expect(setup.connect()).rejects.toMatchObject({
-      code: 'unauthorized_peer',
-    });
-    expect(setup.verdicts).toEqual([
-      ['hello1', 'ok'],
-      ['hello3', 'root_not_trusted'],
-    ]);
-    setup.controller.dispose();
-    setup.hostManager.dispose();
-  });
-
-  it('refuses before hello2 without a delegation or for another session key', async () => {
-    const setup = await delegatedSetup(() => undefined);
-    await expect(
-      setup.controller.connect({
-        peerDeviceId: setup.host.deviceId,
-        purpose: 'control',
-        pinnedPeerPublicKey: setup.host.publicKey,
-      }),
-    ).rejects.toMatchObject({ code: 'unauthorized_peer' });
-    const otherSession = await generateDeviceIdentity();
-    const misbound = {
-      ...setup.delegation,
-      sessionPublicKey: otherSession.publicKey,
-    };
-    await expect(
-      setup.controller.connect({
-        peerDeviceId: setup.host.deviceId,
-        purpose: 'control',
-        pinnedPeerPublicKey: setup.host.publicKey,
-        delegation: misbound,
-      }),
-    ).rejects.toMatchObject({ code: 'unauthorized_peer' });
-    expect(setup.verdicts).toEqual([
-      ['hello1', 'malformed'],
-      ['hello1', 'session_key_mismatch'],
-    ]);
-    setup.controller.dispose();
-    setup.hostManager.dispose();
-  });
-});
-
-describe('encrypted session integrity and lifecycle', () => {
   async function establish(scheduler?: ManualScheduler): Promise<{
     pair: Pair;
     session: SecureSession;
-    desktopSession: DesktopSecureSession;
-    desktopPeer: DesktopRpcPeer;
-    portablePeer: RpcPeer;
+    asked: string[];
+    events: string[];
+    desktop: DesktopRpcPeer;
+    web: RpcPeer;
+    fromDesktop: (event: FrameEvent) => boolean;
   }> {
-    const pair = await createPair(scheduler ? { scheduler } : {});
-    const session = await pair.portable.connect({
+    const pair = await createPair(scheduler);
+    const session = await pair.web.connect({
       peerDeviceId: pair.desktopKey.deviceId,
       purpose: 'control',
       pinnedPeerPublicKey: pair.desktopKey.publicKey,
     });
-    const desktopSession = await waitFor(
-      () => pair.desktopIncoming[0],
-      'desktop session',
+    const asked: string[] = [];
+    const events: string[] = [];
+    const desktop = new DesktopRpcPeer(
+      await waitFor(() => pair.desktopIncoming[0], 'desktop session'),
+      {
+        onRequest: (method, params): Promise<unknown> => {
+          asked.push(method);
+          return method === 'hold'
+            ? new Promise(ignore)
+            : Promise.resolve(params);
+        },
+        onEvent: ignore,
+      },
     );
-    const desktopPeer = echoDesktopPeer(desktopSession);
-    const portablePeer = new RpcPeer(session, {
-      onRequest: (_method, params): Promise<unknown> => Promise.resolve(params),
-      onEvent: (): void => undefined,
+    const web = new RpcPeer(session, {
+      onRequest: (): Promise<null> => Promise.resolve(null),
+      onEvent: (name): number => events.push(name),
       ...(scheduler ? { scheduler } : {}),
     });
-    return { pair, session, desktopSession, desktopPeer, portablePeer };
+    return {
+      pair,
+      session,
+      asked,
+      events,
+      desktop,
+      web,
+      fromDesktop: (event) =>
+        event.from === pair.desktopKey.deviceId && event.payload[0] === 0x20,
+    };
   }
 
-  const dataFrom =
-    (from: string) =>
-    (event: { from: string; payload: Buffer }): boolean =>
-      event.from === from && event.payload[0] === 0x20;
-
-  it('closes on a tampered frame and fails pending requests without retrying', async () => {
-    const { pair, session, desktopSession, portablePeer } = await establish();
-    let tampered = false;
-    pair.hub.filter = (event): Buffer[] => {
-      if (!tampered && dataFrom(pair.desktopKey.deviceId)(event)) {
-        tampered = true;
-        const copy = Buffer.from(event.payload);
-        copy[copy.length - 1] = (copy[copy.length - 1] ?? 0) ^ 1;
-        return [copy];
-      }
-      return [event.payload];
-    };
-    await expect(portablePeer.request('echo', { n: 1 })).rejects.toBeInstanceOf(
-      RpcClosedError,
-    );
-    expect(session.closeReason).toBe('protocol_error');
-    await waitFor(
-      () => (desktopSession.isClosed ? true : undefined),
-      'desktop abort',
-    );
-    const requests = pair.portableEndpoint.sent.filter(
-      dataFrom(pair.portableIdentity.deviceId),
-    );
-    expect(requests).toHaveLength(1);
-    pair.desktop.dispose();
-    pair.portable.dispose();
-  });
-
-  it('closes on a replayed frame and on a gap', async () => {
-    for (const mode of ['replay', 'gap'] as const) {
-      const { pair, session, desktopPeer, portablePeer } = await establish();
-      expect(await portablePeer.request('warmup', 1)).toBe(1);
-      let applied = false;
-      pair.hub.filter = (event): Buffer[] => {
-        if (!applied && dataFrom(pair.desktopKey.deviceId)(event)) {
-          applied = true;
-          return mode === 'replay' ? [event.payload, event.payload] : [];
-        }
-        return [event.payload];
+  const flipLastBit = (payload: Buffer): Buffer => {
+    const copy = Buffer.from(payload);
+    copy[copy.length - 1] = (copy[copy.length - 1] ?? 0) ^ 1;
+    return copy;
+  };
+  it.each<[string, (payload: Buffer) => Buffer[], string[]]>([
+    [
+      'tampered with',
+      (payload): Buffer<ArrayBufferLike>[] => [flipLastBit(payload)],
+      [],
+    ],
+    [
+      'replayed',
+      (payload): Buffer<ArrayBufferLike>[] => [payload, payload],
+      ['first'],
+    ],
+    ['dropped', (): never[] => [], []],
+  ])(
+    'closes the session when a message is %s, without repeating anything',
+    async (_name, attack, delivered) => {
+      const { pair, session, asked, events, desktop, web, fromDesktop } =
+        await establish();
+      const held = caught(web.request('hold', 1));
+      await waitFor(() => asked.length === 1, 'the held request');
+      let attacked = false;
+      pair.hub.filter = (event): Buffer<ArrayBufferLike>[] => {
+        if (attacked || !fromDesktop(event)) return [event.payload];
+        attacked = true;
+        return attack(event.payload);
       };
-      desktopPeer.notify('first', 1);
-      desktopPeer.notify('second', 2);
-      await waitFor(
-        () => (session.isClosed ? true : undefined),
-        `${mode} close`,
-      );
+      desktop.notify('first', 1);
+      desktop.notify('second', 2);
+      expect(await held).toBeInstanceOf(RpcClosedError);
       expect(session.closeReason).toBe('protocol_error');
-      pair.desktop.dispose();
-      pair.portable.dispose();
-    }
-  });
+      await waitFor(() => desktop.isClosed, 'the desktop to close');
+      expect(events).toEqual(delivered);
+      expect(asked).toEqual(['hold']);
+    },
+  );
 
-  it('cleans up handshakes, admissions and idle sessions on timeouts', async () => {
+  it('gives up on a silent computer, caps open attempts and ends an idle session', async () => {
     const scheduler = new ManualScheduler();
-    const hub = new MemoryRelayHub();
-    const identity = await generateDeviceIdentity();
-    const silent = generateDeviceKeyPair();
-    hub.endpoint(silent.deviceId);
-    const manager = new RemoteSessionManager({
-      transport: hub.endpoint(identity.deviceId),
-      identity: (): DeviceIdentity => identity,
-      authorize: (): boolean => true,
-      scheduler,
-    });
-    const attempts = Array.from({ length: 4 }, () =>
-      manager.connect({
-        peerDeviceId: silent.deviceId,
-        purpose: 'pair',
-        pinnedPeerPublicKey: null,
-      }),
-    );
-    await expect(
-      manager.connect({
-        peerDeviceId: silent.deviceId,
-        purpose: 'pair',
-        pinnedPeerPublicKey: null,
-      }),
-    ).rejects.toMatchObject({ code: 'admission_refused' });
+    const { web } = await createPair(scheduler);
+    const { pair, session, web: peer } = await establish(scheduler);
+    const silent = generateDeviceKeyPair().deviceId;
+    pair.hub.endpoint(silent);
+    const attempt = (): Promise<unknown> =>
+      caught(
+        pair.web.connect({
+          peerDeviceId: silent,
+          purpose: 'pair',
+          pinnedPeerPublicKey: null,
+        }),
+      );
+    const attempts = [attempt(), attempt(), attempt(), attempt()];
+    expect(await attempt()).toMatchObject({ code: 'admission_refused' });
     await flush();
     scheduler.advance(15_000);
-    for (const attempt of attempts) {
-      await expect(attempt).rejects.toMatchObject({
-        code: 'handshake_timeout',
-      });
-    }
-    expect(manager.counts).toEqual({
-      sessions: 0,
-      initiators: 0,
-      responders: 0,
-    });
-    expect(scheduler.pending).toBe(0);
-    manager.dispose();
-
-    // An idle session closes after 45 s without inbound traffic, failing its requests.
-    const { pair, session, portablePeer } = await establish(scheduler);
-    pair.hub.filter = (event): Buffer[] =>
+    for (const result of await Promise.all(attempts))
+      expect(result).toMatchObject({ code: 'handshake_timeout' });
+    pair.hub.filter = (event): Buffer<ArrayBufferLike>[] =>
       event.from === pair.desktopKey.deviceId ? [] : [event.payload];
-    const pending = portablePeer.request('never-answered', null, {
-      timeoutMs: null,
-    });
+    const pending = caught(peer.request('hold', null, { timeoutMs: null }));
     await flush();
     scheduler.advance(60_000);
-    await expect(pending).rejects.toMatchObject({ reason: 'timeout' });
+    expect(await pending).toMatchObject({ reason: 'timeout' });
     expect(session.closeReason).toBe('timeout');
+    expect(pair.web.counts).toEqual(NO_CONNECTIONS);
+    expect(web.counts).toEqual(NO_CONNECTIONS);
     expect(scheduler.pending).toBe(0);
-    pair.desktop.dispose();
-    pair.portable.dispose();
   });
+
+  it('rejects an answer at its deadline before the timer fires', async (): Promise<void> => {
+    const scheduler = new ManualScheduler();
+    const { pair, web, fromDesktop } = await establish(scheduler);
+    const held: Buffer[] = [];
+    pair.hub.filter = (event): Buffer<ArrayBufferLike>[] => {
+      if (!fromDesktop(event)) return [event.payload];
+      held.push(event.payload);
+      return [];
+    };
+    const expiresAt = scheduler.now() + 1_000;
+    const onSettled = jest.fn();
+    const call = web.request('read', 1, { expiresAt, onSettled });
+    const answer = await waitFor(
+      (): Buffer | undefined => held[0],
+      'the answer',
+    );
+    const now = jest.spyOn(scheduler, 'now').mockReturnValue(expiresAt);
+    try {
+      pair.webEndpoint.deliver(pair.desktopKey.deviceId, answer);
+      await expect(call).rejects.toMatchObject({ code: 'timeout' });
+      expect(web.outstandingRequests).toBe(0);
+      expect(onSettled).toHaveBeenCalledTimes(1);
+    } finally {
+      now.mockRestore();
+    }
+    scheduler.advance(1_000);
+    expect(onSettled).toHaveBeenCalledTimes(1);
+  });
+
+  it('counts timed-out requests against the limit until each is answered or the session closes', async () => {
+    const scheduler = new ManualScheduler();
+    const { pair, web, fromDesktop, desktop } = await establish(scheduler);
+    const held: Buffer[] = [];
+    pair.hub.filter = (event): Buffer<ArrayBufferLike>[] => {
+      if (!fromDesktop(event)) return [event.payload];
+      held.push(event.payload);
+      return [];
+    };
+    let settled = 0;
+    const ask = (): Promise<unknown> =>
+      caught(
+        web.request('read', 1, {
+          timeoutMs: 1_000,
+          onSettled: () => (settled += 1),
+        }),
+      );
+    const asked = Array.from({ length: MAX_PENDING_RPC_REQUESTS }, ask);
+    await waitFor(() => held.length === MAX_PENDING_RPC_REQUESTS, 'answers');
+    scheduler.advance(1_000);
+    for (const answer of await Promise.all(asked))
+      expect(answer).toMatchObject({ code: 'timeout' });
+    expect(settled).toBe(0);
+    expect(await ask()).toMatchObject({ code: 'queue_full' });
+    expect(settled).toBe(1);
+    pair.hub.filter = (event): Buffer<ArrayBufferLike>[] => [event.payload];
+    const [firstAnswer] = held;
+    if (firstAnswer)
+      pair.webEndpoint.deliver(pair.desktopKey.deviceId, firstAnswer);
+    await waitFor(() => settled === 2, 'one late answer');
+    const admitted = ask();
+    await flush();
+    desktop.close();
+    pair.hub.disconnect(pair.desktopKey.deviceId);
+    expect(await admitted).toBeInstanceOf(RpcClosedError);
+    expect(settled).toBe(MAX_PENDING_RPC_REQUESTS + 2);
+    expect(web.outstandingRequests).toBe(0);
+  });
+
+  const PRIVATE = 'private-provider-detail';
+  const containing = (fields: object): unknown =>
+    expect.objectContaining(fields);
+  const failing = (message: string, operationFailure: object): RpcPublicError =>
+    Object.assign(new RpcPublicError(message), { operationFailure });
+  it.each<[string, () => Error, object, object]>([
+    [
+      'a known code',
+      (): RpcPublicError =>
+        new RpcPublicError(
+          'Open it there.',
+          'input.remote_pipeline_editor_refused',
+        ),
+      { code: 'input.remote_pipeline_editor_refused' },
+      {
+        appError: containing({
+          code: 'input.remote_pipeline_editor_refused',
+          recordedBy: 'main',
+          copy: containing({
+            title: 'The Pipeline Editor takes messages only on this computer.',
+          }),
+        }),
+      },
+    ],
+    [
+      'an unavailable background service',
+      (): RpcPublicError =>
+        new RpcPublicError(
+          'Host text.',
+          'external.background_service_unavailable',
+        ),
+      { code: 'external.background_service_unavailable' },
+      {
+        appError: containing({
+          code: 'external.remote_background_service_unavailable',
+          recordedBy: 'main',
+        }),
+      },
+    ],
+    [
+      'an invented code',
+      (): RpcPublicError => new RpcPublicError('Forged.', 'external.forged'),
+      { code: 'external.forged' },
+      {},
+    ],
+    [
+      'only a message',
+      (): RpcPublicError => new RpcPublicError('Legacy refusal.'),
+      { code: undefined, operationFailure: undefined },
+      {},
+    ],
+    [
+      'private details',
+      (): RpcPublicError =>
+        failing('Safe refusal.', {
+          status: 'unavailable',
+          code: PRIVATE,
+          effects: { diagnostic: PRIVATE },
+          retry: { kind: 'after_refresh', resource: PRIVATE, delayMs: 12 },
+        }),
+      {},
+      {
+        operationFailure: {
+          status: 'unavailable',
+          retry: {
+            kind: 'after_refresh',
+            resource: PAIRED_SESSION_REFRESH_RESOURCE,
+            delayMs: 12,
+          },
+          effects: 'unknown',
+        },
+      },
+    ],
+    [
+      'a conflict to read again',
+      (): RpcPublicError =>
+        failing('Plan changed.', {
+          status: 'conflict',
+          code: PRIVATE,
+          retry: { kind: 'after_refresh', resource: PRIVATE },
+        }),
+      {},
+      {
+        operationFailure: {
+          status: 'conflict',
+          retry: {
+            kind: 'after_refresh',
+            resource: PAIRED_SESSION_REFRESH_RESOURCE,
+          },
+          effects: 'unknown',
+        },
+      },
+    ],
+    [
+      'a failure that must not be retried',
+      (): RpcPublicError =>
+        failing('Never refusal.', {
+          status: 'unavailable',
+          code: PRIVATE,
+          retry: { kind: 'never' },
+        }),
+      {},
+      {
+        operationFailure: {
+          status: 'unavailable',
+          retry: { kind: 'never' },
+          effects: 'unknown',
+        },
+      },
+    ],
+  ])(
+    'passes on a refusal with %s without anything private',
+    async (_name, refusal, remote, shown) => {
+      jest
+        .spyOn(appErrorRecording, 'reportMainAppError')
+        .mockImplementation((value) => ({
+          error: { ...AppErrorSchema.parse(value), recordedBy: 'main' },
+          disposition: 'counted',
+        }));
+      const pair = await createPair();
+      const session = await pair.web.connect({
+        peerDeviceId: pair.desktopKey.deviceId,
+        purpose: 'control',
+        pinnedPeerPublicKey: pair.desktopKey.publicKey,
+      });
+      const handlers = {
+        onRequest: (): Promise<unknown> => Promise.reject(refusal()),
+        onEvent: ignore,
+      };
+      const peers = [
+        new DesktopRpcPeer(
+          await waitFor(() => pair.desktopIncoming[0], 'desktop session'),
+          handlers,
+        ),
+        new RpcPeer(session, handlers),
+      ];
+      const { message } = refusal();
+      for (const peer of peers) {
+        const refused = await caught(peer.request('ask', {}));
+        expect(refused).toMatchObject({ message, ...remote });
+        expect(JSON.stringify(refused)).not.toContain(PRIVATE);
+        if (peer instanceof DesktopRpcPeer)
+          expect(
+            JSON.parse(toIpcRejection('remote:call', refused).message),
+          ).toEqual({ v: 1, legacy: `RpcRemoteError: ${message}`, ...shown });
+      }
+    },
+  );
 });
 
-describe('relay client', () => {
+describe('the relay connection', () => {
   interface FakeSocket {
     url: string;
     protocols: string[];
@@ -1273,52 +1128,47 @@ describe('relay client', () => {
     closed: boolean;
   }
 
-  interface RelayHarness {
+  async function relay(refusal?: Error): Promise<{
     scheduler: ManualScheduler;
     sockets: FakeSocket[];
     minted: string[];
+    errors: string[];
     client: RelayClient;
-    ready: (
-      socket: FakeSocket,
-      features: string[] | undefined,
-      peers?: DeviceRelayDeviceInfo[],
-    ) => void;
-    failWith: (error: Error | null) => void;
-  }
-
-  function relayHarness(
-    options: {
-      retryable?: boolean;
-      onRelayError?: (code: string, message: string) => void;
-    } = {},
-  ): RelayHarness {
+    socket: (index: number) => FakeSocket;
+    pass: (ms: number) => Promise<void>;
+  }> {
     const scheduler = new ManualScheduler();
     const sockets: FakeSocket[] = [];
     const minted: string[] = [];
-    let failMint: Error | null = null;
-    const device = {
-      deviceId: FIXED_DEVICE_ID,
-      name: 'Browser',
-      platform: 'darwin' as const,
-      appVersion: '1.0.0',
-      publicKey: FIXED_PUBLIC_KEY,
-      acceptsRemoteControl: false,
-    };
+    const errors: string[] = [];
     const client = new RelayClient({
       kind: 'browser',
       scheduler,
-      mintToken: async (kind): Promise<DeviceRelayTokenResponse> => {
-        await Promise.resolve();
-        if (failMint) throw failMint;
+      mintToken: (kind): Promise<DeviceRelayTokenResponse> => {
         const token = `token-${minted.length + 1}`;
         minted.push(`${kind}:${token}`);
-        return {
+        if (refusal) return Promise.reject(refusal);
+        return Promise.resolve({
           token,
           relayUrl: 'wss://relay.example/ignored',
           expiresAt: new Date(scheduler.now() + 600_000).toISOString(),
-        };
+        });
       },
-      deviceInfo: (): typeof device => device,
+      deviceInfo: (): {
+        deviceId: string;
+        name: string;
+        platform: 'darwin';
+        appVersion: string;
+        publicKey: string;
+        acceptsRemoteControl: false;
+      } => ({
+        deviceId: FIXED_DEVICE_ID,
+        name: 'Browser',
+        platform: 'darwin',
+        appVersion: '1.0.0',
+        publicKey: FIXED_PUBLIC_KEY,
+        acceptsRemoteControl: false,
+      }),
       createSocket: (url, protocols, handlers): RelaySocket => {
         const socket: FakeSocket = {
           url,
@@ -1330,45 +1180,37 @@ describe('relay client', () => {
         sockets.push(socket);
         return {
           bufferedAmount: 0,
-          transmit: (data): void => {
-            socket.sent.push(data);
-          },
-          close: (): void => {
+          transmit: (data) => socket.sent.push(data),
+          close: () => {
             socket.closed = true;
           },
         };
       },
-      isRetryableTokenError: (): boolean => options.retryable ?? true,
-      onRelayError: options.onRelayError,
+      isRetryableTokenError: (): boolean => refusal === undefined,
+      onRelayError: (code): number => errors.push(code),
     });
-    const ready = (
-      socket: FakeSocket,
-      features: string[] | undefined,
-      peers: DeviceRelayDeviceInfo[] = [],
-    ): void => {
-      socket.handlers.onOpen();
-      socket.handlers.onText(
-        JSON.stringify({
-          type: 'ready',
-          deviceId: FIXED_DEVICE_ID,
-          peers,
-          ...(features ? { features } : {}),
-        }),
-      );
-    };
+    cleanups.push(() => client.stop());
+    client.start();
+    await flush();
     return {
       scheduler,
       sockets,
       minted,
+      errors,
       client,
-      ready,
-      failWith: (error: Error | null): void => {
-        failMint = error;
+      socket: (index) => {
+        const socket = sockets[index];
+        if (!socket) throw new Error(`No socket ${index}.`);
+        return socket;
+      },
+      pass: async (ms) => {
+        scheduler.advance(ms);
+        await flush();
       },
     };
   }
 
-  const peer: DeviceRelayDeviceInfo = {
+  const HOST: DeviceRelayDeviceInfo = {
     deviceId: 'AAAAAAAAAAAAAAAAAAAAAA',
     name: 'Host',
     platform: 'darwin',
@@ -1377,165 +1219,135 @@ describe('relay client', () => {
     publicKey: FIXED_PUBLIC_KEY,
     acceptsRemoteControl: true,
   };
+  const ready = (features: string[]): string =>
+    JSON.stringify({
+      type: 'ready',
+      deviceId: FIXED_DEVICE_ID,
+      peers: [HOST],
+      features,
+    });
 
-  it('mints a fresh token for every connection and requires device-kind', async () => {
-    const harness = relayHarness();
+  it('uses a new token for each connection and stops at a relay that cannot tell device kinds apart', async () => {
+    const { client, socket, sockets, minted, pass } = await relay();
     const offline: string[] = [];
-    harness.client.onPeerOffline((deviceId) => offline.push(deviceId));
-    harness.client.start();
-    await flush();
-    const first = harness.sockets[0];
-    if (!first) throw new Error('No socket.');
-    expect(first.url).toBe('wss://relay.example/v2/connect');
-    expect(first.protocols).toEqual([
-      DEVICE_RELAY_SUBPROTOCOL,
-      'canopy-relay-token.token-1',
+    client.onPeerOffline((deviceId) => offline.push(deviceId));
+    const first = socket(0);
+    expect([first.url, first.protocols]).toEqual([
+      'wss://relay.example/v2/connect',
+      [DEVICE_RELAY_SUBPROTOCOL, 'canopy-relay-token.token-1'],
     ]);
-    harness.ready(first, [DEVICE_RELAY_FEATURE_DEVICE_KIND], [peer]);
+    first.handlers.onOpen();
+    first.handlers.onText(ready([DEVICE_RELAY_FEATURE_DEVICE_KIND]));
     expect(JSON.parse(String(first.sent[0]))).toMatchObject({
       type: 'hello',
       device: { kind: 'browser', deviceId: FIXED_DEVICE_ID },
     });
-    expect(harness.client.connectionStatus).toBe('connected');
-    expect(harness.client.peers).toEqual([peer]);
-    expect(harness.client.sendFrame(peer.deviceId, new Uint8Array(20))).toBe(
-      true,
-    );
+    expect(client.connectionStatus).toBe('connected');
+    expect(client.peers).toEqual([HOST]);
+    const frame = new Uint8Array(20);
+    expect(client.sendFrame(HOST.deviceId, frame)).toBe(true);
     first.handlers.onClose();
-    expect(offline).toEqual([peer.deviceId]);
-    expect(harness.client.sendFrame(peer.deviceId, new Uint8Array(20))).toBe(
-      false,
-    );
-    harness.scheduler.advance(500);
-    await flush();
-    const second = harness.sockets[1];
-    if (!second) throw new Error('No reconnect.');
-    expect(second.protocols).toEqual([
-      DEVICE_RELAY_SUBPROTOCOL,
-      'canopy-relay-token.token-2',
-    ]);
-    expect(harness.minted).toEqual(['browser:token-1', 'browser:token-2']);
-    // A relay that does not advertise device-kind stops the client.
-    harness.ready(second, ['something-else']);
-    expect(harness.client.connectionStatus).toBe('unsupported');
-    expect(harness.client.lastError).toBeInstanceOf(RelayUnsupportedError);
+    expect(offline).toEqual([HOST.deviceId]);
+    expect(client.sendFrame(HOST.deviceId, frame)).toBe(false);
+    await pass(500);
+    const second = socket(1);
+    expect(second.protocols).toContain('canopy-relay-token.token-2');
+    second.handlers.onOpen();
+    second.handlers.onText(ready(['something-else']));
+    expect(client.connectionStatus).toBe('unsupported');
+    expect(client.lastError).toBeInstanceOf(RelayUnsupportedError);
     expect(second.closed).toBe(true);
-    harness.scheduler.advance(120_000);
-    await flush();
-    expect(harness.sockets).toHaveLength(2);
-    expect(harness.minted).toHaveLength(2);
+    await pass(120_000);
+    expect(sockets).toHaveLength(2);
+    expect(minted).toEqual(['browser:token-1', 'browser:token-2']);
   });
 
-  it('reports relay errors such as the account device cap, then retries at the longest backoff', async () => {
-    const errors: string[] = [];
-    const harness = relayHarness({
-      onRelayError: (code) => errors.push(code),
-    });
-    harness.client.start();
-    await flush();
-    const first = harness.sockets[0];
-    if (!first) throw new Error('No socket.');
-    first.handlers.onOpen();
-    first.handlers.onText(
+  it('reports the account device limit and waits longest before retrying', async () => {
+    const { client, socket, sockets, errors, pass } = await relay();
+    socket(0).handlers.onOpen();
+    socket(0).handlers.onText(
       JSON.stringify({
         type: 'error',
         code: 'too_many_devices',
         message: 'An account can connect at most 32 devices at once.',
       }),
     );
-    first.handlers.onClose();
+    socket(0).handlers.onClose();
     expect(errors).toEqual(['too_many_devices']);
-    expect(harness.client.connectionStatus).toBe('reconnecting');
-    // Contested: no new attempt before half the longest backoff.
-    harness.scheduler.advance(14_000);
-    await flush();
-    expect(harness.sockets).toHaveLength(1);
-    harness.scheduler.advance(16_000);
-    await flush();
-    expect(harness.sockets).toHaveLength(2);
-    expect(harness.minted).toHaveLength(2);
-    harness.client.stop();
+    expect(client.connectionStatus).toBe('reconnecting');
+    await pass(14_000);
+    expect(sockets).toHaveLength(1);
+    await pass(16_000);
+    expect(sockets).toHaveLength(2);
   });
 
-  it('reconnects when ready never arrives and stops on a permanent token refusal', async () => {
-    const harness = relayHarness();
-    harness.client.start();
-    await flush();
-    harness.scheduler.advance(15_000);
-    expect(harness.sockets[0]?.closed).toBe(true);
-    harness.scheduler.advance(1_000);
-    await flush();
-    expect(harness.sockets).toHaveLength(2);
-    harness.client.stop();
-    const refused = relayHarness({ retryable: false });
-    refused.failWith(new Error('entitlement_denied'));
-    refused.client.start();
-    await flush();
+  it('retries a relay that never gets ready but not a refused account', async () => {
+    const silent = await relay();
+    await silent.pass(15_000);
+    expect(silent.socket(0).closed).toBe(true);
+    await silent.pass(1_000);
+    expect(silent.sockets).toHaveLength(2);
+    const refused = await relay(new Error('entitlement_denied'));
     expect(refused.client.connectionStatus).toBe('failed');
     expect(refused.client.lastError?.message).toBe('entitlement_denied');
-    refused.scheduler.advance(120_000);
-    await flush();
+    await refused.pass(120_000);
     expect(refused.sockets).toHaveLength(0);
+    expect(refused.minted).toEqual(['browser:token-1']);
   });
 });
 
-describe('controller connection and pairing against a desktop host', () => {
-  interface HostOptions {
-    features?: HelloResult['features'];
-    chatState?: unknown;
-    servesPairHello?: boolean;
-    pairingSecret?: Buffer;
-    /** The host holds each hello until `releaseHello`. */
-    holdHello?: boolean;
-  }
+describe('controlling and pairing with a desktop host', () => {
+  const FEATURES = {
+    controllerProfiles: true,
+    pairingProof: true,
+    hostedDelegation: true,
+  };
+  const Invoke = z.object({ channel: z.string(), args: z.array(z.unknown()) });
 
-  interface HostHarness {
+  interface Host {
     scheduler: ManualScheduler;
+    hub: MemoryRelayHub;
     hostKey: DeviceKeyPair;
     controllerIdentity: DeviceIdentity;
-    invokes: Array<{ channel: string; args: unknown[] }>;
+    invokes: Array<z.infer<typeof Invoke>>;
     sends: unknown[];
     hellos: unknown[];
-    revokes: number[];
-    pairRequests: Array<{
-      params: Record<string, unknown>;
-      transcript: Buffer;
-      sas: string;
-    }>;
-    hostPeers: DesktopRpcPeer[];
-    hub: MemoryRelayHub;
-    host: DesktopSessionManager;
-    controllerSessions: RemoteSessionManager;
-    profile: ControllerProfile;
-    releaseSlow: () => void;
-    releaseHello: () => void;
+    revokes: { count: number };
+    pairRequests: Array<{ params: unknown; transcript: Buffer; sas: string }>;
+    peers: DesktopRpcPeer[];
+    releases: Array<() => void>;
+    connection: RemoteControllerConnection;
+    statuses: string[];
+    pair: (
+      proofSecret?: Uint8Array,
+      onShortAuthenticationString?: (code: string) => void,
+    ) => ReturnType<typeof pairWithHost>;
   }
 
-  async function hostHarness(options: HostOptions = {}): Promise<HostHarness> {
+  async function desktopHost(
+    options: {
+      features?: HelloResult['features'];
+      chatState?: unknown;
+      servesPairHello?: boolean;
+      pairingSecret?: Buffer;
+      holdHello?: boolean;
+      delegated?: boolean;
+    } = {},
+  ): Promise<Host> {
     const scheduler = new ManualScheduler();
     const hub = new MemoryRelayHub();
     const hostKey = generateDeviceKeyPair();
     const controllerIdentity = await generateDeviceIdentity();
-    const invokes: Array<{ channel: string; args: unknown[] }> = [];
+    const invokes: Host['invokes'] = [];
     const sends: unknown[] = [];
     const hellos: unknown[] = [];
-    const revokes: number[] = [];
-    const pairRequests: Array<{
-      params: Record<string, unknown>;
-      transcript: Buffer;
-      sas: string;
-    }> = [];
-    const hostPeers: DesktopRpcPeer[] = [];
-    // Held 'slow' calls, released oldest first.
+    const revokes = { count: 0 };
+    const pairRequests: Host['pairRequests'] = [];
+    const peers: DesktopRpcPeer[] = [];
     const releases: Array<() => void> = [];
-    const helloReleases: Array<() => void> = [];
-    const hello = (): HelloResult => ({
-      name: 'Host',
-      platform: 'darwin',
-      appVersion: '9.9.9',
-      version: { protocolVersion: 17, appVersion: '9.9.9' },
-      ...(options.features ? { features: options.features } : {}),
-    });
+    const statuses: string[] = [];
+    const held = (): Promise<void> =>
+      new Promise((resolve) => releases.push(resolve));
     const host = new DesktopSessionManager({
       transport: hub.endpoint(hostKey.deviceId),
       identity: (): DeviceKeyPair => hostKey,
@@ -1544,135 +1356,137 @@ describe('controller connection and pairing against a desktop host', () => {
           ? DESKTOP_GRANT
           : null,
       onIncomingSession: (session): void => {
+        const control = session.purpose === 'control';
         const peer = new DesktopRpcPeer(session, {
-          onEvent: (name, payload): void => {
-            sends.push([name, payload]);
-          },
+          onEvent: (name, payload): number => sends.push([name, payload]),
           onRequest: async (method, params): Promise<unknown> => {
             if (
               method === 'session.hello' &&
-              (session.purpose === 'control' || options.servesPairHello)
+              (control || options.servesPairHello)
             ) {
               hellos.push(params);
-              if (options.holdHello)
-                await new Promise<void>((resolve) => {
-                  helloReleases.push(resolve);
-                });
-              return hello();
-            }
-            if (method === 'pair.request' && session.purpose === 'pair') {
-              const record =
-                typeof params === 'object' && params !== null
-                  ? Object.fromEntries(Object.entries(params))
-                  : {};
-              pairRequests.push({
-                params: record,
-                transcript: session.handshake.transcriptHash,
-                sas: session.handshake.shortAuthenticationString,
-              });
-              const secret = options.pairingSecret;
-              const expected = secret
-                ? createHmac('sha256', secret)
-                    .update(
-                      Buffer.concat([
-                        Buffer.from(PAIR_PROOF_LABEL),
-                        session.handshake.transcriptHash,
-                      ]),
-                    )
-                    .digest('base64url')
-                : null;
+              if (options.holdHello) await held();
               return {
-                approved: expected === null || record.proof === expected,
+                name: 'Host',
+                platform: 'darwin',
+                appVersion: '9.9.9',
+                version: { protocolVersion: 17, appVersion: '9.9.9' },
+                ...(options.features ? { features: options.features } : {}),
+              };
+            }
+            if (method === 'pair.request' && !control) {
+              const { transcriptHash, shortAuthenticationString } =
+                session.handshake;
+              pairRequests.push({
+                params,
+                transcript: transcriptHash,
+                sas: shortAuthenticationString,
+              });
+              return {
+                approved:
+                  !options.pairingSecret ||
+                  z.looseObject({ proof: z.string() }).parse(params).proof ===
+                    pairProof(options.pairingSecret, transcriptHash),
                 name: 'Host',
                 platform: 'darwin',
               };
             }
-            if (method === 'pair.revoke' && session.purpose === 'control') {
-              revokes.push(Date.now());
-              // As the desktop: the session ends once the answer is out.
+            if (method === 'pair.revoke' && control) {
+              revokes.count += 1;
               setImmediate(() => peer.close('revoked'));
               return { revoked: true };
             }
-            if (method === 'ipc.invoke' && session.purpose === 'control') {
-              const call =
-                typeof params === 'object' && params !== null
-                  ? Object.fromEntries(Object.entries(params))
-                  : {};
-              const channel = String(call.channel);
-              const args = Array.isArray(call.args) ? call.args : [];
-              invokes.push({ channel, args });
-              if (channel === 'chat:get-state' && options.chatState)
+            if (method === 'ipc.invoke' && control) {
+              const call = Invoke.parse(params);
+              invokes.push(call);
+              if (call.channel === 'chat:get-state' && options.chatState)
                 return options.chatState;
-              if (channel === 'slow') {
-                await new Promise<void>((resolve) => {
-                  releases.push(resolve);
-                });
-              }
-              return { channel, args };
+              if (call.channel === 'slow') await held();
+              return call;
             }
             throw new RpcPublicError(`Unknown remote method ${method}.`);
           },
         });
-        hostPeers.push(peer);
+        peers.push(peer);
       },
     });
-    const controllerSessions = new RemoteSessionManager({
+    const sessions = new RemoteSessionManager({
       transport: hub.endpoint(controllerIdentity.deviceId),
       identity: (): DeviceIdentity => controllerIdentity,
       scheduler,
     });
-    const profile: ControllerProfile = {
-      kind: 'browser',
+    const controller: ControllerProfile = {
+      kind: options.delegated ? 'hosted' : 'browser',
       version: { protocolVersion: 17, appVersion: '1.0.0' },
       minVersion: 17,
     };
+    const connection = new RemoteControllerConnection({
+      sessions,
+      host: { deviceId: hostKey.deviceId, publicKey: hostKey.publicKey },
+      controller,
+      scheduler,
+      onStatusChange: (status): number => statuses.push(status),
+      onReconnected: (): number => statuses.push('back'),
+      ...(options.delegated
+        ? {
+            delegation: await signHostedDelegation(
+              await generateDeviceIdentity(),
+              controllerIdentity.publicKey,
+              scheduler.now() + 60_000,
+            ),
+          }
+        : {}),
+    });
+    cleanups.push(
+      () => host.dispose(),
+      () => sessions.dispose(),
+      () => connection.close(),
+    );
     return {
       scheduler,
-      revokes,
+      hub,
       hostKey,
       controllerIdentity,
       invokes,
       sends,
       hellos,
+      revokes,
       pairRequests,
-      hostPeers,
-      hub,
-      host,
-      controllerSessions,
-      profile,
-      releaseSlow: (): void => releases.shift()?.(),
-      releaseHello: (): void => helloReleases.shift()?.(),
+      peers,
+      releases,
+      connection,
+      statuses,
+      pair: (proofSecret, onShortAuthenticationString) =>
+        pairWithHost({
+          sessions,
+          hostDeviceId: hostKey.deviceId,
+          controller,
+          request: { name: 'Chrome on Mac', platform: 'darwin' },
+          scheduler,
+          ...(proofSecret ? { proofSecret } : {}),
+          ...(onShortAuthenticationString
+            ? { onShortAuthenticationString }
+            : {}),
+        }),
     };
   }
 
-  const fullFeatures = {
-    controllerProfiles: true,
-    pairingProof: true,
-    hostedDelegation: true,
-  };
+  const pairProof = (secret: Uint8Array, transcript: Uint8Array): string =>
+    createHmac('sha256', secret)
+      .update(Buffer.concat([Buffer.from(PAIR_PROOF_LABEL), transcript]))
+      .digest('base64url');
 
-  it('refuses a host without controller profiles and never retries with another version', async () => {
-    const harness = await hostHarness();
-    const statuses: string[] = [];
-    const connection = new RemoteControllerConnection({
-      sessions: harness.controllerSessions,
-      host: {
-        deviceId: harness.hostKey.deviceId,
-        publicKey: harness.hostKey.publicKey,
-      },
-      controller: harness.profile,
-      scheduler: harness.scheduler,
-      onStatusChange: (status): void => {
-        statuses.push(status);
-      },
-    });
-    const refusal = connection.connect();
-    await expect(refusal).rejects.toBeInstanceOf(HostUnsupportedError);
-    await expect(refusal).rejects.toMatchObject({
+  it('refuses an older host once, naming what it lacks', async () => {
+    const { connection, hellos, invokes, scheduler } = await desktopHost();
+    const refusal = await caught(connection.connect());
+    expect(refusal).toBeInstanceOf(HostUnsupportedError);
+    expect(refusal).toMatchObject({
       code: 'host_unsupported',
       missing: ['controllerProfiles'],
     });
-    expect(harness.hellos).toEqual([
+    scheduler.advance(120_000);
+    await flush();
+    expect(hellos).toEqual([
       {
         version: { protocolVersion: 17, appVersion: '1.0.0' },
         controller: { kind: 'browser', minVersion: 17 },
@@ -1681,865 +1495,272 @@ describe('controller connection and pairing against a desktop host', () => {
         expiries: true,
       },
     ]);
-    harness.scheduler.advance(120_000);
-    await flush();
-    expect(harness.hellos).toHaveLength(1);
     expect(connection.status).toBe('error');
     await expect(
       connection.transport.invoke('projects:load'),
     ).rejects.toMatchObject({ code: 'not_connected' });
-    expect(harness.invokes).toHaveLength(0);
-    harness.controllerSessions.dispose();
-    harness.host.dispose();
+    expect(invokes).toEqual([]);
+    const undelegated = await desktopHost({
+      features: { ...FEATURES, hostedDelegation: false },
+      delegated: true,
+    });
+    await expect(undelegated.connection.connect()).rejects.toMatchObject({
+      missing: ['hostedDelegation'],
+    });
   });
 
-  it('does not forward Persistent commands to an older host without support', async () => {
-    const harness = await hostHarness({
-      features: fullFeatures,
+  it('keeps Persistent Codex commands from an older host but passes the same text to other agents', async () => {
+    const { connection, invokes } = await desktopHost({
+      features: FEATURES,
       chatState: {
         tabsFile: {
           tabs: [
-            { id: 'first', providerType: 'claude' },
-            { id: 'second', providerType: 'codex', executionHarness: 'codex' },
+            { id: 'claude', providerType: 'claude' },
+            { id: 'codex', providerType: 'codex', executionHarness: 'codex' },
           ],
         },
       },
     });
-    const connection = new RemoteControllerConnection({
-      sessions: harness.controllerSessions,
-      host: {
-        deviceId: harness.hostKey.deviceId,
-        publicKey: harness.hostKey.publicKey,
-      },
-      controller: harness.profile,
-      scheduler: harness.scheduler,
-    });
-    try {
-      await connection.connect();
-      await expect(
-        connection.transport.invoke('chat:command', {
-          command: {
-            type: 'chat.send_message',
-            providerType: 'codex',
-            text: '/persistent Run the task',
-          },
-        }),
-      ).rejects.toMatchObject({ code: 'remote_arguments_refused' });
-      await expect(
-        connection.transport.invoke('chat:command', {
-          command: {
-            type: 'chat.patch_tab_settings',
-            patch: { modelConfig: { thinkingLevel: 'persistent' } },
-          },
-        }),
-      ).rejects.toMatchObject({ code: 'remote_arguments_refused' });
-      expect(harness.invokes).toHaveLength(0);
-      await connection.transport.invoke('chat:command', {
-        command: {
-          type: 'chat.send_message',
-          providerType: 'claude',
-          text: '/persistent Keep this text',
-          modelConfig: { thinkingLevel: 'high' },
-        },
-      });
-      expect(harness.invokes).toMatchObject([
+    await connection.connect();
+    const text = '/persistent Fix this';
+    const type = 'chat.send_message';
+    const scope = { projectId: 'project', worktreeId: 'task' };
+    for (const [allowed, command] of [
+      [false, { type, providerType: 'codex', text }],
+      [
+        false,
         {
-          channel: 'chat:command',
-          args: [
-            {
-              command: {
-                text: '/persistent Keep this text',
-              },
-            },
-          ],
+          type: 'chat.patch_tab_settings',
+          patch: { modelConfig: { thinkingLevel: 'persistent' } },
         },
-      ]);
-
-      const scope = { projectId: 'project', worktreeId: 'task' };
-      const send = (chatId: string, text: string): Promise<unknown> =>
-        connection.transport.invoke('chat:command', {
-          ...scope,
-          command: { type: 'chat.send_message', chatId, text },
-        });
-      await expect(
-        send('second', '/persistent Fix this'),
-      ).rejects.toMatchObject({
-        code: 'remote_arguments_refused',
-      });
-      await send('first', '/persistent Keep this literal');
-      await send('second', 'An ordinary send');
-      expect(harness.invokes.slice(1)).toMatchObject([
-        { channel: 'chat:get-state', args: [scope] },
-        { channel: 'chat:get-state', args: [scope] },
-        {
-          channel: 'chat:command',
-          args: [{ command: { text: '/persistent Keep this literal' } }],
-        },
-        {
-          channel: 'chat:command',
-          args: [{ command: { text: 'An ordinary send' } }],
-        },
-      ]);
-    } finally {
-      harness.controllerSessions.dispose();
-      harness.host.dispose();
+      ],
+      [false, { type, chatId: 'codex', text }],
+      [true, { type, providerType: 'claude', text }],
+      [true, { type, chatId: 'claude', text }],
+      [true, { type, chatId: 'codex', text: 'An ordinary send' }],
+    ] as const) {
+      invokes.length = 0;
+      const sent = await caught(
+        connection.transport.invoke('chat:command', { ...scope, command }),
+      );
+      const commands = invokes.filter(
+        ({ channel }) => channel === 'chat:command',
+      );
+      if (allowed)
+        expect(commands).toEqual([
+          { channel: 'chat:command', args: [{ ...scope, command }] },
+        ]);
+      else {
+        expect(sent).toMatchObject({ code: 'remote_arguments_refused' });
+        expect(commands).toEqual([]);
+      }
     }
   });
 
-  it('requires hostedDelegation when a delegation is sent', async () => {
-    const harness = await hostHarness({
-      features: {
-        controllerProfiles: true,
-        pairingProof: true,
-        hostedDelegation: false,
-      },
-    });
-    const root = await generateDeviceIdentity();
-    const delegation = await signHostedDelegation(
-      root,
-      harness.controllerIdentity.publicKey,
-      harness.scheduler.now() + 60_000,
-    );
-    const connection = new RemoteControllerConnection({
-      sessions: harness.controllerSessions,
-      host: {
-        deviceId: harness.hostKey.deviceId,
-        publicKey: harness.hostKey.publicKey,
-      },
-      controller: { ...harness.profile, kind: 'hosted' },
-      delegation,
-      scheduler: harness.scheduler,
-    });
-    await expect(connection.connect()).rejects.toMatchObject({
-      missing: ['hostedDelegation'],
-    });
-    harness.controllerSessions.dispose();
-    harness.host.dispose();
-  });
-
-  it('revokes its own pairing only on a host that advertises pair.revoke', async () => {
-    const without = await hostHarness({
-      features: {
-        controllerProfiles: true,
-        pairingProof: true,
-        hostedDelegation: true,
-      },
-    });
-    const old = new RemoteControllerConnection({
-      sessions: without.controllerSessions,
-      host: {
-        deviceId: without.hostKey.deviceId,
-        publicKey: without.hostKey.publicKey,
-      },
-      controller: without.profile,
-      scheduler: without.scheduler,
-    });
-    await old.connect();
-    await expect(old.revokeOwnPairing()).rejects.toMatchObject({
+  it('revokes its own pairing only on a host that supports it, even when the host hangs up at once', async () => {
+    const old = await desktopHost({ features: FEATURES });
+    await old.connection.connect();
+    await expect(old.connection.revokeOwnPairing()).rejects.toMatchObject({
       code: 'host_unsupported',
       missing: ['pairRevoke'],
     });
-    expect(without.revokes).toHaveLength(0);
-    old.close();
-    without.controllerSessions.dispose();
-    without.host.dispose();
-
-    const harness = await hostHarness({
-      features: {
-        controllerProfiles: true,
-        pairingProof: true,
-        hostedDelegation: true,
-        pairRevoke: true,
-      },
-    });
-    const connection = new RemoteControllerConnection({
-      sessions: harness.controllerSessions,
-      host: {
-        deviceId: harness.hostKey.deviceId,
-        publicKey: harness.hostKey.publicKey,
-      },
-      controller: harness.profile,
-      scheduler: harness.scheduler,
+    expect(old.revokes.count).toBe(0);
+    const { connection, hub, hostKey, revokes, scheduler } = await desktopHost({
+      features: { ...FEATURES, pairRevoke: true },
     });
     await connection.connect();
-    // The answer, the end notice and the abort that follows them arrive in
-    // one burst, as over a busy socket: the answer still settles the call.
     const held: Buffer[] = [];
-    harness.hub.filter = (event): Buffer[] => {
-      if (event.from !== harness.hostKey.deviceId) return [event.payload];
+    hub.filter = (event): Buffer<ArrayBufferLike>[] => {
+      if (event.from !== hostKey.deviceId) return [event.payload];
       held.push(event.payload);
       return event.payload[0] === 0x30 ? held.splice(0) : [];
     };
     await connection.revokeOwnPairing();
-    expect(harness.revokes).toHaveLength(1);
-    // The session ends with the pairing; nothing reconnects or resends.
     expect(connection.status).toBe('idle');
-    harness.scheduler.advance(120_000);
+    scheduler.advance(120_000);
     await flush();
-    expect(harness.revokes).toHaveLength(1);
-    harness.controllerSessions.dispose();
-    harness.host.dispose();
+    expect(revokes.count).toBe(1);
   });
 
-  it('exposes RemoteIpcTransport: invoke, send, filtered pushes and no replay after a drop', async () => {
-    const harness = await hostHarness({ features: fullFeatures });
-    let reconnected = 0;
-    const connection = new RemoteControllerConnection({
-      sessions: harness.controllerSessions,
-      host: {
-        deviceId: harness.hostKey.deviceId,
-        publicKey: harness.hostKey.publicKey,
-      },
-      controller: harness.profile,
-      scheduler: harness.scheduler,
-      onReconnected: (): void => {
-        reconnected += 1;
-      },
-    });
-    const hello = await connection.connect();
-    expect(hello.features).toEqual(fullFeatures);
-    const transport = connection.transport;
+  it('carries calls and pushes, reconnects without repeating a lost call, and stays away once ended', async () => {
+    const { connection, invokes, sends, peers, releases, scheduler, statuses } =
+      await desktopHost({ features: FEATURES });
+    expect((await connection.connect()).features).toEqual(FEATURES);
+    const { transport } = connection;
     expect(
       await transport.invoke('projects:load', { scope: 'all' }, 2),
     ).toEqual({ channel: 'projects:load', args: [{ scope: 'all' }, 2] });
     transport.send('chat:set-interest', { chatId: 'c1' });
-    const pushes: unknown[][] = [];
-    const unsubscribe = transport.on('chat:state-changed', (...args) =>
-      pushes.push(args),
-    );
-    const hostPeer = harness.hostPeers[0];
-    if (!hostPeer) throw new Error('No host session.');
-    hostPeer.notify('ipc.push', {
-      channel: 'chat:state-changed',
-      args: [{ chatId: 'c1' }],
-    });
-    hostPeer.notify('ipc.push', {
-      channel: 'chat:state-changed',
-      args: ['advisor-only'],
-      surface: 'app-advisor',
-    });
-    hostPeer.notify('ipc.push', { channel: 'other', args: [1] });
-    await waitFor(
-      () =>
-        pushes.length === 1 && harness.sends.length > 0 ? true : undefined,
-      'push and send',
-    );
-    await flush();
-    expect(pushes).toEqual([[{ chatId: 'c1' }]]);
-    expect(harness.sends).toEqual([
+    await waitFor(() => sends.length > 0, 'the send');
+    expect(sends).toEqual([
       ['ipc.send', { channel: 'chat:set-interest', args: [{ chatId: 'c1' }] }],
     ]);
+    const pushes: unknown[][] = [];
+    const channel = 'chat:state-changed';
+    const unsubscribe = transport.on(channel, (...args) => pushes.push(args));
+    for (const push of [
+      { channel, args: ['advisor-only'], surface: 'app-advisor' },
+      { channel: 'other', args: [1] },
+      { channel, args: [{ chatId: 'c1' }] },
+    ])
+      peers[0]?.notify('ipc.push', push);
+    await waitFor(() => pushes.length > 0, 'the push');
     unsubscribe();
-    unsubscribe();
-    hostPeer.notify('ipc.push', {
-      channel: 'chat:state-changed',
-      args: ['after'],
+    peers[0]?.notify('ipc.push', { channel, args: ['after'] });
+    await transport.invoke('projects:load');
+    expect(pushes).toEqual([[{ chatId: 'c1' }]]);
+
+    const slow = caught(transport.invoke('slow', 'mutation'));
+    await waitFor(() => releases.length === 1, 'the slow call');
+    peers[0]?.close('closed');
+    expect(await slow).toMatchObject({
+      name: 'RemoteTransportDisconnectedError',
+      outcome: 'unknown',
     });
-    await flush();
-    expect(pushes).toHaveLength(1);
-    // A drop while an invoke is in flight: unknown outcome, never replayed.
-    const slow = transport.invoke('slow', 'mutation');
-    await waitFor(
-      () =>
-        harness.invokes.some((call) => call.channel === 'slow')
-          ? true
-          : undefined,
-      'slow invoke',
-    );
-    hostPeer.close('closed');
-    await expect(slow).rejects.toBeInstanceOf(RemoteTransportDisconnectedError);
-    harness.releaseSlow();
-    harness.scheduler.advance(2_000);
-    await waitFor(
-      () => (connection.status === 'connected' ? true : undefined),
-      'reconnect',
-    );
-    expect(reconnected).toBe(1);
+    scheduler.advance(2_000);
+    await waitFor(() => statuses.includes('back'), 'the reconnect');
     expect(await transport.invoke('projects:load')).toEqual({
       channel: 'projects:load',
       args: [],
     });
-    expect(
-      harness.invokes.filter((call) => call.channel === 'slow'),
-    ).toHaveLength(1);
-    // A host ending the session on purpose stops reconnecting.
-    const second = harness.hostPeers[1];
-    second?.notify('session.ended', { reason: 'revoked' });
+    expect(invokes.filter((call) => call.channel === 'slow')).toHaveLength(1);
+
+    peers[1]?.notify('session.ended', { reason: 'revoked' });
     await flush();
-    second?.close('closed');
-    await waitFor(
-      () => (connection.status === 'error' ? true : undefined),
-      'ended',
-    );
+    peers[1]?.close('closed');
+    await waitFor(() => connection.status === 'error', 'the end');
     expect(connection.error).toMatchObject({ code: 'session_ended' });
-    harness.scheduler.advance(120_000);
+    scheduler.advance(120_000);
     await flush();
-    expect(harness.hostPeers).toHaveLength(2);
-    connection.close();
-    harness.controllerSessions.dispose();
-    harness.host.dispose();
+    expect(peers).toHaveLength(2);
   });
 
-  // CAN-9494 design rows 6-12: a timed invoke leaves the controller's queue
-  // at its deadline, its late answer is dropped, never given to a newer
-  // call, and it settles only when it really ends. Each row waits on what it
-  // checks: a recorded settle time or the settled list, never flush counts.
-  describe('timed invokes (CAN-9494)', () => {
-    interface Timed {
-      value: unknown;
-      /** The scheduler's time when the call resolved or rejected. */
-      at: number | undefined;
-    }
-    function timedCall(
-      transport: BrowserRemoteIpcTransport,
-      scheduler: ManualScheduler,
-      settled: string[],
-      label: string,
-      expiresIn = 20_000,
-    ): Timed {
-      const box: Timed = { value: 'pending', at: undefined };
-      const deadline = {
+  describe('a call with a deadline', () => {
+    const timed = (
+      { connection, scheduler }: Host,
+      expiresIn: number,
+    ): { answer: Promise<unknown>; settled: jest.Mock } => {
+      const settled = jest.fn();
+      const answer = connection.transport.invokeWithDeadline?.('slow', [], {
         expiresAt: scheduler.now() + expiresIn,
-        onSettled: (): void => {
-          settled.push(label);
-        },
-      };
-      const done = (value: unknown): void => {
-        box.value = value;
-        box.at = scheduler.now();
-      };
-      void (
-        transport.invokeWithDeadline
-          ? transport.invokeWithDeadline('slow', [label], deadline)
-          : transport.invoke('slow', label)
-      ).then(done, done);
-      return box;
-    }
-    const answered = (box: Timed): true | undefined =>
-      box.at === undefined ? undefined : true;
-
-    it('drops a timed invoke at its deadline, and settles it when it ends', async () => {
-      const harness = await hostHarness({ features: fullFeatures });
-      const connection = new RemoteControllerConnection({
-        sessions: harness.controllerSessions,
-        host: {
-          deviceId: harness.hostKey.deviceId,
-          publicKey: harness.hostKey.publicKey,
-        },
-        controller: harness.profile,
-        scheduler: harness.scheduler,
+        onSettled: settled,
       });
+      if (!answer) throw new Error('The transport takes no deadlines.');
+      return { answer: caught(answer), settled };
+    };
+
+    it('times out on time and never answers a later call with the late result', async () => {
+      const host = await desktopHost({ features: FEATURES });
+      const { connection, scheduler, releases } = host;
       await connection.connect();
-      const { transport } = connection;
-      const settled: string[] = [];
-      const timed = (label: string, expiresIn?: number): Timed =>
-        timedCall(transport, harness.scheduler, settled, label, expiresIn);
-      const slowCalls = (): number =>
-        harness.invokes.filter((call) => call.channel === 'slow').length;
-      const start = harness.scheduler.now();
-      // Row 6 (K2, K7): out until its deadline, then `timeout`, and the
-      // controller's queue is empty.
-      const first = timed('first');
-      await waitFor(() => (slowCalls() === 1 ? true : undefined), 'first');
-      // Checked synchronously at each step, so an early timer is caught.
-      harness.scheduler.advance(19_999);
-      expect(connection.pendingCalls).toBe(1);
-      harness.scheduler.advance(1);
-      expect(connection.pendingCalls).toBe(0);
-      await waitFor(() => answered(first), 'first timeout');
-      expect(first.at).toBe(start + 20_000);
-      expect(first.value).toMatchObject({ code: 'timeout' });
-      expect(connection.pendingCalls).toBe(0);
-      expect(settled).toEqual([]);
-      // Row 7 (K8): a newer call is out when the first one's late answer
-      // arrives. The late answer settles the first and goes nowhere else.
-      let second: unknown = 'pending';
-      const secondCall = transport.invoke('slow', 'second').then((value) => {
-        second = value;
-        return value;
-      });
-      await waitFor(() => (slowCalls() === 2 ? true : undefined), 'second');
-      harness.releaseSlow();
-      await waitFor(
-        () => (settled.includes('first') ? true : undefined),
-        'first settled',
-      );
-      expect(second).toBe('pending');
-      expect(connection.pendingCalls).toBe(1);
-      harness.releaseSlow();
-      expect(await secondCall).toEqual({ channel: 'slow', args: ['second'] });
-      // Row 8 (K3): no time left once the session is open: not sent, and it
-      // rejects and settles at once.
-      const expired = timed('expired', 0);
-      await waitFor(() => answered(expired), 'expired');
-      expect(expired.value).toMatchObject({ code: 'timeout' });
-      expect(settled).toEqual(['first', 'expired']);
-      expect(slowCalls()).toBe(2);
-      // Row 9 (K2): the time left bounds the call, not a fixed 20 s.
-      const third = timed('third', 5_000);
-      const thirdStart = harness.scheduler.now();
-      await waitFor(() => (slowCalls() === 3 ? true : undefined), 'third');
-      harness.scheduler.advance(4_999);
-      expect(connection.pendingCalls).toBe(1);
-      harness.scheduler.advance(1);
-      expect(connection.pendingCalls).toBe(0);
-      await waitFor(() => answered(third), 'third timeout');
-      expect(third.at).toBe(thirdStart + 5_000);
-      expect(third.value).toMatchObject({ code: 'timeout' });
-      expect(settled).toEqual(['first', 'expired']);
-      // Row 12 (K9): a timed-out call still out settles when the session
-      // closes.
-      connection.close();
-      await waitFor(
-        () => (settled.includes('third') ? true : undefined),
-        'third settled',
-      );
-      harness.controllerSessions.dispose();
-      harness.host.dispose();
-    });
-
-    // Row 10 (K4, #12445 finding 1): the deadline holds while the session is
-    // still opening, and the open goes on for other callers.
-    it('rejects and settles at the deadline while the session is still opening', async () => {
-      const harness = await hostHarness({
-        features: fullFeatures,
-        holdHello: true,
-      });
-      const connection = new RemoteControllerConnection({
-        sessions: harness.controllerSessions,
-        host: {
-          deviceId: harness.hostKey.deviceId,
-          publicKey: harness.hostKey.publicKey,
-        },
-        controller: harness.profile,
-        scheduler: harness.scheduler,
-      });
-      let open = false;
-      void connection.connect().then(() => {
-        open = true;
-      });
-      await waitFor(
-        () => (harness.hellos.length === 1 ? true : undefined),
-        'hello held',
-      );
-      const settled: string[] = [];
-      const start = harness.scheduler.now();
-      const held = timedCall(
-        connection.transport,
-        harness.scheduler,
-        settled,
-        'held',
-        5_000,
-      );
-      harness.scheduler.advance(4_999);
-      // Nothing is sent while the session opens, so give the rejection a
-      // moment of real time to show up if it came early.
-      await new Promise<void>((resolve) => setTimeout(resolve, 20));
-      expect(held.value).toBe('pending');
-      harness.scheduler.advance(1);
-      await waitFor(() => answered(held), 'held timeout');
-      expect(held.at).toBe(start + 5_000);
-      expect(held.value).toMatchObject({ code: 'timeout' });
-      expect(settled).toEqual(['held']);
-      expect(open).toBe(false);
-      // The session opens for everyone else; the expired call is never sent.
-      harness.releaseHello();
-      await waitFor(() => (open ? true : undefined), 'session open');
-      await expect(
-        connection.transport.invoke('fast', 'after'),
-      ).resolves.toEqual({ channel: 'fast', args: ['after'] });
-      expect(harness.invokes.map((call) => call.channel)).toEqual(['fast']);
-      connection.close();
-      harness.controllerSessions.dispose();
-      harness.host.dispose();
-    });
-
-    // Row 11 (K5): nothing to open: the call rejects and settles at once.
-    it('settles a timed invoke with no session to send it on', async () => {
-      const harness = await hostHarness({ features: fullFeatures });
-      const connection = new RemoteControllerConnection({
-        sessions: harness.controllerSessions,
-        host: {
-          deviceId: harness.hostKey.deviceId,
-          publicKey: harness.hostKey.publicKey,
-        },
-        controller: harness.profile,
-        scheduler: harness.scheduler,
-      });
-      const settled: string[] = [];
-      const lone = timedCall(
-        connection.transport,
-        harness.scheduler,
-        settled,
-        'lone',
-      );
-      await waitFor(() => answered(lone), 'lone');
-      expect(lone.value).toMatchObject({ code: 'not_connected' });
-      expect(settled).toEqual(['lone']);
-      expect(harness.invokes).toEqual([]);
-      harness.controllerSessions.dispose();
-      harness.host.dispose();
-    });
-  });
-
-  // CAN-9494 design rows 24, 25, 27 and 28 ([r2.2]): rpc-peer itself, on a
-  // session the test drives, so it can fill its queue, answer out of order
-  // and close. Each row waits on what it checks, never on flush counts.
-  describe('rpc-peer settle, cap and deadline (CAN-9494)', () => {
-    interface Driven {
-      peer: RpcPeer;
-      /** Request ids in the order they were sent. */
-      sent: number[];
-      answer: (id: number | undefined) => void;
-      close: () => void;
-    }
-    function drivenPeer(scheduler: SchedulerPort): Driven {
-      let deliver: (value: unknown) => void = () => undefined;
-      const closeListeners: Array<(reason: string) => void> = [];
-      const sent: number[] = [];
-      const session = {
-        lastReceivedAt: 0,
-        onMessage: (listener: (value: unknown) => void): (() => void) => {
-          deliver = listener;
-          return () => undefined;
-        },
-        onClose: (listener: (reason: string) => void): (() => void) => {
-          closeListeners.push(listener);
-          return () => undefined;
-        },
-        send: (message: { id?: unknown }): Promise<void> => {
-          if (typeof message.id === 'number') sent.push(message.id);
-          return Promise.resolve();
-        },
-        enqueue: () => ({ accepted: true, sent: Promise.resolve() }),
-        close: (reason: string): void => {
-          for (const listener of closeListeners.splice(0)) listener(reason);
-        },
-      } as unknown as SecureSession;
-      const peer = new RpcPeer(session, {
-        onRequest: (): Promise<unknown> => Promise.resolve(null),
-        onEvent: (): void => undefined,
-        scheduler,
-      });
-      return {
-        peer,
-        sent,
-        answer: (id): void => {
-          deliver({ kind: 'response', id, ok: true, value: id });
-        },
-        close: (): void => {
-          session.close('peer_closed');
-        },
-      };
-    }
-    /** A request's outcome and the scheduler time it came. */
-    interface Outcome {
-      value: unknown;
-      at: number | undefined;
-    }
-    function track(call: Promise<unknown>, scheduler: SchedulerPort): Outcome {
-      const box: Outcome = { value: 'pending', at: undefined };
-      const done = (value: unknown): void => {
-        box.value = value;
-        box.at = scheduler.now();
-      };
-      call.then(done, done);
-      return box;
-    }
-    const came = (box: Outcome): true | undefined =>
-      box.at === undefined ? undefined : true;
-
-    // Row 24 (K13): every timed-out request still out counts against the
-    // cap, with or without a callback, until its late answer or close.
-    it('counts every timed-out request against the cap until it ends', async () => {
-      const scheduler = new ManualScheduler();
-      const { peer, sent, answer, close } = drivenPeer(scheduler);
-      const settled: number[] = [];
-      const calls: Outcome[] = [];
-      for (let i = 0; i < MAX_PENDING_RPC_REQUESTS; i += 1) {
-        // Even ones ask to be settled; odd ones don't.
-        const onSettled =
-          i % 2 === 0
-            ? (): void => {
-                settled.push(i);
-              }
-            : undefined;
-        calls.push(
-          track(
-            peer.request('read', i, {
-              timeoutMs: 1_000,
-              ...(onSettled ? { onSettled } : {}),
-            }),
-            scheduler,
-          ),
-        );
-      }
-      // Checked synchronously at each step, so an early timer is caught.
-      scheduler.advance(999);
-      expect(peer.pendingRequests).toBe(MAX_PENDING_RPC_REQUESTS);
-      scheduler.advance(1);
-      expect(peer.pendingRequests).toBe(0);
-      expect(peer.outstandingRequests).toBe(MAX_PENDING_RPC_REQUESTS);
-      await waitFor(
-        () => (calls.every((call) => came(call)) ? true : undefined),
-        'all timed out',
-      );
-      expect(calls[0]?.value).toMatchObject({ code: 'timeout' });
-      expect(peer.outstandingRequests).toBe(MAX_PENDING_RPC_REQUESTS);
-      expect(settled).toEqual([]);
-      let refusedSettled = false;
-      const refused = track(
-        peer.request('read', 'over', {
-          timeoutMs: 1_000,
-          onSettled: (): void => {
-            refusedSettled = true;
-          },
-        }),
-        scheduler,
-      );
-      await waitFor(() => came(refused), 'refused');
-      // The caller gets the typed cap error at once: no time passed, and
-      // nothing was sent. Only a late answer or close frees a slot.
-      expect(refused.value).toBeInstanceOf(RemoteSessionError);
-      expect(refused.value).toMatchObject({ code: 'queue_full' });
-      expect(refused.at).toBe(scheduler.now());
-      expect(refusedSettled).toBe(true);
-      expect(sent).toHaveLength(MAX_PENDING_RPC_REQUESTS);
-      // A late answer to one without a callback frees its slot.
-      answer(sent[1]);
-      expect(peer.outstandingRequests).toBe(MAX_PENDING_RPC_REQUESTS - 1);
-      const admitted = track(
-        peer.request('read', 'admitted', { timeoutMs: 1_000 }),
-        scheduler,
-      );
-      await waitFor(
-        () => (sent.length === MAX_PENDING_RPC_REQUESTS + 1 ? true : undefined),
-        'admitted sent',
-      );
-      answer(sent[MAX_PENDING_RPC_REQUESTS]);
-      await waitFor(() => came(admitted), 'admitted answered');
-      expect(admitted.value).toBe(sent[MAX_PENDING_RPC_REQUESTS]);
-      // A late answer to one with a callback settles it and frees its slot.
-      answer(sent[0]);
-      expect(settled).toEqual([0]);
-      expect(peer.outstandingRequests).toBe(MAX_PENDING_RPC_REQUESTS - 2);
-      // Closing ends every one still out, settling those that asked.
-      close();
-      expect(peer.outstandingRequests).toBe(0);
-      expect(settled).toHaveLength(MAX_PENDING_RPC_REQUESTS / 2);
-    });
-
-    // Row 25 (K14): the caller's own expiresAt decides. A reply exactly at
-    // it, before the timer has run, is a timeout, settled once.
-    it("rejects a reply that lands exactly at the caller's expiresAt", async () => {
-      const clock = new ManualScheduler();
-      let skew = 0;
-      const scheduler: SchedulerPort = {
-        now: () => clock.now() + skew,
-        setTimeout: (callback, ms) => clock.setTimeout(callback, ms),
-        clearTimeout: (handle) => clock.clearTimeout(handle),
-        setInterval: (callback, ms) => clock.setInterval(callback, ms),
-        clearInterval: (handle) => clock.clearInterval(handle),
-        random: () => 0.5,
-      };
-      const { peer, sent, answer } = drivenPeer(scheduler);
-      // The caller set its deadline 1 s ahead, then took 300 ms to send.
-      const expiresAt = scheduler.now() + 1_000;
-      skew = 300;
-      let settles = 0;
-      const call = track(
-        peer.request('read', 'x', {
-          expiresAt,
-          onSettled: (): void => {
-            settles += 1;
-          },
-        }),
-        scheduler,
-      );
-      await waitFor(() => (sent.length === 1 ? true : undefined), 'sent');
-      // Exactly the caller's deadline; the timer (at 700 ms on its clock)
-      // hasn't run.
-      skew = 1_000;
-      answer(sent[0]);
-      await waitFor(() => came(call), 'answered');
-      expect(call.value).toMatchObject({ code: 'timeout' });
-      expect(settles).toBe(1);
-      expect(peer.outstandingRequests).toBe(0);
-      clock.advance(1_000);
-      expect(settles).toBe(1);
-    });
-
-    // Row 27 (K7, K8): a request given expiresAt times out at it, and its
-    // late answer settles it without reaching a newer request.
-    it('times out at expiresAt and drops the late answer', async () => {
-      const scheduler = new ManualScheduler();
-      const { peer, sent, answer } = drivenPeer(scheduler);
-      const settled: string[] = [];
-      const start = scheduler.now();
-      const first = track(
-        peer.request('read', 'first', {
-          expiresAt: start + 20_000,
-          onSettled: (): void => {
-            settled.push('first');
-          },
-        }),
-        scheduler,
-      );
-      // Checked synchronously at each step, so an early timer is caught.
+      const first = timed(host, 20_000);
+      await waitFor(() => releases.length === 1, 'the first call');
       scheduler.advance(19_999);
-      expect(peer.pendingRequests).toBe(1);
+      expect(connection.pendingCalls).toBe(1);
       scheduler.advance(1);
-      expect(peer.pendingRequests).toBe(0);
-      expect(peer.outstandingRequests).toBe(1);
-      await waitFor(() => came(first), 'first timeout');
-      expect(first.at).toBe(start + 20_000);
-      expect(first.value).toMatchObject({ code: 'timeout' });
-      expect(settled).toEqual([]);
-      const second = track(peer.request('read', 'second'), scheduler);
-      await waitFor(() => (sent.length === 2 ? true : undefined), 'second');
-      answer(sent[0]);
-      await waitFor(
-        () => (settled.includes('first') ? true : undefined),
-        'first settled',
-      );
-      expect(second.value).toBe('pending');
-      answer(sent[1]);
-      await waitFor(() => came(second), 'second answered');
-      expect(second.value).toBe(sent[1]);
-      expect(peer.outstandingRequests).toBe(0);
+      expect(await first.answer).toMatchObject({ code: 'timeout' });
+      expect(connection.pendingCalls).toBe(0);
+      expect(first.settled).not.toHaveBeenCalled();
+      let answered = false;
+      const second = connection.transport.invoke('slow', 'second');
+      void second.then(() => (answered = true));
+      await waitFor(() => releases.length === 2, 'the second call');
+      releases[0]?.();
+      await waitFor(() => first.settled.mock.calls.length, 'the late answer');
+      expect(answered).toBe(false);
+      releases[1]?.();
+      expect(await second).toEqual({ channel: 'slow', args: ['second'] });
+      const expired = timed(host, 0);
+      expect(await expired.answer).toMatchObject({ code: 'timeout' });
+      expect(expired.settled).toHaveBeenCalledTimes(1);
+      expect(releases).toHaveLength(2);
+      expect(first.settled).toHaveBeenCalledTimes(1);
+      const closing = timed(host, 1_000);
+      await waitFor((): boolean => releases.length === 3, 'the closing call');
+      scheduler.advance(1_000);
+      expect(await closing.answer).toMatchObject({ code: 'timeout' });
+      expect(closing.settled).not.toHaveBeenCalled();
+      connection.close();
+      expect(closing.settled).toHaveBeenCalledTimes(1);
     });
 
-    // Row 28 (K9): closing settles every late request.
-    it('settles every late request when the session closes', async () => {
-      const scheduler = new ManualScheduler();
-      const { peer, close } = drivenPeer(scheduler);
-      const settled: string[] = [];
-      const calls = ['a', 'b'].map((label) =>
-        track(
-          peer.request('read', label, {
-            timeoutMs: 1_000,
-            onSettled: (): void => {
-              settled.push(label);
-            },
-          }),
-          scheduler,
-        ),
-      );
-      scheduler.advance(1_000);
-      await waitFor(
-        () => (calls.every((call) => came(call)) ? true : undefined),
-        'timed out',
-      );
-      expect(settled).toEqual([]);
-      expect(peer.outstandingRequests).toBe(2);
-      close();
-      expect(settled).toEqual(['a', 'b']);
-      expect(peer.outstandingRequests).toBe(0);
+    it('is never sent when the session opens too late or was never opened', async () => {
+      const host = await desktopHost({ features: FEATURES, holdHello: true });
+      const lone = timed(host, 5_000);
+      expect(await lone.answer).toMatchObject({ code: 'not_connected' });
+      expect(lone.settled).toHaveBeenCalledTimes(1);
+      const connecting = host.connection.connect();
+      await waitFor(() => host.releases.length === 1, 'the hello');
+      const waiting = timed(host, 5_000);
+      host.scheduler.advance(5_000);
+      expect(await waiting.answer).toMatchObject({ code: 'timeout' });
+      expect(waiting.settled).toHaveBeenCalledTimes(1);
+      host.releases[0]?.();
+      await connecting;
+      await host.connection.transport.invoke('fast');
+      expect(host.invokes.map((call) => call.channel)).toEqual(['fast']);
     });
   });
 
-  it('pairs with a transcript-bound proof or with SAS comparison', async () => {
-    const secret = randomBytes(32);
-    const harness = await hostHarness({
-      features: fullFeatures,
+  it('pairs with the scanned secret or by comparing codes, and not with a wrong secret', async () => {
+    const pairingSecret = randomBytes(32);
+    const host = await desktopHost({
+      features: FEATURES,
       servesPairHello: true,
-      pairingSecret: secret,
+      pairingSecret,
     });
     const shown: string[] = [];
-    const proofResult = await pairWithHost({
-      sessions: harness.controllerSessions,
-      hostDeviceId: harness.hostKey.deviceId,
-      controller: harness.profile,
-      request: { name: 'Chrome on Mac', platform: 'darwin' },
-      proofSecret: secret,
-      onShortAuthenticationString: (code) => shown.push(code),
-      scheduler: harness.scheduler,
-    });
-    const hostView = harness.pairRequests[0];
-    if (!hostView) throw new Error('No pair request.');
-    expect(proofResult).toMatchObject({
+    const paired = await host.pair(pairingSecret, (code) => shown.push(code));
+    const seen = host.pairRequests[0];
+    if (!seen) throw new Error('No pair request.');
+    expect(paired).toMatchObject({
       approved: true,
       method: 'proof',
-      hostPublicKey: harness.hostKey.publicKey,
+      hostPublicKey: host.hostKey.publicKey,
       hostName: 'Host',
+      shortAuthenticationString: seen.sas,
     });
-    expect(proofResult.shortAuthenticationString).toBe(hostView.sas);
-    expect(Buffer.from(proofResult.transcriptHash)).toEqual(
-      hostView.transcript,
-    );
-    expect(hostView.params).toEqual({
+    expect(Buffer.from(paired.transcriptHash)).toEqual(seen.transcript);
+    expect(seen.params).toEqual({
       kind: 'browser',
       name: 'Chrome on Mac',
       platform: 'darwin',
-      proof: createHmac('sha256', secret)
-        .update(
-          Buffer.concat([Buffer.from(PAIR_PROOF_LABEL), hostView.transcript]),
-        )
-        .digest('base64url'),
+      proof: pairProof(pairingSecret, seen.transcript),
     });
-    expect(shown).toEqual([hostView.sas]);
-    // A proof from another secret does not approve.
-    const wrong = await pairWithHost({
-      sessions: harness.controllerSessions,
-      hostDeviceId: harness.hostKey.deviceId,
-      controller: harness.profile,
-      request: { name: 'Chrome on Mac', platform: 'darwin' },
-      proofSecret: randomBytes(32),
-      scheduler: harness.scheduler,
-    });
-    expect(wrong.approved).toBe(false);
-    harness.controllerSessions.dispose();
-    harness.host.dispose();
+    expect(shown).toEqual([seen.sas]);
+    expect((await host.pair(randomBytes(32))).approved).toBe(false);
 
-    const sasHarness = await hostHarness({
-      features: fullFeatures,
+    const comparing = await desktopHost({
+      features: FEATURES,
       servesPairHello: true,
     });
-    const sas = await pairWithHost({
-      sessions: sasHarness.controllerSessions,
-      hostDeviceId: sasHarness.hostKey.deviceId,
-      controller: sasHarness.profile,
-      request: { name: 'Chrome on Mac', platform: 'darwin' },
-      scheduler: sasHarness.scheduler,
-    });
-    expect(sas).toMatchObject({ approved: true, method: 'sas' });
-    expect(sasHarness.pairRequests[0]?.params.proof).toBeUndefined();
-    expect(sas.shortAuthenticationString).toBe(sasHarness.pairRequests[0]?.sas);
-    sasHarness.controllerSessions.dispose();
-    sasHarness.host.dispose();
+    const compared = await comparing.pair();
+    expect(compared).toMatchObject({ approved: true, method: 'sas' });
+    expect(comparing.pairRequests).toMatchObject([
+      { sas: compared.shortAuthenticationString },
+    ]);
+    expect(comparing.pairRequests[0]?.params).not.toHaveProperty('proof');
   });
 
-  it('never sends a proof to a host that cannot verify one', async () => {
-    for (const options of [
-      {
-        features: {
-          controllerProfiles: true,
-          pairingProof: false,
-          hostedDelegation: false,
-        },
-        servesPairHello: true,
-      },
-      { features: fullFeatures, servesPairHello: false },
-    ]) {
-      const harness = await hostHarness(options);
-      await expect(
-        pairWithHost({
-          sessions: harness.controllerSessions,
-          hostDeviceId: harness.hostKey.deviceId,
-          controller: harness.profile,
-          request: { name: 'Chrome on Mac', platform: 'darwin' },
-          proofSecret: randomBytes(32),
-          scheduler: harness.scheduler,
-        }),
-      ).rejects.toBeInstanceOf(HostUnsupportedError);
-      expect(harness.pairRequests).toHaveLength(0);
-      harness.controllerSessions.dispose();
-      harness.host.dispose();
-    }
-  });
+  it.each([
+    [
+      'says it cannot check one',
+      { features: { ...FEATURES, pairingProof: false }, servesPairHello: true },
+    ],
+    ['answers no pairing hello', { features: FEATURES }],
+  ])(
+    'never sends a pairing proof to a host that %s',
+    async (_name, options) => {
+      const host = await desktopHost(options);
+      await expect(host.pair(randomBytes(32))).rejects.toBeInstanceOf(
+        HostUnsupportedError,
+      );
+      expect(host.pairRequests).toEqual([]);
+    },
+  );
 });
 
-describe('a daemon failure reference through main, preload and the renderer (CAN-8606)', () => {
+describe('the reference a person quotes for a failure', () => {
   const REFERENCE = 'ERR-0123ABCD';
   const CHANNEL = 'mcp-servers:rewrite-refs';
   const FAILURE = {
@@ -2547,22 +1768,20 @@ describe('a daemon failure reference through main, preload and the renderer (CAN
     message: "Couldn't move every project and chat to the new MCP server.",
     code: 'core.catalog.mcpServer.rewriteIncomplete',
     retry: { kind: 'never' },
+    referenceId: REFERENCE,
+  } as const;
+  const MISSING = {
+    kind: 'not_found',
+    message: "Couldn't find that folder.",
+    retry: { kind: 'never' },
+    referenceId: REFERENCE,
   } as const;
 
-  let report: jest.SpiedFunction<typeof appErrorRecording.reportMainAppError>;
-  beforeEach(() => {
-    report = jest.spyOn(appErrorRecording, 'reportMainAppError');
-  });
-  afterEach(() => {
-    report.mockRestore();
-    Reflect.deleteProperty(globalThis, 'window');
-  });
-
-  /** Main's rejection as Electron hands it to preload, then to the renderer. */
   function presented(thrown: unknown): {
     reported: AppError | undefined;
     rendered: AppError | undefined;
   } {
+    const report = jest.spyOn(appErrorRecording, 'reportMainAppError');
     const rejection = toIpcRejection(CHANNEL, thrown);
     let restored: unknown;
     try {
@@ -2580,309 +1799,223 @@ describe('a daemon failure reference through main, preload and the renderer (CAN
         resolveOperationFailure: preloadAppErrors.resolveIpcOperationFailure,
       },
     });
-    const reported = AppErrorSchema.safeParse(report.mock.calls.at(-1)?.[0]);
     return {
-      reported: reported.success ? reported.data : undefined,
+      reported: AppErrorSchema.safeParse(report.mock.calls.at(-1)?.[0]).data,
       rendered: rendererAppErrors.resolveIpcAppError(restored),
     };
   }
 
-  it("keeps the daemon's reference in main's report, preload's appErrors.resolve lookup and the renderer's error", () => {
-    const { reported, rendered } = presented(
-      new CanopyClientError({ ...FAILURE, referenceId: REFERENCE }),
+  const routed = (
+    daemon: CanopyClientError,
+    operation: 'directory' | 'roots' = 'directory',
+  ): CanopyOperationError =>
+    normalizeDaemonFilesError(
+      operation,
+      normalizeDaemonFilesError(operation, daemon),
     );
-    expect(reported?.referenceId).toBe(REFERENCE);
-    expect(rendered?.referenceId).toBe(REFERENCE);
-    expect(rendered?.code).toBe(reported?.code);
-  });
-
-  it('gives a reference from anything but a daemon client, or a malformed one, a new reference of its own', () => {
-    const malformed = new CanopyClientError(FAILURE);
-    Object.defineProperty(malformed, 'payload', {
-      value: { ...FAILURE, referenceId: 'ERR-forged' },
-    });
-    for (const thrown of [
-      new CanopyOperationError({ ...FAILURE, referenceId: REFERENCE }),
-      Object.assign(new Error(FAILURE.message), {
-        payload: { ...FAILURE, referenceId: REFERENCE },
-      }),
-      malformed,
-    ]) {
-      const { reported, rendered } = presented(thrown);
-      expect(reported?.referenceId).toMatch(/^ERR-[0-9A-HJKMNP-TV-Z]{8}$/);
-      expect(reported?.referenceId).not.toBe(REFERENCE);
-      expect(rendered?.referenceId).toBe(reported?.referenceId);
+  function thrownBy(
+    rethrow: (error: unknown) => never,
+    error: unknown,
+  ): unknown {
+    try {
+      rethrow(error);
+    } catch (thrown) {
+      return thrown;
     }
-  });
-
-  it("keeps each failure's daemon reference when matching failures share one report", () => {
-    // Capture is off in tests, so the report is given the shape the handler
-    // returns for a matching report (handler.ts report(): the first
-    // failure's reference, already recorded).
-    report.mockImplementationOnce((value) => ({
-      error: {
-        ...AppErrorSchema.parse(value),
-        referenceId: 'ERR-AAAAAAAA',
-        recordedBy: 'main' as const,
-      },
-      disposition: 'counted',
-    }));
-    const { rendered } = presented(
-      new CanopyClientError({ ...FAILURE, referenceId: 'ERR-BBBBBBBB' }),
-    );
-    expect(rendered?.referenceId).toBe('ERR-BBBBBBBB');
-    expect(rendered?.recordedBy).toBe('main');
-  });
-
-  describe('a routed Files refusal and the legacy rethrows', () => {
-    const ROUTED = 'ERR-AAAAAAAA';
-    /** The route normalizes once per attempt and again as the read fails. */
-    function routed(
-      daemon: CanopyClientError,
-      operation: 'directory' | 'roots' = 'directory',
-    ): CanopyOperationError {
-      return normalizeDaemonFilesError(
-        operation,
-        normalizeDaemonFilesError(operation, daemon),
-      );
-    }
-    function thrownBy(
-      rethrow: (error: unknown) => never,
-      error: unknown,
-    ): unknown {
-      try {
-        rethrow(error);
-      } catch (thrown) {
-        return thrown;
-      }
-      throw new Error('The rethrow returned');
-    }
-    /** What the renderer shows, less the reference and the time it was made. */
-    function shown(thrown: unknown): Record<string, unknown> {
-      const { rendered } = presented(thrown);
-      const rest: Record<string, unknown> = { ...rendered };
-      Reflect.deleteProperty(rest, 'referenceId');
-      Reflect.deleteProperty(rest, 'occurredAt');
-      return rest;
-    }
-
-    const refused = (): CanopyOperationError =>
+    throw new Error('The rethrow returned');
+  }
+  const missing = (): CanopyOperationError =>
+    routed(new CanopyClientError(MISSING));
+  const rootChanged = (): unknown =>
+    thrownBy(
+      rethrowLegacyFileIndexError,
       routed(
         new CanopyClientError({
-          kind: 'not_found',
-          message: "Couldn't find that folder.",
-          retry: { kind: 'never' },
-          referenceId: ROUTED,
-        }),
-      );
-    const rootChanged = (): CanopyOperationError =>
-      routed(
-        new CanopyClientError({
-          kind: 'not_found',
+          ...MISSING,
           code: 'worker.filesystem.roots.notFound',
           message: 'That root is gone.',
-          retry: { kind: 'never' },
-          referenceId: ROUTED,
         }),
         'roots',
-      );
-
-    it.each([
-      ['the normalized refusal', (): unknown => refused()],
-      [
-        'the file-tree rethrow',
-        (): unknown => thrownBy(rethrowLegacyFileTreeError, refused()),
-      ],
-      [
-        "file-index:get's rethrow of a changed root",
-        (): unknown => thrownBy(rethrowLegacyFileIndexError, rootChanged()),
-      ],
-      [
-        'the file-preview rethrow',
-        (): unknown => thrownBy(rethrowLegacyFileReadError, refused()),
-      ],
-    ])("keeps the daemon's reference on %s", (_path, thrown) => {
-      const { reported, rendered } = presented(thrown());
-      expect(reported?.referenceId).toBe(ROUTED);
-      expect(rendered?.referenceId).toBe(ROUTED);
-    });
-
-    it('presents each legacy rethrow exactly as it did before the reference was carried', () => {
-      const before = classifyError(
-        new Error('That root is gone.'),
-        'external.state_changed',
-      );
-      expect(
-        shown(thrownBy(rethrowLegacyFileIndexError, rootChanged())),
-      ).toEqual(shown(before));
-      expect(shown(before)).toMatchObject({ code: 'external.state_changed' });
-
-      const full = routed(
-        new CanopyClientError({
-          kind: 'resource_exhausted',
-          message: 'The disk is full.',
-          details: { errno: 'ENOSPC' },
-          retry: { kind: 'never' },
-          referenceId: ROUTED,
-        }),
-      );
-      const fullBefore = Object.assign(new Error('The disk is full.'), {
-        code: 'ENOSPC',
-      });
-      const fullAfter = thrownBy(rethrowLegacyFileTreeError, full);
-      expect(fullAfter).toMatchObject({
-        message: 'The disk is full.',
-        code: 'ENOSPC',
-      });
-      expect(shown(fullAfter)).toEqual(shown(fullBefore));
-
-      expect(shown(thrownBy(rethrowLegacyFileReadError, full))).toEqual(
-        shown(new Error('The disk is full.')),
-      );
-    });
-
-    it('never presents a code the operation does not declare', () => {
-      const failure = routed(
-        new CanopyClientError({
-          ...FAILURE,
-          retry: { kind: 'same_request' },
-          referenceId: ROUTED,
-        }),
-      );
-      expect(readIpcOperationFailure(failure)).toEqual({
-        status: 'unavailable',
-        retry: { kind: 'never' },
-      });
-      const legacy = [
-        thrownBy(rethrowLegacyFileTreeError, failure),
-        thrownBy(rethrowLegacyFileIndexError, failure),
-        thrownBy(rethrowLegacyFileReadError, failure),
-      ];
-      for (const thrown of legacy)
-        expect(readIpcOperationFailure(thrown)).toBeUndefined();
-      for (const thrown of [failure, ...legacy]) {
-        const { reported, rendered } = presented(thrown);
-        expect(JSON.stringify([reported, rendered])).not.toContain(
-          FAILURE.code,
-        );
-      }
-    });
-
-    it('ignores a daemon error carried under any other key, the global-registry symbol included', () => {
-      const spoof = new Error("Couldn't find that folder.");
-      Object.defineProperty(spoof, Symbol.for('canopy.daemonClientError'), {
-        value: new CanopyClientError({
-          kind: 'not_found',
-          message: "Couldn't find that folder.",
-          retry: { kind: 'never' },
-          referenceId: ROUTED,
-        }),
-      });
-      expect(carriedDaemonError(spoof)).toBeUndefined();
-      const { reported, rendered } = presented(spoof);
-      expect(reported?.referenceId).toMatch(/^ERR-[0-9A-HJKMNP-TV-Z]{8}$/);
-      expect(reported?.referenceId).not.toBe(ROUTED);
-      expect(rendered?.referenceId).toBe(reported?.referenceId);
-    });
-
-    it("still rethrows an in-process failure's host error, and carries nothing without a daemon error", () => {
-      const host = new Error('ENOENT: no such file or directory');
-      const local = new CanopyOperationError(
-        { kind: 'not_found', message: 'Missing.', retry: { kind: 'never' } },
-        host,
-      );
-      expect(thrownBy(rethrowLegacyFileTreeError, local)).toBe(host);
-      expect(thrownBy(rethrowLegacyFileReadError, local)).toBe(host);
-      const bare = thrownBy(
-        rethrowLegacyFileTreeError,
-        new CanopyOperationError({
-          kind: 'not_found',
-          message: 'Missing.',
-          retry: { kind: 'never' },
-        }),
-      );
-      expect(bare).toBeInstanceOf(Error);
-      expect(carriedDaemonError(bare)).toBeUndefined();
-      expect(bare).not.toHaveProperty('cause');
-    });
-  });
-});
-
-describe("a paired host's failure reference on the controlling desktop (CAN-8606)", () => {
-  const REFERENCE_SHAPE = /^ERR-[0-9A-HJKMNP-TV-Z]{8}$/;
-  let merging:
-    | jest.SpiedFunction<typeof appErrorRecording.reportMainAppError>
-    | undefined;
-  afterEach(() => {
-    merging?.mockRestore();
-    merging = undefined;
-  });
-  const CODE = 'input.remote_pipeline_editor_refused';
-  // A paired window's calls reject on this computer through this channel.
-  const CHANNEL = 'remote-control:invoke';
-
-  /** The app error a rejection carrier holds, as the renderer would read it. */
-  function carriedAppError(rejection: Error): AppError | undefined {
-    const carrier: unknown = JSON.parse(rejection.message);
-    const appError = AppErrorSchema.safeParse(
-      typeof carrier === 'object' && carrier !== null
-        ? Reflect.get(carrier, 'appError')
-        : undefined,
+      ),
     );
-    return appError.success ? appError.data : undefined;
-  }
 
-  /** A desktop host and a controlling desktop, paired over a memory relay. */
+  it.each<[string, () => unknown]>([
+    [
+      'a background service failure',
+      (): CanopyClientError => new CanopyClientError(FAILURE),
+    ],
+    ['a Files refusal', missing],
+    [
+      'a file tree refusal',
+      (): unknown => thrownBy(rethrowLegacyFileTreeError, missing()),
+    ],
+    ['a changed root', rootChanged],
+    [
+      'a file preview refusal',
+      (): unknown => thrownBy(rethrowLegacyFileReadError, missing()),
+    ],
+  ])('stays the same from the service to the window: %s', (_name, thrown) => {
+    const { reported, rendered } = presented(thrown());
+    expect(reported?.referenceId).toBe(REFERENCE);
+    expect(rendered).toMatchObject({
+      referenceId: REFERENCE,
+      code: reported?.code,
+    });
+  });
+
+  it.each<[string, () => unknown]>([
+    [
+      'an in-process failure',
+      (): CanopyOperationError => new CanopyOperationError(FAILURE),
+    ],
+    [
+      'a lookalike error',
+      (): Error =>
+        Object.assign(new Error(FAILURE.message), { payload: FAILURE }),
+    ],
+    [
+      'a malformed reference',
+      (): CanopyClientError =>
+        Object.defineProperty(new CanopyClientError(FAILURE), 'payload', {
+          value: { ...FAILURE, referenceId: 'ERR-forged' },
+        }),
+    ],
+    [
+      'a forged carrier',
+      (): Error =>
+        Object.defineProperty(
+          new Error(MISSING.message),
+          Symbol.for('canopy.daemonClientError'),
+          { value: new CanopyClientError(MISSING) },
+        ),
+    ],
+  ])('is new for %s', (_name, thrown) => {
+    const { reported, rendered } = presented(thrown());
+    expect(reported?.referenceId).toMatch(NEW_REFERENCE);
+    expect(reported?.referenceId).not.toBe(REFERENCE);
+    expect(rendered?.referenceId).toBe(reported?.referenceId);
+  });
+
+  const shareReports = (): void => {
+    jest
+      .spyOn(appErrorRecording, 'reportMainAppError')
+      .mockImplementation((value) => ({
+        error: {
+          ...AppErrorSchema.parse(value),
+          referenceId: 'ERR-AAAAAAAA',
+          recordedBy: 'main',
+        },
+        disposition: 'counted',
+      }));
+  };
+
+  it('stays its own when matching failures share one report', () => {
+    shareReports();
+    expect(presented(new CanopyClientError(FAILURE)).rendered).toMatchObject({
+      referenceId: REFERENCE,
+      recordedBy: 'main',
+    });
+  });
+
+  it('comes with what older file screens show: a changed root, a full disk, the local error, and no undeclared code', () => {
+    expect(presented(rootChanged()).rendered).toMatchObject({
+      code: 'external.state_changed',
+    });
+    const full = routed(
+      new CanopyClientError({
+        ...MISSING,
+        kind: 'resource_exhausted',
+        message: 'The disk is full.',
+        details: { errno: 'ENOSPC' },
+      }),
+    );
+    expect(thrownBy(rethrowLegacyFileTreeError, full)).toMatchObject({
+      message: 'The disk is full.',
+      code: 'ENOSPC',
+    });
+    const undeclared = routed(
+      new CanopyClientError({ ...FAILURE, retry: { kind: 'same_request' } }),
+    );
+    expect(readIpcOperationFailure(undeclared)).toEqual({
+      status: 'unavailable',
+      retry: { kind: 'never' },
+    });
+    const cause = new Error('ENOENT: no such file or directory');
+    const local = new CanopyOperationError(MISSING, cause);
+    for (const rethrow of [
+      rethrowLegacyFileTreeError,
+      rethrowLegacyFileReadError,
+    ]) {
+      const thrown = thrownBy(rethrow, undeclared);
+      expect(readIpcOperationFailure(thrown)).toBeUndefined();
+      expect(JSON.stringify(presented(thrown))).not.toContain(FAILURE.code);
+      expect(thrownBy(rethrow, local)).toBe(cause);
+    }
+    expect(JSON.stringify(presented(undeclared))).not.toContain(FAILURE.code);
+  });
+
+  const CODE = 'input.remote_pipeline_editor_refused';
+
   async function pairedDesktops(
-    hostPeerFor: (session: DesktopSecureSession) => DesktopRpcPeer,
-  ): Promise<{ controller: DesktopRpcPeer; close: () => void }> {
+    hostPeer: (session: DesktopSecureSession) => DesktopRpcPeer,
+  ): Promise<DesktopRpcPeer> {
     const hub = new MemoryRelayHub();
     const hostKey = generateDeviceKeyPair();
     const controllerKey = generateDeviceKeyPair();
-    const hostPeers: DesktopRpcPeer[] = [];
     const host = new DesktopSessionManager({
       transport: hub.endpoint(hostKey.deviceId),
       identity: (): DeviceKeyPair => hostKey,
       authorize: ({ initiatorKey }): SessionGrant | null =>
         initiatorKey === controllerKey.publicKey ? DESKTOP_GRANT : null,
-      onIncomingSession: (session): void => {
-        hostPeers.push(hostPeerFor(session));
-      },
+      onIncomingSession: hostPeer,
     });
-    const controllerSessions = new DesktopSessionManager({
+    const controller = new DesktopSessionManager({
       transport: hub.endpoint(controllerKey.deviceId),
       identity: (): DeviceKeyPair => controllerKey,
       authorize: (): null => null,
-      onIncomingSession: (): void => undefined,
+      onIncomingSession: ignore,
     });
-    const session = await controllerSessions.connect({
+    cleanups.push(
+      () => host.dispose(),
+      () => controller.dispose(),
+    );
+    const session = await controller.connect({
       peerDeviceId: hostKey.deviceId,
       purpose: 'control',
       pinnedPeerPublicKey: hostKey.publicKey,
     });
-    const controller = new DesktopRpcPeer(session, {
-      onRequest: (): Promise<unknown> => Promise.resolve(null),
-      onEvent: (): void => undefined,
+    return new DesktopRpcPeer(session, {
+      onRequest: () => Promise.resolve(null),
+      onEvent: ignore,
     });
-    return {
-      controller,
-      close: (): void => {
-        controller.close();
-        for (const peer of hostPeers) peer.close();
-        host.dispose();
-        controllerSessions.dispose();
-      },
-    };
   }
 
-  it("keeps the host's reference from its bridge's refusal to this computer's report", async () => {
+  const carriedAppError = (thrown: unknown): AppError | undefined =>
+    z
+      .object({ appError: AppErrorSchema })
+      .parse(
+        JSON.parse(toIpcRejection('remote-control:invoke', thrown).message),
+      ).appError;
+
+  type BridgeOptions = Parameters<
+    typeof BridgeWindowModule.createBridgeWindow
+  >[0];
+  type InBridge = (
+    bridge: BridgeWindowModule.HostBridge,
+    failures: Map<string, string>,
+    ask: (channel: string) => Promise<unknown>,
+  ) => Promise<void>;
+  async function throughBridge(
+    run: InBridge,
+    options: Partial<BridgeOptions> = {},
+  ): Promise<void> {
     type Listener = (event: { sender: unknown }, ...args: unknown[]) => void;
     const mainListeners = new Map<string, Listener>();
     const pageListeners = new Map<string, Listener>();
-    const handlers = new Map<string, () => Promise<unknown>>();
+    const failures = new Map<string, string>();
     const webContents = {
       id: 42,
-      on: (): void => undefined,
+      on: ignore,
       isDestroyed: (): boolean => false,
       send: (channel: string, ...args: unknown[]): void =>
         pageListeners.get(channel)?.({ sender: webContents }, ...args),
@@ -2902,15 +2035,19 @@ describe("a paired host's failure reference on the controlling desktop (CAN-8606
           send: (channel: string, ...args: unknown[]): void =>
             mainListeners.get(channel)?.({ sender: webContents }, ...args),
           invoke: (channel: string): Promise<unknown> =>
-            (handlers.get(channel) ?? (() => Promise.resolve()))(),
+            Promise.reject(
+              new Error(
+                `Error invoking remote method '${channel}': ${failures.get(channel)}`,
+              ),
+            ),
         },
         BrowserWindow: class {
           readonly webContents = webContents;
-          on(): void {}
+          readonly on = ignore;
+          readonly destroy = ignore;
           isDestroyed(): boolean {
             return false;
           }
-          destroy(): void {}
           loadURL(): Promise<void> {
             jest.requireActual('../../../preload/remote-bridge');
             return Promise.resolve();
@@ -2920,22 +2057,8 @@ describe("a paired host's failure reference on the controlling desktop (CAN-8606
       const { createBridgeWindow } = jest.requireActual<
         typeof BridgeWindowModule
       >('../host/bridge-window');
-      // The host's peer must share the bridge's RpcPublicError class.
       const { RpcPeer: HostRpcPeer } = jest.requireActual<typeof RpcPeerModule>(
         '../transport/rpc-peer',
-      );
-      // The host's own main shapes the refusal and gives it a reference.
-      const hostRejection = toIpcRejection(
-        'pipelines:send',
-        classifyError(new Error('refused'), CODE),
-      );
-      const hostReference = carriedAppError(hostRejection)?.referenceId;
-      handlers.set('pipelines:send', () =>
-        Promise.reject(
-          new Error(
-            `Error invoking remote method 'pipelines:send': ${String(hostRejection)}`,
-          ),
-        ),
       );
       const bridge = await createBridgeWindow({
         controllerDeviceId: 'controller',
@@ -2947,323 +2070,233 @@ describe("a paired host's failure reference on the controlling desktop (CAN-8606
         oneWindow: false,
         readsSendRefusal: true,
         holdOwner: 'remote-session:test',
+        ...options,
       });
-      const { controller, close } = await pairedDesktops(
-        (session) =>
-          new HostRpcPeer(session, {
-            onRequest: (): Promise<unknown> =>
-              bridge.invoke('pipelines:send', []),
-            onEvent: (): void => undefined,
-          }),
-      );
-      try {
-        const thrown: unknown = await controller
-          .request('ipc.invoke', {})
-          .catch((error: unknown) => error);
-        const shown = carriedAppError(toIpcRejection(CHANNEL, thrown));
-        expect(hostReference).toMatch(REFERENCE_SHAPE);
-        expect(shown?.code).toBe(CODE);
-        expect(shown?.referenceId).toBe(hostReference);
-      } finally {
-        close();
-      }
+      await run(bridge, failures, async (asked) => {
+        const controller = await pairedDesktops(
+          (session) =>
+            new HostRpcPeer(session, {
+              onRequest: (channel): Promise<unknown> =>
+                bridge.invoke(channel, []),
+              onEvent: ignore,
+            }),
+        );
+        return controller.request(asked, {});
+      });
     });
-  });
+  }
 
-  it('gives a malformed host reference a reference of its own', async () => {
-    const { controller, close } = await pairedDesktops(
-      (session) =>
-        new DesktopRpcPeer(session, {
-          onRequest: (_method, params): Promise<unknown> => {
-            const referenceId: unknown =
-              typeof params === 'object' && params !== null
-                ? Reflect.get(params, 'referenceId')
-                : undefined;
-            return Promise.reject(
-              Object.assign(new RpcPublicError('Open it there.', CODE), {
-                referenceId,
-              }),
-            );
-          },
-          onEvent: (): void => undefined,
-        }),
-    );
-    try {
-      for (const referenceId of [
-        'XYZ-0123ABCD',
-        'ERR-0123abcd',
-        'ERR-0123ABCDE',
-        `ERR-${'A'.repeat(4_096)}`,
-        42,
-        { id: 'ERR-0123ABCD' },
-      ]) {
-        const thrown: unknown = await controller
-          .request('ipc.invoke', { referenceId })
-          .catch((error: unknown) => error);
-        expect(thrown).toHaveProperty('referenceId', referenceId);
-        const shown = carriedAppError(toIpcRejection(CHANNEL, thrown));
-        expect(shown?.code).toBe(CODE);
-        expect(shown?.referenceId).toMatch(REFERENCE_SHAPE);
-        expect(shown?.referenceId).not.toBe(referenceId);
-      }
-    } finally {
-      close();
-    }
-  });
-
-  it("keeps each failure's host reference when matching failures share one report", async () => {
-    // Capture is off in tests, so every report is given the shape the
-    // handler returns for a matching report: the first failure's reference.
-    merging = jest
-      .spyOn(appErrorRecording, 'reportMainAppError')
-      .mockImplementation((value) => ({
-        error: {
-          ...AppErrorSchema.parse(value),
-          referenceId: 'ERR-AAAAAAAA',
-          recordedBy: 'main' as const,
-        },
-        disposition: 'counted',
-      }));
-    const { controller, close } = await pairedDesktops(
-      (session) =>
-        new DesktopRpcPeer(session, {
-          onRequest: (_method, params): Promise<unknown> => {
-            const referenceId: unknown =
-              typeof params === 'object' && params !== null
-                ? Reflect.get(params, 'referenceId')
-                : undefined;
-            return Promise.reject(
-              Object.assign(new RpcPublicError('Open it there.', CODE), {
-                referenceId,
-              }),
-            );
-          },
-          onEvent: (): void => undefined,
-        }),
-    );
-    try {
-      for (const referenceId of ['ERR-CCCCCCCC', 'ERR-BBBBBBBB']) {
-        const thrown: unknown = await controller
-          .request('ipc.invoke', { referenceId })
-          .catch((error: unknown) => error);
-        const shown = carriedAppError(toIpcRejection(CHANNEL, thrown));
-        expect(shown?.code).toBe(CODE);
-        expect(shown?.referenceId).toBe(referenceId);
-        expect(shown?.recordedBy).toBe('main');
-      }
-    } finally {
-      close();
-    }
-  });
-});
-
-// The host's hidden bridge, end to end over faked Electron IPC: the real
-// preload decodes a tunneled call's rejection carrier and replies on
-// remote-bridge:result; main sets a catalog code on RpcPublicError, which the
-// RPC peer sends as the failure's code. A non-catalog code never crosses.
-it("carries a bridged failure's app error code over remote-bridge:result", async () => {
-  type Listener = (event: { sender: unknown }, ...args: unknown[]) => void;
-  const mainListeners = new Map<string, Listener>();
-  const pageListeners = new Map<string, Listener>();
-  const handlers = new Map<string, () => Promise<unknown>>();
-  const webContents = {
-    id: 41,
-    on: (): void => undefined,
-    isDestroyed: (): boolean => false,
-    send: (channel: string, ...args: unknown[]): void =>
-      pageListeners.get(channel)?.({ sender: webContents }, ...args),
-  };
-  await jest.isolateModulesAsync(async () => {
-    jest.doMock('electron', () => ({
-      app: { isPackaged: false },
-      ipcMain: {
-        on: (channel: string, listener: Listener): void => {
-          mainListeners.set(channel, listener);
-        },
-      },
-      ipcRenderer: {
-        on: (channel: string, listener: Listener): void => {
-          pageListeners.set(channel, listener);
-        },
-        send: (channel: string, ...args: unknown[]): void =>
-          mainListeners.get(channel)?.({ sender: webContents }, ...args),
-        invoke: (channel: string): Promise<unknown> =>
-          (handlers.get(channel) ?? (() => Promise.resolve()))(),
-      },
-      BrowserWindow: class {
-        readonly webContents = webContents;
-        on(): void {}
-        isDestroyed(): boolean {
-          return false;
-        }
-        destroy(): void {}
-        loadURL(): Promise<void> {
-          jest.requireActual('../../../preload/remote-bridge');
-          return Promise.resolve();
-        }
-      },
+  it("carries the other computer's reference and code through its bridge window, and drops an invented code", () =>
+    throughBridge(async (bridge, failures, ask) => {
+      const refusal = toIpcRejection(
+        'pipelines:send',
+        classifyError(new Error('refused'), CODE),
+      );
+      failures.set('pipelines:send', String(refusal));
+      failures.set(
+        'forged:call',
+        `CanopyIpcAppError: ${JSON.stringify({
+          v: 1,
+          legacy: 'Forged.',
+          appError: { code: 'external.forged' },
+        })}`,
+      );
+      const shown = carriedAppError(await caught(ask('pipelines:send')));
+      const { appError } = z
+        .object({ appError: AppErrorSchema })
+        .parse(JSON.parse(refusal.message));
+      expect(appError.referenceId).toMatch(NEW_REFERENCE);
+      expect(shown).toMatchObject({
+        code: CODE,
+        referenceId: appError.referenceId,
+      });
+      const forged = await caught(bridge.invoke('forged:call', []));
+      expect(forged).toMatchObject({
+        name: 'RpcPublicError',
+        message: 'Forged.',
+        code: undefined,
+      });
     }));
-    const { createBridgeWindow } = jest.requireActual<
-      typeof BridgeWindowModule
-    >('../host/bridge-window');
-    // Electron's renderer sees the handler's carrier behind its own prefix.
-    const rejectWith = (channel: string, carrier: string): void => {
-      handlers.set(channel, () =>
-        Promise.reject(
-          new Error(`Error invoking remote method '${channel}': ${carrier}`),
-        ),
-      );
+
+  it.each([WorkspaceDeletionRefusedError, WorktreeArchiveRefusedError])(
+    "shows a released host's reason for refusing to delete a project: %p",
+    (Refusal) =>
+      throughBridge(async (_bridge, failures, ask) => {
+        const reason = 'This project holds the only copy of its archives.';
+        const release = jest
+          .spyOn(appErrorPolicy, 'ipcShowsRawErrorDetail')
+          .mockReturnValue(false);
+        try {
+          failures.set(
+            'project:delete',
+            String(
+              toIpcRejection(
+                'project:delete',
+                new Refusal('checkout-shared', reason),
+              ),
+            ),
+          );
+          const channel = 'remote-control:invoke';
+          const refusal = toIpcRejection(
+            channel,
+            await caught(ask('project:delete')),
+          );
+          const restored = await caught(
+            Promise.resolve().then(() =>
+              preloadAppErrors.restoreIpcAppError(
+                new Error(
+                  `Error invoking remote method '${channel}': ${String(refusal)}`,
+                ),
+              ),
+            ),
+          );
+          expect(projectDeletionRefusalMessage(restored)).toBe(reason);
+        } finally {
+          release.mockRestore();
+        }
+      }),
+  );
+
+  it("names a phone as the owner's device only while its pairing and account hold (CAN-11267)", async () => {
+    const holds = { pairing: true, account: true };
+    const owner = (): BridgeWindowModule.RemoteBridgeOwnerDevice | null =>
+      jest
+        .requireActual<typeof BridgeWindowModule>('../host/bridge-window')
+        .remoteBridgeOwnerDevice({ id: 42 });
+    const phone: Partial<BridgeOptions> = {
+      controllerDeviceId: 'phone',
+      controllerKind: 'mobile',
+      isAuthorized: () => holds.pairing,
     };
-    rejectWith(
-      'pipelines:send',
-      String(
-        toIpcRejection(
-          'pipelines:send',
-          classifyError(
-            new Error('refused'),
-            'input.remote_pipeline_editor_refused',
-          ),
-        ),
-      ),
+    await throughBridge(
+      (bridge) => {
+        const device = owner();
+        expect(device).toMatchObject({ kind: 'mobile', deviceId: 'phone' });
+        for (const lost of ['pairing', 'account'] as const) {
+          expect(device?.holds()).toBe(true);
+          holds[lost] = false;
+          expect([owner(), device?.holds()]).toEqual([null, false]);
+          holds[lost] = true;
+        }
+        expect(device?.holds()).toBe(true);
+        bridge.destroy();
+        expect([owner(), device?.holds()]).toEqual([null, false]);
+        return Promise.resolve();
+      },
+      { ...phone, isOwnerDevice: () => holds.account },
     );
-    rejectWith(
-      'forged:call',
-      `CanopyIpcAppError: ${JSON.stringify({
-        v: 1,
-        legacy: 'Forged.',
-        appError: { code: 'external.forged' },
-      })}`,
+    await throughBridge(() => {
+      expect(owner()).toBeNull();
+      return Promise.resolve();
+    }, phone);
+  });
+
+  it("keeps the other computer's reference in a shared report, but not a malformed one", async () => {
+    let referenceId: unknown;
+    const controller = await pairedDesktops(
+      (session) =>
+        new DesktopRpcPeer(session, {
+          onRequest: (): Promise<unknown> =>
+            Promise.reject(
+              Object.assign(new RpcPublicError('Open it there.', CODE), {
+                referenceId,
+              }),
+            ),
+          onEvent: ignore,
+        }),
     );
-    const bridge = await createBridgeWindow({
-      controllerDeviceId: 'controller',
-      controllerKind: 'desktop',
-      exactWorktreeBaseBranch: true,
-      supportsCodexPersistentEffort: true,
-      preloadPath: 'remote-bridge.js',
-      isAuthorized: () => true,
-      oneWindow: false,
-      readsSendRefusal: true,
-      holdOwner: 'remote-session:test',
+    const shown = async (value: unknown): Promise<AppError | undefined> => {
+      referenceId = value;
+      return carriedAppError(await caught(controller.request('ask', {})));
+    };
+    for (const malformed of [
+      'XYZ-0123ABCD',
+      'ERR-0123abcd',
+      'ERR-0123ABCDE',
+      `ERR-${'A'.repeat(4_096)}`,
+      42,
+      { id: REFERENCE },
+    ]) {
+      const error = await shown(malformed);
+      expect(error?.code).toBe(CODE);
+      expect(error?.referenceId).toMatch(NEW_REFERENCE);
+    }
+    shareReports();
+    expect(await shown(REFERENCE)).toMatchObject({
+      code: CODE,
+      referenceId: REFERENCE,
+      recordedBy: 'main',
     });
-    await expect(bridge.invoke('pipelines:send', [])).rejects.toMatchObject({
-      name: 'RpcPublicError',
-      code: 'input.remote_pipeline_editor_refused',
-    });
-    const forged: unknown = await bridge
-      .invoke('forged:call', [])
-      .catch((error: unknown) => error);
-    expect(forged).toMatchObject({
-      name: 'RpcPublicError',
-      message: 'Forged.',
-    });
-    expect(forged).toHaveProperty('code', undefined);
   });
 });
 
-it('keeps the remote session error vocabulary typed', () => {
-  expect(new RemoteSessionError('queue_full', 'x').code).toBe('queue_full');
-  expect(decodeBase64Url(FIXED_PUBLIC_KEY)).toHaveLength(32);
-});
-
-describe("a portable controller's core calls (CAN-8398 4a)", () => {
+describe("the web client's calls to the other computer's background service", () => {
   const SEARCH = {
     scope: { chatId: 'chat-1' },
     fileRootId: 'project',
     query: '',
     mode: 'name',
   };
-  const BROWSER_GRANT: SessionGrant = {
-    kind: 'browser',
-    kindAuthenticated: true,
-    rootDeviceId: null,
-    expiresAt: null,
+  const NO_MATCHES = {
+    ok: true,
+    result: { matches: [], nextCursor: null, truncated: false },
   };
+  const Stamped = z.object({
+    expiry: z.object({ at: z.number(), generation: z.number() }),
+  });
 
   interface CoreHost {
     connection: RemoteControllerConnection;
     scheduler: ManualScheduler;
-    /** The searches the host's worker ran. */
     searches: unknown[];
-    /** The directory listings the host's worker ran, and as whom. */
-    directories: Array<{
-      params: unknown;
-      principalId: string;
-      grants: string[];
-    }>;
-    /** This controller's device id, as the host's relay saw it. */
+    directories: unknown[];
     controllerDeviceId: string;
-    /** The host's clocks, which the test moves. */
     time: { wall: number; monotonic: number; resumes: number };
-    /** This device's monotonic clock, which the test moves; the scheduler is its wall. */
     local: { monotonic: number };
-    /** Runs on the host's next clock read: a read the controller asked for is in flight. */
-    onHostClock: (() => void) | null;
-    /** Runs as the host builds its hello reply: the controller's hello is in flight. */
-    onHostHello: (() => void) | null;
-    /** Runs on each status the controller's connection reports. */
-    onStatus: ((status: string) => void) | null;
-    /** `core.call` and `session.clock` requests the controller sent. */
-    sent: () => Array<{ method: string; params: unknown }>;
-    /** The host ends its sessions. */
+    alwaysWaking: boolean;
+    onHostClock: Array<() => void>;
+    onHostHello: () => void;
+    onConnected: () => void;
+    sent: () => string[];
+    stamps: () => Array<{ at: number; generation: number }>;
     dropHost: () => void;
-    /** The relay reports the host offline, closing this device's session at once. */
     dropHostDevice: () => void;
-    close: () => Promise<void>;
+    search: (deadlineMs?: number) => Promise<unknown>;
   }
 
-  let current: CoreHost | null = null;
-  afterEach(async () => {
-    jest.restoreAllMocks();
-    await current?.close();
-    current = null;
-  });
-
-  interface HostModules {
-    RemoteHostSession: typeof HostSessionModule.RemoteHostSession;
-    RemoteUploadStore: typeof UploadsModule.RemoteUploadStore;
-    createRemoteCoreAccess: typeof CoreAccessModule.createRemoteCoreAccess;
-  }
-
-  /** The host session's modules, with observability stubbed as its own tests do. */
-  function hostModules(): HostModules {
-    const loaded: { modules?: HostModules } = {};
+  type HostOptions = ConstructorParameters<
+    typeof HostSessionModule.RemoteHostSession
+  >[0];
+  function hostModules(): Pick<typeof HostSessionModule, 'RemoteHostSession'> &
+    Pick<typeof UploadsModule, 'RemoteUploadStore'> &
+    Pick<typeof CoreAccessModule, 'createRemoteCoreAccess'> {
+    const loaded: { modules?: ReturnType<typeof hostModules> } = {};
     jest.isolateModules(() => {
       jest.doMock('../../observability', () => ({
         getObservabilityService: (): { recordAppDiagnostic: () => void } => ({
-          recordAppDiagnostic: (): void => undefined,
+          recordAppDiagnostic: ignore,
         }),
       }));
       loaded.modules = {
-        RemoteHostSession: jest.requireActual<typeof HostSessionModule>(
-          '../host/host-session',
-        ).RemoteHostSession,
-        RemoteUploadStore:
-          jest.requireActual<typeof UploadsModule>('../host/uploads')
-            .RemoteUploadStore,
-        createRemoteCoreAccess: jest.requireActual<typeof CoreAccessModule>(
+        ...jest.requireActual<typeof HostSessionModule>('../host/host-session'),
+        ...jest.requireActual<typeof UploadsModule>('../host/uploads'),
+        ...jest.requireActual<typeof CoreAccessModule>(
           '../host/remote-core-access',
-        ).createRemoteCoreAccess,
+        ),
       };
     });
     if (!loaded.modules) throw new Error('The host modules did not load.');
     return loaded.modules;
   }
 
-  /**
-   * A browser's portable connection to a real host session over the
-   * in-memory relay, whose worker records each search.
-   */
   async function coreHost(
-    options: { resumes?: () => number; kind?: 'desktop' } = {},
+    kind: 'desktop' | 'browser' = 'browser',
+    hostVersion: number = REMOTE_PROTOCOL_VERSION,
   ): Promise<CoreHost> {
-    // A desktop session, whose hello also lists the update operations.
-    const desktop = options.kind === 'desktop';
     const scheduler = new ManualScheduler();
     const hub = new MemoryRelayHub();
     const hostKey = generateDeviceKeyPair();
-    const controllerIdentity = await generateDeviceIdentity();
-    const searches: unknown[] = [];
-    const directories: CoreHost['directories'] = [];
+    const identity = await generateDeviceIdentity();
     const files = createCanopyDispatcher({
       profile: 'worker',
       definitions: {
@@ -3281,14 +2314,14 @@ describe("a portable controller's core calls (CAN-8398 4a)", () => {
       handlers: {
         queries: {
           'worker.filesystem.search': (params) => {
-            searches.push(params);
+            host.searches.push(params);
             return { matches: [], nextCursor: null, truncated: false };
           },
-          'worker.filesystem.directory.list': (params, context) => {
-            directories.push({
+          'worker.filesystem.directory.list': (params, { caller }) => {
+            host.directories.push({
               params,
-              principalId: context.caller.principalId,
-              grants: [...context.caller.grants].sort(),
+              principalId: caller.principalId,
+              grants: [...caller.grants],
             });
             return { entries: [] };
           },
@@ -3297,147 +2330,445 @@ describe("a portable controller's core calls (CAN-8398 4a)", () => {
         streams: {},
       },
     });
-    const time = { wall: 1_000_000, monotonic: 5_000, resumes: 0 };
     const { RemoteHostSession, RemoteUploadStore, createRemoteCoreAccess } =
       hostModules();
     const hostSessions: HostSessionModule.RemoteHostSession[] = [];
-    const host = new DesktopSessionManager({
+    const manager = new DesktopSessionManager({
       transport: hub.endpoint(hostKey.deviceId),
       identity: (): DeviceKeyPair => hostKey,
       authorize: ({ initiatorKey }): SessionGrant | null =>
-        initiatorKey === controllerIdentity.publicKey
-          ? desktop
-            ? DESKTOP_GRANT
-            : BROWSER_GRANT
+        initiatorKey === identity.publicKey
+          ? { ...DESKTOP_GRANT, kind, kindAuthenticated: kind === 'browser' }
           : null,
       onIncomingSession: (session): void => {
         hostSessions.push(
           new RemoteHostSession({
             session,
-            kind: desktop ? 'desktop' : 'browser',
+            kind,
             attributedDeviceId: session.peerDeviceId,
-            createBridge: (): Promise<HostBridge> =>
+            createBridge: (): ReturnType<HostOptions['createBridge']> =>
               Promise.resolve({
                 getChatInterest: () => undefined,
                 window: null,
-                invoke: (): Promise<null> => Promise.resolve(null),
-                post: (): void => undefined,
-                onPush: () => (): void => undefined,
-                onClosed: () => (): void => undefined,
-                destroy: (): void => undefined,
+                invoke: () => Promise.resolve(null),
+                post: ignore,
+                onPush: () => ignore,
+                onClosed: () => ignore,
+                destroy: ignore,
               }),
-            mainWindowPushes: {
-              subscribe: (): (() => void) => (): void => undefined,
-            },
+            mainWindowPushes: { subscribe: (): (() => void) => ignore },
             uploads: new RemoteUploadStore(
               join(tmpdir(), 'portable-core-uploads'),
             ),
-            readFile: (): Promise<never> =>
-              Promise.reject(new Error('no reads in this test')),
+            readFile: (): Promise<{
+              fileName: string;
+              sizeBytes: number;
+              modifiedAtMs: number;
+              bytes: Uint8Array<ArrayBuffer>;
+            }> => Promise.reject(new Error('no reads in this test')),
             disposition: (): 'tunnel' => 'tunnel',
-            isAuthorized: (): boolean => true,
+            isAuthorized: (): true => true,
             version: {
-              protocolVersion: REMOTE_PROTOCOL_VERSION,
+              protocolVersion: hostVersion,
               appVersion: '9.9.9',
             },
             hello: (): { name: string; platform: 'darwin' } => {
-              current?.onHostHello?.();
+              host.onHostHello();
               return { name: 'Host', platform: 'darwin' };
             },
-            onClose: (): void => undefined,
+            onClose: ignore,
             core: createRemoteCoreAccess(() => files),
             clock: {
               wall: (): number => {
-                current?.onHostClock?.();
-                return time.wall;
+                host.onHostClock.shift()?.();
+                return host.time.wall;
               },
-              monotonic: (): number => time.monotonic,
-              resumes: options.resumes ?? ((): number => time.resumes),
+              monotonic: (): number => host.time.monotonic,
+              resumes: (): number =>
+                host.alwaysWaking
+                  ? (host.time.resumes += 1)
+                  : host.time.resumes,
             },
           }),
         );
       },
     });
-    const controllerSessions = new RemoteSessionManager({
-      transport: hub.endpoint(controllerIdentity.deviceId),
-      identity: (): DeviceIdentity => controllerIdentity,
+    const sessions = new RemoteSessionManager({
+      transport: hub.endpoint(identity.deviceId),
+      identity: (): DeviceIdentity => identity,
       scheduler,
     });
     const connection = new RemoteControllerConnection({
-      sessions: controllerSessions,
+      sessions,
       host: { deviceId: hostKey.deviceId, publicKey: hostKey.publicKey },
-      controller: desktop
-        ? {
-            kind: 'desktop',
-            version: {
-              protocolVersion: REMOTE_PROTOCOL_VERSION,
-              appVersion: '1.0.0',
-            },
-            minVersion: REMOTE_PROTOCOL_VERSION,
-          }
-        : webControllerProfile('browser', '1.0.0'),
+      controller: {
+        ...webControllerProfile('browser', '1.0.0'),
+        ...(kind === 'desktop'
+          ? {
+              kind,
+              version: {
+                protocolVersion: REMOTE_PROTOCOL_VERSION,
+                appVersion: '1.0.0',
+              },
+              minVersion: REMOTE_PROTOCOL_VERSION,
+            }
+          : {}),
+      },
       scheduler,
-      onStatusChange: (status): void => current?.onStatus?.(status),
+      onStatusChange: (status): void => {
+        if (status === 'connected') host.onConnected();
+      },
     });
-    // Pinned, so only the test moves it: real time never reads as a sleep.
-    const local = { monotonic: 50_000 };
-    jest
-      .spyOn(performance, 'now')
-      .mockImplementation((): number => local.monotonic);
     const request = jest.spyOn(RpcPeer.prototype, 'request');
-    current = {
+    const names = new Map<string, string>([
+      [REMOTE_METHODS.coreCall, 'call'],
+      [REMOTE_METHODS.sessionClock, 'clock'],
+    ]);
+    const closeSessions = (): void => {
+      for (const session of hostSessions) session.close('closed');
+    };
+    const host: CoreHost = {
       connection,
       scheduler,
-      searches,
-      directories,
-      controllerDeviceId: controllerIdentity.deviceId,
-      time,
-      local,
-      onHostClock: null,
-      onHostHello: null,
-      onStatus: null,
-      dropHost: (): void => {
-        for (const session of hostSessions) session.close('closed');
-      },
-      dropHostDevice: (): void => hub.disconnect(hostKey.deviceId),
-      sent: (): Array<{ method: string; params: unknown }> =>
+      searches: [],
+      directories: [],
+      controllerDeviceId: identity.deviceId,
+      time: { wall: 1_000_000, monotonic: 5_000, resumes: 0 },
+      local: { monotonic: 50_000 },
+      alwaysWaking: false,
+      onHostClock: [],
+      onHostHello: ignore,
+      onConnected: ignore,
+      sent: () =>
+        request.mock.calls.flatMap(([method]) => names.get(method) ?? []),
+      stamps: () =>
         request.mock.calls
-          .filter(
-            ([method]) =>
-              method === REMOTE_METHODS.coreCall ||
-              method === REMOTE_METHODS.sessionClock,
-          )
-          .map(([method, params]) => ({ method, params })),
-      close: async (): Promise<void> => {
-        connection.close();
-        for (const session of hostSessions) session.close('closed');
-        controllerSessions.dispose();
-        host.dispose();
-        await files.shutdown();
-      },
+          .filter(([method]) => method === REMOTE_METHODS.coreCall)
+          .map(([, params]) => Stamped.parse(params).expiry),
+      dropHost: closeSessions,
+      dropHostDevice: () => hub.disconnect(hostKey.deviceId),
+      search: (deadlineMs = 10_000) =>
+        caught(
+          connection.coreCall('worker.filesystem.search', 1, SEARCH, {
+            deadlineMs,
+          }),
+        ),
     };
-    return current;
+    jest
+      .spyOn(performance, 'now')
+      .mockImplementation(() => host.local.monotonic);
+    cleanups.push(
+      () => files.shutdown(),
+      () => manager.dispose(),
+      () => sessions.dispose(),
+      closeSessions,
+      () => connection.close(),
+    );
+    return host;
   }
 
-  // R1: the hello announces expiries, so the host serves the call.
-  it('runs an operation the host lists, with an expiry the host accepts', async () => {
-    const h = await coreHost();
-    await h.connection.connect();
-    expect(
-      await h.connection.coreCall('worker.filesystem.search', 1, SEARCH, {
-        deadlineMs: 10_000,
-      }),
-    ).toEqual({
-      ok: true,
-      result: { matches: [], nextCursor: null, truncated: false },
+  const unreadable = (): never => {
+    throw new Error('The clock could not be read.');
+  };
+  const jump = (h: CoreHost): void => {
+    const later = h.scheduler.now() + 5_000;
+    jest.spyOn(h.scheduler, 'now').mockReturnValue(later);
+  };
+  const deviceSleeps = (h: CoreHost): void => h.scheduler.advance(3_000);
+  const NOT_SENT = { name: 'RemoteSessionError', code: 'not_connected' };
+
+  it.each(
+    Array.from(
+      {
+        length:
+          REMOTE_PROTOCOL_VERSION - WEB_CONTROLLER_MIN_PROTOCOL_VERSION + 1,
+      },
+      (_, i): number => WEB_CONTROLLER_MIN_PROTOCOL_VERSION + i,
+    ),
+  )(
+    'connects a browser to desktop protocol %i',
+    async (hostVersion): Promise<void> => {
+      const h = await coreHost('browser', hostVersion);
+      const hello = await h.connection.connect();
+      expect(hello.version?.protocolVersion).toBe(hostVersion);
+      expect(hello.clock).toBeDefined();
+    },
+  );
+  it('refuses a desktop below the browser protocol floor', async (): Promise<void> => {
+    const h = await coreHost(
+      'browser',
+      WEB_CONTROLLER_MIN_PROTOCOL_VERSION - 1,
+    );
+    await expect(h.connection.connect()).rejects.toMatchObject({
+      code: 'host_unsupported',
+      missing: ['protocolVersion'],
     });
-    expect(h.searches).toHaveLength(1);
+    expect(h.sent()).toEqual([]);
   });
 
-  // CAN-8398 4b-1: a browser's hello declares coreCalls, so it lists
-  // directories over core.call as its remote-device principal with only the
-  // read grant, and the host refuses it the directory channel.
-  it('lists a directory over core.call as remote-device:<id> with only the read grant, and loses the directory channel', async () => {
+  it('rejects both the connection and unsent work on disconnect during hello', async (): Promise<void> => {
+    const h = await coreHost();
+    h.onHostHello = h.dropHost;
+    const opening = expect(h.connection.connect()).rejects.toBeInstanceOf(
+      Error,
+    );
+    expect(await h.search()).toMatchObject(NOT_SENT);
+    await opening;
+    expect(h.sent()).toEqual([]);
+    expect(h.searches).toEqual([]);
+  });
+  const TOO_LATE = { ok: false, error: { kind: 'deadline_exceeded' } };
+  const TIMED_OUT = { name: 'RpcRemoteError', code: 'timeout' };
+
+  it.each<
+    [
+      string,
+      {
+        arrange?: (h: CoreHost) => void;
+        connected?: (h: CoreHost) => void;
+        opening?: (h: CoreHost) => void;
+        deadlineMs?: number;
+        answer: object;
+        sent: string[];
+        searches: number;
+        next?: string[];
+      },
+    ]
+  >([
+    [
+      'nothing interrupts it',
+      { answer: NO_MATCHES, sent: ['call'], searches: 1 },
+    ],
+    [
+      'this device slept',
+      {
+        connected: deviceSleeps,
+        answer: NO_MATCHES,
+        sent: ['clock', 'call'],
+        searches: 1,
+      },
+    ],
+    [
+      'this device slept while connecting',
+      {
+        arrange: (h): void => {
+          h.onHostHello = (): void => {
+            h.onHostHello = ignore;
+            deviceSleeps(h);
+          };
+        },
+        connected: (h): void => {
+          h.time.wall += 3_000;
+          h.time.monotonic += 3_000;
+        },
+        deadlineMs: 1_000,
+        answer: NO_MATCHES,
+        sent: ['clock', 'call'],
+        searches: 1,
+      },
+    ],
+    [
+      'this device slept during the clock read',
+      {
+        connected: (h): void => {
+          deviceSleeps(h);
+          h.onHostClock = [(): void => deviceSleeps(h)];
+        },
+        answer: NO_MATCHES,
+        sent: ['clock', 'clock', 'call'],
+        searches: 1,
+      },
+    ],
+    [
+      'the first refresh of a stale clock fails',
+      {
+        connected: (h): void => {
+          h.time.resumes += 1;
+          h.onHostClock = [ignore, unreadable];
+        },
+        answer: NO_MATCHES,
+        sent: ['call', 'clock', 'clock', 'call'],
+        searches: 1,
+      },
+    ],
+    [
+      'the first clock read uses up the budget',
+      {
+        connected: (h): void => {
+          deviceSleeps(h);
+          h.onHostClock = [
+            (): void => {
+              h.local.monotonic += 5_000;
+              jump(h);
+            },
+          ];
+        },
+        deadlineMs: 1_000,
+        answer: TOO_LATE,
+        sent: ['clock'],
+        searches: 0,
+      },
+    ],
+    [
+      'the other computer slept',
+      {
+        connected: (h): number => (h.time.resumes += 1),
+        answer: NO_MATCHES,
+        sent: ['call', 'clock', 'call'],
+        searches: 1,
+      },
+    ],
+    [
+      'the other computer keeps sleeping',
+      {
+        connected: (h): boolean => (h.alwaysWaking = true),
+        answer: { ok: false, error: { code: 'stale_clock' } },
+        sent: ['call', 'clock', 'call'],
+        searches: 0,
+        next: ['clock', 'call'],
+      },
+    ],
+    [
+      'both clock reads fail',
+      {
+        connected: (h): void => {
+          deviceSleeps(h);
+          h.onHostClock = [unreadable, unreadable];
+        },
+        answer: TOO_LATE,
+        sent: ['clock', 'clock'],
+        searches: 0,
+        next: ['clock', 'call'],
+      },
+    ],
+    [
+      'it arrived too late',
+      {
+        connected: (h): void => {
+          h.time.wall += 3_000;
+          h.time.monotonic += 3_000;
+        },
+        deadlineMs: 1_000,
+        answer: { ok: false, error: { code: 'delivery_expired' } },
+        sent: ['call'],
+        searches: 0,
+        next: ['clock', 'call'],
+      },
+    ],
+    [
+      'it has no time left',
+      { deadlineMs: 0, answer: TOO_LATE, sent: [], searches: 0 },
+    ],
+    [
+      'connecting used up its time',
+      {
+        opening: (h): number => (h.local.monotonic += 5_000),
+        deadlineMs: 1_000,
+        answer: TOO_LATE,
+        sent: [],
+        searches: 0,
+      },
+    ],
+    [
+      'a sleep used up its time before a resend',
+      {
+        connected: (h): void => {
+          h.time.resumes += 1;
+          h.onHostClock = [(): void => jump(h)];
+        },
+        deadlineMs: 1_000,
+        answer: TIMED_OUT,
+        sent: ['call'],
+        searches: 0,
+      },
+    ],
+    [
+      'its answer came after the deadline',
+      {
+        connected: (h): (() => void)[] =>
+          (h.onHostClock = [(): void => jump(h)]),
+        deadlineMs: 1_000,
+        answer: TIMED_OUT,
+        sent: ['call'],
+        searches: 1,
+      },
+    ],
+    [
+      'the session drops during the clock read',
+      {
+        connected: (h): void => {
+          deviceSleeps(h);
+          h.onHostClock = [h.dropHost];
+        },
+        answer: { name: 'RemoteTransportDisconnectedError' },
+        sent: ['clock'],
+        searches: 0,
+      },
+    ],
+    [
+      'the other computer goes offline as it connects',
+      {
+        arrange: (h): (() => void) => (h.onConnected = h.dropHostDevice),
+        opening: ignore,
+        answer: NOT_SENT,
+        sent: [],
+        searches: 0,
+      },
+    ],
+    [
+      'the connection is closed while it opens',
+      {
+        opening: (h): void => h.connection.close(),
+        answer: NOT_SENT,
+        sent: [],
+        searches: 0,
+      },
+    ],
+  ])(
+    'runs a call at most once and says so when %s',
+    async (
+      _name,
+      { arrange, connected, opening, deadlineMs, answer, sent, searches, next },
+    ) => {
+      const h = await coreHost();
+      arrange?.(h);
+      const connecting = caught(h.connection.connect());
+      if (!opening) await connecting;
+      connected?.(h);
+      const call = h.search(deadlineMs);
+      opening?.(h);
+      await connecting;
+      expect(await call).toMatchObject(answer);
+      expect(h.sent()).toEqual(sent);
+      expect(h.searches).toHaveLength(searches);
+      const generations = h.stamps().map((stamp) => stamp.generation);
+      expect(generations).toHaveLength(
+        sent.filter((method): boolean => method === 'call').length,
+      );
+      expect(generations).toEqual(
+        [...new Set(generations)].sort((a, b) => a - b),
+      );
+      if (next) {
+        h.alwaysWaking = false;
+        expect(await h.search(deadlineMs)).toMatchObject({ ok: true });
+        expect(h.sent()).toEqual([...sent, ...next]);
+      }
+    },
+  );
+
+  it("states the deadline in the other computer's time", async () => {
+    const h = await coreHost();
+    const { clock } = await h.connection.connect();
+    if (!clock) throw new Error('The host sent no session clock.');
+    h.local.monotonic += 1_500;
+    h.scheduler.advance(1_500);
+    await h.search();
+    expect(h.stamps()).toEqual([
+      { generation: clock.generation, at: clock.reading + 11_500 },
+    ]);
+  });
+
+  it('lists a folder as this device with only the read grant, and not over the old channel', async () => {
     const h = await coreHost();
     await h.connection.connect();
     const params = {
@@ -3472,450 +2803,21 @@ describe("a portable controller's core calls (CAN-8398 4a)", () => {
     ).rejects.toMatchObject({ code: 'remote_channel_unavailable' });
   });
 
-  // R2: on the host's clock from the hello, read again after this device slept.
-  it("stamps the expiry on the host's clock, and reads it again after a sleep", async () => {
-    const h = await coreHost();
-    const hello = await h.connection.connect();
-    const clock = hello.clock;
-    if (!clock) throw new Error('The host sent no session clock.');
-    // Awake time since the reading: both clocks move, and the expiry counts it.
-    h.local.monotonic += 1_500;
-    h.scheduler.advance(1_500);
-    await h.connection.coreCall('worker.filesystem.search', 1, SEARCH, {
-      deadlineMs: 10_000,
-    });
-    const [first] = h.sent();
-    const expiry = z
-      .object({ expiry: z.object({ at: z.number(), generation: z.number() }) })
-      .parse(first?.params).expiry;
-    expect(expiry.generation).toBe(clock.generation);
-    expect(expiry.at).toBe(clock.reading + 1_500 + 10_000);
-    // This device slept: its wall clock moved on, its monotonic one stood still.
-    h.scheduler.advance(3_000);
-    await h.connection.coreCall('worker.filesystem.search', 1, SEARCH, {
-      deadlineMs: 10_000,
-    });
-    expect(
-      h
-        .sent()
-        .slice(1)
-        .map((call) => call.method),
-    ).toEqual([REMOTE_METHODS.sessionClock, REMOTE_METHODS.coreCall]);
-    expect(h.searches).toHaveLength(2);
-  });
-
-  // R3: one stale clock is read again and the call resent once.
-  it('reads a stale clock again and resends once', async () => {
-    const h = await coreHost();
-    await h.connection.connect();
-    h.time.resumes += 1;
-    expect(
-      await h.connection.coreCall('worker.filesystem.search', 1, SEARCH, {
-        deadlineMs: 10_000,
-      }),
-    ).toMatchObject({ ok: true });
-    expect(h.sent().map((call) => call.method)).toEqual([
-      REMOTE_METHODS.coreCall,
-      REMOTE_METHODS.sessionClock,
-      REMOTE_METHODS.coreCall,
-    ]);
-    expect(h.searches).toHaveLength(1);
-  });
-
-  // R3: a clock that is stale again is the answer, never a third send.
-  it('returns a second stale clock without sending again', async () => {
-    let resumes = 0;
-    const h = await coreHost({ resumes: () => (resumes += 1) });
-    await h.connection.connect();
-    expect(
-      await h.connection.coreCall('worker.filesystem.search', 1, SEARCH, {
-        deadlineMs: 10_000,
-      }),
-    ).toMatchObject({ ok: false, error: { code: 'stale_clock' } });
-    expect(
-      h.sent().filter((call) => call.method === REMOTE_METHODS.coreCall),
-    ).toHaveLength(2);
-    expect(h.searches).toEqual([]);
-    // The generation refused twice isn't stamped again: the next call reads first.
-    const before = h.sent().length;
-    await h.connection.coreCall('worker.filesystem.search', 1, SEARCH, {
-      deadlineMs: 10_000,
-    });
-    expect(h.sent()[before]?.method).toBe(REMOTE_METHODS.sessionClock);
-  });
-
-  // R4: an operation or version the hello didn't list is never sent.
-  it('refuses an operation the hello did not list without sending it', async () => {
-    const h = await coreHost();
-    await h.connection.connect();
-    for (const [operation, version] of [
-      ['worker.filesystem.search', 2],
-      ['core.chat.list', 1],
-    ] as const)
+  it.each([
+    ['browser', 'worker.filesystem.search', 2],
+    ['browser', 'core.chat.list', 1],
+    ['desktop', 'core.update.status.get', 1],
+  ] as const)(
+    'refuses a %s calling %s version %i without sending it',
+    async (kind, operation, version) => {
+      const h = await coreHost(kind);
+      await h.connection.connect();
       expect(
         await h.connection.coreCall(operation, version, SEARCH, {
           deadlineMs: 10_000,
         }),
       ).toMatchObject({ ok: false, error: { kind: 'capability_unavailable' } });
-    expect(h.sent()).toEqual([]);
-    expect(h.searches).toEqual([]);
-  });
-
-  // R5: a call out of time is refused here and never sent.
-  it('refuses a call out of time without sending it', async () => {
-    const h = await coreHost();
-    await h.connection.connect();
-    expect(
-      await h.connection.coreCall('worker.filesystem.search', 1, SEARCH, {
-        deadlineMs: 0,
-      }),
-    ).toMatchObject({ ok: false, error: { kind: 'deadline_exceeded' } });
-    expect(h.sent()).toEqual([]);
-    expect(h.searches).toEqual([]);
-  });
-
-  // R6: waiting for the session to open counts against the deadline.
-  it('counts the wait for an opening session against the deadline', async () => {
-    const h = await coreHost();
-    const connecting = h.connection.connect();
-    const call = h.connection.coreCall('worker.filesystem.search', 1, SEARCH, {
-      deadlineMs: 1_000,
-    });
-    h.local.monotonic += 5_000;
-    await connecting;
-    expect(await call).toMatchObject({
-      ok: false,
-      error: { kind: 'deadline_exceeded' },
-    });
-    expect(h.sent()).toEqual([]);
-    expect(h.searches).toEqual([]);
-  });
-
-  // R7: a session that drops during a clock read is a disconnect, not a timeout.
-  it('rejects as disconnected when the session drops during a clock read', async () => {
-    const h = await coreHost();
-    await h.connection.connect();
-    h.scheduler.advance(3_000);
-    // The host ends the session as it reads its clock for the reply.
-    h.onHostClock = (): void => {
-      h.onHostClock = null;
-      h.dropHost();
-    };
-    await expect(
-      h.connection.coreCall('worker.filesystem.search', 1, SEARCH, {
-        deadlineMs: 10_000,
-      }),
-    ).rejects.toBeInstanceOf(RemoteTransportDisconnectedError);
-    expect(h.searches).toEqual([]);
-  });
-
-  // R8: a clock read that spans a sleep of this device is read again.
-  it('reads the clock again when this device slept during the read', async () => {
-    const h = await coreHost();
-    await h.connection.connect();
-    h.scheduler.advance(3_000);
-    // This device sleeps while the host reads its clock for the reply.
-    h.onHostClock = (): void => {
-      h.onHostClock = null;
-      h.scheduler.advance(3_000);
-    };
-    expect(
-      await h.connection.coreCall('worker.filesystem.search', 1, SEARCH, {
-        deadlineMs: 10_000,
-      }),
-    ).toMatchObject({ ok: true });
-    expect(h.sent().map((call) => call.method)).toEqual([
-      REMOTE_METHODS.sessionClock,
-      REMOTE_METHODS.sessionClock,
-      REMOTE_METHODS.coreCall,
-    ]);
-    expect(h.searches).toHaveLength(1);
-  });
-
-  // R9: a hello this device slept through doesn't stand as the clock base.
-  it('reads the clock again when this device slept through the hello', async () => {
-    const h = await coreHost();
-    // This device sleeps while the host builds its hello reply.
-    h.onHostHello = (): void => {
-      h.onHostHello = null;
-      h.scheduler.advance(3_000);
-    };
-    await h.connection.connect();
-    // The host's clocks ran on through that sleep.
-    h.time.wall += 3_000;
-    h.time.monotonic += 3_000;
-    expect(
-      await h.connection.coreCall('worker.filesystem.search', 1, SEARCH, {
-        deadlineMs: 1_000,
-      }),
-    ).toEqual({
-      ok: true,
-      result: { matches: [], nextCursor: null, truncated: false },
-    });
-    expect(h.sent().map((call) => call.method)).toEqual([
-      REMOTE_METHODS.sessionClock,
-      REMOTE_METHODS.coreCall,
-    ]);
-    expect(h.searches).toHaveLength(1);
-  });
-
-  // R10: after stale_clock, a clock read that fails never leads to a resend on the rejected generation.
-  it('resends after stale_clock only on a newer reading when the clock read fails', async () => {
-    const h = await coreHost();
-    await h.connection.connect();
-    h.time.resumes += 1;
-    // Read 1 is the host's gate on the call; read 2 is the session.clock
-    // that follows, which fails on the host while the session stays open.
-    let reads = 0;
-    h.onHostClock = (): void => {
-      reads += 1;
-      if (reads !== 2) return;
-      h.onHostClock = null;
-      throw new Error('The clock could not be read.');
-    };
-    expect(
-      await h.connection.coreCall('worker.filesystem.search', 1, SEARCH, {
-        deadlineMs: 10_000,
-      }),
-    ).toEqual({
-      ok: true,
-      result: { matches: [], nextCursor: null, truncated: false },
-    });
-    expect(h.sent().map((call) => call.method)).toEqual([
-      REMOTE_METHODS.coreCall,
-      REMOTE_METHODS.sessionClock,
-      REMOTE_METHODS.sessionClock,
-      REMOTE_METHODS.coreCall,
-    ]);
-    const generations = h
-      .sent()
-      .filter((call) => call.method === REMOTE_METHODS.coreCall)
-      .map(
-        (call) =>
-          z
-            .object({ expiry: z.object({ generation: z.number() }) })
-            .parse(call.params).expiry.generation,
-      );
-    expect(generations).toHaveLength(2);
-    // The resend is on the newer reading, never the rejected generation.
-    const [first = Infinity, resent = -Infinity] = generations;
-    expect(resent).toBeGreaterThan(first);
-    expect(h.searches).toHaveLength(1);
-  });
-
-  // R11: a session that closes while it is being opened leaves the call unsent.
-  it('refuses a call whose session closes during the hello as not sent', async () => {
-    const h = await coreHost();
-    // The host ends the session as it builds its hello reply.
-    h.onHostHello = (): void => {
-      h.onHostHello = null;
-      h.dropHost();
-    };
-    const connecting = h.connection.connect();
-    const call = h.connection.coreCall('worker.filesystem.search', 1, SEARCH, {
-      deadlineMs: 10_000,
-    });
-    await expect(connecting).rejects.toBeDefined();
-    await expect(call).rejects.toMatchObject({
-      name: 'RemoteSessionError',
-      code: 'not_connected',
-    });
-    expect(h.sent()).toEqual([]);
-    expect(h.searches).toEqual([]);
-  });
-
-  // R12: a call that runs out of clock reads leaves no read behind it.
-  it('starts no clock read after its two reads fail', async () => {
-    const h = await coreHost();
-    // A hello this device slept through leaves no clock base.
-    h.onHostHello = (): void => {
-      h.onHostHello = null;
-      h.scheduler.advance(3_000);
-    };
-    await h.connection.connect();
-    // The host fails the next two clock reads, then reads normally.
-    let reads = 0;
-    h.onHostClock = (): void => {
-      reads += 1;
-      if (reads === 2) h.onHostClock = null;
-      throw new Error('The clock could not be read.');
-    };
-    expect(
-      await h.connection.coreCall('worker.filesystem.search', 1, SEARCH, {
-        deadlineMs: 10_000,
-      }),
-    ).toMatchObject({ ok: false, error: { kind: 'deadline_exceeded' } });
-    expect(h.sent().map((call) => call.method)).toEqual([
-      REMOTE_METHODS.sessionClock,
-      REMOTE_METHODS.sessionClock,
-    ]);
-    // The next call starts its own read rather than reusing a late one.
-    expect(
-      await h.connection.coreCall('worker.filesystem.search', 1, SEARCH, {
-        deadlineMs: 10_000,
-      }),
-    ).toMatchObject({ ok: true });
-    expect(
-      h
-        .sent()
-        .slice(2)
-        .map((call) => call.method),
-    ).toEqual([REMOTE_METHODS.sessionClock, REMOTE_METHODS.coreCall]);
-    expect(h.searches).toHaveLength(1);
-  });
-
-  // R13: a sleep while the call is out uses up its budget; nothing is resent after it.
-  it('resends nothing once a sleep has used up the deadline', async () => {
-    const h = await coreHost();
-    await h.connection.connect();
-    h.time.resumes += 1;
-    // This device sleeps 5 s while the host gates the call: its wall clock
-    // jumps, its monotonic clock and timers stand still.
-    h.onHostClock = (): void => {
-      h.onHostClock = null;
-      const woke = h.scheduler.now() + 5_000;
-      jest.spyOn(h.scheduler, 'now').mockReturnValue(woke);
-    };
-    // The host's stale_clock refusal lands after the wall deadline: the
-    // session's RPC peer treats a late answer as a timeout (CAN-9494).
-    await expect(
-      h.connection.coreCall('worker.filesystem.search', 1, SEARCH, {
-        deadlineMs: 1_000,
-      }),
-    ).rejects.toMatchObject({ name: 'RpcRemoteError', code: 'timeout' });
-    expect(h.sent().map((call) => call.method)).toEqual([
-      REMOTE_METHODS.coreCall,
-    ]);
-    expect(h.searches).toEqual([]);
-  });
-
-  // R14: a delivery_expired answer drops the lagging base it was stamped on.
-  it('reads the clock before the next call after delivery_expired', async () => {
-    const h = await coreHost();
-    await h.connection.connect();
-    // The hello's reading arrived late: the host's clocks are 3 s on.
-    h.time.wall += 3_000;
-    h.time.monotonic += 3_000;
-    expect(
-      await h.connection.coreCall('worker.filesystem.search', 1, SEARCH, {
-        deadlineMs: 1_000,
-      }),
-    ).toMatchObject({ ok: false, error: { code: 'delivery_expired' } });
-    expect(
-      await h.connection.coreCall('worker.filesystem.search', 1, SEARCH, {
-        deadlineMs: 1_000,
-      }),
-    ).toMatchObject({ ok: true });
-    expect(h.sent().map((call) => call.method)).toEqual([
-      REMOTE_METHODS.coreCall,
-      REMOTE_METHODS.sessionClock,
-      REMOTE_METHODS.coreCall,
-    ]);
-    expect(h.searches).toHaveLength(1);
-  });
-
-  // R15: an answer past this device's wall deadline is a timeout, never resent (CAN-9494).
-  it('treats an answer that arrives after the wall clock passed the deadline as a timeout', async () => {
-    const h = await coreHost();
-    await h.connection.connect();
-    // This device's wall clock jumps 5 s while the host gates the call. The
-    // host runs it, but its answer lands past the deadline: outcome unknown.
-    h.onHostClock = (): void => {
-      h.onHostClock = null;
-      const later = h.scheduler.now() + 5_000;
-      jest.spyOn(h.scheduler, 'now').mockReturnValue(later);
-    };
-    await expect(
-      h.connection.coreCall('worker.filesystem.search', 1, SEARCH, {
-        deadlineMs: 1_000,
-      }),
-    ).rejects.toMatchObject({ name: 'RpcRemoteError', code: 'timeout' });
-    expect(h.sent().map((call) => call.method)).toEqual([
-      REMOTE_METHODS.coreCall,
-    ]);
-    expect(h.searches).toHaveLength(1);
-  });
-
-  // R16: a session that drops as it connects leaves the call unsent.
-  it('refuses a call whose session drops as it connects as not sent', async () => {
-    const h = await coreHost();
-    h.onStatus = (status): void => {
-      if (status !== 'connected') return;
-      h.onStatus = null;
-      // Synchronous, no close(): the relay's offline report closes the session
-      // before open() returns it, so only the closed-peer check can catch it.
-      h.dropHostDevice();
-    };
-    const connecting = h.connection.connect().catch(() => undefined);
-    const call = h.connection.coreCall('worker.filesystem.search', 1, SEARCH, {
-      deadlineMs: 10_000,
-    });
-    await expect(call).rejects.toMatchObject({
-      name: 'RemoteSessionError',
-      code: 'not_connected',
-    });
-    await connecting;
-    expect(h.sent()).toEqual([]);
-    expect(h.searches).toEqual([]);
-  });
-
-  // R19: closing the connection while its session opens ends the call's wait at once.
-  it('refuses a call as not sent when the connection closes while its session opens', async () => {
-    const h = await coreHost();
-    const connecting = h.connection.connect().catch(() => undefined);
-    const call = h.connection.coreCall('worker.filesystem.search', 1, SEARCH, {
-      deadlineMs: 10_000,
-    });
-    // Before the session's handshake settles.
-    h.connection.close();
-    await expect(call).rejects.toMatchObject({
-      name: 'RemoteSessionError',
-      code: 'not_connected',
-    });
-    await connecting;
-    expect(h.sent()).toEqual([]);
-    expect(h.searches).toEqual([]);
-  });
-
-  // R17: an update operation, whose host skips the expiry gate, is never sent.
-  it("refuses an update operation a desktop session's hello lists without sending it", async () => {
-    const h = await coreHost({ kind: 'desktop' });
-    await h.connection.connect();
-    const answer = await h.connection
-      .coreCall('core.update.status.get', 1, {}, { deadlineMs: 10_000 })
-      .catch((error: unknown) => error);
-    expect(h.sent().map((call) => call.method)).toEqual([]);
-    expect(answer).toMatchObject({
-      ok: false,
-      error: { kind: 'capability_unavailable' },
-    });
-  });
-
-  // R18 (a pin): a budget used up during the clock read sends nothing.
-  it('sends nothing when its budget runs out during the clock read', async () => {
-    const h = await coreHost();
-    // A hello this device slept through: the call reads the clock first.
-    h.onHostHello = (): void => {
-      h.onHostHello = null;
-      h.scheduler.advance(3_000);
-    };
-    await h.connection.connect();
-    // Both of this device's clocks pass the deadline while the read is out,
-    // so the reading is kept but no budget is left.
-    h.onHostClock = (): void => {
-      h.onHostClock = null;
-      h.local.monotonic += 5_000;
-      const later = h.scheduler.now() + 5_000;
-      jest.spyOn(h.scheduler, 'now').mockReturnValue(later);
-    };
-    expect(
-      await h.connection.coreCall('worker.filesystem.search', 1, SEARCH, {
-        deadlineMs: 1_000,
-      }),
-    ).toMatchObject({ ok: false, error: { kind: 'deadline_exceeded' } });
-    expect(h.sent().map((call) => call.method)).toEqual([
-      REMOTE_METHODS.sessionClock,
-    ]);
-    expect(h.searches).toEqual([]);
-  });
+      expect(h.sent()).toEqual([]);
+    },
+  );
 });

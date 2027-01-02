@@ -12,12 +12,10 @@ import {
   remoteInstallCredentialedFailureMessage,
   remoteInstallFailureReason,
   restrictedPluginSourceRefusal,
-} from '@canopy/core-runtime/node/catalog/plugin-write-security';
-import {
   assertSafeExternalPluginCloneUrl,
   UNRESOLVED_PLUGIN_HOST_MESSAGE,
-  UnsafeExternalPluginUrlError,
-} from './external-plugin-url';
+  UnsafePluginCloneUrlError,
+} from '@canopy/core-runtime/node/catalog/plugin-write-security';
 import {
   sharedKeysNameMarketplace,
   sharedPluginKey,
@@ -29,10 +27,8 @@ import {
 
 export { REMOTE_PLUGIN_SOURCE_MISMATCH, REMOTE_PLUGIN_SOURCE_REFUSAL };
 export { marketplacePluginKeys } from '@canopy/execution-engine/plugin-refs';
-// CAN-10040: moved to execution-engine for the Codex app-server guard.
 export { sharedKeysNameMarketplace };
 
-/** The install `plugins:install-plugin` runs, as `plugin-service` exposes it. */
 export type PluginSourceInstall = (
   marketplaceId: string,
   pluginName: string,
@@ -44,19 +40,11 @@ export type PluginSourceInstall = (
   },
 ) => Promise<IPCResult<PluginInfo>>;
 
-/**
- * The source this computer's marketplace cache records for a plugin, or
- * `undefined` when it records none.
- */
 export type StoredPluginSource = (
   marketplaceId: string,
   pluginName: string,
 ) => Promise<string | undefined>;
 
-/**
- * A plugin record's external source URL, stored as its manifest source or as
- * the URL itself.
- */
 export function storedPluginSourceUrl(plugin: {
   readonly externalSource?: unknown;
 }): string | undefined {
@@ -65,14 +53,6 @@ export function storedPluginSourceUrl(plugin: {
   return url === '' ? undefined : url;
 }
 
-/**
- * Why a restricted copy may not be cloned from a source, the allowlisted
- * reason a failed install reads as, and the fixed message for a credentialed
- * source all come from the rules the daemon's plugin writes use, so both
- * paths refuse and redact alike (CAN-9911).
- */
-
-/** The same check for an automatic install, in words for the chat. */
 export async function automaticInstallRefusal(
   sourceUrl: string,
 ): Promise<string | undefined> {
@@ -80,17 +60,13 @@ export async function automaticInstallRefusal(
     await assertSafeExternalPluginCloneUrl(sourceUrl);
     return undefined;
   } catch (error) {
-    if (!(error instanceof UnsafeExternalPluginUrlError)) throw error;
+    if (!(error instanceof UnsafePluginCloneUrlError)) throw error;
     return error.message === UNRESOLVED_PLUGIN_HOST_MESSAGE
       ? `This plugin isn't installed. ${error.message}`
       : `This plugin isn't installed. ${error.message} To use it anyway, install it from Customize.`;
   }
 }
 
-/**
- * Whether a strict install failed because its source was refused, not
- * because it couldn't be reached (CAN-9968). Git words a refused redirect.
- */
 export function strictSourceRefused(error: string | undefined): boolean {
   return (
     error !== undefined &&
@@ -100,10 +76,8 @@ export function strictSourceRefused(error: string | undefined): boolean {
   );
 }
 
-/** Moved to plugin-refs so the daemon records a share's add too (CAN-9911 A2). */
 export { sharedPluginKey };
 
-/** What these read of a marketplace's plugin row. */
 type PluginFiles = Partial<
   Pick<
     PluginInfo,
@@ -122,15 +96,10 @@ const exists = (path: string): Promise<boolean> =>
     () => false,
   );
 
-/** Whether a plugin fetched from its own source has a copy here. */
 export async function hasPluginCopy(plugin: PluginFiles): Promise<boolean> {
   return plugin.cachePath !== undefined && (await exists(plugin.cachePath));
 }
 
-/**
- * Whether that copy was installed outside a share from the address the
- * marketplace still lists: an import leaves it as it is (CAN-9968).
- */
 export async function hasOwnPluginCopy(plugin: PluginFiles): Promise<boolean> {
   const provenance = plugin.facets?.claude?.provenance ?? plugin.provenance;
   return (
@@ -140,11 +109,6 @@ export async function hasOwnPluginCopy(plugin: PluginFiles): Promise<boolean> {
   );
 }
 
-/**
- * Whether a plugin hosted in its marketplace has no files here: the
- * marketplace lists a folder it doesn't have (CAN-9968). A row that names no
- * folder isn't judged; nor is a built-in plugin, which installs its own way.
- */
 export async function hostedPluginFilesMissing(
   plugin: PluginFiles,
 ): Promise<boolean> {
@@ -159,36 +123,13 @@ export async function hostedPluginFilesMissing(
   );
 }
 
-/**
- * Runs a renderer plugin install by who asked for it (CAN-5764). A remote
- * principal (a Remote Control bridge sender) gets the Portal's rule: the source
- * must pass the shared clone URL gate and the clone refuses
- * redirects. The local user keeps any source their own git can reach, such as
- * a private-network forge or an ssh remote.
- *
- * A remote principal only ever sees plugin sources without their credentials
- * (CAN-7082), so the URL it sends picks this computer's own record and is
- * never cloned itself: it must be the stored source, the stored source as
- * a controller sees it, or exactly `''`, which a browser controller always
- * sends (CAN-7442) and which means "the source you have stored". The clone
- * uses the stored source, so an empty URL passes every check a named one
- * does. A failure from a
- * stored source that holds a credential part, or any `@`, reaches the
- * controller only as a fixed message, and its details, scrubbed, are in this
- * computer's log (which can leave the machine in a bug report, so it never
- * holds the raw error); any other failure is scrubbed. A source the record
- * doesn't name is refused, so a new credential only arrives through adding
- * its marketplace.
- */
 export async function installPluginForPrincipal(
   request: {
     remote: boolean;
     marketplaceId: string;
     pluginName: string;
     sourceUrl: string;
-    /** The commit a shared Bot pinned (CAN-9546): that commit or nothing. */
     revision?: string;
-    /** The person's own Install or Update (CAN-10046). */
     movesToListing?: boolean;
   },
   install: PluginSourceInstall,
@@ -220,8 +161,6 @@ export async function installPluginForPrincipal(
     ...pin,
   });
   if (result.error === undefined) return result;
-  // An `@` anywhere in the stored source counts as a credential part: a
-  // reader that takes userinfo up to the last `@` finds one there.
   if (controllerCredentialParts(stored).length === 0 && !stored.includes('@'))
     return {
       ...result,

@@ -1,27 +1,15 @@
-/**
- * Turns this window's focused chats into a `ChatInterestDeclaration` and
- * sends it: recomputed when a source changes, coalesced to one send per
- * animation frame, and skipped when unchanged. The host supplies the sources
- * and transport, so this file has no store or IPC imports.
- */
 import type {
   ChatInterestChatRef,
   ChatInterestDeclaration,
   ChatInterestRunRef,
 } from '@canopy/desktop-shared/types';
 
-/** Most focused chats one declaration carries (main rejects more). */
 export const MAX_FOCUSED_CHATS = 32;
-/** Most warm chats one declaration may carry (main rejects more). */
 export const MAX_WARM_CHATS = 16;
-/** Most expanded delegate runs one declaration may carry. */
 export const MAX_FOCUSED_RUNS = 64;
-/** Recently focused chats this window keeps warm, most recent first. */
 export const WARM_CHAT_LIMIT = 4;
-/** Chats warmed ahead of a likely switch (prefetch), most recent first. */
 export const PREFETCH_WARM_LIMIT = 4;
 
-/** The chats, expanded runs, and observability entries this window shows. */
 export interface ChatInterest {
   readonly focused: readonly ChatInterestChatRef[];
   readonly warm: readonly ChatInterestChatRef[];
@@ -32,34 +20,20 @@ export interface ChatInterest {
 export type ChatInterestListener = (interest: ChatInterest) => void;
 
 export interface ChatInterestTrackerHost {
-  /** This window's focused chats now. */
   readonly readFocused: () => ChatInterestChatRef[];
-  /** Expanded delegate runs whose cards are mounted in this renderer. */
   readonly readExpandedRuns: () => readonly ChatInterestRunRef[];
-  /** Whether this renderer has a mounted audit or usage-detail consumer. */
   readonly readObservabilityEntries: () => boolean;
-  /** Sends one declaration. A rejection is reported to `onSendFailed`. */
   readonly send: (declaration: ChatInterestDeclaration) => Promise<void>;
-  /** Runs `callback` on the next frame; returns a cancel. */
   readonly scheduleFrame: (callback: () => void) => () => void;
   readonly onSendFailed: (error: unknown) => void;
 }
 
 export interface ChatInterestTracker {
-  /** A source changed: recompute, and declare on the next frame if changed. */
   readonly invalidate: () => void;
-  /** Declare on the next frame even when unchanged. */
   readonly redeclare: () => void;
-  /** The current interest, recomputed first when a source changed. */
   readonly current: () => ChatInterest;
-  /** Called with the new interest whenever it changes. */
   readonly subscribe: (listener: ChatInterestListener) => () => void;
-  /** Send now (or join the current send), resolving only after main acknowledges it. */
   readonly flushNow: () => Promise<void>;
-  /**
-   * Warm `ref` ahead of a likely switch without focusing it, and declare now.
-   * Prefetched chats follow the recently focused ones and never evict them.
-   */
   readonly warmUp: (ref: ChatInterestChatRef) => Promise<void>;
   readonly dispose: () => void;
 }
@@ -167,11 +141,6 @@ function uniqueRefs(
   });
 }
 
-/**
- * The warm list after focus moves from `previousFocused` to `focused`: chats
- * that just left focus go first, then the earlier warm chats; focused chats
- * are excluded and the list is bounded.
- */
 export function nextWarmChats(
   previousFocused: readonly ChatInterestChatRef[],
   focused: readonly ChatInterestChatRef[],
@@ -193,7 +162,6 @@ export function createChatInterestTracker(
     focusedRuns: [],
     observabilityEntries: false,
   };
-  /** Recently focused, most recent first; the declared warm list adds prefetched. */
   let recent: ChatInterestChatRef[] = [];
   let prefetched: ChatInterestChatRef[] = [];
   let dirty = true;
@@ -247,7 +215,6 @@ export function createChatInterestTracker(
       return pendingSend;
     }
     forceSend = false;
-    // A failed send is not retried: the next change declares again.
     lastSent = interest;
     const sent = interest;
     sendFailed = false;
@@ -256,7 +223,6 @@ export function createChatInterestTracker(
       warm: [...sent.warm],
       focusedRuns: [...sent.focusedRuns],
       observabilityEntries: sent.observabilityEntries,
-      // This renderer handles `messages.omitted` (stale-catch-up.ts).
       acceptsMessagesOmitted: true,
     });
     void pendingSend.catch((error: unknown): void => {

@@ -15,7 +15,8 @@
     { "path": "../core-transport" },
     { "path": "../mcp-oauth-core" },
     { "path": "../pipeline-interop" },
-    { "path": "../protocol" }
+    { "path": "../protocol" },
+    { "path": "../remote-session" }
   ],
   "include": ["src/**/*.ts"],
   "exclude": [

@@ -19,7 +19,6 @@ import type {
   NotebookParseResult,
 } from './notebook/notebook-types';
 
-/** Short notice for a notebook whose JSON cannot be shown as a notebook. */
 export function notebookParseFailureNotice(
   reason: NotebookParseFailure,
   truncated = false,
@@ -30,7 +29,6 @@ export function notebookParseFailureNotice(
     : `This notebook can't be formatted. ${showing}`;
 }
 
-/** A truncated session shows only the file's head, so say so. */
 function sourceNotice(truncated: boolean): string {
   return truncated ? 'Showing the start of its source.' : 'Showing its source.';
 }
@@ -42,18 +40,14 @@ function formatMegabytes(bytes: number): string {
 
 export interface FileNotebookPreviewProps {
   readonly request: RemoteControlFileReadPayload;
-  /** Parse of `content` already made by the viewer (untruncated files only). */
   readonly parsed: NotebookParseResult | null;
   readonly truncated: boolean;
-  /** The file's version cookie; a change past a truncated head still bumps it. */
   readonly version: string;
-  /** Loads the complete file when the text session is truncated. */
   readonly resolveDocumentBytes?: (
     request: RemoteControlFileReadPayload,
     signal: AbortSignal,
   ) => Promise<FileDocumentBytesResult>;
   readonly documentRetryGeneration: number;
-  /** The viewer's source body, shown under a notice when preview fails. */
   readonly rawBody: ReactNode;
   readonly onOpenRelativePath?: (path: string) => void;
   readonly resolveAssetSrc?: (
@@ -90,10 +84,6 @@ function NotebookSourceFallback({
   );
 }
 
-/**
- * Loads the complete notebook through the host byte resolver when the text
- * session holds only the first part of a large file, then parses it once.
- */
 function useFullNotebook(
   request: RemoteControlFileReadPayload,
   version: string,
@@ -128,19 +118,11 @@ function useFullNotebook(
       active = false;
       controller.abort();
     };
-    // `requestKey` identifies the request. A truncated head can stay identical
-    // when later cells change, so the file `version` drives the reload.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [requestKey, version, enabled, resolveDocumentBytes, retryGeneration]);
   return state;
 }
 
-/**
- * The rendered view of a `.ipynb` file. It renders from the text session, so
- * it works on every host; a truncated session loads the complete file through
- * the host byte resolver. Any failure keeps the source on screen with a short
- * notice, so a notebook never renders worse than its raw JSON.
- */
 export function FileNotebookPreview({
   request,
   parsed,

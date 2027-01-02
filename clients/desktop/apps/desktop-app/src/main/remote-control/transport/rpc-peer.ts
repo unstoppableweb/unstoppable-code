@@ -26,11 +26,6 @@ import {
 import type { MessageCodecOptions } from './message-codec';
 import type { SecureSession, SessionCloseReason } from './session-manager';
 
-/**
- * Request/response and event messaging over one secure session, with
- * keepalive. Both sides are symmetric peers; which methods each side serves
- * is decided by the host and client services built on top.
- */
 const RequestSchema = z.object({
   kind: z.literal('request'),
   id: z.number().int().nonnegative(),
@@ -78,7 +73,6 @@ export class RpcRemoteError extends Error {
     readonly code: string | undefined,
     readonly coworkFolderMissing?: CoworkFolderMissing,
     readonly operationFailure?: RemoteOperationFailure,
-    /** The host's failure reference, unvalidated (CAN-8606). */
     readonly referenceId?: unknown,
   ) {
     super(message);
@@ -86,12 +80,6 @@ export class RpcRemoteError extends Error {
   }
 }
 
-/**
- * A host failure whose message is fixed copy, already safe for the paired
- * device. Any other host error reaches the peer as its code and catalog copy.
- * `code` is sent as the RPC error code: a bridged failure's app error code
- * (CAN-8365), or a fixed protocol code.
- */
 export class RpcPublicError extends Error {
   constructor(
     message: string,
@@ -110,16 +98,19 @@ export class RpcClosedError extends Error {
   }
 }
 
-/**
- * A request handler's result that carries bytes only a still authorized
- * peer may get, such as a chat attachment picture (PM 262). Its reply is
- * revocable: `SecureSession.revokeRevocable` drops it while it waits to be
- * sealed and refuses it afterwards, and `discardUnsent` drops it whatever
- * its size. Every other reply up to 32 KiB is kept, so `pair.revoke`'s still
- * goes out before the ending.
- */
 export class RpcDiscardableReply {
   constructor(readonly value: unknown) {}
+}
+
+export class RpcKeptReply {
+  constructor(readonly value: unknown) {}
+}
+
+export class RpcKeptError extends Error {
+  constructor(readonly error: unknown) {
+    super('A request failed; its reply precedes a revocation.');
+    this.name = 'RpcKeptError';
+  }
 }
 
 export type RpcRequestHandler = (
@@ -132,24 +123,19 @@ export type RpcEventHandler = (name: string, payload: unknown) => void;
 export interface RpcPeerOptions {
   onRequest: RpcRequestHandler;
   onEvent: RpcEventHandler;
-  keepaliveIntervalMs?: number;
-  idleTimeoutMs?: number;
-  requestTimeoutMs?: number;
 }
 
 interface PendingRequest {
   resolve: (value: unknown) => void;
   reject: (error: Error) => void;
   timer: ReturnType<typeof setTimeout> | null;
-  /** Time left before the request times out, or null for no deadline. */
   remainingMs: number | null;
-  /** When the running timer started; its time is spent from here. */
   startedAt: number;
 }
 
 const KEEPALIVE_EVENT = 'rpc.keepalive';
 const DEFAULT_KEEPALIVE_MS = 15_000;
-const DEFAULT_IDLE_TIMEOUT_MS = 45_000;
+const IDLE_TIMEOUT_MS = 45_000;
 const DEFAULT_REQUEST_TIMEOUT_MS = 120_000;
 
 function errorCode(error: unknown): string | undefined {
@@ -164,7 +150,6 @@ function errorCode(error: unknown): string | undefined {
   return undefined;
 }
 
-/** Protocol errors whose fixed text the peer's controller matches on. */
 const FIXED_TEXT_CODES: ReadonlySet<string> = new Set([
   UNKNOWN_METHOD_CODE,
   CHANNEL_UNAVAILABLE_CODE,
@@ -174,11 +159,6 @@ const FIXED_TEXT_CODES: ReadonlySet<string> = new Set([
   REMOTE_FILE_TOO_LARGE_CODE,
 ]);
 
-/**
- * What the paired device may read. A raw error message can carry host paths or
- * user content, so only fixed text passes; everything else is a code plus the
- * catalog copy local failures show.
- */
 function wireError(error: unknown): { message: string; code?: string } {
   let appCode: AppErrorCode = 'app.unexpected';
   try {
@@ -194,9 +174,7 @@ function wireError(error: unknown): { message: string; code?: string } {
       };
     }
     appCode = toAppError(classifySystemError(error))?.code ?? appCode;
-  } catch {
-    // A value that throws when read still gets an answer, never its text.
-  }
+  } catch {}
   const { copy } = getAppErrorDefinition(appCode);
   return {
     message: `${copy.title}${copy.description ? ` ${copy.description}` : ''}`,
@@ -219,48 +197,35 @@ export class RpcPeer {
     private readonly options: RpcPeerOptions,
   ) {
     session.onMessage((value) => this.handleMessage(value));
-    // Runs at once for a session that is already closed.
     session.onClose((reason) => this.handleClosed(reason));
     if (this.closed) return;
-    // A suspended session waits for its resume deadline, not the idle
-    // timeout; idle time counts again from when it is active.
     session.onStateChange((state) => {
       if (state === 'active') {
         this.lastInboundAt = Date.now();
         for (const [id, pending] of Array.from(this.pending))
           this.startDeadline(id, pending);
       } else {
-        // A request held for the resume must not time out here and still
-        // run there: its deadline waits too.
         for (const pending of Array.from(this.pending.values()))
           this.pauseDeadline(pending);
       }
     });
-    const interval = options.keepaliveIntervalMs ?? DEFAULT_KEEPALIVE_MS;
-    const idleTimeout = options.idleTimeoutMs ?? DEFAULT_IDLE_TIMEOUT_MS;
     this.keepalive = setInterval(() => {
-      // Paused while suspended or resuming; pending requests stay pending.
       if (this.session.state !== 'active') return;
       const lastActivity = Math.max(
         this.lastInboundAt,
         this.session.lastReceivedAt,
       );
-      if (Date.now() - lastActivity > idleTimeout) {
+      if (Date.now() - lastActivity > IDLE_TIMEOUT_MS) {
         this.session.close('timeout');
         return;
       }
       this.notify(KEEPALIVE_EVENT, null);
-    }, interval);
+    }, DEFAULT_KEEPALIVE_MS);
     this.keepalive.unref?.();
   }
 
   get isClosed(): boolean {
     return this.closed;
-  }
-
-  /** Requests sent and not yet answered. */
-  get pendingRequests(): number {
-    return this.pending.size;
   }
 
   onClose(listener: (reason: SessionCloseReason) => void): () => void {
@@ -279,7 +244,7 @@ export class RpcPeer {
     return new Promise<unknown>((resolve, reject) => {
       const timeoutMs =
         options.timeoutMs === undefined
-          ? (this.options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS)
+          ? DEFAULT_REQUEST_TIMEOUT_MS
           : options.timeoutMs;
       const pending: PendingRequest = {
         resolve,
@@ -304,7 +269,6 @@ export class RpcPeer {
           params,
         });
       } catch (error) {
-        // Parameters that cannot be serialized fail only this request.
         fail(error instanceof Error ? error : new Error('Request not sent.'));
         return;
       }
@@ -312,7 +276,6 @@ export class RpcPeer {
     });
   }
 
-  /** Runs a request's deadline, unless its session is not active. */
   private startDeadline(id: number, pending: PendingRequest): void {
     if (
       pending.timer !== null ||
@@ -344,11 +307,6 @@ export class RpcPeer {
     pending.remainingMs -= Date.now() - pending.startedAt;
   }
 
-  /**
-   * Fire-and-forget; a payload that cannot be serialized is dropped.
-   * `onSerialized` is told the message's serialized size, for diagnostics;
-   * `compress: false` sends it uncompressed.
-   */
   notify(
     name: string,
     payload: unknown,
@@ -370,10 +328,7 @@ export class RpcPeer {
     let sentClose = false;
     try {
       sentClose = this.session.sendMessage({ kind: 'close', reason });
-    } catch {
-      // Closing proceeds regardless.
-    }
-    // A suspended host session holds the close for the controller's resume.
+    } catch {}
     this.session.closeAfterDelivery(reason, { inBandCloseSent: sentClose });
   }
 
@@ -430,12 +385,19 @@ export class RpcPeer {
     try {
       const result = await this.options.onRequest(method, params);
       const discardable = result instanceof RpcDiscardableReply;
-      const value = discardable ? result.value : result;
+      const kept = result instanceof RpcKeptReply;
+      const value = discardable || kept ? result.value : result;
       this.session.sendMessage(
         { kind: 'response', id, ok: true, value },
-        { keepOnDiscard: !discardable, revocable: discardable },
+        {
+          keepOnDiscard: !discardable,
+          keepOnRevoke: kept,
+          revocable: discardable,
+        },
       );
-    } catch (error) {
+    } catch (thrown) {
+      const kept = thrown instanceof RpcKeptError;
+      const error = kept ? thrown.error : thrown;
       const coworkFolderMissing = readCoworkFolderMissing(error);
       const operationFailure = readRemoteOperationFailure(error);
       this.session.sendMessage(
@@ -453,7 +415,7 @@ export class RpcPeer {
               : {}),
           },
         },
-        { keepOnDiscard: true },
+        { keepOnDiscard: true, keepOnRevoke: kept },
       );
     }
   }

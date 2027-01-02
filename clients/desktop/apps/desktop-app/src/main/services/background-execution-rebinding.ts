@@ -1,17 +1,3 @@
-/**
- * Moves unattended executable items with a workspace whose owner changed
- * (CAN-3543). Automations, App Advisor watchers and chat/pipeline hook actions
- * persist the Personal or organization context they run in; when the
- * workspace they target moves between Personal and an organization, items
- * still bound to the previous owner (or never bound) are rebound to the new
- * one so they keep running instead of failing with `context-mismatch`.
- *
- * The rebinder is keyed only by workspace id and the two owner contexts, so
- * every ownership transition (Personal to organization, a move back, or a
- * later re-binding such as CAN-3571's org project change) uses the same entry
- * point. A transition that keeps the context is a no-op. Each item store
- * keeps its own single writer; this module only sequences them.
- */
 import {
   isSameWorkspaceContext,
   serializeWorkspaceContext,
@@ -21,23 +7,18 @@ import type { WorkspaceConfigFile } from '@canopy/desktop-shared/types';
 import { logMainProcessError } from '../lib/main-process-logging';
 
 export type BackgroundExecutionRebindReason =
-  /** The workspace's ownership was just written (conversion or move back). */
   | 'ownership-change'
-  /** One-time sweep of workspaces converted before rebinding existed. */
   | 'startup-repair'
-  /** A run found its target moved and the account may follow it. */
   | 'runtime-mismatch';
 
 export type BackgroundExecutionItemType = 'automation' | 'watcher' | 'hook';
 
-/** A workspace's owner changed from `from` to `to`. */
 export interface WorkspaceOwnershipChange {
   workspaceId: string;
   from: WorkspaceContext;
   to: WorkspaceContext;
 }
 
-/** What each item store receives: serialized contexts, as they persist them. */
 export interface BackgroundExecutionStoreRebind {
   workspaceId: string;
   previousContext: string;
@@ -46,10 +27,6 @@ export interface BackgroundExecutionStoreRebind {
 
 export interface BackgroundExecutionItemStore {
   itemType: BackgroundExecutionItemType;
-  /**
-   * Rebind items whose destination is `workspaceId` and whose binding is
-   * `previousContext` or absent; returns the ids it changed.
-   */
   rebind(input: BackgroundExecutionStoreRebind): Promise<string[]>;
 }
 
@@ -61,7 +38,6 @@ export interface BackgroundExecutionRebindRecord extends BackgroundExecutionStor
 
 export interface BackgroundExecutionContextRebinderDeps {
   stores: readonly BackgroundExecutionItemStore[];
-  /** Ownership changes recorded on every workspace (`ownershipTransfer`). */
   listRecordedOwnershipChanges(): Promise<WorkspaceOwnershipChange[]>;
   hasStartupRepairRun(): Promise<boolean>;
   markStartupRepairRun(): Promise<void>;
@@ -69,27 +45,13 @@ export interface BackgroundExecutionContextRebinderDeps {
 }
 
 export interface BackgroundExecutionContextRebinder {
-  /**
-   * Rebind every store for one ownership change. Stores run independently:
-   * a failing store does not stop the others, and the call rejects after
-   * all of them settle when any failed.
-   */
   rebindWorkspace(
     change: WorkspaceOwnershipChange,
     reason: BackgroundExecutionRebindReason,
   ): Promise<BackgroundExecutionRebindRecord[]>;
-  /**
-   * Repair workspaces converted (or moved back) before rebinding existed.
-   * Runs once: the marker is written only after every workspace succeeded,
-   * so a failure is retried on the next start.
-   */
   repairRecordedOwnershipChanges(): Promise<void>;
 }
 
-/**
- * The ownership change a workspace's `ownershipTransfer` records, or `null`
- * when it records none (never converted, or an inconsistent record).
- */
 export function recordedOwnershipChange(
   workspaceId: string,
   config: Pick<WorkspaceConfigFile, 'owner' | 'ownershipTransfer'>,
@@ -212,8 +174,6 @@ function createProductionDeps(): BackgroundExecutionContextRebinderDeps {
       const { readWorkspaceConfigDetailed } =
         await import('../lib/workspace-persistence');
       const { file, authority } = await readAllSidebarItemsSnapshot();
-      // Without every workspace a converted one could be missed, and the
-      // marker would then skip it for good.
       if (authority !== 'ok' && authority !== 'absent')
         throw new Error('Workspace list is incomplete');
       const changes: WorkspaceOwnershipChange[] = [];

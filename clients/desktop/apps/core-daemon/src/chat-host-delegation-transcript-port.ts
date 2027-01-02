@@ -1,13 +1,3 @@
-/**
- * CAN-9909 B1: the daemon chat host's delegation transcript port. It runs
- * core-runtime's repository transcript port over the host's live
- * `ChatStateV2Repository`, resolved on every call, so a port held across a
- * host stop never writes into a stopped or drained repository: each call then
- * fails with a typed, retryable `storage_failure`. Under ownership rows that
- * leave chat storage with Electron main there is no port, so the daemon never
- * becomes a second child stream writer. Its only consumer is the daemon
- * delegation broker (B2).
- */
 import {
   RepositoryDelegationTranscriptPort,
   type RepositoryDelegationTranscriptChatState,
@@ -29,7 +19,6 @@ type ChatState = RepositoryDelegationTranscriptChatState;
 type Args<Name extends keyof ChatState> = Parameters<ChatState[Name]>;
 type Result<Name extends keyof ChatState> = ReturnType<ChatState[Name]>;
 
-/** The 21 chat-state calls of the repository port, each over the live repository. */
 export function createDaemonDelegationTranscriptChatState(
   getRepository: () => ChatStateV2Repository | undefined,
 ): RepositoryDelegationTranscriptChatState {
@@ -150,11 +139,6 @@ export interface DaemonDelegationTranscriptPortOptions {
   readonly ownership: readonly StorageOwnershipRow[];
 }
 
-/**
- * A repository transcript port for one scope over the live repository;
- * undefined while no repository is live or while the daemon does not write
- * `chat_storage_v2` and `chat_storage_manifests`.
- */
 export function createDaemonDelegationTranscriptPort(
   options: DaemonDelegationTranscriptPortOptions,
   scope: ChatScopeKey,

@@ -53,22 +53,10 @@ export interface CollectionReadDetailProps {
   onEdit?: () => void;
   onImport?: () => void;
   onAdd?: () => void;
-  /**
-   * Per member kind: true when that host catalog list was truncated in
-   * transfer, so an unmatched reference of that kind may exist beyond the
-   * transferred prefix. Its unresolved state then explains it could not be
-   * verified instead of claiming absence.
-   */
   catalogTruncated?: { skill?: boolean; plugin?: boolean; mcp?: boolean };
-  /**
-   * New Customize: the shared detail layout, with the tile's logo and
-   * publisher. The header then shows the name and description, so the
-   * repeated Name and Description boxes go away.
-   */
   layout?: {
     logo?: ReactNode;
     publisher?: ReactNode;
-    /** The page's own failure, said under the facts, not in a banner. */
     notice?: ReactNode;
   };
 }
@@ -111,8 +99,6 @@ export function CollectionReadDetail({
     ]),
   );
 
-  // Page actions join the detail's action bar at the top right:
-  // [Import] [Edit] [Share] [Add].
   const actions = (
     <DetailPageActions
       secondary={
@@ -250,8 +236,6 @@ export function CollectionReadDetail({
         <CapabilityDetailLayout
           dataTestId="collection-detail"
           logo={layout.logo}
-          // A user-authored name and description: session replay masks the
-          // title and keeps a placeholder for the description.
           title={<span className={REPLAY_MASK_CLASS}>{collection.name}</span>}
           titleId="plugin-detail-title"
           publisher={layout.publisher}

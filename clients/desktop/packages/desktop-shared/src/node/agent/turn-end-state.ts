@@ -1,10 +1,5 @@
 import { classifyCodexTransportError } from '@canopy/execution-engine/node/codex-runtime/transport-errors';
 
-/**
- * The key a session stamps on a turn's terminal event when only the runtime
- * knows the state the turn ended in (CAN-8034). Observability reads it into
- * `failure_code`; the stamp itself is never sent anywhere.
- */
 export const TURN_END_STATE_KEY = 'canopy_turn_end_state';
 
 export const TURN_END_STATES = [
@@ -54,10 +49,6 @@ function readProperty(value: unknown, key: string): unknown {
 
 const MAX_CAUSE_DEPTH = 4;
 
-/**
- * The errno state of an error or, bounded and cycle-safe, of its causes. A
- * failed spawn syscall means the child never launched, whatever its errno.
- */
 function errnoState(error: unknown): TurnEndState | null {
   const seen = new Set<unknown>();
   let current: unknown = error;
@@ -78,10 +69,6 @@ function errnoState(error: unknown): TurnEndState | null {
   return null;
 }
 
-/**
- * The state a Claude query ended in when it threw. The Agent SDK puts a fixed
- * `errorClass` on the errors it raises; message text is never read.
- */
 export function claudeQueryFailureState(error: unknown): TurnEndState | null {
   switch (readProperty(error, 'errorClass')) {
     case 'process_exited_nonzero':
@@ -100,10 +87,6 @@ export function claudeQueryFailureState(error: unknown): TurnEndState | null {
   }
 }
 
-/**
- * The state a Codex turn ended in when it failed: the app-server transport
- * marker first, then an app-server exit seen during the turn.
- */
 export function codexTurnFailureState(
   error: unknown,
   appServerExitedDuringTurn: boolean,

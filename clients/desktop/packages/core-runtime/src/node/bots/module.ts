@@ -1,8 +1,16 @@
+import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
+import {
+  assertBotBrowserProfileSavable,
+  BotBrowserProfileAgentAccessOffError,
+  BotBrowserProfileUnknownError,
+  type BotBrowserProfileHost,
+} from './browser-profile-setting';
 import {
   BOT_GRANTS,
   BOT_INSTRUCTION_DEFINITIONS,
   CORE_BOTS_OWNER_SCOPE_SCHEMA_REVISION,
+  BOT_HOME_INSTRUCTION_DEFINITIONS,
   BOT_PRIMARY_INSTRUCTION_DEFINITIONS,
   BOT_QUERY_DEFINITIONS,
   BOT_SETUP_QUERY_DEFINITIONS,
@@ -13,14 +21,20 @@ import {
   type BotListResult,
   type BotPlacementPinsSetParams,
   type BotPlacementUpdateParams,
+  type BotHomePrepareParams,
+  type BotHomePrepareResult,
   type BotPrimarySetParams,
   type BotRecord,
   type BotResult,
   type BotSetPinsParams,
   type BotSettingsGetParams,
   type BotSettingsGetResult,
+  type BotCheckInsGetParams,
+  type BotCheckInsGetResult,
   type BotTriggersGetParams,
   type BotTriggersGetResult,
+  type BotBrowserProfileGetParams,
+  type BotBrowserProfileGetResult,
   type BotSettingsSaveParams,
   type BotSettingsSaveResult,
   type BotSetupPinsParams,
@@ -37,7 +51,9 @@ import { CanopyOperationError } from '../../runtime/errors';
 import type { CanopyHandlerContext } from '../../runtime/types';
 import {
   assertBotSettingsKindWritable,
+  readBotCheckInView,
   readBotTriggerView,
+  readBotBrowserProfileView,
   BotDefinitionVersionError,
   BotSettingsUnreadableError,
   createBotHomeService,
@@ -53,21 +69,33 @@ import {
   buildBotRegistryReceipt as botReceipt,
   createBotRegistryStore,
   createBotVisibility,
+  isBotProvisionable,
   type BotCreateInput,
   type BotRegistryStore,
   type BotUpdatePatch,
   type BotVisibility,
 } from './registry-store';
-import type { BotPinScopeSource } from './pin-scope';
+import { readBotPinScopeEvidence, type BotPinScopeSource } from './pin-scope';
+import {
+  isBotScopeConfirmed,
+  isBotScopeSettled,
+  resolveBotScope,
+} from '@canopy/protocol/bots/bot-scope';
+import type { RemoteBotMode } from '@canopy/protocol/remote-control/bot-mode-read';
+import type { WorkspaceContext } from '@canopy/protocol/workspace-context';
+import type { BotMode } from '@canopy/protocol/bots/bot-mode';
 import { readSavedSetupPins } from './saved-projects';
 
-/** What the daemon serves for Slice B1 (CAN-9910). */
 export const CORE_BOTS_B1_QUERY_DEFINITIONS = {
   ...BOT_SETUP_QUERY_DEFINITIONS,
   'core.bots.list': BOT_QUERY_DEFINITIONS['core.bots.list'],
   'core.bots.get': BOT_QUERY_DEFINITIONS['core.bots.get'],
+  'core.bots.mode.get': BOT_QUERY_DEFINITIONS['core.bots.mode.get'],
   'core.bots.settings.get': BOT_QUERY_DEFINITIONS['core.bots.settings.get'],
+  'core.bots.checkIns.get': BOT_QUERY_DEFINITIONS['core.bots.checkIns.get'],
   'core.bots.triggers.get': BOT_QUERY_DEFINITIONS['core.bots.triggers.get'],
+  'core.bots.browserProfile.get':
+    BOT_QUERY_DEFINITIONS['core.bots.browserProfile.get'],
 } as const;
 
 export const CORE_BOTS_B1_INSTRUCTION_DEFINITIONS = {
@@ -80,8 +108,8 @@ export const CORE_BOTS_B1_INSTRUCTION_DEFINITIONS = {
     BOT_INSTRUCTION_DEFINITIONS['core.bots.placement.pins.set'],
   'core.bots.settings.save':
     BOT_INSTRUCTION_DEFINITIONS['core.bots.settings.save'],
-  // Owner only (CAN-9910): the daemon is the registry's one writer, so
-  // Electron main names a Bot's Primary chat through it.
+  'core.bots.home.prepare':
+    BOT_HOME_INSTRUCTION_DEFINITIONS['core.bots.home.prepare'],
   'core.bots.primary.set':
     BOT_PRIMARY_INSTRUCTION_DEFINITIONS['core.bots.primary.set'],
 } as const;
@@ -90,13 +118,11 @@ export const CORE_BOTS_B1_STREAM_DEFINITIONS = {
   'core.bots.events': BOT_STREAM_DEFINITIONS['core.bots.events'],
 } as const;
 
-/** Grants for the launching desktop's proven peer (reads + sidebar placement). */
 export const CORE_BOTS_PEER_CALLER_GRANTS = [
   BOT_GRANTS.read,
   BOT_GRANTS.placementWrite,
 ] as const;
 
-/** Grants for the proven daemon owner (full B1 CRUD + settings + events). */
 export const CORE_BOTS_OWNER_GRANTS = [
   BOT_GRANTS.read,
   BOT_GRANTS.write,
@@ -129,29 +155,42 @@ async function withBotErrors<Value>(
   }
 }
 
+export type BotModeReader = (
+  botId: BotId,
+  ctx: CanopyHandlerContext,
+  readBot: (memberships: readonly string[]) => Promise<{
+    context: WorkspaceContext | null;
+    scopeConfirmed: boolean;
+    botMode: BotMode | null;
+  }>,
+) => Promise<RemoteBotMode>;
+
 export interface CoreBotsModuleOptions {
+  readonly readMode?: BotModeReader;
   readonly dataRoot: string;
   readonly isEnabled: () => boolean;
-  /** Optional async stat-cached refresh invoked before each operation checks `isEnabled`. */
   readonly refreshEnabled?: () => Promise<boolean>;
   readonly projectExists: (projectId: string) => Promise<boolean>;
-  /** CAN-10694: pinned projects' owners, so pins outside a Bot's scope don't count. */
   readonly pinScope?: BotPinScopeSource;
   readonly now?: () => Date;
   readonly log?: (message: string, error?: unknown) => void;
   readonly syncDirectory?: (directoryPath: string) => Promise<void>;
   readonly platform?: NodeJS.Platform;
   readonly brandInternalName?: string;
-  /**
-   * Optional post-create hook invoked after `core.bots.create` commits and
-   * scaffolds the Bot home. In `core-daemon`, this calls back to Electron main
-   * via `hostRequests` (`owner.bots.provisionPrimary`) until chat moves to the
-   * daemon (Lane 2).
-   */
+  readonly writePrimaryTab?: (
+    botId: BotId,
+    primaryChatId: string,
+    assertCurrent: () => void,
+  ) => Promise<void>;
+  readonly commitFirstTask?: (
+    botId: BotId,
+    assertCurrent: () => void,
+  ) => Promise<void>;
   readonly provisionPrimary?: (
     bot: BotRecord,
     signal: AbortSignal,
   ) => Promise<void>;
+  readonly browserProfiles?: BotBrowserProfileHost;
 }
 
 export interface CoreBotsModuleResult {
@@ -161,12 +200,37 @@ export interface CoreBotsModuleResult {
   readonly home: BotHomeService;
   readonly settings: BotSettingsStore;
   readonly emitEvent: (event: BotEventsItem) => void;
+  readonly completePrimary: (botId: BotId) => Promise<void>;
+  readonly onCheckInSettingsSaved: (
+    listener: (botId: BotId) => void,
+  ) => () => void;
+  readonly onBotModeSaved: (listener: (botId: BotId) => void) => () => void;
 }
 
 export function createCoreBotsModule(
   options: CoreBotsModuleOptions,
 ): CoreBotsModuleResult {
   let stopped = false;
+  const checkInSettingsListeners = new Set<(botId: BotId) => void>();
+  const botModeListeners = new Set<(botId: BotId) => void>();
+  const notifySaved = (
+    listeners: ReadonlySet<(botId: BotId) => void>,
+    botId: BotId,
+  ): void => {
+    for (const listener of listeners) {
+      try {
+        listener(botId);
+      } catch {}
+    }
+  };
+  const onSaved =
+    (listeners: Set<(botId: BotId) => void>) =>
+    (listener: (botId: BotId) => void): (() => void) => {
+      listeners.add(listener);
+      return () => {
+        listeners.delete(listener);
+      };
+    };
   const log =
     options.log ??
     ((message: string, error?: unknown): void => {
@@ -218,9 +282,7 @@ export function createCoreBotsModule(
     for (const listener of [...eventSubscribers]) {
       try {
         listener(item);
-      } catch {
-        // A failing subscriber never breaks other subscribers or commits.
-      }
+      } catch {}
     }
   };
   const unsubscribeCommit = store.onCommitted(() => {
@@ -244,6 +306,78 @@ export function createCoreBotsModule(
   const requireCustomBotId = (botId: BotId): void => {
     if (botId === APP_ADVISOR_BOT_ID)
       throw new BotRegistryError('default_bot_protected');
+  };
+
+  const requireLiveBot = (botId: BotId): BotRecord => {
+    if (stopped || !options.isEnabled())
+      throw new BotRegistryError('experiment_off');
+    const current = store.snapshot().find((bot) => bot.botId === botId);
+    if (
+      !current ||
+      current.deletedAt !== null ||
+      botArchiveLifecycle(current) === 'archived'
+    )
+      throw new BotRegistryError('unknown_bot');
+    return current;
+  };
+
+  const finishPrimary = async (
+    record: BotRecord,
+    primaryChatId: string,
+    onFirstTaskFailure?: (error: unknown) => void,
+  ): Promise<void> => {
+    const assertCurrent = (): void => {
+      const current = requireLiveBot(record.botId);
+      if (
+        current.primaryRevision !== record.primaryRevision ||
+        current.primaryChatId !== primaryChatId
+      )
+        throw new BotRegistryError('revision_conflict');
+    };
+    await options.writePrimaryTab?.(record.botId, primaryChatId, assertCurrent);
+    if (
+      record.kind !== 'custom' ||
+      botArchiveLifecycle(requireLiveBot(record.botId)) !== 'active'
+    )
+      return;
+    try {
+      await options.commitFirstTask?.(record.botId, () => {
+        assertCurrent();
+        if (botArchiveLifecycle(requireLiveBot(record.botId)) !== 'active')
+          throw new BotRegistryError('archive_in_progress');
+      });
+    } catch (error) {
+      if (!onFirstTaskFailure) throw error;
+      onFirstTaskFailure(error);
+    }
+  };
+
+  const completePrimary = async (botId: BotId): Promise<void> => {
+    await requireNotStopped();
+    await store.loadForRead();
+    let record = requireLiveBot(botId);
+    if (record.primaryChatId === null) {
+      try {
+        record = await store.setPrimary(
+          botId,
+          record.primaryRevision,
+          randomUUID(),
+          () => {
+            requireLiveBot(botId);
+          },
+        );
+      } catch (error) {
+        if (
+          !(error instanceof BotRegistryError) ||
+          error.reason !== 'revision_conflict'
+        )
+          throw error;
+        record = requireLiveBot(botId);
+      }
+    }
+    if (record.primaryChatId === null)
+      throw new BotRegistryError('revision_conflict');
+    await finishPrimary(record, record.primaryChatId);
   };
 
   const module = defineRuntimeModule({
@@ -293,6 +427,47 @@ export function createCoreBotsModule(
               ),
             };
           }),
+        'core.bots.mode.get': async ({ botId }, ctx) =>
+          withBotErrors(async () => {
+            if (!options.readMode) throw new BotRegistryError('storage_failed');
+            return options.readMode(botId, ctx, async (memberships) => {
+              await requireNotStopped();
+              if (!options.isEnabled())
+                throw new BotRegistryError('experiment_off');
+              if (botId === APP_ADVISOR_BOT_ID)
+                return { context: null, scopeConfirmed: true, botMode: null };
+              const bot = await visibility.readVisibleBot(botId);
+              const { botMode } = await settings.read(botId);
+              const { owners } = await readBotPinScopeEvidence(
+                options.pinScope,
+                isBotScopeSettled(bot.ownerScope)
+                  ? []
+                  : bot.pins.map((pin) => pin.projectId),
+              );
+              const pinOwner = (id: string): WorkspaceContext | null =>
+                owners.get(id) ?? null;
+              const resolution = resolveBotScope(bot, pinOwner, {
+                memberships,
+              });
+              const scope =
+                resolution.status === 'decided' ? resolution.scope : null;
+              const context =
+                scope?.kind === 'organization' &&
+                !memberships.includes(scope.organizationId)
+                  ? null
+                  : scope;
+              return {
+                context,
+                scopeConfirmed: isBotScopeConfirmed(
+                  bot,
+                  resolution,
+                  pinOwner,
+                  memberships,
+                ),
+                botMode,
+              };
+            });
+          }),
         'core.bots.settings.get': async (
           params: BotSettingsGetParams,
         ): Promise<BotSettingsGetResult> =>
@@ -322,7 +497,19 @@ export function createCoreBotsModule(
               triggers: stored.triggers,
               answersTelegram: stored.answersTelegram,
               createdFromTemplate: stored.createdFromTemplate,
+              checkIns: stored.checkIns,
+              activeHours: stored.activeHours,
+              suggestionsPerDay: stored.suggestionsPerDay,
             };
+          }),
+        'core.bots.checkIns.get': async (
+          params: BotCheckInsGetParams,
+        ): Promise<BotCheckInsGetResult> =>
+          withBotErrors(async () => {
+            await requireNotStopped();
+            if (!options.isEnabled())
+              throw new BotRegistryError('experiment_off');
+            return readBotCheckInView(settings, params.botId);
           }),
         'core.bots.triggers.get': async (
           params: BotTriggersGetParams,
@@ -332,6 +519,15 @@ export function createCoreBotsModule(
             if (!options.isEnabled())
               throw new BotRegistryError('experiment_off');
             return readBotTriggerView(settings, params.botId);
+          }),
+        'core.bots.browserProfile.get': async (
+          params: BotBrowserProfileGetParams,
+        ): Promise<BotBrowserProfileGetResult> =>
+          withBotErrors(async () => {
+            await requireNotStopped();
+            if (!options.isEnabled())
+              throw new BotRegistryError('experiment_off');
+            return readBotBrowserProfileView(settings, params.botId);
           }),
       },
       instructions: {
@@ -356,20 +552,8 @@ export function createCoreBotsModule(
               input,
               botReceipt(context, params),
             );
-            // Post-create home scaffolding and eager Primary provisioning are
-            // both idempotent and intentionally run even on receipt replay so
-            // a keyed retry after a post-create failure finishes provisioning.
-            // `store.create` already reloaded under the file lock before
-            // returning, so `store.snapshot()` reflects any intervening delete
-            // (preserving receipt replay's record while skipping side effects).
             try {
-              const tombstoned = store
-                .snapshot()
-                .some(
-                  (stored) =>
-                    stored.botId === record.botId && stored.deletedAt !== null,
-                );
-              if (!tombstoned) {
+              if (isBotProvisionable(store, record.botId)) {
                 await home.scaffoldNewCustomBotHome(record.botId);
                 if (options.provisionPrimary) {
                   await options.provisionPrimary(record, context.signal);
@@ -441,6 +625,14 @@ export function createCoreBotsModule(
             );
             return { bot: await visibility.projectVisible(record) };
           }),
+        'core.bots.home.prepare': (
+          params: BotHomePrepareParams,
+        ): Promise<BotHomePrepareResult> =>
+          withBotErrors(async () => {
+            await requireNotStopped();
+            await home.ensureCustomBotTurnHome(params.botId);
+            return {};
+          }),
         'core.bots.primary.set': (
           params: BotPrimarySetParams,
         ): Promise<BotResult> =>
@@ -450,20 +642,12 @@ export function createCoreBotsModule(
               params.botId,
               params.expectedPrimaryRevision,
               params.primaryChatId,
-              (): void => {
-                // Checked under the registry lock, against the record the
-                // commit replaces: an archived custom Bot admits nothing
-                // (BOTS-56) and is not found, as Electron main's Bot effect
-                // admission answers.
-                const current = store
-                  .snapshot()
-                  .find((candidate) => candidate.botId === params.botId);
-                if (
-                  current !== undefined &&
-                  botArchiveLifecycle(current) === 'archived'
-                )
-                  throw new BotRegistryError('unknown_bot');
+              () => {
+                requireLiveBot(params.botId);
               },
+            );
+            await finishPrimary(record, params.primaryChatId, (error) =>
+              log("[bots] A Bot's first Task could not be made:", error),
             );
             return { bot: await visibility.projectVisible(record) };
           }),
@@ -567,7 +751,6 @@ export function createCoreBotsModule(
                   throw error;
                 }
               }
-              // CAN-10151: the Bot's own mode; `null` is "use default".
               case 'botMode': {
                 try {
                   const saved = await settings.update(
@@ -575,6 +758,7 @@ export function createCoreBotsModule(
                     { botMode: params.botMode },
                     { durable: true },
                   );
+                  notifySaved(botModeListeners, params.botId);
                   emitEvent({ kind: 'settings_changed', botId: params.botId });
                   return { kind: 'botMode', botMode: saved.botMode };
                 } catch (error) {
@@ -588,14 +772,11 @@ export function createCoreBotsModule(
                   throw error;
                 }
               }
-              // CAN-10161: the one-time Autopilot card showed; first wins.
               case 'botModeIntroSeen': {
                 try {
                   const saved = await settings.recordBotModeIntroSeen(
                     params.botId,
                   );
-                  // No settings_changed: nothing a Bot session reads changed,
-                  // and main rebuilds the Bot's sessions on that event.
                   return { kind: 'botModeIntroSeen', ...saved };
                 } catch (error) {
                   if (error instanceof BotSettingsUnreadableError)
@@ -608,8 +789,6 @@ export function createCoreBotsModule(
                   throw error;
                 }
               }
-              // CAN-10174: Resume after usage limits. Electron main applies
-              // it to the Bot's usage checks after the save.
               case 'resumeAfterUsageLimits': {
                 try {
                   const saved = await settings.update(
@@ -617,8 +796,6 @@ export function createCoreBotsModule(
                     { resumeAfterUsageLimits: params.resumeAfterUsageLimits },
                     { durable: true },
                   );
-                  // No settings_changed: nothing a Bot session reads changed,
-                  // and main rebuilds the Bot's sessions on that event.
                   return {
                     kind: 'resumeAfterUsageLimits',
                     resumeAfterUsageLimits: saved.resumeAfterUsageLimits,
@@ -634,7 +811,86 @@ export function createCoreBotsModule(
                   throw error;
                 }
               }
-              // CAN-10495: Answer Telegram messages. Nothing reads it yet.
+              case 'checkIns':
+              case 'activeHours':
+              case 'suggestionsPerDay': {
+                try {
+                  const saved = await settings.update(
+                    params.botId,
+                    params.kind === 'checkIns'
+                      ? {
+                          checkInsChange: {
+                            ...(params.enabled === undefined
+                              ? {}
+                              : { enabled: params.enabled }),
+                            ...(params.dismissOffer === true
+                              ? { dismissOffer: true }
+                              : {}),
+                          },
+                        }
+                      : params.kind === 'activeHours'
+                        ? { activeHours: params.activeHours }
+                        : { suggestionsPerDay: params.suggestionsPerDay },
+                    { durable: true },
+                  );
+                  notifySaved(checkInSettingsListeners, params.botId);
+                  return params.kind === 'checkIns'
+                    ? { kind: 'checkIns', checkIns: saved.checkIns }
+                    : params.kind === 'activeHours'
+                      ? { kind: 'activeHours', activeHours: saved.activeHours }
+                      : {
+                          kind: 'suggestionsPerDay',
+                          suggestionsPerDay: saved.suggestionsPerDay,
+                        };
+                } catch (error) {
+                  if (error instanceof BotSettingsUnreadableError)
+                    return { kind: 'refused', reason: 'settings_unreadable' };
+                  if (error instanceof BotDefinitionVersionError)
+                    return {
+                      kind: 'refused',
+                      reason: 'unsupported_definition_version',
+                    };
+                  throw error;
+                }
+              }
+              case 'browserProfile': {
+                try {
+                  await assertBotBrowserProfileSavable(
+                    options.browserProfiles,
+                    params.browserProfile,
+                  );
+                  const saved = await settings.update(
+                    params.botId,
+                    { browserProfile: params.browserProfile },
+                    { durable: true },
+                  );
+                  return {
+                    kind: 'browserProfile',
+                    browserProfile: saved.browserProfile,
+                  };
+                } catch (error) {
+                  if (error instanceof BotBrowserProfileUnknownError)
+                    return {
+                      kind: 'refused',
+                      reason: error.unreadable
+                        ? 'browser_profile_unreadable'
+                        : 'unknown_browser_profile',
+                    };
+                  if (error instanceof BotBrowserProfileAgentAccessOffError)
+                    return {
+                      kind: 'refused',
+                      reason: 'browser_profile_agent_access_off',
+                    };
+                  if (error instanceof BotSettingsUnreadableError)
+                    return { kind: 'refused', reason: 'settings_unreadable' };
+                  if (error instanceof BotDefinitionVersionError)
+                    return {
+                      kind: 'refused',
+                      reason: 'unsupported_definition_version',
+                    };
+                  throw error;
+                }
+              }
               case 'answersTelegram': {
                 try {
                   const saved = await settings.update(
@@ -642,8 +898,6 @@ export function createCoreBotsModule(
                     { answersTelegram: params.answersTelegram },
                     { durable: true },
                   );
-                  // No settings_changed: nothing a Bot session reads changed,
-                  // and main rebuilds the Bot's sessions on that event.
                   return {
                     kind: 'answersTelegram',
                     answersTelegram: saved.answersTelegram,
@@ -659,7 +913,6 @@ export function createCoreBotsModule(
                   throw error;
                 }
               }
-              // CAN-10216: one change to the Bot's triggers.
               case 'triggers': {
                 try {
                   const saved = await settings.update(
@@ -667,8 +920,6 @@ export function createCoreBotsModule(
                     { triggersChange: params.change },
                     { durable: true },
                   );
-                  // No settings_changed: no Bot session reads triggers, and
-                  // main rebuilds the Bot's sessions on that event.
                   return { kind: 'triggers', triggers: saved.triggers };
                 } catch (error) {
                   if (error instanceof BotSettingsUnreadableError)
@@ -681,8 +932,6 @@ export function createCoreBotsModule(
                   throw error;
                 }
               }
-              // CAN-10491: the template a new Bot came from; write-once. No
-              // settings_changed: no Bot session reads it.
               case 'templateProvenance': {
                 try {
                   return {
@@ -726,11 +975,20 @@ export function createCoreBotsModule(
         },
       },
     },
-    // CAN-10681: main sends `ownerScope` only to a daemon that stores it.
     schemaRevisions: {
       'core.bots.create': CORE_BOTS_OWNER_SCOPE_SCHEMA_REVISION,
     },
   });
 
-  return { module, store, visibility, home, settings, emitEvent };
+  return {
+    module,
+    store,
+    visibility,
+    home,
+    settings,
+    emitEvent,
+    completePrimary,
+    onCheckInSettingsSaved: onSaved(checkInSettingsListeners),
+    onBotModeSaved: onSaved(botModeListeners),
+  };
 }

@@ -8,22 +8,14 @@ import { ComposerHint } from '../../onboarding-tips/ComposerHint';
 import type { GitHubStarPromptOffer } from './useGitHubStarPrompt';
 
 export interface GitHubStarPromptProps {
-  /** The composer's `useGitHubStarPrompt` result. */
   readonly prompt: GitHubStarPromptOffer;
-  /** The brand's product name, from the host's brand helper. */
   readonly appName: string;
-  /** The GitHub CLI login that stars in app, when the host offers it. */
   readonly starLogin: string | null;
   readonly appearance?: 'drawer' | 'notice';
 }
 
 const DONE_TITLE = 'Starred, thanks!';
 
-/**
- * The one-time GitHub star nudge (CAN-5604), drawn as the composer's tip.
- * Hosts place it right after `PlanModeHint`; the composer tip arbiter shows
- * at most one. After an in-app star it briefly confirms, then retires.
- */
 export function GitHubStarPrompt({
   prompt,
   appName,
@@ -71,10 +63,6 @@ export function GitHubStarPrompt({
       icon={<StarIcon size="md" aria-hidden="true" />}
       title={`Enjoying ${appName}?`}
       action={{
-        // Replay records the button but blocks the login itself. A long
-        // login (up to 39 characters) ends in an ellipsis so the button
-        // never crowds out the copy; the tooltip and the accessible name
-        // keep the whole account.
         label:
           prompt.starsInApp && starLogin !== null ? (
             <>
@@ -96,7 +84,6 @@ export function GitHubStarPrompt({
         variant: 'primary',
       }}
       onDismiss={prompt.dismiss}
-      // The close button declines; a second decline button blurs the ask.
       dismissLabel={null}
       dismissAriaLabel="Dismiss GitHub star suggestion"
       data-testid="github-star-prompt"

@@ -18,11 +18,6 @@ function errorCodeOf(error: unknown): string | undefined {
     : undefined;
 }
 
-/**
- * Verifies that `root` and every ancestor directory between `root` and
- * `target` is a real non-symlink directory so sibling removal cannot traverse
- * through a linked ancestor outside the expected root (CAN-9905).
- */
 async function verifySymlinkFreeWorktreeDataAncestors(
   root: string,
   target: string,
@@ -58,21 +53,9 @@ export async function removePersistedWorktreeDataDirectory(
   workspaceId: string,
   worktreeId: string,
   options?: {
-    /**
-     * Absolute worktree-data root for this workspace. Callers that route
-     * app-managed chat workspaces through `app-workspaces/{id}/worktree-data`
-     * (the desktop app's `getWorktreeDataRootDir`) must pass the resolved
-     * root; the default covers user workspaces only.
-     */
     worktreeDataRootDir?: string;
-    /** Physical target already resolved by a caller that also verifies it. */
     worktreeDataTargetPath?: string;
-    /** Host filesystem adapter; Electron must unlink ASAR files physically. */
     removeTree?: (path: string, options: RmOptions) => Promise<void>;
-    /**
-     * Directory-only removal override used when recovery adopted this metadata
-     * folder as recreated-and-empty (never unlinks files).
-     */
     removeAdoptedEmptyDirectory?: (
       path: string,
       options: RmOptions,
@@ -121,9 +104,6 @@ export async function removePersistedWorktreeDataDirectory(
     await removeTree(target, rmOptions);
     return;
   }
-  // Never unlink daemon-owned `panel-layout.json` from Electron main or CLI
-  // (CAN-9905): remove only sibling entries and tidy with `rmdir`, which
-  // succeeds only once `core-daemon` has removed `panel-layout.json`.
   let children: string[];
   try {
     children = await readdir(target);

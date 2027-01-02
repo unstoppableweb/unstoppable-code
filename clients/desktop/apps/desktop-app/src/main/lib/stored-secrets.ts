@@ -9,15 +9,6 @@ import {
   type StoredSecretValue,
 } from '@canopy/execution-engine/types/stored-secrets';
 
-/**
- * Stored-secret references for the CAN-4411 replies. A reference names the
- * slot that holds a secret, so it survives restarts and value replacement and
- * reveals nothing about the value. It is not a capability: keeping a value
- * is only honoured inside the record that holds it. The reference itself is
- * core-runtime's, shared with the daemon's execution-secret reader.
- *
- * Design: docs/planning/2026-11-02-can-4411-secret-replies/README.md
- */
 export { storedSecretRef, type StoredSecretFamily };
 
 export class StoredSecretError extends Error {
@@ -36,7 +27,6 @@ export function isStoredSecretError(
   return error instanceof StoredSecretError;
 }
 
-/** Projects one stored value: empty stays empty, anything else is a reference. */
 export function toStoredSecretValue(
   family: StoredSecretFamily,
   record: string,
@@ -48,25 +38,15 @@ export function toStoredSecretValue(
 }
 
 export interface StoredSecretResolver {
-  /**
-   * Plaintext for a save field; a reference must name a slot of the record.
-   * When the slot was stored with a destination, the field's destination
-   * must be the same, or the value would go somewhere the user never chose.
-   */
   resolve(input: SecretValueInput, destination?: string): string;
 }
 
 export interface StoredSecretSlot {
   slot: string;
   value: string;
-  /** Where the value is sent, for families that bind kept values to one. */
   destination?: string;
 }
 
-/**
- * Builds a resolver over the slots one stored record holds right now. Call it
- * inside the record's write lock, so a kept value is the one being replaced.
- */
 export function createStoredSecretResolver(
   family: StoredSecretFamily,
   record: string,

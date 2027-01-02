@@ -2,7 +2,10 @@ import { createHash } from 'node:crypto';
 import { z } from 'zod';
 import { worktreeNameOf } from '@canopy/protocol/worktree-reference';
 import { newWorktreeId } from '@canopy/core-runtime/node/w5/worktree-identity';
+import { worktreeCheckoutName } from '@canopy/core-runtime/node/w5/worktree-storage-keys';
+import { WORKTREE_CHECKOUT_ROOT_DIRS } from '@canopy/core-runtime/node/workspace/worktree-checkout-location';
 import type { W5CommitOptions } from './w5-commit-scope';
+import { CanopyOperationError } from '@canopy/core-runtime/runtime/errors';
 import { LocalSandboxStateError } from '@canopy/core-platform/local-sandbox/state-files';
 import type { W5KeyedAttempt } from './w5-keyed-operation';
 import {
@@ -17,7 +20,7 @@ import {
   decodeW5CompositionOutcome,
 } from './w5-composition-operation';
 import { mkdir } from 'node:fs/promises';
-import { dirname } from 'node:path';
+import { dirname, join } from 'node:path';
 import {
   SPLIT_ITEM_SUMMARY_TITLE_LIMIT,
   WORKSPACE_ROOT_REPO_ID,
@@ -45,8 +48,10 @@ import {
   clearPendingDaemonSplitRecord,
   deleteSplitPipelineExecutions,
   hasSplitWorktreeStoredItems,
+  hasUsedSplitDestinationChats,
   listPendingDaemonSplitWorktreeIds,
   reconcilePendingDaemonSplitItems,
+  SplitItemsTakenBackError,
   type SplitItemsMigrationTarget,
   type SplitWorktreeRepoItems,
 } from './split-temporary-workspace-items';
@@ -61,8 +66,18 @@ import {
   splitItemsRelocation,
   splitRelocationDestination,
 } from './worktree-item-store';
+import { worktreeHasMainHostedTurn } from '../canopy-runtime/daemon-chat-provider-event-route';
 import type { ExecutionSummary } from '@canopy/execution-engine/node/pipelines/executor/types';
 import { stableStringify } from '@canopy/desktop-shared/lib/stable-hash';
+import { safeReadDir } from '@canopy/desktop-shared/node/archive/archived-container-manifest-reader';
+import {
+  assertNoDaemonChatTurn,
+  CHAT_MESSAGE_QUEUED_MESSAGE,
+  chatsUncheckedError,
+  codeMessageQueuedRefusal,
+  isRefusedFor,
+  withCause,
+} from './adhoc-combine-chats';
 import {
   allocateAdhocDestinationWorktreeName,
   assertNoActiveWorktreeWork,
@@ -71,6 +86,7 @@ import {
   worktreeLedgerReference,
 } from './adhoc-combine-core';
 import { getCurrentBranch, getGitCommonDir, moveWorktree } from './git';
+import { logMainProcessWarn } from './main-process-logging';
 import {
   discardLedgerMoveIntent,
   LEDGER_INTENT_REFUSING_WAIT_MS,
@@ -78,8 +94,10 @@ import {
   recordLedgerMoveIntent,
   type LedgerContainerIncarnation,
 } from '../ledger/lifecycle';
-import { worktreeLedgerIncarnation } from '../ledger/lifecycle-containers';
+import { worktreeLedgerIncarnation } from '@canopy/core-runtime/node/ledger/lifecycle-containers';
 import {
+  getArchivedContainersRootDir,
+  getWorkspaceDir,
   getWorktreeDir,
   getWorkspaceWorktreeDir,
   getWorkspaceWorktreeRepoDir,
@@ -130,12 +148,6 @@ interface SplitSourceContext {
   repos: WorkspaceRepoData[];
 }
 
-/**
- * Load and validate the split source: the workspace must be a temporary
- * multi-repo workspace and the worktree must exist with git setup complete.
- * Split is intentionally unavailable for permanent workspaces — their repo
- * sets are durable configuration, not a transient combination to dissolve.
- */
 async function loadSplitSourceContext(
   workspaceId: string,
   worktreeId: string,
@@ -178,16 +190,6 @@ async function loadSplitSourceContext(
   return { workspace, worktree, repos };
 }
 
-/**
- * Preview-time destination resolutions, keyed
- * `${workspaceId}/${worktreeId}/${repoId}`. Identity matching shells out to
- * git per candidate workspace, which is the slow part of both the preview and
- * the split's fast phase — the preview caches what it resolved so the split
- * confirm (which follows within the modal's lifetime) can reuse it after a
- * cheap re-validation instead of re-running the full matching. `null` records
- * "no existing destination". Entries expire so stale resolutions never
- * outlive the modal session that produced them.
- */
 const previewDestinationCache = new Map<
   string,
   { destinationWorkspaceId: string | null; resolvedAt: number }
@@ -229,15 +231,6 @@ async function resolveDestinationByFullMatch(
   return undefined;
 }
 
-/**
- * Match an existing single-repo workspace for a child repo: exact repo path
- * first, then canonical Git common directory (covers paths re-attached through
- * symlinks without treating two separate clones of one remote as the same
- * repository). When a
- * fresh preview resolution exists for the `(source, repo)` pair it is reused
- * after re-validating that the workspace still exists as a single-repo item —
- * a cache hit skips the per-workspace git identity calls entirely.
- */
 async function findExistingDestinationWorkspace(
   repo: WorkspaceRepoData,
   cacheContext?: {
@@ -290,7 +283,6 @@ async function findExistingDestinationWorkspace(
       ) {
         return cachedItem;
       }
-      // The cached workspace disappeared — fall through to a full match.
     }
   }
 
@@ -307,11 +299,6 @@ async function findExistingDestinationWorkspace(
   return resolved;
 }
 
-/**
- * Removal mode for a child repo. Deletion retention is always on, so removal
- * always archives into the destination workspace (a repo without an existing
- * destination workspace archives under the default retention window).
- */
 function resolveRemovalMode(): SplitTemporaryWorkspaceRemovalMode {
   return 'archive';
 }
@@ -331,9 +318,6 @@ function repoItemSummaries(items: SplitWorktreeRepoItems | undefined): {
   plans: SplitTemporaryWorkspaceItemSummary;
 } {
   return {
-    // The chat list is live chats followed by archived chats (marked so the
-    // tooltip renders an archive icon). Open file tabs migrate with the repo
-    // too, but are editor state — intentionally not counted here.
     chats: toItemSummary([
       ...(items?.chatTabs.map((tab) => ({ title: tab.title })) ?? []),
       ...(items?.archivedChats.map((entry) => ({
@@ -450,12 +434,7 @@ function prepareSplitPreview(
     (analysis.root.attachmentNames ?? []).map((name) => ({ title: name })),
   );
   const root = {
-    // The split inventory can prove which managed stores are present, but it
-    // cannot prove that the worktree root contains no unmanaged user files.
-    // Teardown removes that directory recursively, so always surface a root
-    // disposition and require explicit approval when it will be deleted.
     present: true,
-    // Deletion retention is always on, so the root can always be archived.
     canArchive: true,
     ...rootSummaries,
     attachments,
@@ -489,13 +468,6 @@ export async function previewSplitTemporaryWorkspaceWorktree(
   return prepareSplitPreview(request, repos, analysis, destinations).response;
 }
 
-/**
- * `git worktree move` with a short retry. Background split moves can race
- * transient git activity in the same checkouts — most commonly the diff-stats
- * refresh the split modal itself triggers, whose `git diff` may briefly hold
- * `index.lock` — and a lock-contention failure here would needlessly roll the
- * whole split back. Contention clears in well under a second.
- */
 async function moveWorktreeWithRetry(
   repoPath: string,
   fromPath: string,
@@ -526,26 +498,17 @@ interface PlannedSplitRepo {
   destination?: SingleRepoSidebarItem;
   destinationWorktreeId?: string;
   destinationWorktreeName?: string;
-  /** Source checkout path, captured once during planning. */
   sourcePath: string;
 }
 
 export interface SplitTemporaryWorkspaceExecutionHooks {
-  /** Consumes approval against the exact locked plan execution will follow. */
+  assertCanRemove?: () => void;
   consumeDestructiveApproval?: (
     preview: SplitTemporaryWorkspacePreviewResponse,
   ) => void | Promise<void>;
   liveServices?: WorktreeArchiveLiveServices;
-  /**
-   * Fired once per split destination worktree after its checkout move lands
-   * and its reserved `git-pending` row flips ready. The IPC layer forwards
-   * this as a normal `worktree:git-ready` broadcast so queued chats flush
-   * through the existing deferred-creation plumbing.
-   */
   onSplitWorktreeReady?: (event: WorktreeGitReadyEvent) => void;
-  /** Marks a retained destination reservation as failed and recoverable. */
   onSplitWorktreeFailed?: (event: WorktreeGitFailedEvent) => void;
-  /** Fired exactly once when the background phase settles (success or not). */
   onComplete?: (event: SplitTemporaryWorkspaceCompleteEvent) => void;
 }
 
@@ -604,11 +567,6 @@ function buildSplitRecoveryReservations(
   return Array.from(recovery.values());
 }
 
-/**
- * Split destinations are `git-pending` rows like deferred creates, so a send
- * into one waits on the same Git setup record. Ready and failed lifecycle
- * events settle it.
- */
 function withSplitDestinationGitSetup(
   hooks: SplitTemporaryWorkspaceExecutionHooks | undefined,
 ): SplitTemporaryWorkspaceExecutionHooks {
@@ -625,7 +583,6 @@ function withSplitDestinationGitSetup(
   };
 }
 
-/** Settles destinations no lifecycle event reached, such as rolled-back ones. */
 function cancelUnsettledSplitDestinationGitSetups(
   reservations: readonly SplitDestinationReservation[],
 ): void {
@@ -672,9 +629,7 @@ async function rollbackFastPhaseReservations(
                 : String(rollbackError),
           },
         });
-      } catch {
-        // Lifecycle delivery must not replace the rollback failure itself.
-      }
+      } catch {}
     }
   }
   return rollbackErrors;
@@ -718,14 +673,59 @@ async function markSplitRecoveryReservations(
         error: message,
         healthIssue,
       });
-    } catch {
-      // Lifecycle delivery must not replace the migration rollback failure.
-    }
+    } catch {}
   }
   return markingErrors;
 }
 
-/** A relocation that could not take itself back, from its host or the port. */
+async function rollBackReservedDestinations(params: {
+  readonly reserved: readonly SplitDestinationReservation[];
+  readonly recovery?: readonly SplitDestinationReservation[];
+  readonly chatsMoved: boolean;
+  readonly hooks: SplitTemporaryWorkspaceExecutionHooks | undefined;
+  readonly error: unknown;
+}): Promise<{
+  readonly keptWorkspaceIds: ReadonlySet<string>;
+  readonly rollbackErrors: unknown[];
+}> {
+  const { chatsMoved, error, hooks } = params;
+  const keyOf = (reserved: SplitDestinationReservation): string =>
+    `${reserved.workspaceId}/${reserved.worktreeId}`;
+  const kept = new Map<string, SplitDestinationReservation>();
+  for (const reserved of params.recovery ?? params.reserved) {
+    const { workspaceId, worktreeId } = reserved;
+    const holds = chatsMoved
+      ? await hasSplitWorktreeStoredItems(workspaceId, worktreeId).catch(
+          () => true,
+        )
+      : worktreeHasMainHostedTurn(workspaceId, worktreeId) ||
+        (await hasUsedSplitDestinationChats(workspaceId, worktreeId).catch(
+          () => false,
+        ));
+    if (holds) kept.set(keyOf(reserved), reserved);
+  }
+  for (const reserved of params.recovery ?? params.reserved)
+    if (worktreeHasMainHostedTurn(reserved.workspaceId, reserved.worktreeId))
+      kept.set(keyOf(reserved), reserved);
+  const rollbackErrors = await rollbackFastPhaseReservations(
+    params.reserved.filter((reserved) => !kept.has(keyOf(reserved))),
+    hooks,
+  );
+  rollbackErrors.push(
+    ...(await markSplitRecoveryReservations(
+      [...kept.values()],
+      hooks,
+      error instanceof Error ? error : new Error(String(error)),
+    )),
+  );
+  return {
+    keptWorkspaceIds: new Set(
+      [...kept.values()].map(({ workspaceId }) => workspaceId),
+    ),
+    rollbackErrors,
+  };
+}
+
 function relocationRollbackFailed(
   error: unknown,
   hostRollbackErrorName: string,
@@ -755,7 +755,36 @@ function splitFastPhaseRollbackError(
   return combined;
 }
 
-/** Worktrees with a split currently in flight, keyed `workspaceId/worktreeId`. */
+const SPLIT_CHATS_ACTIVE_MESSAGE =
+  'Stop active chats before splitting this project.';
+const SPLIT_MESSAGE_QUEUED_CODE = 'core.workspace.split.messageQueued';
+
+function splitMoveError(
+  request: SplitTemporaryWorkspaceRequest,
+  cause: unknown,
+): unknown {
+  if (isRefusedFor(cause, 'source_message_queued'))
+    return withCause(
+      new Error(CHAT_MESSAGE_QUEUED_MESSAGE),
+      codeMessageQueuedRefusal(cause, SPLIT_MESSAGE_QUEUED_CODE),
+    );
+  if (isRefusedFor(cause, 'source_chats_unreadable'))
+    return chatsUncheckedError(cause);
+  if (!isRefusedFor(cause, 'source_chat_running')) return cause;
+  logMainProcessWarn(
+    'core-daemon refused to split a worktree with a live turn',
+    {
+      workspaceId: request.workspaceId,
+      worktreeId: request.worktreeId,
+      refusal:
+        cause instanceof CanopyOperationError
+          ? cause.payload.details
+          : undefined,
+    },
+  );
+  return withCause(new Error(SPLIT_CHATS_ACTIVE_MESSAGE), cause);
+}
+
 const inFlightSplits = new Set<string>();
 const activeSplitLifecycles = new Set<Promise<void>>();
 const destinationAllocationLocks = new Map<string, Promise<void>>();
@@ -834,12 +863,10 @@ function releaseDestinationWorktreeClaims(
   }
 }
 
-/** Refuse new split transactions once app shutdown has begun. */
 export function beginSplitTemporaryWorkspaceShutdown(): void {
   splitShutdownStarted = true;
 }
 
-/** Whether a source worktree is held by a complete split lifecycle. */
 export function isSplitTemporaryWorkspaceInFlight(
   workspaceId: string,
   worktreeId: string,
@@ -847,7 +874,6 @@ export function isSplitTemporaryWorkspaceInFlight(
   return inFlightSplits.has(`${workspaceId}/${worktreeId}`);
 }
 
-/** Await active split mutations during graceful shutdown, with a hard bound. */
 export async function drainSplitTemporaryWorkspaceBackgroundPhases(
   timeoutMs = SPLIT_BACKGROUND_DRAIN_TIMEOUT_MS,
 ): Promise<void> {
@@ -860,7 +886,6 @@ export async function drainSplitTemporaryWorkspaceBackgroundPhases(
         return;
       }
       const pending = Array.from(activeSplitLifecycles);
-      // Bounded shutdown drain: past the deadline, quit leaves the split's own recovery to the next launch; remove when graceful shutdown drains W5 work without a deadline
       const timedOut = await Promise.race([
         settleEach(pending).then(() => false),
         new Promise<boolean>((resolve) => {
@@ -883,12 +908,25 @@ export async function drainSplitTemporaryWorkspaceBackgroundPhases(
   }
 }
 
-/** Whether a split destination contains records that rollback must preserve. */
+async function holdsCheckout(
+  workspaceId: string,
+  checkoutName = '',
+): Promise<boolean> {
+  for (const root of WORKTREE_CHECKOUT_ROOT_DIRS) {
+    const folder = join(getWorkspaceDir(workspaceId), root, checkoutName);
+    if ((await safeReadDir(folder)).length > 0) return true;
+  }
+  return false;
+}
+
 async function workspaceContainsRollbackData(
   workspaceId: string,
   rollbackTargets: SplitItemsMigrationTarget[],
   ownClaimIds: ReadonlySet<string>,
 ): Promise<boolean> {
+  const archives = await safeReadDir(getArchivedContainersRootDir(workspaceId));
+  if (archives.length > 0) return true;
+  if (await holdsCheckout(workspaceId)) return true;
   const activeClaims = claimedDestinationWorktreeIds.get(workspaceId);
   const activeClaimIds = activeClaims ? Array.from(activeClaims) : [];
   if (activeClaimIds.some((claimId) => !ownClaimIds.has(claimId))) {
@@ -910,12 +948,6 @@ async function workspaceContainsRollbackData(
   return false;
 }
 
-/**
- * Remove workspaces created for a failed split only after their sidebar
- * records have been read and persisted successfully. A sidebar failure must
- * preserve the backing directories so persisted entries never point at
- * deleted workspace data.
- */
 async function removeCreatedWorkspaces(
   createdWorkspaceIds: string[],
   options?: {
@@ -962,13 +994,27 @@ async function removeCreatedWorkspaces(
   });
 }
 
-/**
- * Build the destination worktree record for a split child repo. The branch is
- * read from the moved checkout; the created-at timestamp and label carry over
- * from the source multi-repo worktree so the split result reads as the same
- * line of work. Multi-repo per-repo base-branch overrides collapse to the
- * single-repo `trackedBaseBranch`.
- */
+async function removeCreatedWorkspacesAfterFailure(
+  createdWorkspaceIds: readonly string[],
+  ownClaims: DestinationWorktreeClaim[],
+): Promise<string[]> {
+  const preserved: string[] = [];
+  for (const workspaceId of createdWorkspaceIds) {
+    try {
+      preserved.push(
+        ...(await removeCreatedWorkspaces([workspaceId], { ownClaims })),
+      );
+    } catch (error) {
+      logMainProcessWarn('A failed split kept a project it had created', {
+        workspaceId,
+        error,
+      });
+      preserved.push(workspaceId);
+    }
+  }
+  return preserved;
+}
+
 async function buildSplitWorktreeRecord(
   sourceWorktree: WorktreeData,
   repo: WorkspaceRepoData,
@@ -992,16 +1038,8 @@ async function buildSplitWorktreeRecord(
   };
 }
 
-/** Why a split did not commit: its Ledger mapping could not be saved. */
 const LEDGER_SPLIT_NOT_SAVED_MESSAGE = "Couldn't split the project. Try again.";
 
-/**
- * Where the split worktree's line of work continues, for the Ledger. A split
- * that keeps exactly one repository moves the worktree there, so its scope
- * follows and keeps its ledger. A split into several repositories is
- * ambiguous, so the scope stays with the source, and the source teardown
- * archives or retires it, rather than guessing: null then.
- */
 function ledgerSplitMove(
   workspaceId: string,
   source: WorktreeData,
@@ -1017,7 +1055,6 @@ function ledgerSplitMove(
       workspaceId,
       worktreeLedgerReference(source),
     ),
-    // Every destination row keeps the source's creation time.
     to: worktreeLedgerIncarnation(destination.projectId, {
       uuid: destination.worktreeId,
       createdAt: source.createdAt,
@@ -1025,12 +1062,6 @@ function ledgerSplitMove(
   };
 }
 
-/**
- * Durably records the split's move before promotion commits the destination,
- * since the destination ID may be suffixed and the source teardown later
- * removes the source row. False when a Ledger exists but the mapping could
- * not be saved: the split must then roll back, and can be retried.
- */
 async function recordLedgerIntentOfSplitMove(
   move: ReturnType<typeof ledgerSplitMove>,
 ): Promise<boolean> {
@@ -1045,36 +1076,24 @@ async function recordLedgerIntentOfSplitMove(
   }
 }
 
-/** Forgets the recorded move of a split that rolled back. */
 function discardLedgerIntentOfSplitMove(
   move: ReturnType<typeof ledgerSplitMove>,
 ): void {
   if (move === null) return;
   try {
     discardLedgerMoveIntent(move.from, move.to);
-  } catch {
-    // The startup pass drops an intent whose move never committed.
-  }
+  } catch {}
 }
 
-/**
- * Tells the Ledger that the split committed, once promotion committed every
- * kept destination and before the source teardown. Never fails the split.
- */
 function notifyLedgerOfSplitMove(
   move: ReturnType<typeof ledgerSplitMove>,
 ): void {
   if (move === null) return;
   try {
     notifyLedgerContainerMoved(move.from, move.to);
-  } catch {
-    // The participant never throws. A defect in it must not fail a committed
-    // split; startup reconciliation settles the scope.
-  }
+  } catch {}
 }
 
-/** Planned result entry for a repo, used for both the fast response and the
- * final completion event. */
 function plannedResultEntry(
   plan: PlannedSplitRepo,
 ): SplitTemporaryWorkspaceResultEntry {
@@ -1135,40 +1154,6 @@ function buildNavigationTarget(
   return { kind: 'home' };
 }
 
-/**
- * Split a temporary multi-repo workspace worktree back into per-repo
- * single-repo worktrees.
- *
- * Two-phase: the returned promise resolves after the FAST phase — validation,
- * destination-workspace resolution/creation, and reservation of each split
- * destination worktree as a `setupPhase: 'git-pending'` row (so the renderer
- * can show the destinations immediately and queue chats against them, exactly
- * like deferred worktree creation). The SLOW phase (checkout moves, archive/
- * delete removals, source teardown) continues in the background:
- *
- * 1. Move — relocate kept and to-be-archived checkouts into their
- *    destinations. Reversible: any failure reverses the moves, removes the
- *    reserved rows and freshly created workspaces, and completes with
- *    `success: false`.
- * 2. Ready — after every checkout move and pipeline-execution migration has
- *    settled, flip all kept destination rows ready and fire
- *    `onSplitWorktreeReady` (which settles the destination's Git setup, so
- *    main releases sends it held).
- * 3. Finalize — hard-delete `delete` removals, archive `archive` removals in
- *    their destination workspace (a failed archive degrades to a kept split
- *    worktree rather than losing the checkout).
- * 4. Teardown — archive the now-empty source worktree without container
- *    retention, which also reports the empty temporary workspace for removal.
- * 5. Complete — fire `onComplete` with the final results and warnings.
- */
-/**
- * CAN-9908 J4: reconcile an interrupted daemon chat split for one source
- * worktree using its durably persisted original idempotency key and request
- * params. Removes destination reservations and empty created workspaces only
- * after daemon reconciliation confirms and undoes the split (preserving any
- * destination with diverged or post-split user data). Throws fail-closed if
- * reconciliation cannot settle, blocking any new split of the same source.
- */
 export async function reconcilePendingDaemonSplitWorktree(
   workspaceId: string,
   worktreeId: string,
@@ -1183,10 +1168,7 @@ export async function reconcilePendingDaemonSplitWorktree(
   }
   const { record, preservedDestinationKeys } = reconciled;
   if (reconciled.finalized) {
-    // The split was kept; its destinations are live data.
     if (reconciled.retained) {
-      // A Stage 2 restoration failed: keep the recovery copy and its record
-      // for repair; the affected rows are already marked splitRecoveryRequired.
       process.stderr.write(
         `[split-temporary-workspace] Split ${record.idempotencyKey} kept its recovery copy for repair after a failed Stage 2 restoration.\n`,
       );
@@ -1200,6 +1182,10 @@ export async function reconcilePendingDaemonSplitWorktree(
     const destKey = `${res.workspaceId}\0${res.worktreeId}`;
     const keepDestination =
       preservedDestinationKeys.has(destKey) ||
+      (await holdsCheckout(
+        res.workspaceId,
+        worktreeCheckoutName(res.workspaceId, res.worktreeId),
+      ).catch(() => true)) ||
       (await hasSplitWorktreeStoredItems(res.workspaceId, res.worktreeId).catch(
         () => true,
       ));
@@ -1245,12 +1231,6 @@ export async function reconcilePendingDaemonSplitWorktree(
   return 'reconciled';
 }
 
-/**
- * Startup sweep for persisted uncertain daemon split records across all
- * workspaces (CAN-9908 J4). Reconciles every pending record before boot
- * recovery exposes `splitRecoveryRequired` reservations; failures stay
- * persisted and fail closed without removing any reservations or data.
- */
 export async function reconcilePendingDaemonSplitsForStartup(
   workspaceIds: readonly string[],
 ): Promise<void> {
@@ -1270,8 +1250,6 @@ export async function reconcilePendingDaemonSplitsForStartup(
         lockAcquired = true;
         await reconcilePendingDaemonSplitWorktree(workspaceId, worktreeId);
       } catch {
-        // Fail closed: keep the pending record and reservations intact so a
-        // later restart or split attempt retries reconciliation.
       } finally {
         if (lockAcquired) {
           releaseSplitLock(workspaceId, worktreeId);
@@ -1320,9 +1298,6 @@ async function splitTemporaryWorkspaceWorktreeAdmitted(
   try {
     await acquireSplitLock(request.workspaceId, request.worktreeId);
     lockAcquired = true;
-    // CAN-9908 J4: if a previous split for this source left an uncertain
-    // daemon request, reconcile it with the original idempotency key and
-    // params BEFORE starting any new split attempt.
     await reconcilePendingDaemonSplitWorktree(
       request.workspaceId,
       request.worktreeId,
@@ -1334,7 +1309,7 @@ async function splitTemporaryWorkspaceWorktreeAdmitted(
       !!commit.expectedRevisions || !!attempt,
     );
     await assertNoActiveWorktreeWork(request.workspaceId, request.worktreeId, {
-      activeChats: 'Stop active chats before splitting this project.',
+      activeChats: SPLIT_CHATS_ACTIVE_MESSAGE,
       runningScripts:
         'Wait for running scripts, such as setup, to finish before splitting this project.',
       runningPipelines:
@@ -1344,6 +1319,11 @@ async function splitTemporaryWorkspaceWorktreeAdmitted(
         'paused',
       ]),
     });
+    await assertNoDaemonChatTurn(
+      request.workspaceId,
+      request.worktreeId,
+      SPLIT_CHATS_ACTIVE_MESSAGE,
+    );
     const analysis = await analyzeSplitWorktreeItems(
       request.workspaceId,
       request.worktreeId,
@@ -1355,9 +1335,6 @@ async function splitTemporaryWorkspaceWorktreeAdmitted(
       ),
     );
     const destinations = await resolveSplitDestinations(request, repos, {
-      // The repository-identity lease is now held, so a cached preview miss is
-      // no longer authoritative. Refresh it to ensure approval covers the
-      // destination execution will actually use.
       reuseNegativeResults: false,
       readOnly: !!commit.expectedRevisions || !!attempt,
     });
@@ -1379,7 +1356,9 @@ async function splitTemporaryWorkspaceWorktreeAdmitted(
       analysis,
       destinations,
     );
+    hooks?.assertCanRemove?.();
     await hooks?.consumeDestructiveApproval?.(preparedPreview.response);
+    hooks?.assertCanRemove?.();
     const rootAction: 'archive' | 'delete' =
       request.rootAction === 'archive' ? 'archive' : 'delete';
     const rootPresent = preparedPreview.response.root.present;
@@ -1395,9 +1374,6 @@ async function splitTemporaryWorkspaceWorktreeAdmitted(
 
     const warnings: string[] = [];
     const createdWorkspaceIds: string[] = [];
-    // Fast phase: plan, create missing destination workspaces, and reserve
-    // split destination rows. A failure here aborts before any checkout has
-    // moved, with created workspaces and reserved rows rolled back.
     const planned: PlannedSplitRepo[] = [];
     try {
       for (const repo of repos) {
@@ -1454,10 +1430,6 @@ async function splitTemporaryWorkspaceWorktreeAdmitted(
           );
           plan.destination = destination;
         }
-        // Every surviving destination (split AND archive removal) gets its
-        // worktree id and durable recovery row before repo-owned stores move.
-        // Archive removals use a hidden row during the live transaction; boot
-        // recovery exposes it if the process exits before archival commits.
         const destinationWorkspace = destination;
         await withDestinationAllocationLock(
           destinationWorkspace.id,
@@ -1473,7 +1445,6 @@ async function splitTemporaryWorkspaceWorktreeAdmitted(
               worktreeNameOf(worktree),
               claimedNames,
             );
-            // Source teardown happens later, so the destination needs a new UUID.
             const destinationWorktreeId = newWorktreeId();
             acquireSplitDestinationWorktreeClaim(
               destinationWorkspace.id,
@@ -1525,18 +1496,23 @@ async function splitTemporaryWorkspaceWorktreeAdmitted(
         );
       }
     } catch (error) {
-      const rollbackErrors = await rollbackFastPhaseReservations(
-        reservedRecords,
-        hooks,
-      );
-      if (rollbackErrors.length === 0) {
-        const preserved = await removeCreatedWorkspaces(createdWorkspaceIds, {
-          ownClaims: destinationClaims,
+      const { keptWorkspaceIds, rollbackErrors } =
+        await rollBackReservedDestinations({
+          reserved: reservedRecords,
+          chatsMoved: false,
+          hooks,
+          error,
         });
+      if (rollbackErrors.length === 0) {
+        const preserved = await removeCreatedWorkspacesAfterFailure(
+          createdWorkspaceIds.filter((id) => !keptWorkspaceIds.has(id)),
+          destinationClaims,
+        );
         if (
           attempt &&
           error instanceof LocalSandboxStateError &&
-          !preserved.length
+          !preserved.length &&
+          keptWorkspaceIds.size === 0
         )
           throw attempt.confirmEffectsAbsent(error);
       } else {
@@ -1545,10 +1521,6 @@ async function splitTemporaryWorkspaceWorktreeAdmitted(
       throw error instanceof Error ? error : new Error(String(error));
     }
 
-    // Migrate repo-owned chats and tracked plans to their destinations now
-    // (fast JSON work) so they are already on disk when the renderer selects
-    // a destination worktree. Self-undoing on failure; a failure aborts the
-    // split with reservations and created workspaces rolled back.
     const targets = buildItemMigrationTargets(planned);
     const recoveryReservations = buildSplitRecoveryReservations(
       planned,
@@ -1571,6 +1543,7 @@ async function splitTemporaryWorkspaceWorktreeAdmitted(
     );
     let itemsRelocation: CoreItemStoreRelocation;
     try {
+      hooks?.assertCanRemove?.();
       attempt?.beforeEffects();
       itemsRelocation = await getWorktreeItemStore().relocate(
         splitItemsRelocation({
@@ -1583,7 +1556,13 @@ async function splitTemporaryWorkspaceWorktreeAdmitted(
           createdWorkspaceIds,
         }),
       );
-    } catch (error) {
+    } catch (cause) {
+      const error = splitMoveError(
+        request,
+        cause instanceof SplitItemsTakenBackError
+          ? cause.migrationError
+          : cause,
+      );
       const rollbackFailed = relocationRollbackFailed(
         error,
         'SplitItemsMigrationRollbackError',
@@ -1607,14 +1586,19 @@ async function splitTemporaryWorkspaceWorktreeAdmitted(
           );
         }
       } else {
-        const rollbackErrors = await rollbackFastPhaseReservations(
-          reservedRecords,
-          hooks,
-        );
-        if (rollbackErrors.length === 0) {
-          await removeCreatedWorkspaces(createdWorkspaceIds, {
-            ownClaims: destinationClaims,
+        const { keptWorkspaceIds, rollbackErrors } =
+          await rollBackReservedDestinations({
+            reserved: reservedRecords,
+            recovery: recoveryReservations,
+            chatsMoved: cause instanceof SplitItemsTakenBackError,
+            hooks,
+            error,
           });
+        if (rollbackErrors.length === 0) {
+          await removeCreatedWorkspacesAfterFailure(
+            createdWorkspaceIds.filter((id) => !keptWorkspaceIds.has(id)),
+            destinationClaims,
+          );
         } else {
           throw splitFastPhaseRollbackError(error, rollbackErrors);
         }
@@ -1632,9 +1616,7 @@ async function splitTemporaryWorkspaceWorktreeAdmitted(
         completionEmitted = true;
         try {
           hooks?.onComplete?.(event);
-        } catch {
-          // Completion delivery must not reject the tracked background phase.
-        }
+        } catch {}
       },
     };
     const plannedResults = planned.map(plannedResultEntry);
@@ -1645,7 +1627,6 @@ async function splitTemporaryWorkspaceWorktreeAdmitted(
       navigationTarget: buildNavigationTarget(plannedResults),
     });
 
-    // Background phase — never awaited by the IPC caller.
     backgroundStarted = true;
     const backgroundPhase = runSplitBackgroundPhase({
       request,
@@ -1729,7 +1710,6 @@ const splitOutcomeSchema = z.object({
   ]),
 });
 
-/** The key describes foreground acceptance; background completion keeps its events. */
 export function splitTemporaryWorkspaceWorktree(
   request: WorkspaceSplitRequest,
   hooks?: SplitTemporaryWorkspaceExecutionHooks,
@@ -1773,7 +1753,6 @@ export function splitTemporaryWorkspaceWorktree(
   );
 }
 
-/** Item-migration targets: every surviving destination (split or archive). */
 function buildItemMigrationTargets(
   planned: PlannedSplitRepo[],
 ): SplitItemsMigrationTarget[] {
@@ -1836,14 +1815,11 @@ async function runSplitBackgroundPhase(args: {
   const complete = (event: SplitTemporaryWorkspaceCompleteEvent): void => {
     try {
       hooks?.onComplete?.(event);
-    } catch {
-      // Event delivery must never crash the background phase.
-    }
+    } catch {}
   };
 
   let executionsRelocation = CORE_ITEM_STORE_SOURCE_UNCHANGED;
 
-  // Stage 1: reversible checkout moves for kept (split) repos.
   const moved: Array<{ repoPath: string; oldPath: string; newPath: string }> =
     [];
   const readyEvents: WorktreeGitReadyEvent[] = [];
@@ -1860,10 +1836,11 @@ async function runSplitBackgroundPhase(args: {
     const preservedReservations: SplitDestinationReservation[] = [];
     if (rollbackErrors.length === 0) {
       for (const reserved of [...reservedRecords].reverse()) {
-        const containsData = await hasSplitWorktreeStoredItems(
-          reserved.workspaceId,
-          reserved.worktreeId,
-        ).catch(() => true);
+        const at = [reserved.workspaceId, reserved.worktreeId] as const;
+        const name = worktreeCheckoutName(...at);
+        const containsData =
+          (await holdsCheckout(at[0], name).catch(() => true)) ||
+          (await hasSplitWorktreeStoredItems(...at).catch(() => true));
         if (containsData) {
           preservedReservations.push(reserved);
           continue;
@@ -1968,9 +1945,6 @@ async function runSplitBackgroundPhase(args: {
     return;
   }
 
-  // Re-home repo-owned pipeline executions before the ready events so the
-  // destination worktrees hydrate with their runs. Ordinary failures restore
-  // the executions to the source and roll back the reversible split stage.
   try {
     executionsRelocation = await getWorktreeItemStore().relocate(
       splitExecutionsRelocation({
@@ -2019,9 +1993,6 @@ async function runSplitBackgroundPhase(args: {
     return;
   }
 
-  // All reversible moves and execution migrations settled. Promote every
-  // reservation before publishing any ready event so consumers cannot use a
-  // destination while a later reservation can still force rollback.
   const ledgerMove = ledgerSplitMove(
     request.workspaceId,
     worktree,
@@ -2029,8 +2000,6 @@ async function runSplitBackgroundPhase(args: {
   );
   let ledgerMoveRecorded = false;
   try {
-    // Durable before promotion commits the destination; without it the
-    // split rolls back rather than leave the mapping only in memory.
     ledgerMoveRecorded = true;
     if (!(await recordLedgerIntentOfSplitMove(ledgerMove))) {
       throw new Error(LEDGER_SPLIT_NOT_SAVED_MESSAGE);
@@ -2044,9 +2013,6 @@ async function runSplitBackgroundPhase(args: {
         branchName: event.branchName,
       });
     }
-    // CAN-9908 R4 I1: the kept split must be durable before the Ledger or any
-    // ready event learns of it; otherwise a restart would undo a promoted
-    // split. A failed write is a promotion failure.
     await itemsRelocation.markKept?.({ retainRecovery: false });
   } catch (error) {
     if (ledgerMoveRecorded) discardLedgerIntentOfSplitMove(ledgerMove);
@@ -2054,19 +2020,11 @@ async function runSplitBackgroundPhase(args: {
     return;
   }
 
-  // Reservation promotion is the last operation that can roll the reversible
-  // stage back. The Ledger learns of the move now, before the source teardown
-  // below removes the source row.
   notifyLedgerOfSplitMove(ledgerMove);
 
-  // Keep split recovery copies and undo handles alive until Stage 2 archive
-  // processing and any target restoration settle; discarding them early would
-  // strip archive-target rollback of its daemon recovery handle.
   let itemsRelocationFinalized = false;
   let stage2RestorationFailed = false;
   let itemsRecoveryRetained = false;
-  // A failed Stage 2 restoration keeps the split recovery copy for repair;
-  // record that so startup never discards it.
   const retainItemsRecovery = async (): Promise<void> => {
     if (itemsRecoveryRetained) return;
     itemsRecoveryRetained = true;
@@ -2099,14 +2057,9 @@ async function runSplitBackgroundPhase(args: {
   for (const event of readyEvents) {
     try {
       hooks?.onSplitWorktreeReady?.(event);
-    } catch {
-      // Event delivery must never crash the background phase.
-    }
+    } catch {}
   }
 
-  // Stage 2: irreversible removals. Failures degrade with warnings — a
-  // failed archive keeps the split worktree; a failed delete leaves the
-  // checkout for the source teardown below.
   const results: SplitTemporaryWorkspaceResultEntry[] = [];
   const restorePendingArchiveTargets = async (
     startIndex: number,
@@ -2290,9 +2243,7 @@ async function runSplitBackgroundPhase(args: {
       if (archived.readyEvent) {
         try {
           hooks?.onSplitWorktreeReady?.(archived.readyEvent);
-        } catch {
-          // Event delivery must never crash the background phase.
-        }
+        } catch {}
       }
       if (archived.recoveryError) {
         stage2RestorationFailed = true;
@@ -2344,18 +2295,8 @@ async function runSplitBackgroundPhase(args: {
     results.push(plannedResultEntry(plan));
   }
 
-  // Stage 2 archive processing and target restorations have settled; now it
-  // is safe to discard split recovery copies and source attachment backups.
   await finalizeItemsRelocation();
 
-  // Stage 3: tear down the source worktree. Repo-owned items already moved
-  // to their destinations, so the source stores now hold only root-tied
-  // chats/plans/executions plus the attachments dir — with `rootAction:
-  // 'archive'` the teardown captures exactly those into an archived entry of
-  // the temporary workspace; with `delete` (default) they are removed. The
-  // multi-repo archive path tolerates missing child directories, sweeps
-  // leftovers, removes the worktree record, and reports the now-empty
-  // temporary workspace (kept alive when a root archive container remains).
   try {
     const teardown = await archiveMultiRepoWorktree({
       archiveTrigger: 'split',
@@ -2398,9 +2339,6 @@ async function runSplitBackgroundPhase(args: {
         : {}),
     });
   } catch (error) {
-    // Split/archive/delete outcomes above are real and kept; only the source
-    // teardown failed, so surface that while the source row stays visible for
-    // a retry via its own Archive/Delete action.
     complete({
       workspaceId: request.workspaceId,
       worktreeId: request.worktreeId,
@@ -2414,13 +2352,6 @@ async function runSplitBackgroundPhase(args: {
   }
 }
 
-/**
- * Archive-removal for one repo: persist a transient destination row, move the
- * checkout in, then run the normal single-repo archive so the container lands
- * in the destination workspace. A move/archive failure after the checkout
- * moved degrades to a kept split worktree (with a ready event) instead of
- * losing the checkout.
- */
 async function archiveRemovedRepo(params: {
   worktree: WorktreeData;
   plan: PlannedSplitRepo;
@@ -2432,9 +2363,7 @@ async function archiveRemovedRepo(params: {
   warnings: string[];
   readyEvent?: WorktreeGitReadyEvent;
   fatalError?: string;
-  /** Present when destination state survived an incomplete source rollback. */
   recoveryError?: Error;
-  /** Present when target rollback succeeded but preserved diverged destination data (CAN-9908 J5). */
   preservedDestinationError?: Error;
 }> {
   const { worktree, plan, target, itemsRelocation, executionsRelocation } =
@@ -2521,8 +2450,6 @@ async function archiveRemovedRepo(params: {
       destinationWorktreeId,
     );
     if (movedIn && (await pathExists(destinationPath))) {
-      // The checkout survived. Before reporting a live split, make the row
-      // durable even when the original failure came from the first write.
       try {
         const record = await buildSplitWorktreeRecord(
           worktree,
@@ -2595,9 +2522,6 @@ async function archiveRemovedRepo(params: {
       }
     }
     if (movedIn) {
-      // The archive removed the checkout before throwing. Do not reinterpret
-      // the explicit Archive request as a successful deletion, and do not
-      // tear down the source's remaining data.
       let rollbackOutcome: { readonly preserved: boolean };
       try {
         rollbackOutcome = await rollbackTargetItems();
@@ -2627,8 +2551,6 @@ async function archiveRemovedRepo(params: {
         fatalError: `Archive of repo "${plan.repo.name}" did not complete after removing its checkout: ${message}. Migrated items were restored and source teardown was stopped.`,
       };
     }
-    // The checkout never left the source. Restore every item type for this
-    // target and stop before the source teardown can turn Archive into Delete.
     try {
       const rollbackOutcome = await rollbackTargetItems();
       if (rollbackOutcome.preserved) {

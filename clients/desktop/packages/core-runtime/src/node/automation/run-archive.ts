@@ -8,13 +8,8 @@ import {
   type CoreAutomationRunRecord,
 } from '@canopy/protocol/canopy-core';
 import {
-  AutomationRunArchiveWriter,
   parseAutomationRunArchiveLines,
   foldAutomationRunArchiveRecords,
-} from './run-archive-writer';
-export {
-  ARCHIVE_MAX_RUNS_PER_ACTIVITY,
-  isAutomationRunArchiveRecord,
 } from './run-archive-writer';
 
 export class AutomationRunArchiveCursorError extends Error {
@@ -84,13 +79,13 @@ function projectOptionalResult(
     ...(result.pipelineExecutionId !== undefined
       ? { pipelineExecutionId: result.pipelineExecutionId }
       : {}),
+    ...(result.delivery !== undefined ? { delivery: result.delivery } : {}),
+    ...(result.attemptedMessageId !== undefined
+      ? { attemptedMessageId: result.attemptedMessageId }
+      : {}),
   };
 }
 
-/**
- * Projects a validated record onto only the fields known to the strict
- * protocol schema so additive fields from newer builds survive downgrades.
- */
 function projectAutomationRunRecord(
   record: CoreAutomationRunRecord,
 ): CoreAutomationRunRecord {
@@ -173,9 +168,7 @@ function decodeCursor(cursor: string): [string, string] {
     ) {
       return [value[0], value[1]];
     }
-  } catch {
-    // Fall through to the stable public error below.
-  }
+  } catch {}
   throw new AutomationRunArchiveCursorError(
     'invalid',
     'Invalid automation run history cursor.',
@@ -237,7 +230,6 @@ export async function readAutomationRunArchiveFromFile(
   };
 }
 
-/** Read-only page reader over `<dataRoot>/automation-runs/<activityId>.jsonl`. */
 export async function readAutomationRunArchivePage(
   dataRoot: string,
   request: Omit<CoreAutomationRunListParams, '_meta'>,
@@ -251,18 +243,4 @@ export async function readAutomationRunArchivePage(
       ...(request.triggers !== undefined ? { triggers: request.triggers } : {}),
     },
   );
-}
-
-/** Full archive handle for hosts that retain local read ownership. */
-export class AutomationRunArchive extends AutomationRunArchiveWriter {
-  async readRuns(
-    activityId: string,
-    options: Omit<CoreAutomationRunListParams, 'activityId' | '_meta'> = {},
-  ): Promise<CoreAutomationRunListResult> {
-    await this.waitForPendingWrites(activityId);
-    return readAutomationRunArchiveFromFile(
-      this.resolveFilePath(activityId),
-      options,
-    );
-  }
 }

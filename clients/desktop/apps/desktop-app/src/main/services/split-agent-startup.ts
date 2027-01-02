@@ -3,11 +3,10 @@ import type {
   ChatCommandEnvelope,
   ChatCommandResult,
 } from '@canopy/desktop-shared/types';
-import type { ProviderEventInput } from './chat-state-service';
+import type { ProviderEventInput } from '@canopy/core-runtime/node/chat/state/services/provider-event-reducer';
 import { logMainProcessWarn } from '../lib/main-process-logging';
 import { destroySession } from '@canopy/core-runtime/node/agent/session';
 
-/** The existing dispatch owners supply their canonical state capability. */
 export async function closeRejectedSplitAgentStartup(
   target: Pick<ProviderEventInput, 'projectId' | 'worktreeId' | 'chatId'>,
   error: unknown,
@@ -21,7 +20,6 @@ export async function closeRejectedSplitAgentStartup(
   },
 ): Promise<never> {
   const message = error instanceof Error ? error.message : String(error);
-  // Recovery may have launched a replacement query before dispatch rejected.
   let stopped = false;
   try {
     await destroySession(target.projectId, target.worktreeId, target.chatId);
@@ -38,8 +36,6 @@ export async function closeRejectedSplitAgentStartup(
       data: { type: 'error', error: message },
     });
   } catch (recordError) {
-    // A failed fork may never have published a tab. Error recording must not
-    // prevent closing an existing tab or accepting a canonical not_found.
     logMainProcessWarn(
       '[split-agent] Failed to record rejected startup',
       recordError,

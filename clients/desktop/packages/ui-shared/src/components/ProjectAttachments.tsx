@@ -1,15 +1,24 @@
 'use client';
 
-import { useId, useRef, useState, type JSX, type ReactNode } from 'react';
+import {
+  useCallback,
+  useEffect,
+  useId,
+  useRef,
+  useState,
+  type JSX,
+  type ReactNode,
+  type Ref,
+} from 'react';
 import {
   ChevronRightIcon,
   CircleXIcon,
   CloseMediumIcon,
   FolderDropIllustration,
   FolderIcon,
-  GitHubIcon,
   GitIcon,
   MoreHorizontalIcon,
+  PlusMediumIcon,
   RetryIcon,
   TrashIcon,
 } from '../icons/AppIcons';
@@ -22,8 +31,9 @@ import { Button, ControlButton } from '../primitives/Button';
 import { ChoiceField } from '../primitives/Choice';
 import { ChoiceList } from '../primitives/ChoiceList';
 import { DialogModal } from '../primitives/DialogModal';
+import { FieldError } from '../primitives/Field';
 import { FORM_FIELD_LABEL_CLASS } from '../primitives/FormField';
-import { ListRowStatic } from '../primitives/ListRow';
+import { ListRowFrame, ListRowStatic } from '../primitives/ListRow';
 import { Skeleton } from '../primitives/Skeleton';
 import { Menu } from '../primitives/Menu';
 import { Notice } from '../primitives/Notice';
@@ -33,7 +43,9 @@ import { SearchEmptyState, SearchField } from '../primitives/SearchField';
 import { Inline } from '../primitives/Stack';
 import { ErrorState } from '../primitives/StatusBlocks';
 import { StatusGlyph } from '../primitives/StatusGlyph';
+import { Surface } from '../primitives/Surface';
 import { REPLAY_BLOCK_CLASS } from '../lib/replay-privacy';
+import { TabBar } from '../primitives/TabBar';
 import { Tooltip } from '../primitives/Tooltip';
 import {
   PagingFooter,
@@ -58,9 +70,10 @@ export interface ProjectRepository {
   readonly isPrivate?: boolean;
 }
 
-/** GitHub names ignore case. Other hosts can have distinct paths by case. */
 export function projectRepositoryKey(repo: ProjectRepository): string {
-  return repo.github ? repo.fullName.toLowerCase() : repo.fullName;
+  return repo.github
+    ? 'github.com/' + repo.fullName.toLowerCase()
+    : repo.fullName;
 }
 
 export interface ProjectCloneState {
@@ -166,7 +179,6 @@ function ProjectCloneStatus({
   );
 }
 
-/** The containing row establishes the stacking context for this fill. */
 function ProjectCloneProgress({
   percent,
 }: {
@@ -194,6 +206,7 @@ function ProjectClonePercent({
 }
 
 function AttachmentRow({
+  githubOwner,
   name,
   path,
   kind,
@@ -207,11 +220,13 @@ function AttachmentRow({
   readonly path: string;
   readonly disabled: boolean;
   readonly kind: 'folder' | 'github' | 'git';
+  readonly githubOwner?: string | undefined;
   readonly remove?: () => void;
   readonly retry?: () => void;
   readonly progress?: ProjectClonePhase;
   readonly percent?: number;
 }): JSX.Element {
+  const nameId = useId();
   return (
     <ListRowStatic
       icon={
@@ -220,7 +235,14 @@ function AttachmentRow({
         ) : kind === 'folder' ? (
           <FolderIcon {...sourceIconProps} />
         ) : kind === 'github' ? (
-          <GitHubIcon size="lg" />
+          <span className={`inline-flex ${REPLAY_BLOCK_CLASS}`}>
+            <ProjectBrowseAvatar
+              github
+              owner={githubOwner}
+              name={name}
+              size="project"
+            />
+          </span>
         ) : (
           <GitIcon {...sourceIconProps} />
         )
@@ -245,6 +267,7 @@ function AttachmentRow({
                 aria-label={
                   kind === 'folder' ? 'Remove folder' : 'Remove repository'
                 }
+                aria-describedby={nameId}
                 disabled={disabled}
                 onClick={remove}
               >
@@ -263,6 +286,7 @@ function AttachmentRow({
         showOnTouch
       >
         <span
+          id={nameId}
           className={`focus-ring focus-ring-inset truncate pl-2 ${REPLAY_BLOCK_CLASS}`}
           tabIndex={0}
         >
@@ -274,10 +298,20 @@ function AttachmentRow({
 }
 
 export type FolderDropRejection = 'file' | 'multiple';
-export type ProjectFolderDrag = 'folder' | 'unknown' | FolderDropRejection;
+export type ProjectFolderDrag =
+  | 'folder'
+  | 'unknown'
+  | 'blocked'
+  | FolderDropRejection;
 
-// During dragover Chromium hides the entry. A blank MIME type can also
-// be an extensionless file, so the drop handler still checks the entry.
+const folderDragLabel: Record<ProjectFolderDrag, string> = {
+  folder: 'Drop to attach',
+  unknown: 'Drop to attach',
+  blocked: 'Remove this folder first',
+  file: 'Drop a folder instead of a file',
+  multiple: 'Drop one folder at a time',
+};
+
 export function inspectProjectFolderDrag(
   data: DataTransfer,
 ): ProjectFolderDrag {
@@ -291,10 +325,12 @@ export function inspectProjectFolderDrag(
 }
 
 export function ProjectFolderPrompt({
+  requiresGit,
   rejection,
   choose,
   disabled,
 }: {
+  readonly requiresGit?: boolean;
   readonly rejection?: FolderDropRejection;
   readonly choose?: () => void;
   readonly disabled?: boolean;
@@ -313,6 +349,8 @@ export function ProjectFolderPrompt({
             ? 'Drop one folder at a time'
             : 'Drop a folder instead of a file'}
         </span>
+      ) : requiresGit ? (
+        'Drop a Git repository here'
       ) : (
         'Drop a folder here'
       )}
@@ -374,77 +412,115 @@ export function ProjectFolderTray({
 export function ProjectFolderHeader(): JSX.Element {
   return (
     <span className={FORM_FIELD_LABEL_CLASS}>
-      <OptionalProjectLabel>Source folder</OptionalProjectLabel>
+      <OptionalProjectLabel>Source folders</OptionalProjectLabel>
     </span>
   );
 }
 
-export function InitializeGitField({
-  checked,
-  disabled,
-  onChange,
-}: {
-  readonly checked?: boolean;
-  readonly disabled?: boolean;
-  readonly onChange?: (checked: boolean) => void;
-}): JSX.Element {
-  return (
-    <ChoiceField
-      label={<span className="text-xs select-none">Initialize Git</span>}
-      data-testid="add-workspace-init-git"
-      checked={checked}
-      disabled={disabled}
-      onChange={(event) => onChange?.(event.target.checked)}
-    />
-  );
-}
-
 export function ProjectFolderField({
-  folder,
+  folders,
+  canAddMore,
+  requiresGit,
   drag,
   rejection,
   choose,
   remove,
   disabled,
 }: {
-  readonly folder?: { readonly name: string; readonly path: string };
+  readonly folders: readonly { readonly name: string; readonly path: string }[];
+  readonly canAddMore: boolean;
+  readonly requiresGit?: boolean;
   readonly drag?: ProjectFolderDrag;
   readonly rejection?: FolderDropRejection;
   readonly choose: () => void;
-  readonly remove: () => void;
+  readonly remove: (path: string) => void;
   readonly disabled: boolean;
 }): JSX.Element {
+  const attached = folders.length > 0;
+  const rejectionId = useId();
   return (
     <div className="flex flex-col gap-2">
-      <ProjectFolderHeader />
-      <ProjectFolderTray
-        testId="add-workspace-folder-drop"
-        drag={folder || disabled ? undefined : drag}
-        attached={Boolean(folder)}
-      >
-        {folder ? (
-          <AttachmentRow
-            disabled={disabled}
-            kind="folder"
-            name={folder.name}
-            path={folder.path}
-            remove={remove}
-          />
+      <Inline justify="between">
+        <ProjectFolderHeader />
+        {attached && drag ? (
+          <span role="status" className="text-xs fg-secondary">
+            {folderDragLabel[drag]}
+          </span>
         ) : (
+          attached &&
+          canAddMore && (
+            <span className="text-xs font-medium">
+              <Button
+                type="button"
+                variant="link"
+                touchArea="expanded"
+                disabled={disabled}
+                aria-describedby={rejection && !drag ? rejectionId : undefined}
+                data-testid="add-workspace-choose-folder"
+                onClick={choose}
+              >
+                <span className="inline-flex items-center gap-1">
+                  <PlusMediumIcon size="sm" />
+                  Add folder
+                </span>
+              </Button>
+            </span>
+          )
+        )}
+      </Inline>
+      {attached ? (
+        <>
+          <Surface
+            variant="depth"
+            data-drag-active={
+              drag === 'folder' || drag === 'unknown' || undefined
+            }
+            data-testid="add-workspace-folder-drop"
+          >
+            <ul
+              className="flex flex-col gap-0.5 p-0.5"
+              aria-label="Source folders"
+              aria-live="polite"
+            >
+              {folders.map((folder) => (
+                <ListRowFrame as="li" key={folder.path} layout="grouped">
+                  <AttachmentRow
+                    disabled={disabled}
+                    kind="folder"
+                    name={folder.name}
+                    path={folder.path}
+                    remove={() => remove(folder.path)}
+                  />
+                </ListRowFrame>
+              ))}
+            </ul>
+          </Surface>
+          {!drag && rejection && (
+            <FieldError id={rejectionId} announce>
+              {rejection === 'multiple'
+                ? 'Drop one folder at a time.'
+                : 'Drop a folder instead of a file.'}
+            </FieldError>
+          )}
+        </>
+      ) : (
+        <ProjectFolderTray
+          testId="add-workspace-folder-drop"
+          drag={disabled ? undefined : drag}
+          attached={false}
+        >
           <ProjectFolderPrompt
+            requiresGit={requiresGit}
             rejection={rejection}
             choose={choose}
             disabled={disabled}
           />
-        )}
-      </ProjectFolderTray>
+        </ProjectFolderTray>
+      )}
     </div>
   );
 }
 
-const repositoryTile = `${sourceTile} relative isolate overflow-clip py-0.5 not-first:rounded-t-field-button-md not-last:rounded-b-field-button-md pointer-coarse:py-0`;
-
-/** Organization setup reports one progress value for the entire project. */
 export function ProjectRepositorySummary({
   repositories,
   progress,
@@ -463,7 +539,7 @@ export function ProjectRepositorySummary({
         {repositories.map(({ owner, name }) => {
           const path = `${owner}/${name}`;
           return (
-            <li key={path} className={repositoryTile}>
+            <ListRowFrame as="li" key={path} layout="grouped">
               {rowPercent != null && (
                 <ProjectCloneProgress percent={rowPercent} />
               )}
@@ -475,7 +551,7 @@ export function ProjectRepositorySummary({
                 progress={phase}
                 percent={rowPercent}
               />
-            </li>
+            </ListRowFrame>
           );
         })}
       </ul>
@@ -518,6 +594,7 @@ export function ProjectCloneDestination({
           <ControlButton
             type="button"
             presentation="disclosure-inline"
+            appearance={{ extent: 'content' }}
             data-testid={`${testId}-change`}
             aria-haspopup="dialog"
             aria-describedby={describedBy}
@@ -562,7 +639,7 @@ export function ProjectRepositoryRows({
           const percent = active ? clone.percent : undefined;
           const failed = clone.failed === repo.url;
           return (
-            <li key={repo.url} className={repositoryTile}>
+            <ListRowFrame as="li" key={repo.url} layout="grouped">
               {percent !== undefined && (
                 <ProjectCloneProgress percent={percent} />
               )}
@@ -571,6 +648,9 @@ export function ProjectRepositoryRows({
                 name={repo.name}
                 path={repo.fullName}
                 kind={repo.github ? 'github' : 'git'}
+                githubOwner={
+                  repo.github ? repositoryOwner(repo.fullName) : undefined
+                }
                 remove={() => remove(repo.url)}
                 retry={failed && !disabled ? retry : undefined}
                 progress={
@@ -586,7 +666,7 @@ export function ProjectRepositoryRows({
                 }
                 percent={percent}
               />
-            </li>
+            </ListRowFrame>
           );
         })}
       </ul>
@@ -634,8 +714,18 @@ interface RepositoryPickerBase {
   readonly cancel: () => void;
 }
 
+export interface OtherComputersSource {
+  readonly body: ReactNode;
+  readonly reviewing: boolean;
+  readonly busy: boolean;
+  readonly onOpen: () => void;
+}
+
 interface MultipleRepositories extends RepositoryPickerBase {
+  readonly githubAvailable?: boolean;
+  readonly otherComputers?: OtherComputersSource | undefined;
   readonly mode?: 'multiple';
+  readonly localKeys?: ReadonlySet<string>;
   readonly attached: readonly ProjectRepository[];
   readonly repositories: readonly ProjectRepository[];
   readonly failed: boolean;
@@ -656,13 +746,153 @@ interface SingleRepository extends RepositoryPickerBase {
   readonly confirm: (id: string) => void;
 }
 
+interface ProjectBrowseRow {
+  readonly id: string;
+  readonly name: string;
+  readonly owner?: string;
+  readonly github?: boolean;
+  readonly label: ReactNode;
+  readonly description?: ReactNode;
+  readonly disabled: boolean;
+  readonly checked: boolean;
+  readonly choose: () => void;
+  readonly testId?: string;
+}
+
+export function ProjectBrowseList({
+  label,
+  searchLabel,
+  search,
+  onSearchChange,
+  searchRef,
+  autoFocus = false,
+  kind,
+  rows,
+  rowRefs,
+  emptyMessage,
+  fallback,
+  children,
+  testId,
+  loading,
+  status,
+}: {
+  readonly label: string;
+  readonly searchLabel: string;
+  readonly search: string;
+  readonly onSearchChange: (value: string) => void;
+  readonly searchRef?: Ref<HTMLInputElement>;
+  readonly autoFocus?: boolean;
+  readonly kind: 'checkbox' | 'radio';
+  readonly rows: readonly ProjectBrowseRow[];
+  readonly rowRefs?: { current: (HTMLInputElement | null)[] };
+  readonly emptyMessage: string;
+  readonly fallback?: ReactNode;
+  readonly children?: ReactNode;
+  readonly testId?: string | undefined;
+  readonly loading?: boolean;
+  readonly status?: ReactNode;
+}): JSX.Element {
+  return (
+    <>
+      <div className="shrink-0 px-6 pt-1 pb-3">
+        <SearchField
+          autoFocus={autoFocus}
+          size="md"
+          aria-label={searchLabel}
+          placeholder={searchLabel}
+          value={search}
+          ref={searchRef}
+          onValueChange={onSearchChange}
+          onKeyDown={(event) => {
+            if (event.key === 'Enter') event.preventDefault();
+          }}
+        />
+      </div>
+      <OverlayScrollArea
+        className="flex-1"
+        viewportClassName="snap-y snap-proximity overscroll-contain"
+        contentClassName="px-6"
+        thumbEndInset={0}
+        edgeFadeSize={16}
+      >
+        <div
+          className={REPLAY_BLOCK_CLASS}
+          data-testid={testId}
+          aria-busy={loading || undefined}
+        >
+          <span role="status" className="sr-only">
+            {status}
+          </span>
+          {fallback ??
+            (rows.length ? (
+              <ChoiceList aria-label={label} kind={kind}>
+                {rows.map((row, index) => (
+                  <ChoiceField
+                    key={row.id}
+                    ref={(node) => {
+                      if (rowRefs) rowRefs.current[index] = node;
+                    }}
+                    data-testid={row.testId}
+                    kind={kind}
+                    layout="row"
+                    markPosition="end"
+                    className="snap-start select-none"
+                    leading={
+                      <ProjectBrowseAvatar
+                        owner={row.owner}
+                        name={row.name}
+                        github={row.github ?? false}
+                      />
+                    }
+                    label={<Inline as="span">{row.label}</Inline>}
+                    description={row.description}
+                    disabled={row.disabled}
+                    focusableWhenDisabled
+                    checked={row.checked}
+                    onChange={row.choose}
+                  />
+                ))}
+              </ChoiceList>
+            ) : (
+              <SearchEmptyState title={emptyMessage} />
+            ))}
+          {children}
+        </div>
+      </OverlayScrollArea>
+    </>
+  );
+}
+
+const ROWS_WHILE_SLIDING = 12;
+
 export function ProjectRepositoryPicker(
   props: MultipleRepositories | SingleRepository,
 ): JSX.Element {
-  const { loading, retry, cancel } = props;
+  const { retry, cancel } = props;
+  const [openedLoading] = useState(props.loading);
+  const [opened] = useState(props);
+  const [entered, setEntered] = useState(false);
+  const markEntered = useCallback((): void => setEntered(true), []);
+  const holding = openedLoading && !entered;
+  const listed = entered ? props : opened;
+  const loading = listed.loading || holding;
   const single = props.mode === 'single' ? props : undefined;
+  const other = props.mode === 'single' ? undefined : props.otherComputers;
+  const githubAvailable =
+    props.mode === 'single' || props.githubAvailable !== false;
+  const [source, setSource] = useState<'github' | 'other'>(
+    githubAvailable ? 'github' : 'other',
+  );
+  const hasTabs = other && githubAvailable;
+  const showOther =
+    other && (!hasTabs || source === 'other' || other.reviewing);
+  const tabs = hasTabs && !other.reviewing;
+  const openOther = showOther ? other.onOpen : undefined;
+  useEffect(() => {
+    openOther?.();
+  }, [openOther]);
+  const panelId = useId();
   const kind = single ? 'radio' : 'checkbox';
-  // A restored choice may arrive with the first page, after the sheet mounts.
   const [pendingId, setPendingId] = useState<string>();
   const pickedId = pendingId ?? single?.selectedId;
   const [selected, setSelected] = useState(() =>
@@ -673,15 +903,15 @@ export function ProjectRepositoryPicker(
   const query = localSearch.trim().toLowerCase();
   const keys = new Set(selected.map(projectRepositoryKey));
   const rows =
-    props.mode === 'single'
-      ? props.repositories.map((repo) => ({
+    listed.mode === 'single'
+      ? listed.repositories.map((repo) => ({
           ...repo,
           name: repo.fullName.slice(repo.fullName.indexOf('/') + 1),
           github: true,
           checked: repo.id === pickedId,
           choose: (): void => setPendingId(repo.id),
         }))
-      : props.repositories
+      : listed.repositories
           .filter((repo) => repo.fullName.toLowerCase().includes(query))
           .map((repo) => {
             const id = projectRepositoryKey(repo);
@@ -692,7 +922,10 @@ export function ProjectRepositoryPicker(
               checked,
               private: repo.isPrivate,
               archived: false,
-              unavailableReason: undefined,
+              unavailableReason:
+                !checked && listed.localKeys?.has(id)
+                  ? 'Already added as a local folder'
+                  : undefined,
               choose: (): void =>
                 setSelected(
                   checked
@@ -709,7 +942,9 @@ export function ProjectRepositoryPicker(
         rows.some((row) => row.checked && !row.unavailableReason)
       : selected.length !== props.attached.length ||
         props.attached.some((repo) => !keys.has(projectRepositoryKey(repo)));
-  const failed = props.mode === 'single' ? Boolean(props.error) : props.failed;
+  const failed =
+    !holding &&
+    (listed.mode === 'single' ? Boolean(listed.error) : listed.failed);
   const paging = single?.paging;
   const searchRef = useRef<HTMLInputElement>(null);
   const { rowRefs, beginLoad } = useLoadMoreFocus<HTMLInputElement>(
@@ -718,147 +953,125 @@ export function ProjectRepositoryPicker(
     rows.length,
   );
   const settled = !loading && !failed;
+  const clipped = !entered && rows.length > ROWS_WHILE_SLIDING;
+  const visibleRows = clipped ? rows.slice(0, ROWS_WHILE_SLIDING) : rows;
   const emptyMessage = single?.noMatchMessage ?? 'No repositories found';
   const github = (
-    <>
-      <div className="shrink-0 px-6 pt-1 pb-3">
-        <SearchField
-          autoFocus
-          size="md"
-          aria-label="Search repositories"
-          placeholder="Search repositories"
-          value={search}
-          ref={searchRef}
-          onValueChange={single?.onSearchChange ?? setLocalSearch}
-          onKeyDown={(event) => {
-            if (event.key === 'Enter') event.preventDefault();
+    <ProjectBrowseList
+      label="GitHub repositories"
+      searchLabel="Search repositories"
+      autoFocus={!tabs}
+      search={search}
+      searchRef={searchRef}
+      onSearchChange={single?.onSearchChange ?? setLocalSearch}
+      kind={kind}
+      rowRefs={rowRefs}
+      testId={single?.testId}
+      loading={loading}
+      emptyMessage={emptyMessage}
+      rows={visibleRows.map((repo) => {
+        const owner = repositoryOwner(repo.fullName);
+        return {
+          ...repo,
+          owner,
+          disabled: Boolean(repo.unavailableReason),
+          description: repo.unavailableReason,
+          label: (
+            <>
+              <ProjectBrowseName owner={owner} name={repo.name} />
+              {repo.private && <Badge>Private</Badge>}
+              {repo.archived && <Badge>Archived</Badge>}
+            </>
+          ),
+        };
+      })}
+      status={
+        paging?.loadingMore
+          ? 'Loading more repositories'
+          : settled
+            ? rows.length === 0
+              ? emptyMessage
+              : rows.length === 1
+                ? '1 repository'
+                : `${rows.length} repositories`
+            : null
+      }
+      fallback={
+        failed ? (
+          <ErrorState
+            space="panel"
+            message={single?.error || 'Couldn’t load repositories from GitHub.'}
+            subtitle={single ? undefined : 'Check your connection.'}
+            onRetry={retry}
+          />
+        ) : loading ? (
+          <Skeleton
+            loading
+            label="Loading repositories"
+            testId="repository-list-skeleton"
+          >
+            <ChoiceList aria-label="GitHub repositories" kind={kind}>
+              {[
+                'design-system',
+                'web',
+                'mobile-app',
+                'api',
+                'documentation',
+                'cli',
+                'web-admin',
+                'tools',
+              ].map((name) => (
+                <ChoiceField
+                  key={name}
+                  kind={kind}
+                  layout="row"
+                  markPosition="end"
+                  disabled
+                  leading={<ProjectBrowseAvatar name={name} />}
+                  label={'organization/' + name}
+                />
+              ))}
+            </ChoiceList>
+          </Skeleton>
+        ) : null
+      }
+    >
+      {settled && !clipped && paging?.hasMore && (
+        <PagingFooter
+          sheet
+          paging={paging}
+          testId={single?.testId}
+          onLoadMore={() => {
+            if (paging.loadingMore) return;
+            beginLoad(rows.length);
+            paging.onLoadMore();
           }}
         />
-      </div>
-      <OverlayScrollArea
-        className="flex-1"
-        viewportClassName="snap-y snap-proximity overscroll-contain"
-        contentClassName="px-6"
-        thumbEndInset={0}
-        edgeFadeSize={16}
-      >
-        <div data-testid={single?.testId} aria-busy={loading || undefined}>
-          <span role="status" className="sr-only">
-            {paging?.loadingMore
-              ? 'Loading more repositories'
-              : settled
-                ? rows.length === 0
-                  ? emptyMessage
-                  : rows.length === 1
-                    ? '1 repository'
-                    : `${rows.length} repositories`
-                : null}
-          </span>
-          {failed ? (
-            <ErrorState
-              space="panel"
-              message={
-                single?.error || 'Couldn’t load repositories from GitHub.'
-              }
-              subtitle={single ? undefined : 'Check your connection.'}
-              onRetry={retry}
-            />
-          ) : loading ? (
-            <Skeleton
-              loading
-              label="Loading repositories"
-              testId="repository-list-skeleton"
-            >
-              <ChoiceList aria-label="GitHub repositories" kind={kind}>
-                {[
-                  'design-system',
-                  'web',
-                  'mobile-app',
-                  'api',
-                  'documentation',
-                  'cli',
-                  'web-admin',
-                  'tools',
-                ].map((name) => (
-                  <ChoiceField
-                    key={name}
-                    kind={kind}
-                    layout="row"
-                    markPosition="end"
-                    disabled
-                    leading={<ProjectBrowseAvatar name={name} />}
-                    label={'organization/' + name}
-                  />
-                ))}
-              </ChoiceList>
-            </Skeleton>
-          ) : !rows.length ? (
-            <SearchEmptyState title={emptyMessage} />
-          ) : (
-            <ChoiceList aria-label="GitHub repositories" kind={kind}>
-              {rows.map((repo, index) => {
-                const owner = repositoryOwner(repo.fullName);
-                return (
-                  <ChoiceField
-                    key={repo.id}
-                    ref={(node) => {
-                      rowRefs.current[index] = node;
-                    }}
-                    kind={kind}
-                    layout="row"
-                    markPosition="end"
-                    className="snap-start select-none"
-                    leading={
-                      <ProjectBrowseAvatar
-                        owner={owner}
-                        name={repo.name}
-                        github={repo.github}
-                      />
-                    }
-                    label={
-                      <Inline as="span">
-                        <ProjectBrowseName owner={owner} name={repo.name} />
-                        {repo.private && <Badge>Private</Badge>}
-                        {repo.archived && <Badge>Archived</Badge>}
-                      </Inline>
-                    }
-                    description={repo.unavailableReason}
-                    disabled={Boolean(repo.unavailableReason)}
-                    focusableWhenDisabled
-                    checked={repo.checked}
-                    onChange={repo.choose}
-                  />
-                );
-              })}
-            </ChoiceList>
-          )}
-          {settled && paging?.hasMore && (
-            <PagingFooter
-              sheet
-              paging={paging}
-              testId={single?.testId}
-              onLoadMore={() => {
-                if (paging.loadingMore) return;
-                beginLoad(rows.length);
-                paging.onLoadMore();
-              }}
-            />
-          )}
-          {single?.notice && (
-            <div className="pt-3">
-              <Notice data-testid={`${single.testId}-notice`}>
-                {single.notice}
-              </Notice>
-            </div>
-          )}
+      )}
+      {!holding && single?.notice && (
+        <div className="pt-3">
+          <Notice data-testid={`${single.testId}-notice`}>
+            {single.notice}
+          </Notice>
         </div>
-      </OverlayScrollArea>
-    </>
+      )}
+    </ProjectBrowseList>
   );
   return (
     <DialogModal
-      title="GitHub repositories"
+      title={
+        other?.reviewing
+          ? 'Set up project'
+          : tabs
+            ? 'Browse'
+            : showOther
+              ? 'Other computers'
+              : 'GitHub repositories'
+      }
       onClose={cancel}
+      closeButtonDisabled={other?.busy === true}
+      closeOnBackdrop={!other?.busy}
+      headerSpacing={tabs ? 'tight' : 'default'}
       dataTestId="add-workspace-github-repo-list"
       headerBorder={false}
       inset="flush"
@@ -866,31 +1079,72 @@ export function ProjectRepositoryPicker(
       maxHeight="min(640px, 100%)"
       maxWidth="md"
       motion="stack-sheet"
-      // Start a cold fetch with room for a full page. Cached short lists
-      // still open at their natural height.
-      height={loading ? 'min(640px, 100%)' : undefined}
+      height={!showOther && loading ? 'min(640px, 100%)' : undefined}
       retainContentHeight
+      onEntered={markEntered}
       footer={
-        <>
-          <Button type="button" size="compact" onClick={cancel}>
-            Cancel
-          </Button>
-          <Button
-            type="button"
-            variant="primary"
-            size="compact"
-            disabled={!changed || loading || failed}
-            onClick={() => {
-              if (props.mode !== 'single') props.confirm(selected);
-              else if (pickedId && changed) props.confirm(pickedId);
-            }}
-          >
-            Confirm
-          </Button>
-        </>
+        showOther ? undefined : (
+          <>
+            <Button type="button" size="compact" onClick={cancel}>
+              Cancel
+            </Button>
+            <Button
+              type="button"
+              variant="primary"
+              size="compact"
+              disabled={!changed || loading || failed}
+              onClick={() => {
+                if (props.mode !== 'single') props.confirm(selected);
+                else if (pickedId && changed) props.confirm(pickedId);
+              }}
+            >
+              Confirm
+            </Button>
+          </>
+        )
       }
     >
-      {github}
+      {tabs && (
+        <div className="shrink-0 px-6 pb-3">
+          <TabBar<'github' | 'other'>
+            label="Source"
+            density="compact"
+            panelId={panelId}
+            items={[
+              { id: 'github', label: 'GitHub' },
+              { id: 'other', label: 'Other computers' },
+            ]}
+            value={showOther ? 'other' : 'github'}
+            onChange={setSource}
+          />
+        </div>
+      )}
+      <div
+        id={panelId}
+        role={tabs ? 'tabpanel' : undefined}
+        aria-label={
+          tabs ? (showOther ? 'Other computers' : 'GitHub') : undefined
+        }
+        className="flex min-h-0 flex-1 flex-col"
+      >
+        {!showOther && github}
+        {other && (
+          <div
+            className={showOther ? 'flex min-h-0 flex-1 flex-col' : 'hidden'}
+          >
+            {other.reviewing ? (
+              <OverlayScrollArea
+                contentClassName="px-6 pt-1 pb-4"
+                className="flex-1"
+              >
+                {other.body}
+              </OverlayScrollArea>
+            ) : (
+              other.body
+            )}
+          </div>
+        )}
+      </div>
     </DialogModal>
   );
 }

@@ -1,9 +1,3 @@
-// Renderer mirror of the main-owned per-space notification policy replica
-// (CAN-3615). Main is the only writer: this store holds the last broadcast
-// snapshot for synchronous delivery checks plus per-space menu progress.
-// It hydrates at module load so toasts raised before any sidebar mounts are
-// still gated, and it never claims a choice before main confirms it saved.
-
 import { create } from 'zustand';
 import type { SpaceNotificationClass } from '@canopy/protocol/space-notifications';
 import {
@@ -30,7 +24,6 @@ interface SpaceMenuProgress {
 
 export interface SpaceNotificationStore {
   snapshot: SpaceNotificationPolicySnapshot;
-  /** Menu progress per space key; absent means settled. */
   progress: Record<string, SpaceMenuProgress>;
   applySnapshot: (snapshot: SpaceNotificationPolicySnapshot) => void;
   refresh: (scope: SpaceNotificationScope) => Promise<void>;
@@ -40,7 +33,6 @@ export interface SpaceNotificationStore {
   ) => Promise<void>;
 }
 
-/** Read lazily: the shared copy table is resolved when a save settles. */
 function failureCopy(
   status: Exclude<SpaceNotificationSetStatus, 'saved'>,
 ): string {
@@ -79,7 +71,6 @@ export const useSpaceNotificationStore = create<SpaceNotificationStore>(
     snapshot: EMPTY_SPACE_NOTIFICATION_POLICY_SNAPSHOT,
     progress: {},
     applySnapshot: (snapshot): void => {
-      // Another account's progress and pending saves never carry over.
       const accountChanged = snapshot.accountKey !== get().snapshot.accountKey;
       set((state) => ({
         snapshot,
@@ -94,10 +85,6 @@ export const useSpaceNotificationStore = create<SpaceNotificationStore>(
       const current = get().progress[key];
       if (current?.status === 'saving' || current?.status === 'loading') return;
       const unknown = !get().snapshot.spaces[key];
-      // Read quietly where the menu already omits the group: a first read
-      // that failed, or any unknown space while main has never synced with
-      // the cloud. Flashing "Loading…" there would add a group that then
-      // vanishes, and the menu would resize and jump under the pointer.
       const quiet =
         unknown &&
         (current?.status === 'failed' || get().snapshot.syncedAt === null);
@@ -109,8 +96,6 @@ export const useSpaceNotificationStore = create<SpaceNotificationStore>(
       try {
         get().applySnapshot(await api.refresh(scope));
       } catch {
-        // A failed read keeps the last acknowledged choice; an unknown space
-        // is marked failed below, so callers never see an unhandled rejection.
       } finally {
         if (get().snapshot.accountKey === accountKey) {
           set((state) => {
@@ -138,13 +123,11 @@ export const useSpaceNotificationStore = create<SpaceNotificationStore>(
       }
     },
     setChoice: async (scope, requested): Promise<void> => {
-      // All activity is stored as no override; send and compare it that way.
       const choice = requested === 'all' ? null : requested;
       const api = getApi();
       const key = spaceNotificationScopeKey(scope);
       const { snapshot, progress } = get();
       const space = snapshot.spaces[key];
-      // One save at a time per space, never against an unknown revision.
       if (!api || !snapshot.accountKey || !space) return;
       if (
         progress[key]?.status === 'saving' ||
@@ -185,7 +168,6 @@ export const useSpaceNotificationStore = create<SpaceNotificationStore>(
   }),
 );
 
-/** The menu state for one space, from the snapshot plus its progress. */
 export function spaceNotificationMenuStateFor(
   state: Pick<SpaceNotificationStore, 'snapshot' | 'progress'>,
   scope: SpaceNotificationScope,
@@ -202,9 +184,6 @@ export function spaceNotificationMenuStateFor(
     };
   }
   if (!space) {
-    // Main has never reached the cloud this session, so this space's choice
-    // cannot load: report the failed first read up front, and the menu omits
-    // the group instead of opening with one that then disappears.
     if (state.snapshot.syncedAt === null && progress?.status !== 'loading') {
       return {
         status: 'failed',
@@ -241,22 +220,11 @@ export function spaceNotificationMenuStateFor(
   };
 }
 
-/**
- * A chat or pipeline occurrence's originating space and typed meaning. Carried
- * by every delivery of chat or pipeline activity, so a known scoped event can
- * never be delivered as if it were unscoped.
- */
 export interface ScopedNotificationDescriptor extends SpaceNotificationScope {
   eventClass: SpaceNotificationClass;
-  /** Local time of the occurrence; defaults to the time of delivery. */
   occurredAt?: number;
 }
 
-/**
- * Whether a scoped chat or pipeline occurrence may raise a popup or native
- * notification now. Recording never calls this. Synchronous: it reads the
- * last broadcast snapshot.
- */
 export function isSpaceNotificationDeliverable(
   scope: SpaceNotificationScope,
   eventClass: SpaceNotificationClass,
@@ -274,7 +242,6 @@ export function isSpaceNotificationDeliverable(
 
 let bridgeStarted = false;
 
-/** Attach to main's broadcasts once; safe to call repeatedly. */
 export function startSpaceNotificationBridge(): void {
   const api = getApi();
   if (bridgeStarted || !api?.onChanged) return;
@@ -287,14 +254,10 @@ export function startSpaceNotificationBridge(): void {
   void api
     .getSnapshot()
     .then((snapshot) => {
-      // A broadcast is always at least as new as this initial read.
       if (!broadcastSeen)
         useSpaceNotificationStore.getState().applySnapshot(snapshot);
     })
-    .catch(() => {
-      // Main has not registered the channel yet; the broadcast delivers the
-      // first snapshot instead.
-    });
+    .catch(() => {});
 }
 
 startSpaceNotificationBridge();

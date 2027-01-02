@@ -42,32 +42,8 @@ import {
 } from '@canopy/protocol/canopy-core';
 import type { ConfirmedSetUpHarnesses } from '../lib/confirm-set-up-harnesses';
 
-// ---------------------------------------------------------------------------
-// One Add for every harness (CAN-6815, behind the `customize-discovery` Labs
-// experiment; the renderer only calls this while it is on).
-//
-// Canopy keeps one standalone server and one sign-in per configuration, and
-// each harness's adapter builds its own MCP table from that install when a
-// session starts. Installing for a harness stages the server through that
-// harness's own adapter, exactly as a session would hand it over, and records
-// whether the harness accepted it. The record lives in its own file: the
-// index, the server file, its ids and its sign-in are never rewritten, and
-// older app versions keep using the install as before.
-//
-// The desktop stage/commit path runs only Copilot in main. The existing IPC
-// handlers still stage all targets here through the shared adapters.
-//
-// Staging never reads or copies a credential: it hands each adapter the
-// server's URL or command alone, without headers or tokens.
-// ---------------------------------------------------------------------------
-
 export { stagedMcpServer, type McpHarnessStager, type StagedMcpServer };
 
-/**
- * Non-secret host facts for Cursor and OpenCode include the login-shell
- * PATH without secrets or environment overlays, the bundled binary directory
- * and the transports the last Cursor session advertised.
- */
 export function mainMcpHarnessStagingFacts(): McpHarnessStagingFacts {
   const capabilities = cursorMcpCapabilities();
   return {
@@ -92,7 +68,6 @@ function portable(
     ](server);
 }
 
-/** The adapters every harness session uses for standalone servers. */
 export const MCP_HARNESS_STAGERS: Record<
   HarnessCompatibilityHarness,
   McpHarnessStager
@@ -100,7 +75,6 @@ export const MCP_HARNESS_STAGERS: Record<
   claude: portable('claude'),
   codex: portable('codex'),
   cursor: portable('cursor'),
-  // Copilot stays in main (CAN-9911 T14): its builder needs main's runtime.
   copilot: ({ name, definition }) => {
     const servers = buildCopilotMcpServers({
       definitions: { [name]: definition },
@@ -115,16 +89,8 @@ export const MCP_HARNESS_STAGERS: Record<
   opencode: portable('opencode'),
 };
 
-// ---------------------------------------------------------------------------
-// Records: `mcp-servers/harness-installs.json`. The core is its one writer
-// (CAN-3166 S14); main reaches it through `McpHarnessInstallRecords`, the
-// daemon operations that fail closed when the service is unavailable.
-// ---------------------------------------------------------------------------
-
-/** The core's own class, so a newer-file refusal is one type on every host. */
 export { McpHarnessInstallsNewerError } from '@canopy/core-runtime/node/catalog/harness-install-record-store';
 
-/** The record writer: reads the file and commits what main staged. */
 export interface McpHarnessInstallRecords {
   list(): Promise<Record<string, McpServerHarnessInstalls>>;
   install(
@@ -139,10 +105,6 @@ export interface McpHarnessInstallRecords {
   forget(serverId: string): Promise<boolean>;
 }
 
-// ---------------------------------------------------------------------------
-// Main plans the install. The daemon owns the record for both staging paths.
-// ---------------------------------------------------------------------------
-
 export type { ConfirmedSetUpHarnesses };
 
 export interface McpHarnessInstallDeps {
@@ -153,12 +115,6 @@ export interface McpHarnessInstallDeps {
   ) => Promise<HarnessCompatibility | undefined>;
   readonly stagers: Record<HarnessCompatibilityHarness, McpHarnessStager>;
   readonly now: () => string;
-  /**
-   * Harnesses this process checks on its own. Confirmed ones join the
-   * renderer's list, and ones whose check did not answer join its pending
-   * list, so a harness whose renderer probe is still pending at Add is never
-   * left out.
-   */
   readonly confirmedSetUpHarnesses?: () => Promise<ConfirmedSetUpHarnesses>;
 }
 
@@ -184,10 +140,6 @@ async function requireServer(
   return { file, server };
 }
 
-/**
- * Resolve setup and compatibility once for both staging paths. Preserve
- * the start time across every await so a concurrent removal wins.
- */
 async function planInstall(
   deps: McpHarnessInstallDeps,
   request: InstallMcpServerForHarnessesRequest,
@@ -235,7 +187,6 @@ async function planInstall(
   };
 }
 
-/** Stages each harness in turn in this process, re-checking after each. */
 async function stageInMain(
   deps: McpHarnessInstallDeps,
   harnesses: readonly HarnessCompatibilityHarness[],
@@ -254,27 +205,18 @@ async function stageInMain(
   return states;
 }
 
-/**
- * Stages a saved server for each set-up harness that can load it, one at a
- * time, then has the core commit the record. A harness that refuses it keeps
- * its reason; the others stay installed. No harness to install for writes
- * nothing. A removal after this started discards it.
- */
 export async function installMcpServerForHarnesses(
   deps: McpHarnessInstallDeps,
   request: InstallMcpServerForHarnessesRequest,
   admission?: McpHarnessInstallAdmission,
 ): Promise<McpServerHarnessInstalls | null> {
   const { server, base } = await planInstall(deps, request, admission);
-  // The core drops what a catch-up's record already lists; staging is a
-  // check with no effect, so every target is staged.
   const states = await stageInMain(deps, base.targets, server, admission);
   const record = await deps.records.install({ ...base, states });
   admission?.assertCurrent();
   return record;
 }
 
-/** Stages one harness of an earlier install again and has the core record it. */
 export async function retryMcpServerHarnessInstall(
   deps: McpHarnessInstallDeps,
   request: RetryMcpServerHarnessInstallRequest,
@@ -302,10 +244,6 @@ export async function retryMcpServerHarnessInstall(
   });
 }
 
-/**
- * The daemon binds a single-use lease to the server file it staged.
- * Neither call falls back to local staging or record writes.
- */
 export interface McpHarnessStagingOnCore {
   stage(
     request: Omit<CatalogMcpHarnessStageParams, '_meta'>,
@@ -316,19 +254,12 @@ export interface McpHarnessStagingOnCore {
   ): Promise<McpServerHarnessInstalls | null>;
 }
 
-/** A keyed Add stays bound to its original account and saved configuration. */
 export interface McpHarnessInstallAdmission {
   readonly file: McpServerFile;
   readonly assertCurrent: () => void;
-  /** Re-reads the server file and checks its save receipt again. */
   readonly revalidate?: () => Promise<void>;
 }
 
-/**
- * Main stages Copilot and delegates the other targets to the daemon.
- * For a keyed Add, check the original account before and after the receipt
- * reread. A failed check after publication cannot undo the commit.
- */
 export async function installMcpServerForHarnessesOnCore(
   deps: McpHarnessInstallDeps,
   core: McpHarnessStagingOnCore,
@@ -357,7 +288,6 @@ export async function installMcpServerForHarnessesOnCore(
   return record;
 }
 
-/** Retry one installed target. Copilot still needs the main process. */
 export async function retryMcpServerHarnessInstallOnCore(
   deps: McpHarnessInstallDeps,
   core: McpHarnessStagingOnCore,
@@ -389,14 +319,6 @@ export async function retryMcpServerHarnessInstallOnCore(
   return record;
 }
 
-/**
- * After the user saves a server (CAN-6817): stages every harness its record
- * lists with the saved definition, so each harness's adapter is checked
- * against what its sessions now get. A harness changed while this ran keeps
- * that newer state; a server or configuration that is gone keeps its record
- * as it is. Resolves the record written, or `undefined` when there was
- * nothing to sync.
- */
 export async function resyncMcpServerHarnessInstalls(
   deps: McpHarnessInstallDeps,
   serverId: string,
@@ -424,12 +346,6 @@ export async function resyncMcpServerHarnessInstalls(
   );
 }
 
-/**
- * Removing a server removes it from every harness it was installed for, and
- * its record with it (CAN-6817): checks still running discard their results,
- * and a removal the disk refuses is retried; until it lands every read leaves
- * the record out. Resolves whether it is off the disk.
- */
 export function forgetMcpServerHarnessInstalls(
   records: McpHarnessInstallRecords,
   serverId: string,
@@ -437,10 +353,6 @@ export function forgetMcpServerHarnessInstalls(
   return records.forget(serverId);
 }
 
-/**
- * Adds each device row's record to the index it serves. A record whose
- * configuration is gone, or whose server is not on this device, is left out.
- */
 export function withMcpHarnessInstalls(
   index: McpServersIndexFile,
   records: Readonly<Record<string, McpServerHarnessInstalls>>,

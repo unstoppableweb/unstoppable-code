@@ -6,11 +6,6 @@ import {
   type LedgerErrorReason,
 } from '@canopy/protocol/canopy-core';
 
-/**
- * Fixed, content-free messages. Store errors never carry entry text, file
- * paths, database paths or identifiers in their message, so hosts may log the
- * message and reason without redaction.
- */
 const LEDGER_STORE_ERROR_MESSAGES: {
   readonly [Reason in LedgerErrorReason]: string;
 } = {
@@ -33,29 +28,16 @@ const LEDGER_STORE_ERROR_MESSAGES: {
   OPEN_CHILDREN: 'The Feed item has open children.',
 };
 
-/** Longest `field` accepted by the protocol's `LedgerErrorDetails`. */
 const FIELD_MAX_LENGTH = 256;
 
 export interface LedgerStoreErrorOptions {
-  /** Offending request field, such as `referenceFiles.0.path`. */
   readonly field?: string;
-  /** Limit the field exceeded, when one applies. */
   readonly limit?: number;
-  /**
-   * The current entry projection. Set only for `REVISION_CONFLICT` and
-   * `TERMINAL_ENTRY`, after the entry was found in the caller's ledger.
-   */
   readonly currentEntry?: LedgerEntry;
-  /**
-   * Content-free diagnostic such as `sqlite_13` or `ENOSPC`. Safe to log; it
-   * never contains text, paths or identifiers.
-   */
   readonly diagnosticCode?: string;
-  /** IDs of open children preventing a parent close. */
   readonly openChildEntryIds?: readonly string[];
 }
 
-/** The single typed error thrown by the local Ledger store. */
 export class LedgerStoreError extends Error {
   readonly reason: LedgerErrorReason;
   readonly code: LedgerErrorCode;
@@ -83,7 +65,6 @@ export class LedgerStoreError extends Error {
     this.openChildEntryIds = options.openChildEntryIds;
   }
 
-  /** Bounded details in the protocol's `LedgerErrorDetails` shape. */
   toDetails(): LedgerErrorDetails {
     return {
       reason: this.reason,
@@ -122,16 +103,13 @@ function stringProperty(value: unknown, key: string): string | null {
 const SQLITE_BUSY = 5;
 const SQLITE_LOCKED = 6;
 
-/** True when SQLite reported that another connection holds the database. */
 export function isSqliteLockContention(error: unknown): boolean {
   const code = numericProperty(error, 'errcode');
   if (code === null) return false;
-  // Extended result codes keep the primary code in the low byte.
   const primary = code & 0xff;
   return primary === SQLITE_BUSY || primary === SQLITE_LOCKED;
 }
 
-/** Content-free diagnostic code for an unexpected storage error. */
 export function storageDiagnosticCode(error: unknown): string {
   const sqliteCode = numericProperty(error, 'errcode');
   if (sqliteCode !== null) return `sqlite_${sqliteCode}`;
@@ -142,11 +120,6 @@ export function storageDiagnosticCode(error: unknown): string {
   return 'unexpected';
 }
 
-/**
- * Maps any thrown value to a `LedgerStoreError`. Lock contention becomes
- * `WRITER_UNAVAILABLE`; everything else unexpected becomes the given fallback
- * reason with a content-free diagnostic code.
- */
 export function toLedgerStoreError(
   error: unknown,
   fallback: 'STORAGE_UNAVAILABLE' | 'UNSUPPORTED_SCHEMA',

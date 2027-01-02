@@ -13,6 +13,7 @@ import {
   type JournalMoveHost,
 } from './destructive-journal-move-aside';
 import { lifecycleJournalSlotName } from './destructive-journal';
+import { createdFolderAsRequested } from '../created-folder';
 import { isWorkspaceId } from '../identifiers';
 import { withContainedFile } from '../path-safety';
 import {
@@ -25,43 +26,30 @@ import { dirname, join } from 'node:path';
 import {
   LIFECYCLE_JOURNAL_ENTRY_NAME_PATTERN,
   journalSchema,
+  type DestructiveRecoveryRecord,
 } from '@canopy/protocol/remote-control/shell/lifecycle-journal';
-
-/*
- * The destructive lifecycle journal's Tier-1 writer (CAN-9912 D3-3a,
- * CAN-10006). The directory, file names and schema version 1 stay as
- * Electron main wrote them, so every reader keeps reading the same bytes;
- * only the writer moves into core-daemon. The pattern is the daemon's other
- * Tier-1 stores: a synced temporary file renamed into place, then the
- * directory flushed (the host passes core-platform/directory-flush and
- * rename-with-retry, as w5-recovery.ts and w5/backup.ts use them). Each replace first keeps the slot's previous good bytes
- * in a sibling backup directory, and temporary files live there too, so the
- * journal directory never holds a name its scanners do not recognize.
- */
 
 export const DESTRUCTIVE_JOURNAL_DIRECTORY = 'w5/destructive-lifecycles';
 export const DESTRUCTIVE_JOURNAL_BACKUP_DIRECTORY =
   'w5/destructive-lifecycles-backup';
-/** A journal is a few KiB; this bounds one request. */
 export const DESTRUCTIVE_JOURNAL_MAX_BYTES = 1024 * 1024;
 const TEMPORARY_NAME = /^\.tmp-[0-9a-f-]{36}$/;
-/** Write ids remembered for a lost reply's retry. */
 const REMEMBERED_WRITES = 512;
 
 export type DestructiveJournalChange =
   CoreWorktreeRecoveryJournalWriteParams['change'];
 
 export interface DestructiveJournalWrite {
-  /** A journal entry name: a hashed slot or `<operationId>.json`. */
   readonly name: string;
-  /** The SHA-256 of the bytes the writer last saw there; null for none. */
   readonly expected: string | null;
-  /** The writer's key for this change; a retry reuses it. */
   readonly writeId: string;
   readonly change: DestructiveJournalChange;
 }
 
-export type DestructiveJournalRefusal = 'journal-conflict' | 'journal-invalid';
+export type DestructiveJournalRefusal =
+  | 'journal-conflict'
+  | 'journal-invalid'
+  | 'journal-held';
 
 export class DestructiveJournalRefusedError extends Error {
   public constructor(
@@ -73,7 +61,6 @@ export class DestructiveJournalRefusedError extends Error {
   }
 }
 
-/** Test-only points a crash may stop the write at. */
 export type DestructiveJournalCrashPoint =
   | 'backup-written'
   | 'temp-written'
@@ -81,16 +68,27 @@ export type DestructiveJournalCrashPoint =
   | 'flushed';
 
 export interface DestructiveJournalRecovery {
-  /** Unreadable entries replaced with their verified backup. */
   readonly restored: readonly string[];
-  /** Unreadable entries with no usable backup, left for the CAN-5335 card. */
   readonly unrestored: readonly string[];
 }
+
+export interface OwnedDestructiveJournal {
+  read(name: string): Promise<Buffer | null>;
+  replace(name: string, bytes: Buffer | string | null): Promise<void>;
+}
+
+export type DestructiveJournalHoldCheck = (
+  name: string,
+  records: readonly DestructiveRecoveryRecord[],
+) => string | null;
 
 export interface DestructiveJournalStore {
   inspect(signal?: AbortSignal): Promise<ReadResult>;
   write(request: DestructiveJournalWrite): Promise<WriteResult>;
   recover(): Promise<DestructiveJournalRecovery>;
+  runAsOwner<T>(
+    work: (journal: OwnedDestructiveJournal) => Promise<T>,
+  ): Promise<T>;
 }
 
 const MAX_METADATA_FILE_BYTES = 4 * 1024 * 1024;
@@ -179,13 +177,6 @@ function fitWorktreeMatch(
   };
 }
 
-/**
- * Hashed slots of listed projects and worktrees under `<dataRoot>/workspaces`
- * restricted to `targetNames` (at most 100 entries). Best effort: an unreadable
- * or absent index only loses names, and match fields exceeding protocol bounds
- * are dropped while preserving the unreadable entry. Uses contained nonblocking
- * file opens with post-open identity checks and single-link enforcement; never writes.
- */
 async function readListedJournalSlots(
   dataRoot: string,
   targetNames: ReadonlySet<string>,
@@ -267,12 +258,22 @@ export function destructiveJournalDigest(
     : createHash('sha256').update(bytes).digest('hex');
 }
 
+function journalRecords(
+  ...entries: readonly (Buffer | string | null)[]
+): DestructiveRecoveryRecord[] {
+  return entries.flatMap((bytes) => {
+    if (bytes === null) return [];
+    try {
+      const parsed = journalSchema.safeParse(JSON.parse(bytes.toString()));
+      return parsed.success ? [parsed.data] : [];
+    } catch {
+      return [];
+    }
+  });
+}
+
 function isJournal(bytes: Buffer | string): boolean {
-  try {
-    return journalSchema.safeParse(JSON.parse(bytes.toString())).success;
-  } catch {
-    return false;
-  }
+  return journalRecords(bytes).length === 1;
 }
 
 function missing(error: unknown): boolean {
@@ -309,6 +310,7 @@ async function durableWrite(
 export function createDestructiveJournalStore(
   options: JournalMoveHost & {
     readonly crashPoint?: (point: DestructiveJournalCrashPoint) => unknown;
+    readonly heldBy?: DestructiveJournalHoldCheck;
   },
 ): DestructiveJournalStore {
   const flush = options.flushDirectory;
@@ -317,19 +319,12 @@ export function createDestructiveJournalStore(
   const crash = async (point: DestructiveJournalCrashPoint): Promise<void> => {
     await options.crashPoint?.(point);
   };
-  // Rare, explicitly drained moves stay retired for this daemon's lifetime,
-  // even when unrelated writes evict the cached outcome.
   const retired = new Set<string>();
   const outcomes = new Map<string, { key: string; result: WriteResult }>();
-  // Exclusive ops (moveAside, recover) wait for all earlier writes and active
-  // reads and publish the barrier synchronously. Ordinary slot writes also
-  // wait for previously admitted reads so no write can overtake an active scan.
   let barrier = Promise.resolve();
   let inspectTail = Promise.resolve();
   const tails = new Map<string, Promise<unknown>>();
   const reads = new Set<Promise<unknown>>();
-  // One change per entry at a time; different entries proceed together when no
-  // read or exclusive barrier lies between them.
   const serial = <T>(
     name: string,
     exclusive: boolean,
@@ -349,10 +344,6 @@ export function createDestructiveJournalStore(
     }
     return next;
   };
-  // Serialized inspection queue: at most one directory scan runs at a time
-  // (preventing concurrent-caller scan amplification), waiting for any active
-  // exclusive barrier and prior per-entry writes while blocking later writes
-  // and exclusive moves. Aborting while queued exits immediately.
   const sharedRead = <T>(
     work: () => Promise<T>,
     signal?: AbortSignal,
@@ -378,9 +369,6 @@ export function createDestructiveJournalStore(
       if (signal?.aborted) throw abortError(signal);
       return work();
     });
-    // The queue slot settles only after both this scan and every scan admitted
-    // before it: a caller that aborts while queued gets its error at once, but
-    // its slot still waits for the active scan, so a later scan never overlaps it.
     const tail = Promise.all([ready, next.catch(() => undefined)]).then(
       () => undefined,
     );
@@ -392,17 +380,16 @@ export function createDestructiveJournalStore(
     return next;
   };
   const ensure = async (path: string): Promise<void> => {
-    const created = await mkdir(path, { recursive: true, mode: 0o700 });
-    // Flushed every time it is prepared: an earlier attempt may have created
-    // the directories and then failed to flush them.
+    const created = createdFolderAsRequested(
+      path,
+      await mkdir(path, { recursive: true, mode: 0o700 }),
+    );
     const top = dirname(created ?? path);
     for (let current = path; ; current = dirname(current)) {
       await flush(current);
       if (current === top) break;
     }
   };
-  // One creation for every entry: no write is acknowledged before both
-  // directories and their parents are durable.
   let prepared: Promise<void> | undefined;
   const prepare = (): Promise<void> =>
     (prepared ??= (async () => {
@@ -412,7 +399,6 @@ export function createDestructiveJournalStore(
       prepared = undefined;
       throw error;
     }));
-  /** Places synced bytes at `target` by rename from the backup directory. */
   const place = async (
     target: string,
     bytes: Buffer | string,
@@ -440,7 +426,6 @@ export function createDestructiveJournalStore(
     const path = join(directory, name);
     try {
       const stat = await lstat(path);
-      // A link or second name belongs to a quarantine move; never write over it.
       if (!stat.isFile() || stat.nlink !== 1)
         throw new DestructiveJournalRefusedError(
           'journal-conflict',
@@ -451,6 +436,24 @@ export function createDestructiveJournalStore(
       throw error;
     }
     return readOrNull(path);
+  };
+  const replaceEntry = async (
+    name: string,
+    current: Buffer | null,
+    bytes: Buffer | string | null,
+  ): Promise<void> => {
+    if (current === null) await dropBackup(name);
+    else if (isJournal(current)) {
+      await place(join(backups, name), current);
+      await flush(backups);
+    }
+    await crash('backup-written');
+    if (bytes !== null) await place(join(directory, name), bytes);
+    else await rm(join(directory, name), { force: true });
+    await crash('renamed');
+    await flush(directory);
+    await crash('flushed');
+    if (bytes === null) await dropBackup(name);
   };
   const remember = (
     writeId: string,
@@ -487,8 +490,6 @@ export function createDestructiveJournalStore(
         return { status: 'directory-unreadable' };
       }
       if (!scan.entries.length) return { status: 'clear' };
-      // Outside the journal access: names come from the workspace index alone,
-      // restricted to the <= 100 unreadable slots actually found.
       const targetNames = new Set(scan.entries.map((entry) => entry.name));
       const slots = await readListedJournalSlots(
         options.dataRoot,
@@ -546,8 +547,6 @@ export function createDestructiveJournalStore(
               'journal-invalid',
               'Quarantine requires a reviewed identity.',
             );
-          // A lost owner connection can outlive the caller's timeout. Wait
-          // behind the original move, or retire its id if it never arrived.
           const unconfirmed: WriteResult = {
             digest: null,
             refusal: {
@@ -555,6 +554,12 @@ export function createDestructiveJournalStore(
               message: 'Review the record again before you continue.',
             },
           };
+          const held = options.heldBy?.(name, []);
+          if (held)
+            return {
+              digest: null,
+              refusal: { reason: 'changed', message: held },
+            };
           const result = retired.has(request.writeId)
             ? unconfirmed
             : await quarantineJournalEntry(options, name, change.identity);
@@ -569,11 +574,14 @@ export function createDestructiveJournalStore(
         }
         await prepare();
         const current = await readEntry(name);
+        const held = options.heldBy?.(
+          name,
+          journalRecords(current, change.kind === 'put' ? change.bytes : null),
+        );
+        if (held)
+          throw new DestructiveJournalRefusedError('journal-held', held);
         const digest = destructiveJournalDigest(current);
-        // Already applied: a retry whose reply was lost, even across restarts.
-        // The first attempt may have stopped before its flush, so finish it.
         if (digest === target) {
-          // The live change is durable before its backup goes.
           await flush(directory);
           if (change.kind === 'remove') await dropBackup(name);
           return remember(request.writeId, key, { digest: target });
@@ -583,28 +591,38 @@ export function createDestructiveJournalStore(
             'journal-conflict',
             'The journal entry changed since the writer read it.',
           );
-        // The backup always follows the live entry's own lineage.
-        if (current === null) await dropBackup(name);
-        else if (isJournal(current)) {
-          await place(join(backups, name), current);
-          await flush(backups);
-        }
-        await crash('backup-written');
-        if (change.kind === 'put')
-          await place(join(directory, name), change.bytes);
-        else await rm(join(directory, name), { force: true });
-        await crash('renamed');
-        await flush(directory);
-        await crash('flushed');
-        if (change.kind === 'remove') await dropBackup(name);
+        await replaceEntry(
+          name,
+          current,
+          change.kind === 'put' ? change.bytes : null,
+        );
         return remember(request.writeId, key, { digest: target });
       });
     },
 
+    async runAsOwner(work) {
+      return serial('*', true, async () => {
+        await prepare();
+        return work({
+          read: readEntry,
+          replace: async (name, bytes) => {
+            if (
+              !LIFECYCLE_JOURNAL_ENTRY_NAME_PATTERN.test(name) ||
+              (bytes !== null &&
+                (Buffer.byteLength(bytes) > DESTRUCTIVE_JOURNAL_MAX_BYTES ||
+                  !isJournal(bytes)))
+            )
+              throw new DestructiveJournalRefusedError(
+                'journal-invalid',
+                'The journal record is not a valid version 1 record.',
+              );
+            await replaceEntry(name, await readEntry(name), bytes);
+          },
+        });
+      });
+    },
+
     async recover() {
-      // Run recovery under the exclusive barrier without re-entering `serial`,
-      // so first-write recovery waits for any admitted inspection and blocks
-      // later reads/writes until restoration settles.
       return serial('*', true, async () => {
         const restored: string[] = [];
         const unrestored: string[] = [];
@@ -623,15 +641,12 @@ export function createDestructiveJournalStore(
           },
         );
         const live = new Set(await list(directory));
-        // A remove's unlink is durable before its orphaned backup goes.
         if (present) await flush(directory);
         for (const name of await list(backups))
           if (TEMPORARY_NAME.test(name))
             await rm(join(backups, name), { force: true }).catch(
               () => undefined,
             );
-          // A remove that stopped before dropping its backup left it alone; with
-          // no journal directory at all, backups are kept as evidence.
           else if (
             present &&
             LIFECYCLE_JOURNAL_ENTRY_NAME_PATTERN.test(name) &&
@@ -680,8 +695,6 @@ export function createDestructiveJournalStore(
           const liveRead = await readBoundedRecoveryFile(join(directory, name));
           if (liveRead.status === 'missing') continue;
           if (liveRead.status === 'ok' && isJournal(liveRead.raw)) continue;
-          // Non-regular/multi-link/oversized live entries stay untouched for
-          // manual review rather than being overwritten by a backup.
           if (liveRead.status !== 'ok') {
             unrestored.push(name);
             continue;
@@ -691,7 +704,6 @@ export function createDestructiveJournalStore(
             unrestored.push(name);
             continue;
           }
-          // One entry that cannot be restored never blocks the others.
           try {
             await place(join(directory, name), backupRead.raw);
             await flush(directory);

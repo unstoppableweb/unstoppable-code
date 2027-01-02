@@ -1,3 +1,4 @@
+import type { CopilotVaultRefusalCode } from './lib/copilot-vault-refusals';
 import type { StandardThinkingLevel } from '@canopy/protocol/thinking';
 import type { BotGlyph } from '@canopy/protocol/bot-glyph';
 import type {
@@ -7,6 +8,12 @@ import type {
   CoworkWorkspaceSettings,
 } from '@canopy/core-runtime/node/workspace/workspace-config-types';
 import type { CloudCopyAudience } from '@canopy/core-runtime/node/catalog/skill-store/types';
+import type {
+  ArchivedContainerDiskUsage,
+  ArchivedGitChangesSummary,
+  ArchivedGitState,
+  ArchivedPullRequestCapture,
+} from '@canopy/core-runtime/node/archive/io/archived-git-state';
 import type {
   MessagingChannelId,
   MessagingChannelListeningPreferences,
@@ -39,7 +46,11 @@ import type {
   VoiceHomeSendOutcome,
   VoiceLocalStartResult,
 } from './voice-call/local-call';
-import type { VoiceChatTarget } from '@canopy/protocol/canopy-core';
+import type {
+  CoreHookSourceOrigin,
+  VoiceChatTarget,
+  WorkerGitRemoteEndpoint,
+} from '@canopy/protocol/canopy-core';
 import type {
   VoiceMediaCommand,
   VoiceMediaEvent,
@@ -52,13 +63,20 @@ import {
   PIPELINE_EDITOR_PROJECT_ID,
   PIPELINE_EDITOR_WORKTREE_ID,
 } from '@canopy/protocol/chat-targets';
-import type { ProjectDeletionPendingRecovery } from '@canopy/protocol/remote-control/shell/project-deletion-discard';
+import type {
+  ConfirmedRepositories,
+  ProjectDeletionPendingRecovery,
+} from '@canopy/protocol/remote-control/shell/project-deletion-discard';
 import type { AntigravityModelEntry } from '@canopy/execution-engine/lib/antigravity-models';
 import type {
   MemberSuggestedBotsView,
   OrganizationLayerView,
 } from './lib/organization-capabilities';
 import type { CustomSkillActionFile } from './lib/custom-skill-action-files';
+import type {
+  ChatLinkDefaultAppRequest,
+  ChatLinkDefaultAppResult,
+} from './lib/default-app-links';
 import type { ProjectsLoadResult } from './workspace-read-revisions';
 import type { AssistantMode } from '@canopy/execution-engine/types/assistant-mode';
 import type { WorkspaceType } from '@canopy/execution-engine/types/workspace-type';
@@ -101,6 +119,7 @@ import type {
   FeedbackReportResult,
   FeedbackDiagnosticsSnapshot,
   FeedbackDiagnosticsEntryContent,
+  FeedbackCrashReportAvailability,
 } from '@canopy/protocol/feedback-report';
 import {
   CLAUDE_MODELS,
@@ -318,12 +337,6 @@ export type {
 } from '@canopy/execution-engine/types/claude-mod-admission';
 import type { WorktreeRecoveryRequest } from '@canopy/protocol/remote-control/shell/worktree-recovery';
 import type {
-  SharedMultiRepoCreateCommand,
-  PrepareSharedMultiRepoParams,
-  PreparedSharedMultiRepo,
-  SharedMultiRepoCreationStatus,
-} from '@canopy/protocol/org-projects';
-import type {
   AutoResumeMetadata,
   ProjectDeletionDiscardDescription,
   WorktreeArchiveTypedRefusal,
@@ -340,7 +353,6 @@ import type {
   OrchestratorInstructionsDraft,
   RemoteControlAppAdvisorSettings,
   RemoteControlAppAdvisorSettingsSavePayload,
-  RemoteControlEntityEnvelope,
 } from '@canopy/protocol/remote-control/shell';
 import type { ScriptPreferencesAction } from '@canopy/agent-actions/families/settings/script-preferences';
 import type {
@@ -353,12 +365,16 @@ import type { ProjectReadAction } from './lib/project-reads';
 import type { ProjectDiscoveryAction } from './lib/project-discovery';
 import type {
   BotAction,
+  BotDecisionAction,
   BotMonitorAction,
   BotsProposeAction,
 } from './lib/bot-discovery';
 import type { InstallSharedAutomationBindings } from './lib/automation-install';
 import type { BotProposalsApi, BotsApi } from './lib/bot-proposals';
 import type { BotApprovalsApi } from './lib/bot-approvals';
+import type { BotWorkApi, BotWorkPanelOpenRequest } from './lib/bot-work';
+import type { BotDecisionsApi } from './lib/bot-decision-inbox';
+import type { BotSignInsApi } from './lib/bot-sign-ins';
 import type {
   ChatCreationAction,
   ChatSendAction,
@@ -374,11 +390,6 @@ export type {
   AuthenticatedCloudPageResult,
 } from './lib/authenticated-cloud-page-request';
 import type { AgentSentInfo } from '@canopy/protocol/remote-control/shell/external-agent-sender';
-import type {
-  LifecycleJournalInspection,
-  LifecycleJournalQuarantineRequest,
-  LifecycleJournalQuarantineResult,
-} from '@canopy/protocol/remote-control/shell/lifecycle-journal';
 import type { UnifiedEntryRef } from '@canopy/protocol/unified-entry';
 import type {
   PlanDetectionRule,
@@ -386,26 +397,7 @@ import type {
 } from '@canopy/protocol/plan-detection';
 import type { EditorSetupAction } from '@canopy/agent-actions/families/editor-setup/actions';
 import type { CloudChatAction } from '@canopy/agent-actions/families/cloud-chats/actions';
-import type {
-  RepoRulesScanRequest,
-  RepoRulesScanResponse,
-  RepoRulesApplyRequest,
-  RepoRulesApplyResponse,
-  RepoRulesCheckResponse,
-  RepoRulesStatus,
-  RepoRulesPreviewRequest,
-  RepoRulesPreviewResponse,
-  EditorSetupPresence,
-} from '@canopy/protocol/repo-rules';
 import type { ReleaseNotesEntry } from '@canopy/protocol/release-notes';
-import type {
-  SuggestionsState,
-  SuggestionsUpdate,
-} from '@canopy/protocol/suggestions';
-import type {
-  OnboardingTipsState,
-  OnboardingTipsUpdate,
-} from '@canopy/protocol/onboarding-tips';
 import type {
   ClaudeModsGetArgs,
   ClaudeModsState,
@@ -425,18 +417,7 @@ import type { BackgroundServiceApi } from './lib/background-service-status';
 import type { LabsExperimentChoiceRequest } from '@canopy/protocol/experiments';
 export type { LabsExperimentsSnapshot } from './lib/labs-experiments';
 export type { LabsExperimentChoiceRequest } from '@canopy/protocol/experiments';
-import type {
-  CodeGraphSnapshotState,
-  CodeGraphBuildState,
-  CodeGraphReadFailure,
-} from './types/code-graph-tools';
-export type {
-  CodeGraphSnapshotState,
-  CodeGraphBuildState,
-  CodeGraphReadFailure,
-} from './types/code-graph-tools';
 import type { WorktreeReplicaState } from './worktree-replica';
-import type { AppAdvisorCodeGraphAction } from './types/app-advisor-code-graph';
 import type { DataSharingOptInFeature } from '@canopy/protocol/canopy-server';
 import type { StarSourceRepositoryResult } from '@canopy/protocol/onboarding';
 import type {
@@ -465,6 +446,73 @@ import type { OpenCodeConnectionApi } from './types/opencode-connection';
 import type { AntigravityRuntimeApi } from './types/antigravity-runtime';
 import type { AccountProxyApi } from './types/account-proxy';
 export type * from './types/account-proxy';
+import type {
+  FileAnnotationsApi,
+  FileContentRequest,
+  FileContentResponse,
+  FileDocumentBytesRequest,
+  FileDocumentBytesResponse,
+  FileIndexEntry,
+  FileIndexRequest,
+  FilePreviewRequest,
+  FilePreviewResponse,
+  FileReferenceResolveRequest,
+  FileReferenceResolveResponse,
+  FileTreeChangeEvent,
+  FileTreeDirectoryRequest,
+  FileTreeDirectoryResponse,
+  FileTreeItemReference,
+  FileTreeMutationRequest,
+  FileTreeMutationResponse,
+  FileTreeRootsRequest,
+} from './types/files';
+export type * from './types/files';
+import type {
+  BranchEntry,
+  DiffStats,
+  DiffStatsBatchRequest,
+  DiffStatsRequest,
+  GitExecutableInstallProgress,
+  GitExecutableStatus,
+  MergeWorkspaceScriptsRequest,
+} from './types/git';
+export type * from './types/git';
+import type {
+  WorkspaceApplySourceChangesResponse,
+  WorkspaceApplySourceChangesTarget,
+  WorkspaceApplySourceRepoScriptChange,
+  WorkspaceAttachOriginRequest,
+  WorkspaceClaudeMdRequest,
+  WorkspaceContextSnapshot,
+  WorkspaceDriftSummary,
+  WorkspaceImportFromRepoRequest,
+  WorkspaceInitGitRequest,
+  WorkspaceReadinessIssue,
+  WorkspaceReadinessIssueCode,
+  WorkspaceReferenceRepoStatus,
+  WorkspaceReferenceRepoStatusEvent,
+  WorkspaceRepairWorktreeRequest,
+  WorkspaceRepairWorktreeResponse,
+  WorkspaceRequestReferenceRepoRefreshRequest,
+  WorkspaceSettingsDataRequest,
+  WorkspaceSourceChangesAppliedEvent,
+  WorkspaceSourceWarning,
+  WorkspaceWorktreeRepairIssue,
+  WorktreeBranchChangedEvent,
+  WorktreeChatBadgesSummary,
+  WorktreeCompatibilitySymlink,
+  WorktreeCreationIdentity,
+  WorktreeDiscoveryEvent,
+  WorktreeDiscoveryRequest,
+  WorktreeGitFailedEvent,
+  WorktreeHealthCheckRequest,
+  WorktreeHealthIssue,
+  WorktreeLabelSource,
+  WorktreeNeedsRepairEvent,
+  WorktreeRepoEntryData,
+  WorktreesFileChangedEvent,
+} from './types/workspaces';
+export type * from './types/workspaces';
 export type * from '@canopy/execution-engine/types/secure-storage';
 import type {
   CredentialReadFailure,
@@ -480,42 +528,48 @@ export type {
   AntigravityRuntimeApi,
   AntigravityRuntimeStatus,
 } from './types/antigravity-runtime';
-import type { ShareTarget } from './lib/skill-share-nudge';
+import type { ShareTarget } from './lib/share-target';
 import type {
   SharingArtifactAgentTarget,
   SharingArtifactResolvedTarget,
   SharingBotShareTarget,
 } from './lib/sharing-action-schema';
 import type {
+  AnySharedArtifact,
+  AnySharedArtifactGetResult,
+  AnySharedArtifactListResult,
   CanopyErrorKind,
+  LiveArtifact,
   SHARED_ARTIFACT_ERROR_CODES,
   SharedArtifact,
   SharedArtifactAudienceInput,
   SharedArtifactGetResult,
   SharedArtifactListParams,
   SharedArtifactListResult,
+  SharedArtifactPeople,
+  SharedArtifactPeopleAddResult,
+  SharedArtifactPeopleRemoveResult,
   SharedArtifactTakedownParams,
 } from '@canopy/protocol/canopy-core';
 import type {
+  LiveArtifactOfflineReason,
+  LiveArtifactSource,
+  LiveArtifactWorkspace,
   SharedArtifactPosterMediaType,
   SharedArtifactSiteRefusalReason,
   SharedArtifactSource,
   SharedArtifactSourceLookup,
 } from '@canopy/protocol/shared-artifacts';
-export type {
-  ShareTarget,
-  ShareRequestSource,
-  SkillShareNudgeAPI,
-  SkillShareNudgeOrigin,
-  PendingSkillShareNudge,
-  ResolveSkillShareNudgeRequest,
-  SkillShareNudgeResolution,
-} from './lib/skill-share-nudge';
+export type { ShareTarget, ShareRequestSource } from './lib/share-target';
 import type { CopilotConnectionApi } from './types/copilot-connection';
 export type {
   CopilotAccount,
   CopilotConnectionApi,
   CopilotConnectionStatus,
+  CopilotServiceRepair,
+  CopilotServiceRepairCheck,
+  CopilotServiceRepairFailure,
+  CopilotServiceRepairOutcome,
 } from './types/copilot-connection';
 import type {
   ProviderCarryoverProvider,
@@ -548,6 +602,11 @@ import type {
   CreateMemoryReportResult,
   MemoryDiagnosticsStatus,
 } from './types/memory-diagnostics';
+import type {
+  CrashReportChoice,
+  CrashReportDecideResult,
+  PendingCrashReports,
+} from './types/crash-reports';
 import {
   DEFAULT_CODEX_SPEED,
   codexSpeedFastMode,
@@ -584,7 +643,10 @@ import type {
   SettingsRoute,
   SettingsSubscriptionScope,
 } from '@canopy/protocol/settings';
-import type { LedgerEntriesSearchResult } from '@canopy/protocol/canopy-core';
+import type {
+  IssueTrackerConnection,
+  LedgerEntriesSearchResult,
+} from '@canopy/protocol/canopy-core';
 import type {
   CostChatRequest,
   CostChatView,
@@ -620,23 +682,25 @@ export type { ConfiguredPromptReference } from '@canopy/protocol/configured-prom
 export type { ChatTurnPhase } from '@canopy/protocol/remote-control/shell';
 export type { SendWhileRunning } from '@canopy/protocol/remote-control/shell';
 export type {
+  QueuedMessageQueueStall,
   QueuedMessageSteerRefusal,
   QueuedMessageWaitingReason,
 } from '@canopy/protocol/remote-control/shell';
 export type { QueuedMessageRetryBlockedReason } from '@canopy/protocol/remote-control/shell';
 export type { SettingsHeldChange } from '@canopy/protocol/remote-control/shell';
 import type { OrgProjectSetupProgress } from '@canopy/protocol/org-projects';
+import type { LinearTeamKeysResult } from '@canopy/protocol/reference-previews';
 import type {
-  GitHubOriginRepository,
-  GitHubPreviewResult,
-  GitHubPreviewScope,
-  GitHubPreviewTarget,
-  GitHubReferenceOrigin,
-  LinearIssuePreviewRequest,
-  LinearIssuePreviewResult,
-  LinearPreviewScope,
-  LinearTeamKeysResult,
-} from '@canopy/protocol/reference-previews';
+  CoreIntegrationIssueTrackerConnectionConnectParams,
+  CoreIntegrationIssueTrackerConnectionConnectResult,
+  CoreIntegrationIssueTrackerConnectionDisconnectParams,
+  CoreIntegrationIssueTrackerConnectionDisconnectResult,
+  CoreIntegrationIssueTrackerConnectionsListResult,
+} from '@canopy/protocol/canopy-core';
+import type {
+  IssueTrackerSearchRequest,
+  IssueTrackerSearchResponse,
+} from '@canopy/protocol/issue-trackers';
 import type {
   SpaceNotificationLevel,
   SpaceNotificationTransition,
@@ -665,6 +729,7 @@ import type {
   LocalMemorySnapshotSummary,
 } from './types/local-memory';
 import type {
+  MemorySyncAccountRequest,
   MemorySyncConflict,
   MemorySyncConflictAction,
   MemorySyncControlResult,
@@ -686,11 +751,6 @@ import type {
 } from '@canopy/protocol/billing';
 import type { ModelLibraryAccess } from '@canopy/protocol/models';
 import type { DigestPreferences } from '@canopy/protocol/digests';
-import type {
-  ArtifactShareEmailPreference,
-  ArtifactShareEmailPreferenceState,
-  InstallUpdateEmailPreference,
-} from '@canopy/protocol/account-notifications';
 import type { AuthDependencyFailure } from '@canopy/protocol/auth-recovery';
 import type {
   DeepLinkResolveShareResponse,
@@ -903,10 +963,6 @@ import {
   isChatAttachmentPromptKind,
   isVisiblePersistedChatMessage,
 } from '@canopy/agent-transcript';
-// Transcript/chat wire types are owned by the browser-safe
-// `@canopy/agent-transcript` package (single source of truth shared with the
-// hosted web run viewer, CAN-396); re-exported here so existing
-// `@canopy/desktop-shared/types` importers are unchanged.
 import type {
   AgentProviderType,
   AgentUsage,
@@ -966,8 +1022,6 @@ import {
   normalizePersistedThinkingLevel,
   normalizeThinkingForUi,
 } from '@canopy/execution-engine/thinking';
-// Runtime import of the Agent model prefix is safe: `types/agent-models`
-// imports from this barrel type-only, so there is no runtime cycle.
 import {
   formatAgentRouteModelId,
   parseAgentRouteModelId,
@@ -985,11 +1039,7 @@ import type {
   PlanCommentThread,
   PlanCommentThreadStatus,
 } from './types/plan-diagrams';
-import type {
-  CodeReviewApi,
-  ReviewAnnotation,
-  ReviewCommentThread,
-} from './types/code-review';
+import type { CodeReviewApi } from './types/code-review';
 import type {
   DeferredToolsReloadCancelRequest,
   DeferredToolsReloadAck,
@@ -1007,6 +1057,7 @@ import type {
   Pipeline,
   PipelineInfo,
   PipelinePromotedReconciliation,
+  PipelineSaveInput,
   SharedPipelineDetail,
   PipelineAgentAuthor,
   PipelineAssetInstallMode,
@@ -1018,8 +1069,8 @@ import type {
   StepLogLocator,
 } from '@canopy/execution-engine/types/pipeline';
 import type {
-  AgentArtifactNavigationRequest,
   AgentArtifactNavigationResponse,
+  AppNavigationRequest,
 } from './types/agent-artifacts';
 
 export type {
@@ -1027,6 +1078,7 @@ export type {
   AgentArtifactCarryReceiptV1,
   AgentArtifactNavigationRequest,
   AgentArtifactNavigationResponse,
+  AppNavigationRequest,
   AgentArtifactReceiptV1,
   AgentArtifactSuccessResponse,
   AgentArtifactSuccessResult,
@@ -1186,6 +1238,14 @@ export type {
 } from './types/memory-diagnostics';
 
 export type {
+  CrashReportChoice,
+  CrashReportDecideFailureReason,
+  CrashReportDecideResult,
+  PendingCrashReport,
+  PendingCrashReports,
+} from './types/crash-reports';
+
+export type {
   McpHttpAuthHandler,
   McpHttpAuthPreference,
   McpHttpAuthTarget,
@@ -1282,7 +1342,6 @@ export {
   DEFAULT_MCP_PROXY_PORT,
   DEFAULT_MODEL,
   DEFAULT_OLLAMA_SERVER_PORT,
-  DEFAULT_PIPELINE_ADVISOR_MODEL,
   DEFAULT_PR_GENERATION_MODEL,
   DEFAULT_SUMMARY_FALLBACK_MODEL,
   DEFAULT_SUMMARY_MODEL,
@@ -1317,8 +1376,6 @@ export type {
   BrowserSearchEngine,
   ChatBillingFramework,
   ChatEnrichmentMode,
-  CodeGraphPreferenceMode,
-  CodeGraphPreferences,
   ColorMode,
   DataSharingOptInHistoryEntry,
   FileLabelBucket,
@@ -1371,7 +1428,6 @@ export type {
   OrgRepositoryOwnerLookup,
 } from '@canopy/protocol/org-projects';
 
-/** Why the main process broadcast a new workspace context state. */
 export const WORKSPACE_CONTEXT_CHANGE_REASONS = [
   'switch',
   'account-change',
@@ -1390,22 +1446,24 @@ export function isWorkspaceContextChangeReason(
   );
 }
 
-/**
- * `workspace-context:changed` payload: the full state plus the reason, so the
- * renderer can distinguish a deliberate switch (which starts a new Active-from
- * epoch) from a fallback it should explain (`departed`) or a silent membership
- * refresh (`organizations`).
- */
-export interface WorkspaceContextSnapshot extends WorkspaceContextState {
-  /** Main-owned account generation; older desktop hosts omit it. */
-  accountEpoch?: number;
-}
-
 export function isWorkspaceContextSnapshot(
   value: unknown,
 ): value is WorkspaceContextSnapshot {
   return (
     isProtocolWorkspaceContextState(value) &&
+    (!('messageOwner' in value) ||
+      value.messageOwner === undefined ||
+      typeof value.messageOwner === 'string') &&
+    (!('messageOwnerEnrichedFrom' in value) ||
+      typeof value.messageOwnerEnrichedFrom === 'string') &&
+    (!('identityGeneration' in value) ||
+      (typeof value.identityGeneration === 'number' &&
+        Number.isSafeInteger(value.identityGeneration) &&
+        value.identityGeneration >= 0)) &&
+    (!('guestGeneration' in value) ||
+      (typeof value.guestGeneration === 'number' &&
+        Number.isSafeInteger(value.guestGeneration) &&
+        value.guestGeneration >= 0)) &&
     (!('accountEpoch' in value) ||
       (typeof value.accountEpoch === 'number' &&
         Number.isInteger(value.accountEpoch) &&
@@ -1419,56 +1477,39 @@ export interface WorkspaceContextBroadcast extends WorkspaceContextSnapshot {
 
 export interface SetWorkspaceContextRequest {
   context: WorkspaceContext;
-  /**
-   * The revision the caller last observed. When supplied and stale, main
-   * rejects the switch instead of letting a second window silently win.
-   */
   expectedRevision?: number;
 }
 
-/** Transcript reference previews read through main's provider connections. */
-export interface ReferencePreviewApi {
-  linearScope(): Promise<LinearPreviewScope>;
-  linearTeams(): Promise<LinearTeamKeysResult>;
-  linearIssue(
-    request: LinearIssuePreviewRequest,
-  ): Promise<LinearIssuePreviewResult>;
-  githubScope(): Promise<GitHubPreviewScope>;
-  githubOrigin(origin: GitHubReferenceOrigin): Promise<GitHubOriginRepository>;
-  github(target: GitHubPreviewTarget): Promise<GitHubPreviewResult>;
+export interface IssueTrackerConnectionsApi {
+  list(
+    providerId: string,
+  ): Promise<CoreIntegrationIssueTrackerConnectionsListResult>;
+  connect(
+    request: CoreIntegrationIssueTrackerConnectionConnectParams,
+  ): Promise<CoreIntegrationIssueTrackerConnectionConnectResult>;
+  disconnect(
+    request: CoreIntegrationIssueTrackerConnectionDisconnectParams,
+  ): Promise<CoreIntegrationIssueTrackerConnectionDisconnectResult>;
 }
 
-/** Preload surface for the Personal/organization context (CAN-2952). */
+export interface ReferencePreviewApi {
+  linearTeams(): Promise<LinearTeamKeysResult>;
+}
+
 export interface WorkspaceContextApi {
   get(): Promise<WorkspaceContextSnapshot>;
   set(request: SetWorkspaceContextRequest): Promise<WorkspaceContextSnapshot>;
   onChanged(callback: (state: WorkspaceContextBroadcast) => void): () => void;
 }
 
-/**
- * Why a cached catalog may be stale (CAN-2955). `unavailable` means the
- * server does not advertise `org-projects-v1` (or nothing is signed in);
- * `offline` means the last refresh failed to reach the server;
- * `access-changed` means the server refused the context (membership lost).
- */
 export type OrgProjectCatalogError =
   | 'unavailable'
   | 'offline'
   | 'access-changed';
 
-/** The desktop's cached catalog for one context: the shared snapshot plus freshness. */
 export interface DesktopOrgProjectCatalogSnapshot extends OrgProjectCatalogSnapshot {
-  /** True when the projects come from the cache and the last refresh failed. */
   stale: boolean;
   error: OrgProjectCatalogError | null;
-  /**
-   * Set by a refresh that also asked the server to re-read the organization's
-   * repositories from GitHub (CAN-3489). `failed` means that re-read failed or
-   * ran past its time box: the catalog itself is current, but may miss new
-   * repositories. `not-connected` means the server confirmed no active GitHub
-   * connection. Transient and never persisted; absence does not prove a
-   * connection exists (older servers and unsupported capabilities omit it).
-   */
   repositoriesRefresh?: 'failed' | 'not-connected';
 }
 
@@ -1479,10 +1520,6 @@ export interface OrgProjectsListRequest {
 export interface OrgProjectsRefreshRequest {
   context: WorkspaceContext;
   force?: boolean;
-  /**
-   * First ask the server to re-read the organization's repositories from
-   * GitHub, then fetch unconditionally (CAN-3489). Ignored for Personal.
-   */
   repositories?: boolean;
 }
 
@@ -1492,7 +1529,6 @@ export interface OrgProjectsSetPreferenceRequest {
   preference: OrgProjectPreference;
 }
 
-/** Device-private only: excluded from cloud, Portal and telemetry contracts. */
 export interface OrgProjectRelationship {
   projectId: string;
   personalWorkspaceId: string;
@@ -1510,10 +1546,6 @@ export interface OrgProjectLinksDecideRequest extends OrgProjectRelationship {
   decision: 'dismiss' | 'view';
 }
 
-/**
- * Preload surface for reading a work scope's Agent Ledger (the Ledger panel).
- * Every read resolves: failures arrive as `LedgerViewResult` errors.
- */
 export interface LedgerApi {
   searchEntries(
     request: LedgerViewSearchRequest,
@@ -1521,41 +1553,29 @@ export interface LedgerApi {
   getEntry(
     request: LedgerViewEntryRequest,
   ): Promise<LedgerViewResult<LedgerViewEntry>>;
-  /** Adds an entry as the person using the panel. */
   addEntry(
     request: LedgerViewAddRequest,
   ): Promise<LedgerViewResult<LedgerViewReceipt>>;
-  /** Changes an entry's status or owner as the person using the panel. */
   updateEntry(
     request: LedgerViewUpdateRequest,
   ): Promise<LedgerViewResult<LedgerViewReceipt>>;
-  /** One page of the owners the person may assign. */
   listOwners(
     request: LedgerViewOwnersRequest,
   ): Promise<LedgerViewResult<LedgerViewOwnerPage>>;
-  /** Committed changes, coalesced by main. */
   onEntriesChanged(
     callback: (event: LedgerViewChangedEvent) => void,
   ): () => void;
-  /** One page of the global Feed. */
   searchFeed(
     request: LedgerFeedRequest,
   ): Promise<LedgerViewResult<LedgerFeedPage>>;
-  /** A Feed row of another device or a teammate, read only. */
   getFeedEntry(
     request: LedgerFeedEntryRequest,
   ): Promise<LedgerViewResult<LedgerViewEntry>>;
-  /** This device's operations and top-level tasks, with their rollups. */
   listFeedWork(
     request: LedgerFeedWorkRequest,
   ): Promise<LedgerViewResult<LedgerFeedWorkPage>>;
 }
 
-/**
- * Preload surface for reading a work scope's observed cost (the Cost panel,
- * the Session breakdown, a pipeline run's cost and the usage popover). Every
- * read resolves: failures arrive as `CostViewResult` errors.
- */
 export interface CostApi {
   getScope(request: CostScopeRequest): Promise<CostViewResult<CostScopeView>>;
   getChat(request: CostChatRequest): Promise<CostViewResult<CostChatView>>;
@@ -1565,49 +1585,23 @@ export interface CostApi {
   refresh(
     request: CostRefreshRequest,
   ): Promise<CostViewResult<CostRefreshReceipt>>;
-  /**
-   * Marks a scope as on screen in this window until the returned function is
-   * called, so main refreshes it shortly after work in it finishes.
-   */
   watchScope(scope: CostScopeRef): () => void;
-  /** Stored figures changed. Carries scope refs and a revision only. */
   onUpdated(callback: (event: CostUpdatedEvent) => void): () => void;
 }
 
-/**
- * Bind an existing Personal checkout to the organization project for the same
- * repository (CAN-3415). Nothing on disk moves; only ownership changes.
- */
 export interface OrgProjectConvertWorkspaceRequest {
   workspaceId: string;
   organizationId: string;
   projectId: string;
 }
-/**
- * Convert a Personal multi-repo project, including temporary combinations,
- * in place (CAN-3532). The definition contains only repositories held by usable
- * organization projects, in local order. At least one held repository is
- * required except for member-created empty projects. Retries reuse the member's
- * private definition. Automatic selection checks all member organizations;
- * Add project and newly gained settings repositories remain strict.
- */
 export interface OrgProjectConvertMultiRepoWorkspaceRequest {
   workspaceId: string;
   organizationId: string;
 }
-/**
- * Convert a Personal Cowork project in place to a new private Cowork project
- * of the organization. Default Chats spaces never convert.
- */
 export interface OrgProjectConvertCoworkWorkspaceRequest {
   workspaceId: string;
   organizationId: string;
 }
-/**
- * Move a Personal project, with every worktree in it, to one of the member's
- * organizations. The member picks the organization explicitly; the selected
- * workspace context does not change.
- */
 export interface OrgProjectMoveRequest {
   workspaceId: string;
   organizationId: string;
@@ -1617,70 +1611,37 @@ export type OrgProjectMoveResult =
       ok: true;
       workspaceId: string;
       organizationId: string;
-      /** The organization project the workspace is now bound to. */
       projectId: string;
     }
   | {
       ok: false;
       code: OrgProjectMoveErrorCode;
-      /** The organization project created before the move failed, when one was. */
       organizationProjectId?: string;
     };
-/** Return a converted workspace to its recorded Personal owner (CAN-3415). */
 export interface OrgProjectMoveBackToPersonalRequest {
   workspaceId: string;
 }
-/**
- * Why a conversion was refused. Every refusal leaves the workspace exactly as
- * it was: a conversion either completes or is rolled back to Personal.
- */
 export type OrgProjectConversionErrorCode =
-  /** The organization-projects flag or the `org-projects-v1` capability is off, or no account is signed in. */
   | 'disabled'
   | 'workspace-not-found'
   | 'workspace-unreadable'
-  /**
-   * A default Chats space, a multi-repo workspace with no repositories, or a
-   * workspace of another conversion's type (single-repo, multi-repo, and
-   * Cowork projects convert through their own operations).
-   */
   | 'unsupported-workspace'
-  /** The workspace already has an organization owner. */
   | 'not-personal'
-  /** Not in the organization catalog, not active, not usable by this member, or not a local code project. */
   | 'project-unavailable'
-  /** Another workspace on this device is already bound to the project. */
   | 'project-already-bound'
-  /**
-   * The checkout's repository is not the organization project's repository,
-   * or a multi-repo project has a repository no project of the organization
-   * holds (CAN-3532).
-   */
   | 'repository-mismatch'
-  /** The member reached the cap on private organization projects (CAN-3532). */
   | 'member-project-limit'
-  /** The checkout's Git remote could not be read. */
   | 'repository-unavailable'
-  /** A setup, conversion, or move back of this project or workspace is running. */
   | 'busy'
   | 'offline'
-  /** The organization refused or lost the claim; the workspace stayed Personal. */
   | 'conversion-failed'
-  /**
-   * Automatic conversion only (CAN-3416): the workspace already carries an
-   * `ownershipTransfer`, so it was converted once and moved back to Personal.
-   * Automatic conversion never converts it again; an explicit one may.
-   */
   | 'previously-converted';
 export type OrgProjectMoveBackErrorCode =
   | 'workspace-not-found'
   | 'workspace-unreadable'
-  /** The workspace has no conversion to undo. */
   | 'not-converted'
   | 'busy'
-  /** The organization instance could not be released; nothing changed. */
   | 'release-failed'
-  /** The moved activity could not be returned to Personal (CAN-3418); nothing changed. */
   | 'activity-return-failed';
 export type OrgProjectConversionResult =
   | {
@@ -1692,11 +1653,6 @@ export type OrgProjectConversionResult =
   | {
       ok: false;
       code: OrgProjectConversionErrorCode;
-      /**
-       * A Cowork conversion's organization project, when one was created
-       * before the failure. It stays unbound; a retry of the same project
-       * under the same name reuses it.
-       */
       organizationProjectId?: string;
     };
 export type OrgProjectMoveBackResult =
@@ -1706,7 +1662,6 @@ export type OrgProjectMoveBackResult =
       ownershipTransfer: WorkspaceOwnershipTransfer;
     }
   | { ok: false; code: OrgProjectMoveBackErrorCode };
-/** Broadcast after a conversion or a move back changed a workspace's owner. */
 export interface OrgProjectOwnershipChangedEvent {
   workspaceId: string;
   organizationId: string;
@@ -1714,39 +1669,18 @@ export interface OrgProjectOwnershipChangedEvent {
   owner: 'organization' | 'personal';
 }
 
-/**
- * Why a folder cannot become a member's organization project (CAN-3534). Every
- * refusal is decided before any server call and leaves the folder untouched.
- */
 export type OrgMemberFolderRefusalReason =
-  /** A subfolder of a repository, not its top-level folder. */
   | 'inside-repo'
-  /** A linked git worktree, not the repository's main checkout. */
   | 'linked-worktree'
-  /** The folder's project manifest lists more than one repository. */
   | 'multi-repo'
-  /** The folder is already bound to an organization project. */
   | 'already-org-project'
-  /** The folder is inside another project, or contains one. */
   | 'overlaps-project'
-  /**
-   * The folder is the app's data folder, contains it, or is inside it other
-   * than as a repository the app cloned there (CAN-8418).
-   */
   | 'app-data-folder'
-  /** The organization has a project for this repository the member cannot use. */
   | 'no-access'
-  /** More than one organization project matches this repository. */
   | 'ambiguous'
-  /** The folder or its git remote could not be read. */
   | 'unreadable'
-  /**
-   * A multi-repo project has a repository that is not one of the
-   * organization's projects (CAN-3546); `repositories` names them.
-   */
   | 'outside-organization';
 
-/** The GitHub repository a folder's origin points at. */
 export interface OrgMemberFolderRepository {
   host: 'github.com';
   owner: string;
@@ -1758,44 +1692,26 @@ export interface InspectOrgMemberFolderRequest {
   path: string;
 }
 
-/**
- * Which of the member's organizations holds a repository the Add project
- * dialog is about to add (the hybrid model's create-time nudge): a folder by
- * its absolute path, or a clone URL. Exactly one of the two.
- */
 export type OrgRepositoryOwnerRequest =
   | { path: string; remoteUrl?: undefined }
   | { remoteUrl: string; path?: undefined };
 
-/**
- * What Create new makes from a chosen folder (CAN-3534). The folder decides
- * the kind: a plain folder is Cowork, a top-level git folder is Code.
- */
 export type OrgMemberFolderInspection =
   | { kind: 'cowork' }
   | {
       kind: 'code';
-      /** `new` makes a private project; otherwise the folder is linked to this organization project. */
       target: 'new' | { projectId: string; projectName: string };
-      /** `null` when the folder has no origin, or one outside GitHub. */
       repository: OrgMemberFolderRepository | null;
-      /** The Personal project already on this folder, which moves to the organization. */
       personalWorkspaceId?: string;
     }
-  /**
-   * A multi-repo project folder, or a Personal multi-repo project's root,
-   * whose repositories are all the organization's projects (CAN-3546).
-   */
   | {
       kind: 'multi-repo';
       repositoryCount: number;
-      /** The Personal multi-repo project on this folder, which moves to the organization. */
       personalWorkspaceId?: string;
     }
   | {
       kind: 'refused';
       reason: OrgMemberFolderRefusalReason;
-      /** For `outside-organization`: the repositories the organization does not hold. */
       repositories?: string[];
     };
 
@@ -1803,11 +1719,8 @@ export interface CreateOrgMemberCodeProjectRequest {
   creationKey?: string;
   organizationId: string;
   name: string;
-  /** Applies only when creating a new organization definition. */
   privateMemory?: boolean;
-  /** Existing git folder to bind in place. Omit to start a new repository. */
   folderPath?: string;
-  /** Existing server definition to resume after local setup failed. */
   organizationProjectId?: string;
 }
 
@@ -1818,103 +1731,67 @@ export type CreateOrgMemberCodeProjectResult =
       code: 'unavailable' | 'create-failed' | 'limit-reached';
       organizationProjectId?: string;
     }
-  /** The folder was refused when it was inspected again at create time. */
   | { ok: false; code: 'refused'; reason: OrgMemberFolderRefusalReason }
   | {
       ok: false;
       code: 'setup-failed';
       organizationProjectId: string;
-      /** Why the in-place conversion of an existing folder was refused. */
       conversionCode?: OrgProjectConversionErrorCode;
     };
 
-/**
- * Create a member's multi-repo organization project from Add project
- * (CAN-3546): an empty one whose settings then add its repositories (Create
- * new), or one from a multi-repo project folder (Existing folder).
- */
 export interface CreateOrgMemberMultiRepoProjectRequest {
   organizationId: string;
   name: string;
-  /** Applies only when creating a new organization definition. */
   privateMemory?: boolean;
-  /** Existing folder: a multi-repo project folder or a Personal multi-repo project's root. */
   folderPath?: string;
-  /** The local project a failed setup already made; resuming never makes another. */
   localWorkspaceId?: string;
 }
 
 export type CreateOrgMemberMultiRepoProjectResult =
   | { ok: true; organizationProjectId: string; localWorkspaceId: string }
   | { ok: false; code: 'unavailable' | 'create-failed' | 'limit-reached' }
-  /** Nothing was created: the folder or one of its repositories was refused. */
   | {
       ok: false;
       code: 'refused';
       reason: OrgMemberFolderRefusalReason;
       repositories?: string[];
     }
-  /** The local project exists but is not bound yet; retry with its id. */
   | {
       ok: false;
       code: 'setup-failed';
       localWorkspaceId: string;
-      /** Why the in-place conversion of the local project was refused. */
       conversionCode?: OrgProjectConversionErrorCode;
     };
 
-/**
- * Check, before anything is staged, which repositories an organization's
- * multi-repo project can take (CAN-3546). The project's settings disable the
- * ones it cannot; adding one is still refused by the add itself.
- */
+export const MAX_CHECKED_REPOSITORIES = 500;
+
 export type OrgMultiRepoRepositoryCheckRequest = (
   | { workspaceId: string; organizationId?: never }
-  /** New project has no local workspace yet. */
   | { organizationId: string; workspaceId?: never }
 ) & {
-  /** Local checkouts, by absolute path. */
   repoPaths?: string[];
-  /** Clone URLs not cloned yet. */
   remoteUrls?: string[];
 };
 
-/**
- * `outside`: the organization does not hold the repository. `neutral`: it
- * has no remote, so it is never refused (CAN-3544).
- */
 export type OrgMultiRepoRepositoryEligibility =
   | 'eligible'
   | 'outside'
   | 'neutral';
 
 export type OrgMultiRepoRepositoryCheckResult =
-  /** Not an organization's multi-repo project: nothing is refused. */
   | { kind: 'not-organization' }
   | {
       kind: 'checked';
       organizationName: string;
-      /**
-       * Keyed by the requested path or URL. A path whose remote Git could not
-       * read is absent; adding it reports that.
-       */
       repositories: Record<string, OrgMultiRepoRepositoryEligibility>;
     }
-  /** The organization's projects could not be read; `message` says so. */
   | { kind: 'failed'; message: string };
 
-/** Bind a folder in place to an organization project that has no GitHub repository. */
 export interface OrgProjectSetupFromFolderRequest {
   projectId: string;
   path: string;
 }
 
-/** Preload surface for the organization project catalog (CAN-2955). */
-/**
- * Promote the Personal organization into a team in place (CAN-3706), invite
- * into an organization, and bring explicitly selected Personal projects.
- * Main validates every request and reply.
- */
 export interface PersonalOrganizationUpgradeApi {
   inviteStatus(request: {
     organizationId: string;
@@ -1938,18 +1815,10 @@ export interface PersonalOrganizationUpgradeApi {
   ): Promise<PersonalProjectOperation | null>;
 }
 
-/** Result envelope for hosted settings IPC; errors cross as plain data. */
 export type AccountOrganizationSettingsResponse =
   | { ok: true; result: unknown }
   | { ok: false; error: SettingsErrorPayload };
 
-/**
- * Hosted account and organization settings (desktop bridge). The renderer
- * names a fixed `SETTINGS_OPERATIONS` entry and its input; main re-validates
- * the name and input, executes the call in an isolated hosted session for the
- * asserted account, and validates the result. The renderer never chooses a
- * URL, method, header, identity, or upload target.
- */
 export interface AccountOrganizationSettingsApi {
   read(request: {
     accountId: string;
@@ -1961,7 +1830,6 @@ export interface AccountOrganizationSettingsApi {
     operation: string;
     input: unknown;
   }): Promise<AccountOrganizationSettingsResponse>;
-  /** Start a stream bound to the calling window; events arrive on `onEvent`. */
   subscribe(request: {
     accountId: string;
     subscriptionId: string;
@@ -1971,20 +1839,13 @@ export interface AccountOrganizationSettingsApi {
   onEvent(
     listener: (event: AccountOrganizationSettingsEventMessage) => void,
   ): () => void;
-  /** Open the owner's web billing page with a modal preopened (strict). */
   paymentHandoff(
     request: SettingsPaymentHandoffRequest & { accountId: string },
   ): Promise<SettingsPaymentHandoffResult>;
   paymentHandoffAvailability(request: {
     accountId: string;
   }): Promise<SettingsPaymentHandoffAvailability>;
-  /** Main asks the renderer to open a hosted settings route (agent actions). */
   onOpenRequest(listener: (route: SettingsRoute) => void): () => void;
-  /**
-   * Save an organization transcript download: main validates `path` against
-   * the two transcript download routes, asks where to save, and fetches with
-   * the account's own credential. Local only.
-   */
   downloadTranscriptFile(request: {
     accountId: string;
     path: string;
@@ -1992,7 +1853,6 @@ export interface AccountOrganizationSettingsApi {
   }): Promise<SettingsTranscriptDownloadResult>;
 }
 
-/** What an organization transcript download did; `saved: false` is a cancelled dialog. */
 export type SettingsTranscriptDownloadResult =
   | { ok: true; saved: boolean }
   | {
@@ -2008,13 +1868,11 @@ export type SettingsTranscriptDownloadResult =
         | 'failed';
     };
 
-/** One stream event, tagged with the window-local subscription it belongs to. */
 export interface AccountOrganizationSettingsEventMessage {
   subscriptionId: string;
   event: SettingsEvent;
 }
 
-/** A cloud project a local workspace may link to (CAN-5190). */
 export interface CloudProjectLinkCandidate {
   projectId: string;
   name: string;
@@ -2022,11 +1880,6 @@ export interface CloudProjectLinkCandidate {
   totalRepositories: number;
 }
 
-/**
- * What the Link to cloud project dialog offers for one workspace: the project
- * it is already linked to, or the Personal projects it matches with the one
- * the server would bind preselected.
- */
 export type CloudProjectLinkOptions =
   | { status: 'linked'; projectId: string; name: string }
   | {
@@ -2064,21 +1917,14 @@ export type CloudProjectLinkResult =
   | { ok: true; projectId: string }
   | { ok: false; code: CloudProjectLinkErrorCode };
 
-/** One of the account's cloud projects, as this device sees it (CAN-5192). */
 export interface CloudProjectSetupCatalogEntry {
   projectId: string;
   name: string;
   topology: 'single_repo' | 'multi_repo';
   repositoryCount: number;
-  /**
-   * `here`: a workspace on this device is bound to it. `needs-attention`: a
-   * setup here stopped (`errorCode`) and waits for the user to set it up again.
-   */
   state: 'available' | 'setting-up' | 'here' | 'needs-attention';
-  /** Why the setup stopped; set only with `needs-attention`. */
   errorCode?: CloudProjectSetupErrorCode;
   workspaceId: string | null;
-  /** Repositories added on another device that this one has not decided on. */
   offeredRepositoryCount: number;
 }
 
@@ -2092,9 +1938,7 @@ export type CloudProjectSetupCatalog =
 export interface CloudProjectSetupRepositoryOption {
   repositoryId: string;
   name: string;
-  /** `host/owner/name`, for the row's description. */
   remoteKey: string;
-  /** The project root: always set up with the project. */
   root: boolean;
 }
 
@@ -2105,7 +1949,6 @@ export type CloudProjectSetupOptions =
       name: string;
       topology: 'single_repo' | 'multi_repo';
       repositories: CloudProjectSetupRepositoryOption[];
-      /** The remembered clone folder, or null when none was chosen yet. */
       destinationRoot: string | null;
     }
   | {
@@ -2115,9 +1958,7 @@ export type CloudProjectSetupOptions =
 
 export interface CloudProjectSetupRequest {
   projectId: string;
-  /** The manifest repositories to clone; the root, when there is one, included. */
   repositoryIds: string[];
-  /** An absolute folder the project folder is created in. */
   destinationRoot: string;
 }
 
@@ -2142,7 +1983,6 @@ export type CloudProjectSetupResult =
   | { ok: true; workspaceId: string }
   | { ok: false; code: CloudProjectSetupErrorCode };
 
-/** Pushed on `cloud-projects:setup-progress` while a setup runs. */
 export interface CloudProjectSetupProgress {
   projectId: string;
   phase: string;
@@ -2153,7 +1993,6 @@ export interface CloudProjectSetupProgress {
   errorCode?: CloudProjectSetupErrorCode;
 }
 
-/** Why a cloud chats reconnect did not restore the cloud session. */
 export type CloudChatsReconnectResult =
   | { ok: true }
   | {
@@ -2161,27 +2000,22 @@ export type CloudChatsReconnectResult =
       reason: 'disabled' | 'unauthenticated' | 'offline' | 'failed';
     };
 
-/** A file the user picked or dropped, read by the renderer for upload. */
 export interface CloudChatAttachmentUploadFile {
   name: string;
   mimeType: string;
   bytes: Uint8Array;
 }
 
-/** The cloud chat an attachment uploads to: its key and its web core scope. */
 export interface CloudChatUploadTarget {
-  /** The chat's `web-core:` key. */
   key: string;
   workspaceId: string;
   worktreeId: string;
 }
 
-/** A cloud chat attachment upload through main (CAN-5972, CAN-5988). */
 export type CloudChatAttachmentUploadResult =
   | {
       ok: true;
       attachmentId: string;
-      /** The uploaded attachment as a message send references it. */
       attachment: RemoteControlChatCloudAttachmentRef;
     }
   | {
@@ -2192,22 +2026,13 @@ export type CloudChatAttachmentUploadResult =
         | 'too_large'
         | 'rejected'
         | 'offline'
-        /** Sent, and its answer never came: it may be stored (CAN-7196). */
         | 'unknown';
-      /** The web core's own words for a refusal it explained (CAN-6369). */
       message?: string;
     };
 
-/**
- * A file the person picked, added to a cloud project's shared workspace
- * files, or a new version of one (CAN-7008). The operation id keys the
- * upload, so Try again resends under the same one.
- */
 export interface CloudWorkspaceFileUploadRequest {
-  /** The project's web core workspace id. */
   workspaceId: string;
   operationId: string;
-  /** With `expectedVersionId`, a new version of this file. */
   replaceFileId?: string;
   expectedVersionId?: string;
   name: string;
@@ -2215,11 +2040,6 @@ export interface CloudWorkspaceFileUploadRequest {
   bytes: Uint8Array;
 }
 
-/**
- * A workspace file upload through main (CAN-7008). `unknown`: the upload was
- * sent and no answer came back, so the file may have been stored; main never
- * retries it.
- */
 export type CloudWorkspaceFileUploadResult =
   | { ok: true; fileId: string }
   | {
@@ -2233,22 +2053,15 @@ export type CloudWorkspaceFileUploadResult =
         | 'rejected'
         | 'offline'
         | 'unknown';
-      /** The web core's own words for a refusal it explained. */
       message?: string;
     };
 
-/**
- * One of a cloud chat's files to save to this computer: an attachment or a
- * deliverable of the chat, or a shared file of its project (CAN-6587).
- */
 export interface CloudChatFileDownloadRequest {
   kind: 'attachment' | 'deliverable' | 'workspace-file';
   id: string;
-  /** The save dialog's suggested name; the user picks the path. */
   filename: string;
 }
 
-/** A cloud chat's file saved through main (CAN-6587). */
 export type CloudChatFileDownloadResult =
   | { ok: true }
   | {
@@ -2263,11 +2076,6 @@ export type CloudChatFileDownloadResult =
         | 'write_failed';
     };
 
-/**
- * Main's Files wake of a sleeping cloud chat (CAN-6724): woke it, or why
- * not. `not_open` is a chat this window doesn't follow; `refused` is the web
- * core's answer that it is still not awake or can't be woken by a read.
- */
 export type CloudChatFilesWakeResult =
   | { ok: true }
   | {
@@ -2281,28 +2089,21 @@ export type CloudChatFilesWakeResult =
         | 'offline';
     };
 
-/** Cloud cowork chats over the web core (CAN-4185). */
-/** A server this computer lets the account's cloud chats reach (CAN-6176). */
 export interface CloudReachBackServerView {
   readonly serverId: string;
   readonly configId: string;
   readonly displayName: string;
-  /** The tools cloud chats may use; null allows every tool. */
   readonly enabledTools: readonly string[] | null;
-  /** Of those, the tools that run without asking on this computer. */
   readonly allowWithoutAsking: readonly string[];
   readonly allowedAt: string;
-  /** Why its last cloud chat call couldn't reach it; null once one does. */
   readonly unreachable: string | null;
 }
 
-/** One call a cloud chat made on this computer; never its arguments or result. */
 export interface CloudReachBackActivityView {
   readonly at: string;
   readonly chat: { readonly id: string; readonly title: string } | null;
   readonly serverId: string;
   readonly configId: string;
-  /** Null when the call started the server rather than a tool. */
   readonly toolName: string | null;
   readonly decision:
     | 'server_not_allowed'
@@ -2317,7 +2118,6 @@ export interface CloudReachBackActivityView {
 }
 
 export interface CloudReachBackAllowRequest {
-  /** The account the person saw when they agreed; another one is refused. */
   readonly expectedAccountId: string;
   readonly serverId: string;
   readonly configId: string;
@@ -2333,68 +2133,40 @@ export type CloudReachBackResult =
       readonly reason: 'disabled' | 'signed_out' | 'rejected' | 'failed';
     };
 
-/** Letting cloud chats reach this computer's MCP servers (CAN-6176). */
 export interface CloudReachBackApi {
   list(): Promise<readonly CloudReachBackServerView[]>;
-  /** Newest first, at most 200. */
   activity(): Promise<readonly CloudReachBackActivityView[]>;
   allow(request: CloudReachBackAllowRequest): Promise<CloudReachBackResult>;
-  /** Stops serving the server at once, then removes its cloud connection. */
   disallow(serverId: string, configId: string): Promise<CloudReachBackResult>;
 }
 
 export interface CloudChatsApi {
-  /** The user's Reconnect: one remint of the cloud session in main, throttled there. */
   reconnect(): Promise<CloudChatsReconnectResult>;
-  /** Uploads one file to a cloud chat over main's web core connection. */
   uploadAttachment(
     target: CloudChatUploadTarget,
     file: CloudChatAttachmentUploadFile,
   ): Promise<CloudChatAttachmentUploadResult>;
-  /**
-   * Adds one file to a cloud project's shared workspace files, or a new
-   * version of one, over main's web core connection (CAN-7008).
-   */
   uploadWorkspaceFile(
     request: CloudWorkspaceFileUploadRequest,
   ): Promise<CloudWorkspaceFileUploadResult>;
-  /**
-   * Saves one of a cloud chat's files to a path the user picks in a save
-   * dialog, reading it over main's web core connection.
-   */
   downloadFile(
     target: CloudChatUploadTarget,
     file: CloudChatFileDownloadRequest,
   ): Promise<CloudChatFileDownloadResult>;
-  /**
-   * Wakes the sleeping sandbox of a cloud chat this window has open, once,
-   * for its Files panel (CAN-6724). Main sends the wake on its own web core
-   * connection; the renderer relay never can.
-   */
   wakeFiles(target: CloudChatUploadTarget): Promise<CloudChatFilesWakeResult>;
 }
 
-/**
- * What a cloud copy of a desktop skill or plugin would send (CAN-6176 9c):
- * the analysis the consent dialog shows, made in main from the local catalog
- * entry alone.
- */
 export interface CloudCopyAnalyzeRequest {
-  /** The desktop catalog entry: `skill:custom:app/<name>` or `plugin:<marketplace>/<name>`. */
   entryId: string;
-  /** The cloud chat's account; the copy is refused for any other. */
   expectedAccountId: string;
 }
 
-// Who sees the cloud copy an "Add to cloud" updates is declared once, next to
-// the skill store that records it (CAN-6176).
 export type { CloudCopyAudience } from '@canopy/core-runtime/node/catalog/skill-store/types';
 
 export type CloudCopyAnalyzeResult =
   | {
       ok: true;
       analysis: PipelinePackageAnalysisSummary;
-      /** Who sees the copy this adds or updates; the dialog says so. */
       audience: CloudCopyAudience;
     }
   | {
@@ -2408,15 +2180,12 @@ export type CloudCopyAnalyzeResult =
     };
 
 export interface CloudCopyApi {
-  /** The cloud-copy analysis of a custom skill or an installed plugin. */
   analyze(request: CloudCopyAnalyzeRequest): Promise<CloudCopyAnalyzeResult>;
 }
 
-/** Linking a local workspace to its cloud project identity (CAN-5190). */
 export interface CloudProjectsApi {
   findLink(workspaceId: string): Promise<CloudProjectLinkOptions>;
   link(request: CloudProjectLinkRequest): Promise<CloudProjectLinkResult>;
-  /** The account's cloud projects and which this device has (CAN-5192). */
   setupCatalog(): Promise<CloudProjectSetupCatalog>;
   setupOptions(projectId: string): Promise<CloudProjectSetupOptions>;
   startSetup(
@@ -2428,44 +2197,21 @@ export interface CloudProjectsApi {
 }
 
 export interface OrgProjectsApi {
-  sharedMultiRepo: {
-    prepare(
-      params: PrepareSharedMultiRepoParams,
-    ): Promise<PreparedSharedMultiRepo>;
-    create(
-      params: SharedMultiRepoCreateCommand,
-    ): Promise<SharedMultiRepoCreationStatus>;
-    getCreation(key: string): Promise<SharedMultiRepoCreationStatus | null>;
-    listCreations(): Promise<readonly SharedMultiRepoCreationStatus[]>;
-  };
-  /**
-   * Whether the member can create Code projects in this organization
-   * (CAN-3534): Cowork create eligibility plus the server's
-   * `org-member-code-projects-v1` capability.
-   */
   getMemberCodeEligibility(
     organizationId: string,
   ): Promise<'eligible' | 'ineligible'>;
-  /** Decide what Create new makes from a folder, before anything is created. */
   inspectFolder(
     request: InspectOrgMemberFolderRequest,
   ): Promise<OrgMemberFolderInspection>;
-  /**
-   * The member's organization that holds this folder's or clone URL's
-   * repository, so Add project can offer to add it there instead.
-   */
   findRepositoryOwner(
     request: OrgRepositoryOwnerRequest,
   ): Promise<OrgRepositoryOwnerLookup>;
-  /** Create (or resume, or link) a member's organization Code project. */
   createMemberCodeProject(
     request: CreateOrgMemberCodeProjectRequest,
   ): Promise<CreateOrgMemberCodeProjectResult>;
-  /** Create (or resume) a member's multi-repo organization project (CAN-3546). */
   createMemberMultiRepoProject(
     request: CreateOrgMemberMultiRepoProjectRequest,
   ): Promise<CreateOrgMemberMultiRepoProjectResult>;
-  /** Which repositories an organization's multi-repo project can take (CAN-3546). */
   checkRepositories(
     request: OrgMultiRepoRepositoryCheckRequest,
   ): Promise<OrgMultiRepoRepositoryCheckResult>;
@@ -2481,10 +2227,6 @@ export interface OrgProjectsApi {
     destinationRoot?: string;
   }): Promise<OrgProjectSetupProgress>;
   setupCancel(request: { projectId: string }): Promise<void>;
-  /**
-   * Move a Personal project to one of the member's organizations, chosen in
-   * the sidebar's Move to organization dialog.
-   */
   moveWorkspace(request: OrgProjectMoveRequest): Promise<OrgProjectMoveResult>;
   onOwnershipChanged(
     callback: (event: OrgProjectOwnershipChangedEvent) => void,
@@ -2498,12 +2240,6 @@ export interface OrgProjectsApi {
   refresh(
     request: OrgProjectsRefreshRequest,
   ): Promise<DesktopOrgProjectCatalogSnapshot>;
-  setPreference(
-    request: OrgProjectsSetPreferenceRequest,
-  ): Promise<DesktopOrgProjectCatalogSnapshot>;
-  onChanged(
-    callback: (snapshot: DesktopOrgProjectCatalogSnapshot) => void,
-  ): () => void;
 }
 export type {
   ClientFeatureFlagKey,
@@ -2524,31 +2260,16 @@ export {
   isClientFeatureFlagConfirmedEnabled,
 } from '@canopy/protocol/feature-flags';
 
-// ---------------------------------------------------------------------------
-// Standalone chat constants
-// ---------------------------------------------------------------------------
-
 export { STANDALONE_CHAT_PROJECT_ID } from '@canopy/protocol/chat-targets';
 export const DEFAULT_CHAT_PROJECT_ID = 'default';
 export const DEFAULT_CHAT_PROJECT_NAME = 'Default';
 
-/** LEGACY cowork worktreeId slot; see `@canopy/protocol/chat-targets`. */
 export { COWORK_HOME_WORKTREE_ID } from '@canopy/protocol/chat-targets';
 export type {
   PrimaryChatProtectedOperation,
   PrimaryChatRefusal,
 } from '@canopy/protocol/chat-targets';
 
-/**
- * Cowork workspace id that is always guaranteed to exist — the successor to
- * {@link DEFAULT_CHAT_PROJECT_ID}. The cowork-workspace CRUD layer
- * (`cowork-workspace-crud.ts`) creates this workspace on first list if it is
- * missing, and rejects deleting it, mirroring the old "Default project"
- * guarantee without granting it any other special treatment (it can be
- * renamed like any other cowork workspace). The one-time
- * `standalone-chat` → cowork migration also lands the legacy `'default'`
- * chat project at this same id (see `cowork-migration.ts`).
- */
 export {
   DEFAULT_COWORK_WORKSPACE_ID,
   ORG_DEFAULT_COWORK_WORKSPACE_ID_PREFIX,
@@ -2558,42 +2279,18 @@ export {
   orgDefaultCoworkWorkspaceId,
 } from '@canopy/protocol';
 
-/**
- * Names earlier versions auto-assigned to {@link DEFAULT_COWORK_WORKSPACE_ID}.
- * A stored name outside this set was chosen by the user and is never
- * rewritten by the rename migration, nor withheld by the surfaces that
- * decline to name the catch-all.
- *
- * Re-exported from `@canopy/protocol/ui-labels`, where the shared sidebar and
- * the desktop renderer read the same list without main-process imports.
- */
 export { LEGACY_DEFAULT_COWORK_WORKSPACE_NAMES } from '@canopy/protocol';
 
 export { PLAN_EXPLORE_CHAT_PROJECT_ID } from '@canopy/protocol/chat-targets';
 
 export { CODE_REVIEW_CHAT_PROJECT_ID } from '@canopy/protocol/chat-targets';
 
-/**
- * Sentinel project id for the local Cursor approval-check diagnostic. Main
- * requests approvals under it and the Experiments panel filters on it, so the
- * two sides must share this constant.
- */
 export const CURSOR_APPROVAL_CHECK_PROJECT_ID = 'cursor-approval-check';
 
-/**
- * The approval scope of reach-back prompts (CAN-6176 Q3): main asks under it
- * and the main window's prompt host shows only its requests.
- */
 export const CLOUD_REACH_BACK_APPROVAL_PROJECT_ID = 'cloud-reach-back';
 
 export { SHARED_CONTAINER_VIEWER_PROJECT_ID } from '@canopy/protocol/chat-targets';
 
-/**
- * Scope key for the code-review chat sentinel scope: the sentinel scope's
- * `worktreeId`, encoding the real project and worktree. Historical
- * `projectId--worktreeId` keys remain valid storage identities. See
- * {@link buildCodeReviewScopeKey}.
- */
 export {
   buildCodeReviewScopeKey,
   parseCodeReviewScopeKey,
@@ -2601,30 +2298,9 @@ export {
   type CodeReviewScopeTarget,
 } from './lib/code-review-scope';
 
-// ---------------------------------------------------------------------------
-// App Advisor identity constants
-// ---------------------------------------------------------------------------
-
-/**
- * Synthetic project id used by the App Advisor (a local, embedded Canopy
- * assistant). Lives alongside `STANDALONE_CHAT_PROJECT_ID` so that storage
- * keyed by `(projectId, worktreeId)` keeps the App Advisor isolated from
- * real projects. The App Advisor is *not* exposed via the Canopy Portal wire
- * protocol — see `packages/protocol/src/remote-control/shell/index.ts`.
- */
 export { APP_ADVISOR_PROJECT_ID } from '@canopy/protocol/chat-targets';
 
-/**
- * Permanent legacy, read-only worktree slot paired with
- * {@link APP_ADVISOR_PROJECT_ID}. Data created before App Advisor Work Entries
- * remains addressable through this id (most notably legacy archives), but new
- * App Advisor chats and messages must use a Work Entry id as `worktreeId`.
- */
 export const APP_ADVISOR_WORKTREE_ID = 'global';
-
-// ---------------------------------------------------------------------------
-// Pipeline Editor chat identity constants
-// ---------------------------------------------------------------------------
 
 export { PIPELINE_EDITOR_PROJECT_ID } from '@canopy/protocol/chat-targets';
 
@@ -2637,7 +2313,6 @@ export {
   LEGACY_WORKFLOW_QUARANTINE_SCOPE_ID,
 } from '@canopy/protocol/chat-targets';
 
-/** Every worktree slot the workflow assistant uses, the legacy shared one included. */
 export function isPipelineEditorScopeId(worktreeId: string): boolean {
   return (
     worktreeId === PIPELINE_EDITOR_WORKTREE_ID ||
@@ -2656,11 +2331,6 @@ export function isPipelineEditorChatScope(
   );
 }
 
-/**
- * A Pipeline Editor chat a turn can run in: the shared legacy editor scope
- * (until phase 01g3 makes it read-only) or a workflow assistant `wf-<uuid>`
- * scope. A `wf-legacy-*` archive only reads.
- */
 export function isPipelineEditorTurnTarget(
   projectId: string,
   worktreeId: string,
@@ -2672,10 +2342,6 @@ export function isPipelineEditorTurnTarget(
   );
 }
 
-/**
- * The definition a workflow assistant chat scope belongs to. A draft is a
- * workflow that has not been saved yet; `draftKey` is minted by the editor.
- */
 export type WorkflowChatLocator =
   | { readonly kind: 'user'; readonly pipelineId: string }
   | { readonly kind: 'shared'; readonly remoteId: string }
@@ -2688,15 +2354,7 @@ export type WorkflowChatLocator =
       readonly relativePath: string;
     }
   | { readonly kind: 'draft'; readonly draftKey: string }
-  /**
-   * An owner's Library drawer chat (phase 01g2): bound to no one workflow, so
-   * its turns may open and create workflows.
-   */
   | { readonly kind: 'library' };
-
-// ---------------------------------------------------------------------------
-// Settings types
-// ---------------------------------------------------------------------------
 
 export type { StarSourceRepositoryResult };
 
@@ -2704,119 +2362,10 @@ export interface GitHubCliStatus {
   authenticated: boolean;
   username: string | null;
   error: string | null;
-  /**
-   * `tokenSource` reported by `gh auth status --json hosts` for the active
-   * github.com entry. Typical values include `keyring`, file paths, or an
-   * env var name like `GH_TOKEN` / `GITHUB_TOKEN`.
-   */
   tokenSource: string | null;
-  /**
-   * True when {@link tokenSource} is an environment variable masking gh's
-   * credential store. While this is true the gh CLI cannot perform an
-   * interactive `gh auth login` and the Accounts UI must direct the user to
-   * unset the variable instead.
-   */
   envOverride: boolean;
-  /**
-   * Name of the env var when {@link envOverride} is true (`GH_TOKEN`,
-   * `GITHUB_TOKEN`, …), or `null` otherwise.
-   */
   envOverrideName: string | null;
-  /**
-   * True when gh has a credential-store login on file (any non-env entry
-   * reported by `--json hosts`), even if an env var is currently masking
-   * it. Only used internally to vary copy in the warning — the masked
-   * credential-store login is intentionally not surfaced as the "current
-   * account" because it isn't the auth in effect.
-   */
   hasCredentialStoreLogin: boolean;
-}
-
-/**
- * How the currently-known Git executable path was resolved. Surfaced in
- * {@link GitExecutableStatus.source} so the renderer can explain provenance
- * ("auto-detected on PATH", "installed via winget", "manually selected", …).
- *
- * - `cache` — restored from the persisted {@link PreferencesData.gitExecutablePath}.
- * - `auto-detected` — discovered on `PATH`/well-known locations during detection.
- * - `browse` — chosen by the user through the native file picker.
- * - `user-selected` — Linux: the explicit user choice (saved selection or
- *   override), revalidated by detection. A broken one is reported, never
- *   replaced.
- * - `login-path` — Linux: found on the refreshed login-shell `PATH`.
- * - `system` — Linux: found at the standard system location.
- * - `winget-install` — produced by the winget install flow.
- * - `not-found` — no usable Git executable is currently known.
- */
-export type GitExecutableSource =
-  | 'cache'
-  | 'auto-detected'
-  | 'browse'
-  | 'user-selected'
-  | 'login-path'
-  | 'system'
-  | 'winget-install'
-  | 'not-found';
-
-/**
- * Lifecycle phase of a winget-driven Git install, carried by
- * {@link GitExecutableInstallProgress.phase} on the
- * `IPC_CHANNELS.gitExecutableInstallProgress` push channel.
- */
-export type GitInstallProgressPhase =
-  | 'starting'
-  | 'running'
-  | 'verifying'
-  | 'success'
-  | 'failure';
-
-/**
- * Canonical response shape for the Git executable detection/validation flow.
- * Returned by every `IPC_CHANNELS.gitExecutable*` request channel
- * (`status` / `redetect` / `browse` / `install-winget`) and consumed by the
- * renderer's Git-status hook/components. Backend handlers produce it; the
- * frontend treats it as read-only.
- */
-export interface GitExecutableStatus {
-  /** Host platform the status was computed on. */
-  platform: NodeJS.Platform;
-  /** Whether a usable Git executable is required for this platform/build. */
-  required: boolean;
-  /** True when a validated Git executable is available for use. */
-  ready: boolean;
-  /** Absolute path to the resolved Git executable, or `null` when unknown. */
-  path: string | null;
-  /** Reported `git --version` string, or `null` when unknown/unvalidated. */
-  version: string | null;
-  /** How {@link path} was resolved. */
-  source: GitExecutableSource;
-  /** True when `winget` is available to drive an automated install. */
-  wingetAvailable: boolean;
-  /** ISO-8601 timestamp of when this status was computed. */
-  checkedAt: string;
-  /** Human-readable error detail when detection/validation failed. */
-  error?: string;
-}
-
-/**
- * Progress event emitted on `IPC_CHANNELS.gitExecutableInstallProgress`
- * (main → renderer) while a winget Git install runs. The terminal `success` /
- * `failure` phases may carry the resolved {@link path}/{@link version} or an
- * {@link error}.
- */
-export interface GitExecutableInstallProgress {
-  /** Current lifecycle phase of the install. */
-  phase: GitInstallProgressPhase;
-  /** Short human-readable status message for the current phase. */
-  message: string;
-  /** Raw command output streamed so far, when available. */
-  output?: string;
-  /** Resolved Git executable path once the install succeeds. */
-  path?: string;
-  /** Resolved `git --version` string once the install succeeds. */
-  version?: string;
-  /** Failure detail when {@link phase} is `failure`. */
-  error?: string;
 }
 
 export interface AgentProviderAuthStatus {
@@ -2824,71 +2373,13 @@ export interface AgentProviderAuthStatus {
   accountLabel: string | null;
   detail: string | null;
   error: string | null;
-  /**
-   * Structured subscription-account identity, populated for subscription
-   * logins. Additive and optional; the auth fingerprint format is unchanged.
-   */
   accountEmail?: string | null;
-  /** Raw provider plan/subscription type string (not normalized). */
   planType?: string | null;
-  /** The selected ChatGPT workspace's display name (Codex 0.165+), if known. */
   workspaceName?: string | null;
-  /** How the provider is authenticated, used to gate turn attribution. */
   accountKind?: 'subscription' | 'api_key' | 'bedrock' | 'unknown';
-  /**
-   * Renderer-safe opaque fingerprint for account-change detection. This must
-   * never contain raw credentials.
-   */
   authFingerprint?: string | null;
-  /**
-   * True when the status is NOT a confirmed logout, so `authenticated: false`
-   * means "unknown". Consumers must NOT treat an unknown status as signed out
-   * for gating or billing.
-   *
-   * Set both when the probe itself failed (spawn/timeout/parse) and when the
-   * probe *succeeded* but returned an indeterminate answer — e.g. Codex
-   * `account/read` reporting `{ account: null, requiresOpenaiAuth: false }`,
-   * which is a custom `model_provider` that does not use OpenAI auth at all,
-   * not a signed-out user.
-   */
   probeFailed?: boolean;
-  /**
-   * True when the effective spawn environment supplies a provider credential
-   * the probe itself could not see — an `ANTHROPIC_API_KEY` / Bedrock / Vertex
-   * redirect (or the Codex equivalent) injected through Canopy Environments.
-   *
-   * The probe deliberately runs with the Environments injector disabled, so
-   * `authenticated: false` for such a user is a probe artifact, not a logout.
-   * Main already ORs this into its own lane availability
-   * (`default-model-lane-resolver.ts`); the renderer must OR it into
-   * `nativeAuthTriState` too, or main and the renderer answer differently for
-   * the same user in the same state — a false dead-end banner and a wrong
-   * composer seed while every send succeeds.
-   *
-   * KNOWN LIMITATION: this is resolved for the GLOBAL Environments runtime slot
-   * only. `EnvironmentRuntimeAssignments` also has per-workspace overrides,
-   * which main resolves (it passes the workspace id the spawn will use) and the
-   * renderer cannot — the auth status is a single process-wide read. A
-   * workspace-only credential therefore still reads as UNKNOWN/false here.
-   */
   userSuppliedCredential?: boolean;
-  /**
-   * Whether retrying the probe could plausibly produce a different answer.
-   * Absent/`true` (the default) means yes — a thrown probe is transient, so
-   * callers may shorten the cache TTL to retry soon.
-   *
-   * `false` marks a `probeFailed` status that is a STABLE unknown: the probe
-   * succeeded and will keep returning the same indeterminate answer, so the
-   * retry-soon TTL must not apply. Codex `{ account: null, requiresOpenaiAuth:
-   * false }` is the case that matters — a custom `model_provider` account sits
-   * here permanently, and clamping it to the probe-failure TTL would poll ~10x
-   * more often forever to re-learn an answer that never changes.
-   *
-   * Only the Codex cache path reads this today, because only Codex can produce
-   * a stable unknown: Claude sets `probeFailed` exclusively from a thrown probe,
-   * which is transient by definition and must keep the short retry TTL. Mirror
-   * the check on the Claude path if a stable-unknown Claude state is ever added.
-   */
   probeRetryable?: boolean;
 }
 
@@ -2898,90 +2389,60 @@ export interface LinearStatus {
   error: string | null;
 }
 
-/** Whether a Linear API key is saved, without the key (CAN-10582). */
 export interface LinearCredentialPresence {
   readonly success: true;
   readonly stored: boolean;
-  /** Grows with every key write in main; a newer one outdates a verdict. */
   readonly revision: number;
 }
 
-/** The device AI gateway and the id its models and key are keyed by. */
 export interface LocalModelGatewayState {
   organizationId: string;
-  /** Null until a gateway is first saved on this device. */
   gateway: PersonalAiGatewayConfig | null;
-  /** The preset the gateway's custom URL belongs to; absent means none. */
   gatewayKind?: AiGatewayKind | null;
 }
 
 export interface LocalModelGatewayConnectInput {
   expectedOrganizationId: string;
   baseUrl: string;
-  /** The preset chosen in setup; a custom Bob URL needs it. */
   kind?: AiGatewayKind;
-  /** Omitted to reuse this device's stored key for the same endpoint. */
   apiKey?: string;
 }
 
-/** Errors cross IPC as plain settings payloads, like hosted settings. */
 export type LocalModelGatewayResult<T> =
   | { ok: true; value: T }
   | { ok: false; error: SettingsErrorPayload };
 
-/** Sign-in found one gateway on the account and another on this device. */
 export interface LocalModelGatewayMigrationChoice {
   deviceBaseUrl: string;
   deviceDisplayName: string | null;
   accountBaseUrl: string;
   accountDisplayName: string | null;
-  /** The account gateway revision shown; replacing it must match. */
   accountRevision: string;
 }
 
-/** `device` replaces the account's gateway; `account` keeps it. */
 export type LocalModelGatewayMigrationDecision = 'device' | 'account';
 
-/**
- * Whether a non-blank gateway key is saved. The key itself never leaves main
- * (CAN-10596).
- */
 export type ModelGatewayKeyStatus =
   | {
       hasKey: true;
-      /**
-       * @deprecated Presence marker, never the key. Kept for the unmigrated
-       * reader in useProviderConnections.ts; read `hasKey`.
-       */
       apiKey: 'present';
-      /**
-       * The saved key as `prefix…last4`, always hiding at least four
-       * characters: a short key shows `prefix…` or only `…`.
-       */
       maskedSuffix: string;
     }
   | {
       hasKey: false;
-      /** @deprecated Presence marker; read `hasKey`. */
       apiKey: '';
     };
 
 export type ModelGatewayCredentialState = ModelGatewayKeyStatus & {
   secureStorageFailure?: SecureStorageFailure;
   organizationId: string;
-  /** The gateway the key belongs to, when one was named. */
   gatewayId?: string;
   baseUrlAtSave: string;
   updatedAt?: string;
   lastValidatedAt?: string;
   lastError?: string;
   storageAvailable: boolean;
-  /**
-   * No key matches the requested URL, but this computer holds one saved for
-   * another URL of the same gateway. Status only: that key can't send.
-   */
   keyForOtherUrl?: true;
-  /** This computer opted out of the Personal gateway (CAN-7657). */
   notUsedOnThisComputer?: true;
 };
 
@@ -2995,15 +2456,7 @@ export interface ModelGatewayCredentialInput {
   organizationId: string;
   baseUrl: string;
   apiKey: string;
-  /**
-   * The preset a custom gateway URL belongs to, so the key is checked the
-   * way that gateway expects. Omitted uses the routed gateway's kind.
-   */
   kind?: AiGatewayKind;
-  /**
-   * The gateway in the owner's list (CAN-10012); omitted means the default.
-   * Two gateways can share a URL, so the key goes to this gateway's slot.
-   */
   gatewayId?: string;
 }
 
@@ -3022,16 +2475,12 @@ export interface LinearTicketSearchResult {
   priority: number;
   priorityLabel: string;
   branchName: string;
-  /** Included for exact identifier searches when attachment data is available. */
   attachments?: LinearTicketAttachment[];
-  /** Only true proves the attachment list is complete. Missing means unknown. */
   attachmentsComplete?: boolean;
 }
 
 export interface ResolvePullRequestRequest {
-  /** Absolute path of the repo whose origin remote scopes bare PR numbers. */
   repoPath: string;
-  /** A GitHub PR URL, "#123", or a bare PR number. */
   reference: string;
 }
 
@@ -3044,7 +2493,6 @@ export interface ResolvePullRequestResponse {
 }
 
 export interface ListPullRequestsRequest {
-  /** Absolute path of the repo whose origin remote is listed. */
   repoPath: string;
 }
 
@@ -3056,9 +2504,7 @@ export interface PullRequestSummary {
   url: string;
   authorLogin: string;
   isDraft: boolean;
-  /** Head branch lives in a fork — cannot be checked out from this repo. */
   isCrossRepo: boolean;
-  /** Latest pull-request update time, when supplied by the source. */
   updatedAt?: string;
 }
 
@@ -3076,10 +2522,9 @@ export interface SearchPullRequestsResponse {
 }
 
 export interface GetRepoSlugRequest {
-  /** Absolute path of the repo whose origin remote is inspected. */
   repoPath: string;
-  /** Skip the cached slug and read origin again; the read replaces the entry. */
   fresh?: boolean;
+  failWhenUnreadable?: boolean;
 }
 
 export interface RepoSlug {
@@ -3087,12 +2532,7 @@ export interface RepoSlug {
   repo: string;
 }
 
-/** Null when the repo has no GitHub origin remote. */
 export type GetRepoSlugResponse = RepoSlug | null;
-
-// ---------------------------------------------------------------------------
-// Canopy Cloud account types
-// ---------------------------------------------------------------------------
 
 export type CanopyServerAccountInfo = ProtocolCanopyServerAccountInfo;
 
@@ -3100,105 +2540,31 @@ export type CanopyServerStatus = ProtocolCanopyServerStatus & {
   secureStorageFailure?: SecureStorageFailure;
 };
 
-/**
- * How the saved Canopy Cloud credential authenticates against the cloud.
- *
- * - `oauth`: credential obtained via the desktop OAuth authorization-code flow.
- * - `api_key`: credential entered manually as an API key.
- * - `guest`: credential minted for an anonymous guest session (CAN-934); the
- *   desktop holds a `csk_` key bound to a device-scoped anonymous user.
- */
 export type CanopyCloudAuthMode = 'oauth' | 'api_key' | 'guest';
 
-/**
- * Provenance of the saved Canopy Cloud credential. Mirrors the web
- * `UserApiKeySource` contract but uses the desktop-local lowercase spelling.
- *
- * - `manual`: a manually-entered API key.
- * - `oauth_desktop`: a desktop key minted by the OAuth authorization-code flow.
- * - `guest`: a device-scoped key minted for an anonymous guest session
- *   (CAN-934). It satisfies `isCanopyCloudConnected` like any other credential,
- *   and is overwritten with `oauth_desktop` once the guest signs in.
- */
 export type CanopyCloudCredentialSource = 'manual' | 'oauth_desktop' | 'guest';
 
-/** Why the renderer asks main to re-check the OS credential store. */
 export interface SecureStorageRecheckRequest {
-  /** `retry`: the person's Try again. `shown`: a notice appeared; throttled. */
   readonly trigger: 'retry' | 'shown';
 }
 
 export interface SecureStorageRecheckResult {
-  /** Whether the re-check changed the remembered credential store state. */
   readonly changed: boolean;
 }
 
-/**
- * Renderer-safe view of the saved Canopy Cloud account.
- *
- * This is the single cross-boundary settings shape returned by
- * `loadCanopyCloudAccount`, `saveCanopyCloudApiKey`,
- * `clearCanopyCloudApiKey`, the OAuth login/disconnect methods. It
- * intentionally omits the raw API key so most renderers receive only metadata
- * derived from it. The Accounts settings UI can explicitly call
- * `loadCanopyCloudApiKey` to populate its editable secret field. (Linear
- * settings no longer load their key; they read presence only.)
- *
- * - `hasApiKey` mirrors whether a credential is currently in secure storage.
- *   It stays `true` for OAuth-created credentials too, for backward
- *   compatibility with callers that only check for a usable credential.
- * - `authMode` / `credentialSource` describe how the saved credential was
- *   obtained. They are `null` when no credential is saved.
- * - `serverApiKeyId` is the cloud-side API-key id for an OAuth-created
- *   credential, used for best-effort self-revocation on disconnect. Omitted
- *   for manual keys.
- * - `capabilities` reflects the most recent well-known endpoint snapshot
- *   for the saved key (empty before the first successful validate/save, or
- *   when no key is saved).
- * - `account` mirrors the most recent account endpoint response.
- * - `organizations` / `teams` mirror the account response so main-process
- *   feature-flag targeting can use the saved snapshot when network probes fail.
- * - `createdAt` / `updatedAt` track the secure-store entry's lifetime.
- * - `storageAvailable` is `false` when the secure-storage policy refuses
- *   new credential writes, so the Accounts UI can show
- *   the matching error path even before any save is attempted.
- *
- * This shape MUST NEVER contain the raw API key.
- */
-/**
- * Outcome of a secure-store account read.
- *
- * - `ok` — authoritative, including a genuinely absent account file.
- * - `unavailable` — native storage could not read the ciphertext; typed
- *   metadata distinguishes refusal, probe, and operation failures.
- * - `error` — a filesystem or decoded-data validation failure.
- */
 export type CanopyCloudAccountReadStatus = 'ok' | 'unavailable' | 'error';
 
-/**
- * What the connected server offers the in-app account screen (CAN-10018).
- * `legacy` is an older or self-hosted server without the capability, or one
- * that could not be reached; it keeps the browser login through the website.
- */
 export type CanopyCloudSignInMethods =
   | { kind: 'direct'; options: DesktopSignInOptions }
   | { kind: 'legacy' };
 
-/**
- * One step the in-app account screen asks desktop main to run (CAN-10018).
- * Passwords and codes cross into main only for the request; nothing here is
- * stored or echoed back.
- */
 export type CanopyCloudSignInRequest = AccountSignInStepRequest;
 
-/** How a {@link CanopyCloudSignInRequest} ended. */
 export type CanopyCloudSignInResult =
   | {
       outcome: 'signed_in';
-      /** `status.error` is set when the account could not be saved. */
       status: CanopyServerStatus;
       account: CanopyCloudAccountPublicState;
-      /** As for `startCanopyCloudOAuthLogin`: set only for a guest upgrade. */
       guestDataMerged?: boolean;
     }
   | { outcome: 'two_factor_required' }
@@ -3211,50 +2577,19 @@ export type CanopyCloudSignInResult =
     };
 
 export interface CanopyCloudAccountPublicState {
-  /** Only present in an on-demand refresh response after a fresh snapshot applies. */
   accountProbeApplied?: true;
-  /** Definitive rejection of the current non-guest credential; absent otherwise. */
   sessionExpired?: true;
   secureStorageStatus?: SecureStorageDiagnostic;
   secureStorageFailure?: SecureStorageFailure;
-  /**
-   * Outcome of the underlying secure-store read, so a renderer can tell an
-   * authoritative signed-out state apart from a degraded one.
-   *
-   * The store collapses every non-`ok` read to a `null` entry, which serializes
-   * into a shape indistinguishable from a real sign-out (`hasApiKey: false`, no
-   * `account`). Because the read is cached for only `CACHE_TTL_MS`, any ambient
-   * re-probe past that window goes back to disk and re-decrypts — so a transient
-   * failure would otherwise flip a signed-in user's UI to "Not signed in".
-   * Consumers holding last-known-good state must treat anything other than `ok`
-   * as inconclusive rather than as proof of a sign-out.
-   *
-   * A genuinely absent account file is `ok` (the store maps `ENOENT` to
-   * `{ status: 'ok', entry: null }`), so `ok` still means authoritative.
-   *
-   * Optional for backward compatibility: absent ⇒ treat as `ok`.
-   */
   read?: CanopyCloudAccountReadStatus;
   hasApiKey: boolean;
   authMode: CanopyCloudAuthMode | null;
   credentialSource: CanopyCloudCredentialSource | null;
   serverApiKeyId?: string;
   capabilities: string[];
-  /**
-   * First organization eligible for organization-memory search.
-   *
-   * @deprecated Read `memorySearchOrganizationExternalIds`; org memory searches
-   * only the org that owns the work (CAN-3457).
-   */
   memorySearchOrganizationExternalId?: string;
-  /**
-   * Every organization eligible for organization-memory search (lowercase
-   * UUIDs). Org memory searches the org that owns the chat's work only when it
-   * appears here and never falls back to another entry.
-   */
   memorySearchOrganizationExternalIds?: string[];
   account?: CanopyServerAccountInfo;
-  /** Current personal org external ID, separate from visible teams. */
   personalOrganizationId?: string;
   personalModelGateway?: CanopyAccountResponse['personalModelGateway'];
   personalModelGateways?: CanopyAccountResponse['personalModelGateways'];
@@ -3263,21 +2598,9 @@ export interface CanopyCloudAccountPublicState {
   organizationModelGatewayConfigs?: CanopyAccountResponse['organizationModelGatewayConfigs'];
   organizations?: CanopyOrganizationSummary[];
   teams?: CanopyTeamSummary[];
-  /**
-   * Org-enforced policies mirrored from the account response, used to lock and
-   * force telemetry-sync scopes. Absent ⇒ no enforcement.
-   */
   enforcedSettings?: CanopyOrgEnforcedSettings[];
-  /** Fail closed when enforced gateway intent could not be normalized. */
-  /** Missing policy snapshots fail closed for explicit sharing consent. */
   telemetryEnforcementUnavailable?: boolean;
   modelGatewayEnforcementUnavailable?: boolean;
-  /**
-   * Per-org billing state mirrored from the account response (CAN-2311), keyed
-   * by org externalId. Read by the per-org gates (telemetry fan-out, run share,
-   * org memory, org credit pool) so each one blocks exactly the lapsed org and
-   * leaves a member's healthy orgs untouched. Absent ⇒ nothing lapsed.
-   */
   orgBillingStates?: CanopyOrgBillingState[];
   createdAt?: string;
   updatedAt?: string;
@@ -3288,7 +2611,6 @@ export type ResetUnreadableCanopyCloudAccountResult =
   | {
       status: 'reset';
       account: CanopyCloudAccountPublicState;
-      /** Basename only; the secure directory path never crosses IPC. */
       backupFileName: string;
     }
   | {
@@ -3296,45 +2618,17 @@ export type ResetUnreadableCanopyCloudAccountResult =
       account: CanopyCloudAccountPublicState;
     };
 
-/**
- * Result of {@link CanopyCloudApi.loadCanopyCloudAiCredits} — the UD AI Credits
- * subscription + balance for the connected cloud account (CAN-771). Surfaced in
- * the Cloud account settings panel.
- */
 export interface CanopyCloudAiCreditsState {
-  /** True when a cloud account is connected and the lookup was attempted. */
   connected: boolean;
-  /** Resolved cloud account email, when connected. */
   email: string | null;
-  /** Active subscription, or null when none / not connected / no UD account. */
   subscription: AiCreditsSubscription | null;
-  /** Credit balance, or null when not connected / no UD account. */
   balance: AiCreditsBalance | null;
-  /**
-   * Set when the connected user has no matching UD account (the cloud read
-   * returned 404). Distinct from a transient `error`.
-   */
   noUdAccount: boolean;
-  /** Transient error message when the lookup failed, else null. */
   error: string | null;
-  /**
-   * Environment-aware URL of the signed-in AI Credits purchase page
-   * (`{host}/account/ai-credits?purchase=1`, which auto-opens the purchase flow)
-   * that the "Set up a subscription" / "Set up AI Credits" CTAs open. Resolved
-   * in the main process from the UD OAuth environment so the renderer never
-   * hardcodes a host. Optional so renderer-side fallback states remain valid.
-   */
   purchaseUrl?: string;
-  /**
-   * Environment-aware URL of the signed-in AI Credits management page
-   * (`{host}/account/ai-credits`) that the settings "Manage" CTA opens. Resolved
-   * in the main process alongside {@link purchaseUrl}. Optional for the same
-   * renderer-fallback reason.
-   */
   manageUrl?: string;
 }
 
-/** Owner context for an AI Credits availability/balance read. */
 export type AiCreditsScopeRequest =
   | { kind: 'navigation' }
   | {
@@ -3344,227 +2638,64 @@ export type AiCreditsScopeRequest =
       chatId?: string;
     };
 
-/**
- * Consolidated native-billing availability signal for the usage-exhausted CTA
- * and the model picker (CAN-1235). Computed in the main process from the
- * source-agnostic personal balance (native Canopy ledger OR already-linked UD
- * mirror) plus per-org spendable headroom, so the renderer can classify coverage
- * from a single payload without surfacing any UD-linking path.
- */
 export interface NativeAiCreditsAvailability {
-  /** The resolved owner of a work-scoped read, when available. */
   workOwner?: WorkOwner;
-  /**
-   * Personal AI-credit balance is spendable right now. Source-agnostic: true for
-   * a native Canopy wallet OR an already-linked UD account with credits. Derived
-   * from `/api/v1/ai-credits/balance` `eligible`, ignoring the `noUdAccount`
-   * blocker (we never promote UD linking).
-   */
   personalEligible: boolean;
-  /** The signed-in user belongs to at least one organization. */
   inOrg: boolean;
-  /** The work owner's org carries the `org_credit_pool` capability. */
   orgCreditPoolCovered: boolean;
-  /** The work owner's org has spendable headroom right now. */
   orgSpendable: boolean;
-  /** The sole organization whose pool was probed for this work. */
   ownerOrganization?: { id: string; name: string };
-  /**
-   * That organization's current credit pool balance, when its probe resolved.
-   * Absent when no organization was probed, the read failed, or the server
-   * omitted the balance because the viewer is not an OWNER/ADMIN. Optional for
-   * compatibility with older main processes (CAN-3926 sidebar balance).
-   */
   ownerOrganizationBalanceCredits?: number;
-  /**
-   * The web AI Credits page (`{cloudBaseUrl}/account/billing`), the uncovered
-   * CTA's last-resort fallback. Named for the retired pricing page; the name
-   * stays because this DTO is tunneled to remote-control peers.
-   */
   pricingUrl: string;
-  /**
-   * The read could not be completed, so every flag above is a DEFAULT rather
-   * than an observation.
-   *
-   * This loader never throws: a disconnected account or a transient cloud error
-   * both degrade to an all-false payload, which is byte-identical to a genuine
-   * "nothing can pay". Consumers that make an assertion from that (for example
-   * "your org's lapse is why this turn is unpayable") need to tell the two
-   * apart, or they will assert it at a user with a funded personal balance who
-   * merely lost connectivity. Consumers that only offer a CTA can keep ignoring
-   * it and treat the defaults as before.
-   */
   inconclusive?: boolean;
 }
 
-/**
- * Work-digest cadences for the connected cloud account. Mirrors the web
- * `DigestPreferences` projection returned by
- * `GET/PATCH /api/v1/{brandNamespace}/account/digest-preferences`.
- *
- * These are **cloud-account settings, not local preferences**: they are read
- * from and written to the server on demand and are deliberately NOT mirrored
- * into `preferences.json`, so two machines signed into the same account can
- * never disagree about what the server will send.
- */
-/**
- * Alias of the shared wire contract in `@canopy/protocol/digests`, which is the
- * single definition used by the web service layer, the web route validators,
- * and this desktop client. It was previously an independent copy, so adding a
- * cadence meant four coordinated edits with no compiler link between them.
- */
 export type CloudDigestPreferences = DigestPreferences;
 
-/**
- * Result of {@link CanopyApi.loadCloudDigestPreferences} /
- * {@link CanopyApi.saveCloudDigestPreferences}. Never throws across IPC.
- *
- * `available` is false when the surface does not exist for this account — no
- * cloud account connected, or the server answered 404 because
- * `canopy-digests-enabled` is off. The renderer hides the section entirely in
- * that case, which keeps the feature flag's single source of truth on the
- * server. `resolved` is false on a transient failure (offline / 5xx) so the
- * caller can show an error instead of misreporting every cadence as off.
- */
 export interface CloudDigestPreferencesState {
   available: boolean;
   resolved: boolean;
   preferences: CloudDigestPreferences;
 }
 
-/**
- * Personal model-library access as the desktop currently knows it.
- *
- * Personal context only. Organization-owned work has its own owner-scoped
- * access returned in `workModelLibrary`; consumers must never borrow this
- * personal value for organization work.
- *
- * - `reported`: this read's own authoritative server answer.
- * - `retained`: this read failed or was unreadable, and `access` is the last
- *   valid answer for the SAME account. Good enough to keep rendering, never
- *   proof of a change — only `reported` may confirm an unlock.
- * - `not-reported`: a successful response from a server that predates the
- *   field. Fall back to the guest rules (guest is limited to the allowlist, a
- *   signed-in account is unlocked).
- * - `unknown`: nothing usable for this account. Render no purchase lock; the
- *   server still enforces.
- */
 export type CanopyCloudModelLibraryAccessState =
   | { readonly status: 'reported'; readonly access: ModelLibraryAccess }
   | { readonly status: 'retained'; readonly access: ModelLibraryAccess }
   | { readonly status: 'not-reported' }
   | { readonly status: 'unknown' };
 
-/**
- * Result of {@link CanopyCloudApi.loadCanopyCloudEntitlements} — whether the
- * connected cloud account holds the `data_sync_control` capability, read from
- * `GET /api/v1/entitlements` (CAN-1037 / T21). `canDisableSharing` is a plain
- * projection of the server capability and no longer gates anything on the
- * desktop: every plan may turn sharing Off. `resolved` is false on any
- * transient failure so callers keep last-known-good; a definitive "no
- * capability" (incl. a 404 for an unlinked account) resolves with
- * `canDisableSharing: false`.
- */
 export interface CanopyCloudEntitlementsState {
-  /** False on a transient failure (offline/auth/5xx) — keep last-known-good. */
   resolved: boolean;
-  /**
-   * True only when the `data_sync_control` capability is confirmed present.
-   * Projection only; it no longer gates sharing on the desktop.
-   */
   canDisableSharing: boolean;
-  /**
-   * True only when the `remote_control` capability is confirmed present.
-   * Billing-on-only: under billing-off the `/api/v1/entitlements` mirror never
-   * emits `remote_control`, so this is `false` even though Remote Control is
-   * available to everyone. This is NOT an availability gate. Provided for
-   * completeness/telemetry.
-   */
   canRemoteControl: boolean;
-  /**
-   * Primary grant source by precedence (subscription > trial > org_seat > none).
-   * `'none'` when unresolved or the account holds no billing grant. Drives the
-   * sidebar effective-plan subtitle.
-   */
   source: EntitlementSource;
-  /** Primary plan (server-provided display name), or null when there is none. */
   plan: { key: string; displayName: string } | null;
-  /** Trial state, or null when there is no trial. `active` is false once ended. */
   trial: { active: boolean; endsAt: string } | null;
-  /**
-   * Org this user can manage billing for (OWNER/ADMIN), for deep-link routing to
-   * `/organization/{id}/settings?tab=billing`. `id` is the org externalId.
-   * Present only when exactly one org is manageable; null otherwise.
-   */
   billingManageableOrg: { id: string; name: string } | null;
-  /**
-   * Highest-priced plan the user should SEE in the sidebar subtitle, ranked by face
-   * price across their own live subscription and the orgs they manage
-   * (OWNER/ADMIN), including a trialing org. So an owner of a pricier (even
-   * trialing) org sees that plan rather than their cheaper personal one. Distinct
-   * from `plan`/`source` (the wallet-primary grant); null when unresolved or
-   * there is nothing higher to show (a plain personal trial stays represented by
-   * `trial`/`source: 'trial'`).
-   */
   displayPlan: {
     key: string;
     displayName: string;
     source: EntitlementSource;
   } | null;
-  /** Display/navigation-only conversion tier and exact billing owner. */
   billingPresentation: BillingPresentation | null;
-  /**
-   * True only when the server reports free app access: every capability is
-   * granted without a subscription, so plan, trial, and upgrade surfaces are
-   * hidden and only AI Credits remain purchasable. Optional because older
-   * servers omit it; a missing value means tier behavior.
-   *
-   * @deprecated Kept on the tunneled entitlements DTO for older remote peers,
-   * which still read it. Current renderers never show tier UI, whatever it says.
-   */
   freeAccess?: boolean;
-  /**
-   * Personal model-library access. Optional because a main process that
-   * predates the field omits it; a missing value means `unknown`.
-   */
   modelLibrary?: CanopyCloudModelLibraryAccessState;
-  /**
-   * Opaque identity of the account {@link modelLibrary} describes, or null
-   * when no credential is saved. Renderers compare it across reads so one
-   * account's access is never shown, or acted on, for another.
-   */
   modelLibraryAccountKey?: string | null;
-  /** Access for the authorized scope passed to the read, separate from personal access. */
   workModelLibrary?: CanopyCloudModelLibraryAccessState;
   modelLibraryOwnerKey?: string;
 }
 
-/** Result of the live mobile-activation probe used by desktop promotions. */
 export interface MobileActivationState {
-  /** False on a transient failure; consumers retain their last-known-good. */
   resolved: boolean;
-  /** True only when an iOS or Android device token exists for the account. */
   hasMobileActivation: boolean;
 }
 
-/** Options for the live desktop mobile-activation probe. */
 export interface MobileActivationLoadOptions {
-  /** Bypass the short TTL after the app returns to the foreground. */
   forceRefresh?: boolean;
 }
 
 export type GitHubTokenType = 'classic' | 'fine-grained' | 'gh-cli' | 'unknown';
 
-/**
- * Which credential source to validate when probing GitHub permissions.
- * - `'pat'` / `'oauth'`: probe ONLY that source — no fallback. Used by the
- *   Accounts settings UI so the Permissions panel reflects the user's
- *   currently-selected auth mode rather than a resolved-token mix.
- * - `'any'`: probe whichever credential `resolveGitHubToken` returns
- *   (PAT first, then gh CLI fallback). Used by callers that just need to
- *   know whether *some* usable GitHub token exists, e.g. enabling the
- *   "List repos" picker in worktree creation.
- */
 export type GitHubPermissionSource = 'pat' | 'oauth' | 'any';
 
 export interface GitHubPermissionsRequest {
@@ -3619,32 +2750,9 @@ export type CliPathUnsupportedReason = 'dev' | 'unsupported-platform';
 export interface CliPathStatus {
   state: CliPathState;
   reason?: CliPathUnsupportedReason;
-  /**
-   * macOS: managed symlink under `/usr/local/bin/canopy`.
-   * Linux: per-user launcher under `XDG_BIN_HOME` or `~/.local/bin`.
-   * Windows: `null`; consumers should rely on `managedPathEntry`.
-   */
   symlinkPath: string | null;
-  /**
-   * macOS and Linux: target of `symlinkPath` when it exists, otherwise `null`.
-   * Windows: always `null`.
-   */
   symlinkTarget: string | null;
-  /**
-   * Full path to the bundled Canopy CLI executable. On Windows this includes
-   * the `canopy.exe` extension. `null` when the bundled CLI cannot be located
-   * (e.g. running from a dev tree before the build step).
-   */
   bundledCliPath: string | null;
-  /**
-   * Windows: the directory the IPC handler manages inside
-   * `HKCU\Environment\Path`. Present when the platform performs PATH
-   * management for the Canopy CLI. Linux: launcher directory; installation
-   * does not edit PATH or shell files. Absent on macOS and unsupported platforms.
-   *
-   * The renderer must tolerate this field being absent when the main process
-   * ships an older build that does not yet emit it.
-   */
   managedPathEntry?: string;
 }
 
@@ -3655,19 +2763,15 @@ export interface CliInstallResult {
 
 export interface UpdateInfoData {
   version: string;
-  /** Linux package files changed on disk; applying only relaunches the app. */
   installedByPackageManager?: true;
-  /** Available system updater for a supported Linux package install. */
   systemUpdater?: 'update-manager' | 'pamac-manager';
   releaseDate?: string;
   releaseNotes?: string | null;
-  /** Linux .deb updates are metadata-only. This is the official brand page. */
   manualDownload?: {
     url: string;
     guidance: string;
     checksum: { algorithm: 'SHA-512' | 'SHA-256'; value: string };
   };
-  /** Repository-installed Linux packages update only through the system package manager. */
   packageManagerUpdate?: {
     guidance: string;
     command: string;
@@ -3759,87 +2863,25 @@ export type UpdateEvent =
   | { type: 'install-refused'; state: UpdateState }
   | { type: 'error'; message: string };
 
-/**
- * Cloud telemetry sync status snapshot emitted by the main-process
- * `TelemetrySyncService`. Desktop-only contract; lives next to {@link UpdateState}
- * because the renderer surfaces it through the sidebar account menu's
- * cloud-sync row (`SidebarAccountMenu.tsx`), mirroring the software-update
- * pill stack.
- *
- * Main owns the network truth here. The renderer merges this with Canopy Cloud
- * account connectivity to derive the displayed phase.
- */
 export interface TelemetrySyncStatus {
-  /** True while a flush has committed to a network upload. */
   isSyncing: boolean;
-  /**
-   * Count of queued items not yet uploaded: turns, plans, PRs, pipeline runs
-   * and summaries. Envelope metadata and attention transitions are not counted.
-   */
   pendingCount: number;
-  /** True when at least one data type is opted in to sharing. */
   sharingActive: boolean;
-  /** ISO timestamp of the last successful upload, or null if never synced. */
   lastSyncedAt: string | null;
-  /**
-   * ISO timestamp of the last upload error, kept until an upload succeeds. Set
-   * while `lastError` is null when the upload that failed was discarded.
-   */
   lastErrorAt: string | null;
-  /**
-   * `upload-failed` while a failed upload is still queued, so a retry has
-   * something to send; null otherwise.
-   */
   lastError: 'upload-failed' | null;
-  /**
-   * Set while sync should be running but is not (CAN-3512), so the renderer
-   * can say `Sync paused` instead of failing silently. Composed by the
-   * main-process pause monitor (`services/telemetry-sync-pause.ts`) at the IPC
-   * boundary; the service's own snapshot omits it. Absent or null means not
-   * paused.
-   */
   pausedReason?: TelemetrySyncPausedReason | null;
 }
 
-/**
- * Why telemetry sync is paused (CAN-3512).
- *
- * - `queue-stalled`: the oldest queued item has waited past the stall threshold
- *   and nothing uploaded in that time.
- */
 export type TelemetrySyncPausedReason = 'queue-stalled';
 
 export interface TelemetrySyncApi {
   getStatus(): Promise<TelemetrySyncStatus>;
-  /**
-   * Upload everything that is waiting, now, instead of at the next scheduled
-   * retry. The person's "Try again" after a failed sync. Resolves with the
-   * status once the attempt has finished; a failed upload is reported in that
-   * status (`lastError`), not as a rejection.
-   */
   syncNow(): Promise<TelemetrySyncStatus>;
   onStatusEvent(cb: (status: TelemetrySyncStatus) => void): () => void;
-  /**
-   * Report coarse human presence in a worktree (CAN-3195).
-   *
-   * Fire-and-forget and heavily throttled by the renderer: the server only
-   * needs to know whether a human was at the machine recently, so it can stop
-   * telling them their run finished while they are watching it finish.
-   *
-   * Desktop liveness is NOT presence — the app is almost always running — so
-   * this is the only thing that establishes it.
-   */
-  recordActivity(projectId: string, worktreeId: string): void;
+  recordActivity(projectId?: string, worktreeId?: string): void;
 }
 
-// ---------------------------------------------------------------------------
-// Feedback bundle types
-// ---------------------------------------------------------------------------
-
-/**
- * The exhaustive list of application areas the user can attribute a feedback
- * report to. Both backend and frontend must validate against this list.
- */
 export const FEEDBACK_AREAS = [
   'overview',
   'worktrees',
@@ -3853,39 +2895,11 @@ export const FEEDBACK_AREAS = [
 
 export type FeedbackArea = (typeof FEEDBACK_AREAS)[number];
 
-/**
- * One workspace selection inside a feedback report. Used only when
- * `area === 'worktrees'`. `worktreeIds` lists the specific worktrees the user
- * has chosen to attach for the given workspace.
- */
 export interface FeedbackWorkspaceSelection {
   workspaceId: string;
   worktreeIds: string[];
 }
 
-/**
- * Request shape for `IPC_CHANNELS.feedbackPrepare`.
- *
- * Contract semantics (must be respected by both renderer and main):
- * - `description` must be a non-empty string after trimming.
- * - `area` must be one of the values in `FEEDBACK_AREAS`.
- * - `workspaceSelections` is only meaningful for `area === 'worktrees'`. For
- *   any other area the renderer must send `[]` (or omit), and the backend may
- *   treat any value as ignorable.
- * - `chatProjectIds` is only meaningful for `area === 'chat'`. For any other
- *   area the renderer must send `[]` (or omit), and the backend may treat any
- *   value as ignorable.
- * - `includeChatDetails` is only meaningful for `area === 'worktrees'` or
- *   `area === 'chat'`. For any other area the renderer must send `false` (or
- *   omit).
- * - `includePipelineExecutions` is only meaningful for
- *   `area === 'worktrees'`. When false or omitted, the backend may include a
- *   minimal generated pipeline-state snapshot, but must not include full
- *   pipeline execution directories for selected worktrees.
- * - All `workspaceId`, `worktreeId`, and `chatProjectId` values are
- *   user-supplied strings that the backend must validate before any
- *   filesystem use.
- */
 export interface FeedbackPrepareRequest {
   error?: FeedbackReportError;
   description: string;
@@ -3896,12 +2910,6 @@ export interface FeedbackPrepareRequest {
   includePipelineExecutions?: boolean;
 }
 
-/**
- * Response shape for `IPC_CHANNELS.feedbackPrepare`. The response always
- * reflects a successfully written zip on disk in the user's Downloads
- * directory. Errors must be thrown so they surface as a rejected `invoke()`
- * to the renderer.
- */
 export interface FeedbackPrepareResponse {
   filename: string;
   absolutePath: string;
@@ -3909,62 +2917,19 @@ export interface FeedbackPrepareResponse {
   sizeBytes: number;
 }
 
-/**
- * The two kinds of first-class feedback report a user can submit. Each maps to
- * a distinct label on the created Linear issue. "Feedback" is the branding;
- * bug reporting is one mode of it.
- */
-/**
- * Slim, serializable subset of the renderer's current-UI-state snapshot that is
- * attached to a feedback report so the triaging team knows where the user was
- * and what they were doing. All fields are best-effort and optional: the
- * renderer includes whatever it can resolve from
- * `useCurrentUiStateStore.getState().envelope.snapshot`.
- */
 export type FeedbackContextSnapshot = FeedbackReportContext;
 
-/**
- * Request shape for `IPC_CHANNELS.feedbackSubmit`.
- *
- * - `type` must be one of {@link FEEDBACK_REPORT_TYPES}.
- * - `description` must be a non-empty string after trimming.
- * - `title` is optional; when blank the backend derives one from the
- *   description.
- * - `context` is the auto-captured UI snapshot; every field is optional.
- * - `includeDiagnostics` controls whether the diagnostics zip is built,
- *   uploaded, and attached to the created Linear issue.
- */
 export type FeedbackSubmitRequest = FeedbackReportSubmission;
 export type FeedbackDiagnosticsPrepareRequest = {
   context: FeedbackReportContext;
   error?: FeedbackReportError;
+  includeCrashReport?: boolean;
 };
 
-/**
- * Response shape for `IPC_CHANNELS.feedbackSubmit`. Returned once the report has
- * been filed (diagnostics attachment is best-effort and does not fail the
- * submission). Errors must be thrown so they surface as a rejected `invoke()` to
- * the renderer.
- *
- * Intentionally carries no issue identifier or tracker URL: the report is filed
- * into an internal issue tracker, so surfacing that identifier/link to the user
- * would leak internal details. The renderer only needs to know it succeeded.
- */
 export interface FeedbackSubmitResponse extends FeedbackReportResult {
   submitted: true;
 }
 
-// ---------------------------------------------------------------------------
-// Turn-level thumbs up/down feedback (CAN-1521)
-// ---------------------------------------------------------------------------
-
-/**
- * Request shape for `IPC_CHANNELS.turnFeedbackRate`. Step 1 of the flow: one
- * click records the rating. `clientUserMessageId` is the renderer's per-turn
- * message id and is the correlation key; `clientChatId` guards the
- * `nextMsgId()` collision case (the counter resets on renderer reload, so two
- * reloads can mint the same first id in the same millisecond).
- */
 export interface TurnFeedbackRateRequestIpc {
   clientUserMessageId: string;
   clientChatId: string;
@@ -3977,23 +2942,12 @@ export interface TurnFeedbackRateRequestIpc {
   chatMode?: string;
 }
 
-/**
- * Response for `IPC_CHANNELS.turnFeedbackRate`. Never rejects: when the request
- * cannot reach Canopy Cloud (signed out, offline, revoked key) the rating is
- * queued in the local outbox and `queued` is true, so the UI still shows the
- * thumb as recorded.
- */
 export interface TurnFeedbackRateResponse {
   recorded: boolean;
   queued: boolean;
   feedbackId?: string;
 }
 
-/**
- * Request shape for `IPC_CHANNELS.turnFeedbackDetail`. Step 2: amends the row
- * created by step 1 with a reason and/or comment. Skipping the dialog simply
- * never sends this, so skip can never undo the rating.
- */
 export interface TurnFeedbackDetailRequestIpc {
   clientUserMessageId: string;
   feedbackId?: string;
@@ -4001,151 +2955,52 @@ export interface TurnFeedbackDetailRequestIpc {
   comment?: string;
 }
 
-/** Response for `IPC_CHANNELS.turnFeedbackDetail`. Never rejects. */
 export interface TurnFeedbackDetailResponse {
   recorded: boolean;
   queued: boolean;
 }
 
-/**
- * Request shape for `IPC_CHANNELS.turnFeedbackClear`. Sent when the user clicks
- * the already-selected thumb to retract a rating. `feedbackId` is absent when
- * the rating never reached the server, in which case only the queued outbox
- * entry is dropped — a retracted rating must never upload on the next flush.
- */
 export interface TurnFeedbackClearRequest {
   clientUserMessageId: string;
   feedbackId?: string;
 }
 
-/** Response for `IPC_CHANNELS.turnFeedbackClear`. Never rejects. */
 export interface TurnFeedbackClearResponse {
   cleared: boolean;
 }
 
-/** Request shape for `IPC_CHANNELS.turnFeedbackList`. */
 export interface TurnFeedbackListRequest {
   clientChatId: string;
 }
 
-/**
- * Response for `IPC_CHANNELS.turnFeedbackList`. Merges server rows with any
- * still-pending outbox entries so a queued thumb keeps rendering across a
- * restart. Resolves with an empty list rather than rejecting on failure.
- */
 export interface TurnFeedbackListResponseIpc {
   feedback: TurnFeedbackSummary[];
 }
 
-/**
- * One queued rating awaiting upload. A queued rating is complete on its own —
- * there is no bundle to hold or rebuild at flush time — so the outbox only ever
- * replays the rate call and, when present, the detail amendment.
- */
 export interface TurnFeedbackOutboxEntry {
   clientUserMessageId: string;
   clientChatId: string;
   rating: TurnFeedbackRating;
   queuedAt: number;
-  /** Serialized owner resolved when the rating was made. */
   workOwner?: string;
   provider?: string;
   model?: string;
   eventType?: string;
   chatMode?: string;
-  /**
-   * Desktop version at the moment the turn was rated — stamped when the entry
-   * is queued rather than at flush time, so a rating queued on one build and
-   * uploaded after an update still reports the build the turn actually ran on.
-   */
   appVersion?: string;
   reason?: TurnFeedbackReason;
   comment?: string;
-  /**
-   * Canopy Cloud account id that was signed in when this rating was queued, or
-   * `undefined` when it was queued while signed out.
-   *
-   * The flush is triggered by an account change, so without this binding the
-   * whole outbox uploads to whichever account signs in next. On a shared
-   * machine that would post user A's ratings — and their free-text comments —
-   * under user B, who could then read them back via
-   * `GET /api/v1/feedback/turns/{feedbackId}`. Flush therefore sends only
-   * entries that are unbound (`undefined`, the rate-as-guest case this feature
-   * is built around) or bound to the account currently signed in.
-   */
   accountId?: string;
 }
 
-/** Persisted shape of `{dataDir}/turn-feedback-outbox.json`. */
 export interface TurnFeedbackOutboxFile {
   version: 1;
   entries: TurnFeedbackOutboxEntry[];
 }
 
-// ---------------------------------------------------------------------------
-// Worktree / Project types
-// ---------------------------------------------------------------------------
-
-export type WorktreeHealthIssueCode =
-  | 'missing-worktree-path'
-  | 'missing-git-metadata'
-  | 'invalid-git-worktree'
-  | 'missing-repository'
-  | 'git-error'
-  | 'unreadable';
-
-export interface WorktreeHealthRepoIssue {
-  repoId: string;
-  repoName: string;
-  repoPath: string;
-  code: WorktreeHealthIssueCode;
-  message: string;
-  gitError?: string;
-}
-
-export interface WorktreeHealthIssue {
-  status: 'broken';
-  code: WorktreeHealthIssueCode;
-  message: string;
-  checkedAt: string;
-  worktreePath: string;
-  gitError?: string;
-  repoIssues?: WorktreeHealthRepoIssue[];
-  /** The source branch has no initial commit; other branches may have commits. */
-  failureReason?: 'source-no-commits';
-  /** Child source identity for multi-repo setup; absent for the source root. */
-  sourceRepoId?: string;
-}
-
-/**
- * Persisted record describing a compatibility symlink created on a worktree
- * (typically by the Adhoc Multi-Repo combine flow). The renderer treats these
- * as a transport-layer artifact only — destination worktrees may surface them
- * informationally without re-running identity logic.
- *
- * `path` and `targetPath` are always absolute paths. `repoId` is omitted for
- * root-level (worktree-root) symlinks and set for per-repo symlinks.
- */
-export interface WorktreeCompatibilitySymlink {
-  path: string;
-  targetPath: string;
-  reason: 'adhoc-multi-repo-transition';
-  sourceWorkspaceId: string;
-  sourceWorktreeId: string;
-  repoId?: string;
-  createdAt: string;
-}
-
-/**
- * Persisted marker recorded on a destination worktree created by the adhoc
- * multi-repo combine flow. Present only on worktrees that were created (or
- * extended) as the destination side of a transition; absent on standalone
- * worktrees.
- */
 export interface AdhocMultiRepoTransitionSource {
   sourceWorkspaceId: string;
   sourceWorktreeId: string;
-  /** Main captures these before removal; tab migration runs in a later IPC. */
   sourceKeys?: {
     workspaceId: string;
     worktreeId: string;
@@ -4157,68 +3012,28 @@ export interface AdhocMultiRepoTransitionSource {
   selectedRepoIdRewrites?: Record<string, string>;
   sourceRootRepoIdRewrite?: string;
   filePathRewrites?: Array<{ fromRoot: string; toRoot: string }>;
-  /**
-   * Present when this destination worktree was created by joining an
-   * existing worktree (`workspace:combine-worktree-with-existing-worktree`).
-   * Lets the retry-on-reopen path return the joined side's migration payload.
-   */
   joinedWorktreeMigration?: AdhocJoinedWorktreeMigration;
   createdAt: string;
 }
 
-/**
- * Desktop-owned create identity. Never authorizes automatic compensation.
- * `checkouts` also tells readers which `repos/<id>` folder holds a shared
- * member's checkout (`recordedMemberCheckoutDirName`); never project it into
- * a portable result.
- */
-export interface WorktreeCreationIdentity {
-  operationId: string;
-  state: 'pending' | 'complete' | 'recovery-required';
-  phase: 'reserved' | 'git-setup' | 'source-root-repair' | 'git-ready';
-  checkouts: { repositoryPath: string; checkoutPath: string }[];
-}
-
-export type WorktreeLabelSource = 'generated' | 'manual';
-
 export interface WorktreeData {
   creation?: WorktreeCreationIdentity;
-  /** The Bot that created this worktree, when a Bot did (BOTS-21). */
   createdBy?: TaskCreator;
-  /** Authority-owned local replicas; absent input is a legacy never-recorded row. */
   replica?: WorktreeReplicaState;
-  /** The worktree's ID: a lowercase UUID that never moves to another worktree. */
   uuid: string;
-  /**
-   * The name shown to users and the checkout directory's name. Freed when the
-   * worktree is archived or deleted, so another worktree may reuse it.
-   */
   displayName: string;
-  /**
-   * Where a worktree created before UUID IDs keeps its storage: its old name.
-   * Absent for newer worktrees, whose storage is keyed by `uuid`. See
-   * docs/planning/2026-10-25-worktree-uuid-identity/design.md.
-   */
   storageKey?: string;
   branchName: string;
   createdAt: string;
-  /** Files-only restore provenance: the checkout has no portable Git pointer. */
   restoredFromFilesOnlyArchiveId?: string;
-  /** User pin within the owning workspace's sidebar section. */
   pinned?: boolean;
-  /** Durable activity watermark used by workspace Auto Delete. */
   lastTouchedAt?: string;
-  /**
-   * Durable identity guard for an explicit branch deletion that may need to
-   * resume after the worktree checkout has already been removed.
-   */
   pendingArchiveBranchDeletion?: {
     referenceRepoPath: string;
     repositoryIdentity: string;
     branchName: string;
     expectedTip: string;
   };
-  /** Durable compare-before-delete guards for multi-repository archive retries. */
   pendingArchiveBranchDeletions?: Array<{
     repoId: string;
     referenceRepoPath: string;
@@ -4229,97 +3044,24 @@ export interface WorktreeData {
   discovery?: WorktreeDiscovery;
   branchPromptSent?: boolean;
   status?: 'active' | 'done';
-  /**
-   * Optional user-set display label for this worktree. When present it
-   * overrides the computed branch display name as the sidebar row's primary
-   * name. Cleared (key omitted) when the user empties the label, so the branch
-   * display name is restored as the fallback. Does not rename the git branch.
-   */
   label?: string;
-  /**
-   * Who chose `label`. `generated`: the worktree summary helper named it from
-   * the conversation and may rename it while `labelProvisional` is set. A
-   * label with no source was set by a person or an explicit agent action (or
-   * saved before provenance existed) and is never renamed automatically.
-   * `manual` with no label records that a person cleared the label, so the
-   * branch name stays the display name.
-   */
   labelSource?: WorktreeLabelSource;
-  /** Set only with a generated label the conversation has not yet settled. */
   labelProvisional?: true;
-  /** Execution ids whose current paused/terminal pipeline state has been acknowledged in the UI. */
   seenPipelineExecutionIds?: string[];
-  /** The user-configured base branch for this worktree (e.g. "main"). */
   trackedBaseBranch?: string | null;
-  /** Per-repo base-branch overrides keyed by repo id. */
   trackedRepoBaseBranches?: Record<string, string>;
-  /** Persisted PR status snapshot used to bootstrap the UI and poll queues. */
   lastKnownPrStatus?: WorktreePrStatus | null;
-  /** Hook keys (matching HookDescriptor.hookKey) the user has paused in this worktree. */
   pausedHookKeys?: string[];
-  /**
-   * Per-worktree override for the sidebar branch-grouping behavior, taking
-   * precedence over the global `groupChildBranchesWithBase` preference.
-   * - `'group'`: force this worktree to nest under its base-branch parent
-   *   (when an eligible parent exists), even if grouping is globally disabled.
-   * - `'ungroup'`: force this worktree to stay at the top level, even if
-   *   grouping is globally enabled.
-   * Absent = follow the global preference.
-   */
   branchGroupingOverride?: 'group' | 'ungroup';
-  /**
-   * Visual parent retained after an automatic merge retarget changes this
-   * worktree's operational Git base branch. Ignored when the referenced
-   * worktree is absent; grouping overrides still take precedence.
-   */
   branchGroupingParentWorktreeId?: string;
-  /**
-   * Chat badge summary derived from this worktree's persisted chat tabs at
-   * write time. See {@link WorktreeChatBadgesSummary}. Absent for worktrees
-   * whose chats have never been (re)saved since the field was introduced —
-   * consumers treat absence as "no badges".
-   */
   chatBadges?: WorktreeChatBadgesSummary;
-  /** Persisted marker for worktrees that cannot currently be read as valid Git worktrees. */
   healthIssue?: WorktreeHealthIssue;
-  /**
-   * When true, the worktree is hidden from the sidebar by default.
-   * Persisted only when explicitly hidden; absent/false rows omit the key
-   * to mirror the optional-omit convention used by other flags above.
-   */
   hidden?: boolean;
-  /**
-   * Two-phase worktree creation marker.
-   * - `'git-pending'`: Phase A persisted the row and reserved the parent directory; Phase B (git operations) is still running.
-   * - `'git-ready'`: Phase B completed successfully.
-   * Absent = ready (back-compat for existing rows persisted in `worktrees.json`; no migration needed).
-   */
   setupPhase?: 'git-pending' | 'git-ready';
-  /**
-   * Explicit child-repository scope for this multi-repo worktree. Missing
-   * means every configured repository; an empty array is workspace-root-only.
-   */
   includedRepoIds?: string[];
-  /** Split destination data must be retained until completion or explicit repair. */
   splitRecoveryRequired?: true;
-  /**
-   * Compatibility symlinks persisted on this worktree by the adhoc multi-repo
-   * combine flow. Canonical record — the renderer never recomputes these.
-   * Missing means "no symlinks" (treated as an empty array by consumers).
-   */
   compatibilitySymlinks?: WorktreeCompatibilitySymlink[];
-  /**
-   * Present only on destination worktrees created by an adhoc multi-repo
-   * transition. Tracks which source worktree/repos contributed to this
-   * destination so the renderer (and backend cleanup) can reason about the
-   * relationship without re-running identity matching.
-   */
   adhocTransitionSource?: AdhocMultiRepoTransitionSource;
-}
-
-export interface WorktreeHealthCheckRequest {
-  projectId: string;
-  worktreeId: string;
 }
 
 export interface WorktreeHealthCheckResponse {
@@ -4338,7 +3080,6 @@ export type ActivitySectionId =
   | 'background-processes'
   | 'plans'
   | 'pipeline-runs'
-  /** The entry's observed cost. */
   | 'cost'
   | 'scripts'
   | 'hooks'
@@ -4349,81 +3090,13 @@ export type ActivitySectionId =
   | 'prompts'
   | 'attachments'
   | 'memory'
-  /** A cloud project's shared workspace files (CAN-6568). */
   | 'workspace-files';
 
-/**
- * Which UX surface an activity section is available on. `'worktree'` is the
- * Code-workspace worktree activity rail; `'cowork'` is the Cowork workspace
- * activity rail (no git, so git-bound sections are worktree-only).
- */
 export type ActivitySurface = 'worktree' | 'cowork';
 
-export interface WorktreeRepoSummary {
-  name: string;
-  description: string;
-}
-
-export interface WorktreeSummaryData {
-  title: string;
-  description: string;
-  highlights: string[];
-  repos?: WorktreeRepoSummary[];
-  generatedAt: string;
-  turnCountAtGeneration: number;
-  lastFullRefreshAt: string;
-  lastFullRefreshTurnCount: number;
-}
-
-/**
- * One persisted summary snapshot. `snapshotId` is a stable client-authoritative
- * string id assigned at write time — a UUID for snapshots created on the v2 path,
- * or a deterministic `legacy-<hash>` id for snapshots upgraded from a legacy v1
- * file. It flows local file → telemetry wire → server table, making server
- * append idempotent.
- */
-export interface WorktreeSummarySnapshot {
-  snapshotId: string;
-  summary: WorktreeSummaryData;
-  /** Recorded on snapshots generated since Summary publication (LD06). */
-  provenance?: WorktreeSummaryProvenance;
-}
-
-/**
- * The helper invocation that generated a snapshot, captured before the
- * provider was called, so a model switch during generation cannot
- * misattribute it. Readers and telemetry ignore it.
- */
-export interface WorktreeSummaryProvenance {
-  /** One helper invocation: the Ledger actor that publishes the snapshot. */
-  generationId: string;
-  harness: string | null;
-  model: string | null;
-  thinkingEffort: string | null;
-  /** The generation's Audit Trail task. */
-  observedTaskKey: string | null;
-  capturedAt: string;
-  /**
-   * True only when the Ledger was on at generation time. Such a snapshot is
-   * published to the Ledger once: right after it is written, or by startup
-   * reconciliation.
-   */
-  ledgerPublishable?: boolean;
-}
-
-export interface WorktreeSummaryFile {
-  version: 2;
-  /** Latest snapshot pointer; kept so all current readers stay unchanged. */
-  summary: WorktreeSummaryData;
-  /** Append-on-change history, oldest first, deduped by content hash. */
-  history: WorktreeSummarySnapshot[];
-}
-
-/** Per-worktree resolved hooks/scripts, keyed by worktreeId on the parent item. */
 export interface WorktreeEffectiveOverrides {
   effectiveHooks?: HookOverrides;
   effectiveScripts?: ScriptOverrides;
-  /** Multi-repo only: per-repo resolved hooks/scripts keyed by repoId. */
   repos?: Record<
     string,
     {
@@ -4443,15 +3116,9 @@ export interface ProjectData {
   worktrees: WorktreeData[];
   collapsed: boolean;
   order: number;
-  /** User pin within the top-level Projects section. */
   pinned?: boolean;
-  /** Ordering mode for this workspace's worktree rows. */
   itemSortMode?: SidebarSortMode;
   defaultPluginSelections?: ChatTabPluginSelections;
-  /**
-   * Global defaults this workspace turns off for all its chats (see
-   * {@link WorkspaceConfigFile.disabledGlobalPluginSelections}).
-   */
   disabledGlobalPluginSelections?: PluginSelectionTombstones;
   scripts?: ScriptOverrides;
   effectiveScripts?: ScriptOverrides;
@@ -4459,25 +3126,15 @@ export interface ProjectData {
   effectiveHooks?: HookOverrides;
   activitySectionOrder?: ActivitySectionId[];
   alwaysShow?: boolean;
-  /** Organization ownership; absent means Personal (CAN-2954). */
   owner?: WorkspaceOwnerBinding;
   worktreeEffective?: Record<string, WorktreeEffectiveOverrides>;
-  /**
-   * General external-directory bridge (see {@link WorkspaceConfigFile.externalPath}).
-   * Unused by current code-workspace flows; reserved as a future default chat
-   * working directory. Carried through read/write only.
-   */
   externalPath?: string;
-  /** Number of archived worktrees currently visible for this workspace. */
   archivedContainerCount?: number;
-  /** Deletion retention for future worktree deletions; legacy null uses the default. */
   archiveRetentionDays?: number | null;
-  /** Inactivity window for Auto Delete; null/absent disables it. */
   autoArchiveDays?: number | null;
-  /** Whether Auto Delete also deletes the retained worktree branch locally. */
   autoArchiveDeleteBranch?: boolean;
-  /** Local start-page override. Null explicitly disables the team setting. */
   startPage?: ProjectStartPage | null;
+  issueTracker?: IssueTrackerConnection;
 }
 
 export interface ProjectsFile {
@@ -4490,41 +3147,6 @@ export interface WorktreesFile {
   worktrees: WorktreeData[];
 }
 
-/**
- * Persisted per-worktree chat badge summary, derived main-side from the
- * worktree's `ChatTabsFile` every time it is written. Lets the sidebar render
- * unread / awaiting-approval badges at startup WITHOUT hydrating every
- * worktree's full transcript into the renderer (the transcripts load lazily
- * when a worktree is opened or when live chat events arrive for it).
- */
-export interface WorktreeChatBadgesSummary {
-  /**
-   * 2 adds {@link chatName}; main backfills older summaries once per launch.
-   */
-  version: 1 | 2;
-  /**
-   * Human name taken from the chat that started the worktree (its summary,
-   * else its title), via `deriveWorktreeChatName`. Absent until a chat has a
-   * name. Early access shows it as the sidebar row title.
-   */
-  chatName?: string;
-  /** Chat tabs currently flagged unread. */
-  unreadChats: WorktreeChatBadgeChatRef[];
-  /** Chat tabs with a pending plan approval (`pendingPlanExit`). */
-  approvalChats: WorktreeChatBadgeChatRef[];
-  /**
-   * True when the persisted file contains state that needs a live renderer
-   * runtime to act on (scheduled sends, pending plan exits, pending ask-user
-   * questions). Startup hydrates exactly these worktrees eagerly.
-   */
-  needsHydration: boolean;
-  updatedAt: string;
-}
-
-// ---------------------------------------------------------------------------
-// Multi-repo workspace types
-// ---------------------------------------------------------------------------
-
 export type {
   WorkspaceRepoData,
   WorkspaceDetachedOwner,
@@ -4533,39 +3155,16 @@ export type {
   CoworkWorkspaceSettings,
 } from '@canopy/core-runtime/node/workspace/workspace-config-types';
 
-/**
- * The synthetic repo id standing for "the workspace root itself", and the name
- * shown for it. Declared in `@canopy/protocol` so the web app and the shared
- * UI packages — which may not import this package — read the same value
- * instead of a hand-maintained mirror of it.
- */
 export {
   WORKSPACE_ROOT_REPO_ID,
   WORKSPACE_ROOT_REPO_NAME,
 } from '@canopy/protocol';
 export const SINGLE_REPO_USAGE_REPO_ID = '__single_repo__';
 
-/**
- * File-browser/file-index root id for a cowork workspace's working folder
- * (the agent cwd — managed home or attached external folder). The cowork
- * file index lists this root first with `rootKind: 'standalone'`; cwd
- * resolution (`getCwdFromFileIndex`) returns this root's own path, unlike
- * other standalone roots which resolve to their parent directory.
- */
 export { COWORK_WORKSPACE_FILE_ROOT_ID } from '@canopy/protocol/ui-labels';
 
-/**
- * Source-controlled (`canopy.json`) script map. Widened to accept the canonical
- * {@link ScriptDefinition} object form so per-script timeouts can be shared via
- * version control. Existing string-only entries remain valid.
- */
 export type CanopyJsonScripts = Record<string, string | ScriptDefinition>;
 
-/**
- * Source-controlled (`canopy.json`) repo-scoped script overrides. Accepts the
- * canonical {@link ScriptDefinition} object form alongside plain strings, plus
- * `null` to disable an inherited script.
- */
 export type CanopyJsonRepoScriptOverrides = Record<
   string,
   string | ScriptDefinition | null
@@ -4584,30 +3183,12 @@ export type CanopyJsonFile = {
   scripts?: CanopyJsonScripts;
   hooks?: Partial<Record<HookTriggerName, HookAction[]>>;
   repos?: CanopyJsonRepoEntry[];
-  /**
-   * Source-controlled, portable plugin recommendations surfaced to teammates
-   * when they open the workspace. Only `ShareablePluginRef` shapes are
-   * permitted. Collections, MCP servers, local-only skills, and local-only
-   * plugin marketplaces must NOT be persisted here. Local opt-outs and the
-   * user's actual default plugin selections live in `WorkspaceConfigFile`.
-   */
   plugins?: ShareablePluginRef[];
-  /** Portable environment requirements; skill/plugin dependencies belong in `plugins`. */
   dependencies?: Array<
     Exclude<PipelineDependency, { kind: 'skill' | 'plugin' }>
   >;
-  /** Source-controlled plan-detection rules. Stable ids let workspace-local
-   *  config disable them. */
   planDetection?: CanopyJsonPlanDetection;
-  /** Source-controlled project start page. */
   startPage?: ProjectStartPage;
-  /**
-   * Source-controlled tool-approval defaults and rules. `defaultMode` may
-   * only de-escalate to `'ask'` or `'auto'` — the literal `'full-access'` is
-   * silently dropped at parse time (non-escalation invariant) so a
-   * repo-committed file can never grant blanket auto-approval. Parsed rules
-   * always have `origin: 'canopy-json'` regardless of the source JSON.
-   */
   approvals?: {
     defaultMode?: Extract<ApprovalMode, 'ask' | 'auto'>;
     rules?: ApprovalRule[];
@@ -4624,15 +3205,9 @@ export interface MultiRepoWorkspaceData {
   worktrees: WorktreeData[];
   collapsed: boolean;
   order: number;
-  /** User pin within the top-level Projects section. */
   pinned?: boolean;
-  /** Ordering mode for this workspace's worktree rows. */
   itemSortMode?: SidebarSortMode;
   defaultPluginSelections?: ChatTabPluginSelections;
-  /**
-   * Global defaults this workspace turns off for all its chats (see
-   * {@link WorkspaceConfigFile.disabledGlobalPluginSelections}).
-   */
   disabledGlobalPluginSelections?: PluginSelectionTombstones;
   sourceRepoPath?: string;
   scripts?: ScriptOverrides;
@@ -4642,42 +3217,20 @@ export interface MultiRepoWorkspaceData {
   suppressedRepoIds?: string[];
   activitySectionOrder?: ActivitySectionId[];
   alwaysShow?: boolean;
-  /** Organization ownership; absent means Personal (CAN-2954). */
   owner?: WorkspaceOwnerBinding;
   worktreeEffective?: Record<string, WorktreeEffectiveOverrides>;
-  /**
-   * Marks a multi-repo workspace as a transient, local-only container created
-   * by the adhoc multi-repo combine flow. Temporary workspaces are never
-   * persisted into source-controlled `canopy.json`; the flag must round-trip
-   * through `MultiRepoSidebarItem` and `WorkspaceConfigFile`. Missing means
-   * `false`; the persistence layer is responsible for normalizing.
-   */
   temporary?: boolean;
   temporarySourceWorkspaceIds?: string[];
   temporaryRepoIdentityKeys?: string[];
-  /**
-   * General external-directory bridge (see {@link WorkspaceConfigFile.externalPath}).
-   * Unused by current multi-repo flows; reserved as a future default chat
-   * working directory. Carried through read/write only.
-   */
   externalPath?: string;
-  /** Number of archived worktrees currently visible for this workspace. */
   archivedContainerCount?: number;
-  /** Deletion retention for future worktree deletions; legacy null uses the default. */
   archiveRetentionDays?: number | null;
-  /** Inactivity window for Auto Delete; null/absent disables it. */
   autoArchiveDays?: number | null;
-  /** Whether Auto Delete also deletes retained worktree branches locally. */
   autoArchiveDeleteBranch?: boolean;
-  /** Local start-page override. Null explicitly disables the team setting. */
   startPage?: ProjectStartPage | null;
+  issueTracker?: IssueTrackerConnection;
 }
 
-/**
- * Cowork workspace: a plain non-git folder (Canopy-managed home or attached
- * external folder). Deliberately has NO `worktrees`, `repos`, or `repoPath` —
- * git-assuming consumers must narrow on `type` instead of null-checking.
- */
 export interface CoworkWorkspaceData {
   privateMemory?: boolean;
   privateMemoryManagedBy?: 'organization';
@@ -4686,40 +3239,27 @@ export interface CoworkWorkspaceData {
   color: string;
   collapsed: boolean;
   order: number;
-  /** User pin within the top-level Projects section. */
   pinned?: boolean;
-  /** Ordering mode for this workspace's Work Entry rows. */
   itemSortMode?: SidebarSortMode;
-  /** Absolute path of an attached external folder; absent = managed home. */
   externalPath?: string;
   defaultPluginSelections?: ChatTabPluginSelections;
-  /**
-   * Global defaults this workspace turns off for all its chats (see
-   * {@link WorkspaceConfigFile.disabledGlobalPluginSelections}).
-   */
   disabledGlobalPluginSelections?: PluginSelectionTombstones;
-  /** Durable idempotency key for the first public-template publication. */
   sharedTemplatePublicationKey?: string;
   sharedTemplateExternalId?: string;
   sharedTemplateContentHash?: string;
   installedFromTemplateExternalId?: string;
   installedFromTemplateContentHash?: string;
-  /** Curated Blueprint seed provenance. Unlike installs, this is reusable. */
   seededFromBlueprintExternalId?: string;
   cowork?: CoworkWorkspaceSettings;
   alwaysShow?: boolean;
-  /** Organization ownership; absent means Personal (CAN-2954). */
   owner?: WorkspaceOwnerBinding;
-  /** Number of live (non-archived) work entries in this workspace. */
   workEntryCount?: number;
-  /** Latest persisted activity across the workspace's live Work Entries. */
+  pinnedWorkEntryCount?: number;
   lastActivityAt?: string;
-  /** Number of archived work entries currently visible for this workspace. */
   archivedContainerCount?: number;
-  /** Deletion retention for future work-entry deletions; legacy null uses the default. */
   archiveRetentionDays?: number | null;
-  /** Inactivity window for Auto Delete; null/absent disables it. */
   autoArchiveDays?: number | null;
+  issueTracker?: IssueTrackerConnection;
 }
 
 export type SingleRepoSidebarItem = ProjectData & { type: 'single-repo' };
@@ -4758,7 +3298,6 @@ export interface WorktreeCliRecord {
   workspaceId: string;
   workspaceName: string;
   workspaceType: WorkspaceType;
-  /** The worktree's ID, its UUID; kept for scripts that read `id`. */
   id: string;
   uuid: string;
   displayName: string;
@@ -4789,29 +3328,19 @@ export type SidebarItemsLoadWarning =
       workspaceId: string;
       workspaceName: string;
       reason: string;
+      settingsUnreadable?: true;
     };
 
 export interface SidebarItemsFile {
   version: 1;
-  /** Projection-only disk read; not an edit or revision baseline. */
   stale?: true;
   items: SidebarItem[];
   warnings?: SidebarItemsLoadWarning[];
-  /**
-   * Workspace ids intentionally omitted from `items` while their persisted
-   * state remains authoritative. Runtime reconcilers must preserve these ids
-   * instead of treating them as deletions.
-   */
   preservedWorkspaceIds?: string[];
 }
 
 export interface SidebarItemsSaveOptions {
   replaceWorkspaceOrder?: boolean;
-  /**
-   * Workspace snapshots preserved after a partial load are display-only.
-   * Their persisted config/worktree data must remain authoritative until a
-   * later load succeeds.
-   */
   preserveWorkspaceIds?: string[];
 }
 
@@ -4846,15 +3375,10 @@ export interface ChatProjectData {
   archiveRetentionDays?: number | null;
   autoArchiveDays?: number | null;
   alwaysShow?: boolean;
-  /** Client-held identity of this workspace's public template share. */
   sharedTemplateExternalId?: string;
-  /** Durable idempotency key for the first public-template publication. */
   sharedTemplatePublicationKey?: string;
-  /** Opaque server hash stored verbatim after publish or republish. */
   sharedTemplateContentHash?: string;
-  /** Source share identity for a workspace installed from a public template. */
   installedFromTemplateExternalId?: string;
-  /** Content hash stamped only after the source template is fully applied. */
   installedFromTemplateContentHash?: string;
   seededFromBlueprintExternalId?: string;
   starterPrompts?: WorkspaceTemplateStarterPrompt[];
@@ -4866,70 +3390,6 @@ export interface ChatProjectsFile {
   projects: ChatProjectData[];
 }
 
-export interface WorkspaceSourceWarning {
-  code:
-    | 'missing-remote'
-    | 'duplicate-source-repo'
-    | 'duplicate-repo-binding'
-    | 'duplicate-single-project'
-    | 'local-hook-plugin-selections';
-  message: string;
-  repoId?: string;
-  repoName?: string;
-}
-
-// Reference-repo health and source-control apply types
-
-export type WorkspaceReferenceRepoWarningCode = 'shadow-sync-failed';
-
-export interface WorkspaceReferenceRepoWarning {
-  code: WorkspaceReferenceRepoWarningCode;
-  message: string;
-  currentBranch?: string;
-  defaultBranch?: string;
-  dirty?: boolean;
-  ahead?: number;
-  behind?: number;
-}
-
-export interface WorkspaceReferenceRepoStatus {
-  referenceRepoPath: string;
-  /** Canopy-managed default-branch shadow checkout used for baseline reads. */
-  shadowPath?: string;
-  healthy: boolean;
-  warnings: WorkspaceReferenceRepoWarning[];
-  lastCheckedAt: string;
-  remoteUrl?: string;
-  currentBranch?: string;
-  defaultBranch?: string;
-  dirty?: boolean;
-  ahead?: number;
-  behind?: number;
-  didAutoPull?: boolean;
-}
-
-export interface WorkspaceReferenceRepoStatusEvent {
-  workspaceId: string;
-  status: WorkspaceReferenceRepoStatus | null;
-  didUpdateReferenceRepo?: boolean;
-}
-
-export interface WorkspaceRequestReferenceRepoRefreshRequest {
-  workspaceId: string;
-  force?: boolean;
-}
-
-export type WorkspaceApplySourceChangesTarget =
-  | {
-      mode: 'existing';
-      worktreeId: string;
-    }
-  | {
-      mode: 'new';
-      /** Generated worktree names to reserve (names, despite the field name). */
-      existingWorktreeIds: string[];
-    };
-
 export interface WorkspaceApplySourceRepoAdd {
   repoId?: string;
   repoName: string;
@@ -4937,11 +3397,6 @@ export interface WorkspaceApplySourceRepoAdd {
   repoPath?: string;
   scripts?: ScriptInputMap;
   hooks?: HookInputMap;
-}
-
-export interface WorkspaceApplySourceRepoScriptChange {
-  repoId: string;
-  scripts: ScriptInputMap;
 }
 
 export interface WorkspaceApplySourceRepoHookChange {
@@ -4956,38 +3411,13 @@ export interface WorkspaceApplySourceChangesRequest {
   claudeMd?: string;
   workspaceScripts?: ScriptInputMap;
   workspaceHooks?: HookInputMap;
-  /**
-   * Source-controlled `canopy.json.plugins` array to persist alongside
-   * scripts and hooks. Only `ShareablePluginRef` shapes are valid;
-   * Collections, MCP servers, local-only skills, and local-only plugin
-   * marketplaces must be filtered out by callers before invoking this IPC.
-   */
   workspacePlugins?: ShareablePluginRef[];
-  /** Undefined leaves it unchanged; null deletes the source setting. */
   startPage?: ProjectStartPage | null;
   repoScriptChanges?: WorkspaceApplySourceRepoScriptChange[];
   repoHookChanges?: WorkspaceApplySourceRepoHookChange[];
   repoAdds?: WorkspaceApplySourceRepoAdd[];
   repoRemovals?: string[];
 }
-
-export interface WorkspaceApplySourceChangesResponse {
-  worktreeId: string;
-  branchName: string;
-  createdWorktree: boolean;
-  localRepoBindingsUpdated: boolean;
-  referenceRepoPath?: string;
-}
-
-export interface WorkspaceSourceChangesAppliedEvent {
-  clientRequestId?: string;
-  workspaceId: string;
-  worktreeId: string;
-  branchName: string;
-  createdWorktree: boolean;
-}
-
-// Single-repo project source-apply IPC types
 
 export type ProjectApplySourceChangesTarget = WorkspaceApplySourceChangesTarget;
 
@@ -4997,13 +3427,7 @@ export interface ProjectApplySourceChangesRequest {
   target: ProjectApplySourceChangesTarget;
   scripts?: ScriptInputMap;
   hooks?: HookInputMap;
-  /**
-   * Source-controlled `canopy.json.plugins` array to persist alongside
-   * scripts and hooks for a single-repo project. Same `ShareablePluginRef`
-   * filtering rules as {@link WorkspaceApplySourceChangesRequest.workspacePlugins}.
-   */
   plugins?: ShareablePluginRef[];
-  /** Undefined leaves it unchanged; null deletes the source setting. */
   startPage?: ProjectStartPage | null;
 }
 
@@ -5022,27 +3446,19 @@ export interface ProjectSourceChangesAppliedEvent {
   createdWorktree: boolean;
 }
 
-// Workspace IPC request/response types
-
 export interface AddWorkspaceFromFolderRequest {
   repoPath: string;
 }
 
-/** Desktop host compatibility request; the path must be absolute. */
 export interface CheckAddWorkspaceFromFolderRequest {
   repoPath: string;
 }
 
-/**
- * Advisory exact-path conflict check, not import validation or access approval.
- * Local names and paths are deliberately excluded from the result.
- */
 export type AddWorkspaceFromFolderCheck =
   | { status: 'not-tracked' }
   | {
       status: 'already-tracked';
       workspaceId: string;
-      /** Absent organization ownership is projected explicitly as Personal. */
       owner: WorkspaceOwnerBinding | null;
     };
 
@@ -5050,11 +3466,6 @@ export interface AddWorkspaceFromRemoteRequest {
   privateMemory?: boolean;
   remoteUrl: string;
   destinationDir: string;
-  /**
-   * Renderer-generated id that registers the clone as a tracked clone job, so
-   * the caller can watch its progress, move it to the background, or cancel
-   * it through the `clone-jobs:*` channels. Must pass `validateId()`.
-   */
   jobId?: string;
 }
 
@@ -5100,7 +3511,6 @@ export interface ConvertWorkspaceTypeRequest {
 export interface AddRepoToWorkspaceRequest {
   workspaceId: string;
   repoPath: string;
-  /** @deprecated Use the applyWorkspaceSourceChanges flow instead. */
   addToSourceControl?: boolean;
 }
 
@@ -5114,10 +3524,6 @@ export interface RemoveRepoFromWorkspaceRequest {
   repoId: string;
 }
 
-/**
- * CAN-10087: names one App Advisor `dispatch_action` relay that a renderer is
- * running, by its request id within its origin chat.
- */
 export interface RelayedActionReference {
   requestId: string;
   originChatId: string;
@@ -5125,107 +3531,33 @@ export interface RelayedActionReference {
 
 export interface CreateWorkspaceWorktreeRequest extends SidebarItemGroupCreationOptions {
   workspaceId: string;
-  /**
-   * CAN-10087: the agent action relay this create runs for. Main reads the
-   * calling chat, and so any creating Bot, from its own record of that relay;
-   * a request never carries a creator.
-   */
   relayedAction?: RelayedActionReference;
-  /** Generated worktree names to reserve (names, despite the field name). */
   existingWorktreeIds: string[];
-  /**
-   * A client-claimed worktree id: a UUID no worktree holds becomes the new
-   * worktree's id, so a pending row keeps it. A generator-shaped name is
-   * taken as `worktreeName`. Otherwise the host picks; the response id is
-   * authoritative. A malformed id is rejected.
-   */
   worktreeId?: string;
-  /**
-   * A client-claimed checkout name, the new worktree's `displayName`,
-   * honored when free and generator-shaped for this host's mode; otherwise
-   * the host names the worktree. A malformed name is rejected.
-   */
   worktreeName?: string;
-  /** Use this worktree as the base. Mutually exclusive with baseBranch and existingBranch. */
   baseWorktreeId?: string;
-  /**
-   * Create a new branch from this base, or track this base while checking out
-   * existingBranch. Mutually exclusive with baseWorktreeId.
-   */
   baseBranch?: string;
-  /**
-   * Check out an existing branch. Mutually exclusive with baseWorktreeId;
-   * when baseBranch is also supplied, checkout intent wins and baseBranch is
-   * persisted as the tracked comparison base.
-   */
   existingBranch?: string;
-  /**
-   * Check out this branch when it exists locally or on origin; otherwise
-   * create it. Resolution happens inside backend worktree creation.
-   */
   suggestedBranch?: string;
-  /**
-   * Create the new worktree's branch with this exact name instead of an
-   * auto-generated one.
-   * Mutually exclusive with existingBranch and suggestedBranch.
-   */
   branchName?: string;
 }
 
-export interface WorkspaceWorktreeRepairIssue {
-  code:
-    | 'missing-gitignore'
-    | 'invalid-gitignore'
-    | 'missing-canopy-json'
-    | 'invalid-canopy-json'
-    | 'missing-claude-md'
-    | 'invalid-agents-md';
-  message: string;
-  blocking: boolean;
-}
-
-/** `id` is the new worktree's ID (its UUID); `displayName` is its name. */
 export type CreateWorkspaceWorktreeResponse =
   | {
       id: string;
       displayName: string;
       branchName: string;
-      /**
-       * Canonical WorktreeData.createdAt persisted during Phase A. Deferred
-       * Phase B uses this as its freshness token, so renderer persistence must
-       * preserve this exact value.
-       */
       createdAt: string;
       trackedRepoBaseBranches?: Record<string, string>;
       needsRepair?: false;
       repairIssues?: undefined;
-      /** CAN-10290 S2b: see {@link CreateWorktreeResponse.botHold}. */
       botHold?: true;
-      /**
-       * Set to `'git-pending'` when Phase A persisted the worktree and Phase B
-       * (git operations) is running in the background. Renderer should mark
-       * the worktree as "setting up" and queue dependent work until a
-       * `worktree:git-ready` event arrives. Absent = ready.
-       *
-       * Not present on the `needsRepair: true` branch because Phase A's
-       * reservation is rolled back when the multi-repo repair short-circuit
-       * fires.
-       */
       setupPhase?: 'git-pending' | 'git-ready';
     }
-  /**
-   * Synchronous repair short-circuit for the NON-deferred (CLI) path only.
-   * Deferred desktop creations return `setupPhase: 'git-pending'` and instead
-   * surface a required repair asynchronously via the
-   * `IPC_CHANNELS.worktreeNeedsRepair` event once Phase B adds the root
-   * checkout (see {@link WorktreeNeedsRepairEvent}). This branch never appears
-   * on the deferred (`deferGitSetup: true`) code path.
-   */
   | {
       id: string;
       displayName: string;
       branchName: string;
-      /** Reservation identity retained for internal needs-repair cleanup. */
       createdAt?: string;
       trackedRepoBaseBranches?: Record<string, string>;
       existingBranch?: string;
@@ -5237,59 +3569,31 @@ export interface ArchiveWorkspaceWorktreeRequest {
   workspaceId: string;
   worktreeId: string;
   expectedCreatedAt?: string;
-  /** Branch identity displayed when the destructive archive was confirmed. */
   expectedBranchName?: string;
-  /**
-   * Per-action local branch choice. True confirms deletion even when the
-   * branch is not fully merged. When omitted, the saved archive preference
-   * remains the merged-only fallback for non-interactive callers.
-   */
   deleteBranch?: boolean;
-  /** Commit the retained archive with retention locking already enabled. */
   lockAfterArchive?: boolean;
-  /**
-   * Delete without retention only when main confirms the worktree path is
-   * missing. A present path keeps the normal retention window.
-   */
   deleteWithoutRetentionIfMissing?: boolean;
-  /** Remaining worktree ids in the order to persist after this archive. */
   remainingWorktreeOrder?: string[];
-  /** Persisted survivor order observed before asynchronous archive cleanup. */
   expectedRemainingWorktreeOrder?: string[];
-  /** Resolve an ordinary refusal with its discard description (CAN-5334). */
   typedRefusal?: boolean;
-  /**
-   * Run the configured teardown scripts inside the archive, after admission,
-   * so a refused archive runs none (CAN-4098). A teardown failure rejects
-   * the call with nothing removed. Omitted: no teardown, as before.
-   *
-   * Precondition for any caller that sends it: the archive does not stop the
-   * worktree's running scripts or hooks before the teardown runs, as the
-   * renderer does today, so stop them first or the teardown can meet a held
-   * port or lock. A hosted client must not forward this field without a
-   * remote-surface review, since it runs host scripts.
-   */
   runTeardown?: boolean;
 }
 
 export interface DeleteWorkspaceRequest {
+  confirmedRepositories?: ConfirmedRepositories;
   discardPendingRecovery?: ProjectDeletionPendingRecovery[];
   workspaceId: string;
-  /** CAN-5337: the interrupted deletion the user confirmed superseding. */
   supersedeInterruptedDeletion?: string;
 }
 
 export interface DeleteProjectRequest {
   discardPendingRecovery?: ProjectDeletionPendingRecovery[];
   projectId: string;
-  /** CAN-5337: the interrupted deletion the user confirmed superseding. */
   supersedeInterruptedDeletion?: string;
 }
 
-/** `workspace:delete-discard-describe`: read-only (CAN-5337). */
 export interface ProjectDeletionDiscardDescribeRequest {
   workspaceId: string;
-  /** CAN-5338: also list blocking retained archives. */
   retainedArchives?: boolean;
 }
 
@@ -5324,7 +3628,6 @@ export interface AdhocMultiRepoJoinOption {
   isMultiRepo: boolean;
   repoCount: number;
   temporary: boolean;
-  /** Single-repo path used to resolve the canonical project icon. */
   repoPath?: string;
 }
 
@@ -5332,16 +3635,6 @@ export interface AdhocMultiRepoJoinOptionsResponse {
   options: AdhocMultiRepoJoinOption[];
 }
 
-/**
- * Per-repo mapping describing how a source repo (if any) maps to a destination
- * repo after combine. The renderer uses this to remap repo ids and file paths
- * for selected repos, file tabs, and chat tab metadata.
- *
- * - `sourceRepoId` is undefined for repos that come only from the join
- *   workspace (newly created in destination).
- * - `oldWorktreePath` is undefined for repos that had no source checkout
- *   (newly created).
- */
 export interface AdhocMultiRepoRepoMapping {
   sourceRepoId?: string;
   destinationRepoId: string;
@@ -5351,19 +3644,6 @@ export interface AdhocMultiRepoRepoMapping {
   newWorktreePath: string;
 }
 
-/**
- * Response payload for the combine IPC. Contains everything the renderer
- * needs to migrate stateful UI (chat tabs, file tabs, selected repos) onto
- * the destination workspace without re-running identity matching.
- *
- * - `filePathRewrites` is ordered with the longest `fromRoot` first; the
- *   renderer applies the rewrites in order, so the backend owns the ordering
- *   guarantee.
- * - `selectedRepoIdRewrites` maps source repo id → destination repo id.
- * - `sourceRootRepoIdRewrite` is set when a root-scoped source chat actually
- *   represented a single-repo workspace and must become child-repo scoped in
- *   the destination multi-repo workspace.
- */
 export interface AdhocMultiRepoCombineResponse {
   sourceWorkspaceId: string;
   sourceWorktreeId: string;
@@ -5382,12 +3662,6 @@ export interface AdhocMultiRepoCombineResponse {
   removedTemporaryWorkspaceId?: string;
 }
 
-// ---------------------------------------------------------------------------
-// Adhoc existing-worktree join (join an existing worktree from another
-// workspace into a combined adhoc worktree). Dedicated contracts — the
-// workspace-join channel above is intentionally not overloaded.
-// ---------------------------------------------------------------------------
-
 export interface ExistingWorktreeJoinOptionsRequest {
   sourceWorkspaceId: string;
   sourceWorktreeId: string;
@@ -5399,11 +3673,6 @@ export type ExistingWorktreeJoinBusyReason =
   | 'setup-pending'
   | 'health-issue';
 
-/**
- * One repo present in both the source worktree's workspace and the candidate
- * worktree's workspace (matched by repo identity). "Has changes" means
- * uncommitted changes OR commits ahead of the tracked base branch.
- */
 export interface ExistingWorktreeJoinRepoOverlap {
   repoName: string;
   sourceHasChanges: boolean;
@@ -5416,17 +3685,8 @@ export interface ExistingWorktreeJoinCandidate {
   workspaceId: string;
   worktreeId: string;
   branchName: string;
-  /**
-   * Set when the worktree cannot be joined right now. Overlap conflicts
-   * (both sides dirty) are derived client-side from `repoOverlaps` instead.
-   */
   busyReason?: ExistingWorktreeJoinBusyReason;
   repoOverlaps: ExistingWorktreeJoinRepoOverlap[];
-  /**
-   * True when the candidate contributes at least one repo the source worktree
-   * does not already have. When false and every overlap is won by the source
-   * (target clean), the join would be a no-op and is disabled client-side.
-   */
   addsNewRepo: boolean;
 }
 
@@ -5435,11 +3695,8 @@ export interface ExistingWorktreeJoinWorkspaceGroup {
   workspaceName: string;
   color: string;
   isMultiRepo: boolean;
-  /** Repo count used for the "X repos" subtitle (1 for single-repo). */
   repoCount: number;
-  /** True when the workspace is a temporary adhoc multi-repo workspace. */
   temporary: boolean;
-  /** Single-repo path used to resolve the canonical project icon. */
   repoPath?: string;
   candidates: ExistingWorktreeJoinCandidate[];
 }
@@ -5452,17 +3709,10 @@ export interface AdhocExistingWorktreeCombineRequest {
   sourceWorkspaceId: string;
   sourceWorktreeId: string;
   joinWorkspaceId: string;
-  /** The specific existing worktree being consumed (not just a workspace to draw repos from). */
   joinWorktreeId: string;
   mode: AdhocMultiRepoMode;
 }
 
-/**
- * Migration payload for the consumed (joined) worktree, mirroring the
- * source-side fields of `AdhocMultiRepoCombineResponse` so the renderer can
- * run the same chat-tab migration for the joined worktree's tabs. The
- * mirrored fields are `Pick`ed so their shapes cannot drift.
- */
 export type AdhocJoinedWorktreeMigration = {
   workspaceId: string;
   worktreeId: string;
@@ -5481,55 +3731,23 @@ export interface AdhocExistingWorktreeCombineResponse extends AdhocMultiRepoComb
   joinedWorktree: AdhocJoinedWorktreeMigration;
 }
 
-/**
- * Request shape for promoting a temporary multi-repo workspace into a
- * permanent one. Resolves with the updated {@link MultiRepoSidebarItem};
- * error semantics are defined by the backend plan.
- */
 export interface PromoteTemporaryWorkspaceRequest {
   workspaceId: string;
   name: string;
 }
-
-// ---------------------------------------------------------------------------
-// Temporary multi-repo workspace split flow
-//
-// Splitting dissolves a temporary multi-repo workspace worktree back into
-// per-repo single-repo workspace worktrees. Each child repo is either kept
-// ("split" — its checkout moves to a new worktree in that repo's single-repo
-// workspace) or removed (hard-deleted or archived, depending on the
-// destination workspace's deletion retention config).
-// ---------------------------------------------------------------------------
 
 export interface SplitTemporaryWorkspacePreviewRequest {
   workspaceId: string;
   worktreeId: string;
 }
 
-/**
- * How a removed (not-split) child repo is handled: `archive` captures an
- * archived container in the destination single-repo workspace (the normal
- * archive flow); `delete` removes the checkout permanently. Derived from the
- * destination workspace's `archiveRetentionDays` (a repo without an existing
- * destination workspace uses the default retention, so it archives).
- */
 export type SplitTemporaryWorkspaceRemovalMode = 'archive' | 'delete';
 
 export interface SplitTemporaryWorkspaceItemSummaryEntry {
   title: string;
-  /**
-   * Marks an archived chat in the chat list — rendered with an archive icon
-   * in the counter tooltip. Archived chats migrate with their repo like live
-   * chats do.
-   */
   archived?: boolean;
 }
 
-/**
- * Compact per-kind item summary for the split modal's counters: total count
- * plus up to {@link SPLIT_ITEM_SUMMARY_TITLE_LIMIT} display entries for the
- * tooltip list (the remainder renders as "N more…").
- */
 export interface SplitTemporaryWorkspaceItemSummary {
   count: number;
   entries: SplitTemporaryWorkspaceItemSummaryEntry[];
@@ -5541,29 +3759,16 @@ export interface SplitTemporaryWorkspacePreviewRepo {
   repoId: string;
   repoName: string;
   repoPath: string;
-  /** Existing destination workspace id; absent when one will be created. */
   destinationWorkspaceId?: string;
   destinationWorkspaceName: string;
   removalMode: SplitTemporaryWorkspaceRemovalMode;
-  /** Chats whose working directory is this repo's checkout. */
   chats: SplitTemporaryWorkspaceItemSummary;
-  /** Pipeline executions whose cwd is inside this repo's checkout. */
   pipelines: SplitTemporaryWorkspaceItemSummary;
-  /** Tracked plans owned by this repo (via source repo or linked execution). */
   plans: SplitTemporaryWorkspaceItemSummary;
 }
 
-/**
- * Items tied to the workspace root (the parent working directory) rather than
- * any child repo. The split modal always shows a leading "Project Root" row
- * because the physical root can also contain unmanaged files that are not
- * represented by these summaries. Its action is Archive (an archived entry
- * holding managed state and physical root files) or Delete.
- */
 export interface SplitTemporaryWorkspacePreviewRoot {
-  /** Always true while source-root teardown may remove unmanaged files. */
   present: boolean;
-  /** Whether the temporary workspace can retain these items in an archive. */
   canArchive: boolean;
   chats: SplitTemporaryWorkspaceItemSummary;
   pipelines: SplitTemporaryWorkspaceItemSummary;
@@ -5572,11 +3777,6 @@ export interface SplitTemporaryWorkspacePreviewRoot {
 }
 
 export interface SplitTemporaryWorkspacePreviewResponse {
-  /**
-   * Opaque main-process revision for the exact previewed repository,
-   * destination, retention, and persisted-item state. Destructive approval
-   * must present this revision and execution revalidates it.
-   */
   previewRevision: string;
   repos: SplitTemporaryWorkspacePreviewRepo[];
   root: SplitTemporaryWorkspacePreviewRoot;
@@ -5587,24 +3787,9 @@ export type SplitTemporaryWorkspaceSelection = 'split' | 'remove';
 export interface SplitTemporaryWorkspaceRequest {
   workspaceId: string;
   worktreeId: string;
-  /** Per-repo selection keyed by repo id; missing repos default to `split`. */
   selections: Record<string, SplitTemporaryWorkspaceSelection>;
-  /**
-   * What happens to items tied to the workspace root (root-scoped chats,
-   * pipelines, plans, and attachments): `archive` retains them as an
-   * archived entry of the temporary workspace (children are not included —
-   * repo-scoped items travel with their repos); `delete` (the default when
-   * absent) removes them with the source worktree teardown. `archive` is
-   * rejected before migration when deletion retention is unavailable.
-   */
   rootAction?: 'archive' | 'delete';
-  /**
-   * Main-process-issued, short-lived approval for an effective permanent
-   * deletion. Created only by the explicit split-dialog confirmation path and
-   * consumed once against the exact preview/configuration fingerprint.
-   */
   destructiveApprovalToken?: string;
-  /** Revision displayed by the split dialog before destructive approval. */
   previewRevision?: string;
 }
 
@@ -5616,15 +3801,9 @@ export type SplitTemporaryWorkspaceDestructiveApprovalRequest = Omit<
 };
 
 export interface SplitTemporaryWorkspaceDestructiveApprovalResponse {
-  /** Null when the effective preview contains no permanent deletion. */
   approvalToken: string | null;
 }
 
-/**
- * Where the renderer lands after a split: the first split repo's new
- * worktree, else the first archived repo's destination workspace, else the
- * home screen.
- */
 export type SplitTemporaryWorkspaceNavigationTarget =
   | { kind: 'worktree'; workspaceId: string; worktreeId: string }
   | { kind: 'workspace'; workspaceId: string }
@@ -5635,22 +3814,9 @@ export interface SplitTemporaryWorkspaceResultEntry {
   repoName: string;
   disposition: 'split' | 'archived' | 'deleted';
   destinationWorkspaceId?: string;
-  /** Present only for `split` results (archived worktrees are torn down). */
   destinationWorktreeId?: string;
 }
 
-/**
- * Fast-phase response for the split IPC. The backend validates the request,
- * creates missing destination workspaces, and reserves the split destination
- * worktrees as `setupPhase: 'git-pending'` rows, then returns immediately;
- * checkout moves, archives, deletes, and source teardown continue in the
- * background. `results` therefore reflect the *planned* dispositions — the
- * authoritative outcome arrives on
- * `IPC_CHANNELS.workspaceSplitTemporaryComplete`
- * ({@link SplitTemporaryWorkspaceCompleteEvent}), and each split destination
- * additionally receives a normal `worktree:git-ready` event once its checkout
- * move lands.
- */
 export interface SplitTemporaryWorkspaceResponse {
   success: boolean;
   results: SplitTemporaryWorkspaceResultEntry[];
@@ -5658,30 +3824,16 @@ export interface SplitTemporaryWorkspaceResponse {
   navigationTarget: SplitTemporaryWorkspaceNavigationTarget;
 }
 
-/**
- * Broadcast on `IPC_CHANNELS.workspaceSplitTemporaryComplete` when the
- * background phase of a split finishes (successfully or not).
- *
- * On failure the backend has already rolled reversible work back (checkout
- * moves reversed, reserved destination rows and freshly created destination
- * workspaces removed); `error` is a plain pre-stringified message.
- */
 export interface SplitTemporaryWorkspaceCompleteEvent {
   workspaceId: string;
   worktreeId: string;
   success: boolean;
   results: SplitTemporaryWorkspaceResultEntry[];
   warnings: string[];
-  /** Present when root-tied items existed: how the workspace root was handled. */
   rootDisposition?: 'archived' | 'deleted';
   removedTemporaryWorkspaceId?: string;
   removedTemporaryWorkspaceName?: string;
   error?: string;
-}
-
-export interface WorkspaceInitGitRequest {
-  workspaceId: string;
-  repoName?: string;
 }
 
 export interface WorkspaceInitGitResponse {
@@ -5690,74 +3842,9 @@ export interface WorkspaceInitGitResponse {
   warnings: WorkspaceSourceWarning[];
 }
 
-export interface WorkspaceAttachOriginRequest {
-  workspaceId: string;
-  remoteUrl: string;
-}
-
-export interface WorkspaceImportFromRepoRequest {
-  repoPath: string;
-}
-
 export interface WorkspaceImportFromRepoResponse extends ScriptActionsAddMetadata {
   workspace: MultiRepoSidebarItem;
   clonedRepoIds: string[];
-}
-
-export interface WorkspaceRepairWorktreeRequest {
-  workspaceId: string;
-  worktreeId: string;
-  branchName: string;
-  /** Original existing local/remote branch target, when repair follows one. */
-  existingBranch?: string;
-  restoreClaudeMd?: boolean;
-  trackedRepoBaseBranches?: Record<string, string>;
-}
-
-export interface WorkspaceRepairWorktreeResponse {
-  id: string;
-  branchName: string;
-  /** Set when the repair completed a retained creation: that row's incarnation. */
-  createdAt?: string;
-  trackedRepoBaseBranches?: Record<string, string>;
-}
-
-export interface WorkspaceSettingsDataRequest {
-  workspaceId: string;
-  worktreeId?: string;
-}
-
-export type WorkspaceReadinessIssueCode =
-  | 'configure-scripts'
-  | 'configure-hooks'
-  | 'configure-agent-instructions'
-  | 'recovery-required';
-
-/**
- * Lightweight, deterministic repository-readiness recommendation surfaced for
- * Code workspaces. These are advisory integration opportunities, not
- * workspace-drift errors: the repository remains usable while any issue is
- * present.
- */
-export interface WorkspaceReadinessIssue {
-  /** Content-free manual recovery diagnostics; no automatic fix is authorized. */
-  recovery?: {
-    workspaceId: string;
-    worktreeId?: string;
-    operationId?: string;
-    phase: string;
-    checkoutPath: string;
-    repositoryPath: string;
-    branchName: string;
-  };
-  code: WorkspaceReadinessIssueCode;
-  title: string;
-  message: string;
-  /** Child-repo id for multi-repo workspaces; absent for single-repo projects. */
-  repoId?: string;
-  repoName: string;
-  /** Prompt for a fix chat, or null for evidence-only issues with no Fix action. */
-  fixPrompt: string | null;
 }
 
 export interface ReadWorkspaceReadinessRequest {
@@ -5767,7 +3854,6 @@ export interface ReadWorkspaceReadinessRequest {
 
 export interface ReadWorkspaceReadinessResponse {
   issues: WorkspaceReadinessIssue[];
-  /** True only when every requested checkout was inspected. Older hosts omit it. */
   complete?: boolean;
 }
 
@@ -5783,12 +3869,6 @@ export interface WorkspaceDriftIssue {
   message: string;
   blocking: boolean;
   repoId?: string;
-}
-
-export interface WorkspaceDriftSummary {
-  hasDrift: boolean;
-  blockingIssueCount: number;
-  warningIssueCount: number;
 }
 
 export interface ReadWorkspaceDriftSummaryRequest {
@@ -5822,10 +3902,6 @@ export interface SaveDefaultPluginsRequest {
   projectId: string;
   defaultPluginSelections: ChatTabPluginSelections;
   alwaysShow?: boolean;
-  /**
-   * The workspace revision the selections were computed from: a newer
-   * workspace refuses the save (CAN-8553). Without it the save is unchecked.
-   */
   expectedRevision?: number;
 }
 
@@ -5840,13 +3916,9 @@ export interface CreateChatProjectResponse {
 export interface CreateOrgCoworkProjectRequest {
   organizationId: string;
   name: string;
-  /** Applies only when creating a new organization definition. */
   privateMemory?: boolean;
-  /** Existing folder to attach. Omit to create an app-managed workspace. */
   folderPath?: string;
-  /** Curated Blueprint identity selected before creation. */
   blueprint?: { externalId: string; contentHash: string };
-  /** Existing server definition to resume after local setup failed. */
   organizationProjectId?: string;
 }
 
@@ -5874,7 +3946,6 @@ export interface DesktopBlueprintCatalogEntry {
   externalId: string;
   contentHash: string;
   document: SharedWorkspaceTemplateDocument;
-  /** Non-portable capabilities the recipient must configure locally. */
   requirements?: PipelinePackageEnvironmentRequirement[];
 }
 
@@ -5893,15 +3964,10 @@ interface ChatProjectFromTemplateSource {
       package: PipelinePackageSummary;
     }>;
   };
-  /** Curated Blueprints are reusable seeds and never claim install lineage. */
   curated?: boolean;
   name?: string;
 }
 
-/**
- * A new shared-template copy is Personal, so the request takes no owner.
- * If an existing copy is returned, its recorded owner determines its context.
- */
 export const SHARED_WORKSPACE_TEMPLATE_CREATE_DESTINATION =
   PERSONAL_WORKSPACE_CONTEXT;
 
@@ -5939,7 +4005,6 @@ export interface ChatProjectTemplatePackageCommitRequest {
 }
 
 export interface ChatProjectTemplatePackageReadinessRequest {
-  /** Main Blueprint package followed by any pinned per-skill packages. */
   packages: PipelinePackageSummary[];
 }
 
@@ -5958,7 +4023,6 @@ export interface ChatProjectTemplateDocumentRequest {
 
 export interface ChatProjectTemplateDocumentResult {
   document: SharedWorkspaceTemplateDocument;
-  /** `mcpServers`: device-only servers were left out; account servers travel. */
   omitted: { mcpServers: boolean; unresolvedRefs: string[] };
 }
 
@@ -5988,13 +4052,13 @@ export interface UpdateChatProjectRequest {
   autoArchiveDays?: number | null;
   alwaysShow?: boolean;
   starterPrompts?: WorkspaceTemplateStarterPrompt[];
-  /** Null deletes the cowork start page. */
   startPage?: ProjectStartPage | null;
 }
 
 export interface DeleteChatProjectRequest {
   projectId: string;
   chatDisposition: 'move' | 'delete';
+  confirmedRepositories?: ConfirmedRepositories;
 }
 
 export interface ChatProjectListResponse {
@@ -6011,7 +4075,6 @@ export interface ChatProjectClaudeMdResponse {
   content: string;
   fileName: ChatProjectInstructionFileName;
   layout: 'create-counterpart' | 'alias' | 'mirrors' | 'divergent';
-  /** Opaque observation of both entries, contents and application save epoch. */
   revision: string;
 }
 
@@ -6030,14 +4093,9 @@ export type SaveChatProjectClaudeMdResult =
       savedFiles: ChatProjectInstructionFileName[];
       failedFile: ChatProjectInstructionFileName;
       stage: 'primary' | 'mirror' | 'counterpart';
-      /** A failed write may have changed some bytes of failedFile. */
       failedFileMayHaveChanged: boolean;
       message: string;
     };
-
-export interface WorkspaceClaudeMdRequest {
-  workspaceId: string;
-}
 
 export interface SaveWorkspaceClaudeMdRequest {
   workspaceId: string;
@@ -6050,17 +4108,13 @@ export interface UpdateWorkspaceMetadataRequest {
   color?: string;
   pinned?: boolean;
   itemSortMode?: SidebarSortMode;
-  /**
-   * The workspace revision the caller holds from `projects:load`; a stale
-   * one is refused as a revision conflict. Absent leaves the edit unchecked.
-   */
+  issueTracker?: IssueTrackerConnection | null;
   expectedRevision?: number;
 }
 
 export interface ReorderWorkspacesRequest {
   activeWorkspaceId: string;
   overWorkspaceId: string;
-  /** The workspaces collection revision from `projects:load`, when held. */
   expectedRevision?: number;
 }
 
@@ -6072,11 +4126,6 @@ export interface ReorderWorktreesRequest {
 
 export interface ReadWorkspaceScriptsRequest {
   workspaceId: string;
-}
-
-export interface MergeWorkspaceScriptsRequest {
-  workspaceId: string;
-  commands: Record<string, string>;
 }
 
 export type DetectedAppCategory =
@@ -6092,54 +4141,24 @@ export interface DetectedApp {
   icon: string;
 }
 
-/**
- * Shape of a candidate the main process probes for during app detection.
- *
- * Surfaced as a shared type so both sides of the IPC boundary describe
- * candidates with the same shape (the renderer never sees these directly,
- * but tests and tooling import the type).
- *
- * Either `appName` (macOS `open -a` target) or `executableNames` (Windows
- * PATH search) must be populated; both may coexist for cross-platform apps.
- */
 export interface AppCandidate {
   id: string;
   name: string;
-  /** macOS-only: the bundle display name passed to `open -a`. */
   appName?: string;
-  /** Windows-only: executable basenames to probe on `PATH`. */
   executableNames?: string[];
-  /** Filesystem paths probed to detect the app. */
   appPaths: string[];
   category: DetectedAppCategory;
 }
 
-/**
- * The fully-resolved command the main process executes to launch an app.
- *
- * Returned to the renderer (and used by tests) so the spawn surface is
- * explicit and platform-independent.
- */
 export interface AppLaunchSpec {
   id: string;
   name: string;
-  /** Absolute path or PATH-resolvable executable name. */
   command: string;
-  /** Argument list — already includes the target directory when applicable. */
   args: string[];
-  /** Optional process working directory for apps that should inherit cwd. */
   cwd?: string;
-  /** Launch through the platform shell. Useful for visible Windows consoles. */
   shell?: boolean;
 }
 
-/**
- * Error message thrown by the `worktreeOpenIn` IPC handler when the renderer
- * requests launching an app that is no longer installed. The renderer relies
- * on this exact message to drive its "refresh the Applications settings"
- * recovery flow; do NOT change the wording without updating the renderer
- * matcher in the same change.
- */
 export const APP_LAUNCH_NO_LONGER_AVAILABLE_MESSAGE =
   'Application is no longer available. Refresh the Applications settings and try again.';
 
@@ -6160,19 +4179,6 @@ export interface ListWorktreeRepoEntriesRequest {
   worktreeId: string;
 }
 
-export interface WorktreeRepoEntryData {
-  repoId: string;
-  repoName: string;
-  repoPath: string;
-}
-
-/**
- * Role options offered by the onboarding role/intent step (CAN-1009). Same
- * bounded-id contract as `ATTRIBUTION_SOURCES`.
- */
-// Re-exported from `@canopy/protocol` so the web app can share this vocabulary
-// without importing desktop-shared (which it must not). Curated plugin role
-// targeting and this onboarding step must agree on one closed set.
 export { PROFILE_ROLES, type ProfileRoleId };
 
 export type OsNotificationNamedSound =
@@ -6186,21 +4192,10 @@ export interface OsNotificationShowRequest {
   title: string;
   body: string;
   silent?: boolean;
-  /**
-   * Name of a system sound: a macOS sound under `/System/Library/Sounds/`
-   * (e.g. `"Ping"`) or a Windows notification sound (e.g. `"Mail"`). The main
-   * process ignores a name the current platform does not offer. When absent
-   * and `silent` is false, the OS default alert sound plays.
-   */
   sound?: OsNotificationNamedSound;
-  /**
-   * Close this banner when a paired computer's access ends (CAN-8306): set on
-   * a paired computer's chat banners, never naming the computer.
-   */
   closeOnTeardown?: true;
 }
 
-/** The most banner ids one `os-notification:close` takes (CAN-8306). */
 export const OS_NOTIFICATION_CLOSE_MAX_IDS = 256;
 
 export interface OsNotificationShowResponse {
@@ -6208,28 +4203,8 @@ export interface OsNotificationShowResponse {
   reason?: 'unsupported' | 'error';
 }
 
-/**
- * Result of the notification opt-in (CAN-2793).
- *
- * Turning the preference on is not enough to know anything works: Electron
- * offers no permission API, so the OS prompt only appears when a notification
- * is actually posted, and a refusal arrives asynchronously on the `failed`
- * event. The opt-in therefore posts a real confirmation notification and
- * reports what happened to it.
- */
 export interface OsNotificationOptInResponse {
-  /**
-   * Whether the preference is now on. Always `true` on a resolved call -- a
-   * failed write rejects the IPC rather than resolving with `false`. Kept
-   * explicit so callers set their local state from the result rather than
-   * assuming.
-   */
   enabled: boolean;
-  /**
-   * Whether the confirmation notification was presented. `false` with
-   * `reason: 'os-denied'` is the case worth surfacing: Canopy's gate is open
-   * and the OS's is shut.
-   */
   delivered: boolean;
   reason?: 'os-denied' | 'unsupported' | 'error';
 }
@@ -6238,60 +4213,26 @@ export interface OsNotificationClickEvent {
   id: string;
 }
 
-/**
- * Why the saved OS focus shortcut is not registered (CAN-1963).
- *
- * - `in-use`: the OS refused the registration, which Electron reports when
- *   another process already holds the chord.
- * - `reserved`: the chord is on the platform's reserved list (⌘Space,
- *   ⌘Tab, Ctrl+Alt+Del, …); Electron would "register" it but the OS keeps
- *   it, so it is refused before reaching Electron.
- * - `needs-modifier`: the chord would intercept ordinary typing.
- * - `invalid`: the chord does not parse (or Electron threw on it).
- */
 export type GlobalFocusShortcutFailureReason =
   | 'in-use'
   | 'reserved'
   | 'needs-modifier'
   | 'invalid';
 
-/**
- * Live registration state of the OS focus shortcut, owned by the main
- * process (`lifecycle/global-focus-shortcut.ts`) and pushed on
- * `global-focus-shortcut:status-changed`. `registered` is the OS's answer,
- * not the preference: a chord can be enabled and saved yet unregistered
- * because another application holds it.
- */
 export interface GlobalFocusShortcutStatus {
   enabled: boolean;
-  /** Saved chord in canonical accelerator form. */
   accelerator: string;
-  /** Whether the saved chord is currently registered with the OS. */
   registered: boolean;
-  /** Present only while enabled and not registered. */
   failure?: GlobalFocusShortcutFailureReason;
-  /**
-   * ISO-8601 stamp of the first time the OS delivered the chord for the
-   * current registration during this launch. Electron cannot tell whether
-   * another app silently owns a chord, so this is the only proof the binding
-   * actually works; it resets whenever the registration is released.
-   */
   lastTriggeredAt?: string;
   platform: 'darwin' | 'win32' | 'linux';
 }
 
 export interface GlobalFocusShortcutUpdateRequest {
   enabled?: boolean;
-  /** Any accelerator spelling; canonicalized and validated main-side. */
   accelerator?: string;
 }
 
-/**
- * Result of `global-focus-shortcut:update`. On `ok: false` nothing was
- * persisted: the previously saved chord (if any) is still registered and
- * `status` describes that restored state, while `accelerator` names the
- * chord that was refused so the UI can keep it in the recorder.
- */
 export type GlobalFocusShortcutUpdateResponse =
   | { ok: true; status: GlobalFocusShortcutStatus }
   | {
@@ -6301,54 +4242,26 @@ export type GlobalFocusShortcutUpdateResponse =
       status: GlobalFocusShortcutStatus;
     };
 
-/** Preload surface for the OS focus shortcut: `window.api.globalFocusShortcut`. */
 export interface GlobalFocusShortcutApi {
   getStatus: () => Promise<GlobalFocusShortcutStatus>;
   update: (
     request: GlobalFocusShortcutUpdateRequest,
   ) => Promise<GlobalFocusShortcutUpdateResponse>;
-  /** Subscribe to status pushes. Returns an unsubscribe function. */
   onStatusChanged: (
     cb: (status: GlobalFocusShortcutStatus) => void,
   ) => () => void;
 }
 
-/**
- * Why launch at sign-in cannot be managed from this build (CAN-3449).
- *
- * - `platform`: the OS has no supported registration (Linux).
- * - `development-build`: an unpackaged build would register the bare
- *   Electron binary instead of the app, so it never touches the OS.
- */
 export type LaunchAtLoginUnsupportedReason = 'platform' | 'development-build';
 
-/**
- * The OS's own record of whether the app opens when the user signs in,
- * owned by the main process (`lifecycle/launch-at-login.ts`) and pushed on
- * `launch-at-login:status-changed`. There is no persisted preference: every
- * field is read back from the OS, so a change made in System Settings or
- * Task Manager shows up here.
- */
 export interface LaunchAtLoginStatus {
   platform: 'darwin' | 'win32' | 'linux';
   supported: boolean;
-  /** Present only while `supported` is false. */
   unsupportedReason?: LaunchAtLoginUnsupportedReason;
-  /** The OS will open the app at sign-in. */
   enabled: boolean;
-  /**
-   * macOS only: registered, but the user still has to allow it under
-   * System Settings → General → Login Items (`SMAppService`
-   * `requires-approval`). `enabled` stays false until they do.
-   */
   pendingApproval: boolean;
 }
 
-/**
- * Result of `launch-at-login:set-enabled`. `status` is always the read-back
- * after the attempt, never the request: `refused` means the OS kept a
- * different state than the one asked for.
- */
 export type LaunchAtLoginSetResult =
   | { ok: true; status: LaunchAtLoginStatus }
   | {
@@ -6357,20 +4270,13 @@ export type LaunchAtLoginSetResult =
       status: LaunchAtLoginStatus;
     };
 
-/** Preload surface for launch at sign-in: `window.api.launchAtLogin`. */
 export interface LaunchAtLoginApi {
   getStatus: () => Promise<LaunchAtLoginStatus>;
   setEnabled: (enabled: boolean) => Promise<LaunchAtLoginSetResult>;
-  /** Opens Login Items (macOS) or Startup apps (Windows). Best-effort. */
   openSystemSettings: () => Promise<void>;
-  /** Subscribe to status pushes. Returns an unsubscribe function. */
   onStatusChanged: (cb: (status: LaunchAtLoginStatus) => void) => () => void;
 }
 
-/**
- * Sections of the Workflows edit shell (CAN-4072), shared by pipelines and
- * automations. App Advisor's `*.open_editor` actions accept one as `section`.
- */
 export const WORKFLOW_EDIT_SECTIONS = [
   'definition',
   'trigger',
@@ -6378,41 +4284,24 @@ export const WORKFLOW_EDIT_SECTIONS = [
 ] as const;
 export type WorkflowEditSection = (typeof WORKFLOW_EDIT_SECTIONS)[number];
 
-/** Why main is asking the renderer before it drops unsaved edits. */
 export type AppWindowConfirmCloseReason = 'close' | 'quit';
 
-/** Main → renderer: unsaved edits would be dropped by a close or quit. */
 export interface AppWindowConfirmCloseRequest {
   requestId: string;
   reason: AppWindowConfirmCloseReason;
 }
 
-/**
- * Renderer → main answer to {@link AppWindowConfirmCloseRequest}, sent in two
- * steps: `shown` once the unsaved-changes dialog is mounted, then `decided`
- * with the user's choice. Main only proceeds without an answer when `shown`
- * never arrives (a dead or hung renderer).
- */
 export type AppWindowConfirmCloseResponse =
   | { requestId: string; kind: 'shown' }
   | { requestId: string; kind: 'decided'; proceed: boolean };
 
-/** Answers one {@link AppWindowConfirmCloseRequest}. */
 export interface AppWindowConfirmCloseResponder {
-  /** Call as soon as the unsaved-changes dialog is visible. */
   acknowledgeShown: () => void;
-  /** `true` closes or quits; `false` keeps the window open for editing. */
   resolve: (proceed: boolean) => void;
 }
 
-/** Preload surface for main-window lifecycle: `window.api.appWindow`. */
 export interface AppWindowApi {
-  /**
-   * Reports whether the main window holds unsaved edits. While true, main
-   * asks through {@link onConfirmClose} before a window close or app quit.
-   */
   setUnsavedChanges: (dirty: boolean) => Promise<void>;
-  /** Subscribe to close/quit confirmation requests. Returns an unsubscribe. */
   onConfirmClose: (
     cb: (
       request: AppWindowConfirmCloseRequest,
@@ -6455,20 +4344,11 @@ export type {
 
 export interface ResolvedAgentModelConfig {
   thinkingLevel: ThinkingLevel;
-  /** Exact requested speed; always `standard` for non-Codex providers. */
   speed: CodexSpeed;
-  /** Derived projection: `speed === 'fast'`. */
   fastMode: boolean;
-  /** Requested Codex context window; absent means the model's own. */
   contextWindow?: CodexContextWindowSetting;
 }
 
-/**
- * Opt in to the sharing one feature needs. `organizationId` names the
- * organization whose work the feature serves; `null` asks for the personal
- * (`private`, "Just me") audience and is valid only for `shared-projects`.
- * Any other feature with `null` is refused as `invalid-request`.
- */
 export interface DataSharingOptInRequest {
   feature: DataSharingOptInFeature;
   organizationId: string | null;
@@ -6489,29 +4369,15 @@ export type DataSharingOptInResult =
     }
   | { status: 'refused'; reason: DataSharingOptInRefusal };
 
-/**
- * Raw session-event `data.type` the main process emits to authoritatively tell
- * the renderer whether a live session is routing through AI Credits (CAN-838).
- * Flows through the normal `IPC_CHANNELS.chatEvent` pipeline for every chat
- * surface, so a single target-keyed renderer store can drive the shared status
- * banner uniformly. This is the source of truth for "is this session routing",
- * replacing the renderer's per-tab inference now that routing is decided in main
- * (global on/on-quota) rather than only per-tab.
- */
 export const AI_CREDITS_ROUTING_STATUS_EVENT_TYPE = 'canopy_ai_credits_routing';
 
-/** Payload shape for {@link AI_CREDITS_ROUTING_STATUS_EVENT_TYPE} events. */
 export interface AiCreditsRoutingStatusEventData {
   type: typeof AI_CREDITS_ROUTING_STATUS_EVENT_TYPE;
-  /** True iff the session actually resolved gateway routing at spawn. */
   active: boolean;
-  /** True iff the account proxy serves the session; absent otherwise. */
   accountProxyRouted?: boolean;
-  /** Native harness the session runs on. */
   provider: AgentProviderType;
 }
 
-/** Narrow an emitted session-event payload to an AI Credits routing status. */
 export function isAiCreditsRoutingStatusEventData(
   value: unknown,
 ): value is AiCreditsRoutingStatusEventData {
@@ -6528,31 +4394,15 @@ function isAiCreditsRoutingStatusRecord(
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-/**
- * Raw session-event `data.type` the main process emits when a native provider
- * usage/rate limit is reached (CAN-838). Flows through `IPC_CHANNELS.chatEvent`
- * for every surface, so the shared target-keyed banner store can drive the
- * usage-limit banner uniformly — including surfaces (App Advisor) whose
- * transcript never runs the renderer's detection.
- */
 export const AI_CREDITS_USAGE_LIMIT_EVENT_TYPE = 'canopy_usage_limit_reached';
 
-/** Payload shape for {@link AI_CREDITS_USAGE_LIMIT_EVENT_TYPE} events. */
 export interface AiCreditsUsageLimitEventData {
   type: typeof AI_CREDITS_USAGE_LIMIT_EVENT_TYPE;
-  /** Native harness whose quota was reached. */
   provider: AgentProviderType;
-  /** Soonest quota-window reset (ms since epoch), when the provider reports it. */
   resetsAt?: number;
-  /**
-   * When main detected the limit (ms since epoch). It orders two
-   * interruptions' notices, as the saved notice's `detectedAt` does
-   * (CAN-8555).
-   */
   detectedAt?: number;
 }
 
-/** Narrow an emitted session-event payload to a usage-limit reached event. */
 export function isAiCreditsUsageLimitEventData(
   value: unknown,
 ): value is AiCreditsUsageLimitEventData {
@@ -6563,21 +4413,14 @@ export function isAiCreditsUsageLimitEventData(
   );
 }
 
-/**
- * Raw session-event `data.type` emitted when an AI Credits-routed turn reaches
- * the hosted gateway without a spendable billing source. This is distinct from
- * the pre-flight no-billing-source error, which also writes a transcript error.
- */
 export const AI_CREDITS_NO_BILLING_SOURCE_EVENT_TYPE =
   'canopy_ai_credits_no_billing_source';
 
-/** Payload shape for {@link AI_CREDITS_NO_BILLING_SOURCE_EVENT_TYPE}. */
 export interface AiCreditsNoBillingSourceEventData {
   type: typeof AI_CREDITS_NO_BILLING_SOURCE_EVENT_TYPE;
   provider: AgentProviderType;
 }
 
-/** Narrow an emitted session event to a runtime no-billing-source signal. */
 export function isAiCreditsNoBillingSourceEventData(
   value: unknown,
 ): value is AiCreditsNoBillingSourceEventData {
@@ -6588,42 +4431,22 @@ export function isAiCreditsNoBillingSourceEventData(
   );
 }
 
-/**
- * Raw session-event `data.type` the main process emits to drive the chat
- * transient-retry banner. When a chat turn fails with a transient provider
- * error (overload, provider 5xx, connection drop — classified as
- * `provider_temporarily_unavailable`), the main-process chat retry service
- * schedules automatic retries with backoff and pushes this state to the
- * renderer over the existing `IPC_CHANNELS.chatEvent` pipeline (no new
- * main→renderer channel). A single target-keyed renderer store drives the
- * banner from these events. `maxAttempts` mirrors
- * `CHAT_TRANSIENT_RETRY_MAX_ATTEMPTS` from `agent-failures/backoff`.
- */
 export const TRANSIENT_RETRY_STATE_EVENT_TYPE = 'canopy_transient_retry_state';
 
-/** Payload shape for {@link TRANSIENT_RETRY_STATE_EVENT_TYPE} events. */
 export interface TransientRetryStateEventData {
   type: typeof TRANSIENT_RETRY_STATE_EVENT_TYPE;
-  /** Native harness whose transient failure is being retried. */
   provider: AgentProviderType;
-  /** Whether a retry cycle is live; drives banner show/hide. */
   active: boolean;
-  /** 1-based current attempt. */
   attempt: number;
-  /** Total attempts before giving up; equals `CHAT_TRANSIENT_RETRY_MAX_ATTEMPTS`. */
   maxAttempts: number;
-  /** Epoch ms of the next scheduled retry, or `null` when exhausted. */
   nextRetryAt: number | null;
-  /** True once all attempts are used. */
   exhausted: boolean;
 }
 
-/** One live retry cycle returned when a renderer hydrates after loading. */
 export interface TransientRetryStateSnapshotEntry extends UsageLimitedChatTarget {
   data: TransientRetryStateEventData;
 }
 
-/** Narrow an emitted session-event payload to a transient-retry state event. */
 export function isTransientRetryStateEventData(
   value: unknown,
 ): value is TransientRetryStateEventData {
@@ -6663,38 +4486,20 @@ export function isTransientRetryStateEventData(
   return value.active ? value.nextRetryAt !== null : value.nextRetryAt === null;
 }
 
-/** Identifies a single chat within the usage-limited chats registry. */
-
-/**
- * Raw session-event `data.type` the main process emits while it is behind a
- * Codex provider: the age of the oldest provider frame main has received but
- * not yet ingested. Sent by the Codex session over the existing
- * `IPC_CHANNELS.chatEvent` pipeline, outside the admission and commit path,
- * so it reaches the renderer while a durable transcript write is held. Not
- * persisted and not part of canonical chat state.
- */
 export const INGESTION_LAG_EVENT_TYPE = 'canopy_ingestion_lag';
 
-/** One current sample of a chat's ingestion lag. */
 export interface ChatIngestionLag {
-  /** Age of the oldest frame main has not yet ingested, at `sampledAtMs`. */
   lagMs: number;
-  /** `provider`: the frame's own timestamp; `receipt`: main's receipt time. */
   source: 'provider' | 'receipt';
-  /** Main's clock when the sample was taken (epoch ms). */
   sampledAtMs: number;
-  /** The lane's catch-up episode is active (lag above its threshold). */
   catchingUp: boolean;
 }
 
-/** Payload shape for {@link INGESTION_LAG_EVENT_TYPE} events. */
 export interface ChatIngestionLagEventData {
   type: typeof INGESTION_LAG_EVENT_TYPE;
-  /** `null` clears the chat's lag. */
   lag: ChatIngestionLag | null;
 }
 
-/** Narrow an emitted session-event payload to an ingestion-lag event. */
 export function isChatIngestionLagEventData(
   value: unknown,
 ): value is ChatIngestionLagEventData {
@@ -6713,26 +4518,32 @@ export function isChatIngestionLagEventData(
   );
 }
 
-/**
- * Raw session-event `data.type` a provider session emits when the provider
- * predicts the person's next message after a completed turn (the
- * `prompt-suggestions` Labs experiment). Sent over the existing
- * `IPC_CHANNELS.chatEvent` pipeline, outside the admission and commit path,
- * like {@link INGESTION_LAG_EVENT_TYPE}. Not persisted and not part of
- * canonical chat state.
- */
+export const CHAT_NOTICE_EVENT_TYPE = 'canopy_chat_notice';
+
+export interface ChatNoticeEventData {
+  type: typeof CHAT_NOTICE_EVENT_TYPE;
+  text: string;
+}
+
+export function isChatNoticeEventData(
+  value: unknown,
+): value is ChatNoticeEventData {
+  return (
+    isRecord(value) &&
+    value.type === CHAT_NOTICE_EVENT_TYPE &&
+    typeof value.text === 'string' &&
+    value.text.trim().length > 0
+  );
+}
+
 export const PROMPT_SUGGESTION_EVENT_TYPE = 'canopy_prompt_suggestion';
 
-/** Payload shape for {@link PROMPT_SUGGESTION_EVENT_TYPE} events. */
 export interface PromptSuggestionEventData {
   type: typeof PROMPT_SUGGESTION_EVENT_TYPE;
-  /** The predicted next message, trimmed and non-empty. */
   text: string;
-  /** The user message that started the turn the suggestion follows. */
   turnUserMessageId: string;
 }
 
-/** Narrow an emitted session-event payload to a prompt-suggestion event. */
 export function isPromptSuggestionEventData(
   value: unknown,
 ): value is PromptSuggestionEventData {
@@ -6746,34 +4557,19 @@ export function isPromptSuggestionEventData(
   );
 }
 
-/** A registry entry recorded when a chat hits a provider usage limit. */
 export interface UsageLimitedChatEntry extends UsageLimitedChatTarget {
   usageResumeAccountEmail?: string;
-  /** Exact owning turn captured by the trusted detector, absent on legacy entries. */
   interruptedUserMessageId?: string;
-  /** Present only for proxy quota recovery; never resumed by native account changes. */
   accountProxyConnectionId?: string;
-  /** A dismissed automatic attempt stays stopped until a new interruption. */
   accountProxyAutoResumeSuppressed?: boolean;
-  /**
-   * CAN-10174: when a Bot's setting armed this interruption's usage check.
-   * An armed interruption is never armed again, even after a Cancel.
-   */
   usageResumeAutoArmedAt?: number;
   provider: AgentProviderType;
   detectedAt: number;
   resetsAt?: number;
-  /** Why changing the native provider account may make this chat resumable. */
   resumeReason?: AccountChangeResumeReason;
   authenticationAttemptId?: string;
-  /** Display snapshots captured at record time; refreshed opportunistically. */
   workspaceName: string;
   chatTitle: string;
-  /**
-   * Workspace kind captured at record time. Drives the resume modal's
-   * cowork-flat vs. worktree-nested rendering as a fallback when the live
-   * index lookup misses. Absent for legacy entries recorded before this field.
-   */
   workspaceType?: WorkspaceType;
 }
 
@@ -6784,59 +4580,40 @@ export interface UsageLimitResumeInterruption {
   userMessageId: string;
 }
 
-/** Persisted file backing the usage-limited chats registry. */
 export interface UsageLimitedChatsFile {
   version: 1;
   entries: UsageLimitedChatEntry[];
 }
 
-/** Workspace grouping of usage-limited idle chats for the resume modal. */
 export interface UsageLimitedChatGroup {
   workspaceId: string;
   workspaceName: string;
   workspaceType: 'single-repo' | 'multi-repo' | 'cowork';
-  /** Sidebar color (hex) for the workspace badge; absent if not resolvable. */
   workspaceColor?: string;
   chats: (UsageLimitedChatItem & {
     usageResumeInterruption?: UsageLimitResumeInterruption;
   })[];
 }
 
-/** Request body for `IPC_CHANNELS.listUsageLimitedIdleChats`. */
 export type ListUsageLimitedIdleChatsRequest = {
   provider: AgentProviderType;
   includeUsageResumeInterruption?: boolean;
 } & (
   | {
       target?: undefined;
-      /**
-       * Read each listed chat's full transcript to fill `resumePromptKind`
-       * and `lastStep`. Only the resume dialog asks; counts and dispatch stay
-       * metadata-only.
-       */
       includeResumePreview?: boolean;
     }
   | {
-      /**
-       * Read only this chat's own record, for the usage-limit notice shown in
-       * it (CAN-8413). Unlike the listing, it includes Orchestrator and Bot
-       * chats. An older host ignores it and lists every chat, which the
-       * caller filters. It reads no transcript, so it can't be combined with
-       * `includeResumePreview`.
-       */
       target: UsageLimitedChatTarget;
       includeResumePreview?: never;
     }
 );
-/** Response body for `IPC_CHANNELS.listUsageLimitedIdleChats`. */
 export type ListUsageLimitedIdleChatsResponse = UsageLimitedChatGroup[];
 
-/** Request body for `IPC_CHANNELS.resumeUsageLimitedChats`. */
 export interface ResumeUsageLimitedChatsRequest {
   targets: UsageLimitedChatTarget[];
   requireClearUsageFor?: UsageLimitResumeInterruption;
 }
-/** Response body for `IPC_CHANNELS.resumeUsageLimitedChats`. */
 export interface ResumeUsageLimitedChatsResponse {
   resumedCount: number;
   failedTargets: UsageLimitedChatTarget[];
@@ -6888,9 +4665,7 @@ export interface UsageLimitedSessionGroup {
 export interface ListUsageLimitedIdleSessionsRequest {
   authenticationAttemptId?: string;
   provider?: AgentProviderType;
-  /** Review application-stop checkpoints across all providers and shell pipelines. */
   resumeReason?: 'app_shutdown';
-  /** See `ListUsageLimitedIdleChatsRequest.includeResumePreview`. */
   includeResumePreview?: boolean;
 }
 
@@ -6904,19 +4679,15 @@ export interface ResumeUsageLimitedSessionsRequest {
 export type ResumeQueueControl = 'pause' | 'resume' | 'stop' | 'dismiss';
 
 export interface ResumeQueueItem {
-  /** Automatic quota recovery must continue through this proxy connection. */
   accountProxyConnectionId?: string;
   accountProxyDetectedAt?: number;
   target: UsageLimitedSessionTarget;
-  /** Providers of the selected interrupted sessions/steps; absent in legacy queues. */
   providers?: AgentProviderType[];
   title: string;
   workspaceName: string;
-  /** Identity of the interruption, so a later interruption can be enrolled again. */
   interruptionId: string;
 }
 export interface ResumeQueueEntry extends ResumeQueueItem {
-  /** Also the stable chat user-message id for this resume attempt. */
   id: string;
   createdAt: number;
   status: 'waiting' | 'resuming' | 'resumed' | 'skipped' | 'failed' | 'stopped';
@@ -6943,22 +4714,14 @@ export interface ResumeUsageLimitedSessionsResponse {
   }>;
 }
 
-/**
- * Raw session-event `data.type` emitted when an agent enables or disables
- * automatic archiving for the current chat. The renderer updates the chat
- * tab's existing `autoArchive` marker; the normal turn-completion path performs
- * the archive only while that marker is enabled.
- */
 export const SET_AUTO_ARCHIVE_REQUESTED_EVENT_TYPE =
   'canopy_set_auto_archive_requested';
 
-/** Payload shape for {@link SET_AUTO_ARCHIVE_REQUESTED_EVENT_TYPE} events. */
 export interface SetAutoArchiveRequestedEventData {
   type: typeof SET_AUTO_ARCHIVE_REQUESTED_EVENT_TYPE;
   enabled: boolean;
 }
 
-/** Narrow an emitted session-event payload to an auto-archive state change. */
 export function isSetAutoArchiveRequestedEventData(
   value: unknown,
 ): value is SetAutoArchiveRequestedEventData {
@@ -6969,24 +4732,12 @@ export function isSetAutoArchiveRequestedEventData(
   );
 }
 
-/**
- * Persisted left-nav customization, re-exported from `@canopy/protocol/sidebar`
- * where the shared nav model lives so the desktop sidebar and the web portal
- * sidebar render from one source (`apps/web` may not import desktop-shared).
- */
 import type { SidebarNavLayout } from '@canopy/protocol/sidebar';
-import type {
-  WorkspaceContext,
-  WorkspaceContextState,
-} from '@canopy/protocol/workspace-context';
+import type { WorkspaceContext } from '@canopy/protocol/workspace-context';
 
 export type { SidebarNavLayout };
 
 export interface SetApprovalDefaultPreferenceRequest {
-  /**
-   * The surface the request came from. Kept for the tunneled channel's shape;
-   * the mode is written to every surface (one default permission mode).
-   */
   surface: keyof ApprovalDefaults;
   mode: ApprovalMode;
 }
@@ -6996,7 +4747,6 @@ export interface SetPipelineDisabledPreferenceRequest {
   disabled: boolean;
 }
 
-/** Usage-data saves carry only the switches the member explicitly changed. */
 export type PreferencesSavePatch = Omit<
   Partial<PreferencesData>,
   'usageData'
@@ -7025,54 +4775,23 @@ export interface PreferencesLoadErrorDetails {
 
 export interface PreferencesProjectionOptions {
   view?: 'runtime' | 'persisted';
-  /** Settle discovery before resolving the first turn on this desktop. */
   awaitAntigravityDefault?: 'chat' | 'worktree';
 }
 
 export interface PreferencesLoadResult extends PreferencesData {
   __dataDir?: ResolvedCanopyDataDir;
   __error?: PreferencesLoadErrorDetails;
-  /**
-   * A failed recovery is latched, so these values are defaults or a
-   * last-good copy, not proven to be the person's saved choices. Holds until
-   * restart, after `__error` is acknowledged too.
-   */
   __preferencesUnconfirmed?: boolean;
-  /**
-   * Main's current read of the one-window switch (CAN-7755), the value its
-   * `isOneWindowEnabled()` returns. Windows read this rather than resolving
-   * `oneWindowEnabled` themselves, so they never show a value main hasn't
-   * applied (a save whose commit didn't complete, a latched recovery).
-   */
   __oneWindowEnabled?: boolean;
-  /**
-   * The saved model choices main replaces in the runtime view (CAN-8110),
-   * from the same projection. Absent from a host that does not list them.
-   */
   __modelFallbacks?: readonly ModelPreferenceFallback[];
   __managedDelegationRevocationIncomplete?: boolean;
-  /** This launch loads its windows over the renderer scheme. */
   __rendererCodeCacheSchemeActive?: boolean;
-  /**
-   * This launch could not load over the renderer scheme, went back to
-   * `file://` and turned `rendererCodeCacheSchemeEnabled` off.
-   */
   __rendererCodeCacheSchemeFellBack?: boolean;
-  /**
-   * This launch could not copy storage back to `file://` after the setting
-   * was turned off, so it stayed on the renderer scheme and turned
-   * `rendererCodeCacheSchemeEnabled` back on.
-   */
   __rendererCodeCacheSchemeSwitchBackFailed?: boolean;
 }
 
 export interface PreferencesSaveResult extends PreferencesData {
   __managedDelegationRevocationIncomplete?: boolean;
-  /**
-   * Only the client-local keys are saved values: the save was answered
-   * before main had read the domain preferences, so every other key is a
-   * default standing in for them (CAN-7991). Never apply or emit them.
-   */
   __preferencesUnconfirmed?: boolean;
 }
 
@@ -7081,73 +4800,14 @@ export interface RepoSelection {
   path: string;
 }
 
-/**
- * Request payload for the shared `repoBrowse` IPC channel. `allowNonGit`
- * must be explicitly opted into by cowork-capable callers (e.g. the
- * add-workspace flow) that can turn a non-git folder into an external
- * cowork workspace. Callers that require an existing git repository (e.g.
- * adding a repo to a multi-repo workspace) must omit it so browsing a
- * non-git folder still fails fast instead of only failing later at
- * confirm time.
- */
+export interface LocalRepoSelection extends RepoSelection {
+  checkoutRoot?: string | null;
+  origin?: WorkerGitRemoteEndpoint | null;
+}
+
 export interface RepoBrowseRequest {
   allowNonGit?: boolean;
-}
-
-export interface DiffStats {
-  insertions: number;
-  deletions: number;
-}
-
-export interface DiffStatsRequest {
-  projectId: string;
-  worktreeId: string;
-}
-
-export type WorktreeStatsRequestSource =
-  | 'renderer-global-poll'
-  | 'renderer-targeted'
-  | 'portal-snapshot'
-  | 'desktop-session-snapshot'
-  | 'runtime-status'
-  | 'cli'
-  | 'user-explicit';
-
-/**
- * Logical origin of a Git launch, carried to the child as
- * `CANOPY_GIT_REQUEST_SOURCE` for diagnostic attribution only.
- */
-export type GitRequestSource =
-  | WorktreeStatsRequestSource
-  | 'branch-watcher'
-  /** The Activity panel's changed-files read for one worktree. */
-  | 'activity-changed-files'
-  /** Background revalidation of a repository's remote default branch. */
-  | 'default-branch-revalidation'
-  /** Working-tree snapshots at chat-turn start and end. */
-  | 'turn-diff-capture'
-  /** The repository health check that precedes worktree stats. */
-  | 'worktree-health';
-
-export interface DiffStatsBatchRequest {
-  worktrees: Array<{
-    projectId: string;
-    worktreeId: string;
-    /**
-     * Sidebar background rows only need the insertion/deletion badge. Full is
-     * the compatibility default for callers that consume branch and health.
-     */
-    mode?: 'full' | 'diff_only';
-  }>;
-  /**
-   * Keep the request local-only: skip `git fetch origin` and remote discovery
-   * commands such as `git ls-remote`. Used by immediate post-action and
-   * structural refreshes that only need up-to-date local state; periodic or
-   * explicit remote refreshes reconcile remote/behind status separately.
-   */
-  skipFetch?: boolean;
-  /** Logical owner used for Git attribution and future admission priority. */
-  source?: WorktreeStatsRequestSource;
+  includeOrigin?: boolean;
 }
 
 export interface RepoBranchInfo {
@@ -7163,15 +4823,8 @@ export interface RepoBranchInfo {
   hasUnpushedCommits?: boolean;
   hasUnpulledCommits?: boolean;
   hasBranchBeenPushed?: boolean;
-  /** Whether the base branch exists locally. */
   baseBranchExistsLocally?: boolean;
-  /** Whether the base branch exists on the remote. */
   baseBranchExistsInRemote?: boolean;
-  /**
-   * Whether the repo has an `origin` remote configured. When false, the repo
-   * is considered local-only and is excluded from PR/push/pull flows in favor
-   * of the local-only merge flow.
-   */
   hasOriginRemote?: boolean;
 }
 
@@ -7180,18 +4833,10 @@ export interface DiffStatsBatchResponseItem {
   worktreeId: string;
   insertions: number;
   deletions: number;
-  /** Mirrors the lightweight request so consumers preserve cached metadata. */
   mode?: 'full' | 'diff_only';
   hasCommitsAhead?: boolean;
   branchName?: string;
   baseBranch?: string | null;
-  /**
-   * The repo's default branch (e.g. "main"). Used by the sidebar to exclude
-   * the default branch from branch-grouping consideration even when it is
-   * itself open in a worktree. Resolved for single-repo worktrees; may be
-   * absent for multi-repo worktrees, where grouping falls back to pure
-   * branch-name matching.
-   */
   defaultBranch?: string | null;
   repoBranches?: RepoBranchInfo[];
   hasUncommittedChanges?: boolean;
@@ -7200,32 +4845,10 @@ export interface DiffStatsBatchResponseItem {
   hasUnpulledCommits?: boolean;
   hasBranchBeenPushed?: boolean;
   canopyJsonHash?: string;
-  /** Whether the base branch exists locally. */
   baseBranchExistsLocally?: boolean;
-  /** Whether the base branch exists on the remote. */
   baseBranchExistsInRemote?: boolean;
-  /**
-   * Whether the repo has an `origin` remote configured. When false, the repo
-   * is considered local-only and is excluded from PR/push/pull flows in favor
-   * of the local-only merge flow.
-   */
   hasOriginRemote?: boolean;
-  /**
-   * Present when the worktree could not be read as a valid Git worktree.
-   * Broken items return `insertions: 0` and `deletions: 0` alongside this marker.
-   */
   healthIssue?: WorktreeHealthIssue;
-}
-
-export interface BranchEntry {
-  /** Short name without prefix — e.g. "feature/foo", never "origin/feature/foo" */
-  name: string;
-  /** True when the branch exists only on the remote, false otherwise. */
-  isRemote: boolean;
-  isCurrent: boolean;
-  isUsedByWorktree: boolean;
-  hasLocalRef: boolean;
-  hasRemoteRef: boolean;
 }
 
 export interface ListBranchesRequest {
@@ -7248,11 +4871,9 @@ export interface HomeGetCoworkRootRequest {
 }
 
 export interface HomeBranchTargetsResponse {
-  /** False when the workspace has no canonical repo to enumerate (non-source multi-repo, cowork). */
   supported: boolean;
   branches: BranchEntry[];
   defaultBranch: string | null;
-  /** State of this source only, never of all child repositories. Absent is unknown. */
   headUnborn?: boolean;
 }
 
@@ -7261,13 +4882,6 @@ export type HomeDiscoveryTarget =
   | { kind: 'cowork' }
   | {
       kind: 'baseline';
-      /**
-       * Multi-repo working-directory scope. `undefined` (or
-       * `WORKSPACE_ROOT_REPO_ID`) targets the workspace root: discovery runs
-       * in the source repo's shadow and the file index spans the root shadow
-       * plus every child repo's shadow. A child repo id scopes discovery and
-       * the file index to that repo's own default-branch shadow.
-       */
       repoId?: string;
     };
 
@@ -7276,12 +4890,6 @@ export interface HomeDiscoverEnvironmentRequest {
   target: HomeDiscoveryTarget;
   providerType?: 'claude' | 'codex';
   pluginSelections?: ChatTabPluginSelections;
-  /**
-   * When true, bypass the 5-minute discovery cache: run a fresh provider
-   * discovery and replace the cache entry with the result. Used by the
-   * commands popup's explicit "Refresh" affordance so it is not a no-op while
-   * a recent cache entry is still warm.
-   */
   force?: boolean;
 }
 
@@ -7302,11 +4910,6 @@ export interface ConfigurationComposerAdvisorEnvironmentResponse {
 export interface HomeFileIndexRequest {
   workspaceId: string;
   target: HomeDiscoveryTarget;
-  /**
-   * When true, bypass the baseline target's shadow-keyed cache and rebuild
-   * the index fresh. Mirrors {@link HomeDiscoverEnvironmentRequest.force}.
-   * No effect on `worktree`/`cowork` targets, which are never cached.
-   */
   force?: boolean;
 }
 
@@ -7329,7 +4932,6 @@ export interface CreateBranchRequest {
   newBranchName: string;
   baseBranch: string;
   baseBranchIsRemote: boolean;
-  /** Only an explicit catalogue selection; typed/tracked Git bases omit it. */
   baseBranchSource?: 'catalog';
   repoId?: string;
 }
@@ -7337,7 +4939,6 @@ export interface CreateBranchRequest {
 export interface CreateBranchResponse {
   success: boolean;
   branchName: string;
-  /** On a failed create, whether Git observed the attempted local branch. */
   branchExists?: boolean;
   failureMessage?: string;
   warning?: {
@@ -7346,34 +4947,14 @@ export interface CreateBranchResponse {
   };
 }
 
-// ---------------------------------------------------------------------------
-// File indexing & file tree (split-explorer transport)
-// ---------------------------------------------------------------------------
-
 export type {
   PlanDetectionRule,
   PlanDetectionRuleKind,
   WorkspacePlanDetectionConfig,
 } from '@canopy/protocol/plan-detection';
 
-/**
- * Shareable tier (source-controlled). Attached to {@link CanopyJsonFile} as
- * `planDetection`.
- */
 export interface CanopyJsonPlanDetection {
   rules?: PlanDetectionRule[];
-}
-
-/**
- * A single file entry surfaced through the search-oriented index. The
- * `isIgnored` flag is metadata only — the renderer must not filter on it; it
- * exists so dimmed-styling can be applied to git-ignored matches.
- */
-export interface FileIndexEntry {
-  relativePath: string;
-  filename: string;
-  absolutePath: string;
-  isIgnored: boolean;
 }
 
 export interface RepoFileIndex {
@@ -7382,30 +4963,13 @@ export interface RepoFileIndex {
   absolutePath: string;
   rootKind: 'git-repo' | 'workspace-root' | 'attachments' | 'standalone';
   files: FileIndexEntry[];
-  /** True when a bounded consumer stopped the filesystem walk early. */
   truncated?: boolean;
-}
-
-export interface FileIndexRequest {
-  projectId: string;
-  worktreeId: string;
-  /**
-   * The consumer requesting the full-worktree walk. Mention search keeps the
-   * user's indexing exclusions; explorer search includes those visible paths
-   * and excludes only paths the explorer itself hides (such as `.git`).
-   */
-  purpose?: 'mentions' | 'file-explorer';
 }
 
 export interface FileIndexResponse {
   repos: RepoFileIndex[];
 }
 
-/**
- * One root surfaced by the lazy filesystem-backed file tree. Each root maps
- * to a tracked repo, an attachments folder, the workspace root itself, or a
- * standalone-chat root.
- */
 export interface FileTreeRoot {
   repoId: string;
   repoName: string;
@@ -7413,140 +4977,20 @@ export interface FileTreeRoot {
   rootKind: RepoFileIndex['rootKind'];
 }
 
-export interface FileTreeEntry {
-  name: string;
-  relativePath: string;
-  absolutePath: string;
-  kind: 'file' | 'directory';
-  isIgnored: boolean;
-  isIndexExcluded: boolean;
-  isSymlink: boolean;
-  hasChildren: boolean;
-}
-
-export interface FileTreeRootsRequest {
-  projectId: string;
-  worktreeId: string;
-}
-
 export interface FileTreeRootsResponse {
   roots: FileTreeRoot[];
-  /** Absence means image saves are unavailable. Negotiate before issuing a write. */
   imageSaveSupport?: FileImageSaveSupport;
 }
 
-export interface FileTreeDirectoryRequest {
-  projectId: string;
-  worktreeId: string;
-  repoId: string;
-  /** Empty string means the root of the repo/attachments/workspace. */
-  relativeDir: string;
-}
-
-export interface FileTreeDirectoryResponse {
-  entries: FileTreeEntry[];
-  /** Git's ignore check failed, so `isIgnored` uses the default list. */
-  ignoreStateUnknown?: boolean;
-}
-
-export interface FileTreeItemReference {
-  repoId: string;
-  /** Empty only when identifying a root as the destination of a create/paste. */
-  relativePath: string;
-}
-
-export type FileTreeMutationRequest =
-  | (FileTreeRootsRequest & {
-      operation: 'create-file' | 'create-directory';
-      target: FileTreeItemReference;
-    })
-  | (FileTreeRootsRequest & {
-      operation: 'move' | 'copy';
-      source: FileTreeItemReference;
-      target: FileTreeItemReference;
-      /** Explorer paste uses VS Code-style incremental copy names. */
-      conflict?: 'error' | 'increment';
-    })
-  | (FileTreeRootsRequest & {
-      operation: 'delete';
-      target: FileTreeItemReference;
-      /** Uses the OS trash/recycle bin when true; defaults to permanent removal. */
-      useTrash?: boolean;
-    });
-
-export interface FileTreeMutationResponse {
-  operation: FileTreeMutationRequest['operation'];
-  source?: FileTreeItemReference;
-  target?: FileTreeItemReference;
-}
-
-export interface FileTreeChangeEvent extends FileTreeRootsRequest {
-  /** Coalesced native filesystem notifications received for this scope. */
-  changeCount: number;
-}
-
-export interface FileReferenceResolveRequest {
-  projectId: string;
-  worktreeId: string;
-  /**
-   * Absolute path of the document the link is being resolved relative to.
-   * Used to disambiguate workspace-root-relative links inside multi-repo
-   * workspaces.
-   */
-  baseFilePath: string;
-  /** Raw href as written in markdown. May be relative, repo-prefixed, or absolute. */
-  href: string;
-  /**
-   * `transcript` (CAN-5038) resolves `href` as agent transcript link text to
-   * one file across the roots and ignores `baseFilePath`; its answer carries
-   * `canonical`. Omitted, the link resolves as markdown. A host that
-   * predates the field resolves it as markdown and returns no `canonical`.
-   */
-  mode?: 'markdown' | 'transcript';
-}
-
-/** The `worker.filesystem.link.resolve` result behind a transcript answer. */
-export interface FileReferenceCanonicalLink {
-  fileRootId: string;
-  /** Root-relative with `/` separators; empty only for a root directory. */
-  relativePath: string;
-  name: string;
-  kind: 'file' | 'directory';
-}
-
-export type FileReferenceResolveResponse = {
-  absolutePath: string;
-  filename: string;
-  kind: 'file' | 'directory';
-  /** Present only for `mode: 'transcript'` (CAN-5038). */
-  canonical?: FileReferenceCanonicalLink;
-} | null;
-
-/** `id` is the new worktree's ID (its UUID); `displayName` is its name. */
 export interface CreateWorktreeResponse {
   id: string;
   displayName: string;
   branchName: string;
-  /**
-   * CAN-10290 S2b: a Bot's relayed create that waits at its work limit with
-   * no first message yet. The window then sends no prompt: main holds it.
-   */
   botHold?: true;
-  /**
-   * Canonical WorktreeData.createdAt persisted during Phase A. Deferred Phase B
-   * uses this as its freshness token, so renderer persistence must preserve
-   * this exact value.
-   */
   createdAt: string;
   trackedBaseBranch?: string | null;
   effectiveScripts?: ScriptOverrides;
   effectiveHooks?: HookOverrides;
-  /**
-   * Set to `'git-pending'` when Phase A persisted the worktree and Phase B
-   * (git operations) is running in the background. Renderer should mark the
-   * worktree as "setting up" and queue dependent work until a
-   * `worktree:git-ready` event arrives. Absent = ready.
-   */
   setupPhase?: 'git-pending' | 'git-ready';
 }
 
@@ -7555,147 +4999,66 @@ export interface ArchiveWorktreeResponse {
   warnings: string[];
   removedTemporaryWorkspaceId?: string;
   removedTemporaryWorkspaceName?: string;
-  /** Only with `typedRefusal`: why nothing was removed (CAN-5334). */
   refusal?: WorktreeArchiveTypedRefusal;
-  /**
-   * With the data cleanup warning: the failure's allowlisted errno, or
-   * `other`. Never its message or path (CAN-7117).
-   */
   cleanupErrorCode?: string;
 }
 
-/** `worktree:discard-describe`: read-only. */
 export interface WorktreeDiscardDescribeRequest {
   recovery?: WorktreeRecoveryRequest;
   projectId: string;
   worktreeId: string;
-  /** CAN-5338: also describe a retained archive of this id. */
   retainedArchives?: boolean;
 }
 
-/** `worktree:discard`: user-only and permanent; binds to a description. */
 export interface WorktreeDiscardRequest {
   projectId: string;
   worktreeId: string;
   confirmation: string;
-  /** CAN-5338: the confirmed description lists a retained archive. */
   retainedArchives?: boolean;
 }
 
 export interface CreateWorktreeRequest extends SidebarItemGroupCreationOptions {
-  /** Reuse only when retrying the same window submission after a lost reply. */
   submissionId?: string;
   projectId: string;
-  /**
-   * CAN-10087: the agent action relay this create runs for. Main reads the
-   * calling chat, and so any creating Bot, from its own record of that relay;
-   * a request never carries a creator.
-   */
   relayedAction?: RelayedActionReference;
   repoPath: string;
   existingWorktreeIds: string[];
-  /**
-   * A client-claimed worktree id: a UUID no worktree holds becomes the new
-   * worktree's id, so a pending row keeps it. A generator-shaped name is
-   * taken as `worktreeName`. Otherwise the host picks; the response id is
-   * authoritative. A malformed id is rejected.
-   */
   worktreeId?: string;
-  /**
-   * A client-claimed checkout name, the new worktree's `displayName`,
-   * honored when free and generator-shaped for this host's mode; otherwise
-   * the host names the worktree. A malformed name is rejected.
-   */
   worktreeName?: string;
-  /** Use this worktree as the base. Mutually exclusive with baseBranch and existingBranch. */
   baseWorktreeId?: string;
-  /**
-   * Create a new branch from this base, or track this base while checking out
-   * existingBranch. Mutually exclusive with baseWorktreeId.
-   */
   baseBranch?: string;
-  /**
-   * Check out an existing branch. Mutually exclusive with baseWorktreeId;
-   * when baseBranch is also supplied, checkout intent wins and baseBranch is
-   * persisted as the tracked comparison base.
-   */
   existingBranch?: string;
-  /**
-   * Check out this branch when it exists locally or on origin; otherwise
-   * create it. Resolution happens inside backend worktree creation.
-   */
   suggestedBranch?: string;
-  /**
-   * Create the new worktree's branch with this exact name instead of an
-   * auto-generated one.
-   * Mutually exclusive with existingBranch and suggestedBranch.
-   */
   branchName?: string;
 }
 
 export interface ArchiveWorktreeRequest {
-  /**
-   * The repository the worktree belongs to, compared with the worktree's own
-   * when sent. Hosted controllers omit it: their DTOs carry no host paths
-   * (CAN-7446).
-   */
   repoPath?: string;
   projectId: string;
   worktreeId: string;
   expectedCreatedAt?: string;
-  /** Branch identity displayed when the destructive archive was confirmed. */
   expectedBranchName?: string;
-  /**
-   * Per-action local branch choice. True confirms deletion even when the
-   * branch is not fully merged. When omitted, the saved archive preference
-   * remains the merged-only fallback for non-interactive callers.
-   */
   deleteBranch?: boolean;
-  /** Commit the retained archive with retention locking already enabled. */
   lockAfterArchive?: boolean;
-  /**
-   * Delete without retention only when main confirms the worktree path is
-   * missing. A present path keeps the normal retention window.
-   */
   deleteWithoutRetentionIfMissing?: boolean;
-  /** Remaining worktree ids in the order to persist after this archive. */
   remainingWorktreeOrder?: string[];
-  /** Persisted survivor order observed before asynchronous archive cleanup. */
   expectedRemainingWorktreeOrder?: string[];
-  /** Resolve an ordinary refusal with its discard description (CAN-5334). */
   typedRefusal?: boolean;
-  /**
-   * Run the configured teardown scripts inside the archive, after admission,
-   * so a refused archive runs none (CAN-4098). A teardown failure rejects
-   * the call with nothing removed. Omitted: no teardown, as before.
-   *
-   * Precondition for any caller that sends it: the archive does not stop the
-   * worktree's running scripts or hooks before the teardown runs, as the
-   * renderer does today, so stop them first or the teardown can meet a held
-   * port or lock. A hosted client must not forward this field without a
-   * remote-surface review, since it runs host scripts.
-   */
   runTeardown?: boolean;
 }
 
-/** Read-only source admission before a removal's renderer effects (CAN-5333). */
 export interface CheckWorktreeRemovalAdmissionRequest {
   workspaceId: string;
   worktreeIds: string[];
-  /** Decides the kind only when the project config can't be read. */
   expectedKind?: 'single-repo' | 'multi-repo';
 }
 
-/**
- * `refused` names the first refused worktree. `unchecked`: a remote-control
- * host on an older release has no such check; its archive still admits.
- */
 export type CheckWorktreeRemovalAdmissionResponse =
   | { status: 'admitted' }
   | {
       status: 'refused';
       worktreeId: string;
-      reason: 'source-unavailable';
+      reason: 'source-unavailable' | 'checkout-shared';
       message: string;
     }
   | { status: 'unchecked' };
@@ -7704,7 +5067,6 @@ export interface RenameBranchRequest {
   projectId: string;
   worktreeId: string;
   newBranchName: string;
-  /** For multi-repo: rename only this specific repo's branch. */
   repoId?: string;
 }
 
@@ -7721,40 +5083,6 @@ export interface ScheduleTaskBranchNamingRequest {
   selectedRepoId?: string;
 }
 
-export interface WorktreeDiscoveryRequest {
-  projectId: string;
-  worktreeId: string;
-  chatId?: string;
-  pluginSelections?: ChatTabPluginSelections;
-  providerType?: AgentProviderType;
-  /**
-   * For multi-repo workspaces: scope discovery to a specific child repo's
-   * checkout. `WORKSPACE_ROOT_REPO_ID` and `undefined` resolve to the
-   * workspace worktree root. Project-level slash commands and skills are
-   * resolved from the chosen working directory.
-   */
-  selectedRepoId?: string;
-}
-
-export interface WorktreeDiscoveryEvent {
-  projectId: string;
-  worktreeId: string;
-  chatId?: string;
-  discovery: WorktreeDiscovery | null;
-}
-
-/**
- * Broadcast on `IPC_CHANNELS.worktreeGitReady` when Phase B git operations
- * finish successfully for a worktree that was returned with
- * `setupPhase: 'git-pending'`.
- *
- * `worktreeId` is stable across Phase A and Phase B (assigned during
- * `reserveAndPersistWorktree`). `branchName` is the canonicalized name
- * post-git, which may differ from the Phase A return if git renamed it.
- * `worktreeEffective` carries the script/hook snapshot resolved from the
- * created worktree, so activity panels can update before a later settings
- * reload.
- */
 export interface WorktreeGitReadyEvent {
   projectId: string;
   worktreeId: string;
@@ -7762,98 +5090,6 @@ export interface WorktreeGitReadyEvent {
   worktreeEffective?: WorktreeEffectiveOverrides;
 }
 
-/**
- * Broadcast on `IPC_CHANNELS.worktreeGitFailed` when Phase B git operations
- * fail for a worktree that was returned with `setupPhase: 'git-pending'`.
- *
- * `error` is a plain pre-stringified message — Error objects are not
- * serializable across IPC, so the backend stringifies before broadcasting.
- * `healthIssue` is included when the failed reservation remains visible as a
- * broken worktree.
- */
-/** Privacy-safe cause evidence for deferred setup's storage failure. */
-export type WorktreeSetupStorageFailure =
-  | 'overloaded'
-  | 'authority-unreachable'
-  | 'unreadable';
-
-export interface WorktreeGitFailedEvent {
-  projectId: string;
-  worktreeId: string;
-  error: string;
-  /** Main's wire-safe record of this failure; the renderer links to it instead of recording again. */
-  recordedError?: AppError;
-  healthIssue?: WorktreeHealthIssue;
-  /** Storage takes precedence. source-no-commits describes this source branch only. */
-  failureReason?: 'storage-unavailable' | 'source-no-commits';
-  /** Absent on older hosts or when storage failed only while recording another failure. */
-  storageFailure?: WorktreeSetupStorageFailure;
-  /** Failed child source, or absent for the workspace's source root. */
-  sourceRepoId?: string;
-}
-
-/**
- * Broadcast on `IPC_CHANNELS.worktreeNeedsRepair` when deferred Phase B git
- * operations for a source-backed multi-repo worktree create the workspace-root
- * checkout but find blocking repair issues (and repair was not pre-authorized).
- *
- * This is the deferred-creation counterpart of the synchronous
- * `CreateWorkspaceWorktreeResponse.needsRepair` branch: because the reservation
- * is returned as `setupPhase: 'git-pending'` before the root worktree is even
- * added, the repair decision can no longer ride the create response, so it is
- * surfaced here instead. Phase B rolls back the persisted reservation (leaving
- * the created root checkout on disk for the repair flow to reuse) before
- * emitting this event; the renderer must remove the now-orphaned worktree row,
- * clear any selection/chat that pointed at it, and open the repair modal with
- * this payload (the same fields `pendingWorkspaceRepair` needs).
- */
-export interface WorktreeNeedsRepairEvent {
-  projectId: string;
-  worktreeId: string;
-  branchName: string;
-  repairIssues: WorkspaceWorktreeRepairIssue[];
-  /** Original existing local/remote branch target, when repair follows one. */
-  existingBranch?: string;
-  trackedRepoBaseBranches?: Record<string, string>;
-}
-
-/**
- * Broadcast when the checked-out Git branch for a worktree repo changes
- * outside Canopy's normal branch-management UI, for example via a terminal
- * `git branch -m` or `git checkout`.
- */
-export interface WorktreeBranchChangedEvent {
-  projectId: string;
-  worktreeId: string;
-  branchName: string;
-  repoId?: string;
-}
-
-export type WorktreesFileChangedEvent =
-  | { workspaceId: string }
-  | { scope: 'all' };
-
-/**
- * Broadcast on `IPC_CHANNELS.workspaceWorktreesUpdated` when a main-initiated
- * flow mutates persisted sidebar state outside the normal renderer-driven
- * create/rename path — the PR Split engine (which creates child worktrees,
- * sets their branch grouping, and retargets the original worktree entirely
- * main-side) and the portal adapters (browser-initiated worktree
- * create/archive/update/reorder plus workspace-level
- * create/delete/update/reorder/section-order mutations, CAN-1304). The
- * renderer never initiated those writes, so there is no IPC response to fold
- * into the sidebar; this event tells the store to trigger a silent, debounced
- * full projects reload (all workspaces, not just this one) so new rows,
- * grouping, retargeted branch labels — and workspaces the renderer has never
- * seen (or that no longer exist) — appear live. Callers that update one
- * existing row can include `worktree` so the renderer merges it immediately
- * without waiting for the debounced reload. Callers that change the row set or
- * order can include the authoritative `worktrees` list so the renderer
- * replaces (adds/removes/reorders) its stale snapshot immediately. A burst of
- * workspace-id-only events (e.g. a multi-child split) collapses into a single
- * trailing reload. `workspaceId` is also used to locate an included worktree
- * row.
- */
 export interface WorkspaceWorktreesUpdatedEvent {
   workspaceId: string;
   worktree?: WorktreeData;
@@ -7870,27 +5106,9 @@ export interface ProbeCloneDestinationRequest {
   destinationDir: string;
 }
 
-/**
- * Result of probing a clone destination before cloning, so the UI can detect
- * filesystem clashes and offer to reuse an existing repo when the remote URL
- * matches.
- */
 export interface ProbeCloneDestinationResponse {
-  /**
-   * The repo name inferred from the remote URL — i.e. what would be used as
-   * the destination directory name.
-   */
   repoName: string;
-  /**
-   * Whether a path already exists at `<destinationDir>/<repoName>`.
-   */
   candidateExists: boolean;
-  /**
-   * When `candidateExists` is true and the existing directory is a git repo
-   * with a remote URL that matches `remoteUrl`, this is the path of that
-   * existing repo. The UI should offer the user a choice between reusing this
-   * path and cloning a fresh (de-duped) copy.
-   */
   reusablePath: string | null;
 }
 
@@ -7909,11 +5127,6 @@ export interface GetRemoteUrlResponse {
 export interface LinkRemoteRequest {
   repoPath: string;
   remoteUrl: string;
-  /**
-   * The project `repoPath` belongs to. When `repoPath` is that recorded
-   * project's reference repository, a window's link runs on core-daemon
-   * (worker.git.remote.attach, CAN-9912); otherwise it links in process.
-   */
   workspaceId?: string;
 }
 
@@ -7922,32 +5135,15 @@ export interface BrowseDirResponse {
   directoryPath: string | null;
 }
 
-/**
- * Return the user-selectable thinking levels for a given provider. Codex does
- * not surface a distinct `max` tier, so it is omitted. Claude and Ollama share
- * the full list.
- */
 export function getThinkingUiOptionsForProvider(
   provider: AgentProviderType,
   model?: string,
 ): { value: ThinkingUiLevel; label: string }[] {
-  // No unconditional `off` retention: support is exact per-model data, so a
-  // model whose declared set omits `off` (or declares the empty
-  // "thinking unsupported" set) offers no `off` option — preserving the
-  // tri-state contract at the desktop UI boundary.
   return THINKING_UI_OPTIONS.filter((option) =>
     modelSupportsThinkingLevel(model, option.value, provider),
   );
 }
 
-/**
- * Normalize the thinking level shown in provider-specific selects. Levels a
- * model does not support display as the nearest supported lower tier (e.g.
- * default Codex `max` displays as `xhigh`, Claude Haiku `ultra` displays as `max`)
- * while preserving the canonical stored value until the user chooses a new
- * level. When `model` is omitted the provider-default support set applies,
- * matching the historical Codex `max → xhigh` display clamp.
- */
 export function getThinkingUiValueForProvider(
   level: ThinkingLevel | undefined,
   fallback: ThinkingLevel,
@@ -7960,13 +5156,6 @@ export function getThinkingUiValueForProvider(
   );
 }
 
-/**
- * Clamp a thinking level to a valid value for the given provider.
- *
- * `auto` is no longer a valid input — unknown values are routed through
- * {@link normalizePersistedThinkingLevel} (which migrates `auto` to `high`).
- * Persistent belongs only to native Codex chats.
- */
 export function normalizeThinkingForProvider<T extends ThinkingLevel>(
   level: T,
   provider: AgentProviderType,
@@ -7978,14 +5167,6 @@ export function normalizeThinkingForProvider<T extends ThinkingLevel>(
   return level;
 }
 
-/**
- * Build the flag-settings payload used by the live-session toggle (backend
- * IPC `thinking:level-toggle` path). Mirrors the canonical level directly
- * onto persisted settings without translating to an SDK payload. `ultra`
- * maps to the SDK's `ultracode` session setting (xhigh effort plus workflow
- * orchestration); every other level explicitly clears `ultracode` so a live
- * toggle away from Ultra downgrades the session.
- */
 export function buildClaudeThinkingFlagSettings(
   level: ThinkingLevel,
 ): Record<string, unknown> {
@@ -7999,16 +5180,9 @@ export function buildClaudeThinkingFlagSettings(
       ultracode: true,
     };
   }
-  // Claude's per-query EffortLevel accepts `max`, but Settings.effortLevel for
-  // applyFlagSettings does not as of @anthropic-ai/claude-agent-sdk 0.3.205.
-  // Keep live toggles in-contract until the SDK settings schema grows parity.
   const effortLevel = level === 'max' ? 'xhigh' : level;
   return { alwaysThinkingEnabled: true, effortLevel, ultracode: false };
 }
-
-// ---------------------------------------------------------------------------
-// Provider types
-// ---------------------------------------------------------------------------
 
 export function modelConfigForProviderSupportsFastMode(
   provider: AgentProviderType,
@@ -8016,21 +5190,11 @@ export function modelConfigForProviderSupportsFastMode(
   return provider === 'codex';
 }
 
-/**
- * Resolve the effective thinking level and Codex speed for one execution.
- *
- * Speed precedence: the selected record (its `modelConfig.speed`, then
- * `modelConfig.fastMode`, then the legacy `codexFastModeEnabled` alias)
- * before the provider default record (`speed`, then `fastMode`), else
- * `standard`. An explicit legacy `false` on the selection therefore beats an
- * Ultra fast default. Non-Codex providers always resolve to `standard`.
- */
 export function resolveProviderModelConfig(
   provider: AgentProviderType,
   selection: {
     thinkingLevel?: ThinkingLevel;
     modelConfig?: AgentModelConfig;
-    /** Legacy tab/request alias, consulted after the selected modelConfig. */
     codexFastModeEnabled?: boolean | null;
   },
   defaults: Partial<Record<AgentProviderType, AgentModelConfig>> | undefined,
@@ -8071,33 +5235,6 @@ export function resolveProviderModelConfig(
   };
 }
 
-// ---------------------------------------------------------------------------
-// Chat interface mode (Canopy-native vs. managed Claude Code terminal)
-// ---------------------------------------------------------------------------
-//
-// `ChatInterfaceMode` is the persisted-tab discriminator that tells the
-// renderer which surface drives a chat: the existing Canopy-native chat
-// (`'canopy'`), the managed Claude Code terminal experience
-// (`'claude-code'`), or the hybrid `'auto'` mode that executes turns in the
-// managed terminal while showing the Canopy-native transcript between turns.
-// Missing values are treated as `'canopy'` so older persisted tabs keep
-// working.
-//
-// `ClaudeTerminalTurnState` is the canonical state-machine value used by the
-// main process to enforce concurrent-ownership rules. The renderer reads
-// `turnState` straight out of `ClaudeTerminalRuntimeState` to implement
-// idle-gating for mode switches.
-//
-// `ClaudeTerminalRuntimeState` is the wire shape carried across IPC and
-// persisted under `PersistedChatTab.claudeTerminal`. All fields except
-// `turnState` are optional so the same shape can describe an uninitialized
-// chat that has never launched a Claude Code terminal.
-
-/**
- * True when `mode` routes turn execution through the managed Claude Code
- * terminal (`'claude-code'` always shows the terminal; `'auto'` shows it only
- * while a turn is executing).
- */
 export function isTerminalBackedInterfaceMode(
   mode: ChatInterfaceMode | undefined,
 ): mode is 'claude-code' | 'auto' {
@@ -8117,11 +5254,6 @@ export function omitModelFeatureFlags<T extends ConfiguredModelEntry>(
   });
 }
 
-/**
- * The preferred default when the configured model catalog offers it,
- * otherwise the fallback, so a default never names a model this install
- * cannot run.
- */
 export function resolveProviderAwareDefaultModel(
   preferred: ChatModel,
   fallback: ChatModel,
@@ -8129,7 +5261,6 @@ export function resolveProviderAwareDefaultModel(
   return resolveKnownModel(preferred) ?? fallback;
 }
 
-/** Chat description default: GPT 6 Luna with Codex, otherwise Sonnet 5.6. */
 export function defaultSummaryModel(): ChatModel {
   return resolveProviderAwareDefaultModel(
     DEFAULT_SUMMARY_MODEL,
@@ -8137,7 +5268,6 @@ export function defaultSummaryModel(): ChatModel {
   );
 }
 
-/** Local memory default: GPT 6.1 Sol with Codex, otherwise Opus 5.6. */
 export function defaultLocalMemoryModel(): ChatModel {
   return resolveProviderAwareDefaultModel(
     DEFAULT_LOCAL_MEMORY_MODEL,
@@ -8145,7 +5275,6 @@ export function defaultLocalMemoryModel(): ChatModel {
   );
 }
 
-/** Return package-shaped gateway metadata for model-registry snapshots. */
 export function getModelGatewayConfig(
   model: string,
 ): GatewayModelConfig | undefined {
@@ -8164,12 +5293,6 @@ export function getModelGatewayConfig(
     : undefined;
 }
 
-/**
- * Return the thinking settings a model supports, in ascending order. Agent models
- * inherit their base model's support while available. Unconfigured or
- * unknown models fall back to their provider default; when the model itself
- * is unknown, `providerFallback` picks the default set (Claude when omitted).
- */
 export function getSupportedThinkingLevelsForModel(
   model: string | undefined,
   providerFallback?: AgentProviderType,
@@ -8181,7 +5304,6 @@ export function getSupportedThinkingLevelsForModel(
   );
 }
 
-/** Whether a model supports a thinking level. */
 export function modelSupportsThinkingLevel(
   model: string | undefined,
   level: ThinkingLevel,
@@ -8195,11 +5317,6 @@ export function modelSupportsThinkingLevel(
   ).includes(level);
 }
 
-// ---------------------------------------------------------------------------
-// Ollama model helpers
-// ---------------------------------------------------------------------------
-
-/** Convert a raw Ollama model name (e.g. "llama3:8b") to a Canopy model ID. */
 export function toOllamaModelId(rawModelId: string): string {
   return `${OLLAMA_MODEL_PREFIX}${rawModelId}`;
 }
@@ -8210,12 +5327,6 @@ export function isSelectableOllamaModel(
   return typeof model === 'string' && OLLAMA_MODELS.includes(model);
 }
 
-/**
- * Resolve the overall default model + thinking level for a set of
- * per-provider defaults and a selected "overall default" provider. If the
- * overall default provider is Ollama but no Ollama selection exists, fall
- * back to the Claude selection.
- */
 export function resolveOverallDefault(
   byProvider: ModelDefaultsByProvider,
   provider: AgentProviderType,
@@ -8229,15 +5340,10 @@ export function resolveOverallDefault(
   return byProvider.claude;
 }
 
-/** Gateway chat provider metadata follows its selected runtime; Ollama keeps
- * its local source identity for the harness adapter and billing decisions.
- */
 export function getProviderForChatModel(
   model: ChatModel,
   executionHarness?: ModelHarness,
 ): AgentProviderType | undefined {
-  // A captured OpenCode choice stays OpenCode when catalog availability changes.
-  // Admission revalidates its route; falling back would change funding/runtime.
   if (executionHarness === 'opencode') return 'opencode';
   if (
     (executionHarness === 'claude' || executionHarness === 'codex') &&
@@ -8247,7 +5353,6 @@ export function getProviderForChatModel(
   return getProviderForModel(model);
 }
 
-/** Resolve the captured harness for a persisted tab, including legacy tabs. */
 export function resolvePersistedChatExecutionHarness(
   tab: Pick<
     PersistedChatTab,
@@ -8258,15 +5363,15 @@ export function resolvePersistedChatExecutionHarness(
     | 'sdkSessionId'
     | 'transcript'
   >,
+  hasStarted: boolean = Boolean(tab.sdkSessionId) ||
+    (tab.transcript?.messageCount ?? tab.messages.length) > 0,
 ): ModelHarness {
   return (
     tab.executionHarness ??
     inferLegacyExecutionHarness({
       model: tab.model,
       providerType: tab.providerType,
-      hasStarted:
-        Boolean(tab.sdkSessionId) ||
-        (tab.transcript?.messageCount ?? tab.messages.length) > 0,
+      hasStarted,
     }) ??
     (tab.providerType === 'codex' ? 'codex' : 'claude')
   );
@@ -8276,11 +5381,6 @@ export function isClaudeModel(model: string): boolean {
   return CLAUDE_MODELS.includes(resolveModelAlias(model));
 }
 
-/**
- * Pin an inheriting Agent to the default of the chat it is instantiated in, so
- * a later Settings change cannot reroute that chat. Any other model, or a
- * missing or Agent default, is returned unchanged and fails provider checks.
- */
 export function pinInheritingAgentModel(
   model: ChatModel,
   defaultModel: ChatModel | undefined,
@@ -8292,140 +5392,64 @@ export function pinInheritingAgentModel(
     : model;
 }
 
-/** The picker row a model id selects: an Agent route id maps to its Agent. */
 export function getAgentModelSelectionId(model: string): string {
   return parseAgentRouteModelId(model)?.agentId ?? model;
 }
 
-// ---------------------------------------------------------------------------
-// Usage tracking
-// ---------------------------------------------------------------------------
-
-// ---------------------------------------------------------------------------
-// Chat types
-// ---------------------------------------------------------------------------
-
-export interface WorktreeSelection {
-  projectId: string;
-  worktreeId: string;
-}
-
-/**
- * Canonical alias for the assistant runtime that should handle a chat turn.
- * Single source of truth shared by {@link ChatSendMessageRequest.assistantMode}
- * and the main-process session lifecycle / observability sites (which today
- * still inline the `'default' | 'app-advisor'` literal and can adopt this
- * alias).
- *
- * - `'default'` — the regular worktree / standalone chat runtime.
- * - `'app-advisor'` — the global App Advisor runtime.
- * - `'pipeline-editor'` — the embedded Pipeline-Editor chat drawer runtime.
- *
- * Routing for `'pipeline-editor'` is by **sentinel target**
- * ({@link PIPELINE_EDITOR_PROJECT_ID} / {@link PIPELINE_EDITOR_WORKTREE_ID}),
- * not by this field: the renderer never emits `'pipeline-editor'` here because
- * the drawer reuses `ChatContent` / `chatStore`, whose send path only forwards
- * an `assistantMode` when one is explicitly supplied (the App Advisor sets it
- * because it sends through its own store). The member still exists so the
- * backend can stamp the mode onto the session / turn and so the
- * `assistantMode === 'pipeline-editor'` comparison in `ipc/chat.ts` type-checks
- * against the widened union.
- */
 export type { AssistantMode };
 
 export const GLOBAL_INSTRUCTIONS_SNAPSHOT_EVENT_TYPE =
   'global_instructions_snapshot';
 
-/**
- * A send the host refused BEFORE writing anything durable, and why (CAN-1814
- * PR 7).
- *
- * The refusal is data, not an error string. `ipcRenderer.invoke` rejects with
- * a `message` only, so a thrown refusal reaches the renderer as prose the user
- * cannot act on — which is how a send-time auth preflight ended up naming the
- * broken dependency while offering no way to reconnect it. Returning the same
- * `AuthDependencyFailure[]` the mid-turn path already publishes keeps ONE wire
- * encoding for "this dependency needs reconnecting" and lets the refused send
- * render the same `AuthRecoveryCard`.
- *
- * Shaped like `noDispatchableModel` on the Portal chat adapter's model/billing
- * preflight: an optional field whose presence IS the refusal, so a caller that
- * ignores it cannot mistake a refusal for a dispatch.
- */
 export interface ChatSendAuthRefusal {
-  /** Host-authored sentence naming the blocked dependencies. */
   message: string;
-  /**
-   * EVERY dependency this send is blocked on, in checklist order. A turn can
-   * be blocked on several at once and the card renders a row per dependency,
-   * so dropping the tail would silently hide work the user still has to do.
-   */
   failures: AuthDependencyFailure[];
 }
 
-/**
- * A send the host refused before saving anything, for a stable reason the
- * composer can act on without reading the sentence (CAN-6701). The draft,
- * attachments and selections go back to the composer. A refusal after the
- * message is saved is a turn error instead, never this field.
- */
 export interface ChatSendRefusal {
-  /**
-   * `model_gateway_refused`: an enforced organization gateway excludes the
-   * model's route. `remote_provider_move_refused`: another device's send
-   * would move a started chat to another provider (CAN-8169).
-   * `workflow_chat_send_refused`: workflow admission refused the prompt.
-   * `background_service_unavailable`: no background service admitted the
-   * send's turn, so nothing was sent (CAN-6986).
-   * `model_harness_assignments_unavailable`: the host hasn't read the saved
-   * model harness assignments, so a fresh AI Gateway or Ollama chat was not
-   * started (CAN-4706).
-   */
   code:
     | 'model_gateway_refused'
     | 'remote_provider_move_refused'
     | 'workflow_chat_send_refused'
+    | 'split_locked'
     | 'background_service_unavailable'
     | 'ollama_unavailable'
-    | 'model_harness_assignments_unavailable';
-  /** Host-authored sentence for the composer notice. */
+    | 'model_harness_assignments_unavailable'
+    | CopilotVaultRefusalCode;
   message: string;
+  saved?: true;
 }
 
-/**
- * Result of `chat:send-message`.
- *
- * An empty object means the host accepted the send (dispatched it or enqueued
- * it). Anything the host refuses before persisting appears as an explicit
- * field, never as a rejection carrying a string.
- */
 export interface ChatSendMessageResult {
-  /** Present ONLY when a required dependency is known-unauthenticated. */
+  ownerChanged?: true;
   refusedAuthDependencies?: ChatSendAuthRefusal;
-  /** Present ONLY when the send was refused before anything was saved. */
   refusedSend?: ChatSendRefusal;
-  /** Quiet, non-transcript Auto fallback/capability notice. */
-  modelRoutingNotice?: string;
-  /** Idempotent dispatch outcome when the caller needs replay bookkeeping. */
   disposition?: ChatSendMessageDisposition;
-  /** Watcher delivery refused at ingress; main keeps its outbox held. */
+  notice?: string;
   watcherDeliveryHeld?: ChatWatcherHeldOutcome;
+  stoppedSave?: 'pending';
 }
+
+export const STOPPED_SEND_PENDING_NOTICE =
+  "Your stopped message isn't saved yet. It will show in its chat as soon as it is.";
+
+export interface StoppedSendRequest extends ChatSendMessageRequest {
+  savesStopped: true;
+  stoppedOwner: string;
+}
+
+export const isStoppedSendRequest = (
+  request: ChatSendMessageRequest,
+): request is StoppedSendRequest =>
+  'savesStopped' in request && request.savesStopped === true;
 
 export interface ChatQueueSnapshotRequest {
   projectId: string;
   worktreeId: string;
 }
 
-/** `chat:queue-force` (CAN-7947). */
 export interface ChatQueueForceRequest extends ChatQueueEntryRequest {
-  /**
-   * A person's Run now in this computer's window, which alone may release a
-   * held remote row, at {@link entryRevision}. A paired controller's request
-   * carrying it is refused.
-   */
   releaseHold?: true;
-  /** The entry revision the person saw (CAN-4112). */
   entryRevision?: number;
 }
 
@@ -8438,30 +5462,18 @@ export interface ChatUpdatePluginsRequest {
   worktreeId: string;
   chatId: string;
   pluginSelections: ChatTabPluginSelections;
-  /**
-   * Replacement tombstone set recording which inherited defaults (project or
-   * global) this chat has explicitly turned off. Omitted means "leave the
-   * persisted tombstones unchanged" (deferred reloads only update selections).
-   */
   disabledGlobalPluginSelections?: PluginSelectionTombstones;
-  /** Optional because deferred reloads update selections without changing permission. */
   deferredToolsAllowed?: boolean;
-  /**
-   * Direct Codex modal saves materialize and persist a replacement thread
-   * before the renderer applies the returned patch. If a Codex turn is active,
-   * the selections are staged and its session is recreated on the next turn.
-   * Deferred reloads and empty/pre-send tabs retain the lightweight
-   * session-invalidation path.
-   */
   materializeCodexThread?: boolean;
   expectedCurrentThreadId?: string;
   selectedRepoId?: string;
-  /**
-   * The project defaults the picker split this save against (null: none).
-   * Main refuses the save when the project's stored defaults differ, and
-   * answers `defaultsChanged` (CAN-9977). Absent: no check.
-   */
   basedOnProjectDefaults?: ChatTabPluginSelections | null;
+  basedOnChatPlugins?: Pick<
+    PersistedChatTab,
+    | 'pluginSelections'
+    | 'disabledGlobalPluginSelections'
+    | 'deferredToolsAllowed'
+  >;
 }
 
 export interface ChatUpdatePluginsResponse {
@@ -8469,32 +5481,18 @@ export interface ChatUpdatePluginsResponse {
   disabledGlobalPluginSelections?: PluginSelectionTombstones;
   deferredToolsAllowed?: boolean;
   sdkSessionId?: string;
-  /**
-   * Nothing was saved: the project's defaults are no longer the ones the
-   * request named. Carries the stored ones, for the picker to split against
-   * next (CAN-9977); `pluginSelections` is then the chat's unchanged.
-   */
   defaultsChanged?: { projectDefaults: ChatTabPluginSelections };
 }
 
-/**
- * `chat:cancel`'s argument. With `expectedUserMessageId` (CAN-5985) the host
- * stops only that exact turn, running or still queued, and answers `outcome`;
- * without it, the Stop ends whatever turn runs, as before.
- */
 export interface ChatCancelIpcRequest extends ChatCancelRequest {
+  localStopId?: string;
   expectedUserMessageId?: string;
 }
 
 export interface ChatCancelResult {
-  /** Present only when an active turn was stopped and can be resumed. */
   resumableTurn?: {
     userMessageId: string;
   };
-  /**
-   * Present only for an exact-turn stop (`expectedUserMessageId`):
-   * `turn_not_active` when that turn neither runs nor waits any more.
-   */
   outcome?: 'stop_requested' | 'turn_not_active';
 }
 
@@ -8520,8 +5518,8 @@ export type ChatResumeStoppedTurnRequest = ChatCancelRequest &
     | 'selectedRepoId'
     | 'aiCreditsRouting'
     | 'subscriptionBillingOverride'
+    | 'billing'
   > & {
-    /** Original user-message anchor for the stopped turn. */
     userMessageId: string;
   };
 
@@ -8534,9 +5532,7 @@ export type ChatResumeStoppedTurnDisposition =
 
 export interface ChatResumeStoppedTurnResult {
   disposition: ChatResumeStoppedTurnDisposition;
-  /** Actionable display-safe failure text. Present only for `failed`. */
   error?: string;
-  /** Failed dispatches retain the offer and may be attempted again. */
   retryable?: boolean;
 }
 
@@ -8544,9 +5540,6 @@ export interface ChatResetToPointRequest {
   projectId: string;
   worktreeId: string;
   chatId: string;
-  /** ID of the user message whose turn to roll back. Git state is restored to
-   * the snapshot captured before this message was sent; the transcript is
-   * preserved and a `revert_info` marker is appended at the revert point. */
   userMessageId: string;
 }
 
@@ -8577,7 +5570,6 @@ export interface SessionExportManifest {
   workspaceType: 'single-repo' | 'multi-repo' | 'cowork';
   tab: PersistedChatTab;
   repos: SessionExportRepoEntry[];
-  /** Files carried for inert delivery rows; source paths are remapping keys only. */
   inputAttachments?: Array<{ sourcePath: string; file: string }>;
   claudeSession?: {
     sessionId: string;
@@ -8709,7 +5701,6 @@ export interface ChatSessionImportResponse {
   worktreeId: string;
   chatId: string;
   warnings: string[];
-  /** Whether temporary import data remains available for cleanup or patch recovery. */
   stagingRetained: boolean;
 }
 
@@ -8721,7 +5712,6 @@ export interface ChatSessionImportedEvent {
   activateTab: boolean;
 }
 
-/** Where a candidate was observed. One candidate can carry several surfaces. */
 export type ExternalProjectSurface =
   | 'claude-code'
   | 'claude-desktop'
@@ -8733,9 +5723,7 @@ export type ExternalProjectSurface =
   | 'nested-repository';
 
 export interface ExternalProjectNestedRepositories {
-  /** Distinct confirmed repository candidates found within the scan scope. */
   count: number;
-  /** False if discovery or identity resolution could not finish. */
   complete: boolean;
 }
 
@@ -8746,63 +5734,36 @@ export type ExternalProjectCandidateStatus =
   | 'unavailable';
 
 export interface ExternalProjectSessionSummary {
-  /** Provider session id (Claude session id or Codex thread id). */
   id: string;
   provider: ExternalProjectProvider;
   title: string | null;
   startedAt: string | null;
   lastActivityAt: string | null;
-  /**
-   * Whether Canopy can continue the conversation after import, not only read
-   * it. Claude sessions continue by forking the transcript; Codex threads
-   * continue through a reconstruction seed built from the rollout.
-   */
   continuable: boolean;
-  /** Set when an earlier import already brought this session in. */
   importedChatId?: string;
   sizeBytes: number;
-  /**
-   * Provider whose transcript backs the session when `provider` is a host
-   * that wraps another one (T3 Code threads run on Claude, Codex, or OpenCode).
-   */
   backingProvider?: 'claude' | 'codex' | 'opencode';
-  /** The source marks the session archived. */
   archived?: boolean;
-  /**
-   * `native` sessions carry a transcript Canopy can continue from; `history`
-   * sessions import as read-only history.
-   */
   tier?: 'native' | 'history';
 }
 
 export interface ExternalProjectCandidate {
-  /** Stable id derived from the canonical root path. */
   id: string;
-  /** Providers with evidence for this root; one root can be used by both. */
   providers: ExternalProjectProvider[];
   surfaces: ExternalProjectSurface[];
   displayName: string;
-  /** Canonical (realpath) project root. */
   rootPath: string;
   kind: 'git' | 'folder';
-  /** Advisory Git state of rootPath, not a linked sibling. Absent is unknown. */
   headUnborn?: boolean;
   status: ExternalProjectCandidateStatus;
-  /** Human-readable reason for `unavailable`, `already-tracked`, or `already-imported`. */
   statusReason?: string;
-  /** Existing project id when the candidate is already tracked or imported. */
   trackedWorkspaceId?: string;
-  /** Other linked git worktree checkouts of the same repository. */
   linkedWorktreePaths: string[];
   lastActivityAt: string | null;
-  /** Most recent sessions, bounded; `sessionCount` carries the full total. */
   sessions: ExternalProjectSessionSummary[];
   sessionCount: number;
-  /** Sessions that no earlier import brought in. */
   importableSessionCount: number;
-  /** Bounded scan summary for an explicitly picked plain folder. */
   nestedRepositories?: ExternalProjectNestedRepositories;
-  /** Sorted discovery provenance, including families rooted outside a pick. */
   parentCandidateIds?: string[];
 }
 
@@ -8811,7 +5772,6 @@ export interface ExternalProjectDiscoveryDiagnostic {
   message: string;
 }
 
-/** Provider plugin found installed locally but absent from the global plugin list. */
 export interface ExternalProjectDetectedPlugin {
   marketplaceId: string;
   pluginName: string;
@@ -8819,36 +5779,20 @@ export interface ExternalProjectDetectedPlugin {
   providers: ExternalProjectProvider[];
 }
 
-/**
- * Folder-picker roots accepted per scan; each one costs a realpath and a git
- * probe. Main drops any beyond it, so a picker stops offering more at it.
- */
 export const EXTERNAL_PROJECT_MAX_CUSTOM_ROOTS = 50;
 
 export interface ExternalProjectDiscoverRequest {
   providers?: ExternalProjectProvider[];
-  /**
-   * Folders the user chose explicitly through the folder picker; at most
-   * `EXTERNAL_PROJECT_MAX_CUSTOM_ROOTS` are scanned.
-   */
   customRoots?: string[];
 }
 
 export interface ExternalProjectDiscoverResponse {
-  /** Identifies the cached scan an import request must reference. */
   scanId: string;
   scannedAt: string;
   candidates: ExternalProjectCandidate[];
   diagnostics: ExternalProjectDiscoveryDiagnostic[];
   providersDetected: Record<ExternalProjectProvider, boolean>;
   detectedPlugins: ExternalProjectDetectedPlugin[];
-  /**
-   * For each folder in the request's `customRoots`, as sent, the candidate
-   * it resolved to: the one whose root or linked worktree holds the folder's
-   * real path most closely, so a folder picked through a symlink or inside a
-   * repository still names its project. A folder no candidate holds is left
-   * out. Absent from older hosts.
-   */
   customRootCandidateIds?: Record<string, string>;
 }
 
@@ -8871,9 +5815,7 @@ export interface ExternalProjectImportItemResult {
   status: ExternalProjectImportItemStatus;
   workspaceId?: string;
   workspaceType?: 'single-repo' | 'multi-repo' | 'cowork';
-  /** Chats that can be continued. */
   chatsImported: number;
-  /** Chats imported as read-only history. */
   chatsReadOnly: number;
   chatsSkipped: number;
   message?: string;
@@ -8896,33 +5838,16 @@ export interface ExternalProjectImportProgressEvent {
   result?: ExternalProjectImportItemResult;
 }
 
-/** Answer to "does this machine hold an external Claude or Codex store?". */
 export interface ExternalProjectProviderPresence {
   providerStoresPresent: boolean;
-  /**
-   * Per-provider detail behind `providerStoresPresent`. Optional on the wire:
-   * a host from before T3 Code and OpenCode support answers without it, and
-   * consumers then name no tool rather than fail.
-   */
   providers?: Record<ExternalProjectProvider, boolean>;
 }
 
 export interface ExternalProjectImportInviteState {
-  /** Whether the one-time invite for existing installs should show now. */
   show: boolean;
-  /**
-   * Provider presence as observed while deciding the invite. `false` without
-   * a probe once the invite is retired; gates that need presence on their
-   * own ask {@link ExternalProjectsApi.readProviderPresence}.
-   */
   providerStoresPresent: boolean;
 }
 
-/**
- * Preload bridge surface for the bulk project import flow (CAN-2439).
- * Mirrors the IPC channels declared under `IPC_CHANNELS.externalProjects*`.
- * Returned by `window.api.externalProjects`.
- */
 export interface ExternalProjectsApi {
   discover(
     req: ExternalProjectDiscoverRequest,
@@ -8930,14 +5855,9 @@ export interface ExternalProjectsApi {
   importProjects(
     req: ExternalProjectImportRequest,
   ): Promise<ExternalProjectImportResponse>;
-  /** Opens a folder picker; resolves `null` when the user cancels. */
   pickFolder(): Promise<string | null>;
   readInvite(): Promise<ExternalProjectImportInviteState>;
   acknowledgeInvite(): Promise<void>;
-  /**
-   * Memoized, bounded probe for the onboarding step and the Getting started
-   * entry; never a full scan.
-   */
   readProviderPresence(): Promise<ExternalProjectProviderPresence>;
   onImportProgress(
     cb: (event: ExternalProjectImportProgressEvent) => void,
@@ -8946,11 +5866,6 @@ export interface ExternalProjectsApi {
 
 export type { ChatEvent };
 
-/**
- * Main-owned chat sends emit their user-prompt event before provider dispatch
- * so every renderer can open the turn immediately. This follow-up event is
- * emitted only after the provider accepts that prompt.
- */
 export const CANOPY_USER_PROMPT_ACCEPTED_EVENT_TYPE =
   'canopy_user_prompt_accepted' as const;
 
@@ -8960,26 +5875,11 @@ export interface CanopyUserPromptAcceptedEventData {
   canopy_consumed_pending_system_instruction_ids?: string[];
 }
 
-/**
- * Host-only acceptance fields, never sent to a renderer: the staged
- * `canopy_user_prompt` of a guarded send, written in the acceptance
- * transaction when its row is missing, and the claim of the one-time
- * chat-start marker by the send that commits.
- */
 export const CANOPY_ACCEPTED_STAGED_PROMPT_FIELD =
   'canopy_staged_user_prompt' as const;
 export const CANOPY_ACCEPTED_CLAIMS_CHAT_START_FIELD =
   'canopy_claims_chat_start' as const;
 
-/**
- * Synthetic event carrying a structured authentication failure to the renderer
- * so it can attach to the block it explains (CAN-1814).
- *
- * The contract itself lives in `@canopy/protocol` because the same envelope
- * replays on the web Portal and is reduced by `@canopy/agent-transcript`, which
- * may not import this package. Re-exported here so desktop import sites keep
- * one canonical spelling.
- */
 export {
   CANOPY_AUTH_FAILURE_EVENT_TYPE,
   isCanopyAuthFailureEventData,
@@ -8999,38 +5899,18 @@ export interface ChatTurnDiffEvent {
 export interface ChatLoadTabsRequest {
   projectId: string;
   worktreeId: string;
-  /**
-   * True only when the owning chat store will hydrate this snapshot and use
-   * it as the merge base for later renderer persistence. Read-only consumers
-   * must omit this so an unrelated listing cannot advance the merge base.
-   */
   establishRendererMergeBase?: boolean;
 }
 
-/**
- * Force the main-owned chat state repository to journal-flush and checkpoint a
- * scope. Renderer flows call this before operations that consume the durable
- * snapshot externally (workspace combine, container capture); it replaces the
- * removed renderer snapshot flush — the renderer never serializes tabs.
- */
 export interface ChatFlushScopeRequest {
   projectId: string;
   worktreeId: string;
 }
 
-/**
- * Fork every open tab of a source worktree into a newly created destination
- * worktree. Main clones the canonical source state (settling any streaming
- * transcript), forks Codex threads, carries Claude session continuity, and
- * commits the destination scope through the chat state service. Panel-layout
- * forking stays with the caller: the desktop renderer forks its live layout
- * itself, while the Portal path lets main fork the persisted layout.
- */
 export interface ChatForkOpenWorktreeTabsRequest {
   projectId: string;
   sourceWorktreeId: string;
   destinationWorktreeId: string;
-  /** Copy only this canonical chat into the supplied destination metadata. */
   selectedTab?: {
     sourceTabId: string;
     destinationTab: PersistedChatTab;
@@ -9038,7 +5918,6 @@ export interface ChatForkOpenWorktreeTabsRequest {
   };
 }
 
-/** Source tab id → forked destination tab identity (panel-layout forking). */
 export interface ChatForkedTabBinding {
   destinationTabId: string;
   destinationFilePath?: string;
@@ -9046,34 +5925,28 @@ export interface ChatForkedTabBinding {
 
 export interface ChatForkOpenWorktreeTabsResponse {
   tabBindings: Record<string, ChatForkedTabBinding>;
-  /** Typed non-ambiguous rejection before destination state was published. */
   failureCode?: 'source_approval_changed';
-  /** Canonical mode committed for a selected-tab branch. */
   selectedTabApprovalMode?: ApprovalMode;
 }
 
-/**
- * Migrate the canonical tabs of a source worktree into an ad-hoc multi-repo
- * workspace destination (`projectsStore.combineWorktreeWithWorkspace`). Main
- * clones chat tabs with `adhocMigrationSource` identity (idempotent across
- * retries), remaps `selectedRepoId`, rewrites file-tab paths, forks Codex
- * threads, merges into any existing destination tabs without clobbering them,
- * and commits the result through the chat state service.
- */
 export interface ChatAdhocMigrateTabsRequest {
   sourceWorkspaceId: string;
   sourceWorktreeId: string;
   destinationWorkspaceId: string;
   destinationWorktreeId: string;
-  /** Ordered longest-`fromRoot`-first, as produced by the combine backend. */
   filePathRewrites: Array<{ fromRoot: string; toRoot: string }>;
   selectedRepoIdRewrites: Record<string, string>;
   sourceRootRepoIdRewrite?: string;
 }
 
+export interface ChatAdhocMigratedCopy {
+  sourceTabId: string;
+  destinationTabId: string;
+}
+
 export interface ChatAdhocMigrateTabsResponse {
-  /** Destination ids of the tabs this migration appended (empty when none). */
   migratedTabIds: string[];
+  copies?: ChatAdhocMigratedCopy[];
 }
 
 export interface GenerateHandoffSummaryRequest {
@@ -9082,11 +5955,6 @@ export interface GenerateHandoffSummaryRequest {
   conversationText: string;
   kind?: HandoffSummaryKind;
   chatId?: string;
-  /**
-   * Summarize with the built-in default model for this call only, after the
-   * chosen model couldn't run. Main resolves the model, so a caller can't
-   * name one, and the saved preference is unchanged.
-   */
   useDefaultModel?: true;
 }
 
@@ -9094,85 +5962,47 @@ export type HandoffSummaryKind =
   | 'continue-on-other-harness'
   | 'stale-session'
   | 'archived-chat'
-  /** A chat whose next request is over a gateway's size limit (CAN-10317). */
   | 'oversized-chat';
 
-/**
- * Why the handoff model can't run now. `local-unavailable`: a model on this
- * computer that isn't listed or reachable (Ollama may just be stopped).
- * `unavailable`: not in this computer's model list right now. `unsupported`:
- * its provider can't write handoff summaries.
- */
 export type HandoffModelUnavailableReason =
   | 'local-unavailable'
   | 'unavailable'
   | 'unsupported';
 
 export interface HandoffSummaryModelUnavailable {
-  /** The model that couldn't run (the saved choice, or the default). */
   model: ChatModel;
   reason: HandoffModelUnavailableReason;
-  /** Offered for this summary only; absent when it is `model` or can't run. */
   defaultModel?: ChatModel;
 }
 
-/** A handoff model that can't run is a result, so callers offer a repair. */
 export type GenerateHandoffSummaryResponse =
   | { summary: string; modelUnavailable?: never }
   | { summary?: never; modelUnavailable: HandoffSummaryModelUnavailable };
 
-/**
- * Archive a chat tab that has sent at least one message. Main resolves the
- * canonical tab by id, moves it into the archive in one committed revision,
- * and returns the **full updated summary list** (newest-first) so the renderer
- * can set its archive state directly without a follow-up `chatLoadArchives`.
- *
- * The archived snapshot's `sdkSessionId` is taken from canonical state —
- * restore depends on it resuming the same provider session.
- */
 export interface ChatArchiveTabRequest {
   projectId: string;
   worktreeId: string;
   tabId: string;
-  /**
-   * Persist the chat as unread in the archive (the agent produced output the
-   * user has not seen). Drives the unread color on the archive icon and rows.
-   * Defaults to false (read).
-   */
   unread?: boolean;
-  /**
-   * Keep the underlying provider session alive instead of tearing it down on
-   * archive. Used by auto-archive so a resumed turn can still stream events
-   * (which un-archive the chat). Manual close archives with this false so the
-   * process is freed.
-   */
   keepSession?: boolean;
 }
 
-/** Mark a single archived chat read (clears its unread flag). */
 export interface ChatMarkArchiveReadRequest {
   projectId: string;
   worktreeId: string;
   chatId: string;
 }
 
-/** Mark every archived chat in a worktree read. */
 export interface ChatMarkAllArchivesReadRequest {
   projectId: string;
   worktreeId: string;
 }
 
-/** Load the archive summary list for a worktree (newest-first). */
 export interface ChatLoadArchivesRequest {
   projectId: string;
   worktreeId: string;
 }
 
-/**
- * Read one archived chat **without** removing it from the archive file.
- * Defaults to the recent transcript page used by the viewer; consumers that
- * operate on complete history must explicitly request the full transcript.
- */
 export interface ChatReadArchiveRequest {
   projectId: string;
   worktreeId: string;
@@ -9180,61 +6010,31 @@ export interface ChatReadArchiveRequest {
   fullTranscript?: boolean;
 }
 
-/**
- * Restore a single archived chat: the backend returns the full tab snapshot and
- * **removes** the entry from the archive file.
- */
 export interface ChatRestoreArchiveRequest {
   projectId: string;
   worktreeId: string;
   chatId: string;
 }
 
-/**
- * Response for `chatReadArchive`. `tab.sdkSessionId` is byte-for-byte what was
- * archived — the transport layer never mutates it.
- */
 export interface ChatReadArchiveResponse {
   tab: PersistedChatTab;
 }
 
-/**
- * Response for `chatRestoreArchive`. `tab.sdkSessionId` is byte-for-byte what
- * was archived — the transport layer never mutates it.
- */
 export interface ChatRestoreArchiveResponse {
   tab: PersistedChatTab;
 }
 
-/**
- * Fork an existing Codex thread on disk into a new thread with the same
- * prior context. The returned `forkedThreadId` becomes the `sdkSessionId`
- * for the forked chat tab so the model sees the conversation history when
- * the next turn fires.
- */
 export interface ForkCodexThreadRequest {
   projectId: string;
   worktreeId: string;
-  /**
-   * The forked chat tab's id. Used only to namespace the temporary
-   * app-server session key for diagnostics — not as a thread identifier.
-   */
   chatId: string;
-  /**
-   * Optional repo selection (multi-repo workspaces). Resolves to the
-   * worktree cwd that the forked thread should run in.
-   */
   selectedRepoId?: string;
-  /** The threadId of the source chat that we are forking. */
   sourceThreadId: string;
-  /** Legacy source scope retained for backward-compatible IPC payloads. */
   sourceProjectId?: string;
   sourceWorktreeId?: string;
   sourceChatId?: string;
-  /** Plugin selections copied onto the forked tab. */
   pluginSelections?: ChatTabPluginSelections;
   modelConfig?: AgentModelConfig;
-  /** @deprecated Use modelConfig.fastMode. */
   codexFastModeEnabled?: boolean;
 }
 
@@ -9242,31 +6042,22 @@ export interface ForkCodexThreadResponse {
   forkedThreadId: string;
 }
 
-/** A non-destructive line annotation requested by an agent. */
 export interface ShowFileAnnotation {
-  /** 1-based raw-file line number. */
   startLine: number;
-  /** Inclusive 1-based raw-file line number; defaults to startLine. */
   endLine?: number;
-  /** Optional short annotation title. */
   title?: string;
-  /** Optional agent comment. When present, this starts a comment thread. */
   comment?: string;
 }
 
 export interface ShowFileRequest {
-  /** Absolute path, or a path relative to the target workspace root. */
   path: string;
-  /** Rich preview when supported; otherwise raw. Defaults to rich. */
   view?: 'rich' | 'raw';
-  /** 1-based raw-file line to reveal. */
   line?: number;
   annotations?: ShowFileAnnotation[];
 }
 
 export interface OpenTurnFileRequest {
   path: string;
-  /** UI-only correlation token for returning keyboard focus across windows. */
   focusReturnId?: string;
   target: ShowFilesWorkspaceTarget;
   origin: ShowFilesChatOrigin;
@@ -9277,14 +6068,11 @@ export interface ShowFilesRendererRequest {
   intent?: 'user' | 'agent';
   presentation?: ShowFilesPresentation;
   reason?: ShowFilesPresentationReason;
-  /** Identity used to recheck policy before an asynchronous presentation commits. */
   handoffId?: string;
-  /** Present only for user-activated file tiles, never provider tool input. */
   focusReturnId?: string;
   files: ShowFileRequest[];
   target: ShowFilesWorkspaceTarget;
   origin: ShowFilesChatOrigin;
-  /** Explicit identity from an earlier tile activation; not a provider input. */
   reuseBrowserId?: string;
 }
 
@@ -9296,16 +6084,13 @@ export interface ShowFilesRendererFileResult {
   ok: boolean;
   absolutePath?: string;
   tabId?: string;
-  /** Set when an HTML page opened rendered in the in-app browser. */
   openedIn?: 'browser';
-  /** Browser identity for explicit tile reuse and focus restoration on close. */
   browserId?: string;
   warning?: string;
   error?: string;
 }
 
 export interface ShowFilesRendererResult {
-  /** Optional during the renderer rollout; absence never proves activation. */
   presentation?: ShowFilesPresentation;
   reason?: ShowFilesPresentationReason;
   activated?: boolean;
@@ -9313,83 +6098,6 @@ export interface ShowFilesRendererResult {
   opened: number;
   failed: number;
   files: ShowFilesRendererFileResult[];
-}
-
-export interface FileAnnotationDocument {
-  filePath: string;
-  /**
-   * Per-document revision from main: 0 before the first write, then +1 per
-   * write. Absent from hosts that predate CAN-4104.
-   */
-  revision?: number;
-  annotations: ReviewAnnotation[];
-  commentThreads: ReviewCommentThread[];
-}
-
-export interface FileAnnotationsState {
-  version: 1;
-  files: FileAnnotationDocument[];
-}
-
-export interface FileAnnotationsScopeRequest {
-  projectId: string;
-  worktreeId: string;
-}
-
-export interface FileAnnotationsGetRequest extends FileAnnotationsScopeRequest {
-  filePath: string;
-}
-
-export interface FileAnnotationsSaveRequest extends FileAnnotationsScopeRequest {
-  document: FileAnnotationDocument;
-  /**
-   * Thread ids present in the renderer document used to derive this save.
-   * The main process uses this base set to preserve threads appended
-   * concurrently after that document was loaded while still honoring
-   * intentional renderer deletions.
-   */
-  baseCommentThreadIds: string[];
-  /**
-   * The document revision this save was derived from. When set, main refuses
-   * the save if another write landed first; omitted, it merges as before.
-   */
-  expectedRevision?: number;
-}
-
-/** A save's answer: the stored document, plus `outcome` when it isn't known. */
-export interface FileAnnotationsSaveAnswer extends FileAnnotationDocument {
-  /**
-   * The save was installed but its folder flush failed, so it may not survive
-   * a crash; the document is the one stored now. Absent when the save is done.
-   */
-  outcome?: 'unknown';
-}
-
-export interface FileAnnotationsAppendRequest extends FileAnnotationsScopeRequest {
-  filePath: string;
-  annotations: ReviewAnnotation[];
-  commentThreads: ReviewCommentThread[];
-}
-
-export interface FileAnnotationsDismissRequest extends FileAnnotationsScopeRequest {
-  filePath: string;
-  annotationId: string;
-}
-
-export interface FileAnnotationsUpdatedEvent extends FileAnnotationsScopeRequest {
-  document: FileAnnotationDocument;
-}
-
-export interface FileAnnotationsApi {
-  get(request: FileAnnotationsGetRequest): Promise<FileAnnotationDocument>;
-  save(request: FileAnnotationsSaveRequest): Promise<FileAnnotationsSaveAnswer>;
-  append(
-    request: FileAnnotationsAppendRequest,
-  ): Promise<FileAnnotationDocument>;
-  dismiss(
-    request: FileAnnotationsDismissRequest,
-  ): Promise<FileAnnotationDocument>;
-  onUpdated(callback: (event: FileAnnotationsUpdatedEvent) => void): () => void;
 }
 
 export function hasAnySelections(sel: ChatTabPluginSelections): boolean {
@@ -9403,13 +6111,7 @@ export function hasAnySelections(sel: ChatTabPluginSelections): boolean {
   );
 }
 
-/**
- * Renderer request for `IPC_CHANNELS.orgMemoryFeedbackSubmit`. At least one of
- * `rating`/`comment` must be present; `searchId` and `factId` come from the
- * injected occurrence (older persisted occurrences remain read-only).
- */
 export interface OrgMemoryFeedbackRequest {
-  /** The org the occurrence was searched in (`AppliedOrgMemoryTurn`). */
   organizationExternalId: string;
   searchId: string;
   factId: string;
@@ -9423,7 +6125,6 @@ export interface OrgMemoryFeedbackResponse {
 }
 
 export interface OrgMemoryFeedbackQuery {
-  /** The org the occurrence was searched in (`AppliedOrgMemoryTurn`). */
   organizationExternalId: string;
   searchId: string;
   factId: string;
@@ -9442,11 +6143,6 @@ export interface OrgMemoryUsedEventData extends AppliedOrgMemoryTurn {
   localMessageId: string;
 }
 
-/**
- * Providers a started chat can switch between in place, carrying its history
- * as a seed and parking each provider's session (CAN-6445). Ollama stays
- * excluded (CAN-6449). OpenCode keeps its own harness and billing locks.
- */
 export const IN_PLACE_SWITCH_PROVIDERS: readonly AgentProviderType[] = [
   'claude',
   'codex',
@@ -9455,7 +6151,6 @@ export const IN_PLACE_SWITCH_PROVIDERS: readonly AgentProviderType[] = [
   'antigravity',
 ];
 
-/** Whether a started chat may switch from one provider to the other in place. */
 export function canSwitchProviderInPlace(
   from: AgentProviderType | undefined,
   to: AgentProviderType | undefined,
@@ -9469,10 +6164,6 @@ export function canSwitchProviderInPlace(
   );
 }
 
-/**
- * Canonical metadata keys supported by compatibility snapshot compaction.
- * Compaction also carries `approvalMode`, which no settings patch accepts.
- */
 export const CHAT_TAB_SETTINGS_PATCH_KEYS = [
   'customTitle',
   'unread',
@@ -9485,7 +6176,6 @@ export const CHAT_TAB_SETTINGS_PATCH_KEYS = [
   'title',
   'providerType',
   'model',
-  'modelSelectionMode',
   'modelExplicitlyChosen',
   'billingExplicitlyChosen',
   'thinkingLevelExplicit',
@@ -9521,68 +6211,32 @@ export const CHAT_TAB_SETTINGS_PATCH_KEYS = [
   'agentArtifactCarryByTurn',
 ] as const satisfies readonly (keyof ChatTabSettingsPatch | 'approvalMode')[];
 
-/**
- * The chat scopes whose `chat:state-changed` events a window's renderer
- * needs: every scope, or exactly the listed ones. Main sends a declared
- * window only its scopes; a window that never declared receives every scope.
- * Declare a scope before reading its snapshot, and declare the union of
- * every state consumer in the window.
- */
 export type ChatStateScopesDeclaration =
   | { kind: 'all' }
   | { kind: 'scopes'; scopes: ChatGetStateRequest[] };
 
-/** A chat a window shows, or showed recently. */
 export interface ChatInterestChatRef {
   projectId: string;
   worktreeId: string;
   chatId: string;
 }
 
-/**
- * A delegate run whose card a window shows. Shaped like the unified
- * transcripts plan's delegation `TranscriptTarget`; recorded only, nothing
- * filters on it yet.
- */
 export interface ChatInterestRunRef extends ChatInterestChatRef {
   delegationId: string;
   runGeneration: number;
 }
 
-/**
- * What a window's renderer shows, declared on `chat:set-interest`. Main
- * records it per window; a window that never declares, or whose declaration
- * was rejected, receives everything.
- */
 export interface ChatInterestDeclaration {
-  /** Chats visible in the window now. At most 32. */
   focused: ChatInterestChatRef[];
-  /** Recently focused chats, most recent first, excluding focused. At most 16. */
   warm: ChatInterestChatRef[];
-  /**
-   * Delegate runs whose cards are expanded in a focused chat. At most 64.
-   * Main sends live delegate detail frames only to windows that list the run.
-   */
   focusedRuns?: ChatInterestRunRef[];
-  /**
-   * Whether the window shows audit entries or usage details. Main skips
-   * `observability:event` entry updates for a window that sets it to false;
-   * builds from before the field leave it out and receive every update.
-   */
   observabilityEntries?: boolean;
-  /**
-   * The window handles `messages.omitted` and catches up stale chats. Main
-   * omits message bodies only for windows that set it: builds from before the
-   * marker (a remote controller on an older version) declare interest without
-   * it and keep receiving every body.
-   */
   acceptsMessagesOmitted?: true;
 }
 
 export interface ChatToolOutputCancelRequest {
   requestId: string;
 }
-/** IPC result: the `core.chat.visual.read` result with base64 `data`. */
 export interface ChatVisualReadResult {
   data: string;
   offset: number;
@@ -9594,228 +6248,75 @@ export interface ChatVisualReadResult {
 export type ChatGetStateResponse = ChatStateSnapshot;
 export type ChatCommandResponse = ChatCommandResult;
 
-/**
- * Measured on-disk footprint of one archived container. Computed in the
- * background after the archive commits (and lazily for archives that predate
- * the measurement), then persisted into the manifest so list reads never
- * walk the archive directory or run Git.
- */
-export interface ArchivedContainerDiskUsage {
-  /** Bytes of every file under the container directory. */
-  filesBytes: number;
-  /**
-   * Bytes of Git objects reachable from the retained snapshot commits but not
-   * from the archive-time comparison base (worktree archives only; `0` for
-   * work entries). When one or more repositories cannot be measured, this is
-   * the successfully measured lower bound and `gitBytesComplete` is false.
-   */
-  gitBytes: number;
-  /**
-   * Whether every repository's Git-object measurement succeeded. Absent on
-   * older manifests and treated as incomplete for version-2 archives so the
-   * background scheduler retries them.
-   */
-  gitBytesComplete?: boolean;
-  /** `filesBytes + gitBytes`; a lower bound when Git measurement is incomplete. */
-  totalBytes: number;
-  computedAt: string;
-}
+export type {
+  ArchivedContainerDiskUsage,
+  ArchivedGitAttributePolicy,
+  ArchivedGitChangesSummary,
+  ArchivedGitRepoChangesSummary,
+  ArchivedGitRepositoryState,
+  ArchivedGitState,
+  ArchivedPullRequestCapture,
+  ArchivedPullRequestMetadata,
+  ArchivedPullRequestRepositoryCapture,
+  ArchivedPullRequestState,
+} from '@canopy/core-runtime/node/archive/io/archived-git-state';
 
-/**
- * One of a project's own default server refs, with the connection an "All
- * projects" fill put it there for, if one did (CAN-7661).
- */
 export interface ArchivedProjectMcpServer {
   serverId: string;
   configId: string;
   connectionId?: string;
 }
 
-/**
- * Versioned metadata persisted with an archived worktree or work entry.
- * Original snapshots and Git reconstruction state remain backend-only and are
- * deliberately omitted from {@link ArchivedContainerSummary} list responses.
- */
 export interface ArchivedContainerManifestBase {
   id: string;
   projectId: string;
   name: string;
-  /**
-   * Explicit user-set worktree label, when one existed. Display rule matches
-   * live worktree rows: `label` wins; otherwise `branchName` runs through the
-   * branch display-name mapper.
-   */
   label?: string;
   createdAt: string;
   archivedAt: string;
   retentionDays: number;
   expiresAt: string;
-  /**
-   * ISO timestamp of when the user archived the container. While set, the
-   * container is an "Archived" item: the retention sweep never purges it and
-   * `expiresAt` is ignored. Clearing it turns the container back into a
-   * "Deleted" item and recomputes `expiresAt` from that moment, so the full
-   * retention window restarts instead of resuming the original timer.
-   */
   lockedAt?: string;
   chatCount: number;
   archivedChatCount: number;
   executionCount: number;
-  /** A restored destination still has archived pipeline executions to import. */
   executionRestorePending?: boolean;
+  rootFilesPending?: boolean;
   branchName?: string;
   workspaceType?: 'single-repo' | 'multi-repo';
-  /** Measured after commit; absent until the background measurement lands. */
   diskUsage?: ArchivedContainerDiskUsage;
-  /**
-   * Limits a retained multi-repository container to restoring only its
-   * workspace-root checkout and captured root files. Absent for ordinary and
-   * legacy containers, which restore the full configured repository set.
-   */
   restoreScope?: 'workspace-root-only';
   originalWorktree?: WorktreeData;
   originalEntry?: CoworkWorkEntryData;
-  /**
-   * The project's own default server refs when the chats were archived
-   * (CAN-7661), so a restore can tell which accounts they ran with.
-   */
   projectMcpServers?: ArchivedProjectMcpServer[];
   restoredTo?: {
     kind: ArchivedContainerKind;
     id: string;
     restoredAt: string;
-    /** Creation identity used to reject stale or reused restore destinations. */
     createdAt?: string;
   };
 }
 
-/** Legacy archive format retained for worktree and work-entry compatibility. */
 export interface ArchivedContainerManifestV1 extends ArchivedContainerManifestBase {
   version: 1;
   kind: ArchivedContainerKind;
 }
 
-/** Backend-only Git snapshot metadata needed to reconstruct archived diffs. */
-export interface ArchivedGitState {
-  /** 2 when a repository carries an `attributePolicy` (CAN-6776). */
-  version: 1 | 2;
-  diffFormatVersion: 1;
-  repositories: ArchivedGitRepositoryState[];
-}
-
-/**
- * Backend-only repository snapshot metadata. Absolute paths, snapshot object
- * ids, and refs in this shape must never be projected into renderer-facing
- * responses. The archive-time base tip is the sole object id intentionally
- * copied into the explicit renderer-safe base-branch summary.
- */
-export interface ArchivedGitRepositoryState {
-  repoId: string;
-  repoName: string;
-  relativePath: string;
-  referenceRepoPath: string;
-  branchName?: string;
-  comparisonBaseBranch?: string;
-  /**
-   * Tip of `comparisonBaseBranch` at archive time. Unlike
-   * `comparisonBaseCommit` (the merge base used for archive diffs), this
-   * records the branch ancestry witness used to restore tracked-base state.
-   */
-  baseBranchCommit?: string;
-  comparisonBaseCommit: string;
-  headCommit: string;
-  indexSnapshotCommit: string;
-  worktreeSnapshotCommit: string;
-  snapshotRef: string;
-  /**
-   * CAN-6776: the snapshots were captured with Git reading `.gitattributes`
-   * from the empty tree, so every restore and verification must do the same.
-   * Omitted: Git's normal attribute lookup (no transforming attribute applied).
-   */
-  attributePolicy?: ArchivedGitAttributePolicy;
-}
-
-export type ArchivedGitAttributePolicy = 'ignore-in-tree-attributes';
-
-/** Renderer-safe base-branch identity captured for one archived repository. */
 export type ArchivedGitBaseBranchSummary =
   | {
       repoId: string;
       repoName: string;
       status: 'complete';
       branchName: string;
-      /** Branch tip at archive time; intentionally exposed for archive UI. */
       commit: string;
     }
   | {
       repoId: string;
       repoName: string;
       status: 'unavailable';
-      /** Present when the configured base name was known but its tip was not. */
       branchName?: string;
     };
 
-/** Renderer-safe aggregate statistics for one archived repository. */
-export interface ArchivedGitRepoChangesSummary {
-  repoId: string;
-  repoName: string;
-  fileCount: number;
-  insertions: number;
-  deletions: number;
-}
-
-/** Renderer-safe aggregate Git statistics captured with a version-2 archive. */
-export type ArchivedGitChangesSummary =
-  | {
-      status: 'complete';
-      capturedAt: string;
-      fileCount: number;
-      insertions: number;
-      deletions: number;
-      repositories: ArchivedGitRepoChangesSummary[];
-    }
-  | {
-      status: 'unavailable';
-      capturedAt: string;
-    };
-
-/** Immutable pull-request state captured when a worktree is archived. */
-export type ArchivedPullRequestState = 'open' | 'draft' | 'closed' | 'merged';
-
-/** Renderer-safe pull-request metadata captured at archive time. */
-export interface ArchivedPullRequestMetadata {
-  number: number;
-  url: string;
-  title: string;
-  state: ArchivedPullRequestState;
-  baseRefName?: string;
-  updatedAt: string;
-}
-
-/**
- * Pull-request lookup result for one archived Git repository. An explicit
- * `null` distinguishes a confirmed absence from an unavailable lookup.
- */
-export type ArchivedPullRequestRepositoryCapture =
-  | {
-      repoId: string;
-      repoName: string;
-      status: 'complete';
-      pullRequest: ArchivedPullRequestMetadata | null;
-    }
-  | {
-      repoId: string;
-      repoName: string;
-      status: 'unavailable';
-    };
-
-/** Immutable pull-request lookup results captured for every Git repository. */
-export interface ArchivedPullRequestCapture {
-  capturedAt: string;
-  repositories: ArchivedPullRequestRepositoryCapture[];
-}
-
-/** Git-aware archive format. Version 2 is valid only for worktrees. */
 export interface ArchivedContainerManifestV2 extends ArchivedContainerManifestBase {
   version: 2;
   kind: 'worktree';
@@ -9832,13 +6333,11 @@ export type ArchivedContainerManifest =
   | ArchivedContainerManifestV2
   | ArchivedContainerRecoveryManifest;
 
-/** Files retained when the original Git checkout cannot be reconstructed. */
 export interface ArchivedContainerRecoveryManifest extends ArchivedContainerManifestBase {
   version: 3;
   kind: 'worktree';
   workspaceType: 'single-repo' | 'multi-repo';
   originalWorktree: WorktreeData;
-  /** Durable destination identity recorded before files-only installation. */
   restoreStaging?: {
     kind: 'worktree';
     id: string;
@@ -9853,7 +6352,6 @@ export interface ArchivedContainerRecoveryManifest extends ArchivedContainerMani
   };
 }
 
-/** Fields explicitly safe to expose in archived-container list/view data. */
 export interface ArchivedContainerSummaryBase {
   id: string;
   projectId: string;
@@ -9869,17 +6367,9 @@ export interface ArchivedContainerSummaryBase {
   executionCount: number;
   executionRestorePending?: boolean;
   branchName?: string;
-  /**
-   * The archived worktree's generated name, from its original row. Absent for
-   * non-worktree containers; readers fall back to `id`.
-   */
   worktreeName?: string;
   workspaceType?: 'single-repo' | 'multi-repo';
   diskUsage?: ArchivedContainerDiskUsage;
-  /**
-   * The entry's observed cost in US dollars, from its sealed cost copy.
-   * Absent when no cost was recorded for it.
-   */
   observedCostUsd?: number;
   restoredTo?: {
     kind: ArchivedContainerKind;
@@ -9902,11 +6392,6 @@ export interface ArchivedContainerSummaryV2 extends ArchivedContainerSummaryBase
   pullRequestMetadata: ArchivedPullRequestCapture;
 }
 
-/**
- * Renderer-safe, discriminated archive projection. This explicit union keeps
- * version-specific fields intact while excluding original snapshots and
- * backend-only Git reconstruction state.
- */
 export type ArchivedContainerSummary =
   | ArchivedContainerSummaryV1
   | ArchivedContainerSummaryV2
@@ -9931,24 +6416,19 @@ export interface ArchivedContainerIdentityRequest {
   containerId: string;
 }
 
-/** Default and hard bounds for archived changed-file paging. */
 export const ARCHIVED_CONTAINER_CHANGES_DEFAULT_PAGE_SIZE = 250;
 export const ARCHIVED_CONTAINER_CHANGES_MAX_PAGE_SIZE = 500;
 export const ARCHIVED_CONTAINER_CHANGES_MAX_EXPLORABLE_RECORDS = 50_000;
 
 export interface ArchivedContainerListChangesRequest extends ArchivedContainerIdentityRequest {
-  /** Opaque cursor bound to the backend's immutable archive fingerprint. */
   cursor?: string;
-  /** Defaults to 250 and may not exceed 500. */
   limit?: number;
 }
 
 export interface ArchivedContainerListChangesResponse {
   files: ChangedFileInfo[];
-  /** Real changed-file count, even when only 50,000 records are explorable. */
   totalCount: number;
   nextCursor: string | null;
-  /** True only when totalCount exceeds the 50,000-record exploration cap. */
   truncated: boolean;
 }
 
@@ -9957,30 +6437,17 @@ export interface ArchivedContainerReadChangeDiffRequest extends ArchivedContaine
   filePath: string;
 }
 
-/** Archived file diffs always carry `source: 'combined'` at runtime. */
 export type ArchivedContainerReadChangeDiffResponse = ActivityFileDiffResponse;
 
 export type ArchivedContainerRefreshPullRequestsRequest =
   ArchivedContainerIdentityRequest;
 
-/** Live pull-request lookup result for one archived repository. */
 export interface ArchivedContainerPullRequestRepoStatus {
   repoId: string;
   repoName: string;
-  /**
-   * Current GitHub status for the archived branch, or `null` when no pull
-   * request could be resolved (no remote, no GitHub remote, no matching PR,
-   * or a failed lookup). Callers fall back to the immutable archive-time
-   * capture rather than treating `null` as "this PR no longer exists".
-   */
   status: PrStatusData | null;
 }
 
-/**
- * On-demand refresh of an archived worktree's pull-request state. Unlike the
- * immutable archive-time capture on the summary, this reflects GitHub *now*
- * and is only ever fetched when an archive is opened.
- */
 export interface ArchivedContainerRefreshPullRequestsResponse {
   repos: ArchivedContainerPullRequestRepoStatus[];
   fetchedAt: string;
@@ -10005,14 +6472,8 @@ export type ArchivedContainerListExecutionsRequest =
   ArchivedContainerIdentityRequest;
 
 export interface ArchivedContainerListExecutionsResponse {
-  /** Local archive viewer only. Tunnel responses keep their original shape. */
   omitted?: ArchiveExecutionListResult['omitted'];
   executions: ExecutionSummary[];
-  /**
-   * Full parsed state per execution id, keyed off `executions[].id`. Shipped
-   * with the list so the Pipelines tab renders every row's DAG preview from
-   * one IPC round trip instead of a `readExecution` call per row.
-   */
   statesById: Record<string, ExecutionState>;
 }
 
@@ -10022,27 +6483,23 @@ export interface ArchivedContainerReadExecutionRequest extends ArchivedContainer
 
 export type ArchivedContainerReadExecutionResponse = ExecutionState;
 
-/** Reuses the existing pipeline report selector with archive identity added. */
 export interface ArchivedContainerReadExecutionReportRequest extends ArchivedContainerIdentityRequest {
   executionId: string;
   kind: 'text' | 'json';
 }
 
 export interface ArchivedContainerReadExecutionReportResponse {
-  /** Local archive viewer only. Tunnel responses keep their original shape. */
   truncated?: boolean;
   content: string;
   filePath: string;
 }
 
-/** Reuses the validated pipeline step-log selector with archive identity added. */
 export interface ArchivedContainerReadExecutionStepLogRequest extends StepLogLocator {
   projectId: string;
   containerId: string;
 }
 
 export interface ArchivedContainerReadExecutionStepLogResponse {
-  /** Both local and tunnel callers display the same bounded prefix. */
   truncated?: true;
   truncatedBytes?: number;
   lines: string[];
@@ -10052,7 +6509,6 @@ export type ArchivedContainerListAttachmentsRequest =
   ArchivedContainerIdentityRequest;
 
 export interface ArchivedContainerListAttachmentsResponse {
-  /** `absolutePath` points into the archive capture, so preview/reveal work. */
   attachments: WorkspaceAttachmentItem[];
 }
 
@@ -10074,7 +6530,6 @@ export interface ArchivedContainerRestoreResponse {
 }
 
 export interface ArchivedContainerDeleteRequest extends ArchivedContainerIdentityRequest {
-  /** Skip the purge when the manifest is Archived by the time the lock is held. */
   onlyIfDeleted?: boolean;
 }
 
@@ -10086,7 +6541,6 @@ export interface ArchivedContainerSetLockedRequest extends ArchivedContainerIden
   locked: boolean;
 }
 
-/** The updated summary after the lock mutation commits. */
 export type ArchivedContainerSetLockedResponse = ArchivedContainerSummary;
 
 export interface SetWorkspaceArchiveRetentionRequest {
@@ -10100,13 +6554,11 @@ export type SetWorkspaceArchiveRetentionResponse = void;
 
 export interface SetWorkspaceStartPageRequest {
   workspaceId: string;
-  /** Omitted clears the local override; null explicitly disables source. */
   startPage?: ProjectStartPage | null;
 }
 
 export interface SetWorkspacePrivateMemoryRequest {
   workspaceId: string;
-  /** Real cowork id when an older caller supplies the standalone sentinel. */
   worktreeId?: string;
   privateMemory: boolean;
 }
@@ -10125,12 +6577,10 @@ export interface ResolvedProjectStartPage {
 
 export type ResolveProjectStartPageResponse = ResolvedProjectStartPage | null;
 
-/** Main-process archive mutation notification. */
 export interface ArchivedContainersChangedEvent {
   workspaceId: string;
 }
 
-/** Renderer-facing archive transport exposed on `window.api.archivedContainers`. */
 export interface ArchivedContainersApi {
   list(
     request: ArchivedContainersListRequest,
@@ -10183,32 +6633,15 @@ export interface ArchivedContainersApi {
 }
 
 export interface ChatActiveSessions {
-  /** Chat IDs that have an active session running in the main process. */
   activeChatIds: string[];
-  /**
-   * Diagnostic details for matching main-process chat sessions.
-   *
-   * Typed as optional to preserve backward compatibility with the renderer's
-   * existing defensive `sessions ?? []` handling, but the main-process
-   * `activeSessions` IPC handler always populates this field with one entry
-   * per live session registered with the session manager — including idle
-   * (between-turn) sessions where `turnActive === false`. Renderer code
-   * should treat `undefined` and `[]` as equivalent.
-   */
   sessions?: ChatActiveSessionInfo[];
 }
 
-/**
- * When a live session applies a model or thinking-level change: at once
- * (`live`), or only from the next turn it starts (`next_turn`), so a running
- * turn keeps the settings it started with.
- */
 export interface ChatSessionSettingApplication {
   model: 'live' | 'next_turn';
   thinkingLevel: 'live' | 'next_turn';
 }
 
-/** A model and thinking level a session turn runs with. */
 export interface ChatSessionTurnSettings {
   model?: ChatModel;
   thinkingLevel?: ThinkingLevel;
@@ -10216,9 +6649,7 @@ export interface ChatSessionTurnSettings {
 
 export interface ChatActiveSessionInfo {
   chatId: string;
-  /** Project ID parsed from the main-process session key. */
   projectId: string;
-  /** Worktree ID parsed from the main-process session key. */
   worktreeId: string;
   providerType: AgentProviderType;
   executionHarness?: ModelHarness;
@@ -10227,24 +6658,21 @@ export interface ChatActiveSessionInfo {
   createdAt: number;
   lastActivityAt: number;
   turnStartedAt?: number;
-  /** Active processing time for the current turn, excluding input pauses. */
   turnElapsedMs?: number;
   turnCount: number;
   pendingMessageCount: number;
   activeBackgroundTaskCount?: number;
   lastEventType?: string;
-  /** Declared by sessions whose setters do not apply at once; see the type. */
   settingApplication?: ChatSessionSettingApplication;
-  /**
-   * The settings the running turn applied, while a turn runs. With a
-   * `next_turn` declaration, a chat whose selected model or thinking level
-   * differs has that change pending until the next turn.
-   */
   turnSettings?: ChatSessionTurnSettings;
 }
 
+export type WindowChatSendRequest = ChatSendMessageRequest & {
+  readonly composerOwner?: number;
+  readonly composerRunId?: string;
+};
+
 export interface ChatApi {
-  /** Read the main-owned canonical state for one project/worktree scope. */
   getState(req: ChatGetStateRequest): Promise<ChatStateSnapshot>;
   searchTranscript(
     req: ChatTranscriptSearchRequest,
@@ -10253,18 +6681,15 @@ export interface ChatApi {
   getTranscriptPage(req: ChatTranscriptPageRequest): Promise<TranscriptPage>;
   readToolOutput(req: ChatToolOutputRequest): Promise<ChatToolOutputResponse>;
   cancelToolOutput(req: ChatToolOutputCancelRequest): Promise<void>;
-  /** Read one raw byte range of a promoted visual, base64 encoded. */
   readVisual(req: ChatVisualReadRequest): Promise<ChatVisualReadResult>;
-  /** Submit one validated, idempotent user-intent command. */
   command(req: ChatCommandRequest): Promise<ChatCommandResult>;
-  /** Subscribe to materialized committed revisions. */
   onStateChanged(cb: (event: ChatStateChangedEvent) => void): () => void;
-  /** Replace this window's declaration of the scopes it tracks. */
   setStateScopes(declaration: ChatStateScopesDeclaration): Promise<void>;
-  /** Replace this window's declaration of the chats it shows. */
   setInterest(declaration: ChatInterestDeclaration): Promise<void>;
-  sendMessage(req: ChatSendMessageRequest): Promise<ChatSendMessageResult>;
-  editQueuedMessage(req: ChatQueueEditRequest): Promise<void>;
+  sendMessage(req: WindowChatSendRequest): Promise<ChatSendMessageResult>;
+  editQueuedMessage(
+    req: ChatQueueEditRequest & { composerOwner?: number },
+  ): Promise<void>;
   cancelQueuedMessage(req: ChatQueueEntryRequest): Promise<void>;
   forceQueuedMessage(req: ChatQueueForceRequest): Promise<void>;
   setQueuedMessageEditLock(req: ChatQueueSetEditLockRequest): Promise<void>;
@@ -10273,19 +6698,13 @@ export interface ChatApi {
   ): Promise<ChatQueueUpdatedEvent[]>;
   onChatQueueUpdated(cb: (event: ChatQueueUpdatedEvent) => void): () => void;
   cancel(req: ChatCancelRequest): Promise<ChatCancelResult>;
-  /** The live session's context-window breakdown; null without one. */
   getContextUsage(
     req: ChatContextUsageRequest,
   ): Promise<ChatContextUsageBreakdown | null>;
   resumeStoppedTurn(
     req: ChatResumeStoppedTurnRequest,
   ): Promise<ChatResumeStoppedTurnResult>;
-  /**
-   * Stop an in-flight transient-retry cycle for a chat. Dismissing the banner
-   * cancels the auto-retry process (it does not merely hide the banner).
-   */
   cancelTransientRetry(req: ChatCancelRequest): Promise<void>;
-  /** Load retry cycles that were already active before this renderer loaded. */
   getTransientRetrySnapshot(): Promise<TransientRetryStateSnapshotEntry[]>;
   resetToPoint(req: ChatResetToPointRequest): Promise<ChatResetToPointResponse>;
   exportSession(
@@ -10315,35 +6734,22 @@ export interface ChatApi {
   ): () => void;
   onWindowCommand(cb: (command: ChatWindowCommand) => void): () => void;
   loadTabs(req: ChatLoadTabsRequest): Promise<ChatTabsFile>;
-  /** Journal-flush and checkpoint a scope's main-owned canonical state. */
   flushScope(req: ChatFlushScopeRequest): Promise<void>;
-  /** Fork every open tab of a source worktree into a new destination. */
   forkOpenWorktreeTabs(
     req: ChatForkOpenWorktreeTabsRequest,
   ): Promise<ChatForkOpenWorktreeTabsResponse>;
-  /** Migrate a worktree's canonical tabs into an ad-hoc workspace. */
   adhocMigrateTabs(
     req: ChatAdhocMigrateTabsRequest,
   ): Promise<ChatAdhocMigrateTabsResponse>;
-  /**
-   * Archive a chat tab. Returns the full updated summary list (newest-first) so
-   * the renderer can set its archive state directly without a follow-up
-   * `loadArchives`.
-   */
   archiveTab(req: ChatArchiveTabRequest): Promise<ArchivedChatSummary[]>;
-  /** Load the archive summary list for a worktree (newest-first). */
   loadArchives(req: ChatLoadArchivesRequest): Promise<ArchivedChatSummary[]>;
-  /** Non-destructive read of an archived chat's full tab (Summarize flow). */
   readArchive(req: ChatReadArchiveRequest): Promise<ChatReadArchiveResponse>;
-  /** Restore an archived chat: returns its full tab and removes the entry. */
   restoreArchive(
     req: ChatRestoreArchiveRequest,
   ): Promise<ChatRestoreArchiveResponse>;
-  /** Mark a single archived chat read; returns the updated summary list. */
   markArchiveRead(
     req: ChatMarkArchiveReadRequest,
   ): Promise<ArchivedChatSummary[]>;
-  /** Mark every archived chat in a worktree read; returns the updated list. */
   markAllArchivesRead(
     req: ChatMarkAllArchivesReadRequest,
   ): Promise<ArchivedChatSummary[]>;
@@ -10358,36 +6764,28 @@ export interface ChatApi {
   onMcpExpireAskUser(cb: (event: McpExpireAskUserEvent) => void): () => void;
   answerMcpQuestion(req: McpAnswerUserRequest): Promise<McpAnswerUserResponse>;
   dismissMcpQuestion(req: McpDismissUserRequest): Promise<void>;
-  /** Local window only: never tunneled to remote control or hosted agents. */
   submitSecretRequest(
     req: SecretRequestSubmitRequest,
   ): Promise<SecretRequestSettleResponse>;
   declineSecretRequest(
     req: SecretRequestDeclineRequest,
   ): Promise<SecretRequestSettleResponse>;
-  /** The Secrets chip: the chat's held secrets, metadata only. */
   listAgentSecrets(
     req: AgentSecretsChatScope,
   ): Promise<AgentSecretsListResponse>;
-  /** The Secrets chip's Revoke. */
   revokeAgentSecret(
     req: AgentSecretRevokeRequest,
   ): Promise<AgentSecretsActionResponse>;
-  /** Codex's Restart to apply. */
   restartForAgentSecrets(
     req: AgentSecretsChatScope,
   ): Promise<AgentSecretsActionResponse>;
-  /** A chat's secrets or ambient status changed; refetch its list. */
   onAgentSecretsChanged(
-    callback: (scope: AgentSecretsChatScope) => void,
+    callback: (event: AgentSecretsChangedEvent) => void,
   ): () => void;
-  /** The paste guard's "Send as secret": keeps a pasted value for the chat. */
   storePastedAgentSecret(
     req: AgentSecretStorePastedRequest,
   ): Promise<AgentSecretsActionResponse>;
   onPlanExitRequest(cb: (event: PlanExitRequestEvent) => void): () => void;
-  approvePlanExit(req: PlanExitApproveRequest): Promise<void>;
-  denyPlanExit(req: PlanExitDenyRequest): Promise<void>;
   togglePlanMode(req: PlanModeToggleRequest): Promise<void>;
   toggleCodexFastMode(req: CodexFastModeToggleRequest): Promise<void>;
   toggleThinkingLevel(req: ThinkingLevelToggleRequest): Promise<void>;
@@ -10414,33 +6812,15 @@ export interface ChatApi {
   preparePlanFileSystemInstruction(
     req: PreparePlanFileSystemInstructionRequest,
   ): Promise<PreparePlanFileSystemInstructionResponse>;
-  // -------------------------------------------------------------------------
-  // Deferred-tools reload surface (SearchDeferredTools / LoadDeferredTools).
-  //
-  // Placement decision: `reloadWindow()` lives on the top-level `CanopyApi`,
-  // but these calls are CHAT-SCOPED — every one carries a
-  // `(projectId, worktreeId, chatId)` scope key plus the originating Load
-  // tool-call id — so the whole reload surface lives here on `ChatApi` rather
-  // than being split across two interfaces.
-  // -------------------------------------------------------------------------
-  /** Cancel an in-flight reload. Idempotent by `requestId`. */
   cancelDeferredToolsReload(
     req: DeferredToolsReloadCancelRequest,
   ): Promise<DeferredToolsReloadAck>;
-  /**
-   * Subscribe to main → renderer reload lifecycle events. Follows the
-   * `onChatEvent(...)` disposer pattern; returns an unsubscribe function.
-   */
   onDeferredToolsReloadEvent(
     cb: (event: DeferredToolsReloadEvent) => void,
   ): () => void;
 }
 
 export type ChatSendMessageDisposition = 'dispatched' | 'already_accepted';
-
-// ---------------------------------------------------------------------------
-// Tool-approval prompt types
-// ---------------------------------------------------------------------------
 
 export {
   APPROVAL_FILE_CHANGE_MAX_CHARS,
@@ -10449,7 +6829,6 @@ export {
   type ApprovalRequestDetails,
 } from '@canopy/protocol/approvals';
 
-/** This value is never part of ApprovalPromptDecision or any persisted event. */
 export interface ApprovalSecretInputRequest {
   requestId: string;
   projectId: string;
@@ -10457,10 +6836,6 @@ export interface ApprovalSecretInputRequest {
   chatId: string;
   bindingId: string;
   secret: string;
-  /**
-   * The `policyRevision` of the card being answered (CAN-4129). A secret is
-   * the card's allow, so it needs the current revision too.
-   */
   policyRevision?: number;
 }
 
@@ -10470,10 +6845,6 @@ export interface ApprovalRespondRequest {
   worktreeId: string;
   chatId: string;
   decision: ApprovalPromptDecision;
-  /**
-   * The `policyRevision` of the card being answered (CAN-4129). An allow
-   * without the current revision is refused.
-   */
   policyRevision?: number;
 }
 
@@ -10488,21 +6859,6 @@ export interface ApprovalCancelledEvent {
   requestId: string;
 }
 
-/**
- * A pending approval prompt was resolved by the main process without the user
- * answering it, because they widened the chat's approval mode while the card
- * was on screen and the new mode would not have asked (CAN-3083).
- *
- * Deliberately *not* `approval:cancelled`: both producers of that event reject
- * the pending promise, so the provider is told the tool was denied. Reusing it
- * here would contradict what the provider was actually told.
- *
- * Carries the full chat identity so the renderer can place the resolution on
- * the right tab even if it has already dropped its own pending entry.
- *
- * A mode change may only ever *release* a pending prompt. It never auto-denies,
- * so there is no denying counterpart to this event.
- */
 export interface ApprovalAutoResolvedEvent {
   requestId: string;
   projectId: string;
@@ -10511,12 +6867,19 @@ export interface ApprovalAutoResolvedEvent {
   reason: 'mode-change';
   mode: ApprovalMode;
   previousMode?: ApprovalMode;
-  /**
-   * The system message main already committed for this resolution. Main mints
-   * the id, so grafting it is idempotent: a later hydrate that already carries
-   * the message is a no-op. Absent when the batch committed no message.
-   */
   resolutionMessage?: PersistedChatMessage;
+}
+
+export interface QueuedHookApprovalStatus {
+  queueId: string;
+  statusOrder: number;
+  approvalMode?: ApprovalMode;
+  reason: string;
+}
+
+export interface ApprovalModeSetResponse {
+  chatApprovalMode?: ApprovalMode;
+  queuedHookStatus?: QueuedHookApprovalStatus;
 }
 
 export interface ApprovalModeSetRequest {
@@ -10527,20 +6890,8 @@ export interface ApprovalModeSetRequest {
   previousMode?: ApprovalMode;
 }
 
-/**
- * Requests the effective approval-mode default for a project/workspace,
- * resolved server-side through the same chain as
- * `resolveApprovalMode`/`surfaceForChat` minus the tab/hook tiers (those only
- * exist once a specific chat turn is being sent). Used by the renderer to
- * seed a new chat tab's `ApprovalModePicker` and as the send-time fallback
- * when a tab has no explicit `approvalMode` override.
- */
 export interface ApprovalResolvedDefaultRequest {
   projectId: string;
-  /**
-   * Scope key for synthetic Code Review / Plan Explore chat projects. The
-   * main process uses it to resolve the real owning workspace.
-   */
   worktreeId?: string;
 }
 
@@ -10577,7 +6928,7 @@ export interface ApprovalsApi {
   respondSecretInput(req: ApprovalSecretInputRequest): Promise<boolean>;
   dismiss(req: ApprovalDismissRequest): Promise<boolean>;
   pendingRequests(): Promise<ApprovalRequestEvent[]>;
-  setMode(req: ApprovalModeSetRequest): Promise<void>;
+  setMode(req: ApprovalModeSetRequest): Promise<void | ApprovalModeSetResponse>;
   getResolvedDefault(
     req: ApprovalResolvedDefaultRequest,
   ): Promise<ApprovalMode>;
@@ -10590,23 +6941,10 @@ export interface ApprovalsApi {
   onRuleAdded(cb: (event: ApprovalRuleAddedEvent) => void): () => void;
 }
 
-/** The Cursor account the managed runtime is signed in as. */
 export interface CursorAccount {
-  /** Empty when the CLI reports no email, or one that is not a plain address. */
   email: string;
 }
-/**
- * What the panel showed when the user acted. `change` may sign the shared
- * credential store out; `sign-in` promises it will not, so the main process
- * refuses rather than signing out when the runtime disagrees.
- */
 export type CursorAccountIntent = 'change' | 'sign-in';
-/**
- * What the app calling Cursor Connect or Change account can do, sent after
- * the call's own arguments. `signInLink`: it shows the progress status's
- * `signInUrl`, so a computer it controls may sign in without opening its own
- * browser (CAN-6718). Older apps send nothing.
- */
 export interface CursorSignInClient {
   signInLink?: boolean;
 }
@@ -10624,18 +6962,8 @@ export interface CursorConnectionStatus {
     | 'signing-in'
     | 'connected';
   percent?: number;
-  /** Pinned archive size in bytes, present when this platform has an artifact. */
   archiveBytes?: number;
-  /**
-   * Present only on results that probed the CLI (Connect, Change account);
-   * the cheap status read never runs the runtime.
-   */
   account?: CursorAccount | null;
-  /**
-   * The Cursor sign-in link, on `signing-in` progress of a sign-in another
-   * computer started through Remote Control. That computer opens it in its
-   * own browser; this computer's browser is not opened.
-   */
   signInUrl?: string;
 }
 export interface CursorConnectionApi {
@@ -10644,13 +6972,7 @@ export interface CursorConnectionApi {
   connect(): Promise<CursorConnectionStatus>;
   cancel(): Promise<void>;
   disconnect(): Promise<void>;
-  /** Verifies the installed runtime and reads its signed-in account, if any. */
   account(): Promise<CursorAccount | null>;
-  /**
-   * Runs the same browser sign-in as Connect. `change` signs the shared Cursor
-   * credential store out first; `sign-in` — used after a cancelled change —
-   * takes nothing away.
-   */
   changeAccount(intent: CursorAccountIntent): Promise<CursorConnectionStatus>;
   onProgress(callback: (status: CursorConnectionStatus) => void): () => void;
 }
@@ -10669,10 +6991,6 @@ export interface CursorApprovalCheckApi {
   cancel(): Promise<void>;
 }
 
-/**
- * The metadata a settled secret request records as its answer, in the
- * answer's `freeformText` as JSON. Names and states only, never a value.
- */
 export interface McpSecretRequestOutcome {
   action: 'provide' | 'decline';
   secrets: Array<{
@@ -10682,12 +7000,9 @@ export interface McpSecretRequestOutcome {
   }>;
 }
 
-/** Renderer → main, local window only: the person's values for a request. */
 export interface SecretRequestSubmitRequest {
   requestId: string;
-  /** Entered values by name; each 1..16384 characters. */
   values: Record<string, string>;
-  /** Held names the person chose to keep using. */
   useHeld: string[];
 }
 
@@ -10697,44 +7012,32 @@ export interface SecretRequestDeclineRequest {
 
 export interface SecretRequestSettleResponse {
   accepted: boolean;
-  /** Why the submission was refused, safe to show. Never echoes a value. */
   error?: string;
-  /** Set when the request can no longer take any answer. */
   reason?: 'ended' | 'answered';
 }
 
-/** One chat, for the Secrets chip's channels. */
 export interface AgentSecretsChatScope {
   projectId: string;
   worktreeId: string;
   chatId: string;
 }
 
-/** One held secret as the Secrets chip shows it. Never a value. */
+export interface AgentSecretsChangedEvent extends AgentSecretsChatScope {
+  valuesChanged: boolean;
+}
+
 export interface AgentSecretSummary {
   name: string;
-  /** `chat` in v1; `project` with saved secrets (phase 2). */
   scope: 'chat' | 'project';
   createdAt: number;
   expiresAt: number;
   lastUsedAt?: number;
-  /** `session` when the value stays in memory for this app session only. */
   storage: 'encrypted' | 'session';
 }
 
-/**
- * What the chat's own commands get in Full access:
- * - `live`: held secrets are in their environment now.
- * - `restart`: Codex started before the chat's current secrets; Restart to
- *   apply.
- * - `restart-pending`: a restart happens once the chat is idle, or at its
- *   next message.
- * - `off`: not in Full access; only the tools give secrets to commands.
- * - `none`: nothing to report (no provider process yet, or a provider with
- *   no live environment).
- */
 export type AgentSecretsAmbientStatus =
   | 'live'
+  | 'next-message'
   | 'restart'
   | 'restart-pending'
   | 'off'
@@ -10751,14 +7054,9 @@ export interface AgentSecretRevokeRequest extends AgentSecretsChatScope {
 
 export interface AgentSecretsActionResponse {
   ok: boolean;
-  /** Safe to show. */
   error?: string;
 }
 
-/**
- * The composer's paste guard "Send as secret": a pasted value kept as a
- * chat secret under `name`. Local window only, never tunneled.
- */
 export interface AgentSecretStorePastedRequest extends AgentSecretsChatScope {
   name: string;
   value: string;
@@ -10770,23 +7068,6 @@ export interface McpAskUserEvent {
   worktreeId: string;
   chatId: string;
   questions: McpQuestion[];
-  /**
-   * Optional deterministic correlation id used by providers that can supply
-   * a `tool_use` id alongside the IPC event. When present, the renderer
-   * copies this onto the stored `PendingQuestion` so it can match the card
-   * to the eventual `tool_use` block by exact id. When set, it must equal
-   * that block's id: a record with a different id never falls back to the
-   * ordered-question-text match, so its card would not settle.
-   *
-   * Notes:
-   *  - Codex paths (dynamic `canopy_ask_user_question` and built-in
-   *    `request_user_input`) MUST set this to `codex-<callId>` /
-   *    `codex-<itemId>` respectively.
-   *  - Claude MCP path omits this because the Claude Agent SDK does not
-   *    expose `tool_use_id` inside the `tool()` handler's `extra` arg.
-   *  - The IPC `requestId` remains the authoritative lookup key; do not
-   *    back-derive `toolUseId` from `requestId`.
-   */
   toolUseId?: string;
 }
 
@@ -10808,28 +7089,13 @@ export interface McpExpireAskUserEvent {
   requestId: string;
 }
 
-export interface PlanExitApproveRequest {
-  requestId: string;
-}
-
-export interface PlanExitDenyRequest {
-  requestId: string;
-}
-
-/**
- * Why a plan-file instruction is built: `authored-plan` for a plan the agent
- * itself prepared (ExitPlanMode, Codex plan tracking), `active-plan` for the
- * plan the user has open while chatting.
- */
 export type PlanFileInstructionPurpose = 'authored-plan' | 'active-plan';
 
 export interface PreparePlanFileSystemInstructionRequest {
   projectId: string;
   worktreeId: string;
   planId: string;
-  /** Defaults to `authored-plan`. */
   purpose?: PlanFileInstructionPurpose;
-  /** An older revision on screen (`active-plan` only). */
   viewedRevisionNumber?: number;
 }
 
@@ -10838,7 +7104,6 @@ export interface PreparePlanFileSystemInstructionResponse {
 }
 
 export interface TrackedPlanRevisionData {
-  /** Canonical proposal event identity, retained to reconcile projection retries. */
   proposalRequestId?: string;
   revisionNumber: number;
   content: string;
@@ -10849,32 +7114,18 @@ export interface TrackedPlanRevisionData {
   dismissedAt?: string;
 }
 
-/**
- * Sync lifecycle of a tracked plan's cloud copy. Local-only metadata; not part
- * of any shared-plan DTO.
- */
 export type TrackedPlanShareSyncStatus =
   | 'pending'
   | 'syncing'
   | 'synced'
   | 'error';
 
-/**
- * Link/sync metadata persisted on a local tracked plan so the local copy can
- * link to and keep its Canopy Cloud server copy revised. Stored locally only
- * (never sent as part of a shared-plan DTO).
- */
 export interface TrackedPlanShareState {
-  /** Canopy Cloud server id the plan was shared to. */
   serverId: string;
-  /** Server-generated external id of the shared-plan copy. */
   remoteId: string;
   shareScope: 'private' | 'team' | 'organization';
-  /** Canopy Cloud account id that created/owns this hosted share. */
   ownerAccountId?: string;
-  /** Team target id for team-owned shares, retained for 404 recreate recovery. */
   teamId?: string;
-  /** Organization target id for organization-owned shares, retained for 404 recreate recovery. */
   organizationId?: string;
   syncStatus: TrackedPlanShareSyncStatus;
   lastSyncedAt?: string;
@@ -10884,14 +7135,8 @@ export interface TrackedPlanShareState {
   lastSyncError?: string;
 }
 
-/**
- * `tracked-plans:list-with-skipped`: a worktree's plans, and how many stored
- * records weren't listed because they couldn't be read or typed (CAN-6666),
- * so the Plans view can tell the person.
- */
 export interface TrackedPlanListWithSkippedResult {
   plans: TrackedPlanData[];
-  /** Absent when every stored record was listed. */
   skipped?: number;
 }
 
@@ -10900,7 +7145,6 @@ export interface TrackedPlanData {
   projectId: string;
   worktreeId: string;
   source: TrackedPlanSource;
-  /** Canonical chat identity for recovering implicit Cursor proposal projection. */
   proposalChatId?: string;
   title: string;
   content: string;
@@ -10913,28 +7157,11 @@ export interface TrackedPlanData {
   revisions: TrackedPlanRevisionData[];
   linkedExecutionIds: string[];
   hidden?: boolean;
-  /** Generated, derived diagram artifacts keyed by source revision. */
   diagrams?: PlanDiagramArtifacts;
-  /** Persistent comment threads on the plan document. */
   commentThreads?: PlanCommentThread[];
-  /** Which actor produced the latest content. */
   lastEditSource?: PlanEditSource;
-  /**
-   * Repo-relative path of the originating file for `imported`/`detected`
-   * plans. Absent for agent/pipeline plans. For `detected` plans this is half
-   * of the dedup key (`sourceRepoId` + `sourceFilePath`).
-   */
   sourceFilePath?: string;
-  /**
-   * Repo id the source file lives in (`WORKSPACE_ROOT_REPO_ID` for the
-   * workspace-root repo). Absent for agent/pipeline plans.
-   */
   sourceRepoId?: string;
-  /**
-   * Cloud share link/sync metadata. Absent until the plan is shared.
-   * Backward-compatible optional data: plan JSON files written before this
-   * field existed (and `TrackedPlansFile.version` 1) must still load.
-   */
   share?: TrackedPlanShareState;
 }
 
@@ -10965,33 +7192,17 @@ export type DeleteTrackedPlanRequest = TrackedPlanGetRequest;
 export interface ImportTrackedPlanRequest {
   projectId: string;
   worktreeId: string;
-  /**
-   * Optional source path for non-UI callers. Agent-facing callers must provide
-   * a worktree-relative path; absolute paths are only accepted by the native
-   * Browse dialog branch. When omitted, the desktop import handler opens the
-   * native file picker.
-   */
   filePath?: string;
-  /**
-   * Repo the source file lives in. `WORKSPACE_ROOT_REPO_ID` and the detection
-   * sentinel `'__worktree__'` both resolve to the worktree root. Non-dialog
-   * imports must provide this field. Absolute `filePath` values ignore it.
-   */
   repoId?: string;
   initiationSource?: UsageInitiationSource;
-  /** The host tells this chat on its next turn that the plan is tracked (CAN-9225). */
   originChatId?: string;
-  /** The file is already tracked as this plan: only tell `originChatId`. */
   alreadyTrackedPlanId?: string;
 }
 
 export interface ImportTrackedPlanResponse {
   plan: TrackedPlanData | null;
-  /**
-   * Canopy-managed JSON file that persists tracked plans for the target
-   * worktree.
-   */
   trackedPlanFilePath: string;
+  originChatNotTold?: true;
 }
 
 export type DetectedPlanStatus = 'detected' | 'dismissed' | 'imported';
@@ -10999,15 +7210,11 @@ export type DetectedPlanStatus = 'detected' | 'dismissed' | 'imported';
 export interface DetectedPlanEntry {
   id: string;
   sourceRepoId: string;
-  /** Repo-relative POSIX path. With sourceRepoId this is the dedup key. */
   sourceFilePath: string;
   status: DetectedPlanStatus;
-  /** Banner acknowledgement, independent of status. */
   bannerSeen: boolean;
-  /** Chat tab the detection originated in. */
   detectedInChatId: string;
   detectedAt: string;
-  /** Set once imported; links to the created tracked plan. */
   importedPlanId?: string;
 }
 
@@ -11044,19 +7251,8 @@ export interface DetectedPlansUpdatedEvent {
   entries: DetectedPlanEntry[];
 }
 
-/**
- * Renderer ⇄ main request to pull a shared plan's latest comment threads from
- * Canopy Cloud and merge web-authored comments back into the local store
- * (CAN-393). Handled on `IPC_CHANNELS.trackedPlansRefreshComments`.
- */
 export type RefreshTrackedPlanCommentsRequest = TrackedPlanGetRequest;
 
-/**
- * Renderer → main lease telling the plan-file sync service that a plan view is
- * (or is no longer) visible, so the plan's working file is checked for agent
- * edits while someone looks at it. `consumerId` identifies one view within
- * the sending window. Handled on `IPC_CHANNELS.trackedPlansFileVisibility`.
- */
 export interface TrackedPlanFileVisibilityRequest {
   projectId: string;
   worktreeId: string;
@@ -11065,37 +7261,18 @@ export interface TrackedPlanFileVisibilityRequest {
   visible: boolean;
 }
 
-/**
- * Renderer ⇄ main request to share a tracked plan to Canopy Cloud (and to
- * re-sync the cloud copy on subsequent calls). The handler that listens on
- * `IPC_CHANNELS.trackedPlansShare` is implemented in the Backend plan.
- */
 export interface ShareTrackedPlanRequest extends TrackedPlanGetRequest {
   shareScope?: 'private' | 'team' | 'organization';
   teamId?: string;
   organizationId?: string;
 }
 
-/**
- * Renderer ⇄ main request to stop sharing a tracked plan (CAN-5904): delete
- * the cloud copy and clear the local `share`. Handled on
- * `IPC_CHANNELS.trackedPlansUnshare`; the answer is a
- * `ShareOperationResult<TrackedPlanData | null>` whose plan has no `share`.
- */
 export type UnshareTrackedPlanRequest = TrackedPlanGetRequest;
 
 export interface ShareTrackedPlanResponse {
-  /** The updated local plan (now carrying `share` metadata), or null. */
   plan: TrackedPlanData | null;
 }
 
-/**
- * Renderer ⇄ main request to explicitly share a finished agent session as a
- * run to Canopy Cloud (CAN-395). Handled on `IPC_CHANNELS.runsShare`. The
- * explicit click is its own consent: sharing proceeds even when ambient
- * telemetry sync is Off, ingesting the referenced turns/plans on demand at
- * USER/owner scope first. Importable snapshot transfer uses session exports.
- */
 export interface ShareRunRequest {
   projectId: string;
   worktreeId: string;
@@ -11103,208 +7280,101 @@ export interface ShareRunRequest {
   shareScope?: RunShareScope;
   teamId?: string;
   organizationId?: string;
-  /** Main-process background refreshes preserve the server-side audience. */
   preserveExistingOwner?: boolean;
 }
 
-/**
- * Why a session cannot be shared. Distinguishes an expected, permanent "there
- * is nothing to share" outcome from a transport/auth failure, so the UI can
- * explain it instead of showing a generic error the user can only retry.
- *
- * `no-activity` — the session has no finished audit entries. A run is assembled
- * from observability audit data, not from the persisted transcript, so a chat
- * whose entries have aged out of the `auditRetentionDays` window can no longer
- * be shared even though its messages are still on disk.
- *
- * `blocked-by-org-policy` — an organization the user belongs to prohibits the
- * data a shared run carries (`transcripts`, or the `metadata` envelope the run
- * rows need). Run sharing deliberately bypasses the ambient sharing gate, so
- * without this it would be a one-click bypass of an org's data-sharing policy.
- * Also permanent from the user's side: only an org admin can lift it.
- */
 export type ShareRunBlockedReason =
   | 'no-activity'
   | 'blocked-by-org-policy'
-  /**
-   * The target org lost the `teams` capability (CAN-2311). Deliberately NOT
-   * folded into `blocked-by-org-policy`: that reason renders "sharing that data
-   * is blocked by {org}... only an organization admin can change this", which
-   * is false here. The org has no data-sharing prohibition, its subscription
-   * lapsed, and the remedy is to pay rather than to change a policy setting.
-   */
   | 'blocked-by-org-billing';
 
-/**
- * Result of a run share. `externalId` is the created `SharedRun.externalId`;
- * `null` when the session could not be shared, in which case `reason` says why.
- */
 export interface ShareRunResponse {
   externalId: string | null;
-  /** Set whenever `externalId` is `null`. */
   reason?: ShareRunBlockedReason;
-  /** Retention window governing `no-activity`, for the explanation copy. */
   auditRetentionDays?: number;
-  /**
-   * Names of the organizations behind a `blocked-by-org-policy` or
-   * `blocked-by-org-billing` reason, so the UI can say who blocked it instead
-   * of showing an unattributable refusal.
-   */
   blockedByOrganizationNames?: string[];
 }
 
-/**
- * Renderer ⇄ main request asking whether a session can be shared at all,
- * handled on `IPC_CHANNELS.runsShareEligibility`. The share modal probes this
- * on open so an unshareable session is explained up front rather than after the
- * user picks an audience and clicks Share.
- */
 export interface ShareRunEligibilityRequest {
   projectId: string;
   worktreeId: string;
   chatId: string;
 }
 
-/** Result of an eligibility probe. `reason` is set when `shareable` is false. */
 export interface ShareRunEligibilityResponse {
   shareable: boolean;
   reason?: ShareRunBlockedReason;
   auditRetentionDays: number;
-  /**
-   * Names of the organizations behind a `blocked-by-org-policy` reason. Lets
-   * the Share affordance render disabled with an explanation naming the org
-   * rather than a generic "unavailable".
-   */
   blockedByOrganizationNames?: string[];
 }
 
-/**
- * Renderer ⇄ main request to unshare (delete) a previously shared run
- * (CAN-395). Handled on `IPC_CHANNELS.runsUnshare`. Keyed by the session
- * identity so main recomputes the deterministic idempotency key rather than
- * trusting a locally-persisted `externalId` that may be stale.
- */
 export interface UnshareRunRequest {
   projectId: string;
   worktreeId: string;
   chatId: string;
 }
 
-/** Result of an unshare. `unshared` is true when the grant was removed. */
 export interface UnshareRunResponse {
   unshared: boolean;
 }
 
-// ---------------------------------------------------------------------------
-// Shared-run comments (CAN-397).
-//
-// Comments are server-authoritative: there is no desktop-local comment store
-// and no merge algorithm. These channels project core.publication.comment.*
-// (CAN-4169), which answers the comment state built from the server's run
-// detail, without its transcript, messages, diff or plans.
-// ---------------------------------------------------------------------------
-
-/** Identifies the shared chat a comment operation targets. */
 export interface RunCommentSessionRef {
   projectId: string;
   worktreeId: string;
   chatId: string;
 }
 
-/** Request for `IPC_CHANNELS.runsCommentsList`. */
 export type ListRunCommentsRequest = RunCommentSessionRef;
 
-/**
- * Result of a comment read. `comments` is `null` when the chat is not shared
- * or the connected Canopy Cloud does not advertise `run-comments-v1`, which
- * degrade to "no comments" rather than an error, so an older server never
- * breaks the chat UI.
- */
 export type ListRunCommentsResponse = PublicationCommentListResult;
 
-/** Request for `IPC_CHANNELS.runsCommentsCreate`. */
 export interface CreateRunCommentThreadRequest extends RunCommentSessionRef {
   body: string;
-  /** Defaults to a whole-run thread when omitted. */
   anchor?: SharedRunCommentAnchor;
 }
 
-/** Request for `IPC_CHANNELS.runsCommentsReply`. */
 export interface ReplyRunCommentThreadRequest extends RunCommentSessionRef {
   threadId: string;
   body: string;
 }
 
-/**
- * Optional second argument of `runsCommentsCreate` and `runsCommentsReply`
- * (CAN-10347): one key per comment draft, so resubmitting it after an
- * uncertain send replays the same write instead of posting it again. A host
- * mints a key per call without it; an older host ignores it.
- */
 export interface RunCommentSendOptions {
-  /** A UUID the composer keeps for the draft until it's posted. */
   idempotencyKey: string;
 }
 
-/** Request for `IPC_CHANNELS.runsCommentsSetStatus`. */
 export interface SetRunCommentThreadStatusRequest extends RunCommentSessionRef {
   threadId: string;
   status: SharedRunCommentThreadStatus;
 }
 
-/** Result of any comment mutation: the fresh server-authoritative comments. */
 export type RunCommentMutationResponse = PublicationCommentMutationResult;
 
-/** Request for `IPC_CHANNELS.runsCommentsMarkSeen`. */
 export interface MarkRunCommentsSeenRequest extends RunCommentSessionRef {
-  /** Revision the user has now seen; clamped to the last polled value. */
   commentRevision: number;
-  /**
-   * The hosted run the user saw. A mark for a run the chat no longer
-   * watches (it was shared again) writes nothing.
-   */
   externalId?: string;
 }
 
-/** Result of marking comments seen: the cleared unread state. */
 export interface MarkRunCommentsSeenResponse {
   lastSeenCommentRevision: number;
   unreadCommentCount: number;
 }
 
-/**
- * Payload of `IPC_CHANNELS.runsCommentsUpdated`, which main relays from
- * core-daemon's comment poll (`core.publication.comment.events`, CAN-10301
- * A2) when a shared run's `commentRevision` advances past the last-seen value
- * for that run.
- */
 export interface RunCommentsUpdatedEvent extends RunCommentSessionRef {
-  /** `SharedRun.externalId` of the run whose comments changed. */
   externalId: string;
-  /** Server comment revision observed on this poll. */
   commentRevision: number;
-  /** Revision the user had already seen before this poll. */
   lastSeenCommentRevision: number;
-  /** Comments added since the last seen revision, for the unread badge. */
   unreadCommentCount: number;
-  /**
-   * Whether every new comment was authored by the signed-in user (e.g. a reply
-   * the user just posted from the web). Consumers must not notify in that case.
-   */
   ownCommentsOnly: boolean;
 }
 
-/** Preload API surface for sharing finished agent sessions as runs (CAN-395). */
 export interface RunsApi {
   share(
     request: ShareRunRequest,
   ): Promise<ShareOperationResult<ShareRunResponse>>;
   unshare(request: UnshareRunRequest): Promise<UnshareRunResponse>;
-  /** Whether this session has shareable activity, probed before sharing. */
   checkShareEligibility(
     request: ShareRunEligibilityRequest,
   ): Promise<ShareRunEligibilityResponse>;
-  /** Read the server-authoritative comment threads for a shared chat. */
   listComments(
     request: ListRunCommentsRequest,
   ): Promise<ListRunCommentsResponse>;
@@ -11338,16 +7408,7 @@ export interface CodexFastModeToggleRequest {
   projectId: string;
   worktreeId: string;
   chatId: string;
-  /**
-   * Legacy boolean command: true → Fast, false → Regular. When `speed` is
-   * present it must equal `speed === 'fast'`.
-   */
   enabled: boolean;
-  /**
-   * Exact requested Codex speed. Authoritative when present; main rejects an
-   * invalid value or an `enabled` that contradicts it. Absent means the
-   * legacy boolean command, which replaces the current speed.
-   */
   speed?: CodexSpeed;
 }
 
@@ -11359,7 +7420,6 @@ export interface ThinkingLevelToggleRequest {
 }
 
 export interface ModelChangeRequest {
-  /** Per-chat choice, independent of the conversation lock and saved default. */
   executionHarness?: ModelHarness;
   projectId: string;
   worktreeId: string;
@@ -11367,18 +7427,9 @@ export interface ModelChangeRequest {
   model: ChatModel;
   lockedProvider?: AgentProviderType;
   lockedHarness?: ModelHarness;
-  /**
-   * A remote caller's confirmed move of a started chat to another provider
-   * (CAN-7868). A remote caller's `lockedHarness` is ignored: without this,
-   * the host keeps a started chat on its saved harness.
-   */
   providerSwitchConfirmed?: true;
   notice?: ChatModelChangeNotice;
 }
-
-// ---------------------------------------------------------------------------
-// Standalone chat types
-// ---------------------------------------------------------------------------
 
 export interface StandaloneChatMeta {
   id: string;
@@ -11392,7 +7443,6 @@ export interface StandaloneChatMeta {
   providerType?: AgentProviderType;
   archived?: boolean;
   archivedAt?: string;
-  /** Set when this cowork session has been shared as an org-scoped run. */
   sharedRun?: SharedRunMetadata;
 }
 
@@ -11409,7 +7459,6 @@ export interface StandaloneChatMetaFile {
   providerType?: AgentProviderType;
   archived?: boolean;
   archivedAt?: string;
-  /** Set when this cowork session has been shared as an org-scoped run. */
   sharedRun?: SharedRunMetadata;
 }
 
@@ -11417,58 +7466,27 @@ export interface StandaloneChatListResponse {
   chats: StandaloneChatMeta[];
 }
 
-/** Versioned `workspaces/{workspaceId}/work-entries.json` shape. */
 export interface CoworkWorkEntriesFile {
   version: 1;
   entries: CoworkWorkEntryData[];
-  /** Durable first Task evidence for a custom Bot, even after row removal. */
   firstTaskCommitted?: true;
 }
 
-/**
- * Derived list shape for the sidebar / pickers: the registry row joined with
- * its compact chat summary. Returned in the registry's user-controlled
- * sidebar order.
- */
 export interface CoworkWorkEntryMeta {
   id: string;
-  /** User customization keeps an empty entry visible and prevents reuse. */
   hasUserChanges?: boolean;
-  /** User pin within the owning cowork workspace's sidebar section. */
   pinned?: boolean;
-  /** Rename override when set, else derived from the entry's latest chat. */
   title: string;
   createdAt: string;
-  /** Durable activity watermark used by workspace Auto Delete. */
   lastTouchedAt?: string;
-  /** User-driven completion flag; unset is equivalent to `'active'`. */
   status?: 'active' | 'done';
-  /** Latest message timestamp across the entry's chats; unset = empty entry. */
   lastMessageAt?: string;
-  /** Provider of the most recently active chat, for the row icon. */
   providerType?: AgentProviderType;
   chatCount: number;
-  /** Set when any chat in this entry has been shared as an org-scoped run. */
   sharedRun?: SharedRunMetadata;
-  /**
-   * Chats currently flagged unread, for the sidebar amber badge + hover
-   * preview. Unset/empty = no unread chats.
-   */
   unreadChats?: WorktreeChatBadgeChatRef[];
-  /**
-   * True while any chat in this entry has an in-flight agent turn (or a
-   * queued message awaiting one), for the sidebar thinking spinner. Derived
-   * live from the main-process session registry at list time.
-   */
   hasActiveChat?: boolean;
-  /** BOTS-21: the Bot that created the entry, for the row's creator mark. */
   createdBy?: TaskCreator;
-  /**
-   * CAN-9004: the messaging channel whose conversations entry this is (the
-   * Orchestrator's "Slack conversations", "Telegram conversations"), for the
-   * row's channel mark. Derived when the Orchestrator's entries are listed;
-   * never stored.
-   */
   messagingChannel?: MessagingChannelId;
 }
 
@@ -11482,57 +7500,35 @@ export interface CoworkWorkEntryListResponse {
 
 export interface CoworkWorkEntryCreateRequest extends SidebarItemGroupCreationOptions {
   projectId: string;
-  /** Optional explicit title; suppresses empty-entry reuse when provided. */
   title?: string;
-  /**
-   * When true, skips empty-entry reuse and creates a fresh Work Entry (for
-   * example when pending panel-layout saves could not be flushed before create).
-   */
   skipEmptyEntryReuse?: boolean;
 }
 
 export interface CoworkWorkEntryCreateResponse {
   entry: CoworkWorkEntryMeta;
-  /**
-   * True when an existing empty entry (no chat has messages) was returned
-   * instead of creating a new row — the same anti-duplicate rule the old
-   * "reuse the empty active chat" behavior had.
-   */
   reusedExistingEmpty: boolean;
 }
 
 export interface CoworkWorkEntryUpdateRequest {
   projectId: string;
   entryId: string;
-  /**
-   * New title, or null to clear the rename override. Omitted (`undefined`)
-   * leaves the existing title untouched, so a status-only update is possible.
-   */
   title?: string | null;
-  /** New completion state; omitted leaves the existing status untouched. */
   status?: 'active' | 'done';
-  /** Pin or unpin this row within its workspace section. */
   pinned?: boolean;
 }
 
 export interface CoworkWorkEntryReorderRequest {
   projectId: string;
-  /** Every active entry id, in the exact order the sidebar should display. */
   entryIds: string[];
 }
 
 export interface CoworkWorkEntryDeleteRequest {
   projectId: string;
   entryId: string;
-  /**
-   * Commit the retained container as an "Archived" item (locked, exempt from
-   * the retention sweep) instead of a "Deleted" one.
-   */
   lockAfterArchive?: boolean;
 }
 
 export interface CoworkWorkEntryDeleteResponse {
-  /** Owner removal committed; a retired native store still needs disk cleanup. */
   browserCleanupPending: boolean;
 }
 
@@ -11542,13 +7538,10 @@ export interface CoworkWorkEntryResolveChatRequest {
 }
 
 export interface CoworkWorkEntryResolveChatResponse {
-  /** Entry whose live tabs contain the chat, else null. */
   entryId: string | null;
-  /** Entry whose unified archive contains the chat, else null. */
   archivedInEntryId: string | null;
 }
 
-/** Preload surface for cowork Work Entry management. */
 export interface WorkEntriesApi {
   list: (
     req: CoworkWorkEntryListRequest,
@@ -11566,15 +7559,6 @@ export interface WorkEntriesApi {
   ) => Promise<CoworkWorkEntryResolveChatResponse>;
 }
 
-// ---------------------------------------------------------------------------
-// Standalone project / workspace types
-// ---------------------------------------------------------------------------
-
-/**
- * Versioned settings persisted for the app-managed App Advisor workspace.
- * Model, thinking-level, and plugin defaults intentionally remain in
- * {@link PreferencesData}; this file contains workspace-local fields only.
- */
 export interface AppAdvisorWorkspaceSettingsFile {
   version: 1;
   description?: string;
@@ -11582,31 +7566,20 @@ export interface AppAdvisorWorkspaceSettingsFile {
   autoArchiveDays?: number | null;
 }
 
-/** Empty request sent on `app-advisor:settings-load`. */
 export type AppAdvisorSettingsLoadRequest = undefined;
-/** Normalized response returned by `app-advisor:settings-load`. */
 export type AppAdvisorSettingsLoadResponse = AppAdvisorWorkspaceSettingsFile;
 
-/**
- * Mutable App Advisor workspace settings accepted by
- * `app-advisor:settings-save`. The persisted `version` is deliberately not
- * caller-controlled.
- */
 export interface AppAdvisorSettingsSaveRequest {
   description?: string;
   archiveRetentionDays?: number | null;
   autoArchiveDays?: number | null;
 }
 
-/** Normalized value returned after `app-advisor:settings-save`. */
 export type AppAdvisorSettingsSaveResponse = AppAdvisorWorkspaceSettingsFile;
 
-/** `app-advisor:settings-view`: the settings Portal's settings get serves. */
 export type AppAdvisorSettingsViewResponse = RemoteControlAppAdvisorSettings;
-/** `app-advisor:settings-patch`: a `RemoteControlAppAdvisorSettingsSavePayload`. */
 export type AppAdvisorSettingsPatchRequest =
   RemoteControlAppAdvisorSettingsSavePayload;
-/** Saved, or refused whole before any store was written. */
 export type AppAdvisorSettingsPatchResponse =
   | { ok: true; instructionsRevision?: string }
   | {
@@ -11615,36 +7588,16 @@ export type AppAdvisorSettingsPatchResponse =
       error: string;
     };
 
-/** Empty request sent on `app-advisor:load-claude-md`. */
 export type AppAdvisorClaudeMdLoadRequest = undefined;
-/** Current instructions and their revision from the same observation. */
 export type AppAdvisorClaudeMdLoadResponse = OrchestratorInstructionsDraft;
-/** Replacement text and the revision loaded by this draft. */
 export type AppAdvisorClaudeMdSaveRequest = OrchestratorInstructionsDraft;
-/** The new revision after saving the replacement text. */
 export type AppAdvisorClaudeMdSaveResponse = string;
 
-/**
- * Sanitized state reported by the separate App Advisor renderer. Only stable
- * identifiers and booleans may cross this boundary; chat text, titles, paths,
- * and modal contents are intentionally excluded.
- */
 export interface AppAdvisorWindowUiState {
-  /** Metadata only; null when the local group editor is closed. */
   groupEditorId?: string | null;
-  /**
-   * The custom Bot the Bot renderer shows (BOTS-09), so the main window's
-   * sidebar row and top bar follow it. `null` or absent while it shows the
-   * default Bot.
-   */
   botId?: string | null;
   activeWorkEntryId: string | null;
   activeChatId: string | null;
-  /**
-   * The selected Work Entry of the Bot the page shows, default or custom
-   * (CAN-9868); `null` or absent when none is. With the window state's
-   * `onScreen`, the main window's mirror reads that entry as seen.
-   */
   shownWorkEntryId?: string | null;
   navCollapsed: boolean;
   settingsModalOpen: boolean;
@@ -11654,29 +7607,14 @@ export interface AppAdvisorWindowUiState {
   emptyTrashRunning: boolean;
   lastArchivedOverviewRequestId: string | null;
   lastArchivedOverviewConfirmationOpened: boolean | null;
-  /**
-   * Some App Advisor chat holds typed, unsent text. The main process keeps
-   * the page (rather than remaking it) while it does. Absent reads as false.
-   */
   hasUnsentDraft?: boolean;
-  /**
-   * The nav's bulk chat removal dialog while it is open; `null` or absent
-   * when closed. Mode, count, and phase only, never the chats it names. The
-   * main window reports it as `appAdvisor.batchRemovalDialog`.
-   */
   batchRemovalDialog?: AppAdvisorWindowBatchRemovalDialog | null;
 }
 
-/**
- * Every field of {@link AppAdvisorWindowUiState} as a required key; an
- * optional one may hold `undefined`. A serializer builds its result as this
- * type, so leaving out a field fails to compile (CAN-10021).
- */
 export type AppAdvisorWindowUiStateFields = {
   [K in keyof Required<AppAdvisorWindowUiState>]: AppAdvisorWindowUiState[K];
 };
 
-/** An open bulk removal dialog in the App Advisor popout's nav. */
 export interface AppAdvisorWindowBatchRemovalDialog {
   open: true;
   mode: 'archive' | 'delete';
@@ -11733,10 +7671,6 @@ export interface StandaloneAttachmentMeta {
 
 export interface ShowInFinderRequest {
   absolutePath: string;
-  /**
-   * Worktree-backed renderer surfaces provide both ids so the main process can
-   * canonicalize the target against that worktree's allowed file roots.
-   */
   projectId?: string;
   worktreeId?: string;
 }
@@ -11747,20 +7681,8 @@ export interface OpenExternalFileRequest {
   worktreeId?: string;
 }
 
-export interface FilePreviewRequest {
-  absolutePath: string;
-  workflowAttachment?: never;
-  /**
-   * For a video file, answer with an image: the operating system's thumbnail
-   * of its first frame (Compact queue attachment tiles). Without it, or where
-   * the OS has no thumbnail (Linux), a video stays `unsupported`.
-   */
-  videoFrame?: boolean;
-}
-
 export interface WorkflowAttachmentPreviewRequest {
   absolutePath: string;
-  /** One sealed workflow attachment listed on a live user message. */
   workflowAttachment: {
     worktreeId: string;
     chatId: string;
@@ -11773,47 +7695,6 @@ export type WorkflowAttachmentPreviewResponse =
   | { kind: 'busy' }
   | { kind: 'unsupported' };
 
-export interface FilePreviewResponse {
-  kind: 'image' | 'text' | 'markdown' | 'html' | 'unsupported';
-  content: string;
-  filename: string;
-  sizeBytes: number;
-  truncated: boolean;
-  /**
-   * `fs.stat().mtimeMs` of the file at read time. Round-tripped by the
-   * renderer back to the backend on save (`SaveFileContentRequest.expectedModifiedAtMs`)
-   * so the backend can detect concurrent on-disk modifications and reject
-   * the write rather than silently overwriting the newer state.
-   */
-  modifiedAtMs: number;
-}
-
-export interface FileDocumentBytesRequest {
-  absolutePath: string;
-  /** Required: reads are realpath-contained to the worktree roots. */
-  workspaceTarget: ShowFilesWorkspaceTarget;
-  /** Read the attachment named by a committed workflow archive message. */
-  workflowArchiveAttachment?: { chatId: string; messageId: string };
-}
-
-export type FileDocumentBytesResponse =
-  | {
-      status: 'ready';
-      bytes: Uint8Array;
-      filename: string;
-      sizeBytes: number;
-      modifiedAtMs: number;
-    }
-  | { status: 'too-large'; maxBytes: number; sizeBytes: number }
-  | { status: 'missing' };
-
-/**
- * Request shape for `IPC_CHANNELS.fileReadContent`. Mirrors
- * `FilePreviewRequest` but the backing handler reads with a larger size cap
- * (`MAX_TEXT_BYTES_FULL = 5 * 1024 * 1024`) so file-tab consumers can render
- * full file contents rather than a small preview slice.
- */
-/** A chat's saved image block, named by ids only; no path crosses (CAN-9186). */
 export interface ChatImageBlockReadRequest {
   projectId: string;
   worktreeId: string;
@@ -11822,164 +7703,17 @@ export interface ChatImageBlockReadRequest {
   blockOrdinal: number;
 }
 
-export interface FileContentRequest {
-  absolutePath: string;
-  /**
-   * Restricts provider-supplied generated-image paths to the canonical Codex
-   * generated-images directory before the main process opens the file.
-   */
-  allowedRoot?: 'codex-generated-images';
-  /**
-   * When supplied, the main process resolves the candidate and workspace
-   * roots through realpath and rejects reads outside those canonical roots.
-   * Agent-driven ShowFiles reads must always supply this target.
-   */
-  workspaceTarget?: ShowFilesWorkspaceTarget;
-  /**
-   * The root identity of a scoped read (CAN-4099). With `workspaceTarget`,
-   * main reads the file as `worker.filesystem.file.read` addresses it and
-   * answers with `canonical`; `absolutePath` stays for hosts that predate it.
-   */
-  file?: FileContentReadIdentity;
-}
-
-export interface FileContentReadIdentity {
-  fileRootId: string;
-  /** Root-relative, `/`-separated, without `.` or `..` segments. */
-  relativePath: string;
-}
-
-/**
- * The `worker.filesystem.file.read` result behind a scoped response, without
- * its content (CAN-4099). Present only when the request named `file`.
- */
-export interface FileContentCanonicalRead {
-  fileRootId: string;
-  relativePath: string;
-  /** The resolved file's name. */
-  name: string;
-  contentKind: 'text' | 'markdown' | 'html' | 'image' | 'unsupported';
-  mediaType?: string;
-  sizeBytes: number;
-  returnedBytes: number;
-  truncated: boolean;
-  /** RFC 3339, millisecond precision. */
-  modifiedAt: string;
-  /** Opaque `size:round(mtimeMs)` save-conflict token. */
-  version: string;
-}
-
-/**
- * Response shape for `IPC_CHANNELS.fileReadContent`.
- *
- * The `kind` union mirrors `FilePreviewResponse` for readable files, with an
- * additional `'missing'` kind for paths that no longer exist. CSV is **not** a
- * separate kind — it stays classified as `'text'`, and the renderer detects it
- * via `filename.toLowerCase().endsWith('.csv')`.
- *
- * Size cap: `MAX_TEXT_BYTES_FULL = 5 * 1024 * 1024` (5 MB). Image reads share
- * the same 5 MB cap as the existing preview handler. A null-byte sniff inside
- * the read slice promotes a candidate text file to `'unsupported'` even when
- * its extension is not on the binary list.
- */
-export interface FileContentResponse {
-  /**
-   * Classification of the file's contents.
-   *
-   * - `'image'`      — `content` is a data URI (e.g. `data:image/png;base64,...`)
-   * - `'text'`       — `content` is the raw UTF-8 file body
-   * - `'markdown'`   — `content` is the raw UTF-8 file body
-   * - `'html'`       — `content` is the raw UTF-8 file body; the renderer can
-   *   sandbox-render it via an `<iframe srcDoc>` preview or open the file in
-   *   the user's default browser.
-   * - `'unsupported'` — `content` is the empty string; the renderer falls back
-   *   to an "Open in Finder" affordance using `filename` + `sizeBytes`.
-   * - `'missing'`     — the file does not exist on disk (read failed with
-   *   `ENOENT`). `content` is the empty string and the renderer shows a clean
-   *   "File does not exist" state instead of surfacing the raw IPC error.
-   */
-  kind: 'image' | 'text' | 'markdown' | 'html' | 'unsupported' | 'missing';
-  /**
-   * For `'image'`: data URI (e.g. `data:image/png;base64,...`).
-   * For `'text'` / `'markdown'` / `'html'`: raw file contents (UTF-8).
-   * For `'unsupported'` / `'missing'`: empty string.
-   */
-  content: string;
-  /**
-   * Basename of the file. Used by the renderer to detect e.g. CSV via
-   * extension and to display context next to fallback affordances.
-   */
-  filename: string;
-  /** File size in bytes from `fs.stat`. */
-  sizeBytes: number;
-  /** True if the response was clipped to `MAX_TEXT_BYTES_FULL`. */
-  truncated: boolean;
-  /**
-   * `fs.stat().mtimeMs` of the file at read time. Round-tripped by the
-   * renderer back to the backend on save (`SaveFileContentRequest.expectedModifiedAtMs`)
-   * so the backend can detect concurrent on-disk modifications and reject
-   * the write rather than silently overwriting the newer state.
-   */
-  modifiedAtMs: number;
-  /** The canonical read, when the request named `file` (CAN-4099). */
-  canonical?: FileContentCanonicalRead;
-}
-
-/**
- * Request shape for `IPC_CHANNELS.fileSaveContent`. The renderer sends the new
- * UTF-8 file body together with the `modifiedAtMs` it loaded the file with so
- * the backend can detect concurrent on-disk modifications and reject the save
- * rather than overwriting newer changes.
- *
- * Negotiated image saves instead supply `createOnly: true` and the advertised
- * format's encoding, without an edit version. PNG/base64 and SVG/UTF-8 are
- * bounded to 5 MiB, create a missing file exclusively, and return metadata.
- * Missing imageSaveSupport means this extension is unavailable.
- *
- * The default text editor path rejects the save in any of these cases:
- *
- * - `validateId` fails for `projectId` or `worktreeId`.
- * - `absolutePath` is relative or otherwise invalid.
- * - The file extension classifies as `'image'` or `'unsupported'`.
- * - UTF-8 byte length of `content` exceeds `MAX_EDIT_TEXT_BYTES` (5 MB).
- * - `content` contains a `\0` null byte.
- * - The real path of the file lies outside allowed worktree roots.
- * - The target is a standalone chat project.
- * - `realpath` of the file path returns `ENOENT` (file no longer exists; this
- *   surface only edits files that already exist).
- * - `expectedModifiedAtMs` is supplied and the current `stat().mtimeMs`
- *   differs by more than 1 ms (`Math.abs(currentMtimeMs - expectedModifiedAtMs) > 1`).
- */
 export interface SaveFileContentRequest extends FileSaveOptions {
   projectId: string;
   worktreeId: string;
   absolutePath: string;
   content: string;
-  /**
-   * `modifiedAtMs` from the confirmed `readFileContent` / `readFilePreview`.
-   * `file:save-content` rejects with `FileSaveConflictError` when the current
-   * `stat().mtimeMs` differs by more than 1 ms. Electron invoke wraps that
-   * error's name; the client adapter must restore the shared error identity.
-   * Recovery writes must supply the freshly confirmed version, including
-   * an explicit replacement of a newer version. For text edits, omission
-   * retains the legacy unconditional-save behavior and must never bypass a
-   * conflict. Negotiated create-only image saves must omit this edit version.
-   */
   expectedModifiedAtMs?: number;
 }
 
-/**
- * Response shape for `IPC_CHANNELS.fileSaveContent`. Populated from the
- * post-write `fs.stat` so the renderer can use the returned `modifiedAtMs`
- * as the `expectedModifiedAtMs` for the next save without re-reading the
- * file.
- */
 export interface SaveFileContentResponse {
-  /** Basename of the saved file. */
   filename: string;
-  /** Post-write `fs.stat().size`. */
   sizeBytes: number;
-  /** Post-write `fs.stat().mtimeMs`. */
   modifiedAtMs: number;
 }
 
@@ -11989,10 +7723,6 @@ export interface StandalonePromptSnippetMeta {
   createdAt: string;
   updatedAt: string;
 }
-
-// ---------------------------------------------------------------------------
-// Standalone archive types
-// ---------------------------------------------------------------------------
 
 export interface StandaloneArchiveSnapshotFile {
   version: 1;
@@ -12032,22 +7762,12 @@ export interface StandaloneArchiveResumeRequest {
   projectId: string;
   chatId: string;
   mode: StandaloneArchiveResumeMode;
-  /**
-   * Work entry whose canonical chat scope receives the resumed tab. When set,
-   * main installs the sanitized tab durably (replacing an empty starter tab
-   * and making it active) before responding — the renderer never persists the
-   * resumed snapshot itself.
-   */
   destinationEntryId?: string;
 }
 
 export interface StandaloneArchiveResumeResponse {
   tab: PersistedChatTab;
 }
-
-// ---------------------------------------------------------------------------
-// Standalone workspace snapshot types
-// ---------------------------------------------------------------------------
 
 export interface StandaloneWorkspaceSnapshotRequest {
   projectId: string;
@@ -12057,10 +7777,6 @@ export interface StandaloneWorkspaceSnapshotResponse {
   project: StandaloneProjectFile;
   archives: StandaloneArchiveListEntry[];
 }
-
-// ---------------------------------------------------------------------------
-// Standalone workspace read types (shared with the workspace-items adapter)
-// ---------------------------------------------------------------------------
 
 export interface StandaloneReadNoteResponse {
   meta: StandaloneNoteMeta;
@@ -12083,13 +7799,8 @@ export interface WorktreeImportAttachmentsResponse {
   attachments: AttachmentMeta[];
 }
 
-// ---------------------------------------------------------------------------
-// Standalone project import / export types
-// ---------------------------------------------------------------------------
-
 export interface StandaloneProjectExportRequest {
   projectId: string;
-  /** If omitted, the backend should prompt via a native directory picker. */
   destinationPath?: string;
 }
 
@@ -12098,7 +7809,6 @@ export interface StandaloneProjectExportResponse {
 }
 
 export interface StandaloneProjectImportRequest {
-  /** If omitted, the backend should prompt via a native file/folder picker. */
   sourcePath?: string;
 }
 
@@ -12113,24 +7823,9 @@ export interface ChatTabDescriptionUpdatedEvent {
   description: string;
 }
 
-/**
- * Payload describing a hook chat that has been queued because another chat is
- * already active in the target worktree. The renderer uses this to render a
- * transient placeholder tab while the queued hook waits its turn.
- *
- * - `queueId` uniquely identifies the queued entry so the renderer can later
- *   cancel it via `chat:cancel-queued-hook-chat`.
- * - `text` is the queued prompt preview (typically the first line of the
- *   hook prompt) for display in the placeholder.
- * - `reason` is the human-readable explanation for why the hook is queued.
- *   For the wire protocol this is exactly:
- *   "Waiting for active chat sessions to finish."
- *   The renderer must render this verbatim.
- * - `hookInfo` identifies the hook that fired and when, so the placeholder can
- *   show the same "Chat initiated by … hook" banner the started chat carries.
- *   The started chat's `hook_info` block reuses this timestamp.
- */
 export interface HookChatQueuedMessage {
+  statusOrder?: number;
+  forceLocked?: true;
   queueId: string;
   text: string;
   reason: string;
@@ -12145,63 +7840,31 @@ export interface HookChatQueueRemovedEvent {
 }
 
 export interface HookChatTabStartedEvent {
+  queuedHookStatusOnly?: boolean;
   projectId: string;
   worktreeId: string;
   chatId: string;
   tab: PersistedChatTab;
   activateTab: boolean;
-  /**
-   * When present, the event represents a transient queued placeholder tab —
-   * the hook chat has not yet started and is waiting for active chat sessions
-   * in its target worktree to finish. The renderer should not persist the tab
-   * in this case.
-   *
-   * When absent, the event represents a real start: either an immediate
-   * launch when no concurrency conflict exists, or a previously-queued tab
-   * transitioning from queued to running.
-   */
   queuedMessage?: HookChatQueuedMessage;
 }
 
-/**
- * Request body for `chat:cancel-queued-hook-chat`.
- */
 export interface CancelQueuedHookChatRequest {
   queueId: string;
 }
 
-/**
- * Response body for `chat:cancel-queued-hook-chat`.
- *
- * `cancelled: true` indicates the queued entry was found and removed.
- * `cancelled: false` indicates the entry was not found, already started,
- * or already finished.
- */
 export interface CancelQueuedHookChatResponse {
   cancelled: boolean;
 }
 
-/**
- * Request body for `chat:force-queued-hook-chat`.
- */
 export interface ForceQueuedHookChatRequest {
   queueId: string;
 }
 
-/**
- * Response body for `chat:force-queued-hook-chat`.
- *
- * `forced: true` indicates the queued entry was found and started.
- * `forced: false` indicates the entry was not found, already started,
- * cancelled, or already finished.
- */
 export interface ForceQueuedHookChatResponse {
   forced: boolean;
 }
 
-/**
- * Request body for `chat:set-queued-hook-chat-interface-mode`.
- */
 export interface SetQueuedHookChatInterfaceModeRequest {
   projectId: string;
   worktreeId: string;
@@ -12209,22 +7872,12 @@ export interface SetQueuedHookChatInterfaceModeRequest {
   interfaceMode: ChatInterfaceMode;
 }
 
-/**
- * Response body for `chat:set-queued-hook-chat-interface-mode`.
- *
- * `updated: false` means no queued Claude hook chat matched: it already
- * started, was cancelled, or is not Claude-backed.
- */
 export interface SetQueuedHookChatInterfaceModeResponse {
   updated: boolean;
 }
 
 export interface StandaloneChatMetaUpdatedEvent {
   projectId: string;
-  /**
-   * Absent for whole-tabs-file write nudges (badge/streaming refresh), which
-   * have no single originating chat.
-   */
   chatId?: string;
   description?: string;
   providerType?: AgentProviderType;
@@ -12244,13 +7897,6 @@ export interface StandaloneChatApi {
   ): () => void;
 }
 
-/**
- * Cmd+K unified fuzzy search — transport contract (IPC).
- *
- * Only tiers 1 (chat titles) and 2 (transcript content) cross the process
- * boundary; the shapes below are the single source of truth shared by the
- * renderer palette and the main-process chat-search service.
- */
 import type {
   ChatSearchApi,
   ChatSearchCatalogEntry,
@@ -12313,10 +7959,6 @@ export interface CliApi {
   installToPath(): Promise<CliInstallResult>;
   uninstallFromPath(): Promise<CliInstallResult>;
 }
-
-// ---------------------------------------------------------------------------
-// Script lifecycle types
-// ---------------------------------------------------------------------------
 
 export type ScriptRunRequest =
   | {
@@ -12409,222 +8051,6 @@ export interface ScriptOutputEvent extends ScriptStartedEvent {
   lines: string[];
 }
 
-/**
- * Broadcast whenever a code-graph build for a worktree transitions between
- * running and not-running. Emitted from the single off-main build-runner
- * chokepoint (`runCodeGraphWorkerBuild` in
- * `apps/desktop-app/src/main/code-graph/build-runner.ts`), which both the
- * worktree-create scheduler and the agent-invoked `BuildOrUpdateCodeGraph`
- * tool route through, so this event covers both triggers uniformly. Drives
- * the gray hub "graph building" badge in the worktree row
- * (`packages/ui-shared/src/components/WorktreeRow.tsx`).
- */
-export interface CodeGraphBuildStatusChangedEvent {
-  projectId: string;
-  worktreeId: string;
-  status: 'building' | 'idle';
-}
-
-// ---------------------------------------------------------------------------
-// Code Graph Controls — renderer↔main IPC transport contract.
-//
-// Shared wire shapes for the Experiments / Code Graph Controls feature: the
-// worktree/workspace graph-status summary reads and builds, the generation-
-// queue snapshot + reorder, and the structured error envelope every Code Graph
-// IPC response is discriminated against. These are contracts only — the backend
-// (`apps/desktop-app/src/main/ipc/code-graph.ts` + the build-runner) is the
-// source of truth that produces them, and the frontend Code Graph Controls UI
-// consumes them verbatim. Browser-safe (no Node-only imports) so the renderer
-// imports them freely.
-//
-// Invariants both sides honor (enforced by backend, relied on by frontend):
-// - No cross-boundary type ever carries local filesystem/shadow paths,
-//   internal runner keys, priorities, ownership, or statuses supplied by the
-//   renderer. `message`/`label` fields are safe, human-readable strings only.
-// - All timestamps are epoch milliseconds (`number | null`).
-// ---------------------------------------------------------------------------
-
-/** Request for a single worktree's Code Graph summary read/build. */
-export interface CodeGraphWorktreeSummaryRequest {
-  workspaceId: string;
-  worktreeId: string;
-}
-
-/** Request for a workspace (shadow) Code Graph summary read/build. */
-export interface CodeGraphWorkspaceSummaryRequest {
-  workspaceId: string;
-}
-
-/** Per-repository Code Graph summary as rendered by the Controls UI. */
-export interface CodeGraphRepositoryUiSummary {
-  repoId: string;
-  name: string;
-  state: CodeGraphUiState;
-  fileCount: number;
-  symbolCount: number;
-  edgeCount: number;
-  unresolvedEdgeCount: number;
-  filesWithErrors: number;
-  communityCount: number;
-  flowCount: number;
-  /** Epoch ms of the last build for this repository, or null if never built. */
-  lastBuildAt: number | null;
-  gitHead: string | null;
-  /** Safe, human-readable message (never a raw filesystem/shadow path). */
-  message?: string;
-}
-
-/**
- * Aggregate Code Graph summary for one read scope (a worktree or a
- * workspace shadow). `enabled` reflects effective workspace availability at
- * read time; when `enabled === false` the frontend renders the disabled
- * callout while still rendering any retained read-only summary the backend
- * returns. `state === 'partial'` is only valid at this aggregate level.
- */
-export interface CodeGraphUiSummary {
-  snapshotState?: CodeGraphSnapshotState;
-  buildState?: CodeGraphBuildState;
-  /** Present only for a read-error snapshot. */
-  readFailure?: CodeGraphReadFailure;
-  scope: 'worktree' | 'workspace-shadow';
-  enabled: boolean;
-  state: CodeGraphUiState;
-  repositories: CodeGraphRepositoryUiSummary[];
-  totals: {
-    fileCount: number;
-    symbolCount: number;
-    edgeCount: number;
-    unresolvedEdgeCount: number;
-    filesWithErrors: number;
-    communityCount: number;
-    flowCount: number;
-  };
-  /** Epoch ms of the most recent build across the scope, or null. */
-  lastBuildAt: number | null;
-  /** Safe, human-readable message (never a raw filesystem/shadow path). */
-  message?: string;
-}
-
-/** Scope of a generation-queue entry. */
-export type CodeGraphQueueScope = 'worktree' | 'workspace-shadow';
-
-/** Lifecycle status of a queue entry surfaced to the UI. */
-export type CodeGraphQueueEntryStatus = 'queued' | 'running';
-
-/**
- * One entry in the Code Graph generation queue. The backend build-runner is
- * the source of truth and produces this shape; the frontend consumes it
- * verbatim and never re-derives state from internal keys or paths.
- */
-export interface CodeGraphQueueEntry {
-  /** Stable opaque entry ID (NOT an internal runner key or path). */
-  id: string;
-  scope: CodeGraphQueueScope;
-  /**
-   * Owning workspace IDs. A shared shadow/base entry lists ALL workspace IDs
-   * currently requiring it, and must not expose canonical repo or shadow paths.
-   */
-  workspaceIds: string[];
-  /** Safe owning-workspace display label. Present for worktree scope. */
-  workspaceLabel?: string;
-  /** Present for worktree scope. */
-  worktreeId?: string;
-  repositoryId?: string;
-  /** Safe display label (no filesystem/shadow paths). */
-  label?: string;
-  /** Why the build was requested. */
-  trigger: string;
-  /** Epoch ms when the entry was enqueued. */
-  queuedAt: number;
-  /** Epoch ms once running, else null. */
-  startedAt: number | null;
-  status: CodeGraphQueueEntryStatus;
-  /** False for running entries. */
-  reorderable: boolean;
-}
-
-/**
- * Authoritative snapshot of the Code Graph generation queue.
- *
- * Entries are returned in actual dispatch order — running entries listed
- * first, each with `reorderable === false`. `revision` increases
- * monotonically and changes on every snapshot mutation (enqueue, start,
- * completion, failure, cancellation, owner-set change, reorder); the renderer
- * uses it for optimistic reorder. When the feature flag is off, reads return
- * an empty/disabled snapshot (exact policy in the backend plan); the shape is
- * unchanged.
- */
-export interface CodeGraphGenerationQueueSnapshot {
-  revision: number;
-  entries: CodeGraphQueueEntry[];
-}
-
-/**
- * Reorder request for the Code Graph generation queue.
- *
- * `orderedQueuedEntryIds` must be exactly the set of currently-queued entry
- * IDs (no running IDs, no additions, no removals), in the desired order.
- * Validation and rejection semantics are implemented by the backend; this
- * contract fixes the request shape only. On success the response is the
- * authoritative post-reorder {@link CodeGraphGenerationQueueSnapshot}; on a
- * revision conflict the response is a `conflict` {@link CodeGraphIpcError}
- * paired with the current authoritative snapshot.
- */
-export interface CodeGraphReorderGenerationQueueRequest {
-  /** The last snapshot revision the renderer observed. */
-  revision: number;
-  /** Complete, ordered list of CURRENTLY-QUEUED entry IDs. */
-  orderedQueuedEntryIds: string[];
-}
-
-/**
- * Structured, discriminated error envelope for Code Graph IPC responses.
- *
- * Every Code Graph IPC method resolves to its typed success payload OR this
- * envelope, so the renderer distinguishes success from a safe error without
- * parsing free-form strings and without leaking internal paths. The `ok: false`
- * discriminant is applied consistently across all Code Graph IPC responses;
- * a `conflict` on reorder is paired with the authoritative snapshot (see
- * {@link CodeGraphReorderGenerationQueueResponse}).
- */
-export interface CodeGraphIpcError {
-  snapshotState?: CodeGraphSnapshotState;
-  buildState?: CodeGraphBuildState;
-  readFailure?: CodeGraphReadFailure;
-  /** Retained freshness without fabricated measured counts. */
-  lastBuildAt?: number | null;
-  ok: false;
-  code:
-    | 'unavailable' // workspace not available (preference or flag)
-    | 'invalid-request' // failed ID/membership validation
-    | 'conflict' // stale reorder revision
-    | 'internal'; // caught error; message is sanitized
-  /** Safe, human-readable; never a raw filesystem/shadow path. */
-  message: string;
-  /**
-   * Present only on a `'conflict'` from a reorder call: the current
-   * authoritative snapshot the renderer should reload before retrying. Absent
-   * for every other error code.
-   */
-  snapshot?: CodeGraphGenerationQueueSnapshot;
-}
-
-/**
- * Result of a Code Graph summary read or build: the typed success payload or a
- * safe error envelope.
- */
-export type CodeGraphUiSummaryResponse = CodeGraphUiSummary | CodeGraphIpcError;
-
-/**
- * Result of a Code Graph generation-queue reorder: the authoritative
- * post-reorder snapshot on success, or a `conflict`/`invalid-request` error
- * envelope (a `conflict` carries the current authoritative snapshot in
- * {@link CodeGraphIpcError.snapshot}).
- */
-export type CodeGraphReorderGenerationQueueResponse =
-  | CodeGraphGenerationQueueSnapshot
-  | CodeGraphIpcError;
-
 export interface ScriptCompleteEvent extends ScriptStartedEvent {
   result: ScriptRunResponse;
 }
@@ -12641,30 +8067,14 @@ export interface LoadWorktreeScriptRunsRequest {
   maxLines?: number;
 }
 
-/** `script:read-run-log`: the latest run of one script, as its log tail. */
 export interface ScriptRunLogRequest {
   projectId: string;
   worktreeId: string;
   scriptKey: string;
 }
 
-/** The run's log lines; none when the script has not run in the worktree. */
 export interface ScriptRunLogResponse {
   lines: string[];
-}
-
-/** `worktree:activity-entities`: one worktree's panel rows. */
-export interface WorktreeActivityEntitiesRequest {
-  projectId: string;
-  worktreeId: string;
-}
-
-/**
- * The plan, script, hook, pipeline and summary entities a Portal `worktree`
- * snapshot carries for the worktree, built by the same readers.
- */
-export interface WorktreeActivityEntitiesResponse {
-  entities: RemoteControlEntityEnvelope[];
 }
 
 export interface ScriptRunSnapshot extends ScriptStartedEvent {
@@ -12675,19 +8085,9 @@ export interface ScriptRunSnapshot extends ScriptStartedEvent {
   durationMs: number;
   startedAt: string;
   completedAt?: string;
-  /**
-   * A run a restart left running whose process could not be proven its own
-   * (CAN-6482): it reads `running`, and only a user's Stop ends it. `pid` is
-   * the recorded process; `identity` says whether a Stop can prove it first.
-   */
   orphan?: { pid?: number; identity: 'recorded' | 'unverifiable' };
-  /** A lost run whose record names no process: it may still be running. */
   lostFrom?: 'unrecorded';
 }
-
-// ---------------------------------------------------------------------------
-// Hook IPC types
-// ---------------------------------------------------------------------------
 
 export interface SaveProjectHooksRequest {
   projectId: string;
@@ -12755,10 +8155,6 @@ export interface SetWorktreeHiddenRequest {
   hidden: boolean;
 }
 
-/**
- * Request for `IPC_CHANNELS.worktreeSetLabel`. A trimmed-empty or omitted
- * `label` clears the custom label so the branch display name is used again.
- */
 export interface SetWorktreeLabelRequest {
   projectId: string;
   worktreeId: string;
@@ -12774,19 +8170,12 @@ export interface SetWorktreePinnedRequest {
 export interface SetWorktreeBranchGroupingRequest {
   projectId: string;
   worktreeId: string;
-  /**
-   * The per-worktree branch-grouping override to persist, or `null` to clear
-   * the override and follow the global `groupChildBranchesWithBase` preference.
-   */
   override: 'group' | 'ungroup' | null;
-  /**
-   * Full worktree ordering captured before changing the grouping relationship.
-   * The main process persists it atomically with the override.
-   */
   worktreeOrder?: string[];
 }
 
 export interface HookDescriptor {
+  definitionSource?: CoreHookSourceOrigin;
   hookKey: string;
   triggerName: string;
   label: string;
@@ -12804,7 +8193,6 @@ export interface HookStartedEvent {
 
 export interface HookOutputEvent extends HookStartedEvent {
   lines: string[];
-  /** Zero-based index of the action producing this output. */
   activeActionIndex?: number;
 }
 
@@ -12825,21 +8213,6 @@ export interface LoadWorktreeHookRunsRequest {
   maxLines?: number;
 }
 
-/**
- * `hook:change-pause`: pause or resume one listed hook (`hookKey`) or every
- * listed hook (`all: true`) of a worktree, applied to the latest worktree row.
- */
-export type HookPauseChangeRequest = {
-  projectId: string;
-  worktreeId: string;
-  kind: 'pause' | 'resume';
-} & ({ hookKey: string; all?: never } | { all: true; hookKey?: never });
-
-/** A definite refusal (unknown hook, invalid request) or the new paused set. */
-export type HookPauseChangeResponse =
-  | { ok: true; pausedHookKeys: string[] }
-  | { ok: false; code: 'not_found' | 'invalid_payload'; error: string };
-
 export interface HookRunSnapshot extends HookStartedEvent {
   status: 'running' | 'success' | 'failed' | 'cancelled';
   outputLines: string[];
@@ -12848,7 +8221,6 @@ export interface HookRunSnapshot extends HookStartedEvent {
   durationMs: number;
   startedAt: string;
   completedAt?: string;
-  /** Zero-based action index when known for an active run. */
   activeActionIndex?: number;
 }
 
@@ -12887,95 +8259,28 @@ export interface HookSourceInfoResponse {
   layers: HookSourceLayer[];
 }
 
-/**
- * Stable code carried by the chat error emitted when a turn has NO billing
- * source at all — no native provider login and no spendable AI Credits
- * (ECW-9091). The turn is aborted before any provider request rather than
- * spawning natively into a raw `Please run /login`.
- *
- * The user-facing remedy is `NoBillingSourceBanner`, which renders from the
- * same availability state and is already on screen when this fires. The code
- * exists so the abort is machine-identifiable — for E2E assertions and for a
- * future desktop transcript error surface, which does not exist today (only the
- * shared `packages/ui-app` transcript renders a chat error string, via
- * `chat-transcript-error`).
- */
 export const NO_BILLING_SOURCE_ERROR_CODE = 'no_billing_source' as const;
 
-/**
- * Build the user-visible message for a {@link NO_BILLING_SOURCE_ERROR_CODE}
- * abort. Both provider backstops (`claude-session.ts`, `codex-session.ts`) emit
- * an identical sentence differing only in the provider name, so the copy lives
- * here rather than being hand-duplicated per provider — the same reason
- * `resolveAiCreditsCoverage` / `openBillingPage` were extracted.
- *
- * `NoBillingSourceBanner` states the same thing but cannot share this string: it
- * renders the "Connect {provider}" and provider-choice remedies as interactive
- * elements rather than prose. Keep the two in step by hand; no test pins them.
- *
- * Recovery copy offers provider choice and never sells: credits are one
- * provider among peers (docs/ux-writing/labels.md#ai-credits-purchases).
- * Nothing matches this sentence by text — the abort is recognized by
- * {@link NO_BILLING_SOURCE_ERROR_CODE} — so transcripts persisted with the
- * earlier wording ("…or buy AI Credits to start chatting.") still render and
- * classify the same way.
- *
- * @param providerLabel User-facing provider name, e.g. `'Claude'` / `'Codex'`.
- */
 export function buildNoBillingSourceError(providerLabel: string): string {
   return `You're not connected to ${providerLabel}. This chat needs a provider. Choose one to send your message.`;
 }
 
-/**
- * Build the user-visible message for a turn refused because its provider is
- * confirmed signed out while AI Credits routing is `off` and the chat has no
- * explicit credits choice (CAN-7062). Emitted with
- * {@link NO_BILLING_SOURCE_ERROR_CODE}, like {@link buildNoBillingSourceError}.
- *
- * Missing native auth is not consent to spend credits, so this fires whether or
- * not credits are spendable: credits are one way to pay, chosen in the No
- * billing source banner, never an automatic fallback. The Portal transcript
- * prints this sentence on its own, so it must read as a complete statement.
- *
- * The desktop picker's locked reason reuses this sentence. `NO_PROVIDER_COPY`
- * (`@canopy/ui-shared/components`, which may not import this package) is the
- * banner's title and message after the lead-in; keep them identical by hand.
- *
- * @param providerLabel User-facing provider name, e.g. `'Claude'` / `'Codex'`.
- */
 export function buildSignedOutNoBillingSourceError(
   providerLabel: string,
 ): string {
   return `You're signed out of ${providerLabel}. This chat needs a provider. Choose one to send your message.`;
 }
 
-/**
- * Build the error for a turn aborted because its model runs only on AI
- * Credits and none are spendable. Shared by every provider backstop so chat
- * turn telemetry can recognize the abort, which carries no stable code on
- * every provider.
- *
- * @param brandName Injected brand display name; never hard-code a product name.
- */
 export function buildAiCreditsRequiredError(brandName: string): string {
   return `This model is only available with ${brandName} credits. Make sure you have available credits or an active plan with spendable balance to use it.`;
 }
 
-/** Payload shape for the aborted-turn error carrying {@link NO_BILLING_SOURCE_ERROR_CODE}. */
 export interface NoBillingSourceErrorEventData {
   type: 'error';
   error_code: typeof NO_BILLING_SOURCE_ERROR_CODE;
   error: string;
 }
 
-/**
- * Narrow an emitted session-event payload to the no-billing-source abort.
- *
- * The renderer uses this to drop its cached AI Credits reads, so the banner and
- * the model picker re-gate immediately instead of waiting out a 60s TTL that
- * main's 30s routing context has already moved past — otherwise the abort can
- * land while the banner is still hidden and the send looks like nothing at all.
- */
 export function isNoBillingSourceErrorEventData(
   value: unknown,
 ): value is NoBillingSourceErrorEventData {
@@ -12991,7 +8296,19 @@ export function isNoBillingSourceErrorEventData(
   );
 }
 
-/** Stable code carried by chat errors when Ollama setup cannot reach a server. */
+export const REFUSED_BEFORE_START_FIELD = 'refused_before_start' as const;
+
+export function isRefusedBeforeStartEventData(value: unknown): boolean {
+  return (
+    typeof value === 'object' &&
+    value !== null &&
+    'type' in value &&
+    value.type === 'error' &&
+    REFUSED_BEFORE_START_FIELD in value &&
+    value[REFUSED_BEFORE_START_FIELD] === true
+  );
+}
+
 export const OLLAMA_SERVER_UNAVAILABLE_ERROR_CODE =
   'ollama_server_unavailable' as const;
 export const OLLAMA_SERVER_UNAVAILABLE_ERROR_NAME =
@@ -13000,18 +8317,6 @@ export const OLLAMA_SERVER_UNAVAILABLE_ERROR_NAME =
 export type OllamaServerUnavailableErrorCode =
   typeof OLLAMA_SERVER_UNAVAILABLE_ERROR_CODE;
 
-/**
- * Recognize the "Ollama isn't reachable" failure without importing the
- * Electron-main `OllamaServerUnavailableError` class.
- *
- * Callers that rewrite an Ollama failure into user-facing guidance must gate
- * that rewrite **positively** on this. Every other Ollama precheck failure —
- * unsupported platform, a non-Ollama model, a model that is not installed or
- * lacks the required capabilities, a server too old for the Responses API — is
- * raised by a server that is either already running or irrelevant, so telling
- * the user to start Ollama there names an action that cannot fix it and buries
- * the one that can.
- */
 export function isOllamaServerUnavailableError(error: unknown): boolean {
   if (typeof error !== 'object' || error === null) return false;
   if ('code' in error && error.code === OLLAMA_SERVER_UNAVAILABLE_ERROR_CODE) {
@@ -13021,7 +8326,6 @@ export function isOllamaServerUnavailableError(error: unknown): boolean {
 }
 
 export const MINIMUM_OLLAMA_SERVER_VERSION = '0.14.0';
-/** Ollama added its non-stateful OpenAI Responses endpoint in v0.13.3. */
 export const MINIMUM_OLLAMA_RESPONSES_VERSION = '0.13.3';
 
 export function isOllamaVersionAtLeast(
@@ -13047,86 +8351,43 @@ export function isOllamaResponsesVersionCompatible(version: string): boolean {
   return isOllamaVersionAtLeast(version, MINIMUM_OLLAMA_RESPONSES_VERSION);
 }
 
-/**
- * Canonical Ollama installation status embedded in {@link OllamaState}. The
- * renderer consumes installation state exclusively through this shape; it never
- * reads preferences directly. Backend detection/install flows produce it.
- */
 export interface OllamaInstallationStatus {
-  /** Host platform the status was computed on. */
   platform: NodeJS.Platform;
-  /** True when a validated Ollama executable is available for `managed` mode. */
   ready: boolean;
-  /** Absolute path to the resolved executable, or `null` when unknown. */
   path: string | null;
-  /** Reported Ollama version string, or `null` when unknown/unvalidated. */
   version: string | null;
-  /** How {@link path} was resolved. */
   source: OllamaInstallationSource;
-  /** ISO-8601 timestamp of when this status was computed. */
   checkedAt: string;
-  /** True when an automated install is supported on this platform/build. */
   automaticInstallSupported: boolean;
-  /** Human-readable error detail when detection/validation/install failed. */
   error?: string;
 }
 
-/**
- * Transient install-progress event streamed on the `ollama:install-progress`
- * broadcast channel while an install runs. Terminal `success`/`failure` phases
- * may carry the resolved {@link path}/{@link version} or an {@link error}.
- */
 export interface OllamaInstallProgress {
-  /** Current lifecycle phase of the install. */
   phase: OllamaInstallProgressPhase;
-  /** Short human-readable status message for the current phase. */
   message: string;
-  /** Bytes downloaded so far, when a download is in flight. */
   downloadedBytes?: number;
-  /** Total bytes to download, when known. */
   totalBytes?: number;
-  /** Resolved Ollama executable path once the install succeeds. */
   path?: string;
-  /** Resolved Ollama version string once the install succeeds. */
   version?: string;
-  /** Failure detail when {@link phase} is `failure`. */
   error?: string;
 }
 
 export interface OllamaConnectionTestOptions {
-  /** Recovery checks must not record provider setup attempts or connections. */
   background?: boolean;
-  /** For background probes, also read the server's current installed models. */
   includeInstalledModels?: boolean;
 }
 
-/**
- * Result of a read-only connection probe against `127.0.0.1:<port>`. Never
- * mutates state and never triggers an `onOllamaStatus` broadcast.
- */
 export interface OllamaConnectionTestResult {
-  /** True when the probe reached a responding Ollama server. */
   ok: boolean;
-  /** Connections are localhost-only; the host is always the loopback address. */
   host: '127.0.0.1';
-  /** Port the probe targeted. */
   port: number;
-  /** ISO-8601 timestamp of when the probe ran. */
   checkedAt: string;
-  /** Round-trip latency of the probe in milliseconds. */
   latencyMs: number;
-  /** Reported server version string when the probe succeeded. */
   version?: string;
-  /** Catalog IDs from a successful live inventory read; absent if not checked or unknown. */
   installedModelIds?: string[];
-  /** Failure detail when {@link ok} is false. */
   error?: string;
 }
 
-/**
- * Renderer → main configuration update carried by the `ollama:set-configuration`
- * channel. Replaces the legacy single-port `setOllamaPort` request.
- */
 export interface OllamaConfigurationUpdate {
   mode: OllamaConnectionMode;
   port: number;
@@ -13136,11 +8397,8 @@ export interface OllamaState {
   port: number;
   status: OllamaServerStatus;
   models: OllamaModelEntry[];
-  /** Persisted connection mode surfaced to the renderer via `OllamaState`. */
   mode: OllamaConnectionMode;
-  /** Embedded installation status; the sole renderer source of install state. */
   installation: OllamaInstallationStatus;
-  /** Version reported by the reachable server, when known. */
   serverVersion?: string;
   refreshedAt?: string;
   error?: string;
@@ -13166,17 +8424,6 @@ export type OllamaDeleteResult =
       blockedByPreferences: string[];
     };
 
-/**
- * Download state of the AI Gateway model catalog in this desktop process.
- *
- * - `ready`: a catalog (cached or fetched) has been applied at least once.
- *   Later refresh failures never leave this state; the applied catalog stays
- *   usable.
- * - `loading`: no catalog applied yet and a fetch is in flight or about to
- *   start.
- * - `failed`: no catalog applied yet and the last fetch attempt failed.
- *   Automatic retries may still be scheduled.
- */
 export type AiGatewayCatalogStatus = 'loading' | 'ready' | 'failed';
 
 export const AI_GATEWAY_CATALOG_STATUSES: readonly AiGatewayCatalogStatus[] = [
@@ -13187,52 +8434,22 @@ export const AI_GATEWAY_CATALOG_STATUSES: readonly AiGatewayCatalogStatus[] = [
 
 export interface ModelRegistrySnapshot {
   antigravity?: AntigravityModelEntry[];
-  /** What the native session reported, independent of model discovery. */
   antigravitySignIn?: 'connected' | 'required' | 'unknown';
-  /** Whether the latest model discovery completed, even if its catalog was empty. */
   antigravityDiscovery?: 'ready' | 'inconclusive';
-  /** Present only on the late rejection delivered to the originating Connect action. */
   antigravityConnectId?: string;
-  /** Account catalogs are omitted before discovery; [] publishes an empty/revoked catalog. */
   cursor?: CursorModelEntry[];
   copilot?: CopilotModelEntry[];
   opencode?: OpenCodeModelEntry[];
   claude: ClaudeModelEntry[];
   codex: CodexModelEntry[];
   ollama: OllamaModelEntry[];
-  /**
-   * Custom Agent model overlay. Optional for backward compatibility: a missing
-   * `agents` field is treated as `[]` by consumers (older payloads stay valid).
-   */
   agents?: AgentModelRegistryEntry[];
   aliases: Record<string, string>;
-  /** API-only gateway rows. Missing means an older preload snapshot. */
   aiGatewayModels?: AiGatewayModelEntry[];
-  /** Route metadata for managed and API-only gateway rows. */
   gatewayRoutes?: GatewayRouteEntry[];
-  /** Complete authoritative model-to-harness assignments. */
   harnessAssignments?: ModelHarnessAssignmentSnapshot;
-  /**
-   * AI Gateway catalog download state. Missing means an older snapshot or a
-   * process with no catalog service (for example, no cloud configured), where
-   * no fetch is ever attempted; consumers must not treat it as a failure.
-   */
   aiGatewayCatalogStatus?: AiGatewayCatalogStatus;
 }
-
-// ---------------------------------------------------------------------------
-// Resource monitor snapshot transport
-//
-// These types are shared between the main-process resource monitor service
-// and the renderer resource monitor store. They are sent over
-// `IPC_CHANNELS.resourceMonitorGetSnapshot` (renderer→main `invoke`) and
-// pushed on `IPC_CHANNELS.resourceMonitorSnapshot` after every successful
-// sample. CPU percentages are normalized to total logical CPU capacity, so
-// 100 means the measured process/group is using all available CPU on the
-// machine. Snapshot payloads must stay lean — no full command lines, no
-// project/worktree/chat IDs at the top level — because they are emitted at
-// the monitor's sampling cadence (default 2 s).
-// ---------------------------------------------------------------------------
 
 export type ResourcePressureLevel = 'ok' | 'warning' | 'critical' | 'unknown';
 
@@ -13294,10 +8511,6 @@ export interface ResourceMonitorSnapshot {
       activeTurns: number;
     };
   };
-  /**
-   * Optional one-shot sampling failure. Renderer code reading this field must
-   * tolerate it being present alongside otherwise-valid snapshot data.
-   */
   error?: string;
 }
 
@@ -13307,41 +8520,10 @@ export interface WakeLockState {
   holderCount: number;
 }
 
-// ---------------------------------------------------------------------------
-// Automations (triggered activities) — shared contracts
-// ---------------------------------------------------------------------------
-//
-// Automations are user-authored triggered activities — currently a scheduled
-// cron trigger or a one-time trigger paired with an action (App Advisor prompt,
-// standalone chat prompt, worktree chat prompt, or a worktree pipeline run).
-// These types are the transport contract between the renderer's automations
-// store/UI and the main-process automations service. The shapes below MUST
-// stay dependency-free and serializable so they can round-trip through
-// Electron IPC and the `automations.json` persistence file.
-// ---------------------------------------------------------------------------
-
-/**
- * Discriminator for an {@link AutomationTrigger}.
- * - `cron`: fires repeatedly on a five-field cron expression interpreted in
- *   the host's local timezone. This is displayed as the Scheduled trigger.
- * - `one_time`: fires once at the given local-time `runAt` ISO timestamp.
- */
 export type AutomationTriggerKind = 'cron' | 'one_time';
 
-/**
- * Lifecycle status the renderer surfaces for a {@link ScheduledActivity}.
- * `running` is transient — the main-process scheduler stamps this while a
- * run is in flight so the UI can disable controls; persisted rows otherwise
- * carry `enabled` or `disabled`.
- */
 export type AutomationActivityStatus = 'enabled' | 'disabled' | 'running';
 
-/**
- * Terminal status reported by the main-process scheduler for a single
- * {@link ScheduledActivityRun}. `skipped` covers runs the scheduler dropped
- * intentionally (e.g. duplicate `${activity.id}:${scheduledFor}` keys after a
- * DST fall-back overlap, or activities the scheduler refused to dispatch).
- */
 export type { AutomationRunStatus } from '@canopy/protocol/agent-artifacts';
 import type { AutomationRunStatus } from '@canopy/protocol/agent-artifacts';
 
@@ -13355,39 +8537,18 @@ export interface AutomationRunTarget {
   repoId?: string;
 }
 
-/** Structured reason for an intentional automation skip. */
 export type { AutomationSkipReason } from '@canopy/protocol/agent-artifacts';
 import type { AutomationSkipReason } from '@canopy/protocol/agent-artifacts';
 
-/** Known cause of a failed automation run (CAN-9578). */
 export type { AutomationFailureReason } from '@canopy/protocol/agent-artifacts';
 import type { AutomationFailureReason } from '@canopy/protocol/agent-artifacts';
 
-/** Scope used when comparing If Command idempotency keys. */
-export type AutomationIfCommandIdempotencyScope = 'global' | 'self';
+export type {
+  AutomationIfCommandIdempotencyScope,
+  ParsedAutomationIfCommandOutput,
+} from '@canopy/protocol/automations';
+import type { AutomationIfCommandIdempotencyScope } from '@canopy/protocol/automations';
 
-/** Parsed output and control markers from an automation If Command. */
-export interface ParsedAutomationIfCommandOutput {
-  output: string;
-  idempotencyKey?: string;
-  idempotencyScope: AutomationIfCommandIdempotencyScope;
-}
-
-/**
- * Discriminated union describing when an automation fires.
- *
- * Transport semantics:
- * - `timezone` is currently fixed to `'local'`. Both renderer and main MUST
- *   interpret times in the host's current local timezone with the DST
- *   behavior documented on `getNextAutomationTriggerRun`. The literal field is
- *   preserved so future variants (e.g. `'utc'`) can be added without
- *   breaking persisted rows.
- * - `cron.expression` must be a five-field expression accepted by
- *   `parseFiveFieldCron`. Named tokens (`@daily`, `@hourly`, …) are NOT
- *   accepted at this layer.
- * - `one_time.runAt` is an ISO 8601 timestamp; renderer and main both
- *   interpret it as local wall-clock time.
- */
 export type AutomationTrigger =
   | {
       kind: 'cron';
@@ -13400,220 +8561,66 @@ export type AutomationTrigger =
       timezone: 'local';
     };
 
-/**
- * Closed union of action payloads an automation can dispatch when it fires.
- *
- * Notes per variant:
- *  - `app_advisor_prompt`: posts `prompt` into the App Advisor as a new
- *    chat. `prompt` must be non-empty after trimming. `workEntryId`, when
- *    present, opens that new chat inside the existing App Advisor Work Entry
- *    instead of creating a Work Entry for it; the run fails when the entry no
- *    longer exists.
- *  - `standalone_prompt`: creates a fresh chat in the standalone chat
- *    project identified by `chatProjectId` and sends `prompt` from that
- *    chat. `chatProjectId` must be a known standalone chat project id.
- *    `workEntryId`, when present, opens the new chat inside that existing
- *    Work Entry of the cowork project instead of creating a Work Entry for it;
- *    the run fails when the entry no longer exists.
- *    `approvalMode`, when present, pins the created chat's tool-approval
- *    mode (Home composer carry-forward); otherwise the standard resolution
- *    chain applies.
- *  - `worktree_prompt`: opens (or reuses) a worktree chat tab on the
- *    workspace identified by `workspaceId` and sends `prompt`.
- *    `baseWorktreeId`, when present, requests that a fresh worktree be
- *    branched off the supplied existing worktree. `baseBranch`, when present,
- *    requests that the fresh worktree's new branch start from the supplied
- *    local or remote branch. `existingBranch`, when present, requests that the
- *    new worktree check out that existing branch instead of creating one
- *    (rejecting branches already checked out elsewhere). `existingWorktreeId`,
- *    when present, opens the new chat on an already-existing worktree with no
- *    provisioning. All four source/target fields are mutually exclusive.
- *    `purpose` is optional UX metadata that does not affect execution
- *    (`scheduled_task` tags a Home-composer deferred-provisioning send).
- *    `workspaceName` is an informational display label only — execution
- *    always targets `workspaceId`. This action carries no attachment
- *    fields: scheduled sends that provision a new worktree/branch do not
- *    support attachments. `approvalMode`, when present, pins the created
- *    chat's tool-approval mode (Home composer carry-forward); otherwise the
- *    standard resolution chain applies.
- *  - `worktree_session_prompt`: sends `prompt` into an **existing** persisted
- *    chat session identified by `workspaceId`/`worktreeId`/`chatId` (Code,
- *    Cowork, or App Advisor). It never creates a new chat. The legacy
- *    discriminator name is retained for persistence compatibility. The action
- *    carries the full user-authored chat-input
- *    payload (`prompt` plus optional `fileReferences` / `attachmentPaths` /
- *    `attachmentPromptContexts` / `inputMode`) and optional composer settings.
- *    Session/runtime fields such as `sdkSessionId` are resolved from the live
- *    target tab at execution time. `purpose` is optional UX/idempotency metadata that does not
- *    affect execution, and the `workspaceName` / `worktreeName` / `chatTitle`
- *    display fields are informational only.
- *  - `worktree_pipeline`: dispatches the pipeline identified by
- *    `pipelineId`. `target` chooses the destination: `global` runs with no
- *    project in the automation owner's scratch directory (`workspaceId`, if
- *    present, is inert); `new_worktree` provisions a fresh worktree on a code
- *    project; `task` runs in an existing worktree or Work Entry; `project`
- *    runs directory-scoped in the project folder. With `target` absent, code
- *    workspaces get a fresh worktree (optionally from `baseWorktreeId`) and a
- *    cowork workspace runs directory-scoped at its root — no worktree is
- *    created, and `baseWorktreeId` / `repoId` must be omitted. `inputs` is a
- *    plain string→string record so it can serialize over IPC; both
- *    validator and consumer must reject non-string values.
- *
- * Display fields (`pipelineName`, etc.) are optional and informational —
- * canonical lookups still flow through `workspaceId` / `pipelineId`.
- */
 export type AutomationAction =
   | {
       type: 'app_advisor_prompt';
-      /**
-       * The Bot that runs the prompt (BOTS-15). Absent means the default Bot
-       * (`app_advisor`), so every record saved before Bots reads unchanged.
-       * A converting alias: conversion carries it as the workflow's `bot_id`
-       * input. A custom Bot runs only through that workflow; its native run
-       * is refused rather than posting to the default Bot.
-       */
       botId?: BotId;
-      /**
-       * Existing App Advisor Work Entry to open the new chat in. Absent
-       * creates a new Work Entry for every run.
-       */
       workEntryId?: string;
-      /**
-       * Sidebar group (by name) that each run's new App Advisor Work Entry
-       * joins; created with a random, preferably unused color when no group
-       * has this name. Ignored when `workEntryId` targets an existing entry.
-       */
       sidebarGroupName?: string;
       prompt: string;
       promptReferences?: ConfiguredPromptReference[];
       planMode?: boolean;
       model?: ChatModel;
       modelConfig?: AgentModelConfig;
-      /** @deprecated Use modelConfig.thinkingLevel. */
       thinking?: ThinkingLevel;
-      /** Full local plugin selections used by runtime picker surfaces. */
       pluginSelections?: ChatTabPluginSelections;
-      /**
-       * The writes a run may make on its project's shared connections
-       * (CAN-6252), tool names by connection id; reads are always allowed and
-       * absent allows no writes.
-       */
       sharedConnectionWrites?: Record<string, string[]>;
-      /** @deprecated Portable recommendation refs retained for compatibility. */
       plugins?: ShareablePluginRef[];
-      /**
-       * Tool-approval mode pinned for the created App Advisor chat. Absent
-       * falls back to the standard App Advisor resolution chain.
-       */
       approvalMode?: ApprovalMode;
     }
   | {
       type: 'standalone_prompt';
       chatProjectId: string;
-      /**
-       * Existing Work Entry of the cowork project to open the new chat in.
-       * Absent creates a new Work Entry for every run.
-       */
       workEntryId?: string;
-      /**
-       * Sidebar group (by name) that each run's new Work Entry
-       * joins; created with a random, preferably unused color when no group
-       * has this name. Ignored when `workEntryId` targets an existing entry.
-       */
       sidebarGroupName?: string;
       prompt: string;
       promptReferences?: ConfiguredPromptReference[];
       planMode?: boolean;
       model?: ChatModel;
       modelConfig?: AgentModelConfig;
-      /** @deprecated Use modelConfig.thinkingLevel. */
       thinking?: ThinkingLevel;
-      /** Full local plugin selections used by runtime picker surfaces. */
       pluginSelections?: ChatTabPluginSelections;
-      /**
-       * The writes a run may make on its project's shared connections
-       * (CAN-6252), tool names by connection id; reads are always allowed and
-       * absent allows no writes.
-       */
       sharedConnectionWrites?: Record<string, string[]>;
-      /** @deprecated Portable recommendation refs retained for compatibility. */
       plugins?: ShareablePluginRef[];
-      /**
-       * Tool-approval mode pinned for the created chat (Home composer
-       * carry-forward). Absent falls back to the standard resolution chain
-       * (`tabMode -> hookMode -> workspaceDefault -> canopyJsonDefault ->
-       * surface default -> 'ask'`).
-       */
       approvalMode?: ApprovalMode;
     }
   | {
       type: 'worktree_prompt';
       workspaceId: string;
       baseWorktreeId?: string;
-      /** Create a new branch from this local or remote base branch. */
       baseBranch?: string;
-      /**
-       * Check out an existing local or remote branch for the new worktree
-       * instead of creating one. Mutually exclusive with `baseWorktreeId`
-       * and `baseBranch`.
-       */
       existingBranch?: string;
-      /**
-       * Open the new chat on this already-existing worktree instead of
-       * provisioning one. No worktree is created and no setup scripts run;
-       * the run fails when the worktree does not exist in the target
-       * workspace. Mutually exclusive with `baseWorktreeId`, `baseBranch`, and
-       * `existingBranch`.
-       */
       existingWorktreeId?: string;
-      /**
-       * Sidebar group (by name) that each run's new worktree joins; created
-       * with a random, preferably unused color when no group has this name.
-       * Ignored when `existingWorktreeId` targets an existing worktree or
-       * `baseWorktreeId` stacks the new worktree under its base.
-       */
       sidebarGroupName?: string;
       prompt: string;
       promptReferences?: ConfiguredPromptReference[];
       model?: ChatModel;
       modelConfig?: AgentModelConfig;
-      /** @deprecated Use modelConfig.thinkingLevel. */
       thinking?: ThinkingLevel;
-      /** Full local plugin selections used by runtime picker surfaces. */
       pluginSelections?: ChatTabPluginSelections;
-      /**
-       * The writes a run may make on its project's shared connections
-       * (CAN-6252), tool names by connection id; reads are always allowed and
-       * absent allows no writes.
-       */
       sharedConnectionWrites?: Record<string, string[]>;
-      /** @deprecated Portable recommendation refs retained for compatibility. */
       plugins?: ShareablePluginRef[];
       planMode?: boolean;
-      /**
-       * Tool-approval mode pinned for the created chat (Home composer
-       * carry-forward). Absent falls back to the standard resolution chain.
-       */
       approvalMode?: ApprovalMode;
       interfaceMode?: ChatInterfaceMode;
-      /**
-       * Optional metadata for UX purposes. Does not change execution:
-       * `scheduled_task` tags a Home-composer deferred-provisioning
-       * scheduled send.
-       */
       purpose?: 'scheduled_task';
-      /** Informational display label only — execution targets `workspaceId`. */
       workspaceName?: string;
     }
   | {
       type: 'worktree_session_prompt';
-      /** Target workspace id of the existing worktree chat session. */
       workspaceId: string;
-      /** Target worktree id of the existing worktree chat session. */
       worktreeId: string;
-      /** Target chat/tab id of the existing worktree chat session. */
       chatId: string;
-      /** User-authored chat input. Must be non-empty after trimming. */
       prompt: string;
       promptReferences?: ConfiguredPromptReference[];
       model?: ChatModel;
@@ -13621,40 +8628,23 @@ export type AutomationAction =
       planMode?: boolean;
       approvalMode?: ApprovalMode;
       pluginSelections?: ChatTabPluginSelections;
-      /** As the other prompt actions (CAN-6252). */
       sharedConnectionWrites?: Record<string, string[]>;
       plugins?: ShareablePluginRef[];
       fileReferences?: FileReference[];
       attachmentPaths?: string[];
       attachmentPromptContexts?: ChatAttachmentPromptContext[];
       inputMode?: 'typed' | 'voice';
-      /**
-       * Optional metadata for UX/idempotency. Does not change execution:
-       * `usage_limit_resume` tags the auto-generated "Schedule Resume" action
-       * (so the banner can avoid creating a duplicate resume for the same
-       * chat); `scheduled_send` tags a generic composer-scheduled send.
-       */
       purpose?: 'usage_limit_resume' | 'scheduled_send';
       resumeWhen?: 'provider_usage_clear';
       usageResumeInterruption?: UsageLimitResumeInterruption;
-      /**
-       * CAN-10174: set only by main when a Bot's "Resume after usage
-       * limits" setting created this usage check; a write that carries it
-       * is refused.
-       */
       usageResumeArmedBy?: 'bot_setting';
-      /** Informational display label only — execution targets `workspaceId`. */
       workspaceName?: string;
-      /** Informational display label only — execution targets `worktreeId`. */
       worktreeName?: string;
-      /** Informational display label only — execution targets `chatId`. */
       chatTitle?: string;
     }
   | {
       type: 'worktree_pipeline';
-      /** Absent keeps the legacy destination; see {@link AutomationPipelineTarget}. */
       target?: AutomationPipelineTarget;
-      /** Required unless `target.kind` is `global`, where it is inert. */
       workspaceId?: string;
       baseWorktreeId?: string;
       pipelineId: string;
@@ -13669,13 +8659,6 @@ export type AutomationAction =
       repoId?: string;
       inputs?: Record<string, string>;
       pluginCollectionPreferences?: Record<string, unknown>;
-      /**
-       * Persisted per-alias model preferences, keyed by alias id. Values are
-       * `PipelineModelAliasPreference` (typed as `unknown` here to avoid a
-       * circular import with `types/pipeline.ts`; validated/narrowed by the
-       * backend automations layer). May carry `reset` markers so a saved
-       * automation reproduces a reset choice on every run.
-       */
       modelAliasPreferences?: Record<string, unknown>;
       modelConfig?: AgentModelConfig;
     }
@@ -13692,143 +8675,66 @@ export type AutomationAction =
       worktreeName?: string;
     };
 
-/** Where a `worktree_pipeline` automation runs. Absent means today's behavior. */
 export type AutomationPipelineTarget =
   | { kind: 'global' }
   | { kind: 'new_worktree' }
   | { kind: 'task'; taskId: string }
   | { kind: 'project' };
 
-/**
- * Optional structured result captured by the scheduler when an automation
- * finishes. Each field corresponds to the entity the matching
- * {@link AutomationAction} variant produces; consumers must tolerate any
- * subset being populated because variants only emit the fields they own.
- */
+type AutomationMessageDelivery = 'not_sent' | 'unconfirmed' | 'paused';
+
 export interface AutomationRunResult {
   appAdvisorChatId?: string;
   standaloneChatId?: string;
   projectId?: string;
   worktreeId?: string;
   chatId?: string;
-  /**
-   * The dispatched turn's user-message id, when the action sent a chat
-   * message. Lets `automation_run` watcher correlations match the dispatched
-   * turn specifically instead of any turn of the target chat (a run_now can
-   * queue behind an already-active turn).
-   */
   userMessageId?: string;
   pipelineExecutionId?: string;
+  delivery?: AutomationMessageDelivery;
+  attemptedMessageId?: string;
 }
 
-/**
- * Canonical persisted record for a triggered activity. Stored by the
- * main-process automations service and broadcast verbatim to the renderer
- * via {@link AutomationsListResponse} and the
- * `automations:changed` broadcast.
- *
- * Transport invariants:
- *  - `version` is pinned to `1` so future migrations can be discriminated
- *    on read.
- *  - `createdAt` / `updatedAt` / `lastRunAt` / `nextRunAt` /
- *    `lastScheduledFor` / `lastResult.completedAt` are ISO 8601 strings.
- *  - `nextRunAt` is the scheduler's prediction for the next fire time and
- *    may lag behind the renderer's local calculation; renderer code MUST
- *    treat the cron helper's output as the source of truth for previews.
- *  - `failureCount` is the count of consecutive failures since the last
- *    successful run. Reset to zero on success.
- */
-/**
- * A local automation's standing grant to republish one shared artifact
- * (CAN-8019, docs/shared-artifacts.md#scheduled-republish-can-8019). Written
- * only by main: a request never carries it, a share never copies it, and a
- * duplicate or install never inherits it, since a grant is bound to one
- * automation id. It holds ids and a title, never content; the grant id is not
- * a bearer secret (only its granter can use it).
- */
 export interface AutomationArtifactRepublishBinding {
   version: 1;
-  /** The cloud account that holds the grant (D8). */
   accountId: string;
   artifactId: string;
   grantId: string;
-  /** For the editor only; main refreshes it at grant creation and on each run. */
   artifactTitle: string;
-  /** Set when the server last refused this grant; the editor shows it. */
   refusedAt?: string;
-  /** An interrupted grant replacement requires a fresh artifact selection. */
   reselectionRequired?: true;
-  /**
-   * CAN-8220: for a workflow automation, the `nativeGrantContentHash` digest
-   * of the workflow's stored content when the person bound it. A run holds
-   * the grant only for this content or the content the person last saved.
-   */
   workflowContentHash?: string;
 }
 
-/**
- * The editor's request for {@link ScheduledActivity.artifactRepublish}: the
- * chosen artifact only. `null` turns it off; omitted preserves it. Accepted
- * only from a person's editor (A11): agents, Orchestrator tools, the CLI,
- * Remote Control and installs are refused.
- */
 export interface AutomationArtifactRepublishRequest {
   artifactId: string;
 }
 
-/**
- * Why a save's grant call failed (CAN-8019): a protocol error kind and an
- * optional `core.sharedArtifact.*` code. The automation itself was saved.
- */
 export interface AutomationArtifactRepublishFailure {
   kind: string;
   code?: string;
 }
 
+export interface SchedulePersonAuthor {
+  recordedAt: string;
+  starterRecorded: true;
+  saved: string;
+  workflow?: string;
+}
+
 export interface ScheduledActivity {
-  /**
-   * CAN-8019: the standing republish grant, written only by main. Absent
-   * means the automation updates no artifact.
-   */
   artifactRepublish?: AutomationArtifactRepublishBinding;
-  /** Declared restrictions; effective contexts are resolved for each write/run. */
   targetRequirement?: SharedAutomationTargetRequirement;
-  /** Explicit local clearing takes precedence over a legacy remote declaration. */
   targetRequirementCleared?: true;
-  /**
-   * BOTS-27 (D6): why main turned this schedule off, shown with it: the Bot
-   * it belongs to was deleted. Written only by main; removed when the
-   * schedule is turned on again or the Bot is restored.
-   */
   disabledReason?: string;
-  /** Context captured by the host when enabled; never navigation at trigger time. */
   executionContext?: string;
-  /**
-   * Where the schedule fires (CAN-6183, decision P3): an
-   * `AutomationExecutionLocation`. Absent or `local` fires on this desktop.
-   * `cloud` marks a stub: the schedule is stored and fired server-side, as
-   * `cloudSchedule` names it, and this desktop never fires it. A location
-   * this desktop doesn't know is kept as written and never fired, so the
-   * field is a string here.
-   */
   executionLocation?: string;
-  /** The server record a `cloud` stub stands for. */
   cloudSchedule?: AutomationCloudScheduleStub;
-  /**
-   * Renderer projection only, never stored (CAN-6183): the server record of
-   * a `cloud` stub as main last read it. Its values are shown in place of
-   * the stub's, so desktop and web show one schedule; absent while main has
-   * not read it.
-   */
   cloudRecord?: PipelineSchedule;
   version: 1;
   id: string;
   name: string;
   enabled: boolean;
-  /**
-   * Trigger configuration. The field name remains `schedule` for persisted
-   * compatibility; new code should treat it as the automation trigger.
-   */
   schedule: AutomationTrigger;
   action: AutomationAction;
   createdAt: string;
@@ -13841,180 +8747,81 @@ export interface ScheduledActivity {
     completedAt: string;
     message?: string;
     result?: AutomationRunResult;
+    unconfirmedSend?: Pick<
+      AutomationRunResult,
+      'delivery' | 'attemptedMessageId'
+    >;
   };
-  /**
-   * CAN-9815: this Bot or Orchestrator routine is due at `scheduledFor` but
-   * waits for `provider`'s usage limit to clear. It counts only while the
-   * routine is enabled and `scheduledFor` is still its `nextRunAt`; the
-   * scheduler drops it when that occurrence runs.
-   */
   usageLimitWait?: {
     provider: 'claude' | 'codex';
     scheduledFor: string;
     since: string;
   };
-  /**
-   * CAN-8505: the id of the interrupted run after which startup turned this
-   * usage check back on. Set once; a check that has it is never re-armed by a
-   * restart again.
-   */
+  memoryHold?: {
+    scheduledFor: string;
+    since: string;
+  };
+  workflowLimitWait?: {
+    scheduledFor: string;
+    since: string;
+  };
+  creditsHold?: {
+    since: string;
+    owner: 'personal' | 'organization';
+    organizationId?: string;
+    scheduleKey: string;
+    workflowRevision?: string;
+    runStartedAt?: string;
+    signInProvider?: 'claude' | 'codex' | 'either';
+  };
+  creditsHoldResetAt?: string;
   usageResumeRestartRearmedRunId?: string;
-  /**
-   * Set when a pinned shared pipeline changed remotely. The scheduler keeps
-   * the activity enabled but blocks dispatch until the user reviews and
-   * approves the current install pin.
-   */
   sharedPipelineReview?: {
     detectedAt: string;
     remoteId: string;
     pipelineName?: string;
   };
   failureCount: number;
-  /**
-   * Optional shell command evaluated before the action runs. Exit 0 runs the
-   * action; any non-zero exit skips it (run status `skipped`); a spawn error
-   * or timeout is a failure. The command's trimmed stdout is exposed to
-   * prompt-bearing action types as `{{CANOPY_AUTOMATION_IF_CMD_OUTPUT}}`.
-   */
+  failureStreakStartedAt?: string;
   ifCommand?: string;
-  /**
-   * Author-side share metadata: set when this local automation has been
-   * shared to Canopy Cloud (CAN-1581), cleared on unshare. Mirrors the
-   * shared-Agent remote-metadata pattern.
-   */
   remote?: AutomationRemoteMetadata;
-  /**
-   * Recipient-side provenance: set when this local automation was installed
-   * from a team/org or public share. Installed copies are independent; this
-   * metadata powers the update-available badge, analytics dedupe, and the
-   * origin used to authorize the copy.
-   */
   installedFrom?: AutomationInstalledFromMetadata;
-  /**
-   * CAN-9833: the shared Bot Add that wrote this routine, and the shared
-   * routine it came from. Set by main in the routine's one write and never
-   * changed; a retried Add finds its routine by this key alone.
-   */
   sharedBotImport?: { importKey: string; sharedRoutineId: string };
-  /**
-   * CAN-9833: a routine a shared Bot's Add wrote, held for review. Any value
-   * holds it: it stays off and what it is (a chat routine, or a schedule of
-   * the same workflow), nothing runs it, and only the person's own turn-on
-   * in the app clears it. CAN-9550: an Update also holds the person's own
-   * schedules of a workflow it rewrites. CAN-10492: `bot-template`, a
-   * routine a built-in template brought at Create, held the same way. Set by
-   * main only.
-   */
+  sharedBotImportUnread?: true;
   reviewHold?: 'shared-bot' | 'bot-template';
-  /**
-   * Workspace context in scope when a public share was installed, captured by
-   * the host (never accepted from a caller). A public install belongs to this
-   * context; absent means Personal.
-   */
   publicInstallContext?: string;
-  /**
-   * The agent chat that last wrote this automation, recorded by main from a
-   * trusted caller and never accepted from a request body. Never shared.
-   */
   agentAuthor?: PipelineAgentAuthor;
-  /** Main-only attribution for changes to this schedule. */
+  personAuthor?: SchedulePersonAuthor;
+  personSave?: SchedulePersonAuthor;
   workflowProvenance?: WorkflowProvenanceLog;
-  /**
-   * Main-only sender facts for a `projects.schedule_message` activity. Set
-   * only by that trusted action; generic create/update and IPC never accept
-   * it, and edits keep it. Top-level so older binaries keep it on edit.
-   */
+  createdByAccountId?: string;
+  createdByDeviceId?: string;
   agentScheduledSend?: AgentScheduledSend;
-  /**
-   * Renderer projection only, never stored (CAN-4551): the pipeline this
-   * automation owns, as main validated its marker. While `chatEditable`,
-   * `action` is the chat action the pipeline stands for, and a save of it
-   * regenerates the pipeline; otherwise the pipeline was edited by hand.
-   * `storedAction` is the action main stores and runs. Sharing uses it unless
-   * the validated chat projection carries an Agent or an installed package.
-   */
   ownedPipeline?: {
     pipelineId: string;
     chatEditable: boolean;
     storedAction: AutomationAction;
-    /**
-     * CAN-5782: the chat action the pipeline stands for, kept when
-     * `chatEditable` is false because other schedules share the pipeline.
-     * Chat surfaces read it to find the chat this schedule sends to.
-     */
     chatAction?: AutomationAction;
-    /** CAN-5782: an agent wrote the pipeline and main granted its runs. */
     agentGranted?: boolean;
   };
-  /**
-   * Renderer projection only, never stored (CAN-5782): this record is a
-   * schedule of a workflow page. `owner` is the record that holds the owner
-   * marker. `agentOrigin` means its runs act for an agent, as a run of it
-   * would now (CAN-8149): false once a person's later save of the pipeline
-   * took them over. `agentOriginScope` says what the agent wrote:
-   * `'workflow'` when an agent wrote the pipeline last, `'schedule'` when
-   * only the record's agent author holds the runs. A host older than
-   * CAN-8149 omits it; read it through `workflowScheduleAgentNotice`.
-   */
   workflowSchedule?: {
     pipelineId: string;
     owner: boolean;
     agentOrigin: boolean;
     agentOriginScope?: 'workflow' | 'schedule';
-    /**
-     * CAN-8150: why a fire of it on this computer would be skipped, by the
-     * rule fires apply (`scheduleTriggerStop`): its workflow lacks the
-     * Manual trigger its agent author needs, or has neither trigger.
-     * Absent while it can run. Read it through `workflowScheduleStop`.
-     */
     triggerStop?: 'manual_missing' | 'no_trigger';
   };
-  /**
-   * Renderer projection only, never stored (CAN-7409): who added a schedule
-   * that runs no local user workflow (no `workflowSchedule`), for its "Added
-   * by" line. Main reads it from the record's own history on the windows'
-   * list; absent when the app itself added it or no maker is known. A
-   * workflow's schedules read their Workflow page's History instead.
-   */
   addedBy?: ScheduledActivityAddedBy;
-  /**
-   * Renderer projection only, never stored (CAN-10162 R5): what the Bot mode
-   * gate will meet when this schedule runs, for the preflight on its
-   * Trigger tab row and its Bot's Schedules tab. Main reads it on the
-   * windows' list; absent when no Bot limits the schedule's runs.
-   */
   botModeRun?: BotModeRunFacts;
-  /**
-   * Local pipelines this automation's prompt uses, chosen by the author and
-   * carried into the capability package when the automation is shared.
-   * Additive: older binaries ignore it.
-   */
   dependencies?: AutomationDependencies;
-  /**
-   * Main-written (CAN-9022): the chat tab beside the Orchestrator's Primary
-   * this automation's runs post to while the Bots experiment is on and it has
-   * no chosen task. Reused while the tab is still open; a closed or archived
-   * tab is replaced on the next run. Never reused when another automation's
-   * record names the same tab.
-   */
   primaryTabChatId?: string;
 }
 
-/**
- * Who added a schedule, as its "Added by" line names them (CAN-7409): the
- * person, a Bot, or an agent and the project its chat is in. The Workflow
- * Assistant and a web MCP client read as an agent. Nothing else of the
- * record's history reaches the window.
- */
 export type ScheduledActivityAddedBy =
   | { kind: 'person' }
   | { kind: 'bot'; botId: string }
   | { kind: 'agent'; projectId?: string };
 
-/**
- * A local pipeline an automation depends on. For `project`, `pipelineId` is
- * the project pipeline's path-derived identity the pipeline store uses.
- */
 export interface AutomationPipelineDependency {
   pipelineId: string;
   source: 'user' | 'project';
@@ -14024,59 +8831,29 @@ export interface AutomationDependencies {
   pipelines: AutomationPipelineDependency[];
 }
 
-/**
- * Recipient-side record of one packaged prompt dependency pipeline: the local
- * pipeline materialized for the share's `key` and the hash of the bytes last
- * written to it.
- */
 export interface AutomationInstalledPipelineDependency {
   key: string;
   localPipelineId: string;
   pipelineContentHash: string;
 }
 
-/**
- * Sender facts captured when an agent scheduled a message. Each run rebinds
- * them to that run's input ID and revalidates the owner rule before delivery.
- */
 export interface AgentScheduledSend {
   version: 1;
   agentSent: ChatAgentSentInfo;
   provenance: AgentSenderProvenance;
+  botModeOriginsChecked?: true;
 }
 
-/**
- * The server record a cloud schedule stub stands for (CAN-6183). The stub is
- * stored with `enabled: false`, so a desktop that predates
- * `executionLocation` never fires it; the server record holds on/off.
- */
 export interface AutomationCloudScheduleStub {
-  /** The server's `scheduleId`; absent while the move has not finished. */
   scheduleId?: string;
-  /** The cloud account that owns it; another account's stub is never acted on. */
   accountId: string;
   movedAt: string;
-  /** Whether the local record was on, restored if the move doesn't finish. */
   localEnabled: boolean;
-  /**
-   * The idempotency key of a move back that has not finished, kept so a
-   * retry replays the server's answer instead of finding the record gone.
-   */
   moveBackKey?: string;
-  /**
-   * The destination the record had here, when the move re-pointed it at a
-   * cloud project or task (CAN-6917): a move back restores it, since a
-   * cloud project's id names nothing on this computer.
-   */
   localDestination?: AutomationCloudScheduleLocalDestination;
-  /**
-   * Set while the server record exists but is held off until the move
-   * finishes its model check (CAN-6917); moving again resumes it.
-   */
   enabling?: true;
 }
 
-/** A `worktree_pipeline` action's destination fields, as stored here. */
 export interface AutomationCloudScheduleLocalDestination {
   target?: Extract<AutomationAction, { type: 'worktree_pipeline' }>['target'];
   workspaceId?: string;
@@ -14084,44 +8861,26 @@ export interface AutomationCloudScheduleLocalDestination {
   repoId?: string;
 }
 
-/** Where a schedule may run: this computer, or the cloud (CAN-6917). */
 export type AutomationScheduleLocation = 'local' | 'cloud';
 
-/** A cloud place a schedule's destination may be re-pointed at. */
 export interface AutomationCloudDestinationCandidate {
   destination: PipelineScheduleDestination;
-  /** The cloud project's name, and the task's when it names one. */
   label: string;
 }
 
-/** Moves a workflow schedule to the cloud or back (the Run in control). */
 export interface AutomationScheduleMoveRequest {
   id: string;
   to: AutomationScheduleLocation;
-  /** The cloud project or task the person picked, when the move asked. */
   destination?: PipelineScheduleDestination;
-  /**
-   * Replacements for model steps the cloud can't run, when the move asked,
-   * with the preflight they were chosen for: a workflow or model policy
-   * that changed since asks again.
-   */
   models?: AutomationScheduleMoveModels;
 }
 
-/** Confirmed cloud models, bound to the preflight the person reviewed. */
 export interface AutomationScheduleMoveModels {
   definitionHash: string;
   policyFingerprint: string;
   choices: CloudModelChoice[];
 }
 
-/**
- * A move's answer. Besides success and a refusal, a move to the cloud may
- * ask the person to pick a cloud destination (nothing moved yet), or
- * replacements for model steps the cloud can't run (the schedule is paused
- * here and held off in the cloud meanwhile; moving back undoes it). Either
- * way the move is sent again with the choice.
- */
 export type AutomationScheduleMoveResponse =
   | AutomationMutationResponse
   | {
@@ -14137,68 +8896,31 @@ export type AutomationScheduleMoveResponse =
       preflight: CloudModelPreflightResult;
     };
 
-/** Author-side link from a local automation to its Canopy Cloud share. */
 export interface AutomationRemoteMetadata {
-  /** Cloud account that owns this author-side remote link. */
   accountId?: string;
-  /** Server-side shared resource UUID. */
   remoteId: string;
-  /** Server-computed content hash at the last successful share/update. */
   contentHash: string;
-  /**
-   * SHA-256 of `automationShareContentKey` for the local automation at the
-   * start of the content publication corresponding to `contentHash`. An
-   * audience-only update keeps this baseline only for the same share and
-   * content hash. Absent when that publication baseline is unknown.
-   */
   localContentHash?: string;
   shareScope: 'private' | 'team' | 'organization';
   sharedAt: string;
 }
 
-/** Recipient-side provenance for an installed shared automation. */
 export interface AutomationInstalledFromMetadata {
-  /** Server-side shared resource UUID of the source share. */
   remoteId: string;
-  /** Content hash of the source document at install time. */
   contentHash: string;
   installedAt: string;
-  /** Distinguishes anonymous public-share provenance from team/org shares. */
   sourceKind?: 'shared' | 'public' | 'curated';
-  /** Local pipeline materialized from an inline shared definition. */
   bundledPipelineLocalId?: string;
-  /** Hash of the inline pipeline bytes last written to that local pipeline. */
   bundledPipelineContentHash?: string;
-  /**
-   * Packaged prompt dependency pipelines materialized for this install, one
-   * per share key. The `worktree_pipeline` action's own pipeline (key
-   * `action`) stays in `bundledPipelineLocalId` / `bundledPipelineContentHash`.
-   */
   pipelineDependencies?: AutomationInstalledPipelineDependency[];
-  /** Capability package that must be present before this automation can run. */
   capabilityPackage?: PipelinePackageRef;
-  /**
-   * The shared run-condition command the recipient approved, as stored in
-   * `ifCommand`. While the gate still matches it, a later revision that drops
-   * the command clears the gate too.
-   */
   approvedRunCondition?: string;
-  /** Set when the source share was found revoked/unreachable. */
   staleAt?: string;
-  /** Client-side dedupe stamps for the fire-and-forget analytics events. */
   firstEnableReportedAt?: string;
   firstSuccessReportedAt?: string;
 }
 
-/**
- * Per-run record emitted by the trigger scheduler when an activity fires.
- * `manual` marks runs triggered by `automations.runNow` so the UI can
- * distinguish trigger-fired vs. on-demand history rows. `scheduledFor` is the ISO timestamp
- * the run was *supposed* to fire at (used for dedupe across DST fall-back
- * overlaps); `startedAt` is the actual dispatch time.
- */
 export interface ScheduledActivityRun {
-  /** Immutable binding of this run, inherited by watcher follow-ups. */
   executionContext?: string;
   id: string;
   activityId: string;
@@ -14206,29 +8928,20 @@ export interface ScheduledActivityRun {
   scheduledFor: string;
   manual: boolean;
   trigger?: AutomationRunTrigger;
-  /** Absent means `local`; `cloud` runs come from a cloud schedule (CAN-6183). */
   executionLocation?: AutomationExecutionLocation;
   status: AutomationRunStatus;
   startedAt: string;
   completedAt?: string;
   durationMs?: number;
   recovered?: boolean;
-  /**
-   * CAN-8505: on a scheduled usage check's resume run, the check's
-   * `updatedAt` when the run started. Startup re-arms a check whose run a
-   * restart interrupted only while the check still has this version.
-   */
   usageResumeRevision?: string;
-  /** True only while the pre-dispatch If Command can still be aborted. */
   cancellable?: boolean;
   target?: AutomationRunTarget;
   ifCommandOutput?: string;
   ifCommandError?: string;
   omittedCount?: number;
-  /** The omitted count is a lower bound because enumeration hit a safety cap. */
   missedOccurrencesTruncated?: boolean;
   error?: string;
-  /** Set with `error` on a failed run whose cause is known. */
   failureReason?: AutomationFailureReason;
   result?: AutomationRunResult;
   skipReason?: AutomationSkipReason;
@@ -14257,135 +8970,70 @@ export interface AutomationCancelRunRequest {
   runId: string;
 }
 
-/**
- * Response to `automations.list`. Carries the full activity list plus a
- * bounded slice of recent runs so the UI can render history without a
- * second round trip. The main process is the source of truth for the
- * recent-runs window — renderer code must not trim/extend the array on
- * read.
- */
 export interface AutomationsListResponse {
   activities: Array<ScheduledActivity & { target?: WorkflowTarget }>;
   recentRuns: ScheduledActivityRun[];
 }
 
-/**
- * Optional request for `automations.list`. `selected-context` narrows the
- * snapshot to the selected Personal or organization context, the same way
- * the main process scopes App Advisor tool calls (CAN-3448).
- */
 export interface AutomationsListRequest {
   scope?: 'all' | 'selected-context';
   includeWorkflowTargets?: boolean;
 }
 
-/**
- * Request shape for `automations.create`. `enabled` defaults to `true` when
- * omitted — the backend is responsible for normalizing the default before
- * persisting.
- */
 export interface AutomationCreateRequest {
+  composerOwner?: number;
   targetRequirement?: SharedAutomationTargetRequirement;
   name: string;
-  /**
-   * Trigger configuration. The request field remains `schedule` for IPC
-   * compatibility with existing callers.
-   */
   schedule: AutomationTrigger;
   action: AutomationAction;
   enabled?: boolean;
-  /** Optional pre-action gate command. See {@link ScheduledActivity.ifCommand}. */
   ifCommand?: string;
-  /**
-   * Recipient-side provenance stamped when this activity is created by the
-   * shared-Automation install wizard (CAN-1581). Never set for locally
-   * authored activities.
-   */
   installedFrom?: AutomationInstalledFromMetadata;
-  /** Local pipelines the prompt uses. See {@link ScheduledActivity.dependencies}. */
   dependencies?: AutomationDependencies;
-  /** CAN-8019: keep an artifact updated. Editor only; see the type. */
   artifactRepublish?: AutomationArtifactRepublishRequest | null;
-  /**
-   * Owner to bind the automation to (`personal` / `org:<uuid>`). Validated
-   * against the account; absent binds the selected context. Only trusted host
-   * callers may set it. Like a selected context, it follows the destination's
-   * owner when they differ, and turning the automation on rebinds it.
-   */
   executionContext?: string;
 }
 
-/**
- * Request shape for `automations.update`. Any field other than `id` is
- * treated as a patch — omitted fields preserve the persisted value. The
- * backend re-runs schedule/action validation when those fields are present.
- */
-export interface AutomationUpdateRequest {
-  /** Omission preserves the declaration; null clears it through a shared update. */
+export function isOneTimeChatPrompt(request: AutomationCreateRequest): boolean {
+  return (
+    request.schedule.kind === 'one_time' &&
+    (request.action.type === 'standalone_prompt' ||
+      request.action.type === 'worktree_prompt' ||
+      request.action.type === 'worktree_session_prompt')
+  );
+}
+
+export interface AutomationUpdatePatch {
   targetRequirement?: SharedAutomationTargetRequirement | null;
-  id: string;
   name?: string;
-  /** Trigger patch; field name kept for IPC compatibility. */
   schedule?: AutomationTrigger;
   action?: AutomationAction;
   enabled?: boolean;
-  /**
-   * Pre-action gate command patch. An empty string clears the configured
-   * command; a non-empty string sets it; `undefined` preserves the existing
-   * value.
-   */
   ifCommand?: string;
-  /**
-   * Provenance patch applied when the install wizard re-applies a remote
-   * update to an installed copy (CAN-1581): refreshes the recorded source
-   * contentHash. `undefined` preserves the existing value.
-   */
   installedFrom?: AutomationInstalledFromMetadata;
-  /**
-   * Dependency patch: an object replaces the stored list, `null` clears it,
-   * and `undefined` preserves the existing value.
-   */
   dependencies?: AutomationDependencies | null;
-  /**
-   * CAN-8019: an artifact chooses (or, sent again while refused, retries)
-   * the grant, `null` turns it off and revokes it, `undefined` preserves it.
-   * Editor only; see {@link AutomationArtifactRepublishRequest}.
-   */
   artifactRepublish?: AutomationArtifactRepublishRequest | null;
-  /**
-   * CAN-10514: the `updatedAt` of the record as the screen turning it on
-   * showed it. Main requires it, and refuses a stale one, to turn on a
-   * routine held for review; ignored otherwise. Sent only by screens that
-   * show the routine's prompt.
-   */
   reviewedRevision?: string;
+  reviewedWorkflowText?: string;
 }
 
-/** Request shape for `automations.delete`. */
+export interface AutomationUpdateRequest extends AutomationUpdatePatch {
+  composerOwner?: number;
+  expectedUpdatedAt?: string;
+  id: string;
+}
+
 export interface AutomationDeleteRequest {
   id: string;
   pendingUsageLimitResumeOnly?: boolean;
-  /**
-   * CAN-5782: when this is the last schedule of a workflow page, keep the
-   * pipeline as a manual workflow with this schedule's run values, instead of
-   * deleting it. Refused for an installed record or an agent-granted
-   * pipeline. Another schedule on the pipeline always keeps it.
-   */
   keepPipeline?: boolean;
-  /**
-   * CAN-5782: delete the whole workflow page this record schedules: every
-   * schedule and the pipeline, in one write, refused while any schedule runs.
-   * For a record that isn't a workflow schedule, deletes just the record.
-   */
   workflow?: boolean;
 }
 
-/** Request shape for `automations.runNow`. */
 export interface AutomationRunNowRequest {
   id: string;
 }
 
-/** Request shape for natural-language cron generation. */
 export interface AutomationCronGenerateRequest {
   description: string;
 }
@@ -14394,7 +9042,6 @@ export type AutomationCronGenerateResponse =
   | { ok: true; expression: string }
   | { ok: false; error: string };
 
-/** Request shape for natural-language If Command generation. */
 export interface AutomationIfCommandGenerateRequest {
   description: string;
   currentCommand?: string;
@@ -14404,42 +9051,16 @@ export type AutomationIfCommandGenerateResponse =
   | { ok: true; command: string }
   | { ok: false; error: string };
 
-/**
- * Discriminated response shape for `automations.create`, `automations.update`,
- * `automations.delete`, `automations.runNow`, and `automations.cancelRun`.
- *
- * - `ok: true` carries the updated `activity` (for create/update/delete) and,
- *   for `runNow`, the freshly dispatched `run`.
- * - `ok: false` carries a human-readable `error` string. Callers must surface
- *   this directly — the backend does not localize error codes.
- */
 export type AutomationMutationResponse =
   | {
       ok: true;
       activity?: ScheduledActivity;
       run?: ScheduledActivityRun;
-      /** Create only: false when an existing activity satisfied the request. */
       created?: boolean;
-      /**
-       * CAN-8019: the automation saved, but its republish grant call failed;
-       * the form shows this without closing.
-       */
       artifactRepublishFailure?: AutomationArtifactRepublishFailure;
     }
   | { ok: false; error: string; coworkFolderMissing?: CoworkFolderMissing };
 
-// ---------------------------------------------------------------------------
-// Shared-Automation cloud CRUD (CAN-1581). Desktop-local request shapes,
-// mirroring the shared-Agent rail: the wire DTOs in
-// `@canopy/protocol/automations` carry a `serverId`, but the desktop talks to
-// exactly one connected Canopy Cloud, so these IPC requests are serverId-free
-// (the same convention as `types/agent-models.ts`). Create/update carry the
-// local `activityId` because the portable document deliberately strips every
-// local identifier — the main process needs it to write the author-side
-// {@link AutomationRemoteMetadata} back onto the source activity.
-// ---------------------------------------------------------------------------
-
-/** Desktop-local request to list shared Automations (serverId-free). */
 export interface ListSharedAutomationsIpcRequest {
   limit?: number;
   cursor?: string;
@@ -14447,51 +9068,32 @@ export interface ListSharedAutomationsIpcRequest {
   createdBy?: 'me' | 'anyone';
 }
 
-/** Desktop-local request to create a shared Automation (serverId-free). */
 export interface CreateSharedAutomationIpcRequest {
-  /** Local {@link ScheduledActivity.id} that receives the remote metadata. */
   activityId: string;
   automation: SharedAutomationDocument;
   shareScope?: AutomationShareScope;
   teamId?: string;
   organizationId?: string;
   committedPackageUploadId?: string;
-  /**
-   * CAN-10044 rule C1: the YAML of the document's packaged `action`
-   * pipeline, so main can pin its plugin defaults. Used only when it hashes
-   * to that pipeline's content hash; otherwise the share publishes unpinned.
-   */
   packagedWorkflowYaml?: string;
-  /** Fork lineage: the shared automation this copy was installed from. */
   savedFrom?: { remoteId: string; contentHash: string };
 }
 
-/** Desktop-local request to update a shared Automation (serverId-free). */
 export interface UpdateSharedAutomationIpcRequest {
-  /** Local {@link ScheduledActivity.id} that receives the remote metadata. */
   activityId: string;
-  /** Server-side shared resource UUID. */
   automationId: string;
   automation: SharedAutomationDocument;
   expectedContentHash?: string;
-  /** Change the audience of the reviewed revision without publishing caller content. */
   keepsPublishedContent?: true;
   shareScope?: AutomationShareScope;
   teamId?: string;
   organizationId?: string;
   committedPackageUploadId?: string;
-  /**
-   * CAN-10044 rule C1: the YAML of the document's packaged `action`
-   * pipeline, so main can pin its plugin defaults. Used only when it hashes
-   * to that pipeline's content hash; otherwise the share publishes unpinned.
-   */
   packagedWorkflowYaml?: string;
   revokePublicShare?: PublicShareVersion;
 }
 
-/** Desktop-local request to delete (unshare) a shared Automation. */
 export interface DeleteSharedAutomationIpcRequest {
-  /** Server-side shared resource UUID. */
   automationId: string;
 }
 
@@ -14499,27 +9101,14 @@ export interface AnalyzeAutomationCapabilityPackageRequest {
   rawContent: string;
   activityId?: string;
   selections: ChatTabPluginSelections;
-  /**
-   * The automation action's prompt, scanned for invocation tokens the same way
-   * a pipeline step prompt is. Omitted for actions that carry no prompt.
-   */
   promptText?: string;
   worktree?: { projectId: string; worktreeId: string; repoId?: string };
   pipelineContent?: string;
-  /** Tokens the author marked as not commands, echoed back by the analysis. */
   dismissedInvocations?: PipelinePackageInvocationDismissal[];
-  /** The automation's stored `dependencies.pipelines` plus manual adds. */
   pipelineDependencies?: AutomationPipelineDependency[];
-  /** Keys of the optional (name-matched) pipelines the author selected. */
   pipelineSelections?: string[];
-  /** Share audience; some content (file assets) is not allowed for Public. */
   audience?: 'private' | 'team' | 'organization' | 'public';
-  /** Pipeline references the author marked as not dependencies. */
   dismissedReferences?: PipelinePackageReferenceDismissal[];
-  /**
-   * False when the server can't publish v5 documents: the share keeps its
-   * pre-v5 shape, with no pipeline detected or packaged.
-   */
   packagePipelines?: boolean;
 }
 
@@ -14529,30 +9118,14 @@ export type CommitAutomationCapabilityPackageRequest =
       selectedOptionalResourceIds?: string[];
     }
   | {
-      /** Re-upload the verified package already installed for this automation. */
       localAutomationId: string;
       packageRef: PipelinePackageRef;
-      /**
-       * Current hash of the content that determines the package identity, or
-       * `null` when it can no longer be read.
-       */
       expectedPackageContentHash?: string | null;
     }
   | {
-      /**
-       * Rebuild the package installed for this automation for the workflow it
-       * runs, and upload that (CAN-6455): the same files, bound to the
-       * workflow's send step and keyed to `reboundWorkflow`. For a packaged
-       * install shared as its workflow.
-       */
       localAutomationId: string;
       packageRef: PipelinePackageRef;
-      /** Hash of the chat projection the install is pinned to. */
       expectedPackageContentHash: string;
-      /**
-       * The exact workflow YAML the shared document carries inline. Main
-       * checks it against the automation's stored workflow.
-       */
       reboundWorkflow: string;
     };
 
@@ -14565,33 +9138,21 @@ export interface AutomationCapabilityPackageRequest {
   remoteId: string;
   packageRef: PipelinePackageRef;
   source?: 'shared' | 'public' | 'curated';
-  /** @deprecated Use source: 'public'. */
   publicShare?: boolean;
 }
 
-/** A packaged pipeline already installed locally for this share key. */
 export interface AutomationExistingPipelineInstall {
   key: string;
   localPipelineId: string;
-  /** Hash the local pipeline must still have to be updated in place. */
   expectedContentHash: string;
 }
 
-/**
- * Stage A of an automation install: materialize the package's
- * `automation_pipeline` resources as local pipelines before the automation
- * exists. Idempotent; refuses before writing anything when a recorded local
- * pipeline was edited or a blob does not match its hash.
- */
 export type InstallAutomationPipelinesRequest =
   AutomationCapabilityPackageRequest & {
     stage: 'pipelines';
+    localAutomationId?: string;
+    reviewedConfiguration?: string;
     existingPipelines?: AutomationExistingPipelineInstall[];
-    /**
-     * CAN-10044 rule C3: the reviewed share's content hash. With it, Stage A
-     * installs the pinned plugins the packaged workflow requires; an older
-     * caller sends none and installs as before.
-     */
     shareContentHash?: string;
   };
 
@@ -14604,53 +9165,37 @@ export interface InstallAutomationPipelinesResponse {
   }>;
 }
 
-/**
- * The update review's read of Stage A: the same checks (a locally edited
- * recorded pipeline or a blob that does not match its hash refuses), and what
- * Stage A would do per key, without saving a pipeline, an install record or
- * a file. Only the package cache is filled, as Stage A would.
- */
 export type PreviewAutomationPipelinesRequest =
   AutomationCapabilityPackageRequest & {
     stage: 'pipelines-preview';
+    localAutomationId?: string;
     existingPipelines?: AutomationExistingPipelineInstall[];
   };
 
-/** How installing changes the files one packaged asset put on this computer. */
 export interface AutomationPipelineAssetChanges {
   assetId: string;
   installMode: PipelineAssetInstallMode;
-  /** Missing here, so install writes them. Asset-relative paths. */
   added: string[];
-  /** The share changed them and install overwrites them (`replace`). */
   updated: string[];
-  /** Edited here since they were installed, and install overwrites them (`replace`). */
   overwritten: string[];
-  /** Differ from the share and stay as they are here (`seed`). */
   kept: string[];
 }
 
 export interface PreviewAutomationPipelinesResponse {
   pipelines: Array<{
     key: string;
-    /** The local pipeline Stage A would use; absent when it would create one. */
     localPipelineId?: string;
     pipelineContentHash: string;
     outcome: 'created' | 'reused' | 'kept';
-    /** Whether Stage A would rewrite `localPipelineId` with the shared YAML. */
     rewrites: boolean;
-    /** The shared YAML, for review. */
     rawPipeline: string;
-    /** Per asset, only for a pipeline already on this computer. */
     assetChanges: AutomationPipelineAssetChanges[];
   }>;
 }
 
-/** Stage B (record the automation-owner install) or removal. */
 export type InstallAutomationCapabilityPackageForAutomationRequest =
   | (AutomationCapabilityPackageRequest & {
       localAutomationId: string;
-      /** Baseline hash of the installed, recipient-bound automation content. */
       localContentHash?: string;
       remove?: false;
       stage?: undefined;
@@ -14666,42 +9211,19 @@ export type InstallAutomationCapabilityPackageRequest =
   | InstallAutomationPipelinesRequest
   | PreviewAutomationPipelinesRequest;
 
-/**
- * CAN-8147: installs a shared automation, or applies its update to an
- * installed copy, in one main-owned step: the bundled workflow, the
- * schedule, its capability package and, for a fresh copy, turning it on.
- * Main reads the installed copy, saves the bundled workflow and builds the
- * schedule from the share and the person's choices; a failure puts every
- * part, and its history, back as it was.
- */
 export interface InstallSharedAutomationRequest {
-  /** The share as the dialog reviewed it. */
   share: SharedAutomationInstallSource;
-  /**
-   * The person's choices. Main sets the bundled workflow's local id itself
-   * and ignores one sent here.
-   */
   bindings: InstallSharedAutomationBindings;
-  /** When the person confirmed the install. */
   installedAt: string;
-  /** Where the share came from. */
   source: 'shared' | 'public' | 'curated';
-  /** The installed copy whose update this applies; absent for a new copy. */
   existingAutomationId?: string;
-  /** Leaves a new copy off instead of turning it on. */
+  reviewedConfiguration?: string;
   leaveDisabled?: boolean;
 }
 
-/**
- * CAN-10131: a required plugin a fresh copy was left off for. Names pass a
- * closed display allow-list; one that doesn't is counted but not named.
- */
 export interface InstallSharedAutomationMissingPlugin {
-  /** The plugin's name, as the shared workflow names it. */
   pluginName: string;
-  /** The GitHub marketplace it comes from, as `owner/repo`. */
   marketplace: string;
-  /** Whether that marketplace is already added on this computer. */
   marketplaceAdded: boolean;
 }
 
@@ -14710,24 +9232,16 @@ export type InstallSharedAutomationResponse =
       ok: true;
       automationId: string;
       outcome: 'installed' | 'updated';
-      /**
-       * CAN-10131: the fresh copy was saved but left off, because turning it
-       * on was refused for required plugins this computer doesn't have.
-       * Absent from an older host.
-       */
+      activity?: ScheduledActivity;
       leftOff?: {
-        /** The ones that can be named, at most three. */
         missingPlugins: InstallSharedAutomationMissingPlugin[];
-        /** How many required plugins are missing in all. */
         missingCount: number;
       };
     }
   | {
       ok: false;
       error: string;
-      /** A fresh copy was refused when it was turned on; `error` says why. */
       enableRefused?: true;
-      /** What the failed install's rollback could not put back. */
       rollbackFailures?: Array<{
         part: 'workflow' | 'schedule';
         message: string;
@@ -14754,7 +9268,6 @@ export type ApproveAutomationSharedPipelineReviewResponse =
       ok: true;
       activity: ScheduledActivity;
       run?: ScheduledActivityRun;
-      /** Approval persisted, but the optional immediate run could not start. */
       runError?: string;
     }
   | { ok: false; error: string };
@@ -14764,13 +9277,7 @@ export interface ResolvedAutomationSharedPipelinePin {
   rawPipeline: string;
 }
 
-/**
- * Preload bridge surface for the renderer's automations store. Mirrors the
- * IPC channels declared under `IPC_CHANNELS.automations*`. Returned by
- * `window.api.automations`.
- */
 export interface AutomationsApi {
-  /** Snapshot the activity list plus recent runs; the full list unless scoped. */
   list(request?: AutomationsListRequest): Promise<AutomationsListResponse>;
   listArchiveImpact(
     target: ArchiveScheduleTarget,
@@ -14778,67 +9285,41 @@ export interface AutomationsApi {
   listRuns(
     request: AutomationRunHistoryRequest,
   ): Promise<AutomationRunHistoryResponse>;
-  /** Create a new triggered activity. */
   create(request: AutomationCreateRequest): Promise<AutomationMutationResponse>;
-  /** Patch an existing triggered activity by id. */
   update(request: AutomationUpdateRequest): Promise<AutomationMutationResponse>;
-  /** Delete a triggered activity by id. */
   delete(request: AutomationDeleteRequest): Promise<AutomationMutationResponse>;
-  /**
-   * Dispatch an activity immediately, outside its normal schedule. Returns
-   * the synthesized {@link ScheduledActivityRun} so the renderer can attach
-   * it to the active history view without waiting for the next broadcast.
-   */
   runNow(request: AutomationRunNowRequest): Promise<AutomationMutationResponse>;
-  /**
-   * Moves a workflow schedule to the cloud or back to this computer (the
-   * Run in control, CAN-6917). A move to the cloud may ask for a cloud
-   * destination or model replacements first.
-   */
   moveSchedule(
     request: AutomationScheduleMoveRequest,
   ): Promise<AutomationScheduleMoveResponse>;
   cancelRun(
     request: AutomationCancelRunRequest,
   ): Promise<AutomationMutationResponse>;
-  /** Generate a five-field cron expression from a natural-language schedule. */
   generateCron(
     request: AutomationCronGenerateRequest,
   ): Promise<AutomationCronGenerateResponse>;
-  /** Generate an If Command shell snippet from a natural-language description. */
   generateIfCommand(
     request: AutomationIfCommandGenerateRequest,
   ): Promise<AutomationIfCommandGenerateResponse>;
-  // ---- Shared-Automation cloud CRUD (CAN-1581) ---------------------------
-  /** List shared Automations visible to the signed-in user. */
   listShared(
     request: ListSharedAutomationsIpcRequest,
   ): Promise<ListSharedAutomationsResponse>;
-  /** Fetch one shared Automation with its full portable document. */
   getShared(automationId: string): Promise<SharedAutomationDetail>;
-  // ---- Curated Automation catalog (Marketplace) --------------------------
-  /** List one page of the curated Automation catalog. */
   listCurated(
     request?: ListCuratedAutomationsRequest,
   ): Promise<ListCuratedAutomationsResult>;
-  /** Fetch one curated Automation with its full portable document. */
   getCurated(key: string): Promise<CuratedAutomationDetail>;
-  /** Share an automation; writes remote metadata onto the source activity. */
   createShared(
     request: CreateSharedAutomationIpcRequest,
   ): Promise<ShareOperationResult<SharedAutomationDetail>>;
-  /** Update a share; rewrites remote metadata onto the source activity. */
   updateShared(
     request: UpdateSharedAutomationIpcRequest,
   ): Promise<ShareOperationResult<SharedAutomationDetail>>;
-  /** Unshare; clears remote metadata from every linked local activity. */
   deleteShared(request: DeleteSharedAutomationIpcRequest): Promise<void>;
-  /** Publish (or re-pin) the public link for a shared automation. */
   publishPublicShare(
     automationId: string,
     expectedContentHash?: string,
   ): Promise<SharedAutomationPublicShareInfo>;
-  /** Revoke the public link; idempotent. */
   revokePublicShare(automationId: string): Promise<void>;
   analyzeCapabilityPackage(
     request: AnalyzeAutomationCapabilityPackageRequest,
@@ -14850,19 +9331,15 @@ export interface AutomationsApi {
   getCapabilityPackageReadiness(
     request: AutomationCapabilityPackageRequest,
   ): Promise<PipelinePackageReadiness>;
-  /** Stage A: materialize the package's pipelines before the automation exists. */
   installCapabilityPackage(
     request: InstallAutomationPipelinesRequest,
   ): Promise<InstallAutomationPipelinesResponse>;
-  /** Stage A dry run for the update review; writes no pipeline or file. */
   installCapabilityPackage(
     request: PreviewAutomationPipelinesRequest,
   ): Promise<PreviewAutomationPipelinesResponse>;
-  /** Stage B (after create) or removal. */
   installCapabilityPackage(
     request: InstallAutomationCapabilityPackageForAutomationRequest,
   ): Promise<void>;
-  /** CAN-8147: the install dialog's one install or update step. */
   installShared(
     request: InstallSharedAutomationRequest,
   ): Promise<InstallSharedAutomationResponse>;
@@ -14872,73 +9349,37 @@ export interface AutomationsApi {
   resolveSharedPipelineInstallPin(
     request: ResolveAutomationSharedPipelinePinRequest,
   ): Promise<ResolvedAutomationSharedPipelinePin>;
-  /**
-   * Approve the current version of a changed shared pipeline: re-pins the
-   * automation to the previewed `installPin` and clears its pending review.
-   */
   approveSharedPipelineReview(
     request: ApproveAutomationSharedPipelineReviewRequest,
   ): Promise<ApproveAutomationSharedPipelineReviewResponse>;
-  /**
-   * Subscribe to `automations:changed` broadcasts. The payload is a full
-   * snapshot (same shape as {@link list}), not a delta. Returns an
-   * unsubscribe function that detaches the underlying IPC listener.
-   */
   onChanged(cb: (snapshot: AutomationsListResponse) => void): () => void;
 }
 
-/** A space whose notifications a user can tune: a code worktree, or a Cowork
- * Work Entry (which occupies the worktree slot of a Cowork workspace). */
 export interface SpaceNotificationScope {
   projectId: string;
   worktreeId: string;
 }
 
-/** One space's saved choice as last acknowledged by the server. */
 export interface SpaceNotificationSpaceState {
-  /** Server notification space id, shared with web and mobile. */
   notificationSpaceId: string;
   revision: number;
-  /** `null` is no override, which delivers All activity. */
   override: SpaceNotificationLevel | null;
-  /** Transitions effective within the sync window, ascending by revision. */
   transitions: SpaceNotificationTransition[];
 }
 
-/**
- * Main-owned, read-only policy replica for the signed-in account (CAN-3615).
- * Persisted under app data so saved choices are enforced across restarts and
- * while offline; broadcast whole on every change.
- */
 export interface SpaceNotificationPolicySnapshot {
-  /** The account these choices belong to; `null` when signed out or a guest. */
   accountKey: string | null;
-  /** The server accepts changes for this account. */
   writesEnabled: boolean;
-  /** Server clock minus local clock, for ordering local occurrences. */
   serverOffsetMs: number;
-  /** Last successful synchronization; `null` before the first. */
   syncedAt: string | null;
-  /** Keyed by `spaceNotificationScopeKey`. Spaces without saved state are
-   * absent and follow the default. */
   spaces: Record<string, SpaceNotificationSpaceState>;
 }
 
 export interface SpaceNotificationSetRequest extends SpaceNotificationScope {
-  /** `null` is no override, which delivers All activity. */
   override: SpaceNotificationLevel | null;
-  /** The revision the choice was made against. */
   expectedRevision: number;
 }
 
-/**
- * - `saved`: the server acknowledged the requested choice.
- * - `conflict`: another change landed first; the snapshot shows it.
- * - `unavailable`: signed out, a guest, or the space is not registered yet.
- * - `disabled`: the server is not accepting changes right now.
- * - `busy`: a notification for this space is being delivered; retry shortly.
- * - `failed`: not saved, or the outcome could not be confirmed.
- */
 export type SpaceNotificationSetStatus =
   | 'saved'
   | 'conflict'
@@ -14952,10 +9393,8 @@ export interface SpaceNotificationSetResult {
   snapshot: SpaceNotificationPolicySnapshot;
 }
 
-/** Preload bridge for per-space notification choices (CAN-3615). */
 export interface SpaceNotificationsApi {
   getSnapshot(): Promise<SpaceNotificationPolicySnapshot>;
-  /** Registers the space if needed and re-reads its saved choice. */
   refresh(
     scope: SpaceNotificationScope,
   ): Promise<SpaceNotificationPolicySnapshot>;
@@ -14967,37 +9406,11 @@ export interface SpaceNotificationsApi {
   ): () => void;
 }
 
-/**
- * Request shape for the watcher delete IPC. The renderer's
- * {@link AppAdvisorApi.deleteWatcher} continues to accept a plain string
- * watcher id for backwards compatibility — the preload normalizes the call
- * into this object before forwarding to `IPC_CHANNELS.appAdvisorWatcherDelete`.
- *
- * Semantics:
- *  - String input means `{ watcherId, notifySubscriber: false }`.
- *  - `notifySubscriber: true` instructs the backend to deliver a deletion
- *    notification to `watcher.destination` before removing the watcher. If
- *    delivery fails the watcher remains intact and the IPC resolves with
- *    `{ ok: false, error }`.
- *  - On success the backend deletes the watcher and broadcasts the updated
- *    snapshot on `IPC_CHANNELS.appAdvisorWatchersChanged`.
- */
 export interface AppAdvisorWatcherDeleteRequest {
   watcherId: string;
   notifySubscriber?: boolean;
 }
 
-/**
- * Request shape for the renderer-initiated watcher create IPC
- * ({@link AppAdvisorApi.createWatcher} → `IPC_CHANNELS.appAdvisorWatcherCreate`).
- *
- * Unlike the provider `setup_watchers` tool — which deliberately omits any
- * destination so the model can never choose where a watcher posts — this IPC is
- * driven by a trusted user gesture in the desktop UI (the watcher modal's "Add"
- * action and the pipeline-run modal's recipient picker). The renderer therefore
- * supplies the destination explicitly. The backend still validates the
- * destination and target the same way it validates provider setup calls.
- */
 export interface AppAdvisorWatcherCreateRequest {
   destination: AppAdvisorWatcherDestination;
   watcher: {
@@ -15009,23 +9422,11 @@ export interface AppAdvisorWatcherCreateRequest {
   };
 }
 
-/**
- * Request shape for the watcher follow-up-instruction update IPC
- * ({@link AppAdvisorApi.updateWatcher} → `IPC_CHANNELS.appAdvisorWatcherUpdate`).
- * An empty/whitespace `followUpInstruction` clears the stored instruction.
- */
 export interface AppAdvisorWatcherUpdateRequest {
   watcherId: string;
   followUpInstruction?: string;
 }
 
-/**
- * Identifies a chat whose completion-watcher firing should be paused/resumed
- * while its watcher-management modal is open ({@link AppAdvisorApi.holdChatFiring}
- * / {@link AppAdvisorApi.releaseChatFiring}). While held, a chat-completion event
- * for this chat is recorded but not fired; the latest deferred completion is
- * replayed when firing is released so watchers the user adds mid-turn still fire.
- */
 export interface AppAdvisorWatcherChatFiringHoldRequest {
   scope: 'worktree' | 'standalone';
   projectId: string;
@@ -15033,155 +9434,70 @@ export interface AppAdvisorWatcherChatFiringHoldRequest {
   chatId: string;
 }
 
-// ---------------------------------------------------------------------------
-// IPC API surface
-// ---------------------------------------------------------------------------
-
-/**
- * Lifecycle status of a Claude Worker terminal session, as rendered on the
- * Claude Workers page card. The worker session service is the single producer
- * of these values; `success`/`failure`/`cancelled`/`interrupted` are terminal
- * and the card is removed shortly after the corresponding settle event.
- */
 export type WorkerStatus =
-  | 'queued' // waiting on the concurrency cap
-  | 'starting' // CLI launching
-  | 'running' // turn in progress
-  | 'success' // settled OK (card removed shortly after)
-  | 'failure' // settled failed (card removed shortly after)
-  | 'cancelled' // user cancelled
-  | 'interrupted'; // PTY crash
+  | 'queued'
+  | 'starting'
+  | 'running'
+  | 'success'
+  | 'failure'
+  | 'cancelled'
+  | 'interrupted';
 
-/**
- * Renderer-facing snapshot of a single Claude Worker terminal session. This is
- * the locked transport contract between the main-process worker session service
- * (which emits exactly these fields) and the Workers page grid (which renders
- * exactly these fields). Keep it minimal — any addition is a contract change
- * that both the backend producer and the frontend consumer must re-ripple.
- */
 export interface WorkerCardData {
   workerId: string;
-  /** Worker kind, e.g. a background-helper kind or `'pipeline_agent_prompt'`. */
   kind: string;
-  /** Display label / event-type shown on the card. */
   label: string;
   status: WorkerStatus;
-  /** Identifier for the read-only xterm instance attached to the card. */
   terminalId: string;
-  /** Epoch ms the worker started, for relative start-time display. */
   startedAt: number;
-  // Identifiers — background-helper context OR pipeline context.
   projectId?: string;
   worktreeId?: string;
   chatId?: string;
   pipelineExecutionId?: string;
   stepId?: string;
-  /** "Inspect" navigation target for the card. */
   linkTarget: AgentAuditLinkTarget;
-  /**
-   * `false` when the worker cannot be restarted in place. Daemon-run workers
-   * (CAN-9909 B4) retry only after they settle, as a fresh attempt, so their
-   * live cards offer no "Try again". Omitted means in-place retry works.
-   */
   restartable?: boolean;
-  /**
-   * `false` when the card cannot attach to the worker's live terminal output
-   * (daemon-run workers use a private terminal supervisor). Omitted means the
-   * card's `terminalId` is attachable once set.
-   */
   liveOutput?: boolean;
 }
 
-/**
- * Pushed on `IPC_CHANNELS.workerStarted` when a worker session is created
- * (queued or launching). The renderer adds a card for the worker.
- */
 export interface WorkerStartedEvent {
   worker: WorkerCardData;
 }
 
-/**
- * Pushed on `IPC_CHANNELS.workerUpdated` on status/field transitions. The
- * renderer merges `patch` into the existing card identified by `workerId`.
- */
 export interface WorkerUpdatedEvent {
   workerId: string;
   patch: Partial<WorkerCardData>;
 }
 
-/**
- * Pushed on `IPC_CHANNELS.workerExited` when a worker settles. The renderer
- * removes the card for `workerId` on receipt.
- */
 export interface WorkerExitedEvent {
   workerId: string;
   status: WorkerStatus;
 }
 
-/**
- * Renderer surface for the Claude Workers page. Hydrates the grid via
- * {@link WorkersApi.list}, drives per-card actions (cancel/retry), and
- * subscribes to the three lifecycle events. Backed by
- * `IPC_CHANNELS.workersList`/`workerCancel`/`workerRetry` (invoke) and
- * `IPC_CHANNELS.workerStarted`/`workerUpdated`/`workerExited` (push). The
- * handler/emitter implementations live in the main-process worker IPC module.
- */
 export interface WorkersApi {
-  /** Hydrate the grid with the current set of active worker cards. */
   list: () => Promise<WorkerCardData[]>;
-  /** Request cancellation of a running/queued worker. */
   cancel: (workerId: string) => Promise<void>;
-  /** Request a retry of a settled worker. */
   retry: (workerId: string) => Promise<void>;
-  /** Subscribe to worker-started events. Returns an unsubscribe function. */
   onStarted: (cb: (event: WorkerStartedEvent) => void) => () => void;
-  /** Subscribe to worker-updated events. Returns an unsubscribe function. */
   onUpdated: (cb: (event: WorkerUpdatedEvent) => void) => () => void;
-  /** Subscribe to worker-exited events. Returns an unsubscribe function. */
   onExited: (cb: (event: WorkerExitedEvent) => void) => () => void;
 }
 
-/**
- * Payload pushed over `IPC_CHANNELS.deepLinkShareOpen` when the OS hands the
- * app a validated share deep link (`<scheme>://share/...`, CAN-2361). Only
- * this parsed shape crosses IPC — the raw URL never leaves the main process.
- * Aliased to the protocol contract so the shapes cannot drift.
- */
 export type DeepLinkShareOpenEvent = DesktopShareDeepLink;
 
-/**
- * Everything `IPC_CHANNELS.deepLinkShareOpen` carries: a share link, or the
- * closed notice that a share link's kind is newer than this build
- * (CAN-10074). The notice has a `destination` field; a share link has none.
- */
 export type DeepLinkShareChannelEvent =
   | DeepLinkShareOpenEvent
   | DesktopShareUpdateRequiredDeepLink;
 
-/**
- * Payload pushed over `IPC_CHANNELS.remoteControlDialogRequest` when an agent
- * asks this window to open (`true`) or close (`false`) its Remote Control
- * dialog (CAN-7298). One-way: main learns only that the request was sent.
- */
 export interface RemoteControlDialogRequest {
   open: boolean;
 }
 
-/**
- * Request/response for `IPC_CHANNELS.deepLinkResolveShare`: the landing modal
- * resolving a deep-linked public share to its pinned snapshot (anonymous web
- * endpoint; works signed-out). Unavailable shares and malformed requests
- * collapse to `not-found`; missing credentials and account refusals retain
- * their recovery reasons. Transport failures become `cloud-unreachable`.
- */
 export type DeepLinkResolveShareRequest = Pick<
   DeepLinkShareOpenEvent,
   | 'entity'
   | 'externalId'
   | 'audience'
-  // Pipeline package pin (Phase 5): the landing forwards exactly what the
-  // recipient reviewed on the web page so the resolve is rejected rather than
-  // silently following a republished share.
   | 'packageVersion'
   | 'expectedPipelineContentHash'
   | 'expectedDistributionMode'
@@ -15196,12 +9512,6 @@ export type PublicShareSnapshot = ProtocolPublicShareSnapshot;
 
 export type { DeepLinkResolveShareResponse } from '@canopy/protocol/share-deep-link';
 
-/**
- * Renderer-reported legs of the CAN-2361 share-handoff funnel
- * (`IPC_CHANNELS.deepLinkReportHandoffEvent`, fire-and-forget). APP_OPENED is
- * reported by the main process at delivery time and is not part of this
- * union.
- */
 export interface DeepLinkReportHandoffEventRequest {
   entity:
     | 'skill'
@@ -15221,7 +9531,6 @@ export interface SetTrackedBaseBranchRequest {
   workspaceId: string;
   worktreeId: string;
   repoId?: string;
-  /** `null` clears the tracked base branch for the worktree (or repo). */
   baseBranch: string | null;
 }
 
@@ -15235,7 +9544,6 @@ export interface LocalMemoryImportResult {
 
 export interface AutoArchiveNotification {
   trigger?: 'agent' | 'inactivity';
-  /** Agent-armed removals only: whether the item was deleted or archived. */
   mode?: 'delete' | 'archive';
   workspaceId: string;
   workspaceName: string;
@@ -15245,12 +9553,10 @@ export interface AutoArchiveNotification {
   inactivityDays: number;
   status: 'success' | 'failure';
   error?: string;
-  /** The typed failure behind `error`, redacted before crossing the bridge. */
   appError?: AppError;
   warnings?: string[];
 }
 
-/** Live managed delegation in one root chat (queued, starting or running). */
 export interface ChatDelegationActivity {
   projectId: string;
   worktreeId: string;
@@ -15280,8 +9586,6 @@ export type ManagedDelegationStopAllResult =
   | { ok: true; stopped: number }
   | { ok: false; error: string };
 
-/** An isolated delegate in a worktree, and the starting revision its card
- * shows. */
 export interface ManagedDelegationChangesRequest {
   projectId: string;
   worktreeId: string;
@@ -15325,9 +9629,7 @@ export type ManagedDelegationTreeResult =
 export interface ManagedDelegationTranscriptPageRequest extends ManagedDelegationStopRequest {
   beforeSequence?: number;
   limit?: number;
-  /** The run to read; the latest run when omitted. */
   runGeneration?: number;
-  /** Return no items unless the run's revision is newer than this one. */
   sinceRevision?: number;
 }
 export type ManagedDelegationTranscriptPageResult =
@@ -15378,19 +9680,13 @@ export interface NativeSubagentsApi {
   ) => Promise<NativeSubagentInterruptResult>;
 }
 
-/**
- * A delegated run's child transcript from its parent chat's delegate log
- * (cards whose `transcriptStore` is `chat-log-v1`).
- */
 export interface ManagedDelegationTranscriptRequest {
   projectId: string;
   worktreeId: string;
   chatId: string;
   delegationId: string;
   runGeneration: number;
-  /** The chat is in a retained (archived) container. */
   archivedContainerId?: string;
-  /** The chat is in standalone history. */
   standaloneHistory?: boolean;
 }
 
@@ -15398,7 +9694,6 @@ export type ManagedDelegationTranscriptResult =
   | { ok: true; items: AgentDelegationTranscriptItem[] }
   | { ok: false; error: string };
 
-/** User stop controls and live-delegate activity for root chats. */
 export interface ManagedDelegationApi {
   message: (
     req: ManagedDelegationMessageRequest,
@@ -15406,7 +9701,6 @@ export interface ManagedDelegationApi {
   tree: (
     req: ManagedDelegationTreeRequest,
   ) => Promise<ManagedDelegationTreeResult>;
-  /** Reads a page of one retained run from the delegation's own record. */
   transcriptPage: (
     req: ManagedDelegationTranscriptPageRequest,
   ) => Promise<ManagedDelegationTranscriptPageResult>;
@@ -15416,19 +9710,7 @@ export interface ManagedDelegationApi {
   worktreeSummary: (
     req: ManagedDelegationWorktreeSummaryRequest,
   ) => Promise<ManagedDelegationWorktreeSummaryResult>;
-  /** Settings catalog for Allowed models: configured models and their routes. */
   getModelPolicyCatalog: () => Promise<ManagedDelegationPolicyCatalogResult>;
-  /** Local desktop observation only; does not initialize execution. */
-  getLifetimeStatus: (
-    req: ManagedDelegationLifetimeStatusRequest,
-  ) => Promise<ManagedDelegationLifetimeStatus>;
-  onLifetimeChanged: (
-    cb: (event: ManagedDelegationLifetimeChangedEvent) => void,
-  ) => () => void;
-  /** User only: raises this worktree's lifetime delegate limit; never an agent action. */
-  extendLifetimeLimit: (
-    req: ManagedDelegationExtendLifetimeLimitRequest,
-  ) => Promise<ManagedDelegationExtendLifetimeLimitResult>;
   listActivity: () => Promise<ChatDelegationActivity[]>;
   onActivityChanged: (
     cb: (activity: ChatDelegationActivity) => void,
@@ -15439,27 +9721,14 @@ export interface ManagedDelegationApi {
   stopAll: (
     req: ManagedDelegationStopAllRequest,
   ) => Promise<ManagedDelegationStopAllResult>;
-  /** Reads an isolated delegate's changes from its retained worktree. */
   changes: (
     req: ManagedDelegationChangesRequest,
   ) => Promise<ManagedDelegationChangesResult>;
-  /** Reads a delegated run's child transcript from its chat's delegate log. */
   transcript: (
     req: ManagedDelegationTranscriptRequest,
   ) => Promise<ManagedDelegationTranscriptResult>;
 }
 
-/**
- * A shared artifact IPC answer (CAN-8018): the value, or the protocol error
- * kind and `core.sharedArtifact.*` code the renderer rebuilds into a
- * `SharedArtifactsClientError`. Never server text.
- *
- * A site folder refusal (CAN-8079) adds the local `detail` (a
- * `SHARED_ARTIFACT_SITE_REFUSAL_REASONS` constant) beside
- * `core.sharedArtifact.unsupportedContent`, and `page`, the site-relative
- * path of the page that failed when one did. Neither reaches the server; the
- * renderer validates both on receipt and drops what it doesn't recognize.
- */
 export type SharedArtifactIpcResult<T> =
   | { readonly ok: true; readonly value: T }
   | {
@@ -15468,35 +9737,50 @@ export type SharedArtifactIpcResult<T> =
       readonly code?: (typeof SHARED_ARTIFACT_ERROR_CODES)[keyof typeof SHARED_ARTIFACT_ERROR_CODES];
       readonly detail?: SharedArtifactSiteRefusalReason;
       readonly page?: string;
+      readonly live?: SharedArtifactLiveIpcRefusal;
     };
 
-/**
- * Shared artifacts over IPC (CAN-8018). Main owns the hosted calls, the
- * source reads, preparation, upload and the source index; the renderer sends
- * locators and idempotency keys, never bytes or host paths. Only the app's
- * main window may call it. There is no report or content read: desktop
- * mounts no viewer. Only a poster's bytes come back (CAN-8231).
- */
-/**
- * Live share (CAN-10120, docs/live-share.md): the owner's Share dialog and
- * the viewer's "Shared with you" list and read-only view. Main validates
- * every request and serves this computer's main window only.
- */
+export type SharedArtifactLiveIpcRefusal =
+  | 'disabled'
+  | 'tooMany'
+  | 'notConnected'
+  | 'notListening'
+  | 'appListener'
+  | 'portInUse'
+  | 'ownershipUnavailable';
+
+export type SharedArtifactPeopleIpcRequest =
+  | { readonly type: 'list'; readonly artifactId: string }
+  | {
+      readonly type: 'add';
+      readonly artifactId: string;
+      readonly emails: readonly string[];
+    }
+  | {
+      readonly type: 'remove';
+      readonly artifactId: string;
+      readonly personId: string;
+    };
+
+export interface SharedArtifactLiveServing {
+  readonly artifactId: string;
+  readonly port: number;
+  readonly connected: boolean;
+  readonly offlineReason: LiveArtifactOfflineReason | null;
+  readonly lastConnectedAt: string | null;
+}
+
 export interface LiveShareApi {
   owner(request: LiveShareOwnerRequest): Promise<LiveShareOwnerResult>;
-  /** Entries' current row titles, on the owner channel (CAN-10561). */
   owner(
     request: LiveShareOwnerTitlesRequest,
   ): Promise<LiveShareOwnerTitlesResult>;
-  /** A shared entry's layout, for its viewers to follow (CAN-10565). */
   owner(
     request: LiveShareOwnerLayoutRequest,
   ): Promise<LiveShareOwnerLayoutResult>;
-  /** The shared entries someone views now (CAN-10565). */
   owner(request: {
     readonly type: 'layoutWanted';
   }): Promise<LiveShareOwnerLayoutWantedResult>;
-  /** Viewers' messages in the owner's own chats, on the owner channel. */
   ownerComments(
     request: LiveShareOwnerCommentRequest,
   ): Promise<LiveShareOwnerCommentResult>;
@@ -15525,28 +9809,15 @@ export interface SharedArtifactsApi {
   findBySource(
     source: SharedArtifactSource,
   ): Promise<SharedArtifactIpcResult<SharedArtifact | null>>;
-  /** The `<title>` of the page `source` shares, or null (CAN-8219). */
   pageTitle(
     source: SharedArtifactSource,
   ): Promise<SharedArtifactIpcResult<string | null>>;
-  /**
-   * The person finished an agent's share (CAN-8230): main posts its outcome
-   * and link to the asking chat. Resolves whether a message was posted.
-   */
   agentShareSettled(input: {
     readonly agentShareId: string;
   }): Promise<SharedArtifactIpcResult<boolean>>;
-  /**
-   * The source an artifact was last published from here (CAN-8227), or why
-   * there is none (CAN-8323).
-   */
   findSource(
     artifactId: string,
   ): Promise<SharedArtifactIpcResult<SharedArtifactSourceLookup>>;
-  /**
-   * The latest revision's poster for a gallery tile (CAN-8231), read by main
-   * with the account's key under the content's authorization.
-   */
   readPoster(artifactId: string): Promise<
     SharedArtifactIpcResult<{
       readonly mediaType: SharedArtifactPosterMediaType;
@@ -15563,6 +9834,11 @@ export interface SharedArtifactsApi {
     readonly public: boolean;
     readonly idempotencyKey: string;
   }): Promise<SharedArtifactIpcResult<SharedArtifact>>;
+  rename(input: {
+    readonly artifactId: string;
+    readonly title: string;
+    readonly idempotencyKey: string;
+  }): Promise<SharedArtifactIpcResult<AnySharedArtifact>>;
   unshare(input: {
     readonly artifactId: string;
     readonly idempotencyKey: string;
@@ -15572,6 +9848,49 @@ export interface SharedArtifactsApi {
     readonly action: SharedArtifactTakedownParams['action'];
     readonly idempotencyKey: string;
   }): Promise<SharedArtifactIpcResult<SharedArtifact>>;
+  liveGet(
+    artifactId: string,
+  ): Promise<SharedArtifactIpcResult<AnySharedArtifactGetResult>>;
+  liveList(
+    params: SharedArtifactListParams,
+  ): Promise<SharedArtifactIpcResult<AnySharedArtifactListResult>>;
+  liveUpdateAudience(input: {
+    readonly artifactId: string;
+    readonly audience: SharedArtifactAudienceInput;
+    readonly idempotencyKey: string;
+  }): Promise<SharedArtifactIpcResult<AnySharedArtifact>>;
+  liveSetPublic(input: {
+    readonly artifactId: string;
+    readonly public: boolean;
+    readonly idempotencyKey: string;
+  }): Promise<SharedArtifactIpcResult<AnySharedArtifact>>;
+  liveTakedown(input: {
+    readonly artifactId: string;
+    readonly action: SharedArtifactTakedownParams['action'];
+    readonly idempotencyKey: string;
+  }): Promise<SharedArtifactIpcResult<AnySharedArtifact>>;
+  liveShare(input: {
+    readonly source: LiveArtifactSource;
+    readonly title: string;
+    readonly audience?: SharedArtifactAudienceInput;
+    readonly public?: boolean;
+    readonly artifactId?: string;
+    readonly idempotencyKey: string;
+  }): Promise<SharedArtifactIpcResult<LiveArtifact>>;
+  liveServed(
+    workspace: LiveArtifactWorkspace,
+  ): Promise<SharedArtifactIpcResult<readonly SharedArtifactLiveServing[]>>;
+  peopleList(
+    artifactId: string,
+  ): Promise<SharedArtifactIpcResult<SharedArtifactPeople>>;
+  peopleAdd(input: {
+    readonly artifactId: string;
+    readonly emails: readonly string[];
+  }): Promise<SharedArtifactIpcResult<SharedArtifactPeopleAddResult>>;
+  peopleRemove(input: {
+    readonly artifactId: string;
+    readonly personId: string;
+  }): Promise<SharedArtifactIpcResult<SharedArtifactPeopleRemoveResult>>;
 }
 
 export interface RecommendedConnectorsListRequest {
@@ -15587,18 +9906,11 @@ export interface RecommendedConnectorsDismissRequest {
   readonly idempotencyKey: string;
 }
 
-/**
- * Needs you's Use here for one project (CAN-8460): adds the member's account
- * to that project's defaults unless one of their accounts of the server is
- * already selected, checked inside the write.
- */
 export interface RecommendedConnectorsUseHereRequest {
   readonly accountKey: string;
   readonly projectId: string;
   readonly ref: { readonly serverId: string; readonly configId: string };
-  /** The member's other accounts of the connector, dropped there (CAN-6229). */
   readonly replaceConfigIds: readonly string[];
-  /** The organization project the recommendation was read for. */
   readonly expectedOwner: {
     readonly organizationId: string;
     readonly projectId: string;
@@ -15627,12 +9939,6 @@ export type RecommendedConnectorsDismissIpcResult =
 export type RecommendedConnectorsUseHereIpcResult =
   | {
       readonly ok: true;
-      /**
-       * `unchanged`: this exact account was already the one selected.
-       * `excluded`: the project is no longer that organization project.
-       * `unresolved`: an older account choice there couldn't be resolved, so
-       * it was left alone.
-       */
       readonly outcome:
         | 'added'
         | 'skipped'
@@ -15642,14 +9948,8 @@ export type RecommendedConnectorsUseHereIpcResult =
     }
   | RecommendedConnectorsIpcFailure;
 
-/**
- * The Bots the selected organization suggests (CAN-9817). Read only: a
- * suggestion installs nothing until the member adds the Bot.
- */
 export interface OrganizationSuggestedBotsApi {
-  /** The member's view: without hidden suggestions or Bots added here. */
   list(): Promise<MemberSuggestedBotsView>;
-  /** Called with the list whenever it changes; returns an unsubscribe. */
   onChanged(callback: (view: MemberSuggestedBotsView) => void): () => void;
 }
 
@@ -15666,75 +9966,42 @@ export interface RecommendedConnectorsApi {
 }
 
 export interface CanopyApi {
-  /**
-   * True in a local-only build (docs/local-only-build.md). A static constant
-   * evaluated once in preload, not an IPC call. Absent means a normal build;
-   * the renderer reads it only through `lib/local-only-build.ts`.
-   */
   readonly localOnlyBuild?: boolean;
-  /**
-   * True in a self-host build ("Self-host profile" in
-   * docs/local-only-build.md). A static constant evaluated once in preload,
-   * never true together with `localOnlyBuild`. Absent means another build,
-   * including the Remote Control web shim; the renderer reads it only
-   * through `lib/local-only-build.ts`.
-   */
   readonly selfHostBuild?: boolean;
-  /**
-   * E2E builds only: true when the suite keeps guest mode off
-   * (`CANOPY_E2E_GUEST_MODE=off`). Always false in production, where guest
-   * mode follows the `cloudAccount` capability.
-   */
   readonly e2eGuestModeOff?: boolean;
   reloadWindow: () => Promise<boolean>;
   restartApp: () => Promise<boolean>;
-  /** Local window boot barrier; does not route through a paired computer. */
-  waitForWorkspaceStartup: () => Promise<void>;
-  /**
-   * Shows the macOS dictionary for the selection in the focused window of
-   * this renderer (its own page or a panel pull-out). Does nothing on other
-   * platforms.
-   */
+  waitForWorkspaceStartup: () => Promise<{
+    readonly composerRunId: string;
+    readonly serviceFailed?: boolean;
+  } | void>;
   lookUpSelection: () => Promise<void>;
+  requestAlignmentFeedback: () => void;
   notifyStartupUnlocked: () => Promise<void>;
   loadProjects: () => Promise<ProjectsLoadResult>;
   getDesktopSessionSnapshot: (
     args: DesktopSessionSnapshotArgs,
   ) => Promise<RemoteControlSessionShellState>;
   onDesktopSessionSnapshotStale: (cb: () => void) => () => void;
-  /** Subscribe to validated share deep links. Returns an unsubscribe function. */
   onDeepLinkShareOpen: (
     cb: (event: DeepLinkShareChannelEvent) => void,
   ) => () => void;
-  /** Subscribe to validated Remote Control navigation deep links. */
   onDeepLinkRemoteControlOpen: (cb: () => void) => () => void;
-  /**
-   * Subscribe to agent requests to open (`open: true`) or close this
-   * window's Remote Control dialog. Payloads that are not exactly
-   * `{ open: boolean }` are dropped.
-   */
   onRemoteControlDialogRequest: (
     cb: (request: RemoteControlDialogRequest) => void,
   ) => () => void;
-  /**
-   * Subscribe to validated billing return links. The payload is a refresh
-   * hint only: it never proves a payment and never selects a model.
-   */
   onDeepLinkBillingUnlocked: (
     cb: (link: DesktopBillingDeepLink) => void,
   ) => () => void;
-  /** Subscribe to main-window Settings destinations delivered by the host. */
   onDeepLinkSettingsOpen: (
     cb: (section: DesktopSettingsDeepLink['section']) => void,
   ) => () => void;
   onDeepLinkOrgProjectOpen: (
     cb: (event: OrgProjectDeepLinkOpenEvent) => void,
   ) => () => void;
-  /** Resolve a deep-linked public share to its pinned snapshot. */
   deepLinkResolveShare: (
     request: DeepLinkResolveShareRequest,
   ) => Promise<DeepLinkResolveShareResponse>;
-  /** Fire-and-forget funnel reporting from the landing surface. */
   deepLinkReportHandoffEvent: (
     request: DeepLinkReportHandoffEventRequest,
   ) => Promise<void>;
@@ -15743,13 +10010,6 @@ export interface CanopyApi {
     options?: SidebarItemsSaveOptions,
   ) => Promise<SidebarItemsFile>;
   setTrackedBaseBranch: (request: SetTrackedBaseBranchRequest) => Promise<void>;
-  /**
-   * The live Electron zoom factor of this renderer's frame (1 = 100%). The
-   * interface scale preference is applied as a uniform zoom by the main
-   * process; the renderer reads the effective value here (synchronously,
-   * via `webFrame`) to republish `--ui-zoom` and derive the one-device-pixel
-   * `--border-hairline` whenever `devicePixelRatio` changes.
-   */
   getUiZoomFactor: () => number;
   loadPreferences: (
     options?: PreferencesProjectionOptions,
@@ -15762,46 +10022,19 @@ export interface CanopyApi {
   setPipelineDisabledPreference: (
     request: SetPipelineDisabledPreferenceRequest,
   ) => Promise<PreferencesData>;
-  /**
-   * Sets one messaging channel's listening value on this computer
-   * (CAN-9039). Main merges it into the saved map inside the preferences
-   * write queue, so a save from another window or a paired computer is
-   * kept. Resolves with both listening keys as saved.
-   */
   setMessagingChannelListening: (
     request: MessagingChannelListeningRequest,
   ) => Promise<MessagingChannelListeningPreferences>;
-  /** Updates the master switch, category dismissals or corner display record (CAN-4343). */
-  updateSuggestions: (update: SuggestionsUpdate) => Promise<SuggestionsState>;
-  /**
-   * Dismisses one onboarding tip or brings every tip back (CAN-4904), merged
-   * inside the preferences write queue so a dismissal saved meanwhile from a
-   * Portal session is kept. Resolves with the stored dismissals.
-   */
-  updateOnboardingTips: (
-    update: OnboardingTipsUpdate,
-  ) => Promise<OnboardingTipsState>;
   getClaudeMods: (args: ClaudeModsGetArgs) => Promise<ClaudeModsState>;
   updateClaudeMods: (
     update: ClaudeModsUpdate,
   ) => Promise<ClaudeModsUpdateResult>;
-  /** A Claude Mod's toasts, status lines and log lines, as its chats get them. */
   onClaudeModSurfacePush: (
     cb: (event: ClaudeModSurfacePushEvent) => void,
   ) => () => void;
-  /** What the person did on a chat's Mod surface, for its session to send. */
   sendClaudeModSurfaceCommand: (
     args: ClaudeModSurfaceCommandArgs,
   ) => Promise<void>;
-  /**
-   * Persists the one default permission mode new chats on every surface start
-   * in (Settings, Permissions, 2026-11-23): `mode` becomes every surface's
-   * default, whatever `surface` names. Merged inside the preferences write
-   * queue. Settings must use this rather than `savePreferences` with a whole
-   * `approvalDefaults` object: that path writes a snapshot taken at mount,
-   * which, when `loadPreferences()` failed and the snapshot came from a
-   * synthetic fallback, silently escalates the default (CAN-3055).
-   */
   setApprovalDefaultPreference: (
     request: SetApprovalDefaultPreferenceRequest,
   ) => Promise<PreferencesData>;
@@ -15810,115 +10043,50 @@ export interface CanopyApi {
   onAutoArchiveCompleted: (
     cb: (event: AutoArchiveNotification) => void,
   ) => () => void;
-  /**
-   * Load the Environments-page configuration file (v2): the environment
-   * tree, the global per-runtime assignments, and per-workspace overrides.
-   * Surfaces whether the host OS has encryption available so the renderer
-   * can warn users when saved values would not be encrypted at rest.
-   */
   loadEnvironmentConfig: () => Promise<LoadEnvironmentConfigResponse>;
-  /**
-   * Persist the Environments-page configuration file (v2). Stored-secret
-   * values keep the value they name. The backend normalizes and re-encrypts
-   * variables before writing to disk, then returns the post-save view so the
-   * renderer can refresh local state without re-loading from disk.
-   */
   saveEnvironmentConfig: (
     data: EnvironmentConfigView,
   ) => Promise<SaveEnvironmentConfigResponse>;
   showOsNotification: (
     request: OsNotificationShowRequest,
   ) => Promise<OsNotificationShowResponse>;
-  /**
-   * Closes this window's banners shown with `closeOnTeardown`, by their ids,
-   * so a paired computer's leave the OS notification center when its access
-   * ends (CAN-8306). Takes at most OS_NOTIFICATION_CLOSE_MAX_IDS ids.
-   */
   closeOsNotifications: (ids: readonly string[]) => Promise<void>;
-  /**
-   * Turns notifications on and posts a confirmation notification, which is
-   * also what makes the OS show its permission prompt (CAN-2793). The result
-   * distinguishes an OS refusal from a successful opt-in.
-   */
   optInToOsNotifications: () => Promise<OsNotificationOptInResponse>;
-  /** Opens the OS's own notification settings for this app. */
   openOsNotificationSettings: () => Promise<void>;
   onOsNotificationClicked: (
     cb: (event: OsNotificationClickEvent) => void,
   ) => () => void;
-  /**
-   * Navigation intent from an activation campaign notification click
-   * (CAN-1967). Fires once per delivered click, possibly right after a cold
-   * start, since campaigns routinely fire with no window open.
-   */
   onActivationCampaignNavigate: (
     cb: (event: ActivationCampaignNavigateEvent) => void,
   ) => () => void;
   onOsNotificationClosed: (
     cb: (event: OsNotificationCloseEvent) => void,
   ) => () => void;
-  /**
-   * Subscribe to main-process preference mutations made outside the normal save
-   * flow (e.g. applying org-enforced telemetry sync), so open Settings can
-   * reload and re-render locked/forced values. Returns an unsubscribe function.
-   */
   onPreferencesChanged: (cb: () => void) => () => void;
-  /** Consume a tier-transition notice that fired before the renderer mounted. */
   enableDataSharingForFeature: (
     request: DataSharingOptInRequest,
   ) => Promise<DataSharingOptInResult>;
   onDeepLinkPrivacyOptInOpen: (
     cb: (request: DataSharingOptInRequest) => void,
   ) => () => void;
-  /**
-   * Subscribe to the normalized preferences broadcast emitted on every normal
-   * save. Secondary renderer windows use this to re-apply display settings
-   * (theme, color mode, UI scale) in immediate lockstep with the main window.
-   * Returns an unsubscribe function.
-   */
   onPreferencesSynced: (
     cb: (preferences: PreferencesSaveResult) => void,
   ) => () => void;
-  /**
-   * Search-oriented index used by Cmd+P and `@` file mentions. Per-repo
-   * grouping mirrors the file tree roots, but every entry includes an `isIgnored`
-   * flag that the renderer should treat as styling metadata only — entries
-   * must not be filtered out on the renderer side.
-   */
   getFileIndex: (request: FileIndexRequest) => Promise<FileIndexResponse>;
-  /**
-   * Returns the top-level roots used by the lazy filesystem-backed explorer.
-   * Combine with `getFileTreeDirectory` to expand a directory on demand.
-   */
   getFileTreeRoots: (
     request: FileTreeRootsRequest,
   ) => Promise<FileTreeRootsResponse>;
-  /**
-   * Lists the immediate children of a directory under a repo root. Pass an
-   * empty `relativeDir` to list the root itself. The backend applies index
-   * exclusion rules and sets `isIndexExcluded` so the renderer can render
-   * directories with mixed semantics consistently.
-   */
   getFileTreeDirectory: (
     request: FileTreeDirectoryRequest,
   ) => Promise<FileTreeDirectoryResponse>;
   mutateFileTree: (
     request: FileTreeMutationRequest,
   ) => Promise<FileTreeMutationResponse>;
-  /**
-   * Native filesystem observation is opt-in so an unopened/hidden explorer has
-   * no watcher, polling timer, or renderer invalidation work.
-   */
   startFileTreeWatch: (request: FileTreeRootsRequest) => Promise<void>;
   stopFileTreeWatch: (request: FileTreeRootsRequest) => Promise<void>;
   onFileTreeChanged: (
     callback: (event: FileTreeChangeEvent) => void,
   ) => () => void;
-  /**
-   * Resolves a file reference (e.g. a markdown link href) to an absolute
-   * path on disk. Returns null when the reference cannot be resolved within
-   * the worktree (e.g. it points outside any repo root).
-   */
   resolveFileReference: (
     request: FileReferenceResolveRequest,
   ) => Promise<FileReferenceResolveResponse>;
@@ -15927,8 +10095,13 @@ export interface CanopyApi {
   ) => Promise<WorktreeImportAttachmentsResponse>;
   getDefaultCloneDirectory: () => Promise<string>;
   listDefaultRepos: () => Promise<RepoSelection[]>;
-  browseForRepo: (request?: RepoBrowseRequest) => Promise<RepoSelection | null>;
-  addLocalRepo: (repoPath: string) => Promise<RepoSelection>;
+  browseForRepo: (
+    request?: RepoBrowseRequest,
+  ) => Promise<LocalRepoSelection | null>;
+  addLocalRepo: (
+    repoPath: string,
+    request?: RepoBrowseRequest,
+  ) => Promise<LocalRepoSelection>;
   addRemoteRepo: (request: AddRemoteRepoRequest) => Promise<RepoSelection>;
   probeCloneDestination: (
     request: ProbeCloneDestinationRequest,
@@ -15937,7 +10110,6 @@ export interface CanopyApi {
   addWorkspaceFromFolder: (
     request: AddWorkspaceFromFolderRequest,
   ) => Promise<SidebarItem & ScriptActionsAddMetadata>;
-  /** Advisory exact-path duplicate check; import remains authoritative. */
   checkAddWorkspaceFromFolder: (
     request: CheckAddWorkspaceFromFolderRequest,
   ) => Promise<AddWorkspaceFromFolderCheck>;
@@ -15945,11 +10117,8 @@ export interface CanopyApi {
     request: AddWorkspaceFromRemoteRequest,
   ) => Promise<SidebarItem & ScriptActionsAddMetadata>;
   listCloneJobs: () => Promise<CloneJobSnapshot[]>;
-  /** Returns false when the job already finished and cannot be backgrounded. */
   backgroundCloneJob: (jobId: string) => Promise<boolean>;
-  /** Stops the clone and removes its partial checkout; resolves after cleanup. */
   cancelCloneJob: (jobId: string) => Promise<void>;
-  /** Forgets a finished or failed background clone. */
   dismissCloneJob: (jobId: string) => Promise<void>;
   onCloneJobsChanged: (
     listener: (jobs: CloneJobSnapshot[]) => void,
@@ -16015,22 +10184,7 @@ export interface CanopyApi {
   configurationComposerAdvisorEnvironment: (
     request: ConfigurationComposerAdvisorEnvironmentRequest,
   ) => Promise<ConfigurationComposerAdvisorEnvironmentResponse>;
-  /**
-   * Resolve a cowork workspace's working directory (attached external folder,
-   * or the managed home dir when none is attached). Used by the Home
-   * surface's `task_ready` pipeline launcher to run pipelines immediately
-   * against the cowork root (`directory` execution scope) without provisioning
-   * a worktree.
-   */
   homeGetCoworkRoot: (request: HomeGetCoworkRootRequest) => Promise<string>;
-  /**
-   * Target-aware file index for the Home composer's `@` mention typeahead
-   * (Task F3). `worktree` targets delegate to the same `getFileIndex` walker
-   * used elsewhere; `cowork` targets index the cowork root directly;
-   * `baseline` targets (new-worktree / other-branch) index the workspace's
-   * repo shadow checkout — see `resolveHomeDiscoveryCwd`'s doc comment for
-   * the shared target-resolution rationale.
-   */
   homeFileIndex: (request: HomeFileIndexRequest) => Promise<FileIndexResponse>;
   switchBranch: (request: SwitchBranchRequest) => Promise<SwitchBranchResponse>;
   createBranch: (request: CreateBranchRequest) => Promise<CreateBranchResponse>;
@@ -16083,67 +10237,30 @@ export interface CanopyApi {
   importWorkspaceFromRepo: (
     request: WorkspaceImportFromRepoRequest,
   ) => Promise<WorkspaceImportFromRepoResponse>;
-  /**
-   * Combine an existing worktree with another workspace's repo set into an
-   * adhoc multi-repo destination workspace. Returns the full migration
-   * payload the renderer needs to remap chat tabs, file tabs, and selected
-   * repos. See {@link AdhocMultiRepoCombineResponse} for the contract.
-   */
   combineWorktreeWithWorkspace: (
     request: AdhocMultiRepoCombineRequest,
   ) => Promise<AdhocMultiRepoCombineResponse>;
   listAdhocMultiRepoJoinOptions: (
     request: AdhocMultiRepoJoinOptionsRequest,
   ) => Promise<AdhocMultiRepoJoinOptionsResponse>;
-  /**
-   * Joins an existing worktree from another workspace into a combined adhoc
-   * worktree (or, in update mode, absorbs it into the source workspace). The
-   * response extends the workspace-combine payload with `joinedWorktree`,
-   * the consumed worktree's migration payload.
-   */
   combineWorktreeWithExistingWorktree: (
     request: AdhocExistingWorktreeCombineRequest,
   ) => Promise<AdhocExistingWorktreeCombineResponse>;
-  /**
-   * Lists joinable existing worktrees grouped by workspace, with per-repo
-   * overlap dirtiness so the renderer can disable conflicting candidates.
-   */
   listExistingWorktreeJoinOptions: (
     request: ExistingWorktreeJoinOptionsRequest,
   ) => Promise<ExistingWorktreeJoinOptionsResponse>;
-  /**
-   * Promote a temporary multi-repo workspace into a permanent one. The
-   * resolved sidebar item reflects the renamed, non-temporary workspace.
-   */
   promoteTemporaryWorkspace: (
     request: PromoteTemporaryWorkspaceRequest,
   ) => Promise<MultiRepoSidebarItem>;
-  /**
-   * Preview the per-repo destinations and removal modes for splitting a
-   * temporary multi-repo workspace worktree back into single-repo worktrees.
-   */
   previewSplitTemporaryWorkspace: (
     request: SplitTemporaryWorkspacePreviewRequest,
   ) => Promise<SplitTemporaryWorkspacePreviewResponse>;
-  /**
-   * Create a short-lived, single-use destructive approval from an explicit
-   * split-dialog confirmation. The token is scoped to the current preview.
-   */
   approveSplitTemporaryWorkspaceDestructiveAction: (
     request: SplitTemporaryWorkspaceDestructiveApprovalRequest,
   ) => Promise<SplitTemporaryWorkspaceDestructiveApprovalResponse>;
-  /**
-   * Split a temporary multi-repo workspace worktree: kept repos move to new
-   * worktrees in their single-repo workspaces; removed repos are archived or
-   * hard-deleted per {@link SplitTemporaryWorkspaceRemovalMode}.
-   */
   splitTemporaryWorkspace: (
     request: SplitTemporaryWorkspaceRequest,
   ) => Promise<SplitTemporaryWorkspaceResponse>;
-  /**
-   * Subscribe to background split completion events. See
-   * {@link SplitTemporaryWorkspaceCompleteEvent}.
-   */
   onWorkspaceSplitTemporaryComplete: (
     cb: (event: SplitTemporaryWorkspaceCompleteEvent) => void,
   ) => () => void;
@@ -16179,12 +10296,6 @@ export interface CanopyApi {
   ) => Promise<ArchiveWorktreeResponse>;
   deleteWorkspace: (request: DeleteWorkspaceRequest) => Promise<void>;
   deleteProject: (request: DeleteProjectRequest) => Promise<void>;
-  /** CAN-5335: unreadable destructive lifecycle journal entries. */
-  inspectLifecycleJournal: () => Promise<LifecycleJournalInspection>;
-  /** CAN-5335: user-only move of one confirmed entry to quarantine. */
-  quarantineLifecycleJournalEntry: (
-    request: LifecycleJournalQuarantineRequest,
-  ) => Promise<LifecycleJournalQuarantineResult>;
   onWorkspaceReferenceRepoStatus: (
     cb: (event: WorkspaceReferenceRepoStatusEvent) => void,
   ) => () => void;
@@ -16221,7 +10332,6 @@ export interface CanopyApi {
     request: MergeWorkspaceScriptsRequest,
   ) => Promise<void>;
   invalidateDesktopSessionSnapshot: () => Promise<void>;
-  /** CAN-6933: each listed worktree's own scripts and hooks, on demand. */
   getWorktreeEffective: (request: {
     projectId: string;
     worktreeIds?: string[];
@@ -16234,7 +10344,6 @@ export interface CanopyApi {
   ) => Promise<void>;
   runScript: (request: ScriptRunRequest) => Promise<ScriptRunResponse>;
   stopScript: (request: ScriptStopRequest) => Promise<ScriptRunResponse | null>;
-  /** Cancel a worktree's automatic setup ahead of its removal. */
   cancelWorktreeSetup: (request: {
     projectId: string;
     worktreeId: string;
@@ -16245,37 +10354,6 @@ export interface CanopyApi {
   onScriptStarted: (cb: (event: ScriptStartedEvent) => void) => () => void;
   onScriptOutput: (cb: (event: ScriptOutputEvent) => void) => () => void;
   onScriptComplete: (cb: (event: ScriptCompleteEvent) => void) => () => void;
-  onCodeGraphBuildStatusChanged: (
-    cb: (event: CodeGraphBuildStatusChangedEvent) => void,
-  ) => () => void;
-  // Code Graph Controls (Experiments) — each summary/build invoke resolves to
-  // its typed success payload or a CodeGraphIpcError; reorder resolves to the
-  // authoritative snapshot or a conflict/invalid-request error. Never accept
-  // renderer-supplied filesystem paths, runner keys, priorities, ownership, or
-  // statuses — the request types are the entire accepted surface.
-  codeGraphGetWorktreeSummary: (
-    request: CodeGraphWorktreeSummaryRequest,
-  ) => Promise<CodeGraphUiSummaryResponse>;
-  codeGraphBuildWorktree: (
-    request: CodeGraphWorktreeSummaryRequest,
-  ) => Promise<CodeGraphUiSummaryResponse>;
-  /** E2E performance harness only; production builds reject this channel. */
-  codeGraphSchedulePerformanceBuild: (
-    request: CodeGraphWorktreeSummaryRequest,
-  ) => Promise<{ ok: true } | CodeGraphIpcError>;
-  codeGraphGetWorkspaceSummary: (
-    request: CodeGraphWorkspaceSummaryRequest,
-  ) => Promise<CodeGraphUiSummaryResponse>;
-  codeGraphBuildWorkspace: (
-    request: CodeGraphWorkspaceSummaryRequest,
-  ) => Promise<CodeGraphUiSummaryResponse>;
-  codeGraphGetGenerationQueue: () => Promise<CodeGraphGenerationQueueSnapshot>;
-  codeGraphReorderGenerationQueue: (
-    request: CodeGraphReorderGenerationQueueRequest,
-  ) => Promise<CodeGraphReorderGenerationQueueResponse>;
-  onCodeGraphGenerationQueueChanged: (
-    cb: (snapshot: CodeGraphGenerationQueueSnapshot) => void,
-  ) => () => void;
   saveProjectScripts: (request: SaveProjectScriptsRequest) => Promise<void>;
   saveWorkspaceScripts: (request: SaveWorkspaceScriptsRequest) => Promise<void>;
   saveWorkspacePlanDetection: (
@@ -16309,22 +10387,9 @@ export interface CanopyApi {
   inspectHookChatPluginDependencies: (
     request: InspectHookChatPluginDependenciesRequest,
   ) => Promise<InspectHookChatPluginDependenciesResponse>;
-  /**
-   * Inspect `canopy.json.plugins` recommendations for a workspace and report
-   * which entries are already installed/selected, which can be installed,
-   * and which the user has previously opted out of via
-   * `recommendedPluginOptOutKeys`.
-   */
   inspectRecommendedPlugins: (
     request: InspectRecommendedPluginsRequest,
   ) => Promise<InspectRecommendedPluginsResponse>;
-  /**
-   * Apply the user's response to the recommendation prompt: install + select
-   * `selectedKeys`, opt out of `optOutKeys`, and clear opt-outs for
-   * `clearOptOutKeys`. Returns the updated default plugin selections plus
-   * the canonical opt-out list so the renderer can refresh state without a
-   * second round-trip.
-   */
   applyRecommendedPlugins: (
     request: ApplyRecommendedPluginsRequest,
   ) => Promise<ApplyRecommendedPluginsResponse>;
@@ -16340,32 +10405,14 @@ export interface CanopyApi {
   harnessAssignments: HarnessAssignmentsApi;
   getModelRegistry: (request?: {
     probe?: boolean;
-    /** A person explicitly retried. Share work in flight, skip completed probe results. */
     recheck?: boolean;
-    /** Receive a late authentication rejection for this specific Connect action. */
     antigravityConnectId?: string;
   }) => Promise<ModelRegistrySnapshot>;
   onModelRegistryUpdated: (
     cb: (snapshot: ModelRegistrySnapshot) => void,
   ) => () => void;
-  /**
-   * Fetch the AI Gateway model catalog now, resetting the retry backoff.
-   * Resolves when that attempt finishes; the outcome arrives through the
-   * next model registry update (`aiGatewayCatalogStatus`).
-   */
   retryAiGatewayModelCatalog: () => Promise<void>;
-  /**
-   * Request the latest resource-monitor snapshot. Resolves with the most
-   * recent successful sample; the backend may return a snapshot whose
-   * `error` field is populated when sampling failed but a partial value is
-   * still meaningful.
-   */
   getResourceMonitorSnapshot: () => Promise<ResourceMonitorSnapshot>;
-  /**
-   * Subscribe to live resource-monitor snapshots emitted on
-   * `IPC_CHANNELS.resourceMonitorSnapshot`. Returns a cleanup function that
-   * removes the listener.
-   */
   onResourceMonitorSnapshot: (
     listener: (snapshot: ResourceMonitorSnapshot) => void,
   ) => () => void;
@@ -16373,6 +10420,13 @@ export interface CanopyApi {
     getStatus: () => Promise<MemoryDiagnosticsStatus>;
     createReport: () => Promise<CreateMemoryReportResult>;
     revealReport: (reportId: string) => Promise<boolean>;
+  };
+  crashReports: {
+    pending: () => Promise<PendingCrashReports>;
+    decide: (
+      ids: readonly string[],
+      choice: CrashReportChoice,
+    ) => Promise<CrashReportDecideResult>;
   };
   getWakeLockState: () => Promise<WakeLockState>;
   onWakeLockStateChanged: (
@@ -16382,66 +10436,38 @@ export interface CanopyApi {
   refreshOllamaModels: () => Promise<OllamaState>;
   pullOllamaModel: (req: { model: string }) => Promise<void>;
   deleteOllamaModel: (req: { model: string }) => Promise<OllamaDeleteResult>;
-  /**
-   * Persist a new Ollama connection configuration (mode + port) and resolve
-   * with the authoritative post-operation {@link OllamaState}. Replaces the
-   * legacy `setOllamaPort` single-port request.
-   */
   setOllamaConfiguration: (
     update: OllamaConfigurationUpdate,
   ) => Promise<OllamaState>;
-  /**
-   * Read-only probe of `127.0.0.1:<port>` (defaults to the configured port).
-   * Resolves with a {@link OllamaConnectionTestResult}; never mutates state.
-   */
   testOllamaConnection: (
     port?: number,
     options?: OllamaConnectionTestOptions,
   ) => Promise<OllamaConnectionTestResult>;
-  /** Force a fresh installation-detection pass and return the new state. */
   redetectOllamaInstallation: () => Promise<OllamaState>;
-  /** Prompt the user to browse for an Ollama executable and validate it. */
   browseOllamaInstallation: () => Promise<OllamaState>;
-  /** Run the automated Ollama install and resolve once detection completes. */
   installOllama: () => Promise<OllamaState>;
   onOllamaStatus: (cb: (state: OllamaState) => void) => () => void;
   onOllamaPullProgress: (
     cb: (progress: OllamaPullProgress) => void,
   ) => () => void;
-  /**
-   * Subscribe to transient Ollama install-progress events. Returns an
-   * unsubscribe function that detaches the listener.
-   */
   onOllamaInstallProgress: (
     cb: (progress: OllamaInstallProgress) => void,
   ) => () => void;
-  /** Fetch the current Git executable detection/validation status. */
   getGitExecutableStatus: () => Promise<GitExecutableStatus>;
-  /** Force a fresh Git executable detection pass and return the new status. */
   redetectGitExecutable: () => Promise<GitExecutableStatus>;
-  /** Prompt the user to browse for a `git` executable and validate it. */
   browseGitExecutable: () => Promise<GitExecutableStatus>;
-  /** Kick off a winget-driven Git install and resolve with the final status. */
   installGitWithWinget: () => Promise<GitExecutableStatus>;
-  /** Ask macOS to open the Command Line Tools installer; completion is not installation proof. */
   installGitWithXcode: () => Promise<void>;
-  /**
-   * Subscribe to winget Git-install progress events. Returns an unsubscribe
-   * function that detaches the listener.
-   */
   onGitInstallProgress: (
     callback: (event: GitExecutableInstallProgress) => void,
   ) => () => void;
   getGitHubCliStatus: () => Promise<GitHubCliStatus>;
-  /** Stars the product's source repository with the GitHub CLI's account. */
-  starSourceRepository: () => Promise<StarSourceRepositoryResult>;
   getClaudeAuthStatus: (options?: {
     forceRefresh?: boolean;
   }) => Promise<AgentProviderAuthStatus>;
   getCodexAuthStatus: (options?: {
     forceRefresh?: boolean;
   }) => Promise<AgentProviderAuthStatus>;
-  /** What a connected provider carries over from the user's own setup. */
   getProviderCarryover: (
     provider: ProviderCarryoverProvider,
   ) => Promise<ProviderCarryoverSummary>;
@@ -16452,30 +10478,22 @@ export interface CanopyApi {
   loadGitHubPat: () => Promise<string | CredentialReadFailure>;
   saveGitHubPat: (token: string) => Promise<CredentialSaveResult>;
   refreshGitHubCredentials: () => Promise<void>;
-  /** Whether a key is saved; the key itself never leaves main (CAN-10582). */
   loadLinearToken: () => Promise<
     LinearCredentialPresence | CredentialReadFailure
   >;
   saveLinearToken: (token: string) => Promise<CredentialSaveResult>;
-  /** Checks a candidate key, or the saved key when `token` is omitted. */
   validateLinearToken: (token?: string) => Promise<LinearStatus>;
   loadModelGatewayCredential: (
     organizationId: string,
     expectedBaseUrl?: string,
-    /** The gateway in the owner's list; omitted means the default. */
     gatewayId?: string,
   ) => Promise<ModelGatewayCredentialState>;
   saveModelGatewayCredential: (
     input: ModelGatewayCredentialInput,
   ) => Promise<ModelGatewayCredentialValidation>;
-  validateModelGatewayCredential: (
-    input: ModelGatewayCredentialInput,
-  ) => Promise<ModelGatewayCredentialValidation>;
   onModelGatewayCredentialChanged?: (
-    /** `gatewayId` names the gateway whose key changed, when one did. */
     cb: (organizationId: string, gatewayId?: string) => void,
   ) => () => void;
-  /** The device AI gateway, used while the account names no Personal org. */
   localModelGateway: {
     read: () => Promise<LocalModelGatewayState>;
     update: (
@@ -16485,9 +10503,7 @@ export interface CanopyApi {
       input: LocalModelGatewayConnectInput,
     ) => Promise<LocalModelGatewayResult<AiGatewayConnectionResult>>;
     onChanged: (cb: () => void) => () => void;
-    /** The account and this device name different gateways; fires once per revision. */
     onMigrationConflict: (cb: () => void) => () => void;
-    /** The pending sign-in choice between the two, or null when none. */
     readMigrationChoice: () => Promise<
       LocalModelGatewayResult<LocalModelGatewayMigrationChoice | null>
     >;
@@ -16496,14 +10512,16 @@ export interface CanopyApi {
       accountRevision: string,
     ) => Promise<LocalModelGatewayResult<null>>;
   };
-  /** Personal AI gateways this computer opts out of (CAN-7644). */
   modelGatewayDeviceUse: {
-    /** Personal organization ids whose account gateway this computer skips. */
     read: () => Promise<string[]>;
     set: (input: { organizationId: string; used: boolean }) => Promise<void>;
     onChanged: (cb: () => void) => () => void;
   };
   searchLinearIssues: (query: string) => Promise<LinearTicketSearchResult[]>;
+  searchIssueTrackerIssues: (
+    request: IssueTrackerSearchRequest,
+  ) => Promise<IssueTrackerSearchResponse>;
+  issueTrackerConnections: IssueTrackerConnectionsApi;
   resolvePullRequest: (
     request: ResolvePullRequestRequest,
   ) => Promise<ResolvePullRequestResponse>;
@@ -16514,21 +10532,9 @@ export interface CanopyApi {
     request: SearchPullRequestsRequest,
   ) => Promise<SearchPullRequestsResponse>;
   getRepoSlug: (request: GetRepoSlugRequest) => Promise<GetRepoSlugResponse>;
-  /**
-   * Prepares a feedback bundle as a zip in the user's Downloads directory and
-   * returns metadata describing the produced file. Rejects on any failure
-   * (validation, filesystem, or zip write).
-   */
   prepareFeedback: (
     request: FeedbackPrepareRequest,
   ) => Promise<FeedbackPrepareResponse>;
-  /**
-   * Submits a first-class feedback report: builds the diagnostics bundle (when
-   * requested), files a Linear issue via the Canopy Cloud backend, uploads and
-   * attaches the diagnostics zip, and resolves with the created issue's
-   * identifier and URL. Rejects on any failure that prevents the issue from
-   * being created.
-   */
   prepareFeedbackDiagnostics: (
     request: FeedbackDiagnosticsPrepareRequest,
   ) => Promise<FeedbackDiagnosticsSnapshot>;
@@ -16544,9 +10550,10 @@ export interface CanopyApi {
   feedbackDiagnosticsCapabilities: () => Promise<{
     snapshots: true;
     version: 1;
-    /** The host accepts `source` on feedback report errors (CAN-6895). */
     errorSource?: boolean;
+    crashReports?: boolean;
   }>;
+  feedbackCrashReportAvailability: () => Promise<FeedbackCrashReportAvailability | null>;
   submitFeedback: (
     request: FeedbackSubmitRequest,
   ) => Promise<FeedbackSubmitResponse>;
@@ -16562,55 +10569,36 @@ export interface CanopyApi {
   deleteLocalMemoryItem: (
     request: LocalMemoryDeleteRequest,
   ) => Promise<LocalMemoryDocument>;
-  /** Replaces a memory file's body (and title); keeps front matter. */
   updateLocalMemoryFile: (
     request: LocalMemoryUpdateFileRequest,
   ) => Promise<LocalMemoryDocument>;
-  /** Deletes a whole topic or inbox note at the revision the caller read. */
   deleteLocalMemoryFile: (
     request: LocalMemoryDeleteFileRequest,
   ) => Promise<void>;
   onLocalMemoryChanged: (
     callback: (scope: LocalMemoryScopeRequest) => void,
   ) => () => void;
-  /**
-   * Keeps a main-process filesystem watcher alive for the scope while the
-   * explorer is mounted; changes arrive through {@link onLocalMemoryChanged}.
-   */
   watchLocalMemory: (request: LocalMemoryScopeRequest) => Promise<void>;
   unwatchLocalMemory: (request: LocalMemoryScopeRequest) => Promise<void>;
   getLocalMemoryConsolidationStatus: (
     request: LocalMemoryScopeRequest,
   ) => Promise<LocalMemoryConsolidationStatus>;
-  /** Runs consolidation for the scope now and resolves with the new status. */
   consolidateLocalMemory: (
     request: LocalMemoryScopeRequest,
   ) => Promise<LocalMemoryConsolidationStatus>;
-  /**
-   * Snapshots the scope, returns every archived note and import to the
-   * pending queue, clears the consolidated index and topics, and
-   * consolidates until nothing is pending.
-   */
   rebuildLocalMemory: (
-    request: LocalMemoryScopeRequest,
+    request: LocalMemoryScopeRequest & Partial<MemorySyncAccountRequest>,
   ) => Promise<LocalMemoryRebuildResponse>;
-  /** Snapshots of the scope's index and topics, newest first. */
   listLocalMemorySnapshots: (
     request: LocalMemoryScopeRequest,
   ) => Promise<LocalMemorySnapshotSummary[]>;
-  /** Memory sync's state for the Memory settings and panel. */
   getMemorySyncState: () => Promise<MemorySyncState>;
   onMemorySyncChanged: (
     callback: (state: MemorySyncState) => void,
   ) => () => void;
   updateMemorySyncSettings: (
-    patch: MemorySyncSettingsPatch,
+    request: MemorySyncSettingsPatch & MemorySyncAccountRequest,
   ) => Promise<MemorySyncControlResult>;
-  /**
-   * The first-enable review; changes nothing (design §17). `workspaceId`
-   * reviews the cloud project that workspace is bound to instead of the
-   * memories saved for every project (design §22).
-   */
   previewMemorySyncMerge: (request?: {
     workspaceId?: string;
   }) => Promise<MemorySyncPreviewResult>;
@@ -16621,375 +10609,118 @@ export interface CanopyApi {
   readMemorySyncConflict: (request: {
     path: string;
   }) => Promise<MemorySyncConflict | null>;
-  resolveMemorySyncConflict: (request: {
-    path: string;
-    action: MemorySyncConflictAction;
-  }) => Promise<MemorySyncControlResult>;
+  resolveMemorySyncConflict: (
+    request: {
+      path: string;
+      action: MemorySyncConflictAction;
+    } & MemorySyncAccountRequest,
+  ) => Promise<MemorySyncControlResult>;
   listMemorySyncHistory: (request: {
     before: number | null;
   }) => Promise<MemorySyncHistoryResult>;
-  restoreMemorySyncRevision: (request: {
-    revision: number;
-  }) => Promise<MemorySyncControlResult>;
-  /** "Delete from the cloud": every cloud scope, and sync off. */
-  deleteMemorySyncFromCloud: (request: {
-    confirmed: true;
-  }) => Promise<MemorySyncControlResult>;
-  /**
-   * "Keep memories on this computer" for the cloud project a workspace is
-   * bound to: the account's choice, which every computer honors (design
-   * §22). Refused as `not_bound`, `private_memory`, `not_syncing`,
-   * `sync_disabled`, `off` or `failed`.
-   */
-  setMemorySyncProjectMemory: (request: {
-    workspaceId: string;
-    keepOnThisComputer: boolean;
-  }) => Promise<MemorySyncControlResult>;
-  /**
-   * Submits like/dislike/comment feedback on one injected organization-memory
-   * fact to Canopy Cloud. Resolves `{ recorded: false }` (never rejects) when
-   * the account lacks the memory capability or the server declines the write.
-   */
+  restoreMemorySyncRevision: (
+    request: { revision: number } & MemorySyncAccountRequest,
+  ) => Promise<MemorySyncControlResult>;
+  deleteMemorySyncFromCloud: (
+    request: { confirmed: true } & MemorySyncAccountRequest,
+  ) => Promise<MemorySyncControlResult>;
+  setMemorySyncProjectMemory: (
+    request: {
+      workspaceId: string;
+      keepOnThisComputer: boolean;
+    } & MemorySyncAccountRequest,
+  ) => Promise<MemorySyncControlResult>;
   submitOrgMemoryFeedback: (
     request: OrgMemoryFeedbackRequest,
   ) => Promise<OrgMemoryFeedbackResponse>;
-  /** Retrieves feedback already submitted for one injected fact occurrence. */
   getOrgMemoryFeedback: (
     request: OrgMemoryFeedbackQuery,
   ) => Promise<OrgMemoryFeedbackQueryResponse>;
-  /**
-   * Records a thumbs up/down on one completed assistant turn. Resolves
-   * `{ recorded: false, queued: true }` (never rejects) when the rating could
-   * not reach Canopy Cloud and was queued in the local outbox instead.
-   */
   rateTurnFeedback: (
     request: TurnFeedbackRateRequestIpc,
   ) => Promise<TurnFeedbackRateResponse>;
-  /**
-   * Amends an existing turn rating with the thumbs-down reason and optional
-   * comment. Never rejects; skipping the dialog simply never calls this.
-   */
   submitTurnFeedbackDetail: (
     request: TurnFeedbackDetailRequestIpc,
   ) => Promise<TurnFeedbackDetailResponse>;
-  /**
-   * Retracts a rating the user cleared by clicking the selected thumb again:
-   * drops the queued outbox entry and, when the rating already reached the
-   * server, deletes that row so rehydration cannot resurrect it. Never rejects.
-   */
   clearTurnFeedback: (
     request: TurnFeedbackClearRequest,
   ) => Promise<TurnFeedbackClearResponse>;
-  /**
-   * Lists turn ratings for one chat, merging server rows with still-pending
-   * outbox entries. Resolves with an empty list rather than rejecting.
-   */
   listTurnFeedback: (
     request: TurnFeedbackListRequest,
   ) => Promise<TurnFeedbackListResponseIpc>;
-  /**
-   * Read the persisted Canopy Cloud account state from secure storage.
-   *
-   * Does NOT contact Canopy Cloud — the result is derived entirely from the
-   * persisted entry (or an empty state when nothing is saved).
-   */
   loadCanopyCloudAccount: () => Promise<CanopyCloudAccountPublicState>;
-  /**
-   * Follows account changes made in the main process, such as an App Advisor
-   * key save or the shared browser sign-in (CAN-8160). Returns an unsubscribe.
-   */
   onCanopyCloudAccountChanged: (callback: () => void) => () => void;
-  /**
-   * Resolve the Canopy Cloud / web base URL this build talks to (the endpoint
-   * data syncs to): a localhost origin for local dev, the staging origin for
-   * internal/staging builds, and the production web origin for releases. Used
-   * to build first-run legal links (`/legal/terms`, `/legal/privacy`) that
-   * point at the same environment. Returns `null` when the base URL is not
-   * configured (e.g. an unconfigured local build) so callers can fall back to
-   * plain text. Never throws.
-   */
   getCanopyCloudBaseUrl: () => Promise<string | null>;
-  /**
-   * Open an apps/web page in the user's browser already signed in, by exchanging
-   * the desktop cloud credential for a short-lived one-time code the browser
-   * redeems for a real web session before redirecting to `path`. The raw token
-   * never leaves the main process — the renderer passes only a same-origin
-   * destination path (must start with `/`, may carry its own query string, e.g.
-   * `/account/billing?plan=pro`). When there is no cloud token or the mint
-   * fails, the main process falls back to opening the page unauthenticated so
-   * the CTA still works.
-   * Rejects only if the main handler is unavailable; callers should treat a
-   * rejection as "open the plain URL instead". Never exposes the token.
-   *
-   * Resolves to whether a browser page was actually opened. Do NOT infer
-   * success from "did not reject": the main process degrades every realistic
-   * failure (no token, offline, mint rejected, unconfigured base
-   * URL, a throwing external open) into a fallback that swallows its own
-   * error, so a caller that shows a "finish this in your browser" state must
-   * branch on this boolean or it will strand the user on a page that was
-   * never opened.
-   */
   openAuthenticatedCloudPage: {
     (path: string): Promise<boolean>;
-    /** Main-bound authenticated opening; typed failure, no fallback or retry. */
     (
       request: AuthenticatedCloudPageRequest,
     ): Promise<AuthenticatedCloudPageResult>;
   };
-  /**
-   * Load the connected account's UD AI Credits subscription + balance from the
-   * cloud (`/api/v1/ai-credits/subscription` + `/api/v1/ai-credits/balance`).
-   * Returns a disconnected state when no cloud account is connected; never
-   * throws for a
-   * missing UD account (sets `noUdAccount`) or transient failure (sets
-   * `error`). (CAN-771)
-   */
   loadCanopyCloudAiCredits: (
     scope?: AiCreditsScopeRequest,
   ) => Promise<CanopyCloudAiCreditsState>;
-  /**
-   * Probe whether the connected cloud account holds the `data_sync_control`
-   * capability via `GET /api/v1/entitlements` (CAN-1037 / T21). The
-   * capability no longer gates sharing on the desktop; the result is a plain
-   * projection (the subscription pill reads it). Never throws: a transient failure resolves
-   * with `resolved: false` so the caller keeps last-known-good; an unlinked
-   * account (404) resolves with `resolved: true, canDisableSharing: false`.
-   */
   loadCanopyCloudEntitlements: (
     scope?: AiCreditsScopeRequest,
   ) => Promise<CanopyCloudEntitlementsState>;
-  /** Watch this authorized owner's access invalidations; refetch before acting. */
   watchCanopyCloudModelLibrary?: (
     scope: AiCreditsScopeRequest | undefined,
     onChanged: (credentialsChanged?: boolean) => void,
   ) => () => void;
-  /** Read published notes for a stable version through the connected account. */
   loadCloudReleaseNotes: (
     version: string,
   ) => Promise<readonly ReleaseNotesEntry[] | null>;
-  /**
-   * Read the connected cloud account's work-digest cadences from
-   * `GET /api/v1/{brandNamespace}/account/digest-preferences`. Never throws:
-   * no account or a 404 (digests flag off) resolves with `available: false`,
-   * and a transient failure resolves with `resolved: false`.
-   */
   loadCloudDigestPreferences: () => Promise<CloudDigestPreferencesState>;
-  /**
-   * Write the connected cloud account's work-digest preferences. All three
-   * cadence booleans are required, so callers send the complete object and use
-   * the returned (server-projected) preferences as the new state.
-   *
-   * The anchor fields are OPTIONAL on the wire even though this API sends them:
-   * the route preserves a stored anchor the client omits rather than resetting
-   * it to the default, which is what keeps an already-shipped desktop build
-   * that PATCHes only the three booleans from clobbering an anchor the user
-   * chose on the web.
-   */
   saveCloudDigestPreferences: (
     preferences: CloudDigestPreferences,
   ) => Promise<CloudDigestPreferencesState>;
-  /**
-   * Read the connected account's "Updates to things I've installed" email
-   * preference from `GET /api/v1/account/notification-preferences`. Rejects
-   * when there is no real value (no or guest account, offline, malformed
-   * response), so callers show a locked state instead of a default.
-   */
-  loadInstallUpdateEmailPreference: () => Promise<InstallUpdateEmailPreference>;
-  /**
-   * Write the preference with a partial PATCH and resolve with the value the
-   * server returned. Rejects on any failure or an invalid payload.
-   */
-  saveInstallUpdateEmailPreference: (
-    preference: InstallUpdateEmailPreference,
-  ) => Promise<InstallUpdateEmailPreference>;
-  /**
-   * Read the connected account's "Artifacts shared with me" email preference
-   * from `GET /api/v1/account/notification-preferences/artifact-share-emails`.
-   * Resolves `{ available: false }` when the setting does not exist for the
-   * account (no or guest account, local-only build, shared artifacts off, an
-   * older server). Rejects on any other failure (offline, malformed
-   * response), so callers show a locked state instead of a default.
-   */
-  loadArtifactShareEmailPreference: () => Promise<ArtifactShareEmailPreferenceState>;
-  /**
-   * Write the preference and resolve with the value the server returned.
-   * Rejects on any failure, an unavailable setting included, or an invalid
-   * payload.
-   */
-  saveArtifactShareEmailPreference: (
-    preference: ArtifactShareEmailPreference,
-  ) => Promise<ArtifactShareEmailPreference>;
-  /**
-   * Probe whether the connected account has activated the mobile app. Never
-   * throws; transient failures resolve with `resolved: false`.
-   */
   loadCanopyCloudMobileActivation: (
     options?: MobileActivationLoadOptions,
   ) => Promise<MobileActivationState>;
-  /**
-   * Load the consolidated native-billing availability signal for the
-   * usage-exhausted CTA + model picker (CAN-1235): the source-agnostic personal
-   * balance eligibility (native OR already-linked UD) plus per-org spendable
-   * headroom, and the native pricing URL. Never throws — a disconnected account
-   * or transient failure resolves to an all-false, uncovered payload.
-   */
   loadNativeAiCreditsAvailability: (
     scope?: AiCreditsScopeRequest,
   ) => Promise<NativeAiCreditsAvailability>;
-  /**
-   * Re-probe the signed-in account against Canopy Cloud to refresh
-   * `organizations` + `enforcedSettings`, persist the snapshot, apply any
-   * org-enforced settings, then resolve with the refreshed public state.
-   *
-   * Unlike {@link loadCanopyCloudAccount} this DOES contact Canopy Cloud. It is
-   * meant to be fired when a settings surface that shows enforcement opens, so
-   * the user sees up-to-date locks without waiting for the periodic re-probe.
-   * No-ops (returns the cached state) when signed out or offline.
-   */
   refreshCanopyCloudEnforcedSettings: () => Promise<CanopyCloudAccountPublicState>;
-  /** Local session invalidation; reread account state on assertion and removal. */
   onCanopyCloudSessionStatus: (cb: () => void) => () => void;
-  /**
-   * Read the persisted Canopy Cloud API key for the Accounts settings input.
-   *
-   * Does NOT contact Canopy Cloud. Returns an empty string when no key is saved
-   * or secure storage is unavailable.
-   */
   loadCanopyCloudApiKey: () => Promise<string>;
-  /**
-   * Re-check the OS credential store for a secure storage notice, so the
-   * following reload sees its current state. `retry` is the person's Try
-   * again; `shown` runs when a notice appears and is throttled in main.
-   * Linux only; resolves `{ changed: false }` on macOS and Windows.
-   */
   recheckSecureStorage: (
     request: SecureStorageRecheckRequest,
   ) => Promise<SecureStorageRecheckResult>;
-  /**
-   * Validate `apiKey` against the configured Canopy Cloud base URL and, on
-   * success, persist the entry to secure storage. The handler:
-   *
-   * - Runs the same probe as {@link validateCanopyCloudApiKey} internally.
-   * - Only writes to secure storage when the probe returns
-   *   `authenticated === true`, `account` is non-null, and
-   *   `missingCapabilities` is empty.
-   * - On failure, leaves the previous saved entry (if any) untouched and
-   *   returns the unchanged `CanopyCloudAccountPublicState` alongside the
-   *   probe result so the renderer can render `status.error` /
-   *   `status.missingCapabilities` without losing the prior credential.
-   */
   saveCanopyCloudApiKey: (request: { apiKey: string }) => Promise<{
     status: CanopyServerStatus;
     account: CanopyCloudAccountPublicState;
   }>;
-  /**
-   * Delete the persisted Canopy Cloud entry and return the resulting
-   * `CanopyCloudAccountPublicState` (`hasApiKey: false`, `capabilities: []`,
-   * `account: undefined`).
-   */
   clearCanopyCloudApiKey: () => Promise<CanopyCloudAccountPublicState>;
-  /**
-   * Start the browser-based OAuth authorization-code sign-in for Canopy Cloud.
-   *
-   * Opens the hosted `/desktop-auth` page in the system browser, runs the PKCE
-   * loopback handshake, exchanges the authorization code for a desktop API key,
-   * persists it, and resolves with the resulting probe `status` (with
-   * `status.authenticated === true` on success) alongside the renderer-safe
-   * `account` state. The raw token never crosses this boundary.
-   */
   startCanopyCloudOAuthLogin: () => Promise<{
     status: CanopyServerStatus;
     account: CanopyCloudAccountPublicState;
-    /**
-     * Present only when the sign-in upgraded a guest session (CAN-934): `true`
-     * when the guest's data was merged onto the real account, `false` when the
-     * merge failed (sign-in still succeeded — fail open). Absent otherwise, so
-     * the renderer can show a non-blocking "previous guest data not merged"
-     * notice only when it is explicitly `false`.
-     */
     guestDataMerged?: boolean;
   }>;
-  /**
-   * What the connected server offers the in-app account screen (CAN-10018):
-   * `direct` with its methods, or `legacy` for an older or unreachable server,
-   * which keeps the browser login above.
-   */
   getCanopyCloudSignInMethods: () => Promise<CanopyCloudSignInMethods>;
-  /**
-   * One step of the in-app account screen (CAN-10018): start a provider
-   * sign-in, the legacy browser sign-in, an email step, or the second factor.
-   * Desktop main keeps every credential, code, challenge and PKCE verifier;
-   * the renderer gets only the outcome.
-   */
   canopyCloudSignInStep: (
     request: CanopyCloudSignInRequest,
   ) => Promise<CanopyCloudSignInResult>;
-  /**
-   * Record first-run guest consent and mint (or idempotently reuse) a
-   * device-scoped guest session (CAN-934). The saved guest credential satisfies
-   * the Cloud sign-in gate. When the mint cannot complete because the device is
-   * offline, consent is still recorded and the returned state stays
-   * unconnected (`hasApiKey === false`) so a later call can retry the mint.
-   * Passing no `consent` retries a mint using previously-recorded consent.
-   */
   startCanopyGuestSession: (
     consent?: CanopyGuestConsent,
   ) => Promise<CanopyCloudAccountPublicState>;
-  /**
-   * Cancel an in-progress OAuth sign-in started by
-   * {@link startCanopyCloudOAuthLogin}, tearing down the loopback callback
-   * server and any pending exchange. A no-op when no login is in progress.
-   */
   cancelCanopyCloudOAuthLogin: () => Promise<void>;
-  /**
-   * Disconnect the saved Canopy Cloud account and return the resulting
-   * `CanopyCloudAccountPublicState`. OAuth-created desktop keys are revoked
-   * best-effort against the cloud; manual keys are only removed locally. This
-   * supersedes {@link clearCanopyCloudApiKey}, which remains as an alias for
-   * older callers.
-   */
   disconnectCanopyCloudAccount: () => Promise<CanopyCloudAccountPublicState>;
-  /** Backup and remove an authoritative cloud credential only while unreadable. */
   resetUnreadableCanopyCloudAccount: () => Promise<ResetUnreadableCanopyCloudAccountResult>;
-  /**
-   * Probe Canopy Cloud with a candidate (`request.apiKey`) or the saved entry
-   * (when `request.apiKey` is empty/omitted) and report authentication,
-   * advertised capabilities, missing required capabilities, and the resolved
-   * account.
-   *
-   * This method is read-only: it MUST NEVER write to the secure store,
-   * regardless of outcome. The renderer uses it for the Accounts tab's
-   * "Validating…" preview and for re-checking an already saved key without
-   * re-entering it.
-   */
-  validateCanopyCloudApiKey: (request: {
-    apiKey?: string;
-  }) => Promise<CanopyServerStatus>;
   cli: CliApi;
   detectApps: () => Promise<DetectedApp[]>;
   refreshDetectedApps: () => Promise<DetectedApp[]>;
   openInApp: (request: OpenInAppRequest) => Promise<void>;
-  /**
-   * The file's path on this computer, or `''` when it has none (a file built
-   * in the browser, or any file in a window that shows another computer).
-   */
   getPathForFile: (file: File) => string;
-  /**
-   * Paths the backend can open for dropped files. In a window that shows
-   * another computer, the files are uploaded there first.
-   */
   getPathsForFiles: (files: ReadonlyArray<File>) => Promise<string[]>;
   getWorktreePath: (request: GetWorktreePathRequest) => Promise<string>;
   listWorktreeRepoEntries: (
     request: ListWorktreeRepoEntriesRequest,
   ) => Promise<WorktreeRepoEntryData[]>;
   showInFinder: (request: ShowInFinderRequest) => Promise<void>;
-  /**
-   * Open a local file with the OS default handler (the user's default browser
-   * for HTML, the default image viewer for images, etc.). Used by file tabs
-   * that offer an "Open in browser" / "Open externally" affordance.
-   */
   openExternalFile: (request: OpenExternalFileRequest) => Promise<void>;
+  openChatLinkInDefaultApp: (
+    request: ChatLinkDefaultAppRequest,
+  ) => Promise<ChatLinkDefaultAppResult>;
   readFilePreview: {
     (
       request: WorkflowAttachmentPreviewRequest,
@@ -17008,7 +10739,6 @@ export interface CanopyApi {
   activity: ActivityPanelApi;
   chat: ChatApi;
   approvals: ApprovalsApi;
-  /** Optional so renderer tests and older preload stubs that omit them still typecheck. */
   cursorApprovalCheck?: CursorApprovalCheckApi;
   cursorConnection?: CursorConnectionApi;
   copilotConnection?: CopilotConnectionApi;
@@ -17017,67 +10747,29 @@ export interface CanopyApi {
   accountProxy?: AccountProxyApi;
   chatProject: ChatProjectApi;
   standaloneChat: StandaloneChatApi;
-  /** Archived worktree/work-entry reads and mutations. */
   archivedContainers: ArchivedContainersApi;
-  /**
-   * Renderer surface for the Cmd+K unified fuzzy chat search. Mirrors the IPC
-   * channels declared under `IPC_CHANNELS.chatSearch*` — see
-   * {@link ChatSearchApi}.
-   */
   chatSearch: ChatSearchApi;
   github: GitHubApi;
   update: UpdateApi;
   telemetrySync: TelemetrySyncApi;
   observability: ObservabilityApi;
   voice: VoiceApi;
-  /** Desktop voice mode (development builds; older preloads lack it). */
   voiceCall?: VoiceCallApi;
   globalFocusShortcut: GlobalFocusShortcutApi;
-  /** Unsaved-edit close and quit guard (CAN-4072). See {@link AppWindowApi}. */
   appWindow: AppWindowApi;
-  /** Launch at sign-in (CAN-3449). See {@link LaunchAtLoginApi}. */
   launchAtLogin: LaunchAtLoginApi;
-  /** Local background service health (CAN-5541). See {@link BackgroundServiceApi}. */
   backgroundService: BackgroundServiceApi;
   w5Recovery: W5RecoveryApi;
-  /**
-   * Shared artifacts (CAN-8018): main reads, prepares and publishes; the
-   * renderer sends locators. Absent from Remote Control. See
-   * {@link SharedArtifactsApi}.
-   */
   sharedArtifacts: SharedArtifactsApi;
-  /** Live share (CAN-10120). See {@link LiveShareApi}. */
   liveShare: LiveShareApi;
-  /** Codex speed capability projection. See {@link CodexSpeedApi}. */
   codexSpeed: CodexSpeedApi;
   terminal: TerminalApi;
-  /** This window's own daemon terminal connection (CAN-8069). */
   terminalWindow: TerminalWindowApi;
-  /**
-   * Share a finished agent session as a run to Canopy Cloud (CAN-395).
-   * See {@link RunsApi}.
-   */
   runs: RunsApi;
-  /**
-   * Per-worktree VS Code-style panel grid layout persistence (Phase 5).
-   * Load/save/delete of `worktree-data/{worktreeId}/panel-layout.json` —
-   * see {@link PanelLayoutApi}.
-   */
   panelLayout: PanelLayoutApi;
-  /** Device-to-device remote control: machine picker, pairing, remote windows. */
   remoteControl: RemoteControlApi;
-  /**
-   * A named paired computer, for the main window's one-window work
-   * (CAN-7761). Absent in a window that shows another computer.
-   */
   pairedComputers?: PairedComputersApi;
-  /**
-   * Workspace items — Notes/Prompts/Attachments shared activity cards for
-   * Code and Cowork workspaces. See {@link WorkspaceItemsApi}.
-   */
   workspaceItems: WorkspaceItemsApi;
-  /** Personal/organization navigation context (CAN-2952). */
-  /** Live managed delegates per root chat and user stop controls. */
   managedDelegation: ManagedDelegationApi;
   nativeSubagents: NativeSubagentsApi;
   foreignActivity: {
@@ -17088,28 +10780,19 @@ export interface CanopyApi {
   };
   workspaceContext: WorkspaceContextApi;
   referencePreview: ReferencePreviewApi;
-  /** Organization project catalog per context (CAN-2955). */
   orgProjects: OrgProjectsApi;
-  /** Cloud project identity of local workspaces (CAN-5190). */
   cloudProjects: CloudProjectsApi;
-  /** Cloud cowork chats over the web core (CAN-4185). */
   cloudChats: CloudChatsApi;
-  /** A desktop skill's or plugin's cloud copy (CAN-6176). */
   cloudCopy: CloudCopyApi;
   cloudReachBack: CloudReachBackApi;
-  /** Personal organization promotion and project bring-along (CAN-3706). */
   personalOrganizationUpgrade: PersonalOrganizationUpgradeApi;
-  /** Hosted account and organization settings through the main bridge. */
   accountOrganizationSettings: AccountOrganizationSettingsApi;
   recommendedConnectors?: RecommendedConnectorsApi;
   organizationSuggestedBots?: OrganizationSuggestedBotsApi;
-  /** The Agent Ledger of a work scope, read for the Ledger panel. */
   ledger: LedgerApi;
-  /** The observed cost of a work scope, read for the cost views. */
   cost: CostApi;
   workEntryAutoDelete: {
     list: () => Promise<WorkEntryAutoDeleteWorkspaceSnapshot[]>;
-    /** False when no arm was left to remove. */
     disarm: (request: WorkEntryAutoDeleteDisarmRequest) => Promise<boolean>;
     resolveBranch: (
       request: WorkEntryAutoDeleteResolveBranchRequest,
@@ -17121,122 +10804,37 @@ export interface CanopyApi {
   workEntries: WorkEntriesApi;
   sidebarItemGroups: {
     list: (scope: SidebarItemGroupScope) => Promise<SidebarItemGroup[]>;
-    create: (
-      request: SidebarItemGroupCreateRequest,
-    ) => Promise<SidebarItemGroup>;
-    update: (request: SidebarItemGroupUpdateRequest) => Promise<void>;
-    ungroup: (request: {
-      scope: SidebarItemGroupScope;
-      groupId: string;
-    }) => Promise<void>;
-    moveItem: (request: SidebarItemGroupMoveItemRequest) => Promise<void>;
-    moveGroup: (request: SidebarItemGroupMoveRequest) => Promise<void>;
     onChanged: (listener: (scope: SidebarItemGroupScope) => void) => () => void;
   };
-  /**
-   * In-app browser IPC surface. Lifecycle, navigation, capture, recording,
-   * and automation all flow through this namespace — see {@link BrowserApi}.
-   * The preload bridge is implemented in `apps/desktop-app/src/preload` and
-   * re-surfaced from its `index.d.ts`.
-   */
   browser: BrowserApi;
-  /**
-   * Native overlay layers above the in-app browser views. See
-   * {@link OverlayLayerApi}.
-   */
   overlayLayer: OverlayLayerApi;
-  /**
-   * Managed Claude Code terminal IPC surface. Lifecycle (launch/cleanup),
-   * state queries, and event subscriptions all flow through this namespace
-   * so renderer code never has to talk to {@link terminal} directly for
-   * Claude Code experience routing.
-   */
   claudeTerminal: ClaudeTerminalApi;
-  /**
-   * Ephemeral auth-login terminal IPC surface. Used exclusively by the
-   * Accounts settings modal to drive the bundled `claude` / `codex` login
-   * commands inside an xterm instance. Lifecycle is modal-scoped.
-   */
   authTerminal: AuthTerminalApi;
   codexLogin: CodexLoginApi;
   appAdvisor: AppAdvisorApi;
-  /**
-   * Renderer surface for the embedded pipeline-editor chat drawer's
-   * renderer-tool round-trip. See {@link PipelineEditorApi}.
-   */
   pipelineEditor: PipelineEditorApi;
   featureFlags: FeatureFlagsApi;
   experiments: LabsExperimentsApi;
-  /** The Bot proposal card's route (CAN-8133); this computer's windows only. */
   botProposals: BotProposalsApi;
-  /** A Bot chat's "Waiting for you" rows (CAN-10159); this computer's windows only. */
   botApprovals: BotApprovalsApi;
-  /**
-   * Bot registry change events (CAN-8304), the person's New Bot and Bot
-   * settings (CAN-7405); this computer's windows only.
-   */
+  botWork: BotWorkApi;
+  botDecisions: BotDecisionsApi;
+  botSignIns: BotSignInsApi;
   bots: BotsApi;
-  /** A workspace's organization skills and plugins (CAN-6237). */
   organizationCapabilities: OrganizationCapabilitiesApi;
-  /**
-   * Renderer surface for the automations (triggered activities) feature.
-   * Mirrors the IPC channels declared under `IPC_CHANNELS.automations*` —
-   * see {@link AutomationsApi}.
-   */
   automations: AutomationsApi;
-  /** Per-space notification choices (CAN-3615); see {@link SpaceNotificationsApi}. */
   spaceNotifications: SpaceNotificationsApi;
-  /**
-   * Renderer surface for the bulk Claude/Codex project import flow
-   * (CAN-2439). Mirrors the IPC channels declared under
-   * `IPC_CHANNELS.externalProjects*` — see {@link ExternalProjectsApi}.
-   */
   externalProjects: ExternalProjectsApi;
   scriptActions: ScriptActionsClient & {
     onChanged(listener: (context: ScriptActionsContext) => void): () => void;
     onFound(listener: (receipt: ScriptActionsAddReceipt) => void): () => void;
   };
-  repoRules: {
-    scan(request: RepoRulesScanRequest): Promise<RepoRulesScanResponse>;
-    apply(request: RepoRulesApplyRequest): Promise<RepoRulesApplyResponse>;
-    status(request: { workspaceId: string }): Promise<RepoRulesStatus>;
-    check(request: { workspaceId: string }): Promise<RepoRulesCheckResponse>;
-    preview(
-      request: RepoRulesPreviewRequest,
-    ): Promise<RepoRulesPreviewResponse>;
-  };
-  editorSetup: {
-    presence(request: RepoRulesScanRequest): Promise<EditorSetupPresence>;
-  };
-  /**
-   * Renderer surface for the Claude Workers page. Hydration, per-card actions,
-   * and the three lifecycle event subscriptions all flow through this
-   * namespace — see {@link WorkersApi}.
-   */
   workers: WorkersApi;
-  /**
-   * Renderer surface for the full-takeover Code Review experience. Mirrors
-   * the IPC channels declared under `IPC_CHANNELS.codeReview*` — see
-   * {@link CodeReviewApi}.
-   */
   codeReview: CodeReviewApi;
-  /**
-   * Persistent per-worktree annotations and comment threads attached to
-   * ordinary file tabs.
-   */
   fileAnnotations: FileAnnotationsApi;
-  /**
-   * Lists idle chats recorded in the usage-limited chats registry for the
-   * given provider, grouped by workspace. Backs the account-change resume
-   * modal shown after switching provider accounts.
-   */
   listUsageLimitedIdleChats: (
     req: ListUsageLimitedIdleChatsRequest,
   ) => Promise<ListUsageLimitedIdleChatsResponse>;
-  /**
-   * Resumes the given usage-limited chats (e.g. after an account change
-   * clears the provider's usage limit) and clears them from the registry.
-   */
   resumeUsageLimitedChats: (
     req: ResumeUsageLimitedChatsRequest,
   ) => Promise<ResumeUsageLimitedChatsResponse>;
@@ -17259,50 +10857,19 @@ export interface CanopyApi {
 }
 
 export interface DesktopSessionSnapshotArgs {
-  /** Opt-in complete chat inventory; omitted requests keep the shell-only cost. */
   includeChatSummaries?: boolean;
   workspaceLocalId?: string;
   worktreeLocalId?: string;
-  /**
-   * Reads one standalone chat: the snapshot's standalone chats are that chat
-   * only, with the turn end and questions read from its tabs file, as the
-   * Portal `standalone_chat` snapshot reads them. Older hosts ignore it.
-   */
   standaloneChatLocalId?: string;
-  /**
-   * Only the computer's own notices (CAN-7061), read without the workspace
-   * discovery that fails while the background service is down. Every row
-   * list is empty. Older hosts ignore it and build the full snapshot.
-   */
   noticesOnly?: boolean;
-  /**
-   * Chat summaries and standalone chats leave out each chat's model catalog
-   * and capability details (`availableModels`, `providerAvailability`,
-   * `pluginSelectionsDetail`, `claudeConnectorAvailability`,
-   * `inputDelivery`), for listings such as mobile Recent that read none of
-   * them. A full catalog on every
-   * summary made a large computer's snapshot pass what a phone reads at
-   * once. Top-level fields, including `availableModels`, are unchanged.
-   * Older hosts ignore it and send the full rows.
-   */
   compactChats?: boolean;
 }
 
-/**
- * Authoritative main-process experiment snapshots and preferences.
- */
-/**
- * Renderer bridge for a workspace's organization layer: the organization's
- * shared skills and plugins its chats inherit (CAN-6237). Main owns the
- * layer; the renderer reads it for the composer and the pickers.
- */
 export interface OrganizationCapabilitiesApi {
-  /** The layer of the chat's workspace; null outside an organization workspace or when none is known. */
   getLayer(
     projectId: string,
     worktreeId: string,
   ): Promise<OrganizationLayerView | null>;
-  /** Called with a workspace whose layer changed; read it again. */
   onLayerChanged(cb: (workspaceId: string) => void): () => void;
 }
 
@@ -17316,7 +10883,6 @@ export interface LabsExperimentsApi {
   ): () => void;
 }
 
-/** Renderer bridge for client-visible feature flags. */
 export interface FeatureFlagsApi {
   getSnapshot: () => Promise<FeatureFlagSnapshot>;
   refreshContext: () => Promise<FeatureFlagSnapshot>;
@@ -17325,10 +10891,6 @@ export interface FeatureFlagsApi {
   ) => () => void;
 }
 
-/**
- * Identifies a single voice capture session. Generated by the renderer and
- * echoed on every event so races between sessions can be disambiguated.
- */
 export interface VoiceStartRequest {
   sessionId: string;
 }
@@ -17339,7 +10901,6 @@ export interface VoiceStartResponse {
 
 export interface VoicePushAudioRequest {
   sessionId: string;
-  /** 16 kHz mono signed 16-bit little-endian PCM, chunked by the renderer. */
   pcm: ArrayBuffer;
 }
 
@@ -17352,30 +10913,15 @@ export interface VoiceCancelRequest {
 }
 
 export interface VoiceOpenSettingsRequest {
-  /**
-   * macOS `x-apple.systempreferences:` deep-link. Only URLs with this scheme
-   * are accepted by the main-process handler.
-   */
   url: string;
 }
 
 export interface VoiceIsSupportedResponse {
   supported: boolean;
   reason?: string;
-  /**
-   * Linux only: why the helper can't run. `model-missing` means the speech
-   * model isn't downloaded yet, which the composer explains on click instead
-   * of hiding the microphone.
-   */
-  code?: 'model-missing' | 'cpu-unsupported';
+  code?: 'model-missing';
 }
 
-/**
- * macOS microphone access status. Mirrors Electron's
- * `systemPreferences.getMediaAccessStatus('microphone')` return values, with
- * an added `'unavailable'` for platforms where the query is not supported
- * (e.g. Linux) or when the query itself fails.
- */
 export type VoiceMicrophoneAccess =
   | 'granted'
   | 'denied'
@@ -17384,11 +10930,6 @@ export type VoiceMicrophoneAccess =
   | 'unknown'
   | 'unavailable';
 
-/**
- * What dictation needs from the operating system: only the microphone. The
- * speech engine runs in the app, so there is no Speech Recognition
- * permission to ask for.
- */
 export interface VoiceSystemAccessResponse {
   microphone: VoiceMicrophoneAccess;
 }
@@ -17399,18 +10940,10 @@ export type VoiceEventPayload =
   | { type: 'stopped'; sessionId: string }
   | { type: 'error'; sessionId: string; message: string };
 
-/**
- * Desktop voice mode: talk with this computer through its own microphone
- * and speakers. `capabilities` says whether it can start; events use the
- * phone call's shapes. Only this computer's own windows reach it.
- */
 export interface VoiceCallApi {
   capabilities(): Promise<VoiceCallCapabilities>;
-  /** Voice mode in `target`'s composer; null on Home (CAN-8468). */
   start(target: VoiceChatTarget | null): Promise<VoiceLocalStartResult>;
-  /** Moves voice mode to the chat Home's first turn opened. */
   retarget(callId: string, target: VoiceChatTarget): Promise<void>;
-  /** How Home's send of its first spoken turn went (CAN-8638). */
   reportHomeSend(callId: string, outcome: VoiceHomeSendOutcome): Promise<void>;
   stop(callId: string): Promise<void>;
   control(
@@ -17423,79 +10956,40 @@ export interface VoiceCallApi {
     send: boolean,
   ): Promise<void>;
   onEvent(callback: (event: VoiceCallEvent) => void): () => void;
-  /** Media commands for the window that holds the call's audio. */
   onMediaCommand(callback: (command: VoiceMediaCommand) => void): () => void;
   reportMedia(event: VoiceMediaEvent): void;
 }
 
 export interface VoiceApi {
   isSupported: () => Promise<VoiceIsSupportedResponse>;
-  /**
-   * Checks support again. Used by the Dictation settings row when the
-   * speech model was downloaded or removed while it showed.
-   */
   recheckSupported: () => Promise<VoiceIsSupportedResponse>;
-  /**
-   * Query the current macOS microphone privacy status. Returns
-   * `'unavailable'` on non-macOS platforms or when the query fails.
-   */
   getMicrophoneAccess: () => Promise<VoiceMicrophoneAccess>;
-  /**
-   * Asks for microphone access while macOS has not decided yet, and returns
-   * the microphone privacy status (always granted on Linux).
-   */
   requestSystemAccess: () => Promise<VoiceSystemAccessResponse>;
   start: (request: VoiceStartRequest) => Promise<VoiceStartResponse>;
   pushAudio: (request: VoicePushAudioRequest) => Promise<void>;
   stop: (request: VoiceStopRequest) => Promise<void>;
   cancel: (request: VoiceCancelRequest) => Promise<void>;
   onEvent: (cb: (event: VoiceEventPayload) => void) => () => void;
-  /**
-   * Opens a macOS System Settings pane via `x-apple.systempreferences:` URL.
-   * Used by the error-recovery modal to deep-link to the right privacy or
-   * keyboard pane.
-   */
   openSettings: (request: VoiceOpenSettingsRequest) => Promise<void>;
-  /**
-   * The speech model the Linux dictation helper needs, projected from
-   * `core.dictation.*`. Other hosts report `unsupported`.
-   */
   speechModel: {
     status: () => Promise<DictationModelStatus>;
-    /** Starts downloading the model; resolves with the status once started. */
     install: () => Promise<DictationModelStatus>;
-    /** Stops a download, keeping its partial files and any older model. */
     cancel: () => Promise<DictationModelStatus>;
-    /** Stops a download and deletes every downloaded model. */
     remove: () => Promise<DictationModelStatus>;
   };
-  /**
-   * The voices read aloud speaks with, projected from `core.voice.*`
-   * (CAN-8467). Reports `unsupported` while voice features are off.
-   */
   voiceModel: {
     status: () => Promise<VoiceModelStatus>;
-    /** Starts downloading the voices; resolves with the status once started. */
     install: () => Promise<VoiceModelStatus>;
-    /** Stops a download, keeping its partial files. */
     cancel: () => Promise<VoiceModelStatus>;
-    /** Stops a download and deletes the voices. */
     remove: () => Promise<VoiceModelStatus>;
   };
-  /**
-   * This window's read aloud sessions (CAN-8467). A session's audio port
-   * reaches the page as a `READ_ALOUD_PORT_MESSAGE` window message, only
-   * while the page listens for events.
-   */
   readAloud: {
     start: (request: {
       readonly sessionId: string;
       readonly sentences: readonly string[];
-      /** The reply's chat, whose work owner pays for a paid voice. */
       readonly chat?: VoiceChatTarget;
     }) => Promise<void>;
     stop: (sessionId: string) => Promise<void>;
-    /** The page played the session's last sentence. */
     played: (sessionId: string) => Promise<void>;
     onEvent: (cb: (event: ReadAloudEvent) => void) => () => void;
   };
@@ -17506,7 +11000,6 @@ export interface ChatProjectApi {
   checkFolder(req: { projectId: string }): Promise<CoworkFolderStatus>;
   revealFolderLocation(req: { projectId: string }): Promise<void>;
   list(): Promise<ChatProjectListResponse>;
-  /** Ensure the selected organization's bound default Chats workspace. */
   ensureOrgDefaultCoworkWorkspace(organizationId: string): Promise<void>;
   getOrgDefaultCoworkEligibility(
     organizationId: string,
@@ -17516,7 +11009,6 @@ export interface ChatProjectApi {
   listSharedTemplates(
     request?: ListWorkspaceTemplateSharesRequest,
   ): Promise<ListWorkspaceTemplateSharesResponse>;
-  /** Create (or resume) a member-owned organization Cowork project (CAN-3453). */
   createOrgCowork(
     req: CreateOrgCoworkProjectRequest,
   ): Promise<CreateOrgCoworkProjectResult>;
@@ -17561,7 +11053,6 @@ export interface ChatProjectApi {
   ): Promise<SaveChatProjectClaudeMdResult>;
 }
 
-/** Complete, stable runtime page vocabulary shared by schemas and discovery. */
 export const NAVIGATION_PAGE_MAP: { readonly [Page in NavigationPage]: Page } =
   {
     main: 'main',
@@ -17582,24 +11073,13 @@ export const NAVIGATION_PAGE_MAP: { readonly [Page in NavigationPage]: Page } =
     workers: 'workers',
     'shared-artifacts': 'shared-artifacts',
     bots: 'bots',
+    decisions: 'decisions',
     feed: 'feed',
     'hosted-page': 'hosted-page',
-    'header-states': 'header-states',
-    'worktree-states': 'worktree-states',
-    'activity-states': 'activity-states',
-    'message-bubble-states': 'message-bubble-states',
     'change-review': 'change-review',
-    'notice-states': 'notice-states',
     'mcp-account-connections': 'mcp-account-connections',
   };
 
-/**
- * Canonical declaration of the Settings dialog's section keys. Lives in
- * shared types so the App Advisor action union can target settings sections
- * without duplicating the literal list. The renderer's `SettingsNav`
- * re-exports this alias so settings code keeps importing
- * `SettingsSection` from `@/components/settings/SettingsNav`.
- */
 export type SettingsSection =
   | 'memory'
   | 'canopy'
@@ -17609,7 +11089,6 @@ export type SettingsSection =
   | 'notifications'
   | 'account'
   | 'privacy'
-  /** Device-to-device remote access (pairing and controlling computers). */
   | 'remote-access'
   | 'chat'
   | 'instructions'
@@ -17621,67 +11100,31 @@ export type SettingsSection =
   | 'files'
   | 'plan-detection'
   | 'dictation'
-  /** Read aloud, its voices and Dictation (CAN-8467), while voice is on. */
   | 'voice'
   | 'codex'
   | 'claude'
   | 'ollama'
   | 'account-proxy'
   | 'git'
-  /** Linear: the API key and agent access through its MCP server. */
   | 'linear'
+  | 'jira'
   | 'applications'
   | 'mcp'
   | 'approvals'
-  | 'code-graph'
   | 'experiments'
-  /**
-   * Settings → Environments: the editor for environments, their variables,
-   * and their runtime assignments (CAN-4269). The {@link NavigationPage}
-   * value `'environments'` is kept as an alias that opens this section.
-   */
   | 'environment'
   | 'feedback'
   | 'legal';
 
-/**
- * Legacy {@link SettingsSection} value retained for backwards compatibility
- * with persisted deep links / external openers that still use the
- * `'pipeline-advisor'` key. Renderer entry points must call
- * `resolveSettingsSection` to migrate this value to its modern equivalent
- * (`'app-advisor'`).
- */
 export type LegacySettingsSection = 'pipeline-advisor';
 
-/**
- * Serializable JSON-only value transported across the App Advisor IPC
- * boundary. The strict shape rules out classes, functions, dates, etc., so
- * the renderer and main process cannot accidentally exchange non-clonable
- * payloads.
- */
 export type AppAdvisorJson = AgentJson;
 
-/**
- * Closed union of actions the App Advisor (or the UI itself) can dispatch
- * against the renderer. Shared between the renderer dispatcher and the
- * main-process tool runtime so both sides agree on the payload of every
- * action without redeclaring the union.
- *
- * Renderer-internal narrowing predicates and handlers live in the renderer
- * (`lib/app-actions/types.ts`), but they re-export from this union rather
- * than redeclaring it.
- */
 type PanelAddTabAction = {
   type: 'panel.add_tab';
   groupId?: string;
 } & (
   | {
-      /**
-       * Kinds that bind an instance take their own branch below.
-       * `pipeline-execution` and `subagent-chat` are deliberately absent from
-       * every branch: a run panel opens from its run and a subagent chat panel
-       * opens from its subagent, never as a blank tab.
-       */
       kind: Exclude<
         PanelKind,
         | 'chat'
@@ -17696,40 +11139,23 @@ type PanelAddTabAction = {
         | 'chat-visuals'
         | 'session-breakdown'
         | 'mod-pane'
+        | 'bot-work'
       >;
     }
+  | { kind: 'bot-work'; groupId?: never }
   | { kind: 'chat'; chatTabId: string }
-  /**
-   * One pane a Claude Mod has open in a chat of the selected worktree. An
-   * open panel for the pane is revealed where it is.
-   */
   | { kind: 'mod-pane'; chatId: string; paneId: string }
-  /**
-   * One chat's Session breakdown. An open breakdown for the
-   * chat is revealed where it is instead of being added again.
-   */
   | { kind: 'session-breakdown'; chatId: string }
   | {
-      /**
-       * The selected worktree's Chat visuals panel, showing the visuals of
-       * the chat whose tab is `chatTabId`. It opens beside that chat, and an
-       * open panel is pointed at the chat and revealed where it is.
-       */
       kind: 'chat-visuals';
       chatTabId: string;
     }
   | {
-      /**
-       * A tracked plan of the selected worktree: its document (`plan`) or
-       * its diagram on its own (`plan-diagram`). An open panel for the plan
-       * is revealed where it is instead of being added again.
-       */
       kind: 'plan' | 'plan-diagram';
       planId: string;
     }
   | {
       kind: 'file-diff';
-      /** Omit both bindings to create a new empty file tab. */
       fileTabId?: string;
       filePath?: string;
     }
@@ -17747,10 +11173,10 @@ export type AppAdvisorAction =
   | BotAction
   | BotsProposeAction
   | BotMonitorAction
+  | BotDecisionAction
   | ChatSendAction
   | ProjectMessageControlAction
   | ChatCreationAction
-  | AppAdvisorCodeGraphAction
   | { type: 'sidebar.item_groups.list'; scope: SidebarItemGroupScope }
   | {
       type: 'sidebar.item_groups.list_items';
@@ -17785,12 +11211,6 @@ export type AppAdvisorAction =
     }
   | {
       type: 'sharing.open_dialog';
-      /**
-       * An agent sends an artifact target as `SharingArtifactAgentTarget`;
-       * main resolves it with the calling chat's scope and presents the
-       * window a `SharingArtifactResolvedTarget` (CAN-8018). A Bot target
-       * (CAN-9548) only opens that Bot's Share dialog.
-       */
       target:
         | ShareTarget
         | { kind: 'skill'; name: string; sourceId?: string }
@@ -17802,13 +11222,13 @@ export type AppAdvisorAction =
       type: 'navigation.go_to_page';
       page: NavigationPage;
       tab?: 'scheduled' | 'watchers' | 'shared';
+      decisionId?: string;
     }
   | {
       type: 'navigation.open_chat_turn';
       projectId: string;
       worktreeId?: string;
       chatId: string;
-      /** Focuses this user turn; omitted opens the chat without one. */
       userMessageId?: string;
     }
   | { type: 'navigation.go_back' }
@@ -17817,15 +11237,8 @@ export type AppAdvisorAction =
   | {
       type: 'navigation.open_workspace_settings';
       workspaceId: string;
-      tab?:
-        | 'details'
-        | 'repositories'
-        | 'scripts'
-        | 'hooks'
-        | 'environment'
-        | 'code-graph';
+      tab?: 'details' | 'repositories' | 'scripts' | 'hooks' | 'environment';
     }
-  | { type: 'navigation.open_code_graph'; workspaceId: string }
   | { type: 'navigation.open_customize_sidebar' }
   | { type: 'navigation.close_settings' }
   | { type: 'navigation.open_import_projects' }
@@ -17837,7 +11250,6 @@ export type AppAdvisorAction =
       type: 'file-tree.set_search';
       projectId: string;
       worktreeId: string;
-      /** A blank query closes the explorer search tray. */
       query: string;
     }
   | {
@@ -17881,7 +11293,6 @@ export type AppAdvisorAction =
   | {
       type: 'preferences.set_global_plugin_selections';
       selections: ChatTabPluginSelections;
-      /** The revision preferences.get_global_plugin_selections answered (CAN-6002). */
       expectedRevision: number;
     }
   | { type: 'chat.set_harness'; pickerId: string; harness: ModelHarness }
@@ -17900,12 +11311,6 @@ export type AppAdvisorAction =
       type: 'opencode.connection';
       operation: 'status' | 'models' | 'connect' | 'cancel' | 'disconnect';
     }
-  /**
-   * Read the account proxy: connection, accounts, limits, and routing.
-   * Read-only by design: connecting needs the management key, and turning
-   * off or removing an account changes a shared server, so those stay with
-   * the user in Settings > Multi-account proxy.
-   */
   | { type: 'account_proxy.status'; refresh?: boolean }
   | {
       type: 'account_proxy.set_routing';
@@ -17914,15 +11319,9 @@ export type AppAdvisorAction =
       keepChatOnOneAccount?: boolean;
     }
   | { type: 'settings.personalCatalog.set'; enabled: boolean }
-  /** Paired computers and whether this one accepts control (no pairing codes). */
   | { type: 'remote_control.get_state' }
-  /** Opens a paired computer's window; null focuses this computer. */
   | { type: 'remote_control.open_computer'; deviceId: string | null }
   | { type: 'remote_control.set_allow_incoming'; enabled: boolean }
-  /**
-   * Open the privacy opt-in confirmation (CAN-3383). Never saves: the user
-   * reviews the disclosure and chooses Share or Cancel in the sheet.
-   */
   | {
       type: 'settings.review_privacy_opt_in';
       feature: DataSharingOptInFeature;
@@ -17930,18 +11329,11 @@ export type AppAdvisorAction =
     }
   | { type: 'settings.set_local_memory_enabled'; enabled: boolean }
   | { type: 'settings.set_ledger_agent_recording_enabled'; enabled: boolean }
-  /** Settings → Plugins → "Suggest skills for repeated requests" (CAN-385). */
   | { type: 'settings.set_skill_suggestions_enabled'; enabled: boolean }
-  /**
-   * Local memory model: the same model and thinking preferences as the Memory
-   * model row on the Memory settings tab.
-   */
   | { type: 'settings.get_local_memory_model' }
   | {
       type: 'settings.set_local_memory_model';
-      /** Model id or alias offered by the Memory model row. */
       model: ChatModel;
-      /** Defaults to the saved level, adjusted to what the model supports. */
       thinkingLevel?: ThinkingLevel;
     }
   | { type: 'settings.get_claude_max_turns' }
@@ -17952,10 +11344,6 @@ export type AppAdvisorAction =
       thinkingLevel?: ThinkingLevel;
     }
   | { type: 'settings.set_claude_max_turns'; maxTurns: number | null }
-  /**
-   * Launch at sign-in (CAN-3449): registers or removes the app with the OS,
-   * the same as the Startup toggle on the General settings tab.
-   */
   | { type: 'settings.set_launch_at_login'; enabled: boolean }
   | {
       type: 'settings.set_managed_delegation_mode';
@@ -17965,41 +11353,19 @@ export type AppAdvisorAction =
       type: 'settings.set_managed_delegation_max_depth';
       maxDepth: number;
     }
-  /**
-   * Switch the Personal/organization navigation context (CAN-2952). The
-   * organization must be one of the account's current memberships; the
-   * dispatcher routes through the same main-owned service as the sidebar.
-   */
   | { type: 'workspace_context.switch'; context: WorkspaceContext }
-  /** `workspaceId` names the project read with the user's memory; never the selected one. */
   | { type: 'memory.import_external'; workspaceId?: string }
-  /** Consolidates the user's memory, and the named project's when given. */
   | { type: 'memory.consolidate_now'; workspaceId?: string }
-  /**
-   * Destructive, so the target is explicit: a project rebuild names the
-   * project whose memory it replaces (`workspaceId`, required exactly when
-   * `scope` is `workspace`), and the dispatcher refuses a stale UI revision
-   * instead of following whatever project is selected later.
-   */
   | {
       type: 'memory.rebuild';
       scope: 'user' | 'workspace';
       workspaceId?: string;
     }
-  /**
-   * Read-only: lists one scope's memory snapshots, newest first.
-   * `workspaceId` is required exactly when `scope` is `workspace`.
-   */
   | {
       type: 'memory.list_snapshots';
       scope: 'user' | 'workspace';
       workspaceId?: string;
     }
-  /**
-   * Destructive, with the same explicit target and stale-revision guard as
-   * `memory.rebuild`: replaces the scope's index and topics with
-   * `snapshotId` after snapshotting the state it replaces.
-   */
   | {
       type: 'memory.restore_snapshot';
       scope: 'user' | 'workspace';
@@ -18009,18 +11375,11 @@ export type AppAdvisorAction =
   | {
       type: 'settings.set_profile_role';
       role: ProfileRoleId;
-      /**
-       * Free-text detail, honored only when `role` is 'other'. Omitted or
-       * empty clears it; the main-process normalizer drops it for every other
-       * role.
-       */
       roleDetail?: string;
     }
   | { type: 'settings.open_memory_folder' }
   | { type: 'skills.open_manager' }
-  /** Open repeat-task skill suggestions, without example requests (CAN-385). */
   | { type: 'skill_suggestions.list' }
-  /** Open the Suggested skills window (CAN-385). */
   | { type: 'skill_suggestions.open' }
   | {
       type: 'skills.open_viewer';
@@ -18052,7 +11411,6 @@ export type AppAdvisorAction =
       description: string;
       body: string;
       extraMetadata?: Record<string, string>;
-      /** Supporting files to write beside SKILL.md (CAN-7498). */
       files?: CustomSkillActionFile[];
     }
   | {
@@ -18062,9 +11420,7 @@ export type AppAdvisorAction =
       description?: string;
       body?: string;
       extraMetadata?: Record<string, string>;
-      /** Supporting files to add or replace; others are kept (CAN-7498). */
       files?: CustomSkillActionFile[];
-      /** Supporting file paths to remove (CAN-7498). */
       removeFiles?: string[];
     }
   | {
@@ -18114,12 +11470,10 @@ export type AppAdvisorAction =
     }
   | {
       type: 'plugins.open_management';
-      /** Defaults to `installed` when omitted. */
       section?: PluginsManagementSectionId;
     }
   | {
       type: 'plugins.open_entry_detail';
-      /** Unified entry id from the Plugins UI-state snapshot. */
       entryId: string;
       intent?: 'view' | 'connect';
     }
@@ -18270,53 +11624,35 @@ export type AppAdvisorAction =
       type: 'worktree.create';
       workspaceId: string;
       baseWorktreeId?: string;
-      /** Create a fresh branch from this local or remote base branch. */
       baseBranch?: string;
       select?: boolean;
-      /**
-       * The task's name, applied as the worktree's label after it is created
-       * (CAN-10391).
-       */
       title?: string;
     }
   | {
       type: 'worktree.create_from_link';
       url: string;
       prompt?: string;
-      /**
-       * The task's name, applied as the worktree's label after it is created
-       * (CAN-10391).
-       */
+      startFrom?: string[];
       title?: string;
     }
   | {
       type: 'worktree.create_from';
       workspaceId: string;
-      source: 'branch' | 'pr' | 'linear';
+      source: 'branch' | 'pr' | 'issue' | 'linear';
+      provider?: string;
       reference: string;
-      /**
-       * Track this local or remote base while the resolved reference remains
-       * authoritative for checkout and branch naming.
-       */
       baseBranch?: string;
       select?: boolean;
-      /**
-       * The task's name, applied as the worktree's label after it is created
-       * (CAN-10391).
-       */
       title?: string;
     }
   | {
       type: 'worktree.set_base_branch';
       projectId: string;
       worktreeId: string;
-      /** Required for multi-repository workspaces; omitted for single-repo. */
       repoId?: string;
       baseBranch: string;
     }
   | {
-      /** Per-space notification choice (CAN-3615): a code worktree, or a
-       * Cowork Work Entry id in the worktree slot. `default` resets it. */
       type: 'worktree.set_notification_level';
       projectId: string;
       worktreeId: string;
@@ -18358,9 +11694,7 @@ export type AppAdvisorAction =
       type: 'worktree.split_temporary_workspace';
       workspaceId: string;
       worktreeId: string;
-      /** Per-repo selection keyed by repo id; missing repos default to split. */
       selections?: Record<string, SplitTemporaryWorkspaceSelection>;
-      /** Root-tied items handling must be chosen explicitly. */
       rootAction: 'archive' | 'delete';
     }
   | {
@@ -18369,21 +11703,16 @@ export type AppAdvisorAction =
       worktreeId: string;
     }
   | {
-      /** List the worktree's configured scripts with their run state. */
       type: 'worktree.list_scripts';
       projectId: string;
       worktreeId: string;
     }
   | {
-      /** Run one configured worktree script, optionally waiting for it. */
       type: 'worktree.run_script';
       projectId: string;
       worktreeId: string;
-      /** Script name or canonical script key. */
       scriptId: string;
-      /** Multi-repo only: "workspace-root", a repo id, or a unique repo name. */
       repo?: string;
-      /** Seconds to wait for the run to finish, 0–600. Defaults to 0. */
       waitSeconds?: number;
     }
   | {
@@ -18417,11 +11746,6 @@ export type AppAdvisorAction =
       type: 'worktree.run_git_action';
       projectId: string;
       worktreeId: string;
-      /**
-       * `merge-pr` merges the open pull request(s), or adds them to the merge
-       * queue when the base branch requires one. The result lists merged PRs
-       * in `mergedPrNumbers` and queued PRs in `enqueuedPrNumbers`.
-       */
       action:
         | 'create-pr'
         | 'commit'
@@ -18432,13 +11756,6 @@ export type AppAdvisorAction =
         | 'push'
         | 'pull';
       repoIds?: string[];
-      /**
-       * Only meaningful for the `merge-pr` action. Set true to merge a PR that
-       * has unresolved review comments. Required when the PR is in the
-       * unresolved-comments warning state; the dispatcher rejects the merge and
-       * instructs the assistant to pass this flag only after the user has
-       * confirmed they want to ignore the unresolved comments.
-       */
       ignoreUnresolvedCommentsWarning?: boolean;
     }
   | {
@@ -18450,33 +11767,24 @@ export type AppAdvisorAction =
       type: 'worktree.start_merge_conflict_resolution';
       projectId: string;
       worktreeId: string;
-      /** Optional repo id for the conflicted child repo in multi-repo workspaces. */
       repoId?: string;
-      /** Optional display name for the chat marker banner. */
       repoName?: string;
-      /** Optional branch name for the chat marker banner. */
       branchName?: string;
     }
   | {
       type: 'worktree.start_pr_comment_triage';
       projectId: string;
       worktreeId: string;
-      /** Optional repo id for the child repo in multi-repo workspaces. */
       repoId?: string;
-      /** Optional display name for the chat marker banner. */
       repoName?: string;
-      /** Optional branch name for the chat marker banner. */
       branchName?: string;
     }
   | {
       type: 'worktree.start_ci_check_fix';
       projectId: string;
       worktreeId: string;
-      /** Optional repo id for the child repo with failing CI in multi-repo workspaces. */
       repoId?: string;
-      /** Optional display name for the chat marker banner. */
       repoName?: string;
-      /** Optional branch name for the chat marker banner. */
       branchName?: string;
     }
   | {
@@ -18490,11 +11798,6 @@ export type AppAdvisorAction =
       worktreeId: string;
     }
   | {
-      /**
-       * Open the comments panel for a chat that has been shared as a run
-       * (CAN-397). Comments are server-authoritative, so this only routes the
-       * UI; the panel itself fetches through `runs:comments:*`.
-       */
       type: 'runs.open_comments';
       projectId: string;
       worktreeId: string;
@@ -18589,12 +11892,6 @@ export type AppAdvisorAction =
       chatId: string;
       taskId: string;
     }
-  /**
-   * Stops one managed delegation, and the tasks it started, as the user
-   * would from its card. `projectId`/`worktreeId`/`chatId` name the root
-   * chat that owns the delegation tree (a Cowork Work Entry id in the
-   * `worktreeId` slot).
-   */
   | {
       type: 'delegation.stop';
       projectId: string;
@@ -18608,18 +11905,12 @@ export type AppAdvisorAction =
   | ({
       type: 'delegation.worktree_summary';
     } & ManagedDelegationWorktreeSummaryRequest)
-  /** Stops every live managed delegation in a chat, at any depth. */
   | {
       type: 'delegation.stop_all';
       projectId: string;
       worktreeId: string;
       chatId: string;
     }
-  /**
-   * Reads an isolated delegate's changes from its retained worktree, as the
-   * card's Show changes does. `revision` is the delegate's starting commit
-   * (`isolatedWorkspace.revision` in its Delegate task results).
-   */
   | {
       type: 'delegation.read_changes';
       projectId: string;
@@ -18661,10 +11952,6 @@ export type AppAdvisorAction =
       worktreeId: string;
       chatId: string;
       text: string;
-      /**
-       * Accepted for compatibility. A send during worktree setup is held in
-       * main and shown as sent whether or not this is set.
-       */
       queueForSetup?: boolean;
       watchers?: AppAdvisorInlineWatcherSetup[];
     }
@@ -18721,12 +12008,6 @@ export type AppAdvisorAction =
       projectId?: string;
       worktreeId?: string;
       chatId?: string;
-      /**
-       * Target chat-interface surface. `'canopy'` selects the legacy
-       * Canopy-native chat; `'claude-code'` selects the managed terminal
-       * experience. The renderer enforces idle-gating — switching while
-       * either runtime is busy fails with a `chat_mode_busy` reason.
-       */
       mode: ChatInterfaceMode;
     }
   | {
@@ -18741,7 +12022,6 @@ export type AppAdvisorAction =
       projectId?: string;
       worktreeId?: string;
       chatId?: string;
-      /** Exact Codex speed: standard (Regular), fast, or ultrafast. */
       speed: CodexSpeed;
     }
   | {
@@ -18913,19 +12193,16 @@ export type AppAdvisorAction =
       projectId: string;
     }
   | {
-      /** Start a new App Advisor Work Entry whose only chat sends `text`. */
       type: 'advisor-chat.create_entry';
       title?: string;
       text: string;
     }
   | {
-      /** Start another App Advisor chat inside an existing Work Entry. */
       type: 'advisor-chat.create_chat';
       workEntryId: string;
       text: string;
     }
   | {
-      /** Send a user message to another existing App Advisor chat. */
       type: 'advisor-chat.send_message';
       workEntryId?: string;
       chatId: string;
@@ -19029,9 +12306,7 @@ export type AppAdvisorAction =
   | {
       type: 'archived.list';
       workspaceId: string;
-      /** Page size, 1-200; 50 when omitted. */
       limit?: number;
-      /** `nextCursor` from the previous page of the same list. */
       cursor?: string;
       locked?: boolean;
       olderThanDays?: number;
@@ -19041,7 +12316,6 @@ export type AppAdvisorAction =
       workspaceId: string;
     }
   | {
-      /** Opens the confirmation; only the user can authorize deletion. */
       type: 'archived.open_empty_trash';
       workspaceId: string;
     }
@@ -19068,7 +12342,6 @@ export type AppAdvisorAction =
   | {
       type: 'archived.set_locked';
       workspaceId: string;
-      /** Exactly one of containerId, containerIds and olderThanDays. */
       containerId?: string;
       containerIds?: string[];
       olderThanDays?: number;
@@ -19142,7 +12415,6 @@ export type AppAdvisorAction =
       shareScope: 'team' | 'organization';
       teamId?: string;
       organizationId?: string;
-      /** @deprecated Ignored: sharing keeps the local pipeline. Use `pipeline.delete`. */
       deleteLocal?: boolean;
       projectId?: string;
       worktreeId?: string;
@@ -19190,10 +12462,6 @@ export type AppAdvisorAction =
       type: 'pipeline.open_run';
       executionId: string;
       jobId?: string;
-      /**
-       * Optional owner hint (both or neither). The run's own recorded owner
-       * decides where it opens; a hint that disagrees is refused.
-       */
       projectId?: string;
       worktreeId?: string;
     }
@@ -19227,7 +12495,6 @@ export type AppAdvisorAction =
         | 'failure'
         | 'cancelled';
       limit?: number;
-      /** `cloud` lists the account's cloud runs (CAN-6354). */
       runOn?: 'local' | 'cloud';
     }
   | {
@@ -19308,10 +12575,6 @@ export type AppAdvisorAction =
   | { type: 'file.preview_search_close' }
   | { type: 'terminal.open'; projectId: string; worktreeId: string }
   | { type: 'terminal.close'; sessionId?: string }
-  // Panel-grid actions operate on the currently selected worktree's VS
-  // Code-style panel layout. `groupId` fields default to the active group
-  // when omitted; group/panel ids come from the `panels` slice of the
-  // current UI state snapshot.
   | {
       type: 'panel.split';
       groupId?: string;
@@ -19323,16 +12586,10 @@ export type AppAdvisorAction =
   | { type: 'panel.maximize'; groupId?: string; maximized: boolean }
   | { type: 'panel.reset_layout' }
   | PanelAddTabAction
-  /**
-   * Agent Ledger (behind `canopy-ledger-enabled`). Each takes a scope: a
-   * project and worktree (a Cowork or App Advisor Work Entry in the worktree
-   * slot), or the selected one when both are omitted.
-   */
   | {
       type: 'ledger.open';
       projectId?: string;
       worktreeId?: string;
-      /** Selects this entry in the panel. */
       entryId?: string;
     }
   | {
@@ -19368,7 +12625,6 @@ export type AppAdvisorAction =
         | 'BLOCKED'
         | 'NEEDS_REVIEW'
         | 'INFO';
-      /** Records this entry as a correction of that one. */
       supersedesEntryId?: string;
     }
   | {
@@ -19409,38 +12665,26 @@ export type AppAdvisorAction =
   | {
       type: 'automation.create';
       input: AutomationCreateRequest;
-      /** Inline `automation_run` watchers armed for the created automation. */
       watchers?: AppAdvisorInlineAutomationWatcherSetup[];
     }
   | {
       type: 'automation.update';
       id: string;
-      patch: Omit<AutomationUpdateRequest, 'id'>;
+      patch: AutomationUpdatePatch;
     }
   | { type: 'automation.disable'; id: string }
   | { type: 'automation.delete'; id: string }
   | {
       type: 'automation.run_now';
       id: string;
-      /**
-       * Inline `automation_run` watchers, armed BEFORE the run is dispatched
-       * — run_now reports the run to watchers before the action returns, so
-       * a watcher armed afterwards would miss the run event.
-       */
       watchers?: AppAdvisorInlineAutomationWatcherSetup[];
     }
   | {
       type: 'automation.share';
-      /** Local triggered-activity id to share (or re-share). */
       id: string;
-      /** Required for a first share; omitted on a re-share to preserve ownership. */
       shareScope?: Exclude<AutomationShareScope, 'private'>;
       teamId?: string;
       organizationId?: string;
-      /**
-       * Share description. When omitted on a re-share, the existing shared
-       * description is preserved.
-       */
       description?: string;
     }
   | {
@@ -19462,21 +12706,12 @@ export type AppAdvisorAction =
       organizationId?: string;
     }
   | {
-      /**
-       * Stop sharing a tracked plan (CAN-5904): delete the cloud copy and
-       * clear the local share. Local content and comments are kept.
-       */
       type: 'plan.unshare';
       projectId: string;
       worktreeId: string;
       planId: string;
     }
   | {
-      /**
-       * Explicitly share a finished agent session as a run to Canopy Cloud at
-       * team or organization scope. The click is its own consent and
-       * proceeds even when ambient telemetry sync is Off.
-       */
       type: 'runs.share';
       projectId: string;
       worktreeId: string;
@@ -19486,106 +12721,50 @@ export type AppAdvisorAction =
       organizationId?: string;
     }
   | {
-      /**
-       * Unshare (delete) a previously shared run for a finished agent session
-       * (CAN-395). Keyed by the session identity; the target grant is resolved
-       * server-side from the deterministic idempotency key.
-       */
       type: 'runs.unshare';
       projectId: string;
       worktreeId: string;
       chatId: string;
     };
 
-/**
- * Closed enum of error codes returned from App Advisor action dispatches.
- * Consumers must use these exact strings — ad-hoc error code strings break
- * cross-layer recovery logic.
- */
 export type AppAdvisorActionErrorCode =
   | 'cowork_folder_missing'
   | BrowserProfileErrorCode
   | AgentActionErrorCode;
 
-/**
- * Why a browser read (`browser.inspect`, `browser.input_snapshot`) could not
- * resolve its target. A read has no receipt; its error has a receipt error's
- * shape, so `details.error.code` reads the same for reads and actions.
- */
 export interface BrowserReadFailureDetails {
   error: BrowserActionError;
 }
 
-/**
- * Detailed error returned from a failed App Advisor action dispatch.
- */
 export interface AppAdvisorActionError extends AgentActionError<AppAdvisorActionErrorCode> {
   details?: BrowserActionReceipt | BrowserReadFailureDetails;
 }
 
-// Captured by main from the live assistant before admitting a create request.
 export interface AppAdvisorWorkflowAssistantRoute {
   ownerKey: string;
   selectionRevision: number;
   routeKey: string;
   displayedScopeId?: string;
-  /** Stable tab ID assigned by the host for this creation attempt. */
   creationTabId?: string;
 }
 
-/**
- * Renderer → main request to dispatch a single {@link AppAdvisorAction}.
- * `expectedUiRevision` lets the caller require that the action be applied
- * against a known UI revision so stale plans don't act on a UI that has
- * moved on.
- */
 export interface AppAdvisorActionRequest {
   requestId: string;
   action: AppAdvisorAction;
   expectedUiRevision?: number;
   expectedWorkflowAssistantRoute?: AppAdvisorWorkflowAssistantRoute;
-  /** Chat panel to preserve beside UI opened by the action, when applicable. */
   originChatTabId?: string;
-  /**
-   * The App Advisor chat that made the tool call, for an action that asks
-   * that chat's approval session, such as `browser.save_download`.
-   */
   originChat?: { projectId: string; worktreeId: string; chatId: string };
-  /**
-   * Origin of the action. `assistant` actions come from a tool call; `ui`
-   * actions come from the renderer (e.g. the assistant chat dialog itself).
-   */
   source: 'assistant' | 'ui';
-  /** Main-only: the one trusted host send the renderer still executes. */
   hostSend?: 'start_branched_agent';
-  /**
-   * Main-only (CAN-10162 C1c): the Bots a send this action makes carries,
-   * from the tool request. Only the renderer bridge sets it.
-   */
   botModeOrigins?: RoutedBotModeOrigins;
+  presentation?: 'background';
 }
 
-/**
- * Main → renderer response to an {@link AppAdvisorActionRequest}.
- *
- * `uiState` carries the latest envelope when available so the caller can
- * advance its `expectedUiRevision` without a second round trip. Transport
- * consumers MUST populate this whenever the action succeeded — leaving it
- * unset is reserved for the early-error path where no UI mutation took
- * place.
- */
 export interface AppAdvisorActionResponse extends AgentActionResponse<AppAdvisorActionErrorCode> {
   uiState?: AppAdvisorUiStateEnvelope;
 }
 
-/**
- * Question payload used by the `ask_user_question` renderer-tool variant.
- * Mirrors the shape of {@link McpQuestion} so the renderer can render the
- * App Advisor's question card with the same primitives as the MCP path.
- *
- * Transport-only — the backend prepares the question; the renderer answers
- * via {@link AppAdvisorRendererToolResponse}.
- */
 export interface AppAdvisorAskUserQuestion extends RemoteControlQuestionControl {
   id?: string;
   header?: string;
@@ -19597,11 +12776,6 @@ export interface AppAdvisorAskUserQuestion extends RemoteControlQuestionControl 
   secret?: boolean;
 }
 
-/**
- * Answer payload returned for an `ask_user_question` renderer-tool variant.
- * Mirrors {@link McpQuestionAnswer} but is carried inside the App Advisor
- * tool envelope rather than the MCP IPC channels.
- */
 export interface AppAdvisorAskUserAnswer {
   questionId?: string;
   question: string;
@@ -19609,76 +12783,33 @@ export interface AppAdvisorAskUserAnswer {
   freeformText?: string;
 }
 
-/**
- * Main → renderer renderer-tool request. The main-process tool runtime
- * forwards a request here when a tool needs the renderer to read live UI
- * state, dispatch an action, or ask the user a question.
- *
- * `ask_user_question` is implemented as a variant on this envelope rather
- * than as a separate IPC channel; this keeps lifecycle tracking centralized
- * in {@link AppAdvisorRendererToolResponse}.
- */
 export type AppAdvisorRendererToolRequest =
   | {
       kind: 'get_current_ui_state';
       requestId: string;
-      /** The App Advisor chat asking, when an agent turn asks. */
       originChatTabId?: string;
     }
   | {
       kind: 'dispatch_action';
       requestId: string;
       action: AppAdvisorAction;
-      /**
-       * Immutable App Advisor Work Entry that originated the running turn.
-       * Renderer bridges use this runtime-owned value for unscoped browser
-       * actions instead of consulting the mutable active Work Entry.
-       */
       originWorktreeId: string;
-      /** Project of the chat that made the call, when it is not App Advisor's. */
       originProjectId?: string;
       expectedUiRevision?: number;
       expectedWorkflowAssistantRoute?: AppAdvisorWorkflowAssistantRoute;
       originChatTabId?: string;
       hostSend?: 'start_branched_agent';
-      /**
-       * Main-only (CAN-10162 C1c): the Bots a send this action makes
-       * carries. Set while Bot modes are on, on the actions the renderer
-       * carries out as a send; never from the call's own input.
-       */
       botModeOrigins?: RoutedBotModeOrigins;
-      /**
-       * CAN-4133: set when the call arrived through the ui.app_advisor.present
-       * interface tool. The renderer runs only presentation actions for it.
-       */
+      presentation?: 'background';
       interfaceToolCall?: true;
     }
   | {
       kind: 'ask_user_question';
       requestId: string;
       question: AppAdvisorAskUserQuestion;
-      /**
-       * Originating App Advisor chat tab (CAN-2565). Lets the pending-request
-       * registry attribute an awaiting question to its chat so remote portal
-       * clients can answer/dismiss by `chatId` + `requestId`.
-       */
       chatId?: string;
-      /**
-       * Project of the asking chat when it is a custom Bot's (BOTS-09), so
-       * the Bot renderer shows that Bot to ask it.
-       */
       originProjectId?: string;
-      /**
-       * Work Entry of the asking chat (CAN-9517), so only that Work Entry's
-       * composers ask the question.
-       */
       originWorktreeId?: string;
-      /**
-       * CAN-10533: set by main when the person didn't start the asking turn
-       * (a watcher, a schedule or another chat did), from the turn it
-       * recorded at the send. The card then waits in its chat: no Bot,
-       * chat or focus change. Never set from the tool's input.
-       */
       presentation?: 'background';
     }
   | {
@@ -19687,11 +12818,6 @@ export type AppAdvisorRendererToolRequest =
       payload: ShowFilesRendererRequest;
     };
 
-/**
- * The chat an App Advisor renderer-tool request came from, when it has one.
- * Request IDs are only unique within a chat, so main and the renderer bridge
- * key pending and cached round trips by this chat plus `requestId`.
- */
 export function getAppAdvisorRendererToolRequestOriginChatId(
   request: AppAdvisorRendererToolRequest,
 ): string | undefined {
@@ -19707,11 +12833,6 @@ export function getAppAdvisorRendererToolRequestOriginChatId(
   }
 }
 
-/**
- * Pending/completed key for an assistant renderer-tool round trip (App
- * Advisor and Pipeline Editor). A request without an origin chat only
- * matches responses that also carry none.
- */
 export function getRendererToolRequestScopeKey(
   requestId: string,
   originChatId: string | undefined,
@@ -19719,63 +12840,21 @@ export function getRendererToolRequestScopeKey(
   return JSON.stringify([originChatId ?? null, requestId]);
 }
 
-/** Main → renderer cancellation for an in-flight renderer-tool request. */
 export interface AppAdvisorRendererToolCancellation {
   requestId: string;
-  /** The cancelled request's origin chat, scoping `requestId`. */
   originChatId?: string;
 }
 
-/**
- * Renderer → main response to an {@link AppAdvisorRendererToolRequest}.
- *
- * Transport contract:
- *  - `requestId` must echo the inbound request's id.
- *  - `uiState` should be populated with the latest envelope whenever the
- *    renderer has one available, regardless of `ok`.
- *  - Errors must use the {@link AppAdvisorActionErrorCode} enum.
- */
 export interface AppAdvisorRendererToolResponse {
   requestId: string;
   ok: boolean;
   uiState?: AppAdvisorUiStateEnvelope;
   result?: AppAdvisorJson;
-  /**
-   * Populated when the renderer answers an `ask_user_question` variant.
-   * Ignored for other variants.
-   */
   answer?: AppAdvisorAskUserAnswer;
   error?: AppAdvisorActionError;
-  /**
-   * Echoes {@link getAppAdvisorRendererToolRequestOriginChatId} for the
-   * inbound request, so main settles the request from that chat only.
-   */
   originChatId?: string;
 }
 
-// ---------------------------------------------------------------------------
-// Pipeline Editor renderer round-trip transport
-// ---------------------------------------------------------------------------
-//
-// The embedded pipeline-editor chat drawer mirrors the App Advisor
-// renderer-tool round-trip: the main-process round-trip service
-// (`ipc/pipeline-editor.ts`, backend slice) sends a
-// {@link PipelineEditorRendererToolRequest} to the renderer over
-// `IPC_CHANNELS.pipelineEditorToolRequest`, the renderer applies it to the
-// mounted pipeline editor, and replies with a
-// {@link PipelineEditorRendererToolResponse} over
-// `IPC_CHANNELS.pipelineEditorToolResponse`. These shapes are the agreed
-// boundary: the backend tool-action definitions (the Zod `PipelineEditorAction`)
-// and the frontend bridge handlers must both conform to them.
-
-/**
- * Origin of a pipeline surfaced in the pipeline-editor `list` response.
- *
- * - `'user'` — a user-authored pipeline in the user pipelines directory.
- * - `'bundled'` — a built-in pipeline shipped with Canopy.
- * - `'project'` — a pipeline checked into a project/worktree.
- * - `'shared'` — a pipeline imported from a shared remote.
- */
 export type PipelineEditorPipelineSource =
   | 'curated'
   | 'user'
@@ -19783,13 +12862,6 @@ export type PipelineEditorPipelineSource =
   | 'project'
   | 'shared';
 
-/**
- * Source-aware locator for the pipeline-editor `open` request. Identifies the
- * pipeline to open across every source. The IPC field names map onto the
- * renderer-side pipeline model: `pipelineFilePath` → the pipeline's on-disk
- * `filePath`, `sharedRemoteId` → the pipeline's `remoteId`. `cwd` scopes
- * project-sourced lookups to the right checkout.
- */
 export interface PipelineEditorOpenLocator {
   pipelineId?: string;
   cwd?: string;
@@ -19797,14 +12869,6 @@ export interface PipelineEditorOpenLocator {
   sharedRemoteId?: string;
 }
 
-/**
- * Element of the pipeline-editor `list` response `pipelines` array. A
- * source-aware row describing one selectable pipeline. The optional locator
- * fields (`cwd` / `pipelineFilePath` / `sharedRemoteId`) carry whatever the
- * row's {@link PipelineEditorPipelineSource source} needs so a follow-up
- * `open` can round-trip the same row back as a
- * {@link PipelineEditorOpenLocator}.
- */
 export interface PipelineEditorRow {
   pipelineId: string;
   name: string;
@@ -19815,47 +12879,12 @@ export interface PipelineEditorRow {
   readonly: boolean;
 }
 
-/**
- * A single validation finding for the draft pipeline, echoed back to the
- * assistant so it can react to errors/warnings it introduced. Mirrors the
- * renderer's draft-validation issue shape as a serializable transport type.
- */
 export interface PipelineEditorValidationIssue {
   type: 'error' | 'warning';
   path: string;
   message: string;
 }
 
-/**
- * Main → renderer renderer-tool request for the embedded pipeline-editor chat
- * drawer. The main-process round-trip service forwards a request here when a
- * tool needs the renderer to read or mutate the mounted pipeline editor.
- *
- * - `list` — enumerate selectable pipelines (responds with
- *   {@link PipelineEditorRow}[] in `pipelines`).
- * - `get_current` — read the current pipeline YAML / dirty / validation state.
- * - `set_yaml` — replace the editor's YAML with `yaml`.
- * - `open` — load the pipeline identified by the
- *   {@link PipelineEditorOpenLocator}.
- * - `create` — create a new draft pipeline.
- * - `prepare_save` — read the draft to save and the revision the editor
- *   loaded ({@link PipelineEditorSaveSnapshot}). Main saves it through core.
- * - `adopt_saved` — report a save main ran: show what core saved as the
- *   editor's saved state, and free the save guard `prepare_save` took.
- * - `to_list` — return from the editor to the pipeline list.
- *
- * None of these persists a pipeline: core does (CAN-5822).
- */
-// `originChatId` is the Pipeline Editor chat that issued the request. Request
-// IDs are only unique within a chat, so round trips are keyed by this chat plus
-// `requestId` ({@link getRendererToolRequestScopeKey}). Keep this a plain union
-// of object literals: the native-capability census reads each `kind` from it.
-/**
- * `originScopeId` names a workflow assistant turn's scope (phase 01f3): the
- * editor acts on it only while it is bound to that workflow. `originOwner`
- * is the turn's owner (`personal` or `org:<id>`): the editor reads, changes
- * or lists only while that owner is selected.
- */
 export type PipelineEditorRendererToolRequest =
   | {
       kind: 'list';
@@ -19907,11 +12936,8 @@ export type PipelineEditorRendererToolRequest =
       originChatId?: string;
       originScopeId?: string;
       originOwner?: string;
-      /** The {@link PipelineEditorSaveSnapshot.id} main tried to save. */
       snapshotId: string;
-      /** What core saved; absent when the save failed. */
       saved?: PipelineEditorSavedRecord;
-      /** Set when the save hit a promoted-draft reconciliation barrier (CAN-8244). */
       reconciliationRequired?: PipelinePromotedReconciliation;
     }
   | {
@@ -19922,33 +12948,29 @@ export type PipelineEditorRendererToolRequest =
       originOwner?: string;
     };
 
-/** Which pipeline the Pipeline Editor would save over (CAN-5822). */
+export interface PipelineEditorSaveInput extends PipelineSaveInput {
+  stateFromPipelineId?: string;
+}
+
+export interface PipelineDeleteOptions {
+  discardInstallAssets?: true;
+  expectedRevision?: number;
+}
+
 export interface PipelineEditorSaveTarget {
-  /** The saved pipeline's id; absent for a draft that was never saved. */
   persistedId?: string;
-  /** Draft key for an unsaved workflow draft (CAN-8244). */
   draftKey?: string;
-  /** The loaded row's source; absent for a new draft. */
   source?: PipelineInfo['source'];
-  /** The revision the editor loaded: the save's precondition. */
   revision?: number;
   sharedRemoteId?: string;
 }
 
-/**
- * The draft a `prepare_save` reads from the Pipeline Editor. The editor keeps
- * it by `id` so `adopt_saved` can compare it with what the editor shows then.
- */
 export interface PipelineEditorSaveSnapshot {
   id: string;
   target: PipelineEditorSaveTarget;
   pipeline: Pipeline;
 }
 
-/**
- * What core saved for a Pipeline Editor draft. A share's document stays in
- * main: the editor already holds the draft that was saved.
- */
 export type PipelineEditorSavedRecord =
   | { kind: 'stored'; info: PipelineInfo }
   | { kind: 'shared'; detail: Omit<SharedPipelineDetail, 'rawPipeline'> };
@@ -20032,22 +13054,8 @@ export function isPipelineEditorRendererToolRequest(
   }
 }
 
-/**
- * Renderer → main response to a {@link PipelineEditorRendererToolRequest}.
- *
- * Transport contract:
- *  - `requestId` must echo the inbound request's id.
- *  - `ok` reports whether the renderer applied the request.
- *  - `error` carries a human-readable diagnostic when `ok` is false.
- *  - `note` carries a human-readable consequence when a mutation succeeds.
- *  - `pipelineYaml` / `isDirty` / `validation` / `readonly` are populated for
- *    state-reading requests (`get_current`, and after mutations that report
- *    back the resulting editor state).
- *  - `pipelines` is populated for the `list` request.
- */
 export interface PipelineEditorRendererToolResponse {
   requestId: string;
-  /** Echoes the request's `originChatId`. */
   originChatId?: string;
   ok: boolean;
   error?: string;
@@ -20057,11 +13065,9 @@ export interface PipelineEditorRendererToolResponse {
   validation?: PipelineEditorValidationIssue[];
   readonly?: boolean;
   pipelines?: PipelineEditorRow[];
-  /** Populated by `prepare_save`. */
   snapshot?: PipelineEditorSaveSnapshot;
 }
 
-/** A rectangle in the main window page's CSS px. */
 export interface AppAdvisorDockRect {
   x: number;
   y: number;
@@ -20069,45 +13075,25 @@ export interface AppAdvisorDockRect {
   height: number;
 }
 
-/**
- * The main window's report of where the docked Orchestrator page goes: its
- * content area, or `null` once the page has left it.
- */
 export interface AppAdvisorDockRequest {
   rect: AppAdvisorDockRect | null;
-  /**
-   * False while a main-window overlay (menu, dialog, palette) covers the
-   * area: the native page would paint over it, so it is hidden meanwhile.
-   */
   visible: boolean;
-  /**
-   * Return a still frame of the page (a PNG data URL) taken before this
-   * request applies, for the main window to show while the page is hidden.
-   */
   captureFrame?: boolean;
 }
 
 export interface AppAdvisorDockResult {
   state: AppAdvisorWindowState;
-  /** The still frame, when one was asked for and could be taken. */
   frame?: string;
 }
 
-/**
- * Early access: the command-line switch that gives App Advisor's page the
- * layout to render first, before it can ask the main process, so its first
- * frame is already in the layout it opens in.
- */
 export const APP_ADVISOR_INITIAL_LAYOUT_SWITCH = '--canopy-app-advisor-layout';
 
-/** The {@link APP_ADVISOR_INITIAL_LAYOUT_SWITCH} argument for `layout`. */
 export function appAdvisorInitialLayoutArgument(
   layout: AppAdvisorWindowLayout,
 ): string {
   return `${APP_ADVISOR_INITIAL_LAYOUT_SWITCH}=${layout}`;
 }
 
-/** The layout an {@link APP_ADVISOR_INITIAL_LAYOUT_SWITCH} in `argv` gives. */
 export function readAppAdvisorInitialLayout(
   argv: readonly string[],
 ): AppAdvisorWindowLayout | undefined {
@@ -20117,17 +13103,11 @@ export function readAppAdvisorInitialLayout(
   return undefined;
 }
 
-/**
- * The floating App Advisor panel's size at 100% interface scale, in CSS px.
- * The user resizes it from its top and left edges, within
- * {@link APP_ADVISOR_FLOATING_SIZE_LIMITS}.
- */
 export interface AppAdvisorFloatingSize {
   width: number;
   height: number;
 }
 
-/** How small and how large the floating App Advisor panel can be dragged. */
 export const APP_ADVISOR_FLOATING_SIZE_LIMITS = {
   minWidth: 360,
   minHeight: 400,
@@ -20135,13 +13115,11 @@ export const APP_ADVISOR_FLOATING_SIZE_LIMITS = {
   maxHeight: 960,
 } as const;
 
-/** The floating panel's size until the user resizes it. */
 export const APP_ADVISOR_FLOATING_DEFAULT_SIZE: AppAdvisorFloatingSize = {
   width: 400,
   height: 640,
 };
 
-/** Clamps a requested floating panel size to the allowed range. */
 export function clampAppAdvisorFloatingSize(
   size: AppAdvisorFloatingSize,
 ): AppAdvisorFloatingSize {
@@ -20156,124 +13134,49 @@ export function clampAppAdvisorFloatingSize(
   };
 }
 
-/** A saved project named as a Bot message's context (BOTS-09, P2). */
 export interface AppAdvisorBotContextProject {
   projectId: string;
   name: string;
 }
 
-/** A Bot settings control an open request may scroll to (CAN-10290). */
 export type BotSettingsFocus = 'workAtOnce';
 
-/** The longest first prompt an open request may carry (CAN-10624). */
 export const BOT_FIRST_PROMPT_MAX_LENGTH = 10_000;
 
 export interface AppAdvisorWindowOpenRequest {
-  /**
-   * The Bot to show (BOTS-09: one renderer hosts every Bot). A custom Bot
-   * opens on its Primary chat, or on the `chatId` or `workEntryId` of its
-   * own workspace (CAN-8614); main refuses it while the Bot is unknown,
-   * archived or deleted or the Bots Labs experiment is off, and refuses it
-   * beside any other field below that names the default Bot's chats or
-   * entries. Absent, `chatId` and `workEntryId` name the default Bot's
-   * chats and entries and show the default Bot. With `openSettings`, it
-   * names the Bot whose settings open and the window keeps the Bot it shows
-   * (CAN-7405).
-   */
   botId?: string;
-  /**
-   * The project row a custom Bot was opened from (BOTS-09, P2). Requires a
-   * custom `botId`. The Bot's composer shows it as a removable project chip
-   * that adds the project as hidden context to the next message only. Main
-   * drops it when it does not name a saved project.
-   */
   contextProjectId?: string;
   chatId?: string;
-  /** Reveal this managed delegate beside its live parent chat. Requires chatId. */
   delegationId?: string;
-  /**
-   * Show the window in this layout (Expand asks for `full`). Absent keeps a
-   * visible window's layout and opens a hidden one floating under early
-   * access; without early access the window is always `full`.
-   */
   layout?: AppAdvisorWindowLayout;
-  /** Focus this user-authored turn after selecting `chatId`. */
   userMessageId?: string;
-  /** Start a new Work Entry once the window is ready (the docked page's New chat). */
   newWorkEntry?: boolean;
-  /**
-   * Open a Bot's settings once the window is ready: those of `botId`, or of
-   * the Bot the window shows when the request names none. Never changes
-   * the Bot the window shows.
-   */
   openSettings?: boolean;
-  /**
-   * With `openSettings` and a custom `botId`: scroll the settings to this
-   * control and focus it (CAN-10290, a held task's Change). Main forwards
-   * only the values listed here and ignores anything else.
-   */
   settingsFocus?: BotSettingsFocus;
-  /**
-   * Select this Work Entry once the window is ready (e.g. revealing the
-   * destination of an archived-container restore initiated elsewhere).
-   */
+  forBotWork?: boolean;
   workEntryId?: string;
-  /**
-   * Open the archived-container viewer in the App Advisor window. The
-   * viewer's Zustand state lives in the popout renderer, so cross-window
-   * entry points (Cmd+K, `archived.open`) must route through this request
-   * instead of mutating their own store instance.
-   */
   archivedContainer?: {
     containerId: string;
     tab?: ArchivedContainerViewerTab;
     chatId?: string;
     planId?: string;
   };
-  /**
-   * Open the App Advisor renderer's "Archived and deleted" overview. The
-   * optional flag asks that renderer to load Deleted items and open the
-   * user-owned Empty trash confirmation; it never confirms deletion.
-   */
   archivedOverview?: {
     openEmptyTrashConfirmation?: boolean;
-    /** Correlates a destructive-confirmation request with the popout result. */
     requestId?: string;
   };
-  /**
-   * Archive this Orchestrator Work Entry in the Bot renderer, whose store
-   * owns its chats (CAN-9018): the main sidebar's Archive on an Orchestrator
-   * chat row. Use with `ensureWindow`, which never shows the window. Main
-   * refuses it for an entry not listed and beside a custom `botId`.
-   */
   archiveWorkEntryId?: string;
   focusComposer?: boolean;
   focus?: boolean;
-  /**
-   * The open is driven by an agent or automation rather than a user action.
-   * The window is made visible without taking OS focus (`showInactive()`),
-   * and `focus` only raises it when one of this app's windows already has
-   * OS focus, so background work never steals the foreground from another
-   * application (CAN-1993).
-   */
   background?: boolean;
+  promptOwner?: number;
   quickPrompt?: string;
   quickPromptFileReferences?: FileReference[];
   quickPromptPlanMode?: boolean;
   quickPromptTitle?: string;
   quickPromptChatId?: string;
-  /**
-   * Existing App Advisor Work Entry that receives the quick prompt's new chat.
-   * Absent creates a Work Entry for the prompt.
-   */
   quickPromptWorkEntryId?: string;
-  /**
-   * Sidebar group (by name) the quick prompt's newly created Work Entry joins;
-   * reuses a same-named group or creates one. Ignored with
-   * `quickPromptWorkEntryId`.
-   */
   quickPromptSidebarGroupName?: string;
-  /** Pre-assigned user turn id for callers that need an exact deep link. */
   quickPromptUserMessageId?: string;
   quickPromptModel?: ChatModel;
   quickPromptModelConfig?: AgentModelConfig;
@@ -20284,169 +13187,61 @@ export interface AppAdvisorWindowOpenRequest {
   quickPromptApprovalMode?: ApprovalMode;
   quickPromptInitiationSource?: UsageInitiationSource;
   quickPromptAutomationName?: string;
-  /**
-   * A custom Bot's first message, sent into its Primary chat as the person's
-   * own (CAN-10624). Main admits it only beside a custom `botId`, with no
-   * `chatId` or the Bot's Primary chat, and only these other fields:
-   * `layout`, `focus`, `focusComposer` and `background`. At most
-   * {@link BOT_FIRST_PROMPT_MAX_LENGTH} characters. The default Bot's
-   * equivalent is `quickPrompt`.
-   */
   firstPrompt?: string;
-  /**
-   * Required with `firstPrompt`: its message ID, minted once per attempt.
-   * Main hands one ID to a Bot window at most once, and never when the
-   * Primary chat already holds it, so a retried open does not send again.
-   */
   firstPromptUserMessageId?: string;
 }
 
-/**
- * Live lifecycle snapshot of the standalone App Advisor `BrowserWindow`.
- *
- * Both renderers must treat the main-process broadcast as the authoritative
- * source for "is the App Advisor visible to the user." Do not substitute
- * `document.hasFocus()` or DOM `visibilitychange` for these fields.
- */
 export interface AppAdvisorWindowState {
-  /**
-   * True when the App Advisor BrowserWindow is visible to the user.
-   * False means hidden or not created. A hidden window may still exist and
-   * keep App Advisor renderer/session state alive.
-   */
   open: boolean;
-  /**
-   * The page is drawn on screen: open, its view drawn (not a docked page the
-   * main window has left or covered) and its window shown and not minimised
-   * (CAN-9868). Absent (a remote window) reads as `open && focused`.
-   */
   onScreen?: boolean;
   focused: boolean;
-  /** The window's current layout. Absent reads as `full`. */
   layout?: AppAdvisorWindowLayout;
-  /** The floating panel's size. Absent reads as the default size. */
   floatingSize?: AppAdvisorFloatingSize;
-  /**
-   * Early access: the floating panel is minimized to its bubble in the main
-   * window, which reopens it. Absent reads as false.
-   */
   minimized?: boolean;
-  /**
-   * A main window exists with its page up. On macOS it can close while App
-   * Advisor keeps running, and its page can crash or reload; then App Advisor
-   * raises its own chat notifications, which the main window otherwise
-   * mirrors. Absent reads as true.
-   */
   mainWindowOpen?: boolean;
-  /**
-   * The Bot renderer's page has started and takes commands, so its chat
-   * shows. False while the view is missing, created or reloading; the main
-   * window shows a Bot as opening until then (CAN-8917). Absent reads as
-   * true: a host that does not track it (a Remote Control surface) never
-   * shows a Bot as opening.
-   */
   rendererReady?: boolean;
-  /**
-   * The `<projectId>/<worktreeId>` of every Bot scope with a chat in a turn
-   * (CAN-9962). Only `getWindowState` answers it, to this computer's windows,
-   * so a main window that just loaded reads chats already waiting on the
-   * person. Absent on pushes, for Remote Control, and when main can't tell.
-   */
-  workingBotScopes?: string[];
 }
 
-/** How App Advisor closes. */
 export interface AppAdvisorWindowCloseOptions {
-  /**
-   * Early access: minimize the floating panel to its bubble in the main
-   * window instead of closing it outright.
-   */
   readonly minimize?: boolean;
-  /**
-   * Close only while the page is docked in the main window (CAN-9059: Back).
-   * Main checks its own placement at the close and otherwise does nothing,
-   * so a stale renderer never hides a floating panel or separate window
-   * opened meanwhile.
-   */
   readonly onlyIfDocked?: boolean;
 }
 
-/** Main's reply to a close request. */
 export interface AppAdvisorWindowCloseResult extends AppAdvisorWindowState {
-  /**
-   * Set only on the reply to `{ onlyIfDocked: true }` (CAN-9059: Back);
-   * main decides it from its own placement record, never from whether a
-   * panel has painted (CAN-9261).
-   */
   readonly dockOnlyClose?: AppAdvisorDockOnlyCloseOutcome;
 }
 
-/**
- * Main's answer to a dock-only close (Back): `closed` when this request hid
- * the docked page; `already_hidden` when main changed nothing because the
- * page was already hidden, so Back may step history instead; `refused` when
- * main changed nothing because another placement owns the page (the
- * floating panel, including one still painting, or the separate window).
- */
 export type AppAdvisorDockOnlyCloseOutcome =
   | 'closed'
   | 'already_hidden'
   | 'refused';
 
-/** Inline watcher metadata for automation runs, without pipeline-only filters. */
 export type AppAdvisorInlineAutomationWatcherSetup = Omit<
   AppAdvisorInlineWatcherSetup,
   'terminalStatuses'
 >;
 
-/** Public target kind of a canonical chat watcher (catalog and projections). */
 export type PublicChatWatcherTargetKind =
   | 'project_task_chat'
   | 'project_chat_scope'
   | 'bot_task_chat'
   | 'bot_chat_scope';
 
-/**
- * Input for the `app_advisor_search_watchers` provider tool.
- *
- * Returned via the backend's tool runtime (never directly over IPC). The
- * caller-supplied `activeWatchers` argument lives outside this shape — see
- * {@link searchAppAdvisorWatchers} — because the active watcher list is
- * sourced server-side, not from the model.
- */
 export interface SearchAppAdvisorWatchersInput {
   query?: string;
   trigger?: AppAdvisorWatcherTriggerType;
   includeActive?: boolean;
   limit?: number;
-  /**
-   * Selects how much per-row detail the catalog/active projection returns.
-   * Defaults to `"minimal"`. `"standard"` adds usage guidance and hook-trigger
-   * details. The projection *implementation* (which fields each level emits)
-   * lives in the backend plan; this field is the contract.
-   */
   detailLevel?: 'minimal' | 'standard';
-  /**
-   * Instance paging, independent of the catalog `limit`. 1–200, default 50.
-   */
   activePageSize?: number;
-  /** Opaque cursor from a previous `activeNextCursor` for the same filters. */
   activeCursor?: string;
-  /** Searches visible instances by label, ID and target IDs. At most 500 characters. */
   activeQuery?: string;
-  /** Instance target filters. A project filter and a bot filter cannot be combined. */
   targetProjectId?: string;
   targetBotId?: string;
   targetTaskId?: string;
   targetChatId?: string;
 }
 
-/**
- * Canonical identity of a pipeline or hook watcher's target in SearchWatchers
- * instance rows, returned only to the watcher's own recipient. Chat watchers
- * carry their canonical chat target instead. A cowork project pipeline has no
- * task.
- */
 export type WatcherSearchTarget =
   | {
       projectId: string;
@@ -20461,44 +13256,22 @@ export type WatcherSearchTarget =
       hookKey?: string;
     };
 
-/** The provider tool a watcher trigger is created through; see `AgentWatcherSetupTool`. */
 export type AppAdvisorWatcherSetupTool = AgentWatcherSetupTool;
 
 export interface HookWatcherTriggerCatalogEntry {
-  /** Value to pass as `target.triggerName` for a worktree_hook watcher. */
   triggerName: HookTriggerName;
-  /** Human-readable hook trigger label. */
   title: string;
-  /** Example configured hook keys for pause/resume actions. */
   hookKeyExamples: {
     project: string;
     workspaceRoot: string;
     workspaceRepoPattern: string;
   };
-  /** Minimal target fragment that can be copied into setup_watchers. */
   setupTarget: {
     triggerName: HookTriggerName;
   };
-  /** Search/discovery terms used to rank hook triggers for watcher queries. */
   keywords: string[];
 }
 
-/**
- * Input for the `app_advisor_setup_watchers` provider tool.
- *
- * Transport contract:
- *  - Deliberately omits destination/session/chat-id/request-id fields. The
- *    destination is captured by the main-process runtime when the tool call
- *    is dispatched, never from the model.
- *  - `allowDuplicate` opts a single watcher in to bypass the backend's
- *    dedupe-by-(trigger+target) guard. Defaults to `false`.
- *  - `armForNextCompletion` is setup-only and valid only for chat-completion
- *    triggers. It permits an idle chat target without changing the persisted
- *    one-shot watcher contract.
- *
- * Adding any destination/session/chat-id/request-id field to this interface
- * is a cannot-ship contract violation.
- */
 export interface SetupAppAdvisorWatchersInput {
   watchers: Array<{
     trigger: AppAdvisorWatcherTriggerType;
@@ -20506,60 +13279,36 @@ export interface SetupAppAdvisorWatchersInput {
     target: AppAdvisorWatcherTarget;
     followUpInstruction?: string;
     allowDuplicate?: boolean;
-    /** Allow an idle chat target and fire on its next completed turn. */
     armForNextCompletion?: boolean;
   }>;
 }
 
-/**
- * Response shape of the `app_advisor_search_watchers` provider tool. Returns
- * the catalog of supported watcher triggers (optionally scored against the
- * caller's query) plus, when `includeActive` is `true` or omitted, the
- * caller-supplied active watcher list verbatim.
- */
 export interface SearchAppAdvisorWatchersResult {
   catalog: Array<{
     trigger: AppAdvisorWatcherTriggerType;
     title: string;
     targetKind: AppAdvisorWatcherTarget['kind'] | PublicChatWatcherTargetKind;
-    /**
-     * The tool this trigger is created through. Present on **every** catalog
-     * result so discovery never implies `setup_watchers` accepts GitHub
-     * targets.
-     */
     setupTool: AppAdvisorWatcherSetupTool;
     requiredFields: string[];
     optionalFields: string[];
-    /** Optional watcher-entry fields that are siblings of `target`. */
     optionalEntryFields: string[];
-    /**
-     * Only emitted at `detailLevel: "standard"`; omitted from the minimal
-     * catalog projection (the projection implementation lives in the backend
-     * plan).
-     */
     usageGuidance?: string;
     hookTriggers?: HookWatcherTriggerCatalogEntry[];
     score: number;
   }>;
   activeWatchers: AppAdvisorWatcherSearchSummary[];
-  /** Instance rows returned on this page. */
   activeReturned?: number;
-  /** Visible instances matching the instance filters across all pages. */
   activeTotalMatches?: number;
-  /** Cursor for the next instance page; absent on the last page. */
   activeNextCursor?: string;
 }
 
-/** Bounded provider projection used by SearchWatchers (never renderer IPC). */
 export interface AppAdvisorWatcherSearchSummary {
-  /** Computed access availability, retained in the bounded agent projection. */
   availability?: ChatWatcherAvailability;
   id: string;
   trigger: AppAdvisorWatcherTriggerType;
   status: AppAdvisorWatcherStatus;
   label: string;
   targetKind: AppAdvisorWatcherTarget['kind'];
-  /** Pipeline and hook identity; see {@link WatcherSearchTarget}. */
   target?: WatcherSearchTarget;
   itemCount?: number;
   repositoryCount?: number;
@@ -20574,19 +13323,9 @@ export interface AppAdvisorWatcherSearchSummary {
     workflowName?: string;
     runNumber?: number;
   }>;
-  /**
-   * ISO time a GitHub watcher resumes polling after a rate limit. Present
-   * only while it is paused; the watcher stays active meanwhile.
-   */
   rateLimitedUntil?: string;
 }
 
-/**
- * Response shape of the `app_advisor_setup_watchers` provider tool. On
- * success returns a per-input result entry; on failure returns the human
- * readable `error` plus the index of the offending watcher (when known) so
- * the caller can surface the error inline.
- */
 export type SetupAppAdvisorWatchersResult =
   | {
       ok: true;
@@ -20601,18 +13340,12 @@ export type SetupAppAdvisorWatchersResult =
       rejectedIndex?: number;
     };
 
-/**
- * Input for the scoped `DeleteWatchers` provider tool. Destination and
- * ownership are captured by the backend; callers may provide watcher ids
- * only.
- */
 export interface DeleteWatchersInput {
   watcherIds: string[];
 }
 
 export type DeleteWatcherStatus = 'deleted' | 'not_found' | 'busy';
 
-/** Compact, input-ordered result for a `DeleteWatchers` call. */
 export interface DeleteWatchersResult {
   ok: true;
   results: Array<{
@@ -20621,20 +13354,6 @@ export interface DeleteWatchersResult {
   }>;
 }
 
-/**
- * One-way main → renderer command nudges delivered to the App Advisor
- * renderer over `IPC_CHANNELS.appAdvisorWindowCommand`.
- *
- * `select_chat` and `focus_composer` are idempotent nudges. The
- * `send_quick_prompt` command is intentionally non-idempotent: every delivered
- * command should create/send exactly one prompt. The main process queues
- * commands in memory and flushes them after the App Advisor window's
- * `did-finish-load`; `select_chat` commands are coalesced so only the latest
- * selection is delivered, while prompt-send commands are not coalesced.
- *
- * A fired watcher is not a window command here: main delivers it straight
- * into the App Advisor chat's queue.
- */
 export interface AppAdvisorSelectChatCommand {
   type: 'select_chat';
   chatId: string;
@@ -20647,16 +13366,10 @@ export interface AppAdvisorSelectEntryCommand {
   entryId: string;
 }
 
-/** Start a new Work Entry (the docked page's New chat). */
 export interface AppAdvisorNewEntryCommand {
   type: 'new_entry';
 }
 
-/**
- * Open the shown Bot's "Archived and deleted" overview. Empty trash and its
- * request ID are the default Bot's only; a custom Bot's open rides on its
- * `select_bot` (CAN-9797).
- */
 export interface AppAdvisorOpenArchivedOverviewCommand {
   type: 'open_archived_overview';
   openEmptyTrashConfirmation?: boolean;
@@ -20666,19 +13379,11 @@ export interface AppAdvisorOpenArchivedOverviewCommand {
 export type AppAdvisorWindowCommand =
   | AppAdvisorSelectChatCommand
   | AppAdvisorSelectEntryCommand
-  /** Show this Bot in the one Bot renderer (BOTS-09); main admitted it. */
   | {
       type: 'select_bot';
       botId: BotId;
-      /** The project chip for the Bot's composer, resolved by main. */
       contextProject?: AppAdvisorBotContextProject;
-      /**
-       * A custom Bot's own chat or Task to open instead of its Primary
-       * (CAN-8614), a new Task of that Bot (CAN-8682), or its own
-       * Archived and deleted overview (CAN-9797). Main resolved a
-       * chat or Task in that Bot's workspace. It rides on this command
-       * because a newer selection replaces every held one.
-       */
+      forBotWork?: boolean;
       select?:
         | AppAdvisorSelectChatCommand
         | AppAdvisorSelectEntryCommand
@@ -20695,24 +13400,16 @@ export type AppAdvisorWindowCommand =
   | AppAdvisorOpenArchivedOverviewCommand
   | { type: 'focus_composer' }
   | AppAdvisorNewEntryCommand
-  /**
-   * Archive this Orchestrator chat in this renderer, the single writer of
-   * its chats, so its open chat falls back like an archive from its own
-   * page (CAN-9018). Main checked it is listed. Keeps the Bot shown.
-   */
   | { type: 'archive_entry'; entryId: string }
-  /**
-   * Open a Bot's settings: those of `botId` (main admitted it), or of the
-   * Bot the window shows when absent. The window keeps the Bot it shows.
-   */
   | { type: 'open_settings'; botId?: BotId; focus?: BotSettingsFocus }
-  /**
-   * Send a custom Bot's first prompt into its Primary chat (CAN-10624). Main
-   * admitted it and hands each message ID over once. Not a selection: it is
-   * never coalesced, and it names its Bot, so it runs on that Bot.
-   */
+  | (BotWorkPanelOpenRequest & {
+      type: 'open_bot_work';
+      pageShown: boolean;
+    })
   | {
       type: 'send_bot_first_prompt';
+      promptOwner?: number;
+      signedInAs?: number;
       botId: BotId;
       chatId: string;
       text: string;
@@ -20720,22 +13417,16 @@ export type AppAdvisorWindowCommand =
     }
   | {
       type: 'send_quick_prompt';
+      promptOwner?: number;
+      signedInAs?: number;
       text: string;
       fileReferences?: FileReference[];
       planMode?: boolean;
       title?: string;
       chatId?: string;
       userMessageId?: string;
-      /**
-       * Work Entry that receives the prompt: one created by the main process
-       * specifically for it, or an existing entry the caller targeted. Or,
-       * with Bots on, the Orchestrator's Primary scope `home`, where the
-       * prompt opens a new tab beside the Primary (CAN-9023).
-       */
       entryId: string;
-      /** Whether a failed send should remove that newly created entry. */
       removeEntryOnFailure: boolean;
-      /** Replace the starter empty chat only when this command created its entry. */
       replaceActiveEmpty: boolean;
       model?: ChatModel;
       modelConfig?: AgentModelConfig;
@@ -20748,34 +13439,17 @@ export type AppAdvisorWindowCommand =
       automationName?: string;
     };
 
-/**
- * Whether the one Bot renderer runs `command` on the Bot it shows: focusing
- * its composer and opening settings, which name their Bot themselves
- * (CAN-7405), and archiving an Orchestrator chat, which names its project
- * itself and must not move the window off the Bot it shows (CAN-9018). The
- * renderer shows the default Bot before every other command, which names the
- * default Bot's chats and entries, and main reads the same rule to know which
- * Bot an open request leaves showing (CAN-9934).
- */
 export function appAdvisorWindowCommandKeepsShownBot(
   command: AppAdvisorWindowCommand,
 ): boolean {
   return (
     command.type === 'focus_composer' ||
     command.type === 'open_settings' ||
+    command.type === 'open_bot_work' ||
     command.type === 'archive_entry'
   );
 }
 
-/**
- * Main → renderer push telling the desktop chat store to apply a composer
- * control change that originated from a connected Portal browser
- * (`portal.chat.set_*`, CAN-1217). The renderer applies the SAME store action a
- * desktop click would (`setModel` / `setThinkingLevel` / `setFastMode` /
- * `setPluginSelections`, or a compare-then-`togglePlanMode`), so the desktop UI
- * updates live and the committed canonical change re-projects back to the
- * portal. Targets a worktree chat; standalone/cowork composers stay local.
- */
 type RemoteControlChatComposerTarget = {
   projectId: string;
   worktreeId: string;
@@ -20798,26 +13472,10 @@ export type RemoteControlChatComposerSetterCommand =
 
 export type RemoteControlChatComposerLifecycleCommand =
   RemoteControlChatComposerTarget &
-    // CAN-1233: create a new empty worktree chat tab with the given `chatId`
-    // (the portal `+` tab button). Unlike the composer setters, the target tab
-    // does NOT yet exist — the renderer appends it (see App.tsx).
-    (| { kind: 'create' }
-      // Close an existing worktree chat tab (the portal tab close button). The
-      // renderer drives its own `closeTab` (honoring the streaming/queued/
-      // pending-plan guard), and the subsequent persist emits a `chat_summary`
-      // removal delta so the portal evicts the tab.
+    (
+      | { kind: 'create' }
       | { kind: 'close' }
-      // Fork a worktree chat into a NEW tab, carrying the transcript up to (and
-      // including) `forkAfterUserMessageId`. The renderer drives its own
-      // `forkTab`, so the portal inherits the desktop's fork semantics —
-      // provider-normalized model config and clamped thinking level included —
-      // rather than reimplementing them (CAN-2527).
       | { kind: 'fork'; forkAfterUserMessageId?: string }
-      // Branch a worktree chat into a NEW worktree, carrying the transcript up to
-      // (and including) `forkAfterUserMessageId`. The renderer drives its own
-      // `branchTab`, so the portal inherits the desktop's branch semantics — the
-      // cloned tab and plan-approval state included — rather than reimplementing
-      // them (CAN-2528).
       | { kind: 'branch'; forkAfterUserMessageId?: string }
       | {
           kind: 'share';
@@ -20832,304 +13490,121 @@ export type RemoteControlChatComposerCommand =
   | RemoteControlChatComposerLifecycleCommand;
 
 export type ChatWindowCommand = {
-  /**
-   * A fired watcher for a terminal-backed Claude chat, whose terminal the
-   * renderer drives. Main delivers every other watcher message straight into
-   * the chat queue and sends no command. Every delivered command must be
-   * accepted in order.
-   */
   type: 'send_watcher_message';
   projectId: string;
   worktreeId: string;
   chatId: string;
   watcherId: string;
-  /** Correlates the renderer acknowledgement with this exact delivery. */
   deliveryId: string;
-  /**
-   * Hidden provider-only watcher payload/instructions. The visible `text`
-   * should stay user-safe and free of internal watcher details.
-   */
   hiddenContextText?: string;
   text: string;
-  /**
-   * Short human-readable description of the watcher that fired (trigger kind
-   * plus basic target info). The renderer threads this onto the resulting
-   * chat message so the transcript can render the watcher-fired treatment.
-   */
   watcherFired?: ChatWatcherFiredInfo;
 };
 
-/** A new workflow draft targeted at one Bot (CAN-7371). */
 export interface AppAdvisorWorkflowDraftRequest {
   botId: string;
 }
 
-/**
- * CAN-10626: what a chat's create proposal fills in the New Bot setup. Only
- * these four fields: the project and how the Bot starts stay the person's.
- */
 export interface NewBotSetupPrefill {
   name: string | null;
   glyph: BotGlyph | null;
   job: string | null;
-  /** Saved project ids. */
   pins: string[];
 }
 
-/** CAN-10626: open the main window's New Bot setup for a create proposal. */
 export interface NewBotSetupRequest {
-  /** The proposal and the chat showing its card. */
   proposalRef: { chatId: string; proposalId: string };
   prefill: NewBotSetupPrefill;
 }
 
-/**
- * Preload bridge surface for the renderer. Mirrors the IPC channels
- * declared under `IPC_CHANNELS.appAdvisor*`.
- */
 export interface AppAdvisorApi {
-  /**
-   * Open a new workflow draft for this Bot in the main window, from the
-   * Orchestrator window's Workflows panel (CAN-7371).
-   */
   openWorkflowDraft(request: AppAdvisorWorkflowDraftRequest): Promise<void>;
-  /** Main window only: a draft the Orchestrator window asked to open. */
   onWorkflowDraftOpen(
     callback: (request: AppAdvisorWorkflowDraftRequest) => void,
   ): () => void;
-  /**
-   * CAN-10626: a create proposal's Set up opens the New Bot setup in the
-   * main window, prefilled. Main checks the prefill again.
-   */
   openNewBotSetup(request: NewBotSetupRequest): Promise<void>;
-  /** Main window only: a setup a proposal card asked to open. */
   onNewBotSetupOpen(
     callback: (request: NewBotSetupRequest) => void,
   ): () => void;
 
-  /** Retrieve the current UI state envelope. */
   getState(): Promise<AppAdvisorUiStateEnvelope>;
 
-  /** Load normalized workspace-local App Advisor settings. */
   settingsLoad(): Promise<AppAdvisorSettingsLoadResponse>;
-  /** Save only mutable workspace-local settings and return the normalized value. */
   settingsSave(
     settings: AppAdvisorSettingsSaveRequest,
   ): Promise<AppAdvisorSettingsSaveResponse>;
-  /** Subscribe to settings persisted by either desktop renderer or Portal. */
   onSettingsChanged(
     cb: (settings: AppAdvisorSettingsLoadResponse) => void,
   ): () => void;
-  /** Load the complete App Advisor CLAUDE.md contents. */
   loadClaudeMd(): Promise<AppAdvisorClaudeMdLoadResponse>;
-  /** Replace the complete App Advisor CLAUDE.md contents. */
   saveClaudeMd(
     request: AppAdvisorClaudeMdSaveRequest,
   ): Promise<AppAdvisorClaudeMdSaveResponse>;
-  /** Report the separate renderer's latest sanitized workspace UI state. */
   reportWindowUiState(state: AppAdvisorWindowUiState): Promise<void>;
-  /**
-   * Subscribe to the latest sanitized popout state forwarded by main. This is
-   * consumed by the main renderer's current-UI-state reporter.
-   */
   onWindowUiStateChanged(
     cb: (state: AppAdvisorWindowUiState) => void,
   ): () => void;
 
-  /**
-   * User-visible variant of opening the App Advisor window. Creates the
-   * `BrowserWindow` if missing, then shows, focuses, and raises it
-   * (`moveTop` when available). Repeated calls are idempotent against an
-   * existing window. Use this for explicit user or assistant intent.
-   */
   openWindow(
     request?: AppAdvisorWindowOpenRequest,
   ): Promise<AppAdvisorWindowState>;
-  /**
-   * Hidden-safe create-only variant. Creates the `BrowserWindow` if
-   * absent so the App Advisor renderer can subscribe to chat events, but
-   * never shows or focuses an existing hidden window and never preempts a
-   * user-driven hide. Programmatic / ambient flows (chat send, ambient
-   * routing) must use this API; only explicit user/assistant intent uses
-   * {@link openWindow}.
-   */
   ensureWindow(
     request?: AppAdvisorWindowOpenRequest,
   ): Promise<AppAdvisorWindowState>;
-  /**
-   * Hide (do not destroy) the App Advisor window. Sessions and pending
-   * state are preserved by the main process.
-   */
   closeWindow(
     options?: AppAdvisorWindowCloseOptions,
   ): Promise<AppAdvisorWindowCloseResult>;
-  /**
-   * Intentionally stateful and not idempotent: if visible the window is
-   * hidden; if hidden or missing the window is opened with the supplied
-   * request (mirroring {@link openWindow} semantics).
-   */
   toggleWindow(
     request?: AppAdvisorWindowOpenRequest,
   ): Promise<AppAdvisorWindowState>;
-  /**
-   * Synchronous read of live `BrowserWindow` state computed at call time.
-   */
   getWindowState(): Promise<AppAdvisorWindowState>;
-  /**
-   * Early access: the layout App Advisor's own page renders until the main
-   * process reports one, given when its page was made. Absent elsewhere.
-   */
   readonly initialLayout?: AppAdvisorWindowLayout;
-  /**
-   * Signal that the standalone App Advisor renderer has mounted its
-   * `onWindowCommand` listener. Main uses this to flush queued window
-   * commands only after the receiving surface is subscribed.
-   */
   markWindowRendererReady(): Promise<AppAdvisorWindowState>;
-  /**
-   * Resizes the floating panel (early access), clamped to
-   * `APP_ADVISOR_FLOATING_SIZE_LIMITS` and to the main window.
-   */
   setFloatingSize(size: AppAdvisorFloatingSize): Promise<AppAdvisorWindowState>;
-  /**
-   * Main window only: where the docked Orchestrator page goes (the content
-   * area beside the sidebar), whether it may show, and optionally a still
-   * frame of it to stand in while an overlay covers it.
-   */
   setDock(request: AppAdvisorDockRequest): Promise<AppAdvisorDockResult>;
-  /**
-   * Subscribe to broadcast window-state envelopes. The main process emits
-   * on the BrowserWindow `show`, `hide`, `focus`, `blur`, `minimize`, and
-   * `restore` events. Returns a disposer that detaches the underlying
-   * listener.
-   */
   onWindowStateChanged(cb: (state: AppAdvisorWindowState) => void): () => void;
-  /**
-   * Subscribe to one-way main → renderer commands. `select_chat` and
-   * `focus_composer` are idempotent nudges; `send_quick_prompt` is
-   * non-idempotent and subscribers must preserve each delivery. Returns a
-   * disposer that detaches the underlying listener.
-   */
   onWindowCommand(cb: (command: AppAdvisorWindowCommand) => void): () => void;
 
-  /**
-   * Ask the main window to open one allowlisted artifact destination. The
-   * preload bridge validates and strips the payload before it crosses IPC.
-   */
   openAgentArtifact(
-    request: AgentArtifactNavigationRequest,
+    request: AppNavigationRequest,
   ): Promise<AgentArtifactNavigationResponse>;
 
-  /** Route an App Advisor file tile through the existing scoped ShowFiles flow. */
   openTurnFile(request: OpenTurnFileRequest): Promise<ShowFilesRendererResult>;
   notifyTurnFileClosed(focusReturnId: string): Promise<void>;
   onTurnFileClosed(callback: (focusReturnId: string) => void): () => void;
 
-  /**
-   * Subscribe to renderer-tool requests forwarded from the main-process
-   * tool runtime. Returns a disposer that detaches the underlying IPC
-   * listener.
-   */
   onToolRequest(
     cb: (request: AppAdvisorRendererToolRequest) => void,
   ): () => void;
-  /** Subscribe to cancellation of an in-flight renderer-tool request. */
   onToolRequestCancelled?(
     cb: (cancellation: AppAdvisorRendererToolCancellation) => void,
   ): () => void;
-  /** Complete a renderer-tool request begun by {@link onToolRequest}. */
   completeToolRequest(response: AppAdvisorRendererToolResponse): Promise<void>;
-  /** Subscribe to broadcast UI state envelopes. */
   onStateChanged(cb: (state: AppAdvisorUiStateEnvelope) => void): () => void;
 
-  /**
-   * Snapshot the visible watcher set. When `destination` is supplied the
-   * result is filtered to watchers whose full destination matches it. The
-   * legacy `destinationChatId` filter is kept for old App Advisor-only callers
-   * and matches by chat id. When omitted the backend returns all visible
-   * watchers across destinations (same status filter applies). The renderer
-   * must not derive this list locally — the main-process watcher service is
-   * the source of truth.
-   */
   listWatchers(request?: {
     destinationChatId?: string;
     destination?: AppAdvisorWatcherDestination;
   }): Promise<AppAdvisorWatcherSummary[]>;
-  /**
-   * Snapshot recent watcher fires: watchers whose status is `fired` or
-   * `delivery_failed`, plus `firing` ones whose message is still being
-   * delivered, newest first and capped by the backend. These records are
-   * excluded from {@link listWatchers} (which only returns armed/failed-visible
-   * watchers); this list exists so history surfaces (e.g. the workspace
-   * Automations panel's Completed section, which skips `firing`) and chat run
-   * cards can read fires without widening the visible-list contract.
-   */
   listCompletedWatchers(): Promise<AppAdvisorWatcherSummary[]>;
-  /**
-   * Delete a watcher by id. Resolves with `{ ok: false, error }` for known
-   * failure paths (e.g. unknown id, watcher already firing) rather than
-   * throwing, so the renderer can surface the error inline.
-   *
-   * Accepts either a plain string watcher id (preserves existing behavior —
-   * semantically `{ watcherId, notifySubscriber: false }`) or an
-   * {@link AppAdvisorWatcherDeleteRequest} object so callers can opt into
-   * the new notify-subscriber flow. The preload bridge normalizes both
-   * argument shapes into a single
-   * `{ watcherId, notifySubscriber }` payload before forwarding to
-   * `IPC_CHANNELS.appAdvisorWatcherDelete`.
-   */
   deleteWatcher(
     watcherIdOrRequest: string | AppAdvisorWatcherDeleteRequest,
   ): Promise<{ ok: true } | { ok: false; error: string }>;
-  /**
-   * Create a single watcher from a trusted UI gesture (the watcher modal's
-   * "Add" action or the pipeline-run modal's recipient picker). The renderer
-   * supplies the destination explicitly; the backend validates the destination
-   * and target exactly like a provider `setup_watchers` call and resolves with
-   * the same {@link SetupAppAdvisorWatchersResult} shape (including dedupe).
-   */
   createWatcher(
     request: AppAdvisorWatcherCreateRequest,
   ): Promise<SetupAppAdvisorWatchersResult>;
-  /**
-   * Edit a watcher's follow-up instruction. An empty/whitespace value clears it.
-   * Resolves with `{ ok: false, error }` for known failure paths (unknown id,
-   * watcher currently firing) rather than throwing.
-   */
   updateWatcher(
     request: AppAdvisorWatcherUpdateRequest,
   ): Promise<{ ok: true } | { ok: false; error: string }>;
-  /**
-   * Pause completion-watcher firing for a chat while its watcher-management
-   * modal is open. A completion that arrives while held is recorded and
-   * replayed by {@link releaseChatFiring}, so watchers the user adds mid-turn
-   * still fire once the modal closes.
-   */
   holdChatFiring(
     request: AppAdvisorWatcherChatFiringHoldRequest,
   ): Promise<{ ok: true }>;
-  /**
-   * Resume completion-watcher firing for a chat and replay any completion that
-   * was deferred while held.
-   */
   releaseChatFiring(
     request: AppAdvisorWatcherChatFiringHoldRequest,
   ): Promise<{ ok: true }>;
-  /**
-   * Acknowledge a non-coalesced watcher-message command after the App Advisor
-   * renderer has either queued the follow-up send or determined delivery cannot
-   * happen. This lets the main-process watcher service retain failed deliveries
-   * as `delivery_failed` instead of treating one-way IPC send as success.
-   */
   acknowledgeWatcherMessageDelivery(
     request: WatcherMessageDeliveryAckRequest,
   ): Promise<{ ok: true }>;
-  /**
-   * Subscribe to watcher list changes. The payload is a full snapshot of the
-   * visible watcher list (same filtering rules as {@link listWatchers}), not
-   * a delta. Returns an unsubscribe function that detaches the underlying
-   * IPC listener.
-   */
   onWatchersChanged(
     cb: (watchers: AppAdvisorWatcherSummary[]) => void,
   ): () => void;
@@ -21138,76 +13613,45 @@ export interface AppAdvisorApi {
 export interface WatcherMessageDeliveryAckRequest {
   watcherId: string;
   deliveryId: string;
-  /** Receipt stops the short IPC timeout; completion confirms durable dispatch. */
   stage?: 'received' | 'completed';
   ok: boolean;
   error?: string;
 }
 
-/**
- * Preload bridge surface for the embedded pipeline-editor chat drawer. Mirrors
- * the App Advisor renderer-tool round-trip and the two
- * `IPC_CHANNELS.pipelineEditor*` channels. The main-process round-trip service
- * (`ipc/pipeline-editor.ts`, backend slice) is the other end of these channels.
- */
 export interface PipelineEditorApi {
-  /**
-   * Subscribe to renderer-tool requests forwarded from the main-process
-   * round-trip service over `IPC_CHANNELS.pipelineEditorToolRequest`. Returns
-   * an unsubscribe function that detaches the underlying IPC listener.
-   */
   onToolRequest(
     cb: (request: PipelineEditorRendererToolRequest) => void,
   ): () => void;
-  /**
-   * Complete a renderer-tool request begun by {@link onToolRequest} by sending
-   * the response on `IPC_CHANNELS.pipelineEditorToolResponse`.
-   */
   completeToolRequest(
     response: PipelineEditorRendererToolResponse,
   ): Promise<void>;
-  /**
-   * The workflow assistant chat scope (`wf-<uuid>`) of the open workflow or
-   * draft for the owner selected now, created on first use, over
-   * `IPC_CHANNELS.pipelineEditorResolveWorkflowChatScope` (phase 01g1).
-   * Rejects when another owner is selected while it resolves.
-   */
   resolveWorkflowChatScope(
     request: ResolveWorkflowChatScopeRequest,
   ): Promise<ResolveWorkflowChatScopeResult>;
-  /**
-   * Clears an interrupted-save conflict on a promoted workflow draft after
-   * the editor reloads the live stored workflow (CAN-8244 phase 02a).
-   */
   acknowledgeWorkflowDraftReconciliation(
     request: AcknowledgeWorkflowDraftReconciliationRequest,
   ): Promise<AcknowledgeWorkflowDraftReconciliationResult>;
 }
 
-/** Names the workflow, draft or existing archive whose chat scope to resolve. */
 export interface ResolveWorkflowChatScopeRequest {
   locator:
     | WorkflowChatLocator
     | { kind: 'legacy_archive' }
     | { kind: 'chat'; chatId: string };
-  /**
-   * The owner the window asks for (`serializeWorkspaceContext`). Main refuses
-   * the request when another owner is selected, so a request that waited
-   * across a switch never binds anything for the new owner.
-   */
   expectedOwner?: string;
 }
 
+export type WorkflowLibraryArchiveFailure =
+  | 'none_archived'
+  | 'some_archived'
+  | 'attachments_missing'
+  | 'unfinished';
+
 export interface ResolveWorkflowChatScopeResult {
-  /** Opaque scope ID, pinned to the owner selected when it resolved. */
   scopeId: string;
-  /** An archive lookup finished successfully but this owner has no archive. */
   archiveMissing?: true;
-  /** An existing archive is readable, but the latest Library copy failed. */
-  archiveMigrationFailed?: true;
-  /** Present when resolving a named chat to the workflow that owns it. */
+  archiveMigrationFailed?: WorkflowLibraryArchiveFailure;
   workflowLocator?: WorkflowChatLocator;
-  /** Main's committed selection when it admitted the scope. */
   selectionRevision?: number;
 }
 
@@ -21223,85 +13667,28 @@ export interface AcknowledgeWorkflowDraftReconciliationResult {
   promotedRevision: number;
 }
 
-// ---------------------------------------------------------------------------
-// Claude Code terminal IPC transport
-// ---------------------------------------------------------------------------
-//
-// These payloads describe the IPC contract used to launch, clean up, and
-// observe the managed Claude Code terminal experience. The backend session
-// service is the single producer for the runtime-state, transcript-sync, and
-// error events; the renderer is the single consumer. Keeping the shapes here
-// (rather than alongside the drawer-terminal types) makes the surface easier
-// to delete if the experiment is rolled back.
-
 export interface ClaudeTerminalLaunchRequest {
   projectId: string;
   worktreeId: string;
   chatId: string;
-  /**
-   * Identifies which assistant runtime owns this managed terminal. Defaults
-   * to the regular worktree chat runtime. App Advisor launches use the
-   * App Advisor system prompt, tool registry, and cwd routing.
-   */
   assistantMode?: ChatSendMessageRequest['assistantMode'];
-  /**
-   * Optional prompt passed as the Claude CLI's initial positional prompt when
-   * starting a fresh terminal session. Used when Canopy already has the first
-   * user message before the managed terminal process exists.
-   */
   initialPrompt?: string;
-  /** Stable watcher key used to deduplicate initial-prompt route changes. */
   initialPromptIdempotencyKey?: string;
-  /**
-   * Renderer's current tab snapshot. Main uses this as a fallback when a
-   * just-created tab has not reached the chat file before terminal launch.
-   */
   tabSnapshot?: PersistedChatTab;
-  /**
-   * Optional multi-repo workspace repo whose checkout should become the
-   * working directory of the managed PTY. Same semantics as
-   * {@link TerminalSpawnRequest.selectedRepoId}.
-   */
   selectedRepoId?: string;
-  /**
-   * Interface mode the owning tab is in. The backend persists this value on
-   * the tab (instead of forcing `'claude-code'`) and uses it to decide
-   * whether the auto-mode idle TTL applies to the launched terminal.
-   * Defaults to `'claude-code'`.
-   */
   interfaceMode?: ChatInterfaceMode;
   cols: number;
   rows: number;
 }
 
 export interface ClaudeTerminalLaunchResponse {
-  /** Identifier of the PTY-backed terminal session that was created. */
   terminalId: string;
-  /** Per-runtime session key used by the HTTP integration routes. */
   sessionKey: string;
-  /**
-   * Claude SDK session identifier captured for this launch. Echoed onto
-   * subsequent {@link ClaudeTerminalRuntimeState} updates so the renderer
-   * never has to derive it from PTY output.
-   */
   sdkSessionId: string;
-  /** Initial runtime-state snapshot for the freshly-launched terminal. */
   state: ClaudeTerminalRuntimeState;
-  /**
-   * True when this launch spawned a fresh CLI process that received
-   * {@link ClaudeTerminalLaunchRequest.initialPrompt} as its positional
-   * prompt argument. False when an existing terminal was reused (in which
-   * case the caller must deliver the prompt itself).
-   */
   initialPromptSubmitted?: boolean;
 }
 
-/**
- * Cleanup reasons accepted by the cleanup IPC. The backend is responsible
- * for releasing the PTY, deregistering the HTTP route, and persisting any
- * final state transition; the renderer supplies the originating cause so
- * telemetry / logs reflect why the runtime was torn down.
- */
 export type ClaudeTerminalCleanupReason =
   | 'switch-to-native-send'
   | 'provider-switch'
@@ -21338,55 +13725,19 @@ export interface ClaudeTerminalSyncTranscriptRequest {
   chatId: string;
 }
 
-/**
- * Result emitted by the backend transcript-sync pass after a Claude Code
- * `Stop` / `SessionEnd` / `PostCompact` hook has fired and the transcript
- * file has been imported into the Canopy-native chat history.
- */
 export interface TranscriptSyncResult {
-  /** Project/worktree scope for the chat whose transcript was synced. */
   projectId?: string;
   worktreeId?: string;
   chatId: string;
-  /** Number of provider events imported into the chat transcript. */
   importedEventCount: number;
-  /** Absolute path of the provider transcript that was imported, when known. */
   transcriptPath?: string;
-  /**
-   * True when this sync read the provider transcript from byte 0. The
-   * renderer uses this to suppress echoed Canopy-native history that Claude
-   * Code may replay with different provider IDs during the initial handoff.
-   */
   replayedFromStart?: boolean;
-  /**
-   * True when a {@link CompactionInfoBlock} was appended as part of this
-   * sync. The renderer uses this flag to render a single banner per
-   * compaction instead of relying on transcript scanning.
-   */
   compactionAppended?: boolean;
-  /**
-   * Terminal-initiated settings changes detected during this sync (`/model`
-   * stdout, permission-mode entries) already persisted into the chat tab by
-   * the importer; mirrored so live renderer tab state can follow.
-   */
   settingsSync?: ClaudeTerminalSettingsSync;
-  /**
-   * Per-turn checkpoint diffs captured for terminal-driven turns during this
-   * sync, keyed by the user message id they restore from.
-   */
   turnDiffs?: Record<string, TurnDiffData>;
-  /**
-   * Non-fatal errors observed during the sync. Populated even when the
-   * import otherwise succeeded so the renderer can surface a warning.
-   */
   errors?: string[];
 }
 
-/**
- * Synthetic chat event emitted by the desktop backend after importing new
- * Claude Code transcript messages. This keeps the live renderer tab in sync
- * with the persisted import so later renderer saves cannot overwrite it.
- */
 export interface ClaudeTerminalTranscriptSyncEventData {
   type: 'claude_terminal_transcript_sync';
   messages: PersistedChatMessage[];
@@ -21394,50 +13745,26 @@ export interface ClaudeTerminalTranscriptSyncEventData {
   transcriptPath?: string;
   replayedFromStart?: boolean;
   compactionAppended?: boolean;
-  /**
-   * Tab settings changed from inside the Claude Code TUI (`/model`,
-   * permission-mode toggles) that the renderer must mirror into its tab
-   * state so the Canopy pickers stay accurate.
-   */
   settingsSync?: ClaudeTerminalSettingsSync;
-  /**
-   * Per-turn checkpoint diffs mirrored from the persisted sync so the live
-   * renderer cannot later overwrite terminal-mode reset points.
-   */
   turnDiffs?: Record<string, TurnDiffData>;
   errors?: string[];
 }
 
 export interface ClaudeTerminalSyncTranscriptResponse extends TranscriptSyncResult {
-  /**
-   * The exact chat event payload for the imported transcript, when the sync
-   * produced messages/settings/diffs. The backend also emits this over the
-   * normal chat-event channel; returning it lets renderer flows that must act
-   * immediately, such as pre-fork sync, apply it before continuing.
-   */
   event?: ClaudeTerminalTranscriptSyncEventData;
 }
 
-/** Terminal-initiated settings detected during transcript import. */
 export interface ClaudeTerminalSettingsSync {
   model?: ChatModel;
   planMode?: boolean;
 }
 
-/**
- * Trusted scheduled or tool-sent prompt forwarded from the main process to
- * the renderer's terminal send path. Terminal-backed chats cannot run a
- * Canopy-native SDK turn — the renderer owns terminal delivery, including
- * queueing the prompt until the running turn returns to idle.
- */
 export interface ClaudeTerminalScheduledPromptEvent {
-  /** Canonically admitted plan delivery; refuse instead of parking in a local queue. */
   terminalPlanImplementation?: true;
   autoResume?: AutoResumeMetadata;
   projectId: string;
   worktreeId: string;
   chatId: string;
-  /** Stable id persisted in automation run history for exact turn focus. */
   userMessageId: string;
   text: string;
   fileReferences?: FileReference[];
@@ -21445,30 +13772,27 @@ export interface ClaudeTerminalScheduledPromptEvent {
   attachmentPromptContexts?: ChatAttachmentPromptContext[];
   inputMode?: 'typed' | 'voice';
   automationName?: string;
-  /** Main-retained input identity for queueing and terminal submission. */
   acceptedInputId?: string;
-  /** Terminal scrollback exception only; never append this to stored text. */
   hiddenContext?: Extract<
     NonNullable<ChatSendMessageRequest['hiddenContext']>,
     { kind: 'agent-sender-context' }
   >;
-  /** Captured display attribution; authority stays in main's accepted input. */
   agentSent?: AgentSentInfo;
 }
 
-/**
- * Error envelope pushed by the backend when the managed Claude Code
- * terminal hits an unrecoverable state outside of the normal cleanup flow.
- */
 export interface ClaudeTerminalErrorEvent {
   chatId: string;
   message: string;
 }
 
 export type ClaudeTerminalLaunchErrorCode =
+  | 'cannot_start'
   | 'chat_not_found'
   | 'claude_not_authenticated'
+  | 'terminal_limit'
   | 'unsupported_provider';
+
+export const CLAUDE_TERMINAL_LIMIT_MESSAGE = 'Close a terminal and try again';
 
 export interface ClaudeTerminalLaunchErrorPayload {
   code: ClaudeTerminalLaunchErrorCode;
@@ -21507,50 +13831,35 @@ export function isClaudeTerminalLaunchRejectedResponse(
     return false;
   }
   return (
-    (error.code === 'chat_not_found' ||
+    (error.code === 'cannot_start' ||
+      error.code === 'chat_not_found' ||
       error.code === 'claude_not_authenticated' ||
+      error.code === 'terminal_limit' ||
       error.code === 'unsupported_provider') &&
     typeof error.message === 'string'
   );
 }
 
-/**
- * Preload bridge surface for the renderer. Mirrors the IPC channels
- * declared under `IPC_CHANNELS.claudeTerminal*`. Returned by `window.api.claudeTerminal`.
- */
 export interface ClaudeTerminalApi {
-  /** Launch (or rehydrate) the managed Claude Code terminal for a chat. */
   launch(
     request: ClaudeTerminalLaunchRequest,
-  ): Promise<ClaudeTerminalLaunchResponse>;
-  /** Tear down the managed Claude Code terminal for a chat. */
+  ): Promise<
+    ClaudeTerminalLaunchResponse | ClaudeTerminalLaunchRejectedResponse
+  >;
   cleanup(request: ClaudeTerminalCleanupRequest): Promise<void>;
-  /**
-   * Fetch the current runtime-state snapshot for a chat, or `undefined`
-   * when the chat has no managed terminal registered.
-   */
   getState(
     projectId: string,
     worktreeId: string,
     chatId: string,
   ): Promise<ClaudeTerminalRuntimeState | undefined>;
-  /**
-   * Notify the backend that the user explicitly interrupted a running
-   * terminal turn, so it can import the current Claude Code transcript and
-   * settle the turn as interrupted.
-   */
   interrupt(request: ClaudeTerminalInterruptRequest): Promise<void>;
-  /** Import the latest Claude Code transcript for a live terminal chat. */
   syncTranscript(
     request: ClaudeTerminalSyncTranscriptRequest,
   ): Promise<ClaudeTerminalSyncTranscriptResponse>;
-  /** Subscribe to runtime-state transitions for the active chats. */
   onStateChanged(
     listener: (state: ClaudeTerminalRuntimeState) => void,
   ): () => void;
-  /** Subscribe to transcript-sync completion events. */
   onSyncCompleted(listener: (result: TranscriptSyncResult) => void): () => void;
-  /** Subscribe to terminal error envelopes. */
   onError(listener: (error: ClaudeTerminalErrorEvent) => void): () => void;
 }
 
@@ -21591,11 +13900,6 @@ export interface AuthTerminalExitEvent {
   signal: string | null;
 }
 
-/**
- * Preload bridge surface for the ephemeral auth-login terminal. Mirrors the
- * IPC channels declared under `IPC_CHANNELS.authTerminal*`. Returned by
- * `window.api.authTerminal`.
- */
 export interface CodexLoginState {
   attemptId: string | null;
   phase:
@@ -21609,31 +13913,16 @@ export interface CodexLoginState {
   activeWorkCount: number;
   method?: 'chatgpt' | 'chatgptDeviceCode';
   userCode?: string;
-  /**
-   * The page where the device code is entered, while a `chatgptDeviceCode`
-   * attempt waits. A computer controlling this one opens it in its own
-   * browser. Never set for the browser method.
-   */
   verificationUrl?: string;
   outcome?: 'success' | 'cancelled' | 'failed';
   account?: AgentProviderAuthStatus;
   error?: string;
-  /**
-   * Set only on a start's answer when nothing started: another window's
-   * attempt is running, or is still being cancelled.
-   */
   refusal?: 'already-running';
 }
 export interface CodexLoginStartRequest {
   confirmPause: boolean;
   method: 'chatgpt' | 'chatgptDeviceCode';
 }
-/**
- * `leaving`: the window is leaving the attempt (first-run onboarding's agents
- * step closing), not cancelling it. An attempt already checking its account,
- * or holding a failed check, is left as it is, so the check isn't abandoned;
- * anything earlier is cancelled as usual.
- */
 export interface CodexLoginCancelRequest {
   leaving?: boolean;
 }
@@ -21660,10 +13949,11 @@ export const IPC_CHANNELS = {
   canopyCoreRelay: 'canopy-core:relay',
   appWindowReload: 'app-window:reload',
   appWindowRestart: 'app-window:restart',
-  appWindowLookUpSelection: 'app-window:look-up-selection', // renderer → main invoke
-  appWindowSetUnsavedChanges: 'app-window:set-unsaved-changes', // renderer → main invoke
-  appWindowConfirmClose: 'app-window:confirm-close', // main → renderer event
-  appWindowConfirmCloseResponse: 'app-window:confirm-close-response', // renderer → main invoke
+  appWindowLookUpSelection: 'app-window:look-up-selection',
+  appWindowAlignmentFeedback: 'app-window:alignment-feedback',
+  appWindowSetUnsavedChanges: 'app-window:set-unsaved-changes',
+  appWindowConfirmClose: 'app-window:confirm-close',
+  appWindowConfirmCloseResponse: 'app-window:confirm-close-response',
   appStartupUnlocked: 'app:startup-unlocked',
   appWorkspaceStartupWait: 'app:workspace-startup-wait',
   globalFocusShortcutGetStatus: 'global-focus-shortcut:get-status',
@@ -21675,14 +13965,14 @@ export const IPC_CHANNELS = {
   launchAtLoginStatusChanged: 'launch-at-login:status-changed',
   w5RecoveryStatus: 'w5-recovery:status',
   w5RecoveryPrepare: 'w5-recovery:prepare',
-  backgroundServiceStatus: 'background-service:status', // renderer → main invoke
-  backgroundServiceRetry: 'background-service:retry', // renderer → main invoke
-  backgroundServiceItDetails: 'background-service:it-details', // renderer → main invoke
-  backgroundServiceStatusChanged: 'background-service:status-changed', // main → renderer event
-  codexSpeedRead: 'codex-speed:read', // renderer → main invoke
-  codexSpeedReadRoute: 'codex-speed:read-route', // renderer → main invoke
-  codexSpeedSetActive: 'codex-speed:set-active', // renderer → main invoke
-  codexSpeedChanged: 'codex-speed:changed', // main → renderer event
+  backgroundServiceStatus: 'background-service:status',
+  backgroundServiceRetry: 'background-service:retry',
+  backgroundServiceItDetails: 'background-service:it-details',
+  backgroundServiceStatusChanged: 'background-service:status-changed',
+  codexSpeedRead: 'codex-speed:read',
+  codexSpeedReadRoute: 'codex-speed:read-route',
+  codexSpeedSetActive: 'codex-speed:set-active',
+  codexSpeedChanged: 'codex-speed:changed',
   projectsLoad: REMOTE_IPC_CHANNELS.projectsLoad,
   projectsSave: REMOTE_IPC_CHANNELS.projectsSave,
   preferencesLoad: REMOTE_IPC_CHANNELS.preferencesLoad,
@@ -21730,6 +14020,8 @@ export const IPC_CHANNELS = {
   memorySyncDeleteFromCloud: 'memory-sync:delete-from-cloud',
   memorySyncSetProjectMemory: 'memory-sync:set-project-memory',
   copilotConnectionModels: 'copilot-connection:models',
+  copilotConnectionRepairCheck: 'copilot-connection:repair-check',
+  copilotConnectionRepair: 'copilot-connection:repair',
   opencodeConnectionModels: 'opencode-connection:models',
   copilotConnectionStatus: REMOTE_IPC_CHANNELS.copilotConnectionStatus,
   opencodeConnectionStatus: REMOTE_IPC_CHANNELS.opencodeConnectionStatus,
@@ -21762,7 +14054,6 @@ export const IPC_CHANNELS = {
   accountProxySetUpLocal: 'account-proxy:set-up-local',
   accountProxyControlLocal: 'account-proxy:control-local',
   accountProxySignIn: 'account-proxy:sign-in',
-  /** Main → renderer push after any status change. */
   accountProxyChanged: 'account-proxy:changed',
   cursorConnectionModels: 'cursor-connection:models',
   cursorConnectionStatus: REMOTE_IPC_CHANNELS.cursorConnectionStatus,
@@ -21776,21 +14067,9 @@ export const IPC_CHANNELS = {
   cursorApprovalCheckAvailable: 'cursor-approval-check:available',
   cursorApprovalCheckRun: 'cursor-approval-check:run',
   cursorApprovalCheckCancel: 'cursor-approval-check:cancel',
-  /**
-   * Main → renderer broadcast emitted when the main process mutates preferences
-   * outside the normal save flow (e.g. applying org-enforced telemetry sync), so
-   * open Settings re-render the locked/forced values.
-   */
   preferencesChanged: 'preferences:changed',
   telemetrySharingEnableForFeature: 'telemetry-sharing:enable-for-feature',
   deepLinkPrivacyOptInOpen: 'deep-link:privacy-opt-in-open',
-  /**
-   * Main → all-renderers broadcast emitted on every normal preference save,
-   * carrying the freshly normalized {@link PreferencesData}. Lets secondary
-   * renderer windows (e.g. the App Advisor window) re-apply display settings —
-   * theme, color mode, UI scale — immediately, matching the main window's
-   * live-update UX instead of only refreshing on the next show/reload.
-   */
   preferencesSynced: 'preferences:synced',
   activityChangedFiles: 'activity:changed-files',
   activityRevertFile: 'activity:revert-file',
@@ -21817,14 +14096,11 @@ export const IPC_CHANNELS = {
   runsShare: 'runs:share',
   runsShareEligibility: 'runs:share-eligibility',
   runsUnshare: 'runs:unshare',
-  // Two-way comments on a shared run (CAN-397). Every mutation is a
-  // pass-through to Canopy Cloud; the desktop keeps no local comment store.
   runsCommentsList: 'runs:comments:list',
   runsCommentsCreate: 'runs:comments:create',
   runsCommentsReply: 'runs:comments:reply',
   runsCommentsSetStatus: 'runs:comments:setStatus',
   runsCommentsMarkSeen: 'runs:comments:markSeen',
-  /** Main → renderer broadcast when a polled run's comment revision advances. */
   runsCommentsUpdated: 'runs:comments:updated',
   worktreeSummaryLoad: 'worktree-summary:load',
   worktreeSummaryLoadBatch: 'worktree-summary:load-batch',
@@ -21835,16 +14111,12 @@ export const IPC_CHANNELS = {
   activityStartOutputPolling: 'activity:start-output-polling',
   activityStopOutputPolling: 'activity:stop-output-polling',
   activityReadFullOutput: 'activity:read-full-output',
-  /** A task's output by its ids only, from the host's record (CAN-8752). */
   activityReadTaskOutput: 'activity:read-task-output',
   activityListLiveBgTasks: 'activity:list-live-bg-tasks',
-  /** Main → renderer: one chat's live provider task set changed. */
   activityLiveBgTasksChanged: 'activity:live-bg-tasks-changed',
   activityBgProcessOutput: 'activity:bg-process-output',
   activityReadWorkflowRun: 'activity:read-workflow-run',
-  /** A chat's workflow run, named by ids only (CAN-8572). */
   activityReadChatWorkflowRun: 'activity:read-chat-workflow-run',
-  /** A chat's workflow agent's transcript, named by ids only (CAN-9219). */
   activityReadChatWorkflowAgentTranscript:
     'activity:read-chat-workflow-agent-transcript',
   activityReadWorkflowAgentTranscript:
@@ -22047,17 +14319,10 @@ export const IPC_CHANNELS = {
   chatCancelTranscriptSearch: 'chat:cancel-transcript-search',
   chatGetTranscriptPage: REMOTE_IPC_CHANNELS.chatGetTranscriptPage,
   chatReadToolOutput: 'chat:read-tool-output',
-  /** A chat's saved image, named by ids only (CAN-9186). */
   chatReadImageBlock: 'chat:read-image-block',
   chatCancelToolOutput: 'chat:cancel-tool-output',
   chatReadVisual: REMOTE_IPC_CHANNELS.chatReadVisual,
-  // A paired phone's attachment pictures (PM 262): a compatibility
-  // projection over `core.chat.attachmentPreview.read` for the native mobile
-  // controller only. No portable CanopyClient method reaches it, so it stays
-  // out of `REMOTE_IPC_CHANNELS`, the portable adapter's channel manifest.
   chatReadAttachmentPreview: 'chat:read-attachment-preview',
-  // Delegate transcript reads for Remote Control controllers (CAN-7432). The
-  // local renderer reads the same core operations through `canopy-core:relay`.
   chatReadDelegationPage: REMOTE_IPC_CHANNELS.chatReadDelegationPage,
   chatReadDelegationContent: REMOTE_IPC_CHANNELS.chatReadDelegationContent,
   chatReadDelegationBlocks: REMOTE_IPC_CHANNELS.chatReadDelegationBlocks,
@@ -22077,7 +14342,6 @@ export const IPC_CHANNELS = {
   chatTransientRetryCancel: 'chat:transient-retry-cancel',
   chatTransientRetryGetSnapshot: 'chat:transient-retry-get-snapshot',
   chatEvent: REMOTE_IPC_CHANNELS.chatEvent,
-  /** A page's `chat:event` decoder starts over: send outputs in full. */
   chatEventOutputReset: 'chat:event-output-reset',
   chatWindowCommand: 'chat:window-command',
   chatLoadTabs: 'chat:load-tabs',
@@ -22110,8 +14374,6 @@ export const IPC_CHANNELS = {
     'chat:set-queued-hook-chat-interface-mode',
   chatPreparePlanFileSystemInstruction:
     'chat:prepare-plan-file-system-instruction',
-  // Deferred-tools reload lifecycle (SearchDeferredTools / LoadDeferredTools).
-  // The renderer can cancel a reload and receives lifecycle events from main.
   chatDeferredToolsReloadCancel: 'chat:deferred-tools-reload-cancel',
   chatDeferredToolsReloadEvent: 'chat:deferred-tools-reload-event',
   codeReviewGet: 'code-review:get',
@@ -22129,7 +14391,6 @@ export const IPC_CHANNELS = {
   mcpAnswerUser: 'mcp:answer-user',
   mcpDismissUser: 'mcp:dismiss-user',
   mcpExpireAskUser: 'mcp:expire-user',
-  // Agent secret requests: local renderer → main only; never tunneled.
   secretRequestSubmit: 'secret-request:submit',
   secretRequestDecline: 'secret-request:decline',
   agentSecretsList: 'agent-secrets:list',
@@ -22137,25 +14398,20 @@ export const IPC_CHANNELS = {
   agentSecretsRestart: 'agent-secrets:restart',
   agentSecretsChanged: 'agent-secrets:changed',
   agentSecretsStorePasted: 'agent-secrets:store-pasted',
-  approvalRequest: 'approval:request', // main → renderer event
-  approvalCancelled: 'approval:cancelled', // main → renderer event
-  // main → renderer event. Distinct from `approval:cancelled`, which means
-  // "the prompt is gone AND the tool was denied"; this one means the prompt
-  // is gone because it was *approved* without a click (CAN-3083).
+  approvalRequest: 'approval:request',
+  approvalCancelled: 'approval:cancelled',
   approvalAutoResolved: 'approval:auto-resolved',
-  approvalSecretInput: 'approval:secret-input', // local renderer → main only; never tunneled
-  approvalRespond: 'approval:respond', // renderer → main invoke
-  approvalDismiss: 'approval:dismiss', // renderer → main invoke (deny once, no message)
-  approvalPendingRequests: 'approval:pending-requests', // renderer → main invoke
-  approvalModeSet: 'approval:mode-set', // renderer → main invoke
-  approvalResolvedDefault: 'approval:resolved-default', // renderer → main invoke
-  approvalRuleAdded: 'approval:rule-added', // main → renderer event (session-scope persistence)
-  approvalRulesList: 'approval:rules-list', // renderer → main invoke
-  approvalRuleRemove: 'approval:rule-remove', // renderer → main invoke
-  approvalRuleAdd: 'approval:rule-add', // renderer → main invoke (settings UI manual add)
+  approvalSecretInput: 'approval:secret-input',
+  approvalRespond: 'approval:respond',
+  approvalDismiss: 'approval:dismiss',
+  approvalPendingRequests: 'approval:pending-requests',
+  approvalModeSet: 'approval:mode-set',
+  approvalResolvedDefault: 'approval:resolved-default',
+  approvalRuleAdded: 'approval:rule-added',
+  approvalRulesList: 'approval:rules-list',
+  approvalRuleRemove: 'approval:rule-remove',
+  approvalRuleAdd: 'approval:rule-add',
   planExitRequest: 'plan:exit-request',
-  planExitApprove: 'plan:exit-approve',
-  planExitDeny: 'plan:exit-deny',
   planModeToggle: 'plan:mode-toggle',
   chatCodexFastModeToggle: 'chat:codex-fast-mode-toggle',
   thinkingLevelToggle: 'thinking:level-toggle',
@@ -22195,9 +14451,9 @@ export const IPC_CHANNELS = {
   chatProjectDelete: 'chat-project:delete',
   chatProjectLoadClaudeMd: 'chat-project:load-claude-md',
   chatProjectSaveClaudeMd: 'chat-project:save-claude-md',
-  chatSearchCatalog: 'chat-search:catalog', // renderer → main (invoke/handle)
-  chatSearchQuery: 'chat-search:query', // renderer → main (invoke/handle)
-  chatSearchUpdated: 'chat-search:updated', // main → renderer (broadcast, no payload)
+  chatSearchCatalog: 'chat-search:catalog',
+  chatSearchQuery: 'chat-search:query',
+  chatSearchUpdated: 'chat-search:updated',
   standaloneChatInit: 'standalone-chat:init',
   standaloneChatList: 'standalone-chat:list',
   standaloneChatReadArchive: 'standalone-chat:read-archive',
@@ -22290,12 +14546,17 @@ export const IPC_CHANNELS = {
   settingsRefreshCanopyCloudEnforcedSettings:
     'settings:refresh-canopy-cloud-enforced-settings',
   settingsSearchLinearIssues: 'settings:search-linear-issues',
+  issueTrackerSearchIssues: 'issue-tracker:search-issues',
+  issueTrackerListConnections: 'issue-tracker:list-connections',
+  issueTrackerConnectSite: 'issue-tracker:connect-site',
+  issueTrackerDisconnectSite: 'issue-tracker:disconnect-site',
   feedbackDiagnosticsPrepare: 'feedback:diagnostics-prepare',
   feedbackDiagnosticsRead: 'feedback:diagnostics-read',
   feedbackDiagnosticsSave: 'feedback:diagnostics-save',
   feedbackDiagnosticsRelease: 'feedback:diagnostics-release',
   feedbackReportSubmit: 'feedback:report-submit',
   feedbackDiagnosticsCapabilities: 'feedback:diagnostics-capabilities',
+  feedbackCrashReportAvailability: 'feedback:crash-report-availability',
   feedbackPrepare: 'feedback:prepare',
   feedbackSubmit: 'feedback:submit',
   turnFeedbackRate: REMOTE_IPC_CHANNELS.turnFeedbackRate,
@@ -22355,7 +14616,6 @@ export const IPC_CHANNELS = {
   githubSetForegroundWorktree: 'github:set-foreground-worktree',
   githubPrStatusEvent: 'github:pr-status-event',
   githubDependentBaseBranchesUpdated: 'github:dependent-base-branches-updated',
-  // Generic GitHub rate-limit event for primary/secondary throttling.
   githubRateLimitEvent: 'github:rate-limit-event',
   githubPrCreationProgress: 'github:pr-creation-progress',
   githubGenerateCommitMessages: 'github:generate-commit-messages',
@@ -22391,8 +14651,6 @@ export const IPC_CHANNELS = {
   githubSplitLockEvent: 'github:split-lock-event',
   githubSplitLockState: 'github:split-lock-state',
   githubGetMergeQueue: 'github:get-merge-queue',
-  // A worktree's pull request status for hosted controllers (CAN-5985); the
-  // same value as HOSTED_IPC_CHANNELS.githubGetPrState.
   githubGetPrState: 'github:get-pr-state',
   worktreeDetectApps: 'worktree:detect-apps',
   worktreeRefreshDetectedApps: 'worktree:refresh-detected-apps',
@@ -22401,17 +14659,13 @@ export const IPC_CHANNELS = {
   worktreeListRepoEntries: REMOTE_IPC_CHANNELS.worktreeListRepoEntries,
   fileShowInFinder: 'file:show-in-finder',
   fileOpenExternal: 'file:open-external',
+  chatLinkOpenInDefaultApp: 'chat-link:open-in-default-app',
   fileReadPreview: 'file:read-preview',
   fileReadContent: REMOTE_IPC_CHANNELS.fileReadContent,
   fileReadDocumentBytes: 'file:read-document-bytes',
-  // A paired phone's file downloads, one byte range at a time: a
-  // compatibility projection over `worker.filesystem.documentBytes.read` for
-  // the native mobile controller only. No portable CanopyClient method
-  // reaches it, so it stays out of `REMOTE_IPC_CHANNELS`.
   fileReadRange: 'file:read-range',
   fileSaveContent: REMOTE_IPC_CHANNELS.fileSaveContent,
   modelRegistryGet: REMOTE_IPC_CHANNELS.modelRegistryGet,
-  // Hosted controller read; the portable renderer adapter does not expose it.
   providerUsageLimitsGet: 'provider-usage:limits-get',
   providerUsageLoad: REMOTE_IPC_CHANNELS.providerUsageLoad,
   providerUsageRefresh: REMOTE_IPC_CHANNELS.providerUsageRefresh,
@@ -22444,6 +14698,8 @@ export const IPC_CHANNELS = {
   resourceMonitorGetSnapshot: 'resource-monitor:get-snapshot',
   resourceMonitorSnapshot: 'resource-monitor:snapshot',
   memoryDiagnosticsGetStatus: 'memory-diagnostics:get-status',
+  crashReportsPending: 'crash-reports:pending',
+  crashReportsDecide: 'crash-reports:decide',
   memoryDiagnosticsCreateReport: 'memory-diagnostics:create-report',
   memoryDiagnosticsRevealReport: 'memory-diagnostics:reveal-report',
   wakeLockGetState: 'wake-lock:get-state',
@@ -22452,12 +14708,6 @@ export const IPC_CHANNELS = {
   ollamaRefreshModels: 'ollama:refresh-models',
   ollamaPullModel: 'ollama:pull-model',
   ollamaDeleteModel: 'ollama:delete-model',
-  // Connection-management contract. `ollamaSetConfiguration` replaces the legacy
-  // `ollama:set-port` request. `redetect`/`browse`/`install` force detection and
-  // resolve with the post-operation `OllamaState`; `testConnection` is a
-  // read-only probe resolving with `OllamaConnectionTestResult`;
-  // `ollamaInstallProgress` is a main → renderer push channel carrying
-  // `OllamaInstallProgress` events during an install.
   ollamaSetConfiguration: 'ollama:set-configuration',
   ollamaTestConnection: 'ollama:test-connection',
   ollamaRedetectInstallation: 'ollama:redetect-installation',
@@ -22466,12 +14716,6 @@ export const IPC_CHANNELS = {
   ollamaInstallProgress: 'ollama:install-progress',
   ollamaStatus: 'ollama:status',
   ollamaPullProgress: 'ollama:pull-progress',
-  // Git executable detection/validation/install flow (primarily Windows).
-  //  - `gitExecutableStatus` / `gitExecutableRedetect` / `gitExecutableBrowse`
-  //    / `gitExecutableInstallWinget` are renderer → main `invoke`/`handle`
-  //    request channels, each resolving to a `GitExecutableStatus`.
-  //  - `gitExecutableInstallProgress` is a main → renderer push channel
-  //    carrying `GitExecutableInstallProgress` events during a winget install.
   gitExecutableStatus: 'git-executable:status',
   gitExecutableRedetect: 'git-executable:redetect',
   gitExecutableBrowse: 'git-executable:browse',
@@ -22484,11 +14728,6 @@ export const IPC_CHANNELS = {
   osNotificationClicked: 'os-notification:clicked',
   osNotificationClosed: 'os-notification:closed',
   osNotificationClose: 'os-notification:close',
-  /**
-   * Navigation payload from an activation campaign notification click
-   * (CAN-1967). Buffered main-side until a renderer exists, because a
-   * campaign normally fires while the app has no visible window.
-   */
   activationCampaignNavigate: 'activation-campaign:navigate',
   voiceIsSupported: 'voice:is-supported',
   voiceResetSupport: 'voice:reset-support',
@@ -22504,19 +14743,11 @@ export const IPC_CHANNELS = {
   voiceSpeechModelInstall: 'voice:speech-model-install',
   voiceSpeechModelCancel: 'voice:speech-model-cancel',
   voiceSpeechModelRemove: 'voice:speech-model-remove',
-  // Read aloud and the voices it speaks with (CAN-8467): the voices'
-  // download for Settings, a window's read aloud sessions, and their events
-  // and audio port. This computer's own windows only.
   voiceModel: 'voice:voice-model',
   voiceReadAloud: 'voice:read-aloud',
   voiceReadAloudEvent: 'voice:read-aloud-event',
-  // Conversational voice calls from a paired phone (mobile controllers
-  // only): the phone's signaling, and the host's events for that call.
-  // Values match VOICE_CALL_*_CHANNEL in @canopy/protocol/remote-control.
   voiceCallSignal: 'voice-call:signal',
   voiceCallEvent: 'voice-call:event',
-  // Desktop voice mode: the same conversation through this computer's own
-  // microphone and speakers, from one of its windows. Never tunneled.
   voiceCallLocal: 'voice-call:local',
   voiceCallLocalEvent: 'voice-call:local-event',
   voiceCallLocalMedia: 'voice-call:local-media',
@@ -22541,7 +14772,6 @@ export const IPC_CHANNELS = {
   terminalSaveWorktreeState: REMOTE_IPC_CHANNELS.terminalSaveWorktreeState,
   terminalList: REMOTE_IPC_CHANNELS.terminalList,
   terminalListProfiles: 'terminal:list-profiles',
-  // A task's own shells, for another computer's one-window view (CAN-7779).
   terminalTaskSpawn: 'terminal:task-spawn',
   terminalTaskWrite: 'terminal:task-write',
   terminalTaskResize: 'terminal:task-resize',
@@ -22550,25 +14780,17 @@ export const IPC_CHANNELS = {
   terminalTaskReadOutput: 'terminal:task-read-output',
   terminalGetSettings: 'terminal:get-settings',
   terminalUpdateSettings: 'terminal:update-settings',
-  // Daemon window admission for this app's own windows (CAN-8068).
   terminalWindowConnect: 'terminal:window-connect',
   terminalWindowRoute: 'terminal:window-route',
-  // A window hands a routed terminal back to main's relay (CAN-8070).
   terminalWindowRelease: 'terminal:window-release',
-  // Byte-free output position for a terminal the window reads itself (CAN-8070).
   terminalOutputProgress: 'terminal:output-progress',
-  // Per-worktree VS Code-style panel grid layout persistence (Phase 5).
-  // Request channels (renderer → main `invoke`); see `./types/panel-layout`.
   panelLayoutLoad: 'panel-layout:load',
   panelLayoutSave: 'panel-layout:save',
   panelLayoutDelete: 'panel-layout:delete',
   panelLayoutLoadMode: 'panel-layout:load-mode',
-  panelLayoutInitializeMode: 'panel-layout:initialize-mode',
   panelLayoutSaveMode: 'panel-layout:save-mode',
   panelLayoutSaveDefault: 'panel-layout:save-default',
   panelLayoutLoadDefault: 'panel-layout:load-default',
-  // Workspace items — Notes/Prompts/Attachments shared activity cards; see
-  // `./types/workspace-items` for storage dispatch per workspace type.
   workspaceNotesList: 'workspace-items:list-notes',
   workspaceNotesRead: 'workspace-items:read-note',
   workspaceNotesSave: 'workspace-items:save-note',
@@ -22588,20 +14810,15 @@ export const IPC_CHANNELS = {
   terminalSpawned: 'terminal:spawned',
   terminalExit: REMOTE_IPC_CHANNELS.terminalExit,
   terminalRunningChanged: REMOTE_IPC_CHANNELS.terminalRunningChanged,
-  // Claude Code terminal — invoke channels (renderer → main).
   claudeTerminalLaunch: 'claude-terminal:launch',
   claudeTerminalCleanup: 'claude-terminal:cleanup',
   claudeTerminalGetState: 'claude-terminal:get-state',
   claudeTerminalInterrupt: 'claude-terminal:interrupt',
   claudeTerminalSyncTranscript: 'claude-terminal:sync-transcript',
-  // Claude Code terminal — event channels (main → renderer).
   claudeTerminalStateChanged: 'claude-terminal:state-changed',
   claudeTerminalScheduledPrompt: 'claude-terminal:scheduled-prompt',
   claudeTerminalSyncCompleted: 'claude-terminal:sync-completed',
   claudeTerminalError: 'claude-terminal:error',
-  // Auth-login terminal — ephemeral PTY backing the Accounts settings login
-  // modal. Only one session is live per app instance. Lifecycle is bound to
-  // the modal: opening starts a session, closing stops it.
   codexLoginStart: REMOTE_IPC_CHANNELS.codexLoginStart,
   codexLoginCancel: REMOTE_IPC_CHANNELS.codexLoginCancel,
   codexLoginRetryVerification: REMOTE_IPC_CHANNELS.codexLoginRetryVerification,
@@ -22613,9 +14830,6 @@ export const IPC_CHANNELS = {
   authTerminalStop: REMOTE_IPC_CHANNELS.authTerminalStop,
   authTerminalOutput: REMOTE_IPC_CHANNELS.authTerminalOutput,
   authTerminalExit: REMOTE_IPC_CHANNELS.authTerminalExit,
-  // In-app browser — request channels (renderer → main `invoke`) plus the
-  // single `browserEvent` push channel (main → renderer). See the browser
-  // transport types in `./types/browser`.
   browserProfiles: 'browser:profiles',
   browserSwitchProfile: 'browser:switch-profile',
   browserCreate: 'browser:create',
@@ -22626,8 +14840,8 @@ export const IPC_CHANNELS = {
   browserSetActive: 'browser:set-active',
   browserSetBounds: 'browser:set-bounds',
   browserSetVisible: 'browser:set-visible',
-  overlayLayerSetBounds: 'overlay-layer:set-bounds', // renderer → main invoke
-  overlayLayerFocus: 'overlay-layer:focus', // renderer → main invoke
+  overlayLayerSetBounds: 'overlay-layer:set-bounds',
+  overlayLayerFocus: 'overlay-layer:focus',
   browserNavigate: 'browser:navigate',
   browserBack: 'browser:back',
   browserForward: 'browser:forward',
@@ -22677,65 +14891,56 @@ export const IPC_CHANNELS = {
   recommendedConnectorsList: 'recommended-connectors:list',
   recommendedConnectorsDismiss: 'recommended-connectors:dismiss',
   recommendedConnectorsUseHere: 'recommended-connectors:use-here',
-  // CAN-8133: the Bot proposal card. This computer's own app windows only.
   botProposalGet: 'bots:proposal-get',
   botProposalAnswer: 'bots:proposal-answer',
-  // CAN-10156: Override on a Bot's Decided row. This computer's windows only.
   botDecisionOverride: 'bots:decision-override',
-  // CAN-10159: a Bot chat's "Waiting for you" rows. This computer's windows only.
   botApprovalsList: 'bots:approvals-list',
   botApprovalsAnswer: 'bots:approvals-answer',
   botApprovalsChanged: 'bots:approvals-changed',
-  // CAN-7400: the Bot registry read; Remote Control browsers use it.
+  botRulesList: 'bots:rules-list',
+  botRulesRemove: 'bots:rules-remove',
+  botRulesChanged: 'bots:rules-changed',
+  botWorkList: 'bots:work:list',
+  botWorkApply: 'bots:work:apply',
+  botWorkOpenPanel: 'bots:work:open-panel',
+  botWorkPanelOpen: 'bots:work:panel-open',
+  botDecisionsList: 'bots:decisions:list',
+  botDecisionsAnswer: 'bots:decisions:answer',
+  botDecisionsReadArtifact: 'bots:decisions:read-artifact',
+  botSignInsList: 'bots:sign-ins:list',
+  botSignInsResolve: 'bots:sign-ins:resolve',
+  botSignInNeeded: 'bots:sign-in-needed',
   botsList: REMOTE_IPC_CHANNELS.botsList,
-  // CAN-8299: Archive and Unarchive a custom Bot over Remote Control.
   botsArchive: REMOTE_IPC_CHANNELS.botsArchive,
   botsArchiveProgress: REMOTE_IPC_CHANNELS.botsArchiveProgress,
   botsUnarchive: REMOTE_IPC_CHANNELS.botsUnarchive,
-  // CAN-10466: a custom Bot's triggers, read only, for web Remote Control's
-  // Bot settings; the host serves it to browsers only.
   botsTriggersRead: REMOTE_IPC_CHANNELS.botsTriggersRead,
-  // CAN-10512: a custom Bot's schedules, read only, for web Remote Control's
-  // Bot settings; the host serves it to browsers only.
   botsSchedulesRead: REMOTE_IPC_CHANNELS.botsSchedulesRead,
-  // CAN-9847: an agent's Slack interest terms, and the removal of one, for
-  // its Slack tab; Remote Control browsers use them too.
+  botWorkRead: REMOTE_IPC_CHANNELS.botWorkRead,
+  botModeRead: REMOTE_IPC_CHANNELS.botModeRead,
+  botSignInsRead: REMOTE_IPC_CHANNELS.botSignInsRead,
+  botSignInsAnswer: REMOTE_IPC_CHANNELS.botSignInsAnswer,
   slackInterestListTerms: REMOTE_IPC_CHANNELS.slackInterestListTerms,
   slackInterestRemoveTerm: REMOTE_IPC_CHANNELS.slackInterestRemoveTerm,
-  // CAN-8304: main -> renderer, the Bot registry committed a change.
   botsChanged: 'bots:changed',
-  // CAN-7405: the person's New Bot dialog. This computer's own app windows only.
   botsCreate: 'bots:create',
-  // CAN-9555: moves a legacy Orchestrator task into a new Bot. This
-  // computer's own app windows only.
   botsMigrateLegacyTask: 'bots:migrate-legacy-task',
   botsLegacyTaskMigrationState: 'bots:legacy-task-migration-state',
   botsLegacyTaskMigrations: 'bots:legacy-task-migrations',
-  // CAN-7405: Bot settings for a custom Bot. This computer's own app windows only.
   botsEdit: 'bots:edit',
   botsDelete: 'bots:delete',
   botsSettingsLoad: 'bots:settings:load',
   botsSettingsSave: 'bots:settings:save',
-  // CAN-10506: the Gmail poller's status and check now. This computer's own
-  // app windows only.
   botsGmailStatusRead: 'bots:gmail-status:read',
   botsGmailStatusCheck: 'bots:gmail-status:check',
-  // CAN-9946: generate a Bot avatar from a description. This computer's own
-  // app windows only.
   botsGenerateAvatar: 'bots:generate-avatar',
   botsGenerateAvatarCancel: 'bots:generate-avatar:cancel',
-  // CAN-9525: Share a custom Bot. This computer's own app windows only.
   botsShareGetState: 'bots:share:get-state',
   botsSharePublish: 'bots:share:publish',
   botsShareStop: 'bots:share:stop',
-  // CAN-9527: Add a shared Bot. This computer's own app windows only.
   botsShareInspectImport: 'bots:share:inspect-import',
   botsShareImport: 'bots:share:import',
-  // CAN-10030: Fix flagged instruction lines on this computer's helper
-  // model. This computer's own app windows only.
   botsShareFixLines: 'bots:share:fix-lines',
-  // CAN-10625: describe a typed New Bot job on this computer's helper model.
-  // This computer's own app windows only.
   botsSuggestJob: 'bots:suggest-job',
   experimentsGetSnapshot: 'experiments:get-snapshot',
   experimentsSetChoice: 'experiments:set-choice',
@@ -22768,6 +14973,8 @@ export const IPC_CHANNELS = {
   workspaceContextGet: REMOTE_IPC_CHANNELS.workspaceContextGet,
   workspaceContextSet: REMOTE_IPC_CHANNELS.workspaceContextSet,
   workspaceContextChanged: REMOTE_IPC_CHANNELS.workspaceContextChanged,
+  referencePreviewIssue: REMOTE_IPC_CHANNELS.referencePreviewIssue,
+  referencePreviewIssueKeys: REMOTE_IPC_CHANNELS.referencePreviewIssueKeys,
   referencePreviewLinearScope: REMOTE_IPC_CHANNELS.referencePreviewLinearScope,
   referencePreviewLinearIssue: REMOTE_IPC_CHANNELS.referencePreviewLinearIssue,
   referencePreviewLinearTeams: REMOTE_IPC_CHANNELS.referencePreviewLinearTeams,
@@ -22787,12 +14994,12 @@ export const IPC_CHANNELS = {
     'account-organization-settings:subscribe',
   accountOrganizationSettingsUnsubscribe:
     'account-organization-settings:unsubscribe',
-  accountOrganizationSettingsEvent: 'account-organization-settings:event', // main → renderer event
+  accountOrganizationSettingsEvent: 'account-organization-settings:event',
   accountOrganizationSettingsPaymentHandoff:
     'account-organization-settings:payment-handoff',
   accountOrganizationSettingsPaymentHandoffAvailability:
     'account-organization-settings:payment-handoff-availability',
-  accountOrganizationSettingsOpen: 'account-organization-settings:open', // main → renderer event
+  accountOrganizationSettingsOpen: 'account-organization-settings:open',
   accountOrganizationSettingsDownloadTranscript:
     'account-organization-settings:download-transcript',
   referencePreviewGitHubScope: REMOTE_IPC_CHANNELS.referencePreviewGitHubScope,
@@ -22827,8 +15034,6 @@ export const IPC_CHANNELS = {
   cloudProjectsStartSetup: 'cloud-projects:start-setup',
   cloudProjectsSetupProgress: 'cloud-projects:setup-progress',
   cloudChatsReconnect: 'cloud-chats:reconnect',
-  // Live share (CAN-10120): the owner's Share dialog, the viewer's view and
-  // their pushes. Never tunneled for Remote Control.
   liveShareOwner: 'live-share:owner',
   liveShareViewer: 'live-share:viewer',
   liveShareEvent: 'live-share:event',
@@ -22843,8 +15048,12 @@ export const IPC_CHANNELS = {
   sharedArtifactsReadPoster: 'shared-artifacts:read-poster',
   sharedArtifactsUpdateAudience: 'shared-artifacts:update-audience',
   sharedArtifactsSetPublic: 'shared-artifacts:set-public',
+  sharedArtifactsRename: 'shared-artifacts:rename',
   sharedArtifactsUnshare: 'shared-artifacts:unshare',
   sharedArtifactsTakedown: 'shared-artifacts:takedown',
+  sharedArtifactsLiveShare: 'shared-artifacts:live-share',
+  sharedArtifactsLiveServed: 'shared-artifacts:live-served',
+  sharedArtifactsPeople: 'shared-artifacts:people',
   cloudReachBackList: 'cloud-reach-back:list',
   cloudReachBackActivity: 'cloud-reach-back:activity',
   cloudReachBackAllow: 'cloud-reach-back:allow',
@@ -22861,23 +15070,15 @@ export const IPC_CHANNELS = {
   orgProjectsRefresh: REMOTE_IPC_CHANNELS.orgProjectsRefresh,
   orgProjectsSetPreference: REMOTE_IPC_CHANNELS.orgProjectsSetPreference,
   orgProjectsChanged: REMOTE_IPC_CHANNELS.orgProjectsChanged,
-  // Agent Ledger panel reads and writes. Handlers route through the desktop
-  // dispatcher to `core.ledger.*`; `ledgerEntriesChanged` carries IDs and
-  // revisions only.
   ledgerSearchEntries: 'ledger:search-entries',
   ledgerGetEntry: 'ledger:get-entry',
   ledgerAddEntry: 'ledger:add-entry',
   ledgerUpdateEntry: 'ledger:update-entry',
   ledgerListOwners: 'ledger:list-owners',
   ledgerEntriesChanged: 'ledger:entries-changed',
-  // The global Feed: this device's scopes through the dispatcher, merged
-  // with the account's other devices and teammates read from the mirror.
   ledgerFeedSearch: 'ledger:feed-search',
   ledgerFeedGetEntry: 'ledger:feed-get-entry',
   ledgerFeedWork: 'ledger:feed-work',
-  // Observed cost of a work scope. Handlers route through the desktop
-  // dispatcher to `core.cost.*`; `costUpdated` carries scope refs and a
-  // revision only. The watch channels are one-way sends from a window.
   costGetScope: 'cost:get-scope',
   costGetChat: 'cost:get-chat',
   costGetPipelineRun: 'cost:get-pipeline-run',
@@ -22885,10 +15086,6 @@ export const IPC_CHANNELS = {
   costWatchScope: 'cost:watch-scope',
   costUnwatchScope: 'cost:unwatch-scope',
   costUpdated: 'cost:updated',
-  // App Advisor — main↔renderer transport for the local Canopy assistant.
-  // Tool envelopes flow `main → renderer` on `appAdvisorToolRequest` and the
-  // renderer responds via `appAdvisorToolResponse`. UI state is fetched on
-  // demand via `appAdvisorGetState` and pushed via `appAdvisorStateChanged`.
   appAdvisorToolRequest: REMOTE_IPC_CHANNELS.appAdvisorToolRequest,
   appAdvisorToolRequestCancelled:
     REMOTE_IPC_CHANNELS.appAdvisorToolRequestCancelled,
@@ -22900,44 +15097,20 @@ export const IPC_CHANNELS = {
   appAdvisorSettingsView: REMOTE_IPC_CHANNELS.appAdvisorSettingsView,
   appAdvisorSettingsPatch: REMOTE_IPC_CHANNELS.appAdvisorSettingsPatch,
   appAdvisorSettingsChanged: 'app-advisor:settings-changed',
-  // Served by this computer's host session to a Slack session only
-  // (CAN-7604): where one Slack message's Orchestrator turn stands. No
-  // renderer or preload calls it.
   appAdvisorSlackTurnStatus: 'app-advisor:slack-turn-status',
-  // Its channel-neutral twin (CAN-9004), served the same way to any
-  // messaging channel's session, read in that channel's own conversations
-  // entries.
   appAdvisorMessagingTurnStatus: 'app-advisor:messaging-turn-status',
-  // Served by this computer's host session to a Slack session only
-  // (CAN-9803): how relevant an untagged Slack post is to this computer's
-  // owner. No renderer or preload calls it.
   appAdvisorSlackRelevance: 'app-advisor:slack-relevance',
-  // Served by this computer's host session to a workflow webhook session
-  // only (`webhook-workflow` first-party client): the binding authority's
-  // six calls. No renderer or preload calls them.
   workflowWebhooksCatalog: 'workflow-webhooks:catalog',
   workflowWebhooksPublish: 'workflow-webhooks:publish',
   workflowWebhooksDisable: 'workflow-webhooks:disable',
   workflowWebhooksHealth: 'workflow-webhooks:health',
   workflowWebhooksStart: 'workflow-webhooks:start',
   workflowWebhooksStatus: 'workflow-webhooks:status',
-  // Served by this computer's host session to a Bot triggers session only
-  // (`bot-triggers` first-party client, CAN-10221): the cloud's queued
-  // trigger events. No renderer or preload calls it.
   botTriggersDeliver: 'bot-triggers:deliver',
   appAdvisorLoadClaudeMd: 'app-advisor:load-claude-md',
   appAdvisorSaveClaudeMd: 'app-advisor:save-claude-md',
   appAdvisorReportWindowUiState: 'app-advisor:report-window-ui-state',
   appAdvisorWindowUiStateChanged: 'app-advisor:window-ui-state-changed',
-  // App Advisor window lifecycle channels. `openWindow` is the user-visible
-  // verb (shows/focuses/raises) and `ensureWindow` is the hidden-safe
-  // create-only variant. `appAdvisorWindowStateChanged` broadcasts the live
-  // `{ open, focused }` snapshot whenever the BrowserWindow visibility,
-  // focus, or minimize state changes. `appAdvisorWindowRendererReady` is the
-  // App Advisor renderer's acknowledgement that its command listener is
-  // mounted. `appAdvisorWindowCommand` is a one-way main → renderer nudge
-  // channel (e.g. `select_chat`) queued in main memory and flushed after that
-  // renderer-ready acknowledgement.
   appAdvisorWindowOpen: 'app-advisor:window-open',
   appAdvisorWindowEnsure: 'app-advisor:window-ensure',
   appAdvisorWindowClose: 'app-advisor:window-close',
@@ -22956,34 +15129,6 @@ export const IPC_CHANNELS = {
   appAdvisorNewBotSetupOpen: 'app-advisor:new-bot-setup-open',
   appAdvisorOpenTurnFile: 'app-advisor:open-turn-file',
   appAdvisorTurnFileClosed: 'app-advisor:turn-file-closed',
-  // App Advisor watcher channels.
-  //  - `appAdvisorWatchersList` (renderer → main `invoke`) returns the
-  //    visible `AppAdvisorWatcherSummary[]` snapshot. Optional request
-  //    payload `{ destinationChatId?: string }` narrows by destination chat.
-  //  - `appAdvisorWatcherDelete` (renderer → main `invoke`) takes
-  //    `{ watcherId: string }` and resolves with
-  //    `{ ok: true } | { ok: false, error: string }` rather than throwing.
-  //  - `appAdvisorWatchersChanged` (main → renderer broadcast) carries the
-  //    full visible snapshot whenever the watcher set changes. Must be sent
-  //    to both the main window and the App Advisor window so both renderers
-  //    see consistent state.
-  //  - `appAdvisorWatcherMessageDelivery` (renderer → main `invoke`) confirms
-  //    that a one-way `send_watcher_message` command was accepted or failed.
-  //    Main sends that command only for a terminal-backed Claude chat.
-  //  - `appAdvisorWatcherCreate` (renderer → main `invoke`) creates a single
-  //    watcher from a trusted UI gesture with an explicit destination, taking
-  //    `AppAdvisorWatcherCreateRequest` and resolving with
-  //    `SetupAppAdvisorWatchersResult`.
-  //  - `appAdvisorWatcherUpdate` (renderer → main `invoke`) edits a watcher's
-  //    follow-up instruction, taking `AppAdvisorWatcherUpdateRequest`.
-  //  - `appAdvisorWatcherHoldFiring` / `appAdvisorWatcherReleaseFiring`
-  //    (renderer → main `invoke`) pause/resume completion-watcher firing for a
-  //    chat while its watcher modal is open, taking
-  //    `AppAdvisorWatcherChatFiringHoldRequest`.
-  //  - `appAdvisorWatchersCompletedList` (renderer → main `invoke`) returns
-  //    recent watcher fires (`fired` / `delivery_failed`, plus `firing`
-  //    while delivery is pending) sorted newest first and capped by the
-  //    backend — the history complement to the visible snapshot.
   appAdvisorWatchersList: 'app-advisor:watchers-list',
   appAdvisorWatchersCompletedList: 'app-advisor:watchers-completed-list',
   appAdvisorWatcherDelete: REMOTE_IPC_CHANNELS.appAdvisorWatcherDelete,
@@ -22993,29 +15138,12 @@ export const IPC_CHANNELS = {
   appAdvisorWatcherReleaseFiring: 'app-advisor:watcher-release-firing',
   appAdvisorWatchersChanged: 'app-advisor:watchers-changed',
   appAdvisorWatcherMessageDelivery: 'app-advisor:watcher-message-delivery',
-  // Pipeline Editor — main↔renderer transport for the embedded pipeline-editor
-  // chat drawer. Tool envelopes flow `main → renderer` on
-  // `pipelineEditorToolRequest` (the main-process round-trip service asks the
-  // mounted pipeline editor to read/apply state) and the renderer responds via
-  // `pipelineEditorToolResponse`. Mirrors the App Advisor
-  // `appAdvisorToolRequest` / `appAdvisorToolResponse` pair.
   pipelineEditorToolRequest: 'pipeline-editor:tool-request',
   pipelineEditorToolResponse: 'pipeline-editor:tool-response',
-  // Phase 01g1: the open workflow's or draft's assistant chat scope.
   pipelineEditorResolveWorkflowChatScope:
     'pipeline-editor:resolve-workflow-chat-scope',
-  // Phase 02a: acknowledge reconciled revision for a promoted workflow draft.
   pipelineEditorAcknowledgeWorkflowDraftReconciliation:
     'pipeline-editor:acknowledge-workflow-draft-reconciliation',
-  // Automations (triggered activities).
-  //  - `automationsList` (renderer → main `invoke`) returns the persisted
-  //    {@link AutomationsListResponse} snapshot.
-  //  - `automationsCreate` / `automationsUpdate` / `automationsDelete` /
-  //    `automationsRunNow` / `automationsCancelRun` (renderer → main `invoke`)
-  //    take the matching
-  //    request payload and resolve with {@link AutomationMutationResponse}.
-  //  - `automationsChanged` (main → renderer broadcast) carries the full
-  //    snapshot whenever the persisted activity set or recent runs change.
   automationsList: 'automations:list',
   automationsListArchiveImpact: 'automations:list-archive-impact',
   automationsListRuns: 'automations:list-runs',
@@ -23024,20 +15152,10 @@ export const IPC_CHANNELS = {
   automationsDelete: 'automations:delete',
   automationsRunNow: 'automations:run-now',
   automationsCancelRun: 'automations:cancel-run',
-  //  - `automationsMoveSchedule` (renderer → main `invoke`, CAN-6917): the
-  //    Run in control moves a workflow schedule to the cloud or back; takes
-  //    {@link AutomationScheduleMoveRequest} and resolves with
-  //    {@link AutomationScheduleMoveResponse}.
   automationsMoveSchedule: 'automations:move-schedule',
   automationsGenerateCron: 'automations:generate-cron',
   automationsGenerateIfCommand: 'automations:generate-if-command',
   automationsChanged: 'automations:changed',
-  //  - `automationsShared*` (renderer → main `invoke`) proxy the Canopy Cloud
-  //    shared-Automation CRUD (CAN-1581). All are gated main-side on the
-  //    `automations-crud-v1` server capability and reject when the connected
-  //    server lacks it. Create/update additionally write the author-side
-  //    {@link AutomationRemoteMetadata} onto the source activity; delete
-  //    clears it on every activity linked to the removed share.
   automationsSharedList: 'automations:shared:list',
   automationsSharedGet: 'automations:shared:get',
   automationsCuratedList: 'automations:curated:list',
@@ -23059,12 +15177,10 @@ export const IPC_CHANNELS = {
     'automations:shared-pipeline-pin:resolve',
   automationsSharedPipelineReviewApprove:
     'automations:shared-pipeline-review:approve',
-  // Per-space notification choices (CAN-3615) — see {@link SpaceNotificationsApi}.
   spaceNotificationsGetSnapshot: 'space-notifications:get-snapshot',
   spaceNotificationsRefresh: 'space-notifications:refresh',
   spaceNotificationsSet: 'space-notifications:set',
   spaceNotificationsChanged: 'space-notifications:changed',
-  // External project import (CAN-2439) — see {@link ExternalProjectsApi}.
   externalProjectsDiscover: 'external-projects:discover',
   repoRulesScan: REMOTE_IPC_CHANNELS.repoRulesScan,
   repoRulesApply: REMOTE_IPC_CHANNELS.repoRulesApply,
@@ -23072,8 +15188,6 @@ export const IPC_CHANNELS = {
   repoRulesCheck: REMOTE_IPC_CHANNELS.repoRulesCheck,
   repoRulesPreview: REMOTE_IPC_CHANNELS.repoRulesPreview,
   editorSetupPresence: REMOTE_IPC_CHANNELS.editorSetupPresence,
-  // Read-only composer menus and the plugin picker catalog for controllers
-  // without Portal's executor (CAN-5985).
   editorListSlashCommands: REMOTE_IPC_CHANNELS.editorListSlashCommands,
   editorListInvocables: REMOTE_IPC_CHANNELS.editorListInvocables,
   editorResolveInvocable: REMOTE_IPC_CHANNELS.editorResolveInvocable,
@@ -23084,46 +15198,19 @@ export const IPC_CHANNELS = {
   externalProjectsAcknowledgeInvite: 'external-projects:acknowledge-invite',
   externalProjectsProviderPresence: 'external-projects:provider-presence',
   externalProjectsImportProgress: 'external-projects:import-progress',
-  // Claude Workers page — renderer↔main contract for the terminal-mode worker
-  // grid. Request channels hydrate/drive cards; event channels push lifecycle
-  // transitions from the main-process worker session service.
   workersList: 'workers:list',
   workerCancel: 'workers:cancel',
   workerRetry: 'workers:retry',
   workerStarted: 'workers:started',
   workerUpdated: 'workers:updated',
   workerExited: 'workers:exited',
-  // Environments page (version 2): the source of truth for environment
-  // configuration. Replies carry stored-secret values, never secret text.
   environmentConfigLoad: 'environment-config:load',
   environmentConfigSave: 'environment-config:save',
-  // Code-graph build lifecycle — broadcast from the single off-main
-  // build-runner chokepoint so the worktree row can show a "graph building"
-  // indicator for both worktree-create builds and agent-invoked
-  // BuildOrUpdateCodeGraph builds (see docs/code-graph.md).
-  codeGraphBuildStatusChanged: 'code-graph:build-status-changed',
-  // Code Graph Controls (Experiments) — renderer↔main contract for the
-  // worktree/workspace graph-status summary reads + builds, the generation
-  // queue snapshot + reorder, and the queue-changed broadcast. Wire shapes:
-  // CodeGraph{Worktree,Workspace}SummaryRequest, CodeGraphUiSummary(Response),
-  // CodeGraphGenerationQueueSnapshot, CodeGraphReorderGenerationQueueRequest,
-  // CodeGraphIpcError. The existing preferencesSave channel is reused for
-  // saving PreferencesData.codeGraph — no new preference channel is added.
-  codeGraphGetWorktreeSummary: 'code-graph:get-worktree-summary',
-  codeGraphBuildWorktree: 'code-graph:build-worktree',
-  codeGraphSchedulePerformanceBuild: 'code-graph:schedule-performance-build',
-  codeGraphGetWorkspaceSummary: 'code-graph:get-workspace-summary',
-  codeGraphBuildWorkspace: 'code-graph:build-workspace',
-  codeGraphGetGenerationQueue: 'code-graph:get-generation-queue',
-  codeGraphReorderGenerationQueue: 'code-graph:reorder-generation-queue',
-  codeGraphGenerationQueueChanged: 'code-graph:generation-queue-changed',
-  // Device-to-device remote control. The renderer-facing channels run on the
-  // machine the user is sitting at; `remoteControlListDirectory` is served by
-  // the controlled machine for the remote path picker.
   remoteControlGetState: 'remote-control:get-state',
   remoteControlStateChanged: 'remote-control:state-changed',
   remoteControlOpenMachine: 'remote-control:open-machine',
   remoteControlSetAllowIncoming: 'remote-control:set-allow-incoming',
+  remoteControlSetComputerName: 'remote-control:set-computer-name',
   remoteControlSetAllowRemoteUpdates: 'remote-control:set-allow-remote-updates',
   remoteControlSetAllowWebPreview: 'remote-control:set-allow-web-preview',
   remoteControlSetInventorySyncEnabled:
@@ -23133,7 +15220,6 @@ export const IPC_CHANNELS = {
   remoteControlRespondToPairing: 'remote-control:respond-to-pairing',
   remoteControlForgetDevice: 'remote-control:forget-device',
   remoteControlDisconnectController: 'remote-control:disconnect-controller',
-  // Updates a paired computer that runs an older protocol (CAN-5899).
   remoteControlUpdateHost: 'remote-control:update-host',
   remoteControlInvoke: 'remote-control:invoke',
   remoteControlSend: 'remote-control:send',
@@ -23142,42 +15228,18 @@ export const IPC_CHANNELS = {
   remoteControlPathPickerRequest: 'remote-control:path-picker-request',
   remoteControlPathPickerResolve: 'remote-control:path-picker-resolve',
   remoteControlListDirectory: 'remote-control:list-directory',
-  // The main window's per-computer API (CAN-7761): hold a paired computer's
-  // windowless session, call and send on its one-window channels, read its
-  // state. This computer's own windows only; main refuses bridges and
-  // windows showing another computer.
   remoteControlComputerHold: 'remote-control:computer-hold',
   remoteControlComputerRelease: 'remote-control:computer-release',
   remoteControlComputerInvoke: 'remote-control:computer-invoke',
-  remoteControlComputerSend: 'remote-control:computer-send',
-  remoteControlComputerState: 'remote-control:computer-state',
-  // Runs an update step on a held computer that needs an update before the
-  // two can connect (CAN-7770); same windows only.
   remoteControlComputerUpdate: 'remote-control:computer-update',
-  // This computer's own project facts for matching them with paired copies
-  // (CAN-7766); a local read, never sent to another computer.
   remoteControlComputerProjectFacts: 'remote-control:computer-project-facts',
-  // main → window: PairedComputerWindowEvent, only to windows holding it.
   remoteControlComputerEvent: 'remote-control:computer-event',
-  // Opens (or replaces) the ten-minute, single-use pairing link window.
   remoteControlOpenPairingWindow: 'remote-control:open-pairing-window',
   remoteControlClosePairingWindow: 'remote-control:close-pairing-window',
   remoteControlPairingEvent: 'remote-control:pairing-event',
-  // Agent request to open or close this window's Remote Control dialog
-  // (CAN-7298). Payload: RemoteControlDialogRequest.
-  remoteControlDialogRequest: 'remote-control:dialog-request', // main → renderer event
-  // Served by the controlled machine: its stable install identifier, read
-  // through the Portal state store's identity boundary.
+  remoteControlDialogRequest: 'remote-control:dialog-request',
   remoteControlInstallId: 'remote-control:install-id',
-  // Connect Slack on this computer (CAN-7606): turns on Listen for Slack
-  // mentions and Allow incoming, pairs this computer for agents with no
-  // prompt when needed, and opens the browser to Slack's sign-in. Local only.
   slackConnectThisComputer: 'slack:connect-this-computer',
-  // Sets this computer up for one messaging channel before that channel's
-  // own step (Telegram's link, a webhook token): turns on its listening and
-  // Allow incoming, pairs it for agents with no prompt when needed or
-  // repairs it, and answers its agent remote id. The same setup Connect
-  // Slack runs. Payload: a MessagingChannelId. Local only.
   messagingPrepareThisComputer: 'messaging:prepare-this-computer',
 } as const;
 
@@ -23510,6 +15572,7 @@ export type {
   TerminalWindowConnectRequest,
   TerminalWindowConnectResponse,
   TerminalWindowDaemonEndpoint,
+  TerminalWindowInputSettledRequest,
   TerminalWindowReconnectRequest,
   TerminalWindowReply,
   TerminalWindowRouteRequest,
@@ -23533,8 +15596,6 @@ export type {
 
 export type {
   DeleteWorktreePanelLayoutRequest,
-  InitializeWorktreeModeRequest,
-  InitializeWorktreeModeResponse,
   LoadDefaultPanelLayoutRequest,
   LoadDefaultPanelLayoutResponse,
   LoadWorktreeModeRequest,
@@ -23740,10 +15801,6 @@ export {
   normalizeShareableSource,
 } from '@canopy/execution-engine/plugin-refs';
 
-// ---------------------------------------------------------------------------
-// Hook chat plugin dependency inspector (Phase T7)
-// ---------------------------------------------------------------------------
-
 export interface InspectHookChatPluginDependenciesRequest {
   projectId: string;
   worktreeId: string;
@@ -23773,56 +15830,22 @@ export interface InspectHookChatPluginDependenciesResponse {
   items: HookChatPluginDependencyItem[];
 }
 
-// ---------------------------------------------------------------------------
-// Recommended plugins inspector (canopy.json.plugins)
-//
-// The renderer surfaces source-controlled plugin recommendations from
-// `canopy.json.plugins` and lets the user accept (install + select) or
-// dismiss (opt-out) each one. The shapes below mirror the hook chat
-// dependency inspector intentionally so the same install codepaths used by
-// `HookChatPluginInstallDialog` can be reused. Keep `installSpec` in sync
-// with `HookChatPluginDependencyItem.installSpec`.
-// ---------------------------------------------------------------------------
-
-/**
- * Discriminated union describing how a recommended plugin can be installed.
- * Mirrors {@link HookChatPluginDependencyItem.installSpec} so the renderer's
- * existing install dialog works for both surfaces.
- */
 export type RecommendedPluginInstallSpec =
   | { kind: 'skill'; repo: string; skillName: string }
   | { kind: 'plugin'; repo: string; pluginName: string };
 
 export interface RecommendedPluginItem {
-  /** Canonical {@link getShareablePluginRefKey} string for the ref. */
   key: string;
   kind: 'skill' | 'plugin' | 'claude_plugin' | 'codex_plugin';
   displayName: string;
   displaySource: string;
   ref: ShareablePluginRef;
-  /** True when the ref already resolves to an installed catalog entry. */
   installed: boolean;
-  /** True when the ref is currently in the workspace default plugin selections. */
   selectedByDefault: boolean;
-  /** True when the ref's key is present in `recommendedPluginOptOutKeys`. */
   optedOut: boolean;
-  /**
-   * Installability classification:
-   * - `installed` covers builtin skills and matched catalog entries.
-   * - `installable` requires github source (skill) or github marketplace (plugin).
-   * - `unavailable` covers refs that cannot be auto-installed (e.g. unknown source).
-   */
   installState: 'installed' | 'installable' | 'unavailable';
-  /**
-   * Suggested action for the renderer:
-   * - `none`        — ref is already installed and selected by default.
-   * - `select`      — ref is installed but not selected; only selection changes.
-   * - `install-and-select` — ref is installable and not yet installed/selected.
-   */
   action: 'none' | 'select' | 'install-and-select';
-  /** Present when {@link installState} is `installable`. */
   installSpec?: RecommendedPluginInstallSpec;
-  /** Present when {@link installState} is `unavailable`. */
   unavailableReason?: string;
 }
 
@@ -23838,14 +15861,8 @@ export interface InspectRecommendedPluginsResponse {
   repoId?: string;
   scopeLabel: string;
   sourcePath?: string;
-  /** All recommendations (installed, installable, opted-out, etc.). */
   items: RecommendedPluginItem[];
-  /**
-   * Subset of {@link items} that should drive the auto-prompt: not yet
-   * installed/selected and not currently opted-out.
-   */
   promptItems: RecommendedPluginItem[];
-  /** Environment requirements declared alongside plugin recommendations. */
   requirements: PipelinePackageReadiness['requirements'];
 }
 
@@ -23853,19 +15870,8 @@ export interface ApplyRecommendedPluginsRequest {
   workspaceId: string;
   worktreeId: string;
   repoId?: string;
-  /**
-   * Recommendations the user wants to install (if missing) and select by
-   * default. These are also implicitly removed from opt-outs.
-   */
   selectedKeys: string[];
-  /** Recommendations to silence by adding to `recommendedPluginOptOutKeys`. */
   optOutKeys: string[];
-  /**
-   * Recommendations whose opt-out should be cleared without selecting them
-   * (used by the settings panel `Suggest again` action). The apply service
-   * removes only these keys from `recommendedPluginOptOutKeys`. Keys not in
-   * any of the three arrays are left untouched.
-   */
   clearOptOutKeys?: string[];
 }
 
@@ -23914,7 +15920,6 @@ import type {
   McpQuestion,
   McpQuestionAnswer,
   PendingSystemInstruction,
-  CodeGraphUiState,
   OllamaServerStatus,
   OllamaInstallationSource,
   OllamaInstallProgressPhase,
@@ -24013,7 +16018,6 @@ export type {
   McpQuestionAnswer,
   PendingSystemInstruction,
   ChatActivePlanContext,
-  CodeGraphUiState,
   OllamaServerStatus,
   OllamaInstallationSource,
   OllamaInstallProgressPhase,

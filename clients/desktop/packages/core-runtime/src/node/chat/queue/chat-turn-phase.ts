@@ -1,13 +1,11 @@
 import type { ChatTurnPhase } from '@canopy/protocol/remote-control/shell';
 import type { PersistedChatTurnState } from '@canopy/agent-transcript/turn';
 
-/** Receipt-time and durable canonical state are independent admission fences. */
 export interface TurnCanonicalView {
   readonly generation: number;
   readonly state: PersistedChatTurnState;
 }
 
-/** The gate owns a host operation, not an independently classified provider turn. */
 export interface TurnOwnershipRecord {
   readonly kind: 'dispatch' | 'stop';
   readonly token: symbol;
@@ -17,7 +15,6 @@ export interface TurnOwnershipRecord {
   readonly reason: 'awaiting-start' | 'awaiting-commit';
 }
 
-/** Retained even when a received start and end leave no current foreground. */
 export interface TurnLifecycleOwnership {
   readonly turnId: string;
   readonly generation: number;
@@ -32,7 +29,6 @@ export interface TurnAdmissionInputs {
   readonly unacknowledgedLifecycle: readonly TurnLifecycleOwnership[];
   readonly dispatchOwners: readonly TurnOwnershipRecord[];
   readonly stopOwners: readonly TurnOwnershipRecord[];
-  /** Exempts only this host reservation, never canonical or lifecycle ownership. */
   readonly callerToken?: symbol;
 }
 
@@ -57,7 +53,6 @@ export type TurnAdmissionVerdict =
       readonly blockers: readonly TurnAdmissionBlocker[];
     };
 
-/** A caller can exclude its reservation, never canonical provider ownership. */
 export function evaluateTurnAdmission(
   inputs: TurnAdmissionInputs,
 ): TurnAdmissionVerdict {
@@ -119,7 +114,6 @@ export function bindTurnOwnershipRecord(
   return { ...owner, turnId, reason: 'awaiting-commit' };
 }
 
-/** Stale callbacks must match the captured token AND operation epoch. */
 export function matchesTurnOwnershipRecord(
   owner: TurnOwnershipRecord,
   token: symbol,
@@ -129,10 +123,6 @@ export function matchesTurnOwnershipRecord(
 }
 
 export type ChatTurnReservation = {
-  /**
-   * `dispatch`: an admission is handing a prompt to the provider.
-   * `stop`: Stop is unwinding and its untagged terminal releases the gate.
-   */
   readonly kind: 'dispatch' | 'stop';
   readonly owner: symbol;
 };
@@ -141,12 +131,6 @@ export interface ChatTurnPhaseInputs {
   hasActiveProviderTurn: boolean;
   hasPendingProviderContinuation: boolean;
   hasBackgroundWork: boolean;
-  /**
-   * The host queue gate is armed for a turn that has not delivered its
-   * terminal. A provider can report idle while that turn is still open: before
-   * it marks an accepted prompt active, while it waits on an approval or a
-   * question, and before its result is committed. The gate covers all three.
-   */
   hostGateArmed: boolean;
   reservation?: ChatTurnReservation;
 }
@@ -158,7 +142,6 @@ export interface CodexTurnRecoveryInputs {
   readonly hasPendingProviderContinuation: boolean;
   readonly hasPendingUserDecision: boolean;
   readonly dispatchInFlight: boolean;
-  /** True only for a recovery operation other than the caller's own reservation. */
   readonly hasRecoveryInFlight: boolean;
   readonly hasReservation: boolean;
   readonly holdsTurn: boolean;
@@ -166,7 +149,6 @@ export interface CodexTurnRecoveryInputs {
   readonly canonicalTurnOpen: boolean;
 }
 
-/** Whether an idle Codex harness turn gate still needs synthetic settlement. */
 export function canRecoverCodexTurn(inputs: CodexTurnRecoveryInputs): boolean {
   return (
     inputs.hostGateArmed &&

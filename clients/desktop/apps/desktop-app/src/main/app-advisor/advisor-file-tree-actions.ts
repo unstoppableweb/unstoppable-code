@@ -26,23 +26,13 @@ export function isAdvisorFileTreeAction(
   return ADVISOR_FILE_TREE_ACTION_TYPES.some((type) => type === action.type);
 }
 
-/** The main owners an App Advisor file tree mutation uses (CAN-6006). */
 export interface AdvisorFileTreeActionHost {
-  /** Main's split lock, which the window's store mirrors. */
   isSplitLocked(projectId: string, worktreeId: string): boolean;
-  /**
-   * The explorer's `file-tree:mutate` owner, as the advisor chat with only
-   * `worker.filesystem.write`; throws what `mutateFileTree` threw.
-   */
   mutate(request: FileTreeMutationRequest): Promise<FileTreeMutationResponse>;
 }
 
 type Response = Omit<AppAdvisorActionResponse, 'requestId'>;
 
-/**
- * The request the window sent for each action: a delete always goes to the
- * Trash, a move never replaces an entry, and a copy increments only when asked.
- */
 export function fileTreeMutationRequest(
   action: AdvisorFileTreeAction,
 ): FileTreeMutationRequest {

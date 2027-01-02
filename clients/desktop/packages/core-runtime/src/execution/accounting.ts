@@ -31,30 +31,16 @@ import {
 export interface ExecutionAccountingOptions<
   TMetadata extends { type: string },
 > extends ProcessTreeOptions<TMetadata> {
-  /** The host's `PlatformSupervisionServices.readProcessTable`. */
   readonly readProcessTable: (
     request?: PlatformProcessTableRequest,
   ) => Promise<PlatformProcessTable>;
-  /** Rows a host measures itself, such as Electron's own processes. */
   readonly hostProcesses?: () => readonly ExecutionResourceItem<TMetadata>[];
   readonly limits: () => ExecutionAccountingLimits;
-  /**
-   * Resident memory the memory guard compares with the critical threshold;
-   * the sample's own by default. A host adds work it measures outside its
-   * process tree, such as a daemon another client launched.
-   */
   readonly guardMemoryBytes?: (
     snapshot: ExecutionAccountingSnapshot<TMetadata>,
   ) => number;
   readonly productName: string;
-  /**
-   * Called with the error of each sample that failed, wherever the sample was
-   * asked for. A sample read keeps the last snapshot and the host's timers
-   * drop the error, so without this a failing process table goes unseen while
-   * the memory guard decides on a stale sample (CAN-7116).
-   */
   readonly onSampleFailure?: (error: unknown) => void;
-  /** Holds the computer awake for families whose policy asks for it. */
   readonly wakeLock?: ExecutionWakeLock;
   readonly now?: () => number;
 }
@@ -66,22 +52,19 @@ function byFamily<T>(
     pipeline: value('pipeline'),
     script: value('script'),
     terminal: value('terminal'),
-    codeGraph: value('codeGraph'),
     agent: value('agent'),
   };
+}
+
+interface ExecutionSlot {
+  leases: number;
+  pending: number;
 }
 
 export type ExecutionAccountingListener<TMetadata extends { type: string }> = (
   snapshot: ExecutionAccountingSnapshot<TMetadata>,
 ) => void;
 
-/**
- * Core execution accounting: admission and leases for pipeline, script,
- * terminal and code-graph work, the processes that work runs, and the
- * pressure signal from the host process table. One instance serves every
- * client of its host; a client going away unsubscribes and never releases
- * work it did not start. Leases end with their work, however it settles.
- */
 export class ExecutionAccounting<TMetadata extends { type: string }> {
   private readonly options: ExecutionAccountingOptions<TMetadata>;
   private readonly now: () => number;
@@ -89,8 +72,10 @@ export class ExecutionAccounting<TMetadata extends { type: string }> {
     string,
     ExecutionRegistration<TMetadata>
   >();
-  private readonly leases = new Map<ExecutionFamily, Set<symbol>>();
-  private readonly pending = new Map<ExecutionFamily, number>();
+  private readonly slots = new Map<
+    ExecutionFamily,
+    Map<string | symbol, ExecutionSlot>
+  >();
   private chatTurnPendingCount = 0;
   private readonly listeners = new Set<
     ExecutionAccountingListener<TMetadata>
@@ -99,9 +84,7 @@ export class ExecutionAccounting<TMetadata extends { type: string }> {
   private snapshot: ExecutionAccountingSnapshot<TMetadata>;
   private sampling: Promise<ExecutionAccountingSnapshot<TMetadata>> | null =
     null;
-  /** Counts changes to the processes registrations name. */
   private registrationVersion = 0;
-  /** The registration version the last finished sample started from. */
   private sampledVersion = 0;
 
   constructor(options: ExecutionAccountingOptions<TMetadata>) {
@@ -114,13 +97,13 @@ export class ExecutionAccounting<TMetadata extends { type: string }> {
     return this.snapshot;
   }
 
-  /** Live counts; the snapshot carries the counts at its sample time. */
   familyStatus(): Record<ExecutionFamily, ExecutionFamilyStatus> {
     const limits = this.options.limits();
     const memoryBlocked = this.memoryGuardBlocked(limits);
     return byFamily((family) => {
-      const active = this.leases.get(family)?.size ?? 0;
-      const pending = this.pending.get(family) ?? 0;
+      const slots = Array.from(this.familySlots(family).values());
+      const active = slots.filter(({ leases }) => leases > 0).length;
+      const pending = slots.length - active;
       const maxActive = limits.maxActive[family] ?? null;
       return {
         active,
@@ -133,17 +116,10 @@ export class ExecutionAccounting<TMetadata extends { type: string }> {
     });
   }
 
-  /** Whether critical memory refuses memory-guarded work now. */
   isMemoryGuardBlocked(): boolean {
     return this.memoryGuardBlocked(this.options.limits());
   }
 
-  /**
-   * The memory guard's headroom in the newest sample that read the process
-   * table (CAN-6325): what memory-guarded work may still take before
-   * critical pressure refuses it. Undefined while the guard is off or before
-   * such a sample, when nothing measures it.
-   */
   memoryHeadroom(): ExecutionMemoryHeadroom | undefined {
     const limits = this.options.limits();
     if (
@@ -161,16 +137,17 @@ export class ExecutionAccounting<TMetadata extends { type: string }> {
     };
   }
 
-  /**
-   * Admits one start or throws `ExecutionAdmissionError`. Active leases and
-   * other pending starts both count against the family's limit.
-   */
-  admit(family: ExecutionFamily): ExecutionReservation {
+  admit(
+    family: ExecutionFamily,
+    slotId: string | symbol = Symbol(family),
+  ): ExecutionReservation {
     const limits = this.options.limits();
     const maxActive = limits.maxActive[family] ?? null;
-    const active =
-      (this.leases.get(family)?.size ?? 0) + (this.pending.get(family) ?? 0);
-    if (maxActive !== null && active >= maxActive) {
+    const slots = this.familySlots(family);
+    const admitted = (slots.get(slotId)?.pending ?? 0) > 0;
+    const place = Array.from(slots.keys()).indexOf(slotId);
+    const ahead = place === -1 ? slots.size : place;
+    if (!admitted && maxActive !== null && ahead >= maxActive) {
       throw new ExecutionAdmissionError(family, 'limit', maxActive);
     }
     if (
@@ -179,25 +156,9 @@ export class ExecutionAccounting<TMetadata extends { type: string }> {
     ) {
       throw new ExecutionAdmissionError(family, 'memory', maxActive);
     }
-    this.pending.set(family, (this.pending.get(family) ?? 0) + 1);
-    let released = false;
-    return {
-      release: (): void => {
-        if (released) return;
-        released = true;
-        this.pending.set(
-          family,
-          Math.max(0, (this.pending.get(family) ?? 0) - 1),
-        );
-      },
-    };
+    return { release: this.holdSlot(family, slotId, 'pending') };
   }
 
-  /**
-   * Chat-turn admission (CAN-4115). `outside` is the host's count of active
-   * turns plus queued messages; core adds its own pending starts. Refuses at
-   * the cap, then under critical memory, exactly as the desktop guard did.
-   */
   admitChatTurn(outside: number): ExecutionReservation {
     const limits = this.options.limits();
     const max = limits.maxActiveChatTurns ?? null;
@@ -216,25 +177,16 @@ export class ExecutionAccounting<TMetadata extends { type: string }> {
     };
   }
 
-  /** Pending chat-turn starts core holds. */
   chatTurnPending(): number {
     return this.chatTurnPendingCount;
   }
 
-  /** Forget pending chat-turn starts (the host's reset). */
   clearChatTurnPending(): void {
     this.chatTurnPendingCount = 0;
   }
 
-  /** Counts accepted work until its lease is released. */
   track(family: ExecutionFamily, id: string): ExecutionLease {
-    const token = Symbol(id);
-    const held = this.leases.get(family) ?? new Set<symbol>();
-    held.add(token);
-    this.leases.set(family, held);
-    const release = (): void => {
-      held.delete(token);
-    };
+    const release = this.holdSlot(family, id, 'leases');
     return {
       family,
       id,
@@ -245,10 +197,6 @@ export class ExecutionAccounting<TMetadata extends { type: string }> {
     };
   }
 
-  /**
-   * Holds the computer awake while the family's work runs, when its policy
-   * asks for it. The returned release is idempotent.
-   */
   keepAwake(family: ExecutionFamily, id: string): () => void {
     const kind = EXECUTION_FAMILY_POLICIES[family].keepAwake;
     const wakeLock = this.options.wakeLock;
@@ -304,11 +252,6 @@ export class ExecutionAccounting<TMetadata extends { type: string }> {
     };
   }
 
-  /**
-   * Notes each change to the processes registrations name: a registration,
-   * an unregistration, or an update that moves its pid or process group. The
-   * host decides whether and when to sample for it.
-   */
   subscribeRegistrations(listener: () => void): () => void {
     this.registrationListeners.add(listener);
     return (): void => {
@@ -316,41 +259,27 @@ export class ExecutionAccounting<TMetadata extends { type: string }> {
     };
   }
 
-  /** Whether a change `subscribeRegistrations` notes came after the last sample started. */
   hasUnsampledRegistrationChanges(): boolean {
     return this.sampledVersion < this.registrationVersion;
   }
 
-  /**
-   * The last sample, or a new one when a process was registered or
-   * unregistered since that sample started, so a read never misses a host
-   * registered after it. A sample already running is joined, and sampled
-   * again if it started before the change. A failed sample leaves the last
-   * one, as a read without changes would.
-   */
   async currentSnapshot(): Promise<ExecutionAccountingSnapshot<TMetadata>> {
     const wanted = this.registrationVersion;
     if (this.sampledVersion >= wanted) return this.snapshot;
     try {
       await this.sample();
       if (this.sampledVersion < wanted) await this.sample();
-    } catch {
-      // The host's process table failed, and `onSampleFailure` has it; the
-      // next sample tries again.
-    }
+    } catch {}
     return this.snapshot;
   }
 
-  /** Samples once; a sample already running is joined, not repeated. */
   sample(): Promise<ExecutionAccountingSnapshot<TMetadata>> {
     if (this.sampling) return this.sampling;
     const run = this.sampleOnce()
       .catch((error: unknown) => {
         try {
           this.options.onSampleFailure?.(error);
-        } catch {
-          // Reporting must not replace the failure the caller sees.
-        }
+        } catch {}
         throw error;
       })
       .finally(() => {
@@ -360,17 +289,45 @@ export class ExecutionAccounting<TMetadata extends { type: string }> {
     return run;
   }
 
-  /**
-   * Drops registrations, pending starts, subscribers and the last sample at
-   * host shutdown. Leases end with their own work.
-   */
   dispose(): void {
     this.registrations.clear();
     this.registrationVersion += 1;
-    this.pending.clear();
+    for (const slots of this.slots.values())
+      for (const [id, slot] of slots) {
+        slot.pending = 0;
+        if (slot.leases === 0) slots.delete(id);
+      }
     this.listeners.clear();
     this.registrationListeners.clear();
     this.snapshot = this.emptySnapshot();
+  }
+
+  private familySlots(
+    family: ExecutionFamily,
+  ): Map<string | symbol, ExecutionSlot> {
+    const slots =
+      this.slots.get(family) ?? new Map<string | symbol, ExecutionSlot>();
+    this.slots.set(family, slots);
+    return slots;
+  }
+
+  private holdSlot(
+    family: ExecutionFamily,
+    id: string | symbol,
+    kind: keyof ExecutionSlot,
+  ): () => void {
+    const slots = this.familySlots(family);
+    const slot = slots.get(id) ?? { leases: 0, pending: 0 };
+    slots.set(id, slot);
+    slot[kind] += 1;
+    let released = false;
+    return (): void => {
+      if (released) return;
+      released = true;
+      slot[kind] = Math.max(0, slot[kind] - 1);
+      if (slot.leases + slot.pending === 0 && slots.get(id) === slot)
+        slots.delete(id);
+    };
   }
 
   private registrationsChanged(): void {
@@ -378,9 +335,7 @@ export class ExecutionAccounting<TMetadata extends { type: string }> {
     for (const listener of Array.from(this.registrationListeners)) {
       try {
         listener();
-      } catch {
-        // A failing host listener must not fail the registration.
-      }
+      } catch {}
     }
   }
 
@@ -389,7 +344,6 @@ export class ExecutionAccounting<TMetadata extends { type: string }> {
     return this.guardMemory() >= this.snapshot.pressure.criticalMemoryBytes;
   }
 
-  /** The resident memory the guard compares with the critical threshold. */
   private guardMemory(): number {
     return (
       this.options.guardMemoryBytes?.(this.snapshot) ??
@@ -447,7 +401,6 @@ export class ExecutionAccounting<TMetadata extends { type: string }> {
       memoryGuardBlocked: false,
       ...(error ? { error } : {}),
     };
-    // Guard decisions read the newest sample, as admission will.
     this.snapshot = next;
     this.sampledVersion = version;
     next.memoryGuardBlocked = this.memoryGuardBlocked(limits);
@@ -455,9 +408,7 @@ export class ExecutionAccounting<TMetadata extends { type: string }> {
     for (const listener of Array.from(this.listeners)) {
       try {
         listener(this.snapshot);
-      } catch {
-        // A failing client must not stop delivery to the others.
-      }
+      } catch {}
     }
     return this.snapshot;
   }

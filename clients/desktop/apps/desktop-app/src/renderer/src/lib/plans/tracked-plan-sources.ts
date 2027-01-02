@@ -4,16 +4,8 @@ import type {
   TrackedPlanData,
 } from '@canopy/desktop-shared/types';
 
-// Detection's legacy repo id for the worktree root; main treats it as the
-// workspace root too (`detected-plan-matcher.ts`).
 const WORKTREE_SENTINEL_REPO_ID = '__worktree__';
 
-/**
- * Map a repo id main stored on a plan or detection to the file root that
- * serves it. Main records the worktree root as `WORKSPACE_ROOT_REPO_ID` (or
- * the legacy sentinel), but a single-repo worktree's file root is the
- * workspace id, so pass that root's id as `worktreeRootFileRootId`.
- */
 export function toSourceFileRootId(
   repoId: string,
   worktreeRootFileRootId: string = WORKSPACE_ROOT_REPO_ID,
@@ -34,12 +26,6 @@ function sourceKey(
   return `${repo}\u0000${path}`;
 }
 
-/**
- * Index the source files that are already tracked plans in a worktree, so the
- * import picker can open the existing plan instead of importing a duplicate.
- * Browse imports keep only a basename and no repo id, so they never match.
- * Lookups take file-root ids; see {@link toSourceFileRootId}.
- */
 export function createTrackedPlanSourceLookup(
   plans: readonly TrackedPlanData[],
   detectedEntries: readonly DetectedPlanEntry[],
@@ -59,7 +45,6 @@ export function createTrackedPlanSourceLookup(
     }
   }
   for (const entry of detectedEntries) {
-    // A plan deleted since its import falls back to importing again.
     if (
       entry.status === 'imported' &&
       entry.importedPlanId &&

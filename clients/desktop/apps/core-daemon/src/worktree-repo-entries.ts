@@ -1,5 +1,5 @@
 import { join } from 'node:path';
-import type * as WorktreeRepositories from '@canopy/code-graph/host/worktree-repositories';
+import { listWorktreeRepositories } from '@canopy/core-runtime/node/worktree/worktree-repositories';
 import { CanopyOperationError } from '@canopy/core-runtime';
 import { readNodeW5File } from '@canopy/core-runtime/node/w5/file-store';
 import { createW5RecordImageReaders } from '@canopy/core-runtime/node/w5/record-image-repositories';
@@ -13,34 +13,12 @@ import {
   WORKSPACE_ROOT_REPO_NAME,
 } from '@canopy/protocol/ui-labels';
 
-/*
- * `worktree:list-repo-entries` for this computer's own windows (CAN-9912):
- * a code workspace worktree's repositories as Electron main's
- * listWorkspaceWorktreeRepoEntries lists them, read from this root's files.
- * Read-only. Remote Control keeps main's in-process listing (CAN-8398).
- */
-
 export interface DaemonWorktreeRepoEntriesOptions {
   readonly dataRoot: string;
   readonly normalizer: WorkspaceConfigNormalizer;
-  /** Whether a directory is a Git checkout; absent where none can be probed. */
   readonly isGitRepo: () =>
     | ((directory: string) => Promise<boolean>)
     | undefined;
-}
-
-/** The code-graph listing, loaded as plan-detected-sources loads it. */
-async function loadRepositoryListing(): Promise<
-  typeof WorktreeRepositories.listCodeGraphWorktreeRepositories
-> {
-  const loaded: typeof WorktreeRepositories & {
-    default?: typeof WorktreeRepositories;
-  } = await import('@canopy/code-graph/host/worktree-repositories');
-  const list =
-    loaded.listCodeGraphWorktreeRepositories ??
-    loaded.default?.listCodeGraphWorktreeRepositories;
-  if (!list) throw new Error('The code-graph repository listing is missing.');
-  return list;
 }
 
 function refuse(message: string): CanopyOperationError {
@@ -69,7 +47,6 @@ export function createDaemonWorktreeRepoEntriesLister(
         retry: { kind: 'never' },
       });
     }
-    // As main: an unreadable manifest lists as an empty multi-repo one.
     let document: unknown = null;
     let config: WorkspaceConfigFile = {
       version: 1,
@@ -95,8 +72,7 @@ export function createDaemonWorktreeRepoEntriesLister(
     const repoNameById = new Map(
       config.repos.map((repo) => [repo.id, repo.name]),
     );
-    const list = await loadRepositoryListing();
-    const repositories = await list(
+    const repositories = await listWorktreeRepositories(
       worktreePath,
       {
         multiRepo: config.type === 'multi-repo',

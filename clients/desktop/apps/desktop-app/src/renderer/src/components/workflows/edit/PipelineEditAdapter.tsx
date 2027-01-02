@@ -17,6 +17,7 @@ import {
   type ReactNode,
 } from 'react';
 import { useCapabilities } from '@canopy/app-state';
+import { trackProductEvent } from '@canopy/ui-app/product-events';
 import { pipelineAssistantSelection } from '@/components/pipeline/pipelineAssistantSelection';
 import type { WorkflowEditSection } from '@canopy/desktop-shared/types';
 import {
@@ -25,7 +26,10 @@ import {
 } from '@canopy/execution-engine/types/pipeline';
 import {
   PipelineTriggers,
+  WorkflowAgentTakeoverNotice,
+  WorkflowBrowserApprovalNotice,
   WorkflowEditShell,
+  WorkflowTakeoverResultNotice,
   cancelFieldRequests,
   resolveWorkflowEditPlan,
   type UnsavedChangesSaveResult,
@@ -98,12 +102,16 @@ import { prepareSavedDraftReplacement } from './replaceSavedDraft';
 import { WorkflowTriggerWebhooks } from './WorkflowTriggerWebhooks';
 import { useWorkflowEditGuard } from './useWorkflowEditGuard';
 import {
-  scheduleInputDefaults,
   useWorkflowSchedules,
   type UseWorkflowSchedulesOptions,
 } from './useWorkflowSchedules';
 import { FormStateScheduleSetup } from './FormStateScheduleSetup';
 import { hasChatAuthoredPayload } from '../../automations/form/automationFormState';
+import {
+  AGENT_TAKEOVER_UNREADABLE,
+  useMakeWorkflowYours,
+} from './useMakeWorkflowYours';
+import { useTakeoverFactsRefresh } from './useTakeoverFactsRefresh';
 import { useWorkflowSendAs } from './useWorkflowSendAs';
 import { tryParseAndValidateYaml } from '@/lib/pipeline-yaml';
 import { usePipelineAssistantDraft } from '@/components/pipeline/pipelineAssistantDraft';
@@ -112,9 +120,16 @@ import { useWorkflowLastOpenedStore } from '@/stores/workflowLastOpenedStore';
 
 type PipelineTarget = Extract<WorkflowEditTarget, { kind: 'pipeline' }>;
 
-/** How the agent-grant confirmation was answered. */
 type GrantChoice = 'save' | 'duplicate' | 'cancel';
 
+const AGENT_TAKEOVER_REOPEN =
+  'It changed since you opened it. Reopen it to review the new version.';
+const BROWSER_APPROVAL_FAILED =
+  "This version couldn't be approved. Reopen the workflow, then try again.";
+const BROWSER_APPROVAL_SAVE_FIRST =
+  'Save your changes first, then approve the saved version.';
+const AGENT_TAKEOVER_SAVE_FIRST =
+  'Save your changes first, then make the saved version yours.';
 const GRANT_SAVE_TITLE = 'Save changes to this workflow?';
 const GRANT_SAVE_MESSAGE =
   'Its schedule will stop using the plugins and approval mode the agent was granted, so runs that need them will fail. Duplicate the workflow to run it as yours.';
@@ -137,7 +152,6 @@ function goBack(): void {
   useNavigationStore.getState().closeWorkflowEdit();
 }
 
-/** The pipeline's name in the heading, renamed in place when editable. */
 function PipelineNameEditor({
   name,
   onRename,
@@ -146,23 +160,14 @@ function PipelineNameEditor({
   readonly onRename: (name: string) => void;
 }): JSX.Element {
   const [editing, setEditing] = useState(false);
-  // The name when editing began, which Escape puts back, and the last name
-  // typed since.
   const nameBeforeEdit = useRef(name);
   const typedName = useRef(name);
   const label = name || 'Untitled workflow';
   if (editing) {
     return (
-      // The replay mask sits on a wrapper: the field's own class is
-      // placement only.
       <span className={`flex min-w-0 max-w-full ${REPLAY_MASK_CLASS}`}>
-        {/* Each keystroke renames, so the shell's ⌘S, which saves without
-            leaving the field, saves the typed name. Escape keeps the old
-            name. */}
         <InlineTextInput
           autoFocus
-          // Keeps the heading's font; the margin cancels the field's 8px
-          // inset so the name does not shift when editing starts.
           size="inherit"
           grow
           className="-ml-2"
@@ -186,32 +191,26 @@ function PipelineNameEditor({
     );
   }
   return (
-    <ControlButton
-      type="button"
-      onClick={(): void => {
-        nameBeforeEdit.current = name;
-        typedName.current = name;
-        setEditing(true);
-      }}
-      aria-label={`Rename ${label}`}
-      // Capped at the heading's width, so a long name ends in an ellipsis
-      // instead of running under the save state and the actions.
-      presentation="workflow-rename"
-    >
-      {label}
-    </ControlButton>
+    <span className={`flex min-w-0 max-w-full ${REPLAY_MASK_CLASS}`}>
+      <ControlButton
+        type="button"
+        onClick={(): void => {
+          nameBeforeEdit.current = name;
+          typedName.current = name;
+          setEditing(true);
+        }}
+        aria-label={`Rename ${label}`}
+        presentation="mcp-card-title"
+        appearance={{ text: 'inherit', overflow: 'truncate' }}
+      >
+        {label}
+      </ControlButton>
+    </span>
   );
 }
 
-/**
- * One pipeline in the Workflows edit shell (CAN-4072). Definition is the
- * pipeline editor under its own toolbar; Trigger lists the automations that
- * run it; Runs is the Runs feed narrowed to it. The shell owns ⌘S, Back and
- * the unsaved-changes prompt.
- */
 const SEND_AS_TARGET_CHANGED =
   'A schedule’s target changed while saving. Check “Send as” on the send steps, then save again.';
-// CAN-5782: a schedule failed after the workflow saved on its edited inputs.
 const SCHEDULE_UNWRITTEN_AFTER_SAVE =
   'The workflow is saved, so fix this schedule before it runs: until then it keeps its old inputs.';
 
@@ -226,30 +225,21 @@ export function PipelineEditAdapter({
 }: PipelineEditAdapterProps): JSX.Element {
   const capabilities = useCapabilities();
   const projectContext = pipelines.projectContext;
-  // The opener's own worktree wins: a pop-out panel knows its checkout even
-  // while the main window shows another one.
   const contextWorktree =
     target.cwd !== undefined && target.worktree !== undefined
       ? target.worktree
       : target.cwd !== undefined && target.cwd === projectContext?.cwd
         ? projectContext.worktree
         : undefined;
-  // The worktree the pipeline opened in. The editor stays open when another
-  // worktree is selected, and Share still needs this checkout's identity.
   const [openedWorktree] = useState(contextWorktree);
   const worktree = contextWorktree ?? openedWorktree;
 
-  // The pipeline the last save stored, read by a related-row link right
-  // after its save, before the session's own info has rendered.
   const savedInfoRef = useRef<PipelineInfo | null>(null);
   const schedulePromotionState = useRef<{
     pending: boolean;
     captureScheduleCheck: () => () => boolean;
     captureSendAsCheck: () => () => boolean;
   } | null>(null);
-  // A schedule the Designer's trigger card queued for after the next save
-  // (CAN-4224). It lives here, not in the card, because a draft's first save
-  // swaps the editor for the saved target, remounting the card.
   const scheduleAfterSaveRef = useRef<{
     kind: 'schedule' | 'once';
     definitionSaved: boolean;
@@ -259,6 +249,11 @@ export function PipelineEditAdapter({
   const handleSaved = useCallback(
     (saved: PipelineInfo, { wasDraft }: { wasDraft: boolean }): void => {
       savedInfoRef.current = saved;
+      trackProductEvent('Workflow saved', {
+        first_save: wasDraft,
+        pipeline_source: saved.source,
+        trigger_count: (saved.triggerTypes ?? []).length,
+      });
       const queued = scheduleAfterSaveRef.current;
       if (queued !== null) queued.definitionSaved = true;
       const selection = captureWorkflowOwnerSelection();
@@ -338,7 +333,7 @@ export function PipelineEditAdapter({
   const targetRef = useRef(target);
   targetRef.current = target;
   const saveCommandRef = useRef<
-    (agentPipelineId?: string) => Promise<PipelineHostSaveResult>
+    (agentSaveRequestId: string) => Promise<PipelineHostSaveResult>
   >(() => Promise.resolve({ ok: false }));
   const session = usePipelineEditorSession(
     {
@@ -356,33 +351,51 @@ export function PipelineEditAdapter({
     },
     {
       bindSaveShortcut: false,
-      // Undo and redo act on the editor only while it is shown: ⌘Z in the
-      // Runs search must not revert a hidden pipeline edit.
       bindShortcuts: section === 'definition',
       runWithoutGuard: (navigate): void => {
         runWithoutNavigationGuard(navigate);
       },
       onSaved: handleSaved,
-      // CAN-7186: the pipeline.save command saves through the page's Save,
-      // with its "Send as" check and preference write.
-      saveCommand: (agentPipelineId): Promise<PipelineHostSaveResult> =>
-        saveCommandRef.current(agentPipelineId),
-      // Phase 01g2: bound to the scope this item's assistant shows.
+      saveCommand: (agentSaveRequestId): Promise<PipelineHostSaveResult> =>
+        saveCommandRef.current(agentSaveRequestId),
       getWorkflowScopeId: (): string | undefined =>
         shownWorkflowScopeIdForItem(
           workflowEditAssistantItemKey(targetRef.current),
         ),
     },
   );
+  const { pipeline, setSelection, setActivePanel } = session.editor;
+  const showMainView = session.setMainView;
+  const focusSendStep = target.focusSendStep;
+  const focusedSendStep = useRef<typeof focusSendStep>(undefined);
+  useEffect(() => {
+    if (
+      !focusSendStep ||
+      !pipeline ||
+      focusedSendStep.current === focusSendStep
+    )
+      return;
+    const { jobId, stepIndex } = focusSendStep;
+    if (
+      pipeline.jobs[jobId]?.steps[stepIndex]?.uses ===
+      'builtin/send-agent-message'
+    ) {
+      focusedSendStep.current = focusSendStep;
+      if (
+        !workflowStackEditableKeys(projectWorkflowStack(pipeline)).has(
+          `step:${jobId}:${stepIndex}`,
+        )
+      )
+        showMainView('list');
+      setSelection({ type: 'step', jobId, stepIndex });
+      setActivePanel('steps');
+    }
+  }, [focusSendStep, pipeline, setSelection, setActivePanel, showMainView]);
 
   const projects = useProjectsStore((state) => state.projects);
   const projectsLoadCount = useProjectsStore(
     (state) => state.projectsLoadCount,
   );
-  // CAN-6933: hook-triggered automations can differ by branch, so the editor
-  // reads every worktree's own hooks when it opens and after each load. The
-  // Designer's trigger card counts hooks only once every read succeeded for
-  // the current load (CAN-4224): a pending or failed read may hide one.
   const [hooksReadForLoad, setHooksReadForLoad] = useState<number | null>(null);
   useEffect(() => {
     const { projects: current, ensureWorktreeEffective } =
@@ -406,8 +419,6 @@ export function PipelineEditAdapter({
       live = false;
     };
   }, [projectsLoadCount]);
-  // CAN-6065: Remove on an installed workflow's last schedule opens the
-  // page's Delete confirmation.
   const [deleteRequest, setDeleteRequest] = useState(0);
   const requestDelete = useCallback(
     (): void => setDeleteRequest((count) => count + 1),
@@ -429,9 +440,6 @@ export function PipelineEditAdapter({
         ? parsedRawDraft.pipeline
         : null;
 
-  // BOTS-17 D14: the person sees this workflow now, and saw it until they
-  // leave, so the Library's "Changed by" note covers only agent changes
-  // made after that.
   const openedUserPipelineId =
     session.pipelineInfo?.source === 'user'
       ? session.pipelineInfo.id
@@ -443,16 +451,14 @@ export function PipelineEditAdapter({
     return (): void => markOpened(openedUserPipelineId);
   }, [openedUserPipelineId]);
 
-  // CAN-5782: a workflow page's schedules, edited on its Trigger tab.
-  const listedInfo = session.pipelineInfo
-    ? pipelines.pipelines.find(
-        (row) => row.source === 'user' && row.id === session.pipelineInfo?.id,
-      )
-    : undefined;
+  const listedInfo =
+    session.pipelineInfo?.source === 'user'
+      ? pipelines.pipelines.find(
+          (row) => row.source === 'user' && row.id === session.pipelineInfo?.id,
+        )
+      : undefined;
   const schedules = useWorkflowSchedules({
     info: session.pipelineInfo,
-    // The list carries the workflow-page facts; it is refreshed after a
-    // Remove that keeps the workflow, so they stay current here.
     workflowPage: listedInfo?.workflowPage,
     name: session.name,
     pipelineDirty: session.isDirty,
@@ -469,26 +475,39 @@ export function PipelineEditAdapter({
     ...(target.focusScheduleId !== undefined
       ? { focusScheduleId: target.focusScheduleId }
       : {}),
+    ...(target.focusSendStep !== undefined
+      ? { sendAsActivityId: target.focusSendStep.activityId }
+      : {}),
   });
 
-  // CAN-7186: check the definition and first schedule's run inputs as
-  // edited. A schedule can still keep its own collection preferences.
+  const packagedId = session.pipelineInfo?.id;
+  const packagePinned =
+    packagedId !== undefined &&
+    (listedInfo?.distributionMode === 'package' ||
+      automations.activities.some(
+        (activity) =>
+          activity.installedFrom?.capabilityPackage !== undefined &&
+          activity.installedFrom.bundledPipelineLocalId === packagedId,
+      ));
   const sendAs = useWorkflowSendAs({
     editor: session.editor,
     pipeline: pipelineForSave,
     info: session.pipelineInfo,
-    ...(schedules.editedFirstScheduleInputs
-      ? { inputValues: schedules.editedFirstScheduleInputs }
+    ...(schedules.editedSendAsInputs
+      ? { inputValues: schedules.editedSendAsInputs }
       : {}),
     scheduleOverrides: schedules.editedCollectionOverrides,
+    skipCollections: schedules.sendAsOverriddenCollections,
     agentGranted: schedules.agentGranted,
+    packagePinned,
+    scheduled: schedules.hasSendAsSchedule,
     active: !session.readOnly,
   });
-  // The schedule target Send as was checked against, and the one now: a
-  // target edited while Save writes is checked before schedules are stored.
-  const sendAsTargetKey = JSON.stringify(
-    schedules.editedFirstScheduleInputs ?? null,
-  );
+  const sendAsTargetKey = JSON.stringify([
+    schedules.hasSendAsSchedule,
+    schedules.editedSendAsInputs,
+    [...schedules.sendAsOverriddenCollections],
+  ]);
   const latestSendAsTargetKey = useRef(sendAsTargetKey);
   useEffect(() => {
     latestSendAsTargetKey.current = sendAsTargetKey;
@@ -498,14 +517,9 @@ export function PipelineEditAdapter({
   const sendAsChecking =
     sendAs.checking || (rawDraft !== null && deferredRawDraft !== rawDraft);
 
-  // CAN-5782: a save that writes an agent-granted workflow's pipeline voids
-  // its grant, so it asks first. Schedule-only saves don't write it.
   const [grantChoice, setGrantChoice] = useState<
     ((choice: GrantChoice) => void) | null
   >(null);
-  // CAN-8148: the choice waits for the person, so an agent's save command
-  // waiting on this save is told it is not done. A second request cancels
-  // the first before replacing the dialog.
   const { noteConfirmationOpen } = session;
   const pendingGrantChoice = useRef<((choice: GrantChoice) => void) | null>(
     null,
@@ -528,9 +542,6 @@ export function PipelineEditAdapter({
     [noteConfirmationOpen],
   );
 
-  // A failed save, from Save, ⌘S or the unsaved-changes prompt: the item
-  // stays dirty, the shell shows why and moves to Definition, where every
-  // pipeline field is. A declined save-impact confirm reports no message.
   const [saveFailure, setSaveFailure] = useState<string | null>(null);
   const sessionSave = session.save;
   const sessionDirty = session.isDirty;
@@ -542,24 +553,16 @@ export function PipelineEditAdapter({
     botGroupRefusal,
   } = schedules;
   const { save: saveSendAs } = sendAs;
-  const {
-    getSavedPipeline,
-    setActivePanel,
-    setPendingScheduleInputs,
-    setSelection,
-  } = session.editor;
+  const { getSavedPipeline, setPendingScheduleInputs } = session.editor;
   const sessionInfo = session.pipelineInfo;
   const { isRawMode, setMainView } = session;
-  // `schedules: false` is the pipeline.save command's save (CAN-7186): the
-  // definition and its "Send as" choices, never schedule edits, which an
-  // agent may change only through the automation update policy.
   const runSave = useCallback(
     async ({
       schedules: withSchedules = true,
-      agentPipelineId,
+      agentSaveRequestId,
     }: {
       schedules?: boolean;
-      agentPipelineId?: string;
+      agentSaveRequestId?: string;
     } = {}): Promise<PipelineHostSaveResult> => {
       setSaveFailure(null);
       if (session.editor.hasReconciliationRequired()) {
@@ -569,8 +572,6 @@ export function PipelineEditAdapter({
         }
         return { ok: false, message: WORKFLOW_RECONCILIATION_REQUIRED_MESSAGE };
       }
-      // A schedule's generated cron still being written is dropped, not
-      // applied after this save: it keeps what was typed.
       if (withSchedules) cancelFieldRequests();
       if (sendAsChecking) {
         const message =
@@ -580,7 +581,6 @@ export function PipelineEditAdapter({
       }
       if (rawDraft !== null && parsedRawDraft?.success === false) {
         setSection('definition');
-        // The view switch validates the text and shows the YAML error in place.
         setMainView('designer');
         return { ok: false, message: parsedRawDraft.error };
       }
@@ -599,7 +599,6 @@ export function PipelineEditAdapter({
             projectWorkflowStack(pipelineForSave),
           );
           setSection('definition');
-          // List can edit steps the Designer shows read-only, such as a matrix job.
           setMainView(
             editable.has(`step:${jobId}:${stepIndex}`) ? 'designer' : 'list',
           );
@@ -610,9 +609,6 @@ export function PipelineEditAdapter({
         setSaveFailure(message);
         return { ok: false, message };
       }
-      // CAN-7401: before anything is written, no schedule of this workflow,
-      // edited or not, may run a grouped Bot entry step in a custom Bot.
-      // The refused schedule shows why, so the page doesn't (CAN-8559).
       if (withSchedules) {
         const refusal = botGroupRefusal(pipelineForSave);
         if (refusal !== undefined) {
@@ -624,8 +620,6 @@ export function PipelineEditAdapter({
         }
       }
       let pendingSent = false;
-      // CAN-8148: whether this save stored the definition, so a later
-      // failure tells the pipeline.save command what was written.
       let committedDefinition: PipelineInfo | undefined;
       if (sessionDirty) {
         if (agentGranted) {
@@ -633,17 +627,13 @@ export function PipelineEditAdapter({
           if (choice === 'duplicate') sessionDuplicate();
           if (choice !== 'save') return { ok: false };
         }
-        // CAN-5782: the schedule check reads the schedules' edited inputs,
-        // which this Save writes right after the pipeline.
         const pending = withSchedules
           ? await pendingScheduleInputs(pipelineForSave)
           : null;
         pendingSent = pending !== null && Object.keys(pending).length > 0;
         setPendingScheduleInputs(pending);
-        // The Designer save stores this workflow, the one the Send as,
-        // grant and schedule checks above passed, or none.
         const result = await sessionSave({
-          agentPipelineId,
+          agentSaveRequestId,
           checked: rawDraft === null ? pipelineForSave : undefined,
         }).finally(() => setPendingScheduleInputs(null));
         if (!result.ok) {
@@ -660,8 +650,6 @@ export function PipelineEditAdapter({
         }
         committedDefinition = result.saved;
       }
-      // CAN-5782: a failure after the workflow saved on the schedules'
-      // edited inputs says the schedules weren't written yet.
       const unwritten = (failure: string): PipelineHostSaveResult => {
         const message = pendingSent
           ? `${failure} The workflow is saved, but its schedules aren't yet: save again before they run, or they keep their old inputs.`
@@ -671,14 +659,10 @@ export function PipelineEditAdapter({
           ? { ok: false, message, definitionSaved: true }
           : { ok: false, message };
       };
-      // The pipeline first, then its send steps' accounts on this machine,
-      // which need its saved identity, then each changed schedule, under the
-      // name the pipeline save stored.
       const sentAs = await saveSendAs(
         committedDefinition ?? savedInfoRef.current ?? sessionInfo,
       );
       if (!sentAs.ok) return unwritten(sentAs.message);
-      // CAN-8148: the command is told whether this save wrote anything.
       if (!withSchedules) {
         if (deferredDraftReplacement.current) setRelatedWritesFinished(true);
         return {
@@ -686,8 +670,6 @@ export function PipelineEditAdapter({
           changes: committedDefinition !== undefined || sentAs.written,
         };
       }
-      // Checked again right before each schedule is written, since a
-      // schedule can still change while the save reads preferences.
       const targetChanged = (): UnsavedChangesSaveResult | null =>
         latestSendAsTargetKey.current === sendAsTargetKey
           ? null
@@ -701,9 +683,6 @@ export function PipelineEditAdapter({
         check: targetChanged,
       });
       if (!scheduled.ok && scheduled.message !== undefined) {
-        // CAN-5782: the workflow saved on the schedules' edited inputs; one
-        // that didn't save keeps inputs its trigger may no longer accept.
-        // CAN-8559: a schedule that shows its own reason isn't repeated here.
         if (scheduled.onSchedule !== true) {
           setSaveFailure(
             pendingSent
@@ -782,14 +761,11 @@ export function PipelineEditAdapter({
   }, [save]);
   useEffect(() => {
     saveCommandRef.current = (
-      agentPipelineId,
+      agentSaveRequestId,
     ): Promise<PipelineHostSaveResult> =>
-      save({ schedules: false, agentPipelineId });
+      save({ schedules: false, agentSaveRequestId });
   }, [save]);
 
-  // A related row (similar pipelines, its skills and plugins) leaves the
-  // page: it saves the way Save does, the grant question and the schedules
-  // included, before it goes.
   const schedulesDirty = schedules.dirty || sendAs.dirty;
   const relatedWritesPending = schedulesDirty || schedules.saving;
   schedulePromotionState.current = {
@@ -865,11 +841,7 @@ export function PipelineEditAdapter({
     [relatedNavigate, session, shownDesignerView, designerSettled],
   );
 
-  // Text typed into the Assistant and not sent is unsaved work too (Sergii's
-  // QA, 2026-10-23): leaving asks, and Discard drops it with the edits.
   const assistantDraft = usePipelineAssistantDraft();
-  // With only the draft unsaved, Save keeps the draft and writes nothing: a
-  // clean pipeline has nothing to save.
   const sessionIsDirty = session.isDirty || schedules.dirty || sendAs.dirty;
   const automationsHydrated = useAutomationsStore((s) => s.hydrated);
   const guardSave = useCallback(
@@ -931,7 +903,7 @@ export function PipelineEditAdapter({
           return prepareSendAsDiscard(
             saved,
             info,
-            { ...scheduleInputDefaults(saved), ...schedule.inputs },
+            schedule.inputs,
             schedule.snapshots,
             schedule.snapshots.length === 0 ? schedule.inputs : undefined,
           );
@@ -967,14 +939,10 @@ export function PipelineEditAdapter({
   const { openWorkflowsRunModal, dispatchPipelineModal } =
     useDispatchPipelineModal();
   const [deleting, setDeleting] = useState(false);
-  // The shell's delete confirmation shows a failure only while the shell is
-  // rendered: the adapter can stay mounted and render the not-found page.
   const shellShown = useRef(true);
   const [toggling, setToggling] = useState(false);
 
   const info = session.pipelineInfo;
-  // CAN-5782: a Workflow-only page's schedules run only content a person
-  // approved; the list says whether the saved content is approved.
   const [approval, setApproval] = useState<{
     busy: boolean;
     error?: string;
@@ -989,8 +957,6 @@ export function PipelineEditAdapter({
       contentDigest: scheduleApproval.contentDigest,
       packageDigest: scheduleApproval.packageDigest,
     });
-    // The schedules' agent notes come from the automations list, so it
-    // reloads with the pipeline list once a person takes the content over.
     await Promise.all([pipelines.refresh(), automations.reload()]);
     setApproval(
       result.success
@@ -1024,8 +990,98 @@ export function PipelineEditAdapter({
                 }),
         }
       : undefined;
-  // CAN-5782: Settings' trigger list reads the list row's facts: a package
-  // install (the row's, or a schedule's own package) and its callers.
+  const agentTakeover = listedInfo?.workflowPage?.agentTakeover;
+  const agentTakeoverSaved = agentTakeover?.saved;
+  const openRevision = info?.source === 'user' ? (info.revision ?? 0) : null;
+  const openWorkflowId = info?.id;
+  const openWorkflow = useMemo(
+    () =>
+      openWorkflowId === undefined || openRevision === null
+        ? null
+        : { id: openWorkflowId, revision: openRevision },
+    [openRevision, openWorkflowId],
+  );
+  const refreshTakeoverFacts = useCallback((): void => {
+    void refreshWorkflowList();
+  }, [refreshWorkflowList]);
+  useTakeoverFactsRefresh({
+    workflow: openWorkflow,
+    listedRevision: listedInfo?.revision,
+    offered: agentTakeover !== undefined,
+    records: schedules.records,
+    refresh: refreshTakeoverFacts,
+  });
+  const takeoverEndsGrant = listedInfo?.workflowPage?.agentGranted === true;
+  const refreshAfterTakeover = useCallback(
+    () => Promise.all([pipelines.refresh(), automations.reload()]),
+    [automations, pipelines],
+  );
+  const takeover = useMakeWorkflowYours({
+    workflowId: openWorkflowId,
+    saved: agentTakeoverSaved,
+    offered: agentTakeover !== undefined,
+    endsGrant: takeoverEndsGrant,
+    refresh: refreshAfterTakeover,
+  });
+  const agentTakeoverBlocked =
+    agentTakeover === undefined
+      ? undefined
+      : agentTakeoverSaved === undefined
+        ? AGENT_TAKEOVER_UNREADABLE
+        : sessionIsDirty
+          ? AGENT_TAKEOVER_SAVE_FIRST
+          : (info?.revision ?? 0) !== agentTakeoverSaved.revision
+            ? AGENT_TAKEOVER_REOPEN
+            : undefined;
+  const takeoverNotice = agentTakeover ? (
+    <WorkflowAgentTakeoverNotice
+      scope={agentTakeover.scope}
+      workflowName={session.name || 'Untitled workflow'}
+      endsAgentGrant={takeoverEndsGrant}
+      {...(agentTakeoverBlocked !== undefined
+        ? { blockedReason: agentTakeoverBlocked }
+        : { onMakeYours: takeover.makeYours })}
+      {...(session.canDuplicate && !session.isDirty
+        ? { onDuplicate: session.duplicate }
+        : {})}
+    />
+  ) : null;
+  const takeoverResultNotice =
+    takeover.notice !== null ? (
+      <WorkflowTakeoverResultNotice
+        text={takeover.notice}
+        onDismiss={takeover.dismiss}
+      />
+    ) : null;
+  const browserApproval = listedInfo?.workflowPage?.browserStepApproval;
+  const approveBrowserSteps = useCallback(async (): Promise<string | null> => {
+    if (openWorkflowId === undefined || browserApproval === undefined)
+      return BROWSER_APPROVAL_FAILED;
+    const result = await window.pipelines.approveBrowserSteps({
+      pipelineId: openWorkflowId,
+      revision: browserApproval.revision,
+      contentDigest: browserApproval.contentDigest,
+      packageDigest: browserApproval.packageDigest,
+    });
+    await pipelines.refresh();
+    return result.success ? null : (result.error ?? BROWSER_APPROVAL_FAILED);
+  }, [browserApproval, openWorkflowId, pipelines]);
+  const browserApprovalNotice =
+    browserApproval !== undefined && !browserApproval.approved ? (
+      <WorkflowBrowserApprovalNotice
+        workflowName={session.name || 'Untitled workflow'}
+        sites={browserApproval.sites}
+        {...(sessionIsDirty ||
+        (info?.revision ?? 0) !== browserApproval.revision
+          ? { blockedReason: BROWSER_APPROVAL_SAVE_FIRST }
+          : { onApprove: approveBrowserSteps })}
+      />
+    ) : null;
+  const savedOwner = listedInfo?.workflowPage?.owner;
+  const ownerLabel =
+    savedOwner !== undefined && automations.scope.contextLabel !== null
+      ? automations.scope.ownerLabel(savedOwner)
+      : undefined;
   const triggerFacts = useMemo(
     () => ({
       packageInstalled:
@@ -1033,8 +1089,6 @@ export function PipelineEditAdapter({
         schedules.records.some(
           (record) => record.installedFrom?.capabilityPackage !== undefined,
         ),
-      // Callers that declare Workflow, page or not: a run of theirs as
-      // Workflow passes the event on to this step.
       workflowCallers: listedInfo?.workflowTriggerCallers ?? 0,
     }),
     [listedInfo, schedules.records],
@@ -1044,12 +1098,8 @@ export function PipelineEditAdapter({
     [pipelines.pipelines, pipelines.shared.rows],
   );
   const enabled = info ? !pipelines.disabledPipelineIds.has(info.id) : true;
-  // CAN-4224 phase 04: the Designer's trigger card lists what schedules the
-  // pipeline, and edits and adds them where each is edited today: a workflow
-  // page's Trigger tab, or the automation editor.
   const pageSchedules = schedules.triggers;
   const addPageSchedule = schedules.addSchedule;
-  // A hook runs the pipeline as a run, which needs Run to stay on.
   const startedByHooks = info
     ? hooksRunningPipeline(projects, info).length > 0
     : false;
@@ -1074,9 +1124,6 @@ export function PipelineEditAdapter({
           enabled: row.enabled,
         })),
         addsInPlace: true,
-        // A page's schedules are edited in the trigger's panel (CAN-7836
-        // phase 07), over the same drafts the Trigger tab edits, and saved
-        // with the page; the rest of a schedule's settings stay there.
         onEditSchedule: (key): void => pageSchedules.onExpand(key),
         ...(pageSchedules.onAdd
           ? { onAddSchedule: (kind): void => addPageSchedule(kind) }
@@ -1090,11 +1137,8 @@ export function PipelineEditAdapter({
                     state={editedSchedule.state}
                     onChange={editedSchedule.change}
                     runsIn={editedSchedule.runsIn}
-                    // The Designer is in Definition; hidden, it doesn't scan.
                     active={section === 'definition'}
                     allowKindChange
-                    // As the Trigger tab: a schedule a chat wrote keeps its
-                    // time.
                     readonly={
                       editedSchedule.saving ||
                       hasChatAuthoredPayload(editedSchedule.state)
@@ -1110,10 +1154,6 @@ export function PipelineEditAdapter({
           ? { addBlockedReason: pageSchedules.addBlockedReason }
           : {}),
       };
-    // Every source an automation can target, as the Trigger tab lists them:
-    // a shared workflow someone can edit has schedules too. The open
-    // workflow resolves its own schedules, whether or not the Library rows
-    // have loaded.
     const running = info
       ? automationsRunningPipeline(automations.activities, info, {
           pipelines: [info, ...listedPipelines],
@@ -1134,14 +1174,9 @@ export function PipelineEditAdapter({
           activityId: key,
           returnTo: target,
         }),
-      // The body calls this only once the workflow is saved. The draft
-      // carries the schedule's name and kind; the person picks the workflow
-      // in the form's own picker, which sets up its inputs, model aliases
-      // and plugins, and Save waits for that pick.
       onAddSchedule: (kind): void => {
         const saved = savedInfoRef.current ?? session.pipelineInfo;
         if (!saved) return;
-        // Back from the draft returns to this workflow.
         useNavigationStore.getState().openAutomationDraft(
           {
             name: saved.name,
@@ -1187,7 +1222,6 @@ export function PipelineEditAdapter({
       schedules.saving ||
       deleting,
     draft,
-    // A schedule-only change saves without the pipeline's own checks.
     canSubmit:
       session.reconciliationRequired === null &&
       !session.reconciling &&
@@ -1196,16 +1230,10 @@ export function PipelineEditAdapter({
       (session.canSave ||
         (!session.isDirty && (schedules.dirty || sendAs.dirty))),
     userOwned: session.isUserOwned,
-    // A saved pipeline runs once its info has loaded; a draft keeps Run in
-    // place, disabled until its first save. The run picker lists only
-    // pipelines it can start, so one that starts only from the Workflows
-    // page (`workflow`, CAN-5782) has no Run here yet.
     runnable:
       draft ||
       (info !== null && !hasOnlyLocalPipelineTriggers(info.triggerTypes)),
-    // A draft keeps Share in place, disabled until its first save.
     shareable: draft || session.canShare,
-    // The Library offers Delete on a shared pipeline only when allowed.
     deletable: info?.source !== 'shared' || info.canDelete === true,
     capabilities,
   });
@@ -1236,21 +1264,16 @@ export function PipelineEditAdapter({
     });
   }, [info, openWorkflowsRunModal, selectedWorktree]);
 
-  // The shell confirms first, and shows a failure in its confirmation.
   const scheduleRecords = schedules.records;
   const handleDelete = useCallback(
     async (pipeline: PipelineInfo): Promise<void> => {
       setDeleting(true);
       try {
-        // A workflow page with schedules goes in one write, every schedule
-        // and its install with it, as the Library's Delete does (CAN-6065).
         const first = scheduleRecords[0];
         if (first !== undefined) {
           await automations.remove(first, { workflow: true });
           await pipelines.refresh();
         } else
-          // The shell's confirmation shows and records a failure, so the
-          // list's load error holds it only once the editor is gone.
           await pipelines.remove(pipeline, {
             callerShowsFailure: (): boolean => shellShown.current,
           });
@@ -1261,7 +1284,6 @@ export function PipelineEditAdapter({
       } finally {
         setDeleting(false);
       }
-      // Nothing is left to save, so leaving never asks.
       session.discard();
       runWithoutNavigationGuard(goBack);
     },
@@ -1279,9 +1301,6 @@ export function PipelineEditAdapter({
     [info, pipelines, toggling],
   );
 
-  // The page's bar names the open pipeline, renames included, a read-only
-  // one opens on the editor alone, and the assistant's empty chat offers
-  // what fits it (CAN-4319).
   const { reportEdit } = pipelines;
   const editTitle = session.loading
     ? null
@@ -1410,7 +1429,6 @@ export function PipelineEditAdapter({
     </div>
   ) : null;
 
-  // The declared triggers are edited in Definition's settings panel.
   const onEditTriggers =
     !session.readOnly && session.pipeline
       ? (): void => {
@@ -1419,22 +1437,14 @@ export function PipelineEditAdapter({
         }
       : undefined;
 
-  // CAN-5782 phase 09: an edit to these steps reaches every workflow that
-  // uses the pipeline, so Definition says so when there are several. The
-  // list row carries the run-pipeline callers of a user pipeline; any other
-  // pipeline (a project one that hooks run) counts from the opened info.
   const countedInfo = listedInfo ?? info;
   const sharedUserCount = countedInfo
     ? pipelineUserCount(countedInfo, {
         activities: automations.activities,
-        // Local and cloud rows, so an automation that runs a cloud pipeline
-        // finds it.
         pipelines: listedPipelines,
         hookCount: hooksRunningPipeline(projects, countedInfo).length,
       })
     : 0;
-  // Only a list main returned counts: a failed or reset load leaves it
-  // empty and unhydrated, which can't show that no install owns the page.
   const offerSharedDuplicate =
     !session.readOnly &&
     countedInfo !== null &&
@@ -1456,12 +1466,9 @@ export function PipelineEditAdapter({
             offerSharedDuplicate={offerSharedDuplicate}
             pageDirty={sessionIsDirty}
           >
-            {/* Edge to edge under the toolbar: the canvas, the outline and
-                the details panel draw their own boundaries. */}
             <div
               className="relative flex min-h-0 flex-1 flex-col overflow-hidden"
               onFocusCapture={(event): void => {
-                // React focus events also reach this panel from its portals.
                 designerFocusedElement.current = event.target;
               }}
               {...(designerActive && designerSettled
@@ -1494,7 +1501,6 @@ export function PipelineEditAdapter({
     const content =
       info === null ? (
         id === 'trigger' ? (
-          // Nothing can name an unsaved pipeline yet.
           <PipelineTriggers
             starts={pipelineStartKinds(
               session.pipeline ? getTriggerTypes(session.pipeline.on) : [],
@@ -1544,7 +1550,6 @@ export function PipelineEditAdapter({
             automations={automations}
             {...(schedules.schedulable ? { scheduleIds } : {})}
           />
-          {/* BOTS-17: only this computer's own workflows keep a History. */}
           {info.source === 'user' ? (
             <PipelineHistorySection
               pipelineId={info.id}
@@ -1557,7 +1562,6 @@ export function PipelineEditAdapter({
     return <div className="min-h-0 flex-1 overflow-auto pb-8">{content}</div>;
   };
 
-  // Definition has its own load, save and Raw errors.
   const saveNotice =
     saveFailure !== null &&
     session.reconciliationRequired === null &&
@@ -1593,6 +1597,7 @@ export function PipelineEditAdapter({
             }
           : {})}
         {...(info?.description ? { description: info.description } : {})}
+        {...(ownerLabel !== undefined ? { ownerLabel } : {})}
         backLabel={backLabel}
         onBack={goBack}
         plan={plan}
@@ -1600,7 +1605,6 @@ export function PipelineEditAdapter({
         onSectionChange={setSection}
         renderSection={renderSection}
         targetKey={targetKey}
-        // The page's bar (CAN-4319) holds the way back and the actions.
         pageBar={{ actionsTarget: pipelines.editActionsTarget }}
         secondaryActions={
           info?.source === 'shared' && info.remoteId ? (
@@ -1618,18 +1622,24 @@ export function PipelineEditAdapter({
           ) : undefined
         }
         notices={
-          hasRecoveryNotice ? (
+          hasRecoveryNotice ||
+          saveNotice !== null ||
+          takeoverResultNotice !== null ||
+          takeoverNotice !== null ||
+          browserApprovalNotice !== null ? (
             <>
-              <PipelineReconciliationNotices session={session} />
+              {hasRecoveryNotice ? (
+                <PipelineReconciliationNotices session={session} />
+              ) : null}
               {saveNotice}
+              {takeoverResultNotice}
+              {takeoverNotice}
+              {browserApprovalNotice}
             </>
-          ) : (
-            saveNotice
-          )
+          ) : null
         }
         onSave={requestSave}
         onDiscard={discardWorkflowEdits}
-        // Run and Share stay in place on a draft, disabled until it is saved.
         onRun={run}
         onShare={session.requestShare}
         {...(info !== null
@@ -1678,6 +1688,5 @@ export function PipelineEditAdapter({
   );
 }
 
-// This notice also appears in Raw YAML, where step names are private draft text.
 const SEND_AS_REQUIRED =
   'Choose a “Send as” account in the settings for each send step that needs one.';

@@ -1,19 +1,16 @@
 import { Duplex } from 'node:stream';
 
-/** Host-only byte port. No descriptor export or connection delegation. */
 export interface MigrationByteChannel {
   read(signal?: AbortSignal): Promise<Uint8Array | null>;
   write(bytes: Uint8Array, signal?: AbortSignal): Promise<void>;
   close(): void;
 }
-/** v2 carries CAN-5865 Unit B's records (migration-records.ts) after its prelude. */
 export type MigrationChannelVersion = 'v1' | 'v2';
 const FIRST_FRAMES: Readonly<Record<MigrationChannelVersion, Buffer>> = {
   v1: Buffer.from('canopy-migration-channel-v1\n'),
   v2: Buffer.from('canopy-migration-channel-v2\n'),
 };
 
-/** Validates only the fixed prelude; returns the remaining byte stream, not peer identity. */
 export async function migrationFirstFrame(
   channel: MigrationByteChannel,
   role: 'daemon' | 'launcher',
@@ -30,7 +27,6 @@ export async function migrationFirstFrame(
     while (offset < firstFrame.length) {
       const bytes = await channel.read(signal);
       signal.throwIfAborted();
-      // The channel's end before any prelude byte: the peer declined it (CAN-9055 B3-pre).
       if (bytes === null && offset === 0)
         throw Object.assign(new Error('Migration channel declined.'), {
           declined: true,
@@ -71,7 +67,6 @@ export async function migrationFirstFrame(
           if (closed) throw new Error('Migration channel closed.');
           return bytes;
         } catch (error) {
-          // A cancelled read may have consumed bytes; never resume it.
           close();
           throw error;
         }
@@ -84,7 +79,6 @@ export async function migrationFirstFrame(
           writeSignal?.throwIfAborted();
           if (closed) throw new Error('Migration channel closed.');
         } catch (error) {
-          // A failed native write may have sent a partial frame; never resume it.
           close();
           throw error;
         }
@@ -97,7 +91,6 @@ export async function migrationFirstFrame(
   }
 }
 
-/** The framed transport owns this duplex, not the opaque native descriptor. */
 export function migrationChannelDuplex(channel: MigrationByteChannel): Duplex {
   const stop = new AbortController();
   return new Duplex({

@@ -1,8 +1,8 @@
 import type { ListMcpServerStatusParams } from './generated/v2/ListMcpServerStatusParams';
 import type { ListMcpServerStatusResponse } from './generated/v2/ListMcpServerStatusResponse';
 
-const DEFAULT_MCP_STARTUP_TIMEOUT_MS = 15_000;
-const DEFAULT_MCP_POLL_INTERVAL_MS = 100;
+const MCP_STARTUP_TIMEOUT_MS = 15_000;
+const MCP_POLL_INTERVAL_MS = 100;
 
 export interface CodexMcpReadinessResult {
   readyServerNames: string[];
@@ -14,7 +14,6 @@ export type CodexMcpToolEvidence =
   | { name: string; kind: 'auth_required' }
   | { name: string; kind: 'unavailable'; reason: 'startup_failed' | 'timeout' };
 
-/** The pinned protocol reuses the owning connection only with BOTH selectors. */
 export async function readCodexMcpToolEvidence(options: {
   threadId: string;
   serverNames: readonly string[];
@@ -95,10 +94,6 @@ export interface WaitForCodexMcpServersOptions {
         failureReason?: string;
       }
     | undefined;
-  getStartupFailure?(serverName: string): string | undefined;
-  timeoutMs?: number;
-  pollIntervalMs?: number;
-  now?: () => number;
   signal?: AbortSignal;
 }
 
@@ -123,13 +118,27 @@ function delay(milliseconds: number, signal?: AbortSignal): Promise<void> {
     : Promise.resolve();
 }
 
-/**
- * Wait for the owning thread's healthy MCP tools before constructing the first
- * turn router. An individual server failure or startup timeout only makes that
- * server unavailable for this round. Keep its selection attached so reload or
- * resume can reconnect it. User cancellation and app-server RPC failures still
- * propagate, because they are not failures of an individual MCP server.
- */
+const NOT_USABLE: ReadonlySet<unknown> = new Set([
+  'failed',
+  'authenticationRequired',
+  'disabled',
+]);
+
+async function startedByName(
+  options: WaitForCodexMcpServersOptions,
+  serverName: string,
+): Promise<'ready' | 'failed' | undefined> {
+  const { data } = await options.request({
+    threadId: options.threadId,
+    serverName,
+    detail: 'toolsAndAuthOnly',
+    cursor: null,
+  });
+  const status = data.find(({ name }) => name === serverName)?.runtimeStatus;
+  if (status === 'connected') return 'ready';
+  return NOT_USABLE.has(status) ? 'failed' : undefined;
+}
+
 export async function waitForCodexMcpServers(
   options: WaitForCodexMcpServersOptions,
 ): Promise<CodexMcpReadinessResult> {
@@ -140,10 +149,7 @@ export async function waitForCodexMcpServers(
     readyServerNames: [],
     unavailableServers: [],
   };
-  const now = options.now ?? Date.now;
-  const deadline =
-    now() + (options.timeoutMs ?? DEFAULT_MCP_STARTUP_TIMEOUT_MS);
-  const pollIntervalMs = options.pollIntervalMs ?? DEFAULT_MCP_POLL_INTERVAL_MS;
+  const deadline = Date.now() + MCP_STARTUP_TIMEOUT_MS;
 
   const ready = (name: string): void => {
     if (pending.delete(name)) result.readyServerNames.push(name);
@@ -153,25 +159,34 @@ export async function waitForCodexMcpServers(
     result.unavailableServers.push({ name, reason });
   };
 
-  while (pending.size > 0) {
+  const answers = new Map<string, 'ready' | 'failed' | undefined>();
+  const ask = (name: string): void => {
+    answers.set(name, undefined);
+    void startedByName(options, name).then(
+      (answer) => answers.set(name, answer),
+      () => undefined,
+    );
+  };
+
+  for (let toldAtOnce = true; pending.size > 0; toldAtOnce = false) {
     options.signal?.throwIfAborted();
     for (const name of Array.from(pending)) {
-      const state = options.getStartupState?.(name);
-      if (state?.status === 'ready') {
-        ready(name);
+      const told = options.getStartupState?.(name)?.status;
+      const status = answers.get(name) ?? told;
+      if (status === 'ready' || status === 'failed') {
+        if (status === 'ready') ready(name);
+        else unavailable(name, 'failed');
       } else if (
-        state?.status === 'failed' ||
-        options.getStartupFailure?.(name)
+        options.getStartupState &&
+        told === undefined &&
+        !toldAtOnce &&
+        !answers.has(name)
       ) {
-        unavailable(name, 'failed');
+        ask(name);
       }
-      // A cancelled startup round can be replaced by another starting/ready
-      // sequence. Keep waiting for that replacement within the same deadline.
     }
     if (pending.size === 0) break;
 
-    // Inventory probes create a separate MCP connection. Only use this legacy
-    // fallback when the caller cannot observe owning-thread startup events.
     if (!options.getStartupState) {
       let cursor: string | null = null;
       do {
@@ -189,14 +204,14 @@ export async function waitForCodexMcpServers(
             ready(server.name);
         }
         cursor = response.nextCursor;
-      } while (cursor !== null && pending.size > 0 && now() < deadline);
+      } while (cursor !== null && pending.size > 0 && Date.now() < deadline);
     }
     if (pending.size === 0) break;
-    if (now() >= deadline) {
+    if (Date.now() >= deadline) {
       for (const name of Array.from(pending)) unavailable(name, 'timeout');
       break;
     }
-    await delay(pollIntervalMs, options.signal);
+    await delay(MCP_POLL_INTERVAL_MS, options.signal);
   }
   options.signal?.throwIfAborted();
   return result;

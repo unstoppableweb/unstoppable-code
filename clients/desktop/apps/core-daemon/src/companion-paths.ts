@@ -4,7 +4,6 @@ import { hostOperatingSystem } from '@canopy/core-platform/host-platform';
 import type { PlatformOperatingSystem } from '@canopy/core-runtime';
 import { DAEMON_W5_CONFINEMENT_ADDON_FILE } from './w5-worker-file';
 
-/** Shared without eagerly loading the opt-in W5 host graph. */
 export interface DaemonLocation {
   readonly isSea: boolean;
   readonly execPath: string;
@@ -27,7 +26,6 @@ export function isWindowsLocalDrivePath(
   );
 }
 
-/** The executable's folder, or the entry script's in a bundled run. */
 export const companionDirectory = (
   paths: PlatformPath,
   location: DaemonLocation,
@@ -37,7 +35,6 @@ export const companionDirectory = (
   return paths.dirname(paths.normalize(location.argv1));
 };
 
-/** win32: the fully qualified owned-child addon beside the daemon; absent elsewhere. */
 export function daemonOwnedChildAddon(
   os: PlatformOperatingSystem | null = hostOperatingSystem(),
   location = daemonHostLocation(),
@@ -51,11 +48,6 @@ export function daemonOwnedChildAddon(
   );
 }
 
-/**
- * The fully qualified owned-child addon beside the daemon on every supported
- * platform (Darwin, Linux, Windows), used for handle-relative folder entry
- * commits.
- */
 export function daemonFolderCommitAddon(
   os: PlatformOperatingSystem | null = hostOperatingSystem(),
   location = daemonHostLocation(),

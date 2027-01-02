@@ -1,19 +1,3 @@
-/**
- * Pure, browser-safe Codex speed availability derivation shared by desktop
- * main (dispatch admission) and the renderer (speed selectors).
- *
- * Inputs are the sanitized {@link CodexSpeedCatalog} projection plus the
- * ACTUAL route facts of the turn. Nothing here reads host state, account
- * identity, paths, or secrets. Model names and account plans are never used as
- * allowlists: a model is eligible for Ultra fast only when the Codex runtime's
- * `model/list` catalog advertises the `ultrafast` service tier for it (Codex
- * drops any tier its own catalog does not list), on a route that catalog
- * describes. The account proxy route must ALSO be advertised by the proxy's
- * own catalog (`routes['account-proxy']`); without it Ultra fast is unknown.
- *
- * Regular and Fast are never gated by this module; they keep their existing
- * behavior whether or not tier metadata is available.
- */
 import type { CodexSpeed } from './codex-speed';
 import type {
   CodexSpeedCatalog,
@@ -27,13 +11,10 @@ import type {
   ModelHarnessSource,
 } from '../types/model-harnesses';
 
-/** Positive and negative catalog results are both revalidated after this. */
 export const CODEX_SPEED_CATALOG_TTL_MS = 5 * 60_000;
 
-/** A definitive tier rejection hides Ultra fast for at most this long. */
 export const CODEX_SPEED_DENIAL_TTL_MS = 5 * 60_000;
 
-/** Service-tier IDs retained in the catalog projection; others are ignored. */
 export type CodexKnownServiceTierId = 'priority' | 'ultrafast';
 
 const MAX_CATALOG_MODELS = 2_000;
@@ -45,10 +26,6 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-/**
- * Normalize one advertised tier ID. The deprecated `fast` alias is the same
- * tier as `priority`; unknown IDs return `null` and are ignored.
- */
 export function normalizeCodexServiceTierId(
   id: unknown,
 ): CodexKnownServiceTierId | null {
@@ -68,15 +45,6 @@ function normalizeTierList(entries: readonly unknown[]): string[] {
   return tiers;
 }
 
-/**
- * Read the advertised tiers of one native `model/list` entry.
- *
- * - `serviceTiers` is authoritative whenever it is an array, EVEN WHEN EMPTY.
- * - The deprecated `additionalSpeedTiers` is used only when the modern field
- *   is missing.
- * - Neither field present means unknown (`tiers: null`), which is distinct
- *   from an empty authoritative list.
- */
 export function readCodexModelSpeedTiers(entry: unknown): {
   tiers: string[] | null;
   source: CodexSpeedTierSource;
@@ -88,8 +56,6 @@ export function readCodexModelSpeedTiers(entry: unknown): {
       source: 'serviceTiers',
     };
   }
-  // A present but malformed modern field cannot be replaced with legacy
-  // advertising. Only an absent field permits the compatibility fallback.
   if (entry.serviceTiers !== undefined) {
     return { tiers: null, source: 'unknown' };
   }
@@ -102,10 +68,6 @@ export function readCodexModelSpeedTiers(entry: unknown): {
   return { tiers: null, source: 'unknown' };
 }
 
-/**
- * Project one native `model/list` entry into the sanitized catalog shape.
- * Returns `null` when the entry names no model.
- */
 export function parseCodexSpeedCatalogModel(
   entry: unknown,
 ): CodexSpeedCatalogModel | null {
@@ -132,17 +94,10 @@ export function parseCodexSpeedCatalogModel(
       ? { isDefault: entry.isDefault }
       : {}),
     ...(reasoningEfforts ? { reasoningEfforts } : {}),
-    // `model/list` carries no window bounds today (they are merged from the
-    // sign-in's catalog); an entry that does carry them keeps them.
     ...readCodexWireContextWindow(entry),
   };
 }
 
-/**
- * Read `supportedReasoningEfforts`, whose entries are either effort ids or
- * `{ reasoningEffort }` objects. Malformed entries are skipped rather than
- * rejecting the model; a missing or wholly malformed list is `undefined`.
- */
 function isUnknownArray(value: unknown): value is readonly unknown[] {
   return Array.isArray(value);
 }
@@ -155,7 +110,6 @@ function readCodexModelReasoningEfforts(
   const efforts: string[] = [];
   for (const entry of value) {
     const effort = isRecord(entry) ? entry.reasoningEffort : entry;
-    // A legacy id can label a model but cannot prove its runtime slug.
     if (!model && effort === 'persistent') continue;
     if (
       isBoundedString(effort) &&
@@ -184,11 +138,6 @@ function isPositiveTokenCount(value: unknown): value is number {
   return typeof value === 'number' && Number.isSafeInteger(value) && value > 0;
 }
 
-/**
- * The context window fields of one Codex `/models` wire entry (snake_case),
- * from `codex debug models` or a provider such as CLIProxyAPI. Missing or
- * malformed fields are left out.
- */
 export function readCodexWireContextWindow(
   entry: unknown,
 ): CodexCatalogContextWindowFields {
@@ -201,11 +150,6 @@ export function readCodexWireContextWindow(
   return fields;
 }
 
-/**
- * Project one entry of Codex's own `/models` wire catalog (snake_case, as a
- * provider such as CLIProxyAPI serves it) into the sanitized catalog shape,
- * with the same tier rules as {@link readCodexModelSpeedTiers}.
- */
 export function parseCodexSpeedCatalogWireModel(
   entry: unknown,
 ): CodexSpeedCatalogModel | null {
@@ -222,21 +166,6 @@ export function parseCodexSpeedCatalogWireModel(
     tiers,
     source,
     ...readCodexWireContextWindow(entry),
-  };
-}
-
-/** A catalog with no usable data for the given generation. */
-export function createUnknownCodexSpeedCatalog(
-  generation = 0,
-): CodexSpeedCatalog {
-  return {
-    generation,
-    status: 'unknown',
-    fetchedAt: null,
-    expiresAt: null,
-    truncated: false,
-    models: [],
-    denials: [],
   };
 }
 
@@ -268,8 +197,6 @@ function isCatalogModel(value: unknown): value is CodexSpeedCatalogModel {
     return false;
   }
   if (!isTierSource(value.source)) return false;
-  // The account metadata fields are optional, so catalogs cached before they
-  // existed still validate.
   if (value.displayName !== undefined && !isBoundedString(value.displayName)) {
     return false;
   }
@@ -340,7 +267,6 @@ function isCatalogDenial(value: unknown): value is CodexSpeedCatalogDenial {
   );
 }
 
-/** Structural validation for catalogs crossing the IPC boundary. */
 export function isCodexSpeedCatalog(
   value: unknown,
 ): value is CodexSpeedCatalog {
@@ -366,11 +292,6 @@ export function isCodexSpeedCatalog(
   );
 }
 
-/**
- * Order catalogs by generation, then by `fetchedAt`, then by the account
- * proxy catalog's `revision` (absent sorts first). Negative when `a` is older
- * than `b`, zero when equally ordered.
- */
 export function compareCodexSpeedCatalogOrder(
   a: CodexSpeedCatalog,
   b: CodexSpeedCatalog,
@@ -384,11 +305,6 @@ export function compareCodexSpeedCatalogOrder(
   );
 }
 
-/**
- * Whether a mirror holding `current` should adopt `next`. Older generations
- * and older fetches are rejected; an equally ordered catalog replaces the
- * current one (for example a denial or failure update in the same fetch).
- */
 export function shouldAcceptCodexSpeedCatalog(
   current: CodexSpeedCatalog | null,
   next: CodexSpeedCatalog,
@@ -396,21 +312,6 @@ export function shouldAcceptCodexSpeedCatalog(
   return current === null || compareCodexSpeedCatalogOrder(next, current) >= 0;
 }
 
-/**
- * How a Codex turn actually reaches its model.
- *
- * - `codex-native`: the Codex harness on the native canonical Codex sign-in
- *   (the same runtime profile and credential store the catalog was read
- *   from), with no AI Credits/organization gateway provider, no Ollama or
- *   mock provider, and no user-supplied provider credential or redirect.
- * - `account-proxy`: the Codex harness on the account proxy's provider block,
- *   which serves the same Codex models from the proxy's Codex (ChatGPT)
- *   accounts, so the `model/list` tiers apply to it too.
- * - `ai-credits` / `org-gateway`: routed through a gateway; the native catalog
- *   proves nothing about it.
- * - `ollama` / `cursor` / `foreign`: another provider or credential.
- * - `unknown`: the caller cannot yet tell which route will run.
- */
 export type CodexSpeedRouteProfile =
   | 'codex-native'
   | 'account-proxy'
@@ -421,23 +322,12 @@ export type CodexSpeedRouteProfile =
   | 'foreign'
   | 'unknown';
 
-/** The actual route/model facts a speed is evaluated against. */
 export interface CodexSpeedRouteFacts {
-  /** The chat host cannot carry native Persistent admission on this route. */
   persistentUnavailable?: true;
-  /** `auto` when Auto routing picks the model; Ultra fast needs `explicit`. */
-  modelSelection: 'explicit' | 'auto';
-  /** Resolved runtime model sent to Codex, or null when unresolved. */
+  billingUnsaved?: true;
   runtimeModel: string | null;
-  /**
-   * Equivalent identities (canonical alias, agent base model) tried in order
-   * after `runtimeModel`. Resolution comes from the model catalog, never a
-   * name or plan allowlist.
-   */
   equivalentModels?: readonly string[];
-  /** Actual catalog source of the resolved model. */
   modelSource: ModelHarnessSource | null;
-  /** Actual execution harness. */
   harness: ModelHarness | null;
   routeProfile: CodexSpeedRouteProfile;
 }
@@ -448,13 +338,10 @@ export type CodexSpeedAvailabilityStatus =
   | 'unknown';
 
 export type CodexSpeedAvailabilityReason =
-  /** Regular and Fast are never gated here. */
   | 'not-gated'
-  /** The matched model advertises `ultrafast`. */
   | 'advertised'
   | 'route-not-native'
   | 'route-unknown'
-  | 'auto-model'
   | 'no-model'
   | 'catalog-unknown'
   | 'catalog-truncated'
@@ -468,7 +355,6 @@ export interface CodexSpeedAvailability {
   speed: CodexSpeed;
   status: CodexSpeedAvailabilityStatus;
   reason: CodexSpeedAvailabilityReason;
-  /** Catalog generation the result was derived from, when a catalog exists. */
   generation: number | null;
 }
 
@@ -512,11 +398,6 @@ function candidateModels(route: CodexSpeedRouteFacts): string[] {
   return candidates;
 }
 
-/**
- * Find the catalog entry for the resolved model. Each candidate is matched
- * against the catalog `model` field first, then `id`; entries that disagree
- * about their tiers are a conflict (unknown), never a guess.
- */
 export function matchCodexSpeedCatalogModel(
   catalog: Pick<CodexSpeedCatalog, 'models'>,
   candidates: readonly string[],
@@ -534,7 +415,6 @@ export function matchCodexSpeedCatalogModel(
   return { kind: 'none' };
 }
 
-/** A current, unambiguous native catalog must affirm the resolved model's effort. */
 export function supportsCodexPersistentEffort(
   catalog: CodexSpeedCatalog | null,
   route: CodexSpeedRouteFacts,
@@ -552,7 +432,6 @@ export function supportsCodexPersistentEffort(
     catalog.expiresAt === null ||
     !Number.isFinite(catalog.expiresAt) ||
     catalog.expiresAt <= now ||
-    route.modelSelection !== 'explicit' ||
     route.routeProfile !== 'codex-native' ||
     route.harness !== 'codex' ||
     route.modelSource !== 'codex-managed' ||
@@ -572,14 +451,12 @@ export function supportsCodexPersistentEffort(
   );
 }
 
-/** Route profiles the Codex `model/list` catalog describes. */
 export function isCodexSpeedCatalogRouteProfile(
   profile: CodexSpeedRouteProfile | null | undefined,
 ): profile is 'codex-native' | 'account-proxy' {
   return profile === 'codex-native' || profile === 'account-proxy';
 }
 
-/** True when the route can use the Codex `model/list` catalog at all. */
 export function isCodexSpeedRouteCatalogBacked(
   route: CodexSpeedRouteFacts,
 ): boolean {
@@ -590,10 +467,6 @@ export function isCodexSpeedRouteCatalogBacked(
   );
 }
 
-/**
- * Denials are kept per route: an account proxy account that refuses a tier
- * says nothing about the native sign-in, and the reverse.
- */
 function isDenied(
   denials: readonly CodexSpeedCatalogDenial[],
   models: readonly string[],
@@ -612,11 +485,9 @@ function isDenied(
 interface TierCheck {
   status: CodexSpeedAvailabilityStatus;
   reason: CodexSpeedAvailabilityReason;
-  /** The matched entry, when the catalog lists the model. */
   model?: CodexSpeedCatalogModel;
 }
 
-/** Whether one catalog advertises Ultra fast for the first matching model. */
 function checkUltrafastTier(
   catalog:
     | Pick<CodexSpeedRouteCatalog, 'status' | 'truncated' | 'models'>
@@ -645,10 +516,6 @@ function checkUltrafastTier(
     : { status: 'unavailable', reason: 'not-advertised', model };
 }
 
-/**
- * Both checks must pass: a definite refusal from either wins, then an
- * unconfirmed one; the runtime catalog's answer comes first.
- */
 function combineTierChecks(runtime: TierCheck, route: TierCheck): TierCheck {
   if (runtime.status === 'unavailable') return runtime;
   if (route.status === 'unavailable') return route;
@@ -661,18 +528,9 @@ export interface DeriveCodexSpeedAvailabilityInput {
   catalog: CodexSpeedCatalog | null;
   route: CodexSpeedRouteFacts;
   speed: CodexSpeed;
-  /** Epoch milliseconds used to expire denials. */
   now: number;
 }
 
-/**
- * Derive whether `speed` can run on the given route. Regular and Fast are
- * always `available` (existing behavior). Ultra fast is `available` only when
- * the runtime catalog advertises `ultrafast` for the resolved model on a
- * route it describes, the account proxy route's own catalog advertises it
- * too, and no unexpired denial for that route applies; missing metadata is
- * `unknown`.
- */
 export function deriveCodexSpeedAvailability(
   input: DeriveCodexSpeedAvailabilityInput,
 ): CodexSpeedAvailability {
@@ -690,9 +548,6 @@ export function deriveCodexSpeedAvailability(
     return nativeShaped && route.routeProfile === 'unknown'
       ? result('unknown', 'route-unknown')
       : result('unavailable', 'route-not-native');
-  }
-  if (route.modelSelection === 'auto') {
-    return result('unavailable', 'auto-model');
   }
   const candidates = candidateModels(route);
   if (candidates.length === 0) return result('unavailable', 'no-model');
@@ -719,7 +574,6 @@ export function deriveCodexSpeedAvailability(
   return result(checked.status, checked.reason);
 }
 
-/** Availability of every speed for one route, e.g. for a full picker. */
 export function deriveCodexSpeedOptions(
   input: Omit<DeriveCodexSpeedAvailabilityInput, 'speed'>,
 ): Record<CodexSpeed, CodexSpeedAvailability> {
@@ -730,10 +584,6 @@ export function deriveCodexSpeedOptions(
   };
 }
 
-/**
- * User-facing explanation for a speed that cannot run, or `null` when it
- * can. At most two sentences, always naming an alternative.
- */
 export function describeCodexSpeedAvailability(
   availability: CodexSpeedAvailability,
 ): string | null {
@@ -741,7 +591,6 @@ export function describeCodexSpeedAvailability(
   switch (availability.reason) {
     case 'route-not-native':
       return 'Ultra fast runs only on a Codex sign-in. Choose Regular or Fast for this connection.';
-    case 'auto-model':
     case 'no-model':
       return 'Ultra fast needs a specific model. Choose a model that offers Ultra fast, or choose Regular or Fast.';
     case 'model-unlisted':
@@ -760,11 +609,6 @@ export function describeCodexSpeedAvailability(
   }
 }
 
-/**
- * Conservative classification of a failed Codex request made at a speed.
- * Only a definitive model/tier/access rejection may become a temporary
- * denial; authentication, network, rate-limit, and capacity failures never do.
- */
 export type CodexSpeedRejectionKind =
   | 'model'
   | 'tier'
@@ -775,7 +619,6 @@ export type CodexSpeedRejectionKind =
   | 'capacity'
   | 'unknown';
 
-/** Whether a rejection kind is a definitive entitlement signal. */
 export function isDefinitiveCodexSpeedRejection(
   kind: CodexSpeedRejectionKind,
 ): boolean {
@@ -784,11 +627,6 @@ export function isDefinitiveCodexSpeedRejection(
 
 const TIER_REJECTION_PATTERN = /\b(service[\s_-]?tier|ultra[\s_-]?fast)\b/i;
 
-/**
- * Classify a Codex turn error (`TurnError`-shaped: `codexErrorInfo` plus
- * `message`). A `badRequest` counts as a tier rejection only when its message
- * names the service tier; everything ambiguous is `unknown`.
- */
 export function classifyCodexSpeedRejection(
   error: unknown,
 ): CodexSpeedRejectionKind {

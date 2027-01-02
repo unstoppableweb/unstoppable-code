@@ -58,10 +58,8 @@ const REMOVE_ERRORS: readonly KnownSettingsError[] = [
 
 export interface ProviderKeys {
   readonly keys: readonly ProviderKeyStatus[];
-  /** True once the statuses are known (seeded or read). */
   readonly loaded: boolean;
   readonly statusFor: (provider: ProviderKeyProvider) => ProviderKeyStatus;
-  /** Probes and stores a key; resolves our sentence when it can't. */
   readonly save: (
     provider: ProviderKeyProvider,
     apiKey: string,
@@ -69,29 +67,15 @@ export interface ProviderKeys {
   readonly remove: (
     provider: ProviderKeyProvider,
   ) => Promise<ProviderKeyRowOutcome>;
-  /** The last re-read's failure, for a load banner. */
   readonly loadError: SettingsFailure | null;
   readonly reread: () => void;
 }
 
-/**
- * The key client a settings page reaches through its host's settings
- * client, the same operations `CanopyClient.providerKeys` serves.
- */
 export function useSettingsProviderKeysClient(): ProviderKeysClient {
   const settings = useSettingsClient();
   return useMemo(() => providerKeysClientFromSettings(settings), [settings]);
 }
 
-/**
- * A person's own Claude and ChatGPT keys (`@canopy/app-state/provider-keys`)
- * with our sentences for every failure: their statuses, and Save and Remove
- * with the revision last seen, so a key changed elsewhere is refused instead
- * of overwritten. `client` is `CanopyClient.providerKeys` where the host has
- * one, or the settings page's adapter; absent, nothing is read or written.
- * Settings › Model providers, the web first-visit card and the held send's
- * provider list share it.
- */
 export function useProviderKeys(
   client: ProviderKeysClient | undefined,
   initial?: readonly ProviderKeyStatus[],
@@ -106,7 +90,6 @@ export function useProviderKeys(
       action: string,
       known: readonly KnownSettingsError[],
     ): ProviderKeyRowOutcome => {
-      // The status on screen may be out of date; show what is stored now.
       if (
         settingsErrorFacts(err).serverCode === PROVIDER_KEY_ERROR_CODES.changed
       )

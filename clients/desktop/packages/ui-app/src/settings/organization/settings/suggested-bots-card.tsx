@@ -15,7 +15,6 @@ import {
   type CapabilitySetupSuggestedBotRef,
 } from '@canopy/protocol/canopy-core';
 
-/** A Bot shared with the organization, as its switch row shows it. */
 export interface SuggestedBotRow {
   readonly key: string;
   readonly ref: CapabilitySetupSuggestedBotRef;
@@ -24,7 +23,6 @@ export interface SuggestedBotRow {
   readonly suggested: boolean;
 }
 
-/** The entries a reader can use; one of a kind it does not know is left out. */
 export function suggestedBotItems(
   entries: readonly unknown[] | undefined,
 ): CapabilitySetupSuggestedBotItem[] {
@@ -34,10 +32,6 @@ export function suggestedBotItems(
   });
 }
 
-/**
- * One row per Bot shared with the organization, suggested ones first in
- * their stored order, then the rest as the server lists them.
- */
 export function suggestedBotRows(block: {
   readonly items: readonly unknown[];
   readonly candidates: readonly unknown[];
@@ -58,7 +52,6 @@ export function suggestedBotRows(block: {
   }));
 }
 
-/** The suggested Bots to save after one switch changed. */
 export function suggestedBotsWith(
   entries: readonly unknown[],
   ref: CapabilitySetupSuggestedBotRef,
@@ -70,12 +63,6 @@ export function suggestedBotsWith(
   return on ? [...kept, ref] : kept;
 }
 
-/**
- * Bots shared with the whole organization, each with a switch that suggests
- * it to every member (CAN-9817). Owners and admins only: the section mounts
- * it only for them, and the server re-checks every save. A suggestion
- * installs nothing; each member chooses whether to add the Bot.
- */
 export function SuggestedBotsCard({
   organizationName,
   rows,
@@ -104,8 +91,6 @@ export function SuggestedBotsCard({
           testId="organization-project-defaults-suggested-bots-empty"
         />
       ) : (
-        // Replay keeps test ids, so they carry the row's position, never the
-        // Bot's server id.
         rows.map((row, index) => (
           <div
             key={row.key}
@@ -113,8 +98,6 @@ export function SuggestedBotsCard({
             data-testid={`organization-suggested-bot-row-${index}`}
           >
             <div className="flex min-w-0 flex-col gap-0.5">
-              {/* Organization Bot names and descriptions are user-authored:
-                  replay shows them masked, as the Bots list does. */}
               <p
                 className={`truncate text-s font-medium fg-primary ${REPLAY_MASK_CLASS}`}
               >
@@ -131,8 +114,6 @@ export function SuggestedBotsCard({
                 Suggest to everyone in {organizationName}
               </p>
             </div>
-            {/* The switch's accessible name carries the Bot name; the mask
-                hides that attribute from replay and keeps the click. */}
             <span className={`flex shrink-0 ${REPLAY_MASK_CLASS}`}>
               <SettingsCardSwitch
                 checked={row.suggested}

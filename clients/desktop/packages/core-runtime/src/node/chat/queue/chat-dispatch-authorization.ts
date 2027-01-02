@@ -1,4 +1,3 @@
-/** Process-local dispatch capabilities; never serialized or accepted from clients. */
 import { classifyError } from '@canopy/protocol/app-errors/classification';
 import type { ChatTurnStateScope } from './chat-turn-state-handoff';
 import {
@@ -12,16 +11,10 @@ import {
 
 export type ChatDispatchKind = 'ordinary';
 
-/** Live pairing check carried with a remote send or queue action (CAN-7877). */
-export type ChatPairingCheck = () => boolean;
+export type ChatPairingCheck = (() => boolean) & {
+  readonly confirm?: () => Promise<boolean>;
+};
 
-/**
- * Host-only synchronous check run inside a chat send or creation commit
- * boundary (with no awaited work between the check and the commit). Throws
- * {@link ChatSendCommitRefusedError} when the caller's source is held (for
- * example an automation rollback hold), leaving nothing written and avoiding
- * remote-pairing side effects.
- */
 export type ChatSendBeforeCommitCheck = () => void;
 
 export class ChatSendCommitRefusedError extends Error {
@@ -34,19 +27,12 @@ export class ChatSendCommitRefusedError extends Error {
 export const CHAT_SEND_AUTHORIZATION_REVOKED_MESSAGE =
   'The paired session no longer authorizes this send.';
 
-/** A refused answer or dismissal; the question stays open for this computer. */
 export const CHAT_ANSWER_AUTHORIZATION_REVOKED_MESSAGE =
   'The paired session no longer authorizes this answer.';
 
-/**
- * A refused blocking answer: its provider stopped waiting (the question
- * expired, or its session ended) before the answer committed, so nothing was
- * saved and the provider never receives it (CAN-8168).
- */
 export const CHAT_ANSWER_WAIT_CLOSED_MESSAGE =
   'This question is no longer waiting for an answer.';
 
-/** A paired main window's sidebar edit whose pairing went (CAN-8093). */
 export const SIDEBAR_CHANGE_AUTHORIZATION_REVOKED_MESSAGE =
   'The paired session no longer authorizes this change.';
 
@@ -57,11 +43,6 @@ export class ChatSendAuthorizationRevokedError extends Error {
   }
 }
 
-/**
- * Delivery refused another computer's plan implementation because this
- * computer's managed terminal runs the chat (CAN-8775). It is final, and its
- * prompt stays as a failed turn with this reason.
- */
 export class TerminalDeliveryRefusedError extends Error {
   constructor() {
     super('This chat runs in a terminal on that computer.');
@@ -69,11 +50,6 @@ export class TerminalDeliveryRefusedError extends Error {
   }
 }
 
-/**
- * A same-id replay of a send whose prompt the queue removed after a refusal
- * (CAN-7877). It can never be sent, so the queue retires its row, as for a
- * revoked remote row, instead of retrying it.
- */
 export class ChatSendPromptWithdrawnError extends Error {
   constructor() {
     super('This message was withdrawn. Send it again.');
@@ -90,39 +66,13 @@ export function assertChatPairingAuthorized(
   }
 }
 
-/**
- * A provider event's commit held to its sender's pairing (CAN-7877): spread
- * into `ingestProviderEvent`, it refuses the commit once the pairing is gone.
- * With no check (a local send) it adds nothing.
- */
-export function pairingCheckAtPublish(
+export async function confirmChatPairing(
   canCommit: ChatPairingCheck | undefined,
-): {
-  beforePublish?: () => void;
-} {
-  return canCommit
-    ? { beforePublish: (): void => assertChatPairingAuthorized(canCommit) }
-    : {};
-}
-
-/**
- * The provider handoff of a send held to its sender's pairing (CAN-7877): the
- * last check before anything leaves this computer. A refused check throws and
- * `send` never runs; with no check (a local send) `send` runs as before.
- */
-export function handOffWithPairingCheck<Result>(
-  canCommit: ChatPairingCheck | undefined,
-  send: () => Result,
-): Result {
+): Promise<void> {
+  if (canCommit?.confirm) await canCommit.confirm();
   assertChatPairingAuthorized(canCommit);
-  return send();
 }
 
-/**
- * A paired main window's sidebar edit whose pairing went (CAN-8093): an
- * expected refusal with its own fixed copy, so stable IPC carries its
- * sentence instead of reporting a defect or generic input copy.
- */
 export function assertSidebarChangeAuthorized(
   canCommit: ChatPairingCheck | undefined,
 ): void {
@@ -135,10 +85,6 @@ export function assertSidebarChangeAuthorized(
     );
 }
 
-/**
- * A remote controller's Summary Refresh, held to its pairing (CAN-8903): the
- * run it starts here is a model run on this computer's credits.
- */
 export function assertSummaryRefreshAuthorized(
   canCommit: ChatPairingCheck | undefined,
 ): void {
@@ -151,7 +97,6 @@ export function assertSummaryRefreshAuthorized(
     );
 }
 
-/** A remote controller's tracked plan change, held to its pairing (CAN-8632). */
 export function assertPlanChangeAuthorized(
   canCommit: ChatPairingCheck | undefined,
 ): void {
@@ -164,7 +109,6 @@ export function assertPlanChangeAuthorized(
     );
 }
 
-/** A symbol registry must validate this value; structural shape is not authority. */
 export interface AuthorizedChatDispatch {
   readonly authorizationToken: symbol;
   readonly scope: ChatTurnStateScope;
@@ -202,14 +146,12 @@ export interface ChatDispatchAuthorizationPort {
     authorization: AuthorizedChatDispatch,
     target: ChatTurnStateScope & { readonly userMessageId: string },
   ): ChatDispatchAuthorizationCheck;
-  /** Consume's authority check again, after it; it never consumes. */
   checkCurrentDispatch(
     authorization: AuthorizedChatDispatch,
   ): ChatDispatchAuthorizationCheck;
   revoke(authorization: AuthorizedChatDispatch): void;
 }
 
-/** S5 returns this to S2a; acceptance is not a durable provider start. */
 export type ChatDispatchOutcome = {
   readonly dispatchOwner: symbol;
   readonly operationEpoch: number;
@@ -220,13 +162,9 @@ export type ChatDispatchOutcome = {
       readonly blockedByTurnId: string;
       readonly receiptGeneration: number;
       readonly promptCommitted: boolean;
-      /** CAN-9909 D3: the row its parker already committed, first in line. */
       readonly queueEntryId?: string;
+      readonly queueRowUnsaved?: true;
     }
-  /**
-   * CAN-9909 D3: a daemon launch already durable, its hand-off not yet
-   * known: the queue keeps D and neither restores the row nor settles it.
-   */
   | { readonly kind: 'held' }
   | {
       readonly kind: 'refused';
@@ -244,7 +182,6 @@ export type ChatDispatchOutcome = {
     }
 );
 
-/** Host-only synchronous seam: all operations run under per-chat serialization. */
 export interface ChatDispatchAuthorizationHost {
   getSnapshot(scope: ChatTurnStateScope): ChatTurnOwnershipSnapshot;
 }
@@ -282,7 +219,6 @@ function findOwner(
   );
 }
 
-/** Tokens are object-identity capabilities as well as symbol-registry entries. */
 export class ChatDispatchAuthorizationRegistry implements ChatDispatchAuthorizationPort {
   private readonly entries = new Map<symbol, AuthorizationEntry>();
 
@@ -408,7 +344,6 @@ export function getChatDispatchAuthorization(): ChatDispatchAuthorizationPort {
   return dispatchAuthorization;
 }
 
-/** A dispatcher's typed non-acceptance; the queue's dispatch adapter returns its outcome. */
 export class ChatDispatchOutcomeError extends Error {
   constructor(
     readonly outcome: Extract<
@@ -421,11 +356,6 @@ export class ChatDispatchOutcomeError extends Error {
   }
 }
 
-/**
- * Consume a dispatch capability once, before any prompt, start or paid
- * preparation. Every dispatch carries one: the queue issues it to queued and
- * direct host dispatches alike (35c6a), so a missing one is refused.
- */
 export function consumeDispatchAuthorization(
   authorization: AuthorizedChatDispatch | undefined,
   target: ChatTurnStateScope & { readonly userMessageId: string },
@@ -435,20 +365,6 @@ export function consumeDispatchAuthorization(
   throwIfRefused(
     authorization,
     getChatDispatchAuthorization().consume(authorization, target),
-  );
-}
-
-/**
- * The consumed dispatch's authority, read again after an await and beside
- * each last pre-send check: a newer owner, operation or service epoch, a
- * revoked capability or pairing refuses as consumption does. Never consumes.
- */
-export function assertCurrentDispatch(
-  authorization: AuthorizedChatDispatch,
-): void {
-  throwIfRefused(
-    authorization,
-    getChatDispatchAuthorization().checkCurrentDispatch(authorization),
   );
 }
 
@@ -465,36 +381,6 @@ function throwIfRefused(
     dispatchOwner: authorization.dispatchOwner,
     operationEpoch: authorization.operationEpoch,
   });
-}
-
-/**
- * The last pre-send verdict under this dispatch's owner (contracts §3): when a
- * wake turn started while the prompt was prepared, the prompt parks behind it.
- */
-export function wakeParkingOutcome(
-  authorization: AuthorizedChatDispatch,
-): Extract<ChatDispatchOutcome, { kind: 'parked' }> | undefined {
-  const snapshot = getChatTurnOwnership().getSnapshot(authorization.scope);
-  const verdict = evaluateTurnAdmission({
-    ...snapshot,
-    callerToken: authorization.dispatchOwner,
-  });
-  if (verdict.kind !== 'blocked') return undefined;
-  const wake = verdict.blockers.find(
-    (blocker) =>
-      blocker.kind === 'receipt-foreground' ||
-      blocker.kind === 'committed-foreground',
-  );
-  if (!wake || !('turnId' in wake)) return undefined;
-  return {
-    kind: 'parked',
-    blockedByTurnId: wake.turnId,
-    receiptGeneration: snapshot.receipt?.generation ?? 0,
-    // Every authorized dispatch path commits its prompt before this check.
-    promptCommitted: true,
-    dispatchOwner: authorization.dispatchOwner,
-    operationEpoch: authorization.operationEpoch,
-  };
 }
 
 type DispatchAttempt = Pick<
@@ -515,8 +401,8 @@ export type ChatDispatchQueueAction =
             readonly emitVisiblePrompt: false;
             readonly revokeAuthorization: true;
             readonly releaseOwnerAfter: 'hand-back-commit';
-            /** D3: already durable under this id; restore it, write nothing. */
             readonly committedRowId?: string;
+            readonly rowUnsaved?: true;
           }
         | {
             readonly kind: 'retire-after-refusal-commit';
@@ -536,15 +422,15 @@ export type ChatDispatchQueueAction =
           }
       ));
 
-/** Instructions only: the queue must await durable hand-back before releasing D. */
 export function getChatDispatchOutcomeAction(
   outcome: ChatDispatchOutcome,
-  currentOwner?: Pick<TurnOwnershipRecord, 'token' | 'operationEpoch'>,
+  currentOwner?: Pick<TurnOwnershipRecord, 'token' | 'operationEpoch'> | null,
 ): ChatDispatchQueueAction {
   if (
-    currentOwner &&
-    (currentOwner.token !== outcome.dispatchOwner ||
-      currentOwner.operationEpoch !== outcome.operationEpoch)
+    currentOwner === null ||
+    (currentOwner &&
+      (currentOwner.token !== outcome.dispatchOwner ||
+        currentOwner.operationEpoch !== outcome.operationEpoch))
   )
     return { kind: 'ignore-stale' };
   const attempt = {
@@ -570,6 +456,7 @@ export function getChatDispatchOutcomeAction(
         ...(outcome.queueEntryId !== undefined && {
           committedRowId: outcome.queueEntryId,
         }),
+        ...(outcome.queueRowUnsaved && { rowUnsaved: true as const }),
       };
     case 'refused':
       return {

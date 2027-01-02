@@ -5,18 +5,6 @@ import {
 } from '@/stores/panelLayoutStore';
 import { chatTabToPanelSeed } from './chat-panel-binding';
 
-/**
- * Places the chat produced by a standalone `startNewChat()` run into the
- * group whose tab-strip `+` was clicked.
- *
- * The standalone flow owns creation semantics (empty-tab reuse, model
- * defaults, archive-overlay cleanup) but knows nothing about panel groups —
- * it lands the chat wherever the chat ⇄ panel sync bridge's MRU placement
- * puts it. Called AFTER the flow resolves, this binds the resulting active
- * chat tab's panel to `groupId`: adding it there when it has no panel yet
- * (same synchronous-add-beats-the-bridge trick as `addChatPanelToGroup`), or
- * moving the existing panel (the reused empty tab) into the clicked group.
- */
 export function placeActiveStandaloneChatInGroup(
   worktreeKey: string,
   groupId: string,
@@ -45,11 +33,6 @@ export function placeActiveStandaloneChatInGroup(
   if (added !== null) {
     return;
   }
-  // The panel already exists (reused empty tab). `movePanel` only searches
-  // ONE layout, so find the actual host across the family first: within the
-  // main layout it moves in place; hosted by a popped-out auxiliary layout
-  // it is closed there and re-added to the clicked group (chat panels are
-  // freely re-creatable, unlike browser panels).
   const hostKey = Object.keys(layoutStore.layouts).find((key) => {
     if (key !== worktreeKey && getAuxPanelLayoutOwnerKey(key) !== worktreeKey) {
       return false;

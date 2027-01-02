@@ -23,17 +23,9 @@ import {
   useStopBotMonitor,
 } from './bot-monitors-context';
 
-/**
- * The tray's Bot monitors for a Bot's chat (CAN-8332): that Bot's active
- * monitors, `failed` when they could not be read, or `undefined` (nothing
- * to list) for a chat that is not a custom Bot's, while Bots is off, for an
- * archived Bot, or with no monitors. The host passes the result to both
- * `BackgroundTray` and `backgroundTrayCounts`.
- */
 export function useBackgroundTrayBotMonitors(
   botId: string | null,
 ): BackgroundTrayBotMonitors | undefined {
-  // The default Bot never monitors (`bots.monitor.*` refuses it).
   const scope = useMemo(
     () => (botId === null || botId === APP_ADVISOR_BOT_ID ? null : { botId }),
     [botId],
@@ -56,11 +48,6 @@ export function useBackgroundTrayBotMonitors(
   }, [listing, stop, openTask]);
 }
 
-/**
- * One monitor in the Workflows panel's Library (CAN-8332), beside the
- * watchers: the task, "Monitor · Monitored by <Bot>", Open (where the
- * window can show the task) and Stop monitoring.
- */
 export function BotMonitorListRow({
   monitor,
   onStop,
@@ -81,7 +68,13 @@ export function BotMonitorListRow({
   const title = monitor.title ?? BOT_MONITOR_LIST_COPY.untitledTask;
   const testId = `automations-panel-overview-monitor-${monitor.botId}-${monitor.taskId}`;
   const content = {
-    icon: <BotGlyph value={identity?.glyph ?? { kind: 'default' }} size="xs" />,
+    icon: (
+      <BotGlyph
+        value={identity?.glyph ?? { kind: 'default' }}
+        {...(identity === null ? {} : { botId: identity.botId })}
+        size="xs"
+      />
+    ),
     description: (
       <span className="block min-w-0 truncate">
         {BOT_MONITOR_LIST_COPY.kind} · {BOT_MONITOR_LIST_COPY.monitoredBy}{' '}
@@ -103,12 +96,10 @@ export function BotMonitorListRow({
         {BOT_MONITOR_LIST_COPY.stopMonitoring}
       </Button>
     ) : undefined,
-    // Task titles are user-authored: masked for replay.
     children: (
       <span className={`${REPLAY_MASK_CLASS} min-w-0 truncate`}>{title}</span>
     ),
   };
-  // Where the window cannot show the task, the row does not press.
   const row = onOpenTask ? (
     <ListRow
       {...content}
@@ -134,7 +125,6 @@ export function BotMonitorListRow({
   );
 }
 
-/** The Library's note when the monitors could not be read: no Stop. */
 export function BotMonitorsUncheckedNote(): JSX.Element {
   return (
     <div

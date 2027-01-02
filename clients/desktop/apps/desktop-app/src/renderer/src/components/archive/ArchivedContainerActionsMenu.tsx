@@ -8,18 +8,9 @@ import { useArchivedContainerActions } from './useArchivedContainerActions';
 export interface ArchivedContainerActionsMenuProps {
   summary: ArchivedContainerSummary;
   testIdPrefix: string;
-  /**
-   * Extra classes for the trigger. The shared menu defaults to the
-   * wide-container always-visible set; hosts without room can override.
-   */
   triggerClassName?: string;
 }
 
-/**
- * Desktop host for the shared archived-row ⋯ menu (overview rows). Wires the
- * per-container lifecycle actions and owns the permanent-delete confirmation
- * the shared menu only announces.
- */
 export function ArchivedContainerActionsMenu({
   summary,
   testIdPrefix,

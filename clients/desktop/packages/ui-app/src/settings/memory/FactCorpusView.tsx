@@ -48,10 +48,6 @@ interface FactCorpusViewProps {
   orgId: string;
   initialFacts: Array<ExplorerFact | ExplorerRankedFact>;
   initialNextCursor: string | null;
-  /**
-   * Where a viewer chooses who contributes to memory, when their role can
-   * edit the organization's Policies; `null` otherwise.
-   */
   policiesHref: string | null;
 }
 
@@ -63,7 +59,6 @@ function isLivenessFilter(value: string): value is LivenessFilter {
   return EXPLORER_LIVENESS_FILTERS.some((liveness) => liveness === value);
 }
 
-/** Optional filter values; an empty input sends no filter. */
 function optionalFilter(value: string): string | undefined {
   return value.length > 0 ? value : undefined;
 }
@@ -71,7 +66,6 @@ function optionalFilter(value: string): string | undefined {
 const MEMORY_EMPTY_SUBTITLE =
   "Facts appear here as agents learn from chats in this organization's projects.";
 
-/** The read a Retry runs again: the list, its next page, or one fact. */
 type FailedRead =
   | { readonly kind: 'list' }
   | { readonly kind: 'more' }
@@ -96,11 +90,8 @@ export function FactCorpusView({
   const [facts, setFacts] =
     useState<Array<ExplorerFact | ExplorerRankedFact>>(initialFacts);
   const [nextCursor, setNextCursor] = useState(initialNextCursor);
-  // Page data reads the first page without filters.
   const [readWithDefaultFilters, setReadWithDefaultFilters] = useState(true);
   const [query, setQuery] = useState(initial.query);
-  // Corpus search hits the paid embed + rerank pipeline, so it only fires on
-  // explicit submit (Enter / Search button), never per keystroke.
   const [submittedQuery, setSubmittedQuery] = useState(initial.submittedQuery);
   const [submissionVersion, setSubmissionVersion] = useState(0);
   const [evidenceType, setEvidenceType] = useState<EvidenceFilter>(
@@ -112,9 +103,6 @@ export function FactCorpusView({
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<FactCorpusError | null>(null);
   const [detail, setDetail] = useState<ExplorerFactDetail | null>(null);
-  // No live facts can still leave superseded ones, reachable through the
-  // filters; the empty state waits until a check for this organization finds
-  // none.
   const [supersededCheck, setSupersededCheck] = useState<{
     readonly orgId: string;
     readonly found: boolean;
@@ -127,8 +115,6 @@ export function FactCorpusView({
       isInitialRender.current = false;
       return;
     }
-    // Claim a fresh sequence number so any in-flight fetch (earlier filter
-    // change or loadMore) is superseded the moment this fetch starts.
     const sequence = requestSequence.current + 1;
     requestSequence.current = sequence;
     const requestDefaults = isDefaultFilters({
@@ -190,8 +176,6 @@ export function FactCorpusView({
 
   const onQueryChange = (value: string): void => {
     setQuery(value);
-    // Clearing the input immediately restores the cheap paged list without
-    // requiring another submit; non-empty edits still wait for one.
     if (value.trim().length === 0) {
       setSubmittedQuery('');
     }
@@ -212,7 +196,6 @@ export function FactCorpusView({
     [client, errorCopy, orgId],
   );
 
-  // Stable reference so memoized FactCards do not re-render per fetch.
   const selectFact = useCallback(
     (factId: string): void => {
       void openFact(factId);
@@ -222,10 +205,6 @@ export function FactCorpusView({
 
   const loadMore = async (): Promise<void> => {
     if (nextCursor === null) return;
-    // Claim a fresh sequence number (not just read the current one): a filter
-    // change claims a newer number for its fetch, so this page request is
-    // superseded in BOTH directions — it can neither append onto fresher
-    // filter results nor be clobbered silently.
     const sequence = requestSequence.current + 1;
     requestSequence.current = sequence;
     setLoading(true);
@@ -259,8 +238,6 @@ export function FactCorpusView({
     }
   };
 
-  // Retry clears the error and runs the failed read again; a list read
-  // clears it itself and shows the list placeholder while it runs.
   const retry = (failed: FailedRead): void => {
     if (failed.kind === 'list') {
       setSubmissionVersion((current) => current + 1);
@@ -279,8 +256,6 @@ export function FactCorpusView({
     if (isLivenessFilter(value)) setLiveness(value);
   };
 
-  // An organization with no memory yet has nothing to search or filter, so
-  // the view explains where facts come from instead of offering controls.
   const emptyLiveCorpus =
     !loading &&
     error === null &&
@@ -303,15 +278,12 @@ export function FactCorpusView({
           setSupersededCheck({ orgId, found: payload.facts.length > 0 });
       })
       .catch((): void => {
-        // Unknown counts as found: the filters stay, so nothing is hidden.
         if (!cancelled) setSupersededCheck({ orgId, found: true });
       });
     return (): void => {
       cancelled = true;
     };
   }, [client, emptyLiveCorpus, orgId, supersededFound]);
-  // Until the check settles the view may become the empty state or the
-  // controls, so it holds the controls' shape above the cards.
   if (emptyLiveCorpus && supersededFound === null) {
     return (
       <DelayedLoadingPlaceholder>

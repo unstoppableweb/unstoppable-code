@@ -68,7 +68,6 @@ function isStoredPending(value: unknown): value is StoredPending {
   );
 }
 
-/** Entries of a file's map that pass `valid`; others are dropped. */
 function readEntries<T>(
   value: unknown,
   valid: (entry: unknown) => entry is T,
@@ -110,12 +109,56 @@ function record<T>(
   return Object.fromEntries(map);
 }
 
-/** One queue covers recovery, revision checks and atomic replacement. */
+const PINS_FILE = 'account-proxy-chat-pins.json';
+
+async function readPinFile(file: string): Promise<string | null> {
+  try {
+    const stat = await lstat(file);
+    if (!stat.isFile() || stat.size > LIMIT)
+      throw canopyCapabilityUnavailableError();
+    return await readFile(file, 'utf8');
+  } catch (error) {
+    if (isRecord(error) && error.code === 'ENOENT') return null;
+    throw error;
+  }
+}
+
+function parseState(raw: string): AccountProxyPinState | null {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return null;
+  }
+  if (!isRecord(parsed) || parsed.version !== 1 || !isRecord(parsed.pins))
+    return null;
+  return AccountProxyPinStateSchema.parse({
+    pins: entries(parsed.pins, isStoredPin),
+    direct: entries(parsed.direct, isStoredNativeSignIn),
+    pending: entries(parsed.pending, isStoredPending),
+  });
+}
+
+export async function readChatUsesOwnClaudeLogin(
+  root: string,
+  chat: ChatIds,
+): Promise<boolean> {
+  const raw = await readPinFile(join(root, PINS_FILE));
+  if (raw === null) return false;
+  const state = parseState(raw);
+  if (!state) throw canopyCapabilityUnavailableError();
+  const key = `${chat.projectId}/${chat.worktreeId}/${chat.chatId}`;
+  const waiting = state.pending.find((entry) => entry.key === key)?.value;
+  return waiting?.harness === 'claude'
+    ? waiting.choice.kind === 'direct'
+    : state.direct.some((entry) => entry.key === key);
+}
+
 export function createAccountProxyPinStore(
   root: string,
   platform: string,
 ): AccountProxyPinStore {
-  const file = join(root, 'account-proxy-chat-pins.json');
+  const file = join(root, PINS_FILE);
   let tail = Promise.resolve();
   function serial<T>(run: () => Promise<T>): Promise<T> {
     const next = tail.then(run);
@@ -125,43 +168,15 @@ export function createAccountProxyPinStore(
     );
     return next;
   }
-  async function read(): Promise<string | null> {
-    try {
-      const stat = await lstat(file);
-      if (!stat.isFile() || stat.size > LIMIT)
-        throw canopyCapabilityUnavailableError();
-      return await readFile(file, 'utf8');
-    } catch (error) {
-      if (isRecord(error) && error.code === 'ENOENT') return null;
-      throw error;
-    }
-  }
+  const read = (): Promise<string | null> => readPinFile(file);
   return {
     load: (signal) =>
       serial(async () => {
         const raw = await read();
         if (signal.aborted) throw canopyCancelledError();
         if (raw !== null) {
-          let parsed: unknown;
-          try {
-            parsed = JSON.parse(raw);
-          } catch {
-            parsed = null;
-          }
-          if (
-            isRecord(parsed) &&
-            parsed.version === 1 &&
-            isRecord(parsed.pins)
-          ) {
-            // Preserve the v1 malformed-entry policy. A structurally valid legacy
-            // entry outside the wire bounds fails the read, never silently unpins.
-            const state = AccountProxyPinStateSchema.parse({
-              pins: entries(parsed.pins, isStoredPin),
-              direct: entries(parsed.direct, isStoredNativeSignIn),
-              pending: entries(parsed.pending, isStoredPending),
-            });
-            return { revision: revisionOf(raw), state };
-          }
+          const state = parseState(raw);
+          if (state) return { revision: revisionOf(raw), state };
           assertStorageWriteAllowed(
             'account_proxy_chat_pins',
             'daemon',

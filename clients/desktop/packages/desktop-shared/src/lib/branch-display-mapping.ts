@@ -107,8 +107,6 @@ function postProcess(
 ): string {
   let result = value;
   if (settings.replaceHyphens) {
-    // Replace hyphens/underscores between alphanumeric and letter chars,
-    // preserving tokens like "ticket-123" (letter-hyphen-digit stays)
     result = result.replace(/(?<=[a-zA-Z0-9])[-_](?=[a-zA-Z])/g, ' ');
   }
   if (settings.capitalize) {
@@ -171,7 +169,6 @@ export function mergeMappingsWithBuiltins(
     const builtin = builtinMap.get(m.id);
     if (!builtin) return m;
     seenBuiltinIds.add(m.id);
-    // User-added examples are those beyond the old readonly count
     const userExamples = m.examples.slice(m.readonlyExampleCount);
     return {
       ...builtin,

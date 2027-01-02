@@ -12,12 +12,6 @@ interface SourceMeta {
   badgeClass: string;
 }
 
-/**
- * Display metadata for each pipeline source. Used by the source badge column
- * and the source filter dropdown so labels stay in sync. The badge tones come
- * from the shared `pipelineSourceBadgeClassName` map so the trigger modal,
- * hook editor and the web plan-pipeline dialog paint the same origin alike.
- */
 export const PIPELINE_SOURCE_META: Record<PipelineSource, SourceMeta> = {
   curated: {
     label: PIPELINE_SOURCE_LABELS.curated,
@@ -41,8 +35,5 @@ export const PIPELINE_SOURCE_META: Record<PipelineSource, SourceMeta> = {
   },
 };
 
-/**
- * Source order used to render the source filter dropdown.
- */
 export const PIPELINE_SOURCES: readonly PipelineSource[] =
   PIPELINE_FILTER_SOURCES;

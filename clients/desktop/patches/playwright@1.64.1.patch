@@ -1,0 +1,15 @@
+diff --git a/lib/runner/index.js b/lib/runner/index.js
+index 35b52d207c30d3888143315273c35a9bef0d1237..9dec513e2c06ef144d2df8445ee449cc3d07baf2 100644
+--- a/lib/runner/index.js
++++ b/lib/runner/index.js
+@@ -1864,8 +1864,8 @@ function addLocationAndSnippetToError(config2, error, file) {
+     return;
+   try {
+     const tokens = [];
+-    const source = import_fs.default.readFileSync(location.file, "utf8");
+-    const codeFrame = babel.codeFrameColumns(source, { start: location }, { highlightCode: true });
++    // Canopy patch: an app's logged stack can point at its 64 MB bundle, and highlighting that takes about 2 GB of heap.
++    const codeFrame = import_fs.default.statSync(location.file).size > 5 * 1024 * 1024 ? "" : babel.codeFrameColumns(import_fs.default.readFileSync(location.file, "utf8"), { start: location }, { highlightCode: true });
+     if (!file || import_fs.default.realpathSync(file) !== location.file) {
+       tokens.push(internalScreen.colors.gray(`   at `) + `${relativeFilePath(internalScreen, config2, location.file)}:${location.line}`);
+       tokens.push("");

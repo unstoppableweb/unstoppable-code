@@ -1,35 +1,12 @@
-/**
- * Named highlights over the CSS Custom Highlight API (Chromium 105+), for
- * decorating `Range` objects without mutating the DOM. Highlight appearance is
- * defined in globals.css via `::highlight(<name>)`.
- *
- * Decorating arbitrary ranges this way (rather than wrapping text in elements)
- * keeps the underlying markup intact, so it survives React re-renders.
- *
- * A highlight registry (`CSS.highlights`) is global to one window, but several
- * views can paint the same highlight name in it at once (two plan panels, or a
- * panel beside the plan takeover), and a popped-out panel lives in another
- * window's document. Each view therefore registers through its own
- * {@link HighlightContributor}: ranges are kept per contributor, the window's
- * named highlight is the union of every live contributor's ranges, and one
- * view clearing or unmounting never erases another view's ranges.
- */
-
-/** One view's handle on the named highlights of its owning window. */
 export interface HighlightContributor {
-  /** Document whose window registry this contributor paints into. */
   readonly ownerDocument: Document;
-  /** Replace this contributor's ranges for `name` (empty clears them). */
   set: (name: string, ranges: readonly Range[]) => void;
-  /** Remove this contributor's ranges for `name`. */
   clear: (name: string) => void;
-  /** Remove every range this contributor registered, in every name. */
   dispose: () => void;
 }
 
 type HighlightWindow = NonNullable<Document['defaultView']>;
 
-/** Ranges per contributor, per highlight name, for one window. */
 type WindowHighlightRanges = Map<string, Map<number, readonly Range[]>>;
 
 const rangesByWindow = new WeakMap<HighlightWindow, WindowHighlightRanges>();
@@ -53,7 +30,6 @@ function windowRanges(view: HighlightWindow): WindowHighlightRanges {
   return created;
 }
 
-/** Write the union of every contributor's ranges for `name` into `view`. */
 function paint(view: HighlightWindow, name: string): void {
   if (!highlightsSupported(view)) {
     return;
@@ -71,11 +47,6 @@ function paint(view: HighlightWindow, name: string): void {
   view.CSS.highlights.set(name, new view.Highlight(...union));
 }
 
-/**
- * Create a contributor that paints named highlights into `ownerDocument`'s
- * window. Every method is a no-op when that window lacks the Custom Highlight
- * API or the document has no window.
- */
 export function createHighlightContributor(
   ownerDocument: Document,
 ): HighlightContributor {

@@ -5,7 +5,6 @@ interface SingleSignOnIconProps {
   size?: number;
 }
 
-/** Brand-neutral key glyph; its labeled parent supplies the accessible name. */
 export function SingleSignOnIcon({
   size = 18,
 }: SingleSignOnIconProps): JSX.Element {

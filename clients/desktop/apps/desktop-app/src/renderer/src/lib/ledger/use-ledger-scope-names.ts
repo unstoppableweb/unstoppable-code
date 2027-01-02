@@ -1,7 +1,12 @@
 import { useCallback, useMemo } from 'react';
 import { useShallow } from 'zustand/react/shallow';
 import type { LedgerScopeNames } from '@canopy/ui-app/ledger';
-import type { LedgerViewScope } from '@canopy/protocol/ledger-view';
+import { isBotProjectId } from '@canopy/protocol/chat-targets';
+import {
+  isLedgerTaskViewScope,
+  type LedgerViewScope,
+} from '@canopy/protocol/ledger-view';
+import { useBotIdentityDirectory } from '@canopy/ui-shared/components';
 import {
   describeLedgerScope,
   type LedgerFeedScopeSources,
@@ -13,12 +18,10 @@ import { useWorkspaceContextStore } from '@/stores/workspaceContextStore';
 
 export interface LedgerScopeNaming {
   readonly sources: LedgerFeedScopeSources;
-  /** "Project · Task", or null when this device doesn't list the scope. */
   readonly describeScope: (scope: LedgerViewScope) => string | null;
   readonly scopeNames: (scope: LedgerViewScope) => LedgerScopeNames | null;
 }
 
-/** This device's project and task names for Feed scopes, page and panel. */
 export function useLedgerScopeNames(): LedgerScopeNaming {
   const projects = useProjectsStore((state) => state.projects);
   const organizations = useWorkspaceContextStore(
@@ -32,8 +35,8 @@ export function useLedgerScopeNames(): LedgerScopeNaming {
         sidebarEntriesByProject: state.sidebarEntriesByProject,
       })),
     );
-  // Names archived worktrees from summaries already loaded; never loads them.
   const archivedWorktrees = useArchivedWorktreeNameSources();
+  const botDirectory = useBotIdentityDirectory();
   const sources = useMemo(
     (): LedgerFeedScopeSources => ({
       projects,
@@ -43,6 +46,7 @@ export function useLedgerScopeNames(): LedgerScopeNaming {
       },
       organizations,
       archivedWorktrees,
+      botName: (botId) => botDirectory?.get(botId)?.name,
     }),
     [
       projects,
@@ -51,6 +55,7 @@ export function useLedgerScopeNames(): LedgerScopeNaming {
       workEntries,
       organizations,
       archivedWorktrees,
+      botDirectory,
     ],
   );
   const describeScope = useCallback(
@@ -62,7 +67,10 @@ export function useLedgerScopeNames(): LedgerScopeNaming {
     (scope: LedgerViewScope): LedgerScopeNames | null => {
       const name = describeLedgerScope(scope, sources);
       if (name === null) return null;
-      const separator = name.lastIndexOf(' · ');
+      const separator =
+        isLedgerTaskViewScope(scope) && isBotProjectId(scope.projectId)
+          ? -1
+          : name.lastIndexOf(' · ');
       return separator === -1
         ? { projectName: name, taskName: null }
         : {

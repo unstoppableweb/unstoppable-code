@@ -1,20 +1,8 @@
-/**
- * Locate a substring within the rendered text of a container and return a DOM
- * `Range` covering it — even when the match spans multiple text nodes (common
- * for rendered markdown with inline formatting). Whitespace must match the
- * concatenated text-node content, so this resolves single-block selections
- * reliably and degrades gracefully for cross-block ones (returns null).
- *
- * Works in the container's own document, so a panel popped out into another
- * window (a separate JS realm) resolves ranges in that window's document.
- */
-
 interface TextLocation {
   node: Text;
   offset: number;
 }
 
-/** Realm-safe text-node check (`instanceof Text` fails across windows). */
 function isTextNode(node: Node): node is Text {
   return node.nodeType === Node.TEXT_NODE;
 }
@@ -77,7 +65,6 @@ export function findTextRange(
   return range;
 }
 
-/** True when both range endpoints are still attached inside `container`. */
 export function isRangeInContainer(
   range: Range,
   container: HTMLElement,
@@ -89,7 +76,6 @@ export function isRangeInContainer(
   );
 }
 
-/** True when the viewport point falls within any client rect of the range. */
 export function rangeContainsPoint(
   range: Range,
   x: number,

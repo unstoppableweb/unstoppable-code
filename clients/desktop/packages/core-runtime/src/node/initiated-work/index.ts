@@ -44,6 +44,11 @@ export {
   type LiveHookRun,
 } from './hook-firing';
 export {
+  pullRequestHookCause,
+  readHookRunCause,
+  recordHookRunCause,
+} from './hook-run-cause';
+export {
   HookChatClaims,
   HOOK_CHAT_CLAIM_DOMAIN,
   type HookChatClaim,

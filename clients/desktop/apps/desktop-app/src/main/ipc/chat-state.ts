@@ -1,3 +1,4 @@
+import { windowCommandPress } from '../lib/window-press';
 import { logMainProcessError } from '../lib/main-process-logging';
 import { guardWorkflowChatStatePort } from '../pipeline-editor/workflow-scope-access';
 import { classifyError } from '@canopy/protocol/app-errors/classification';
@@ -21,11 +22,10 @@ import { rendererContentsOf } from '../lib/renderer-surface';
 import { isFileDiffContext } from '@canopy/desktop-shared/types/code-review';
 import type { ChatTranscriptSearchResult } from '@canopy/desktop-shared/types';
 import { assertUntrustedChatInput } from '../agent-messaging/untrusted-input';
-import type { BrowserWindow } from 'electron';
+import type { BrowserWindow, IpcMainInvokeEvent } from 'electron';
 import { CanopyOperationError } from '@canopy/core-runtime/runtime/errors';
 import { isSafeFilesystemRelativePath } from '@canopy/core-runtime/node';
 import type { CanopyCallerDescriptor } from '@canopy/protocol/canopy-core';
-import type { DesktopIpcCallerResolver } from './file-tree';
 import type { ChatScopeKey } from '../services/chat-state-contracts';
 import { isChatScopeDeletingError } from '../services/chat-scope-lifecycle';
 import { isDeepStrictEqual } from 'node:util';
@@ -92,27 +92,92 @@ import {
   createChatCommandDispatchOptions,
   dispatchChatCommandForLegacyIpc,
   type ChatCommandPrepared,
-  dispatchTrustedChatCommand,
 } from '../canopy-runtime/core-chat-command-adapter';
 import {
+  createChatForPairedDevice,
+  dispatchOneWindowChatCommand,
+  dispatchPairedFileTab,
+} from '../canopy-runtime/paired-create-dispatch';
+import {
+  pairedFileMentions,
+  type PairedFileMentions,
+} from '../canopy-runtime/paired-file-mentions';
+import {
+  answerUnresolvedMentions,
+  REMOTE_SEND_GRANT_REASON,
+  wasRemoteMessageSent,
+} from '../canopy-runtime/remote-chat-command-send';
+import {
+  dispatchPairedMark,
+  PAIRED_MARK_COMMANDS,
+  pairedMarkCommand,
+} from '../canopy-runtime/paired-mark-dispatch';
+import {
+  closeChatForRemoteDevice,
+  REMOTE_CLOSE_COMMANDS,
+  remoteCloseCommand,
+} from '../canopy-runtime/remote-chat-close';
+import {
+  isRemoteBridgeSender,
   remoteBridgeCommitGuard,
+  remoteBridgeControllerKind,
   remoteBridgeHasLegacyEffort,
   remoteBridgeHoldOwner,
   remoteBridgeIsOneWindow,
   resolveRemoteBridgeSender,
 } from '../remote-control/host/bridge-window';
+import { withPushedSettings } from '../canopy-runtime/daemon-chat-window-plugins';
 import { remoteBridgeSenderLabel } from '../remote-control/host/remote-sender-label';
-import { pairedDelegationReadAllowed } from './managed-delegation';
+import {
+  pairedDelegateReadAllowed,
+  pairedDelegationReadAllowed,
+} from './managed-delegation';
 import {
   isOneWindowCreateTargetActive,
   isOneWindowCreateTargetRegistered,
   ONE_WINDOW_CREATE_TARGET_UNAVAILABLE_REASON,
   prepareOneWindowCreateTab,
 } from '../remote-control/host/remote-chat-create';
+import { withPageTurnRecords } from '../canopy-runtime/daemon-chat-turn-records-route';
 import type { DesktopCanopyDispatcher } from '../canopy-runtime/desktop-runtime';
 import { isPersistedChatTab } from '../lib/chat-tabs-reader';
 import { chatClosedForPairedWindow } from '../remote-control/host/paired-window-chat';
-import { validateId, validateMessageAnchorId } from '../lib/validation';
+import {
+  pairedChatRequest,
+  pairedComputerHoldsGrant,
+  pairedTaskOpen,
+  pairedComputerMayClose,
+  pairedDeviceMayChangeChats,
+  pairedDeviceMayMarkChats,
+  PAIRED_CHAT_READER,
+  PairedChatRefusedError,
+  readChatForPairedComputer,
+  type PairedChatRequest,
+  type RemoteChatRead,
+} from '../remote-control/host/paired-chat-access';
+import { storedMessageId } from '../remote-control/host/paired-message-ids';
+import { webChatEvents } from '../remote-control/host/web-chat-events';
+import {
+  cutPairedChatEvent,
+  cutPairedChatState,
+  cutPairedDelegateChildRead,
+  cutPairedSearchResult,
+  cutPairedToolOutput,
+  cutPairedTranscriptPage,
+  cutPairedVisual,
+  readTabsPastLostChanges,
+} from '../remote-control/host/paired-chat-fields';
+import {
+  chatIdsOf,
+  PairedUpdateQueue,
+  readPairedSendTimes,
+  withPairedSendTimes,
+} from '../remote-control/host/paired-send-times';
+import {
+  validateId,
+  validateMessageAnchorId,
+  validateOptionalRepoId,
+} from '../lib/validation';
 import {
   readReferenceRoots,
   resolveRootRelativeReference,
@@ -124,15 +189,13 @@ import {
 } from '../services/chat-dispatch-authorization';
 import { retiredChatScopeReason } from '../lib/retired-chat-scope-guard';
 import { LOCAL_DESKTOP_AUTHORITY_ID } from '../canopy-runtime/desktop-runtime-identity';
+import { transcriptPageWithFileNames } from '../canopy-runtime/daemon-chat-stored-attachments';
 import {
   addRendererDeliveryBarrier,
   sendToWebContents,
   setRendererDeliveryFilter,
 } from '../lib/web-contents-send';
-import {
-  ChatEventInterestFilter,
-  runsEnteringInterest,
-} from './chat-event-interest';
+import { ChatEventInterestFilter } from './chat-event-interest';
 import { shouldDropObservabilityEvent } from './observability-event-interest';
 import { filterChatStateBodies } from './chat-state-body-filter';
 import { MAX_DECLARED_CHAT_STATE_SCOPES } from '@canopy/desktop-shared/lib/chat-state-cadence';
@@ -145,18 +208,16 @@ import {
   ChatStateDelivery,
   ChatStateSubscriptions,
 } from './chat-state-delivery';
+import { chatRouteEventsFor } from '../account-proxy/chat-route-marks';
 import { installChatInterestE2eHook } from './chat-interest-e2e';
 import {
   installChatInterestLookup,
-  notifyRunsEnteringInterest,
+  notifyShownChatsChanged,
 } from './chat-interest-registry';
 
 const MAX_ID_LENGTH = 256;
 const MAX_OPAQUE_INSTRUCTION_ID_LENGTH = 4_096;
 const MAX_COMMAND_BYTES = 1024 * 1024;
-// Branching carries a complete persisted transcript in seedTab. Keep that
-// trusted command bounded without applying the much smaller ordinary-command
-// envelope to routine long-running chats.
 const MAX_SEEDED_CHAT_COMMAND_BYTES = 32 * 1024 * 1024;
 const MAX_TEXT_LENGTH = 512 * 1024;
 const MAX_ARRAY_ENTRIES = 1_000;
@@ -183,7 +244,6 @@ export function getStoredChatQuestionScope(
   return installedPendingQuestionScopeLookup?.(requestId);
 }
 
-/** Installs the port guarded per workflow assistant scope (phase 01f1). */
 export function setChatStateCommandPort(
   port: DesktopChatStatePort | null,
 ): void {
@@ -215,6 +275,8 @@ class InvalidChatStateRequestError extends Error implements ChatStateLoadError {
   public readonly retryable = false;
 }
 
+class MentionGoneError extends InvalidChatStateRequestError {}
+
 function failInvalidRequest(message: string): never {
   throw new InvalidChatStateRequestError(message);
 }
@@ -230,7 +292,11 @@ function assertExactKeys(
   }
 }
 
-function readId(value: unknown, label: string): string {
+function readId(
+  value: unknown,
+  label: string,
+  validate: (value: string, label: string) => void = validateId,
+): string {
   if (
     typeof value !== 'string' ||
     value.length === 0 ||
@@ -241,7 +307,7 @@ function readId(value: unknown, label: string): string {
     );
   }
   try {
-    validateId(value, label);
+    validate(value, label);
   } catch {
     failInvalidRequest(`invalid ${label}: unsafe id.`);
   }
@@ -285,7 +351,6 @@ function readOptionalBoolean(value: unknown, label: string): void {
   }
 }
 
-/** Every command model-config shape: thinking plus the Codex fields. */
 const MODEL_CONFIG_KEYS: ReadonlySet<string> = new Set([
   'thinkingLevel',
   'speed',
@@ -293,11 +358,6 @@ const MODEL_CONFIG_KEYS: ReadonlySet<string> = new Set([
   'contextWindow',
 ]);
 
-/**
- * `speed` must be a supported Codex speed, and a legacy `fastMode` sent
- * beside it must equal its derived projection (`speed === 'fast'`). A
- * boolean-only legacy command stays valid; applying it replaces the speed.
- */
 function validateCodexSpeedFields(
   modelConfig: JsonRecord,
   label: string,
@@ -495,15 +555,14 @@ function validatePluginSelectionTombstones(
   }
 }
 
-/** What a browser's root-relative mentions resolve with (CAN-8398 R-a). */
 interface RootRelativeMentionContext {
   dispatcher: DesktopCanopyDispatcher;
   caller: CanopyCallerDescriptor;
   port: ChatStateCommandPort;
   canCommit: ChatPairingCheck | undefined;
+  mentions?: PairedFileMentions | undefined;
 }
 
-/** A `chat.send_message` that mentions a file by its root and a path in it. */
 interface RootRelativeMentionSend {
   projectId: string;
   worktreeId: string;
@@ -512,7 +571,6 @@ interface RootRelativeMentionSend {
   userMessageId: string;
 }
 
-/** A reference's `file` {`fileRootId`, `relativePath`}, never with a path. */
 function readRootRelativeMention(
   reference: JsonRecord,
   label: string,
@@ -536,12 +594,15 @@ function readRootRelativeMention(
   };
 }
 
-/**
- * The send behind a request that mentions a file by its root and a path
- * inside it, or null when it names none. The whole request is validated
- * first, each such mention standing in for a path, so a malformed one is
- * refused before its receipt or any root is read.
- */
+function namesCommand(value: unknown, types: ReadonlySet<string>): boolean {
+  return (
+    isRecord(value) &&
+    isRecord(value.command) &&
+    typeof value.command.type === 'string' &&
+    types.has(value.command.type)
+  );
+}
+
 function rootRelativeMentionSend(
   value: unknown,
 ): RootRelativeMentionSend | null {
@@ -555,7 +616,6 @@ function rootRelativeMentionSend(
     )
   )
     return null;
-  // The request is measured as sent, not as the shorter one below.
   let bytes: number;
   try {
     bytes = Buffer.byteLength(JSON.stringify(value), 'utf8');
@@ -590,13 +650,6 @@ function rootRelativeMentionSend(
   };
 }
 
-/**
- * An exact retry of an applied mention send, answered from its receipt
- * before any root is read: a root can leave the catalog after the send, as
- * the attachments root does once empty. The receipt keeps no payload, so
- * the same ids with other text are answered the same way, as the service
- * answers any retry once the command-key binding is gone.
- */
 async function replayedMentionSend(
   send: RootRelativeMentionSend,
   port: ChatStateCommandPort,
@@ -622,12 +675,6 @@ async function replayedMentionSend(
   };
 }
 
-/**
- * chat:command's caps and file reference check on a mention send, for
- * another device's chat:send-message, before its roots or receipt are read
- * (CAN-8398): everything a send names that doesn't depend on what its roots
- * hold, a path unsafe on its own included.
- */
 export function validateMentionSend(
   request: unknown,
   fileReferences: readonly unknown[],
@@ -642,12 +689,10 @@ export function validateMentionSend(
   }
   if (bytes > MAX_COMMAND_BYTES)
     failInvalidRequest('Chat send request exceeds the payload-size limit.');
-  // Each mention by file, its path standing in, as chat:command checks it.
   for (const [index, reference] of fileReferences.entries()) {
     if (!isRecord(reference) || reference.file === undefined) continue;
     const label = `fileReferences[${String(index)}]`;
     const { rest, relativePath } = readRootRelativeMention(reference, label);
-    // Resolution refuses the same paths; refused here, a retry can't replay.
     if (!isSafeFilesystemRelativePath(relativePath))
       failInvalidRequest(`${label}.file is not in this worktree.`);
     validateFileReferenceMetadata(
@@ -657,17 +702,6 @@ export function validateMentionSend(
   }
 }
 
-/**
- * A browser's root-relative mentions in `fileReferences`, resolved against
- * `roots` into the references {@link validateAttachmentMetadata} checks
- * (CAN-8398). A malformed one, or one naming an unsafe path, refuses the
- * whole send. One that can't be resolved (an unknown root, a missing file, a
- * real path outside its root) is dropped alone, so the rest are sent; its
- * `@` text stays in `text`, so a send whose drop would move where the prompt
- * places another mention is refused. A reference naming a path is passed on
- * unchecked, as before. Each caller checks the metadata first, as chat:command
- * does ({@link validateMentionSend} for chat:send-message).
- */
 export async function resolveRootRelativeFileReferences(
   fileReferences: readonly unknown[],
   roots: ReferenceRoots,
@@ -675,7 +709,6 @@ export async function resolveRootRelativeFileReferences(
   text: unknown,
 ): Promise<unknown[]> {
   const resolved: unknown[] = [];
-  // Each reference as the prompt formatter sees it, and whether it is sent.
   const placed: Array<PluginMentionReference & { sent: boolean }> = [];
   const place = (reference: Record<string, unknown>, sent: boolean): void => {
     if (typeof reference.displayPath !== 'string') return;
@@ -702,7 +735,6 @@ export async function resolveRootRelativeFileReferences(
       fileRootId,
       relativePath,
     );
-    // The reason stays on this computer, so the reply names no path.
     if (resolvedPath === 'unsafe')
       failInvalidRequest(`${label}.file is not in this worktree.`);
     if (resolvedPath === null) {
@@ -713,10 +745,6 @@ export async function resolveRootRelativeFileReferences(
     place(sent, true);
     resolved.push(sent);
   }
-  // shortcut: the prompt places each mention at the first match of its display
-  // path after the previous one (a FileReference has no textStart), so a send
-  // is refused when dropping a mention would move a sent one; place mentions
-  // at textStart if FileReference gains it.
   if (placed.some((reference) => !reference.sent)) {
     const prompt = typeof text === 'string' ? text : '';
     const { fileReferences: rewritten } = partitionPluginMentions(placed);
@@ -730,20 +758,13 @@ export async function resolveRootRelativeFileReferences(
       kept.map((reference) => reference.displayPath),
     );
     if (before.some((offset, index) => offset !== after[index]))
-      failInvalidRequest(
+      throw new MentionGoneError(
         `${labelPrefix} names a file it can't find, and dropping it would move another mention in the message.`,
       );
   }
   return resolved;
 }
 
-/**
- * A browser mentions a file by its root and a path inside it, never this
- * computer's path (CAN-8398 R-a, R-a2): each such reference in a
- * `chat.send_message` is resolved against the command's own worktree roots.
- * It runs inside the worktree's command admission, so a later command waits
- * its turn.
- */
 async function resolveRootRelativeMentions(
   value: unknown,
   send: RootRelativeMentionSend,
@@ -769,12 +790,6 @@ async function resolveRootRelativeMentions(
   return { ...value, command: { ...value.command, fileReferences } };
 }
 
-/**
- * A mention send's preparation inside the worktree's command admission: a
- * retired scope refuses it as it refuses a plain send, before anything is
- * opened; it is refused once its pairing is gone; then an exact retry is
- * answered from its receipt, and only then are its mentions resolved.
- */
 async function prepareRootRelativeMentionSend(
   value: unknown,
   send: RootRelativeMentionSend,
@@ -792,8 +807,45 @@ async function prepareRootRelativeMentionSend(
     };
   assertChatPairingAuthorized(context.canCommit);
   const replayed = await replayedMentionSend(send, context.port);
-  if (replayed) return { result: replayed };
-  return { request: await resolveRootRelativeMentions(value, send, context) };
+  if (replayed || (context.mentions && (await wasRemoteMessageSent(send))))
+    return {
+      result: replayed ?? {
+        commandId: send.commandId,
+        revision: 0,
+        outcome: 'already_applied',
+        entityId: send.chatId,
+        messageId: send.userMessageId,
+      },
+    };
+  try {
+    const refused = (await context.mentions?.refusal()) ?? null;
+    if (refused !== null)
+      return {
+        result: {
+          commandId: send.commandId,
+          revision: 0,
+          outcome: 'rejected',
+          reason: refused,
+        },
+      };
+    return { request: await resolveRootRelativeMentions(value, send, context) };
+  } catch (error) {
+    const gone = error instanceof MentionGoneError;
+    const { mentions, canCommit } = context;
+    if (
+      !mentions ||
+      !canCommit ||
+      (error instanceof InvalidChatStateRequestError && !gone)
+    )
+      throw error;
+    const maySend = (): boolean => canCommit() && mentions.denied() === null;
+    const answer = await answerUnresolvedMentions(send, maySend, {
+      error,
+      gone,
+    });
+    if (!answer) throw error;
+    return { result: answer };
+  }
 }
 
 function validateFileReferenceMetadata(
@@ -923,6 +975,7 @@ const COMMAND_KEYS: Record<ChatCommand['type'], ReadonlySet<string>> = {
   'chat.create_tab': new Set([
     'type',
     'tabId',
+    'activate',
     'title',
     'providerType',
     'model',
@@ -968,14 +1021,11 @@ const COMMAND_KEYS: Record<ChatCommand['type'], ReadonlySet<string>> = {
     'type',
     'tabId',
     'patch',
+    'startsUntrackedPlan',
     'expectedPendingPlanExitRequestId',
-    // The revision a plan approval reviewed (CAN-9448). It can only refuse;
-    // remote shapes don't carry it.
     'expectedTrackedPlanRevision',
-    // The plugin-selections compare-and-set (CAN-7221). Any caller may send
-    // it: it can only refuse, since the service answers conflict on a
-    // mismatch (CAN-7431).
     'expectedPluginSelections',
+    'basedOnChatPlugins',
   ]),
   'chat.set_model': new Set([
     'executionHarness',
@@ -1104,6 +1154,7 @@ const COMMAND_KEYS: Record<ChatCommand['type'], ReadonlySet<string>> = {
     'syncWarning',
     'cloneMode',
     'destinationTab',
+    'activate',
   ]),
   'chat.reset_to_point': new Set([
     'type',
@@ -1478,7 +1529,6 @@ const TURN_OVERRIDE_KEYS: ReadonlySet<string> = new Set([
   'pluginSelections',
 ]);
 
-// Keyed by the union, so adding a provider fails to compile until it is listed.
 const PROVIDER_TYPE_KEYS: Record<AgentProviderType, true> = {
   claude: true,
   codex: true,
@@ -1492,7 +1542,6 @@ const PROVIDER_TYPES: ReadonlySet<unknown> = new Set(
   Object.keys(PROVIDER_TYPE_KEYS),
 );
 
-/** The main-only per-turn override's exact shape; main resolved its values. */
 function validateTurnOverride(value: unknown): void {
   if (!isRecord(value) || value.version !== 1)
     failInvalidRequest('command.turnOverride is malformed.');
@@ -1549,6 +1598,7 @@ function validateTurnOverride(value: unknown): void {
 const AUTOMATION_DISPATCH_KEYS: ReadonlySet<string> = new Set([
   'version',
   'automationName',
+  'scheduleId',
   'executionContext',
   'presentation',
   'packageOverlay',
@@ -1556,7 +1606,14 @@ const AUTOMATION_DISPATCH_KEYS: ReadonlySet<string> = new Set([
   'artifactRepublishAutomationId',
 ]);
 
-/** The main-only automation send block's exact shape (CAN-4549). */
+const readDispatchScheduleId = (dispatch: unknown): string | undefined =>
+  isRecord(dispatch) && dispatch.scheduleId !== undefined
+    ? readBoundedString(
+        dispatch.scheduleId,
+        'command.automationDispatch.scheduleId',
+      )
+    : undefined;
+
 function validateAutomationDispatch(
   value: unknown,
   automationId: string,
@@ -1601,8 +1658,16 @@ function validateAutomationDispatch(
     failInvalidRequest(
       'command.automationDispatch.sharedConnectionWrites is malformed.',
     );
-  // CAN-8019: the automation whose republish grant the turn holds. Only the
-  // automation the send is attributed to can hold one through it.
+  if (
+    value.scheduleId !== undefined &&
+    readBoundedString(
+      value.scheduleId,
+      'command.automationDispatch.scheduleId',
+    ) !== automationId
+  )
+    failInvalidRequest(
+      'command.automationDispatch.scheduleId must be the sending automation.',
+    );
   if (
     value.artifactRepublishAutomationId !== undefined &&
     readBoundedString(
@@ -1624,7 +1689,6 @@ function validateCommand(
     failInvalidRequest('command.type is unsupported.');
   }
   const commandType = type;
-  // Only main may order a durable approval-mode change against live runtimes.
   if (commandType === 'chat.set_approval_mode' && !allowMainOnlyFields) {
     failInvalidRequest('command.type chat.set_approval_mode is main-only.');
   }
@@ -1641,13 +1705,7 @@ function validateCommand(
           'automationDispatch',
           'quickTurn',
         ])
-      : commandType === 'chat.set_model' && allowMainOnlyFields
-        ? new Set([
-            ...Array.from(COMMAND_KEYS[commandType]),
-            'preserveModelSelectionMode',
-            'autoRoutedMessageId',
-          ])
-        : COMMAND_KEYS[commandType],
+      : COMMAND_KEYS[commandType],
     'command',
   );
 
@@ -1695,7 +1753,13 @@ function validateCommand(
     'selectedRepoId',
   ]) {
     if (command[optionalId] !== undefined) {
-      readId(command[optionalId], `command.${optionalId}`);
+      readId(
+        command[optionalId],
+        `command.${optionalId}`,
+        optionalId === 'selectedRepoId' && commandType === 'chat.send_message'
+          ? validateOptionalRepoId
+          : validateId,
+      );
     }
   }
   for (const anchorId of ['atMessageId', 'blockId']) {
@@ -1706,7 +1770,6 @@ function validateCommand(
   if (commandType === 'chat.reorder_tabs') {
     readIdArray(command.tabIds, 'command.tabIds');
   }
-  // A null anchor moves the entry to the tail; absence is not a tail move.
   if (
     commandType === 'chat.move_queued_message' &&
     command.beforeQueuedMessageId !== null
@@ -1755,7 +1818,6 @@ function validateCommand(
       failInvalidRequest('Unknown input delivery action.');
     if (command.text !== undefined && typeof command.text !== 'string')
       failInvalidRequest('command.text must be text.');
-    // Invalid input, not a stale refusal; the value never reaches a message.
     if (
       command.editToken !== undefined &&
       !isDeliveryEditToken(command.editToken)
@@ -1870,6 +1932,7 @@ function validateCommand(
     }
     readOptionalBoolean(command.planMode, 'command.planMode');
     readOptionalBoolean(command.starter, 'command.starter');
+    readOptionalBoolean(command.activate, 'command.activate');
     if (
       command.proposalMode !== undefined &&
       command.proposalMode !== 'optional' &&
@@ -2000,7 +2063,6 @@ function validateCommand(
       if (command.quickTurn !== undefined && command.quickTurn !== true)
         failInvalidRequest('command.quickTurn must be true when present.');
       if (command.turnOverride !== undefined) {
-        // Only a pipeline send may carry per-turn settings (D2).
         if (
           !hasMetadata ||
           parseChatAgentSentInfo(command.agentSent)?.sender.kind !==
@@ -2014,27 +2076,26 @@ function validateCommand(
         validateTurnOverride(command.turnOverride);
       }
       if (command.automationDispatch !== undefined) {
-        // An automation's own send (CAN-4549), or a step in a run an
-        // automation started (CAN-4551): the sender names the automation.
         const sent = parseChatAgentSentInfo(command.agentSent)?.sender;
         const evidence = parseAgentSenderProvenance(
           command.agentSenderProvenance,
         )?.sender;
-        if (
-          !hasMetadata ||
-          sent?.kind !== 'pipeline' ||
-          sent.automationId === undefined ||
-          evidence?.kind !== 'pipeline' ||
-          evidence.automationId !== sent.automationId ||
-          evidence.executionId !== sent.executionId
-        )
+        const automationId =
+          sent?.kind === 'pipeline'
+            ? sent.automationId
+            : readDispatchScheduleId(command.automationDispatch);
+        const sameSender =
+          sent?.kind === 'pipeline'
+            ? evidence?.kind === 'pipeline' &&
+              evidence.automationId === sent.automationId &&
+              evidence.executionId === sent.executionId
+            : (sent?.kind === 'project' || sent?.kind === 'bot') &&
+              isDeepStrictEqual({ ...evidence }, { ...sent });
+        if (!hasMetadata || automationId === undefined || !sameSender)
           failInvalidRequest(
             'An automation dispatch needs automation send attribution.',
           );
-        validateAutomationDispatch(
-          command.automationDispatch,
-          sent.automationId,
-        );
+        validateAutomationDispatch(command.automationDispatch, automationId);
       }
       if (command.agentSendSetup !== undefined) {
         if (
@@ -2095,9 +2156,6 @@ function validateCommand(
     }
   }
   if (commandType === 'chat.create_file_tab') {
-    // Empty is a deliberate state: an empty file tab created from the add-panel
-    // menu persists with `filePath: ''` until a file is assigned via
-    // chat.patch_tab_settings.
     readBoundedString(command.filePath, 'command.filePath', {
       allowEmpty: true,
     });
@@ -2128,6 +2186,12 @@ function validateCommand(
       allowMainOnlyFields ? MAIN_PATCH_KEYS : PATCH_KEYS,
       'command.patch',
     );
+    if (
+      command.patch.modelSelectionMode !== undefined &&
+      command.patch.modelSelectionMode !== null
+    ) {
+      failInvalidRequest('command.patch.modelSelectionMode is unsupported.');
+    }
     if (
       command.patch.customTitle !== undefined &&
       command.patch.customTitle !== null
@@ -2178,16 +2242,6 @@ function validateCommand(
           'command.patch.newChatStartedWatcherFiredAt must be a string or null.',
         );
       }
-    }
-    // Auto is a selection MODE, not a model: `'auto'` enters it and an
-    // explicit `null` returns the chat to manual. Any other value would
-    // otherwise be written verbatim onto the canonical tab.
-    if (
-      command.patch.modelSelectionMode !== undefined &&
-      command.patch.modelSelectionMode !== null &&
-      command.patch.modelSelectionMode !== 'auto'
-    ) {
-      failInvalidRequest('command.patch.modelSelectionMode is unsupported.');
     }
     if (
       command.patch.providerType !== undefined &&
@@ -2249,6 +2303,25 @@ function validateCommand(
     ) {
       failInvalidRequest('command.expectedPluginSelections is malformed.');
     }
+    const based: unknown = command.basedOnChatPlugins;
+    if (based !== undefined) {
+      if (!isRecord(based))
+        failInvalidRequest('command.basedOnChatPlugins is malformed.');
+      assertExactKeys(
+        based,
+        new Set([
+          'pluginSelections',
+          'disabledGlobalPluginSelections',
+          'deferredToolsAllowed',
+        ]),
+        'command.basedOnChatPlugins',
+      );
+    }
+    if (
+      command.startsUntrackedPlan !== undefined &&
+      command.startsUntrackedPlan !== true
+    )
+      failInvalidRequest('command.startsUntrackedPlan is malformed.');
     const reviewed = command.expectedTrackedPlanRevision;
     if (reviewed !== undefined) {
       if (!isRecord(reviewed))
@@ -2608,15 +2681,6 @@ function validateCommand(
   if (commandType === 'chat.set_model') {
     readBoundedString(command.model, 'command.model');
     if (
-      command.preserveModelSelectionMode !== undefined &&
-      command.preserveModelSelectionMode !== true
-    ) {
-      failInvalidRequest('command.preserveModelSelectionMode must be true.');
-    }
-    if (command.autoRoutedMessageId !== undefined) {
-      readId(command.autoRoutedMessageId, 'command.autoRoutedMessageId');
-    }
-    if (
       command.providerType !== 'claude' &&
       command.providerType !== 'codex' &&
       command.providerType !== 'ollama' &&
@@ -2792,6 +2856,7 @@ function validateCommand(
     readOptionalBoolean(command.keepSession, 'command.keepSession');
   }
   if (commandType === 'chat.fork_tab') {
+    readOptionalBoolean(command.activate, 'command.activate');
     if (
       command.cloneMode !== undefined &&
       command.cloneMode !== 'continuation'
@@ -2875,9 +2940,6 @@ function validateCommand(
       readBoundedString(command.draft.runAt, 'command.draft.runAt');
     }
   }
-  // Every variant-specific field has been checked above; re-run the
-  // discriminator guard as a type predicate so the validated record can be
-  // returned without asserting through `unknown`.
   if (!isValidatedChatCommand(command)) {
     failInvalidRequest('command.type is unsupported.');
   }
@@ -2897,7 +2959,6 @@ export function validateChatGetStateRequest(
   };
 }
 
-/** Validate a window's declaration of the chat scopes it tracks. */
 export function validateChatStateScopesDeclaration(
   value: unknown,
 ): ChatStateScopesDeclaration {
@@ -2987,7 +3048,6 @@ function interestChatKey(ref: ChatInterestChatRef): string {
   return JSON.stringify([ref.projectId, ref.worktreeId, ref.chatId]);
 }
 
-/** Validate and normalize a window's inert interest declaration. */
 export function validateChatInterestDeclaration(
   value: unknown,
 ): ChatInterestDeclaration {
@@ -3440,16 +3500,19 @@ function canSend(window: BrowserWindow): boolean {
   return !window.isDestroyed() && !window.webContents.isDestroyed();
 }
 
-/** The part of a window's `WebContents` the chat state push uses. */
-type ChatStatePushTarget = Pick<
-  BrowserWindow['webContents'],
-  'isDestroyed' | 'send'
->;
+type ChatStatePushTarget = BrowserWindow['webContents'];
 
-/** Which delegate transcript read a `chat:read-delegation-*` channel serves. */
+interface ToolCallIds {
+  readonly messageId: string;
+  readonly toolUseId: string;
+}
+
+type ChatStateSender = Pick<IpcMainInvokeEvent, 'sender' | 'senderFrame'>;
+
+const MAX_CONFIRMED_CHILD_STREAMS = 1_000;
+
 export type ChatDelegationReadKind = 'page' | 'content' | 'blocks';
 
-/** The core read one delegate transcript request becomes. */
 export type ChatDelegationCoreRead =
   | {
       readonly operation: 'core.chat.transcript.page';
@@ -3543,7 +3606,23 @@ function delegationCoreRead(
   }
 }
 
-/** The chat a delegate read names, or null when it names none (CAN-9185). */
+function namesUnknownStream(error: unknown): boolean {
+  return (
+    isRecord(error) &&
+    isRecord(error.payload) &&
+    error.payload.code === 'core.chat.transcript.search.notFound'
+  );
+}
+
+function withStoredMessageId(value: unknown): unknown {
+  if (!isRecord(value) || typeof value.messageId !== 'string') return value;
+  try {
+    return { ...value, messageId: storedMessageId(value.messageId) };
+  } catch {
+    return null;
+  }
+}
+
 function delegationReadChat(value: unknown): {
   projectId: string;
   worktreeId: string;
@@ -3565,13 +3644,6 @@ function delegationReadChat(value: unknown): {
     : null;
 }
 
-/**
- * Serves one `chat:read-delegation-*` request (CAN-7432): a compatibility
- * projection over the core transcript reads, narrowed to delegation targets
- * of the named chat. A request that fails its schema rejects; a read that
- * reaches the dispatcher always completes with a typed reply, and no error
- * message, cause or path crosses the wire.
- */
 export async function serveChatDelegationRead(
   kind: ChatDelegationReadKind,
   value: unknown,
@@ -3585,25 +3657,16 @@ export async function serveChatDelegationRead(
       return { ok: false, reason: transcriptReadFailure(error.payload) };
     try {
       logMainProcessError(`[chat-state] ${request.operation} failed`, error);
-    } catch {
-      // The reply does not depend on diagnostics.
-    }
+    } catch {}
     return { ok: false, reason: 'failed' };
   }
 }
 
-/**
- * A `chat.create_tab` in a Bot project: refused when the host does not admit
- * its scope, else the checks its commit repeats. Null for every other command
- * and project.
- */
 type BotTabCreateAdmission =
   | { readonly kind: 'refused'; readonly result: ChatCommandResult }
   | {
       readonly kind: 'admitted';
-      /** The full scope check again; a refusal reason, or null. */
       readonly verify: () => Promise<string | null>;
-      /** The Bot and account still current, checked as the write publishes. */
       readonly isCurrent: () => boolean;
     };
 
@@ -3662,26 +3725,17 @@ async function botTabCreateAdmission(
   };
 }
 
-/**
- * Register pure transport adapters around a structurally injected service.
- * Returns cleanup for tests/application shutdown; delivery never affects commit.
- */
 export function registerChatStateHandlers(
   unguardedPort: DesktopChatStatePort,
   getWindows: () => Array<BrowserWindow | null>,
   runtime: {
     dispatcher: DesktopCanopyDispatcher;
-    resolveCaller: DesktopIpcCallerResolver;
+    resolveCaller: (event: ChatStateSender) => CanopyCallerDescriptor;
     installScopePinProvider?: (
       provider: (scope: ChatScopeKey) => boolean,
     ) => () => void;
   },
 ): () => void {
-  // CAN-8244 phase 01f1: the port these handlers and the installed port
-  // share is guarded per workflow assistant scope. The `core.chat.*`
-  // adapters guard their own port the same way (desktop-runtime.ts), and
-  // every IPC request naming a workflow scope is checked in
-  // registerIpcHandler.
   const port = guardWorkflowChatStatePort(unguardedPort);
   const rethrowLegacyError = (error: unknown): never => {
     if (error instanceof CanopyOperationError) {
@@ -3691,6 +3745,21 @@ export function registerChatStateHandlers(
       throw new Error(error.payload.message);
     }
     throw error;
+  };
+  const pairedRead = (
+    event: ChatStateSender,
+    read?: RemoteChatRead,
+  ): PairedChatRequest | null =>
+    pairedChatRequest(event.sender, () => runtime.resolveCaller(event), read);
+  const refuseArchiveSource = (request: {
+    readonly archivedContainerId?: string | undefined;
+    readonly standaloneHistory?: boolean | undefined;
+  }): void => {
+    if (
+      request.archivedContainerId !== undefined ||
+      request.standaloneHistory === true
+    )
+      throw new PairedChatRefusedError();
   };
   const searches = new Map<string, AbortController>();
   registerIpcHandler<[unknown], ChatTranscriptSearchResult>(
@@ -3721,23 +3790,32 @@ export function registerChatStateHandlers(
       searches.set(key, controller);
       try {
         try {
-          const { legacyResult } =
-            await runtime.dispatcher.queryChatTranscriptSearchForLegacyIpc(
-              {
-                scope: {
-                  workspaceId: request.projectId,
-                  worktreeId: request.worktreeId,
-                  chatId: request.chatId,
+          const read = async (
+            caller: CanopyCallerDescriptor,
+          ): Promise<ChatTranscriptSearchResult> =>
+            (
+              await runtime.dispatcher.queryChatTranscriptSearchForLegacyIpc(
+                {
+                  scope: {
+                    workspaceId: request.projectId,
+                    worktreeId: request.worktreeId,
+                    chatId: request.chatId,
+                  },
+                  query: request.query,
                 },
-                query: request.query,
-              },
-              {
-                caller: runtime.resolveCaller(event),
-                signal: controller.signal,
-              },
-              request.requestId,
-            );
-          return legacyResult;
+                { caller, signal: controller.signal },
+                request.requestId,
+              )
+            ).legacyResult;
+          const paired = pairedRead(event);
+          return paired
+            ? await readChatForPairedComputer({
+                request: paired,
+                chat: request,
+                read,
+                cut: cutPairedSearchResult,
+              })
+            : await read(runtime.resolveCaller(event));
         } catch (error) {
           return rethrowLegacyError(error);
         }
@@ -3758,28 +3836,55 @@ export function registerChatStateHandlers(
   setChatStateCommandPort(unguardedPort);
   registerIpcHandler<[unknown], TranscriptPage>(
     IPC_CHANNELS.chatGetTranscriptPage,
-    (event, value) => {
+    async (event, value) => {
       const request = validateChatTranscriptPageRequest(value);
-      return runtime.dispatcher
-        .queryChatTranscriptPageForLegacyIpc(
-          {
-            scope: {
-              workspaceId: request.projectId,
-              worktreeId: request.worktreeId,
-              chatId: request.chatId,
+      const read = async (
+        caller: CanopyCallerDescriptor,
+        turnId = request.turnId,
+      ): Promise<TranscriptPage> =>
+        (
+          await runtime.dispatcher.queryChatTranscriptPageForLegacyIpc(
+            {
+              scope: {
+                workspaceId: request.projectId,
+                worktreeId: request.worktreeId,
+                chatId: request.chatId,
+              },
+              archivedContainerId: request.archivedContainerId,
+              standaloneHistory:
+                request.standaloneHistory === true ? true : undefined,
+              before: request.before,
+              view: request.view,
+              turnId,
+              transcriptRevision: request.transcriptRevision,
             },
-            archivedContainerId: request.archivedContainerId,
-            standaloneHistory:
-              request.standaloneHistory === true ? true : undefined,
-            before: request.before,
-            view: request.view,
-            turnId: request.turnId,
-            transcriptRevision: request.transcriptRevision,
+            { caller },
+          )
+        ).legacyResult;
+      try {
+        const paired = pairedRead(event, 'page');
+        if (!paired) {
+          const caller = runtime.resolveCaller(event);
+          return await withPageTurnRecords(await read(caller), request, caller);
+        }
+        refuseArchiveSource(request);
+        return await readChatForPairedComputer({
+          request: paired,
+          chat: request,
+          read: async (caller) => {
+            const page = await read(
+              caller,
+              request.turnId && storedMessageId(request.turnId),
+            );
+            return remoteBridgeControllerKind(event.sender) === 'mobile'
+              ? transcriptPageWithFileNames(request, page)
+              : page;
           },
-          { caller: runtime.resolveCaller(event) },
-        )
-        .then(({ legacyResult }) => legacyResult)
-        .catch(rethrowLegacyError);
+          cut: cutPairedTranscriptPage,
+        });
+      } catch (error) {
+        return rethrowLegacyError(error);
+      }
     },
   );
   registerIpcHandler<[unknown], ChatToolOutputResponse>(
@@ -3791,13 +3896,12 @@ export function registerChatStateHandlers(
         throw new Error('Duplicate tool output request');
       const controller = new AbortController();
       activeToolOutputReads.set(key, controller);
-      // A paired window reads only a live chat's output (CAN-9186).
       const archivedForPairedWindow = (): Promise<boolean> =>
         chatClosedForPairedWindow(event.sender, request);
-      try {
-        if (await archivedForPairedWindow())
-          throw new Error('Tool output is unavailable');
-        let page: ChatToolOutputResponse;
+      const read = async (
+        caller: CanopyCallerDescriptor,
+        { messageId, toolUseId }: ToolCallIds = request,
+      ): Promise<ChatToolOutputResponse> => {
         try {
           const { legacyResult } =
             await runtime.dispatcher.queryChatToolOutputForLegacyIpc(
@@ -3810,22 +3914,45 @@ export function registerChatStateHandlers(
                 archivedContainerId: request.archivedContainerId,
                 standaloneHistory:
                   request.standaloneHistory === true ? true : undefined,
-                messageId: request.messageId,
-                toolUseId: request.toolUseId,
+                messageId,
+                toolUseId,
                 reference: request.reference,
                 offset: request.offset,
                 limit: request.limit,
               },
-              {
-                caller: runtime.resolveCaller(event),
-                signal: controller.signal,
-              },
+              { caller, signal: controller.signal },
               request.requestId,
             );
-          page = legacyResult;
+          return legacyResult;
         } catch (error) {
           return rethrowLegacyError(error);
         }
+      };
+      try {
+        const paired = pairedRead(event, 'tool-output');
+        if (paired) {
+          refuseArchiveSource(request);
+          return await readChatForPairedComputer({
+            request: paired,
+            chat: request,
+            read: (caller) =>
+              read(caller, {
+                messageId: storedMessageId(
+                  request.messageId,
+                  'Tool output is unavailable',
+                ),
+                toolUseId: storedMessageId(
+                  request.toolUseId,
+                  'Tool output is unavailable',
+                ),
+              }),
+            refusal: 'Tool output is unavailable',
+            cut: cutPairedToolOutput,
+          });
+        }
+        if (await archivedForPairedWindow())
+          throw new Error('Tool output is unavailable');
+        const page = await read(runtime.resolveCaller(event));
         if (await archivedForPairedWindow())
           throw new Error('Tool output is unavailable');
         return page;
@@ -3843,8 +3970,6 @@ export function registerChatStateHandlers(
         ?.abort();
     },
   );
-  // Unlike `rethrowLegacyError`, never surface the runtime cause: it can
-  // carry a host path that the adapter's fixed message deliberately hides.
   const rethrowVisualError = (error: unknown): never => {
     if (error instanceof CanopyOperationError) {
       if (error.payload.kind === 'cancelled')
@@ -3862,38 +3987,62 @@ export function registerChatStateHandlers(
       const controller = new AbortController();
       activeVisualReads.add(controller);
       try {
-        // A paired window reads only a live chat's visuals (CAN-9383).
+        const read = (
+          caller: CanopyCallerDescriptor,
+          { messageId, toolUseId }: ToolCallIds = request,
+        ): Promise<ChatVisualReadResult> =>
+          runtime.dispatcher.query(
+            'core.chat.visual.read',
+            {
+              scope: {
+                workspaceId: request.projectId,
+                worktreeId: request.worktreeId,
+                chatId: request.chatId,
+              },
+              archivedContainerId: request.archivedContainerId,
+              standaloneHistory:
+                request.standaloneHistory === true ? true : undefined,
+              messageId,
+              toolUseId,
+              reference: {
+                ...reference,
+                ...(heights
+                  ? {
+                      heights: heights.map(
+                        ([width, height]): [number, number] => [width, height],
+                      ),
+                    }
+                  : {}),
+              },
+              offset: request.offset,
+              limit: request.limit,
+            },
+            { caller, signal: controller.signal },
+          );
+        const paired = pairedRead(event, 'visual');
+        if (paired) {
+          refuseArchiveSource(request);
+          return await readChatForPairedComputer({
+            request: paired,
+            chat: request,
+            read: (caller) =>
+              read(caller, {
+                messageId: storedMessageId(
+                  request.messageId,
+                  'Chat visual is unavailable.',
+                ),
+                toolUseId: storedMessageId(
+                  request.toolUseId,
+                  'Chat visual is unavailable.',
+                ),
+              }),
+            refusal: 'Chat visual is unavailable.',
+            cut: cutPairedVisual,
+          });
+        }
         if (await chatClosedForPairedWindow(event.sender, request))
           throw new Error('Chat visual is unavailable.');
-        const result = await runtime.dispatcher.query(
-          'core.chat.visual.read',
-          {
-            scope: {
-              workspaceId: request.projectId,
-              worktreeId: request.worktreeId,
-              chatId: request.chatId,
-            },
-            archivedContainerId: request.archivedContainerId,
-            standaloneHistory:
-              request.standaloneHistory === true ? true : undefined,
-            messageId: request.messageId,
-            toolUseId: request.toolUseId,
-            reference: {
-              ...reference,
-              // The protocol takes mutable pairs; the stored type is readonly.
-              ...(heights
-                ? {
-                    heights: heights.map(
-                      ([width, height]): [number, number] => [width, height],
-                    ),
-                  }
-                : {}),
-            },
-            offset: request.offset,
-            limit: request.limit,
-          },
-          { caller: runtime.resolveCaller(event), signal: controller.signal },
-        );
+        const result = await read(runtime.resolveCaller(event));
         if (await chatClosedForPairedWindow(event.sender, request))
           throw new Error('Chat visual is unavailable.');
         return result;
@@ -3904,39 +4053,108 @@ export function registerChatStateHandlers(
       }
     },
   );
-  // Delegate transcript reads for Remote Control controllers (CAN-7432). The
-  // local renderer reads the same operations through `canopy-core:relay`.
   const activeDelegationReads = new Set<AbortController>();
+  const confirmedChildStreams = new Set<string>();
+  const isRegisteredChildStream = async (
+    scope: { projectId: string; worktreeId: string; chatId: string },
+    target: Extract<TranscriptTarget, { kind: 'delegation' }>,
+    signal: AbortSignal,
+  ): Promise<boolean> => {
+    const key = JSON.stringify([
+      scope.projectId,
+      scope.worktreeId,
+      scope.chatId,
+      target.delegationId,
+      target.runGeneration,
+    ]);
+    if (confirmedChildStreams.has(key)) return true;
+    try {
+      await runtime.dispatcher.query(
+        'core.chat.transcript.search',
+        {
+          scope: {
+            workspaceId: scope.projectId,
+            worktreeId: scope.worktreeId,
+            chatId: scope.chatId,
+          },
+          target,
+          query: 'registered child stream',
+        },
+        { caller: PAIRED_CHAT_READER, signal },
+      );
+    } catch (error) {
+      if (namesUnknownStream(error)) return false;
+      throw error;
+    }
+    if (confirmedChildStreams.size >= MAX_CONFIRMED_CHILD_STREAMS)
+      confirmedChildStreams.clear();
+    confirmedChildStreams.add(key);
+    return true;
+  };
+  const pairedChildReadAllowed = async (
+    paired: PairedChatRequest,
+    value: unknown,
+    chat: ReturnType<typeof delegationReadChat>,
+    signal: AbortSignal,
+  ): Promise<boolean> => {
+    if (
+      chat?.stream?.kind !== 'delegation' ||
+      chat.stream.chatId !== chat.chatId ||
+      (isRecord(value) && value.archivedContainerId !== undefined)
+    )
+      return false;
+    return (
+      (await pairedDelegateReadAllowed(paired, chat)) &&
+      (await isRegisteredChildStream(chat, chat.stream, signal)) &&
+      pairedComputerHoldsGrant(paired, 'core.chat.read')
+    );
+  };
   const delegationRead =
     (kind: ChatDelegationReadKind) =>
     async (
-      event: Parameters<DesktopIpcCallerResolver>[0],
+      event: IpcMainInvokeEvent,
       value: unknown,
     ): Promise<RemoteControlTranscriptReadReply> => {
       const controller = new AbortController();
       activeDelegationReads.add(controller);
       try {
+        const paired = pairedRead(event, 'delegate-child');
         const context = {
-          caller: runtime.resolveCaller(event),
+          caller: paired ? PAIRED_CHAT_READER : runtime.resolveCaller(event),
           signal: controller.signal,
         };
-        // A one-window window reads a delegate's pages only through a live
-        // chat of a code task, checked again once read (CAN-9185).
         const chat = delegationReadChat(value);
-        // A check that throws refuses: its error stays in this process.
+        let refusal: 'unavailable' | 'failed' = 'unavailable';
         const allowed = (): Promise<boolean> =>
-          chat === null
-            ? Promise.resolve(!remoteBridgeIsOneWindow(event.sender))
-            : pairedDelegationReadAllowed(
-                event.sender,
+          paired
+            ? pairedChildReadAllowed(
+                paired,
+                value,
                 chat,
-                chat.stream,
+                controller.signal,
               ).catch((error: unknown) => {
-                logMainProcessError('[chat-state] delegate read check', error);
+                logMainProcessError('[chat-state] delegate run check', error);
+                refusal = 'failed';
                 return false;
-              });
-        if (!(await allowed())) return { ok: false, reason: 'unavailable' };
-        const reply = await serveChatDelegationRead(kind, value, (request) => {
+              })
+            : chat === null
+              ? Promise.resolve(!remoteBridgeIsOneWindow(event.sender))
+              : pairedDelegationReadAllowed(
+                  event.sender,
+                  chat,
+                  chat.stream,
+                ).catch((error: unknown) => {
+                  logMainProcessError(
+                    '[chat-state] delegate read check',
+                    error,
+                  );
+                  return false;
+                });
+        if (!(await allowed())) return { ok: false, reason: refusal };
+        const named = paired ? withStoredMessageId(value) : value;
+        if (paired && named === null)
+          return { ok: false, reason: 'unavailable' };
+        const reply = await serveChatDelegationRead(kind, named, (request) => {
           switch (request.operation) {
             case 'core.chat.transcript.page':
               return runtime.dispatcher.query(
@@ -3958,7 +4176,10 @@ export function registerChatStateHandlers(
               );
           }
         });
-        return (await allowed()) ? reply : { ok: false, reason: 'unavailable' };
+        if (!(await allowed())) return { ok: false, reason: refusal };
+        return paired && reply.ok
+          ? { ok: true, value: cutPairedDelegateChildRead(kind, reply.value) }
+          : reply;
       } finally {
         activeDelegationReads.delete(controller);
       }
@@ -3975,10 +4196,6 @@ export function registerChatStateHandlers(
     IPC_CHANNELS.chatReadDelegationBlocks,
     delegationRead('blocks'),
   );
-  // A paired phone's attachment pictures (PM 262), for a tracked Remote
-  // Control bridge only: the local renderer reads its own previews through
-  // `file:read-preview`, and any sender that is not a paired controller's
-  // bridge is refused before the request is looked at.
   registerIpcHandler<[unknown], RemoteControlAttachmentPreviewReply>(
     IPC_CHANNELS.chatReadAttachmentPreview,
     async (event, value) => {
@@ -3986,8 +4203,6 @@ export function registerChatStateHandlers(
       const stillAllowed = remoteBridgeCommitGuard(event.sender);
       if (peer === null || stillAllowed === undefined)
         return { ok: false, reason: 'refused' };
-      // Aborted when this handler set is removed or the calling window (a
-      // controller's bridge, destroyed when its session ends) goes away.
       const controller = new AbortController();
       const cancel = (): void => controller.abort();
       activeDelegationReads.add(controller);
@@ -4009,8 +4224,6 @@ export function registerChatStateHandlers(
       }
     },
   );
-  // Interface projection policy (cadence and per-window routing) for this
-  // legacy push only; the stream and its other clients are unchanged.
   const subscriptions = new ChatStateSubscriptions<
     Pick<BrowserWindow['webContents'], 'id' | 'isDestroyed'>
   >();
@@ -4050,22 +4263,60 @@ export function registerChatStateHandlers(
       isInterestSubscriber(target) &&
       shouldDropObservabilityEvent(subscriptions.interestOf(target), args[0]),
   );
+  const pairedTarget = (
+    contents: ChatStatePushTarget,
+  ): PairedChatRequest | null =>
+    isRemoteBridgeSender(contents)
+      ? pairedRead(
+          { sender: contents, senderFrame: contents.mainFrame },
+          'updates',
+        )
+      : null;
+  const mayHearChats = (contents: ChatStatePushTarget): boolean => {
+    const paired = pairedTarget(contents);
+    return !paired || pairedComputerHoldsGrant(paired, 'core.chat.read');
+  };
+  const pairedUpdates = new PairedUpdateQueue<ChatStatePushTarget>();
+  const sendUpdate = (
+    contents: ChatStatePushTarget,
+    event: ChatStateChangedEvent,
+  ): void => {
+    if (contents.isDestroyed() || !mayHearChats(contents)) return;
+    if (pairedTarget(contents) && !pairedTaskOpen(event)) return;
+    try {
+      const kind = pairedTarget(contents)
+        ? remoteBridgeControllerKind(contents)
+        : null;
+      if (kind === 'browser' || kind === 'hosted') {
+        for (const chatEvent of webChatEvents(event))
+          sendToWebContents(contents, IPC_CHANNELS.chatEvent, chatEvent);
+        return;
+      }
+      sendToWebContents(contents, IPC_CHANNELS.chatStateChanged, event);
+    } catch {}
+  };
   const delivery = new ChatStateDelivery<ChatStatePushTarget>({
-    transform: (target, event): ChatStateChangedEvent =>
-      filterChatStateBodies(
+    transform: (target, event): ChatStateChangedEvent | null => {
+      const filtered = filterChatStateBodies(
         isInterestSubscriber(target)
           ? subscriptions.interestOf(target)
           : undefined,
-        event,
-      ),
-    deliver: (contents, event): void => {
-      if (contents.isDestroyed()) return;
+        pairedTarget(target) ? event : withPushedSettings(event),
+      );
+      if (!pairedTarget(target)) return filtered;
       try {
-        sendToWebContents(contents, IPC_CHANNELS.chatStateChanged, event);
+        return cutPairedChatEvent(filtered);
       } catch {
-        // A suspended/destroying renderer cannot roll back a committed change
-        // and must not prevent delivery to other authorized windows.
+        return null;
       }
+    },
+    deliver: (contents, event): void => {
+      const paired = pairedTarget(contents);
+      if (!paired) sendUpdate(contents, event);
+      else
+        pairedUpdates.send(contents, event, paired, (update) =>
+          sendUpdate(contents, update),
+        );
     },
     setTimer: (callback, delayMs): (() => void) => {
       const timer = setTimeout(callback, delayMs);
@@ -4075,17 +4326,12 @@ export function registerChatStateHandlers(
     },
     now: (): number => performance.now(),
   });
-  // Any other message, and any invoke reply, to a window first delivers the
-  // chat state held back for it, preserving the order it observes.
   const removeDeliveryBarrier = addRendererDeliveryBarrier(
     (target, channel): void => {
       if (channel !== IPC_CHANNELS.chatStateChanged)
         delivery.flushTarget(target);
     },
   );
-  // Every renderer the projection holds state for (a push target, a snapshot
-  // reader or a declaring window) is released when its contents are
-  // destroyed, whether or not it ever declared.
   const watchedSubscribers = new WeakSet<object>();
   const watchSubscriber = (subscriber: BrowserWindow['webContents']): void => {
     if (watchedSubscribers.has(subscriber)) return;
@@ -4099,8 +4345,6 @@ export function registerChatStateHandlers(
     IPC_CHANNELS.chatGetState,
     async (event, value) => {
       const request = validateChatGetStateRequest(value);
-      // No message to this window spans the snapshot's revision; the
-      // boundary is set before the reply barrier delivers held messages.
       watchSubscriber(event.sender);
       const endSnapshot = delivery.beginSnapshot(
         event.sender,
@@ -4109,24 +4353,60 @@ export function registerChatStateHandlers(
       );
       let revision: number | undefined;
       try {
-        const { legacyResult } =
-          await runtime.dispatcher.queryChatStateForLegacyIpc(
-            {
-              scope: {
-                workspaceId: request.projectId,
+        const read = async (
+          caller: CanopyCallerDescriptor,
+        ): Promise<ChatStateSnapshot> =>
+          (
+            await runtime.dispatcher.queryChatStateForLegacyIpc(
+              {
+                scope: {
+                  workspaceId: request.projectId,
+                  worktreeId: request.worktreeId,
+                },
+              },
+              { caller },
+            )
+          ).legacyResult;
+        const paired = pairedRead(event, 'state');
+        const state = paired
+          ? await readChatForPairedComputer({
+              request: paired,
+              chat: {
+                projectId: request.projectId,
                 worktreeId: request.worktreeId,
               },
-            },
-            { caller: runtime.resolveCaller(event) },
-          );
-        revision = legacyResult.revision;
-        return legacyResult;
+              read: async (caller) => {
+                const answer = await readTabsPastLostChanges(request, () =>
+                  read(caller),
+                );
+                const times = await readPairedSendTimes(
+                  paired,
+                  request,
+                  chatIdsOf(answer.tabsFile),
+                );
+                return { answer, times };
+              },
+              cut: ({ answer, times }) => {
+                if (
+                  answer.projectId !== request.projectId ||
+                  answer.worktreeId !== request.worktreeId
+                )
+                  throw new PairedChatRefusedError();
+                const cut = cutPairedChatState(answer);
+                return {
+                  ...cut,
+                  tabsFile: withPairedSendTimes(cut.tabsFile, times),
+                };
+              },
+            })
+          : await read(runtime.resolveCaller(event));
+        revision = state.revision;
+        return state;
       } catch (error) {
         if (
           error instanceof CanopyOperationError &&
           error.runtimeCause !== undefined
         ) {
-          // Legacy IPC preserves the service's structured rejection unchanged.
           // eslint-disable-next-line @typescript-eslint/prefer-promise-reject-errors
           return await Promise.reject(error.runtimeCause);
         }
@@ -4139,29 +4419,25 @@ export function registerChatStateHandlers(
   registerIpcHandler<[unknown], ChatCommandResult>(
     IPC_CHANNELS.chatCommand,
     async (event, value) => {
-      // A remote controller's send, new chat, answer or plan approval commits
-      // only while its pairing holds, so one in flight when it is removed
-      // never goes out (CAN-7872, CAN-7877). This computer's own windows
-      // have no such guard. A plan approval is saved in the plan store just
-      // before its message commits; the pairing is checked before each write.
-      // Its answer to a secret or person-only question is refused
-      // (`remoteController`, CAN-7865).
       const oneWindow = remoteBridgeIsOneWindow(event.sender);
       const legacyEffort = remoteBridgeHasLegacyEffort(event.sender);
       const canCommit = remoteBridgeCommitGuard(event.sender);
       const remoteSenderLabel = canCommit
         ? remoteBridgeSenderLabel(event.sender)
         : undefined;
-      // Its session owns the edit holds it takes (CAN-8548).
       const remoteHoldOwner = canCommit
         ? remoteBridgeHoldOwner(event.sender)
         : undefined;
-      // A new tab in a Bot project needs an active Bot and a Work Entry of
-      // its own (CAN-7400 F1, F2), for this computer's windows and Remote
-      // Control alike. The Primary scope's one tab is provisioned by the host.
-      // A one-window session's create admits only registered workspace
-      // targets, which no Bot project is, and keeps its own refusal reason.
       try {
+        const press =
+          isRecord(value) &&
+          (canCommit === undefined || value.composerOwner !== undefined)
+            ? windowCommandPress(value)
+            : undefined;
+        if (press) {
+          if (!press.owns()) return press.rejected;
+          value = press.envelope;
+        }
         const botCreate = oneWindow ? null : await botTabCreateAdmission(value);
         if (botCreate?.kind === 'refused') return botCreate.result;
         const caller = runtime.resolveCaller(event);
@@ -4170,6 +4446,27 @@ export function registerChatStateHandlers(
           runtime.dispatcher,
           caller,
         );
+        if (
+          canCommit !== undefined &&
+          dispatchOptions.daemonOnly === true &&
+          namesCommand(value, PAIRED_MARK_COMMANDS)
+        ) {
+          const validated = validateChatCommandRequest(value);
+          const mark = pairedMarkCommand(validated.command, oneWindow);
+          if (mark !== null) {
+            const marking = {
+              sender: event.sender,
+              resolveCaller: (): CanopyCallerDescriptor =>
+                runtime.resolveCaller(event),
+            };
+            return await dispatchPairedMark(
+              validated,
+              mark,
+              () => pairedDeviceMayMarkChats(marking, oneWindow),
+              dispatchOptions,
+            );
+          }
+        }
         if (oneWindow) {
           const validated = validateChatCommandRequest(value);
           const isCreate = validated.command.type === 'chat.create_tab';
@@ -4196,10 +4493,8 @@ export function registerChatStateHandlers(
               };
             }
           }
-          return await dispatchTrustedChatCommand(validated, {
+          return await dispatchOneWindowChatCommand(validated, {
             ...dispatchOptions,
-            // Thinking and speed reach the live session through
-            // the settings host, as this computer's setters do (CAN-8142).
             ...(validated.command.type === 'chat.patch_tab_settings' &&
             isOneWindowModesPatch(validated.command.patch)
               ? { throughSettingsHost: true }
@@ -4211,9 +4506,6 @@ export function registerChatStateHandlers(
                     remoteController: true,
                     ...(legacyEffort ? { legacyCodexEffort: true } : {}),
                     oneWindowController: true,
-                    // A send or answer here is that computer's input
-                    // (CAN-8335), named from this computer's pairing record
-                    // (CAN-7947).
                     remoteInput: true,
                     ...(remoteSenderLabel ? { remoteSenderLabel } : {}),
                     ...(remoteHoldOwner ? { remoteHoldOwner } : {}),
@@ -4226,9 +4518,6 @@ export function registerChatStateHandlers(
                       : canCommit,
                     ...(isCreate
                       ? {
-                          // A chat created from another computer's window
-                          // keeps this computer's selected tab; the new tab
-                          // becomes active only in a scope with none.
                           preserveActiveTab: true,
                           verifyCanCommitCreate: async (): Promise<
                             string | null
@@ -4245,9 +4534,94 @@ export function registerChatStateHandlers(
                 }),
           });
         }
-        // A Bot create repeats its admission as it commits, so a Bot turned
-        // off or deleted, or an entry removed, after the check above writes
-        // nothing; a remote create also needs its pairing then.
+        if (
+          canCommit !== undefined &&
+          namesCommand(value, REMOTE_CLOSE_COMMANDS)
+        ) {
+          const validated = validateChatCommandRequest(value);
+          const closed = remoteCloseCommand(validated.command);
+          if (closed !== null) {
+            const closing = {
+              sender: event.sender,
+              resolveCaller: (): CanopyCallerDescriptor =>
+                runtime.resolveCaller(event),
+            };
+            return await closeChatForRemoteDevice({
+              request: { ...validated, command: closed },
+              mayClose: () => pairedComputerMayClose(closing),
+              options: dispatchOptions,
+            });
+          }
+        }
+        if (
+          canCommit !== undefined &&
+          dispatchOptions.daemonOnly === true &&
+          isRecord(value) &&
+          isRecord(value.command) &&
+          value.command.type === 'chat.create_tab'
+        ) {
+          const validated = validateChatCommandRequest(value);
+          const { command, projectId, worktreeId } = validated;
+          const target = { projectId, worktreeId };
+          const creating = {
+            sender: event.sender,
+            resolveCaller: (): CanopyCallerDescriptor =>
+              runtime.resolveCaller(event),
+          };
+          if (command.type === 'chat.create_tab')
+            return await createChatForPairedDevice(
+              validated,
+              command,
+              dispatchOptions,
+              {
+                canCommit: () =>
+                  pairedDeviceMayChangeChats(creating) &&
+                  (botCreate !== null || isOneWindowCreateTargetActive(target)),
+                verify:
+                  botCreate?.verify ??
+                  (async (): Promise<string | null> =>
+                    (await isOneWindowCreateTargetRegistered(target))
+                      ? null
+                      : ONE_WINDOW_CREATE_TARGET_UNAVAILABLE_REASON),
+                ...(botCreate && {
+                  lapsed: (): string | null =>
+                    botCreate.isCurrent()
+                      ? null
+                      : 'This Bot chat is not available.',
+                }),
+                legacyCodexEffort: legacyEffort,
+              },
+            );
+        }
+        if (
+          canCommit !== undefined &&
+          dispatchOptions.daemonOnly === true &&
+          isRecord(value) &&
+          isRecord(value.command) &&
+          value.command.type === 'chat.create_file_tab'
+        ) {
+          const validated = validateChatCommandRequest(value);
+          const { command, projectId, worktreeId } = validated;
+          const target = { projectId, worktreeId };
+          if (command.type === 'chat.create_file_tab')
+            return await dispatchPairedFileTab(
+              validated,
+              command,
+              dispatchOptions,
+              {
+                canCommit: () =>
+                  canCommit() &&
+                  runtime
+                    .resolveCaller(event)
+                    .grants.includes('core.chat.write') &&
+                  isOneWindowCreateTargetActive(target),
+                verify: async () =>
+                  (await isOneWindowCreateTargetRegistered(target))
+                    ? null
+                    : ONE_WINDOW_CREATE_TARGET_UNAVAILABLE_REASON,
+              },
+            );
+        }
         const botCommit =
           botCreate === null
             ? {}
@@ -4257,47 +4631,80 @@ export function registerChatStateHandlers(
                   botCreate.isCurrent(),
                 verifyCanCommitCreate: botCreate.verify,
               };
-        // A browser's mentions by root and path resolve inside the
-        // worktree's command admission (CAN-8398 R-a).
         const mention = rootRelativeMentionSend(value);
-        return await dispatchChatCommandForLegacyIpc(
-          value,
-          {
-            ...dispatchOptions,
-            ...(canCommit === undefined && botCreate === null
-              ? {}
-              : {
-                  executionOptions: {
-                    ...(canCommit === undefined
-                      ? {}
-                      : {
-                          remoteController: true,
-                          ...(legacyEffort ? { legacyCodexEffort: true } : {}),
-                          remoteInput: true,
-                          ...(remoteSenderLabel ? { remoteSenderLabel } : {}),
-                          ...(remoteHoldOwner ? { remoteHoldOwner } : {}),
-                          canCommitSend: canCommit,
-                          canCommitCreate: canCommit,
-                          canCommitSettings: canCommit,
-                        }),
-                    ...botCommit,
-                  },
-                }),
-          },
-          mention === null
-            ? undefined
-            : {
-                projectId: mention.projectId,
-                worktreeId: mention.worktreeId,
-                run: (): Promise<ChatCommandPrepared> =>
-                  prepareRootRelativeMentionSend(value, mention, {
-                    dispatcher: runtime.dispatcher,
-                    caller,
-                    port,
-                    canCommit,
+        const mentioning = {
+          sender: event.sender,
+          resolveCaller: (): CanopyCallerDescriptor =>
+            runtime.resolveCaller(event),
+        };
+        const mentions =
+          canCommit !== undefined &&
+          dispatchOptions.daemonOnly === true &&
+          isRecord(value) &&
+          typeof value.projectId === 'string' &&
+          typeof value.worktreeId === 'string' &&
+          isRecord(value.command) &&
+          value.command.type === 'chat.send_message' &&
+          Array.isArray(value.command.fileReferences)
+            ? pairedFileMentions(
+                value.command.fileReferences,
+                () =>
+                  pairedDeviceMayChangeChats(mentioning)
+                    ? null
+                    : REMOTE_SEND_GRANT_REASON,
+                readReferenceRoots.bind(
+                  null,
+                  runtime.dispatcher,
+                  caller,
+                  value.projectId,
+                  value.worktreeId,
+                ),
+              )
+            : undefined;
+        const dispatch = (): Promise<ChatCommandResult> =>
+          dispatchChatCommandForLegacyIpc(
+            value,
+            {
+              ...dispatchOptions,
+              ...(mentions && { pairedMentions: mentions }),
+              ...(canCommit === undefined && botCreate === null
+                ? {}
+                : {
+                    executionOptions: {
+                      ...(canCommit === undefined
+                        ? {}
+                        : {
+                            remoteController: true,
+                            ...(legacyEffort
+                              ? { legacyCodexEffort: true }
+                              : {}),
+                            remoteInput: true,
+                            ...(remoteSenderLabel ? { remoteSenderLabel } : {}),
+                            ...(remoteHoldOwner ? { remoteHoldOwner } : {}),
+                            canCommitSend: canCommit,
+                            canCommitCreate: canCommit,
+                            canCommitSettings: canCommit,
+                          }),
+                      ...botCommit,
+                    },
                   }),
-              },
-        );
+            },
+            mention === null
+              ? undefined
+              : {
+                  projectId: mention.projectId,
+                  worktreeId: mention.worktreeId,
+                  run: (): Promise<ChatCommandPrepared> =>
+                    prepareRootRelativeMentionSend(value, mention, {
+                      dispatcher: runtime.dispatcher,
+                      caller,
+                      port,
+                      canCommit,
+                      mentions,
+                    }),
+                },
+          );
+        return await (press ? press.run(dispatch) : dispatch());
       } catch (error) {
         if (error instanceof InvalidChatStateRequestError)
           throw classifyError(error, 'input.not_accepted');
@@ -4305,6 +4712,17 @@ export function registerChatStateHandlers(
           throw classifyError(error, 'external.state_changed');
         throw error;
       }
+    },
+    {
+      onPairedScopeRefused: (value) => ({
+        commandId:
+          isRecord(value) && typeof value.commandId === 'string'
+            ? value.commandId
+            : '',
+        revision: 0,
+        outcome: 'rejected',
+        reason: new PairedChatRefusedError().message,
+      }),
     },
   );
   registerIpcHandler<[unknown], void>(
@@ -4317,14 +4735,12 @@ export function registerChatStateHandlers(
       ) {
         failInvalidRequest('Only a window can declare its chat state scopes.');
       }
-      // Deliver what was held back under the previous declaration first.
       delivery.flushTarget(subscriber);
       watchSubscriber(subscriber);
       let declaration: ChatStateScopesDeclaration;
       try {
         declaration = validateChatStateScopesDeclaration(value);
       } catch (error) {
-        // Fail open: an invalid declaration must not hide a scope.
         subscriptions.resetScopes(subscriber);
         throw error;
       }
@@ -4346,7 +4762,6 @@ export function registerChatStateHandlers(
         failInvalidRequest('Only a window can declare its chat interest.');
       }
       watchSubscriber(subscriber);
-      const previous = subscriptions.interestOf(subscriber);
       let declaration: ChatInterestDeclaration;
       try {
         declaration = validateChatInterestDeclaration(value);
@@ -4355,13 +4770,14 @@ export function registerChatStateHandlers(
         throw error;
       }
       subscriptions.declareInterest(subscriber, declaration);
-      const enteringRuns = runsEnteringInterest(previous, declaration);
-      if (enteringRuns.length > 0) {
-        notifyRunsEnteringInterest(enteringRuns);
-      }
+      notifyShownChatsChanged();
+      if (!isRemoteBridgeSender(subscriber))
+        for (const routeEvent of chatRouteEventsFor(declaration))
+          sendToWebContents(subscriber, IPC_CHANNELS.chatEvent, routeEvent);
     },
   );
   let closed = false;
+  const reopening = new AbortController();
   let streamHandle:
     | Awaited<
         ReturnType<DesktopCanopyDispatcher['openChatEventsForLegacyIpc']>
@@ -4375,17 +4791,14 @@ export function registerChatStateHandlers(
     grants: ['core.chat.read'],
   };
   void (async (): Promise<void> => {
-    // Report an outage once. An outage is a run of ended streams with no
-    // delivered item between them; without this, each reopen would log.
     let reportedEnd = false;
+    let endsWithoutItem = 0;
     while (!closed) {
       let sawItem = false;
       let resolveEnded: () => void = () => undefined;
       const ended = new Promise<void>((resolve) => {
         resolveEnded = resolve;
       });
-      // Attached at open, so the push stays synchronous with the port event
-      // from the first emit, as before routing.
       const { handle } = await runtime.dispatcher.openChatEventsForLegacyIpc(
         { scope: 'all' },
         {
@@ -4417,11 +4830,14 @@ export function registerChatStateHandlers(
             const targets: ChatStatePushTarget[] = [];
             for (const window of getWindows()) {
               if (!window || !canSend(window)) continue;
-              // The renderer the window stands for (the early access App
-              // Advisor's lives in a view its window hosts).
               const renderer = rendererContentsOf(window.webContents);
               if (
-                subscriptions.wants(renderer, event.projectId, event.worktreeId)
+                subscriptions.wants(
+                  renderer,
+                  event.projectId,
+                  event.worktreeId,
+                ) &&
+                mayHearChats(renderer)
               ) {
                 watchSubscriber(renderer);
                 targets.push(renderer);
@@ -4438,15 +4854,19 @@ export function registerChatStateHandlers(
       }
       await ended;
       streamHandle = undefined;
-      if (!closed && !sawItem)
-        await new Promise((resolve) => setTimeout(resolve, 100));
+      if (sawItem) endsWithoutItem = 0;
+      else if (!closed) {
+        await runtime.dispatcher.waitToReopenChatEventsForLegacyIpc(
+          reopening.signal,
+          endsWithoutItem,
+        );
+        endsWithoutItem += 1;
+      }
     }
   })().catch((error) => {
     try {
       logMainProcessError('[chat-state] event stream stopped', error);
-    } catch {
-      // Consume the stream rejection even if diagnostics fail.
-    }
+    } catch {}
   });
   return (): void => {
     searches.forEach((controller) => controller.abort());
@@ -4458,9 +4878,9 @@ export function registerChatStateHandlers(
     activeDelegationReads.forEach((controller) => controller.abort());
     activeDelegationReads.clear();
     closed = true;
+    reopening.abort();
     streamHandle?.close();
     runtime.dispatcher.closeChatEventsForLegacyIpc();
-    // Teardown delivers what is held back; later events go out at once.
     delivery.dispose();
     uninstallScopePinProvider();
     removeInterestE2eHook();

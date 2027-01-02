@@ -1,7 +1,10 @@
 import { createHash, createHmac, randomBytes, randomUUID } from 'node:crypto';
 import type { CloudAccountRequestPort } from '@canopy/core-runtime/node/cloud-account/request-port';
 import type { GitHubCredentialLeasePort } from '@canopy/core-runtime/node/git';
-import { GitHubBrokerError } from '@canopy/core-runtime/node/github/broker/errors';
+import {
+  GITHUB_PAT_NEEDS_APP_REFUSAL,
+  GitHubBrokerError,
+} from '@canopy/core-runtime/node/github/broker/errors';
 import {
   isGitHubWriteOperation,
   isValidIfNoneMatch,
@@ -21,24 +24,14 @@ const refused = (reason: string): GitHubBrokerError =>
   new GitHubBrokerError(
     'not_authenticated',
     `The daemon has no GitHub credential to read with (${reason}).`,
-    // CAN-9827: the refusal's reason, structured, so an absent credential
-    // answers as nothing sent; the message stays as it was.
     { cause: { credentialRefusal: reason } },
   );
 
-// Only the daemon can compare these identities, even across token cache expiry.
 const scopeKey = randomBytes(32);
 function cliScope(material: Uint8Array): string {
   return createHmac('sha256', scopeKey).update(material).digest('hex');
 }
 
-/**
- * Why vault protection refuses an `absent` credential claim now, or `null`
- * when protection is positively established as `available`. Missing, throwing,
- * locked, unprobed, denied, key-missing or unavailable protection all fail
- * closed so Electron never treats the refusal as permission to write in
- * process.
- */
 async function vaultProtectionRefusal(
   vaultProtection: (() => Promise<string>) | undefined,
 ): Promise<'locked' | 'unavailable' | null> {
@@ -61,16 +54,6 @@ async function refusalReason(
   return (await vaultProtectionRefusal(vaultProtection)) ?? 'absent';
 }
 
-/**
- * A null desktop epoch says nothing about vault availability. Ask the same
- * lease port as the transport before entering a read model or a paused queue.
- * Any caller's dispatch, read or write, is served by `gh` when the vault has
- * no PAT to give, locked or unavailable included (Rulings 13:12 and 13:51
- * Dec 15). Only an explicit absent refusal while vault protection is
- * positively `available` permits a legacy write
- * (`core.pullRequest.noCredential`). A PAT that appeared since the epoch read
- * must wait for a new dispatch.
- */
 export async function resolveGitHubCliScope(
   leases: GitHubCredentialLeasePort,
   operation: GitHubReadOperation,
@@ -99,7 +82,6 @@ export async function resolveGitHubCliScope(
   }
 }
 
-/** Purpose-bound credential scope hash (never exposes token bytes). */
 export type GitHubDerivedScopePurpose = 'pr-tracking' | 'reference-preview';
 
 const deriveCredentialScope = (prefix: string, material: Uint8Array): string =>
@@ -116,9 +98,12 @@ export async function resolveGitHubDerivedCredentialScope(options: {
   readonly githubCli: boolean;
   readonly credentialEpoch: () => Promise<string | null>;
   readonly cloudAccount?: Pick<CloudAccountRequestPort, 'current'>;
+  readonly accountIdentity?: string;
 }): Promise<string | null> {
   let prefix = 'github-pr-tracking\0';
-  if (options.purpose === 'reference-preview') {
+  if (options.accountIdentity !== undefined) {
+    prefix = `github-reference-preview\0${options.accountIdentity}\0`;
+  } else if (options.purpose === 'reference-preview') {
     const cur = options.cloudAccount
       ? await options.cloudAccount.current()
       : null;
@@ -152,7 +137,6 @@ export async function resolveGitHubDerivedCredentialScope(options: {
   }
 }
 
-/** The header GitHub expects: a JWT as bearer, any other token as `token`. */
 export function authorizationFor(material: Uint8Array): string {
   const bare = new TextDecoder()
     .decode(material)
@@ -160,17 +144,9 @@ export function authorizationFor(material: Uint8Array): string {
   return bare.split('.').length === 3 ? `bearer ${bare}` : `token ${bare}`;
 }
 
-/**
- * The daemon's GitHub transport (CAN-4109): each request mints its own
- * single-use lease for the dispatch's audience, `github-api` for a read and
- * `github-api-write` for a pull request write's calls, delivers the
- * credential into that one request's `authorization` header while the lease
- * admits it, and revokes the lease when GitHub's response arrives. Nothing
- * keeps the credential, a refused lease sends nothing, and no redirect is
- * followed: a write's call returns the 3xx as its answer, a read fails on it.
- */
 export function createDaemonGitHubReadTransport(options: {
   readonly leases: GitHubCredentialLeasePort;
+  readonly needsApp?: () => Promise<boolean>;
   readonly fetch?: typeof fetch;
   readonly apiUrl?: string;
 }): GitHubReadTransport {
@@ -208,9 +184,12 @@ export function createDaemonGitHubReadTransport(options: {
       ...lease,
       expiresAt: performance.now() + LEASE_TTL_MS,
     });
-    if (minted.kind !== 'minted') throw refused(minted.reason);
-    // The caller's check, made last: after the lease is minted and the
-    // credential delivered, right before the request goes out.
+    if (minted.kind !== 'minted')
+      throw refused(
+        minted.reason === 'absent' && (await options.needsApp?.()) === true
+          ? GITHUB_PAT_NEEDS_APP_REFUSAL
+          : minted.reason,
+      );
     let fell = false;
     try {
       signal.throwIfAborted();
@@ -219,7 +198,6 @@ export function createDaemonGitHubReadTransport(options: {
           fell = true;
           return null;
         }
-        // A queued request must never spend a different account's quota.
         if (
           (githubCliScope !== undefined &&
             cliScope(material) !== githubCliScope) ||
@@ -244,9 +222,6 @@ export function createDaemonGitHubReadTransport(options: {
             authorization,
           },
           ...(body === undefined ? {} : { body }),
-          // A write's call answers a redirect as itself, followed nowhere, so
-          // the write client refuses it (or the branch read takes it as no
-          // branch) and nothing retries it. A read still fails on one.
           redirect: path === undefined ? 'error' : 'manual',
           signal,
         });

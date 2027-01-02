@@ -1,10 +1,9 @@
 import { z } from 'zod';
 
-// Private local pilot binding, not a core operation or a serialized SDK handle.
 export const COPILOT_RECIPIENT_LIMITS = Object.freeze({
   frameBytes: 262_144,
-  outputBytes: 4_194_304,
-  events: 1024,
+  outputBytes: 33_554_432,
+  events: 16_384,
   callbacks: 16,
   handles: 32,
   lifetimeMs: 120_000,
@@ -141,7 +140,13 @@ export const CopilotCallbackRequestSchema = z.discriminatedUnion('kind', [
       allowFreeform: z.boolean(),
     })
     .strict(),
-  z.object({ kind: z.literal('history'), sessionId: id }).strict(),
+  z
+    .object({
+      kind: z.literal('history'),
+      sessionId: id,
+      part: z.number().int().positive().max(1_024).optional(),
+    })
+    .strict(),
   z
     .object({
       kind: z.literal('notice'),
@@ -189,7 +194,13 @@ export const CopilotCallbackReplySchema = z.discriminatedUnion('kind', [
       wasFreeform: z.boolean(),
     })
     .strict(),
-  z.object({ kind: z.literal('history'), prompt: text }).strict(),
+  z
+    .object({
+      kind: z.literal('history'),
+      prompt: z.string().max(COPILOT_RECIPIENT_LIMITS.frameBytes),
+      more: z.literal(true).optional(),
+    })
+    .strict(),
   z.object({ kind: z.literal('notice'), accepted: z.boolean() }).strict(),
 ]);
 export type CopilotCallbackReply = z.infer<typeof CopilotCallbackReplySchema>;
@@ -262,6 +273,7 @@ export const CopilotAssistantPatchSchema = z
       .max(256),
   })
   .strict();
+export type CopilotAssistantPatch = z.infer<typeof CopilotAssistantPatchSchema>;
 export const CopilotProjectedEventSchema = z.discriminatedUnion('kind', [
   z
     .object({ kind: z.literal('patch'), patch: CopilotAssistantPatchSchema })
@@ -350,7 +362,6 @@ export const CopilotRecipientRefusalSchema = z.enum([
   'limit',
   'invalid',
   'cancelled',
-  // Closed failure causes (CAN-7117); the failure's message never crosses.
   'provider_error',
   'auth',
   'start_timeout',
@@ -362,7 +373,6 @@ export const CopilotRecipientRefusalSchema = z.enum([
 export type CopilotRecipientRefusal = z.infer<
   typeof CopilotRecipientRefusalSchema
 >;
-/** The SDK `session.error` categories we act on; any other reads as `other`. */
 export const CopilotSdkErrorTypeSchema = z.enum([
   'authentication',
   'authorization',
@@ -378,7 +388,6 @@ export const CopilotRecipientOutcomeSchema = z.discriminatedUnion('kind', [
     .object({
       kind: z.literal('refused'),
       reason: CopilotRecipientRefusalSchema,
-      /** Only with `provider_error`. */
       errorType: CopilotSdkErrorTypeSchema.optional(),
     })
     .strict(),

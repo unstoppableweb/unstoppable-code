@@ -70,43 +70,38 @@ function accountFields(connection: AccountMcpConnection): AccountFields {
   };
 }
 
-/**
- * The desktop catalog's MCP rows with one row per account of each curated
- * connector the person holds several accounts of (CAN-6227), so the Portal's
- * pickers and composer tell them apart and name the account a chat acts as.
- * A connector the device lists itself (`deviceServerIds`, enabled or not) is
- * left as it is: the desktop runs its
- * device configs and never reaches a hosted account for it, so naming one
- * would show an account that never acts. A connector with one account
- * changes nothing.
- */
+export function catalogAccountMcpServers(
+  deviceServerIds: readonly string[],
+  connections: readonly AccountMcpConnection[],
+): RemoteControlPluginCatalogMcpServer[] {
+  const deviceServers = new Set(deviceServerIds);
+  return connections
+    .filter(
+      (connection) =>
+        connection.kind === 'CURATED' &&
+        !deviceServers.has(connection.serverKey),
+    )
+    .map((connection): RemoteControlPluginCatalogMcpServer => ({
+      serverId: connection.serverKey,
+      configId: connection.configId,
+      serverName: connection.displayName,
+      description: '',
+      transport: 'http',
+      ...accountFields(connection),
+    }));
+}
+
 export function mergeCatalogAccountMcpServers(
   deviceRows: readonly RemoteControlPluginCatalogMcpServer[],
   deviceServerIds: readonly string[],
   connections: readonly AccountMcpConnection[],
 ): RemoteControlPluginCatalogMcpServer[] {
-  const deviceServers = new Set(deviceServerIds);
-  const curated = connections.filter(
-    (connection) =>
-      connection.kind === 'CURATED' && !deviceServers.has(connection.serverKey),
+  const accounts = catalogAccountMcpServers(deviceServerIds, connections);
+  const severalAccounts = accounts.filter(
+    (account) =>
+      accounts.filter((row) => row.serverId === account.serverId).length >= 2,
   );
-  const accountRows = curated
-    .filter(
-      (connection) =>
-        curated.filter((row) => row.serverKey === connection.serverKey)
-          .length >= 2,
-    )
-    .map(
-      (connection): RemoteControlPluginCatalogMcpServer => ({
-        serverId: connection.serverKey,
-        configId: connection.configId,
-        serverName: connection.displayName,
-        description: '',
-        transport: 'http',
-        ...accountFields(connection),
-      }),
-    );
-  return [...deviceRows, ...accountRows];
+  return [...deviceRows, ...severalAccounts];
 }
 
 async function enrichCatalogAccountMcpServers(
@@ -151,7 +146,6 @@ async function filterAuthorizedCatalogSkills(
   }
 }
 
-/** Projects a daemon `core.catalog.plugin.catalog.list` result onto desktop's catalog shape. */
 export async function projectDaemonPluginCatalog(
   result: CatalogPluginCatalogListResult,
 ): Promise<RemoteControlPluginCatalog | null> {
@@ -198,7 +192,6 @@ export async function projectDaemonPluginCatalog(
   };
 }
 
-/** Projects a daemon `core.catalog.plugin.recommended.inspect` result onto desktop's local response shape. */
 export async function projectDaemonRecommendedPluginsResult(
   params: CatalogPluginRecommendedInspectParams,
   result: CatalogPluginRecommendedInspectResult,
@@ -252,11 +245,6 @@ export async function projectDaemonRecommendedPluginsResult(
   };
 }
 
-/**
- * A daemon snapshot of a managed plugin is served only while every field the
- * projection sends still matches the current bundle. Compatibility is compared
- * in its canonical parsed form, which is what both readers project.
- */
 function managedPluginDrifted(
   local: ManagedPluginCatalogEntry,
   daemon: CatalogPluginCatalogListResult['plugins'][number],
@@ -274,7 +262,6 @@ function managedPluginDrifted(
   );
 }
 
-// A failed scan leaves managed daemon rows unproven so the local reader rechecks them.
 async function loadManagedPluginEntries(): Promise<
   ReadonlyMap<string, ManagedPluginCatalogEntry>
 > {
@@ -293,7 +280,6 @@ function isManagedMarketplace(id: string): boolean {
   );
 }
 
-/** The host scan owns availability of selections matched from persisted daemon rows. */
 export async function daemonPortablePluginRefsNeedFallback(
   data: CatalogPluginPortableRefsResolveResult,
 ): Promise<boolean> {
@@ -306,7 +292,6 @@ export async function daemonPortablePluginRefsNeedFallback(
   );
 }
 
-/** A portable enable ref must still exist in the current managed bundle. */
 export async function daemonPortableEnableRefNeedsFallback(
   params: CatalogPluginPortableEnableRefResolveParams,
   result: CatalogPluginPortableEnableRefResolveResult,
@@ -323,7 +308,6 @@ export async function daemonPortableEnableRefNeedsFallback(
   );
 }
 
-/** The trusted host reattaches local paths and applies managed marketplace overlays. */
 export async function projectDaemonMarketplacesCache(
   result:
     | CatalogPluginMarketplacesLoadResult
@@ -339,7 +323,6 @@ export async function projectDaemonMarketplacesCache(
   return projectDaemonLoadedMarketplaces(data, isCatalogCurrent);
 }
 
-/** Remote preview and malformed portable payloads retain the existing host path. */
 export function projectDaemonManifestPreview(
   result: CatalogPluginManifestPreviewResult,
 ): IPCResult<PluginManifestPreviewResult> | null {

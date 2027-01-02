@@ -71,7 +71,6 @@ import {
   SearchIcon as CentralSearchIcon,
 } from '@canopy/ui-shared/icons/AppIcons';
 
-/** Plain tree rows the loading skeleton measures: two folders, two files. */
 const SAMPLE_TREE_ENTRIES: readonly {
   readonly name: string;
   readonly isDir: boolean;
@@ -100,11 +99,9 @@ export interface FilesTabSearch {
   readonly onEnsureIndex: () => void;
 }
 
-/** One selectable file root (repo) shown in the multi-root switcher. */
 export interface FilesTabRoot {
   readonly localId: string;
   readonly label: string;
-  /** Stable catalog kind; absent from older hosts, which never group. */
   readonly kind?: FileRootGroupKind;
 }
 
@@ -126,25 +123,9 @@ function saveRootGroupExpansion(
 ): void {
   try {
     if (key !== undefined) window.localStorage.setItem(key, String(expanded));
-  } catch {
-    // A disabled browser store must not prevent operating the disclosure.
-  }
+  } catch {}
 }
 
-/**
- * Files tab for the activity panel: a flat listing of one directory's entries
- * via the shared {@link FileTreeRow}. `RemoteControlFileTreeNode` is a per-directory
- * cache (`{ name, isDir }`), so lazy expansion (loading a directory's children
- * on click) is a host action wired by the adopt tickets — here directories call
- * {@link FilesTabProps.onOpenDirectory} and files call
- * {@link FilesTabProps.onOpenFile}.
- *
- * Entry `name`s are plain names within `currentDir`; this component joins them
- * onto `currentDir` so every callback and file-selection request receives the
- * root-relative path. Multi-root hosts pass `roots` / `activeRootLocalId` /
- * `onSelectRoot` to render the root switcher, and `currentDir` drives the
- * breadcrumb with `../` up-navigation.
- */
 export interface FilesTabProps {
   readonly mutations?: FilesTabMutations;
   readonly canMutatePath?: (relativePath: string) => boolean;
@@ -153,54 +134,30 @@ export interface FilesTabProps {
   readonly onMentionInChat?: (relativePath: string) => void;
   readonly canMentionPath?: (relativePath: string) => boolean;
   readonly search?: FilesTabSearch;
-  /** One directory's listing: plain entry names within `currentDir`. */
   readonly entries: readonly RemoteControlFileTreeNode[];
   readonly onOpenFile?: (name: string) => void;
   readonly onOpenDirectory?: (name: string) => void;
-  /**
-   * Host saves one file to disk; receives the root-relative path. Provided only
-   * where a download transport exists. Hosts can further restrict individual
-   * rows with `canDownloadFile`; the package stays transport-agnostic and only
-   * raises the intent.
-   */
   readonly onDownloadFile?: (relativePath: string) => void;
-  /** Optional host policy that limits the download action to eligible paths. */
   readonly canDownloadFile?: (relativePath: string) => boolean;
-  /**
-   * Host copy for the most recent failed download. Rendered in the notice bar
-   * because the row action itself has nowhere to report to — without it a
-   * failed download (expired sandbox, no credits) is silent.
-   */
   readonly downloadError?: string;
-  /** Neutral saved-copy download provenance. */
   readonly downloadNotice?: string;
   readonly workspaceLocalId?: string;
   readonly worktreeLocalId?: string;
   readonly fileRootLocalId?: string;
   readonly onSelectFile?: (selection: RemoteControlCodeViewerSelection) => void;
-  /** All selectable file roots; a switcher renders when there is more than one. */
   readonly roots?: readonly FilesTabRoot[];
   readonly activeRootLocalId?: string;
   readonly onSelectRoot?: (rootLocalId: string) => void;
-  /**
-   * Brand display name for the group holding app-owned roots. The switcher
-   * groups those roots only when the host supplies it.
-   */
   readonly appManagedRootsLabel?: string;
-  /** Root-relative directory currently listed; empty string is the root. */
   readonly currentDir?: string;
-  /** Show a loading placeholder instead of the empty state. */
   readonly loading?: boolean;
   readonly dataTestId?: string;
   readonly rowDataTestId?: string;
-  /** Directory rows use this testid instead of `rowDataTestId` when set. */
   readonly folderRowDataTestId?: string;
   readonly touchTarget?: boolean;
-  /** Host-rendered recovery UI replacing the default empty copy. */
   readonly emptyState?: ReactNode;
-  /** Host status shown above and alongside entries. */
   readonly statusBar?: ReactNode;
-  /** The host stopped at its 2,000-entry directory bound. */
+  readonly notice?: ReactNode;
   readonly truncated?: boolean;
 }
 
@@ -235,14 +192,13 @@ export function FilesTab({
   touchTarget,
   emptyState,
   statusBar,
+  notice,
   truncated = false,
 }: FilesTabProps): JSX.Element {
   const dir = currentDir ?? '';
   const joinDir = (name: string): string => (dir ? `${dir}/${name}` : name);
   const parentDir = dir.split('/').slice(0, -1).join('/');
 
-  // Hosts that opt into the `central` icon style (desktop early access) draw the
-  // toolbar with them; others keep the classic icons.
   const centralIcons = useIconStyle() === 'central';
   const NewFileIcon = centralIcons ? CentralPlusIcon : PlusIcon;
   const NewFolderIcon = centralIcons ? CentralFolderPlusIcon : FolderPlusIcon;
@@ -253,8 +209,6 @@ export function FilesTab({
   const [editor, setEditor] = useState<FilesTabInlineEditorState | null>(null);
   const [editorError, setEditorError] = useState<string | null>(null);
   const [editorDir, setEditorDir] = useState(dir);
-  // Discard drafts before rendering another directory; context-menu creation
-  // may intentionally target a child folder while the listing stays here.
   if (editorDir !== dir) {
     setEditorDir(dir);
     setEditor(null);
@@ -267,10 +221,6 @@ export function FilesTab({
     'x' | 'y'
   > | null>(null);
   const [deleteError, setDeleteError] = useState<string | null>(null);
-  // The host error from a failed delete that the dialog recorded because an
-  // inline editor hid the notice. The notice still shows it once the dialog
-  // and editor close but does not record it again; the host clears its error
-  // before every command, so a later failure records normally.
   const [dialogRecordedError, setDialogRecordedError] = useState<string | null>(
     null,
   );
@@ -639,8 +589,6 @@ export function FilesTab({
     )
       return;
     submittingRef.current = true;
-    // Only an error from this attempt may show or record: the host clears its
-    // own error while the command runs, so a kept one would stop matching it.
     setDeleteError(null);
     try {
       await mutations.onDelete(
@@ -804,7 +752,6 @@ export function FilesTab({
           value={searchQuery}
           onValueChange={setSearchQuery}
           onKeyDown={(event): void => {
-            // Escape closes the tray (and clears it), as on desktop.
             if (event.key === 'Escape') {
               event.preventDefault();
               event.stopPropagation();
@@ -925,7 +872,6 @@ export function FilesTab({
       selected={root.localId === activeRootLocalId}
     >
       {isCoworkWorkspaceFileRoot({ id: root.localId, kind: root.kind }) ? (
-        // The Cowork root carries the user's project title.
         <span className={REPLAY_MASK_CLASS}>{root.label}</span>
       ) : (
         root.label
@@ -1018,6 +964,7 @@ export function FilesTab({
         </Surface>
       )}
       {statusBar}
+      {notice}
       {truncated && (
         <Surface variant="section" boundary="bottom">
           <div className="px-3 py-1 text-2xs fg-secondary">
@@ -1207,9 +1154,6 @@ export function FilesTab({
           busyLabel="Deleting…"
           destructive
           busy={mutations.busy}
-          // A rejected command also sets the host's mutation error, which the
-          // notice above records; the dialog records only what it alone shows,
-          // such as a refusal the host throws before setting that error.
           {...(editor === null &&
           deleteError !== null &&
           mutations.error === deleteError

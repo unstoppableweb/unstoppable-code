@@ -1,7 +1,4 @@
-// First: the main modules below reach `electron`.
 import './use-electron-mock';
-// Default imports: the live module objects, so patching them reaches every
-// store that calls through them.
 import fs, {
   type MakeDirectoryOptions,
   type Mode,
@@ -27,21 +24,6 @@ import {
   daemonDefinitionStore,
   registerDaemonStoreDefinitionRoute,
 } from './daemon-store-definition-route';
-
-/*
- * One pipeline install, or one startup recovery, in its own process
- * (CAN-5678). Every filesystem call that changes what a restart can find is a
- * boundary: creating, renaming, linking or removing an entry, and flushing a
- * file or folder. With a boundary number the process kills itself right after
- * that call returns, without running any cleanup, as a power cut or a crash
- * would; Windows terminates it with TerminateProcess. Without one it runs to
- * the end and prints every boundary as JSON, for the parent to count and to
- * audit the order of its flushes.
- *
- *   pipeline-install-kill-process.ts <created|replaced|rollback|recover> <boundary>
- *
- * The data root comes from CANOPY_DATA_DIR. Boundary 0 means none.
- */
 
 export const KILL_FIXTURE = {
   definitionId: 'kill-qualification',
@@ -84,7 +66,6 @@ export function killFixtureReceipt(text: string): InstallReceipt {
   };
 }
 
-/** One boundary, with paths relative to the data root in `/` form. */
 export type KillBoundary =
   | { op: 'create'; path: string; directory: boolean }
   | { op: 'rename' | 'link'; path: string; to: string }
@@ -94,7 +75,6 @@ export type KillBoundary =
 const BEFORE_TEXT = killFixtureYaml('Before');
 const INSTALLED_TEXT = killFixtureYaml('Installed');
 
-/** The definition text a scenario installs. */
 export const KILL_FIXTURE_TEXT = {
   before: BEFORE_TEXT,
   installed: INSTALLED_TEXT,
@@ -128,7 +108,6 @@ function instrument(killAt: number): Instrumented {
     boundaries.push(boundary);
     if (boundaries.length !== killAt) return;
     process.kill(process.pid, 'SIGKILL');
-    // Nothing more may reach the disk while the kill lands.
     Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 60_000);
   };
   const isDirectory = (target: string): boolean => {
@@ -138,7 +117,6 @@ function instrument(killAt: number): Instrumented {
       return false;
     }
   };
-  /** Components of `target` a recursive create would add, outermost first. */
   const missing = (target: string): string[] => {
     const added: string[] = [];
     let current = path.resolve(target);
@@ -327,7 +305,6 @@ async function install(
     change,
     contentHash: hashPipelinePackageYaml(text),
   });
-  // The daemon commits the install's definition write (CAN-7524).
   const saved = daemonDefinitionStore().saveStoredPipeline(
     {
       id,
@@ -364,8 +341,6 @@ async function main(): Promise<void> {
     );
   const { boundaries, patchHandles } = instrument(killAt);
   await patchHandles();
-  // The daemon owns the definitions (CAN-7524): the journal's restores and
-  // removals go out on main's route, here to a daemon in this process.
   registerDaemonStoreDefinitionRoute();
   if (scenario === 'recover') await recoverInterruptedPipelineInstalls();
   else await install(scenario);

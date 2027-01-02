@@ -7,13 +7,8 @@ import {
 } from 'node:crypto';
 import { isDeviceId } from '@canopy/protocol/device-relay';
 
-/**
- * A device's long-term identity: an Ed25519 key pair. The device ID is
- * derived from the public key, so a pinned pairing record is self-certifying.
- */
 export interface DeviceKeyPair {
   deviceId: string;
-  /** Raw 32-byte public key, base64url without padding. */
   publicKey: string;
   privateKey: KeyObject;
 }
@@ -78,7 +73,6 @@ export function importEd25519PublicKey(publicKey: string): KeyObject {
   });
 }
 
-/** Whether a peer's advertised public key matches its device ID. */
 export function publicKeyMatchesDeviceId(
   publicKey: string,
   deviceId: string,

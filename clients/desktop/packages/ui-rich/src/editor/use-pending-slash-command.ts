@@ -1,26 +1,10 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { SlashCommandOption, SlashCommandPreparation } from '../types';
 
-/**
- * How a selection that had to be prepared ended: its text was inserted,
- * preparing failed, or nothing was inserted because the surface moved on
- * (`isStale`, an aborted `signal`, the gate unmounted) or `insert` declined.
- */
 export type SlashCommandSelectionOutcome = 'inserted' | 'failed' | 'stale';
 
 export interface PendingSlashCommandGate {
-  /** The selection whose preparation is in flight; drives busy-row UI. */
   pendingCommand: SlashCommandOption | null;
-  /**
-   * Run one selection through the gate. Only rows with neither
-   * `section: 'available'` nor `requiresResolution` insert synchronously,
-   * and return `undefined`, as does a selection the gate ignores. A row that
-   * must be prepared returns a promise of how it ended, so the surface can
-   * show it busy and report a failure. `insert` returns `false` when it
-   * inserted nothing (the place it would insert at changed). An aborted
-   * `signal` ends the selection at once: it inserts nothing, and the next
-   * selection may run while the abandoned preparation finishes.
-   */
   selectCommand: (
     cmd: SlashCommandOption,
     insert: (cmd: SlashCommandOption) => boolean | void,
@@ -29,23 +13,6 @@ export interface PendingSlashCommandGate {
   ) => Promise<SlashCommandSelectionOutcome> | undefined;
 }
 
-/**
- * Shared enable-before-insert gate for the two slash selection surfaces (the
- * inline `/` typeahead menu and the Commands popup). An `available` row must
- * be enabled on the host before its invocation text may enter the composer,
- * so selection runs `prepare` first and inserts only on success:
- *
- * - ONE selection may be pending per surface at a time; selections made while
- *   pending are ignored (single re-entrancy guard).
- * - `prepare` returning `false`, rejecting, or throwing synchronously means
- *   no insert; the host owns any error surface.
- * - `prepare` returning `{ insertText }` inserts that host text instead of the
- *   row's own. A `requiresResolution` row inserts only valid host text: a
- *   missing gate, `true`, or a malformed result never inserts its fallback.
- * - `isStale` is sampled after `prepare` resolves; a surface whose context
- *   moved on (e.g. the slash trigger was retargeted or dismissed) reports
- *   stale and the insert is dropped.
- */
 function preparedCommand(
   cmd: SlashCommandOption,
   ready: unknown,
@@ -67,8 +34,6 @@ export function usePendingSlashCommand(
     cmd: SlashCommandOption,
   ) => SlashCommandPreparation | Promise<SlashCommandPreparation>,
 ): PendingSlashCommandGate {
-  // Token identity (not a boolean) so a stray late resolution can never clear
-  // a newer selection's pending state.
   const pendingRef = useRef<symbol | null>(null);
   const mounted = useRef(false);
   useEffect(() => {
@@ -104,8 +69,6 @@ export function usePendingSlashCommand(
           setPendingCommand(null);
         }
       };
-      // An abandoned selection frees the gate now: a preparation that hangs
-      // must not block the next one.
       signal?.addEventListener('abort', release, { once: true });
       return Promise.resolve()
         .then(() => prepare(cmd))

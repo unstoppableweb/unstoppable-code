@@ -1,16 +1,14 @@
-import { readdir, readFile } from 'node:fs/promises';
-import { join } from 'node:path';
+import { constants } from 'node:fs';
+import { lstat, open, readdir } from 'node:fs/promises';
+import { isAbsolute, join } from 'node:path';
+import { isUuid } from '@canopy/protocol/uuid';
 import { isAmbientSecretName } from './ambient-secret-names';
-
-/*
- * A read-only presence reader over Electron main's agent secret files
- * (CAN-9909 G0-1, M1): which chats hold secrets, whether secrets files or
- * Full-access ambient launches exist. Main is the files' single writer; the
- * daemon never writes, locks or decrypts them, and never returns a value:
- * only names and record shapes are looked at. Anything torn, unreadable, too
- * large or of a newer format reads `unknown`, so the turn-start gate fails
- * closed.
- */
+import {
+  isChatSecretScope,
+  parseChatSecretStore,
+  type ChatSecretStoreContent,
+} from './chat-secret-store-format';
+import { needsAppForCodexCommands } from './codex-command-secret-names';
 
 export type SecretPresence = 'absent' | 'present' | 'unknown';
 
@@ -21,15 +19,10 @@ export interface ChatSecretPresenceScope {
 }
 
 export interface ChatSecretPresence {
-  /** This chat holds, held (retired) or may hold in memory only a value. */
   readonly current: SecretPresence;
-  /** This chat holds a name main would also export ambiently in Full access. */
   readonly currentAmbient: SecretPresence;
-  /** Another chat holds or held a stored value. */
   readonly allChats: SecretPresence;
-  /** A WriteSecretsFile file is registered. */
   readonly files: SecretPresence;
-  /** A Full-access ambient launch directory exists. */
   readonly ambient: SecretPresence;
 }
 
@@ -38,15 +31,23 @@ export interface ChatSecretPresenceReaders {
   readonly readdir: (path: string) => Promise<readonly string[]>;
 }
 
-/** Larger files are not parsed: they read `unknown`. */
 export const CHAT_SECRET_PRESENCE_MAX_BYTES = 32 * 1024 * 1024;
+export const CLAUDE_AMBIENT_ENV_STUB = 'claude-env.sh';
 
 const NODE_READERS: ChatSecretPresenceReaders = {
-  readFile: (path) => readFile(path),
+  readFile: async (path) => {
+    const flags = constants.O_RDONLY | (constants.O_NONBLOCK ?? 0);
+    const file = await open(path, flags);
+    try {
+      if (!(await file.stat()).isFile()) throw new Error('Not a regular file.');
+      return await file.readFile();
+    } finally {
+      await file.close();
+    }
+  },
   readdir: (path) => readdir(path),
 };
 
-/** Main's agent secret folder under a data root (desktop lib/paths.ts). */
 export function agentSecretsDirUnder(dataRoot: string): string {
   return join(dataRoot, 'agent-secrets');
 }
@@ -60,9 +61,8 @@ const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === 'object' && value !== null && !Array.isArray(value);
 
 const isMissing = (error: unknown): boolean =>
-  isRecord(error) && (error.code === 'ENOENT' || error.code === 'ENOTDIR');
+  isRecord(error) && error.code === 'ENOENT';
 
-/** One version-1 JSON document, or why not. */
 async function readVersion1(
   readers: ChatSecretPresenceReaders,
   path: string,
@@ -85,6 +85,24 @@ async function readVersion1(
   }
 }
 
+const isLost = (store: Read, registrations: Read): boolean =>
+  store.kind === 'missing' && registrations.kind !== 'missing';
+
+async function readStore(
+  readers: ChatSecretPresenceReaders,
+  dir: string,
+): Promise<{ readonly store: Read; readonly registrations: Read }> {
+  const registrations = await readVersion1(
+    readers,
+    join(dir, 'secret-file-paths.json'),
+  );
+  const store = await readVersion1(readers, join(dir, 'chat-secrets.json'));
+  return {
+    store: isLost(store, registrations) ? { kind: 'unknown' } : store,
+    registrations,
+  };
+}
+
 function scopeOf(value: unknown): ChatSecretPresenceScope | undefined {
   if (!isRecord(value)) return undefined;
   const { projectId, worktreeId, chatId } = value;
@@ -103,13 +121,11 @@ const sameScope = (
   a.worktreeId === b.worktreeId &&
   a.chatId === b.chatId;
 
-/** `unknown` wins over `present`, which wins over `absent`. */
 function merge(...states: readonly SecretPresence[]): SecretPresence {
   if (states.includes('unknown')) return 'unknown';
   return states.includes('present') ? 'present' : 'absent';
 }
 
-/** A record list: absent when missing, `unknown` when not a list. */
 function listOf(
   read: Read,
   key: string,
@@ -122,7 +138,6 @@ function listOf(
   return Array.isArray(list) ? list : 'unknown';
 }
 
-/** chat-secrets.json: the stored chats, and the secrets files it records. */
 function storePresence(
   read: Read,
   scope: ChatSecretPresenceScope,
@@ -142,11 +157,10 @@ function storePresence(
   let currentAmbient: SecretPresence = 'absent';
   let allChats: SecretPresence = 'absent';
   for (const chat of chats) {
-    const chatScope = isRecord(chat) ? scopeOf(chat.scope) : undefined;
-    const secrets = isRecord(chat) ? chat.secrets : undefined;
-    const retired = isRecord(chat) ? (chat.retired ?? []) : undefined;
+    const record: Record<string, unknown> = isRecord(chat) ? chat : {};
+    const { secrets, retired = [] } = record;
+    const chatScope = scopeOf(record.scope);
     if (!chatScope || !isRecord(secrets) || !Array.isArray(retired)) {
-      // A record main can't read either: it could hold anyone's value.
       current = merge(current, 'unknown');
       currentAmbient = merge(currentAmbient, 'unknown');
       allChats = merge(allChats, 'unknown');
@@ -168,7 +182,6 @@ function storePresence(
   };
 }
 
-/** chat-secrets-forgotten.json: chats whose values main forgot or keeps in memory only. */
 function forgottenPresence(
   read: Read,
   scope: ChatSecretPresenceScope,
@@ -178,26 +191,119 @@ function forgottenPresence(
   let current: SecretPresence = 'absent';
   for (const record of records) {
     const recordScope = isRecord(record) ? scopeOf(record.scope) : undefined;
-    // Main forgets every chat's values on a record it can't read.
     if (!recordScope) return 'unknown';
     if (sameScope(recordScope, scope)) current = 'present';
   }
   return current;
 }
 
-/** The ambient folder: one directory per live Full-access launch. */
+export async function readNamesForAppOnly(input: {
+  readonly dataRoot: string;
+  readonly scope: ChatSecretPresenceScope;
+  readonly readers?: ChatSecretPresenceReaders;
+}): Promise<SecretPresence> {
+  const readers = input.readers ?? NODE_READERS;
+  const dir = agentSecretsDirUnder(input.dataRoot);
+  const { store } = await readStore(readers, dir);
+  const forgotten = await readVersion1(
+    readers,
+    join(dir, 'chat-secrets-forgotten.json'),
+  );
+  const chats = listOf(store, 'chats', false);
+  if (chats === 'unknown') return 'unknown';
+  let unread = forgottenPresence(forgotten, input.scope) !== 'absent';
+  for (const chat of chats) {
+    const scope = isRecord(chat) ? scopeOf(chat.scope) : undefined;
+    const secrets = isRecord(chat) ? chat.secrets : undefined;
+    if (!scope || !isRecord(secrets)) unread = true;
+    else if (
+      sameScope(scope, input.scope) &&
+      Object.keys(secrets).some(needsAppForCodexCommands)
+    )
+      return 'present';
+  }
+  return unread ? 'unknown' : 'absent';
+}
+
+export async function codexCommandsNeedApp(
+  input: Parameters<typeof readNamesForAppOnly>[0],
+  heldNames: () =>
+    | readonly string[]
+    | undefined
+    | Promise<readonly string[] | undefined>,
+): Promise<boolean> {
+  const named = await readNamesForAppOnly(input);
+  if (named !== 'unknown') return named === 'present';
+  try {
+    const held = await heldNames();
+    return held === undefined || held.some(needsAppForCodexCommands);
+  } catch {
+    return true;
+  }
+}
+
+const isGone = (path: string): Promise<boolean> =>
+  lstat(path).then(() => false, isMissing);
+
+export async function noChatSecretSaved(
+  dataRoot: string,
+  readers: ChatSecretPresenceReaders = NODE_READERS,
+): Promise<boolean> {
+  const [store, registrations, forgotten] = await Promise.all(
+    [
+      'chat-secrets.json',
+      'secret-file-paths.json',
+      'chat-secrets-forgotten.json',
+    ].map(async (name): Promise<Read> => {
+      const path = join(agentSecretsDirUnder(dataRoot), name);
+      return (await isGone(path))
+        ? { kind: 'missing' }
+        : readVersion1(readers, path);
+    }),
+  );
+  if (!store || !registrations || !forgotten) return false;
+  if (isLost(store, registrations)) return false;
+  const saved = [
+    listOf(store, 'chats', false),
+    listOf(store, 'files', true),
+    listOf(registrations, 'files', false),
+  ];
+  const losses = listOf(forgotten, 'records', false);
+  return (
+    saved.every((list) => list !== 'unknown' && list.length === 0) &&
+    losses !== 'unknown' &&
+    losses.every((record) => isRecord(record) && record.memory !== true)
+  );
+}
+
 async function ambientPresence(
   readers: ChatSecretPresenceReaders,
   dir: string,
 ): Promise<SecretPresence> {
+  let launches: readonly string[];
   try {
-    return (await readers.readdir(dir)).length > 0 ? 'present' : 'absent';
+    if (!(await lstat(dir)).isDirectory()) return 'unknown';
+    launches = await readers.readdir(dir);
   } catch (error) {
     return isMissing(error) ? 'absent' : 'unknown';
   }
+  try {
+    for (const launch of launches) {
+      if (!isUuid(launch)) return 'present';
+      const folder = join(dir, launch);
+      if (!(await lstat(folder)).isDirectory()) return 'unknown';
+      const entries = await readers.readdir(folder);
+      if (entries.length !== 1 || entries[0] !== CLAUDE_AMBIENT_ENV_STUB)
+        return 'present';
+      const stub = await lstat(join(folder, CLAUDE_AMBIENT_ENV_STUB));
+      if (!stub.isFile() || stub.nlink !== 1) return 'unknown';
+    }
+    return 'absent';
+  } catch {
+    return 'unknown';
+  }
 }
 
-/** Reads presence for `scope` under `dataRoot`. Never throws. */
 export async function readChatSecretPresence(input: {
   readonly dataRoot: string;
   readonly scope: ChatSecretPresenceScope;
@@ -205,9 +311,8 @@ export async function readChatSecretPresence(input: {
 }): Promise<ChatSecretPresence> {
   const readers = input.readers ?? NODE_READERS;
   const dir = agentSecretsDirUnder(input.dataRoot);
-  const [store, registrations, forgotten, ambient] = await Promise.all([
-    readVersion1(readers, join(dir, 'chat-secrets.json')),
-    readVersion1(readers, join(dir, 'secret-file-paths.json')),
+  const { store, registrations } = await readStore(readers, dir);
+  const [forgotten, ambient] = await Promise.all([
     readVersion1(readers, join(dir, 'chat-secrets-forgotten.json')),
     ambientPresence(readers, join(dir, 'ambient')),
   ]);
@@ -226,5 +331,83 @@ export async function readChatSecretPresence(input: {
           : 'absent',
     ),
     ambient,
+  };
+}
+
+export interface AgentSecretFolderPresence {
+  readonly values: SecretPresence;
+  readonly secretFiles: readonly string[] | 'unknown';
+}
+
+function pathsOf(
+  records: readonly unknown[] | 'unknown',
+): string[] | 'unknown' {
+  if (records === 'unknown') return 'unknown';
+  const paths: string[] = [];
+  for (const record of records) {
+    if (
+      !isRecord(record) ||
+      typeof record.path !== 'string' ||
+      !isAbsolute(record.path) ||
+      !scopeOf(record.scope)
+    )
+      return 'unknown';
+    paths.push(record.path);
+  }
+  return paths;
+}
+
+function contentOf(store: Read): ChatSecretStoreContent | undefined {
+  if (store.kind === 'missing') return { chats: [], files: [] };
+  if (store.kind === 'unknown') return undefined;
+  const content = parseChatSecretStore(store.value);
+  return typeof content === 'string' ? undefined : content;
+}
+
+export async function readAgentSecretFolderPresence(input: {
+  readonly dataRoot: string;
+  readonly readers?: ChatSecretPresenceReaders;
+}): Promise<AgentSecretFolderPresence> {
+  const readers = input.readers ?? NODE_READERS;
+  const dir = agentSecretsDirUnder(input.dataRoot);
+  const store = await readVersion1(readers, join(dir, 'chat-secrets.json'));
+  const [registrations, forgotten, ambient] = await Promise.all([
+    readVersion1(readers, join(dir, 'secret-file-paths.json')),
+    readVersion1(readers, join(dir, 'chat-secrets-forgotten.json')),
+    ambientPresence(readers, join(dir, 'ambient')),
+  ]);
+  const content = contentOf(store);
+  let stored: SecretPresence = 'absent';
+  if (!content || isLost(store, registrations)) stored = 'unknown';
+  else if (
+    content.chats.some((chat) => chat.secrets.size || chat.retired.length) ||
+    content.files.some((file) =>
+      file.values.some((item) => item.ciphertext !== undefined),
+    )
+  )
+    stored = 'present';
+  const records = listOf(forgotten, 'records', false);
+  let forgot: SecretPresence = 'absent';
+  if (
+    records === 'unknown' ||
+    records.some(
+      (record) =>
+        !isRecord(record) ||
+        !isChatSecretScope(record.scope) ||
+        typeof record.at !== 'number',
+    )
+  )
+    forgot = 'unknown';
+  else if (records.length > 0) forgot = 'present';
+  const written = content?.files
+    .filter((file) => file.goneAt === undefined)
+    .map((file) => file.path);
+  const registered = pathsOf(listOf(registrations, 'files', false));
+  return {
+    values: merge(stored, forgot, ambient),
+    secretFiles:
+      !written || registered === 'unknown'
+        ? 'unknown'
+        : [...new Set([...written, ...registered])],
   };
 }

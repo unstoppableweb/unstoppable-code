@@ -15,7 +15,6 @@ import {
   openStrictAuthenticatedCloudPage,
 } from '../canopy-cloud/authenticated-cloud-page';
 
-/** Main owns credentials; renderer identity and origin are assertions only. */
 export async function openAuthenticatedCloudPageRequest(
   value: unknown,
 ): Promise<AuthenticatedCloudPageResult> {

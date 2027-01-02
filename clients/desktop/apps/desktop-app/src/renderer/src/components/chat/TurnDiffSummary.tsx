@@ -1,4 +1,5 @@
 import {
+  ListRow,
   ControlButton,
   InlineShareActionSpace,
   SHARE_ACTION_LABEL,
@@ -57,20 +58,11 @@ import {
   useArtifactShareHostAvailable,
 } from '@/stores/shareRequestStore';
 
-/** Where a turn's changed files are shared from; null where they can't be. */
 type ChangedFileShareScope = {
   readonly projectId: string;
   readonly worktreeId: string;
 } | null;
 
-/**
- * The one-file header's artifact source and who can open it (CAN-8241). A
- * card with more than one file shows no share state (CAN-8327). The state is undefined
- * while unknown, for a deleted file, or a file that can't be shared; it is
- * only ever read for a resolved source. `reserved` says the file may be
- * shared, so its state's space is kept until the state arrives (CAN-8327);
- * only a file outside its repository's root gives it back, once.
- */
 function useChangedFileShareState(
   scope: ChangedFileShareScope,
   file: ChangedFileInfo,
@@ -94,7 +86,6 @@ function useChangedFileShareState(
   return { source: resolved.source, state, reserved };
 }
 
-/** Opens the share panel for a changed file, anchored to its Share button. */
 function shareChangedFile(
   source: SharedArtifactSource,
   filename: string,
@@ -112,10 +103,8 @@ function shareChangedFile(
   );
 }
 
-/** How far outside the viewport a one-file header reads its share state. */
 const SHARE_STATE_LOAD_MARGIN = '1200px';
 
-/** The one-file header's Share button (CAN-8222). */
 function ChangedFileShareButton({
   source,
   state,
@@ -143,26 +132,15 @@ function ChangedFileShareButton({
 }
 
 interface TurnDiffSummaryProps {
-  /** Git changes captured for the turn; absent when none. */
   turnDiff?: TurnDiffData;
-  /**
-   * Files the turn created, updated or presented that exist; diffed paths are
-   * not repeated.
-   */
   files?: readonly TurnFileLocation[];
-  /** Chat whose viewer opens created files. */
   fileTarget?: { projectId: string; worktreeId: string; chatId: string };
   turnId?: string;
   isLastTurnGroup: boolean;
   originChatTabId?: string;
-  /**
-   * Clean chat look: rolls the worktree back to before this turn, offered as
-   * the card's "Undo" when the turn can be reset.
-   */
   onUndo?: () => void;
 }
 
-/** The added and removed line counts, the only colors the clean look keeps. */
 function LineCounts({
   insertions,
   deletions,
@@ -231,8 +209,6 @@ function SingleDiffFile({
   shareScope: ChangedFileShareScope;
 }): JSX.Element {
   const filename = getBaseName(file.path);
-  // Every turn's header stays mounted, so it reads only near the viewport;
-  // nothing is observed where it can't show a share state.
   const [header, setHeader] = useState<HTMLSpanElement | null>(null);
   const near = useNearViewport(
     shareScope === null ? null : header,
@@ -249,7 +225,12 @@ function SingleDiffFile({
         disabled={disabled}
         aria-label={`${SINGLE_FILE_VERBS[file.status] ?? 'Edited'} ${filename}`}
         data-turn-files-title=""
-        presentation="turn-file-title"
+        presentation="mcp-card-title"
+        appearance={{
+          text: 'inherit',
+          overflow: 'truncate',
+          whenDisabled: 'plain',
+        }}
         onClick={onOpen}
       >
         {filename}
@@ -263,7 +244,6 @@ function SingleDiffFile({
         />
       ) : (
         share.reserved && (
-          // The Share button's space until its state arrives (CAN-8327).
           <span className="flex min-w-0 max-w-2/5 shrink-0">
             <InlineShareActionSpace dataTestId="turn-changed-file-share-space" />
           </span>
@@ -292,50 +272,35 @@ const FileCard = memo(function FileCard({
     onHover(file, event.currentTarget, event.clientX);
   const onMouseMove = (event: React.MouseEvent<HTMLButtonElement>): void =>
     onMove(event.currentTarget, event.clientX);
-  // Clean chat look: one row per file in the changes card, the folder in a
-  // lighter ink (cut first when the row is short) before the file name, and
-  // the line counts at the far edge. The hover sits inside the list's 4px
-  // inset, with corners nested in the card's 16px ones; 8px of padding
-  // keeps the text on the header's 12px edge.
 
   const folder = file.path.slice(0, file.path.length - baseName.length);
   return (
-    <ControlButton
-      type="button"
+    <ListRow
       onClick={onClick}
       onMouseEnter={onMouseEnter}
       onMouseMove={onMouseMove}
       onMouseLeave={onMouseLeave}
-      presentation="turn-file-row"
       aria-label={file.path}
+      icon={<FileTypeIcon filename={baseName} />}
+      trailing={
+        <LineCounts insertions={file.insertions} deletions={file.deletions} />
+      }
     >
-      <span className="flex min-w-0 flex-1 items-center gap-2">
-        <FileTypeIcon filename={baseName} />
-        <span className="flex min-w-0 flex-1 items-baseline">
-          {(folder !== '' || file.repoName) && (
-            <span className="min-w-0 truncate fg-tertiary">
-              {file.repoName ? `${file.repoName}: ` : ''}
-              {folder}
-            </span>
-          )}
-          <span className="max-w-full shrink-0 truncate fg-primary">
-            {baseName}
+      <span className="flex min-w-0 items-baseline">
+        {(folder !== '' || file.repoName) && (
+          <span className="min-w-0 truncate fg-tertiary">
+            {file.repoName ? `${file.repoName}: ` : ''}
+            {folder}
           </span>
-        </span>
+        )}
+        <span className="max-w-full shrink-0 truncate">{baseName}</span>
       </span>
-      <LineCounts insertions={file.insertions} deletions={file.deletions} />
-    </ControlButton>
+    </ListRow>
   );
 });
 
 const HOVER_CLOSE_DELAY = 150;
 
-/**
- * One collapsible summary per turn: the git changes it made and, beside them,
- * the files it created or presented that git does not list (ignored paths,
- * Cowork and App Advisor outputs). A file the diff already shows has that
- * card as its only home.
- */
 export const TurnDiffSummary = memo(function TurnDiffSummary({
   turnDiff,
   files = NO_FILES,
@@ -356,8 +321,6 @@ export const TurnDiffSummary = memo(function TurnDiffSummary({
         : [],
     [files, turnDiff, fileTarget],
   );
-  // A one-file header shows who can open its artifact where this window can
-  // share it (CAN-8241). A card with more files shows none (CAN-8327).
   const shareControl = useSharedArtifactShareControl(
     useArtifactShareHostAvailable(),
   );
@@ -396,7 +359,6 @@ export const TurnDiffSummary = memo(function TurnDiffSummary({
       (isPairedComputerId(selectedWorktree.projectId) ||
         isPairedComputerId(selectedWorktree.worktreeId)));
 
-  // Auto-collapse when a new turn starts (this group is no longer the last)
   useEffect(() => {
     if (wasLastRef.current && !isLastTurnGroup) {
       setIsExpanded(false);
@@ -408,7 +370,6 @@ export const TurnDiffSummary = memo(function TurnDiffSummary({
     if (!userToggledRef.current) setIsExpanded(defaultExpanded);
   }, [defaultExpanded]);
 
-  // Clean up hover timer on unmount
   useEffect(() => {
     return (): void => {
       clearTimeout(hoverTimerRef.current);
@@ -422,7 +383,6 @@ export const TurnDiffSummary = memo(function TurnDiffSummary({
     setHoveredFile(null);
   }, []);
 
-  // Close popover when section collapses
   useEffect(() => {
     if (!isExpanded) {
       closePopover();
@@ -443,7 +403,6 @@ export const TurnDiffSummary = memo(function TurnDiffSummary({
       updatePreviewSide(el, clientX);
       clearTimeout(hoverTimerRef.current);
       if (hoveredFileRef.current !== null) {
-        // Already showing a popover — switch immediately
         anchorElRef.current = el;
         hoveredFileRef.current = file;
         setHoveredFile(file);
@@ -519,11 +478,8 @@ export const TurnDiffSummary = memo(function TurnDiffSummary({
     if (file && turnDiff) openDiffFile(file);
   }, [openDiffFile, turnDiff]);
 
-  // Clean chat look: a turn that changed exactly one file is the header alone.
   const oneFileHeader = diffCount === 1 && extraFiles.length === 0;
   const showFiles = !oneFileHeader && isExpanded;
-  // Rows render by index so the shared list mounts only those in view: a turn
-  // can touch thousands of files.
   const changedFileRows = useMemo((): TurnChangedFileRows | undefined => {
     const diffFiles = turnDiff?.files;
     if (!showFiles || !diffFiles) return undefined;
@@ -557,11 +513,6 @@ export const TurnDiffSummary = memo(function TurnDiffSummary({
   const otherHeading = formatTurnFilesHeading(extraFiles, { other: true });
 
   const firstFile = turnDiff?.files[0];
-  // Clean chat look: a card after the Codex app's, "Edited 2 files" with the
-  // line counts under it, Undo and View changes, then one row per file. A
-  // turn that changed exactly one file is the header alone, named for that
-  // file: a row repeating it would add nothing. A created file git does not
-  // list takes the same header slot, preserving its preview and reveal actions.
   const singleFile = oneFileHeader ? firstFile : undefined;
   const cleanTitle = singleFile
     ? getBaseName(singleFile.path)
@@ -590,7 +541,6 @@ export const TurnDiffSummary = memo(function TurnDiffSummary({
         )),
       ]
     : [];
-  // The card's one file, git change or output, names its type in the tile.
   const soleFilePath =
     singleFile?.path ?? (totalCount === 1 ? extraFiles[0]?.path : undefined);
   const singleContent = singleFile ? (
@@ -667,7 +617,6 @@ export const TurnDiffSummary = memo(function TurnDiffSummary({
         {outputFiles}
       </TurnFilesSummaryView>
 
-      {/* Hover popover */}
       {hoveredFile && selectedWorktree && turnDiff && (
         <TurnDiffPopover
           file={hoveredFile}

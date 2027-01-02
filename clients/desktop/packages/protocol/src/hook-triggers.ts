@@ -1,9 +1,5 @@
-// Hook trigger catalog shared by the desktop hook runner and the Portal hooks
-// section. Array order is dispatch and display order.
-
 export const WORKTREE_HOOK_TRIGGERS = ['worktree:precommit:failure'] as const;
 
-/** A requeue reports `pr:queue:removed` before `pr:queue:entered`. */
 export const PR_HOOK_TRIGGERS = [
   'pr:create',
   'pr:update:comments',
@@ -60,7 +56,6 @@ export function isHookTriggerName(value: string): value is HookTriggerName {
   return HOOK_TRIGGER_INDEX.has(value);
 }
 
-/** Catalog position of a known trigger; -1 for unknown or custom triggers. */
 export function hookTriggerIndex(triggerName: string): number {
   return HOOK_TRIGGER_INDEX.get(triggerName) ?? -1;
 }

@@ -1,8 +1,3 @@
-/**
- * The Setup layouts for actions whose inputs are plain values (CAN-7836
- * phase 05), each as the inputs its action reads: names, defaults and the
- * values its runner accepts.
- */
 import { THINKING_LEVELS } from '@canopy/protocol/thinking';
 import type { ActionSetupSpec } from './action-setup';
 import type { WorkflowStepInputs } from './ask-an-agent-setup';
@@ -12,10 +7,6 @@ function isSet(inputs: WorkflowStepInputs, key: string): boolean {
   return value !== undefined && String(value).trim() !== '';
 }
 
-/**
- * `expected_status` as the web request runner reads it: a comma list of
- * status codes and inclusive `start-end` ranges.
- */
 export function expectedStatusProblem(text: string): string | null {
   for (const part of text.split(',')) {
     const trimmed = part.trim();
@@ -38,7 +29,6 @@ export function expectedStatusProblem(text: string): string | null {
   return null;
 }
 
-/** Check quality (`builtin/quality-gate`). */
 export const CHECK_QUALITY_SETUP: ActionSetupSpec = {
   action: 'quality-gate',
   fields: [
@@ -79,7 +69,6 @@ export const CHECK_QUALITY_SETUP: ActionSetupSpec = {
       : [],
 };
 
-/** Create pull request (`builtin/github-create-pr`). */
 export const CREATE_PULL_REQUEST_SETUP: ActionSetupSpec = {
   action: 'github-create-pr',
   fields: [
@@ -104,7 +93,6 @@ export const CREATE_PULL_REQUEST_SETUP: ActionSetupSpec = {
       key: 'pr_instructions',
       label: 'Instructions',
       description: 'How to write the title and description.',
-      // Empty is an override of your instructions, not the same as none.
       unsetLabel: 'Use your pull request instructions',
     },
     {
@@ -113,8 +101,6 @@ export const CREATE_PULL_REQUEST_SETUP: ActionSetupSpec = {
       blankOverrides: true,
       label: 'Instructions are',
       defaultLabel: 'Your pull request setting',
-      // With the step's instructions, the action adds them to, or puts them
-      // in place of, its own built-in instructions (not your saved ones).
       options: [
         { value: 'append', label: 'Added to the built-in instructions' },
         {
@@ -128,22 +114,16 @@ export const CREATE_PULL_REQUEST_SETUP: ActionSetupSpec = {
 
 const METHODS = ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD', 'OPTIONS'];
 
-/**
- * Why `fetch` would refuse this header, or null: a name is an HTTP token,
- * and a value is Latin-1 text with no line breaks or NUL.
- */
 export function headerRowProblem(name: string, value: string): string | null {
   if (!/^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/.test(name))
     return `“${name}” isn’t a header name. Use letters, digits and - _ . with no spaces.`;
   if (/[\r\n\0]/.test(value))
     return `The value for “${name}” can’t have line breaks.`;
-  // Sent as bytes: a character past U+00FF (an emoji) can't be.
   if (Array.from(value).some((char) => (char.codePointAt(0) ?? 0) > 0xff))
     return `The value for “${name}” has a character a header can’t send, like an emoji.`;
   return null;
 }
 
-/** Send web request (`builtin/http-request`). */
 export const SEND_WEB_REQUEST_SETUP: ActionSetupSpec = {
   action: 'http-request',
   fields: [
@@ -160,7 +140,6 @@ export const SEND_WEB_REQUEST_SETUP: ActionSetupSpec = {
       key: 'method',
       label: 'Method',
       defaultLabel: 'GET',
-      // The runner reads the method in any case.
       normalize: (value) => value.trim().toUpperCase(),
       options: METHODS.map((method) => ({ value: method, label: method })),
     },
@@ -177,7 +156,6 @@ export const SEND_WEB_REQUEST_SETUP: ActionSetupSpec = {
       key: 'body',
       label: 'Body',
       mono: true,
-      // An empty body is still sent, with its content type.
       unsetLabel: 'Send no body',
     },
     {
@@ -215,7 +193,6 @@ export const SEND_WEB_REQUEST_SETUP: ActionSetupSpec = {
     isSet(inputs, 'body_file')
       ? ['The step sends the file in body_file, which wins over the body here.']
       : [],
-  // Node refuses a GET or HEAD request with a body (an empty one included).
   conflict: (inputs) => {
     const method = String(inputs.method ?? '')
       .trim()
@@ -227,7 +204,6 @@ export const SEND_WEB_REQUEST_SETUP: ActionSetupSpec = {
   },
 };
 
-/** Ask for input (`builtin/request-input`). */
 export const REQUEST_INPUT_SETUP: ActionSetupSpec = {
   action: 'request-input',
   fields: [
@@ -236,7 +212,6 @@ export const REQUEST_INPUT_SETUP: ActionSetupSpec = {
       kind: 'textarea',
       key: 'message',
       label: 'Message',
-      // The action sends the message as one line.
       description: 'Line breaks show as spaces.',
     },
     {
@@ -248,10 +223,6 @@ export const REQUEST_INPUT_SETUP: ActionSetupSpec = {
   ],
 };
 
-/**
- * Run another workflow (`builtin/run-pipeline`). The host fills in its
- * workflows and the chosen one's inputs.
- */
 export const RUN_WORKFLOW_SETUP: ActionSetupSpec = {
   action: 'run-pipeline',
   fields: [
@@ -275,7 +246,6 @@ export const RUN_WORKFLOW_SETUP: ActionSetupSpec = {
       : [],
 };
 
-/** Every action Setup spec, by the bundled action it edits. */
 export const ACTION_SETUP_SPECS: readonly ActionSetupSpec[] = [
   CHECK_QUALITY_SETUP,
   CREATE_PULL_REQUEST_SETUP,

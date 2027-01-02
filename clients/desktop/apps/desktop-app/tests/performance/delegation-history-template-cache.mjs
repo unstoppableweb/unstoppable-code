@@ -130,9 +130,7 @@ export function watchDelegationHistoryExit(entries, onSignal) {
           owned.push(entry.directory);
           continue;
         }
-      } catch {
-        // An unreadable entry is also unverified.
-      }
+      } catch {}
       unverified.push(entry.directory);
     }
     const safe = owned.filter(

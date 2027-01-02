@@ -72,17 +72,7 @@ type WorkspaceCrudAction =
 
 type WorktreeCrudAction = 'create' | 'update' | 'archive' | 'delete' | 'repair';
 
-type StandaloneProjectCrudAction =
-  | 'create'
-  | 'update'
-  | 'delete'
-  | 'import'
-  | 'export';
-
-type StandaloneFeatureAction =
-  | 'create_chat'
-  | 'export_project'
-  | 'resume_archive';
+type StandaloneProjectCrudAction = 'create' | 'update' | 'delete';
 
 interface WorkspaceTotals {
   workspace_total: number;
@@ -103,11 +93,11 @@ interface StandaloneProjectTotals {
   standalone_note_total: number;
   standalone_prompt_total: number;
   standalone_attachment_total: number;
-  project_chat_total?: number;
-  project_archived_chat_total?: number;
-  project_note_total?: number;
-  project_prompt_total?: number;
-  project_attachment_total?: number;
+  project_chat_total: number;
+  project_archived_chat_total: number;
+  project_note_total: number;
+  project_prompt_total: number;
+  project_attachment_total: number;
 }
 
 interface StandaloneProjectCounts {
@@ -132,9 +122,7 @@ let standaloneProjectCountsCache:
 
 function scheduleTelemetry(task: () => Promise<void>): void {
   const run = (): void => {
-    void task().catch(() => {
-      // Telemetry collection is best-effort and must never affect app behavior.
-    });
+    void task().catch(() => {});
   };
 
   setImmediate(run);
@@ -149,13 +137,9 @@ function emitTelemetryOperation(
     const operationKey = createDesktopInstrumentationOperationKey(
       `${name}:${seed}:${Date.now()}`,
     );
-    // Instrumentation exposes operation APIs rather than a counter/event API;
-    // a finished product operation becomes one PostHog event.
     startDesktopOperation(name, { operationKey, context });
     succeedDesktopOperation(name, { operationKey, context });
-  } catch {
-    // Instrumentation must never affect the app path.
-  }
+  } catch {}
 }
 
 async function readCachedSidebarItems(): Promise<SidebarItem[]> {
@@ -263,10 +247,6 @@ async function collectStandaloneProjectCounts(
       listPrompts(projectId).catch(() => []),
       listAttachments(projectId).catch(() => []),
     ]);
-  // Counts are catalog reads, not scope admission: the metadata-only
-  // catalog never loads or migrates a Work Entry's chat scope, and entries
-  // are read one at a time so a large workspace never spills every legacy
-  // transcript to scratch at once.
   const chatIds = new Set<string>();
   const archiveIds = new Set(legacyArchives.map((archive) => archive.chatId));
   for (const entryId of [...entryIds, COWORK_HOME_WORKTREE_ID]) {
@@ -320,14 +300,12 @@ async function readCachedStandaloneProjectCounts(): Promise<
 }
 
 async function collectStandaloneProjectTotals(
-  projectId?: string,
+  projectId: string,
 ): Promise<StandaloneProjectTotals> {
   const countedProjects = await readCachedStandaloneProjectCounts();
   const projectIds = countedProjects.map((entry) => entry.id);
 
-  const selected = projectId
-    ? countedProjects.find((entry) => entry.id === projectId)
-    : undefined;
+  const selected = countedProjects.find((entry) => entry.id === projectId);
 
   return {
     standalone_project_total: projectIds.length,
@@ -359,24 +337,16 @@ async function collectStandaloneProjectTotals(
           project_prompt_total: selected.counts.prompt_total,
           project_attachment_total: selected.counts.attachment_total,
         }
-      : projectId
-        ? {
-            project_chat_total: 0,
-            project_archived_chat_total: 0,
-            project_note_total: 0,
-            project_prompt_total: 0,
-            project_attachment_total: 0,
-          }
-        : {}),
+      : {
+          project_chat_total: 0,
+          project_archived_chat_total: 0,
+          project_note_total: 0,
+          project_prompt_total: 0,
+          project_attachment_total: 0,
+        }),
   };
 }
 
-/**
- * Emit the onboarding profile answers (CAN-1009) when a preference save
- * changes them. Context carries only the bounded enum ids — the free-text
- * detail/intent preferences are user-authored content and must never reach
- * instrumentation (see docs/desktop-instrumentation.md privacy rules).
- */
 export function recordOnboardingProfileTelemetry(options: {
   previous: Pick<PreferencesData, 'attributionSource' | 'profileRole'>;
   next: Pick<PreferencesData, 'attributionSource' | 'profileRole'>;
@@ -409,12 +379,6 @@ export function recordOnboardingProfileTelemetry(options: {
   });
 }
 
-/**
- * Emit an activation campaign outcome (CAN-1967). Context carries bounded
- * enum ids only — campaign id, outcome, suppression reason, destination page.
- * Notification copy is user-facing marketing text and must never reach
- * instrumentation (see docs/desktop-instrumentation.md privacy rules).
- */
 export function recordActivationCampaignTelemetry(options: {
   campaignId: string;
   outcome: 'delivered' | 'suppressed' | 'clicked';
@@ -439,7 +403,6 @@ export function recordActivationCampaignTelemetry(options: {
 }
 
 export interface GitShippingTelemetryInput {
-  /** Internal workspace lookup only; never sent or used in operation keys. */
   projectId: string;
   source?: unknown;
   flow:
@@ -452,7 +415,6 @@ export interface GitShippingTelemetryInput {
   repoCount: number;
 }
 
-/** Untrusted request attribution is metadata, never an authorization input. */
 function normalizeGitShippingSource(
   source: unknown,
 ): 'manual' | 'chat' | 'pipeline' {
@@ -465,7 +427,6 @@ function recordGitShippingTelemetry(
   options: GitShippingTelemetryInput,
 ): void {
   try {
-    // Snapshot before scheduling; callers may continue with unrelated work.
     const { projectId, flow, repoCount } = options;
     const source = normalizeGitShippingSource(options.source);
     if (
@@ -491,7 +452,6 @@ function recordGitShippingTelemetry(
         type === 'single-repo' || type === 'multi-repo' || type === 'cowork'
           ? type
           : 'unknown';
-      // Recheck after asynchronous lookup before consuming the durable claim.
       if (!isDesktopPostHogOperationCaptureEnabled()) return;
       const first = await recordPostHogShippingMilestone(kind).catch(
         () => undefined,
@@ -504,9 +464,7 @@ function recordGitShippingTelemetry(
         ...(first === undefined ? {} : { is_install_first: first }),
       });
     });
-  } catch {
-    // Scheduler and malformed input failures cannot change a git outcome.
-  }
+  } catch {}
 }
 
 export function recordGitCommitTelemetry(
@@ -531,7 +489,6 @@ export function recordPullRequestMergedTelemetry(
   recordGitShippingTelemetry('merge', 'canopy.pull_request_merge', options);
 }
 
-/** A confirmed connection; startup observations only establish a baseline. */
 export function recordProviderAccountConnectTelemetry(
   options: ProviderConnectionEvent,
 ): void {
@@ -565,11 +522,6 @@ export function recordProviderAccountConnectTelemetry(
   });
 }
 
-/**
- * Emit a repeat-task skill suggestion event (CAN-385) from main. Banner and
- * modal actions carry the occurrence count; a scan carries its outcome and
- * candidate count. Never prompts, titles, skill names or owners.
- */
 export function recordSkillSuggestionTelemetry(
   options:
     | {
@@ -597,11 +549,6 @@ export function recordSkillSuggestionTelemetry(
   });
 }
 
-/**
- * Records each confirmed sign-in from the provider auth and Cursor account
- * feeds. The subscribe functions are passed in to keep this module light;
- * the provider feed replays a sign-in confirmed before this subscribes.
- */
 export function startProviderAccountConnectTelemetry(feeds: {
   subscribeProviderAuth: (
     listener: (event: ConfirmedProviderAuthEvent) => void,
@@ -673,13 +620,13 @@ export function recordWorktreeCrudTelemetry(options: {
 
 export function recordStandaloneProjectCrudTelemetry(options: {
   action: StandaloneProjectCrudAction;
-  projectId?: string;
+  projectId: string;
   chatDisposition?: string;
 }): void {
   scheduleTelemetry(async () => {
     emitTelemetryOperation(
       STANDALONE_PROJECT_CRUD_OPERATION,
-      `${options.action}:${options.projectId ?? 'all'}:${options.chatDisposition ?? ''}`,
+      `${options.action}:${options.projectId}:${options.chatDisposition ?? ''}`,
       {
         action: options.action,
         ...(options.chatDisposition
@@ -692,25 +639,17 @@ export function recordStandaloneProjectCrudTelemetry(options: {
 }
 
 export function recordStandaloneFeatureTelemetry(options: {
-  action: StandaloneFeatureAction;
+  action: 'resume_archive';
   projectId: string;
-  itemKind?: 'chat' | 'project';
-  itemCount?: number;
-  wasUpdate?: boolean;
+  itemKind: 'chat';
 }): void {
   scheduleTelemetry(async () => {
     emitTelemetryOperation(
       STANDALONE_FEATURE_OPERATION,
-      `${options.action}:${options.projectId}:${options.itemKind ?? ''}`,
+      `${options.action}:${options.projectId}:${options.itemKind}`,
       {
         action: options.action,
-        ...(options.itemKind ? { item_kind: options.itemKind } : {}),
-        ...(typeof options.itemCount === 'number'
-          ? { item_count: options.itemCount }
-          : {}),
-        ...(typeof options.wasUpdate === 'boolean'
-          ? { was_update: options.wasUpdate }
-          : {}),
+        item_kind: options.itemKind,
         ...(await collectStandaloneProjectTotals(options.projectId)),
       },
     );
@@ -766,9 +705,7 @@ export function recordInviteSendTelemetry(
       ...(input.delivery === undefined ? {} : { delivery: input.delivery }),
     };
     scheduleAcquisitionOperation('canopy.invite_send', context);
-  } catch {
-    /* Telemetry never changes a confirmed invitation. */
-  }
+  } catch {}
 }
 
 export interface InviteAcceptTelemetryInput {
@@ -790,7 +727,6 @@ export function recordInviteAcceptTelemetry(
       accept_surface: input.acceptSurface,
     };
     if (!validAcquisitionContext('canopy.invite_accept', context)) return;
-    // Begin a read now, never identity creation. Fence deferred work against reset.
     const observedIdentity = readPostHogIdentityKey().catch(() => undefined);
     const observedAt = Date.now();
     scheduleTelemetry(async () => {
@@ -820,9 +756,7 @@ export function recordInviteAcceptTelemetry(
       inviteAcceptanceOrder = next.catch(() => undefined);
       await next;
     });
-  } catch {
-    /* Metadata, hashing and scheduling are all best effort. */
-  }
+  } catch {}
 }
 
 const REMOTE_CONTROL_OPERATIONS = {
@@ -836,19 +770,13 @@ const REMOTE_CONTROL_OPERATIONS = {
   DesktopOperationName
 >;
 
-/**
- * Records one Remote Control host event (`remote_control:*`). Only the fixed
- * enum fields of the event leave this function.
- */
 export function recordRemoteControlTelemetry(
   input: RemoteControlTelemetryEvent,
 ): void {
   try {
     const { event, ...context } = input;
     scheduleAcquisitionOperation(REMOTE_CONTROL_OPERATIONS[event], context);
-  } catch {
-    /* Telemetry never affects Remote Control. */
-  }
+  } catch {}
 }
 
 export function recordOrganizationCreateTelemetry(input: {
@@ -862,9 +790,7 @@ export function recordOrganizationCreateTelemetry(input: {
       invite_included: input.inviteIncluded,
       project_count: input.projectCount,
     });
-  } catch {
-    /* Preserve the authoritative creation result. */
-  }
+  } catch {}
 }
 
 export function startRemotePairingTelemetry(
@@ -926,9 +852,7 @@ export function startRemotePairingTelemetry(
                 options,
               );
           });
-        } catch {
-          /* First terminal transition still wins when capture fails. */
-        }
+        } catch {}
       },
     };
   } catch {
@@ -936,7 +860,6 @@ export function startRemotePairingTelemetry(
   }
 }
 
-/** Only numeric measurements; no paths, filenames, labels or memory text. */
 export function recordMemoryConsolidationTelemetry(
   metrics: MemoryConsolidationMetrics,
 ): void {

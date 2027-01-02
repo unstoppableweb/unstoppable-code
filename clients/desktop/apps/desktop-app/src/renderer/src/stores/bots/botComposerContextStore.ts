@@ -1,22 +1,17 @@
+import { rememberReturnedInputs } from '../chat/local-refusal';
 import { create } from 'zustand';
 import type { AppAdvisorBotContextProject } from '@canopy/desktop-shared/types';
 
-/**
- * The project chip in a custom Bot's composer (BOTS-09, 02-product-and-ux.md
- * › Project context chip), keyed by the Bot's project. Opening the Bot from a
- * pinned project row sets it; the next message takes it as its hidden
- * `contextProjectId`, so it never sticks to the chat. Renderer memory only.
- */
 interface BotComposerContextState {
   readonly contexts: Readonly<Record<string, AppAdvisorBotContextProject>>;
-  /** Shows the chip, replacing an earlier one. */
   set: (botProjectId: string, project: AppAdvisorBotContextProject) => void;
-  /** The chip's remove button. */
   clear: (botProjectId: string) => void;
-  /** Removes and returns the chip for the message being sent. */
   take: (botProjectId: string) => AppAdvisorBotContextProject | undefined;
-  /** Gives a refused send's chip back, unless a newer one replaced it. */
-  restore: (botProjectId: string, project: AppAdvisorBotContextProject) => void;
+  restore: (
+    botProjectId: string,
+    project: AppAdvisorBotContextProject,
+    owner?: number,
+  ) => void;
 }
 
 function without(
@@ -45,9 +40,11 @@ export const useBotComposerContextStore = create<BotComposerContextState>(
       if (project !== undefined) get().clear(botProjectId);
       return project;
     },
-    restore: (botProjectId, project): void => {
+    restore: (botProjectId, project, owner): void => {
       if (get().contexts[botProjectId] !== undefined) return;
-      get().set(botProjectId, project);
+      const restored = { ...project };
+      rememberReturnedInputs(owner, [restored]);
+      get().set(botProjectId, restored);
     },
   }),
 );

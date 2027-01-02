@@ -23,9 +23,6 @@ const INTENT_FAMILIES = [
   'special',
 ];
 
-// Engine color strings round sRGB channels and alpha for output. Allow the
-// resulting sub-hundredth contrast drift when rechecking those serialized
-// values in the Canopy adapter.
 const SERIALIZED_CONTRAST_EPSILON = 0.005;
 const SOLID_CONTROL_CONTRAST_RATIO = 4.5;
 
@@ -51,10 +48,6 @@ const SURFACE_SHADOW_RING_TOKENS = new Set(
   ['xs', 'sm', 'md', 'lg', 'xl'].map((size) => `shadow-surface-${size}`),
 );
 
-// The engine aims tertiary text at 3.4:1 and intent inks at 3:1. Canopy holds
-// text to WCAG AA, including on the hover, selection and popover fills that
-// rows sit on. Light-mode intent inks keep the engine target: small text uses
-// the -strong inks below instead (docs/design/colors.md).
 const TEXT_CONTRAST_RATIO = 4.5;
 const PAGE_SURFACES = ['surface-base', 'surface-primary', 'surface-secondary'];
 const STRONG_INKS = Object.freeze({
@@ -64,15 +57,10 @@ const STRONG_INKS = Object.freeze({
   'fg-destructive-strong': 'destructive',
   'fg-special-strong': 'special',
 });
-// Light strong inks never get paler than the step they first shipped with.
 const LIGHT_STRONG_INK_MIN_STEP = 600;
-// Info is not an engine intent: it uses the blue scale at the steps fg-blue
-// uses, and its tint is the ink at 16% (bg-info-subtle in canopy-tokens-core.css).
 const INFO_INK_STEP = Object.freeze({ light: 600, dark: 300 });
 const INFO_TINT_ALPHA = 0.16;
 
-// Engine tokens nothing in Canopy reads. The engine draws them from a fixed
-// blue, so in a green-accent theme they would not match the accent anyway.
 const UNUSED_ENGINE_TOKENS = new Set([
   'glow-accent-hover',
   'glow-accent-pressed',
@@ -124,12 +112,7 @@ function displayP3Value(value) {
   return new Color(value).to('p3').toString({ precision: 6 });
 }
 
-// The engine builds each scale at one hue in wide gamut, then clips it to
-// sRGB, which can turn the sRGB hue far enough that one scale reads as two
-// colors (cyan 950 looks blue). Past this spread, Canopy maps the wide-gamut
-// stops into sRGB by lowering chroma only, so sRGB keeps the P3 hue.
 const SCALE_HUE_SPREAD_LIMIT = 20;
-// Stops paler than this have no reliable hue after 8-bit rounding.
 const SCALE_HUE_MIN_CHROMA = 0.04;
 
 function srgbHueSpread(stops) {
@@ -276,9 +259,6 @@ function canonicalizeEngineCssReferences(value) {
   );
 }
 
-// Dark floating surfaces (menus, popovers, dialogs) sit on near-black chrome
-// where the engine's grey perimeter disappears. Light them from the top and
-// outline them in black so the edge reads on both the sidebar and the canvas.
 const DARK_FLOATING_SHADOW_TOKEN = 'shadow-surface-xl';
 const DARK_FLOATING_SHADOW_EDGE =
   'inset 0 .5px 0 0 #ffffff38, inset 0 0 0 .5px #ffffff1a, 0 0 0 .5px #00000099, ';
@@ -296,9 +276,6 @@ function applyDarkFloatingShadowPolicy(value) {
   return `${DARK_FLOATING_SHADOW_EDGE}${elevationLayers}`;
 }
 
-// Black drop layers vanish on dark fills, and the engine's warm-grey ring takes
-// on the tint of whatever sits behind it. Dark in-page surfaces (raised cards)
-// wear one neutral white ring instead, the same edge the floating policy uses.
 const DARK_IN_PAGE_SHADOW = 'inset 0 0 0 .5px #ffffff1a';
 
 function applyCanopyShadowPolicy(tokenName, value, mode) {
@@ -451,10 +428,6 @@ function resolveSharedIntentBindings({
   }
 }
 
-/**
- * Replace a swatch that repeats an earlier one, per the swatch policy. The
- * replacement must pass the swatch's own contrast constraints.
- */
 function resolveDistinctSwatches({
   bindings,
   candidateMap,
@@ -482,8 +455,6 @@ function resolveDistinctSwatches({
     );
     for (const family of SWATCH_POLICY.replacementFamilies) {
       if (familiesInUse.has(family)) continue;
-      // The step nearest the replaced swatch's lightness that clears the
-      // others, so the swatches keep an even weight.
       let best = null;
       for (const candidate of candidateMap.get(tokenName) ?? []) {
         if (!candidate.primitive?.startsWith(`${family}-`)) continue;
@@ -557,7 +528,6 @@ function textBackgrounds(bindings, primitives) {
   const pages = PAGE_SURFACES.map(value);
   return {
     pages,
-    // Page hover, selected row, and hover inside a card or popover.
     rows: [
       ...pages,
       over('surface-muted', 'surface-base'),
@@ -572,8 +542,6 @@ function textBackgrounds(bindings, primitives) {
   };
 }
 
-// Neutral inks are engine literals, not scale steps: move lightness only,
-// keeping chroma and hue, until the ink clears every background.
 function literalInkClearing(binding, backgrounds, mode) {
   const [lightness, chroma, hue] = new Color(binding.srgb).to('oklch').coords;
   const direction = mode === 'dark' ? 1 : -1;
@@ -617,8 +585,6 @@ function stepOf(primitiveName) {
   return Number(primitiveName.slice(primitiveName.lastIndexOf('-') + 1));
 }
 
-// Walk a scale from startStep toward more contrast; return the first step
-// whose ink clears every background backgroundsFor() names for it.
 function firstClearingStep(
   primitives,
   family,
@@ -644,7 +610,6 @@ function firstClearingStep(
   );
 }
 
-// Inks for small text and for text on intent tints, solved per theme.
 function resolveTextInks(bindings, primitives, mode) {
   const backgrounds = textBackgrounds(bindings, primitives);
   const inks = {};
@@ -727,9 +692,6 @@ export function buildThemeTokenGraph(theme, radius, options = {}) {
       background,
       requiredRatio: Math.max(requiredRatio, SOLID_CONTROL_CONTRAST_RATIO),
     }));
-  // Solid intent controls use white content in the UI Kit. Feed that fixed
-  // foreground into the solver so it can choose accessible surface primitives
-  // instead of overwriting a validated foreground after resolution.
   const emphasisCandidates = [EMPHASIS_FOREGROUND_BINDING];
 
   let emphasisResolved = false;
@@ -809,10 +771,6 @@ export function buildThemeTokenGraph(theme, radius, options = {}) {
     bindings[tokenName] = candidate;
   }
 
-  // UI-Kit defines each intent's surface, foreground, muted fill, and line
-  // from one shared color. Resolve those roles as a group when snapping to a
-  // canonical primitive so the alias relationship and every contrast rule
-  // survive together; only the role-specific alpha may differ.
   resolveSharedIntentBindings({
     bindings,
     candidateMap,
@@ -821,7 +779,6 @@ export function buildThemeTokenGraph(theme, radius, options = {}) {
     primitives,
   });
 
-  // UI-Kit repeats a swatch hue in themes whose accent matches a status hue.
   resolveDistinctSwatches({
     bindings,
     candidateMap,
@@ -915,8 +872,6 @@ export function buildThemeTokenGraph(theme, radius, options = {}) {
     cssBindings[canonicalName] = cssBinding;
     displayP3CssBindings[canonicalName] = displayP3CssBinding;
   }
-  // UI-Kit aliases the chart series to `categorical-*`, which repeats hues
-  // in some themes. Canopy binds them to a fixed, checked set of primitives.
   const chartPrimitives = CHART_CATEGORICAL_PRIMITIVES[theme.mode];
   generatedChartCategoricalTokenNames.forEach((chartName, index) => {
     const primitiveName = chartPrimitives[index];

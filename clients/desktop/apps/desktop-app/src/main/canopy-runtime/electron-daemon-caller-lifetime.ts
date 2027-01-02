@@ -1,14 +1,3 @@
-/**
- * The document lifetime that owns a trusted caller's daemon session.
- *
- * One owner signal per sender object (a renderer `WebContents`). Its current
- * document retires, aborting the signal, when the sender is destroyed, its
- * renderer process is gone, or a main-frame navigation commits. A navigation
- * that starts but never commits, a same-document navigation and subframe
- * navigations leave it current. Nothing is keyed by principal or numeric id,
- * so a sender that reuses a destroyed sender's id holds its own owner.
- */
-
 export type CallerLifetimeEvent =
   | 'destroyed'
   | 'render-process-gone'
@@ -21,19 +10,11 @@ export interface CallerLifetimeSender {
 }
 
 export interface ElectronDaemonCallerLifetime {
-  /** The sender's current document owner; already aborted once it is gone. */
   ownerFor(sender: CallerLifetimeSender): AbortSignal;
-  /**
-   * Aborts every current owner without retiring documents; each sender's next
-   * `ownerFor` returns a fresh owner. Closes sessions when a route turns off.
-   */
   renewAll(): void;
-  /** Quit: retires every document and refuses new owners. */
   disposeAll(): void;
 }
 
-// `did-navigate` fires for committed main-frame loads only; in-page and
-// subframe navigations use other events.
 const RETIRING_EVENTS: readonly CallerLifetimeEvent[] = [
   'destroyed',
   'render-process-gone',

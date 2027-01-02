@@ -1,10 +1,3 @@
-// The local last-sent marker of the usage analytics opt-out ping: one UTC
-// date in `userData`, written only after the ping got a 2xx. It holds no id.
-// A missing file is the normal "never sent"; any other failure is
-// `unreadable`. A damaged file that is a regular file also reports the UTC
-// date it was last replaced, so the ping can tell "not sent today" (replaced
-// before today) from "unknown for today" instead of staying silent forever.
-
 import {
   mkdir,
   readFile,
@@ -33,7 +26,6 @@ function isMissingFile(error: unknown): boolean {
   );
 }
 
-/** The marker's bytes, or null when they aren't a version-1 marker. */
 function parseMarker(text: string): string | null {
   let parsed: unknown;
   try {
@@ -54,7 +46,6 @@ function parseMarker(text: string): string | null {
   return null;
 }
 
-/** The UTC date a regular file was last replaced, or null. */
 async function lastWrittenUtcDate(filePath: string): Promise<string | null> {
   try {
     const info = await stat(filePath);
@@ -100,7 +91,6 @@ export function createFileOptOutMarkerStore(
         );
         await rename(tempPath, target);
       } catch (error) {
-        // Leave no stray temporary file behind a failed write.
         await unlink(tempPath).catch(() => undefined);
         throw error;
       }

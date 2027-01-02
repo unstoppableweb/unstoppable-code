@@ -4,14 +4,17 @@ import { isNativeError } from 'node:util/types';
 import type { LinuxPackageStatus } from '@canopy/desktop-shared/types';
 import { observePacmanEntries } from './linux-manual-update';
 
-export function pacmanKeyringFiles(
-  name: string,
-  keyringsDir = '/usr/share/pacman/keyrings',
-): { key: string; trusted: string; revoked: string } {
+const KEYRINGS_DIR = '/usr/share/pacman/keyrings';
+
+export function pacmanKeyringFiles(name: string): {
+  key: string;
+  trusted: string;
+  revoked: string;
+} {
   return {
-    key: join(keyringsDir, `${name}.gpg`),
-    trusted: join(keyringsDir, `${name}-trusted`),
-    revoked: join(keyringsDir, `${name}-revoked`),
+    key: join(KEYRINGS_DIR, `${name}.gpg`),
+    trusted: join(KEYRINGS_DIR, `${name}-trusted`),
+    revoked: join(KEYRINGS_DIR, `${name}-revoked`),
   };
 }
 
@@ -85,19 +88,16 @@ async function keyringSignature(
 
 export async function readPacmanKeyringStatus({
   pacmanDir,
-  keyringsDir,
   name,
   firstLock,
 }: {
   pacmanDir: string;
-  keyringsDir?: string;
   name: string;
-  // The status read uses this same initial observation for its lock age.
   firstLock?: PacmanLockObservation;
 }): Promise<LinuxPackageStatus['keyring']> {
   if ((firstLock ?? (await observePacmanLock(pacmanDir))).state !== 'absent')
     return 'unknown';
-  const { key, trusted, revoked } = pacmanKeyringFiles(name, keyringsDir);
+  const { key, trusted, revoked } = pacmanKeyringFiles(name);
   const localDir = join(pacmanDir, 'local');
   const packageName = `${name}-keyring`;
   const keyringFiles = [key, trusted, revoked];

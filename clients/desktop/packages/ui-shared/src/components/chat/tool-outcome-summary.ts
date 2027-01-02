@@ -6,10 +6,8 @@ import {
   toolDenialHeading,
 } from './tool-denial';
 
-/** The reason for an errored step whose output says nothing readable. */
 export const TOOL_ERROR_FALLBACK_REASON = 'Ran into an error';
 
-/** The reason for a blocked step whose output names no known source. */
 export const TOOL_BLOCKED_FALLBACK_REASON = 'Blocked by a safety check';
 
 const MAX_REASON_LENGTH = 120;
@@ -17,10 +15,6 @@ const MAX_REASON_LENGTH = 120;
 const ESC = String.fromCharCode(27);
 const BEL = String.fromCharCode(7);
 
-/**
- * CSI and OSC terminal escape sequences, built without a control literal. An
- * OSC (a hyperlink, say) ends at BEL or at ST (`ESC \`).
- */
 const ANSI_ESCAPE = new RegExp(
   `${ESC}(?:\\[[0-9;?]*[ -/]*[@-~]|\\][^${BEL}${ESC}]*(?:${BEL}|${ESC}\\\\)?)`,
   'g',
@@ -29,15 +23,8 @@ const ANSI_ESCAPE = new RegExp(
 const EXIT_CODE_LINE = /^exit code\b/i;
 const EXIT_CODE_ANYWHERE = /\bexit code\b/i;
 
-/** A line with nothing to read: only punctuation or brackets. */
 const PUNCTUATION_ONLY = /^[\p{P}\p{S}\s]*$/u;
 
-/**
- * One short line saying what an errored step complained about, for the turn
- * outcome tooltip. Bash results lead with `Exit code N` and put stderr last,
- * so that line is dropped and the last remaining line is taken; other output
- * gives its first line. The result never contains an exit code.
- */
 export function summarizeToolError(output: string | undefined): string {
   if (output == null) return TOOL_ERROR_FALLBACK_REASON;
   const lines = stripHookErrorPrefix(output)
@@ -55,8 +42,6 @@ export function summarizeToolError(output: string | undefined): string {
   ) {
     return TOOL_ERROR_FALLBACK_REASON;
   }
-  // By code point, so truncation never splits an emoji or other astral
-  // character into a stray half.
   const characters = Array.from(chosen);
   return characters.length > MAX_REASON_LENGTH
     ? `${characters
@@ -66,11 +51,6 @@ export function summarizeToolError(output: string | undefined): string {
     : chosen;
 }
 
-/**
- * The tooltip's reason line for one outcome step: who stopped a blocked
- * call, what an errored one complained about, or why one was interrupted
- * (naming the app only for a known restart).
- */
 export function summarizeToolOutcome(
   step: Pick<TurnOutcomeStepDetail, 'outcome' | 'output' | 'interruption'>,
   brandAppName?: string,

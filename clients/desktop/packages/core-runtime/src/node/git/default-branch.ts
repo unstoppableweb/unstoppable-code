@@ -9,32 +9,21 @@ import {
   type InvalidRemoteDefaultSource,
 } from './ref-name';
 
-/** Recorded remote knowledge counts as fresh for this long. */
 export const GIT_DEFAULT_BRANCH_HINT_TTL_MS = 5 * 60_000;
 
-/** A recorded remote default branch for the repository's identity. */
 export interface GitDefaultBranchHint {
   defaultBranch: string;
-  /** ISO 8601 time the remote value was observed. */
   resolvedAt: string;
 }
 
-/**
- * The read-only facts default-branch selection consults, in precedence
- * order. Each read is best effort: a rejection counts as "no answer".
- */
 export interface GitDefaultBranchFacts {
   readHint(): Promise<GitDefaultBranchHint | null>;
-  /** The live remote HEAD (`ls-remote --symref origin HEAD`). */
   readRemoteHead(): Promise<string | null>;
-  /** Local `refs/remotes/origin/HEAD`. */
   readLocalOriginHead(): Promise<string | null>;
-  /** The first existing `origin/{main,master,develop}`, without the network. */
   readConventional(): Promise<string | null>;
 }
 
 export interface GitDefaultBranchSelection {
-  /** Only a valid branch name; an invalid reported name counts as no answer. */
   defaultBranch: GitRefName | null;
   source: WorkerGitDefaultBranchSource | null;
 }
@@ -54,8 +43,6 @@ export function isGitDefaultBranchHintFresh(
 const orNull = <Value>(read: Promise<Value | null>): Promise<Value | null> =>
   read.catch(() => null);
 
-// CAN-7169: every source is remote-derived or recorded from one, so a name Git
-// would not accept as a branch is no answer, never an argument.
 const branchOrNull = async (
   read: Promise<string | null>,
   source: InvalidRemoteDefaultSource,
@@ -64,12 +51,6 @@ const branchOrNull = async (
   return name === null ? null : parseRemoteDefaultBranch(name, source);
 };
 
-/**
- * Selects the default branch without side effects. Fresh recorded knowledge
- * wins; otherwise the live remote HEAD, the local origin/HEAD, older recorded
- * knowledge, then the conventional names. `allowRemoteLookup: false` skips
- * the network and trusts recorded knowledge of any age.
- */
 export async function selectGitDefaultBranch(
   facts: GitDefaultBranchFacts,
   options: { now: number; allowRemoteLookup?: boolean },
@@ -108,14 +89,6 @@ export async function selectGitDefaultBranch(
     ? { defaultBranch: conventional, source: 'conventional' }
     : { defaultBranch: null, source: null };
 }
-
-/**
- * The advisory default-branch freshness store (`git-default-branch-freshness.json`
- * in the data root). CAN-9912: the daemon records remote-verified defaults and
- * Electron main reads them, so every read goes to disk (no process cache), and
- * every write re-reads the file before replacing it atomically. Writes to one
- * file are serialized within a process.
- */
 
 const FILE_VERSION = 2;
 const MAX_ENTRIES = 2_000;
@@ -165,10 +138,6 @@ function parseEntry(value: unknown): PersistedEntry | null {
     : null;
 }
 
-/**
- * Missing, corrupt and legacy (version 1) files read as empty; the next
- * record replaces them.
- */
 async function load(filePath: string): Promise<Entries> {
   const entries: Entries = {};
   let parsed: unknown;
@@ -220,7 +189,6 @@ function serialized<T>(filePath: string, task: () => Promise<T>): Promise<T> {
   return next;
 }
 
-/** The identity-matched entry, read from disk after this process's pending writes. */
 export async function readGitDefaultBranchFreshnessAt(
   filePath: string,
   identity: GitDefaultBranchFreshnessIdentity,
@@ -248,7 +216,6 @@ export function recordGitDefaultBranchAt(
   },
 ): Promise<void> {
   return serialized(filePath, async () => {
-    // All repositories under this data root wait on this one file.
     args.signal?.throwIfAborted();
     const entries = await load(filePath);
     entries[sha256(args.identity.commonDir)] = {

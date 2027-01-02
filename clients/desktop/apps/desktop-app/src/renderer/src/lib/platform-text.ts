@@ -1,16 +1,3 @@
-/**
- * Platform-aware text resolution for the renderer.
- *
- * Visible copy that differs across platforms (e.g. "Show in Finder" on macOS
- * vs. "Show in File Explorer" on Windows) is expressed as a typed
- * `PlatformText<T>` value: either a plain `T`, or an object with a `default`
- * key plus optional per-platform overrides. `resolvePlatformText` picks the
- * platform-specific value when one is defined, falling back to the default.
- *
- * Callers should pass complete, ready-to-display strings per platform. Never
- * assemble user-facing sentences from fragments.
- */
-
 type Platform = NodeJS.Platform;
 
 export type PlatformText<T = string> =
@@ -28,17 +15,6 @@ function isPlatformTextObject<T>(
   );
 }
 
-/**
- * Resolve a platform-aware text value to the string (or value of `T`) to
- * display.
- *
- * - If `value` is a plain `T`, it is returned unchanged.
- * - If `value` has an entry for `platform`, that entry wins.
- * - Otherwise `value.default` is returned.
- *
- * The input is never mutated. If `platform` is `undefined` (e.g. preload
- * hasn't populated `window.platform` yet), the default is used.
- */
 export function resolvePlatformText<T>(
   value: PlatformText<T>,
   platform: Platform | undefined = typeof window !== 'undefined'
@@ -62,15 +38,6 @@ export function resolvePlatformText<T>(
   return value.default;
 }
 
-/**
- * Shorthand for `resolvePlatformText(value)` that uses `window.platform`.
- *
- * Prefer this in component bodies — it keeps call sites concise:
- *
- * ```tsx
- * <button>{pt(uiText.shellIntegration.addButton)}</button>
- * ```
- */
 export function pt<T>(value: PlatformText<T>): T {
   return resolvePlatformText(value);
 }

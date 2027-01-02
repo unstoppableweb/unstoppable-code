@@ -28,43 +28,28 @@ import {
   type ConsolidationRunTracker,
 } from './run-tracker';
 
-/** Grants a leased caller needs for consolidation run and rebuild. */
 export const CORE_MEMORY_CONSOLIDATION_RUN_CALLER_GRANTS = [
   MEMORY_GRANTS.read,
   MEMORY_GRANTS.write,
 ] as const;
 
-/** Operations served by the consolidation run/rebuild module (CAN-9910 M2b). */
 export const CORE_MEMORY_CONSOLIDATION_RUN_OPERATIONS = [
   'core.memory.consolidation.run',
   'core.memory.consolidation.rebuild',
 ] as const;
 
 export interface CoreMemoryConsolidationRunModuleOptions {
-  /** The data root Electron main keeps its device-local memory under. */
   readonly dataRoot: string;
   readonly store: CoreMemoryConsolidationStorePort;
   readonly host: CoreMemoryConsolidationHostPort;
-  /**
-   * Whether the project is one the daemon's own read-only workspace reads list.
-   * Absent, workspace targets are refused `capability_unavailable`.
-   */
   readonly workspaceKnown?: (
     workspaceId: string,
     context: CanopyHandlerContext,
   ) => Promise<boolean>;
-  /** Shared single-run guard; defaults to a module-scoped tracker. */
   readonly runTracker?: ConsolidationRunTracker;
-  /** Optional hook notified when a scope's memory changes. */
   readonly onScopeChanged?: (target: ExplorerMemoryTarget) => void;
-  /**
-   * Device-local Bot memory (CAN-9910 M-Bot). Absent, Bot targets are refused
-   * `capability_unavailable`; a Bot never falls through to user memory.
-   */
   readonly botScope?: ConsolidationBotScope;
-  /** Synced account replicas (CAN-9910 PR2). Absent, every scope is device-local. */
   readonly replicaScope?: ConsolidationReplicaScope;
-  /** Optional lifecycle hooks (e.g. registering the data root resolver). */
   readonly onStart?: () => void;
   readonly onStop?: () => void;
   readonly warn?: (message: string) => void;
@@ -105,17 +90,11 @@ function revisionConflict(): CanopyOperationError {
   });
 }
 
-/** How a host admits Bot-scope consolidation. */
 export interface ConsolidationBotScope {
-  /** The admitted Bot's memory folder for this caller, or a typed refusal. */
   readonly dir: (
     botId: string,
     context: CanopyHandlerContext,
   ) => Promise<string>;
-  /**
-   * Checks Bot admission at each commit and before releasing the result,
-   * with the owner's acknowledged Labs generation when one is bound.
-   */
   readonly whileAdmitted: <T>(
     botId: string,
     run: () => Promise<T>,
@@ -123,18 +102,10 @@ export interface ConsolidationBotScope {
   ) => Promise<T>;
 }
 
-/**
- * The signed-in account's synced replicas (CAN-9910 PR2). A user or project
- * target that resolves to one consolidates through cloud commits under the
- * replica's lease, never by writing its documents, and its rebuild is
- * skipped. Status still lands in the replica folder.
- */
 export interface ConsolidationReplicaScope {
-  /** The replica folder for the target, or null for device-local memory. */
   readonly dir: (
     target: Exclude<ExplorerMemoryTarget, { scope: 'bot' }>,
   ) => string | null;
-  /** One synced consolidation; the host may resolve its model again under the lease. */
   readonly runConsolidationOnce: CoreMemoryConsolidationStorePort['runConsolidationOnce'];
 }
 
@@ -226,10 +197,6 @@ function wrapConsolidationError(
   return canopyInternalError('An unexpected memory error occurred.', error);
 }
 
-/**
- * Runtime module serving `core.memory.consolidation.run` and
- * `core.memory.consolidation.rebuild` (CAN-9910 M2b).
- */
 export function createCoreMemoryConsolidationRunModule(
   options: CoreMemoryConsolidationRunModuleOptions,
 ): RuntimeModule {
@@ -246,8 +213,6 @@ export function createCoreMemoryConsolidationRunModule(
     reusedError: keyReused,
     forget: forgetRetryablePreExecutionRefusal,
   });
-  // A replica result is released (reply and replay) only while the target
-  // still resolves to the replica it ran in.
   const replicaRuns = new WeakMap<object, string>();
   const admitReplica = (
     target: ExplorerMemoryTarget,
@@ -259,8 +224,6 @@ export function createCoreMemoryConsolidationRunModule(
     )
       throw replicaNotAdmitted();
   };
-  // Every replica write and read re-checks that admission; typed sync
-  // refusals surface as errors, never as a persisted failed outcome.
   const replicaStore = (
     target: ExplorerMemoryTarget,
   ): CoreMemoryConsolidationStorePort => ({
@@ -297,11 +260,6 @@ export function createCoreMemoryConsolidationRunModule(
     return resolveWorkspaceScopeDir(options.dataRoot, target.workspaceId);
   };
 
-  /**
-   * A Bot rebuild never touches the Bot's folder, not even its lock, unless
-   * a model the host accepts for Bot memory resolves first (CAN-9910 M-Bot:
-   * on-device only). Null when the rebuild may go ahead.
-   */
   const refusedBotRebuild = async (
     target: ExplorerMemoryTarget,
     scopeDir: string,
@@ -340,7 +298,6 @@ export function createCoreMemoryConsolidationRunModule(
         throw wrapConsolidationError(error, options.store);
       }
     };
-    // A replay shares the work, never the first caller's Bot admission.
     if (target.scope === 'bot') {
       if (stopped) throw moduleStopped();
       if (options.botScope === undefined) throw botMemoryUnavailable();
@@ -414,7 +371,6 @@ export function createCoreMemoryConsolidationRunModule(
           ),
         'core.memory.consolidation.rebuild': (params, context) =>
           forTarget(rebuilds, params, context, async (scopeDir, replica) => {
-            // A replica changes only through cloud commits (as in main).
             if (replica)
               return {
                 status: 'skipped',
@@ -451,7 +407,6 @@ export function createCoreMemoryConsolidationRunModule(
       },
       streams: {},
     },
-    // Only a host that serves replicas advertises revision 2 (PR2).
     ...(options.replicaScope && {
       schemaRevisions: {
         'core.memory.consolidation.run':

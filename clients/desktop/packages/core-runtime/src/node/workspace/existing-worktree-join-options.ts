@@ -34,42 +34,25 @@ export interface ExistingWorktreeCheckoutChangeStatus {
 }
 
 export interface CoreWorkspaceExistingWorktreeJoinOptionsModuleOptions {
-  /** The canonical data root the daemon serves. */
   readonly dataRoot: string;
-  /** The manifest normalizer Electron main reads with. */
   readonly normalizer: Pick<
     WorkspaceConfigNormalizer,
     'normalizeWorkspaceConfig'
   >;
-  /** Path flavor of the serving host (`win32` folds path comparisons). */
   readonly pathFlavor?: 'posix' | 'win32';
-  /** Counts committed archived containers for a workspace; never throws. */
   readonly countArchivedContainers: (workspaceId: string) => Promise<number>;
-  /**
-   * Reads `remote.origin.url` through the daemon's trusted Git read host.
-   * Returns `null` when unavailable or when the repo has no origin remote.
-   */
   readonly readOriginUrl: (
     repoPath: string,
     signal?: AbortSignal,
   ) => Promise<string | null>;
-  /**
-   * Reads branch name and dirty/ahead change status for a worktree checkout
-   * through the daemon's trusted Git read host.
-   */
   readonly readCheckoutChangeStatus: (
     checkoutPath: string,
     baseBranch: string | undefined,
     signal?: AbortSignal,
   ) => Promise<ExistingWorktreeCheckoutChangeStatus>;
-  /** Lists `${workspaceId}/${worktreeId}` keys with a running pipeline execution. */
   readonly listRunningPipelineWorktreeKeys: (
     signal?: AbortSignal,
   ) => Promise<ReadonlySet<string>>;
-  /**
-   * Lists `${workspaceId}/${worktreeId}` keys with an active chat turn on the
-   * daemon. Returns an empty set when the daemon chat/agent host is uncomposed.
-   */
   readonly listActiveChatWorktreeKeys?: (
     signal?: AbortSignal,
   ) => Promise<ReadonlySet<string>>;
@@ -232,11 +215,6 @@ function resolveBusyReason(
   return undefined;
 }
 
-/**
- * The daemon's `core.workspace.existingWorktreeJoinOptions.list` (CAN-9912):
- * lists eligible candidate worktrees in other workspaces with busy reasons and
- * overlapping-repo change status, omitting host filesystem paths from the wire.
- */
 export function createCoreWorkspaceExistingWorktreeJoinOptionsModule(
   options: CoreWorkspaceExistingWorktreeJoinOptionsModuleOptions,
 ): RuntimeModule {

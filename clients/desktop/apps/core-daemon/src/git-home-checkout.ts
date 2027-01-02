@@ -22,10 +22,9 @@ import {
   DaemonRepositoryPortRefusalError,
 } from './chat-repository-port';
 
-/** Where `path` lands on disk: its deepest existing ancestor's real path, plus the rest. */
 async function realLocation(path: string): Promise<string> {
   const rest: string[] = [];
-  for (let existing = path; ; ) {
+  for (let existing = path; ;) {
     try {
       return join(await realpath(existing), ...rest);
     } catch {
@@ -37,7 +36,6 @@ async function realLocation(path: string): Promise<string> {
   }
 }
 
-/** `candidate` is `root` or below it, compared without case. */
 function isWithin(root: string, candidate: string): boolean {
   const rel = relative(root.toLowerCase(), candidate.toLowerCase());
   return rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel);
@@ -46,7 +44,6 @@ function isWithin(root: string, candidate: string): boolean {
 const unserved = (message: string, cause?: unknown): WorkerGitScopeError =>
   new WorkerGitScopeError('unsupported', message, cause);
 
-/** A Bot authority refusal as the checkout writes' scope refusal. */
 async function asScopeRefusal<Result>(run: Promise<Result>): Promise<Result> {
   try {
     return await run;
@@ -57,15 +54,6 @@ async function asScopeRefusal<Result>(run: Promise<Result>): Promise<Result> {
   }
 }
 
-/**
- * CAN-9912 L6 revert-file Q2 (Ruling 13:58): the file revert's homes the
- * recorded checkout resolver does not serve, as a wrapper around it (the
- * resolver stays unedited, Q3). A Cowork home resolves through the scope
- * reader the mutation fence keys; a custom Bot's home only past its entry
- * guard (a live Bot, `bots` on), and each path past its storage guard. Only
- * the revert runs there, never inside the Cowork managed folder (notes and
- * prompts, Q4). The default Bot has no home here (CAN-4735).
- */
 export function withGitHomeCheckouts(
   hosts: RecordedWorkerGitHosts,
   options: {
@@ -78,11 +66,6 @@ export function withGitHomeCheckouts(
   const bots = daemonBotStorageAuthority(options.dataRoot);
   const homes = new WeakMap<RecordedGitCheckoutTarget, 'cowork' | 'bot'>();
   const managed = options.coworkManagedDirName.toLowerCase();
-  /**
-   * A path in the Cowork managed folder by name, or whose parent resolves
-   * into it on disk by another route (a link): the revert rewrites or removes
-   * the path's own entry, so its parent decides where that lands.
-   */
   const inManagedFolder = async (
     root: string,
     paths: readonly string[],
@@ -192,11 +175,6 @@ export function withGitHomeCheckouts(
   };
 }
 
-/**
- * The mutation fence's root lookup with a custom Bot's home (CAN-9912 L6,
- * Ruling 13:58): its Primary scope keys by the Bot's home, so a fence on the
- * Bot's folder also stops its revert. Other scopes keep the recorded lookup.
- */
 export function withBotHomeRootLookup(
   lookup: WorktreeRootLookup<string | undefined>,
   dataRoot: string,

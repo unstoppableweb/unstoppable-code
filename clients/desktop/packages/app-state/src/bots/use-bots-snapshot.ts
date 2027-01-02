@@ -2,14 +2,13 @@
 
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { BotsClient, BotsSnapshot } from '@canopy/app-core';
+import { botImageUrl } from '@canopy/protocol/bot-glyph';
 import type { BotRecord } from '@canopy/protocol/canopy-core/core';
 
-/** The snapshot every Bots surface reads while Bots are off or absent. */
 export const UNAVAILABLE_BOTS_SNAPSHOT: BotsSnapshot = Object.freeze({
   status: 'unavailable',
 } as const);
 
-/** Bots are on but their first read failed. */
 const FAILED_BOTS_SNAPSHOT: BotsSnapshot = Object.freeze({
   status: 'failed',
 } as const);
@@ -25,13 +24,6 @@ function samePins(a: BotRecord, b: BotRecord): boolean {
   );
 }
 
-/**
- * The same registry content: status, writability, and the same Bots at the
- * same revisions with the same visible pins, in the same order. A record's
- * revision changes on every write to it; its visible pins can also change
- * when a saved project is removed or restored.
- */
-/** What a failed read leaves: the Bots last read, marked stale, or failed. */
 function staleOrFailed(previous: BotsSnapshot): BotsSnapshot {
   return previous.status === 'ready'
     ? previous.stale === true
@@ -55,33 +47,19 @@ export function sameBotsSnapshot(a: BotsSnapshot, b: BotsSnapshot): boolean {
         bot.botId === other.botId &&
         bot.revision === other.revision &&
         bot.deletedAt === other.deletedAt &&
+        botImageUrl(bot.glyph) === botImageUrl(other.glyph) &&
         samePins(bot, other)
       );
     })
   );
 }
 
-/**
- * Reads the Bot registry through `client.bots`: once on mount and again on
- * every `bots.subscribe()` notice (a registry change, the `bots` Labs
- * experiment turning on or off, the paired computer changing). A host
- * without a `bots` client reads as `unavailable`. A read with the same
- * content keeps the previous snapshot object, so projections memoized on it
- * (`deriveBotsSection`, `deriveBotsPinnedRows`) run once per registry
- * revision. Mount it once per window through `BotsSnapshotProvider`.
- */
 export function useBotsSnapshot(bots: BotsClient | undefined): BotsSnapshot {
   return useBotsSnapshotReader(bots).snapshot;
 }
 
-/** No registry is being read: a refresh has nothing to do. */
 function noRead(): void {}
 
-/**
- * {@link useBotsSnapshot}, with `refresh` to read the registry again now,
- * for a caller that waits on it without a subscribe notice (a failed read
- * the person asks to try again).
- */
 export function useBotsSnapshotReader(bots: BotsClient | undefined): {
   readonly snapshot: BotsSnapshot;
   readonly refresh: () => void;
@@ -106,9 +84,6 @@ export function useBotsSnapshotReader(bots: BotsClient | undefined): {
           if (!live || current !== sequence) return;
           setLoaded((previous) => {
             if (previous?.bots !== bots) return { bots, snapshot };
-            // A failed read keeps the Bots last read, marked stale: one
-            // failure is not an empty registry, but it is still said. The
-            // next notice reads again.
             const next =
               snapshot.status === 'failed'
                 ? staleOrFailed(previous.snapshot)

@@ -3,7 +3,6 @@ import { Buffer } from 'node:buffer';
 
 const ENTRY_PATH = '/browser-lab/upload';
 const FRAME_PATH = '/browser-lab/upload/frame';
-/** A cross-origin frame that fills a drop zone of the page and takes drops itself. */
 const DROP_FRAME_PATH = '/browser-lab/upload/drop-frame';
 const ECHO_PATH = '/browser-lab/upload-echo';
 const UPLOAD_SCRIPT = `(() => {

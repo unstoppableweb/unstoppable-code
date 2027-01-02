@@ -38,15 +38,8 @@ export type DesignerOutlineTarget =
   | { readonly type: 'trigger' }
   | { readonly type: 'action' };
 export interface DesignerOutlineRow {
-  /** Stable, non-authored mark, safe for DOM attributes and collapse state. */
   readonly id: string;
-  /** Selection key only: never rendered into the DOM. */
   readonly cardKey: string | null;
-  /**
-   * The stack node's own key, which survives edits that renumber `id`
-   * (removing an earlier path or group). Collapse state is stored under it;
-   * never rendered into the DOM.
-   */
   readonly stateKey: string;
   readonly depth: number;
   readonly parentId: string | null;
@@ -56,28 +49,20 @@ export interface DesignerOutlineRow {
   readonly number: number | null;
   readonly detail?: WorkflowCardDetail;
   readonly warning?: string;
-  /** "Only from …" when the step runs for some entries only, as on its card. */
   readonly entryNote?: string;
-  /** Its card's "Only if" conditions (authored), job's first, as on Tree. */
   readonly conditions?: readonly string[];
-  /** A group job's prerequisites by name (authored), as Tree's "After …". */
   readonly after?: readonly string[];
-  /** A group job's other notes, as on its Tree header (matrix, unreadable). */
   readonly notes?: readonly string[];
   readonly target: DesignerOutlineTarget | null;
   readonly hasChildren: boolean;
   readonly unsupportedReason?: WorkflowDesignerUnsupportedReason;
 }
 
-/** Where focus should land when a view (re)mounts or the panel closes. A new object is a new request. */
 export interface DesignerFocusRequest {
-  /** The card key to focus first: the origin step (`step:<job>:<i>`), or a job (`job:<job>`). */
   readonly key: string;
-  /** The job to fall back to when `key`'s row or card is gone or hidden. */
   readonly jobId?: string;
 }
 
-/** The ancestor rows of the row whose cardKey is `cardKey`, outermost first, excluding the row itself; empty if not found. */
 export function designerOutlineTrail(
   rows: readonly DesignerOutlineRow[],
   cardKey: string,
@@ -94,12 +79,12 @@ export function designerOutlineTrail(
   return trail.reverse();
 }
 
-/** Pure pre-order projection of the canvas model; never interprets dependencies. */
 export function designerOutlineRows(
   stack: { readonly nodes: readonly WorkflowDesignerNode[] },
   options?: {
     readonly trigger?: WorkflowDesignerTriggerCard;
     readonly cardLines?: ReadonlyMap<string, WorkflowDesignerCardLines>;
+    readonly botsOn?: boolean;
   },
 ): readonly DesignerOutlineRow[] {
   const numbers = numberCards(stack.nodes);
@@ -138,7 +123,10 @@ export function designerOutlineRows(
         node.kind === 'action'
       ) {
         const number = numbers.get(node.key) ?? null;
-        const display = node.kind === 'step' ? workflowStepDisplay(node) : null;
+        const display =
+          node.kind === 'step'
+            ? workflowStepDisplay(node, options?.botsOn === true)
+            : null;
         const lines = options?.cardLines?.get(node.key);
         const fallback =
           node.kind === 'action' && node.detail !== undefined
@@ -152,7 +140,6 @@ export function designerOutlineRows(
             ? stepCardNotes(node, trigger?.stepEntries, trigger?.stepFilters)
             : undefined;
         const entryNote = notes?.entryNote;
-        // An empty job's card shows its job's condition too.
         const conditions =
           node.kind === 'empty-job'
             ? node.jobCondition
@@ -221,7 +208,6 @@ export function designerOutlineRows(
           hasChildren: jobs.length > 0,
         });
         for (const job of jobs) {
-          // Uneditable jobs have no canvas settings mark: use a separate namespace.
           const jobId =
             jobMarks.get(`job:${job.jobId}`) ??
             `readonly-job-${String(++readOnlyJob)}`;
@@ -266,7 +252,6 @@ export function designerOutlineRows(
           typeLabel: label,
           number: null,
           target: null,
-          // The same words as the canvas's split warning.
           ...(node.kind === 'paths' && node.missingInput
             ? { warning: PATHS_MISSING_INPUT }
             : {}),

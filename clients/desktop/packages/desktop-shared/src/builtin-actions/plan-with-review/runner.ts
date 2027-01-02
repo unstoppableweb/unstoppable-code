@@ -136,16 +136,6 @@ function buildValidationPrompt(planText: string): string {
   ].join('\n');
 }
 
-/**
- * `plan-with-review` invokes the Claude SDK directly in this subprocess,
- * which inherits `secretEnv` alongside every other env var — the agent CAN
- * read a pipeline secret, and if it echoes one back into the plan, the
- * research, or the validator's feedback, every one of these outputs writes
- * straight to disk, bypassing the parent process's stdout-level
- * `SecretValueRedactor` entirely. `text_response`/`feedback` use
- * `redactNormalizedText` on the ORIGINAL text, not the already-redacted raw
- * text (see its doc comment in agent-prompt/logic.ts for why).
- */
 function writeReviewOutputs(
   env: NodeJS.ProcessEnv,
   acceptedPlan: string,
@@ -167,11 +157,6 @@ function writeReviewOutputs(
     'plan-research.md',
     `${redactNormalizedPreservingFormat(researchText, secretValues)}\n`,
   );
-  // `transcript` is already structurally redacted record-by-record via
-  // `createTranscriptCapture` — a further raw substring pass here would
-  // risk corrupting valid JSON via a coincidental match against the
-  // transcript's own structure (see `redactSerializedJsonLine`'s doc
-  // comment in `lib/redaction.ts`).
   setOutputPathOrWriteFile(
     'transcript_file',
     getBrandEnv(env, 'LOG_FILE'),
@@ -290,9 +275,7 @@ export async function runPlanWithReviewAction(
             'feedback',
             redactNormalizedText(String(error), secretValues),
           );
-        } catch {
-          // Ignore secondary output failures.
-        }
+        } catch {}
       }
       throw error;
     }

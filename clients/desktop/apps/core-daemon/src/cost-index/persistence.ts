@@ -63,19 +63,12 @@ export async function readJsonFile<T>(
 }
 
 export interface CheckpointRead extends PersistedRead<CostIndexCheckpoint> {
-  /** Set when a later release wrote the file; its original is kept aside. */
   readonly newer?: {
     readonly version: number;
     readonly preserved: NewerCheckpointState;
   };
 }
 
-/**
- * A checkpoint from an earlier file version is upgraded in memory; the next
- * end-of-pass write stores it. One from a later version is not corrupt: its
- * bytes are kept aside once as `<name>.v<version>-<ms>` before this release
- * replaces it.
- */
 export async function readCheckpointFile(
   filePath: string,
 ): Promise<CheckpointRead> {
@@ -182,7 +175,6 @@ export async function writeSummaryFile(
   await writeJsonAtomically(path.join(directory, 'summary.json'), value);
 }
 
-/** The cursors say which audit lines are already in the scope files. */
 export async function writeCheckpointFile(
   filePath: string,
   value: CostIndexCheckpoint,
@@ -207,17 +199,13 @@ export async function writeJsonAtomically(
   } catch (error) {
     try {
       await unlink(temporaryPath);
-    } catch {
-      // Preserve the original write error; an absent temporary file is normal.
-    }
+    } catch {}
     throw error;
   }
 }
 
 export async function moveDirectoryAside(directory: string): Promise<boolean> {
   try {
-    // Incarnation-mismatched state is identity-bound private data, not a
-    // recoverable corrupt copy. Never leave it in a sibling of the cost root.
     await rm(directory, { recursive: true, force: false });
     return true;
   } catch (error) {
@@ -244,12 +232,6 @@ async function preserveCorruptFile(filePath: string): Promise<void> {
 
 const preservationsInFlight = new Map<string, Promise<void>>();
 
-/**
- * Keep `contents` beside `filePath` as `<name><marker><suffix>`, unless a copy
- * with the same marker and bytes is already there. A file read again and
- * again (a retained summary is never rebuilt) is kept once, and only the
- * newest five copies per marker are kept.
- */
 async function preserveFileOnce(
   filePath: string,
   marker: string,

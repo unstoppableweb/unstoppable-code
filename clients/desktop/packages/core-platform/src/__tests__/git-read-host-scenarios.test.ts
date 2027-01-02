@@ -13,14 +13,6 @@ import {
   snapshotFor,
 } from './git-read-host-fakes';
 
-/*
- * U2b's half of the shared selection table (CAN-4303 R6 §1.4): each scenario
- * replays through `createGitReadHost` with the private SelectionIo seam and a
- * runner-shaped executor. A daemon outcome that differs from desktop's must be
- * listed below under a deliberate divergence (R6 §2.7); any other difference,
- * or a listed one that no longer differs, fails.
- */
-
 type Divergence = keyof typeof DIVERGENCES;
 
 const fileEntrySchema = z.discriminatedUnion('kind', [
@@ -85,11 +77,6 @@ interface Outcome {
   readonly attempts?: readonly string[];
 }
 
-/**
- * Daemon outcomes that differ from desktop's, by `scenario` or
- * `scenario › step`. A different saved value afterwards is always
- * `no-writes` (asserted per case), so it is not listed.
- */
 const DIVERGENT: Readonly<
   Record<string, { readonly divergence: Divergence; readonly daemon: Outcome }>
 > = {
@@ -123,7 +110,6 @@ const DIVERGENT: Readonly<
 function desktopExpectation(
   scenario: Scenario,
 ): z.infer<typeof expectationSchema> {
-  // The daemon joins Windows candidates with path.win32, as a Windows host.
   const expected = scenario.expected ?? scenario.expectedByJoin?.win32;
   if (!expected) throw new Error(`${scenario.name} has no expectation`);
   return expected;
@@ -134,11 +120,6 @@ const linuxDiscovery = (scenario: Scenario): boolean =>
   getGitExecutableDetectionMode(scenario.os, scenario.arch ?? 'x64') ===
     'linux';
 
-/**
- * Desktop's first detection as a spawn resolution. Overlay keying stats an
- * absolute saved value before selecting; outside macOS (whose attempts are
- * realpath lookups) that lookup is an attempt too.
- */
 function expectedInitial(scenario: Scenario): Outcome {
   const { status, attempts } = desktopExpectation(scenario);
   const saved = (scenario.saved ?? '').trim();
@@ -204,7 +185,6 @@ describe('shared Git selection scenarios through createGitReadHost', () => {
       { environment },
       { arch: scenario.arch ?? 'x64' },
     );
-    // Desktop's table reads a warm login PATH; the cold case is C9's test.
     host.prewarm();
     await flush();
     world.attempts.length = 0;
@@ -229,7 +209,6 @@ describe('shared Git selection scenarios through createGitReadHost', () => {
       );
     }
 
-    // no-writes: the snapshot is unchanged and nothing is published.
     expect(JSON.stringify(environment)).toBe(frozen);
     expect(
       world.ran.filter(

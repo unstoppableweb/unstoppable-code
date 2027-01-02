@@ -11,7 +11,6 @@ import { readWindowsAcl, windowsPermissions } from './windows-acl';
 
 export type { SecureFileErrorCode } from './shared';
 
-/** Test seams only; production composition passes none. */
 export interface SecureFileServiceOptions {
   readonly operations?: Partial<files.SecureFileOperations>;
   readonly retry?: Partial<files.RetryPolicy>;
@@ -20,7 +19,6 @@ export interface SecureFileServiceOptions {
   readonly readWindowsAcl?: (target: string) => Promise<string>;
 }
 
-/** Only `private` permits use; failures to prove it are reported, not thrown. */
 export function createSecureFileServices(
   os: PlatformOperatingSystem,
   options: SecureFileServiceOptions = {},
@@ -31,7 +29,6 @@ export function createSecureFileServices(
     ...options.operations,
   };
   const policy: files.RetryPolicy = {
-    // 10 Windows tries ride out about 2.25 s of scanner locks.
     attempts: windows ? 10 : 1,
     delay: sleep,
     ...options.retry,

@@ -17,16 +17,9 @@ import { useMemberPagedResource } from './use-member-paged-resource';
 interface ProfilePlansSectionProps {
   orgId: string;
   userId: string;
-  /** Display name of the subject, used in the empty-state copy. */
   memberName: string;
 }
 
-/**
- * The member's TEAM/ORGANIZATION-shared plans in this org, newest-updated
- * first. Each row links through to the plan detail route. The list is gated by
- * the same membership check the API enforces, so it is visible to every org
- * member regardless of the usage-stats threshold.
- */
 export function ProfilePlansSection({
   orgId,
   userId,

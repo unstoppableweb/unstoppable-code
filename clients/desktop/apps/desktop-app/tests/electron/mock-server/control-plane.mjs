@@ -1,61 +1,17 @@
-// Mock-server control plane (per-test scenario keying).
-//
-// The shared mock server (see ./start.mjs) runs ONCE for the whole Playwright
-// suite (Doc 4 §0) while tests run with `--workers=2`. To keep concurrent tests
-// from colliding on shared mock state, every per-test scenario is registered
-// under a credential `key` and each surface resolves the key off the incoming
-// request (Authorization token / API key / `[Canopy-C<id>]` marker).
-// Unregistered keys resolve to a benign default scenario so untouched surfaces
-// stay inert.
-//
-// ── Scenario object shape (the single JSON contract all surfaces code against) ──
-//
-//   {
-//     // Canopy Cloud surface slice (account / capabilities overrides).
-//     cloud?:     object,
-//     // LLM surface slice (canned conversation selection, helper fingerprints,
-//     // streaming/usage/stop-reason overrides) — WP-MOCK-LLM.
-//     llm?:       object,
-//     // GitHub REST surface slice (PR / check-run / user state) — WP-MOCK-GITHUB.
-//     github?:    object,
-//     // Linear GraphQL surface slice (viewer / issueSearch / issue) —
-//     // WP-MOCK-LINEAR.
-//     linear?:    object,
-//     // Provider auth + usage surface slice (Claude/Codex auth + usage cards) —
-//     // WP-MOCK-AUTHUSAGE.
-//     authUsage?: object,
-//   }
-//
-// Every field is optional. Each surface WP owns and documents the inner shape of
-// its own slice in a later phase; the control plane treats slices as opaque
-// JSON and only guarantees registration/resolution/reset semantics.
-//
-// See ./README.md for the HTTP control-plane API and full contract.
+import { mayUpdateMockScenarios } from './control-token.mjs';
 
-/**
- * The benign default scenario returned for any unregistered key. All slices are
- * absent so each surface falls back to its own inert default behaviour.
- *
- * @type {Readonly<{}>}
- */
 export const DEFAULT_SCENARIO = Object.freeze({});
 
-/** @type {Map<string, object>} */
 const scenarios = new Map();
 
-/** @type {Map<string, Record<string, number>>} */
 const scenarioActivity = new Map();
 
-/** @type {Map<string, Map<string, { released: boolean, waiters: Set<object> }>>} */
 const scenarioBarriers = new Map();
 
-/** @type {Map<string, Map<string, number>>} */
 const stepAttempts = new Map();
 
-/** @type {Map<string, object[]>} */
 const requestObservations = new Map();
 
-/** @type {Map<string, object[]>} */
 const inferenceJournals = new Map();
 
 const INFERENCE_JOURNAL_STRING_FIELDS = [
@@ -151,15 +107,22 @@ function getBarrierSnapshots(key) {
   }));
 }
 
+export const FIXTURE_CREDENTIAL_LABELS = new Set([
+  'initial',
+  'replacement',
+  'fault',
+  'gateway-initial',
+  'gateway-rotated',
+]);
+
 function fixtureAuthenticationFields(input) {
   if (!Object.hasOwn(input, 'fixtureCredentialLabel')) return {};
   return {
-    fixtureCredentialLabel:
-      input.fixtureCredentialLabel === 'initial' ||
-      input.fixtureCredentialLabel === 'replacement' ||
-      input.fixtureCredentialLabel === 'fault'
-        ? input.fixtureCredentialLabel
-        : null,
+    fixtureCredentialLabel: FIXTURE_CREDENTIAL_LABELS.has(
+      input.fixtureCredentialLabel,
+    )
+      ? input.fixtureCredentialLabel
+      : null,
     brokerAuthenticated: input.brokerAuthenticated === true,
   };
 }
@@ -192,12 +155,6 @@ function getRequestSnapshots(key) {
   return (requestObservations.get(key) ?? []).map(snapshotObservation);
 }
 
-/**
- * Register a per-test scenario under a credential key. A falsy key is ignored.
- *
- * @param {string} key
- * @param {object} scenario
- */
 export function registerScenario(key, scenario) {
   if (!key) {
     return;
@@ -206,13 +163,6 @@ export function registerScenario(key, scenario) {
   scenarios.set(key, scenario ?? {});
 }
 
-/**
- * Resolve the scenario registered under `key`, or the benign default scenario
- * when nothing is registered (including for a falsy key).
- *
- * @param {string} [key]
- * @returns {object}
- */
 export function getScenario(key) {
   if (!key) {
     return DEFAULT_SCENARIO;
@@ -220,14 +170,6 @@ export function getScenario(key) {
   return scenarios.get(key) ?? DEFAULT_SCENARIO;
 }
 
-/**
- * Increment one observed activity counter for a registered scenario key.
- * Activity is test-only evidence that the provider-facing request arrived; it
- * is kept outside the scripted scenario so the mock response stays stateless.
- *
- * @param {string | undefined} key
- * @param {string} field
- */
 export function recordScenarioActivity(key, field) {
   if (!key || !field) {
     return;
@@ -237,12 +179,14 @@ export function recordScenarioActivity(key, field) {
   scenarioActivity.set(key, activity);
 }
 
-/**
- * Return observed activity counters for a scenario key.
- *
- * @param {string | undefined} key
- * @returns {Record<string, number>}
- */
+export function recordStreamResponse(key, final) {
+  const activity = scenarioActivity.get(key) ?? {};
+  const now = process.hrtime.bigint().toString();
+  activity.streamStartNs ??= now;
+  if (final) activity.streamEndNs ??= now;
+  scenarioActivity.set(key, activity);
+}
+
 export function getScenarioActivity(key) {
   if (!key) {
     return {};
@@ -250,12 +194,6 @@ export function getScenarioActivity(key) {
   return { ...(scenarioActivity.get(key) ?? {}) };
 }
 
-/**
- * Remove the scenario registered under `key`.
- *
- * @param {string} key
- * @returns {boolean} whether a scenario was removed
- */
 export function clearScenario(key) {
   if (!key) {
     return false;
@@ -264,7 +202,6 @@ export function clearScenario(key) {
   return scenarios.delete(key);
 }
 
-/** Remove every registered scenario. */
 export function resetAll() {
   for (const key of scenarioBarriers.keys()) {
     discardScenarioRuntime(key);
@@ -286,18 +223,6 @@ function processAlive(pid) {
   }
 }
 
-/**
- * Open, or empty, a named inference journal. Until it is closed, every
- * inference request the mock serves is appended to it, whatever its prompt,
- * marker or credential, so a fixture can audit requests no scenario claims.
- * One journal at a time: no request says which fixture caused it, so a
- * second open journal with a live owner is refused. A dead owner's journal
- * (a killed test worker) is dropped.
- *
- * @param {string} name
- * @param {number} ownerPid the opening process, on this host
- * @returns {string | undefined} the open journal that refused this one
- */
 export function openInferenceJournal(name, ownerPid) {
   for (const [other, journal] of inferenceJournals) {
     if (other === name) continue;
@@ -308,28 +233,14 @@ export function openInferenceJournal(name, ownerPid) {
   return undefined;
 }
 
-/**
- * @param {string} name
- * @returns {boolean} whether the journal was open
- */
 export function closeInferenceJournal(name) {
   return inferenceJournals.delete(name);
 }
 
-/**
- * @param {string} name
- * @returns {object[] | undefined} the entries, or undefined when not open
- */
 export function getInferenceJournal(name) {
   return inferenceJournals.get(name)?.entries.map((entry) => ({ ...entry }));
 }
 
-/**
- * Append one content-free entry to every open journal. Credentials appear only
- * as the synthetic fixture label of the scenario they are registered under.
- *
- * @param {object} fields
- */
 export function recordInferenceJournalEntry(fields) {
   if (inferenceJournals.size === 0) return;
   const input = fields && typeof fields === 'object' ? fields : {};
@@ -346,15 +257,6 @@ export function recordInferenceJournalEntry(fields) {
     entries.push({ index: entries.length, ...entry });
 }
 
-/**
- * Select the scripted alternative for this invocation of a step.
- * Attempts are tracked per scenario key and step id and remain on the final
- * alternative after the script is exhausted.
- *
- * @param {string | undefined} key
- * @param {object} step
- * @returns {{ step: object, attempt?: number }}
- */
 export function resolveStepAttempt(key, step) {
   if (!step || typeof step !== 'object' || Array.isArray(step)) {
     return { step };
@@ -399,14 +301,6 @@ export function resolveStepAttempt(key, step) {
   };
 }
 
-/**
- * Wait until a named barrier is released for this scenario key.
- *
- * @param {string} key
- * @param {string} name
- * @param {number} [timeoutMs=30000]
- * @returns {Promise<void>}
- */
 export function waitForBarrier(key, name, timeoutMs = 30000) {
   if (
     typeof key !== 'string' ||
@@ -447,15 +341,6 @@ export function waitForBarrier(key, name, timeoutMs = 30000) {
   });
 }
 
-/**
- * Record a filtered, content-free observation for a scenario key.
- * The returned live object may have its `errorClass` filled in by the route
- * after an error; control-plane reads always clone its whitelisted fields.
- *
- * @param {string | undefined} key
- * @param {object} fields
- * @returns {object}
- */
 export function recordRequest(key, fields = {}) {
   const keyForRequest = scenarioKey(key);
   const observations = requestObservations.get(keyForRequest) ?? [];
@@ -485,32 +370,12 @@ export function recordRequest(key, fields = {}) {
   return observation;
 }
 
-/**
- * Extract the credential key from an Authorization header.
- *
- * Most Canopy mock surfaces use `Bearer`, but Octokit sends classic PAT/OAuth
- * tokens as `token <key>`. Accept both so GitHub UI automation can key mock
- * scenarios off the same token the app passes to the real Octokit client.
- *
- * @param {import('node:http').IncomingMessage} request
- * @returns {string | undefined}
- */
 export function keyFromBearer(request) {
   const authorization = request.headers?.authorization ?? '';
   const match = /^(?:Bearer|token)\s+(.+)$/i.exec(authorization.trim());
   return match ? match[1].trim() : undefined;
 }
 
-/**
- * Extract the credential key from an API-key header or query parameter.
- *
- * @param {import('node:http').IncomingMessage} request
- * @param {{ header?: string, query?: string, url?: URL }} [options]
- *   `header` — request header name to read (case-insensitive).
- *   `query` — query-parameter name to read (requires `url`).
- *   `url` — parsed request URL used for query lookups.
- * @returns {string | undefined}
- */
 export function keyFromApiKey(request, options = {}) {
   const { header, query, url } = options;
 
@@ -532,14 +397,6 @@ export function keyFromApiKey(request, options = {}) {
   return undefined;
 }
 
-/**
- * Extract a `[Canopy-C<id>]` marker key from arbitrary text (e.g. an LLM prompt
- * or system message). Returns the full marker (e.g. `Canopy-C7`) so surfaces can
- * key scenarios off it directly.
- *
- * @param {string} [text]
- * @returns {string | undefined}
- */
 export function markerFromText(text) {
   if (typeof text !== 'string') {
     return undefined;
@@ -548,17 +405,8 @@ export function markerFromText(text) {
   return match ? match[1] : undefined;
 }
 
-// Routes sharing /graphql may inspect a request and then decline it. Retain
-// the parsed body so the next route does not wait on an already-ended stream.
 const jsonRequestBodies = new WeakMap();
 
-/**
- * Read and JSON-parse a request body. Returns `undefined` on empty or invalid
- * JSON so callers can respond with a 400 instead of throwing.
- *
- * @param {import('node:http').IncomingMessage} request
- * @returns {Promise<object | undefined>}
- */
 export function readJsonBody(request) {
   const existing = jsonRequestBodies.get(request);
   if (existing) return existing;
@@ -589,26 +437,12 @@ function jsonResponse(response, status, body) {
   response.end(JSON.stringify(body));
 }
 
-/**
- * Handle a `/__mock/*` control-plane request.
- *
- *   POST   /__mock/state        body `{ key, scenario }` → register a scenario
- *   GET    /__mock/state/:key                            → the scenario for key
- *   GET    /__mock/activity/:key                         → activity counters
- *   DELETE /__mock/state/:key                            → clear the scenario
- *   POST   /__mock/reset                                 → clear all scenarios
- *   POST   /__mock/barrier       body `{ key, name }`     → persist a release
- *   GET    /__mock/barrier?key=…                         → barrier status
- *   GET    /__mock/requests?key=…                        → content-free request observations
- *   POST   /__mock/inference-journal  body `{ name, ownerPid }` → open or empty a journal (409 while another is open)
- *   GET    /__mock/inference-journal?name=…              → its entries (404 when not open)
- *   DELETE /__mock/inference-journal?name=…              → close it
- *
- * @param {import('node:http').IncomingMessage} request
- * @param {import('node:http').ServerResponse} response
- * @param {URL} url
- * @returns {Promise<boolean>} `true` if a `/__mock/*` route was handled
- */
+function changesScenarios(method, pathname) {
+  return method === 'POST'
+    ? pathname === '/__mock/reset' || pathname === '/__mock/state'
+    : method === 'DELETE' && pathname.startsWith('/__mock/state/');
+}
+
 export async function handleControlPlaneRequest(request, response, url) {
   const { pathname } = url;
   if (!pathname.startsWith('/__mock/')) {
@@ -616,6 +450,12 @@ export async function handleControlPlaneRequest(request, response, url) {
   }
 
   const method = request.method;
+
+  if (changesScenarios(method, pathname) && !mayUpdateMockScenarios(request)) {
+    request.resume();
+    jsonResponse(response, 403, { error: 'Missing or wrong mock token.' });
+    return true;
+  }
 
   if (method === 'POST' && pathname === '/__mock/reset') {
     resetAll();
@@ -714,7 +554,6 @@ export async function handleControlPlaneRequest(request, response, url) {
     }
     if (method === 'GET') {
       const requests = getInferenceJournal(name);
-      // An unopened journal fails loudly rather than reading as no requests.
       if (!requests)
         jsonResponse(response, 404, {
           error: `Inference journal ${JSON.stringify(name)} is not open.`,

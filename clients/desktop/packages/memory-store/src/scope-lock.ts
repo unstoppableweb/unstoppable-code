@@ -23,23 +23,6 @@ import {
   assertMemoryAccessContained,
 } from '@canopy/memory-store/memory-files';
 
-/*
- * The cross-process lock of one memory scope directory: `<scope>/.lock/`,
- * born holding its `owner.json`. It keeps the app, a second app instance and
- * any other local writer out of each other's short critical sections;
- * `withMemoryWriteLock` serializes writers within this process first.
- *
- * Every move of the lock directory (a takeover, a release) and every
- * heartbeat runs under the takeover mutex `<scope>/.lock.takeover/`, so a
- * lock seen there under the mutex stays the same lock with the same owner
- * until its mutex holder moves it. A holder checks that `.lock` still names
- * its token before each write it commits.
- *
- * Lock entries are inspected without following links: a link or junction
- * planted at a lock name is never a lock, is moved aside as stale, and
- * nothing is read or written through it.
- */
-
 const TAKEOVER_DIRNAME = `${MEMORY_LOCK_DIRNAME}.takeover`;
 const PENDING_PREFIX = `${MEMORY_LOCK_DIRNAME}.pending-`;
 const STALE_PREFIX = `${MEMORY_LOCK_DIRNAME}.stale-`;
@@ -48,15 +31,8 @@ const STOLEN_MARKER = 'stolen';
 const DEFAULT_TIMEOUT_MS = 2 * MEMORY_SYNC_TIMINGS.localLockStaleMs;
 const RETRY_MIN_MS = 10;
 const RETRY_MAX_MS = 250;
-/** A live pid this long silent on the same host is a reused pid. */
 const PID_REUSE_GUARD_MS = 10 * 60_000;
-/**
- * Moved-aside locks and mutexes stay as `.lock.stale-<token>` this long, so a
- * process that judged the same owner stale cannot rename a newer one into
- * that name.
- */
 const STALE_TOMBSTONE_RETENTION_MS = 10 * 60_000;
-/** Codes of a rename refused because its target exists (EPERM on Windows). */
 const TARGET_TAKEN_CODES = [
   'EEXIST',
   'ENOTEMPTY',
@@ -123,11 +99,6 @@ async function assertLockPaths(
   for (const path of paths) await assertMemoryAccessContained(scopeDir, path);
 }
 
-/**
- * The scope's lock no longer names this writer: another process took it
- * over, or a takeover moved a newer holder's lock aside and could not put it
- * back. Nothing more is written under it.
- */
 export class LocalMemoryScopeLockLostError extends Error {
   constructor() {
     super(
@@ -137,7 +108,6 @@ export class LocalMemoryScopeLockLostError extends Error {
   }
 }
 
-/** Tokens of the locks and takeover mutexes this process holds now. */
 const heldTokens = new Set<string>();
 
 function currentProcessKind(): LockProcessKind {
@@ -168,11 +138,6 @@ function lockEnvironment(options: MemoryScopeLockOptions): LockEnvironment {
   };
 }
 
-/**
- * Mutex sections take milliseconds; a holder silent for a third of the lock's
- * stale time stopped. Shorter than the lock's, so a dead mutex holder cannot
- * hold up a live lock holder's heartbeat until that lock looks stale.
- */
 function mutexStaleMs(env: LockEnvironment): number {
   return Math.floor(env.staleMs / 3);
 }
@@ -198,7 +163,6 @@ function delay(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-/** Whether `path` is a real directory, not a link to one. */
 async function isRealDirectory(path: string): Promise<boolean> {
   try {
     return (await lstat(path)).isDirectory();
@@ -223,7 +187,6 @@ async function readOwner(
       const parsed = MemoryLocalLockOwnerFileSchema.safeParse(JSON.parse(raw));
       return parsed.success ? parsed.data : null;
     } catch (error) {
-      // Windows refuses to open a file being renamed over for a moment.
       if (
         attempt < TRANSIENT_READ_ATTEMPTS &&
         TRANSIENT_READ_CODES.some((code) => isNodeError(error, code))
@@ -238,10 +201,8 @@ async function readOwner(
 
 interface LockInspection {
   owner: MemoryLocalLockOwnerFile | null;
-  /** The entry's inode, naming an owner-less one. */
   inode: string;
   modifiedMs: number;
-  /** A link, junction or file at the lock's name: never a lock, always stale. */
   linked: boolean;
 }
 
@@ -265,11 +226,6 @@ async function inspectLock(
   }
 }
 
-/**
- * An owner is stale once it has not refreshed its heartbeat for `staleMs`
- * and, on this host, its process is gone. A directory without a readable
- * owner is stale once it is that old.
- */
 function isStale(
   lock: LockInspection,
   env: LockEnvironment,
@@ -295,12 +251,6 @@ function sameLock(left: LockInspection, right: LockInspection): boolean {
     : left.inode === right.inode;
 }
 
-/**
- * Creates `<scope>/<name>` already holding `owner.json`: the owner is written
- * into a private sibling, which is renamed into place. A directory never
- * renames onto one that is not empty (nor onto any directory on Windows), so
- * this creates the whole lock or nothing. False when the name is taken.
- */
 async function createLockDir(
   scopeDir: string,
   name: string,
@@ -353,13 +303,6 @@ async function createLockDir(
   }
 }
 
-/**
- * Moves the stale lock or mutex at `<scope>/<name>` aside, then checks that
- * what moved is the one judged stale; a newer one is put straight back.
- * Resolves whether `name` is now free. Rejects with
- * {@link LocalMemoryScopeLockLostError} when a newer one moved and could not
- * be put back: its holder lost it, which is never ignored.
- */
 async function moveStaleAside(
   scopeDir: string,
   name: string,
@@ -375,7 +318,6 @@ async function moveStaleAside(
     else await renameWithRetry(live, tombstone);
   } catch (error) {
     if (isNodeError(error, 'ENOENT')) return true;
-    // Another process already moved this owner's lock into that name.
     if (TARGET_TAKEN_CODES.some((code) => isNodeError(error, code))) {
       return false;
     }
@@ -408,7 +350,6 @@ async function moveStaleAside(
   return false;
 }
 
-/** Removes `<scope>/<name>` only while it is `token`'s; false when not. */
 async function removeIfOwned(
   scopeDir: string,
   name: string,
@@ -448,10 +389,6 @@ async function tryTakeMutex(
   );
 }
 
-/**
- * Takes the scope's takeover mutex, waiting up to `waitMs` for a live holder
- * and moving aside one that stopped. Its token, or null when not taken.
- */
 async function takeMutex(
   scopeDir: string,
   env: LockEnvironment,
@@ -499,10 +436,6 @@ async function withMutex<T>(
   }
 }
 
-/**
- * Takes over the scope's lock when it is still stale under the takeover
- * mutex. Resolves whether `.lock` is now free to create.
- */
 async function takeOverStaleLock(
   scopeDir: string,
   env: LockEnvironment,
@@ -567,10 +500,6 @@ async function writeOwner(
   }
 }
 
-/**
- * Removes released lock directories and, after their retention, moved-aside
- * and abandoned pending ones; under the takeover mutex, best effort.
- */
 async function removeOldTombstones(
   scopeDir: string,
   env: LockEnvironment,
@@ -607,14 +536,8 @@ async function removeOldTombstones(
 
 export interface MemoryScopeLock {
   readonly token: string;
-  /** Whether this process found its lock taken over while holding it. */
   readonly lost: boolean;
-  /**
-   * Rejects with {@link LocalMemoryScopeLockLostError} unless the scope's
-   * lock still names this token. Call it right before each write commit.
-   */
   assertHeld(): Promise<void>;
-  /** Removes the lock while it is still this one's; never another's. */
   release(): Promise<void>;
 }
 
@@ -700,12 +623,6 @@ function holdLock(
   };
 }
 
-/**
- * Waits for and takes the scope's lock, taking over a stale one. Rejects
- * with {@link LocalMemoryScopeLockTimeoutError} when a live holder keeps it
- * past the timeout. Hold it only for local file work, never across a network
- * call or a model run.
- */
 export async function acquireMemoryScopeLock(
   scopeDir: string,
   options: MemoryScopeLockOptions = {},
@@ -736,7 +653,6 @@ export async function acquireMemoryScopeLock(
     }
     if (env.now() >= deadline) throw new LocalMemoryScopeLockTimeoutError();
     if (holder === null) {
-      // The holder just left; try again at once, but never spin.
       await delay(RETRY_MIN_MS);
       continue;
     }
@@ -745,12 +661,6 @@ export async function acquireMemoryScopeLock(
   }
 }
 
-/**
- * Runs `critical` holding the scope's lock. Writes it commits through the
- * memory file helpers check the lock first (`assertMemoryScopeLockHeld`), so
- * once another process takes the lock over, the next one rejects with
- * {@link LocalMemoryScopeLockLostError} instead of writing.
- */
 export async function withMemoryScopeLock<T>(
   scopeDir: string,
   critical: () => Promise<T>,
@@ -764,9 +674,6 @@ export async function withMemoryScopeLock<T>(
   }
 }
 
-/** Extend a desktop-held scope critical section to its awaited sync write.
- * Resolve the lock from the daemon's own registry and recheck before each
- * atomic commit, including after a lost connection or a stale takeover. */
 export async function underReplicaLock<T>(
   scopeDir: string,
   lockId: string,

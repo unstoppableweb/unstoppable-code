@@ -1,24 +1,44 @@
-// Keeps one failing mock route from terminating the shared mock server.
-//
-// The server runs once for the whole Playwright suite (see ./start.mjs), and
-// Playwright does not restart it. An unhandled rejection from a single route
-// would otherwise exit the process and fail every later test in the shard.
-
 function describeError(error) {
   return error instanceof Error ? error.message : String(error);
 }
 
-/**
- * Wrap an async request handler so a synchronous throw or rejected promise
- * answers 500 (or closes a response whose headers are already sent) instead
- * of escaping as an unhandled rejection.
- *
- * @param {(request: import('node:http').IncomingMessage, response: import('node:http').ServerResponse) => unknown} handler
- * @param {(...args: unknown[]) => void} [log]
- * @returns {(request: import('node:http').IncomingMessage, response: import('node:http').ServerResponse) => void}
- */
+const MAX_BODY_BYTES = 16 * 1024 * 1024;
+const MAX_BODY_BYTES_IN_FLIGHT = 64 * 1024 * 1024;
+let bodyBytesInFlight = 0;
+
+function limitBodyBytesInFlight(request, response, log) {
+  const emit = request.emit.bind(request);
+  let bytes = 0;
+  let openSides = 2;
+  const releaseWhenBothClose = () => {
+    openSides -= 1;
+    if (openSides === 0) bodyBytesInFlight -= bytes;
+  };
+  request.once('close', releaseWhenBothClose);
+  response.once('close', releaseWhenBothClose);
+  request.emit = (event, ...args) => {
+    if (event === 'data') {
+      const size = Buffer.byteLength(args[0]);
+      if (
+        bytes + size > MAX_BODY_BYTES ||
+        bodyBytesInFlight + size > MAX_BODY_BYTES_IN_FLIGHT
+      ) {
+        log(
+          `[mock-server] dropped ${request.method} ${request.url}: a request may hold ${MAX_BODY_BYTES} body bytes and all open requests ${MAX_BODY_BYTES_IN_FLIGHT}`,
+        );
+        request.destroy();
+        return false;
+      }
+      bytes += size;
+      bodyBytesInFlight += size;
+    }
+    return emit(event, ...args);
+  };
+}
+
 export function guardRequestHandler(handler, log = console.error) {
   return (request, response) => {
+    limitBodyBytesInFlight(request, response, log);
     Promise.resolve()
       .then(() => handler(request, response))
       .catch((error) => {
@@ -41,7 +61,6 @@ export function guardRequestHandler(handler, log = console.error) {
             }),
           );
         } catch {
-          // Recovery itself failed; close this request without losing the server.
           response.destroy();
         }
       });

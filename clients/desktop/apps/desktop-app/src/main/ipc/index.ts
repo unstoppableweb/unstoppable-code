@@ -9,7 +9,6 @@ import type {
   RendererRelayEvent,
   RendererRelaySurfaceResolution,
 } from '../canopy-runtime/renderer-relay/relay';
-import { registerSkillShareNudgeHandlers } from './skill-share-nudge';
 import { registerSkillSuggestionHandlers } from './skill-suggestions';
 import { registerForeignActivityHandlers } from './foreign-activity';
 import { registerSpaceNotificationHandlers } from './space-notifications';
@@ -52,10 +51,12 @@ import { registerWorkspaceHandlers } from './workspaces';
 import { registerLifecycleJournalHandlers } from './lifecycle-journal';
 import { registerCollectionHandlers } from '../collections/collection-handlers';
 import { registerChatHandlers } from './chat';
+import { connectAgentSendRoute } from '../services/agent-send-route';
 import { registerChatProjectHandlers } from './chat-projects';
 import { registerChatSearchHandlers } from './chat-search';
 import { registerChatPersistenceHandlers } from './chat-persistence';
 import { registerWindowChatState } from './register-window-chat-state';
+import { startTerminalPlans } from '../terminal/terminal-plan-connection';
 import { remoteBridgeWindows } from '../remote-control/host/bridge-window';
 import { registerChatEventOutputHandlers } from './chat-event-output';
 import { registerSessionTransferHandlers } from './session-transfer';
@@ -140,6 +141,7 @@ import { registerOrgMemoryHandlers } from './org-memory';
 import { registerResourceMonitorHandlers } from './resource-monitor';
 import { registerTerminalSettingsHandlers } from './terminal-settings';
 import { registerMemoryDiagnosticsHandlers } from './memory-diagnostics';
+import { registerCrashReportHandlers } from './crash-reports';
 import { registerRecommendedPluginHandlers } from './recommended-plugins';
 import { registerRecommendedConnectorsHandlers } from './recommended-connectors';
 import { registerOrganizationSuggestedBotsHandlers } from './organization-suggested-bots';
@@ -147,8 +149,6 @@ import { registerInvocableInventoryHandlers } from './invocable-inventory';
 import { setDesktopChatWaitPresence } from '../chat-waits/desktop-chat-waits';
 import { getRemoteControlRuntime } from '../remote-control/electron-remote-control';
 import { registerFeatureFlagHandlers } from './feature-flags';
-import { registerCodeGraphBuildStatusBroadcast } from './code-graph-build-status';
-import { registerCodeGraphHandlers } from './code-graph';
 import { registerUserEnvironmentHandlers } from './user-environment';
 import { registerWakeLockHandlers } from './wake-lock';
 import {
@@ -157,6 +157,8 @@ import {
 } from './app-advisor';
 import { registerAppAdvisorWatcherHandlers } from './app-advisor-watchers';
 import { registerInitiatedPresentation } from '../app-advisor/initiated-presentation-registration';
+import { provideDaemonBotToolSurfaces } from '../canopy-runtime/daemon-bot-tools';
+import { provideDaemonBotTurnOwner } from '../lib/daemon-bots-route';
 import { registerPipelineEditorHandlers } from './pipeline-editor';
 import { registerAutomationsHandlers } from './automations';
 import { registerAppWindowHandlers } from './app-window';
@@ -186,6 +188,7 @@ import {
 } from './desktop-session-snapshot';
 import { registerArchivedContainerHandlers } from './archived-containers';
 import { initTransientErrorRetryService } from '../lib/transient-error-retry-service';
+import { registerIssueTrackerConnectionHandlers } from './issue-tracker-connections';
 import { registerReferencePreviewHandlers } from './reference-previews';
 import {
   getBrowserService,
@@ -197,9 +200,7 @@ import type { ChatScopeKey } from '../services/chat-state-contracts';
 
 export interface WindowAccessors {
   getMainWindow: () => BrowserWindow | null;
-  /** Native presentation layers, each owned by the renderer that opened it. */
   overlayLayerHost?: OverlayLayerHandlerAccessors['overlayLayerHost'];
-  /** Renderers allowed to drive their own layers; the main renderer by default. */
   isOverlayLayerOpener?: OverlayLayerHandlerAccessors['isOverlayLayerOpener'];
   getAppAdvisorWindow: () => BrowserWindow | null;
   openAppAdvisorWorkflowDraft: (
@@ -216,7 +217,6 @@ export interface WindowAccessors {
   ensureAppAdvisorWindow: (
     request?: AppAdvisorWindowOpenRequest,
   ) => Promise<AppAdvisorWindowState>;
-  /** `options` is untrusted renderer input (`AppAdvisorWindowCloseOptions`). */
   closeAppAdvisorWindow: (options?: unknown) => Promise<AppAdvisorWindowState>;
   toggleAppAdvisorWindow: (
     request?: AppAdvisorWindowOpenRequest,
@@ -225,7 +225,6 @@ export interface WindowAccessors {
   markAppAdvisorWindowRendererReady: (
     sender?: WebContents,
   ) => AppAdvisorWindowState;
-  /** Resizes the floating panel; the size is untrusted renderer input. */
   setAppAdvisorFloatingSize: (size: unknown) => AppAdvisorWindowState;
   setAppAdvisorDock: (
     sender: WebContents,
@@ -233,22 +232,15 @@ export interface WindowAccessors {
   ) => Promise<AppAdvisorDockResult>;
   sendAppAdvisorWindowCommand: (command: AppAdvisorWindowCommand) => void;
   sendChatWindowCommand: (command: ChatWindowCommand) => boolean;
-  /** Backend adapter for app-managed App Advisor settings/instructions. */
   appAdvisorWorkspaceOperations?: AppAdvisorWorkspaceOperations;
-  /** Main-owned revisioned chat service; null once the daemon hosts chats. */
   chatStatePort?: ChatStateCommandPort | null;
-  /** Installs main-window interest as an in-memory chat scope pin. */
   installScopePinProvider?: (
     provider: (scope: ChatScopeKey) => boolean,
   ) => () => void;
-  /** True only after the current main-window renderer has unlocked startup. */
   isMainWindowRendererReady?: () => boolean;
   notifyStartupUnlocked: () => void;
-  /** Main-window unsaved-edit close and quit guard (CAN-4072). */
   unsavedCloseGuard?: UnsavedCloseGuard;
-  /** Runs after a browser view joins a window (see `BrowserServiceOptions`). */
   onBrowserViewAttached?: (window: BrowserWindow) => void;
-  /** Where a host window's renderer shows (see `BrowserServiceOptions`). */
   resolveBrowserViewPlacement?: (
     host: BrowserWindow,
   ) => BrowserViewPlacement | null;
@@ -257,9 +249,10 @@ export interface WindowAccessors {
 export interface DesktopCanopyRuntimeAccessors {
   dispatcher: DesktopCanopyDispatcher;
   daemonGitRoute?: () => DaemonGitRoute;
-  /** A window's Git write dispatcher: the daemon where selected (CAN-4731). */
   gitWriteDispatcher?: (event: IpcMainInvokeEvent) => DesktopGitWriteDispatcher;
-  resolveCaller: (event: IpcMainInvokeEvent) => CanopyCallerDescriptor;
+  resolveCaller: (
+    event: Pick<IpcMainInvokeEvent, 'sender' | 'senderFrame'>,
+  ) => CanopyCallerDescriptor;
   resolveRelaySurface: (
     event: RendererRelayEvent,
   ) => RendererRelaySurfaceResolution;
@@ -278,9 +271,6 @@ export function registerAllIpcHandlers(
     canopyRuntime.dispatcher,
     canopyRuntime.resolveRelaySurface,
   );
-  // The relay's web core authority rides the hosted settings bridge, so the
-  // bridge must end on sign-out, account switch, key change and quit even when
-  // hosted settings never registered (idempotent).
   let relayBridgeClosed = false;
   let uninstallRelayBridgeLifecycle: (() => void) | null = null;
   void import('../canopy-cloud/settings-session')
@@ -289,9 +279,6 @@ export function registerAllIpcHandlers(
         uninstallRelayBridgeLifecycle = installSettingsBridgeLifecycle();
     })
     .catch(() => undefined);
-  const closeSkillShareNudge = registerSkillShareNudgeHandlers(
-    canopyRuntime.resolveCaller,
-  );
   const closeSkillSuggestions = registerSkillSuggestionHandlers(
     canopyRuntime.resolveCaller,
   );
@@ -345,7 +332,7 @@ export function registerAllIpcHandlers(
   );
   registerPlanFileVisibilityHandlers();
   registerApprovalHandlers();
-  registerSecretRequestHandlers();
+  registerSecretRequestHandlers(getMainWindow);
   registerCursorApprovalCheckHandlers();
   registerCursorConnectionHandlers();
   registerCopilotConnectionHandlers();
@@ -401,6 +388,7 @@ export function registerAllIpcHandlers(
   registerLifecycleJournalHandlers();
   registerChatEventOutputHandlers();
   registerChatHandlers(accessors, canopyRuntime);
+  const disconnectAgentSendRoute = connectAgentSendRoute();
   registerChatProjectHandlers(canopyRuntime);
   registerChatSearchHandlers();
   registerAgentModelHandlers(getMainWindow);
@@ -410,16 +398,44 @@ export function registerAllIpcHandlers(
     () => [
       accessors.getMainWindow(),
       accessors.getAppAdvisorWindow(),
-      // Each remote session's bridge declares its controller's scopes.
       ...remoteBridgeWindows(),
     ],
     {
       dispatcher: canopyRuntime.dispatcher,
       resolveCaller: canopyRuntime.resolveCaller,
       installScopePinProvider: accessors.installScopePinProvider,
+      startTerminalPlans,
+      getShownWindows: () => [
+        accessors.getMainWindow(),
+        accessors.getAppAdvisorWindowState().open
+          ? accessors.getAppAdvisorWindow()
+          : null,
+        ...remoteBridgeWindows(),
+      ],
     },
   );
-  // CAN-4174: an automation's accepted send opens the Orchestrator window.
+  provideDaemonBotToolSurfaces({
+    getMainWindow: accessors.getMainWindow,
+    getAppAdvisorWindow: accessors.getAppAdvisorWindow,
+    openAppAdvisorWindow: accessors.openAppAdvisorWindow,
+    ensureAppAdvisorWindow: accessors.ensureAppAdvisorWindow,
+  });
+  provideDaemonBotTurnOwner({
+    context: async (turn) =>
+      (await import('../bots/turn-context')).botTurnContextForDaemon(turn),
+    join: async (turn) =>
+      (await import('../bots/turn-context')).botTurnJoinForDaemon(turn),
+    session: async (chat) =>
+      (await import('../bots/memory-session')).bindBotChatMemorySession(chat),
+    checkTool: async (request) =>
+      (
+        await import('../canopy-runtime/daemon-turn-tool-check')
+      ).checkToolForDaemonTurn(request),
+    checkHarness: async (request) =>
+      (
+        await import('../canopy-runtime/daemon-turn-tool-check')
+      ).checkHarnessForDaemonTurn(request),
+  });
   const initiatedPresentation = registerInitiatedPresentation({
     dispatcher: canopyRuntime.dispatcher,
     surfaces: { ensureAppAdvisorWindow: accessors.ensureAppAdvisorWindow },
@@ -427,7 +443,8 @@ export function registerAllIpcHandlers(
   stopInitiatedPresentation = (): void => initiatedPresentation.stop();
   registerSessionTransferHandlers(getMainWindow);
   registerSettingsHandlers(canopyRuntime);
-  registerReferencePreviewHandlers(canopyRuntime);
+  registerReferencePreviewHandlers();
+  registerIssueTrackerConnectionHandlers();
   registerGitExecutableHandlers(getMainWindow, canopyRuntime);
   registerDeepLinkHandlers();
   registerStandaloneChatHandlers();
@@ -453,6 +470,7 @@ export function registerAllIpcHandlers(
   registerFilePreviewHandlers(
     canopyRuntime.dispatcher,
     canopyRuntime.resolveCaller,
+    () => [accessors.getMainWindow(), accessors.getAppAdvisorWindow()],
   );
   registerUpdateHandlers(canopyRuntime.dispatcher, canopyRuntime.resolveCaller);
   registerModelRegistryHandlers(getMainWindow, canopyRuntime);
@@ -492,8 +510,6 @@ export function registerAllIpcHandlers(
   registerFeatureFlagHandlers(getMainWindow);
   registerLabsExperimentsHandlers();
   registerOrganizationCapabilitiesHandlers();
-  registerCodeGraphBuildStatusBroadcast();
-  registerCodeGraphHandlers(canopyRuntime, accessors);
   registerAuthTerminalHandlers(getMainWindow);
   registerCodexLoginHandlers(getMainWindow);
   registerCodexSpeedHandlers();
@@ -507,7 +523,6 @@ export function registerAllIpcHandlers(
       overlayLayerHost: accessors.overlayLayerHost,
     });
   }
-  // Once, before any chat wait can start.
   setDesktopChatWaitPresence({
     getMainWindow,
     remoteControllerAttached: (): boolean =>
@@ -516,8 +531,6 @@ export function registerAllIpcHandlers(
   registerAppAdvisorHandlers(
     accessors,
     accessors.appAdvisorWorkspaceOperations,
-    // A reloaded main window learns its parked Bots through the chat port.
-    () => accessors.chatStatePort?.workingBotScopes?.(),
   );
   registerAppAdvisorWatcherHandlers(accessors);
   registerPipelineEditorHandlers();
@@ -535,6 +548,7 @@ export function registerAllIpcHandlers(
     canopyRuntime.resolveCaller,
   );
   registerMemoryDiagnosticsHandlers();
+  registerCrashReportHandlers();
   registerWorkerHandlers(accessors);
   registerWakeLockHandlers(getMainWindow);
   registerRecommendedPluginHandlers(canopyRuntime);
@@ -546,7 +560,7 @@ export function registerAllIpcHandlers(
   );
   registerWorkspaceContextHandlers();
   registerForeignActivityHandlers();
-  registerManagedDelegationHandlers();
+  registerManagedDelegationHandlers(canopyRuntime.resolveCaller);
   registerNativeSubagentHandlers();
   registerOrgProjectsHandlers();
   registerCloudProjectsHandlers();
@@ -581,11 +595,11 @@ export function registerAllIpcHandlers(
     rendererRelay.close();
     relayBridgeClosed = true;
     uninstallRelayBridgeLifecycle?.();
-    closeSkillShareNudge();
     closeSkillSuggestions();
     closeChatStatePush();
     closeInstalledItems();
     stopInitiatedPresentation();
+    disconnectAgentSendRoute();
     closeCostHandlers();
     void closeScriptActions();
     closeAccountOrganizationSettings();

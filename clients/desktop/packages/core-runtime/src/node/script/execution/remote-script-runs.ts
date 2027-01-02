@@ -14,7 +14,6 @@ import { CanopyOperationError } from '../../../runtime/errors';
 import { MAX_SCRIPT_OUTPUT_BYTES } from './process-runner';
 
 export interface RemoteScriptTransport {
-  /** Opens `worker.script.execution.output`; rejects when it cannot be opened. */
   openOutput(
     params: WorkerScriptExecutionOutputParams,
     onFrame: (frame: RemoteScriptOutputFrame) => void,
@@ -30,12 +29,10 @@ export interface RemoteScriptTransport {
     params: WorkerScriptExecutionCancelParams,
     options: { readonly idempotencyKey: string },
   ): Promise<WorkerScriptExecutionCancelResult>;
-  /** The script key's latest run in the worktree's run log, read on the caller's side. */
   readRun(
     scope: WorkerScriptScope,
     scriptKey: string,
   ): Promise<WorkerScriptExecution | null>;
-  /** The call never reached a live daemon, or its connection dropped. */
   isUnreachable(error: unknown): boolean;
 }
 
@@ -43,7 +40,6 @@ export type RemoteScriptOutputFrame =
   | { readonly kind: 'item'; readonly item: WorkerScriptExecutionOutputItem }
   | {
       readonly kind: 'end';
-      /** The stream ended `completed` because the run finished; otherwise its connection dropped. */
       readonly completed?: boolean;
     };
 
@@ -53,21 +49,16 @@ export interface RemoteScriptRelay {
 }
 
 export interface RemoteScriptRunRequest {
-  /** Recorded, with a workspace and worktree, and without `secrets`. */
   readonly params: WorkerScriptExecuteParams;
   readonly execution: CanopyHostExecution;
   readonly signal: AbortSignal;
   readonly relay: RemoteScriptRelay;
   readonly createIdempotencyKey: () => string;
-  /** Default 1000. */
   readonly pollIntervalMs?: number;
-  /** How long the run may be missing from the run log, before or after it appears. Default 30000. */
   readonly appearanceTimeoutMs?: number;
-  /** How long a settled run waits for its output stream to end. Default 2000. */
   readonly drainTimeoutMs?: number;
 }
 
-/** `not-started`: nothing that can start a process was sent; the caller may run it elsewhere. */
 export type RemoteScriptRunOutcome =
   | { readonly kind: 'not-started'; readonly reason: 'unreachable' | 'refused' }
   | {
@@ -76,7 +67,6 @@ export type RemoteScriptRunOutcome =
       readonly output: string;
     };
 
-/** `failed_precondition`, `worker.script.placementUnreachable`, never retried, no details. */
 export function scriptPlacementUnreachableError(): CanopyOperationError {
   return new CanopyOperationError({
     kind: 'failed_precondition',
@@ -95,12 +85,6 @@ function settledStatus(
   return 'failed';
 }
 
-/**
- * Drive one script run on a remote worker (CAN-5087): open its output
- * stream, send it once, and cancel it on abort. After a dropped connection
- * the run is never sent again; the run log, which both hosts write, settles
- * it.
- */
 export async function runScriptRemotely(
   transport: RemoteScriptTransport,
   request: RemoteScriptRunRequest,
@@ -127,8 +111,6 @@ export async function runScriptRemotely(
     ...(targetId !== undefined ? { targetId } : {}),
   };
   const scriptKey = record.script.scriptKey;
-  // A passed deadline leaves a call's outcome unknown, as a dropped
-  // connection does.
   const outcomeUnknown = (error: unknown): boolean =>
     transport.isUnreachable(error) ||
     (error instanceof CanopyOperationError &&
@@ -137,7 +119,6 @@ export async function runScriptRemotely(
   let output = '';
   let outputBytes = 0;
   let outputFull = false;
-  // A line the stream cut or lines it dropped leave the collected output incomplete.
   let outputIncomplete = false;
   let anyLine = false;
   let started = false;
@@ -161,7 +142,6 @@ export async function runScriptRemotely(
   const onFrame = (frame: RemoteScriptOutputFrame): void => {
     if (frame.kind === 'end') {
       detached = true;
-      // Output the run wrote after a dropped stream never reaches it.
       if (frame.completed !== true) outputIncomplete = true;
       onDetached?.();
       return;
@@ -177,7 +157,6 @@ export async function runScriptRemotely(
       collect(item.lines);
       relay.lines(item.lines);
     } else {
-      // A gap counts lines the stream dropped; the run log keeps them.
       outputIncomplete = true;
     }
   };
@@ -204,8 +183,6 @@ export async function runScriptRemotely(
       }, ms);
       timers.add(timer);
     });
-  // Frames queued behind the run's outcome arrive after it: wait for the
-  // stream's end before returning, or count its last lines as lost.
   const drain = async (): Promise<void> => {
     if (detached) return;
     await new Promise<void>((resolve) => {
@@ -238,8 +215,6 @@ export async function runScriptRemotely(
     };
   }
 
-  // A cancel that never reached the daemon stays pending, so the log-following
-  // loop below sends it again until the daemon takes it or the run settles.
   let cancelKey: string | null = null;
   let cancelDone = false;
   let cancelling: Promise<void> | null = null;
@@ -251,9 +226,6 @@ export async function runScriptRemotely(
       .cancel({ scope, scriptKey, executionId }, { idempotencyKey })
       .then(
         ({ stopped }): void => {
-          // Nothing stopped: the daemon may not have admitted the run yet.
-          // Its answer is kept under this key, so the next cancel needs a
-          // new one.
           if (stopped.length > 0) cancelDone = true;
           else cancelKey = null;
         },
@@ -289,19 +261,15 @@ export async function runScriptRemotely(
         kind: 'finished',
         result: {
           ...result,
-          // Lines the stream cut or dropped leave the relayed output incomplete.
           outputTruncated:
             result.outputTruncated || outputFull || outputIncomplete,
         },
         output,
       };
     } catch (error) {
-      // Any other rejection is the reached daemon's answer.
       if (!outcomeUnknown(error)) throw error;
     }
 
-    // The run may be running there: follow its log, never send it again.
-    // Time since the run was last in the log, or since it was sent.
     let missingMs = 0;
     for (;;) {
       await wait(pollIntervalMs);
@@ -331,9 +299,7 @@ export async function runScriptRemotely(
           };
         }
         if (detached) {
-          // The stream never resumes: lines written since it ended are lost.
           outputIncomplete = true;
-          // An end the new stream sends while it opens must stand.
           detached = false;
           const reopened = await transport
             .openOutput({ scope, executionId, awaitStart: false }, onFrame)
@@ -347,7 +313,6 @@ export async function runScriptRemotely(
         }
         continue;
       }
-      // A later run replaced it, or it never appeared or left the log.
       if (run !== null && seen) throw scriptPlacementUnreachableError();
       if (missingMs >= appearanceTimeoutMs)
         throw scriptPlacementUnreachableError();

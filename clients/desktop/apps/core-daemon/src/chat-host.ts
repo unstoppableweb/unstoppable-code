@@ -1,6 +1,16 @@
+import type { DaemonSavedScheduleReader } from './chat-automation-agent-schedule';
+import { endUnstartedTurn, UNKNOWN_TURN_END } from './chat-unstarted-turn';
+import { AgentAdmissionOwners } from './chat-agent-send-admission';
+import type { VoiceChatTarget } from '@canopy/protocol/canopy-core';
+import {
+  createMainHostedOffers,
+  withMainHostedClaims,
+  withParkedClaimsWaiting,
+} from './chat-turn-main-claims';
 import {
   createBotChatReadsModule,
   BOT_CHAT_READS,
+  readBotWorkEntryIds,
 } from './chat-host-bot-reads';
 import type {
   CanopyHandlerContext,
@@ -10,6 +20,7 @@ import type {
   RuntimeHealthCheck,
   RuntimeModule,
 } from '@canopy/core-runtime';
+
 import {
   CORE_AGENT_SUBAGENT_RUN_KIND,
   CORE_CHAT_TURN_RUN_KIND,
@@ -21,7 +32,10 @@ import {
   type AgentHostQuitResult,
   type InterruptedChatRecorder,
 } from '@canopy/core-runtime/node/agent/turns';
-import type { ChatQueueService } from '@canopy/core-runtime/node/chat/queue/chat-queue-service';
+import type {
+  ChatQueueService,
+  ChatQueueTerminalStatus,
+} from '@canopy/core-runtime/node/chat/queue/chat-queue-service';
 import {
   ChatStateV2Repository,
   type ChatStateV2RepositoryOptions,
@@ -32,8 +46,15 @@ import type {
 } from '@canopy/core-runtime/node/chat/state/services/chat-state-contracts';
 import type { DelegationTranscriptPort } from '@canopy/core-runtime/node/chat/delegation/transcript-port';
 import { StoppedTurnResumeService } from '@canopy/core-runtime/node/chat/state/services/stopped-turn-resume-service';
-import type { OperationServicePort } from '@canopy/core-runtime/node/operations';
+import type {
+  OperationDomain,
+  OperationServicePort,
+} from '@canopy/core-runtime/node/operations';
+import { hasDaemonOperationLedger } from '@canopy/core-runtime/node/operations/daemon';
+import type { DaemonPlanFileScope } from '@canopy/core-runtime/node/plans/plan-file-sync';
 import { CanopyOperationError } from '@canopy/core-runtime';
+import { evaluateStorageWrite } from '@canopy/core-runtime/storage';
+import { BOT_PRIMARY_SCOPE_ID } from '@canopy/protocol/chat-targets';
 
 import type {
   CreateDaemonAgentHost,
@@ -41,13 +62,35 @@ import type {
   DaemonAgentHostOptions,
 } from './agent-host';
 import { DAEMON_AGENT_HOST_SERVICE } from './agent-host-health';
-import type { DaemonChatBotArchiveStates } from './chat-bot-archive-state';
+import { daemonClaudeKeptSessions } from './agent-claude-kept-sessions';
+import { subscribeDaemonChatCodexBackgroundWork } from './chat-codex-background-work';
+import { hasPersonsCodexWork } from './chat-codex-left-work';
+import {
+  createDaemonChatBotGate,
+  DAEMON_CHAT_QUEUE_HOLD_MS,
+  type DaemonChatBotArchiveStates,
+  type DaemonChatBotGate,
+} from './chat-bot-archive-state';
+import { serveDaemonChats } from './chat-host-served-chats';
+import {
+  createDaemonMemoryHold,
+  type DaemonMemoryHold,
+} from './chat-host-memory-hold';
 import { createDaemonChatLiveSessions } from './chat-live-sessions';
+import type { DaemonChatHandedOffRun } from './chat-turn-handoff';
 import {
   createDaemonChatTurnLaunchModule,
   DAEMON_CHAT_TURN_LAUNCH_OPERATIONS,
+  sentMessageState,
   type DaemonChatTurnAttempts,
+  type DaemonChatTurnAttemptsOptions,
 } from './chat-turn-launch';
+import { mayFreeClaudeTerminal } from './chat-turn-terminal';
+import type { DaemonToolSignIns } from './chat-turn-tool-sign-in';
+import {
+  createDaemonChatTurnLaunchGuard,
+  type DaemonChatTurnStarts,
+} from './chat-turn-split-lock';
 import {
   DAEMON_CHAT_ARCHIVE_OPERATIONS,
   type DaemonChatArchivePorts,
@@ -58,10 +101,15 @@ import {
 } from './chat-host-frames';
 import { CORE_SEARCH_INDEX_CHANGED_EVENT } from '@canopy/protocol/canopy-core';
 import {
+  ChatTurnLaunchAttemptsUnreadableError,
+  ChatTurnLaunchAttemptsView,
+  daemonChatScopeWithoutWorktreeRows,
   DaemonChatPortsInUseError,
   installDaemonChatHostPorts,
   readDaemonDelegationRecordMetadata,
+  type ChatTurnLaunchAttemptRecord,
 } from './chat-host-ports';
+import { isDaemonQueuedAgentRow } from './chat-turn-launch-features';
 import {
   createDaemonChatEvents,
   createDaemonChatEventsModule,
@@ -72,25 +120,135 @@ import {
   createDaemonChatLifecycleModule,
   DAEMON_CHAT_LIFECYCLE_OPERATIONS,
 } from './chat-host-lifecycle';
+import { daemonUsageLimitedChats } from './agent-usage-limited-chats';
+import type { DaemonChatPlanInstructionPort } from './chat-host-lifecycle-remote';
 import type { DaemonChatModelChangeHooks } from './chat-host-model-change-hooks';
+import type { DaemonPairedCreateHooks } from './chat-host-paired-create';
+import type { DaemonPairedSettingsCheck } from './chat-host-paired-settings';
 import {
   createDaemonInterruptedChatRecorder,
+  createDaemonInterruptedChats,
+  daemonWritesChats,
+  endLostTerminalTurn,
   reconcileDaemonChatHostOnStart,
+  reconcileDaemonChatScope,
+  recoverMainHostedChats,
+  retireReplacedOffer,
+  type DaemonInterruptedChats,
+  type LostClaudeTerminal,
+  type LostTerminalTurnStatus,
+  type SettleInterruptedChatsOptions,
 } from './chat-host-reconcile';
-import type { DaemonChatFileRoots } from './chat-host-file-roots';
+import {
+  awaitsCheckout,
+  chatCheckoutState,
+  type DaemonChatFileRoots,
+} from './chat-host-file-roots';
 import {
   createDaemonChatSessionModule,
+  serveWorkflowRetries,
   DAEMON_CHAT_SESSION_OPERATIONS,
   type DaemonChatLiveSessions,
+  type DaemonChatStopPressed,
   type DaemonChatTransientRetries,
 } from './chat-host-sessions';
+import { createDaemonChatRunningTurnReader } from './chat-host-running-turn';
+import { notePersonStoppedTurn } from './chat-turn-person-stops';
+import {
+  createInputDeliveryModule,
+  DAEMON_CHAT_INPUT_DELIVERY_OPERATIONS,
+  inputDeliveryLeaseEnded,
+  type TerminalOptions as InputDeliveryTerminalOptions,
+} from './chat-host-input-delivery';
+import {
+  createRefusedWaits,
+  withRefusedWaits,
+  type RefusedWaits,
+} from './chat-host-refused-waits';
+import {
+  isSentByPerson,
+  type ChatQueueMemoryHoldPort,
+  type SenderSelection,
+} from '@canopy/core-runtime/node/chat/queue/chat-queue-service';
+import {
+  createWaitingChatStarter,
+  withDispatchNotice,
+  type DaemonDesktopOwnerPresence,
+  type WaitingChat,
+  type WaitingChatStarter,
+  type WaitingChatStarterOptions,
+} from './chat-host-start-waiting';
+import {
+  mainChecksAtClaim,
+  needsMainsChecks,
+  rowIsAgents,
+  rowRootId,
+  senderClaimCheck,
+  senderRowHeld,
+  storedSenderRowHold,
+  usageLimitTurn,
+  waitsOnItsSender,
+} from './chat-queued-row-sender';
+import {
+  createTerminalPlanLeases,
+  type DaemonTerminalPlanPort,
+} from './chat-host-terminal-plan';
+import { DAEMON_CHAT_REPOSITORY_OPTIONS } from './chat-host-repository-options';
+import {
+  createDaemonChatSelectionRewriteModule,
+  DAEMON_CHAT_SELECTION_OPERATIONS,
+} from './chat-host-selection-rewrite';
 import { createDaemonChatSteer } from './chat-host-steer';
+import type { DaemonChatPlanApprovals } from './chat-plan-approvals';
 import { DelegationChatRoots } from '@canopy/core-runtime/node/agent/delegation-actor/chat-root';
 import type { DaemonChatResetCheckoutsSeam } from './chat-host-reset';
+import { createMcpRefRewriteModule } from './chat-host-mcp-refs';
 import {
   createDaemonChatBotDecisionModule,
   DAEMON_CHAT_BOT_DECISION_OPERATIONS,
 } from './chat-host-bot-decision';
+import type { DaemonCopilotTurnAvailability } from './copilot-turn-availability';
+import {
+  createOrgMemoryModule,
+  DAEMON_CHAT_ORG_MEMORY_OPERATIONS,
+  type ReadOrgMemoryCustody,
+} from './chat-host-org-memory';
+import {
+  createOwedHistoryModule,
+  DAEMON_CHAT_OWED_HISTORY_OPERATIONS,
+} from './chat-host-owed-history';
+import {
+  createDaemonChatProviderIngestModule,
+  DAEMON_CHAT_PROVIDER_INGEST_OPERATIONS,
+} from './chat-host-provider-ingest';
+import {
+  createDaemonChatIngestModule,
+  DAEMON_CHAT_INGEST_OPERATIONS,
+} from './chat-host-ingest';
+import {
+  createDaemonChatTurnOriginModule,
+  DAEMON_CHAT_TURN_ORIGIN_OPERATIONS,
+} from './chat-host-turn-origin';
+import {
+  createDaemonChatRemoteAnswerModule,
+  DAEMON_CHAT_REMOTE_ANSWER_OPERATIONS,
+} from './chat-host-remote-answer';
+import {
+  createDaemonChatApprovalReceiptModule,
+  DAEMON_CHAT_APPROVAL_RECEIPT_OPERATIONS,
+} from './chat-host-approval-receipt';
+import {
+  createDaemonChatSessionRuleModule,
+  DAEMON_CHAT_SESSION_RULE_OPERATIONS,
+} from './chat-host-session-rule';
+import {
+  createDaemonChatTerminalTranscriptModule,
+  DAEMON_CHAT_TERMINAL_TRANSCRIPT_OPERATIONS,
+} from './chat-host-terminal-transcript';
+import {
+  composeDaemonChatClaudeTerminals,
+  DAEMON_CHAT_CLAUDE_TERMINAL_LAUNCH_OPERATIONS,
+} from './chat-host-claude-terminal-launch';
 import {
   createDaemonChatQuestionWaits,
   type DaemonChatQuestionWaitsAdapter,
@@ -104,47 +262,136 @@ import {
 import {
   createDaemonChatMessagingModule,
   DAEMON_CHAT_MESSAGING_OPERATIONS,
+  assertPairedAnswerMayCommit,
+  asyncAnswerMessageId,
+  type DaemonChatAsyncAnswerSend,
+  type DaemonChatInternalSend,
 } from './chat-host-messaging';
+import {
+  createDaemonChatTransientRetries,
+  withDaemonRetryUserSends,
+  type DaemonChatTransientRetryHost,
+  type DaemonChatTransientRetryHostOptions,
+} from './chat-host-transient-retry';
 import {
   createDaemonChatCommandFingerprints,
   createDaemonChatQueueModule,
   createDaemonChatQueueService,
+  QueueRecoveryError,
   DAEMON_CHAT_QUEUE_OPERATIONS,
   DAEMON_CHAT_QUEUE_QUERIES,
   type DaemonChatQueueExecutionSeam,
   type DaemonChatQueueHandle,
   type DaemonChatQueueServiceOptions,
+  asyncAnswerOwner,
   cancelHostMessages,
   discardStoredScopeQueue,
   enqueueHostMessage,
+  loadChatQueue,
   isHostDelivery,
+  underOwnWorktreeId,
+  withHostDeliveryChat,
+  createStaleRetryClearing,
   withScopeLoadAdmissionRejection,
 } from './chat-host-queue';
 import {
   createDaemonChatQueueExecution,
   createDaemonChatTurnResumeLauncher,
+  withDaemonAuthenticationPauses,
   withDaemonChatResumeOffers,
 } from './chat-host-turn-bindings';
 import {
+  withChatScopeRecovery,
+  type UnsettledChat,
+} from './chat-host-recovery';
+import { withArchivedContainerTranscripts } from './chat-host-archived-container-transcript';
+import { settleStrandedInput } from './chat-host-stranded-input';
+import {
+  createDaemonChatInputHistory,
+  type DaemonChatInputHistory,
+} from './chat-input-history';
+import type {
+  DaemonChatMainHosted,
+  MainHostedOutcome,
+} from './chat-turn-main-hosted';
+import {
+  assertDerivedChatStorageConfined,
   createDaemonChatReadsModule,
   DAEMON_CHAT_READ_OPERATIONS,
 } from './chat-host-reads';
+import type { DaemonWorkflowAttachmentAccess } from './chat-host-workflow-owner';
+import { endWaitingWorkflowRows } from './chat-host-workflow-rows';
 import {
+  runWorkflowScopeHostWork,
+  serveWorkflowScopes,
+  workflowScopeKind,
+} from './chat-host-workflow-scopes';
+import {
+  createScheduledHolds,
+  createStandingAtClaim,
+  withScheduledStartCheck,
+  type ScheduledStartCheck,
+} from './chat-scheduled-holds';
+import type {
+  RunCanceledReader,
+  ScheduledStanding,
+  ScheduledStandingReader,
+} from './chat-scheduled-standing';
+import { createScheduledCancel } from './chat-scheduled-cancel';
+import {
+  createScheduledRestart,
+  type ScheduledRestart,
+} from './chat-scheduled-restart';
+import {
+  createScheduledChatSend,
+  type ScheduledChatSend,
+  type ScheduledChatSendRequest,
+} from './chat-scheduled-send';
+import type { VoiceSendPorts } from './voice-send';
+import {
+  createDaemonCliChatModule,
+  DAEMON_CLI_CHAT_OPERATIONS,
+  type DaemonCliChatOptions,
+} from './cli-chat-host';
+import {
+  createDaemonVoiceModule,
+  DAEMON_VOICE_OPERATIONS,
+  type DaemonVoiceServices,
+} from './voice-chat-host';
+import {
+  requireDaemonChatWriter,
   ChatScopeFenceRegistry,
+  type ChatScopeFenceRegistryOptions,
   type ChatScopeQueueDeletion,
   ChatScopeQueueDiscardUncertainError,
   chatScopeDeletingError,
   chatScopeStorageIdentity,
+  sameChatScope,
   createDaemonChatScopeModule,
+  type DaemonChatScopeModuleOptions,
+  discardScopeQueue,
   expireAdvisorScope,
+  isDaemonChatWriter,
   isRetiringWorkEntry,
   DAEMON_CHAT_SCOPE_OPERATIONS,
   wrapChatModuleWithScopeAdmission,
 } from './chat-host-scope';
 import {
+  createDaemonChatHostedTurnSettingsModule,
+  DAEMON_CHAT_HOSTED_TURN_OPERATIONS,
+} from './chat-host-hosted-turn-settings';
+import {
+  createDaemonChatPlanReviewListModule,
+  DAEMON_CHAT_PLAN_REVIEW_LIST_OPERATIONS,
+} from './chat-host-plan-review-list';
+import {
   createDaemonChatContentReadsModule,
   DAEMON_CHAT_CONTENT_READ_OPERATIONS,
 } from './chat-host-reads-content';
+import {
+  createDaemonChatStoredAttachmentsModule,
+  DAEMON_CHAT_STORED_ATTACHMENT_OPERATIONS,
+} from './chat-host-stored-attachments';
 import { daemonBotStorageAuthority } from './chat-repository-port';
 import { createDaemonDelegationTranscriptPort } from './chat-host-delegation-transcript-port';
 import type { DaemonLiveShareQuotes } from './chat-live-share-quotes';
@@ -157,6 +404,7 @@ import {
 import {
   createDaemonChatLocalWorker,
   createRefusingDaemonAgentRunWorkers,
+  recordRegisteredDomains,
   type CreateDaemonAgentRunWorkers,
   type DaemonAgentRunWorkers,
   type DaemonChatLocalWorker,
@@ -165,51 +413,63 @@ import {
   createDaemonChatTurnCancelModule,
   DAEMON_CHAT_TURN_CANCEL_OPERATIONS,
 } from './chat-host-turn-cancel';
+import { daemonTerminalPlanRules } from './chat-terminal-plan-rules';
 import {
   checkDaemonChatWriterAuthority,
   type DaemonChatWriterAuthority,
 } from './chat-writer-authority';
+import type { DaemonChatTurnLimit } from './chat-turn-places';
 import {
   createDaemonChatTurnOwnership,
   type DaemonChatTurnOwnership,
 } from './chat-turn-ownership';
 import { DAEMON_OPERATION_LEDGER_SERVICE } from './operation-ledger-health';
+import { DAEMON_WORKER_STEER_PUBLISHED } from './chat-turn-frame-writer';
+import {
+  REPLY_TEXT_STOP_WAIT_MS,
+  STOPPED_MESSAGE_WITHDRAW_WAIT_MS,
+  stopWaitLimit,
+} from './stop-wait-limit';
 import type { TurnModelPolicyIsBlocked } from '@canopy/core-runtime/node/agent/turn-model-policy';
 
-/**
- * What the daemon chat host runs on (CAN-6995 C1/C3, CAN-9199 S11b). Each
- * seam is a plain object, so a test or a spawned core's fixture module can
- * supply it.
- */
 export interface DaemonChatHostSeams {
-  /**
-   * The provider workers from the agent host child, created once in the
-   * host's start. The single injection point the agent host lane fills;
-   * until then every run refuses with `worker.agent.runLaunchUnavailable`.
-   */
+  readonly holdQueuedReply?: DaemonChatQueueServiceOptions['holdQueuedReply'];
+  readonly closeAgents?: ChatScopeFenceRegistryOptions['closeAgents'];
+  readonly removalSlots?: DaemonChatScopeModuleOptions['removalSlots'];
+  readonly deletionReplayWaitMs?: DaemonChatScopeModuleOptions['deletionReplayWaitMs'];
+  readonly readOrgMemoryCustody?: ReadOrgMemoryCustody;
+  readonly terminalPlans?: DaemonTerminalPlanPort;
+  readonly voice?: DaemonVoiceServices;
+  readonly cliChatOwnership?: DaemonCliChatOptions['workOwnership'];
+  readonly cliChatAnswers?: DaemonCliChatOptions['answersWithoutApp'];
+  readonly voiceApprovalRevision?: (target: VoiceChatTarget) => number | null;
   readonly agentRuns: CreateDaemonAgentRunWorkers;
-  /**
-   * Where a quit records the chats it interrupted.
-   * `DAEMON_CHAT_REPOSITORY_INTERRUPTIONS` records them in the host's own
-   * chat storage (CAN-9199 B2-A).
-   */
+  readonly suspendDelegation?: Parameters<
+    typeof createDaemonChatLiveSessions
+  >[0]['suspendDelegation'];
+  readonly approvalRevision?: Parameters<
+    typeof createDaemonChatLiveSessions
+  >[0]['approvalRevision'];
+  readonly liveApprovalMode?: Parameters<
+    typeof createDaemonChatLiveSessions
+  >[0]['liveApprovalMode'];
+  readonly billedRun?: Parameters<typeof createDaemonChatSteer>[0]['billedRun'];
+  readonly admitsBotSteer?: Parameters<
+    typeof createDaemonChatSteer
+  >[0]['admitsBotSteer'];
+  readonly approvalDefault?: (scope: {
+    readonly workspaceId: string;
+    readonly worktreeId: string;
+    readonly chatId: string;
+  }) => Promise<string | undefined>;
+  readonly workerSteering?: boolean;
   readonly interruptions: InterruptedChatRecorder;
-  /**
-   * Whether the host reconciles interrupted turns when it starts: `on_start`
-   * settles, before the host serves, each chat a turn left running in the
-   * scopes of turn runs the ledger found unfinished (CAN-9199 B2-A). It
-   * writes only when the daemon owns chat storage.
-   */
   readonly reconciliation: 'on_start' | 'off';
-  /**
-   * The daemon's one `core.events` journal, where the host's turn frame
-   * sink publishes each frame live. Without it no frame is published, and
-   * the sink says so in every result.
-   */
+  readonly interruptedChats?: DaemonInterruptedChats;
+  readonly isLiveClaudeTerminal?: (sessionKey: string) => boolean;
+  readonly searchSync?: 'on_start';
   readonly events?: EventJournal<CoreEventRecord>;
-  /** Test seam for the mixed-build peer chat writer guard. */
   readonly checkWriterAuthority?: () => Promise<DaemonChatWriterAuthority>;
-  /** Repository tuning options (for example format 4 and R0 boundary seams). */
   readonly repositoryOptions?: Partial<
     Pick<
       ChatStateV2RepositoryOptions,
@@ -220,100 +480,86 @@ export interface DaemonChatHostSeams {
       | 'now'
     >
   >;
-  /** Failures no caller sees (a quit's record or stop, a run's finish). */
   readonly onError?: (error: unknown, context: string) => void;
-  /**
-   * The archive host ports (CAN-9199 S23). Production composes none: agent
-   * secrets live in Electron main, so a close that archives refuses.
-   */
   readonly archive?: DaemonChatArchivePorts;
-  /** Owner-channel hooks for `chat.set_model` (CAN-9908). */
+  readonly onScopeRemoved?: DaemonChatScopeModuleOptions['onScopeRemoved'];
   readonly modelChangeHooks?: DaemonChatModelChangeHooks;
-  /**
-   * The question waits of daemon-hosted turns (CAN-9909 8-C `session.ui`).
-   * Absent, a host with turn attempts binds its own runs (L2-Q1); else a
-   * synchronous answer is `invalidState` (D7) and nothing settles.
-   */
+  readonly pairedCreateHooks?: DaemonPairedCreateHooks;
+  readonly pairedSettingsCheck?: DaemonPairedSettingsCheck;
+  readonly pairedSettingsDeadlineMs?: number;
+  readonly stoppedTurnLimitMs?: number;
   readonly questionWaits?: DaemonChatQuestionWaits;
-  /**
-   * Starts a resumed turn (CAN-9909 8-C turn launch). Absent, a host with
-   * turn attempts composes it over them (CAN-9199 L2-1'); otherwise a resume
-   * the daemon offered fails retryably and keeps its offer.
-   */
   readonly launchResume?: DaemonChatTurnResumeLauncher;
-  /**
-   * Live provider sessions (CAN-9909 8-C C/D): session reads, destroy, and
-   * the live side of model, settings and approval changes (CAN-9199 B2-B).
-   * Absent, a host with turn attempts composes them over the attempt store
-   * (D5c-L); otherwise each refuses `execution_uncomposed`.
-   */
   readonly liveSessions?: DaemonChatLiveSessions;
-  /**
-   * Transient-error retries of daemon-hosted turns. Production composes
-   * none: no daemon turn schedules a retry, so the snapshot is empty.
-   */
   readonly transientRetry?: DaemonChatTransientRetries;
-  /**
-   * The worktree checkouts and Git steps a chat reset restores through
-   * (CAN-9199 B3-E). The default seams compose none: a reset refuses
-   * `execution_uncomposed`. The daemon's composed block passes the recorded
-   * Git hosts' checkouts (CAN-9909 D5c-R); a reset still needs live sessions
-   * for its turn guard.
-   */
+  readonly autoRetryTransientErrors?: () => Promise<boolean>;
+  readonly retrySignals?: (
+    listener: Pick<
+      DaemonChatTransientRetryHost,
+      'ingest' | 'stopForwarded' | 'idle'
+    >,
+  ) => () => void;
+  readonly transientRetryTiming?: Pick<
+    DaemonChatTransientRetryHostOptions,
+    'clock' | 'policy' | 'newUserMessageId'
+  >;
   readonly resetCheckouts?: DaemonChatResetCheckoutsSeam;
-  /**
-   * The scopes' file-root catalog for file tabs (CAN-9199 B2-B); the daemon
-   * composes its `worker.filesystem` catalog. Without it a file reference
-   * refuses and only an empty file tab is created.
-   */
   readonly fileRoots?: DaemonChatFileRoots;
-  /**
-   * The chat turn attempts (CAN-9909 8-C S31b + D2): the only path that may
-   * start a daemon chat turn. Without them (or `turnAttemptsFrom`) a standard
-   * send keeps its `turnDispatch: 'failed'` end.
-   */
+  readonly workflowAttachments?: DaemonWorkflowAttachmentAccess;
+  readonly planInstruction?: DaemonChatPlanInstructionPort;
+  readonly onTurnsCutOff?: (scope: DaemonPlanFileScope) => void;
+  readonly turnStarts?: DaemonChatTurnStarts;
   readonly turnAttempts?: DaemonChatTurnAttempts;
-  /**
-   * D5a: builds the turn attempts over this host's repository, once, at
-   * composition. `daemon.ts` passes it only inside the block every agent
-   * namespace row gates; `DAEMON_CHAT_HOST_SEAMS` composes none.
-   */
   readonly turnAttemptsFrom?: (host: {
+    readonly agentRecovery: NonNullable<
+      DaemonChatTurnAttemptsOptions['agentRecovery']
+    >;
     readonly getRepository: () => ChatStateV2Repository | undefined;
-    /** D3 wiring: the turn ownership this host's queue admits by. */
     readonly ownership: DaemonChatTurnOwnership;
-    /** CAN-9909: this host's turn runs, where a handed-off run is steered. */
     readonly getTurns: () => CoreChatTurnRuns | undefined;
+    readonly getLiveSessions: () => DaemonChatLiveSessions | undefined;
+    readonly wakeQueue: NonNullable<DaemonChatTurnAttemptsOptions['wakeQueue']>;
+    readonly holdForRestart: NonNullable<
+      DaemonChatTurnAttemptsOptions['holdForRestart']
+    >;
+    readonly trackRun: (run: DaemonChatHandedOffRun) => boolean;
+    readonly admitScope: NonNullable<
+      DaemonChatTurnAttemptsOptions['admitScope']
+    >;
+    readonly scopeClosing: NonNullable<
+      DaemonChatTurnAttemptsOptions['scopeClosing']
+    >;
+    readonly scheduledStanding: NonNullable<
+      DaemonChatTurnAttemptsOptions['scheduledStanding']
+    >;
+    readonly botGate: DaemonChatBotGate | undefined;
+    readonly chatScopeWithoutWorktreeRows: DaemonChatTurnAttemptsOptions['chatScopeWithoutWorktreeRows'];
+    readonly interruptedChats?: DaemonInterruptedChats;
+    readonly onError: (error: unknown, context: string) => void;
   }) => DaemonChatTurnAttempts;
-  /**
-   * Bot archive states (CAN-9909 8-C D5a, Ruling 09:03 OQ-10): `daemon.ts`
-   * composes the daemon Bot registry's. Nothing in the host reads it yet; the
-   * queue drain will refuse a Bot chat in any state but `active` (OQ-11).
-   */
   readonly botArchiveState?: DaemonChatBotArchiveStates;
-  /**
-   * CAN-10172: the daemon's live share comments. A standard send quoting one
-   * (Attach to prompt) is admitted only when it is in this chat's own store;
-   * without them such a send is refused. `daemon.ts` passes the same store
-   * to the turn attempts, whose launch resolves the quote by id.
-   */
+  readonly copilotTurn?: DaemonCopilotTurnAvailability;
   readonly liveShareQuotes?: DaemonLiveShareQuotes;
-  /**
-   * CAN-9909 S4-MP: the shared organization model-policy check for daemon
-   * turns and steers (`helper.policy.check`). L2 A2c consumes this seam for
-   * steer pre-claim eligibility.
-   */
+  readonly savedSchedule?: DaemonSavedScheduleReader;
+  readonly scheduledStanding?: ScheduledStandingReader;
+  readonly scheduledRunCanceled?: RunCanceledReader;
+  readonly planApprovals?: DaemonChatPlanApprovals;
   readonly isModelBlocked?: TurnModelPolicyIsBlocked;
+  readonly desktopOwner?: DaemonDesktopOwnerPresence;
+  readonly ownMemoryHold?: ChatQueueMemoryHoldPort;
+  readonly turnLimit?: DaemonChatTurnLimit;
+  readonly waitingStartTiming?: Pick<
+    WaitingChatStarterOptions,
+    'settleMs' | 'startsAtOnce'
+  >;
+  readonly toolSignIns?: Pick<
+    DaemonToolSignIns,
+    'bind' | 'recover' | 'signedIn' | 'idle'
+  >;
 }
 
-/** A quit's interruption record when no chat owner channel is composed. */
 export const DAEMON_CHAT_OWNER_UNAVAILABLE = 'core.chat.ownerUnavailable';
 
-/**
- * The recorder of a daemon with no chat owner channel: every record fails,
- * so a quit takes the `abandon` path and keeps each turn's running marker
- * for the next start's reconciliation.
- */
 export const ownerUnavailableInterruptedChatRecorder: InterruptedChatRecorder =
   {
     record: () =>
@@ -328,38 +574,20 @@ export const ownerUnavailableInterruptedChatRecorder: InterruptedChatRecorder =
       ),
   };
 
-/**
- * Records a quit's interrupted chats in the host's own chat storage, never
- * Electron's `usage_limited_chats`; refused unless the daemon owns chat
- * storage, so the quit then takes the `abandon` path (CAN-9199 B2-A).
- */
 export const DAEMON_CHAT_REPOSITORY_INTERRUPTIONS: InterruptedChatRecorder = {
   record: (turns) => ownerUnavailableInterruptedChatRecorder.record(turns),
 };
 
-/**
- * This build's production seams. The quit record and start reconciliation
- * stay off until the L3 chat-row flip turns them on (Ruling 17:58 Q5), with
- * `DAEMON_CHAT_REPOSITORY_INTERRUPTIONS` and `reconciliation: 'on_start'`.
- */
 export const DAEMON_CHAT_HOST_SEAMS: DaemonChatHostSeams = {
   agentRuns: createRefusingDaemonAgentRunWorkers,
-  interruptions: ownerUnavailableInterruptedChatRecorder,
-  reconciliation: 'off',
+  interruptions: DAEMON_CHAT_REPOSITORY_INTERRUPTIONS,
+  reconciliation: 'on_start',
 };
 
-/**
- * Why a chat host refused to compose or has not started yet. Additive:
- * each reason names what prevented composition.
- */
 export const DAEMON_CHAT_HOST_UNAVAILABLE_REASONS = [
-  /** The chat host service has not started yet. */
   'chat_state_not_composed',
-  /** `on_start` reconciliation is not yet implemented on the daemon chat host. */
   'reconciliation_unavailable',
-  /** Another daemon in this process already holds the chat host ports. */
   'chat_ports_in_use',
-  /** A live non-daemon peer on this data root lacks `chatsOwner: 'daemon'`. */
   'peer_chat_writer',
 ] as const;
 
@@ -377,7 +605,6 @@ const MESSAGES: Record<DaemonChatHostUnavailableReason, string> = {
     'Another live process on this data root may still write chats, so this chat host composed nothing.',
 };
 
-/** The ledger kinds a composed host registers, sorted. */
 export const DAEMON_CHAT_HOST_SERVED_KINDS: readonly string[] = [
   CORE_AGENT_SUBAGENT_RUN_KIND,
   CORE_CHAT_TURN_RUN_KIND,
@@ -385,7 +612,6 @@ export const DAEMON_CHAT_HOST_SERVED_KINDS: readonly string[] = [
   WORKER_AGENT_TURN_RUN,
 ].sort();
 
-/** Every ledger kind and protocol operation a composed chat host serves, sorted. */
 export const DAEMON_CHAT_HOST_SERVED: readonly string[] = [
   ...DAEMON_CHAT_HOST_SERVED_KINDS,
   ...DAEMON_CHAT_ARCHIVE_OPERATIONS,
@@ -397,13 +623,31 @@ export const DAEMON_CHAT_HOST_SERVED: readonly string[] = [
   ...BOT_CHAT_READS,
   ...DAEMON_CHAT_READ_OPERATIONS,
   ...DAEMON_CHAT_CONTENT_READ_OPERATIONS,
+  ...DAEMON_CHAT_HOSTED_TURN_OPERATIONS,
+  ...DAEMON_CHAT_STORED_ATTACHMENT_OPERATIONS,
+  ...DAEMON_CHAT_PLAN_REVIEW_LIST_OPERATIONS,
   ...DAEMON_CHAT_SEARCH_OPERATIONS,
   ...DAEMON_CHAT_SCOPE_OPERATIONS,
+  ...DAEMON_CHAT_SELECTION_OPERATIONS,
   ...DAEMON_CHAT_SESSION_OPERATIONS,
   ...DAEMON_CHAT_BOT_DECISION_OPERATIONS,
+  'core.catalog.mcpServer.refs.rewriteScope',
+  ...DAEMON_CHAT_ORG_MEMORY_OPERATIONS,
+  ...DAEMON_CHAT_OWED_HISTORY_OPERATIONS,
+  ...DAEMON_CHAT_PROVIDER_INGEST_OPERATIONS,
+  ...DAEMON_CHAT_INGEST_OPERATIONS,
+  ...DAEMON_CHAT_TURN_ORIGIN_OPERATIONS,
+  ...DAEMON_CHAT_SESSION_RULE_OPERATIONS,
+  ...DAEMON_CHAT_APPROVAL_RECEIPT_OPERATIONS,
+  ...DAEMON_CHAT_INPUT_DELIVERY_OPERATIONS,
+  ...DAEMON_CHAT_TERMINAL_TRANSCRIPT_OPERATIONS,
+  ...DAEMON_CHAT_REMOTE_ANSWER_OPERATIONS,
+  ...DAEMON_CHAT_CLAUDE_TERMINAL_LAUNCH_OPERATIONS,
   ...DAEMON_CHAT_TURN_CANCEL_OPERATIONS,
   ...DAEMON_CHAT_TURN_LAUNCH_OPERATIONS,
   ...DAEMON_CHAT_EVENTS_OPERATIONS,
+  ...DAEMON_VOICE_OPERATIONS,
+  ...DAEMON_CLI_CHAT_OPERATIONS,
 ].sort();
 
 interface ComposedChatHost {
@@ -419,22 +663,17 @@ interface ComposedChatHost {
   readonly events: DaemonChatEvents;
   readonly unsubscribeChildSearch: () => void;
   readonly releasePorts: () => void;
+  readonly settleOptions: (
+    scope: ChatScopeKey,
+  ) => SettleInterruptedChatsOptions;
 }
 
-/**
- * The operation services a chat host composed on. Each engine registers its
- * ledger domains once per service, and a second registration throws, so a
- * second host on the same service refuses to start instead.
- */
 const composedOn = new WeakSet<OperationServicePort>();
 
-/** The quit order's requester in the ledger's cancel records. */
+const LIVE_REMOTE_ROWS_KEPT = 4_096;
+
 const QUIT_REQUESTED_BY = DAEMON_AGENT_HOST_SERVICE;
 
-/**
- * CAN-9199 CQ-2c-0: throws unless the scope still resolves to the storage its
- * deletion fence froze.
- */
 function assertSameStorage(
   scope: { readonly projectId: string; readonly worktreeId: string },
   storageIdentity: string,
@@ -443,17 +682,36 @@ function assertSameStorage(
     throw new Error('The chat scope no longer resolves to its fenced storage');
 }
 
+type AdmissionTarget = ChatScopeKey & { chatId: string };
+
 function compose(
   options: DaemonAgentHostOptions,
   seams: DaemonChatHostSeams,
   onError: (error: unknown, context: string) => void,
   releasePorts: () => void,
+  cancelAdmissions: (matches: (target: AdmissionTarget) => boolean) => void,
   ownership: DaemonChatTurnOwnership | undefined,
   execution?: DaemonChatQueueExecutionSeam,
   steer?: DaemonChatQueueServiceOptions['steer'],
   isDelegationDeliveryActive?: DaemonChatQueueServiceOptions['isDelegationDeliveryActive'],
+  retries?: DaemonChatTransientRetryHost,
+  closed: () => boolean = () => false,
+  attempts?: Pick<
+    DaemonChatTurnAttempts,
+    'startedHere' | 'handingOff' | 'hasStartingTurn'
+  >,
+  isLiveRemoteRow?: DaemonChatQueueServiceOptions['isLiveRemoteRow'],
+  mainHosted?: {
+    readonly turns: DaemonChatMainHosted;
+    readonly rowChanged?: DaemonChatQueueServiceOptions['onMainRowChanged'];
+    readonly rowParked?: DaemonChatQueueServiceOptions['onExternalRetryParked'];
+    readonly refusedRows?: Pick<RefusedWaits, 'waits' | 'held' | 'stopped'>;
+    readonly inputHistory?: Pick<DaemonChatInputHistory, 'committed' | 'found'>;
+  },
+  memoryHold?: DaemonMemoryHold,
 ): ComposedChatHost {
   const { operations } = options;
+  const botGate = createDaemonChatBotGate(seams.botArchiveState);
   if (composedOn.has(operations))
     throw new Error(
       `Service ${DAEMON_AGENT_HOST_SERVICE} failed to start: a chat host already runs on this operation service.`,
@@ -461,50 +719,222 @@ function compose(
   const searchRef: { current: DaemonChatSearchEngine | null } = {
     current: null,
   };
-  // CAN-9199 S26: every published commit is a `core.chat.events` batch.
+  const steersLeft = new Map<string, ReadonlySet<string>>();
   const events = createDaemonChatEvents({ onError });
-  // CAN-9199 CQ-1: set once the queue below composes over this repository.
   const queueRef: { current: ChatQueueService | null } = { current: null };
-  const repository = new ChatStateV2Repository({
-    now: seams.repositoryOptions?.now,
-    enableFormat4: seams.repositoryOptions?.enableFormat4 ?? true,
-    deltaJournalIncrementalStreamMetadata:
-      seams.repositoryOptions?.deltaJournalIncrementalStreamMetadata ?? true,
-    deltaJournalOnBoundary: seams.repositoryOptions?.deltaJournalOnBoundary,
-    deltaJournalIdleCheckpointMs:
-      seams.repositoryOptions?.deltaJournalIdleCheckpointMs,
-    delegationReadMetadata: readDaemonDelegationRecordMetadata,
-    format4Promotion: (): boolean => false,
-    isRetiringWorkEntry: (scope): Promise<boolean> =>
-      isRetiringWorkEntry(options.canonicalDataRoot, scope),
-    // As desktop does: a scope whose queue still holds rows stays loaded,
-    // so an idle unload never drops a row the queue has not settled.
-    hasLiveDependency: (scope): boolean =>
-      (queueRef.current?.getWorktreeSnapshots(scope.projectId, scope.worktreeId)
-        .length ?? 0) > 0,
-    writerPrincipal: 'daemon',
-    ownershipRows: options.ownership,
-    onCommit: (commit): void => {
-      void searchRef.current?.indexCommit(commit);
-      events.publish(commit);
-    },
+  const runs: { current: CoreChatTurnRuns | null } = { current: null };
+  const isOwnAttempt = (attemptRef: string): boolean =>
+    attempts?.startedHere?.().has(attemptRef) === true;
+  const settleOptions = (
+    scope: ChatScopeKey,
+  ): SettleInterruptedChatsOptions => ({
+    isLive: (chatId) =>
+      ownership?.state?.({ ...scope, chatId })?.current !== undefined ||
+      runs.current
+        ?.liveScopesForChat(chatId)
+        .some(
+          ({ workspaceId, worktreeId }) =>
+            workspaceId === scope.projectId && worktreeId === scope.worktreeId,
+        ) === true,
+    isOwnAttempt,
+    isHandingOff: (attemptRef) => attempts?.handingOff?.(attemptRef) !== false,
+    ...(mainHosted && { mainMayHost: true }),
+    ...(seams.interruptedChats && { interruptedChats: seams.interruptedChats }),
+    ...(seams.isLiveClaudeTerminal && {
+      isLiveTerminal: seams.isLiveClaudeTerminal,
+    }),
+    onError,
   });
+  const settlesOwnTurns = seams.reconciliation === 'on_start';
+  const repository = withChatScopeRecovery(
+    new ChatStateV2Repository({
+      now: seams.repositoryOptions?.now,
+      prepareTabCreation: seams.archive?.prepareTabCreation,
+      enableFormat4:
+        seams.repositoryOptions?.enableFormat4 ??
+        DAEMON_CHAT_REPOSITORY_OPTIONS.enableFormat4,
+      deltaJournalIncrementalStreamMetadata:
+        seams.repositoryOptions?.deltaJournalIncrementalStreamMetadata ??
+        DAEMON_CHAT_REPOSITORY_OPTIONS.deltaJournalIncrementalStreamMetadata,
+      deltaJournalOnBoundary: seams.repositoryOptions?.deltaJournalOnBoundary,
+      deltaJournalIdleCheckpointMs:
+        seams.repositoryOptions?.deltaJournalIdleCheckpointMs,
+      delegationReadMetadata: readDaemonDelegationRecordMetadata,
+      format4Promotion: (): boolean => false,
+      isRetiringWorkEntry: (scope): Promise<boolean> =>
+        isRetiringWorkEntry(options.canonicalDataRoot, scope),
+      hasLiveDependency: (scope): boolean =>
+        (queueRef.current?.getWorktreeSnapshots(
+          scope.projectId,
+          underOwnWorktreeId(scope).worktreeId,
+        ).length ?? 0) > 0,
+      writerPrincipal: 'daemon',
+      ownershipRows: options.ownership,
+      onCommit: (commit): void => {
+        const kept = new Set(
+          commit.record.mutations.flatMap((mutation) =>
+            mutation.type === 'tab.created' ? [mutation.tab.id] : [],
+          ),
+        );
+        for (const mutation of commit.record.mutations)
+          if (mutation.type === 'tab.removed' && !kept.has(mutation.tabId)) {
+            const { worktreeId } = underOwnWorktreeId(commit);
+            cancelAdmissions(
+              (target) =>
+                target.projectId === commit.projectId &&
+                target.worktreeId === worktreeId &&
+                target.chatId === mutation.tabId,
+            );
+            queueRef.current?.forgetAuthenticationPause({
+              projectId: commit.projectId,
+              worktreeId,
+              chatId: mutation.tabId,
+            });
+          }
+        if (retries)
+          for (const mutation of commit.record.mutations)
+            if (mutation.type === 'tab.removed')
+              retries.cancel({
+                projectId: commit.projectId,
+                worktreeId: commit.worktreeId,
+                chatId: mutation.tabId,
+                reason: 'tab-removed',
+              });
+        for (const mutation of commit.record.mutations) {
+          if (
+            mutation.type !== 'tab.metadata_patched' ||
+            !(
+              'approvalMode' in mutation.patch ||
+              'sessionApprovalRules' in mutation.patch
+            )
+          )
+            continue;
+          const target = underOwnWorktreeId({
+            projectId: commit.projectId,
+            worktreeId: commit.worktreeId,
+            chatId: mutation.tabId,
+          });
+          queueRef.current?.wakeLaunchWaits('approval_unavailable', target);
+          queueRef.current?.wakeLaunchWaits('voice_approval', target);
+        }
+        for (const mutation of commit.record.mutations)
+          if (
+            mutation.type === 'tab.metadata_patched' &&
+            mayFreeClaudeTerminal(mutation.patch)
+          ) {
+            const target = underOwnWorktreeId({
+              projectId: commit.projectId,
+              worktreeId: commit.worktreeId,
+              chatId: mutation.tabId,
+            });
+            queueRef.current?.wakeLaunchWaits('terminal_view', target);
+            queueRef.current?.wakeLaunchWaits('terminal_turn', target);
+          }
+        void searchRef.current?.indexCommit(commit);
+        mainHosted?.inputHistory?.committed(commit);
+        events.publish(commit);
+      },
+    }),
+    daemonWritesChats(options.ownership) && (mainHosted || settlesOwnTurns)
+      ? {
+          dataRoot: options.canonicalDataRoot,
+          ownership: options.ownership,
+          fences: (): ChatScopeFenceRegistry => fences,
+          closed,
+          onError,
+          recover: async (
+            plain,
+            scope,
+            only,
+            giveUp,
+          ): Promise<ReadonlyMap<string, UnsettledChat>> => {
+            const unsettled = new Map<string, UnsettledChat>();
+            const note = (
+              chatId: string,
+              { fenced, undecided }: UnsettledChat,
+            ): void => {
+              const before = unsettled.get(chatId);
+              unsettled.set(chatId, {
+                fenced: fenced || before?.fenced === true,
+                undecided: undecided || before?.undecided === true,
+              });
+            };
+            if (mainHosted) {
+              try {
+                await recoverMainHostedChats(mainHosted.turns, plain, scope, {
+                  isOwnAttempt,
+                  onError,
+                  onUnsettled: note,
+                  ...(only && { only }),
+                  ...(giveUp && { giveUp }),
+                });
+                const key = chatScopeStorageIdentity(scope);
+                const left = steersLeft.get(key);
+                if (!only || left?.size)
+                  await settleStrandedInput(
+                    plain,
+                    scope,
+                    mainHosted.turns.offersServed !== false,
+                    {
+                      settles: (chatId) =>
+                        !unsettled.has(chatId) &&
+                        (!only ||
+                          (only.has(chatId) && left?.has(chatId) === true)),
+                      onUnsettled: (chatId, error) => {
+                        onError(
+                          error,
+                          `chat-host:interrupted-turn:steers-unsettled:${chatId}`,
+                        );
+                        note(chatId, { fenced: true, undecided: false });
+                      },
+                      onUnsure: (chatId) =>
+                        mainHosted.inputHistory?.found({ ...scope, chatId }),
+                    },
+                  );
+                steersLeft.set(
+                  key,
+                  new Set(
+                    [...unsettled.keys()].filter(
+                      (chatId) => !only || left?.has(chatId) === true,
+                    ),
+                  ),
+                );
+              } catch (error) {
+                if (!(error instanceof ChatTurnLaunchAttemptsUnreadableError))
+                  throw error;
+                onError(error, 'chat-host:main-turns:attempts-unreadable');
+              }
+            }
+            const now = (seams.repositoryOptions?.now ?? Date.now)();
+            const settle: SettleInterruptedChatsOptions = {
+              ...settleOptions(scope),
+              ...(only && { only }),
+              ...(giveUp && { giveUp }),
+              onUnsettled: note,
+            };
+            if (
+              settlesOwnTurns &&
+              (await reconcileDaemonChatScope(plain, scope, now, settle)) > 0
+            )
+              seams.onTurnsCutOff?.(underOwnWorktreeId(scope));
+            if (workflowScopeKind(scope) === 'assistant')
+              await endWaitingWorkflowRows(plain, scope, now, settle);
+            return unsettled;
+          },
+        }
+      : undefined,
+  );
   const search = createDaemonChatSearchEngine({
     dataRoot: options.canonicalDataRoot,
     ownership: options.ownership,
     getRepository: () => repository,
-    // #13487 review run 1: a scope's rows hide while its deletion is fenced.
     isScopeFenced: (scope) => fences.isFenced(scope),
     ...(seams.repositoryOptions?.now && { now: seams.repositoryOptions.now }),
     onError,
-    // CAN-9199 B1: the custom Bots the index covers, from the same registry
-    // view the Bot storage guard reads.
     customBotProjectIds: () =>
       daemonBotStorageAuthority(
         options.canonicalDataRoot,
       ).customBotProjectIds(),
-    // CAN-9199 B2: Electron main relays this to its windows as the palette's
-    // chat-search-updated notice.
     onIndexChanged: (indexRevision) =>
       seams.events?.append({
         name: CORE_SEARCH_INDEX_CHANGED_EVENT,
@@ -514,46 +944,227 @@ function compose(
       }),
   });
   searchRef.current = search;
-  // CAN-9199 B1: the daemon, once the index's writer, deletes the builds
-  // before schema 12 at start, as main's startup purge did.
   void search
     .purgeLegacyIndex()
     .catch((error: unknown) => onError(error, 'chat-host:legacy-search-purge'));
+  const scheduledHolds = createScheduledHolds(seams.desktopOwner);
   const queue = createDaemonChatQueueService({
+    ...(memoryHold && { memoryHold }),
+    ...(mainHosted && { offersServed: mainHosted.turns.offersServed }),
+    ...(mainHosted && {
+      selectAfterSenderHold: (
+        target,
+        rows,
+      ): Promise<SenderSelection | undefined> | undefined => {
+        const [head] = rows;
+        if (!head || !waitsOnItsSender(head.request)) return undefined;
+        const { offersServed } = mainHosted.turns;
+        const { refusedRows } = mainHosted;
+        const refused = refusedRows?.waits(head.id) === true;
+        const alone = scheduledHolds.covers(target, head);
+        if (!offersServed && !refused && !alone && !rowIsAgents(head.request))
+          return undefined;
+        if (
+          offersServed &&
+          rowIsAgents(head.request) &&
+          !seams.desktopOwner?.subscribed()
+        )
+          return Promise.resolve({ retry: true });
+        const { projectId, worktreeId, chatId } = target;
+        const place = {
+          dataRoot: options.canonicalDataRoot,
+          projectId,
+          worktreeId,
+        };
+        const time = seams.repositoryOptions?.now ?? Date.now;
+        const saved = async (): Promise<
+          ChatTurnLaunchAttemptRecord | undefined
+        > =>
+          new ChatTurnLaunchAttemptsView(
+            await repository.getTurnLaunchAttempts({ projectId, worktreeId }),
+            0,
+          ).forMessage(chatId, head.request.userMessageId);
+        const select = async (): Promise<SenderSelection | undefined> => {
+          const record = rowIsAgents(head.request) ? await saved() : undefined;
+          const agentRow =
+            record?.queueEntryId === head.id &&
+            isDaemonQueuedAgentRow(record, target);
+          if (!offersServed && !refused && !alone && !agentRow)
+            return undefined;
+          const state = await repository.getState(
+            { projectId, worktreeId },
+            { chatIds: [chatId] },
+          );
+          const passes = await usageLimitTurn(
+            place,
+            state,
+            chatId,
+            rows,
+            time(),
+            offersServed,
+          );
+          if (passes && 'rowId' in passes) {
+            const at = rows.findIndex(({ id }) => id === passes.rowId);
+            const row = rows[at];
+            return (
+              row && {
+                rowId: row.id,
+                mayClaim: senderClaimCheck({
+                  place,
+                  chatId,
+                  row,
+                  passed: rows.slice(0, at),
+                  now: time,
+                }),
+              }
+            );
+          }
+          const waitsForChat = agentRow && { heldByChat: true as const };
+          if (passes) return { ...passes, ...waitsForChat };
+          const checkedHere = async (): Promise<boolean> => {
+            if (
+              agentRow ||
+              !needsMainsChecks(head.request) ||
+              mainChecksAtClaim(head.request)
+            )
+              return true;
+            return !needsMainsChecks(head.request, rowRootId(await saved()));
+          };
+          const runsHere =
+            (await checkedHere()) &&
+            Reflect.get(head, 'runNowGrant') === undefined;
+          if (!refused && !runsHere) return undefined;
+          const tab = state.tabsFile.tabs.find(({ id }) => id === chatId);
+          if (
+            !tab ||
+            (await senderRowHeld(place, state, tab, head.request, time(), true))
+          )
+            return { retry: true, ...waitsForChat };
+          return {
+            rowId: head.id,
+            mayClaim: senderClaimCheck({
+              place,
+              chatId,
+              row: head,
+              passed: [],
+              now: time,
+            }),
+          };
+        };
+        return select()
+          .catch((error: unknown) => {
+            onError(error, 'chat-host:sender-hold');
+            return { retry: true };
+          })
+          .then((selected) => {
+            if (alone) scheduledHolds.note(target, head, selected);
+            if (!refused) return selected;
+            const waits = selected !== undefined && 'retry' in selected;
+            if (waits || selected?.rowId !== head.id)
+              refusedRows?.held(head.id);
+            return waits ? { retry: false } : selected;
+          });
+      },
+    }),
+    ...(mainHosted?.refusedRows && {
+      isRefusedRow: (rowId: string): boolean =>
+        mainHosted.refusedRows?.waits(rowId) === true ||
+        scheduledHolds.holds(rowId),
+      onStoppedRestore: mainHosted.refusedRows.stopped,
+    }),
+    ...(mainHosted?.rowChanged && { onMainRowChanged: mainHosted.rowChanged }),
+    ...(mainHosted?.rowParked && {
+      onExternalRetryParked: mainHosted.rowParked,
+    }),
     repository,
     ...(seams.repositoryOptions?.now && { now: seams.repositoryOptions.now }),
     onError,
     ...(ownership && { ownership: ownership.port }),
+    onRowsChanged: () => ownership?.turnPlaces?.queueChanged(),
     ...(execution && { execution }),
     ...(steer && { steer }),
-    // CAN-9908 L2-B3a: a root's delivery is held, never dispatched (B3a-1a).
+    ...(isLiveRemoteRow && { isLiveRemoteRow }),
+    hasNativeBackgroundWork: (target) =>
+      daemonClaudeKeptSessions().hasLiveWork(target) ||
+      hasPersonsCodexWork(target),
     ...(isDelegationDeliveryActive && {
       isDelegationDeliveryActive,
       holdsHostDelivery: isHostDelivery,
     }),
+    holdQueuedReply: seams.holdQueuedReply,
+    drainHoldMs: async (target): Promise<number | 'stopped' | undefined> => {
+      if (
+        fences.isFenced(target) ||
+        daemonClaudeKeptSessions().opensInputAnswer(target)
+      )
+        return DAEMON_CHAT_QUEUE_HOLD_MS;
+      const delay = await botGate?.queueHoldMs(target.projectId);
+      if (delay !== undefined) return delay;
+      const { projectId, worktreeId, chatId } = target;
+      try {
+        const state = await repository.getState(
+          { projectId, worktreeId },
+          { chatIds: [chatId] },
+        );
+        if (state.runtimeByChatId[chatId]?.status === 'cancelled')
+          return 'stopped';
+        const turnStarts = attempts?.hasStartingTurn?.({
+          scope: { projectId, worktreeId },
+          chatId,
+        });
+        return turnStarts === true ||
+          daemonClaudeKeptSessions().wakeRunning(target)
+          ? DAEMON_CHAT_QUEUE_HOLD_MS
+          : undefined;
+      } catch (error) {
+        onError(error, 'chat-host:queue-stop');
+        return DAEMON_CHAT_QUEUE_HOLD_MS;
+      }
+    },
   });
   queueRef.current = queue.service;
-  const unsubscribeChildSearch = repository.subscribeChildSearchDirty(
+  const unsubscribeChildSearchDirty = repository.subscribeChildSearchDirty(
     (event) => {
       void search.indexChildSearchDirty(event);
     },
   );
+  const workChanged = (
+    caller: Parameters<typeof hasPersonsCodexWork>[0],
+  ): void => {
+    const chat = underOwnWorktreeId(caller);
+    queue.service.onNativeBackgroundWorkChanged(
+      `${chat.projectId}/${chat.worktreeId}/${chat.chatId}`,
+    );
+  };
+  const unsubscribeBusy = daemonClaudeKeptSessions().onBusyChange(workChanged);
+  const unsubscribeCodexWork = subscribeDaemonChatCodexBackgroundWork(
+    (changed) => {
+      if (!changed) return;
+      const { workspaceId: projectId, worktreeId, chatId } = changed;
+      const chat = underOwnWorktreeId({ projectId, worktreeId, chatId });
+      const shown = queue.service
+        .getWorktreeSnapshots(chat.projectId, chat.worktreeId)
+        .find((each) => each.chatId === chatId);
+      for (const { id, waitingReason } of shown?.queue ?? [])
+        if (waitingReason === 'background_work')
+          queue.service.releaseBackgroundWorkHold(chat, id);
+      workChanged(chat);
+    },
+  );
+  const unsubscribeChildSearch = (): void => {
+    unsubscribeChildSearchDirty();
+    unsubscribeBusy();
+    unsubscribeCodexWork();
+  };
   const frames = createDaemonChatTurnFrameSink({
     ...(seams.events && { journal: seams.events }),
   });
-  // CAN-9199 S27a: the scope deletion fences over this repository, keyed by
-  // the storage the repository keys its scope entries by.
   const fences = new ChatScopeFenceRegistry({
+    ...(seams.closeAgents && { closeAgents: seams.closeAgents }),
     ...(seams.repositoryOptions?.now && { now: seams.repositoryOptions.now }),
     onError,
     storageIdentity: chatScopeStorageIdentity,
-    // CAN-9199 CQ-2c-0: a deletion clears the scope's daemon queue, as
-    // Electron main's beginWorktreeDeletion clears its own, and its stored
-    // queued rows, which the next snapshot would otherwise hydrate again.
     queueDeletion: (scope, storageIdentity): ChatScopeQueueDeletion => {
-      // Every worktree id of the workspace whose storage is the fence's: a
-      // send queued under the UUID is frozen by a fence begun under the
-      // legacy storage key, and the other way round.
       const aliases = new Set([scope.worktreeId]);
       for (const worktreeId of queue.service.worktreeIdsWithEntries(
         scope.projectId,
@@ -573,35 +1184,27 @@ function compose(
         queue.service.beginWorktreeDeletion(scope.projectId, worktreeId),
       );
       const deletion = {
-        commit: (): void => deletions.forEach((each) => each.commit()),
+        commit: (): void => {
+          cancelAdmissions(
+            (target) =>
+              target.projectId === scope.projectId &&
+              aliases.has(target.worktreeId),
+          );
+          retries?.cancelMatching(
+            (target) =>
+              target.projectId === scope.projectId &&
+              aliases.has(target.worktreeId),
+            'scope-deleted',
+          );
+          deletions.forEach((each) => each.commit());
+        },
         rollback: (): void => deletions.forEach((each) => each.rollback()),
       };
       return {
-        // A stored discard that fails before its publication starts rolls the
-        // in-memory deletion back and fails the settle definitely, so the
-        // completion never answers `applied` while the next snapshot would
-        // hydrate the rows back. Once a wipe began
-        // removing the chats their stored rows go with them, and a read
-        // could only fail (a draining scope) or readmit the deleted scope.
-        // The stored discard reads and writes only the storage the fence
-        // froze: a scope that resolves elsewhere now (its worktree row moved
-        // meanwhile) is refused before that other storage is loaded, so it
-        // fails closed.
-        // A failure once the discard's publication started (a storage error
-        // after its journal published, say) may still be applied by
-        // recovery: the sends stay discarded in memory, never handed back to a scope whose
-        // stored rows may be gone, and the settle reports it uncertain, never
-        // as a definite failure.
         commit: async ({ chatsRemoved }): Promise<void> => {
           if (!chatsRemoved) {
             let written = false;
             try {
-              // Pinned to the fenced storage from its listing through its
-              // publication: every repository call resolves the scope to the
-              // fenced storage or refuses before loading another, and the
-              // live mapping is checked again as publication starts, so a
-              // remap fails it before `written`, never after a write to (or
-              // a lookup in) another storage.
               const pinned: PinnedChatScopeKey = {
                 ...scope,
                 storageDirectory: storageIdentity,
@@ -631,23 +1234,24 @@ function compose(
     },
   });
   const workers = seams.agentRuns(options, { frames });
-  const runs: { current: CoreChatTurnRuns | null } = { current: null };
-  const localWorker = createDaemonChatLocalWorker({
-    operations,
-    workers,
-    sinkFor: (turnRunId) => runs.current?.sinkFor(turnRunId) ?? null,
-  });
+  const registered: OperationDomain[] = [];
+  const registering = recordRegisteredDomains(operations, registered);
+  let localWorker: DaemonChatLocalWorker | undefined;
   let turns: CoreChatTurnRuns;
   let subagents: CoreSubagentRuns;
   try {
+    localWorker = createDaemonChatLocalWorker({
+      operations: registering,
+      workers,
+      sinkFor: (turnRunId) => runs.current?.sinkFor(turnRunId) ?? null,
+    });
     turns = new CoreChatTurnRuns({
-      operations,
+      operations: registering,
       localWorker: localWorker.execution,
       onError,
     });
-    // CAN-9199 S27a: a fenced scope starts no turn, and a fence's begin
-    // refuses while one of the scope's turns is live.
     const beginTurn = turns.begin.bind(turns);
+    const engine = turns;
     turns.begin = (request, runOptions): ReturnType<typeof beginTurn> =>
       fences.admitTurn(
         {
@@ -655,10 +1259,19 @@ function compose(
           worktreeId: request.params.scope.worktreeId,
         },
         () => beginTurn(request, runOptions),
+        {
+          chatId: request.params.scope.chatId,
+          stop: (run) =>
+            engine.control(
+              run.ref.turnRunId,
+              { kind: 'interrupt' },
+              `chat-scope-teardown:${run.ref.turnRunId}`,
+            ),
+        },
       );
     runs.current = turns;
     subagents = new CoreSubagentRuns({
-      operations,
+      operations: registering,
       localWorker: localWorker.execution,
       onError,
     });
@@ -667,7 +1280,8 @@ function compose(
     unsubscribeChildSearch();
     queue.dispose();
     void search.close().catch(() => undefined);
-    void localWorker.close().catch(() => undefined);
+    void localWorker?.close().catch(() => undefined);
+    for (const domain of registered) operations.releaseDomain?.(domain);
     throw error;
   }
   composedOn.add(operations);
@@ -684,54 +1298,51 @@ function compose(
     events,
     unsubscribeChildSearch,
     releasePorts,
+    settleOptions,
   };
 }
 
-/** The engines a started chat host runs; what its `core.chat.*` module begins turns on. */
 export interface DaemonChatHostRuns {
   readonly turns: CoreChatTurnRuns;
   readonly subagents: CoreSubagentRuns;
-  /** The sink the host handed the agent host for its turns' frames. */
   readonly frames: DaemonChatTurnFrameSink;
 }
 
-/** A daemon chat host, with the engines, repository, and search engine its start composed. */
 export interface DaemonChatHost extends DaemonAgentHost {
-  /** The started host's engines; undefined before start or when it refused. */
   runs(): DaemonChatHostRuns | undefined;
-  /** The started host's chat repository; undefined before start, after stop, or when it refused. */
   repository(): ChatStateV2Repository | undefined;
-  /** The started host's chat queue service; undefined before start, after stop, or when it refused. */
   queue(): ChatQueueService | undefined;
-  /** The started host's chat search engine; undefined before start, after stop, or when it refused. */
   search(): DaemonChatSearchEngine | undefined;
-  /**
-   * CAN-9909 B1: a delegation transcript port for one scope over the live
-   * repository; undefined before start, after stop, when it refused, or when
-   * the ownership rows leave chat storage with Electron main. A port held
-   * across a stop refuses each call typed. Consumed by B2's broker.
-   */
   delegationTranscriptPort(
     scope: ChatScopeKey,
   ): DelegationTranscriptPort | undefined;
-  /**
-   * CAN-9908 L2-B3a: the root chats' delegation roots. A root delivers a
-   * delegate's upward message through this host's queue (steered into the
-   * running turn, else a hidden row) and withdraws its rows when closed.
-   * Delivery throws before start and after stop. Dormant until B5b.
-   */
   readonly delegationRoots: DelegationChatRoots;
+  endLostTerminalTurn(
+    scope: ChatScopeKey,
+    lost: LostClaudeTerminal,
+  ): Promise<LostTerminalTurnStatus>;
 }
 
-/**
- * The daemon chat host (CAN-6995 C3/C6/C7, CAN-9199 S11b). Construction does
- * no I/O: the service's start checks mixed-build peer writer authority,
- * installs the daemon chat host ports, constructs `ChatStateV2Repository` over
- * the daemon's data root, and builds the turn and subagent engines and their
- * local worker. Its modules serve `core.chat.snapshot.get` and
- * `core.chat.list` over that repository. Its stop runs the quit order, drains
- * the repository, closes the local worker, and releases the chat host ports.
- */
+function queueTerminalStatus(
+  outcome: MainHostedOutcome,
+): ChatQueueTerminalStatus {
+  if (outcome === 'completed') return 'complete';
+  return outcome === 'cancelled' ? 'cancelled' : 'error';
+}
+
+function endQueueTurn(
+  queue: ChatQueueService | undefined,
+  target: Parameters<ChatQueueService['onTurnTerminal']>[0],
+  messageId: string,
+  outcome: MainHostedOutcome,
+  creditRefused = false,
+): void {
+  const status = queueTerminalStatus(outcome);
+  if (creditRefused)
+    queue?.onTurnTerminal(target, status, messageId, 'insufficient_credits');
+  else queue?.onTurnTerminal(target, status, messageId);
+}
+
 export function composeDaemonChatHost(
   options: DaemonAgentHostOptions,
   seams: DaemonChatHostSeams = DAEMON_CHAT_HOST_SEAMS,
@@ -741,40 +1352,430 @@ export function composeDaemonChatHost(
   let starting: Promise<void> | undefined;
   let stopping: Promise<void> | undefined;
   let stopped = false;
+  let stopSignal: AbortSignal | undefined;
   let failures = 0;
   let quit: AgentHostQuitResult | undefined;
-  // This process's stopped-turn resume offers; none survive a restart.
+  const liveRemoteRows = new Set<string>();
+  const noteLiveRemoteRow = (rowId: string): void => {
+    liveRemoteRows.add(rowId);
+    for (const oldest of liveRemoteRows) {
+      if (liveRemoteRows.size <= LIVE_REMOTE_ROWS_KEPT) break;
+      liveRemoteRows.delete(oldest);
+    }
+  };
   const resumes = new StoppedTurnResumeService();
-  // D3 wiring: only a host that composes its own turn attempts owns turns.
+  const launchGuard = createDaemonChatTurnLaunchGuard({
+    dataRoot: options.canonicalDataRoot,
+    getQueue: () => (stopped ? undefined : host?.queue.service),
+    ...(seams.turnStarts && { turnStarts: seams.turnStarts }),
+    onError: (error, context) => seams.onError?.(error, context),
+    sameScope: sameChatScope,
+  });
+  const onError = (error: unknown, context: string): void => {
+    failures += 1;
+    seams.onError?.(error, context);
+  };
+  const memoryHold = createDaemonMemoryHold(onError, seams.ownMemoryHold);
   const ownership =
     seams.turnAttempts || !seams.turnAttemptsFrom
       ? undefined
       : createDaemonChatTurnOwnership({
           getRepository: () => (stopped ? undefined : host?.repository),
+          admitLaunch: (scope, run) =>
+            launchGuard.admitLaunch(scope, () => admitFoundScope(scope, run)),
+          onCreditRefusedEnd: (scope, messageId) => {
+            if (stopped || rootsClosing) return;
+            const queue = host?.queue.service;
+            const target = underOwnWorktreeId(scope);
+            if (messageId === undefined) queue?.noteDirectTurnRefused(target);
+            else endQueueTurn(queue, target, messageId, 'failed', true);
+          },
+          onDirectCompletedEnd: (scope) => {
+            if (!stopped && !rootsClosing)
+              host?.queue.service.noteDirectTurnCompleted(
+                underOwnWorktreeId(scope),
+              );
+          },
+          ...(seams.turnLimit && { turnLimit: seams.turnLimit }),
+          wakeTurnLimitWaits: () => {
+            if (!stopped && !rootsClosing)
+              host?.queue.service.wakeLaunchWaits('turn_limit');
+          },
+          stillQueued: ({ scope, chatId, messageId }) =>
+            host?.queue.service.holdsMessage(
+              { ...underOwnWorktreeId(scope), chatId },
+              messageId,
+            ) !== false,
+          onError,
         });
-  const composedAttempts =
+  const botGate = createDaemonChatBotGate(seams.botArchiveState);
+  const handedOff = new Map<string, DaemonChatHandedOffRun>();
+  const trackRun = (run: DaemonChatHandedOffRun): boolean => {
+    const { key, turnRunId, settled, withdraw } = run;
+    const tracked =
+      getFences()?.trackTurn(key.scope, {
+        chatId: key.chatId,
+        settled,
+        ...(withdraw && { withdraw }),
+        stop: () =>
+          withdraw?.() === true ||
+          composedAttempts?.stopQueued(key, `chat-scope-teardown:${turnRunId}`),
+      }) === true;
+    if (!tracked) return false;
+    handedOff.set(turnRunId, run);
+    void settled.then(() => handedOff.delete(turnRunId));
+    return true;
+  };
+  const composedAttempts: DaemonChatTurnAttempts | undefined =
     seams.turnAttempts ??
     (ownership &&
       seams.turnAttemptsFrom?.({
+        agentRecovery: {
+          dataRoot: options.canonicalDataRoot,
+          subscribed: () =>
+            !stopped && seams.desktopOwner?.subscribed() === true,
+          now: seams.repositoryOptions?.now ?? Date.now,
+        },
         getRepository: () => (stopped ? undefined : host?.repository),
         ownership,
         getTurns: () => (stopped ? undefined : host?.turns),
+        getLiveSessions: () => (stopped ? undefined : liveSessions),
+        wakeQueue: (chat, drain) => wakeQueue(chat, drain),
+        holdForRestart: (chat) =>
+          launchGuard.holdForRestart(underOwnWorktreeId(chat)),
+        trackRun,
+        botGate,
+        admitScope: (scope, run) => admitFoundScope(scope, run),
+        scopeClosing: (scope) => getFences()?.isFenced(scope) === true,
+        scheduledStanding: (target, messageId) =>
+          standingAtClaim(target, messageId),
+        chatScopeWithoutWorktreeRows: daemonChatScopeWithoutWorktreeRows,
+        ...(seams.interruptedChats && {
+          interruptedChats: seams.interruptedChats,
+        }),
+        onError,
       }));
-  // CAN-9199 L2-1': the live-turn bindings over the host's own attempts.
+  const guardedAttempts =
+    composedAttempts && launchGuard.attempts(composedAttempts);
   const liveRepository = (): ChatStateV2Repository | undefined =>
     stopped ? undefined : host?.repository;
-  const turnAttempts =
+  const served =
     composedAttempts &&
-    withDaemonChatResumeOffers(composedAttempts, {
+    evaluateStorageWrite('chat_storage_v2', 'daemon', options.ownership).allowed
+      ? serveDaemonChats(options.canonicalDataRoot, {
+          repository: liveRepository,
+          dispatchingUserMessageId: (target) =>
+            stopped
+              ? undefined
+              : host?.queue.service.dispatchingUserMessageId(
+                  underOwnWorktreeId(target),
+                ),
+        })
+      : undefined;
+  if (served) composedAttempts?.onRunEnded?.(served.ended);
+  composedAttempts?.onRunEnded?.(
+    ({ scope, chatId, messageId, outcome, markedBefore }) => {
+      const repository = liveRepository();
+      if (outcome !== 'completed' || !markedBefore || !repository) return;
+      void retireReplacedOffer(
+        repository,
+        scope,
+        chatId,
+        messageId,
+        seams.interruptedChats,
+      ).catch((error: unknown) => onError(error, 'chat-host:replaced-offer'));
+    },
+  );
+  const turnAttempts =
+    guardedAttempts &&
+    withDaemonChatResumeOffers(guardedAttempts, {
       getRepository: liveRepository,
       resumes,
+      withdrawStopped: async (chat, messageId, attemptRef) => {
+        mainOffers.forget(attemptRef);
+        const queue = stopped ? undefined : host?.queue.service;
+        if (!queue) return;
+        const withdrawn = queue
+          .withdrawQueuedUserMessage(chat, messageId)
+          .catch((error: unknown) => {
+            onError(error, 'chat-host:withdraw-stopped');
+            return 'busy' as const;
+          })
+          .then((answer) => {
+            if (!stopped && answer !== 'applied' && answer !== 'not_found')
+              queue.wakeQueuedMessages(chat);
+          });
+        const limit = stopWaitLimit(
+          STOPPED_MESSAGE_WITHDRAW_WAIT_MS,
+          new AbortController().signal,
+        );
+        try {
+          await Promise.race([withdrawn, limit.over]);
+        } finally {
+          limit.clear();
+        }
+      },
+      onError,
+      forgetStoppedRow: (target, queueEntryId, attemptRef) => {
+        mainOffers.forget(attemptRef);
+        if (!stopped)
+          host?.queue.service.forgetStoppedRow(target, queueEntryId);
+      },
     });
-  const queueExecution =
+  turnAttempts?.mainHosted?.onMainLost(() => memoryHold.set(false));
+  const inputDeliveryOptions: InputDeliveryTerminalOptions = {
+    dataRoot: options.canonicalDataRoot,
+    requireWriter: () => requireDaemonChatWriter(options.ownership),
+    hasForeground: ({ scope, chatId }) =>
+      !!ownership?.state?.({ ...scope, chatId })?.current,
+    getRepository: liveRepository,
+    held: (key, lease) => {
+      requireDaemonChatWriter(options.ownership);
+      return turnAttempts?.mainHosted?.held(key, lease);
+    },
+    countUnheld: () => turnAttempts?.mainHosted?.writer.countUnheld(),
+    now: seams.repositoryOptions?.now,
+    ...(seams.terminalPlans && {
+      terminalPlans: seams.terminalPlans,
+      planLeases: createTerminalPlanLeases(),
+    }),
+  };
+  const wakeParked = (target: {
+    readonly projectId: string;
+    readonly worktreeId: string;
+    readonly chatId: string;
+  }): void => {
+    const queue = stopped ? undefined : host?.queue.service;
+    runWorkflowScopeHostWork([target], () => {
+      queue?.retryParkedMessages(target);
+      queue?.wakeQueuedMessages(target);
+    });
+  };
+  const wakeWith = (
+    chat: WaitingChat,
+    load: typeof loadQueue,
+  ): Promise<void> => {
+    const target = underOwnWorktreeId(chat);
+    wakeParked(target);
+    return load(
+      {
+        scope: {
+          projectId: target.projectId,
+          worktreeId: target.worktreeId,
+        },
+        chatId: target.chatId,
+      },
+      true,
+    );
+  };
+  const wakeLoaded = (chat: WaitingChat): Promise<void> =>
+    wakeWith(chat, wakeQueue);
+  const wakeChat = (chat: WaitingChat): void => {
+    void wakeLoaded(chat);
+  };
+  let waitingChats: WaitingChatStarter | undefined;
+  let scheduledRestart: ScheduledRestart | undefined;
+  const refusedWaits = createRefusedWaits({
+    owner: seams.desktopOwner,
+    revisionOf: (target, rowId) =>
+      (stopped ? undefined : host?.queue.service)?.rowRevision(target, rowId),
+    heldBy: async (target, rowId) => {
+      const repository = liveRepository();
+      return repository
+        ? storedSenderRowHold(
+            repository,
+            options.canonicalDataRoot,
+            target,
+            rowId,
+            (seams.repositoryOptions?.now ?? Date.now)(),
+            true,
+          )
+        : 'held';
+    },
+    wake: (target, rowId) => {
+      const queue = stopped ? undefined : host?.queue.service;
+      if (seams.desktopOwner?.standsIn)
+        queue?.showDesktopAppWait(target, rowId, false);
+      queue?.retryParkedRow(target, rowId);
+    },
+    inPlace: (target, run) => {
+      if (waitingChats) waitingChats.startRefused(target, run);
+      else void run();
+    },
+    onError,
+  });
+  const mainOffers: ReturnType<typeof createMainHostedOffers> =
+    createMainHostedOffers({
+      mainHosted: () => (stopped ? undefined : turnAttempts?.mainHosted),
+      wake: wakeChat,
+      ...(composedAttempts && {
+        retire: (target, record, queueEntryId, shown) =>
+          runWorkflowScopeHostWork([target], () =>
+            composedAttempts.retireOffered(
+              { projectId: target.projectId, worktreeId: target.worktreeId },
+              record,
+              queueEntryId,
+              shown,
+            ),
+          ),
+      }),
+      waiting: (target, queueEntryId, waits) => {
+        const queue = stopped ? undefined : host?.queue.service;
+        queue?.showDesktopAppWait(target, queueEntryId, waits);
+      },
+      onError: (error, context) => seams.onError?.(error, context),
+    });
+  const offWaitingRows = turnAttempts?.mainHosted?.onWaitingRow((target) =>
+    seams.desktopOwner
+      ? waitingChats?.noteWaiting(target)
+      : mainOffers.noteWaiting(target),
+  );
+  const chatExecution =
     turnAttempts &&
     createDaemonChatQueueExecution({
       attempts: turnAttempts,
       getRepository: liveRepository,
+      ...(ownership && { ownership }),
+      ...(seams.stoppedTurnLimitMs !== undefined && {
+        stoppedTurnLimitMs: seams.stoppedTurnLimitMs,
+      }),
+      offerToMain: (target, record, text, facts) =>
+        mainOffers.offer(target, record, text, {
+          ...facts,
+          ...(record.pairedSender && {
+            gate: async (): Promise<boolean> => {
+              const hosted = stopped ? undefined : turnAttempts?.mainHosted;
+              const sender = record.pairedSender;
+              const entryId = record.queueEntryId;
+              if (!hosted || !sender || entryId === undefined) return true;
+              const { senderLabel: _label, ...bridge } = sender;
+              void _label;
+              const status = await hosted.pairingStatus(bridge);
+              if (status === 'other_run' && !record.releasedHere) {
+                if (!stopped)
+                  host?.queue.service.holdRemoteRow(target, entryId);
+                return false;
+              }
+              if (status === 'revoked') {
+                await turnAttempts?.stopRevoked(
+                  {
+                    projectId: target.projectId,
+                    worktreeId: target.worktreeId,
+                  },
+                  record,
+                  entryId,
+                );
+                wakeParked(target);
+                return false;
+              }
+              return true;
+            },
+          }),
+          ...(!record.pairedSender &&
+            ['watcher', 'automation'].includes(facts.sender?.kind ?? '') && {
+              gate: async (): Promise<boolean | 'held'> => {
+                const repository = liveRepository();
+                return repository &&
+                  (await storedSenderRowHold(
+                    repository,
+                    options.canonicalDataRoot,
+                    target,
+                    record.queueEntryId,
+                    (seams.repositoryOptions?.now ?? Date.now)(),
+                  ))
+                  ? 'held'
+                  : true;
+              },
+            }),
+        }),
+      onHeldForPayer: (attemptRef) => mainOffers.forget(attemptRef),
+      onTriedAgain: (target, row, retryInMs) => {
+        if (stopped || rootsClosing) return;
+        refusedWaits.note(target, row, retryInMs);
+        if (retryInMs === undefined && seams.desktopOwner?.standsIn?.())
+          host?.queue.service.showDesktopAppWait(
+            target,
+            row.queueEntryId,
+            true,
+          );
+      },
+      onWorkerAccepted: (target, record, turnRunId) => {
+        ownership?.onRunEnd?.(target, turnRunId, (outcome, creditRefused) => {
+          if (!stopped && !rootsClosing)
+            endQueueTurn(
+              host?.queue.service,
+              target,
+              record.messageId,
+              outcome,
+              creditRefused,
+            );
+        });
+      },
+      onUnconfirmedEnd: (target, messageId, owner) => {
+        if (stopped || rootsClosing || !ownership?.port.isBound()) return;
+        const { dispatchOwners } = ownership.port.getSnapshot(target);
+        if (
+          dispatchOwners.some(
+            ({ token, operationEpoch }) =>
+              token === owner.dispatchOwner &&
+              operationEpoch === owner.operationEpoch,
+          )
+        )
+          host?.queue.service.onTurnTerminal(target, 'error', messageId);
+      },
+      onMainClaimed: (target, record, turnRunId) => {
+        mainOffers.forget(record.attemptRef);
+        const queue = stopped ? undefined : host?.queue.service;
+        turnAttempts?.mainHosted
+          ?.controls(turnRunId)
+          ?.bindQueue((outcome, creditRefused) =>
+            endQueueTurn(
+              queue,
+              target,
+              record.messageId,
+              outcome,
+              creditRefused,
+            ),
+          );
+      },
     });
+  const standing: ScheduledStandingReader =
+    seams.scheduledStanding ??
+    ((): Promise<ScheduledStanding> => Promise.resolve('unread'));
+  const standingAtClaim = createStandingAtClaim({
+    getRepository: liveRepository,
+    standing,
+  });
+  const endScheduledRow: ScheduledStartCheck['end'] = async (
+    scope,
+    record,
+    rowId,
+    reason,
+  ) =>
+    (await turnAttempts?.endWaitingRow?.(scope, record, rowId, reason)) ===
+    true;
+  const scheduledExecution =
+    chatExecution &&
+    withScheduledStartCheck(chatExecution, {
+      getRepository: liveRepository,
+      ownerAtStart: async (projectId) =>
+        turnAttempts?.ownerAtStart?.(projectId),
+      standing,
+      lookAgainIn: (target, row, ms) => refusedWaits.note(target, row, ms),
+      end: endScheduledRow,
+      startNextInQueue: (target) => {
+        if (!stopped) host?.queue.service.wakeQueuedMessages(target);
+      },
+    });
+  const queueExecution =
+    scheduledExecution &&
+    withDispatchNotice(
+      withRefusedWaits(scheduledExecution, refusedWaits),
+      (target) => waitingChats?.dispatched(target),
+      (target) => waitingChats?.held(target),
+      (target) => waitingChats?.dequeued(target),
+      (target) => waitingChats?.checking(target),
+    );
   const launchResume =
     seams.launchResume ??
     (turnAttempts &&
@@ -782,38 +1783,122 @@ export function composeDaemonChatHost(
         attempts: turnAttempts,
         getRepository: liveRepository,
       }));
+  const unbindToolSignIns =
+    turnAttempts &&
+    launchResume &&
+    seams.toolSignIns?.bind({
+      getRepository: liveRepository,
+      attempts: turnAttempts,
+      launchResume,
+      operations: options.operations,
+      admit: (scope, run) => admitFoundScope(scope, run),
+      canStart: () =>
+        !stopped &&
+        !rootsClosing &&
+        host !== undefined &&
+        seams.desktopOwner?.subscribed() !== false,
+    });
+  let unfollowToolSignInOwner: (() => void) | undefined;
   const interruptions =
     seams.interruptions === DAEMON_CHAT_REPOSITORY_INTERRUPTIONS
       ? createDaemonInterruptedChatRecorder({
           getRepository: () => (stopped ? undefined : host?.repository),
           ownership: options.ownership,
+          ...(seams.interruptedChats && {
+            interruptedChats: seams.interruptedChats,
+          }),
+          ...(seams.repositoryOptions?.now && {
+            now: seams.repositoryOptions.now,
+          }),
+          onError: (error, context) => onError(error, context),
         })
       : seams.interruptions;
-  const onError = (error: unknown, context: string): void => {
-    failures += 1;
-    seams.onError?.(error, context);
+  const loadQueue = (
+    {
+      scope,
+      chatId,
+    }: Parameters<NonNullable<DaemonChatTurnAttemptsOptions['wakeQueue']>>[0],
+    drain: boolean,
+  ): Promise<void> => {
+    const current = stopped ? undefined : host;
+    if (!current) return Promise.resolve();
+    const { service } = current.queue;
+    const target = underOwnWorktreeId({ ...scope, chatId });
+    return runWorkflowScopeHostWork([scope], () =>
+      Promise.resolve()
+        .then(() =>
+          admitFoundScope(scope, () =>
+            withHostDeliveryChat(
+              service,
+              current.repository,
+              target,
+              () => undefined,
+            ),
+          ),
+        )
+        .then(() => {
+          if (!drain || stopped) return;
+          service.wakeLaunchWaits('worktree_setup', target);
+          service.wakeQueuedMessages(target);
+        }),
+    );
   };
-  // CAN-9908 L2-A2a: a queued row steers into the chat's running daemon turn.
+  const wakeQueue: typeof loadQueue = (chat, drain) =>
+    loadQueue(chat, drain).catch((error: unknown) =>
+      onError(error, 'chat-host:queue-wake'),
+    );
+  const inputHistory =
+    turnAttempts?.mainHosted &&
+    createDaemonChatInputHistory({
+      getRepository: liveRepository,
+      mainHosted: turnAttempts.mainHosted,
+      runsHere: (attemptRef) =>
+        composedAttempts?.startedHere?.().has(attemptRef) === true,
+      wakeQueue: ({ projectId, worktreeId, chatId }) =>
+        wakeQueue({ scope: { projectId, worktreeId }, chatId }, true),
+      ...(seams.repositoryOptions?.now && { now: seams.repositoryOptions.now }),
+      onError,
+    });
+  if (inputHistory)
+    composedAttempts?.onRunEnded?.(({ scope, chatId }) =>
+      inputHistory.turnEnded({ ...scope, chatId }),
+    );
   const queueSteer =
     turnAttempts &&
     createDaemonChatSteer({
       attempts: turnAttempts,
       getRepository: liveRepository,
       getTurns: () => (stopped ? undefined : host?.turns),
+      ...(seams.fileRoots && { fileRoots: seams.fileRoots }),
       onError,
+      noteLiveRemoteRow,
+      wakeQueue: (chat, drain) => wakeQueue(chat, drain),
+      ...(seams.workerSteering !== undefined && {
+        workerSteering: seams.workerSteering,
+      }),
+      ...(seams.liveApprovalMode && {
+        liveApprovalMode: seams.liveApprovalMode,
+      }),
+      ...(seams.billedRun && { billedRun: seams.billedRun }),
+      ...(seams.admitsBotSteer && { admitsBotSteer: seams.admitsBotSteer }),
+      ...(seams.approvalRevision && {
+        approvalRevision: seams.approvalRevision,
+      }),
+      ...(seams.approvalDefault && { approvalDefault: seams.approvalDefault }),
     });
   const live = (): {
     service: ChatQueueService;
     repository: ChatStateV2Repository;
   } => {
-    // A stopping host still withdraws rows until its queue is disposed; a
-    // closed root admits nothing, so no delivery reaches it after stop.
     const current = host;
     if (!current) throw new Error('The daemon chat queue is not running.');
     return { service: current.queue.service, repository: current.repository };
   };
   const delegationRoots = new DelegationChatRoots({
-    enqueue: async (request, delivery): Promise<'steered' | 'queued'> => {
+    enqueue: async (
+      request,
+      delivery,
+    ): Promise<'steered' | 'queued' | 'refused'> => {
       const { service, repository } = live();
       return enqueueHostMessage(service, repository, request, {
         ...delivery,
@@ -825,33 +1910,85 @@ export function composeDaemonChatHost(
       return cancelHostMessages(service, repository, target, ids);
     },
     holds: (target, id): boolean =>
-      !stopped && host?.queue.service.holdsUserMessage(target, id) === true,
+      !stopped &&
+      host?.queue.service.holdsUserMessage(underOwnWorktreeId(target), id) ===
+        true,
   });
   let rootsClosing: Promise<void> | undefined;
   const closeRoots = (): Promise<void> =>
     delegationRoots
       .close()
       .catch((error: unknown) => onError(error, 'chat-host:delegation-roots'));
+  const clearStaleRetries = createStaleRetryClearing({
+    getRepository: () => (stopped ? undefined : host?.repository),
+    getFences: () => getFences(),
+    clear: (repository, scope) =>
+      retries?.clearStale(repository, scope) ?? Promise.resolve(false),
+    onError,
+  });
   const readsModule = createDaemonChatReadsModule({
     getRepository: () => (stopped ? undefined : host?.repository),
     dataRoot: options.canonicalDataRoot,
+    ownershipRows: options.ownership,
+    admitScopeWrite: (scope, run) => admitHostWrite(scope, run),
+    ...(seams.fileRoots && { fileRoots: seams.fileRoots }),
     beginEventsSnapshot: (scope) =>
       stopped ? undefined : host?.events.beginSnapshot(scope),
     ...(seams.repositoryOptions?.now && { now: seams.repositoryOptions.now }),
-    // CAN-9199 CQ-2a: a scope's first snapshot read answers its leftover
-    // remote admissions.
+    liveTurnMessageId: (scope, chatId) =>
+      stopped
+        ? undefined
+        : ownership?.state?.({ ...scope, chatId })?.current?.userMessageId,
     admit: (module) =>
-      withScopeLoadAdmissionRejection(module, {
-        ownership: options.ownership,
-        getRepository: () => (stopped ? undefined : host?.repository),
-        getFences: () => getFences(),
-        onError,
-      }),
+      withArchivedContainerTranscripts(
+        withScopeLoadAdmissionRejection(module, {
+          ownership: options.ownership,
+          getRepository: () => (stopped ? undefined : host?.repository),
+          getFences: () => getFences(),
+          onError,
+          clearStaleRetries,
+        }),
+        {
+          dataRoot: options.canonicalDataRoot,
+          ownershipRows: options.ownership,
+        },
+      ),
   });
   const contentReadsModule = createDaemonChatContentReadsModule({
     getRepository: () => (stopped ? undefined : host?.repository),
     dataRoot: options.canonicalDataRoot,
+    ownershipRows: options.ownership,
+    admitScopeWrite: (scope, run) => admitHostWrite(scope, run),
     ...(seams.fileRoots && { fileRoots: seams.fileRoots }),
+    ...(seams.workflowAttachments && {
+      workflowAttachments: seams.workflowAttachments,
+    }),
+  });
+  const hostedTurnSettingsModule = createDaemonChatHostedTurnSettingsModule({
+    claudeSetupNeedsMain: turnAttempts?.claudeSetupNeedsMain,
+    appServesCoworkCopilot: turnAttempts?.appServesCoworkCopilot,
+    coworkSecretsPass: turnAttempts?.coworkSecretsPass,
+    canLimitWholeTurn: turnAttempts?.canLimitWholeTurn,
+    getRepository: () => (stopped ? undefined : host?.repository),
+    dataRoot: options.canonicalDataRoot,
+    holdsMainHostedTurn: (scope, chatId) => {
+      const current = ownership?.state?.({ ...scope, chatId })?.current;
+      return (
+        !stopped &&
+        current !== undefined &&
+        turnAttempts?.mainHosted?.holdsRun(current.id) === true
+      );
+    },
+    ...(seams.copilotTurn && { copilotTurn: seams.copilotTurn }),
+  });
+  const storedAttachmentsModule = createDaemonChatStoredAttachmentsModule({
+    getRepository: () => (stopped ? undefined : host?.repository),
+    dataRoot: options.canonicalDataRoot,
+    ownershipRows: options.ownership,
+  });
+  const planReviewListModule = createDaemonChatPlanReviewListModule({
+    getRepository: () => (stopped ? undefined : host?.repository),
+    dataRoot: options.canonicalDataRoot,
   });
   const eventsModule = createDaemonChatEventsModule({
     getEvents: () => (stopped ? undefined : host?.events),
@@ -862,18 +1999,11 @@ export function composeDaemonChatHost(
   });
   const getFences = (): ChatScopeFenceRegistry | undefined =>
     stopped ? undefined : host?.fences;
-  // Shared across chat write modules so reusing a commandId across lifecycle
-  // and queue instructions conflicts instead of replaying another op's receipt.
   const commandFingerprints = createDaemonChatCommandFingerprints();
-  // CAN-9199 S27a: every chat write module is admitted through the scope
-  // deletion fences, outside its command keys (review run 5, Important).
   const admitScope = (module: RuntimeModule): RuntimeModule =>
     wrapChatModuleWithScopeAdmission(module, getFences, {
       ownership: options.ownership,
     });
-  // CAN-9199 CQ-2a: live session and turn writes, admitted through the same
-  // fences. Their schemas carry no scope code, so a fenced scope refuses them
-  // with the fence's text and no code.
   const admitLiveScope = (module: RuntimeModule): RuntimeModule => {
     const admitted = admitScope(module);
     const instructions = Object.fromEntries(
@@ -905,48 +2035,136 @@ export function composeDaemonChatHost(
     );
     return { ...admitted, handlers: { ...admitted.handlers, instructions } };
   };
-  // CAN-9909 8-C D5c-L: live sessions over the turn attempt store, only
-  // where turn attempts compose; default seams compose neither.
-  const liveSessions =
+  const liveSessions: DaemonChatLiveSessions | undefined =
     seams.liveSessions ??
     (turnAttempts &&
       createDaemonChatLiveSessions({
         attempts: turnAttempts,
+        worker: () => (stopped ? undefined : host?.workers.turns),
+        handedOffChats: ({ projectId, worktreeId }) =>
+          [...handedOff.values()].flatMap(({ key: { scope, chatId } }) =>
+            scope.projectId === projectId && scope.worktreeId === worktreeId
+              ? [chatId]
+              : [],
+          ),
+        ...(seams.approvalRevision && {
+          approvalRevision: seams.approvalRevision,
+        }),
+        ...(seams.suspendDelegation && {
+          suspendDelegation: seams.suspendDelegation,
+        }),
+        ...(seams.liveApprovalMode && {
+          liveApprovalMode: seams.liveApprovalMode,
+        }),
         getRepository: () => (stopped ? undefined : host?.repository),
+        sameScope: sameChatScope,
       }));
-  // CAN-9199 S20: chat create and update writes, gated by the same rows.
-  // CAN-9199 S27a: admitted through the scope deletion fences.
+  const ownsAsyncAnswer = async (
+    request: Parameters<DaemonChatAsyncAnswerSend>[0],
+  ): Promise<boolean> => {
+    const state = await liveRepository()
+      ?.getState(request.scope, { chatIds: [request.chatId] })
+      .catch(() => undefined);
+    const card = state?.tabsFile.pendingQuestions?.find(
+      ({ requestId, chatId }) =>
+        requestId === request.questionId && chatId === request.chatId,
+    );
+    return (
+      card !== undefined &&
+      asyncAnswerOwner(card) === asyncAnswerMessageId(request.commandId)
+    );
+  };
+  let internalSend: DaemonChatInternalSend | undefined;
+  let asyncAnswerSend: DaemonChatAsyncAnswerSend | undefined;
+  const retries: DaemonChatTransientRetryHost | undefined =
+    seams.transientRetry || !turnAttempts
+      ? undefined
+      : createDaemonChatTransientRetries({
+          getRepository: liveRepository,
+          getQueue: () => (stopped ? undefined : host?.queue.service),
+          attempts: turnAttempts,
+          sendInternal: (request) => {
+            if (!internalSend)
+              throw new Error(
+                'The daemon chat messaging module is not composed.',
+              );
+            return launchGuard.internalSend(internalSend, request);
+          },
+          autoRetry: () =>
+            seams.autoRetryTransientErrors?.() ?? Promise.resolve(false),
+          devicePaired: (bridge, projectId) =>
+            turnAttempts.mainHosted?.devicePaired(bridge, projectId) ??
+            Promise.resolve(false),
+          admit: (scope, run) => admitFoundScope(scope, run),
+          delegateSent: (target, id) => delegationRoots.carried(target, id),
+          onError,
+          ...seams.transientRetryTiming,
+        });
+  const runningMessageId = (
+    target: Parameters<DaemonChatStopPressed>[0],
+  ): string | undefined => ownership?.state?.(target)?.current?.userMessageId;
+  const noteStopPressed: DaemonChatStopPressed = (chat, userMessageId) => {
+    const target = underOwnWorktreeId(chat);
+    const running = runningMessageId(target);
+    if (
+      stopped ||
+      (userMessageId !== undefined &&
+        running !== undefined &&
+        running !== userMessageId)
+    )
+      return;
+    host?.queue.service.notePersonStop(target, userMessageId);
+    const messageId = userMessageId ?? running;
+    if (messageId !== undefined)
+      notePersonStoppedTurn({ ...target, messageId });
+  };
+  const unsubscribeRetrySignals = retries && seams.retrySignals?.(retries);
+  const transientRetry = seams.transientRetry ?? retries;
   const lifecycleModule = createDaemonChatLifecycleModule({
     getRepository: () => (stopped ? undefined : host?.repository),
     dataRoot: options.canonicalDataRoot,
     ownership: options.ownership,
     ...(seams.repositoryOptions?.now && { now: seams.repositoryOptions.now }),
-    // CAN-9199 S23: archive and delete, with the host's archive ports.
     ...(seams.archive && { archive: seams.archive }),
     onError,
     commandFingerprints,
     ...(liveSessions && { liveSessions }),
     ...(seams.modelChangeHooks && { modelChangeHooks: seams.modelChangeHooks }),
+    ...(seams.pairedCreateHooks && {
+      pairedCreateHooks: seams.pairedCreateHooks,
+    }),
+    ...(seams.pairedSettingsCheck && {
+      pairedSettingsCheck: seams.pairedSettingsCheck,
+    }),
+    ...(seams.pairedSettingsDeadlineMs !== undefined && {
+      pairedSettingsDeadlineMs: seams.pairedSettingsDeadlineMs,
+    }),
     ...(seams.fileRoots && { fileRoots: seams.fileRoots }),
+    ...(seams.planInstruction && { planInstruction: seams.planInstruction }),
+    ...(seams.planApprovals && { planApprovals: seams.planApprovals }),
     admit: admitScope,
   });
-  // CAN-9199 B2-B: live session reads and controls, and transient retries.
-  // CAN-9199 CQ-2a: admitted through the scope deletion fences, as lifecycle is.
   const sessionModule = createDaemonChatSessionModule({
     dataRoot: options.canonicalDataRoot,
     ownership: options.ownership,
     getQueue: () => (stopped ? undefined : host?.queue.service),
     ...(liveSessions && { liveSessions }),
-    ...(seams.transientRetry && { transientRetry: seams.transientRetry }),
-    // CAN-9199 B3-E: core.chat.resetToPoint reads and commits here.
+    ...(transientRetry && { transientRetry }),
+    ...(turnAttempts && {
+      runningTurn: createDaemonChatRunningTurnReader({
+        attempts: turnAttempts,
+        getRepository: liveRepository,
+        getQueue: () => (stopped ? undefined : host?.queue.service),
+      }),
+    }),
+    resumes,
+    noteStopPressed,
     getRepository: () => (stopped ? undefined : host?.repository),
     ...(seams.resetCheckouts && { resetCheckouts: seams.resetCheckouts }),
     ...(seams.repositoryOptions?.now && { now: seams.repositoryOptions.now }),
     onError,
     admit: admitLiveScope,
   });
-  // CAN-9199 L2-2: Bot decision Overrides commit here, admitted like the
-  // session writes.
   const botDecisionModule = createDaemonChatBotDecisionModule({
     dataRoot: options.canonicalDataRoot,
     ownership: options.ownership,
@@ -954,24 +2172,125 @@ export function composeDaemonChatHost(
     ...(seams.repositoryOptions?.now && { now: seams.repositoryOptions.now }),
     admit: admitLiveScope,
   });
-  // CAN-9199 S27a: scope flush and the deletion fence.
+  const remoteAnswerModule = createDaemonChatRemoteAnswerModule({
+    dataRoot: options.canonicalDataRoot,
+    ownership: options.ownership,
+    getRepository: () => (stopped ? undefined : host?.repository),
+    admit: admitScope,
+  });
+  const terminalTranscriptModule = createDaemonChatTerminalTranscriptModule({
+    getRepository: () => (stopped ? undefined : host?.repository),
+    ...(seams.fileRoots && { fileRoots: seams.fileRoots }),
+    admit: admitScope,
+  });
+  const endReportedTerminalTurn: DaemonChatHost['endLostTerminalTurn'] = async (
+    scope,
+    lost,
+  ) => {
+    if (stopped || !host)
+      throw new CanopyOperationError({
+        kind: 'unavailable',
+        message: 'The daemon chat host is not running.',
+        retry: { kind: 'same_request' },
+      });
+    const current = host;
+    return admitFoundScope(scope, () =>
+      endLostTerminalTurn(
+        current.repository,
+        scope,
+        lost,
+        (seams.repositoryOptions?.now ?? Date.now)(),
+        current.settleOptions(scope),
+      ),
+    );
+  };
+  const {
+    module: claudeTerminalLaunchModule,
+    interrupts: claudeTerminalInterrupts,
+  } = composeDaemonChatClaudeTerminals({
+    dataRoot: options.canonicalDataRoot,
+    ownership: options.ownership,
+    getRepository: () => (stopped ? undefined : host?.repository),
+    ...(seams.repositoryOptions?.now && { now: seams.repositoryOptions.now }),
+    admit: admitLiveScope,
+    endLostTerminalTurn: endReportedTerminalTurn,
+    admitWrite: (scope, run) => admitHostWrite(scope, run),
+  });
   const scopeModule = createDaemonChatScopeModule({
     getRepository: () => (stopped ? undefined : host?.repository),
     getFences,
+    ...(seams.removalSlots && { removalSlots: seams.removalSlots }),
+    ...(seams.workflowAttachments && {
+      workflowRecordSealer: seams.workflowAttachments.sealer,
+    }),
+    ...(seams.deletionReplayWaitMs !== undefined && {
+      deletionReplayWaitMs: seams.deletionReplayWaitMs,
+    }),
     dataRoot: options.canonicalDataRoot,
     ownership: options.ownership,
+    endWaitingMessages: async (scope, refusedOnly) => {
+      if (!refusedOnly)
+        await liveRepository()
+          ?.getTurnLaunchAttempts(scope, { initializeIfMissing: false })
+          .catch(() => undefined);
+      await turnAttempts?.mainHosted?.endStaged(
+        (sent) => sameChatScope(sent, scope),
+        refusedOnly,
+      );
+    },
+    endCheckoutWaits: async (scope) =>
+      composedAttempts?.endCheckoutWaits?.(scope),
+    onAuthorityRemoved: (scope) =>
+      turnAttempts?.mainHosted?.scopeRemoved(scope),
+    onScopeRemoved: async (scope) => {
+      if (scope.storageDirectory)
+        composedAttempts?.scopeRemoved?.(scope.storageDirectory);
+      await seams.onScopeRemoved?.(scope);
+    },
   });
-  // CAN-9199 S29a: chat queue cancel and update (edit/move/lock/steer), gated by the same rows.
-  // CAN-9199 S27a: admitted through the scope deletion fences, as lifecycle is.
-  const queueModule = createDaemonChatQueueModule({
+  const unguardedQueueModule = createDaemonChatQueueModule({
+    ...(seams.fileRoots && { fileRoots: seams.fileRoots }),
     ...(queueExecution &&
       ownership && {
         liveExecution: {
           ownershipKnown: (target): Promise<boolean> => ownership.known(target),
+          runningTurnId: (target): string | undefined =>
+            ownership.state?.(target)?.current?.id,
+          noteEndedByPerson: (target): void => {
+            const messageId = runningMessageId(target);
+            if (messageId !== undefined)
+              notePersonStoppedTurn({ ...target, messageId });
+          },
         },
+        runningTurns: (
+          scope,
+        ): readonly { chatId: string; userMessageId: string }[] =>
+          (ownership.running?.() ?? []).flatMap((turn) =>
+            sameChatScope(turn.scope, scope)
+              ? [
+                  {
+                    chatId: turn.scope.chatId,
+                    userMessageId: turn.userMessageId ?? turn.turnId,
+                  },
+                ]
+              : [],
+          ),
       }),
+    ...(liveSessions?.keptWorkChats && {
+      keptWork: liveSessions.keptWorkChats,
+    }),
+    ...(botGate && { botGate }),
     getRepository: () => (stopped ? undefined : host?.repository),
     getQueue: () => (stopped ? undefined : host?.queue.service),
+    onError,
+    ...(turnAttempts?.mainHosted && {
+      remotePaired: (bridge): Promise<boolean> =>
+        turnAttempts.mainHosted?.remotePaired(bridge) ?? Promise.resolve(false),
+      offersServed: turnAttempts.mainHosted.offersServed,
+      onMainLost: (listener): void => {
+        turnAttempts.mainHosted?.onMainLost(listener);
+      },
+    }),
     dataRoot: options.canonicalDataRoot,
     ownership: options.ownership,
     commandFingerprints,
@@ -991,16 +2310,159 @@ export function composeDaemonChatHost(
           return hydrate();
         });
       } catch (error) {
-        // Refused before it ran: a fence held the scope by then.
         if (!ran) return false;
         throw error;
       }
       return true;
     },
   });
-  // CAN-9199 S31a: chat message send (terminal prompt commit and standard admission).
-  // CAN-9199 S27a: admitted through the scope deletion fences, as lifecycle is.
-  const messagingModule = createDaemonChatMessagingModule({
+  type AdmissionRetry = {
+    target: AdmissionTarget;
+    readers: number;
+    releasePark?: () => void;
+    readonly releaseCreditHolds: (() => void)[];
+    timer?: ReturnType<typeof setTimeout>;
+  };
+  const admissionRetries = new Map<string, AdmissionRetry>();
+  const cancelAdmissions = (
+    matches: (target: AdmissionTarget) => boolean,
+  ): void => {
+    for (const [key, retry] of admissionRetries) {
+      if (!matches(retry.target)) continue;
+      clearTimeout(retry.timer);
+      admissionRetries.delete(key);
+    }
+  };
+  const admitQueued = async (
+    scope: ChatScopeKey,
+    chatId: string,
+    messageId: string,
+    rowId: string,
+    fromPerson: boolean,
+    behindStart: boolean,
+    workRuns?: () => boolean,
+    mainClaims?: boolean,
+  ): Promise<void> => {
+    const activeHost = host;
+    if (!activeHost || stopped || rootsClosing) return;
+    const { service } = activeHost.queue;
+    const target = { ...scope, chatId };
+    const key = JSON.stringify([scope.projectId, scope.worktreeId, chatId]);
+    const pending: AdmissionRetry = admissionRetries.get(key) ?? {
+      target,
+      readers: 0,
+      releaseCreditHolds: [],
+    };
+    if (behindStart) pending.releasePark = service.parkedRetry(target);
+    pending.releaseCreditHolds.push(
+      service.creditHoldRelease(target, messageId, fromPerson),
+    );
+    admissionRetries.set(key, pending);
+    const currentAdmission = (): boolean =>
+      !stopped && !rootsClosing && admissionRetries.get(key) === pending;
+    const load = async (retrying: boolean): Promise<void> => {
+      const trigger = pending.releasePark;
+      const present = await withHostDeliveryChat(
+        service,
+        activeHost.repository,
+        target,
+        (state) => state.tabsFile.tabs.some(({ id }) => id === chatId),
+      );
+      if (!present || !currentAdmission()) return;
+      for (const release of pending.releaseCreditHolds.splice(0)) release();
+      const releasePark = trigger === pending.releasePark ? trigger : undefined;
+      if (releasePark) pending.releasePark = undefined;
+      if (releasePark || retrying) {
+        releasePark?.();
+        if (
+          turnAttempts?.foregroundFree({
+            scope,
+            chatId,
+            messageId,
+            eventNamespace: 'initial',
+            admissionGeneration: 1,
+          })
+        )
+          service.wakeQueuedMessages(target);
+      }
+      if (
+        workRuns &&
+        !service.holdForBackgroundWork(target, rowId) &&
+        !workRuns()
+      )
+        service.wakeQueuedMessages(target);
+      if (!workRuns && !mainClaims)
+        service.wakePastBackgroundWork(target, rowId);
+
+      const turns = ownership?.state?.(target);
+      const current = turns?.current;
+      const controls =
+        current && turnAttempts?.mainHosted?.controls(current.id);
+      if (
+        current?.userMessageId &&
+        controls &&
+        service.runningTurnUserMessageId(target) !== current.userMessageId
+      ) {
+        const root = current.userMessageId;
+        service.confirmTurnRevived(target, root);
+        controls.bindQueue((outcome, creditRefused) =>
+          endQueueTurn(service, target, root, outcome, creditRefused),
+        );
+      }
+      if (
+        turnAttempts?.mainHosted &&
+        !controls &&
+        (current
+          ? turnAttempts.mainHosted.holdsRun(current.id)
+          : (turns?.endedTurnIds.length ?? 0) > 0)
+      )
+        service.reconcileSessionActivity();
+    };
+    const attempt = async (delay = 0): Promise<void> => {
+      if (!currentAdmission()) return;
+      pending.readers++;
+      try {
+        if (delay) await admitFoundScope(scope, () => load(true));
+        else await load(false);
+        if (delay) pending.timer = undefined;
+      } catch (error) {
+        onError(error, 'chat-host:queue-admission');
+        if (!currentAdmission() || (!delay && pending.timer)) return;
+        const next = delay ? Math.min(delay * 2, 15_000) : 250;
+        pending.timer = setTimeout(() => void attempt(next), next);
+        pending.timer.unref?.();
+      } finally {
+        if (--pending.readers === 0 && !pending.timer && currentAdmission())
+          admissionRetries.delete(key);
+      }
+    };
+    await attempt();
+  };
+  const noteUnqueuedSend = (
+    target: AdmissionTarget,
+    messageId: string,
+    fromPerson: boolean,
+  ): void => {
+    if (stopped || rootsClosing) return;
+    host?.queue.service.creditHoldRelease(target, messageId, fromPerson)();
+  };
+  const queueModule = launchGuard.snapshotModule(unguardedQueueModule);
+  const unguardedMessagingModule = createDaemonChatMessagingModule({
+    clearStaleRetries,
+    memoryHeld: () => memoryHold.isHeld(),
+    ...(ownership?.turnPlaces && { turnPlaces: ownership.turnPlaces }),
+    endUnstarted: async (scope, message) => {
+      const current = stopped ? undefined : host;
+      return current
+        ? endUnstartedTurn(
+            current.repository,
+            scope,
+            message,
+            (seams.repositoryOptions?.now ?? Date.now)(),
+            current.settleOptions(scope),
+          )
+        : UNKNOWN_TURN_END;
+    },
     getRepository: () => (stopped ? undefined : host?.repository),
     getTurns: () => (stopped ? undefined : host?.turns),
     dataRoot: options.canonicalDataRoot,
@@ -1009,43 +2471,169 @@ export function composeDaemonChatHost(
     commandFingerprints,
     admit: admitScope,
     ...(turnAttempts && { turnAttempts }),
+    ...(botGate && { botGate }),
     ...(seams.liveShareQuotes && { liveShareQuotes: seams.liveShareQuotes }),
-    // CAN-9909 D3 (AQ-6): a send queued behind a running turn joins the queue.
-    admitQueued: (_scope, row) => {
-      if (!stopped)
-        host?.queue.service.hydratePersistedInput(
-          row.request,
-          row.id,
-          row.origin,
-          row.enqueuedAtMs,
-        );
+    ...(seams.savedSchedule && { savedSchedule: seams.savedSchedule }),
+    ...(seams.planApprovals && { planApprovals: seams.planApprovals }),
+    ...(seams.fileRoots && { fileRoots: seams.fileRoots }),
+    noteLiveRemoteRow,
+    loadQueue: async (target) => {
+      const current = stopped ? undefined : host;
+      if (current)
+        await loadChatQueue(current.queue.service, current.repository, target);
     },
+    admitQueued: (scope, { id, request }, behindStart, workRuns, mainClaims) =>
+      admitQueued(
+        scope,
+        request.chatId,
+        request.userMessageId,
+        id,
+        isSentByPerson(request),
+        behindStart,
+        workRuns,
+        mainClaims,
+      ),
+    noteUnqueuedSend,
+    steerQueuedSend: async (target, rowId, expected) => {
+      const run = ownership?.state?.(target)?.current;
+      const queue = host?.queue.service;
+      const mainHosted = turnAttempts?.mainHosted;
+      const reachable = (id: string): boolean =>
+        mainHosted?.holdsRun(id)
+          ? !!mainHosted.controls(id)
+          : (seams.workerSteering ?? DAEMON_WORKER_STEER_PUBLISHED);
+      if (
+        !queue ||
+        stopped ||
+        !turnAttempts ||
+        !expected ||
+        !run ||
+        run.userMessageId !== expected ||
+        !reachable(run.id)
+      )
+        return;
+      const stillAdmitted = (): boolean =>
+        !stopped &&
+        ownership?.state?.(target)?.current?.id === run.id &&
+        reachable(run.id);
+      try {
+        await queue.steer(
+          target,
+          rowId,
+          { commandId: 'typed-steer:' + rowId, outcome: 'applied' },
+          { entryRevision: 1 },
+          undefined,
+          { steerTurnId: expected, stillAdmitted },
+        );
+      } catch (error) {
+        onError(error, 'main-hosted:steer-queued-send');
+      }
+    },
+    authenticationPauseOf: (target, saved) =>
+      stopped
+        ? undefined
+        : host?.queue.service.authenticationPauseOf(target, saved),
     admittedUserMessageIds: (target) =>
       stopped ? undefined : host?.queue.service.admittedUserMessageIds(target),
+    ...(retries && {
+      holdUserSends: (module: RuntimeModule): RuntimeModule =>
+        withDaemonRetryUserSends(module, retries),
+    }),
+    bindInternalSend: (send) => {
+      internalSend = send;
+    },
+    bindAsyncAnswerSend: (send) => {
+      asyncAnswerSend = send;
+    },
   });
-  // CAN-9909 8-C S31b: the turn launch, the only path that starts a daemon
-  // chat turn; refuses execution_uncomposed until D5a composes attempts.
+  const messagingModule = launchGuard.sendModule(unguardedMessagingModule);
+  const memoryHeld = (target: AdmissionTarget, rowId: string): boolean =>
+    memoryHold.isHeld() &&
+    host?.queue.service.holdsRowForMemory(target, rowId) === true;
   const turnLaunchModule = createDaemonChatTurnLaunchModule({
-    ...(turnAttempts && { attempts: turnAttempts }),
+    ...(turnAttempts && {
+      attempts: withParkedClaimsWaiting(
+        withDaemonAuthenticationPauses(
+          withMainHostedClaims(turnAttempts, {
+            memoryHeld,
+            getRepository: liveRepository,
+            wake: wakeParked,
+            offers: mainOffers,
+            ...(turnAttempts.mainHosted?.offersServed && {
+              dataRoot: options.canonicalDataRoot,
+              now: seams.repositoryOptions?.now,
+            }),
+            heldRows: (target) =>
+              (stopped ? undefined : host?.queue.service)?.heldRemoteRowIds(
+                target,
+              ) ?? new Set<string>(),
+            holdRow: (target, rowId) => {
+              if (!stopped) host?.queue.service.holdRemoteRow(target, rowId);
+            },
+            releaseWorkHold: (target, rowId) => {
+              if (!stopped)
+                host?.queue.service.releaseBackgroundWorkHold(target, rowId);
+            },
+            wakePastWork: (target, rowId) => {
+              if (!stopped)
+                host?.queue.service.wakePastBackgroundWork(target, rowId);
+            },
+            ...(seams.approvalDefault && {
+              approvalDefault: seams.approvalDefault,
+            }),
+          }),
+          {
+            getRepository: liveRepository,
+            memoryHeld,
+            checkoutPending: async (scope, cwdRootId) =>
+              awaitsCheckout(
+                await chatCheckoutState(seams.fileRoots, scope, cwdRootId),
+              ),
+            authenticationPauseOf: (target, saved) =>
+              stopped
+                ? undefined
+                : host?.queue.service.authenticationPauseOf(target, saved),
+          },
+        ),
+        mainOffers,
+      ),
+    }),
     ownership: options.ownership,
-    admit: admitScope,
+    admit: (module, onRefused) =>
+      wrapChatModuleWithScopeAdmission(module, getFences, {
+        ownership: options.ownership,
+        onRefused,
+      }),
   });
-  // CAN-9199 CQ-2a: a live write whose params name no scope (a question
-  // answer, a turn cancel) is admitted under the scope its lookup found.
   const admitFoundScope = <T>(
     scope: { projectId: string; worktreeId: string },
     run: () => Promise<T>,
   ): Promise<T> => {
     const fences = getFences();
     if (!fences) return run();
-    if (fences.isFenced(scope)) throw chatScopeDeletingError();
+    if (fences.refusesCommand(scope)) throw chatScopeDeletingError();
     return fences.runAdmitted(scope, run);
   };
-  // CAN-9199 S32a: an idle or archived chat's turn cancel, gated by the same rows.
-  // CAN-9199 CQ-2a: live-turn and turn-cancel writes are admitted through the
-  // scope deletion fences; a question answer, whose params name no scope,
-  // through its looked-up scope.
-  // CAN-9908 L2-Q1: question waits over the host's own turn runs (S2a).
+  const admitHostWrite = async <T>(
+    scope: { projectId: string; worktreeId: string },
+    run: () => Promise<T>,
+  ): Promise<T> => {
+    if (!getFences())
+      throw new CanopyOperationError({
+        kind: 'unavailable',
+        message: 'The daemon chat host is not running.',
+        ...(refused
+          ? {
+              details: { reason: refused },
+              retry: {
+                kind: 'after_refresh' as const,
+                resource: 'core.runtime.manifest.get',
+              },
+            }
+          : { retry: { kind: 'same_request' as const, delayMs: 1_000 } }),
+      });
+    return admitFoundScope(scope, run);
+  };
   const questionWaitsAdapter: DaemonChatQuestionWaitsAdapter | undefined =
     seams.questionWaits || !turnAttempts
       ? undefined
@@ -1056,7 +2644,28 @@ export function composeDaemonChatHost(
           onError,
         });
   const questionWaits = seams.questionWaits ?? questionWaitsAdapter;
+  const ingestModule = createDaemonChatIngestModule({
+    memoryHold,
+    dataRoot: options.canonicalDataRoot,
+    ownership: options.ownership,
+    ...(turnAttempts?.mainHosted && { mainHosted: turnAttempts.mainHosted }),
+    getRepository: () => (stopped ? undefined : host?.repository),
+    getQueue: () => (stopped ? undefined : host?.queue.service),
+    ...(seams.repositoryOptions?.now && { now: seams.repositoryOptions.now }),
+    daemonHoldsQuestion: (requestId) =>
+      questionWaits?.liveScope?.(requestId) !== undefined,
+    daemonRunsTurn: (scope, chatId, turnRunId) =>
+      ownership?.state?.({ ...scope, chatId })?.current?.id === turnRunId &&
+      turnAttempts?.mainHosted?.daemonOwns({ scope, chatId }) === true,
+    admit: admitScope,
+  });
   let unobserveWaits: (() => void) | undefined;
+  const answerOwners = new AgentAdmissionOwners((scope, orphaned) => {
+    if (stopped) return;
+    void turnAttempts
+      ?.retireUnlaunchedAnswers?.(scope, orphaned)
+      .catch((error: unknown) => onError(error, 'chat answer owner ended'));
+  });
   const liveTurnModule = createDaemonChatLiveTurnModule({
     getRepository: () => (stopped ? undefined : host?.repository),
     getSearch: () => (stopped ? undefined : host?.search),
@@ -1065,10 +2674,62 @@ export function composeDaemonChatHost(
     resumes,
     ...(questionWaits && { questionWaits }),
     ...(launchResume && { launchResume }),
+    ...(turnAttempts && {
+      sendAsyncAnswer: async (
+        request: Parameters<DaemonChatAsyncAnswerSend>[0],
+      ): ReturnType<DaemonChatAsyncAnswerSend> => {
+        if (!asyncAnswerSend)
+          throw new Error('The daemon chat messaging module is not composed.');
+        if (request.agentSent)
+          return launchGuard.internalSend(asyncAnswerSend, request);
+        const target = { ...request.scope, chatId: request.chatId };
+        const { leaseId } = request;
+        const saved =
+          leaseId === undefined ? undefined : answerOwners.begin(leaseId);
+        const release = retries?.holdForUserSend(target);
+        try {
+          const sent = await asyncAnswerSend({
+            ...request,
+            maySave: (): Promise<void> =>
+              launchGuard.assertUnlocked(request.scope),
+            ...(leaseId !== undefined && {
+              admitted: (attemptRef: string): void =>
+                answerOwners.bind(leaseId, request.scope, attemptRef),
+            }),
+          });
+          if (
+            retries &&
+            (sent.result.outcome === 'applied' ||
+              (sent.result.outcome === 'already_applied' &&
+                (await ownsAsyncAnswer(request))))
+          )
+            retries.noteUserSend(target);
+          return sent;
+        } finally {
+          release?.();
+          saved?.();
+        }
+      },
+    }),
+    ...(turnAttempts?.mainHosted && {
+      pairedAnswerCheck: (sender): Promise<void> =>
+        assertPairedAnswerMayCommit(turnAttempts?.mainHosted, sender),
+    }),
+    requeue: async (...args): Promise<void> => {
+      const current = stopped ? undefined : host;
+      if (!current) throw new Error('The daemon chat queue is not running.');
+      const { service } = current.queue;
+      await withHostDeliveryChat(service, current.repository, args[0], () =>
+        service.restoreWithdrawnInput(...args),
+      );
+    },
     admitScope: admitFoundScope,
     admit: admitLiveScope,
   });
   const turnCancelModule = createDaemonChatTurnCancelModule({
+    retries,
+    resumes,
+    noteStopPressed,
     getRepository: () => (stopped ? undefined : host?.repository),
     getSearch: () => (stopped ? undefined : host?.search),
     getTurns: () => (stopped ? undefined : host?.turns),
@@ -1078,6 +2739,18 @@ export function composeDaemonChatHost(
     onError,
     admitScope: admitFoundScope,
     admit: admitLiveScope,
+    launchedScopes: (chatId, turnId) =>
+      stopped
+        ? []
+        : [
+            ...(ownership?.runningScopes(chatId, turnId) ?? []),
+            ...(turnAttempts?.launchingScopes(chatId, turnId) ?? []),
+          ],
+    waitsForPlace: (message) =>
+      ownership?.turnPlaces?.isWaiting(message) === true,
+    isHeldForRestart: (chat) =>
+      launchGuard.isHeldForRestart(underOwnWorktreeId(chat)),
+    wakeQueue: (chat, drain) => wakeQueue(chat, drain),
     ...(turnAttempts && { turnAttempts }),
   });
   const health = (): RuntimeHealthCheck => {
@@ -1114,34 +2787,215 @@ export function composeDaemonChatHost(
       details: {
         served: [...DAEMON_CHAT_HOST_SERVED],
         failures,
-        // Every frame is answered `not_ingested` until turn-frame ingestion composes.
         frames: { ...host.frames.counts() },
-        // D5a: closed-bucket counts of this process's launch attempts.
         ...(turnAttempts && { turnAttempts: turnAttempts.counts() }),
         ...(quit && { quitRecord: quit.record }),
       },
     };
   };
+  const sentStateOf: VoiceSendPorts['messageState'] = async (
+    caller,
+    messageId,
+  ) => {
+    const { projectId, worktreeId, chatId } = caller;
+    const repository = liveRepository();
+    const service = host?.queue.service;
+    if (!repository || !service || !turnAttempts) return 'unknown';
+    const state = await sentMessageState(
+      repository,
+      { projectId, worktreeId },
+      chatId,
+      messageId,
+      (attemptRef) => turnAttempts.launching(attemptRef),
+    );
+    if (state === 'taken') return 'goes_on';
+    if (typeof state === 'string') return state;
+    const target = underOwnWorktreeId(caller);
+    await loadChatQueue(service, repository, target);
+    return service.heldRemoteRowIds(target).has(state.waitsAs)
+      ? 'held'
+      : 'goes_on';
+  };
+  const sendScheduled = createScheduledChatSend({
+    messaging: messagingModule,
+    launch: turnLaunchModule,
+    repository: liveRepository,
+    messageState: sentStateOf,
+    withdraw: async ({ projectId, worktreeId, chatId }, messageId, receipt) =>
+      turnAttempts?.retireRetry(
+        { scope: { projectId, worktreeId }, chatId, messageId },
+        receipt,
+      ),
+    ...(seams.fileRoots && { fileRoots: seams.fileRoots }),
+    ...(seams.voiceApprovalRevision && {
+      approvalRevision: seams.voiceApprovalRevision,
+    }),
+  });
+  const scheduledCancel = createScheduledCancel({
+    dataRoot: options.canonicalDataRoot,
+    getRepository: liveRepository,
+    admit: admitFoundScope,
+    end: async (scope, record, rowId, reason) =>
+      (await turnAttempts?.endWaitingRow?.(
+        scope,
+        record,
+        rowId,
+        reason,
+        true,
+      )) === true,
+    leaveQueue: (target, rowId) => {
+      if (!stopped)
+        host?.queue.service.forgetStoppedRow(underOwnWorktreeId(target), rowId);
+    },
+    ...(seams.scheduledRunCanceled && {
+      isCanceled: seams.scheduledRunCanceled,
+    }),
+    onError,
+  });
   return {
+    isScopeClosing: (scope) => getFences()?.isFenced(scope) === true,
+    activeChatScopes: () => [
+      ...launchGuard.startingScopes(),
+      ...(ownership?.running?.() ?? []).map(({ scope }) => scope),
+      ...Array.from(handedOff.values(), ({ key }) => key.scope),
+    ],
     modules: [
       createBotChatReadsModule(
         options.canonicalDataRoot,
         options.ownership,
         () => !stopped && host !== undefined,
       ),
-      readsModule,
-      contentReadsModule,
+      serveWorkflowScopes(readsModule, 'read'),
+      serveWorkflowScopes(contentReadsModule, 'read'),
+      serveWorkflowScopes(hostedTurnSettingsModule, 'read'),
+      serveWorkflowScopes(storedAttachmentsModule, 'read'),
+      planReviewListModule,
       searchModule,
-      lifecycleModule,
+      serveWorkflowScopes(lifecycleModule, 'managed'),
       scopeModule,
-      turnCancelModule,
+      createDaemonChatSelectionRewriteModule({
+        dataRoot: options.canonicalDataRoot,
+        getRepository: liveRepository,
+        requireWriter: () => requireDaemonChatWriter(options.ownership),
+        admit: admitFoundScope,
+        onError,
+      }),
+      serveWorkflowScopes(turnCancelModule, 'managed'),
       liveTurnModule,
-      sessionModule,
+      serveWorkflowRetries(sessionModule),
       botDecisionModule,
+      createMcpRefRewriteModule({
+        dataRoot: options.canonicalDataRoot,
+        ownership: options.ownership,
+        getRepository: () => (stopped ? undefined : host?.repository),
+        admit: admitLiveScope,
+      }),
+      admitScope(
+        createOrgMemoryModule({
+          mainHosted: turnAttempts?.mainHosted,
+          readCustody: seams.readOrgMemoryCustody,
+          requireWriter: () => requireDaemonChatWriter(options.ownership),
+          getRepository: liveRepository,
+          now: seams.repositoryOptions?.now,
+        }),
+      ),
+      admitScope(
+        createOwedHistoryModule({
+          mainHosted: turnAttempts?.mainHosted,
+          requireWriter: () => requireDaemonChatWriter(options.ownership),
+          getRepository: liveRepository,
+        }),
+      ),
+      serveWorkflowScopes(
+        createDaemonChatProviderIngestModule({
+          mainHosted: turnAttempts?.mainHosted,
+          dataRoot: options.canonicalDataRoot,
+          ownership: options.ownership,
+          admit: admitScope,
+        }),
+        'managed',
+      ),
+      serveWorkflowScopes(ingestModule, 'managed'),
+      createDaemonChatTurnOriginModule({
+        dataRoot: options.canonicalDataRoot,
+        ownership: options.ownership,
+        getRepository: () => (stopped ? undefined : host?.repository),
+        admit: admitScope,
+      }),
+      createDaemonChatSessionRuleModule({
+        dataRoot: options.canonicalDataRoot,
+        ownership: options.ownership,
+        getRepository: () => (stopped ? undefined : host?.repository),
+        admit: admitScope,
+      }),
+      createDaemonChatApprovalReceiptModule({
+        dataRoot: options.canonicalDataRoot,
+        ownership: options.ownership,
+        getRepository: () => (stopped ? undefined : host?.repository),
+        admit: admitScope,
+      }),
+      admitScope(createInputDeliveryModule(inputDeliveryOptions)),
+      terminalTranscriptModule,
+      remoteAnswerModule,
+      claudeTerminalLaunchModule,
       eventsModule,
-      queueModule,
-      messagingModule,
-      turnLaunchModule,
+      serveWorkflowScopes(queueModule, 'managed'),
+      serveWorkflowScopes(messagingModule, 'managed'),
+      serveWorkflowScopes(turnLaunchModule, 'managed'),
+      createDaemonCliChatModule({
+        dataRoot: options.canonicalDataRoot,
+        getRepository: liveRepository,
+        requireWriter: () => requireDaemonChatWriter(options.ownership),
+        ...(turnAttempts && {
+          launching: (attemptRef) => turnAttempts.launching(attemptRef),
+        }),
+        appConnected: () => seams.desktopOwner?.subscribed() === true,
+        ...(retries && {
+          newestTry: (chat, messageId) => retries.newestTry(chat, messageId),
+          startsRetry: (chat, messageId) => retries.dispatches(chat, messageId),
+          stopRetry: (chat, messageId, context) =>
+            retries.stopDispatched(chat, messageId, context),
+        }),
+        ...(seams.cliChatOwnership && {
+          workOwnership: seams.cliChatOwnership,
+        }),
+        ...(seams.cliChatAnswers && {
+          answersWithoutApp: seams.cliChatAnswers,
+        }),
+        ...(seams.fileRoots && { fileRoots: seams.fileRoots }),
+        ...(seams.voiceApprovalRevision && {
+          approvalRevision: seams.voiceApprovalRevision,
+        }),
+        lifecycle: lifecycleModule,
+        messaging: messagingModule,
+        launch: turnLaunchModule,
+        cancel: turnCancelModule,
+      }),
+      createDaemonVoiceModule({
+        onError,
+        services: seams.voice,
+        dataRoot: options.canonicalDataRoot,
+        getRepository: liveRepository,
+        requireWriter: () => requireDaemonChatWriter(options.ownership),
+        admit: admitFoundScope,
+        messaging: messagingModule,
+        launch: turnLaunchModule,
+        admitParkedPhone: async (caller, rowId, messageId, check) => {
+          const target = underOwnWorktreeId(caller);
+          const repository = liveRepository();
+          const service = host?.queue.service;
+          if (!repository || !service) return;
+          await withHostDeliveryChat(service, repository, target, () => {
+            if (!stopped)
+              service.bindRemotePairing(target, rowId, messageId, check);
+          });
+        },
+        messageState: sentStateOf,
+        ...(seams.fileRoots && { fileRoots: seams.fileRoots }),
+        ...(seams.voiceApprovalRevision && {
+          approvalRevision: seams.voiceApprovalRevision,
+        }),
+      }),
     ],
     runs: () =>
       host && {
@@ -1150,6 +3004,58 @@ export function composeDaemonChatHost(
         frames: host.frames,
       },
     repository: () => (stopped ? undefined : host?.repository),
+    scheduledSend: () =>
+      host && !stopped && daemonWritesChats(options.ownership)
+        ? Object.assign(
+            (
+              request: ScheduledChatSendRequest,
+            ): ReturnType<ScheduledChatSend> =>
+              admitFoundScope(request.target, () => sendScheduled(request)),
+            {
+              isInChat: sendScheduled.isInChat,
+              endWaiting: scheduledCancel.endWaiting,
+            },
+          )
+        : undefined,
+    replySource: () => {
+      const current = host;
+      if (!current || !daemonWritesChats(options.ownership)) return undefined;
+      const { repository, events, queue } = current;
+      const read = async <T>(
+        scope: ChatScopeKey,
+        fn: () => Promise<T>,
+      ): Promise<T> => {
+        try {
+          return await admitFoundScope(scope, async () => {
+            if (stopped)
+              throw new Error('The daemon chat host is not running.');
+            await assertDerivedChatStorageConfined(options.canonicalDataRoot, {
+              workspaceId: scope.projectId,
+              worktreeId: scope.worktreeId,
+            });
+            return fn();
+          });
+        } catch (error) {
+          if (!stopped) throw error;
+          return new Promise<never>(() => undefined);
+        }
+      };
+      return {
+        subscribe: (listener) => events.subscribe(listener),
+        holdsUserMessage: (target, id) =>
+          queue.service.holdsUserMessage(underOwnWorktreeId(target), id),
+        repository: {
+          getState: (scope, ...args) =>
+            read(scope, () => repository.getState(scope, ...args)),
+          getTurnLaunchAttempts: (scope, ...args) =>
+            read(scope, () => repository.getTurnLaunchAttempts(scope, ...args)),
+          hasMessage: (scope, ...args) =>
+            read(scope, () => repository.hasMessage(scope, ...args)),
+          page: (scope, ...args) =>
+            read(scope, () => repository.page(scope, ...args)),
+        },
+      };
+    },
     expireAppAdvisorArchives: async (worktreeId, beforeMs, checkActive) => {
       if (stopped || !host) throw new Error('The chat host is not running.');
       await expireAdvisorScope(
@@ -1162,7 +3068,25 @@ export function composeDaemonChatHost(
         checkActive,
       );
     },
+    ownerReady: () => {
+      if (stopped) return;
+      host?.queue.service.wakeLaunchWaits('policy_unavailable');
+      host?.queue.service.wakeLaunchWaits('sign_in_check');
+      host?.queue.service.wakeLaunchWaits('pairing_unavailable');
+      host?.queue.service.wakeLaunchWaits('desktop_app');
+      host?.queue.service.wakeLaunchWaits('terminal_view');
+      host?.queue.service.wakeLaunchWaits('terminal_turn');
+    },
     queue: () => (stopped ? undefined : host?.queue.service),
+    dispatchingUserMessageId: (target) =>
+      stopped
+        ? undefined
+        : host?.queue.service.dispatchingUserMessageId(
+            underOwnWorktreeId(target),
+          ),
+    ...(ownership?.state && {
+      turnState: (scope) => ownership.state?.(underOwnWorktreeId(scope)),
+    }),
     search: () => (stopped ? undefined : host?.search),
     delegationRoots,
     delegationTranscriptPort: (scope) =>
@@ -1170,23 +3094,96 @@ export function composeDaemonChatHost(
         { getRepository: liveRepository, ownership: options.ownership },
         scope,
       ),
+    endLostTerminalTurn: endReportedTerminalTurn,
+    ...(isDaemonChatWriter(options.ownership) && { claudeTerminalInterrupts }),
+    discardQueuedMessages: async (projectId, assertWanted) => {
+      if (!isDaemonChatWriter(options.ownership)) return;
+      if (stopped || !host)
+        throw new CanopyOperationError({
+          kind: 'unavailable',
+          message: 'The daemon chat host is not running.',
+          retry: { kind: 'same_request' },
+        });
+      const { fences, repository } = host;
+      const unread: string[] = [];
+      for (const worktreeId of [
+        BOT_PRIMARY_SCOPE_ID,
+        ...(await readBotWorkEntryIds(options.canonicalDataRoot, projectId)),
+      ]) {
+        const failed = await turnAttempts
+          ?.returnInterrupted?.({ projectId, worktreeId })
+          .then(
+            () => undefined,
+            (error: unknown) => {
+              if (error instanceof QueueRecoveryError)
+                return [...error.failures.keys()];
+              throw error;
+            },
+          );
+        if (failed) unread.push(...failed);
+        await discardScopeQueue(
+          options.canonicalDataRoot,
+          options.ownership,
+          fences,
+          repository,
+          { projectId, worktreeId },
+          assertWanted,
+        ).catch((error: unknown) => {
+          if (!failed) throw error;
+          onError(error, 'chat-host:bot-queue-discard');
+        });
+      }
+      if (unread.length > 0)
+        throw new CanopyOperationError({
+          kind: 'unavailable',
+          message:
+            'The queued messages of a chat could not be cleared: its last turn is not settled yet. Try again.',
+          details: { reason: 'queue_unread', chatIds: unread },
+          retry: { kind: 'same_request' },
+        });
+    },
     clientLeaseEnded: (leaseId) => {
+      turnAttempts?.mainHosted?.leaseEnded(leaseId);
+      answerOwners.leaseEnded(leaseId);
       getFences()?.leaseEnded(leaseId);
+      void inputDeliveryLeaseEnded(inputDeliveryOptions, leaseId).catch(
+        (error: unknown) =>
+          seams.onError?.(error, 'chat-host:terminal-plan-lease'),
+      );
+    },
+    admitScopeWrite: (scope, run) => admitHostWrite(scope, run),
+    runWithScopeRollback: (scope, operation) => {
+      if (stopped || !host)
+        throw new CanopyOperationError({
+          kind: 'unavailable',
+          message: 'The daemon chat host is not running.',
+          retry: { kind: 'same_request' },
+        });
+      const current = host;
+      return current.fences.runExclusiveRollback(
+        current.repository,
+        scope,
+        (pinned) => operation(current.repository, pinned),
+      );
     },
     service: {
       name: DAEMON_AGENT_HOST_SERVICE,
       plane: 'core',
       dependsOn: [DAEMON_OPERATION_LEDGER_SERVICE],
-      // Optional: a host that cannot compose degrades the daemon instead of
-      // refusing its startup, as an unavailable host does.
       required: false,
-      start: async (): Promise<void> => {
-        if (stopped || host || refused) return;
+      start: async (signal): Promise<void> => {
+        if (stopped || host || (refused && refused !== 'peer_chat_writer'))
+          return;
         if (starting) {
           await starting;
           return;
         }
         const runStart = async (): Promise<void> => {
+          const hasLedger = await hasDaemonOperationLedger(
+            options.canonicalDataRoot,
+          );
+          const reconciles = seams.reconciliation === 'on_start' && hasLedger;
+          if (stopped || signal.aborted) return;
           const authority = seams.checkWriterAuthority
             ? await seams.checkWriterAuthority()
             : await checkDaemonChatWriterAuthority({
@@ -1199,7 +3196,7 @@ export function composeDaemonChatHost(
                       reason: 'no_process_inspector',
                     })),
               });
-          if (stopped) return;
+          if (stopped || signal.aborted) return;
           if (authority.kind === 'refused') {
             refused = authority.reason;
             return;
@@ -1226,37 +3223,137 @@ export function composeDaemonChatHost(
               seams,
               onError,
               releasePorts,
+              cancelAdmissions,
               ownership,
               queueExecution,
               queueSteer,
               (target, deliveryId) =>
                 delegationRoots.isDeliveryActive(target, deliveryId),
+              retries,
+              () => stopped,
+              turnAttempts,
+              (rowId) => liveRemoteRows.has(rowId),
+              turnAttempts?.mainHosted && {
+                turns: turnAttempts.mainHosted,
+                rowChanged: (target, attemptRef): void => {
+                  mainOffers.forget(attemptRef);
+                  wakeParked(target);
+                },
+                rowParked: (rowId): void => {
+                  mainOffers.parked(rowId);
+                  refusedWaits.parked(rowId);
+                },
+                refusedRows: refusedWaits,
+                ...(inputHistory && { inputHistory }),
+              },
+              memoryHold,
             );
           } catch (error) {
             releasePorts();
             throw error;
           }
-          // Settle what a cut-off turn left running before anything is served.
-          if (seams.reconciliation === 'on_start')
-            await reconcileDaemonChatHostOnStart({
-              repository: composed.repository,
-              operations: options.operations,
-              ownership: options.ownership,
-              now: seams.repositoryOptions?.now ?? Date.now,
-              onError,
-            }).catch((error: unknown) => {
-              onError(error, 'chat host start reconciliation');
+          try {
+            if (reconciles)
+              await reconcileDaemonChatHostOnStart({
+                repository: composed.repository,
+                operations: options.operations,
+                ownership: options.ownership,
+                now: seams.repositoryOptions?.now ?? Date.now,
+                settle: composed.settleOptions,
+                onError,
+              }).catch((error: unknown) => {
+                onError(error, 'chat host start reconciliation');
+              });
+            await scopeModule.replayDeletionRecords(composed.fences);
+          } catch (error) {
+            await closeComposed(composed).catch((closeError: unknown) => {
+              onError(closeError, 'chat-host:close-failed-start');
             });
+            throw error;
+          }
+          if (stopped || signal.aborted) {
+            stopping = closeComposed(composed, closeRoots);
+            await stopping;
+            return;
+          }
           host = composed;
+          refused = undefined;
           if (questionWaitsAdapter)
             unobserveWaits = composed.turns.observeWaits(
               questionWaitsAdapter.observer,
             );
-          // L2-1': with live execution composed, queued rows drain now.
+          if (unbindToolSignIns && seams.toolSignIns) {
+            const { toolSignIns } = seams;
+            unfollowToolSignInOwner = seams.desktopOwner?.onSubscribed(
+              () => void toolSignIns.signedIn(),
+            );
+            if (hasLedger) void toolSignIns.recover();
+          }
           if (queueExecution) composed.queue.service.releaseStartupDrainHold();
-          // A stop that ran during the reconciliation found no host to tear
-          // down; tear this one down now, as that stop would have.
-          if (stopped) await stopComposed();
+          if (seams.searchSync === 'on_start' && !stopped)
+            void composed.search.startInitialSync();
+          if (queueExecution && seams.desktopOwner && !stopped)
+            waitingChats = createWaitingChatStarter({
+              dataRoot: options.canonicalDataRoot,
+              owner: seams.desktopOwner,
+              ...seams.waitingStartTiming,
+              getRepository: liveRepository,
+              ...(seams.botArchiveState && {
+                botArchiveState: seams.botArchiveState,
+              }),
+              rootOf: (scope, repoId) =>
+                seams.fileRoots?.voiceRoot?.(scope, repoId) ??
+                Promise.resolve(null),
+              runsPairedRow: (target, rowId) =>
+                liveRemoteRows.has(rowId) &&
+                !composed.queue.service.heldRemoteRowIds(target).has(rowId),
+              dispatchingHere: (target) =>
+                composed.queue.service.dispatchingUserMessageId(
+                  underOwnWorktreeId(target),
+                ),
+              admit: admitFoundScope,
+              offersServed: () =>
+                turnAttempts?.mainHosted?.offersServed === true,
+              giveToMain: (request, rowId) =>
+                turnAttempts?.giveToMain?.(request, rowId) ??
+                Promise.resolve(undefined),
+              returnTaken: async (scope) => {
+                await turnAttempts?.returnInterrupted?.(scope);
+              },
+              endCanceled: scheduledCancel.endCanceled,
+              ...(seams.repositoryOptions?.now && {
+                now: seams.repositoryOptions.now,
+              }),
+              wake: wakeLoaded,
+              offer: (target) => {
+                mainOffers.note(target);
+                return wakeLoaded(target);
+              },
+              onError,
+            });
+          const ownerForStandIn = turnAttempts?.ownerForStandIn;
+          if (
+            queueExecution &&
+            seams.desktopOwner?.standsIn &&
+            ownerForStandIn &&
+            !stopped
+          )
+            scheduledRestart = createScheduledRestart({
+              dataRoot: options.canonicalDataRoot,
+              startedAt: (seams.repositoryOptions?.now ?? Date.now)(),
+              now: seams.repositoryOptions?.now ?? Date.now,
+              owner: seams.desktopOwner,
+              getRepository: liveRepository,
+              admit: admitFoundScope,
+              recover: async (scope, chatId) => {
+                await turnAttempts?.returnInterrupted?.(scope, chatId);
+              },
+              ownerNow: ownerForStandIn,
+              standing,
+              end: endScheduledRow,
+              wake: (chat) => wakeWith(chat, loadQueue),
+              onError,
+            });
         };
         starting = runStart();
         try {
@@ -1267,29 +3364,103 @@ export function composeDaemonChatHost(
       },
       health,
       stop: {
-        // Cancel-work: the ledger is still open (it closes in phase 7).
         3: async (): Promise<void> => {
-          // Before any broker cleanup: no root admits a steer or row after.
+          waitingChats?.dispose();
+          scheduledRestart?.dispose();
+          scheduledCancel.dispose();
+          refusedWaits.dispose();
           rootsClosing ??= closeRoots();
+          cancelAdmissions(() => true);
           if (!host || quit) return;
+          host.queue.service.holdDrainsForStartup();
+          await turnAttempts?.mainHosted?.shutdown();
           const { workers } = host;
-          quit = await quitAgentHost({
-            runs: host.turns,
-            operations: options.operations,
-            recorder: interruptions,
-            abandon: (ref) => workers.abandon(ref),
-            requestedBy: QUIT_REQUESTED_BY,
-            onError,
-          });
-          // A wait whose run settles after the repository stops keeps no row.
+          const running = (ownership?.running?.() ?? []).map(
+            ({ scope, userMessageId }) => ({
+              scope,
+              userMessageId:
+                userMessageId ??
+                ownership?.state?.(scope)?.current?.userMessageId,
+            }),
+          );
+          const started = [...(turnAttempts?.startedHere?.() ?? [])];
+          host.queue.service.holdDrainsForStartup();
+          ownership?.dispose();
+          const [live, confirmed] = await Promise.all([
+            host.turns.closeAdmission(),
+            turnAttempts && ownership?.drainQueued(turnAttempts, onError),
+          ]);
+          const attached = [
+            ...running.flatMap(({ scope, userMessageId }) =>
+              userMessageId === undefined
+                ? []
+                : [{ scope, chatId: scope.chatId, messageId: userMessageId }],
+            ),
+            ...started.flatMap(([ref, attempt]) =>
+              attempt.wake || confirmed?.has(ref) ? [] : [attempt],
+            ),
+          ].map(({ scope, chatId, messageId }) => ({
+            scope: {
+              workspaceId: scope.projectId,
+              worktreeId: scope.worktreeId,
+              chatId,
+            },
+            interruptedUserMessageId: messageId,
+          }));
+          quit = await runWorkflowScopeHostWork(
+            attached.map(({ scope: { workspaceId, worktreeId } }) => ({
+              projectId: workspaceId,
+              worktreeId,
+            })),
+            () =>
+              quitAgentHost({
+                runs: { closeAdmission: () => Promise.resolve(live) },
+                attached,
+                operations: options.operations,
+                recorder: interruptions,
+                abandon: (ref) => workers.abandon(ref),
+                requestedBy: QUIT_REQUESTED_BY,
+                onError,
+              }),
+          );
           await questionWaitsAdapter?.close();
         },
-        5: async (): Promise<void> => {
-          // No live owner survives a stop: phase 3 froze every root, and
-          // stopComposed retries a failed withdrawal once fences end.
+        5: async (signal): Promise<void> => {
           await rootsClosing;
-          stopped = true;
+          turnAttempts?.mainHosted?.stopRetries();
+          waitingChats?.dispose();
+          scheduledRestart?.dispose();
+          scheduledCancel.dispose();
+          refusedWaits.dispose();
           ownership?.dispose();
+          if (turnAttempts) await ownership?.drainQueued(turnAttempts, onError);
+          offWaitingRows?.();
+          inputHistory?.dispose();
+          mainOffers.dispose();
+          unfollowToolSignInOwner?.();
+          unbindToolSignIns?.();
+          if (seams.toolSignIns) {
+            const limit = stopWaitLimit(REPLY_TEXT_STOP_WAIT_MS, signal);
+            await Promise.race([seams.toolSignIns.idle(), limit.over]);
+            limit.clear();
+          }
+          unsubscribeRetrySignals?.();
+          retries?.dispose();
+          if (host && turnAttempts?.framesSaved) {
+            const limit = stopWaitLimit(REPLY_TEXT_STOP_WAIT_MS, signal);
+            try {
+              if (!(await turnAttempts.framesSaved(limit.over)))
+                throw new Error('The stop left reply text unsaved.');
+            } catch (error) {
+              onError(error, 'chat-host:reply-text-not-saved');
+            }
+            limit.clear();
+          }
+          stopped = true;
+          stopSignal = signal;
+          served?.release();
+          cancelAdmissions(() => true);
+          launchGuard.dispose();
           return stopComposed();
         },
       },
@@ -1297,37 +3468,44 @@ export function composeDaemonChatHost(
   };
   function stopComposed(): Promise<void> {
     if (stopping) return stopping;
-    const current = host;
-    if (!current) return Promise.resolve();
-    stopping = (async (): Promise<void> => {
-      unobserveWaits?.();
-      unobserveWaits = undefined;
-      current.events.close();
+    if (!host) return Promise.resolve();
+    stopping = closeComposed(host, closeRoots);
+    return stopping;
+  }
+  async function closeComposed(
+    current: ComposedChatHost,
+    endRoots?: () => Promise<void>,
+  ): Promise<void> {
+    unobserveWaits?.();
+    unobserveWaits = undefined;
+    current.events.close();
+    try {
+      current.unsubscribeChildSearch();
+      const searchSyncStopped = current.search.stopInitialSync();
+      await current.fences.dispose();
+      await endRoots?.();
+      current.queue.dispose();
+      await searchSyncStopped;
+    } catch (error) {
+      onError(error, 'chat-host:drain-repository');
+    } finally {
       try {
-        current.unsubscribeChildSearch();
-        // End every fence first: a storage fence holds the repository.
-        await current.fences.dispose();
-        // CAN-9908 L2-B3a: a root withdrawal a fence refused is retried now.
-        await closeRoots();
-        current.queue.dispose();
-        await current.repository.drainAll();
+        await current.search.close();
+      } catch (error) {
+        onError(error, 'chat-host:close-search');
+      }
+      try {
+        await current.repository.drainAll(stopSignal);
       } catch (error) {
         onError(error, 'chat-host:drain-repository');
-      } finally {
-        try {
-          await current.search.close();
-        } catch (error) {
-          onError(error, 'chat-host:close-search');
-        }
-        try {
-          await current.localWorker.close();
-        } finally {
-          composedOn.delete(options.operations);
-          current.releasePorts();
-        }
       }
-    })();
-    return stopping;
+      try {
+        await current.localWorker.close();
+      } finally {
+        composedOn.delete(options.operations);
+        current.releasePorts();
+      }
+    }
   }
 }
 
@@ -1335,8 +3513,24 @@ export type CreateDaemonChatHostFactory = (
   seams?: DaemonChatHostSeams,
 ) => CreateDaemonAgentHost;
 
-/** The daemon's agent host factory over the chat host. */
+function writeChatHostError(error: unknown, context: string): void {
+  process.stderr.write(
+    `${context} (${error instanceof Error ? error.name : 'error'})\n`,
+  );
+}
+
 export const createDaemonChatHostFactory: CreateDaemonChatHostFactory =
   (seams = DAEMON_CHAT_HOST_SEAMS) =>
   (options) =>
-    composeDaemonChatHost(options, seams);
+    composeDaemonChatHost(options, {
+      interruptedChats: createDaemonInterruptedChats(
+        daemonUsageLimitedChats.store(options.canonicalDataRoot),
+      ),
+      onError: writeChatHostError,
+      searchSync: 'on_start',
+      terminalPlans: daemonTerminalPlanRules(
+        options.canonicalDataRoot,
+        seams.planApprovals,
+      ),
+      ...seams,
+    });

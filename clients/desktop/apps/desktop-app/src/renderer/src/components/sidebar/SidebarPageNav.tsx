@@ -16,16 +16,9 @@ interface SidebarPageNavProps {
   readonly width?: number;
   readonly onResize?: (widthPx: number) => void;
   readonly backButtonRef?: Ref<HTMLButtonElement>;
-  /** Stays under Back while the list scrolls, such as a search field. */
   readonly pinned?: ReactNode;
 }
 
-/**
- * Desktop adapter for the shared page navigation used by secondary app pages
- * such as Settings. It supplies the app sidebar material, window drag strip,
- * default width, and resize edge; the shell itself lives in
- * `@canopy/ui-app/sidebar`.
- */
 export function SidebarPageNav({
   ariaLabel,
   sidebarTestId,

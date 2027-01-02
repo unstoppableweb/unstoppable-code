@@ -3,40 +3,32 @@ import type {
   ShareTarget,
 } from '@canopy/ui-shared/components';
 
-/**
- * Share panel v2 (CAN-8226): a resource's access is one state, not a form.
- * It is never shared, shared with one team, shared with one organization, or
- * open to anyone with the link. A public resource may still have a team or
- * organization owner underneath; the panel shows only the widest access.
- */
 export type ShareAccess =
   | { readonly kind: 'none' }
+  | { readonly kind: 'private' }
+  | { readonly kind: 'invited' }
   | { readonly kind: 'team'; readonly target: ShareTarget }
   | { readonly kind: 'organization'; readonly target: ShareTarget }
   | { readonly kind: 'public' };
 
-/** An access the person can pick: anything but never shared. */
 export type ShareAccessChoice = Exclude<ShareAccess, { readonly kind: 'none' }>;
 
-/** The audiences a resource offers in General access. */
 export type ShareAccessKind = ShareAccessChoice['kind'];
 
 export const NOT_SHARED: ShareAccess = { kind: 'none' };
 
-/** One General access row. */
 export interface ShareAccessOption {
   readonly access: ShareAccessChoice;
   readonly label: string;
-  /** Who can open it, and whether they sign in, in one line. */
   readonly description: string;
-  /** Why it can't be picked; the row stays visible, greyed out. */
   readonly unavailableReason?: string;
 }
 
-/** A stable key for an access, for comparison and test ids. */
 export function shareAccessKey(access: ShareAccess): string {
   switch (access.kind) {
     case 'none':
+    case 'private':
+    case 'invited':
     case 'public':
       return access.kind;
     case 'team':
@@ -51,24 +43,34 @@ export function sameShareAccess(a: ShareAccess, b: ShareAccess): boolean {
 
 const ACCESS_RANK: Record<ShareAccess['kind'], number> = {
   none: 0,
-  team: 1,
-  organization: 2,
-  public: 3,
+  private: 1,
+  invited: 2,
+  team: 3,
+  organization: 4,
+  public: 5,
 };
 
-/**
- * Whether moving from `from` to `to` lets more people open the link: the
- * panel copies the link for the person when it does.
- */
 export function widensShareAccess(from: ShareAccess, to: ShareAccess): boolean {
   return ACCESS_RANK[to.kind] > ACCESS_RANK[from.kind];
 }
 
-/** The Share button's glyph and tooltip for an access. */
-export function shareAccessButtonState(access: ShareAccess): ShareActionState {
+export function shareAccessButtonState(
+  access: ShareAccess,
+  {
+    withPeople = false,
+  }: {
+    readonly withPeople?: boolean;
+  } = {},
+): ShareActionState {
   switch (access.kind) {
     case 'none':
       return { icon: 'lock', label: SHARE_PANEL_COPY.notShared };
+    case 'private':
+      return withPeople
+        ? { icon: 'people', label: SHARE_PANEL_COPY.sharedWithYouAndPeople }
+        : { icon: 'lock', label: SHARE_PANEL_COPY.sharedWithJustYou };
+    case 'invited':
+      return { icon: 'lock', label: SHARE_PANEL_COPY.invitedStatus };
     case 'team':
       return {
         icon: 'people',
@@ -84,25 +86,46 @@ export function shareAccessButtonState(access: ShareAccess): ShareActionState {
   }
 }
 
-/** The footer's status line once a link exists. */
-export function shareAccessStatusLine(access: ShareAccess): string {
+export function shareAccessStatusLine(
+  access: ShareAccess,
+  {
+    withPeople = false,
+    linkless = false,
+  }: {
+    readonly withPeople?: boolean;
+    readonly linkless?: boolean;
+  } = {},
+): string {
   switch (access.kind) {
     case 'none':
       return SHARE_PANEL_COPY.notSharedHint;
+    case 'private':
+      return withPeople
+        ? SHARE_PANEL_COPY.privateWithPeopleStatus
+        : SHARE_PANEL_COPY.privateStatus;
+    case 'invited':
+      return SHARE_PANEL_COPY.invitedStatus;
     case 'team':
-      return SHARE_PANEL_COPY.teamStatus(access.target.name);
+      return linkless
+        ? SHARE_PANEL_COPY.teamJoinStatus(access.target.name)
+        : SHARE_PANEL_COPY.teamStatus(access.target.name);
     case 'organization':
-      return SHARE_PANEL_COPY.organizationStatus(access.target.name);
+      return linkless
+        ? SHARE_PANEL_COPY.organizationJoinStatus(access.target.name)
+        : SHARE_PANEL_COPY.organizationStatus(access.target.name);
     case 'public':
       return SHARE_PANEL_COPY.publicStatus;
   }
 }
 
-/** The General access label for an access. */
 export function shareAccessLabel(access: ShareAccess): string {
   switch (access.kind) {
     case 'none':
       return SHARE_PANEL_COPY.notShared;
+    case 'private':
+      return SHARE_PANEL_COPY.justMe;
+    case 'invited':
+      return SHARE_PANEL_COPY.invitedOnly;
     case 'team':
       return access.target.name;
     case 'organization':
@@ -112,11 +135,14 @@ export function shareAccessLabel(access: ShareAccess): string {
   }
 }
 
-/** The one-line description under an access. */
 export function shareAccessDescription(access: ShareAccess): string {
   switch (access.kind) {
     case 'none':
       return SHARE_PANEL_COPY.notSharedHint;
+    case 'private':
+      return SHARE_PANEL_COPY.privateDescription;
+    case 'invited':
+      return SHARE_PANEL_COPY.invitedDescription;
     case 'team':
       return SHARE_PANEL_COPY.teamDescription(access.target.name);
     case 'organization':
@@ -126,10 +152,8 @@ export function shareAccessDescription(access: ShareAccess): string {
   }
 }
 
-/** Why each audience can't be picked right now, when it can't. */
 export type ShareAccessUnavailable = Partial<Record<ShareAccessKind, string>>;
 
-/** A resource's own one-line description for an access, over the default. */
 export type ShareAccessDescriber = (access: ShareAccessChoice) => string;
 
 function option(
@@ -154,21 +178,12 @@ function withCurrent(
   return [current, ...targets];
 }
 
-/**
- * The General access rows, in order: each team, each organization, then
- * anyone with the link. An audience the person can't use keeps one row,
- * greyed out with its reason, so they can see what exists and why it's
- * out of reach. The current access is always listed, even when the list no
- * longer holds its team or organization. `useShareAccessOptions` leaves team
- * and organization out of `offered` for someone without an organization.
- */
 export function buildShareAccessOptions(input: {
   readonly offered: readonly ShareAccessKind[];
   readonly teams: readonly ShareTarget[];
   readonly organizations: readonly ShareTarget[];
   readonly current: ShareAccess;
   readonly unavailable?: ShareAccessUnavailable;
-  /** Where each audience finds the resource, over who can open it. */
   readonly describe?: ShareAccessDescriber;
 }): readonly ShareAccessOption[] {
   const {
@@ -178,6 +193,10 @@ export function buildShareAccessOptions(input: {
     describe = shareAccessDescription,
   } = input;
   const rows: ShareAccessOption[] = [];
+  if (offered.includes('private'))
+    rows.push(option({ kind: 'private' }, unavailable.private, describe));
+  if (offered.includes('invited'))
+    rows.push(option({ kind: 'invited' }, unavailable.invited, describe));
   if (offered.includes('team')) {
     const teams = withCurrent(
       input.teams,
@@ -226,11 +245,6 @@ function plural(count: number, one: string, many: string): string {
   return `${String(count)} ${count === 1 ? one : many}`;
 }
 
-/**
- * The panel's copy. Sentence case, no terminal punctuation on labels, and
- * straight apostrophes (docs/ux-writing/mechanics.md). Resource-specific
- * sentences take the resource noun.
- */
 export const SHARE_PANEL_COPY = {
   shareLabel: 'Share',
   notShared: 'Not shared',
@@ -246,6 +260,21 @@ export const SHARE_PANEL_COPY = {
   organizationRole: 'Organization',
   anyoneAt: (organization: string): string => `Anyone at ${organization}`,
   anyoneWithLink: 'Anyone with the link',
+  justMe: 'Just me',
+  sharedWithJustYou: 'Only you can open it',
+  privateDescription: 'Only you can open it, after logging in',
+  privateStatus: 'Only you can open this link',
+  privateWithPeopleDescription:
+    'You and the people you added can open it, after logging in',
+  privateWithPeopleStatus: 'You and the people you added can open this link',
+  sharedWithYouAndPeople: 'You and the people you added can open it',
+  peopleLoadFailed: "Couldn't load the people you added.",
+  invitedOnly: 'Only people you invite',
+  invitedDescription: 'Only the people you invite can join, after logging in',
+  invitedStatus: 'Only the people you invite can join',
+  teamJoinStatus: (team: string): string => `Members of ${team} can join`,
+  organizationJoinStatus: (organization: string): string =>
+    `Everyone at ${organization} can join`,
   sharedWith: (team: string): string => `Shared with ${team}`,
   sharedWithEveryoneAt: (organization: string): string =>
     `Shared with everyone at ${organization}`,
@@ -273,22 +302,17 @@ export const SHARE_PANEL_COPY = {
   organizationsUnavailable:
     "Organization sharing isn't available for this account.",
   copyLink: 'Copy link',
-  // The Copy link button's confirmation (CAN-8222); the screen reader hears
-  // the longer sentence, since the status line no longer changes.
   copied: 'Copied',
   linkCopiedAnnouncement: 'Link copied',
   open: 'Open',
   settings: 'Sharing settings',
   stopSharing: 'Stop sharing',
   stopSharingBusy: 'Stopping…',
-  /** Around the title, which the panel masks from session replay. */
   stopSharingTitle: { before: 'Stop sharing “', after: '”?' },
-  /** The narrow sheet's name: never the title, which may be personal. */
   sheetLabel: (noun: string): string => `Share ${noun}`,
   stopSharingBody: (noun: string): string =>
     `The link stops working and people lose access. Your ${noun} stays as it is.`,
   stopSharingToast: 'Sharing stopped',
-  // Staged access (CAN-10035): a pick waits for Share.
   stagedHint: 'Press Share to apply.',
   sharing: 'Sharing…',
   publicConfirmTitle: 'Share with anyone who has the link?',
@@ -303,18 +327,12 @@ export const SHARE_PANEL_COPY = {
     `Only people who manage this ${noun} can change who has access.`,
   changeFailed: "Couldn't change who has access. Try again.",
   loadFailed: "Couldn't load your teams and organizations.",
-  // Already shared: the share and its link stay; only changing it waits.
   loadFailedShared:
     "Couldn't load your teams and organizations, so who has access can't change right now.",
   tryAgain: 'Try again',
   close: 'Close',
 } as const;
 
-/**
- * The staged panel's one primary button (CAN-10035 rule S1): what a pending
- * access change, or its absence, offers. The only place its label and
- * enabled state are decided.
- */
 export type SharePanelPrimaryAction =
   | { readonly kind: 'share'; readonly enabled: boolean }
   | { readonly kind: 'stop'; readonly enabled: boolean }
@@ -327,13 +345,9 @@ export function sharePanelPrimaryAction({
   canStop,
   busy,
 }: {
-  /** The committed access. */
   readonly access: ShareAccess;
-  /** The pick waiting for Share, already validated for this review. */
   readonly staged: ShareAccessChoice | null;
-  /** Share may send now: not busy, the picker usable, nothing blocking. */
   readonly canApply: boolean;
-  /** The host can stop: it passes Stop sharing only with something to stop. */
   readonly canStop: boolean;
   readonly busy: boolean;
 }): SharePanelPrimaryAction {

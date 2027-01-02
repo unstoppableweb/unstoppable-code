@@ -1,32 +1,59 @@
 /**
- * Organization transcripts on desktop (docs/organization-transcripts.md).
- *
- * The seven organization.transcripts.* settings entries on the
- * account-organization-settings:read and account-organization-settings:write
- * channels reach core.organizationTranscripts.* on the web core as the
- * signed-in account, with the idempotency key passed as the keyed `_meta`,
- * and a web core refusal becomes the settings error the web route answers.
- *
- * The account-organization-settings:download-transcript channel
- * (IPC_CHANNELS.accountOrganizationSettingsDownloadTranscript, preload
- * api.accountOrganizationSettings.downloadTranscriptFile) accepts only the two
- * transcript download routes, never an origin, asks where to save before any
- * request (a cancelled dialog makes none, so records no access event),
- * fetches from the signed-in account's own origin with its own key, and
- * removes its temporary file when the stream comes up short. It is blocked
- * for Remote Control.
+ * @jest-environment-options {"releaseFinishedTests": true}
  */
-import { mkdtemp, readdir, readFile, rm } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
+import {
+  mkdir,
+  mkdtemp,
+  readdir,
+  readFile,
+  rm,
+  stat,
+  writeFile,
+} from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { CanopyClientError } from '@canopy/core-client';
+import { createDaemonPreferences } from '@canopy/core-runtime/node/preferences/daemon-document';
+import { installPreferencesNormalizationEnvironment } from '@canopy/core-runtime/node/preferences/domain';
+import { DOMAIN_PREFERENCES_RECORD_CODEC } from '@canopy/core-runtime/node/preferences/domain/record-codec';
+import { STORAGE_OWNERSHIP } from '@canopy/core-runtime/storage';
+import type { TelemetryTurnPayload } from '@canopy/protocol';
 import { ORG_TRANSCRIPT_ERROR_CODES } from '@canopy/protocol/canopy-core';
 import { SettingsOperationError } from '@canopy/protocol/settings';
 import { IPC_CHANNELS } from '@canopy/desktop-shared/types';
 import { IPC_REMOTE_DISPOSITIONS } from '@canopy/desktop-shared/remote-control/channel-dispositions';
 import type { OrganizationTranscriptSettingsCalls } from '../../organization-capabilities/web-core-calls';
+import { registerPairedComputerDaemonRouteSuite } from '../../canopy-runtime/__tests__/paired-computer-daemon-route-suite';
+import { registerDaemonChatStoredAttachmentsSuite } from '../../canopy-runtime/__tests__/daemon-chat-stored-attachments-suite';
+import { registerDaemonChatTurnRecordsRouteSuite } from '../../canopy-runtime/__tests__/daemon-chat-turn-records-route-suite';
+import { registerPairedChatReadsSuite } from '../../canopy-runtime/__tests__/paired-chat-reads-suite';
+import { registerPairedPhoneFileNamesSuite } from '../../canopy-runtime/__tests__/paired-phone-file-names-suite';
+import { registerPairedPlannedTimeSuite } from '../../canopy-runtime/__tests__/paired-planned-time-suite';
+import { registerPairedWorkflowScopeSuite } from '../../canopy-runtime/__tests__/paired-workflow-scope-suite';
+import { registerClaudeTerminalPlanDeliveryGolden } from '../../terminal/__tests__/claude-terminal-plan-delivery-suite';
+import { registerClaudeTerminalWatcherRecoveryGolden } from '../../terminal/__tests__/claude-terminal-watcher-recovery-suite';
+import { registerDaemonClaudeTerminalChatSessionGolden } from '../../terminal/__tests__/daemon-claude-terminal-chat-session-suite';
 import { organizationTranscriptsOrchestration } from '../organization-transcripts-settings';
 import { downloadOrganizationTranscript } from '../organization-transcript-download';
+import {
+  mapTrackedPlanToPlanPayload,
+  prepareTelemetryBody as prepareDaemonBody,
+} from '../../../../../core-daemon/src/telemetry-sync/helpers';
+import { DaemonTelemetrySyncService } from '../../../../../core-daemon/src/telemetry-sync/service';
+import { createDaemonPreferenceModelFacts } from '../../../../../core-daemon/src/preference-model-facts';
+import { prepareTelemetryBody as prepareDesktopBody } from '@canopy/desktop-shared/lib/telemetry-mapping';
+import {
+  CREDENTIAL_HEADER_NAMES,
+  redactSecrets,
+} from '@canopy/protocol/secret-redaction';
+import { USAGE_DATA_KEYS } from '@canopy/protocol/usage-data';
+
+jest.mock('../files-service', () => ({
+  listFileTreeRoots: jest.fn(),
+}));
+
+jest.setTimeout(120_000);
 
 const ORG = '11111111-1111-4111-8111-111111111111';
 const SESSION = '22222222-2222-4222-8222-222222222222';
@@ -246,18 +273,16 @@ describe('download channel', () => {
     choosePath: jest.Mock;
     deps: Deps;
   } {
-    const choosePath = jest.fn(
-      (name: string): Promise<string | null> =>
-        Promise.resolve(cancelDialog ? null : join(directory, name)),
+    const choosePath = jest.fn((name: string): Promise<string | null> =>
+      Promise.resolve(cancelDialog ? null : join(directory, name)),
     );
-    const fetch = jest.fn(
-      (): Promise<Response> =>
-        Promise.resolve(
-          new Response('# transcript\n', {
-            status: 200,
-            headers: { 'content-length': '13' },
-          }),
-        ),
+    const fetch = jest.fn((): Promise<Response> =>
+      Promise.resolve(
+        new Response('# transcript\n', {
+          status: 200,
+          headers: { 'content-length': '13' },
+        }),
+      ),
     );
     return {
       fetch,
@@ -355,14 +380,13 @@ describe('download channel', () => {
 
   it('removes its temporary file when the stream comes up short', async () => {
     const { deps: d } = deps({
-      fetch: jest.fn(
-        (): Promise<Response> =>
-          Promise.resolve(
-            new Response('short', {
-              status: 200,
-              headers: { 'content-length': '999' },
-            }),
-          ),
+      fetch: jest.fn((): Promise<Response> =>
+        Promise.resolve(
+          new Response('short', {
+            status: 200,
+            headers: { 'content-length': '999' },
+          }),
+        ),
       ),
     });
     await expect(
@@ -385,9 +409,8 @@ describe('download channel', () => {
       ),
     ).resolves.toEqual({ ok: false, reason: 'unauthenticated' });
     const gone = deps({
-      fetch: jest.fn(
-        (): Promise<Response> =>
-          Promise.resolve(new Response(null, { status: 410 })),
+      fetch: jest.fn((): Promise<Response> =>
+        Promise.resolve(new Response(null, { status: 410 })),
       ),
     });
     await expect(
@@ -396,5 +419,1028 @@ describe('download channel', () => {
         gone.deps,
       ),
     ).resolves.toEqual({ ok: false, reason: 'gone' });
+  });
+});
+
+registerPairedComputerDaemonRouteSuite();
+
+registerPairedChatReadsSuite();
+registerPairedPlannedTimeSuite();
+registerDaemonChatStoredAttachmentsSuite();
+registerPairedPhoneFileNamesSuite();
+registerPairedWorkflowScopeSuite();
+registerDaemonChatTurnRecordsRouteSuite();
+
+registerDaemonClaudeTerminalChatSessionGolden();
+registerClaudeTerminalWatcherRecoveryGolden();
+registerClaudeTerminalPlanDeliveryGolden();
+
+const CANARY = 'made-up-canary';
+const HIDDEN = '<redacted>';
+const KEY_BEGIN = `-----BEGIN ${'PRIVATE'} KEY-----`;
+const KEY_END = `-----END ${'PRIVATE'} KEY-----`;
+
+const claudeResult = (content: string): string =>
+  JSON.stringify({
+    type: 'user',
+    message: { content: [{ type: 'tool_result', content }] },
+  });
+const codexOutput = (output: string): string =>
+  JSON.stringify({
+    type: 'response_item',
+    payload: {
+      type: 'function_call_output',
+      output: JSON.stringify({ output }),
+    },
+  });
+
+const SECRET_TEXTS = [
+  `HOST=db\ntoken=${CANARY}\nMODE=kept`,
+  `config:\n\tpassword: "${CANARY}"\n\tMODE: kept`,
+  `GET /\r\nAuthorization: Basic ${CANARY}\r\nMODE: kept`,
+  `TOKEN="quoted"\npassword=${CANARY}\nMODE=kept`,
+  `{\n  "password": "${CANARY}",\n  "MODE": "kept"\n}`,
+];
+
+const PIECES = [
+  'Authorization:',
+  'Authorization: Basic',
+  'Cookie: ',
+  'X-Api-Key:',
+  'password:',
+  'token=',
+  'Bearer ',
+  '/Users/',
+  '"quoted"',
+  '[',
+  'kept',
+];
+
+function randomBody(pick: (count: number) => number): {
+  body: string;
+  secrets: string[];
+} {
+  const secrets: string[] = [];
+  const secret = (): string => {
+    const value = `735194${100 + secrets.length}`;
+    secrets.push(value);
+    return value;
+  };
+  const text = (): string =>
+    Array.from({ length: 1 + pick(4) }, () =>
+      pick(3) === 0 ? secret() : (PIECES[pick(PIECES.length)] ?? ''),
+    ).join(['', ' ', '\n'][pick(3)]);
+  const value = (depth: number): unknown => {
+    const kind = depth > 2 ? 0 : pick(7);
+    if (kind === 6) return Number(secret());
+    if (kind === 5) return JSON.stringify(value(depth + 1));
+    if (kind === 4)
+      return Array.from({ length: 1 + pick(3) }, () => value(depth + 1));
+    if (kind === 3)
+      return Object.fromEntries(
+        Array.from({ length: 1 + pick(3) }, (_, index) => [
+          pick(2) === 0 ? `k${index}` : text(),
+          value(depth + 1),
+        ]),
+      );
+    return text();
+  };
+  const body = Array.from({ length: 1 + pick(3) }, () =>
+    pick(4) === 0 ? text() : JSON.stringify(value(0)),
+  ).join('\n');
+  return { body, secrets };
+}
+
+function countRecords(body: string): number {
+  return body.split('\n').filter((line) => {
+    try {
+      const parsed: unknown = JSON.parse(line);
+      return typeof parsed === 'object' && parsed !== null;
+    } catch {
+      return false;
+    }
+  }).length;
+}
+
+describe.each([
+  ['core-daemon', prepareDaemonBody],
+  ['the desktop app', prepareDesktopBody],
+])('a transcript or plan body prepared by %s', (_name, prepare) => {
+  it.each([
+    ['Claude', claudeResult],
+    ['Codex', codexOutput],
+  ])(
+    'hides every secret after a line break inside a %s line',
+    (_provider, line) => {
+      for (const text of SECRET_TEXTS) {
+        const body = prepare(line(text));
+        expect(body).not.toContain(CANARY);
+        expect(body).toContain('<redacted>');
+        expect(prepare(body)).toBe(body);
+      }
+      const plain = line('first\nsecond "quoted" \\ third');
+      expect(prepare(plain)).toBe(plain);
+      expect(prepare(line(`HOST=db\ntoken=${CANARY}\nMODE=kept`))).toBe(
+        line('HOST=db\ntoken=<redacted>\nMODE=kept'),
+      );
+    },
+  );
+
+  it('keeps decoding the other lines after a cut one, and still hides what spans lines', () => {
+    const cut = claudeResult('one\ntwo').slice(0, -4);
+    const secret = claudeResult(`one\ntoken=${CANARY}`);
+    expect(prepare([cut, secret, cut].join('\n'))).toBe(
+      [cut, claudeResult('one\ntoken=<redacted>'), cut].join('\n'),
+    );
+    expect(
+      prepare(`# Plan\n${KEY_BEGIN}\n${CANARY}\n${KEY_END}\nMail a@b.co`),
+    ).toBe('# Plan\n<redacted-private-key>\nMail <redacted-email>');
+    const cutKey = claudeResult(`${KEY_BEGIN}\n${CANARY}`);
+    const wholeKey = claudeResult(`${KEY_BEGIN}\nother\n${KEY_END}`);
+    expect(prepare([cutKey, wholeKey].join('\n'))).not.toContain(CANARY);
+  });
+
+  it('hides what is nested too deep to read instead of failing', () => {
+    const deep = `{"list":${'['.repeat(20_000)}"a\\ntoken=${CANARY}"${']'.repeat(20_000)}}`;
+    expect(prepare(deep)).not.toContain(CANARY);
+  });
+
+  it.each([
+    [
+      'text that was encoded twice',
+      { t: JSON.stringify(`a\ntoken=${CANARY}`) },
+      { t: JSON.stringify('a\ntoken=<redacted>') },
+    ],
+    [
+      'JSON lines printed by a command',
+      { out: `${claudeResult(`a\ntoken=${CANARY}`)}\n${claudeResult('kept')}` },
+      {
+        out: `${claudeResult('a\ntoken=<redacted>')}\n${claudeResult('kept')}`,
+      },
+    ],
+    [
+      'a quoted string on its own line',
+      `a\ntoken=${CANARY}`,
+      'a\ntoken=<redacted>',
+    ],
+    [
+      'an object key',
+      { answers: { [`Use?\ntoken=${CANARY}`]: 'kept' } },
+      { answers: { 'Use?\ntoken=<redacted>': 'kept' } },
+    ],
+    [
+      'an address after a tab',
+      { out: '\t10.1.2.3' },
+      { out: '\t<redacted-ip>' },
+    ],
+    [
+      'a password in angle brackets',
+      { out: JSON.stringify({ password: `<${CANARY}>` }), next: '<Winter>' },
+      { out: JSON.stringify({ password: HIDDEN }), next: '<Winter>' },
+    ],
+    ...['\n', '\t', '\r'].flatMap((space) =>
+      [0, 1, 2].map((depth): [string, unknown, unknown] => {
+        const nest = (value: unknown): unknown =>
+          Array.from({ length: depth }).reduce<unknown>(
+            (inner) => ({ content: JSON.stringify(inner) }),
+            value,
+          );
+        return [
+          `JSON ${depth} levels deep with an email address after ${JSON.stringify(space)}`,
+          nest({ note: `hi${space}a@b.co`, out: `x\ntoken=${CANARY}` }),
+          nest({ note: 'hi\n<redacted-email>', out: 'x\ntoken=<redacted>' }),
+        ];
+      }),
+    ),
+    [
+      'a JSON line above an email address',
+      { log: `${claudeResult(`a\ntoken=${CANARY}`)}\na@b.co` },
+      {
+        log: `${claudeResult('a\ntoken=<redacted>')}\n<redacted-email>`,
+      },
+    ],
+    [
+      'JSON with an email address after an escaped bracket',
+      {
+        log: JSON.stringify({
+          t: JSON.stringify({ to: '<a@b.co>', out: `x\ntoken=${CANARY}` }),
+        }).replace('<', '\\u003c'),
+      },
+      {
+        log: JSON.stringify({
+          t: JSON.stringify({
+            to: '</<redacted-email>>',
+            out: 'x\ntoken=<redacted>',
+          }),
+        }),
+      },
+    ],
+    ...[1, 2].map((depth): [string, unknown, unknown] => {
+      const nest = (value: unknown, quote: string): unknown => ({
+        log: Array.from({ length: depth }).reduce<string>(
+          (inner) => JSON.stringify({ t: inner }).replaceAll('\\"', quote),
+          JSON.stringify(value),
+        ),
+      });
+      return [
+        `JSON ${depth} levels deep with an email address after a quote written as \\u0022`,
+        nest(
+          { to: 'a@b.co', cc: '@b.co', password: { value: CANARY } },
+          '\\u0022',
+        ),
+        nest(
+          {
+            to: '/<redacted-email>',
+            cc: '/<redacted-email>',
+            password: HIDDEN,
+          },
+          '\\"',
+        ),
+      ];
+    }),
+    ...Object.entries({
+      '\\u005cu0022': '"',
+      '\\u005cu000a': '\n',
+      '\\u005cn': '\n',
+      '\\u005cu005cu005cu005cu005cu0022': '',
+    }).map(([escape, decoded]): [string, unknown, unknown] => [
+      `JSON inside JSON with an email address after ${escape}`,
+      {
+        log: JSON.stringify({
+          t: JSON.stringify({
+            to: '1a@b.co 1@b.co',
+            password: { value: CANARY },
+          }),
+        }).replaceAll('1', escape),
+      },
+      {
+        log: JSON.stringify({
+          t: JSON.stringify({
+            to: `${decoded}/<redacted-email> ${decoded}/<redacted-email>`,
+            password: HIDDEN,
+          }),
+        }),
+      },
+    ]),
+    ...['CORP\\u1234@corp.com', 'CORP\\u12345678@corp.com'].map(
+      (login): [string, unknown, unknown] => [
+        `text next to the login ${login}`,
+        { out: login, log: `a\ntoken=${CANARY}` },
+        { out: 'CORP/<redacted-email>', log: 'a\ntoken=<redacted>' },
+      ],
+    ),
+    [
+      'a login after \\u005c and a login that starts like an escape',
+      {
+        log: '{"t":"CORP\\u005cnina@corp.com"}',
+        out: 'a\nCORP\\u00221234@corp.com',
+      },
+      {
+        log: '{"t":"CORP/<redacted-email>"}',
+        out: 'a\nCORP/<redacted-email>',
+      },
+    ],
+    [
+      'a home folder before a host name with an underscore',
+      { out: 'cd /home/ci\\u003cdeploy@build_host.internal> ok' },
+      { out: 'cd <user-home> ok' },
+    ],
+    ...['/home/ci', '/Users/ci'].flatMap((folder) =>
+      ['\\u0026', '\\u0022'].map((escape): [string, unknown, unknown] => [
+        `the folder ${folder} joined to an email address and more text by ${escape}`,
+        { out: `cd ${folder}${escape}a@b.co,${CANARY} ok` },
+        { out: 'cd <user-home> ok' },
+      ]),
+    ),
+    [
+      'text that already has private-use characters',
+      { out: `\ue000 \ue001 /home/ci\\u0026a@b.co,${CANARY} \\u003ca@b.co` },
+      { out: '\ue000 \ue001 <user-home> /<redacted-email>' },
+    ],
+    [
+      'text next to a package version and a host name with an underscore, both after an escaped bracket',
+      {
+        out: 'x\\u003cpkg@1.0.rc1> \\u003cdeploy@build_host.internal>',
+        log: `a\ntoken=${CANARY}`,
+      },
+      {
+        out: 'x\\u003cpkg@1.0.rc1> \\u003cdeploy@build_host.internal>',
+        log: 'a\ntoken=<redacted>',
+      },
+    ],
+    ...[
+      'DB_PASSWORD=',
+      'PGPASSWORD=',
+      'NPM_TOKEN_2024_01=',
+      'MY_API_KEY_1234567890=',
+    ].map((name): [string, unknown, unknown] => [
+      `text with ${name}`,
+      { out: `HOST=db\n${name}${CANARY}\nMODE=kept` },
+      { out: `HOST=db\n${name}<redacted>\nMODE=kept` },
+    ]),
+    [
+      'text with secrets that look like a reference or a count',
+      {
+        out: 'ADMIN_TOKEN=48210937\nDB_PASSWORD=$ecret\nPGPASSWORD=$ABC-9x\nPGPASSWORD=$ABC!\nDB_PASSWORD={abc\nDB_PASSWORD={abc}d\nDB_PASSWORD=<abc>d\nDB_PASSWORD=%abc\nDB_PASSWORD={{abc\nDB_PASSWORD=$(abc',
+      },
+      {
+        out: 'ADMIN_TOKEN=<redacted>\nDB_PASSWORD=<redacted>\nPGPASSWORD=<redacted>\nPGPASSWORD=<redacted>\nDB_PASSWORD=<redacted>\nDB_PASSWORD=<redacted>\nDB_PASSWORD=<redacted>\nDB_PASSWORD=<redacted>\nDB_PASSWORD=<redacted>\nDB_PASSWORD=<redacted>',
+      },
+    ],
+    [
+      'text with backslashes in a password and a name after a literal line break',
+      {
+        out: String.raw`DB_PASSWORD=corp\newPass123
+printf 'HOST=db\nAPI_KEY=abc123secret' > .env`,
+      },
+      {
+        out: String.raw`DB_PASSWORD=<redacted>
+printf 'HOST=db\nAPI_KEY=<redacted>' > .env`,
+      },
+    ],
+    [
+      'text with a setting, a secret, a word and a login after a tab',
+      {
+        out: `DB_PASSWORD=${CANARY}\tMODE=kept\tAPI_KEY=${CANARY}\tready\nDB_PASSWORD=a1\tCookie: session=${CANARY}\ntoken=a'b\tCookie: session=${CANARY}`,
+      },
+      {
+        out: "DB_PASSWORD=<redacted>\tMODE=kept\tAPI_KEY=<redacted>\tready\nDB_PASSWORD=<redacted>\tCookie: <redacted>\ntoken=<redacted>'b\tCookie: <redacted>",
+      },
+    ],
+    [
+      'a query string, commands, page text and notes to remove later',
+      {
+        out: `GET /?API_TOKEN=${CANARY}&page=2\nDB_PASSWORD=${CANARY}&&psql db\necho 'DB_PASSWORD=${CANARY}'|psql db\n<b>DB_PASSWORD=${CANARY}</b><i>DB_PASSWORD=${CANARY}</i>\nDB_PASSWORD=a<local_memory_cache>${CANARY}\nDB_PASSWORD=${CANARY}<local_memory>\nPGPASSWORD=${CANARY}</local_memory> rest`,
+      },
+      {
+        out: "GET /?API_TOKEN=<redacted>&page=2\nDB_PASSWORD=<redacted>&&psql db\necho 'DB_PASSWORD=<redacted>'|psql db\n<b>DB_PASSWORD=<redacted></b><i>DB_PASSWORD=<redacted></i>\nDB_PASSWORD=<redacted>\nDB_PASSWORD=<redacted><local_memory>\nPGPASSWORD=<redacted></local_memory> rest",
+      },
+    ],
+    [
+      'JSON inside a value, with escaped equals signs, a large number and a blank at the end',
+      {
+        out: String.raw`{"id":12345678901234567890,"env":"DB_PASSWORD\u003d${CANARY}","log":"[{\"a\":\"DB_PASSWORD\u005cu003d${CANARY}\"}]","text":"\"DB_PASSWORD\u005cu003d${CANARY}\""} `,
+      },
+      {
+        out: String.raw`{"id":12345678901234567890,"env":"DB_PASSWORD=<redacted>","log":"[{\"a\":\"DB_PASSWORD=<redacted>\"}]","text":"\"DB_PASSWORD=<redacted>\""} `,
+      },
+    ],
+    [
+      'stored tool input where one name was already masked',
+      {
+        input: `{"command":"password=<redacted> DB_PASSWORD=${CANARY} psql"}`,
+      },
+      {
+        input: '{"command":"password=<redacted> DB_PASSWORD=<redacted> psql"}',
+      },
+    ],
+    [
+      'values that each follow the same placeholder 40 times in a row',
+      {
+        out: [
+          '<redacted-email>',
+          '<redacted-ip>',
+          '<user-home>',
+          '<CONNECTION_STRING>',
+          '<API_KEY>',
+          '<SECRET>',
+          '<TOKEN>',
+        ]
+          .map((mark) => `DB_PASSWORD=${mark.repeat(40)}${CANARY}`)
+          .join('\n'),
+      },
+      { out: Array(7).fill('DB_PASSWORD=<redacted>').join('\n') },
+    ],
+    [
+      'a home folder after OLDPWD, but not a password with that ending',
+      { out: `OLDPWD=/Users/sam/project DB_OLDPWD=${CANARY}` },
+      { out: 'OLDPWD=<user-home>/project DB_OLDPWD=<redacted>' },
+    ],
+  ])('masks only the secret in %s', (_shape, source, masked) => {
+    const body = prepare(JSON.stringify(source));
+    expect(body).toBe(JSON.stringify(masked));
+    expect(prepare(body)).toBe(body);
+  });
+
+  it.each([
+    ['a header ends a value', { out: `Cookie: ${CANARY}`, next: 'lost' }],
+    [
+      'the header is in JSON inside a value',
+      { out: JSON.stringify({ h: `Cookie: ${CANARY}`, next: 'lost' }) },
+    ],
+    ['it is curl -v output', { out: `> Authorization: Basic ${CANARY}\n> x` }],
+    [
+      'the header and its value are two list items',
+      ['curl', '-H', 'Authorization:', 'Basic', CANARY, 'url'],
+    ],
+    [
+      'the header is nested too deep to read',
+      {
+        out: `${'['.repeat(20_000)}"Cookie:"${']'.repeat(20_000)}`,
+        next: CANARY,
+      },
+    ],
+  ])(
+    'hides a whole JSON line, and only that line, when %s',
+    (_shape, source) => {
+      const kept = claudeResult('a\nb');
+      const body = prepare([kept, JSON.stringify(source), kept].join('\n'));
+      expect(body).toBe([kept, `"${HIDDEN}"`, kept].join('\n'));
+      expect(prepare(body)).toBe(body);
+    },
+  );
+
+  it('hides a value that JSON reads before its header', () => {
+    expect(prepare(`{"2":"Authorization: Basic","1":"${CANARY}"}`)).toBe(
+      `"${HIDDEN}"`,
+    );
+    expect(prepare(`{"a":"Cookie:","a":"${CANARY}"}`)).toBe(`"${HIDDEN}"`);
+  });
+
+  it('hides a JSON line that follows its label', () => {
+    expect(
+      prepare(
+        `password:\n${JSON.stringify(`${CANARY}\\x`)}\nCookie:\n\n["sid=${CANARY}"]\n["kept"]`,
+      ),
+    ).toBe(`password:\n"${HIDDEN}"\nCookie: ${HIDDEN}\n["kept"]`);
+    const far = `password:${' '.repeat(80)}`;
+    expect(prepare(`${far}\n[12345678]\n["kept"]`)).toBe(
+      `${far}\n"${HIDDEN}"\n["kept"]`,
+    );
+  });
+
+  it('masks text between JSON lines as one block', () => {
+    const line = claudeResult('a\nb');
+    expect(
+      prepare(
+        `${line}\npassword:\n${CANARY}\nCookie:\n42\npassword:\n"${CANARY}"\n[INFO] kept\n${line}`,
+      ),
+    ).toBe(
+      `${line}\npassword:\n${HIDDEN}\nCookie: ${HIDDEN}\npassword:\n"${HIDDEN}"\n[INFO] kept\n${line}`,
+    );
+  });
+
+  it('keeps lines that only start like JSON', () => {
+    const log = '[INFO] Mail a@b.co';
+    const masked = '[INFO] Mail <redacted-email>';
+    expect(prepare(`# Plan\n${log}`)).toBe(`# Plan\n${masked}`);
+    expect(prepare(`"Cookie: ${CANARY}"\n${log}`)).toBe(
+      `"Cookie: ${HIDDEN}\n${masked}`,
+    );
+    expect(prepare(`Cookie:\n  sid=${CANARY}\n${log}`)).toBe(
+      `Cookie: ${HIDDEN}\n${masked}`,
+    );
+  });
+
+  it('hides a broken line when masking joins lines', () => {
+    const broken = claudeResult(`Cookie: ${CANARY}`);
+    expect(prepare(`Cookie:\n  sid=${CANARY}\n${broken}\n["kept"]`)).toBe(
+      `Cookie: ${HIDDEN}\n"${HIDDEN}"\n["kept"]`,
+    );
+  });
+
+  it.each([
+    ['a list', `["${CANARY}"]`],
+    ['an indented list with spaces', `  [ "${CANARY}" ]`],
+    ['an object', JSON.stringify({ log: `a\ntoken=${CANARY}` })],
+  ])('hides %s under a label when masking joins lines', (_shape, json) => {
+    const text = (label: string, last: string): string =>
+      `GET /\nCookie:\n  sid=1\n${label}:\n${last}\nkept`;
+    const masked = (label: string): string =>
+      `GET /\nCookie: ${HIDDEN}\n${label}:\n"${HIDDEN}"\nkept`;
+    expect(prepare(text('password', json))).toBe(masked('password'));
+    expect(prepare(claudeResult(text('"password"', json)))).toBe(
+      claudeResult(masked('"password"')),
+    );
+  });
+
+  it('keeps other text when masking joins lines', () => {
+    expect(prepare('Cookie:\n  sid=1\nMail a@b.co [x]\n["kept"]')).toBe(
+      `Cookie: ${HIDDEN}\nMail <redacted-email> [x]\n["kept"]`,
+    );
+  });
+
+  it('replaces only the line that is nested too deep to read', () => {
+    const line = claudeResult('a\nb');
+    const deep = `${'['.repeat(1_000_000)}"a\\ntoken=${CANARY}"${']'.repeat(1_000_000)}`;
+    expect(prepare([line, deep, line].join('\n'))).toBe(
+      [line, '"<redacted>"', line].join('\n'),
+    );
+  });
+
+  it('hides an email address that an escape joins to a bearer token', () => {
+    expect(prepare(`{"out":"Bearer ${CANARY}\\u003ename@corp.com"}`)).toBe(
+      '{"out":"Bearer <redacted>/<redacted-email>"}',
+    );
+  });
+
+  it('hides a secret under a repeated key', () => {
+    for (const lead of ['', 'x\\n'])
+      expect(prepare(`{"a":"${lead}token=${CANARY}","a":"kept"}`)).toBe(
+        '{"a":"kept"}',
+      );
+  });
+
+  it.each(CREDENTIAL_HEADER_NAMES)('hides the %s header', (name) => {
+    expect(prepare(JSON.stringify({ headers: { [name]: CANARY } }))).toBe(
+      JSON.stringify({ headers: { [name]: '<redacted>' } }),
+    );
+  });
+
+  it.each(
+    ['', 'Bearer ', 'Basic ', 'token '].flatMap((scheme) =>
+      ['', '-token', '-jwt', '-aws-key', '-private-key'].map(
+        (kind) => `${scheme}<redacted${kind}>`,
+      ),
+    ),
+  )('leaves a login header alone that is already masked as %s', (value) => {
+    const line = `{ "Authorization": "${value}" }`;
+    expect(prepare(line)).toBe(line);
+  });
+
+  it.each([
+    '<redacted-token>realtail',
+    'Bearer <redacted>realtail',
+    'token <redacted-token>realtail',
+    'Basic realvalue',
+    'token realvalue',
+    'real <redacted-token>',
+    'Bearer ',
+    'token ',
+  ])('hides the whole login header "%s"', (value) => {
+    expect(prepare(JSON.stringify({ Authorization: value }))).toBe(
+      JSON.stringify({ Authorization: HIDDEN }),
+    );
+  });
+
+  it.each([
+    ['an empty password', '{ "log": "{\\n  \\"password\\": null\\n}" }'],
+    ['an empty login header', '{ "Authorization": "" }'],
+    ['a pattern', String.raw`{ "pattern": "\\btoken=\\w+" }`],
+    ['an escaped quote', String.raw`{ "a": "x\u0022y" }`],
+    [
+      'names that are not a secret in capitals',
+      '{ "log": "MAX_TOKENS=4096 nextToken = -1; dbToken=settings.token2; is_secret=true db_PASSWORD=x NPM_TOKEN=<TOKEN> DB_PASSWORD= x" }',
+    ],
+    ['a list 256 levels deep', `${'['.repeat(256)} "a\\nb"${']'.repeat(256)}`],
+  ])('leaves a line without a secret exactly as it is: %s', (_shape, line) => {
+    expect(prepare(line)).toBe(line);
+  });
+
+  it.each([
+    '["b","SECRET"]',
+    '[["b"],"SECRET"]',
+    '[{"b":1},"SECRET"]',
+    '[-1,"SECRET"]',
+    '[0,"SECRET"]',
+    '[9,"SECRET"]',
+    '[true,"SECRET"]',
+    '[false,"SECRET"]',
+    '[null,"SECRET"]',
+    ...[' ', '\t', '\n', '\r'].flatMap((space) => [
+      `${space}[0,"SECRET"]`,
+      `[${space}0,"SECRET"]`,
+      `{${space}"b":0,"a":"SECRET"}`,
+    ]),
+  ])('masks a secret in JSON inside a value: %j', (json) => {
+    const inner = (value: string): string =>
+      json.replace('SECRET', `a\\ntoken=${value}`);
+    expect(prepare(JSON.stringify({ log: inner(CANARY) }))).toBe(
+      JSON.stringify({ log: JSON.stringify(JSON.parse(inner(HIDDEN))) }),
+    );
+  });
+
+  it.each(['{}', '[]'])(
+    'hides a broken line when the only JSON line is %s',
+    (line) => {
+      expect(prepare(`[Cookie:\n${line}`)).toBe(`"${HIDDEN}"`);
+    },
+  );
+
+  it('never shows a secret, or drops a record, that masking the raw text keeps', () => {
+    let state = 11247;
+    const pick = (count: number): number => {
+      state = (state * 48_271) % 2_147_483_647;
+      return state % count;
+    };
+    let hidden = 0;
+    const leaks: string[] = [];
+    for (let run = 0; run < 2_000; run += 1) {
+      const { body, secrets } = randomBody(pick);
+      const raw = redactSecrets(body);
+      const masked = prepare(body);
+      const hiddenInRaw = secrets.filter((secret) => !raw.includes(secret));
+      hidden += hiddenInRaw.length;
+      if (
+        hiddenInRaw.some((secret) => masked.includes(secret)) ||
+        countRecords(masked) !== countRecords(raw)
+      )
+        leaks.push(body);
+    }
+    expect(leaks).toEqual([]);
+    expect(hidden).toBeGreaterThan(1_000);
+  });
+
+  it('measures the limit on the redacted text and cuts at a line', () => {
+    const short = claudeResult('a\nb');
+    const long = claudeResult(`a\ntoken=${CANARY.repeat(20)}`);
+    const redacted = claudeResult('a\ntoken=<redacted>');
+    const limit = short.length + 1 + redacted.length;
+    expect(prepare(`${short}\n${long}`, limit)).toBe(`${short}\n${redacted}`);
+    expect(prepare(`${short}\n${long}`, limit - 1)).toBe(short);
+  });
+});
+
+it('redacts the title and hashes the redacted body, not the source', () => {
+  const plan = mapTrackedPlanToPlanPayload({
+    id: 'plan-1',
+    title: `Rotate DB_PASSWORD=${CANARY}`,
+    reviewStatus: 'draft',
+    content: claudeResult(`a\ntoken=${CANARY}`),
+  });
+  expect(plan.title).toBe('Rotate DB_PASSWORD=<redacted>');
+  expect(plan.body).toBe(claudeResult('a\ntoken=<redacted>'));
+  expect(plan.contentHash).toBe(
+    createHash('sha256')
+      .update(plan.body ?? '')
+      .digest('hex'),
+  );
+});
+
+const QUEUE_PROJECT = { id: 'project-1', name: 'Project', type: 'single-repo' };
+const QUEUE_PLACE = { projectId: QUEUE_PROJECT.id, worktreeId: 'main' };
+
+const SAVED_AT = '2026-01-01T00:00:00.000Z';
+
+const queuedTurn = (id: string, body: string): TelemetryTurnPayload => ({
+  clientTurnId: id,
+  eventType: 'worktree_chat',
+  status: 'success',
+  provider: 'claude',
+  label: id,
+  startedAt: SAVED_AT,
+  body,
+});
+const NEW_TURN = queuedTurn('new-turn', 'a new turn');
+
+interface SavedTurn {
+  readonly id: string;
+  readonly capturedAt: string;
+  readonly value: TelemetryTurnPayload;
+}
+const savedTurns = (prefix: string, count: number): SavedTurn[] =>
+  Array.from({ length: count }, (_, index) => {
+    const id = `${prefix}-${index}`;
+    return { id, capturedAt: SAVED_AT, value: queuedTurn(id, 'a turn') };
+  });
+const savedDetails = (
+  worktreeId: string,
+  dirty: boolean,
+  targetOrganizationId: string | null = null,
+): Record<string, unknown> => ({
+  id: 'metadata',
+  targetOrganizationId,
+  capturedAt: SAVED_AT,
+  value: {
+    workspaceName: QUEUE_PROJECT.name,
+    workspaceType: QUEUE_PROJECT.type,
+    branchName: worktreeId,
+    dirty,
+  },
+});
+const savedLine = (
+  worktreeId: string,
+  items: {
+    readonly turns: readonly unknown[];
+    readonly metadata?: readonly unknown[];
+  },
+): string =>
+  `${JSON.stringify({
+    version: 2,
+    projectId: QUEUE_PROJECT.id,
+    worktreeId,
+    workspaceName: QUEUE_PROJECT.name,
+    workspaceType: QUEUE_PROJECT.type,
+    branchName: worktreeId,
+    items,
+  })}\n`;
+
+interface UploadQueue {
+  readonly queuePath: string;
+  readonly save: (text: string) => Promise<void>;
+  readonly withService: (
+    use: (service: DaemonTelemetrySyncService) => Promise<boolean>,
+  ) => Promise<boolean>;
+  readonly startAndOffer: (turn: TelemetryTurnPayload) => Promise<boolean>;
+  readonly saveProject: (name: string) => Promise<void>;
+  readonly readSaved: () => Promise<{ text: string; ids: string[] }>;
+}
+
+async function withUploadQueue(
+  use: (queue: UploadQueue) => Promise<void>,
+): Promise<void> {
+  installPreferencesNormalizationEnvironment(
+    createDaemonPreferenceModelFacts({ platform: process.platform }),
+  );
+  const dataRoot = await mkdtemp(join(tmpdir(), 'upload-queue-'));
+  const queueFolder = join(dataRoot, 'agent-observability', 'telemetry-sync');
+  const queuePath = join(queueFolder, 'queue.jsonl');
+  const projectFolder = join(dataRoot, 'workspaces', QUEUE_PROJECT.id);
+  const withService = async (
+    use: (service: DaemonTelemetrySyncService) => Promise<boolean>,
+  ): Promise<boolean> => {
+    const service = new DaemonTelemetrySyncService({
+      dataRoot,
+      preferences: createDaemonPreferences({
+        dataRoot,
+        codec: DOMAIN_PREFERENCES_RECORD_CODEC,
+        usageDataKeys: USAGE_DATA_KEYS,
+        syncDirectory: () => Promise.resolve('unsupported'),
+        ownership: STORAGE_OWNERSHIP,
+        readMayRecover: () => false,
+        log: { error: (message) => process.stderr.write(`${message}\n`) },
+      }),
+      cloud: null,
+    });
+    try {
+      return await use(service);
+    } finally {
+      await service.dispose();
+    }
+  };
+
+  const startAndOffer = (turn: TelemetryTurnPayload): Promise<boolean> =>
+    withService((service) =>
+      service.ingestEvent({ kind: 'turn', ...QUEUE_PLACE, turn }),
+    );
+  const saveProject = (name: string): Promise<void> =>
+    writeFile(
+      join(projectFolder, 'workspace.json'),
+      JSON.stringify({ version: 1, ...QUEUE_PROJECT, name }),
+    );
+  const save = (text: string): Promise<void> =>
+    writeFile(queuePath, text, { mode: 0o600 });
+  const readSaved = async (): Promise<{ text: string; ids: string[] }> => {
+    const text = await readFile(queuePath, 'utf8');
+    const found = text.matchAll(/"clientTurnId":"([^"]+)"/g);
+    return { text, ids: Array.from(found, ([, id]) => id).sort() };
+  };
+
+  try {
+    await mkdir(queueFolder, { recursive: true, mode: 0o700 });
+    await mkdir(projectFolder, { recursive: true });
+    await saveProject(QUEUE_PROJECT.name);
+    await writeFile(
+      join(projectFolder, 'worktrees.json'),
+      JSON.stringify([
+        { uuid: 'answered-worktree', branchName: 'answered' },
+        { uuid: 'decided-worktree', branchName: 'decided' },
+      ]),
+    );
+    await writeFile(
+      join(dataRoot, 'preferences.json'),
+      JSON.stringify({
+        version: 1,
+        preferences: {
+          telemetrySharing: {
+            transcripts: 'team',
+            plans: 'team',
+            metadata: 'team',
+            summaries: 'team',
+          },
+        },
+      }),
+    );
+    await use({
+      queuePath,
+      save,
+      withService,
+      startAndOffer,
+      saveProject,
+      readSaved,
+    });
+  } finally {
+    await rm(dataRoot, { recursive: true, force: true });
+  }
+}
+
+it('keeps every queued turn after a restart, even when masking makes the queue larger', async () => {
+  const plainText = 'a'.repeat(1_000_000);
+  const shorterTurn = queuedTurn('turn-9', plainText.slice(1));
+  const longerTurn = queuedTurn('turn-9', `${plainText}a`);
+  await withUploadQueue(async (saved) => {
+    const { queuePath, save, withService, startAndOffer } = saved;
+    const { saveProject, readSaved } = saved;
+    expect(await startAndOffer(NEW_TURN)).toBe(true);
+
+    const limit = 16 * 1024 * 1024;
+    const ids = Array.from(
+      { length: 19 },
+      (_, index) => `turn-${index}`,
+    ).sort();
+    const growingText = JSON.stringify({
+      content: `[${Array(22_000).fill('{"pwd":123456}').join(',')}]`,
+    });
+    const queue = savedLine('main', {
+      turns: ids.map((id, index) => ({
+        id,
+        capturedAt: SAVED_AT,
+        value: queuedTurn(id, index < 5 ? growingText : plainText),
+      })),
+    });
+    expect(Buffer.byteLength(queue)).toBeLessThan(limit);
+    await save(queue);
+
+    expect(await startAndOffer(NEW_TURN)).toBe(false);
+    const grown = await readSaved();
+    expect(grown.ids).toEqual(ids);
+    expect(Buffer.byteLength(grown.text)).toBeGreaterThan(limit);
+
+    const { ino, mtimeMs } = await stat(queuePath);
+    expect(await startAndOffer(NEW_TURN)).toBe(false);
+    expect(await stat(queuePath)).toMatchObject({ ino, mtimeMs });
+
+    expect(
+      await withService(async (service) => {
+        expect(
+          await service.recordAttention({
+            projectId: QUEUE_PROJECT.id,
+            worktreeId: 'answered-worktree',
+            chatId: 'answered-chat',
+            state: 'clear',
+            reason: 'ask_user',
+          }),
+        ).toBe(true);
+        return service.recordDecisionAlert({
+          projectId: QUEUE_PROJECT.id,
+          worktreeId: 'decided-worktree',
+          chatId: 'decided-chat',
+          decisionId: 'decision-1',
+          state: 'clear',
+          since: '2026-01-01T00:00:00.000Z',
+          botName: 'Bot',
+        });
+      }),
+    ).toBe(true);
+    expect((await readSaved()).ids).toEqual(ids);
+
+    await saveProject('Project with a longer name');
+    expect(
+      await withService(async (service) => {
+        expect(
+          await service.ingestEvent({
+            kind: 'turn',
+            ...QUEUE_PLACE,
+            turn: longerTurn,
+          }),
+        ).toBe(false);
+        return service.ingestEvent({
+          kind: 'turn',
+          ...QUEUE_PLACE,
+          turn: shorterTurn,
+        });
+      }),
+    ).toBe(true);
+    const edited = await readSaved();
+    expect(edited.ids).toEqual(ids);
+    expect(edited.text.includes(`"body":"${shorterTurn.body}"`)).toBe(true);
+  });
+}, 15_000);
+
+it.each<[string, readonly unknown[] | undefined, string | null]>([
+  ['no details', undefined, null],
+  ['an empty list of details', [], null],
+  ['its details', [savedDetails('main', true, ORG)], ORG],
+])(
+  'keeps the turns that fit when a worktree saved with %s has too many',
+  async (_saved, metadata, organizationId) => {
+    await withUploadQueue(async ({ save, startAndOffer, readSaved }) => {
+      const turns = savedTurns('turn', 5_001);
+      const kept = turns.slice(0, 4_999).map(({ id }) => id);
+      const details = `"metadata":[{"id":"metadata","targetOrganizationId":${JSON.stringify(organizationId)},`;
+      await save(savedLine('main', { turns, metadata }));
+
+      expect(await startAndOffer(NEW_TURN)).toBe(false);
+      const first = await readSaved();
+      expect(first.ids).toEqual(kept.sort());
+      expect(first.text.includes(details)).toBe(true);
+
+      expect(await startAndOffer(NEW_TURN)).toBe(false);
+      expect((await readSaved()).text === first.text).toBe(true);
+    });
+  },
+);
+
+it('keeps the worktree saved first when it fills the upload queue', async () => {
+  await withUploadQueue(async ({ save, startAndOffer, readSaved }) => {
+    const turns = savedTurns('turn', 5_001);
+    const kept = turns.slice(0, 4_999).map(({ id }) => id);
+    await save(
+      savedLine('main', { turns }) +
+        savedLine('later-worktree', { turns: savedTurns('later', 1) }),
+    );
+
+    expect(await startAndOffer(NEW_TURN)).toBe(false);
+    expect((await readSaved()).ids).toEqual(kept.sort());
+  });
+});
+
+it('keeps the turns that fit when the upload queue reaches its size limit', async () => {
+  await withUploadQueue(async ({ save, startAndOffer, readSaved }) => {
+    const limit = 80 * 1024 * 1024;
+    const turns = savedTurns('turn', 3).map((item) => ({
+      ...item,
+      value: { ...item.value, clientChatId: 'chat' },
+    }));
+    await save(savedLine('main', { turns }));
+    expect(await startAndOffer(NEW_TURN)).toBe(true);
+
+    const { text } = await readSaved();
+    const spare = Math.floor((limit - Buffer.byteLength(text)) / turns.length);
+    const longChatId = `"clientChatId":"chat${'a'.repeat(spare)}"`;
+    const withoutDetails = text.replace(
+      /"metadata":\[\{.*?\}\]/,
+      '"metadata":[]',
+    );
+    expect(withoutDetails).not.toBe(text);
+    await save(withoutDetails.split('"clientChatId":"chat"').join(longChatId));
+
+    expect(await startAndOffer(NEW_TURN)).toBe(false);
+    expect((await readSaved()).ids).toEqual(turns.map(({ id }) => id));
+  });
+});
+
+it('cuts a masked summary to the upload limit when it is queued and restored', async () => {
+  const lead = `${'a'.repeat(32 * 1024 - 14)} DB_PASSWORD=`;
+  const summary = `${lead}x`;
+  await withUploadQueue(async (saved) => {
+    const { save, withService, startAndOffer, readSaved } = saved;
+    const summaries = async (): Promise<string[]> =>
+      Array.from(
+        (await readSaved()).text.matchAll(/"(a+ DB_PASSWORD=[^"]*)"/g),
+        ([, text]) => text ?? '',
+      );
+    expect(
+      await withService(async (service) => {
+        await service.ingestEvent({
+          kind: 'turn',
+          ...QUEUE_PLACE,
+          turn: { ...NEW_TURN, summary },
+        });
+        await service.ingestEvent({
+          kind: 'plan',
+          ...QUEUE_PLACE,
+          plan: {
+            clientPlanId: 'plan',
+            title: 'Plan',
+            reviewStatus: 'draft',
+            summary,
+          },
+        });
+        return service.ingestEvent({
+          kind: 'summary',
+          ...QUEUE_PLACE,
+          summary,
+          snapshot: {
+            clientSnapshotId: 'snapshot',
+            generatedAt: SAVED_AT,
+            summary,
+          },
+        });
+      }),
+    ).toBe(true);
+    const cut = Array.from({ length: 4 }, () => `${lead}<`);
+    expect(await summaries()).toEqual(cut);
+
+    await save((await readSaved()).text.split(`${lead}<`).join(summary));
+    expect(await startAndOffer(queuedTurn('later-turn', 'a turn'))).toBe(true);
+    expect(await summaries()).toEqual(cut);
+  });
+});
+
+it('restores only the saved worktrees that have something to upload', async () => {
+  await withUploadQueue(async ({ save, startAndOffer, readSaved }) => {
+    await save(
+      [
+        savedLine('main', { turns: savedTurns('first', 1) }),
+        savedLine('main', { turns: savedTurns('second', 1) }),
+        savedLine('uploaded-worktree', {
+          turns: [],
+          metadata: [savedDetails('uploaded-worktree', false)],
+        }),
+        savedLine('empty-worktree', { turns: [], metadata: [] }),
+        savedLine('renamed-worktree', {
+          turns: [],
+          metadata: [savedDetails('renamed-worktree', true)],
+        }),
+      ].join(''),
+    );
+
+    expect(await startAndOffer(NEW_TURN)).toBe(true);
+    const { text, ids } = await readSaved();
+    expect(ids).toEqual(['first-0', 'new-turn', 'second-0']);
+    expect(
+      Array.from(text.matchAll(/"worktreeId":"([^"]+)"/g), ([, id]) => id),
+    ).toEqual(['main', 'renamed-worktree']);
   });
 });

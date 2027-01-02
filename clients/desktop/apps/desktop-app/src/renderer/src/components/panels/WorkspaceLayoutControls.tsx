@@ -1,25 +1,64 @@
-import { Dot } from '@canopy/ui-shared/components';
+import { reportClientAppError } from '@canopy/desktop-instrumentation/client';
+import { useWorkspaceDrawers, useWorktreeActivity } from '@canopy/ui-app';
+import { BOT_WORK_COPY } from '@canopy/ui-app/bots/work';
+import {
+  WorkspacePanelToggles,
+  type WorkspacePanelOptions,
+  ActivityActionRow,
+  ActivityCardLayoutContext,
+  Popover,
+  TitlebarIconButton,
+  WorkspaceChrome,
+  WorkspaceLayoutTools,
+  type WorkspaceLayouts,
+} from '@canopy/ui-shared/components';
+import { CollapsedTitlebarToggle } from '@/components/sidebar/CollapsedTitlebarToggle';
+import {
+  ACTIVITY_CARD_ELEMENT_ID,
+  activityCardHost,
+  useActivityCardStore,
+  isActivityCardOpen,
+} from '@/stores/activityCardStore';
+import {
+  BulletListIcon,
+  TaskIcon,
+  TerminalIcon,
+} from '@canopy/ui-shared/icons/AppIcons';
+import { Dot } from '@canopy/ui-shared/primitives/Badge';
+import { DesktopBotWorkNeedsYouContext } from '@/components/bots/desktop-bot-work-context';
 import { ActivityCardToggle } from '@/components/activity/ActivityCardControl';
-import { saveCurrentLayoutAsDefault } from '@/lib/panels/default-layout-save';
+import {
+  captureLayoutTemplate,
+  namedLayoutsFor,
+} from '@/lib/panels/default-layout-save';
 import { useScopeCapabilities } from '@/hooks/useScopeCapabilities';
 import { pairedTaskBlocksCommand } from '@/lib/panels/paired-computer-support';
 import {
-  DEFAULT_EXTRAS_GROUP_ID,
-  DEFAULT_TERMINAL_GROUP_ID,
-} from '@/lib/panels/panel-group-ids';
+  addBotWorkTab,
+  awaitBotWorkDefault,
+  takeBotWorkDefault,
+} from '@/lib/panels/bot-work-panel';
+import { DEFAULT_TERMINAL_GROUP_ID } from '@/lib/panels/panel-group-ids';
+import {
+  hiddenChatTarget,
+  revealBotWorkActivity,
+} from '@/lib/panels/open-bot-work-panel';
+import {
+  createWorkspaceSideGroup,
+  workspacePanelGroups,
+} from '@/lib/panels/workspace-side-group';
 import { panelSurfaceForWorktreeKey } from '@/lib/panels/panel-surface';
 import {
   ensureTerminalPanelVisible,
   requestRevealedTerminalPanelSpawn,
 } from '@/lib/panels/terminal-panel-activation';
 import { setWorkspacePanelLayoutMode } from '@/lib/panels/workspace-layout-mode-actions';
-import {
-  emitPreferencesUpdated,
-  subscribePreferencesUpdated,
-} from '@/lib/preferences-events';
+import { emitPreferencesUpdated } from '@/lib/preferences-events';
 import { requestTerminalSpawn } from '@/lib/terminalSpawnRequests';
-import { applyChatWidth } from '@/lib/theme';
-import { useGitHubStore } from '@/stores/githubStore';
+import {
+  raiseActionFailure,
+  worktreeFailurePlace,
+} from '@/stores/actionFailureStore';
 import {
   makeWorktreePanelKey,
   usePanelLayoutStore,
@@ -27,44 +66,95 @@ import {
 import { useTerminalDrawerAttentionStore } from '@/stores/terminalDrawerAttentionStore';
 import { useWorkspaceLayoutModeStore } from '@/stores/workspaceLayoutModeStore';
 import {
-  Menu,
-  TitlebarIconButton,
-  WorkspaceLayoutPicker,
-} from '@canopy/ui-shared';
-import {
-  BottombarHiddenBottomWideIcon,
-  MoreHorizontalIcon,
-  SidebarHiddenRightWideIcon,
-} from '@canopy/ui-shared/icons/AppIcons';
-import {
   useCallback,
+  useContext,
   useEffect,
-  useId,
   useRef,
   useState,
   type JSX,
+  type ReactNode,
 } from 'react';
 import { useShallow } from 'zustand/react/shallow';
 
-/**
- * The chat width as last read or saved. The controls mount again on every
- * switch to a worktree; starting from the known width, the read that
- * confirms it renders nothing, and the menu never shows the other width
- * first.
- */
-let lastKnownChatWidth: 'default' | 'full' = 'default';
-
-function rememberChatWidth(width: unknown): 'default' | 'full' {
-  lastKnownChatWidth = width === 'full' ? 'full' : 'default';
-  return lastKnownChatWidth;
+export function WorkspaceActionsPopover({
+  worktreeId,
+  onOpenWork,
+}: {
+  worktreeId: string;
+  onOpenWork?: () => void;
+}): JSX.Element | null {
+  const workspace = useWorktreeActivity(worktreeId);
+  const anchorRef = useRef<HTMLButtonElement>(null);
+  const [open, setOpen] = useState(false);
+  if (!workspace?.actions && !workspace?.projectSettings && !onOpenWork)
+    return null;
+  return (
+    <>
+      <span className="relative inline-flex">
+        <TitlebarIconButton
+          ref={anchorRef}
+          icon={BulletListIcon}
+          surface="panelChrome"
+          aria-label="Workspace actions"
+          aria-description={onOpenWork ? BOT_WORK_COPY.needsYou : undefined}
+          title="Workspace actions"
+          aria-expanded={open}
+          aria-haspopup="dialog"
+          onClick={() => setOpen(!open)}
+        />
+        {onOpenWork && (
+          <span className="pointer-events-none absolute right-0.5 top-0.5 inline-flex">
+            <Dot
+              tone="attention"
+              data-testid="worktree-activity-card-needs-you"
+            />
+          </span>
+        )}
+      </span>
+      <Popover
+        anchorRef={anchorRef}
+        open={open}
+        onOpenChange={setOpen}
+        placement="bottom-right"
+        aria-label="Workspace actions"
+      >
+        <ActivityCardLayoutContext.Provider value>
+          {workspace?.folder}
+          <div
+            onClick={(event) => {
+              if (
+                event.target instanceof Element &&
+                event.target.closest('button:not([aria-haspopup="menu"])')
+              )
+                setOpen(false);
+            }}
+          >
+            {onOpenWork && (
+              <ActivityActionRow
+                icon={<TaskIcon />}
+                label={BOT_WORK_COPY.openWork}
+                onClick={onOpenWork}
+              />
+            )}
+            {workspace?.projectSettings}
+            {workspace?.actions}
+          </div>
+        </ActivityCardLayoutContext.Provider>
+      </Popover>
+    </>
+  );
 }
 
 interface WorkspaceLayoutControlsProps {
+  leading?: ReactNode;
+  children?: ReactNode;
   projectId: string;
   worktreeId: string;
 }
 
 export function WorkspaceLayoutControls({
+  leading = <CollapsedTitlebarToggle />,
+  children,
   projectId,
   worktreeId,
 }: WorkspaceLayoutControlsProps): JSX.Element {
@@ -76,79 +166,45 @@ export function WorkspaceLayoutControls({
   const layout = usePanelLayoutStore(
     useShallow((state) => state.layouts[worktreeKey]),
   );
-  // The drawer's toggle starts a terminal, which a scope without one hides,
-  // as does a paired task whose computer is offline (CAN-7779).
   const { terminalPty } = useScopeCapabilities({ projectId });
   const opensTerminal =
     terminalPty === true &&
     !pairedTaskBlocksCommand('open-terminal', projectId);
-  const [menuOpen, setMenuOpen] = useState(false);
   const [conversionBusy, setConversionBusy] = useState(false);
-  const [chatWidth, setChatWidth] = useState<'default' | 'full'>(
-    lastKnownChatWidth,
+  const focused = useActivityCardStore(
+    (state) => state.focusedChatPanels[worktreeKey],
   );
-  const [widthBusy, setWidthBusy] = useState(false);
-  useEffect(() => {
-    let active = true;
-    let version = 0;
-    const refresh = (): void => {
-      const request = ++version;
-      void window.api
-        .loadPreferences()
-        .then((prefs) => {
-          if (active && request === version)
-            setChatWidth(rememberChatWidth(prefs.chatWidth));
-        })
-        .catch(() => {
-          /* Keep the last confirmed preference on read failure. */
-        });
-    };
-    refresh();
-    const unsubscribe = window.api.onPreferencesSynced(refresh);
-    const unsubscribeLocal = subscribePreferencesUpdated(refresh);
-    return (): void => {
-      active = false;
-      unsubscribe();
-      unsubscribeLocal();
-    };
-  }, []);
-  const selectChatWidth = async (next: 'default' | 'full'): Promise<void> => {
-    if (widthBusy || next === chatWidth) return;
-    setWidthBusy(true);
-    try {
-      const prefs = await window.api.savePreferences({ chatWidth: next });
-      setChatWidth(rememberChatWidth(prefs.chatWidth));
-      applyChatWidth(prefs.chatWidth);
-      emitPreferencesUpdated(prefs);
-    } catch (error) {
-      useGitHubStore
-        .getState()
-        .addToast("Couldn't change chat width", 'error', undefined, {
-          caught: error,
-        });
-    } finally {
-      setWidthBusy(false);
-    }
-  };
-
-  const triggerRef = useRef<HTMLButtonElement | null>(null);
-  const menuId = useId();
-  const terminal = layout?.groups[DEFAULT_TERMINAL_GROUP_ID];
+  const needsYou = useContext(DesktopBotWorkNeedsYouContext);
+  const activityOpen = useActivityCardStore((state) =>
+    isActivityCardOpen(state, worktreeKey),
+  );
+  const host = activityCardHost(layout, focused);
+  const groups = layout?.groups ?? {};
+  const { root, anchor, terminalId, sideId } = workspacePanelGroups(
+    layout,
+    host?.groupId,
+  );
+  const terminal = groups[terminalId];
   const terminalHasTab = terminal?.tabs.some((tab) => tab.kind === 'terminal');
-  const sidePanel = layout?.groups[DEFAULT_EXTRAS_GROUP_ID];
-  // Early access presses (and highlights) the toggle of each visible panel;
-  // off keeps the original pressed-while-collapsed state and no highlight.
-
-  // Early access is also the inset window layout (see App.tsx).
-
-  const sidePanelVisible = sidePanel !== undefined && !sidePanel.collapsed;
+  const sidePanel = groups[sideId];
+  const isCovered = (groupId: string): boolean =>
+    (layout?.maximizedGroupId ?? groupId) !== groupId;
+  const sidePanelOpen = sidePanel !== undefined && !sidePanel.collapsed;
+  const sidePanelVisible = sidePanelOpen && !isCovered(sideId);
   const terminalVisible =
-    terminal !== undefined && terminalHasTab === true && !terminal.collapsed;
-  // With the pressed highlight carrying the state, early access names each
-  // toggle for its panel instead of the next action.
-  const sidePanelLabel = 'Toggle side panel';
-  const terminalLabel = 'Toggle bottom drawer';
-  const terminalAttentionLabel = 'Terminal running or has unread output';
+    terminal !== undefined &&
+    terminalHasTab === true &&
+    !terminal.collapsed &&
+    !isCovered(terminalId);
+  useWorkspaceDrawers(
+    worktreeKey,
+    children !== undefined ? layout : undefined,
+    anchor,
+    sideId !== anchor ? sideId : undefined,
+    opensTerminal && terminalHasTab && terminalId !== anchor
+      ? terminalId
+      : undefined,
+  );
   const terminalNeedsAttention = useTerminalDrawerAttentionStore((state) => {
     const entry = state.worktrees[worktreeKey];
     const boundTerminalIds = new Set(
@@ -164,49 +220,57 @@ export function WorkspaceLayoutControls({
       ),
     );
   });
+  const terminalStatus =
+    terminal?.collapsed && terminalNeedsAttention
+      ? 'Terminal running or has unread output'
+      : undefined;
   useEffect(() => {
     useTerminalDrawerAttentionStore
       .getState()
       .setCollapsed(worktreeKey, Boolean(terminal?.collapsed));
   }, [terminal?.collapsed, worktreeKey]);
 
-  const reportFailure = useCallback(() => {
-    useGitHubStore.getState().addToast("Couldn't switch layout mode", 'error');
-  }, []);
-
-  // Early access: the mode picked here is also what new worktrees start in
-  // (Settings → Display → Project layout), so the last choice carries over.
-  // A failed save keeps the worktree's switch; the setting just stays as it
-  // was.
   const rememberDefaultMode = useCallback(
     (next: 'minimal' | 'advanced'): void => {
       void window.api
         .savePreferences({ workspaceDefaultLayoutMode: next })
         .then(emitPreferencesUpdated)
-        .catch(() => {
-          /* The default keeps its last saved value. */
-        });
+        .catch(() => {});
     },
     [],
   );
 
   const selectMode = useCallback(
-    (next: 'minimal' | 'advanced'): void => {
+    async (next: 'minimal' | 'advanced'): Promise<void> => {
       if (conversionBusy || next === mode) return;
       const settle = (changed: boolean): void => {
         if (changed) rememberDefaultMode(next);
-        else reportFailure();
+        else
+          raiseActionFailure(worktreeFailurePlace({ projectId, worktreeId }), {
+            source: 'layout-switch-mode',
+            message: "Couldn't switch the layout.",
+            retry: () => selectMode(next),
+          });
       };
       if (next === 'advanced') {
-        void setWorkspacePanelLayoutMode(worktreeKey, 'advanced').then(settle);
+        settle(await setWorkspacePanelLayoutMode(worktreeKey, 'advanced'));
         return;
       }
       setConversionBusy(true);
-      void setWorkspacePanelLayoutMode(worktreeKey, 'minimal')
-        .then(settle)
-        .finally(() => setConversionBusy(false));
+      try {
+        settle(await setWorkspacePanelLayoutMode(worktreeKey, 'minimal'));
+      } finally {
+        setConversionBusy(false);
+      }
     },
-    [conversionBusy, mode, rememberDefaultMode, reportFailure, worktreeKey],
+    [
+      conversionBusy,
+      mode,
+      projectId,
+      rememberDefaultMode,
+      worktreeId,
+      worktreeKey,
+    ],
   );
 
   const restoreMaximizedGroup = (): void => {
@@ -224,11 +288,9 @@ export function WorkspaceLayoutControls({
     if (!group) return;
     if (collapsed && group.collapsed === undefined) {
       store.collapseGroup(worktreeKey, groupId);
-    } else if (!collapsed && group.collapsed !== undefined) {
+    } else if (!collapsed) {
       store.expandGroup(worktreeKey, groupId);
-      // Explicit toggle gesture: the minimal-mode Bottom Drawer button and
-      // the advanced-mode group toggles. A no-op for non-terminal and
-      // already-bound tabs.
+      store.focusGroup(worktreeKey, groupId);
       requestRevealedTerminalPanelSpawn(
         projectId,
         worktreeId,
@@ -247,79 +309,56 @@ export function WorkspaceLayoutControls({
   };
 
   const toggleTerminal = (): void => {
-    if (terminal && terminalHasTab) {
-      setGroupCollapsed(
-        DEFAULT_TERMINAL_GROUP_ID,
-        terminal.collapsed === undefined,
-      );
+    if (terminal && terminalHasTab && terminalId !== anchor) {
+      setGroupCollapsed(terminalId, terminalVisible);
       return;
     }
     restoreMaximizedGroup();
-    const location = ensureTerminalPanelVisible(worktreeKey);
-    if (location === null) return;
-    // Target and stamp it like every other panel-shaped gesture: an
-    // untargeted request is claimable by any terminal surface in the layout
-    // and is retained forever, so one left unclaimed here would fire on a
-    // later PASSIVE activation (CAN-2309).
-    requestTerminalSpawn({
-      projectId,
-      worktreeId,
-      layoutKey: location.layoutKey,
-      panelId: location.panelId,
-      mode: 'ensure',
-      requestedAt: Date.now(),
-    });
+    openWorkspaceTerminal(projectId, worktreeId);
   };
 
-  const saveDefault = (): void => {
-    // The menu opts out of closeOnSelect for its layout choices, so this
-    // closing action returns focus to the trigger itself.
-    setMenuOpen(false);
-    triggerRef.current?.focus();
-    void saveCurrentLayoutAsDefault(worktreeKey).then((ok) => {
-      const success =
-        panelSurfaceForWorktreeKey(worktreeKey) === 'cowork'
-          ? 'Saved current layout as the default for Cowork projects'
-          : 'Saved current layout as the default for new worktrees';
-      useGitHubStore
-        .getState()
-        .addToast(
-          ok ? success : 'Could not save the default layout',
-          ok ? 'success' : 'error',
-        );
-    });
+  const toggleSide = (): void => {
+    const showsWork = sidePanelOpen ? null : takeBotWorkDefault(worktreeKey);
+    if (sidePanel) {
+      if (showsWork === 'now') addBotWorkTab(worktreeKey, sideId);
+      setGroupCollapsed(sideId, sidePanelVisible);
+      if (showsWork === 'after-flags') awaitBotWorkDefault(worktreeKey, sideId);
+      return;
+    }
+    restoreMaximizedGroup();
+    const created = createWorkspaceSideGroup(
+      worktreeKey,
+      root ?? anchor,
+      showsWork === 'now',
+    );
+    if (created === null) return;
+    if (showsWork === 'now') addBotWorkTab(worktreeKey, created);
+    usePanelLayoutStore.getState().focusGroup(worktreeKey, root ?? anchor);
+    if (showsWork === 'after-flags') awaitBotWorkDefault(worktreeKey, created);
   };
 
-  if (modeEntry === undefined || modeEntry.status === 'loading') {
+  if (
+    children === undefined &&
+    (modeEntry === undefined || modeEntry.status === 'loading')
+  ) {
     return <div data-testid="workspace-layout-controls-loading" />;
   }
 
-  // Early access puts the Side Panel toggle after the terminal toggle, at the
-  // end nearest the Side Panel; off keeps the original order.
-  const sidePanelToggle = (
-    <TitlebarIconButton
-      data-testid="workspace-layout-side-panel-toggle"
-      icon={SidebarHiddenRightWideIcon}
-      onClick={() =>
-        setGroupCollapsed(
-          DEFAULT_EXTRAS_GROUP_ID,
-          sidePanel?.collapsed === undefined,
-        )
-      }
-      aria-label={sidePanelLabel}
-      aria-pressed={sidePanelVisible}
-      title={sidePanelLabel}
-    />
-  );
+  const drawers: WorkspacePanelOptions = {
+    ...(opensTerminal
+      ? {
+          terminal: {
+            shown: terminalVisible,
+            toggle: toggleTerminal,
+            status: terminalStatus,
+          },
+        }
+      : {}),
+    side: { shown: sidePanelVisible, toggle: toggleSide },
+  };
 
-  return (
-    <div
-      // Early access (the inset layout): 1px further out than the bar's 9px
-      // end padding, so the last control sits 8px from the window edge.
-      className={`electron-no-drag inline-flex items-center${' -mr-px'}`}
-    >
-      {/* Activity first: the panel toggles stay together at the end, nearest
-          their panels. */}
+  const toggles = (
+    <div className="electron-no-drag inline-flex items-center">
       <ActivityCardToggle projectId={projectId} worktreeId={worktreeId} />
       <span
         className="workspace-layout-toggle-reveal"
@@ -328,77 +367,148 @@ export function WorkspaceLayoutControls({
         aria-hidden={mode !== 'minimal'}
         inert={mode !== 'minimal'}
       >
-        <span
-          className="workspace-layout-toggle-reveal-content"
-          data-highlight-pressed={true}
-        >
-          {null}
-          {opensTerminal && (
-            <span className="relative inline-flex">
-              <TitlebarIconButton
-                data-testid="workspace-layout-terminal-toggle"
-                icon={BottombarHiddenBottomWideIcon}
-                onClick={toggleTerminal}
-                aria-label={terminalLabel}
-                aria-pressed={terminalVisible}
-                title={
-                  terminal?.collapsed && terminalNeedsAttention
-                    ? terminalAttentionLabel
-                    : terminalLabel
-                }
-              />
-              {terminal && terminal.collapsed && terminalNeedsAttention && (
-                <span
-                  className="absolute right-0.5 top-0.5 inline-flex"
-                  role="status"
-                  title={terminalAttentionLabel}
-                >
-                  <Dot
-                    tone="attention"
-                    size="large"
-                    data-testid="workspace-layout-terminal-attention"
-                    label={terminalAttentionLabel}
-                  />
-                </span>
-              )}
-            </span>
-          )}
-          {sidePanelToggle}
+        <span className="workspace-layout-toggle-reveal-content">
+          <WorkspacePanelToggles {...drawers} />
         </span>
       </span>
-      <TitlebarIconButton
-        ref={triggerRef}
-        data-testid="worktree-top-save-layout-default"
-        onClick={() => setMenuOpen((open) => !open)}
-        icon={MoreHorizontalIcon}
-        aria-haspopup="menu"
-        aria-expanded={menuOpen}
-        aria-controls={menuOpen ? menuId : undefined}
-        aria-label="Layout options"
-        title="Layout options"
-      />
-      <Menu
-        id={menuId}
-        open={menuOpen}
-        closeOnSelect={false}
-        onOpenChange={setMenuOpen}
-        anchorRef={triggerRef}
-        placement="bottom-right"
-        aria-label="Layout options"
-        data-testid="save-layout-default-menu"
-        className="w-64"
-      >
-        <WorkspaceLayoutPicker
-          mode={mode}
-          chatWidth={chatWidth}
-          disabled={conversionBusy || widthBusy}
-          onModeChange={selectMode}
-          onChatWidthChange={(next) => {
-            void selectChatWidth(next);
-          }}
-          onSaveDefault={saveDefault}
-        />
-      </Menu>
     </div>
+  );
+  const named = namedLayoutsFor(worktreeKey);
+  const cowork = panelSurfaceForWorktreeKey(worktreeKey) === 'cowork';
+  const layouts: WorkspaceLayouts = {
+    scope: worktreeKey,
+    saveHint: cowork
+      ? 'Save for Cowork projects on this computer'
+      : 'Save for worktrees on this computer',
+    applyWarning:
+      'Panels and separate windows outside this layout will close, including their terminal sessions.',
+    previous: {
+      label: cowork ? 'Cowork default' : 'Worktree default',
+      read: async () =>
+        (
+          await import('@/lib/panels/persistence-bridge')
+        ).readWorkspaceDefaultId(worktreeKey),
+    },
+    makeDefault: {
+      label: cowork ? 'Use for new Cowork projects' : 'Use for new worktrees',
+      save: async (id) =>
+        (await import('@/lib/panels/persistence-bridge')).setWorkspaceDefault(
+          worktreeKey,
+          id,
+        ),
+    },
+    selection: named.selection,
+    list: named.list,
+    save: (name) => named.add(name, captureLayoutTemplate(worktreeKey)),
+    rename: named.rename,
+    remove: named.remove,
+    apply: async (target) =>
+      (await import('@/lib/panels/persistence-bridge')).resetLayoutToDefault(
+        worktreeKey,
+        target,
+      ),
+  };
+  const layoutTools = (
+    <WorkspaceLayoutTools
+      key={worktreeKey}
+      layouts={layouts}
+      modePicker={{
+        mode,
+        disabled: conversionBusy,
+        onModeChange: (next): void => void selectMode(next),
+      }}
+    />
+  );
+  if (children !== undefined) {
+    const showActivity =
+      host !== null ||
+      (needsYou &&
+        layout !== undefined &&
+        hiddenChatTarget(layout, focused) !== undefined);
+    const revealWork = (): void => {
+      void revealBotWorkActivity(worktreeKey).catch(reportClientAppError);
+    };
+    const options: WorkspacePanelOptions = {
+      ...(showActivity
+        ? {
+            activity: {
+              shown: host !== null && activityOpen,
+              toggle: host
+                ? () =>
+                    useActivityCardStore.getState().setCardShown(!activityOpen)
+                : revealWork,
+              controls: ACTIVITY_CARD_ELEMENT_ID,
+              ...(needsYou ? { attention: BOT_WORK_COPY.needsYou } : {}),
+            },
+          }
+        : {}),
+      ...drawers,
+    };
+    return (
+      <WorkspaceChrome.Provider
+        value={{
+          groupId: anchor,
+          leadingGroupId:
+            layout?.maximizedGroupId ??
+            layout?.viewModel.groups.find((group) => !group.collapsed)?.groupId,
+          leading,
+          toggles: (
+            <>
+              {cowork && !showActivity && (
+                <WorkspaceActionsPopover
+                  key={worktreeKey}
+                  worktreeId={worktreeId}
+                  {...(needsYou ? { onOpenWork: revealWork } : {})}
+                />
+              )}
+              <WorkspacePanelToggles {...options} />
+              {cowork && layoutTools}
+            </>
+          ),
+          layouts: cowork ? undefined : layouts,
+        }}
+      >
+        {children}
+      </WorkspaceChrome.Provider>
+    );
+  }
+  return (
+    <div className="electron-no-drag -mr-px inline-flex items-center">
+      {toggles}
+      {layoutTools}
+    </div>
+  );
+}
+
+function openWorkspaceTerminal(projectId: string, worktreeId: string): void {
+  const worktreeKey = makeWorktreePanelKey(projectId, worktreeId);
+  const location = ensureTerminalPanelVisible(worktreeKey);
+  if (!location) return;
+  requestTerminalSpawn({
+    projectId,
+    worktreeId,
+    layoutKey: location.layoutKey,
+    panelId: location.panelId,
+    mode: 'ensure',
+    requestedAt: Date.now(),
+  });
+}
+
+export function TerminalActivityAction({
+  projectId,
+  worktreeId,
+}: WorkspaceLayoutControlsProps): JSX.Element | null {
+  const { terminalPty } = useScopeCapabilities({ projectId });
+  if (
+    terminalPty !== true ||
+    pairedTaskBlocksCommand('open-terminal', projectId)
+  )
+    return null;
+  return (
+    <ActivityActionRow
+      icon={<TerminalIcon />}
+      label="Open terminal"
+      onClick={() => openWorkspaceTerminal(projectId, worktreeId)}
+    />
   );
 }

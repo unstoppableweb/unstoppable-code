@@ -24,20 +24,13 @@ import type {
   W5WorkspaceManifestView,
 } from './ports';
 
-/** The caller of a repository add or removal (CAN-3819). */
 export type WorkspaceRepositorySource =
-  /** `workspace:add-repo` and `workspace:remove-repo`. */
   | 'workspace_settings'
-  /** A temporary combine adding a repository to its source workspace. */
   | 'temporary_combine'
-  /** A shared-container fork binding a cloned repository. */
   | 'shared_container_fork'
-  /** The organization multi-repo sync undoing a change it could not sync. */
   | 'organization_sync_revert';
 
-/** A repository to add; its id and name are derived when omitted. */
 export interface WorkspaceRepositoryCandidate {
-  /** Absolute path of a Git repository. */
   repoPath: string;
   id?: string;
   name?: string;
@@ -45,11 +38,6 @@ export interface WorkspaceRepositoryCandidate {
   manifestUrl?: string;
 }
 
-/**
- * `core.workspace.repository.add`. A new repository is added after the
- * others; the organization sync revert puts back the repository its removal
- * took out, at the position it had.
- */
 export type WorkspaceRepositoryAddRequest = W5BoundaryOptions &
   (
     | {
@@ -64,12 +52,6 @@ export type WorkspaceRepositoryAddRequest = W5BoundaryOptions &
       }
   );
 
-/**
- * A new repository a host's caller names by an opaque reference, such as a
- * picker selection (W5d1). A keyed fingerprint covers the request as sent,
- * never a path, and the host resolves the reference only for a new decision,
- * so a retry replays after the reference expired or was rebound.
- */
 export type WorkspaceRepositoryReferenceAddRequest = W5BoundaryOptions & {
   workspaceId: string;
   source: Exclude<WorkspaceRepositorySource, 'organization_sync_revert'>;
@@ -78,7 +60,6 @@ export type WorkspaceRepositoryReferenceAddRequest = W5BoundaryOptions & {
   };
 };
 
-/** `core.workspace.repository.remove`. */
 export interface WorkspaceRepositoryRemoveRequest extends W5BoundaryOptions {
   workspaceId: string;
   repoId: string;
@@ -88,13 +69,11 @@ export interface WorkspaceRepositoryRemoveRequest extends W5BoundaryOptions {
   >;
 }
 
-/** The added or restored repository, as its keyed outcome saves it. */
 export type WorkspaceRepositoryAddOutcome = W5ManifestRepositoryView & {
   scriptActionsOperationId?: string;
 };
 
 export interface WorkspaceRepositoryRemoveOutcome {
-  /** The removed repository, or `null` when the workspace did not have it. */
   removed: W5ManifestRepositoryView | null;
 }
 
@@ -105,10 +84,8 @@ export type WorkspaceRepositoryRefusal =
   | 'not-multi-repo'
   | 'duplicate'
   | 'configuration-unavailable'
-  /** A host's wire refusal of a workspace the organization sync covers. */
   | 'organization-owned';
 
-/** The repository change was refused before anything was written. */
 export class WorkspaceRepositoryRefusedError extends Error {
   constructor(
     readonly reason: WorkspaceRepositoryRefusal,
@@ -119,46 +96,27 @@ export class WorkspaceRepositoryRefusedError extends Error {
   }
 }
 
-/** Each request variant without its boundary options. */
 export type WithoutBoundaryOptions<T> = T extends unknown
   ? Omit<T, 'expectedRevision' | 'idempotencyKey'>
   : never;
 
-/** The fixed receipt caller source. */
 export type WorkspaceRepositoryCommandSource = 'workspace-repository';
 
 export interface WorkspaceRepositoryCommandHost extends W5WorkspaceCommandHost<WorkspaceRepositoryCommandSource> {
   manifest: W5WorkspaceManifestEditor;
   storage: Pick<W5WorkspaceCommandStorage, 'manifest'>;
-  /** Whether a host path is a Git repository. */
   isRepository: (repoPath: string) => Promise<boolean>;
-  /**
-   * Repository folder names in the workspace's worktree checkouts, so a new
-   * id never names an existing checkout.
-   */
   checkoutRepoIds: (workspaceId: string) => Promise<Iterable<string>>;
-  /** Inside the change's scope, after a new repository was staged. */
   afterAdd: (
     workspaceId: string,
     repository: W5ManifestRepositoryView,
   ) => Promise<WorkspaceRepositoryAddOutcome>;
   addOutcome: W5OutcomeParser<WorkspaceRepositoryAddOutcome>;
   removeOutcome: W5OutcomeParser<WorkspaceRepositoryRemoveOutcome>;
-  /**
-   * Checks the manifest read inside the write queue before a change applies;
-   * a `WorkspaceRepositoryRefusedError` it throws refuses with nothing
-   * written.
-   */
   admitManifestRead?: (
     workspaceId: string,
     view: W5WorkspaceManifestView,
   ) => void;
-  /**
-   * What a keyed `add` or `remove` fingerprint covers; defaults to the request
-   * without its boundary options. A host that keeps paths out of its receipts
-   * hashes the path's fingerprint instead (W5d1). `addReferenced` holds no
-   * path, so its request is fingerprinted as sent.
-   */
   keyedParameters?: (
     parameters: WithoutBoundaryOptions<
       WorkspaceRepositoryAddRequest | WorkspaceRepositoryRemoveRequest
@@ -167,16 +125,10 @@ export interface WorkspaceRepositoryCommandHost extends W5WorkspaceCommandHost<W
 }
 
 export interface WorkspaceRepositoryCommands {
-  /** `parent` joins a composition's commit instead of deciding alone. */
   add(
     request: WorkspaceRepositoryAddRequest,
     parent?: W5CommitOptions,
   ): Promise<WorkspaceRepositoryAddOutcome>;
-  /**
-   * A standalone `add` of a referenced repository. `resolveRepoPath` runs only
-   * when no saved outcome replays, under the key's reservation; a keyed
-   * attempt's resolution or path refusal releases the key.
-   */
   addReferenced(
     request: WorkspaceRepositoryReferenceAddRequest,
     resolveRepoPath: () => Promise<string>,
@@ -209,17 +161,6 @@ function assertStandaloneOptions(
     );
 }
 
-/**
- * `core.workspace.repository.add` and `.remove` (CAN-3819) over the host's
- * manifest editor. Adding a Git repository to a multi-repo workspace runs the
- * type and duplicate checks, the id allocation and the write on one read
- * inside the workspace's manifest write queue, so a concurrent repository,
- * settings or ownership change is kept; a removal leaves a workspace that does
- * not have the repository unwritten. A workspace without a manifest is
- * refused instead of being created, and an unreadable manifest is refused and
- * left as it is. Standalone changes decide the workspace revision, files and
- * keyed outcome together; a composition passes its own commit.
- */
 export function createWorkspaceRepositoryCommands(
   host: WorkspaceRepositoryCommandHost,
 ): WorkspaceRepositoryCommands {
@@ -230,10 +171,6 @@ export function createWorkspaceRepositoryCommands(
   const locks = createW5CompositionLocks(host.paths);
   const boundaryStep = createW5BoundaryStep(host.withCommit);
 
-  /**
-   * Applies a repository change to the manifest read inside the workspace's
-   * write queue.
-   */
   async function editRepositories<T>(
     workspaceId: string,
     apply: (
@@ -314,7 +251,6 @@ export function createWorkspaceRepositoryCommands(
     });
   }
 
-  /** What a keyed add or remove's fingerprint covers. */
   function keyedParameters(
     request: WorkspaceRepositoryAddRequest | WorkspaceRepositoryRemoveRequest,
   ): () => unknown {
@@ -422,8 +358,6 @@ export function createWorkspaceRepositoryCommands(
     host.validateId(workspaceId, 'workspaceId');
     const { id, name, source, manifestUrl } = request.repository;
     let candidate: WorkspaceRepositoryCandidate | undefined;
-    // Under the key's reservation, so a concurrent duplicate never redeems a
-    // one-time reference twice.
     const reservedAdmit = async (): Promise<void> => {
       candidate = {
         repoPath: await resolveRepoPath(),

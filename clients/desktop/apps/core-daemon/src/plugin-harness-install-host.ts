@@ -48,28 +48,12 @@ import type {
 } from '@canopy/protocol/plugins';
 import { BUILT_IN_SKILL_SOURCE_ID } from '@canopy/protocol/skills';
 
-/*
- * CAN-9911: One Add for every harness (CAN-6816), Try again and every other
- * write to `<data>/plugin-harness-installs.json` and `<data>/plugin-stand-ins.json`
- * on the daemon, their one writer. The daemon checks each harness against the
- * installed copy its session reads (this data root's plugin cache and skill
- * folders, read only), commits the record and the stand-in link, and keeps
- * the uninstall marks every commit checks. Electron main reads both files,
- * sends what only it can work out (the set-up checks over its harness probes,
- * the companion rule over its served catalog) with each request, and runs the
- * provider effects it alone may run (fetching and uninstalling copies, and
- * putting a removed copy back before Try again). Nothing here fetches, reads
- * a credential or reads an environment value.
- */
-
-/** The shared record disk over this host's owner lock and folder flush. */
 const daemonDisk: HarnessInstallStoreDisk = createHarnessInstallNodeDisk({
   ensurePrivateLockDirectory,
   withOwnerLockFile,
   flushDirectory,
 });
 
-/** The source ids that name the bundled skills (the skill store's rule). */
 function builtinSkillSourceIds(brand: string | undefined): Set<string> {
   return new Set([
     BUILT_IN_SKILL_SOURCE_ID,
@@ -79,7 +63,6 @@ function builtinSkillSourceIds(brand: string | undefined): Set<string> {
   ]);
 }
 
-/** A refusal main shows as it is; nothing was written. */
 function refusal(message: string): CanopyOperationError {
   return new CanopyOperationError({
     kind: 'failed_precondition',
@@ -89,13 +72,8 @@ function refusal(message: string): CanopyOperationError {
   });
 }
 
-/** The lock timeout the record disk throws; nothing was written then. */
 const LOCK_BUSY = 'Another app process is saving these install records.';
 
-/**
- * A stated refusal keeps its text; a newer record file and a busy write lock
- * say so; any other failure is stated without its detail (paths stay here).
- */
 async function stated<T>(run: () => Promise<T>): Promise<T> {
   try {
     return await run();
@@ -112,7 +90,6 @@ async function stated<T>(run: () => Promise<T>): Promise<T> {
   }
 }
 
-/** The portable record a reply carries. */
 function wire(
   record: ItemHarnessInstalls,
 ): CatalogPluginHarnessRecordsUpdateResult['record'] {
@@ -122,11 +99,8 @@ function wire(
 export interface DaemonPluginHarnessInstallHostOptions {
   readonly dataRoot: string;
   readonly os: NodeJS.Platform;
-  /** The brand's internal name, which a bundled skill's source id may carry. */
   readonly brand?: string;
-  /** The bundled skills this daemon resolves; `undefined` when it has none. */
   readonly bundledSkillsDir: () => string | undefined;
-  /** This daemon's preferences document (the Codex compatibility opt-outs). */
   readonly readPreferences: () => Promise<{
     readonly codexCompatDisabledPlugins?: readonly string[];
   }>;
@@ -172,9 +146,6 @@ export function createDaemonPluginHarnessInstallHost(
         skillName,
       ),
   };
-  // The rows main's cache-only read serves: the current catalog without the
-  // legacy Codex chat marketplace, with the Codex compatibility opt-outs.
-  // Unreadable is not empty: no item is found then.
   const catalog = async (): Promise<readonly MarketplaceInfo[] | undefined> => {
     const read = await readPluginCatalogUnobservedAsync(
       join(options.dataRoot, 'plugins-cache.json'),
@@ -251,8 +222,6 @@ export function createDaemonPluginHarnessInstallHost(
       stated(async (): Promise<CatalogPluginHarnessRecordsUpdateResult> => {
         switch (change.kind) {
           case 'resync': {
-            // Rows served next read the updated copies, not a digest from
-            // before the update.
             forgetHarnessCopyFingerprints();
             const operation = forOperation();
             let synced = 0;
@@ -265,8 +234,6 @@ export function createDaemonPluginHarnessInstallHost(
                 );
                 if (outcome.kind === 'synced') synced += 1;
               } catch (error) {
-                // One item's failure leaves its record as it is; the row
-                // shows any copy left out of date with Try again.
                 log(
                   `Could not update an install record: ${error instanceof Error ? error.name : 'unknown'}`,
                 );

@@ -1,17 +1,3 @@
-// Pure structural detection of provider usage/rate-limit frames.
-//
-// Moved here from `apps/desktop-app/src/main/agents/ai-credits-quota-state.ts`
-// (which re-exports them) so the browser-safe portal projection can suppress
-// these frames without a second hand-maintained copy of the
-// `assistant+error | result+429 | codex rate_limit` rule — the same
-// one-place-only principle as `isNoBillingSourceFailureEvent` (CAN-2413).
-// The desktop renders these frames as the composer usage-limit banner, never
-// as transcript rows; the portal mirrors that via
-// `RemoteControlChatSummaryEntity.usageLimit` (CAN-2601). That includes the synthetic
-// `codex_error` result codex-session emits after a usage-limit failure, which
-// the transcript reducer also keeps banner-only (CAN-4564). Keep these rules in
-// sync with the Codex handlers in `@canopy/agent-transcript`'s parser.
-
 import { isAiCreditsFailureEventShape } from '../lib/transcript-parser';
 import {
   isClaudeAuthenticationFailureMessage,
@@ -65,26 +51,6 @@ function findNumericReset(value: unknown, depth = 0): number | undefined {
   return undefined;
 }
 
-/**
- * Detect a Claude usage-limit signal on a raw emitted SDK event. Mirrors the
- * renderer detection in `transcript-parser.ts` (the structured `assistant`
- * `error: 'rate_limit'` union and the `result` `is_error` + `api_error_status
- * === 429` shape) — keep the two in sync. These events carry no reset time;
- * Claude reports it on a separate `rate_limit_event`, read by
- * {@link readClaudeQuotaResetsAt}.
- *
- * Only a genuine upstream `429` (or Claude's own `error: 'rate_limit'`
- * classification) counts as a usage limit. Canopy's llm-proxy deliberately does
- * NOT emit `429` for its own transient per-account concurrency guard — it uses
- * the distinct, retryable status from `AI_CREDITS_CONCURRENCY_GUARD` (503,
- * defined in `@canopy/protocol`) precisely so a "request already in progress"
- * collision is never misclassified
- * here as a provider usage limit and does not trip the on-quota fallback
- * (CAN-838). The SDK only surfaces the HTTP status to us, so the status is the
- * discriminator: keep this keyed on `429` and never widen it to other statuses.
- * An explicitly recognized authentication message still wins over 429 so an
- * expired OAuth session never trips quota routing or the usage banner.
- */
 export function detectClaudeQuotaReached(event: unknown): boolean {
   if (!isRecord(event)) return false;
   return (
@@ -96,11 +62,6 @@ export function detectClaudeQuotaReached(event: unknown): boolean {
   );
 }
 
-/**
- * Reset time (ms since epoch) from a Claude SDK `rate_limit_event` whose
- * limit was rejected. Warnings, missing reset times and malformed payloads
- * return `undefined`. The SDK reports epoch seconds; milliseconds also work.
- */
 export function readClaudeQuotaResetsAt(event: unknown): number | undefined {
   if (!isRecord(event) || event.type !== 'rate_limit_event') return undefined;
   const info = event.rate_limit_info;
@@ -110,13 +71,6 @@ export function readClaudeQuotaResetsAt(event: unknown): number | undefined {
     : undefined;
 }
 
-/**
- * Detect a Codex usage-limit signal on a raw emitted event
- * (`{ type: 'codex', event: {...} }`). Covers the proactive
- * `rate_limit.reached` snapshot plus the reactive `turn.failed` / `error`
- * `usageLimitExceeded` paths, mirroring `transcript-parser.ts` — keep in sync.
- * Returns the first reset time the event carries, normalized to ms.
- */
 export function detectCodexQuotaReached(event: unknown): {
   reached: boolean;
   resetsAt?: number;
@@ -141,15 +95,6 @@ export function detectCodexQuotaReached(event: unknown): {
   };
 }
 
-/**
- * codex-session's synthetic terminal `result` for a usage-limit turn failure.
- * Deliberately not part of {@link detectCodexQuotaReached}: the native
- * `turn.failed` / `error` frame already drove routing and usage-limit
- * recording, so matching the result there would record the failure twice.
- * Dropping it is safe because the result only carries `codexErrorInfo` after
- * the app-server client has emitted that native frame, so the Portal banner
- * state never depends on this result.
- */
 function isCodexUsageLimitResultFrame(event: unknown): boolean {
   return (
     isRecord(event) &&
@@ -160,11 +105,6 @@ function isCodexUsageLimitResultFrame(event: unknown): boolean {
   );
 }
 
-/**
- * True when a raw provider frame is a usage/rate-limit signal for either
- * provider — the portal projection's "this is banner state, not a transcript
- * message" discriminator.
- */
 export function isProviderUsageLimitFrame(event: unknown): boolean {
   return (
     detectClaudeQuotaReached(event) ||
@@ -173,7 +113,6 @@ export function isProviderUsageLimitFrame(event: unknown): boolean {
   );
 }
 
-/** Surviving markers, stamps and explicit classifications block inference, even malformed bodies. */
 export function hasClaudeProxyFailureEvidence(
   value: unknown,
   depth = 0,
@@ -203,8 +142,6 @@ export function hasClaudeProxyFailureEvidence(
           'server_error',
           'overloaded_error',
           'oauth_organization_forbidden',
-          // Current SDKAssistantMessageError alternatives to billing_error
-          // and unknown remain authoritative even if result text conflicts.
           'oauth_org_not_allowed',
           'account_on_hold',
           'verification_required',
@@ -222,8 +159,6 @@ export function hasClaudeProxyFailureEvidence(
 }
 
 function claudeHostedErrorMessage(event: UnknownRecord): string | undefined {
-  // Result wins, just as in claudeResultErrorMessage. errors[] alone deliberately
-  // cannot establish this refusal. Structured/direct messages precede SDK enums.
   if (typeof event.result === 'string' && event.result.trim())
     return event.result;
   if (
@@ -247,10 +182,6 @@ function claudeHostedErrorMessage(event: UnknownRecord): string | undefined {
   return typeof event.error === 'string' ? event.error : undefined;
 }
 
-/**
- * Claude refusal detection, including SDK frames whose HTTP body was stripped.
- * Main must gate on the hosted route actually used; status cannot prove it.
- */
 export function detectClaudeHostedNoBillingSource(
   event: unknown,
 ): CanopyProxyError | null {
@@ -265,8 +196,6 @@ export function detectClaudeHostedNoBillingSource(
         ? Number(renderedStatus[1])
         : undefined;
   const parsed = message ? parseCanopyProxyError(message) : null;
-  // A surviving explicit code wins, including unknown codes' generic fallback.
-  // When only the marker survives, the trusted HTTP status restores recovery.
   if (
     parsed &&
     (parsed.code !== 'proxy_internal_error' || /"code"\s*:/.test(message ?? ''))
@@ -287,11 +216,6 @@ export function detectClaudeHostedNoBillingSource(
     message !== prefixedMessage
   )
     return null;
-  // The harness never puts `api_error_status` on its synthetic assistant error
-  // frame, only on the terminal result. That frame is persisted and rendered
-  // too, so it must be normalized with the result; its exact rendered prefix is
-  // the same text-derived status fallback `readClaudeApiErrorStatus` applies to
-  // `result`, and a present status field still takes precedence.
   const billingStatus =
     event.type === 'assistant' && !('api_error_status' in event)
       ? message === prefixedMessage
@@ -299,7 +223,6 @@ export function detectClaudeHostedNoBillingSource(
         : undefined
       : readClaudeApiErrorStatus(event);
   if (billingStatus !== 402) return null;
-  // A structured status must not override a conflicting rendered status.
   if (typeof event.result === 'string') {
     const renderedStatus = /^API Error: (\d{3})\b/.exec(event.result.trim());
     if (renderedStatus && renderedStatus[1] !== '402') return null;

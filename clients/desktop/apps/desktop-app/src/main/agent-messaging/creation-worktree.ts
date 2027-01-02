@@ -1,4 +1,5 @@
 import { IPC_CHANNELS, type TaskCreator } from '@canopy/desktop-shared/types';
+import { needsRepairEventFor } from '../app-advisor/presentation-held-back';
 import { AgentChatSendError } from './send-orchestration';
 import { getMainWindow } from '../lib/main-window-focus';
 import { startProjectWorktreePostCreateSetup } from '../lib/project-worktree-runtime';
@@ -9,19 +10,14 @@ import { startWorkspaceWorktreePostCreateSetup } from '../lib/workspace-worktree
 import { createWorktreeFromSelection } from '../lib/worktree-creation';
 import { WorktreeCreationRefusedError } from '@canopy/core-runtime/node/worktree/worktree-creation-selection';
 
-/**
- * Create a code task's worktree through the main-owned creation boundary, as
- * the renderer's own create does: Git setup and setup scripts finish in the
- * background, and the window hears about the new row and its readiness.
- */
 export async function createAgentTaskWorktree(input: {
   projectId: string;
   workspaceKind: 'single-repo' | 'multi-repo';
   branchName?: string;
   baseBranch?: string;
   baseTaskId?: string;
-  /** BOTS-21: the creating Bot, from the trusted caller only. */
   createdBy?: TaskCreator;
+  background?: true;
 }): Promise<string> {
   let outcome;
   try {
@@ -50,7 +46,7 @@ export async function createAgentTaskWorktree(input: {
         sendToWindow(
           getMainWindow(),
           IPC_CHANNELS.worktreeNeedsRepair,
-          payload,
+          needsRepairEventFor(payload, input.background === true),
         ),
     });
   } catch (error) {

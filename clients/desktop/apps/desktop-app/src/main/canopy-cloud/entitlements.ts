@@ -1,12 +1,3 @@
-// ---------------------------------------------------------------------------
-// Entitlements probe.
-//
-// A minimal, dependency-light read of the connected account's billing
-// capabilities via `GET /api/v1/entitlements` (CAN-1037 / T21), without the
-// full `loadCanopyCloudAiCredits` balance/landing-URL surface. Kept as a leaf
-// module (only the cloud client) to avoid import cycles with `ipc/settings`.
-// ---------------------------------------------------------------------------
-
 import {
   can,
   AI_CREDITS_WORK_OWNER_HEADER,
@@ -19,21 +10,6 @@ import {
 } from '@canopy/protocol';
 import { CanopyCloudClientError, requestCanopyCloudJson } from './client';
 
-/**
- * What one entitlements response said about personal model-library access.
- *
- * Three answers that must not be collapsed, because each has a different
- * consequence downstream:
- *
- * - `reported`: the server sent a recognized value. Authoritative.
- * - `not-reported`: a SUCCESSFUL response from a server that predates the
- *   field. Callers fall back to the guest rules that server enforces (guest is
- *   limited to the allowlist, a signed-in account is unlocked).
- * - `invalid`: the field was present but unrecognized. Never guessed at and
- *   never treated as `not-reported`: a newer server may have added a value this
- *   build cannot read, and silently unlocking on it would be a client-side
- *   widening the server did not grant.
- */
 export type ModelLibraryAccessRead =
   | { readonly status: 'reported'; readonly access: ModelLibraryAccess }
   | { readonly status: 'not-reported' }
@@ -75,28 +51,10 @@ function readWorkModelLibraryAccess(
   return readModelLibraryAccess(value.access);
 }
 
-/**
- * Projection of the entitlements endpoint: the display fields the sidebar
- * subscription pill needs (plan / trial / manageable org) plus a plain
- * projection of the `data_sync_control` capability, which no longer gates
- * sharing on the desktop. Never throws:
- *
- * - `{ resolved: true, ... }` on a definitive answer (a 404 = unlinked account
- *   resolves to `canDisableSharing: false`, `source: 'none'`, everything null).
- * - `{ resolved: false }` on any transient failure so callers keep
- *   last-known-good rather than flapping.
- */
 export type EntitlementsSummaryProbe =
   | {
       resolved: true;
       canDisableSharing: boolean;
-      /**
-       * Whether the account holds the `remote_control` capability. NOTE: this is
-       * NOT a Remote Control availability gate — under billing-off the
-       * entitlements mirror never emits `remote_control`, yet Remote Control is
-       * still available. This bit is billing-on-only, for
-       * completeness/telemetry.
-       */
       canRemoteControl: boolean;
       source: EntitlementSource;
       plan: { key: string; displayName: string } | null;
@@ -108,9 +66,7 @@ export type EntitlementsSummaryProbe =
         source: EntitlementSource;
       } | null;
       billingPresentation: BillingPresentation | null;
-      /** Server-reported free app access; older servers omit the field. */
       freeAccess: boolean;
-      /** Personal model-library access; see {@link ModelLibraryAccessRead}. */
       modelLibrary: ModelLibraryAccessRead;
       workModelLibrary?: ModelLibraryAccessRead;
     }
@@ -156,11 +112,6 @@ function normalizeBillingPresentation(
   return value as BillingPresentation;
 }
 
-/**
- * Probe the entitlements endpoint for both the `data_sync_control` capability
- * and the subscription display projection (plan / trial / manageable org).
- * Never throws.
- */
 export async function probeEntitlementsSummary(
   owner?: WorkOwner,
 ): Promise<EntitlementsSummaryProbe> {
@@ -182,16 +133,12 @@ export async function probeEntitlementsSummary(
       source: entitlements.source,
       plan: entitlements.plan,
       trial: entitlements.trial,
-      // Backward compat: older servers omit these append-only fields.
       billingManageableOrg: entitlements.billingManageableOrg ?? null,
       displayPlan: entitlements.displayPlan ?? null,
       billingPresentation: normalizeBillingPresentation(
         entitlements.billingPresentation,
       ),
       freeAccess: entitlements.freeAccess === true,
-      // Read through `Reflect.get` so the runtime value is judged as `unknown`.
-      // The declared type promises a valid union member, which is exactly the
-      // claim an untrusted response body has not earned yet.
       modelLibrary: readModelLibraryAccess(
         Reflect.get(entitlements, 'modelLibrary'),
       ),
@@ -205,7 +152,6 @@ export async function probeEntitlementsSummary(
         : {}),
     };
   } catch (error) {
-    // A 404 means no linked UD account, i.e. definitively cannot disable sharing.
     if (error instanceof CanopyCloudClientError && error.status === 404) {
       return {
         resolved: true,
@@ -218,7 +164,6 @@ export async function probeEntitlementsSummary(
         displayPlan: null,
         billingPresentation: null,
         freeAccess: false,
-        // No linked account means no server opinion, not an invalid one.
         modelLibrary: { status: 'not-reported' },
       };
     }

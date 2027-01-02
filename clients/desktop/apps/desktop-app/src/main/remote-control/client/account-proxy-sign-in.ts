@@ -19,14 +19,9 @@ import type {
 import { RpcPublicError } from '../transport/rpc-peer';
 import { reserveLoopbackPort } from '../../lib/loopback-listeners';
 
-/**
- * Where each provider sends the browser back after sign-in: the fixed
- * `redirect_uri` CLIProxyAPI 8.0.61 registers, `http://localhost:54545/callback`
- * for Claude and `http://localhost:1455/auth/callback` for Codex.
- */
 const CLAUDE_CALLBACK_PATH = '/callback';
 const CODEX_CALLBACK_PATH = '/auth/callback';
-export const ACCOUNT_PROXY_SIGN_IN_CALLBACK_PORTS: Readonly<
+const ACCOUNT_PROXY_SIGN_IN_CALLBACK_PORTS: Readonly<
   Record<AccountProxySignInProvider, number>
 > = { claude: 54545, codex: 1455 };
 
@@ -36,16 +31,11 @@ const E2E_CALLBACK_PORTS_SCHEMA = z.object({
   codex: E2E_CALLBACK_PORT,
 });
 
-/**
- * The callback ports this build listens on. E2E builds may move them with
- * `CANOPY_E2E_ACCOUNT_PROXY_CALLBACK_PORTS` (`{"claude":n}`), so a spec never
- * competes with a real sign-in on the machine running it.
- */
-export function accountProxySignInCallbackPorts(
-  env: NodeJS.ProcessEnv = process.env,
-): Readonly<Record<AccountProxySignInProvider, number>> {
+export function accountProxySignInCallbackPorts(): Readonly<
+  Record<AccountProxySignInProvider, number>
+> {
   const raw = __CANOPY_E2E__
-    ? env.CANOPY_E2E_ACCOUNT_PROXY_CALLBACK_PORTS?.trim()
+    ? process.env.CANOPY_E2E_ACCOUNT_PROXY_CALLBACK_PORTS?.trim()
     : undefined;
   if (!raw) return ACCOUNT_PROXY_SIGN_IN_CALLBACK_PORTS;
   let parsed: unknown;
@@ -62,7 +52,6 @@ export function accountProxySignInCallbackPorts(
   };
 }
 
-/** The provider whose callback path `requestUrl` names. */
 function callbackProvider(requestUrl: URL): AccountProxySignInProvider | null {
   if (requestUrl.pathname === CLAUDE_CALLBACK_PATH) return 'claude';
   if (requestUrl.pathname === CODEX_CALLBACK_PATH) return 'codex';
@@ -78,10 +67,6 @@ const PROVIDER_LABELS: Readonly<Record<AccountProxySignInProvider, string>> = {
   codex: 'Codex',
 };
 
-/**
- * The sign-in errors below are fixed copy with no paths, so they extend
- * `RpcPublicError` and reach the computer that asked for the sign-in.
- */
 export class AccountProxySignInPortBusyError extends RpcPublicError {
   override readonly code = 'account_proxy_sign_in_port_busy';
   constructor(provider: AccountProxySignInProvider, port: number) {
@@ -94,17 +79,11 @@ export class AccountProxySignInPortBusyError extends RpcPublicError {
 }
 
 export interface RemoteAccountProxySignInsOptions {
-  /** Opens a page in this computer's browser. */
   openExternal: (url: string) => Promise<void>;
-  /** Sends a caught redirect to the computer running the proxy. */
   forward: (callback: AccountProxySignInCallbackParams) => Promise<void>;
-  ports?: Readonly<Record<AccountProxySignInProvider, number>>;
-  timeoutMs?: number;
-  /** Whether something on this computer already answers on `port`. */
-  portInUse?: (port: number) => Promise<boolean>;
+  ports: Readonly<Record<AccountProxySignInProvider, number>>;
 }
 
-/** A listener still being started, until it listens or is cancelled. */
 interface StartupToken {
   readonly provider: AccountProxySignInProvider;
   readonly state: string;
@@ -128,7 +107,6 @@ interface Listener {
   readonly provider: AccountProxySignInProvider;
   readonly port: number;
   readonly servers: Server[];
-  /** Keeps web preview off the callback port while the listener holds it. */
   readonly releasePort: () => void;
   timer: ReturnType<typeof setTimeout> | null;
   forwarding: boolean;
@@ -148,11 +126,6 @@ function answers(host: string, port: number): Promise<boolean> {
   });
 }
 
-/**
- * Port reuse lets a listener bound to one loopback address sit beside one
- * bound to every address, and take its connections. Probing first leaves a
- * port that anything answers on to its owner.
- */
 export async function loopbackPortInUse(port: number): Promise<boolean> {
   const [ipv4, ipv6] = await Promise.all([
     answers('127.0.0.1', port),
@@ -215,27 +188,11 @@ function queryValue(
   return value.length > 0 && value.length <= maxLength ? value : null;
 }
 
-/**
- * Account proxy sign-ins that a controlled computer opened in this
- * computer's browser. Each listens on the provider's fixed loopback callback
- * port while it waits, and only for its own path and state; the first
- * matching redirect goes to the controlled computer and the listener closes.
- * One sign-in waits at a time, as on the controlled computer.
- */
 export class RemoteAccountProxySignIns {
   private current: Listener | null = null;
   private startup: Startup | null = null;
-  private readonly ports: Readonly<Record<AccountProxySignInProvider, number>>;
 
-  constructor(private readonly options: RemoteAccountProxySignInsOptions) {
-    this.ports = options.ports ?? ACCOUNT_PROXY_SIGN_IN_CALLBACK_PORTS;
-  }
-
-  /** The sign-in this computer is listening for, if any. */
-  get listening(): { state: string; port: number } | null {
-    const current = this.current;
-    return current ? { state: current.state, port: current.port } : null;
-  }
+  constructor(private readonly options: RemoteAccountProxySignInsOptions) {}
 
   async open(params: AccountProxySignInOpenParams): Promise<void> {
     const url = accountProxySignInPage(params.provider, params.url);
@@ -279,7 +236,6 @@ export class RemoteAccountProxySignIns {
     }
   }
 
-  /** Stops listening for `state`; other sign-ins are left alone. */
   end(state: string): void {
     const startup = this.startup;
     if (startup && sameState(startup.token.state, state)) this.cancel(startup);
@@ -287,7 +243,6 @@ export class RemoteAccountProxySignIns {
     if (current && sameState(current.state, state)) this.close(current);
   }
 
-  /** Stops every listener: the session closed or the window went away. */
   closeAll(): void {
     if (this.startup) this.cancel(this.startup);
     if (this.current) this.close(this.current);
@@ -300,9 +255,8 @@ export class RemoteAccountProxySignIns {
 
   private async startListener(startup: StartupToken): Promise<Listener> {
     const { provider, state } = startup;
-    const port = this.ports[provider];
-    const portInUse = this.options.portInUse ?? loopbackPortInUse;
-    const busy = await portInUse(port);
+    const port = this.options.ports[provider];
+    const busy = await loopbackPortInUse(port);
     if (startup.cancelled) throw new SignInCancelledError();
     if (busy) throw new AccountProxySignInPortBusyError(provider, port);
     const listener: Listener = {
@@ -310,8 +264,6 @@ export class RemoteAccountProxySignIns {
       provider,
       port,
       servers: [],
-      // Reserved before binding: a paired computer's web preview never
-      // reaches the callback (CAN-7679).
       releasePort: reserveLoopbackPort(port),
       timer: null,
       forwarding: false,
@@ -345,7 +297,6 @@ export class RemoteAccountProxySignIns {
       try {
         await listen(ipv6, '::1', port);
       } catch (error) {
-        // A computer without IPv6 loopback is reached on 127.0.0.1 alone.
         if (errorCode(error) === 'EADDRINUSE') throw error;
       }
       if (startup.cancelled) throw new SignInCancelledError();
@@ -359,7 +310,7 @@ export class RemoteAccountProxySignIns {
     }
     listener.timer = setTimeout(
       () => this.close(listener),
-      this.options.timeoutMs ?? ACCOUNT_PROXY_SIGN_IN_TIMEOUT_MS,
+      ACCOUNT_PROXY_SIGN_IN_TIMEOUT_MS,
     );
     listener.timer.unref?.();
     this.current = listener;

@@ -31,6 +31,7 @@ export type ConsolidationModelResolution =
       readonly model: string;
       readonly thinkingLevel: string;
       readonly modelConfigJson?: string;
+      readonly contextWindowTokens?: number;
     }
   | {
       readonly status: 'refused';
@@ -86,11 +87,6 @@ export type ConsolidationRestageImportAnswer =
       readonly message: string;
     };
 
-/**
- * Host callback port for Electron-resident model resolution, structured helper
- * execution, and import restaging (CAN-9910 M2b). In core-daemon, this routes
- * over `worker.pipeline.hostRequests` in scope `core:memory-consolidation`.
- */
 export interface CoreMemoryConsolidationHostPort {
   resolveModel(
     target: ExplorerMemoryTarget,
@@ -114,7 +110,6 @@ export interface ConsolidationRunExecutionInput {
   readonly model: Extract<ConsolidationModelResolution, { status: 'ready' }>;
   readonly host: CoreMemoryConsolidationHostPort;
   readonly snapshotBeforeWrite?: boolean;
-  /** Background runs re-ask before the helper call and before commit (O6). */
   readonly shouldContinue?: () => Promise<boolean>;
   readonly signal: AbortSignal;
 }
@@ -137,10 +132,6 @@ export interface ConsolidationRebuildExecutionOutcome {
   readonly runs: number;
 }
 
-/**
- * Storage and consolidation-engine port implemented over `@canopy/memory-store`
- * and `@canopy/memory-consolidation` by the daemon composition layer.
- */
 export interface CoreMemoryConsolidationStorePort {
   readStatus(
     scopeDir: string,
@@ -156,9 +147,7 @@ export interface CoreMemoryConsolidationStorePort {
   executeRebuild(
     input: ConsolidationRebuildExecutionInput,
   ): Promise<ConsolidationRebuildExecutionOutcome>;
-  /** True only for pre-acquisition lock timeouts/cancellations safe to retry with the same key. */
   isRetryableScopeLockError(error: unknown): boolean;
-  /** True for any scope-lock error (including mid-write lock loss) that must surface as a protocol error. */
   isScopeLockError(error: unknown): boolean;
   isWriteAdmissionError(error: unknown): boolean;
   isRevisionConflictError(error: unknown): boolean;

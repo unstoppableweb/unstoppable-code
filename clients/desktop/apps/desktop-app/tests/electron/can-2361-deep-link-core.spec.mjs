@@ -1,12 +1,3 @@
-// Core protocol activation through the built Electron app: cold argv waits
-// for consent; warm second-instance/open-url adapters route to the existing
-// renderer. No live account, workspace, or agent is required.
-//
-// Limits: E2E bypasses single-instance lock acquisition and OS protocol
-// registration. Warm events are emitted into main, not transported by a
-// second native process. The hidden-window gate suppresses native raises:
-// this does NOT qualify native activation-token transport, compositor focus,
-// or minimized-window restoration on Wayland (or any other desktop).
 import { expect, test } from '@playwright/test';
 import { loadBrand } from '../../../../scripts/brand/load-brand.mjs';
 import { CanopyAppDriver } from './canopyApp.mjs';
@@ -51,9 +42,6 @@ test('cold argv waits for startup consent before opening its destination', async
   }
 });
 
-// CAN-10111: onboarding and a share landing are modal overlays on one layer.
-// A link that lands while onboarding is open waits for it to close, so the
-// landing never takes onboarding's clicks, and then shows; the link is kept.
 test('a share link opened during onboarding waits until onboarding closes', async () => {
   const { electronApp, userDataDir } = await launchCanopy({
     freshOnboarding: true,
@@ -61,8 +49,6 @@ test('a share link opened during onboarding waits until onboarding closes', asyn
     env: {
       CANOPY_E2E_CLIENT_FEATURE_FLAGS: JSON.stringify({
         'canopy-desktop-split-step-onboarding': true,
-        // The E2E override snapshot hides Bots. This spec's account step
-        // says "Connect an account" only when the bot step follows it.
         'canopy-desktop-labs-bots': 'on',
       }),
     },
@@ -70,7 +56,6 @@ test('a share link opened during onboarding waits until onboarding closes', asyn
   try {
     const window = await electronApp.firstWindow();
     const primary = window.getByTestId('onboarding-primary-action');
-    // Main holds the link until the terms, the first step's Get started.
     await expect(primary).toHaveText(/^Get started/);
     await primary.click();
     await expect
@@ -81,22 +66,25 @@ test('a share link opened during onboarding waits until onboarding closes', asyn
         ),
       )
       .toEqual({ entity: 'skill', externalId: UUID, intent: 'install' });
-    // A plain click: a landing over onboarding would intercept it.
     await expect(primary).toHaveText(/^Next/);
     await expect(window.getByTestId('deep-link-share-landing')).toHaveCount(0);
-    // CAN-10443: Bots is on and the mock provider is connected, so the
-    // account step says so and "Make it yours" follows it.
     await expect(
       window.getByRole('heading', { level: 1, name: 'Connect an account' }),
     ).toBeVisible();
     await primary.click();
-    await expect(window.getByTestId('onboarding-bot-identity')).toBeVisible();
-    await expect(primary).toHaveText(/^Next/);
-    await expect(window.getByTestId('deep-link-share-landing')).toHaveCount(0);
-    await primary.click();
-    // CAN-10444: the first-job step takes the projects step's place, last;
-    // with nothing picked its action is Skip.
     await expect(window.getByTestId('onboarding-first-job')).toBeVisible();
+    await expect(primary).toHaveText(/^Skip/);
+    const asked = window.getByTestId('onboarding-asked');
+    const speech = window.getByTestId('onboarding-speech');
+    const greeting = await speech.textContent();
+    await expect(asked).toHaveCount(0);
+    const job = window.getByRole('radio', { name: 'Ask anything' });
+    await job.press('Space');
+    await expect(asked).toHaveText('You: Ask anything');
+    await expect(speech).not.toHaveText(greeting);
+    await job.press('Space');
+    await expect(asked).toHaveCount(0);
+    await expect(speech).toHaveText(greeting);
     await expect(primary).toHaveText(/^Skip/);
     await expect(window.getByTestId('deep-link-share-landing')).toHaveCount(0);
     await primary.click();
@@ -118,10 +106,6 @@ test('warm second-instance routes with modeled minimized state while the real wi
       false,
     );
 
-    // Do NOT call minimize(): on macOS minimizing a hidden BrowserWindow can
-    // show an OS window. Model only the minimized predicate on the existing
-    // real window. The headless gate must leave it hidden and still deliver
-    // the destination; no native restore is expected or claimed here.
     model = await nativeWindow.evaluateHandle((target) => {
       const descriptor = Object.getOwnPropertyDescriptor(target, 'isMinimized');
       let shows = 0;
@@ -188,8 +172,6 @@ test('warm open-url delivers share and settings destinations to the existing ren
     expect(
       await emitOpenUrl(electronApp, `${BRAND_SCHEME}://share/skills/${UUID}`),
     ).toBe(true);
-    // Assert the parsed destination at the existing navigation-store probe;
-    // resolving/installing a public share over the network is outside scope.
     await expect
       .poll(() =>
         window.evaluate(

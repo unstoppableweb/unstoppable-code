@@ -11,19 +11,6 @@ import {
 } from '@canopy/core-runtime/node/sqlite-store/main-file-copier';
 import { runMainFileCopierProcess } from '@canopy/core-runtime/node/sqlite-store/main-file-copier-child';
 
-/*
- * The daemon's SQLite main-file copier role (CAN-7173): a single executable
- * cannot run a script, so the daemon launches itself with a fixed role
- * argument. Identity is build facts plus an executable pin: the staged
- * `<executable>.identity.json` must repeat the compiled brand, build ID and
- * flavor (not the version: the build writes the package version there, while
- * the daemon compiles CANOPY_VERSION), and the executable must keep its dev,
- * ino, size and mtime from launcher creation. This does not prove the bytes,
- * and Node cannot spawn by descriptor, so the pin is by pathname: a same-user
- * writer can replace the executable between the check and the spawn (L1).
- * A source run (not a single executable) has no copier.
- */
-
 declare const __CANOPY_DAEMON_BUILD_BRAND_ID__: string | undefined;
 declare const __CANOPY_DAEMON_BUILD_ID__: string | undefined;
 declare const __CANOPY_DAEMON_BUILD_FLAVOR__: string | undefined;
@@ -45,7 +32,6 @@ export interface DaemonCopierLaunchOptions {
   readonly build: DaemonCopierBuildFacts;
 }
 
-/** True when `args` select the copier role; the copy then runs alone. */
 export function runRequestedSqliteMainCopier(args: readonly string[]): boolean {
   if (args[0] !== SQLITE_MAIN_COPIER_ROLE) return false;
   runMainFileCopierProcess(args.slice(1));
@@ -69,7 +55,6 @@ function compiledBuildFacts(): DaemonCopierBuildFacts {
   };
 }
 
-/** Own user, no group or other write, at most 16 KiB, strict JSON. */
 async function requireStagedIdentity(
   executable: string,
   build: DaemonCopierBuildFacts,
@@ -127,7 +112,6 @@ async function pinExecutable(
   return { path, facts: await executableFacts(path) };
 }
 
-/** The pin is taken once; any failure then or later launches nothing. */
 export function daemonMainFileCopierLaunch(
   options: DaemonCopierLaunchOptions = {
     executable: process.execPath,
@@ -148,7 +132,6 @@ export function daemonMainFileCopierLaunch(
   };
 }
 
-/** The copier port as the daemon's store worker will compose it. */
 export function daemonMainFileCopier(): CopyMainFile {
   return createMainFileCopier(daemonMainFileCopierLaunch());
 }

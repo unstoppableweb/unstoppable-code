@@ -12,15 +12,6 @@ import {
 } from '../../definitions';
 import { inherentOperationErrorSchema } from '../shared';
 
-/*
- * The PID registries of the Claude CLIs and Codex app-servers Electron main
- * spawns (CAN-9909), on core-daemon, their single writer. Main lists the
- * records its previous run left, reaps its own orphans, and replaces its own
- * slice with the processes it runs now. The records are typed and bounded:
- * a caller never sends file text, a path or another owner's slice.
- */
-
-/** Only the launching desktop's proven peer holds it. */
 export const CORE_AGENT_PROCESS_PIDS_GRANTS = {
   host: 'core.agent.processPids.host',
 } as const;
@@ -30,7 +21,6 @@ export const CORE_AGENT_PROCESS_PID_REGISTRIES = [
   'codex_app_server',
 ] as const;
 
-/** The registries' own startup sweep bound. */
 export const CORE_AGENT_PROCESS_PIDS_MAX = 1_024;
 
 const PID = z
@@ -41,10 +31,6 @@ const PID = z
 const TEXT = z.string().min(1).max(4_096);
 const ID = z.string().min(1).max(512);
 
-/**
- * One Claude CLI: its PID, the wall-clock time taken just before the spawn
- * and argv[0]. Argv beyond argv[0] carries bearer tokens and is never sent.
- */
 export const CoreAgentClaudeProcessRecordSchema = z.strictObject({
   pid: PID,
   startedAtMs: z.number().finite().nonnegative(),
@@ -70,7 +56,6 @@ export type CoreAgentProcessPidsListParams = z.output<
   typeof CoreAgentProcessPidsListParamsSchema
 >;
 
-/** Electron main's slice; `recordedAtMs` is null when it never recorded one. */
 export const CoreAgentProcessPidsListResultSchema = z.discriminatedUnion(
   'registry',
   [

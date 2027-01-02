@@ -62,6 +62,7 @@ import {
   type OrgTranscriptSessionsListResult,
   type CapabilitySetupConnectorRef,
   type CapabilitySetupSuggestedBotRef,
+  type IssueTrackerConnection,
   type StoredProjectConnectorSetup,
   type StoredProjectRecommendedConnectorSetup,
 } from '@canopy/protocol/canopy-core';
@@ -81,27 +82,12 @@ import {
   type CapabilitySetupWriteParams,
 } from '../lib/daemon-mcp-curated-route';
 
-/**
- * What a read answered: the result; `unavailable` when the web core does not
- * offer the operation (an older web), read as no organization setup; or
- * `refused` when the web core says the account may not read it (not found or
- * permission denied), so a set kept from before must stop applying. Any other
- * failure throws and is transient.
- */
 export type OrganizationCapabilityRead<T> =
   | { readonly kind: 'ok'; readonly value: T }
   | { readonly kind: 'unavailable' }
   | { readonly kind: 'refused' };
 
-/**
- * The web core reads behind an organization's shared skills and plugins
- * (CAN-6236). Each call opens its own connection as the signed-in account
- * and closes it once it settles.
- */
 export interface OrganizationCapabilityCalls {
-  projectSetup(
-    projectId: string,
-  ): Promise<OrganizationCapabilityRead<CatalogProjectSetupGetResult>>;
   organizationDefaults(
     organizationId: string,
   ): Promise<OrganizationCapabilityRead<CatalogOrganizationDefaultsGetResult>>;
@@ -130,12 +116,10 @@ type Client = CanopyClient<
   (typeof DEFINITIONS)['instructions']
 >;
 
-/** One connection as the signed-in account, closed once `call` settles. */
 async function withWebCoreClient<T>(
   call: (client: Client) => Promise<T>,
   accountBinding: WebCoreBindingOptions = desktopWebCoreBindingOptions(),
 ): Promise<T> {
-  // Not behind the cloud chats flag: the web core gates these calls itself.
   const binding = {
     ...accountBinding,
     isEnabled: (): boolean => true,
@@ -174,10 +158,6 @@ function recommendationAccountChanged(): CanopyClientError {
   });
 }
 
-/**
- * Refuses unless the signed-in account is the one `accountKey` names: a Use
- * here started under one account never writes after a switch (CAN-8460).
- */
 export async function requireRecommendationAccount(
   accountKey: string,
 ): Promise<string> {
@@ -189,11 +169,9 @@ export async function requireRecommendationAccount(
   }
   if (recommendationAccountKey(credentials) !== accountKey)
     throw recommendationAccountChanged();
-  // The id the key names binds a daemon call to it (CAN-9911).
   return credentials.accountId.trim();
 }
 
-/** Whether `signedIn`, read under the account fence, is what `accountKey` names. */
 export function isRecommendationAccount(
   accountKey: string,
   signedIn: Pick<WebCoreCredentials, 'accountId' | 'apiKey'>,
@@ -201,16 +179,10 @@ export function isRecommendationAccount(
   return recommendationAccountKey(signedIn) === accountKey;
 }
 
-/** The account a recommendation write was authorized for is gone. */
 export function recommendationAccountGone(): CanopyClientError {
   return recommendationAccountChanged();
 }
 
-/**
- * The signed-in account's HMAC binding key and the account id it names, read
- * together, or null when signed out. The id binds a daemon call to the
- * account the key labels its result with (CAN-9911).
- */
 export async function currentRecommendationAccount(): Promise<{
   readonly accountKey: string;
   readonly accountId: string | null;
@@ -230,7 +202,6 @@ export async function currentRecommendationAccount(): Promise<{
 async function withRecommendationAccount<T>(
   expectedAccountKey: string | undefined,
   call: (client: Client) => Promise<T>,
-  /** Refuses before sending unless the credential is this account's. */
   expectedAccountId?: string,
 ): Promise<{ accountKey: string; value: T }> {
   const binding = desktopWebCoreBindingOptions();
@@ -261,15 +232,10 @@ async function withRecommendationAccount<T>(
       },
     );
   } catch (error) {
-    // The binding maps credential failures to a generic signed-out error.
     throw mismatch ?? error;
   }
 }
 
-/**
- * A read through core-daemon bound to the signed-in account (CAN-9911), or
- * `inProcess` when signed out or when the daemon declines before sending.
- */
 async function readInDaemon<O extends CapabilitySetupReadOperation>(
   method: O,
   params: CapabilitySetupReadParams<O>,
@@ -283,17 +249,11 @@ async function readInDaemon<O extends CapabilitySetupReadOperation>(
     : inProcess();
 }
 
-/**
- * A keyed organization-admin write through core-daemon bound to the signed-in
- * account (CAN-9911); in process when signed out or when the daemon declines
- * before sending. The web core keeps the admin check either way.
- */
-async function writeInDaemon<O extends CapabilitySetupWriteOperation>(
+async function writeSettingsInDaemon<O extends CapabilitySetupWriteOperation>(
   method: O,
   params: CapabilitySetupWriteParams<O> & {
     readonly _meta: { readonly idempotencyKey: string };
   },
-  failClosed = false,
 ): Promise<unknown> {
   const inProcess = (): Promise<unknown> =>
     withWebCoreClient(async (client) => {
@@ -301,7 +261,7 @@ async function writeInDaemon<O extends CapabilitySetupWriteOperation>(
       return client.instruction(method, params as never);
     });
   const accountId = (await currentRecommendationAccount())?.accountId;
-  const options = failClosed ? { failClosed: true } : undefined;
+  const options = { failClosed: true };
   return accountId
     ? writeCapabilitySetupInDaemon(
         method,
@@ -318,13 +278,6 @@ const readSettingsInDaemon = <O extends CapabilitySetupReadOperation>(
   params: CapabilitySetupReadParams<O>,
   inProcess: () => Promise<unknown>,
 ): Promise<unknown> => readInDaemon(method, params, inProcess, true);
-
-const writeSettingsInDaemon = <O extends CapabilitySetupWriteOperation>(
-  method: O,
-  params: CapabilitySetupWriteParams<O> & {
-    readonly _meta: { readonly idempotencyKey: string };
-  },
-): Promise<unknown> => writeInDaemon(method, params, true);
 
 const NOT_OFFERED = Symbol('not offered');
 
@@ -355,10 +308,6 @@ export function createWebCoreOrganizationCapabilityCalls(): OrganizationCapabili
     }
   }
   return {
-    projectSetup: (projectId) =>
-      withClient('core.catalog.projectSetup.get', { projectId }, (raw) =>
-        CatalogProjectSetupGetResultSchema.parse(raw),
-      ),
     organizationDefaults: (organizationId) =>
       withClient(
         'core.catalog.organizationDefaults.get',
@@ -372,13 +321,6 @@ export type OrganizationDefaultsUpdateResult = z.output<
   typeof CatalogOrganizationDefaultsUpdateResultSchema
 >;
 
-/**
- * The organization Settings Project defaults page's calls (CAN-6237): the
- * same operations as the reads above, as the signed-in account, with every
- * refusal left as the web core's `CanopyClientError` so the settings page can
- * tell a stale revision from lost access. A web core that does not offer the
- * operation answers `capability_unavailable`.
- */
 type CandidatePage = Omit<CatalogRecommendedConnectorCandidatesParams, 'scope'>;
 
 export interface OrganizationDefaultsSettingsCalls {
@@ -398,12 +340,10 @@ export interface OrganizationDefaultsSettingsCalls {
     readonly organizationId: string;
     readonly expectedRevision: number;
     readonly items: readonly CapabilitySetupItemRef[];
-    /** The default connections (CAN-6246); absent leaves them unchanged. */
     readonly connectors?: readonly CapabilitySetupConnectorRef[];
-    /** Recommended catalog connectors (CAN-8460); absent leaves them unchanged. */
     readonly recommendedConnectors?: readonly CapabilitySetupRecommendedConnectorRef[];
-    /** Suggested Bots (CAN-9817); absent leaves them unchanged. */
     readonly suggestedBots?: readonly CapabilitySetupSuggestedBotRef[];
+    readonly issueTracker?: IssueTrackerConnection | null;
     readonly idempotencyKey: string;
   }): Promise<OrganizationDefaultsUpdateResult>;
 }
@@ -452,10 +392,6 @@ export async function dismissRecommendedConnector(
   return value;
 }
 
-/**
- * A member's own Hide of a suggested Bot (CAN-9818, rule A): sent only with
- * the credential of `accountId`, the account the member's list was read for.
- */
 export async function hideSuggestedBot(
   accountId: string,
   params: z.output<typeof CatalogSuggestedBotsHideParamsSchema>,
@@ -531,6 +467,7 @@ export function createWebCoreOrganizationDefaultsSettingsCalls(): OrganizationDe
       connectors,
       recommendedConnectors,
       suggestedBots,
+      issueTracker,
       idempotencyKey,
     }) =>
       writeSettingsInDaemon('core.catalog.organizationDefaults.update', {
@@ -544,6 +481,7 @@ export function createWebCoreOrganizationDefaultsSettingsCalls(): OrganizationDe
         ...(suggestedBots === undefined
           ? {}
           : { suggestedBots: [...suggestedBots] }),
+        ...(issueTracker === undefined ? {} : { issueTracker }),
         _meta: { idempotencyKey },
       }).then((raw) =>
         CatalogOrganizationDefaultsUpdateResultSchema.parse(raw),
@@ -551,11 +489,6 @@ export function createWebCoreOrganizationDefaultsSettingsCalls(): OrganizationDe
   };
 }
 
-/**
- * The shared project setup panel's calls (CAN-6239), as the organization
- * defaults calls above: `core.catalog.projectSetup.get` and `.update` as the
- * signed-in account, refusals left as the web core's `CanopyClientError`.
- */
 export interface ProjectSetupSettingsCalls {
   candidates(
     input: CandidatePage & { projectId: string },
@@ -567,13 +500,9 @@ export interface ProjectSetupSettingsCalls {
     readonly added: readonly CapabilitySetupItemRef[];
     readonly removed: readonly CapabilitySetupItemRef[];
     readonly dismissedRecommendations: readonly string[];
-    /**
-     * The project's connections and tool limits (CAN-6246, CAN-6248);
-     * absent leaves them unchanged.
-     */
     readonly connectors?: StoredProjectConnectorSetup;
-    /** Recommended catalog connectors (CAN-8460); absent leaves them unchanged. */
     readonly recommendedConnectors?: StoredProjectRecommendedConnectorSetup;
+    readonly issueTracker?: IssueTrackerConnection | null;
     readonly idempotencyKey: string;
   }): Promise<CatalogProjectSetupGetResult>;
 }
@@ -586,12 +515,12 @@ export function createWebCoreProjectSetupSettingsCalls(): ProjectSetupSettingsCa
         scope: { kind: 'project', projectId },
       }),
     read: async (projectId) => {
-      const method = 'core.catalog.projectSetup.get';
+      const setupMethod = 'core.catalog.projectSetup.get';
       return CatalogProjectSetupGetResultSchema.parse(
-        await readSettingsInDaemon(method, { projectId }, () =>
+        await readSettingsInDaemon(setupMethod, { projectId }, () =>
           withWebCoreClient(async (client) => {
-            requireOperation(client, method);
-            return client.query(method, { projectId });
+            requireOperation(client, setupMethod);
+            return client.query(setupMethod, { projectId });
           }),
         ),
       );
@@ -638,12 +567,10 @@ type OrganizationTranscriptClient = CanopyClient<
   (typeof ORGANIZATION_TRANSCRIPT_DEFINITIONS)['instructions']
 >;
 
-/** As {@link withWebCoreClient}, over the organization transcript operations. */
 async function withOrganizationTranscriptClient<T>(
   method: string,
   call: (client: OrganizationTranscriptClient) => Promise<T>,
 ): Promise<T> {
-  // Not behind the cloud chats flag: the web core gates these calls itself.
   const binding = {
     ...desktopWebCoreBindingOptions(),
     isEnabled: (): boolean => true,
@@ -669,11 +596,6 @@ async function withOrganizationTranscriptClient<T>(
   }
 }
 
-/**
- * The organization Transcripts pages' calls: `core.organizationTranscripts.*`
- * as the signed-in account, refusals left as the web core's
- * `CanopyClientError`. Owners only; every call reauthorizes on the server.
- */
 export interface OrganizationTranscriptSettingsCalls {
   sessions(
     params: OrgTranscriptSessionsListParams,

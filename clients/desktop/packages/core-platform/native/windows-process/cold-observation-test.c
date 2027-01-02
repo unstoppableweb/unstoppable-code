@@ -17,7 +17,6 @@ static unsigned identity_checks, last_query_identity, retry_waits;
 static unsigned absence_queries;
 static ULONGLONG denial_started;
 static HANDLE inspected_process, type_duplicate;
-/* CAN-10259 phases 77-79: a File query that blocks, or answers inside the budget. */
 static HANDLE blocked_release;
 static DWORD blocked_thread;
 static WCHAR reused_path[MAX_PATH];
@@ -120,7 +119,6 @@ static BOOL remove_fixture_directory(const WCHAR *path) {
       SetLastError(error);
       return FALSE;
     }
-    /* Cleanup only: scanners may briefly pin delete-pending fixture entries. */
     Sleep(25);
   }
 }
@@ -133,12 +131,6 @@ static void exit_child(void) {
   assert(CloseHandle(child.hProcess));
   child.hThread = child.hProcess = NULL;
 }
-/* An exited child still opens by PID and still lists in process snapshots
- * while another process (such as its console host) holds a handle to it.
- * CI saw both on a loaded runner (CAN-10275). Before the helper looks
- * the PID up again, wait until it does neither, so every exit phase observes
- * a real departure instead of racing that release. Call only where the helper
- * itself holds no handle to the child. */
 static int await_child_release(void) {
   const DWORD capacity = 100001 * sizeof(DWORD);
   DWORD *pids, bytes, i, error = NO_ERROR;
@@ -150,7 +142,6 @@ static int await_child_release(void) {
   for (;;) {
     HANDLE process = OpenProcess(SYNCHRONIZE, FALSE, child.dwProcessId);
     if (process) {
-      /* A running process here means the PID was already reused. */
       int running = WaitForSingleObject(process, 0) == WAIT_TIMEOUT;
       assert(CloseHandle(process));
       if (running) break;
@@ -179,7 +170,6 @@ static int await_child_release(void) {
   child_released = 1;
   return 1;
 }
-/* Scope the deterministic fixture to controlled real processes, not ambient host churn. */
 static BOOL enumerate_fixture(HANDLE server, DWORD *level, DWORD session, LPWSTR *rows, DWORD *count) {
   DWORD i, j, kept = 0;
   PWTS_PROCESS_INFO_EXW selected;
@@ -221,8 +211,6 @@ static BOOL enumerate_fixture(HANDLE server, DWORD *level, DWORD session, LPWSTR
     assert(kept < 6);
     selected[kept++] = original_rows[i];
   }
-  /* Reappear in fresh enumeration, then disappear before identity inspection.
-   * A prior exited receipt must not absorb this unconfirmed new instance. */
   if ((phase == 8 || phase == 63 || phase == 67) && enumerations > 1 && !child.hProcess) {
     assert(departed.ProcessId && kept < 6);
     if (phase == 67) {
@@ -239,7 +227,6 @@ static BOOL WINAPI enumerate_pids_fixture(DWORD *pids, DWORD capacity, DWORD *by
   if (phase >= 62 && enumerations > 1) {
     ++absence_queries;
     if (phase == 62) {
-      /* A redundant process snapshot can still contain the signaled instance. */
       assert(capacity >= 2 * sizeof(DWORD));
       pids[0] = GetCurrentProcessId();
       pids[1] = child.dwProcessId;
@@ -351,7 +338,7 @@ static DWORD WINAPI file_type_fixture(HANDLE handle) {
     ++intercepted;
     blocked_thread = GetCurrentThreadId();
     if (phase == 77) assert(WaitForSingleObject(blocked_release, INFINITE) == WAIT_OBJECT_0);
-    else Sleep(3000); /* Past the old 2 s bound, well inside the 6 s test budget. */
+    else Sleep(3000);
   }
   if ((phase == 71 || phase == 72) && handle == type_duplicate) {
     type_duplicate = NULL;
@@ -369,8 +356,6 @@ static BOOL duplicate_fixture(HANDLE source, HANDLE handle, HANDLE target, LPHAN
     SetLastError(ERROR_ACCESS_DENIED);
     return FALSE;
   }
-  /* These slots appear only after T. Failures are optional evidence, not retries;
-   * phase 32 still changes process identity after the ignored denial. */
   if (phase >= 27 && phase <= 32 && GetProcessId(source) == child.dwProcessId && handle == tracked_file) {
     ++tracked_duplicates;
     if (phase == 30) {
@@ -440,7 +425,6 @@ static BOOL duplicate_fixture(HANDLE source, HANDLE handle, HANDLE target, LPHAN
         assert(*copy);
         return TRUE;
       }
-      /* Every reached continuity pass sees a different File object in 10/26. */
       *copy = CreateFileW(L"NUL", FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE,
                           NULL, OPEN_EXISTING, 0, NULL);
       assert(*copy != INVALID_HANDLE_VALUE);
@@ -482,8 +466,6 @@ static BOOL duplicate_fixture(HANDLE source, HANDLE handle, HANDLE target, LPHAN
 #define VirtualQueryEx region_fixture
 #define QueryFullProcessImageNameW image_fixture
 #define Sleep sleep_fixture
-/* CAN-10259 phases 77-79: a short budget keeps the harness fast; 79 answers after
- * longer than the old flat 2 s bound but inside the budget. */
 #define COLD_QUERY_BUDGET_MS 6000
 #define main shipped_main
 #include "process-identity.c"
@@ -519,7 +501,6 @@ static NTSTATUS NTAPI query_fixture(HANDLE process, ULONG kind, PVOID buffer,
   assert(i < table->count);
   if ((phase == 14 && handle_queries == 1) ||
       ((phase == 22 || (phase >= 27 && phase <= 32)) && handle_queries % 2 == 1)) {
-    /* A real inherited File handle arrives between the two table receipts. */
     memmove(table->rows + i, table->rows + i + 1,
             (table->count - i - 1) * sizeof(HANDLE_ROW));
     --table->count;
@@ -536,7 +517,6 @@ static NTSTATUS NTAPI query_fixture(HANDLE process, ULONG kind, PVOID buffer,
     if (phase == 25) ++intercepted;
   }
   if (phase == 39) {
-    /* Only the reused object, not an enumerated second slot, can reveal this path. */
     for (i = 0; i < table->count && table->rows[i].value != arriving_file; ++i) {}
     assert(i < table->count);
     memmove(table->rows + i, table->rows + i + 1,
@@ -544,15 +524,11 @@ static NTSTATUS NTAPI query_fixture(HANDLE process, ULONG kind, PVOID buffer,
     --table->count;
   }
   if (phase == 38 && handle_queries % 2 == 0 && handle_queries < 10) {
-    /* Force five passes after the reused tracked slot: the other object is
-     * unchanged, but its metadata is incomplete until the final pass. */
     for (i = 0; i < table->count && table->rows[i].value != arriving_file; ++i) {}
     assert(i < table->count);
     table->rows[i].attributes ^= HANDLE_FLAG_INHERIT;
   }
   if (phase == 25 || phase == 26) {
-    /* Phase 25 retries same-object metadata, then omits its earlier path.
-     * Phase 26 accepts a reused T slot alongside a continuity-only arrival. */
     for (i = table->count; i-- > 0;) {
       HANDLE value = table->rows[i].value;
       if ((value == arriving_file && handle_queries % 2 == 1) ||
@@ -707,8 +683,6 @@ int main(int argc, char **argv) {
   assert(CloseHandle(token));
   assert(GetModuleFileNameW(NULL, executable, 32768));
   if ((phase >= 40 && phase <= 49) || phase == 53 || phase == 54) {
-    /* FileDispositionInfoEx (21), DELETE (1), POSIX_SEMANTICS (2):
-     * keep the fixture ABI independent of the production Vista SDK target. */
     struct { DWORD flags; } disposition = {1 | 2};
     FILE_STANDARD_INFO standard;
     assert(GetTempPathW(32768, temporary) && wcslen(temporary) < MAX_PATH - 30);
@@ -749,8 +723,6 @@ int main(int argc, char **argv) {
     else assert(standard.DeletePending && !standard.NumberOfLinks);
     if (phase != 47 && phase != 53 && phase != 54)
       assert(GetFileAttributesW(deleted_path) == INVALID_FILE_ATTRIBUTES);
-    /* An open File object can still pin its parent even with zero links.
-     * Recheck parent removal only after closing all File handles below. */
     tracked_file = inherited_file;
   } else if (phase == 25 || phase == 26 || phase == 38 || phase == 39) {
     assert(GetTempPathW(32768, temporary) && wcslen(temporary) < MAX_PATH - 14);
@@ -832,12 +804,10 @@ int main(int argc, char **argv) {
     result = cold_snapshot(fixture_exempt);
     if (phase >= 77 && phase <= 79 && owner_is_user) {
       ULONGLONG elapsed = GetTickCount64() - started;
-      /* 77/78 refuse when the budget runs out; 79 waits out a 3 s query. */
       assert(blocked_thread && blocked_thread != GetCurrentThreadId());
       assert(cold_query.blocked == (phase != 79));
       if (phase == 79) assert(elapsed >= 3000);
       else {
-        /* 32 ms covers two 15.6 ms tick steps between the two clocks' reads. */
         assert(elapsed + 32 >= COLD_QUERY_BUDGET_MS && elapsed < COLD_QUERY_BUDGET_MS + 8000);
         assert(cold_query.waited_ms > 0 && cold_query.waited_ms < COLD_QUERY_BUDGET_MS + 8000);
         assert(!strcmp(cold_query.stage, phase == 77 ? "file-type" : "final-path"));
@@ -845,7 +815,6 @@ int main(int argc, char **argv) {
       assert(fprintf(stderr, "fixture-blocked-query phase=%d blocked=%d stage=%s\n", phase,
                      cold_query.blocked, cold_query.blocked ? cold_query.stage : "none") > 0);
     }
-    /* Let an abandoned worker finish; it then waits for a request until exit. */
     if (blocked_release) assert(SetEvent(blocked_release));
   }
   if (phase >= 62 && phase <= 66 && owner_is_user) {

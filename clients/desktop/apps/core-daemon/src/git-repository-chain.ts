@@ -28,18 +28,8 @@ import {
   type WorkerGitRecordedRepositoryScope,
 } from '@canopy/protocol/canopy-core';
 
-/**
- * How long a Git write with no deadline of its own may wait for its
- * repository. It bounds the wait only: a write that acquires in time runs to
- * its end.
- */
 export const GIT_WRITE_WAIT_CEILING_MS = 120_000;
 
-/**
- * Every forwarded `worker.git.*` instruction is a write (the reads are
- * queries), so every one is serialized per repository and a future one is
- * serialized by default.
- */
 export function isSerializedGitWrite(operation: string): boolean {
   return (
     operation.startsWith('worker.git.') &&
@@ -48,25 +38,10 @@ export function isSerializedGitWrite(operation: string): boolean {
 }
 
 export interface GitRepositoryChain {
-  /**
-   * Waits for each key in sorted order and resolves with their release, which
-   * frees them in reverse order. A waiter that `signal` aborts leaves without
-   * blocking the waiters behind it and rejects with {@link GitRepositoryWaitEnded}. A
-   * key this async context already holds is refused at once.
-   */
   acquire(keys: readonly string[], signal: AbortSignal): Promise<() => void>;
-  /** Runs `run` with `keys` held in its async context. */
   within<T>(keys: readonly string[], run: () => T): T;
 }
 
-/**
- * Holds one repository on `chain` by its path alone: the same key
- * (`gitCommonDirKey`) every recorded write of that repository takes, so
- * writes there still serialize, but no worktree row or fence is read.
- * Only a worktree create's own cancel cleanup uses it (CAN-10304, eagle's
- * ruling (a)): by then the row may be gone, and the checkout it removes is
- * one this create made. Never reachable from the dispatch guard.
- */
 export async function admitRepositoryPathChain(
   chain: GitRepositoryChain,
   files: Pick<WorkerGitRecordFiles, 'stat' | 'readText' | 'realpath'>,
@@ -76,7 +51,6 @@ export async function admitRepositoryPathChain(
   return chain.acquire([await gitCommonDirKey(repositoryPath, files)], signal);
 }
 
-/** A waiter's signal aborted before its repository was free; `reason` is the signal's. */
 export class GitRepositoryWaitEnded extends Error {
   override readonly name = 'GitRepositoryWaitEnded';
 
@@ -164,6 +138,65 @@ export function createGitRepositoryChain(): GitRepositoryChain {
   };
 }
 
+const EDITS_OFF_DISK: ReadonlySet<string> = new Set([
+  'worker.git.checkout.snapshot.restore',
+  'worker.git.pull',
+]);
+
+const RECENT_REWRITE_MS = 60_000;
+
+export interface WorktreeRewrites {
+  begin(scope: CanopyWorkspaceScope): () => void;
+  outside<T>(scope: CanopyWorkspaceScope, read: () => Promise<T>): Promise<T>;
+  recent(scope: CanopyWorkspaceScope): boolean;
+}
+
+export function createWorktreeRewrites(): WorktreeRewrites {
+  const running = new Set<{ readonly key: string }>();
+  const reads = new Set<{ readonly key: string; overlapped: boolean }>();
+  const ended = new Map<string, number>();
+  const keyOf = ({ workspaceId, worktreeId }: CanopyWorkspaceScope): string =>
+    JSON.stringify([workspaceId, worktreeId]);
+  const runs = (key: string): boolean =>
+    [...running].some((rewrite) => rewrite.key === key);
+  const isRecent = (at: number | undefined): boolean =>
+    at !== undefined && performance.now() - at < RECENT_REWRITE_MS;
+  return {
+    begin: (scope) => {
+      const rewrite = { key: keyOf(scope) };
+      running.add(rewrite);
+      for (const read of reads)
+        if (read.key === rewrite.key) read.overlapped = true;
+      return () => {
+        if (!running.delete(rewrite)) return;
+        for (const [key, at] of ended) if (!isRecent(at)) ended.delete(key);
+        ended.set(rewrite.key, performance.now());
+      };
+    },
+    outside: async (scope, read) => {
+      const key = keyOf(scope);
+      const current = { key, overlapped: runs(key) };
+      const refuse = (): void => {
+        if (current.overlapped)
+          throw new Error('The worktree was being rewritten during the read.');
+      };
+      refuse();
+      reads.add(current);
+      try {
+        const answer = await read();
+        refuse();
+        return answer;
+      } finally {
+        reads.delete(current);
+      }
+    },
+    recent: (scope) => {
+      const key = keyOf(scope);
+      return runs(key) || isRecent(ended.get(key));
+    },
+  };
+}
+
 export async function admitCreationDirectory(
   chain: GitRepositoryChain,
   directory: string,
@@ -191,16 +224,12 @@ function scopeOf(params: unknown): CanopyWorkspaceScope | undefined {
   return parsed.success ? parsed.data : undefined;
 }
 
-/** A Git write that still holds its repository when the wait ceiling passes. */
 export interface GitWriteHeldPastCeiling {
   readonly operation: string;
-  /** A digest of the repository key: the log carries no path. */
   readonly repository: string;
-  /** The ceiling the hold passed, not its full length: the hold goes on. */
   readonly heldMs: number;
 }
 
-/** The daemon's one stderr line for {@link GitWriteHeldPastCeiling}. */
 export function gitWriteHeldLogLine(held: GitWriteHeldPastCeiling): string {
   return `${JSON.stringify({
     level: 'warn',
@@ -227,29 +256,22 @@ function unresolvedRepository(cause?: unknown): CanopyOperationError {
   );
 }
 
-/**
- * The daemon's guard on every forwarded `worker.git.*` write (E1 B2): the
- * fence admits it, it waits for its repository, the fence admits it again (a
- * hold can land while it waits), and both are released in reverse order once
- * the worker has settled it. The wait ends at the request's deadline, or at
- * {@link GIT_WRITE_WAIT_CEILING_MS} when it has none. A write still holding
- * its repository once the ceiling passes is reported once, by digest, through
- * `onHeldPastCeiling`; it is not stopped. Every other operation goes to the
- * fence alone.
- */
 export function createSerializedGitWriteGuard(options: {
   readonly chain: GitRepositoryChain;
   readonly fence: RuntimeInstructionGuard;
-  /** The realpath of the Git common directory the scope's records name. */
   readonly repositoryKey: (
     scope: WorkerGitRecordedRepositoryScope,
   ) => Promise<string>;
-  /** A source change may already have unpublished the member. */
   readonly cleanupKey?: (repository: string) => Promise<string>;
   readonly ceilingMs?: number;
   readonly onHeldPastCeiling?: (held: GitWriteHeldPastCeiling) => void;
-  /** Optional Git action cancellation registry wired to `worker.git.action.cancel` (CAN-9912). */
   readonly actionCancellation?: DaemonGitActionCancellationRegistry;
+  readonly rewrites?: Pick<WorktreeRewrites, 'begin'>;
+  readonly admitted?: (
+    operation: string,
+    params: unknown,
+    context: CanopyHandlerContext,
+  ) => Promise<void>;
 }): RuntimeInstructionGuard {
   const ceilingMs = options.ceilingMs ?? GIT_WRITE_WAIT_CEILING_MS;
   return async (operation, params, context) => {
@@ -261,9 +283,6 @@ export function createSerializedGitWriteGuard(options: {
       if (!parsed.success) return releaseFence;
       const { workspaceId, worktreeId } = parsed.data.scope;
       const { operationId } = parsed.data;
-      // Resolve cancellation on the core using the real interface caller's
-      // principal after the worker validates caller and scope selection
-      // (worker handlers only see the forwarded core workerCaller).
       const principal =
         context.caller.dispatchTagPrincipal ?? context.caller.principalId;
       const release = (): void => {
@@ -284,8 +303,6 @@ export function createSerializedGitWriteGuard(options: {
     const scope = scopeOf(params);
     const workspaceId = scope?.workspaceId;
     if (!workspaceId) throw unresolvedRepository();
-    // Track before fence probe and repositoryKey so a cancel that arrives
-    // during either async phase is accepted and honoured after they resolve.
     const trackedAction =
       options.actionCancellation &&
       scope.worktreeId !== undefined &&
@@ -358,6 +375,12 @@ export function createSerializedGitWriteGuard(options: {
     let releaseFence: void | (() => void);
     try {
       releaseFence = await options.fence(operation, params, context);
+      try {
+        await options.admitted?.(operation, params, context);
+      } catch (error) {
+        if (releaseFence) releaseFence();
+        throw error;
+      }
     } catch (error) {
       releaseChain();
       trackedAction?.release();
@@ -383,31 +406,23 @@ export function createSerializedGitWriteGuard(options: {
         ceilingMs,
       );
     overdue?.unref();
+    const endRewrite = EDITS_OFF_DISK.has(operation)
+      ? options.rewrites?.begin(scope)
+      : undefined;
     const release = (): void => {
       clearTimeout(overdue);
+      endRewrite?.();
       if (releaseFence) releaseFence();
       releaseChain();
       trackedAction?.release();
     };
     return Object.assign(release, {
       within: <T>(run: () => T): T => options.chain.within([key], run),
-      // Held until Git itself stops, not until a caller deadline ends the call.
       awaitHandler: true,
     });
   };
 }
 
-/**
- * CAN-9912 (Ruling 18:45): the daemon's single writer of what a
- * remote-verified default earns. The repository identity (its real common
- * Git directory and `origin` URL) is read before the lookup; afterwards the
- * value is recorded in the data root's freshness store and, best effort,
- * local origin/HEAD is repaired with `remote set-head`, one repository at a
- * time. Each started write drains, but cancellation prevents the next one.
- * Only the daemon's own hosts are given one; Electron main writes nothing for
- * a routed list. It lives on the daemon side, beside the repository chain,
- * so it is not in the Electron main bundle (Ruling 02:25).
- */
 export function createRecordedDefaultBranchEffect(options: {
   readonly dataRoot: string;
   readonly git: GitRepositoryReader;
@@ -428,7 +443,6 @@ export function createRecordedDefaultBranchEffect(options: {
   return async ({ path }, context, scope) => {
     const { signal, execution } = context;
     const environment = execution?.childEnvironment;
-    // Both probes settle before either failure is reported (CAN-9912).
     const [commonDir, originUrl] = await allGitReadsSettled([
       git
         .read({ kind: 'common-dir' }, path, { signal, environment })
@@ -442,10 +456,7 @@ export function createRecordedDefaultBranchEffect(options: {
     return (defaultBranch, resolvedAt) => {
       const effect = (chains.get(commonDir) ?? Promise.resolve()).then(
         async () => {
-          // A previous repair may have held this request in the queue.
           if (signal.aborted) return;
-          // The same repository chain and all-worktree fence as the other
-          // shared ref writes. A hold skips the advisory effects, not the read.
           const release = await Promise.resolve(
             options.admitRepair(scope, context),
           ).catch(() => undefined);
@@ -459,16 +470,12 @@ export function createRecordedDefaultBranchEffect(options: {
                 signal,
               });
             } catch (error) {
-              // A cancellation at file admission skips the repair too. An
-              // ordinary persistence failure still permits best-effort repair.
               if (signal.aborted && error === signal.reason) return;
             }
             if (signal.aborted) return;
             const head = await git
               .read({ kind: 'origin-head' }, path, settled)
               .catch(() => '');
-            // Exact: strip only Git's line terminator. A branch name may end
-            // in other whitespace (`main` + NBSP is a distinct branch).
             if (
               !signal.aborted &&
               head.replace(/\r?\n$/, '') !==
@@ -479,7 +486,6 @@ export function createRecordedDefaultBranchEffect(options: {
                   { kind: 'remote-set-head', branch: defaultBranch },
                   path,
                   environment,
-                  // Checked again right before Git is launched.
                   signal,
                 )
                 .catch(() => undefined);

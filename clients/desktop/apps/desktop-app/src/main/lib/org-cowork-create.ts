@@ -101,7 +101,6 @@ export function createOrgCoworkCreator(
         organizationId: input.organizationId,
         projectId: input.projectId,
         localWorkspaceId,
-        rotateClaimKeyOnConflict: true,
         createLocal: async (owner) => {
           const currentFolder = input.folderPath
             ? await deps.folder.preflight(input.folderPath, localWorkspaceId)

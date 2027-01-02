@@ -2,6 +2,7 @@ import {
   CORE_CATALOG_CLAUDE_MODS_CONFIG_DIR_MISMATCH_CODE,
   CORE_CATALOG_CLAUDE_MODS_INSTRUCTION_DEFINITIONS,
   CORE_CATALOG_CLAUDE_MODS_QUERY_DEFINITIONS,
+  type CanopyCallerDescriptor,
   type CatalogClaudeModPluginDetailsTarget,
   type CatalogClaudeModPluginState,
   type CatalogClaudeModsChatContext,
@@ -10,11 +11,32 @@ import {
   type CatalogClaudeModsUpdateErrorCode,
   type CatalogClaudeModsUpdateParams,
   type CatalogClaudeModsUpdateResult,
+  type CatalogClaudeAgentSettingsAgreeParams,
+  type CatalogClaudeAgentSettingsAgreeResult,
+  type CatalogClaudeAgentSettingsCheckCodexParams,
+  type CatalogClaudeAgentSettingsCheckCodexResult,
+  type CatalogClaudeAgentSettingsCheckParams,
+  type CatalogClaudeAgentSettingsCheckResult,
+  type CatalogClaudeAgentSettingsEndParams,
+  type CatalogClaudeAgentSettingsEndedParams,
+  type CatalogClaudeAgentSettingsEndedResult,
+  type CatalogClaudeAgentSettingsGetParams,
+  type CatalogClaudeAgentSettingsNoteParams,
+  type CatalogClaudeAgentSettingsGetResult,
+  type CatalogClaudeProjectServers,
+  type CatalogClaudeProjectServersAnswerParams,
+  type CatalogClaudeProjectServersAnswerResult,
+  type CatalogClaudeProjectServersGetParams,
+  type CatalogClaudeProjectServersGetResult,
 } from '@canopy/protocol/canopy-core';
+import type { ClaudeModSurfaceCommandArgs } from '@canopy/protocol/extension-ui';
+import { AGENT_SETTINGS_FILES_MAX } from '@canopy/protocol/claude-mods';
 import {
   isClaudeModContentDigest,
   isClaudeModPluginId,
   type ClaudeModAdmission,
+  type ClaudeProjectServerAdmission,
+  type ClaudeProjectServerRefusal,
 } from '@canopy/protocol/claude-mods/admission';
 import {
   defineRuntimeModule,
@@ -26,14 +48,46 @@ import type {
   CanopyDispatcherInstructionHandlerMap,
 } from '../../runtime/types';
 import { isStorageOutcomeUnknownError } from '../../storage';
+import type {
+  AgentSettingsChange,
+  WithheldAgentSettings,
+} from '../agent/agent-settings';
 
-/*
- * CAN-9911: `core.catalog.claudeMods.get` and `core.catalog.claudeMods.update`
- * over a host port. Core owns preferences (`claudeModAdmissions` and
- * `claudeModsDisabled`) and evaluates plugin admission state and content
- * digests across installed copies, catalog copies, auto-loaded plugins, and
- * session Mods.
- */
+export interface ClaudeModsAgentSettingsHost {
+  readonly changes: (folder: string) => Promise<{
+    readonly changes: readonly AgentSettingsChange[];
+    readonly unsearched: boolean;
+  } | null>;
+  readonly agree: (
+    folder: string,
+    shown: readonly Pick<AgentSettingsChange, 'path' | 'fingerprint'>[],
+  ) => Promise<boolean>;
+  readonly check: (
+    folder: string,
+    reach: CatalogClaudeAgentSettingsCheckParams['reach'],
+  ) => Promise<{
+    readonly isWatched: boolean;
+    readonly withheld: WithheldAgentSettings | null;
+  }>;
+  readonly checkCodex: (
+    folder: string,
+    asking: CatalogClaudeAgentSettingsCheckCodexParams['asking'],
+  ) => Promise<CatalogClaudeAgentSettingsCheckCodexResult>;
+  readonly waitingMessage: (
+    context: CatalogClaudeModsChatContext,
+  ) => string | undefined;
+  readonly note: (
+    writes: Omit<CatalogClaudeAgentSettingsNoteParams, '_meta'>,
+  ) => Promise<unknown>;
+  readonly end: (
+    noteId: string,
+    commands: CatalogClaudeAgentSettingsEndParams['commands'],
+  ) => Promise<void>;
+  readonly ended: (
+    after: CatalogClaudeAgentSettingsEndedParams['after'],
+    signal: AbortSignal,
+  ) => Promise<CatalogClaudeAgentSettingsEndedResult>;
+}
 
 export type ClaudeModAuthority = 'ok' | 'absent' | 'unreadable';
 
@@ -41,12 +95,18 @@ export interface ClaudeModPreferencesSnapshot {
   readonly authority: ClaudeModAuthority;
   readonly claudeModAdmissions: readonly ClaudeModAdmission[];
   readonly claudeModsDisabled: boolean;
+  readonly claudeProjectServerAdmissions: readonly ClaudeProjectServerAdmission[];
+  readonly claudeProjectServerRefusals: readonly ClaudeProjectServerRefusal[];
 }
 
-export interface ClaudeModPreferencesPatch {
-  readonly claudeModAdmissions?: readonly ClaudeModAdmission[];
-  readonly claudeModsDisabled?: boolean;
-}
+export type ClaudeModPreferencesPatch = Partial<
+  Omit<ClaudeModPreferencesSnapshot, 'authority'>
+>;
+
+export type ClaudeProjectServersFound = Omit<
+  CatalogClaudeProjectServers,
+  'project' | 'available' | 'answer'
+>;
 
 export interface ClaudeModCatalogPluginEntry {
   readonly name: string;
@@ -83,13 +143,13 @@ export type ClaudeModHookInspection =
     };
 
 export interface CoreCatalogClaudeModsHost {
+  readonly runSurfaceCommand?: (
+    args: ClaudeModSurfaceCommandArgs,
+  ) => Promise<void>;
   readPreferences(): Promise<ClaudeModPreferencesSnapshot>;
   updatePreferences(
     updater: (
-      latest: Pick<
-        ClaudeModPreferencesSnapshot,
-        'claudeModAdmissions' | 'claudeModsDisabled'
-      >,
+      latest: Omit<ClaudeModPreferencesSnapshot, 'authority'>,
     ) => ClaudeModPreferencesPatch | null,
   ): Promise<void>;
   loadMarketplaces(): Promise<
@@ -98,6 +158,18 @@ export interface CoreCatalogClaudeModsHost {
   resolveChatScope(
     context: CatalogClaudeModsChatContext,
   ): Promise<readonly string[] | null>;
+  findProjectServers(
+    folder: string,
+    rules: {
+      readonly admissions: readonly ClaudeModAdmission[];
+      readonly modsDisabled: boolean;
+    },
+  ): Promise<readonly ClaudeProjectServersFound[]>;
+  mayAskForProjectServers(context: CatalogClaudeModsChatContext): boolean;
+  readonly agentSettings?: ClaudeModsAgentSettingsHost;
+  projectNameOf(
+    context: CatalogClaudeModsChatContext,
+  ): Promise<string | undefined>;
   resolveClaudeConfigDir(input: { readonly cwd?: string }): string;
   hashConfigDir(configDir: string): Promise<string>;
   registeredClaudePluginId(
@@ -122,8 +194,18 @@ export interface CoreCatalogClaudeModsHost {
   listClaudeSessionMods(
     claudeConfigDir: string,
   ): readonly ClaudeModDiscoveredPlugin[];
-  inspectClaudePluginHooks(installPath: string): ClaudeModHookInspection;
-  computeClaudePluginContentDigest(installPath: string): string | null;
+  readMarketplaceEntryHooks(
+    claudeConfigDir: string,
+    pluginId: string,
+  ): Promise<unknown>;
+  inspectClaudePluginHooks(
+    installPath: string,
+    entryHooks: unknown,
+  ): ClaudeModHookInspection;
+  computeClaudePluginContentDigest(
+    installPath: string,
+    entryHooks: unknown,
+  ): string | null;
   now?: () => string;
   logWarn?: (message: string) => void;
 }
@@ -217,7 +299,6 @@ function lookupClaudeModCatalogPlugin(
   const pluginName = pluginId.slice(0, separator);
   const marketplaceId = pluginId.slice(separator + 1);
   const byId = marketplaces.find((entry) => entry.id === marketplaceId);
-  // A launch names a native install by the marketplace's registered name.
   const marketplace =
     byId ??
     marketplaces.find((entry) =>
@@ -233,7 +314,6 @@ function lookupClaudeModCatalogPlugin(
     const details = catalogPluginDetails(marketplace, firstFacetPlugin);
     return {
       pluginId,
-      // Catalog copies launch under the catalog id, never a registered name.
       plugins: byId
         ? facetPlugins.map((plugin) => ({ marketplace, plugin }))
         : [],
@@ -273,6 +353,57 @@ function failedDigestResolution(
     pluginId,
     ...(details ? { details } : {}),
   };
+}
+
+type StoredServerAnswer = Pick<
+  ClaudeProjectServerAdmission,
+  'pluginId' | 'folder' | 'contentDigest'
+>;
+
+const storedServerAnswers = ({
+  claudeProjectServerAdmissions,
+  claudeProjectServerRefusals,
+}: ClaudeModPreferencesSnapshot): StoredServerAnswer[] => [
+  ...claudeProjectServerAdmissions,
+  ...claudeProjectServerRefusals,
+];
+
+function answerTo(
+  shown: StoredServerAnswer,
+  read: ClaudeModPreferencesSnapshot,
+): CatalogClaudeProjectServers['answer'] {
+  const isSamePlace = (each: StoredServerAnswer): boolean =>
+    each.pluginId === shown.pluginId && each.folder === shown.folder;
+  const isSame = (each: StoredServerAnswer): boolean =>
+    isSamePlace(each) && each.contentDigest === shown.contentDigest;
+  if (read.claudeProjectServerRefusals.some(isSame)) return 'refused';
+  if (read.claudeProjectServerAdmissions.some(isSame)) return 'allowed';
+  return storedServerAnswers(read).some(isSamePlace) ? 'changed' : 'none';
+}
+
+function storedProjectServers(
+  read: ClaudeModPreferencesSnapshot,
+  found: readonly ClaudeProjectServersFound[],
+): CatalogClaudeProjectServers[] {
+  return storedServerAnswers(read).map(
+    ({ pluginId, folder, contentDigest }): CatalogClaudeProjectServers => {
+      const now = found.find(
+        (each) => each.pluginId === pluginId && each.folder === folder,
+      );
+      const shown = now ?? {
+        pluginId,
+        folder,
+        contentDigest,
+        servers: [],
+        runsHooks: false,
+      };
+      return {
+        ...shown,
+        available: now !== undefined,
+        answer: answerTo(shown, read),
+      };
+    },
+  );
 }
 
 export interface CoreCatalogClaudeModsHandlers {
@@ -437,13 +568,20 @@ export function createCoreCatalogClaudeModsHandlers(
       );
     }
 
+    const entryHooks = await host.readMarketplaceEntryHooks(
+      claudeConfigDir,
+      resolvedPluginId,
+    );
     const digests = new Set<string>();
     let modFound = false;
     for (const installPath of installPaths) {
-      const inspection = host.inspectClaudePluginHooks(installPath);
+      const inspection = host.inspectClaudePluginHooks(installPath, entryHooks);
       if (!inspection.success) return unreadable();
       modFound ||= inspection.hasMods;
-      const digest = host.computeClaudePluginContentDigest(installPath);
+      const digest = host.computeClaudePluginContentDigest(
+        installPath,
+        entryHooks,
+      );
       if (!digest) return unreadable();
       digests.add(digest);
     }
@@ -578,8 +716,214 @@ export function createCoreCatalogClaudeModsHandlers(
     return true;
   };
 
+  const projectServersIn = async (
+    folder: string,
+    { claudeModAdmissions, claudeModsDisabled }: ClaudeModPreferencesSnapshot,
+  ): Promise<readonly ClaudeProjectServersFound[]> =>
+    host.findProjectServers(folder, {
+      admissions: claudeModAdmissions,
+      modsDisabled: claudeModsDisabled,
+    });
+
+  const chatFolder = async (
+    context: CatalogClaudeModsChatContext,
+  ): Promise<string | undefined> =>
+    host.mayAskForProjectServers(context)
+      ? (await resolveProjectPaths({ context }))?.[0]
+      : undefined;
+
+  const getProjectServers = async ({
+    admissionEnabled,
+    context,
+  }: CatalogClaudeProjectServersGetParams): Promise<CatalogClaudeProjectServersGetResult> => {
+    const read = await host.readPreferences();
+    if (!admissionEnabled || read.authority === 'unreadable')
+      return { projectServers: [] };
+    if (context === undefined) {
+      const folders = [
+        ...new Set(storedServerAnswers(read).map(({ folder }) => folder)),
+      ];
+      const found = await Promise.all(
+        folders.map((folder) => projectServersIn(folder, read).catch(() => [])),
+      );
+      return { projectServers: storedProjectServers(read, found.flat()) };
+    }
+    const folder = await chatFolder(context);
+    if (folder === undefined) return { projectServers: [] };
+    const project = await host.projectNameOf(context);
+    return {
+      projectServers: (await projectServersIn(folder, read)).map((each) => ({
+        ...each,
+        ...(project !== undefined && { project }),
+        available: true,
+        answer: answerTo(each, read),
+      })),
+    };
+  };
+
+  const answerProjectServers = async ({
+    admissionEnabled,
+    pluginId,
+    contentDigest,
+    allowed,
+    where,
+  }: CatalogClaudeProjectServersAnswerParams): Promise<CatalogClaudeProjectServersAnswerResult> => {
+    if (!admissionEnabled) return { ok: false, code: 'flag-off' };
+    if (
+      !isClaudeModPluginId(pluginId) ||
+      !isClaudeModContentDigest(contentDigest)
+    )
+      return { ok: false, code: 'invalid-input' };
+    if (!(await readableAuthority()))
+      return { ok: false, code: 'authority-unreadable' };
+    const read = await host.readPreferences();
+    const isStored =
+      'folder' in where &&
+      storedServerAnswers(read).some(
+        (each) => each.pluginId === pluginId && each.folder === where.folder,
+      );
+    const start =
+      'context' in where
+        ? await chatFolder(where.context)
+        : isStored
+          ? where.folder
+          : undefined;
+    if (start === undefined) return { ok: false, code: 'plugin-not-found' };
+    let folder = start;
+    if (allowed || 'context' in where) {
+      const shown = (await projectServersIn(start, read)).find(
+        (each) => each.pluginId === pluginId,
+      );
+      if (!shown || (isStored && shown.folder !== start))
+        return { ok: false, code: 'plugin-not-found' };
+      if (shown.contentDigest !== contentDigest)
+        return { ok: false, code: 'digest-changed' };
+      folder = shown.folder;
+    }
+    const isOther = (each: StoredServerAnswer): boolean =>
+      each.pluginId !== pluginId || each.folder !== folder;
+    const answer = { pluginId, folder, contentDigest };
+    try {
+      await host.updatePreferences((latest) => ({
+        claudeProjectServerAdmissions: [
+          ...latest.claudeProjectServerAdmissions.filter(isOther),
+          ...(allowed ? [{ ...answer, admittedAt: now() }] : []),
+        ],
+        claudeProjectServerRefusals: [
+          ...latest.claudeProjectServerRefusals.filter(isOther),
+          ...(allowed ? [] : [{ ...answer, refusedAt: now() }]),
+        ],
+      }));
+    } catch (error) {
+      return { ok: false, code: mapSaveErrorCode(error) };
+    }
+    return { ok: true };
+  };
+
+  const settingsFolder = async (
+    context: CatalogClaudeModsChatContext,
+  ): Promise<string | undefined> =>
+    host.agentSettings && (await resolveProjectPaths({ context }))?.[0];
+
+  const getAgentSettings = async ({
+    context,
+  }: CatalogClaudeAgentSettingsGetParams): Promise<CatalogClaudeAgentSettingsGetResult> => {
+    const folder = await settingsFolder(context);
+    const found =
+      folder === undefined
+        ? null
+        : ((await host.agentSettings?.changes(folder)) ?? null);
+    if (!found) return { agentSettings: null };
+    const project = await host.projectNameOf(context);
+    const waitingMessageId = host.agentSettings?.waitingMessage(context);
+    return {
+      agentSettings: {
+        files: found.changes
+          .slice(0, AGENT_SETTINGS_FILES_MAX)
+          .map(({ path, fingerprint, kind }) => ({ path, fingerprint, kind })),
+        unsearched: found.unsearched,
+        ...(project !== undefined && { project }),
+        ...(waitingMessageId !== undefined && { waitingMessageId }),
+      },
+    };
+  };
+
+  const agreeToAgentSettings = async ({
+    context,
+    files,
+  }: CatalogClaudeAgentSettingsAgreeParams): Promise<CatalogClaudeAgentSettingsAgreeResult> => {
+    const folder = await settingsFolder(context);
+    if (folder === undefined || !host.agentSettings)
+      return { ok: false, code: 'plugin-not-found' };
+    try {
+      return (await host.agentSettings.agree(folder, files))
+        ? { ok: true }
+        : { ok: false, code: 'digest-changed' };
+    } catch {
+      return { ok: false, code: 'save-failed' };
+    }
+  };
+
+  const agentSettingsForApp = ({
+    interfaceKind,
+  }: CanopyCallerDescriptor): ClaudeModsAgentSettingsHost => {
+    if (interfaceKind !== 'desktop')
+      throw new CanopyOperationError({
+        kind: 'permission_denied',
+        message: 'Only the desktop app can ask for this.',
+        retry: { kind: 'never' },
+      });
+    if (!host.agentSettings)
+      throw new CanopyOperationError({
+        kind: 'capability_unavailable',
+        message: 'This service keeps no notes on agent settings.',
+        retry: { kind: 'never' },
+      });
+    return host.agentSettings;
+  };
+
   return {
     queries: {
+      'core.catalog.claudeMods.agentSettings.get': getAgentSettings,
+      'core.catalog.claudeMods.agentSettings.check': async (
+        { folder, reach }: CatalogClaudeAgentSettingsCheckParams,
+        { caller },
+      ): Promise<CatalogClaudeAgentSettingsCheckResult> => {
+        const { isWatched, withheld } = await agentSettingsForApp(caller).check(
+          folder,
+          reach,
+        );
+        return {
+          isWatched,
+          withheld: withheld && {
+            files: withheld.changes
+              .slice(0, AGENT_SETTINGS_FILES_MAX)
+              .map(({ repository, name, path, fingerprint, kind }) => ({
+                repository,
+                name,
+                path,
+                fingerprint,
+                kind,
+              })),
+            unsearched: withheld.unsearched,
+            rules: {
+              deny: [...withheld.rules.deny],
+              ask: [...withheld.rules.ask],
+            },
+          },
+        };
+      },
+      'core.catalog.claudeMods.agentSettings.checkCodex': async (
+        { folder, asking }: CatalogClaudeAgentSettingsCheckCodexParams,
+        { caller },
+      ): Promise<CatalogClaudeAgentSettingsCheckCodexResult> =>
+        agentSettingsForApp(caller).checkCodex(folder, asking),
+      'core.catalog.claudeMods.agentSettings.ended': (
+        { after }: CatalogClaudeAgentSettingsEndedParams,
+        { caller, signal },
+      ): Promise<CatalogClaudeAgentSettingsEndedResult> =>
+        agentSettingsForApp(caller).ended(after, signal),
+      'core.catalog.claudeMods.projectServers.get': getProjectServers,
       'core.catalog.claudeMods.get': async (
         params: CatalogClaudeModsGetParams,
       ): Promise<CatalogClaudeModsState> => {
@@ -593,6 +937,64 @@ export function createCoreCatalogClaudeModsHandlers(
       },
     },
     instructions: {
+      'core.catalog.claudeMods.projectServers.answer': answerProjectServers,
+      'core.catalog.claudeMods.agentSettings.note': async (
+        {
+          noteId,
+          folder,
+          pid,
+          contained,
+        }: CatalogClaudeAgentSettingsNoteParams,
+        { caller },
+      ): Promise<Record<string, never>> => {
+        const { note } = agentSettingsForApp(caller);
+        await note({ noteId, folder, pid, contained });
+        return {};
+      },
+      'core.catalog.claudeMods.agentSettings.end': async (
+        { noteId, commands }: CatalogClaudeAgentSettingsEndParams,
+        { caller },
+      ): Promise<Record<string, never>> => {
+        await agentSettingsForApp(caller).end(noteId, commands);
+        return {};
+      },
+      'core.catalog.claudeMods.agentSettings.agree': async (
+        params: CatalogClaudeAgentSettingsAgreeParams,
+        context,
+      ): Promise<CatalogClaudeAgentSettingsAgreeResult> => {
+        if (context.caller.interfaceKind !== 'desktop')
+          throw new CanopyOperationError({
+            kind: 'permission_denied',
+            message: 'Only a person in the desktop app can agree to this.',
+            retry: { kind: 'never' },
+          });
+        return agreeToAgentSettings(params);
+      },
+      'core.catalog.claudeMods.surfaceCommand': async (
+        { projectId, worktreeId, chatId, command },
+        context,
+      ) => {
+        if (context.caller.interfaceKind !== 'desktop')
+          throw new CanopyOperationError({
+            kind: 'permission_denied',
+            message: 'A desktop peer is required for surface commands.',
+            retry: { kind: 'never' },
+          });
+        if (!host.runSurfaceCommand)
+          throw new CanopyOperationError({
+            kind: 'capability_unavailable',
+            message: 'The surface command host is unavailable.',
+            retry: { kind: 'never' },
+          });
+        context.signal.throwIfAborted();
+        await host.runSurfaceCommand({
+          projectId,
+          worktreeId,
+          chatId,
+          command,
+        });
+        return {};
+      },
       'core.catalog.claudeMods.update': async (
         params: CatalogClaudeModsUpdateParams,
       ): Promise<CatalogClaudeModsUpdateResult> => {
@@ -619,9 +1021,6 @@ export function createCoreCatalogClaudeModsHandlers(
           update.context !== undefined
             ? { context: update.context }
             : {}),
-          // Only `allow` reads a plugin digest from the Claude config dir;
-          // `disallow` and `set-mods-disabled` must never be blocked by
-          // config-dir drift so revoking consent always succeeds.
           ...(update.action === 'allow' &&
           params.claudeConfigDirHash !== undefined
             ? { claudeConfigDirHash: params.claudeConfigDirHash }
@@ -637,10 +1036,6 @@ export function createCoreCatalogClaudeModsHandlers(
             }
             projectPaths = resolvedPaths;
           }
-          // Verify config directory match before admitting a Mod so a mismatch
-          // is always a clean pre-effect refusal. Revocations (`disallow`) and
-          // kill-switch toggles skip both scope and config-dir gates so
-          // revoking consent is never blocked.
           if (params.claudeConfigDirHash !== undefined) {
             await verifyConfigDir(request, projectPaths);
           }
@@ -706,9 +1101,6 @@ export function createCoreCatalogClaudeModsHandlers(
           } catch (error) {
             return { ok: false, code: mapSaveErrorCode(error) };
           }
-          // Admission removal is already durable; post-commit state lookup is
-          // best-effort so a host inspection error never turns a saved
-          // revocation into a failed instruction.
           try {
             return {
               ok: true,

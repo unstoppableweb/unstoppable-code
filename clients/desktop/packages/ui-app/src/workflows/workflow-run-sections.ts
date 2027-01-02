@@ -1,24 +1,15 @@
 import {
-  WORKFLOW_RUN_STARTER_LABELS,
   WORKFLOW_RUN_STATUS_LABELS,
   isActiveWorkflowRunStatus,
+  workflowRunStarterLabel,
   type WorkflowRunRow,
   type WorkflowRunStarter,
   type WorkflowRunStatus,
 } from './workflow-run-model';
 import { formatRunDuration } from './workflow-time';
 
-/**
- * The page-level Runs list in two parts (Workflows UX overhaul): what is
- * active now, and a day-by-day history that folds repeated runs of one
- * workflow into one row. Pure, so both hosts and tests build the same
- * sections from the same rows.
- */
-
 export interface WorkflowRunSplit {
-  /** Queued, running, waiting or watching, newest first. */
   readonly active: readonly WorkflowRunRow[];
-  /** Every other row, newest first. */
   readonly history: readonly WorkflowRunRow[];
 }
 
@@ -29,7 +20,6 @@ function newestFirst(a: WorkflowRunRow, b: WorkflowRunRow): number {
   return a.key.localeCompare(b.key);
 }
 
-/** Splits rows into the Active section and the history. */
 export function splitWorkflowRunRows(
   rows: readonly WorkflowRunRow[],
 ): WorkflowRunSplit {
@@ -45,15 +35,10 @@ export function splitWorkflowRunRows(
   };
 }
 
-/**
- * What folds runs together within a day: the Library row the run belongs
- * to, or else its kind and name.
- */
 export function workflowRunFoldKey(row: WorkflowRunRow): string {
   return row.libraryRowKey ?? `${row.kind}:${row.name}`;
 }
 
-/** A history row: one run, or two or more runs of one workflow folded. */
 export type WorkflowRunHistoryEntry =
   | {
       readonly kind: 'single';
@@ -62,18 +47,13 @@ export type WorkflowRunHistoryEntry =
     }
   | {
       readonly kind: 'folded';
-      /** Unique in the page: the day and the fold key. */
       readonly key: string;
-      /** Newest first. */
       readonly rows: readonly WorkflowRunRow[];
     };
 
 export interface WorkflowRunHistoryDay {
-  /** The local day, `YYYY-MM-DD`. */
   readonly key: string;
-  /** Local midnight that starts the day, epoch milliseconds. */
   readonly dayStart: number;
-  /** Ordered by their newest run, newest first. */
   readonly entries: readonly WorkflowRunHistoryEntry[];
   readonly runCount: number;
   readonly failedCount: number;
@@ -92,13 +72,8 @@ function dayKey(dayStart: number): string {
   return `${String(date.getFullYear())}-${month}-${day}`;
 }
 
-/** How a run ended, as the outcome strip and the counts read it. */
 export type WorkflowRunOutcome = 'success' | 'failure' | 'neutral';
 
-/**
- * How a row's run ended: a Bot mode stop waits on the person, so it is
- * neither a success nor a failure in the strip and counts.
- */
 export function workflowRunRowOutcome(row: WorkflowRunRow): WorkflowRunOutcome {
   return row.attention?.kind === 'bot-mode'
     ? 'neutral'
@@ -120,13 +95,6 @@ export function workflowRunOutcome(
   }
 }
 
-/**
- * The history in sections by the local day each run started, newest day
- * first. Within a day, runs that share a fold key become one folded row
- * when there are two or more. Rows are expected newest first, as
- * `splitWorkflowRunRows` returns them. A row with no start time files under
- * the day it ended, or today.
- */
 export function sectionWorkflowRunHistory(
   history: readonly WorkflowRunRow[],
   now: number,
@@ -149,8 +117,6 @@ export function sectionWorkflowRunHistory(
         if (group) group.push(row);
         else groups.set(fold, [row]);
       }
-      // Rows arrive newest first, so each group's first row is its newest
-      // and the groups already stand in the order of their newest run.
       const entries = [...groups.entries()].map(
         ([fold, group]): WorkflowRunHistoryEntry => {
           const [first] = group;
@@ -171,7 +137,6 @@ export function sectionWorkflowRunHistory(
     });
 }
 
-/** The folded row holding a run, so a linked run can open it. */
 export function workflowRunFoldHolding(
   days: readonly WorkflowRunHistoryDay[],
   runKey: string,
@@ -189,19 +154,16 @@ export function workflowRunFoldHolding(
   return undefined;
 }
 
-/** `1 run`, `8 runs`. */
 export function describeRunCount(count: number): string {
   return count === 1 ? '1 run' : `${String(count)} runs`;
 }
 
-/** How each run of a folded row ended, oldest first, for its strip. */
 export function foldedRunOutcomes(
   rows: readonly WorkflowRunRow[],
 ): readonly WorkflowRunOutcome[] {
   return [...rows].reverse().map(workflowRunRowOutcome);
 }
 
-/** A folded row's count text: failures out of runs, or the runs alone. */
 export function foldedRunCounts(rows: readonly WorkflowRunRow[]): {
   readonly runs: number;
   readonly failed: number;
@@ -213,7 +175,6 @@ export function foldedRunCounts(rows: readonly WorkflowRunRow[]): {
   };
 }
 
-/** The strip's spoken summary: `1 failed of 8 runs`, `8 runs`. */
 export function describeFoldedOutcomes(
   rows: readonly WorkflowRunRow[],
 ): string {
@@ -223,10 +184,6 @@ export function describeFoldedOutcomes(
     : describeRunCount(runs);
 }
 
-/**
- * The median time the runs that have one took, as a duration label; empty
- * when none has both a start and an end.
- */
 export function medianRunDuration(rows: readonly WorkflowRunRow[]): string {
   const durations = rows
     .flatMap((row) =>
@@ -246,33 +203,23 @@ export function medianRunDuration(rows: readonly WorkflowRunRow[]): string {
   return formatRunDuration(median);
 }
 
-/**
- * Who started a folded row's runs: up to two distinct labels, most common
- * first (ties keep the newest run's first), then `+{k}` for the rest.
- */
-export function summarizeRunStarters(rows: readonly WorkflowRunRow[]): string {
+export function summarizeRunStarters(
+  rows: readonly WorkflowRunRow[],
+  botsOn: boolean,
+): string {
   const counts = new Map<WorkflowRunStarter, number>();
   for (const row of rows) {
     if (row.starter !== undefined)
       counts.set(row.starter, (counts.get(row.starter) ?? 0) + 1);
   }
-  // A Map keeps insertion order, the newest run's first, which the stable
-  // sort keeps for ties.
   const starters = [...counts.entries()]
     .sort(([, a], [, b]) => b - a)
-    .map(([starter]) => WORKFLOW_RUN_STARTER_LABELS[starter]);
+    .map(([starter]) => workflowRunStarterLabel(starter, botsOn));
   const shown = starters.slice(0, 2).join(', ');
   const rest = starters.length - 2;
   return rest > 0 ? `${shown} +${String(rest)}` : shown;
 }
 
-/**
- * The Active table's State cell: the status label, then how long the run
- * has gone on in whole minutes: `Running · 50m`, `Waiting for you · 3m`,
- * `Running · 1h 12m`. The cell moves on with the minute clock, so it never
- * shows seconds. A run with no start time, or under a minute old, shows its
- * status alone.
- */
 export function describeActiveRunState(
   row: WorkflowRunRow,
   now: number,
@@ -281,8 +228,6 @@ export function describeActiveRunState(
   if (row.startedAt === undefined) return label;
   const minutes = Math.floor(Math.max(0, now - row.startedAt) / 60_000);
   if (minutes < 1) return label;
-  // Under half an hour `formatRunDuration` adds seconds; whole minutes read
-  // the same as its longer labels.
   const elapsed =
     minutes < 30 ? `${String(minutes)}m` : formatRunDuration(minutes * 60_000);
   return `${label} · ${elapsed}`;

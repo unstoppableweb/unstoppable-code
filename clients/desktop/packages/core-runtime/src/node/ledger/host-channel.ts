@@ -18,18 +18,6 @@ import {
   type LedgerPipelineAgentSource,
 } from './pipeline-agent-owners';
 
-/*
- * The daemon side of the Agent Ledger host channel (CAN-9905 LG-3a, Ruling
- * 16:18 UK Dec 14). The daemon's Ledger asks Electron main for what only main
- * holds over `core.ledger.hostRequests`, one owner subscription at a time (a
- * new one replaces the old and receives every pending request again), and
- * main settles each with `core.ledger.hostRequest.respond`. A request waits
- * at most `LEDGER_HOST_WAIT_MS` for an owner and as long again for its
- * answer, then fails; the Ledger treats a failed read as it treated a failed
- * read in main. Only IDs, timestamps, counts and display names cross.
- */
-
-/** How long a request waits for an owner, and then for its answer. */
 export const LEDGER_HOST_WAIT_MS = 10_000;
 
 export class LedgerHostRequestFailedError extends Error {
@@ -42,7 +30,6 @@ export class LedgerHostRequestFailedError extends Error {
 type Sink = (request: LedgerHostRequest) => void;
 
 export interface LedgerHostChannel {
-  /** Main's answer to one read-back, JSON-decoded; rejects when it fails. */
   request(port: LedgerHostPort, args: unknown): Promise<unknown>;
   readonly handlers: {
     instructions: Pick<
@@ -140,7 +127,6 @@ export function createLedgerHostChannel(
             entry.settle(response);
             return Promise.resolve({ outcome: 'applied' as const });
           }
-          // Unknown or already settled: either way nothing is pending.
           return Promise.resolve({ outcome: 'already_settled' as const });
         },
       },
@@ -182,17 +168,6 @@ export function createLedgerHostChannel(
   };
 }
 
-/**
- * Main's paused pipeline agents, mirrored synchronously in the daemon (gap
- * fix 1). Main sends the whole record on every change and on each (re)attach;
- * a replace with a generation not above the last is dropped. Until the first
- * replace after a daemon start the mirror is empty, which offers no paused
- * agent, as main does before its pipeline host records one.
- *
- * `withAdmission` serializes the daemon's owner commits per execution. Main's
- * own admission fence is not held across the process boundary yet: the
- * two-phase lease that does that is LG-3b's gap fix 2.
- */
 export class LedgerPipelineAgentMirror implements LedgerPipelineAgentSource {
   private agents: readonly LedgerPausedPipelineAgent[] = [];
   private generation = -1;
@@ -215,7 +190,6 @@ export class LedgerPipelineAgentMirror implements LedgerPipelineAgentSource {
     return this.agents.filter(
       (agent) =>
         sameContainer(agent.container, container) &&
-        // Another account's global Ledger shares its owner, not its agents.
         (container.kind !== 'global' ||
           agent.containerCreatedAt === undefined ||
           agent.containerCreatedAt === containerCreatedAt),

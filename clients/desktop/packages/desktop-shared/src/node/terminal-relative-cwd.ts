@@ -2,7 +2,6 @@ import { realpathSync, statSync } from 'node:fs';
 import { isAbsolute, relative, resolve, sep } from 'node:path';
 import { isScriptActionRelativePath } from '@canopy/protocol/script-actions';
 
-/** Resolve only beneath a host-authorized base; never accept an absolute override. */
 export function resolveTerminalRelativeCwd(
   base: string,
   value: unknown,

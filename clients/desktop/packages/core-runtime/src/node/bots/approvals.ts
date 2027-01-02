@@ -1,29 +1,24 @@
 import {
   BOT_APPROVAL_LIMITS,
   BOT_MODE_EXCEPTION_LIMIT,
+  BOT_UPLOAD_RULE_LIMIT,
   botApprovalCallBytes,
   botModeExceptionKey,
+  botUploadFolderChoices,
+  botUploadFolderPattern,
+  botUploadRuleKey,
   isBotModeExceptable,
+  sameBotRuleScope,
+  type BotApprovalRemoveRuleParams,
   type BotApprovalRequest,
   type BotApprovalRow,
   type BotModeException,
+  type BotUploadRule,
 } from '@canopy/protocol/canopy-core';
 
-/**
- * Bot mode approvals (CAN-10157 S6a): a call the Bot-mode gate held for the
- * person's answer, and the one-shot grant an Approve makes of it. Pure
- * transitions over the rows `approval-store.ts` read and validated, run by
- * it under the file lock.
- */
 const PENDING_TTL_MS = BOT_APPROVAL_LIMITS.ttlMs;
 const GRANT_TTL_MS = BOT_APPROVAL_LIMITS.ttlMs;
-/** A Decline is repeated, and a claimed row kept for its replay, this long. */
 const RECENT_MS = BOT_APPROVAL_LIMITS.ttlMs;
-/**
- * CAN-10415: how long a native grant's tool use is admitted again by the
- * same id, so every check of that one call (a hook, `canUseTool`, the check
- * after a card, which may stay open for hours) agrees.
- */
 const NATIVE_RECHECK_MS = RECENT_MS;
 const CLOSED_RETENTION_MS = BOT_APPROVAL_LIMITS.closedRetentionMs;
 const MAX_CLOSED = BOT_APPROVAL_LIMITS.closedKept;
@@ -32,7 +27,6 @@ const at = (now: Date, plusMs = 0): string =>
   new Date(now.getTime() + plusMs).toISOString();
 const before = (iso: string | null, now: Date): boolean =>
   iso !== null && Date.parse(iso) <= now.getTime();
-/** Whether `iso` is less than `windowMs` before `now`. */
 const within = (iso: string, windowMs: number, now: Date): boolean =>
   Date.parse(iso) + windowMs > now.getTime();
 const sameChat = (
@@ -46,13 +40,6 @@ const sameChat = (
 const isOpen = (row: BotApprovalRow): boolean =>
   row.state === 'pending' || row.state === 'approved';
 
-/**
- * Expires lapsed pending rows and grants, then drops closed rows: all of
- * them after 7 days, and past the newest 200 by closing time, except rows
- * closed in the last 24 h (a Decline is still repeated, a claim can still
- * replay) and rows whose notice is not delivered yet. Deterministic from
- * the rows and `now`, so an expiry reads the same until a write stores it.
- */
 export function normalizeApprovals(
   rows: readonly BotApprovalRow[],
   now: Date,
@@ -100,14 +87,6 @@ export type BotApprovalResolution =
   | { kind: 'declined'; approvalId: string }
   | { kind: 'cannot_queue'; reason: 'too_large' | 'quota' | 'no_tool_use_id' };
 
-/**
- * The gate's one write per `needs_approval` decision (D0 §4). A native call
- * claims a live grant for the identical call in the same chat and context,
- * and the tool use that claimed it is admitted again for a short while
- * (CAN-10415 R3); an app action is told to run its grant; otherwise the same
- * open request is reused, a recent Decline is repeated, or a new pending row
- * is created.
- */
 export function resolveApproval(
   rows: readonly BotApprovalRow[],
   request: BotApprovalRequest,
@@ -115,9 +94,11 @@ export function resolveApproval(
 ): { rows: BotApprovalRow[]; result: BotApprovalResolution } {
   const { now } = options;
   let next = [...rows];
+  const upload = request.upload !== undefined;
   const sameCall = (row: BotApprovalRow): boolean =>
     sameChat(row, request) &&
     row.surface === request.surface &&
+    (row.upload !== undefined) === upload &&
     row.fingerprint === request.fingerprint;
   const match = (state: BotApprovalRow['state']): BotApprovalRow | undefined =>
     next.find(
@@ -126,20 +107,18 @@ export function resolveApproval(
         row.contextKey === request.contextKey &&
         row.state === state,
     );
-  if (request.surface === 'native') {
+  if (request.surface === 'native' || upload) {
     const toolUseId = options.toolUseId;
     if (toolUseId === null || toolUseId === '')
       return {
         rows: next,
         result: { kind: 'cannot_queue', reason: 'no_tool_use_id' },
       };
-    // By id and tool, not fingerprint: between one call's checks only
-    // Canopy's own hooks change its input (a rewritten Bash command); the
-    // model can't.
     const own = next.find(
       (row) =>
         sameChat(row, request) &&
-        row.surface === 'native' &&
+        row.surface === request.surface &&
+        (row.upload !== undefined) === upload &&
         row.toolKey === request.toolKey &&
         row.contextKey === request.contextKey &&
         row.state === 'claimed' &&
@@ -151,7 +130,6 @@ export function resolveApproval(
         rows: next,
         result: { kind: 'claimed', approvalId: own.approvalId },
       };
-    // A grant asked for in another context never carries over (R4).
     next = next.map((row) =>
       sameCall(row) &&
       row.state === 'approved' &&
@@ -262,12 +240,6 @@ export type BotApprovalClaim =
         | 'no_tool_use_id';
     };
 
-/**
- * Claims an app-action grant for one tool call (R5): only a live approved
- * row in the same chat and context. The same `toolUseId` claims again only
- * when `replayable` (the action-runs ledger records the action, so the
- * re-delivered call joins its replay); any other second claim is refused.
- */
 export function claimApproval(
   rows: readonly BotApprovalRow[],
   request: {
@@ -293,6 +265,7 @@ export function claimApproval(
     (candidate) =>
       candidate.approvalId === request.approvalId &&
       candidate.surface === 'app-action' &&
+      candidate.upload === undefined &&
       sameChat(candidate, request),
   );
   if (!row) return refuse('not_found');
@@ -317,14 +290,6 @@ export type BotApprovalAnswer =
     }
   | { kind: 'not_found' };
 
-/**
- * The person's answer (R6): only `pending` moves, only at the revision they
- * saw. The notice for the Bot is added in the same write (R8); repeating the
- * same answer is `ok` with no new notice, so a lost reply can be retried.
- * Always allow (S6d) is an Approve the store also turns into a mode
- * exception; it is `not_eligible` for a row R9 excludes, and an answer that
- * differs from the stored one only in Always allow is `already_answered`.
- */
 export function answerApproval(
   rows: readonly BotApprovalRow[],
   request: {
@@ -332,6 +297,7 @@ export function answerApproval(
     expectedRevision: number;
     decision: 'approved' | 'declined';
     alwaysAllow?: boolean;
+    uploadFolder?: string | null;
   },
   now: Date,
 ): { rows: BotApprovalRow[]; result: BotApprovalAnswer } {
@@ -341,10 +307,18 @@ export function answerApproval(
   );
   if (!row) return { rows: next, result: { kind: 'not_found' } };
   const alwaysAllow = request.alwaysAllow === true;
+  const folder = request.uploadFolder ?? null;
   if (
-    alwaysAllow &&
-    (request.decision !== 'approved' ||
-      !isBotModeExceptable(row.actionClass, row.actionKey))
+    (alwaysAllow &&
+      (request.decision !== 'approved' ||
+        (row.upload === undefined &&
+          !isBotModeExceptable(row.actionClass, row.actionKey)) ||
+        (row.upload !== undefined && request.uploadFolder === undefined))) ||
+    (request.uploadFolder !== undefined &&
+      (!alwaysAllow ||
+        row.upload === undefined ||
+        (folder !== null &&
+          !botUploadFolderChoices(row.upload).includes(folder))))
   )
     return { rows: next, result: { kind: 'not_eligible', row } };
   if (row.state !== 'pending') {
@@ -367,7 +341,14 @@ export function answerApproval(
     ...row,
     state: request.decision,
     revision: row.revision + 1,
-    answer: { decision: request.decision, alwaysAllow, at: at(now) },
+    answer: {
+      decision: request.decision,
+      alwaysAllow,
+      at: at(now),
+      ...(alwaysAllow && row.upload !== undefined
+        ? { uploadFolder: folder }
+        : {}),
+    },
     grantExpiresAt:
       request.decision === 'approved' ? at(now, GRANT_TTL_MS) : null,
     closedAt: request.decision === 'declined' ? at(now) : null,
@@ -379,12 +360,6 @@ export function answerApproval(
   };
 }
 
-/**
- * The exception an Always allow answer makes (S6d), built from the row
- * alone: its Bot, action key, class and context. Adding one that exists
- * changes nothing, so a retried answer repairs a lost write. Returns null
- * when the row is not an Always allow Approve or the list is full.
- */
 export function addBotModeException(
   exceptions: readonly BotModeException[],
   row: BotApprovalRow,
@@ -393,6 +368,7 @@ export function addBotModeException(
   if (
     row.answer?.decision !== 'approved' ||
     !row.answer.alwaysAllow ||
+    row.upload !== undefined ||
     !isBotModeExceptable(row.actionClass, row.actionKey)
   )
     return null;
@@ -411,7 +387,67 @@ export function addBotModeException(
   return [...exceptions, exception];
 }
 
-/** Marks notices delivered; unknown ids change nothing. */
+export function addBotUploadRule(
+  rules: readonly BotUploadRule[],
+  row: BotApprovalRow,
+  now: Date,
+  newRuleId: () => string,
+): BotUploadRule[] | null {
+  if (
+    row.answer?.decision !== 'approved' ||
+    !row.answer.alwaysAllow ||
+    row.upload === undefined
+  )
+    return null;
+  const folder = row.answer.uploadFolder ?? null;
+  const rule: BotUploadRule = {
+    ruleId: newRuleId(),
+    botId: row.botId,
+    origin: row.upload.origin,
+    ...(folder === null ? {} : { path: botUploadFolderPattern(folder) }),
+    scope: row.context,
+    approvalId: row.approvalId,
+    createdAt: at(now),
+  };
+  const key = botUploadRuleKey(rule);
+  if (rules.some((existing) => botUploadRuleKey(existing) === key))
+    return [...rules];
+  if (rules.length >= BOT_UPLOAD_RULE_LIMIT) return null;
+  return [...rules, rule];
+}
+
+export function removeBotRule(
+  exceptions: readonly BotModeException[],
+  rules: readonly BotUploadRule[],
+  target: BotApprovalRemoveRuleParams['rule'],
+): {
+  exceptions: BotModeException[];
+  rules: BotUploadRule[];
+  removed: boolean;
+} {
+  if (target.kind === 'upload') {
+    const kept = rules.filter(
+      (rule) =>
+        rule.ruleId !== target.ruleId ||
+        !sameBotRuleScope(rule.scope, target.scope),
+    );
+    return {
+      exceptions: [...exceptions],
+      rules: kept,
+      removed: kept.length !== rules.length,
+    };
+  }
+  const key = botModeExceptionKey(target);
+  const kept = exceptions.filter(
+    (exception) => botModeExceptionKey(exception) !== key,
+  );
+  return {
+    exceptions: kept,
+    rules: [...rules],
+    removed: kept.length !== exceptions.length,
+  };
+}
+
 export function markApprovalNoticesDelivered(
   rows: readonly BotApprovalRow[],
   noticeIds: readonly string[],

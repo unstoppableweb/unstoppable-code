@@ -28,15 +28,9 @@ import {
   type FitImageOutcome,
 } from './slack-thread-image-fit';
 
-/** The image budget when the provider adapter sets none (Claude). */
 export const SLACK_THREAD_DEFAULT_IMAGE_BUDGET_BYTES = 1024 * 1024;
-/** Request keys the file-open counter remembers before dropping the oldest. */
 const COUNTER_MAX_KEYS = 200;
 
-/**
- * Every model-visible sentence this port returns (CAN-7749). Defined once
- * here; none ever holds thread content.
- */
 export const SLACK_THREAD_PORT_TEXTS = Object.freeze({
   notSlackTab:
     "The Slack thread can only be read from the Slack request's own tab.",
@@ -79,17 +73,14 @@ export interface DesktopSlackThreadDeps {
   ): Promise<boolean>;
   readonly client: SlackThreadContextClient;
   readonly decodeImage: FitImageDecoder;
-  /** Logs one outcome code; never content, handles or cursors. */
   logOutcome(action: SlackThreadAction['type'], outcome: string): void;
 }
 
 export interface DesktopSlackThreadCall {
   readonly requestId: string;
-  /** The turn's agent: the Orchestrator, or a custom Bot (CAN-9804). */
   readonly projectId: string;
   readonly worktreeId: string;
   readonly chatId: string;
-  /** The provider adapter's image budget; 1 MB when it sets none. */
   readonly imageBudgetBytes?: number;
   readonly signal?: AbortSignal;
 }
@@ -98,7 +89,6 @@ type Failure = {
   readonly code: string;
   readonly message: string;
   readonly retryable?: true;
-  /** The outcome code logged for this failure. */
   readonly outcome: string;
 };
 
@@ -243,12 +233,6 @@ function readResultJson(read: SlackThreadReadResponse): AgentJson {
   };
 }
 
-/**
- * File opens per request message, counted in memory. A slot is reserved
- * before the call, so parallel opens can't pass the cap, and released when
- * the call returns no file content. Bounded, and reset on restart; the
- * hosted checks and Slack's own limits remain.
- */
 class FileOpenCounter {
   private readonly counts = new Map<string, number>();
   private readonly lastRequestKey = new Map<string, string>();
@@ -259,7 +243,6 @@ class FileOpenCounter {
     this.trim(this.lastRequestKey);
   }
 
-  /** The key for an open in this chat: its latest read's request, else the chat. */
   keyFor(chatId: string): string {
     const requestKey = this.lastRequestKey.get(chatId);
     return JSON.stringify([chatId, requestKey ?? null]);
@@ -328,13 +311,6 @@ function fileResultJson(
   };
 }
 
-/**
- * The Orchestrator's Slack thread port (CAN-7749). It refuses before any
- * network call unless the desktop Slack flag is on and the calling chat is
- * a Slack tab (fail closed), then calls the hosted routes with the
- * signed-in account's key. The tab always comes from the turn, never the
- * model.
- */
 export function createDesktopSlackThread(deps: DesktopSlackThreadDeps): {
   dispatch(
     action: SlackThreadAction,
@@ -436,8 +412,6 @@ export function createDesktopSlackThread(deps: DesktopSlackThreadDeps): {
           result: fileResultJson(file, null),
         };
       }
-      // A budget of 0 is a provider that takes no image (Cursor, OpenCode
-      // without image support), as for preview_visual.
       if (call.imageBudgetBytes === 0) {
         counter.release(key);
         return fail('slack_thread.open_file', call.requestId, {
@@ -465,7 +439,6 @@ export function createDesktopSlackThread(deps: DesktopSlackThreadDeps): {
         requestId: call.requestId,
         ok: true,
         result: fileResultJson(file, fitted),
-        // Travels only as the image item, never in the result text.
         toolImageDataUrl: fitted.image.dataUrl,
       };
     },
@@ -498,7 +471,6 @@ function getDefaultSlackThread(): ReturnType<typeof createDesktopSlackThread> {
   return defaultSlackThread;
 }
 
-/** The Orchestrator's `slack_thread.*` actions, through the default port. */
 export function dispatchDesktopSlackThread(
   action: SlackThreadAction,
   call: DesktopSlackThreadCall,

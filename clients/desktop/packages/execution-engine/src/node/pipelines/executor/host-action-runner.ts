@@ -1,14 +1,9 @@
-/**
- * Runs a host step (`runs.using: host`) by raising one typed worker-to-core
- * request through `ExecutionRuntime.pipelineHostActions`.
- *
- * The executor owns input validation, the idempotency key and the step's
- * deadline; the host owns policy and the work. A typed failure still returns
- * the action's outputs plus `failure_reason`, so `continue_on_error` and later
- * expressions can branch on it. Input values are user text and never logged.
- */
 import type { StoredBotModeOrigins } from '@canopy/protocol/bots/bot-mode-origins';
-import { createHash } from 'node:crypto';
+import {
+  hostArtifactsDir,
+  REPLY_READ_MARGIN_MINUTES,
+} from '@canopy/core-runtime/node/pipeline/host/step-artifacts';
+export { hostArtifactsDir, REPLY_READ_MARGIN_MINUTES };
 import * as fsp from 'node:fs/promises';
 import * as path from 'node:path';
 import { DEFAULT_TIMEOUT_MINUTES } from '@canopy/pipeline-interop/normalize-pipeline';
@@ -46,6 +41,12 @@ import {
   parseWaitForAgentReplyInputs,
 } from '@canopy/execution-engine/pipelines/host-wait-for-agent-reply';
 import {
+  BROWSER_ACTIONS_ACTION,
+  BROWSER_ACTIONS_USES,
+  emptyBrowserActionsOutputs,
+  parseBrowserActionsInputs,
+} from '@canopy/execution-engine/pipelines/host-browser-actions';
+import {
   emptyPublishReviewOutputs,
   parsePublishReviewInputs,
   PUBLISH_REVIEW_DIFF_FILE_MAX_BYTES,
@@ -69,12 +70,14 @@ import {
   REVIEW_PUBLISH_MAX_COMMENTS,
   REVIEW_PUBLISH_MAX_REPLIES,
 } from '@canopy/protocol/canopy-core';
+import { redactStructuredValue } from '@canopy/execution-engine/lib/redaction';
 import { normalizePluginSelections } from '@canopy/execution-engine/lib/plugin-selections-normalization';
 import type { ChatTabPluginSelections } from '@canopy/execution-engine/execution-types';
 import type { UsageInitiationSource } from '@canopy/execution-engine/types/observability';
 import type {
   PipelineAgentChatAddress,
   PipelineChatSendRecord,
+  PipelineCreditsRefusal,
   PipelineExecutionInitiator,
 } from '@canopy/execution-engine/types/pipeline';
 import type { ResolvedActionRuntime } from '../action-resolver';
@@ -92,6 +95,7 @@ import type {
   PipelineHostActionRequest,
   PipelineHostActionResult,
   PipelineHostActions,
+  PipelineHostRunResult,
   StepResult,
 } from './types';
 
@@ -101,8 +105,9 @@ export interface HostActionStepOptions {
   signal: AbortSignal;
   executionId: string;
   jobId: string;
-  /** The step id the executor tracks (a composite's child step is `<parent>/<child>`). */
   stepId: string;
+  resolveStepId?: () => Promise<string>;
+  keepEarlierSteps?: () => Promise<void>;
   attempt: number;
   iteration: number;
   childId?: string;
@@ -110,32 +115,25 @@ export interface HostActionStepOptions {
   pipelineName?: string;
   executionContext?: string;
   initiationSource?: UsageInitiationSource;
-  /** The execution's `agent_origin`, for an agent-originated run. */
   agentOrigin?: PipelineAgentChatAddress;
-  /** The execution's stored `bot_mode_origins` (CAN-10162). */
   botModeOrigins?: StoredBotModeOrigins;
-  /** The execution's trusted initiator; never taken from step inputs. */
   initiator?: PipelineExecutionInitiator;
-  /** The step's effective working directory; `text_file` and `attachments` stay inside it. */
   cwd?: string;
-  /** Resolves a step's `model` input (pipeline, `$` and global aliases); throws to refuse. */
+  secretValues?: readonly string[];
   resolveModel?: (value: string) => Promise<string>;
-  /** A plugin collection the run resolved, as a chat takes it; `undefined` when it didn't. */
   pluginCollectionSelections?: (
     id: string,
   ) => ChatTabPluginSelections | undefined;
-  /** `rawInputValues` from `runStepBody` (already resolved against the manifest defaults). */
   inputValues: Record<string, string>;
   logFile: string;
   logMetadata: StepLogMetadata;
 }
 
 type HostCallOutcome =
-  | { kind: 'result'; result: PipelineHostActionResult }
+  | { kind: 'result'; result: PipelineHostRunResult }
   | { kind: 'threw'; error: unknown }
   | {
       kind: 'timeout';
-      /** The host's finalizer result; absent without a finalizer or when it failed. */
       finalized?: PipelineHostActionResult;
     }
   | { kind: 'cancelled' };
@@ -147,21 +145,17 @@ type HostRequestBuild =
       emptyOutputs: Record<string, string>;
     }
   | { ok: false; message: string; emptyOutputs: Record<string, string> }
-  /**
-   * The step succeeds with these outputs and raises no request: a review
-   * too large to send answers `failed: payload_too_large` itself.
-   */
   | { ok: 'settled'; outputs: Record<string, string> };
 
 interface HostRequestOptions {
   cwd?: string;
+  secretValues?: readonly string[];
   resolveModel?: (value: string) => Promise<string>;
   pluginCollectionSelections?: (
     id: string,
   ) => ChatTabPluginSelections | undefined;
 }
 
-/** Selections that set anything; a collection that sets nothing sends none. */
 function choosesAny(selections: ChatTabPluginSelections): boolean {
   return (
     selections.collectionIds.length > 0 ||
@@ -177,11 +171,6 @@ type ContainedPath =
   | { ok: true; realPath: string }
   | { ok: false; message: string };
 
-/**
- * Realpath containment inside the working folder: refuses `..`, absolute
- * paths that land outside, symlinks out, and the folder itself. Messages name
- * the input, never the path.
- */
 async function containedPath(
   realCwd: string,
   cwd: string,
@@ -212,9 +201,7 @@ async function containedPath(
   let isFile = false;
   try {
     isFile = (await fsp.stat(realPath)).isFile();
-  } catch {
-    // Treated as not a file below.
-  }
+  } catch {}
   return isFile
     ? { ok: true, realPath }
     : {
@@ -243,7 +230,6 @@ async function realWorkingFolder(
   }
 }
 
-/** Reads at most one byte over the cap, so the cap holds on the bytes read and not only on `stat`. */
 async function readCappedFile(realPath: string): Promise<Buffer | 'too_large'> {
   const handle = await fsp.open(realPath, 'r');
   try {
@@ -336,11 +322,6 @@ async function containAttachments(
   return { ok: true, paths };
 }
 
-/**
- * Reads `text_file`, contains `attachments` and resolves `model` before the
- * request is raised, so the request (and the host's replay fingerprint)
- * carries what was actually sent.
- */
 async function buildSendAgentMessageRequest(
   inputValues: Record<string, string>,
   options: HostRequestOptions,
@@ -420,13 +401,6 @@ type RegularFileRead =
   | { ok: true; bytes: Buffer }
   | { ok: false; reason: 'missing' | 'not_file' | 'too_large' | 'unreadable' };
 
-/**
- * Reads a regular file of at most `maxBytes` (one byte over the cap is read,
- * so the cap holds on the bytes and not only on `stat`). A relative path is
- * resolved from the step's working folder. Unlike `text_file`, it is not held
- * to that folder: these files are ones earlier steps wrote in the run's output
- * folder. Never logs the path or the contents.
- */
 async function readRegularFileCapped(
   cwd: string | undefined,
   value: string,
@@ -486,7 +460,6 @@ const REVIEW_JSON_FILE_REFUSALS: Readonly<
 const REVIEW_COMMENT_PATH_MAX = 4096;
 const REVIEW_LINE_MAX = 10_000_000;
 
-/** Whether one comment fits the publish request's bounds. */
 function commentWithinBounds(comment: ReviewInlineComment): boolean {
   const lineOk = (line: number | undefined): boolean =>
     line === undefined ||
@@ -499,7 +472,6 @@ function commentWithinBounds(comment: ReviewInlineComment): boolean {
   );
 }
 
-/** A reply as the publish request takes it, or null when it can't cross. */
 function boundedReply(reply: ReviewThreadReply): ReviewThreadReply | null {
   const commentId = reply.comment_id ?? reply.commentId;
   const threadId = reply.thread_id ?? reply.threadId;
@@ -525,12 +497,6 @@ function boundedReply(reply: ReviewThreadReply): ReviewThreadReply | null {
   };
 }
 
-/**
- * The diff prefilter `builtin/github-post-review-comment` applies: inline
- * comments outside the diff become file-level comments. A diff that is
- * absent, unreadable or over its cap is no diff (no prefilter; the server's
- * 422 fallbacks cover it).
- */
 async function prefilteredComments(
   comments: ReviewInlineComment[],
   diffFile: string | undefined,
@@ -549,12 +515,6 @@ async function prefilteredComments(
   return [...split.reviewComments, ...split.fileLevelComments];
 }
 
-/**
- * Reads the review, normalizes it as the `gh` poster does, applies the diff
- * prefilter, and fits it within {@link PUBLISH_REVIEW_PAYLOAD_MAX_BYTES} so
- * the diff never crosses. Comments that can't cross go last, so fitting
- * omits them first.
- */
 async function buildPublishReviewRequest(
   parsed: PublishReviewParsedInputs,
   options: HostRequestOptions,
@@ -573,7 +533,12 @@ async function buildPublishReviewRequest(
   if (!read.ok) return refuse(REVIEW_JSON_FILE_REFUSALS[read.reason]);
   let content: ReturnType<typeof normalizeReviewContent>;
   try {
-    content = normalizeReviewContent(JSON.parse(read.bytes.toString('utf8')));
+    content = normalizeReviewContent(
+      redactStructuredValue(
+        JSON.parse(read.bytes.toString('utf8')),
+        options.secretValues ?? [],
+      ),
+    );
   } catch {
     return refuse(
       'github-publish-review "review_json_file" must be review JSON with a non-empty body',
@@ -700,13 +665,23 @@ async function buildHostRequest(
             emptyOutputs: emptyPublishReviewOutputs(),
           };
     }
+    case 'browser-actions': {
+      const parsed = parseBrowserActionsInputs(inputValues);
+      const emptyOutputs = emptyBrowserActionsOutputs();
+      return parsed.ok
+        ? {
+            ok: true,
+            request: { action: actionId, inputs: parsed.value },
+            emptyOutputs,
+          }
+        : { ok: false, message: parsed.message, emptyOutputs };
+    }
   }
 }
 
 const INVALID_SEND_RECEIPT_MESSAGE =
   'The desktop app returned an invalid send receipt.';
 
-/** `undefined` without a record; `'invalid'` for one that fails the shared schema. */
 function readChatSend(
   result: PipelineHostActionResult,
 ): PipelineChatSendRecord | 'invalid' | undefined {
@@ -714,37 +689,17 @@ function readChatSend(
   return parsePipelineChatSendRecord(result.chatSend) ?? 'invalid';
 }
 
-/** Minutes a reply wait keeps past its own timeout for the final read. */
-export const REPLY_READ_MARGIN_MINUTES = 2;
-
-/**
- * The step's deadline. A reply wait raises the default deadline to fit its
- * own `reply_timeout_minutes`; a `timeout_minutes` the author chose (on the
- * step or its job) stays a hard limit, which the host finalizes as
- * `reply_timed_out`.
- */
 function hostStepTimeoutMs(
   step: Pick<RunStepOptions['step'], 'timeout_minutes'>,
   request: PipelineHostActionRequest,
 ): number {
   const stepMs = step.timeout_minutes * 60_000;
   if (request.action !== 'wait-for-agent-reply') return stepMs;
-  // Normalization resolves an unset deadline to exactly the default.
   if (step.timeout_minutes !== DEFAULT_TIMEOUT_MINUTES) return stepMs;
   return Math.max(
     stepMs,
     (request.inputs.replyTimeoutMinutes + REPLY_READ_MARGIN_MINUTES) * 60_000,
   );
-}
-
-/** `<executionsDir>/<executionId>/host/<sha256(idempotencyKey)>`: no user text in the path. */
-export function hostArtifactsDir(
-  executionsDir: string,
-  executionId: string,
-  idempotencyKey: string,
-): string {
-  const digest = createHash('sha256').update(idempotencyKey).digest('hex');
-  return path.join(executionsDir, executionId, 'host', digest);
 }
 
 function errorMessage(error: unknown): string {
@@ -756,7 +711,6 @@ async function appendHostLog(logFile: string, line: string): Promise<void> {
   await fsp.appendFile(logFile, `${line}\n`, 'utf-8');
 }
 
-/** A finalizer that throws falls back to the generic timeout; the error is logged, never the request. */
 async function runTimeoutFinalizer(
   finalize: (() => Promise<PipelineHostActionResult | undefined>) | undefined,
   logFile: string,
@@ -774,7 +728,6 @@ async function runTimeoutFinalizer(
   }
 }
 
-/** Bounds the host call by the step's deadline and its caller's cancellation. */
 async function callHostWithDeadline(
   port: PipelineHostActions,
   request: PipelineHostActionRequest,
@@ -788,9 +741,11 @@ async function callHostWithDeadline(
   let finalizer:
     | (() => Promise<PipelineHostActionResult | undefined>)
     | undefined;
-  // The deadline and the withdrawal timer start together, so the host's
-  // `deadlineAt` is the instant the executor withdraws.
+  let cancellationDrain: Promise<void> | undefined;
   const controls: PipelineHostActionControls = {
+    registerCancellationDrain(drain) {
+      cancellationDrain = drain;
+    },
     deadlineAt: Date.now() + timeoutMs,
     artifactsDir,
     registerTimeoutFinalizer(finalize) {
@@ -799,9 +754,7 @@ async function callHostWithDeadline(
   };
   const withdrawal = createSetupWithdrawal(signal, timeoutMs);
   try {
-    // The call runs on the withdrawal's signal, so a stop or timeout aborts it;
-    // a result that settles after withdrawal can no longer change the step.
-    const work = (async (): Promise<PipelineHostActionResult> =>
+    const work = (async (): Promise<PipelineHostRunResult> =>
       port.run(request, caller, withdrawal.signal, controls))();
     const result = await withdrawal.race(work);
     if (result === SETUP_WITHDRAWN) {
@@ -814,14 +767,10 @@ async function callHostWithDeadline(
     return { kind: 'threw', error };
   } finally {
     withdrawal.release();
+    if (withdrawal.withdrawn && cancellationDrain) await cancellationDrain;
   }
 }
 
-/**
- * A host action is bundled-only, so its directory sits directly under the
- * bundled actions root; its name there is the resolver's parsed ref.
- */
-/** A host action's id: its folder under the bundled actions (CAN-6082). */
 export function hostActionIdOf(
   action: ResolvedActionRuntime,
   bundledActionsDir: string,
@@ -829,11 +778,6 @@ export function hostActionIdOf(
   return path.relative(bundledActionsDir, action.actionDir);
 }
 
-/**
- * Whether the runtime's host port takes this host step (CAN-6082): a port
- * takes every action it declares, every action when it declares none, and
- * an action this app doesn't know, which it then refuses as unsupported.
- */
 export function hostPortTakesAction(
   action: ResolvedActionRuntime,
   runtime: Pick<ExecutionRuntime, 'pipelineHostActions' | 'bundledActionsDir'>,
@@ -857,7 +801,6 @@ type HostPortTake =
       message: string;
     };
 
-/** The port that answers a host step, or why none does. */
 function takeHostPort(
   port: PipelineHostActions | undefined,
   actionId: PipelineHostActionId,
@@ -893,6 +836,7 @@ export async function runHostAction(
     outputs: Record<string, string>;
     error?: string;
     chatSend?: PipelineChatSendRecord;
+    creditsRefusal?: PipelineCreditsRefusal;
   }): StepResult => {
     return {
       ...options.logMetadata,
@@ -908,6 +852,9 @@ export async function runHostAction(
       ...(partial.chatSend !== undefined
         ? { chat_send: partial.chatSend }
         : {}),
+      ...(partial.creditsRefusal !== undefined
+        ? { credits_refusal: partial.creditsRefusal }
+        : {}),
     };
   };
 
@@ -916,6 +863,10 @@ export async function runHostAction(
     error: string,
     outputs: Record<string, string>,
     chatSend?: PipelineChatSendRecord,
+    hostRefusal?: {
+      billingOwner: string;
+      signInProvider?: 'claude' | 'codex' | 'either';
+    },
   ): Promise<StepResult> => {
     await appendHostLog(
       options.logFile,
@@ -929,13 +880,56 @@ export async function runHostAction(
         [PIPELINE_HOST_FAILURE_REASON_OUTPUT]: failureReason,
       },
       ...(chatSend !== undefined ? { chatSend } : {}),
+      ...(failureReason === 'no_credits' &&
+      (actionId === 'wait-for-agent-reply' ||
+        (actionId === 'send-agent-message' && hostRefusal !== undefined))
+        ? {
+            creditsRefusal: {
+              billing_owner:
+                hostRefusal?.billingOwner ?? outputs.billing_owner ?? '',
+              ...(hostRefusal?.signInProvider === undefined
+                ? {}
+                : { sign_in_provider: hostRefusal.signInProvider }),
+            },
+          }
+        : {}),
     });
   };
 
-  /** A host result, success or typed failure, with its send record (decision E). */
   const fromHostResult = async (
-    result: PipelineHostActionResult,
+    result: PipelineHostRunResult,
   ): Promise<StepResult> => {
+    if (result.status === 'paused') {
+      await appendHostLog(
+        options.logFile,
+        `${label} paused: ${result.message}`,
+      );
+      await options.keepEarlierSteps?.();
+      return {
+        ...options.logMetadata,
+        status: 'paused',
+        outputs: result.outputs,
+        dynamic_env: {},
+        started_at: startedAt,
+        log_file: options.logFile,
+        pause_requested: true,
+        pause_reasons: [
+          {
+            id: result.pauseId,
+            kind: 'action_paused',
+            code: 'action_requested_pause',
+            detected_at: new Date().toISOString(),
+            diagnostic_message: result.message,
+            source: {
+              job_id: options.jobId,
+              step_id: options.step.id,
+              attempt: options.attempt,
+              iteration: options.iteration,
+            },
+          },
+        ],
+      };
+    }
     const chatSend = readChatSend(result);
     if (chatSend === 'invalid') {
       await appendHostLog(
@@ -954,6 +948,7 @@ export async function runHostAction(
         result.error,
         result.outputs,
         chatSend,
+        result.creditsRefusal,
       );
     }
     await appendHostLog(options.logFile, `${label} success`);
@@ -980,8 +975,22 @@ export async function runHostAction(
     );
   }
 
+  if (
+    actionId === BROWSER_ACTIONS_ACTION &&
+    options.step.uses !== BROWSER_ACTIONS_USES
+  ) {
+    return typedFailure(
+      'validation_failed',
+      `Write this action as "${BROWSER_ACTIONS_USES}", not "${options.step.uses}".`,
+      emptyBrowserActionsOutputs(),
+    );
+  }
+
   const build = await buildHostRequest(actionId, options.inputValues, {
     ...(options.cwd !== undefined ? { cwd: options.cwd } : {}),
+    ...(options.secretValues !== undefined
+      ? { secretValues: options.secretValues }
+      : {}),
     ...(options.resolveModel !== undefined
       ? { resolveModel: options.resolveModel }
       : {}),
@@ -1000,17 +1009,18 @@ export async function runHostAction(
     });
   }
 
+  const stepId = (await options.resolveStepId?.()) ?? options.stepId;
   const caller: PipelineHostActionCaller = {
     executionId: options.executionId,
     jobId: options.jobId,
-    stepId: options.stepId,
+    stepId,
     attempt: options.attempt,
     iteration: options.iteration,
     idempotencyKey: buildPipelineHostIdempotencyKey({
       executionId: options.executionId,
       jobId: options.jobId,
       ...(options.childId !== undefined ? { childId: options.childId } : {}),
-      stepId: options.stepId,
+      stepId,
       attempt: options.attempt,
       iteration: options.iteration,
     }),
@@ -1079,14 +1089,11 @@ export async function runHostAction(
           `${label} timed out (${finalized.failureReason})`,
         );
       }
-      // A success here means the work finished in the same turn the deadline
-      // fired, or the host had already accepted it.
       return fromHostResult(finalized);
     }
     case 'threw': {
       const message = errorMessage(outcome.error);
       await appendHostLog(options.logFile, `${label} failed: ${message}`);
-      // The host port threw, rather than answer with a result (CAN-7118).
       return {
         ...finish({ status: 'failure', error: message, outputs: {} }),
         failure_origin: 'host_port',

@@ -14,16 +14,13 @@ const requestSchema = z.discriminatedUnion('scope', [
     .strict(),
 ]);
 
-/** Main-process evaluation only; no renderer, IPC, Portal or production route. */
 export async function runChatLearningPassForE2e(input: unknown): Promise<void> {
   if (!isE2eBuild()) throw new Error('Test-only memory pass unavailable');
   const target = requestSchema.parse(input);
-  // CAN-9910 O6: one learning pass, then one manual daemon run (test only).
   await requestChatLearning(target);
   await consolidateMemoryInDaemon(
     target,
     { idempotencyKey: randomUUID() },
     () => Promise.reject(new Error('Test-only memory pass needs core-daemon')),
-    true,
   );
 }

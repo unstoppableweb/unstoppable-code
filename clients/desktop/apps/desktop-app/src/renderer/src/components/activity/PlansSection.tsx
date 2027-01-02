@@ -36,7 +36,10 @@ import { useShareAccess } from '@/hooks/useShareAccess';
 import { SHARE_PLAN_GATE_CONTEXT } from '@/lib/share-gate-context';
 import { useActivityStore } from '@/stores/activityStore';
 import { useChatStore } from '@/stores/chatStore';
-import { useGitHubStore } from '@/stores/githubStore';
+import {
+  failureDetails,
+  raiseActivityFailure,
+} from '@/stores/actionFailureStore';
 import { openPipelineExecutionFromUi } from '@/lib/panels/open-pipeline-execution';
 import { usePipelineRunsStore } from '@/stores/pipelineRunsStore';
 import { extractIpcErrorMessage } from '@/lib/errors';
@@ -96,7 +99,6 @@ const EMPTY_DETECTED_PLANS: DetectedPlanEntry[] = [];
 interface PlanCardProps {
   plan: TrackedPlanData;
   readOnly?: boolean;
-  /** Absent while a paired task's computer serves no plans here. */
   onOpen?: () => void;
   onToggleHidden: () => void;
   onExplore: () => void;
@@ -130,7 +132,6 @@ function PlanCard({
     ),
   );
   const openTarget = implementation.openTarget;
-  // Open already reaches the selected run, like an outcome note's link.
   const executionHasOutcomeLink =
     (openTarget?.kind === 'run' &&
       openTarget.executionId === navigationExecution?.id) ||
@@ -160,10 +161,12 @@ function PlanCard({
       data-testid={`activity-plan-row-${plan.id}`}
       onClick={onOpen}
     >
-      {/* The native button gives the card a keyboard target. Pointer events
-          reach the card from its content, including the imported path title. */}
       {onOpen ? (
-        <ControlButton presentation="plan-card" aria-labelledby={titleId} />
+        <ControlButton
+          presentation="card-open"
+          appearance={{ passThrough: true }}
+          aria-labelledby={titleId}
+        />
       ) : null}
       {!readOnly && (
         <div className="absolute right-2 top-2 opacity-0 transition-opacity focus-within:opacity-100 group-hover/plan:opacity-100">
@@ -190,9 +193,6 @@ function PlanCard({
           content={plan.content}
           titleId={titleId}
           className="min-w-0 flex-1"
-          // A plan from another computer keeps its title as text, so none of
-          // it reaches an attribute (CAN-7777). Its excerpt is Markdown, as a
-          // local card's is, loading nothing it names (CAN-9209).
           titleAsText={paired}
           bodyOptions={planCardMarkdownOptions(plan.projectId)}
         />
@@ -205,8 +205,6 @@ function PlanCard({
           status={implementation.status}
           data-testid={`activity-plan-status-${plan.id}`}
         />
-        {/* The run link already sits beside the status, so only outcome
-            and chat notes are added here. */}
         {!readOnly &&
           implementation.notes
             .filter((note) => note.text || note.target.kind === 'chat')
@@ -227,7 +225,6 @@ function PlanCard({
           sourceFilePath={plan.sourceFilePath}
         />
         {!readOnly && navigationExecution && !executionHasOutcomeLink ? (
-          // A link inside the meta line, like the status notes beside it.
           <Button
             variant="link"
             data-testid={`activity-plan-execution-${plan.id}`}
@@ -276,10 +273,6 @@ function PlanCard({
   );
 }
 
-/**
- * One plan in the Activity card: its status glyph and title. A click opens
- * the plan; Hide, Implement, Workflow and Share are on its right-click menu.
- */
 function TrackedPlanCardRow({
   plan,
   readOnly,
@@ -345,8 +338,6 @@ function TrackedPlanCardRow({
           onSelect: onToggleHidden,
         },
       ];
-  // A plan from another computer keeps its title as text, so none of it
-  // reaches an attribute (CAN-7777).
   return (
     <PlanCardRow
       title={plan.title}
@@ -360,10 +351,6 @@ function TrackedPlanCardRow({
   );
 }
 
-/**
- * Reads a paired task's plans from its computer once that computer serves
- * them, and again on reconnect (CAN-7777); a local task's load elsewhere.
- */
 // eslint-disable-next-line react-refresh/only-export-components
 export function usePairedPlansLoad(
   projectId: string,
@@ -376,11 +363,6 @@ export function usePairedPlansLoad(
   }, [reads, projectId, worktreeId, loadTrackedPlans]);
 }
 
-/**
- * A paired task's plans with no read landed yet (CAN-7777): `unread` while
- * that computer is offline or after its read failed, `reading` while its
- * first read is out, and null once one has landed or for a local task.
- */
 // eslint-disable-next-line react-refresh/only-export-components
 export function usePairedPlansRead(scope?: {
   projectId: string;
@@ -418,7 +400,6 @@ export function usePlansHeaderChrome(scope?: {
       ? (state.trackedPlans[key] ?? EMPTY_TRACKED_PLANS)
       : EMPTY_TRACKED_PLANS,
   );
-  // An older paired computer serves no plans yet (CAN-7777).
   const reads = usePairedActivityReads(selectedWorktree?.projectId ?? '');
   const pairedRead = usePairedPlansRead(selectedWorktree ?? undefined);
   if (!selectedWorktree) {
@@ -426,7 +407,6 @@ export function usePlansHeaderChrome(scope?: {
   }
   if (reads === 'update')
     return { subtitle: 'Update needed', collapsedIconColor: 'muted' };
-  // A paired task's plans it couldn't read aren't an empty list.
   if (plans.length === 0 && pairedRead === 'unread')
     return { subtitle: 'Not read yet', collapsedIconColor: 'muted' };
   if (plans.length === 0 && pairedRead === 'reading')
@@ -452,12 +432,9 @@ export function PlansSection({
   readonly projectId?: string;
   readonly worktreeId?: string;
 } = {}): JSX.Element {
-  // A read-only scope is not the chat store's selected worktree, so it reads
-  // the panel's owning scope instead.
   const workspaceReadOnly = useWorkspaceIsReadOnly();
   const panelWorktree = usePanelWorktreeSelection();
   const storedWorktree = useChatStore((state) => state.selectedWorktree);
-  // A card names its task; a paired task's isn't the selected worktree.
   const cardScope = useMemo(
     () =>
       projectId && worktreeId && isPairedComputerId(projectId)
@@ -468,8 +445,6 @@ export function PlansSection({
   const selectedWorktree =
     cardScope ??
     (workspaceReadOnly && panelWorktree ? panelWorktree : storedWorktree);
-  // A paired task's plans are read-only here, read from its computer
-  // (CAN-7777): no import, hide, share, follow-up or open.
   const reads = usePairedActivityReads(selectedWorktree?.projectId ?? '');
   const readOnly = workspaceReadOnly || reads !== 'local';
   const headerChrome = usePlansHeaderChrome(selectedWorktree ?? undefined);
@@ -493,7 +468,6 @@ export function PlansSection({
   const unshareTrackedPlan = useActivityStore(
     (state) => state.unshareTrackedPlan,
   );
-  const addToast = useGitHubStore((state) => state.addToast);
   const openImportModal = useActivityStore((state) => state.openImportModal);
   const loadDetectedPlans = useActivityStore(
     (state) => state.loadDetectedPlans,
@@ -518,9 +492,6 @@ export function PlansSection({
   const inCard = useInActivityCard();
   const frameless = chrome === 'frameless';
   const sectionClassName = frameless ? 'flex min-h-0 flex-1 flex-col' : '';
-  // In body-only chrome the shared section wrapper carries the container
-  // testid (via the adapter's dataTestId override); emitting it here too
-  // would duplicate the id.
   const sectionTestId =
     chrome === 'body-only' ? undefined : 'activity-plans-section';
 
@@ -541,10 +512,6 @@ export function PlansSection({
     );
   }, [loadTrackedPlans, reads, selectedWorktree]);
 
-  // Plan files agents wrote in chats, for the empty state's suggestion chip.
-  // A worktree with plans never shows the chip, so the read waits until the
-  // tracked inventory confirms it has none. Results are stored per worktree,
-  // so a late reply for a previous worktree cannot replace this one's.
   const trackedPlansLoaded = useActivityStore(
     (state) => key !== '' && state.trackedPlanInventoryLoaded[key] === true,
   );
@@ -560,8 +527,6 @@ export function PlansSection({
     ).catch((): void => undefined);
   }, [isEmpty, loadDetectedPlans, readOnly, selectedWorktree]);
 
-  // The list lives in the plan's worktree surface, so its Plan panel opens
-  // there, beside that worktree's active chat, without navigating.
   const handleOpenPlan = useCallback((plan: TrackedPlanData): void => {
     void openTrackedPlan(
       {
@@ -573,28 +538,20 @@ export function PlansSection({
     );
   }, []);
 
-  // Implement in the plan's own worktree chat, never the selected worktree's.
   const handleChatFollowUp = useCallback(
     async (plan: TrackedPlanData): Promise<void> => {
       try {
         await implementTrackedPlan(plan);
       } catch (error: unknown) {
-        addToast(
-          error instanceof Error
-            ? error.message
-            : 'Failed to start chat follow-up',
-          'error',
-          undefined,
-          {
-            category: 'Chat',
-            projectId: plan.projectId,
-            worktreeId: plan.worktreeId,
-            caught: error,
-          },
-        );
+        raiseActivityFailure(plan, {
+          source: 'activity-plan-implement',
+          message: "Couldn't start implementing the plan.",
+          ...failureDetails(error),
+          retry: () => handleChatFollowUp(plan),
+        });
       }
     },
-    [addToast],
+    [],
   );
 
   const handlePipelineFollowUp = useCallback((plan: TrackedPlanData): void => {
@@ -602,8 +559,6 @@ export function PlansSection({
     setPipelineRunError(null);
   }, []);
 
-  // A shared plan opens its access view, like a first share opens the form;
-  // nothing is pushed until the dialog's own actions ask (CAN-5904).
   const handleShare = useCallback((plan: TrackedPlanData): void => {
     setSharePlan(plan);
   }, []);
@@ -629,8 +584,6 @@ export function PlansSection({
     [shareTrackedPlan, sharePlan],
   );
 
-  // Leaves `sharingPlanId` alone: the dialog locks itself while it stops,
-  // and closes the moment the stop lands.
   const handleUnshare =
     useCallback(async (): Promise<TrackedPlanData | null> => {
       if (!sharePlan) {
@@ -642,8 +595,6 @@ export function PlansSection({
         sharePlan.id,
       );
     }, [sharePlan, unshareTrackedPlan]);
-  // The dialog follows the store's copy, so a retry, a stop, or another
-  // window's change reaches it while it is open.
   const liveSharePlan = sharePlan
     ? (plans.find((plan) => plan.id === sharePlan.id) ?? sharePlan)
     : null;
@@ -700,10 +651,6 @@ export function PlansSection({
           worktreeId: selectedWorktree.worktreeId,
           planId: pipelinePlan.id,
         });
-        // Implicit plan approval is performed authoritatively in the main
-        // process (`startPipelineExecutionFromMain`) for every `plan_ready`
-        // run, so the renderer no longer emits a duplicate approval. The
-        // refetch below pulls the already-approved state back from main.
         await reconcileExecutedPlan(selectedWorktree, pipelinePlan.id);
         setPipelinePlan(null);
       } catch (error: unknown) {
@@ -716,8 +663,6 @@ export function PlansSection({
     [markTrackedPlanExecuted, pipelinePlan, selectedWorktree],
   );
 
-  // A plan's run opens in its own panel; the plan's worktree is the owner
-  // hint the opener checks against the run.
   const handleOpenExecution = useCallback(
     (executionId: string): void => {
       void openPipelineExecutionFromUi({
@@ -753,7 +698,6 @@ export function PlansSection({
       </HeaderActionButton>
     ) : undefined;
 
-  // Both dialogs portal themselves through DialogModal.
   const dialogs = (
     <>
       {pipelinePlan && (
@@ -877,8 +821,6 @@ export function PlansSection({
             subtitle={headerChrome.subtitle}
             collapsedIconColor={headerChrome.collapsedIconColor}
             headerAction={importAction}
-            // Read-only scopes have no import card, so their explanation
-            // renders as the section body instead.
             hasExpandableContent={readOnly}
             actionOnlyCard
             actionOnlyLabel="Import plan"
@@ -896,7 +838,6 @@ export function PlansSection({
               ) : pairedRead === 'unread' ? (
                 <EmptyStateRow title="Its plans show here once they're read from that computer." />
               ) : pairedRead === 'reading' ? (
-                // Its first read is out: a measured plan card, not text.
                 <Skeleton
                   loading
                   label="Reading its plans from that computer"
@@ -954,7 +895,6 @@ export function PlansSection({
             }
           >
             <SkippedPlansNotice count={skippedPlans} />
-            {/* Plans it listed before it went back to an older version. */}
             {reads === 'update' && (
               <PairedActivityUpdateNotice
                 projectId={selectedWorktree.projectId}

@@ -18,26 +18,9 @@ import { useLocalModelGateway } from '@/hooks/useLocalModelGateway';
 import { createDeviceAiGatewaySettingsClient } from '@/client/device-ai-gateway-settings-client';
 import { isConnectedNonGuest } from '@/stores/cloudConnectGateStore';
 
-/**
- * The desktop's personal AI gateway entry and its adapters over the shared
- * row and setup dialog
- * (`@canopy/ui-app/settings/ai-gateway/AiGatewayEntry`).
- * First run and the provider-choice dialog both render it, so the two offer
- * the same setup.
- *
- * Signed in, the gateway is the account's Personal gateway; a signed-in
- * account that names no Personal organization yet gets nothing, so a key is
- * never saved under a guess. Signed out or a guest, it is this device's
- * gateway, kept only on this computer.
- */
-
 export type DesktopAiGatewaySummary = AiGatewaySummary;
 export type DesktopAiGatewayEntry = AiGatewayEntry;
 
-/**
- * The gateway entry this account can use, or `null` while the account is
- * unread or without a scope.
- */
 export function useDesktopAiGatewayEntry(): DesktopAiGatewayEntry | null {
   const hostedClient = useHostedSettingsClient();
   const { account } = useCanopyCloudAccountState();
@@ -91,18 +74,12 @@ export function useDesktopAiGatewayEntry(): DesktopAiGatewayEntry | null {
   };
 }
 
-/**
- * Whether this computer holds the key for the gateway's endpoint: `null`
- * while it is read, then `true` only for a stored, error-free key saved for
- * this base URL.
- */
 export function useGatewayKeyReady(
   summary: DesktopAiGatewaySummary | null,
 ): boolean | null {
   const [keyReady, setKeyReady] = useState<boolean | null>(null);
   const organizationId = summary?.organizationId;
   const baseUrl = summary?.baseUrl;
-  // Read again when a key is saved or removed for this organization.
   const [revision, setRevision] = useState(0);
   useEffect(() => {
     if (organizationId === undefined) return undefined;
@@ -137,7 +114,6 @@ export function useGatewayKeyReady(
   return keyReady;
 }
 
-/** The shared configured-gateway row, with this computer's key check. */
 export function ConfiguredAiGatewayRow({
   summary,
   onEdit,
@@ -163,10 +139,6 @@ export type DesktopAiGatewayDialogProps = Omit<
   'host'
 >;
 
-/**
- * The shared setup flow under the desktop's standalone settings host, as the
- * body of the gateway's row in first run.
- */
 export function DesktopAiGatewaySetupPanel(
   props: Omit<DesktopAiGatewayDialogProps, 'onClose'>,
 ): JSX.Element {
@@ -174,7 +146,6 @@ export function DesktopAiGatewaySetupPanel(
   return <AiGatewaySetupPanel {...props} host={host} />;
 }
 
-/** The shared setup dialog under the desktop's standalone settings host. */
 export function DesktopAiGatewayDialog(
   props: DesktopAiGatewayDialogProps,
 ): JSX.Element {

@@ -1,10 +1,3 @@
-/**
- * Add one shared workflow routine to a shared Bot's new copy (CAN-9550
- * slice 3), held for review, as a user pipeline its routine owns. CAN-9910
- * BS-5 moved the steps to `@canopy/core-runtime/node/bots`
- * (`share/routine-install.ts`, rules I2-I11 there); this binds main's
- * create check and the one gate. Main keeps this path for its callers.
- */
 import {
   checkSharedBotWorkflowRoutine,
   type SharedBotWorkflowRoutineCandidate,
@@ -21,22 +14,14 @@ import {
   type SharedBotRoutineCreate,
   type SharedBotRoutineKey,
   type SharedBotWorkflowRoutineDependencies as WorkflowRoutineSteps,
-} from './bot-routines-install';
+} from '@canopy/core-runtime/node/bots/share/routine-install';
 
 export {
   SHARED_WORKFLOW_OWNER,
   sharedWorkflowPipelineId,
-  sharedWorkflowRoutineCreateRequest,
   type StoredSharedWorkflow,
-} from './bot-routines-install';
-/**
- * The id rule {@link sharedWorkflowPipelineId} follows (review hold). It also
- * keeps `automations/review-hold.ts` in the Update leaf's main modules, which
- * the bot-share golden lists exactly.
- */
-export { isSharedBotWorkflowId } from '../../automations/review-hold';
+} from '@canopy/core-runtime/node/bots/share/routine-install';
 
-/** I2: the one gate, on the exact text a write is about to store. */
 export async function passesSharedWorkflowGate({
   pipeline: { rawPipeline, pipelineContentHash },
   inputNames,
@@ -53,18 +38,12 @@ export interface SharedBotWorkflowRoutineDependencies extends Omit<
   WorkflowRoutineSteps,
   'createRoutine' | 'validateCreateRequest' | 'passesGate'
 > {
-  /** I5: the Add's keyed create, off and held. */
   createRoutine: (
     request: AutomationCreateRequest,
     key: SharedBotRoutineKey,
   ) => Promise<SharedBotRoutineCreate>;
 }
 
-/**
- * Adds `routine` to `botId` under the Add's `importKey`, checked by main's
- * `validateAutomationCreateRequest` and the one gate before any write. See
- * `installSharedBotWorkflowRoutine` in core for what it returns and throws.
- */
 export function installSharedBotWorkflowRoutine(
   botId: BotId,
   importKey: string,

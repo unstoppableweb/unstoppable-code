@@ -1,16 +1,7 @@
-// The `CWF1` record envelope for workflow assistant data (workflow assistant
-// history plan, phase 01a): AES-256-GCM under one data key per purpose. Hosts
-// own where the keys live; this module only seals and opens records.
-
 import { createCipheriv, createDecipheriv, randomBytes } from 'node:crypto';
 
-/** Each purpose has its own key, so one key never seals two kinds of record. */
 export type WorkflowKeyPurpose = 'transcript' | 'attachment' | 'metadata';
 
-/**
- * Authenticated, unencrypted context. Holds only identifiers a reader knows
- * before it opens the record; `purpose` names the record kind.
- */
 export interface WorkflowRecordAad {
   readonly purpose: string;
   readonly [field: string]: string | number;
@@ -19,15 +10,10 @@ export interface WorkflowRecordAad {
 export type WorkflowSealedStorageErrorCode =
   | 'secure_storage_unavailable'
   | 'key_file_invalid'
-  /** The daemon's copy hit a seed conflict: its keys can't be trusted (CAN-10549). */
   | 'key_conflict'
   | 'envelope_invalid'
   | 'authentication_failed';
 
-/**
- * Structurally execution-engine's `SecureStorageFailure`, which core-runtime
- * may not import. Never carries secret material.
- */
 export interface WorkflowSecureStorageFailure {
   readonly version: 1;
   readonly code:
@@ -42,10 +28,6 @@ export interface WorkflowSecureStorageFailure {
   readonly retryable: boolean;
 }
 
-/**
- * Carries no plaintext and no key material. Readers in other modules match it
- * by `name`, so keep the name stable.
- */
 export class WorkflowSealedStorageError extends Error {
   readonly code: WorkflowSealedStorageErrorCode;
   readonly secureStorageFailure: WorkflowSecureStorageFailure | null;
@@ -53,15 +35,15 @@ export class WorkflowSealedStorageError extends Error {
   constructor(
     code: WorkflowSealedStorageErrorCode,
     secureStorageFailure: WorkflowSecureStorageFailure | null = null,
+    message = `Workflow sealed storage failed: ${code}`,
   ) {
-    super(`Workflow sealed storage failed: ${code}`);
+    super(message);
     this.name = 'WorkflowSealedStorageError';
     this.code = code;
     this.secureStorageFailure = secureStorageFailure;
   }
 }
 
-/** The three data keys, each `WORKFLOW_RECORD_KEY_BYTES` long. */
 export type WorkflowRecordKeys = Readonly<
   Record<WorkflowKeyPurpose, Uint8Array>
 >;
@@ -72,7 +54,6 @@ export interface WorkflowRecordSealer {
     aad: WorkflowRecordAad,
     plaintext: Uint8Array | string,
   ): Buffer;
-  /** Throws `WorkflowSealedStorageError` for a bad envelope or a failed tag. */
   open(
     purpose: WorkflowKeyPurpose,
     aad: WorkflowRecordAad,
@@ -82,14 +63,12 @@ export interface WorkflowRecordSealer {
 
 export const WORKFLOW_RECORD_KEY_BYTES = 32;
 
-// `CWF1` plus a NUL, so no text reader mistakes an envelope for a document.
 const MAGIC = Buffer.from('CWF1\0', 'latin1');
 const IV_BYTES = 12;
 const TAG_BYTES = 16;
 const CIPHER = 'aes-256-gcm';
 const AAD_VERSION = 1;
 
-/** True when `bytes` starts like a sealed workflow envelope. */
 export function isWorkflowSealedEnvelope(bytes: Uint8Array): boolean {
   return (
     bytes.byteLength >= MAGIC.byteLength + IV_BYTES + TAG_BYTES &&
@@ -97,7 +76,6 @@ export function isWorkflowSealedEnvelope(bytes: Uint8Array): boolean {
   );
 }
 
-/** Sorted keys, so the same context always authenticates the same bytes. */
 function encodeAad(aad: WorkflowRecordAad): Buffer {
   const fields: Record<string, string | number> = {
     ...aad,
@@ -118,10 +96,8 @@ function copyKey(key: Uint8Array): Buffer {
   return Buffer.from(key);
 }
 
-/** The key document's version, as `workflow-vault-keys-v1.bin` holds it. */
 export const WORKFLOW_RECORD_KEY_DOCUMENT_VERSION = 1;
 
-/** A decoded key document; the holder zero-fills the keys. */
 export type WorkflowRecordKeyBuffers = Readonly<
   Record<WorkflowKeyPurpose, Buffer>
 >;
@@ -130,7 +106,6 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-/** Only the canonical base64 of exactly one key. */
 function decodeDocumentKey(value: unknown): Buffer | null {
   if (typeof value !== 'string') return null;
   const key = Buffer.from(value, 'base64');
@@ -143,11 +118,6 @@ function decodeDocumentKey(value: unknown): Buffer | null {
   return null;
 }
 
-/**
- * The key document main's key file and the daemon's vault copy both hold:
- * `version: 1` and three canonical base64 keys. Throws `key_file_invalid`
- * for anything else. One decoder, so both holders agree on one state.
- */
 export function decodeWorkflowRecordKeyDocument(
   document: string | Uint8Array,
 ): WorkflowRecordKeyBuffers {
@@ -180,14 +150,12 @@ export function decodeWorkflowRecordKeyDocument(
   return Object.freeze({ transcript, attachment, metadata });
 }
 
-/** The canonical document: the field order and encoding main writes. */
 export function encodeWorkflowRecordKeyDocument(
   keys: WorkflowRecordKeys,
 ): string {
   const encode = (key: Uint8Array): string => {
     if (key.byteLength !== WORKFLOW_RECORD_KEY_BYTES)
       throw new WorkflowSealedStorageError('key_file_invalid');
-    // A view, not a copy: no extra key buffer to zero-fill.
     return Buffer.from(key.buffer, key.byteOffset, key.byteLength).toString(
       'base64',
     );
@@ -200,7 +168,6 @@ export function encodeWorkflowRecordKeyDocument(
   });
 }
 
-/** Copies the keys, so a caller reusing its buffers can't change them. */
 export function createWorkflowRecordSealer(
   keys: WorkflowRecordKeys,
 ): WorkflowRecordSealer {

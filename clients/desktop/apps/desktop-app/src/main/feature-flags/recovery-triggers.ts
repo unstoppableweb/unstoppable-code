@@ -6,18 +6,10 @@ interface TriggerEventSource {
 }
 
 export interface FeatureFlagRecoveryEventSources {
-  /** Electron `app`: `browser-window-focus`. */
   app: TriggerEventSource;
-  /** Electron `powerMonitor`: `resume` and `unlock-screen`. */
   powerMonitor: TriggerEventSource;
 }
 
-/**
- * Signals that the network is likely back after a failed LaunchDarkly start
- * (CAN-3511). The service ignores them unless a retry is pending and throttles
- * them, so they only shorten the backoff wait. The renderer's `online` event
- * reaches the service separately, through the feature-flag context refresh.
- */
 export function installFeatureFlagRecoveryTriggers(
   service: { requestRetry(trigger: FeatureFlagRetryTrigger): void },
   sources: FeatureFlagRecoveryEventSources,

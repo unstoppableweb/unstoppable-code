@@ -1,22 +1,3 @@
-/**
- * Plan workspace panel hosts: the `plan` (document) and `plan-diagram`
- * panel kinds. The panel registry loads this module lazily, so the plan
- * viewer (Markdown, comments, follow-up dialogs) never joins the startup
- * path, and each view loads the diagram modules only when it shows one.
- *
- * A host resolves its plan by id in the owning worktree (the panel's
- * worktree context, never the globally selected worktree), shows a loading
- * state until the plan is known, a neutral state once the plan is gone
- * (the plan panel reconciler closes such panels after the worktree's plan
- * inventory loads), and a load error with Try again when fetching the plan
- * failed.
- *
- * A loaded, editable plan panel leases its plan's working file while it is
- * visible (so main notices an agent's edits to that file) and registers as a
- * view of the plan for the worktree's active plan: it becomes the active plan
- * when it becomes the visible active tab, or on pointer or focus inside it.
- * Read-only recipients do neither.
- */
 import type { JSX } from 'react';
 import { Notice, NoticeButton } from '@canopy/ui-shared';
 import { PlanDiagramPanelView } from '@/components/plan-explore/PlanDiagramPanelView';
@@ -36,16 +17,12 @@ import type { PlanPanelKind } from '@/lib/panels/plan-panel-identity';
 import { useWorkspaceIsReadOnly } from '@/lib/workspace-access';
 import { isPairedComputerId } from '@canopy/protocol/authority-qualified-id';
 
-/** Props the panel registry passes to both plan panel hosts. */
 export interface PlanPanelHostProps {
   readonly projectId: string;
   readonly worktreeId: string;
-  /** Tracked plan id bound to the panel (`instance.planId`, trimmed, non-empty). */
   readonly planId: string;
   readonly panelId: string;
-  /** Whether the panel is its group's active tab. */
   readonly isActive: boolean;
-  /** Whether the panel is visible (its group's active tab and the host is shown). */
   readonly isVisible: boolean;
 }
 
@@ -69,7 +46,6 @@ function PlanPanelStatus({
       className="flex min-h-0 flex-1"
     >
       {loading ? (
-        // Neither the plan document nor its diagram is available to measure yet.
         <DelayedLoadingPlaceholder slowNote="Still loading the plan…">
           <CenteredLoadingSpinner />
         </DelayedLoadingPlaceholder>
@@ -87,7 +63,6 @@ interface PlanPanelLoadErrorProps {
   readonly onRetry: () => void;
 }
 
-/** A failed plan fetch, which may succeed when tried again. */
 function PlanPanelLoadError({
   kind,
   onRetry,
@@ -117,10 +92,6 @@ function PlanPanelLoadError({
   );
 }
 
-/**
- * A read-only scope's plan panel is read-only, and so is a plan of a task on
- * another computer, read from there (CAN-7777).
- */
 function usePlanPanelReadOnly(projectId: string): boolean {
   const workspaceReadOnly = useWorkspaceIsReadOnly();
   return workspaceReadOnly || isPairedComputerId(projectId);
@@ -167,7 +138,6 @@ function PlanPanelHostContent({
   if (data.status === 'error') {
     return <PlanPanelLoadError kind={kind} onRetry={data.retry} />;
   }
-  // A paired plan whose content was too long to cross (CAN-7777).
   if ('contentOmitted' in data.plan && data.plan.contentOmitted === true) {
     return (
       <PlanPanelStatus
@@ -196,12 +166,10 @@ function PlanPanelHostContent({
   );
 }
 
-/** Host for a `plan` panel (the plan document view). */
 export function PlanPanelHost(props: PlanPanelHostProps): JSX.Element {
   return <PlanPanelHostContent kind="plan" host={props} />;
 }
 
-/** Host for a `plan-diagram` panel (the plan's diagram in its own panel). */
 export function PlanDiagramPanelHost(props: PlanPanelHostProps): JSX.Element {
   return <PlanPanelHostContent kind="plan-diagram" host={props} />;
 }

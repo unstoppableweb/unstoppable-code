@@ -54,7 +54,6 @@ export type WorktreeMenuItemKey =
   | 'bulk-done'
   | 'bulk-hide'
   | 'bulk-notifications'
-  /** The bulk Notifications submenu's choice rows: `bulk-notify-mute`. */
   | `bulk-${SpaceNotificationMenuChoiceKey}`
   | 'share-chat'
   | 'more'
@@ -65,10 +64,8 @@ export type WorktreeMenuItemKey =
   | 'delete'
   | `sidebar-group-${string}`;
 
-/** A worktree menu row: the shared action menu row, keyed by worktree action. */
 export type WorktreeMenuItem = ActionMenuItem<WorktreeMenuItemKey>;
 
-/** The worktree menu's rows inside a submenu or another host's surface. */
 export const WorktreeActionMenuItems = ActionMenuItems<WorktreeMenuItemKey>;
 
 export interface WorktreeDirectAction {
@@ -79,9 +76,7 @@ export interface WorktreeDirectAction {
   readonly tone?: 'neutral' | 'warning' | 'destructive';
   readonly testId?: string;
   readonly visibility?: 'fine-pointer' | 'coarse-pointer';
-  /** Shown but unavailable; `tooltip` says why. */
   readonly disabled?: boolean;
-  /** The hover tooltip; defaults to `label`. */
   readonly tooltip?: string;
 }
 
@@ -93,38 +88,17 @@ export interface WorktreeActionsMenuProps {
   readonly triggerDataAttributes?: Readonly<Record<`data-${string}`, string>>;
   readonly alwaysVisible?: boolean;
   readonly directActions?: readonly WorktreeDirectAction[];
-  /**
-   * Hides the ••• trigger for fine pointers, for a host whose menu opens by
-   * right-click. The trigger stays mounted, so the right-click still opens
-   * the menu (and touch keeps the button).
-   */
   readonly hideTriggerForFinePointer?: boolean;
-  /** Called once each time the menu opens, for hosts that read lazily. */
   readonly onOpen?: () => void;
 }
 
-/**
- * Registry connecting a mounted trigger button to its own `openAtPoint`, so a
- * host that only holds the row's DOM node (a right-click on the row, not the
- * button) can still open that row's existing menu, anchored at the pointer,
- * without threading an imperative handle through every intermediate slot.
- * Entries are added on mount/openAtPoint change and removed on unmount.
- */
 const OPEN_AT_POINT_BY_TRIGGER = new WeakMap<
   HTMLButtonElement,
   (point: { x: number; y: number }) => void
 >();
 
-/** Stable hook for {@link openWorktreeActionsMenuAt} to find the trigger. */
 const TRIGGER_SELECTOR = '[data-worktree-actions-trigger="true"]';
 
-/**
- * Opens the `WorktreeActionsMenu` mounted somewhere inside `container`
- * (typically a row's own DOM element), anchored at `point`, mirroring the
- * legacy desktop rail's right-click-anywhere-on-the-row behavior. Returns
- * `false` when the row has no menu to open (for example, a menu emptied down
- * to nothing), so the caller can fall back to the browser's native menu.
- */
 export function openWorktreeActionsMenuAt(
   container: HTMLElement,
   point: { x: number; y: number },
@@ -138,13 +112,6 @@ export function openWorktreeActionsMenuAt(
   return true;
 }
 
-/**
- * Compact buttons {@link WorktreeActionsMenu} renders for these props on a
- * fine pointer: every direct action, plus the More trigger when the menu has
- * items. Hosts pass it to `WorktreeRow.actionChipButtonCount` so the row's
- * hover reserve always matches the chip. Keep it beside the render conditions
- * it mirrors (CAN-3053).
- */
 export function worktreeActionsMenuButtonCount({
   items,
   directActions = [],
@@ -171,9 +138,6 @@ export const WorktreeActionsMenu = forwardRef<
 ): JSX.Element | null {
   const [open, setOpen] = useState(false);
   const contextMenuPlacement = useContextMenuPlacement();
-  // Set only for a right-click/context-menu-key open (`openAtPoint`); a
-  // button-triggered open clears it so the menu re-anchors to the trigger
-  // the next time it opens normally.
   const [pointerAnchor, setPointerAnchor] = useState<{
     x: number;
     y: number;
@@ -195,10 +159,6 @@ export const WorktreeActionsMenu = forwardRef<
     setOpen(false);
     triggerRef.current?.focus();
   }, []);
-  // Opens the menu anchored at an arbitrary point (a right-click, or the
-  // ContextMenu key, on the row rather than this trigger button).
-  // Registered per trigger element in `OPEN_AT_POINT_BY_TRIGGER` below so a
-  // host holding only the row's DOM node can still reach it.
   const openAtPoint = useCallback(
     (point: { x: number; y: number }): void => {
       if (items.length === 0) return;
@@ -218,8 +178,6 @@ export const WorktreeActionsMenu = forwardRef<
   useEffect(() => {
     if (!open) setPointerAnchor(null);
   }, [open]);
-  // The latest callback is read through a ref so a host passing a fresh
-  // closure each render does not re-run the read while the menu stays open.
   const onOpenRef = useRef(onOpen);
   useEffect(() => {
     onOpenRef.current = onOpen;
@@ -239,24 +197,14 @@ export const WorktreeActionsMenu = forwardRef<
     if (item.role !== 'menuitemradio') closeAndReturnFocus();
   };
 
-  // Early access: a right-click opens the menu with its top-left corner at
-  // the pointer, as desktop context menus do. Otherwise a pointer open keeps
-  // the button-anchored shape: the menu's right edge at the pointer.
   const atCursor = pointerAnchor !== null && contextMenuPlacement === 'cursor';
 
-  // Nothing to trigger, so no trigger. A host that withholds every row command
-  // — the web rail on any route but `/chat`, which is navigation-only by
-  // policy — otherwise rendered a "More actions" button whose click handler
-  // opened at `items[-1]` and returned, i.e. a control that looked live on
-  // hover and did nothing on press. Direct actions still render on their own.
   if (worktreeActionsMenuButtonCount({ items, directActions }) === 0)
     return null;
 
   return (
     <WorktreeRowActionChip
       menuOpen={open}
-      // Early access (pointer-placed menus): the row stays lit while its menu
-      // is open, so it is clear which row the menu acts on.
       marksRowWhileOpen={contextMenuPlacement === 'cursor'}
       alwaysVisible={alwaysVisible}
     >
@@ -264,8 +212,6 @@ export const WorktreeActionsMenu = forwardRef<
         <RailIconButton
           key={action.key}
           icon={action.icon}
-          tone={action.tone}
-          hoverSurface
           revealOnItemHover={!open && !alwaysVisible}
           coarsePointerTarget
           aria-label={action.label}
@@ -281,9 +227,6 @@ export const WorktreeActionsMenu = forwardRef<
         />
       ))}
       {itemCount > 0 && (
-        // RailIconButton sits in a tooltip wrapper, so the wrapper is what
-        // leaves fine pointers, and no empty item stays in the chip to push
-        // the last hover action off the row's edge.
         <span
           className={
             hideTriggerForFinePointer ? 'flex pointer-fine:hidden' : 'contents'
@@ -292,7 +235,6 @@ export const WorktreeActionsMenu = forwardRef<
           <RailIconButton
             ref={setTriggerRef}
             icon={MoreHorizontalIcon}
-            hoverSurface
             revealOnItemHover={!open && !alwaysVisible}
             coarsePointerTarget
             aria-label="More actions"
@@ -326,16 +268,11 @@ export const WorktreeActionsMenu = forwardRef<
         placement={atCursor ? 'bottom-left' : 'bottom-right'}
         {...(atCursor ? { gap: CONTEXT_MENU_POINTER_OFFSET } : {})}
         closeOnWindowChange={pointerAnchor !== null}
-        // Rows close the menu themselves; a radio row keeps it open.
         closeOnSelect={false}
         id={menuId}
         aria-label={accessibleLabel}
         data-testid={menuTestId}
-        // A fixed compact width, as the sidebar's other menus have: a long
-        // status line wraps rather than widening the menu.
         className="w-45"
-        // The menu portals to the body, but React bubbles its clicks
-        // through the row, where a click would select the worktree.
         onClick={(event) => event.stopPropagation()}
       >
         <ActionMenuRowStyle>

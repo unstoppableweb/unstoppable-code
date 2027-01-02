@@ -3,15 +3,11 @@ import {
   type GitHubMergePolicy,
   type GitHubPullRequestRef,
   type GitHubRepositoryRef,
-} from '@canopy/core-runtime/node/github';
+} from '@canopy/core-runtime/node/github/request-handle';
 import { isRecord } from '@canopy/core-runtime/node/type-guards';
 import { readPrMergeQueueMembership } from '../../lib/pr-merge-queue';
 import type { MergePrRepoOutcome, PrMergeMethod } from '../../types/github';
 import type { GitHubClient } from './pull-request-client';
-
-// The direct pull request merge and its merge policy read (CAN-4109), moved
-// from Electron main so the daemon serves core.pullRequest.merge with the same
-// writer. Each host passes the GitHub client it sends with.
 
 export const PR_MERGE_RETRY_DELAYS_MS = [
   2000, 4000, 8000, 16000, 32000, 32000, 32000, 32000,
@@ -21,11 +17,6 @@ interface MergeQueueEntryGraphQl {
   position: number | null;
   state: string | null;
 }
-
-// The merge queue fields ride on the first page of the review-thread query so
-// open PRs pay for one GraphQL call. `isMergeQueueEnabled` reports whether the
-// PR's base branch requires a merge queue; the entry id and timeline feed the
-// merge queue hook triggers.
 
 interface MergeQueueStateGraphQlResponse {
   repository: {
@@ -60,10 +51,6 @@ interface EnqueuePullRequestGraphQlResponse {
   } | null;
 }
 
-/**
- * A merge queue entry GitHub answered, with every member it sent, or `null`
- * when it sent none; a position or state of another type reads as absent.
- */
 function mergeQueueEntryOf(value: unknown): MergeQueueEntryGraphQl | null {
   if (!isRecord(value)) return null;
   return {
@@ -73,7 +60,6 @@ function mergeQueueEntryOf(value: unknown): MergeQueueEntryGraphQl | null {
   };
 }
 
-/** The merge queue state query's answer, as its reader below uses it. */
 function mergeQueueStateResponseOf(
   data: unknown,
 ): MergeQueueStateGraphQlResponse {
@@ -94,7 +80,6 @@ function mergeQueueStateResponseOf(
   };
 }
 
-/** The enqueue mutation's answer, as the enqueue below uses it. */
 function enqueueResponseOf(data: unknown): EnqueuePullRequestGraphQlResponse {
   if (!isRecord(data) || !isRecord(data.enqueuePullRequest))
     return { enqueuePullRequest: null };
@@ -128,11 +113,6 @@ interface MergeQueueState {
   state: string | null;
 }
 
-/**
- * Read whether a PR's base branch requires a merge queue and whether the PR is
- * already queued. Returns `undefined` on any GraphQL error so callers treat
- * the queue state as unknown.
- */
 async function fetchMergeQueueState(
   client: GitHubClient,
   remote: { owner: string; repo: string },
@@ -168,7 +148,6 @@ async function fetchMergeQueueState(
   }
 }
 
-// GitHub rejects a direct merge into a branch that requires a merge queue.
 function isMergeQueueRequiredError(error: unknown): boolean {
   return /\bmerge queue\b/i.test(collectErrorText(error).join('\n'));
 }
@@ -188,14 +167,11 @@ interface RepoMergeMethodCapabilities {
 }
 
 interface MergePrForRepoOptions {
-  /** Pins compatibility fallbacks to the repository their dispatcher verified. */
   verifiedRepository?: GitHubRepositoryRef;
   retryDelaysMs?: readonly number[];
   strategy?: PrMergeMethod;
   allowEnqueue?: false;
-  /** A direct canonical merge consumes the policy its handler just verified. */
   policy?: GitHubMergePolicy;
-  /** Replaces the REST verification with the canonical full read, when available. */
   verify?: () => Promise<boolean | null>;
 }
 
@@ -207,12 +183,6 @@ interface PullMergeResponse {
   };
 }
 
-/**
- * Resolve the merge method to use for a repo, matching the repo's settings.
- * GitHub does not expose a single "default" method, so we mirror its own UI
- * preference order (merge commit → squash → rebase) among the allowed methods.
- * Defaults to a merge commit when capabilities cannot be read.
- */
 function pickRepoDefaultMergeMethod(
   capabilities: RepoMergeMethodCapabilities,
 ): PrMergeMethod {
@@ -277,7 +247,6 @@ function getErrorStatus(value: unknown): number | undefined {
   return typeof responseStatus === 'number' ? responseStatus : undefined;
 }
 
-/** The writer's mergeability classes, also used by the desktop request handle. */
 export function classifyPrMergeError(
   error: unknown,
 ): 'conflict' | 'retryable' | null {
@@ -311,19 +280,10 @@ function isDirtyMergeConflict(pr: {
 }
 
 export interface MergePrForRepoResult {
-  /** True only after this mutation merged the PR and a read confirmed it.
-   * False when retry reconciliation discovers a merge with unknown origin. */
   newlyMerged?: boolean;
-  /** `enqueued` when the base branch requires a merge queue. */
   outcome: MergePrRepoOutcome;
-  /**
-   * The repo's preferred method. Informational for `enqueued` results: the
-   * merge queue's configuration decides how the PR lands, so do not display it.
-   */
   mergeMethod: PrMergeMethod;
-  /** Null for `enqueued` results. */
   mergeCommitSha: string | null;
-  /** 1-based merge queue position for `enqueued` results, when known. */
   queuePosition?: number | null;
 }
 
@@ -410,13 +370,10 @@ export async function mergePrForRemote(
       const position = response.enqueuePullRequest?.mergeQueueEntry?.position;
       return enqueuedResult(typeof position === 'number' ? position : null);
     } catch (error) {
-      // "Already queued" (for example a second click before the status bar
-      // refreshed) is success. Re-read instead of matching GitHub's message.
       const latest = await fetchMergeQueueState(client, remote, prNumber);
       if (latest?.isInMergeQueue) {
         return enqueuedResult(latest.position);
       }
-      // The caller verified a head sha that is now stale; retrying cannot help.
       if (isHeadChangedEnqueueError(error)) {
         throw new Error(
           'Cannot add the pull request to the merge queue because the PR head commit changed. Refresh and try again.',
@@ -438,10 +395,6 @@ export async function mergePrForRemote(
     if (queueState) return enqueue(queueState);
   }
 
-  // The queue state was unknown or stale (a ruleset enabled after the read) and
-  // GitHub refused a direct merge because the base branch requires a merge
-  // queue: re-read the state and enqueue instead. If that fails too,
-  // surface GitHub's original merge error.
   const enqueueAfterQueueRejection = async (
     mergeError: unknown,
   ): Promise<MergePrForRepoResult> => {
@@ -518,8 +471,6 @@ export async function mergePrForRemote(
         { operation: 'mutation', idempotency: 'unsafe' },
       );
     } catch (error) {
-      // Checked before the retryable branch, which treats 405/409 as transient
-      // and would otherwise spend every retry delay on a permanent refusal.
       if (isMergeQueueRequiredError(error)) {
         return enqueueAfterQueueRejection(error);
       }
@@ -566,7 +517,6 @@ export async function mergePrForRemote(
       continue;
     }
 
-    // Verify GitHub now reports the PR as merged before we update Canopy tracking.
     const projection = await options.verify?.();
     const merged =
       projection ??

@@ -1,23 +1,4 @@
 #!/usr/bin/env node
-// The retained-worktrees-idle performance gate (CAN-6969).
-//
-//   node retained-worktrees-gate.mjs calibrate --output <calibration.json>
-//   node retained-worktrees-gate.mjs judge --counts <run.json>... \
-//     [--cpu <run.json>...] [--calibration <calibration.json>] \
-//     [--summary <file.md>] [--output <report.json>]
-//   node retained-worktrees-gate.mjs matched-args
-//   node retained-worktrees-gate.mjs matched --dir <interleaved output dir> \
-//     [--pr <number>] [--record-baseline [--side <side> --run <id>] \
-//     [--note <host>]] [--summary <file.md>] [--output <report.json>]
-//
-// Counts come from counters-profile runs and are judged by the work-counter
-// ratchet, on the median of the runs, with every counter's min and max; a
-// counter that varies between runs is flagged and cannot gate. CPU comes from
-// baseline-profile runs and is reported, or failed only when cpuGate is
-// 'fail' and the runner calibrated as no slower than its norm.
-//
-// `matched` (CAN-7148) judges one interleaved before/after run at the 170
-// tier on three idle signals and fails only on an unaccepted REGRESSED one.
 import { createHash } from 'node:crypto';
 import {
   appendFileSync,
@@ -55,21 +36,11 @@ const RATCHET_FAILURES = new Set([
 
 export const MATCHED_GATES = Object.freeze(['block', 'report']);
 const MATCHED_SIDES = Object.freeze(['baseline', 'candidate']);
-// Main counts every worktree list write it stages, whichever store commits
-// it (`WORKTREE_LIST_WRITE`). `host.commit.<operation>` is not used: main
-// records it only when it hosts the commit log itself, never on the
-// daemon-backed store builds ship.
 
-/**
- * The matched run's signals (CAN-7148), each read from one sample's idle
- * phase. A capture is counted once whichever store served it (see
- * `retainedIdleRates`); a list commit is one `worktrees.json` write.
- */
 export const MATCHED_SIGNALS = Object.freeze({
   mainCpuIdlePercent: (idle) => idle.mainCpuPercentOfCore,
   w5MetadataReadsAndCapturesPerSecond: (idle) =>
     roundMetric(idle.metadataReadsPerSecond + idle.metadataCapturesPerSecond),
-  // Whole writes from the rounded rate, so 2 in a minute reads 2, not 1.98.
   worktreeListCommitsPerMinute: (idle) =>
     roundMetric(
       (Math.round((idle.w5PerSecond[WORKTREE_LIST_WRITE] ?? 0) * idle.seconds) /
@@ -96,19 +67,12 @@ const isNamed = (value) =>
   typeof value === 'string' &&
   value.trim() !== '' &&
   !PLACEHOLDER.test(value.trim());
-// The Judge log prints config text, so a line break in it could start a
-// line the Actions runner reads as a workflow command.
 const isControl = (character) => {
   const code = character.codePointAt(0);
   return code < 0x20 || code === 0x7f;
 };
 const hasControl = (value) => Array.from(value).some(isControl);
 
-/**
- * A regression a person accepted for one PR: the signals, who approved it,
- * when, and the dated follow-up ticket. Missing either the approver or the
- * follow-up makes the config invalid, so the gate fails rather than passes.
- */
 function validateAcceptedRegression(entry, index) {
   const label = `matched.acceptedRegressions[${index}]`;
   if (!Number.isInteger(entry?.pr) || entry.pr < 1)
@@ -132,8 +96,6 @@ function validateAcceptedRegression(entry, index) {
 }
 
 const isCommit = (value) => /^[0-9a-f]{40}$/.test(value ?? '');
-// The bare id, not the URL: the gate config ships in the public export, which
-// refuses this private repository's URL. The run is always this repository's.
 const isRunId = (value) =>
   typeof value === 'string' && /^[1-9]\d*$/.test(value);
 
@@ -144,8 +106,6 @@ function validateDevelopBaseline(baseline) {
     fail(`${label} needs recordedOn as YYYY-MM-DD`);
   if (!isCommit(baseline.commit))
     fail(`${label} needs the develop commit it measured`);
-  // One side of a matched run: which side, the commit on the other, the run,
-  // when it ran and why it was used.
   if (baseline.side !== undefined) {
     if (!MATCHED_SIDES.includes(baseline.side))
       fail(`${label}.side must be one of ${MATCHED_SIDES.join(', ')}`);
@@ -198,11 +158,9 @@ function validateMatched(matched) {
       fail(
         `matched signal ${JSON.stringify(signal.id)} id, label and unit must not hold control characters`,
       );
-    // A zero floor would let any significant wobble block a PR.
     if (!(signal.minEffectAbsolute > 0))
       fail(`matched signal ${signal.id} needs a positive minEffectAbsolute`);
   }
-  // Fewer samples could never reach significance, so the gate never blocks.
   const required = requiredSamplesPerSide(matched.alpha, SIGNAL_IDS.length);
   if (!Number.isInteger(matched.repeat) || matched.repeat < required)
     fail(
@@ -249,7 +207,6 @@ export function readGateConfig(path = GATE_CONFIG_PATH) {
   return validateGateConfig(JSON.parse(readFileSync(path, 'utf8')));
 }
 
-/** A fixed CPU workload; its time says how fast this runner is right now. */
 export function runCalibration({ rounds = 5 } = {}) {
   const block = Buffer.alloc(1 << 20, 7);
   const text = JSON.stringify(
@@ -286,11 +243,19 @@ function spread(values) {
   };
 }
 
-/** Broken runs, which the gate refuses to judge. */
+function mixedCodexPluginSettings(results) {
+  const settings = results
+    .filter(Boolean)
+    .map((result) => result.environment?.codexPluginsDisabled);
+  return new Set(settings).size > 1;
+}
+
 function runErrors(results, name, expected, label) {
   const errors = [];
   if (results.length !== expected)
     errors.push(`${label}: ${results.length} run(s), expected ${expected}`);
+  if (mixedCodexPluginSettings(results))
+    errors.push(`${label}: runs differ in codexPluginsDisabled`);
   for (const [index, result] of results.entries()) {
     const scenario = scenarioOf(result, name);
     if (!scenario)
@@ -303,17 +268,9 @@ function runErrors(results, name, expected, label) {
   return errors;
 }
 
-/**
- * The scenario's counts over the runs: each counter's median, min and max,
- * judged by the ratchet on the medians. A counter whose runs differ is
- * nondeterministic; one that gates fails, since a varying count cannot be a
- * gate.
- */
 export function judgeCounts(results, { config, inputs }) {
   const name = config.scenario;
   const errors = runErrors(results, name, config.countRuns, 'counts');
-  // A run that saw no events emits no retained counts; judging the others
-  // alone would make the verdict depend on which run broke.
   for (const [index, result] of results.entries()) {
     const scenario = scenarioOf(result, name);
     if (scenario && scenario.status !== 'error' && !scenario.work?.retained)
@@ -377,18 +334,11 @@ export function judgeCounts(results, { config, inputs }) {
   };
 }
 
-/**
- * Main's CPU per phase over the runs. The configured phase is judged only
- * when every run completed and the runner calibrated as no slower than its
- * recorded norm; otherwise it is inconclusive, never a failure.
- */
 export function judgeCpu(results, { config, calibration }) {
   if (results.length === 0)
     return { outcome: 'not-run', failed: false, phases: {} };
   const name = config.scenario;
   const errors = runErrors(results, name, config.cpuRuns, 'cpu');
-  // A run that ended without measuring every phase, such as one that timed
-  // out as unresponsive, is broken, not inconclusive.
   for (const [index, result] of results.entries()) {
     const scenario = scenarioOf(result, name);
     if (!scenario || scenario.status === 'error') continue;
@@ -401,17 +351,17 @@ export function judgeCpu(results, { config, calibration }) {
         `cpu run ${index + 1}: ${name} (${scenario.status}) measured no CPU for ${missing.join(', ')}`,
       );
   }
-  const phases = Object.fromEntries(
-    PHASES.map((phase) => [
-      phase,
-      spread(
+  const phases = {};
+  if (!mixedCodexPluginSettings(results)) {
+    for (const phase of PHASES) {
+      phases[phase] = spread(
         results.map(
           (result) =>
             scenarioOf(result, name)?.counters?.[phase]?.mainCpuPercentOfCore,
         ),
-      ),
-    ]),
-  );
+      );
+    }
+  }
   const { normMs, slowMarginPercent } = config.calibration;
   let calibrationState = 'ok';
   if (!calibration) calibrationState = 'not-measured';
@@ -436,10 +386,6 @@ export function judgeCpu(results, { config, calibration }) {
   };
 }
 
-/**
- * Watched counts: each flag's metric median against its `above` value. A
- * flag only warns; whether a count fails is the registry's call.
- */
 export function judgeFlags(rows, { config }) {
   const medians = new Map(rows.map((row) => [row.key, row.median]));
   return config.flags.map((flag) => {
@@ -459,7 +405,6 @@ const prefixed = (prefix, values) =>
     ]),
   );
 
-/** A phase's W5 work per event, from its per-second rates and event count. */
 function w5PerEvent(phase) {
   const count = phase?.events?.count;
   if (!(count > 0) || !phase.w5PerSecond) return {};
@@ -471,14 +416,8 @@ function w5PerEvent(phase) {
   );
 }
 
-/**
- * Per-source work behind each event, as the median over the runs, so a
- * regression names its source: W5 reads and captures, config and recovery
- * reads, IPC, and the broad stale signal by the source that asked, per stale
- * signal, per focus and per applied chat provider event, and W5 work and
- * stale signals per second while idle.
- */
 export function breakdown(results, name) {
+  if (mixedCodexPluginSettings(results)) return {};
   const sources = {
     'stale per signal': (counters) => ({
       ...w5PerEvent(counters?.stale),
@@ -530,8 +469,6 @@ export function judgeGate({
 }) {
   const countVerdict = judgeCounts(counts, { config, inputs });
   const cpuVerdict = judgeCpu(cpu, { config, calibration });
-  // A CPU run that failed or wrote nothing is an error too; CPU that was not
-  // measured (a PR run) is not.
   const errors = [...countVerdict.errors, ...(cpuVerdict.errors ?? [])];
   const failures = [
     ...countVerdict.failures,
@@ -557,11 +494,6 @@ export function judgeGate({
 const measuredCommit = (result) =>
   result?.source?.measuredBuild?.commit ?? result?.source?.commit ?? null;
 
-/**
- * One side's signal values, one per sample. A sample that failed or has no
- * idle work counters is an error, never a clean zero; one that finished
- * unresponsive still measured its idle window and is kept, with a note.
- */
 function matchedSide(result, side, { config }) {
   const { matched, scenario: name } = config;
   const values = Object.fromEntries(SIGNAL_IDS.map((id) => [id, []]));
@@ -590,7 +522,6 @@ function matchedSide(result, side, { config }) {
       continue;
     }
     const idle = scenario.counters?.idle;
-    // Null metadata rates mean the build had no work counters at all.
     if (!idle?.w5PerSecond || !idle.metadataPerSecond) {
       errors.push(`${label}: no idle work counters`);
       continue;
@@ -605,8 +536,6 @@ function matchedSide(result, side, { config }) {
     }
     for (const [id, value] of sample) values[id].push(value);
     if (scenario.status !== 'ok') notes.push(`${label}: ${scenario.status}`);
-    // CAN-8628: the sample is kept, since steady list writes never go quiet
-    // and are what the signal judges, but the reader sees why.
     if (scenario.counters.retained?.listQuiet?.timedOut)
       notes.push(
         `${label}: worktree list writes were not quiet before the idle window`,
@@ -615,7 +544,6 @@ function matchedSide(result, side, { config }) {
   return { values, errors, notes };
 }
 
-/** The accepted-regression entry covering `signal` for `pr`, if any. */
 function acceptanceFor(config, pr, signal) {
   if (pr === null) return null;
   return (
@@ -625,15 +553,6 @@ function acceptanceFor(config, pr, signal) {
   );
 }
 
-/**
- * CAN-7148: one interleaved before/after run of the scenario at the matched
- * tier, judged on the three signals with the noise-aware verdict
- * (verdicts.mjs): a signal is REGRESSED only when the rank-sum test, Holm
- * corrected across the signals, is significant and its p50 and p75 both got
- * worse by more than the floor. Inconclusive passes. A REGRESSED signal fails
- * unless an accepted regression names this PR and that signal; with gate
- * 'report' nothing fails.
- */
 export function judgeMatched({ baseline, candidate, config, pr = null }) {
   const { matched } = config;
   const sides = {
@@ -641,8 +560,9 @@ export function judgeMatched({ baseline, candidate, config, pr = null }) {
     candidate: matchedSide(candidate, 'candidate', { config }),
   };
   const errors = MATCHED_SIDES.flatMap((side) => sides[side].errors);
+  if (mixedCodexPluginSettings([baseline, candidate]))
+    errors.push('baseline and candidate differ in codexPluginsDisabled');
   const notes = MATCHED_SIDES.flatMap((side) => sides[side].notes);
-  // Both sides must come from one interleaved run, so they share a host.
   const runIds = [baseline, candidate].map(
     (result) => result?.repeat?.interleaved?.runId ?? null,
   );
@@ -719,8 +639,6 @@ export function judgeMatched({ baseline, candidate, config, pr = null }) {
   return report;
 }
 
-// A clean checkout, and a launched bundle built from it when the harness
-// recorded one: a bundle built dirty or from another commit is not that commit.
 const isClean = (result) =>
   (result?.source?.measuredBuild?.dirty ?? result?.source?.dirty) === false &&
   (result.source.bundleIdentity?.status ?? 'verified') === 'verified';
@@ -735,14 +653,6 @@ function refuseRegressedAA(report) {
     );
 }
 
-/**
- * The develop baseline record (`matched.baseline`). By default it comes from
- * an A/A matched run of one unchanged commit, and refuses a run whose
- * identical builds came out REGRESSED, since then the floors need review.
- * With `side`, it comes from that side of an error-free matched run, such as
- * a PR run's baseline side, which measured develop's tip; that side must be
- * clean, and `run` and `note` say where it came from.
- */
 export function developBaselineRecord(
   report,
   sides,
@@ -773,8 +683,6 @@ export function developBaselineRecord(
       fail(`The ${side} side did not measure one clean commit`);
     if (!isIsoDate(sides[side].completedAt?.slice(0, 10)))
       fail(`The ${side} side has no completedAt date`);
-    // The other side is usually another commit, so its REGRESSED verdict
-    // says nothing about this side; on one commit it is still an A/A run.
     if (report.builds.baseline === report.builds.candidate)
       refuseRegressedAA(report);
     measured = sides[side];
@@ -788,7 +696,6 @@ export function developBaselineRecord(
     commit: report.builds[side ?? 'candidate'],
     ...(side === null ? {} : { side, pairedCommit: report.builds[other], run }),
     host: `${environment.platform}-${environment.architecture} ${environment.cpuModel ?? 'unknown CPU'}`,
-    // Such as whether the host was quiet, which the artifact can't tell.
     ...(isNamed(note) ? { note: note.trim() } : {}),
     samplesPerSide: Math.min(report.samples.baseline, report.samples.candidate),
     verdict: report.verdict,
@@ -812,7 +719,6 @@ export function developBaselineRecord(
   return record;
 }
 
-/** A flagged count, with the commits the run covers when it knows them. */
 const flagText = (flag, commitRange) =>
   `${flag.metric} is ${flag.median}, above ${flag.above}: ${flag.reason}${commitRange ? ` Commits in this run's window: ${commitRange}.` : ''}`;
 
@@ -822,7 +728,6 @@ const shown = (value) =>
   Number.isFinite(value) ? String(roundMetric(value)) : '-';
 const shownP = (value) => (Number.isFinite(value) ? value.toPrecision(2) : '-');
 
-/** Each run of control characters, CR and LF included, as one space. */
 function oneLine(value) {
   let line = '';
   let inControl = false;
@@ -834,30 +739,18 @@ function oneLine(value) {
   return line;
 }
 
-// ---------------------------------------------------------------------------
-// Log output. Everything this script prints goes through `logSink`: text from
-// artifacts, the config or argv can then never start a workflow command.
-
-/**
- * Text on one log line. After the line is joined, no `::` (workflow command)
- * or `##[` (legacy command) is left anywhere in it, so no fragments can
- * combine into a command.
- */
 export const logLine = (value) =>
   oneLine(value)
     .replace(/:(?=:)/g, ': ')
     .replaceAll('##[', '# #[');
-/** A workflow-command message, escaped as the Actions runner unescapes it. */
 export const commandData = (value) =>
   String(value)
     .replaceAll('%', '%25')
     .replaceAll('\r', '%0D')
     .replaceAll('\n', '%0A');
-/** A workflow-command property value, which also may not hold `:` or `,`. */
 export const commandProperty = (value) =>
   commandData(value).replaceAll(':', '%3A').replaceAll(',', '%2C');
 const COMMANDS = new Set(['error', 'warning', 'notice']);
-/** One annotation line: a fixed command, escaped properties and message. */
 export function workflowCommand(name, properties, message) {
   if (!COMMANDS.has(name)) throw new Error(`Unknown workflow command ${name}`);
   const props = Object.entries(properties)
@@ -869,17 +762,9 @@ export function workflowCommand(name, properties, message) {
   return `::${name}${props ? ` ${props}` : ''}::${commandData(message)}`;
 }
 
-/**
- * The only writer to stdout and stderr in this script. Plain text is printed
- * through `logLine`, an annotation through `workflowCommand`. Tests swap
- * `write` to capture what would be printed.
- */
 export const logSink = {
-  // console, as before, so a closed pipe (`| head`) is not a crash.
   write: (stream, line) =>
     stream === 'err' ? console.error(line) : console.log(line),
-  // One line each: text with line breaks is flattened, never split, so no
-  // fragment of it starts a line.
   out(text) {
     this.write('out', logLine(text));
   },
@@ -891,14 +776,7 @@ export const logSink = {
   },
 };
 
-// ---------------------------------------------------------------------------
-// Step summary. Only `summaryMd` builds it: every value it interpolates is
-// escaped for Markdown and HTML unless `summaryMd` or `mdCode` built it.
-
-// Bound individual inputs before escaping so one long value leaves room for
-// other rows. Cut before building Markdown, never inside a fence or escape.
 const MAX_VALUE_LENGTH = 128 * 1024;
-/** `length`, or one less so the cut never splits a surrogate pair. */
 const cutAt = (text, length) =>
   /[\uD800-\uDBFF]/.test(text[length - 1]) &&
   /[\uDC00-\uDFFF]/.test(text[length])
@@ -914,24 +792,15 @@ function summaryLine(value) {
 }
 
 const HTML_ESCAPES = { '&': '&amp;', '<': '&lt;', '>': '&gt;' };
-/** Escape emphasis, links and HTML in text that holds no URL-like run. */
 const escapeText = (text) =>
   text
     .replace(
       /[&<>\\|`[\]()!*_~]/g,
       (character) => HTML_ESCAPES[character] ?? `\\${character}`,
     )
-    // cmark-gfm recognizes email addresses even after decoding escapes.
-    // Isolate each run of @ signs in a code span.
     .replace(/@+/g, '`$&`');
-// GitHub's cmark-gfm autolinks `scheme://` and `www.` runs even with the
-// colon or dot escaped, so each such run is a code span instead. A run stops
-// at whitespace, a pipe and link or tag punctuation, which stay escaped text;
-// that keeps pipes out of the span, where a table cell would need `\|`.
-// Matching only from the start of a run keeps the scan linear.
 const URL_LIKE =
   /(?<![^\s|[\]()<>])[^\s|[\]()<>]*(?::\/\/|www\.)[^\s|[\]()<>]*/gi;
-/** Text shown as typed, with nothing rendered and nothing autolinked. */
 export const summaryText = (value) => {
   const text = summaryLine(value);
   let markdown = '';
@@ -951,7 +820,6 @@ class Markdown {
 }
 const markdownValue = (value) =>
   value instanceof Markdown ? value.text : summaryText(value);
-/** Step-summary Markdown, with every interpolated value escaped. */
 export const summaryMd = (strings, ...values) =>
   new Markdown(
     strings.reduce(
@@ -959,8 +827,6 @@ export const summaryMd = (strings, ...values) =>
         `${text}${markdownValue(values[index - 1])}${part}`,
     ),
   );
-/** A code span, shown exactly as given; nothing inside it renders. */
-/** The longest run of backticks in `text`, by one linear scan. */
 function longestBacktickRun(text) {
   let longest = 0;
   let run = 0;
@@ -971,17 +837,10 @@ function longestBacktickRun(text) {
   return longest;
 }
 
-// cmark-gfm, which renders the step summary, reads a backtick string of more
-// than 80 as literal text, not a fence; stay well under that.
 export const MAX_CODE_FENCE = 16;
 
-/** One code span around `text`, which shows exactly as given. */
 function codeSpan(text, { tableCell }) {
-  // A fence longer than any backtick run inside, so none can close it.
   const fence = '`'.repeat(longestBacktickRun(text) + 1);
-  // CommonMark strips one ASCII space at each end unless every character
-  // is an ASCII space. Other whitespace counts as content. Padding also
-  // keeps a backtick at either end from merging with the fence.
   let inner = text;
   if (
     inner.startsWith('`') ||
@@ -989,16 +848,10 @@ function codeSpan(text, { tableCell }) {
     (inner.startsWith(' ') && inner.endsWith(' ') && /[^ ]/.test(inner))
   )
     inner = ` ${inner} `;
-  // GFM reads a table cell's `\|` as a literal pipe, inside code spans too.
   if (tableCell) inner = inner.replaceAll('|', '\\|');
   return `${fence}${inner}${fence}`;
 }
 
-/**
- * Code spans for `text` with no fence wider than MAX_CODE_FENCE. In a table
- * cell a backslash right before a pipe would pair with the pipe's escape,
- * and no code span can show it, so it is the `&#92;` entity between spans.
- */
 function codeSpans(text, { tableCell }) {
   let markdown = '';
   let from = 0;
@@ -1007,8 +860,6 @@ function codeSpans(text, { tableCell }) {
   };
   const wide = longestBacktickRun(text) + 1 > MAX_CODE_FENCE;
   for (let index = 0; index < text.length; index += 1) {
-    // Outside code spans a backslash makes each backtick literal in two
-    // bytes, even next to the next span's opening fence.
     if (wide && text[index] === '`') {
       flush(index);
       markdown += '\\`';
@@ -1023,11 +874,6 @@ function codeSpans(text, { tableCell }) {
   return markdown;
 }
 
-/**
- * Code: shown exactly as given, and nothing inside it renders (no link,
- * autolink, emphasis or tag). In a table cell each pipe is escaped as `\|`,
- * which GFM reads as a literal pipe inside code spans too.
- */
 export function mdCode(value, { tableCell = false } = {}) {
   const text = summaryLine(value);
   if (text === '') return summaryMd`-`;
@@ -1036,15 +882,7 @@ export function mdCode(value, { tableCell = false } = {}) {
 const BLANK = summaryMd``;
 const SUMMARY_LIMIT = 1024 * 1024;
 const SUMMARY_NOTICE = '\nSummary truncated to fit the 1 MiB step limit.\n';
-/**
- * The summary document; anything not built by `summaryMd` is refused.
- * `used` is what the summary file already holds, from earlier steps.
- */
 function summaryDocument(lines, { used = 0 } = {}) {
-  // Actions drops the entire summary once the file passes 1 MiB, so the
-  // document never takes the file past it. It stops between complete lines
-  // to keep the verdict and any spans intact: as many lines as fit with the
-  // notice, else the verdict (the first line) alone, else nothing.
   const texts = lines.map((line) => {
     if (!(line instanceof Markdown))
       throw new TypeError('A step-summary line must be built with summaryMd');
@@ -1063,12 +901,6 @@ function summaryDocument(lines, { used = 0 } = {}) {
   if (summary !== '') return summary + SUMMARY_NOTICE;
   return texts.length && Buffer.byteLength(texts[0]) <= budget ? texts[0] : '';
 }
-/**
- * What the summary file already holds: its size, and the newline the append
- * must start with so the verdict heading begins its own line (counted in the
- * budget). A missing file holds nothing; a file whose size or last byte
- * cannot be read is `null`, since the bytes it holds are unknown.
- */
 function summaryFileState(summaryPath) {
   let size;
   try {
@@ -1106,18 +938,6 @@ const summaryWarning = (message) =>
       message,
     ),
   );
-/**
- * The only writer of the step summary: appended to the summary file, or
- * printed to the log as plain log lines when there is none. `render` builds
- * the document for the bytes the file already holds. A file with no room
- * for even the verdict, or whose size cannot be read, is left as it is, and
- * a failed append is a warning: either way the summary goes to the log
- * instead, and the verdict, report and exit code never depend on it.
- *
- * The size check and the append are not atomic: this assumes the gate is
- * the only writer of the step summary file while this step runs, as
- * GITHUB_STEP_SUMMARY is per step and nothing else in the step writes it.
- */
 function writeSummary(summaryPath, render) {
   if (!summaryPath) return printSummary(render({ used: 0 }));
   const state = summaryFileState(summaryPath);
@@ -1233,10 +1053,6 @@ export function formatGateSummary(report, { used = 0 } = {}) {
   return summaryDocument(lines, { used });
 }
 
-/**
- * The verdict, as plain lines for the log and the annotation, if any. The
- * CLI prints it through `logSink` before any write that could throw.
- */
 function matchedVerdict(report) {
   const lines = [
     `Retained worktrees matched gate: ${report.passed ? 'PASS' : 'FAIL'}${report.gate === 'report' ? ' (report only)' : ''}`,
@@ -1257,7 +1073,6 @@ function matchedVerdict(report) {
   return { lines, annotation };
 }
 
-/** The verdict exactly as `logSink` prints it. */
 export function matchedVerdictLines(report) {
   const { lines, annotation } = matchedVerdict(report);
   return [
@@ -1281,7 +1096,6 @@ function printMatchedVerdict(report) {
     logSink.command(annotation.name, annotation.properties, annotation.message);
 }
 
-/** With `repositoryUrl`, as in CI's job summary, the baseline's run links. */
 export function formatMatchedSummary(
   report,
   { repositoryUrl = null, used = 0 } = {},
@@ -1333,7 +1147,6 @@ export function formatMatchedSummary(
     lines.push(BLANK);
   }
   const develop = report.developBaseline;
-  // A run id is digits only (validated), so the link target is fixed text.
   const runId = String(develop?.run ?? '');
   const run =
     develop?.side && repositoryUrl && /^\d+$/.test(runId)
@@ -1385,15 +1198,12 @@ function parseArgs(argv) {
 }
 
 const readJson = (path) => JSON.parse(readFileSync(path, 'utf8'));
-/** A run that wrote no result is judged as not run, not skipped. */
 const readRun = (path) => (existsSync(path) ? readJson(path) : null);
-/** A run that failed before creating its output dir still gets a report. */
 function writeJson(file, value) {
   mkdirSync(path.dirname(file), { recursive: true });
   writeFileSync(file, `${JSON.stringify(value, null, 2)}\n`);
 }
 
-/** The interleaved driver's workload arguments for a matched run. */
 export function matchedDriverArgs(config) {
   const { matched } = config;
   return [
@@ -1410,11 +1220,6 @@ export function matchedDriverArgs(config) {
   ];
 }
 
-/**
- * Refuses a bad `matched` invocation before anything is judged, printed or
- * written: --note, --side and --run describe a recorded baseline, and --side
- * needs both --run and --note, as `developBaselineRecord` also checks.
- */
 export function validateMatchedOptions(options) {
   if (!options.dir) fail('matched needs --dir <interleaved output dir>');
   for (const flag of ['note', 'side', 'run'])
@@ -1446,12 +1251,6 @@ export function validateMatchedOptions(options) {
   return { pr };
 }
 
-/**
- * Judges `matched` from an interleaved run's output dir, `baseline.json` and
- * `candidate.json`. With `--record-baseline`, an A/A run of unchanged develop,
- * or with `--side` that side of the run, is written to the config as
- * `matched.baseline`.
- */
 function mainMatched(options) {
   const { pr } = validateMatchedOptions(options);
   const configPath = options.config ?? GATE_CONFIG_PATH;
@@ -1466,7 +1265,6 @@ function mainMatched(options) {
   const { GITHUB_SERVER_URL: server, GITHUB_REPOSITORY: repository } =
     process.env;
   const repositoryUrl = server && repository ? `${server}/${repository}` : null;
-  // The verdict comes first, so a failed write below cannot hide it.
   if (!options.recordBaseline) printMatchedVerdict(report);
   writeSummary(options.summary, ({ used }) =>
     formatMatchedSummary(report, { repositoryUrl, used }),
@@ -1481,7 +1279,7 @@ function mainMatched(options) {
     });
     writeFileSync(configPath, `${JSON.stringify(raw, null, 2)}\n`);
     logSink.out(
-      `[perf] recorded the develop baseline in ${configPath}; run pnpm run prettier:dirty:fix`,
+      `[perf] recorded the develop baseline in ${configPath}; run pnpm run format:dirty:fix`,
     );
     return 0;
   }
@@ -1525,7 +1323,6 @@ export function main(argv) {
       { title: 'Retained-worktrees watched count' },
       flagText(flag, report.commitRange),
     );
-  // The workflow names the merge window for a flagged nightly run too.
   if (process.env.GITHUB_OUTPUT)
     appendFileSync(
       process.env.GITHUB_OUTPUT,
@@ -1535,7 +1332,6 @@ export function main(argv) {
   return report.passed ? 0 : 1;
 }
 
-/** The CLI: exit 0 pass, 1 fail, 2 for a bad invocation or a throw. */
 export function runCli(argv) {
   try {
     return main(argv);

@@ -11,7 +11,6 @@ import {
   describeRunOutcome,
   type HooksSectionHostModel,
   type HooksSectionEntry,
-  type HooksSectionRun,
   type RunOutcome,
   type RunOutputStatus,
 } from '@canopy/ui-app';
@@ -40,7 +39,9 @@ import { SourceInfoLayers } from './SourceInfoLayers';
 import { useProjectsStore } from '@/stores/projectsStore';
 import { useHooksStore } from '@/stores/hooksStore';
 import { useGitHubStore } from '@/stores/githubStore';
+import { sameRunsApartFromOutput } from '@/lib/run-output-equality';
 import { useShallow } from 'zustand/shallow';
+import { useStoreWithEqualityFn } from 'zustand/traditional';
 import { HookIcon } from '@canopy/ui-shared/icons/AppIcons';
 import {
   HeaderActionButton,
@@ -56,15 +57,37 @@ import {
 } from '@/components/watchers/watcherFilters';
 import { useWorktreeEffective } from '@/hooks/useWorktreeEffective';
 
+const NO_OUTPUT_LINES: readonly string[] = [];
+
+function LiveHookOutput({
+  worktreeKey,
+  hookKey,
+  renderLines,
+}: {
+  worktreeKey: string;
+  hookKey: string;
+  renderLines: (lines: readonly string[]) => ReactNode;
+}): JSX.Element {
+  const lines = useHooksStore(
+    (state) =>
+      state.runs[worktreeKey]?.[hookKey]?.outputLines ?? NO_OUTPUT_LINES,
+  );
+  return <>{renderLines(lines)}</>;
+}
+
 function HookOutputModal({
-  run,
+  worktreeKey,
+  hookKey,
   onClose,
   onStop,
 }: {
-  run: HooksSectionRun;
+  worktreeKey: string;
+  hookKey: string;
   onClose: () => void;
   onStop?: () => void;
-}): JSX.Element {
+}): JSX.Element | null {
+  const run = useHooksStore((state) => state.runs[worktreeKey]?.[hookKey]);
+  if (!run) return null;
   const isRunning = run.status === 'running';
   const isSuccess = run.status === 'success';
   const isStopped = run.status === 'stopped';
@@ -152,7 +175,6 @@ interface ActionDetailItem {
   label: string;
   value?: string;
   placeholder?: boolean;
-  /** Command text, which session replay blocks. */
   replayBlocked?: boolean;
 }
 
@@ -168,8 +190,6 @@ function HookActionDetails({
       action.model
         ? {
             label: 'Model',
-            // Hook actions may name a pipeline model alias ($default-codex);
-            // display the alias target's label rather than the raw alias.
             value: getModelDisplayName(
               resolvePipelineModelAliasLenient(action.model),
             ),
@@ -242,11 +262,6 @@ function HookActionDetails({
   );
 }
 
-/**
- * A hook layer's actions. Command and chat labels quote the command or prompt,
- * so session replay blocks them; pipeline labels stay recorded. The key
- * includes the type so the block mounts with the label.
- */
 export function HookActionList({
   actions,
 }: {
@@ -359,8 +374,10 @@ export function useHooksHeaderChrome({
   const applied = useProjectsStore(
     (state) => state.appliedProjectWorktreeHooks,
   );
-  const runs = useHooksStore(
-    (state) => state.runs[`${projectId}/${worktreeId}`],
+  const running = useHooksStore((state) =>
+    Object.values(state.runs[`${projectId}/${worktreeId}`] ?? {}).some(
+      (run) => run.status === 'running',
+    ),
   );
   const watcherGroupCount = useAppAdvisorWatchersStore((state) => {
     const keys = visibleWatchers(state.watchers)
@@ -381,9 +398,6 @@ export function useHooksHeaderChrome({
   const count = project
     ? buildHookEntries(project, worktreeId, applied).length
     : 0;
-  const running = runs
-    ? Object.values(runs).some((run) => run.status === 'running')
-    : false;
   return {
     subtitle:
       count > 0
@@ -453,12 +467,6 @@ export function HooksSection({
   );
 }
 
-/**
- * Desktop-only extension of the neutral host model: `headerAction` (pause-all)
- * belongs to the surrounding section chrome and `hasProject` to the native
- * empty-fragment guard, so both are stripped by consumers before the model is
- * handed to the shared `ActivityPanel`/`HooksSectionBody`.
- */
 export interface DesktopHooksSectionModel extends HooksSectionHostModel {
   readonly hasProject: boolean;
   readonly headerAction?: ReactNode;
@@ -472,7 +480,6 @@ export function useHooksSectionHostModel({
 }: {
   projectId: string;
   worktreeId: string;
-  /** False where the scope serves no Hooks: then it follows no watchers. */
   active?: boolean;
 }): DesktopHooksSectionModel {
   const { project, pausedHookKeys } = useProjectsStore(
@@ -495,7 +502,11 @@ export function useHooksSectionHostModel({
     (state) => state.setWorktreePausedHookKeys,
   );
   const worktreeKeyStr = `${projectId}/${worktreeId}`;
-  const hookRuns = useHooksStore((state) => state.runs[worktreeKeyStr]);
+  const hookRuns = useStoreWithEqualityFn(
+    useHooksStore,
+    (state) => state.runs[worktreeKeyStr],
+    sameRunsApartFromOutput,
+  );
   const startRun = useHooksStore((state) => state.startRun);
   const completeRun = useHooksStore((state) => state.completeRun);
   const hookWatchersForWorktree = useAppAdvisorWatchersStore(
@@ -510,7 +521,6 @@ export function useHooksSectionHostModel({
     ),
   );
 
-  // Check if the target repo has a current PR snapshot
   const prStatus = useGitHubStore((state) => state.prStatuses[worktreeKeyStr]);
   const [infoEntry, setInfoEntry] = useState<HookEntry | null>(null);
 
@@ -529,8 +539,6 @@ export function useHooksSectionHostModel({
     : [];
 
   const entryKeys = entries.map((entry) => entry.hook.hookKey);
-  // A bare trigger name stored by an older writer stands for its hooks, so a
-  // toggle edits and sends scoped keys only (CAN-10338).
   const pausedKeySet = new Set(
     resolvePausedHookKeys(pausedHookKeys, entryKeys),
   );
@@ -613,8 +621,6 @@ export function useHooksSectionHostModel({
     label: string;
     watchers: typeof hookWatchersForWorktree;
   }> => {
-    // Without a hydrated project every hook looks unconfigured; suppress the
-    // grouping so watcher rows do not flash during project hydration/removal.
     if (!project) return [];
     const groups = new Map<
       string,
@@ -732,8 +738,20 @@ export function useHooksSectionHostModel({
         title="Hook source info"
       />
     ),
-    renderOutputModal: (run, onClose, onStop): JSX.Element => (
-      <HookOutputModal run={run} onClose={onClose} onStop={onStop} />
+    renderOutputModal: (_run, onClose, onStop, hookKey): JSX.Element => (
+      <HookOutputModal
+        worktreeKey={worktreeKeyStr}
+        hookKey={hookKey}
+        onClose={onClose}
+        onStop={onStop}
+      />
+    ),
+    renderLiveOutput: (hookKey, renderLines): JSX.Element => (
+      <LiveHookOutput
+        worktreeKey={worktreeKeyStr}
+        hookKey={hookKey}
+        renderLines={renderLines}
+      />
     ),
     headerAction: pauseAllButton,
     sourceInfoModal: infoEntry ? (

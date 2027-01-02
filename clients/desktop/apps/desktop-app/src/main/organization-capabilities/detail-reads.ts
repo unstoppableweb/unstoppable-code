@@ -7,12 +7,6 @@ import {
 } from '@canopy/protocol/pipelines';
 import { requestCanopyCloudJson } from '../canopy-cloud/client';
 
-// The hosted detail reads behind an organization workspace's shared items
-// (CAN-6237). Unlike the person's own share reads they check no selected
-// sidebar organization: the item is the workspace's organization's, which
-// the caller checks against the item's owner, and the server still
-// authorizes the signed-in account on every read.
-
 const API_PREFIX = `/api/v1/${BRAND.web.apiNamespace}`;
 
 export function readOrganizationSkill(id: string): Promise<SharedSkillDetail> {

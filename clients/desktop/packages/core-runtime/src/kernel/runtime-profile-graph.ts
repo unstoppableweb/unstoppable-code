@@ -66,9 +66,6 @@ import {
 } from './shutdown-sequence';
 
 type Plane = RuntimeService['plane'];
-// Method-derived signatures are bivariant, so the typed maps accepted by
-// `defineRuntimeModule` widen without casts; the dispatcher still validates
-// params and results against each definition's schemas.
 type ModuleHandler = {
   run(params: unknown, context: CanopyHandlerContext): unknown;
 }['run'];
@@ -91,19 +88,13 @@ export interface RuntimeModuleHandlers {
   streams: Readonly<Record<string, ModuleStreamHandler>>;
 }
 
-/** One plane's domain slice: its operations, handlers, and services. */
 export interface RuntimeModule {
   name: string;
   plane: Plane;
-  /** Host-declared provider dependency; concrete composition roots must also check imports at build time. */
   providerSdk?: boolean;
   services?: readonly RuntimeService[];
   definitions: RuntimeModuleDefinitions;
   handlers: RuntimeModuleHandlers;
-  /**
-   * Minor schema revisions (protocol rule 5) the module serves above its
-   * operations' version 1 schemas; advertised on the manifest and handshake.
-   */
   schemaRevisions?: Readonly<Record<string, number>>;
 }
 
@@ -127,15 +118,9 @@ export function defineRuntimeModule<
 export interface CreateRuntimeProfileGraphOptions {
   profile: CanopyRuntimeProfile;
   identity: CanopyRuntimeIdentity;
-  /** Shared with a host journal's cursors; see `CreateCanopyRuntimeOptions`. */
   daemonEpoch?: string;
   modules: readonly RuntimeModule[];
-  /**
-   * Per shutdown phase; phase 3 must outlast `shutdownTimeoutMs` once per
-   * dispatcher it closes (core then worker). The abort grace sits inside it.
-   */
   phaseDeadlineMs: number;
-  /** A core's service start timings; see `CreateCanopyRuntimeOptions`. */
   onServiceStart?: (name: string, durationMs: number) => void;
   shutdownTimeoutMs?: number;
   principalFor?: CreateCanopyRuntimeOptions<
@@ -144,79 +129,26 @@ export interface CreateRuntimeProfileGraphOptions {
     CanopyStreamDefinitionMap,
     CanopyDispatcher
   >['principalFor'];
-  /** Trusted owning-core identity and grants for the bundled worker boundary. */
   workerCaller?: CanopyCallerDescriptor;
-  /** Required for bundled worker modules; the host supplies serialized envelopes. */
   workerBinding?: WorkerBindingPair;
-  /**
-   * Split composition: the worker modules run in a separate supervised
-   * process, so the graph declares them and routes them through `worker`,
-   * and `modules` holds no worker module. Only `core+worker` installs it.
-   */
   supervisedWorker?: {
     readonly modules: readonly SupervisedWorkerModule[];
     readonly worker: SupervisedLocalWorker;
   };
-  /**
-   * Forwarded worker instructions whose idempotency keys are scoped to the
-   * interface caller before they cross the worker binding (CAN-5629).
-   */
   peerScopedIdempotency?: ReadonlySet<string>;
-  /**
-   * Runs on the core before every forwarded worker instruction reaches a
-   * bundled or supervised worker, so a refusal it throws applies to every
-   * caller in both modes (CAN-4730 E2-G). The worker never sees a refused
-   * instruction.
-   */
   instructionGuard?: RuntimeInstructionGuard;
-  /** Narrow validated query inputs using the interface caller before the
-   * worker binding replaces that caller with the owning core. */
   prepareWorkerQuery?: Readonly<
     Record<string, (params: unknown, context: CanopyHandlerContext) => unknown>
   >;
-  /**
-   * Queries whose cancel or deadline is answered only once their handler has
-   * settled (CAN-9912), on the core and worker dispatchers alike. The core's
-   * forwarder of each waits for the worker's own reply before rejecting.
-   */
+  wrapWorkerQuery?: Readonly<Record<string, RuntimeWorkerQueryWrap>>;
   drainedQueries?: ReadonlySet<string>;
-  /**
-   * Runs on the core before every forwarded worker stream opens on a bundled
-   * or supervised worker, as `instructionGuard` does for instructions
-   * (CAN-8039).
-   */
   streamGuard?: RuntimeStreamGuard;
-  /**
-   * Keyed worker instructions whose repeated key replays the first
-   * request's settlement instead of running again (CAN-4733). Applies to the
-   * bundled worker and to a `worker` profile graph.
-   */
   replayedKeyedInstructions?: ReadonlySet<string>;
-  /**
-   * Serve `worker.operation.receipt.get` and `.seal` over the worker's
-   * executor receipts (CAN-4733), with each forwarded dispatch tag scoped to
-   * its caller.
-   */
   operationReceipts?: boolean;
-  /**
-   * Dispatch tags a caller principal may record or seal in one worker run,
-   * across every peer it opens (CAN-4733), or undefined for a principal held
-   * only by the run-wide bound, as every principal is when it is unset.
-   */
   maxDispatchTagsForPrincipal?: (principal: string) => number | undefined;
-  /**
-   * Whether a tag principal draws on the worker receipts' pool, at most half
-   * the run-wide bound for every pooled principal together. Unset, no
-   * principal is pooled.
-   */
   pooledDispatchTagPrincipal?: (principal: string) => boolean;
 }
 
-/**
- * The options with the receipt module where this composition hosts worker
- * modules. A supervised worker's binding forwards only what its host
- * declared, so that host must list the query and the seal among its modules.
- */
 function withOperationReceipts(
   options: CreateRuntimeProfileGraphOptions,
   state: OperationReceiptState,
@@ -275,7 +207,6 @@ function executorReceiptsFor(
   });
 }
 
-/** Lets the receipt module answer from this worker's receipts. */
 function serveOperationReceipts(
   options: CreateRuntimeProfileGraphOptions,
   state: OperationReceiptState,
@@ -286,17 +217,12 @@ function serveOperationReceipts(
   const served = {
     receipts,
     instructions,
-    // The core's forwarder answers with its own epoch; this is the worker's view.
     daemonEpoch: (): string => state.daemonEpoch ?? 'worker',
   };
   state.query = createWorkerOperationReceiptQuery(served);
   state.seal = createWorkerOperationReceiptSeal(served);
 }
 
-/**
- * The worker's instruction handlers, each recording executor receipts except
- * the seal, which reads and seals receipts instead of being one.
- */
 function withExecutorReceipts(
   receipts: WorkerExecutorReceipts,
   instructions: RuntimeModuleHandlers['instructions'],
@@ -308,11 +234,9 @@ function withExecutorReceipts(
   };
 }
 
-/** A worker module served by a supervised worker process: its name and operations. */
 export interface SupervisedWorkerModule {
   readonly name: string;
   readonly definitions: RuntimeModuleDefinitions;
-  /** The revisions the worker serves above version 1, for the core's manifest. */
   readonly schemaRevisions?: Readonly<Record<string, number>>;
 }
 
@@ -331,7 +255,6 @@ const OPERATION_KINDS = {
   streams: 'stream',
 } as const;
 
-/** Each definition must sit in its own kind's map and be installed by the profile. */
 function admitDefinitions(
   profile: CanopyRuntimeProfile,
   module: string,
@@ -351,7 +274,6 @@ function admitDefinitions(
   return Object.keys(declared);
 }
 
-/** Operation ownership and planes are checked by the operation registry. */
 function composeModules(
   profile: CanopyRuntimeProfile,
   modules: readonly RuntimeModule[],
@@ -421,10 +343,6 @@ function untilAborted(signal: AbortSignal): Promise<never> {
   });
 }
 
-/**
- * `core.runtime` is core-plane, so a worker graph mirrors its 7 phases. Its
- * instruction handlers record executor receipts, as a bundled worker's do.
- */
 function createWorkerRuntime(
   options: CreateRuntimeProfileGraphOptions,
   { definitions, handlers, owners, services }: ComposedModules,
@@ -484,30 +402,17 @@ function createWorkerRuntime(
   };
 }
 
-/**
- * Checks one forwarded instruction on the core; throws to refuse it. An
- * admitted instruction may return a release, called once the worker itself
- * has settled it, so the guard knows which admitted instructions are still
- * running. A cancel or deadline that rejects the call early does not release
- * it; the worker's own settlement, or the binding's stop, does. A release
- * may carry `within`, which the instruction is then forwarded inside, so the
- * guard can see a nested request it admitted.
- */
 export type RuntimeInstructionGuardRelease = (() => void) & {
   readonly within?: <T>(run: () => T) => T;
-  /**
-   * Release only once the worker's handler settles: the forwarded call
-   * carries no deadline or cancel to the worker (CAN-9221).
-   */
   readonly awaitHandler?: boolean;
-  /**
-   * Optional core-side result resolver run once the worker accepts the call
-   * (CAN-9912: lets `worker.git.action.cancel` resolve against the core's
-   * repository-chain cancellation registry using the interface caller's
-   * principal after the worker validates caller and scope selection).
-   */
   readonly resolveResult?: (workerResult: unknown) => unknown;
 };
+
+export type RuntimeWorkerQueryWrap = (
+  forward: (params: unknown, context: CanopyHandlerContext) => unknown,
+  params: unknown,
+  context: CanopyHandlerContext,
+) => Promise<unknown>;
 
 export type RuntimeInstructionGuard = (
   operation: string,
@@ -544,7 +449,6 @@ function guardedInstructions(
           );
           return release.resolveResult ? release.resolveResult(result) : result;
         } finally {
-          // Never sent, so nothing runs: release now.
           if (worker.settled) void worker.settled.then(release);
           else release();
         }
@@ -553,12 +457,6 @@ function guardedInstructions(
   );
 }
 
-/**
- * Checks one forwarded stream on the core before it opens; throws to refuse
- * it, which ends the stream with that error. An admitted stream may return a
- * release, called once the stream's cleanup runs. The guard may end an
- * admitted stream later through `sink`.
- */
 export type RuntimeStreamGuard = (
   operation: string,
   params: unknown,
@@ -597,11 +495,6 @@ function guardedStreams(
   );
 }
 
-/**
- * A binding's forwarders with the opted-in instructions' keys scoped per
- * caller, and with dispatch tags and receipt lookups scoped the same way
- * when the graph serves operation receipts (CAN-4733).
- */
 function scopedForwarders(
   forwarders: RuntimeModuleHandlers,
   options: CreateRuntimeProfileGraphOptions,
@@ -628,8 +521,6 @@ function scopedForwarders(
   for (const name of options.drainedQueries ?? []) {
     const forward = queries[name];
     if (!forward) continue;
-    // A cancel or deadline rejects the forward at once; the worker's reply,
-    // sent only after its handler settles, or the binding's stop ends it.
     queries[name] = async (params, context): Promise<unknown> => {
       let settled: Promise<void> | undefined;
       try {
@@ -645,8 +536,12 @@ function scopedForwarders(
       }
     };
   }
-  // Dispatch tags are scoped on every forward, whether or not this graph
-  // answers receipt lookups: the worker refuses a tag the core did not scope.
+  for (const [name, wrap] of Object.entries(options.wrapWorkerQuery ?? {})) {
+    const forward = queries[name];
+    if (!forward) throw new Error(`Missing worker query ${name}`);
+    queries[name] = (params, context): Promise<unknown> =>
+      wrap(forward, params, context);
+  }
   if (!options.operationReceipts)
     return {
       ...forwarders,
@@ -678,7 +573,6 @@ function scopedForwarders(
   };
 }
 
-/** Every instruction the supervised worker's modules declare. */
 function supervisedInstructions(
   options: CreateRuntimeProfileGraphOptions,
 ): CanopyInstructionDefinitionMap {
@@ -689,10 +583,6 @@ function supervisedInstructions(
   return instructions;
 }
 
-/**
- * Bundled worker modules run on a worker dispatcher behind the binding; the
- * core dispatcher holds only the binding's forwarders for their operations.
- */
 function bindBundledWorker(
   options: CreateRuntimeProfileGraphOptions,
   state: OperationReceiptState,
@@ -727,7 +617,6 @@ function bindBundledWorker(
     throw new Error('Bundled worker modules require a workerCaller');
   if (options.workerBinding === undefined)
     throw new Error('Bundled worker modules require a workerBinding');
-  // The executor half of shared idempotency (CAN-4132).
   const receipts = executorReceiptsFor(definitions.instructions, options);
   serveOperationReceipts(options, state, receipts, definitions.instructions);
   const worker = createCanopyDispatcher({
@@ -759,10 +648,6 @@ function bindBundledWorker(
   };
 }
 
-/**
- * The supervised worker's modules as the registry sees them: worker-plane
- * owners whose handlers are only the core's routes to the worker process.
- */
 function supervisedModules(
   options: CreateRuntimeProfileGraphOptions,
   state: OperationReceiptState,
@@ -805,23 +690,16 @@ function supervisedModules(
   );
 }
 
-/** What a core needs to serve a worker graph's dispatcher across a binding. */
 export interface WorkerExecutor {
   readonly definitions: RuntimeModuleDefinitions;
   readonly receipts: WorkerExecutorReceipts;
 }
 
 export interface RuntimeProfileGraph extends CanopyRuntime<CanopyDispatcher> {
-  /**
-   * The core's transport to the bundled local worker, for dispatch records
-   * (CAN-4132); null when the graph bundles no worker module.
-   */
   readonly localWorker: LocalWorkerTransport | null;
-  /** A `worker` graph's maps and receipts, for its binding; null otherwise. */
   readonly executor: WorkerExecutor | null;
 }
 
-/** Builds a `core`, `worker`, or bundled `core+worker` runtime from modules. */
 export function createRuntimeProfileGraph(
   input: CreateRuntimeProfileGraphOptions,
 ): RuntimeProfileGraph {
@@ -849,7 +727,6 @@ export function createRuntimeProfileGraph(
     principalFor: options.principalFor,
     phaseDeadlineMs: options.phaseDeadlineMs,
     ...(options.onServiceStart && { onServiceStart: options.onServiceStart }),
-    // Runs after the operation registry validated the whole graph.
     createDispatcher: (input) => {
       state.daemonEpoch = input.daemonEpoch;
       const definitions: RuntimeModuleDefinitions = input.definitions;
@@ -864,8 +741,6 @@ export function createRuntimeProfileGraph(
         close: closeBinding,
       } = bindBundledWorker(options, state, input.onShutdownAbandoned);
       localWorker = transport;
-      // Worker handlers never join this map, so a missing forwarder fails
-      // dispatcher validation instead of reaching a worker handler directly.
       const core = composeModules(
         profile,
         options.modules.filter(({ plane }) => plane === 'core'),

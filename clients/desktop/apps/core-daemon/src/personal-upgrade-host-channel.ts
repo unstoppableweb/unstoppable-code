@@ -31,16 +31,6 @@ import {
   type CoreWorkspacePersonalUpgradeHostRespondResult,
 } from '@canopy/protocol/canopy-core';
 
-/*
- * CAN-9912 L6: peer-only daemon-to-desktop host callback channel for
- * `core.workspace.personalUpgrade.convert`. Core-daemon owns
- * `<data>/personal-organization-upgrade.json` and the durable conversion state
- * machine, and delegates local project materialization (`createSingle`,
- * `createMulti`) and desktop renderer context-switch notifications
- * (`notifyContextSwitched`) to Electron main's proven peer with zero host
- * paths or credentials on the wire.
- */
-
 export const CORE_WORKSPACE_PERSONAL_UPGRADE_HOST_OPERATIONS: readonly string[] =
   [
     ...Object.keys(CORE_WORKSPACE_PERSONAL_UPGRADE_HOST_STREAM_DEFINITIONS),
@@ -218,9 +208,7 @@ export function createPersonalUpgradeHostChannel(
       responder = bound;
       try {
         options.onResponderAttached?.();
-      } catch {
-        // Recovery trigger observers must never abort responder registration.
-      }
+      } catch {}
       return Promise.resolve(() => release(bound));
     };
 
@@ -331,8 +319,6 @@ export function createPersonalUpgradeHostChannel(
     creationOptions: PersonalUpgradeCreationOptions,
   ): Promise<PersonalUpgradeCreateOutcome> {
     const bound = responder;
-    // The responder can detach after recovery starts. Reject just like an
-    // in-flight disconnect so the journal stays pending for the next peer.
     if (closed || !bound) {
       return Promise.reject(
         new Error('Personal upgrade host disconnected before materialization'),

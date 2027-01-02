@@ -6,7 +6,6 @@ import { BrowserServerOrigin } from './BrowserServerOrigin';
 
 interface BrowserFileChooserNoticeProps {
   browserId: string;
-  /** Masks the page's server in session replay (a paired computer's). */
   maskServer?: boolean;
 }
 
@@ -18,11 +17,6 @@ function originHost(origin: string): string {
   }
 }
 
-/**
- * A file chooser the page opened during an agent's action, waiting for the
- * agent or the user. It sits under the browser bar, in the pane's flow,
- * because the native page view covers anything layered over the page.
- */
 export function BrowserFileChooserNotice({
   browserId,
   maskServer = false,

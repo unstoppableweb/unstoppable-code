@@ -7,7 +7,6 @@ const VARIANT_CLASS = {
   'csv-fallback': 'border-b bg-warning-subtle px-4 py-2 text-xs fg-warning',
 } as const;
 
-/** Feedback attached to the top edge of an editor or preview. */
 export function AttachedNotice({
   variant,
   ...props

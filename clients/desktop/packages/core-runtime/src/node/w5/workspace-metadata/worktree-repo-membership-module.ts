@@ -120,10 +120,6 @@ function asLifecycleRows(
   );
 }
 
-/**
- * `core.worktree.repo.{add,remove}` on the daemon's W5 host for the
- * launching desktop's proven peer (CAN-9912).
- */
 export function createW5HostedWorktreeRepoMembershipModule(
   options: W5HostedWorktreeRepoMembershipModuleOptions,
 ): RuntimeModule {

@@ -3,12 +3,6 @@ import type { AutomationPipelineTaskList } from '@canopy/ui-shared/components';
 import { useProjectsStore } from '@/stores/projectsStore';
 import { getAutomationWorktreeLabel } from '@/components/automations/form/automationFormState';
 
-/**
- * The existing tasks a pipeline automation may run in on a project: a code
- * project's worktrees from the projects store, or a cowork project's Work
- * Entries over the existing `workEntries.list` IPC, which the store does not
- * mirror. `undefined` loads nothing.
- */
 export function usePipelineTaskList(projectId: string | undefined): {
   tasks: AutomationPipelineTaskList;
   retry: () => void;

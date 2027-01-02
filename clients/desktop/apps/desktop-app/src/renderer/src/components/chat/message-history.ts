@@ -1,7 +1,8 @@
+import { messagesForRecall } from '@/stores/chat/local-refusal';
 import { Editor, Point, Range } from 'slate';
 import type { Descendant } from 'slate';
 import { isHumanAuthoredUserMessage } from '@canopy/agent-transcript/transcript-storage';
-import type { ChatMessage } from '@/stores/chatStore';
+import type { ChatMessage, ChatTab } from '@/stores/chatStore';
 import type { ChatEditor } from '@canopy/ui-rich/types';
 import { parseLiveShareQuoteMarker } from '@canopy/protocol/untrusted-quote';
 
@@ -16,13 +17,11 @@ export interface MessageHistoryNavigationState {
 
 export function extractUserMessageHistory(
   messages: readonly ChatMessage[],
+  pending?: ChatTab['pendingUserMessages'],
 ): string[] {
   const history: string[] = [];
 
-  for (const message of messages) {
-    // Watcher, agent, hook and automatic resume or restart inputs are
-    // user-role records the person did not type. Button-driven sends that
-    // carry human provenance are still caught by isGeneratedUserPrompt below.
+  for (const message of messagesForRecall(messages, pending)) {
     if (message.hidden || !isHumanAuthoredUserMessage(message)) {
       continue;
     }
@@ -34,8 +33,6 @@ export function extractUserMessageHistory(
       }
     }
 
-    // An attached live share message's marker isn't recalled: it would
-    // come back as text, without its chip or the checks the chip runs.
     const joined = textParts.join('\n\n');
     const text = (parseLiveShareQuoteMarker(joined)?.rest ?? joined).trim();
     if (isGeneratedUserPrompt(text)) {

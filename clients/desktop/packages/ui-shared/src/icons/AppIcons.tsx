@@ -190,6 +190,7 @@ import {
   IconMoon,
   IconNoteText,
   IconOrbit,
+  IconOtherProviders,
   IconPackage,
   IconPageAttachment,
   IconPageSearch,
@@ -210,13 +211,27 @@ import {
   IconPlusLarge,
   IconPlusMedium,
   IconPlusSmall,
+  IconProjectGit,
+  IconProjectMemory,
   IconPullRequest,
   IconPullRequestClosedSimple,
   IconPullRequestSimple,
   IconPuzzle,
   IconRecord,
+  IconRepeat,
   IconReplay,
   IconRequestClosed,
+  IconResourceAgent,
+  IconResourceAppProcesses,
+  IconResourceBackgroundTab,
+  IconResourceBrowser,
+  IconResourceGpu,
+  IconResourceGraph,
+  IconResourceMain,
+  IconResourceRenderer,
+  IconResourceService,
+  IconResourceTerminal,
+  IconResourceUtility,
   IconReviewFilled,
   IconRobot,
   IconRobot2,
@@ -232,7 +247,6 @@ import {
   IconShieldAi,
   IconShieldCheck,
   IconShieldCheck3,
-  IconShimmer,
   IconShortcut,
   IconSidebar,
   IconSidebarHiddenLeftWide,
@@ -283,6 +297,7 @@ import { AntigravityLogo } from './AntigravityLogo';
 import { ClaudeLogo } from './ClaudeLogo';
 import { CodexLogo } from './CodexLogo';
 import { CursorLogo } from './CursorLogo';
+import { JiraLogo } from './JiraLogo';
 import { LinearLogo } from './LinearLogo';
 import { SlackColorLogo } from './SlackColorLogo';
 import { TelegramLogo } from './TelegramLogo';
@@ -290,7 +305,6 @@ import { SlackLogo } from './SlackLogo';
 import { LinkedInLogo } from './LinkedInLogo';
 import { OllamaLogo } from './OllamaLogo';
 
-// The shared SVG root for app-local glyphs (Canopy-authored and banner art).
 export { AppIconBase, type AppIconBaseProps } from './AppIconBase';
 export { FolderDropIllustration } from './FolderDropIllustration';
 export {
@@ -305,40 +319,21 @@ export { DEFAULT_ICON_SIZE, ICON_SIZE_PX, type IconSize } from './icon-size';
 export type AppIconProps = Omit<SVGProps<SVGSVGElement>, 'strokeWidth'> & {
   active?: boolean;
   ariaHidden?: boolean;
-  /**
-   * A step of the icon scale, an `IconSize` (`xs` 12, `sm` 14, `md` 16,
-   * `lg` 18, `xl` 20, `2xl` 24; docs/design/icons.md#sizes). Defaults to
-   * `sm`. Numbers and CSS lengths are legacy and locked by
-   * `canopy-icons/no-raw-icon-size`.
-   */
   size?: number | string;
   title?: string;
-  /** See `AppIconBaseProps.exactSize`. */
   exactSize?: boolean;
-  /** See `AppIconBaseProps.drawnStrokeWidth`. */
   drawnStrokeWidth?: number;
 };
 
 type AppGlyph = ComponentType<AppIconBaseProps>;
 export type AppIcon = (props: AppIconProps) => JSX.Element;
 
-/** Each app icon's artwork, for a renderer that runs no hooks. */
 const ICON_GLYPHS = new WeakMap<object, AppGlyph>();
 
-/**
- * The artwork behind an app icon: the same SVG without the sizing wrapper,
- * whose hooks a server-side renderer outside React's own can't run (the
- * cloud's Bot icon pictures, CAN-10458). Undefined for an adapted logo.
- */
 export function appIconGlyph(icon: object): AppGlyph | undefined {
   return ICON_GLYPHS.get(icon);
 }
 
-/**
- * A step resolves to its pixels and exact-size flag. With no size, width or
- * height (`unsizedDefault` set), the icon's default decides the flag; a
- * caller's own `exactSize` always wins.
- */
 function resolveRequestedSize(
   requestedSize: number | string | undefined,
   requestedExactSize: boolean | undefined,
@@ -355,18 +350,9 @@ function resolveRequestedSize(
   };
 }
 
-/**
- * Keeps the app's existing SVG sizing and accessibility contract for every
- * glyph. Width and height remain independently overridable so replacing an
- * icon never causes surrounding layout to shift.
- */
 function createAppIcon(Glyph: AppGlyph): AppIcon {
-  // Every icon with no size draws the default step.
   const fallback = resolveIconSize(DEFAULT_ICON_SIZE);
   const defaultSize = fallback.px;
-  // A parent re-renders far more often than its icons change (one sidebar
-  // render holds about 200 of them), so the artwork below renders again only
-  // when a prop of it did.
   const StableGlyph = memo(Glyph);
   function AppIcon({
     width,
@@ -425,11 +411,6 @@ function createAppIcon(Glyph: AppGlyph): AppIcon {
 
 type LogoComponent = ComponentType<SVGProps<SVGSVGElement>>;
 
-/**
- * Binds an existing repository logo to the app icon contract: `size` becomes
- * its width and height, and it gains the same accessibility handling,
- * `data-app-icon`, and a `data-glyph` naming the logo.
- */
 function adaptLogo(Logo: LogoComponent, glyphName: string): AppIcon {
   function AdaptedLogo({
     size = 24,
@@ -437,8 +418,6 @@ function adaptLogo(Logo: LogoComponent, glyphName: string): AppIcon {
     title,
     color,
     style,
-    // Logos have no size tiers: mark the request like AppIconBase does
-    // rather than leak the prop onto the DOM `<svg>`.
     exactSize = false,
     ...props
   }: AppIconBaseProps): JSX.Element {
@@ -461,32 +440,17 @@ function adaptLogo(Logo: LogoComponent, glyphName: string): AppIcon {
   return createAppIcon(AdaptedLogo);
 }
 
-// These factories only allocate a component; pure annotations let production
-// bundlers omit unused icons without changing the glyph or its rendering.
-// Canonical Canopy icon API. Every glyph comes from `./AppGlyphs.generated`,
-// generated from `icon-manifest.json` (Lucide and vendored brand marks);
-// existing repository
-// logos are bound through `adaptLogo`.
 export const AddChatIcon = /* @__PURE__ */ createAppIcon(IconBubblePlus);
 export const AutoIcon = /* @__PURE__ */ createAppIcon(IconLetterACircle);
 export const AutoplayIcon = /* @__PURE__ */ createAppIcon(IconAutoplay);
 export const AgentIcon = /* @__PURE__ */ createAppIcon(IconRobot);
-// Orchestrator (internally App Advisor) uses the orbit; other assistants such
-// as Pipeline Advisor and the Ledger sidecar keep the bot.
 export const AppAdvisorIcon = /* @__PURE__ */ createAppIcon(IconOrbit);
 export const AgentAssistantIcon = /* @__PURE__ */ createAppIcon(IconRobot2);
-/** The watcher: a chat that waits on something and acts when it changes. */
 export const AppAdvisorWatcherIcon =
   /* @__PURE__ */ createAppIcon(IconBroadcast);
-/** The Android mark (Simple Icons), beside the Apple mark for phones. */
 export const AndroidPlatformIcon = /* @__PURE__ */ createAppIcon(IconAndroid);
 export const ApplePlatformIcon = /* @__PURE__ */ createAppIcon(IconApple);
 export const ArchiveIcon = /* @__PURE__ */ createAppIcon(IconArchive);
-/**
- * Card network marks (Simple Icons), one color, in the row's ink. Drawn
- * through `CardBrandIcon`, which gives each its own size: the marks differ
- * too much in shape (a wordmark, two circles, a square) to share one.
- */
 export const CardAmericanExpressIcon = /* @__PURE__ */ createAppIcon(
   IconCardAmericanExpress,
 );
@@ -497,7 +461,6 @@ export const CardJcbIcon = /* @__PURE__ */ createAppIcon(IconCardJcb);
 export const CardMastercardIcon =
   /* @__PURE__ */ createAppIcon(IconCardMastercard);
 export const CardVisaIcon = /* @__PURE__ */ createAppIcon(IconCardVisa);
-/** A card with two more stacked behind it: a collection of work. */
 export const CardStackIcon = /* @__PURE__ */ createAppIcon(IconCardStack);
 export const ArchiveBoxIcon = /* @__PURE__ */ createAppIcon(IconArchive1);
 export const ArticleShortcutIcon = /* @__PURE__ */ createAppIcon(IconShortcut);
@@ -519,7 +482,6 @@ export const BuildingIcon = /* @__PURE__ */ createAppIcon(IconBuildings);
 export const BundleIcon = /* @__PURE__ */ createAppIcon(IconPackage);
 export const ChatIcon = /* @__PURE__ */ createAppIcon(IconBubble2);
 export const CloseIcon = /* @__PURE__ */ createAppIcon(IconCrossSmall);
-/** A clear control seated over a chip's leading glyph: a disc with the cross cut out. */
 export const ClearFilledIcon = /* @__PURE__ */ createAppIcon(IconCircleXFilled);
 export const CloseMediumIcon = /* @__PURE__ */ createAppIcon(IconCrossMedium);
 export const CloseLargeIcon = /* @__PURE__ */ createAppIcon(IconCrossLarge);
@@ -550,10 +512,6 @@ export const CodeMediumIcon = /* @__PURE__ */ createAppIcon(IconCodeMedium);
 export const ClaudeIcon = /* @__PURE__ */ adaptLogo(ClaudeLogo, 'ClaudeLogo');
 export const CodexIcon = /* @__PURE__ */ adaptLogo(CodexLogo, 'CodexLogo');
 export const CursorIcon = /* @__PURE__ */ adaptLogo(CursorLogo, 'CursorLogo');
-// The agent setup marks (HermesLogo, MuseLogo, OpenClawLogo, OpenCodeLogo) are
-// manifest glyphs but deliberately not bound here: this module ships with every
-// route, and binding them added ~10.7 KB gzip of first-load JS to each one. The
-// External agents page imports them directly from `@canopy/ui-shared/icons`.
 export const GoogleIcon = /* @__PURE__ */ createAppIcon(IconGoogle);
 export const AntigravityIcon = /* @__PURE__ */ adaptLogo(
   AntigravityLogo,
@@ -561,6 +519,8 @@ export const AntigravityIcon = /* @__PURE__ */ adaptLogo(
 );
 export const DeepSeekIcon = /* @__PURE__ */ createAppIcon(IconDeepseek);
 export const OpenRouterIcon = /* @__PURE__ */ createAppIcon(IconOpenrouter);
+export const OtherProvidersIcon =
+  /* @__PURE__ */ createAppIcon(IconOtherProviders);
 export const VercelIcon = /* @__PURE__ */ createAppIcon(IconVercel);
 export const MiniMaxIcon = /* @__PURE__ */ createAppIcon(IconMinimax);
 export const MoonshotIcon = /* @__PURE__ */ createAppIcon(IconKimi);
@@ -588,16 +548,12 @@ export const MailIcon = /* @__PURE__ */ createAppIcon(IconEmail1);
 export const MailCheckIcon = /* @__PURE__ */ createAppIcon(IconEmail2Check);
 export const ExperimentIcon = /* @__PURE__ */ createAppIcon(IconLab);
 export const FailedIcon = /* @__PURE__ */ createAppIcon(IconCrossSmall);
-/** The Feed: the Agent Ledger and organization activity, on every surface. */
 export const FeedIcon = /* @__PURE__ */ createAppIcon(IconFeed);
 export const FileIcon = /* @__PURE__ */ createAppIcon(IconFileText);
 export const FilesIcon = /* @__PURE__ */ createAppIcon(IconFiles);
 export const FocusSquareIcon = /* @__PURE__ */ createAppIcon(IconFocusSquare);
-/** Diagrams (the change diagram, plan diagrams): connected nodes. */
 export const ChangeDiagramIcon = /* @__PURE__ */ createAppIcon(IconConnectors2);
-/** Maximize a panel group: arrows pointing out. */
 export const MaximizeIcon = /* @__PURE__ */ createAppIcon(IconExpand45);
-/** Restore a maximized panel group: arrows pointing in. */
 export const RestoreIcon = /* @__PURE__ */ createAppIcon(IconMinimize45);
 export const FolderIcon = /* @__PURE__ */ createAppIcon(IconFolder1);
 export const FolderPlusIcon = /* @__PURE__ */ createAppIcon(IconFolderAddRight);
@@ -611,7 +567,6 @@ export const GitIcon = /* @__PURE__ */ createAppIcon(IconGit);
 export const GitBranchCompactIcon =
   /* @__PURE__ */ createAppIcon(IconBranchSimple);
 export const GitDraftIcon = /* @__PURE__ */ createAppIcon(IconDraftSimple);
-/** Split-arrow glyph — used for worktree / new-worktree affordances. */
 export const WorktreeIcon = /* @__PURE__ */ createAppIcon(IconArrowSplitRight);
 export const GitHubIcon = /* @__PURE__ */ createAppIcon(IconGithub);
 export const GitMergeConflictIcon = /* @__PURE__ */ createAppIcon(
@@ -635,10 +590,8 @@ export const GraphIcon = /* @__PURE__ */ createAppIcon(IconAgents);
 export const Hammer2Icon = /* @__PURE__ */ createAppIcon(IconHammer2);
 export const HookIcon = /* @__PURE__ */ createAppIcon(IconWebhooks);
 export const HistoryIcon = /* @__PURE__ */ createAppIcon(IconHistory);
-/** A Bot task waiting for a free slot (CAN-10389). */
 export const HourglassIcon = /* @__PURE__ */ createAppIcon(IconHourglass);
 export const InfoIcon = /* @__PURE__ */ createAppIcon(IconCircleInfo);
-/** Success: a checkmark in the info icon's ring, for the notice family. */
 export const CircleCheckIcon = /* @__PURE__ */ createAppIcon(IconCircleCheck);
 export const InputIcon = /* @__PURE__ */ createAppIcon(IconInputForm);
 export const LabelIcon = /* @__PURE__ */ createAppIcon(IconTag);
@@ -651,23 +604,19 @@ export const WindowsPlatformIcon = /* @__PURE__ */ createAppIcon(
 export const LinuxPlatformIcon = /* @__PURE__ */ createAppIcon(IconLinux);
 export const LayoutWindowIcon = /* @__PURE__ */ createAppIcon(IconLayoutWindow);
 export const LinkIcon = /* @__PURE__ */ createAppIcon(IconLink);
-/** A QR code to scan: the download page's Scan QR code row. */
 export const ScanLineIcon = /* @__PURE__ */ createAppIcon(IconScanLine);
 export const BoardIcon = /* @__PURE__ */ createAppIcon(IconBoard);
+export const JiraIcon = /* @__PURE__ */ adaptLogo(JiraLogo, 'JiraLogo');
 export const LinearIcon = /* @__PURE__ */ adaptLogo(LinearLogo, 'LinearLogo');
 export const SlackIcon = /* @__PURE__ */ adaptLogo(SlackLogo, 'SlackLogo');
-/** Slack's mark in Slack's own colors, for the row that connects Slack. */
 export const SlackColorIcon = /* @__PURE__ */ adaptLogo(
   SlackColorLogo,
   'SlackColorLogo',
 );
-/** Telegram's mark in one ink, for a Messaging apps row (CAN-9004). */
 export const TelegramIcon = /* @__PURE__ */ adaptLogo(
   TelegramLogo,
   'TelegramLogo',
 );
-// Community identity marks. Distinct from the Lucide close `X` and the
-// existing profile-platform marks, which keep their own contracts.
 export const XSocialIcon = /* @__PURE__ */ createAppIcon(IconXSocial);
 export const LinkedInSocialIcon = /* @__PURE__ */ adaptLogo(
   LinkedInLogo,
@@ -707,21 +656,43 @@ export const PlanModeIcon = MapIcon;
 export const PlansIcon = MapIcon;
 export const PlayIcon = /* @__PURE__ */ createAppIcon(IconPlay);
 export const PlayCircleIcon = /* @__PURE__ */ createAppIcon(IconPlayCircle);
-/** Organization Connectors (shared connections); Integrations keep `PluginsIcon`. */
 export const ConnectorsIcon = /* @__PURE__ */ createAppIcon(IconPlug);
 export const PluginsIcon = /* @__PURE__ */ createAppIcon(IconPuzzle);
 export const PlusIcon = /* @__PURE__ */ createAppIcon(IconPlusSmall);
+export const ProjectGitIcon = /* @__PURE__ */ createAppIcon(IconProjectGit);
+export const ProjectMemoryIcon =
+  /* @__PURE__ */ createAppIcon(IconProjectMemory);
 export const PlusLargeIcon = /* @__PURE__ */ createAppIcon(IconPlusLarge);
 export const PlusMediumIcon = /* @__PURE__ */ createAppIcon(IconPlusMedium);
 export const RemoteControlIcon = /* @__PURE__ */ createAppIcon(IconGlobe2);
 export const PrivacyIcon = /* @__PURE__ */ createAppIcon(IconShield);
 export const ProcessIcon = /* @__PURE__ */ createAppIcon(IconServer);
 export const RaisedHandIcon = /* @__PURE__ */ createAppIcon(IconFrontHand);
-/** The Ask approval mode, at the 16px size of the other approval glyphs. */
 export const ApprovalAskIcon = /* @__PURE__ */ createAppIcon(IconFrontHand);
-/** The Auto approval mode: a shield that approves on your behalf. */
 export const ApprovalAutoIcon = /* @__PURE__ */ createAppIcon(IconShieldCheck3);
 export const RecordIcon = /* @__PURE__ */ createAppIcon(IconRecord);
+export const ResourceAgentIcon =
+  /* @__PURE__ */ createAppIcon(IconResourceAgent);
+export const ResourceAppProcessesIcon = /* @__PURE__ */ createAppIcon(
+  IconResourceAppProcesses,
+);
+export const ResourceBackgroundTabIcon = /* @__PURE__ */ createAppIcon(
+  IconResourceBackgroundTab,
+);
+export const ResourceBrowserIcon =
+  /* @__PURE__ */ createAppIcon(IconResourceBrowser);
+export const ResourceGpuIcon = /* @__PURE__ */ createAppIcon(IconResourceGpu);
+export const ResourceGraphIcon =
+  /* @__PURE__ */ createAppIcon(IconResourceGraph);
+export const ResourceMainIcon = /* @__PURE__ */ createAppIcon(IconResourceMain);
+export const ResourceRendererIcon =
+  /* @__PURE__ */ createAppIcon(IconResourceRenderer);
+export const ResourceServiceIcon =
+  /* @__PURE__ */ createAppIcon(IconResourceService);
+export const ResourceTerminalIcon =
+  /* @__PURE__ */ createAppIcon(IconResourceTerminal);
+export const ResourceUtilityIcon =
+  /* @__PURE__ */ createAppIcon(IconResourceUtility);
 export const ResourceMonitorIcon = /* @__PURE__ */ createAppIcon(
   IconElectrocardiogram,
 );
@@ -732,6 +703,7 @@ export const QuestionMarkIcon = /* @__PURE__ */ createAppIcon(
   IconCircleQuestionmark,
 );
 export const RepoIcon = /* @__PURE__ */ createAppIcon(IconFolderData);
+export const RepeatIcon = /* @__PURE__ */ createAppIcon(IconRepeat);
 export const RerunIcon = /* @__PURE__ */ createAppIcon(IconReplay);
 export const RestartIcon = /* @__PURE__ */ createAppIcon(
   IconArrowRotateRightLeft,
@@ -747,11 +719,6 @@ export const SettingsIcon = /* @__PURE__ */ createAppIcon(IconSettingsGear2);
 export const SettingsSliderHorIcon = /* @__PURE__ */ createAppIcon(
   IconSettingsSliderHor,
 );
-/**
- * The one share glyph: three connected nodes. Every share action,
- * share menu item, and shared-state mark draws this component, so changing
- * the glyph here changes it everywhere. Do not add another share icon.
- */
 export const ShareIcon = /* @__PURE__ */ createAppIcon(IconShareAndroid);
 export const ShieldIcon = /* @__PURE__ */ createAppIcon(IconShield);
 export const ShieldAiIcon = /* @__PURE__ */ createAppIcon(IconShieldAi);
@@ -769,22 +736,14 @@ export const BottombarHiddenBottomWideIcon = /* @__PURE__ */ createAppIcon(
 export const SingleRepoWorkspaceIcon =
   /* @__PURE__ */ createAppIcon(IconFolderFilled);
 export const SkillIcon = /* @__PURE__ */ createAppIcon(IconApps);
-/**
- * Settings › Providers: the AI accounts agents run on, as blocks to build
- * with. The same drawing as {@link SkillIcon}, which no Settings rail row
- * uses (Daniil, 2026-11-27).
- */
 export const ProvidersIcon = /* @__PURE__ */ createAppIcon(IconApps);
 export const SnoozeIcon = /* @__PURE__ */ createAppIcon(IconClockSnooze);
 export const TimeslotIcon = /* @__PURE__ */ createAppIcon(IconClockTimeslot);
 export const SplitPrIcon = /* @__PURE__ */ createAppIcon(IconArrowSplitUp);
 export const SpeakerIcon = /* @__PURE__ */ createAppIcon(IconSpeaker);
-/** Voice mode and the voice agent's replies (CAN-8468) — Lucide `audio-lines`. */
 export const VoiceModeIcon = /* @__PURE__ */ createAppIcon(IconVoiceMode);
 export const SplitIcon = /* @__PURE__ */ createAppIcon(IconSplit);
-/** Cross-repo / fork PR badge — Lucide `git-fork`. */
 export const GitForkIcon = /* @__PURE__ */ createAppIcon(IconGitFork);
-/** Lucide split and git-branch, for rows of Lucide icons (the clean chat look's reply actions). */
 export const ForkSplitIcon = /* @__PURE__ */ createAppIcon(IconForkSplit);
 export const GitBranchLineIcon =
   /* @__PURE__ */ createAppIcon(IconGitBranchLine);
@@ -792,7 +751,6 @@ export const StopIcon = /* @__PURE__ */ createAppIcon(IconStop);
 export const StopFilledIcon = /* @__PURE__ */ createAppIcon(IconStopFilled);
 export const StopwatchIcon = /* @__PURE__ */ createAppIcon(IconStopwatch);
 export const StorefrontIcon = /* @__PURE__ */ createAppIcon(IconStore1);
-/** The Customize hub (skills, plugins, MCP servers, collections). Marketplace sources keep `StorefrontIcon`. */
 export const CustomizeIcon = /* @__PURE__ */ createAppIcon(IconBriefcase);
 export const SquarePlusIcon = /* @__PURE__ */ createAppIcon(IconSquarePlus);
 export const ListAddIcon = /* @__PURE__ */ createAppIcon(IconListAdd);
@@ -808,29 +766,21 @@ export const TemporaryMultiRepoIcon =
 export const TerminalBorderedIcon = /* @__PURE__ */ createAppIcon(IconConsole);
 export const TerminalIcon = /* @__PURE__ */ createAppIcon(IconConsoleSimple);
 export const ThinkingIcon = /* @__PURE__ */ createAppIcon(IconBrain2);
-/** Lightbulb: the clean chat look's thinking step. */
 export const LightbulbIcon = /* @__PURE__ */ createAppIcon(IconLightbulb);
 export const TimeFliesIcon = /* @__PURE__ */ createAppIcon(IconClock);
 export const TrashIcon = /* @__PURE__ */ createAppIcon(IconTrashCan);
-/** Trash can with an ✕: delete for good (no retention, no restore). */
 export const TrashPermanentlyIcon =
   /* @__PURE__ */ createAppIcon(IconTrashPermanently);
 export const TriggerIcon = /* @__PURE__ */ createAppIcon(IconCursorClick);
-/** A broken link: stop sharing an item, which keeps the item itself. */
 export const UnshareIcon = /* @__PURE__ */ createAppIcon(IconLinkOff);
-/** Composer fast-mode chip glyph: a bolt, sized by the host. */
 export const FastModeIcon = /* @__PURE__ */ createAppIcon(IconZap);
-/** Fast mode switched on: the same bolt, filled. */
 export const FastModeOnIcon = /* @__PURE__ */ createAppIcon(IconZapFilled);
-/** Auto model selection: the router picks a model for each message. */
-export const AutoModelIcon = /* @__PURE__ */ createAppIcon(IconShimmer);
 export const UnarchiveIcon = /* @__PURE__ */ createAppIcon(IconUnarchive);
 export const WarningIcon = /* @__PURE__ */ createAppIcon(
   IconExclamationTriangle,
 );
 export const WatchingIcon = /* @__PURE__ */ createAppIcon(IconWatching);
 export const BeingWatchedIcon = /* @__PURE__ */ createAppIcon(IconEyeSparkle);
-/** What a watcher follows. The plain eye is reserved for show/hide. */
 export const WatcherEyeIcon = /* @__PURE__ */ createAppIcon(IconEyeSparkle);
 export const WrenchIcon = /* @__PURE__ */ createAppIcon(IconBuild);
 
@@ -852,7 +802,6 @@ export const PeopleIdCardIcon = /* @__PURE__ */ createAppIcon(IconPeopleIdCard);
 export const SearchIcon = /* @__PURE__ */ createAppIcon(IconMagnifyingGlass);
 export const SunIcon = /* @__PURE__ */ createAppIcon(IconSun);
 export const WorkflowIcon = /* @__PURE__ */ createAppIcon(IconWorkflows);
-/** The Workflows destination (pipelines, automations, watchers and hooks). */
 export const WorkflowsIcon = /* @__PURE__ */ createAppIcon(IconWorkflows);
 
 export interface RefreshSpinnerIconProps extends AppIconProps {
@@ -874,8 +823,6 @@ export function RefreshSpinnerIcon({
   );
 }
 
-// Lucide-compatible names let existing desktop and web call sites migrate
-// without losing their props or local aliases.
 export type LucideIcon = AppIcon;
 const lucide = (Glyph: AppGlyph): LucideIcon => createAppIcon(Glyph);
 
@@ -914,7 +861,6 @@ export const Github = /* @__PURE__ */ lucide(IconGithub);
 export const Globe = /* @__PURE__ */ lucide(IconGlobe);
 export const Globe2 = /* @__PURE__ */ lucide(IconGlobe2);
 export const History = /* @__PURE__ */ lucide(IconHistory);
-/** The Chat visuals panel, on every host. */
 export const ChatVisualsIcon = /* @__PURE__ */ createAppIcon(IconImages1);
 export const Image = /* @__PURE__ */ lucide(IconImages1);
 export const ImagePlus = /* @__PURE__ */ lucide(IconAddPhotoAlternate);
@@ -927,7 +873,6 @@ export const Loader2 = /* @__PURE__ */ lucide(IconLoader);
 export const Lock = /* @__PURE__ */ lucide(IconLock);
 export const LogOut = /* @__PURE__ */ lucide(IconArrowBoxLeft);
 export const Mail = /* @__PURE__ */ lucide(IconEmail1);
-// Organization Memory: the same brain glyph as the desktop Memory row.
 export const Database = /* @__PURE__ */ lucide(IconBrain1);
 export const MailCheck = /* @__PURE__ */ lucide(IconEmail2Check);
 export const Menu = /* @__PURE__ */ lucide(IconBarsThree);
@@ -936,9 +881,7 @@ export const MessageSquare = /* @__PURE__ */ lucide(IconBubble2);
 export const MessageSquarePlus = /* @__PURE__ */ lucide(IconBubblePlus);
 export const MessagesSquare = /* @__PURE__ */ lucide(IconBubbles);
 export const Minus = /* @__PURE__ */ lucide(IconMinusSmall);
-// Memory graph view: the same glyph as `GraphIcon`.
 export const Network = /* @__PURE__ */ lucide(IconAgents);
-// Digests on a member profile.
 export const Newspaper = /* @__PURE__ */ lucide(IconSummary);
 export const MonitorSmartphone = /* @__PURE__ */ lucide(IconDevices);
 export const Moon = /* @__PURE__ */ lucide(IconMoon);
@@ -977,15 +920,8 @@ export const X = /* @__PURE__ */ lucide(IconCrossSmall);
 
 export const StarSquareIcon = /* @__PURE__ */ createAppIcon(IconReviewFilled);
 
-/** Sparkle: free daily AI Credits and AI assistance actions such as "Edit with AI". */
 export const SparkleIcon = /* @__PURE__ */ createAppIcon(IconSparkle);
 
-/**
- * A Bot's mode (CAN-10158), as Sergii picked them in the CAN-10149
- * prototype: Lucide `book-search`, `person-walking-stick`, `person-walking`
- * and `cpu-ai`, unmodified. The chat-header badge draws Autopilot in the
- * danger tone; offers and the picker draw it in the accent (CAN-10414).
- */
 export const BotModeReadOnlyIcon =
   /* @__PURE__ */ createAppIcon(IconBotModeReadOnly);
 export const BotModeAsksFirstIcon =
@@ -1003,7 +939,6 @@ export const ChangesIcon = /* @__PURE__ */ createAppIcon(IconChanges);
 
 export const VibeCodingIcon = /* @__PURE__ */ createAppIcon(IconVibeCoding);
 
-// Shared replacements for the remaining inline app controls.
 export const RedoIcon = /* @__PURE__ */ createAppIcon(IconRedo);
 export const StarIcon = /* @__PURE__ */ createAppIcon(IconStar);
 export const ListFilterIcon = /* @__PURE__ */ createAppIcon(IconListFilter);
@@ -1011,23 +946,14 @@ export const ListStartIcon = /* @__PURE__ */ createAppIcon(IconListStart);
 export const MessageCircleDashedIcon = /* @__PURE__ */ createAppIcon(
   IconMessageCircleDashed,
 );
-/** Sort controls: the search field's nested Sort button. */
 export const ArrowUpDownIcon = /* @__PURE__ */ createAppIcon(IconArrowUpDown);
-/** A search with no results: the shared search empty state. */
 export const SearchXIcon = /* @__PURE__ */ createAppIcon(IconSearchX);
 export const FileDownIcon = /* @__PURE__ */ createAppIcon(IconFileDown);
 export const MonitorDownIcon = /* @__PURE__ */ createAppIcon(IconMonitorDown);
-/**
- * A plain monitor: work on another computer, such as a paired computer's
- * task in the sidebar (CAN-7766). `MonitorIcon` draws monitor-smartphone,
- * for devices in general.
- */
 export const ComputerIcon = /* @__PURE__ */ createAppIcon(IconMonitor);
 export const CircleStopIcon = /* @__PURE__ */ createAppIcon(IconCircleStop);
 export const CircleDashedIcon = /* @__PURE__ */ createAppIcon(IconCircleDashed);
-/** The Paused status glyph: two bars in a circle. */
 export const CirclePauseIcon = /* @__PURE__ */ createAppIcon(IconCirclePause);
-/** Cancel actions (Cancel plan): an outline X in a circle. */
 export const CircleXIcon = /* @__PURE__ */ createAppIcon(IconCircleX);
 
 export const CoinsIcon = /* @__PURE__ */ createAppIcon(IconCoins);
@@ -1036,5 +962,4 @@ export const ThumbsDownIcon = /* @__PURE__ */ createAppIcon(IconThumbsDown);
 export const SteerIcon = /* @__PURE__ */ createAppIcon(IconSteer);
 export const MentionIcon = /* @__PURE__ */ createAppIcon(IconMention);
 export const SingleSignOnIcon = /* @__PURE__ */ createAppIcon(IconSingleSignOn);
-/** Agent secrets: a key, never a lock (the form hides a value; it is not end-to-end encryption). */
 export const KeyIcon = /* @__PURE__ */ createAppIcon(IconSingleSignOn);

@@ -49,49 +49,19 @@ export interface PersistedScriptRunFile {
   invocation: ScriptRunInvocation;
   status: 'running' | 'success' | 'failed' | 'cancelled';
   startedAt: string;
-  // This advances when metadata changes, not on every log append.
   updatedAt: string;
   completedAt?: string;
   exitCode: number | null;
   timedOut: boolean;
   durationMs: number;
-  /**
-   * The store instance that started the run. A running run another instance
-   * started was interrupted by a restart.
-   */
   instanceId?: string;
-  /** The process that started the run (CAN-5087). Earlier versions ignore it. */
   writer?: ScriptRunWriter;
-  /**
-   * The host that started the run (CAN-7517), a `ScriptRunSpawner` as this
-   * version writes it. A record without it is an earlier version's; any
-   * other value is kept as written and read as another host's.
-   */
   spawner?: string;
-  /**
-   * `lost`: a restart interrupted the run, so its outcome is unknown. Its
-   * status reads `failed`, which earlier versions show without this field.
-   */
   outcome?: 'lost';
-  /**
-   * The script's own process, identified as it started (CAN-6482). The run
-   * id is its marker: a reap after a restart must find this process
-   * unchanged. Earlier versions ignore it.
-   */
   child?: ScriptRunChild;
-  /**
-   * A restart left the run's process running and its identity could not be
-   * proven, so nothing was killed (CAN-6482). The status stays `running`,
-   * which earlier versions show without this field.
-   */
   orphaned?: true;
 }
 
-/**
- * A script's own process as it started (CAN-6482): its PID, and what the OS
- * reported for its process group, start identity and executable path. A part
- * the OS could not report is absent, and such a record is never reaped.
- */
 export interface ScriptRunChild {
   readonly pid: number;
   readonly processGroupId?: number;
@@ -99,95 +69,49 @@ export interface ScriptRunChild {
   readonly executablePath?: string;
 }
 
-/**
- * What a reap of a recorded child did: `reaped` ended a group whose every
- * recorded part matched, `gone` found no process, and `unproven` killed
- * nothing because a part was missing or differed (a reused PID included).
- */
 export type ScriptRunChildReap = 'reaped' | 'gone' | 'unproven';
 
-/** The process that started a run: its PID and the start identity the host's process inspector reports. */
 export interface ScriptRunWriter {
   readonly pid: number;
   readonly startIdentity: string;
 }
 
-/** The host that started a run: the daemon or Electron main (CAN-7517). */
 export type ScriptRunSpawner = 'daemon' | 'electron';
 
-/**
- * `signal: false` proves a recorded child as a reap does but ends nothing,
- * as for a run another host started (CAN-7517).
- */
 export interface ScriptRunChildReapOptions {
   readonly signal: boolean;
 }
 
-/** One worktree's start-up reap: run records read, and those that failed. */
 export interface ScriptRunReapPass {
   readonly checked: number;
   readonly failed: readonly string[];
 }
 
-/** `own`: only runs this host started; `own-or-legacy`: also runs recorded without a spawner. */
 export type ScriptRunStopOwnership = 'own' | 'own-or-legacy';
 
-/** `unverifiable`: the inspector could not tell; the run is left as it is. */
 export type ScriptRunWriterState = 'running' | 'gone' | 'unverifiable';
 
-/**
- * How a run-log store tells a run another live process writes from one a
- * restart interrupted (CAN-5087). Electron main and the daemon both write
- * `script_runs`.
- */
 export interface ScriptRunWriterFence {
-  /** The host this fence runs in, recorded on each run it starts (CAN-7517). */
   readonly spawner?: ScriptRunSpawner;
-  /**
-   * A reap signals only runs this spawner started (CAN-6485): a record
-   * without a spawner, an earlier version's, is then proven but never
-   * signalled. Absent, a reap also signals those records, as before.
-   */
   readonly signalOnlySpawner?: ScriptRunSpawner;
-  /** This process; `null` when its identity cannot be read. Called once per store. */
   self(): Promise<ScriptRunWriter | null>;
   inspect(writer: ScriptRunWriter): Promise<ScriptRunWriterState>;
-  /** A script process's identity as it starts; null when it cannot be read (CAN-6482). */
   identifyChild?(pid: number): Promise<ScriptRunChild | null>;
-  /**
-   * Ends a recorded child's process group only when everything recorded
-   * matches what the OS reports now for that PID and group (CAN-6482).
-   */
   reapChild?(
     child: ScriptRunChild,
     options?: ScriptRunChildReapOptions,
   ): Promise<ScriptRunChildReap>;
-  /**
-   * Stops an orphaned run's recorded process on a user's request (CAN-6482
-   * part 2), as `stopScriptRunChild` does over the host's process services.
-   */
   stopChild?(
     child: ScriptRunChild,
     mode: ScriptRunChildStopMode,
   ): Promise<ScriptRunChildStop>;
-  /**
-   * This host signals only an identified record (CAN-7520): a Stop of a
-   * PID-only record answers `unverifiable` before any confirmation, and
-   * nothing is signalled. Absent, a confirmed Stop may signal that PID.
-   */
   readonly refusesUnidentifiedStop?: true;
-  /** Any other run is refused as `not_owner` and nothing is signalled; absent, any run. */
   readonly stopOwnership?: ScriptRunStopOwnership;
-  /**
-   * An orphaned run's live group members once its leader has exited, as
-   * `listScriptRunGroup` reads them (CAN-6601). Absent without process groups.
-   */
   listGroup?(
     child: ScriptRunChild,
     runStartedAtMs: number,
     runId: string,
   ): Promise<ScriptRunGroupListing>;
-  /** A user's confirmed group Force stop, as `forceStopScriptRunGroup` does it (CAN-6601). */
   stopGroup?(
     child: ScriptRunChild,
     runStartedAtMs: number,
@@ -206,7 +130,6 @@ export interface ScriptRunLogRef {
   runId: string;
 }
 
-/** How a finished run is written to its log. */
 export interface ScriptRunCompletion {
   success: boolean;
   exitCode: number | null;
@@ -220,24 +143,12 @@ export type ScriptRunLogSnapshotResult =
   | { status: 'missing' }
   | { status: 'error'; message: string };
 
-/** Where a worktree's run logs live; the host owns the layout's root. */
 export interface ScriptRunLogPaths {
   runDir(projectId: string, worktreeId: string): string;
   fileStem(scriptKey: string): string;
 }
 
-/**
- * Holds `work` while no other process writes the same worktree's run logs
- * (CAN-5839). Electron main and the daemon both write `script_runs`; a lock
- * that cannot be taken rejects, and the write is dropped rather than made
- * unlocked.
- */
 export interface RunLogProcessLock {
-  /**
-   * `access` is `read` only for a section that reads the run logs and writes
-   * nothing under them (a snapshot copied elsewhere), so a host can admit it
-   * where it refuses writes (CAN-6985).
-   */
   run<T>(
     runDir: string,
     work: () => Promise<T>,
@@ -284,7 +195,6 @@ function stopsRunOf(
 
 function parseScriptRunSpawner(value: unknown): string | undefined {
   if (value === undefined) return undefined;
-  // A value that cannot be kept as written still names another host.
   return typeof value === 'string' && value.length > 0 && value.length <= 256
     ? value
     : 'unreadable';
@@ -392,11 +302,6 @@ function isDevServerPattern(value: unknown): boolean {
   return isDevServerPatternEntry(value);
 }
 
-/**
- * The descriptor a run log names, read as leniently as earlier versions
- * wrote it and projected onto the protocol's fields; anything the protocol
- * cannot carry is dropped rather than making the run unreadable.
- */
 function parseScriptDescriptor(value: unknown): WorkerScriptDescriptor | null {
   if (
     !isRecord(value) ||
@@ -520,7 +425,6 @@ function completionStatus(
     : 'failed';
 }
 
-/** A run log's metadata as an execution record. */
 export function toWorkerScriptExecution(
   meta: PersistedScriptRunFile,
 ): WorkerScriptExecution {
@@ -555,23 +459,12 @@ export function toWorkerScriptExecution(
   };
 }
 
-/**
- * The durable script run log (worker-owned, CAN-4143): each script key in a
- * worktree keeps its latest run as `{stem}.json` metadata and a `{stem}.log`
- * of at most 2000 lines and 1 MiB. Writes for one key are serialized, a
- * worktree's logs can be deleted while runs append, and a run that a restart
- * interrupted reads as lost instead of running forever.
- */
 export class ScriptRunLogStore {
   private instance: string | undefined;
   private selfWriter: Promise<ScriptRunWriter | null> | undefined;
   private readonly runLogs;
   private readonly clock: () => number;
 
-  /**
-   * Runs this instance started; any other running run was interrupted.
-   * Minted on first use, so constructing a store has no effect.
-   */
   get instanceId(): string {
     this.instance ??= randomUUID();
     return this.instance;
@@ -625,11 +518,6 @@ export class ScriptRunLogStore {
     }
   }
 
-  /**
-   * Keep metadata this version cannot read, with its log, as
-   * `{stem}.json.unreadable-<ms>` / `{stem}.log.unreadable-<ms>` instead of
-   * overwriting it. Only the newest pair is kept per script.
-   */
   private async setAsideUnreadable(paths: {
     dirPath: string;
     metaPath: string;
@@ -673,14 +561,6 @@ export class ScriptRunLogStore {
     }
   }
 
-  /**
-   * A running run this instance did not start was interrupted by a restart:
-   * record it as lost, on its key's write chain, unless a run took its place.
-   * A run whose process was recorded is first reaped (CAN-6482): it is lost
-   * once its process is proven gone or ended, and orphaned, still running
-   * with nothing killed, while its identity cannot be proven. Each read
-   * checks again, so an orphaned run reads lost once its process exits.
-   */
   private async reconcile(
     projectId: string,
     worktreeId: string,
@@ -701,7 +581,6 @@ export class ScriptRunLogStore {
       meta.script.scriptKey,
     );
     const now = new Date(this.clock()).toISOString();
-    // A lost run is no longer orphaned, whatever it was before.
     const interrupted: PersistedScriptRunFile = { ...meta };
     delete interrupted.orphaned;
     let next: PersistedScriptRunFile = {
@@ -714,10 +593,6 @@ export class ScriptRunLogStore {
     };
     if (meta.child !== undefined) {
       const { writerFence } = this.options;
-      // Only the host that started a run ends its process; an earlier
-      // version's record, with no spawner, is reaped as before (CAN-7517),
-      // unless the fence signals only its own spawner's runs (CAN-6485).
-      // A run read through get or list never signals (CAN-7663).
       const only = writerFence?.signalOnlySpawner;
       const signal =
         access === 'reap' &&
@@ -824,16 +699,6 @@ export class ScriptRunLogStore {
     };
   }
 
-  /**
-   * Records the run's own process (CAN-6482), with what the writer fence
-   * reads for it, so a later restart can prove it before a reap. A process
-   * the fence cannot fully identify is recorded by PID alone, so a restart
-   * reports it orphaned rather than lost while it runs. A later call
-   * refreshes the record, as when a shell execs its command, only for the
-   * same process: the same PID and the same start identity. A refresh needs
-   * a record with a start identity, since nothing else proves a later process
-   * with that PID is the one the run started.
-   */
   async recordChild(args: {
     ref: ScriptRunLogRef;
     pid: number;
@@ -975,8 +840,6 @@ export class ScriptRunLogStore {
             args.worktreeId,
             listed.script.scriptKey,
           );
-          // The pending write may have completed the run (CAN-6057): read
-          // it again rather than report the run as it was before.
           const meta = await this.readMeta(metaPath);
           if (!meta) {
             return null;
@@ -1001,13 +864,6 @@ export class ScriptRunLogStore {
     return runs.flatMap((run) => (run ? [run] : []));
   }
 
-  /**
-   * Reconciles each run recorded running in one worktree's run logs as a reap
-   * (CAN-7663), one run at a time: on CAN-6482's proofs, a run another
-   * instance started is lost once its writer is gone, and a proven process
-   * this host started is ended. Get and list never signal, so a host runs
-   * this once as it starts. A run that fails is named in `failed`.
-   */
   async reapRuns(args: {
     projectId: string;
     worktreeId: string;
@@ -1041,13 +897,6 @@ export class ScriptRunLogStore {
     return pass;
   }
 
-  /**
-   * Removes one finished run's metadata and log (CAN-6482 part 2), decided
-   * under the key's write chain from the record as written: `absent` when the
-   * key's latest run is not `runId`, `active` when it is recorded running
-   * (orphaned included). It never reconciles the run, so it never reaps or
-   * otherwise touches a process.
-   */
   async clear(args: {
     projectId: string;
     worktreeId: string;
@@ -1071,16 +920,6 @@ export class ScriptRunLogStore {
     );
   }
 
-  /**
-   * Stops an orphaned run's recorded process on a user's request (CAN-6482
-   * part 2), admitted from the record as written, never reconciling it
-   * first; once its process is stopped or gone, it records the run as lost
-   * itself. `absent` when the key's latest run is not `runId`, `not_orphaned`
-   * when it is not orphaned now, `unverifiable` for a PID-only record on a
-   * host that signals only identified ones, `unconfirmed` when the record
-   * cannot be verified (PID only) or the stop is forced without the user's
-   * confirmation, `unsupported` when this host cannot stop it.
-   */
   async stopOrphan(args: {
     projectId: string;
     worktreeId: string;
@@ -1105,7 +944,6 @@ export class ScriptRunLogStore {
     );
     if (typeof found === 'string') return found;
     const { child } = found;
-    // A full POSIX record, or a Windows start identity (CAN-9905).
     const identified = isScriptRunChildProven(child);
     const fence = this.options.writerFence;
     if (!stopsRunOf(fence, found.spawner)) return 'not_owner';
@@ -1117,17 +955,11 @@ export class ScriptRunLogStore {
       child,
       identified ? 'stop' : args.mode,
     );
-    // A record that no longer matches named a process that has ended: the
-    // run is lost, and nothing was signalled (coordinator, 12 Nov 2026).
     if (outcome === 'stopped' || outcome === 'gone' || outcome === 'not_same')
       await this.recordStopped(projectId, worktreeId, scriptKey, runId);
     return outcome;
   }
 
-  /**
-   * The orphaned run's record as written, never reconciled first: reading it
-   * never reaps. `absent` when the key's latest run is not `runId`.
-   */
   private async orphanedChild(
     projectId: string,
     worktreeId: string,
@@ -1157,7 +989,6 @@ export class ScriptRunLogStore {
     };
   }
 
-  /** Read as written to route a Stop; it never reconciles or reaps. */
   async orphanSpawner(args: {
     projectId: string;
     worktreeId: string;
@@ -1173,10 +1004,6 @@ export class ScriptRunLogStore {
     return typeof found === 'string' ? found : { spawner: found.spawner };
   }
 
-  /**
-   * The live members of an orphaned run's process group once its recorded
-   * leader has exited, for the user's confirmation (CAN-6601).
-   */
   async groupMembers(args: {
     projectId: string;
     worktreeId: string;
@@ -1196,11 +1023,6 @@ export class ScriptRunLogStore {
     return fence.listGroup(found.child, found.startedAtMs, args.runId);
   }
 
-  /**
-   * A user's confirmed group Force stop of an orphaned run (CAN-6601): the
-   * members are exactly those the user confirmed. The run is recorded lost
-   * only once its whole group is empty.
-   */
   async stopOrphanGroup(args: {
     projectId: string;
     worktreeId: string;
@@ -1238,11 +1060,6 @@ export class ScriptRunLogStore {
     return outcome;
   }
 
-  /**
-   * Records the Stop's own result: the run is lost, written under the key's
-   * write chain while the record is still this orphaned run. A later read
-   * cannot prove it once the PID is reused, so it is never left to one.
-   */
   private async recordStopped(
     projectId: string,
     worktreeId: string,
@@ -1272,8 +1089,6 @@ export class ScriptRunLogStore {
           exitCode: null,
         };
         delete lost.orphaned;
-        // The process is already stopped: a failed write keeps the run
-        // orphaned, for a later Stop or read, and is not the Stop's failure.
         await writeRunLogMeta(this.options.files, metaPath, lost).catch(
           (error: unknown) => {
             this.options.warn?.(
@@ -1295,26 +1110,6 @@ export class ScriptRunLogStore {
     });
   }
 
-  /**
-   * Copy one script run's canonical log to `targetPath` without letting a
-   * later run substitute its output.
-   *
-   * - Runs on the script key's write chain, so pending appends and
-   *   completion for this run land first, and no new run can replace the log
-   *   mid-copy.
-   * - `superseded` when the canonical metadata now names a different run;
-   *   `missing` when no metadata or log exists (or the worktree's logs are
-   *   being deleted). A running script yields a partial copy.
-   * - The copy is written to a sibling temp file and renamed into place. An
-   *   existing `targetPath` is never overwritten: finalized copies are
-   *   immutable, so the call returns `error` and leaves the file untouched.
-   *   Callers use a fresh target per attempt; the existence check and rename
-   *   are not atomic against a concurrent writer of the same target.
-   * - Any filesystem failure, including a source the writer holds open on
-   *   Windows (`EBUSY`/`EPERM`), resolves as `error` with the error code; it
-   *   never throws. Messages carry error codes only, never paths or log
-   *   text.
-   */
   async snapshot(args: {
     ref: ScriptRunLogRef;
     targetPath: string;
@@ -1360,7 +1155,6 @@ export class ScriptRunLogStore {
           await rename(tempPath, args.targetPath);
           return { status: 'copied' };
         },
-        // Copied outside the run logs: a read of `script_runs`.
         'read',
       );
     } catch (error) {
@@ -1370,31 +1164,5 @@ export class ScriptRunLogStore {
         message: `script log copy failed: ${describeFileError(error)}`,
       };
     }
-  }
-
-  /**
-   * Read a script key's canonical run metadata after its pending writes
-   * settle. Callers compare `runId` with their recorded run and read
-   * `status` (`running` until completion) and `exitCode`.
-   */
-  async readMetaFor(ref: {
-    projectId: string;
-    worktreeId: string;
-    scriptKey: string;
-  }): Promise<PersistedScriptRunFile | null> {
-    await this.runLogs.awaitPendingWrite(
-      ref.projectId,
-      ref.worktreeId,
-      ref.scriptKey,
-    );
-    const { metaPath } = this.paths(
-      ref.projectId,
-      ref.worktreeId,
-      ref.scriptKey,
-    );
-    const meta = await this.readMeta(metaPath);
-    return meta === null
-      ? null
-      : this.reconcile(ref.projectId, ref.worktreeId, meta);
   }
 }

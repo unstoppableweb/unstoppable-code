@@ -10,3 +10,7 @@ export * from './sandbox-size';
 export * from './agent-alias-model';
 export * from './scope';
 export * from './workflow-webhook';
+export {
+  emptyPublishReviewOutputs,
+  publishReviewOutputs,
+} from './github-publish-review-outputs';

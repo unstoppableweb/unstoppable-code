@@ -9,26 +9,9 @@ import {
   type DaemonCloudEndpoint,
 } from '@canopy/core-runtime/node/cloud-account/daemon';
 
-/*
- * CAN-9911 T04: compose core.catalog.collection.shared.* for the daemon. The
- * hosted calls run under the daemon's own cloud account authority, never
- * Electron main's client; share links change through the daemon's one
- * Collection store (T02), the instance `links` is.
- */
-
 const REQUEST_TIMEOUT_MS = 30_000;
-/**
- * The largest success body held in memory whole: a memory bound, not a server
- * limit. The cloud enforces no bound on a whole reply (a Collection's stored
- * custom skill references are limited only by its 1 MiB document, and a detail
- * carries every one's full text), so neither a landed write nor a detail read
- * depends on its reply fitting here: past it, the reply is compacted
- * (`TopLevelCompactor`) and the caller is told so.
- */
 export const MAX_COLLECTION_SHARED_SUCCESS_BYTES = 64 * 1024 * 1024;
-/** The largest top-level member a compacted landed-write reply keeps. */
 const MAX_COMPACTED_MEMBER_BYTES = 64 * 1024;
-/** A `collection` or `rawCollection` member, as its first bytes spell it. */
 const COLLECTION_MEMBER = /^\s*"(?:rawCollection|collection)"\s*:/;
 const MAX_ERROR_BYTES = 16 * 1024;
 const MAX_REQUEST_ID = 128;
@@ -41,20 +24,6 @@ function retryAfterMs(header: string | null): number | undefined {
   return Number.isFinite(at) ? Math.max(0, at - Date.now()) : undefined;
 }
 
-/**
- * Keeps a JSON object body's top-level members of at most
- * MAX_COMPACTED_MEMBER_BYTES each, and drops larger ones (a detail's skill
- * texts), scanning the rest without holding it. The canonical `collection`
- * document callers hydrate from, and the `rawCollection` bytes its hash
- * covers, are kept at any size inside the memory bound: the cloud's 1 MiB
- * limit applies to the submitted document, and canonicalization (stored skill
- * names, pretty-printing) and JSON re-encoding can each grow them past it.
- * All kept members together never pass MAX_COLLECTION_SHARED_SUCCESS_BYTES;
- * past it a write's reply is a receipt (`detailOmitted`) and a read is
- * refused, never a detail without them.
- * A landed write's reply or a detail read over the memory bound still yields
- * the share's identity and document this way.
- */
 class TopLevelCompactor {
   private depth = 0;
   private inString = false;
@@ -115,7 +84,6 @@ class TopLevelCompactor {
       this.take(bytes, from, bytes.length);
   }
 
-  /** The kept members as an object, or `null` for a body that is not one. */
   finish(): Record<string, unknown> | null {
     if (this.invalid || !this.ended) return null;
     try {
@@ -133,9 +101,6 @@ class TopLevelCompactor {
     this.member.push(Buffer.from(bytes.subarray(from, to)));
     this.memberBytes += to - from;
     if (this.memberBytes <= this.memberLimit) return;
-    // Past the small-member cap, only the `collection` document and its
-    // `rawCollection` bytes stay (the key is in the bytes held so far: they
-    // are at least the cap), up to what the memory bound has left.
     if (
       this.memberLimit === MAX_COMPACTED_MEMBER_BYTES &&
       COLLECTION_MEMBER.test(
@@ -169,10 +134,6 @@ class TopLevelCompactor {
   }
 }
 
-/**
- * The body as text; past `max` bytes, `null` (the rest is dropped), or with
- * `compact` the body's small top-level members (`TopLevelCompactor`).
- */
 async function boundedText(
   response: Response,
   max: number,
@@ -275,7 +236,6 @@ export function createDaemonCollectionSharedModule(
             void response.body?.cancel().catch(() => undefined);
             return { status: response.status, body: null, ...meta };
           }
-          // An error body is read for its envelope only, bounded, JSON or nothing.
           const text = await boundedText(response, MAX_ERROR_BYTES);
           let parsed: unknown = null;
           if (
@@ -300,11 +260,6 @@ export function createDaemonCollectionSharedModule(
           ...meta,
           ...(Number.isFinite(date) ? { serverTimeMs: date } : {}),
         };
-        // A landed write's reply is never refused for its size, and one that
-        // cannot be read (dropped mid-body, timed out, not JSON) is reported
-        // unreadable, not thrown: the share exists and the caller recovers it.
-        // A compactible read past the bound comes back compacted, marked so;
-        // any other read past it is refused, never held whole.
         let text: Awaited<ReturnType<typeof boundedText>>;
         try {
           text = await boundedText(

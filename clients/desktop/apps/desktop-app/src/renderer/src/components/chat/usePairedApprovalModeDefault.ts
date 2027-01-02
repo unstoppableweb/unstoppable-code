@@ -11,18 +11,10 @@ import {
 
 export interface PairedApprovalDefaultResult {
   readonly isPaired: boolean;
-  /** Resolved host default for the current connection epoch, or undefined when unresolved. */
   readonly mode: ApprovalMode | undefined;
-  /** True when this paired tab needs the host default and no lookup has succeeded for the current epoch. */
   readonly isUnresolved: boolean;
 }
 
-/**
- * Resolves a paired computer's persisted approval-mode default keyed to the
- * device's connection epoch and `composer` capability. Refetches automatically
- * on reconnect or when `composer` capability returns; reports unresolved if
- * the lookup fails instead of displaying a stale cached mode.
- */
 export function usePairedApprovalModeDefault(
   target:
     | {

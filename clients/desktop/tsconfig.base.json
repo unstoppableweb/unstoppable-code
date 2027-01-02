@@ -105,12 +105,6 @@
       "@canopy/copilot-recipient/*": [
         "./packages/copilot-recipient/src/*"
       ],
-      "@canopy/code-graph": [
-        "./packages/code-graph/src/index.ts"
-      ],
-      "@canopy/code-graph/*": [
-        "./packages/code-graph/src/*"
-      ],
       "@canopy/execution-engine/*": [
         "./packages/execution-engine/src/*"
       ],

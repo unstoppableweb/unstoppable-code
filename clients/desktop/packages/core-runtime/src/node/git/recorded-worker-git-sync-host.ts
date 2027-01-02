@@ -14,7 +14,6 @@ import {
 import type { GitSyncWritePort } from './sync-writes';
 import type { WorkerGitSyncWriteHost } from './worker-git-sync-writes';
 
-/** What the sync host needs from the recorded hosts: one checkout's path. */
 export interface RecordedGitSyncCheckout {
   readonly path: string;
 }
@@ -23,32 +22,21 @@ export interface RecordedWorkerGitSyncHostOptions<
   Checkout extends RecordedGitSyncCheckout,
 > {
   readonly authorityId: string;
-  /** The branch writes' resolution: a listed worktree's checkout or member. */
   readonly resolveCheckout: (
     scope: WorkerGitCheckoutScope,
     context: CanopyHandlerContext,
   ) => Promise<Checkout>;
-  /** The fetch and pull commands, from the one Git write host. */
   readonly writes: GitRepositoryWritePort;
-  /** Resolves when `absolutePath` exists. */
   readonly stat: (absolutePath: string) => Promise<unknown>;
 }
 
-/** Write-host failures that mean no Git ran: the call is unavailable. */
+const CANCELLED_MESSAGE = 'The operation was cancelled.';
+
 const UNAVAILABLE_WRITE_CODES: ReadonlySet<GitRepositoryWriteFailureCode> =
   new Set(['stopped', 'git_unavailable']);
 
 const AUTOSTASH_UNMERGED = /^(U[UADM]|[ADM]U|DD|AA)/;
 
-/**
- * `worker.git.fetch` and `worker.git.pull` over the daemon's Git write host,
- * in a checkout the branch writes' recorded resolution names. A host that is
- * stopping or has no Git interrupts the call instead of answering; after a
- * cancel, a fetch or pull not yet started does not start, and a started one
- * runs to its end. Every command runs with the request's forwarded
- * environment (CAN-5496). No Canopy store is read or written: fetch freshness
- * is the desktop adapter's.
- */
 export function createRecordedWorkerGitSyncHost<
   Checkout extends RecordedGitSyncCheckout,
 >(
@@ -63,10 +51,25 @@ export function createRecordedWorkerGitSyncHost<
   ): GitSyncWritePort {
     const run = async (
       write: GitRepositoryWrite,
+      cancellable = false,
     ): Promise<GitRepositoryWriteOutput> => {
       try {
-        return await writes.run(write, checkout.path, environment);
+        return await writes.run(
+          write,
+          checkout.path,
+          environment,
+          cancellable ? signal : undefined,
+        );
       } catch (error) {
+        if (
+          error instanceof GitRepositoryWriteError &&
+          error.code === 'cancelled'
+        )
+          throw new GitBranchWriteInterrupted(
+            'cancelled',
+            CANCELLED_MESSAGE,
+            error,
+          );
         if (
           error instanceof GitRepositoryWriteError &&
           UNAVAILABLE_WRITE_CODES.has(error.code)
@@ -79,25 +82,21 @@ export function createRecordedWorkerGitSyncHost<
         throw error;
       }
     };
-    const succeeded = async (write: GitRepositoryWrite): Promise<string> => {
-      const output = await run(write);
+    const succeeded = async (
+      write: GitRepositoryWrite,
+      cancellable = false,
+    ): Promise<string> => {
+      const output = await run(write, cancellable);
       if (output.exitCode !== 0) throw gitWriteExitError(output);
       return output.stdout;
     };
-    // The caller was already answered `cancelled`: a command that has not
-    // started does not start.
     const unlessCancelled = async (
       write: GitRepositoryWrite,
     ): Promise<void> => {
       if (signal.aborted)
-        throw new GitBranchWriteInterrupted(
-          'cancelled',
-          'The operation was cancelled.',
-        );
-      await succeeded(write);
+        throw new GitBranchWriteInterrupted('cancelled', CANCELLED_MESSAGE);
+      await succeeded(write, true);
     };
-    // desktop `hasAutostashEntry` and `hasUnmergedPaths`: Git's own failure
-    // reads as `false`; an unavailable host does not.
     const lines = async (write: GitRepositoryWrite): Promise<string[]> => {
       try {
         return (await succeeded(write)).trim().split('\n');

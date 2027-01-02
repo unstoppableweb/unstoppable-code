@@ -10,7 +10,6 @@ import {
 } from '@canopy/protocol/org-projects';
 import type { RemoteControlSessionShellState } from '@canopy/protocol/remote-control/shell';
 
-/** Pure projection: catalog rows never pass through workspace discovery or persistence. */
 export function appendOrgProjectPlaceholderRows(
   rows: RemoteControlSessionShellState['workspaces'],
   snapshot: DesktopOrgProjectCatalogSnapshot,
@@ -34,7 +33,6 @@ export function appendOrgProjectPlaceholderRows(
       !project.listed ||
       project.state !== 'ACTIVE' ||
       project.instance?.state === 'READY' ||
-      // A converted multi-repo project (CAN-3532) shows only where it is bound.
       !isOrgProjectCatalogSetupSupported(project) ||
       bound.has(project.id)
     )

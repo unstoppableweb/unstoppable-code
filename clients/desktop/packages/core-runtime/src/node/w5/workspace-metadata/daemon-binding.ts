@@ -21,6 +21,7 @@ import {
   IdentifierValidationError,
   validateId,
 } from '../../identifiers';
+import { PULL_REQUEST_ROW_FIELDS } from '../../github/pr-poller-records';
 import { isErrnoException } from '../../type-guards';
 import {
   CoreLifecycleRefusedError as LifecycleRefusedError,
@@ -57,6 +58,7 @@ import {
   type W5CompositionPaths,
 } from '../composition-operation';
 import { readNodeW5File, type W5FileRead } from '../file-store';
+import { addOrganizationSourceHookBindings } from '../../workspace/source-hook-context-bindings';
 import { WORKTREE_CHECKOUT_ROOT_DIRS } from '../../workspace/worktree-checkout-location';
 import {
   projectW5HostPathFingerprint,
@@ -118,6 +120,7 @@ import type {
 import { createWorkspacePrivateMemoryCommand } from './private-memory';
 import {
   createW5PluginDefaultsCommand,
+  createW5RecommendedPluginsCommand,
   createW5PluginMcpAccountCommand,
   type W5PluginMcpAccountHost,
 } from './plugins';
@@ -164,29 +167,10 @@ import {
   type WorkspaceSettingsCommands,
 } from './settings';
 
-/*
- * The daemon binding of the W5 metadata command cores (W5d1, CAN-5522): the
- * same cores Electron main runs, over the daemon's own W5 host with the
- * `daemon` writer principal. Storage admission asserts ownership for every
- * target, so while the W5 rows are legacy nothing is reserved or written.
- * Hosted commits go through W5e's plain view, which shares the host's
- * final-decision queue with W6g's record authority, so an authority-routed
- * Electron write racing a hosted command is a pre-decision conflict. No
- * index or manifest commit hook is bound: publication is W5e's, once per
- * applied decision. Receipts name the authenticated principal
- * (`daemon:<principalId>:<source>`), never a lease or client instance, so a
- * retry after a lease fence or a restart replays. Each wire call of the
- * registered `core.workspace.*` commands (W7a) gets its own commands, which
- * address the call before any key is reserved (RR5).
- */
-
-/** Matches desktop-shared's `SHARED_CONTAINER_VIEWER_PROJECT_ID`. */
 export const W5_SHARED_CONTAINER_VIEWER_WORKSPACE_ID =
   'shared-container-viewer';
-/** Matches desktop main's `READ_ONLY_SCOPE_ERROR`. */
 export const W5_READ_ONLY_SCOPE_MESSAGE =
   'Shared-container recipient workspaces are read-only';
-/** Matches desktop main's DP-1 refusal (`workspace-guarded-host.ts`). */
 const REVISION_UNVERIFIED_MESSAGE =
   "This worktree's revision can't be verified, so nothing was changed.";
 const HOOKS_UNSERVED_MESSAGE = "Couldn't save these hooks here. Try again.";
@@ -195,7 +179,6 @@ const COWORK_DEFAULTS_UNSERVED_MESSAGE =
 const HOOK_CONTEXT_MISSING_MESSAGE =
   "Couldn't save these hooks because the change didn't say which account they run as. Try again.";
 
-/** The desktop peer captured it before the send (CAN-4413). */
 export function captureDaemonHookExecutionContext(
   request: WorkspaceHooksUpdateRequest,
 ): Promise<string | undefined> {
@@ -216,11 +199,6 @@ const W5_NAMESPACES = [
   'worktree_list',
 ] as const;
 
-/**
- * Refuses unless storage ownership admits the daemon for every W5 namespace,
- * before any receipt lookup, reservation or read: a keyed request's receipt
- * belongs to a W5 decision, as the record authority's do.
- */
 export function assertW5DaemonHostingAdmitted(): void {
   for (const namespace of W5_NAMESPACES)
     assertStorageWriteAllowed(namespace, 'daemon', STORAGE_OWNERSHIP);
@@ -248,7 +226,6 @@ function isActivitySectionId(value: string): value is string {
   return ACTIVITY_SECTION_IDS.includes(value);
 }
 
-/** The desktop index repository's activity-section read rule. */
 export function normalizeActivitySectionOrder(
   value: unknown,
 ): string[] | undefined {
@@ -267,66 +244,25 @@ function assertValidId(value: unknown, label: string): asserts value is string {
 
 export interface W5DaemonMetadataBindingOptions {
   readonly temporaryProjects?: TemporaryProjectReads;
-  /**
-   * The view hosted commits go through: W5e's plain `events.port()`, with no
-   * `publishedBy`, since no process ran post-commit work for them.
-   */
   readonly host: W5CommitLogHostPort;
-  /** Direct reads outside the commit log; defaults to Node reads. */
   readonly readFile?: (
     filePath: string,
     signal?: AbortSignal,
   ) => Promise<W5FileRead>;
   readonly warn?: (message: string, context: Record<string, unknown>) => void;
-  /** The worker-plane Git probe (`git-dir`); absent, no folder is a repository. */
   readonly isRepository?: (repoPath: string) => Promise<boolean>;
-  /**
-   * How the host spells paths, for the keyed path fingerprint. The host names
-   * it; this module reads no platform.
-   */
   readonly pathFlavor: W5HostPathFlavor;
-  /** Trusted owner-qualified lookup adapter; reservations retain the actual request. */
   readonly getReceiptStore?: (store: W5ReceiptStore) => W5ReceiptStore;
-  /**
-   * The desktop read's hook normalizer and its stored hook reader (CAN-4413).
-   * Without both the hooks update is refused, since its read and write would
-   * not match Electron's.
-   */
   readonly normalizeHookInputMap?: (
     hooks: HookInputMap | HookOverrides | undefined,
   ) => HookOverrides | undefined;
   readonly readStoredHooks?: W5ManifestHookReader;
-  /**
-   * The desktop read's plugin-selections normalizer (CAN-9912): normalizes
-   * persisted default plugin selections and the preset-derived
-   * `defaultPluginSelections` written by `core.workspace.cowork.update`.
-   */
   readonly normalizePluginSelections?: (
     value: unknown,
   ) => ChatTabPluginSelections;
-  /**
-   * The desktop's manifest read (CAN-9911): a recommended connector's add
-   * decides on the canonical owner and normalized defaults main's read sees.
-   * Without it the add is refused.
-   */
   readonly normalizeWorkspaceConfig?: W5PluginMcpAccountHost['normalizeConfig'];
-  /**
-   * The host's account MCP list (CAN-10590): a plugins or Cowork save whose
-   * caller names its account resolves legacy `account:` refs from it.
-   * Absent, they are decided as they are stored or sent.
-   */
   readonly accountMcpRefs?: W5AccountMcpRefs;
-  /**
-   * The conversion to single-repo's host reach (CAN-9912): the source
-   * repository's root through the daemon's Git reader, and its
-   * `canopy.json`. Without both the conversion is refused.
-   */
-  /** The sidebar group reconcile of `core.worktree.update` (CAN-9912). */
   readonly sidebarGroups?: W5WorktreeSidebarGroups;
-  /**
-   * The Work Entry stamp of `core.workspace.cowork.update` (CAN-10387).
-   * Without it the Cowork save stamps nothing, and its client keeps its own.
-   */
   readonly coworkWorkEntryBaseline?: W5CoworkWorkEntryBaseline;
   readonly typeConversion?: {
     readonly resolveReferenceRepoPath: (
@@ -336,7 +272,6 @@ export interface W5DaemonMetadataBindingOptions {
   };
 }
 
-/** The seven commands, bound to one authenticated principal's receipts. */
 export interface W5DaemonMetadataCommands {
   readonly metadata: WorkspaceMetadataCommands<string>;
   readonly settings: WorkspaceSettingsCommands;
@@ -347,34 +282,26 @@ export interface W5DaemonMetadataCommands {
   readonly setWorktreeHooksPaused: (
     request: WorktreeHooksSetPausedRequest,
   ) => Promise<WorktreeHookPauseResult<W5HookPauseRow>>;
-  /** `core.workspace.type.convert` to single-repo (CAN-9912). */
   readonly convertToSingleRepo: (
     request: WorkspaceSingleRepoConversionRequest,
   ) => Promise<WorkspaceSingleRepoConversionResult>;
-  /** Worktree update and move, and retention (CAN-9912). */
   readonly worktreeSettings: W5WorktreeSettingsCommands;
-  /** Cowork settings and preset-derived plugin defaults (CAN-9912). */
   readonly coworkSettings: W5CoworkSettingsCommands;
+  readonly selectRecommendedPlugins: ReturnType<
+    typeof createW5RecommendedPluginsCommand
+  >;
   readonly updatePluginDefaults: ReturnType<
     typeof createW5PluginDefaultsCommand
   >;
-  /** A recommended connector's guarded account add (CAN-9911). */
   readonly addPluginMcpAccount: ReturnType<
     typeof createW5PluginMcpAccountCommand
   >;
 }
 
 export interface W5DaemonMetadataBranchRenameHost {
-  /** Reads the workspace's worktree list for pre-reservation admission (RR5). */
   readWorktrees(
     workspaceId: string,
   ): Promise<WorktreeListRead<W5BranchRenameRow>>;
-  /**
-   * Runs a branch rename through the keyed single-decision runner with a
-   * list lock. Provides receipt replay (I1), expected-revision check (I2),
-   * and commit-locked list write (I3). Throws `recovery-required` when the
-   * worktree row is absent after the git rename (I4).
-   */
   runKeyedRename(
     operation: string,
     caller: string,
@@ -392,15 +319,10 @@ export interface W5DaemonMetadataBranchRenameHost {
   ): Promise<CoreWorktreeBranchRenameResult>;
 }
 
-/** A worktree list row as the hook pause command reads and writes it. */
 export type W5HookPauseRow = W5WorktreeListReadRow & {
   pausedHookKeys?: string[];
 };
 
-/*
- * `pausedHookKeys` is known so a cleared set stays cleared: a list write
- * merges back every field of the old row that is not known.
- */
 const HOOK_PAUSE_ROW_FIELDS: ReadonlySet<string> = new Set(['pausedHookKeys']);
 
 function hasFenceDetails(details: unknown): boolean {
@@ -413,9 +335,6 @@ function hasFenceDetails(details: unknown): boolean {
 }
 
 function isPreEffectBranchRenameError(error: unknown): boolean {
-  // Note: W5RevisionConflictError can also be thrown inside withCommit after
-  // gitRename(), at which point attempt.beforeEffects() has already flipped
-  // effectsStarted to true so runKeyed marks the reservation recovery-required.
   if (error instanceof W5RevisionConflictError) return true;
   if (error instanceof CoreLifecycleRefusedError) {
     return (
@@ -433,20 +352,11 @@ function isPreEffectBranchRenameError(error: unknown): boolean {
       code === 'worker.git.branch.headChanged'
     )
       return true;
-    // Worker Git write interruption before mutation (refreshed retry only;
-    // `cancelled` may race an already-started `git branch -m`, so keep the
-    // reservation recovery-required rather than releasing it).
     if (kind === 'unavailable' && retry.kind === 'after_refresh') return true;
   }
   return false;
 }
 
-/**
- * A worktree list row as the branch rename command reads and writes it.
- * `lastKnownPrStatus` and `status` are known so a rename clears them
- * (`lastKnownPrStatus: null`, `status` omitted — matching in-process
- * `applyWorktreeBranchChange`).
- */
 export type W5BranchRenameRow = W5WorktreeListReadRow & {
   lastKnownPrStatus?: unknown;
   status?: unknown;
@@ -471,52 +381,51 @@ function hookPauseListRead(read: WorktreeListRead<W5HookPauseRow>): {
   return { authority: read.authority };
 }
 
-/** One wire call's admission and result hooks (W7a). */
 export interface W5DaemonMetadataCall {
-  /**
-   * Addressing (RR5): runs only for a new key, after the receipt lookup and
-   * before the reservation, so its refusal consumes no key.
-   */
   readonly admitAddress: () => Promise<void>;
-  /** Checks a repository change's manifest read inside the write queue. */
   readonly admitManifestRead?: (
     workspaceId: string,
     view: W5WorkspaceManifestView,
   ) => void;
-  /** The workspace as an update's decision leaves it (version 2 outcomes). */
   readonly decidedWorkspace?: (workspaceId: string) => Promise<CanopyJsonValue>;
 }
 
 export interface W5DaemonMetadataBinding {
-  /** The daemon's W5 root (`<data>/workspaces`). */
   readonly root: string;
   readonly store: W5CommitLogFileStore;
-  /** The commands' bounded stale-file retry (A18′), with its counts. */
   readonly retry: W5DecisionOnlyRetry;
-  /** The workspace index, as the commands read it. */
   readonly index: StoredWorkspaceIndexRepository;
-  /** A workspace's stored `workspace.json`. */
   readManifest(
     workspaceId: string,
     signal?: AbortSignal,
   ): Promise<WorkspaceManifestRead>;
-  /** The commands for one wire call of `principalId`. */
   forCall(
     principalId: string,
     call: W5DaemonMetadataCall,
   ): W5DaemonMetadataCommands;
-  /** Updates the worktree list after a git branch rename (CAN-3820). */
   readonly branchRename: W5DaemonMetadataBranchRenameHost;
-  /** The settings commands' list, for the sidebar group writes (CAN-9912). */
   readonly worktreeList: Pick<
     WorktreeListRepository<W5WorktreeSettingsRow>,
     'read' | 'replace'
   >;
   readonly temporaryCreate?: TemporaryCreate;
-  /** A managed Cowork create over this binding, with its own queue (CAN-9912 L6). */
   coworkCreate(request: W5CoworkCreateRequest): Promise<W5CoworkCreated>;
-  /** One row's lifecycle decision, under the list's lock (CAN-10303). */
   readonly worktreeRows: W5WorktreeRowUpdate;
+  readonly pullRequestRows: W5WorktreeRowUpdate;
+  bindOrganizationSourceHooks(
+    request: W5OrganizationSourceHooksRequest,
+  ): Promise<W5BoundSourceHooks>;
+}
+
+export interface W5OrganizationSourceHooksRequest {
+  readonly workspaceId: string;
+  readonly repoId?: string;
+  readonly sourceHooks: HookOverrides | undefined;
+}
+
+export interface W5BoundSourceHooks {
+  readonly hooks: HookOverrides | undefined;
+  readonly owner: { readonly organizationId: string } | undefined;
 }
 
 export function createW5DaemonMetadataBinding(
@@ -544,7 +453,6 @@ export function createW5DaemonMetadataBinding(
     filePath: paths.workspaceIndex,
     storage: storage.workspaceIndex,
     normalizeActivitySectionOrder,
-    // No hooks: W5e publishes each applied decision once.
     onCommitted: (): void => undefined,
     onRefused: (): void => undefined,
   });
@@ -556,7 +464,6 @@ export function createW5DaemonMetadataBinding(
     knownRepoFields: new Set(WORKSPACE_MANIFEST_REPOSITORY_KEYS),
   });
   const manifest = createW5DaemonManifestEditor(manifestRepository);
-  // Only the settings commands read hooks; every other command keeps them as stored.
   const settingsManifest = createW5DaemonManifestEditor(
     manifestRepository,
     options.readStoredHooks,
@@ -571,7 +478,6 @@ export function createW5DaemonMetadataBinding(
     index: storage.workspaceIndex,
     manifest: storage.workspaceManifest,
   };
-  // Labelled by operation, which each command names as its wire operation.
   const retry = createW5DecisionOnlyRetry();
 
   function commandHost<Source extends string>(
@@ -593,7 +499,6 @@ export function createW5DaemonMetadataBinding(
         ),
       admitStorage: storage.admit,
       caller: (source) => w5DaemonReceiptCaller(principalId, source),
-      // A typed wire refusal the call's hooks throw comes before the decision.
       isHostRefusal: (error) =>
         error instanceof IdentifierValidationError ||
         error instanceof CanopyOperationError,
@@ -609,10 +514,6 @@ export function createW5DaemonMetadataBinding(
     };
   }
 
-  /**
-   * Repository folders of the workspace's worktree checkouts, under either
-   * checkout root, so an allocated id never collides with a leftover folder.
-   */
   async function checkoutRepoIds(workspaceId: string): Promise<string[]> {
     const taken: string[] = [];
     for (const rootName of WORKTREE_CHECKOUT_ROOT_DIRS) {
@@ -632,9 +533,7 @@ export function createW5DaemonMetadataBinding(
             if (entry.isDirectory() || entry.isSymbolicLink())
               taken.push(entry.name);
         }
-      } catch {
-        // The checkout root may not exist yet.
-      }
+      } catch {}
     }
     return taken;
   }
@@ -646,18 +545,81 @@ export function createW5DaemonMetadataBinding(
     knownRowFields: HOOK_PAUSE_ROW_FIELDS,
     readRow: (row) => row,
   });
-  const worktreeRows = createW5WorktreeRowUpdate({
-    store,
-    admit: (run) => storage.admit([storage.worktreeList], run),
-    list: createWorktreeListRepository<W5WorktreeLifecycleRow>({
+  const rowUpdate = (
+    knownRowFields: ReadonlySet<string>,
+  ): W5WorktreeRowUpdate =>
+    createW5WorktreeRowUpdate({
       store,
-      filePath: paths.worktreeList,
-      storage: storage.worktreeList,
-      knownRowFields: W5_WORKTREE_LIFECYCLE_ROW_FIELDS,
-      readRow: (row) => row,
-    }),
-    lockPath: paths.worktreeList,
-  });
+      admit: (run) => storage.admit([storage.worktreeList], run),
+      list: createWorktreeListRepository<W5WorktreeLifecycleRow>({
+        store,
+        filePath: paths.worktreeList,
+        storage: storage.worktreeList,
+        knownRowFields,
+        readRow: (row) => row,
+      }),
+      lockPath: paths.worktreeList,
+    });
+  const worktreeRows = rowUpdate(W5_WORKTREE_LIFECYCLE_ROW_FIELDS);
+  const pullRequestRows = rowUpdate(PULL_REQUEST_ROW_FIELDS);
+
+  function bindOrganizationSourceHooks(
+    request: W5OrganizationSourceHooksRequest,
+  ): Promise<W5BoundSourceHooks> {
+    const { workspaceId, repoId, sourceHooks } = request;
+    if (!options.readStoredHooks)
+      return Promise.reject(
+        new Error('Binding project hooks needs a reader of the saved hooks.'),
+      );
+    return storage.admit([storage.workspaceManifest], () =>
+      retry.run('w5.workspace.bindSourceHooks', () =>
+        store.withCommit(
+          {
+            operation: 'w5.workspace.bindSourceHooks',
+            locks: [
+              { kind: 'manifest', path: paths.workspaceManifest(workspaceId) },
+            ],
+          },
+          async () => {
+            const outcome = await settingsManifest.edit<W5BoundSourceHooks>(
+              workspaceId,
+              (view) => {
+                const at = view.repos.findIndex(({ id }) => id === repoId);
+                const hooks =
+                  repoId === undefined ? view.hooks : view.repos[at]?.hooks;
+                const organizationId = view.owner?.organizationId;
+                if (
+                  organizationId === undefined ||
+                  (repoId !== undefined && at < 0)
+                )
+                  return { result: { hooks, owner: undefined } };
+                const bound = addOrganizationSourceHookBindings(
+                  sourceHooks,
+                  hooks,
+                  organizationId,
+                );
+                const result = { hooks: bound, owner: { organizationId } };
+                if (bound === hooks) return { result };
+                if (repoId === undefined)
+                  return { result, change: { hooks: bound } };
+                return {
+                  result,
+                  change: {
+                    repos: view.repos.map((repo, index) =>
+                      index === at ? { ...repo, hooks: bound } : repo,
+                    ),
+                  },
+                };
+              },
+            );
+            if (outcome.status === 'unreadable')
+              throw new WorkspaceConfigUnreadableError();
+            return outcome.result;
+          },
+        ),
+      ),
+    );
+  }
   const branchRenameList = createWorktreeListRepository<W5BranchRenameRow>({
     store,
     filePath: paths.worktreeList,
@@ -706,8 +668,6 @@ export function createW5DaemonMetadataBinding(
           async (commitOptions, attempt) => {
             await checkExpectedRevision(resource, expectedRevision);
             await gitRename();
-            // Git has renamed the branch; any failure after this point must
-            // leave the reservation recovery-required, never release it.
             attempt.beforeEffects();
             try {
               return await store.withCommit(
@@ -746,9 +706,6 @@ export function createW5DaemonMetadataBinding(
                     target.lastKnownPrStatus === null &&
                     target.status === undefined;
                   if (!unchanged) {
-                    // Clear stale PR status to null and drop transient status
-                    // (status is in knownRowFields so undefined omits it on disk),
-                    // matching in-process applyWorktreeBranchChange.
                     const updated = previous.worktrees.map((row) =>
                       row.uuid === worktreeId
                         ? {
@@ -775,10 +732,6 @@ export function createW5DaemonMetadataBinding(
                 },
               );
             } catch (error) {
-              // Git already renamed the branch: any commit conflict, unreadable
-              // file, or non-recovery refusal inside withCommit is
-              // recovery-required, distinct from a clean preflight refusal
-              // before Git.
               if (
                 error instanceof W5RevisionConflictError ||
                 error instanceof W5FileWriteRefusedError ||
@@ -812,7 +765,6 @@ export function createW5DaemonMetadataBinding(
     async edit(workspaceId, update): Promise<void> {
       const previous = await settingsList.read(workspaceId);
       if (previous.authority !== 'ok') {
-        // Nothing to write: a refusal or an empty list decides from here.
         await update(
           [],
           previous.authority === 'unreadable'
@@ -824,7 +776,6 @@ export function createW5DaemonMetadataBinding(
         );
         return;
       }
-      // (`raw` stays absent above: an absent list fingerprints as null.)
       const rows = previous.worktrees;
       const next = await update(rows, {
         authority: previous.complete ? 'ok' : 'partial',
@@ -835,13 +786,6 @@ export function createW5DaemonMetadataBinding(
     },
   };
 
-  /**
-   * DP-1 for a worktree update (CAN-9912), as the desktop's wire host admits
-   * it: the row's revision eligibility from one capture of its list. A
-   * revision the read would withhold is refused; `no-revision` (a verified
-   * list whose row has none committed) proceeds, and the counter check then
-   * takes only 0. Returns the captured list's fingerprint.
-   */
   async function admitRowRevision(
     workspaceId: string,
     worktreeId: string,
@@ -879,7 +823,6 @@ export function createW5DaemonMetadataBinding(
 
   const coworkLocks = createW5CompositionLocks(paths);
 
-  /** Past every indexed, pending, occupied and non-project-scope id. */
   async function allocateCoworkId(name: string): Promise<string> {
     const reservations = await store.readReservations();
     const read = await index.read();
@@ -901,11 +844,6 @@ export function createW5DaemonMetadataBinding(
     return id;
   }
 
-  /**
-   * The index entry and manifest in one commit. The managed home is main's
-   * storage; the desktop route scaffolds it after the commit (S2), as main's
-   * lazy scaffolds already do.
-   */
   async function publishCowork(
     id: string,
     request: W5CoworkCreateRequest,
@@ -916,7 +854,6 @@ export function createW5DaemonMetadataBinding(
     const token = request.creationToken;
     let decided = false;
     const beforeDecision = (): void => {
-      // Just before the send: a call cancelled by now sends nothing.
       if (request.signal.aborted)
         refuse('cancelled', 'The create was cancelled.', 'cancelled');
       request.dispatched();
@@ -950,8 +887,6 @@ export function createW5DaemonMetadataBinding(
           await manifestRepository.serialize(id, async () => {
             const previous = await manifestRepository.read(id);
             if (previous.authority !== 'absent') inUse();
-            // The creation token goes top level: a Cowork settings save
-            // rewrites `cowork`, and every writer keeps an unknown field.
             const config: W5WorkspaceManifestConfig & Record<string, unknown> =
               {
                 ...{ version: 1, type: 'cowork', repos: [] },
@@ -974,8 +909,6 @@ export function createW5DaemonMetadataBinding(
     }
   }
 
-  /** Main's `recordNewCoworkWorkspace` (CAN-9912 L6 S1): the keyed
-   * reservation claims the id, so a rival create is refused before effects. */
   async function createCowork(
     request: W5CoworkCreateRequest,
   ): Promise<W5CoworkCreated> {
@@ -1009,8 +942,6 @@ export function createW5DaemonMetadataBinding(
             caller: request.caller,
             operation: 'core.workspace.create',
             idempotencyKey: request.idempotencyKey,
-            // The token is part of the request: another under the same key
-            // is a different request. Absent, the parameters are S1's.
             parameters: {
               name,
               workspaceKind: 'cowork',
@@ -1035,6 +966,22 @@ export function createW5DaemonMetadataBinding(
       .catch(claimLost);
   }
 
+  const pluginDefaults = {
+    manifest: manifestRepository,
+    storage: commandStorage,
+    ...(options.accountMcpRefs && {
+      accountMcpRefs: options.accountMcpRefs,
+    }),
+    normalizeSelections: (value: unknown): unknown => {
+      if (!options.normalizePluginSelections)
+        throw new CanopyOperationError({
+          kind: 'capability_unavailable',
+          message: 'Default plugin saves are unavailable on this host.',
+          retry: { kind: 'never' },
+        });
+      return options.normalizePluginSelections(value);
+    },
+  };
   return {
     root,
     store,
@@ -1062,24 +1009,17 @@ export function createW5DaemonMetadataBinding(
       }),
     }),
     worktreeRows,
+    pullRequestRows,
+    bindOrganizationSourceHooks,
     forCall(principalId, call) {
       return {
         updatePluginDefaults: createW5PluginDefaultsCommand({
           ...commandHost(principalId, call),
-          manifest: manifestRepository,
-          storage: commandStorage,
-          ...(options.accountMcpRefs && {
-            accountMcpRefs: options.accountMcpRefs,
-          }),
-          normalizeSelections: (value) => {
-            if (!options.normalizePluginSelections)
-              throw new CanopyOperationError({
-                kind: 'capability_unavailable',
-                message: 'Default plugin saves are unavailable on this host.',
-                retry: { kind: 'never' },
-              });
-            return options.normalizePluginSelections(value);
-          },
+          ...pluginDefaults,
+        }),
+        selectRecommendedPlugins: createW5RecommendedPluginsCommand({
+          ...commandHost(principalId, call),
+          ...pluginDefaults,
         }),
         addPluginMcpAccount: createW5PluginMcpAccountCommand({
           ...commandHost(principalId, call),
@@ -1150,12 +1090,9 @@ export function createW5DaemonMetadataBinding(
           ...(call.admitManifestRead && {
             admitManifestRead: call.admitManifestRead,
           }),
-          // No script-actions notify (W7a adapter debt), so no operation id.
           afterAdd: (_workspaceId, repository) => Promise.resolve(repository),
           addOutcome: w5RepositoryAddOutcome,
           removeOutcome: w5RepositoryRemoveOutcome,
-          // A path add hashes the path's fingerprint, never the path, as D8
-          // asks of hosts. The hosted wire add is `addReferenced`, path-free.
           keyedParameters: (parameters) =>
             'repository' in parameters
               ? {
@@ -1279,7 +1216,6 @@ const inUse = (): never =>
     'The local workspace id is already in use',
     'conflict',
   );
-/** After the keyed runner's replay check: another creation claimed the id. */
 const claimLost = (error: unknown): never => {
   if (
     error instanceof W5CommitRefusedError &&
@@ -1288,7 +1224,6 @@ const claimLost = (error: unknown): never => {
     inUse();
   throw error;
 };
-/** A commit W5 refused, or never sent: no record was written. */
 const definitelyUnsent = (error: unknown): boolean =>
   error instanceof W5CommitRefusedError ||
   error instanceof W5RevisionConflictError ||
@@ -1299,8 +1234,6 @@ function createFailed(
   decided: boolean,
   attempt: W5KeyedAttempt,
 ): never {
-  // Nothing is written before the decision, so the key is freed. Past it
-  // the outcome is unknown: the same key replays it or answers recovery.
   if (!decided || definitelyUnsent(error))
     throw error instanceof Error ? attempt.confirmEffectsAbsent(error) : error;
   return refuse(
@@ -1327,15 +1260,12 @@ const occupied = (path: string): Promise<boolean> =>
 export type W5CoworkCreated = Readonly<{
   workspaceId: string;
   name: string;
-  /** The request's creation token, as the manifest keeps it (CAN-9912). */
   creationToken?: string;
 }>;
 export type W5CoworkCreateRequest = Readonly<
   Record<'name' | 'idempotencyKey' | 'caller', string> & {
-    /** The caller's immutable creation identity, kept in the manifest. */
     creationToken?: string;
     signal: AbortSignal;
-    /** The dispatcher's `markDispatched`: an abort past it is outcome-unknown. */
     dispatched: () => void;
   }
 >;
@@ -1358,7 +1288,6 @@ function decodeCreated(value: unknown): W5CoworkCreated {
   };
 }
 
-/** The workspace id a live creation reservation claims, if any. */
 function claimedId(diagnostics: unknown): string | undefined {
   const parsed = workspaceCreationDiagnosticsSchema.safeParse(diagnostics);
   return parsed.success ? parsed.data.workspaceId : undefined;

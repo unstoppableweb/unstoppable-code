@@ -38,19 +38,12 @@ function pickNoticePreferences(
   };
 }
 
-/**
- * The notice's preferences: read on mount, replaced by every save broadcast,
- * and re-read when main changes preferences outside a save. `null` until the
- * first good read; a failed read keeps it `null`, so nothing is seeded over
- * preferences that could not be read.
- */
 function useNoticePreferences(): readonly [
   OrgSharingNoticePreferences | null,
   (next: OrgSharingNoticePreferences) => void,
 ] {
   const [preferences, setPreferences] =
     useState<OrgSharingNoticePreferences | null>(null);
-  // Last issued wins: a save broadcast or a newer read supersedes a slow one.
   const sequenceRef = useRef(0);
 
   const apply = useCallback((next: OrgSharingNoticePreferences): void => {
@@ -70,7 +63,6 @@ function useNoticePreferences(): readonly [
           setPreferences(pickNoticePreferences(loaded));
         })
         .catch((error: unknown) => {
-          // Keep the last good read; the next broadcast retries.
           reportClientAppError(error, { source: ERROR_SOURCE });
         });
     };
@@ -92,19 +84,10 @@ function useNoticePreferences(): readonly [
 }
 
 interface EnforcementRefresh {
-  /** True once the on-demand refresh has settled, or when none is needed. */
   readonly settled: boolean;
-  /** The account to decide from: the refreshed one while it is the newest. */
   readonly account: CanopyCloudAccountPublicState | null;
 }
 
-/**
- * Re-probe enforcement once, the first time a signed-in member is seen.
- * Enforcement-only changes don't broadcast `preferencesChanged`, and the
- * startup re-probe in main does not notify the renderer, so the account this
- * window last read can predate the policy. The refreshed account applies
- * until the account hook reads a newer one.
- */
 function useEnforcementRefresh(
   account: CanopyCloudAccountPublicState | null,
 ): EnforcementRefresh {
@@ -114,7 +97,6 @@ function useEnforcementRefresh(
     readonly basis: CanopyCloudAccountPublicState | null;
     readonly account: CanopyCloudAccountPublicState | null;
   } | null>(null);
-  // Read at resolution, so the result never replaces a newer hook read.
   const accountRef = useRef(account);
   useEffect(() => {
     accountRef.current = account;
@@ -123,8 +105,6 @@ function useEnforcementRefresh(
   useEffect(() => {
     if (!signedIn || startedRef.current) return;
     startedRef.current = true;
-    // No cancellation: the refresh runs once per mount, and a result that
-    // lands after unmount is dropped by React.
     void window.api
       .refreshCanopyCloudEnforcedSettings()
       .then((next) => {
@@ -134,7 +114,6 @@ function useEnforcementRefresh(
         });
       })
       .catch((error: unknown) => {
-        // Decide from the account this window already read.
         reportClientAppError(error, { source: ERROR_SOURCE });
         setResult({ basis: accountRef.current, account: null });
       });
@@ -151,12 +130,6 @@ function useEnforcementRefresh(
   };
 }
 
-/**
- * The one-time notice that an organization the member belongs to requires
- * some activity sharing beyond the member's own choice. Mounted once in the
- * shell after the startup gates. Hidden, with no account refresh, where the
- * host does not share data.
- */
 export function OrgSharingRequirementNoticeHost(): JSX.Element | null {
   const available = useTelemetrySharingAvailable();
   if (!available) return null;
@@ -180,7 +153,6 @@ function OrgSharingRequirementNoticeController(): JSX.Element | null {
   const [active, setActive] = useState<OrgSharingRequirement | null>(null);
   const seedingRef = useRef(false);
 
-  // Seed an existing user's current requirements once, silently.
   const seed = decision.kind === 'seed' ? decision.seen : null;
   useEffect(() => {
     if (seed === null || seedingRef.current) return;
@@ -191,13 +163,10 @@ function OrgSharingRequirementNoticeController(): JSX.Element | null {
         applyPreferences(pickNoticePreferences(saved));
       })
       .catch((error: unknown) => {
-        // Not retried this session; the next launch seeds again.
         reportClientAppError(error, { source: ERROR_SOURCE });
       });
   }, [seed, applyPreferences]);
 
-  // Open the next notice only while no opt-in sheet is waiting. Raising the
-  // store flag in the same pass holds any opt-in request that arrives later.
   const candidate = decision.kind === 'show' ? decision.requirement : null;
   useEffect(() => {
     if (active !== null || candidate === null || optInPending) return;
@@ -207,7 +176,6 @@ function OrgSharingRequirementNoticeController(): JSX.Element | null {
     setActive(candidate);
   }, [active, candidate, optInPending]);
 
-  // Release the hold if the host unmounts while the notice is open.
   useEffect(
     () => (): void => {
       useNavigationStore.getState().setOrgSharingNoticeOpen(false);
@@ -219,8 +187,6 @@ function OrgSharingRequirementNoticeController(): JSX.Element | null {
     if (active === null) return;
     const entry = { [active.organizationId]: active.signature };
     setActive(null);
-    // Optimistic, so the same notice does not reopen before the save lands.
-    // A failed save shows it once more next launch.
     if (preferences !== null) {
       applyPreferences({
         ...preferences,

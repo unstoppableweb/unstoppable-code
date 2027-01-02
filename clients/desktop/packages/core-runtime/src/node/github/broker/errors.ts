@@ -2,6 +2,8 @@ import { classifyError } from '@canopy/protocol/app-errors/classification';
 import { validRetryAt } from '@canopy/protocol/app-errors/classification';
 import type { GitHubHeaders } from './rate-limit';
 
+export const GITHUB_PAT_NEEDS_APP_REFUSAL = 'needs_app_once';
+
 export type GitHubBrokerErrorCode =
   | 'not_authenticated'
   | 'permission_denied'
@@ -19,11 +21,8 @@ export class GitHubBrokerError extends Error {
   readonly code: GitHubBrokerErrorCode;
   readonly retriable: boolean;
   readonly status?: number;
-  // `declare`: only some programs' libs (via type-fest) give Error a `cause`.
   declare readonly cause?: unknown;
-  /** For `rate_limited`: when the broker will send this request again (epoch ms). */
   readonly retryAt?: number;
-  /** For `rate_limited`: the quota bucket that is paused or reserved. */
   readonly resource?: string;
 
   constructor(
@@ -70,10 +69,6 @@ export class GitHubBrokerTimeoutError extends GitHubBrokerError {
   }
 }
 
-/**
- * The reason an attempt's signal is aborted once the attempt has settled, so
- * a call it left running can no longer be authorized or sent.
- */
 export class GitHubBrokerAttemptSettledError extends GitHubBrokerError {
   constructor() {
     super('cancelled', 'The GitHub request attempt has already settled.');
@@ -81,11 +76,6 @@ export class GitHubBrokerAttemptSettledError extends GitHubBrokerError {
   }
 }
 
-/**
- * A pinned credential lease used past its lifetime. It is refused as
- * `not_authenticated` and never retried on the same lease: the holder mints
- * a fresh lease.
- */
 export class GitHubBrokerLeaseExpiredError extends GitHubBrokerError {
   readonly reason = 'lease_expired';
 
@@ -163,10 +153,6 @@ export function githubErrorStatus(error: unknown): number | undefined {
   return typeof responseStatus === 'number' ? responseStatus : undefined;
 }
 
-/**
- * `octokit.graphql` rejects a document whose body carries GraphQL `errors`
- * with those errors and the HTTP headers on the error itself.
- */
 export function isGitHubGraphQlRateLimitError(error: unknown): boolean {
   if (!error || typeof error !== 'object' || !('errors' in error)) {
     return false;
@@ -215,11 +201,6 @@ export function githubErrorMessage(error: unknown): string {
   return 'GitHub API request failed.';
 }
 
-/**
- * GraphQL rate limits arrive as HTTP 200. Carry them as a 429 with GitHub's
- * headers and the `RATE_LIMITED` marker so the broker pauses only the
- * `graphql` bucket.
- */
 export class GitHubGraphQlRateLimitError extends Error {
   readonly status = 429;
   readonly errors = [{ type: 'RATE_LIMITED' }];

@@ -1,11 +1,6 @@
 import { useState } from 'react';
 import { isPairedComputerTask } from '@/lib/panels/paired-computer-support';
 
-/**
- * The Activity section order a host shows and where a reorder lands. A task
- * on another computer keeps its order in this window only (CAN-7777): this
- * computer's projects have no row for it, and nothing about it is saved here.
- */
 export function useActivitySectionOrder(
   projectId: string | null,
   savedOrder: readonly string[],

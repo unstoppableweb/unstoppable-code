@@ -2,6 +2,8 @@ import {
   LIVE_SHARE_ERROR_CODES,
   LIVE_SHARE_MAX_VIEWERS,
   LiveShareCreateParamsSchema,
+  type LiveShareAudience,
+  type LiveShareAudienceInput,
   type LiveShareCreateParams,
   type LiveShareViewer,
 } from '@canopy/protocol/canopy-core';
@@ -24,6 +26,7 @@ import type { LiveShareHelloPerson } from '@canopy/protocol/remote-control';
 import { liveSharePersonKey } from '@canopy/protocol/live-share';
 import {
   endLiveShareHostSharesInDaemon,
+  endMissingLiveShareHostSharesInDaemon,
   getLiveShareHostShareInDaemon,
   listLiveShareHostEndedSharesInDaemon,
   listLiveShareHostSharesInDaemon,
@@ -35,56 +38,27 @@ import {
 } from '../canopy-runtime/daemon-live-share-route';
 import { readLiveShareOwnerHereInDaemon } from '../canopy-runtime/daemon-live-share-comment-route';
 import type { LiveShareHosting } from './hosting';
-import type { LiveShareWebCore } from './web-core-calls';
-
-/*
- * The owner's Share dialog (CAN-10120, D20, D24). Two lists move together:
- * the web's grants and invites (`core.liveShare.*`, the record viewers'
- * tokens are minted from) and this computer's own list in core-daemon
- * (`core.liveShareHost.*`, what it admits by, D3). Adding writes the web
- * first, then the host; removing ends access on the host first, then on the
- * web, so a removed person loses access at once (P7). Each dialog read
- * reconciles the host list to the web's.
- *
- * Share create never names an organization: the server derives it from the
- * entry's workspace (D28, CAN-10169; see liveShareCreateParams).
- *
- * Archiving or deleting an entry ends its share (CAN-10455), the same way
- * round: the host list and the grants' sessions first, then the web. The
- * host records the web delete it owes as it ends the share, and it is retried
- * at startup, after each hosting refresh and on a backoff until the web
- * takes it or reports the share gone. Unarchiving brings nothing back.
- */
+import { errorField, type LiveShareWebCore } from './web-core-calls';
 
 export interface LiveShareOwnerServiceOptions {
   readonly web: LiveShareWebCore;
-  /** The subset of hosting the owner's dialog drives. */
   readonly hosting: Pick<
     LiveShareHosting,
     'refresh' | 'endGrant' | 'viewingNow'
   > &
     Partial<Pick<LiveShareHosting, 'followingNow'>>;
-  /** This computer's grant list; core-daemon's by default. */
   readonly hostList?: LiveShareHostList;
-  /** The signed-in account's id; null or undefined while signed out. */
   readonly ownerAccountId: () => string | null | undefined;
   readonly flagEnabled: () => boolean;
-  /** This computer's relay device ID, the share's host. */
   readonly hostDeviceId: () => Promise<string>;
   readonly log?: (message: string, details?: unknown) => void;
-  /** The clock for the forced-read interval; `Date.now` by default. */
   readonly now?: () => number;
-  /**
-   * Who is in which of the entry's chats now (CAN-10563); core-daemon's
-   * `core.liveShareComment.owner.here` by default.
-   */
   readonly here?: (
     projectId: string,
     entryId: string,
   ) => Promise<LiveShareOwnerHere>;
 }
 
-/** This computer's own grant list (`core.liveShareHost.*`). */
 export interface LiveShareHostList {
   get(
     projectId: string,
@@ -100,13 +74,15 @@ export interface LiveShareHostList {
     ownerAccountId: string;
   }): Promise<unknown>;
   removeShare(shareId: string): Promise<unknown>;
-  /** Ends an entry's (or a project's) shares; each is then owed a web delete. */
   endShare(
     params: LiveShareHostShareEndParams,
   ): Promise<readonly LiveShareHostShare[]>;
+  endMissing?(): Promise<{
+    readonly ended: readonly LiveShareHostShare[];
+    readonly recheckAfterMs?: number;
+  }>;
   endedShares(): Promise<readonly LiveShareHostEndedShare[]>;
   settleEndedShare(shareId: string): Promise<unknown>;
-  /** `label` names the viewer's messages: the email the owner entered. */
   putViewer(shareId: string, viewerId: string, label: string): Promise<unknown>;
   removeViewer(shareId: string, viewerId: string): Promise<unknown>;
 }
@@ -117,6 +93,7 @@ const DAEMON_HOST_LIST: LiveShareHostList = {
   putShare: putLiveShareHostShareInDaemon,
   removeShare: removeLiveShareHostShareInDaemon,
   endShare: endLiveShareHostSharesInDaemon,
+  endMissing: endMissingLiveShareHostSharesInDaemon,
   endedShares: listLiveShareHostEndedSharesInDaemon,
   settleEndedShare: settleLiveShareHostEndedShareInDaemon,
   putViewer: putLiveShareHostViewerInDaemon,
@@ -129,42 +106,19 @@ function entryKey(
   return `${entry.projectId}\0${entry.entryId}`;
 }
 
-/** How long a viewer's hello waits for the owner's people read. */
 const HELLO_PEOPLE_WAIT_MS = 3_000;
-/**
- * Reads of the web forced by someone here who has no name yet, per entry:
- * the first at once, then at least this far apart, doubling while the same
- * people stay unnamed (a web that predates identity, an open that hasn't
- * landed) up to the most. Someone new unnamed, or everyone named, starts it
- * over. Every viewer's hello refresh can ask.
- */
 const FORCED_READ_FIRST_INTERVAL_MS = 15_000;
 const FORCED_READ_MAX_INTERVAL_MS = 5 * 60_000;
 
-/** The first retry of a web delete that failed, doubling to the most. */
 const ENDED_RETRY_FIRST_MS = 60_000;
 const ENDED_RETRY_MAX_MS = 30 * 60_000;
-/** Web deletes per pass inside the owner's queue; the rest follow. */
 const ENDED_DELETES_PER_PASS = 16;
+const SWEEP_MIN_INTERVAL_MS = 10_000;
+const SWEEP_CONFIRM_MARGIN_MS = 1_000;
+const AUDIENCE_SYNC_MIN_INTERVAL_MS = 3_000;
 
-function errorField(
-  error: unknown,
-  field: 'code' | 'kind',
-): string | undefined {
-  if (typeof error !== 'object' || error === null) return undefined;
-  const payload: unknown = 'payload' in error ? error.payload : error;
-  if (typeof payload !== 'object' || payload === null || !(field in payload))
-    return undefined;
-  const value: unknown = Reflect.get(payload, field);
-  return typeof value === 'string' ? value : undefined;
-}
+const AUDIENCE_SERVED_TTL_MS = 10 * 60_000;
 
-/**
- * Share create's params, never an organization (D28): the entry's workspace,
- * its local workspace id, from which the server derives the share's
- * organization (CAN-10169). Null when the id isn't one the contract takes:
- * then nothing is shared.
- */
 export function liveShareCreateParams(
   entry: LiveShareEntryRef,
   hostDeviceId: string,
@@ -193,44 +147,40 @@ function refusal(error: unknown): LiveShareAddRefusal {
 }
 
 export class LiveShareOwnerService {
-  /** One owner operation at a time, so a dialog read never races an add. */
   private queue: Promise<unknown> = Promise.resolve();
 
   private readonly host: LiveShareHostList;
-  /** Each entry's last full read, for the header's presence. */
   private readonly lastRead = new Map<
     string,
     { owner: string | null | undefined; state: LiveShareOwnerState }
   >();
-  /**
-   * When presence last forced a read of the web, the wait after it, and the
-   * people here it was for, per entry.
-   */
   private readonly forcedRead = new Map<
     string,
     { at: number; intervalMs: number; waiting: ReadonlySet<string> }
   >();
 
-  /** Ends the host list refused (core-daemon unreachable), tried again. */
   private readonly unended = new Map<string, LiveShareHostShareEndParams>();
   private retryQueued: Promise<void> | null = null;
-  /** Ends waiting on their hosting refresh, whose hook then retries nothing. */
   private ending = 0;
   private retryTimer: ReturnType<typeof setTimeout> | null = null;
   private retryDelayMs = ENDED_RETRY_FIRST_MS;
+  private lastSweepAt: number | null = null;
+  private sweepTimer: ReturnType<typeof setTimeout> | null = null;
+  private sweepFailureLogged = false;
+  private readonly organizationIds = new Map<string, string | null>();
+  private audienceServedAt: {
+    readonly served: boolean;
+    readonly at: number;
+  } | null = null;
+  private lastAudienceSyncAt: number | null = null;
+  private audienceSyncTimer: ReturnType<typeof setTimeout> | null = null;
+  private audienceSyncRunning = false;
+  private audienceSyncPending = false;
 
   constructor(private readonly options: LiveShareOwnerServiceOptions) {
     this.host = options.hostList ?? DAEMON_HOST_LIST;
   }
 
-  /**
-   * Whether presence may force a read of the web for this entry now; records
-   * it when so. `waiting` is who the read is for: the people here without a
-   * name (none for a first read). Someone new among them reads at once and
-   * starts the backoff over, so one person who stays unnamed (an earlier
-   * desktop that never opens) never keeps a newcomer waiting; otherwise
-   * reads are FORCED_READ_FIRST_INTERVAL_MS apart, doubling to the most.
-   */
   private takeForcedRead(key: string, waiting: readonly string[]): boolean {
     const now = this.now();
     const forced = this.forcedRead.get(key);
@@ -261,22 +211,12 @@ export class LiveShareOwnerService {
     return this.serial(() => this.stateNow(entry));
   }
 
-  /**
-   * The last read with fresh presence; a full read only when none exists,
-   * or when someone here now has no name yet (CAN-10562), at most as often
-   * as the forced-read backoff allows.
-   */
   viewing(entry: LiveShareEntryRef): Promise<LiveShareOwnerResult> {
     return this.viewingNow(entry).then((result) =>
       this.withChats(entry, result),
     );
   }
 
-  /**
-   * Each person here with the chats they have open (CAN-10563), which turn
-   * the owner's composer to room mode in those chats. When that can't be
-   * read, nobody has a chat, so the composer stays as it was.
-   */
   private async withChats(
     entry: LiveShareEntryRef,
     result: LiveShareOwnerResult,
@@ -313,8 +253,6 @@ export class LiveShareOwnerService {
         ? []
         : this.options.hosting.viewingNow(last.state.shareId),
     );
-    // Someone here without a name: they just opened the share, or their
-    // open hadn't reached the web at the last read (CAN-10562).
     const key = entryKey(entry);
     const unnamed = last.state.people
       .filter(
@@ -343,14 +281,6 @@ export class LiveShareOwnerService {
     });
   }
 
-  /**
-   * The share's accepted people for a viewer's hello (CAN-10562): each one
-   * who has opened it, by the email the owner entered for their grant, with
-   * their registered name and avatar. The last read's, or a fresh read when
-   * there is none or someone here now has no name yet (a person who just
-   * joined). Waits at most HELLO_PEOPLE_WAIT_MS for that read, then
-   * answers with what it has; never throws.
-   */
   async people(scope: LiveShareHostScope): Promise<LiveShareHelloPerson[]> {
     const entry: LiveShareEntryRef = {
       kind: scope.kind,
@@ -387,8 +317,6 @@ export class LiveShareOwnerService {
       last && last.owner === this.options.ownerAccountId()
         ? fromState(last.state)
         : Promise.resolve([]);
-    // No read yet: a read that failed just now isn't tried again for every
-    // viewer's hello; the forced-read backoff applies to it too.
     if (!last && !this.takeForcedRead(key, [])) return [];
     let timer: ReturnType<typeof setTimeout> | undefined;
     const waited = new Promise<null>((resolve) => {
@@ -408,13 +336,6 @@ export class LiveShareOwnerService {
     }
   }
 
-  /**
-   * The owner's rows show these titles now (CAN-10561): each of this
-   * account's shares among them whose title differs takes the new one on
-   * this computer's list, which viewers' hellos read, and on the web, which
-   * their "Shared with you" lists read. Entries that aren't shared cost one
-   * read of the host list and no web call.
-   */
   titles(
     entries: readonly LiveShareEntryRef[],
   ): Promise<LiveShareOwnerTitlesResult> {
@@ -435,23 +356,77 @@ export class LiveShareOwnerService {
     return this.serial(() => this.removeNow(entry, viewerId));
   }
 
-  /**
-   * The entry was archived or deleted, or with no `entryId` its project was
-   * deleted: its share ends (CAN-10455). Never throws and never blocks on
-   * the web past this computer's own end of access; an entry that isn't
-   * shared costs no web call.
-   */
+  audience(
+    entry: LiveShareEntryRef,
+    audience: LiveShareAudienceInput,
+    organizationId?: string,
+  ): Promise<LiveShareOwnerResult> {
+    return this.serial(() => this.audienceNow(entry, audience, organizationId));
+  }
+
+  syncAudiences(): Promise<void> {
+    if (this.audienceSyncTimer) return Promise.resolve();
+    if (this.audienceSyncRunning) {
+      this.audienceSyncPending = true;
+      return Promise.resolve();
+    }
+    const now = this.now();
+    const wait =
+      this.lastAudienceSyncAt === null
+        ? 0
+        : this.lastAudienceSyncAt + AUDIENCE_SYNC_MIN_INTERVAL_MS - now;
+    if (wait > 0) {
+      this.audienceSyncTimer = setTimeout(() => {
+        this.audienceSyncTimer = null;
+        void this.syncAudiences();
+      }, wait);
+      this.audienceSyncTimer.unref?.();
+      return Promise.resolve();
+    }
+    this.lastAudienceSyncAt = now;
+    this.audienceSyncRunning = true;
+    return this.serial(() => this.syncAudiencesNow())
+      .catch((error: unknown) => {
+        this.options.log?.('Live share audience sync failed', {
+          errorName: error instanceof Error ? error.name : typeof error,
+        });
+      })
+      .finally(() => {
+        this.lastAudienceSyncAt = this.now();
+        this.audienceSyncRunning = false;
+        if (this.audienceSyncPending) {
+          this.audienceSyncPending = false;
+          void this.syncAudiences();
+        }
+      });
+  }
+
+  private async syncAudiencesNow(): Promise<void> {
+    const owner = this.options.ownerAccountId();
+    if (!owner || !this.options.flagEnabled()) return;
+    const shares = await this.host.list();
+    for (const share of shares) {
+      if (share.ownerAccountId !== owner) continue;
+      try {
+        await this.read({
+          kind: share.kind,
+          projectId: share.projectId,
+          entryId: share.entryId,
+          title: share.title,
+        });
+      } catch (error) {
+        this.options.log?.('Live share audience sync failed for a share', {
+          errorName: error instanceof Error ? error.name : typeof error,
+        });
+      }
+    }
+  }
+
   endEntry(params: LiveShareHostShareEndParams): Promise<void> {
     return this.serial(() => this.endNow(params)).catch(this.logFailure);
   }
 
-  /**
-   * Retries the web deletes ended shares still owe, as their owner: at
-   * startup and after each hosting refresh. A share the web no longer has
-   * counts as deleted. Never rejects.
-   */
   retryEndedShares(): Promise<void> {
-    // An end in progress deletes on the web itself once its refresh is done.
     if (this.ending > 0) return Promise.resolve();
     this.retryQueued ??= this.serial(async () => {
       this.retryQueued = null;
@@ -460,13 +435,43 @@ export class LiveShareOwnerService {
     return this.retryQueued;
   }
 
-  /**
-   * The retry after a hosting refresh: none while a backoff is pending, so
-   * the owner's own add and remove refreshes don't skip it.
-   */
   retryEndedSharesAfterRefresh(): Promise<void> {
     if (this.retryTimer) return Promise.resolve();
     return this.retryEndedShares();
+  }
+
+  sweepSoon(): Promise<void> {
+    const now = this.now();
+    if (
+      this.lastSweepAt !== null &&
+      now - this.lastSweepAt < SWEEP_MIN_INTERVAL_MS
+    )
+      return Promise.resolve();
+    this.lastSweepAt = now;
+    return this.sweepNow();
+  }
+
+  private sweepNow(): Promise<void> {
+    return this.serial(async () => {
+      const ended = new Set(
+        (await this.endMissingOnHost()).map((share) => share.shareId),
+      );
+      if (ended.size > 0)
+        await this.deleteEndedNow((owed) => ended.has(owed.shareId));
+    }).catch((error: unknown) => {
+      this.options.log?.('Live share sweep failed', {
+        errorName: error instanceof Error ? error.name : typeof error,
+      });
+    });
+  }
+
+  private scheduleConfirmingSweep(afterMs: number): void {
+    if (this.sweepTimer) return;
+    this.sweepTimer = setTimeout(() => {
+      this.sweepTimer = null;
+      void this.sweepNow();
+    }, afterMs + SWEEP_CONFIRM_MARGIN_MS);
+    this.sweepTimer.unref?.();
   }
 
   private readonly logFailure = (error: unknown): void => {
@@ -479,12 +484,10 @@ export class LiveShareOwnerService {
     const ended = new Set(
       (await this.endOnHost(params)).map((share) => share.shareId),
     );
-    // Only the shares just ended; others owed are left to their retries.
     if (ended.size > 0)
       await this.deleteEndedNow((owed) => ended.has(owed.shareId));
   }
 
-  /** Ends access here; the shares ended, each now owed a web delete. */
   private async endOnHost(
     params: LiveShareHostShareEndParams,
   ): Promise<readonly LiveShareHostShare[]> {
@@ -494,8 +497,6 @@ export class LiveShareOwnerService {
       ended = await this.host.endShare(params);
       this.unended.delete(key);
     } catch (error) {
-      // Viewers are already refused while the entry is gone; the end is
-      // tried again with the next retry.
       this.unended.set(key, params);
       this.options.log?.('Live share end failed', {
         errorName: error instanceof Error ? error.name : typeof error,
@@ -503,6 +504,36 @@ export class LiveShareOwnerService {
       this.scheduleRetry();
       return [];
     }
+    return this.endedOnHost(ended);
+  }
+
+  private async endMissingOnHost(): Promise<readonly LiveShareHostShare[]> {
+    let swept:
+      | {
+          readonly ended: readonly LiveShareHostShare[];
+          readonly recheckAfterMs?: number;
+        }
+      | undefined;
+    try {
+      swept = await this.host.endMissing?.();
+    } catch (error) {
+      if (!this.sweepFailureLogged)
+        this.options.log?.('Live share sweep failed', {
+          errorName: error instanceof Error ? error.name : typeof error,
+        });
+      this.sweepFailureLogged = true;
+      return [];
+    }
+    if (swept === undefined) return [];
+    this.sweepFailureLogged = false;
+    if (swept.recheckAfterMs !== undefined)
+      this.scheduleConfirmingSweep(swept.recheckAfterMs);
+    return this.endedOnHost(swept.ended);
+  }
+
+  private async endedOnHost(
+    ended: readonly LiveShareHostShare[],
+  ): Promise<readonly LiveShareHostShare[]> {
     if (ended.length === 0) return ended;
     for (const share of ended) {
       this.lastRead.delete(entryKey(share));
@@ -519,19 +550,14 @@ export class LiveShareOwnerService {
     return ended;
   }
 
-  /**
-   * The web deletes owed as the signed-in account, at most
-   * ENDED_DELETES_PER_PASS of them, so the owner's dialog never waits long
-   * behind them; the rest follow on the backoff. With `only`, just those
-   * (shares just ended, or a new share's entry), leaving the rest to their
-   * retries.
-   */
   private async deleteEndedNow(
     only?: (owed: LiveShareHostEndedShare) => boolean,
   ): Promise<void> {
-    if (only === undefined)
+    if (only === undefined) {
       for (const params of [...this.unended.values()])
         await this.endOnHost(params);
+      await this.endMissingOnHost();
+    }
     const owner = this.options.ownerAccountId();
     if (!owner) return;
     let owed: readonly LiveShareHostEndedShare[];
@@ -548,8 +574,6 @@ export class LiveShareOwnerService {
     let more = false;
     for (const ended of owed) {
       if (only !== undefined && !only(ended)) continue;
-      // Only the account that shared it can delete it on the web; another
-      // account's wait until it signs in here again.
       if (ended.ownerAccountId !== undefined && ended.ownerAccountId !== owner)
         continue;
       if (attempts === ENDED_DELETES_PER_PASS) {
@@ -572,7 +596,6 @@ export class LiveShareOwnerService {
         failed = true;
       });
     }
-    // More left over isn't a failure: it follows at the first delay.
     if (!failed) this.retryDelayMs = ENDED_RETRY_FIRST_MS;
     if (failed || more || this.unended.size > 0) this.scheduleRetry();
   }
@@ -587,11 +610,6 @@ export class LiveShareOwnerService {
     this.retryDelayMs = Math.min(this.retryDelayMs * 2, ENDED_RETRY_MAX_MS);
   }
 
-  /**
-   * The signed-in account, when the entry's share on this computer (if any)
-   * is its own. Another account's share is left alone: this account can't
-   * see or change it, and nothing here removes it.
-   */
   private async owner(entry: LiveShareEntryRef): Promise<string | null> {
     const owner = this.options.ownerAccountId();
     if (!owner) return null;
@@ -624,17 +642,11 @@ export class LiveShareOwnerService {
       if (!share || share.title === entry.title || share.kind !== entry.kind)
         continue;
       try {
-        // The web first: the host list keeps the old title until the web has
-        // the new one, so a failed web call is tried again with the next
-        // titles the owner's window sends.
         const params = liveShareCreateParams(
           entry,
           await this.options.hostDeviceId(),
         );
         if (params === null) continue;
-        // The web keeps one share per entry, and share create updates its
-        // title. One it no longer has would come back as a new, empty share:
-        // delete that and leave this computer's list alone.
         const web = await this.options.web.createShare(params);
         if (web.shareId !== share.shareId) {
           await this.options.web.deleteShare(web.shareId);
@@ -654,7 +666,6 @@ export class LiveShareOwnerService {
         this.logFailure(error);
       }
     }
-    // A failure leaves the batch owed: the owner's window sends it again.
     return failed ? { ok: false, reason: 'failed' } : { ok: true, updated };
   }
 
@@ -673,42 +684,50 @@ export class LiveShareOwnerService {
     }
   }
 
-  private async addNow(
-    entry: LiveShareEntryRef,
-    emails: readonly string[],
-  ): Promise<LiveShareOwnerResult> {
-    if (!this.options.flagEnabled())
-      return { ok: false, reason: 'unavailable' };
+  private async audienceServed(): Promise<boolean> {
+    const known = this.audienceServedAt;
+    if (known !== null && this.now() - known.at < AUDIENCE_SERVED_TTL_MS)
+      return known.served;
     const { web } = this.options;
-    let shareId: string;
-    // The web share this call returned when this computer has no record of
-    // it (new, or one only the web still lists): removed again if recording
-    // it fails. This computer's list decides access, so a web-only share
-    // grants nothing and is never left behind.
+    if (web.audienceAvailable === undefined) return false;
+    try {
+      const served = await web.audienceAvailable();
+      this.audienceServedAt = { served, at: this.now() };
+      return served;
+    } catch {
+      return false;
+    }
+  }
+
+  private async ensureShare(
+    entry: LiveShareEntryRef,
+  ): Promise<
+    | { readonly ok: true; readonly shareId: string }
+    | { readonly ok: false; readonly result: LiveShareOwnerResult }
+  > {
+    const { web } = this.options;
     let unrecorded: string | null = null;
     try {
       const ownerAccountId = await this.owner(entry);
-      if (ownerAccountId === null) return { ok: false, reason: 'unavailable' };
+      if (ownerAccountId === null)
+        return { ok: false, result: { ok: false, reason: 'unavailable' } };
       const params = liveShareCreateParams(
         entry,
         await this.options.hostDeviceId(),
       );
       if (params === null) {
         this.options.log?.('Live share waits for server-verified workspaces');
-        return { ok: false, reason: 'unavailable' };
+        return { ok: false, result: { ok: false, reason: 'unavailable' } };
       }
-      // A delete this entry's ended share still owes goes first: the web
-      // keeps one share per entry, so create would otherwise return it.
       await this.deleteEndedNow(
         (owed) =>
           owed.projectId === entry.projectId && owed.entryId === entry.entryId,
       );
       const previous = await this.host.get(entry.projectId, entry.entryId);
       const share = await web.createShare(params);
-      shareId = share.shareId;
+      const shareId = share.shareId;
+      this.organizationIds.set(shareId, share.organizationId);
       if (previous.share?.shareId !== shareId) unrecorded = shareId;
-      // A new share for the entry replaces the old one on this computer,
-      // whose people lose access with it: end their sessions too.
       await this.host.putShare({
         shareId,
         kind: entry.kind,
@@ -718,14 +737,13 @@ export class LiveShareOwnerService {
         ownerAccountId,
       });
       unrecorded = null;
-      // Still owed a delete (the web was unreachable): it is live again,
-      // and each read removes its earlier people from the web.
       const owed = await this.host.endedShares().catch(() => []);
       if (owed.some((ended) => ended.shareId === shareId))
         await this.host.settleEndedShare(shareId).catch(() => undefined);
       if (previous.share !== null && previous.share.shareId !== shareId)
         for (const grantId of previous.share.viewerIds)
           this.options.hosting.endGrant(grantId);
+      return { ok: true, shareId };
     } catch (error) {
       if (unrecorded !== null)
         await web.deleteShare(unrecorded).catch(() => undefined);
@@ -735,11 +753,29 @@ export class LiveShareOwnerService {
         code,
       });
       if (code === LIVE_SHARE_ERROR_CODES.workspaceUnverified)
-        return { ok: false, reason: 'workspaceUnverified' };
+        return {
+          ok: false,
+          result: { ok: false, reason: 'workspaceUnverified' },
+        };
       if (code === LIVE_SHARE_ERROR_CODES.organizationChanged)
-        return { ok: false, reason: 'organizationChanged' };
-      return { ok: false, reason: 'failed' };
+        return {
+          ok: false,
+          result: { ok: false, reason: 'organizationChanged' },
+        };
+      return { ok: false, result: { ok: false, reason: 'failed' } };
     }
+  }
+
+  private async addNow(
+    entry: LiveShareEntryRef,
+    emails: readonly string[],
+  ): Promise<LiveShareOwnerResult> {
+    if (!this.options.flagEnabled())
+      return { ok: false, reason: 'unavailable' };
+    const { web } = this.options;
+    const shared = await this.ensureShare(entry);
+    if (!shared.ok) return shared.result;
+    const { shareId } = shared;
     const refused: { email: string; reason: LiveShareAddRefusal }[] = [];
     for (const email of emails) {
       let viewer: LiveShareViewer;
@@ -752,7 +788,6 @@ export class LiveShareOwnerService {
       try {
         await this.host.putViewer(shareId, viewer.viewerId, viewer.email);
       } catch {
-        // Not on this computer's list means no access: undo the web grant.
         await web.removeViewer(shareId, viewer.viewerId).catch(() => false);
         refused.push({ email, reason: 'failed' });
       }
@@ -760,6 +795,70 @@ export class LiveShareOwnerService {
     await this.options.hosting.refresh();
     try {
       return { ok: true, state: await this.read(entry), refused };
+    } catch {
+      return { ok: false, reason: 'failed' };
+    }
+  }
+
+  private async audienceNow(
+    entry: LiveShareEntryRef,
+    audience: LiveShareAudienceInput,
+    pickedInOrganizationId: string | undefined,
+  ): Promise<LiveShareOwnerResult> {
+    const widening = audience.scope !== 'invited';
+    if (widening && !this.options.flagEnabled())
+      return { ok: false, reason: 'unavailable' };
+    let shareId: string;
+    if (widening) {
+      const shared = await this.ensureShare(entry);
+      if (!shared.ok) return shared.result;
+      shareId = shared.shareId;
+      const organizationId = this.organizationIds.get(shareId);
+      if (organizationId === null)
+        return { ok: false, reason: 'audienceUnavailable' };
+      if (
+        pickedInOrganizationId === undefined ||
+        organizationId === undefined ||
+        organizationId.toLowerCase() !== pickedInOrganizationId.toLowerCase()
+      )
+        return { ok: false, reason: 'organizationChanged' };
+    } else {
+      try {
+        if ((await this.owner(entry)) === null)
+          return { ok: false, reason: 'unavailable' };
+        const { share } = await this.host.get(entry.projectId, entry.entryId);
+        if (share === null) return { ok: true, state: await this.read(entry) };
+        shareId = share.shareId;
+      } catch (error) {
+        this.options.log?.('Live share audience failed', {
+          errorName: error instanceof Error ? error.name : typeof error,
+        });
+        return { ok: false, reason: 'failed' };
+      }
+    }
+    try {
+      const set =
+        (await this.options.web.setAudience?.(shareId, audience)) ?? null;
+      if (set === null) return { ok: false, reason: 'audienceUnavailable' };
+    } catch (error) {
+      const code = errorField(error, 'code');
+      this.options.log?.('Live share audience failed', {
+        errorName: error instanceof Error ? error.name : typeof error,
+        code,
+      });
+      switch (code) {
+        case LIVE_SHARE_ERROR_CODES.audienceUnavailable:
+          return { ok: false, reason: 'audienceUnavailable' };
+        case LIVE_SHARE_ERROR_CODES.workspaceUnverified:
+          return { ok: false, reason: 'workspaceUnverified' };
+        case LIVE_SHARE_ERROR_CODES.organizationChanged:
+          return { ok: false, reason: 'organizationChanged' };
+        default:
+          return { ok: false, reason: 'failed' };
+      }
+    }
+    try {
+      return { ok: true, state: await this.read(entry) };
     } catch {
       return { ok: false, reason: 'failed' };
     }
@@ -774,13 +873,9 @@ export class LiveShareOwnerService {
         return { ok: false, reason: 'unavailable' };
       const { share } = await this.host.get(entry.projectId, entry.entryId);
       if (share === null) return { ok: true, state: await this.read(entry) };
-      // Host first: access ends now, whatever the web call does. Only a
-      // person on this share's list has sessions to end.
       const removed = await this.host.removeViewer(share.shareId, viewerId);
       if (removed === true) this.options.hosting.endGrant(viewerId);
       await this.options.hosting.refresh();
-      // A failed web removal is retried by the next read; access is already
-      // gone, because this computer's list decides it.
       await this.options.web
         .removeViewer(share.shareId, viewerId)
         .catch(() => false);
@@ -793,11 +888,6 @@ export class LiveShareOwnerService {
     }
   }
 
-  /**
-   * The dialog's view. This computer's list decides access, so the web is
-   * reconciled to it: a person the host no longer lists is removed from the
-   * web too (a failed earlier removal or undo), never added back here.
-   */
   private async read(entry: LiveShareEntryRef): Promise<LiveShareOwnerState> {
     const canShare = this.options.flagEnabled();
     const empty: LiveShareOwnerState = {
@@ -810,32 +900,51 @@ export class LiveShareOwnerService {
       entry.projectId,
       entry.entryId,
     );
-    if (share === null) return empty;
-    let viewers: readonly LiveShareViewer[];
+    if (share === null)
+      return (await this.audienceServed())
+        ? { ...empty, audience: { scope: 'invited' } }
+        : empty;
+    let listedOnWeb: Awaited<ReturnType<LiveShareWebCore['listViewers']>>;
     try {
-      viewers = (await this.options.web.listViewers(share.shareId)).viewers;
+      listedOnWeb = await this.options.web.listViewers(share.shareId);
     } catch (error) {
       if (errorField(error, 'kind') !== 'not_found') throw error;
-      // The share ended on the web: it ends here too.
       await this.host.removeShare(share.shareId);
       for (const grantId of share.viewerIds)
         this.options.hosting.endGrant(grantId);
       await this.options.hosting.refresh();
       return empty;
     }
+    const viewers: readonly LiveShareViewer[] = listedOnWeb.viewers;
     const onWeb = new Set(viewers.map((viewer) => viewer.viewerId));
+    const onHost = new Set(share.viewerIds);
     let changed = false;
     for (const grantId of share.viewerIds) {
       if (onWeb.has(grantId)) continue;
       await this.host.removeViewer(share.shareId, grantId);
       this.options.hosting.endGrant(grantId);
+      onHost.delete(grantId);
       changed = true;
     }
-    const listed = viewers.filter((viewer) =>
-      share.viewerIds.includes(viewer.viewerId),
-    );
     for (const viewer of viewers) {
-      if (share.viewerIds.includes(viewer.viewerId)) continue;
+      if (onHost.has(viewer.viewerId)) continue;
+      if (viewer.access === 'organization' || viewer.access === 'team') {
+        if (viewer.access !== listedOnWeb.audience?.scope) continue;
+        try {
+          await this.host.putViewer(
+            share.shareId,
+            viewer.viewerId,
+            viewer.email,
+          );
+          onHost.add(viewer.viewerId);
+          changed = true;
+        } catch (error) {
+          this.options.log?.('Live share audience person not admitted', {
+            errorName: error instanceof Error ? error.name : typeof error,
+          });
+        }
+        continue;
+      }
       this.options.log?.(
         'Live share person not on this computer; removing them on the web',
       );
@@ -843,6 +952,7 @@ export class LiveShareOwnerService {
         .removeViewer(share.shareId, viewer.viewerId)
         .catch(() => false);
     }
+    const listed = viewers.filter((viewer) => onHost.has(viewer.viewerId));
     if (changed) await this.options.hosting.refresh();
     const admitted = new Set(admittedViewerIds);
     const viewing = new Set(this.options.hosting.viewingNow(share.shareId));
@@ -852,8 +962,6 @@ export class LiveShareOwnerService {
     const people: LiveShareOwnerPerson[] = listed.map((viewer) => ({
       viewerId: viewer.viewerId,
       email: viewer.email,
-      // Who they are, once they've opened the share (CAN-10562); a web on
-      // an earlier version sends nobody's.
       ...(viewer.profile?.name !== undefined && { name: viewer.profile.name }),
       ...(viewer.profile?.image !== undefined && {
         image: viewer.profile.image,
@@ -861,16 +969,30 @@ export class LiveShareOwnerService {
       ...(viewer.profile !== undefined && {
         external: viewer.profile.external,
       }),
+      ...(viewer.access !== undefined && { access: viewer.access }),
       addedAt: viewer.addedAt,
       invited: !admitted.has(viewer.viewerId),
       viewing: viewing.has(viewer.viewerId),
       following: following.has(viewer.viewerId),
     }));
+    const audience: LiveShareAudience | undefined = listedOnWeb.audience;
+    this.audienceServedAt = {
+      served: audience !== undefined,
+      at: this.now(),
+    };
+    const organizationId =
+      listedOnWeb.organizationId !== undefined
+        ? listedOnWeb.organizationId
+        : audience?.scope === 'organization'
+          ? audience.organization.id
+          : this.organizationIds.get(share.shareId);
     const state: LiveShareOwnerState = {
       canShare,
       shareId: share.shareId,
       people,
       maxViewers: LIVE_SHARE_MAX_VIEWERS,
+      ...(audience !== undefined && { audience }),
+      ...(organizationId !== undefined && { organizationId }),
     };
     this.lastRead.set(entryKey(entry), {
       owner: this.options.ownerAccountId(),

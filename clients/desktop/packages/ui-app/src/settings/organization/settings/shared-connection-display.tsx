@@ -11,10 +11,6 @@ import { REPLAY_MASK_CLASS } from '@canopy/ui-shared/lib/replay-privacy';
 
 type SharedConnectionStatus = OrganizationConnection['status'];
 
-/**
- * A shared connection's sign-in state, in the same words on the Connectors
- * page and in project setup. A connected one shows nothing.
- */
 const STATUS: Partial<
   Record<SharedConnectionStatus, { label: string; tone: BadgeTone }>
 > = {
@@ -29,18 +25,8 @@ export function sharedConnectionStatus(
   return STATUS[status];
 }
 
-/**
- * How many names a sentence spells out before it counts the rest. An
- * organization can hold hundreds of projects, and a sentence naming them
- * all fills a row or a dialog with a wall of names nobody reads.
- */
 const NAME_LIST_LIMIT = 3;
 
-/**
- * Names joined for a sentence ("A, B and C"), masked in session replay.
- * Past three it names the first three and counts the rest ("A, B, C and
- * 12 other projects"); `noun` is what the rest are.
- */
 export function MaskedNameList({
   names,
   noun = 'project',
@@ -48,14 +34,11 @@ export function MaskedNameList({
   names: readonly { readonly id: string; readonly name: string }[];
   noun?: 'project' | 'connection';
 }): JSX.Element {
-  // Counting one leftover name saves nothing over naming it.
   const shown =
     names.length > NAME_LIST_LIMIT + 1
       ? names.slice(0, NAME_LIST_LIMIT)
       : names;
   const rest = names.length - shown.length;
-  // A connection's project lists arrive cut at the server's cap with no
-  // total, so a full one may hold more than it counts.
   const atLeast =
     names.length >= ORGANIZATION_CONNECTION_PROJECTS_MAX ? 'at least ' : '';
   return (
@@ -75,11 +58,6 @@ export function MaskedNameList({
   );
 }
 
-/**
- * Reads again each time the person comes back from a sign-in in the
- * browser. A desktop window beside the browser is never hidden, so its
- * return is a window focus, not a visibility change.
- */
 export function useReadAgainOnReturn(
   active: boolean,
   readAgain: (() => void) | undefined,
@@ -98,17 +76,12 @@ export function useReadAgainOnReturn(
   }, [active, readAgain]);
 }
 
-/**
- * A sign-in waiting in the browser, offered again: on web it opens after the
- * start request, outside the click, so the browser may have blocked it.
- */
 export function SignInPendingRow({
   connectionName,
   onOpen,
   testId,
   openTestId,
 }: {
-  /** The connection being signed in to, when the row isn't already about it. */
   connectionName?: string;
   onOpen: () => void;
   testId: string;

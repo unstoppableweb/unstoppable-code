@@ -1,4 +1,3 @@
-// Plan-mode transforms and transient tracked-plan dispatch coordination.
 import { STANDALONE_CHAT_PROJECT_ID } from '@canopy/desktop-shared/types';
 import type { ChatState } from './state';
 import { restartClaudeTerminalForSettingsChange } from './claudeTerminalPrompt';
@@ -8,13 +7,14 @@ import type {
   PersistedChatBlock,
   PlanExitRequestEvent,
   TrackedPlanData,
+  UpdateTrackedPlanRequest,
 } from '@canopy/desktop-shared/types';
 import type { TrackedPlanImplementationInput } from '@canopy/protocol/remote-control/shell';
 import { extractCandidatePaths } from '@canopy/desktop-shared/plan-detection-paths';
 import { isPlanProposal } from '@canopy/desktop-shared/plan-review';
 import { isPairedComputerId } from '@canopy/protocol/authority-qualified-id';
 import { useActivityStore } from '../activityStore';
-import { useGitHubStore } from '../githubStore';
+import { chatFailurePlace, raiseActionFailure } from '../actionFailureStore';
 import { reconcileTrackedPlans } from '@/lib/plans/reconcile-tracked-plans';
 import type {
   ChatMessage,
@@ -24,6 +24,9 @@ import type {
 } from './types';
 import { chatBackendFor, reportUnlessUnavailable } from './backend';
 import { updateTrackedPlan } from '@/client/desktop-plan-client';
+import { isRemoteWindow } from '@/client/relay-call';
+import { extractIpcErrorMessage } from '@/lib/errors';
+import { resolveIpcOperationFailure } from '@/lib/ipc-operation-failure';
 
 type PlanDispatchTarget = Pick<
   TrackedPlanData,
@@ -49,7 +52,6 @@ export function subscribePlanDispatch(listener: () => void): () => void {
   };
 }
 
-/** Claim both choices for the reviewed revision until admission finishes. */
 export function beginPlanDispatch(
   plan: PlanDispatchTarget,
 ): (() => void) | undefined {
@@ -78,12 +80,6 @@ export function getPendingPlanExitSource(
   return 'claude';
 }
 
-/**
- * A new implementation attempt's identity, snapshotted before dispatch. The
- * same user message id names the sent message and its durable link, so
- * main can register both in one admission and settle the link with that
- * exact turn's end.
- */
 export function createTrackedPlanImplementation(
   planId: string,
   revisionNumber: number,
@@ -104,11 +100,6 @@ export function hasPendingTrackedPlanReview(
   );
 }
 
-/**
- * A new turn retires this tab's waiting plan request: the same eligibility
- * main applies when it accepts the turn (CAN-5431). Proposal exits keep their
- * own lifecycle.
- */
 export function retiresSupersededPlanExit(
   tab: Pick<ChatTab, 'pendingPlanExit' | 'trackedPlanSource'>,
 ): boolean {
@@ -255,12 +246,6 @@ export function consumePendingSystemInstructionsFromTab(
   return next;
 }
 
-/**
- * Collect all blocks from the most recent assistant turn. Finds the last
- * `role === 'user'` message and returns the blocks of every message after it.
- * Returns an empty array when there are no messages or no messages after the
- * last user message.
- */
 export function collectLastTurnBlocks(
   messages: ChatMessage[],
 ): PersistedChatBlock[] {
@@ -284,12 +269,6 @@ export function collectLastTurnBlocks(
   return blocks;
 }
 
-/**
- * Fire-and-forget plan-detection scan after a completed assistant turn.
- * Extracts candidate paths from the last turn's blocks and notifies the
- * activity store. Best-effort: errors are swallowed so a scan failure
- * never interrupts turn handling.
- */
 export function triggerPlanDetectionScan(
   tab: ChatTab,
   projectId: string,
@@ -304,9 +283,7 @@ export function triggerPlanDetectionScan(
   void useActivityStore
     .getState()
     .scanDetectedPlans(projectId, worktreeId, tab.id, candidatePaths)
-    .catch(() => {
-      // best-effort — a scan failure must not interrupt turn handling
-    });
+    .catch(() => {});
 }
 
 export function findPendingPlanExitRequestIdForChat(
@@ -338,69 +315,96 @@ export interface PlanExitTarget {
   tab: ChatTab;
 }
 
-/**
- * Outcome of synchronizing a chat's review decision into its tracked plan.
- * `reconcile-failed` still means the update committed: the returned record is
- * in the activity store and only the follow-up list refresh failed.
- */
 export type TrackedPlanReviewSyncResult =
   | 'skipped'
   | 'updated'
   | 'update-failed'
   | 'reconcile-failed';
 
+export const PLAN_APPROVAL_REFUSALS: readonly string[] = [
+  'Approve this plan on the computer running the chat.',
+  "An approved plan can't be typed into a terminal chat yet. The plan wasn't approved.",
+  "Update the app's background service to approve plans in terminal chats",
+  "This plan was sent with settings its terminal can't take.",
+  'This chat is read-only.',
+  'This chat is not available.',
+  'This chat could not be read just now, so its plan was not approved. Try again.',
+  "The background service didn't answer, so the plan wasn't sent. Try again.",
+  "The plan couldn't be sent to the terminal. Try again.",
+];
+
 function notifyTrackedPlanReviewSyncFailed(
   target: Pick<PlanExitTarget, 'projectId' | 'worktreeId' | 'targetChatId'>,
   reviewStatus: 'approved' | 'dismissed',
-  retry: () => void,
+  refresh: () => Promise<unknown>,
 ): void {
-  useGitHubStore
-    .getState()
-    .addToast(
-      reviewStatus === 'approved'
-        ? "Couldn't save the plan's approval. Select to refresh status."
-        : "Couldn't save the plan's dismissal. Select to refresh status.",
-      'error',
-      retry,
-      {
-        projectId: target.projectId,
-        worktreeId: target.worktreeId,
-        chatId: target.targetChatId,
-      },
-    );
+  raiseActionFailure(
+    chatFailurePlace({
+      projectId: target.projectId,
+      worktreeId: target.worktreeId,
+      chatId: target.targetChatId,
+    }),
+    {
+      source: 'chat-plan-review-save',
+      message:
+        reviewStatus === 'approved'
+          ? "Couldn't save the plan's approval. Refresh to see where it stands."
+          : "Couldn't save the plan's dismissal. Refresh to see where it stands.",
+      retry: refresh,
+      retryLabel: 'Refresh',
+    },
+  );
 }
 
-/**
- * Persist a chat's review decision on its tracked plan, then reconcile the
- * worktree's plan list. The returned record is applied before the list read
- * starts, and list requests already in flight cannot restore the earlier
- * status. Never rejects; failures resolve as a result and surface a notice.
- */
 export async function updateTrackedPlanReview(
   target: Pick<PlanExitTarget, 'projectId' | 'worktreeId' | 'targetChatId'> & {
-    tab: Pick<PlanExitTarget['tab'], 'trackedPlanId'>;
+    tab: Pick<
+      PlanExitTarget['tab'],
+      'trackedPlanId' | 'latestRevisionNumber' | 'trackedPlanReviewStatus'
+    >;
   },
   reviewStatus: 'approved' | 'dismissed',
-): Promise<TrackedPlanReviewSyncResult> {
+  intent?: 'implement',
+  composerOwner?: number,
+): Promise<TrackedPlanReviewSyncResult | { readonly refused: string }> {
   const planId = target.tab.trackedPlanId;
   if (!planId) {
     return 'skipped';
   }
 
+  const approvedRevision =
+    reviewStatus === 'approved' ? target.tab.latestRevisionNumber : undefined;
+  if (reviewStatus === 'approved' && approvedRevision === undefined)
+    return 'skipped';
+  const namesRevision =
+    approvedRevision !== undefined &&
+    !(intent === 'implement' && isRemoteWindow());
   const now = new Date().toISOString();
   let plan: TrackedPlanData | null = null;
   try {
-    plan = await updateTrackedPlan({
+    const request: UpdateTrackedPlanRequest = {
+      ...(composerOwner !== undefined && { composerOwner }),
       projectId: target.projectId,
       worktreeId: target.worktreeId,
+      ...(namesRevision && { expectedRevision: approvedRevision }),
       planId,
       chatId: target.targetChatId,
       initiationSource: 'user',
       reviewStatus,
       approvedAt: reviewStatus === 'approved' ? now : null,
       dismissedAt: reviewStatus === 'dismissed' ? now : null,
-    });
-  } catch {
+    };
+    plan = intent
+      ? await updateTrackedPlan(request, intent)
+      : await updateTrackedPlan(request);
+  } catch (error) {
+    const reason = extractIpcErrorMessage(error);
+    if (
+      intent === 'implement' &&
+      (PLAN_APPROVAL_REFUSALS.includes(reason) ||
+        resolveIpcOperationFailure(error)?.effects === 'none')
+    )
+      return { refused: reason };
     plan = null;
   }
   if (
@@ -408,17 +412,22 @@ export async function updateTrackedPlanReview(
     plan.id !== planId ||
     plan.projectId !== target.projectId ||
     plan.worktreeId !== target.worktreeId ||
-    plan.reviewStatus !== reviewStatus
+    plan.reviewStatus !== reviewStatus ||
+    (approvedRevision !== undefined &&
+      plan.latestRevisionNumber !== approvedRevision)
   ) {
-    notifyTrackedPlanReviewSyncFailed(target, reviewStatus, () => {
-      // A newer revision may exist by the time this notice is selected.
-      // Recovery reads current authority instead of replaying an old decision.
-      void reconcileTrackedPlans({
+    await reconcileTrackedPlans({
+      projectId: target.projectId,
+      worktreeId: target.worktreeId,
+      chatId: target.targetChatId,
+    });
+    notifyTrackedPlanReviewSyncFailed(target, reviewStatus, () =>
+      reconcileTrackedPlans({
         projectId: target.projectId,
         worktreeId: target.worktreeId,
         chatId: target.targetChatId,
-      });
-    });
+      }),
+    );
     return 'update-failed';
   }
 
@@ -432,11 +441,6 @@ export async function updateTrackedPlanReview(
   return reconciled ? 'updated' : 'reconcile-failed';
 }
 
-/**
- * The chat a plan exit approval resolves to. With `expected`, only that chat:
- * a paired chat's card names its own, so a request ID it carries never
- * resolves to this computer's request of the same ID (CAN-8569).
- */
 export function getPlanExitTarget(
   requestId: string,
   state: ChatState,
@@ -511,8 +515,6 @@ export function notifyPlanModeDisabled(
       enabled: false,
     })
     .catch(reportUnlessUnavailable);
-  // A live managed terminal only honors the new permission mode after a
-  // relaunch with fresh CLI args.
   void restartClaudeTerminalForSettingsChange(
     { projectId, worktreeId },
     chatId,

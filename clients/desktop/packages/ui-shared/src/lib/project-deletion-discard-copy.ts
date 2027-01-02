@@ -7,12 +7,18 @@ import {
   type WorktreeDiscardPathRow,
 } from './worktree-discard-copy';
 
-/**
- * CAN-5337: every sentence of the project deletion discard confirmation,
- * shared by desktop and the web Portal. Each worktree's paths reuse the
- * worktree discard's labels. Branches go unmentioned: deleting a project the
- * app created removes its repository, as the deletion's own copy says.
- */
+export const PROJECT_DELETION_ARCHIVES =
+  'Everything archived or recently deleted in this project is permanently deleted too, with its chats and files.';
+
+export function projectDeletionWarning(type: string | undefined): string {
+  if (type === 'cowork')
+    return `This deletes the project, with its tasks and chats. If the desktop app keeps the project's folder, it's deleted too, with the files in it. ${PROJECT_DELETION_ARCHIVES} This can't be undone.`;
+  const repositories =
+    type === 'multi-repo'
+      ? "Other repositories stay on disk, including one the desktop app made for the project, unless they're in the project's data folder or a temporary copy."
+      : "If the desktop app keeps the repository in its own folder, it's deleted too, with any commits you haven't pushed.";
+  return `This deletes the project and all its worktrees, with their chats, uncommitted changes and any repositories cloned into them. ${PROJECT_DELETION_ARCHIVES} ${repositories} This can't be undone.`;
+}
 
 export type ProjectDeletionDiscardItemProgress =
   | 'pending'
@@ -23,23 +29,19 @@ export type ProjectDeletionDiscardItemProgress =
 
 export interface ProjectDeletionDiscardItemCopy {
   readonly name: string;
-  /** Shown beside the name once the run reaches the item. */
   readonly status: string | null;
   readonly paths: readonly WorktreeDiscardPathRow[];
-  /** When nothing is left on disk to delete. */
   readonly emptyNote: string | null;
 }
 
 export interface ProjectDeletionDiscardCopy {
   readonly confirmLabel: string;
-  /** Each row's own discard, offered while more than one is unfinished. */
   readonly discardItemLabel: string | null;
   readonly lead: string;
   readonly items: readonly ProjectDeletionDiscardItemCopy[];
   readonly onlyCopyWarning: string | null;
   readonly alsoDeleted: string | null;
   readonly interruptedDeletion: string | null;
-  /** Precedes the masked names discarded in an earlier confirmation. */
   readonly earlierDiscardedLead: string | null;
   readonly disconnectedWarning: string;
 }
@@ -86,8 +88,6 @@ export function projectDeletionDiscardCopy(input: {
         : count === 1
           ? 'Discard worktree and delete project'
           : 'Discard worktrees and delete project',
-    // With one left, the dialog's own action is that discard and says it also
-    // deletes the project.
     discardItemLabel:
       !input.pendingRecovery &&
       input.items.filter(
@@ -113,7 +113,9 @@ export function projectDeletionDiscardCopy(input: {
       };
     }),
     onlyCopyWarning: worktreeDiscardOnlyCopyWarning(
-      input.items.map((item) => item.description),
+      input.items
+        .filter((item) => item.progress !== 'discarded')
+        .map((item) => item.description),
     ),
     alsoDeleted:
       deleted.size > 0
@@ -135,7 +137,6 @@ export function projectDeletionDiscardCopy(input: {
   };
 }
 
-/** Why the run stopped; the dialog stays open and confirming continues. */
 export function projectDeletionDiscardErrorCopy(
   error:
     | { readonly kind: 'changed' }
@@ -145,12 +146,10 @@ export function projectDeletionDiscardErrorCopy(
       }
     | { readonly kind: 'failed'; readonly message: string | null },
 ): string {
-  // The stopped row names the worktree; names stay out of this sentence.
   switch (error.kind) {
     case 'changed':
       return "A worktree changed. Review what's deleted, then confirm again.";
     case 'refused':
-      // The worktree copy sends the person to the deletion, which is here.
       return error.reason === 'project-deletion-pending'
         ? PROJECT_DELETION_DISCARD_STILL_INTERRUPTED
         : worktreeDiscardRefusalCopy(error.reason);

@@ -47,17 +47,6 @@ import { getDataDir, isSameDataRoot } from './paths';
 import { prepareDaemonPluginDefaultsSave } from './workspace-persistence';
 import { markDaemonPluginDefaultsUnsettled } from './workspace-plugin-defaults';
 
-/*
- * CAN-9911 T05: core.catalog.snapshot.get, .selection.get and
- * .selection.update are served only by core-daemon, for every caller main's
- * dispatcher admitted, on macOS, Linux and Windows. Nothing runs in process:
- * a daemon that can't be reached, or another data root, is `unavailable`.
- *
- * The daemon reads what only main can read through ONE interim owner request,
- * `owner.catalog.mainFacts` on `worker.pipeline.hostRequests` (scope
- * `core:catalog`; Rulings 00:16 and 00:29), which this module answers.
- */
-
 type QueryHandlers = CanopyDispatcherHandlerMap<
   typeof CORE_CATALOG_QUERY_DEFINITIONS
 >;
@@ -69,7 +58,6 @@ type SelectionGetHandler = QueryHandlers['core.catalog.selection.get'];
 type SelectionUpdateHandler =
   InstructionHandlers['core.catalog.selection.update'];
 
-/** Which hosts serve the catalog snapshot and selections from the daemon. */
 export const DAEMON_CATALOG_SELECTION_PLATFORMS: Readonly<
   Record<PlatformOperatingSystem, boolean>
 > = { darwin: true, linux: true, win32: true };
@@ -82,7 +70,6 @@ const ownerFailure = (message: string): DaemonPipelineOwnerAnswer => ({
   result: { status: 'failure', failureReason: null, message, outputs: {} },
 });
 
-/** Answers the daemon's `owner.catalog.mainFacts`; any piece that fails fails the answer. */
 async function handleCatalogOwnerRequest(
   envelope: WorkerPipelineHostRequest,
 ): Promise<DaemonPipelineOwnerAnswer> {
@@ -99,7 +86,6 @@ async function handleCatalogOwnerRequest(
       },
     };
   } catch (error) {
-    // Only the error's name leaves main: a message can name a local path.
     logMainProcessWarn('Catalog main facts unavailable', {
       reason: error instanceof Error ? error.name : typeof error,
     });
@@ -107,7 +93,6 @@ async function handleCatalogOwnerRequest(
   }
 }
 
-/** Registers main's answer to the daemon's catalog owner requests; idempotent. */
 export function registerDaemonCatalogOwnerHandler(): void {
   if (ownerHandlerRegistered) return;
   setDaemonPipelineOwnerScopeHandler(OWNER_SCOPE, handleCatalogOwnerRequest);
@@ -128,7 +113,6 @@ async function onSession<T>(
   options: { readonly needsOwner?: boolean } = {},
 ): Promise<T> {
   if (!selected()) throw daemonUnavailableError();
-  // Reuse the existing catalog read consumer ID so daemon health tracks this route.
   getElectronDaemonHealth().setConsumerEnabled('catalog_plugin_reads', true);
   const needsOwner = options.needsOwner !== false;
   if (needsOwner) registerDaemonCatalogOwnerHandler();
@@ -150,8 +134,6 @@ async function onSession<T>(
     clientInstanceId: 'electron-main:catalog-selection',
     authorityId: context.authorityId,
     interfaceKind: 'desktop',
-    // The workspace defaults marker only the launching desktop's proven peer
-    // holds: the daemon admits a workspace selection change only with it.
     grants: [
       CATALOG_GRANTS.read,
       CATALOG_GRANTS.write,
@@ -177,7 +159,6 @@ async function onSession<T>(
   }
 }
 
-/** A lost or unreachable daemon is `unavailable`; the daemon's own refusals pass through. */
 function unavailable(error: unknown): unknown {
   const reason = daemonUnreachableReason(error);
   if (reason !== null) {
@@ -195,11 +176,6 @@ function unavailable(error: unknown): unknown {
 
 const KEY_MAX = 512;
 
-/**
- * The idempotency key under the original caller's principal: the daemon
- * records every key under main's one session, so a key two callers reuse
- * stays two requests.
- */
 export function daemonCatalogSelectionKey(
   principalId: string,
   key: string,
@@ -220,12 +196,6 @@ export const daemonCatalogSnapshot: SnapshotHandler = (params) =>
 export const daemonCatalogSelectionGet: SelectionGetHandler = (params) =>
   onSession((session) => session.query('core.catalog.selection.get', params));
 
-/**
- * Prepared workspace preimages of saves whose outcome is still open, by key.
- * `holders` counts the sends of the key using it now; `uncertain` is set by
- * any send that may have written, until a send of the key succeeds (written
- * or its receipt replayed). A refusal settles only its own send.
- */
 type PreparedPreimage = {
   preimage: string;
   holders: number;
@@ -233,7 +203,6 @@ type PreparedPreimage = {
 };
 const preparedPreimages = new Map<string, PreparedPreimage>();
 
-/** The daemon's confirmed refusal before its W5 write, after keyed normalization. */
 function refusedBeforeWriting(error: unknown): boolean {
   if (
     !(error instanceof CanopyClientError) ||
@@ -250,7 +219,6 @@ function refusedBeforeWriting(error: unknown): boolean {
   );
 }
 
-/** Answers that never say the daemon refused before or without writing. */
 const UNSETTLED_KINDS = new Set([
   'unavailable',
   'cancelled',
@@ -258,13 +226,6 @@ const UNSETTLED_KINDS = new Set([
   'resource_exhausted',
 ]);
 
-/**
- * What a sent change's error says about its own write. Only the daemon's own
- * answer can say it wrote nothing: its `not_written` mark, or a final typed
- * refusal. Anything else may follow a committed write and stays uncertain: a
- * reply main couldn't read (an uncoded internal, CAN-7470), a lost, cancelled
- * or timed-out call, or any answer asking for the key again.
- */
 function sendOutcome(
   error: unknown,
   session: ElectronDaemonClient,
@@ -301,17 +262,11 @@ export const daemonCatalogSelectionUpdate: SelectionUpdateHandler = async (
   );
   const attempt =
     workspaceId === undefined ? undefined : JSON.stringify([workspaceId, key]);
-  // The entry this call's send holds, and what its outcome says about it.
   let held: PreparedPreimage | undefined;
-  // Asserted, not narrowed: the session callback below also assigns it.
   let outcome = 'uncertain' as 'written' | 'uncertain' | 'refused';
-  // The session proxy stopped this send before forwarding it to the daemon.
   let notForwarded: boolean = false;
   try {
     return await onSession(async (session) => {
-      // CAN-9912's handshake: main normalizes the workspace's legacy chats
-      // against one captured manifest and the daemon's write must match its
-      // SHA-256. A retry of the same key reuses it and never re-prepares.
       let entry =
         attempt === undefined ? undefined : preparedPreimages.get(attempt);
       if (
@@ -324,19 +279,16 @@ export const daemonCatalogSelectionUpdate: SelectionUpdateHandler = async (
         try {
           prepared = await prepareDaemonPluginDefaultsSave(workspaceId, null);
         } catch (error) {
-          // Nothing was saved: a refusal passes, anything else is unavailable.
           throw error instanceof CanopyOperationError
             ? error
             : daemonUnavailableError();
         }
-        // A concurrent send of the key prepared first: use its preimage.
         entry = preparedPreimages.get(attempt);
         if (!entry) {
           entry = { preimage: prepared, holders: 0, uncertain: false };
           preparedPreimages.set(attempt, entry);
         }
       }
-      // Held from here, synchronously with the lookup, until this send settles.
       if (entry) entry.holders += 1;
       held = entry;
       const preimage = entry?.preimage;
@@ -345,7 +297,6 @@ export const daemonCatalogSelectionUpdate: SelectionUpdateHandler = async (
           'core.catalog.selection.update',
           {
             ...params,
-            // Host-reserved: only main's own preparation supplies the preimage.
             _meta: {
               ...params._meta,
               idempotencyKey: key,
@@ -356,19 +307,12 @@ export const daemonCatalogSelectionUpdate: SelectionUpdateHandler = async (
         outcome = 'written';
         return result;
       } catch (error) {
-        // Read from the error as the client raised it: this send saved
-        // nothing only if the daemon said so. A refusal may come before W5
-        // (an unknown entry id), so it says nothing about another send of
-        // the key, which may still have written.
         outcome = sendOutcome(error, session);
         notForwarded = isElectronDaemonPreForwardRefusal(error);
         throw error;
       }
     });
   } finally {
-    // Released once no send of the key holds it and none left it uncertain:
-    // a same-key retry of an uncertain write must send that write's preimage.
-    // Only a success clears an earlier send's uncertainty; a refusal keeps it.
     if (held !== undefined && attempt !== undefined) {
       held.holders -= 1;
       if (outcome !== 'refused') held.uncertain = outcome === 'uncertain';
@@ -379,13 +323,6 @@ export const daemonCatalogSelectionUpdate: SelectionUpdateHandler = async (
       )
         preparedPreimages.delete(attempt);
     }
-    // Marked before the answer, settled by the daemon's commit event or the
-    // first chat read. A save the daemon took or may have applied gets the
-    // one rule of every daemon plugin defaults save (CAN-10387). One refused,
-    // never sent or never forwarded decided nothing, so only the owed
-    // reconcile may advance the revision; another send of its key marks
-    // itself when it settles. A workspace send always holds an entry, so
-    // `held` says it was sent.
     if (workspaceId !== undefined) {
       try {
         if (held !== undefined && outcome !== 'refused' && !notForwarded)
@@ -398,8 +335,6 @@ export const daemonCatalogSelectionUpdate: SelectionUpdateHandler = async (
           markDaemonPluginDefaultsUnsettled(workspaceId, false);
         }
       } catch (error) {
-        // The save's own answer or typed error stands. Only the error's name
-        // leaves main: a message can name a local path.
         logMainProcessWarn('Catalog selection mark failed', {
           reason: error instanceof Error ? error.name : typeof error,
         });
@@ -411,12 +346,6 @@ export const daemonCatalogSelectionUpdate: SelectionUpdateHandler = async (
 type PublishHandler =
   CoreCatalogHandlers['instructions']['core.catalog.entry.publish'];
 
-/**
- * CAN-9911 S-E3a: a plugin published without a package is served only by
- * core-daemon, its revision checked against the daemon's snapshot, under this
- * route's session and a key scoped to the original caller. A skill, a plugin
- * with a package and a collection stay with `inProcess`.
- */
 export function withDaemonPluginPublish(
   inProcess: PublishHandler,
 ): PublishHandler {
@@ -440,12 +369,6 @@ export function withDaemonPluginPublish(
 type UnpublishHandler =
   CoreCatalogHandlers['instructions']['core.catalog.entry.unpublish'];
 
-/**
- * CAN-9911: `core.catalog.entry.unpublish` is served only by core-daemon,
- * under this route's session and a key scoped to the original caller, on
- * macOS, Linux and Windows (`win32: true`). Does not need the catalog owner
- * facts channel.
- */
 export const daemonCatalogEntryUnpublish: UnpublishHandler = (
   params,
   context,
@@ -476,7 +399,6 @@ export const daemonCatalogEntryUnpublish: UnpublishHandler = (
     { needsOwner: false },
   );
 
-/** Every entry of the daemon's snapshot, for main's publish checks. */
 export async function readDaemonSnapshot(): Promise<CatalogEntry[]> {
   return (
     await onSession((session) =>

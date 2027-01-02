@@ -89,8 +89,6 @@ async function canonicalPath(
       throw error;
     const stat = await statSandboxPath(absolute);
     if (stat) {
-      // Another caller may have created the path after realpath missed it.
-      // Retry once; a genuine failure still propagates to the state boundary.
       if (!stat.isSymbolicLink()) return realpath(absolute);
       if (remainingLinks === 0) throw error;
       return canonicalPath(
@@ -128,7 +126,16 @@ export async function sandboxStateFile(
     current = join(current, part);
     const file = index === parts.length - 1;
     if (!file && createParents) await ensureSandboxDirectory(current);
-    const stat = await statSandboxPath(current);
+    let stat = await statSandboxPath(current);
+    for (
+      let attempt = 1;
+      file &&
+      stat?.isFile() &&
+      stat.nlink === 0 &&
+      attempt < REPLACED_READ_ATTEMPTS;
+      attempt += 1
+    )
+      stat = await statSandboxPath(current);
     if (
       stat &&
       (stat.isSymbolicLink() ||
@@ -143,39 +150,49 @@ export async function sandboxStateFile(
   return current;
 }
 
+const REPLACED_READ_ATTEMPTS = 5;
+
 export async function readSandboxJson(
   path: string,
   maxBytes: number,
 ): Promise<unknown> {
-  try {
-    const file = await open(
-      path,
-      constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0),
-    );
+  for (let attempt = 1; ; attempt += 1) {
     try {
-      const stat = await file.stat();
-      if (!stat.isFile() || stat.nlink !== 1 || stat.size > maxBytes)
-        throw new LocalSandboxStateError(
-          'invalid_sandbox_state',
-          'Invalid sandbox state file.',
-        );
+      const file = await open(
+        path,
+        constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0),
+      );
       try {
-        const value: unknown = JSON.parse(await file.readFile('utf8'));
-        if (value === undefined) throw new Error('Missing JSON value');
-        return value;
-      } catch (cause) {
-        throw new LocalSandboxStateError(
-          'invalid_sandbox_state',
-          'Could not decode sandbox state.',
-          cause,
-        );
+        const stat = await file.stat();
+        if (
+          stat.isFile() &&
+          stat.nlink === 0 &&
+          attempt < REPLACED_READ_ATTEMPTS
+        )
+          continue;
+        if (!stat.isFile() || stat.nlink !== 1 || stat.size > maxBytes)
+          throw new LocalSandboxStateError(
+            'invalid_sandbox_state',
+            'Invalid sandbox state file.',
+          );
+        try {
+          const value: unknown = JSON.parse(await file.readFile('utf8'));
+          if (value === undefined) throw new Error('Missing JSON value');
+          return value;
+        } catch (cause) {
+          throw new LocalSandboxStateError(
+            'invalid_sandbox_state',
+            'Could not decode sandbox state.',
+            cause,
+          );
+        }
+      } finally {
+        await file.close();
       }
-    } finally {
-      await file.close();
+    } catch (cause) {
+      if (errno(cause) === 'ENOENT') return undefined;
+      throw cause;
     }
-  } catch (cause) {
-    if (errno(cause) === 'ENOENT') return undefined;
-    throw cause;
   }
 }
 

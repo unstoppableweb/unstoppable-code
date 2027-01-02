@@ -33,11 +33,6 @@ import {
 const MAX_FILE_CONTENT_CHARS = 500_000;
 const MAX_FILE_CONTENT_PREFIX_BYTES = (MAX_FILE_CONTENT_CHARS + 1) * 4;
 const MAX_IMAGE_DIFF_PREVIEW_BYTES = 5 * 1024 * 1024;
-/**
- * Combined UTF-8 wire budget for `imagePreview.oldDataUrl` + `newDataUrl`,
- * matching `MAX_DIFF_WIRE_BYTES` in `daemon-worktree-activity.ts` so valid
- * image comparisons never exceed the daemon's 6 MiB fail-closed reply cap.
- */
 const MAX_IMAGE_DIFF_PREVIEW_WIRE_BYTES =
   CORE_WORKTREE_ACTIVITY_FILE_DIFF_IMAGE_URL_MAX_CHARS;
 const BINARY_SNIFF_BYTES = 8_000;
@@ -63,11 +58,6 @@ export interface WorkerActivityFileDiffHostContext {
   readonly windowsFs?: () => ConfinedWindowReader;
 }
 
-/**
- * Worker-side host port exposed by `createRecordedWorkerGitHosts` for
- * `core.worktree.activityFileDiff.get` and
- * `core.worktree.activityTurnFileDiff.get` (CAN-9912).
- */
 export interface RecordedActivityFileDiffHost {
   getFileDiff(
     this: void,
@@ -107,11 +97,6 @@ export function isSafeActivityRelativePath(filePath: string): boolean {
   return true;
 }
 
-/**
- * The path Git and the confined reader use. Only Windows treats `\\` as a
- * separator; on POSIX it is a filename character, so the daemon reads the
- * file Electron's `secretSafeView` checks under the same spelling (CAN-9912).
- */
 function gitRelativePath(filePath: string, os: string): string {
   return os === 'win32' ? filePath.replace(/\\/g, '/') : filePath;
 }
@@ -130,7 +115,6 @@ function encodedImageDataUrlBytes(prefixBytes: number, data: Buffer): number {
   return prefixBytes + Math.ceil(data.byteLength / 3) * 4;
 }
 
-/** Git's binary test: a NUL byte in the first 8,000 raw bytes. */
 function looksBinary(data: Uint8Array): boolean {
   return data.subarray(0, BINARY_SNIFF_BYTES).includes(0);
 }
@@ -179,7 +163,6 @@ function mapGitFailure(error: unknown, signal: AbortSignal): never {
       throw new CanopyOperationError(
         {
           kind: 'failed_precondition',
-          // The activity queries declare CoreWorktreeReadErrorSchema.
           code: 'core.worktree.invalidState',
           message: 'A read needs an object this repository does not have.',
           retry: { kind: 'never' },
@@ -198,7 +181,6 @@ function mapGitFailure(error: unknown, signal: AbortSignal): never {
       );
     }
     if (error.code === 'unsupported_command') {
-      // Windows refused to run the read outside its Job Object (CAN-9912).
       throw new CanopyOperationError(
         {
           kind: 'unavailable',
@@ -208,8 +190,6 @@ function mapGitFailure(error: unknown, signal: AbortSignal): never {
         error,
       );
     }
-    // Never capability_unavailable: desktop answers that kind from Electron
-    // main's legacy reader, which runs Git outside the Windows Job Object.
     if (
       error.code === 'git_unavailable' ||
       error.code === 'selection_rejected' ||
@@ -228,13 +208,6 @@ function mapGitFailure(error: unknown, signal: AbortSignal): never {
   throw error;
 }
 
-/**
- * Reads fixed-length bytes from an already-opened handle.
- * - With `exactMaxBytes`: reads up to `exactMaxBytes + 1` bytes and returns
- *   `null` if the file grew past `exactMaxBytes` while reading.
- * - With `prefixBytes`: reads up to `prefixBytes + 1` bytes and marks
- *   `truncated: true` if more than `prefixBytes` exist.
- */
 async function readHandleBounded(
   handle: FileHandle,
   sizeHint: number,
@@ -277,10 +250,6 @@ async function readHandleBounded(
   return { data: combined, truncated: false };
 }
 
-/**
- * A confined reader that cannot run: refused, never answered by Electron
- * main's unbounded in-process reader.
- */
 function confinedReaderUnavailable(): CanopyOperationError {
   return new CanopyOperationError({
     kind: 'unavailable',
@@ -289,11 +258,6 @@ function confinedReaderUnavailable(): CanopyOperationError {
   });
 }
 
-/**
- * A working-tree name the confined reader will not read: a file with another
- * hard link (which may live outside the checkout) or, on Windows, a reparse
- * point. Refused, never shown as a deleted file.
- */
 function unconfinedEntryRefusal(): CanopyOperationError {
   return new CanopyOperationError({
     kind: 'failed_precondition',
@@ -308,11 +272,6 @@ type WorkingTreeEntry =
   | { readonly data: Buffer; readonly truncated: boolean }
   | null;
 
-/**
- * A Windows leaf symlink's target text, when every parent below the checkout
- * root is a real directory (no reparse point) and the leaf is still the same
- * link after `readlink`. The target is never opened.
- */
 async function readWindowsLeafLink(
   repoPath: string,
   segments: readonly string[],
@@ -341,18 +300,6 @@ async function readWindowsLeafLink(
   }
 }
 
-/**
- * Confined working-tree file reader:
- * - On Windows: uses the owned-child handle-anchored `ConfinedWindowReader`
- *   only; never falls back to unanchored `fs.open`.
- * - On Linux: walks each parent segment through `/proc/self/fd/<dirfd>` with
- *   `O_DIRECTORY | O_NOFOLLOW` from the canonical repo root, reads symlink
- *   targets as `{ link }` (matching Git), and reads regular files with a
- *   fixed-length bounded read on the opened descriptor.
- * - On macOS: opens beneath the canonical repo root with `O_NOFOLLOW_ANY`
- *   after verifying non-symlink parent chain, reads leaf symlinks as `{ link }`,
- *   and reads regular files with a fixed-length bounded read.
- */
 async function readWorkingTreeEntry(
   repoPath: string,
   filePath: string,
@@ -391,9 +338,6 @@ async function readWorkingTreeEntry(
       const message = error instanceof Error ? error.message : '';
       if (message === 'reader-unavailable') throw confinedReaderUnavailable();
       if (message === 'unsafe-path') {
-        // A leaf symlink reads as its target text, as Git stores it and as
-        // Electron shows it; any other reparse point or a hard-linked file
-        // is refused.
         const link = await readWindowsLeafLink(repoPath, segments);
         if (link !== null) return { link };
         throw unconfinedEntryRefusal();
@@ -489,8 +433,6 @@ async function readWorkingTreeEntry(
     }
   }
 
-  // macOS (and other POSIX): verify parent chain has no symlinks and open with
-  // O_NOFOLLOW_ANY on macOS so no ancestor swap can redirect outside rootReal.
   try {
     let current = rootReal;
     for (const segment of segments.slice(0, -1)) {
@@ -622,7 +564,6 @@ async function getBlobAtRef(
       if (error.lazyFetchBlocked || isGitFatalError(error)) {
         mapGitFailure(error, invocation.signal);
       }
-      // `exit_status` (absent blob at ref) or `output_limit` (image > 5 MiB)
       return null;
     }
     throw error;
@@ -713,14 +654,6 @@ async function buildImageDiffContent(
   };
 }
 
-/**
- * Whether Git's own diff classifies `filePath` as binary over `range`
- * (`-\t-\t` in `--numstat`), so `.gitattributes` (`binary`, `-diff`) decides
- * as Electron's `isFileBinary` does: scoped to the one literal path, so a
- * rename never pairs it with another name, and on Windows run only inside
- * the Job Object. A Git exit failure leaves the NUL sniff to decide, as
- * Electron's does; a custody, host or missing-object failure is surfaced.
- */
 async function gitMarksBinary(
   repoPath: string,
   range: GitChangeSetRange,
@@ -839,12 +772,6 @@ async function resolveExistingBranchRef(
   return null;
 }
 
-/**
- * Matches Electron main's `getRemoteDefaultBranch` order:
- * 1. `symbolic-ref refs/remotes/origin/HEAD`
- * 2. `ls-remote --symref origin HEAD` (non-interactive, force-killed)
- * 3. `rev-parse --verify refs/remotes/origin/{main,master,develop}`
- */
 async function resolveRemoteDefaultBranchName(
   repoPath: string,
   host: WorkerActivityFileDiffHostContext,
@@ -866,10 +793,6 @@ async function resolveRemoteDefaultBranchName(
       );
     } catch (error) {
       host.invocation.signal.throwIfAborted();
-      // `ls-remote` running out of time falls back to the conventional
-      // branches, as Electron's does: its own 30 s cap (`timeout`) or the
-      // host's earlier request deadline (`deadline_exceeded`). A Job Object
-      // refusal or host failure surfaces.
       if (
         error instanceof GitRepositoryReadError &&
         isGitFatalError(error) &&
@@ -1037,7 +960,6 @@ export async function readWorkerActivityFileDiff(params: {
     );
   }
 
-  // source === 'combined'
   const ref = mergeBase ?? 'HEAD';
   if (await isPreviewableWorkingTreeImage(repoPath, filePath, host)) {
     return buildImageDiffContent(

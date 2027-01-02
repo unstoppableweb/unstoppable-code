@@ -1,11 +1,12 @@
-/**
- * CAN-8754 golden: a Decline that the chat state couldn't settle ends the
- * request through its wait, and its stored record is still removed when the
- * wait's own cleanup fails. Otherwise the next load of the chat would show a
- * secret request nobody can answer or dismiss. Runs the real RequestSecrets
- * wait (requestAnswersFromRenderer), wait lifecycle and chat state service.
- */
+jest.mock('../../canopy-runtime/daemon-agent-secret-route', () =>
+  jest.requireActual<object>('../../__tests__/helpers/secret-request-daemon'),
+);
+import { host as daemonHost } from '../../__tests__/helpers/secret-request-daemon';
+import { cancelWaitingSecretRequests } from '../waiting-secret-requests';
 import { EventEmitter } from 'node:events';
+import { STORAGE_OWNERSHIP } from '@canopy/core-runtime/storage';
+import { CHAT_STORAGE_WRITER_NAMESPACES } from '@canopy/core-runtime/node/agent/hosting';
+import * as agentHostRoute from '@canopy/desktop-shared/node/agent-host-route/selector';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
@@ -71,6 +72,11 @@ const INPUT: RequestSecretsInput = {
 };
 
 let fixture: ChatStateServiceFixture;
+let inProcessRoute: jest.SpyInstance | undefined;
+const CHAT_WRITER_ROW_IDS = new Set<string>(CHAT_STORAGE_WRITER_NAMESPACES);
+const IN_PROCESS_CHAT_ROWS = STORAGE_OWNERSHIP.filter(
+  ({ id }) => !CHAT_WRITER_ROW_IDS.has(id),
+);
 let dir: string;
 
 beforeEach(async () => {
@@ -89,7 +95,12 @@ beforeEach(async () => {
   );
   resetDesktopChatWaitsForTest({ noClientMode: 'wait' });
   trackSettledChatQuestions();
-  fixture = createChatStateServiceFixture();
+  inProcessRoute = jest
+    .spyOn(agentHostRoute, 'selectAgentHostRoute')
+    .mockReturnValue('in_process');
+  fixture = createChatStateServiceFixture({
+    ownershipRows: IN_PROCESS_CHAT_ROWS,
+  });
   resetChatStateServiceForTests(fixture.service);
   setChatStateCommandPort(fixture.service);
   await fixture.createChat(SCOPE);
@@ -100,10 +111,11 @@ afterEach(async () => {
   resetChatStateServiceForTests();
   setChatSecretStoreForTests(null);
   await fixture.dispose();
+  inProcessRoute?.mockRestore();
+  inProcessRoute = undefined;
   rmSync(dir, { recursive: true, force: true });
 });
 
-/** The records on disk, as the repository holds them. */
 async function storedRequestIds(): Promise<string[]> {
   const state = await fixture.repository.getState(SCOPE);
   return (state.tabsFile.pendingQuestions ?? [])
@@ -111,7 +123,6 @@ async function storedRequestIds(): Promise<string[]> {
     .map((question) => question.requestId);
 }
 
-/** What a window loading the chat is given. */
 async function shownRequestIds(): Promise<string[]> {
   const state = await fixture.service.getState(SCOPE);
   return (state.tabsFile.pendingQuestions ?? []).map(
@@ -148,6 +159,36 @@ async function until(check: () => Promise<boolean>): Promise<boolean> {
   return false;
 }
 
+it('Stop finishes during broker registration and closes the late binding without publishing', async () => {
+  const opening = Promise.withResolvers<void>();
+  const reply = Promise.withResolvers<void>();
+  const closed = Promise.withResolvers<void>();
+  const write = jest.spyOn(fixture.service, 'upsertPendingQuestion');
+  daemonHost.afterDispatch = async (operation): Promise<void> => {
+    if (operation === 'core.agent.secretRequest.open') {
+      opening.resolve();
+      await reply.promise;
+    }
+    if (operation === 'core.agent.secretRequest.close') closed.resolve();
+  };
+  try {
+    const { id, result } = startRequest();
+    await opening.promise;
+    expect(cancelWaitingSecretRequests(CHAT)).toBe(1);
+    await expect(
+      Promise.race([result, new Promise<void>((done) => setImmediate(done))]),
+    ).resolves.toMatchObject({ status: 'cancelled' });
+    reply.resolve();
+    await closed.promise;
+    expect(id()).toBeUndefined();
+    expect(write).not.toHaveBeenCalled();
+  } finally {
+    reply.resolve();
+    daemonHost.afterDispatch = undefined;
+    write.mockRestore();
+  }
+});
+
 it('removes a declined request whose cleanup failed, so it never comes back', async () => {
   let requestId: string | undefined;
   const result = requestSecrets(
@@ -167,12 +208,8 @@ it('removes a declined request whose cleanup failed, so it never comes back', as
     true,
   );
   if (requestId === undefined) throw new Error('no request id');
-  // Loading the chat again (a renderer reload) keeps a request whose wait
-  // is live.
   expect(await shownRequestIds()).toEqual([requestId]);
 
-  // The chat state can't commit the answer, and then can't remove the
-  // record either: the trouble that made Decline end the wait itself.
   const command = jest
     .spyOn(fixture.service, 'command')
     .mockRejectedValueOnce(new Error('chat state is busy'));
@@ -183,8 +220,6 @@ it('removes a declined request whose cleanup failed, so it never comes back', as
   expect((await result).status).toBe('declined');
   command.mockRestore();
 
-  // The record goes once the chat state can take it, and a fresh load of
-  // the chat has nothing left to show.
   expect(await until(async () => (await storedRequestIds()).length === 0)).toBe(
     true,
   );
@@ -204,23 +239,18 @@ it('moves on to the next try when a removal stalls', async () => {
   const command = jest
     .spyOn(fixture.service, 'command')
     .mockRejectedValueOnce(new Error('chat state is busy'));
-  // The wait's own cleanup fails, and the first retry's removal never
-  // answers, as a stuck chat state would.
   const consume = jest
     .spyOn(fixture.service, 'consumePendingQuestion')
     .mockRejectedValueOnce(new Error('chat state is busy'))
     .mockReturnValueOnce(new Promise(() => undefined));
-  // Fake from here, so the retries' waits can be stepped through.
   jest.useFakeTimers({ doNotFake: ['nextTick', 'setImmediate'] });
   try {
     expect(await declineSecretRequest(requestId)).toEqual({ accepted: true });
     expect((await result).status).toBe('declined');
     command.mockRestore();
-    // The first retry starts and stalls: the record is still stored.
     await jest.advanceTimersByTimeAsync(1_000);
     expect(consume).toHaveBeenCalledTimes(2);
     expect(await storedRequestIds()).toEqual([requestId]);
-    // Its time runs out, and the next try, after its wait, removes it.
     await jest.advanceTimersByTimeAsync(DECLINED_RECORD_ATTEMPT_MS);
     expect(consume).toHaveBeenCalledTimes(2);
     await jest.advanceTimersByTimeAsync(5_000);
@@ -235,7 +265,6 @@ it('moves on to the next try when a removal stalls', async () => {
 }, 15_000);
 
 it('drops a stored secret request that no wait here can answer, and only that', async () => {
-  // As after a restart: the records are on disk, and no wait is open.
   await fixture.service.upsertPendingQuestion(SCOPE, {
     requestId: 'orphan-secret',
     chatId: CHAT.chatId,
@@ -267,4 +296,36 @@ it('drops a stored secret request that no wait here can answer, and only that', 
       return stored.length === 1 && stored[0] === 'restored-question';
     }),
   ).toBe(true);
+});
+
+it('a daemon-owned chat settles only its live secret form without a generic question write', async () => {
+  const owned = jest
+    .spyOn(fixture.service, 'isDaemonScope')
+    .mockReturnValue(true);
+  const write = jest.spyOn(fixture.service, 'upsertPendingQuestion');
+  const command = jest.spyOn(fixture.service, 'command');
+  try {
+    const { id, result } = startRequest();
+    expect(await until(() => Promise.resolve(!!id()))).toBe(true);
+    const requestId = id();
+    if (!requestId) throw new Error('No form.');
+    const { submitSecretRequest } = await import('../request-secrets');
+    const canary = 'private-native-storage-test';
+    const response = await submitSecretRequest({
+      requestId,
+      values: { VERCEL_TOKEN: canary },
+      useHeld: [],
+    });
+    expect(response).toEqual({ accepted: true });
+    const tool = await result;
+    expect(tool.status).toBe('partial');
+    expect(JSON.stringify(tool)).not.toContain(canary);
+    expect(write).not.toHaveBeenCalled();
+    expect(command).not.toHaveBeenCalled();
+    expect((await declineSecretRequest(requestId)).accepted).toBe(false);
+  } finally {
+    command.mockRestore();
+    write.mockRestore();
+    owned.mockRestore();
+  }
 });

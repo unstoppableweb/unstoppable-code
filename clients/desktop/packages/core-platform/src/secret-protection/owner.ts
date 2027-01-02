@@ -1,4 +1,7 @@
-import type { PlatformSecretProtectionServices } from '@canopy/core-runtime';
+import type {
+  PlatformSecretProtectionServices,
+  PlatformSecureFileServices,
+} from '@canopy/core-runtime';
 import {
   createNativeArtifactAuthorizer,
   type NativeArtifactPreparationOptions,
@@ -11,8 +14,12 @@ import {
   resolveWindowsSecretProtectionPolicy,
   type SecretProtectionOptions,
 } from './policy';
+import { readSecretProtectionSelection } from './selection';
+import {
+  hasServerSecretProtection,
+  serverSecretProtectionFactory,
+} from './server';
 
-/** Closed load-failure reasons; a missing catalog or absent member is not one. */
 export type SecretProtectionLoadFailure =
   | 'identity_mismatch'
   | 'prepare_failed'
@@ -21,7 +28,6 @@ export type SecretProtectionLoadFailure =
 
 export interface NativeSecretProtectionOwner {
   readonly services: Promise<PlatformSecretProtectionServices | null>;
-  /** Why a present native member did not load; null when none was expected. */
   readonly failure: Promise<SecretProtectionLoadFailure | null>;
   closeAdmission(): void;
   drain(signal: AbortSignal): Promise<boolean>;
@@ -32,7 +38,44 @@ interface Loaded {
   readonly failure: SecretProtectionLoadFailure | null;
 }
 
-/** Trusted host composition only. Identity errors precede artifact containment. */
+type ProtectionLifetime = ReturnType<typeof createNativeProtectionLifetime>;
+
+function ownedServices(
+  raw: PlatformSecretProtectionServices,
+  work: ProtectionLifetime,
+): PlatformSecretProtectionServices {
+  async function dispatch<T>(
+    caller: AbortSignal,
+    call: (signal: AbortSignal) => Promise<T>,
+  ): Promise<T> {
+    work.admit();
+    const signal = AbortSignal.any([caller, work.signal]);
+    return work.track(() => call(signal));
+  }
+  return {
+    backend: raw.backend,
+    status: (options) =>
+      dispatch(options.signal, (signal) => raw.status({ signal })),
+    readKeySlot: (slot, options) =>
+      dispatch(options.signal, async (signal) => {
+        const result = await raw.readKeySlot(slot, { ...options, signal });
+        if (signal.aborted) {
+          if (result.kind === 'present') result.material.fill(0);
+          signal.throwIfAborted();
+        }
+        return result;
+      }),
+    writeKeySlot: (slot, material, options) =>
+      dispatch(options.signal, (signal) =>
+        raw.writeKeySlot(slot, material, { ...options, signal }),
+      ),
+    deleteKeySlot: (slot, options) =>
+      dispatch(options.signal, (signal) =>
+        raw.deleteKeySlot(slot, { ...options, signal }),
+      ),
+  };
+}
+
 export function createNativeSecretProtectionOwner(
   options: SecretProtectionOptions & NativeArtifactPreparationOptions,
 ): NativeSecretProtectionOwner {
@@ -68,38 +111,7 @@ export function createNativeSecretProtectionOwner(
         { ...options, preparedNative },
         work,
       );
-      async function dispatch<T>(
-        caller: AbortSignal,
-        call: (signal: AbortSignal) => Promise<T>,
-      ): Promise<T> {
-        work.admit();
-        const signal = AbortSignal.any([caller, work.signal]);
-        return work.track(() => call(signal));
-      }
-      const services: PlatformSecretProtectionServices = {
-        backend: raw.backend,
-        status: (options) =>
-          dispatch(options.signal, (signal) => raw.status({ signal })),
-        readKeySlot: (slot, options) =>
-          dispatch(options.signal, async (signal) => {
-            const result = await raw.readKeySlot(slot, { ...options, signal });
-            if (signal.aborted) {
-              // An abandoned probe's consumer may settle before its discard tail.
-              if (result.kind === 'present') result.material.fill(0);
-              signal.throwIfAborted();
-            }
-            return result;
-          }),
-        writeKeySlot: (slot, material, options) =>
-          dispatch(options.signal, (signal) =>
-            raw.writeKeySlot(slot, material, { ...options, signal }),
-          ),
-        deleteKeySlot: (slot, options) =>
-          dispatch(options.signal, (signal) =>
-            raw.deleteKeySlot(slot, { ...options, signal }),
-          ),
-      };
-      return { services, failure: null };
+      return { services: ownedServices(raw, work), failure: null };
     })
     .catch((): Loaded => failed('owner_failed'));
   return {
@@ -115,9 +127,82 @@ export function createNativeSecretProtectionOwner(
           work.refuseConfirmation();
         }
       });
-      // Disposal and preparation remain tracked even if the deadline wins.
       void cleanup.catch(() => undefined);
       return work.drain(signal);
+    },
+  };
+}
+
+export type SecretProtectionOwnerOptions = SecretProtectionOptions &
+  NativeArtifactPreparationOptions & {
+    readonly secureDataRoot: string;
+    readonly secureFiles: Pick<
+      PlatformSecureFileServices,
+      'permissions' | 'syncDirectory'
+    >;
+  };
+
+export interface SecretProtectionOwnerSeams {
+  readonly native?: (
+    options: SecretProtectionOptions & NativeArtifactPreparationOptions,
+  ) => NativeSecretProtectionOwner;
+}
+
+export function createSecretProtectionOwner(
+  options: SecretProtectionOwnerOptions,
+  seams: SecretProtectionOwnerSeams = {},
+): NativeSecretProtectionOwner {
+  const { secureDataRoot, ...nativeOptions } = options;
+  const createNative = seams.native ?? createNativeSecretProtectionOwner;
+  if (!hasServerSecretProtection(options.os))
+    return createNative(nativeOptions);
+  const policy = resolveSecretProtectionPolicy(options);
+  const work = createNativeProtectionLifetime();
+  let native: NativeSecretProtectionOwner | undefined;
+  const failed = (failure: SecretProtectionLoadFailure): Loaded => ({
+    services: null,
+    failure,
+  });
+  const decided = work
+    .track(async (): Promise<Loaded | NativeSecretProtectionOwner> => {
+      const selection = await readSecretProtectionSelection({
+        os: options.os,
+        secureDataRoot,
+        secureFiles: options.secureFiles,
+      });
+      if (work.signal.aborted) return failed('aborted');
+      if (selection.kind === 'invalid') return failed('owner_failed');
+      if (selection.kind === 'default' || selection.choice === 'native') {
+        native = createNative(nativeOptions);
+        return native;
+      }
+      const factory = serverSecretProtectionFactory(
+        options.os,
+        selection.choice,
+      );
+      if (!factory) return failed('owner_failed');
+      const raw = factory({
+        secureDataRoot,
+        namespace:
+          options.authorityId === undefined ? undefined : policy.namespace,
+        secureFiles: options.secureFiles,
+      });
+      return { services: ownedServices(raw, work), failure: null };
+    })
+    .catch((): Loaded => failed('owner_failed'));
+  const closeAdmission = (): void => {
+    work.closeAdmission();
+    native?.closeAdmission();
+  };
+  return {
+    services: decided.then((owner) => owner.services),
+    failure: decided.then((owner) => owner.failure),
+    closeAdmission,
+    async drain(signal): Promise<boolean> {
+      closeAdmission();
+      const own = await work.drain(signal);
+      const delegated = native ? await native.drain(signal) : true;
+      return own && delegated;
     },
   };
 }

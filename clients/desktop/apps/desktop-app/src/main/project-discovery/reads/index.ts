@@ -10,8 +10,14 @@ import type {
   AppAdvisorActionResponse,
   AppAdvisorJson,
 } from '@canopy/desktop-shared/types';
+import { botIdForProjectId } from '@canopy/protocol/chat-targets';
 import type { ProjectDiscoveryCaller } from '../index';
 import { DiscoveryError } from '../errors';
+import {
+  includesRemoteAnswer,
+  markRemoteAnswerReader,
+  type AnswerReaderChat,
+} from '../bots/remote-answers';
 import { resolveBotReadBinding } from '../bots/target';
 import {
   admitBotEffect,
@@ -47,10 +53,10 @@ export type BotReadAction = Extract<
 
 type ReadAction = ProjectReadAction | BotReadAction;
 
-/** Read an explicit authorized target; never change selection or write chat state. */
 export async function dispatchProjectReadAction(
   action: ProjectReadAction,
   caller: ProjectDiscoveryCaller,
+  advisorChat?: AnswerReaderChat,
 ): Promise<Omit<AppAdvisorActionResponse, 'requestId'>> {
   const parsed = parseProjectReadAction(action);
   if (!parsed.ok)
@@ -72,6 +78,7 @@ export async function dispatchProjectReadAction(
       context,
       handle,
       resolveLatestBinding,
+      readerChat(caller, advisorChat),
     );
     return { ok: true, result };
   } catch (error) {
@@ -101,10 +108,10 @@ export async function dispatchProjectReadAction(
   }
 }
 
-/** Read a bot chat transcript without projecting its internal workspace ID. */
 export async function dispatchBotReadAction(
   action: BotReadAction,
   caller: ProjectDiscoveryCaller,
+  advisorChat?: AnswerReaderChat,
 ): Promise<Omit<AppAdvisorActionResponse, 'requestId'>> {
   const parsed = parseBotAction(action);
   if (!parsed.ok)
@@ -125,7 +132,6 @@ export async function dispatchBotReadAction(
   const handle = input.type === 'bots.read_history' ? input.cursor : undefined;
   try {
     await captureBotEffectAdmission({ caller });
-    // The live bot gate must take precedence over every cursor state.
     if (handle !== undefined) cursors.get(handle);
     const { admission, binding, context } = await resolveBotReadBinding(
       input,
@@ -140,6 +146,7 @@ export async function dispatchBotReadAction(
         context,
         handle,
         resolveLatestBinding,
+        readerChat(caller, advisorChat),
       );
       return await admitBotEffect(admission, () => ({ ok: true, result }));
     } catch (error) {
@@ -179,6 +186,7 @@ async function runResolvedRead<TContext extends ChatReadContext>(
   context: TContext,
   handle: string | undefined,
   resolveLatestBinding: () => Promise<string>,
+  chat: AnswerReaderChat | undefined,
 ): Promise<AppAdvisorJson> {
   const cursor =
     handle !== undefined ? cursors.get(handle, binding) : undefined;
@@ -213,6 +221,13 @@ async function runResolvedRead<TContext extends ChatReadContext>(
       'This history context changed. Restart the read.',
     );
   if (
+    await includesRemoteAnswer(
+      botIdForProjectId(context.scope.workspaceId),
+      reader.shown,
+    )
+  )
+    await requireRemoteMark(chat);
+  if (
     historyScan?.next &&
     (action.type === 'projects.read_history' ||
       action.type === 'bots.read_history')
@@ -223,6 +238,24 @@ async function runResolvedRead<TContext extends ChatReadContext>(
     };
   }
   return toDiscoveryJson(result);
+}
+
+function readerChat(
+  caller: ProjectDiscoveryCaller,
+  advisorChat: AnswerReaderChat | undefined,
+): AnswerReaderChat | undefined {
+  if (caller.kind === 'project_agent') return caller;
+  return caller.kind === 'app_advisor' ? advisorChat : undefined;
+}
+
+async function requireRemoteMark(
+  chat: AnswerReaderChat | undefined,
+): Promise<void> {
+  if (chat === undefined || !(await markRemoteAnswerReader(chat)))
+    throw new DiscoveryError(
+      'execution_failed',
+      "This chat has a decision answer that may have been given on another device. This turn couldn't be marked as having read it, so the chat wasn't returned.",
+    );
 }
 
 function isBotReadAction(action: BotAction): action is BotReadAction {

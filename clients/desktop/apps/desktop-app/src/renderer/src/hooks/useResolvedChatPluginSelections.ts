@@ -33,23 +33,6 @@ function parseJsonKey(key: string | null): unknown {
   }
 }
 
-/**
- * Read-only resolution of the plugin selections that apply to one worktree
- * chat. Chats that inherit default plugins (worktree and cowork chats) resolve
- * their effective set: the chat's own selections plus the project defaults
- * (scoped override, else the project's; none for a chat written before they
- * were live, see `chatInheritsProjectDefaults`) and the hydrated global
- * defaults the project did not turn off, minus the defaults the chat turned
- * off. Purpose-built surfaces keep the chat
- * resolution order: chat tab override, then worktree default, then project
- * default. Selections are compared via JSON keys so consumers (typically
- * `useDetectedMcpServers`) only refetch on structural changes; Zustand's
- * Object.is would otherwise miss equal-but-new selection objects.
- *
- * `chatId === null` resolves the worktree's active tab; passing `null`
- * project/worktree ids yields `null` (callers with an optional selection can
- * keep hook order stable).
- */
 export function useResolvedChatPluginSelections(
   projectId: string | null,
   worktreeId: string | null,
@@ -58,8 +41,6 @@ export function useResolvedChatPluginSelections(
   const worktreeKey = `${projectId ?? ''}/${worktreeId ?? ''}`;
   const inherits =
     projectId !== null && chatSurfaceUsesGlobalPluginDefaults(projectId);
-  // The chat whose selections apply: `chatId`, else the worktree's active
-  // tab. Its selectors run only when that chat's tab changes.
   const activeTabId = useWorktreeChatRenderState(
     worktreeKey,
     (chatState) => chatState?.activeTabId,
@@ -109,8 +90,6 @@ export function useResolvedChatPluginSelections(
     )?.disabledGlobalPluginSelections;
     return tombstones ? JSON.stringify(tombstones) : null;
   });
-  // In an organization's workspace a person's global connectors stay out
-  // (CAN-6230); the owner binding keeps its identity until that row changes.
   const scopeWorkspaceId =
     inherits && projectId !== null && worktreeId !== null
       ? connectorScopeWorkspaceId(projectId, worktreeId)
@@ -120,7 +99,6 @@ export function useResolvedChatPluginSelections(
       ? undefined
       : state.projects.find((p) => p.id === scopeWorkspaceId)?.owner,
   );
-  // The organization's shared set, as the turn resolves it (CAN-6237).
   const organizationLayer = useOrganizationLayer(
     inherits ? projectId : null,
     worktreeId,

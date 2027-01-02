@@ -19,14 +19,12 @@ export type ProviderProcessHostRequest =
       env: Record<string, string | undefined>;
       owner: ProviderProcessOwner;
       stdin?: ProviderProcessStdin;
-      /** CAN-6726: also stop traced descendants that left the child's group. */
       reapDescendantGroups?: boolean;
       windowsVerbatimArguments?: boolean;
     }
   | { type: 'stdin'; requestId: string; dataBase64: string }
   | { type: 'stdin-end'; requestId: string }
   | { type: 'stop'; requestId: string; graceMs: number }
-  /** CAN-6738: record the child's escaped descendants for the reap at stop. */
   | { type: 'record-descendants'; requestId: string }
   | { type: 'stdout-ack'; requestId: string; bytes: number }
   | { type: 'shutdown' };
@@ -48,7 +46,6 @@ export type ProviderProcessHostResponse =
       code: number | null;
       signal: NodeJS.Signals | null;
     }
-  /** CAN-6738: the descendant cleanup of a reaping child's stop, after its close. */
   | {
       type: 'stopped';
       requestId: string;

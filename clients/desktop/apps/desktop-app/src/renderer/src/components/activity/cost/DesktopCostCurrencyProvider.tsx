@@ -6,11 +6,6 @@ import {
 } from '@canopy/ui-shared/components/cost';
 import { useAiCreditsOnlyBilling } from '@/hooks/useAiCreditsOnlyBilling';
 
-/**
- * The units this desktop's cost views show amounts in (CAN-6180): AI Credits
- * work in credits with USD alongside, and every amount in credits, never
- * USD, for an account that bills every turn to AI Credits (CAN-5028).
- */
 export function DesktopCostCurrencyProvider({
   children,
 }: {

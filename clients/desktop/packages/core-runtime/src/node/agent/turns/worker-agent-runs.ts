@@ -74,15 +74,12 @@ export function createWorkerAgentRunHandlers(options: {
   };
 }
 
-/** Applies one control to a turn run this worker serves (CAN-9115). */
 export interface TurnControlWorker {
-  /** `markDispatched` once the control has left this process (CAN-9909 S2b-ii). */
   control(
     params: WorkerAgentTurnControlParams,
     signal: AbortSignal,
     markDispatched?: () => void,
   ): Promise<WorkerAgentTurnControlResult>;
-  /** Absent, every steer is refused as unavailable (CAN-9909 S1). */
   steer?(
     params: WorkerAgentTurnSteerParams,
     signal: AbortSignal,
@@ -132,11 +129,6 @@ export function steeringUnavailableError(): CanopyOperationError {
   });
 }
 
-/**
- * `worker.agent.turn.control` and `worker.agent.turn.steer` for the runs this
- * worker serves. Without `steer` a steer is refused as unavailable, so core
- * delivers the input as an ordinary queued message.
- */
 export function createWorkerAgentTurnControlHandlers(options: {
   controls: TurnControlWorker;
 }): WorkerAgentTurnControlHandlers {
@@ -151,8 +143,7 @@ export function createWorkerAgentTurnControlHandlers(options: {
     instructions: {
       'worker.agent.turn.steer': (params, context) =>
         steer
-          ? // Keyed by the attempt: one attempt reaches the provider once.
-            steers.run(
+          ? steers.run(
               {
                 ...context,
                 metadata: {

@@ -9,6 +9,7 @@ import {
   type ChatCommandResult,
 } from '@canopy/desktop-shared/types';
 import { isBotProjectId } from '@canopy/protocol/chat-targets';
+import { STEER_REQUEUED_REASON } from '@canopy/core-runtime/node/chat/host/queue/receipt-reasons';
 import {
   canonicalSource,
   AgentChatSendError,
@@ -29,6 +30,7 @@ import {
 } from '../project-discovery/chat-target';
 import type { ProjectDiscoveryCaller } from '../project-discovery';
 import { DiscoveryError } from '../project-discovery/errors';
+import { isMessageQueued } from '../project-discovery/runtime-state';
 import { getActiveDesktopRuntime } from '../canopy-runtime/desktop-runtime';
 import { LOCAL_DESKTOP_AUTHORITY_ID } from '../canopy-runtime/desktop-runtime-identity';
 import {
@@ -41,13 +43,31 @@ type SteeringActor = Awaited<ReturnType<typeof resolveAgentSenderIdentity>>;
 
 const STEERING_UNAVAILABLE =
   "The queued message can't be steered now. It stays queued.";
+const STEERING_UNCONFIRMED =
+  "The queued message wasn't confirmed as steered or still queued. Check the chat before you send it again.";
 
-/** Promote an existing input without replacing its captured sender context. */
+async function steerRefusal(
+  scope: { workspaceId: string; worktreeId: string; chatId: string },
+  queuedMessageId: string,
+  reason?: string,
+): Promise<AgentChatSendError> {
+  if (reason === STEER_REQUEUED_REASON)
+    return new AgentChatSendError('missing_capability', reason);
+  const queued = await isMessageQueued(
+    scope.workspaceId,
+    scope.worktreeId,
+    scope.chatId,
+    queuedMessageId,
+  ).catch(() => false);
+  return queued
+    ? new AgentChatSendError('missing_capability', STEERING_UNAVAILABLE)
+    : new AgentChatSendError('target_not_ready', STEERING_UNCONFIRMED);
+}
+
 export async function dispatchAgentChatSteer(
   action: ProjectsSteerQueuedMessageAction,
   context: {
     caller: TrustedSendCaller;
-    /** Host-step replays: the steer's fixed command ID. */
     fixedIds?: Pick<AgentSendFixedIds, 'steerCommandId'>;
   },
 ): Promise<SteeredInputReceipt> {
@@ -96,8 +116,6 @@ async function steer(
   let steeringActor: () => Promise<SteeringActor>;
   if (trustedCaller.kind === 'pipeline') {
     caller = pipelineDiscoveryCaller(trustedCaller.source);
-    // A pipeline's actor is its captured identity, with no I/O; the queue
-    // checks at claim time that it steers only its own row.
     const actor = pipelineSenderIdentity(trustedCaller.source);
     steeringActor = (): Promise<SteeringActor> => Promise.resolve(actor);
   } else {
@@ -156,7 +174,6 @@ async function steer(
       'target_not_ready',
       'Chat command dispatch is unavailable.',
     );
-  // A host-step replay of an applied steer does not steer again.
   const replayed = fixedCommandId
     ? await port.getCommandReceipt?.(envelope)
     : undefined;
@@ -166,7 +183,6 @@ async function steer(
         replayed.workflowSteerRefusal,
         replayed.reason,
       );
-    // D11: before any effect, the author's chat and owner must still hold.
     if (!replayed?.workflowSteerPending)
       await revalidatePipelineAgentOrigin(
         trustedCaller.source.agentOrigin,
@@ -182,7 +198,6 @@ async function steer(
       address: target.address,
       queuedMessageId: action.queuedMessageId,
       disposition: 'steered',
-      // The command receipt keeps no time; the host journal holds the first.
       steeredAt: new Date().toISOString(),
     };
   let result: ChatCommandResult;
@@ -198,10 +213,8 @@ async function steer(
       }),
     );
   } catch (error) {
-    // Authorization refusals map like acceptance ones; other queue refusals
-    // restore the row before the durable claim.
     if (isAgentSenderContextError(error)) throw error;
-    throw new AgentChatSendError('missing_capability', STEERING_UNAVAILABLE);
+    throw await steerRefusal(target.scope, action.queuedMessageId);
   }
   if (result.outcome === 'applied' || result.outcome === 'already_applied')
     return {
@@ -211,7 +224,11 @@ async function steer(
       steeredAt: new Date().toISOString(),
     };
   if (result.outcome === 'rejected')
-    throw new AgentChatSendError('missing_capability', STEERING_UNAVAILABLE);
+    throw await steerRefusal(
+      target.scope,
+      action.queuedMessageId,
+      result.reason,
+    );
   throw new AgentChatSendError(
     result.outcome === 'not_found' ? 'not_found' : 'target_not_ready',
     result.reason ?? 'The target refused this input.',

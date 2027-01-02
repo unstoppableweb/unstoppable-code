@@ -1,4 +1,3 @@
-/** Compatibility path: these helpers live in `@canopy/protocol/preferences`. */
 export {
   UI_SCALE_MIN,
   UI_SCALE_MAX,

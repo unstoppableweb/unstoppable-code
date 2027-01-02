@@ -178,8 +178,6 @@ function DeferredMarkdownMathComponent({
     const element = containerRef.current;
     if (!element) return;
     ensureMathCopyListener(element.ownerDocument);
-    // Pulled-out panels move mounted content into another document without
-    // remounting; install the copy listener there too.
     const host = element.closest(`[${PANEL_CONTENT_HOST_ATTRIBUTE}]`);
     if (!host) return;
     const onAdopted = (): void => ensureMathCopyListener(element.ownerDocument);

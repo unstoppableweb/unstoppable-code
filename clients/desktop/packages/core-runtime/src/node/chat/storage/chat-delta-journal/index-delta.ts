@@ -1,23 +1,3 @@
-/**
- * Order-preserving structural deltas between two versions of a scope's
- * live, archive and recovery indexes.
- *
- * A journal record carries only what changed. Applying a delta to the indexes
- * it was computed from reproduces the later indexes exactly, including object
- * key order, so a checkpoint serializes to the same bytes the version 2 write
- * path produces for the same state.
- *
- * Transcript descriptors (`transcript` on a chat entry) are never recorded:
- * they are derived from the transcript files when a checkpoint or reader
- * materializes the scope. A delta keeps each entry's `transcript` key in
- * place; a newly inserted entry carries `null` there, which
- * {@link restoreTranscriptDescriptors} replaces with the chat's previous
- * descriptor, exactly as the version 2 backend carries descriptors by id.
- *
- * Values follow JSON semantics: a key whose value is `undefined`, a function
- * or a symbol is absent; a non-finite number is `null`. Only plain data is
- * accepted.
- */
 import type { TranscriptDescriptor } from '@canopy/agent-transcript/transcript-storage';
 import { isRecord } from '../../../type-guards';
 
@@ -29,13 +9,6 @@ export type JsonValue =
   | JsonValue[]
   | { [key: string]: JsonValue };
 
-/**
- * `s`: replace the value. `c`: change these keys; with `o`, the result has
- * exactly the keys of `o` in that order, otherwise the previous keys minus
- * `d` keep their order and keys new to `c` follow. `a`: rebuild an array
- * from copied runs (`k`: start, count), new values (`v`) and patched
- * elements (`p`: previous index, patch).
- */
 export type ValuePatch =
   | { s: JsonValue }
   | { c: { [key: string]: ValuePatch }; d?: string[] }
@@ -53,7 +26,6 @@ export interface IndexDelta {
   recovery?: ValuePatch;
 }
 
-/** Indexes as the delta sees them: chat entries carry a descriptor. */
 export interface DescribedIndexes {
   live: { tabs: Array<{ id: string; transcript: TranscriptDescriptor }> };
   archive: {
@@ -70,7 +42,6 @@ const EMPTY_DESCRIPTOR: TranscriptDescriptor = {
   hasActiveSidecar: false,
 };
 
-/** Where in the index tree a value sits; only chat entries mask a key. */
 type Shape =
   | 'any'
   | 'live'
@@ -105,8 +76,6 @@ function masked(shape: Shape, key: string): boolean {
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   if (!isRecord(value) || Array.isArray(value)) return false;
-  // Any realm's Object.prototype (or none): a structured clone or a parse in
-  // another context is still plain data; a class instance is not.
   const prototype: unknown = Object.getPrototypeOf(value);
   if (
     prototype !== null &&
@@ -128,7 +97,6 @@ function omitted(value: unknown): boolean {
   );
 }
 
-/** Own keys JSON serializes, in serialization order. */
 function jsonKeys(value: Record<string, unknown>): string[] {
   return Object.keys(value).filter((key) => !omitted(value[key]));
 }
@@ -146,7 +114,6 @@ function define(target: object, key: string, value: unknown): void {
   });
 }
 
-/** The JSON form of an in-memory value, with entry descriptors masked. */
 function toJson(value: unknown, shape: Shape): JsonValue {
   if (value === null || omitted(value)) return null;
   if (typeof value === 'boolean' || typeof value === 'string') return value;
@@ -198,7 +165,6 @@ function equalObjects(
   return true;
 }
 
-/** Whether two values serialize identically, ignoring masked descriptors. */
 function jsonEqual(a: unknown, b: unknown, shape: Shape): boolean {
   if (a === b) return true;
   const aNull = a === null || omitted(a);
@@ -230,12 +196,40 @@ function identity(shape: Shape, value: unknown): string {
   return `j${JSON.stringify(toJson(value, shape))}`;
 }
 
+const MAX_WINDOW_SLIDE = 16;
+
+function diffSlidWindow(
+  previous: readonly unknown[],
+  next: readonly unknown[],
+): ValuePatch | undefined {
+  const start = previous.indexOf(next[0]);
+  const kept = previous.length - start;
+  if (start < 0 || start > MAX_WINDOW_SLIDE || kept > next.length)
+    return undefined;
+  for (let index = 0; index < kept; index += 1)
+    if (
+      typeof next[index] !== 'string' ||
+      previous[start + index] !== next[index]
+    )
+      return undefined;
+  const added: { v: string }[] = [];
+  for (const value of next.slice(kept)) {
+    if (typeof value !== 'string') return undefined;
+    added.push({ v: value });
+  }
+  for (const dropped of previous.slice(0, start))
+    if (typeof dropped !== 'string' || next.includes(dropped)) return undefined;
+  return { a: [{ k: [start, kept] }, ...added] };
+}
+
 function diffArray(
   previous: unknown[],
   next: unknown[],
   shape: Shape,
 ): ValuePatch {
   const element = elementShape(shape);
+  const slid = element === 'any' ? diffSlidWindow(previous, next) : undefined;
+  if (slid) return slid;
   const byIdentity = new Map<string, number[]>();
   previous.forEach((value, index) => {
     const key = identity(element, value);
@@ -334,7 +328,6 @@ function diffValue(
   return { s: toJson(next, shape) };
 }
 
-/** The change from `previous` to `next`; descriptors are never recorded. */
 export function diffChatIndexes(
   previous: DescribedIndexes,
   next: DescribedIndexes,
@@ -409,11 +402,6 @@ function applyValue(previous: unknown, patch: ValuePatch): unknown {
   return applyObject(previous, patch.c, undefined, patch.d ?? []);
 }
 
-/**
- * Apply a delta. The result shares unchanged values with `previous`, which is
- * never modified. Entries the delta inserted carry a `null` descriptor until
- * {@link restoreTranscriptDescriptors} runs.
- */
 export function applyChatIndexDelta(
   previous: DescribedIndexes,
   delta: IndexDelta,
@@ -441,10 +429,6 @@ function withDescriptor(
   };
 }
 
-/**
- * Give every inserted entry (descriptor `null`) the descriptor its chat had
- * in `previous`, or an empty one for a new chat, keeping key positions.
- */
 export function restoreTranscriptDescriptors(
   applied: { live: unknown; archive: unknown; recovery: unknown },
   previous: DescribedIndexes,

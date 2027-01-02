@@ -1,3 +1,4 @@
+import { standIn } from '@canopy/core-runtime/platform/testing';
 import {
   RemoteOperationService,
   type OperationLedgerTransport,
@@ -9,10 +10,9 @@ import {
 } from '../../agent-runs/background-service-refusal';
 import { TurnWorkerUnavailableError } from '../../agent-runs/turn-runs';
 import { TaskChatSettingsUnservedError } from '@canopy/core-runtime/node/chat/host/turn-edges/discovery-errors';
-import { OrdinarySteerFallbackError } from '../chat-input-delivery-coordinator';
 import { ChatSendAuthorizationRevokedError } from '../chat-dispatch-authorization';
 import { TurnAuthPreflightBlockedError } from '../../lib/auth-preflight-error';
-import { AutoModelRoutingInProgressError } from '../../model-routing/in-progress-error';
+import { ChatScopeDeletingError } from '../chat-scope-lifecycle';
 import type { ChatQueueEditRequest } from '@canopy/desktop-shared/types';
 import {
   createQueueHarness,
@@ -31,8 +31,6 @@ import {
   resetModelHarnessReadStateForTests,
 } from '../../models/model-harness-read-state';
 
-// An agent's retained terminal input is withdrawn through the chat state
-// service; its other members aren't reached here (CAN-8900).
 const mockCancelRetainedTerminalAgentInput = jest.fn<
   Promise<string>,
   [unknown, string]
@@ -56,13 +54,6 @@ afterEach(() => {
     Promise.resolve('not_found'),
   );
 });
-
-/*
- * CAN-6986: a send no background service could admit is refused, and Try
- * again never delivers it twice. Home's first send is refused without a queue
- * row, so its retry is the only send. A row refused while draining stays
- * queued, and each message is delivered once when the service is back.
- */
 
 const target = { projectId: 'ws-1', worktreeId: 'wt-1', chatId: 'chat-1' };
 
@@ -94,283 +85,191 @@ async function lateAdmission(): Promise<TurnWorkerUnavailableError> {
   }
 }
 
-interface ServiceOutage {
-  harness: QueueHarness;
-  /** Every dispatch, refused or not, by user message id. */
-  attempts: string[];
-  /** Dispatches the service admitted. */
-  delivered: string[];
-  restore(): void;
-}
-
-async function serviceDown(
-  refused: 'after save' | 'before save' = 'after save',
-): Promise<ServiceOutage> {
-  const late = await lateAdmission();
-  // A Cowork, Bot or Pipeline Editor row is refused before its prompt is
-  // saved; a worktree row's turn can also fail at admission after it.
-  const refusal =
-    refused === 'before save'
-      ? new BackgroundServiceRefusedBeforeSaveError(late.cause)
-      : late;
-  const attempts: string[] = [];
-  const delivered: string[] = [];
-  let down = true;
-  const harness = createQueueHarness({
-    dispatch: (request) => {
-      attempts.push(request.userMessageId);
-      if (down) return Promise.reject(refusal);
-      delivered.push(request.userMessageId);
-      return Promise.resolve();
-    },
-  });
-  return {
-    harness,
-    attempts,
-    delivered,
-    restore: (): void => {
-      down = false;
-    },
-  };
-}
-
-function queuedRowIds(harness: QueueHarness): string[] {
+function rowIds(harness: QueueHarness): string[] {
   return harness.service
     .getWorktreeSnapshots('ws-1', 'wt-1')
     .filter((event) => event.chatId === 'chat-1')
     .flatMap((event) => event.queue.map((message) => message.id));
 }
 
-describe('a send refused while the background service is down (CAN-6986)', () => {
-  it.each([
-    ['a new message id', 'm2'],
-    ['the same message id', 'm1'],
-  ])(
-    "delivers Home's retry once, with %s, and keeps no row",
-    async (_label, retryId) => {
-      const outage = await serviceDown();
-      const { harness } = outage;
-
-      const refused = await harness.service
-        .submit(queuedRequest(target, 'm1'), 'desktop')
-        .then(
-          () => null,
-          (error: unknown) => error,
-        );
-      expect(isBackgroundServiceNotRunning(refused)).toBe(true);
-      await harness.flush();
-      expect(queuedRowIds(harness)).toEqual([]);
-
-      outage.restore();
-      await harness.service.submit(queuedRequest(target, retryId), 'desktop');
-      await harness.flush();
-      harness.finishTurn(target);
-      await harness.flush();
-
-      expect(outage.attempts).toEqual(['m1', retryId]);
-      expect(outage.delivered).toEqual([retryId]);
-      expect(queuedRowIds(harness)).toEqual([]);
-    },
-  );
-
-  it.each(['after save', 'before save'] as const)(
-    'keeps a row refused %s while draining, and delivers each message once',
-    async (refused) => {
-      const outage = await serviceDown(refused);
-      const { harness } = outage;
-      harness.service.hydratePersistedInput(
-        queuedRequest(target, 'queued'),
-        'queued',
-        'desktop',
-        1,
-      );
-      harness.service.releaseInputOwnership(target);
-      await harness.flush();
-      expect(outage.attempts).toEqual(['queued']);
-      expect(queuedRowIds(harness)).toEqual(['queued']);
-
-      outage.restore();
-      await harness.service.submit(queuedRequest(target, 'next'), 'desktop');
-      await harness.flush();
-      harness.finishTurn(target);
-      await harness.flush();
-      harness.finishTurn(target);
-      await harness.flush();
-
-      expect(outage.delivered).toEqual(['queued', 'next']);
-      expect(queuedRowIds(harness)).toEqual([]);
-    },
-  );
-
-  // Another device that can't read the refusal gets a failed call and sends
-  // again, with the same message or a new one.
-  it.each([
-    ['before the service is back', 'the same message id', true, 'r1'],
-    ['before the service is back', 'a new message id', true, 'r2'],
-    ['after the service is back', 'the same message id', false, 'r1'],
-    ['after the service is back', 'a new message id', false, 'r2'],
-  ])(
-    "delivers a controller's re-send %s once, with %s, and keeps no row",
-    async (_when, _id, resendWhileDown, resendId) => {
-      const outage = await serviceDown();
-      const { harness } = outage;
-      const send = (userMessageId: string): Promise<unknown> =>
-        harness.service
-          .submit(queuedRequest(target, userMessageId), 'portal')
-          .then(
-            () => null,
-            (error: unknown) => error,
-          );
-
-      expect(isBackgroundServiceNotRunning(await send('r1'))).toBe(true);
-      await harness.flush();
-      expect(queuedRowIds(harness)).toEqual([]);
-      if (resendWhileDown) {
-        expect(isBackgroundServiceNotRunning(await send(resendId))).toBe(true);
-        await harness.flush();
-        expect(queuedRowIds(harness)).toEqual([]);
-      }
-
-      outage.restore();
-      await harness.flush();
-      expect(outage.delivered).toEqual([]);
-      expect(await send(resendId)).toBeNull();
-      await harness.flush();
-      harness.finishTurn(target);
-      await harness.flush();
-
-      expect(outage.delivered).toEqual([resendId]);
-      expect(queuedRowIds(harness)).toEqual([]);
-    },
-  );
-});
-
-// CAN-10147: under the daemon chat route a served chat's committed plugins are
-// not main's to read. The refusal parks the row once instead of re-draining
-// it every 500 ms, and nothing is sent.
-describe("a queued row whose chat's settings another host serves (CAN-10147)", () => {
-  it('keeps the row, reads once and sends nothing', async () => {
-    let reads = 0;
-    const harness = createQueueHarness({
-      readCommittedPluginSelections: () => {
-        reads += 1;
-        return Promise.reject(new TaskChatSettingsUnservedError());
-      },
-    });
+async function drain(harness: QueueHarness, ...ids: string[]): Promise<void> {
+  ids.forEach((id, index) =>
     harness.service.hydratePersistedInput(
-      queuedRequest(target, 'queued'),
-      'queued',
+      queuedRequest(target, id),
+      id,
       'desktop',
-      1,
-    );
-    harness.service.releaseInputOwnership(target);
-    await harness.flush();
-    expect(reads).toBe(1);
-    expect(harness.dispatches).toEqual([]);
-    expect(queuedRowIds(harness)).toEqual(['queued']);
-  });
-});
-
-// CAN-4706: a row refused because main hasn't read the model harness
-// assignments is retired at once with the refusal, never parked, so later
-// sends to the chat are not held behind it. Its prompt stays as a failed turn
-// (CAN-10446), for the user to resend after the read.
-describe('a queued row refused while main has not read the harness assignments (CAN-4706)', () => {
-  afterEach(() => {
-    resetModelHarnessReadStateForTests();
-  });
-
-  it.each([
-    ['a transient', false, MODEL_HARNESS_ASSIGNMENTS_UNAVAILABLE_FOR_SEND],
-    ['a persistent', true, MODEL_HARNESS_ASSIGNMENTS_UNAVAILABLE_REPAIR],
-  ] as const)(
-    'retires the row at once under %s unread, keeping its prompt, and sends the row behind it',
-    async (_label, persistent, message) => {
-      markModelHarnessAssignmentsUnread();
-      const attempts: string[] = [];
-      const delivered: string[] = [];
-      const harness = createQueueHarness({
-        dispatch: (request) => {
-          attempts.push(request.userMessageId);
-          if (request.userMessageId === 'gateway')
-            return Promise.reject(
-              new Error('send failed', {
-                cause: new ModelHarnessAssignmentsRefusedBeforeSaveError(
-                  persistent,
-                ),
-              }),
-            );
-          delivered.push(request.userMessageId);
-          return Promise.resolve();
-        },
-      });
-      for (const id of ['gateway', 'native'])
-        harness.service.hydratePersistedInput(
-          queuedRequest(target, id),
-          id,
-          'desktop',
-          1,
-        );
-      harness.service.releaseInputOwnership(target);
-      await harness.flush();
-      expect(attempts).toEqual(['gateway', 'native']);
-      expect(delivered).toEqual(['native']);
-      expect(queuedRowIds(harness)).toEqual([]);
-      expect(
-        harness.persisted.some(
-          ({ mutation }) =>
-            mutation?.type === 'cancel' &&
-            mutation.request.userMessageId === 'gateway' &&
-            mutation.keepPromptAsFailed === true &&
-            mutation.lastErrorMessage === message,
-        ),
-      ).toBe(true);
-
-      // Never parked: the first read retries nothing.
-      markModelHarnessAssignmentsRead();
-      await harness.flush();
-      expect(attempts).toEqual(['gateway', 'native']);
-    },
+      index + 1,
+    ),
   );
-});
+  harness.service.releaseInputOwnership(target);
+  await harness.flush();
+}
 
-it.each(['accepted', 'unpaired', 'refused', 'save failed', 'stopped'] as const)(
-  'retries a parked row only after an accepted Steer fallback (%s)',
-  async (outcome) => {
-    let paired = true;
+async function finishTurn(harness: QueueHarness): Promise<void> {
+  harness.finishTurn(target);
+  await harness.flush();
+}
+
+describe('sending while the background service is down', () => {
+  function serviceDown(refusal: Error): {
+    harness: QueueHarness;
+    attempts: string[];
+    delivered: string[];
+    service: { down: boolean };
+  } {
     const attempts: string[] = [];
-    const sent: string[] = [];
+    const delivered: string[] = [];
+    const service = { down: true };
     const harness = createQueueHarness({
       dispatch: (request) => {
         attempts.push(request.userMessageId);
-        if (attempts.length === 1)
-          return Promise.reject(new TurnAuthPreflightBlockedError([]));
-        sent.push(request.userMessageId);
+        if (service.down) return Promise.reject(refusal);
+        delivered.push(request.userMessageId);
         return Promise.resolve();
       },
-      steerQueued: () => {
-        if (outcome === 'refused')
-          return Promise.reject(new Error('Steer refused'));
-        if (outcome === 'unpaired') paired = false;
-        if (outcome === 'save failed')
-          harness.failNextPersistence(new Error('Restore failed'));
-        if (outcome === 'stopped')
-          harness.service.invalidatePendingInputOperations(target);
-        return Promise.reject(new OrdinarySteerFallbackError());
+    });
+    return { harness, attempts, delivered, service };
+  }
+
+  it.each([
+    ['desktop', 'the same message', 'm1'],
+    ['portal', 'a new message', 'm2'],
+  ] as const)(
+    'refuses each send without queueing it, and delivers a retry from %s as %s once',
+    async (origin, _name, retryId) => {
+      const { harness, attempts, delivered, service } = serviceDown(
+        await lateAdmission(),
+      );
+      for (const id of ['m1', retryId]) {
+        const refused = await harness.service
+          .submit(queuedRequest(target, id), origin)
+          .catch((error: unknown) => error);
+        expect(isBackgroundServiceNotRunning(refused)).toBe(true);
+        await harness.flush();
+        expect(rowIds(harness)).toEqual([]);
+      }
+      service.down = false;
+      await harness.flush();
+      expect(delivered).toEqual([]);
+      await harness.service.submit(queuedRequest(target, retryId), origin);
+      await harness.flush();
+      await finishTurn(harness);
+      expect(attempts).toEqual(['m1', retryId, retryId]);
+      expect(delivered).toEqual([retryId]);
+      expect(rowIds(harness)).toEqual([]);
+    },
+  );
+
+  it.each(['after', 'before'])(
+    'keeps a queued message refused %s it was saved, and delivers it once, in order',
+    async (saved) => {
+      const late = await lateAdmission();
+      const { harness, attempts, delivered, service } = serviceDown(
+        saved === 'before'
+          ? new BackgroundServiceRefusedBeforeSaveError(late.cause)
+          : late,
+      );
+      await drain(harness, 'queued');
+      expect(attempts).toEqual(['queued']);
+      expect(rowIds(harness)).toEqual(['queued']);
+      service.down = false;
+      await harness.service.submit(queuedRequest(target, 'next'), 'desktop');
+      await harness.flush();
+      await finishTurn(harness);
+      await finishTurn(harness);
+      expect(delivered).toEqual(['queued', 'next']);
+      expect(rowIds(harness)).toEqual([]);
+    },
+  );
+});
+
+it("keeps a queued message, without trying again, while another device holds the chat's settings", async () => {
+  let reads = 0;
+  const harness = createQueueHarness({
+    readCommittedPluginSelections: () => {
+      reads += 1;
+      return Promise.reject(new TaskChatSettingsUnservedError());
+    },
+  });
+  await drain(harness, 'queued');
+  expect(reads).toBe(1);
+  expect(harness.dispatches).toEqual([]);
+  expect(rowIds(harness)).toEqual(['queued']);
+});
+
+it.each([
+  ['not read yet', false, MODEL_HARNESS_ASSIGNMENTS_UNAVAILABLE_FOR_SEND],
+  ['damaged', true, MODEL_HARNESS_ASSIGNMENTS_UNAVAILABLE_REPAIR],
+] as const)(
+  'fails a queued message once, keeping its text, when model settings are %s, and sends the next',
+  async (_name, persistent, lastErrorMessage) => {
+    markModelHarnessAssignmentsUnread();
+    const attempts: string[] = [];
+    const cause = new ModelHarnessAssignmentsRefusedBeforeSaveError(persistent);
+    const harness = createQueueHarness({
+      dispatch: ({ userMessageId }) => {
+        attempts.push(userMessageId);
+        return userMessageId === 'gateway'
+          ? Promise.reject(new Error('send failed', { cause }))
+          : Promise.resolve();
       },
     });
-    const { service } = harness;
-    for (const id of ['first', 'next'])
-      service.hydratePersistedInput(
-        queuedRequest(target, id),
-        id,
-        'desktop',
-        1,
-      );
-    service.releaseInputOwnership(target);
+    await drain(harness, 'gateway', 'native');
+    markModelHarnessAssignmentsRead();
     await harness.flush();
+    resetModelHarnessReadStateForTests();
+    expect(attempts).toEqual(['gateway', 'native']);
+    expect(rowIds(harness)).toEqual([]);
+    const ofGateway: unknown = expect.objectContaining({
+      userMessageId: 'gateway',
+    });
+    expect(harness.persisted.map(({ mutation }) => mutation)).toContainEqual(
+      expect.objectContaining({
+        type: 'cancel',
+        request: ofGateway,
+        keepPromptAsFailed: true,
+        lastErrorMessage,
+      }),
+    );
+  },
+);
+
+it.each([
+  ['falls back to an ordinary send', undefined],
+  ['loses its pairing', ChatSendAuthorizationRevokedError],
+  ['is refused', 'Steer refused'],
+  ['cannot be saved', 'Restore failed'],
+  ['is stopped', undefined],
+] as const)(
+  'sends a message parked for sign-in after Steer only when it was accepted: Steer %s',
+  async (outcome, error) => {
+    let paired = true;
+    const attempts: string[] = [];
+    const harness = createQueueHarness({
+      dispatch: (request) => {
+        attempts.push(request.userMessageId);
+        return attempts.length === 1
+          ? Promise.reject(new TurnAuthPreflightBlockedError([]))
+          : Promise.resolve();
+      },
+      steerQueued: () => {
+        if (outcome === 'is refused')
+          return Promise.reject(new Error('Steer refused'));
+        if (outcome === 'loses its pairing') paired = false;
+        if (outcome === 'cannot be saved')
+          harness.failNextPersistence(new Error('Restore failed'));
+        if (outcome === 'is stopped')
+          harness.service.invalidatePendingInputOperations(target);
+        return Promise.reject(
+          Object.assign(new Error('Steering is no longer available.'), {
+            fallback: 'ordinary',
+          }),
+        );
+      },
+    });
+    await drain(harness, 'first', 'next');
     expect(attempts).toEqual(['first']);
-    const steer = service.steer(
+    const steer = harness.service.steer(
       target,
       'first',
       {
@@ -381,402 +280,466 @@ it.each(['accepted', 'unpaired', 'refused', 'save failed', 'stopped'] as const)(
       undefined,
       () => paired,
     );
-    if (outcome === 'accepted') {
-      await expect(steer).resolves.toBe('applied');
-      await harness.flush();
-      expect(sent).toEqual(['first']);
-      harness.finishTurn(target);
-      await harness.flush();
-      harness.finishTurn(target);
-      await harness.flush();
-      expect(sent).toEqual(['first', 'next']);
-      expect(queuedRowIds(harness)).toEqual([]);
-    } else {
-      if (outcome === 'unpaired')
-        await expect(steer).rejects.toBeInstanceOf(
-          ChatSendAuthorizationRevokedError,
-        );
-      if (outcome === 'refused')
-        await expect(steer).rejects.toThrow('Steer refused');
-      if (outcome === 'save failed')
-        await expect(steer).rejects.toThrow('Restore failed');
-      if (outcome === 'stopped') await expect(steer).resolves.toBe('busy');
-      service.releaseInputOwnership(target);
-      await harness.flush();
-      expect(attempts).toEqual(['first']);
-      expect(queuedRowIds(harness)).toEqual(['first', 'next']);
+    if (error) await expect(steer).rejects.toThrow(error);
+    else
+      await expect(steer).resolves.toBe(
+        outcome === 'is stopped' ? 'busy' : 'applied',
+      );
+    const accepted = outcome === 'falls back to an ordinary send';
+    if (!accepted) harness.service.releaseInputOwnership(target);
+    await harness.flush();
+    expect(attempts).toEqual(accepted ? ['first', 'first'] : ['first']);
+    if (accepted) {
+      await finishTurn(harness);
+      await finishTurn(harness);
+      expect(attempts).toEqual(['first', 'first', 'next']);
     }
+    expect(rowIds(harness)).toEqual(accepted ? [] : ['first', 'next']);
   },
 );
 
-describe("a controller's Run now (chat:queue-force) authority over a queued row (CAN-9227)", () => {
-  /** What the next dispatch of the remote row does. */
-  type RemoteOutcome = 'park' | 'routing' | 'routing-revoke-a' | 'ok';
-
-  interface RunNowScenario {
-    harness: QueueHarness;
-    attempts: string[];
-    sent: string[];
-    pairing: { sender: boolean; a: boolean; b: boolean };
-    remoteRow: string;
-    /** The next guarded save unpairs B first, as a refusal at commit. */
-    revokeBAtNextGuardedSave(): void;
-    /** The next guarded save fails, for a reason other than pairing. */
-    failNextGuardedSave(): void;
-    /** The next save of any kind fails. */
-    failNextSave(): void;
-    finishAndFlush(): Promise<void>;
-  }
-
-  /**
-   * A remote sender's row and a local row behind it, through the queue's
-   * real refusal order: a guarded save runs its pairing check at the write
-   * boundary, as the chat state service does, and the dispatch checks the
-   * row's own sender. A `parked` row was parked (an auth-preflight refusal)
-   * before any Run now; a `queued` row waits behind a sign-in pause.
-   */
-  async function runNowScenario(
-    prePress: 'parked' | 'queued',
-    outcomes: RemoteOutcome[],
-  ): Promise<RunNowScenario> {
-    const attempts: string[] = [];
+it.each([
+  ['behind the one still waiting', false, [], 'first steered last'],
+  ['in front of the next once the first is sent', true, [], 'steered last'],
+  ['after the only one left', false, ['last'], 'first steered late'],
+  ['in front of a later one', true, ['last'], 'steered late'],
+])(
+  'puts a message whose Steer was refused after it was taken back %s',
+  async (_name, sendsFirst, cancelled, left) => {
     const sent: string[] = [];
-    const pairing = { sender: true, a: true, b: true };
-    let revokeB = false;
-    let failSave = false;
-    let failAnySave = false;
     const harness = createQueueHarness({
-      hasCommittedMessage: () => Promise.resolve(false),
-      persistRuntime: (...args) =>
-        new Promise<void>((resolve) => {
-          const write = args[7];
-          if (revokeB && write?.beforePublish) {
-            revokeB = false;
-            pairing.b = false;
-          }
-          if (failAnySave) {
-            failAnySave = false;
-            throw new Error('The queue could not be saved');
-          }
-          if (failSave && write?.beforePublish) {
-            failSave = false;
-            throw new Error('The queue could not be saved');
-          }
-          write?.beforePublish?.();
-          resolve();
-        }),
-      dispatch: (request) => {
-        // As the final dispatcher does, a send whose own sender is no longer
-        // paired is refused (this harness binds no turn ownership, so the
-        // queue issues it no dispatch authorization to refuse with).
-        if (request.userMessageId === 'remote' && !pairing.sender)
-          return Promise.reject(new ChatSendAuthorizationRevokedError());
-        attempts.push(request.userMessageId);
-        const outcome =
-          request.userMessageId === 'remote'
-            ? (outcomes.shift() ?? 'ok')
-            : 'ok';
-        if (outcome === 'park')
-          return Promise.reject(new TurnAuthPreflightBlockedError([]));
-        if (outcome === 'routing-revoke-a') pairing.a = false;
-        if (outcome !== 'ok')
-          return Promise.reject(new AutoModelRoutingInProgressError());
-        sent.push(`${request.userMessageId}:${request.text}`);
+      dispatch: ({ userMessageId }) => {
+        sent.push(userMessageId);
         return Promise.resolve();
       },
+      steerQueued: async (_request, _queuedIds, _receipt, claimed) => {
+        claimed();
+        for (const id of cancelled) {
+          await harness.service.cancel(target, id);
+          harness.service.hydratePersistedInput(
+            queuedRequest(target, 'late'),
+            'late',
+            'desktop',
+            4,
+          );
+        }
+        if (sendsFirst) {
+          harness.service.releaseInputOwnership(target);
+          await harness.flush();
+        }
+        throw Object.assign(new Error('Steer refused'), {
+          returnedToQueue: true,
+        });
+      },
     });
-    await harness.service.pauseForAuthentication(target, 'sign-in');
-    await harness.service.submit(
+    if (!sendsFirst)
+      await harness.service.pauseForAuthentication(target, 'sign-in');
+    ['first', 'steered', 'last'].forEach((id, index) =>
+      harness.service.hydratePersistedInput(
+        queuedRequest(target, id),
+        id,
+        'desktop',
+        index + 1,
+      ),
+    );
+    await expect(
+      harness.service.steer(target, 'steered', {
+        commandId: 'steer',
+        outcome: 'applied',
+        entityId: target.chatId,
+      }),
+    ).rejects.toThrow('Steer refused');
+    expect(sent).toEqual(sendsFirst ? ['first'] : []);
+    expect(rowIds(harness).join(' ')).toBe(left);
+  },
+);
+
+describe('Run now from a paired device', () => {
+  it.each([
+    [
+      'sends the message, then the next',
+      'parked | ok | a:applied finish | remote remote next | 0',
+    ],
+    [
+      'still counts after a retry',
+      'parked | retry | a:retry flush finish | remote remote remote next | 0',
+    ],
+    [
+      'can be repeated here after the device is unpaired',
+      'parked | retry | a:retry -a flush me:applied finish | remote remote remote next | 0',
+    ],
+    [
+      'ends when the device is unpaired while a model is chosen',
+      'parked | retry-a | a:retry flush | remote remote | 2',
+    ],
+    [
+      'leaves an unparked message in its place once the device is unpaired',
+      'queued |  | a:busy -a signed-in finish | remote next | 0',
+    ],
+    [
+      'never sends for a sender who was unpaired',
+      'parked | retry | a:retry -sender flush | remote remote next | 0',
+    ],
+    [
+      'never sends when sender and device were both unpaired',
+      'parked | retry | a:retry -sender -a flush | remote remote next | 0',
+    ],
+    [
+      'still counts after another device was refused',
+      'parked | retry | a:retry b:revoked flush | remote remote remote | 1',
+    ],
+    [
+      'is not replaced by a device that was refused',
+      'parked | retry | a:retry b:revoked -a flush | remote remote | 2',
+    ],
+    [
+      'is not replaced when the other press was not saved',
+      'parked | retry | a:retry b:unsaved -a flush | remote remote | 2',
+    ],
+    [
+      'is replaced by another paired device',
+      'parked | retry retry | a:retry b:retry -a flush | remote remote remote remote | 1',
+    ],
+    [
+      'is replaced by a press on this computer',
+      'parked | retry retry | a:retry me:retry -a flush | remote remote remote remote | 1',
+    ],
+    [
+      'gives way to an edit made here',
+      'parked | retry | a:retry -a edit flush | remote remote edited | 1',
+    ],
+    [
+      'is unchanged by an edit that was not saved',
+      'parked | retry | a:retry -a edit:unsaved flush | remote remote | 2',
+    ],
+    [
+      'goes away with a cancelled message',
+      'parked | retry | a:retry cancel flush | remote remote next | 0',
+    ],
+    [
+      'does not beat low memory once the device is unpaired',
+      'queued |  | a:busy low-memory -a signed-in |  | 2',
+    ],
+  ])('%s', async (_name, flow) => {
+    const [before, answers = '', steps = '', sent, left] = flow.split(/ ?\| ?/);
+    const outcomes = answers.split(' ');
+    const attempts: string[] = [];
+    const saved: unknown[] = [];
+    const paired = { sender: true, a: true, b: true };
+    const next = { revokeB: false, failGuarded: false, fail: false };
+    let lowMemory = false;
+    const unsaved = 'The queue could not be saved';
+    const harness = createQueueHarness({
+      memoryHold: {
+        isHeld: () => lowMemory,
+        subscribe: () => (): undefined => undefined,
+      },
+      hasCommittedMessage: () => Promise.resolve(false),
+      persistRuntime: (...args) =>
+        new Promise((resolve) => {
+          const guard = args[7]?.beforePublish;
+          saved.push(...(args[4] ?? []));
+          if (guard && next.revokeB) paired.b = false;
+          if (next.fail || (guard && next.failGuarded)) {
+            next.fail = next.failGuarded = false;
+            throw new Error(unsaved);
+          }
+          guard?.();
+          resolve();
+        }),
+      dispatch: ({ userMessageId, text }) => {
+        const remote = userMessageId === 'remote';
+        if (remote && !paired.sender)
+          return Promise.reject(new ChatSendAuthorizationRevokedError());
+        attempts.push(text === 'edited' ? text : userMessageId);
+        const outcome = remote ? (outcomes.shift() ?? 'ok') : 'ok';
+        if (outcome === 'park')
+          return Promise.reject(new TurnAuthPreflightBlockedError([]));
+        if (outcome === 'retry-a') paired.a = false;
+        return outcome.startsWith('retry')
+          ? Promise.reject(new ChatScopeDeletingError())
+          : Promise.resolve();
+      },
+    });
+    const { service } = harness;
+    await service.pauseForAuthentication(target, 'sign-in');
+    await service.submit(
       queuedRequest(target, 'remote'),
       'desktop',
       undefined,
-      { canCommit: () => pairing.sender },
+      { canCommit: () => paired.sender },
     );
-    await harness.service.submit(queuedRequest(target, 'next'), 'desktop');
-    if (prePress === 'parked') {
+    await service.submit(queuedRequest(target, 'next'), 'desktop');
+    const signedIn = (): Promise<void> => {
+      service.releaseAuthenticationPause(target, 'sign-in');
+      return harness.flush();
+    };
+    if (before === 'parked') {
       outcomes.unshift('park');
-      harness.service.releaseAuthenticationPause(target, 'sign-in');
-      await harness.flush();
+      await signedIn();
       expect(attempts).toEqual(['remote']);
     }
-    const [remoteRow = ''] = queuedRowIds(harness);
-    return {
-      harness,
-      attempts,
-      sent,
-      pairing,
-      remoteRow,
-      revokeBAtNextGuardedSave: (): void => {
-        revokeB = true;
-      },
-      failNextGuardedSave: (): void => {
-        failSave = true;
-      },
-      failNextSave: (): void => {
-        failAnySave = true;
-      },
-      finishAndFlush: async (): Promise<void> => {
-        harness.finishTurn(target);
-        await harness.flush();
+    const [entryId = ''] = rowIds(harness);
+    const withForgedGrant = {
+      ...target,
+      entryId,
+      text: 'edited',
+      runNowGrant: {
+        controllerCheck: (): boolean => false,
+        prePress: 'parked',
       },
     };
-  }
+    const forged = standIn<ChatQueueEditRequest>(withForgedGrant);
 
-  const runNow = (
-    scenario: RunNowScenario,
-    controller?: 'a' | 'b',
-  ): Promise<unknown> =>
-    controller
-      ? scenario.harness.service.force(
+    for (const step of steps.split(' ')) {
+      const [who, result] = step.split(':');
+      if (who === 'a' || who === 'b' || who === 'me') {
+        next.revokeB = result === 'revoked';
+        next.failGuarded = result === 'unsaved';
+        const press = service.force(
           target,
-          scenario.remoteRow,
+          entryId,
           undefined,
           undefined,
-          () => scenario.pairing[controller],
-        )
-      : scenario.harness.service.force(target, scenario.remoteRow);
+          who === 'me' ? undefined : (): boolean => paired[who],
+        );
+        if (result === 'retry')
+          await expect(press).rejects.toBeInstanceOf(ChatScopeDeletingError);
+        else if (result === 'revoked')
+          await expect(press).rejects.toBeInstanceOf(
+            ChatSendAuthorizationRevokedError,
+          );
+        else if (result === 'unsaved')
+          await expect(press).rejects.toThrow(unsaved);
+        else await expect(press).resolves.toBe(result);
+      } else if (step === 'edit') await service.edit(forged);
+      else if (step === 'edit:unsaved') {
+        next.fail = true;
+        await expect(service.edit(forged)).rejects.toThrow(unsaved);
+      } else if (step === 'cancel')
+        await expect(service.cancel(target, entryId)).resolves.toBe('applied');
+      else if (step === '-a') paired.a = false;
+      else if (step === '-sender') paired.sender = false;
+      else if (step === 'low-memory') lowMemory = true;
+      else if (step === 'signed-in') await signedIn();
+      else if (step === 'finish') await finishTurn(harness);
+      else await harness.flush();
+    }
 
-  /** A's Run now, put back by an Auto routing retry: A's grant attaches. */
-  async function putBackByA(scenario: RunNowScenario): Promise<void> {
-    await expect(runNow(scenario, 'a')).rejects.toBeInstanceOf(
-      AutoModelRoutingInProgressError,
-    );
-  }
-
-  function neverSaved(scenario: RunNowScenario): void {
-    for (const write of scenario.harness.persisted)
-      for (const row of write.queuedMessages ?? [])
-        expect(row).not.toHaveProperty('runNowGrant');
-  }
-
-  it('1: sends the row when its dispatch commits, then the row behind it', async () => {
-    const scenario = await runNowScenario('parked', ['ok']);
-    await expect(runNow(scenario, 'a')).resolves.toBe('applied');
-    await scenario.finishAndFlush();
-    expect(scenario.attempts).toEqual(['remote', 'remote', 'next']);
-  });
-
-  it('2: keeps the grant through a retryable put-back, and sends on it', async () => {
-    const scenario = await runNowScenario('parked', ['routing']);
-    await putBackByA(scenario);
-    expect(queuedRowIds(scenario.harness)).toEqual([
-      scenario.remoteRow,
-      expect.any(String),
-    ]);
-    await scenario.harness.flush();
-    expect(scenario.attempts).toEqual(['remote', 'remote', 'remote']);
-    await scenario.finishAndFlush();
-    expect(scenario.attempts).toEqual(['remote', 'remote', 'remote', 'next']);
-  });
-
-  it('3: voids the grant of an unpaired controller: a row parked before the press parks again, whole', async () => {
-    const scenario = await runNowScenario('parked', ['routing']);
-    await putBackByA(scenario);
-    scenario.pairing.a = false;
-    await scenario.harness.flush();
-    expect(scenario.attempts).toEqual(['remote', 'remote']);
-    // Parked and whole: the row behind it waits, as behind any park.
-    expect(queuedRowIds(scenario.harness)).toEqual([
-      scenario.remoteRow,
-      expect.any(String),
-    ]);
-    neverSaved(scenario);
-    // This computer's own Run now then sends both.
-    await expect(runNow(scenario)).resolves.toBe('applied');
-    await scenario.finishAndFlush();
-    expect(scenario.sent).toEqual(['remote:queued remote', 'next:queued next']);
-  });
-
-  it('4: voids the grant of an unpaired controller: a row queued before the press goes back to queue order', async () => {
-    const scenario = await runNowScenario('queued', []);
-    // The press commits its dequeue, then the sign-in pause puts it back.
-    await expect(runNow(scenario, 'a')).resolves.toBe('busy');
-    scenario.pairing.a = false;
-    scenario.harness.service.releaseAuthenticationPause(target, 'sign-in');
-    await scenario.harness.flush();
-    // Sent on its own sender's authority, as without the press.
-    expect(scenario.attempts).toEqual(['remote']);
-    await scenario.finishAndFlush();
-    expect(scenario.attempts).toEqual(['remote', 'next']);
-  });
-
-  it.each([true, false])(
-    "5: cancels a revoked sender's row unsent, whatever the controller (paired: %s), and sends the row behind it",
-    async (controllerStays) => {
-      const scenario = await runNowScenario('parked', ['routing']);
-      await putBackByA(scenario);
-      scenario.pairing.sender = false;
-      scenario.pairing.a = controllerStays;
-      await scenario.harness.flush();
-      expect(scenario.attempts).toEqual(['remote', 'remote', 'next']);
-      expect(queuedRowIds(scenario.harness)).toEqual([]);
-    },
-  );
-
-  it.each([true, false])(
-    "6: keeps A's grant when B's Run now is refused before its dequeue commits (A paired: %s)",
-    async (aStays) => {
-      const scenario = await runNowScenario('parked', ['routing']);
-      await putBackByA(scenario);
-      scenario.revokeBAtNextGuardedSave();
-      await expect(runNow(scenario, 'b')).rejects.toBeInstanceOf(
-        ChatSendAuthorizationRevokedError,
-      );
-      scenario.pairing.a = aStays;
-      await scenario.harness.flush();
-      // A's grant still holds the row: sent on it while A is paired, parked
-      // again once A unpairs. B's refused press changed nothing.
-      expect(scenario.attempts).toEqual(
-        aStays ? ['remote', 'remote', 'remote'] : ['remote', 'remote'],
-      );
-    },
-  );
-
-  it("6c: keeps A's grant when B's dequeue save fails before it commits", async () => {
-    const scenario = await runNowScenario('parked', ['routing']);
-    await putBackByA(scenario);
-    scenario.failNextGuardedSave();
-    await expect(runNow(scenario, 'b')).rejects.toThrow(
-      'The queue could not be saved',
-    );
-    scenario.pairing.a = false;
-    await scenario.harness.flush();
-    // A's grant, not B's, still holds the row: it is void, so the row parks.
-    expect(scenario.attempts).toEqual(['remote', 'remote']);
-  });
-
-  it("7: B's committed Run now replaces A's grant", async () => {
-    const scenario = await runNowScenario('parked', ['routing', 'routing']);
-    await putBackByA(scenario);
-    await expect(runNow(scenario, 'b')).rejects.toBeInstanceOf(
-      AutoModelRoutingInProgressError,
-    );
-    scenario.pairing.a = false;
-    await scenario.harness.flush();
-    // B's grant holds the row now, and B is still paired.
-    expect(scenario.attempts).toEqual(['remote', 'remote', 'remote', 'remote']);
-  });
-
-  it('8: voids the grant of a controller unpaired during Auto routing at the next drain', async () => {
-    // The routed model's save is held to the same check in CAN-9216 (PR 2).
-    const scenario = await runNowScenario('parked', ['routing-revoke-a']);
-    await putBackByA(scenario);
-    await scenario.harness.flush();
-    expect(scenario.attempts).toEqual(['remote', 'remote']);
-    expect(queuedRowIds(scenario.harness)).toEqual([
-      scenario.remoteRow,
-      expect.any(String),
-    ]);
-  });
-
-  it("9: an edit is its own action: it detaches the grant, and a grant can't come from a request", async () => {
-    const scenario = await runNowScenario('parked', ['routing']);
-    await putBackByA(scenario);
-    scenario.pairing.a = false;
-    await scenario.harness.service.edit({
-      ...target,
-      entryId: scenario.remoteRow,
-      text: 'edited',
-      // A forged grant is ignored: none is taken from a request.
-      runNowGrant: { controllerCheck: () => false, prePress: 'parked' },
-    } as unknown as ChatQueueEditRequest);
-    await scenario.harness.flush();
-    expect(scenario.sent).toEqual(['remote:edited']);
-    neverSaved(scenario);
-  });
-
-  it("9b: a local edit whose save fails leaves the row's grant, so an unpaired controller's grant is still void", async () => {
-    const scenario = await runNowScenario('parked', ['routing']);
-    await putBackByA(scenario);
-    scenario.pairing.a = false;
-    scenario.failNextSave();
-    await expect(
-      scenario.harness.service.edit({
-        ...target,
-        entryId: scenario.remoteRow,
-        text: 'edited',
-      }),
-    ).rejects.toThrow('The queue could not be saved');
-    await scenario.harness.flush();
-    // The edit never happened, so A's void grant parks the row again, whole.
-    expect(scenario.attempts).toEqual(['remote', 'remote']);
-    expect(scenario.sent).toEqual([]);
-    expect(queuedRowIds(scenario.harness)).toEqual([
-      scenario.remoteRow,
-      expect.any(String),
-    ]);
-  });
-
-  it("10: this computer's own Run now ends any grant at its commit", async () => {
-    const scenario = await runNowScenario('parked', ['routing', 'routing']);
-    await putBackByA(scenario);
-    await expect(runNow(scenario)).rejects.toBeInstanceOf(
-      AutoModelRoutingInProgressError,
-    );
-    scenario.pairing.a = false;
-    await scenario.harness.flush();
-    expect(scenario.attempts).toEqual(['remote', 'remote', 'remote', 'remote']);
-  });
-
-  it('11: a cancelled row takes its grant with it, and the row behind it is sent', async () => {
-    const scenario = await runNowScenario('parked', ['routing']);
-    await putBackByA(scenario);
-    await expect(
-      scenario.harness.service.cancel(target, scenario.remoteRow),
-    ).resolves.toBe('applied');
-    await scenario.harness.flush();
-    expect(scenario.attempts).toEqual(['remote', 'remote', 'next']);
+    expect(attempts.join(' ')).toBe(sent);
+    expect(rowIds(harness)).toHaveLength(Number(left));
+    expect(saved.length).toBeGreaterThan(0);
+    for (const row of saved) expect(row).not.toHaveProperty('runNowGrant');
   });
 });
 
-function seed(harness: QueueHarness, count: number): void {
-  for (let n = 1; n <= count; n += 1)
-    harness.service.hydratePersistedInput(
-      queuedRequest(target, `m${n}`),
-      `row-${n}`,
-      'desktop',
-      n,
-    );
-}
+describe('pressing Stop on a message still being sent', () => {
+  const held = new Error('Background work');
 
-// A queued terminal delivery across a chat mode switch, a Stop and a
-// controller's Run now (CAN-8900). Moved here when its queue arbitration
-// qualification was retired (#12066).
-describe('queued terminal delivery across a mode switch (CAN-8900)', () => {
-  it('settles a stopped send whose terminal delivery found the chat left terminal mode, and retries it only without Stop (CAN-8900)', async () => {
-    // Delivery found the chat native and sent nothing; it asks the queue to
-    // drain the row again. A Stop that landed between the two reads wins.
-    const run = async (stopped: boolean): Promise<number> => {
-      const preparation = { cancelled: false, finish: (): void => undefined };
-      let dispatched = 0;
-      const harness = createQueueHarness({
-        beginTurnPreparation: () => preparation,
-        dispatch: () => {
-          dispatched += 1;
-          if (stopped) preparation.cancelled = true;
-          return Promise.reject(new AutoModelRoutingInProgressError());
+  it.each([
+    ['its send is put off', 'queued', 'retry'],
+    ['sign-in is checked', 'queued', 'preflight'],
+    ['it is looked up', 'queued', 'lookup'],
+    ['it goes back to the queue', 'queued', 'return'],
+    ['it goes back to the queue', 'new', 'return'],
+    ['it goes back to the queue', 'guarded', 'return'],
+  ])('while %s ends it for good (%s message)', async (_name, kind, stage) => {
+    const preparation = { cancelled: false, finish: jest.fn() };
+    const ended = jest.fn();
+    const attempts: string[] = [];
+    let saved: readonly string[] | undefined;
+    const snapshots: { ids: string[]; inFlight?: string }[] = [];
+    let working = stage === 'return';
+    const harness = createQueueHarness({
+      beginTurnPreparation: () => preparation,
+      settleCancelledTurn: ended,
+      hasNativeBackgroundWork: () => attempts.length > 0 && working,
+      isTurnHeldForBackgroundWorkError: (error) => error === held,
+      isTurnAuthPreflightRefusal: () => stage === 'preflight',
+      ...(stage === 'lookup' && {
+        hasCommittedMessage: (): Promise<boolean> => {
+          preparation.cancelled = true;
+          return Promise.resolve(false);
         },
-      });
-      seed(harness, 1);
-      harness.service.releaseInputOwnership(target);
-      await harness.flush();
-      if (stopped) expect(queuedRowIds(harness)).toEqual([]);
-      return dispatched;
-    };
-    await expect(run(true)).resolves.toBe(1);
-    await expect(run(false)).resolves.toBeGreaterThan(1);
+      }),
+      dispatch: ({ userMessageId }) => {
+        attempts.push(userMessageId);
+        if (stage === 'retry' || stage === 'preflight')
+          preparation.cancelled = true;
+        if (stage === 'return') return Promise.reject(held);
+        return Promise.reject(
+          stage === 'retry'
+            ? new ChatScopeDeletingError()
+            : new Error('refused'),
+        );
+      },
+      persistRuntime: async (
+        ...[, ids, , mutation, , , inFlight, write]
+      ): Promise<void> => {
+        if (mutation?.type === 'return-prompt') {
+          await Promise.resolve();
+          preparation.cancelled = true;
+          harness.service.onTurnTerminal(target, 'cancelled');
+          write?.beforePublish?.();
+        }
+        saved = ids;
+        snapshots.push({ ids: [...ids], inFlight: inFlight?.id });
+      },
+    });
+    if (kind === 'queued') await drain(harness, 'm1');
+    else
+      await harness.service.submit(
+        queuedRequest(target, 'm1'),
+        'desktop',
+        undefined,
+        kind === 'guarded'
+          ? { beforeCommit: (): undefined => undefined }
+          : undefined,
+      );
+    await harness.flush();
+    working = false;
+    if (stage === 'return')
+      harness.service.onNativeBackgroundWorkChanged('ws-1/wt-1/chat-1');
+    else harness.service.onTurnTerminal(target, 'cancelled');
+    harness.service.releaseInputOwnership(target);
+    await harness.flush();
+    expect(attempts).toEqual(['m1']);
+    expect(rowIds(harness)).toEqual([]);
+    expect(saved).toEqual([]);
+    if (stage === 'preflight' || stage === 'lookup') {
+      const removed = snapshots.findIndex(
+        (save): boolean => save.inFlight === 'm1',
+      );
+      expect(removed).toBeGreaterThanOrEqual(0);
+      expect(
+        snapshots.slice(removed).flatMap((save): string[] => save.ids),
+      ).not.toContain('m1');
+      expect(snapshots.at(-1)?.inFlight).toBeUndefined();
+    }
+    expect(ended.mock.calls).toEqual([[expect.objectContaining(target), 'm1']]);
+    expect(preparation.finish).toHaveBeenCalledTimes(1);
   });
 
-  it.each([false, true])(
-    "settles a Stop-ended agent send's accepted input as stopped, also across a deletion freeze that rolls back: %s (CAN-8900)",
-    async (frozen) => {
+  it.each(['a plugin change', 'a failed cancel', 'a failed setup'])(
+    'survives %s while the message goes back, and the next one is sent',
+    async (race) => {
+      const returning = Promise.withResolvers<void>();
+      const resume = Promise.withResolvers<void>();
+      const rollback = Promise.withResolvers<void>();
+      const ended = jest.fn();
+      const attempts: string[] = [];
+      let saved: readonly string[] | undefined;
+      const preparation = { cancelled: false, finish: jest.fn() };
+      const harness = createQueueHarness({
+        beginTurnPreparation: () =>
+          attempts.length === 0
+            ? preparation
+            : { cancelled: false, finish: jest.fn() },
+        settleCancelledTurn: ended,
+        dispatch: ({ userMessageId }) => {
+          attempts.push(userMessageId);
+          return attempts.length === 1
+            ? Promise.reject(held)
+            : Promise.resolve();
+        },
+        isTurnHeldForBackgroundWorkError: (error) => error === held,
+        persistRuntime: async (_target, ids, _active, mutation) => {
+          if (mutation?.type === 'return-prompt') {
+            returning.resolve();
+            await resume.promise;
+          }
+          if (
+            mutation?.type === 'cancel' ||
+            mutation?.type === 'end-setup-held'
+          ) {
+            await rollback.promise;
+            throw new Error('Competing save failed');
+          }
+          saved = ids;
+        },
+      });
+      const { service } = harness;
+      const sending = service.submit(queuedRequest(target, 'm1'), 'desktop');
+      await returning.promise;
+      preparation.cancelled = true;
+      service.onTurnTerminal(target, 'cancelled');
+      let competing: Promise<unknown> | undefined;
+      if (race === 'a plugin change')
+        service.updateQueuedPluginSelections(target, undefined, true);
+      else if (race === 'a failed cancel')
+        competing = service.cancel(target, 'entry-1');
+      else {
+        service.holdForWorktreeSetup(target, 'setup');
+        competing = service.takeWorktreeSetupHeldSends(target, 'failed');
+      }
+      resume.resolve();
+      await sending;
+      rollback.resolve();
+      if (competing)
+        await expect(competing).rejects.toThrow('Competing save failed');
+      if (race === 'a failed setup') service.releaseWorktreeSetupHold(target);
+      service.releaseInputOwnership(target);
+      await harness.flush();
+      expect(attempts).toEqual(['m1']);
+      expect(ended).toHaveBeenCalledTimes(1);
+      expect(saved).toEqual([]);
+      expect(rowIds(harness)).toEqual([]);
+      await service.submit(queuedRequest(target, 'm2'), 'desktop');
+      expect(attempts).toEqual(['m1', 'm2']);
+    },
+  );
+
+  it.each(['saving the message', 'checking who sent it'])(
+    'does not hide a refusal while %s',
+    async (stage) => {
+      const preparation = { cancelled: false, finish: jest.fn() };
+      const ended = jest.fn();
+      const failure = new Error('Refused');
+      const harness = createQueueHarness({
+        beginTurnPreparation: () => preparation,
+        settleCancelledTurn: ended,
+        persistRuntime: (...args) =>
+          new Promise((resolve) => {
+            if (args[5] === 'm1') {
+              preparation.cancelled = true;
+              args[7]?.beforePublish?.();
+            }
+            resolve();
+          }),
+      });
+      const prompt = jest.fn((): Promise<never> => Promise.reject(failure));
+      const sending = harness.service.submit(
+        queuedRequest(target, 'm1'),
+        'desktop',
+        prompt,
+        {
+          beforeCommit: () => {
+            if (preparation.cancelled && stage === 'checking who sent it')
+              throw failure;
+          },
+        },
+      );
+      await expect(sending).rejects.toBe(failure);
+      expect(prompt).toHaveBeenCalledTimes(
+        stage === 'saving the message' ? 1 : 0,
+      );
+      expect(preparation.finish).toHaveBeenCalledTimes(1);
+      expect(ended).not.toHaveBeenCalled();
+      expect(harness.dispatches).toEqual([]);
+      expect(rowIds(harness)).toEqual([]);
+    },
+  );
+
+  it.each(['', ', even if deleting its task is undone'])(
+    'tells the agent that sent it that it was stopped%s',
+    async (undone) => {
       const preparation = { cancelled: false, finish: (): void => undefined };
       let deletion: { rollback: () => void } | undefined;
       const harness = createQueueHarness({
         beginTurnPreparation: () => preparation,
         dispatch: () => {
           preparation.cancelled = true;
-          return Promise.reject(new AutoModelRoutingInProgressError());
+          return Promise.reject(new ChatScopeDeletingError());
         },
       });
       const sender = {
@@ -801,9 +764,7 @@ describe('queued terminal delivery across a mode switch (CAN-8900)', () => {
         'desktop',
         1,
       );
-      // A worktree deletion freezes the queue as the Stop settles, before
-      // its saves run.
-      if (frozen)
+      if (undone)
         mockCancelRetainedTerminalAgentInput.mockImplementationOnce(() => {
           deletion = harness.service.beginWorktreeDeletion(
             target.projectId,
@@ -811,18 +772,137 @@ describe('queued terminal delivery across a mode switch (CAN-8900)', () => {
           );
           return Promise.resolve('not_found');
         });
-      harness.service.releaseInputOwnership(target);
-      await harness.flush();
+      await drain(harness);
       deletion?.rollback();
       await harness.flush();
-      expect(queuedRowIds(harness)).toEqual([]);
+      expect(rowIds(harness)).toEqual([]);
       expect(
-        harness.persisted.flatMap((save) =>
-          save.mutation?.type === 'settle-agent-input'
-            ? [save.mutation.request.userMessageId]
+        harness.persisted.flatMap(({ mutation }) =>
+          mutation?.type === 'settle-agent-input'
+            ? [mutation.request.userMessageId]
             : [],
         ),
       ).toEqual(['agent-1']);
     },
   );
+});
+
+describe('deleting a task while its queue is busy', () => {
+  it.each(['delete', 'reset'])(
+    'answers a withdrawal at once instead of waiting for a stuck reorder (%s)',
+    withdrawDuringReorder,
+  );
+  async function withdrawDuringReorder(action: string): Promise<void> {
+    const entered = Promise.withResolvers<void>();
+    const resume = Promise.withResolvers<void>();
+    const harness = createQueueHarness({
+      persistRuntime: async (_scope, _ids, _active, mutation) => {
+        if (mutation?.type !== 'move') return;
+        entered.resolve();
+        await resume.promise;
+      },
+    });
+    const { service } = harness;
+    for (const [index, id] of ['m1', 'm2'].entries())
+      service.hydratePersistedInput(
+        queuedRequest(target, id),
+        id,
+        'desktop',
+        index,
+      );
+    const moving = service.move(target, 'm2', 'm1');
+    await entered.promise;
+    const reply = jest.fn();
+    const withdrawing = service
+      .withdrawQueuedUserMessage(target, 'm1')
+      .then(reply);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    try {
+      if (action === 'delete')
+        service
+          .beginWorktreeDeletion(target.projectId, target.worktreeId)
+          .commit();
+      else service.resetForTests();
+      service.hydratePersistedInput(
+        queuedRequest(target, 'm1'),
+        'm1',
+        'desktop',
+        1,
+      );
+      await new Promise<void>((resolve): void => {
+        setImmediate(resolve);
+      });
+      expect(reply).toHaveBeenCalledWith('not_found');
+      expect(rowIds(harness)).toEqual(['m1']);
+      expect(harness.dispatches).toEqual([]);
+    } finally {
+      resume.resolve();
+      await Promise.all([moving, withdrawing]);
+    }
+    expect(rowIds(harness)).toEqual(['m1']);
+    expect(harness.dispatches).toEqual([]);
+  }
+
+  it.each(['commit', 'rollback'] as const)(
+    'lets a stopped watcher message go once, on %s',
+    async (action) => {
+      const preparation = { cancelled: false, finish: jest.fn() };
+      const release = jest.fn();
+      const ended = jest.fn();
+      const harness = createQueueHarness({
+        beginTurnPreparation: () => preparation,
+        releaseWatcherAuthority: release,
+        checkWatcherIngress: () => Promise.resolve({ allowed: true as const }),
+        settleCancelledTurn: ended,
+        persistRuntime: async (...args) => {
+          if (!args[6]) return;
+          const deletion = harness.service.beginWorktreeDeletion(
+            target.projectId,
+            target.worktreeId,
+          );
+          preparation.cancelled = true;
+          await Promise.resolve();
+          deletion[action]();
+        },
+      });
+      harness.service.hydratePersistedInput(
+        {
+          ...queuedRequest(target, 'm1'),
+          watcherFired: { kind: 'Wakeup' },
+          watcherDeliveryId: 'watcher-1',
+        },
+        'row-1',
+        'desktop',
+        1,
+      );
+      await drain(harness);
+      expect(release.mock.calls).toEqual([['watcher-1']]);
+      expect(ended).toHaveBeenCalledTimes(action === 'commit' ? 0 : 1);
+      expect(harness.dispatches).toEqual([]);
+      expect(rowIds(harness)).toEqual([]);
+    },
+  );
+});
+
+it('counts a queued message as waiting for memory only while memory is low', async () => {
+  let lowMemory = true;
+  const harness = createQueueHarness({
+    memoryHold: {
+      isHeld: () => lowMemory,
+      subscribe: () => (): undefined => undefined,
+    },
+  });
+  await harness.service.submit(queuedRequest(target, 'typed'), 'desktop');
+  await harness.flush();
+  const [row = ''] = rowIds(harness);
+  const holds = (chatId = target.chatId, id = row): boolean =>
+    harness.service.holdsRowForMemory({ ...target, chatId }, id);
+  expect(harness.dispatches).toEqual([]);
+  expect([holds(), holds('other-chat'), holds(target.chatId, 'gone')]).toEqual([
+    true,
+    false,
+    false,
+  ]);
+  lowMemory = false;
+  expect(holds()).toBe(false);
 });

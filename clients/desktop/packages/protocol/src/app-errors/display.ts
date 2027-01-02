@@ -5,7 +5,6 @@ import type {
 } from './primitives';
 import type { AppError } from './types';
 
-/** Hosts pass their own build facts; protocol reads no build globals. */
 export interface AppErrorDisplayPolicy {
   releaseFlavor?: string | undefined;
   isDevelopment?: boolean | undefined;
@@ -19,7 +18,6 @@ export interface AppErrorPresentation {
   rawDetail?: AppErrorDetail;
 }
 
-/** Stable, missing and unrecognized flavors fail closed outside development. */
 export function showsRawErrorDetail(policy: AppErrorDisplayPolicy): boolean {
   return (
     policy.isDevelopment === true ||

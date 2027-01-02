@@ -45,25 +45,14 @@ import {
 } from './worktree-effective';
 import type { ResolvedScriptMap } from '../script/definitions';
 
-// CAN-9912: core.workspace.readiness.get, Electron main's
-// computeWorkspaceReadinessAudit moved whole. Reads only; never binds hooks.
-
 type Issue = CoreWorkspaceReadinessIssue;
-// A recovery issue must stay a readiness issue on the wire.
 const recoveryIsIssue = (issue: CreationRecoveryIssue): Issue => issue;
 
 export interface WorkspaceReadinessReaderOptions extends WorktreeEffectiveReaderOptions {
-  /** `git worktree list --porcelain` output in a repository. */
   readonly worktreeList: (repositoryPath: string) => Promise<string>;
   readonly instructionFiles: InstructionFileReadPort;
-  /** The build brand's names, as main's prompts cite them. */
   readonly brand: ReadinessBrand;
-  /** The host's platform (PlatformServices), for the prompts' wording. */
   readonly platform: NodeJS.Platform;
-  /**
-   * False while the host cannot run Git yet: the recovery scan is skipped
-   * and the answer is incomplete, so no recovery fix reads as resolved.
-   */
   readonly gitReady?: () => boolean;
 }
 
@@ -73,7 +62,6 @@ export interface ReadinessBrand {
   readonly configFileName: string;
 }
 
-/** The shell's brand options as the prompts cite them; internal names equal ids. */
 export function readinessBrandOf(
   brandId: string,
   displayName: string,
@@ -264,12 +252,6 @@ async function inspectTarget(
   return issues;
 }
 
-/**
- * The v1 Code workspace readiness audit over `dataRoot`, judged on resolved
- * script and hook layers exactly as the runtime sees them. `complete` is
- * true only when every checkout it needed was inspected. An organization
- * owner's unbound inherited hooks refuse as binding-pending (main binds).
- */
 export function createWorkspaceReadinessReader(
   options: WorkspaceReadinessReaderOptions,
 ): (
@@ -286,7 +268,6 @@ export function createWorkspaceReadinessReader(
   const manifests = readers.manifest();
   const worktreeLists = readers.worktrees((row) => row);
   const readCanopyJson = manifestReader(options.canopyJson);
-  // As main's IPC error: a malformed canopy.json refuses with its message.
   const readManifest = (
     dirPath: string,
   ): Promise<Awaited<ReturnType<typeof readCanopyJson>>> =>
@@ -299,7 +280,6 @@ export function createWorkspaceReadinessReader(
     });
   const refRoot = (path: string): Promise<string> =>
     referenceRepoRoot(path, options.repoRoot);
-  // As main's resolveTargetPath: a worktree checkout must exist.
   const targetPath = async (
     baseline: string,
     checkout: string | undefined,
@@ -436,7 +416,6 @@ export function createWorkspaceReadinessReader(
             ]
           : []),
         ...config.repos.map(async (repo) => {
-          // A member sharing a repository checks its owner's checkout.
           const reposDir =
             worktreeId === undefined
               ? undefined

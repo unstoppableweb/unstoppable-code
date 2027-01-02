@@ -8,7 +8,6 @@ import type { DelegationRecordReadPort } from '@canopy/core-runtime/node/chat/de
 
 export { readMetadataOfRecord };
 
-/** No service construction, repository load, or scope retention at module evaluation. */
 const port: DelegationRecordReadPort = {
   generation: async (...args) => {
     const { getChatStateService } =
@@ -45,7 +44,6 @@ function readerFor(input: DelegationRecordReadInput): DelegationRecordReader {
   });
 }
 
-/** Stateless routing: identity comes from the caller's already-filtered record. */
 export const managedDelegationRecordReader: DelegationRecordReader = {
   resolveActivity: (input) => readerFor(input).resolveActivity(input),
   resolveGenerationOutcome: (input, runGeneration) =>

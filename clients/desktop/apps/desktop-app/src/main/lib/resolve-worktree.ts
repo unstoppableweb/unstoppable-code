@@ -1,7 +1,5 @@
 import { createChatScopePaths } from '@canopy/core-runtime/node/chat/host/workspace/chat-scope-paths';
 import { worktreeStorageKey } from '@canopy/core-runtime/node/w5/worktree-storage-keys';
-import { isDefaultWorktreeBranchName } from '@canopy/desktop-shared/lib/default-worktree-branch';
-import { runWithW5Caller } from '@canopy/desktop-shared/node/work-counters';
 import {
   CODE_REVIEW_CHAT_PROJECT_ID,
   COWORK_HOME_WORKTREE_ID,
@@ -9,23 +7,16 @@ import {
   PLAN_EXPLORE_CHAT_PROJECT_ID,
   STANDALONE_CHAT_PROJECT_ID,
   WORKSPACE_ROOT_REPO_ID,
-  type WorktreeData,
 } from '@canopy/desktop-shared/types';
-import type { CanopyCallerDescriptor } from '@canopy/protocol/canopy-core';
-import { worktreeNameOf } from '@canopy/protocol/worktree-reference';
 import { isBotProjectId } from '@canopy/protocol/chat-targets';
-import { getDesktopCanopyRuntime } from '../canopy-runtime/desktop-runtime-access';
-import { LOCAL_DESKTOP_AUTHORITY_ID } from '../canopy-runtime/desktop-runtime-identity';
 import { isSealedChatScopeId } from './chat-scope-file-codec';
 import { getCodeReviewTargetSync } from './code-review-registry';
-import { getCurrentBranch } from './git';
 import { resolveCoworkWorkspaceId } from './cowork-migration-map';
 import {
   getMemberCheckoutDirName,
   getWorkspaceType,
   isCoworkWorkspace,
 } from './workspace-registry';
-import { listWorkspaceWorktreeRepoEntries } from './worktree-repo-entries';
 import {
   getWorktreeDir,
   getWorkspaceWorktreeDir,
@@ -44,11 +35,7 @@ import {
 import { RetiredChatScopeError } from './retired-chat-scope-guard';
 import { isRetiredPlanChatScope } from '@canopy/desktop-shared/lib/retired-chat-scopes';
 import { validateOptionalRepoId } from './validation';
-import { settleAll } from '@canopy/desktop-shared/node/lib/detached-work';
 
-// The chat scope path family lives in core-runtime (CAN-9199 S11a); desktop
-// supplies its registries. Each lookup reads the desktop export on every call,
-// so jest.mock and jest.spyOn of these modules keep working.
 const chatScopePaths = createChatScopePaths({
   dataRoot: () => getDataDir(),
   registries: {
@@ -60,18 +47,11 @@ const chatScopePaths = createChatScopePaths({
     coworkWorkspaceId: (worktreeId) => resolveCoworkWorkspaceId(worktreeId),
     isWorkflowAssistantChatScope: (projectId, worktreeId) =>
       isWorkflowAssistantChatScope(projectId, worktreeId),
-    // Legacy plan chats borrow no worktree; main ignores their registry row.
     planExploreTarget: () => null,
     codeReviewTarget: (scopeKey) => getCodeReviewTargetSync(scopeKey),
   },
 });
 
-/**
- * One registry hop for the code-review scope, which borrows a real worktree
- * (`worktreeId` is the `projectId--worktreeId` composite). A legacy plan chat
- * borrows none and throws `RetiredChatScopeError`. `undefined` for any other
- * scope; an unregistered code-review scope throws.
- */
 function registeredChatWorktree(
   projectId: string,
   worktreeId: string,
@@ -89,11 +69,6 @@ function registeredChatWorktree(
   return undefined;
 }
 
-/**
- * Follows registry-backed chat scopes to the real worktree they borrow, with
- * the errors `resolveWorktreeCwd` raises (`RetiredChatScopeError` for a legacy
- * plan chat); other scopes return unchanged.
- */
 export function resolveRegisteredChatWorktree(
   projectId: string,
   worktreeId: string,
@@ -102,12 +77,6 @@ export function resolveRegisteredChatWorktree(
   return chatScopePaths.resolveRegisteredChatWorktree(projectId, worktreeId);
 }
 
-/**
- * A member's checkout in a multi-repo worktree, by the folder the registry
- * published from the worktree's record (`getMemberCheckoutDirName`). Reads no
- * filesystem: chat start runs this synchronously, so a chat's cwd can be a
- * shared folder that lost `.git`, unlike guarded Git reads (deferred, CAN-8383).
- */
 export function resolveWorkspaceMemberCheckoutDir(
   workspaceId: string,
   worktreeId: string,
@@ -120,14 +89,6 @@ export function resolveWorkspaceMemberCheckoutDir(
   );
 }
 
-/**
- * Resolve the working directory for a worktree, dispatching between
- * single-repo projects and multi-repo workspaces.
- *
- * For multi-repo workspaces, an optional `selectedRepoId` chooses a child
- * repo's checkout instead of the workspace root. `WORKSPACE_ROOT_REPO_ID`
- * and `undefined` both resolve to the workspace worktree root.
- */
 export function resolveWorktreeCwd(
   projectId: string,
   worktreeId: string,
@@ -135,8 +96,6 @@ export function resolveWorktreeCwd(
 ): string {
   const registered = registeredChatWorktree(projectId, worktreeId);
   if (registered) {
-    // Resolve recursively so workspace/single-repo dispatch and
-    // selectedRepoId handling stay in one place.
     return resolveWorktreeCwd(
       registered.projectId,
       registered.worktreeId,
@@ -147,11 +106,9 @@ export function resolveWorktreeCwd(
     return getCoworkWorkspaceRootDir(resolveCoworkWorkspaceId(worktreeId));
   }
   if (isBotProjectId(projectId)) {
-    // Each Bot's own home (BOTS-03); its entries guard it before any effect.
     return getBotHomeDirForProjectId(projectId);
   }
   if (isCoworkWorkspace(projectId)) {
-    // Attached external folder when registered, otherwise the managed home.
     return getCoworkWorkspaceRootDir(projectId);
   }
   if (getWorkspaceType(projectId) !== null) {
@@ -173,10 +130,6 @@ export interface WorktreeTargetIds {
   worktreeId: string;
 }
 
-/**
- * Resolves app-managed chat sentinels to the real worktree they borrow; `null`
- * for a legacy plan chat, which borrows none.
- */
 export function resolveWorktreeTargetIds(
   projectId: string,
   worktreeId: string,
@@ -194,49 +147,15 @@ export function resolveWorktreeTargetIds(
   return { projectId, worktreeId };
 }
 
-/**
- * A workflow assistant scope. Its chat storage lives in its own sealed root,
- * whose legacy `chats/`, `chat-archives/` and `chat-journals/` files no build
- * ever writes, and its attachments in the sealed attachment store. Throws
- * `WorkflowAssistantChatScopeUnavailableError` for one while they are not
- * admitted (only before phase 01g2, or when a test withdraws admission).
- */
 export function isWorkflowAssistantChatScope(
   projectId: string,
   worktreeId: string,
 ): boolean {
-  if (
-    projectId !== PIPELINE_EDITOR_PROJECT_ID ||
-    !isSealedChatScopeId(worktreeId)
-  )
-    return false;
-  if (!workflowAssistantChatScopesAdmitted)
-    throw new WorkflowAssistantChatScopeUnavailableError(
-      'Workflow assistant chats are not available yet',
-    );
-  return true;
+  return (
+    projectId === PIPELINE_EDITOR_PROJECT_ID && isSealedChatScopeId(worktreeId)
+  );
 }
 
-/** A workflow assistant chat scope was requested before they are admitted. */
-export class WorkflowAssistantChatScopeUnavailableError extends Error {
-  override readonly name = 'WorkflowAssistantChatScopeUnavailableError';
-}
-
-// Phase 01g2 of the workflow assistant history plan admits workflow assistant
-// chat scopes, now that the editor and the Library drawer chat on them; 01f
-// authorizes each one against the scope registry. A withdrawn admission
-// refuses them before any chat storage is resolved, so a request can never
-// create one.
-let workflowAssistantChatScopesAdmitted = true;
-
-/** Tests withdraw the admission to check that refusal. */
-export function setWorkflowAssistantChatScopesAdmittedForTesting(
-  admitted: boolean,
-): void {
-  workflowAssistantChatScopesAdmitted = admitted;
-}
-
-/** Resolve the chat tabs file path for a worktree. */
 export function resolveChatTabsFilePath(
   projectId: string,
   worktreeId: string,
@@ -244,7 +163,6 @@ export function resolveChatTabsFilePath(
   return chatScopePaths.resolveChatTabsFilePath(projectId, worktreeId);
 }
 
-/** Resolve the journal beside the scope's workspace-aware `chats/` directory. */
 export function resolveChatJournalFilePath(
   projectId: string,
   worktreeId: string,
@@ -252,7 +170,6 @@ export function resolveChatJournalFilePath(
   return chatScopePaths.resolveChatJournalFilePath(projectId, worktreeId);
 }
 
-/** Resolve the legacy archives file for a chat scope. */
 export function resolveChatArchivesFilePath(
   projectId: string,
   worktreeId: string,
@@ -271,15 +188,11 @@ export function resolveWorktreeSummaryFilePath(
     throw new Error('Code-review chats do not have worktree summaries');
   }
   if (projectId === STANDALONE_CHAT_PROJECT_ID) {
-    // Legacy sentinel keying carries the cowork workspace id in worktreeId
-    // (mirroring resolveChatTabsFilePath).
     return getWorkspaceWorktreeSummaryFilePath(
       resolveCoworkWorkspaceId(worktreeId),
       COWORK_HOME_WORKTREE_ID,
     );
   }
-  // Cowork workspaces have summaries too (workspaces/{id}/summaries/home.json)
-  // — real cowork ids fall through to the workspace-typed branch below.
   if (getWorkspaceType(projectId) !== null) {
     return getWorkspaceWorktreeSummaryFilePath(projectId, worktreeId);
   }
@@ -326,132 +239,4 @@ export function resolveDetectedPlansFilePath(
     );
   }
   return detectedPlansFileUnder(getDataDir(), projectId, worktreeId);
-}
-
-export interface PersistedWorktreeBranch {
-  worktreeId: string;
-  worktreeName: string;
-  branchName: string;
-  branchPromptSent: boolean;
-}
-
-const WORKTREE_READ_CALLER: CanopyCallerDescriptor = {
-  principalId: 'local-desktop-user',
-  clientInstanceId: 'electron-main-worktree-chat-target',
-  authorityId: LOCAL_DESKTOP_AUTHORITY_ID,
-  interfaceKind: 'desktop',
-  grants: ['core.worktree.read'],
-};
-
-/**
- * The worktree row through `core.worktree.get` (CAN-5478), with the authority
- * of its list read; null when the runtime, workspace or row is unavailable.
- */
-async function readWorktreeRow(
-  target: WorktreeTargetIds,
-): Promise<{ row: WorktreeData; listIsComplete: boolean } | null> {
-  try {
-    const { legacyResult, legacyAuthority } = await runWithW5Caller(
-      'background:resolve-worktree',
-      () =>
-        getDesktopCanopyRuntime().queryWorktreeGetForLegacyIpc(
-          {
-            worktreeId: target.worktreeId,
-            scope: { workspaceId: target.projectId },
-          },
-          { caller: WORKTREE_READ_CALLER },
-        ),
-    );
-    return {
-      row: legacyResult,
-      listIsComplete: legacyAuthority?.authority === 'ok',
-    };
-  } catch {
-    return null;
-  }
-}
-
-/** Read the persisted branch and resolved target id without spawning git. */
-export async function readPersistedWorktreeBranch(
-  projectId: string,
-  worktreeId: string,
-): Promise<PersistedWorktreeBranch | null> {
-  const target = resolveWorktreeTargetIds(projectId, worktreeId);
-  if (!target) return null;
-  const read = await readWorktreeRow(target);
-  // Any row the list could not read leaves the branch unproven.
-  return read?.listIsComplete
-    ? {
-        worktreeId: target.worktreeId,
-        worktreeName: worktreeNameOf(read.row),
-        branchName: read.row.branchName,
-        branchPromptSent: read.row.branchPromptSent === true,
-      }
-    : null;
-}
-
-/**
- * Check whether the one-time branch rename prompt has already been sent
- * for the given worktree.
- */
-export async function isBranchPromptSent(
-  projectId: string,
-  worktreeId: string,
-): Promise<boolean> {
-  const read = await readWorktreeRow({ projectId, worktreeId });
-  return read?.row.branchPromptSent === true;
-}
-
-export type BranchMatchResult =
-  | { matches: false }
-  | { matches: true; matchingRepos?: string[] };
-
-function branchMatchesWorktreePlaceholder(
-  branchName: string,
-  worktreeName: string,
-): boolean {
-  return isDefaultWorktreeBranchName(branchName, worktreeName);
-}
-
-/**
- * Check whether the worktree's git branch still matches the worktree name
- * (i.e. the user has not yet renamed it). Git setup may append a numeric
- * suffix to the initial branch when the preferred worktree-id branch collides.
- *
- * For multi-repo workspaces the result includes the repo ids whose branch
- * still matches, including the synthetic workspace-root repo id when present.
- */
-export async function doesBranchMatchWorktreeId(
-  projectId: string,
-  worktreeName: string,
-  cwd: string,
-): Promise<BranchMatchResult> {
-  try {
-    if (getWorkspaceType(projectId) === 'multi-repo') {
-      const matching: string[] = [];
-      const repoEntries = await listWorkspaceWorktreeRepoEntries(
-        projectId,
-        cwd,
-      );
-      await settleAll(
-        repoEntries.map(async (entry) => {
-          const branch = await getCurrentBranch(entry.repoPath).catch(() => '');
-          if (branchMatchesWorktreePlaceholder(branch, worktreeName)) {
-            matching.push(entry.repoId);
-          }
-        }),
-      );
-
-      return matching.length > 0
-        ? { matches: true, matchingRepos: matching.sort() }
-        : { matches: false };
-    }
-
-    const branch = await getCurrentBranch(cwd);
-    return branchMatchesWorktreePlaceholder(branch, worktreeName)
-      ? { matches: true }
-      : { matches: false };
-  } catch {
-    return { matches: false };
-  }
 }

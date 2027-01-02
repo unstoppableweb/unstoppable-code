@@ -16,11 +16,8 @@ export class PlatformPathError extends Error {
   }
 }
 
-// Drive or UNC only: rejects drive-relative (`C:x`), rooted-only (`\x`), and
-// `\\?\` / `\\.\` device namespaces (including `\\.\pipe\`).
 const WIN32_FULLY_QUALIFIED =
   /^(?:[A-Za-z]:[\\/]|[\\/]{2}(?![?.][\\/])[^\\/]+[\\/]+[^\\/])/;
-// Win32 leaf rules: reserved characters, trailing dot/space, device basenames.
 const WIN32_INVALID_LEAF =
   /[<>"|?*]|[. ]$|^(?:CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|COM[1-9¹²³]|LPT[1-9¹²³])(?:\.|$)/i;
 
@@ -45,16 +42,10 @@ function qualified(
   return value;
 }
 
-/** XDG base directory spec: unset, empty, or relative values are ignored. */
 function xdg(value: string | undefined): string | null {
   return value !== undefined && isFullyQualified('linux', value) ? value : null;
 }
 
-/**
- * Pure path policy over injected inputs; never reads process state. These
- * defaults do not select or migrate an existing branded data root. `runtime`
- * is only a candidate: permissions unverified, and not an endpoint address.
- */
 export function createPlatformPathServices(
   os: PlatformOperatingSystem,
 ): PlatformPathServices {
@@ -89,7 +80,6 @@ export function createPlatformPathServices(
     return {
       data: join(dataHome, app),
       config,
-      // Electron's Linux `logs` path sits under userData (config).
       logs: join(config, 'logs'),
       runtime: runtime === null ? null : join(runtime, app),
     };

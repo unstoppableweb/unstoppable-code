@@ -13,11 +13,6 @@ type LoadState = 'loading' | 'ready' | 'failed' | 'retrying';
 
 const EMPTY: BrowserTransfer[] = [];
 
-/**
- * The inspector's Files tab: this browser's downloads in the task's folder,
- * newest first. Opening it loads the list from main; `transfer` events keep
- * it live afterwards.
- */
 export function BrowserFilesPanel({
   browserId,
 }: BrowserFilesPanelProps): JSX.Element {
@@ -28,7 +23,6 @@ export function BrowserFilesPanel({
   const failed = loadState === 'failed' || loadState === 'retrying';
 
   const load = useCallback((): void => {
-    // A retry keeps the failure on screen until it settles.
     setLoadState((current) =>
       current === 'failed' || current === 'retrying' ? 'retrying' : 'loading',
     );
@@ -89,11 +83,6 @@ export function BrowserFilesPanel({
   );
 }
 
-/**
- * The latest download that stopped without finishing, for screen readers.
- * Completion is announced by the pane's toast instead, and progress is not
- * announced at all.
- */
 function useStoppedTransferAnnouncement(
   transfers: readonly BrowserTransfer[],
 ): string {

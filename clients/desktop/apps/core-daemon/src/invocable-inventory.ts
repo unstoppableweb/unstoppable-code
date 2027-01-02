@@ -4,12 +4,6 @@ import { createDataRootInvocableInventoryRuntime } from '@canopy/core-runtime/no
 import type { CoreInvocableInventoryHost } from '@canopy/core-runtime/node/catalog/invocable-inventory-handlers';
 import { resolveDaemonBundledSkillsDir } from './plugin-reads';
 
-/*
- * CAN-9911: `core-daemon` composition for
- * `core.catalog.invocableInventory.{load,refresh,resolve}` and single-writer
- * ownership of `<data>/invocable-inventory-cache.json`.
- */
-
 export interface DaemonInvocableInventoryOptions {
   readonly dataRoot: string;
   readonly brandId?: string;
@@ -17,7 +11,6 @@ export interface DaemonInvocableInventoryOptions {
   readonly bundledSkillsDir?: string;
   readonly environment?: Readonly<Record<string, string | undefined>>;
   readonly os: NodeJS.Platform;
-  /** `chatList` (CAN-9911), attached once the catalog selection composes. */
   readonly listForChat?: () => CoreInvocableInventoryHost['listForChat'];
   readonly resolveForChat?: () => CoreInvocableInventoryHost['resolveForChat'];
   readonly now?: () => number;

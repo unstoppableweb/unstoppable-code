@@ -23,12 +23,7 @@ import {
   type ApprovalContentModalContent,
   type ComposerIconButtonTone,
 } from '@canopy/ui-shared/components';
-import {
-  AttachmentIcon,
-  MicIcon,
-  PlusIcon,
-  StopIcon,
-} from '@canopy/ui-shared/icons/AppIcons';
+import { MicIcon, PlusIcon, StopIcon } from '@canopy/ui-shared/icons/AppIcons';
 import {
   SpecimenCell,
   SpecimenGrid,
@@ -230,7 +225,6 @@ export function ChatCopyActionSheet(): JSX.Element {
   );
 }
 
-/** A live specimen: the button cycles idle → playing → idle when pressed. */
 function ReadAloudToggleSpecimen(): JSX.Element {
   const [playing, setPlaying] = useState(false);
   return (
@@ -282,7 +276,6 @@ export function ChatReadAloudActionSheet(): JSX.Element {
   );
 }
 
-/** A live specimen: the button turns voice mode on and off when pressed. */
 function VoiceModeToggleSpecimen(): JSX.Element {
   const [active, setActive] = useState(false);
   return (
@@ -293,7 +286,6 @@ function VoiceModeToggleSpecimen(): JSX.Element {
   );
 }
 
-/** The voice view's specimens draw the product mark's stand-in. */
 const VOICE_MODE_LAB_IDENTITY: VoiceModeIdentity = { kind: 'product' };
 
 export function VoiceModeControlsSheet(): JSX.Element {
@@ -347,7 +339,6 @@ export function VoiceModeControlsSheet(): JSX.Element {
       } | null;
     } = {},
   ): JSX.Element => (
-    // The view covers its host; the cell stands in for a phone's chat.
     <div className="relative h-160 w-full overflow-hidden">
       <VoiceModeView
         phase={phase}
@@ -546,38 +537,26 @@ export function ComposerIconButtonSheet(): JSX.Element {
       </SpecimenPanel>
       <SpecimenPanel title="Geometry">
         <SpecimenGrid min={200}>
-          <SpecimenCell label="Square, 28px">
-            <ComposerIconButton aria-label="Attach file">
-              <AttachmentIcon />
+          <SpecimenCell label="Icon, 32px">
+            <ComposerIconButton aria-label="Dictate">
+              <MicIcon />
             </ComposerIconButton>
           </SpecimenCell>
-          <SpecimenCell label="Square, wide (icon and disclosure)">
+          <SpecimenCell label="Chip, wide (icon and disclosure)">
             <ComposerIconButton aria-label="Add" wide>
               <PlusIcon />
               <PlusIcon />
             </ComposerIconButton>
           </SpecimenCell>
-          <SpecimenCell label="Capsule, 32px">
-            <ComposerIconButton aria-label="Dictate" capsule>
-              <MicIcon />
-            </ComposerIconButton>
-          </SpecimenCell>
-          <SpecimenCell label="Capsule, wide">
-            <ComposerIconButton aria-label="Add" capsule wide>
-              <PlusIcon />
-              <PlusIcon />
-            </ComposerIconButton>
-          </SpecimenCell>
-          <SpecimenCell label="Capsule with a label (auto width)">
-            <ComposerIconButton aria-label="Stop dictation" capsule autoWidth>
+          <SpecimenCell label="Chip with a label (auto width)">
+            <ComposerIconButton aria-label="Stop dictation" autoWidth>
               <StopIcon />
               <span>Stop</span>
             </ComposerIconButton>
           </SpecimenCell>
-          <SpecimenCell label="Capsule with a long label">
+          <SpecimenCell label="Chip with a long label">
             <ComposerIconButton
               aria-label="Long label"
-              capsule
               autoWidth
               tone="warning"
               active

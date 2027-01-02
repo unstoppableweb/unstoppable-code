@@ -18,12 +18,6 @@ const BASE_EDITOR_OPTIONS: monaco.editor.IStandaloneEditorConstructionOptions =
     stickyScroll: { enabled: false },
   };
 
-/**
- * Prose-heavy sources, including LaTeX and BibTeX, wrap long lines and don't
- * flag ordinary typographic punctuation (en/em dashes, curly quotes) as
- * ambiguous. Every other language derives from the file classification, so
- * plaintext mappings such as `.log`, `.env`, and `.toml` wrap too.
- */
 const PROSE_LANGUAGES: ReadonlySet<string> = new Set([
   'markdown',
   'mdx',
@@ -39,8 +33,6 @@ const PROSE_EDITOR_OPTIONS: monaco.editor.IStandaloneEditorConstructionOptions =
     unicodeHighlight: { ambiguousCharacters: false },
   };
 
-// Monaco merges option updates, so a reused editor switching from a prose
-// model must be told to restore the code policy rather than omit it.
 const CODE_EDITOR_OPTIONS: monaco.editor.IStandaloneEditorConstructionOptions =
   {
     ...BASE_EDITOR_OPTIONS,
@@ -50,7 +42,6 @@ const CODE_EDITOR_OPTIONS: monaco.editor.IStandaloneEditorConstructionOptions =
 
 const UNICODE_CODE_LANGUAGES: ReadonlySet<string> = new Set(['lean']);
 
-// Lean uses Unicode notation while retaining the no-wrap code policy.
 const UNICODE_CODE_EDITOR_OPTIONS: monaco.editor.IStandaloneEditorConstructionOptions =
   {
     ...BASE_EDITOR_OPTIONS,
@@ -58,7 +49,6 @@ const UNICODE_CODE_EDITOR_OPTIONS: monaco.editor.IStandaloneEditorConstructionOp
     unicodeHighlight: { ambiguousCharacters: false },
   };
 
-/** Editor options for a model in `language`; stable per language kind. */
 export function resolveMonacoEditorOptions(
   language: string,
 ): monaco.editor.IStandaloneEditorConstructionOptions {

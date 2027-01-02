@@ -32,7 +32,6 @@ export interface SummaryScope {
   worktreeId: string;
 }
 
-/** What one generation did. Portable: no summary text, provider output or path. */
 export type SummaryGenerationResult =
   | { result: 'written'; sourceRevision: string }
   | { result: 'unchanged'; sourceRevision: string }
@@ -44,26 +43,13 @@ export interface SummaryTimerHandle {
 }
 
 export interface CoreSummaryScheduleHost {
-  /** False in E2E builds: completed turns schedule nothing and nothing resumes. */
   isAutomaticSchedulingEnabled(): boolean;
-  /** `ledger` while Summary publication is enabled, else `debounce`. Read per schedule. */
   cadence(): SummaryCadence;
   hasActiveTurns(scope: SummaryScope): boolean | Promise<boolean>;
-  /**
-   * Optional readiness check before starting a ready queued generation (e.g.
-   * daemon waiting for a compatible desktop owner to attach after restart).
-   * When false, the scope stays queued-ready until `kickReady()` is called.
-   */
   canStart?(): boolean;
-  /**
-   * Optional scope eligibility filter during restart recovery. Returns false
-   * for sentinel or unsupported workspaces this host cannot execute, so
-   * recovery cancels them rather than stranding or rejecting them on run.
-   */
   canRecoverScope?(scope: SummaryScope): boolean;
   now(): number;
   setTimer(callback: () => void, delayMs: number): SummaryTimerHandle;
-  /** One generation. Resolves with what it did; rejects when it failed. */
   generate(
     scope: SummaryScope,
     mode: SummaryMode,
@@ -122,13 +108,6 @@ function summaryCadenceOf(operation: OperationRecord): SummaryCadence | null {
   return cadence === 'debounce' || cadence === 'ledger' ? cadence : null;
 }
 
-/**
- * Worktree summary generations as `core.summary.regenerate` operations
- * (CAN-4114). The schedule owns the debounce and Ledger cadence, coalescing,
- * manual refresh and cancellation; the host supplies every fact and runs the
- * generation. A generation queued before a restart runs once after it; one
- * a restart interrupted is never run again.
- */
 export class CoreSummarySchedule {
   private readonly operations: OperationServicePort;
   private readonly owner: { kind: 'system'; id: string };
@@ -142,16 +121,7 @@ export class CoreSummarySchedule {
   constructor(options: {
     operations: OperationServicePort;
     ownerId: string;
-    /**
-     * When false, the caller leaves domain registration to another process
-     * (e.g. Electron main when core-daemon already owns `core.summary` in the
-     * shared operation ledger). Defaults to true.
-     */
     registerDomain?: boolean;
-    /**
-     * When true, unfinished rows are reconciled on this process's ledger open
-     * even when admitted under a surviving remote `ownerRun` (daemon-only restart).
-     */
     reconcileOnProcessStart?: boolean;
   }) {
     this.operations = options.operations;
@@ -175,7 +145,6 @@ export class CoreSummarySchedule {
     }
   }
 
-  /** Recoveries wait for the host, as HookQueue's do. Call once. */
   registerHost(host: CoreSummaryScheduleHost): void {
     if (this.host) throw new Error('The summary schedule already has a host.');
     this.host = host;
@@ -183,7 +152,6 @@ export class CoreSummarySchedule {
       this.recoverWith(host, recovery);
   }
 
-  /** A completed turn: arm the debounce or Ledger cadence for the scope. */
   schedule(
     scope: SummaryScope,
     options?: {
@@ -235,11 +203,6 @@ export class CoreSummarySchedule {
     });
   }
 
-  /**
-   * A manual refresh: generate in full mode now, or right after the running
-   * one. `precondition` runs as it is admitted, under the scope lock; a throw
-   * admits nothing.
-   */
   refresh(
     scope: SummaryScope,
     origin: OperationOrigin,
@@ -249,13 +212,6 @@ export class CoreSummarySchedule {
     return this.request(scope, origin, undefined, precondition, beforeCommit);
   }
 
-  /**
-   * A keyed request (core.summary.regenerate, PR3); same as refresh,
-   * deduplicated by the receipt. `precondition` runs after the receipt lookup
-   * finds no earlier request and before admission; `beforeCommit` runs
-   * synchronously immediately before the first durable mutation. A throw
-   * admits nothing.
-   */
   regenerate(
     scope: SummaryScope,
     origin: OperationOrigin,
@@ -266,7 +222,6 @@ export class CoreSummarySchedule {
     return this.request(scope, origin, receipt, precondition, beforeCommit);
   }
 
-  /** Worktree cleanup: drop the queued run, stop the running one, and wait for it to settle. */
   async cancel(scope: SummaryScope): Promise<void> {
     const key = scopeKey(scope);
     let runningExecution: Promise<void> | undefined;
@@ -293,13 +248,11 @@ export class CoreSummarySchedule {
     return this.scopes.get(scopeKey(scope))?.running !== undefined;
   }
 
-  /** A queued or running generation exists for the scope. */
   isPending(scope: SummaryScope): boolean {
     const state = this.scopes.get(scopeKey(scope));
     return state?.queued !== undefined || state?.running !== undefined;
   }
 
-  /** Whether this schedule currently tracks `operationId` (queued or running). */
   hasOperation(operationId: string): boolean {
     for (const state of this.scopes.values()) {
       if (
@@ -312,12 +265,6 @@ export class CoreSummarySchedule {
     return false;
   }
 
-  /**
-   * Cancels an operation owned by this schedule instance directly (e.g. a
-   * local fallback/sentinel run in Electron main when `core.summary` is
-   * registered on core-daemon). Returns `null` if this schedule does not own
-   * `operationId`.
-   */
   async cancelOwnedOperation(
     operationId: string,
   ): Promise<'cancelled' | 'requested' | null> {
@@ -348,7 +295,6 @@ export class CoreSummarySchedule {
     return null;
   }
 
-  /** Starts any queued-ready scopes that were waiting for host readiness. */
   kickReady(): void {
     if (this.closed || !this.host) return;
     if (this.host.canStart && !this.host.canStart()) return;
@@ -368,7 +314,6 @@ export class CoreSummarySchedule {
     }
   }
 
-  /** Stop all timers, abort running generations, and drain active executions. */
   async close(): Promise<void> {
     this.closed = true;
     for (const recovery of this.pendingRecoveries.splice(0)) {
@@ -467,11 +412,6 @@ export class CoreSummarySchedule {
     queued.timer = timer;
   }
 
-  /**
-   * Waits `delayMs`, cut short by the scope's maximum wait, then marks the
-   * run ready unless a turn is running: that defers it until the turn's
-   * completion restarts the quiet period, or until the maximum wait runs out.
-   */
   private armLedgerCadence(
     host: CoreSummaryScheduleHost,
     scope: SummaryScope,
@@ -504,7 +444,6 @@ export class CoreSummarySchedule {
     await this.markReady(scope);
   }
 
-  /** Runs under the scope lock. */
   private async markReady(scope: SummaryScope): Promise<void> {
     const state = this.stateOf(scopeKey(scope));
     if (!state.queued) return;
@@ -512,7 +451,6 @@ export class CoreSummarySchedule {
     if (!state.running) await this.start(scope);
   }
 
-  /** Runs under the scope lock: moves the ready queued run to running. */
   private async start(scope: SummaryScope): Promise<void> {
     const host = this.requireHost();
     if (this.closed) return;

@@ -30,8 +30,6 @@ export function resolveChatTabProvider(
   if (tab.providerType !== undefined) {
     return tab.providerType;
   }
-  // An imported chat run on an agent Canopy cannot name (Grok, Kiro, …)
-  // has no provider; the worktree's default model would badge it wrongly.
   if (tab.importedFrom !== undefined) {
     return undefined;
   }
@@ -50,7 +48,6 @@ export function resolveChatTabProvider(
   return getProviderForModel(knownModel);
 }
 
-/** A tracked plan's source glyph, drawn at the compact 14px step. */
 export const PLAN_SOURCE_GLYPHS: Readonly<
   Record<UiTrackedPlanSource, JSX.Element>
 > = {

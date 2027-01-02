@@ -57,18 +57,6 @@ import {
   peekCanopyCloudAccountId,
 } from './canopy-cloud-account-store';
 
-/**
- * Electron main's tracked-plan writes on the daemon (CAN-9910). The daemon
- * is the tracked-plans file's only writer: plan persistence sends every
- * `core.plan.create`, `core.plan.update` and `core.plan.delete`, and every
- * other write to the file (a merged record, a diagram, a clear, a restore)
- * as `core.plan.record.write`, on main's plan write session. Nothing is
- * written in process. A daemon that can't be reached, or doesn't offer the
- * write, refuses it as `unavailable` before anything is sent; a reply lost
- * after the send is "may have completed".
- */
-
-/** Which hosts send tracked-plan writes to the daemon: every one. */
 export const DAEMON_PLAN_WRITE_PLATFORMS: Readonly<
   Record<PlatformOperatingSystem, boolean>
 > = {
@@ -84,7 +72,6 @@ const ROUTE: PlanWriteRoute = {
       kind: 'unavailable',
       message:
         "Couldn't save the plan because the app's background service is unavailable. Try again in a moment.",
-      // Nothing was sent, so nothing may have landed.
       retry: { kind: 'never' },
     }),
   mayHaveCompleted: () =>
@@ -96,11 +83,8 @@ const ROUTE: PlanWriteRoute = {
     }),
 };
 
-/** Main's own writes; every one is keyed afresh. */
 const MAIN = { principalId: 'local-desktop-user' } as const;
-/** Bounds root lookup, staging, ACL checks, and dispatch inside the 30 s account fence. */
 const REFRESH_DEADLINE_MS = 15_000;
-/** Max wait for cleaning up an unsent empty stage before releasing the fence. */
 const PRE_SEND_CLEANUP_WAIT_MS = 250;
 let reportedRootMismatch = false;
 
@@ -112,7 +96,6 @@ function hostPlatform(): PlatformOperatingSystem | null {
   }
 }
 
-/** Verifies the daemon's canonical data root matches `getDataDir()`, failing closed. */
 async function daemonDataRoot(signal?: AbortSignal): Promise<{
   readonly dataRoot: string;
   readonly platform: PlatformOperatingSystem;
@@ -148,7 +131,6 @@ async function daemonDataRoot(signal?: AbortSignal): Promise<{
   return { dataRoot: canonicalDataRoot, platform };
 }
 
-/** Windows `0o600` sets no ACL and data roots may admit foreign trustees (CAN-7915). */
 async function isOwnerOnlyWindowsPath(
   path: string,
   kind: 'directory' | 'file',
@@ -187,7 +169,6 @@ async function withDeadline<T>(
     if (preSend && signal.aborted) throw onTimeout();
     return result;
   } catch (error) {
-    // Convert raw fs/platform errors into a typed, path/token-free refusal.
     if (preSend && !(error instanceof CanopyOperationError)) throw onTimeout();
     throw error;
   } finally {
@@ -208,7 +189,6 @@ async function send<P, R>(
     undefined,
     undefined,
     (session, options) =>
-      // One typed send per operation below; the wire checks the params.
       session.instruction(operation, params as never, options) as Promise<R>,
   );
 }
@@ -248,11 +228,7 @@ export const importPlanOnDaemon = (
       session.instruction('core.plan.import', params, sendOptions),
   );
 
-async function requireExpectedCloudAccountId(
-  explicit?: string,
-): Promise<string> {
-  const fromOption = explicit?.trim();
-  if (fromOption) return fromOption;
+async function requireExpectedCloudAccountId(): Promise<string> {
   const peeked = peekCanopyCloudAccountId()?.trim();
   if (peeked) return peeked;
   const loaded = await loadCanopyCloudAccount().catch(() => null);
@@ -272,20 +248,14 @@ async function requireExpectedCloudAccountId(
 
 export const sharePlanOnDaemon = async (
   params: z.input<typeof PlanShareParamsSchema>,
-  options?: {
-    readonly expectedCloudAccountId?: string;
-    readonly signal?: AbortSignal;
-  },
 ): Promise<z.output<typeof PlanShareResultSchema>> => {
-  const expectedCloudAccountId = await requireExpectedCloudAccountId(
-    options?.expectedCloudAccountId,
-  );
+  const expectedCloudAccountId = await requireExpectedCloudAccountId();
   return sendPlanWriteOnDaemon(
     ROUTE,
     'core.plan.share',
     MAIN,
     undefined,
-    options?.signal,
+    undefined,
     undefined,
     (session, sendOptions) =>
       session.instruction('core.plan.share', params, {
@@ -300,20 +270,14 @@ export const sharePlanOnDaemon = async (
 
 export const unsharePlanOnDaemon = async (
   params: z.input<typeof PlanUnshareParamsSchema>,
-  options?: {
-    readonly expectedCloudAccountId?: string;
-    readonly signal?: AbortSignal;
-  },
 ): Promise<z.output<typeof PlanShareResultSchema>> => {
-  const expectedCloudAccountId = await requireExpectedCloudAccountId(
-    options?.expectedCloudAccountId,
-  );
+  const expectedCloudAccountId = await requireExpectedCloudAccountId();
   return sendPlanWriteOnDaemon(
     ROUTE,
     'core.plan.unshare',
     MAIN,
     undefined,
-    options?.signal,
+    undefined,
     undefined,
     (session, sendOptions) =>
       session.instruction('core.plan.unshare', params, {
@@ -340,14 +304,6 @@ export const syncSharedPlanOnDaemon = (
       session.instruction('core.plan.share.sync', params, sendOptions),
   );
 
-/**
- * Subscribe to `core.plan.share.events` on `core-daemon` so main relays
- * daemon-driven share/sync updates to open windows and reconciles SSE
- * subscriptions (CAN-9910). Uses its own `shared-events` client ID so stream
- * lifecycle never collides with `'electron-main:plan-detected-writes'`, resumes
- * via cursor where valid, and calls `onReconnect` when a fresh stream opens
- * after a disconnect or cursor eviction.
- */
 export function subscribePlanShareEventsOnDaemon(
   onEvent: (event: PlanShareEvent) => void,
   options?: {
@@ -444,9 +400,7 @@ export function subscribePlanShareEventsOnDaemon(
           needsReconcileOnOpen = false;
           try {
             options?.onReconnect?.();
-          } catch {
-            // Reconcile failure must not tear down the event stream.
-          }
+          } catch {}
         }
         hadConnected = true;
         const onAbort = (): void => {
@@ -478,7 +432,6 @@ export function subscribePlanShareEventsOnDaemon(
         }
       } catch (error) {
         if (controller.signal.aborted) return;
-        // Cursor expired or daemon restarted: clear cursor and reconcile on reopen.
         if (
           error instanceof CanopyClientError &&
           error.payload.kind === 'failed_precondition' &&
@@ -511,21 +464,11 @@ export const writePlanRecordOnDaemon = (
 ): Promise<z.output<typeof PlanRecordWriteResultSchema>> =>
   send('core.plan.record.write', params);
 
-/**
- * The daemon merges comment threads into the stored plan: the renderer's
- * threads, or one agent reply with the daemon's submitted-thread rule.
- */
 export const saveCommentsOnDaemon = (
   params: z.input<typeof PlanCommentsSaveParamsSchema>,
 ): Promise<z.output<typeof PlanCommentsSaveResultSchema>> =>
   send('core.plan.comments.save', params);
 
-/**
- * The daemon merges a shared plan's Cloud comment threads into the plan: the
- * threads a share push answered, only while `accountId` (the account the push
- * was sent with) holds the daemon's custody, or else the ones it reads with
- * its own credential, only while that is the account main is signed in as.
- */
 export const refreshCommentsOnDaemon = async (
   params: z.input<typeof PlanCommentsRefreshParamsSchema>,
   accountId?: string,
@@ -564,9 +507,6 @@ export const refreshCommentsOnDaemon = async (
     return dispatch();
   }
 
-  // Inside the account fence, reserve the daemon's rename source. A lost
-  // reply is ambiguous even after admission. Unlink before releasing the
-  // fence so publication either already won or can no longer happen.
   if (!onRelease) throw ROUTE.unavailable();
   const end = new AbortController();
   const deadlineAtMs = Date.now() + REFRESH_DEADLINE_MS;
@@ -630,11 +570,6 @@ export const refreshCommentsOnDaemon = async (
   }
 };
 
-/**
- * Bound pre-send empty stage cleanup so a stalled or retrying Windows unlink
- * never holds the account fence past the refresh deadline; cleanup continues
- * after refusal if needed. Sent stages still unlink before fence release.
- */
 async function cleanupUnsentStage(
   stage: string,
   deadlineAtMs: number,
@@ -656,7 +591,6 @@ async function cleanupUnsentStage(
   }
 }
 
-/** A sharing violation can delay unlink on Windows. Fail closed once sent. */
 async function unlinkStage(stage: string, failClosed: boolean): Promise<void> {
   for (let attempt = 0; ; attempt++) {
     try {

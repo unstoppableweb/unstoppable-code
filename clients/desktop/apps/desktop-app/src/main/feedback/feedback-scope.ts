@@ -5,11 +5,6 @@ import type {
   FeedbackDiagnosticsPrepareRequest,
 } from '@canopy/desktop-shared/types';
 
-/**
- * Maps the auto-captured UI context onto a {@link FeedbackPrepareRequest} so the
- * existing diagnostics collectors run unchanged. The mapping is best-effort:
- * core diagnostics are always included regardless of the resolved area.
- */
 export function buildFeedbackPrepareRequest(
   request: FeedbackDiagnosticsPrepareRequest,
   description = '',

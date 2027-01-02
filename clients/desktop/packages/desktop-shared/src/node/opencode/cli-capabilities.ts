@@ -8,7 +8,7 @@ import { randomUUID } from 'node:crypto';
 import { readFile, realpath } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import type { McpServer } from '@agentclientprotocol/sdk';
+import type { McpServer } from '@agentclientprotocol/sdk/unstable';
 import {
   getBundledBinaryMember,
   resolveBundledBinary,
@@ -21,6 +21,10 @@ import type {
   CodexHttpMcpProxyService,
 } from '@canopy/execution-engine/node/codex-runtime';
 import { resolvePlugins } from '@canopy/execution-engine/node/plugins/plugin-resolver';
+import {
+  fillStandaloneMcpValues,
+  type StandaloneMcpValuesReader,
+} from '@canopy/execution-engine/node/plugins/standalone-mcp-values';
 import {
   discoverPluginSkills,
   discoverPluginCommandSources,
@@ -58,6 +62,7 @@ export interface CliOpenCodeCapabilityServices {
   setCapabilityValidator?(validate: () => Promise<void>): void;
   getMcpBroker(): CodexRuntimeService;
   getHttpProxy(): CodexHttpMcpProxyService;
+  readStandaloneMcpValues?: StandaloneMcpValuesReader;
 }
 
 function record(value: unknown): value is Record<string, unknown> {
@@ -92,12 +97,10 @@ async function memberManifest(root: string): Promise<PluginManifest | null> {
   return null;
 }
 
-/** Where a profile's selected skills and commands are staged for the model. */
 export function selectedCapabilityRoot(profile: string): string {
   return join(profile, 'selected-capabilities');
 }
 
-/** Portable selections and brokered tools for a desktop-closed workflow. */
 export async function prepareCliOpenCodeCapabilities(
   request: OpenCodePromptRunnerRequest,
   profile: string,
@@ -148,6 +151,7 @@ export async function prepareCliOpenCodeCapabilities(
     request.stepId,
     {
       purpose: 'opencode-session',
+      standaloneMcpValues: 'defer',
       runtimeDirs: {
         rootDir: profile,
         claudePluginDir: join(profile, 'plugin-runtime'),
@@ -155,8 +159,16 @@ export async function prepareCliOpenCodeCapabilities(
       packageOverlay: request.packageOverlay,
     },
   );
-  // A partial selection can silently omit a policy hook. Do not start that turn.
   if (resolved.warnings.length) throw new Error(resolved.warnings.join('\n'));
+  const standalone = await fillStandaloneMcpValues(
+    resolved,
+    services?.readStandaloneMcpValues,
+    { signal },
+  );
+  resolved.mcpServers = standalone.mcpServers;
+  const skippedServers = standalone.valuesUnavailable.map(
+    ({ serverId, message }) => `MCP server "${serverId}" skipped: ${message}`,
+  );
   await accountMcp.plugins(selections, resolved);
   for (const [name, definition] of Object.entries(accountMcp.definitions())) {
     if (Object.prototype.hasOwnProperty.call(resolved.mcpServers, name))
@@ -327,7 +339,6 @@ export async function prepareCliOpenCodeCapabilities(
   try {
     const definitions: Record<string, unknown> = {};
     const identities: Record<string, unknown> = {};
-    // Validate the original definitions before hiding credentials behind routes.
     const servers = buildOpenCodeMcpServers({
       definitions: resolved.mcpServers,
       cwd: request.cwd,
@@ -342,8 +353,6 @@ export async function prepareCliOpenCodeCapabilities(
         signal: AbortSignal;
       }): Promise<boolean> =>
         check(server.name, call.toolName, call.arguments, call.signal);
-      // Snapshots are persisted. Retain identity changes without writing
-      // cloud keys, static headers or local MCP environment credentials.
       identities[server.name] = {
         definitionDigest: openCodeCapabilityDigest(
           resolved.mcpServers[server.name],
@@ -429,7 +438,6 @@ export async function prepareCliOpenCodeCapabilities(
           request.permissionPreset === 'dangerous_all'
             ? approval.check(target, display)
             : Promise.resolve({ decision: 'deny' }),
-        // Pipelines never carry a Bot chat (CAN-10173).
         botModeToolRefusal: (): null => null,
       },
       mcpServers,
@@ -443,6 +451,7 @@ export async function prepareCliOpenCodeCapabilities(
       expandPrompt: (prompt) =>
         expandLeadingCursorCommand(prompt, projection.commands),
       warnings: [
+        ...skippedServers,
         ...hooks.warnings,
         ...(request.ledgerAttemptKey
           ? ['Feed tools are unavailable in standalone OpenCode workflows.']

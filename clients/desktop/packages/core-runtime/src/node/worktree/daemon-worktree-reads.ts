@@ -46,14 +46,6 @@ import {
   readWorktreeSummaryFileFromDataRoot,
 } from './summary-read';
 
-/**
- * The daemon's read-only worktree read module (CAN-9912): serves
- * `core.summary.get`, `core.worktree.summary.get`,
- * `core.worktree.summary.batchGet`, and `core.worktree.baseBranch.get` over
- * the canonical data root. Pure read-only; writes nothing and starts no
- * background work.
- */
-
 export const CORE_WORKTREE_READ_OPERATIONS: readonly string[] = [
   'core.summary.get',
   'core.worktree.summary.get',
@@ -65,7 +57,6 @@ export const CORE_WORKTREE_READ_OPERATIONS: readonly string[] = [
   'core.worktree.slashCommands.list',
 ];
 
-/** Grants required for the daemon's worktree read module. */
 export const CORE_WORKTREE_READ_CALLER_GRANTS = [
   'core.worktree.read',
   CORE_SUMMARY_GRANTS.read,
@@ -157,7 +148,6 @@ function summaryKey(workspaceId: string, worktreeId: string): string {
   return `${workspaceId}/${worktreeId}`;
 }
 
-/** A code workspace worktree's repositories, as desktop lists them. */
 export type WorktreeRepoEntriesLister = (
   workspaceId: string,
   worktreeId: string,
@@ -171,20 +161,13 @@ export interface CoreWorktreeReadModuleOptions {
     WorkspaceReadinessReaderOptions,
     'worktreeList' | 'instructionFiles' | 'brand' | 'platform' | 'gitReady'
   >;
-  /** Absent where this composition cannot list repositories. */
   readonly listRepoEntries?: WorktreeRepoEntriesLister;
-  /** Whether a summary regeneration is currently queued or running on the daemon. */
   readonly isSummaryPending?: (scope: {
     readonly workspaceId: string;
     readonly worktreeId: string;
   }) => boolean;
 }
 
-/**
- * `core.summary.get`, `core.worktree.summary.get`,
- * `core.worktree.summary.batchGet`, and `core.worktree.baseBranch.get` over
- * `dataRoot`. Composed in both bundled and split daemon graphs.
- */
 export function createCoreWorktreeReadModule(
   options: CoreWorktreeReadModuleOptions,
 ): RuntimeModule {
@@ -288,9 +271,6 @@ export function createCoreWorktreeReadModule(
         }): Promise<CoreWorktreeBaseBranchGetResult> => {
           assertWorkspaceWorktreeIds(workspaceId, worktreeId);
           assertSupportedSummaryWorkspace(workspaceId);
-          // Desktop repoIds are repository directory basenames (which may
-          // include uppercase letters, dots, or underscores) and are used only
-          // as map keys here, never joined into filesystem paths.
           if (
             repoId !== undefined &&
             (repoId.length === 0 || repoId.length > 512)
@@ -315,7 +295,6 @@ export function createCoreWorktreeReadModule(
             assertWorkspaceWorktreeIds(params.workspaceId, worktreeId);
           return readEffective(params);
         },
-        // CAN-8398: the saved discovery only; the caller filters by provider.
         'core.worktree.slashCommands.list': async ({
           workspaceId,
           worktreeId,
@@ -333,8 +312,6 @@ export function createCoreWorktreeReadModule(
           );
           return readReadiness(params);
         },
-        // Peer-gated by its grant: the entries name local checkout paths.
-        // Refusals carry no path; over the limit is refused, never partial.
         'core.worktree.repoEntries.list': async ({
           workspaceId,
           worktreeId,

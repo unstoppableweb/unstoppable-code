@@ -10,7 +10,6 @@ export interface CuratedCatalogNoticeProps {
   readonly cloudDisplayName: string;
 }
 
-/** The shared failure or saved-copy notice for the curated pipeline catalog. */
 export function CuratedCatalogNotice({
   error,
   stale,

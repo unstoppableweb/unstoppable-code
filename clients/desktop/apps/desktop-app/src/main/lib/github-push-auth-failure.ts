@@ -2,14 +2,9 @@ import { classifyError } from '@canopy/protocol/app-errors/classification';
 import type { GitHubAuthFailureCode } from '@canopy/desktop-shared/types/github';
 import { CanopyClientError } from '@canopy/core-client';
 import { CanopyOperationError } from '@canopy/core-runtime/runtime/errors';
-import { isGitHubBrokerError } from './github-broker/errors';
+import { isGitHubBrokerError } from '@canopy/core-runtime/node/github/broker/errors';
 
-/**
- * Evidence that a push, fetch or clone did not authenticate to GitHub. The
- * name ends in `Error` so the renderer can recognise it across IPC.
- */
 export class GitHubAuthFailureError extends Error {
-  // `declare`: only some programs' libs (via type-fest) give Error a `cause`.
   declare readonly cause: Error;
   constructor(error: unknown) {
     const cause = error instanceof Error ? error : new Error(String(error));
@@ -20,10 +15,6 @@ export class GitHubAuthFailureError extends Error {
   }
 }
 
-/**
- * A daemon push refused because the vault holding the saved GitHub token is
- * locked (CAN-4731). It never falls back to another credential.
- */
 export class GitHubTokenLockedError extends Error {
   declare readonly cause: Error;
   constructor(error: unknown) {
@@ -37,7 +28,6 @@ export class GitHubTokenLockedError extends Error {
   }
 }
 
-/** Whether a routed push was refused for a locked vault (CAN-4731). */
 export function isLockedVaultRefusal(error: unknown): boolean {
   if (
     !(error instanceof CanopyClientError) &&
@@ -63,8 +53,6 @@ export function githubAuthFailureCode(
   ) {
     return 'github_not_authenticated';
   }
-  // CAN-9827: a pull request write the daemon sent, refused by GitHub,
-  // arrives as its typed code, without the host error's shape.
   if (
     (error instanceof CanopyClientError ||
       error instanceof CanopyOperationError) &&
@@ -87,10 +75,6 @@ function isHttpsGitHubUrl(url: string): boolean {
   }
 }
 
-/**
- * The `gitFailure` a Git write's typed error carries. A daemon-routed write
- * sends no Git text, only this host-side classification (CAN-7113).
- */
 function gitWriteFailureOf(error: unknown): unknown {
   if (
     !(error instanceof CanopyClientError) &&
@@ -105,12 +89,6 @@ function gitWriteFailureOf(error: unknown): unknown {
     : undefined;
 }
 
-/**
- * Credential failures on HTTPS github.com for push, fetch or clone. Credential
- * failures alone are eligible; permission and transport errors are not. A
- * failure that names another remote, such as a manifest repository cloned
- * after a GitHub source, is not GitHub's.
- */
 export function classifyGitHubAuthFailure(
   remoteUrl: string | null,
   error: unknown,

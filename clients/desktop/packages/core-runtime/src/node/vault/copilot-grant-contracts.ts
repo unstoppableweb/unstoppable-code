@@ -14,7 +14,6 @@ export interface CopilotVaultAccount {
   login: string;
   id: string;
 }
-/** Internal custody DTO. Never a protocol result or recipient lease. */
 export interface CopilotVaultGrant extends CopilotVaultAccount {
   version: 1;
   clientId: string;
@@ -42,19 +41,9 @@ export interface CopilotGrantMutation extends CopilotGrantBinding {
 }
 export interface CopilotSetupLineageWitness {
   version: 1;
-  /**
-   * 'retired': the exact disabled receipt of the head the successor delete retired.
-   * 'cancelled': the exact receipt that survived, the predecessor or the successor's own.
-   */
   predecessor: CopilotHostSelection;
-  /** 'retired': the completed delete; otherwise the setup successor. */
   successor: { operationId: string; epoch: string };
   phase: 'creating' | 'cancelling' | 'cancelled' | 'retired';
-  /**
-   * The exact pin generation the setup successor's receipt must carry, minted
-   * with the setup intent so a restart can refuse a nonce-only mismatch.
-   * Null only when 'retired', which names no setup successor.
-   */
   successorGeneration: string | null;
 }
 export interface CopilotAuthorityRecord {
@@ -68,7 +57,6 @@ export interface CopilotAuthorityRecord {
     epoch: string;
     kind: 'replace' | 'delete';
   } | null;
-  /** Required in v2; forbidden in v1. Authenticated continuity, never grant material. */
   setupLineage?: CopilotSetupLineageWitness | null;
 }
 
@@ -268,7 +256,6 @@ function lineage(value: unknown): value is CopilotSetupLineageWitness {
     return false;
   const { identity, pin } = predecessor.data;
   if (identity.operationId === value.successor.operationId)
-    // Only a cancellation can leave the successor's own receipt as the survivor.
     return (
       value.phase === 'cancelled' &&
       identity.epoch === value.successor.epoch &&
@@ -343,7 +330,6 @@ export const CopilotAuthorityRecordSchema =
       lineageMatches(value),
   );
 
-/** Redacted journal failure; adapters must distinguish corrupt/missing authority. */
 export class CopilotAuthorityJournalError extends Error {
   constructor(readonly reason: 'corrupt' | 'unconfirmed' | 'unavailable') {
     super('Copilot authority journal unavailable.');
@@ -352,16 +338,12 @@ export class CopilotAuthorityJournalError extends Error {
 }
 
 export interface CopilotAuthorityJournal {
-  /** Trusted store composition only: currently holds the exclusive writer connection. */
   readonly lifetime?: { readonly familyId?: string; isExclusive(): boolean };
-  /** Validated, integrity-protected state; absence/corruption must throw CopilotAuthorityJournalError, not reset. */
   read(): Promise<CopilotAuthorityRecord>;
-  /** Atomic, durable CAS. A lost reply must be resolved by read, not a new identity. */
   compareExchange(
     expectedSequence: number,
     next: CopilotAuthorityRecord,
   ): Promise<boolean>;
-  /** P1 resolves the exact family/idempotency identity after repository reconciliation. */
   reconcile(
     operationId: string,
   ): Promise<
@@ -383,32 +365,17 @@ export interface CopilotSelectionReceipt extends CopilotSelectionRequest {
   readonly pinGeneration: string;
 }
 export interface CopilotSelectionPort {
-  /** Trusted host-owned disabled receipt; P4 checkpoints it with the successor intent. */
   setupPredecessor?(): Promise<CopilotHostSelection | undefined>;
-  /** Exact prepared-intent CAS only. Reject uncertain cleanup so cancellation can retry. */
   abandon?(identity: CopilotGrantBinding): Promise<void>;
-  /**
-   * Lineage composition only: the durable disabled receipt left after this
-   * setup's cancellation; P4 commits it as the cancelled witness. A failed
-   * read rejects so cancellation retries.
-   */
   cancelledReceipt?(
     identity: CopilotGrantBinding,
   ): Promise<CopilotHostSelection | undefined>;
-  /**
-   * Idempotently publish/reconcile this exact setup pin, or the P7 handoff.
-   * A lost acknowledgement is unconfirmed. Account equality is insufficient.
-   */
   confirm(
     request: CopilotSelectionRequest,
   ): Promise<
     | { readonly kind: 'confirmed'; readonly receipt: CopilotSelectionReceipt }
     | { readonly kind: 'unconfirmed' | 'superseded' }
   >;
-  /**
-   * CAS-disable only this epoch/pin generation; unrelated preferences are immaterial.
-   * A lineage composition returns the durable disabled receipt; P4 retires it into the v2 witness.
-   */
   disable(request: {
     readonly operationId: string;
     readonly head: CopilotGrantHead;
@@ -432,7 +399,6 @@ export type CopilotGrantFailure = {
     | 'key_missing'
     | 'expired'
     | 'network'
-    /** The refresh port threw; distinct from a reported network loss. */
     | 'refresh_failed';
 };
 export type CopilotGrantResult =
@@ -454,17 +420,13 @@ export type CopilotGrantResult =
     };
 
 export interface CopilotGrantAuthorityOptions {
-  /** Trusted, exclusive daemon composition only. Production keeps the family reserved. */
   readonly repository: () => Promise<VaultRepository>;
   readonly writer: () => Promise<VaultFamilyWriter>;
   readonly probeKeyIfDue: () => Promise<void>;
   readonly journal: CopilotAuthorityJournal;
-  /** Stable trusted owner token across factories in one family lifetime; never a wire input. */
   readonly familyLifetime?: object;
-  /** Trusted process composition only. Default is this process's singleton, never a reset hook. */
   readonly processLifetime?: object;
   readonly selection: CopilotSelectionPort;
-  /** Trusted device/identity adapter supplies setup material; probe must be real entitlement. */
   readonly probe: (
     accessToken: string,
     account: CopilotVaultAccount,
@@ -478,7 +440,6 @@ export interface CopilotGrantAuthorityOptions {
     | { readonly kind: 'rejected' }
     | { readonly kind: 'lost' }
   >;
-  /** P5-owned access-only recipient, fixed by composition, never supplied by a wire caller. */
   readonly recipient: {
     admitted(
       handle: string,
@@ -492,31 +453,21 @@ export interface CopilotGrantAuthorityOptions {
 }
 
 export interface CopilotVaultGrantAuthority {
-  /** Trusted setup/migration ingress, not exposed on core.vault.*. Creates a new lineage. */
   create(
     grant: CopilotVaultGrant,
     origin: 'setup' | 'import',
-    /** Synchronous redacted identity of this call's proposed CAS, before its acknowledgement. */
     onCheckpoint?: (operationId: string) => void,
-    /** Caller cancellation fences setup publication, including after the probe. */
     signal?: AbortSignal,
   ): Promise<CopilotGrantResult>;
-  /** Same operation across storage uncertainty, process restart and lost pin acknowledgement. */
   resume(operationId: string): Promise<CopilotGrantResult>;
   status(): Promise<CopilotGrantResult>;
-  /** Supported demand only: exact local recovery/admission, never provider presentation. */
   demand(): Promise<CopilotGrantResult>;
-  /** Synchronous, redacted live admission facts for the fixed local recipient. */
   recipientGeneration(): number | undefined;
   cancel(operationId: string): Promise<CopilotGrantResult>;
   present(handle: string, expectedEpoch: string): Promise<CopilotGrantResult>;
-  /** Closes recipient admission synchronously, retaining an owned pending successor. */
   revoke(): void;
-  /** Terminal admission fence; waits at most two seconds for already-owned rotation work. */
   quiesce(): Promise<void>;
-  /** A new runtime generation does not change account authority. */
   reopen(): void;
   remove(expectedEpoch: string): Promise<CopilotGrantResult>;
-  /** Explicit user removal of the currently pending operation, without secret material. */
   removePending(operationId: string): Promise<CopilotGrantResult>;
 }

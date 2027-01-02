@@ -18,7 +18,6 @@ interface TerminalDrawerAttentionState {
   worktrees: Record<string, WorktreeAttention>;
   setCollapsed(worktreeKey: string, collapsed: boolean): void;
   applyRunning(event: TerminalRunningChangedEvent): void;
-  /** Output bytes or, for a terminal this window reads itself, their progress. */
   applyOutput(event: TerminalOutputProgressEvent): void;
   applyExit(event: TerminalExitEvent): void;
   remove(worktreeKey: string, terminalId: string): void;
@@ -179,14 +178,3 @@ export const useTerminalDrawerAttentionStore =
       });
     },
   }));
-
-export function terminalDrawerNeedsAttention(worktreeKey: string): boolean {
-  const state =
-    useTerminalDrawerAttentionStore.getState().worktrees[worktreeKey];
-  return Boolean(
-    state?.collapsed &&
-    Object.values(state.terminals).some(
-      (entry) => entry.running || entry.unread,
-    ),
-  );
-}

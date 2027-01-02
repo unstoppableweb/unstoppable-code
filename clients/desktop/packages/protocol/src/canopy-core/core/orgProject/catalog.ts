@@ -22,24 +22,11 @@ import {
 } from '../../definitions';
 import { CoreWorkspaceContextSelectionSchema } from '../workspace/context';
 
-/*
- * `core.orgProject.catalog.*` (CAN-9912 L6 A1): the organization project
- * catalog owner on the core daemon. The daemon fetches the catalog through its
- * Cloud account request port, keeps the one disk cache, polls, purges on
- * account change, and broadcasts every changed snapshot. Main keeps a mirror
- * for its synchronous readers and the W5 private-memory reconcile.
- */
-
 export const CORE_ORG_PROJECT_CATALOG_GRANTS = {
   read: 'core.orgProject.catalog.read',
   write: 'core.orgProject.catalog.write',
 } as const;
 
-/**
- * Proven-peer-only grant for `core.orgProject.folder.inspect` (CAN-9912):
- * params carry a host folder path, so only the launching desktop's proven peer
- * holds it; windows and attached peers never do.
- */
 export const CORE_ORG_PROJECT_FOLDER_INSPECTION_GRANTS = {
   read: 'core.orgProject.folderInspection.read',
 } as const;
@@ -48,10 +35,6 @@ export const CORE_ORG_PROJECT_CATALOG_MAX_PROJECTS = 10_000;
 
 const installId = z.string().min(1).max(256);
 
-/**
- * A catalog project as the Cloud serves it, checked by `isOrgProjectSummary`.
- * The catalog pages render it as a JSON value (its shape is the Cloud's).
- */
 const OrgProjectSummarySchema = z.custom<OrgProjectSummary>(
   (value) => isOrgProjectSummary(value),
   'Expected an organization project summary.',
@@ -95,13 +78,11 @@ export const CoreOrgProjectCatalogSetPreferenceParamsSchema = z.strictObject({
   preference: z.enum(ORG_PROJECT_PREFERENCES),
 });
 
-/** Main passes its install id once here; the daemon never reads its file. */
 export const CoreOrgProjectCatalogEventsParamsSchema = z.strictObject({
   cursor: CanopyStreamCursorSchema.nullable().optional(),
   installId: installId.nullable().optional(),
 });
 
-/** A changed snapshot, or `null` when the account changed and mirrors reset. */
 export const CoreOrgProjectCatalogEventSchema = z.strictObject({
   snapshot: CoreOrgProjectCatalogSnapshotSchema.nullable(),
 });
@@ -110,7 +91,6 @@ export type CoreOrgProjectCatalogEvent = z.output<
 >;
 
 const CoreOrgProjectCatalogErrorSchema = CanopyErrorPayloadSchema.extend({
-  /** Catalog outcomes ride the snapshot's `error`; refusals carry no code. */
   code: z.never().optional(),
   retry: CanopyQueryRetryDirectiveSchema,
 });
@@ -170,7 +150,6 @@ export const CORE_ORG_PROJECT_CATALOG_STREAM_DEFINITIONS =
     }),
   });
 
-/** Wire repository label: no path separators, drive prefixes, or control characters. */
 export const CORE_ORG_PROJECT_FOLDER_REPOSITORY_LABEL_PATTERN =
   /^(?![A-Za-z]:)[^/\\\p{Cc}]+$/u;
 export const CORE_ORG_PROJECT_FOLDER_MAX_REFUSED_REPOSITORIES = 1000;
@@ -184,7 +163,6 @@ export type CoreOrgProjectFolderInspectParams = z.output<
   typeof CoreOrgProjectFolderInspectParamsSchema
 >;
 
-/** Path-free classification of a folder chosen for an organization project. */
 export const CoreOrgProjectFolderInspectResultSchema = z.discriminatedUnion(
   'kind',
   [
@@ -243,12 +221,6 @@ export type CoreOrgProjectFolderInspectResult = z.output<
   typeof CoreOrgProjectFolderInspectResultSchema
 >;
 
-/**
- * Filters `refused.repositories` at the wire boundary so labels containing
- * path separators, control characters, or disallowed length are omitted
- * (dropping `repositories` when none remain) rather than failing wire
- * validation and masking an `outside-organization` refusal as `internal`.
- */
 export function toWireOrgProjectFolderInspectResult(
   result: CoreOrgProjectFolderInspectResult,
 ): CoreOrgProjectFolderInspectResult {

@@ -14,13 +14,11 @@ interface ConfigurationComposerVoiceControlProps {
   onPendingChange?: (pending: boolean) => void;
 }
 
-/** Text dictation only; no audio attachment is created or persisted. */
 export function ConfigurationComposerVoiceControl(
   props: ConfigurationComposerVoiceControlProps,
 ): JSX.Element | null {
   const { voiceSupported, voiceEnabledPref } = useVoiceDictationGate();
   if (!voiceSupported || !voiceEnabledPref || props.disabled) return null;
-  // A destination change releases the provider and discards its take.
   return <ConfigurationVoiceSession key={props.scopeKey} {...props} />;
 }
 
@@ -57,7 +55,6 @@ function ConfigurationVoiceSession({
         onStop={(): void => {
           void voice.stop();
         }}
-        capsule
       />
       <VoiceDictationErrorModal
         guidance={voice.errorGuidance}

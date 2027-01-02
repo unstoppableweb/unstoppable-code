@@ -10,21 +10,10 @@ import {
   type SearchIdentity,
 } from './commandSearchIdentity';
 
-/**
- * Five primary tiers: exact identity, prefix, substring/token prefixes,
- * one-edit typo, then whole description words. Single-word description
- * matches are fallback only; multi-term descriptions must cover every term.
- *
- * Within a tier: identity strength, exact tokens, then fewer unmatched tokens
- * for typos. Enabled status and input order break remaining ties.
- * Multi-token identity subsequences are a last resort when all five tiers miss
- * (the unchanged `ecom-debbuger` golden needs this); shorter spans win there.
- */
 export interface SlashCommandMatch {
   tier: number;
   strength: number;
   exactTokens: number;
-  /** Unmatched identity tokens in tier 4; character span in fallback tier 6. */
   span: number;
 }
 
@@ -95,13 +84,11 @@ function matchIdentity(
     if (typoMatch && usedEdit)
       return match(4, tokens.length - query.tokens.length);
   }
-  // Multi-token fallback only: preserve literal separators and full coverage.
   const span =
     query.tokens.length > 1 ? subsequenceSpan(text, query.full) : null;
   return span === null ? null : match(6, span);
 }
 
-/** Strongest match for one row, or null when it does not match. */
 export function matchSlashCommand(
   command: SlashCommandOption,
   query: string,
@@ -139,10 +126,6 @@ function matchPrepared(
   return best;
 }
 
-/**
- * Identity-first ranking across the whole catalog. Enabled rows only break
- * ties with Available rows; no catalog IO and no change to row objects.
- */
 export function searchSlashCommands<T extends SlashCommandOption>(
   commands: readonly T[],
   query: string,
@@ -154,9 +137,6 @@ export function searchSlashCommands<T extends SlashCommandOption>(
     const match = matchPrepared(command, prepared);
     if (match) ranked.push({ command, index, match });
   });
-  // One word in a long description is too weak beside an identity match.
-  // Multi-term intent probes still admit complete description coverage.
-  // Subsequence recovery never expands a successful primary-tier search.
   const hasIdentity = ranked.some(({ match }) => match.tier <= 4);
   const hasDescription = ranked.some(({ match }) => match.tier === 5);
   return ranked

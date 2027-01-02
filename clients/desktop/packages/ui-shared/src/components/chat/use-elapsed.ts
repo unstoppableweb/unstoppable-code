@@ -2,10 +2,6 @@ import { useEffect, useState } from 'react';
 
 const SECOND_MS = 1_000;
 
-/**
- * A call's elapsed time: `m:ss`, then `h:mm:ss` past an hour. Negative
- * time (a clock that moved back) reads as zero.
- */
 export function formatVoiceModeElapsed(ms: number): string {
   const total = Math.max(0, Math.floor(ms / SECOND_MS));
   const hours = Math.floor(total / 3_600);
@@ -16,12 +12,6 @@ export function formatVoiceModeElapsed(ms: number): string {
     : `${minutes}:${seconds}`;
 }
 
-/**
- * The time since `startedAt` (epoch ms), formatted by
- * {@link formatVoiceModeElapsed}, or null while it is null. A 1s interval
- * runs only while it is set, and each tick recomputes from `Date.now()`, so
- * the timer never drifts.
- */
 export function useElapsed(startedAt: number | null): string | null {
   const [now, setNow] = useState(() => Date.now());
   useEffect(() => {

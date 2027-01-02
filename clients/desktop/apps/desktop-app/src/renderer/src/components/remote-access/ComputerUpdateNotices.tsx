@@ -14,18 +14,6 @@ import {
   inlineFailureWithMainSentence,
 } from '@/lib/inline-app-error';
 
-/*
- * The update notices for a paired computer this one can't use because one of
- * the two runs an older remote-control protocol (CAN-5899): in that
- * computer's separate window, and from the main window's sidebar (CAN-7770).
- * The shared notice words every state; these run its actions.
- */
-
-/**
- * A failed action's sentence: main's own words when it wrote one (the other
- * computer refusing an update step), otherwise `fallback`. Null when the
- * action was cancelled.
- */
 export function actionFailureText(
   appError: AppError | undefined,
   fallback: string,
@@ -38,11 +26,6 @@ interface UpdateNoticeProps {
   name: string;
   update: RemoteHostUpdateStatus;
   onReconnect: () => Promise<void>;
-  /**
-   * Starts the update once, as its Update button does, so a failure shows
-   * here: a sidebar row's Update opens this notice and starts the update in
-   * one press (CAN-7770). `onStartRequested` clears it once started.
-   */
   startRequested?: boolean;
   onStartRequested?: () => void;
   className?: string;
@@ -50,11 +33,9 @@ interface UpdateNoticeProps {
 }
 
 interface HostUpdateNoticeProps extends UpdateNoticeProps {
-  /** Asks main to run the step on the other computer. */
   runStep: (action: RemoteControlHostUpdateAction) => Promise<void>;
 }
 
-/** The other computer is older: this one asks it to update (CAN-5899). */
 export function HostUpdateNotice({
   name,
   update,
@@ -103,11 +84,6 @@ export function HostUpdateNotice({
   );
 }
 
-/**
- * This computer's updater phases as the notice shows them. While it checks or
- * downloads, the notice offers no action, so a second click can't start the
- * same step again.
- */
 const LOCAL_UPDATE_PHASES: Readonly<
   Record<UpdatePhase, RemoteHostUpdateStatus['phase']>
 > = {
@@ -121,17 +97,11 @@ const LOCAL_UPDATE_PHASES: Readonly<
 };
 
 export interface LocalUpdate {
-  /** `update` with this computer's own updater phase, progress and error. */
   readonly status: RemoteHostUpdateStatus;
-  /** Checks when nothing is available yet, then downloads the update. */
   readonly start: () => Promise<void>;
   readonly restart: () => Promise<void>;
 }
 
-/**
- * This computer's own update, for when it is the older one. Its updater
- * channels stay on this computer in every window.
- */
 export function useLocalUpdate(update: RemoteHostUpdateStatus): LocalUpdate {
   const { state } = useUpdateState();
   return {
@@ -145,10 +115,7 @@ export function useLocalUpdate(update: RemoteHostUpdateStatus): LocalUpdate {
       detail: state.phase === 'error' ? (state.message ?? null) : null,
     },
     start: async () => {
-      // Main's state, not this hook's copy, which reads idle until it loads:
-      // a check would replace a release picked for this computer.
       const current = await window.api.update.getState();
-      // One already downloading or downloaded is kept: a check would drop it.
       if (current.phase === 'downloading' || current.phase === 'downloaded')
         return;
       if (current.phase !== 'available') {
@@ -162,7 +129,6 @@ export function useLocalUpdate(update: RemoteHostUpdateStatus): LocalUpdate {
   };
 }
 
-/** This computer is older: it updates itself through its own updater. */
 export function LocalUpdateNotice({
   name,
   update,
@@ -202,7 +168,6 @@ export function LocalUpdateNotice({
       error={error}
       onUpdate={() => run(local.start)}
       onRestartNow={() => run(local.restart)}
-      // This computer's own update has no restart another computer asked for.
       onCancel={() => undefined}
       onReconnect={() => run(onReconnect)}
       icon={<MacbookIcon size={16} aria-hidden="true" />}

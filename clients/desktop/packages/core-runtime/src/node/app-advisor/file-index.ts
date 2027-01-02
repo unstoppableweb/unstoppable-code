@@ -13,15 +13,8 @@ import { createFileIndexPages } from '../workspace/baseline-file-index';
 
 type Repo = Result['repos'][number];
 
-/**
- * Main's whole-index mentions cap (`FILE_INDEX_ENTRY_CAPS.mentions` in
- * desktop main's files service): the composer keeps this index in the
- * renderer, so a home with a huge ignored tree must not grow it without
- * bound. Ignored directories are walked last, so the cap drops them first.
- */
 const APP_ADVISOR_FILE_INDEX_MAX_ENTRIES = 100_000;
 
-/** The search inputs the Orchestrator home index walks with (its mentions matcher). */
 export type AppAdvisorFileIndexInputs = (
   signal: AbortSignal,
 ) => Promise<
@@ -30,29 +23,14 @@ export type AppAdvisorFileIndexInputs = (
 
 export interface AppAdvisorFileIndexOptions {
   readonly dataRoot: string;
-  /**
-   * The daemon's directory search inputs; absent on a daemon that composes
-   * none, where the read refuses as `capability_unavailable` (never an empty
-   * index that would look like an empty home).
-   */
   readonly inputs: () => AppAdvisorFileIndexInputs | undefined;
-  /** Tests only: a smaller page. */
   readonly limits?: { pageFiles?: number; pageBytes?: number };
 }
 
-/** `<data>/app-workspaces/app-advisor/home`, the managed home main's `getAppAdvisorHomeDir` names. */
 export function appAdvisorHomeDir(dataRoot: string): string {
   return join(dataRoot, 'app-workspaces', APP_ADVISOR_PROJECT_ID, 'home');
 }
 
-/**
- * `core.appAdvisor.fileIndex.get` (CAN-9909): the Orchestrator home walked
- * as desktop main's `buildFileIndexes` walked it for the configuration
- * composer, one Git-aware root named after the App Advisor project, with the
- * mentions matcher. Main's attachments root was never part of the composer
- * index, so it is not walked. A home that does not exist yet answers no
- * files. Pages stay below one frame; the caller admits the peer first.
- */
 export function createAppAdvisorFileIndexReader(
   options: AppAdvisorFileIndexOptions,
 ): (params: { cursor?: string }, context: Context) => Promise<Result> {
@@ -66,7 +44,7 @@ export function createAppAdvisorFileIndexReader(
       throw new CanopyOperationError({
         kind: 'capability_unavailable',
         message:
-          "This background service can't list the Orchestrator's files. Quit and reopen the app.",
+          "This background service can't list these files. Quit and reopen the app.",
         retry: { kind: 'never' },
       });
     const { matcher, listIgnoredPathEntries: list } = await inputs(

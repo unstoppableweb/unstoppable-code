@@ -6,59 +6,25 @@ import type {
 } from '@canopy/desktop-shared/types';
 import { isE2eBuild } from '../lib/e2e-gate';
 
-/**
- * Launch at sign-in (CAN-3449): whether the OS opens the app when the user
- * signs in to their computer.
- *
- * The OS is the only source of truth. Nothing is persisted: every status is
- * read back from `app.getLoginItemSettings()`, and a write is judged by the
- * read-back that follows it, because `setLoginItemSettings` returns nothing
- * and the OS may keep a different state (a policy, the Windows Startup apps
- * switch, a macOS registration waiting in System Settings).
- *
- * - macOS 13+ goes through `SMAppService` for the main app. `requires-approval`
- *   is registered but not yet allowed; `not-found` is a registration for a
- *   bundle that is no longer where the OS recorded it. Both read as off, and
- *   turning it on again re-registers.
- * - Windows reads `executableWillLaunchAtLogin`, which also honors the Task
- *   Manager / Settings "Startup apps" disable switch, and writes that switch
- *   together with the run key.
- * - Linux and every unpackaged build are unsupported and never touch the OS.
- *   A dev build would register the bare Electron binary.
- *
- * Construction does no work: the OS is only queried on request, so startup
- * is unchanged.
- */
-
 export type LaunchAtLoginPlatform = LaunchAtLoginStatus['platform'];
 
-/** `SMAppService` status for the main app, as Electron reports it. */
 export type MacLoginItemStatus =
   | 'not-registered'
   | 'enabled'
   | 'requires-approval'
   | 'not-found';
 
-/** The subset of `app.getLoginItemSettings()` this service reads. */
 export interface LoginItemSnapshot {
   openAtLogin: boolean;
-  /** macOS 13+. */
   status?: MacLoginItemStatus;
-  /** Windows. */
   executableWillLaunchAtLogin?: boolean;
 }
 
-/** The subset of `app.setLoginItemSettings()` settings this service writes. */
 export interface LoginItemWrite {
   openAtLogin: boolean;
-  /** Windows only: the Startup apps switch. */
   enabled?: boolean;
 }
 
-/**
- * The OS seam. Electron's `app` satisfies it structurally; the E2E build
- * substitutes a file-backed fake, which is why both calls may be async.
- */
 export interface LoginItemRegistrar {
   getLoginItemSettings(): LoginItemSnapshot | Promise<LoginItemSnapshot>;
   setLoginItemSettings(settings: LoginItemWrite): void | Promise<void>;
@@ -73,10 +39,6 @@ export interface LaunchAtLoginServiceOptions {
   registrar: LoginItemRegistrar;
   platform: NodeJS.Platform;
   isPackaged: boolean;
-  /**
-   * E2E only: the fake OS decides which platform it impersonates and that
-   * the build counts as installed. Production uses `platform`/`isPackaged`.
-   */
   resolveHost?: () => Promise<LaunchAtLoginHost>;
   openExternal: (url: string) => Promise<void>;
   onStatusChanged?: (status: LaunchAtLoginStatus) => void;
@@ -128,8 +90,6 @@ function statusFromSnapshot(
       pendingApproval: false,
     };
   }
-  // `status` is always present on the macOS versions Electron 42 supports;
-  // the fallback only guards an older Electron or a partial fake.
   if (snapshot.status === undefined) {
     return {
       platform,
@@ -170,18 +130,12 @@ export class LaunchAtLoginService {
     return this.readStatus(await this.host());
   }
 
-  /**
-   * Ask the OS to add or remove the app, then read back what it kept.
-   * Overlapping calls run one after another, so a quick on/off pair cannot
-   * interleave its write and read-back.
-   */
   setEnabled(enabled: boolean): Promise<LaunchAtLoginSetResult> {
     const run = this.writes.then(() => this.applyEnabled(enabled));
     this.writes = run.catch(() => undefined);
     return run;
   }
 
-  /** Login Items on macOS, Startup apps on Windows. Best-effort. */
   async openSystemSettings(): Promise<void> {
     const { platform } = await this.host();
     const target =
@@ -193,10 +147,7 @@ export class LaunchAtLoginService {
     if (target === null) return;
     try {
       await this.openExternal(target);
-    } catch {
-      // A deep link the OS refuses to open must not turn a recovery hint
-      // into an error.
-    }
+    } catch {}
   }
 
   private async applyEnabled(
@@ -213,9 +164,7 @@ export class LaunchAtLoginService {
           ? { openAtLogin: enabled, enabled }
           : { openAtLogin: enabled },
       );
-    } catch {
-      // The read-back below reports whatever the OS kept.
-    }
+    } catch {}
     const status = await this.readStatus(host);
     this.onStatusChanged?.(status);
     const honored = enabled
@@ -238,18 +187,6 @@ export class LaunchAtLoginService {
   }
 }
 
-/**
- * E2E-only substitute for the OS, backed by the JSON file named in
- * `CANOPY_E2E_LAUNCH_AT_LOGIN_STATE`:
- *
- *   { platform, openAtLogin, status?, executableWillLaunchAtLogin?, refuseWrites? }
- *
- * The file survives a relaunch, and a spec rewrites it to simulate a change
- * made in System Settings or Task Manager. While it is in use the build
- * counts as installed and the platform comes from the file, so Windows copy
- * and the Startup apps case run on macOS CI. `refuseWrites` drops every write,
- * which the service's read-back reports as `refused`.
- */
 interface E2eLoginItemState {
   platform: LaunchAtLoginPlatform;
   openAtLogin: boolean;
@@ -320,9 +257,7 @@ export function createE2eLoginItemRegistrar(
     let raw: unknown = null;
     try {
       raw = JSON.parse(await readFile(filePath, 'utf8'));
-    } catch {
-      // Missing or unreadable: a machine where nothing was ever registered.
-    }
+    } catch {}
     return parseE2eState(raw, fallbackPlatform);
   };
   return {
@@ -362,19 +297,10 @@ export type InitializeLaunchAtLoginOptions = Omit<
   LaunchAtLoginServiceOptions,
   'registrar' | 'resolveHost'
 > & {
-  /** The real OS seam (Electron's `app`); ignored when the E2E fake is on. */
   electronRegistrar: LoginItemRegistrar;
-  /** Test seam; production leaves it unset. */
   registrar?: LoginItemRegistrar;
 };
 
-/**
- * Create the process-lifetime service. Production wraps Electron's `app`;
- * the E2E build wraps the file-backed fake when
- * `CANOPY_E2E_LAUNCH_AT_LOGIN_STATE` is set, and otherwise keeps the real
- * seam, which its unpackaged build reports as unsupported without touching
- * the OS. Idempotent: a second call returns the live instance.
- */
 export function initializeLaunchAtLoginService(
   options: InitializeLaunchAtLoginOptions,
 ): LaunchAtLoginService {
@@ -408,8 +334,4 @@ export function getLaunchAtLoginService(): LaunchAtLoginService {
     throw new Error('Launch at sign-in service is not initialized.');
   }
   return service;
-}
-
-export function resetLaunchAtLoginServiceForTests(): void {
-  service = null;
 }

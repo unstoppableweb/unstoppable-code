@@ -12,6 +12,7 @@ import type {
 import { observeStoragePathSync } from './storage-path-observation';
 
 import { dataDirectoryOverride } from './build-identity';
+import { BuildStorageStartupRefused } from './build-storage-startup';
 
 export type BrandSecureDirectoryNames = Readonly<
   Record<CanopySecureStorageMode, string>
@@ -39,7 +40,6 @@ export interface BuildStoragePaths {
   readonly secureDataRoot: string;
 }
 
-/** Trusted build identity is independent of launch-time environment hints. */
 export function resolveBuildStoragePaths(options: {
   readonly home: string;
   readonly brand: Pick<BrandCore, 'id' | 'storage'>;
@@ -60,7 +60,6 @@ export function resolveBuildStoragePaths(options: {
   return { dataRoot, secureDataRoot: join(dataRoot, 'secure-storage') };
 }
 
-/** Historical sibling location, for migration discovery without environment overrides. */
 export function historicalSecureDataDir(
   home: string,
   names: BrandSecureDirectoryNames,
@@ -69,7 +68,25 @@ export function historicalSecureDataDir(
   return brandSecureDataDir(home, names, build === 'stable' ? 'prod' : build);
 }
 
-/** Canonical secure storage follows the selected data root, never a sibling. */
+export function pinDataDirectoryOverrides(
+  environment: Record<string, string | undefined>,
+): void {
+  for (const name of ['CANOPY_DATA_DIR', 'CANOPY_SECURE_DATA_DIR'] as const) {
+    const override = dataDirectoryOverride(environment, name);
+    if (!override) continue;
+    try {
+      environment[name] = observeStoragePathSync(
+        resolve(override),
+      ).canonicalPath;
+    } catch {
+      throw new BuildStorageStartupRefused(
+        'data-folder-setting-unusable',
+        `Couldn't open the folder set in ${name}. It may be a broken link, sit below a file, or be in a folder you can't open. Correct ${name} or unset it, then start again.`,
+      );
+    }
+  }
+}
+
 export function resolveSecureDataDir(options: {
   readonly dataRoot: string;
   readonly environment: Readonly<Record<string, string | undefined>>;
@@ -98,7 +115,6 @@ export function resolveSecureDataDir(options: {
   };
 }
 
-/** Build-owned ciphertext sources only; foreign siblings remain explicit recovery material. */
 export function resolveLegacyPatPaths(options: {
   readonly dataRoot: string;
   readonly environment: Readonly<Record<string, string | undefined>>;
@@ -109,11 +125,6 @@ export function resolveLegacyPatPaths(options: {
   });
 }
 
-/**
- * A secure file Electron main reads from its secure folder, then from the data
- * root itself (not `<data>/secure`), as it reads the AI gateway key file
- * (CAN-10597): `getLegacyModelGatewayCredentialStorePath`.
- */
 export function resolveLegacyDataRootFilePaths(options: {
   readonly dataRoot: string;
   readonly environment: Readonly<Record<string, string | undefined>>;
@@ -130,7 +141,6 @@ export function resolveLegacyDataRootFilePaths(options: {
   );
 }
 
-/** A vault family row's legacy ciphertext (`legacy.fileName`), current then legacy folder. */
 export function resolveLegacyCredentialPaths(options: {
   readonly dataRoot: string;
   readonly environment: Readonly<Record<string, string | undefined>>;

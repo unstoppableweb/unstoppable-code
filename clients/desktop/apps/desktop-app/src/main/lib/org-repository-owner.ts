@@ -23,26 +23,11 @@ import {
 import { getWorkspaceContextService } from './workspace-context-service';
 import { organizationProjectsAvailable } from '../local-only/hosted-features';
 
-/**
- * The create-time nudge of the hybrid organization-project model: before the
- * Add project dialog adds a folder or clones a URL, it asks which of the
- * member's organizations holds that repository, so it can offer to add it
- * there instead. Projects are never moved between scopes automatically after
- * the one-time migration; this only advises.
- *
- * The answer is advisory and fails open: organization projects off, a missing
- * capability or account, an unknown catalog, an ambiguous match, any error,
- * and a lookup that runs past its time box all answer `none`, and the dialog
- * adds exactly as it did before.
- */
-
 const NONE: OrgRepositoryOwnerLookup = { kind: 'none' };
 
-/** The lookup runs on a click and never holds the dialog longer than this. */
 export const ORG_REPOSITORY_OWNER_TIMEOUT_MS = 3_000;
 
 export interface OrgRepositoryOwnerLookupDeps {
-  /** Whether this build has organization projects. */
   enabled(): boolean;
   access(): Promise<{
     readonly accountId: string | null;
@@ -54,20 +39,13 @@ export interface OrgRepositoryOwnerLookupDeps {
   }>;
   realpath(path: string): Promise<string>;
   git: {
-    /** The checkout's top level, or `null` when the folder is not in one. */
     topLevel(path: string): Promise<string | null>;
     commonDir(path: string): Promise<string>;
     remoteUrl(path: string): Promise<string | null>;
   };
-  /** One organization's cached catalog; `null` when it is not known. */
   loadCatalog(
     organizationId: string,
   ): Promise<readonly OrgProjectSummary[] | null>;
-  /**
-   * Whether an organization's Existing folder could take this folder (the
-   * folder check's own placement step): a folder that overlaps another
-   * project is refused there, so the nudge must not offer it.
-   */
   canPlace(path: string): Promise<boolean>;
   timeoutMs: number;
 }
@@ -76,11 +54,6 @@ export interface OrgRepositoryOwnerFinder {
   find(request: OrgRepositoryOwnerRequest): Promise<OrgRepositoryOwnerLookup>;
 }
 
-/**
- * A project the nudge may name: one whose repository the organization holds
- * for its members (the multi-repo rule, `holdsOrganizationRepository`), and
- * not a member's own private project.
- */
 function nudgesTo(project: OrgProjectSummary): boolean {
   return holdsOrganizationRepository(project) && !project.memberOwned;
 }
@@ -88,7 +61,6 @@ function nudgesTo(project: OrgProjectSummary): boolean {
 export function createOrgRepositoryOwnerLookup(
   deps: OrgRepositoryOwnerLookupDeps,
 ): OrgRepositoryOwnerFinder {
-  /** A top-level, non-linked-worktree checkout's `origin`; otherwise `null`. */
   async function folderRemote(candidatePath: string): Promise<string | null> {
     const path = await deps.realpath(candidatePath);
     const topLevel = await deps.git.topLevel(path);
@@ -129,8 +101,6 @@ export function createOrgRepositoryOwnerLookup(
       remoteUrl,
       nudgesTo,
     );
-    // Never guess: several projects, several organizations, or an
-    // organization whose catalog is unknown and could hold it too.
     const [match] = matches;
     if (unknown || matches.length !== 1 || match === undefined) return NONE;
     const organization = access.organizations.find(
@@ -139,8 +109,6 @@ export function createOrgRepositoryOwnerLookup(
     );
     const repository = match.project.repository;
     if (organization === undefined || repository === null) return NONE;
-    // "Add to <organization>" continues through that organization's folder
-    // check; never offer a folder it would refuse.
     if (request.path !== undefined && !(await deps.canPlace(request.path)))
       return NONE;
     return {
@@ -191,7 +159,6 @@ export function getOrgRepositoryOwnerLookup(): OrgRepositoryOwnerFinder {
           organizations,
         };
       } catch {
-        // Signed out or the account store is unreadable: no nudge.
         return { accountId: null, capabilities: [], organizations };
       }
     },
@@ -202,11 +169,6 @@ export function getOrgRepositoryOwnerLookup(): OrgRepositoryOwnerFinder {
       commonDir: getGitCommonDir,
       remoteUrl: getRemoteUrlStrict,
     },
-    // The cached catalog (memory or disk); never a forced refresh, since the
-    // member is waiting on the click. Only a catalog never fetched is
-    // fetched, inside the lookup's time limit. A cached catalog whose latest
-    // refresh failed still says which projects exist, as auto-conversion
-    // reads it.
     loadCatalog: async (
       organizationId,
     ): Promise<readonly OrgProjectSummary[] | null> => {
@@ -226,7 +188,6 @@ export function getOrgRepositoryOwnerLookup(): OrgRepositoryOwnerFinder {
           organizationId.toLowerCase(),
       );
     },
-    // The lookup asks only about a top-level, non-linked checkout.
     canPlace: (path) =>
       getOrgMemberFolderInspector().canPlace(path, {
         gitTopLevel: 'top-level',

@@ -60,7 +60,7 @@ export const CORE_LOCAL_SANDBOX_QUERIES = defineCanopyQueryRegistry('core', {
   'core.localSandbox.status.get': defineCanopyQuery({
     plane: 'core',
     domain: 'localSandbox',
-    version: 1,
+    version: 2,
     placement: 'core-only',
     idempotency: 'inherent',
     requiredGrants: ['core.localSandbox.read'],

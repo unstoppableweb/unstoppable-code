@@ -15,7 +15,6 @@ export interface OpenFileDiffTarget {
   file: ChangedFileInfo;
   source: FileDiffSource;
 }
-/** Normalize Windows separators while preserving literal POSIX backslashes. */
 function normalizePath(value: string): string {
   const normalized = isWindowsAbsolutePath(value)
     ? value.replace(/\\/g, '/')
@@ -23,7 +22,6 @@ function normalizePath(value: string): string {
   return normalized.replace(/\/+$/, '');
 }
 
-/** Windows drive-letter and UNC paths use case-insensitive matching. */
 function isWindowsAbsolutePath(value: string): boolean {
   return (
     /^[a-z]:[\\/]/i.test(value) ||
@@ -44,7 +42,6 @@ function pathsEqual(left: string, right: string): boolean {
   return normalizedLeft === normalizedRight;
 }
 
-/** Sources are scoped to the selected path and repository, not the whole worktree. */
 export function getChangedFileSources(
   changedFiles: ActivityChangedFilesResponse,
   file: Pick<ChangedFileInfo, 'path' | 'repoId'>,
@@ -53,20 +50,11 @@ export function getChangedFileSources(
     changedFiles[source].some(
       (candidate) =>
         (candidate.repoId ?? 'default') === (file.repoId ?? 'default') &&
-        // Git supplies canonical repo-relative paths on every host. A
-        // backslash here is a literal POSIX character, never a separator.
         candidate.path === file.path,
     ),
   );
 }
 
-/**
- * Finds the changed file (and its diff source) whose absolute path matches the
- * open file's absolute `filePath`. `roots` maps each `repoId` (or `undefined`
- * for single-repo / workspace-root) to that repo's absolute worktree root.
- * Uncommitted matches win over committed ones. Pure so it can be unit-tested
- * without the store or IPC.
- */
 export function matchChangedFileForPath(
   changedFiles: ActivityChangedFilesResponse,
   roots: Map<string | undefined, string>,
@@ -89,23 +77,10 @@ export function matchChangedFileForPath(
   return committedMatch ? { file: committedMatch, source: 'committed' } : null;
 }
 
-/**
- * Resolves whether the currently-open file (an absolute `filePath`) appears in
- * the worktree's git changed-files list, and if so returns the matching
- * `ChangedFileInfo` plus which diff source it came from. Returns `null` when the
- * file has no git changes.
- *
- * Changed-file paths are repo-relative (with an optional `repoId` in multi-repo
- * workspaces), so we resolve each present repo's worktree root and rebuild the
- * absolute path before comparing. Uncommitted matches take priority over
- * committed ones. The result drives the "View Diff" button in
- * `EditableFilePanel`.
- */
 export function useOpenFileDiffTarget(
   projectId: string,
   worktreeId: string,
   filePath: string,
-  /** False where main has no git state for the scope: never fetched. */
   enabled = true,
 ): OpenFileDiffTarget | null {
   const key = `${projectId}/${worktreeId}`;
@@ -116,11 +91,6 @@ export function useOpenFileDiffTarget(
   );
   const hasCommitsAhead = useProjectsStore((state) => state.commitsAhead[key]);
 
-  // The activity/changed-files store is only populated for the currently
-  // selected worktree by `WorktreeManager`. Revalidate on mount and whenever
-  // the global worktree diff summary changes so popped-out panels do not keep
-  // stale entries indefinitely. Keep cached data visible while refreshing,
-  // coalesce concurrent panels, and retry transient failures with backoff.
   useEffect(() => {
     if (!enabled) return undefined;
     let cancelled = false;
@@ -195,9 +165,7 @@ export function useOpenFileDiffTarget(
               ...(repoId ? { repoId } : {}),
             });
             roots.set(repoId, root);
-          } catch {
-            // Skip repos whose root cannot be resolved.
-          }
+          } catch {}
         }),
       );
       if (cancelled) {

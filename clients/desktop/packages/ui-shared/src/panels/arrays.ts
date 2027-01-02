@@ -8,11 +8,6 @@
  *  primitives (sash / splitview / gridview), adapted to Canopy lint rules.
  *--------------------------------------------------------------------------------------------*/
 
-/**
- * Returns a range of numbers `[0, to)` (one argument) or `[from, to)` (two
- * arguments). When `from > to`, the range is descending: `[from, to)` counting
- * down, e.g. `range(3, -1)` is `[3, 2, 1, 0]`.
- */
 export function range(to: number): number[];
 export function range(from: number, to: number): number[];
 export function range(arg: number, to?: number): number[] {
@@ -40,9 +35,6 @@ export function range(arg: number, to?: number): number[] {
   return result;
 }
 
-/**
- * Pushes an element to the start of the array, if found.
- */
 export function pushToStart<T>(arr: T[], value: T): void {
   const index = arr.indexOf(value);
 
@@ -52,9 +44,6 @@ export function pushToStart<T>(arr: T[], value: T): void {
   }
 }
 
-/**
- * Pushes an element to the end of the array, if found.
- */
 export function pushToEnd<T>(arr: T[], value: T): void {
   const index = arr.indexOf(value);
 

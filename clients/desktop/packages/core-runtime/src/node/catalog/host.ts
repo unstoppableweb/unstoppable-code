@@ -38,51 +38,30 @@ import type {
   CatalogSource,
 } from '@canopy/protocol/canopy-core';
 
-/*
- * The ports a host implements to serve `core.catalog.*` (CAN-4123). The host
- * owns its stores and their writers; the handlers own the contract.
- */
-
 export type CatalogSelectionScope =
   | { kind: 'global' }
   | { kind: 'workspace'; workspaceId: string }
   | { kind: 'chat'; workspaceId: string; worktreeId: string; chatId: string };
 
 export interface CatalogSelectionRead {
-  /** Equality-only tag (global, chat) or the W5 workspace revision (workspace). */
   revision: number;
-  /** Global: the defaults. Workspace: its own defaults. Chat: the effective selection. */
   selections: CatalogSelectionRefs;
-  /** Workspace: its rejections of global defaults. Chat: its own tombstones. Global: null. */
   tombstones: CatalogSelectionRefs | null;
-  /**
-   * Chat: items the host loads for this chat that its snapshot does not list
-   * (an organization's skill copies the workspace allows), counted as offered.
-   */
   offered?: CatalogSelectionRefs;
 }
 
 export interface CatalogSnapshotRead {
-  /** Every entry the host serves, all availabilities, timestamps included. */
   entries: CatalogEntry[];
-  /** The refs of every entry above, for id resolution. */
   refs: CatalogSelectionRefs;
-  /**
-   * Kinds the host could not read right now. Their entries are left out, so
-   * a read that covers one of them fails instead of answering a short list.
-   */
   unreadableKinds?: CatalogEntry['kind'][];
 }
 
-/** A source as the host lists it; its revision comes from catalogContentRevision. */
 export type CatalogSourceRecord = CatalogSource;
 
 export interface CatalogRefreshPlan {
   operationId: string;
   mode: 'scan' | 'update_then_scan';
-  /** True when the request named every registered source. */
   all: boolean;
-  /** Git sources to update, in request order. */
   updateSourceIds: readonly string[];
   scanOnlySourceIds: readonly string[];
   failClosed?: boolean;
@@ -100,31 +79,22 @@ export interface CatalogPluginTarget {
   install: 'managed' | 'external' | 'none';
 }
 
-/** Where a published plugin landed in the account's cloud catalog (CAN-6176). */
 export interface CatalogPublication {
   publicationId: string;
   remoteEntryId: string;
   revision: string;
 }
 
-/** What every publish carries besides its entry (CAN-6176). */
 export interface CatalogPublishOptions {
-  /**
-   * The cloud account the person consented under; the host refuses with
-   * `publish-account-mismatch`, before anything uploads, when it publishes
-   * for another.
-   */
   expectedAccountId?: string;
 }
 
-/** The package a person agreed to upload with a skill or local plugin (CAN-6176). */
 export interface CatalogPublishPackage {
   analysisId: string;
   selectedOptionalResourceIds: readonly string[];
   keepInStep: boolean;
 }
 
-/** What an install did for each requested provider. */
 export interface CatalogPluginInstallOutcome {
   installed: ('claude' | 'codex')[];
   failed: ('claude' | 'codex')[];
@@ -132,31 +102,20 @@ export interface CatalogPluginInstallOutcome {
 
 export interface CoreCatalogHost {
   snapshot(): Promise<CatalogSnapshotRead>;
-  /** Throws CatalogSelectionNotFoundError or CatalogSelectionUnavailableError. */
   readSelection(scope: CatalogSelectionScope): Promise<CatalogSelectionRead>;
-  /** Compare-and-swap inside the host's serialized writer. */
   replaceGlobalSelection(
     expectedRevision: number,
     refs: CatalogSelectionRefs,
   ): Promise<{ outcome: 'replaced' | 'conflict'; read: CatalogSelectionRead }>;
-  /** Through core.workspace.plugins.update; throws CatalogHostRefusedError for its refusals. */
   replaceWorkspaceSelection(request: {
     workspaceId: string;
     expectedRevision: number;
     refs: CatalogSelectionRefs;
     idempotencyKey: string;
     caller: CanopyCallerDescriptor;
-    /** Main's prepared manifest preimage (CAN-9912), forwarded to the guarded write. */
     pluginDefaultsPreimage?: string | undefined;
   }): Promise<CatalogSelectionRead>;
   listSources(): Promise<CatalogSourceRecord[]>;
-  /**
-   * `idempotencyKey` is derived from the admitted source.upsert, so a resend
-   * of a downstream add whose outcome is unknown joins it (CAN-9911 S1).
-   * `reconcile` marks a retry after such an outcome: no fallback may run the
-   * add again. A CanopyOperationError retrying the same key means the
-   * outcome is still unknown.
-   */
   addGitSource(
     repository: string,
     options?: {
@@ -165,7 +124,6 @@ export interface CoreCatalogHost {
       readonly failClosed?: boolean;
     },
   ): Promise<CatalogSourceRecord>;
-  /** `guard` runs inside the host's mutation slot, before any effect. */
   deleteSource(request: {
     sourceId: string;
     providers: readonly ('claude' | 'codex')[];
@@ -183,40 +141,20 @@ export interface CoreCatalogHost {
     target: CatalogPluginTarget,
     providers: readonly ('claude' | 'codex')[],
   ): Promise<CatalogPluginInstallOutcome>;
-  /**
-   * Adds the plugin's public marketplace to the signed-in account's own
-   * cloud marketplaces and confirms its first sync (CAN-6176). Absent on a
-   * host with no cloud account, which then answers capability_unavailable.
-   */
   publishPlugin?(
     target: CatalogPluginTarget,
     options?: CatalogPublishOptions,
   ): Promise<CatalogPublication>;
-  /**
-   * Uploads a custom skill and its consented package as the signed-in
-   * account's private cloud copy, or updates the copy it is linked to
-   * (CAN-6176). Refuses a package analysed over other content.
-   */
   publishSkill?(
     entryId: string,
     pkg: CatalogPublishPackage,
     options?: CatalogPublishOptions,
   ): Promise<CatalogPublication>;
-  /**
-   * Uploads a local or private-marketplace plugin's consented package as the
-   * signed-in account's private cloud copy, or replaces it (CAN-6176 D13).
-   * Refuses a package analysed over other content.
-   */
   publishPluginPackage?(
     target: CatalogPluginTarget,
     pkg: CatalogPublishPackage,
     options?: CatalogPublishOptions,
   ): Promise<CatalogPublication>;
-  /**
-   * Deletes the account's private cloud copy of a skill and its local link
-   * (CAN-6176, D10). `expectedRemoteVersion` is the content hash the caller
-   * saw, or null for whatever is there.
-   */
   unpublishSkill?(
     publicationId: string,
     expectedRemoteVersion: string | null,
@@ -242,7 +180,6 @@ export class CatalogSelectionNotFoundError extends Error {
 
 export class CatalogSelectionUnavailableError extends Error {
   readonly code = 'CATALOG_SELECTION_UNAVAILABLE';
-  // `declare`: only some programs' libs (via type-fest) give Error a `cause`.
   declare readonly cause?: unknown;
   constructor(cause?: unknown) {
     super('This selection cannot be read right now.');
@@ -269,7 +206,6 @@ export type CatalogHostRefusal =
   | 'publish-entry-not-found'
   | 'publish-package-stale'
   | 'publish-package-blocked'
-  /** A cloud copy's file looks like it holds a secret; the cause's message names it (CAN-7226). */
   | 'publish-secret-detected'
   | 'publish-audience-wider'
   | 'publish-name-taken'
@@ -285,7 +221,6 @@ export type CatalogHostRefusal =
   | 'workspace-recovery-required'
   | 'workspace-outcome-expired';
 
-/** A host refusal; `cause` is the host error a local projection may surface (D18). */
 export class CatalogHostRefusedError extends Error {
   declare readonly cause?: unknown;
   constructor(
@@ -301,17 +236,14 @@ export class CatalogHostRefusedError extends Error {
 const sha256Hex = (text: string): string =>
   createHash('sha256').update(text, 'utf8').digest('hex');
 
-/** A deterministic non-negative revision for a JSON value: 52 safe bits (the web core's contentRevision, over stableStringify). */
 export function catalogContentRevision(value: unknown): number {
   return Number.parseInt(sha256Hex(stableStringify(value)).slice(0, 13), 16);
 }
 
-/** "sha256:" plus the hex SHA-256 of stableStringify(value). */
 export function catalogSha256(value: unknown): string {
   return `sha256:${sha256Hex(stableStringify(value))}`;
 }
 
-/** The fingerprint and id of a materialization (protocol inputs, hashed here). */
 export function catalogMaterializationIdentity(
   items: readonly CatalogMaterializationItemDescriptor[],
   scope: CanopyWorkspaceScope,
@@ -323,17 +255,10 @@ export function catalogMaterializationIdentity(
   };
 }
 
-/*
- * CAN-9057: the plugin cache's marketplaces as `core.catalog.source.list`
- * rows, shared by Electron main's catalog host and the daemon's read-only
- * one so both answer the same rows and revision.
- */
-
 const DISPLAY_NAME_MAX = 256;
 
 const LEGACY_CODEX_CHAT_PLUGIN_MARKETPLACE_NAME = 'canopy-chat-plugins';
 
-/** Compatibility copy of plugin-service.ts's filter until CAN-9167 shares it. */
 export function isLegacyCodexChatPluginMarketplace(marketplace: {
   id?: string;
   name?: string;
@@ -349,10 +274,8 @@ export function isLegacyCodexChatPluginMarketplace(marketplace: {
   );
 }
 
-/** The GitHub `owner/repo` a source URL names: each host passes `@canopy/plugin-interop`'s parser. */
 export type GitHubRepositoryParser = (sourceUrl: string) => string | null;
 
-/** `text` within `max` UTF-16 units, never splitting a surrogate pair. */
 function clip(text: string, max: number): string {
   if (text.length <= max) return text;
   const head = text.slice(0, max);
@@ -377,7 +300,6 @@ const pickStatus = ({
   'state' | 'accepted' | 'pluginCount' | 'lastCheckedAt'
 > => ({ state, accepted, pluginCount, lastCheckedAt });
 
-/** A marketplace as a catalog source, or null when the contract cannot express its locator (D15). */
 export function marketplaceCatalogSource(
   marketplace: MarketplaceInfo,
   running: string | null,
@@ -455,10 +377,6 @@ export interface McpAccountConnectionLookupTarget {
   readonly configId?: string;
 }
 
-/**
- * Resolves the live account connection identifiers and flags (never tokens or
- * credentials) used to hash an account-handler MCP server's tools cache.
- */
 export type FindMcpAccountConnection = (
   target: McpAccountConnectionLookupTarget,
   signal?: AbortSignal,
@@ -475,6 +393,7 @@ export interface ComputeMcpToolsSourceFingerprintInput {
     | 'oauth'
     | 'httpAuthHandler'
     | 'curated'
+    | 'updatedAt'
   >;
   readonly config: Pick<
     McpServerConfigData,
@@ -486,12 +405,26 @@ export interface ComputeMcpToolsSourceFingerprintInput {
   readonly connection?: McpToolsSourceFingerprintAccountConnection;
 }
 
-/**
- * Stable hash of every server/config field that can affect `tools/list`.
- * Shared between Electron main and the core daemon so both hosts compute
- * identical `tools-cache.json` fingerprints, including the `account` object
- * when the resolved auth handler is `'account'`.
- */
+export const MCP_TOOLS_SOURCE_FINGERPRINT_PREFIX = 'v2:';
+
+export function withoutLegacyMcpToolsCacheEntries<
+  T extends { readonly sourceFingerprint?: string },
+>(entries: Readonly<Record<string, T>>): Record<string, T> {
+  return Object.fromEntries(
+    Object.entries(entries).filter(
+      ([, entry]) =>
+        entry.sourceFingerprint === undefined ||
+        entry.sourceFingerprint.startsWith(MCP_TOOLS_SOURCE_FINGERPRINT_PREFIX),
+    ),
+  );
+}
+
+function sortedKeys(
+  record: Readonly<Record<string, unknown>> | undefined,
+): string[] | undefined {
+  return record === undefined ? undefined : Object.keys(record).sort();
+}
+
 export function computeMcpToolsSourceFingerprint(
   input: ComputeMcpToolsSourceFingerprintInput,
 ): string {
@@ -503,7 +436,8 @@ export function computeMcpToolsSourceFingerprint(
     accountConnectionId,
     connection,
   } = input;
-  return createHash('sha256')
+  const oauth = definition.oauth;
+  const digest = createHash('sha256')
     .update(
       JSON.stringify({
         definition: {
@@ -511,16 +445,30 @@ export function computeMcpToolsSourceFingerprint(
           command: definition.command,
           args: definition.args,
           url: definition.url,
-          headers: definition.headers,
-          oauth: definition.oauth,
+          headerKeys: sortedKeys(definition.headers),
+          oauth:
+            oauth === undefined
+              ? undefined
+              : {
+                  clientId: oauth.clientId,
+                  clientSecret: oauth.clientSecret !== undefined,
+                  callbackPort: oauth.callbackPort,
+                  vendorRegisteredRedirect: oauth.vendorRegisteredRedirect,
+                  authorizationUrl: oauth.authorizationUrl,
+                  tokenUrl: oauth.tokenUrl,
+                  scopes: oauth.scopes,
+                  audience: oauth.audience,
+                  usePkce: oauth.usePkce,
+                },
           httpAuthHandler: definition.httpAuthHandler,
+          updatedAt: definition.updatedAt,
         },
         config: {
           enabled: config.enabled,
-          envVars: config.envVars,
+          envVarKeys: sortedKeys(config.envVars),
           extraArgs: config.extraArgs,
-          extraHeaders: config.extraHeaders,
-          authToken: config.authToken,
+          extraHeaderKeys: sortedKeys(config.extraHeaders),
+          authToken: config.authToken !== undefined,
         },
         oauthRevision,
         handler,
@@ -540,15 +488,9 @@ export function computeMcpToolsSourceFingerprint(
       }),
     )
     .digest('hex');
+  return `${MCP_TOOLS_SOURCE_FINGERPRINT_PREFIX}${digest}`;
 }
 
-/**
- * Stable hash of the account connection fields that
- * {@link computeMcpToolsSourceFingerprint} folds in. An account probe's host
- * reports the revision it probed, so a host filing the tools under its own
- * fingerprint can tell its connection read apart from the probe's
- * (CAN-10372).
- */
 export function computeMcpAccountConnectionRevision(
   connection: McpToolsSourceFingerprintAccountConnection,
 ): string {
@@ -564,22 +506,9 @@ export function computeMcpAccountConnectionRevision(
     .digest('hex');
 }
 
-/*
- * CAN-9911 T05: catalog snapshot/selection helpers and peer-grant marker
- * shared between Electron main and core-daemon's `catalog-read-selection-host`.
- * Kept in `./host` (already in main's bundle) so Electron main never imports
- * the daemon-only host/module factory.
- */
-
-/**
- * The marker only the launching desktop's proven peer holds (CAN-9911 T05):
- * core.catalog.read alone, which every same-user session gets, does not
- * reach these reads on core-daemon.
- */
 export const CATALOG_READ_SELECTION_PEER_GRANT =
   'core.catalog.selection.peer' as const;
 
-/** Which kind of workspace a chat's connectors read under (desktop-shared ConnectorScope). */
 export type CatalogConnectorScope =
   | {
       readonly kind: 'org-project';
@@ -605,13 +534,11 @@ export interface CatalogAllowedOrganizationItems {
   readonly selections: ChatTabPluginSelections;
 }
 
-/** A workspace's organization layer and what organization refs it allows. */
 export interface CatalogOrganizationLayer {
   readonly layer: ChatTabPluginSelections;
   readonly allowed: CatalogAllowedOrganizationItems;
 }
 
-/** The layers a chat's effective selection is computed from. */
 export interface CatalogChatSelectionLayers {
   local: ChatTabPluginSelections | undefined;
   projectDefaults?: ChatTabPluginSelections;
@@ -623,7 +550,6 @@ export interface CatalogChatSelectionLayers {
   allowedOrganizationItems?: CatalogAllowedOrganizationItems;
 }
 
-/** The selection merge rules, injected (desktop-shared today). */
 export interface CatalogSelectionPolicy {
   normalizePluginSelections(value: unknown): ChatTabPluginSelections;
   chatSurfaceUsesGlobalPluginDefaults(workspaceId: string): boolean;
@@ -647,24 +573,19 @@ export interface CatalogSelectionPolicy {
   ): boolean;
 }
 
-/** What a plugin row's installed copy adds to its entry. */
 export interface CatalogPluginFacts {
-  /** The plugin's description, else its marketplace's. */
   description: string;
   harnesses: CatalogPluginHarnesses;
 }
 
-/** Every list a snapshot is built from; collections are null when their index can't be read. */
 export interface CatalogSnapshotSources {
   skills: readonly RemoteControlPluginCatalogSkill[];
   plugins: readonly RemoteControlPluginCatalogPlugin[];
-  /** Keyed by `pluginEntryId`. */
   pluginFacts: ReadonlyMap<string, CatalogPluginFacts>;
   mcpServers: readonly RemoteControlPluginCatalogMcpServer[];
   collections: readonly RemoteControlPluginCatalogCollection[] | null;
 }
 
-/** The preferences fields the global selection reads and writes. */
 export interface CatalogSelectionPreferences {
   globalPluginSelections?: ChatTabPluginSelections;
 }
@@ -686,7 +607,6 @@ export interface CatalogSelectionChatTab {
   inheritedPluginDefaultsVersion?: number;
 }
 
-/** The ports the chat layers read; each failure throws the core-runtime selection errors. */
 export interface CatalogChatSelectionPorts<
   P extends CatalogSelectionPreferences = CatalogSelectionPreferences,
 > {
@@ -698,7 +618,6 @@ export interface CatalogChatSelectionPorts<
   readWorkspaceConfig(workspaceId: string): Promise<{
     config: CatalogSelectionWorkspaceConfig;
     authority: 'ok' | 'absent' | 'unreadable';
-    /** The owner binding failed validation and was dropped from `config`. */
     ownerMalformed?: boolean;
   }>;
   readWorkspaceRevision(workspaceId: string): Promise<number>;
@@ -712,14 +631,12 @@ export interface CatalogChatSelectionPorts<
   normalizeAccountTombstones(
     value: PluginSelectionTombstones | undefined,
   ): Promise<PluginSelectionTombstones | undefined>;
-  /** The organization layer of a workspace of `scope`; undefined when none applies. */
   readOrganizationLayer(
     workspaceId: string,
     scope: CatalogConnectorScope,
   ): Promise<CatalogOrganizationLayer | undefined>;
 }
 
-/** `text` within `max` UTF-16 units, never splitting a surrogate pair. */
 export function clipCatalogText(text: string, max: number | null): string {
   if (max === null || text.length <= max) return text;
   const head = text.slice(0, max);
@@ -730,7 +647,6 @@ const MEMBERS_MAX = 1024;
 const MEMBER_NAME_MAX = 512;
 const MEMBER_DESCRIPTION_MAX = 4096;
 
-/** Harness facts within the schema's bounds. */
 export function boundedCatalogPluginHarnesses(
   harnesses: CatalogPluginHarnesses,
 ): CatalogPluginHarnesses {
@@ -754,7 +670,6 @@ export function boundedCatalogPluginHarnesses(
   };
 }
 
-/** The identities a snapshot's sources list; reads no collection config. */
 export function installedCatalogRefs(
   sources: Pick<
     CatalogSnapshotSources,
@@ -780,13 +695,11 @@ export function installedCatalogRefs(
   };
 }
 
-/** The strict layers of a chat's selection (D9); throws the core-runtime selection errors. */
 export async function readCatalogChatSelectionLayers<
   P extends CatalogSelectionPreferences,
 >(
   ports: CatalogChatSelectionPorts<P>,
   scope: { workspaceId: string; worktreeId: string; chatId: string },
-  /** The workspace whose project defaults, owner and revision the chat reads. */
   layerId: string,
 ): Promise<{
   read: CatalogSelectionRead;
@@ -796,8 +709,6 @@ export async function readCatalogChatSelectionLayers<
   const { policy } = ports;
   const { preferences, authority } = await ports.readPreferences();
   if (authority === 'unreadable') throw new CatalogSelectionUnavailableError();
-  // App-managed surfaces take no workspace or global layer and have no
-  // workspace manifest, so only their chat file is read.
   const uses = policy.chatSurfaceUsesGlobalPluginDefaults(scope.workspaceId);
   let wsRevision = 0;
   let config: CatalogSelectionWorkspaceConfig | null = null;
@@ -829,11 +740,6 @@ export async function readCatalogChatSelectionLayers<
     tab.disabledGlobalPluginSelections,
   );
   const inherits = policy.chatInheritsProjectDefaults(tab);
-  // In an organization's workspace a person's global connectors stay out
-  // (CAN-6230), and the organization's shared set is inherited and enforced
-  // (CAN-6237, CAN-6240), as the session resolves them. An owner that failed
-  // validation is the organization case it cannot rule out, as the session
-  // reads it.
   const connectorScope = config
     ? policy.connectorScopeForOwnership(
         ownerMalformed
@@ -895,8 +801,6 @@ export async function readCatalogChatSelectionLayers<
       }),
       selections: catalogSelectionRefsOf(effective),
       tombstones,
-      // An organization's skill copies are not in the skill inventory the
-      // snapshot lists, but the turn loads those the workspace allows.
       ...(organization
         ? {
             offered: catalogSelectionRefsOf({

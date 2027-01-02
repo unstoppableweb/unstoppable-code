@@ -1,29 +1,17 @@
-/** Suggestion categories in arbitration priority order. */
 export const SUGGESTION_IDS = [
   'os-notification-offer',
   'repeat-task-automation',
-  'skill-share',
   'skill-suggestion',
-  // Recommended tools a project's organization asks its members to turn on
-  // (CAN-8460).
   'recommended-connectors-hint',
   'plan-mode-hint',
 ] as const;
 export type SuggestionId = (typeof SUGGESTION_IDS)[number];
-/**
- * Categories whose dismissal is stored and sent between hosts. A category
- * added later arbitrates and follows the master switch only: older readers
- * reject a dismissal they don't know, so its Don't show again is kept
- * elsewhere (the recommended tools hint uses an onboarding-tip dismissal).
- */
 const PERSISTED_SUGGESTION_IDS: ReadonlySet<SuggestionId> = new Set([
   'os-notification-offer',
   'repeat-task-automation',
-  'skill-share',
   'skill-suggestion',
   'plan-mode-hint',
 ]);
-/** Whether `id`'s dismissal may be stored and sent; see above. */
 export function isPersistedSuggestionId(id: SuggestionId): boolean {
   return PERSISTED_SUGGESTION_IDS.has(id);
 }
@@ -33,7 +21,6 @@ export const SUGGESTION_PLACEMENTS: Readonly<
 > = {
   'os-notification-offer': 'corner',
   'repeat-task-automation': 'corner',
-  'skill-share': 'corner',
   'skill-suggestion': 'composer',
   'recommended-connectors-hint': 'composer',
   'plan-mode-hint': 'composer',
@@ -55,7 +42,6 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 function timestamp(value: unknown): string | undefined {
-  // Require a date-time, not Date.parse's numeric/date-only shorthand.
   if (
     typeof value !== 'string' ||
     !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/.test(
@@ -115,12 +101,9 @@ export function parseSuggestionsState(value: unknown): SuggestionsState | null {
   )
     return null;
   for (const [id, at] of Object.entries(value.dismissed)) {
-    if (
-      !isSuggestionId(id) ||
-      !isPersistedSuggestionId(id) ||
-      timestamp(at) === undefined
-    )
-      return null;
+    if (timestamp(at) === undefined) return null;
+    if (id === 'skill-share') continue;
+    if (!isSuggestionId(id) || !isPersistedSuggestionId(id)) return null;
   }
   if (
     'lastCornerShownAt' in value &&
@@ -145,7 +128,6 @@ export function parseSuggestionsUpdate(
     return { action: 'corner-shown', suggestionId: value.suggestionId };
   return null;
 }
-/** Future stamps conservatively close the cap through stamp + 24 hours. */
 export function isCornerSuggestionAllowed(
   state: SuggestionsState,
   now: Date,
@@ -157,7 +139,6 @@ export function isCornerSuggestionAllowed(
         CORNER_SUGGESTION_INTERVAL_MS)
   );
 }
-/** The writer supplies authoritative time; callers never supply a timestamp. */
 export function applySuggestionsUpdate(
   current: SuggestionsState,
   update: SuggestionsUpdate,

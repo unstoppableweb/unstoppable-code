@@ -1,10 +1,3 @@
-/**
- * Desktop binding of the runtime chat projection, which lives in the
- * browser-safe `@canopy/agent-transcript` package so the portable CanopyClient
- * adapter shares it. These wrappers inject the desktop's full
- * `getRemoteControlChatToolFamily` resolver, so desktop output is unchanged and
- * existing importers keep this path.
- */
 import {
   createCursorAssistantPatchProjector as createCursorAssistantPatchProjectorCore,
   runtimeChatEventToRemoteControlMessage as runtimeChatEventToRemoteControlMessageCore,
@@ -25,7 +18,6 @@ import { getRemoteControlChatToolFamily } from '../lib/remote-control-tool-famil
 import {
   isRecord,
   persistedMessageToRemoteControlMessage,
-  turnTimerAutoRoutedModelData,
 } from './persisted-chat-projection';
 
 export {
@@ -57,21 +49,11 @@ export function createCursorAssistantPatchProjector(input: {
   });
 }
 
-/**
- * Project the canonical turn timers one acknowledged state commit touched, in
- * effect order and once per timer. Rows come only from the committed timer
- * messages and keep their persisted `chatTurnTimerId(T)` id, so live and
- * snapshot rows share one id. A timer effect without a committed row for the
- * same turn projects nothing; the host reports it. A turn Auto routed carries
- * its model chip (turn-state phase 43f): `autoRoutedModels` is the tab's map
- * of user message id to model, and the timer block names its user message.
- */
 export function projectCanonicalRemoteControlTurnTimers(input: {
   scope: 'worktree' | 'standalone' | 'app_advisor';
   chatId: string;
   effects: readonly ChatTurnEffect[];
   timerMessages: readonly PersistedChatMessage[];
-  autoRoutedModels?: Readonly<Record<string, string>>;
 }): RemoteControlChatMessage[] {
   const endReasons = new Map<string, RemoteControlTurnTimerEndReason>();
   for (const effect of input.effects) {
@@ -86,18 +68,13 @@ export function projectCanonicalRemoteControlTurnTimers(input: {
       block.type === 'turn_timer' && block.turnId === turnId;
     if (!row.blocks.some(isTimer) || !isVisiblePersistedChatMessage(row))
       return;
-    const timer = row.blocks.find(isTimer);
     const message = persistedMessageToRemoteControlMessage(
       { scope: input.scope, chatId: input.chatId, message: row },
       { includeInFlightTurnTimers: true },
     );
     const endReason = endReasons.get(turnId);
-    const routed = turnTimerAutoRoutedModelData(
-      input.autoRoutedModels,
-      timer?.type === 'turn_timer' ? timer.userMessageId : undefined,
-    );
     rows.push(
-      endReason === undefined && routed === undefined
+      endReason === undefined
         ? message
         : {
             ...message,
@@ -107,8 +84,7 @@ export function projectCanonicalRemoteControlTurnTimers(input: {
                     ...part,
                     data: {
                       ...part.data,
-                      ...routed,
-                      ...(endReason === undefined ? {} : { endReason }),
+                      endReason,
                     },
                   }
                 : part,
@@ -124,7 +100,6 @@ export function projectCanonicalRemoteControlTurnTimers(input: {
     );
     if (row) project(row, effect.turnId);
   }
-  // A binding alone can rewrite a row's anchor or wake cause, with no effect.
   for (const row of input.timerMessages) {
     if (seen.has(row.id)) continue;
     const timer = row.blocks.find((block) => block.type === 'turn_timer');

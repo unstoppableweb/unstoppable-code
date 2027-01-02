@@ -1,8 +1,16 @@
+import { gitHubRateLimitMessage } from '@canopy/core-runtime/node/github/rate-limit-message';
 import { randomUUID } from 'node:crypto';
+import {
+  NO_BOT_MODE_ORIGINS,
+  type StoredBotModeOrigins,
+} from '@canopy/protocol/bots/bot-mode-origins';
+import { mergeStartedBy } from '../app-advisor/relayed-merges';
+import { isRemoteBridgeSender } from '../remote-control/host/bridge-window';
 import { WorkerGitCheckoutScopeSchema } from '@canopy/protocol/canopy-core';
 import { routeWindowGitActionCancel } from '../canopy-runtime/daemon-checkout-write-route';
 import { readWorktreeBranchPublication } from '../canopy-runtime/worker-git-dispatch';
 import { isDaemonGitWriteOutage } from '../canopy-runtime/daemon-git-write-route';
+import { daemonSplitChatBlocker } from '../canopy-runtime/daemon-chat-work';
 import {
   recordGitCommitTelemetry,
   recordPullRequestOpenedTelemetry,
@@ -47,6 +55,7 @@ import {
   type RemoteControlPullRequestState,
 } from '@canopy/desktop-shared/types';
 import { NoDispatchableModelError } from '../lib/default-model-lane-resolver';
+import { RebaseResolutionChatNotStartedError } from '../lib/rebase-resolution-launch-error';
 import type {
   CreatePrRequest,
   CreatePrLocalCommitResult,
@@ -116,10 +125,6 @@ import type {
   GitActionOperationRequest,
   GitHubMergeQueueRequest,
   GitHubMergeQueueResponse,
-  ClosePrRequest,
-  ReopenPrRequest,
-  ReplacePrLabelsRequest,
-  RequestPrReviewersRequest,
 } from '@canopy/desktop-shared/types/github';
 import {
   DEFAULT_MERGE_QUEUE_AGENT_HANDLING,
@@ -150,11 +155,8 @@ import {
   listUserReposForIpc,
   getMergeQueueForIpc,
   resolvePullRequestForIpc,
-  withGrant,
   type GitHubPullRequestIpcDispatcher,
 } from '../canopy-runtime/github-pull-request-dispatch';
-import { CORE_PULL_REQUEST_GRANTS } from '@canopy/protocol/canopy-core';
-import { parsePullRequestId } from '@canopy/core-runtime/node/github';
 import {
   dispatchedPullRequestClose,
   dispatchedPullRequestCreate,
@@ -227,6 +229,7 @@ import {
 } from '../lib/github-poller';
 import { getGitHubBroker } from '../lib/github-broker';
 import { sendToWindow } from '../lib/window-send';
+import { remoteBridgeRemovalCheck } from '../remote-control/host/removal-authorization';
 import { readPreferencesFile } from './preferences';
 import { registerIpcHandler } from './register';
 import {
@@ -239,6 +242,10 @@ import {
 } from './git-action-cancellation';
 import { triggerWorktreePrecommitFailureHook } from '../lib/worktree-precommit-failure-hook';
 import { getExecutionObservabilityIngest } from '../observability/ingest';
+import {
+  isDaemonSelfCustodyHelperError,
+  SELF_CUSTODY_HELPER_MESSAGE,
+} from '../canopy-runtime/daemon-agent-custody';
 import { planPrSplit, PrSplitPlanningError } from '../lib/pr-split-planner';
 import {
   executePrSplit,
@@ -273,9 +280,9 @@ import { stopHooksForWorktree } from '../lib/hook-runner';
 import {
   clearSplitPrRuntimeProjection,
   projectSplitPrProgress,
+  SPLIT_PR_FAILED_STATUS_MESSAGE,
   setSplitPrRuntimeProjection,
 } from '../services/split-pr-runtime-projection';
-import { agentSessionRuntime } from '@canopy/core-runtime/node/agent/session';
 import {
   listExecutionSummaries,
   loadExecutionState,
@@ -429,6 +436,26 @@ interface WorktreeRepoOperationRequest {
   worktreeId: string;
   repoIds?: string[];
   operationId?: string;
+  activateChat?: false;
+}
+
+function splitPlanRefusal(
+  error: unknown,
+): Extract<SplitPrPlanResult, { status: 'refused' }> {
+  if (isDaemonSelfCustodyHelperError(error))
+    return {
+      status: 'refused',
+      code: 'service_login',
+      message: SELF_CUSTODY_HELPER_MESSAGE,
+    };
+  if (error instanceof PrSplitPlanningError)
+    return {
+      status: 'refused',
+      code: error.code,
+      message: error.message,
+      ...(error.issues.length > 0 ? { issues: error.issues } : {}),
+    };
+  throw error;
 }
 
 type CancellableGitActionRequest = GitActionOperationRequest & {
@@ -557,9 +584,7 @@ async function resolvePrBaseBranchForRepo(params: {
   if (!params.originAlreadyFetched) {
     try {
       await fetchOrigin(params.repoPath);
-    } catch {
-      // Base resolution can still fall back to the remote default branch.
-    }
+    } catch {}
   }
   const effectiveBaseBranch = await resolveEffectiveBaseBranchForRepo(
     params,
@@ -771,11 +796,6 @@ function findRequestedCommitMessage(
   )?.message;
 }
 
-/**
- * Resolve the ordered commit-message model chain: the configured
- * `commitGenerationModel` first, then the fallback candidates (CAN-3866).
- * Never throws on a dead-end lane — see `commitRepoChanges`.
- */
 async function resolveCommitGenerationModels(
   prefs: PreferencesData,
   workspaceId: string,
@@ -822,12 +842,6 @@ async function commitRepoChanges(args: {
     }
 
     sendProgress('generating_message', repoName);
-    // NON-throwing: `generateCommitMessage` rejects only on cancellation. It
-    // walks the ordered model candidates, finalizes one audit entry per failed
-    // candidate, and returns `formatBranchAsTitle(branchName)` once every
-    // candidate has failed, so the commit still lands (CAN-3866). Throwing
-    // ahead of it left a user with no dispatchable lane unable to commit
-    // through Canopy at all, and opened no audit entry to explain why.
     const commitModels = await resolveCommitGenerationModels(prefs, projectId);
     const branchName = await getCurrentBranch(repoPath);
     const diff = await getUncommittedDiff(repoPath);
@@ -875,20 +889,12 @@ async function commitRepoChanges(args: {
   return phases.commit(() => commitWithMessage(repoPath, message));
 }
 
-// In-flight Split PR executions keyed by "projectId:worktreeId" so a second
-// execute call for the same worktree is rejected instead of racing the first.
 const splitPrAbortControllers = new Map<string, AbortController>();
 
 function splitPrRunKey(projectId: string, worktreeId: string): string {
   return `${projectId}:${worktreeId}`;
 }
 
-/**
- * Whether a main-side split execute is currently in flight for a worktree. The
- * `splitPrAbortControllers` registry is populated for the duration of an
- * `executePrSplit` run (the `approveSplitWorkflow` handler uses it), so its
- * presence is the authoritative in-flight signal.
- */
 function hasInFlightSplitExecute(
   workspaceId: string,
   worktreeId: string,
@@ -896,15 +902,6 @@ function hasInFlightSplitExecute(
   return splitPrAbortControllers.has(splitPrRunKey(workspaceId, worktreeId));
 }
 
-/**
- * Renderer-lifecycle recovery: release every held split lock that has no split
- * execute in flight, then return the count released. Called from the main
- * window's `render-process-gone` and reload seams so a crash/reload during the
- * plan-review phase does not strand the lock (which would leave the worktree
- * frozen with an empty renderer mirror and no UI to clear it). Locks WITH an
- * execute in flight are kept because that main-side run survives the reload and
- * `approveSplitWorkflow`'s settle path releases them.
- */
 export function releaseIdleSplitLocksForRendererLifecycle(): number {
   const idleBeforeRelease = getSplitLockedWorktrees().filter(
     (entry) =>
@@ -925,7 +922,6 @@ export function releaseIdleSplitLocksForRendererLifecycle(): number {
   return released;
 }
 
-/** Request metadata describes an original action, never broadens its git scope. */
 function gitShippingRepoCount(
   targetCount: number,
   originalCount: unknown,
@@ -937,12 +933,6 @@ function gitShippingRepoCount(
     : targetCount;
 }
 
-/**
- * Replay hands off its start hold to a handle before persistStart installs
- * running. A daemon can also outlive its follower across an app restart.
- * Re-read only pending candidates without a handle, since summaries omit
- * the owner and the run may have advanced since the scan.
- */
 async function pendingExecutionBlocksSplit(
   id: string,
   dir: string,
@@ -967,7 +957,6 @@ export function registerGitHubHandlers(
       WorkerGitMergeDispatcher;
     resolveCaller: DesktopIpcCallerResolver;
     daemonGitRoute?: () => DaemonGitRoute;
-    /** A window's Git write projections' dispatcher (CAN-4731); in process without it. */
     gitWriteDispatcher?: (
       event: IpcMainInvokeEvent,
     ) => WorkerGitSyncDispatcher &
@@ -981,7 +970,6 @@ export function registerGitHubHandlers(
     WorkerGitCommitPushDispatcher &
     WorkerGitMergeDispatcher =>
     runtime.gitWriteDispatcher?.(event) ?? runtime.dispatcher;
-  // Start the PR status poller
   startPolling(getWindow);
   if (__CANOPY_E2E__) {
     const channel = 'github:e2e-suspend-pr-status-tracking';
@@ -996,13 +984,9 @@ export function registerGitHubHandlers(
     );
   }
   getGitHubBroker().subscribeRateLimits((state) => {
-    const message =
-      state.kind === 'primary'
-        ? `GitHub API rate limit reached. Requests will resume after ${new Date(state.retryAt).toLocaleTimeString()}.`
-        : `GitHub is temporarily throttling API requests. Retrying in ${state.retryAfterSeconds}s.`;
     sendToWindow(getWindow(), IPC_CHANNELS.githubRateLimitEvent, {
       kind: state.kind,
-      message,
+      message: gitHubRateLimitMessage(state),
       retryAt: state.retryAt,
       retryAfterSeconds: state.retryAfterSeconds,
       ...(state.resource ? { resource: state.resource } : {}),
@@ -1023,9 +1007,6 @@ export function registerGitHubHandlers(
       repoName,
       error,
     };
-    // Mirror the feed into the main-side aggregator so the portal projection
-    // carries `creationProgress` and streams live pr_status deltas
-    // (CAN-1528 L2).
     recordPrCreationProgress(event);
     sendToWindow(getWindow(), IPC_CHANNELS.githubPrCreationProgress, event);
   }
@@ -1063,19 +1044,10 @@ export function registerGitHubHandlers(
     sendToWindow(getWindow(), IPC_CHANNELS.githubSplitPrProgress, event);
   }
 
-  // Broadcast every split lock transition to the renderer so its mirrored
-  // `splitLockedWorktrees` set stays live without polling.
   onSplitLockChange((event: SplitLockChangeEventPayload) => {
     sendToWindow(getWindow(), IPC_CHANNELS.githubSplitLockEvent, event);
   });
 
-  /**
-   * Terminate a worktree's running resources before a split acquires the lock:
-   * kill its terminals, destroy its browser sessions, and stop its running
-   * hooks and scripts. Terminal kills are synchronous; browser/hook/script
-   * teardown is awaited. Any failure propagates so the start handler can
-   * release a lock it may have taken and surface the error.
-   */
   async function terminateWorktreeResources(
     projectId: string,
     worktreeId: string,
@@ -1088,34 +1060,21 @@ export function registerGitHubHandlers(
     await stopWorktreeScripts({ projectId, worktreeId });
   }
 
-  /**
-   * Main-side re-validation of the renderer's own start pre-gate: the renderer
-   * blocks a Split PR launch while the worktree has an active chat turn or an
-   * active pipeline execution, but that check is not authoritative. Main also
-   * protects live non-ambient provider background work — a race
-   * (a chat/pipeline that starts between the renderer gate and the IPC arriving)
-   * or a direct IPC/App-Advisor dispatch can reach the start handler with work
-   * still in flight. Locking mid-mutation is exactly what the lockdown is
-   * supposed to prevent, so re-check here and throw {@link SplitStartBlockedError}
-   * BEFORE the lock is acquired. Terminals/browsers/scripts are intentionally
-   * NOT checked here: those are terminated on start, not refused.
-   */
   async function assertNoInFlightSplitBlockers(
     projectId: string,
     worktreeId: string,
   ): Promise<void> {
-    if (
-      agentSessionRuntime().hasActiveChatWorkForWorktree(projectId, worktreeId)
-    ) {
+    const daemonChats = await daemonSplitChatBlocker({ projectId, worktreeId });
+    if (daemonChats !== undefined) {
       throw new SplitStartBlockedError(
-        'Cannot start a Split PR while a chat is still working in this worktree. Wait for it to finish first.',
+        daemonChats === 'working'
+          ? 'Cannot start a Split PR while a chat is still working in this worktree. Wait for it to finish first.'
+          : "Cannot start a Split PR now: the app couldn't check whether a chat is working in this worktree. Try again in a moment.",
         { workspaceId: projectId, worktreeId, blocker: 'active-chat' },
       );
     }
 
     const dir = join(getDataDir(), 'pipeline-executions');
-    // Preserve the existing transient directory error policy. Once a pending
-    // run is known, a failed owner read must not silently admit the split.
     const summaries = await listExecutionSummaries(dir).catch(() => []);
     for (const summary of summaries) {
       if (
@@ -1165,15 +1124,8 @@ export function registerGitHubHandlers(
     request: { projectId: string; worktreeId: string },
     phase: CommitPushPhase,
     repoName?: string,
-    error?: string,
   ): void {
-    sendCommitProgress(
-      request.projectId,
-      request.worktreeId,
-      phase,
-      repoName,
-      error,
-    );
+    sendCommitProgress(request.projectId, request.worktreeId, phase, repoName);
   }
 
   function sendRepoPrProgress(
@@ -1288,9 +1240,7 @@ export function registerGitHubHandlers(
       onCommitted: () => {
         try {
           recordGitCommitTelemetry(telemetry);
-        } catch {
-          /* Telemetry cannot change git results. */
-        }
+        } catch {}
       },
       repoPath: entry.repoPath,
       repoId: entry.repoId,
@@ -1308,6 +1258,7 @@ export function registerGitHubHandlers(
   }
 
   async function resolvePullRebaseFailure(args: {
+    caller: CanopyCallerDescriptor;
     entry: RepoEntry;
     request: WorktreeRepoOperationRequest;
     prefs: PreferencesData;
@@ -1315,20 +1266,22 @@ export function registerGitHubHandlers(
     error: unknown;
     commitMessage?: string;
   }): Promise<AgentRebaseResolutionRepo> {
-    const { entry, request, prefs, branchName, error, commitMessage } = args;
-    // A daemon outage or lost reply keeps its own error and runs no local Git (7.11af).
+    const { caller, entry, request, prefs, branchName, error, commitMessage } =
+      args;
     if (isDaemonGitWriteOutage(error)) throw error;
     const kind = await classifyPullRebaseFailure(entry.repoPath);
     const rawMessage = error instanceof Error ? error.message : String(error);
     const stderr = extractGitStderr(error);
     const pullErrorMessage =
       stderr && stderr.trim() ? stderr.trim() : rawMessage;
+    let agentNote: string | undefined;
 
     if (kind && prefs.agentRebaseResolutionEnabled) {
       const { launchRebaseResolutionChat } =
         await import('../lib/rebase-resolution-chat');
       try {
         const { chatId } = await launchRebaseResolutionChat({
+          caller,
           projectId: request.projectId,
           worktreeId: request.worktreeId,
           prefs,
@@ -1341,6 +1294,7 @@ export function registerGitHubHandlers(
             errorMessage: pullErrorMessage,
           },
           getWindow,
+          ...(request.activateChat === false ? { activateTab: false } : {}),
         });
         return {
           repoId: entry.repoId,
@@ -1349,31 +1303,22 @@ export function registerGitHubHandlers(
           kind,
         };
       } catch (launchError) {
-        // A billing dead end must NOT replace the rebase guidance. Since
-        // CAN-1929 the launcher resolves lane-aware and can throw
-        // `NoDispatchableModelError`, which would surface to the per-repo catch
-        // as `No dispatchable model is available (billing-lane).` — losing which
-        // repo, which branch, and how to resolve it by hand. The agent path is
-        // an ENHANCEMENT over manual resolution, so when it cannot start we
-        // fall through to the manual message the user actually needs.
-        //
-        // Deliberately narrow: only the billing dead end falls through. Any
-        // other launch failure still propagates, so real bugs stay visible.
-        if (!(launchError instanceof NoDispatchableModelError)) {
+        if (launchError instanceof RebaseResolutionChatNotStartedError) {
+          agentNote = launchError.message;
+        } else if (!(launchError instanceof NoDispatchableModelError)) {
           throw launchError;
         }
       }
     }
 
     if (kind) {
-      throw new Error(
-        buildManualResolutionErrorMessage({
-          kind,
-          repoName: entry.repoName,
-          branchName,
-          pullErrorMessage,
-        }),
-      );
+      const manualSteps = buildManualResolutionErrorMessage({
+        kind,
+        repoName: entry.repoName,
+        branchName,
+        pullErrorMessage,
+      });
+      throw new Error([agentNote, manualSteps].filter(Boolean).join('\n\n'));
     }
 
     throw error;
@@ -1493,46 +1438,45 @@ export function registerGitHubHandlers(
         cancellation.checkpoint();
         const batch = reposToProcess.slice(i, i + BATCH_SIZE);
         const batchResults = await Promise.allSettled(
-          batch.map(
-            async (repo): Promise<CreatePrRepoResult> =>
-              processRepoForPr(
-                repo.repoPath,
-                repo.repoId,
-                repo.repoName,
-                request.projectId,
-                request.worktreeId,
-                request.expectedBaseBranch,
-                request.expectedHeadBranch,
-                prGenerationModel,
-                prefs.prGenerationThinkingLevel,
-                prefs.prInstructions,
-                prefs.prInstructionMode,
-                commitGenerationModels,
-                prefs.commitGenerationThinkingLevel,
-                prefs.commitInstructions,
-                prefs.commitInstructionMode,
-                prefs.commitGenerationPluginSelections,
-                prefs.prGenerationPluginSelections,
-                {
-                  projectId: request.projectId,
-                  source: request.source === 'chat' ? 'chat' : 'manual',
-                  flow: 'pull_request',
-                  repoCount,
-                },
-                cancellation,
-                createPullRequest,
-                getWindow,
-                (phase) => sendRepoPrProgress(request, phase, repo.repoName),
-                request.skipCommit,
-                () => {
-                  commitPrepared.add(repo.repoPath);
-                },
-                request.skipPush,
-                () => {
-                  pushCompleted.add(repo.repoPath);
-                },
-                readPublication ? () => readPublication(repo) : undefined,
-              ),
+          batch.map(async (repo): Promise<CreatePrRepoResult> =>
+            processRepoForPr(
+              repo.repoPath,
+              repo.repoId,
+              repo.repoName,
+              request.projectId,
+              request.worktreeId,
+              request.expectedBaseBranch,
+              request.expectedHeadBranch,
+              prGenerationModel,
+              prefs.prGenerationThinkingLevel,
+              prefs.prInstructions,
+              prefs.prInstructionMode,
+              commitGenerationModels,
+              prefs.commitGenerationThinkingLevel,
+              prefs.commitInstructions,
+              prefs.commitInstructionMode,
+              prefs.commitGenerationPluginSelections,
+              prefs.prGenerationPluginSelections,
+              {
+                projectId: request.projectId,
+                source: request.source === 'chat' ? 'chat' : 'manual',
+                flow: 'pull_request',
+                repoCount,
+              },
+              cancellation,
+              createPullRequest,
+              getWindow,
+              (phase) => sendRepoPrProgress(request, phase, repo.repoName),
+              request.skipCommit,
+              () => {
+                commitPrepared.add(repo.repoPath);
+              },
+              request.skipPush,
+              () => {
+                pushCompleted.add(repo.repoPath);
+              },
+              readPublication ? () => readPublication(repo) : undefined,
+            ),
           ),
         );
         for (let j = 0; j < batchResults.length; j++) {
@@ -1674,8 +1618,6 @@ export function registerGitHubHandlers(
           cancelled: true,
         }),
         async (scope): Promise<CreatePrResponse> => {
-          // Reset the portal-facing creation feed exactly where the renderer
-          // store resets its own copy (CAN-1528 L2).
           beginPrCreationProgress(request.projectId, request.worktreeId);
           try {
             const { cwd, repoEntries } = await resolveRequestedRepoEntries(
@@ -1857,10 +1799,6 @@ export function registerGitHubHandlers(
               cancelPrCreationProgress(request.projectId, request.worktreeId);
               throw error;
             }
-            // Terminal error step for the portal-facing feed: the renderer marks
-            // its own copy from the rejected invoke, but the main-side registry
-            // would otherwise stay stuck at a non-terminal phase forever
-            // (CAN-1528 L2 review).
             recordPrCreationProgress({
               projectId: request.projectId,
               worktreeId: request.worktreeId,
@@ -1874,10 +1812,6 @@ export function registerGitHubHandlers(
               scope.enterRefreshing();
               sendPrRefreshing(request);
               if (isMultiRepoWorkspace(request.projectId)) {
-                // refreshNow fetches per-repo PR status sequentially; awaiting it
-                // here keeps the "Creating pull request…" state stuck on the card
-                // long after PR work has settled. Enqueue a fast refresh and let
-                // PrStatusEvent updates flow in asynchronously instead.
                 requestRefresh(request.projectId, request.worktreeId, true);
                 enqueueFastRefresh(
                   request.projectId,
@@ -1898,14 +1832,11 @@ export function registerGitHubHandlers(
     },
   };
 
-  // core.pullRequest.create for the flow's GitHub create steps (CAN-4109).
   registerIpcHandler(
     IPC_CHANNELS.githubCreatePr,
     (event: IpcMainInvokeEvent, request: CreatePrRequest) => {
       assertWritableScope(request.projectId);
-      // Before the flow commits or pushes: an untracked sender changes nothing.
       const caller = runtime.resolveCaller(event);
-      // CAN-6803: publication reads the daemon for this window when selected.
       const routing = runtime.daemonGitRoute
         ? { route: runtime.daemonGitRoute(), sender: event.sender }
         : undefined;
@@ -1918,7 +1849,6 @@ export function registerGitHubHandlers(
             {
               projectId: request.projectId,
               worktreeId: request.worktreeId,
-              // A single-repository task's repository is its worktree root.
               repoId:
                 repo.repoId === undefined ||
                 repo.repoId === SINGLE_REPO_USAGE_REPO_ID
@@ -1945,8 +1875,6 @@ export function registerGitHubHandlers(
     },
   );
 
-  // A worktree's pull request status, read live as Portal's `pr` state
-  // refresh reads it, for hosted controllers (CAN-5985). Read-only.
   registerIpcHandler(
     IPC_CHANNELS.githubGetPrState,
     (
@@ -1990,9 +1918,6 @@ export function registerGitHubHandlers(
     },
   );
 
-  // The renderer fires this without awaiting it. A daemon refusal leaves
-  // focused polling off (setForegroundWorktree fails closed); the IPC still
-  // resolves void and logs the refusal once per change, not per selection.
   let lastForegroundRefusal: string | null = null;
   const selectForegroundWorktree = async (
     projectId: string | null,
@@ -2091,7 +2016,6 @@ export function registerGitHubHandlers(
             workspaceId: request.projectId,
           });
           return scope.runAgentStep(({ signal }) =>
-            // A local primary runs alone on the daemon, so no route is held.
             withCommitMessageProxyTickets(
               isOllamaModel(model) ? [] : [model, ...fallbackModels],
               {
@@ -2157,8 +2081,6 @@ export function registerGitHubHandlers(
             const hasOriginRemote = Boolean(originUrl);
             const commitOnly = request.commitOnly === true || !hasOriginRemote;
             let commitPrepared = false;
-            // As push-only does: HEAD can move during the fetch, pull or
-            // commit, and the push sends whatever HEAD is at that moment.
             const assertHeadUnchanged = async (): Promise<void> => {
               if (
                 request.expectedHeadBranch &&
@@ -2265,8 +2187,6 @@ export function registerGitHubHandlers(
                   );
                   continue;
                 }
-                // A Try again never pushes commits on its own: they wait for
-                // the bar's Push.
                 if (request.skipCleanPush === true) {
                   pushSkippedRepo(skippedRepos, entry, 'commits_not_pushed');
                   continue;
@@ -2293,6 +2213,7 @@ export function registerGitHubHandlers(
                     scope.checkpoint();
                     agentResolutionRepos.push(
                       await resolvePullRebaseFailure({
+                        caller,
                         entry,
                         request,
                         prefs,
@@ -2346,6 +2267,7 @@ export function registerGitHubHandlers(
                   scope.checkpoint();
                   agentResolutionRepos.push(
                     await resolvePullRebaseFailure({
+                      caller,
                       entry,
                       request,
                       prefs,
@@ -2592,7 +2514,6 @@ export function registerGitHubHandlers(
     },
   );
 
-  // ---- Pull (worker.git.fetch, worker.git.pull) ----
   registerIpcHandler(
     IPC_CHANNELS.githubPull,
     async (
@@ -2600,8 +2521,6 @@ export function registerGitHubHandlers(
       request: WorktreePullRequest,
     ): Promise<PullResponse> => {
       assertWritableScope(request.projectId);
-      // Resolved before any repository's Git: an untracked sender is
-      // refused here, not reported per repository.
       const caller = runtime.resolveCaller(event);
       return runCancellableGitAction(
         request,
@@ -2631,10 +2550,6 @@ export function registerGitHubHandlers(
               continue;
             }
 
-            // Pull visibility is derived from local origin/* refs. Prune before
-            // checking them so a branch deleted on the remote is no longer
-            // presented as pullable. A failed fetch fails the repository:
-            // stale refs would report nothing to pull.
             try {
               await scope.runGitStep(() =>
                 fetchWorktreeRepository(
@@ -2700,6 +2615,7 @@ export function registerGitHubHandlers(
                   scope.checkpoint();
                   agentResolutionRepos.push(
                     await resolvePullRebaseFailure({
+                      caller,
                       entry,
                       request,
                       prefs,
@@ -2730,12 +2646,6 @@ export function registerGitHubHandlers(
               });
             } catch (err) {
               if (isGitActionCancelledError(err)) throw err;
-              // The branch can be deleted after the preflight fetch but before the
-              // pull reaches the remote. Reconcile origin/* again so the renderer's
-              // post-error local stats refresh hides the stale Pull action. Best
-              // effort through fetchOrigin's swallowing path: recorded debt
-              // (CAN-5517), not worker.git.fetch, which reports failures.
-              // A daemon outage or lost reply runs no local Git (7.11af).
               if (!isDaemonGitWriteOutage(err))
                 await scope.runGitStep(() =>
                   fetchOrigin(entry.repoPath, { prune: true }),
@@ -2786,7 +2696,6 @@ export function registerGitHubHandlers(
       request: MergeLocalBranchesRequest,
     ): Promise<MergeLocalBranchesResponse> => {
       assertWritableScope(request.projectId);
-      // Match github:pull: reject untracked senders once, before repository Git.
       const caller = runtime.resolveCaller(event);
       return runCancellableGitAction(
         request,
@@ -2945,8 +2854,6 @@ export function registerGitHubHandlers(
     },
   );
 
-  // A Merge click waits on its PR reads, so they go ahead of background
-  // polling in the GitHub request queue.
   const MERGE_CLICK_READ = { priority: 'high' } as const;
 
   const mergeWorktreePr = {
@@ -2954,6 +2861,7 @@ export function registerGitHubHandlers(
       request: MergePrRequest,
       mergePullRequest: PullRequestMergeStep,
       workspaceRead?: WorkspaceReadIpcOptions,
+      startedBy?: Promise<StoredBotModeOrigins | undefined>,
     ): Promise<MergePrResponse> => {
       const dryRun = request.dryRun === true;
       const verifiedRepos: MergePrVerifiedRepo[] = [];
@@ -2967,7 +2875,6 @@ export function registerGitHubHandlers(
         prNumber: number;
         prUrl: string;
       }> = [];
-      // The Settings > Git merge queue choice, read once per request.
       let mergeQueueHandling: Promise<MergeQueueAgentHandling> | undefined;
       const readMergeQueueHandling = (): Promise<MergeQueueAgentHandling> => {
         mergeQueueHandling ??= readPreferencesFile().then(
@@ -2979,9 +2886,6 @@ export function registerGitHubHandlers(
         );
         return mergeQueueHandling;
       };
-      // Whether this repository's merge goes to a merge-pr chat instead of
-      // the GitHub API. A failed hook lookup counts as no hook, so the chat
-      // still oversees the merge.
       const mergeStartsAgentChat = async (
         entry: RepoEntry,
         status: PrStatusData,
@@ -3008,7 +2912,6 @@ export function registerGitHubHandlers(
           queueRemovedHookActive,
         });
       };
-      // A queued PR still gets a chat to inspect/watch its existing entry.
       const readyForMergeAction = (
         status: PrStatusData,
         startsAgentChat: boolean,
@@ -3054,14 +2957,9 @@ export function registerGitHubHandlers(
 
                 const branchName = await getCurrentBranch(repoPath);
                 if (branchName === 'HEAD') {
-                  // Detached HEAD has no branch to resolve a PR against.
                   return;
                 }
 
-                // Always re-verify against GitHub so the warning modal can surface
-                // even when the cached status was not a warning. For real merge
-                // attempts, keep retrying GitHub's transient not-mergeable states
-                // before warning the user.
                 let tracking = await fetchRepoPrTrackingData(
                   repoPath,
                   branchName,
@@ -3070,7 +2968,6 @@ export function registerGitHubHandlers(
                 scope.checkpoint();
                 let status = tracking.status;
                 if (!status || status.state !== 'open') {
-                  // No open PR for this repo; not a merge candidate.
                   return;
                 }
                 const initialBaseRefName = status.baseRefName;
@@ -3080,7 +2977,6 @@ export function registerGitHubHandlers(
                   if (
                     isPrReadyToMerge(status) ||
                     status.hasConflicts ||
-                    // An existing queue entry can be inspected by the skill.
                     isPrInMergeQueue(status) ||
                     baseChangedDuringRetry ||
                     dryRun
@@ -3265,9 +3161,7 @@ export function registerGitHubHandlers(
                         flow: 'merge',
                         repoCount,
                       });
-                    } catch {
-                      /* Best effort. */
-                    }
+                    } catch {}
                   }
                   return merged;
                 });
@@ -3355,9 +3249,6 @@ export function registerGitHubHandlers(
           };
 
           if (dryRun) {
-            // The picker only reads GitHub state, so repositories can be checked in
-            // parallel. Keep the response in workspace order even when requests
-            // finish out of order.
             await Promise.all(repoEntries.map(processRepoEntry));
             const repoOrder = new Map(
               repoEntries.map((entry, index) => [
@@ -3375,21 +3266,18 @@ export function registerGitHubHandlers(
             requiresUnresolvedConfirmation.sort(compareRepoOrder);
             failedRepos.sort(compareRepoOrder);
           } else {
-            // Actual merges remain ordered; the per-GitHub-repository queue below
-            // protects concurrent merge requests for the same repository.
             for (const entry of repoEntries) {
               scope.checkpoint();
               await processRepoEntry(entry);
             }
           }
 
-          // Standard attempts finish first. Chat dispatch happens outside the
-          // local repository FIFO, which never owns the chat's lifecycle.
           for (const deferred of deferredQueueRepos) {
             scope.checkpoint();
             const { repoId, repoName } = deferred.entry;
             try {
               const prefs = await readPreferencesFile();
+              const botModeOrigins = await startedBy;
               scope.checkpoint();
               const result = await launchMergeQueueChat({
                 projectId: request.projectId,
@@ -3405,8 +3293,11 @@ export function registerGitHubHandlers(
                   prUrl: deferred.prUrl,
                 },
                 getWindow,
-                // The person's own PR status bar action.
                 turnSource: 'person',
+                ...(botModeOrigins !== undefined && { botModeOrigins }),
+                ...(request.activateChat === false
+                  ? { activateTab: false }
+                  : {}),
                 ...(workspaceRead?.caller
                   ? { caller: workspaceRead.caller }
                   : {}),
@@ -3449,9 +3340,6 @@ export function registerGitHubHandlers(
             }
           }
 
-          // After a verified merge or enqueue, force-refresh PR tracking so the
-          // worktree reflects the merged or queued state immediately (the
-          // renderer marks it "done" when the merged status event arrives).
           if (mergedRepos.length > 0) {
             scope.enterRefreshing();
             sendMergePrProgress({
@@ -3512,107 +3400,8 @@ export function registerGitHubHandlers(
         request,
         dispatchedPullRequestMerge(runtime.dispatcher, () => caller),
         { dispatcher: runtime.dispatcher, caller },
+        mergeStartedBy(request, !isRemoteBridgeSender(event.sender)),
       );
-    },
-  );
-
-  registerIpcHandler(
-    IPC_CHANNELS.githubClosePr,
-    async (event, request: ClosePrRequest) => {
-      validateId(request.projectId, 'projectId');
-      const prId = parsePullRequestId(request.pullRequestId);
-      if (prId === null || prId.repository.workspaceId !== request.projectId)
-        throw new Error('pullRequestId does not belong to projectId');
-      assertWritableScope(request.projectId);
-      await guardBotEntry(request.projectId);
-      const caller = withGrant(
-        runtime.resolveCaller(event),
-        CORE_PULL_REQUEST_GRANTS.lifecycleWrite,
-      );
-      const result = await runtime.dispatcher.instruction(
-        'core.pullRequest.close',
-        {
-          pullRequestId: request.pullRequestId,
-          expectedRevision: request.expectedRevision,
-        },
-        { caller, metadata: { idempotencyKey: randomUUID() } },
-      );
-      return { pullRequestId: result.pullRequestId };
-    },
-  );
-
-  registerIpcHandler(
-    IPC_CHANNELS.githubReopenPr,
-    async (event, request: ReopenPrRequest) => {
-      validateId(request.projectId, 'projectId');
-      const prId = parsePullRequestId(request.pullRequestId);
-      if (prId === null || prId.repository.workspaceId !== request.projectId)
-        throw new Error('pullRequestId does not belong to projectId');
-      assertWritableScope(request.projectId);
-      await guardBotEntry(request.projectId);
-      const caller = withGrant(
-        runtime.resolveCaller(event),
-        CORE_PULL_REQUEST_GRANTS.lifecycleWrite,
-      );
-      const result = await runtime.dispatcher.instruction(
-        'core.pullRequest.reopen',
-        {
-          pullRequestId: request.pullRequestId,
-          expectedRevision: request.expectedRevision,
-        },
-        { caller, metadata: { idempotencyKey: randomUUID() } },
-      );
-      return { pullRequestId: result.pullRequestId };
-    },
-  );
-
-  registerIpcHandler(
-    IPC_CHANNELS.githubReplacePrLabels,
-    async (event, request: ReplacePrLabelsRequest) => {
-      validateId(request.projectId, 'projectId');
-      const prId = parsePullRequestId(request.pullRequestId);
-      if (prId === null || prId.repository.workspaceId !== request.projectId)
-        throw new Error('pullRequestId does not belong to projectId');
-      assertWritableScope(request.projectId);
-      await guardBotEntry(request.projectId);
-      const caller = withGrant(
-        runtime.resolveCaller(event),
-        CORE_PULL_REQUEST_GRANTS.write,
-      );
-      const result = await runtime.dispatcher.instruction(
-        'core.pullRequest.labels.replace',
-        {
-          pullRequestId: request.pullRequestId,
-          labels: [...request.labels],
-        },
-        { caller, metadata: { idempotencyKey: randomUUID() } },
-      );
-      return { pullRequestId: result.pullRequestId };
-    },
-  );
-
-  registerIpcHandler(
-    IPC_CHANNELS.githubRequestPrReviewers,
-    async (event, request: RequestPrReviewersRequest) => {
-      validateId(request.projectId, 'projectId');
-      const prId = parsePullRequestId(request.pullRequestId);
-      if (prId === null || prId.repository.workspaceId !== request.projectId)
-        throw new Error('pullRequestId does not belong to projectId');
-      assertWritableScope(request.projectId);
-      await guardBotEntry(request.projectId);
-      const caller = withGrant(
-        runtime.resolveCaller(event),
-        CORE_PULL_REQUEST_GRANTS.write,
-      );
-      const result = await runtime.dispatcher.instruction(
-        'core.pullRequest.reviewers.request',
-        {
-          pullRequestId: request.pullRequestId,
-          reviewers: [...request.reviewers],
-        },
-        { caller, metadata: { idempotencyKey: randomUUID() } },
-      );
-      return { pullRequestId: result.pullRequestId };
     },
   );
 
@@ -3640,8 +3429,8 @@ export function registerGitHubHandlers(
           branchName: request.branchName,
         },
         getWindow,
-        // The person's own PR status bar action.
         turnSource: 'person',
+        botModeOrigins: NO_BOT_MODE_ORIGINS,
         caller,
       });
     },
@@ -3671,8 +3460,8 @@ export function registerGitHubHandlers(
           branchName: request.branchName,
         },
         getWindow,
-        // The person's own PR status bar action.
         turnSource: 'person',
+        botModeOrigins: NO_BOT_MODE_ORIGINS,
         caller,
       });
     },
@@ -3702,26 +3491,21 @@ export function registerGitHubHandlers(
           branchName: request.branchName,
         },
         getWindow,
-        // The person's own PR status bar action.
         turnSource: 'person',
+        botModeOrigins: NO_BOT_MODE_ORIGINS,
         caller,
       });
     },
   );
 
-  // core.integration.github.repositories.read (CAN-9912 L6).
   registerIpcHandler(
     IPC_CHANNELS.githubListUserRepos,
-    // core-daemon answers (CAN-9912 L6); main reads no GitHub listing.
-    // The sender is still checked first: only a tracked app window's main
-    // frame may ask, before any daemon query.
     async (event: IpcMainInvokeEvent): Promise<GitHubRepoSummary[]> => {
       runtime.resolveCaller(event);
       return listUserReposForIpc();
     },
   );
 
-  // core.pullRequest.get (CAN-4109).
   registerIpcHandler(
     IPC_CHANNELS.githubResolvePullRequest,
     async (
@@ -3738,18 +3522,13 @@ export function registerGitHubHandlers(
       ),
   );
 
-  // core.pullRequest.list (CAN-4109).
   registerIpcHandler(
     IPC_CHANNELS.githubListPullRequests,
     async (
       event: IpcMainInvokeEvent,
       request: ListPullRequestsRequest,
     ): Promise<ListPullRequestsResponse> =>
-      listPullRequestsForIpc(
-        runtime.dispatcher,
-        () => runtime.resolveCaller(event),
-        request,
-      ),
+      listPullRequestsForIpc(() => runtime.resolveCaller(event), request),
   );
 
   registerIpcHandler(
@@ -3758,7 +3537,7 @@ export function registerGitHubHandlers(
       event: IpcMainInvokeEvent,
       request: unknown,
     ): Promise<SearchPullRequestsResponse> =>
-      handleSearchPullRequestsRequest(request, runtime.dispatcher, () =>
+      handleSearchPullRequestsRequest(request, () =>
         runtime.resolveCaller(event),
       ),
   );
@@ -3776,7 +3555,6 @@ export function registerGitHubHandlers(
       ),
   );
 
-  // worker.git.remote.get for a recorded path (CAN-4109 D5).
   registerIpcHandler(
     IPC_CHANNELS.githubGetRepoSlug,
     async (
@@ -3793,7 +3571,6 @@ export function registerGitHubHandlers(
       ),
   );
 
-  // core.pullRequest.update (CAN-4109).
   registerIpcHandler(
     IPC_CHANNELS.githubUpdatePrBaseBranch,
     async (
@@ -3859,15 +3636,7 @@ export function registerGitHubHandlers(
         });
         return { status: 'ok', response };
       } catch (error) {
-        if (error instanceof PrSplitPlanningError) {
-          return {
-            status: 'refused',
-            code: error.code,
-            message: error.message,
-            ...(error.issues.length > 0 ? { issues: error.issues } : {}),
-          };
-        }
-        throw error;
+        return splitPlanRefusal(error);
       }
     },
   );
@@ -3894,15 +3663,14 @@ export function registerGitHubHandlers(
   registerIpcHandler(
     IPC_CHANNELS.githubSplitPrDiscard,
     async (
-      _event: IpcMainInvokeEvent,
+      event: IpcMainInvokeEvent,
       request: SplitPrDiscardRequest,
     ): Promise<SplitPrDiscardResponse> => {
+      const assertCanRemove = remoteBridgeRemovalCheck(event.sender);
       validateId(request.projectId, 'projectId');
       assertWritableScope(request.projectId);
       validateId(request.worktreeId, 'worktreeId');
 
-      // Refuse while a run is in flight: discarding the persisted map out from
-      // under an executing split would race the executor's own checkpoints.
       const key = splitPrRunKey(request.projectId, request.worktreeId);
       if (splitPrAbortControllers.has(key)) {
         throw new Error(
@@ -3910,10 +3678,14 @@ export function registerGitHubHandlers(
         );
       }
 
-      const result = await discardSplitPrInDaemon({
-        projectId: request.projectId,
-        worktreeId: request.worktreeId,
-      });
+      assertCanRemove?.();
+      const result = await discardSplitPrInDaemon(
+        {
+          projectId: request.projectId,
+          worktreeId: request.worktreeId,
+        },
+        assertCanRemove && { assertCanRemove },
+      );
       clearSplitPrRuntimeProjection(request.projectId, request.worktreeId);
       return result;
     },
@@ -3983,15 +3755,6 @@ export function registerGitHubHandlers(
     return error;
   }
 
-  /**
-   * Execute an approved plan under an ALREADY-HELD lock, shared by both the
-   * `approveSplitWorkflow` handler and `startSplitWorkflow`'s `'resume'` mode.
-   * Requires the worktree to be locked (throws the typed lock error otherwise),
-   * guards against a concurrent run, maps a classified `SplitPrExecutionError`
-   * to a `status: 'failed'` envelope, and ALWAYS releases the lock on settle
-   * (success, failed/cancelled envelopes, and rejects). Cancellation still
-   * resolves `status: 'ok'` with the cancelled map.
-   */
   async function executeApprovedSplitUnderLock(request: {
     projectId: string;
     worktreeId: string;
@@ -4049,8 +3812,6 @@ export function registerGitHubHandlers(
       'Preparing the split',
     );
     try {
-      // A custom Bot's split runs git in its home: the Bot entry guard runs
-      // first, inside the try, so a refusal still releases the lock below.
       await guardBotEntry(request.projectId);
       const map = await executePrSplit({
         projectId: request.projectId,
@@ -4088,7 +3849,7 @@ export function registerGitHubHandlers(
               request.projectId,
               request.worktreeId,
               'failed',
-              error.message,
+              SPLIT_PR_FAILED_STATUS_MESSAGE,
             );
           }
         }
@@ -4112,14 +3873,12 @@ export function registerGitHubHandlers(
             request.projectId,
             request.worktreeId,
             'failed',
-            error instanceof Error ? error.message : 'Failed to split PR',
+            SPLIT_PR_FAILED_STATUS_MESSAGE,
           );
         }
       }
       throw error;
     } finally {
-      // ALWAYS settles on core-daemon and releases the lock on settle:
-      // success, failed/cancelled envelopes, and rejects all flow through here.
       if (splitPrAbortControllers.get(key) === controller) {
         splitPrAbortControllers.delete(key);
       }
@@ -4144,31 +3903,18 @@ export function registerGitHubHandlers(
       validateId(request.worktreeId, 'worktreeId');
 
       const mode = request.mode ?? 'plan';
-      // Resolve the caller eagerly before acquiring the lock or awaiting so
-      // an untracked sender cannot lock the worktree and a window reload
-      // mid-execution cannot invalidate the caller descriptor.
       const resumeCaller =
         mode === 'resume' ? runtime.resolveCaller(event) : null;
-      // Resolve the lock key first, so taking the lock below stays
-      // synchronous with the Git action check.
       const splitLock = await prepareSplitLock(
         request.projectId,
         request.worktreeId,
       );
 
-      // In-flight blocker re-check BEFORE acquiring: refuse (typed
-      // SplitStartBlockedError) if an active chat turn or a running pipeline
-      // execution targets this worktree, so a race or a direct IPC cannot lock
-      // a worktree mid-mutation. This throws before any lock/terminate side
-      // effect, so nothing to release on refusal.
       await assertNoInFlightSplitBlockers(
         request.projectId,
         request.worktreeId,
       );
 
-      // Keep this synchronous with splitLock.acquire(). runCancellableGitAction
-      // performs the inverse split-lock check synchronously with registering a
-      // Git action, so a remote or desktop PR mutation cannot cross this seam.
       if (isGitActionActive(request)) {
         throw new SplitStartBlockedError(
           'Cannot start a Split PR while a Git action is running in this worktree. Wait for it to finish first.',
@@ -4180,17 +3926,7 @@ export function registerGitHubHandlers(
         );
       }
 
-      // Acquire the lock FIRST, then terminate resources. Acquiring before
-      // teardown closes the guarded spawn seams (chat/pipeline/terminal/
-      // browser/script chokepoints all `assertNotSplitLocked`) up front, so a
-      // new resource cannot slip in through its own seam during the teardown
-      // window. A second concurrent start throws SplitLockError here; it must
-      // NOT release the lock the first start holds, so this acquire is
-      // intentionally outside the release-on-failure block below.
       await splitLock.acquire();
-      // The blocker check above read the run list before the lock was held,
-      // so a workflow could start in between. Read it again under the lock,
-      // which now refuses new starts, and back out if one became active.
       try {
         await assertNoInFlightSplitBlockers(
           request.projectId,
@@ -4201,8 +3937,6 @@ export function registerGitHubHandlers(
         throw error;
       }
 
-      // Register the split workflow lock & phase on core-daemon now that the
-      // local lock and daemon mutation fence (`splitLock`) are confirmed.
       const acquisitionId = randomUUID();
       let daemonStarted: Awaited<ReturnType<typeof startSplitWorkflowInDaemon>>;
       try {
@@ -4252,9 +3986,6 @@ export function registerGitHubHandlers(
           : 'Analyzing the PR diff',
       );
 
-      // Termination-on-start: kill terminals -> destroy browsers -> stop
-      // scripts, under the just-acquired lock. A teardown failure must release
-      // the lock we took rather than stranding the worktree frozen.
       try {
         await terminateWorktreeResources(request.projectId, request.worktreeId);
       } catch (error) {
@@ -4262,19 +3993,12 @@ export function registerGitHubHandlers(
         throw error;
       }
 
-      // `'resume'` SKIPS planning and executes the caller-supplied stored plan
-      // under the lock, sharing the approve handler's internals (which release
-      // the lock on settle). The engine's fingerprint gate + persisted map
-      // handle resume-vs-mismatch.
       if (mode === 'resume') {
         if (
           resumeCaller === null ||
           request.plan === undefined ||
           request.snapshot === undefined
         ) {
-          // A resume with no stored plan is a programming error at the call
-          // site — there is nothing to execute, so release the lock we just
-          // took rather than stranding the worktree.
           await rollbackStart();
           throw new Error(
             'Cannot resume a Split PR without a stored plan and snapshot.',
@@ -4294,8 +4018,6 @@ export function registerGitHubHandlers(
         return { mode: 'resume', result };
       }
 
-      // `'review'` SKIPS planning and just KEEPS the lock; the renderer shows
-      // its own stored plan at the Review step. No LLM, no re-plan.
       if (mode === 'review') {
         return { mode: 'review', result: { status: 'locked' } };
       }
@@ -4311,26 +4033,10 @@ export function registerGitHubHandlers(
           'ready',
           'Waiting for your plan approval',
         );
-        // A successful plan result KEEPS the lock: review happens under
-        // lockdown, and approve/exit are responsible for releasing it.
         return { mode: 'plan', result: { status: 'ok', response } };
       } catch (error) {
-        // A refusal means no split will run for this worktree, so release the
-        // lock before returning the refused envelope. An unexpected throw
-        // likewise releases before rethrowing.
         await rollbackStart();
-        if (error instanceof PrSplitPlanningError) {
-          return {
-            mode: 'plan',
-            result: {
-              status: 'refused',
-              code: error.code,
-              message: error.message,
-              ...(error.issues.length > 0 ? { issues: error.issues } : {}),
-            },
-          };
-        }
-        throw error;
+        return { mode: 'plan', result: splitPlanRefusal(error) };
       }
     },
   );
@@ -4367,9 +4073,6 @@ export function registerGitHubHandlers(
       assertWritableScope(request.projectId);
       validateId(request.worktreeId, 'worktreeId');
 
-      // Cancel any in-flight execute via the shared abort registry, exit on
-      // core-daemon (retaining any execution reservation until settle), and
-      // release main's local lock mirror and projection.
       splitPrAbortControllers
         .get(splitPrRunKey(request.projectId, request.worktreeId))
         ?.abort();
@@ -4385,11 +4088,6 @@ export function registerGitHubHandlers(
     },
   );
 
-  // Union core-daemon's lock state with main's host-local lock mirror (which
-  // also tracks temporary-workspace splits and boot reconciliation taken
-  // without core.pullRequest.splitWorkflow.start). Uses the daemon's
-  // `executing` where present, else `hasInFlightSplitExecute`; degrades to the
-  // host-local mirror if the daemon read fails (no disk writes).
   registerIpcHandler(
     IPC_CHANNELS.githubSplitLockState,
     async (): Promise<SplitLockStateResponse> =>
@@ -4407,23 +4105,16 @@ async function repoHasChanges(
   worktreeId: string,
   repoId: string | undefined,
   hasUncommittedOverride?: boolean,
-  resolvedBase?: ResolvedPrBaseBranch | null,
 ): Promise<boolean> {
   try {
-    const baseBranch =
-      resolvedBase === undefined
-        ? (
-            await resolvePrBaseBranchForRepo({
-              projectId,
-              worktreeId,
-              repoId,
-              repoPath,
-            })
-          ).baseBranch
-        : resolvedBase?.baseBranch;
+    const { baseBranch } = await resolvePrBaseBranchForRepo({
+      projectId,
+      worktreeId,
+      repoId,
+      repoPath,
+    });
     if (!baseBranch) return true;
 
-    // Quick check: uncommitted changes (reliable, doesn't depend on remote)
     const uncommitted =
       hasUncommittedOverride ??
       (await hasUncommittedChanges(repoPath).catch(() => true));
@@ -4431,7 +4122,6 @@ async function repoHasChanges(
       return true;
     }
 
-    // Check commits ahead of remote base branch
     let ahead = false;
     try {
       ahead = await hasCommitsAhead(repoPath, baseBranch);
@@ -4442,8 +4132,6 @@ async function repoHasChanges(
       return true;
     }
 
-    // Fallback: getDiffStats uses merge-base with a HEAD fallback, which is
-    // more robust when origin refs are stale or unavailable.
     const stats = await getDiffStats(repoPath, baseBranch).catch(() => ({
       insertions: 0,
       deletions: 0,
@@ -4451,7 +4139,6 @@ async function repoHasChanges(
     const hasDiff = stats.insertions > 0 || stats.deletions > 0;
     return hasDiff;
   } catch {
-    // If anything fails, assume there might be changes and let processRepoForPr decide
     return true;
   }
 }
@@ -4610,9 +4297,7 @@ async function processRepoForPr(
         await commitWithMessage(repoPath, message);
         try {
           recordGitCommitTelemetry(telemetry);
-        } catch {
-          /* Best effort. */
-        }
+        } catch {}
       });
     } catch (error) {
       if (isGitActionCancelledError(error)) throw error;
@@ -4671,10 +4356,6 @@ async function processRepoForPr(
   let { title, body } = await buildPrContentForBase(baseBranch);
 
   await assertExpectedIdentity(baseBranch);
-  // Unconditional, not gated on the dirty path having already checked: PR
-  // content generation is an agent step, so minutes can pass between the
-  // pre-commit check and this push. Prove no PR opened in that window before
-  // mutating the remote branch.
   await assertNoOpenPullRequest();
   if (!skipPush) {
     onProgress?.('pushing');
@@ -4697,9 +4378,7 @@ async function processRepoForPr(
 
     try {
       recordPullRequestOpenedTelemetry(telemetry);
-    } catch {
-      /* Best effort. */
-    }
+    } catch {}
     getExecutionObservabilityIngest().recordCreatedPullRequest({
       projectId,
       worktreeId,

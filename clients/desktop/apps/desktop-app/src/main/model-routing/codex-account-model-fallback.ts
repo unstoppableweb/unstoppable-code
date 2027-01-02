@@ -23,18 +23,9 @@ export interface CodexAccountModelAccessFailureInput {
   error: string | undefined;
   codexErrorInfo?: unknown;
   owner: WorkOwner | undefined;
-  /**
-   * The runtime model the turn ran on; never offered as its own fallback. The
-   * refused provider slug is always excluded as well.
-   */
   turnModel?: string;
 }
 
-/**
- * The account's list for choosing a fallback. Cached when warm; on a cold
- * cache this failure path alone waits for one backoff-honouring catalog read
- * (bounded by the `model/list` timeout), never Auto's always-retrying reader.
- */
 async function readAccountModelsForFallback(): Promise<ReadonlySet<string> | null> {
   const cached = peekCodexAccountModelIds();
   if (cached) return cached;
@@ -42,7 +33,6 @@ async function readAccountModelsForFallback(): Promise<ReadonlySet<string> | nul
   return peekCodexAccountModelIds();
 }
 
-/** A display label within the carrier's bound; account labels may be longer. */
 function carrierLabel(model: string): string {
   const label = getModelDisplayName(model);
   return label.length <= MAX_MODEL_ACCESS_STRING_LENGTH
@@ -50,15 +40,6 @@ function carrierLabel(model: string): string {
     : `${label.slice(0, MAX_MODEL_ACCESS_STRING_LENGTH - 1)}…`;
 }
 
-/**
- * The structured carrier for a Codex turn the signed-in ChatGPT account was
- * refused because of its model (CAN-4716), or `null` for any other failure.
- *
- * The fallback is the first Codex lane model, in catalog order then the
- * account's own models, that the account lists, policy allows, and is not the
- * refused model. With no known account list the fallback is omitted rather
- * than guessed: another catalog model could fail the same way.
- */
 export async function resolveCodexAccountModelAccessFailure(
   input: CodexAccountModelAccessFailureInput,
 ): Promise<CodexAccountModelAccessFailure | null> {

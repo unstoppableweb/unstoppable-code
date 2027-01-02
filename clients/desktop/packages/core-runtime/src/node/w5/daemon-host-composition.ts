@@ -7,7 +7,8 @@ import {
   type W5ServiceHistoryRelocation,
 } from './service-history';
 
-/** Every worker start remains protected through durable service-history publication. */
+const W5_DAEMON_STARTUP_TIMEOUT_MS = 20_000;
+
 export function createW5DaemonCommitLogHost(options: {
   readonly canonicalDataRoot: string;
   readonly os: PlatformOperatingSystem;
@@ -16,6 +17,7 @@ export function createW5DaemonCommitLogHost(options: {
   readonly admission: () => Promise<void>;
   readonly syncDirectory: (path: string) => Promise<unknown>;
   readonly serviceHistoryRelocation?: W5ServiceHistoryRelocation;
+  readonly startupTimeoutMs?: number | undefined;
 }): W5CommitLogHost {
   const {
     canonicalDataRoot,
@@ -30,8 +32,7 @@ export function createW5DaemonCommitLogHost(options: {
     healCleanConflictOperations: W5_LAUNCH_HEAL_OPERATIONS,
     workerEntry: options.workerEntry,
     confinementAddon: options.confinementAddon,
-    startupTimeoutMs: 10_000,
-    // Phase 7 allows 5 s: 2.5 s for the call, then 2 s for worker exit.
+    startupTimeoutMs: options.startupTimeoutMs ?? W5_DAEMON_STARTUP_TIMEOUT_MS,
     shutdownTimeoutMs: 2_500,
     workerExitWaitMs: 2_000,
     admission: async (): Promise<void> => {

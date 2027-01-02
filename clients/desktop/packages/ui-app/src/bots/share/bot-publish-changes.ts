@@ -7,21 +7,13 @@ import {
   type PinnedShareablePluginRef,
 } from '@canopy/protocol/plugins';
 
-/**
- * What Publish update would change for people who added a shared Bot
- * (CAN-10655): the cloud copy they have against the copy Publish sends.
- * Every part of the document is compared, so whenever the two differ at
- * least one entry says so (`other` catches what no named part covers).
- */
 export interface BotPublishChanges {
   readonly name: { readonly before: string; readonly after: string } | null;
-  /** Description or icon. */
   readonly details: boolean;
   readonly instructions: BotInstructionsDiff | null;
   readonly plugins: {
     readonly added: readonly string[];
     readonly removed: readonly string[];
-    /** Same plugin, another pinned version or setting. */
     readonly updated: readonly string[];
   };
   readonly routines: {
@@ -29,18 +21,15 @@ export interface BotPublishChanges {
     readonly changed: readonly string[];
     readonly removed: readonly string[];
   };
-  /** A part no entry above names (for example the document's version). */
   readonly other: boolean;
 }
 
 export interface BotInstructionsDiff {
   readonly added: number;
   readonly removed: number;
-  /** A unified patch of the instructions, for `UnifiedDiffView`. */
   readonly patch: string;
 }
 
-/** Above this many compared cells the middle is shown replaced whole. */
 const LINE_DIFF_MAX_CELLS = 1_000_000;
 const CONTEXT_LINES = 3;
 
@@ -53,7 +42,6 @@ function splitLines(text: string): string[] {
   return text.length === 0 ? [] : text.split(/\r\n|\r|\n/);
 }
 
-/** The changed middle of two line lists, as deletions and additions. */
 function middleOps(
   before: readonly string[],
   after: readonly string[],
@@ -65,8 +53,6 @@ function middleOps(
       ...before.map((text): LineOp => ({ kind: 'del', text })),
       ...after.map((text): LineOp => ({ kind: 'add', text })),
     ];
-  // Longest common subsequence, suffix table: lcs[i][j] for before[i..],
-  // after[j..].
   const width = m + 1;
   const lcs = new Uint32Array((n + 1) * width);
   for (let i = n - 1; i >= 0; i -= 1)
@@ -103,13 +89,11 @@ function middleOps(
   return ops;
 }
 
-/** Unified hunks with three lines of context, joined as a patch. */
 function unifiedPatch(ops: readonly LineOp[]): string {
   const changed = ops.flatMap((op, index) =>
     op.kind === 'context' ? [] : [index],
   );
   if (changed.length === 0) return '';
-  // Group changes whose context windows touch.
   const ranges: Array<{ start: number; end: number }> = [];
   for (const index of changed) {
     const start = Math.max(0, index - CONTEXT_LINES);
@@ -118,7 +102,6 @@ function unifiedPatch(ops: readonly LineOp[]): string {
     if (last !== undefined && start <= last.end) last.end = end;
     else ranges.push({ start, end });
   }
-  // Line numbers before each op.
   const oldAt: number[] = [];
   const newAt: number[] = [];
   let oldLine = 1;
@@ -134,7 +117,6 @@ function unifiedPatch(ops: readonly LineOp[]): string {
     const slice = ops.slice(start, end);
     const oldCount = slice.filter((op) => op.kind !== 'add').length;
     const newCount = slice.filter((op) => op.kind !== 'del').length;
-    // An empty side starts at the line before it, as `diff -u` writes it.
     const oldStart = (oldAt[start] ?? 1) - (oldCount === 0 ? 1 : 0);
     const newStart = (newAt[start] ?? 1) - (newCount === 0 ? 1 : 0);
     out.push(
@@ -148,7 +130,6 @@ function unifiedPatch(ops: readonly LineOp[]): string {
   return `${out.join('\n')}\n`;
 }
 
-/** The instructions' line diff, or null when they are the same. */
 export function botInstructionsDiff(
   before: string,
   after: string,
@@ -178,7 +159,6 @@ export function botInstructionsDiff(
   ];
   const added = ops.filter((op) => op.kind === 'add').length;
   const removed = ops.filter((op) => op.kind === 'del').length;
-  // Only line endings differ: no line to show (`other` lists it).
   if (added + removed === 0) return null;
   return { added, removed, patch: unifiedPatch(ops) };
 }
@@ -215,7 +195,6 @@ function compareByKey<Item>(
   };
 }
 
-/** What changed from `published` (what people have) to `current`. */
 export function botPublishChanges(
   published: SharedBotDocument,
   current: SharedBotDocument,
@@ -223,7 +202,6 @@ export function botPublishChanges(
   const plugins = compareByKey(
     published.plugins,
     current.plugins,
-    // Its identity without the pinned revision: a new pin is an update.
     getShareablePluginRefKey,
     pluginName,
   );
@@ -233,7 +211,6 @@ export function botPublishChanges(
     (routine) => routine.id,
     (routine) => routine.name,
   );
-  // The document's other fields (its version and the creator's Bot id).
   const instructions = botInstructionsDiff(
     published.instructions,
     current.instructions,
@@ -242,7 +219,6 @@ export function botPublishChanges(
     published.version !== current.version ||
     published.id !== current.id ||
     (instructions === null && published.instructions !== current.instructions);
-  // Order alone (same items, moved) changes the copy too.
   const pluginsReordered =
     plugins.added.length + plugins.removed.length + plugins.changed.length ===
       0 && !sameJson(published.plugins, current.plugins);
@@ -270,7 +246,6 @@ export function botPublishChanges(
   };
 }
 
-/** Whether `botPublishChanges` found anything to list. */
 export function botPublishHasChanges(changes: BotPublishChanges): boolean {
   return (
     changes.name !== null ||

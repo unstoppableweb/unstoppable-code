@@ -17,17 +17,20 @@ export {
   type ScriptSpawnOptions,
   type ScriptProcessOutcome,
 } from './process-runner';
+export { isSetupRun } from './setup-run';
+export {
+  createScriptOutputMask,
+  SCRIPT_OUTPUT_WITHHELD,
+  type ScriptOutputMask,
+} from './output-masking';
 export {
   appendRunLogLines,
   completeRunLogFiles,
   createRunLogCoordinator,
   MAX_RUN_LOG_BYTES,
   MAX_RUN_LOG_LINES,
-  readRunLogTailLines,
   startRunLogFiles,
-  writeRunLogMeta,
   type RunLogCoordinator,
-  type RunLogFiles,
   type RunLogPaths,
 } from './run-log-files';
 export {
@@ -83,8 +86,6 @@ export {
   type WorkerScriptHandlerOptions,
   type WorkerScriptHandlers,
 } from './worker-scripts';
-// The worker's output stream handlers are `./output-stream`, so Electron
-// main, which never serves them, does not load them through this entry.
 export type { WorkerScriptStreamHandlers } from './output-stream';
 export {
   runScriptRemotely,

@@ -19,16 +19,9 @@ import {
 } from './composer-draft';
 
 export interface DraftComposerEditorProps extends ComposerEditorProps {
-  /** Publishes one text/pill snapshot per editor mutation, including reset and inserts. */
   onDraftChange?: (draft: ComposerDraftSnapshot) => void;
 }
 
-/**
- * The common draft-editing unit for Home and web composers. The rich editor
- * publishes text then references in the same mutation; collect that pair before
- * handing it to a surviving draft owner. Host-controlled Slate values, menus,
- * persistence, and submission stay with the caller.
- */
 function DraftComposerEditorInner(
   {
     onDraftChange,

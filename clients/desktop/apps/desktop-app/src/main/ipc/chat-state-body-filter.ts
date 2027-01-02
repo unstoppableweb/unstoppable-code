@@ -10,12 +10,10 @@ const interestKeys = new WeakMap<
   ReturnType<typeof chatInterestKeys>
 >();
 
-/** Pure, fail-open projection for one receiver, before its events are merged. */
 export function filterChatStateBodies(
   declaration: ChatInterestDeclaration | undefined,
   event: ChatStateChangedEvent,
 ): ChatStateChangedEvent {
-  // Only windows that declared they handle the marker; older builds fail open.
   if (declaration?.acceptsMessagesOmitted !== true) return event;
   let keys = interestKeys.get(declaration);
   if (!keys) {
@@ -25,7 +23,6 @@ export function filterChatStateBodies(
   const interested = keys.get(event.projectId)?.get(event.worktreeId);
   let changes: ChatStateChange[] | undefined;
   let omitted: Set<string> | undefined;
-  // tab.upserted may carry the newest page on creation/fork/restore; deliberately keep it.
   for (let index = 0; index < event.changes.length; index += 1) {
     const change = event.changes[index];
     if (

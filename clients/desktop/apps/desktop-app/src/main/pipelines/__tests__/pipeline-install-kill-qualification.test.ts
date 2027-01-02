@@ -1,11 +1,38 @@
 import type * as PackageInstallDaemonRouteHelper from '../../__tests__/helpers/package-install-daemon-route';
+import type * as SealedStorage from '../../pipeline-editor/workflow-sealed-storage';
 jest.mock('../../lib/daemon-pipeline-package-route', () =>
   jest
-    .requireActual<
-      typeof PackageInstallDaemonRouteHelper
-    >('../../__tests__/helpers/package-install-daemon-route')
+    .requireActual<typeof PackageInstallDaemonRouteHelper>(
+      '../../__tests__/helpers/package-install-daemon-route',
+    )
     .packageInstallRouteInProcess(),
 );
+jest.mock('../../pipeline-editor/workflow-sealed-storage', () => {
+  const actual = jest.requireActual<typeof SealedStorage>(
+    '../../pipeline-editor/workflow-sealed-storage',
+  );
+  const storages = new Map<string, SealedStorage.WorkflowSealedStorage>();
+  return {
+    ...actual,
+    getWorkflowSealedStorage: (): SealedStorage.WorkflowSealedStorage => {
+      const keysFilePath = `${process.env.CANOPY_DATA_DIR}/test-vault-keys.bin`;
+      const storage =
+        storages.get(keysFilePath) ??
+        actual.createWorkflowSealedStorage({
+          keysFilePath,
+          encryption: {
+            assertCanRead: () => undefined,
+            assertCanWrite: () => undefined,
+            encrypt: (text) => Buffer.from(text, 'utf8').reverse(),
+            decrypt: (wrapped) =>
+              Buffer.from(wrapped).reverse().toString('utf8'),
+          },
+        });
+      storages.set(keysFilePath, storage);
+      return storage;
+    },
+  };
+});
 
 import { spawn } from 'node:child_process';
 import {
@@ -19,6 +46,7 @@ import {
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
+import { z } from 'zod';
 import { hashPipelinePackageYaml } from '@canopy/desktop-shared/node';
 import { parsePipelineText } from '@canopy/execution-engine/pipelines/parse-pipeline';
 import { getStoredPipelineText } from '@canopy/execution-engine/pipelines/store';
@@ -33,80 +61,81 @@ import {
   killFixtureRecord,
   type KillBoundary,
 } from './fixtures/pipeline-install-kill-process';
+import { registerCommittedDraftRecoverySuite } from './committed-draft-recovery-suite';
 import { bundlePipelineInstallKillProcess } from './fixtures/bundle-pipeline-install-kill-process';
 import {
   daemonDefinitionStore,
   registerDaemonStoreDefinitionRoute,
 } from './fixtures/daemon-store-definition-route';
 
-/*
- * CAN-5678: the install intent store (CAN-5633) on every desktop OS, Windows
- * included through `test:platform-services`. A separate process installs a
- * workflow, or rolls one back at startup, and is killed right after each
- * filesystem call that changes what a restart can find. The next start must
- * leave the install whole or fully rolled back, never in between.
- *
- * A kill keeps every write the OS accepted; a power cut keeps only what was
- * flushed. The ordering audit checks the traces for what power loss relies
- * on: an install record is durable before any write it covers, and every
- * write it covers is durable before the record goes. With both, a power cut
- * at any point leaves a state one of the kills already produced. Windows
- * folder flushes are API-level only (`WINDOWS_DIRECTORY_FLUSH_LABEL`), and no
- * CI runner can cut power or remount its disk between steps.
- */
-
 jest.setTimeout(900_000);
 
 const REPOSITORY_ROOT = resolve(__dirname, '../../../../../..');
-// Each child loads the install graph. Leave room for Jest in small
-// containers while exercising every crash boundary in the same order.
 const memoryLimit = process.constrainedMemory();
 const PARALLEL_KILLS = memoryLimit && memoryLimit <= 5 * 1024 ** 3 ? 1 : 4;
 const INTENT_RECORD = /^pipeline-install-intents\/[0-9a-f-]{36}\.json$/;
 const TEMPORARY = /(^|\/)\.[^/]+\.\d+\.[0-9a-f-]{36}\.tmp$/;
 
+const located = { path: z.string() };
+const COUNTED = z.object({
+  boundaries: z.array(
+    z.union([
+      z.object({
+        op: z.enum(['create', 'flush']),
+        ...located,
+        directory: z.boolean(),
+      }),
+      z.object({ op: z.enum(['rename', 'link']), ...located, to: z.string() }),
+      z.object({ op: z.literal('remove'), ...located }),
+    ]),
+  ),
+});
+
 type Scenario = 'created' | 'replaced' | 'rollback' | 'recover';
 
-interface ChildResult {
-  readonly code: number | null;
-  readonly signal: NodeJS.Signals | null;
-  readonly stdout: string;
-  readonly stderr: string;
-}
+type Install = 'created' | 'replaced';
 
-let childScript: string | null = null;
-let bundleDirectory: string | null = null;
+let childScript = '';
+let bundleDirectory = '';
 
 function runChild(
   dataDir: string,
   scenario: Scenario,
   killAt: number,
-): Promise<ChildResult> {
-  if (childScript === null) throw new Error('The kill child is not bundled.');
+): Promise<{
+  code: number | null;
+  signal: NodeJS.Signals | null;
+  stdout: string;
+  stderr: string;
+}> {
   const child = spawn(
     process.execPath,
-    // Bundled once per suite (beforeAll): a TypeScript loader in each of
-    // the few hundred children recompiled the install graph every start
-    // (CAN-9910).
     [childScript, scenario, String(killAt)],
     {
       cwd: REPOSITORY_ROOT,
-      env: { ...process.env, CANOPY_DATA_DIR: dataDir },
+      env: {
+        ...process.env,
+        CANOPY_DATA_DIR: dataDir,
+        NODE_COMPILE_CACHE: join(bundleDirectory, 'compile-cache'),
+      },
       stdio: ['ignore', 'pipe', 'pipe'],
       windowsHide: true,
     },
   );
   let stdout = '';
   let stderr = '';
-  child.stdout.setEncoding('utf8');
-  child.stderr.setEncoding('utf8');
-  child.stdout.on('data', (chunk: string) => {
+  child.stdout.setEncoding('utf8').on('data', (chunk: string) => {
     stdout += chunk;
   });
-  child.stderr.on('data', (chunk: string) => {
+  child.stderr.setEncoding('utf8').on('data', (chunk: string) => {
     stderr += chunk;
   });
-  return new Promise((done, fail) => {
+  return new Promise<{
+    code: number | null;
+    signal: NodeJS.Signals | null;
+    stdout: string;
+    stderr: string;
+  }>((done, fail) => {
     child.once('error', fail);
     child.once('close', (code, signal) =>
       done({ code, signal, stdout, stderr }),
@@ -114,34 +143,14 @@ function runChild(
   });
 }
 
-function isBoundaryList(value: unknown): value is KillBoundary[] {
-  return (
-    Array.isArray(value) &&
-    value.every(
-      (entry: unknown) =>
-        typeof entry === 'object' &&
-        entry !== null &&
-        typeof Reflect.get(entry, 'op') === 'string' &&
-        typeof Reflect.get(entry, 'path') === 'string',
-    )
-  );
-}
-
 async function countBoundaries(
   dataDir: string,
   scenario: Scenario,
 ): Promise<KillBoundary[]> {
-  const result = await runChild(dataDir, scenario, 0);
-  expect(result).toEqual(
-    expect.objectContaining({ code: 0, signal: null, stderr: '' }),
-  );
-  const parsed: unknown = JSON.parse(result.stdout);
-  const boundaries: unknown =
-    typeof parsed === 'object' && parsed !== null
-      ? Reflect.get(parsed, 'boundaries')
-      : undefined;
-  if (!isBoundaryList(boundaries) || boundaries.length === 0)
-    throw new Error(`No boundaries reported: ${result.stdout}`);
+  const { stdout, ...result } = await runChild(dataDir, scenario, 0);
+  expect(result).toEqual({ code: 0, signal: null, stderr: '' });
+  const { boundaries } = COUNTED.parse(JSON.parse(stdout));
+  expect(boundaries.length).toBeGreaterThan(0);
   return boundaries;
 }
 
@@ -150,48 +159,40 @@ async function killAt(
   scenario: Scenario,
   boundary: number,
 ): Promise<void> {
-  const result = await runChild(dataDir, scenario, boundary);
-  // Killed: never finished, never reported an error of its own.
+  const { code, signal, stdout, stderr } = await runChild(
+    dataDir,
+    scenario,
+    boundary,
+  );
   expect({
     boundary,
-    ...result,
-    done: result.stdout.includes('"done"'),
-  }).toEqual(expect.objectContaining({ boundary, done: false, stderr: '' }));
-  expect(result.code === 0 && result.signal === null).toBe(false);
+    finished: stdout.includes('"done"') || (code === 0 && signal === null),
+    stderr,
+  }).toEqual({ boundary, finished: false, stderr: '' });
 }
 
-/**
- * Runs `task` for 1..count, at most {@link PARALLEL_KILLS} at once. On the
- * first failure no further boundary starts, the children already running
- * close, and then that first error is thrown, so teardown never removes a
- * data root or the bundle under a live child.
- */
-async function forEachBoundary(
-  count: number,
-  task: (boundary: number) => Promise<void>,
+async function killAtEach(
+  killed: readonly string[],
+  scenario: Scenario,
 ): Promise<void> {
-  let next = 1;
-  let failure: { readonly error: unknown } | null = null;
+  const failures: unknown[] = [];
+  let next = 0;
   const worker = async (): Promise<void> => {
-    while (failure === null && next <= count) {
-      const boundary = next;
+    while (!failures.length && next < killed.length) {
+      const index = next;
       next += 1;
-      try {
-        await task(boundary);
-      } catch (error) {
-        failure ??= { error };
-      }
+      await killAt(killed[index], scenario, index + 1).catch((error) =>
+        failures.push(error),
+      );
     }
   };
   await Promise.all(Array.from({ length: PARALLEL_KILLS }, worker));
-  if (failure !== null) throw (failure as { readonly error: unknown }).error;
+  if (failures.length) throw failures[0];
 }
 
 let roots: string[] = [];
 const previousDataDir = process.env.CANOPY_DATA_DIR;
 
-// The daemon owns the definitions (CAN-7524): a start's rollback goes out on
-// main's route, here to a daemon in this process over each case's data root.
 beforeAll(async () => {
   registerDaemonStoreDefinitionRoute();
   bundleDirectory = mkdtempSync(
@@ -201,13 +202,10 @@ beforeAll(async () => {
 });
 
 afterAll(() => {
-  if (bundleDirectory !== null)
-    rmSync(bundleDirectory, { recursive: true, force: true, maxRetries: 5 });
+  rmSync(bundleDirectory, { recursive: true, force: true, maxRetries: 5 });
 });
 
 function newRoot(): string {
-  // The writer resolves the data root (CAN-7524); resolve it here too, or a
-  // symlinked tmpdir (macOS /var -> /private/var) puts the locks outside it.
   const root = realpathSync(
     mkdtempSync(join(tmpdir(), 'pipeline-install-kill-')),
   );
@@ -215,9 +213,10 @@ function newRoot(): string {
   return root;
 }
 
-/** Points every store in this process at `dataDir`. */
-function useDataDir(dataDir: string): void {
-  process.env.CANOPY_DATA_DIR = dataDir;
+function copyOf(source: string): string {
+  const root = newRoot();
+  cpSync(source, root, { recursive: true });
+  return root;
 }
 
 afterEach(() => {
@@ -250,9 +249,8 @@ function stateOf(text: string, digest: string): InstallState {
 const INSTALLED = stateOf(KILL_FIXTURE_TEXT.installed, KILL_FIXTURE.digest);
 const BEFORE = stateOf(KILL_FIXTURE_TEXT.before, KILL_FIXTURE.previousDigest);
 
-/** The workflow, its install record and receipt in the current data root. */
 async function observe(dataDir: string): Promise<InstallState> {
-  useDataDir(dataDir);
+  process.env.CANOPY_DATA_DIR = dataDir;
   const id = KILL_FIXTURE.definitionId;
   const stored = getStoredPipelineText(id);
   const record = (await listPipelinePackageInstalls(dataDir)).find(
@@ -269,12 +267,6 @@ async function observe(dataDir: string): Promise<InstallState> {
   };
 }
 
-/**
- * The workflow writer lock a kill left without an owner: killed between
- * creating `writer.lock` and writing its owner into it. Nothing can tell that
- * file from a live writer's until it is 30 s old (`INCOMPLETE_OWNER_GRACE_MS`
- * in owner-lock-file.ts), so a start before then cannot take the lock.
- */
 function ownerlessWriterLock(dataDir: string): string | null {
   const lock = join(dataDir, 'locks', 'pipeline-definitions', 'writer.lock');
   try {
@@ -284,24 +276,46 @@ function ownerlessWriterLock(dataDir: string): string | null {
   }
 }
 
-/**
- * The next start's recovery. Where a kill left the writer lock without an
- * owner, a start within the grace that has to change a workflow keeps the
- * whole install and its record for a later start, and a start after the
- * grace finishes the rollback.
- */
+async function recoverSkippingWaits(): Promise<void> {
+  const now = Date.now.bind(Date);
+  const wait = globalThis.setTimeout;
+  let skipped = 0;
+  const spies = [
+    jest.spyOn(Date, 'now').mockImplementation(() => now() + skipped),
+    jest.spyOn(Atomics, 'wait').mockImplementation((...args) => {
+      skipped += args[3] ?? 0;
+      return 'timed-out';
+    }),
+    jest
+      .spyOn(globalThis, 'setTimeout')
+      .mockImplementation((callback: () => void, delay = 0) =>
+        delay > 8_000
+          ? wait(callback, delay)
+          : wait(() => {
+              skipped += delay;
+              callback();
+            }, 0),
+      ),
+  ];
+  try {
+    await recoverInterruptedPipelineInstalls();
+  } finally {
+    for (const spy of spies) spy.mockRestore();
+  }
+}
+
 async function recoverAsNextStart(dataDir: string): Promise<void> {
-  useDataDir(dataDir);
+  process.env.CANOPY_DATA_DIR = dataDir;
   const lock = ownerlessWriterLock(dataDir);
   const before = await observe(dataDir);
   const records = intentRecords(dataDir);
-  await recoverInterruptedPipelineInstalls();
+  await recoverSkippingWaits();
   if (lock === null || intentRecords(dataDir).length === 0) return;
   expect(await observe(dataDir)).toEqual(before);
   expect(intentRecords(dataDir)).toEqual(records);
   const past = new Date(Date.now() - 31_000);
   utimesSync(lock, past, past);
-  await recoverInterruptedPipelineInstalls();
+  await recoverSkippingWaits();
 }
 
 function intentRecords(dataDir: string): string[] {
@@ -314,9 +328,8 @@ function intentRecords(dataDir: string): string[] {
   }
 }
 
-/** The installed workflow an update replaces, with its record and receipt. */
 async function seedBefore(dataDir: string): Promise<void> {
-  useDataDir(dataDir);
+  process.env.CANOPY_DATA_DIR = dataDir;
   const text = KILL_FIXTURE_TEXT.before;
   const saved = daemonDefinitionStore().saveStoredPipeline(
     {
@@ -339,24 +352,12 @@ async function seedBefore(dataDir: string): Promise<void> {
   );
 }
 
-async function seed(dataDir: string, scenario: Scenario): Promise<void> {
-  if (scenario === 'replaced') await seedBefore(dataDir);
-}
-
-/** The boundaries of one uninterrupted install, in a fresh data root. */
-async function countInstall(
-  scenario: 'created' | 'replaced',
-): Promise<KillBoundary[]> {
+async function newInstallRoot(install: Install): Promise<string> {
   const root = newRoot();
-  await seed(root, scenario);
-  return countBoundaries(root, scenario);
+  if (install === 'replaced') await seedBefore(root);
+  return root;
 }
 
-function beforeOf(scenario: Scenario): InstallState {
-  return scenario === 'replaced' ? BEFORE : ABSENT;
-}
-
-/** The 1-based boundary that removes the install record. */
 function recordRemoval(boundaries: readonly KillBoundary[]): number {
   const index = boundaries.findIndex(
     (boundary) => boundary.op === 'remove' && INTENT_RECORD.test(boundary.path),
@@ -371,12 +372,6 @@ const parentOf = (entry: string): string =>
 const isBookkeeping = (entry: string): boolean =>
   entry === 'locks' || entry.startsWith('locks/') || TEMPORARY.test(entry);
 
-/**
- * What a power cut could lose at each point of a trace, as unflushed folder
- * entries and unflushed file contents. Returns every boundary at which a
- * write happened before the install record covering it was durable, or the
- * record went before a write it covers was durable.
- */
 function auditFlushOrder(
   boundaries: readonly KillBoundary[],
   options: { recordAtStart: boolean },
@@ -453,102 +448,64 @@ function auditFlushOrder(
   return violations;
 }
 
-describe('pipeline install kill qualification (CAN-5678)', () => {
-  const installs: readonly ('created' | 'replaced')[] = ['created', 'replaced'];
+async function expectWholeAfterEveryKill(
+  scenario: Scenario,
+  boundaries: readonly KillBoundary[],
+  before: string,
+  expected: (boundary: number) => InstallState,
+): Promise<void> {
+  const killed = boundaries.map(() => copyOf(before));
+  await killAtEach(killed, scenario);
+  for (const [index, root] of killed.entries()) {
+    const boundary = index + 1;
+    await recoverAsNextStart(root);
+    expect({
+      boundary,
+      state: await observe(root),
+      intents: intentRecords(root),
+    }).toEqual({ boundary, state: expected(boundary), intents: [] });
+  }
+}
 
-  it.each(installs)(
-    'a %s install killed at any boundary is whole or rolled back after the next start',
-    async (scenario) => {
-      const counted = newRoot();
-      await seed(counted, scenario);
-      const boundaries = await countBoundaries(counted, scenario);
+describe('a pipeline install when the app or the computer stops midway', () => {
+  describe.each<[Install, InstallState]>([
+    ['created', ABSENT],
+    ['replaced', BEFORE],
+  ])('%s', (install, before) => {
+    it('is whole or rolled back after the next start, wherever it stopped', async () => {
+      const seeded = await newInstallRoot(install);
+      const counted = copyOf(seeded);
+      const boundaries = await countBoundaries(counted, install);
       expect(await observe(counted)).toEqual(INSTALLED);
-      const removal = recordRemoval(boundaries);
-      const killed: string[] = [];
-      for (let boundary = 1; boundary <= boundaries.length; boundary += 1) {
-        const root = newRoot();
-        await seed(root, scenario);
-        killed.push(root);
-      }
-      await forEachBoundary(boundaries.length, (boundary) =>
-        killAt(killed[boundary - 1], scenario, boundary),
-      );
-      for (let boundary = 1; boundary <= boundaries.length; boundary += 1) {
-        const root = killed[boundary - 1];
-        await recoverAsNextStart(root);
-        expect({ boundary, state: await observe(root) }).toEqual({
-          boundary,
-          state: boundary >= removal ? INSTALLED : beforeOf(scenario),
-        });
-        expect({ boundary, intents: intentRecords(root) }).toEqual({
-          boundary,
-          intents: [],
-        });
-      }
-    },
-  );
-
-  it.each(installs)(
-    'a startup rollback of a %s install killed at any boundary is finished by the next start',
-    async (scenario) => {
-      // Every write made, the record still there: the start rolls it all back.
-      const partial = newRoot();
-      await seed(partial, scenario);
-      const install = await countInstall(scenario);
-      await killAt(partial, scenario, recordRemoval(install) - 1);
-      expect(intentRecords(partial)).toHaveLength(1);
-      const counted = newRoot();
-      cpSync(partial, counted, { recursive: true });
-      const boundaries = await countBoundaries(counted, 'recover');
-      expect(await observe(counted)).toEqual(beforeOf(scenario));
-      const killed: string[] = [];
-      for (let boundary = 1; boundary <= boundaries.length; boundary += 1) {
-        const root = newRoot();
-        cpSync(partial, root, { recursive: true });
-        killed.push(root);
-      }
-      await forEachBoundary(boundaries.length, (boundary) =>
-        killAt(killed[boundary - 1], 'recover', boundary),
-      );
-      for (let boundary = 1; boundary <= boundaries.length; boundary += 1) {
-        const root = killed[boundary - 1];
-        await recoverAsNextStart(root);
-        expect({ boundary, state: await observe(root) }).toEqual({
-          boundary,
-          state: beforeOf(scenario),
-        });
-        expect({ boundary, intents: intentRecords(root) }).toEqual({
-          boundary,
-          intents: [],
-        });
-      }
-    },
-  );
-
-  const audited: readonly ('created' | 'replaced' | 'rollback')[] = [
-    'created',
-    'replaced',
-    'rollback',
-  ];
-  it.each(audited)(
-    'a %s install flushes each write before the step that relies on it',
-    async (scenario) => {
-      const root = newRoot();
-      await seed(root, scenario);
-      const boundaries = await countBoundaries(root, scenario);
       expect(auditFlushOrder(boundaries, { recordAtStart: false })).toEqual([]);
-    },
-  );
+      const removal = recordRemoval(boundaries);
+      await expectWholeAfterEveryKill(install, boundaries, seeded, (boundary) =>
+        boundary >= removal ? INSTALLED : before,
+      );
+    });
 
-  it.each(installs)(
-    'a startup rollback of a %s install flushes each undo before its record goes',
-    async (scenario) => {
-      const root = newRoot();
-      await seed(root, scenario);
-      const install = await countInstall(scenario);
-      await killAt(root, scenario, recordRemoval(install) - 1);
-      const boundaries = await countBoundaries(root, 'recover');
+    it('is still rolled back when the start undoing it is stopped too', async () => {
+      const partial = await newInstallRoot(install);
+      const complete = await countBoundaries(copyOf(partial), install);
+      await killAt(partial, install, recordRemoval(complete) - 1);
+      expect(intentRecords(partial)).toHaveLength(1);
+      const counted = copyOf(partial);
+      const boundaries = await countBoundaries(counted, 'recover');
+      expect(await observe(counted)).toEqual(before);
       expect(auditFlushOrder(boundaries, { recordAtStart: true })).toEqual([]);
-    },
-  );
+      await expectWholeAfterEveryKill(
+        'recover',
+        boundaries,
+        partial,
+        () => before,
+      );
+    });
+  });
+
+  it('undoes a failed install in an order a power cut cannot break', async () => {
+    const boundaries = await countBoundaries(newRoot(), 'rollback');
+    expect(auditFlushOrder(boundaries, { recordAtStart: false })).toEqual([]);
+  });
 });
+
+registerCommittedDraftRecoverySuite();

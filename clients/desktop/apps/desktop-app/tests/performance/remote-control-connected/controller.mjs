@@ -1,23 +1,3 @@
-/**
- * `--remote-control controller` inside one scenario attempt (CAN-7852): the
- * measured app signs in, pairs with the scripted computers and holds each
- * one through its main window in one-window mode before the measured window
- * opens; after it closes, the holds must have stayed connected throughout.
- *
- * Nothing in the app reads a held computer's snapshot yet (the sidebar is
- * CAN-7766), so the scenario's main window does what that sidebar will: it
- * holds each computer through `window.api.pairedComputers`, reads its
- * session snapshot once connected, and reads it again on every
- * `desktop:session-snapshot-stale` push, one read in flight per computer
- * with at most one more queued behind it.
- *
- * Order inside `runPerformanceScenarioAttempt`:
- * `prepareRemoteControlController` after the fixture is seeded (keys,
- * preferences), `connectRemoteControlController` after the shell is ready,
- * `markRemoteControlCaptureStart` just before the monitor starts,
- * `verifyRemoteControlCapture` just after it stops, and
- * `teardownRemoteControlController` before the app closes, always.
- */
 import { randomUUID } from 'node:crypto';
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
@@ -33,18 +13,12 @@ import {
 } from './peer-protocol.mjs';
 import { startScriptedHost } from './runtime.mjs';
 
-/**
- * Cloud sign-in needs OS secure storage. Electron cannot detect the Secret
- * Service under every Linux desktop, so point it there explicitly, as the
- * Remote Control bench does; macOS and Windows ignore the switch.
- */
 export const REMOTE_CONTROL_ELECTRON_ARGS =
   process.platform === 'linux' ? ['--password-store=gnome-libsecret'] : [];
 
 const SETUP_TIMEOUT_MS = 60_000;
 const PAGE_CALL_TIMEOUT_MS = 10_000;
 
-/** The page-side state's global, read back after the measured window. */
 const PAGE_STATE = '__CANOPY_PERF_REMOTE_CONTROL__';
 
 function seedOneWindowSwitch(userDataDir) {
@@ -67,11 +41,6 @@ function seedOneWindowSwitch(userDataDir) {
   );
 }
 
-/**
- * Registers the app's and each peer's cloud key on one account, so the
- * relay lists them to each other. Call after the mock server was reset for
- * this scenario. Shared by both roles.
- */
 export async function registerRemoteControlAccount(runtime, peers) {
   if (!runtime)
     throw new Error(
@@ -97,12 +66,6 @@ export async function registerRemoteControlAccount(runtime, peers) {
   return { appKey, peerKeys };
 }
 
-/**
- * Before launch: registers the app's and each computer's cloud keys (one
- * account, so the relay lists them to each other) and turns the one-window
- * switch on in the fixture's preferences, merged with what the scenario
- * seeded. Call after the mock server was reset for this scenario.
- */
 export async function prepareRemoteControlController({
   config,
   runtime,
@@ -149,7 +112,6 @@ export async function poll(read, done, { timeoutMs, what, intervalMs = 100 }) {
   }
 }
 
-/** Pairs the app with one scripted computer through the preload API. */
 async function pairWith(page, peer) {
   await poll(
     async () =>
@@ -179,11 +141,6 @@ async function pairWith(page, peer) {
     );
 }
 
-/**
- * Installs the page-side holder: per computer, update and state
- * subscriptions first, then the hold, then a snapshot read on every connect,
- * stale push and reconnect.
- */
 async function holdComputers(page, deviceIds) {
   return page.evaluate(
     async ({ ids, channel, staleChannel, stateKey }) => {
@@ -213,7 +170,6 @@ async function holdComputers(page, deviceIds) {
         state.computers[deviceId] = computer;
         const read = async (cause) => {
           if (computer.inFlight) {
-            // The queued re-read carries the cause that queued it.
             computer.again = true;
             computer.againCause = cause;
             return;
@@ -299,7 +255,6 @@ async function holdComputers(page, deviceIds) {
   );
 }
 
-/** Setup progress per computer, from the page. */
 async function holdProgress(page) {
   return page.evaluate((stateKey) => {
     const state = window[stateKey];
@@ -320,11 +275,6 @@ async function holdProgress(page) {
 
 export const elapsed = (startedAt) => Math.round(performance.now() - startedAt);
 
-/**
- * After the shell is ready: signs in, starts the scripted computers, pairs
- * with each and holds each from the main window, then waits until every
- * hold is connected and has read a snapshot. Records setup timings.
- */
 export async function connectRemoteControlController(session, { page }) {
   const { config, runtime } = session;
   session.page = page;
@@ -334,7 +284,6 @@ export async function connectRemoteControlController(session, { page }) {
   session.setup.signInMs = elapsed(startedAt);
 
   startedAt = performance.now();
-  // Started together: each is its own process.
   const started = await Promise.allSettled(
     session.peerKeys.map((apiKey, index) =>
       startScriptedHost(runtime, {
@@ -411,13 +360,11 @@ export async function connectRemoteControlController(session, { page }) {
   session.setup.totalMs = elapsed(setupStartedAt);
 }
 
-/** Just before the monitor starts: the measured window's start. */
 export async function markRemoteControlCaptureStart(session) {
   session.captureStartedAtMs = performance.now();
   await session.page.evaluate((stateKey) => {
     const state = window[stateKey];
     state.captureStartedAt = performance.now();
-    // The verdict starts from each hold's state at the window's start.
     state.statusAtCaptureStart = Object.fromEntries(
       Object.entries(state.computers).map(([deviceId, computer]) => [
         deviceId,
@@ -430,26 +377,12 @@ export async function markRemoteControlCaptureStart(session) {
   );
 }
 
-/** Entries timed inside the measured window, from its start to its end. */
 function captureSlice(entries, startedAt, endedAt, at = (entry) => entry.atMs) {
   return entries.filter(
     (entry) => at(entry) >= startedAt && at(entry) <= endedAt,
   );
 }
 
-/**
- * Just after the monitor stops: reads what each hold saw during the
- * measured window and each computer's counters, and throws when a hold did
- * not stay connected throughout, a read failed, or no stale push reached a
- * computer over a window long enough for three. Returns the evidence.
- */
-/**
- * Just before the monitor stops: the measured window's end. Every hold's
- * history and any read in flight are copied in one synchronous step in the
- * page, while every computer's counters are read at the same time, so
- * nothing that settles afterwards can change what the window saw.
- */
-/** How long the end-of-window page read may take before the sample fails. */
 const CAPTURE_END_TIMEOUT_MS = 10_000;
 
 function withDeadline(ms, what) {
@@ -523,26 +456,20 @@ export async function verifyRemoteControlCapture(session) {
   const captureMs = session.captureEndedAtMs - session.captureStartedAtMs;
   const failures = [...session.captureEnd.failures];
   const { peerStats } = session.captureEnd;
-  // Each hold's live state is read afterwards, separately from the window.
-  const liveStates = await session.page.evaluate(
-    (ids) =>
-      Promise.all(
-        ids.map((deviceId) =>
-          window.api.pairedComputers
-            .getState(deviceId)
-            .catch((error) => ({ status: 'error', message: String(error) })),
-        ),
+  const liveStatuses = await session.page.evaluate(
+    ({ stateKey, ids }) =>
+      ids.map(
+        (deviceId) => window[stateKey]?.computers[deviceId]?.status ?? null,
       ),
-    session.peers.map((peer) => peer.deviceId),
+    { stateKey: PAGE_STATE, ids: session.peers.map((peer) => peer.deviceId) },
   );
   const page = session.captureEnd.page.map((computer, index) => ({
     ...computer,
-    liveState: liveStates[index],
+    liveStatus: liveStatuses[index],
   }));
   const computers = page.map((computer, index) => {
     const startedAt = computer.captureStartedAt;
     const endedAt = computer.captureEndedAt;
-    // A read counts only when it finished inside the window.
     const reads = captureSlice(computer.reads, startedAt, endedAt).filter(
       (read) => read.atMs + read.ms <= endedAt,
     );
@@ -565,8 +492,6 @@ export async function verifyRemoteControlCapture(session) {
     );
     const left = stateChanges.filter((change) => change.status !== 'connected');
     const label = `computer ${index + 1} (${computer.deviceId})`;
-    // Connected at the window's start and through every change up to its
-    // end; the live state read afterwards is kept as a diagnostic only.
     const statusAtEnd =
       stateChanges.at(-1)?.status ?? computer.statusAtCaptureStart;
     if (computer.statusAtCaptureStart !== 'connected')
@@ -594,8 +519,6 @@ export async function verifyRemoteControlCapture(session) {
       failures.push(
         `${label} failed ${readErrors.length} snapshot read(s): ${readErrors[0].message}`,
       );
-    // Every stale push starts a re-read; the window must contain a finished
-    // one, and no read may be stuck at its end.
     if (stalePushes.length > 0 && !reads.some((read) => read.cause === 'stale'))
       failures.push(
         `${label} received ${stalePushes.length} stale push(es) but finished no snapshot read they started during the measured window`,
@@ -620,7 +543,7 @@ export async function verifyRemoteControlCapture(session) {
         computer.statusAtCaptureStart === 'connected' &&
         left.length === 0 &&
         reconnects.length === 0,
-      liveStateAfterWindow: computer.liveState?.status ?? null,
+      liveStateAfterWindow: computer.liveStatus,
       snapshotReads: reads.length,
       snapshotReadErrors: readErrors.length,
       stalePushesReceived: stalePushes.length,
@@ -640,7 +563,6 @@ export async function verifyRemoteControlCapture(session) {
             relayConnects: peer.relayConnects,
             refusedRequests: peer.refusedRequests,
             snapshotJsonBytes: peer.lastSnapshotJsonBytes,
-            // Task 1's chat (CAN-7934): what it served and played so far.
             chat: peer.chat ?? null,
           }
         : null,
@@ -665,7 +587,6 @@ export async function verifyRemoteControlCapture(session) {
   return evidence;
 }
 
-/** What is known so far, for a failed attempt's record. */
 export function remoteControlPartialEvidence(session) {
   return {
     role: session.config.role,
@@ -677,10 +598,6 @@ export function remoteControlPartialEvidence(session) {
   };
 }
 
-/**
- * Releases the holds (when the window is still there) and stops every
- * scripted computer, waiting for their processes to end. Never throws.
- */
 export async function teardownRemoteControlController(session) {
   if (session.page && !session.page.isClosed()) {
     await Promise.race([

@@ -16,9 +16,9 @@ import {
 } from '@canopy/ui-shared/components';
 import { REPLAY_MASK_CLASS } from '@canopy/ui-shared/lib/replay-privacy';
 import {
-  WORKFLOW_RUN_STARTER_LABELS,
   workflowRunStatusLabel,
   workflowRunDurationLabel,
+  workflowRunStarterLabel,
   workflowRunWhereLabel,
   type WorkflowRunAction,
   type WorkflowRunRow,
@@ -37,6 +37,7 @@ import {
   type WorkflowRunHistoryDay,
   type WorkflowRunHistoryEntry,
 } from './workflow-run-sections';
+import { useBotsOn } from './use-bots-on';
 import {
   formatRunClock,
   formatRunDay,
@@ -44,35 +45,23 @@ import {
 } from './workflow-time';
 import { WorkflowRunStatusGlyph, WorkflowRunTableRow } from './WorkflowsRuns';
 
-/** History rows drawn before Load more reveals the next batch. */
 const HISTORY_RENDER_BATCH = 100;
-/** Runs a folded row shows before its `Show {n} more`. */
 const FOLDED_CHILD_LIMIT = 50;
 
 export interface WorkflowsRunsSectionsProps {
-  /** Filtered by the host's search and filters; sections are built here. */
   readonly rows: readonly WorkflowRunRow[];
-  /** Epoch milliseconds, so times are stable within a render. */
   readonly now: number;
   readonly locale?: string;
-  /** Opens a row's result. Only called for rows whose result is available. */
   readonly onOpen: (row: WorkflowRunRow) => void;
   readonly onAction: (row: WorkflowRunRow, action: WorkflowRunAction) => void;
   readonly busyKeys?: ReadonlySet<string>;
   readonly hasMore?: boolean;
   readonly loadingMore?: boolean;
   readonly onLoadMore?: () => void;
-  /** The run a chat linked to: its folded row opens and the run is marked. */
   readonly highlightKey?: string | null;
-  /** Sets the status filter to Failed; omitted while it is already on. */
   readonly onShowFailedOnly?: () => void;
 }
 
-/**
- * The page-level Runs list in sections (Workflows UX overhaul): Active,
- * then one table per day, newest first, where repeated runs of a workflow
- * fold into one row.
- */
 export function WorkflowsRunsSections({
   rows,
   now,
@@ -86,12 +75,12 @@ export function WorkflowsRunsSections({
   highlightKey = null,
   onShowFailedOnly,
 }: WorkflowsRunsSectionsProps): JSX.Element {
+  const botsOn = useBotsOn();
   const { active, history } = useMemo(() => splitWorkflowRunRows(rows), [rows]);
   const days = useMemo(
     () => sectionWorkflowRunHistory(history, now),
     [history, now],
   );
-  // One expanded output and the open folds, across every table.
   const [expandedKey, setExpandedKey] = useState<string | null>(null);
   const [openFolds, setOpenFolds] = useState<ReadonlySet<string>>(new Set());
   const [childLimits, setChildLimits] = useState<
@@ -99,12 +88,10 @@ export function WorkflowsRunsSections({
   >({});
   const [renderLimit, setRenderLimit] = useState(HISTORY_RENDER_BATCH);
 
-  // A linked run opens the folded row that holds it.
   const highlightFold =
     highlightKey === null
       ? undefined
       : workflowRunFoldHolding(days, highlightKey);
-  // Its position in the fold, so a run past the first 50 is drawn too.
   const highlightChildIndex = useMemo(() => {
     if (highlightFold === undefined || highlightKey === null) return -1;
     for (const day of days) {
@@ -115,8 +102,6 @@ export function WorkflowsRunsSections({
     }
     return -1;
   }, [days, highlightFold, highlightKey]);
-  // Once per linked run, so a fold the person collapses afterwards stays
-  // collapsed even as new runs shift the run's position in it.
   const revealedRef = useRef<string | null>(null);
   useEffect(() => {
     if (highlightFold === undefined || highlightKey === null) {
@@ -155,7 +140,6 @@ export function WorkflowsRunsSections({
     });
   };
 
-  // The history draws a batch of rows; a linked run's row is always drawn.
   const entryCount = days.reduce((sum, day) => sum + day.entries.length, 0);
   const highlightEntry = useMemo(() => {
     if (highlightKey === null) return -1;
@@ -244,7 +228,7 @@ export function WorkflowsRunsSections({
                   >
                     {[
                       row.starter
-                        ? WORKFLOW_RUN_STARTER_LABELS[row.starter]
+                        ? workflowRunStarterLabel(row.starter, botsOn)
                         : '',
                       workflowRunWhereLabel(row),
                     ]
@@ -366,7 +350,7 @@ export function WorkflowsRunsSections({
                   >
                     <DataTableCell overflow="truncate" showFrom="lg">
                       {row.starter
-                        ? WORKFLOW_RUN_STARTER_LABELS[row.starter]
+                        ? workflowRunStarterLabel(row.starter, botsOn)
                         : ''}
                     </DataTableCell>
                     <DataTableCell overflow="truncate" showFrom="sm">
@@ -401,8 +385,6 @@ export function WorkflowsRunsSections({
             aria-busy={loadingMore}
             data-testid="workflows-runs-load-more"
             onClick={(): void => {
-              // Rows already loaded are revealed first; the host is asked
-              // for more only once every loaded row is drawn.
               setRenderLimit(
                 (current) =>
                   Math.max(current, highlightEntry + 1) + HISTORY_RENDER_BATCH,
@@ -418,7 +400,6 @@ export function WorkflowsRunsSections({
   );
 }
 
-/** One history row, single or folded, in its own table body. */
 function HistoryEntry({
   entry,
   open,
@@ -468,11 +449,6 @@ function HistoryEntry({
   );
 }
 
-/**
- * Two or more runs of one workflow on one day, as one row: the newest run's
- * glyph and the name, who started them, the outcome strip, the newest run's
- * time and the typical time. Activating it shows or hides its runs.
- */
 function FoldedRunRow({
   foldKey,
   rows,
@@ -487,6 +463,7 @@ function FoldedRunRow({
   readonly locale: string | undefined;
 }): JSX.Element | null {
   const [newest] = rows;
+  const botsOn = useBotsOn();
   if (newest === undefined) return null;
   const { runs, failed } = foldedRunCounts(rows);
   return (
@@ -520,7 +497,7 @@ function FoldedRunRow({
         </div>
       </DataTableCell>
       <DataTableCell overflow="truncate" showFrom="lg">
-        {summarizeRunStarters(rows)}
+        {summarizeRunStarters(rows, botsOn)}
       </DataTableCell>
       <DataTableCell showFrom="sm">
         <span className="flex min-w-0 items-center gap-2 text-xs tabular-nums">

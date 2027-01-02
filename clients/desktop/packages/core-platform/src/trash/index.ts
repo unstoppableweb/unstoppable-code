@@ -16,17 +16,9 @@ import {
 import { windowsTrashBackend } from './windows';
 
 export interface NativeTrashOptions {
-  /** win32: the owned-child addon, fully qualified. Absent leaves Trash unavailable. */
   readonly ownedChildPath?: string;
 }
 
-/**
- * The native Trash backend for `os`, for a host to pass as
- * `PlatformHostOptions.trash`: `trashItemAtURL` through osascript on darwin,
- * the owned-child addon's `IFileOperation` recycle on win32, and `gio trash`
- * on linux. Nothing loads or starts until the first request. Hosts opt in;
- * `createPlatformServices` never composes it on its own.
- */
 export function createNativeTrashServices(
   os: PlatformOperatingSystem,
   options: NativeTrashOptions = {},

@@ -9,7 +9,10 @@ import type {
   ExecutionSecretAudience,
   ExecutionSecretGrantHandle,
 } from '@canopy/core-runtime/node/execution-secrets';
-import { CanopyOperationError } from '@canopy/core-runtime/runtime/errors';
+import {
+  canopyCancelledError,
+  CanopyOperationError,
+} from '@canopy/core-runtime/runtime/errors';
 import { getDesktopExecutionSecrets } from '../execution-secrets/owner';
 import { getResourceMonitorService } from '../resource-monitor';
 import { buildPipelineSecretBindings } from '../execution-secrets/bindings';
@@ -20,15 +23,31 @@ import {
 } from '../services/split-lock-service';
 import { authorizePipelineReplay } from './pipeline-replay-authorization';
 import {
-  claimRemoteControlPipelineStart,
+  pipelineRunTarget,
   resolvePipelineDaemonRoute,
 } from './daemon-pipeline-route-context';
 import {
+  recordDaemonRoute,
+  workflowLimitOf,
+  type DaemonRouteReason,
+} from '../canopy-runtime/daemon-route-telemetry';
+import type {
+  DaemonPipelineControlCarry,
+  DaemonPipelineLaunch,
+  PipelineDaemonRouteGateway,
+} from './daemon-pipeline-route';
+import type { DaemonControlAppReason } from './daemon-pipeline-worker-control';
+import {
+  DAEMON_NO_APP_RUN_LOST_MESSAGE,
+  DAEMON_NO_APP_RUN_APP_ONLY_MESSAGE,
   DAEMON_PIPELINE_CONTROL_REFUSED_MESSAGE,
   getDaemonPipelineExecutionHandle,
 } from './daemon-pipeline-execution';
+import { getActiveExecutionHandle } from './pipeline-execution-registry';
 import { randomUUID } from 'node:crypto';
 import { admitsDaemonCommitPreference } from '@canopy/execution-engine/node/pipelines/daemon-eligibility';
+import { hasNoAppRunRecord } from '@canopy/core-runtime/node/pipeline/no-app-run-record';
+import { resolveReplayLocation } from '@canopy/execution-engine/node/pipelines/executor/replay-location';
 import {
   CORE_PIPELINE_CONTROL_KIND,
   type PipelineControlRequest,
@@ -52,10 +71,17 @@ import {
   LOCAL_PIPELINE_PRINCIPAL,
   pipelineExecutionOwnerOf,
 } from './pipeline-operation-owner';
-import type { DaemonWorkerControlReplayAt } from './daemon-pipeline-worker-control';
+import { hasRemoteCommandReceipt } from './remote-command-receipt';
+import {
+  hasActiveExecution,
+  notifyExecutionSlotFreed,
+} from './pipeline-execution-registry';
+import type { SavedRunKeptReason } from './daemon-pipeline-relaunch';
+import { loadExecutionClaim } from '@canopy/execution-engine/node/pipelines/executor/execution-state';
 import type {
   ExecutionHandle,
   ExecutionOptions,
+  ExecutionRuntime,
 } from '@canopy/execution-engine/node/pipelines/executor';
 import type {
   ExecutionState,
@@ -67,24 +93,21 @@ import {
 } from '../canopy-runtime/desktop-runtime-access';
 import {
   attachPipelineHandle,
+  cancelledUnstartedExecution,
+  clearPipelineCancelsForControl,
   definitionSourceOf,
+  holdUnsentPipelineStart,
   stagePipelineLaunch,
+  holdPipelineCancelAsked,
   pipelineCancelMark,
   readPipelineCancelCapture,
   readStoredPipelineExecution,
   stagePipelineControl,
+  stopUnsentPipelineStart,
   takePipelineRecoveryCapture,
   type PipelineControlLaunch,
   type PipelineControlSettlement,
 } from './pipeline-worker-host';
-
-/*
- * The start and cancel chokepoints of every desktop caller reach the local
- * pipeline worker here (CAN-4140): core records the run, then dispatches
- * `worker.pipeline.execution.start` or `.cancel` through the local worker.
- * Legacy callers keep their results: the live handle, the full cancelled
- * state and the executor's own error come back from the in-process host.
- */
 
 const LOCAL_PRINCIPAL = LOCAL_PIPELINE_PRINCIPAL;
 function initiationSourceOf(
@@ -112,10 +135,6 @@ const RETRY_RUN_READER = {
   grants: [OPERATION_GRANTS.read],
 } as const satisfies CanopyCallerDescriptor;
 
-/**
- * The daemon's page where it holds the operation ledger (CAN-9238), else the
- * in-process list.
- */
 async function listOperations(
   params: CoreOperationListParams,
 ): Promise<OperationRecord[]> {
@@ -127,11 +146,6 @@ async function listOperations(
   return page.items;
 }
 
-/**
- * An execution's initiated-work runs, newest first, read through
- * `core.operation.list`: the transient-retry re-arm continues the attempt
- * count its latest retry recorded (CAN-4175).
- */
 export async function listPipelineExecutionInitiatedRuns(
   executionId: string,
 ): Promise<OperationRecord[]> {
@@ -142,11 +156,6 @@ export async function listPipelineExecutionInitiatedRuns(
   });
 }
 
-/**
- * An execution's resume and recovery controls, read through
- * `core.operation.list`: the transient-retry re-arm checks whether an
- * interrupted retry's resume began (CAN-4175).
- */
 export async function listPipelineExecutionControls(
   executionId: string,
 ): Promise<OperationRecord[]> {
@@ -157,20 +166,20 @@ export async function listPipelineExecutionControls(
   });
 }
 
-/**
- * Every handle that runs an execution, a start's or a resume's, carries its
- * event subscribers and its core run record.
- */
 export function followExecutionHandle(handle: ExecutionHandle): void {
   attachPipelineHandle(handle);
   peekDesktopCanopyRuntime()?.pipelineRuns.reattach(handle.id);
 }
 
-/**
- * Start a run core has admitted and authorized: `options.executionId` and
- * its resolved owner (`executionContext`) are required. Resolves with the
- * executor's live handle.
- */
+const preparing = new Map<string, () => ExecutionState>();
+const stoppedStarts = new WeakSet<object>();
+
+export function isStoppedPipelineStart(error: unknown): boolean {
+  return (
+    typeof error === 'object' && error !== null && stoppedStarts.has(error)
+  );
+}
+
 export async function startPipelineThroughLocalWorker(
   pipeline: Pipeline,
   options: ExecutionOptions & {
@@ -180,31 +189,49 @@ export async function startPipelineThroughLocalWorker(
   },
 ): Promise<ExecutionHandle> {
   const { executionId, executionContext, secretBindings } = options;
-  // CAN-9910 P1: every local start goes to the daemon. A Remote Control one
-  // (the bridge's `pipelines:execute`, Portal) stays in process (CAN-8398),
-  // and a latched daemon refuses the start before anything is staged.
   const gateway = await resolvePipelineDaemonRoute();
-  const remoteControl =
-    claimRemoteControlPipelineStart() ||
-    options.initiationSource === 'portal' ||
-    options.portalCommandId !== undefined;
-  const route = gateway.selectDaemonPipeline({ remoteControl })
-    ? gateway
-    : null;
-  const built = route
-    ? await route.buildDaemonPipelineLaunch(pipeline, options)
-    : null;
+  const route = gateway.selectDaemonPipeline() ? gateway : null;
+  type Built = Awaited<ReturnType<typeof gateway.buildDaemonPipelineLaunch>>;
+  let built: Built | null = null;
+  const stop = holdUnsentPipelineStart(executionId);
+  preparing.set(executionId, () =>
+    cancelledUnstartedExecution(pipeline, options, executionId),
+  );
+  try {
+    if (route)
+      built = await route.buildDaemonPipelineLaunch(
+        pipeline,
+        options,
+        stop.signal,
+      );
+    if (route && !built?.ok) await route.holdDaemonForAppRun(stop.signal);
+    await whenRollbackDisabledLoaded();
+  } catch (error) {
+    if (!stop.signal.aborted) {
+      const limit = workflowLimitOf(error);
+      if (limit) recordDaemonRoute('workflows', 'refused', limit);
+      throw error;
+    }
+  } finally {
+    preparing.delete(executionId);
+    stop.release();
+  }
+  if (stop.signal.aborted) {
+    const stopped = canopyCancelledError();
+    stoppedStarts.add(stopped);
+    throw stopped;
+  }
   if (route && built && !built.ok)
-    route.noteDaemonPipelineIneligible(built.reason);
-  // The failed-rollback records are read before admission checks them.
-  await whenRollbackDisabledLoaded();
+    route.noteDaemonPipelineIneligible(
+      built.reason,
+      ...(built.limit ? [built.limit] : []),
+    );
   assertScheduleLaunchAllowed(
     options.initiator,
     options.pipelinePreferenceLocator?.type === 'file'
       ? undefined
       : options.pipelineId,
   );
-  // Admission may refuse a launch. Do not leave an unredeemed grant behind.
   const grant = getDesktopExecutionSecrets().stage(
     { operation: 'worker.pipeline.execution.start', key: executionId },
     secretBindings,
@@ -220,6 +247,9 @@ export async function startPipelineThroughLocalWorker(
     >
   >;
   let capture: ReturnType<typeof staged.take>;
+  const runTarget = built?.ok
+    ? pipelineRunTarget(options)
+    : { workspaceId: options.projectId, worktreeId: options.worktreeId };
   try {
     result = await getDesktopCanopyRuntime().pipelineRuns.start({
       params: {
@@ -230,8 +260,8 @@ export async function startPipelineThroughLocalWorker(
         runScope:
           options.scope ??
           (options.worktreeId !== undefined ? 'worktree' : 'directory'),
-        workspaceId: options.projectId ?? null,
-        worktreeId: options.worktreeId ?? null,
+        workspaceId: runTarget.workspaceId ?? null,
+        worktreeId: runTarget.worktreeId ?? null,
         owner: executionContext,
         initiationSource: initiationSourceOf(options),
       },
@@ -257,10 +287,6 @@ export async function startPipelineThroughLocalWorker(
   );
 }
 
-/**
- * Cancel an execution through core and the local worker, resolving with the
- * full cancelled state; the executor's own error is rethrown as it was.
- */
 export async function cancelPipelineThroughLocalWorker(
   executionId: string,
 ): Promise<ExecutionState> {
@@ -270,6 +296,10 @@ export async function cancelPipelineThroughLocalWorker(
     >
   >;
   const mark = pipelineCancelMark(executionId);
+  const cancelledStart = preparing.get(executionId);
+  stopUnsentPipelineStart(executionId);
+  if (cancelledStart) return cancelledStart();
+  const settleAsked = holdPipelineCancelAsked(executionId);
   try {
     result = await getDesktopCanopyRuntime().pipelineRuns.cancel(
       executionId,
@@ -278,9 +308,9 @@ export async function cancelPipelineThroughLocalWorker(
   } catch (error) {
     const failed = readPipelineCancelCapture(executionId, mark);
     throw failed.error instanceof Error ? failed.error : error;
+  } finally {
+    settleAsked();
   }
-  // A completed cancel's state is the latest one, even when this call joined
-  // a cancel that settled before its mark; only a failure must be this one's.
   const capture = readPipelineCancelCapture(
     executionId,
     result.status === 'completed' ? -1 : mark,
@@ -294,15 +324,10 @@ export async function cancelPipelineThroughLocalWorker(
   );
 }
 
-/**
- * Archive teardown's cancel through core's run records: stop the
- * execution's live processes within the worker's bounded wait. Rejects when
- * the run is still stopping; its cancel request and running state stay for
- * a later retry.
- */
 export async function drainPipelineThroughLocalWorker(
   executionId: string,
 ): Promise<void> {
+  stopUnsentPipelineStart(executionId);
   const result = await getDesktopCanopyRuntime().pipelineRuns.cancel(
     executionId,
     LOCAL_PRINCIPAL,
@@ -319,40 +344,82 @@ export async function drainPipelineThroughLocalWorker(
   );
 }
 
-/**
- * Run a recovery control (CAN-4141) through core and the local worker: core
- * records it under the execution's run, or a run of its own, then dispatches
- * it keyed by `requestId`. `launch` is the entry point's host side, which
- * acts on the dispatched command. Legacy callers keep their results: the
- * full state comes back, and the entry point's own error is rethrown.
- */
+export interface PipelineControlBrings {
+  readonly remoteCommand?: true;
+  readonly observers?: Pick<ExecutionOptions, 'onEvent' | 'onStepOutput'>;
+  readonly cwd?: string;
+  readonly repoPath?: string;
+  readonly inputs?: ExecutionOptions['inputs'];
+  readonly inputAnswers?: ExecutionOptions['inputAnswers'];
+  readonly env?: Readonly<Record<string, string>>;
+  readonly keepsStarter?: true;
+}
+
+function countWorkflowControl(
+  reason: 'served' | DaemonControlAppReason,
+  { outcome }: Pick<PipelineControlSettlement, 'outcome'>,
+): void {
+  if (outcome !== 'stale_noop') recordDaemonRoute('workflow_controls', reason);
+}
+
+type SavedRunReason = DaemonRouteReason<'saved_workflows'>;
+
+function countSavedRunControl(
+  reason: SavedRunReason,
+  { outcome }: Pick<PipelineControlSettlement, 'outcome'>,
+): void {
+  if (outcome !== 'stale_noop') recordDaemonRoute('saved_workflows', reason);
+}
+
+async function countUnreadControl(
+  route: Awaited<ReturnType<typeof resolvePipelineDaemonRoute>>,
+  executionsDir: string,
+  executionId: string,
+  settled: PipelineControlSettlement,
+): Promise<void> {
+  try {
+    if (await route.readDaemonRunMark(executionsDir, executionId))
+      countWorkflowControl('state_unreadable', settled);
+  } catch {}
+}
+
 export async function controlPipelineThroughLocalWorker(
   control: PipelineControlRequest,
   launch: PipelineControlLaunch,
   origin: 'client' | 'automation' | OperationOrigin,
   secretBindings: readonly ExecutionSecretBinding[],
-  /**
-   * The control stays in the app even for a run the daemon has (CAN-9910
-   * S3): a Remote Control command, whose receipt and event forwarding only
-   * the app's executor keeps, or a rerun, which starts a run of its own.
-   */
-  appOnly = false,
-  /** A Resume's own folder, where the app's replay resolves its actions. */
-  replayAt: DaemonWorkerControlReplayAt = {},
+  brings: PipelineControlBrings = {},
 ): Promise<PipelineControlSettlement> {
   const { executionId, requestId } = control.params;
-  // One control at a time (CAN-9910 S3), taken before anything is read: an
-  // overlapping control of a run the daemon has would swap or release the
-  // bindings of the run the first one resumed, or take it over meanwhile.
-  // A run the daemon never had is released again once that is known.
   if (controlling.has(executionId)) throw new Error(CONTROL_UNDER_WAY);
   controlling.add(executionId);
   let held = true;
+  const releaseControl = (): void => {
+    if (held) controlling.delete(executionId);
+    held = false;
+  };
   try {
-    // A run the daemon executes takes no recovery control until it settles
-    // (D10): neither the run it follows nor one the stored state shows another
-    // live process (the daemon's host, after an app restart) still executing.
-    // Checked under the lock, so a control that just resumed it is seen.
+    const rerun =
+      control.operation === 'worker.pipeline.execution.retry' &&
+      control.params.newExecutionId !== undefined;
+    if (
+      control.operation !== 'worker.pipeline.matrixVariant.cancel' &&
+      !rerun
+    ) {
+      const { getAutomationsService } = await import('../automations/service');
+      if (!brings.keepsStarter)
+        getAutomationsService().noteUnprovenResume(executionId);
+      else if (control.operation !== 'worker.pipeline.execution.resume')
+        getAutomationsService().noteRunEnded(executionId);
+    }
+    await clearPipelineCancelsForControl(executionId);
+    if (brings.remoteCommand) {
+      const acted = await readStoredPipelineExecution(executionId).catch(
+        () => null,
+      );
+      if (acted && hasRemoteCommandReceipt(acted, requestId))
+        return { outcome: 'started', state: acted };
+    }
     if (getDaemonPipelineExecutionHandle(executionId))
       throw new Error(DAEMON_PIPELINE_CONTROL_REFUSED_MESSAGE);
     const stored = await readStoredPipelineExecution(executionId).catch(
@@ -366,30 +433,32 @@ export async function controlPipelineThroughLocalWorker(
       throw new Error(DAEMON_PIPELINE_CONTROL_REFUSED_MESSAGE);
     const executionRuntime = createElectronExecutionRuntime();
     const { executionsDir } = executionRuntime;
-    // A run this app sent to the daemon is controlled there, from its durable
-    // mark, so no second writer in this app takes it (CAN-9910 S3).
-    const mark =
-      stored === null
+    const isChild = stored?.parent_execution_id !== undefined;
+    const retriesChild =
+      isChild && control.operation === 'worker.pipeline.execution.retry';
+    const liveChild = stored !== null && isChild && isRunByThisApp(stored);
+    const ownMark =
+      stored === null || liveChild
         ? null
         : await route.readDaemonRunMark(executionsDir, executionId);
-    const marked = mark !== null;
-    if (!marked) {
-      controlling.delete(executionId);
-      held = false;
-    }
-    // A run the daemon has is never taken over because the daemon is latched
-    // (CAN-9910 P1): the control is refused and nothing runs in the app.
-    if (marked && !appOnly && !route.selectDaemonPipelineControl())
+    const mark =
+      ownMark ??
+      (stored !== null && isChild && !retriesChild && !liveChild
+        ? await (
+            await import('./daemon-pipeline-child-run')
+          ).daemonChildRunMark(stored, executionsDir, route.readDaemonRunMark)
+        : null);
+    const daemonOnly =
+      stored !== null && (await hasNoAppRunRecord(executionsDir, executionId));
+    const marked = mark !== null || daemonOnly;
+    const handsOver = !marked && stored !== null && !isRunByThisApp(stored);
+    if (!marked && !handsOver) releaseControl();
+    if (marked && !route.selectDaemonPipelineControl())
       throw route.daemonPipelineUnavailable('latched');
-    const inDaemon = marked && !appOnly;
-    // A start over is a run of its own: its source is never taken over.
-    const rerun =
-      control.operation === 'worker.pipeline.execution.retry' &&
-      control.params.newExecutionId !== undefined;
-    // CAN-9910: a resume, retry or start over starts work of the saved run's
-    // workflow, so a rollback hold refuses it as it refuses a launch. A
-    // variant cancel is never refused: it records the cancel and leaves the
-    // run paused when its resume is held.
+    const { keepsStarter: _vouched, ...broughtByApp } = brings;
+    void _vouched;
+    if (daemonOnly && !rerun && Object.keys(broughtByApp).length > 0)
+      throw new Error(DAEMON_NO_APP_RUN_APP_ONLY_MESSAGE);
     const heldRunId = stored?.pipeline_id;
     const heldRunInitiator = stored?.initiator;
     const assertNotHeld = (): Promise<void> =>
@@ -401,49 +470,61 @@ export async function controlPipelineThroughLocalWorker(
           await assertNotHeld();
         return inner(dispatched, signal, secrets);
       };
-    // A marked run the app takes over is the app's once its own control went
-    // through: its mark goes then, so no later control sends it back, and a
-    // refused control leaves it. A rerun leaves its source alone.
+    let mainReason: DaemonControlAppReason = 'run_not_held';
+    const launchInMain: PipelineControlLaunch = async (...args) => {
+      const settled = await launch(...args);
+      countWorkflowControl(mainReason, settled);
+      return settled;
+    };
+    let savedReason: SavedRunReason | undefined;
+    const launchUnmarked: PipelineControlLaunch = async (...args) => {
+      const settled = await launch(...args);
+      if (stored === null)
+        void countUnreadControl(route, executionsDir, executionId, settled);
+      else if (savedReason) countSavedRunControl(savedReason, settled);
+      return settled;
+    };
+    const runMarkedHere: PipelineControlLaunch = async (
+      dispatched,
+      signal,
+      secrets,
+    ) => {
+      await (
+        await import('./daemon-pipeline-launch-catalog')
+      ).unsettleDaemonLaunch(executionsDir, executionId);
+      return launchInMain(dispatched, signal, secrets);
+    };
     const takeOver: PipelineControlLaunch = async (
       dispatched,
       signal,
       secrets,
     ) => {
-      const settled = await launch(dispatched, signal, secrets);
+      const settled = await runMarkedHere(dispatched, signal, secrets);
       await route.forgetDaemonRun(executionsDir, executionId);
+      await (
+        await import('./daemon-pipeline-launch-catalog')
+      ).recordDaemonLaunchCatalog(executionsDir, executionId, undefined);
       return settled;
     };
-    // A control that stays in the app (appOnly) of a strictly checked run
-    // is checked as the daemon route checks it before the app takes the run
-    // over: anything the walk can't settle refuses, mark kept (CAN-9909).
-    const checkedTakeOver: PipelineControlLaunch = async (
-      dispatched,
-      signal,
-      secrets,
-    ) => {
-      const strict = await import('./daemon-pipeline-worker-control');
-      const mode =
-        mark === null ? null : await strict.daemonStrictControlMode(mark);
-      if (mode !== null && mark !== null && stored !== null)
-        await strict.daemonWorkerControlTarget(stored, executionRuntime, {
-          mode,
-          mark,
-          replayAt,
-          appRuns: true,
-          failedOnlyRetry: isFailedOnlyRetry(dispatched),
-        });
-      return takeOver(dispatched, signal, secrets);
-    };
+    const startsHere =
+      control.operation !== 'worker.pipeline.matrixVariant.cancel';
+    const executesRun = (): boolean =>
+      !rerun && getActiveExecutionHandle(executionId) !== undefined;
+    const continuesOwnRun = startsHere && !marked && executesRun();
+    if (
+      !marked &&
+      startsHere &&
+      !continuesOwnRun &&
+      !(stored && isStaleResume(control, stored))
+    )
+      await route.holdDaemonForAppRun();
     let grant: ExecutionSecretGrantHandle | undefined;
     if (
       control.operation === 'worker.pipeline.execution.resume' ||
       control.operation === 'worker.pipeline.execution.retry' ||
       control.operation === 'worker.pipeline.matrixJob.retry'
     ) {
-      // The app takes the run over: its own post-process runs the commit hooks
-      // from here, so first claim what the daemon left unclaimed (CAN-6012 D3).
-      // A run the daemon keeps keeps its hooks with its follower.
-      if (!inDaemon)
+      if (!marked)
         await route.drainDaemonCommitHooksBeforeTakeover(
           executionId,
           executionsDir,
@@ -455,28 +536,73 @@ export async function controlPipelineThroughLocalWorker(
       );
     } else if (secretBindings.length)
       throw new Error('This control takes no secrets.');
+    const runHere = admitted(async (dispatched, signal, secrets) => {
+      if (continuesOwnRun && !executesRun())
+        await route.holdDaemonForAppRun(signal);
+      return launchUnmarked(dispatched, signal, secrets);
+    });
+    const leaveToApp: PipelineControlLaunch = async (
+      dispatched,
+      signal,
+      secrets,
+    ) => {
+      if (!rerun)
+        await route.drainDaemonCommitHooksBeforeTakeover(
+          executionId,
+          executionsDir,
+        );
+      releaseControl();
+      return runHere(dispatched, signal, secrets);
+    };
+    const handOver: PipelineControlLaunch = async (
+      dispatched,
+      signal,
+      secrets,
+    ) => {
+      const settled = await handOverSavedRun({
+        control: dispatched,
+        signal,
+        secretEnv: secrets.env,
+        brings,
+        route,
+        runtime: executionRuntime,
+        onLeft: (reason) => {
+          savedReason = reason;
+        },
+      });
+      if (settled) {
+        countSavedRunControl('served', settled);
+        return settled;
+      }
+      if (signal.aborted) throw canopyCancelledError();
+      return leaveToApp(dispatched, signal, secrets);
+    };
+    const kept: PipelineControlLaunch = (dispatched, signal, secrets) => {
+      if (stored) savedReason = 'live';
+      return runHere(dispatched, signal, secrets);
+    };
     const routed: PipelineControlLaunch =
-      inDaemon && stored
+      marked && stored
         ? async (dispatched, signal, secrets) => {
-            // An obsolete usage-limit Resume starts nothing: answered from
-            // the stored run before any gate, as the app's own Resume is.
             if (isStaleResume(dispatched, stored))
               return { outcome: 'stale_noop', state: stored };
             let resumeAfterCancel = false;
-            // Set while the worker check runs: a refusal it raised stands
-            // even when the daemon no longer holds the run, so nothing takes
-            // it over here and its mark stays.
             let strictRefused = false;
+            let appReason: DaemonControlAppReason = 'unexplained';
+            const onApp = (reason: DaemonControlAppReason): void => {
+              appReason = reason;
+            };
+            const leftReason = (): DaemonControlAppReason =>
+              mark?.damaged ? 'damaged_mark' : appReason;
             const gated = await withDaemonControlStartGates(
               dispatched,
               stored,
-              // The same checks the app's own control applies (CAN-9910 S3),
-              // and the secrets and environment the run goes on with. A
-              // variant cancel needs them only for the resume it may start.
               async () => {
-                await authorizeDaemonPipelineControl(dispatched, stored);
-                // A variant cancel is never refused here: a hold leaves it
-                // recording the cancel, paused, below.
+                const authorization = await authorizeDaemonPipelineControl(
+                  dispatched,
+                  stored,
+                  brings.cwd,
+                );
                 if (
                   dispatched.operation !==
                   'worker.pipeline.matrixVariant.cancel'
@@ -491,64 +617,140 @@ export async function controlPipelineThroughLocalWorker(
                         signal,
                       )
                     : secrets.env;
+                const located = await resolveReplayLocation(
+                  stored,
+                  executionRuntime,
+                ).catch(() => stored);
                 const { env, claudeWorkerStrictMcp } = await (
                   await import('./pipeline-resume-service')
-                ).currentPipelineControlEnv(stored);
-                // CAN-9909: a run the daemon took as a plain worker, or with
-                // only the app's desktop host, goes on there only while the
-                // real classifier still admits its stored definition; a model
-                // step goes on in the app, and anything it can't settle
-                // refuses here, mark kept.
+                ).currentPipelineControlEnv(located, brings);
                 const strict = await import('./daemon-pipeline-worker-control');
+                const launchedStrictMcp = await (
+                  await import('./daemon-pipeline-launch-catalog')
+                ).readDaemonLaunchStrictMcp(executionsDir, executionId);
+                const continuesChild =
+                  isChild && !retriesChild && !daemonOnly && !mark?.damaged;
+                const source =
+                  isFailedOnlyRetry(dispatched) && !retriesChild
+                    ? await strict.daemonFailedRetrySource(stored)
+                    : stored;
                 const mode =
-                  mark === null
+                  mark === null ||
+                  daemonOnly ||
+                  (continuesChild && ownMark === null)
                     ? null
-                    : await strict.daemonStrictControlMode(
+                    : strict.daemonStrictControlMode(
                         mark,
-                        claudeWorkerStrictMcp,
+                        claudeWorkerStrictMcp !== launchedStrictMcp,
                       );
+                const relaunch =
+                  async (): Promise<DaemonPipelineLaunch | null> =>
+                    (
+                      await import('./daemon-pipeline-relaunch')
+                    ).buildDaemonPipelineRelaunch(source, {
+                      runtime: executionRuntime,
+                      env,
+                      repoPath: brings.repoPath,
+                      inputs: brings.inputs,
+                      claudeWorkerStrictMcp,
+                      ranInDaemon: !isChild && launchedStrictMcp !== null,
+                      signal,
+                      authorization,
+                    });
                 let app = false;
-                if (mode !== null && mark !== null) {
+                let launch: DaemonPipelineLaunch | undefined;
+                if (continuesChild) {
+                  onApp('child_run');
+                  launch = (await relaunch()) ?? undefined;
+                }
+                if (continuesChild && (launch || ownMark === null))
+                  app = !launch;
+                else if (mark !== null && !daemonOnly) {
                   strictRefused = true;
-                  app =
-                    (await strict.daemonWorkerControlTarget(
-                      stored,
-                      executionRuntime,
-                      {
-                        mode,
-                        mark,
-                        failedOnlyRetry: isFailedOnlyRetry(dispatched),
-                      },
-                    )) === 'app';
+                  const check = {
+                    mark,
+                    failedOnlyRetry: isFailedOnlyRetry(dispatched),
+                    replayAt: brings,
+                    claudeWorkerStrictMcp,
+                    onApp,
+                  };
+                  const checked =
+                    mode === null
+                      ? await strict.daemonChildWorkflowsTarget(
+                          source,
+                          executionRuntime,
+                          check,
+                        )
+                      : await strict.daemonWorkerControlTarget(
+                          source,
+                          executionRuntime,
+                          { mode, ...check },
+                        );
+                  const target =
+                    mode === null && checked === 'daemon'
+                      ? await strict.daemonAppTurnsTarget(
+                          source,
+                          executionRuntime,
+                          check,
+                        )
+                      : checked;
+                  if (target === 'relaunch')
+                    launch =
+                      (await relaunch().catch((error: unknown) => {
+                        if (
+                          signal.aborted ||
+                          mark.damaged ||
+                          !(mark.modelSteps || mark.commitHooks)
+                        )
+                          throw error;
+                        return null;
+                      })) ?? undefined;
+                  app = target !== 'daemon' && !launch;
                   strictRefused = false;
                 }
-                return { secretEnv, env, app };
+                if (
+                  !app &&
+                  !launch &&
+                  !admitsDaemonCommitPreference(source.pipeline_snapshot, env, {
+                    runtimeModels: mark?.runtimeModels === true,
+                    modelProviders: mark?.modelProviders === true,
+                    appTurns: mark?.appTurns,
+                  })
+                ) {
+                  onApp('commit_preference');
+                  const rebuilt = await relaunch().catch(() => null);
+                  const needsAppTurnsMissingAtStart =
+                    rebuilt?.appTurns !== undefined;
+                  if (rebuilt && !needsAppTurnsMissingAtStart) launch = rebuilt;
+                  app = !launch;
+                }
+                return {
+                  secretEnv,
+                  env,
+                  app,
+                  ...(launch && { launch }),
+                  ...(!daemonOnly && {
+                    relaunch:
+                      dispatched.operation ===
+                      'worker.pipeline.matrixVariant.cancel'
+                        ? (): Promise<DaemonPipelineLaunch | null> =>
+                            relaunch().catch(() => null)
+                        : relaunch,
+                  }),
+                };
               },
-              // A held control (null) starts nothing, so it brings no
-              // secrets and no environment for a run to go on with.
               (gatedPrepared) => {
                 let prepared = gatedPrepared;
-                // Only the continuation needs the app's commit helper, or
-                // the app's executor for a worker run's model step. The
-                // live host still owns the paused variant, so let it record
-                // the cancel before the app takes over through Resume.
-                if (
-                  prepared &&
-                  (prepared.app ||
-                    !admitsDaemonCommitPreference(
-                      stored.pipeline_snapshot,
-                      prepared.env,
-                    ))
-                ) {
+                if (prepared?.app && !daemonOnly) {
                   if (
                     dispatched.operation !==
                     'worker.pipeline.matrixVariant.cancel'
-                  )
+                  ) {
+                    mainReason = leftReason();
                     return Promise.resolve(null);
+                  }
                   resumeAfterCancel = true;
                 }
-                // A hold taken while the gates prepared: a start is refused,
-                // a variant cancel only records the cancel.
                 if (
                   prepared &&
                   !resumeAfterCancel &&
@@ -561,14 +763,14 @@ export async function controlPipelineThroughLocalWorker(
                     throw new Error(SCHEDULE_FAIL_CLOSED_RUN_MESSAGE);
                   prepared = null;
                 }
+                if (prepared?.launch && !resumeAfterCancel)
+                  mainReason = leftReason();
                 return route.controlPipelineInDaemon(
                   dispatched,
                   prepared && !resumeAfterCancel
-                    ? prepared
+                    ? daemonCarryOf(prepared, brings, executionId)
                     : { secretEnv: {}, holdPaused: true },
                   executionsDir,
-                  // CAN-9910: rechecked right before each send, the resend
-                  // after a reconnect too.
                   () => {
                     if (!isWorkflowRunHeldNow(heldRunId, heldRunInitiator))
                       return 'send';
@@ -583,9 +785,7 @@ export async function controlPipelineThroughLocalWorker(
               },
             );
             const settled = gated.settled;
-            // A variant cancel the app admitted no resume for is recorded and
-            // leaves the run paused; the refusal says why it did not go on,
-            // as the app's own cancel says it.
+            if (settled) countWorkflowControl('served', settled);
             if (gated.refusal && (settled || strictRefused))
               throw gated.refusal;
             if (
@@ -595,29 +795,24 @@ export async function controlPipelineThroughLocalWorker(
             )
               return { ...settled, resumeAfterCancel: true };
             if (settled) return settled;
-            // Either the refreshed model needs the app or the daemon no
-            // longer holds the run. A start over then starts in the app, as
-            // a start the daemon can't run does; anything else is taken over.
-            if (rerun) return admitted(launch)(dispatched, signal, secrets);
+            if (retriesChild && !rerun)
+              throw new Error('Only root executions can be retried');
+            if (daemonOnly && !rerun && startsHere)
+              throw new Error(DAEMON_NO_APP_RUN_LOST_MESSAGE);
+            if (startsHere) await route.holdDaemonForAppRun(signal);
+            if (rerun)
+              return admitted(launchInMain)(dispatched, signal, secrets);
             await route.drainDaemonCommitHooksBeforeTakeover(
               executionId,
               executionsDir,
             );
-            // A variant cancel only records the cancellation here, whether
-            // the check passed, never ran, or a gate stopped its resume: it
-            // never takes the run over, so the mark stays. The Resume after
-            // it is a control of its own, checked again, and the mark goes
-            // only when that Resume goes on in the app (CAN-9909).
             if (dispatched.operation === 'worker.pipeline.matrixVariant.cancel')
-              return admitted(launch)(dispatched, signal, secrets);
+              return admitted(runMarkedHere)(dispatched, signal, secrets);
             return admitted(takeOver)(dispatched, signal, secrets);
           }
-        : // Here too a variant cancel never drops the mark (CAN-9909).
-          marked &&
-            !rerun &&
-            control.operation !== 'worker.pipeline.matrixVariant.cancel'
-          ? admitted(checkedTakeOver)
-          : admitted(launch);
+        : handsOver
+          ? handOver
+          : kept;
     const staged = stagePipelineControl(requestId, routed);
     let result: Awaited<
       ReturnType<
@@ -642,7 +837,6 @@ export async function controlPipelineThroughLocalWorker(
     }
     if (result.status === 'completed') {
       if (capture.settlement) return capture.settlement;
-      // Core answered from its record of an earlier dispatch of this key.
       const state = await readStoredPipelineExecution(
         result.execution.executionId,
       );
@@ -661,11 +855,188 @@ export async function controlPipelineThroughLocalWorker(
         : (result.error?.message ?? 'The workflow run could not be changed.'),
     );
   } finally {
-    if (held) controlling.delete(executionId);
+    releaseControl();
   }
 }
 
-/** The split-lock refusal's label for each control, as the app's own paths word it. */
+function isRunByThisApp(state: ExecutionState): boolean {
+  return (
+    hasActiveExecution(state.id) ||
+    ((state.status === 'pending' || state.status === 'running') &&
+      state.owner_pid === process.pid)
+  );
+}
+
+interface PreparedHandover {
+  readonly launch: DaemonPipelineLaunch;
+  readonly secretEnv: Readonly<Record<string, string>>;
+  readonly env: Readonly<Record<string, string>>;
+}
+
+async function handOverSavedRun(request: {
+  readonly control: PipelineControlRequest;
+  readonly signal: AbortSignal;
+  readonly secretEnv: Readonly<Record<string, string>>;
+  readonly brings: PipelineControlBrings;
+  readonly route: PipelineDaemonRouteGateway;
+  readonly runtime: ExecutionRuntime;
+  readonly onLeft: (reason: SavedRunReason) => void;
+}): Promise<PipelineControlSettlement | null> {
+  const { control, signal, brings, route, runtime, onLeft } = request;
+  const { executionsDir } = runtime;
+  const leave = (
+    reason:
+      | SavedRunKeptReason
+      | 'commit_preference'
+      | 'latched'
+      | 'live'
+      | 'state_unreadable'
+      | 'cancel_only',
+  ): null => {
+    onLeft(reason);
+    return null;
+  };
+  const read = await loadExecutionClaim(
+    control.params.executionId,
+    executionsDir,
+  ).catch(() => null);
+  if (!read) return leave('state_unreadable');
+  const { state, claim } = read;
+  const variantCancel =
+    control.operation === 'worker.pipeline.matrixVariant.cancel';
+  if (isRunByThisApp(state)) return leave('live');
+  if (isStaleResume(control, state)) return null;
+  if (variantCancel && !(await variantCancelResumes(control, state)))
+    return leave('cancel_only');
+  if (!route.selectDaemonPipelineControl()) return leave('latched');
+  const { buildSavedRunLaunch, savedRunKeptInApp } =
+    await import('./daemon-pipeline-relaunch');
+  const reason =
+    state.parent_execution_id !== undefined &&
+    control.operation === 'worker.pipeline.execution.retry'
+      ? 'child_run'
+      : savedRunKeptInApp(state, isFailedOnlyRetry(control));
+  if (reason) return leave(reason);
+  const { settled } = await withDaemonControlStartGates(
+    control,
+    state,
+    async (): Promise<PreparedHandover | null> => {
+      const authorization = await authorizeDaemonPipelineControl(
+        control,
+        state,
+        brings.cwd,
+      );
+      if (!variantCancel)
+        await assertWorkflowRunNotHeldByRollback(
+          state.pipeline_id,
+          state.initiator,
+        );
+      const located = await resolveReplayLocation(state, runtime).catch(
+        () => state,
+      );
+      const { env, claudeWorkerStrictMcp } = await (
+        await import('./pipeline-resume-service')
+      ).currentPipelineControlEnv(located, brings);
+      const built = await buildSavedRunLaunch(state, {
+        runtime,
+        env,
+        repoPath: brings.repoPath,
+        inputs: brings.inputs,
+        claudeWorkerStrictMcp,
+        signal,
+        authorization,
+      });
+      if (!built.ok) return leave(built.reason);
+      if (
+        !admitsDaemonCommitPreference(state.pipeline_snapshot, env, {
+          runtimeModels:
+            built.launch.pipelineLaunch.runtimeModels !== undefined,
+          modelProviders:
+            built.launch.pipelineLaunch.modelProviders !== undefined,
+          appTurns: built.launch.appTurns,
+        })
+      )
+        return leave('commit_preference');
+      return {
+        launch: built.launch,
+        env,
+        secretEnv: variantCancel
+          ? await redeemVariantCancelSecrets(control, state, signal)
+          : request.secretEnv,
+      };
+    },
+    (prepared) => {
+      const isHeld = (): boolean =>
+        isWorkflowRunHeldNow(state.pipeline_id, state.initiator);
+      if (!prepared) return Promise.resolve(null);
+      if (variantCancel && isHeld()) {
+        onLeft('held');
+        return Promise.resolve(null);
+      }
+      return route.controlPipelineInDaemon(
+        control,
+        {
+          ...daemonCarryOf(prepared, brings, control.params.executionId),
+          claimRevision: claim,
+          onLeftToApp: onLeft,
+        },
+        executionsDir,
+        () => {
+          if (isHeld()) throw new Error(SCHEDULE_FAIL_CLOSED_RUN_MESSAGE);
+          return 'send';
+        },
+      );
+    },
+  );
+  return settled;
+}
+
+export function remoteControlBrings(request: {
+  readonly portalCommandId?: string;
+  readonly onEvent?: ExecutionOptions['onEvent'];
+  readonly onStepOutput?: ExecutionOptions['onStepOutput'];
+}): PipelineControlBrings {
+  const { portalCommandId, onEvent, onStepOutput } = request;
+  return {
+    ...(portalCommandId && { remoteCommand: true as const }),
+    ...((onEvent || onStepOutput) && {
+      observers: {
+        ...(onEvent && { onEvent }),
+        ...(onStepOutput && { onStepOutput }),
+      },
+    }),
+  };
+}
+
+function daemonCarryOf(
+  prepared: Pick<
+    DaemonPipelineControlCarry,
+    'secretEnv' | 'env' | 'launch' | 'relaunch'
+  >,
+  brings: PipelineControlBrings,
+  executionId: string,
+): DaemonPipelineControlCarry {
+  const { env: _env, keepsStarter, ...rest } = brings;
+  void _env;
+  const { secretEnv, env, launch, relaunch } = prepared;
+  return {
+    ...rest,
+    ...(keepsStarter && {
+      keepsStarter: {
+        onUnproven: async (): Promise<void> => {
+          const { getAutomationsService } =
+            await import('../automations/service');
+          getAutomationsService().noteUnprovenResume(executionId);
+        },
+      },
+    }),
+    secretEnv,
+    env,
+    ...(launch && { launch }),
+    ...(relaunch && { relaunch }),
+  };
+}
+
 const SPLIT_LOCKED_CONTROL: Record<
   PipelineControlRequest['operation'],
   string
@@ -676,20 +1047,6 @@ const SPLIT_LOCKED_CONTROL: Record<
   'worker.pipeline.matrixVariant.cancel': 'resuming a workflow execution',
 };
 
-/**
- * The gates an app start takes, applied to a daemon control that starts
- * work (CAN-9910 S3): the app's own checks and the run's secrets
- * (`prepare`), pipeline execution admission, so the configured concurrency
- * and memory limits hold, and the worktree's start reservation, so archive
- * and Auto Delete see the pending start. Admission and the reservation are
- * held until the daemon answered and the run's follower is in. Resume and
- * both retries start work and are refused when a gate refuses. A variant
- * cancel is never refused itself, as the app's own cancel records the
- * cancel before its Resume is checked: it passes the gates only when it
- * would leave the run ready to go on, and otherwise, or when a gate refuses,
- * it goes with no secrets and `holdPaused`, so the daemon records the
- * cancel and leaves the run paused. `refusal` is then the gate's answer.
- */
 async function withDaemonControlStartGates<T, P>(
   control: PipelineControlRequest,
   stored: ExecutionState,
@@ -708,15 +1065,13 @@ async function withDaemonControlStartGates<T, P>(
   let admission: { release(): void } | undefined;
   let releaseSplitStarts: (() => void) | undefined;
   try {
-    // Everything the run goes on with is prepared before the send, so a
-    // preparation failure leaves nothing sent and a variant cancel is
-    // still recorded, held.
     const prepared = await prepare();
-    admission = getResourceMonitorService().reservePipelineExecutionStart();
+    admission = getResourceMonitorService().reservePipelineExecutionStart(
+      (control.operation === 'worker.pipeline.execution.retry'
+        ? control.params.newExecutionId
+        : undefined) ?? control.params.executionId,
+    );
     const { project_id: projectId, worktree_id: worktreeId } = stored;
-    // The split lock again, now that nothing is awaited before the send,
-    // and held until the daemon answered: a Split PR cannot lock the
-    // worktree between this check and the run starting in the daemon.
     if ((stored.scope ?? 'worktree') === 'worktree' && projectId && worktreeId)
       releaseSplitStarts = holdSplitStartsForWorkflowControl(
         projectId,
@@ -738,8 +1093,6 @@ async function withDaemonControlStartGates<T, P>(
         : await sendOnce(prepared);
     return { settled };
   } catch (error) {
-    // A control the daemon received answers for itself; a variant cancel a
-    // gate stopped first is still recorded, held paused.
     if (!variantCancel || sent) throw error;
     return {
       settled: await send(null),
@@ -747,15 +1100,13 @@ async function withDaemonControlStartGates<T, P>(
     };
   } finally {
     releaseSplitStarts?.();
-    admission?.release();
+    if (admission) {
+      admission.release();
+      notifyExecutionSlotFreed();
+    }
   }
 }
 
-/**
- * Whether a Resume that allows a stale no-op is stale for the stored run,
- * by the app's own rule (pipeline-resume-service): the run has ended, or
- * none of the reasons it answers is still active.
- */
 function isStaleResume(
   control: PipelineControlRequest,
   stored: ExecutionState,
@@ -778,7 +1129,6 @@ function isStaleResume(
   return !reasonIds.some((id) => active.has(id));
 }
 
-/** Whether cancelling this variant of the stored run leaves it ready to go on. */
 async function variantCancelResumes(
   control: Extract<
     PipelineControlRequest,
@@ -797,12 +1147,10 @@ async function variantCancelResumes(
       }).status === 'pending'
     );
   } catch {
-    // The daemon answers the cancel's own refusal.
     return false;
   }
 }
 
-/** A retry that reruns a run's failed work in place (CAN-9909). */
 function isFailedOnlyRetry(control: PipelineControlRequest): boolean {
   return (
     control.operation === 'worker.pipeline.execution.retry' &&
@@ -810,25 +1158,14 @@ function isFailedOnlyRetry(control: PipelineControlRequest): boolean {
   );
 }
 
-/** The runs a control is under way for (CAN-9910 S3). */
 const controlling = new Set<string>();
 const CONTROL_UNDER_WAY = 'Another control of this workflow run is under way.';
 
-/**
- * What the app's own recovery controls check before a run goes on, applied
- * to a control the daemon carries out (CAN-9910 S3): a split-locked
- * worktree, a shared organization pipeline its project switched off, and
- * background execution policy, and BOTS-49's Bot folder guard. Every control
- * can make the run go on in its worktree, a resume included, so each is
- * refused while a Split PR holds that worktree. A variant cancel can resume
- * the run, so it is checked as a resume is.
- */
 async function authorizeDaemonPipelineControl(
   control: PipelineControlRequest,
   state: ExecutionState,
-): Promise<void> {
-  // A run stored without a scope is a worktree run when it names one, as
-  // the executor infers it.
+  cwd?: string,
+): ReturnType<typeof authorizePipelineReplay> {
   if (
     (state.scope ?? 'worktree') === 'worktree' &&
     state.project_id &&
@@ -840,17 +1177,11 @@ async function authorizeDaemonPipelineControl(
       SPLIT_LOCKED_CONTROL[control.operation],
     );
   }
-  // BOTS-49: a run in a custom Bot's folder goes on only for an active Bot,
-  // never through a link.
   await guardStoredBotPath(state.cwd);
-  await authorizePipelineReplay(state);
+  if (cwd !== undefined) await guardStoredBotPath(cwd);
+  return authorizePipelineReplay(state);
 }
 
-/**
- * The secrets a daemon variant cancel brings for the resume it may start:
- * the run's bindings, redeemed now by this app, their owner, for this
- * control only (CAN-9910 S3).
- */
 async function redeemVariantCancelSecrets(
   control: PipelineControlRequest,
   state: ExecutionState,
@@ -860,7 +1191,6 @@ async function redeemVariantCancelSecrets(
     workspaceId: state.project_id,
   });
   if (!bindings.length) return {};
-  // Redeemed for the resume the cancel may start, under its own key.
   const audience: ExecutionSecretAudience = {
     operation: 'worker.pipeline.execution.resume',
     key: `${control.params.requestId}:variant-cancel`,
@@ -874,10 +1204,6 @@ async function redeemVariantCancelSecrets(
   }
 }
 
-/**
- * The daemon returns counts only. Keep scanning after individual failures
- * so startup can follow surviving executions before reporting the total.
- */
 export async function sweepOrphanedPipelinesThroughLocalWorker(
   executionIds: readonly string[],
 ): Promise<number> {
@@ -901,10 +1227,6 @@ export async function sweepOrphanedPipelinesThroughLocalWorker(
   return failures;
 }
 
-/**
- * Close local admission and pause app-dependent executions on their
- * respective hosts. Independent daemon runs continue after desktop quit.
- */
 export async function checkpointPipelinesThroughLocalWorker(): Promise<void> {
   const requestId = randomUUID();
   let result: Awaited<

@@ -58,13 +58,11 @@ import { useWorkspaceContextStore } from '../stores/workspaceContextStore';
 export type ActivePanel = 'steps' | 'settings';
 export type MainView = 'designer' | 'map' | 'list' | 'raw';
 
-/** A read-only pipeline's views: the stack, its map, or its details. */
 export type ReadView = 'designer' | 'map' | 'details';
 
 export type Selection = PipelineEditorSelection;
 
 const MAX_HISTORY = 50;
-// A draft reopened during a save has a new controller but the same draft key.
 const heldWorkflowDrafts = new Set<string>();
 export const WORKFLOW_RECONCILIATION_REQUIRED_MESSAGE =
   'This workflow was already saved on disk. Reload the saved workflow before saving more changes.';
@@ -72,7 +70,7 @@ export const WORKFLOW_DRAFT_ALREADY_SAVED_MESSAGE =
   'This draft was already saved. Reopen the workflow before saving changes.';
 
 interface PipelineSaveOptions {
-  readonly agentPipelineId?: string;
+  readonly agentSaveRequestId?: string;
   readonly confirmAgentSchedulesStop?: readonly string[];
 }
 
@@ -116,7 +114,6 @@ export interface UsePipelineEditorReturn {
   ) => void;
 
   replaceEntirePipeline: (newPipeline: Pipeline) => void;
-  /** Changes synchronously when a draft mutation is queued. */
   getDraftRevision: () => number;
   discardChanges: (baseline: Pipeline, info?: PipelineInfo) => Pipeline;
 
@@ -124,10 +121,6 @@ export interface UsePipelineEditorReturn {
   canRedo: boolean;
   undo: () => void;
   redo: () => void;
-  /**
-   * Bumped by each undo and redo. Either can put a different step at the
-   * selected position, so views keyed by the selection add it to their key.
-   */
   historyRevision: number;
 
   isDirty: boolean;
@@ -136,11 +129,6 @@ export interface UsePipelineEditorReturn {
     pipelineOverride?: Pipeline,
     options?: PipelineSaveOptions,
   ) => Promise<PipelineInfo | null>;
-  /**
-   * CAN-5782: why the last save was refused because of the workflow's
-   * schedules, if it was: `needs_confirmation` when it would stop schedules
-   * an agent created, which the next save may confirm.
-   */
   scheduleRefusal: () =>
     | {
         kind: 'blocked' | 'needs_confirmation';
@@ -148,59 +136,22 @@ export interface UsePipelineEditorReturn {
         scheduleIds?: readonly string[];
       }
     | undefined;
-  /** Forgets the last save's schedule refusal (CAN-5782). */
   clearScheduleRefusal: () => void;
-  /**
-   * CAN-8148: why the last save that started was not stored, as the editor
-   * shows it, or null when it stored or has not ended.
-   */
   lastSaveError: () => string | null;
-  /**
-   * The page's unsaved schedule inputs its saves send for the schedule
-   * check until cleared with `null` (CAN-5782).
-   */
   setPendingScheduleInputs: (
     inputs: Record<string, Record<string, string>> | null,
   ) => void;
-  /**
-   * Shows a pipeline core saved for this editor elsewhere (an agent's save,
-   * CAN-5822) as its saved state. The current draft is kept, so edits made
-   * since `savedPipeline` stay unsaved, unless `shown` replaces it; either
-   * way the Undo history starts again from what is shown.
-   */
   adoptSaved: (
     savedPipeline: Pipeline,
     info: PipelineInfo,
     shown?: Pipeline,
   ) => void;
-  /**
-   * The pipeline the editor last loaded or saved, as stored: a save may
-   * store more than it was handed (an Orchestrator entry's new title,
-   * CAN-5782), and a Raw YAML save's draft hasn't rendered yet.
-   */
   getSavedPipeline: () => Pipeline | null;
-  /**
-   * Raw text that a rename save couldn't retitle (CAN-5782): the next save
-   * also moves an entry title generated from any of `previousNames`.
-   */
   deferRetitleFrom: (previousNames: readonly string[]) => void;
-  /** The names a save's Orchestrator entry title follows the rename from. */
   retitleFromNames: () => readonly string[];
-  /**
-   * Holds the save guard while core saves this editor's draft for an agent
-   * (CAN-5822), so no other save overlaps it. Returns its release, or null
-   * when a save is already running.
-   */
   holdSave: (operation?: 'save' | 'discard') => (() => void) | null;
-  /**
-   * CAN-8244 phase 02b: latched when a draft save hits a promoted-workflow
-   * reconciliation barrier (from person Save or agent adopt_saved). Blocks all
-   * saves and agent YAML mutations until reloaded and acknowledged.
-   */
   reconciliationRequired: PipelineDraftReconciliation | null;
-  /** Synchronous read of the reconciliation latch for bridge/command guards. */
   hasReconciliationRequired: () => boolean;
-  /** Whether an in-flight reload is going to replace editor buffers. */
   isReloading: () => boolean;
   reconciling: boolean;
   reloading: boolean;
@@ -214,18 +165,7 @@ export interface PipelineEditorRequest {
   draftKey?: string;
   cwd?: string;
   pipelineFilePath?: string;
-  /**
-   * Stored-catalog namespace of the pipeline. Bundled and user pipelines can
-   * share an id, and the bare-id lookup resolves user-before-bundled; callers
-   * that know the source (related-item navigation, CAN-2382) pass it so the
-   * exact pipeline loads.
-   */
   pipelineSource?: 'bundled' | 'user' | 'curated';
-  /**
-   * Set when opening a shared pipeline. The editor uses this remote id to
-   * fetch via `getShared` / save via `updateShared` instead of the local
-   * `pipelines.get` / `pipelines.save` round-trip.
-   */
   sharedRemoteId?: string;
 }
 
@@ -242,7 +182,6 @@ export function usePipelineEditor({
   const [loading, setLoading] = useState<boolean>(true);
   const [error, setError] = useState<string | null>(null);
   const [saving, setSaving] = useState<boolean>(false);
-  // Set synchronously so a save started before the next render is refused.
   const savingRef = useRef(false);
   const [localReconciliation, setReconciliationRequired] =
     useState<PipelineDraftReconciliation | null>(null);
@@ -269,10 +208,8 @@ export function usePipelineEditor({
   }, []);
   const [selection, setSelection] = useState<Selection>({ type: 'none' });
   const [activePanel, setActivePanel] = useState<ActivePanel>('steps');
-  // Every pipeline opens in the Designer (CAN-4224 phase 05).
   const [mainView, setMainView] = useState<MainView>('designer');
 
-  // History for undo/redo
   const pastRef = useRef<Pipeline[]>([]);
   const futureRef = useRef<Pipeline[]>([]);
   const [historyRevision, setHistoryRevision] = useState(0);
@@ -282,15 +219,11 @@ export function usePipelineEditor({
     [],
   );
 
-  // Baseline for dirty tracking (last saved state)
   const baselineRef = useRef<string>('');
   const savedPipelineRef = useRef<Pipeline | null>(null);
   const deferredRetitleRef = useRef<readonly string[]>([]);
-  // Bumped when a save moves the baseline. A save keeps the same pipeline
-  // object, so without it `isDirty` would not recompute.
   const [baselineRevision, setBaselineRevision] = useState(0);
 
-  // Track the persisted ID for newly created pipelines
   const persistedIdRef = useRef<string | undefined>(pipelineId ?? undefined);
 
   const isReadonly: boolean = pipelineInfo?.readonly ?? false;
@@ -320,7 +253,6 @@ export function usePipelineEditor({
     [draftKey, definitionId],
   );
 
-  // Load pipeline on mount
   useEffect(() => {
     let cancelled = false;
     targetEpochRef.current += 1;
@@ -352,8 +284,6 @@ export function usePipelineEditor({
       try {
         const startingOwner = selectedOwnerKey();
         const { accountEpoch } = useWorkspaceContextStore.getState();
-        // Source dispatch lives in `lib/pipelineDocument` so the editor and the
-        // Pipelines-page row Share flow load definitions identically.
         const locator: PipelineDocumentLocator = {
           pipelineId,
           cwd,
@@ -401,7 +331,6 @@ export function usePipelineEditor({
         }
 
         const content: Pipeline = { ...pipelineData.content };
-        // Normalize: editable pipelines should not carry readonly in their content
         if (!pipelineData.info.readonly) {
           delete content.readonly;
         }
@@ -436,13 +365,11 @@ export function usePipelineEditor({
     sharedRemoteId,
   ]);
 
-  // Derived: validation
   const validation: ValidationIssue[] = useMemo(
     (): ValidationIssue[] => (pipeline ? getDraftValidation(pipeline) : []),
     [pipeline],
   );
 
-  // Derived: job order
   const safeOrder: SafeJobOrderResult = useMemo(
     (): SafeJobOrderResult =>
       pipeline ? getSafeJobOrder(pipeline) : { order: [] },
@@ -450,14 +377,12 @@ export function usePipelineEditor({
   );
   const jobOrder: string[] = safeOrder.order;
 
-  // Derived: dirty state
   const isDirty: boolean = useMemo((): boolean => {
     if (!pipeline) return false;
     return JSON.stringify(pipeline) !== baselineRef.current;
     // eslint-disable-next-line react-hooks/exhaustive-deps -- baselineRevision re-reads the ref
   }, [pipeline, baselineRevision]);
 
-  // Derived: can save
   const hasErrors: boolean = validation.some(
     (v: ValidationIssue): boolean => v.type === 'error',
   );
@@ -469,13 +394,11 @@ export function usePipelineEditor({
     !reconciling &&
     reconciliationRequired === null;
 
-  // Push to history before making a change
   const pushHistory = useCallback((current: Pipeline): void => {
     pastRef.current = [...pastRef.current.slice(-(MAX_HISTORY - 1)), current];
     futureRef.current = [];
   }, []);
 
-  // Apply a mutation to the pipeline
   const applyMutation = useCallback(
     (mutator: (p: Pipeline) => Pipeline): void => {
       if (reconciliationModeRef.current === 'reload') return;
@@ -489,15 +412,12 @@ export function usePipelineEditor({
     [pushHistory],
   );
 
-  // Pipeline field updates
   const updatePipelineField = useCallback(
     (field: keyof Pipeline, value: unknown): void => {
-      applyMutation(
-        (p: Pipeline): Pipeline => ({
-          ...p,
-          [field]: value,
-        }),
-      );
+      applyMutation((p: Pipeline): Pipeline => ({
+        ...p,
+        [field]: value,
+      }));
     },
     [applyMutation],
   );
@@ -505,7 +425,6 @@ export function usePipelineEditor({
   const updateDefaults = useCallback(
     (defaults: PipelineDefaults): void => {
       applyMutation((p: Pipeline): Pipeline => {
-        // Collapse empty run defaults
         const run = defaults.run;
         const hasRun: boolean = Boolean(run?.shell ?? run?.working_directory);
         const cleanDefaults: PipelineDefaults | undefined = hasRun
@@ -519,17 +438,14 @@ export function usePipelineEditor({
 
   const updateEnv = useCallback(
     (env: Record<string, PipelineScalar>): void => {
-      applyMutation(
-        (p: Pipeline): Pipeline => ({
-          ...p,
-          env: Object.keys(env).length > 0 ? env : undefined,
-        }),
-      );
+      applyMutation((p: Pipeline): Pipeline => ({
+        ...p,
+        env: Object.keys(env).length > 0 ? env : undefined,
+      }));
     },
     [applyMutation],
   );
 
-  // Job CRUD
   const addJob = useCallback((): void => {
     applyMutation((p: Pipeline): Pipeline => {
       const newId: string = createJobId(Object.keys(p.jobs));
@@ -543,7 +459,6 @@ export function usePipelineEditor({
       applyMutation((p: Pipeline): Pipeline => {
         const jobs: Record<string, Job> = { ...p.jobs };
         delete jobs[jobId];
-        // Clean up needs references to the removed job
         for (const key of Object.keys(jobs)) {
           const job = jobs[key];
           if (typeof job.needs === 'string' && job.needs === jobId) {
@@ -560,7 +475,6 @@ export function usePipelineEditor({
         }
         return { ...p, jobs };
       });
-      // Clear selection if we removed the selected job
       setSelection((prev: Selection): Selection => {
         if (prev.type === 'none') return prev;
         if (prev.jobId === jobId) return { type: 'none' };
@@ -587,10 +501,9 @@ export function usePipelineEditor({
   const renameJob = useCallback(
     (oldJobId: string, newJobId: string): void => {
       if (oldJobId === newJobId) return;
-      applyMutation(
-        (p: Pipeline): Pipeline => renameJobIdHelper(p, oldJobId, newJobId),
+      applyMutation((p: Pipeline): Pipeline =>
+        renameJobIdHelper(p, oldJobId, newJobId),
       );
-      // Update selection to follow the renamed job
       setSelection((prev: Selection): Selection => {
         if (prev.type === 'none') return prev;
         if (prev.jobId === oldJobId) {
@@ -602,7 +515,6 @@ export function usePipelineEditor({
     [applyMutation],
   );
 
-  // Step CRUD
   const addStep = useCallback(
     (jobId: string): void => {
       applyMutation((p: Pipeline): Pipeline => {
@@ -638,7 +550,6 @@ export function usePipelineEditor({
           jobs: { ...p.jobs, [jobId]: { ...job, steps } },
         };
       });
-      // Adjust selection
       setSelection((prev: Selection): Selection => {
         if (prev.type !== 'step') return prev;
         if (prev.jobId !== jobId) return prev;
@@ -682,7 +593,6 @@ export function usePipelineEditor({
           jobs: { ...p.jobs, [jobId]: { ...job, steps } },
         };
       });
-      // Update selection to follow the moved step
       setSelection((prev: Selection): Selection => {
         if (prev.type !== 'step' || prev.jobId !== jobId) return prev;
         if (prev.stepIndex === fromIndex) {
@@ -720,7 +630,6 @@ export function usePipelineEditor({
           },
         };
       });
-      // Update selection to the new location
       setSelection({
         type: 'step',
         jobId: toJobId,
@@ -730,7 +639,6 @@ export function usePipelineEditor({
     [applyMutation],
   );
 
-  // Replace entire pipeline (used by raw YAML view)
   const replaceEntirePipeline = useCallback(
     (newPipeline: Pipeline): void => {
       if (reconciliationModeRef.current === 'reload') return;
@@ -739,7 +647,6 @@ export function usePipelineEditor({
     [applyMutation],
   );
 
-  // Undo/Redo
   const canUndo: boolean = pastRef.current.length > 0;
   const canRedo: boolean = futureRef.current.length > 0;
 
@@ -769,8 +676,6 @@ export function usePipelineEditor({
     setHistoryRevision((revision: number): number => revision + 1);
   }, []);
 
-  // CAN-5782: a save refused because of the workflow's schedules, and the
-  // person's confirmation the next save carries.
   const scheduleRefusalRef = useRef<
     | {
         kind: 'blocked' | 'needs_confirmation';
@@ -805,8 +710,6 @@ export function usePipelineEditor({
   const discardChanges = useCallback(
     (baseline: Pipeline, info?: PipelineInfo): Pipeline => {
       draftRevisionRef.current += 1;
-      // Step setup drafts are keyed by step object. Restoring fresh objects
-      // keeps a parked draft from attaching to a restored step.
       const restored = {
         ...baseline,
         jobs: Object.fromEntries(
@@ -907,8 +810,6 @@ export function usePipelineEditor({
           return null;
         }
         if (pending.reason === 'registry_unavailable') {
-          // Checking availability leaves the editor's buffers intact. An
-          // actual conflict or newer revision still needs an explicit reload.
           const loadedRevision = pipelineInfo?.revision ?? 0;
           const next: PipelineDraftReconciliation | null =
             checked ??
@@ -1055,11 +956,6 @@ export function usePipelineEditor({
       if (release === null) return null;
       const draftRevision = draftRevisionRef.current;
       try {
-        // Shared pipeline path: serialize the in-memory pipeline back to YAML
-        // (wrapped as `{ pipeline }` to mirror the canonical document shape)
-        // and round-trip via `updateShared`. The handler is the source of
-        // truth for the remote response — we apply it back into the editor
-        // so the displayed metadata (`updatedAt`, `canUpdate`) stays in sync.
         if (sharedRemoteId) {
           const rawPipeline = yaml.dump(
             { pipeline: pipelineToSave },
@@ -1086,14 +982,11 @@ export function usePipelineEditor({
           return updated.info;
         }
 
-        // The revision this editor loaded: a save after another writer's
-        // edit is refused as a conflict instead of overwriting it.
         const stored =
           persistedIdRef.current && pipelineInfo?.source === 'user';
         const expectedRevision = stored
           ? (pipelineInfo.revision ?? 0)
           : undefined;
-        // A renamed Orchestrator workflow's new entries take its new name.
         const toStore = stored
           ? retitleChatAutomationEntry(pipelineToSave, [
               pipelineInfo.name,
@@ -1102,16 +995,10 @@ export function usePipelineEditor({
           : pipelineToSave;
         const confirmAgentSchedulesStop = options?.confirmAgentSchedulesStop;
         scheduleRefusalRef.current = undefined;
-        const agentRequestedSave =
-          options?.agentPipelineId !== undefined &&
-          options.agentPipelineId === persistedIdRef.current;
+        const agentSaveRequestId = options?.agentSaveRequestId;
         const ownerSelection = captureWorkflowOwnerSelection();
         const saveOwnerKey = ownerSelection.ownerKey;
         let selectionRevision = ownerSelection.revision;
-        // CAN-8244 phase 02b: ensure the owner-matched draft scope is
-        // registered before forwarding `draftKey`, so retries recover cleanly
-        // after a transient initial scope registration failure while keeping
-        // the same draft key and current edits.
         if (
           draftKey !== undefined &&
           window.api?.pipelineEditor?.resolveWorkflowChatScope !== undefined
@@ -1152,7 +1039,9 @@ export function usePipelineEditor({
           ...(pendingScheduleInputsRef.current
             ? { pendingScheduleInputs: pendingScheduleInputsRef.current }
             : {}),
-          ...(agentRequestedSave ? { agentRequestedSave: true } : {}),
+          ...(agentSaveRequestId === undefined
+            ? {}
+            : { agentRequestedSave: true, agentSaveRequestId }),
         });
 
         if (!result.success) {
@@ -1240,8 +1129,6 @@ export function usePipelineEditor({
     (savedPipeline: Pipeline, info: PipelineInfo, shown?: Pipeline): void => {
       draftRevisionRef.current += 1;
       setError(null);
-      // Set directly, never as an edit, so Undo can't bring back the draft
-      // it replaces.
       if (shown !== undefined) setPipeline(shown);
       setPipelineInfo(info);
       persistedIdRef.current = info.id;

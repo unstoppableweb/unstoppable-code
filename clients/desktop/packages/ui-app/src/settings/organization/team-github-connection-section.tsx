@@ -31,16 +31,6 @@ interface TeamGitHubConnectionSectionProps {
   onDetailChange: (detail: OrganizationDetail) => void;
 }
 
-/**
- * Owner/admin control for connecting the org-level GitHub App (CAN-405). When
- * connected, telemetry ingest fetches authoritative PR data from GitHub and
- * overrides the client-supplied merge/diff fields. Connecting follows GitHub's
- * install flow in this tab when the host supplies `followGitHubInstallUrl`;
- * otherwise the install opens in the browser and the card offers "Check
- * again" to re-read the connection. Disconnecting removes the connection row.
- * Returns `null` for members who cannot edit the org so the control never
- * renders for them.
- */
 export function TeamGitHubConnectionSection({
   detail,
   onDetailChange,
@@ -53,7 +43,6 @@ export function TeamGitHubConnectionSection({
   const [busy, setBusy] = useState(false);
   const [confirmingDisconnect, setConfirmingDisconnect] = useState(false);
   const [error, setError] = useState<SettingsFailure | null>(null);
-  // The install opened in the browser; the card waits for "Check again".
   const [continuingInBrowser, setContinuingInBrowser] = useState(false);
   const [checking, setChecking] = useState(false);
 
@@ -69,13 +58,9 @@ export function TeamGitHubConnectionSection({
       setError(null);
       const { installUrl } = await startGitHubConnect(client, detail.id);
       if (followGitHubInstallUrl !== undefined) {
-        // Full-page navigation to GitHub's install flow; the Setup-URL
-        // callback returns the user to the settings page with a `?github=`
-        // status.
         followGitHubInstallUrl(installUrl);
         return;
       }
-      // The install completes in the browser, where the callback lands.
       navigation.openExternal(installUrl);
       setContinuingInBrowser(true);
       setBusy(false);
@@ -198,8 +183,6 @@ export function TeamGitHubConnectionSection({
       </div>
 
       {connected ? (
-        // The card renders only for `canEditOrg` viewers, the same role set
-        // as `canEditOrgEnforcedSettings`, so the section needs no check.
         <CodeReviewApprovalsSection
           owner={{ kind: 'organization', organizationId: detail.id }}
         />

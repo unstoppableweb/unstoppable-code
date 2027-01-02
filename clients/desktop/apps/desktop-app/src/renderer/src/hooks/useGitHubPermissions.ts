@@ -4,8 +4,6 @@ import type {
   GitHubPermissionsStatus,
 } from '@canopy/desktop-shared/types';
 
-// Cache keyed by source so toggling between PAT and OAuth doesn't show stale
-// scopes from the other credential.
 const caches: Partial<Record<GitHubPermissionSource, GitHubPermissionsStatus>> =
   {};
 const pending: Partial<

@@ -8,7 +8,18 @@ import {
   isDelegatedAgentCallBlock,
 } from '@canopy/agent-transcript';
 import { isTranscriptBlocksReference } from '@canopy/agent-transcript/transcript-storage';
+import type { AgentProviderType } from '@canopy/protocol/agent-providers';
 import { isRecord } from '../../type-guards';
+
+const SESSION_RESTART_PROVIDERS: Readonly<Record<AgentProviderType, true>> = {
+  claude: true,
+  codex: true,
+  ollama: true,
+  cursor: true,
+  opencode: true,
+  copilot: true,
+  antigravity: true,
+};
 
 function isOptionalString(value: unknown): boolean {
   return value === undefined || typeof value === 'string';
@@ -113,8 +124,6 @@ export function isPersistedChatBlock(
 
   switch (value.type) {
     case 'mcp_activation':
-      // Recovery versions must not make the enclosing transcript unreadable.
-      // Keep the raw payload for stored digests; display projections validate it.
       return 'record' in value;
     case 'text':
     case 'thinking':
@@ -191,6 +200,17 @@ export function isPersistedChatBlock(
         typeof value.timestamp === 'number' &&
         Number.isFinite(value.timestamp) &&
         isOptionalString(value.message)
+      );
+    case 'session_restart_info':
+      return (
+        typeof value.timestamp === 'number' &&
+        Number.isFinite(value.timestamp) &&
+        (value.provider === undefined ||
+          (typeof value.provider === 'string' &&
+            Object.prototype.hasOwnProperty.call(
+              SESSION_RESTART_PROVIDERS,
+              value.provider,
+            )))
       );
     case 'account_proxy_switch':
       return (
@@ -280,11 +300,8 @@ export function isPersistedChatBlock(
         (value.receiverAgents === undefined ||
           isRecordOf(value.receiverAgents, isCodexReceiverAgent))
       );
-    // Display-only (CAN-10119): a live share viewer's message is merged into
-    // the display list from the comment store and must never be stored.
     case 'live_share_comment':
       return false;
-    // Display-only (CAN-10563): a live share arrival or departure line.
     case 'live_share_presence':
       return false;
     default:

@@ -1,6 +1,6 @@
 import { lstat } from 'node:fs/promises';
 import { isAbsolute, join, relative, resolve, sep } from 'node:path';
-import type * as WorktreeRepositories from '@canopy/code-graph/host/worktree-repositories';
+import { listWorktreeRepositories } from '@canopy/core-runtime/node/worktree/worktree-repositories';
 import { isHostAbsolute } from '@canopy/core-platform/git-read/host';
 import type { PlatformOperatingSystem } from '@canopy/core-runtime';
 import type { DaemonCloudAccountServices } from '@canopy/core-runtime/node/cloud-account/daemon';
@@ -77,23 +77,6 @@ export interface DaemonPlanShareSourcesOptions {
   readonly apiPrefix: string;
 }
 
-async function loadRepositoryListing(): Promise<
-  typeof WorktreeRepositories.listCodeGraphWorktreeRepositories
-> {
-  const loaded: typeof WorktreeRepositories & {
-    default?: typeof WorktreeRepositories;
-  } = await import('@canopy/code-graph/host/worktree-repositories');
-  const list =
-    loaded.listCodeGraphWorktreeRepositories ??
-    loaded.default?.listCodeGraphWorktreeRepositories;
-  if (!list) throw new Error('The code-graph repository listing is missing.');
-  return list;
-}
-
-/**
- * Validate SCP-style git remotes (`git@host:owner/repo.git`) with separate
- * checks for user, host, and path, rejecting `?` and `#` delimiters.
- */
 function isScpStyleRemote(value: string): boolean {
   if (value.includes('://')) return false;
   const atIndex = value.indexOf('@');
@@ -289,8 +272,6 @@ export function createDaemonPlanImportSources(
         };
       }
 
-      // Multi-repo member import: only registered members in the workspace
-      // manifest may be targeted, resolved under `<worktree>/repos/<dirName>`.
       if (config?.type !== 'multi-repo') {
         throw new Error('Unknown repository identifier.');
       }
@@ -454,8 +435,7 @@ export function createDaemonPlanShareSources(
           const repoNameById = new Map(
             config.repos.map((repo) => [repo.id, repo.name]),
           );
-          const listRepos = await loadRepositoryListing();
-          const repos = await listRepos(
+          const repos = await listWorktreeRepositories(
             worktreeRoot,
             { multiRepo: true, hasSourceRepo: !!config.sourceRepoPath },
             isGitRepo,

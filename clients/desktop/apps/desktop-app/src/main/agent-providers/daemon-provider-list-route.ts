@@ -32,34 +32,14 @@ import { getDaemonOwnerSession } from '../canopy-runtime/electron-daemon-owner';
 import { resolveReadRoutePlatform } from '../canopy-runtime/daemon-read-route-guard';
 import { getDataDir, isSameDataRoot } from '../lib/paths';
 
-/*
- * `worker.agent.provider.list` on core-daemon's provider registry (CAN-9909).
- *
- * Main keeps the host facts only it can read today: its in-process host reads
- * the model registry, provider sign-in probes, Ollama state, usage and the
- * organization's model policy (inside `model-registry:get`'s registry
- * capture), and main publishes them for the call's scope and probe mode as
- * `worker.agent.provider.facts.publish`. Core-daemon composes the list from
- * them with its own platform support, provider names and order. A daemon
- * that does not serve the list answers in process. An outage (unreachable,
- * latched, lapsed lease, timeout, or facts lost again after one republish)
- * answers main's own list, best effort, so `model-registry:get` never comes
- * back empty. Only an unreachable daemon's fallback is noted on the route's
- * health consumer, by the sessions: a latched daemon was noted when it
- * latched, and a timeout or lost facts are not outages the health status
- * reports. Any other daemon refusal stays typed.
- */
-
 export const DAEMON_PROVIDER_LIST_PLATFORMS: Readonly<
   Record<PlatformOperatingSystem, boolean>
 > = { darwin: true, linux: true, win32: true };
 
 const LIST = 'worker.agent.provider.list' as const;
 const PUBLISH = 'worker.agent.provider.facts.publish' as const;
-/** Bounds each call, its session setup and owner handover included. */
 const CALL_TIMEOUT_MS = 5_000;
 
-/** The retryable outage refusal every unreachable-daemon path answers. */
 export function createProviderListUnavailableError(
   cause?: unknown,
 ): CanopyOperationError {
@@ -78,10 +58,8 @@ const unavailable = createProviderListUnavailableError;
 
 const OUTAGE_MESSAGE = createProviderListUnavailableError().message;
 
-/** Main's health consumer for this route's fallbacks. */
 const HEALTH_CONSUMER = 'provider_list';
 
-/** The route's sessions on main's shared lane, with owner handover. */
 export function createProviderListRouteSessions(
   host: Omit<
     ElectronDaemonRouteSessionOptions<ElectronDaemonClient>,
@@ -128,7 +106,6 @@ function typed(error: unknown): unknown {
     : error;
 }
 
-/** The daemon is unreachable, latched, fenced or timed out for this call. */
 function isOutage(error: unknown): boolean {
   const payload = payloadOf(typed(error));
   return (
@@ -138,12 +115,10 @@ function isOutage(error: unknown): boolean {
   );
 }
 
-/** The daemon does not serve the list or this selection: answer in process. */
 function isNotServed(error: unknown): boolean {
   return payloadOf(error)?.kind === 'capability_unavailable';
 }
 
-/** A newer publish for the same scope is already held; read it. */
 function isSupersededPublish(error: unknown): boolean {
   return (
     payloadOf(error)?.code ===
@@ -151,7 +126,6 @@ function isSupersededPublish(error: unknown): boolean {
   );
 }
 
-/** The daemon restarted between this call's publish and its read. */
 function isAbsentFacts(error: unknown): boolean {
   const payload = payloadOf(error);
   return (
@@ -161,11 +135,9 @@ function isAbsentFacts(error: unknown): boolean {
   );
 }
 
-/** The host facts main publishes for one in-process list answer. */
 export function providerFactsOf(
   params: WorkerAgentProviderListParams,
   local: WorkerAgentProviderListResult,
-  now: () => Date = () => new Date(),
 ): WorkerAgentProviderFacts {
   const scope: WorkerAgentProviderFactsScope = {};
   if (params.scope.workspaceId !== undefined)
@@ -176,7 +148,7 @@ export function providerFactsOf(
   return {
     scope,
     probe: params.probe,
-    checkedAt: local.providers[0]?.checkedAt ?? now().toISOString(),
+    checkedAt: local.providers[0]?.checkedAt ?? new Date().toISOString(),
     providers: local.providers.map((provider) => ({
       providerId: provider.providerId,
       authState: provider.authState,
@@ -187,10 +159,6 @@ export function providerFactsOf(
 }
 
 export interface ProviderListDaemonRoute {
-  /**
-   * Reads main's host facts through `inProcess`, publishes them, and answers
-   * the daemon registry's list; main's own list when the daemon is out.
-   */
   list(
     params: WorkerAgentProviderListParams,
     inProcess: () => Promise<WorkerAgentProviderListResult>,
@@ -202,12 +170,9 @@ export function createProviderListDaemonRoute(options: {
     ElectronDaemonRouteSessions<ElectronDaemonClient>,
     'run'
   >;
-  readonly publisherId?: string;
-  readonly now?: () => Date;
 }): ProviderListDaemonRoute {
   const { sessions } = options;
-  const publisherId = options.publisherId ?? randomUUID();
-  /** The newest revision sent; every publish takes the next one. */
+  const publisherId = randomUUID();
   let revision = 0;
 
   const publish = async (facts: WorkerAgentProviderFacts): Promise<void> => {
@@ -218,7 +183,6 @@ export function createProviderListDaemonRoute(options: {
         client.instruction(PUBLISH, params, callOptions),
       );
     } catch (error) {
-      // A concurrent call published newer facts for this scope first.
       if (isSupersededPublish(error)) return;
       throw error;
     }
@@ -234,20 +198,17 @@ export function createProviderListDaemonRoute(options: {
   return {
     async list(params, inProcess) {
       const local = await inProcess();
-      const facts = providerFactsOf(params, local, options.now);
+      const facts = providerFactsOf(params, local);
       try {
         await publish(facts);
         try {
           return await read(params);
         } catch (error) {
           if (!isAbsentFacts(error)) throw error;
-          // The daemon lost its in-memory facts after the publish: once more.
           await publish(facts);
           return await read(params);
         }
       } catch (error) {
-        // Best effort: an outage or a daemon that keeps losing its facts
-        // must not leave the model registry without a catalog.
         if (isNotServed(error) || isOutage(error) || isAbsentFacts(error))
           return local;
         throw typed(error);
@@ -256,7 +217,6 @@ export function createProviderListDaemonRoute(options: {
   };
 }
 
-/** Whether this platform lists agent providers through core-daemon. */
 export function selectDaemonProviderList(): boolean {
   const platform = resolveReadRoutePlatform();
   return platform !== null && DAEMON_PROVIDER_LIST_PLATFORMS[platform] === true;
@@ -286,10 +246,6 @@ function getProviderListDaemonRoute(): ProviderListDaemonRoute {
   return daemonRoute;
 }
 
-/**
- * `worker.agent.provider.list` through core-daemon's provider registry on
- * selected platforms; in process elsewhere.
- */
 export function listProvidersInDaemon(
   params: WorkerAgentProviderListParams,
   inProcess: () => Promise<WorkerAgentProviderListResult>,

@@ -9,9 +9,7 @@ import { ReviewAnnotationCard, ReviewThreadCard } from './reviewPopoverCards';
 
 export interface ReviewLinePopoverProps {
   anchorRect: DOMRect;
-  /** Agent annotations anchored to the line (rendered first). */
   annotations: ReviewAnnotation[];
-  /** Comment threads anchored to the line. */
   threads: ReviewCommentThread[];
   isThreadReadOnly?: (threadId: string) => boolean;
   onReply: (threadId: string, body: string) => void;
@@ -26,13 +24,6 @@ export interface ReviewLinePopoverProps {
   onClose: () => void;
 }
 
-/**
- * The multi-item popover for a diff line carrying two or more annotations /
- * comment threads. A single gutter marker opens this instead of stacking
- * several overlapping markers; it shows every item fully (each thread with its
- * own reply/resolve composer) in one scrollable column, reusing the same cards
- * the single-item `ReviewCommentPopover` renders.
- */
 export function ReviewLinePopover({
   anchorRect,
   annotations,
@@ -64,10 +55,6 @@ export function ReviewLinePopover({
       onClose={onClose}
       dataTestId="review-line-popover"
     >
-      {/* A single scroll container that sizes to content up to 60vh, then
-          scrolls — with a sticky header. Cards are block-level with
-          `shrink-0` so a long list never squeezes them into header-only
-          slivers (they keep their full body + reply composer). */}
       <div className="max-h-[60vh] overflow-auto">
         <Surface
           variant="well"

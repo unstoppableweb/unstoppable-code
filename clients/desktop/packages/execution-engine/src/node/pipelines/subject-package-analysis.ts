@@ -3,12 +3,20 @@ import {
   CanopyOperationError,
   type CanopyHandlerContext,
 } from '@canopy/core-runtime';
-import type { PackageAnalysisSubjectAnalyzer } from '@canopy/core-runtime/node/catalog/package-analysis/handlers';
+import type { InvocableInventoryDisabledPolicy } from '@canopy/core-runtime/node/catalog/invocable-inventory-handlers';
+import type {
+  PackageAnalysisReferenceAnalyzer,
+  PackageAnalysisSubjectAnalyzer,
+} from '@canopy/core-runtime/node/catalog/package-analysis/handlers';
 import {
   packageAnalysisDirectoryEntriesDigest,
   type PackageAnalysisRegistry,
 } from '@canopy/core-runtime/node/catalog/package-analysis/registry';
-import { readDaemonPluginsCache } from '@canopy/core-runtime/node/catalog/plugin-read-storage';
+import {
+  matchPortableRef,
+  readDaemonInstalledSkills,
+  readDaemonPluginsCache,
+} from '@canopy/core-runtime/node/catalog/plugin-read-storage';
 import { getSkillSourceDirectoryName } from '@canopy/core-runtime/node/catalog/skill-source-directory';
 import { pipelinePackageDismissalScopeKey } from '@canopy/core-runtime/node/pipeline/package-dismissals/scope-key';
 import {
@@ -35,26 +43,17 @@ import {
   type CatalogPackageAnalysisAnalyzeSubjectResult,
   type CatalogPackageAnalysisSummary,
   type CatalogPluginsCache,
+  type CatalogSkillExpectedContext,
+  type PipelinePackageDismissalScope,
 } from '@canopy/protocol/canopy-core';
+import {
+  getShareablePluginRefKey,
+  normalizeShareablePluginRef,
+  type ShareablePluginRef,
+} from '@canopy/protocol/plugins';
 import { validateSharedWorkspaceTemplateDocument } from '@canopy/protocol/workspace-templates';
 import { BUILT_IN_SKILL_SOURCE_ID } from '@canopy/protocol/skills';
 
-/*
- * CAN-9911: `core.catalog.packageAnalysis.analyzeSubject`, the package
- * analysis of a Collection (`collections:package-analyze`,
- * `core.catalog.entry.import` analyze) or a shared plugin reference
- * (`plugins:shared-reference-analyze`), composed by core-daemon.
- *
- * The daemon loads its own invocable inventory, resolves each entry's source
- * folder from its own data root (skills) and plugins cache (plugin facets),
- * keeps the subject's dismissals in its own store, runs the analyzer and
- * registers the result in its own registry. Electron main sends only what it
- * alone decides today (installed-item policy, account connectors, the skill
- * resource context) as data, and never a path: an inventory skill outside
- * `allowedSkillKeys` is dropped before anything is read.
- */
-
-/** The host's own invocable inventory operations, as its module serves them. */
 export interface SubjectPackageAnalysisInventoryPort {
   load(
     params: CatalogInvocableInventoryLoadParams,
@@ -66,13 +65,33 @@ export interface SubjectPackageAnalysisInventoryPort {
   ): Promise<unknown>;
 }
 
+export interface ReferenceSkillAccess {
+  readonly contextEnforced: boolean;
+  readonly filter: (localIds: readonly string[]) => Promise<readonly boolean[]>;
+}
+
+export interface ReferencePackageAnalysisPorts {
+  readonly withSkillAccess: <T>(
+    expectedContext: CatalogSkillExpectedContext | undefined,
+    signal: AbortSignal,
+    read: (access: ReferenceSkillAccess) => Promise<T>,
+  ) => Promise<T>;
+  readonly readDisabledPolicy: (
+    extraDisabledPluginRefs: readonly {
+      readonly marketplaceId: string;
+      readonly pluginName: string;
+    }[],
+  ) => Promise<InvocableInventoryDisabledPolicy>;
+  readonly isOrganizationSkill: (localId: string) => boolean;
+  readonly bundledSkillsDir: () => string | undefined;
+}
+
 export interface SubjectPackageAnalysisOptions {
-  /** The host's own data root, read on every call. */
   readonly dataRoot: () => string;
   readonly platform: NodeJS.Platform | null;
   readonly inventory: SubjectPackageAnalysisInventoryPort;
+  readonly reference?: ReferencePackageAnalysisPorts;
   readonly warn?: (message: string) => void;
-  /** Test seam: the analyzer the host runs. */
   readonly analyze?: typeof analyzeCapabilityPackage;
 }
 
@@ -80,7 +99,6 @@ function unavailable(message: string): CanopyOperationError {
   return new CanopyOperationError({
     kind: 'unavailable',
     message,
-    // The request may already have saved dismissals: never replayed.
     retry: { kind: 'never' },
   });
 }
@@ -119,7 +137,6 @@ function stringField(record: FacetLike, key: keyof FacetLike): string {
   return typeof value === 'string' ? value : '';
 }
 
-/** Electron main's `facetRoot`, over a cached facet. */
 function facetRoot(facet: FacetLike): string | null {
   const installedRoot =
     stringField(facet, 'cachePath') || stringField(facet, 'installLocation');
@@ -142,7 +159,6 @@ function namedPath(
   return null;
 }
 
-/** Electron main's `memberPathForEntry`, over a cached facet. */
 function memberPathForEntry(
   entry: InvocableInventoryEntry,
   facet: FacetLike,
@@ -172,10 +188,6 @@ function pluginFacet(
   return isRecord(facet) ? facet : null;
 }
 
-/**
- * Each inventory entry's source folder, as Electron main's
- * `loadPipelinePackageInventorySources` resolves it.
- */
 export function resolveSubjectInventorySources(input: {
   readonly dataRoot: string;
   readonly platform: NodeJS.Platform | null;
@@ -233,7 +245,6 @@ export function resolveSubjectInventorySources(input: {
   return sources;
 }
 
-/** The analysis in reference mode: requirements only, never packaged files. */
 export function projectReferenceSummary(
   summary: CatalogPackageAnalysisSummary,
 ): CatalogPackageAnalysisSummary {
@@ -265,18 +276,81 @@ export function projectReferenceSummary(
   };
 }
 
-export function createSubjectPackageAnalyzer(
+type SubjectParams = CatalogPackageAnalysisAnalyzeSubjectParams;
+
+interface AnalysisInputs {
+  readonly inventory: InvocableInventoryCache;
+  readonly selections: SubjectParams['selections'];
+}
+
+interface AnalysisRequest extends Pick<
+  SubjectParams,
+  | 'dismissedInvocations'
+  | 'environmentRequirements'
+  | 'order'
+  | 'rawContent'
+  | 'unpackageableSelectionLabels'
+> {
+  readonly subject: Extract<
+    PipelinePackageDismissalScope,
+    { subject: unknown }
+  >['subject'];
+  readonly promptTexts: readonly string[];
+  readonly loadInputs: () => Promise<AnalysisInputs>;
+}
+
+const skillLocalId = (ref: {
+  readonly sourceId: string;
+  readonly skillName: string;
+}): string => `${ref.sourceId}/${ref.skillName}`;
+
+function blueprintPromptTexts(rawContent: string): string[] {
+  let raw: unknown;
+  try {
+    raw = JSON.parse(rawContent);
+  } catch {
+    raw = null;
+  }
+  const parsed = validateSharedWorkspaceTemplateDocument(raw);
+  if (!parsed.ok) {
+    throw new CanopyOperationError({
+      kind: 'invalid_argument',
+      message: parsed.error,
+      retry: { kind: 'never' },
+    });
+  }
+  return [
+    parsed.document.instructions,
+    ...parsed.document.starterPrompts.map((prompt) => prompt.text),
+  ];
+}
+
+function readReference(ref: unknown): {
+  readonly id: string;
+  readonly normalized: ShareablePluginRef;
+} {
+  try {
+    const normalized = normalizeShareablePluginRef(ref);
+    return { id: getShareablePluginRefKey(normalized), normalized };
+  } catch {
+    throw new CanopyOperationError({
+      kind: 'invalid_argument',
+      message: 'Portable plugin reference is invalid.',
+      retry: { kind: 'never' },
+    });
+  }
+}
+
+export interface PackageAnalyzers {
+  readonly analyzeSubject: PackageAnalysisSubjectAnalyzer;
+  readonly analyzeReference: PackageAnalysisReferenceAnalyzer | undefined;
+}
+
+export function createPackageAnalyzers(
   options: SubjectPackageAnalysisOptions,
   registry: PackageAnalysisRegistry,
-): PackageAnalysisSubjectAnalyzer {
+): PackageAnalyzers {
   const analyze = options.analyze ?? analyzeCapabilityPackage;
-  // The latest request for a subject wins its dismissal writes, as it did in
-  // Electron main: an older one still answers but never overwrites. "Latest"
-  // is the caller's own order, fixed before the caller did any work, so a
-  // request that reaches this host late cannot overwrite a newer one. Within
-  // an epoch (one caller process) the highest sequence seen holds the
-  // subject; a new epoch starts a new order. Entries stay after a request
-  // ends, so an older one arriving afterwards is still refused.
   const latestOrder = new Map<
     string,
     {
@@ -288,8 +362,12 @@ export function createSubjectPackageAnalyzer(
   const writeQueues = new Map<string, Promise<unknown>>();
 
   const loadInventory = async (
-    params: CatalogPackageAnalysisAnalyzeSubjectParams['inventory'],
+    params: Pick<
+      SubjectParams['inventory'],
+      'extraDisabledPluginRefs' | 'includeDisabled'
+    >,
     context: CanopyHandlerContext,
+    allowSkills: (localIds: readonly string[]) => Promise<ReadonlySet<string>>,
   ): Promise<InvocableInventoryCache> => {
     const extra =
       params.extraDisabledPluginRefs.length > 0
@@ -330,11 +408,21 @@ export function createSubjectPackageAnalyzer(
           )
         : refreshed;
     }
-    const allowed = new Set(params.allowedSkillKeys);
+    const allowed = await allowSkills(
+      Array.from(
+        new Set(
+          reply.entries.flatMap((entry) =>
+            entry.enableRef.kind === 'skill'
+              ? [skillLocalId(entry.enableRef)]
+              : [],
+          ),
+        ),
+      ),
+    );
     const entries = reply.entries.filter(
       (entry) =>
         entry.enableRef.kind !== 'skill' ||
-        allowed.has(`${entry.enableRef.sourceId}/${entry.enableRef.skillName}`),
+        allowed.has(skillLocalId(entry.enableRef)),
     );
     return {
       version: 6,
@@ -353,8 +441,6 @@ export function createSubjectPackageAnalyzer(
       const read = await readDaemonPluginsCache(dataRoot);
       return read.state === 'valid' ? read.cache.marketplaces : [];
     } catch {
-      // As main's cache-only read: an unreadable catalog resolves no plugin
-      // folders, so their members are reported missing, never guessed.
       return [];
     }
   };
@@ -365,7 +451,7 @@ export function createSubjectPackageAnalyzer(
     storeKey: string,
     token: symbol,
     degraded: { value: boolean },
-    records: CatalogPackageAnalysisAnalyzeSubjectParams['dismissedInvocations'],
+    records: SubjectParams['dismissedInvocations'],
   ): Promise<'replaced' | 'refused' | 'superseded'> => {
     const previous = writeQueues.get(scopeKey) ?? Promise.resolve();
     const write = previous.then(async () => {
@@ -387,30 +473,9 @@ export function createSubjectPackageAnalyzer(
     return write;
   };
 
-  return async (params, context) => {
-    // Derive prompts from the very bytes being packaged. Reject malformed
-    // documents before taking the dismissal order or writing any choices.
-    let promptTexts: string[] = [];
-    if (params.subject.kind === 'blueprint') {
-      let raw: unknown;
-      try {
-        raw = JSON.parse(params.rawContent);
-      } catch {
-        raw = null;
-      }
-      const parsed = validateSharedWorkspaceTemplateDocument(raw);
-      if (!parsed.ok) {
-        throw new CanopyOperationError({
-          kind: 'invalid_argument',
-          message: parsed.error,
-          retry: { kind: 'never' },
-        });
-      }
-      promptTexts = [
-        parsed.document.instructions,
-        ...parsed.document.starterPrompts.map((prompt) => prompt.text),
-      ];
-    }
+  const run = async (
+    params: AnalysisRequest,
+  ): Promise<CatalogPackageAnalysisSummary> => {
     const scopeKey = `${params.subject.kind}:${params.subject.id}`;
     const storeKey = pipelinePackageDismissalScopeKey({
       subject: { kind: params.subject.kind, id: params.subject.id },
@@ -430,10 +495,6 @@ export function createSubjectPackageAnalyzer(
         token,
       });
     }
-    // Electron main's `resolveDismissedInvocations`: a request's own
-    // dismissals are saved first; the saved set (which a newer request may
-    // have replaced) is what the analysis applies, unless the store cannot
-    // take or answer them, when the request's own apply to it alone.
     let dismissedInvocations: Array<{
       provider: 'claude' | 'codex';
       token: string;
@@ -466,7 +527,7 @@ export function createSubjectPackageAnalyzer(
       }
     }
 
-    const inventory = await loadInventory(params.inventory, context);
+    const { inventory, selections } = await params.loadInputs();
     const sources = resolveSubjectInventorySources({
       dataRoot,
       platform: options.platform,
@@ -475,7 +536,7 @@ export function createSubjectPackageAnalyzer(
     });
     const entryIdsByKey: Record<string, string[]> = {};
     const requestedKeys: string[] = [];
-    for (const skill of params.selections.skillRefs) {
+    for (const skill of selections.skillRefs) {
       const key = `skill:${skill.sourceId}:${skill.skillName}`;
       requestedKeys.push(key);
       entryIdsByKey[key] = inventory.entries
@@ -487,7 +548,7 @@ export function createSubjectPackageAnalyzer(
         )
         .map((entry) => entry.id);
     }
-    for (const plugin of params.selections.pluginRefs) {
+    for (const plugin of selections.pluginRefs) {
       const key = `plugin:${plugin.marketplaceId}:${plugin.pluginName}`;
       requestedKeys.push(key);
       entryIdsByKey[key] = inventory.entries
@@ -510,7 +571,7 @@ export function createSubjectPackageAnalyzer(
         inventory,
         entryIdsByKey,
       ),
-      promptSources: promptTexts
+      promptSources: params.promptTexts
         .filter((text) => text.trim().length > 0)
         .map((text) => ({
           target: 'subject' as const,
@@ -545,7 +606,6 @@ export function createSubjectPackageAnalyzer(
           }
         : {}),
     };
-    // The same bounds a registration sent over the wire must meet.
     const registration = CatalogPackageAnalysisRegisterParamsSchema.safeParse({
       summary: analysis.summary,
       optionalBindings: analysis.optionalBindings,
@@ -577,9 +637,127 @@ export function createSubjectPackageAnalyzer(
       });
     }
     registry.register(registration.data);
-    return params.mode === 'reference'
-      ? projectReferenceSummary(summary)
-      : summary;
+    return summary;
+  };
+
+  const matchReference = async (
+    ref: ShareablePluginRef,
+    allowSkills: (localIds: readonly string[]) => Promise<ReadonlySet<string>>,
+    policy: InvocableInventoryDisabledPolicy,
+    bundledSkillsDir: string | undefined,
+  ): Promise<SubjectParams['selections']> => {
+    const dataRoot = options.dataRoot();
+    if (ref.type !== 'skill') {
+      const match = await matchPortableRef(ref, {
+        skills: [],
+        marketplaces: await readMarketplaces(dataRoot),
+      });
+      if (match.matchState !== 'matched' || match.selection.kind !== 'plugin')
+        return { skillRefs: [], pluginRefs: [] };
+      const { marketplaceId, pluginName } = match.selection;
+      return {
+        skillRefs: [],
+        pluginRefs: policy.isDisabled(match.selection)
+          ? []
+          : [{ marketplaceId, pluginName }],
+      };
+    }
+    const skills = await readDaemonInstalledSkills(dataRoot, {
+      platform: options.platform === 'win32' ? 'win32' : null,
+      ...(bundledSkillsDir !== undefined ? { bundledSkillsDir } : {}),
+    }).catch(() => {
+      throw unavailable('Installed skills cannot be read right now.');
+    });
+    for (const skill of skills) {
+      const match = await matchPortableRef(ref, {
+        skills: [skill],
+        marketplaces: [],
+      });
+      if (match.matchState !== 'matched' || match.selection.kind !== 'skill')
+        continue;
+      const { sourceId, skillName } = match.selection;
+      const localId = skillLocalId(match.selection);
+      if (!(await allowSkills([localId])).has(localId)) continue;
+      return {
+        skillRefs: policy.isDisabled(match.selection)
+          ? []
+          : [{ sourceId, skillName }],
+        pluginRefs: [],
+      };
+    }
+    return { skillRefs: [], pluginRefs: [] };
+  };
+
+  const { reference } = options;
+  return {
+    analyzeSubject: async (params, context) =>
+      await run({
+        ...params,
+        promptTexts:
+          params.subject.kind === 'blueprint'
+            ? blueprintPromptTexts(params.rawContent)
+            : [],
+        loadInputs: async () => ({
+          inventory: await loadInventory(params.inventory, context, () =>
+            Promise.resolve(new Set(params.inventory.allowedSkillKeys)),
+          ),
+          selections: params.selections,
+        }),
+      }),
+    analyzeReference:
+      reference &&
+      (async (params, context): Promise<CatalogPackageAnalysisSummary> => {
+        const { id, normalized } = readReference(params.ref);
+        return projectReferenceSummary(
+          await run({
+            subject: { kind: 'plugin-reference', id },
+            order: params.order,
+            rawContent: JSON.stringify(params.ref),
+            environmentRequirements: [],
+            unpackageableSelectionLabels: [],
+            promptTexts: [],
+            loadInputs: () =>
+              reference.withSkillAccess(
+                params.expectedContext,
+                context.signal,
+                async (access) => {
+                  const allowSkills = async (
+                    localIds: readonly string[],
+                  ): Promise<ReadonlySet<string>> => {
+                    const checked = localIds.filter(
+                      (localId) => !reference.isOrganizationSkill(localId),
+                    );
+                    const allowed = await access.filter(checked);
+                    return new Set(
+                      checked.filter((_localId, index) => allowed[index]),
+                    );
+                  };
+                  const selections = await matchReference(
+                    normalized,
+                    allowSkills,
+                    await reference.readDisabledPolicy(
+                      params.extraDisabledPluginRefs,
+                    ),
+                    reference.bundledSkillsDir(),
+                  );
+                  return {
+                    selections,
+                    inventory: await loadInventory(
+                      {
+                        includeDisabled: !access.contextEnforced,
+                        extraDisabledPluginRefs: access.contextEnforced
+                          ? params.extraDisabledPluginRefs
+                          : [],
+                      },
+                      context,
+                      allowSkills,
+                    ),
+                  };
+                },
+              ),
+          }),
+        );
+      }),
   };
 }
 

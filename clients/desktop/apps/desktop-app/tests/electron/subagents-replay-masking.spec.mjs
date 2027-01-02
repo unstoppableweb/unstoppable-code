@@ -1,12 +1,3 @@
-// CAN-9507: no chat, workflow, phase or agent title reaches a session
-// recording from the Subagents panels. The built app opens a chat's seeded
-// Claude Code workflow run in Subagents (Tree and List view) and its agent's
-// chat tab. Every text node and attribute outside a replay block
-// (`ph-no-capture`) goes through the recorder's own masking, and what it would
-// record must not carry a seeded title or a phase title's hash. The scan is
-// generic, so a new surface that shows these titles unmasked fails here too.
-// Run after the coordinated E2E build:
-// pnpm run test:electron:built subagents-replay-masking.spec.mjs --reporter=line
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -22,6 +13,7 @@ import {
   seedDemoWorkspaces,
 } from './demoWorkspaces.mjs';
 import { closeCanopy, launchCanopy } from './launchCanopy.mjs';
+import { seededWorktreeIdentity } from './seededWorktreeIdentity.mjs';
 import { seedWorktreeChat } from './seeders/index.mjs';
 
 const PROJECT_ID = 'demo-ts-pnpm-vite';
@@ -36,8 +28,6 @@ const TITLES = {
   outerAgent: 'Zq agent Wren',
   nestedAgent: 'Zq agent Plover',
 };
-// Matched case-insensitively, also as the URL-encoded, slug and form-encoded
-// spellings that ids and attributes tend to carry.
 const SECRETS = Object.values(TITLES).flatMap((title) =>
   [
     title,
@@ -46,12 +36,10 @@ const SECRETS = Object.values(TITLES).flatMap((title) =>
     title.replaceAll(' ', '+'),
   ].map((spelling) => spelling.toLowerCase()),
 );
-// A phase id ends in a hash of the title, which a guessed title reproduces.
 SECRETS.push(
   `:${workflowPhaseNodeId(RUN_ID, TITLES.phase).split(':').pop()}`.toLowerCase(),
 );
 
-/** A finished Claude Code Task call and its result. */
 function taskBlocks(toolUseId, description) {
   return [
     {
@@ -80,7 +68,6 @@ function seed() {
   try {
     demoSeed = seedDemoWorkspaces({ userDataDir, apps: ['ts-pnpm-vite'] });
     const now = Date.now();
-    // CLAUDE_CONFIG_DIR is the suite's provider-state/claude.
     const session = path.join(
       userDataDir,
       'provider-state/claude/projects/demo/session-mask',
@@ -94,8 +81,6 @@ function seed() {
         type: 'user',
         uuid: 'u1',
         timestamp: new Date(now - 60_000).toISOString(),
-        // Its image's network-path source is one the chat's image rule
-        // refuses, as it refuses a paired computer's plain-HTTP one.
         message: {
           role: 'user',
           content: 'Check the build.\n\n![Build chart](//zq.invalid/chart.png)',
@@ -124,7 +109,6 @@ function seed() {
             startedAt: now - 110_000,
             durationMs: 40_000,
           },
-          // A failed agent shows under Needs attention with its lineage.
           {
             type: 'workflow_agent',
             index: 1,
@@ -178,8 +162,6 @@ function seed() {
                   isError: false,
                   output: `Workflow launched in background.\nTask ID: tmask1\nRun ID: ${RUN_ID}\nTranscript dir: ${transcriptDir}`,
                 },
-                // A Task that started another, so the inspector's Started
-                // field lists a child title.
                 ...taskBlocks('toolu_outer', TITLES.outerAgent),
               ],
             },
@@ -206,11 +188,6 @@ function seed() {
 const carriesSecret = (value) =>
   SECRETS.some((secret) => value.toLowerCase().includes(secret));
 
-/**
- * Every text node and attribute that names a title in the DOM, outside a
- * replay block, whose recorded value (through the recorder's own masking)
- * still names it.
- */
 async function unmaskedTitles(window) {
   const candidates = await window.evaluate((secrets) => {
     const found = [];
@@ -241,8 +218,6 @@ async function unmaskedTitles(window) {
   }, SECRETS);
   return candidates
     .filter(({ name, value, masked }) => {
-      // The recorder's own callbacks; the stand-in element answers its
-      // masked-ancestor lookup with what the page found.
       const element = { closest: () => (masked ? {} : null) };
       return carriesSecret(
         name === undefined
@@ -275,16 +250,15 @@ test('Subagents keeps chat, workflow, phase and agent titles out of session repl
     await app.openMainPage();
     await app.selectWorktree(WORKTREE_ID);
     await expect(window.getByTestId('panel-grid-root')).toBeVisible();
-    // The seeded chat takes the active tab when it finishes restoring, so
-    // let it render before adding Subagents beside it.
     await expect(window.getByText('Run the checks').first()).toBeVisible({
       timeout: 30_000,
     });
 
-    await window.locator('[data-testid^="panel-add-tab-"]').first().click();
+    await window
+      .locator('[data-testid^="panel-add-tab-"]')
+      .first()
+      .click({ button: 'right' });
     await window.getByRole('menuitem', { name: /^Subagents$/ }).click();
-    // On a loaded host a late restore can still take the tab back, so bring
-    // Subagents forward until its Tree view shows.
     const panel = window
       .getByTestId('subagents-panel')
       .filter({ visible: true });
@@ -304,12 +278,10 @@ test('Subagents keeps chat, workflow, phase and agent titles out of session repl
         timeout: 2_000,
       });
     }).toPass({ timeout: 30_000 });
-    // The run's agents and phases come from the run state on disk.
     await expect(panel).toContainText(TITLES.run, { timeout: 30_000 });
     await expect(panel).toContainText('1 phase', { timeout: 30_000 });
     await expectMasked(window, 'Tree view');
 
-    // Focusing the run mounts the focus bar, which names its parent chat.
     await panel
       .getByTestId('subagents-tree')
       .locator('.react-flow__node')
@@ -319,7 +291,6 @@ test('Subagents keeps chat, workflow, phase and agent titles out of session repl
     const focusBar = panel.getByTestId('subagents-focus-bar');
     await expect(focusBar).toBeVisible();
     await expectMasked(window, 'Tree view, run focused');
-    // The Up button's tooltip names the parent too.
     await focusBar.getByRole('button', { name: /^Up to Zq / }).hover();
     await expect(
       window.getByText(/^Up to Zq /).filter({ visible: true }),
@@ -328,12 +299,9 @@ test('Subagents keeps chat, workflow, phase and agent titles out of session repl
     await focusBar.getByRole('button', { name: 'Show all' }).click();
     await expect(focusBar).toBeHidden();
 
-    // Needs attention draws the failed agent's lineage as an edge label,
-    // outside the node wrappers.
     await panel.getByTestId('subagents-filter-attention').click();
     await expect(panel.getByText(/^via Zq /).first()).toBeVisible();
     await expectMasked(window, 'Tree view, Needs attention edge label');
-    // The root picker lists chat titles.
     await panel.getByTestId('subagents-root-picker').click();
     await expect(window.getByTestId('subagents-root-menu')).toBeVisible();
     await expectMasked(window, 'the root picker menu');
@@ -354,7 +322,6 @@ test('Subagents keeps chat, workflow, phase and agent titles out of session repl
     await expect(agentRow).toBeVisible();
     await expectMasked(window, 'List view');
 
-    // The inspector's Started field lists the selected task's children.
     await panel
       .locator('[data-testid^="subagents-list-row-"]')
       .filter({ hasText: TITLES.outerAgent })
@@ -366,8 +333,6 @@ test('Subagents keeps chat, workflow, phase and agent titles out of session repl
     ).toBeVisible();
     await expectMasked(window, 'the inspector Started field');
 
-    // The agent's prompt shows in its task bubble, which must never mount
-    // an image the chat's image rule refuses (CAN-9485).
     await window.evaluate(() => {
       const mountsImage = (node) =>
         node instanceof Element &&
@@ -385,8 +350,6 @@ test('Subagents keeps chat, workflow, phase and agent titles out of session repl
       .getByTestId('subagent-chat-panel')
       .filter({ visible: true });
     await expect(chatPanel).toBeVisible();
-    // The task header loads with the transcript; the recipient options mount
-    // only while the picker is open.
     await expect(chatPanel).toContainText(/Task from Zq /, { timeout: 30_000 });
     await expect(
       chatPanel.getByTestId('markdown-image-unavailable'),
@@ -400,7 +363,6 @@ test('Subagents keeps chat, workflow, phase and agent titles out of session repl
         .first(),
     ).toBeVisible();
     await expectMasked(window, "the agent's chat tab, panel and recipients");
-    // Another recipient is named in Send's tooltip, which opens in a portal.
     await window
       .locator('[data-testid^="subagent-composer-to-option-"]')
       .filter({ hasText: TITLES.chat })
@@ -414,7 +376,6 @@ test('Subagents keeps chat, workflow, phase and agent titles out of session repl
     await expectMasked(window, "Send's tooltip");
     await chatPanel.getByTestId('subagent-composer-input').fill('');
 
-    // Needs attention lists the failed agent with its lineage ("via …").
     await window.keyboard.press('Escape');
     await subagentsTab.click();
     await expect(panel).toBeVisible();
@@ -426,4 +387,224 @@ test('Subagents keeps chat, workflow, phase and agent titles out of session repl
     cleanupDemoWorkspaces(demoSeed);
     rmSync(userDataDir, { recursive: true, force: true });
   }
+});
+
+const LEFT_OUT = '.ph-no-capture';
+const OTHER_CHAT_CARD = 'panel-chat-card-chat-b';
+
+function seedNotes() {
+  const userDataDir = mkdtempSync(path.join(os.tmpdir(), 'canopy-cards-'));
+  let demoSeed;
+  try {
+    demoSeed = seedDemoWorkspaces({ userDataDir, apps: ['ts-pnpm-vite'] });
+    const filePath = path.join(
+      demoSeed.workspaces[0].worktreePath,
+      'card-notes.md',
+    );
+    writeFileSync(filePath, '# Notes\n\nFirst\n\nSecond\n');
+    const chat = (id, title) => ({
+      id,
+      title,
+      blocks: [{ type: 'text', text: title }],
+    });
+    seedWorktreeChat({
+      userDataDir,
+      workspaceId: PROJECT_ID,
+      worktreeId: WORKTREE_ID,
+      providerType: 'claude',
+      tabs: [
+        chat('card-chat-a', 'Card chat A'),
+        chat('card-chat-b', 'Card chat B'),
+        {
+          id: 'card-notes',
+          title: 'card-notes.md',
+          kind: 'file',
+          filePath,
+          fileViewMode: 'preview',
+        },
+      ],
+      activeTabId: 'card-notes',
+      lastActiveEditableChatId: 'card-chat-a',
+    });
+    const worktreeData = path.join(
+      userDataDir,
+      'workspaces',
+      PROJECT_ID,
+      'worktree-data',
+      WORKTREE_ID,
+    );
+    mkdirSync(worktreeData, { recursive: true });
+    writeFileSync(
+      path.join(worktreeData, 'panel-layout-mode.json'),
+      JSON.stringify({ version: 1, mode: 'advanced' }),
+    );
+    return { userDataDir, demoSeed, filePath };
+  } catch (error) {
+    cleanupDemoWorkspaces(demoSeed);
+    rmSync(userDataDir, { recursive: true, force: true });
+    throw error;
+  }
+}
+
+async function addNotesComment(window, request) {
+  await window.evaluate(async ({ projectId, worktreeId, filePath }) => {
+    const { fileAnnotations } = window.api;
+    const document = await fileAnnotations.get({
+      projectId,
+      worktreeId,
+      filePath,
+    });
+    const createdAt = '2026-12-26T09:00:00.000Z';
+    await fileAnnotations.save({
+      projectId,
+      worktreeId,
+      document: {
+        ...document,
+        commentThreads: [
+          {
+            id: 'card-thread',
+            status: 'open',
+            createdAt,
+            anchor: {
+              source: 'code',
+              side: 'new',
+              quote: '',
+              lineStart: 3,
+              lineEnd: 3,
+            },
+            anchorState: 'matched',
+            comments: [
+              {
+                id: 'card-comment',
+                author: 'user',
+                body: 'Is this the first one?',
+                createdAt,
+                staged: true,
+              },
+            ],
+          },
+        ],
+      },
+      baseCommentThreadIds: [],
+      expectedRevision: document.revision,
+    });
+  }, request);
+}
+
+async function recordNewLayers(window) {
+  await window.evaluate((leftOut) => {
+    window.__newLayers = {};
+    new MutationObserver((records) => {
+      for (const node of records.flatMap((each) => [...each.addedNodes])) {
+        if (node instanceof Element && node.getAttribute('role') === 'tooltip')
+          window.__newLayers[node.id] = node.matches(leftOut);
+      }
+    }).observe(document.body, { childList: true });
+  }, LEFT_OUT);
+}
+
+async function hoverLayer(window, trigger, layer) {
+  await window.mouse.move(0, 0);
+  await trigger.hover();
+  await expect(layer).toBeVisible();
+  const area = await trigger.evaluate(
+    (element, leftOut) => element.closest(leftOut) !== null,
+    LEFT_OUT,
+  );
+  const card = await layer.evaluate(
+    (element, leftOut) => ({
+      whenDrawn: window.__newLayers[element.id],
+      whenShown: element.matches(leftOut),
+    }),
+    LEFT_OUT,
+  );
+  return { area, ...card };
+}
+
+const allOf = (leftOut) => ({
+  area: leftOut,
+  whenDrawn: leftOut,
+  whenShown: leftOut,
+});
+
+test.describe('hover cards and tooltips of a left-out area', () => {
+  let seeded;
+  let electronApp;
+  let window;
+  let drawer;
+
+  const tooltip = (text) =>
+    window.getByRole('tooltip').filter({ hasText: text });
+
+  test.beforeAll(async () => {
+    test.setTimeout(180_000);
+    seeded = seedNotes();
+    const { userDataDir, filePath } = seeded;
+    ({ electronApp } = await launchCanopy({ userDataDir }));
+    window = await electronApp.firstWindow();
+    const app = new CanopyAppDriver(window);
+    await app.waitForShell({ timeout: 30_000 });
+    await app.openMainPage();
+    await app.selectWorktree(WORKTREE_ID);
+    await window.getByTestId('panel-tab-panel-file-card-notes').click();
+    await expect(
+      window.getByTestId('file-viewer').filter({ visible: true }),
+    ).toContainText('Second', { timeout: 30_000 });
+    const { id } = seededWorktreeIdentity(userDataDir, PROJECT_ID, WORKTREE_ID);
+    await addNotesComment(window, {
+      projectId: PROJECT_ID,
+      worktreeId: id,
+      filePath,
+    });
+    drawer = window
+      .getByTestId('file-comments-drawer')
+      .filter({ visible: true });
+    await expect(drawer).toContainText('Is this the first one?');
+    await recordNewLayers(window);
+  });
+
+  test.afterAll(async () => {
+    if (!seeded) return;
+    if (electronApp) await closeCanopy(electronApp, seeded.userDataDir);
+    cleanupDemoWorkspaces(seeded.demoSeed);
+    rmSync(seeded.userDataDir, { recursive: true, force: true });
+  });
+
+  test('a hover card that opens from a left-out area is left out too', async () => {
+    const reference = drawer.getByRole('button', { name: /^Reveal Line 3/ });
+    expect(
+      await hoverLayer(window, reference, tooltip('Reveal Line 3')),
+    ).toEqual(allOf(true));
+  });
+
+  test('a tooltip that opens from a left-out area is left out too', async () => {
+    const edit = drawer.getByTestId('review-comment-edit-draft');
+    expect(
+      await hoverLayer(window, edit, tooltip('Edit unsubmitted comment')),
+    ).toEqual(allOf(true));
+  });
+
+  test('control: a card and a tooltip that open elsewhere stay in', async () => {
+    const card = await hoverLayer(
+      window,
+      window.getByTestId(`panel-tab-${OTHER_CHAT_CARD}`),
+      window.getByTestId(`panel-tab-hover-card-${OTHER_CHAT_CARD}`),
+    );
+    expect(card).toEqual(allOf(false));
+    const addTab = window.locator('[data-testid^="panel-add-tab-"]').first();
+    const name = await addTab.getAttribute('aria-label');
+    expect(name).toBeTruthy();
+    expect(await hoverLayer(window, addTab, tooltip(name))).toEqual(
+      allOf(false),
+    );
+  });
+
+  test('the tooltip of the mark beside a rendered document is left out too', async () => {
+    const mark = window
+      .getByTestId('file-annotation-markers')
+      .getByRole('button', { name: 'File comment thread', exact: true });
+    expect(
+      await hoverLayer(window, mark, tooltip('File comment thread')),
+    ).toEqual(allOf(true));
+  });
 });

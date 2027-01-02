@@ -39,11 +39,6 @@ import {
   OperationLedgerRefusedError,
 } from './ledger/errors';
 
-/**
- * How a domain's interrupted operation stands once the domain has looked
- * for it after a restart: resumed or reattached (`running` or `queued`),
- * finished, or `lost`.
- */
 export type OperationRecovery =
   | { status: 'running' | 'queued' }
   | { status: 'completed'; outcome?: CanopyJsonValue }
@@ -53,58 +48,27 @@ export type OperationRecovery =
 
 export interface OperationCancelRequest {
   reason: string;
-  /** The principal that asked. */
   requestedBy: string;
 }
 
-/**
- * A domain that runs operations of some kinds (pipelines, scripts, hooks).
- * The ledger records the work; the domain keeps its own rules for
- * cancelling, recovering and validating it. Everything a domain records
- * (outcomes, errors, refusal messages) is served to every reader as is, so
- * it must be portable, user-facing data: no host paths, secrets or raw
- * provider errors.
- */
 export interface OperationDomain {
   readonly domain: string;
   readonly kinds: readonly string[];
-  /** How a restart reconciles this domain's unfinished work. */
   readonly restartClass: OperationRestartClass;
-  /**
-   * When true, unfinished rows of this domain are bound to this process's
-   * lifetime rather than the remote ledger owner's `ownerRun`: reconcile them
-   * once on ledger open even on a daemon-only restart, and do not re-reconcile
-   * them when `runAsOwner` later updates the owner run.
-   */
   readonly reconcileOnProcessStart?: boolean;
-  /**
-   * Optional predicate restricting which unfinished rows belong to this
-   * process during process-start reconciliation (e.g. matching `operation.owner.id`
-   * so daemon-only restarts never touch Electron-owned fallback/sentinel rows).
-   */
   readonly reconcileProcessStartFilter?: (
     operation: OperationRecord,
   ) => boolean;
-  /**
-   * Apply the domain's cancellation rules. `cancelled` when the work has
-   * stopped; `requested` when it will stop and the domain then finishes the
-   * operation. Throw {@link OperationCancelRefusedError} to refuse. Must be
-   * safe to call again for work already being cancelled, since a parent's
-   * cancellation also reaches its children.
-   */
   cancel(
     operation: OperationRecord,
     request: OperationCancelRequest,
   ): Promise<'cancelled' | 'requested'>;
-  /**
-   * Required for `resumable` and `reattachable` domains: resume the work
-   * from the domain's own state, or find its effect still running. Never
-   * starts possibly started effects again.
-   */
-  recover?(operation: OperationRecord): Promise<OperationRecovery>;
+  recover?(
+    operation: OperationRecord,
+    shutdown?: AbortSignal,
+  ): Promise<OperationRecovery>;
 }
 
-/** The domain's cancellation rules refuse this request. */
 export class OperationCancelRefusedError extends Error {
   constructor(message: string) {
     super(message);
@@ -117,16 +81,38 @@ export type OperationCancelOutcome =
   | 'requested'
   | 'already-terminal';
 
+export type OperationOwnerCancelAnswer =
+  | { readonly outcome: 'cancelled' | 'requested' }
+  | { readonly outcome: 'refused'; readonly message?: string }
+  | { readonly outcome: 'unknown' };
+
+export class OperationRecoveryUnavailableError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'OperationRecoveryUnavailableError';
+  }
+}
+
+export interface OperationOwnerCancelPort {
+  ready(): boolean;
+  deliver(
+    operation: OperationRecord,
+    request: OperationCancelRequest,
+  ): Promise<OperationOwnerCancelAnswer>;
+}
+
+export class OperationOwnerCancelUnavailableError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'OperationOwnerCancelUnavailableError';
+  }
+}
+
 export interface OperationServiceOptions {
-  /** Opens the ledger on first use, so hosts that never use it pay nothing. */
   openLedger: () => OperationLedger | Promise<OperationLedger>;
-  /**
-   * Failures the service cannot return to a caller: domain recovery, child
-   * cancellation, listeners, and `finishOrRecord` writes that failed twice or
-   * `transitionOrRecord` writes that failed once.
-   */
   onError?: (error: unknown, context: string) => void;
   clock?: () => number;
+  ownerCancel?: OperationOwnerCancelPort;
 }
 
 export type OperationEventListener = (event: OperationLedgerEvent) => void;
@@ -155,17 +141,6 @@ const RECOVERED: Record<
   reattachable: 'reattached',
 };
 
-/**
- * The core-owned operation service over the ledger (CAN-4130). Domains admit
- * work through it before they acknowledge a request and report its
- * lifecycle; clients read, observe and cancel it through `core.operation.*`.
- *
- * Accepted work belongs to the ledger, not to the request that started it:
- * no caller's disconnect, abort signal or delivery deadline reaches the
- * record. Only an explicit cancellation, through the owning domain's rules,
- * stops it.
- */
-/** One run of an admission batch, finished at once when it carries a terminal. */
 export interface OperationAdmissionRun {
   readonly request: OperationAcceptRequest;
   readonly finishAs?: {
@@ -175,28 +150,17 @@ export interface OperationAdmissionRun {
   };
 }
 
-/** A source's runs and the state that fired them, admitted together. */
 export interface OperationAdmissionBatch {
   readonly head?: { source: string; subject: string; value: string };
   readonly runs: readonly OperationAdmissionRun[];
 }
 
-/** How one run of an admission batch was recorded. */
 export type OperationAdmissionOutcome =
   | { status: 'accepted'; operation: OperationRecord }
-  /** Accepted and finished at once with its terminal. */
   | { status: 'stopped'; operation: OperationRecord }
-  /** Accepted before; this is its recorded run. */
   | { status: 'duplicate'; operation: OperationRecord }
-  /** Its key was used before with other parameters. */
   | { status: 'keyReused' };
 
-/**
- * What domains call on the operation service, wherever its ledger lives: the
- * in-process service implements it, and so does a client of a service another
- * process owns. `ready` only says the ledger opened and reconciled; the handle
- * stays with the process that owns it.
- */
 export type OperationServicePort = Omit<
   OperationService,
   | 'ready'
@@ -206,18 +170,21 @@ export type OperationServicePort = Omit<
   | 'cancelIntent'
   | 'withdrawCancelIntent'
   | 'recordRecovery'
+  | 'recoverAgain'
+  | 'recoverUnowned'
   | 'listUnfinished'
   | 'finishFailed'
   | 'errorReferenceOf'
+  | 'releaseDomain'
 > & {
   ready(): Promise<unknown>;
-} & Partial<Pick<OperationService, 'finishFailed' | 'errorReferenceOf'>>;
+} & Partial<
+    Pick<
+      OperationService,
+      'finishFailed' | 'errorReferenceOf' | 'releaseDomain'
+    >
+  >;
 
-/**
- * A domain whose work runs in the ledger owner's process, not the one that
- * holds the ledger (CAN-6986 L3): the owner cancels and recovers its work
- * there and records the result through the ledger's writes.
- */
 export interface OperationOwnerDomain {
   readonly domain: string;
   readonly kinds: readonly string[];
@@ -226,19 +193,18 @@ export interface OperationOwnerDomain {
 
 export class OperationService {
   private readonly domains = new Map<string, OperationDomain>();
-  /** The ledger owner's domains, by kind; never in {@link domains}. */
   private readonly ownerDomains = new Map<string, OperationOwnerDomain>();
   private readonly processReconciled = new Set<string>();
   private readonly listeners = new Set<OperationEventListener>();
-  private readonly recoveries = new Set<Promise<void>>();
+  private readonly recoveries = new Map<Promise<void>, string>();
   private readonly cancelDeliveries = new Map<string, Promise<unknown>>();
-  /** In-process worker leases, per opened ledger and target. */
   private readonly placements = new WeakMap<
     OperationLedger,
     Map<string, DelegationLeaseRecord>
   >();
   private opening: Promise<OperationLedger> | null = null;
   private ledger: OperationLedger | null = null;
+  private readonly shutdown = new AbortController();
   private closed = false;
   private readonly clock: () => number;
 
@@ -246,10 +212,6 @@ export class OperationService {
     this.clock = options.clock ?? Date.now;
   }
 
-  /**
-   * Register a domain. Its unfinished work that no domain claimed at open
-   * is reconciled now by the domain's restart class.
-   */
   registerDomain(domain: OperationDomain): void {
     if (domain.restartClass !== 'lost' && !domain.recover)
       throw new Error(
@@ -262,26 +224,52 @@ export class OperationService {
           `Operation kind ${kind} is claimed by both ${existing.domain} and ${domain.domain}.`,
         );
     }
+    const { ledger } = this;
+    const { restartClass } = domain;
+    const settled = ledger ? this.settleUnclaimed(ledger, domain) : [];
     for (const kind of domain.kinds) this.domains.set(kind, domain);
-    const ledger = this.ledger;
-    if (!ledger) return;
-    for (const operation of ledger.listUnfinished(domain.kinds))
-      if (
-        operation.restart?.disposition === 'unclaimed' &&
-        operation.status === 'paused'
-      )
-        this.reconcileClaimed(
-          ledger,
-          this.inheritCancellation(ledger, operation),
-          domain,
-        );
+    for (const { events, awaiting } of settled) {
+      for (const event of events) this.publish(event);
+      if (ledger && awaiting && restartClass !== 'lost')
+        this.startRecovery(ledger, awaiting, domain, restartClass);
+    }
   }
 
-  /** The ledger, opened and reconciled. */
+  releaseDomain(domain: OperationDomain): void {
+    for (const kind of domain.kinds)
+      if (this.domains.get(kind) === domain) this.domains.delete(kind);
+  }
+
+  private settleUnclaimed(
+    ledger: OperationLedger,
+    domain: OperationDomain,
+  ): { events: OperationLedgerEvent[]; awaiting: OperationRecord | null }[] {
+    const unclaimed = ledger
+      .listUnfinished(domain.kinds)
+      .filter(
+        ({ status, restart }) =>
+          status === 'paused' && restart?.disposition === 'unclaimed',
+      );
+    if (unclaimed.length === 0) return [];
+    return ledger.atomically(() =>
+      unclaimed.map((operation) => {
+        const events: OperationLedgerEvent[] = [];
+        const hold = (event: OperationLedgerEvent | null): void => {
+          if (event) events.push(event);
+        };
+        const awaiting = this.settleClaim(
+          ledger,
+          this.inheritCancellation(ledger, operation, hold),
+          domain.restartClass,
+          hold,
+        );
+        return { events, awaiting };
+      }),
+    );
+  }
+
   ready(): Promise<OperationLedger> {
     if (this.closed) return Promise.reject(closedError());
-    // A failed open is not cached: the next call tries again, and a ledger
-    // that opened but could not be reconciled is closed so its lock frees.
     this.opening ??= (async (): Promise<OperationLedger> => {
       const ledger = await this.options.openLedger();
       try {
@@ -295,9 +283,6 @@ export class OperationService {
           }
           this.reconcileInterrupted(ledger, operation);
         }
-        // CAN-9910: daemon-executed domains that opt into process-start
-        // reconciliation lost their in-memory timers/workers on a daemon-only
-        // restart even when rows share the surviving owner process's `ownerRun`.
         const processLocalKinds: string[] = [];
         for (const [kind, domain] of this.domains) {
           if (domain.reconcileOnProcessStart) processLocalKinds.push(kind);
@@ -329,14 +314,6 @@ export class OperationService {
     return this.opening;
   }
 
-  /**
-   * Run the open ledger as the owner process `ownerRun` (CAN-6986 L3). A new
-   * owner process starts a new run: work earlier runs left unfinished is
-   * reconciled as at an open, and the in-process worker is placed again.
-   * The same process resumes its run, after a reconnect or this process's
-   * restart, and its work is left as it is. Every call reconciles what
-   * earlier runs left, so a retry after a failed reconciliation finishes it.
-   */
   async runAsOwner(ownerRun: string): Promise<string> {
     const ledger = await this.ready();
     const claimId = ledger.runAsOwner(ownerRun);
@@ -347,15 +324,6 @@ export class OperationService {
     return claimId;
   }
 
-  /**
-   * Claim the ledger owner's domains (CAN-6986 L3) for its process's run,
-   * {@link runAsOwner}. A new owner process replaces the earlier one's
-   * domains; the same process may claim its domains again. `lost`
-   * work is settled here; the rest is left paused and awaiting, for the
-   * owner to find through {@link list} and recover in its own process with
-   * {@link recordRecovery}. A kind claimed twice is refused before anything
-   * changes.
-   */
   async registerOwnerDomains(
     domains: readonly OperationOwnerDomain[],
     options: { readonly ownerRun: string },
@@ -411,17 +379,13 @@ export class OperationService {
     };
   }
 
-  /**
-   * Record the cancellation intent of the ledger owner's request before its
-   * domain is told (CAN-6986 L3), as {@link cancel} does before it asks a
-   * domain in this process. Finished work changes nothing.
-   */
   async cancelIntent(
     operationId: string,
     request: OperationCancelRequest & { expectedRevision?: number },
   ): Promise<{
     operation: OperationRecord;
     outcome: 'recorded' | 'already-terminal';
+    created: boolean;
   }> {
     const ledger = await this.ready();
     const current = ledger.get(operationId);
@@ -441,7 +405,11 @@ export class OperationService {
         { operationId, currentRevision: current.revision },
       );
     if (isTerminalOperationStatus(current.status))
-      return { operation: current, outcome: 'already-terminal' };
+      return {
+        operation: current,
+        outcome: 'already-terminal',
+        created: false,
+      };
     const requested = ledger.requestCancel(
       operationId,
       {
@@ -452,28 +420,20 @@ export class OperationService {
       { expectedRevision: request.expectedRevision },
     );
     this.publish(requested.event);
+    const terminal = isTerminalOperationStatus(requested.operation.status);
     return {
       operation: requested.operation,
-      outcome: isTerminalOperationStatus(requested.operation.status)
-        ? 'already-terminal'
-        : 'recorded',
+      outcome: terminal ? 'already-terminal' : 'recorded',
+      created: !terminal && requested.event !== null,
     };
   }
 
-  /** Withdraw the intent a refused owner cancellation recorded. */
   async withdrawCancelIntent(operationId: string): Promise<OperationChange> {
     const change = (await this.ready()).withdrawCancel(operationId);
     this.publish(change.event);
     return change;
   }
 
-  /**
-   * Record what the ledger owner's domain found for work
-   * {@link registerOwnerDomains} left awaiting, as {@link recover} records
-   * a domain's answer in this process: whenever the work is unfinished. An
-   * answer from another run than the ledger's, or for work that is missing
-   * or finished, changes nothing and resolves null.
-   */
   async recordRecovery(
     operationId: string,
     restartClass: Exclude<OperationRestartClass, 'lost'>,
@@ -492,11 +452,49 @@ export class OperationService {
     return this.writeRecovery(ledger, current, restartClass, recovery);
   }
 
-  /** Resolves once every domain recovery started so far has settled. */
   async whenReconciled(): Promise<void> {
     await this.ready();
     while (this.recoveries.size > 0)
-      await Promise.allSettled(Array.from(this.recoveries));
+      await Promise.allSettled(Array.from(this.recoveries.keys()));
+  }
+
+  async recoverAgain(operationId: string): Promise<void> {
+    const ledger = await this.ready();
+    await Promise.all(this.openRecoveries(operationId));
+    if (!ledger.isOpen || this.openRecoveries(operationId).length > 0) return;
+    const operation = ledger.get(operationId);
+    const domain = operation && this.domains.get(operation.kind);
+    if (!operation || !domain || domain.restartClass === 'lost') return;
+    if (
+      operation.status !== 'paused' ||
+      operation.restart?.disposition !== AWAITING[domain.restartClass]
+    )
+      return;
+    this.startRecovery(ledger, operation, domain, domain.restartClass);
+  }
+
+  async recoverUnowned(
+    operationId: string,
+    unowned: () => Promise<boolean>,
+  ): Promise<boolean> {
+    const ledger = await this.ready();
+    await Promise.all(this.openRecoveries(operationId));
+    if (!(await unowned())) return false;
+    const operation = ledger.isOpen ? ledger.get(operationId) : null;
+    const domain = operation && this.domains.get(operation.kind);
+    if (!operation || !domain || isTerminalOperationStatus(operation.status))
+      return true;
+    if (operation.status === 'paused' && !operation.cancellation)
+      await this.recoverAgain(operationId);
+    else this.reconcileClaimed(ledger, operation, domain);
+    await Promise.all(this.openRecoveries(operationId));
+    return true;
+  }
+
+  private openRecoveries(operationId: string): Promise<void>[] {
+    return Array.from(this.recoveries)
+      .filter(([, id]) => id === operationId)
+      .map(([recovery]) => recovery);
   }
 
   subscribe(listener: OperationEventListener): () => void {
@@ -506,19 +504,9 @@ export class OperationService {
     };
   }
 
-  /**
-   * Accept work and commit its record, and its idempotency key when keyed,
-   * before the caller acknowledges anything. A retry with the same key
-   * returns the recorded operation instead of new work: check `status`
-   * before starting any effect.
-   */
   async admit(
     request: OperationAcceptRequest,
     options: {
-      /**
-       * Called synchronously once the ledger is ready, right before commit.
-       * A throw admits nothing.
-       */
       beforeCommit?: () => void;
     } = {},
   ): Promise<OperationAcceptResult> {
@@ -529,22 +517,9 @@ export class OperationService {
     return result;
   }
 
-  /**
-   * Accept a source's runs and record the state that fired them in one
-   * transaction (CAN-6986 L2). Each run is accepted, and finished at once
-   * when it carries a terminal, as a gate that stopped it does. A key used
-   * before with other parameters is that run's `keyReused` outcome, not a
-   * throw; any other failure rolls the batch back. Events are published in
-   * order once it commits, and none on a throw.
-   */
   async admitInitiatedRuns(
     batch: OperationAdmissionBatch,
     options: {
-      /**
-       * Called synchronously once the ledger is ready, right before the
-       * transaction. A throw admits nothing (CAN-9912: the source's
-       * observation no longer stands).
-       */
       beforeCommit?: () => void;
     } = {},
   ): Promise<OperationAdmissionOutcome[]> {
@@ -583,13 +558,6 @@ export class OperationService {
     return outcomes;
   }
 
-  /**
-   * Accept one run and finish it at once with its terminal, as a gate that
-   * stopped it before it started does: two commits, as before L2, with the
-   * events published once both are in. A recorded run with the same key is
-   * a `duplicate` and is not finished again; a key used with other
-   * parameters throws, as `accept` does.
-   */
   async admitFinished(
     request: OperationAcceptRequest,
     terminal: NonNullable<OperationAdmissionRun['finishAs']>,
@@ -607,11 +575,6 @@ export class OperationService {
     return { status: 'accepted', operation: finished.operation };
   }
 
-  /**
-   * End unfinished work as cancelled, recording the intent of a host stop
-   * that asked for it first when none is recorded. A missing or finished
-   * operation changes nothing.
-   */
   async finishCancelled(
     operationId: string,
     intent?: OperationCancellation,
@@ -626,12 +589,6 @@ export class OperationService {
     for (const event of events) this.publish(event);
   }
 
-  /**
-   * Register an in-process execution target and take this ledger's lease
-   * on it, once per opened ledger: the first call after an open takes the
-   * lease, which settles dispatches an earlier run left unsettled, and later
-   * calls return it.
-   */
   async placeInProcessWorker(
     target: ExecutionTargetRegistration,
     terms: DelegationLeaseTerms,
@@ -650,7 +607,6 @@ export class OperationService {
     return lease;
   }
 
-  /** Record a dispatch and its child operation in one transaction. */
   async acceptDispatch(
     request: OperationAcceptRequest & {
       parentOperationId: string;
@@ -664,14 +620,12 @@ export class OperationService {
     return accepted;
   }
 
-  /** Record that a prepared dispatch was sent to its worker. */
   async markDispatched(delegationId: string): Promise<DelegationChange> {
     const change = (await this.ready()).markDispatched(delegationId);
     this.publish(change.change.event);
     return change;
   }
 
-  /** Record that a dispatch's outcome is being asked for, or can't be. */
   async markDelegation(
     delegationId: string,
     state: 'reconciling' | 'unreachable',
@@ -679,7 +633,6 @@ export class OperationService {
     return (await this.ready()).markDelegation(delegationId, state);
   }
 
-  /** Settle a dispatch and finish its child operation in one transaction. */
   async settleDispatch(
     delegationId: string,
     settlement: {
@@ -697,11 +650,10 @@ export class OperationService {
     return change;
   }
 
-  /** Only the ledger writer can arbitrate a queued cancellation against
-   * markStarting. Keep the read and finish synchronous on that one writer. */
   async cancelQueuedPipeline(
     operationId: string,
     queueId: string,
+    requestedBy = 'desktop-owner',
   ): Promise<boolean> {
     const ledger = await this.ready();
     const current = ledger.get(operationId);
@@ -711,20 +663,41 @@ export class OperationService {
     )
       return false;
     if (current.status === 'cancelled') return true;
+    if (
+      current.status === 'paused' &&
+      ledger.statusBeforeRestart(operationId) === 'queued'
+    )
+      return this.cancelPausedPipeline(operationId, requestedBy);
     if (current.status !== 'queued') return false;
     const change = ledger.finish(operationId, { status: 'cancelled' });
     this.publish(change.event);
     return true;
   }
 
+  private async cancelPausedPipeline(
+    operationId: string,
+    requestedBy: string,
+  ): Promise<boolean> {
+    try {
+      const { operation } = await this.cancel(operationId, {
+        requestedBy,
+        reason: 'Queued workflow cancelled by user.',
+      });
+      return operation.status === 'cancelled';
+    } catch (error) {
+      if (
+        error instanceof OperationLedgerRefusedError &&
+        error.refusal === 'invalid-state'
+      )
+        return false;
+      throw error;
+    }
+  }
+
   async get(operationId: string): Promise<OperationRecord | null> {
     return (await this.ready()).get(operationId);
   }
 
-  /**
-   * What the ledger recorded for a keyed request: absent, the operation it
-   * admitted, or `key-reused` when the key was used with other parameters.
-   */
   async lookupReceipt(
     kind: string,
     receipt: OperationReceiptInput,
@@ -732,17 +705,12 @@ export class OperationService {
     return (await this.ready()).lookupReceipt(kind, receipt);
   }
 
-  /**
-   * The status an operation had when the last restart reconciled it, when
-   * that was queued or running; fixed once the ledger has opened.
-   */
   async statusBeforeRestart(
     operationId: string,
   ): Promise<OperationStatus | null> {
     return (await this.ready()).statusBeforeRestart(operationId);
   }
 
-  /** The state a source last recorded for a subject. */
   async sourceHead(source: string, subject: string): Promise<string | null> {
     return (await this.ready()).sourceHead(source, subject);
   }
@@ -751,7 +719,6 @@ export class OperationService {
     return (await this.ready()).getDelegation(delegationId);
   }
 
-  /** A parent's dispatches, oldest first. */
   async listDelegations(
     parentOperationId: string,
   ): Promise<DelegationRecord[]> {
@@ -762,20 +729,14 @@ export class OperationService {
     query: OperationListQuery,
   ): Promise<OperationListPage & { eventsHead: number }> {
     const ledger = await this.ready();
-    // The head is read first, so events after it cover any later change.
     const eventsHead = ledger.eventsHead();
     return { ...ledger.list(query), eventsHead };
   }
 
-  /**
-   * Unfinished work in accept order, the order this service recovers and
-   * cancels in, for the ledger owner's process to do the same (CAN-6986 L3).
-   */
   async listUnfinished(
     query: OperationUnfinishedQuery,
   ): Promise<OperationUnfinishedPage & { eventsHead: number }> {
     const ledger = await this.ready();
-    // The head is read first, so events after it cover any later change.
     const eventsHead = ledger.eventsHead();
     return { ...ledger.listUnfinishedPage(query), eventsHead };
   }
@@ -807,13 +768,6 @@ export class OperationService {
     return (await this.writeTerminal(operationId, terminal)).operation;
   }
 
-  /**
-   * {@link finish} as `failed`, through the same write, also returning the
-   * reference the ledger stored for the failure (CAN-8606) so the caller's
-   * reply can carry it. `errorReference` is ledger-internal: no handler or
-   * wire field supplies it. A repeated finish stores nothing and returns
-   * none.
-   */
   async finishFailed(
     operationId: string,
     error: CanopyErrorPayload | undefined,
@@ -832,10 +786,6 @@ export class OperationService {
     };
   }
 
-  /**
-   * The reference stored with an operation's recorded failure, for the call
-   * that replays it (CAN-8606). Internal: no query or stream handler reads it.
-   */
   async errorReferenceOf(operationId: string): Promise<string | undefined> {
     return (await this.ready()).errorReferenceOf(operationId);
   }
@@ -854,15 +804,6 @@ export class OperationService {
     return change;
   }
 
-  /**
-   * {@link finish} for a caller that cannot act on a failure (CAN-7116). A
-   * failed write is tried once more (a second finish after a settle is a
-   * refusal, so the retry cannot overwrite a newer state); a second failure
-   * goes to `onError` as `finish`, so an unfinished record never goes
-   * unnoticed. A refusal means the record already settled another way, so it
-   * is not reported, nor is a write after {@link close}. Resolves null
-   * instead of rejecting.
-   */
   finishOrRecord(
     operationId: string,
     terminal: Parameters<OperationService['finish']>[1],
@@ -872,11 +813,6 @@ export class OperationService {
     );
   }
 
-  /**
-   * {@link transition} under the rules of {@link finishOrRecord}, except that
-   * it is not retried: a late retry of an older transition could overwrite a
-   * newer one, so the first failure goes to `onError` as `transition`.
-   */
   transitionOrRecord(
     operationId: string,
     status: OperationNonTerminalStatus,
@@ -888,11 +824,6 @@ export class OperationService {
     );
   }
 
-  /**
-   * Cancel unfinished work from any client. The intent is recorded first,
-   * then the owning domain applies its rules; a refusal withdraws the
-   * intent. Unfinished children are cancelled through their own domains.
-   */
   async cancel(
     operationId: string,
     request: OperationCancelRequest & { expectedRevision?: number },
@@ -917,15 +848,26 @@ export class OperationService {
     if (isTerminalOperationStatus(current.status))
       return { operation: current, outcome: 'already-terminal' };
     const domain = this.domains.get(current.kind);
-    if (!domain)
+    const ownerCancel =
+      !domain && this.ownerDomains.has(current.kind)
+        ? this.options.ownerCancel
+        : undefined;
+    const route = domain
+      ? ({ kind: 'domain', domain } as const)
+      : ownerCancel
+        ? ({ kind: 'owner', port: ownerCancel } as const)
+        : null;
+    if (!route)
       throw new OperationLedgerRefusedError(
         'invalid-state',
         'Nothing running here can cancel this operation.',
         { operationId, kind: current.kind },
       );
-    // Requests for one operation share its recorded intent, so each one
-    // records it and hears the domain's answer before the next: a refusal
-    // withdraws only the intent its own request recorded.
+    if (route.kind === 'owner' && !route.port.ready())
+      throw new OperationOwnerCancelUnavailableError(
+        'The desktop app that runs this operation is not connected.',
+      );
+    let initiator = request.requestedBy;
     const delivered = await this.serializeCancel(operationId, () => {
       const requested = ledger.requestCancel(
         operationId,
@@ -939,14 +881,21 @@ export class OperationService {
       this.publish(requested.event);
       if (isTerminalOperationStatus(requested.operation.status))
         return Promise.resolve(null);
-      // A repeated request is delivered again: an earlier delivery may have
-      // failed after its intent was recorded, and domain cancellation is
-      // safe to repeat.
-      return this.cancelThroughDomain(
+      initiator =
+        requested.operation.cancellation?.requestedBy ?? request.requestedBy;
+      const recorded = { reason: request.reason, requestedBy: initiator };
+      if (route.kind === 'domain')
+        return this.cancelThroughDomain(
+          ledger,
+          requested.operation,
+          route.domain,
+          recorded,
+        );
+      return this.cancelThroughOwner(
         ledger,
         requested.operation,
-        domain,
-        request,
+        route.port,
+        recorded,
       );
     });
     if (delivered === null)
@@ -957,11 +906,9 @@ export class OperationService {
     const outcome = delivered;
     await this.cancelChildren(ledger, operationId, {
       reason: request.reason,
-      requestedBy: request.requestedBy,
+      requestedBy: initiator,
     });
     const operation = ledger.get(operationId) ?? current;
-    // Work that finished another way while the domain was stopping it was
-    // not cancelled, whatever the domain answered.
     return {
       operation,
       outcome:
@@ -972,10 +919,6 @@ export class OperationService {
     };
   }
 
-  /**
-   * Resolves with the operation once it finishes. The signal only stops the
-   * wait: an aborted wait leaves the operation as it is.
-   */
   async waitForTerminal(
     operationId: string,
     signal?: AbortSignal,
@@ -1024,16 +967,14 @@ export class OperationService {
     });
   }
 
-  /** Close the ledger. Running work stays recorded for the next process. */
   close(): void {
     this.closed = true;
+    this.shutdown.abort();
     this.listeners.clear();
     this.ledger?.close();
     this.ledger = null;
   }
 
-  // A retried finish is safe: the same terminal status again changes nothing
-  // and a different one is refused. A transition has no such guard.
   private async writeOrRecord(
     context: 'finish' | 'transition',
     write: () => Promise<OperationRecord>,
@@ -1048,9 +989,7 @@ export class OperationService {
         if (attempt >= attempts) {
           try {
             this.options.onError?.(error, context);
-          } catch {
-            // Callers do not await this; a failing observer changes nothing.
-          }
+          } catch {}
           return null;
         }
       }
@@ -1091,8 +1030,6 @@ export class OperationService {
           operationId: operation.operationId,
         });
       }
-      // The domain failed unexpectedly; the recorded intent stays, so a
-      // restart cancels the work instead of resuming it.
       throw error;
     }
     if (disposition === 'cancelled') {
@@ -1103,6 +1040,50 @@ export class OperationService {
         );
     }
     return disposition;
+  }
+
+  private async cancelThroughOwner(
+    ledger: OperationLedger,
+    operation: OperationRecord,
+    port: OperationOwnerCancelPort,
+    request: OperationCancelRequest,
+  ): Promise<'cancelled' | 'requested'> {
+    let answer: OperationOwnerCancelAnswer;
+    try {
+      answer = await port.deliver(operation, request);
+    } catch (error) {
+      throw error instanceof OperationOwnerCancelUnavailableError
+        ? error
+        : new OperationOwnerCancelUnavailableError(
+            'The app that runs this operation did not answer the cancel.',
+          );
+    }
+    switch (answer.outcome) {
+      case 'cancelled': {
+        const current = ledger.get(operation.operationId);
+        if (current && !isTerminalOperationStatus(current.status))
+          this.publish(
+            ledger.finish(operation.operationId, { status: 'cancelled' }).event,
+          );
+        return 'cancelled';
+      }
+      case 'requested':
+        return 'requested';
+      case 'refused':
+      case 'unknown':
+        this.publish(ledger.withdrawCancel(operation.operationId).event);
+        throw new OperationLedgerRefusedError(
+          'invalid-state',
+          answer.outcome === 'refused' && answer.message
+            ? answer.message
+            : 'Nothing running here can cancel this operation.',
+          { operationId: operation.operationId },
+        );
+      default:
+        throw new OperationOwnerCancelUnavailableError(
+          'The app that runs this operation answered the cancel with something else.',
+        );
+    }
   }
 
   private async cancelChildren(
@@ -1119,7 +1100,6 @@ export class OperationService {
         this.options.onError?.(result.reason, 'cancel-child');
   }
 
-  /** Phase one of restart reconciliation; never leaves work `running`. */
   private reconcileInterrupted(
     ledger: OperationLedger,
     interrupted: OperationRecord,
@@ -1144,16 +1124,10 @@ export class OperationService {
     );
   }
 
-  /**
-   * A process can stop between recording a parent's cancellation and
-   * cascading it. Interrupted work under a cancelled ancestor takes that
-   * intent before it is classified, so it is never resumed: at open, and
-   * when a domain registers late for work the cascade could not reach.
-   * Interrupted work is listed in accept order, so parents settle first.
-   */
   private inheritCancellation(
     ledger: OperationLedger,
     operation: OperationRecord,
+    publish = this.publish.bind(this),
   ): OperationRecord {
     if (operation.cancellation) return operation;
     let ancestorId = operation.parentOperationId;
@@ -1166,7 +1140,7 @@ export class OperationService {
           requestedBy: ancestor.cancellation.requestedBy,
           reason: ancestor.cancellation.reason,
         });
-        this.publish(change.event);
+        publish(change.event);
         return change.operation;
       }
       ancestorId = ancestor.parentOperationId;
@@ -1182,31 +1156,42 @@ export class OperationService {
     const restartClass = domain.restartClass;
     const awaiting = this.settleClaim(ledger, operation, restartClass);
     if (!awaiting || restartClass === 'lost') return;
-    const recovery = this.recover(ledger, awaiting, domain, restartClass)
+    if (
+      operation.status === 'paused' &&
+      this.openRecoveries(operation.operationId).length
+    )
+      return;
+    this.startRecovery(ledger, awaiting, domain, restartClass);
+  }
+
+  private startRecovery(
+    ledger: OperationLedger,
+    operation: OperationRecord,
+    domain: OperationDomain,
+    restartClass: Exclude<OperationRestartClass, 'lost'>,
+  ): void {
+    const recovery = this.recover(ledger, operation, domain, restartClass)
       .catch((error: unknown) => {
+        if (error instanceof OperationRecoveryUnavailableError) return;
         this.options.onError?.(error, 'recover');
       })
       .finally(() => {
         this.recoveries.delete(recovery);
       });
-    this.recoveries.add(recovery);
+    this.recoveries.set(recovery, operation.operationId);
   }
 
-  /**
-   * Phase one for a claimed kind: `lost` work, and resumable work with a
-   * recorded cancellation, is settled; the rest is left paused and awaiting
-   * its domain, and returned.
-   */
   private settleClaim(
     ledger: OperationLedger,
     operation: OperationRecord,
     restartClass: OperationRestartClass,
+    publish = this.publish.bind(this),
   ): OperationRecord | null {
     if (
       restartClass === 'lost' ||
       (operation.cancellation && restartClass === 'resumable')
     ) {
-      this.publish(
+      publish(
         ledger.reconcile(
           operation.operationId,
           operation.cancellation
@@ -1228,14 +1213,10 @@ export class OperationService {
       claim: true,
       restart: this.restart(restartClass, AWAITING[restartClass]),
     });
-    this.publish(change.event);
+    publish(change.event);
     return change.operation;
   }
 
-  /**
-   * Phase two: the domain looks for its work. Until it answers, the record
-   * stays paused and awaiting; a failed lookup leaves it that way.
-   */
   private async recover(
     ledger: OperationLedger,
     operation: OperationRecord,
@@ -1243,10 +1224,14 @@ export class OperationService {
     restartClass: Exclude<OperationRestartClass, 'lost'>,
   ): Promise<void> {
     if (!domain.recover) return;
-    const result = await domain.recover(operation);
+    const result = await domain.recover(operation, this.shutdown.signal);
     if (!ledger.isOpen) return;
     const current = ledger.get(operation.operationId);
-    if (!current || isTerminalOperationStatus(current.status)) return;
+    if (
+      current?.status !== 'paused' ||
+      current.restart?.disposition !== AWAITING[restartClass]
+    )
+      return;
     const recorded = this.writeRecovery(ledger, current, restartClass, result);
     const cancellation = recorded?.cancellation;
     if (recorded && cancellation && !isTerminalOperationStatus(recorded.status))
@@ -1258,7 +1243,6 @@ export class OperationService {
       );
   }
 
-  /** Record a domain's answer for unfinished work it was asked to recover. */
   private writeRecovery(
     ledger: OperationLedger,
     current: OperationRecord,

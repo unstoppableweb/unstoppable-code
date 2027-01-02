@@ -1,21 +1,11 @@
 import { basename, dirname, join, resolve } from 'node:path';
 
-/**
- * Workspace instruction-file policy (`AGENTS.md` / `CLAUDE.md`): layout
- * classification, alias rules, restore and regeneration decisions. Every file
- * effect goes through an injected port so the host modules that own the files
- * stay their writers (CAN-4106).
- */
-
 export type InstructionFileName = 'AGENTS.md' | 'CLAUDE.md';
 
-/** Where a project's editable instructions live, and how they are paired. */
 export interface InstructionFileTarget {
   filePath: string;
   exists: boolean;
-  /** A direct same-folder link that must be kept while its target is edited. */
   aliasPath?: string;
-  /** An equal regular copy that is written with the primary file. */
   mirrorPath?: string;
 }
 
@@ -28,13 +18,11 @@ export interface InstructionFileReadPort {
   lstat(path: string): Promise<InstructionFileEntry>;
   readlink(path: string): Promise<string>;
   readText(path: string): Promise<string>;
-  /** Rejects when the file cannot be read by the current process. */
   assertReadable(path: string): Promise<void>;
 }
 
 export interface InstructionFileWritePort {
   writeText(path: string, content: string): Promise<void>;
-  /** Copies without replacing an existing destination. */
   copyFileExclusive(source: string, destination: string): Promise<void>;
   symlink(target: string, path: string): Promise<void>;
 }
@@ -46,22 +34,14 @@ export interface InstructionAliasPort {
   lstat(path: string): Promise<InstructionFileEntry>;
   readlink(path: string): Promise<string>;
   readText(path: string): Promise<string>;
-  /** Removes a file, link or directory; a missing path is not an error. */
   remove(path: string): Promise<void>;
   symlink(target: string, path: string): Promise<void>;
   hardLink(existingPath: string, path: string): Promise<void>;
   copyFile(source: string, destination: string): Promise<void>;
 }
 
-/**
- * Rules for following an instruction-file symbolic link. Both are explicit
- * because callers differ (CAN-4517, CAN-4638): editing accepts a link whose
- * target is still missing, while readiness and repository policy reject it.
- */
 export interface InstructionAliasRules {
-  /** `reject` refuses any `..` segment, even one that resolves in-folder. */
   readonly parentSegments: 'reject' | 'allow';
-  /** `allow` accepts a direct link whose target does not exist yet. */
   readonly danglingTarget: 'allow' | 'reject';
 }
 
@@ -75,7 +55,6 @@ export const READABLE_INSTRUCTION_ALIAS_RULES: InstructionAliasRules = {
   danglingTarget: 'reject',
 };
 
-/** A layout the editor must not write through. Its message is user-visible. */
 export class UnsupportedInstructionLayoutError extends Error {}
 
 export function instructionFileErrorCode(error: unknown): string | undefined {
@@ -88,7 +67,6 @@ function counterpartName(name: string): InstructionFileName {
   return name === 'AGENTS.md' ? 'CLAUDE.md' : 'AGENTS.md';
 }
 
-/** A link to `counterpart` in the link's own folder, under `rules`. */
 export async function isDirectInstructionAlias(
   linkPath: string,
   counterpart: string,
@@ -103,7 +81,6 @@ export async function isDirectInstructionAlias(
   );
 }
 
-/** Readiness accepts regular files and a single alias to the other root file. */
 export async function isProjectInstructionFileReadable(
   dir: string,
   name: InstructionFileName,
@@ -123,7 +100,6 @@ export async function isProjectInstructionFileReadable(
         ))
       )
         return false;
-      // A dangling target fails this lstat, so readiness rejects it.
       filePath = counterpart;
       entry = await files.lstat(filePath);
     }
@@ -149,7 +125,6 @@ async function optionalEntry(
   }
 }
 
-/** Preserve project-owned files; only follow the established in-folder alias. */
 export async function resolveProjectInstructionFile(
   dir: string,
   files: InstructionFileReadPort,
@@ -183,8 +158,6 @@ export async function resolveProjectInstructionFile(
       throw new UnsupportedInstructionLayoutError(
         'AGENTS.md must be a regular file.',
       );
-    // Older Windows projects use equal regular copies. Preserve that pairing,
-    // but never overwrite a separate Claude-specific instruction file.
     const mirrored =
       claude?.isFile() &&
       !claude.isSymbolicLink() &&
@@ -237,11 +210,6 @@ export async function writeProjectInstructionFile(
   if (target.mirrorPath) await files.writeText(target.mirrorPath, content);
 }
 
-/**
- * Restore missing guidance, retaining the source's regular files or direct
- * alias. Windows copies the alias; POSIX falls back to a copy when symbolic
- * links are not permitted. Never replaces an existing destination file.
- */
 export async function restoreProjectInstructionFiles(
   source: InstructionFileTarget,
   target: InstructionFileTarget,
@@ -255,8 +223,6 @@ export async function restoreProjectInstructionFiles(
     ? target.filePath
     : join(targetDir, primaryName);
   await files.copyFileExclusive(source.filePath, destination);
-  // A known broken destination alias defines its own layout. Fill its target
-  // without replacing that alias or creating a cycle from the source layout.
   if (target.aliasPath) return;
 
   const counterpart = join(
@@ -267,7 +233,6 @@ export async function restoreProjectInstructionFiles(
   if (!entry) return;
   const counterpartDestination = join(targetDir, counterpartName(primaryName));
   if (entry.isFile() && !entry.isSymbolicLink()) {
-    // This includes equal compatibility copies and independent Claude guidance.
     await files.copyFileExclusive(counterpart, counterpartDestination);
   } else if (
     entry.isSymbolicLink() &&
@@ -301,7 +266,6 @@ function symlinkTargetsMatch(
   return resolve(linkDir, existingTarget) === resolve(linkDir, expectedTarget);
 }
 
-/** Point `linkPath` at `targetPath`, replacing any other entry there. */
 export async function ensureRelativeSymlink(
   linkPath: string,
   targetPath: string,
@@ -322,7 +286,6 @@ export async function ensureRelativeSymlink(
     await alias.symlink(targetPath, linkPath);
   } catch (error) {
     if (instructionFileErrorCode(error) !== 'EEXIST') throw error;
-    // A concurrent creator may have won; accept only the same link.
     const existing = await alias.lstat(linkPath);
     if (!existing.isSymbolicLink()) throw error;
     const existingTarget = await alias.readlink(linkPath);
@@ -344,11 +307,6 @@ async function replaceWithHardLinkOrCopy(
   }
 }
 
-/**
- * Windows never symlinks: it hard links, then copies. POSIX symlinks and,
- * when the caller allows it, falls back to the same hard link or copy after
- * EPERM/EACCES.
- */
 export async function ensureRelativeAlias(
   linkPath: string,
   targetPath: string,
@@ -375,7 +333,6 @@ export async function ensureRelativeAlias(
   }
 }
 
-/** An exclusive copy failed after it may have created or written its destination. */
 export class InstructionCounterpartCopyError extends Error {
   readonly copyError: unknown;
 
@@ -386,7 +343,6 @@ export class InstructionCounterpartCopyError extends Error {
   }
 }
 
-/** Add a counterpart without ever removing or replacing an occupied entry. */
 export async function createRelativeAliasExclusive(
   linkPath: string,
   targetPath: string,
@@ -404,10 +360,6 @@ export async function createRelativeAliasExclusive(
     await files.hardLink(source, linkPath);
     return 'hard-link';
   } catch (error) {
-    // Unsupported links and cross-volume links can be represented by a copy.
-    // Managed homes retain the legacy fallback for permission errors and
-    // filesystems that report EISDIR when a hard link is unsupported.
-    // I/O and occupied-destination errors must remain failures.
     const code = instructionFileErrorCode(error);
     const compatibilityFallback =
       options.allowWindowsCompatibilityFallback &&
@@ -421,48 +373,17 @@ export async function createRelativeAliasExclusive(
       await files.copyFileExclusive(source, linkPath);
       return 'copy';
     } catch (copyError) {
-      // EEXIST guarantees the exclusive copy left the occupied entry alone.
-      // Other failures may occur after creation; never remove it to roll back.
       if (instructionFileErrorCode(copyError) === 'EEXIST') throw copyError;
       throw new InstructionCounterpartCopyError(copyError);
     }
   }
 }
 
-/** A matching link, or a regular copy with the target's exact content. */
-export async function hasExpectedRelativeAlias(
-  linkPath: string,
-  targetPath: string,
-  alias: Pick<InstructionAliasPort, 'lstat' | 'readlink' | 'readText'>,
-): Promise<boolean> {
-  try {
-    const existing = await alias.lstat(linkPath);
-    if (existing.isSymbolicLink()) {
-      const existingTarget = await alias.readlink(linkPath);
-      return symlinkTargetsMatch(linkPath, existingTarget, targetPath);
-    }
-    const resolvedTargetPath = resolve(dirname(linkPath), targetPath);
-    const [linkContent, targetContent] = await Promise.all([
-      alias.readText(linkPath),
-      alias.readText(resolvedTargetPath),
-    ]);
-    return linkContent === targetContent;
-  } catch {
-    return false;
-  }
-}
-
 export interface MultiRepoGuidanceHeadings {
   readonly current: string;
-  /** Heading of older builds; recognized so a second block is never added. */
   readonly legacy: string;
 }
 
-/**
- * Replace the generated guidance block (current or legacy heading) at the end
- * of existing instructions with the current default, or append it when
- * absent. Everything before the heading is preserved verbatim.
- */
 export function mergeMultiRepoGuidance(
   existingContent: string,
   defaultContent: string,

@@ -12,7 +12,6 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-/** Bounded progress survives a native failure before the final turn result. */
 export class CodexDelegationProgress {
   private readonly items = new Map<
     string,

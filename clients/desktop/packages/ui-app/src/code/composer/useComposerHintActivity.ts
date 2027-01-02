@@ -2,7 +2,6 @@
 
 import { useEffect, useState, type RefObject } from 'react';
 
-/** Visibility and IME state for a mounted composer, including hidden hosts. */
 export function useComposerHintActivity(
   ref: RefObject<HTMLElement | null>,
   enabled: boolean,
@@ -16,43 +15,55 @@ export function useComposerHintActivity(
       setVisible(false);
       return;
     }
-    const update = (): void =>
-      setVisible(enabled && node.getClientRects().length > 0);
     const start = (): void => setComposing(true);
     const end = (): void => setComposing(false);
     node.addEventListener('compositionstart', start, true);
     node.addEventListener('compositionend', end, true);
-    // A hidden host takes the composer's layout box away, which a resize
-    // observer reports after the browser's own layout. Watching every
-    // ancestor's attributes instead measured the composer, and so laid the
-    // page out, on each class or style change above it: every frame of a
-    // sidebar or panel animation. That is kept only where there is no
-    // resize observer.
+    const stopComposition = (): void => {
+      node.removeEventListener('compositionstart', start, true);
+      node.removeEventListener('compositionend', end, true);
+    };
+    if (!enabled) {
+      setVisible(false);
+      return stopComposition;
+    }
+    const view = node.ownerDocument.defaultView ?? window;
+    const update = (): void => setVisible(node.getClientRects().length > 0);
+    let frame: number | null = null;
+    let task: number | null = null;
+    const schedule = (): void => {
+      if (frame !== null || task !== null) return;
+      frame = view.requestAnimationFrame(() => {
+        frame = null;
+        task = view.setTimeout(() => {
+          task = null;
+          update();
+        }, 0);
+      });
+    };
     const resize =
-      !enabled || typeof ResizeObserver === 'undefined'
-        ? null
-        : new ResizeObserver(update);
+      typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(update);
     resize?.observe(node);
-    const observer = new MutationObserver(update);
-    for (
-      let ancestor: HTMLElement | null = node;
-      ancestor;
-      ancestor = ancestor.parentElement
-    ) {
-      if (enabled && !resize)
+    const observer = new MutationObserver(schedule);
+    if (!resize) {
+      for (
+        let ancestor: HTMLElement | null = node;
+        ancestor;
+        ancestor = ancestor.parentElement
+      ) {
         observer.observe(ancestor, {
           attributes: true,
           attributeFilter: ['class', 'style', 'hidden'],
         });
+      }
     }
-    // A resize observer reports once when it starts, after the browser's
-    // layout; measuring here as well would lay the page out on every mount.
-    if (!resize) update();
+    schedule();
     return (): void => {
       observer.disconnect();
       resize?.disconnect();
-      node.removeEventListener('compositionstart', start, true);
-      node.removeEventListener('compositionend', end, true);
+      if (frame !== null) view.cancelAnimationFrame(frame);
+      if (task !== null) view.clearTimeout(task);
+      stopComposition();
     };
   }, [ref, enabled]);
   return { active: enabled && visible, composing };

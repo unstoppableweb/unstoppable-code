@@ -38,7 +38,6 @@ import type { SubagentLineageTarget } from './SubagentLineageDetails';
 export interface SubagentBannerProps {
   readonly tree: SubagentTree;
   readonly node: SubagentNode;
-  /** Ancestors ordered from the root chat toward the selected node. */
   readonly ancestors: readonly SubagentNode[];
   readonly changeTotals?: SubagentChangeTotals;
   readonly expanded: boolean;
@@ -64,7 +63,8 @@ function LineageBreadcrumb({
       <ChatIcon size={12} aria-hidden className="shrink-0" />
       <ControlButton
         type="button"
-        presentation="subagent-lineage"
+        presentation="agent-block-output"
+        appearance={{ layout: 'truncated', touch: 'contained' }}
         onClick={(): void =>
           onOpenLineage({
             kind: 'root',
@@ -93,8 +93,11 @@ function LineageBreadcrumb({
           ) : null}
           <ControlButton
             type="button"
-            presentation="subagent-ancestor"
-            appearance={{ workflowPhase: ancestor.kind === 'workflow-phase' }}
+            presentation="agent-block-output"
+            appearance={{
+              layout: ancestor.kind === 'workflow-phase' ? 'text' : 'truncated',
+              touch: 'contained',
+            }}
             onClick={(): void =>
               onOpenLineage({
                 kind: ancestor.kind,
@@ -207,7 +210,6 @@ function FactsLine({
   );
 }
 
-/** Sticky, disclosure-style subagent chat identity and facts header (D17). */
 export function SubagentBanner({
   tree,
   node,

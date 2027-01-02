@@ -33,128 +33,46 @@ import type * as NoBillingSourceRefusal from '../agents/no-billing-source-refusa
 
 type NoBillingSourceRefusalModule = typeof NoBillingSourceRefusal;
 
-/**
- * Resolved invocation for an in-process background helper task (worktree /
- * chat / archive / handoff summaries, branch naming, commit-message and PR
- * generation, plan-diagram generation).
- *
- * This is the single place helper routing lives, so explicit routing state and
- * global `on`/`on-quota` mode apply to every helper uniformly and future
- * helpers get AI Credits routing for free.
- *
- * Precedence is **E2E mock > Ollama > AI Credits > native**:
- * - The UI-automation Anthropic mock (surfaced as a Claude `envOverride` by
- *   `resolveClaudeCompatibleInvocation`) always wins so deterministic tests are
- *   never routed through the gateway.
- * - Ollama models are local and never gateway-routable, so they bypass routing.
- * - Otherwise, if AI Credits routing resolves an override it is applied.
- * - Otherwise the helper falls back to the native provider path.
- */
 export interface HelperInvocation {
   waitForQuotaRecovery?: AccountProxyQuotaWait;
   providerType: 'claude' | 'ollama' | 'codex';
   source: ModelHarnessSource;
   harness: HelperHarness;
-  /** Selected catalog model after policy routing, before SDK slug translation. */
   resolvedModel?: string;
-  /** SDK model id to run (gateway slug when routed, else the native model). */
   sdkModel?: string;
-  /**
-   * Claude proxy / Ollama / E2E-mock env override merged into the helper's SDK
-   * `env`. Routed Codex helpers receive only thread-scoped provider config.
-   */
   envOverride?: Record<string, string>;
-  /** Nested Codex provider block for the SDK `config` path (routed Codex only). */
   codexConfig?: CodexConfig;
-  /** True iff AI Credits routing was actually applied to this invocation. */
   aiCreditsRouted: boolean;
-  /** True when the route is an organization's model gateway, not AI Credits. */
   modelGatewayRouted?: boolean;
-  /** True when the invocation goes to the account proxy (CAN-4020). */
   accountProxyRouted?: boolean;
-  /** Stable proxy identity for continuations; set with `accountProxyRouted`. */
   accountProxyAccountKey?: string;
-  /** Revoke any parent-owned gateway routes allocated for this helper. */
+  accountProxyConnectionId?: string;
+  payerIdentity?: string;
   dispose: () => void;
 }
 
-/**
- * Loaded once, lazily: the module reaches the session manager through the auth
- * state, which would close an import cycle at startup.
- */
 let noBillingSourceRefusal: Promise<NoBillingSourceRefusalModule> | undefined;
 function loadNoBillingSourceRefusal(): Promise<NoBillingSourceRefusalModule> {
   noBillingSourceRefusal ??= import('../agents/no-billing-source-refusal');
   return noBillingSourceRefusal;
 }
 
-/** Options for {@link resolveHelperInvocation}. */
 export interface ResolveHelperInvocationOptions {
   signal?: AbortSignal;
-  /** Refuse gateway substitution when a helper's selected route is a data boundary. */
   preserveModelSelection?: boolean;
-  /**
-   * `false` keeps a helper with no way to pay on its own model (refused)
-   * instead of moving it to the user's Personal AI gateway. Memory work sets
-   * it: memory is never sent to a model the user didn't choose for it.
-   */
   personalGatewaySwap?: boolean;
-  /** Optional native billing choice captured by the owning chat. */
   subscriptionBillingOverride?: boolean;
-  /**
-   * Whether an absent native login may route this helper through AI Credits.
-   * Forwarded to `resolveAiCreditsRoutingOverride`; see that option's docs.
-   *
-   * Defaults to `true`. Unattended callers — work that runs on a schedule
-   * rather than because the user asked for it — pass `false` so a background
-   * task can never silently spend a credit (ECW-9091 review rounds 5-6).
-   *
-   * This must be threaded through BOTH provider branches below: the worktree
-   * summary generator dispatches on model provider, and its default model is a
-   * Claude one, so opting out only the Codex path leaves the default
-   * configuration unprotected.
-   */
   allowNoNativeAuthFallback?: boolean;
-  /**
-   * Throw `HelperNoBillingSourceError` before any spawn when the provider is
-   * confirmed signed out, AI Credits routing is `off`, and nothing chose
-   * credits for this helper (CAN-7062). Forwarded to
-   * `resolveAiCreditsRoutingOverride`; see that option's docs.
-   *
-   * Defaults to `true`: such a spawn can only fail on sign-in. Delegation
-   * passes `false` because its launch path has its own refusal.
-   */
   refuseNoBillingSource?: boolean;
-  /**
-   * Workspace this helper will spawn for, forwarded to the user-supplied-
-   * credential guard.
-   *
-   * Load-bearing, not cosmetic: `resolveEnvironmentForRuntime` picks
-   * `workspaceAssignment?.runtimes[runtime] ?? globalRuntimes[runtime]` — a
-   * workspace assignment REPLACES the global one rather than merging. So
-   * resolving the guard without a workspace reads a different environment than
-   * the spawn actually gets, and a per-workspace `ANTHROPIC_API_KEY` would be
-   * invisible to the guard while live at spawn — the exact suppression the
-   * guard exists to prevent (ECW-9091 review round 7).
-   */
   workspaceId?: string;
-  /**
-   * Owner already bound by the work this helper runs for, e.g. a delegation
-   * child's parent chat. Without it the owner is resolved from `workspaceId`
-   * and the navigation context when the helper starts (CAN-3456). Property
-   * presence is significant: an explicit `undefined` preserves a bound missing
-   * owner instead of consulting live navigation again.
-   */
   workOwner?: WorkOwner | null;
-  /**
-   * Persisted context for a background run. Presence identifies background
-   * work even when the legacy value itself is absent, which binds Personal.
-   */
   executionContext?: string;
-  /** Route key of the chat this helper works for; see the override option. */
   accountProxyParentSessionId?: string;
+  accountProxyChatSessionId?: string;
+  requiredAccountProxyConnectionId?: string;
   retainRoutesUntilDisposed?: boolean;
-  /** Called once when the invocation takes its route hold. */
+  retainGatewayRoutes?: boolean;
+  paidRouteOnly?: boolean;
   onRoutesRetained?: () => void;
 }
 
@@ -176,32 +94,17 @@ export async function resolveHelperWorkOwner(
       });
 }
 
-/**
- * Resolve the effective invocation (provider + model + env/config overrides)
- * for a background helper task, layering AI Credits routing on top of the
- * existing Ollama / E2E-mock resolution. Helpers usually pass no routing state,
- * so the global routing mode decides.
- */
 export async function resolveHelperInvocation(
   requestedModel: ChatModel | undefined,
   routingState?: AiCreditsRoutingState,
   options: ResolveHelperInvocationOptions = {},
 ): Promise<HelperInvocation> {
-  // Begin the capture before any model/policy lookup can yield. The promise is
-  // consumed only on a gateway-capable branch, but its navigation snapshot is
-  // fixed at helper invocation start (CAN-3456).
   const workOwnerPromise = resolveHelperWorkOwner(options);
   const owner = await workOwnerPromise;
   if (options.preserveModelSelection) {
     const admission = await checkModelGatewayRoute(requestedModel, owner);
     if (!admission.ok) throw new Error(admission.message);
   }
-  // Resolved FIRST, so the source/harness derivation below and every provider
-  // branch after it see the model that will actually run. See
-  // {@link resolveHelperModelForEnforcedGateway} for why a helper substitutes
-  // where an org model policy refuses.
-  // Then a helper with no way to pay for its model moves to the user's own
-  // AI gateway rather than being refused.
   const enforcedModel = options.preserveModelSelection
     ? requestedModel
     : await resolveHelperModelForEnforcedGateway(requestedModel, owner);
@@ -232,6 +135,13 @@ export async function resolveHelperInvocation(
         ...(options.accountProxyParentSessionId !== undefined
           ? { accountProxyParentSessionId: options.accountProxyParentSessionId }
           : {}),
+        ...(options.accountProxyChatSessionId !== undefined
+          ? { accountProxyChatSessionId: options.accountProxyChatSessionId }
+          : {}),
+        ...(options.requiredAccountProxyConnectionId !== undefined && {
+          requiredAccountProxyConnectionId:
+            options.requiredAccountProxyConnectionId,
+        }),
         workOwner,
         signal: options.signal,
       };
@@ -310,8 +220,6 @@ export async function resolveHelperInvocation(
     }
 
     if (harness === 'codex') {
-      // The runtime resolves the app-server E2E profile separately. Only AI
-      // Credits routing is represented here.
       const override = await resolveAiCreditsRoutingOverride(
         model,
         'codex',
@@ -320,7 +228,8 @@ export async function resolveHelperInvocation(
         await buildRoutingOptions(),
       );
       if (override) {
-        if (override.accountProxyRouted) holdUntilDisposed();
+        if (override.accountProxyRouted || options.retainGatewayRoutes)
+          holdUntilDisposed();
         return {
           providerType: 'codex',
           source,
@@ -329,6 +238,9 @@ export async function resolveHelperInvocation(
           resolvedModel: model,
           codexConfig: override.codexConfig,
           aiCreditsRouted: override.accountProxyRouted !== true,
+          ...(override.payerIdentity !== undefined && {
+            payerIdentity: override.payerIdentity,
+          }),
           ...(override.modelGatewayRouted ? { modelGatewayRouted: true } : {}),
           ...(override.accountProxyRouted
             ? {
@@ -339,6 +251,9 @@ export async function resolveHelperInvocation(
                 ...(override.accountProxyAccountKey
                   ? { accountProxyAccountKey: override.accountProxyAccountKey }
                   : {}),
+                ...(override.accountProxyConnectionId !== undefined && {
+                  accountProxyConnectionId: override.accountProxyConnectionId,
+                }),
               }
             : {}),
           dispose,
@@ -357,10 +272,7 @@ export async function resolveHelperInvocation(
 
     const base = await resolveClaudeCompatibleInvocation(model);
 
-    // Ollama and the deterministic E2E Anthropic mock both take precedence over
-    // AI Credits routing. The mock is the only case where a Claude invocation
-    // carries an `envOverride`.
-    if (base.envOverride) {
+    if (base.envOverride && options.paidRouteOnly !== true) {
       return {
         ...base,
         source,
@@ -380,7 +292,6 @@ export async function resolveHelperInvocation(
     );
     if (override?.accountProxyRouted) {
       holdUntilDisposed();
-      // The proxy serves the native model id, so the SDK model is unchanged.
       return {
         ...base,
         source,
@@ -389,14 +300,21 @@ export async function resolveHelperInvocation(
         envOverride: override.env,
         aiCreditsRouted: false,
         accountProxyRouted: true,
+        ...(override.payerIdentity !== undefined && {
+          payerIdentity: override.payerIdentity,
+        }),
         waitForQuotaRecovery: quotaWait(override.accountProxyAccountKey),
         ...(override.accountProxyAccountKey
           ? { accountProxyAccountKey: override.accountProxyAccountKey }
           : {}),
+        ...(override.accountProxyConnectionId !== undefined && {
+          accountProxyConnectionId: override.accountProxyConnectionId,
+        }),
         dispose,
       };
     }
     if (override) {
+      if (options.retainGatewayRoutes) holdUntilDisposed();
       return {
         providerType: 'claude',
         source,
@@ -406,6 +324,9 @@ export async function resolveHelperInvocation(
         envOverride: override.env,
         aiCreditsRouted: true,
         ...(override.modelGatewayRouted ? { modelGatewayRouted: true } : {}),
+        ...(override.payerIdentity !== undefined && {
+          payerIdentity: override.payerIdentity,
+        }),
         dispose,
       };
     }

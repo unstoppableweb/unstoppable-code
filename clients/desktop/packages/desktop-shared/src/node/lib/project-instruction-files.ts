@@ -20,11 +20,6 @@ import {
 import type { ProjectInstructionFile } from '../../types/project-instructions';
 export type { ProjectInstructionFile } from '../../types/project-instructions';
 
-/*
- * Host bindings for the core-runtime instruction-file policy (CAN-4106). This
- * module stays the writer of project instruction files for the desktop and
- * CLI; the policy decides what to read and write.
- */
 export const nodeInstructionFilePorts: InstructionFilePorts = {
   lstat: (path) => lstat(path),
   readlink: (path) => readlink(path),
@@ -36,7 +31,6 @@ export const nodeInstructionFilePorts: InstructionFilePorts = {
   symlink: (target, path) => symlink(target, path),
 };
 
-/** Readiness accepts regular files and a single alias to the other root file. */
 export function isProjectInstructionFileReadable(
   dir: string,
   name: 'AGENTS.md' | 'CLAUDE.md',
@@ -44,7 +38,6 @@ export function isProjectInstructionFileReadable(
   return isReadableWithPorts(dir, name, nodeInstructionFilePorts);
 }
 
-/** Preserve project-owned files; only follow the established in-folder alias. */
 export function resolveProjectInstructionFile(
   dir: string,
 ): Promise<ProjectInstructionFile> {
@@ -64,7 +57,6 @@ export function writeProjectInstructionFile(
   return writeWithPorts(target, content, nodeInstructionFilePorts);
 }
 
-/** Restore missing guidance, retaining the source's regular files or direct alias. */
 export function restoreProjectInstructionFiles(
   source: ProjectInstructionFile,
   target: ProjectInstructionFile,

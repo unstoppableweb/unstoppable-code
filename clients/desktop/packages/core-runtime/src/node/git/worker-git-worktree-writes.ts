@@ -16,7 +16,8 @@ import {
   type WorkerGitServedSelection,
 } from './worker-git-selection';
 
-/** A revision 2 create mode of `worker.git.worktree.add` (CAN-4097 L5-1). */
+const OBJECT_ID = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
+
 export type WorkerGitWorktreeAddMode =
   | {
       readonly kind: 'startPoint';
@@ -28,28 +29,26 @@ export type WorkerGitWorktreeAddMode =
       readonly namespace?: 'local' | 'origin';
     };
 
+export interface WorkerGitWorktreeAdded {
+  readonly branch: string;
+  readonly created: boolean;
+  readonly commit?: string;
+}
 export interface WorkerGitWorktreeWritePort {
-  /** No `mode` is revision 1's add. */
   add(
     branch: string,
     backgroundPriority?: boolean,
     mode?: WorkerGitWorktreeAddMode,
-  ): Promise<string>;
+  ): Promise<WorkerGitWorktreeAdded>;
   remove(): Promise<void>;
   prune(): Promise<void>;
-  /** The checkout folder name an add runs in, from the host's own records (CAN-9221). */
   readonly checkoutName?: string;
 }
 export type WorkerGitWorktreeScope = WorkerGitRecordedRepositoryScope & {
   worktreeId?: string;
 };
 export interface WorkerGitWorktreeWriteHost extends WorkerGitServedSelection {
-  /**
-   * Whether `add` serves revisions 2 and 3: the modes and the expected checkout name.
-   * A host without it refuses `revision` and those fields before resolving.
-   */
   readonly servesAddRevision?: boolean;
-  /** Resolve only trusted records or an owning command's admitted reservation. */
   resolve(
     scope: WorkerGitWorktreeScope,
     context: CanopyHandlerContext,
@@ -76,7 +75,6 @@ function invalidAddMode(message: string): CanopyOperationError {
   });
 }
 
-/** The add's revision 2 mode, refused before resolution when unserved or ill-formed. */
 function admitAddMode(
   params: WorkerGitWorktreeAddParams,
   servesAddRevision: boolean,
@@ -91,12 +89,14 @@ function admitAddMode(
         code: 'worker.git.worktree.scopeUnsupported',
         message: 'This host does not serve worktree add revision 2.',
         details: { unsupported, reason: 'unserved' },
-        // As worker.git.commit's unserved revision: the manifest says when it is.
         retry: { kind: 'after_refresh', resource: 'core.runtime.manifest.get' },
       });
     return undefined;
   }
-  if (params.expectedCheckoutName !== undefined && params.revision !== 3)
+  if (
+    params.expectedCheckoutName !== undefined &&
+    (params.revision === undefined || params.revision < 3)
+  )
     throw invalidAddMode('An expected checkout name needs revision 3.');
   const { startPoint, trackingRef, existingBranch } = params;
   if (
@@ -121,10 +121,6 @@ function admitAddMode(
     : { kind: 'startPoint', startPoint, trackingRef };
 }
 
-/**
- * Revision 3 (CAN-9221): the caller's checkout name must be the one the host's
- * records give for the add, or the add is refused before Git runs.
- */
 function assertExpectedCheckout(
   port: WorkerGitWorktreeWritePort,
   expected: string,
@@ -143,7 +139,6 @@ export function createWorkerGitWorktreeWriteHandlers(
     scope: WorkerGitWorktreeScope,
     context: CanopyHandlerContext,
     operation: 'add' | 'remove' | 'prune',
-    /** Runs once the caller and selection are admitted, before resolution. */
     admit: () => (port: WorkerGitWorktreeWritePort) => Promise<T>,
   ): Promise<T> => {
     if (!isWorkerGitWriteCaller(context.caller))
@@ -197,11 +192,20 @@ export function createWorkerGitWorktreeWriteHandlers(
         const expected = params.expectedCheckoutName;
         return async (port) => {
           if (expected !== undefined) assertExpectedCheckout(port, expected);
-          return {
-            branch: await (mode === undefined
-              ? port.add(params.branch, params.backgroundPriority)
-              : port.add(params.branch, params.backgroundPriority, mode)),
-          };
+          const added = await (mode === undefined
+            ? port.add(params.branch, params.backgroundPriority)
+            : port.add(params.branch, params.backgroundPriority, mode));
+          if (params.revision === 5)
+            return {
+              branch: added.branch,
+              created: added.created,
+              ...(added.created &&
+                added.commit !== undefined &&
+                OBJECT_ID.test(added.commit) && { commit: added.commit }),
+            };
+          return params.revision === 4
+            ? { branch: added.branch, created: added.created }
+            : { branch: added.branch };
         };
       }),
     'worker.git.worktree.remove': (params, context) =>

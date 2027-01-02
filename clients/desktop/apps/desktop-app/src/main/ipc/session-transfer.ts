@@ -26,8 +26,10 @@ import {
 } from '@canopy/protocol/canopy-core';
 import { getActiveDesktopRuntime } from '../canopy-runtime/desktop-runtime';
 import { LOCAL_DESKTOP_AUTHORITY_ID } from '../canopy-runtime/desktop-runtime-identity';
+import { runWithRemovalCheck } from '../canopy-runtime/removal-check-scope';
 import { preserveRuntimeCauseError } from '../canopy-runtime/runtime-cause-error';
 import { validateId } from '../lib/validation';
+import { remoteBridgeRemovalCheck } from '../remote-control/host/removal-authorization';
 import { registerIpcHandler } from './register';
 
 function transferCaller(grant: 'core.chat.read' | 'core.chat.write'): {
@@ -67,7 +69,6 @@ function transferKey(): string {
 export function registerSessionTransferHandlers(
   getWindow: () => BrowserWindow | null,
 ): void {
-  // The core transfer host resolves the main window itself.
   void getWindow;
   registerIpcHandler<[ChatSessionExportRequest], ChatSessionExportResponse>(
     IPC_CHANNELS.chatSessionExport,
@@ -129,29 +130,30 @@ export function registerSessionTransferHandlers(
   registerIpcHandler<
     [ChatSessionCloudExportDeleteRequest],
     ChatSessionCloudExportDeleteResponse
-  >(IPC_CHANNELS.chatSessionCloudExportDelete, async (_event, request) => {
+  >(IPC_CHANNELS.chatSessionCloudExportDelete, async (event, request) => {
+    const assertCanRemove = remoteBridgeRemovalCheck(event.sender);
+    assertCanRemove?.();
     validateId(request.exportId, 'exportId');
-    // One key per account and transfer: deleting again after a lost reply
-    // settles the first attempt instead of answering not_found (CAN-9908).
-    // Reuse the route's signed-in resolution so a cold storage outage stays
-    // unavailable rather than surfacing as a sign-in prompt.
     const { resolveChatTransferSignedInAccountId } =
       await import('../lib/daemon-chat-transfer-route');
     const accountId = await resolveChatTransferSignedInAccountId();
     const key = `session-transfer-delete-${createHash('sha256').update(`${accountId}\0${request.exportId}`).digest('hex')}`;
     await preserveRuntimeCauseError(
-      getActiveDesktopRuntime().instruction(
-        'core.chat.transfer.delete',
-        CoreChatTransferDeleteParamsSchema.parse({
-          transferId: request.exportId,
-          _meta: { idempotencyKey: key },
-        }),
-        {
-          caller: transferCaller('core.chat.write'),
-          // The key's account: the route refuses before forwarding when
-          // another account is signed in by then.
-          metadata: { idempotencyKey: key, expectedCloudAccountId: accountId },
-        },
+      runWithRemovalCheck(assertCanRemove, () =>
+        getActiveDesktopRuntime().instruction(
+          'core.chat.transfer.delete',
+          CoreChatTransferDeleteParamsSchema.parse({
+            transferId: request.exportId,
+            _meta: { idempotencyKey: key },
+          }),
+          {
+            caller: transferCaller('core.chat.write'),
+            metadata: {
+              idempotencyKey: key,
+              expectedCloudAccountId: accountId,
+            },
+          },
+        ),
       ),
     );
     return { deleted: true };
@@ -216,20 +218,24 @@ export function registerSessionTransferHandlers(
   registerIpcHandler<
     [ChatSessionImportDiscardRequest],
     ChatSessionImportDiscardResponse
-  >(IPC_CHANNELS.chatSessionImportDiscard, async (_event, request) => {
+  >(IPC_CHANNELS.chatSessionImportDiscard, async (event, request) => {
+    const assertCanRemove = remoteBridgeRemovalCheck(event.sender);
+    assertCanRemove?.();
     validateId(request.exportId, 'exportId');
     const key = transferKey();
     await preserveRuntimeCauseError(
-      getActiveDesktopRuntime().instruction(
-        'core.chat.transfer.import.discard',
-        CoreChatTransferImportDiscardParamsSchema.parse({
-          transferId: request.exportId,
-          _meta: { idempotencyKey: key },
-        }),
-        {
-          caller: transferCaller('core.chat.write'),
-          metadata: { idempotencyKey: key },
-        },
+      runWithRemovalCheck(assertCanRemove, () =>
+        getActiveDesktopRuntime().instruction(
+          'core.chat.transfer.import.discard',
+          CoreChatTransferImportDiscardParamsSchema.parse({
+            transferId: request.exportId,
+            _meta: { idempotencyKey: key },
+          }),
+          {
+            caller: transferCaller('core.chat.write'),
+            metadata: { idempotencyKey: key },
+          },
+        ),
       ),
     );
     return { discarded: true };

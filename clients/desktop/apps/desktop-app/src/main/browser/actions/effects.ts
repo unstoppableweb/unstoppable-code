@@ -5,7 +5,6 @@ import type {
 } from '@canopy/execution-engine/types/browser';
 import type { BrowserCdpSend } from './actionability';
 
-/** Baseline fields contain no form values or serialized DOM. */
 export interface BrowserEffectBaseline {
   url?: string;
   loaderId?: string;
@@ -15,34 +14,24 @@ export interface BrowserEffectBaseline {
 
 export interface BrowserEffectOptions {
   send: BrowserCdpSend;
-  sessionId?: string;
   before: BrowserEffectBaseline;
   waitMs?: number;
-  /** Bounds settle after dispatch completion, independently of the action phase. */
   timeoutMs?: number;
   mutationCount?: () => number;
-  /** Only transfers attributed to this action in its captured runtime. */
   getDownloads?: () => BrowserDownloadTransfer[];
   getPendingDialog?: () => BrowserJavaScriptDialog | undefined;
   signal?: AbortSignal;
   navigationStarted?: () => boolean;
   navigationCommitted?: () => boolean;
-  /** Dispatch completion, including time spent awaiting an already-open dialog. */
   startedAt?: number;
   lastMutationAt?: () => number | undefined;
   subscribeSettle?: (listener: () => void) => () => void;
   deliveryConfirmed?: () => boolean;
   deliveryDeadline?: number;
   pendingDialogCorrelationUntil?: () => number | undefined;
-  /**
-   * A target in a child frame: its document's focus counts too (the top
-   * document's stays on the frame), read through the retained target in
-   * its own session.
-   */
   focusDocument?: FocusDocument;
 }
 
-/** The retained target whose document's focus is read with the top's. */
 export interface FocusDocument {
   objectId: string;
   sessionId?: string;
@@ -79,10 +68,9 @@ export function sanitizeNavigationUrl(input: string): string | undefined {
 
 async function readNavigation(
   send: BrowserCdpSend,
-  sessionId?: string,
 ): Promise<{ url?: string; loaderId?: string }> {
   try {
-    const response = record(await send('Page.getFrameTree', {}, sessionId));
+    const response = record(await send('Page.getFrameTree', {}));
     const frame = record(record(response?.frameTree)?.frame);
     return {
       url: typeof frame?.url === 'string' ? frame.url : undefined,
@@ -94,7 +82,6 @@ async function readNavigation(
   }
 }
 
-/** The same path for the active element of `this`'s document. */
 const DOCUMENT_FOCUS_FUNCTION = `function() {
   const element = this.ownerDocument && this.ownerDocument.activeElement;
   if (!element) return '';
@@ -129,14 +116,12 @@ async function readDocumentFocus(
   }
 }
 
-/** The top document's focus, joined with a frame target's document's. */
 async function readFocus(
   send: BrowserCdpSend,
-  sessionId?: string,
   focusDocument?: FocusDocument,
 ): Promise<string | undefined> {
   const [top, frame] = await Promise.all([
-    readTopFocus(send, sessionId),
+    readTopFocus(send),
     focusDocument ? readDocumentFocus(send, focusDocument) : undefined,
   ]);
   if (!focusDocument) return top;
@@ -145,20 +130,13 @@ async function readFocus(
     : `${top}\u0000${frame}`;
 }
 
-async function readTopFocus(
-  send: BrowserCdpSend,
-  sessionId?: string,
-): Promise<string | undefined> {
+async function readTopFocus(send: BrowserCdpSend): Promise<string | undefined> {
   try {
     const response = record(
-      await send(
-        'Runtime.evaluate',
-        {
-          expression: `(${FOCUS_FUNCTION})()`,
-          returnByValue: true,
-        },
-        sessionId,
-      ),
+      await send('Runtime.evaluate', {
+        expression: `(${FOCUS_FUNCTION})()`,
+        returnByValue: true,
+      }),
     );
     const value = record(response?.result)?.value;
     return typeof value === 'string' ? value : undefined;
@@ -169,13 +147,12 @@ async function readTopFocus(
 
 export async function captureEffectBaseline(options: {
   send: BrowserCdpSend;
-  sessionId?: string;
   mutationCount?: () => number;
   focusDocument?: FocusDocument;
 }): Promise<BrowserEffectBaseline> {
   const [navigation, focus] = await Promise.all([
-    readNavigation(options.send, options.sessionId),
-    readFocus(options.send, options.sessionId, options.focusDocument),
+    readNavigation(options.send),
+    readFocus(options.send, options.focusDocument),
   ]);
   return {
     ...navigation,
@@ -184,7 +161,6 @@ export async function captureEffectBaseline(options: {
   };
 }
 
-/** One active deadline timer; notifications move the quiet deadline or unblock it. */
 function settle(options: BrowserEffectOptions): Promise<void> {
   if (options.signal?.aborted) return Promise.resolve();
   const startedAt = options.startedAt ?? Date.now();
@@ -235,8 +211,6 @@ function settle(options: BrowserEffectOptions): Promise<void> {
         options.navigationCommitted?.() !== true &&
         now < Math.min(startedAt + 2_000, timeoutCap);
       if (navigating) deadlines.push(Math.min(startedAt + 2_000, timeoutCap));
-      // Task files expose reads and waits, not a settle subscription. Check
-      // active transfers on the same single timer, even with DOM notifications.
       const downloadDeadline =
         startedAt + Math.max(0, options.timeoutMs ?? 5_000);
       if (
@@ -268,7 +242,6 @@ function settle(options: BrowserEffectOptions): Promise<void> {
         return;
       }
       let deadline = Math.min(...deadlines);
-      // Compatibility for callers without notifications; production is event-driven.
       if (navigating && !options.subscribeSettle)
         deadline = Math.min(deadline, now + 50);
       if (timerDeadline === deadline) return;
@@ -295,7 +268,6 @@ export async function collectBrowserEffects(
 ): Promise<BrowserActionEffects> {
   await settle(options);
   if (options.signal?.aborted) return {};
-  // A modal page cannot answer observational CDP reads until its dialog closes.
   const pendingDialog = options.getPendingDialog?.();
   if (pendingDialog) {
     const downloads = options.getDownloads?.();
@@ -305,8 +277,8 @@ export async function collectBrowserEffects(
     };
   }
   const [after, focus] = await Promise.all([
-    readNavigation(options.send, options.sessionId),
-    readFocus(options.send, options.sessionId, options.focusDocument),
+    readNavigation(options.send),
+    readFocus(options.send, options.focusDocument),
   ]);
   if (options.signal?.aborted) return {};
   const urlChanged =

@@ -21,13 +21,6 @@ import {
 import { AI_GATEWAY_ERROR_SCOPE } from './ai-gateway-copy';
 import { OrganizationAiGatewayLoading } from './ai-gateway-skeleton';
 
-/**
- * Settings → AI gateway for an organization's owners and admins: the gateway
- * the organization offers its members. Whether members must use only it is
- * a member policy, so that switch stays in Policies. Personal's gateway is
- * its owner's account gateway, so it reads and saves through the account
- * operations, which refuse a save once Personal changes.
- */
 export function OrganizationAiGatewaySection({
   detail,
 }: {
@@ -41,7 +34,6 @@ export function OrganizationAiGatewaySection({
   );
 }
 
-/** The gateway list (CAN-10012), where the server keeps lists. */
 function OrganizationAiGatewayList({
   detail,
 }: {
@@ -54,8 +46,6 @@ function OrganizationAiGatewayList({
     detail.name,
   );
   const personalAdapter = usePersonalAiGatewayAdapter(client, detail.id);
-  // The fallback single editor names the section itself; the list names it
-  // here, so the page has one section whichever shows.
   return (
     <AiGatewayListEditor
       key={detail.id}
@@ -83,7 +73,6 @@ function OrganizationAiGatewaySingle({
   );
   const personalAdapter = usePersonalAiGatewayAdapter(client, detail.id);
   const adapter = personal ? personalAdapter : organizationAdapter;
-  // `undefined` while loading; Personal reads `null` before a gateway exists.
   const [config, setConfig] = useState<
     AiGatewayEditorConfig | null | undefined
   >(undefined);
@@ -106,8 +95,6 @@ function OrganizationAiGatewaySingle({
       (loaded) => {
         if (cancelled) return;
         setConfig(loaded);
-        // The latest read wins: a failure kept from an earlier one (a desktop
-        // Settings page reads again each time it is shown) ends with it.
         setError(null);
       },
       (err: unknown) => {

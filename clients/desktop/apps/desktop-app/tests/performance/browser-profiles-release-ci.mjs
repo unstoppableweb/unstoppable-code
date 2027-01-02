@@ -1,9 +1,3 @@
-/**
- * Same-host production verification on hosted macOS or guarded physical Macs.
- * Local execution is qualification-only; no bypass, retries or stable switch.
- * Fresh headless studies use two independent checkouts: qualification is 33 driver
- * invocations; exploratory retains 66. No stable execution or acceptance.
- */
 import assert from 'node:assert/strict';
 import { spawn, execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -46,7 +40,6 @@ import {
   classifyReleaseReport,
 } from './browser-profiles-release-evidence.mjs';
 
-/** pnpm checkouts carry pnpm-lock.yaml; older (npm) checkouts package-lock.json. */
 async function stagePackageManager(root) {
   try {
     await lstat(path.join(root, 'pnpm-lock.yaml'));
@@ -111,8 +104,6 @@ const REVIEWED_RELEASE_OVERLAYS = Object.freeze({
   }),
   'apps/desktop-app/tests/electron/canopyApp.mjs':
     '32901c00d59424d256ae6d84e307da3204240d454a9a2c3a86f05e9ce92dde7a',
-  // CAN-8686: canopyApp.mjs imports the Workflow runs locator helper, absent
-  // from the frozen baseline; both stages install these reviewed bytes.
   'apps/desktop-app/tests/electron/workflowRunsSection.mjs': Object.freeze({
     original: null,
     installed:
@@ -142,22 +133,6 @@ const REVIEWED_RELEASE_OVERLAYS = Object.freeze({
     'f43372c5fd3486929f3e426ebd665d07b815b744f62d8f81331a3c816c12ae1d',
   'scripts/lib/e2e-harness-measurement.mjs': null,
 });
-const REVIEWED_FRAME_TRACE_DIAGNOSTIC_OVERLAYS = Object.freeze({
-  'apps/desktop-app/tests/performance/browser-profiles-release-run.mjs': {
-    original:
-      'ad9de48370ee82ba2d12b3df923f0535ded2c1d2bb2d63b9ce3080cdbce70003',
-    installed:
-      'a4c8f61e7752fbfa0869b1483fe957cc6ce43e09b5f9d97a27ab2981bd070a21',
-  },
-  'apps/desktop-app/tests/performance/diagnostics.mjs': {
-    original:
-      '401515b0ac2ffa36f8ceb8979044f987c79f12d9e517e600b107421f984a9120',
-    installed:
-      '1cb298b806a9e7159942cc06d0ccfd8eebb555e74599c08617703b5f6a14944b',
-  },
-});
-// Current diagnostic overlays keep the frozen historical contracts above.
-// Both measured stages install these exact reviewed helper bytes.
 const REVIEWED_CURRENT_DIAGNOSTIC_OVERLAYS = Object.freeze({
   'apps/desktop-app/tests/performance/diagnostics.mjs': Object.freeze({
     original:
@@ -217,24 +192,6 @@ export function assertReviewedReleaseOverlay(
       `Installed release helper bytes changed: ${file}`,
     );
 }
-export function assertReviewedFrameTraceDiagnosticOverlay(
-  file,
-  previousSha256,
-  installedSha256,
-) {
-  const identity = REVIEWED_FRAME_TRACE_DIAGNOSTIC_OVERLAYS[file];
-  assert(identity, `Unreviewed frame-trace diagnostic overlay: ${file}`);
-  assert.equal(
-    previousSha256,
-    identity.original,
-    `Original frame-trace diagnostic bytes changed: ${file}`,
-  );
-  assert.equal(
-    installedSha256,
-    identity.installed,
-    `Installed frame-trace diagnostic bytes changed: ${file}`,
-  );
-}
 export function assertProductionBootstrapImports(source, ts) {
   let productTargets = 0;
   function visit(node) {
@@ -274,8 +231,6 @@ export function assertProductionBootstrapImports(source, ts) {
 }
 export function comparablePackage(value) {
   const result = structuredClone(value);
-  // Reviewed delta: candidate adds --import tsx to this unit-test command.
-  // Every other script, dependency/workspace/override/pin/brand field must match.
   delete result.scripts['test:desktop-performance'];
   return result;
 }
@@ -285,17 +240,12 @@ const EXPLICIT_ENV = {
   CANOPY_SKIP_BINARY_STAGING_POSTINSTALL: 'true',
   CANOPY_CLOUD_BASE_URL: 'http://127.0.0.1:4011',
   CANOPY_E2E_BUILD: '0',
-  // Keep production initialization, opting in only to isolated test storage.
   CANOPY_TEST_DATA_OVERRIDES: '1',
   CANOPY_BRAND: 'canopy',
   CANOPY_RELEASE_FLAVOR: 'stable',
   CANOPY_RENDERER_SOURCEMAPS: 'false',
-  // Current builds no longer read Datadog configuration; the pinned historical
-  // baseline still does, so these keep its Datadog RUM and hidden maps off.
   CANOPY_DATADOG_ENABLED: 'false',
   CANOPY_DATADOG_SOURCEMAPS: 'false',
-  // Current builds never obfuscate; these keep the pinned historical baseline,
-  // which still reads them, building a comparable unobfuscated renderer.
   CANOPY_RENDERER_OBFUSCATION: 'false',
   CANOPY_RENDERER_OBFUSCATE_VENDOR: 'false',
   CANOPY_OLLAMA_ENABLED: 'true',
@@ -436,7 +386,6 @@ async function waitForGroupExit(pgid, graceMs) {
   }
   return true;
 }
-/** Signal only the dedicated group whose ID came from our own detached spawn. */
 async function cleanupOwnedGroup(pgid, termGraceMs, killGraceMs) {
   const record = {
     processGroupId: pgid ?? null,
@@ -473,7 +422,6 @@ async function cleanupOwnedGroup(pgid, termGraceMs, killGraceMs) {
 }
 export const WINDOWS_COMMAND_CLEANUP_ALLOWANCE_MS = 4 * 60_000;
 
-/** Pure launch description. Only the outer CLI retains workflow/tee writers. */
 export function commandLaunchPlan({
   platform = process.platform,
   executable,
@@ -626,8 +574,6 @@ async function runWindowsCommandProcess({
       ]);
     }
     if (!outcome) {
-      // Never abruptly terminate a Windows supervisor or its possibly reused PID.
-      // Only our private read endpoints are disposable; tee belongs to the CLI.
       cleanup.forwardingStreamsClosedAfterUnverifiedCleanup = true;
       for (const [read, destination] of forwarding) {
         read.unpipe(destination);
@@ -667,11 +613,6 @@ async function runWindowsCommandProcess({
   };
 }
 
-/**
- * Await command completion AND bounded owned-process-group teardown. A leader
- * exiting first never cancels descendant escalation. Separately detached app
- * descendants remain the Electron supervisor's responsibility.
- */
 export async function runCommandProcess({
   executable,
   args,
@@ -762,7 +703,6 @@ export async function runCommandProcess({
       descendantsAfterLeaderExit = processGroupExists(child.pid);
   } finally {
     clearTimeout(timeout);
-    // This await is deliberately independent of the leader close event.
     cleanup = await cleanupOwnedGroup(child.pid, termGraceMs, killGraceMs);
     signal?.removeEventListener('abort', interrupt);
   }
@@ -814,8 +754,6 @@ export function runtimeComparisonReasons(mode, actual, expected) {
     : [];
 }
 export function metricPermitsExploration(metric) {
-  // Both-zero is explicitly outside measurable relative comparisons; never
-  // turn positive candidate/zero baseline into automatic next-stage readiness.
   return metric.statistics.every((entry) =>
     [
       'within-10-percent-exploratory-point-estimate',
@@ -861,7 +799,6 @@ export async function sourceManifest(cwd) {
     ),
   ].sort();
   const result = {};
-  // Keep file descriptors bounded even for the full monorepo, on both stages.
   for (let offset = 0; offset < files.length; offset += 16) {
     checkTraversal();
     const entries = await Promise.all(
@@ -1275,7 +1212,6 @@ export function classifiedMetrics(mode, sample) {
   return result;
 }
 
-/** Planning evidence only. Complete finite failures provide observed costs, never qualified capacity. */
 export function qualificationCapacity(batch) {
   const classified = batch.schemaVersion === 3;
   const result = {
@@ -1751,14 +1687,13 @@ export async function prepareReleasePaths(
       }
     }
   }
-  await mkdir(output); // Atomic collision refusal; never reuse or merge populations.
+  await mkdir(output);
   return { workspace, roots, output };
 }
 
 export async function withReleaseInterruption(operation) {
   const interruption = new AbortController();
   const interrupt = (name) => {
-    // A late signal must fail the process even while evidence writes are finishing.
     process.exitCode = 1;
     interruption.abort(new Error(`Release study interrupted by ${name}`));
   };
@@ -1793,7 +1728,7 @@ async function main() {
 async function executeStudy(values, executionStartedAt, signal, owner) {
   const local = values.execution === 'local-physical';
   if (!local) {
-    requireHostedMac(); // Before all filesystem mutations and subprocesses.
+    requireHostedMac();
     assert.equal(process.version, 'v24.22.1');
     assert.equal(
       os.userInfo().username,
@@ -1826,7 +1761,6 @@ async function executeStudy(values, executionStartedAt, signal, owner) {
   const qualification = values.protocol === 'qualification';
   const deadlineMs = executionStartedAt + (qualification ? 90 : 320) * 60_000;
   signal.throwIfAborted();
-  // Local admission, preparation, studies, cleanup and finalization share 90 minutes.
   const workDeadlineMs = local ? deadlineMs - 5 * 60_000 : deadlineMs;
   traversalDeadline = workDeadlineMs;
   checkTraversal();
@@ -2229,7 +2163,6 @@ async function executeStudy(values, executionStartedAt, signal, owner) {
         await readFile(electronPackagePath, 'utf8'),
       );
       assert.equal(electronPackage.version, '42.3.0');
-      // pnpm lockfiles have no install-path map; check every workspace link.
       const links =
         manager.lockfile === 'pnpm-lock.yaml'
           ? (await readdir(path.join(root, 'node_modules', '@canopy'))).map(
@@ -2386,7 +2319,7 @@ async function executeStudy(values, executionStartedAt, signal, owner) {
       'browser-profiles-production-headless-preflight.mjs',
     ])
       await visit(DRIVER_ROOT + file);
-    await visit('demo-apps/seed-canopy-data.mjs'); // Spawned, not statically imported.
+    await visit('demo-apps/seed-canopy-data.mjs');
     for (const relative of [...files]
       .filter((file) => file.startsWith('demo-apps/'))
       .concat([
@@ -2473,8 +2406,6 @@ async function executeStudy(values, executionStartedAt, signal, owner) {
     batch.canonicalResponsivenessThresholds = RESPONSIVENESS_THRESHOLDS;
     assertNoLeftoverStudyProcesses();
     await verify('before-studies');
-    // Native prerequisites are retained separately and cannot consume/replace a
-    // warmup or any of the exact 33/66 scheduled driver invocations.
     const adapterSha256 = await hashFile(
       path.join(
         roots.candidate,
@@ -2668,8 +2599,6 @@ async function executeStudy(values, executionStartedAt, signal, owner) {
       process.stdout.write(
         `${ordinal + 1}/${batch.schedule.length} ${name}: ${attempt.status}\n`,
       );
-      // No retry or sample dropping. Ordinary gate failures remain and all finite
-      // studies continue sequentially. Integrity/timeout failures abort above.
     }
   } catch (error) {
     batch.fatalError = error.stack ?? String(error);
@@ -3047,7 +2976,6 @@ export async function persistReleaseFinalization(
     };
     await save();
     const artifacts = await manifest(output);
-    // The bounded interruption rewrite must not hash an earlier self-manifest.
     delete artifacts['artifact-manifest.json'];
     delete artifacts['finalization.json'];
     await saveJson('artifact-manifest.json', artifacts);
@@ -3067,10 +2995,6 @@ export async function persistReleaseFinalization(
   }
   try {
     await persist();
-    // A signal can arrive after analysis/report serialization, including during
-    // the last finalization.json write. Rewrite once with the latched failure.
-    // AbortSignal fires only once; repeated process signals cannot extend this
-    // bounded pass or change the latched evidence. Keep the original deadline.
     if (signal?.aborted && !interruptedOnEntry) await persist();
   } catch (error) {
     process.exitCode = 1;
@@ -3079,8 +3003,6 @@ export async function persistReleaseFinalization(
     batch.collectionComplete = false;
     batch.qualificationPassed = false;
     finalizeReleaseAnalysis(batch, analysis, qualification);
-    // One bounded best-effort failure rewrite. An unavailable destination cannot
-    // be repaired here; preserve the original error and never claim completion.
     try {
       await persist();
     } catch (failure) {

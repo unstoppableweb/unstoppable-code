@@ -1,6 +1,14 @@
-import { fork, type ChildProcess, type ForkOptions } from 'node:child_process';
+import {
+  execFileSync,
+  fork,
+  type ChildProcess,
+  type ForkOptions,
+} from 'node:child_process';
 import { join, resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import type { PlatformProcessInspection } from '@canopy/core-runtime';
+import { isBootIdentity } from '../boot-identity';
+import { removalCommandHost } from '../removal-commands';
 import { createProcessInspector } from '../supervision/inspect';
 import { windowsProcessObserver } from '../supervision/windows-process';
 import { NODE_SUPERVISION } from '../supervision/shared';
@@ -81,7 +89,6 @@ function nextMessage(child: ChildProcess): Promise<unknown> {
 }
 
 function forkObserver(): ChildProcess {
-  // fork forwards spawn options, but its types omit windowsHide.
   const options: ForkOptions & { windowsHide: boolean } = {
     execArgv: ['--import', 'tsx'],
     stdio: ['ignore', 'ignore', 'ignore', 'ipc'],
@@ -130,6 +137,25 @@ function requireRunning(
 }
 
 describe('native process incarnation identity', () => {
+  it('knows which start of the computer this is, the same in every process', () => {
+    const { bootId } = removalCommandHost();
+    expect(isBootIdentity(bootId)).toBe(true);
+    const module = pathToFileURL(resolve(__dirname, '../boot-identity.ts'));
+    const seen = execFileSync(
+      process.execPath,
+      [
+        '--import',
+        'tsx',
+        '--input-type=module',
+        '-e',
+        `const { readBootIdentity } = await import(${JSON.stringify(module.href)});
+         process.stdout.write(String(readBootIdentity()));`,
+      ],
+      { encoding: 'utf8', timeout: 12_000, windowsHide: true },
+    );
+    expect(seen).toBe(bootId);
+  });
+
   it('executes the source-relative observer in a fresh tsx ESM process', async () => {
     const child = forkObserver();
     child.on('error', () => {});
@@ -209,7 +235,6 @@ describe('native process incarnation identity', () => {
         kind: 'observed',
         results: [external, self],
       });
-      // Both IPC replies establish liveness independently of process inspection.
       expect(child.connected).toBe(true);
       expect(child.exitCode).toBeNull();
       child.send('exit');

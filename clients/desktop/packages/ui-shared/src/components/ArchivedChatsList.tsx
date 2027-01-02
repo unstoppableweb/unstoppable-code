@@ -42,11 +42,8 @@ import { SegmentedControl } from '../primitives/SegmentedControl';
 import { EmptyState } from '../primitives/StatusBlocks';
 import { Tooltip } from '../primitives/Tooltip';
 
-/** One archived chat, as its row in the full list shows it. */
 export interface ArchivedChatsListItem extends ArchivedChatsCardItem {
-  /** ISO timestamp the chat was archived. */
   readonly archivedAt: string;
-  /** ISO timestamp the chat was started. */
   readonly createdAt: string;
   readonly turnCount: number;
 }
@@ -55,7 +52,6 @@ export interface ArchivedChatsListProps {
   readonly items: readonly ArchivedChatsListItem[];
   readonly sort: ArchivedChatSort;
   readonly onSortChange: (sort: ArchivedChatSort) => void;
-  /** Open the chat's read-only transcript (the row itself). */
   readonly onOpen: (id: string) => void;
   readonly onRestore: (id: string) => void;
   readonly restoreDisabled?: boolean;
@@ -76,9 +72,7 @@ const FILTER_EMPTY_TITLES: Record<
 
 interface ArchivedChatsListRowProps {
   readonly item: ArchivedChatsListItem;
-  /** The short time beside the row, already formatted for the minute. */
   readonly timeLabel: string;
-  /** Full archived and started datetimes; empty renders no tooltip. */
   readonly timeTooltip: string;
   readonly onOpen: (id: string) => void;
   readonly onRestore: (id: string) => void;
@@ -86,13 +80,6 @@ interface ArchivedChatsListRowProps {
   readonly onSummarize?: (id: string) => void;
 }
 
-/**
- * One archived chat on the shared `ListRow`. The time sits in the trailing
- * slot and turns invisible (keeping its width) while the row is hovered,
- * focused or busy, where the Restore and Summarize tray takes its place.
- * Memoized on formatted strings, so a minute tick re-renders only the rows
- * whose label changed.
- */
 const ArchivedChatsListRow = memo(function ArchivedChatsListRow({
   item,
   timeLabel,
@@ -104,8 +91,6 @@ const ArchivedChatsListRow = memo(function ArchivedChatsListRow({
 }: ArchivedChatsListRowProps): JSX.Element {
   const busy = item.restoring === true || item.summarizing === true;
   const unread = item.unread === true;
-  // On a fine pointer the tray replaces the time; on touch the tray sits in
-  // the row beside it, so the time stays.
   const timeVisibility = busy
     ? 'invisible'
     : 'pointer-fine:group-hover/list-row:invisible pointer-fine:group-focus-within/list-row:invisible';
@@ -114,8 +99,6 @@ const ArchivedChatsListRow = memo(function ArchivedChatsListRow({
       timeTooltip === '' ? (
         item.meta
       ) : (
-        // The time is hidden while the row is hovered, so the full datetimes
-        // hang off the meta line, which stays visible.
         <Tooltip
           label={timeTooltip}
           delay="long"
@@ -138,7 +121,6 @@ const ArchivedChatsListRow = memo(function ArchivedChatsListRow({
             unread ? OPERATIONAL_STATUS_COLORS.unread.foreground : ''
           }`}
         >
-          {/* The title's dot carries unread, so the fallback stays neutral. */}
           {item.icon ?? <Dot tone="filter" />}
         </span>
       }
@@ -194,7 +176,6 @@ const ArchivedChatsListRow = memo(function ArchivedChatsListRow({
   );
 });
 
-/** Focuses the main press of the row for `id`, if it is mounted. */
 function focusRow(container: HTMLElement, id: string): boolean {
   for (const row of container.querySelectorAll<HTMLElement>(
     '[data-archived-chat-id]',
@@ -208,7 +189,6 @@ function focusRow(container: HTMLElement, id: string): boolean {
   return false;
 }
 
-/** Focuses the selected segment of the filter control. */
 function focusFilter(container: HTMLElement | null): void {
   if (container === null) return;
   const selected = container.querySelector<HTMLElement>(
@@ -217,15 +197,6 @@ function focusFilter(container: HTMLElement | null): void {
   (selected ?? container.querySelector<HTMLElement>('button'))?.focus();
 }
 
-/**
- * Every archived chat for a worktree: a search and sort row, an All /
- * Unread / Restorable filter with counts and Mark all as read, then the
- * chats under sticky date headers (for the date sorts). Each row shows when
- * the chat was archived (or started, under that sort); Restore and Summarize
- * replace the time on hover or focus. Pure display: the host supplies the
- * chats, their in-flight state and the sort; the query and the filter are
- * local, so they reset when the host unmounts the list.
- */
 export function ArchivedChatsList({
   items,
   sort,
@@ -244,8 +215,6 @@ export function ArchivedChatsList({
   const markAllPendingRef = useRef(false);
   const lastFocusedRef = useRef<{ id: string; index: number } | null>(null);
 
-  // Stable row callbacks, so the memoized rows ignore a host that passes
-  // fresh handlers on every render.
   const handlersRef = useRef({ onOpen, onRestore, onSummarize });
   useLayoutEffect(() => {
     handlersRef.current = { onOpen, onRestore, onSummarize };
@@ -275,17 +244,11 @@ export function ArchivedChatsList({
 
   const hasQuery = query.trim() !== '';
 
-  // A new view starts at the top of the list.
   useEffect(() => {
     const scroller = scrollerRef.current;
     if (scroller !== null) scroller.scrollTop = 0;
   }, [query, filter, sort]);
 
-  // Mark all as read unmounts once nothing is unread; keep keyboard focus in
-  // the dialog by handing it to the filter control. The host's call is fire
-  // and forget, so a failed mark leaves the request pending; only rescue
-  // focus that actually fell to the document, never take it from wherever
-  // the person has since moved (such as the transcript viewer).
   useEffect(() => {
     if (counts.unread > 0 || !markAllPendingRef.current) return;
     markAllPendingRef.current = false;
@@ -294,17 +257,11 @@ export function ArchivedChatsList({
     focusFilter(filterRef.current);
   }, [counts.unread]);
 
-  // A row can leave the list while it holds focus, such as an Unread row
-  // marked read from elsewhere. When its focus fell to the document (not when
-  // the person moved it, as into the transcript viewer), hand it to the row
-  // that took its place, the one before it, or the filter control.
   useLayoutEffect(() => {
     const last = lastFocusedRef.current;
     const scroller = scrollerRef.current;
     if (last === null || scroller === null) return;
     if (shownIds.includes(last.id)) return;
-    // Forget the row now, so a later focus loss (or a minute tick) never
-    // pulls focus back to the list long after the row left it.
     lastFocusedRef.current = null;
     const active = scroller.ownerDocument.activeElement;
     if (active !== null && active !== scroller.ownerDocument.body) return;
@@ -367,7 +324,6 @@ export function ArchivedChatsList({
             data-archived-chats-group={group.key}
           >
             {group.label === null ? null : (
-              // Opaque in the dialog card's own fill, so rows scroll under it.
               <p className="sticky top-0 z-10 flex h-7 items-end bg-card px-2 pb-1 text-xs fg-tertiary">
                 {group.label}
               </p>
@@ -468,7 +424,7 @@ export function ArchivedChatsList({
       <div
         ref={scrollerRef}
         onFocus={handleListFocus}
-        className="min-h-0 flex-1 overflow-y-auto overscroll-contain px-4 pb-4"
+        className="min-h-0 flex-1 overflow-y-auto overscroll-contain px-4 pb-4 focus-rings-inset"
       >
         {body}
       </div>

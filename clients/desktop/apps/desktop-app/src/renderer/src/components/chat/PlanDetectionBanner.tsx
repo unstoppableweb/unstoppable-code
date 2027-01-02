@@ -8,7 +8,11 @@ import type {
   TrackedPlanData,
 } from '@canopy/desktop-shared/types';
 import { useActivityStore } from '@/stores/activityStore';
-import { useGitHubStore } from '@/stores/githubStore';
+import {
+  chatFailurePlace,
+  failureDetails,
+  raiseActionFailure,
+} from '@/stores/actionFailureStore';
 import { getBaseName } from '@/lib/format';
 import { importDetectedPlan } from '@/lib/plans/import-detected-plan';
 import { importTrackedPlan } from '@/client/desktop-plan-client';
@@ -16,15 +20,9 @@ import { openTrackedPlan } from '@/lib/plans/open-tracked-plan';
 import { createTrackedPlanSourceLookup } from '@/lib/plans/tracked-plan-sources';
 import { useWorkspaceIsReadOnly } from '@/lib/workspace-access';
 
-// Stable empty reference so the Zustand selector below does not return a fresh
-// array each render (which would loop useSyncExternalStore — "Maximum update
-// depth exceeded") when no detections exist for this worktree yet.
 const EMPTY_DETECTED_PLANS: DetectedPlanEntry[] = [];
 const EMPTY_TRACKED_PLANS: TrackedPlanData[] = [];
 
-// Finds the tracked plan already made from a detection's file, if any. The
-// workspace id stands in for the worktree root so a plan imported from the
-// single-repo file root matches a detection stored under a root sentinel.
 function trackedPlanLookup(
   projectId: string,
   plans: readonly TrackedPlanData[],
@@ -59,13 +57,8 @@ export function PlanDetectionBanner({
   const ensureDetectedPlans = useActivityStore(
     (state) => state.ensureDetectedPlans,
   );
-  const addToast = useGitHubStore((state) => state.addToast);
   const [importing, setImporting] = useState(false);
-  // Set before the first await, so a second click that lands before the
-  // disabled button renders cannot start another import.
   const importingRef = useRef(false);
-  // Imported here even when the status update failed, so a second click can
-  // never import the same file twice.
   const [importedIds, setImportedIds] = useState<ReadonlySet<string>>(
     () => new Set(),
   );
@@ -75,9 +68,6 @@ export function PlanDetectionBanner({
     [entries, projectId, trackedPlans],
   );
 
-  // A plan detected before a relaunch is read back here: no layout keeps
-  // the Plans section, which reads it too, mounted. A task on another
-  // computer has no detected plans here, as its turns are never scanned.
   useEffect(() => {
     if (readOnly || isPairedComputerId(projectId)) return;
     void ensureDetectedPlans(projectId, worktreeId).catch(reportClientAppError);
@@ -103,9 +93,6 @@ export function PlanDetectionBanner({
     importingRef.current = true;
     setImporting(true);
     try {
-      // The file may have been imported another way since it was detected;
-      // open that plan rather than import a duplicate. The inventory is only
-      // loaded once the Plans section has shown this worktree.
       if (!useActivityStore.getState().trackedPlanInventoryLoaded[key]) {
         await useActivityStore
           .getState()
@@ -119,8 +106,6 @@ export function PlanDetectionBanner({
         latest.detectedPlans[key] ?? EMPTY_DETECTED_PLANS,
       )(entry);
       if (existingPlanId) {
-        // Same outcome as a fresh import: the host tells this chat the plan
-        // is tracked (CAN-9225), before the banner counts it imported.
         await importTrackedPlan({
           projectId,
           worktreeId,
@@ -152,12 +137,12 @@ export function PlanDetectionBanner({
         );
       }
     } catch (err: unknown) {
-      addToast(
-        err instanceof Error ? err.message : 'Failed to import plan',
-        'error',
-        undefined,
-        { projectId, worktreeId, caught: err },
-      );
+      raiseActionFailure(chatFailurePlace({ projectId, worktreeId, chatId }), {
+        source: 'chat-plan-import',
+        message: "Couldn't import the plan.",
+        ...failureDetails(err),
+        retry: () => handleTrack(entry),
+      });
     } finally {
       importingRef.current = false;
       setImporting(false);

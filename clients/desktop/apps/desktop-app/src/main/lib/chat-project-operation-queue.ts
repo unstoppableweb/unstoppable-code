@@ -32,26 +32,13 @@ export interface WorkspaceMutationCancellation {
 }
 
 export interface WorkspaceMutationQueueOptions {
-  /** Cancellation signal for callers waiting in the queue. */
   cancellation?: WorkspaceMutationCancellation;
-  /**
-   * Maximum time in milliseconds a queued mutation waits for its turn before
-   * rejecting with {@link WorkspaceMutationBusyError}. Defaults to `Infinity`
-   * in {@link serializeWorkspaceMutation} (so post-effect and background steps
-   * never abort mid-workflow) and
-   * {@link DEFAULT_WORKSPACE_MUTATION_QUEUE_DEADLINE_MS} in
-   * {@link serializeChatProjectOperation}. Pass `Infinity` to wait without a
-   * deadline.
-   */
   deadlineMs?: number;
 }
 
 type QueueOutcome<T> = { status: 'ran'; value: T } | { status: 'abandoned' };
 
 const workspaceMutationTails = new Map<string, Promise<void>>();
-// Shared services can be called from an already serialized IPC operation.
-// Preserve that operation's queue ownership so nested service boundaries do
-// not enqueue behind themselves and deadlock.
 const activeWorkspaceMutation = new AsyncLocalStorage<boolean>();
 
 function resolveQueueOptions(
@@ -82,7 +69,6 @@ function resolveQueueOptions(
   return { cancellation, deadlineMs };
 }
 
-/** Whether the caller runs inside `serializeWorkspaceMutation`. */
 export function ownsWorkspaceMutation(): boolean {
   return activeWorkspaceMutation.getStore() === true;
 }
@@ -141,9 +127,6 @@ export async function serializeWorkspaceMutation<T>(
     if (workspaceMutationTails.get(key) === tail)
       workspaceMutationTails.delete(key);
   };
-  // Cancellation and deadline expiry release only the waiting caller. Keep its
-  // queue position until the predecessor settles and the abandoned callback is
-  // skipped so write ordering and recovery stay intact.
   const tail = outcome.then(removeTail, removeTail);
   workspaceMutationTails.set(key, tail);
 

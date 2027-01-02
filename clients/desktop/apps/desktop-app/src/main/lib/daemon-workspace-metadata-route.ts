@@ -16,9 +16,9 @@ import {
   CoreWorkspaceRepositoryAddParamsSchema,
   CoreWorkspaceRepositoryAddResultSchema,
   CoreWorkspaceRepositoryRemoveParamsSchema,
+  CORE_WORKSPACE_UPDATE_ISSUE_TRACKER_REVISION,
   CORE_WORKSPACE_UPDATE_REQUIRE_KIND_REVISION,
   CoreWorkspaceUpdateParamsSchema,
-  CoreWorkspaceUpdateResultSchema,
   MUTATION_FENCE_RESERVED_WORKSPACE_IDS,
   type CanopyCallerDescriptor,
   type CanopyErrorPayload,
@@ -37,29 +37,6 @@ import type { ElectronDaemonClient } from '../canopy-runtime/electron-daemon-hos
 import { KeyedAsyncLock } from './keyed-async-lock';
 import { isWritableScope, READ_ONLY_SCOPE_ERROR } from './read-only-scope';
 
-/**
- * The W5 workspace metadata saves Electron main sends to the daemon
- * (CAN-9912). Since CAN-5761 the daemon is the only process that applies
- * `workspace_index`, `workspace_manifest` and `worktree_list`; this moves
- * the decision too. The daemon's hosted metadata module (W7a-3) serves
- * them: general metadata saves use `core.workspace.write` on every same-user
- * connection, while `core.workspace.repository.add` also requires the
- * launching desktop's proven-peer marker (`core.workspace.repository.write`)
- * and checks peer proof before send so an attached-not-spawned desktop stays
- * in process cleanly.
- *
- * `core.workspace.update` and `core.workspace.reorder` are daemon-only
- * (CAN-9912 C1, `sendStrict`): a window's or Remote Control bridge's save and
- * a forwarded wire call are sent, and nothing ever runs in process for them.
- * For plan detection, private memory and repository membership, only this
- * computer's own windows use main's session. Fresh saves refuse an outage
- * before dispatch as `unavailable` with `same_request`. A repository add
- * with a previously uncertain send keeps its key and selection instead.
- * Organization sync, Remote Control, non-window callers, unselected hosts
- * and daemons that do not offer the operation keep their in-process path.
- */
-
-/** Which hosts send these saves to the daemon. macOS, Linux and Windows. */
 export const DAEMON_WORKSPACE_METADATA_PLATFORMS: Readonly<
   Record<PlatformOperatingSystem, boolean>
 > = {
@@ -68,10 +45,6 @@ export const DAEMON_WORKSPACE_METADATA_PLATFORMS: Readonly<
   win32: true,
 };
 
-/**
- * Which hosts send `core.workspace.repository.add` to the daemon (CAN-9912).
- * Uses the owner credential's desktop peer proof on macOS, Linux and Windows.
- */
 export const DAEMON_WORKSPACE_REPOSITORY_ADD_PLATFORMS: Readonly<
   Record<PlatformOperatingSystem, boolean>
 > = {
@@ -80,7 +53,6 @@ export const DAEMON_WORKSPACE_REPOSITORY_ADD_PLATFORMS: Readonly<
   win32: true,
 };
 
-/** The operations this route sends, each to the daemon's hosted module. */
 export const DAEMON_WORKSPACE_METADATA_OPERATIONS = [
   'core.workspace.update',
   'core.workspace.reorder',
@@ -114,30 +86,19 @@ export interface DaemonWorkspaceMetadataClient {
 }
 
 export interface DaemonWorkspaceMetadataRouteOptions {
-  /** Test-only; production reads the host's platform. */
   readonly platform?: PlatformOperatingSystem | null;
-  /** False while the daemon is latched unreachable: no attach is tried. */
   readonly reachable?: () => boolean;
-  /** Main's own session; throws an unreachable daemon as such. */
   readonly session: () => Promise<DaemonWorkspaceMetadataClient>;
-  /** Why an error means no daemon was reached, or null. */
   readonly unreachableReason: (
     error: unknown,
   ) => BackgroundServiceUnreachableReason | null;
   readonly onFallback?: (reason: BackgroundServiceUnreachableReason) => void;
-  /**
-   * Whether the attached daemon session proved it is the launching desktop's
-   * peer (required for `core.workspace.repository.add`). Defaults to true when
-   * omitted in unit tests.
-   */
   readonly isRepositoryAddPeerProven?: (
     client: DaemonWorkspaceMetadataClient,
   ) => boolean;
-  /** Called with each routed save's settlement, so shutdown can wait for it. */
   readonly track?: (pending: Promise<unknown>) => void;
 }
 
-/** One typed send of an operation on a session, with its call options. */
 export type DaemonWorkspaceMetadataCall = (
   client: DaemonWorkspaceMetadataClient,
   options: {
@@ -146,39 +107,24 @@ export type DaemonWorkspaceMetadataCall = (
   },
 ) => Promise<unknown>;
 
-/** A sent save's answer, or `null` when the save stays in process. */
 export interface DaemonWorkspaceMetadataRoute {
   send(
     operation: DaemonWorkspaceMetadataOperation,
     call: DaemonWorkspaceMetadataCall,
     idempotencyKey?: string,
-    /** False only for a repository add whose earlier send may have committed. */
     failClosed?: boolean,
   ): Promise<{ readonly result: unknown } | null>;
-  /**
-   * The daemon-only send of `core.workspace.update` and
-   * `core.workspace.reorder` (CAN-9912 C1): never kept in process. A host
-   * that isn't selected, an unreachable daemon or one that doesn't offer the
-   * operation (or `revision`) refuses with nothing sent; a lost answer is
-   * refused as "may have been saved". `idempotencyKey` is the caller's own,
-   * kept for a same-key retry; without one each save mints a fresh key.
-   */
   sendStrict(
     operation: DaemonWorkspaceMetadataStrictOperation,
     call: DaemonWorkspaceMetadataCall,
-    options?: {
-      readonly idempotencyKey?: string;
-      readonly revision?: number;
-    },
+    options?: { readonly revision?: number },
   ): Promise<unknown>;
 }
 
-/** The operations main never decides in process (CAN-9912 C1). */
 export type DaemonWorkspaceMetadataStrictOperation =
   | 'core.workspace.update'
   | 'core.workspace.reorder';
 
-/** The host's platform, or null where it can't be read. */
 export function hostPlatform(): PlatformOperatingSystem | null {
   try {
     return hostPlatformOperatingSystem();
@@ -187,7 +133,6 @@ export function hostPlatform(): PlatformOperatingSystem | null {
   }
 }
 
-/** A typed daemon or runtime error's payload, else null. */
 export function payloadOf(error: unknown): CanopyErrorPayload | null {
   return error instanceof CanopyClientError ||
     error instanceof CanopyOperationError
@@ -195,24 +140,12 @@ export function payloadOf(error: unknown): CanopyErrorPayload | null {
     : null;
 }
 
-/**
- * The answer to a save the daemon may have applied. No IPC caller can resend
- * the route's own key, so the hint is to refresh before deciding again: a
- * relative move made twice would move twice.
- */
 const maybeSaved = new WeakSet<object>();
 
-/** True for the route's own "may have been saved" refusal. */
 export function mayHaveBeenSaved(error: unknown): boolean {
   return typeof error === 'object' && error !== null && maybeSaved.has(error);
 }
 
-/**
- * Main's own "may have been saved" for a window's or bridge's save
- * (CAN-10226). It never crosses the wire, so the operations' declared codes
- * don't list it. The IPC boundary presents it as
- * `external.project_change_maybe_saved`, the refresh-first copy.
- */
 export const WORKSPACE_METADATA_OUTCOME_UNKNOWN_CODE =
   'core.workspace.metadata.outcomeUnknown';
 
@@ -239,10 +172,6 @@ function mayHaveCompleted(
   return error;
 }
 
-/**
- * A save of several parts that failed after an earlier part committed: the
- * project may have changed, so the caller refreshes before deciding again.
- */
 export function partlySaved(cause: unknown): unknown {
   const payload = payloadOf(cause);
   if (payload?.code === WORKSPACE_METADATA_OUTCOME_UNKNOWN_CODE) return cause;
@@ -267,11 +196,6 @@ export function partlySaved(cause: unknown): unknown {
   return error;
 }
 
-/**
- * The kinds the daemon's metadata commands refuse with before deciding. The
- * client's own cancelled, deadline and internal errors, and an unavailable or
- * exhausted host, leave the outcome unknown.
- */
 const DEFINITE_REFUSAL_KINDS: ReadonlySet<CanopyErrorPayload['kind']> = new Set(
   [
     'invalid_argument',
@@ -285,7 +209,6 @@ const DEFINITE_REFUSAL_KINDS: ReadonlySet<CanopyErrorPayload['kind']> = new Set(
   ],
 );
 
-/** A refusal that decided nothing: a refusal kind not asking for a same-key retry. */
 export function isDefiniteRefusal(payload: CanopyErrorPayload): boolean {
   return (
     DEFINITE_REFUSAL_KINDS.has(payload.kind) &&
@@ -293,7 +216,6 @@ export function isDefiniteRefusal(payload: CanopyErrorPayload): boolean {
   );
 }
 
-/** Constructing the route makes no daemon contact. */
 export function createDaemonWorkspaceMetadataRoute(
   options: DaemonWorkspaceMetadataRouteOptions,
 ): DaemonWorkspaceMetadataRoute {
@@ -316,25 +238,17 @@ export function createDaemonWorkspaceMetadataRoute(
     const isRepositoryAdd = operation === OP_REPOSITORY_ADD;
     const opSelected = isRepositoryAdd ? repositoryAddSelected : selected;
     if (!strict && !opSelected) return Promise.resolve(null);
-    // Tracked from here, before the session attach, so shutdown's drain
-    // also waits for a save still opening its session.
     const pending = (async (): Promise<{
       readonly result: unknown;
     } | null> => {
-      // A forwarded wire call's refusal keeps the wire's own payload.
-      const coded = strict && !sameKey;
-      if (strict && !opSelected) throw daemonUnserved(operation, coded);
+      if (strict && !opSelected) throw daemonUnserved(operation);
       const client = await acquireDaemonSession(
         options,
         failClosed,
         strict ? key : undefined,
-        coded ? WORKSPACE_METADATA_DAEMON_UNAVAILABLE_CODE : undefined,
+        strict ? WORKSPACE_METADATA_DAEMON_UNAVAILABLE_CODE : undefined,
       );
       if (!client) return null;
-      // A daemon without W5 events composes no metadata commands, and an
-      // attached session without desktop peer proof cannot run peer-only
-      // `core.workspace.repository.add` (for example a reopened Windows
-      // desktop before CAN-6986 owner handover): stay in process before send.
       if (
         !client.manifest.has('operations', operation) ||
         (minRevision !== undefined &&
@@ -343,10 +257,9 @@ export function createDaemonWorkspaceMetadataRoute(
         (isRepositoryAdd &&
           options.isRepositoryAddPeerProven?.(client) === false)
       ) {
-        if (strict) throw daemonUnserved(operation, coded);
+        if (strict) throw daemonUnserved(operation);
         return null;
       }
-      // A fresh key per save (or the retained/forwarded key).
       const sendKey = key ?? randomUUID();
       try {
         return {
@@ -357,7 +270,6 @@ export function createDaemonWorkspaceMetadataRoute(
         };
       } catch (error) {
         const payload = payloadOf(error);
-        // This refusal decides nothing about an earlier uncertain add.
         if (
           !strict &&
           payload?.kind === 'not_found' &&
@@ -367,14 +279,8 @@ export function createDaemonWorkspaceMetadataRoute(
           if (!failClosed) throw mayHaveCompleted(sendKey, true);
           throw daemonUnavailable('lease_lapsed');
         }
-        // A typed refusal keeps its payload, so a revision conflict still
-        // tells the renderer to refresh. Anything else after the send, a
-        // malformed answer included, may have been applied.
         if (payload !== null && isDefiniteRefusal(payload))
           throw new CanopyOperationError(payload);
-        // The same key's first attempt still holds its reservation: the
-        // daemon's typed answer tells the caller to retry that key; the
-        // outcome is unknown, so main refreshes as for a lost answer.
         if (strict && payload?.code === 'core.workspace.requestInProgress') {
           const inProgress = new CanopyOperationError(payload);
           maybeSaved.add(inProgress);
@@ -383,7 +289,7 @@ export function createDaemonWorkspaceMetadataRoute(
         throw mayHaveCompleted(
           sendKey,
           sameKey,
-          coded ? WORKSPACE_METADATA_OUTCOME_UNKNOWN_CODE : undefined,
+          strict ? WORKSPACE_METADATA_OUTCOME_UNKNOWN_CODE : undefined,
         );
       }
     })();
@@ -408,20 +314,14 @@ export function createDaemonWorkspaceMetadataRoute(
         call,
         true,
         true,
-        strict.idempotencyKey ?? randomUUID(),
-        strict.idempotencyKey !== undefined,
+        randomUUID(),
+        false,
         strict.revision,
       ).then((sent) => sent?.result);
     },
   };
 }
 
-/**
- * Main's own session for a send, shared by the W5 metadata and conversion
- * routes. A latch or unreachable session refuses a fresh save. For an
- * uncertain repository add, null lets the caller report the earlier send
- * with its retained key. Unclassified errors propagate unchanged.
- */
 export async function acquireDaemonSession<C>(
   options: {
     readonly reachable?: () => boolean;
@@ -450,16 +350,9 @@ export async function acquireDaemonSession<C>(
   }
 }
 
-/**
- * Main's own pre-send refusal of a strict metadata save (`core.workspace.update`
- * or `.reorder`) while the daemon is latched or unreachable (CAN-10226). It
- * never crosses the wire, so the operations' declared codes don't list it. The
- * IPC boundary presents it as `external.background_service_unavailable`.
- */
 export const WORKSPACE_METADATA_DAEMON_UNAVAILABLE_CODE =
   'core.workspace.metadata.daemonUnavailable';
 
-/** Nothing was sent: the daemon could not be reached. */
 function daemonUnavailable(
   reason: BackgroundServiceUnreachableReason | 'latched' | 'lease_lapsed',
   idempotencyKey?: string,
@@ -482,43 +375,26 @@ function daemonUnavailable(
   });
 }
 
-/**
- * Main's own pre-send refusal of a window's or bridge's strict metadata save
- * (`core.workspace.update` or `.reorder`) that the attached daemon doesn't
- * serve, or not at the revision the save needs, such as an older daemon that
- * survived an update (CAN-10226). It never crosses the wire. The IPC boundary
- * presents it as `external.background_service_unavailable`, whose repair step
- * is restarting the app, never as a defect.
- */
 export const WORKSPACE_METADATA_DAEMON_UNSERVED_CODE =
   'core.workspace.metadata.daemonUnserved';
 
-/** Nothing was sent: this daemon (or host) does not serve the save. */
 function daemonUnserved(
   operation: DaemonWorkspaceMetadataOperation | 'core.workspace.plugins.update',
-  coded = false,
 ): CanopyOperationError {
   return new CanopyOperationError({
     kind: 'capability_unavailable',
-    ...(coded && { code: WORKSPACE_METADATA_DAEMON_UNSERVED_CODE }),
-    // A coded refusal's details copy matches its catalog Restart step: after
-    // an update the app is current and the attached daemon is the old part.
-    message: coded
-      ? "Couldn't save this project change with this background service. Restart the app and try again."
-      : "Couldn't save this project change with this background service. Update the app and try again.",
-    details: { operation, ...(coded && { effects: 'none' }) },
+    code: WORKSPACE_METADATA_DAEMON_UNSERVED_CODE,
+    message:
+      "Couldn't save this project change with this background service. Restart the app and try again.",
+    details: { operation, effects: 'none' },
     retry: RETRY_NEVER,
   });
 }
 
-/**
- * The same coded refusal for a Cowork save's explicit default plugins
- * (CAN-10263), so every part of `chat-project:update` presents one outage.
- */
 export function daemonSaveUnserved(
   operation: 'core.workspace.plugins.update',
 ): CanopyOperationError {
-  return daemonUnserved(operation, true);
+  return daemonUnserved(operation);
 }
 
 let active: DaemonWorkspaceMetadataRoute | null = null;
@@ -534,16 +410,10 @@ interface RepositoryAddAttempt {
   sent: boolean;
 }
 
-/** Uncertain repository adds keep their key and selection across immediate retries. */
 const repositoryAddAttempts = new Map<string, RepositoryAddAttempt>();
 
 const repositoryChanges = new KeyedAsyncLock();
 
-/**
- * Window commands share retry state across dispatchers. Keep the receipt
- * lookup, send, invalidation and add notification in the same workspace turn.
- * Never redirect a queued save to a replacement route or a local writer.
- */
 export function withWorkspaceRepositoryChange<T>(
   request: {
     workspaceId: string;
@@ -562,10 +432,6 @@ export function withWorkspaceRepositoryChange<T>(
   });
 }
 
-/**
- * A removal invalidates the workspace's old receipts. Before an add, expire
- * settled attempts and find the oldest eviction candidate for a new identity.
- */
 function pruneRepositoryAddAttempts(removedFrom?: string): string | undefined {
   const now = Date.now();
   let oldest: string | undefined;
@@ -582,7 +448,6 @@ function pruneRepositoryAddAttempts(removedFrom?: string): string | undefined {
   return oldest;
 }
 
-/** Composition owns the route; an older registration cannot clear a newer one. */
 export function registerDaemonWorkspaceMetadataRoute(
   route: DaemonWorkspaceMetadataRoute,
 ): () => void {
@@ -596,15 +461,6 @@ export function registerDaemonWorkspaceMetadataRoute(
   };
 }
 
-/**
- * Whether a save may take the route: the local window's own, for a
- * writable workspace the daemon's fence does not reserve. Everything else,
- * including a keyed retry, keeps its in-process call and its own refusals.
- * So does a repository change the org sync keeps on the organization
- * (`organizationSynced`, the sync's own decision from the read it pushes
- * by): the daemon refuses an organization's multi-repo project, and the
- * sync must push the change (CAN-9912).
- */
 function routable(
   caller: CanopyCallerDescriptor | undefined,
   workspaceIds: readonly string[],
@@ -634,22 +490,12 @@ function sha256Json(value: readonly unknown[]): string {
   return createHash('sha256').update(JSON.stringify(value)).digest('hex');
 }
 
-/**
- * The callers whose `core.workspace.update`, `core.workspace.reorder` (CAN-9912
- * C1), `core.workspace.retention.update` (CAN-4414) and Cowork explicit
- * default plugins (`chat-project:update`, CAN-10263) IPC saves main sends:
- * its own windows and, under Ruling 19:32 (R1), a Remote Control bridge main
- * already admitted for the channel. Both reach the daemon on main's own
- * session with `core.workspace.write`, which every same-user connection
- * holds; neither gains a save it lacked.
- */
 export function isDaemonIpcSaveSender(
   caller: CanopyCallerDescriptor | undefined,
 ): caller is CanopyCallerDescriptor {
   return isRemoteBridgeCaller(caller) || isDaemonRoutableWindowCaller(caller);
 }
 
-/** A paired controller's caller on its bridge, as main derives it. */
 function isRemoteBridgeCaller(
   caller: CanopyCallerDescriptor | undefined,
 ): caller is CanopyCallerDescriptor {
@@ -662,11 +508,6 @@ function isRemoteBridgeCaller(
   );
 }
 
-/**
- * Main's own checks before a strict send: the route is registered, and each
- * workspace is writable and not one the daemon's fence reserves. A refusal
- * here sends nothing.
- */
 function admitStrict(
   workspaceIds: readonly string[],
 ): DaemonWorkspaceMetadataRoute {
@@ -696,7 +537,6 @@ function admitStrict(
   return active;
 }
 
-/** A caller that is neither this computer's window nor a Remote Control bridge. */
 export function refuseSender(): CanopyOperationError {
   return new CanopyOperationError({
     kind: 'permission_denied',
@@ -705,11 +545,6 @@ export function refuseSender(): CanopyOperationError {
   });
 }
 
-/**
- * A wire caller's key, scoped to its principal: main sends every forwarded
- * call on its own session, where the daemon's receipts would otherwise share
- * one principal (A13), so two callers' equal keys never replay each other.
- */
 export function forwardedIdempotencyKey(
   caller: Pick<CanopyCallerDescriptor, 'principalId'>,
   idempotencyKey: string,
@@ -721,82 +556,12 @@ export function forwardedIdempotencyKey(
   ]);
 }
 
-/**
- * `core.workspace.update`, decided only by the daemon (CAN-9912 C1).
- * `idempotencyKey` is a wire caller's forwarded key; an IPC save mints its
- * own. A wire caller reads the result, the workspace as the decision left
- * it, so `readResult` parses it inside the send: a malformed answer is
- * refused as "may have been saved". An IPC save never reads it.
- */
-export async function sendWorkspaceUpdate(
-  request: WorkspaceUpdateRequest,
-): Promise<unknown> {
-  return admitWorkspaceUpdateSend(request)();
-}
-
-interface WorkspaceUpdateRequest {
-  workspaceId: string;
-  patch: Record<string, unknown>;
-  expectedRevision?: number;
-  requireKind?: 'cowork';
-  idempotencyKey?: string;
-  readResult?: boolean;
-}
-
-/**
- * Main's checks of a `core.workspace.update` and its wire params, with nothing
- * sent; the send this returns admits the route again when it runs.
- */
-function admitWorkspaceUpdateSend(
-  request: WorkspaceUpdateRequest,
-): () => Promise<unknown> {
-  admitStrict([request.workspaceId]);
-  const params = CoreWorkspaceUpdateParamsSchema.safeParse({
-    workspaceId: request.workspaceId,
-    ...revision(request.expectedRevision),
-    ...(request.requireKind !== undefined && {
-      requireKind: request.requireKind,
-    }),
-    patch: request.patch,
-    // The schema requires a key; the client replaces `_meta` with the
-    // route's own call metadata, so this one only validates the shape.
-    _meta: { idempotencyKey: randomUUID() },
-  });
-  if (!params.success) throw unsendable();
-  return () =>
-    admitStrict([request.workspaceId]).sendStrict(
-      OP_UPDATE,
-      async (client, options) => {
-        const result = await client.instruction(
-          'core.workspace.update',
-          params.data,
-          options,
-        );
-        return request.readResult === true
-          ? CoreWorkspaceUpdateResultSchema.parse(result)
-          : result;
-      },
-      {
-        ...(request.idempotencyKey !== undefined && {
-          idempotencyKey: request.idempotencyKey,
-        }),
-        // A daemon that predates `requireKind` is refused as unserved, never
-        // sent the save without its kind check.
-        ...(request.requireKind !== undefined && {
-          revision: CORE_WORKSPACE_UPDATE_REQUIRE_KIND_REVISION,
-        }),
-      },
-    );
-}
-
-/** An id the reorder wire can name (the desktop `validateId` charset). */
 function isWireWorkspaceId(workspaceId: string): boolean {
   return CoreWorkspaceReorderParamsSchema.shape.activeWorkspaceId.safeParse(
     workspaceId,
   ).success;
 }
 
-/** A save the wire cannot carry: refused before anything is sent. */
 function unsendable(): CanopyOperationError {
   return new CanopyOperationError({
     kind: 'invalid_argument',
@@ -806,30 +571,21 @@ function unsendable(): CanopyOperationError {
   });
 }
 
-/**
- * `core.workspace.reorder`, decided only by the daemon (CAN-9912 C1): a
- * move, or the sidebar save's whole order (schema revision 2, sent only to a
- * daemon that advertises it).
- */
-export async function sendWorkspaceReorder(
-  request: CoreWorkspaceReorderRequest & { idempotencyKey?: string },
+async function sendWorkspaceReorder(
+  request: CoreWorkspaceReorderRequest,
 ): Promise<void> {
-  const { idempotencyKey, ...asked } = request;
-  // A legacy id the wire can't name (CAN-7357) takes no slot and keeps its
-  // place, as an unlisted workspace does; it never blocks the others' move.
   const wire: CoreWorkspaceReorderRequest =
-    'workspaceOrder' in asked
+    'workspaceOrder' in request
       ? {
-          ...asked,
-          workspaceOrder: asked.workspaceOrder.filter(isWireWorkspaceId),
+          ...request,
+          workspaceOrder: request.workspaceOrder.filter(isWireWorkspaceId),
         }
       : {
-          ...asked,
+          ...request,
           visibleWorkspaceIds:
-            asked.visibleWorkspaceIds.filter(isWireWorkspaceId),
+            request.visibleWorkspaceIds.filter(isWireWorkspaceId),
         };
   const whole = 'workspaceOrder' in wire;
-  // Nothing named that the wire can carry: nothing to move.
   if (whole && wire.workspaceOrder.length === 0) return;
   const route = admitStrict(
     whole
@@ -842,19 +598,10 @@ export async function sendWorkspaceReorder(
     OP_REORDER,
     (client, options) =>
       client.instruction('core.workspace.reorder', params.data, options),
-    {
-      ...(idempotencyKey !== undefined && { idempotencyKey }),
-      ...(whole && { revision: CORE_WORKSPACE_REORDER_ORDER_REVISION }),
-    },
+    whole ? { revision: CORE_WORKSPACE_REORDER_ORDER_REVISION } : {},
   );
 }
 
-/**
- * Admits a window's or Remote Control bridge's `core.workspace.update` IPC
- * save with nothing sent (the sender, the scope, the route and the wire
- * params) and returns its send, so a save of several parts can refuse before
- * any part writes (CAN-10226).
- */
 export function admitWorkspaceUpdate(
   request: {
     workspaceId: string;
@@ -865,10 +612,30 @@ export function admitWorkspaceUpdate(
   caller: CanopyCallerDescriptor | undefined,
 ): () => Promise<unknown> {
   if (!isDaemonIpcSaveSender(caller)) throw refuseSender();
-  return admitWorkspaceUpdateSend(request);
+  admitStrict([request.workspaceId]);
+  const params = CoreWorkspaceUpdateParamsSchema.safeParse({
+    workspaceId: request.workspaceId,
+    ...revision(request.expectedRevision),
+    ...(request.requireKind !== undefined && {
+      requireKind: request.requireKind,
+    }),
+    patch: request.patch,
+    _meta: { idempotencyKey: randomUUID() },
+  });
+  if (!params.success) throw unsendable();
+  return () =>
+    admitStrict([request.workspaceId]).sendStrict(
+      OP_UPDATE,
+      (client, options) =>
+        client.instruction('core.workspace.update', params.data, options),
+      params.data.patch.issueTracker !== undefined
+        ? { revision: CORE_WORKSPACE_UPDATE_ISSUE_TRACKER_REVISION }
+        : request.requireKind !== undefined
+          ? { revision: CORE_WORKSPACE_UPDATE_REQUIRE_KIND_REVISION }
+          : {},
+    );
 }
 
-/** A window's or Remote Control bridge's `core.workspace.update` IPC save. */
 export async function routeWorkspaceUpdate(
   request: {
     workspaceId: string;
@@ -880,7 +647,6 @@ export async function routeWorkspaceUpdate(
   return admitWorkspaceUpdate(request, caller)();
 }
 
-/** A window's or Remote Control bridge's `core.workspace.reorder` IPC save. */
 export function routeWorkspaceReorder(
   request: CoreWorkspaceReorderRequest,
   caller: CanopyCallerDescriptor | undefined,
@@ -889,7 +655,6 @@ export function routeWorkspaceReorder(
   return sendWorkspaceReorder(request);
 }
 
-/** `core.workspace.planDetection.update`: true when the daemon took it. */
 export async function routeWorkspacePlanDetectionUpdate(
   request: {
     workspaceId: string;
@@ -917,10 +682,6 @@ export async function routeWorkspacePlanDetectionUpdate(
   return sent !== null;
 }
 
-/**
- * `core.workspace.privateMemory.update`: the daemon's decided choice, or
- * `null` when the save stays in process.
- */
 export async function routeWorkspacePrivateMemoryUpdate(
   request: {
     workspaceId: string;
@@ -938,25 +699,20 @@ export async function routeWorkspacePrivateMemoryUpdate(
     privateMemory: request.privateMemory,
   });
   if (!params.success) return null;
-  const sent = await route.send(
-    OP_PRIVATE_MEMORY,
-    // Parsed inside the send, so a malformed answer to a save the daemon
-    // applied is refused as "may have been saved".
-    async (client, options) =>
-      CoreWorkspacePrivateMemoryUpdateResultSchema.parse(
-        await client.instruction(
-          'core.workspace.privateMemory.update',
-          params.data,
-          options,
-        ),
+  const sent = await route.send(OP_PRIVATE_MEMORY, async (client, options) =>
+    CoreWorkspacePrivateMemoryUpdateResultSchema.parse(
+      await client.instruction(
+        'core.workspace.privateMemory.update',
+        params.data,
+        options,
       ),
+    ),
   );
   return sent === null
     ? null
     : CoreWorkspacePrivateMemoryUpdateResultSchema.parse(sent.result);
 }
 
-/** Both projections send the same path-free selection. Only a retry reuses it. */
 export function workspaceRepositoryAddParams(
   request: {
     workspaceId: string;
@@ -980,12 +736,6 @@ export function workspaceRepositoryAddParams(
   });
 }
 
-/**
- * `core.workspace.repository.add`: the daemon's decided repository, or `null`
- * when the add stays in process. Organization-owned multi-repo projects stay
- * on main's org-sync path (`organizationSynced`, CAN-9912). Uncertain sends
- * keep their key and selection id so an identical retry replays the decision.
- */
 export async function routeWorkspaceRepositoryAdd(
   request: {
     workspaceId: string;
@@ -1049,8 +799,6 @@ export async function routeWorkspaceRepositoryAdd(
   try {
     const sent = await route.send(
       OP_REPOSITORY_ADD,
-      // Parsed inside the send, so a malformed answer after a daemon decision
-      // is refused as "may have been saved" with same_idempotency_key.
       async (client, options) => {
         attempt.sent = true;
         parsed = CoreWorkspaceRepositoryAddResultSchema.parse(
@@ -1072,9 +820,6 @@ export async function routeWorkspaceRepositoryAdd(
       !attempt.sent,
     );
     if (sent === null) {
-      // Once an earlier attempt reached the wire, a retry that finds the
-      // daemon restarting or unreachable must never fall back in process or
-      // discard the retained idempotency key.
       if (attempt.sent) throw mayHaveCompleted(attempt.key, true);
       return null;
     }
@@ -1105,11 +850,6 @@ export function workspaceRepositoryRemoveParams(request: {
   });
 }
 
-/**
- * `core.workspace.repository.remove`: true when the daemon took it. An
- * organization's multi-repo project, as the org sync decided it
- * (`organizationSynced`), keeps its removal in process (CAN-9912).
- */
 export async function routeWorkspaceRepositoryRemove(
   request: {
     workspaceId: string;
@@ -1139,12 +879,10 @@ export async function routeWorkspaceRepositoryRemove(
         ),
       );
     } catch (error) {
-      // Only a removal that may have committed can invalidate a prior add.
       if (mayHaveBeenSaved(error)) pruneRepositoryAddAttempts(workspaceId);
       throw error;
     }
   }
-  // The daemon answered or the caller will proceed with a local removal.
   pruneRepositoryAddAttempts(workspaceId);
   return sent !== null;
 }

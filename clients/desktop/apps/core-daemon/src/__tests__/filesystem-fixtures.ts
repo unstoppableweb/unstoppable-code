@@ -93,10 +93,6 @@ export function worktreeHome(dataRoot: string, workspaceId: string): string {
   );
 }
 
-/**
- * Real tracking records: single-repo, multi-repo and Cowork, plus Personal,
- * two organization owners and one malformed owner, with a custom index policy.
- */
 export async function seedFilesystemRecords(dataRoot: string): Promise<void> {
   const tracked: [string, string][] = [
     ['single', 'single-repo'],
@@ -184,19 +180,11 @@ export async function seedFilesystemRecords(dataRoot: string): Promise<void> {
   );
 }
 
-/**
- * Which config files Git reads, not which repository it uses: kept so Jest's
- * unsigned global config still applies to test commits (CAN-6349).
- */
 const GIT_CONFIG_SOURCE_KEYS = new Set([
   'GIT_CONFIG_GLOBAL',
   'GIT_CONFIG_NOSYSTEM',
 ]);
 
-/**
- * This process's environment without `GIT_*`, so a test run from a Git hook
- * never points Git at the enclosing repository.
- */
 export function gitFreeEnvironment(): Record<string, string | undefined> {
   return Object.fromEntries(
     Object.entries(process.env).filter(
@@ -205,10 +193,6 @@ export function gitFreeEnvironment(): Record<string, string | undefined> {
   );
 }
 
-/**
- * Makes the single worktree a real Git repository: `dist/` and `*.log` are
- * ignored, and `node_modules` is excluded only by the built-in index policy.
- */
 export async function initGitRepository(
   dataRoot: string,
   env: Record<string, string | undefined> = gitFreeEnvironment(),
@@ -227,7 +211,6 @@ export type FakeGit = GitIgnoreHostPort & {
   readonly listings: GitIgnoredListingRequest[];
 };
 
-/** A Git ignore port for tests only; production composes the real host. */
 export function fakeGit(
   behavior: (request: GitIgnoreCheckRequest) => Promise<Set<string>> = () =>
     Promise.resolve(new Set(['dist'])),
@@ -264,7 +247,6 @@ export function directoryInputsFor(
   });
 }
 
-/** Resolves once the request is aborted, rejecting with its reason. */
 export function untilAborted(request: GitIgnoreCheckRequest): Promise<never> {
   return new Promise((_resolve, reject) => {
     const abort = (): void => {
@@ -276,14 +258,12 @@ export function untilAborted(request: GitIgnoreCheckRequest): Promise<never> {
   });
 }
 
-/** A repository reader for graphs whose tests run no Git query. */
 export const UNAVAILABLE_GIT_READER: GitRepositoryReader = {
   read: () => Promise.reject(new GitRepositoryReadError('git_unavailable')),
   selectExecutable: () =>
     Promise.reject(new GitRepositoryReadError('git_unavailable')),
 };
 
-/** The daemon's recorded `worker.git` hosts over `dataRoot`'s records. */
 export function gitHostsFor(
   dataRoot: string,
   authorityId: string,

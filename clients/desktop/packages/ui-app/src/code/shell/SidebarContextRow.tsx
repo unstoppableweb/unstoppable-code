@@ -47,134 +47,46 @@ import {
 import type { SidebarContextInvitations } from './usePendingOrganizationInvitations';
 import { ROLE_LABEL } from '../../settings/organization/team-role-label';
 
-/**
- * The selected context's actions under the switcher's context list
- * (CAN-4057): Invite teammates, Feed, Statistics, the organization's AI
- * Credits, and Organization settings, after Create an organization at the
- * end of the context list (CAN-4554). Which rows show is decided by
- * {@link resolveSidebarContextActions}, never by which callbacks the host
- * passes; the callbacks only say how the host opens each destination.
- */
 export interface SidebarContextOrgScopedActions {
-  /**
-   * Whether account identity is authenticated and non-guest. Defaults to true
-   * for hosts mounted only for authenticated users; false hides every action
-   * even if an independently loaded membership snapshot has not cleared yet,
-   * except Create an organization when the host passes `onSignIn`.
-   */
   readonly authenticated?: boolean;
-  /**
-   * External ID of the viewer's personal organization; `null` while loading,
-   * for guests, and before it is provisioned (Personal then has only Create
-   * an organization).
-   */
   readonly personalOrganizationId: string | null;
-  /** AI Credits are on for this viewer: an OWNER or ADMIN gets the organization's AI Credits row. */
   readonly creditsVisible: boolean;
-  /** Organization digests are on for this viewer: an organization gets the Digests row. */
   readonly digestsVisible?: boolean;
-  /** Your own digests are on for this viewer: Personal gets the Digests row. */
   readonly personalDigestsVisible?: boolean;
-  /**
-   * The host's current page path. While it shows one of these actions'
-   * pages (Timeline, Statistics, Digests) for the selected context, the
-   * trigger is the sidebar's current row and that action is marked current,
-   * since those pages have no other place in the sidebar.
-   */
   readonly currentPath?: string | null;
-  /** Opens a hosted page path; the menu has already closed. */
   readonly onOpenPath: (path: string) => void;
-  /**
-   * Signed out or a guest: Create an organization stays in the menu, says to
-   * sign in first, and opens sign-in (CAN-9597). Omitted ⇒ no row.
-   */
   readonly onSignIn?: () => void;
-  /** Opens the Create a team flow from Personal; omitted ⇒ no row. */
   readonly onCreateTeam?: () => void;
-  /** Opens the invite dialog for an organization; omitted ⇒ no row. */
   readonly onInviteToTeam?: (
     organization: WorkspaceContextOrganization,
   ) => void;
-  /**
-   * The organization pool's balance, read by the host. The row asks for a
-   * fresh read each time it mounts (the menu mounts rows only while open) and
-   * shows the number only when it belongs to the organization the row opens.
-   */
   readonly credits?: {
     readonly organizationId: string;
     readonly balanceCredits: number | null;
     readonly refresh: () => void;
-    /**
-     * A billing source other than AI Credits can carry the viewer's work
-     * now, so a zero pool needs no purchase and the row is left out. The
-     * same fact the account menu's row reads. Defaults to `false`.
-     */
     readonly otherBillingSourceReady?: boolean;
   };
 }
 
-/**
- * The Personal/organization switcher at the top of the sidebar (CAN-2953,
- * CAN-4053, CAN-4057), on both the web portal and the desktop sidebar. Dumb by
- * design: the host supplies the current context and the organizations the
- * account belongs to, and receives the selection; it never grants access,
- * because selecting a context is a navigation fact only.
- *
- * An account with no organizations still gets the row, on Personal with
- * Personal's actions; whether to mount it at all is
- * `sidebarContextSwitcherAvailable`.
- */
 export interface SidebarContextRowProps {
   readonly context: WorkspaceContext;
   readonly organizations: readonly WorkspaceContextOrganization[];
   readonly onSelect: (context: WorkspaceContext) => void;
-  /** The selected context's actions under the context list (CAN-4057). */
   readonly orgScoped: SidebarContextOrgScopedActions;
-  /** Told each time the menu opens or closes. */
   readonly onOpenChange?: (open: boolean) => void;
-  /** Disables the trigger while a switch is in flight. */
   readonly disabled?: boolean;
-  /**
-   * `footer` (default) is a plain row, menu opening upward. `top` sits above
-   * New task with no surface at rest, so it never reads as a second selected
-   * row; hover, keyboard focus and the open menu wash it with `bg-subtle`. It
-   * keeps the rows' 32px height, uses the 16px text style, and opens downward.
-   */
   readonly placement?: 'footer' | 'top';
-  /**
-   * Contexts with work left running, unread, or interrupted (CAN-2959),
-   * keyed `'personal'` or by organization id. Each other context in the set
-   * gets the unread-blue dot on its menu row, and the trigger carries one dot
-   * so the user knows to open the menu. The current context never shows a
-   * dot: its work is already on screen.
-   */
   readonly contextsWithUpdates?: ReadonlySet<string>;
-  /**
-   * Pending organization invitations (CAN-3672), from
-   * `usePendingOrganizationInvitations`. A nonempty list gets an Invitations
-   * group after the organizations, and the trigger the unread-blue dot with
-   * the count in its accessible name. The row asks for a fresh read each
-   * time the menu opens. Omitted, or `orgScoped.authenticated` false: no
-   * group and no cue.
-   */
   readonly invitations?: SidebarContextInvitations;
-  /**
-   * Re-enter the desktop sidebar's instant-feedback scope by name, as the
-   * account row's menu does: the menu portals out of the sidebar's subtree.
-   */
   readonly menuInstantInteractions?: boolean;
   readonly testIds?: {
     readonly row?: string;
     readonly menu?: string;
     readonly optionPersonal?: string;
-    /** Prefix for organization options; the organization id is appended. */
     readonly optionOrganizationPrefix?: string;
-    /** The organization AI Credits row; `-balance` is appended for its pill. */
     readonly credits?: string;
     readonly organizationSettings?: string;
-    /** The trigger's other-context updates dot. */
     readonly attentionDot?: string;
-    /** Prefix for a menu row's updates dot; `personal` or the id is appended. */
     readonly activityPrefix?: string;
   };
 }
@@ -186,22 +98,15 @@ interface NamedOrganization {
 
 interface OrganizationOption<T extends NamedOrganization> {
   readonly organization: T;
-  /** Secondary text shown only when another organization shares the name. */
   readonly secondary: string | null;
 }
 
-/** Trailing id characters used to tell two same-named organizations apart. */
 const IDENTITY_SUFFIX_LENGTH = 6;
 
 function identitySuffix(id: string): string {
   return id.replace(/-/g, '').slice(-IDENTITY_SUFFIX_LENGTH);
 }
 
-/**
- * Organizations sorted by name, with a secondary identity only where two
- * display names collide. Exported for tests and for hosts that render the
- * same list elsewhere (account menu, command palette).
- */
 export function buildOrganizationOptions<T extends NamedOrganization>(
   organizations: readonly T[],
 ): OrganizationOption<T>[] {
@@ -228,20 +133,14 @@ export function buildOrganizationOptions<T extends NamedOrganization>(
     }));
 }
 
-/** `1 pending invitation`, `2 pending invitations`. */
 function pendingInvitationsPhrase(count: number): string {
   return `${count} pending ${count === 1 ? 'invitation' : 'invitations'}`;
 }
 
-/** The attention a context row carries: its updates. */
 interface ContextAttention {
   readonly updated: boolean;
 }
 
-/**
- * Each context's attention by key. The current context carries none: its
- * work is already on screen.
- */
 function contextAttention(
   currentKey: string,
   contextsWithUpdates: ReadonlySet<string> | undefined,
@@ -251,18 +150,10 @@ function contextAttention(
   });
 }
 
-/** A menu row's accessible name: name, then `has updates`. */
 function contextOptionLabel(name: string, attention: ContextAttention): string {
   return [name, ...(attention.updated ? ['has updates'] : [])].join(', ');
 }
 
-/**
- * The trigger's accessible name and whether it carries the attention dot:
- * the current context, then other contexts with updates, then pending
- * invitations. Personal first, then organizations in menu order, as the
- * menu lists them. Only listed contexts count, so an unknown key never adds
- * an unnamed suffix or a stray dot.
- */
 function contextTriggerLabel(
   currentLabel: string,
   options: readonly OrganizationOption<NamedOrganization>[],
@@ -301,10 +192,6 @@ function UpdatesDot({ testId }: { readonly testId: string }): JSX.Element {
   );
 }
 
-/**
- * A context's 16px glyph: the person icon for Personal, the organization's
- * logo, or the building icon when it has none (or its logo fails to load).
- */
 export function SidebarContextGlyph({
   kind,
   logoUrl,
@@ -345,7 +232,6 @@ export function SidebarContextGlyph({
   );
 }
 
-/** The switcher's actions for a context, by the shared role policy. */
 function contextActions(
   context: WorkspaceContext,
   organizations: readonly WorkspaceContextOrganization[],
@@ -381,7 +267,6 @@ export function SidebarContextRow({
   const setOpen = (next: boolean): void => {
     setOpenState(next);
     if (next !== open) onOpenChange?.(next);
-    // Every open re-reads, even an empty list: invitations arrive by email.
     if (next && !open) invitations?.refresh();
   };
   const [declining, setDeclining] = useState<IncomingTeamInvitation | null>(
@@ -423,8 +308,6 @@ export function SidebarContextRow({
     triggerRef.current?.focus();
   };
 
-  // The dialog lives only while its invitation is listed for this account;
-  // a refresh or account change that drops it never sends a stale decline.
   const declineBusy =
     declining !== null &&
     invitations?.pending?.inviteId === declining.id &&
@@ -499,12 +382,10 @@ export function SidebarContextRow({
           aria-haspopup="menu"
           aria-controls={open ? menuId : undefined}
           aria-label={triggerLabel}
-          // The row stands for the page on screen when it is one of the
-          // context's own pages (Timeline, Statistics, Digests).
           aria-current={currentPage === null ? undefined : 'page'}
-          presentation={
-            atTop ? 'sidebar-context-picker-top' : 'sidebar-context-picker-row'
-          }
+          {...(atTop
+            ? { presentation: 'sidebar-context-picker-top' }
+            : { presentation: 'sidebar-nav', appearance: {} })}
         >
           <span
             className={
@@ -611,12 +492,6 @@ export function SidebarContextRow({
   );
 }
 
-/**
- * A failed or unavailable invitation response. In the menu it is a status
- * line (with Open organizations as a menu row after an accepted invitation
- * whose organization could not open); under the closed trigger it keeps its
- * own Dismiss button, so the message outlives the menu and its last row.
- */
 function InvitationAlert({
   error,
   onReview,
@@ -685,7 +560,6 @@ function InvitationAlert({
   );
 }
 
-/** The organization a row names, with its team or role when names repeat. */
 function invitationLabels(
   items: readonly IncomingTeamInvitation[],
 ): Map<string, string> {
@@ -711,13 +585,6 @@ function invitationLabels(
   );
 }
 
-/**
- * The Invitations group (CAN-3672): each pending invitation's organization
- * and offered role, then its actions as compact menu items. Accept waits for
- * the response with the menu open, so a failure stays beside its row; an
- * invitation with enforced settings offers Review, which opens the consent
- * flow in Settings > Organizations instead of answering it here.
- */
 function ContextInvitationItems({
   invitations,
   onClose,
@@ -737,8 +604,6 @@ function ContextInvitationItems({
       {items.length > 0 ? <MenuLabel>Invitations</MenuLabel> : null}
       {items.map((invite) => {
         const label = labels.get(invite.id) ?? invite.organizationName;
-        // Usage-data prohibitions only turn the member's own telemetry off,
-        // so they alone need no review before joining.
         const needsReview = (invite.enforcedSettings ?? []).some((org) =>
           org.policies.some((policy) => policy.kind !== 'usage-data'),
         );
@@ -844,27 +709,16 @@ function ContextInvitationItems({
 export interface SidebarContextMenuItemsProps {
   readonly context: WorkspaceContext;
   readonly organizations: readonly WorkspaceContextOrganization[];
-  /** Called only when the choice differs from the current context. */
   readonly onSelect: (context: WorkspaceContext) => void;
-  /** See {@link SidebarContextRowProps.orgScoped}. */
   readonly orgScoped: SidebarContextOrgScopedActions;
-  /** Closes the host menu; called before any row's action. */
   readonly onClose: () => void;
-  /** See {@link SidebarContextRowProps.contextsWithUpdates}. */
   readonly contextsWithUpdates?: ReadonlySet<string>;
-  /** See {@link SidebarContextRowProps.invitations}. */
   readonly invitations?: SidebarContextInvitations;
-  /** Opens the decline confirmation outside the menu; omitted ⇒ no Decline. */
   readonly onRequestDecline?: (invite: IncomingTeamInvitation) => void;
-  /** Disables the context options while a switch is in flight. */
   readonly disabled?: boolean;
   readonly testIds?: SidebarContextRowProps['testIds'];
 }
 
-/**
- * The organization pool's AI Credits row. Mounting (opening the menu) asks
- * the host for a fresh balance; so does a host target change while it is open.
- */
 function ContextCreditsMenuItem({
   organizationId,
   credits,
@@ -886,19 +740,12 @@ function ContextCreditsMenuItem({
       density="row"
       balanceCredits={current?.balanceCredits ?? null}
       onSelect={onSelect}
-      // No purchase fact reaches this row (an ADMIN sees the pool but only
-      // its OWNER funds it, and purchase grants are the billing page's), so
-      // a zero pool keeps its pill rather than offering Buy credits.
       otherBillingSourceReady={current?.otherBillingSourceReady === true}
       data-testid={testId}
     />
   );
 }
 
-/**
- * The selected context's actions, in their fixed order, after a divider when
- * at least one shows. See {@link SidebarContextOrgScopedActions}.
- */
 function ContextOrgScopedItems({
   actions,
   orgScoped,
@@ -944,8 +791,6 @@ function ContextOrgScopedItems({
   ) {
     return null;
   }
-  // The actions take the action-menu rows (small text, tertiary icons); the
-  // context choices above keep the picker's own rows and checkmarks.
   return (
     <>
       <MenuDivider />
@@ -1010,11 +855,6 @@ function ContextOrgScopedItems({
   );
 }
 
-/**
- * The context switcher's menu rows: Personal, the organizations by name, any
- * pending invitations, Create an organization, then the selected context's
- * actions after a divider ({@link SidebarContextOrgScopedActions}).
- */
 export function SidebarContextMenuItems({
   context,
   organizations,
@@ -1089,8 +929,6 @@ export function SidebarContextMenuItems({
             key={organization.id}
             role="menuitemradio"
             aria-checked={selected}
-            // Spell out the identity suffix and the updates dot, which the
-            // visible spans carry without separators or text.
             aria-label={
               needsAttention
                 ? contextOptionLabel(name, attention)

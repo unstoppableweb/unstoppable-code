@@ -23,11 +23,6 @@ export {
   createInactiveTelemetrySharingCloudAccountPort,
 };
 
-/**
- * Grant added only to the launching desktop's proven peer connection when the
- * daemon serves `core.config.telemetrySharing.enable` (CAN-9905 / CAN-6997).
- * Never granted to ordinary same-user peers, renderer windows, or remote clients.
- */
 export const DAEMON_TELEMETRY_SHARING_CALLER_GRANTS: Readonly<
   CanopyCallerDescriptor['grants']
 > = [CORE_CONFIG_TELEMETRY_SHARING_GRANTS.write];
@@ -43,10 +38,6 @@ export interface CreateDaemonTelemetrySharingModuleOptions {
   readonly now?: () => Date;
 }
 
-/**
- * `core.config.telemetrySharing.enable` over the daemon's preferences document
- * and CAN-6997 cloud-account custody seam (CAN-9905).
- */
 export function createDaemonTelemetrySharingModule(
   options: CreateDaemonTelemetrySharingModuleOptions,
 ): RuntimeModule {

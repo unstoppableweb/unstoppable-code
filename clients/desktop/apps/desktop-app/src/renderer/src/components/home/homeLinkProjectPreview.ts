@@ -5,12 +5,6 @@ import { useProjectsStore } from '@/stores/projectsStore';
 import type { HomeLinkTargetState } from './homeLinkTarget';
 import { isHomeCloudTarget } from './homeScope';
 
-/**
- * What the Home project picker shows while a pasted link proposes a
- * destination other than the current selection (CAN-3606). Display only:
- * the composer's real selection is untouched, so dismissing the link brings
- * the picker straight back.
- */
 export type HomeLinkProjectPreview =
   | { kind: 'existing-project'; workspaceId: string }
   | { kind: 'create-project'; repositoryLabel: string };
@@ -30,10 +24,7 @@ export function homeLinkProjectPreview({
   workspaceSelectionExplicit,
   projects,
 }: HomeLinkProjectPreviewInput): HomeLinkProjectPreview | null {
-  // A cloud project never previews a local link destination (CAN-6757).
   if (mode !== 'chat' || isHomeCloudTarget(workspaceId)) return null;
-  // A code project the user picked always wins over the link; the chip asks
-  // them to resolve any mismatch instead.
   const selected = projects.find((project) => project.id === workspaceId);
   if (
     workspaceSelectionExplicit &&

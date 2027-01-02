@@ -5,35 +5,13 @@ import { FeedbackModal } from '../feedback/FeedbackModal';
 
 export interface EmptyCompletionRecoveryNoticeProps {
   recovery: EmptyCompletionRecoveryView;
-  /** Nudges the same provider session to finish the turn. */
   onResume: () => void;
-  /** Re-sends the turn's original prompt. Hidden when it cannot be recovered. */
   onRetry: () => void;
-  /** True while either send is in flight. */
   busy?: boolean;
-  /** Post-action failure text. */
   error?: string | null;
-  /** Closes the notice. The host shows it again for the next empty turn. */
   onDismiss?: () => void;
 }
 
-/**
- * The recovery state for a turn the provider called complete while producing
- * nothing (CAN-2307). Before this, such a turn rendered as a plain success
- * with only its "Completed in M:SS" row, which is indistinguishable from a
- * turn that worked.
- *
- * Action order follows the Notice contract — alternatives first, the single
- * recommended action last (rightmost). `Resume` is the recommendation because
- * it continues the SAME provider session: the agent sees whatever it already
- * did and picks up from there, so a tool call that already ran is not issued
- * a second time. `Try again` re-sends the original prompt into that session,
- * which is the right move when nothing ran at all and the wrong one once the
- * turn has started touching things — hence the extra line when it did.
- *
- * There is deliberately no automatic retry. The turn may have left work
- * half-finished that the app cannot see, so re-running it is the user's call.
- */
 export function EmptyCompletionRecoveryNotice({
   recovery,
   onResume,

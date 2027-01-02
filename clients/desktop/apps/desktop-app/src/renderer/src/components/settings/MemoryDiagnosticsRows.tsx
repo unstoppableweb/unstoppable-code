@@ -9,17 +9,9 @@ import { SettingsRow, SettingsSubRow } from './SettingsLayout';
 
 interface MemoryReportRowProps {
   readonly enabled: boolean;
-  /**
-   * The switch's save has not committed yet. Main applies the preference to
-   * the service on commit, so a report requested sooner would be refused.
-   */
   readonly saving?: boolean;
 }
 
-/**
- * Starts a report through the shared flow, whose confirmation and progress
- * overlay are mounted at the app root, and shows the newest report.
- */
 export function MemoryReportRow({
   enabled,
   saving = false,
@@ -41,9 +33,6 @@ export function MemoryReportRow({
   useEffect(() => {
     mountedRef.current = true;
     let active = true;
-    // Read on every run. Settings keeps this page while another is shown and
-    // runs this again when it comes back: an answer kept from the first run
-    // would put an older report over one made since.
     void window.api.memoryDiagnostics
       .getStatus()
       .then((status) => {

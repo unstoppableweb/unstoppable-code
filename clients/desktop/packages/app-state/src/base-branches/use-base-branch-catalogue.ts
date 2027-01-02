@@ -7,22 +7,14 @@ export type BaseBranchCatalogueStatus = 'idle' | 'loading' | 'ready' | 'error';
 
 export interface UseBaseBranchCatalogueOptions {
   readonly workspaceId: string | null;
-  /** The host's gate (capability, workspace type, refusal); false clears. */
   readonly enabled: boolean;
 }
 
 export interface UseBaseBranchCatalogueResult {
   readonly status: BaseBranchCatalogueStatus;
-  /** The last completed catalogue for {@link catalogueWorkspaceId}. */
   readonly catalogue: RemoteControlWorktreeBranchesListResult | null;
-  /**
-   * The workspace {@link catalogue} was read for. It can trail the requested
-   * workspace for one render, so compare before deriving anything from it.
-   */
   readonly catalogueWorkspaceId: string | null;
-  /** The last failed read; a failed refresh keeps the prior catalogue. */
   readonly error: unknown;
-  /** Re-reads unless a read is in flight, the hook is disabled or no workspace is set. */
   readonly refresh: () => void;
 }
 
@@ -40,11 +32,6 @@ const IDLE: CatalogueState = {
   error: null,
 };
 
-/**
- * New Task's branch bases for one workspace (`worktree.baseBranches`). Reads
- * when enabled and on each workspace change, drops answers that arrive after
- * the workspace changes, the hook is disabled or the consumer unmounts.
- */
 export function useBaseBranchCatalogue(
   options: UseBaseBranchCatalogueOptions,
 ): UseBaseBranchCatalogueResult {
@@ -52,13 +39,11 @@ export function useBaseBranchCatalogue(
   return useBaseBranchCatalogueWithClient(client, options);
 }
 
-/** {@link useBaseBranchCatalogue} with an explicit client, for hosts outside the provider. */
 export function useBaseBranchCatalogueWithClient(
   client: CanopyClient,
   { workspaceId, enabled }: UseBaseBranchCatalogueOptions,
 ): UseBaseBranchCatalogueResult {
   const [state, setState] = useState<CatalogueState>(IDLE);
-  // A workspace change, a disable and an unmount each advance the generation.
   const generationRef = useRef(0);
   const inFlightRef = useRef(false);
   const target = enabled && workspaceId ? workspaceId : null;

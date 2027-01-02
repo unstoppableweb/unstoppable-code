@@ -1,14 +1,11 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 
-/** How many damaged copies of one store file are kept. */
 export const DAMAGED_COPY_LIMIT = 5;
 
-/** The next unused damaged-copy name at or after `now` (epoch milliseconds). */
 export function damagedCopyPath(filePath: string, now = Date.now()): string {
   let stamp = now;
   let candidate = `${filePath}.damaged-${stamp}`;
-  // Serialized store writers can recover twice within one clock tick.
   while (fs.existsSync(candidate)) {
     stamp += 1;
     candidate = `${filePath}.damaged-${stamp}`;
@@ -16,22 +13,13 @@ export function damagedCopyPath(filePath: string, now = Date.now()): string {
   return candidate;
 }
 
-/**
- * How one store names its damaged copies: `<prefix><stamp>`, then, with
- * `uniqueTail`, any `-<token>` parts that keep names unique, then `suffix`.
- * The stamp is when the copy was taken, in epoch milliseconds or as an ISO
- * time with `:` and `.` turned into `-` (`2026-11-04T00-40-00-000Z`).
- */
 export interface DamagedCopyNames {
-  /** The folder the copies sit in. */
   readonly directory: string;
-  /** How each name starts; a RegExp covers the copies of several files. */
   readonly prefix: string | RegExp;
   readonly suffix?: string;
   readonly uniqueTail?: boolean;
 }
 
-/** The copies of `filePath` named `<file><marker><stamp>`. */
 export function damagedCopiesOf(
   filePath: string,
   marker = '.damaged-',
@@ -73,10 +61,6 @@ function resolveNames(target: string | DamagedCopyNames): DamagedCopyNames {
   return typeof target === 'string' ? damagedCopiesOf(target) : target;
 }
 
-/**
- * The damaged copies' paths, oldest first. Only regular files whose whole
- * name fits the naming are counted.
- */
 function orderedDamagedCopies(
   names: DamagedCopyNames,
   entries: readonly fs.Dirent[],
@@ -94,7 +78,6 @@ function orderedDamagedCopies(
   return copies.map((copy) => path.join(names.directory, copy.name));
 }
 
-/** The surplus damaged copies, oldest first. */
 function surplusDamagedCopies(
   names: DamagedCopyNames,
   entries: readonly fs.Dirent[],
@@ -104,10 +87,6 @@ function surplusDamagedCopies(
   return copies.slice(0, Math.max(0, copies.length - keep));
 }
 
-/**
- * The path of the newest of the named copies by the time in its name, or
- * undefined when there is none or the folder can't be listed.
- */
 export async function newestDamagedCopy(
   names: DamagedCopyNames,
 ): Promise<string | undefined> {
@@ -123,12 +102,6 @@ export async function newestDamagedCopy(
   return copies.length > 0 ? copies[copies.length - 1] : undefined;
 }
 
-/**
- * Removes the oldest damaged copies beyond the newest `keep`: of `target`'s
- * `.damaged-<ms>` copies when it is a file path, otherwise of the named
- * copies. Best effort: a copy that cannot be listed or removed stays, and
- * nothing is thrown. Returns how many copies were removed.
- */
 export async function pruneDamagedCopies(
   target: string | DamagedCopyNames,
   keep = DAMAGED_COPY_LIMIT,
@@ -147,14 +120,11 @@ export async function pruneDamagedCopies(
     try {
       await fs.promises.unlink(copy);
       removed += 1;
-    } catch {
-      // Left for the next prune.
-    }
+    } catch {}
   }
   return removed;
 }
 
-/** The synchronous form of {@link pruneDamagedCopies}, for synchronous stores. */
 export function pruneDamagedCopiesSync(
   target: string | DamagedCopyNames,
   keep = DAMAGED_COPY_LIMIT,
@@ -171,9 +141,7 @@ export function pruneDamagedCopiesSync(
     try {
       fs.unlinkSync(copy);
       removed += 1;
-    } catch {
-      // Left for the next prune.
-    }
+    } catch {}
   }
   return removed;
 }

@@ -23,32 +23,22 @@ import {
   type SettingsWriteName,
 } from '@canopy/protocol/settings';
 
-/**
- * Field of an upload entry's input carrying `{ bytes, contentType }`. Main
- * strips it, enforces the entry's size and type limits, and performs the
- * signed upload itself. Mirrors `SETTINGS_UPLOAD_FILE_FIELD` in main.
- */
 export const SETTINGS_UPLOAD_FILE_FIELD = 'file';
 
-/** The signed-in, non-guest cloud account id, or null. */
 export type SettingsAccountIdSource = () => Promise<string | null>;
 
 export interface DesktopSettingsClientOptions {
-  /** Called when main reports the asserted account is not signed in. */
   onUnauthenticated?: () => void;
   randomId?: () => string;
 }
 
-/** Feed items remembered per subscription for event-id deduplication. */
 const SEEN_EVENT_LIMIT = 512;
-/** Scopes whose last sequence is remembered for resubscription. */
 const SEQUENCE_MEMORY_LIMIT = 32;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null;
 }
 
-/** Input validation before sending; upload files are checked by main. */
 function inputIsValid(name: SettingsOperationName, input: unknown): boolean {
   let fields: unknown = input;
   if (settingsOperation(name).transport === 'upload') {
@@ -62,11 +52,6 @@ function inputIsValid(name: SettingsOperationName, input: unknown): boolean {
   return validateSettingsOperationInput(name, fields).ok;
 }
 
-/**
- * Upload entries carry the picked file as a `Blob` (a `File` from an
- * `<input type="file">`), which IPC cannot clone. Main expects the bytes and
- * the declared type, and checks both against the entry before signing.
- */
 async function serializeUploadInput(
   name: SettingsOperationName,
   input: unknown,
@@ -109,11 +94,6 @@ function defaultRandomId(): string {
   return globalThis.crypto.randomUUID();
 }
 
-/**
- * Desktop {@link AccountOrganizationSettingsClient} over the preload bridge.
- * Every call names a table entry; main chooses the URL, method, headers,
- * identity and upload target. Results are validated again here.
- */
 export function createDesktopSettingsClient(
   api: AccountOrganizationSettingsApi,
   getAccountId: SettingsAccountIdSource,
@@ -253,7 +233,6 @@ export function createDesktopSettingsClient(
           removeRoute(subscriptionId);
           return;
         }
-        // Only the feed resumes from a sequence; credit signals restart.
         if (scope.kind === 'organization-feed') {
           sequenceKey = `${accountId}\n${scope.organizationId}\n${scope.teamId ?? ''}`;
           lastSequence ??= lastSequences.get(sequenceKey);
@@ -267,7 +246,6 @@ export function createDesktopSettingsClient(
               : scope,
         });
         if (closed) {
-          // Unsubscribed while main was opening the stream.
           await api.unsubscribe({ subscriptionId });
           return;
         }
@@ -300,15 +278,9 @@ function accountIdFrom(account: CanopyCloudAccountPublicState): string | null {
 
 export interface CanopyCloudAccountIdSource {
   readonly get: SettingsAccountIdSource;
-  /** Drop the cached id so the next call reads the account again. */
   readonly invalidate: () => void;
 }
 
-/**
- * The signed-in, non-guest cloud account id, read through the preload and
- * cached until the renderer announces an account change. An inconclusive
- * read is never cached.
- */
 export function createCanopyCloudAccountIdSource(
   loadAccount: () => Promise<CanopyCloudAccountPublicState>,
 ): CanopyCloudAccountIdSource {

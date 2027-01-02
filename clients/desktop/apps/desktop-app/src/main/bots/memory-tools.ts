@@ -15,21 +15,14 @@ import { activeAgentCoreOperations } from '../canopy-tools/active-agent-core-ope
 import type { CanopyInjectedToolTextResult } from '../canopy-tools/core';
 import { LOCAL_DESKTOP_AUTHORITY_ID } from '../canopy-runtime/desktop-runtime-identity';
 
-/** The chat a Bot memory call runs for, from the session (never the model). */
 export interface BotChatMemoryCall {
   projectId: string;
   worktreeId: string;
   chatId: string;
   provider: string;
-  /** The provider's call identity; a save's idempotency key derives from it. */
   invocationId?: string;
 }
 
-/**
- * The calling chat's agent-action executor, with one grant. The memory
- * adapter admits a Bot's memory only for this caller, and only on a turn the
- * person at this computer started (BOTS-25 phase 02, R8-D02).
- */
 function executorCaller(
   chatId: string,
   grant: CanopyCallerDescriptor['grants'][number],
@@ -43,7 +36,6 @@ function executorCaller(
   };
 }
 
-/** A core memory refusal as a failed tool result; anything else rethrows. */
 function refusal(error: unknown): CanopyInjectedToolTextResult {
   if (
     error instanceof CanopyOperationError &&
@@ -69,7 +61,6 @@ function formatHit(
   index: number,
 ): string {
   const context = hit.heading ? ` > ${hit.heading}` : '';
-  // A pinned project's hit: read it with scope "project" and this project.
   const label =
     hit.projectId === undefined
       ? hit.memory
@@ -77,13 +68,6 @@ function formatHit(
   return `${index + 1}. [${label}] ${hit.fileKey}${context}\n${hit.snippet}`;
 }
 
-/**
- * SaveMemory, SearchMemory and ReadMemory in a Bot's own chat (BOTS-25 phase
- * 02c). Each call goes through `core.memory.*`, whose adapter resolves the
- * chat's policy and admission at that moment: a deleted Bot, the experiment
- * turned off, or a turn the person did not start writes and returns
- * nothing.
- */
 export async function runBotChatMemoryTool(
   key: AppAdvisorMemoryToolKey,
   rawArgs: unknown,

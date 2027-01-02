@@ -12,23 +12,15 @@ import type {
   PipelineDefinitionWriteOperation,
 } from './core-pipeline-definitions';
 
-/** The replay receipts file under a data root. */
 export function pipelineDefinitionReplaysPath(dataRoot: string): string {
   return join(dataRoot, 'pipeline-definition-replays.json');
 }
 
-/** Installs `contents` at `file` atomically and durably. */
 export type PipelineDefinitionReplayFileWriter = (
   file: string,
   contents: string,
 ) => Promise<void>;
 
-/**
- * Authenticated verification metadata persisted beside the plaintext replay
- * ledger so an older build rewriting `pipeline-definition-replays.json` cannot
- * strip `checksum` or `pinnedUntilPromoted`, and plaintext edits cannot forge
- * them.
- */
 export interface PipelineDefinitionReplaySidecarEntry {
   readonly operation: PipelineDefinitionWriteOperation;
   readonly key: string;
@@ -43,55 +35,27 @@ export interface PipelineDefinitionReplaySidecarEntry {
   readonly pinnedUntilPromoted?: boolean;
 }
 
-/** Identifies one expired `(operation, key)` pair in the replay ledger. */
 export interface PipelineDefinitionReplayKeyRef {
   readonly operation: PipelineDefinitionWriteOperation;
   readonly key: string;
 }
 
-/** One sidecar snapshot, optionally bound to a JSON ledger commit token. */
 export interface PipelineDefinitionReplaySidecarSnapshot {
   readonly commitToken?: string;
   readonly entries: readonly PipelineDefinitionReplaySidecarEntry[];
-  /**
-   * Newly staged keys that already existed in `expired` prior to this save, so
-   * downgrade recovery never mistakes a pre-existing expiry marker for an
-   * older-build eviction after a failed JSON write.
-   */
   readonly previouslyExpired?: readonly PipelineDefinitionReplayKeyRef[];
-  /**
-   * Newly staged keys that already existed in the pre-save JSON ledger entries
-   * (regardless of receipt identity), so an older build evicting the original
-   * receipt into `expired` cannot be mistaken for commit evidence.
-   */
   readonly previouslyPresent?: readonly PipelineDefinitionReplayKeyRef[];
-  /**
-   * Newly staged keys whose version-1 identity already existed in the pre-save
-   * JSON ledger (e.g. a legacy checksum-less receipt being upgraded alongside a
-   * new receipt), so fallback recovery never mistakes unchanged pre-save JSON
-   * for a committed rewrite.
-   */
   readonly previouslySameIdentity?: readonly PipelineDefinitionReplayKeyRef[];
 }
 
-/**
- * Two-phase sidecar state: `committed` holds the last JSON-committed snapshot,
- * while `pending` stages the next snapshot before `pipeline-definition-replays.json`
- * is replaced so a failed or crashed JSON write never alters committed state.
- */
 export interface PipelineDefinitionReplaySidecarState {
   readonly committed: PipelineDefinitionReplaySidecarSnapshot;
   readonly pending?: PipelineDefinitionReplaySidecarSnapshot;
 }
 
-/** Host-provided persistence for authenticated replay verification metadata. */
 export interface PipelineDefinitionReplaySidecar {
   load(): Promise<PipelineDefinitionReplaySidecarState>;
   save(state: PipelineDefinitionReplaySidecarState): Promise<void>;
-  /**
-   * Optional pre-write readiness check (e.g. verifying metadata-key
-   * availability) run before a workflow write commits.
-   */
   prepareWrite?(): Promise<void>;
 }
 
@@ -121,10 +85,6 @@ async function renameWithRetry(source: string, target: string): Promise<void> {
   }
 }
 
-/**
- * A portable atomic durable write: a synced sibling file renamed over the
- * target, then its folder flushed through the host's platform flush.
- */
 export function createDurableReplayFileWriter(
   flushDirectory: (directoryPath: string) => Promise<unknown>,
 ): PipelineDefinitionReplayFileWriter {
@@ -188,7 +148,6 @@ function id(value: unknown): string {
   return value;
 }
 
-/** What an intent names: a kind and an id, such as `definition:<id>`. */
 function target(value: unknown): string {
   if (typeof value !== 'string' || value.length < 1 || value.length > 1_024)
     throw new UnreadableLedger();
@@ -219,11 +178,6 @@ function optional<T>(
   return value === undefined ? undefined : parse(value);
 }
 
-/**
- * Parses verification metadata separately from receipt identity so a malformed
- * `checksum` never quarantines the entire ledger and allows a committed write
- * to run a second time.
- */
 function parseOptionalChecksum(value: unknown): {
   readonly checksum?: string;
   readonly malformed: boolean;
@@ -352,7 +306,6 @@ interface ParsedLedgerFile {
   readonly malformedChecksumKeys: ReadonlySet<string>;
 }
 
-/** Version 1 of the receipts file; anything else is unreadable. */
 function parseLedger(text: string): ParsedLedgerFile {
   let value: unknown;
   try {
@@ -572,12 +525,6 @@ function version1ReceiptEqual(
   return false;
 }
 
-/**
- * Whether two ledgers have the same version-1 projection (same set of entry
- * identities and expired keys). When true, a save changes only sidecar
- * verification metadata (such as promotion pins) and can commit the sidecar
- * directly after the JSON write with no pending snapshot.
- */
 function version1ProjectionEqual(
   left: PipelineDefinitionReplayLedger,
   right: PipelineDefinitionReplayLedger,
@@ -653,13 +600,6 @@ function sidecarEntriesEqual(
   return true;
 }
 
-/**
- * When a crash happens after the JSON commit and an older build rewrites
- * `pipeline-definition-replays.json` in version-1 format before this build
- * reloads, `sidecarCommitToken` is stripped, but every newly added or updated
- * receipt's version-1 identity (or its freshly added key in `expired`) survives
- * in the rewritten ledger and proves `pending` committed.
- */
 function pendingCommittedInVersion1Ledger(
   ledger: PipelineDefinitionReplayLedger,
   committed: PipelineDefinitionReplaySidecarSnapshot,
@@ -819,8 +759,6 @@ function reconcileWithSidecar(
     };
   });
 
-  // Restore authenticated pinned receipts evicted from the plaintext ledger by
-  // an older build and clear their matching expiry markers.
   for (const sidecar of sidecarEntries) {
     if (sidecar.pinnedUntilPromoted !== true) continue;
     const mapKey = sidecarMapKey(sidecar.operation, sidecar.key);
@@ -843,19 +781,9 @@ function reconcileWithSidecar(
 }
 
 export interface PipelineDefinitionReplayStoreOptions {
-  /** The receipts file, read at each load and save. */
   readonly filePath: () => string;
-  /** The host's atomic durable write. */
   readonly write: PipelineDefinitionReplayFileWriter;
-  /**
-   * Rejects before any byte is written when this host may not write the
-   * receipts (CAN-7690): their row's owner record names another owner.
-   */
   readonly assertWritable?: () => Promise<void>;
-  /**
-   * Optional authenticated sidecar storing verification metadata (`checksum`,
-   * `pinnedUntilPromoted`) across older-build plaintext rewrites.
-   */
   readonly sidecar?: PipelineDefinitionReplaySidecar;
 }
 
@@ -869,15 +797,6 @@ async function readExistingLedgerFile(
   }
 }
 
-/**
- * The definition write receipts a host keeps so an idempotency key replays
- * after a restart (CAN-5368). A missing file is an empty ledger. One that
- * does not parse as version 1 is kept beside it as `.unreadable` and the
- * ledger starts empty, so saving never stops working; only keys sent before
- * then lose their replay. A read that fails for another reason, such as
- * EACCES, EISDIR or EMFILE, rejects the load and leaves the file in place.
- * It takes no lock: only one host may write the file at a time.
- */
 export function createPipelineDefinitionReplayStore(
   options: PipelineDefinitionReplayStoreOptions,
 ): PipelineDefinitionReplayStore {
@@ -908,7 +827,6 @@ export function createPipelineDefinitionReplayStore(
             parsed = parseLedger(readFileSync(file, 'utf8'));
           } catch (error) {
             if (!(error instanceof UnreadableLedger)) throw error;
-            // Setting the file aside writes the row, so it is checked too.
             await options.assertWritable?.();
             renameSync(file, `${file}.unreadable`);
           }
@@ -963,7 +881,6 @@ export function createPipelineDefinitionReplayStore(
       try {
         mkdirSync(directory, { recursive: true });
       } catch (error) {
-        // Logged as the desktop's ensureDir did; the write then fails.
         // eslint-disable-next-line no-console
         console.error(
           `[pipelines] Failed to create directory ${directory}:`,
@@ -1044,14 +961,6 @@ export function createPipelineDefinitionReplayStore(
           (!saveOptions?.persistFallbackMarkerOnSidecarFailure &&
             hasPreexistingKeyUpdate))
       ) {
-        // Removal-only, metadata-only, or preexisting-key recovery updates
-        // (e.g. unpinning, upgrading a legacy receipt, or reviving an expired
-        // key with a recovered pin): never stage a pending sidecar snapshot
-        // that an older build's eviction could make ambiguous. Write JSON
-        // first while preserving the prior sidecarCommitToken, then replace
-        // the committed sidecar atomically (rolling JSON back and throwing if
-        // sidecar persistence fails). Once this save resolves, the committed
-        // sidecar survives any older-build rewrite or re-eviction.
         const preservedToken = committedSidecar.commitToken;
         const previousLedger = committedLedger;
         await options.write(

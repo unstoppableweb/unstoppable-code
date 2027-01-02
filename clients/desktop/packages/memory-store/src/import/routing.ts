@@ -6,10 +6,6 @@ function isFrontmatterRecord(value: unknown): value is Record<string, unknown> {
   return Object.prototype.toString.call(value) === '[object Object]';
 }
 
-/**
- * Front matter and body, as Electron main's `parseFrontmatterAndBody` splits
- * them: malformed metadata reads as none, its block still stripped.
- */
 function parseFrontmatterAndBody(raw: string): {
   frontmatter: Record<string, unknown>;
   body: string;
@@ -20,9 +16,7 @@ function parseFrontmatterAndBody(raw: string): {
   try {
     const parsed: unknown = yaml.load(match[1] ?? '');
     if (isFrontmatterRecord(parsed)) frontmatter = parsed;
-  } catch {
-    // Keep the body-stripping behavior, but ignore malformed metadata.
-  }
+  } catch {}
   return {
     frontmatter,
     body: raw.slice(match[0].length).replace(/^\r?\n/, ''),

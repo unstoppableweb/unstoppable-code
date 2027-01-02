@@ -58,7 +58,7 @@ export function sharedArtifactActionCatalog(): readonly AgentActionCatalogEntry[
           type: 'object',
           required: true,
           description:
-            '{ type: "visual", visualId } for a vis_ id ShowVisual returned in this chat, or { type: "file", path } for an HTML, Markdown, image (PNG, JPEG, GIF, WebP, SVG) or PDF file in this workspace, or a folder with index.html for a site.',
+            '{ type: "visual", visualId } for a vis_ id ShowVisual returned in this chat, { type: "file", path } for an HTML, Markdown, image (PNG, JPEG, GIF, WebP, SVG) or PDF file in this workspace, or a folder with index.html for a site, or { type: "localPort", port } for an app this workspace runs on a local port, shared as a live artifact. Add artifactId to the localPort source to point an existing live artifact at a new port; its link stays the same.',
         },
         {
           name: 'audience',
@@ -108,6 +108,7 @@ export function sharedArtifactActionCatalog(): readonly AgentActionCatalogEntry[
         'Before the first publish of a source, ask the person who should be able to open it: only them, one of their teams, their organization, and whether anyone with the link may. Never pick an audience or turn on a public link they did not ask for. In a Slack conversation, ask in the thread.',
         'Result status created, updated or unchanged, with artifactId, url, revisionNumber and access (private, team, organization or public). Give the person the url.',
         'To keep it updated on a schedule, bind the schedule with automation.create or automation.update artifactRepublish: { artifactId }, and have each run call shared_artifact.republish with the same source.',
+        'Live artifact ({ type: "localPort", port }): viewers use the running app itself, every feature it has, for as long as it runs on this computer; when it stops they see it offline and the same link works again when it comes back. Share only an app this workspace started; result live.connected says whether viewers reach it now. If the app comes back on another port, call again with { type: "localPort", port, artifactId }. Errors notListening: start the app first; portNotInWorkspace: the port belongs to something outside this workspace; liveArtifactsDisabled; tooManyLiveArtifacts: unshare one first.',
         'Error audienceRequired: ask the person and call again with audience. publicSharingDisabled: the content was published but the organization does not allow public links. A refusal that carries result.url means the artifact exists; result.contentPublished true means the new content is live and only the access change failed.',
         SHARED_ARTIFACT_SITE_GUIDANCE,
       ],
@@ -162,13 +163,15 @@ export const sharedArtifactDispatchJsonSchema: AgentActionFamilyJsonSchema = {
     source: {
       type: 'object',
       description:
-        'For shared_artifact.republish and shared_artifact.publish: { type: "visual", visualId } or { type: "file", path } (a file, or a site folder).',
+        'For shared_artifact.republish and shared_artifact.publish: { type: "visual", visualId } or { type: "file", path } (a file, or a site folder). shared_artifact.publish also takes { type: "localPort", port, artifactId? }: an app this workspace runs on a local port, as a live artifact.',
       additionalProperties: false,
       required: ['type'],
       properties: {
-        type: { type: 'string', enum: ['visual', 'file'] },
+        type: { type: 'string', enum: ['visual', 'file', 'localPort'] },
         visualId: { type: 'string', minLength: 1, maxLength: 4096 },
         path: { type: 'string', minLength: 1, maxLength: 4096 },
+        port: { type: 'integer', minimum: 1, maximum: 65535 },
+        artifactId: { type: 'string', format: 'uuid' },
       },
     },
   },
@@ -184,10 +187,6 @@ export const sharedArtifactDispatchJsonSchema: AgentActionFamilyJsonSchema = {
   ],
 };
 
-/**
- * The Orchestrator's catalog rows: publish names the task holding a file
- * with projectId and worktreeId. Republish is never offered there.
- */
 export function appAdvisorSharedArtifactActionCatalog(): readonly AgentActionCatalogEntry[] {
   return sharedArtifactActionCatalog()
     .filter((entry) => entry.type !== 'shared_artifact.republish')

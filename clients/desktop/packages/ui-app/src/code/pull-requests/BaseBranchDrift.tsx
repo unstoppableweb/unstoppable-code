@@ -11,13 +11,6 @@ import {
 import { WarningIcon } from '@canopy/ui-shared/icons/AppIcons';
 import { Surface } from '@canopy/ui-shared/components';
 
-/**
- * Base-branch drift (REG-3025, moved from the desktop `PrStatusBar`): the
- * worktree tracks one base branch while its pull request targets another.
- * The header shows a warning beside the base branch; clicking it asks to
- * align the worktree with the PR. Only the worktree's tracked base changes;
- * the PR is never modified.
- */
 export interface BaseBranchDrift {
   readonly repoId: string;
   readonly repoName: string;
@@ -38,7 +31,7 @@ export function BaseBranchDriftTooltipContent({
   const singleDrift = drifts.length === 1 ? drifts[0] : null;
   return (
     <>
-      <div className="pb-1 font-semibold fg-primary">Base branch drift</div>
+      <div className="pb-1 font-medium fg-primary">Base branch drift</div>
       {singleDrift ? (
         <p className="fg-secondary">
           The locally tracked base branch{' '}
@@ -78,7 +71,6 @@ interface AlignBaseBranchConfirmationProps {
   readonly drifts: BaseBranchDriftList;
   readonly onConfirm: () => void;
   readonly onClose: () => void;
-  /** The confirmed metadata update runs to completion before dismissal. */
   readonly pending?: boolean;
 }
 
@@ -109,7 +101,7 @@ export function AlignBaseBranchConfirmation({
             {drifts.map((drift) => (
               <li key={drift.repoId} className="min-w-0">
                 {drifts.length > 1 && (
-                  <span className="pr-1 font-semibold">{drift.repoName}:</span>
+                  <span className="pr-1 font-medium">{drift.repoName}:</span>
                 )}
                 <span className="font-mono fg-secondary">
                   {drift.localBaseBranch}
@@ -146,7 +138,6 @@ export function AlignBaseBranchConfirmation({
   );
 }
 
-/** The warning beside the base branch; opens the alignment question. */
 export function BaseBranchDriftWarning({
   drifts,
   onAlign,

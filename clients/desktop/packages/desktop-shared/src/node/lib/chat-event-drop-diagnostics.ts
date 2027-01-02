@@ -17,7 +17,6 @@ function bounded(value: unknown): string | undefined {
     : undefined;
 }
 
-/** `type/subtype`, or a Codex envelope's type with its native event type. */
 export function chatEventTypeForDiagnostic(data: unknown): string | undefined {
   if (!isRecord(data)) return undefined;
   const type = bounded(data.type) ?? bounded(data.method);

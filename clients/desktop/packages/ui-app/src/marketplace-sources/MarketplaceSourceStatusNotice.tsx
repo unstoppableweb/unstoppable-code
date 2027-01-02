@@ -20,7 +20,6 @@ export interface MarketplaceSourceStatusNoticeProps {
   };
 }
 
-/** Provider failure content and recovery actions shared with retained wrappers. */
 export function MarketplaceSourceStatusNotice({
   source,
   updating,

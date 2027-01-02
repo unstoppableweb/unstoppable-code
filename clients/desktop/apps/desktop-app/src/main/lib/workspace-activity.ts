@@ -74,14 +74,6 @@ function normalizeTouchedAt(value: number | string | Date): {
   return { iso: new Date(milliseconds).toISOString(), milliseconds };
 }
 
-/**
- * Enter before acquiring the project archive lock. Drain previously queued
- * watermarks first, including delayed coalesced writes. During deletion, new
- * touches use the existing per-file mutation serializer without waiting for
- * the project lock: archive capture may be awaiting their chat commit.
- * These are still awaited durable writes, and the metadata updaters never
- * recreate a removed target. Reference counts cover overlapping deletions.
- */
 export async function runWithWorkspaceTargetActivityDeletion<T>(
   projectId: string,
   worktreeId: string,
@@ -152,9 +144,6 @@ async function persistNormalizedWorkspaceTargetTouch(
   });
   const [touchedWorktree] = worktrees;
   if (touchedWorktree) {
-    // The worktrees file watcher deliberately suppresses our own writes. Fold
-    // the committed watermark into every renderer explicitly so CAN-1074's
-    // recency ordering moves an active task (and its project) immediately.
     sendToAllWindows(IPC_CHANNELS.workspaceWorktreesUpdated, {
       workspaceId: projectId,
       worktree: touchedWorktree,
@@ -162,12 +151,6 @@ async function persistNormalizedWorkspaceTargetTouch(
   }
 }
 
-/**
- * Persist activity without acquiring the archive-operation lock. Normally the
- * caller owns it; a deletion fence also permits external commit observers to
- * use this path. The per-file/registry mutation lock still serializes the write
- * with target removal, and a missing target is never recreated.
- */
 async function persistWorkspaceTargetTouchWithoutOperationLock(
   projectId: string,
   worktreeId: string,
@@ -233,13 +216,6 @@ export function touchWorkspaceTargetWithoutOperationLock(
   );
 }
 
-/**
- * Persist the activity associated with an already-durable chat commit. During
- * deletion the archive operation can be waiting for this observer, so only
- * this post-commit path may bypass the project archive lock. Ordinary callers
- * must remain behind the lock so their subsequent mutation cannot race
- * archive capture or target removal.
- */
 export function touchWorkspaceTargetAfterCommit(
   projectId: string,
   worktreeId: string,
@@ -257,12 +233,6 @@ export function touchWorkspaceTargetAfterCommit(
   );
 }
 
-/**
- * Persist a durable per-worktree/Work-Entry activity watermark. High-volume
- * sources (terminal output, browser state, streaming chat saves) can call this
- * freely: writes are serialized and coalesced to at most one per target each
- * minute while the first touch is always written immediately.
- */
 export function touchWorkspaceTarget(
   projectId: string,
   worktreeId: string,
@@ -272,8 +242,6 @@ export function touchWorkspaceTarget(
   validateId(worktreeId, 'worktreeId');
   const normalized = normalizeTouchedAt(touchedAt);
   if (isArchivedWorkspaceOperationLockHeld(projectId)) {
-    // Never join work waiting for the archive lock while its owner may be
-    // waiting for this touch's chat serializer or provider teardown callback.
     return touchWorkspaceTargetWithoutOperationLock(
       projectId,
       worktreeId,
@@ -344,9 +312,6 @@ function enqueueWorkspaceTargetTouch(
   touch: PendingWorkspaceTargetTouch,
   bypassWriteInterval: boolean,
 ): Promise<void> {
-  // Reserve the timestamp before awaiting the current writer so bursts do not
-  // enqueue duplicate rewrites. A failed write clears the reservation, making
-  // the next activity retry instead of suppressing persistence for a minute.
   lane.lastReservedTouches.set(key, touch.milliseconds);
   const queued = (lane.touchQueues.get(key) ?? Promise.resolve())
     .catch(() => undefined)
@@ -404,7 +369,6 @@ export async function flushWorkspaceTargetTouches(): Promise<void> {
       const timer = lane.pendingTouchTimers.get(key);
       if (timer) clearTimeout(timer);
       lane.pendingTouchTimers.delete(key);
-      // The flush below observes the failure through touchQueues.
       trackDetachedWork(() =>
         enqueueWorkspaceTargetTouch(lane, key, touch, true).catch(
           () => undefined,
@@ -418,11 +382,6 @@ export async function flushWorkspaceTargetTouches(): Promise<void> {
   ]);
 }
 
-/**
- * Establishes a fresh inactivity baseline for every live target when a
- * workspace first enables Auto Delete, preventing legacy activity that
- * predates last-touch tracking from being archived immediately.
- */
 export async function touchAllWorkspaceTargets(
   projectId: string,
   touchedAt: number | string | Date = Date.now(),
@@ -433,7 +392,6 @@ export async function touchAllWorkspaceTargets(
     await touchAllWorkEntries(projectId, normalized.iso);
     return;
   }
-  // A partial registry cannot establish a baseline for every live target.
   const { authority, unserved } = await readWorkspaceWorktreesDetailed(
     projectId,
     { persistRemovalCleanup: false },

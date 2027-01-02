@@ -11,7 +11,6 @@ interface ExistingRepoOptionProps {
   onAdd: (repoPath: string, name: string) => void;
 }
 
-/** One Existing choice; disabled with its reason when the organization refuses it. */
 export function ExistingRepoOption({
   name,
   repoPath,
@@ -31,7 +30,6 @@ export function ExistingRepoOption({
         {name}
       </ListRow>
       {outside && eligibility !== null && (
-        // The reason sits on the icon, so the tooltip anchors to it.
         <Tooltip
           label={orgOutsideRepositoryTooltipText(
             name,

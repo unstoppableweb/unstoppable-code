@@ -61,12 +61,6 @@ import {
   type ElectronRemovalEnvelopeOptions,
 } from './worktree-service';
 
-/*
- * The Electron worktree removal host (CAN-4098 L6b-1): each member is the host
- * work of one discard step, over today's functions. Core orchestration owns
- * the order, the refusals, the journal, the fences and the row removal.
- */
-
 export interface ElectronWorktreeRemovalHostTypes extends W5WorktreeRemovalHostTypes {
   readonly discardPlan: DiscardPlan;
   readonly retainedArchive: RetainedArchivePlan;
@@ -269,10 +263,6 @@ export const electronWorktreeRemovalHost: W5WorktreeRemovalHostPort<ElectronWork
     }),
   };
 
-/**
- * Core's worktree discard over this process's ports (CAN-4098 L6b-1), built
- * on use so the modules it joins are loaded by then.
- */
 export function electronDiscardPorts(): W5DiscardPorts<
   ElectronWorktreeRemovalHostTypes,
   ElectronRemovalEnvelopeOptions

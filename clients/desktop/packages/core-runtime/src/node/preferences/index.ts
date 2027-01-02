@@ -26,7 +26,6 @@ export { createPreferencesRepository } from './repository';
 export {
   documentEnablementChain,
   enablementSnapshotOfCommit,
-  expectedEnablementGenerationFromSnapshot,
   isPreferencesEnablementChainUnbroken,
   type ExpectedEnablementGeneration,
   type PreferencesEnablementChain,
@@ -66,15 +65,13 @@ export {
   PREFERENCES_NAMESPACE_ID,
   PREFERENCES_OWNER_RECORDS_FOLDER,
 } from './family';
+export { mayHaveSavedPreferences } from './saved-trace';
 export type {
   PreferencesBackupOptions,
   PreferencesNewerLoss,
   PreferencesRestoreOptions,
   PreferencesRestoreResult,
 } from './preferences-backup';
-// The backup, pre-format copy and downgrade restore runtimes are their own
-// subpaths (`./preferences-backup`, `./pre-format-backup`, `./reset-restore`),
-// so Electron main, which never runs them, does not load them through here.
 export type {
   PreFormatV2BackupOptions,
   PreFormatV2BackupOutcome,

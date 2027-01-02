@@ -46,7 +46,6 @@ const MODE_OPTIONS = [
   },
 ] as const;
 
-/** Where the proxy runs, offered where a release exists for this device. */
 export function AccountProxyModeRow({
   mode,
   onChange,
@@ -80,7 +79,6 @@ function ErrorText({
   return <StatusLabel data-testid={testId}>{children}</StatusLabel>;
 }
 
-/** The download in progress, as the row's status line and progress bar. */
 function installLine(local: AccountProxyLocalRuntime): string {
   const version = local.version ?? '';
   if (!local.install || local.install.step === 'downloading') {
@@ -95,8 +93,6 @@ function installLine(local: AccountProxyLocalRuntime): string {
 }
 
 function errorMessage(error: AccountProxyError): ReactNode {
-  // The app writes these itself, in plain words: the download or the start.
-  // Their text can carry the proxy's own output, kept out of replays.
   return error.code === 'local-failed' ? (
     <span className={POSTHOG_REPLAY_BLOCK_CLASS}>{error.message}</span>
   ) : (
@@ -104,7 +100,6 @@ function errorMessage(error: AccountProxyError): ReactNode {
   );
 }
 
-/** Setup for "This device": download and start the proxy. */
 export function AccountProxyLocalSetup({
   local,
 }: {
@@ -200,7 +195,6 @@ function localStatusLine(local: AccountProxyLocalRuntime): ReactNode {
       return (
         <ErrorText testId="account-proxy-local-error">
           {local.message ? (
-            // The proxy's own output, which can name paths on this device.
             <span className={POSTHOG_REPLAY_BLOCK_CLASS}>{local.message}</span>
           ) : (
             "The proxy on this device didn't start."
@@ -212,7 +206,6 @@ function localStatusLine(local: AccountProxyLocalRuntime): ReactNode {
   }
 }
 
-/** Connection for "This device": state, Start/Stop/Restart, and settings. */
 export function AccountProxyLocalConnection({
   status,
 }: {
@@ -314,7 +307,6 @@ export function AccountProxyLocalConnection({
                 setSavingStart(true);
                 void window.api
                   .savePreferences({ accountProxyLocalStartWithApp: next })
-                  // The switch shows the status, so read it back once saved.
                   .then(() => window.api.accountProxy?.status())
                   .then((status) => {
                     if (status)
@@ -367,14 +359,12 @@ function signIn(
     .signIn(request)
     .then((next) => useAccountProxyStore.getState().setStatus(next))
     .catch(async (caught: unknown) => {
-      // A start that failed may have ended the row shown; read it back.
       const next = await accountProxy.status().catch(() => null);
       if (next) useAccountProxyStore.getState().setStatus(next);
       throw caught;
     });
 }
 
-/** The account a sign-in is waiting on, or why it failed. */
 function PendingSignInRow({
   pending,
   onError,
@@ -469,10 +459,6 @@ function PendingSignInRow({
 
 const ADD_ACCOUNT_MENU_LABEL = 'Log in with';
 
-/**
- * "Add an account" for the proxy on this device: signs in through the
- * proxy, so every agent on this device can then use the account.
- */
 export function AccountProxyAddAccount({
   status,
 }: {

@@ -31,7 +31,10 @@ import {
   type CoreArchiveDeleteHost,
 } from '@canopy/core-runtime/node/archive/daemon-archive-delete';
 import { notServed } from '@canopy/core-runtime/node/archive/core-archive-list';
-import { validateId } from '@canopy/core-runtime/node/identifiers';
+import {
+  archiveDeletionAsideName,
+  validateId,
+} from '@canopy/core-runtime/node/identifiers';
 import {
   isErrnoException,
   isRecord,
@@ -49,24 +52,6 @@ import {
   SHARED_CONTAINER_VIEWER_PROJECT_ID,
 } from '@canopy/protocol/chat-targets';
 
-/*
- * CAN-9912: daemon-side host and module for `core.archive.container.delete`
- * (covering `archived-containers:delete`, row 72).
- *
- * Enforces:
- * - Single-writer ownership gate (`evaluateStorageWrite('archived_containers', 'daemon', ownership)`).
- * - Per-container async mutex serialization.
- * - Strict archive-root path confinement: lexical + `realpath` containment,
- *   segment-by-segment `lstat` refusing any symbolic link in `workspaces/`,
- *   `<workspaceId>/`, `archived-containers/`, `<archiveId>/`, or `container.json`.
- * - Atomic sibling quarantine rename (`rename` within `archived-containers/`)
- *   plus depth-first no-symlink recursive removal (nested symlinks and Windows
- *   junctions are unlinked as links and NEVER traversed; targets outside the
- *   archive root are never modified).
- * - Fail-closed refusal for every container version when `deleteEffects` or
- *   `isRestoreInProgress` is not attached.
- */
-
 const AFTER_REFRESH_ARCHIVE_LIST = {
   kind: 'after_refresh',
   resource: 'core.archive.container.list',
@@ -80,7 +65,10 @@ const TRANSIENT_FS_RETRY_CODES = new Set([
   'EPERM',
 ]);
 
-const RENAME_RETRY_DELAYS_MS = [50, 100, 200, 400, 800] as const;
+const RENAME_RETRY_DELAYS_MS = [
+  50, 100, 150, 200, 250, 500, 750, 1_000, 1_000, 1_000, 1_000, 1_000, 1_000,
+  1_000, 1_000, 1_000, 1_000, 1_000, 1_000, 1_000,
+] as const;
 const TREE_RETRY_BASE_MS = 100;
 const STAGED_GIT_FILENAME = 'git-state.staged.json';
 const MANIFEST_FILENAME = 'container.json';
@@ -91,11 +79,6 @@ interface StatIdentity {
   readonly birthtimeMs: number;
 }
 
-/**
- * Structural subset of an archived container's `container.json` manifest read
- * by `core-daemon` for deletion admission and cleanup handoff (keeps
- * `core-daemon` free of `@canopy/desktop-shared` imports).
- */
 export interface DaemonArchiveContainerManifest {
   readonly version: 1 | 2 | 3;
   readonly id: string;
@@ -194,38 +177,18 @@ function parseDaemonArchiveContainerManifest(
   };
 }
 
-/**
- * Host side-effect port plugged in once `#14621` (archive host-Git), `#12932`
- * (chat-search), and main's ledger/cleanup hooks move onto `core-daemon`.
- */
 export interface DaemonArchiveDeleteEffectPort {
-  /**
-   * Runs pre-removal effects in order: cross-process mutation lock
-   * coordination, `guardBotStorage`, `waitForActiveArchiveCaptureWriters`,
-   * `recordLedgerMappingBeforeDeletion`, `discardIncompleteArchivedGitCapture`,
-   * Git verification & ref release (when `requiresGitCleanup` is true), and
-   * derived cleanup (chat-search purge, code-review & plan-explore chats).
-   * Throwing aborts deletion before the container directory is touched.
-   */
   beforeDelete(args: {
     readonly workspaceId: string;
     readonly archiveId: string;
     readonly manifest: DaemonArchiveContainerManifest;
     readonly requiresGitCleanup: boolean;
   }): Promise<void>;
-  /**
-   * Best-effort Git ref re-pin if directory removal fails while the archive
-   * (or its quarantine copy) still exists on disk.
-   */
   rollbackGitState?(args: {
     readonly workspaceId: string;
     readonly archiveId: string;
     readonly manifest: DaemonArchiveContainerManifest;
   }): Promise<void>;
-  /**
-   * Best-effort post-deletion hook (ledger notification, deferred temporary
-   * workspace cleanup) invoked after the container directory has been removed.
-   */
   afterDelete?(args: {
     readonly workspaceId: string;
     readonly archiveId: string;
@@ -354,10 +317,6 @@ async function verifyApprovedRoot(
   }
 }
 
-/**
- * Safely repairs owner write/execute permissions on a sealed POSIX directory
- * using `O_NOFOLLOW` so a swapped symlink can never be chmodded.
- */
 async function repairPosixDirectoryMode(
   directoryPath: string,
   canonicalAsideRoot: string,
@@ -405,7 +364,6 @@ async function unlinkSymlinkOrJunction(entryPath: string): Promise<void> {
     await unlink(entryPath);
   } catch (error) {
     if (isErrnoException(error) && error.code === 'ENOENT') return;
-    // On Windows, directory junctions may require rmdir rather than unlink.
     if (
       hostOperatingSystem() === 'win32' &&
       isErrnoException(error) &&
@@ -461,8 +419,10 @@ async function removeConfinedTreeNoFollow(args: {
   readonly asideIdentity: StatIdentity;
   readonly repaired: Set<string>;
   readonly maxRetries: number;
+  readonly signal?: AbortSignal;
 }): Promise<void> {
   const verifyBounds = async (): Promise<void> => {
+    args.signal?.throwIfAborted();
     await verifyApprovedRoot(
       args.archiveRootPath,
       args.canonicalArchiveRoot,
@@ -534,7 +494,6 @@ async function removeConfinedTreeNoFollow(args: {
     if (!childInfo) continue;
 
     if (childInfo.isSymbolicLink()) {
-      // Never follow or traverse symlinks or junctions: unlink only the link.
       await runWithFsRetries(
         () => unlinkSymlinkOrJunction(childPath),
         verifyBounds,
@@ -582,14 +541,6 @@ async function removeConfinedTreeNoFollow(args: {
   }
 }
 
-/**
- * Confined archive container directory deletion:
- * 1. Re-verifies `archiveRootPath` and `containerDirPath` via `lstat` + `realpath`.
- * 2. Moves the verified container directory aside to a unique sibling under
- *    `canonicalArchiveRoot` so any concurrent path re-occupation cannot be hit.
- * 3. Walks the quarantined tree depth-first without ever following symlinks or
- *    leaving `canonicalArchiveRoot`, then removes the quarantined root itself.
- */
 export async function removeConfinedArchiveContainerDirectory(args: {
   readonly archiveRootPath: string;
   readonly canonicalArchiveRoot: string;
@@ -598,6 +549,8 @@ export async function removeConfinedArchiveContainerDirectory(args: {
   readonly containerIdentity: StatIdentity;
   readonly archiveId: string;
   readonly onQuarantined?: (asidePath: string) => void;
+  readonly renameRetryDelaysMs?: readonly number[];
+  readonly signal?: AbortSignal;
 }): Promise<void> {
   const {
     archiveRootPath,
@@ -607,6 +560,8 @@ export async function removeConfinedArchiveContainerDirectory(args: {
     containerIdentity,
     archiveId,
     onQuarantined,
+    renameRetryDelaysMs = RENAME_RETRY_DELAYS_MS,
+    signal,
   } = args;
 
   await verifyApprovedRoot(
@@ -624,7 +579,7 @@ export async function removeConfinedArchiveContainerDirectory(args: {
     );
   }
 
-  const asideName = `.deleting-${archiveId}-${randomUUID()}`;
+  const asideName = archiveDeletionAsideName(archiveId, randomUUID());
   const asidePath = join(canonicalArchiveRoot, asideName);
   if (
     dirname(asidePath) !== canonicalArchiveRoot ||
@@ -660,7 +615,7 @@ export async function removeConfinedArchiveContainerDirectory(args: {
       onQuarantined?.(asidePath);
       break;
     } catch (error) {
-      const delay = isWindows ? RENAME_RETRY_DELAYS_MS[attempt] : undefined;
+      const delay = isWindows ? renameRetryDelaysMs[attempt] : undefined;
       if (delay !== undefined && isRetryableFsError(error)) {
         await sleep(delay);
         continue;
@@ -682,6 +637,32 @@ export async function removeConfinedArchiveContainerDirectory(args: {
     throw permissionDenied('Archive quarantine directory identity mismatch.');
   }
 
+  await removeQuarantinedArchiveDirectory({
+    archiveRootPath,
+    canonicalArchiveRoot,
+    archiveRootIdentity,
+    asidePath,
+    asideIdentity: containerIdentity,
+    ...(signal && { signal }),
+  });
+}
+
+export async function removeQuarantinedArchiveDirectory(args: {
+  readonly archiveRootPath: string;
+  readonly canonicalArchiveRoot: string;
+  readonly archiveRootIdentity: StatIdentity;
+  readonly asidePath: string;
+  readonly asideIdentity: StatIdentity;
+  readonly signal?: AbortSignal;
+}): Promise<void> {
+  const {
+    archiveRootPath,
+    canonicalArchiveRoot,
+    archiveRootIdentity,
+    asidePath,
+    asideIdentity,
+    signal,
+  } = args;
   const canonicalAsideRoot = await realpath(asidePath);
   if (
     dirname(canonicalAsideRoot) !== canonicalArchiveRoot ||
@@ -692,7 +673,7 @@ export async function removeConfinedArchiveContainerDirectory(args: {
     );
   }
 
-  const maxRetries = isWindows ? 20 : 2;
+  const maxRetries = hostOperatingSystem() === 'win32' ? 20 : 2;
   const repaired = new Set<string>();
   await removeConfinedTreeNoFollow({
     currentDir: canonicalAsideRoot,
@@ -701,9 +682,10 @@ export async function removeConfinedArchiveContainerDirectory(args: {
     canonicalArchiveRoot,
     archiveRootIdentity,
     asidePath: canonicalAsideRoot,
-    asideIdentity: containerIdentity,
+    asideIdentity,
     repaired,
     maxRetries,
+    ...(signal && { signal }),
   });
 
   await runWithFsRetries(
@@ -719,7 +701,7 @@ export async function removeConfinedArchiveContainerDirectory(args: {
       if (
         current.isSymbolicLink() ||
         !current.isDirectory() ||
-        !sameIdentity(current, containerIdentity)
+        !sameIdentity(current, asideIdentity)
       ) {
         throw permissionDenied(
           'Archive quarantine root changed before final rmdir.',
@@ -892,11 +874,6 @@ async function containerRequiresGitStateCleanup(
   return false;
 }
 
-/**
- * Builds the `core-daemon` host for `core.archive.container.delete`, guarded by
- * `archived_containers` storage ownership, per-container mutex serialization,
- * strict archive-root confinement, and fail-closed Git cleanup port checks.
- */
 export function createDaemonArchiveDeleteHost(
   options: DaemonArchiveDeleteOptions,
 ): CoreArchiveDeleteHost {
@@ -922,9 +899,6 @@ export function createDaemonArchiveDeleteHost(
       }
     });
 
-    // Wait for the previous holder, or bail out early if the request is
-    // cancelled/aborted while queued. Releasing `next` early is safe because
-    // `tail` still awaits `previous` before letting any subsequent waiter run.
     let onAbort: (() => void) | undefined;
     try {
       await new Promise<void>((resolveWait, rejectWait) => {
@@ -955,9 +929,6 @@ export function createDaemonArchiveDeleteHost(
     }
 
     try {
-      // Re-check both abort signal and wall-clock deadline after acquiring the
-      // mutex so a request that expired while queued never starts admission or
-      // deletion even if no abort timer fired.
       assertArchiveDeleteRequestActive(context);
       return await fn();
     } finally {
@@ -970,7 +941,6 @@ export function createDaemonArchiveDeleteHost(
       { workspaceId, archiveId, expectedRevision },
       context,
     ) => {
-      // Single-writer admission check BEFORE touching disk.
       const admission = evaluateStorageWrite(
         'archived_containers',
         'daemon',
@@ -994,9 +964,6 @@ export function createDaemonArchiveDeleteHost(
         );
       }
 
-      // Fail closed for every container version whenever cleanup/ledger or
-      // restore-exclusion ports are not attached, so flipping storage
-      // ownership alone can never delete a container without legacy effects.
       const deleteEffects = options.deleteEffects;
       const isRestoreInProgress = options.isRestoreInProgress;
       if (!deleteEffects || !isRestoreInProgress) {
@@ -1082,9 +1049,6 @@ export function createDaemonArchiveDeleteHost(
             resolved.manifest,
           );
 
-          // Re-check cancellation and deadline immediately before the first
-          // irreversible effect, then mark dispatch so any subsequent
-          // cancellation or deadline reports an uncertain outcome.
           assertArchiveDeleteRequestActive(context);
           context.markDispatched?.();
 
@@ -1099,9 +1063,6 @@ export function createDaemonArchiveDeleteHost(
 
           let quarantinedAsidePath: string | null = null;
           try {
-            // Re-check restore exclusion and revision right before destructive
-            // directory removal so a concurrent restore or revision change
-            // aborts before touching the directory.
             if (await isRestoreInProgress(workspaceId, archiveId)) {
               throw new CanopyOperationError({
                 kind: 'failed_precondition',
@@ -1169,7 +1130,6 @@ export function createDaemonArchiveDeleteHost(
   };
 }
 
-/** Composes the `core.archive.container.delete` module for `core-daemon`. */
 export function createDaemonArchiveDeleteModule(
   options: DaemonArchiveDeleteOptions,
 ): RuntimeModule {

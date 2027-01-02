@@ -9,17 +9,11 @@ export interface LedgerFileSearchProps {
   query: string;
   onQueryChange: (query: string) => void;
   results: readonly LedgerViewFileCandidate[];
-  /** The search is running. */
   searching: boolean;
   onPick: (file: LedgerViewFileCandidate) => void;
   disabled?: boolean;
 }
 
-/**
- * Finds a file of the scope to reference. Results are paths under the
- * scope's own roots; picking one records its root and relative path, never
- * its content.
- */
 export function LedgerFileSearch({
   query,
   onQueryChange,
@@ -39,9 +33,6 @@ export function LedgerFileSearch({
         data-testid="ledger-file-search"
         onValueChange={onQueryChange}
         onKeyDown={(event) => {
-          // The search sits inside the entry form: Enter picks the first
-          // match instead of saving the whole entry. While a search runs the
-          // list still holds the previous query's matches, so it picks none.
           if (event.key !== 'Enter' || event.nativeEvent.isComposing) return;
           event.preventDefault();
           const first = results[0];
@@ -54,19 +45,16 @@ export function LedgerFileSearch({
         <ul
           aria-label="Matching files"
           data-testid="ledger-file-search-results"
-          className="flex max-h-40 flex-col overflow-y-auto"
+          className="flex max-h-40 flex-col overflow-y-auto focus-rings-inset"
         >
           {results.map((file) => (
             <li key={`${file.rootId}:${file.path}`}>
               <ListRow
                 data-testid="ledger-file-search-result"
-                // While the entry saves, its files can't change.
                 disabled={disabled}
                 onClick={() => onPick(file)}
                 trailing={file.rootName}
               >
-                {/* The root shows beside it; the cut-off path keeps its full
-                    value as a native title. */}
                 <span className="font-mono" title={file.path}>
                   {file.path}
                 </span>

@@ -1,13 +1,3 @@
-/**
- * GitHub owner avatars for GitHub-backed projects.
- *
- * Pure parsers shared by the Electron main process, which projects the avatar
- * onto the session snapshot's workspace rows for the shared sidebar rail and
- * the web portal, and the desktop renderer's `ProjectIcon`, which resolves it
- * over IPC for the surfaces that are not snapshot-driven.
- */
-
-/** Returns the GitHub account that owns a standard HTTPS, SSH, or scp remote. */
 export function getGitHubRemoteOwner(remoteUrl: string): string | null {
   const trimmed = remoteUrl.trim();
   const scpMatch = trimmed.match(
@@ -20,11 +10,6 @@ export function getGitHubRemoteOwner(remoteUrl: string): string | null {
   return owner && /^[a-z\d](?:[a-z\d-]{0,38})$/i.test(owner) ? owner : null;
 }
 
-/**
- * The owner's avatar, or null for non-GitHub remotes. `size` is the image's
- * pixel width: 32 by default, 2x the 16px project badge; a larger drawing
- * (first run's 36px project tile) asks for 2x its own size.
- */
 export function getGitHubOwnerAvatarUrl(
   remoteUrl: string,
   size = 32,

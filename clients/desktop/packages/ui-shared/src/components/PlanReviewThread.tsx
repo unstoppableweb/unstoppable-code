@@ -28,22 +28,9 @@ import { Tooltip } from '../primitives/Tooltip';
 import { StatusGlyph } from '../primitives/StatusGlyph';
 import { isCoarsePointerNow, useMediaQuery } from '../primitives/useMediaQuery';
 
-// ---------------------------------------------------------------------------
-// Shared, display-only plan review (comment thread) primitives — a GitHub
-// pull-request-review-style experience reused by the desktop renderer and the
-// web plan page. Everything here is callback-driven and free of data fetching,
-// stores, window.api, Next, Prisma, Electron, and Node.
-//
-// Surface differences (markdown vs plain text, staged-draft edit/delete on
-// desktop, text-anchor selection on web) are injected via slots/props so the
-// two surfaces share one visual language without coupling their behavior.
-// ---------------------------------------------------------------------------
-
 export interface PlanReviewAuthor {
-  /** Display name shown next to the avatar. */
   name: string;
   kind: PlanReviewAuthorKind;
-  /** Marks the comment as authored by the signed-in viewer. */
   isYou?: boolean;
 }
 
@@ -52,12 +39,6 @@ export interface CommentAvatarProps {
   compact?: boolean;
 }
 
-/**
- * A comment author's avatar (an agent's glyph for an agent). The card-colored
- * backing and ring hide the thread spine behind and around it, since the
- * avatar's grey fill is translucent. `self-start` keeps the backing the size
- * of the avatar instead of stretching over the spine beside a tall comment.
- */
 export function CommentAvatar({
   author,
   compact = false,
@@ -80,26 +61,14 @@ export function CommentAvatar({
 
 export interface PlanReviewCommentProps {
   author: PlanReviewAuthor;
-  /** ISO timestamp; rendered as a relative label with an absolute tooltip. */
   timestamp?: string;
-  /** Rendered comment body (markdown element on web, markdown/text elsewhere). */
   children: ReactNode;
-  /** Trailing controls (e.g. desktop staged-draft edit/delete via
-   * {@link PlanReviewCommentActions}). */
   actions?: ReactNode;
-  /**
-   * Marks the comment as not yet sent to the agent. Renders the shared
-   * "Not sent" badge (chip shape, warning color, warning icon) after the
-   * author/time header — the single canonical treatment for both the Plan
-   * Explore and Code Review surfaces, so neither surface needs to build its
-   * own badge markup. Unrelated to a plan's `Pending` review status.
-   */
   pending?: boolean;
   compact?: boolean;
   dataTestId?: string;
 }
 
-/** A single comment row: avatar gutter, author + time header, then the body. */
 export function PlanReviewComment({
   author,
   timestamp,
@@ -115,7 +84,6 @@ export function PlanReviewComment({
       <CommentAvatar author={author} compact={compact} />
       <div className="min-w-0 flex-1">
         <div className="flex items-center gap-x-2 gap-y-0.5">
-          {/* A person's name is blocked from replay; an agent's is recorded. */}
           <span
             className={`${author.kind === 'agent' ? '' : `${REPLAY_BLOCK_CLASS} `}truncate text-xs font-semibold fg-primary`}
           >
@@ -156,19 +124,10 @@ export function PlanReviewComment({
 export interface PlanReviewCommentActionsProps {
   onEdit: () => void;
   onDelete: () => void;
-  /** Test ID for the edit button. Omit to leave the hook off (e.g. when a
-   * surface intentionally reuses one static id across cards). */
   editTestId?: string;
-  /** Test ID for the delete button. */
   deleteTestId?: string;
 }
 
-/**
- * Edit/delete icon-button pair for an unsubmitted (staged) comment's
- * `actions` slot. Single source of truth for the affordance both the Plan
- * Explore document panel and the Code Review tray/popover cards use, so the
- * two surfaces never drift on markup, icons, or hover/focus treatment.
- */
 export function PlanReviewCommentActions({
   onEdit,
   onDelete,
@@ -208,58 +167,35 @@ export function PlanReviewCommentActions({
 }
 
 export interface PlanReviewThreadReference {
-  /** Anchored quote / passage the thread is attached to. */
   text: string;
-  /** True when the anchored passage no longer matches the plan content. */
   outdated?: boolean;
-  /** Optional leading icon (e.g. plan-document vs diagram source). */
   icon?: ReactNode;
-  /** Accessible label for the leading icon. */
   iconLabel?: string;
-  /** Optional origin badge displayed alongside the reference. */
   badge?: ReactNode;
-  /**
-   * When provided, the reference text renders as a button that invokes this on
-   * click (e.g. jump to the anchored file/line in a diff viewer). Omit for a
-   * plain, non-interactive label.
-   */
   onActivate?: () => void;
-  /** Accessible label / tooltip for the activatable reference. */
   activateLabel?: string;
 }
 
 export interface PlanReviewThreadProps {
   status: 'open' | 'resolved';
   commentCount: number;
-  /** The anchored reference; omit for a general (unanchored) comment. */
   reference?: PlanReviewThreadReference;
-  /** Renders a chevron toggle in the header when provided. */
   collapsed?: boolean;
   onToggleCollapsed?: () => void;
-  /** Highlighted state (e.g. desktop active-thread sync with the document). */
   active?: boolean;
   compact?: boolean;
-  /** Comment rows (`PlanReviewComment`). Hidden while collapsed. */
   children: ReactNode;
-  /** Composer + resolve action rendered at the thread footer. */
   footer?: ReactNode;
   dataTestId?: string;
-  /** Extra data-* attributes (e.g. desktop's `data-comment-card`). */
   dataAttributes?: Record<string, string>;
 }
 
-/** An unresolved review needs attention; resolving it finishes that work. */
 function planReviewThreadGlyphState(
   status: PlanReviewThreadProps['status'],
 ): StatusGlyphState {
   return status === 'resolved' ? 'done' : 'needs-you';
 }
 
-/**
- * A review conversation card: a header summarizing status + the anchored
- * reference, a connected stack of comments, and a footer slot for the reply
- * composer. Collapsing shows the header alone (used for resolved/outdated).
- */
 export function PlanReviewThread({
   status,
   commentCount,
@@ -278,7 +214,7 @@ export function PlanReviewThread({
     <div
       data-testid={dataTestId}
       {...dataAttributes}
-      className={`overflow-hidden rounded-lg border bg-card transition-colors ${
+      className={`overflow-hidden rounded-lg border bg-card transition-colors focus-rings-inset ${
         active ? 'border-line-accent' : ''
       }`}
     >
@@ -368,7 +304,6 @@ export function PlanReviewThread({
   );
 }
 
-/** Wraps the comment rows with a subtle vertical spine behind the avatars. */
 function ThreadSpine({
   compact,
   children,
@@ -395,13 +330,10 @@ export interface PlanCommentComposerProps {
   value: string;
   onChange: (value: string) => void;
   onSubmit: () => void;
-  /** Leading avatar for the signed-in viewer. */
   viewer?: PlanReviewAuthor;
   placeholder?: string;
   submitLabel?: string;
-  /** Disables the submit button (e.g. empty input or in-flight write). */
   submitDisabled?: boolean;
-  /** Optional secondary action on the left (e.g. Resolve / Reopen). */
   secondaryAction?: {
     label: string;
     onClick: () => void;
@@ -411,15 +343,35 @@ export interface PlanCommentComposerProps {
   autoFocus?: boolean;
   inputTestId?: string;
   submitTestId?: string;
-  /** Accessible name for the field; defaults to the submit label. */
   'aria-label'?: string;
 }
 
-/**
- * Compact reply composer: an auto-growing textarea (Enter to send, Shift+Enter
- * for a newline) with a primary submit and an optional quieter secondary action
- * (Resolve/Reopen), mirroring GitHub's inline reply affordance.
- */
+const pendingReplyTextareas = new Set<HTMLTextAreaElement>();
+let replyResizeQueued = false;
+
+function queueReplyResize(textarea: HTMLTextAreaElement): void {
+  pendingReplyTextareas.add(textarea);
+  if (replyResizeQueued) return;
+
+  replyResizeQueued = true;
+  queueMicrotask((): void => {
+    replyResizeQueued = false;
+    const textareas = [...pendingReplyTextareas];
+    pendingReplyTextareas.clear();
+
+    for (const field of textareas) {
+      field.style.height = 'auto';
+    }
+    const measurements = textareas.map((field) => ({
+      field,
+      height: field.scrollHeight,
+    }));
+    for (const { field, height } of measurements) {
+      field.style.height = `${height}px`;
+    }
+  });
+}
+
 export function PlanCommentComposer({
   value,
   onChange,
@@ -437,8 +389,6 @@ export function PlanCommentComposer({
 }: PlanCommentComposerProps): JSX.Element {
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const disabled = submitDisabled ?? value.trim().length === 0;
-  // A phone keyboard has no Shift+Enter, so Enter adds a line there and the
-  // button sends.
   const isCoarsePointer = useMediaQuery('(pointer: coarse)');
 
   useEffect(() => {
@@ -452,8 +402,10 @@ export function PlanCommentComposer({
     if (!el) {
       return;
     }
-    el.style.height = 'auto';
-    el.style.height = `${el.scrollHeight}px`;
+    queueReplyResize(el);
+    return (): void => {
+      pendingReplyTextareas.delete(el);
+    };
   }, [value]);
 
   const handleKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>): void => {

@@ -2,25 +2,16 @@ import type { CanopyCapabilities } from '@canopy/app-core';
 import type { ScriptAction } from '@canopy/protocol/script-actions';
 import { SINGLE_REPOSITORY_TARGET_ID } from '../typeahead/invocation';
 
-/** How a run was requested. Shortcuts additionally require a conflict-free binding. */
 export type ScriptActionRunVia = 'pin' | 'shortcut';
 
 export type ScriptActionRunErrorCode =
-  /** The host lacks `scriptActions` or `terminalPty`. */
   | 'unsupported'
-  /** No active, writable worktree context. */
   | 'inactive'
-  /** The action is missing from the current snapshot. */
   | 'not-found'
-  /** The caller's revision is older than the current definition. */
   | 'stale'
-  /** The current definition is pending or dismissed. */
   | 'not-approved'
-  /** The current definition cannot run here (`unavailableReason`). */
   | 'unavailable'
-  /** The binding is shared with another action or a reserved chord. */
   | 'shortcut-conflict'
-  /** `terminal.list` failed, so reuse could not be decided safely. */
   | 'status-unavailable';
 
 const DEFAULT_MESSAGES: Record<ScriptActionRunErrorCode, string> = {
@@ -35,10 +26,8 @@ const DEFAULT_MESSAGES: Record<ScriptActionRunErrorCode, string> = {
     "Couldn't check whether this script is still running. Try again.",
 };
 
-/** A run refused before any terminal work, or a reuse check that failed. */
 export class ScriptActionRunError extends Error {
   readonly code: ScriptActionRunErrorCode;
-  // `declare`: only some programs' libs (via type-fest) give Error a `cause`.
   declare readonly cause: unknown;
 
   constructor(
@@ -53,7 +42,6 @@ export class ScriptActionRunError extends Error {
   }
 }
 
-/** Execution needs both the review API and a local PTY. Portal and cloud have no PTY. */
 export function scriptActionExecutionSupported(
   capabilities: Pick<CanopyCapabilities, 'scriptActions' | 'terminalPty'>,
 ): boolean {
@@ -62,12 +50,6 @@ export function scriptActionExecutionSupported(
   );
 }
 
-/**
- * Why `action` cannot run through `via`, or null when it can. Approval is the
- * current definition's own: a pending, dismissed or unavailable action never
- * runs, and a shortcut also needs a binding the service did not mark as
- * conflicting.
- */
 export function scriptActionRunBlock(
   action: ScriptAction,
   via: ScriptActionRunVia,
@@ -84,31 +66,16 @@ export function scriptActionRunBlock(
   return null;
 }
 
-/** An approved, available, pinned action: the only kind a top bar may render as runnable. */
 export function isRunnablePinnedScriptAction(action: ScriptAction): boolean {
   return action.pinned && scriptActionRunBlock(action, 'pin') === null;
 }
 
-/** Spawn target for one run of an action. */
 export interface ResolvedScriptActionTarget {
-  /** Omitted for the workspace root (the service's default cwd). */
   readonly selectedRepoId?: string;
-  /** Package directory beneath the target; null for none. */
   readonly relativeCwd: string | null;
-  /**
-   * Stable identity of the execution target. Alias runs in different selected
-   * repositories resolve to different values, so they never share a terminal.
-   */
   readonly targetKey: string;
 }
 
-/**
- * Maps the action's execution target onto terminal spawn arguments:
- * `repository` runs in that repository; `selected-repository` (aliases) runs
- * in the host's current selected repository, or the default directory when
- * none is selected; `workspace-root` omits the repository so the service
- * spawns in the worktree root.
- */
 export function resolveScriptActionTarget(
   action: Pick<ScriptAction, 'target' | 'packagePath'>,
   selectedRepoId: string | null | undefined,
@@ -120,7 +87,6 @@ export function resolveScriptActionTarget(
   const target = action.target;
   if (target.kind === 'repository')
     return {
-      // A single-repository checkout is the worktree itself, not a named repository.
       ...(target.repoId === SINGLE_REPOSITORY_TARGET_ID
         ? {}
         : { selectedRepoId: target.repoId }),

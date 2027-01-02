@@ -22,7 +22,6 @@ const REASON_UNAVAILABLE = 'Interruption reason unavailable';
 
 export { interruptedSessionKey } from '@/lib/interruptedSessions';
 
-/** A DOM-id-safe, collision-free encoding of a full session key. */
 export function interruptedSessionDomId(prefix: string, key: string): string {
   return `${prefix}-${key.replace(
     /[^A-Za-z0-9-]/g,
@@ -44,7 +43,6 @@ export function interruptedSessionTitle(
   return session.kind === 'chat' ? session.chatTitle : session.pipelineName;
 }
 
-/** Distinct reasons; only legacy chats without one imply a usage limit. */
 export function interruptedSessionReasonLabels(
   session: UsageLimitedSessionItem,
 ): string[] {
@@ -72,12 +70,6 @@ export function interruptedSessionReasonLabels(
       ];
 }
 
-/**
- * `Claude · Usage limit · Ready now`, or for a waiting session
- * `Codex · Application stopped · Weekly limit · Resets Mon 6:13 PM`. The
- * blocking window replaces only the generic usage-limit reason. Without a
- * readiness (ungated origins) only provider and reasons are shown.
- */
 export function interruptedSessionMetadata(
   session: UsageLimitedSessionItem,
   readiness: SessionResumeReadiness | undefined,
@@ -109,17 +101,10 @@ export function interruptedSessionMetadata(
 
 export interface ChatRowContext {
   now: Date;
-  /** The worktree's uncommitted state; `undefined` while unknown. */
   uncommittedChanges?: boolean;
-  /** Spell out every chat's resume message, not only a resend. */
   showEveryResumeEffect: boolean;
 }
 
-/**
- * A chat's last step, recorded stop time, uncommitted state, and resume
- * message, or the workflow's paused-step and model detail. Unknown parts are
- * omitted; a clean or unknown worktree never claims either.
- */
 export function interruptedSessionSecondaryMetadata(
   session: UsageLimitedSessionItem,
   chatContext?: ChatRowContext,
@@ -129,7 +114,6 @@ export function interruptedSessionSecondaryMetadata(
     const parts = chatContext
       ? [
           step,
-          // `Stopped during …` already says it stopped; the time follows bare.
           formatStoppedAt(session.detectedAt, chatContext.now, {
             withVerb: !stepLabelSaysStopped(step),
           }),

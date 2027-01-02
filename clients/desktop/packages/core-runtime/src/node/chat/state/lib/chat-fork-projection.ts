@@ -2,28 +2,15 @@ import type { BotChatAddress } from '@canopy/agent-transcript/chat-state/bot-dis
 import { isInputLedger } from '@canopy/agent-transcript/chat-state/chat-input-delivery';
 import { isGeneratedInputRequest } from '@canopy/agent-transcript/chat-state/input-request-kind';
 import type { ProjectChatAddress } from '@canopy/agent-transcript/chat-state/project-discovery';
+import { resolveClaudeForkResume } from '@canopy/agent-transcript/lib/claude-fork-resume';
 import type {
   ChatSendMessageRequest,
   PendingSystemInstruction,
-  PersistedChatMessage,
   PersistedChatTab,
 } from '@canopy/agent-transcript/chat-state/types';
 import { settlePersistedForkMessages } from './persisted-chat-settle';
 
-/**
- * The durable fork of a chat in its own scope (CAN-9199 S21): the pure part
- * of the desktop's `ChatStateService.forkTabCommit` for an ordinary fork, one
- * with no destination seed, no clone mode, no carried session id and no sync
- * warning. It runs inside the repository transaction, over the source as that
- * transaction reads it.
- *
- * The helpers below are ports of desktop-shared and desktop main functions
- * the daemon may not import: `clearTruncatedForkUsage`,
- * `withChatAddressChangedInstruction`, `resolveClaudeForkResumePoint`,
- * `clearOpenCodeForkPlanReview`, `prepareOpenCodeVisibleFork` and
- * `detachInputDelivery`. The CAN-9199 S21 golden pins each against its
- * desktop original.
- */
+export { resolveClaudeForkResume };
 
 export type ChatForkAddress = ProjectChatAddress | BotChatAddress;
 
@@ -34,7 +21,6 @@ export interface ChatForkProjectionInput {
   readonly atMessageId?: string;
   readonly now: number;
   readonly createId: () => string;
-  /** The agent address of a chat in this scope. */
   readonly address: (chatId: string) => ChatForkAddress;
   readonly providerForModel: (
     model: string,
@@ -51,7 +37,6 @@ function formatAddress(address: ChatForkAddress): string {
   return `${owner}, taskId ${JSON.stringify(address.taskId)}, chatId ${JSON.stringify(address.chatId)}`;
 }
 
-/** desktop-shared `withChatAddressChangedInstruction`. */
 export function withChatAddressChangedInstruction(
   instructions: PendingSystemInstruction[] | undefined,
   current: ChatForkAddress,
@@ -65,7 +50,6 @@ export function withChatAddressChangedInstruction(
     ...retained,
     {
       id: CHAT_ADDRESS_CHANGED_INSTRUCTION_ID,
-      // desktop-shared `sanitizeSystemInstructionText`.
       text: `This chat has a new address: ${formatAddress(current)}. These IDs replace any address for this chat shown earlier in this conversation. The chat it came from has the address ${formatAddress(previous)}; use that only to refer to that chat.`.replace(
         /<\/system_instruction>/gi,
         '[reserved-delimiter-removed]',
@@ -74,7 +58,6 @@ export function withChatAddressChangedInstruction(
   ];
 }
 
-/** desktop main `clearTruncatedForkUsage`. */
 export function clearTruncatedForkUsage(
   usage: PersistedChatTab['usage'],
 ): void {
@@ -88,49 +71,6 @@ export function clearTruncatedForkUsage(
   }
 }
 
-const CLAUDE_CHAIN_UUID_PATTERN =
-  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-
-function hasUnansweredToolUse(
-  messages: readonly PersistedChatMessage[],
-  anchorIndex: number,
-): boolean {
-  const open = new Set<string>();
-  for (let index = 0; index <= anchorIndex; index += 1) {
-    const message = messages[index];
-    if (message?.parentToolUseId) continue;
-    for (const block of message?.blocks ?? []) {
-      if (block.type === 'tool_use') open.add(block.toolUseId);
-      else if (block.type === 'tool_result') open.delete(block.toolUseId);
-    }
-  }
-  return open.size > 0;
-}
-
-/** desktop-shared `resolveClaudeForkResumePoint`. */
-export function resolveClaudeForkResumePoint(
-  messages: readonly PersistedChatMessage[],
-  atMessageId: string | undefined,
-): string | undefined {
-  let start = messages.length - 1;
-  if (atMessageId !== undefined) {
-    start = messages.findIndex((message) => message.id === atMessageId);
-    if (start < 0) return undefined;
-  }
-  for (let index = start; index >= 0; index -= 1) {
-    const claudeUuid = messages[index]?.claudeUuid;
-    if (
-      typeof claudeUuid !== 'string' ||
-      !CLAUDE_CHAIN_UUID_PATTERN.test(claudeUuid)
-    )
-      continue;
-    if (hasUnansweredToolUse(messages, index)) return undefined;
-    return claudeUuid;
-  }
-  return undefined;
-}
-
-/** desktop-shared `prepareOpenCodeVisibleFork` (with its plan review clear). */
 export function prepareOpenCodeVisibleFork(tab: PersistedChatTab): void {
   if (tab.forkedFrom) {
     if (tab.forkedFrom.atMessageId)
@@ -146,7 +86,6 @@ export function prepareOpenCodeVisibleFork(tab: PersistedChatTab): void {
   delete tab.hasOutstandingProposal;
 }
 
-/** desktop-shared `detachInputDelivery`. */
 export function detachInputDelivery(
   tab: PersistedChatTab,
   target: { projectId: string; worktreeId: string; chatId: string },
@@ -227,10 +166,6 @@ export function detachInputDelivery(
   };
 }
 
-/**
- * The fork tab, or `undefined` when the anchor message is not in the source.
- * Mirrors `forkTabCommit` field for field for the ordinary fork.
- */
 export function projectChatFork(
   input: ChatForkProjectionInput,
 ): PersistedChatTab | undefined {
@@ -304,7 +239,9 @@ export function projectChatFork(
   delete fork.unreadMarkedManually;
   delete fork.markerRevision;
   delete fork.codexReconstructionSeedId;
+  delete fork.guessedSdkSessionId;
   delete fork.claudeTerminal;
+  delete fork.hookTerminalPrompt;
   fork.pendingSystemInstructions = withChatAddressChangedInstruction(
     fork.pendingSystemInstructions,
     input.address(fork.id),
@@ -320,10 +257,7 @@ export function projectChatFork(
     carried === undefined &&
     (truncated || source.forkedFrom?.modelContext === 'fresh');
   const resumePoint = requiresResumePoint
-    ? resolveClaudeForkResumePoint(
-        fork.messages,
-        fork.messages[fork.messages.length - 1]?.id,
-      )
+    ? resolveClaudeForkResume(fork.messages, anchorId)?.resumeAt
     : undefined;
   if (
     claudeFork &&

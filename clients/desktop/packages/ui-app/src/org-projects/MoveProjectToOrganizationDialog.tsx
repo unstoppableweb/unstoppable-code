@@ -10,13 +10,6 @@ import {
 } from '@canopy/ui-shared/components';
 import { REPLAY_MASK_CLASS } from '@canopy/ui-shared/lib/replay-privacy';
 
-/**
- * Moves a Personal project, with every worktree in it, to one of the viewer's
- * organizations. Presentational: the host owns the move, the busy state and
- * the error, and reads the organizations live. The organization is always the
- * viewer's explicit pick; only a single organization is preselected.
- */
-
 const TITLE = 'Move to organization';
 const ORGANIZATION_LABEL = 'Organization';
 const ORGANIZATION_PLACEHOLDER = 'Choose an organization';
@@ -31,14 +24,12 @@ export interface MoveProjectToOrganizationOption {
 
 export interface MoveProjectToOrganizationError {
   readonly code: OrgProjectMoveErrorCode;
-  /** The organization the failed move was for; the sentence shows only for it. */
   readonly organizationId: string;
 }
 
 export interface MoveProjectToOrganizationDialogProps {
   readonly projectName: string;
   readonly organizations: readonly MoveProjectToOrganizationOption[];
-  /** True while the move is in flight. */
   readonly busy?: boolean;
   readonly error?: MoveProjectToOrganizationError | null;
   readonly onMove: (organizationId: string) => void;
@@ -46,7 +37,6 @@ export interface MoveProjectToOrganizationDialogProps {
   readonly dataTestId?: string;
 }
 
-/** The inline sentence for a refused move. Every refusal leaves the project in Personal. */
 export function moveProjectToOrganizationErrorMessage(
   code: OrgProjectMoveErrorCode,
   projectName: string,
@@ -81,16 +71,10 @@ export function moveProjectToOrganizationErrorMessage(
   }
 }
 
-/**
- * The pick starts on the viewer's only organization, an explicit account fact
- * (sole membership); with several, the viewer makes it. List order is display
- * only and never chooses.
- */
 function initialSelection(
   organizations: readonly MoveProjectToOrganizationOption[],
 ): string {
   if (organizations.length !== 1) return '';
-  // eslint-disable-next-line eslint-js/no-restricted-syntax -- Sole membership: with exactly one organization there is no order to infer from.
   return organizations[0]?.id ?? '';
 }
 
@@ -109,15 +93,11 @@ export function MoveProjectToOrganizationDialog({
   const [selectedId, setSelectedId] = useState(() =>
     initialSelection(organizations),
   );
-  // True while the pick is the sole-membership default, not the viewer's.
   const [autoPicked, setAutoPicked] = useState(
     () => organizations.length === 1,
   );
   const preselected = organizations.length === 1;
 
-  // The list is live: a pick that leaves it (the viewer left the
-  // organization) falls back to the placeholder or the one remaining option,
-  // and a default pick is cleared once there is more than one to choose from.
   useEffect(() => {
     if (
       selectedId !== '' &&
@@ -183,7 +163,6 @@ export function MoveProjectToOrganizationDialog({
           <ErrorBanner
             errorSource="move-project-to-organization-error"
             className=""
-            // The sentence names the user-authored project.
             blockMessageFromReplay
             testId="move-project-to-organization-error"
             error={moveProjectToOrganizationErrorMessage(

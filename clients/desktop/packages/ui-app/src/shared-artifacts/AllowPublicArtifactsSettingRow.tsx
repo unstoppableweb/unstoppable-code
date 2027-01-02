@@ -4,14 +4,6 @@ import type { JSX } from 'react';
 import { SettingsRowsRow, ToggleSwitch } from '@canopy/ui-shared/components';
 import { SHARED_ARTIFACT_COPY } from './shared-artifact-copy';
 
-/**
- * The organization's "Allow public artifacts" setting, for Owners and
- * Admins, off by default (CAN-8017). Presentational: the organization
- * Policies card mounts it and saves `allowPublicArtifactSharing` through the
- * policies update (CAN-8018). No confirmation in either direction: it's
- * reversible, and the description says that turning it off pauses existing
- * public links.
- */
 export function AllowPublicArtifactsSettingRow({
   checked,
   busy,

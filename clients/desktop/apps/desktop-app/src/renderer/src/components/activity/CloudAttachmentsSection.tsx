@@ -1,12 +1,3 @@
-/**
- * A cloud chat's attachments in the activity rail (CAN-6175 R8d), through the
- * same shared section body as a local chat's. The rows are the selected tab's
- * chat's attachments, listed by the web core, each with its file type, name
- * and size; add uploads through main as the composer does (R6), save goes
- * through main to a path the user picks,
- * delete goes to the web core, and mention attaches the file to the next
- * message. Nothing reads or writes this computer's attachment folder.
- */
 import {
   useEffect,
   useMemo,
@@ -58,7 +49,6 @@ const TEST_IDS = attachmentsSectionTestIds('cloud-attachments', {
   root: 'cloud-attachments',
 });
 
-/** Uploads one file to a cloud chat as the composer does, or throws why not. */
 async function uploadToChat(
   file: File,
   target: { projectId: string; worktreeId: string; chatId: string },
@@ -80,18 +70,13 @@ async function uploadToChat(
     );
 }
 
-/** The selected tab of a cloud scope, by its store and web core ids. */
 function useSelectedCloudChat(
   projectId: string,
   worktreeId: string,
 ): { readonly storeChatId: string; readonly chatId: string } | null {
-  // Both ids in one selector: a new tab's web core id resolves after its
-  // store id appears, and the store changes when it does.
   const activeTabId = useChatStore(
     (state) => state.worktreeChats[`${projectId}/${worktreeId}`]?.activeTabId,
   );
-  // A chat deleted on another device, or its whole task, has no attachments
-  // to read, add or delete on the web core (CAN-6614).
   const deleted = useCloudChatDeleted(projectId, worktreeId, activeTabId);
   const ids = useChatStore((state) => {
     if (deleted || webCoreLocalId(worktreeId) === null) return undefined;
@@ -129,18 +114,12 @@ export function useCloudAttachmentsHeaderChrome({
 } {
   const selected = useSelectedCloudChat(projectId, worktreeId);
   const list = useCloudAttachmentList(selected?.chatId);
-  // The header counts the chat's attachments with the card collapsed, so
-  // it reads them itself the first time; the body rereads on open.
   useEffect(() => {
     if (selected !== null)
       ensureCloudChatAttachments(window.canopyCore, selected.chatId);
   }, [selected]);
   const count = list?.kind === 'ready' ? list.rows.length : 0;
   return {
-    // The rail draws an empty section as a lone action card and a full one
-    // as a panel, remounting the body between them. The body owns the upload
-    // queue, so a chat's section stays a panel, empty or not: the first
-    // upload to land would otherwise drop the files queued behind it.
     hasContent: selected !== null,
     subtitle: count > 0 ? `${count} file${count !== 1 ? 's' : ''}` : undefined,
     collapsedIconColor: count > 0 ? 'amber' : 'muted',
@@ -156,8 +135,6 @@ export function CloudAttachmentsSection(
   const list = useCloudAttachmentList(selected?.chatId);
   const headerChrome = useCloudAttachmentsHeaderChrome(props);
   const addTriggerRef = useRef<(() => void) | null>(null);
-  // Opening the card rereads the list, unless the header's first read is
-  // still on its way.
   useEffect(() => {
     if (selected === null) return;
     if (cloudChatAttachmentList(selected.chatId)?.kind === 'loading') return;
@@ -179,15 +156,13 @@ export function CloudAttachmentsSection(
             }
           : {
               kind: 'ready',
-              rows: list.rows.map(
-                (row): AttachmentListRow => ({
-                  id: row.attachmentId,
-                  domId: row.attachmentId,
-                  filename: row.filename,
-                  sizeBytes: row.sizeBytes,
-                  mediaType: row.mediaType,
-                }),
-              ),
+              rows: list.rows.map((row): AttachmentListRow => ({
+                id: row.attachmentId,
+                domId: row.attachmentId,
+                filename: row.filename,
+                sizeBytes: row.sizeBytes,
+                mediaType: row.mediaType,
+              })),
             };
     if (selected === null) return { scopeKey: undefined, load };
     const { storeChatId, chatId } = selected;
@@ -211,8 +186,6 @@ export function CloudAttachmentsSection(
             ? error.message
             : CLOUD_UPLOAD_FAILURE.rejected,
       },
-      // Attaching it to the next message is how a cloud chat refers to a
-      // file it already holds: the send carries its id (R6).
       mention: (row: AttachmentListRow): void => {
         useChatStore.getState().addPendingAttachments(
           [
@@ -233,7 +206,6 @@ export function CloudAttachmentsSection(
           id: row.id,
           filename: row.filename,
         });
-        // The body says the save failed; a cancelled dialog is no failure.
         if (!result.ok && result.reason !== 'canceled')
           throw new Error(`The attachment was not saved: ${result.reason}`);
       },
@@ -248,9 +220,6 @@ export function CloudAttachmentsSection(
       title="Attachments"
       subtitle={headerChrome.subtitle}
       collapsedIconColor={headerChrome.collapsedIconColor}
-      // Always the body, never the empty card's lone add button: switching
-      // between the two remounts the body, which owns the upload queue and
-      // its errors. An empty chat shows the body's own drop zone.
       hasExpandableContent
       headerAction={
         <HeaderActionButton

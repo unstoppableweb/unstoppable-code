@@ -47,12 +47,6 @@ import {
 
 let stopProjection: (() => void) | undefined;
 
-/**
- * A remote caller's pairing, captured at entry before any wait, so a bridge
- * closing mid-call can never fall back to local authority (CAN-8093). The
- * service checks it again inside its lock, before it writes. Undefined for
- * this computer's own windows.
- */
 function commitOptions(event: {
   readonly sender: { readonly id: number };
 }): SidebarItemGroupCommitOptions {
@@ -61,7 +55,6 @@ function commitOptions(event: {
   return canCommit === undefined ? {} : { canCommit };
 }
 
-/** The ids a group request names, read without trusting its shape. */
 function requestIds(request: unknown): {
   workspaceLocalId?: unknown;
   ids: unknown[];
@@ -83,10 +76,6 @@ function requestIds(request: unknown): {
   };
 }
 
-/**
- * The service's own id checks with its labels, so a malformed id keeps
- * today's message rather than the operation schema's.
- */
 function assertGroupIds(request: unknown): void {
   const { workspaceLocalId, ids, groupId } = requestIds(request);
   if (typeof workspaceLocalId === 'string')
@@ -101,7 +90,6 @@ function assertGroupIds(request: unknown): void {
     if (typeof anchor === 'string') validateId(anchor, 'sidebar id');
 }
 
-/** The request with the channel's `workspaceLocalId` scope as `workspaceId`. */
 function groupParams(request: unknown): unknown {
   if (typeof request !== 'object' || request === null) return request;
   const { workspaceLocalId } = requestIds(request);
@@ -136,12 +124,6 @@ const DESKTOP_SIDEBAR_CALL: Pick<CanopyInstructionOptions, 'caller'> = {
   },
 };
 
-/**
- * A local window's write for a code project, sent to core-daemon when its
- * route takes it (CAN-9912 B-1). `null` keeps the write in process: a paired
- * remote window (CAN-8398), the Default Bot, and a Cowork or Bot project,
- * whose groups main still writes.
- */
 function routeGroupWrite(
   operation: DaemonSidebarGroupOperation,
   options: SidebarItemGroupCommitOptions,
@@ -159,11 +141,6 @@ function routeGroupWrite(
   );
 }
 
-/**
- * The group writes on the desktop dispatcher (CAN-4727 L7c). Each captures
- * the pairing at entry, checks ids as the service does, then runs its
- * operation inside that capture and rethrows the host's own error.
- */
 const groupWrites = {
   async create(
     event: { readonly sender: { readonly id: number } },
@@ -304,7 +281,6 @@ const groupWrites = {
   },
 };
 
-/** Group collapse is not part of core.sidebar.group.update; it stays here. */
 function carriesCollapsed(request: unknown): boolean {
   return (
     typeof request === 'object' &&
@@ -314,12 +290,10 @@ function carriesCollapsed(request: unknown): boolean {
   );
 }
 
-/** Additive, unmigrated core-owned host IPC; the canonical registry writers stay in place. */
 export function registerSidebarItemGroupHandlers(): void {
   stopProjection?.();
   stopProjection = onSidebarItemGroupsChanged((workspaceId) => {
     const scope: SidebarItemGroupScope =
-      // Default Bot only: the Portal scope has a dedicated Orchestrator key.
       workspaceId === 'app-advisor'
         ? { appAdvisor: true }
         : { workspaceLocalId: workspaceId };
@@ -329,9 +303,6 @@ export function registerSidebarItemGroupHandlers(): void {
   registerIpcHandler<[SidebarItemGroupScope], SidebarItemGroup[]>(
     IPC_CHANNELS.sidebarItemGroupsList,
     async (event, scope) => {
-      // Local windows read from core-daemon's W5 host (CAN-9905); paired
-      // remote windows (including a bridge torn down after the call was
-      // queued) keep main's own bounded read-only snapshot (CAN-8398).
       const isRemoteBridge =
         isRemoteBridgeSender(event.sender) ||
         listGoneRemoteBridgeIds().includes(event.sender.id);

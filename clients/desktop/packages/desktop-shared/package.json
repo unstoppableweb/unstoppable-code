@@ -11,11 +11,10 @@
     "./src/builtin-actions/*/index.ts"
   ],
   "dependencies": {
-    "@agentclientprotocol/sdk": "1.4.0",
+    "@agentclientprotocol/sdk": "2.15.0",
     "@canopy/agent-actions": "workspace:*",
     "@canopy/agent-transcript": "workspace:*",
     "@canopy/artifact-crypto": "workspace:*",
-    "@canopy/code-graph": "workspace:*",
     "@canopy/core-platform": "workspace:*",
     "@canopy/core-runtime": "workspace:*",
     "@canopy/execution-engine": "workspace:*",
@@ -27,10 +26,10 @@
     "ajv": "^8.20.0",
     "ajv-formats": "^3.0.1",
     "jsonc-parser": "3.3.1",
-    "js-yaml": "^4.1.1",
+    "js-yaml": "^4.3.3",
     "tar": "^8.0.2",
     "yauzl": "^2.10.0",
-    "zod": "4.3.6",
+    "zod": "4.6.7",
     "@canopy/copilot-recipient": "workspace:*"
   },
   "exports": {

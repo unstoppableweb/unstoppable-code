@@ -31,12 +31,6 @@ import {
 import { spawnClaudeCodeProcessOffMain } from '../agents/claude-process-host-runner';
 
 interface PlanDiagramGeneratorBaseOptions {
-  /**
-   * True when the user clicked Generate/Refresh (the scheduler's `immediate`
-   * path, reached from the `trackedPlansGenerateDiagrams` IPC handler), false
-   * for the debounced content-change trigger. Gates whether an absent native
-   * login may spend AI Credits (ECW-9091 review round 8).
-   */
   userInitiated?: boolean;
   planText: string;
   repoPath: string;
@@ -54,23 +48,6 @@ export interface GenerateSequenceDiagramResult {
   usage: HelperUsage;
 }
 
-/**
- * AI Credits routing options shared by every plan diagram helper call
- * (ECW-9091 review round 7).
- *
- * Plan diagrams run from two kinds of trigger. The core plan diagram scheduler
- * debounces content changes and fires with no user action at that moment — that
- * must never route through AI Credits merely because the user has no native
- * login, or a credits-only user's daily allowance can be consumed by background
- * work. But a person's `core.plan.diagram.generate` request — a user clicking
- * Generate — runs at once, and denying that would silently produce nothing.
- * `options.userInitiated` carries the distinction, from the caller's principal. Explicit routing modes and gateway-only models still route.
- *
- * `workspaceId` is equally load-bearing: the user-supplied-credential guard has
- * to resolve the same Canopy Environments assignment these helpers spawn with
- * (every call below already passes `workspaceId: options.projectId`), because a
- * workspace assignment REPLACES the global one rather than merging.
- */
 function buildHelperRoutingOptions(options: PlanDiagramGeneratorBaseOptions): {
   allowNoNativeAuthFallback: boolean;
   workspaceId: string;

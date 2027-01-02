@@ -38,24 +38,6 @@ import {
   type MemoryReplicaBinding,
 } from './replica-files';
 
-/*
- * A scope's outbox (design §10.2): note operations waiting to be pushed, in
- * the order they were made, kept in `sync-outbox.json`. Everything here runs
- * under the scope lock. An operation is queued before the note file it
- * describes is written, so a crash in between cannot leave a note that never
- * syncs: a new note comes back through the feed once pushed, and a delete
- * or edit is finished here from its `localDeletes` entry in every mode.
- *
- * Each operation has a `seq` of its own and is marked `sent` before its first
- * push. From then on the server may hold it: it is sent again until a push
- * answers for it, only that answer removes it, and a later edit or delete of
- * its note is queued after it instead of cancelling it.
- *
- * An operation that leaves without reaching the server (held back or
- * refused) may hold the only copy of its note, so its note file is written
- * and flushed first, then `sync-state.json`, and the outbox last.
- */
-
 type OutboxEntry = MemorySyncOutboxFile['ops'][number];
 type LocalDelete = NonNullable<MemorySyncOutboxFile['localDeletes']>[number];
 type NoteWriteOp = Extract<MemoryNoteOp, { op: 'put' | 'replace' }>;
@@ -70,11 +52,9 @@ interface Outbox {
   entries: QueuedEntry[];
   localDeletes: LocalDelete[];
   nextSeq: number;
-  /** Reading gave entries the identity their file lacks. */
   upgraded: boolean;
 }
 
-/** One push: its operations, each with the `seq` its answer settles. */
 export type MemoryPushBatch = ReadonlyArray<{
   readonly seq: number;
   readonly op: MemoryNoteOp;
@@ -84,7 +64,6 @@ function opNoteId(op: MemoryNoteOp): string {
   return op.op === 'tombstone' ? op.noteId : op.note.noteId;
 }
 
-/** Whether `op` tombstones `noteId` or carries a note that supersedes it. */
 function retires(op: MemoryNoteOp, noteId: string): boolean {
   return op.op === 'tombstone'
     ? op.noteId === noteId
@@ -116,7 +95,6 @@ async function readOutbox(
       seen.add(entry.seq);
       return { ...entry, seq: entry.seq, sent: entry.sent ?? false };
     }
-    // An earlier build kept no record of what it sent: assume it was.
     upgraded = true;
     const seq = nextSeq;
     nextSeq += 1;
@@ -141,7 +119,6 @@ async function writeOutbox(scopeDir: string, outbox: Outbox): Promise<void> {
   });
 }
 
-/** Notes `localDeletes` deletes; an edit's entry deletes nothing. */
 function locallyDeleted(outbox: Outbox): ReadonlySet<string> {
   return new Set(
     outbox.localDeletes.flatMap((pending) =>
@@ -150,7 +127,6 @@ function locallyDeleted(outbox: Outbox): ReadonlySet<string> {
   );
 }
 
-/** Whether the outbox, apart from `except`, retires or deletes `noteId`. */
 function isRetired(
   outbox: Outbox,
   noteId: string,
@@ -164,12 +140,6 @@ function isRetired(
   );
 }
 
-/**
- * The tombstone a replacement that never reaches the server leaves in its
- * place: the note it superseded is retired anyway, so the cloud and other
- * devices never keep the version this device replaced, and no snapshot or
- * replayed page brings it back beside its replacement.
- */
 function retirementOf(
   outbox: Outbox,
   entry: QueuedEntry,
@@ -199,22 +169,10 @@ function retirementOf(
   ];
 }
 
-/** Names tried for a kept note before giving up. */
 const MAX_KEPT_NOTE_NAMES = 100;
 
-/** Where a kept note may already be: the inbox, or archived from it. */
 const KEPT_NOTE_FOLDERS = ['inbox', 'inbox/.consolidated'];
 
-/**
- * Leaves `note` on this device before the operation carrying it leaves the
- * outbox unsent. A note is queued before its file is written, so a save the
- * app quit during leaves the operation as the note's only copy: the note is
- * written then, under its own name or else a free one, and flushed to disk
- * before this resolves. A note already on disk is left alone, and so is
- * every other file: an edit cut short is finished by its `localDeletes`
- * entry (see {@link settleLocalChange}), which replaces a file only while it
- * holds the bytes the edit saw.
- */
 async function keepNoteOnDevice(
   scopeDir: string,
   note: MemoryNote,
@@ -256,26 +214,18 @@ async function keepNoteOnDevice(
   throw new Error('A memory note kept on this device has no free name');
 }
 
-/** A note file a queued change removes or replaces, as the change saw it. */
 export interface MemoryRetiredNoteFile {
   fileKey: string;
   content: string;
-  /** What an edit writes over the file. */
   replacement?: string;
 }
 
-/** What an edit's entry writes over its file; null content when lost. */
 interface EditReplacement {
   noteId: string;
   content: string | null;
   localOnly: boolean;
 }
 
-/**
- * The replacement of an edit's entry, or null for a delete's. An entry an
- * earlier build wrote carries no replacement: a note still queued that
- * replaces its note supplies it then.
- */
 function replacementOf(
   outbox: Outbox,
   pending: LocalDelete,
@@ -305,16 +255,6 @@ function replacementOf(
   };
 }
 
-/**
- * Settles one `localDeletes` entry's file, then the local-only marks in
- * `localOnly`; whether the entry is done. A file no longer holding the bytes
- * the change saw is left alone: without the note the change is done, and
- * other bytes of the note are a change made since, kept as a local-only
- * note. Otherwise a delete removes the file and an edit writes its
- * replacement over it, so an edit never removes its file and always leaves
- * its newest wording. An edit whose replacement is lost, or an earlier
- * build's entry without the bytes it saw, keeps its file and entry.
- */
 async function settleLocalChange(
   scopeDir: string,
   pending: LocalDelete,
@@ -395,21 +335,10 @@ async function settleLocalChange(
 }
 
 interface LocalChangesSettled {
-  /** Entries left the outbox. */
   changed: boolean;
-  /** Edits kept with their file because their replacement is lost. */
   unsettledEdits: number;
 }
 
-/**
- * Finishes what `localDeletes` records, in order (see
- * {@link settleLocalChange}); the caller holds the scope lock, then writes
- * `sync-state.json` with `localOnly` and the outbox last, so a crash in
- * between replays the same entries. An edit a later edit of the same note
- * follows only gives way to it. An entry whose file cannot be settled yet
- * stays for the next attempt. Every mode settles through here: the start of
- * a pass, a push and its answer, and a Memory panel write.
- */
 async function finishLocalDeletes(
   scopeDir: string,
   outbox: Outbox,
@@ -450,7 +379,6 @@ async function finishLocalDeletes(
   return { changed, unsettledEdits };
 }
 
-/** Notes an edit not settled yet still has to write. */
 function pendingReplacements(outbox: Outbox): ReadonlySet<string> {
   return new Set(
     outbox.localDeletes.flatMap((pending) =>
@@ -466,15 +394,8 @@ function sameNoteIds(
   return next.size === previous.length && previous.every((id) => next.has(id));
 }
 
-/** The scope's error while an edit keeps its file for a lost replacement. */
 export const MEMORY_LOCAL_EDIT_UNSETTLED_CODE = 'memory_local_edit_unsettled';
 
-/**
- * Finishes the scope's pending local deletes and edits (see
- * {@link finishLocalDeletes}); the caller holds the scope lock. An edit kept
- * for a lost replacement is recorded as the scope's error. Resolves the
- * number of such edits.
- */
 export async function settleMemoryLocalChanges(
   scopeDir: string,
   now: Date,
@@ -515,13 +436,6 @@ export async function settleMemoryLocalChanges(
   return unsettledEdits;
 }
 
-/**
- * Finishes the scope's pending local deletes and edits under its lock, at
- * the start of every pass and before it can return early, so a change cut
- * short is settled in a replica that does not push too (paused, device-only,
- * deleted in the cloud, a failed request or another process holding the
- * engine lock). Resolves the number of edits kept for a lost replacement.
- */
 export function finishMemoryLocalDeletes(
   scopeDir: string,
   now: Date,
@@ -531,12 +445,6 @@ export function finishMemoryLocalDeletes(
   );
 }
 
-/**
- * What an edit or delete leaves to send when it takes the place of its
- * note's unsent operation. The server never hears of a note it was never
- * sent, but a replacement passes on the note it superseded, so that note is
- * still retired however many unsent edits followed it.
- */
 function inPlaceOf(
   unsent: NoteWriteOp,
   next: Exclude<MemoryNoteOp, { op: 'put' }>,
@@ -552,12 +460,6 @@ function inPlaceOf(
     : { op: 'replace', note: { ...next.note, supersedes: retired } };
 }
 
-/**
- * The `localDeletes` entry a delete or an edit leaves: the note and file it
- * removes or replaces, with the bytes it read, and for an edit the note and
- * bytes it writes there (`replacedBy`, `replacement`), so it is never taken
- * for a delete. `cancelled` is the unsent operation it took the place of.
- */
 function localDeleteOf(
   op: Exclude<MemoryNoteOp, { op: 'put' }>,
   cancelled: NoteWriteOp | null,
@@ -593,22 +495,6 @@ function localDeleteOf(
   ];
 }
 
-/**
- * Queues an operation; the caller holds the scope's write lock. `retired` is
- * the file an edit replaces or a delete removes, as the change read it.
- * Editing or deleting a note whose own operation was never sent takes that
- * operation's place (see {@link inPlaceOf}); one already sent stays queued
- * before it.
- *
- * Every delete and every edit records its file in `localDeletes` in the
- * same write as its operation, so the file and the local-only marks are
- * settled in every mode (see {@link finishLocalDeletes}) even when removing
- * or replacing the file then fails or the app quits first: a delete removes
- * the file, and an edit writes the replacement it records over it. Nothing
- * pulled settles them otherwise: the server never hears of a cancelled note,
- * holds no copy of a local-only one, and a scope that does not push never
- * gets an edit back.
- */
 export async function queueMemoryNoteOp(
   scopeDir: string,
   binding: MemoryReplicaBinding,
@@ -648,7 +534,6 @@ export async function queueMemoryNoteOp(
   await writeOutbox(scopeDir, outbox);
 }
 
-/** Drops a queued, unsent operation whose note write was abandoned. */
 export async function dropQueuedMemoryNoteOp(
   scopeDir: string,
   binding: MemoryReplicaBinding,
@@ -662,7 +547,6 @@ export async function dropQueuedMemoryNoteOp(
   await writeOutbox(scopeDir, { ...outbox, entries: kept });
 }
 
-/** Records notes that stay on this device; the caller holds the lock. */
 export async function markMemoryNotesLocalOnly(
   scopeDir: string,
   noteIds: readonly string[],
@@ -677,14 +561,6 @@ export async function markMemoryNotesLocalOnly(
   });
 }
 
-/**
- * Records an edit that stays on this device, before its replacement is
- * written over the note at `fileKey`; the caller holds the lock. The outbox
- * records the edit and its replacement first, then the replacement is marked
- * local-only. Settling it (see {@link settleLocalChange}) writes the
- * replacement when the edit was cut short, then moves the mark from the
- * note it replaced to the replacement.
- */
 export async function keepMemoryNoteEditLocal(
   scopeDir: string,
   binding: MemoryReplicaBinding,
@@ -712,15 +588,8 @@ export async function keepMemoryNoteEditLocal(
   await markMemoryNotesLocalOnly(scopeDir, [edit.replacementId]);
 }
 
-/** Bytes of `{"ops":[]}` and slack for the envelope. */
 const PUSH_ENVELOPE_BYTES = 1024;
 
-/**
- * Queued operations in order, at most `pushOpsMax` and within the push
- * request's byte limit, each note once, up to a note in `unwritten` (an
- * edit's replacement not on disk yet). The first operation goes otherwise,
- * since one note always fits a request on its own.
- */
 function nextBatch(
   entries: readonly QueuedEntry[],
   unwritten: ReadonlySet<string>,
@@ -753,21 +622,6 @@ function isHeldBack(op: MemoryNoteOp, origins: MemoryOriginPolicy): boolean {
   );
 }
 
-/**
- * The scope's next push, taken under the scope lock from the outbox as it is
- * now, however recently a note was queued. User-scope notes an organization
- * keeps off the cloud (design §10.4) first move out of the outbox into
- * `localOnlyNoteIds`, unless a later delete or edit retires them; each keeps
- * its file, written now when the app quit before writing it (see
- * {@link keepNoteOnDevice}), and a held replacement
- * leaves a tombstone of the note it superseded (see {@link retirementOf}).
- * Pending local deletes and edits are finished first (see
- * {@link finishLocalDeletes}), so a held note an edit cut short is written
- * in its note's place, and before `sync-state.json` is written. An edit's
- * replacement still unwritten then is not sent. The batch is marked sent
- * before the caller sends it; `maySend`, asked under the lock first, keeps
- * every operation queued and unsent when it answers false.
- */
 export function takeMemoryPushBatch(
   scopeDir: string,
   blockedOrganizationIds: ReadonlySet<string>,
@@ -830,7 +684,6 @@ export function takeMemoryPushBatch(
   });
 }
 
-/** The file key of the file in `folders` that holds `noteId`. */
 async function findInboxNote(
   scopeDir: string,
   noteId: string,
@@ -862,22 +715,11 @@ async function findInboxNote(
 
 export interface MemoryPushSettlement {
   acknowledged: number;
-  /** Notes the server refused that stay on this device only. */
   keptLocal: number;
-  /** The last refusal's code, for the scope's status. */
   rejectedCode: string | null;
-  /** Notes a snapshot kept whose operation came back replayed. */
   snapshotKeptReplayed: number;
 }
 
-/**
- * The snapshot's kept notes (see `snapshotKept` in `sync-state.json`) after
- * a push's answers: a note whose put or replacement came back replayed or
- * renamed records the body it carried and the push's cursor, since the
- * server may have held it before the snapshot; any other answer means the
- * server has the note now, never had it, or this device keeps it, and its
- * entry goes. A tombstone's answer changes nothing here.
- */
 function snapshotKeptAfterPush(
   kept: MemorySyncStateFile['snapshotKept'],
   sent: MemoryPushBatch,
@@ -915,25 +757,6 @@ function snapshotKeptAfterPush(
   };
 }
 
-/**
- * Applies a push's per-operation results (design §10.2): each answered
- * operation leaves the outbox, by its `seq`, so an operation queued for the
- * same note while the push was in flight stays. A renamed note takes the
- * server's file key, a de-duplicated import loses its local copy, and a
- * refused note no later delete or edit retires stays as a local-only note,
- * its file written first when the app quit before writing it, and a refused
- * replacement leaves a tombstone
- * of the note it superseded. Pending local deletes and edits are finished
- * first, before a file is renamed or any answered tombstone leaves, whatever
- * the answer was: a delete of a note the server never held brings nothing
- * back through the feed, and an edit cut short is finished in its note's
- * place. Files are written first, `sync-state.json` before the outbox, so a
- * crash between them sends the answered operations again rather than losing
- * a refused note's local-only mark. Sent operations without a result stay
- * queued. A note a snapshot kept whose operation came back replayed is
- * recorded with `cursor`, the push's, in the same `sync-state.json` write,
- * for the pull that settles it (see {@link snapshotKeptAfterPush}).
- */
 export function settleMemoryPush(
   scopeDir: string,
   sent: MemoryPushBatch,
@@ -1049,11 +872,6 @@ async function renameNote(
   });
 }
 
-/**
- * Removes the local copy of an import the cloud already holds, then retires
- * it. The file goes only while it still holds that import: the cloud holds
- * those bytes, not whatever was staged under the name since.
- */
 async function removeDeduplicatedImport(
   scopeDir: string,
   sent: MemoryPushBatch,
@@ -1078,7 +896,6 @@ async function removeDeduplicatedImport(
   await retireImportNotes(scopeDir, new Set([noteId]), now.toISOString());
 }
 
-/** Queued operations, for status and for the next push. */
 export async function readQueuedMemoryNoteOps(
   scopeDir: string,
   binding: MemoryReplicaBinding,
@@ -1086,12 +903,6 @@ export async function readQueuedMemoryNoteOps(
   return (await readOutbox(scopeDir, binding)).entries;
 }
 
-/**
- * Adds uses to the scope's usage deltas (design §15), kept until the cloud
- * acknowledges them. Pushes are at-least-once: a retried delta can only
- * over-count, which makes pruning less likely. `shouldContinue` admits it at
- * the lock, scope preparation and rename; false when it refused.
- */
 export async function recordMemoryUsageDeltas(
   scopeDir: string,
   binding: MemoryReplicaBinding,
@@ -1139,20 +950,11 @@ function withoutUsageSent(file: MemorySyncOutboxFile): MemorySyncOutboxFile {
   return next;
 }
 
-/** One usage push, with the `seq` its answer settles. */
 export interface MemoryUsagePush {
   readonly seq: number;
   readonly deltas: readonly MemoryUsageDelta[];
 }
 
-/**
- * The scope's next usage push, taken under the scope lock. One already sent
- * and not yet answered goes again as it was; otherwise up to
- * `usageDeltasMax` deltas move out of the counts into it, marked sent before
- * the caller sends them, and uses counted from then on wait for the next.
- * `maySend`, asked under the lock first, leaves every count unsent when it
- * answers false.
- */
 export function takeMemoryUsagePush(
   scopeDir: string,
   binding: MemoryReplicaBinding,
@@ -1200,10 +1002,6 @@ export function takeMemoryUsagePush(
   });
 }
 
-/**
- * Settles an answered usage push by its `seq`; uses counted while it was in
- * flight stay for the next one.
- */
 export function settleMemoryUsagePush(
   scopeDir: string,
   binding: MemoryReplicaBinding,

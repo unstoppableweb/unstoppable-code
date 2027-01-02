@@ -4,15 +4,57 @@ import type {
 } from '@canopy/protocol/canopy-core';
 import type { StoredActivity } from './scheduler';
 
-/*
- * CAN-9910 A2-core: core-daemon ends automation runs. Electron main sends
- * its decisions for a run's end (`core.automation.run.settle`); the daemon
- * applies the routine's result here and saves both in one commit. Main keeps
- * no copy of an end it could not save: the live-run check below ends any run
- * main no longer holds.
- */
+export function nextFailureStreakStart(
+  previous: {
+    readonly failureCount?: unknown;
+    readonly failureStreakStartedAt?: unknown;
+  },
+  failureCount: number,
+  at: string,
+): string | undefined {
+  if (failureCount <= 0) return undefined;
+  const since = previous.failureStreakStartedAt;
+  const failing =
+    typeof previous.failureCount === 'number' && previous.failureCount > 0;
+  return failing && typeof since === 'string' && since.length > 0 ? since : at;
+}
 
-/** A routine's result after its run ended, as main applied it before. */
+interface UnconfirmedSend {
+  readonly delivery?: 'unconfirmed';
+  readonly attemptedMessageId?: string;
+}
+
+const fieldOf = (value: unknown, name: string): unknown =>
+  typeof value === 'object' && value !== null
+    ? Reflect.get(value, name)
+    : undefined;
+
+function unconfirmedSendOf(result: unknown): UnconfirmedSend {
+  const attemptedMessageId = fieldOf(result, 'attemptedMessageId');
+  return {
+    ...(fieldOf(result, 'delivery') === 'unconfirmed' && {
+      delivery: 'unconfirmed' as const,
+    }),
+    ...(typeof attemptedMessageId === 'string' && { attemptedMessageId }),
+  };
+}
+
+export function unconfirmedSendAfter(
+  earlier: unknown,
+  { status }: Pick<CoreAutomationRunRecord, 'status'>,
+): UnconfirmedSend | undefined {
+  if (status === 'success') return undefined;
+  const result = fieldOf(earlier, 'result');
+  if (
+    fieldOf(earlier, 'status') === 'failure' &&
+    fieldOf(result, 'userMessageId') === undefined &&
+    fieldOf(result, 'delivery') !== 'not_sent'
+  )
+    return unconfirmedSendOf(result);
+  const kept = fieldOf(earlier, 'unconfirmedSend');
+  return kept === undefined ? undefined : unconfirmedSendOf(kept);
+}
+
 export function applyRunEnd(
   activity: StoredActivity,
   run: CoreAutomationRunRecord,
@@ -26,22 +68,38 @@ export function applyRunEnd(
   }
   const lastRunAt = run.completedAt ?? new Date(now).toISOString();
   next.lastRunAt = lastRunAt;
-  // Never back: the last slot passed may be later than this run's (CAN-6917).
   const passed = Date.parse(
     typeof next.lastScheduledFor === 'string' ? next.lastScheduledFor : '',
   );
   if (!Number.isFinite(passed) || passed < Date.parse(run.scheduledFor))
     next.lastScheduledFor = run.scheduledFor;
+  const unconfirmedSend =
+    fieldOf(activity.schedule, 'kind') === 'one_time'
+      ? unconfirmedSendAfter(activity.lastResult, run)
+      : undefined;
   next.lastResult = {
     status: run.status,
     completedAt: lastRunAt,
     ...(run.error ? { message: run.error } : {}),
     ...(run.result ? { result: run.result } : {}),
+    ...(unconfirmedSend && { unconfirmedSend }),
   };
   const failures =
     typeof next.failureCount === 'number' ? next.failureCount : 0;
-  if (run.status === 'success') next.failureCount = 0;
-  else if (run.status === 'failure') next.failureCount = failures + 1;
+  if (run.status === 'success' || run.status === 'failure') {
+    const count = run.status === 'success' ? 0 : failures + 1;
+    next.failureCount = count;
+    const since = nextFailureStreakStart(
+      {
+        failureCount: activity.failureCount,
+        failureStreakStartedAt: activity.failureStreakStartedAt,
+      },
+      count,
+      lastRunAt,
+    );
+    if (since === undefined) delete next.failureStreakStartedAt;
+    else next.failureStreakStartedAt = since;
+  }
   const previous = Date.parse(
     typeof next.updatedAt === 'string' ? next.updatedAt : '',
   );
@@ -51,15 +109,9 @@ export function applyRunEnd(
   return next;
 }
 
-/** The text of a run main stopped holding before its end was saved. */
 export const AUTOMATION_RUN_NOT_LIVE_MESSAGE =
   'The app stopped tracking this run before its result was saved. Run it again if needed.';
 
-/**
- * Running rows main may have lost: a run waiting on its workflow ends from
- * the workflow, and one started at or after `before` may not be in a live
- * list main built earlier.
- */
 export function staleRunCandidates(
   recentRuns: readonly unknown[],
   before: number,
@@ -75,7 +127,6 @@ export function staleRunCandidates(
   });
 }
 
-/** The failed end of a run main no longer holds live. */
 export function notLiveEnd(
   run: CoreAutomationRunRecord,
   now: number,

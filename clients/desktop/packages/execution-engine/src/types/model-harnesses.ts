@@ -13,7 +13,6 @@ export type ModelHarnessSource =
   | 'ai-gateway'
   | 'ollama';
 
-/** One authoritative model-to-harness assignment projected by the host. */
 export interface ModelHarnessAssignment {
   modelId: string;
   source: ModelHarnessSource;
@@ -21,25 +20,20 @@ export interface ModelHarnessAssignment {
   defaultHarness: ModelHarness;
   configurable: boolean;
   overridden: boolean;
-  /** Supported destinations; absent in older host snapshots. */
   availableHarnesses?: ModelHarness[];
-  /** Per-chat choices; native defaults remain tied to their native identities. */
   chatHarnesses?: ModelHarness[];
 }
 
-/** Complete authoritative assignment state returned by assignment IPC. */
 export interface ModelHarnessAssignmentSnapshot {
   revision: number;
   assignments: ModelHarnessAssignment[];
 }
 
-/** Versioned, brand-scoped `model-harness-overrides.json` wire schema. */
 export interface ModelHarnessOverridesFile {
   version: 1;
   overrides: Record<string, ModelHarness>;
 }
 
-/** Minimal catalog projection consumed by the pure assignment policy. */
 export interface ModelHarnessCatalog {
   claudeModels: readonly string[];
   codexModels: readonly string[];
@@ -47,9 +41,7 @@ export interface ModelHarnessCatalog {
   copilotModels?: readonly string[];
   antigravityModels?: readonly string[];
   opencodeModels?: readonly string[];
-  /** Exact eligible gateway IDs projected only by a connected desktop host. */
   openCodeGatewayModels?: readonly string[];
-  /** Canonical native model -> exact, advertised Cursor runtime identity. */
   cursorModelMappings?: Readonly<Record<string, string>>;
   aiGatewayModels: ReadonlyArray<{
     id: string;
@@ -66,12 +58,10 @@ export interface BuildModelHarnessAssignmentsInput {
   revision?: number;
 }
 
-/** Versioned model catalog sent to builtin-action subprocesses. */
 export interface BuiltinModelCatalogPayload {
   version: 1;
   claudeModels: string[];
   codexModels: string[];
-  /** Native invocation ID to policy ID, independent of live gateway routes. */
   policyModelIds?: Record<string, string>;
   ollamaModels: string[];
   aiGatewayModels: string[];
@@ -98,21 +88,12 @@ export interface ResetModelHarnessAssignmentInput {
   modelId: string;
 }
 
-/** Provider-neutral, per-invocation resolution passed across runtimes. */
 export interface ModelHarnessInvocation {
   source: ModelHarnessSource;
-  /**
-   * Pipeline/headless dispatch now supports all three harnesses: Codex and
-   * Cursor each run through their own host runner
-   * (`maybeRunCodexPrompt`/`maybeRunCursorPrompt` in
-   * `pipelines/executor/step-runner.ts`), so this is no longer narrowed to
-   * exclude 'cursor'.
-   */
   harness: ModelHarness;
   runtimeModel: string;
   aiCreditsRouted: boolean;
   modelGatewayRouted?: boolean;
-  /** Routed to the account proxy, which bills a proxy account (CAN-4020). */
   accountProxyRouted?: boolean;
   accountProxyConnectionId?: string;
   envOverride?: Record<string, string>;

@@ -1,9 +1,6 @@
 import type { JSX } from 'react';
 import { badgeClassName, type BadgeTone } from '../lib/badge';
 
-/** Review summary states surfaced by both apps. The portable string
- * `changes-requested` is used in place of GitHub's `changes_requested` so
- * web/desktop callers can both map cleanly. */
 export type ReviewStatusBadgeStatus =
   | 'approved'
   | 'changes-requested'
@@ -12,11 +9,8 @@ export type ReviewStatusBadgeStatus =
 
 export interface ReviewStatusBadgeProps {
   status: ReviewStatusBadgeStatus;
-  /** Optional label override. Defaults to the canonical desktop wording. */
   label?: string;
-  /** Mutes an approved review when the PR is not ready to merge. */
   approvedTone?: 'success' | 'muted';
-  /** Test ID hook for automation. */
   dataTestId?: string;
 }
 
@@ -30,11 +24,6 @@ const CONFIG: Record<
   none: { label: 'No reviews', tone: 'neutral' },
 };
 
-/**
- * Review state next to a PR summary, on the shared Badge: approved is
- * success, changes requested is warning, and the rest are neutral. An
- * approval that is not ready to merge is neutral too.
- */
 export function ReviewStatusBadge({
   status,
   label,

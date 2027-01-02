@@ -17,22 +17,8 @@ function assertStateWriter(writer: StorageWriterPrincipal): void {
   );
 }
 
-/*
- * The v1 code-review state file of one worktree (CAN-4167). Electron main is
- * its only writer: the host resolves the file's path with its canonical
- * helper, and every read-modify-write in the process runs under this
- * module's lock and replaces the file by atomic rename, so a crash mid-write
- * leaves the previous file whole. The core.review engine takes these over
- * unchanged; daemon placement waits on the store's qualification (CAN-4495)
- * and CAN-5092.
- */
-
 const writeLocks = new Map<string, Promise<void>>();
 
-/**
- * Serializes read-modify-write cycles on one state file in this process.
- * Holders must not take the same path's lock again: it is not re-entrant.
- */
 export async function withReviewStateLock<T>(
   statePath: string,
   fn: () => Promise<T>,
@@ -54,10 +40,6 @@ export async function withReviewStateLock<T>(
   }
 }
 
-/**
- * Replaces the state file atomically through a sibling temporary file. A
- * reader sees the previous file or this one, never a part of either.
- */
 export async function writeReviewStateText(
   statePath: string,
   content: string,
@@ -79,7 +61,6 @@ export async function writeReviewStateText(
   }
 }
 
-/** Removes the state file; a missing file is already removed. */
 export async function removeReviewState(
   statePath: string,
   writer: StorageWriterPrincipal = 'electron_main',

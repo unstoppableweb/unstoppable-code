@@ -1,10 +1,6 @@
 {
   "version": 1,
   "scenarios": {
-    "code-graph-small-edit": {
-      "variant": "sequential",
-      "note": "Each edit waits for its refresh to finish before the next begins; build counts come from the finished build's metadata and diagnostic."
-    },
     "multi-chat-streaming-sequential": {
       "variant": "sequential",
       "note": "One chat streams at a time and every chunk of the fixed event script is released only after the previous one is committed, rendered, and quiet. This is the fixture later phases qualify gating counters on."
@@ -50,12 +46,6 @@
     }
   ],
   "metrics": {
-    "code-graph-small-edit.work.scaling.codeGraphOneFileEditWorkLargeVsSmall": {
-      "status": "advisory",
-      "tolerancePercent": 1,
-      "determinism": [],
-      "correlation": []
-    },
     "multi-chat-streaming-sequential.work.scaling.codexOutputIpcBytesPerUpdateLateVsEarly": {
       "status": "advisory",
       "tolerancePercent": 1,

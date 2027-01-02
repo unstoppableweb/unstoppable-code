@@ -2,7 +2,6 @@ import type { DesktopBrandRuntime } from '@canopy/protocol/brand';
 
 export const INSTALLED_UPDATE_NOTIFICATION_ID_PREFIX =
   'linux-installed-update:';
-/** CAN-8474: discard cached credentials, then run without refreshing them. */
 export function protectedSudo(command: string): string {
   return `sudo -k && sudo -k ${command}`;
 }
@@ -77,12 +76,9 @@ export function linuxUpdateCopy(
     queued: string;
   };
 } {
-  // Keep this browser-safe policy aligned with the public APT build contract.
-  // Missing brand identity/flavor retains the original manual-download API.
   const apt =
     brand.id === 'unstoppable-code' && flavor === 'stable' && brand.cliName
       ? {
-          // CAN-8474: clear this terminal's sudo record and keep each call from saving one; paired computers can type here.
           command: `sudo -k && sudo -k apt update && sudo -k apt install --only-upgrade ${brand.cliName}-desktop`,
           introduction: `Update ${brand.displayName} with APT. Run in your terminal:`,
           alternativesIntroduction: `Update ${brand.displayName} in one of these ways:`,
@@ -100,7 +96,6 @@ export function linuxUpdateCopy(
       brand.id === 'unstoppable-code' && brand.cliName
         ? {
             command: PACMAN_UPDATE_COMMAND,
-            // Arch requires full-system upgrades; a package-only update is unsafe.
             introduction: `Update ${brand.displayName} with the rest of your system. Arch Linux doesn't support updating one package alone. Run in your terminal:`,
             packages: `This updates ${brand.cliName}-desktop and ${brand.cliName}-keyring with your other packages.`,
             alternativesIntroduction: `Update ${brand.displayName} in one of these ways:`,
@@ -151,14 +146,12 @@ export function linuxUpdateCopy(
           }
         : null,
     downloadLabel: apt ? 'Reinstall Linux package' : 'Download Linux update',
-    // Sidebar tooltip only; manual-download verification belongs in Settings.
     downloadTooltip: 'Opens the official release site',
     manual: apt
       ? `${apt.introduction} ${apt.command}.`
       : `Linux updates must be installed manually. Download ${brand.displayName} from the official site and verify its published checksum before installing with your package manager.`,
     unsupported: `Linux update checks need ${brand.displayName} installed from its official .deb package (x64 or arm64) or pacman package (x64). Other installs and architectures are not supported.`,
     unavailable: `${brand.displayName} Linux updates are unavailable. Check your connection and try again. A verified .deb release for this architecture may not be published for this channel yet.`,
-    // GitHub is on the Git page in every layout.
     authentication: `Connect GitHub in Settings → Git to check internal or RC Linux releases of ${brand.displayName}.`,
     verification: apt
       ? 'For the reinstall fallback, download the official Linux .deb matching your installed architecture. Verify its published checksum before installing with your package manager. The app never installs updates or requests administrator access.'
@@ -171,7 +164,6 @@ export function linuxUpdateCopy(
     relaunchBlockedByEdits:
       'Save or discard your workflow edits, then relaunch.',
     relaunchFirst: 'Relaunch to finish the installed update first.',
-    // Package settlement can lag terminal completion, including external updates.
     relaunchWaitForPackage:
       'Wait for the package update to finish, then relaunch.',
     relaunchWaitForTerminal:
@@ -182,7 +174,6 @@ export function linuxUpdateCopy(
       'Open a local project to use the built-in terminal, or copy the command.',
     terminalTitle: `Update ${brand.displayName}`,
     installed: {
-      // Native notification titles omit the period; bodies use a complete sentence.
       notificationTitle: `${brand.displayName} was updated`,
       notificationBody: 'Relaunch to finish.',
       label: 'Relaunch to finish',

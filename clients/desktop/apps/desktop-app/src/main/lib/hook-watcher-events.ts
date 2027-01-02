@@ -61,7 +61,6 @@ export function buildHookWatcherVariables(args: {
   worktreeId: string;
   scope: HookScope;
   repoId?: string;
-  /** Selects trigger-specific variables, such as the merge queue ones. */
   triggerName?: string;
   currentSnapshot?: PersistedPrSnapshotFileV1;
   currentSnapshotPath?: string;

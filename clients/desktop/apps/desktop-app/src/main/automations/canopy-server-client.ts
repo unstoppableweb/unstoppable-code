@@ -74,8 +74,6 @@ export async function listSharedAutomations(
   request: ListSharedAutomationsIpcRequest,
 ): Promise<ListSharedAutomationsResponse> {
   if (daemonSharing) {
-    // CAN-9910: core-daemon sends each page; main keeps each lane's page
-    // and ETag, so the daemon only revalidates.
     const { sharedAutomationDaemon } = await import('./daemon-shared-route');
     const filters = {
       limit: request.limit,
@@ -159,16 +157,11 @@ async function readSharedAutomation(
   );
 }
 
-/**
- * Fetch a shared automation and authorize its owner. A trusted caller
- * context (an agent's project owner) replaces the selected sidebar context.
- */
 export async function getSharedAutomation(
   automationId: string,
   callerContext?: WorkspaceContext,
 ): Promise<SharedAutomationDetail> {
   if (callerContext !== undefined) {
-    // A response fetched for another account must not pass this account's policy.
     const account = resourceContextEnabled()
       ? await resourceAccountSnapshot()
       : undefined;
@@ -189,11 +182,6 @@ export async function getSharedAutomation(
   return detail;
 }
 
-/**
- * CAN-10044 rule A5: a shared automation as a pin-reading reader (2) reads
- * it, for an install only. No resource-context check: the caller compares
- * it with the share it already reviewed and takes only plugin pins from it.
- */
 export async function getPinnedSharedAutomation(
   automationId: string,
 ): Promise<SharedAutomationDetail> {
@@ -209,13 +197,6 @@ export async function getPinnedSharedAutomation(
   );
 }
 
-/**
- * CAN-10044 rule A3: the published document with each GitHub plugin pinned
- * to the commit this computer reviewed. Any pin the caller's document
- * carries is dropped first, so a pin never comes from a renderer. A catalog
- * that can't be read publishes unpinned; a document the validator refuses
- * goes as it is, for the server to refuse.
- */
 async function withReviewedAutomationPins(
   document: SharedAutomationDocument,
 ): Promise<SharedAutomationDocument> {
@@ -231,13 +212,6 @@ async function withReviewedAutomationPins(
   return { ...result.document, action: { ...action, plugins } };
 }
 
-/**
- * CAN-10044 rules B3 and C1: the body field with a workflow's plugin pins,
- * from this computer's catalog. An inline workflow's YAML is its own; a
- * packaged one's is `packagedYaml`, used only when it hashes to the
- * document's. None for any other document or when nothing is pinned (an
- * older web ignores the field).
- */
 async function pipelinePluginPinsField(
   document: SharedAutomationDocument,
   packagedYaml: string | undefined,
@@ -255,18 +229,14 @@ async function pipelinePluginPinsField(
     const pins = await workflowPluginPins(
       reviewed,
       (refs) => withReviewedPluginPins(refs),
-      // IPC input: anything but text is no YAML.
       typeof packagedYaml === 'string' ? packagedYaml : undefined,
     );
     return pins === undefined ? {} : { pipelinePluginPins: pins };
   } catch {
-    // Pins never stop a publish: it goes unpinned.
     return {};
   }
 }
 
-// Pin the foreground policy checks to the account and selection that will
-// authorize the write, including the time spent looking up reviewed pins.
 async function shareWriteSnapshot(): Promise<string | undefined> {
   return daemonSharing && resourceContextEnabled()
     ? resourceContextSnapshot()
@@ -353,7 +323,6 @@ export async function updateSharedAutomation(
       ? await getSharedAutomation(request.automationId)
       : undefined;
   let automation = request.automation;
-  // A kept document keeps its stored pins: the web writes nothing for it.
   let pinsField: { pipelinePluginPins?: PinnedShareablePluginRef[] } = {};
   if (keepsPublishedContent) {
     if (source?.id !== request.automationId || !source.automation) {
@@ -425,13 +394,19 @@ export async function updateSharedAutomation(
 
 export async function deleteSharedAutomation(
   request: DeleteSharedAutomationIpcRequest,
+  assertCanRemove?: () => void,
 ): Promise<void> {
   const snapshot = await shareWriteSnapshot();
   if (resourceContextEnabled()) await getSharedAutomation(request.automationId);
   if (daemonSharing)
     return (
       await import('./daemon-shared-route')
-    ).sharedAutomationDaemon.delete(request.automationId, snapshot);
+    ).sharedAutomationDaemon.delete(
+      request.automationId,
+      snapshot,
+      assertCanRemove,
+    );
+  assertCanRemove?.();
   await requestCanopyCloudNoContent(
     `${API_PREFIX}/automations/${encodeURIComponent(request.automationId)}`,
     { method: 'DELETE' },
@@ -448,7 +423,6 @@ export async function publishAutomationPublicShare(
   ) {
     throw new Error('Invalid reviewed content hash');
   }
-  // Check the owner in main before issuing the public link write.
   if (resourceContextEnabled()) await getSharedAutomation(automationId);
   if (daemonSharing)
     return (

@@ -1,22 +1,9 @@
-/**
- * Context-aware Cmd/Ctrl+T dispatch (ECW-7984).
- *
- * "New tab" means a new tab of the focused surface's own type, not always a
- * chat tab. The pure surface-resolution rule lives in `newTabSurface.ts`;
- * this module owns the store-aware dispatch for the panel-grid hosts (Code
- * worktrees, Cowork work entries, and the App Advisor window all render the
- * same grid).
- *
- * Chords pressed while the NATIVE browser page owns keyboard focus never
- * reach the renderer; those are routed by the main process
- * (`main/browser/browser-shortcuts.ts`) and arrive as `browser:event`
- * `shortcut` events instead (`browserEventSubscription`).
- */
 import { ensureTerminalPanelVisible } from '@/lib/panels/terminal-panel-activation';
 import { requestBrowserUrlFocus } from '@/lib/browserUrlFocus';
 import { requestTerminalSpawn } from '@/lib/terminalSpawnRequests';
 import { registerPendingBrowserActivation } from '@/lib/panels/browser-panel-activation';
 import { browserPanelIdFor } from '@/lib/panels/browser-panel-identity';
+import { shownBotPanelLayout } from '@/lib/panels/bot-work-panel';
 import { ensureMinimalDestination } from '@/lib/panels/minimal-layout';
 import {
   resolveNewTabSurface,
@@ -34,20 +21,14 @@ import {
 
 export type { NewTabSurfaceKind } from '@/lib/newTabSurface';
 
-/** The active (selected) panel of the focused group in a layout. */
 export interface ActivePanelInfo {
   readonly groupId: string;
   readonly panelId: string;
   readonly kind: string;
 }
 
-/**
- * The active (selected) panel of the focused group in `panelKey`'s layout, or
- * null when the layout does not exist (worktree not open in a grid) or the
- * focused group has no selected panel.
- */
 export function getActivePanel(panelKey: string): ActivePanelInfo | null {
-  const viewModel = getPanelLayoutViewModel(panelKey);
+  const viewModel = shownBotPanelLayout(panelKey);
   if (viewModel === null || viewModel.activeGroupId === null) {
     return null;
   }
@@ -70,10 +51,6 @@ export function getActivePanel(panelKey: string): ActivePanelInfo | null {
   };
 }
 
-/**
- * The active panel kind of the focused group in `panelKey`'s layout, or null
- * when the layout does not exist (worktree not open in a grid).
- */
 export function getActivePanelKind(panelKey: string): string | null {
   return getActivePanel(panelKey)?.kind ?? null;
 }
@@ -81,19 +58,8 @@ export function getActivePanelKind(panelKey: string): string | null {
 export interface RunNewTabShortcutParams {
   projectId: string;
   worktreeId: string;
-  /**
-   * Concrete layout that owns the chord. Defaults to the worktree's main
-   * layout; auxiliary windows pass their own layout key.
-   */
   layoutKey?: string;
-  /** The keydown event target, for focus-based surface resolution. */
   target: EventTarget | null;
-  /**
-   * Surface-specific chat-tab creator (Code worktrees use
-   * `chatStore.createTab()`; Cowork/App Advisor use the standalone store's
-   * `startNewChat()` so empty-tab reuse and archive-overlay state stay
-   * consistent with their own "new chat" buttons).
-   */
   createChatTab: () => void;
 }
 
@@ -108,7 +74,6 @@ async function createBrowserPanel(
   const groupId = minimal
     ? ensureMinimalDestination(worktreeKey, 'browser')
     : (getPanelLayoutViewModel(panelKey)?.activeGroupId ?? null);
-  // Placed and focused at once; the session is created in the background.
   const opened = useBrowserStore.getState().openBrowser(projectId, worktreeId);
   if (opened === null) {
     return;
@@ -146,10 +111,6 @@ async function createBrowserPanel(
   requestBrowserUrlFocus(browserId);
 }
 
-/**
- * Resolves the focused surface for a panel-grid host and creates that
- * surface's tab type. Returns the resolved surface kind (for tests).
- */
 export function runNewTabShortcut(
   params: RunNewTabShortcutParams,
 ): NewTabSurfaceKind {
@@ -160,10 +121,6 @@ export function runNewTabShortcut(
     target,
     activePanelKind: getActivePanelKind(panelKey),
   });
-  // A window that shows another computer cannot open a Browser tab, and a
-  // task on another computer has no Browser here yet (CAN-7769), nor a new
-  // terminal unless its computer is connected and serves one (CAN-7779):
-  // the chord falls back to the surface's primary tab type, as elsewhere.
   const surface =
     (resolved === 'browser' &&
       (!isInAppBrowserAvailable() ||
@@ -174,9 +131,6 @@ export function runNewTabShortcut(
       : resolved;
 
   if (surface === 'terminal') {
-    // Keep the terminal panel visible/focused, then ask the mounted surface
-    // to spawn (PTY spawn sizing is component-local — see
-    // `terminalSpawnRequests`).
     const viewModel = getPanelLayoutViewModel(panelKey);
     const source =
       params.layoutKey !== undefined &&
@@ -198,9 +152,6 @@ export function runNewTabShortcut(
   }
 
   if (surface === 'browser') {
-    // Exactly one bound Browser panel in the current worktree context,
-    // selected with its address bar focused. Activation failure rolls back
-    // only the freshly-created backend session.
     void createBrowserPanel(projectId, worktreeId, panelKey).catch(
       () => undefined,
     );

@@ -1,6 +1,7 @@
 import { executionBotModeBlock } from '@canopy/execution-engine/pipelines/bot-mode-block';
 import { PIPELINE_REVISION_CHANGED_MESSAGE } from '@canopy/desktop-shared/constants/pipeline-revision';
 import { reportClientAppError } from '@canopy/desktop-instrumentation/client';
+import { sameJsonValue } from '@canopy/app-state';
 import { useSyncExternalStore } from 'react';
 import { create } from 'zustand';
 import type {
@@ -21,8 +22,6 @@ import type {
   ExecutionState,
   ExecutionSummary,
   MatrixIpcErrorCode,
-  PipelineAdvisorEvent,
-  PipelineAdvisorSnapshot,
   PipelineQueueEvent,
   QueuedPipelineExecutionEntry,
   RetryMatrixJobRequest,
@@ -55,8 +54,6 @@ let executionListInFlight: {
   request: ReturnType<typeof window.pipelines.listExecutions>;
   requestSeq: number;
 } | null = null;
-// One counter numbers every execution read (detail and list) when it is
-// sent, so a "no record" answer and a run list can be ordered (CAN-9866).
 let executionReadRequestSeq = 0;
 function nextExecutionReadRequestSeq(): number {
   executionReadRequestSeq += 1;
@@ -64,12 +61,9 @@ function nextExecutionReadRequestSeq(): number {
 }
 let globalPipelineStatusHydrationInFlight: Promise<void> | null = null;
 let globalPipelineStatusHydrationQueued = false;
-// A pass prunes saved seen IDs only when a caller in its batch asked to; the
-// history read skips unreadable files, so a background refresh keeps them.
 let globalPipelineStatusPruneRequested = false;
 let globalPipelineStatusKeepSeenCall = false;
 
-/** Joins the run list read in flight, or sends one; with its request number. */
 function joinExecutionListRead(): NonNullable<typeof executionListInFlight> {
   if (executionListInFlight) {
     return executionListInFlight;
@@ -94,7 +88,6 @@ function listExecutionsSingleFlight(): ReturnType<
   return joinExecutionListRead().request;
 }
 
-/** Result of a targeted matrix retry or cancellation request. */
 export interface MatrixActionResult {
   success: boolean;
   code?: MatrixIpcErrorCode;
@@ -106,15 +99,12 @@ export interface MatrixActionResult {
 export const MATRIX_VARIANT_CANCEL_UNAVAILABLE_TEXT =
   "This variant can't be cancelled right now. Try again in a moment.";
 
-/** Classify the stable bracketed code carried through Electron IPC errors. */
 function classifyMatrixActionError(error: unknown): MatrixActionResult {
   const { code, message } = decodeMatrixIpcErrorMessage(
     extractIpcErrorMessage(error),
   );
 
   if (code === 'matrix/retry-in-progress') {
-    // A retry is already running for this job. Nothing was started twice and
-    // nothing failed — report it as a benign conflict.
     return { success: true, code, conflict: true };
   }
 
@@ -140,31 +130,18 @@ export interface WorktreePipelineEntry {
   status: ExecutionState['status'];
   startedAt?: string;
   completedAt?: string;
-  /** Open whole-run pause; freezes the popover's duration at this instant. */
   pausedAt?: string;
-  /** Milliseconds banked by whole-run pauses that already closed. */
   pausedMs?: number;
   runningJobs?: string[];
   failedJobs?: string[];
 }
 
-/**
- * A pipeline execution targeted at a worktree that is still in
- * `setupPhase: 'git-pending'`. Stored in
- * `pendingExecutions[`${projectId}/${worktreeId}`]` and drained from the
- * projectsStore git-ready handler. Deliberately omits `cwd` / `repoPath`:
- * those depend on the worktree's on-disk layout, which doesn't exist yet
- * during Phase A and is computed at flush time via `getWorktreePath`.
- */
 export interface PendingPipelineExecution {
-  /** Renderer-generated id used for cancel + dedupe. */
   localId: string;
   projectId: string;
   worktreeId: string;
   pipelineId: string;
-  /** First arg to `pipelines.execute(...)` — captured at enqueue time. */
   pipelineContent: Pipeline;
-  /** Forwarded to `getWorktreePath` at flush time so multi-repo callers pick the right repo cwd. */
   selectedRepoId?: string;
   eventName: 'task_ready';
   eventData: { task_ready: { task_text: string } };
@@ -174,40 +151,16 @@ export interface PendingPipelineExecution {
     string,
     PipelinePluginCollectionPreference
   >;
-  /**
-   * Per-alias model preferences captured at enqueue time and forwarded to
-   * `pipelines.execute` when the worktree is ready. May carry `reset` markers.
-   */
   modelAliasPreferences?: Record<string, PipelineModelAliasPreference>;
   pipelinePreferenceLocator?: PipelinePreferenceLocator;
-  /**
-   * Main refuses the run if the definition it admits when the worktree is
-   * ready differs from `pipelineContent`, which was checked (CAN-7513).
-   */
   requireSentDefinition?: true;
-  /** Display label for the queued-pipeline UI ("Queued — waiting for setup"). */
   pipelineName: string;
-  /** Mirror of eventData.task_ready.task_text for UI tooltips. */
   taskText: string;
-  /**
-   * Optional watcher recipient chosen in the task-ready run modal. Because the
-   * queued run starts later, the destination is carried here and sent with the
-   * execute request when the worktree is ready.
-   */
   watcherDestination?: AppAdvisorWatcherDestination;
-  /**
-   * Optional follow-up instruction sent to the watcher's destination chat when
-   * the pipeline completes. Only meaningful alongside `watcherDestination`.
-   */
   watcherFollowUpInstruction?: string;
   enqueuedAt: number;
 }
 
-/**
- * Worktrees whose Git setup failed and hasn't succeeded since, with the
- * failure, so a run queued after the failure is held too (CAN-7513). Not
- * store state: nothing renders it.
- */
 const setupFailedWorktrees = new Map<string, string>();
 
 export interface FailedPendingPipelineExecution {
@@ -219,28 +172,11 @@ export interface FailedPendingPipelineExecution {
   taskText: string;
   error: string;
   failedAt: number;
-  /**
-   * The queued request, kept so Retry starts the same run again on this
-   * worktree with the inputs, watcher and model choices it was queued with.
-   * Queuing it again gives it a new id and time.
-   */
   request: PendingPipelineExecution;
-  /**
-   * False when the same request cannot succeed yet: main refused it because
-   * the workflow changed after it was chosen (CAN-7513), or the worktree's
-   * setup failed and has not succeeded since.
-   */
   retryable: boolean;
-  /** The worktree's Git setup failed; Retry waits for it to succeed. */
   awaitsSetup?: boolean;
 }
 
-/**
- * Renderer-side mirror of a hook-pipeline queue entry. When the main process
- * defers a hook-triggered pipeline because of pipeline concurrency, it emits
- * a `queued` event carrying this shape; the store tracks the entries
- * per-worktree so the activity panel can render queued cards.
- */
 export type FailedQueuedPipelineExecution = QueuedPipelineExecutionEntry & {
   error: string;
   failedAt: number;
@@ -256,21 +192,9 @@ interface PipelineRunsState {
   currentCwd: string | null;
   currentProjectId: string | null;
   currentWorktreeId: string | null;
-  /**
-   * List projection for the selected scope (`currentCwd` and ids). Reset
-   * when the scope changes; never the owner of detail state.
-   */
   summaries: ExecutionSummary[];
-  /** Full execution states are retained only while a detail lease exists. */
   statesById: Record<string, ExecutionState>;
-  /** Slim rows retained for listed or explicitly interested executions. */
   rowStatesById: Record<string, PipelineRunRowState>;
-  /**
-   * Runs main answered it has no record of (its execution file is gone, for
-   * example deleted with its worktree), each with the request number of the
-   * read that answered. Read only through {@link isExecutionRecordMissing}:
-   * any state or row wins; only a newer run list clears it.
-   */
   missingExecutionIds: Readonly<Record<string, number>>;
   isHydratingGlobalPipelineStatuses: boolean;
   hasHydratedGlobalPipelineStatuses: boolean;
@@ -283,61 +207,29 @@ interface PipelineRunsState {
   unseenPipelineWorktreeKeys: Set<string>;
   unseenFailedPipelineWorktreeKeys: Set<string>;
   pipelineSummariesByWorktree: Record<string, WorktreePipelineEntry[]>;
-  /**
-   * Pipeline executions targeted at a worktree that is still in
-   * `setupPhase: 'git-pending'`. Keyed by `${projectId}/${worktreeId}`.
-   * Drained FIFO from the projectsStore git-ready handler.
-   */
   pendingExecutions: Record<string, PendingPipelineExecution[]>;
   failedPendingExecutions: Record<string, FailedPendingPipelineExecution[]>;
-  /**
-   * Hook-pipeline queue entries currently waiting for active pipelines to
-   * finish. Keyed by `${projectId}/${worktreeId}` and ordered FIFO, mirroring
-   * the per-worktree slice of the main-process global FIFO.
-   */
   queuedExecutionsByWorktree: Record<string, QueuedPipelineExecutionEntry[]>;
-  /**
-   * Hook-pipeline queue entries that failed to start when their turn came up
-   * (the renderer needs the original entry for display copy plus the
-   * resolved error string).
-   */
   failedQueuedExecutionsByWorktree: Record<
     string,
     FailedQueuedPipelineExecution[]
   >;
-  /**
-   * Latest Pipeline Advisor (persistent supervisor) snapshot keyed by
-   * execution id. Populated by `loadExecutions` and
-   * `loadGlobalPipelineStatuses` for known summaries, by
-   * `loadExecutionDetails` for a single execution, and refreshed by
-   * `handleAdvisorEvent` whenever the main process emits a snapshot mutation.
-   */
-  advisorSnapshotsByExecutionId: Record<string, PipelineAdvisorSnapshot>;
   enqueuePendingExecution: (
     params: Omit<PendingPipelineExecution, 'localId' | 'enqueuedAt'>,
   ) => string;
   cancelPendingExecution: (localId: string) => void;
   dismissFailedPendingExecution: (localId: string) => void;
-  /** Queues a failed queued run again with the request it was queued with. */
   retryFailedPendingExecution: (localId: string) => void;
   flushPendingForWorktree: (
     projectId: string,
     worktreeId: string,
   ) => Promise<void>;
   dropPendingForWorktree: (projectId: string, worktreeId: string) => void;
-  /**
-   * Turns the worktree's queued runs into failed ones that keep their
-   * requests, for Retry, when the worktree's setup fails.
-   */
   failPendingForWorktree: (
     projectId: string,
     worktreeId: string,
     error: string,
   ) => void;
-  /**
-   * The worktree's Git setup succeeded (or it was repaired): runs that
-   * failed with its setup can be retried.
-   */
   releaseSetupFailedForWorktree: (
     projectId: string,
     worktreeId: string,
@@ -361,7 +253,6 @@ interface PipelineRunsState {
   retryExecution: (
     executionId: string,
   ) => Promise<{ success: boolean; error?: string }>;
-  /** Retry a terminal matrix group or selected failed/cancelled variants. */
   retryMatrixJob: (
     request: RetryMatrixJobRequest,
   ) => Promise<MatrixActionResult>;
@@ -378,34 +269,10 @@ interface PipelineRunsState {
   handleExecutionEvent: (event: ExecutionEvent) => void;
   trackGlobalExecutionEvent: (event: ExecutionEvent) => void;
   loadGlobalPipelineStatuses: () => Promise<void>;
-  /** {@link loadGlobalPipelineStatuses} without pruning saved seen IDs. */
   refreshGlobalPipelineStatusesKeepingSeen: () => Promise<void>;
-  /**
-   * Fetch advisor snapshots for the given execution ids and merge them into
-   * {@link advisorSnapshotsByExecutionId}. Used after summary loads so the
-   * activity panel and details modal have an initial snapshot to display
-   * before any `onAdvisorEvent` push arrives.
-   */
-  loadAdvisorSnapshots: (executionIds: string[]) => Promise<void>;
-  /**
-   * Apply a push event from `window.pipelines.onAdvisorEvent` by upserting
-   * the carried snapshot into {@link advisorSnapshotsByExecutionId}. The
-   * snapshot is keyed by `event.executionId`.
-   */
-  handleAdvisorEvent: (event: PipelineAdvisorEvent) => void;
   markWorktreePipelineSeen: (worktreeKey: string) => void;
-  /** Prunes one execution after a lease or summary interest was released. */
   releaseExecutionDetail: (executionId: string) => void;
-  /**
-   * Owner cleanup (worktree archived or removed): releases every detail lease
-   * the owner holds and evicts what nothing else retains.
-   */
   releaseDetailOwner: (projectId: string, worktreeId: string) => void;
-  /**
-   * Resets the selected-scope list projection and unretained detail. Global
-   * status, queue, advisor, and hydration state are not scope-owned and are
-   * kept for the overview, sidebar, and busy consumers.
-   */
   clear: () => void;
 }
 
@@ -457,6 +324,12 @@ function upsertSummary(
   nextSummary: ExecutionSummary,
 ): ExecutionSummary[] {
   const existingIndex = summaries.findIndex((s) => s.id === nextSummary.id);
+  if (
+    existingIndex >= 0 &&
+    sameJsonValue(summaries[existingIndex], nextSummary)
+  ) {
+    return summaries;
+  }
   const next =
     existingIndex >= 0
       ? summaries.map((summary, index) =>
@@ -536,13 +409,6 @@ function isExecutionRowRetained(
   );
 }
 
-/**
- * Whether main has no record of a run: it answered a read with no execution,
- * and nothing this store holds since shows the run exists (CAN-9866). A
- * failed read never marks a run missing. Summaries do not count here: a list
- * requested before that read may still hold the run, and a newer list clears
- * the marker itself ({@link applyListingToMissingMarkers}).
- */
 export function isExecutionRecordMissing(
   state: Pick<
     PipelineRunsState,
@@ -569,7 +435,6 @@ function withoutExecution<T>(
   return next;
 }
 
-/** Prunes full state to leased ids and row state to currently eligible ids. */
 function prunePipelineExecutionCaches(
   state: Pick<PipelineRunsState, 'summaries' | 'statesById' | 'rowStatesById'>,
 ): Pick<PipelineRunsState, 'statesById' | 'rowStatesById'> {
@@ -590,11 +455,6 @@ function prunePipelineExecutionCaches(
   return { statesById, rowStatesById };
 }
 
-/**
- * Fold an updated `ExecutionState` returned by a mutation back into the store,
- * upsert the derived summary when the execution belongs to the current view,
- * refresh an eligible row, and retain full detail only under a lease.
- */
 function mergeExecutionStateIntoStore(
   prev: PipelineRunsState,
   state: ExecutionState,
@@ -626,7 +486,6 @@ function mergeExecutionStateIntoStore(
   const nextState = { summaries, statesById, rowStatesById };
   return {
     summaries,
-    // A mutation result shows the run exists.
     missingExecutionIds: withoutExecution(prev.missingExecutionIds, state.id),
     ...prunePipelineExecutionCaches(nextState),
   };
@@ -650,27 +509,10 @@ function mergeExecutionEventState(
   };
 }
 
-/**
- * One in-flight `getExecution` snapshot read.
- *
- * Stale-snapshot guard: `ExecutionState` carries no revision, and its
- * timestamps are not monotonic across pause, resume, retry, and recovery, so
- * the renderer cannot order a snapshot against an event by content. It can
- * order them by observation: any execution event or mutation result for the
- * execution observed after the read was issued is treated as newer than the
- * snapshot, because main may have produced the snapshot before emitting it.
- * The snapshot then only fills in structure the newer state lacks.
- */
 interface ExecutionDetailRead {
   superseded: boolean;
-  /** Number of this read's request ({@link nextExecutionReadRequestSeq}). */
   requestSeq: number;
-  /**
-   * A run list requested after this read listed the execution, so a "no
-   * execution" answer is older than it and must not mark it missing.
-   */
   listedAfterRequest: boolean;
-  /** Newest state observed while the read was in flight. */
   latestState: ExecutionState | null;
 }
 
@@ -679,12 +521,6 @@ const executionDetailReads = new Map<
   { read: ExecutionDetailRead; promise: Promise<ExecutionState | null> }
 >();
 
-/**
- * The one place a run list meets the "no record" markers (CAN-9866): the
- * newest request wins. A listed run's marker is cleared only when the list
- * was requested after the read that set it, and a read still in flight that
- * the list is newer than must not mark the run.
- */
 function applyListingToMissingMarkers(
   missingExecutionIds: Readonly<Record<string, number>>,
   listedExecutionIds: Iterable<string>,
@@ -704,7 +540,6 @@ function applyListingToMissingMarkers(
   return next;
 }
 
-/** Records a lifecycle state that supersedes any in-flight snapshot read. */
 function noteExecutionStateObserved(
   executionId: string,
   state: ExecutionState,
@@ -715,7 +550,6 @@ function noteExecutionStateObserved(
   inFlight.read.latestState = state;
 }
 
-/** One shared snapshot read for row and detail callers. */
 function loadExecutionSnapshot(executionId: string): {
   read: ExecutionDetailRead;
   promise: Promise<ExecutionState | null>;
@@ -734,9 +568,6 @@ function loadExecutionSnapshot(executionId: string): {
       const result = await window.pipelines.getExecution(executionId);
       if (!result.success) return null;
       if (!result.data) {
-        // Main has no record of the run. An event during the read, or a
-        // list requested after it, shows it exists, so only an answer
-        // neither supersedes marks it missing.
         if (!read.superseded && !read.listedAfterRequest) {
           usePipelineRunsStore.setState((prev) =>
             (prev.missingExecutionIds[executionId] ?? 0) >= read.requestSeq
@@ -798,7 +629,6 @@ function loadExecutionSnapshot(executionId: string): {
 
       return installed;
     } catch (error: unknown) {
-      // A failed read is not proof the run is gone: it stays as it was.
       reportClientAppError(error);
       return null;
     } finally {
@@ -810,34 +640,6 @@ function loadExecutionSnapshot(executionId: string): {
   const entry = { read, promise };
   executionDetailReads.set(executionId, entry);
   return entry;
-}
-
-const advisorSnapshotReads = new Map<string, Promise<void>>();
-
-function loadAdvisorSnapshot(executionId: string): Promise<void> {
-  const inFlight = advisorSnapshotReads.get(executionId);
-  if (inFlight) return inFlight;
-
-  const promise = (async (): Promise<void> => {
-    try {
-      if (typeof window.pipelines.getAdvisorSnapshot !== 'function') return;
-      const result = await window.pipelines.getAdvisorSnapshot(executionId);
-      if (!result.success || !result.data) return;
-      const snapshot = result.data;
-      usePipelineRunsStore.setState((prev) => ({
-        advisorSnapshotsByExecutionId: {
-          ...prev.advisorSnapshotsByExecutionId,
-          [executionId]: snapshot,
-        },
-      }));
-    } catch {
-      // Best-effort — detail consumers render without advisor data.
-    } finally {
-      advisorSnapshotReads.delete(executionId);
-    }
-  })();
-  advisorSnapshotReads.set(executionId, promise);
-  return promise;
 }
 
 function isWorktreeSelected(worktreeKey: string): boolean {
@@ -1255,7 +1057,6 @@ export const usePipelineRunsStore = create<PipelineRunsState>((set, get) => ({
   failedPendingExecutions: {},
   queuedExecutionsByWorktree: {},
   failedQueuedExecutionsByWorktree: {},
-  advisorSnapshotsByExecutionId: {},
 
   enqueuePendingExecution: (params): string => {
     const localId = generatePendingExecutionLocalId();
@@ -1266,8 +1067,6 @@ export const usePipelineRunsStore = create<PipelineRunsState>((set, get) => ({
     };
     const key = buildWorktreeKey(params.projectId, params.worktreeId);
     if (!key) return localId;
-    // A worktree whose Git setup already failed doesn't run it: the run waits
-    // as a failed run, held until setup succeeds (CAN-7513).
     const setupError = setupFailedWorktrees.get(key);
     if (setupError !== undefined) {
       set((prev) => ({
@@ -1365,7 +1164,6 @@ export const usePipelineRunsStore = create<PipelineRunsState>((set, get) => ({
   failPendingForWorktree: (projectId, worktreeId, error): void => {
     const key = buildWorktreeKey(projectId, worktreeId);
     if (!key) return;
-    // Remembered for runs queued after the failure arrives, too.
     setupFailedWorktrees.set(key, error);
     set((prev) => {
       const queued = prev.pendingExecutions[key];
@@ -1541,11 +1339,7 @@ export const usePipelineRunsStore = create<PipelineRunsState>((set, get) => ({
   cancelQueuedPipelineExecution: async (queueId): Promise<void> => {
     try {
       await window.pipelines.cancelQueuedExecution(queueId);
-    } catch {
-      // Cancellation is best-effort. The main process emits a `cancelled`
-      // queue event when the entry is removed; if the IPC call fails the
-      // card stays so the user can retry.
-    }
+    } catch {}
   },
 
   dismissFailedQueuedExecution: (queueId): void => {
@@ -1575,8 +1369,6 @@ export const usePipelineRunsStore = create<PipelineRunsState>((set, get) => ({
     const queued = get().pendingExecutions[key];
     if (!queued || queued.length === 0) return Promise.resolve();
 
-    // Clear the bucket up front so re-entry (e.g. a duplicate git-ready event)
-    // is a no-op rather than a double-execute.
     set((prev) => {
       if (!(key in prev.pendingExecutions)) return prev;
       const next = { ...prev.pendingExecutions };
@@ -1584,9 +1376,6 @@ export const usePipelineRunsStore = create<PipelineRunsState>((set, get) => ({
       return { pendingExecutions: next };
     });
 
-    // FIFO start order, but no awaiting between entries — each execute is
-    // dispatched independently and surfaced through the existing global
-    // pipeline event subscription.
     for (const entry of queued) {
       void (async (): Promise<void> => {
         try {
@@ -1597,10 +1386,6 @@ export const usePipelineRunsStore = create<PipelineRunsState>((set, get) => ({
           });
           const result = await window.pipelines.execute(entry.pipelineContent, {
             cwd,
-            // pipelineFilePath intentionally omitted — pipeline.info.filePath
-            // was discovered against the source-repo cwd and is not a valid
-            // path inside the newly created worktree. The captured
-            // pipelineContent is authoritative for this flow.
             repoPath: cwd,
             pipelineId: entry.pipelineId,
             projectId,
@@ -1757,7 +1542,6 @@ export const usePipelineRunsStore = create<PipelineRunsState>((set, get) => ({
       if (!executionScopesEqual(currentExecutionScope(prev), scope)) {
         return prev;
       }
-      // A listed run exists, unless main said otherwise to a newer read.
       const missingExecutionIds = listed
         ? applyListingToMissingMarkers(
             prev.missingExecutionIds,
@@ -1773,14 +1557,6 @@ export const usePipelineRunsStore = create<PipelineRunsState>((set, get) => ({
       };
       return { ...nextState, ...prunePipelineExecutionCaches(nextState) };
     });
-
-    // Load Pipeline Advisor snapshots for the visible summaries so the
-    // activity panel can render the advisor badge immediately without
-    // waiting for the first `onAdvisorEvent` push to arrive.
-    const summaryIds = filtered.map((summary) => summary.id);
-    if (summaryIds.length > 0) {
-      await get().loadAdvisorSnapshots(summaryIds);
-    }
   },
 
   loadExecutionDetails: (
@@ -1795,10 +1571,7 @@ export const usePipelineRunsStore = create<PipelineRunsState>((set, get) => ({
       return Promise.resolve(cached);
     }
 
-    return loadExecutionSnapshot(executionId).promise.then(async (state) => {
-      if (state) await loadAdvisorSnapshot(executionId);
-      return state;
-    });
+    return loadExecutionSnapshot(executionId).promise;
   },
 
   loadExecutionRowState: (
@@ -1860,9 +1633,6 @@ export const usePipelineRunsStore = create<PipelineRunsState>((set, get) => ({
   retryExecution: async (
     executionId,
   ): Promise<{ success: boolean; error?: string }> => {
-    // External retry reuses the execution id and can restart at attempt 0.
-    // Drop the prior live stream before invoking main so early output from the
-    // new process cannot be merged with a cancelled/failed attempt.
     resetStepLogsForExecution(executionId);
     const result = await window.pipelines.retryExecution(executionId);
     if (!result.success || !result.data) {
@@ -1924,7 +1694,6 @@ export const usePipelineRunsStore = create<PipelineRunsState>((set, get) => ({
       hidden,
     );
     if (!result.success || !result.data) {
-      // Our sentence on the card; the backend's reason only as details.
       return {
         success: false,
         error: hidden ? "Couldn't dismiss the run." : "Couldn't show the run.",
@@ -1951,7 +1720,6 @@ export const usePipelineRunsStore = create<PipelineRunsState>((set, get) => ({
       const nextState = { ...prev, summaries, statesById, rowStatesById };
       return {
         summaries,
-        // The result shows the run exists.
         missingExecutionIds: withoutExecution(
           prev.missingExecutionIds,
           executionId,
@@ -1965,14 +1733,10 @@ export const usePipelineRunsStore = create<PipelineRunsState>((set, get) => ({
 
   handleExecutionEvent: (event: ExecutionEvent): void => {
     const executionId = event.executionId;
-    // Any lifecycle event supersedes an in-flight snapshot read, whether or
-    // not this renderer caches the execution.
     noteExecutionStateObserved(executionId, event.state);
 
     set((prev) => {
       const scope = currentExecutionScope(prev);
-      // The selected list projects in-scope executions and children of
-      // listed runs.
       const alreadyListed = isExecutionListed(prev.summaries, executionId);
       const parentListed =
         event.state.parent_execution_id !== undefined &&
@@ -2010,7 +1774,6 @@ export const usePipelineRunsStore = create<PipelineRunsState>((set, get) => ({
         rowStatesById = withoutExecution(rowStatesById, executionId);
       }
 
-      // Any lifecycle event shows the run exists.
       const missingExecutionIds = withoutExecution(
         prev.missingExecutionIds,
         executionId,
@@ -2028,9 +1791,6 @@ export const usePipelineRunsStore = create<PipelineRunsState>((set, get) => ({
   },
 
   trackGlobalExecutionEvent: (event: ExecutionEvent): void => {
-    // The renderer bridge (`hooks/usePipelineRunsBridge.ts`) delivers each
-    // execution event here exactly once. Project it into the list and cached
-    // detail first, then into the global worktree status maps.
     get().handleExecutionEvent(event);
 
     const key = buildWorktreeKey(
@@ -2068,9 +1828,6 @@ export const usePipelineRunsStore = create<PipelineRunsState>((set, get) => ({
     }
 
     if (isFinishedWorktreeExecution) {
-      // Match the main-process known-PR fast refresh: pipeline completion may
-      // have changed commits and the working tree, so promote this worktree's
-      // local Git stats ahead of the periodic fleet sweep.
       useProjectsStore
         .getState()
         .fastRefreshWorktreeDiffStats(worktree.projectId, worktree.worktreeId);
@@ -2171,9 +1928,6 @@ export const usePipelineRunsStore = create<PipelineRunsState>((set, get) => ({
         changed = true;
       }
 
-      // Retry events replace the existing entry for an execution id. Derive
-      // worktree severity from those current entries as well, so a successful
-      // retry clears its stale failure without hiding another failed run.
       const hasUnseenFailure =
         nextEntries?.some((summary) => summary.status === 'failure') ?? false;
       if (hasUnseenFailure !== prev.unseenFailedPipelineWorktreeKeys.has(key)) {
@@ -2297,14 +2051,6 @@ export const usePipelineRunsStore = create<PipelineRunsState>((set, get) => ({
         await useProjectsStore
           .getState()
           .pruneStaleSeenPipelineExecutionIds(activeExecutionIdsByWorktree);
-
-        // Hydrate advisor snapshots for the global summaries so overview /
-        // worktree status surfaces can read the latest ETA without waiting for a
-        // push event.
-        const summaryIds = summaries.map((summary) => summary.id);
-        if (summaryIds.length > 0) {
-          await get().loadAdvisorSnapshots(summaryIds);
-        }
       } while (globalPipelineStatusHydrationQueued);
     })().finally(() => {
       if (globalPipelineStatusHydrationInFlight === run) {
@@ -2319,42 +2065,6 @@ export const usePipelineRunsStore = create<PipelineRunsState>((set, get) => ({
   refreshGlobalPipelineStatusesKeepingSeen: (): Promise<void> => {
     globalPipelineStatusKeepSeenCall = true;
     return get().loadGlobalPipelineStatuses();
-  },
-
-  loadAdvisorSnapshots: async (executionIds: string[]): Promise<void> => {
-    if (executionIds.length === 0) {
-      return;
-    }
-    if (typeof window.pipelines.listAdvisorSnapshots !== 'function') {
-      return;
-    }
-    try {
-      const result = await window.pipelines.listAdvisorSnapshots(executionIds);
-      if (!result.success || !result.data || result.data.length === 0) {
-        return;
-      }
-      const snapshots = result.data;
-      set((prev) => {
-        const next = { ...prev.advisorSnapshotsByExecutionId };
-        for (const snapshot of snapshots) {
-          next[snapshot.executionId] = snapshot;
-        }
-        return { advisorSnapshotsByExecutionId: next };
-      });
-    } catch {
-      // Best-effort — the UI falls back to displaying no advisor data.
-    }
-  },
-
-  handleAdvisorEvent: (event: PipelineAdvisorEvent): void => {
-    const executionId = event.executionId;
-    if (!executionId) return;
-    set((prev) => ({
-      advisorSnapshotsByExecutionId: {
-        ...prev.advisorSnapshotsByExecutionId,
-        [executionId]: event.snapshot,
-      },
-    }));
   },
 
   markWorktreePipelineSeen: (worktreeKey: string): void => {
@@ -2387,7 +2097,6 @@ export const usePipelineRunsStore = create<PipelineRunsState>((set, get) => ({
       const unseenFailed = new Set(prev.unseenFailedPipelineWorktreeKeys);
       unseenFailed.delete(worktreeKey);
 
-      // Remove terminal entries from summaries since they've been seen
       const summaries = { ...prev.pipelineSummariesByWorktree };
       const entries = summaries[worktreeKey];
       if (entries) {
@@ -2441,10 +2150,6 @@ export const usePipelineRunsStore = create<PipelineRunsState>((set, get) => ({
   },
 }));
 
-// Opening a worktree starts one detail read per visible workflow. Installing
-// each result must stay synchronous for actions, leases, and event ordering.
-// Only the list's initial row projections share a render until the next frame
-// or the last read. A scope change, live event or other write publishes at once.
 const pipelineRowView = createFrameBatchedStoreView(usePipelineRunsStore);
 const rowFrameScheduler = windowFrameScheduler();
 
@@ -2453,7 +2158,6 @@ function getPipelineRunRows(): PipelineRunsState['rowStatesById'] {
 }
 
 export function usePipelineRunRows(): PipelineRunsState['rowStatesById'] {
-  // A render for another reason always sees every result already received.
   return useSyncExternalStore(pipelineRowView.subscribe, getPipelineRunRows);
 }
 

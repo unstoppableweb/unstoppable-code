@@ -8,11 +8,6 @@ import { DiffLineCounts } from '../DiffLineCounts';
 import { HoverCard } from '../../primitives/HoverCard';
 import { Heading } from '../../primitives/Heading';
 
-/**
- * Closed set of changed-file status strings recognized by the shared diff
- * file tree. Matches the desktop `ChangedFileStatus` union plus a generic
- * `unknown` fallback so callers can pass through unmapped values.
- */
 export type DiffFileStatus =
   | 'added'
   | 'modified'
@@ -24,12 +19,10 @@ export type DiffFileStatus =
   | 'untracked'
   | 'unknown';
 
-/** Resolved theme paint for each change marker. */
 export const DIFF_STATUS_DOT_COLORS: Record<DiffFileStatus, string> = {
   added: 'var(--bg-success)',
   modified: 'var(--bg-warning)',
   deleted: 'var(--bg-destructive)',
-  // Copied shares the renamed identity: a file that came from another path.
   renamed: 'var(--fg-info)',
   copied: 'var(--fg-info)',
   unmerged: 'var(--bg-destructive)',
@@ -38,7 +31,6 @@ export const DIFF_STATUS_DOT_COLORS: Record<DiffFileStatus, string> = {
   unknown: 'var(--fg-primary)',
 };
 
-/** Change marker for file trees. The review display uses stronger semantic inks. */
 export function DiffFileStatusMarker({
   status,
   review = false,
@@ -78,7 +70,6 @@ export function DiffFileStatusMarker({
   );
 }
 
-/** Sentence-case label for each status, shown after the change counts. */
 const DIFF_STATUS_LABELS: Record<DiffFileStatus, string> = {
   added: 'Added',
   modified: 'Modified',
@@ -92,51 +83,29 @@ const DIFF_STATUS_LABELS: Record<DiffFileStatus, string> = {
 };
 
 export interface DiffFileTreeFile {
-  /** Display path of the file relative to the worktree (or repo-prefixed). */
   filePath: string;
-  /**
-   * Optional display text for the row, when the full {@link filePath} would be
-   * redundant — e.g. a caller that groups by directory renders just the base
-   * name under a directory heading. Selection still addresses `filePath`.
-   */
   label?: string;
-  /** Canonical status. Unknown / unrecognised values render as `'unknown'`. */
   status: DiffFileStatus;
-  /** Optional line additions. */
   insertions?: number;
-  /** Optional line deletions. */
   deletions?: number;
-  /** Stable key used by both selection and React reconciliation. */
   key: string;
-  /** True when this row is the active selection. */
   selected?: boolean;
 }
 
 export interface DiffFileTreeGroup {
-  /** Group heading ("Uncommitted", "Committed", repo name, etc). */
   heading: string;
   files: DiffFileTreeFile[];
 }
 
 export interface DiffFileTreeProps {
-  /** Ordered groups of files. */
   groups: DiffFileTreeGroup[];
-  /** Click handler for a file entry. */
   onSelect: (file: DiffFileTreeFile, groupIndex: number) => void;
-  /** Header label rendered above the groups (e.g. "Files (12)"). */
   headerLabel?: string;
-  /** Optional collapse state; when set, the sidebar renders as a narrow rail
-   * with an expand button. */
   collapsed?: boolean;
-  /** Callback fired when the user toggles the sidebar collapse state. */
   onToggleCollapsed?: () => void;
-  /** Optional preamble slot rendered above the groups (e.g. "combined" button). */
   preamble?: ReactNode;
-  /** Optional empty-state slot when no groups have files. */
   emptyState?: ReactNode;
-  /** Optional wrapper class override. */
   className?: string;
-  /** Test ID hook for automation. */
   dataTestId?: string;
 }
 
@@ -169,13 +138,6 @@ function resolveStatus(value: DiffFileStatus): DiffFileStatus {
   }
 }
 
-/**
- * Pure display sidebar that lists changed files grouped by section. The
- * desktop diff viewer wraps this with its expanded folder-tree rendering;
- * the web portal uses it directly with two flat groups (uncommitted /
- * committed). Selection state, header label, and collapse callbacks are all
- * owned by the parent.
- */
 export function DiffFileTree({
   groups,
   onSelect,
@@ -320,7 +282,6 @@ export function DiffFileTreeRow({
     'data-testid': testId,
     'data-selected': selected ? 'true' : 'false',
     'aria-current': selected ? ('true' as const) : undefined,
-    // Without details the name comes from the row's text: path, line counts and status.
     'aria-label': details,
   };
   const content = (
@@ -364,24 +325,17 @@ export function DiffFileTreeRow({
       surfaceClassName="w-max max-w-96"
       surfacePadding="compact"
     >
-      {flat ? (
-        <ControlButton
-          {...rowProps}
-          presentation="diff-file-choice"
-          appearance={{ selected }}
-        >
-          {content}
-        </ControlButton>
-      ) : (
-        <ControlButton
-          {...rowProps}
-          presentation="diff-file"
-          appearance={{ fullPath, selected }}
-          style={{ paddingLeft: indentation }}
-        >
-          {content}
-        </ControlButton>
-      )}
+      <ControlButton
+        {...rowProps}
+        presentation="diff-file"
+        appearance={{
+          width: flat || fullPath ? 'fill' : 'content',
+          selected,
+        }}
+        style={flat ? undefined : { paddingLeft: indentation }}
+      >
+        {content}
+      </ControlButton>
     </HoverCard>
   );
 }

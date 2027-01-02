@@ -10,21 +10,6 @@ import type { PluginProvider } from '@canopy/execution-engine/types/plugins';
 import { getBuiltInPluginMarketplacesFilePath } from '../lib/paths';
 import { logMainProcessWarn } from '../lib/main-process-logging';
 
-/**
- * Receipts for the managed marketplaces (built-in and curated) this app
- * registered with a provider: one per provider, marketplace name and local
- * root. A receipt lets a later install recognize a managed registration whose
- * root has since moved, such as the bundled root of an older app version, and
- * repair it instead of reporting a foreign marketplace (CAN-4482).
- *
- * Reads have no side effects. Only the writers (`record`, `reconcile`) copy a
- * damaged file aside, keeping the newest `DAMAGED_COPY_LIMIT` copies, and
- * they never write over a newer or unreadable one.
- * Each write is a synchronous read-modify-write that only adds receipts, so
- * writers in this process never interleave; the single-instance lock keeps
- * other app processes out.
- */
-
 const LEDGER_VERSION = 1;
 
 export interface ManagedMarketplaceReceiptKey {
@@ -38,11 +23,6 @@ export interface ManagedMarketplaceReceipt extends ManagedMarketplaceReceiptKey 
   recordedAt?: string;
 }
 
-/**
- * `damaged`: the file does not parse, has the wrong shape, or holds invalid
- * entries; the valid ones are still returned. `newer` and `unreadable` return
- * no receipts, which only ever makes a registration look foreign, never ours.
- */
 export type ManagedMarketplaceLedgerStatus =
   | 'ok'
   | 'missing'
@@ -55,12 +35,10 @@ export interface ManagedMarketplaceLedgerRead {
   receipts: ManagedMarketplaceReceipt[];
 }
 
-/** What a provider currently has registered under one managed name. */
 export interface ManagedMarketplaceObservation {
   provider: PluginProvider;
   marketplaceName: string;
   managedRoot: string;
-  /** The registered local root, or `null` when there is none to compare. */
   registeredRoot: string | null;
 }
 
@@ -161,12 +139,6 @@ export function hasManagedMarketplaceReceipt(
   );
 }
 
-/**
- * The receipts `observations` prove missing: a provider registration at the
- * current managed root with no receipt for it. Any other observation (a
- * different root, a missing root, no registration) proves nothing, and no
- * receipt is ever removed.
- */
 export function missingManagedMarketplaceReceipts(
   receipts: readonly ManagedMarketplaceReceiptKey[],
   observations: readonly ManagedMarketplaceObservation[],
@@ -229,8 +201,6 @@ function addReceipts(
     fs.mkdirSync(path.dirname(filePath), { recursive: true });
     const aside =
       current.status === 'damaged' ? damagedCopyPath(filePath) : null;
-    // Copied, not moved: the damaged file and its valid receipts stay readable
-    // until the rewrite renames over it.
     if (aside) {
       fs.copyFileSync(filePath, aside);
       pruneDamagedCopiesSync(filePath);
@@ -251,7 +221,6 @@ function addReceipts(
   }
 }
 
-/** Records one receipt. Never throws: a failed write is returned, not raised. */
 export function recordManagedMarketplaceReceipt(
   key: ManagedMarketplaceReceiptKey,
 ): ManagedMarketplaceReceiptWrite {
@@ -261,22 +230,10 @@ export function recordManagedMarketplaceReceipt(
   });
 }
 
-/**
- * Adds the receipts `observations` prove missing, in at most one write. It
- * makes no provider call of its own. Never throws.
- */
 export function reconcileManagedMarketplaceReceipts(
   observations: readonly ManagedMarketplaceObservation[],
 ): ManagedMarketplaceReceiptWrite {
   const candidates = missingManagedMarketplaceReceipts([], observations);
   if (candidates.length === 0) return { status: 'unchanged' };
-  // Atomic, not fsynced (Mike, 2026-10-29): each receipt here is derived from
-  // a registration the provider already holds, so a write lost to power loss
-  // is rewritten by the next reconcile.
   return addReceipts(candidates, { durable: false });
-}
-
-/** @internal Test-only: re-arm the once-per-process refused-write warning. */
-export function resetManagedMarketplaceLedgerForTests(): void {
-  reportedRefusedWrite = false;
 }

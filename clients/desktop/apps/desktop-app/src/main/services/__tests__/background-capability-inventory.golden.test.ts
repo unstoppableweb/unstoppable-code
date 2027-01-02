@@ -1,29 +1,15 @@
-/**
- * CAN-6900: a watcher's background authorization reads local inventories
- * (the plugin catalog, the skill inventory, the agent models file). One that
- * isn't ready is a transient refusal that is retried within a bound; one
- * that won't clear by itself refuses for good with copy naming the cause.
- * Neither is ever a grant, and neither reads as an unknown provenance.
- * CAN-4481: a damaged or newer plugin catalog is read as-is, so it never
- * refuses by itself; a plugin it can't decode is missing.
- * An organization's shared connection is in no local inventory: it is
- * authorized by its organization, so a watcher in that organization arms.
- *
- * CAN-9911 R1: the daemon's resource context guard. Main's policy service and
- * the daemon's copy of its account and membership check answer the same
- * verdicts on the same inputs; the daemon guard checks a local Collection's
- * management on its own workspace context and fails closed when its account
- * epoch moves; core.catalog.entry delete and the management read run it
- * before any effect; and main reads the daemon's typed refusal as its own,
- * recording resource_context_denied.
- *
- * CAN-9911 S-E2: the daemon also serves the entry read and upsert behind the
- * guard and a fence on its own account epoch, declines to main what only main
- * can check, and main's own check before the send is gone (cutover).
- */
+import { standIn } from '@canopy/core-runtime/platform/testing';
 import { createHash } from 'node:crypto';
-import fs from 'node:fs';
-import path from 'node:path';
+import {
+  mkdir,
+  mkdtemp,
+  readFile,
+  realpath,
+  rm,
+  writeFile,
+} from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
 import type * as WorkspacePersistence from '../../lib/workspace-persistence';
 import { getDataDir } from '../../lib/paths';
 
@@ -39,29 +25,25 @@ jest.mock('../../skills/skill-service', () => ({
   loadSkills: (): SkillsResult => loadSkillsMock(),
 }));
 
-import { backgroundExecutionDeniedMessage } from '@canopy/desktop-shared/node/background-execution-context';
+import type { CanopyClientError } from '@canopy/core-client';
 import {
-  decideResourceContext,
-  normalizeResourceContextSubjectName,
-  type InstallReceipt,
-  type ResourceContextDecision,
-  type ResourceContextInput,
-} from '@canopy/execution-engine/lib/resource-context-policy';
-import { createBackgroundCapabilityResolver } from '../background-capability-context';
-import { authorizeBackgroundExecution } from '../background-execution-context';
-import {
-  retryTransientAuthorization,
-  WATCHER_AUTHORIZATION_RETRY_DELAYS_MS,
-} from '../background-authorization-retry';
-import { bindHookExecutionContexts } from '@canopy/core-runtime/node/w5/workspace-metadata/hook-bindings';
-import type { HookInputMap, HookOverrides } from '@canopy/desktop-shared/hooks';
-import type * as WorkspaceContextServiceModule from '../../lib/workspace-context-service';
-import { isStoredHookAction } from '../../lib/workspace-persistence';
-import { captureDesktopHookExecutionContext } from '../../lib/workspace-script-hook-settings';
+  CanopyOperationError,
+  createCanopyDispatcher,
+  DAEMON_LEASE_REQUIRED_MESSAGE,
+  type CanopyDispatcher,
+} from '@canopy/core-runtime';
+import { createAgentDefinitionsStore } from '@canopy/core-runtime/node/agent/definitions';
+import { createStoredAgentAccess } from '@canopy/core-runtime/node/agent/sharing';
+import type { DaemonCloudAccountServices } from '@canopy/core-runtime/node/cloud-account/daemon-services';
+import { OperationService } from '@canopy/core-runtime/node/operations';
+import { OperationLedger } from '@canopy/core-runtime/node/operations/ledger';
+import { createDataRootInvocableInventoryRuntime } from '@canopy/core-runtime/node/catalog/invocable-inventory-data-root';
 import { captureDaemonHookExecutionContext } from '@canopy/core-runtime/node/w5/workspace-metadata/daemon-binding';
 import { hooksChange } from '@canopy/core-runtime/node/w5/workspace-metadata/hook-change';
+import { bindHookExecutionContexts } from '@canopy/core-runtime/node/w5/workspace-metadata/hook-bindings';
 import type {
   W5ManifestEdit,
+  W5ManifestEditOutcome,
   W5ManifestEditRead,
   W5WorkspaceManifestChange,
   W5WorkspaceManifestEditor,
@@ -72,745 +54,93 @@ import {
   type WorkspaceHooksUpdateRequest,
   type WorkspaceSettingsCommandHost,
 } from '@canopy/core-runtime/node/w5/workspace-metadata/settings';
-import { createWorkspaceConfigNormalizer } from '@canopy/core-runtime/node/workspace/workspace-config-normalizer';
-import {
-  isChatTabPluginSelections,
-  normalizeHookInputMap as desktopNormalizeHookInputMap,
-  normalizePluginSelections,
-} from '@canopy/desktop-shared/node/lib/canopy-json';
-import {
-  mkdir,
-  mkdtemp,
-  readFile,
-  realpath,
-  rm,
-  writeFile,
-} from 'node:fs/promises';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
-import type { CanopyClientError } from '@canopy/core-client';
-import {
-  createCanopyDispatcher,
-  DAEMON_LEASE_REQUIRED_MESSAGE,
-  type CanopyDispatcher,
-} from '@canopy/core-runtime';
-import type { DaemonCloudAccountServices } from '@canopy/core-runtime/node/cloud-account/daemon-services';
-import { OperationService } from '@canopy/core-runtime/node/operations';
-import { OperationLedger } from '@canopy/core-runtime/node/operations/ledger';
 import {
   createCoreWorkspaceContextModule,
   workspaceContextStoreOf,
   type DaemonWorkspaceContextStore,
 } from '@canopy/core-runtime/node/workspace/daemon-workspace-context';
 import {
-  createDaemonResourceContextGuard,
   decideAccountResourceContext,
-  type DaemonResourceContextGuardOptions,
   type ResourceContextAccount,
 } from '@canopy/core-runtime/node/workspace/resource-context-guard';
-import { classifyResourceOwner } from '@canopy/execution-engine/lib/resource-context';
+import { createWorkspaceConfigNormalizer } from '@canopy/core-runtime/node/workspace/workspace-config-normalizer';
+import type { HookInputMap, HookOverrides } from '@canopy/desktop-shared/hooks';
+import { backgroundExecutionDeniedMessage } from '@canopy/desktop-shared/node/background-execution-context';
+import {
+  isChatTabPluginSelections,
+  normalizeHookInputMap,
+  normalizePluginSelections,
+} from '@canopy/desktop-shared/node/lib/canopy-json';
+import {
+  decideResourceContext,
+  type InstallReceipt,
+  type ResourceContextDecision,
+  type ResourceContextInput,
+} from '@canopy/execution-engine/lib/resource-context-policy';
 import {
   CATALOG_COLLECTION_STORE_GRANT,
   CATALOG_GRANTS,
   CORE_CATALOG_COLLECTION_DUPLICATE_INSTRUCTION_DEFINITIONS,
-  CORE_CATALOG_COLLECTION_PACKAGE_INSTRUCTION_DEFINITIONS,
   CORE_CATALOG_COLLECTION_INSTRUCTION_DEFINITIONS,
+  CORE_CATALOG_COLLECTION_PACKAGE_INSTRUCTION_DEFINITIONS,
   CORE_CATALOG_COLLECTION_QUERY_DEFINITIONS,
   type CanopyCallerDescriptor,
-  type CoreWorkspaceContextSnapshot,
+  type CoreAgentDefinition,
+  type CoreAgentSharingDetail,
 } from '@canopy/protocol/canopy-core';
+import { installedItemKey } from '@canopy/protocol/installed-items';
 import {
-  PERSONAL_WORKSPACE_CONTEXT,
+  PERSONAL_WORKSPACE_CONTEXT as PERSONAL,
   serializeWorkspaceContext,
   type WorkspaceContext,
 } from '@canopy/protocol/workspace-context';
-import { createDaemonCollectionStore } from '../../../../../core-daemon/src/catalog-collections';
 import { createDaemonCatalogCollectionEntries } from '../../../../../core-daemon/src/catalog-collection-entries';
+import { createDaemonCollectionStore } from '../../../../../core-daemon/src/catalog-collections';
+import {
+  createDaemonAgentResourceContextGuard,
+  resourceContextPolicy,
+} from '../../../../../core-daemon/src/resource-context-ports';
+import { registerDaemonGitRouteRefusalSuite } from '../../canopy-runtime/__tests__/daemon-git-route-refusal-suite';
 import type * as EntryRouteModule from '../../canopy-runtime/daemon-collection-entry-route';
+import type * as WorkspaceContextServiceModule from '../../lib/workspace-context-service';
+import { isStoredHookAction } from '../../lib/workspace-persistence';
+import { captureDesktopHookExecutionContext } from '../../lib/workspace-script-hook-settings';
+import { registerPluginCatalogReuseSuite } from '../../plugins/__tests__/plugin-catalog-reuse-suite';
 import { registerPluginIpcWriteOutageSuite } from '../../plugins/__tests__/plugin-ipc-write-outage-suite';
-
-const grant = (): Promise<ResourceContextDecision> =>
-  Promise.resolve({ allow: true });
-
-function writeData(name: string, content: string): void {
-  fs.mkdirSync(getDataDir(), { recursive: true });
-  fs.writeFileSync(path.join(getDataDir(), name), content);
-}
-
-const pluginSelected = {
-  selections: {
-    collectionIds: [],
-    skillRefs: [],
-    pluginRefs: [{ marketplaceId: 'market', pluginName: 'plugin' }],
-  },
-};
-const skillSelected = {
-  selections: {
-    collectionIds: [],
-    skillRefs: [{ sourceId: 'local', skillName: 'notes' }],
-    pluginRefs: [],
-  },
-};
-
-const notReady: ResourceContextDecision = {
-  allow: false,
-  reason: 'unknown-provenance',
-  transient: true,
-};
-
-// The resolver loads the plugin inventory lazily, and that module graph is
-// most of Electron main. Load it once here, under its own timeout, so the
-// first case's 5 s budget measures the resolver and not a cold module load.
-beforeAll(async () => {
-  await import('../../plugins/plugin-service');
-}, 60_000);
-
-beforeEach(() => {
-  for (const name of [
-    'plugins-cache.json',
-    'plugin-cache-index.json',
-    'agent-models.json',
-  ])
-    fs.rmSync(path.join(getDataDir(), name), { force: true });
-  loadSkillsMock.mockReset();
-  loadSkillsMock.mockReturnValue({ success: true, data: [] });
-});
-
-// First: it loads main's real plugin handlers before any test here mocks.
-registerPluginIpcWriteOutageSuite();
-
-describe('a watcher authorization inventory that is not ready (CAN-6900)', () => {
-  const subjectNameMatcher: unknown = expect.any(String);
-
-  it('a damaged catalog is read as-is: a plugin it cannot decode is missing, never a grant', async () => {
-    writeData(
-      'plugins-cache.json',
-      JSON.stringify({
-        version: 2,
-        lastRefreshed: '2026-11-18T00:00:00Z',
-        marketplaces: [null, { id: 'market', plugins: 'wrong' }],
-      }),
-    );
-    await expect(
-      createBackgroundCapabilityResolver(grant)(pluginSelected),
-    ).resolves.toEqual({
-      allow: false,
-      reason: 'missing-dependency',
-      subject: { kind: 'plugin', name: subjectNameMatcher },
-    });
-  });
-
-  it('a catalog a newer build wrote is read as-is rather than refused', async () => {
-    writeData(
-      'plugins-cache.json',
-      JSON.stringify({
-        version: 3,
-        lastRefreshed: '2026-11-18T00:00:00Z',
-        marketplaces: [],
-      }),
-    );
-    await expect(
-      createBackgroundCapabilityResolver(grant)(pluginSelected),
-    ).resolves.toEqual({
-      allow: false,
-      reason: 'missing-dependency',
-      subject: { kind: 'plugin', name: subjectNameMatcher },
-    });
-  });
-
-  it('a skill inventory that failed to load is retried', async () => {
-    loadSkillsMock.mockReturnValue({ success: false, error: 'busy' });
-    await expect(
-      createBackgroundCapabilityResolver(grant)(skillSelected),
-    ).resolves.toEqual(notReady);
-  });
-
-  it('an Agent core-daemon cannot read yet is retried, and its answer, never agent-models.json, decides (CAN-9909)', async () => {
-    const routeModule =
-      await import('../../canopy-runtime/daemon-agent-definitions-route');
-    const get = jest.fn(
-      (): Promise<{ agent: object | null }> =>
-        Promise.reject(new Error('The Agent service is unavailable.')),
-    );
-    routeModule.setDaemonAgentDefinitionsRouteForTests({
-      get,
-      subscribeEvents: () => (): void => undefined,
-      close: (): void => undefined,
-    } as unknown as Parameters<
-      typeof routeModule.setDaemonAgentDefinitionsRouteForTests
-    >[0]);
-    try {
-      // A daemon that can't answer (down, or its file unreadable) is retried.
-      await expect(
-        createBackgroundCapabilityResolver(grant)({ model: 'agent_model_a' }),
-      ).resolves.toEqual(notReady);
-      expect(get).toHaveBeenCalledWith({
-        id: 'agent_model_a',
-        resourceContextEnabled: false,
-      });
-
-      // Main never reads the file itself: a torn local file changes nothing
-      // once the daemon answers.
-      writeData('agent-models.json', '{"version":1,"agents":[');
-      get.mockResolvedValueOnce({ agent: null });
-      await expect(
-        createBackgroundCapabilityResolver(grant)({ model: 'agent_model_a' }),
-      ).resolves.toEqual({ allow: false, reason: 'missing-dependency' });
-
-      get.mockResolvedValueOnce({
-        agent: {
-          id: 'agent_model_a',
-          name: 'A',
-          baseModel: 'default',
-          instructions: '',
-          pluginSelections: {
-            collectionIds: [],
-            skillRefs: [],
-            pluginRefs: [],
-          },
-          createdAt: '2026-12-19T00:00:00.000Z',
-          updatedAt: '2026-12-19T00:00:00.000Z',
-        },
-      });
-      await expect(
-        createBackgroundCapabilityResolver(grant)({ model: 'agent_model_a' }),
-      ).resolves.toEqual({ allow: true });
-    } finally {
-      routeModule.setDaemonAgentDefinitionsRouteForTests(undefined);
-    }
-  });
-
-  it('an agent models file core-daemon cannot read is retried, never read as a missing Agent (CAN-9909)', async () => {
-    const routeModule =
-      await import('../../canopy-runtime/daemon-agent-definitions-route');
-    const { createAgentDefinitionsStore } =
-      await import('@canopy/core-runtime/node/agent/definitions');
-    const daemonStore = createAgentDefinitionsStore({ dataRoot: getDataDir() });
-    routeModule.setDaemonAgentDefinitionsRouteForTests({
-      get: async (params: {
-        id: string;
-        resourceContextEnabled?: boolean;
-      }) => ({
-        agent: await daemonStore.get(params.id, params),
-      }),
-      subscribeEvents: () => (): void => undefined,
-      close: (): void => undefined,
-    } as unknown as Parameters<
-      typeof routeModule.setDaemonAgentDefinitionsRouteForTests
-    >[0]);
-    try {
-      writeData('agent-models.json', '{"version":1,"agents":[');
-      await expect(
-        createBackgroundCapabilityResolver(grant)({ model: 'agent_model_a' }),
-      ).resolves.toEqual(notReady);
-      writeData('agent-models.json', '{"version":1,"agents":[]}');
-      await expect(
-        createBackgroundCapabilityResolver(grant)({ model: 'agent_model_a' }),
-      ).resolves.toEqual({ allow: false, reason: 'missing-dependency' });
-    } finally {
-      routeModule.setDaemonAgentDefinitionsRouteForTests(undefined);
-    }
-  });
-
-  it('reaches the watcher as a transient refusal, not a final unknown provenance', async () => {
-    const decision = await authorizeBackgroundExecution(
-      undefined,
-      [
-        {
-          owner: undefined,
-          requiresHostAuthorization: true,
-          capabilities: { model: 'agent_model_a' },
-        },
-      ],
-      { scope: 'global' },
-    );
-    expect(decision).toEqual(notReady);
-  });
-});
-
-describe('a watcher authorization inventory that will not clear by itself (CAN-6900)', () => {
-  it('a newer-build refusal is not retried', async () => {
-    expect(backgroundExecutionDeniedMessage('plugin-catalog-newer')).toBe(
-      "The plugin catalog was written by a newer version of the app, so this didn't run. Update the app to run it.",
-    );
-    const decide = jest.fn(
-      (): Promise<ResourceContextDecision> =>
-        Promise.resolve({ allow: false, reason: 'plugin-catalog-newer' }),
-    );
-    const sleep = jest.fn((): Promise<void> => Promise.resolve());
-    await expect(retryTransientAuthorization(decide, sleep)).resolves.toEqual({
-      allow: false,
-      reason: 'plugin-catalog-newer',
-    });
-    expect(decide).toHaveBeenCalledTimes(1);
-    expect(sleep).not.toHaveBeenCalled();
-  });
-});
-
-describe('bounded retries for a watcher authorization (CAN-6900)', () => {
-  it('asks again with backoff and takes the answer once the inventory is ready', async () => {
-    const answers: ResourceContextDecision[] = [
-      notReady,
-      notReady,
-      { allow: true },
-    ];
-    const sleeps: number[] = [];
-    await expect(
-      retryTransientAuthorization(
-        () => Promise.resolve(answers.shift() ?? notReady),
-        (ms) => {
-          sleeps.push(ms);
-          return Promise.resolve();
-        },
-      ),
-    ).resolves.toEqual({ allow: true });
-    expect(sleeps).toEqual(WATCHER_AUTHORIZATION_RETRY_DELAYS_MS.slice(0, 2));
-  });
-
-  it('reports the refusal once the budget is spent', async () => {
-    const decide = jest.fn(() => Promise.resolve(notReady));
-    await expect(
-      retryTransientAuthorization(decide, () => Promise.resolve()),
-    ).resolves.toEqual(notReady);
-    expect(decide).toHaveBeenCalledTimes(
-      WATCHER_AUTHORIZATION_RETRY_DELAYS_MS.length + 1,
-    );
-  });
-
-  it('a catalog still damaged after the budget is damaged, and refuses for good', async () => {
-    await expect(
-      retryTransientAuthorization(
-        () =>
-          Promise.resolve({
-            allow: false,
-            reason: 'plugin-catalog-damaged',
-            transient: true,
-          }),
-        () => Promise.resolve(),
-      ),
-    ).resolves.toEqual({ allow: false, reason: 'plugin-catalog-damaged' });
-    expect(backgroundExecutionDeniedMessage('plugin-catalog-damaged')).toBe(
-      "The plugin catalog is damaged, so this didn't run.",
-    );
-  });
-});
-
-describe("an organization's shared connection (CAN-6246)", () => {
-  const inContext =
-    (
-      context:
-        | { kind: 'personal' }
-        | { kind: 'organization'; organizationId: string },
-    ) =>
-    (resource: { owner: unknown }): Promise<ResourceContextDecision> =>
-      Promise.resolve(
-        decideResourceContext({
-          resource,
-          invocation: { mode: 'background', context },
-        }),
-      );
-  const sharedConnection = {
-    selections: {
-      collectionIds: [],
-      skillRefs: [],
-      pluginRefs: [],
-      mcpServerRefs: [
-        {
-          serverId: 'context7',
-          configId: 'org-config',
-          owner: { type: 'organization' as const, organizationId: 'org-a' },
-        },
-      ],
-    },
-  };
-
-  it('is authorized in its organization without a device or account row', async () => {
-    await expect(
-      createBackgroundCapabilityResolver(
-        inContext({ kind: 'organization', organizationId: 'org-a' }),
-      )(sharedConnection),
-    ).resolves.toEqual({ allow: true });
-  });
-
-  it('is refused in another organization or Personal', async () => {
-    for (const context of [
-      { kind: 'organization' as const, organizationId: 'org-b' },
-      { kind: 'personal' as const },
-    ])
-      await expect(
-        createBackgroundCapabilityResolver(inContext(context))(
-          sharedConnection,
-        ),
-      ).resolves.toEqual({ allow: false, reason: 'context-mismatch' });
-  });
-});
-
-describe('hook contexts bound by a daemon save (CAN-4413)', () => {
-  let readWorkspaceConfigDetailed: jest.SpyInstance;
-  beforeEach(() => {
-    readWorkspaceConfigDetailed = jest.spyOn(
-      jest.requireActual<typeof WorkspacePersistence>(
-        '../../lib/workspace-persistence',
-      ),
-      'readWorkspaceConfigDetailed',
-    );
-  });
-  afterEach(() => {
-    readWorkspaceConfigDetailed.mockRestore();
-  });
-
-  /**
-   * CAN-4413: a hook save the daemon serves binds new chat and pipeline actions
-   * to a context Electron main captured and sent. That context grants nothing:
-   * a pipeline hook is authorized again at launch against the workspace's
-   * persisted owner (hook-pipeline.ts startReservedInvocation), so one bound
-   * to another organization never starts. The daemon binds with core-runtime's
-   * binder, which must bind exactly as main's does.
-   */
-  const ORG_A = '11111111-1111-4111-8111-111111111111';
-  const ORG_B = '22222222-2222-4222-8222-222222222222';
-
-  /** A bundled pipeline: the system owns it, so only the context decides. */
-  const BUNDLED = [{ owner: { type: 'system' as const } }];
-
-  function ownedBy(organizationId: string): unknown {
-    return {
-      authority: 'ok',
-      ownerMalformed: false,
-      memoryMalformed: false,
-      config: {
-        type: 'multi-repo',
-        repos: [],
-        owner: { type: 'organization', organizationId },
-      },
-    };
-  }
-
-  describe('a bound hook context is authorized again at launch (CAN-4413)', () => {
-    beforeEach(() => {
-      readWorkspaceConfigDetailed.mockReset();
-      readWorkspaceConfigDetailed.mockResolvedValue(ownedBy(ORG_A));
-    });
-
-    it('A1 refuses a pipeline hook bound to another organization', async () => {
-      await expect(
-        authorizeBackgroundExecution(`org:${ORG_B}`, BUNDLED, {
-          projectId: 'golden-ws',
-          worktreeId: 'golden-wt',
-        }),
-      ).resolves.toEqual({ allow: false, reason: 'context-mismatch' });
-    });
-
-    it("A2 refuses one bound to Personal in an organization's project", async () => {
-      await expect(
-        authorizeBackgroundExecution('personal', BUNDLED, {
-          projectId: 'golden-ws',
-          worktreeId: 'golden-wt',
-        }),
-      ).resolves.toEqual({ allow: false, reason: 'context-mismatch' });
-    });
-
-    it('A3 refuses a context that does not parse', async () => {
-      await expect(
-        authorizeBackgroundExecution('organization:not-a-uuid', BUNDLED, {
-          projectId: 'golden-ws',
-          worktreeId: 'golden-wt',
-        }),
-      ).resolves.toEqual({ allow: false, reason: 'unsupported-target' });
-    });
-
-    it("A4 passes the owner check when bound to the project's own organization", async () => {
-      // The resource policy decides the rest; the owner check is what a bound
-      // context can change, and here it neither mismatches nor fails to parse.
-      const decision = await authorizeBackgroundExecution(
-        `org:${ORG_A}`,
-        BUNDLED,
-        {
-          projectId: 'golden-ws',
-          worktreeId: 'golden-wt',
-        },
-      );
-      expect(decision).not.toEqual({
-        allow: false,
-        reason: 'context-mismatch',
-      });
-      expect(decision).not.toEqual({
-        allow: false,
-        reason: 'unsupported-target',
-      });
-    });
-  });
-
-  describe('one hook binding, two hosts (CAN-9242)', () => {
-    /*
-     * CAN-9242: Electron main and the daemon run the same core-runtime
-     * settings command and differ only in how each captures the execution
-     * context. The same saves go through both captures and must store the same
-     * hooks; neither host keeps its own binder or hook-map converter.
-     */
-    const CONTEXT = `org:${ORG_A}`;
-
-    const normalizeHookInputMap = (
-      hooks: HookInputMap | HookOverrides | undefined,
-    ): HookOverrides | undefined => {
-      if (hooks === undefined) return undefined;
-      const out: HookOverrides = {};
-      for (const [trigger, actions] of Object.entries(hooks)) {
-        if (actions === undefined) continue;
-        out[trigger] =
-          actions === null ? null : actions.map((action) => ({ ...action }));
-      }
-      return Object.keys(out).length > 0 ? out : undefined;
-    };
-
-    async function save(
-      capture: WorkspaceSettingsCommandHost['captureHookExecutionContext'],
-      view: W5WorkspaceManifestView,
-      request: Pick<
-        WorkspaceHooksUpdateRequest,
-        'change' | 'hostExecutionContext'
-      >,
-    ): Promise<W5WorkspaceManifestChange[]> {
-      const edits: W5WorkspaceManifestChange[] = [];
-      const manifest: W5WorkspaceManifestEditor = {
-        readAuthority: () => Promise.resolve('ok'),
-        async edit<T>(
-          _workspaceId: string,
-          apply: (
-            view: W5WorkspaceManifestView,
-            read: W5ManifestEditRead,
-          ) => W5ManifestEdit<T> | Promise<W5ManifestEdit<T>>,
-        ) {
-          const decided = await apply(view, {
-            authority: 'ok',
-            memoryMalformed: false,
-          });
-          if (decided.change) edits.push(decided.change);
-          return { status: 'edited' as const, result: decided.result };
-        },
-      };
-      await createWorkspaceSettingsCommands({
-        decision: {
-          runKeyed: () => Promise.reject(new Error('unkeyed save')),
-          admitStorage: (_targets, operation) => operation(),
-          caller: (source) => `test:${source}`,
-          isHostRefusal: () => false,
-        },
-        checkExpectedRevision: () => Promise.resolve(),
-        withCommit: (_options, work) => work(),
-        paths: {
-          workspaceIndex: () => '/data/workspaces.json',
-          workspaceManifest: (id) => `/data/${id}/workspace.json`,
-          worktreeList: (id) => `/data/${id}/worktrees.json`,
-        },
-        validateId: () => undefined,
-        manifest,
-        isWritableScope: () => true,
-        readOnlyScopeMessage: 'read-only',
-        normalizeHookInputMap,
-        captureHookExecutionContext: capture,
-      }).updateHooks({ workspaceId: 'ws', source: 'desktop', ...request });
-      return edits;
-    }
-
-    let workspaceContextService: jest.SpyInstance;
-    beforeEach(() => {
-      workspaceContextService = jest
-        .spyOn(
-          jest.requireActual<typeof WorkspaceContextServiceModule>(
-            '../../lib/workspace-context-service',
-          ),
-          'getWorkspaceContextService',
-        )
-        .mockReturnValue({
-          initialize: () => Promise.resolve(),
-          whenIdle: () => Promise.resolve(),
-          getState: () => ({
-            context: { kind: 'organization', organizationId: ORG_A },
-          }),
-        } as unknown as WorkspaceContextServiceModule.WorkspaceContextService);
-    });
-    afterEach(() => {
-      workspaceContextService.mockRestore();
-    });
-
-    const enabled: HookOverrides = {
-      worktree_created: [
-        {
-          type: 'pipeline',
-          source: 'local',
-          id: 'kept',
-          executionContext: 'personal',
-        },
-        { type: 'chat', prompt: ' same prompt ', executionContext: 'personal' },
-      ],
-    };
-    const next = (): HookInputMap => ({
-      worktree_created: [
-        { type: 'pipeline', source: 'local', id: 'kept' },
-        { type: 'pipeline', source: 'project', id: 'kept' },
-        {
-          type: 'chat',
-          prompt: 'same prompt',
-          executionContext: `org:${ORG_B}`,
-        },
-        { type: 'chat', prompt: 'new prompt' },
-        { type: 'command', command: 'echo' },
-      ],
-      pull_request_opened: null,
-    });
-    const bound: HookOverrides = {
-      worktree_created: [
-        {
-          type: 'pipeline',
-          source: 'local',
-          id: 'kept',
-          executionContext: 'personal',
-        },
-        {
-          type: 'pipeline',
-          source: 'project',
-          id: 'kept',
-          executionContext: CONTEXT,
-        },
-        { type: 'chat', prompt: 'same prompt', executionContext: 'personal' },
-        { type: 'chat', prompt: 'new prompt', executionContext: CONTEXT },
-        { type: 'command', command: 'echo' },
-      ],
-      pull_request_opened: null,
-    };
-
-    it("B1 stores the same bindings through main's capture and the daemon's", async () => {
-      const replaceView: W5WorkspaceManifestView = {
-        type: 'single-repo',
-        repos: [],
-        hooks: enabled,
-      };
-      const repo = { id: 'a', name: 'a', repoPath: '/a', hooks: enabled };
-      const reposView: W5WorkspaceManifestView = {
-        type: 'multi-repo',
-        repos: [repo],
-      };
-      const changes = [
-        {
-          view: replaceView,
-          change: { kind: 'replace' as const, hooks: next() },
-          stored: [{ hooks: bound }],
-        },
-        {
-          view: reposView,
-          change: {
-            kind: 'repositories' as const,
-            repos: [{ repoId: 'a', hooks: next() }],
-          },
-          stored: [{ repos: [{ ...repo, hooks: bound }] }],
-        },
-      ];
-      for (const { view, change, stored } of changes) {
-        const main = await save(captureDesktopHookExecutionContext, view, {
-          change,
-        });
-        const daemon = await save(captureDaemonHookExecutionContext, view, {
-          change,
-          hostExecutionContext: CONTEXT,
-        });
-        expect(main).toEqual(stored);
-        expect(daemon).toEqual(main);
-      }
-    });
-
-    it('B2 keeps an enabled action bound and binds only new ones', () => {
-      expect(
-        bindHookExecutionContexts(
-          normalizeHookInputMap(next()),
-          enabled,
-          CONTEXT,
-        ),
-      ).toEqual(bound);
-    });
-
-    it('B3 refuses the same unstorable hook actions on both hosts', () => {
-      // The daemon's guard, composed as apps/core-daemon/src/canopy-json-source.ts composes it.
-      const daemonGuard = createWorkspaceConfigNormalizer({
-        normalizeHookInputMap: desktopNormalizeHookInputMap,
-        normalizePluginSelections,
-        isChatTabPluginSelections,
-      }).isStoredHookAction;
-      const unstorable = [
-        { type: 'chat', prompt: '   ' },
-        { type: 'chat', prompt: 'p', model: 7 },
-      ];
-      const refusal = (save: () => unknown): unknown => {
-        try {
-          save();
-        } catch (error) {
-          return error;
-        }
-        return undefined;
-      };
-      for (const guard of [isStoredHookAction, daemonGuard]) {
-        for (const action of unstorable)
-          expect(
-            refusal(() =>
-              hooksChange(
-                {
-                  kind: 'replace',
-                  hooks: { worktree_created: [action as never] },
-                },
-                guard,
-              ),
-            ),
-          ).toMatchObject({
-            reason: 'invalid-request',
-            message: 'A hook action is not valid.',
-          });
-        expect(
-          hooksChange({ kind: 'replace', hooks: next() as never }, guard),
-        ).toEqual({ kind: 'replace', hooks: next() });
-      }
-    });
-
-    it('R1 main keeps no hook binder or hook-map converter of its own', () => {
-      const mainRoot = path.join(__dirname, '..', '..');
-      const sources: string[] = [];
-      const walk = (dir: string): void => {
-        for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
-          const file = path.join(dir, entry.name);
-          if (entry.isDirectory()) {
-            if (entry.name !== '__tests__') walk(file);
-          } else if (/\.tsx?$/.test(entry.name)) sources.push(file);
-        }
-      };
-      walk(mainRoot);
-      const copies = sources.filter((file) =>
-        /function\s+(bindHook\w*|bindEnabledHookContexts|hookMap|hooksChange)\b/.test(
-          fs.readFileSync(file, 'utf8'),
-        ),
-      );
-      expect(copies.map((file) => path.relative(mainRoot, file))).toEqual([]);
-      expect(
-        fs.readFileSync(
-          path.join(mainRoot, 'lib', 'workspace-guarded-host.ts'),
-          'utf8',
-        ),
-      ).toContain(
-        "from '@canopy/core-runtime/node/w5/workspace-metadata/hook-change'",
-      );
-    });
-  });
-});
+import {
+  retryTransientAuthorization,
+  WATCHER_AUTHORIZATION_RETRY_DELAYS_MS,
+} from '../background-authorization-retry';
+import { createBackgroundCapabilityResolver } from '../background-capability-context';
+import { authorizeBackgroundExecution } from '../background-execution-context';
 
 const ORG_A = '6f1c2a3e-1111-4a2b-8c3d-000000000001';
 const ORG_B = '6f1c2a3e-2222-4a2b-8c3d-000000000002';
 const ORG_P = '6f1c2a3e-3333-4a2b-8c3d-000000000003';
 const ORG: WorkspaceContext = { kind: 'organization', organizationId: ORG_A };
-/** Execution-engine's policy core, as the daemon's ports pass it in. */
-const policy = {
-  classifyResourceOwner,
-  decideResourceContext,
-  normalizeResourceContextSubjectName,
-};
+const OTHER: WorkspaceContext = { kind: 'organization', organizationId: ORG_B };
 const ID = '0f8fad5b-d9cb-469f-a165-70867728950e';
+const NOW = '2026-12-20T00:00:00.000Z';
+const REVISION = '00112233-4455-4677-8899-aabbccddeeff';
+const refuse = (reason: string): object => ({ allow: false, reason });
+
+const put = async (file: string, content: unknown): Promise<void> => {
+  await mkdir(dirname(file), { recursive: true });
+  await writeFile(
+    file,
+    typeof content === 'string' ? content : JSON.stringify(content),
+  );
+};
+const agent = (id: string, remoteId?: string): CoreAgentDefinition => ({
+  id: `agent_model_${id}`,
+  name: id,
+  baseModel: 'default',
+  instructions: '',
+  pluginSelections: { collectionIds: [], skillRefs: [], pluginRefs: [] },
+  createdAt: NOW,
+  updatedAt: NOW,
+  ...(remoteId ? { importedFromRemoteId: remoteId } : {}),
+});
 const receipt = (
   ownerContext: WorkspaceContext,
   extra: Partial<InstallReceipt> = {},
@@ -819,67 +149,1289 @@ const receipt = (
   remoteId: 'remote-1',
   shareScope: ownerContext.kind === 'personal' ? 'private' : 'organization',
   ownerContext,
-  hash: 'h1',
-  authorizedAt: '2026-12-13T10:00:00.000Z',
+  hash: 'a'.repeat(64),
+  authorizedAt: NOW,
   localResourceIds: [ID],
   ...extra,
 });
-const entry = (
-  capabilities: string[],
-): NonNullable<ResourceContextAccount['entry']> => ({
-  capabilities,
-  personalOrganizationId: ORG_P,
-  organizations: [{ id: ORG_A }],
-  accountId: 'acct-1',
+
+const roots: string[] = [];
+const newRoot = async (): Promise<string> => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'capability-')));
+  roots.push(root);
+  return root;
+};
+afterEach(async () => {
+  for (const root of roots.splice(0))
+    await rm(root, { recursive: true, force: true });
 });
 
-describe('CAN-9911 R1: main and daemon resource context policy parity', () => {
-  const accounts: Record<string, ResourceContextAccount> = {
-    legacy: { status: 'ok', entry: entry([]) },
-    strict: { status: 'ok', entry: entry(['resource-context-v1']) },
-    signedOut: { status: 'ok', entry: null },
-    outage: { status: 'unavailable', entry: null },
+beforeAll(async () => {
+  await import('../../plugins/plugin-service');
+}, 60_000);
+beforeEach(async () => {
+  for (const name of [
+    'plugins-cache.json',
+    'plugin-cache-index.json',
+    'agent-models.json',
+  ])
+    await rm(join(getDataDir(), name), { force: true });
+  loadSkillsMock.mockReset().mockReturnValue({ success: true, data: [] });
+});
+
+registerPluginIpcWriteOutageSuite();
+registerPluginCatalogReuseSuite();
+registerDaemonGitRouteRefusalSuite();
+
+describe('what a background run may use', () => {
+  const notReady: ResourceContextDecision = {
+    allow: false,
+    reason: 'unknown-provenance',
+    transient: true,
   };
-  const owners: Record<string, unknown> = {
-    local: { type: 'user', id: 'local', name: null },
-    member: { type: 'organization', id: ORG_A, name: null },
-    personalOrg: { type: 'organization', id: ORG_P, name: null },
-    departed: { type: 'organization', id: ORG_B, name: null },
-    system: { type: 'system' },
-    missing: undefined,
-  };
-  const provenances: Record<string, InstallReceipt | undefined> = {
-    none: undefined,
-    personal: receipt(PERSONAL_WORKSPACE_CONTEXT),
-    member: receipt(ORG),
-    departed: receipt({ kind: 'organization', organizationId: ORG_B }),
-    unreadable: { family: 'collections' } as unknown as InstallReceipt,
-  };
-  const invocations: Record<
-    string,
-    Omit<ResourceContextInput['invocation'], 'context'>
-  > = {
-    foreground: { mode: 'foreground' },
-    background: { mode: 'background' },
-    backgroundOrg: {
-      mode: 'background',
-      executionContext: serializeWorkspaceContext(ORG),
+  const resolver: ReturnType<typeof createBackgroundCapabilityResolver> = (
+    capabilities,
+  ) =>
+    createBackgroundCapabilityResolver(() => Promise.resolve({ allow: true }))(
+      capabilities,
+    );
+  const none = { collectionIds: [], skillRefs: [], pluginRefs: [] };
+
+  it.each([
+    [2, [null, { id: 'market', plugins: 'wrong' }]],
+    [3, []],
+  ])(
+    'treats a plugin it cannot find in a version %s catalog as missing, never as allowed',
+    async (version, marketplaces) => {
+      await put(join(getDataDir(), 'plugins-cache.json'), {
+        version,
+        lastRefreshed: NOW,
+        marketplaces,
+      });
+      const subjectName: unknown = expect.any(String);
+      expect(
+        await resolver({
+          selections: {
+            ...none,
+            pluginRefs: [{ marketplaceId: 'market', pluginName: 'plugin' }],
+          },
+        }),
+      ).toEqual({
+        allow: false,
+        reason: 'missing-dependency',
+        subject: { kind: 'plugin', name: subjectName },
+      });
     },
-    backgroundBad: { mode: 'background', executionContext: 'nonsense' },
-    backgroundBound: { mode: 'background', boundBindingId: 'b1' },
-  };
-  const selections: Record<string, WorkspaceContext> = {
-    personal: PERSONAL_WORKSPACE_CONTEXT,
-    org: ORG,
+  );
+
+  it('asks again while skills or Agents cannot be read, and takes only the background service’s word on an Agent', async () => {
+    loadSkillsMock.mockReturnValue({ success: false, error: 'busy' });
+    expect(
+      await resolver({
+        selections: {
+          ...none,
+          skillRefs: [{ sourceId: 'local', skillName: 'notes' }],
+        },
+      }),
+    ).toEqual(notReady);
+
+    const routeModule =
+      await import('../../canopy-runtime/daemon-agent-definitions-route');
+    const dataRoot = await newRoot();
+    const store = createAgentDefinitionsStore({ dataRoot });
+    const service = (get: (typeof store)['get']): void =>
+      routeModule.setDaemonAgentDefinitionsRouteForTests(
+        standIn<
+          NonNullable<
+            Parameters<
+              typeof routeModule.setDaemonAgentDefinitionsRouteForTests
+            >[0]
+          >
+        >({
+          get: async (params: {
+            id: string;
+            resourceContextEnabled?: boolean;
+          }) => ({
+            agent: await get(params.id, params),
+          }),
+          subscribeEvents: () => (): void => undefined,
+          close: (): void => undefined,
+        }),
+      );
+    const capabilities = { model: 'agent_model_a' };
+    const stored = (agents: string): Promise<void> =>
+      put(join(dataRoot, 'agent-models.json'), agents);
+    try {
+      service(() => Promise.reject(new Error('unavailable')));
+      expect(await resolver(capabilities)).toEqual(notReady);
+      expect(
+        await authorizeBackgroundExecution(
+          undefined,
+          [{ owner: undefined, requiresHostAuthorization: true, capabilities }],
+          { scope: 'global' },
+        ),
+      ).toEqual(notReady);
+      service((id, params) => store.get(id, params));
+      await stored('{"version":1,"agents":[');
+      expect(await resolver(capabilities)).toEqual(notReady);
+      await stored('{"version":1,"agents":[]}');
+      await put(join(getDataDir(), 'agent-models.json'), {
+        version: 1,
+        agents: [agent('a')],
+      });
+      expect(await resolver(capabilities)).toEqual(
+        refuse('missing-dependency'),
+      );
+      await stored(JSON.stringify({ version: 1, agents: [agent('a')] }));
+      await put(join(getDataDir(), 'agent-models.json'), '{');
+      expect(await resolver(capabilities)).toEqual({ allow: true });
+    } finally {
+      routeModule.setDaemonAgentDefinitionsRouteForTests(undefined);
+    }
+  });
+
+  it.each<[string, ResourceContextDecision[], object, number]>([
+    ['is ready on a later try', [notReady, notReady], { allow: true }, 2],
+    ['never clears', Array(9).fill(notReady), notReady, 3],
+    [
+      'stays damaged',
+      Array(9).fill({
+        allow: false,
+        reason: 'plugin-catalog-damaged',
+        transient: true,
+      }),
+      refuse('plugin-catalog-damaged'),
+      3,
+    ],
+    [
+      'needs an app update',
+      [{ allow: false, reason: 'plugin-catalog-newer' }],
+      refuse('plugin-catalog-newer'),
+      0,
+    ],
+  ])(
+    'waits a bounded time for an inventory that %s',
+    async (_case, answers, settled, waits) => {
+      const sleeps: number[] = [];
+      expect(
+        await retryTransientAuthorization(
+          () => Promise.resolve(answers.shift() ?? { allow: true }),
+          (ms) => {
+            sleeps.push(ms);
+            return Promise.resolve();
+          },
+        ),
+      ).toEqual(settled);
+      expect(sleeps).toEqual(
+        WATCHER_AUTHORIZATION_RETRY_DELAYS_MS.slice(0, waits),
+      );
+    },
+  );
+
+  it('says why a plugin catalog stopped the run', () => {
+    expect(backgroundExecutionDeniedMessage('plugin-catalog-newer')).toContain(
+      'Update the app',
+    );
+    expect(
+      backgroundExecutionDeniedMessage('plugin-catalog-damaged'),
+    ).toContain('is damaged');
+  });
+
+  it.each([
+    [ORG, { allow: true }],
+    [OTHER, refuse('context-mismatch')],
+    [PERSONAL, refuse('context-mismatch')],
+  ])(
+    'uses an organization’s shared connection only in that organization: %j',
+    async (context, decision) => {
+      const inContext = createBackgroundCapabilityResolver((resource) =>
+        Promise.resolve(
+          decideResourceContext({
+            resource,
+            invocation: { mode: 'background', context },
+          }),
+        ),
+      );
+      expect(
+        await inContext({
+          selections: {
+            ...none,
+            mcpServerRefs: [
+              {
+                serverId: 'context7',
+                configId: 'org-config',
+                owner: { type: 'organization', organizationId: ORG_A },
+              },
+            ],
+          },
+        }),
+      ).toEqual(decision);
+    },
+  );
+});
+
+it('follows the saved plugin catalog and choices when it holds back a turned-off plugin, and holds back all while the catalog is damaged', async () => {
+  const dataRoot = await newRoot();
+  const plugin = (
+    marketplaceId: string,
+  ): Parameters<typeof installedItemKey>[0] => ({
+    kind: 'plugin',
+    marketplaceId,
+    pluginName: 'linter',
+  });
+  const catalog = (content: unknown): Promise<void> =>
+    put(join(dataRoot, 'plugins-cache.json'), content);
+  const saved = (id: string): object => ({
+    version: 2,
+    lastRefreshed: NOW,
+    marketplaces: [
+      { id, name: 'team-tools', plugins: [{ name: 'linter' }] },
+      { id: 'other', name: 'Other', plugins: [{ name: 'linter' }] },
+    ],
+  });
+  const turnOff = (name: string): Promise<void> =>
+    put(join(dataRoot, 'preferences.json'), {
+      version: 1,
+      preferences: { disabledInstalledItems: [installedItemKey(plugin(name))] },
+    });
+  const runtime = createDataRootInvocableInventoryRuntime({
+    dataRoot,
+    environment: { HOME: dataRoot },
+    os: 'linux',
+  });
+  const off = async (): Promise<string[]> => {
+    const policy = await runtime.readDisabledPolicy();
+    return ['first', 'second', 'other'].filter((id) =>
+      policy.isDisabled(plugin(id)),
+    );
   };
 
-  const mockRecord = jest.fn();
-  let mockAccount: ResourceContextAccount;
+  await turnOff('team-tools');
+  await catalog(saved('first'));
+  expect(await off()).toEqual(['first']);
+  await catalog(saved('second'));
+  expect(await off()).toEqual(['second']);
+  await turnOff('Other');
+  expect(await off()).toEqual(['other']);
+  await catalog('{"version":2,');
+  expect(await off()).toEqual(['first', 'second', 'other']);
+  await rm(join(dataRoot, 'plugins-cache.json'));
+  expect(await off()).toEqual([]);
+  await catalog(saved('first'));
+  expect(await off()).toEqual(['other']);
+});
+
+describe('the organization a hook runs in', () => {
+  it('is checked again when the hook starts', async () => {
+    const read = jest
+      .spyOn(
+        jest.requireActual<typeof WorkspacePersistence>(
+          '../../lib/workspace-persistence',
+        ),
+        'readWorkspaceConfigDetailed',
+      )
+      .mockResolvedValue(
+        standIn({
+          authority: 'ok',
+          ownerMalformed: false,
+          memoryMalformed: false,
+          config: {
+            type: 'multi-repo',
+            repos: [],
+            owner: { type: 'organization', organizationId: ORG_A },
+          },
+        }),
+      );
+    const launch = (bound: string): Promise<ResourceContextDecision> =>
+      authorizeBackgroundExecution(bound, [{ owner: { type: 'system' } }], {
+        projectId: 'ws',
+        worktreeId: 'wt',
+      });
+    try {
+      for (const other of [`org:${ORG_B}`, 'personal'])
+        expect(await launch(other)).toEqual(refuse('context-mismatch'));
+      expect(await launch('organization:not-a-uuid')).toEqual(
+        refuse('unsupported-target'),
+      );
+      const own = await launch(`org:${ORG_A}`);
+      expect(own).not.toEqual(refuse('context-mismatch'));
+      expect(own).not.toEqual(refuse('unsupported-target'));
+    } finally {
+      read.mockRestore();
+    }
+  });
+
+  const CONTEXT = `org:${ORG_A}`;
+  const pipeline = { type: 'pipeline', source: 'local', id: 'kept' } as const;
+  const personal = { executionContext: 'personal' };
+  const next = (): HookInputMap => ({
+    worktree_created: [
+      pipeline,
+      { ...pipeline, source: 'project' },
+      {
+        type: 'chat',
+        prompt: 'same prompt',
+        executionContext: `org:${ORG_B}`,
+      },
+      { type: 'chat', prompt: 'new prompt' },
+      { type: 'command', command: 'echo' },
+    ],
+    pull_request_opened: null,
+  });
+
+  const copyHooks = (
+    hooks: HookInputMap | HookOverrides | undefined,
+  ): HookOverrides | undefined => {
+    if (hooks === undefined) return undefined;
+    const out: HookOverrides = {};
+    for (const [trigger, actions] of Object.entries(hooks)) {
+      if (actions === undefined) continue;
+      out[trigger] =
+        actions === null ? null : actions.map((action) => ({ ...action }));
+    }
+    return Object.keys(out).length > 0 ? out : undefined;
+  };
+
+  async function save(
+    capture: WorkspaceSettingsCommandHost['captureHookExecutionContext'],
+    view: W5WorkspaceManifestView,
+    request: Pick<
+      WorkspaceHooksUpdateRequest,
+      'change' | 'hostExecutionContext'
+    >,
+  ): Promise<W5WorkspaceManifestChange[]> {
+    const edits: W5WorkspaceManifestChange[] = [];
+    const manifest: W5WorkspaceManifestEditor = {
+      readAuthority: () => Promise.resolve('ok'),
+      async edit<T>(
+        _workspaceId: string,
+        apply: (
+          view: W5WorkspaceManifestView,
+          read: W5ManifestEditRead,
+        ) => W5ManifestEdit<T> | Promise<W5ManifestEdit<T>>,
+      ): Promise<W5ManifestEditOutcome<T>> {
+        const decided = await apply(view, {
+          authority: 'ok',
+          memoryMalformed: false,
+        });
+        if (decided.change) edits.push(decided.change);
+        return { status: 'edited' as const, result: decided.result };
+      },
+    };
+    await createWorkspaceSettingsCommands({
+      decision: {
+        runKeyed: () => Promise.reject(new Error('unkeyed save')),
+        admitStorage: (_targets, operation) => operation(),
+        caller: (source) => `test:${source}`,
+        isHostRefusal: () => false,
+      },
+      checkExpectedRevision: () => Promise.resolve(),
+      withCommit: (_options, work) => work(),
+      paths: {
+        workspaceIndex: () => '/data/workspaces.json',
+        workspaceManifest: (id) => `/data/${id}/workspace.json`,
+        worktreeList: (id) => `/data/${id}/worktrees.json`,
+      },
+      validateId: () => undefined,
+      manifest,
+      isWritableScope: () => true,
+      readOnlyScopeMessage: 'read-only',
+      normalizeHookInputMap: copyHooks,
+      captureHookExecutionContext: capture,
+    }).updateHooks({ workspaceId: 'ws', source: 'desktop', ...request });
+    return edits;
+  }
+
+  it('is kept for a hook already on and set for a new one, the same from the app and the background service', async () => {
+    const context = jest
+      .spyOn(
+        jest.requireActual<typeof WorkspaceContextServiceModule>(
+          '../../lib/workspace-context-service',
+        ),
+        'getWorkspaceContextService',
+      )
+      .mockReturnValue(
+        standIn<WorkspaceContextServiceModule.WorkspaceContextService>({
+          initialize: () => Promise.resolve(),
+          whenIdle: () => Promise.resolve(),
+          getState: () => ({ context: ORG }),
+        }),
+      );
+    const { worktree_created = null } = next();
+    try {
+      for (const captured of [
+        await captureDesktopHookExecutionContext(),
+        await captureDaemonHookExecutionContext({
+          workspaceId: 'ws',
+          source: 'desktop',
+          change: { kind: 'replace', hooks: next() },
+          hostExecutionContext: CONTEXT,
+        }),
+      ])
+        expect(
+          bindHookExecutionContexts(
+            { worktree_created, pull_request_opened: null },
+            {
+              worktree_created: [
+                { ...pipeline, ...personal },
+                { type: 'chat', prompt: ' same prompt ', ...personal },
+              ],
+            },
+            captured,
+          ),
+        ).toEqual({
+          worktree_created: [
+            { ...pipeline, ...personal },
+            { ...pipeline, source: 'project', executionContext: CONTEXT },
+            { type: 'chat', prompt: 'same prompt', ...personal },
+            { type: 'chat', prompt: 'new prompt', executionContext: CONTEXT },
+            { type: 'command', command: 'echo' },
+          ],
+          pull_request_opened: null,
+        });
+      const enabled: HookOverrides = {
+        worktree_created: [
+          { ...pipeline, ...personal },
+          { type: 'chat', prompt: ' same prompt ', ...personal },
+        ],
+      };
+      const bound = bindHookExecutionContexts(
+        copyHooks(next()),
+        enabled,
+        CONTEXT,
+      );
+      const repo = { id: 'a', name: 'a', repoPath: '/a', hooks: enabled };
+      for (const [capture, options] of [
+        [captureDesktopHookExecutionContext, {}],
+        [captureDaemonHookExecutionContext, { hostExecutionContext: CONTEXT }],
+      ] as const) {
+        expect(
+          await save(
+            capture,
+            { type: 'single-repo', repos: [], hooks: enabled },
+            {
+              change: { kind: 'replace', hooks: next() },
+              ...options,
+            },
+          ),
+        ).toEqual([{ hooks: bound }]);
+        expect(
+          await save(
+            capture,
+            { type: 'multi-repo', repos: [repo] },
+            {
+              change: {
+                kind: 'repositories',
+                repos: [{ repoId: 'a', hooks: next() }],
+              },
+              ...options,
+            },
+          ),
+        ).toEqual([{ repos: [{ ...repo, hooks: bound }] }]);
+      }
+    } finally {
+      context.mockRestore();
+    }
+  });
+
+  it('is never saved with a hook action neither host could read back', () => {
+    const daemon = createWorkspaceConfigNormalizer({
+      normalizeHookInputMap,
+      normalizePluginSelections,
+      isChatTabPluginSelections,
+    }).isStoredHookAction;
+    for (const guard of [isStoredHookAction, daemon]) {
+      for (const action of [
+        { type: 'chat', prompt: '   ' },
+        { type: 'chat', prompt: 'p', model: 7 },
+      ])
+        expect(() =>
+          hooksChange(
+            { kind: 'replace', hooks: { worktree_created: [standIn(action)] } },
+            guard,
+          ),
+        ).toThrow('A hook action is not valid.');
+      expect(
+        hooksChange({ kind: 'replace', hooks: standIn(next()) }, guard),
+      ).toEqual({ kind: 'replace', hooks: next() });
+    }
+  });
+});
+
+type Custody = 'current' | 'stale' | 'absent' | 'previous' | 'unavailable';
+interface Setup {
+  custody?: Custody;
+  context?: WorkspaceContext;
+  receipts?: Record<string, unknown[]> | string;
+  sync?: object | null;
+  during?: (world: World) => Promise<unknown>;
+  refresh?: {
+    outcome: string;
+    then?: Custody;
+    during?: (world: World) => Promise<unknown>;
+  };
+}
+interface World {
+  root: string;
+  store: DaemonWorkspaceContextStore;
+  sync: () => Promise<unknown>;
+  hooks: { onList?: () => Promise<unknown> };
+  account: DaemonCloudAccountServices;
+  module: ReturnType<typeof createCoreWorkspaceContextModule>;
+  refreshes: AbortSignal[];
+}
+
+describe('the background service, for a signed-in person', () => {
+  const file = (world: World): string =>
+    join(world.root, 'collections', `collection-${ID}.json`);
+  const saveCollection = (world: World, extra: object = {}): Promise<void> =>
+    put(file(world), {
+      version: 2,
+      collection: {
+        revision: 'rev-1',
+        id: ID,
+        name: 'Team kit',
+        description: '',
+        skills: [],
+        plugins: [],
+        mcpServers: [],
+        updatedAt: NOW,
+        ...extra,
+      },
+    });
+  const saveReceipts = (
+    world: World,
+    receipts: Setup['receipts'],
+  ): Promise<void> =>
+    put(
+      join(world.root, 'resource-install-receipts.json'),
+      typeof receipts === 'string'
+        ? receipts
+        : { version: 1, byAccount: receipts },
+    );
+  const stored = (world: World): Promise<string> =>
+    readFile(file(world), 'utf8').catch((error: unknown): string => {
+      if (Reflect.get(Object(error), 'code') === 'ENOENT') return 'deleted';
+      throw error;
+    });
+
+  const open = async (setup: Setup = {}): Promise<World> => {
+    const root = await newRoot();
+    let custody = setup.custody ?? 'current';
+    const module = createCoreWorkspaceContextModule({ dataRoot: root });
+    const store = workspaceContextStoreOf(module);
+    if (!store) throw new Error('The context module has no store.');
+    const account = standIn<DaemonCloudAccountServices>({
+      custody: {
+        read: async (): Promise<object> => {
+          await setup.during?.(world);
+          if (custody === 'unavailable') return { kind: 'unavailable' };
+          const record = {
+            accountId: custody === 'previous' ? 'acct-0' : 'acct-1',
+            personalOrganizationId: ORG_P,
+            entry: {
+              capabilities: ['resource-context-v1'],
+              organizations: custody === 'stale' ? [] : [{ id: ORG_A }],
+            },
+          };
+          return {
+            kind: 'ok',
+            document: { record: custody === 'absent' ? null : record },
+          };
+        },
+      },
+      refresher: {
+        refresh: async (signal: AbortSignal): Promise<object> => {
+          world.refreshes.push(signal);
+          await setup.refresh?.during?.(world);
+          custody = setup.refresh?.then ?? custody;
+          return { outcome: setup.refresh?.outcome ?? 'applied' };
+        },
+      },
+    });
+    const sync = (): Promise<unknown> =>
+      store.syncAccount({
+        accountId: 'acct-1',
+        personalOrganizationId: ORG_P,
+        organizations: [{ id: ORG_A, name: 'A', role: 'MEMBER' }],
+        organizationProjectsAvailable: true,
+        ...setup.sync,
+      });
+    const world: World = {
+      root,
+      store,
+      sync,
+      hooks: {},
+      refreshes: [],
+      account,
+      module,
+    };
+    if (setup.sync !== null) await sync();
+    if (setup.context) await store.set(setup.context);
+    if (setup.receipts) await saveReceipts(world, setup.receipts);
+    await saveCollection(world);
+    return world;
+  };
+
+  const caller: CanopyCallerDescriptor = {
+    principalId: 'local-desktop-user',
+    clientInstanceId: 'electron-main:collection-entries',
+    authorityId: 'local',
+    interfaceKind: 'desktop',
+    grants: [
+      CATALOG_GRANTS.read,
+      CATALOG_GRANTS.write,
+      CATALOG_COLLECTION_STORE_GRANT,
+    ],
+  };
+  const queries = CORE_CATALOG_COLLECTION_QUERY_DEFINITIONS;
+  const instructions = {
+    ...CORE_CATALOG_COLLECTION_INSTRUCTION_DEFINITIONS,
+    ...CORE_CATALOG_COLLECTION_DUPLICATE_INSTRUCTION_DEFINITIONS,
+    ...CORE_CATALOG_COLLECTION_PACKAGE_INSTRUCTION_DEFINITIONS,
+  };
+  type Daemon = CanopyDispatcher<
+    typeof queries,
+    typeof instructions,
+    Record<never, never>
+  >;
+  const SKILL = { sourceId: 'custom:app', skillName: 'kit' };
+  const services: OperationService[] = [];
+  afterEach(() => {
+    for (const service of services.splice(0)) service.close();
+  });
+  const daemonOf = (world: World): Daemon => {
+    const operations = new OperationService({
+      openLedger: (): OperationLedger =>
+        OperationLedger.open(join(world.root, 'operations.sqlite')),
+    });
+    services.push(operations);
+    return standIn<Daemon>(
+      createCanopyDispatcher(
+        standIn<never>({
+          profile: 'core',
+          definitions: { queries, instructions, streams: {} },
+          handlers: createDaemonCatalogCollectionEntries({
+            store: createDaemonCollectionStore({
+              dataRoot: world.root,
+              platform: { flushDirectory: () => Promise.resolve(undefined) },
+            }),
+            operations,
+            workspaceContext: world.module,
+            cloudAccount: world.account,
+            dataRoot: world.root,
+            pluginReads: standIn({
+              handlers: {
+                queries: {
+                  'core.catalog.plugin.catalog.list': async () => {
+                    await world.hooks.onList?.();
+                    return { skills: [SKILL], plugins: [], mcpServers: [] };
+                  },
+                },
+              },
+            }),
+          }).handlers,
+        }),
+      ),
+    );
+  };
+  const entryId = `collection:${ID}`;
+  let keys = 0;
+  const keyed = (): { idempotencyKey: string } => ({
+    idempotencyKey: String((keys += 1)).padStart(32, '0'),
+  });
+  const get = (
+    daemon: Daemon,
+    read: 'entry' | 'management',
+    signal?: AbortSignal,
+  ): Promise<unknown> =>
+    daemon.query(
+      'core.catalog.entry.get',
+      { kind: 'collection', read, entryId },
+      { caller, signal },
+    );
+  const remove = (
+    daemon: Daemon,
+    expected: object = { expectedRevision: 'rev-1' },
+  ): Promise<unknown> => {
+    const metadata = keyed();
+    return daemon.instruction(
+      'core.catalog.entry.delete',
+      standIn({ kind: 'collection', entryId, _meta: metadata, ...expected }),
+      { caller, metadata },
+    );
+  };
+  const upsert = (daemon: Daemon, over: object = {}): Promise<unknown> => {
+    const metadata = keyed();
+    return daemon.instruction(
+      'core.catalog.entry.upsert',
+      standIn({
+        kind: 'collection',
+        entryId,
+        expectedRevision: 'rev-1',
+        name: 'Renamed kit',
+        description: '',
+        members: { skills: [], plugins: [], mcpServers: [] },
+        sharedRevision: null,
+        _meta: metadata,
+        ...over,
+      }),
+      { caller, metadata },
+    );
+  };
+  const declined = { payload: { kind: 'capability_unavailable' } };
+  const refused = (
+    kind: 'permission_denied' | 'failed_precondition',
+    reason: string,
+  ): object => ({
+    payload: {
+      kind,
+      code: 'core.catalog.entryUnreadable',
+      message: `Resource unavailable (${reason})`,
+    },
+  });
+  const removed = refused('permission_denied', 'access-removed');
+  const moved = refused('failed_precondition', 'context-mismatch');
+  const installed: Setup = {
+    context: ORG,
+    receipts: { 'acct-1': [receipt(ORG)] },
+  };
+  const joined: Setup = { ...installed, custody: 'stale' };
+  const signOutAndIn = (world: World): Promise<unknown> => world.sync();
+
+  const leftOut = refused('failed_precondition', 'access-removed');
+  const refreshed = (
+    outcome: string,
+    then?: Custody,
+    during?: Setup['during'],
+  ): Setup => ({ ...joined, refresh: { outcome, then, during } });
+  const absent: Setup = { ...installed, custody: 'absent' };
+  const previous: Setup = { ...installed, custody: 'previous' };
+  const switchTo =
+    (context: WorkspaceContext) =>
+    ({ store }: World): Promise<unknown> =>
+      store.set(context);
+
+  it.each<[string, object | null, Record<string, Setup>]>([
+    [
+      'does it',
+      null,
+      {
+        'their own, in Personal': {},
+        'their own, signed out': {
+          custody: 'absent',
+          sync: { accountId: null },
+        },
+        'the organization’s, in it': installed,
+        'any, with organization projects off': {
+          custody: 'absent',
+          receipts: { 'acct-2': [receipt(ORG)] },
+          sync: { organizationProjectsAvailable: false },
+        },
+        'one of an organization just joined': refreshed('applied', 'current'),
+        'the same, refreshed by someone else': refreshed(
+          'superseded',
+          'current',
+        ),
+      },
+    ],
+    [
+      'leaves it to the app',
+      declined,
+      {
+        'account not shared yet': { sync: null },
+        'sign-in not arrived': absent,
+        'last account still held': previous,
+        'sign-out not arrived': { sync: { accountId: null } },
+        'refresh offline': refreshed('offline', 'current'),
+        'refresh unusable': refreshed('invalid-snapshot', 'current'),
+        'refresh from a newer version': refreshed('new', 'current'),
+        'refresh found another account': refreshed('applied', 'previous'),
+      },
+    ],
+    [
+      'refuses: the person has no access',
+      removed,
+      {
+        'left the organization': {
+          context: ORG,
+          receipts: { 'acct-1': [receipt(OTHER)] },
+        },
+        'membership not confirmed': refreshed('applied'),
+        'signed out': refreshed('unauthenticated', 'current'),
+        'refresh forbidden': refreshed('forbidden', 'current'),
+        'account changed': { during: signOutAndIn },
+        'account changed, sign-in not arrived': {
+          ...absent,
+          during: signOutAndIn,
+        },
+        'account changed, last one held': { ...previous, during: signOutAndIn },
+        'account changed in the refresh': refreshed(
+          'applied',
+          'current',
+          signOutAndIn,
+        ),
+        'account changed, refresh offline': refreshed(
+          'offline',
+          'current',
+          signOutAndIn,
+        ),
+      },
+    ],
+    [
+      'refuses: the install is not known to be theirs',
+      leftOut,
+      {
+        'another account’s': { receipts: { 'acct-2': [receipt(ORG)] } },
+        'account unreadable': { ...installed, custody: 'unavailable' },
+        'account read failed': {
+          ...installed,
+          during: (): Promise<unknown> => Promise.reject(new Error('locked')),
+        },
+      },
+    ],
+    [
+      'refuses: the organization was switched',
+      moved,
+      {
+        'while reading the account': { during: switchTo(ORG) },
+        'in the refresh': refreshed('applied', 'current', switchTo(PERSONAL)),
+      },
+    ],
+    [
+      'refuses: an organization’s Collection in Personal',
+      refused('permission_denied', 'context-mismatch'),
+      { installed: { receipts: { 'acct-1': [receipt(ORG)] } } },
+    ],
+    [
+      'refuses: damaged install records',
+      refused('failed_precondition', 'receipt-unreadable'),
+      { damaged: { receipts: '{' } },
+    ],
+  ])(
+    'asked to open or delete a Collection, %s',
+    async (_case, refusal, setups) => {
+      expect(Object.keys(setups).length).toBeGreaterThan(0);
+      for (const [name, setup] of Object.entries(setups)) {
+        if (!refusal) {
+          const world = await open(setup);
+          const daemon = daemonOf(world);
+          await expect(get(daemon, 'management')).resolves.toBeDefined();
+          await expect(remove(daemon)).resolves.toMatchObject({
+            deleted: true,
+          });
+          if (setup.refresh) expect(world.refreshes).toHaveLength(1);
+          continue;
+        }
+        for (const run of [
+          (daemon: Daemon): Promise<unknown> => get(daemon, 'management'),
+          (daemon: Daemon): Promise<unknown> => remove(daemon),
+        ]) {
+          const world = await open(setup);
+          await expect(run(daemonOf(world))).rejects.toMatchObject(refusal);
+          const kept: unknown = expect.stringContaining('rev-1');
+          expect({ name, stored: await stored(world) }).toEqual({
+            name,
+            stored: kept,
+          });
+        }
+      }
+    },
+  );
+  it('stops a Collection account refresh when the caller leaves', async (): Promise<void> => {
+    const caller = new AbortController();
+    const world = await open(
+      refreshed('offline', 'stale', () => {
+        caller.abort();
+        return Promise.resolve();
+      }),
+    );
+    await expect(
+      get(daemonOf(world), 'management', caller.signal),
+    ).rejects.toBeDefined();
+    expect(world.refreshes).toHaveLength(1);
+    expect(world.refreshes[0]?.aborted).toBe(true);
+    expect(await stored(world)).toContain('rev-1');
+  });
+
+  it('shows, changes and creates a person’s own Collection', async () => {
+    const world = await open();
+    const daemon = daemonOf(world);
+    expect(await get(daemon, 'entry')).toMatchObject({
+      read: 'entry',
+      entry: { entryId, revision: 'rev-1', unresolvedMembers: [] },
+    });
+    expect(await upsert(daemon)).toMatchObject({
+      entry: { name: 'Renamed kit', unresolvedMembers: [] },
+    });
+    expect(await stored(world)).toContain('Renamed kit');
+    expect(
+      await upsert(daemon, {
+        entryId: null,
+        expectedRevision: null,
+        name: 'New kit',
+      }),
+    ).toMatchObject({ entry: { name: 'New kit', sharedSource: null } });
+    expect(await remove(daemonOf(await open()))).toMatchObject({
+      deleted: true,
+    });
+  });
+
+  it('leaves shared, installed and skill-bearing Collections to the app, and damaged ones alone', async () => {
+    const world = await open();
+    const daemon = daemonOf(world);
+    await expect(
+      upsert(daemon, {
+        members: { skills: [SKILL], plugins: [], mcpServers: [] },
+      }),
+    ).rejects.toMatchObject(declined);
+    await saveCollection(world, {
+      sharedSource: { remoteId: 'remote-1', fetchedAt: NOW },
+    });
+    for (const attempt of [
+      get(daemon, 'entry'),
+      get(daemon, 'management'),
+      upsert(daemon),
+      remove(daemon),
+    ])
+      await expect(attempt).rejects.toMatchObject(declined);
+    expect(await stored(world)).toContain('"rev-1"');
+    await saveCollection(world);
+    await saveReceipts(world, { 'acct-1': [receipt(PERSONAL)] });
+    await expect(get(daemon, 'entry')).rejects.toMatchObject(declined);
+
+    await saveReceipts(world, {});
+    const bytes = '{"version":2,"collection":';
+    await writeFile(file(world), bytes);
+    const expectedStoredBytesHash = createHash('sha256')
+      .update(bytes)
+      .digest('hex');
+    for (const attempt of [
+      get(daemon, 'management'),
+      remove(daemon, { expectedStoredBytesHash }),
+    ])
+      await expect(attempt).rejects.toMatchObject({
+        payload: {
+          kind: 'failed_precondition',
+          code: 'core.catalog.entryUnreadable',
+        },
+      });
+    expect(await stored(world)).toBe(bytes);
+  });
+
+  it.each([
+    ['account', signOutAndIn, removed],
+    ['organization', switchTo(ORG), moved],
+  ])(
+    'writes and shows nothing once the %s changes during the request',
+    async (_what, change, refusal) => {
+      for (const run of [
+        upsert,
+        (daemon: Daemon): Promise<unknown> => get(daemon, 'entry'),
+      ]) {
+        const world = await open();
+        world.hooks.onList = (): Promise<unknown> => change(world);
+        await expect(run(daemonOf(world))).rejects.toMatchObject(refusal);
+        expect(await stored(world)).toContain('Team kit');
+      }
+    },
+  );
+
+  describe('decides who may see and use a stored Agent', () => {
+    const detail = (id: string, owner: object): CoreAgentSharingDetail =>
+      standIn<CoreAgentSharingDetail>({ id, owner });
+    const mine = (id: string): Promise<CoreAgentSharingDetail> =>
+      Promise.resolve(detail(id, { type: 'user', id: 'acct-1', name: null }));
+    const accessOf = (
+      world: World,
+      rows: CoreAgentDefinition[],
+      readShared = mine,
+      recordInstall: (input: object) => Promise<void> = () => Promise.resolve(),
+      link: 'linked' | 'unlinked' | 'unknown' = 'unlinked',
+    ): ReturnType<typeof createStoredAgentAccess> => {
+      const guard = createDaemonAgentResourceContextGuard({
+        workspaceContext: world.module,
+        cloudAccount: world.account,
+        dataRoot: world.root,
+        personalOrgLink: () => Promise.resolve(link),
+      });
+      if (!guard) throw new Error('no guard');
+      return createStoredAgentAccess({
+        guard,
+        store: {
+          list: () => Promise.resolve(rows),
+          get: (id) =>
+            Promise.resolve(rows.find((row) => row.id === id) ?? null),
+        },
+        readShared,
+        recordInstall,
+      });
+    };
+    const owned = (id: string, owner: WorkspaceContext): InstallReceipt =>
+      receipt(owner, {
+        family: 'agents',
+        localResourceIds: [`agent_model_${id}`],
+      });
+    const shared = [agent('shared', 'r-1')];
+    const sharedId = 'agent_model_shared';
+
+    it('as allowed, denied or not checked yet', async () => {
+      const world = await open({
+        receipts: {
+          'acct-1': [
+            { family: 'agents', localResourceIds: ['agent_model_damaged'] },
+          ],
+          'acct-2': [owned('other_account', PERSONAL)],
+        },
+      });
+      const cloud = (kind: 'permission_denied' | 'not_found'): Error =>
+        new CanopyOperationError({
+          kind,
+          code: `core.agentSharing.${kind === 'not_found' ? 'notFound' : 'unauthorized'}`,
+          message: 'refused',
+          retry: { kind: 'never' },
+        });
+      const refusals: Record<string, Error> = {
+        'r-forbidden': cloud('permission_denied'),
+        'r-gone': cloud('not_found'),
+        'r-outage': new Error('socket hang up'),
+      };
+      const { revision } = await world.store.get();
+      const list = await accessOf(
+        world,
+        [
+          agent('local'),
+          agent('shared', 'r-shared'),
+          agent('forbidden', 'r-forbidden'),
+          agent('gone', 'r-gone'),
+          agent('outage', 'r-outage'),
+          agent('other_org', 'r-org'),
+          agent('other_account'),
+          agent('damaged'),
+        ],
+        (id) =>
+          refusals[id]
+            ? Promise.reject(refusals[id])
+            : id === 'r-org'
+              ? Promise.resolve(
+                  detail(id, { type: 'organization', id: ORG_A, name: null }),
+                )
+              : mine(id),
+      ).list();
+      expect(list.checkedFor).toEqual({
+        accountId: 'acct-1',
+        context: PERSONAL,
+        revision,
+      });
+      expect(list.allowed.map((row) => [row.agent.id, row.remoteId])).toEqual([
+        ['agent_model_local', null],
+        [sharedId, 'r-shared'],
+      ]);
+      expect(
+        list.denied.map((row) => [row.agentId, row.remoteId, row.reason]),
+      ).toEqual([
+        ['agent_model_forbidden', 'r-forbidden', null],
+        ['agent_model_gone', 'r-gone', null],
+        ['agent_model_other_org', 'r-org', 'context-mismatch'],
+        ['agent_model_other_account', null, 'unknown-provenance'],
+      ]);
+      expect(list.unchecked).toEqual([
+        'agent_model_outage',
+        'agent_model_damaged',
+      ]);
+    });
+
+    it('without denying a shared one while the account cannot be read or has not arrived', async () => {
+      const rows = [agent('local'), agent('installed', 'r-1')];
+      for (const custody of ['unavailable', 'absent'] as const) {
+        const world = await open({
+          custody,
+          receipts: { 'acct-1': [owned('installed', PERSONAL)] },
+        });
+        expect(await accessOf(world, rows).list()).toMatchObject({
+          allowed: [{ agent: { id: 'agent_model_local' } }],
+          denied: [],
+          unchecked: ['agent_model_installed'],
+        });
+      }
+      await expect(
+        accessOf(await open({ sync: null }), rows).list(),
+      ).rejects.toMatchObject({ payload: { kind: 'unavailable' } });
+    });
+
+    it('only for the account and organization it started with', async () => {
+      const world = await open();
+      for (const change of [signOutAndIn, switchTo(ORG)]) {
+        const whileReading = accessOf(world, shared, async (id) => {
+          await change(world);
+          return mine(id);
+        });
+        await expect(whileReading.list()).rejects.toThrow('context-mismatch');
+        await world.store.set(PERSONAL);
+        const refusal = await whileReading
+          .get({ id: sharedId })
+          .catch((error: unknown) => error);
+        expect(refusal).toMatchObject({
+          message: 'Agent unavailable (context-mismatch)',
+        });
+        expect(refusal).not.toHaveProperty('payload.details');
+        await world.store.set(PERSONAL);
+      }
+      const whileRecording = accessOf(world, shared, mine, async () => {
+        await world.sync();
+      });
+      await expect(whileRecording.list()).rejects.toThrow('context-mismatch');
+    });
+
+    it('and records a missing install for the account it checked, unless told not to', async () => {
+      const world = await open();
+      const recorded: object[] = [];
+      const record = (input: object): Promise<void> => {
+        recorded.push(input);
+        return Promise.resolve();
+      };
+      const access = accessOf(world, shared, mine, record);
+      expect(
+        await access.get({ id: sharedId, recordMissingReceipt: false }),
+      ).toMatchObject({ agent: { id: sharedId } });
+      const withdrawn = new AbortController();
+      await expect(
+        accessOf(
+          world,
+          shared,
+          (id) => {
+            withdrawn.abort();
+            return mine(id);
+          },
+          record,
+        ).list(withdrawn.signal),
+      ).rejects.toThrow();
+      expect(recorded).toEqual([]);
+      const { revision } = await world.store.get();
+      await access.get({ id: sharedId });
+      expect(recorded).toMatchObject([
+        {
+          localId: sharedId,
+          detail: { id: 'r-1' },
+          checkedFor: { accountId: 'acct-1', context: PERSONAL, revision },
+        },
+      ]);
+      expect(
+        await accessOf(world, shared, mine, () =>
+          Promise.reject(new Error('disk full')),
+        ).list(),
+      ).toMatchObject({ allowed: [], unchecked: [sharedId] });
+    });
+
+    it.each<
+      [
+        string,
+        WorkspaceContext,
+        'linked' | 'unlinked' | 'unknown',
+        string | null,
+      ]
+    >([
+      ['mine', PERSONAL, 'unlinked', null],
+      ['theirs', ORG, 'unlinked', null],
+      ['mine', ORG, 'linked', null],
+      ['app-advisor', ORG, 'unlinked', null],
+      ['theirs', PERSONAL, 'unlinked', 'unsupported-target'],
+      ['mine', ORG, 'unlinked', 'unsupported-target'],
+      ['cowork', ORG, 'unlinked', 'unsupported-target'],
+      ['gone', PERSONAL, 'unlinked', 'unsupported-target'],
+      ['damaged', PERSONAL, 'unlinked', 'unknown-provenance'],
+      ['mine', ORG, 'unknown', 'unknown-provenance'],
+    ])(
+      'in the project of the turn: %s in %j, %s',
+      async (projectId, context, link, reason) => {
+        const world = await open({ context });
+        const at = join(world.root, 'workspaces');
+        const projects: Record<string, object> = {
+          mine: {},
+          theirs: {
+            owner: {
+              type: 'organization',
+              organizationId: ORG_A,
+              projectId: 'cccccccc-cccc-4ccc-8ccc-cccccccccccc',
+              instanceId: 'dddddddd-dddd-4ddd-8ddd-dddddddddddd',
+              bindingGeneration: 0,
+            },
+          },
+          cowork: { type: 'cowork' },
+          damaged: { owner: { type: 'organization' } },
+        };
+        await put(join(at, 'index.json'), {
+          version: 1,
+          workspaces: Object.entries(projects).map(([id, fields]) => ({
+            id,
+            name: id,
+            type: 'single-repo',
+            color: '#fff',
+            ...('type' in fields && { type: fields.type }),
+          })),
+        });
+        for (const [id, fields] of Object.entries(projects))
+          await put(join(at, id, 'workspace.json'), {
+            version: 1,
+            type: 'single-repo',
+            repoPath: '/r',
+            repos: [],
+            ...fields,
+          });
+        const answer = await accessOf(world, shared, mine, undefined, link)
+          .get({ id: sharedId, projectId })
+          .catch((error: unknown) => error);
+        if (reason === null)
+          expect(answer).toMatchObject({ agent: { id: sharedId } });
+        else {
+          expect(answer).toMatchObject({
+            message: `Agent unavailable (${reason})`,
+          });
+          if (reason === 'unknown-provenance')
+            expect(answer).not.toHaveProperty('payload.details');
+          else
+            expect(answer).toMatchObject({
+              payload: {
+                details: { access: 'denied', remoteId: null, reason },
+              },
+            });
+        }
+      },
+    );
+  });
+});
+
+describe('the app in front of the background service', () => {
+  const mockInProcess = jest.fn();
+  const mockReadSource = jest.fn();
+  const mockNoteDelete = jest.fn();
+  const mockNoteWrite = jest.fn();
+  const mockRefreshInventory = jest.fn();
+  const mockDiagnostic = jest.fn();
+  const mockRecordInstall = jest.fn<Promise<void>, unknown[]>();
+  const mockGetShared = jest.fn();
+  const mockSubscribe = jest.fn();
+  let mockLatched: boolean;
+  let mockSameRoot: boolean;
+  let mockAdvertised: boolean;
+  let mockEnforced: boolean;
   let mockSelected: WorkspaceContext;
-  let mockEpochs: number[];
-  let decide: (
-    input: ResourceContextInput,
-  ) => Promise<{ allow: boolean; reason?: string }>;
+  let mockAccount: ResourceContextAccount;
+  let mockEpochs: number[] = [];
+  let mockContext: () => Promise<object>;
+  let mockDial: () => Promise<object>;
+  type Options = { signal?: AbortSignal; markDispatched?: () => void };
+  let mockAnswer: (
+    op: string,
+    params?: unknown,
+    options?: Options,
+  ) => Promise<unknown>;
+  let ClientError: typeof CanopyClientError;
+  let markUnreachable: (error: Error, reason: 'connect_timeout') => Error;
+  let translate: (definition: never, error: unknown) => { payload: object };
+  let definitions: Record<string, unknown>;
+  let route: typeof EntryRouteModule;
+  let decide: (input: ResourceContextInput) => Promise<ResourceContextDecision>;
 
   beforeAll(async () => {
     jest.resetModules();
@@ -888,16 +1440,25 @@ describe('CAN-9911 R1: main and daemon resource context policy parity', () => {
     }));
     jest.doMock('../../observability', () => ({
       getObservabilityService: (): object => ({
-        recordSessionDiagnostic: mockRecord,
+        recordSessionDiagnostic: mockDiagnostic,
       }),
     }));
     jest.doMock('../../lib/canopy-cloud-account-store', () => ({
       readCanopyCloudAccountWithStatus: (): Promise<object> =>
-        Promise.resolve(
-          mockAccount.status === 'ok'
-            ? { status: 'ok', entry: mockAccount.entry }
-            : { status: 'unavailable', error: new Error('locked') },
-        ),
+        Promise.resolve(mockAccount),
+    }));
+    jest.doMock('../../collections/collection-store', () => ({
+      readCollectionSharedSource: mockReadSource,
+      noteCollectionEntryDeleteInDaemon: mockNoteDelete,
+      noteCollectionEntryWriteInDaemon: mockNoteWrite,
+    }));
+    jest.doMock('../../plugins/invocable-inventory-service', () => ({
+      refreshInvocableInventoryAfterMutation: mockRefreshInventory,
+    }));
+    jest.doMock('../../lib/resource-context', () => ({
+      resourceContextEnabled: (): boolean => mockEnforced,
+      resourceContextSnapshot: (): Promise<string> => Promise.resolve('epoch'),
+      assertResourceContextSnapshot: (): Promise<void> => Promise.resolve(),
     }));
     jest.doMock('../../lib/workspace-context-service', () => ({
       getWorkspaceContextService: (): object => ({
@@ -907,1365 +1468,16 @@ describe('CAN-9911 R1: main and daemon resource context policy parity', () => {
         getState: (): object => ({ context: mockSelected }),
       }),
     }));
-    await jest.isolateModulesAsync(async () => {
-      const policy = await import('../resource-context-policy-service');
-      decide = (input): Promise<{ allow: boolean; reason?: string }> =>
-        policy.getResourceContextPolicyService().decide(input);
-    });
-  });
-  afterAll(() => {
-    jest.resetModules();
-  });
-
-  it('pins both copies to the same verdict on every input', async () => {
-    let rows = 0;
-    const verdicts = new Set<string>();
-    for (const [, account] of Object.entries(accounts))
-      for (const [, owner] of Object.entries(owners))
-        for (const [, provenance] of Object.entries(provenances))
-          for (const [, invocation] of Object.entries(invocations))
-            for (const [, selected] of Object.entries(selections))
-              for (const epochMoved of [false, true]) {
-                const input = {
-                  resource: {
-                    owner,
-                    ...(provenance && { provenance }),
-                    subject: { kind: 'plugin', name: ' Team\u0007kit ' },
-                  },
-                  invocation: { ...invocation, context: selected },
-                } as ResourceContextInput;
-                mockAccount = account;
-                mockSelected = selected;
-                mockEpochs = epochMoved ? [1, 2] : [1, 1];
-                const main = await decide(input);
-                const daemon = decideAccountResourceContext(
-                  policy,
-                  input,
-                  account,
-                  selected,
-                  epochMoved,
-                );
-                expect({ input, epochMoved, daemon }).toEqual({
-                  input,
-                  epochMoved,
-                  daemon: main,
-                });
-                verdicts.add(main.allow ? 'allow' : (main.reason ?? ''));
-                rows += 1;
-              }
-    expect(rows).toBe(4 * 6 * 5 * 5 * 2 * 2);
-    // The table reaches every reason, not just one verdict.
-    expect([...verdicts]).toEqual(
-      expect.arrayContaining([
-        'allow',
-        'access-removed',
-        'context-mismatch',
-        'unknown-provenance',
-        'unsupported-target',
-      ]),
-    );
-  });
-
-  it('pins the verdicts a membership change makes', () => {
-    const local = { type: 'user', id: 'local', name: null };
-    const of = (
-      owner: unknown,
-      account: ResourceContextAccount,
-      selected: WorkspaceContext,
-      provenance?: InstallReceipt,
-    ): unknown =>
-      decideAccountResourceContext(
-        policy,
-        {
-          resource: { owner, ...(provenance && { provenance }) },
-          invocation: { mode: 'foreground', context: selected },
-        },
-        account,
-        selected,
-        false,
-      );
-    expect(of(local, accounts.strict, PERSONAL_WORKSPACE_CONTEXT)).toEqual({
-      allow: true,
-    });
-    expect(of(owners.departed, accounts.strict, ORG)).toEqual({
-      allow: false,
-      reason: 'access-removed',
-    });
-    expect(of(owners.member, accounts.outage, ORG)).toEqual({
-      allow: false,
-      reason: 'access-removed',
-    });
-    expect(
-      of(
-        owners.member,
-        accounts.strict,
-        PERSONAL_WORKSPACE_CONTEXT,
-        provenances.member,
-      ),
-    ).toEqual({ allow: false, reason: 'context-mismatch' });
-  });
-});
-
-describe('CAN-9911 R1: the daemon resource context guard', () => {
-  const snapshot = (
-    accountEpoch: number,
-    context: WorkspaceContext = PERSONAL_WORKSPACE_CONTEXT,
-    revision = 3,
-  ): CoreWorkspaceContextSnapshot => ({
-    context,
-    revision,
-    organizations: [],
-    accountEpoch,
-  });
-  const guard = (
-    over: Partial<DaemonResourceContextGuardOptions<InstallReceipt>> & {
-      snapshots?: CoreWorkspaceContextSnapshot[];
-      available?: boolean;
-      /** The account main last synced to the daemon's context. */
-      synced?: string | null;
-    } = {},
-  ): ReturnType<typeof createDaemonResourceContextGuard> => {
-    const snapshots = over.snapshots ?? [snapshot(1)];
-    return createDaemonResourceContextGuard({
-      policy,
-      context: {
-        get: () =>
-          Promise.resolve(
-            (snapshots.length > 1 ? snapshots.shift() : snapshots[0]) ??
-              snapshot(1),
-          ),
-        organizationProjectsAvailable: () => over.available ?? true,
-        accountId: () => ('synced' in over ? (over.synced ?? null) : 'acct-1'),
-      },
-      account:
-        over.account ??
-        (() =>
-          Promise.resolve({
-            status: 'ok',
-            entry: entry(['resource-context-v1']),
-          })),
-      findReceipt: over.findReceipt ?? (() => Promise.resolve(undefined)),
-      refresh: over.refresh ?? (() => Promise.resolve({ outcome: 'applied' })),
-    });
-  };
-  const refused = (byPolicy: boolean, reason: string): object => ({
-    name: 'ResourceContextRefusal',
-    message: `Resource unavailable (${reason})`,
-    reason,
-    policy: byPolicy,
-  });
-
-  it('allows a local Collection in Personal and a member organization install in its organization', async () => {
-    await expect(guard().assertLocalCollectionManagement(ID)).resolves.toBe(
-      undefined,
-    );
-    await expect(
-      guard({
-        snapshots: [snapshot(1, ORG)],
-        findReceipt: () =>
-          Promise.resolve({ accountId: 'acct-1', receipt: receipt(ORG) }),
-      }).assertLocalCollectionManagement(ID),
-    ).resolves.toBe(undefined);
-  });
-
-  it('declines to main before main ever synced the context, and checks nothing when organization projects are off', async () => {
-    const findReceipt = jest.fn();
-    await expect(
-      guard({
-        snapshots: [snapshot(0)],
-        findReceipt,
-      }).assertLocalCollectionManagement(ID),
-    ).rejects.toMatchObject({ payload: { kind: 'capability_unavailable' } });
-    await expect(
-      guard({
-        available: false,
-        snapshots: [snapshot(1, ORG)],
-        findReceipt,
-      }).assertLocalCollectionManagement(ID),
-    ).resolves.toBe(undefined);
-    expect(findReceipt).not.toHaveBeenCalled();
-  });
-
-  it('declines to main while custody is absent or still on another account, and keeps a custody outage fail-closed', async () => {
-    const findReceipt = jest.fn(() =>
-      Promise.resolve({ accountId: 'acct-1', receipt: receipt(ORG) }),
-    );
-    const declined = { payload: { kind: 'capability_unavailable' } };
-    // Context ready for acct-1 while custody is not provisioned yet.
-    await expect(
-      guard({
-        snapshots: [snapshot(1, ORG)],
-        account: () => Promise.resolve({ status: 'ok', entry: null }),
-        findReceipt,
-      }).assertLocalCollectionManagement(ID),
-    ).rejects.toMatchObject(declined);
-    // Context ready for acct-1 while custody still holds the previous account.
-    await expect(
-      guard({
-        snapshots: [snapshot(1, ORG)],
-        account: () =>
-          Promise.resolve({
-            status: 'ok',
-            entry: { ...entry(['resource-context-v1']), accountId: 'acct-0' },
-          }),
-        findReceipt,
-      }).assertLocalCollectionManagement(ID),
-    ).rejects.toMatchObject(declined);
-    // Context synced signed out while custody still holds an account.
-    await expect(
-      guard({ synced: null, findReceipt }).assertLocalCollectionManagement(ID),
-    ).rejects.toMatchObject(declined);
-    expect(findReceipt).not.toHaveBeenCalled();
-    // A real custody outage stays a refusal, never a decline.
-    await expect(
-      guard({
-        snapshots: [snapshot(1, ORG)],
-        account: () => Promise.resolve({ status: 'unavailable', entry: null }),
-        findReceipt,
-      }).assertLocalCollectionManagement(ID),
-    ).rejects.toMatchObject(refused(false, 'access-removed'));
-    // Signed out on both sides is coherent: the policy decides.
-    await expect(
-      guard({
-        synced: null,
-        account: () => Promise.resolve({ status: 'ok', entry: null }),
-      }).assertLocalCollectionManagement(ID),
-    ).resolves.toBe(undefined);
-  });
-
-  it('fails closed when its own account epoch moves while it reads the account', async () => {
-    await expect(
-      guard({
-        snapshots: [snapshot(1), snapshot(2)],
-      }).assertLocalCollectionManagement(ID),
-    ).rejects.toMatchObject(refused(true, 'access-removed'));
-  });
-
-  it('keeps the account epoch refusal when custody would decline to main', async () => {
-    const findReceipt = jest.fn();
-    for (const custody of [null, 'acct-0']) {
-      await expect(
-        guard({
-          snapshots: [snapshot(1), snapshot(2)],
-          account: () =>
-            Promise.resolve({
-              status: 'ok',
-              entry:
-                custody === null
-                  ? null
-                  : { ...entry(['resource-context-v1']), accountId: custody },
-            }),
-          findReceipt,
-        }).assertLocalCollectionManagement(ID),
-      ).rejects.toMatchObject(refused(true, 'access-removed'));
-    }
-    expect(findReceipt).not.toHaveBeenCalled();
-  });
-
-  it("establishes a same-account membership gain with the daemon's own refresh before a terminal membership denial", async () => {
-    // Custody's membership list predates an accepted invitation to ORG_A.
-    const stale = { ...entry(['resource-context-v1']), organizations: [] };
-    const run = (
-      outcome: string,
-      gained: boolean,
-      snapshots = [snapshot(1, ORG)],
-      custody = 'acct-1',
-    ): Promise<void> => {
-      let refreshed = false;
-      return guard({
-        snapshots,
-        account: () =>
-          Promise.resolve({
-            status: 'ok',
-            entry:
-              refreshed && gained
-                ? { ...entry(['resource-context-v1']), accountId: custody }
-                : stale,
-          }),
-        findReceipt: () =>
-          Promise.resolve({ accountId: 'acct-1', receipt: receipt(ORG) }),
-        refresh: () => {
-          refreshed = true;
-          return Promise.resolve({ outcome });
-        },
-      }).assertLocalCollectionManagement(ID);
-    };
-    const declined = { payload: { kind: 'capability_unavailable' } };
-    // The daemon's probe applied the gain: the management check passes.
-    await expect(run('applied', true)).resolves.toBe(undefined);
-    await expect(run('superseded', true)).resolves.toBe(undefined);
-    // A verified membership list without it stays a terminal denial.
-    await expect(run('applied', false)).rejects.toMatchObject(
-      refused(true, 'access-removed'),
-    );
-    // A rejected or forbidden credential stays a terminal denial.
-    for (const outcome of ['unauthenticated', 'forbidden'])
-      await expect(run(outcome, true)).rejects.toMatchObject(
-        refused(true, 'access-removed'),
-      );
-    // Freshness unknown: main checks the call itself.
-    for (const outcome of ['offline', 'unavailable', 'stale-probe'])
-      await expect(run(outcome, true)).rejects.toMatchObject(declined);
-    // Custody moved to another account during the refresh: main checks.
-    await expect(
-      run('applied', true, [snapshot(1, ORG)], 'acct-2'),
-    ).rejects.toMatchObject(declined);
-    // The account epoch moved during the refresh: refused, never declined.
-    for (const outcome of ['applied', 'offline'])
-      await expect(
-        run(outcome, true, [
-          snapshot(1, ORG),
-          snapshot(1, ORG),
-          snapshot(2, ORG),
-        ]),
-      ).rejects.toMatchObject(refused(true, 'access-removed'));
-    // The selection moved during the refresh.
-    await expect(
-      run('applied', true, [
-        snapshot(1, ORG),
-        snapshot(1, ORG),
-        snapshot(1, PERSONAL_WORKSPACE_CONTEXT, 4),
-      ]),
-    ).rejects.toMatchObject(refused(false, 'context-mismatch'));
-  });
-
-  it('declines to main when the refresh answers an invalid snapshot or anything unknown, never a denial on stale custody (R1 review)', async () => {
-    const stale = { ...entry(['resource-context-v1']), organizations: [] };
-    for (const outcome of ['invalid-snapshot', 'no-key', 'inactive', 'new'])
-      await expect(
-        guard({
-          snapshots: [snapshot(1, ORG)],
-          account: () => Promise.resolve({ status: 'ok', entry: stale }),
-          findReceipt: () =>
-            Promise.resolve({ accountId: 'acct-1', receipt: receipt(ORG) }),
-          refresh: () => Promise.resolve({ outcome }),
-        }).assertLocalCollectionManagement(ID),
-      ).rejects.toMatchObject({ payload: { kind: 'capability_unavailable' } });
-  });
-
-  it('refuses a moved selection, another account install, an organization install in Personal and unreadable receipts', async () => {
-    await expect(
-      guard({
-        snapshots: [
-          snapshot(1, PERSONAL_WORKSPACE_CONTEXT, 3),
-          snapshot(1, ORG, 4),
-        ],
-      }).assertLocalCollectionManagement(ID),
-    ).rejects.toMatchObject(refused(false, 'context-mismatch'));
-    await expect(
-      guard({
-        findReceipt: () =>
-          Promise.resolve({ accountId: 'acct-2', receipt: receipt(ORG) }),
-      }).assertLocalCollectionManagement(ID),
-    ).rejects.toMatchObject(refused(false, 'access-removed'));
-    await expect(
-      guard({
-        findReceipt: () =>
-          Promise.resolve({ accountId: 'acct-1', receipt: receipt(ORG) }),
-      }).assertLocalCollectionManagement(ID),
-    ).rejects.toMatchObject(refused(true, 'context-mismatch'));
-    await expect(
-      guard({
-        findReceipt: () => Promise.reject(new Error('Unreadable receipt')),
-      }).assertLocalCollectionManagement(ID),
-    ).rejects.toMatchObject(refused(false, 'receipt-unreadable'));
-    // A custody outage is strict and knows no membership.
-    await expect(
-      guard({
-        snapshots: [snapshot(1, ORG)],
-        account: () => Promise.reject(new Error('vault locked')),
-        findReceipt: () =>
-          Promise.resolve({ accountId: 'acct-1', receipt: receipt(ORG) }),
-      }).assertLocalCollectionManagement(ID),
-    ).rejects.toMatchObject(refused(false, 'access-removed'));
-  });
-});
-
-describe('CAN-9911 R1: core.catalog.entry runs the daemon guard before any effect', () => {
-  let root: string;
-  beforeEach(async () => {
-    root = await realpath(await mkdtemp(join(tmpdir(), 'canopy-r1-')));
-    await mkdir(join(root, 'collections'), { recursive: true });
-    await writeFile(
-      join(root, 'collections', `collection-${ID}.json`),
-      JSON.stringify({
-        version: 2,
-        collection: {
-          revision: 'rev-1',
-          id: ID,
-          name: 'Team kit',
-          description: '',
-          skills: [],
-          plugins: [],
-          mcpServers: [],
-          updatedAt: '2026-12-13T10:00:00.000Z',
-        },
-      }),
-    );
-  });
-  afterEach(() => rm(root, { recursive: true, force: true }));
-
-  const peer: CanopyCallerDescriptor = {
-    principalId: 'local-desktop-user',
-    clientInstanceId: 'electron-main:collection-entries',
-    authorityId: 'local',
-    interfaceKind: 'desktop',
-    grants: [
-      CATALOG_GRANTS.read,
-      CATALOG_GRANTS.write,
-      CATALOG_COLLECTION_STORE_GRANT,
-    ],
-  };
-  const sync = {
-    accountId: 'acct-1',
-    personalOrganizationId: ORG_P,
-    organizations: [{ id: ORG_A, name: 'A', role: 'MEMBER' as const }],
-    organizationProjectsAvailable: true,
-  };
-  const services: OperationService[] = [];
-  afterEach(() => {
-    for (const service of services.splice(0)) service.close();
-  });
-  type Daemon = CanopyDispatcher<
-    typeof CORE_CATALOG_COLLECTION_QUERY_DEFINITIONS,
-    Pick<
-      typeof CORE_CATALOG_COLLECTION_INSTRUCTION_DEFINITIONS,
-      'core.catalog.entry.delete' | 'core.catalog.entry.upsert'
-    >,
-    Record<never, never>
-  >;
-  const compose = (
-    read: () => Promise<unknown>,
-    custody: (record: object) => object | null = (record) => record,
-    refresh: () => Promise<object> = () =>
-      Promise.resolve({ outcome: 'applied' }),
-  ): { daemon: Daemon; store: DaemonWorkspaceContextStore } => {
-    const operations = new OperationService({
-      openLedger: (): OperationLedger =>
-        OperationLedger.open(join(root, 'operations.sqlite')),
-    });
-    services.push(operations);
-    const workspaceContext = createCoreWorkspaceContextModule({
-      dataRoot: root,
-    });
-    const record = {
-      accountId: 'acct-1',
-      personalOrganizationId: ORG_P,
-      entry: {
-        capabilities: ['resource-context-v1'],
-        organizations: [{ id: ORG_A, name: 'A' }],
-      },
-    };
-    const cloudAccount = {
-      custody: {
-        read: async (): Promise<object> => {
-          await read();
-          return { kind: 'ok', document: { record: custody(record) } };
-        },
-      },
-      refresher: { refresh },
-    } as unknown as DaemonCloudAccountServices;
-    const daemon: Daemon = createCanopyDispatcher({
-      profile: 'core',
-      definitions: {
-        queries: CORE_CATALOG_COLLECTION_QUERY_DEFINITIONS,
-        instructions: {
-          'core.catalog.entry.delete':
-            CORE_CATALOG_COLLECTION_INSTRUCTION_DEFINITIONS[
-              'core.catalog.entry.delete'
-            ],
-          'core.catalog.entry.upsert':
-            CORE_CATALOG_COLLECTION_INSTRUCTION_DEFINITIONS[
-              'core.catalog.entry.upsert'
-            ],
-          'core.catalog.entry.import':
-            CORE_CATALOG_COLLECTION_INSTRUCTION_DEFINITIONS[
-              'core.catalog.entry.import'
-            ],
-          ...CORE_CATALOG_COLLECTION_DUPLICATE_INSTRUCTION_DEFINITIONS,
-          ...CORE_CATALOG_COLLECTION_PACKAGE_INSTRUCTION_DEFINITIONS,
-        },
-        streams: {},
-      },
-      handlers: createDaemonCatalogCollectionEntries({
-        store: createDaemonCollectionStore({
-          dataRoot: root,
-          platform: { flushDirectory: () => Promise.resolve(undefined) },
-        }),
-        operations,
-        workspaceContext,
-        cloudAccount,
-        dataRoot: root,
-      }).handlers,
-    });
-    const store = workspaceContextStoreOf(workspaceContext);
-    if (!store) throw new Error('The context module has no store.');
-    return { daemon, store };
-  };
-  const remove = (daemon: Daemon, key: string): Promise<unknown> =>
-    daemon.instruction(
-      'core.catalog.entry.delete',
-      {
-        kind: 'collection',
-        entryId: `collection:${ID}`,
-        expectedRevision: 'rev-1',
-        _meta: { idempotencyKey: key },
-      },
-      { caller: peer, metadata: { idempotencyKey: key } },
-    );
-  const stored = (): Promise<string> =>
-    readFile(join(root, 'collections', `collection-${ID}.json`), 'utf8');
-  const manage = (daemon: Daemon): Promise<unknown> =>
-    daemon.query(
-      'core.catalog.entry.get',
-      { kind: 'collection', read: 'management', entryId: `collection:${ID}` },
-      { caller: peer },
-    );
-
-  it.each([
-    ['absent', (): null => null],
-    [
-      'still on the previous account',
-      (record: object): object => ({ ...record, accountId: 'acct-0' }),
-    ],
-  ])(
-    'declines to main, deleting nothing, while the context is ready but custody is %s',
-    async (_, custody) => {
-      const { daemon, store } = compose(() => Promise.resolve(), custody);
-      await store.syncAccount(sync);
-      await store.set(ORG);
-      await writeFile(
-        join(root, 'resource-install-receipts.json'),
-        JSON.stringify({ version: 1, byAccount: { 'acct-1': [receipt(ORG)] } }),
-      );
-      const declined = { payload: { kind: 'capability_unavailable' } };
-      await expect(manage(daemon)).rejects.toMatchObject(declined);
-      await expect(remove(daemon, 'd'.repeat(32))).rejects.toMatchObject(
-        declined,
-      );
-      await expect(stored()).resolves.toContain('rev-1');
-    },
-  );
-
-  it("serves an invitation accepted on the same account once the daemon's own refresh confirms the membership, deleting only then", async () => {
-    let gained = false;
-    const refresh = jest.fn(() => {
-      gained = true;
-      return Promise.resolve({ outcome: 'applied' });
-    });
-    const { daemon, store } = compose(
-      () => Promise.resolve(),
-      (record) =>
-        gained
-          ? record
-          : {
-              ...record,
-              entry: {
-                capabilities: ['resource-context-v1'],
-                organizations: [],
-              },
-            },
-      refresh,
-    );
-    // Main synced the accepted invitation's organization; custody has not.
-    await store.syncAccount(sync);
-    await store.set(ORG);
-    await writeFile(
-      join(root, 'resource-install-receipts.json'),
-      JSON.stringify({ version: 1, byAccount: { 'acct-1': [receipt(ORG)] } }),
-    );
-    await expect(manage(daemon)).resolves.toBeDefined();
-    expect(refresh).toHaveBeenCalledTimes(1);
-    await expect(remove(daemon, 'f'.repeat(32))).resolves.toMatchObject({
-      deleted: true,
-    });
-    expect(refresh).toHaveBeenCalledTimes(1);
-  });
-
-  it("stops the daemon's account refresh when the caller goes away, not only at its 15 s bound (R1 review)", async () => {
-    const caller = new AbortController();
-    let seen: AbortSignal | undefined;
-    const { daemon, store } = compose(
-      () => Promise.resolve(),
-      (record) => ({
-        ...record,
-        entry: { capabilities: ['resource-context-v1'], organizations: [] },
-      }),
-      ((signal: AbortSignal) => {
-        seen = signal;
-        caller.abort();
-        return Promise.resolve({ outcome: 'offline' });
-      }) as never,
-    );
-    await store.syncAccount(sync);
-    await store.set(ORG);
-    await writeFile(
-      join(root, 'resource-install-receipts.json'),
-      JSON.stringify({ version: 1, byAccount: { 'acct-1': [receipt(ORG)] } }),
-    );
-    await expect(
-      daemon.query(
-        'core.catalog.entry.get',
-        { kind: 'collection', read: 'management', entryId: `collection:${ID}` },
-        { caller: peer, signal: caller.signal },
-      ),
-    ).rejects.toBeDefined();
-    expect(seen?.aborted).toBe(true);
-    await expect(stored()).resolves.toContain('rev-1');
-  });
-
-  it('refuses a stale account epoch, deleting nothing, while custody is still on the previous account', async () => {
-    let onRead = (): Promise<unknown> => Promise.resolve();
-    const { daemon, store } = compose(
-      () => onRead(),
-      (record) => ({ ...record, accountId: 'acct-0' }),
-    );
-    await store.syncAccount(sync);
-    await store.set(ORG);
-    await writeFile(
-      join(root, 'resource-install-receipts.json'),
-      JSON.stringify({ version: 1, byAccount: { 'acct-1': [receipt(ORG)] } }),
-    );
-    // The account changes while the guard reads custody.
-    onRead = (): Promise<unknown> => store.syncAccount(sync);
-    await expect(remove(daemon, 'e'.repeat(32))).rejects.toMatchObject({
-      payload: {
-        kind: 'permission_denied',
-        code: 'core.catalog.entryUnreadable',
-        message: 'Resource unavailable (access-removed)',
-      },
-    });
-    await expect(stored()).resolves.toContain('rev-1');
-  });
-
-  it('refuses an organization install in Personal and a stale account epoch, deleting nothing, and declines before any sync', async () => {
-    let onRead = (): Promise<unknown> => Promise.resolve();
-    const { daemon, store } = compose(() => onRead());
-    await expect(remove(daemon, 'a'.repeat(32))).rejects.toMatchObject({
-      payload: { kind: 'capability_unavailable' },
-    });
-    await store.syncAccount(sync);
-    await writeFile(
-      join(root, 'resource-install-receipts.json'),
-      JSON.stringify({ version: 1, byAccount: { 'acct-1': [receipt(ORG)] } }),
-    );
-    await expect(
-      daemon.query(
-        'core.catalog.entry.get',
-        { kind: 'collection', read: 'management', entryId: `collection:${ID}` },
-        { caller: peer },
-      ),
-    ).rejects.toMatchObject({
-      payload: {
-        kind: 'permission_denied',
-        code: 'core.catalog.entryUnreadable',
-        message: 'Resource unavailable (context-mismatch)',
-      },
-    });
-    await store.set(ORG);
-    // The account changes while the guard reads custody.
-    onRead = (): Promise<unknown> => store.syncAccount(sync);
-    await expect(remove(daemon, 'b'.repeat(32))).rejects.toMatchObject({
-      payload: {
-        kind: 'permission_denied',
-        code: 'core.catalog.entryUnreadable',
-        message: 'Resource unavailable (access-removed)',
-      },
-    });
-    await expect(stored()).resolves.toContain('rev-1');
-    onRead = (): Promise<unknown> => Promise.resolve();
-    await expect(remove(daemon, 'c'.repeat(32))).resolves.toMatchObject({
-      deleted: true,
-    });
-  });
-});
-
-describe('CAN-9911 R1: main reads the daemon guard refusal as its own', () => {
-  const mockRecord = jest.fn();
-  const mockInProcess = jest.fn();
-  let mockRefusal: Error;
-  // The route's own copy of the client error class.
-  let ClientError: typeof CanopyClientError;
-  let withDelete: typeof EntryRouteModule.withDaemonCollectionEntryDelete;
-
-  beforeAll(async () => {
-    jest.resetModules();
-    jest.doMock('../../observability', () => ({
-      getObservabilityService: (): object => ({
-        recordSessionDiagnostic: mockRecord,
-      }),
-    }));
-    jest.doMock('../../collections/collection-store', () => ({
-      readCollectionSharedSource: (): Promise<null> => Promise.resolve(null),
-      noteCollectionEntryDeleteInDaemon: jest.fn(),
-    }));
-    jest.doMock('../../lib/daemon-mcp-curated-route', () => ({
-      selectDaemonMcpCurated: (): boolean => true,
-      daemonHostPlatform: (): string => 'linux',
-    }));
-    jest.doMock('../../lib/paths', () => ({
-      getDataDir: (): string => '/data',
-      isSameDataRoot: (): Promise<boolean> => Promise.resolve(true),
-    }));
-    jest.doMock('../../canopy-runtime/electron-daemon-health', () => ({
-      getElectronDaemonHealth: (): object => ({
-        isLatched: (): boolean => false,
-        setConsumerEnabled: jest.fn(),
-        noteFallback: jest.fn(),
-      }),
-    }));
-    jest.doMock('../../canopy-runtime/daemon-routable-caller', () => ({
-      isDaemonRoutableCaller: (): boolean => true,
-      isDaemonRoutableWindowCaller: (): boolean => false,
-    }));
-    jest.doMock('../../canopy-runtime/electron-daemon-access', () => ({
-      getElectronDaemonFilesContext: (): Promise<object> =>
-        Promise.resolve({ authorityId: 'local', canonicalDataRoot: '/data' }),
-      getElectronDaemonConnections: (): object => ({
-        get: (): Promise<object> =>
-          Promise.resolve({
-            client: {
-              manifest: { has: (): boolean => true },
-              signal: new AbortController().signal,
-              instruction: (): Promise<never> => Promise.reject(mockRefusal),
-            },
-          }),
-      }),
-    }));
-    await jest.isolateModulesAsync(async () => {
-      ({ CanopyClientError: ClientError } =
-        await import('@canopy/core-client'));
-      ({ withDaemonCollectionEntryDelete: withDelete } =
-        await import('../../canopy-runtime/daemon-collection-entry-route'));
-    });
-  });
-  afterAll(() => {
-    jest.resetModules();
-  });
-
-  const call = async (key: string): Promise<unknown> =>
-    withDelete(mockInProcess)(
-      {
-        kind: 'collection',
-        entryId: `collection:${ID}`,
-        expectedRevision: 'rev-1',
-        _meta: { idempotencyKey: key },
-      } as never,
-      { caller: { grants: [] }, signal: new AbortController().signal } as never,
-    );
-
-  it('answers entryUnreadable, records a policy denial once and never runs the delete in process', async () => {
-    mockRefusal = new ClientError({
-      kind: 'permission_denied',
-      code: 'core.catalog.entryUnreadable',
-      message: 'Resource unavailable (context-mismatch)',
-      retry: { kind: 'never' },
-    });
-    await expect(call('d'.repeat(32))).rejects.toMatchObject({
-      payload: { code: 'core.catalog.entryUnreadable' },
-    });
-    expect(mockRecord).toHaveBeenCalledTimes(1);
-    expect(mockRecord).toHaveBeenCalledWith(
-      expect.objectContaining({
-        kind: 'resource_context_denied',
-        sessionKey: 'resource-context-policy',
-        reason: 'context-mismatch',
-      }),
-    );
-    mockRefusal = new ClientError({
-      kind: 'failed_precondition',
-      code: 'core.catalog.entryUnreadable',
-      message: 'Resource unavailable (receipt-unreadable)',
-      retry: { kind: 'never' },
-    });
-    await expect(call('e'.repeat(32))).rejects.toMatchObject({
-      payload: { code: 'core.catalog.entryUnreadable' },
-    });
-    expect(mockRecord).toHaveBeenCalledTimes(1);
-    expect(mockInProcess).not.toHaveBeenCalled();
-  });
-});
-
-describe('CAN-9911 S-E2: the daemon guard on a Collection entry read or write', () => {
-  const at = (
-    accountEpoch: number,
-    context: WorkspaceContext = PERSONAL_WORKSPACE_CONTEXT,
-  ): CoreWorkspaceContextSnapshot => ({
-    context,
-    revision: 3,
-    organizations: [],
-    accountEpoch,
-  });
-  const guard = (
-    snapshots: CoreWorkspaceContextSnapshot[],
-    installed = false,
-  ): ReturnType<typeof createDaemonResourceContextGuard> =>
-    createDaemonResourceContextGuard({
-      policy,
-      context: {
-        get: () =>
-          Promise.resolve(
-            (snapshots.length > 1 ? snapshots.shift() : snapshots[0]) ?? at(1),
-          ),
-        organizationProjectsAvailable: () => true,
-        accountId: () => 'acct-1',
-      },
-      account: () =>
-        Promise.resolve({
-          status: 'ok',
-          entry: entry(['resource-context-v1']),
-        }),
-      findReceipt: () =>
-        Promise.resolve(
-          installed
-            ? {
-                accountId: 'acct-1',
-                receipt: receipt(PERSONAL_WORKSPACE_CONTEXT),
-              }
-            : undefined,
-        ),
-      refresh: () => Promise.resolve({ outcome: 'applied' }),
-    });
-
-  it('declines an installed Collection to main, whose hosted share main re-reads', async () => {
-    await expect(
-      guard([at(1)], true).assertLocalCollectionEntry(ID),
-    ).rejects.toMatchObject({ payload: { kind: 'capability_unavailable' } });
-  });
-
-  it('fences the call: its check refuses once the account epoch or selection moved', async () => {
-    const still = await guard([at(1)]).assertLocalCollectionEntry(ID);
-    await expect(still()).resolves.toBe(undefined);
-    const epoch = await guard([at(1), at(1), at(2)]).assertLocalCollectionEntry(
-      ID,
-    );
-    await expect(epoch()).rejects.toMatchObject({
-      name: 'ResourceContextRefusal',
-      reason: 'access-removed',
-      policy: true,
-    });
-    const moved = await guard([
-      at(1),
-      at(1),
-      at(1, ORG),
-    ]).assertLocalCollectionEntry(ID);
-    await expect(moved()).rejects.toMatchObject({
-      reason: 'context-mismatch',
-      policy: false,
-    });
-  });
-});
-
-describe('CAN-9911 S-E2: core.catalog.entry read and upsert on the daemon under enforcement', () => {
-  const SKILL = { sourceId: 'custom:app', skillName: 'kit' };
-  let root: string;
-  let onList: () => Promise<unknown>;
-  const file = (): string => join(root, 'collections', `collection-${ID}.json`);
-  const write = (extra: object = {}, revision = 'rev-1'): Promise<void> =>
-    writeFile(
-      file(),
-      JSON.stringify({
-        version: 2,
-        collection: {
-          revision,
-          id: ID,
-          name: 'Team kit',
-          description: '',
-          skills: [],
-          plugins: [],
-          mcpServers: [],
-          updatedAt: '2026-12-13T10:00:00.000Z',
-          ...extra,
-        },
-      }),
-    );
-  beforeEach(async () => {
-    root = await realpath(await mkdtemp(join(tmpdir(), 'canopy-se2-')));
-    await mkdir(join(root, 'collections'), { recursive: true });
-    onList = (): Promise<unknown> => Promise.resolve();
-    await write();
-  });
-  afterEach(() => rm(root, { recursive: true, force: true }));
-  const services: OperationService[] = [];
-  afterEach(() => {
-    for (const service of services.splice(0)) service.close();
-  });
-  const peer: CanopyCallerDescriptor = {
-    principalId: 'local-desktop-user',
-    clientInstanceId: 'electron-main:collection-entries',
-    authorityId: 'local',
-    interfaceKind: 'desktop',
-    grants: [
-      CATALOG_GRANTS.read,
-      CATALOG_GRANTS.write,
-      CATALOG_COLLECTION_STORE_GRANT,
-    ],
-  };
-  type Daemon = CanopyDispatcher<
-    typeof CORE_CATALOG_COLLECTION_QUERY_DEFINITIONS,
-    Pick<
-      typeof CORE_CATALOG_COLLECTION_INSTRUCTION_DEFINITIONS,
-      'core.catalog.entry.delete' | 'core.catalog.entry.upsert'
-    >,
-    Record<never, never>
-  >;
-  const compose = async (): Promise<{
-    daemon: Daemon;
-    store: DaemonWorkspaceContextStore;
-  }> => {
-    const operations = new OperationService({
-      openLedger: (): OperationLedger =>
-        OperationLedger.open(join(root, 'operations.sqlite')),
-    });
-    services.push(operations);
-    const workspaceContext = createCoreWorkspaceContextModule({
-      dataRoot: root,
-    });
-    const record = {
-      accountId: 'acct-1',
-      personalOrganizationId: ORG_P,
-      entry: {
-        capabilities: ['resource-context-v1'],
-        organizations: [{ id: ORG_A, name: 'A' }],
-      },
-    };
-    const cloudAccount = {
-      custody: {
-        read: (): Promise<object> =>
-          Promise.resolve({ kind: 'ok', document: { record } }),
-      },
-      refresher: {
-        refresh: (): Promise<object> => Promise.resolve({ outcome: 'applied' }),
-      },
-    } as unknown as DaemonCloudAccountServices;
-    // The daemon's installed catalog, which resolves the skill member too.
-    const pluginReads = {
-      name: 'core.catalog.plugin.read',
-      plane: 'core',
-      definitions: { queries: {}, instructions: {}, streams: {} },
-      handlers: {
-        queries: {
-          'core.catalog.plugin.catalog.list': async (): Promise<object> => {
-            await onList();
-            return {
-              collections: [],
-              skills: [{ ...SKILL, name: SKILL.skillName }],
-              plugins: [],
-              mcpServers: [],
-              deviceMcpServerIds: [],
-            };
-          },
-        },
-        instructions: {},
-        streams: {},
-      },
-    } as never;
-    const daemon: Daemon = createCanopyDispatcher({
-      profile: 'core',
-      definitions: {
-        queries: CORE_CATALOG_COLLECTION_QUERY_DEFINITIONS,
-        instructions: {
-          'core.catalog.entry.delete':
-            CORE_CATALOG_COLLECTION_INSTRUCTION_DEFINITIONS[
-              'core.catalog.entry.delete'
-            ],
-          'core.catalog.entry.upsert':
-            CORE_CATALOG_COLLECTION_INSTRUCTION_DEFINITIONS[
-              'core.catalog.entry.upsert'
-            ],
-          'core.catalog.entry.import':
-            CORE_CATALOG_COLLECTION_INSTRUCTION_DEFINITIONS[
-              'core.catalog.entry.import'
-            ],
-          ...CORE_CATALOG_COLLECTION_DUPLICATE_INSTRUCTION_DEFINITIONS,
-          ...CORE_CATALOG_COLLECTION_PACKAGE_INSTRUCTION_DEFINITIONS,
-        },
-        streams: {},
-      },
-      handlers: createDaemonCatalogCollectionEntries({
-        store: createDaemonCollectionStore({
-          dataRoot: root,
-          platform: { flushDirectory: () => Promise.resolve(undefined) },
-        }),
-        operations,
-        workspaceContext,
-        cloudAccount,
-        dataRoot: root,
-        pluginReads,
-      }).handlers,
-    } as never) as unknown as Daemon;
-    const store = workspaceContextStoreOf(workspaceContext);
-    if (!store) throw new Error('The context module has no store.');
-    await store.syncAccount({
-      accountId: 'acct-1',
-      personalOrganizationId: ORG_P,
-      organizations: [{ id: ORG_A, name: 'A', role: 'MEMBER' as const }],
-      organizationProjectsAvailable: true,
-    });
-    return { daemon, store };
-  };
-  const read = (
-    daemon: Daemon,
-    mode: 'entry' | 'management' = 'entry',
-  ): Promise<unknown> =>
-    daemon.query(
-      'core.catalog.entry.get',
-      { kind: 'collection', read: mode, entryId: `collection:${ID}` },
-      { caller: peer },
-    );
-  const upsert = (
-    daemon: Daemon,
-    key: string,
-    over: object = {},
-  ): Promise<unknown> =>
-    daemon.instruction(
-      'core.catalog.entry.upsert',
-      {
-        kind: 'collection',
-        entryId: `collection:${ID}`,
-        expectedRevision: 'rev-1',
-        name: 'Renamed kit',
-        description: '',
-        members: { skills: [], plugins: [], mcpServers: [] },
-        sharedRevision: null,
-        _meta: { idempotencyKey: key },
-        ...over,
-      } as never,
-      { caller: peer, metadata: { idempotencyKey: key } },
-    );
-  const remove = (
-    daemon: Daemon,
-    key: string,
-    over: object,
-  ): Promise<unknown> =>
-    daemon.instruction(
-      'core.catalog.entry.delete',
-      {
-        kind: 'collection',
-        entryId: `collection:${ID}`,
-        _meta: { idempotencyKey: key },
-        ...over,
-      } as never,
-      { caller: peer, metadata: { idempotencyKey: key } },
-    );
-  const declined = { payload: { kind: 'capability_unavailable' } };
-  const stored = (): Promise<string> => readFile(file(), 'utf8');
-
-  it('serves a local Collection in Personal: its entry read, a replace and a create', async () => {
-    const { daemon } = await compose();
-    await expect(read(daemon)).resolves.toMatchObject({
-      read: 'entry',
-      entry: {
-        entryId: `collection:${ID}`,
-        revision: 'rev-1',
-        unresolvedMembers: [],
-      },
-    });
-    await expect(upsert(daemon, 'a'.repeat(32))).resolves.toMatchObject({
-      entry: { name: 'Renamed kit', unresolvedMembers: [] },
-    });
-    await expect(stored()).resolves.toContain('Renamed kit');
-    await expect(
-      upsert(daemon, 'b'.repeat(32), {
-        entryId: null,
-        expectedRevision: null,
-        name: 'New kit',
-      }),
-    ).resolves.toMatchObject({
-      entry: { name: 'New kit', sharedSource: null },
-    });
-  });
-
-  it('declines a shared source, skill members and an installed Collection to main, writing nothing', async () => {
-    const { daemon } = await compose();
-    await expect(
-      upsert(daemon, 'c'.repeat(32), {
-        members: { skills: [SKILL], plugins: [], mcpServers: [] },
-      }),
-    ).rejects.toMatchObject(declined);
-    await expect(stored()).resolves.toContain('"rev-1"');
-    await write({
-      sharedSource: {
-        remoteId: 'remote-1',
-        fetchedAt: '2026-12-13T10:00:00.000Z',
-      },
-    });
-    await expect(read(daemon)).rejects.toMatchObject(declined);
-    await expect(upsert(daemon, 'd'.repeat(32))).rejects.toMatchObject(
-      declined,
-    );
-    await expect(stored()).resolves.toContain('"rev-1"');
-    await write();
-    await writeFile(
-      join(root, 'resource-install-receipts.json'),
-      JSON.stringify({
-        version: 1,
-        byAccount: { 'acct-1': [receipt(PERSONAL_WORKSPACE_CONTEXT)] },
-      }),
-    );
-    await expect(read(daemon)).rejects.toMatchObject(declined);
-  });
-
-  it('writes nothing when its account epoch moves before the write', async () => {
-    const { daemon, store } = await compose();
-    onList = (): Promise<unknown> =>
-      store.syncAccount({
-        accountId: 'acct-1',
-        personalOrganizationId: ORG_P,
-        organizations: [{ id: ORG_A, name: 'A', role: 'MEMBER' as const }],
-        organizationProjectsAvailable: true,
-      });
-    await expect(upsert(daemon, 'e'.repeat(32))).rejects.toMatchObject({
-      payload: {
-        kind: 'permission_denied',
-        code: 'core.catalog.entryUnreadable',
-        message: 'Resource unavailable (access-removed)',
-      },
-    });
-    await expect(stored()).resolves.toContain('"rev-1"');
-  });
-
-  it('refuses the stored bytes modes and declines a shared source to main, deleting nothing (cutover)', async () => {
-    const { daemon } = await compose();
-    const bytes = '{"version":2,"collection":';
-    await writeFile(file(), bytes);
-    const unreadable = {
-      payload: {
-        kind: 'failed_precondition',
-        code: 'core.catalog.entryUnreadable',
-      },
-    };
-    await expect(read(daemon, 'management')).rejects.toMatchObject(unreadable);
-    await expect(
-      remove(daemon, 'f'.repeat(32), {
-        expectedStoredBytesHash: createHash('sha256')
-          .update(bytes)
-          .digest('hex'),
-      }),
-    ).rejects.toMatchObject(unreadable);
-    await expect(stored()).resolves.toBe(bytes);
-    await write({
-      sharedSource: {
-        remoteId: 'remote-1',
-        fetchedAt: '2026-12-13T10:00:00.000Z',
-      },
-    });
-    await expect(read(daemon, 'management')).rejects.toMatchObject(declined);
-    await expect(
-      remove(daemon, '0'.repeat(32), { expectedRevision: 'rev-1' }),
-    ).rejects.toMatchObject(declined);
-    await expect(stored()).resolves.toContain('"rev-1"');
-  });
-});
-
-describe('CAN-9911 S-E2: main sends the entry write and read to the daemon with no check of its own', () => {
-  const mockInProcess = jest.fn();
-  const mockNoted = jest.fn();
-  let mockAnswer: () => Promise<unknown>;
-  let ClientError: typeof CanopyClientError;
-  let route: typeof EntryRouteModule;
-
-  beforeAll(async () => {
-    jest.resetModules();
-    jest.doMock('../../observability', () => ({
-      getObservabilityService: (): object => ({
-        recordSessionDiagnostic: jest.fn(),
-      }),
-    }));
-    jest.doMock('../../collections/collection-store', () => ({
-      // Main's former check refuses: the cutover never asks it.
-      checkCollectionEntryBeforeDaemon: (): Promise<object> =>
-        Promise.resolve({ refused: true }),
-      readCollectionSharedSource: (): Promise<null> => Promise.resolve(null),
-      noteCollectionEntryDeleteInDaemon: jest.fn(),
-      noteCollectionEntryWriteInDaemon: mockNoted,
-    }));
-    jest.doMock('../../lib/daemon-mcp-curated-route', () => ({
-      selectDaemonMcpCurated: (): boolean => true,
-      daemonHostPlatform: (): string => 'linux',
-    }));
-    jest.doMock('../../lib/paths', () => ({
-      getDataDir: (): string => '/data',
-      isSameDataRoot: (): Promise<boolean> => Promise.resolve(true),
-    }));
-    jest.doMock('../../canopy-runtime/electron-daemon-health', () => ({
-      getElectronDaemonHealth: (): object => ({
-        isLatched: (): boolean => false,
-        setConsumerEnabled: jest.fn(),
-        noteFallback: jest.fn(),
-      }),
-    }));
-    jest.doMock('../../canopy-runtime/daemon-routable-caller', () => ({
-      isDaemonRoutableCaller: (): boolean => true,
-      isDaemonRoutableWindowCaller: (): boolean => false,
-    }));
-    jest.doMock('../../canopy-runtime/electron-daemon-access', () => ({
-      getElectronDaemonFilesContext: (): Promise<object> =>
-        Promise.resolve({ authorityId: 'local', canonicalDataRoot: '/data' }),
-      getElectronDaemonConnections: (): object => ({
-        get: (): Promise<object> =>
-          Promise.resolve({
-            client: {
-              manifest: { has: (): boolean => true },
-              signal: new AbortController().signal,
-              query: (): Promise<unknown> => mockAnswer(),
-              instruction: (): Promise<unknown> => mockAnswer(),
-            },
-          }),
-      }),
-    }));
-    await jest.isolateModulesAsync(async () => {
-      ({ CanopyClientError: ClientError } =
-        await import('@canopy/core-client'));
-      route =
-        await import('../../canopy-runtime/daemon-collection-entry-route');
-    });
-  });
-  afterAll(() => {
-    jest.resetModules();
-  });
-  const context = {
-    caller: { grants: [] },
-    signal: new AbortController().signal,
-  } as never;
-  const answer = { entry: { entryId: `collection:${ID}`, name: 'Kit' } };
-  const params = {
-    kind: 'collection',
-    entryId: null,
-    expectedRevision: null,
-    name: 'Kit',
-    description: '',
-    members: { skills: [], plugins: [], mcpServers: [] },
-    sharedRevision: null,
-    _meta: { idempotencyKey: 'a'.repeat(32) },
-  } as never;
-
-  it('answers an upsert the daemon wrote, notes the inventory, and runs one in process only when declined', async () => {
-    mockAnswer = (): Promise<unknown> => Promise.resolve(answer);
-    await expect(
-      route.withDaemonCollectionEntryUpsert(mockInProcess)(params, context),
-    ).resolves.toEqual(answer);
-    expect(mockNoted).toHaveBeenCalledTimes(1);
-    expect(mockInProcess).not.toHaveBeenCalled();
-    mockAnswer = (): Promise<unknown> =>
-      Promise.reject(
-        new ClientError({
-          kind: 'capability_unavailable',
-          message: 'This Collection operation runs in the desktop app.',
-          retry: { kind: 'never' },
-        }),
-      );
-    mockInProcess.mockResolvedValue(answer);
-    await expect(
-      route.withDaemonCollectionEntryUpsert(mockInProcess)(params, context),
-    ).resolves.toEqual(answer);
-    expect(mockInProcess).toHaveBeenCalledTimes(1);
-  });
-
-  it('sends the entry read and passes the management answer through, with no check of its own', async () => {
-    const management = {
-      read: 'management',
-      entryId: `collection:${ID}`,
-      storedBytesHash: 'a'.repeat(64),
-    };
-    mockAnswer = (): Promise<unknown> => Promise.resolve(management);
-    mockInProcess.mockClear();
-    const get = route.withDaemonCollectionEntryGet(mockInProcess);
-    await expect(
-      get(
-        { kind: 'collection', read: 'management', entryId: `collection:${ID}` },
-        context,
-      ),
-    ).resolves.toEqual(management);
-    mockAnswer = (): Promise<unknown> =>
-      Promise.resolve({ read: 'entry', ...answer });
-    await expect(
-      get(
-        { kind: 'collection', read: 'entry', entryId: `collection:${ID}` },
-        context,
-      ),
-    ).resolves.toEqual({ read: 'entry', ...answer });
-    expect(mockInProcess).not.toHaveBeenCalled();
-  });
-});
-
-/**
- * CAN-9913 evict8: a call from this computer's own window (window IPC or the
- * main surface's relay) to the Collection entry read, upsert, delete or
- * duplicate refuses `unavailable` when the daemon can't take it (latched,
- * host setup or dial failed, another data root, a lapsed lease), never
- * running the op in process; the refusal passes each op's own error contract
- * through the dispatcher. The App Advisor relay and a duplicate without
- * `failClosed` keep the in-process fallback, as do an unadvertised op and a
- * `capability_unavailable` decline.
- */
-describe('CAN-9913 evict8: Collection entries fail closed for this computer’s windows', () => {
-  const mockInProcess = jest.fn();
-  const mockReadSource = jest.fn();
-  const mockNoteDelete = jest.fn();
-  const mockRefreshInventory = jest.fn();
-  let mockLatched = false;
-  let mockSameRoot = true;
-  let mockAdvertised = true;
-  let mockContext: () => Promise<object>;
-  let mockDial: () => Promise<object>;
-  let mockAnswer: (
-    op?: string,
-    params?: unknown,
-    options?: { signal?: AbortSignal; markDispatched?: () => void },
-  ) => Promise<unknown>;
-  let mockResourceContextEnabled = false;
-  const mockRecordResourceInstall = jest.fn<Promise<void>, unknown[]>();
-  const mockGetSharedCollection = jest.fn<Promise<object>, [string]>();
-  const mockRecordSubscription = jest.fn();
-  let ClientError: typeof CanopyClientError;
-  let markUnreachable: (error: Error, reason: 'connect_timeout') => Error;
-  let translate: (definition: never, error: unknown) => { payload: object };
-  let definitions: Record<string, unknown>;
-  let route: typeof EntryRouteModule;
-
-  beforeAll(async () => {
-    jest.resetModules();
-    // The real window and relay caller checks, not an earlier suite's mock.
-    jest.dontMock('../../canopy-runtime/daemon-routable-caller');
-    jest.doMock('../../observability', () => ({
-      getObservabilityService: (): object => ({
-        recordSessionDiagnostic: jest.fn(),
-      }),
-    }));
-    jest.doMock('../../collections/collection-store', () => ({
-      readCollectionSharedSource: mockReadSource,
-      noteCollectionEntryDeleteInDaemon: mockNoteDelete,
-      noteCollectionEntryWriteInDaemon: jest.fn(),
-    }));
-    jest.doMock('../../plugins/invocable-inventory-service', () => ({
-      refreshInvocableInventoryAfterMutation: mockRefreshInventory,
-    }));
-    jest.doMock('../../lib/resource-context', () => ({
-      resourceContextEnabled: (): boolean => mockResourceContextEnabled,
-      resourceContextSnapshot: (): Promise<string> => Promise.resolve('epoch'),
-      assertResourceContextSnapshot: (): Promise<void> => Promise.resolve(),
-    }));
-    jest.doMock('../../lib/workspace-context-service', () => ({
-      getWorkspaceContextService: (): object => ({
-        getState: (): object => ({ context: ORG }),
-      }),
-    }));
     jest.doMock('../../lib/resource-install-context', () => ({
-      recordResourceInstall: (...args: unknown[]): Promise<void> =>
-        mockRecordResourceInstall(...args),
+      recordResourceInstall: mockRecordInstall,
     }));
     jest.doMock('../../collections/canopy-server-client', () => ({
-      getSharedCollection: (id: string): Promise<object> =>
-        mockGetSharedCollection(id),
+      getSharedCollection: mockGetShared,
     }));
     jest.doMock('../../canopy-cloud/shared-item-subscriptions', () => ({
-      recordSharedItemInstall: (...args: unknown[]): void => {
-        mockRecordSubscription(...args);
-      },
+      recordSharedItemInstall: mockSubscribe,
     }));
     jest.doMock('../../lib/daemon-mcp-curated-route', () => ({
-      selectDaemonMcpCurated: (): boolean => !mockLatched,
       daemonHostPlatform: (): string => 'win32',
     }));
     jest.doMock('../../lib/paths', () => ({
@@ -2299,605 +1511,547 @@ describe('CAN-9913 evict8: Collection entries fail closed for this computer’s 
       };
       route =
         await import('../../canopy-runtime/daemon-collection-entry-route');
+      const policy = await import('../resource-context-policy-service');
+      decide = (input): Promise<ResourceContextDecision> =>
+        policy.getResourceContextPolicyService().decide(input);
     });
-  });
+    await import('../../canopy-runtime/collection-receipt-responder');
+  }, 60_000);
   afterAll(() => {
     jest.resetModules();
   });
 
-  const client = (): object => ({
+  const client = (openStream: (op: string) => Promise<object>): object => ({
     manifest: { has: (): boolean => mockAdvertised },
-    openStream: () =>
-      Promise.resolve({
-        onFrame: () => () => undefined,
-        close: jest.fn(),
-      }),
+    openStream,
     signal: new AbortController().signal,
-    query: (op: string, params: unknown): Promise<unknown> =>
-      mockAnswer(op, params),
-    instruction: (
-      op: string,
-      params: unknown,
-      options?: { signal?: AbortSignal; markDispatched?: () => void },
-    ): Promise<unknown> => mockAnswer(op, params, options),
+    query: (op: string, params: unknown) => mockAnswer(op, params),
+    instruction: (op: string, params: unknown, options?: Options) =>
+      mockAnswer(op, params, options),
   });
+  const fail = (
+    kind: CanopyClientError['payload']['kind'],
+    message: string = kind,
+    extra: object = {},
+  ): (() => Promise<never>) => {
+    return () =>
+      Promise.reject(
+        new ClientError({ kind, message, retry: { kind: 'never' }, ...extra }),
+      );
+  };
+  const settled = (): Promise<void> =>
+    new Promise((resolve) => setImmediate(resolve));
+  const ranInApp = { inProcess: true };
   beforeEach(() => {
-    mockInProcess.mockReset().mockResolvedValue({ inProcess: true });
+    jest.clearAllMocks();
+    mockInProcess.mockReset().mockResolvedValue(ranInApp);
     mockReadSource.mockReset().mockResolvedValue(null);
-    mockNoteDelete.mockReset();
-    mockRefreshInventory.mockReset();
-    mockRecordSubscription.mockReset();
-    mockResourceContextEnabled = false;
-    mockRecordResourceInstall.mockReset().mockResolvedValue(undefined);
-    mockGetSharedCollection.mockReset().mockResolvedValue({
-      id: 'remote-1',
-      contentHash: 'a'.repeat(64),
-      owner: { type: 'organization', id: 'org-a', name: 'Org A' },
-      shareScope: 'organization',
-    });
+    mockRecordInstall.mockReset().mockResolvedValue(undefined);
+    mockEnforced = false;
+    mockSelected = ORG;
     mockLatched = false;
     mockSameRoot = true;
     mockAdvertised = true;
     mockContext = (): Promise<object> =>
       Promise.resolve({ authorityId: 'local', canonicalDataRoot: '/data' });
-    mockDial = (): Promise<object> => Promise.resolve({ client: client() });
+    mockDial = (): Promise<object> =>
+      Promise.resolve({
+        client: client(() =>
+          Promise.resolve({ onFrame: jest.fn(), close: jest.fn() }),
+        ),
+      });
     mockAnswer = (): Promise<unknown> => Promise.resolve({ served: true });
   });
 
-  // Main's window IPC caller, its main surface relay, and App Advisor's relay.
+  it('decides every resource the way the background service does', async () => {
+    const account = (
+      capabilities: string[],
+    ): NonNullable<ResourceContextAccount['entry']> => ({
+      capabilities,
+      personalOrganizationId: ORG_P,
+      organizations: [{ id: ORG_A }],
+      accountId: 'acct-1',
+    });
+    const accounts: Record<string, ResourceContextAccount> = {
+      older: { status: 'ok', entry: account([]) },
+      current: { status: 'ok', entry: account(['resource-context-v1']) },
+      'signed-out': { status: 'ok', entry: null },
+      unreadable: { status: 'unavailable', entry: null },
+    };
+    const organization = (id: string): unknown => ({
+      type: 'organization',
+      id,
+      name: null,
+    });
+    const owners: Record<string, unknown> = {
+      own: { type: 'user', id: 'local', name: null },
+      organization: organization(ORG_A),
+      personal: organization(ORG_P),
+      left: organization(ORG_B),
+      system: { type: 'system' },
+      unknown: undefined,
+    };
+    const provenances = {
+      'made-here': undefined,
+      'from-personal': receipt(PERSONAL),
+      'from-organization': receipt(ORG),
+      'from-other': receipt(OTHER),
+      'from-damaged': standIn<InstallReceipt>({ family: 'collections' }),
+    };
+    const invocations: Record<
+      string,
+      Omit<ResourceContextInput['invocation'], 'context'>
+    > = {
+      now: { mode: 'foreground' },
+      later: { mode: 'background' },
+      'later-in-organization': {
+        mode: 'background',
+        executionContext: serializeWorkspaceContext(ORG),
+      },
+      'later-in-nonsense': {
+        mode: 'background',
+        executionContext: 'nonsense',
+      },
+      'later-bound': { mode: 'background', boundBindingId: 'b1' },
+    };
+    const expected: Record<string, string> = {
+      'current own made-here now Personal': 'allow',
+      'current organization from-organization later-in-organization Personal':
+        'allow',
+      'current organization from-organization now Personal': 'context-mismatch',
+      'current organization made-here later Organization': 'context-mismatch',
+      'current left made-here now Organization': 'access-removed',
+      'unreadable organization made-here now Organization': 'access-removed',
+      'signed-out organization made-here later-in-organization Organization':
+        'access-removed',
+      'current organization from-organization later-in-organization Organization changed':
+        'access-removed',
+      'current own from-damaged now Personal': 'unknown-provenance',
+      'current own made-here later-bound Personal': 'unsupported-target',
+    };
+    const decided: Record<string, string> = {};
+    for (const [status, accountNow] of Object.entries(accounts))
+      for (const [who, owner] of Object.entries(owners))
+        for (const [source, provenance] of Object.entries(provenances))
+          for (const [mode, invocation] of Object.entries(invocations))
+            for (const [where, selected] of [
+              ['Personal', PERSONAL],
+              ['Organization', ORG],
+            ] as const)
+              for (const changed of [false, true]) {
+                mockAccount = accountNow;
+                mockSelected = selected;
+                const input: ResourceContextInput = {
+                  resource: {
+                    owner,
+                    ...(provenance && { provenance }),
+                    subject: { kind: 'plugin', name: ' Team\u0007kit ' },
+                  },
+                  invocation: { ...invocation, context: mockSelected },
+                };
+                mockEpochs = changed ? [1, 2] : [1, 1];
+                const app = await decide(input);
+                const service = decideAccountResourceContext(
+                  resourceContextPolicy,
+                  input,
+                  mockAccount,
+                  mockSelected,
+                  changed,
+                );
+                expect({ input, changed, decision: service }).toEqual({
+                  input,
+                  changed,
+                  decision: app,
+                });
+                const row = [status, who, source, mode, where];
+                decided[[...row, ...(changed ? ['changed'] : [])].join(' ')] =
+                  app.allow ? 'allow' : app.reason;
+              }
+    expect(decided).toMatchObject(expected);
+  });
+
   const desktop = { interfaceKind: 'desktop', authorityId: 'local-desktop' };
-  const callers = {
-    window: {
-      ...desktop,
-      principalId: 'local-desktop-user',
-      clientInstanceId: 'electron-web-contents:7',
-    },
-    'main relay': {
-      ...desktop,
-      principalId: 'local-desktop-renderer:main',
-      clientInstanceId: 'renderer-relay:main-1',
-    },
+  const window = {
+    ...desktop,
+    principalId: 'local-desktop-user',
+    clientInstanceId: 'electron-web-contents:7',
   };
-  const advisorCaller = {
+  const mainWindow = {
+    ...desktop,
+    principalId: 'local-desktop-renderer:main',
+    clientInstanceId: 'renderer-relay:main-1',
+  };
+  const advisor = {
     ...desktop,
     principalId: 'local-desktop-renderer:app-advisor',
     clientInstanceId: 'renderer-relay:advisor-1',
   };
-  const ctx = (caller: object): never =>
-    ({ caller, signal: new AbortController().signal }) as never;
+  const ctx = (caller: object, over: object = {}): never =>
+    standIn({ caller, signal: new AbortController().signal, ...over });
+  const entryId = `collection:${ID}`;
+  let keys = 0;
+  const newKey = (): string => String((keys += 1)).padStart(32, 'a');
+  const get = async (caller: object = window): Promise<unknown> =>
+    route.withDaemonCollectionEntryGet(mockInProcess)(
+      { kind: 'collection', read: 'entry', entryId },
+      ctx(caller),
+    );
+  const upsert = async (caller: object = window): Promise<unknown> =>
+    route.withDaemonCollectionEntryUpsert(mockInProcess)(
+      standIn({
+        kind: 'collection',
+        entryId: null,
+        expectedRevision: null,
+        name: 'Kit',
+        description: '',
+        members: { skills: [], plugins: [], mcpServers: [] },
+        sharedRevision: null,
+        _meta: { idempotencyKey: newKey() },
+      }),
+      ctx(caller),
+    );
+  const remove = async (
+    caller: object = window,
+    idempotencyKey = newKey(),
+  ): Promise<unknown> =>
+    route.withDaemonCollectionEntryDelete(mockInProcess)(
+      standIn<never>({
+        kind: 'collection',
+        entryId,
+        expectedRevision: 'rev-1',
+        _meta: { idempotencyKey },
+      }),
+      ctx(caller),
+    );
+  const refusal = (code: string, message: string, effects?: string[]): Error =>
+    new Error([code, message, ...(effects ?? [])].join(': '));
+  const duplicate = (failClosed?: boolean): Promise<unknown> =>
+    route.duplicateCollectionOnDaemon(ID, mockInProcess, refusal, {
+      failClosed,
+    });
+  const update = (): Promise<unknown> =>
+    route.applyCollectionSharedUpdateOnDaemon(
+      { collectionId: ID, expectedRevision: 'rev-1' },
+      mockInProcess,
+      refusal,
+      { failClosed: true },
+    );
+  const packageRef = { version: 1, digest: `pp:v1:${'a'.repeat(43)}` } as const;
+  const install = async (
+    target: object = { create: { name: 'Kit', description: '' } },
+    idempotencyKey = newKey(),
+    over: object = {},
+  ): Promise<unknown> =>
+    route.withDaemonCollectionEntryImport(mockInProcess)(
+      standIn<never>({
+        kind: 'collection',
+        mode: 'install',
+        remoteId: 'remote-1',
+        fromPublicShare: false,
+        expectedContentHash: 'a'.repeat(64),
+        package: packageRef,
+        target,
+        _meta: { idempotencyKey },
+      }),
+      ctx(window, over),
+    );
 
   const outages: Record<string, () => void> = {
-    latched: () => {
+    'was given up on': () => {
       mockLatched = true;
     },
-    'host setup failed': () => {
+    'cannot be set up': () => {
       mockContext = (): Promise<object> => Promise.reject(new Error('no host'));
     },
-    'dial failed': () => {
+    'cannot be reached': () => {
       mockDial = (): Promise<object> =>
         Promise.reject(markUnreachable(new Error('dial'), 'connect_timeout'));
     },
-    'another data root': () => {
+    'uses another data folder': () => {
       mockSameRoot = false;
     },
-    'a lapsed lease': () => {
-      mockAnswer = (): Promise<never> =>
-        Promise.reject(
-          new ClientError({
+    'no longer knows the app': () => {
+      mockAnswer = fail('not_found', DAEMON_LEASE_REQUIRED_MESSAGE);
+    },
+  };
+  it.each(Object.entries(outages))(
+    'asks a window to try again, and changes nothing itself, when the service %s',
+    async (what, breakIt) => {
+      breakIt();
+      const payload = (kind: string): object => ({
+        kind: 'unavailable',
+        message: "The app's background service isn't available. Try again.",
+        retry: { kind },
+      });
+      const failed = (error: unknown): unknown => error;
+      for (const caller of [window, mainWindow])
+        for (const [op, run, retry] of [
+          ['get', get, 'same_request'],
+          ['upsert', upsert, 'same_idempotency_key'],
+          ['delete', remove, 'same_idempotency_key'],
+        ] as const) {
+          const error = await run(caller).catch(failed);
+          expect(error).toMatchObject({ payload: payload(retry) });
+          expect(
+            translate(
+              standIn(
+                Object.assign({}, definitions[`core.catalog.entry.${op}`]),
+              ),
+              error,
+            ).payload,
+          ).toEqual(payload(retry));
+        }
+      expect(await duplicate(true).catch(failed)).toMatchObject({
+        payload: payload('never'),
+      });
+      expect(mockInProcess).not.toHaveBeenCalled();
+      expect(mockNoteDelete).not.toHaveBeenCalled();
+      if (what === 'no longer knows the app')
+        await expect(get(advisor)).rejects.toMatchObject({
+          payload: {
             kind: 'not_found',
             message: DAEMON_LEASE_REQUIRED_MESSAGE,
-            retry: { kind: 'never' },
-          }),
-        );
-    },
-  };
-  const ops = {
-    'core.catalog.entry.get': async (caller: object): Promise<unknown> =>
-      route.withDaemonCollectionEntryGet(mockInProcess)(
-        { kind: 'collection', read: 'entry', entryId: `collection:${ID}` },
-        ctx(caller),
-      ),
-    'core.catalog.entry.upsert': async (caller: object): Promise<unknown> =>
-      route.withDaemonCollectionEntryUpsert(mockInProcess)(
-        {
-          kind: 'collection',
-          entryId: null,
-          expectedRevision: null,
-          name: 'Kit',
-          description: '',
-          members: { skills: [], plugins: [], mcpServers: [] },
-          sharedRevision: null,
-          _meta: { idempotencyKey: 'f'.repeat(32) },
-        } as never,
-        ctx(caller),
-      ),
-    'core.catalog.entry.delete': async (
-      caller: object,
-      key = 'f'.repeat(32),
-    ): Promise<unknown> =>
-      route.withDaemonCollectionEntryDelete(mockInProcess)(
-        {
-          kind: 'collection',
-          entryId: `collection:${ID}`,
-          expectedRevision: 'rev-1',
-          _meta: { idempotencyKey: key },
-        } as never,
-        ctx(caller),
-      ),
-  };
-  const retry = {
-    'core.catalog.entry.get': 'same_request',
-    'core.catalog.entry.upsert': 'same_idempotency_key',
-    'core.catalog.entry.delete': 'same_idempotency_key',
-  };
-
-  const cases = Object.keys(callers).flatMap((who) =>
-    Object.keys(outages).flatMap((outage) =>
-      (Object.keys(ops) as (keyof typeof ops)[]).map(
-        (op) => [who as keyof typeof callers, op, outage] as const,
-      ),
-    ),
-  );
-  it.each(cases)(
-    'a %s’s %s refuses unavailable on %s, never in process',
-    async (who, op, outage) => {
-      outages[outage]();
-      const error = await ops[op](callers[who]).catch((e: unknown) => e);
-      const payload = {
-        kind: 'unavailable',
-        message: "The app's background service isn't available. Try again.",
-        retry: { kind: retry[op] },
-      };
-      expect(error).toMatchObject({ payload });
-      expect((error as { payload: object }).payload).toEqual(payload);
-      // The dispatcher keeps it: the op's own error contract admits it.
-      expect(translate(definitions[op] as never, error).payload).toEqual(
-        payload,
-      );
-      expect(mockInProcess).not.toHaveBeenCalled();
-      // A delete reads its source only once a session was taken (a lapsed
-      // lease answers the send), and notes no removal for a call never admitted.
-      expect(mockReadSource).toHaveBeenCalledTimes(
-        op === 'core.catalog.entry.delete' && outage === 'a lapsed lease'
-          ? 1
-          : 0,
-      );
-      expect(mockNoteDelete).not.toHaveBeenCalled();
+          },
+        });
+      else {
+        expect(await get(advisor)).toEqual(ranInApp);
+        expect(await duplicate()).toEqual(ranInApp);
+      }
     },
   );
 
-  it.each(Object.keys(outages).filter((o) => o !== 'a lapsed lease'))(
-    'the App Advisor relay keeps the in-process read on %s',
-    async (outage) => {
-      outages[outage]();
-      await expect(
-        ops['core.catalog.entry.get'](advisorCaller),
-      ).resolves.toEqual({ inProcess: true });
-      expect(mockInProcess).toHaveBeenCalledTimes(1);
-    },
-  );
-
-  it('the App Advisor relay keeps the daemon’s own lapsed-lease answer', async () => {
-    outages['a lapsed lease']();
-    await expect(
-      ops['core.catalog.entry.get'](advisorCaller),
-    ).rejects.toMatchObject({
-      payload: { kind: 'not_found', message: DAEMON_LEASE_REQUIRED_MESSAGE },
-    });
+  it('passes on what the service answers, and does the work itself only when the service cannot', async () => {
+    for (const run of [get, upsert, remove])
+      expect(await run()).toEqual({ served: true });
+    expect(mockNoteWrite).toHaveBeenCalled();
     expect(mockInProcess).not.toHaveBeenCalled();
-  });
-
-  it('a window’s unadvertised op or capability_unavailable decline still runs in process', async () => {
+    mockAnswer = fail('capability_unavailable');
+    for (const run of [get, upsert, remove, duplicate])
+      expect(await run()).toEqual(ranInApp);
     mockAdvertised = false;
-    await expect(
-      ops['core.catalog.entry.upsert'](callers.window),
-    ).resolves.toEqual({ inProcess: true });
-    mockAdvertised = true;
-    mockAnswer = (): Promise<unknown> =>
-      Promise.reject(
-        new ClientError({
-          kind: 'capability_unavailable',
-          message: 'This Collection operation runs in the desktop app.',
-          retry: { kind: 'never' },
-        }),
-      );
-    await expect(
-      ops['core.catalog.entry.delete'](callers.window),
-    ).resolves.toEqual({ inProcess: true });
-    expect(mockInProcess).toHaveBeenCalledTimes(2);
+    expect(await upsert()).toEqual(ranInApp);
   });
 
-  it('a window’s sent delete whose reply is lost keeps its existing answer', async () => {
-    mockAnswer = (): Promise<unknown> =>
-      Promise.reject(markUnreachable(new Error('gone'), 'connect_timeout'));
-    const error = await ops['core.catalog.entry.delete'](callers.window).catch(
-      (e: unknown) => e,
+  it('reports a refusal as unreadable, notes a policy one, and never deletes past it', async () => {
+    const code = 'core.catalog.entryUnreadable';
+    mockAnswer = fail(
+      'permission_denied',
+      'Resource unavailable (context-mismatch)',
+      { code },
     );
-    expect(error).toMatchObject({
-      payload: { kind: 'unavailable', retry: { kind: 'same_idempotency_key' } },
-    });
-    expect((error as { message: string }).message).toContain(
-      'stopped before it answered',
+    await expect(remove()).rejects.toMatchObject({ payload: { code } });
+    mockAnswer = fail(
+      'failed_precondition',
+      'Resource unavailable (receipt-unreadable)',
+      { code },
     );
-    expect(mockReadSource).toHaveBeenCalledTimes(1);
-    expect(mockNoteDelete).toHaveBeenCalledTimes(1);
+    await expect(remove()).rejects.toMatchObject({ payload: { code } });
+    expect(mockDiagnostic.mock.calls).toMatchObject([
+      [{ kind: 'resource_context_denied', reason: 'context-mismatch' }],
+    ]);
     expect(mockInProcess).not.toHaveBeenCalled();
   });
 
-  const leaseExpired = (): Promise<never> =>
-    Promise.reject(
-      new ClientError({
-        kind: 'not_found',
-        message: 'The client lease expired.',
-        retry: { kind: 'never' },
-      }),
-    );
-  it('a window’s delete whose lease expired after admission may have run: its same-key replay confirms the removal', async () => {
-    // Its own key: no earlier test's unknown outcome; the source reads once.
-    const key = 'e'.repeat(32);
-    const source = { shareId: 'share-1' };
-    mockReadSource.mockResolvedValueOnce(source);
-    mockAnswer = leaseExpired;
-    const error = await ops['core.catalog.entry.delete'](
-      callers.window,
-      key,
-    ).catch((e: unknown) => e);
-    expect(error).toMatchObject({
-      payload: { kind: 'unavailable', retry: { kind: 'same_idempotency_key' } },
-    });
-    expect((error as { message: string }).message).toContain(
-      'stopped before it answered',
-    );
-    expect(mockNoteDelete).toHaveBeenNthCalledWith(1, ID, undefined);
-    // The same key, declined to main: its unknown outcome confirms the source.
-    mockAnswer = (): Promise<unknown> =>
-      Promise.reject(
-        new ClientError({
-          kind: 'capability_unavailable',
-          message: 'This Collection operation runs in the desktop app.',
-          retry: { kind: 'never' },
-        }),
+  it.each([
+    [
+      'reply is lost',
+      (): Promise<never> =>
+        Promise.reject(markUnreachable(new Error('gone'), 'connect_timeout')),
+    ],
+    [
+      'connection expires',
+      (): Promise<never> => fail('not_found', 'The client lease expired.')(),
+    ],
+  ])(
+    'says a change may have happened when its %s, and a retry of the delete settles it',
+    async (_case, lose) => {
+      const key = newKey();
+      const source = { shareId: 'share-1' };
+      mockReadSource.mockResolvedValueOnce(source);
+      mockAnswer = lose;
+      const message: unknown = expect.stringContaining(
+        'stopped before it answered',
       );
-    await expect(
-      ops['core.catalog.entry.delete'](callers.window, key),
-    ).resolves.toEqual({ inProcess: true });
-    expect(mockReadSource).toHaveBeenCalledTimes(2);
-    expect(mockNoteDelete).toHaveBeenNthCalledWith(2, ID, source);
-  });
-
-  const duplicate = (options?: { failClosed?: boolean }): Promise<unknown> =>
-    route.duplicateCollectionOnDaemon(
-      ID,
-      mockInProcess,
-      (code, message) => new Error(`${code}: ${message}`),
-      options,
-    );
-  it.each(Object.keys(outages))(
-    'a window’s collections:duplicate-collection (core.catalog.collection.duplicate) refuses with retry never on %s',
-    async (outage) => {
-      outages[outage]();
-      const error = await duplicate({ failClosed: true }).catch(
-        (e: unknown) => e,
-      );
-      expect((error as { payload: object }).payload).toEqual({
-        kind: 'unavailable',
-        message: "The app's background service isn't available. Try again.",
-        retry: { kind: 'never' },
+      await expect(remove(window, key)).rejects.toMatchObject({
+        message,
+        payload: {
+          kind: 'unavailable',
+          retry: { kind: 'same_idempotency_key' },
+        },
+      });
+      await expect(duplicate(true)).rejects.toMatchObject({
+        payload: { kind: 'unavailable', retry: { kind: 'never' } },
       });
       expect(mockInProcess).not.toHaveBeenCalled();
+      expect(mockNoteDelete).toHaveBeenLastCalledWith(ID, undefined);
+      mockAnswer = fail('capability_unavailable');
+      expect(await remove(window, key)).toEqual(ranInApp);
+      expect(mockNoteDelete).toHaveBeenLastCalledWith(ID, source);
     },
   );
 
-  it('a window’s duplicate whose reply is lost answers unavailable, retry never', async () => {
-    mockAnswer = (): Promise<unknown> =>
-      Promise.reject(markUnreachable(new Error('gone'), 'connect_timeout'));
-    await expect(duplicate({ failClosed: true })).rejects.toMatchObject({
-      payload: { kind: 'unavailable', retry: { kind: 'never' } },
-    });
-    expect(mockInProcess).not.toHaveBeenCalled();
-  });
-
-  it('a window’s duplicate whose lease expired after admission answers unavailable, retry never', async () => {
-    mockAnswer = leaseExpired;
-    await expect(duplicate({ failClosed: true })).rejects.toMatchObject({
-      payload: { kind: 'unavailable', retry: { kind: 'never' } },
-    });
-    expect(mockInProcess).not.toHaveBeenCalled();
-  });
-
-  it.each([undefined, { failClosed: false }])(
-    'a duplicate without failClosed (%p) still runs in process when latched',
-    async (options) => {
-      mockLatched = true;
-      await expect(duplicate(options)).resolves.toEqual({ inProcess: true });
-      expect(mockInProcess).toHaveBeenCalledTimes(1);
-    },
-  );
-
-  it('I3: cancelling core.catalog.entry.import during session acquisition aborts with cancelled and never sends or falls back', async () => {
-    let dialStartedResolve: (() => void) | null = null;
-    const dialStarted = new Promise<void>((resolve) => {
-      dialStartedResolve = resolve;
-    });
-    mockDial = (): Promise<object> => {
-      dialStartedResolve?.();
-      return new Promise<object>(() => undefined);
-    };
-    const instructionCalled = jest.fn();
-    mockAnswer = (): Promise<unknown> => {
-      instructionCalled();
-      return Promise.resolve({ served: true });
-    };
-    const controller = new AbortController();
-    const markDispatched = jest.fn();
-    const pending = route.withDaemonCollectionEntryImport(mockInProcess)(
-      {
-        kind: 'collection',
-        mode: 'install',
-        remoteId: 'share-1',
-        fromPublicShare: false,
-        expectedContentHash: 'a'.repeat(64),
-        package: { version: 1, digest: `pp:v1:${'a'.repeat(43)}` },
-        target: { create: { name: 'Kit', description: '' } },
-        _meta: { idempotencyKey: 'c'.repeat(32) },
-      } as never,
-      {
-        caller: callers.window,
-        signal: controller.signal,
-        markDispatched,
-      } as never,
-    );
-    await dialStarted;
-    controller.abort();
-    await expect(pending).rejects.toMatchObject({
-      payload: { kind: 'cancelled' },
-    });
-    expect(markDispatched).not.toHaveBeenCalled();
-    expect(instructionCalled).not.toHaveBeenCalled();
-    expect(mockInProcess).not.toHaveBeenCalled();
-  });
-
-  it('I3: cancelling core.catalog.entry.import after dispatch forwards signal + markDispatched and reports outcome unknown', async () => {
-    const controller = new AbortController();
-    const markDispatched = jest.fn();
-    let forwardedSignal: AbortSignal | undefined;
+  it('cancels an install before it is sent, and calls it unknown after', async () => {
+    const sends = jest.fn();
     mockAnswer = (_op, _params, options): Promise<unknown> => {
-      forwardedSignal = options?.signal;
+      sends();
       options?.markDispatched?.();
-      return new Promise<unknown>((_resolve, reject) => {
-        options?.signal?.addEventListener(
-          'abort',
-          () =>
-            reject(
-              new ClientError({
-                kind: 'cancelled',
-                message: 'Cancelled',
-                retry: { kind: 'never' },
-              }),
-            ),
-          { once: true },
+      return new Promise((_resolve, reject) => {
+        options?.signal?.addEventListener('abort', () =>
+          fail('cancelled')().catch(reject),
         );
       });
     };
-    const pending = route.withDaemonCollectionEntryImport(mockInProcess)(
-      {
-        kind: 'collection',
-        mode: 'install',
-        remoteId: 'share-1',
-        fromPublicShare: false,
-        expectedContentHash: 'a'.repeat(64),
-        package: { version: 1, digest: `pp:v1:${'a'.repeat(43)}` },
-        target: { create: { name: 'Kit', description: '' } },
-        _meta: { idempotencyKey: 'd'.repeat(32) },
-      } as never,
-      {
-        caller: callers.window,
+    const dial = mockDial;
+    const markDispatched = jest.fn();
+    const cancel = async (): Promise<unknown> => {
+      const controller = new AbortController();
+      const pending = install(undefined, undefined, {
         signal: controller.signal,
         markDispatched,
-      } as never,
-    );
-    await new Promise<void>((resolve) => setImmediate(resolve));
-    controller.abort();
-    await expect(pending).rejects.toMatchObject({
+      }).catch((error: unknown) => error);
+      await settled();
+      controller.abort();
+      return pending;
+    };
+    mockDial = (): Promise<object> => new Promise(() => undefined);
+    expect(await cancel()).toMatchObject({ payload: { kind: 'cancelled' } });
+    expect(sends).not.toHaveBeenCalled();
+    expect(markDispatched).not.toHaveBeenCalled();
+    mockDial = dial;
+    expect(await cancel()).toMatchObject({
       payload: {
         kind: 'unavailable',
         message: 'The outcome is unknown.',
         retry: { kind: 'same_idempotency_key' },
       },
     });
-    expect(forwardedSignal).toBe(controller.signal);
     expect(markDispatched).toHaveBeenCalledTimes(1);
     expect(mockInProcess).not.toHaveBeenCalled();
-    await new Promise<void>((resolve) => setImmediate(resolve));
+    await settled();
     expect(mockRefreshInventory).toHaveBeenCalledWith(
       'core.catalog.entry.import',
     );
   });
 
-  it('I5: refreshes desktop invocable inventory after daemon sharedUpdate.apply success and on partial-effect failures, not on pre-write hand-off', async () => {
-    const request = {
-      collectionId: ID,
-      expectedRevision: 'rev-1',
-    };
-    mockAnswer = (): Promise<unknown> =>
-      Promise.resolve({
-        collection: {
-          id: ID,
-          revision: 'rev-2',
-          name: 'Kit',
-          description: '',
-          skills: [{ sourceId: 'custom:app', skillName: 'new-slash' }],
-          plugins: [],
-          mcpServers: [],
-          createdAt: '2026-12-20T00:00:00.000Z',
-          updatedAt: '2026-12-20T00:00:00.000Z',
-        },
-        preservedLegacyMcpRefs: false,
-      });
+  const source = {
+    remoteId: 'remote-1',
+    fetchedAt: NOW,
+    fromPublicShare: false,
+    contentHash: 'a'.repeat(64),
+  };
+  const collection = {
+    id: ID,
+    revision: 'rev-1',
+    name: 'Org Kit',
+    description: '',
+    skills: [],
+    plugins: [],
+    mcpServers: [],
+    createdAt: NOW,
+    updatedAt: NOW,
+    sharedSource: source,
+  };
 
-    await route.applyCollectionSharedUpdateOnDaemon(
-      request,
-      mockInProcess,
-      (code, message) => new Error(`${code}: ${message}`),
-      { failClosed: true },
-    );
-    await new Promise<void>((resolve) => setImmediate(resolve));
-    expect(mockRefreshInventory).toHaveBeenCalledWith(
-      'collections:apply-shared-update',
-    );
-
-    mockRefreshInventory.mockClear();
-    mockAnswer = (): Promise<unknown> =>
-      Promise.reject(
-        new ClientError({
-          kind: 'failed_precondition',
-          code: 'core.catalog.collection.sharedUpdate.executionFailed',
-          message: 'Plugin member failed after raw skill write.',
-          details: {
-            updateCode: 'execution_failed',
-            partialResourceEffects: ['Custom skill "new-slash"'],
-          },
-          retry: { kind: 'never' },
-        }),
-      );
-    await expect(
-      route.applyCollectionSharedUpdateOnDaemon(
-        request,
-        mockInProcess,
-        (code, message, partial) =>
-          new Error(`${code}: ${message} [${(partial ?? []).join(',')}]`),
-        { failClosed: true },
-      ),
-    ).rejects.toThrow(/Custom skill "new-slash"/);
-    await new Promise<void>((resolve) => setImmediate(resolve));
-    expect(mockRefreshInventory).toHaveBeenCalledWith(
-      'collections:apply-shared-update',
-    );
-
-    // Pre-write capability_unavailable hand-off must NOT trigger a premature refresh.
-    mockRefreshInventory.mockClear();
-    mockAnswer = (): Promise<unknown> =>
-      Promise.reject(
-        new ClientError({
-          kind: 'capability_unavailable',
-          message: 'Runs in desktop app.',
-          retry: { kind: 'never' },
-        }),
-      );
-    await expect(
-      route.applyCollectionSharedUpdateOnDaemon(
-        request,
-        mockInProcess,
-        (code, message) => new Error(`${code}: ${message}`),
-        { failClosed: true },
-      ),
-    ).resolves.toEqual({ inProcess: true });
-    await new Promise<void>((resolve) => setImmediate(resolve));
-    expect(mockRefreshInventory).not.toHaveBeenCalled();
+  it('offers the new slash commands after an update that changed anything', async () => {
+    mockAnswer = (): Promise<unknown> => Promise.resolve({ collection });
+    await update();
+    await settled();
+    expect(mockRefreshInventory).toHaveBeenCalledTimes(1);
+    mockAnswer = fail('failed_precondition', 'Plugin failed', {
+      code: 'core.catalog.collection.sharedUpdate.executionFailed',
+      details: {
+        updateCode: 'execution_failed',
+        partialResourceEffects: ['Custom skill "new-slash"'],
+      },
+    });
+    await expect(update()).rejects.toThrow('Custom skill "new-slash"');
+    await settled();
+    expect(mockRefreshInventory).toHaveBeenCalledTimes(2);
+    mockAnswer = fail('capability_unavailable');
+    expect(await update()).toEqual(ranInApp);
+    await settled();
+    expect(mockRefreshInventory).toHaveBeenCalledTimes(2);
   });
 
-  it('answers on the installing client only after main validates the selected context and records the reserved ID', async () => {
-    mockResourceContextEnabled = true;
-    const revision = '00112233-4455-4677-8899-aabbccddeeff';
+  it('records an install for the service only in the organization now selected', async () => {
+    mockEnforced = true;
     const binding = {
       accountId: 'acct-1',
       localId: ID,
       remoteId: 'remote-1',
       hash: 'a'.repeat(64),
-      context: ORG,
       ownerContext: ORG,
       shareScope: 'organization',
       fromPublicShare: false,
     };
     const responses: unknown[] = [];
     let emit: ((frame: object) => void) | undefined;
-    const peer = {
-      ...client(),
-      openStream: (): Promise<object> =>
-        Promise.resolve({
-          onFrame: (receive: (frame: object) => void): void => {
-            emit = receive;
-          },
-          close: jest.fn(),
-        }),
-    };
+    const peer = client(() =>
+      Promise.resolve({
+        onFrame: (receive: (frame: object) => void): void => {
+          emit = receive;
+        },
+        close: jest.fn(),
+      }),
+    );
     mockDial = (): Promise<object> => Promise.resolve({ client: peer });
     mockAnswer = (op, params): Promise<unknown> => {
       if (op === 'core.catalog.collection.receipt.respond') {
         responses.push(params);
         return Promise.resolve({});
       }
-      for (const [requestId, context] of [
-        ['stale', { kind: 'personal' }],
-        ['current', ORG],
-      ]) {
+      for (const context of [PERSONAL, ORG])
         emit?.({
           kind: 'item',
           item: {
-            requestId,
-            revision,
+            requestId: context.kind,
+            revision: REVISION,
             deadlineAtMs: Date.now() + 15000,
             binding: { ...binding, context },
           },
         });
-      }
       return Promise.resolve({ collection: { id: ID } });
     };
-    await route.applyCollectionSharedUpdateOnDaemon(
-      { collectionId: ID, expectedRevision: 'rev-1' },
-      mockInProcess,
-      (code, message) => new Error(code + message),
-      { failClosed: true },
-    );
-    await new Promise<void>((resolve) => setImmediate(resolve));
+    await update();
+    await settled();
     expect(responses).toMatchObject([
-      { requestId: 'stale', revision, ok: false },
-      { requestId: 'current', revision, ok: true },
+      { requestId: 'personal', revision: REVISION, ok: false },
+      { requestId: 'organization', revision: REVISION, ok: true },
     ]);
-    expect(mockRecordResourceInstall).toHaveBeenCalledTimes(1);
-    expect(mockRecordResourceInstall).toHaveBeenCalledWith(
-      'collections',
-      {
-        id: binding.remoteId,
-        owner: { type: 'organization', id: ORG_A, name: null },
-        contentHash: binding.hash,
-        shareScope: 'organization',
-      },
-      [ID],
-      undefined,
-      undefined,
-      expect.any(Function),
-      { revision, localId: ID, accountId: binding.accountId },
-    );
+    expect(mockRecordInstall.mock.calls).toEqual([
+      [
+        'collections',
+        {
+          id: 'remote-1',
+          owner: { type: 'organization', id: ORG_A, name: null },
+          contentHash: binding.hash,
+          shareScope: 'organization',
+        },
+        [ID],
+        undefined,
+        undefined,
+        expect.any(Function),
+        { revision: REVISION, localId: ID, accountId: 'acct-1' },
+      ],
+    ]);
   });
 
-  it('sends skills:package-install on the receipt lease and never retries a refused install in main', async () => {
+  it('installs a shared skill only through a service that can record it', async () => {
     const request = {
       remoteId: 'remote-1',
       skillName: 'demo',
       primaryRootName: 'demo',
-      packageRef: { version: 1, digest: 'pp:v1:' + 'a'.repeat(43) },
-    } as const;
-    const sent: string[] = [];
-    const subscribed: string[] = [];
-    const peer = {
-      ...client(),
-      openStream: (op: string): Promise<object> => {
-        subscribed.push(op);
-        return Promise.resolve({ onFrame: jest.fn(), close: jest.fn() });
-      },
+      packageRef,
     };
+    const asked: unknown[] = [];
+    const peer = client((op) => {
+      asked.push(op);
+      return Promise.resolve({ onFrame: jest.fn(), close: jest.fn() });
+    });
     mockDial = (): Promise<object> => Promise.resolve({ client: peer });
     mockAnswer = (op, params): Promise<never> => {
-      expect(params).toEqual(request);
-      sent.push(String(op));
-      return Promise.reject(
-        new ClientError({
-          kind: 'capability_unavailable',
-          message: 'unavailable',
-          retry: { kind: 'never' },
-        }),
-      );
+      asked.push(op, params);
+      return fail('capability_unavailable')();
     };
     await expect(
       route.installSkillPackageInDaemon(request),
@@ -2906,291 +2060,155 @@ describe('CAN-9913 evict8: Collection entries fail closed for this computer’s 
     await expect(
       route.installSkillPackageInDaemon(request),
     ).rejects.toMatchObject({ payload: { kind: 'unavailable' } });
-    expect(subscribed).toEqual(['core.catalog.collection.receipt.requests']);
-    expect(sent).toEqual(['core.catalog.skill.package.install']);
+    expect(asked).toEqual([
+      'core.catalog.collection.receipt.requests',
+      'core.catalog.skill.package.install',
+      request,
+    ]);
   });
 
-  it('drops a lost skill bind, recovers a publishing group on attach and releases both aliases', async () => {
-    const { createResourceInstallReceiptsStore, settleCollectionReceipt } =
-      await import('../../lib/resource-install-receipts');
-    const root = await mkdtemp(join(tmpdir(), 'skill-receipts-'));
-    try {
-      const store = createResourceInstallReceiptsStore('acct-1', root);
-      const primary = 'custom:app/primary',
-        dependency = 'custom:app/dep';
-      const receipt = {
-        family: 'skills',
-        remoteId: 'remote-1',
-        shareScope: 'organization' as const,
-        ownerContext: ORG,
-        authorizedAt: new Date().toISOString(),
-        hash: 'a'.repeat(64),
-        localResourceIds: [primary, dependency],
-        localContentHashes: {
-          [primary]: 'a'.repeat(64),
-          [dependency]: 'b'.repeat(64),
-        },
-        localResourceRoles: {
-          [primary]: 'primary' as const,
-          [dependency]: 'dependency' as const,
-        },
-      };
-      const reservation = {
-        revision: '00112233-4455-4677-8899-aabbccddeeff',
-        skills: true as const,
-      };
-      await store.record(receipt, undefined, reservation);
-      await expect(
-        store.findLocal('skills', dependency),
-      ).resolves.toBeUndefined();
-      await settleCollectionReceipt(undefined, root);
-      await expect(
-        store.find('skills', receipt.remoteId),
-      ).resolves.toBeUndefined();
-      await store.record(receipt, undefined, reservation);
-      await settleCollectionReceipt(reservation.revision, root, 'publish', () =>
-        Promise.resolve(),
-      );
-      await expect(
-        store.findLocal('skills', dependency),
-      ).resolves.toMatchObject({ receipt });
-      await expect(store.record(receipt)).rejects.toThrow(
-        'awaiting publication',
-      );
-      await settleCollectionReceipt(undefined, root);
-      await expect(store.record(receipt)).resolves.toBeUndefined();
-      await expect(store.findLocal('skills', primary)).resolves.toMatchObject({
-        receipt,
-      });
-    } finally {
-      await rm(root, { recursive: true, force: true });
-    }
-  });
-
-  it('recovers the exact Collection publication across a lost acknowledgement and drops abandoned reservations without losing older aliases', async () => {
-    const { createResourceInstallReceiptsStore, settleCollectionReceipt } =
-      await import('../../lib/resource-install-receipts');
-    const root = await mkdtemp(join(tmpdir(), 'receipt-port-'));
-    try {
-      const account = 'acct-1';
-      const revision = '00112233-4455-4677-8899-aabbccddeeff';
-      const store = createResourceInstallReceiptsStore(account, root);
-      const old = {
-        family: 'collections',
-        remoteId: 'remote-1',
-        shareScope: 'organization' as const,
-        ownerContext: ORG,
-        authorizedAt: new Date().toISOString(),
-        hash: 'b'.repeat(64),
-        localResourceIds: ['other'],
-      };
-      await store.record(old);
-      const candidate = {
-        ...old,
-        localResourceIds: [ID],
-        hash: 'a'.repeat(64),
-      };
-      await store.record(candidate, undefined, { revision, localId: ID });
-      await expect(store.findLocal('collections', ID)).resolves.toBeUndefined();
-      await settleCollectionReceipt(revision, root);
-      await expect(store.find('collections', 'remote-1')).resolves.toEqual(old);
-      await store.record(candidate, undefined, { revision, localId: ID });
-      await mkdir(join(root, 'collections'));
-      const path = join(root, 'collections', `collection-${ID}.json`);
-      await writeFile(
-        path,
-        JSON.stringify({ version: 2, collection: { id: ID, revision } }),
-      );
-      const recovered = createResourceInstallReceiptsStore(account, root);
-      await expect(
-        recovered.findLocal('collections', ID),
-      ).resolves.toMatchObject({
-        accountId: account,
-        receipt: { ...candidate, localResourceIds: ['other', ID] },
-      });
-      await settleCollectionReceipt(undefined, root);
-      await settleCollectionReceipt(revision, root);
-      await rm(path);
-      await expect(
-        recovered.findLocal('collections', ID),
-      ).resolves.toMatchObject({
-        accountId: account,
-        receipt: { hash: candidate.hash },
-      });
-    } finally {
-      await rm(root, { recursive: true, force: true });
-    }
-  });
-
-  it('Receipt port (SEC-I1 + I-R4.1): under enforcement all three installs reach the daemon; off it the route makes no receipt write or Cloud read, and records the subscription once with the effect, never on a keyed replay, after a delete or for a changed source', async () => {
+  it('sends every install to the service and follows the shared Collection once, only while it is still the one installed', async () => {
     const sends: string[] = [];
-    const source = {
-      remoteId: 'remote-1',
-      fetchedAt: '2026-12-20T00:00:00.000Z',
-      fromPublicShare: false,
-      contentHash: 'a'.repeat(64),
-    };
-    const collection = {
-      id: ID,
-      revision: 'rev-1',
-      name: 'Org Kit',
-      description: '',
-      skills: [],
-      plugins: [],
-      mcpServers: [],
-      createdAt: '2026-12-20T00:00:00.000Z',
-      updatedAt: '2026-12-20T00:00:00.000Z',
-      sharedSource: source,
-    };
     mockAnswer = (op): Promise<unknown> => {
-      sends.push(op ?? '');
-      if (op === 'core.catalog.entry.import')
-        return Promise.resolve({
-          kind: 'collection',
-          mode: 'install',
-          entry: { entryId: `collection:${ID}`, sharedSource: source },
-          installedSkills: [],
-          unmetRequirements: [],
-          uninstalledResourceLabels: [],
-          keptLocalFiles: [],
-        });
-      if (op === 'core.catalog.collection.sharedUpdate.apply')
-        return Promise.resolve({ collection, preservedLegacyMcpRefs: false });
-      return Promise.resolve({
-        collection,
-        supportingFileCount: 0,
-        installedSkills: [],
-        mcpServerRefs: [],
-        unmetRequirements: [],
-        uninstalledResourceLabels: [],
-        keptLocalFiles: [],
-        keptLocalFilesTruncated: false,
-      });
+      sends.push(op);
+      return Promise.resolve(
+        op === 'core.catalog.entry.import'
+          ? { mode: 'install', entry: { entryId, sharedSource: source } }
+          : { collection },
+      );
     };
-    const createRequest = {
-      collectionId: 'remote-1',
-      createCollection: {
-        name: 'Org Kit',
-        description: '',
-        sharedSource: {
-          remoteId: 'remote-1',
-          fetchedAt: '2026-12-20T00:00:00.000Z',
+    const existing = { entryId, expectedRevision: 'rev-1' };
+    const installPackage = (): Promise<unknown> =>
+      route.installCollectionPackageOnDaemon(
+        {
+          collectionId: 'remote-1',
+          createCollection: {
+            name: 'Org Kit',
+            description: '',
+            sharedSource: {
+              remoteId: 'remote-1',
+              fetchedAt: NOW,
+              fromPublicShare: false,
+            },
+          },
+          packageRef,
           fromPublicShare: false,
         },
-      },
-      packageRef: { version: 1, digest: `pp:v1:${'a'.repeat(43)}` },
-      fromPublicShare: false,
-    };
-    const importParams = (
-      idempotencyKey: string,
-      target: object = { create: { name: 'Kit', description: '' } },
-    ): never =>
-      ({
-        kind: 'collection',
-        mode: 'install',
-        remoteId: 'remote-1',
-        fromPublicShare: false,
-        expectedContentHash: 'a'.repeat(64),
-        package: { version: 1, digest: `pp:v1:${'a'.repeat(43)}` },
-        target,
-        _meta: { idempotencyKey },
-      }) as never;
-    const importOnDaemon = route.withDaemonCollectionEntryImport(mockInProcess);
-    const refusal = (code: string, message: string): Error =>
-      new Error(`${code}: ${message}`);
-
-    // Hosted installs now use the same proven peer for the receipt and install.
-    mockResourceContextEnabled = true;
-    await route.installCollectionPackageOnDaemon(createRequest, mockInProcess, {
-      failClosed: true,
-    });
-    await route.applyCollectionSharedUpdateOnDaemon(
-      { collectionId: ID, expectedRevision: 'rev-1' },
-      mockInProcess,
-      refusal,
-      { failClosed: true },
-    );
-    await importOnDaemon(importParams('a'.repeat(32)), ctx(callers.window));
-    await importOnDaemon(
-      importParams('b'.repeat(32), {
-        entryId: `collection:${ID}`,
-        expectedRevision: 'rev-1',
-      }),
-      ctx(callers.window),
-    );
-    expect(sends).toEqual([
-      'core.catalog.collection.package.install',
-      'core.catalog.collection.sharedUpdate.apply',
-      'core.catalog.entry.import',
-      'core.catalog.entry.import',
-    ]);
-    expect(mockInProcess).not.toHaveBeenCalled();
-    sends.length = 0;
-    // An unshared local target saves no shared source: still the daemon's.
-    mockReadSource.mockResolvedValueOnce(null);
-    await importOnDaemon(
-      importParams('c'.repeat(32), {
-        entryId: `collection:${ID}`,
-        expectedRevision: 'rev-1',
-      }),
-      ctx(callers.window),
-    );
-    expect(sends).toEqual(['core.catalog.entry.import']);
-
-    // 2. Policy plane off: a refused receipt store and a 503 detail read can
-    //    no longer fail a committed install, because the route calls neither.
-    mockResourceContextEnabled = false;
-    sends.length = 0;
-    mockInProcess.mockClear();
-    mockRecordSubscription.mockClear();
-    mockRecordResourceInstall.mockRejectedValue(
-      new Error('receipt store rejected'),
-    );
-    mockGetSharedCollection.mockRejectedValue(
-      Object.assign(new Error('Service Unavailable'), { status: 503 }),
-    );
-    mockReadSource.mockResolvedValue(source);
-    await expect(
-      route.installCollectionPackageOnDaemon(createRequest, mockInProcess, {
-        failClosed: true,
-      }),
-    ).resolves.toMatchObject({ collection: { id: ID } });
-    await expect(
-      route.applyCollectionSharedUpdateOnDaemon(
-        { collectionId: ID, expectedRevision: 'rev-1' },
         mockInProcess,
-        refusal,
         { failClosed: true },
-      ),
-    ).resolves.toMatchObject({ collection: { id: ID } });
-    expect(mockRecordResourceInstall).not.toHaveBeenCalled();
-    expect(mockGetSharedCollection).not.toHaveBeenCalled();
-    expect(mockInProcess).not.toHaveBeenCalled();
-    expect(mockRecordSubscription).toHaveBeenCalledTimes(2);
-    expect(mockRecordSubscription).toHaveBeenLastCalledWith({
-      kind: 'collection',
-      remoteId: 'remote-1',
-      sourceKind: 'shared',
-      contentHash: 'a'.repeat(64),
-      localId: ID,
-    });
-
-    // 3. A keyed import records it once; the same key's replay records
-    //    nothing, nor does a replay once the copy is deleted or updated.
-    mockRecordSubscription.mockClear();
-    const keyed = 'd'.repeat(32);
-    await importOnDaemon(importParams(keyed), ctx(callers.window));
-    await importOnDaemon(importParams(keyed), ctx(callers.window));
-    expect(mockRecordSubscription).toHaveBeenCalledTimes(1);
-    mockReadSource.mockResolvedValue(null);
-    await importOnDaemon(importParams('e'.repeat(32)), ctx(callers.window));
+      );
+    for (mockEnforced of [true, false]) {
+      sends.length = 0;
+      for (const run of [
+        installPackage,
+        update,
+        install,
+        (): Promise<unknown> => install(existing),
+      ])
+        await run();
+      expect(sends).toEqual([
+        'core.catalog.collection.package.install',
+        'core.catalog.collection.sharedUpdate.apply',
+        'core.catalog.entry.import',
+        'core.catalog.entry.import',
+      ]);
+    }
+    expect(mockSubscribe).not.toHaveBeenCalled();
     mockReadSource.mockResolvedValue({
       ...source,
       contentHash: 'b'.repeat(64),
     });
-    await importOnDaemon(importParams('f'.repeat(32)), ctx(callers.window));
-    expect(mockRecordSubscription).toHaveBeenCalledTimes(1);
-    expect(mockRecordResourceInstall).not.toHaveBeenCalled();
-    expect(mockGetSharedCollection).not.toHaveBeenCalled();
+    await install();
+    expect(mockSubscribe).not.toHaveBeenCalled();
+    mockReadSource.mockResolvedValue(source);
+    await installPackage();
+    await update();
+    const key = newKey();
+    await install(undefined, key);
+    await install(undefined, key);
+    expect(mockSubscribe.mock.calls).toEqual(
+      Array(3).fill([
+        {
+          kind: 'collection',
+          remoteId: 'remote-1',
+          sourceKind: 'shared',
+          contentHash: 'a'.repeat(64),
+          localId: ID,
+        },
+      ]),
+    );
+    expect(mockInProcess).not.toHaveBeenCalled();
+    expect(mockRecordInstall).not.toHaveBeenCalled();
+    expect(mockGetShared).not.toHaveBeenCalled();
+  });
+
+  it('keeps an install record through a crash only once the install was published', async () => {
+    const { createResourceInstallReceiptsStore, settleCollectionReceipt } =
+      await import('../../lib/resource-install-receipts');
+    const root = await newRoot();
+    const store = createResourceInstallReceiptsStore('acct-1', root);
+
+    const primary = 'custom:app/primary';
+    const dependency = 'custom:app/dep';
+    const skills = receipt(ORG, {
+      family: 'skills',
+      localResourceIds: [primary, dependency],
+      localContentHashes: {
+        [primary]: 'a'.repeat(64),
+        [dependency]: 'b'.repeat(64),
+      },
+      localResourceRoles: { [primary]: 'primary', [dependency]: 'dependency' },
+    });
+    const reserveSkills = (): Promise<void> =>
+      store.record(skills, undefined, { revision: REVISION, skills: true });
+    await reserveSkills();
+    expect(await store.findLocal('skills', dependency)).toBeUndefined();
+    await settleCollectionReceipt(undefined, root);
+    expect(await store.find('skills', 'remote-1')).toBeUndefined();
+    await reserveSkills();
+    await settleCollectionReceipt(REVISION, root, 'publish', () =>
+      Promise.resolve(),
+    );
+    expect(await store.findLocal('skills', dependency)).toMatchObject({
+      receipt: skills,
+    });
+    await expect(store.record(skills)).rejects.toThrow('awaiting publication');
+    await settleCollectionReceipt(undefined, root);
+    await store.record(skills);
+    expect(await store.findLocal('skills', primary)).toMatchObject({
+      receipt: skills,
+    });
+
+    const old = receipt(ORG, {
+      hash: 'b'.repeat(64),
+      localResourceIds: ['other'],
+    });
+    await store.record(old);
+    const reserve = (): Promise<void> =>
+      store.record(receipt(ORG), undefined, {
+        revision: REVISION,
+        localId: ID,
+      });
+    await reserve();
+    expect(await store.findLocal('collections', ID)).toBeUndefined();
+    await settleCollectionReceipt(REVISION, root);
+    expect(await store.find('collections', 'remote-1')).toEqual(old);
+    await reserve();
+    const published = join(root, 'collections', `collection-${ID}.json`);
+    await put(published, {
+      version: 2,
+      collection: { id: ID, revision: REVISION },
+    });
+    const restarted = createResourceInstallReceiptsStore('acct-1', root);
+    expect(await restarted.findLocal('collections', ID)).toMatchObject({
+      accountId: 'acct-1',
+      receipt: receipt(ORG, { localResourceIds: ['other', ID] }),
+    });
+    await settleCollectionReceipt(undefined, root);
+    await settleCollectionReceipt(REVISION, root);
+    await rm(published);
+    expect(await restarted.findLocal('collections', ID)).toMatchObject({
+      receipt: { hash: 'a'.repeat(64) },
+    });
   });
 });

@@ -16,6 +16,10 @@ import {
 } from '@canopy/protocol/canopy-core';
 import type { ArchivedContainerManifest } from '@canopy/desktop-shared/types';
 import {
+  DaemonWriteLeaseRefusal,
+  missingWriteLease,
+} from '../canopy-runtime/daemon-write-lease';
+import {
   getElectronDaemonConnections,
   getElectronDaemonFilesContext,
 } from '../canopy-runtime/electron-daemon-access';
@@ -91,14 +95,35 @@ async function connectStorage(
   }
 }
 
-// Avoid retiring Git refs or chats when a stale or offline daemon already
-// rules out committing the purge. Recheck the lease at dispatch as well.
 export async function requireArchivePurgeDaemon(
   operation:
     | 'core.archive.container.delete'
     | 'core.archive.container.purge' = 'core.archive.container.purge',
 ): Promise<void> {
   await connectStorage(operation);
+}
+
+function storageFailure(
+  error: unknown,
+  operation: Operation,
+  idempotencyKey?: string,
+): CanopyOperationError {
+  const lease = missingWriteLease(error);
+  if (lease)
+    return new DaemonWriteLeaseRefusal(
+      lease,
+      operation === 'core.archive.container.update' ||
+        operation === 'core.archive.container.setLocked'
+        ? 'same_request'
+        : 'after_refresh',
+    );
+  if (error instanceof CanopyOperationError) return error;
+  if (
+    error instanceof CanopyClientError &&
+    error.payload.retry.kind !== 'same_idempotency_key'
+  )
+    return new CanopyOperationError(error.payload, error);
+  return unavailable(idempotencyKey);
 }
 
 async function send<T>(
@@ -116,18 +141,10 @@ async function send<T>(
       deadlineAt: new Date(Date.now() + 60_000).toISOString(),
     });
   } catch (error) {
-    if (error instanceof CanopyOperationError) throw error;
-    if (
-      error instanceof CanopyClientError &&
-      error.payload.retry.kind !== 'same_idempotency_key'
-    )
-      throw new CanopyOperationError(error.payload, error);
-    throw unavailable(idempotencyKey);
+    throw storageFailure(error, operation, idempotencyKey);
   }
 }
 
-// Called under the workspace mutation lock, before Git/derived cleanup.
-// Bind deletion to this exact directory even when an ID is later reused.
 export async function prepareArchiveStorageTarget(
   manifest: ArchivedContainerManifest,
 ): Promise<ArchiveStorageTarget> {
@@ -155,8 +172,6 @@ export async function setArchivedContainerLockedInDaemon(
   target: ArchiveStorageTarget,
   locked: boolean,
 ): Promise<{ changed: boolean }> {
-  // Bot and other app-managed roots retain the storage-only projection.
-  // For a project the coordinator already filtered no-ops under its lock.
   if (!target.appManaged) {
     const { workspaceId, archiveId, ...prepared } = target;
     await send('core.archive.container.update', (client, metadata) =>
@@ -210,7 +225,6 @@ export async function purgeArchivedContainerInDaemon(
   );
 }
 
-// Refuse a stale service before beginning capture or creating a destination.
 export async function requireArchivePublicationDaemon(
   operation: ArchivePublicationOperation,
 ): Promise<void> {
@@ -238,14 +252,9 @@ export async function publishArchiveInDaemon({
       publication,
     });
   } catch (error) {
-    // Match send(): a lost or refused reply reaches IPC as a typed error.
-    if (error instanceof CanopyOperationError) throw error;
-    if (
-      error instanceof CanopyClientError &&
-      error.payload.retry.kind !== 'same_idempotency_key'
-    )
-      throw new CanopyOperationError(error.payload, error);
-    throw unavailable(
+    throw storageFailure(
+      error,
+      operation,
       operation === 'core.worktree.archive' ? undefined : publication.stageId,
     );
   }

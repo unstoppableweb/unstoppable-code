@@ -29,35 +29,22 @@ import type { AssertTrue, PortMembersAreExhaustive } from '../port-assertions';
 import { installIntoChatSlot } from '../../install-slot';
 import { turnEdgesPortState } from './port-state';
 
-// from apps/desktop-app/src/main/agent-messaging/sender-context.ts:AgentSenderRuntimeSource
 export interface AgentSenderRuntimeSource {
   projectId: string;
   worktreeId: string;
   chatId: string;
 }
 
-// from apps/desktop-app/src/main/agents/ai-credits-routing.ts:AiCreditsRoutingContext
 export interface AiCreditsRoutingContext {
-  /** Canopy secret key (`csk_…`) used as the gateway bearer token. */
   cskToken: string;
-  /** Stable, non-secret identity of the account that owns the token. */
   accountIdentity: string;
-  /** Resolved cloud account email, when known. */
   email: string | null;
-  /** True iff the account currently has a usable AI-credit balance. */
   creditsEligible: boolean;
-  /** False when the availability loader returned fallback defaults. */
   creditsEligibilityKnown: boolean;
-  /** Cloud base URL the proxy routes are appended to. */
   cloudBaseUrl: string;
-  /**
-   * True iff the token is a guest device credential. The proxy limits a guest
-   * to the guest model allowlist, so the Claude route pins its side models.
-   */
   guestPrincipal: boolean;
 }
 
-// from packages/desktop-shared/src/types.ts:AiCreditsScopeRequest
 export type AiCreditsScopeRequest =
   | { kind: 'navigation' }
   | {
@@ -67,55 +54,23 @@ export type AiCreditsScopeRequest =
       chatId?: string;
     };
 
-// from apps/desktop-app/src/main/project-discovery/owner-policy.ts:AuthorizedProject (fields read by moved code only)
 export interface AuthorizedProjectFields {
   readonly owner: ProjectOwnerContext;
   readonly incarnation: string;
 }
 
-// from apps/desktop-app/src/main/model-routing/apply-error.ts:AutoModelRoutingApplyError (instance shape; never constructed by moved code)
-export interface AutoModelRoutingApplyError extends Error {
-  readonly code: 'auto_model_routing_apply_failed';
-  readonly retryable: true;
-  readonly cause?: unknown;
-}
-
-// from apps/desktop-app/src/main/model-routing/in-progress-error.ts:AutoModelRoutingInProgressError (instance shape; never constructed by moved code)
-export interface AutoModelRoutingInProgressError extends Error {
-  readonly retryAfterMs: number;
-  readonly cause?: unknown;
-}
-
-// from apps/desktop-app/src/main/lib/chat-submitted-message.ts:BuildSubmittedMessageTextOptions
 export interface BuildSubmittedMessageTextOptions {
   text: string;
   fileReferences?: FileReference[];
   attachmentPaths?: string[];
   attachmentPromptContexts?: ChatAttachmentPromptContext[];
   attachmentBaseDir?: string;
-  /**
-   * Working directory the agent will run in. When provided, file references
-   * inside this directory are rewritten as paths relative to it; references
-   * outside fall back to absolute paths so the agent can still locate them.
-   */
   cwd?: string;
-  /**
-   * How the user authored this message. When 'voice', a short system
-   * instruction is prepended guiding the model to prioritize user intent over
-   * surface-level transcription errors.
-   */
   inputMode?: 'typed' | 'voice';
-  /**
-   * Trusted sender when another agent sent this message for the user. For an
-   * external MCP agent a short system instruction names it so the model knows
-   * the user did not type it; a Canopy chat sender's context arrives in its
-   * own hidden sender context instead.
-   */
   agentSent?: AgentSentInfo;
   pendingSystemInstructions?: PendingSystemInstruction[];
 }
 
-// from apps/desktop-app/src/main/lib/chat-input-delivery-diagnostics.ts:ChatInputDeliveryOutcome
 export type ChatInputDeliveryOutcome =
   | 'picked-up'
   | 'rejected-requeued'
@@ -127,7 +82,6 @@ export type ChatInputDeliveryOutcome =
   | 'history-delivered'
   | 'history-not-delivered';
 
-// from apps/desktop-app/src/main/lib/chat-input-delivery-diagnostics.ts:ChatInputDeliveryOutcomeFacts
 export interface ChatInputDeliveryOutcomeFacts {
   projectId: string;
   worktreeId: string;
@@ -137,88 +91,59 @@ export interface ChatInputDeliveryOutcomeFacts {
   generation: string;
   origin: ChatInputOrigin;
   outcome: ChatInputDeliveryOutcome;
-  /** The attempt's `createdAt` (epoch ms); timings are elapsed from it. */
   createdAt: number;
-  /** Epoch-ms times of the phases that were observed; omitted phases are not reported. */
   admittedAt?: number;
   pickedUpAt?: number;
   withdrawnAt?: number;
   completedAt?: number;
   uncertainAt?: number;
-  /** Untrusted refusal metadata; only its code is used (rejected outcomes). */
   refusal?: unknown;
-  /** Untrusted failure metadata; only its code is used (unknown outcomes). */
   failure?: unknown;
   nowMs?: number;
 }
 
-// from apps/desktop-app/src/main/lib/chat-input-delivery-diagnostics.ts:ChatInputOrigin
 export type ChatInputOrigin = 'typed' | 'watcher' | 'answer' | 'internal';
 
-// from apps/desktop-app/src/main/lib/chat-turn-approval-authority.ts:ChatTurnApprovalAuthority
 export interface ChatTurnApprovalAuthority {
   approvalMode: ApprovalMode;
   sessionApprovalRules: ApprovalRule[];
-  /**
-   * `approvalMode` without an admitted agent send's cap: what the chat itself
-   * runs at, so the cap does not outlast this turn.
-   */
   chatApprovalMode: ApprovalMode;
 }
 
-// from apps/desktop-app/src/main/lib/chat-turn-approval-authority.ts:ChatTurnApprovalTarget
 export interface ChatTurnApprovalTarget {
   projectId: string;
   worktreeId: string;
   chatId: string;
   userMessageId: string;
-  /** The send's own mode: it can only narrow the chat's. */
   approvalMode?: ApprovalMode;
-  /** The send's own rules: only its deny rules apply. */
   sessionApprovalRules?: readonly ApprovalRule[];
-  /** What an agent send was admitted against: a limit, never a grant. */
   admittedApproval?: ChatSendAdmittedApproval;
 }
 
-// from apps/desktop-app/src/main/services/chat-turn-phase.ts:ChatTurnPhaseInputs
 export interface ChatTurnPhaseInputs {
   hasActiveProviderTurn: boolean;
   hasPendingProviderContinuation: boolean;
   hasBackgroundWork: boolean;
-  /**
-   * The host queue gate is armed for a turn that has not delivered its
-   * terminal. A provider can report idle while that turn is still open: before
-   * it marks an accepted prompt active, while it waits on an approval or a
-   * question, and before its result is committed. The gate covers all three.
-   */
   hostGateArmed: boolean;
   reservation?: ChatTurnReservation;
 }
 
-// from apps/desktop-app/src/main/services/chat-turn-phase.ts:ChatTurnReservation
 export type ChatTurnReservation = {
-  /**
-   * `dispatch`: an admission is handing a prompt to the provider.
-   * `stop`: Stop is unwinding and its untagged terminal releases the gate.
-   */
   readonly kind: 'dispatch' | 'stop';
   readonly owner: symbol;
 };
 
-// from apps/desktop-app/src/main/services/chat-turn-state-handoff.ts:ChatTurnStateScope
 export interface ChatTurnStateScope {
   projectId: string;
   worktreeId: string;
   chatId: string;
 }
 
-// from packages/desktop-shared/src/node/agent/provider-turn-evidence.ts:CodexTurnEvidence
 export interface CodexTurnEvidence {
   holdsTurn: boolean;
   terminal?: CodexTurnTerminalEvidence;
 }
 
-// from apps/desktop-app/src/main/services/chat-turn-phase.ts:CodexTurnRecoveryInputs
 export interface CodexTurnRecoveryInputs {
   readonly hostGateArmed: boolean;
   readonly turnUserMessageId?: string;
@@ -226,7 +151,6 @@ export interface CodexTurnRecoveryInputs {
   readonly hasPendingProviderContinuation: boolean;
   readonly hasPendingUserDecision: boolean;
   readonly dispatchInFlight: boolean;
-  /** True only for a recovery operation other than the caller's own reservation. */
   readonly hasRecoveryInFlight: boolean;
   readonly hasReservation: boolean;
   readonly holdsTurn: boolean;
@@ -234,26 +158,21 @@ export interface CodexTurnRecoveryInputs {
   readonly canonicalTurnOpen: boolean;
 }
 
-// from packages/desktop-shared/src/node/agent/provider-turn-evidence.ts:CodexTurnTerminalEvidence
 export interface CodexTurnTerminalEvidence {
   turnUserMessageId?: string;
   outcome: 'completed' | 'failed' | 'interrupted';
   endedAtMs: number;
 }
 
-// from packages/desktop-shared/src/node/agent/providers/claude/claude-delivery-history.ts:DeliveryHistoryVerdict, apps/desktop-app/src/main/codex/delivery-history.ts:DeliveryHistoryVerdict
 export type DeliveryHistoryVerdict = 'found' | 'not-found' | 'unreadable';
 
-// from apps/desktop-app/src/main/lib/model-gateway-refusal.ts:ModelGatewayRefusalStage
 export type ModelGatewayRefusalStage = 'before-save' | 'session';
 
-// from apps/desktop-app/src/main/lib/model-gateway-refusal.ts:ModelGatewayRefusedError (instance shape; never constructed by moved code)
 export interface ModelGatewayRefusedError extends Error {
   readonly code: 'model_gateway_refused';
   readonly stage: ModelGatewayRefusalStage;
 }
 
-// from apps/desktop-app/src/main/project-discovery/index.ts:ProjectDiscoveryCaller
 export type ProjectDiscoveryCaller =
   | {
       kind: 'project_agent';
@@ -263,17 +182,11 @@ export type ProjectDiscoveryCaller =
     }
   | { kind: 'app_advisor'; chatId: string }
   | {
-      /**
-       * A pipeline or automation run, authorized by the run's owner. An
-       * agent-originated run also carries the recording agent's chat (D11),
-       * whose own access applies to bot targets.
-       */
       kind: 'pipeline';
       owner: ProjectOwnerContext;
       agentOrigin?: AgentSenderRuntimeSource;
     };
 
-// from apps/desktop-app/src/main/agents/session-manager.ts:SessionRecreateReason
 export type SessionRecreateReason =
   | 'stop'
   | 'approval'
@@ -287,18 +200,14 @@ export type SessionRecreateReason =
   | 'bot_instructions'
   | 'unspecified';
 
-// from apps/desktop-app/src/main/lib/chat-turn-approval-authority.ts:SteeringApprovalRead
 export interface SteeringApprovalRead {
-  /** Undefined when the chat had a saved mode or the read failed. */
   defaultMode: ApprovalMode | undefined;
   settingsRevision: number;
   chatRevision: number;
 }
 
-// from apps/desktop-app/src/main/agents/steering-eligibility-events.ts:SteeringEligibilityListener
 export type SteeringEligibilityListener = (sessionKey: string) => void;
 
-// from apps/desktop-app/src/main/services/chat-turn-phase.ts:TurnAdmissionBlocker
 export type TurnAdmissionBlocker =
   | { readonly kind: 'receipt-foreground'; readonly turnId: string }
   | { readonly kind: 'committed-foreground'; readonly turnId: string }
@@ -308,7 +217,6 @@ export type TurnAdmissionBlocker =
     }
   | { readonly kind: 'dispatch' | 'stop'; readonly owner: TurnOwnershipRecord };
 
-// from apps/desktop-app/src/main/services/chat-turn-phase.ts:TurnAdmissionInputs
 export interface TurnAdmissionInputs {
   readonly knowledge: 'unknown' | 'loading' | 'known';
   readonly receipt?: TurnCanonicalView;
@@ -316,11 +224,9 @@ export interface TurnAdmissionInputs {
   readonly unacknowledgedLifecycle: readonly TurnLifecycleOwnership[];
   readonly dispatchOwners: readonly TurnOwnershipRecord[];
   readonly stopOwners: readonly TurnOwnershipRecord[];
-  /** Exempts only this host reservation, never canonical or lifecycle ownership. */
   readonly callerToken?: symbol;
 }
 
-// from apps/desktop-app/src/main/services/chat-turn-phase.ts:TurnAdmissionVerdict
 export type TurnAdmissionVerdict =
   | {
       readonly kind: 'allow';
@@ -333,18 +239,15 @@ export type TurnAdmissionVerdict =
       readonly blockers: readonly TurnAdmissionBlocker[];
     };
 
-// from apps/desktop-app/src/main/services/chat-turn-phase.ts:TurnCanonicalView
 export interface TurnCanonicalView {
   readonly generation: number;
   readonly state: PersistedChatTurnState;
 }
 
-// from apps/desktop-app/src/main/lib/turn-session-reuse.ts:TurnHeldForBackgroundWorkError (instance shape; never constructed by moved code)
 export interface TurnHeldForBackgroundWorkError extends Error {
   readonly code: 'turn_held_for_background_work';
 }
 
-// from apps/desktop-app/src/main/services/chat-turn-phase.ts:TurnLifecycleOwnership
 export interface TurnLifecycleOwnership {
   readonly turnId: string;
   readonly generation: number;
@@ -352,7 +255,6 @@ export interface TurnLifecycleOwnership {
   readonly inputIds: readonly string[];
 }
 
-// from apps/desktop-app/src/main/services/chat-turn-phase.ts:TurnOwnershipRecord
 export interface TurnOwnershipRecord {
   readonly kind: 'dispatch' | 'stop';
   readonly token: symbol;
@@ -362,13 +264,11 @@ export interface TurnOwnershipRecord {
   readonly reason: 'awaiting-start' | 'awaiting-commit';
 }
 
-// from apps/desktop-app/src/main/lib/turn-session-reuse.ts:TurnSessionReuseDecision
 export type TurnSessionReuseDecision =
   | { kind: 'absent' }
   | { kind: 'reuse' }
   | {
       kind: 'recycle';
-      /** Names of the session options that differ; never their values. */
       changedOptions: readonly string[];
       recreateReasons: readonly SessionRecreateReason[];
     };
@@ -381,11 +281,8 @@ export interface TurnEdgesPort {
     sessionId: string;
     cwd: string;
     attemptId: string;
-    /** The row id; a managed-delegation parent can yield it as the native uuid. */
     rowId: string;
-    /** How many attempts the row has (a row-id match is ambiguous when > 1). */
     rowAttemptCount: number;
-    /** The attempt was created before the current app process started. */
     previousRun: boolean;
     configDir?: string;
   }) => Promise<DeliveryHistoryVerdict>;
@@ -430,7 +327,6 @@ export interface TurnEdgesPort {
     threadId: string;
     turnId?: string;
     attemptId: string;
-    /** The attempt was created before the current app process started. */
     previousRun: boolean;
     codexHome?: string;
   }) => Promise<DeliveryHistoryVerdict>;
@@ -516,12 +412,6 @@ export interface TurnEdgesPort {
     worktreeId: string,
     chatId: string,
   ) => void;
-  readonly isAutoModelRoutingApplyError: (
-    error: unknown,
-  ) => error is AutoModelRoutingApplyError;
-  readonly isAutoModelRoutingInProgressError: (
-    error: unknown,
-  ) => error is AutoModelRoutingInProgressError;
   readonly getInheritedPluginDefaultsRevision: (target: {
     projectId: string;
     worktreeId: string;
@@ -587,8 +477,6 @@ export const TURN_EDGES_PORT_MEMBERS = [
   'liveSettingsKeepRestrictions',
   'settingsHeldChanges',
   'clearActiveTurnUserMessageId',
-  'isAutoModelRoutingApplyError',
-  'isAutoModelRoutingInProgressError',
   'getInheritedPluginDefaultsRevision',
   'requireAuthorizedProject',
   'runtimeStateFromEvidence',
@@ -623,7 +511,6 @@ export class TurnEdgesPortConflictError extends Error {
   }
 }
 
-/** Installs the host's port once, as `installIntoChatSlot` does; returns its uninstall handle. */
 export function installTurnEdgesPort(port: TurnEdgesPort): () => void {
   return installIntoChatSlot(turnEdgesPortState, port, {
     conflict: () => new TurnEdgesPortConflictError(),
@@ -646,11 +533,8 @@ export function readClaudeDeliveryHistory(query: {
   sessionId: string;
   cwd: string;
   attemptId: string;
-  /** The row id; a managed-delegation parent can yield it as the native uuid. */
   rowId: string;
-  /** How many attempts the row has (a row-id match is ambiguous when > 1). */
   rowAttemptCount: number;
-  /** The attempt was created before the current app process started. */
   previousRun: boolean;
   configDir?: string;
 }): Promise<DeliveryHistoryVerdict> {
@@ -738,7 +622,6 @@ export function readCodexDeliveryHistory(query: {
   threadId: string;
   turnId?: string;
   attemptId: string;
-  /** The attempt was created before the current app process started. */
   previousRun: boolean;
   codexHome?: string;
 }): Promise<DeliveryHistoryVerdict> {
@@ -895,18 +778,6 @@ export function clearActiveTurnUserMessageId(
     worktreeId,
     chatId,
   );
-}
-
-export function isAutoModelRoutingApplyError(
-  error: unknown,
-): error is AutoModelRoutingApplyError {
-  return installedTurnEdgesPort().isAutoModelRoutingApplyError(error);
-}
-
-export function isAutoModelRoutingInProgressError(
-  error: unknown,
-): error is AutoModelRoutingInProgressError {
-  return installedTurnEdgesPort().isAutoModelRoutingInProgressError(error);
 }
 
 export function getInheritedPluginDefaultsRevision(target: {

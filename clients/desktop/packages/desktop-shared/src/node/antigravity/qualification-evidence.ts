@@ -1,7 +1,6 @@
 import { homedir } from 'node:os';
 import { isAbsolute, resolve, sep } from 'node:path';
 
-/** One tool call as the probe recorded it. */
 export interface AntigravityQualificationToolCall {
   title: string;
   kind?: string | null;
@@ -9,82 +8,50 @@ export interface AntigravityQualificationToolCall {
   status?: string | null;
   offeredOptionKinds?: readonly string[];
   decision?: { decision: 'allow' | 'deny'; reason?: string };
-  /** From a `failed` update: its text content, `rawOutput` and error. */
   failureDetail?: string;
 }
 
-/**
- * What one live Antigravity session reported to
- * `scripts/antigravity/qualify-runtime.mjs`, and the checklist statements that
- * evidence supports (VIEW-03, CHAT-03, CHAT-06). The statements are derived
- * here, not written by hand, so the checklist cannot claim more than the
- * probe observed.
- */
-/** Which copy of the CLI the probe launched. */
 export type AntigravityExecutableSource = 'managed' | 'override' | 'path';
 
 export interface AntigravityQualificationEvidence {
   runtimeVersion: string;
-  /**
-   * The managed copy Canopy installed, `ANTIGRAVITY_EXECUTABLE`, or a PATH
-   * `agy`/`antigravity`. Absent from evidence written before it was recorded.
-   */
   executableSource?: AntigravityExecutableSource;
   capturedAt: string;
   sessionCapabilities: Record<string, unknown>;
-  /** Titles of tool calls that completed; only these count as evidence. */
   toolCallTitles: string[];
-  /** `accepted` is null when the session was not attempted with one. */
   additionalDirectories: { advertised: boolean; accepted: boolean | null };
-  /** Calls the probe denied, or that failed or never completed. */
   deniedOrFailedToolCalls: {
     title: string;
     reason: string;
     failureDetail?: string;
   }[];
-  /**
-   * Every call in arrival order. Absent from evidence written before kinds
-   * were recorded; the titles above are classified alone then.
-   */
   toolCalls?: AntigravityQualificationToolCall[];
 }
 
 export type NativeToolClass = 'read' | 'write' | 'execute' | 'mcp' | 'unknown';
 
 export interface NativeToolObservation {
-  /** At least one call of this kind was sent. */
   observed: boolean;
-  /** At least one call of this kind completed and was not denied. */
   completed: boolean;
 }
 
 export interface AntigravityQualificationSummary {
-  /** The launched copy, or null when the evidence predates the field. */
   executableSource: AntigravityExecutableSource | null;
-  /** True only when the exact legacy titles all completed. */
   nativeTitlesMatch: boolean;
-  /** Titles no rule identifies as read, write, execute or MCP. */
   unknownTitles: string[];
   additionalDirectoriesSupported: boolean;
   nativeTools: {
     read: NativeToolObservation;
     write: NativeToolObservation;
-    /** `commandInputKey`: the input key that held the command, if any. */
     execute: NativeToolObservation & { commandInputKey: string | null };
   };
-  /**
-   * How read, write and execute calls were titled: the exact legacy names,
-   * human-readable text ("File README.md"), both, or none were identified.
-   */
   observedTitleFormat: {
     format: 'legacy' | 'human-readable' | 'mixed' | 'none';
     sample: string | null;
   };
-  /** VIEW-03, CHAT-03 and CHAT-06, in that order. */
   statements: string[];
 }
 
-/** The native tools whose titles `antigravityToolDisplay` translates. */
 const NATIVE_TITLES = ['read_file', 'write_file', 'run_command'] as const;
 
 const LEGACY_CLASS: Record<string, NativeToolClass> = {
@@ -93,27 +60,18 @@ const LEGACY_CLASS: Record<string, NativeToolClass> = {
   run_command: 'execute',
 };
 
-/** A routed MCP tool: `mcp_<server>_<tool>`, both parts non-empty. */
 const MCP_TITLE = /^mcp_[A-Za-z0-9_-]+_[A-Za-z0-9_.-]+$/;
 
-/** The path aliases `antigravityNativeOperation` accepts. */
 const PATH_KEYS = ['Path', 'TargetFile', 'AbsolutePath'];
 
-/** `CommandLine` first: the key `antigravityNativeOperation` accepts. */
 const COMMAND_KEYS = ['CommandLine', 'Command', 'command', 'Cmd', 'cmd'];
 
-/** The input key that holds an execute call's command, if any. */
 export function commandInputKey(
   inputKeys: readonly string[] = [],
 ): string | null {
   return COMMAND_KEYS.find((key) => inputKeys.includes(key)) ?? null;
 }
 
-/**
- * Which native tool a call is. Antigravity 1.5.1 titles its calls with
- * human-readable text ("File README.md"), so the ACP `kind` and the raw input
- * keys identify the tool; the exact legacy titles still map.
- */
 export function classifyNativeToolCall(call: {
   title: string;
   kind?: string | null;
@@ -132,7 +90,6 @@ export function classifyNativeToolCall(call: {
 
 const FAILURE_DETAIL_LIMIT = 2048;
 
-/** Never throws: a circular or BigInt value becomes a bounded placeholder. */
 function textOf(value: unknown): string {
   if (typeof value === 'string') return value;
   try {
@@ -147,7 +104,6 @@ function escapeRegExp(text: string): string {
   return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
-/** Every occurrence of `root` that is not the start of a longer name. */
 function pathPattern(spellings: readonly string[]): RegExp {
   return new RegExp(
     `(?:${spellings.map(escapeRegExp).join('|')})(?![A-Za-z0-9._-])`,
@@ -155,14 +111,6 @@ function pathPattern(spellings: readonly string[]): RegExp {
   );
 }
 
-/**
- * The probe's evidence with its per-machine scratch directory replaced by
- * `<scratch>` in every string (so its additional directory reads
- * `<scratch>/additional`), under either macOS spelling of the tmpdir path,
- * and then the user's home directory by `<home>`, so a model that touches
- * `~/…` cannot put it into committed evidence. A sibling whose name merely
- * starts with either name is left alone.
- */
 export function redactQualificationPaths<T>(
   value: T,
   scratch: string,
@@ -172,7 +120,6 @@ export function redactQualificationPaths<T>(
   const patterns: [RegExp, string][] = [
     [pathPattern([...new Set([`/private${bare}`, bare])]), '<scratch>'],
   ];
-  // A root home would match every absolute path.
   const trimmedHome = home.replace(/\/+$/, '');
   if (trimmedHome !== '') patterns.push([pathPattern([trimmedHome]), '<home>']);
   const redact = (item: unknown): unknown => {
@@ -191,10 +138,6 @@ export function redactQualificationPaths<T>(
   return redact(value) as T;
 }
 
-/**
- * Why a tool call failed, from its `tool_call_update`: the text of its
- * content blocks, its `rawOutput` and any `error` field, bounded to 2 KB.
- */
 export function toolCallFailureDetail(
   update: Record<string, unknown>,
 ): string | undefined {
@@ -220,7 +163,6 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
 }
 
-/** The calls to classify: recorded ones, or the titles of older evidence. */
 function recordedCalls(
   evidence: AntigravityQualificationEvidence,
 ): AntigravityQualificationToolCall[] {
@@ -368,23 +310,12 @@ export function summarizeQualificationEvidence(
   };
 }
 
-/**
- * The probe's exit code for the turn's ACP stop reason. Only `end_turn` is
- * complete evidence: a cancelled turn (including the probe's own deadline), a
- * refusal or a token limit may end before the read, write or `pwd`, and its
- * titles would understate the runtime.
- */
 export function qualificationProbeExitCode(
   stopReason: string | undefined,
 ): 0 | 1 {
   return stopReason === 'end_turn' ? 0 : 1;
 }
 
-/**
- * The roots the probe's permission policy allows: its scratch workspace and
- * every additional directory it passed to `session/new`, each also without
- * macOS's `/private` prefix, since tmpdir paths may be reported either way.
- */
 export function qualificationWorkspaceRoots(
   workspace: string,
   additionalDirectories: readonly string[] = [],
@@ -399,15 +330,7 @@ function inside(root: string, path: string): boolean {
   return path === root || path.startsWith(root + sep);
 }
 
-/**
- * The probe's permission policy: reads and writes inside its temporary
- * workspace or additional directory and the literal `pwd`, nothing else. The shared ACP client answers
- * an allow with the runtime's `allow_once` option only (never a persistent
- * `allow_always`), so an allow without that option is recorded as a denial
- * naming the kinds the runtime offered.
- */
 export function qualificationPermissionDecision(input: {
-  /** From `antigravityNativeOperation`; undefined when unrecognized. */
   operation: { tool: string; input: Record<string, unknown> } | undefined;
   optionKinds: readonly string[];
   workspaceRoots: readonly string[];

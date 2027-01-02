@@ -40,7 +40,6 @@ import {
 import { readOpenCodeProviderConfig } from './provider-config';
 import { authorizeOpenCodeNativeTool } from './tool-approval';
 
-/** Desktop-closed host; account credentials stay in the trusted brokers. */
 export function createCliOpenCodeHost(
   request: OpenCodePromptRunnerRequest,
   services?: CliOpenCodeCapabilityServices,
@@ -208,7 +207,6 @@ export function createCliOpenCodeHost(
               await assertCurrent();
               return outcome;
             },
-            // Headless runs never carry a Bot chat (CAN-10173).
             botModeToolRefusal: (): null => null,
           },
           async authorize(
@@ -260,8 +258,6 @@ export function createCliOpenCodeHost(
     async prepareCapabilities(profile, signal) {
       if (!active || active.signal.aborted)
         throw new Error('OpenCode session is unavailable.');
-      // The model is told to Read its skills here; the rest of the profile
-      // (private config, hook plugins) stays protected.
       active.exemptWorkingFolder(selectedCapabilityRoot(profile));
       return prepareCliOpenCodeCapabilities(
         request,

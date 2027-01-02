@@ -8,14 +8,6 @@ import {
   onCostDaemon,
 } from '../lib/daemon-cost-read-route';
 
-/*
- * The panels' watched scopes and cost updates, in Electron main (CAN-9905).
- * The cost index runs on core-daemon: a window's watch is forwarded as that
- * window's own watcher, and the daemon's `core.cost.updates` stream feeds the
- * listeners that push `cost:updated` to windows. Watches are a refresh hint
- * only, so a failed forward is dropped; the daemon's timer still refreshes.
- */
-
 const watches = new Map<number, Map<string, CostScopeRef>>();
 const listeners = new Set<(event: CostUpdatedEvent) => void>();
 let stopFollowing: (() => void) | null = null;
@@ -31,21 +23,15 @@ function forward(
 ): void {
   void onCostDaemon(operation, (session) =>
     session.instruction(operation, { watcherId: watcherId(windowId), scope }),
-  ).catch(() => {
-    // A hint: the daemon's own timer still refreshes the scope.
-  });
+  ).catch(() => {});
 }
 
-/**
- * Follow once, on the first watch or at deferred startup, whichever comes first.
- */
 export function startCostUpdates(): void {
-  stopFollowing ??= followCostUpdatesOnDaemon({
+  if (stopFollowing) return;
+  stopFollowing = followCostUpdatesOnDaemon({
     onItem: (event): void => {
       emitCostUpdated(event);
     },
-    // The stream has no replay. Restore each window's hints and invalidate
-    // each open scope once, including changes before the first attachment.
     onAttached: (): void => {
       const open = new Map<string, CostScopeRef>();
       for (const [windowId, scopes] of Array.from(watches.entries())) {
@@ -90,6 +76,14 @@ export function isCostScopeWatched(scope: CostScopeRef): boolean {
   return Array.from(watches.values()).some((scopes) => scopes.has(key));
 }
 
+export function watchedCostScopes(): readonly CostScopeRef[] {
+  const unique = new Map<string, CostScopeRef>();
+  for (const scopes of Array.from(watches.values()))
+    for (const [key, scope] of Array.from(scopes.entries()))
+      unique.set(key, scope);
+  return Array.from(unique.values());
+}
+
 export function onCostUpdated(
   listener: (event: CostUpdatedEvent) => void,
 ): () => void {
@@ -103,15 +97,6 @@ export function emitCostUpdated(event: CostUpdatedEvent): void {
   for (const listener of Array.from(listeners)) {
     try {
       listener(event);
-    } catch {
-      /* A view cannot break another view's update. */
-    }
+    } catch {}
   }
-}
-
-export function resetCostEventsForTest(): void {
-  stopFollowing?.();
-  stopFollowing = null;
-  watches.clear();
-  listeners.clear();
 }

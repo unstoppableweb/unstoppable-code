@@ -25,10 +25,6 @@ import {
   type DaemonCatalogCloudCredentials,
 } from './catalog-mcp-curated';
 
-/**
- * CAN-9911: the org Settings Connectors page's eight calls (CAN-6245), relayed
- * to the hosted web core. `sharedConnection.session.issue` stays with Lane 3.
- */
 export interface DaemonIntegrationSharedConnectionsOptions {
   readonly cloud: DaemonCloudEndpoint | null;
   readonly readCloudCredentials?: () => Promise<DaemonCatalogCloudCredentials | null>;
@@ -37,10 +33,6 @@ export interface DaemonIntegrationSharedConnectionsOptions {
   readonly webCoreTeardownTimeoutMs?: number;
 }
 
-/**
- * The daemon's credential fenced to the generation read (CAN-6997), as the
- * MCP curated relay reads it: a custody change aborts the exchange.
- */
 export async function readFencedCloudCredentials(
   authority: DaemonCloudAccountServices['authority'],
 ): Promise<DaemonCatalogCloudCredentials | null> {
@@ -95,7 +87,6 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-/** A decline before any cloud call; the schemas take only the web core's codes. */
 function declined(kind: CanopyErrorKind, text: string): CanopyOperationError {
   return new CanopyOperationError({
     kind,
@@ -104,11 +95,6 @@ function declined(kind: CanopyErrorKind, text: string): CanopyOperationError {
   });
 }
 
-/**
- * Schema-valid errors only: the relay's own catalog decline code is not this
- * domain's, and a refused connection open or hello (a transport error the
- * dispatcher would answer `internal`) keeps its kind, with a keyed retry.
- */
 function normalized(error: unknown, keyed: boolean): unknown {
   const transport = error instanceof CanopyTransportError;
   if (!transport && !(error instanceof CanopyOperationError)) return error;
@@ -123,11 +109,6 @@ function normalized(error: unknown, keyed: boolean): unknown {
 export function createDaemonIntegrationSharedConnections(
   options: DaemonIntegrationSharedConnectionsOptions,
 ): RuntimeModule {
-  /**
-   * Proven peer only: every token holder has core.integration.write (q-20), so
-   * windows, Remote Control and the CLI are refused here, before any cloud
-   * call. The web core keeps every membership and admin check.
-   */
   const relay = async (
     method: CanopyOperationName,
     params: Readonly<Record<string, unknown>>,
@@ -150,8 +131,6 @@ export function createDaemonIntegrationSharedConnections(
         'unauthenticated',
         'The background service is not signed in to the cloud.',
       );
-    // The caller's admission ends the exchange like a custody change: nothing
-    // is sent after it, and a write already sent is an unknown outcome.
     const { fence: held } = credentials;
     const fence = {
       credentialGeneration: held?.credentialGeneration ?? 0,
@@ -164,14 +143,12 @@ export function createDaemonIntegrationSharedConnections(
     };
     const keyed = isRecord(params._meta);
     try {
-      // Never unbound: main labels the answer with the account it named.
       const expected = context.metadata.expectedCloudAccountId?.trim();
       if (!expected || expected !== credentials.accountId.trim())
         throw declined(
           'failed_precondition',
           "The background service's cloud account is not the signed-in account.",
         );
-      // The binding is host-reserved: the web core gets the rest of _meta.
       const meta = Object.entries(isRecord(params._meta) ? params._meta : {});
       return await callWebCoreJsonRpc({
         cloud: options.cloud,
@@ -198,7 +175,6 @@ export function createDaemonIntegrationSharedConnections(
       releaseFence(fence);
     }
   };
-  /** One operation's handler: the web core's answer, checked by its schema. */
   const via =
     <R>(method: CanopyOperationName, result: { parse(value: unknown): R }) =>
     async (

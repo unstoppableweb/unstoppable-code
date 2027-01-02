@@ -1,29 +1,36 @@
 import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
-import type { ExecutionState } from '@canopy/execution-engine/types/pipeline';
+import type {
+  ExecutionState,
+  PipelinePauseResponse,
+  PipelineStatusReason,
+} from '@canopy/execution-engine/types/pipeline';
 import {
   isExecutionCancellationRequested,
+  loadExecutionState,
   loadExecutionStateRevision,
+  readEndingChildren,
   requestExecutionCancellation,
   saveExecutionStateIfUnchanged,
 } from './execution-state';
+import { isWaitingForActionChild } from './action-progress';
+import { answersToPendingPauses } from './child-resume';
 import { refreshAllJobGroups } from '@canopy/execution-engine/node/pipelines/executor/job-scheduler';
 import {
   cancelRecoveredExecutionState,
+  findPendingInputs,
   isKnownOrphanedExecution,
+  syncPendingPauseForJob,
 } from './pipeline-executor';
+import { sortPauseCheckpoints } from './pause-checkpoints';
 import {
   buildAgentRecoveryStepResult,
   buildNestedPipelineOutputs,
+  childInputPause,
 } from './step-runner';
 import { pauseInterruptedExecution } from '@canopy/execution-engine/node/pipelines/executor/shutdown-recovery';
 import { pipelineOwnerFields } from '@canopy/execution-engine/node/pipelines/executor/owner-fence';
 
-/**
- * A run a cloud runner recovers carries the recovering incarnation's lease
- * epoch (CAN-6198). Under the local fence, which records none, the state is
- * left as it was.
- */
 function stampRecoveringLease(state: ExecutionState): ExecutionState {
   const epoch = pipelineOwnerFields().owner_lease_epoch;
   if (epoch !== undefined) state.owner_lease_epoch = epoch;
@@ -36,22 +43,14 @@ function isTerminalExecutionStatus(
   return status === 'success' || status === 'failure' || status === 'cancelled';
 }
 
-/**
- * One execution whose recovery failed. Codes and names only: a native error's
- * message can quote paths, so it goes to `onFailure` (the local log) alone.
- */
 export interface PipelineRecoveryFailure {
   readonly executionId: string;
-  /** The errno-style code (`ENOENT`), when the error carried one. */
   readonly code: string | null;
-  /** The error's class name (`Error`, `SyntaxError`). */
   readonly name: string;
 }
 
-/** An identifier-shaped code or class name; anything else could be text. */
 const FAILURE_IDENTIFIER = /^[A-Za-z][A-Za-z0-9_]{0,63}$/;
 
-/** The code and class name of a caught value, never its message. */
 function describeFailure(error: unknown): {
   code: string | null;
   name: string;
@@ -70,11 +69,59 @@ function describeFailure(error: unknown): {
   };
 }
 
-/** Recover only executions whose recorded process owner has exited. */
+async function unfinishedChildren(
+  state: ExecutionState,
+  executionsDir: string,
+): Promise<string[]> {
+  const named = new Set(await readEndingChildren(state.id, executionsDir));
+  for (const job of Object.values(state.jobs))
+    for (const step of Object.values(job.steps))
+      if (
+        step.child_execution_id &&
+        !['success', 'failure', 'skipped'].includes(step.status)
+      )
+        named.add(step.child_execution_id);
+  const unfinished: string[] = [];
+  for (const childId of named) {
+    const child = await loadExecutionState(childId, executionsDir);
+    if (
+      child?.parent_execution_id === state.id &&
+      !isTerminalExecutionStatus(child.status)
+    )
+      unfinished.push(childId);
+  }
+  return unfinished;
+}
+
+function isAnsweredReason(
+  { kind, source }: PipelineStatusReason,
+  answers: readonly PipelinePauseResponse[],
+): boolean {
+  return (
+    kind === 'input_required' &&
+    answers.some(
+      (answer) =>
+        answer.job_id === source.job_id && answer.step_id === source.step_id,
+    )
+  );
+}
+
+function isNewChildReason(
+  { status_reasons }: ExecutionState,
+  { source }: PipelineStatusReason,
+): boolean {
+  return !status_reasons.some(
+    (existing) =>
+      existing.source.child_execution_id === source.child_execution_id &&
+      existing.source.child_reason_id === source.child_reason_id,
+  );
+}
+
 export async function recoverOrphanedPipelineExecutions(
   executionIds: readonly string[],
   executionsDir: string,
   onFailure?: (executionId: string, error: unknown) => void,
+  onCancelled?: (state: ExecutionState) => Promise<void>,
 ): Promise<PipelineRecoveryFailure[]> {
   const errors: PipelineRecoveryFailure[] = [];
   const recovered = new Map<string, ExecutionState | null>();
@@ -90,14 +137,11 @@ export async function recoverOrphanedPipelineExecutions(
       throw new Error(`Cyclic child execution reference: ${id}`);
     visiting.add(id);
     try {
-      // A cancellation install that lost to another recovery's pause still
-      // settles the request on the next attempt.
       let settleCancellation = cancelFromParent;
       for (let attempt = 0; attempt < 3; attempt += 1) {
         const loaded = await loadExecutionStateRevision(id, executionsDir);
         const state = loaded?.state ?? null;
         const expectedRevision = loaded?.revision;
-        // A host can die after checkpointing but before finalizing a cancel.
         if (
           state?.status === 'paused' &&
           !settleCancellation &&
@@ -116,16 +160,7 @@ export async function recoverOrphanedPipelineExecutions(
           return state;
         }
         if (await isExecutionCancellationRequested(id, executionsDir)) {
-          const children = Object.values(state.jobs).flatMap((job) =>
-            Object.values(job.steps).flatMap((step) =>
-              step.child_execution_id &&
-              (step.status === 'running' ||
-                (settleCancellation &&
-                  ['paused', 'pending'].includes(step.status)))
-                ? [step.child_execution_id]
-                : [],
-            ),
-          );
+          const children = await unfinishedChildren(state, executionsDir);
           for (const childId of children) {
             await requestExecutionCancellation(childId, executionsDir);
             const child = await recover(childId, true);
@@ -138,21 +173,26 @@ export async function recoverOrphanedPipelineExecutions(
           const cancelled = stampRecoveringLease(
             cancelRecoveredExecutionState(state),
           );
+          if (onCancelled)
+            await requestExecutionCancellation(id, executionsDir, children);
           const installed = await saveExecutionStateIfUnchanged(
             cancelled,
             executionsDir,
             expectedRevision,
-            { cancellation: 'clear_after', durable: true },
+            {
+              ...(!onCancelled && { cancellation: 'clear_after' as const }),
+              durable: true,
+            },
           );
           if (!installed) {
             settleCancellation = true;
             continue;
           }
           recovered.set(id, cancelled);
+          await onCancelled?.(cancelled);
           return cancelled;
         }
         if (state.status === 'paused' && !cancelFromParent) {
-          // The request was withdrawn after another recovery paused the run.
           recovered.set(id, state);
           return state;
         }
@@ -177,19 +217,25 @@ export async function recoverOrphanedPipelineExecutions(
                   `Child execution ${child.id} still has a live or unknown owner`,
                 );
               }
+              const answers =
+                child?.status === 'paused'
+                  ? answersToPendingPauses(child, step.child_pause_responses)
+                  : [];
               if (child?.status === 'paused') {
-                const reasons = child.status_reasons.map((reason) => ({
-                  ...reason,
-                  id: randomUUID(),
-                  source: {
-                    job_id: jobId,
-                    step_id: stepId,
-                    attempt: job.retry_count ?? 0,
-                    iteration: Math.max(1, job.iteration_count ?? 1),
-                    child_execution_id: child.id,
-                    child_reason_id: reason.id,
-                  },
-                }));
+                const reasons = child.status_reasons
+                  .filter((reason) => !isAnsweredReason(reason, answers))
+                  .map((reason) => ({
+                    ...reason,
+                    id: randomUUID(),
+                    source: {
+                      job_id: jobId,
+                      step_id: stepId,
+                      attempt: job.retry_count ?? 0,
+                      iteration: Math.max(1, job.iteration_count ?? 1),
+                      child_execution_id: child.id,
+                      child_reason_id: reason.id,
+                    },
+                  }));
                 if (child.shutdown_checkpoint)
                   reasons.push({
                     id: randomUUID(),
@@ -205,14 +251,32 @@ export async function recoverOrphanedPipelineExecutions(
                       child_reason_id: child.shutdown_checkpoint.id,
                     },
                   });
-                if (reasons.length) {
+                state.status_reasons.push(
+                  ...reasons.filter((reason) =>
+                    isNewChildReason(state, reason),
+                  ),
+                );
+                const needsResume = reasons.some(
+                  ({ kind }) =>
+                    answers.length === 0 || kind !== 'input_required',
+                );
+                if (needsResume) {
                   step.status = 'paused';
                   step.pause_reasons = reasons;
-                  state.status_reasons.push(...reasons);
                   job.status = 'paused';
+                  if (answers.length === 0) {
+                    Object.assign(step, childInputPause(child));
+                    syncPendingPauseForJob(state, jobId);
+                  }
                   continue;
                 }
               }
+              if (step.action_progress) {
+                if (isWaitingForActionChild(step.action_progress))
+                  delete step.log_format_hint;
+                continue;
+              }
+              if (answers.length > 0) continue;
               if (child && isTerminalExecutionStatus(child.status)) {
                 const status = child.status;
                 Object.assign(step, {
@@ -236,13 +300,12 @@ export async function recoverOrphanedPipelineExecutions(
                 }
                 continue;
               }
-              // Missing child state or an action/input-only pause cannot safely
-              // be replayed as a fresh nested pipeline. Keep a visible blocker.
               step.log_format_hint = 'agent';
             }
             if (
               definition?.uses === 'builtin/run-pipeline' &&
-              !step.child_execution_id
+              !step.child_execution_id &&
+              !step.child_start_pending
             )
               step.log_format_hint = 'agent';
             if (
@@ -252,8 +315,6 @@ export async function recoverOrphanedPipelineExecutions(
               )
             ) {
               step.log_format_hint = 'agent';
-              // Discard a prior attempt's checkpoint before reconstructing this
-              // attempt from its log. Missing evidence must block automatic replay.
               delete step.agent_recovery;
               const result = step.log_file
                 ? await buildAgentRecoveryStepResult({
@@ -277,8 +338,6 @@ export async function recoverOrphanedPipelineExecutions(
                   })
                 : null;
               if (result?.pause_reason) {
-                // The catalog can change between launches. The saved process
-                // metadata remains authoritative for this provider session.
                 if (result.agent_recovery) {
                   result.agent_recovery.provider =
                     step.agent_provider ?? result.agent_recovery.provider;
@@ -296,9 +355,11 @@ export async function recoverOrphanedPipelineExecutions(
           }
         }
         pauseInterruptedExecution(state, interrupted);
+        sortPauseCheckpoints(state);
+        const pendingInputs = findPendingInputs(state);
+        state.pending_input =
+          pendingInputs.length === 1 ? pendingInputs[0] : undefined;
         refreshAllJobGroups(state);
-        // A crash after the final step persisted must not turn completed work
-        // into an unresumable pause with no checkpoint.
         if (
           !state.status_reasons.length &&
           !state.pending_pauses.length &&
@@ -318,8 +379,6 @@ export async function recoverOrphanedPipelineExecutions(
           state.completed_at = new Date().toISOString();
           delete state.shutdown_checkpoint;
         }
-        // Another recovery may have installed this run first: re-read it, so
-        // its reason IDs stand instead of being replaced by fresh ones.
         if (
           !(await saveExecutionStateIfUnchanged(
             stampRecoveringLease(state),
@@ -343,9 +402,7 @@ export async function recoverOrphanedPipelineExecutions(
       errors.push({ executionId: id, ...describeFailure(error) });
       try {
         onFailure?.(id, error);
-      } catch {
-        // A failing log must not stop the sweep of the remaining executions.
-      }
+      } catch {}
     }
   }
   return errors;

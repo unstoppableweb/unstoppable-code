@@ -306,8 +306,6 @@ export async function setWorktreeBaseBranch(
       baseBranch,
     );
   } else if (openPullRequest && presence.existsInRemote) {
-    // A confirmation can stay open while refs change. The local-only choice
-    // still revalidates availability before persisting stale metadata.
     presence = await resolvePresence(
       {
         projectId: request.projectId,

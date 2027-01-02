@@ -1,61 +1,3 @@
-/**
- * Single source of truth for the capabilities that Canopy injects into the
- * chat providers. Keep this file dependency-free apart from the brand
- * runtime import so both the main process and the renderer can import it.
- *
- * The canonical Canopy-injected capability set is:
- *   - AskUserQuestion
- *   - GetScriptOutput
- *   - GetGitPreferences
- *   - SaveMemory
- *   - SearchMemory
- *   - ReadMemory
- *   - ReadPipelineYaml
- *   - SearchActions
- *   - DispatchAction
- *   - SearchWatchers
- *   - SetupWatchers
- *   - WatchGitHubItems
- *   - GetGitHubPullRequestStatus
- *   - DeleteWatchers
- *   - SetChatAutoArchive
- *   - SetWorkEntryAutoDelete
- *   - SetBaseBranch
- *   - StartForkedAgent
- *   - StartBranchedAgent
- *   - GetCodeGraphContext
- *   - BuildOrUpdateCodeGraph
- *   - QueryCodeGraph
- *   - SearchCodeGraph
- *   - ExplainCodeSymbol
- *   - GetImpactRadius
- *   - DetectChangedSymbols
- *   - CompareChangeImpact
- *   - GetReviewContext
- *   - RequestSecrets, RunWithSecrets, WriteSecretsFile (offered only to
- *     root local chats)
- *
- * Provider-accurate raw names:
- *   - Claude (MCP): all tool names are derived from `BRAND.tools.namespace`.
- *   - Codex (dynamic): all tool names are derived from `BRAND.tools.namespace`.
- *
- * For the Canopy default (`namespace === "canopy"`), live advertised names
- * stay exactly the historical Canopy names so existing Claude-Code MCP
- * configs continue to resolve.
- *
- * `legacyToolNames` records persisted/historical raw names used by
- * `getCanonicalCanopyToolKey` and `normalizeCanopyInjectedToolName` for
- * transcript-display purposes ONLY. They MUST NOT cause legacy names to
- * appear in any live advertised tool set.
- *
- * `SearchActions` and `DispatchAction` are envelopes over the shared typed
- * action catalog, not one provider tool per action. Worktree and cowork
- * runtimes inject trusted scope server-side and expose headless skill,
- * pipeline, automation, browser, watcher, and other scope-appropriate action
- * families. Successful resource actions may retain their existing result
- * fields while adding versioned `agentArtifacts` receipt metadata.
- */
-
 import { buildInjectedToolNamesForBrand } from '@canopy/protocol/brand';
 import { BRAND } from '@canopy/brand/current';
 
@@ -89,15 +31,6 @@ export type CanopyInjectedToolKey =
   | 'set_base_branch'
   | 'start_forked_agent'
   | 'start_branched_agent'
-  | 'get_code_graph_context'
-  | 'build_or_update_code_graph'
-  | 'query_code_graph'
-  | 'search_code_graph'
-  | 'explain_code_symbol'
-  | 'get_impact_radius'
-  | 'detect_changed_symbols'
-  | 'compare_change_impact'
-  | 'get_review_context'
   | 'search_deferred_tools'
   | 'load_deferred_tools'
   | 'add_ledger_entry'
@@ -115,51 +48,15 @@ export type CanopyInjectedToolKey =
   | 'run_with_secrets'
   | 'write_secrets_file';
 
-/**
- * The agent secret request tools (RequestSecrets, RunWithSecrets,
- * WriteSecretsFile). Every host names and recognizes them alike; the Claude
- * native surfaces list them, and a route offers them only for a session
- * started with them (`secretRequests`).
- */
 export const AGENT_SECRET_INJECTED_TOOL_KEYS: readonly CanopyInjectedToolKey[] =
   ['request_secrets', 'run_with_secrets', 'write_secrets_file'];
 
-/** True for the agent secret request tools. */
 export function isAgentSecretInjectedToolKey(
   key: CanopyInjectedToolKey,
 ): boolean {
   return AGENT_SECRET_INJECTED_TOOL_KEYS.includes(key);
 }
 
-/**
- * The nine code-graph injected tool keys. This is the single shared source of
- * truth for "which injected tools belong to the code-graph feature", consumed
- * by the desktop feature-flag gates (advertisement, execution) so Claude's
- * `tools/list`, the Codex dynamic-tool specs, and the shared execution
- * dispatcher all reference one list. Pure data — no runtime coupling — so it
- * stays inside this env-neutral registry module.
- */
-export const CODE_GRAPH_INJECTED_TOOL_KEYS: readonly CanopyInjectedToolKey[] = [
-  'get_code_graph_context',
-  'build_or_update_code_graph',
-  'query_code_graph',
-  'search_code_graph',
-  'explain_code_symbol',
-  'get_impact_radius',
-  'detect_changed_symbols',
-  'compare_change_impact',
-  'get_review_context',
-];
-
-const CODE_GRAPH_INJECTED_TOOL_KEY_SET: ReadonlySet<CanopyInjectedToolKey> =
-  new Set(CODE_GRAPH_INJECTED_TOOL_KEYS);
-
-/**
- * Managed delegation tools that list, read, message or stop delegates
- * a spawn already started. They are app plumbing rather than agent work, so
- * turn summaries count them with the other app tools; the spawn itself
- * (`delegate_task`) counts as agent work, and every row shows the app logo.
- */
 export const MANAGED_DELEGATION_APP_TOOL_KEYS: readonly CanopyInjectedToolKey[] =
   [
     'get_delegate_output',
@@ -174,47 +71,30 @@ export const MANAGED_DELEGATION_APP_TOOL_KEYS: readonly CanopyInjectedToolKey[] 
 const MANAGED_DELEGATION_APP_TOOL_KEY_SET: ReadonlySet<CanopyInjectedToolKey> =
   new Set(MANAGED_DELEGATION_APP_TOOL_KEYS);
 
-/** Whether `key` is a managed delegation tool other than the spawn. */
 export function isManagedDelegationAppToolKey(
   key: CanopyInjectedToolKey | null,
 ): boolean {
   return key !== null && MANAGED_DELEGATION_APP_TOOL_KEY_SET.has(key);
 }
 
-/**
- * True when a canonical injected-tool key belongs to the code-graph feature.
- */
-export function isCodeGraphInjectedToolKey(
-  key: CanopyInjectedToolKey,
-): boolean {
-  return CODE_GRAPH_INJECTED_TOOL_KEY_SET.has(key);
-}
-
-/**
- * The three Agent Ledger injected tool keys: the shared source of truth for
- * "which injected tools belong to the Ledger", consumed by the exposure gate
- * (the `canopy-ledger-enabled` flag, the "Agents add to the Feed" setting and
- * a resolvable scope binding) at advertisement and execution.
- */
 export const LEDGER_INJECTED_TOOL_KEYS: readonly CanopyInjectedToolKey[] = [
   'add_ledger_entry',
   'search_ledger_entries',
   'update_ledger_entry',
 ];
 
+export const PIPELINE_AGENT_ACTION_INJECTED_TOOL_KEYS = [
+  'search_actions',
+  'dispatch_action',
+] as const satisfies readonly CanopyInjectedToolKey[];
+
 const LEDGER_INJECTED_TOOL_KEY_SET: ReadonlySet<CanopyInjectedToolKey> =
   new Set(LEDGER_INJECTED_TOOL_KEYS);
 
-/** True when a canonical injected-tool key belongs to the Agent Ledger. */
 export function isLedgerInjectedToolKey(key: CanopyInjectedToolKey): boolean {
   return LEDGER_INJECTED_TOOL_KEY_SET.has(key);
 }
 
-/**
- * True when the tool's core write derives its idempotency key from the
- * provider's invocation identity: the Ledger tools, SaveMemory (CAN-5993) and
- * LoadDeferredTools (CAN-5995).
- */
 export function isInvocationKeyedInjectedToolKey(
   key: CanopyInjectedToolKey,
 ): boolean {
@@ -256,15 +136,6 @@ export type CanopyInjectedToolDisplayName =
   | 'SetBaseBranch'
   | 'StartForkedAgent'
   | 'StartBranchedAgent'
-  | 'GetCodeGraphContext'
-  | 'BuildOrUpdateCodeGraph'
-  | 'QueryCodeGraph'
-  | 'SearchCodeGraph'
-  | 'ExplainCodeSymbol'
-  | 'GetImpactRadius'
-  | 'DetectChangedSymbols'
-  | 'CompareChangeImpact'
-  | 'GetReviewContext'
   | 'SearchDeferredTools'
   | 'LoadDeferredTools'
   | 'AddFeedEntry'
@@ -294,13 +165,6 @@ export interface CanopyInjectedToolExposure {
   displayName: CanopyInjectedToolDisplayName;
   claudeToolName: string;
   codexToolName: string;
-  /**
-   * The title the pinned Cursor CLI gives an ACP `tool_call` (and permission
-   * request) for this tool: `"<mcp server>: <advertised tool name>"`. Cursor
-   * reaches these tools through the app's HTTP MCP servers, so the advertised
-   * name is the display name and the server is the brand namespace (`_ui` for
-   * AskUserQuestion, matching the Claude `_ui` server split).
-   */
   cursorToolName: string;
   legacyToolNames: string[];
 }
@@ -320,13 +184,6 @@ const legacyMcpToolName = (name: string): string =>
 const legacyCodexToolName = (suffix: string): string =>
   `${LEGACY_CANOPY_TOOL_NAMESPACE}_${suffix}`;
 
-/**
- * Historical Canopy raw names that older transcripts persist. For the
- * default Canopy brand these are also the live names, so the only entry
- * recorded as "legacy" is the bare display name. For non-Canopy brands the
- * full historical set is recorded so existing user transcripts continue to
- * render correctly.
- */
 const HISTORICAL_CANOPY_NAMES: Readonly<
   Record<CanopyInjectedToolKey, readonly string[]>
 > = {
@@ -387,8 +244,6 @@ const HISTORICAL_CANOPY_NAMES: Readonly<
     legacyCodexToolName('setup_watchers'),
     'SetupWatchers',
   ],
-  // New GitHub workflow-run watcher tool: no legacy names, since it never
-  // advertised under any prior raw name.
   watch_github_items: ['WatchGitHubItems'],
   get_github_pull_request_status: [],
   watch_command: ['WatchCommand'],
@@ -411,25 +266,8 @@ const HISTORICAL_CANOPY_NAMES: Readonly<
   set_base_branch: ['SetBaseBranch'],
   start_forked_agent: ['StartForkedAgent'],
   start_branched_agent: ['StartBranchedAgent'],
-  // New in Phase 2 of the code-graph feature: no legacy names, since these
-  // tools never advertised under any prior raw name.
-  get_code_graph_context: ['GetCodeGraphContext'],
-  build_or_update_code_graph: ['BuildOrUpdateCodeGraph'],
-  query_code_graph: ['QueryCodeGraph'],
-  search_code_graph: ['SearchCodeGraph'],
-  explain_code_symbol: ['ExplainCodeSymbol'],
-  get_impact_radius: ['GetImpactRadius'],
-  // New in Phase 4 of the code-graph feature: no legacy names, since these
-  // tools never advertised under any prior raw name.
-  detect_changed_symbols: ['DetectChangedSymbols'],
-  compare_change_impact: ['CompareChangeImpact'],
-  get_review_context: ['GetReviewContext'],
-  // Deferred skills/plugins/MCP tools: no legacy names, since these tools
-  // never advertised under any prior raw name.
   search_deferred_tools: ['SearchDeferredTools'],
   load_deferred_tools: ['LoadDeferredTools'],
-  // The Agent Ledger tools advertised these names before they took the
-  // Feed's: AddFeedEntry, SearchFeedEntries and UpdateFeedEntry.
   add_ledger_entry: [
     legacyMcpToolName('AddLedgerEntry'),
     legacyCodexToolName('add_ledger_entry'),
@@ -469,7 +307,6 @@ const HISTORICAL_CANOPY_NAMES: Readonly<
   ],
   message_delegate: [],
   request_steering: [],
-  // New agent secret request tools: never advertised under another name.
   request_secrets: [],
   run_with_secrets: [],
   write_secrets_file: [],
@@ -622,51 +459,6 @@ function liveToolNamesFor(key: CanopyInjectedToolKey): readonly string[] {
         BRANDED_TOOL_NAMES.claude.startBranchedAgent,
         BRANDED_TOOL_NAMES.codex.startBranchedAgent,
       ];
-    case 'get_code_graph_context':
-      return [
-        BRANDED_TOOL_NAMES.claude.getCodeGraphContext,
-        BRANDED_TOOL_NAMES.codex.getCodeGraphContext,
-      ];
-    case 'build_or_update_code_graph':
-      return [
-        BRANDED_TOOL_NAMES.claude.buildOrUpdateCodeGraph,
-        BRANDED_TOOL_NAMES.codex.buildOrUpdateCodeGraph,
-      ];
-    case 'query_code_graph':
-      return [
-        BRANDED_TOOL_NAMES.claude.queryCodeGraph,
-        BRANDED_TOOL_NAMES.codex.queryCodeGraph,
-      ];
-    case 'search_code_graph':
-      return [
-        BRANDED_TOOL_NAMES.claude.searchCodeGraph,
-        BRANDED_TOOL_NAMES.codex.searchCodeGraph,
-      ];
-    case 'explain_code_symbol':
-      return [
-        BRANDED_TOOL_NAMES.claude.explainCodeSymbol,
-        BRANDED_TOOL_NAMES.codex.explainCodeSymbol,
-      ];
-    case 'get_impact_radius':
-      return [
-        BRANDED_TOOL_NAMES.claude.getImpactRadius,
-        BRANDED_TOOL_NAMES.codex.getImpactRadius,
-      ];
-    case 'detect_changed_symbols':
-      return [
-        BRANDED_TOOL_NAMES.claude.detectChangedSymbols,
-        BRANDED_TOOL_NAMES.codex.detectChangedSymbols,
-      ];
-    case 'compare_change_impact':
-      return [
-        BRANDED_TOOL_NAMES.claude.compareChangeImpact,
-        BRANDED_TOOL_NAMES.codex.compareChangeImpact,
-      ];
-    case 'get_review_context':
-      return [
-        BRANDED_TOOL_NAMES.claude.getReviewContext,
-        BRANDED_TOOL_NAMES.codex.getReviewContext,
-      ];
     case 'search_deferred_tools':
       return [
         BRANDED_TOOL_NAMES.claude.searchDeferredTools,
@@ -752,7 +544,6 @@ function liveToolNamesFor(key: CanopyInjectedToolKey): readonly string[] {
 
 function legacyAliasesFor(key: CanopyInjectedToolKey): string[] {
   const live = new Set<string>(liveToolNamesFor(key));
-  // ScheduleWakeup was a distinct provider-native tool, not our watcher tool.
   const displayLegacy = CANOPY_INJECTED_TOOL_DISPLAY_NAMES[key];
   const aliases = new Set<string>(
     key === 'schedule_wakeup' ||
@@ -799,15 +590,6 @@ const CANOPY_INJECTED_TOOL_DISPLAY_NAMES: Readonly<
   set_base_branch: 'SetBaseBranch',
   start_forked_agent: 'StartForkedAgent',
   start_branched_agent: 'StartBranchedAgent',
-  get_code_graph_context: 'GetCodeGraphContext',
-  build_or_update_code_graph: 'BuildOrUpdateCodeGraph',
-  query_code_graph: 'QueryCodeGraph',
-  search_code_graph: 'SearchCodeGraph',
-  explain_code_symbol: 'ExplainCodeSymbol',
-  get_impact_radius: 'GetImpactRadius',
-  detect_changed_symbols: 'DetectChangedSymbols',
-  compare_change_impact: 'CompareChangeImpact',
-  get_review_context: 'GetReviewContext',
   search_deferred_tools: 'SearchDeferredTools',
   load_deferred_tools: 'LoadDeferredTools',
   add_ledger_entry: 'AddFeedEntry',
@@ -1062,78 +844,6 @@ export const CANOPY_INJECTED_TOOL_REGISTRY: Record<
     codexToolName: BRANDED_TOOL_NAMES.codex.startBranchedAgent,
     legacyToolNames: legacyAliasesFor('start_branched_agent'),
   },
-  get_code_graph_context: {
-    canonicalKey: 'get_code_graph_context',
-    displayName: 'GetCodeGraphContext',
-    cursorToolName: cursorMcpToolTitle('GetCodeGraphContext'),
-    claudeToolName: BRANDED_TOOL_NAMES.claude.getCodeGraphContext,
-    codexToolName: BRANDED_TOOL_NAMES.codex.getCodeGraphContext,
-    legacyToolNames: legacyAliasesFor('get_code_graph_context'),
-  },
-  build_or_update_code_graph: {
-    canonicalKey: 'build_or_update_code_graph',
-    displayName: 'BuildOrUpdateCodeGraph',
-    cursorToolName: cursorMcpToolTitle('BuildOrUpdateCodeGraph'),
-    claudeToolName: BRANDED_TOOL_NAMES.claude.buildOrUpdateCodeGraph,
-    codexToolName: BRANDED_TOOL_NAMES.codex.buildOrUpdateCodeGraph,
-    legacyToolNames: legacyAliasesFor('build_or_update_code_graph'),
-  },
-  query_code_graph: {
-    canonicalKey: 'query_code_graph',
-    displayName: 'QueryCodeGraph',
-    cursorToolName: cursorMcpToolTitle('QueryCodeGraph'),
-    claudeToolName: BRANDED_TOOL_NAMES.claude.queryCodeGraph,
-    codexToolName: BRANDED_TOOL_NAMES.codex.queryCodeGraph,
-    legacyToolNames: legacyAliasesFor('query_code_graph'),
-  },
-  search_code_graph: {
-    canonicalKey: 'search_code_graph',
-    displayName: 'SearchCodeGraph',
-    cursorToolName: cursorMcpToolTitle('SearchCodeGraph'),
-    claudeToolName: BRANDED_TOOL_NAMES.claude.searchCodeGraph,
-    codexToolName: BRANDED_TOOL_NAMES.codex.searchCodeGraph,
-    legacyToolNames: legacyAliasesFor('search_code_graph'),
-  },
-  explain_code_symbol: {
-    canonicalKey: 'explain_code_symbol',
-    displayName: 'ExplainCodeSymbol',
-    cursorToolName: cursorMcpToolTitle('ExplainCodeSymbol'),
-    claudeToolName: BRANDED_TOOL_NAMES.claude.explainCodeSymbol,
-    codexToolName: BRANDED_TOOL_NAMES.codex.explainCodeSymbol,
-    legacyToolNames: legacyAliasesFor('explain_code_symbol'),
-  },
-  get_impact_radius: {
-    canonicalKey: 'get_impact_radius',
-    displayName: 'GetImpactRadius',
-    cursorToolName: cursorMcpToolTitle('GetImpactRadius'),
-    claudeToolName: BRANDED_TOOL_NAMES.claude.getImpactRadius,
-    codexToolName: BRANDED_TOOL_NAMES.codex.getImpactRadius,
-    legacyToolNames: legacyAliasesFor('get_impact_radius'),
-  },
-  detect_changed_symbols: {
-    canonicalKey: 'detect_changed_symbols',
-    displayName: 'DetectChangedSymbols',
-    cursorToolName: cursorMcpToolTitle('DetectChangedSymbols'),
-    claudeToolName: BRANDED_TOOL_NAMES.claude.detectChangedSymbols,
-    codexToolName: BRANDED_TOOL_NAMES.codex.detectChangedSymbols,
-    legacyToolNames: legacyAliasesFor('detect_changed_symbols'),
-  },
-  compare_change_impact: {
-    canonicalKey: 'compare_change_impact',
-    displayName: 'CompareChangeImpact',
-    cursorToolName: cursorMcpToolTitle('CompareChangeImpact'),
-    claudeToolName: BRANDED_TOOL_NAMES.claude.compareChangeImpact,
-    codexToolName: BRANDED_TOOL_NAMES.codex.compareChangeImpact,
-    legacyToolNames: legacyAliasesFor('compare_change_impact'),
-  },
-  get_review_context: {
-    canonicalKey: 'get_review_context',
-    displayName: 'GetReviewContext',
-    cursorToolName: cursorMcpToolTitle('GetReviewContext'),
-    claudeToolName: BRANDED_TOOL_NAMES.claude.getReviewContext,
-    codexToolName: BRANDED_TOOL_NAMES.codex.getReviewContext,
-    legacyToolNames: legacyAliasesFor('get_review_context'),
-  },
   search_deferred_tools: {
     canonicalKey: 'search_deferred_tools',
     displayName: 'SearchDeferredTools',
@@ -1264,7 +974,6 @@ export const CANOPY_INJECTED_TOOL_REGISTRY: Record<
   },
 };
 
-/** Ordered list of entries, handy for exhaustive iteration. */
 export const CANOPY_INJECTED_TOOL_ENTRIES: readonly CanopyInjectedToolExposure[] =
   [
     CANOPY_INJECTED_TOOL_REGISTRY.ask_user_question,
@@ -1296,15 +1005,6 @@ export const CANOPY_INJECTED_TOOL_ENTRIES: readonly CanopyInjectedToolExposure[]
     CANOPY_INJECTED_TOOL_REGISTRY.set_base_branch,
     CANOPY_INJECTED_TOOL_REGISTRY.start_forked_agent,
     CANOPY_INJECTED_TOOL_REGISTRY.start_branched_agent,
-    CANOPY_INJECTED_TOOL_REGISTRY.get_code_graph_context,
-    CANOPY_INJECTED_TOOL_REGISTRY.build_or_update_code_graph,
-    CANOPY_INJECTED_TOOL_REGISTRY.query_code_graph,
-    CANOPY_INJECTED_TOOL_REGISTRY.search_code_graph,
-    CANOPY_INJECTED_TOOL_REGISTRY.explain_code_symbol,
-    CANOPY_INJECTED_TOOL_REGISTRY.get_impact_radius,
-    CANOPY_INJECTED_TOOL_REGISTRY.detect_changed_symbols,
-    CANOPY_INJECTED_TOOL_REGISTRY.compare_change_impact,
-    CANOPY_INJECTED_TOOL_REGISTRY.get_review_context,
     CANOPY_INJECTED_TOOL_REGISTRY.search_deferred_tools,
     CANOPY_INJECTED_TOOL_REGISTRY.load_deferred_tools,
     CANOPY_INJECTED_TOOL_REGISTRY.add_ledger_entry,
@@ -1363,30 +1063,17 @@ const BRANDED_CODEX_SUFFIX_TO_KEY: ReadonlyMap<string, CanopyInjectedToolKey> =
     ['set_base_branch', 'set_base_branch'],
     ['start_forked_agent', 'start_forked_agent'],
     ['start_branched_agent', 'start_branched_agent'],
-    // Historical suffix retained only for persisted transcript recognition.
     ['archive_chat', 'set_auto_archive'],
-    ['get_code_graph_context', 'get_code_graph_context'],
-    ['build_or_update_code_graph', 'build_or_update_code_graph'],
-    ['query_code_graph', 'query_code_graph'],
-    ['search_code_graph', 'search_code_graph'],
-    ['explain_code_symbol', 'explain_code_symbol'],
-    ['get_impact_radius', 'get_impact_radius'],
-    ['detect_changed_symbols', 'detect_changed_symbols'],
-    ['compare_change_impact', 'compare_change_impact'],
-    ['get_review_context', 'get_review_context'],
     ['search_deferred_tools', 'search_deferred_tools'],
     ['load_deferred_tools', 'load_deferred_tools'],
     ['add_feed_entry', 'add_ledger_entry'],
     ['search_feed_entries', 'search_ledger_entries'],
     ['update_feed_entry', 'update_ledger_entry'],
-    // Historical Agent Ledger suffixes, for persisted transcript recognition.
     ['add_ledger_entry', 'add_ledger_entry'],
     ['search_ledger_entries', 'search_ledger_entries'],
     ['update_ledger_entry', 'update_ledger_entry'],
     ['spawn_delegate', 'delegate_task'],
     ['get_delegate_output', 'get_delegate_output'],
-    // Historical suffixes are display aliases only; live catalogs use the
-    // explicit messaging names above.
     ['inspect_delegate', 'inspect_delegate'],
     ['list_delegates', 'list_delegates'],
     ['stop_delegate', 'stop_delegate'],
@@ -1415,7 +1102,7 @@ function getBrandedAppToolKey(toolName: string): CanopyInjectedToolKey | null {
   }
 
   const codexMatch = toolName.match(
-    /^(.+?)_(ask_user_question|get_script_output|get_git_preferences|save_memory|search_memory|search_chats|read_chat_excerpt|read_memory|read_pipeline_yaml|show_files|show_capabilities|show_visual|preview_visual|get_file_comments|respond_to_file_comment|search_actions|dispatch_action|search_watchers|setup_watchers|watch_github_items|get_github_pull_request_status|watch_command|schedule_wakeup|delete_watchers|set_auto_archive|set_chat_auto_archive|set_work_entry_auto_delete|set_base_branch|start_forked_agent|start_branched_agent|archive_chat|get_code_graph_context|build_or_update_code_graph|query_code_graph|search_code_graph|explain_code_symbol|get_impact_radius|detect_changed_symbols|compare_change_impact|get_review_context|search_deferred_tools|load_deferred_tools|add_feed_entry|search_feed_entries|update_feed_entry|add_ledger_entry|search_ledger_entries|update_ledger_entry|spawn_delegate|get_delegate_output|inspect_delegate|list_delegates|stop_delegate|manage_delegate_worktree|message_delegate|request_steering|manage_delegate|request_secrets|run_with_secrets|write_secrets_file)$/,
+    /^(.+?)_(ask_user_question|get_script_output|get_git_preferences|save_memory|search_memory|search_chats|read_chat_excerpt|read_memory|read_pipeline_yaml|show_files|show_capabilities|show_visual|preview_visual|get_file_comments|respond_to_file_comment|search_actions|dispatch_action|search_watchers|setup_watchers|watch_github_items|get_github_pull_request_status|watch_command|schedule_wakeup|delete_watchers|set_auto_archive|set_chat_auto_archive|set_work_entry_auto_delete|set_base_branch|start_forked_agent|start_branched_agent|archive_chat|search_deferred_tools|load_deferred_tools|add_feed_entry|search_feed_entries|update_feed_entry|add_ledger_entry|search_ledger_entries|update_ledger_entry|spawn_delegate|get_delegate_output|inspect_delegate|list_delegates|stop_delegate|manage_delegate_worktree|message_delegate|request_steering|manage_delegate|request_secrets|run_with_secrets|write_secrets_file)$/,
   );
   if (codexMatch) {
     const namespace = codexMatch[1];
@@ -1427,14 +1114,6 @@ function getBrandedAppToolKey(toolName: string): CanopyInjectedToolKey | null {
   return null;
 }
 
-/**
- * Returns the provider-accurate raw tool name for a canonical capability key.
- * Used by transport and analytics code that needs to emit provider-specific
- * names in logs / persisted blocks / IPC events. For `'cursor'` this is the
- * `"<server>: <tool>"` title the CLI gives the call, not a callable name: the
- * agent calls the bare `displayName` on the named MCP server (see
- * `injectedToolName` in `canopy-tools/prompting.ts`).
- */
 export function getProviderToolName(
   key: CanopyInjectedToolKey,
   provider: CanopyInjectedToolProvider,
@@ -1453,17 +1132,12 @@ export function getProviderToolName(
   }
 }
 
-/** True only for the current brand's trusted Codex restart control. */
 export function isCanopyImmediateTurnRestartToolName(
   toolName: string | null | undefined,
 ): boolean {
   return toolName === `${BRAND.tools.namespace}_immediate_turn_restart`;
 }
 
-/**
- * Resolve a raw tool name (from any recognised provider + legacy form) to its
- * canonical canopy-injected capability key. Returns `null` for non-Canopy tools.
- */
 export function getCanonicalCanopyToolKey(
   toolName: string | null | undefined,
 ): CanopyInjectedToolKey | null {
@@ -1485,39 +1159,18 @@ export function getCanonicalCanopyToolKey(
   return getBrandedAppToolKey(toolName);
 }
 
-/**
- * Normalise any recognised Canopy-injected tool alias to its canonical
- * DISPLAY name (e.g. `AskUserQuestion`). Returns the input unchanged when the
- * tool is not a recognised Canopy-injected alias.
- */
-export function normalizeCanopyInjectedToolName(toolName: string): string {
-  const key = getCanonicalCanopyToolKey(toolName);
-  if (!key) {
-    return toolName;
-  }
-  return CANOPY_INJECTED_TOOL_REGISTRY[key].displayName;
-}
-
-/** True when the raw tool name refers to the Canopy-injected ask-user tool. */
 export function isCanopyAskUserToolName(
   toolName: string | null | undefined,
 ): boolean {
   return getCanonicalCanopyToolKey(toolName) === 'ask_user_question';
 }
 
-/** True when the raw tool name refers to the Canopy-injected script-output tool. */
 export function isCanopyGetScriptOutputToolName(
   toolName: string | null | undefined,
 ): boolean {
   return getCanonicalCanopyToolKey(toolName) === 'get_script_output';
 }
 
-/**
- * All recognised Canopy-injected aliases for a given capability. Does NOT
- * include provider built-ins (like Codex's `request_user_input`); see
- * `canopy-tool-aliases.ts` in the renderer for the UI-level helper that layers
- * built-in names on top of this registry.
- */
 export function getCanopyInjectedAliases(
   key: CanopyInjectedToolKey,
 ): readonly string[] {
@@ -1530,7 +1183,6 @@ export function getCanopyInjectedAliases(
   ];
 }
 
-/** Retired names recognized only for historical transcript classification. */
 export function isHistoricalDelegateWatchToolName(name: string): boolean {
   return /^(?:WatchDelegates|WaitDelegates|(?:mcp__.+__)(?:WatchDelegates|WaitDelegates)|.+_(?:watch_delegates|wait_delegates))$/.test(
     name,

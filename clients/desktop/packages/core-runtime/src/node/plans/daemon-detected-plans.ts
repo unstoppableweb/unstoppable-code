@@ -66,22 +66,16 @@ export {
 } from './detected-plans-write';
 
 export const CORE_PLAN_DETECTED_CALLER_GRANTS = [PLAN_GRANTS.read] as const;
-/**
- * The detected-plan writes' grant, given only to the launching desktop's
- * proven peer: Electron main sends every scan and update (CAN-9910).
- */
 export const CORE_PLAN_DETECTED_WRITE_CALLER_GRANTS = [
   PLAN_GRANTS.write,
 ] as const;
 
-/** Each chat sentinel's refusal, worded as Electron main words it. */
 const CHAT_SENTINEL_REFUSALS: ReadonlyMap<string, string> = new Map([
   ['plan-explore-chat', 'Plan-explore chats do not have detected plans'],
   ['code-review-chat', 'Code-review chats do not have detected plans'],
   [STANDALONE_CHAT_PROJECT_ID, 'Standalone chats do not have detected plans'],
 ]);
 
-/** Matches desktop main's `READ_ONLY_SCOPE_ERROR`. */
 const READ_ONLY_SCOPE_MESSAGE =
   'Shared-container recipient workspaces are read-only';
 
@@ -95,7 +89,6 @@ async function readIndexFile(path: string): Promise<WorkspaceFileRead> {
   }
 }
 
-/** Whether the data root's workspace index lists `projectId` as cowork. */
 export async function isCoworkProject(
   dataRoot: string,
   projectId: string,
@@ -109,11 +102,6 @@ export async function isCoworkProject(
   );
 }
 
-/**
- * The daemon's detected-plans file for a scope: the same file the desktop
- * resolves, and the same refusal for the chat sentinels. The list refuses
- * cowork projects before it reads, from the workspace index.
- */
 export function createDaemonDetectedPlansPathResolver(
   dataRoot: string,
 ): DetectedPlansPathResolver {
@@ -142,12 +130,6 @@ function detectedPlansFile(
   );
 }
 
-/**
- * A storage key another listed worktree of the workspace owns names that
- * worktree's file, not this one's: refused. A key no row lists, the row
- * being gone, is the caller's captured key. A list that can't be read, or
- * holds a row that doesn't decode, can't show whose key it is: refused too.
- */
 function assertOwnStorageKey(
   scope: WorktreeDataScope,
   storageKey: string,
@@ -176,22 +158,11 @@ function assertOwnStorageKey(
   });
 }
 
-/** What the detected-plan writes read beside the detected-plans file. */
 export interface CorePlanDetectedWriteSources {
-  /** The worktree's effective plan detection rules. */
   rules(scope: WorktreeDataScope): Promise<ResolvedPlanDetectionRules>;
-  /**
-   * The worktree's checkout and the repositories in it; an empty list when
-   * none can be listed.
-   */
   checkout(
     scope: WorktreeDataScope,
   ): Promise<{ path: string; repos: DetectedPlanRepoRef[] }>;
-  /**
-   * Admits one write to the worktree's data: refused while desktop holds the
-   * data for deletion, and refused to create the file of a worktree that is
-   * gone. The returned release runs once the write settles.
-   */
   admit(
     scope: WorktreeDataScope,
     write: WorktreeDataWrite,
@@ -206,7 +177,6 @@ export function keyReused(): CanopyOperationError {
   });
 }
 
-/** Shared-container recipient scopes stay read-only for every caller. */
 export function assertWritable(projectId: string): void {
   if (projectId !== SHARED_CONTAINER_VIEWER_PROJECT_ID) return;
   throw new CanopyOperationError(
@@ -235,10 +205,6 @@ function unsupportedScope(cause: unknown): CanopyOperationError {
   );
 }
 
-/**
- * Whether an errno failure was the writer's read: read the file once more. A
- * file that reads, even one that won't decode, failed on its save.
- */
 async function unreadableFile(file: string): Promise<boolean> {
   try {
     await readFile(file);
@@ -248,12 +214,6 @@ async function unreadableFile(file: string): Promise<boolean> {
   }
 }
 
-/**
- * The writer refuses a file it can't decode with a plain Error (CAN-5833),
- * and fails with an errno one on a file it can't read; it leaves either as it
- * is. Any other errno or typed failure, a save's among them, passes as it is.
- * The refusal names none of the file.
- */
 async function damagedError(cause: unknown, file: string): Promise<unknown> {
   if (cause instanceof CanopyOperationError || !types.isNativeError(cause))
     return cause;
@@ -275,21 +235,14 @@ async function damagedError(cause: unknown, file: string): Promise<unknown> {
   );
 }
 
-/**
- * The fence's refusal as a plan error: its kind, words and retry, without
- * the fence's own details, which the plan operations' error schema does not
- * carry (the dispatcher would answer them as an internal failure).
- */
 export function admissionRefusal(cause: unknown): unknown {
   if (!(cause instanceof CanopyOperationError)) return cause;
   const { kind, message, retry } = cause.payload;
   return new CanopyOperationError({ kind, message, retry }, cause);
 }
 
-/** What ends a write's call: its abort signal and its absolute deadline. */
 export interface CallEnd {
   signal: AbortSignal;
-  /** Epoch milliseconds; absent when the caller set no deadline. */
   deadlineAt: number | undefined;
 }
 
@@ -305,13 +258,6 @@ export function callEnd(context: CanopyHandlerContext): CallEnd {
   };
 }
 
-/**
- * A write whose call ended (its lease, deadline or cancel) while it read its
- * rules, checkout or admission writes nothing. Checked again under the file's
- * lock and right before each rename attempt or removal, so an older update
- * can't overwrite a newer one that ran meanwhile. The deadline is read from
- * the clock, not only from the signal, whose timer can run late.
- */
 function assertCallLive(call: CallEnd): void {
   if (call.signal.aborted)
     throw canopyCancelledError(
@@ -323,7 +269,6 @@ function assertCallLive(call: CallEnd): void {
     );
 }
 
-/** Stored entries as portable records; one that doesn't fit is left out. */
 function portable(entries: readonly DetectedPlanEntry[]): DetectedPlan[] {
   const detected: DetectedPlan[] = [];
   for (const entry of entries) {
@@ -333,21 +278,10 @@ function portable(entries: readonly DetectedPlanEntry[]): DetectedPlan[] {
   return detected;
 }
 
-/**
- * `core.plan.detected.list` over `dataRoot`; cowork projects have none. With
- * `writes`, also `core.plan.detected.scan` and `core.plan.detected.update`,
- * this process being the detected-plans file's only writer (CAN-9910); with
- * `assertDataCleanupHeld` as well, `core.plan.detected.clear` (CAN-4494).
- */
 export function createCorePlanDetectedModule(options: {
   dataRoot: string;
   writes?: CorePlanDetectedWriteSources;
-  /** The host's file replace; without one a rename runs once. */
   rename?: DetectedPlansRename;
-  /**
-   * Throws unless desktop holds the data behind this data fence key for
-   * deletion (the fence's dataCleanup hold) and nothing else fences it.
-   */
   assertDataCleanupHeld?: (key: string) => void;
 }): RuntimeModule {
   const statePath = createDaemonDetectedPlansPathResolver(options.dataRoot);
@@ -357,7 +291,6 @@ export function createCorePlanDetectedModule(options: {
   );
   const writes = options.writes;
 
-  /** The scope checks, before any rule, file or checkout is read. */
   async function assertWriteScope(scope: WorktreeDataScope): Promise<void> {
     assertWritable(scope.projectId);
     try {
@@ -373,7 +306,6 @@ export function createCorePlanDetectedModule(options: {
       );
   }
 
-  /** The file's entries for display; a file that can't be read has none. */
   async function displayed(
     scope: WorktreeDataScope,
   ): Promise<DetectedPlanEntry[]> {
@@ -386,7 +318,6 @@ export function createCorePlanDetectedModule(options: {
     }
   }
 
-  /** One admitted write; a damaged file refuses it and stays as it is. */
   async function write<T>(
     sources: CorePlanDetectedWriteSources,
     scope: WorktreeDataScope,
@@ -442,19 +373,15 @@ export function createCorePlanDetectedModule(options: {
         (match) =>
           !existingKeys.has(`${match.sourceRepoId}::${match.sourceFilePath}`),
       )
-      .map(
-        (match): DetectedPlanEntry => ({
-          id: randomUUID(),
-          sourceRepoId: match.sourceRepoId,
-          sourceFilePath: match.sourceFilePath,
-          status: 'detected',
-          bannerSeen: false,
-          detectedInChatId: chatId,
-          detectedAt: now,
-        }),
-      )
-      // A core record can't name every file a POSIX name can, such as
-      // `C:notes/plan.md` or `Q1\Review.md`, so those aren't detected.
+      .map((match): DetectedPlanEntry => ({
+        id: randomUUID(),
+        sourceRepoId: match.sourceRepoId,
+        sourceFilePath: match.sourceFilePath,
+        status: 'detected',
+        bannerSeen: false,
+        detectedInChatId: chatId,
+        detectedAt: now,
+      }))
       .filter((entry) => DetectedPlanSchema.safeParse(entry).success);
     if (fresh.length === 0)
       return { detected: portable(existing), newlyDetected: [] };
@@ -465,7 +392,6 @@ export function createCorePlanDetectedModule(options: {
       async () => !(await writer.exists(scope.projectId, scope.worktreeId)),
       (guard) => writer.append(scope.projectId, scope.worktreeId, fresh, guard),
     );
-    // A concurrent scan may have stored the same file first.
     const stored = new Set(entries.map((entry) => entry.id));
     return {
       detected: portable(entries),
@@ -473,10 +399,6 @@ export function createCorePlanDetectedModule(options: {
     };
   }
 
-  // A repeat under the same caller and key answers the first outcome without
-  // writing again; a failed attempt may be retried under its key. Each
-  // answers the whole detected list, so only the recent outcomes a retry
-  // could replay are kept (256, as Electron main kept them).
   const forget = (): boolean => true;
   const scans = new KeyedOutcomes<{
     detected: DetectedPlan[];
@@ -493,7 +415,6 @@ export function createCorePlanDetectedModule(options: {
     max: 256,
   });
 
-  /** Whether the scope keeps a detected-plans file a clear could remove. */
   async function keepsFile(scope: WorktreeDataScope): Promise<boolean> {
     if (scope.projectId === SHARED_CONTAINER_VIEWER_PROJECT_ID) return false;
     try {
@@ -504,20 +425,12 @@ export function createCorePlanDetectedModule(options: {
     return !(await isCoworkProject(options.dataRoot, scope.projectId));
   }
 
-  /**
-   * Removes a deleted worktree's whole file, named by the storage key desktop
-   * captured from its row (the row may be gone). Only while desktop holds the
-   * worktree's data for deletion and no other listed worktree owns the key:
-   * checked before the read and again right before the removal.
-   */
   async function clear(
     assertHeld: (key: string) => void,
     scope: WorktreeDataScope,
     storageKey: string,
     call: CallEnd,
   ): Promise<{ removed: boolean }> {
-    // Cowork, chat sentinel and read-only scopes keep no file, and the fence
-    // can hold none of them.
     if (!(await keepsFile(scope))) return { removed: false };
     const key = worktreeDataFenceKey(scope.projectId, scope.worktreeId);
     const guard = (): void => {
@@ -528,7 +441,6 @@ export function createCorePlanDetectedModule(options: {
         throw admissionRefusal(cause);
       }
       assertOwnStorageKey(scope, storageKey);
-      // The list read is synchronous I/O: the deadline may pass during it.
       assertCallLive(call);
     };
     const file = detectedPlansFile(
@@ -606,7 +518,6 @@ export function createCorePlanDetectedModule(options: {
             validateId(params.scope.projectId, 'projectId');
             validateId(params.scope.worktreeId, 'worktreeId');
             validateId(params.chatId, 'chatId');
-            // Before the rules or the detected plans are read.
             await assertWriteScope(params.scope);
             return scan(
               writes,
@@ -629,7 +540,6 @@ export function createCorePlanDetectedModule(options: {
               writes,
               params.scope,
               callEnd(context),
-              // An update never creates the file: an empty list removes it.
               () => Promise.resolve(false),
               (guard) =>
                 writer.update(

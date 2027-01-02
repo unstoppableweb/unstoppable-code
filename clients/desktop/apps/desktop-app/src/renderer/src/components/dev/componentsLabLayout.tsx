@@ -9,6 +9,7 @@ import {
   FormField,
   Inline,
   InlineMention,
+  SettingsFieldButton,
   SettingsRowsGroup,
   SettingsRowsRow,
   SettingsRowsSection,
@@ -31,6 +32,8 @@ import {
   SpecimenGrid,
   SpecimenPanel,
 } from './componentsLabParts';
+
+const noop = (): void => undefined;
 
 export function FactsSpecimen(): JSX.Element {
   return (
@@ -177,14 +180,44 @@ export function FactsSpecimen(): JSX.Element {
           </SettingsRowsSection>
         </div>
       </SpecimenPanel>
+      <SpecimenPanel
+        title="Settings rows, compact"
+        hint="A settings dialog: 28px rows, 16px above and below each line"
+      >
+        <div className="max-w-120">
+          <SettingsRowsGroup surface="compact">
+            <SettingsRowsRow
+              label="Name"
+              control={
+                <div className="w-72 max-w-full">
+                  <TextInput
+                    aria-label="Bot name"
+                    density="settings"
+                    defaultValue="Release Bot"
+                  />
+                </div>
+              }
+            />
+            <SettingsRowsRow
+              label="Plugins"
+              control={
+                <div className="w-72 max-w-full">
+                  <SettingsFieldButton
+                    aria-label="Plugins, 2 selected"
+                    onClick={noop}
+                  >
+                    2 selected
+                  </SettingsFieldButton>
+                </div>
+              }
+            />
+          </SettingsRowsGroup>
+        </div>
+      </SpecimenPanel>
     </div>
   );
 }
 
-/**
- * Holds dialogs on the page: a transformed box is the containing block for
- * the dialog's fixed overlay, so the real `DialogModal` draws inside it.
- */
 function DialogFrame({
   height,
   children,
@@ -206,8 +239,6 @@ function DialogFrame({
   );
 }
 
-const noop = (): void => undefined;
-
 export function DialogSpecimen(): JSX.Element {
   const [tab, setTab] = useState<'general' | 'members'>('general');
   return (
@@ -223,7 +254,6 @@ export function DialogSpecimen(): JSX.Element {
               subtitle="Shown in the sidebar and on the web."
               onClose={noop}
               portalContainer={container}
-              // A specimen drawn inline on the lab page, not a modal over it.
               trapFocus={false}
               closeOnEscape={false}
               noEnterAnimation
@@ -252,7 +282,6 @@ export function DialogSpecimen(): JSX.Element {
               title="Invite a teammate"
               onClose={noop}
               portalContainer={container}
-              // A specimen drawn inline on the lab page, not a modal over it.
               trapFocus={false}
               closeOnEscape={false}
               noEnterAnimation
@@ -292,7 +321,6 @@ export function DialogSpecimen(): JSX.Element {
               title="Archive chat?"
               onClose={noop}
               portalContainer={container}
-              // A specimen drawn inline on the lab page, not a modal over it.
               trapFocus={false}
               closeOnEscape={false}
               noEnterAnimation
@@ -322,7 +350,6 @@ export function DialogSpecimen(): JSX.Element {
               title="Organization"
               onClose={noop}
               portalContainer={container}
-              // A specimen drawn inline on the lab page, not a modal over it.
               trapFocus={false}
               closeOnEscape={false}
               noEnterAnimation

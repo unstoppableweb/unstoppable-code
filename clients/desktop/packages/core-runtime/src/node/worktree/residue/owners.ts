@@ -109,7 +109,6 @@ function format(bytes: Buffer | undefined, state: string): WorkspaceFileRead {
     return { state: 'unreadable' };
   }
 }
-/** A late shared-worker result is ignored, never terminated or restarted. */
 export async function waitForCapture<T>(
   capture: () => Promise<T>,
   deadline: number,
@@ -265,8 +264,6 @@ export async function captureRows(
   if (list.authority === 'ok') {
     owner.values = list.worktrees.map((row) => ({
       ...row,
-      // A record names its symlink by absolute path; only one directly in
-      // this workspace's checkouts folder can own a scanned checkout entry.
       links: Array.isArray(row.compatibilitySymlinks)
         ? row.compatibilitySymlinks.flatMap((link: unknown) => {
             if (
@@ -314,7 +311,6 @@ export async function captureRows(
   };
 }
 
-/** An archived container's manifest, as the archive writer names it. */
 const ARCHIVE_MANIFEST = 'container.json';
 async function markers<T>(
   fs: ContainedResidueFs,

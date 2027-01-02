@@ -24,13 +24,6 @@ import {
 import type { ElectronDaemonSession } from './electron-daemon-connection';
 import type { ElectronDaemonClient } from './electron-daemon-host';
 
-/**
- * Electron main's route to the live-share host in core-daemon (CAN-10120):
- * the host grant list the owner's Share dialog keeps, viewer admission and a
- * viewer's scoped file reads, all `core.liveShareHost.*`. Every platform; no
- * in-process fallback: when the daemon can't be reached, live share is
- * unavailable and nothing is admitted.
- */
 export const DAEMON_LIVE_SHARE_HOST_PLATFORMS: Readonly<
   Record<PlatformOperatingSystem, boolean>
 > = {
@@ -49,7 +42,6 @@ export function selectDaemonLiveShareHost(): boolean {
   return DAEMON_LIVE_SHARE_HOST_PLATFORMS[platform];
 }
 
-/** The route is unavailable on this host. */
 export class LiveShareHostUnavailableError extends Error {
   constructor() {
     super('Live share is not available on this computer.');
@@ -84,7 +76,6 @@ async function liveShareSession(
   return getElectronDaemonConnections().get(caller, owner.signal);
 }
 
-/** One call on main's live-share daemon session; exported for the comment route. */
 export async function onLiveShareSession<T>(
   fn: (session: ElectronDaemonClient) => Promise<T>,
   clientInstanceId?: string,
@@ -98,8 +89,6 @@ export async function onLiveShareSession<T>(
       : error;
   }
 }
-
-// Census senders: every core.liveShareHost operation is dispatched below.
 
 export function getLiveShareHostShareInDaemon(
   projectId: string,
@@ -139,13 +128,21 @@ export function removeLiveShareHostShareInDaemon(
   );
 }
 
-/** Ends an archived or deleted entry's share (or a project's), CAN-10455. */
 export function endLiveShareHostSharesInDaemon(
   params: LiveShareHostShareEndParams,
 ): Promise<LiveShareHostShare[]> {
   return onLiveShareSession(
     async (s) =>
       (await s.instruction('core.liveShareHost.share.end', params)).ended,
+  );
+}
+
+export function endMissingLiveShareHostSharesInDaemon(): Promise<{
+  ended: LiveShareHostShare[];
+  recheckAfterMs?: number;
+}> {
+  return onLiveShareSession((s) =>
+    s.instruction('core.liveShareHost.shares.endMissing', {}),
   );
 }
 
@@ -200,7 +197,6 @@ export function removeLiveShareHostViewerInDaemon(
   );
 }
 
-/** The owner's window layout for a shared entry (CAN-10565). */
 export function publishLiveShareLayoutInDaemon(params: {
   projectId: string;
   entryId: string;
@@ -227,17 +223,21 @@ export type LiveShareViewerFileQuery =
       operation: 'core.liveShareHost.files.directory';
       fileRootId: string;
       relativePath: string;
-    }
-  | {
-      operation: 'core.liveShareHost.files.read';
-      fileRootId: string;
-      relativePath: string;
     };
 
-/**
- * One chunk of a PDF, Office file or video a viewer renders (CAN-10565),
- * under the relay's attestation only.
- */
+export function readUnredactedLiveShareFileInDaemon(
+  viewer: LiveShareViewerIdentity,
+  request: { readonly fileRootId: string; readonly relativePath: string },
+): Promise<unknown> {
+  return onLiveShareSession((s) =>
+    s.query('core.liveShareHost.files.read', {
+      viewer,
+      ...request,
+      unredacted: true,
+    }),
+  );
+}
+
 export function readLiveShareViewerRangeInDaemon(
   viewer: LiveShareViewerIdentity,
   request: Omit<LiveShareRangeReadParams, 'viewer'>,
@@ -247,7 +247,6 @@ export function readLiveShareViewerRangeInDaemon(
   );
 }
 
-/** One viewer file read, under the relay's attestation only. */
 export function queryLiveShareViewerFilesInDaemon(
   viewer: LiveShareViewerIdentity,
   query: LiveShareViewerFileQuery,
@@ -262,17 +261,11 @@ export function queryLiveShareViewerFilesInDaemon(
           fileRootId: query.fileRootId,
           relativePath: query.relativePath,
         });
-      case 'core.liveShareHost.files.read':
-        return s.query('core.liveShareHost.files.read', {
-          viewer,
-          fileRootId: query.fileRootId,
-          relativePath: query.relativePath,
-        });
     }
   });
 }
 
-type ViewerStreamHandle<Item> = {
+export type ViewerStreamHandle<Item> = {
   onFrame(
     listener: (
       frame:
@@ -283,12 +276,10 @@ type ViewerStreamHandle<Item> = {
   close(): void;
 };
 
-/** A viewer's change notices for one root; returns the close function. */
 export function openLiveShareViewerFileWatchInDaemon(params: {
   viewer: LiveShareViewerIdentity;
   fileRootId: string;
   onItem: (item: LiveShareHostFileWatchItem) => void;
-  /** The watch ended; `code` is the daemon's failure code, if any. */
   onEnd: (failure: { code?: string } | null) => void;
 }): Promise<() => void> {
   return onLiveShareSession(async (s) => {
@@ -301,7 +292,6 @@ export function openLiveShareViewerFileWatchInDaemon(params: {
   }, 'electron-main:live-share-watch');
 }
 
-/** The shared entry's layout to follow (CAN-10565); returns the close function. */
 export function openLiveShareViewerLayoutWatchInDaemon(params: {
   viewer: LiveShareViewerIdentity;
   onItem: (item: LiveShareLayoutWatchItem) => void;
@@ -316,7 +306,7 @@ export function openLiveShareViewerLayoutWatchInDaemon(params: {
   }, 'electron-main:live-share-watch');
 }
 
-function relayViewerStream<Item>(
+export function relayViewerStream<Item>(
   s: ElectronDaemonClient,
   handle: ViewerStreamHandle<Item>,
   params: {
@@ -333,7 +323,6 @@ function relayViewerStream<Item>(
   const unsubscribe = handle.onFrame((frame) => {
     if (frame.kind === 'item') params.onItem(frame.item);
     else
-      // An error end keeps its code when it has one; a clean end is null.
       ended(
         frame.error
           ? {
@@ -344,7 +333,6 @@ function relayViewerStream<Item>(
           : null,
       );
   });
-  // The daemon session dropped: a failure, so the viewer reconnects.
   const aborted = (): void => ended({});
   s.signal.addEventListener('abort', aborted, { once: true });
   return (): void => {

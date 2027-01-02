@@ -23,37 +23,25 @@ import { isCanopyLostReply } from '../lost-reply';
 import type { CanopyByteChannel, CanopyFramedConnection } from '../types';
 import { serveReferenceCore, startReferenceJournal } from './reference-core';
 
-/** One live journal-backed core; each journal case starts and closes its own. */
 export interface CanopyJournalConformanceInstance {
-  /** Epoch of every cursor this instance issues. */
   readonly daemonEpoch: string;
-  /** Plays the core end of one pair against this instance's journal. */
   serve(server: CanopyFramedConnection): void;
-  /** Appends `count` events and resolves their cursors in order. */
   append(count: number): Promise<readonly CanopyStreamCursor[]>;
-  /** Resolves a same-epoch cursor the journal has evicted and cannot replay. */
   expire(): Promise<CanopyStreamCursor>;
   close(): Promise<void>;
 }
 
 export interface CanopyJournalConformanceTarget {
   readonly name: string;
-  /** Stream under test; envelopes are composed from its catalog definition. */
   readonly method: keyof typeof CORE_TRANSPORT_STREAM_DEFINITIONS;
-  /** Open params merged with each case's `cursor`. */
   readonly params?: Readonly<Record<string, unknown>>;
   start(): Promise<CanopyJournalConformanceInstance>;
 }
 
-/** One live control plane whose lease clock the kit drives. */
 export interface CanopyLeaseConformanceInstance {
-  /** An authenticated client end served by the control plane under test. */
   connect(): Promise<CanopyFramedConnection>;
-  /** The lease clock, in epoch milliseconds. */
   now(): number;
-  /** Moves the lease clock forward and runs the timers that fall due. */
   advance(ms: number): Promise<void>;
-  /** Resolves once the server has seen the lease's connection close. */
   whenDetached(leaseId: string): Promise<void>;
   readonly reconnectGraceMs: number;
   close(): Promise<void>;
@@ -61,12 +49,7 @@ export interface CanopyLeaseConformanceInstance {
 
 export interface CanopyLeaseConformanceTarget {
   readonly name: string;
-  /** The `interfaceKind` its leases are acquired with; `test` unless the binding admits only its own. */
   readonly interfaceKind?: string;
-  /**
-   * False when leases never outlive their connection, as over HTTP (ADR 13a):
-   * the reconnect-grace case is then registered through `todo`.
-   */
   readonly reconnectGrace?: boolean;
   start(): Promise<CanopyLeaseConformanceInstance>;
 }
@@ -76,7 +59,6 @@ export interface CanopyLeaseConformanceOptions {
   readonly target: CanopyLeaseConformanceTarget;
   readonly describe: CanopyTransportConformanceOptions['describe'];
   readonly it: CanopyTransportConformanceOptions['it'];
-  /** Required when a case does not apply to the target. */
   readonly todo?: CanopyTransportConformanceOptions['todo'];
 }
 
@@ -84,44 +66,24 @@ export interface CanopyConformancePairOptions {
   readonly clientSecret?: string;
   readonly clientDataRootHash?: string;
   readonly maxFrameBytes?: number;
-  /** Largest message either end splits into parts; one frame unless raised. */
   readonly maxMessageBytes?: number;
   readonly maxBufferedMessages?: number;
 }
 
 export interface CanopyTransportConformanceOptions {
-  /** Binding name shown in the suite title, e.g. `in-memory` or `unix-socket`. */
   readonly name: string;
   readonly createPair: (
     options?: CanopyConformancePairOptions,
   ) => Promise<CanopyFramedPair>;
   readonly describe: (name: string, body: () => void) => void;
   readonly it: (name: string, body: () => Promise<void>) => void;
-  /** Registers a case the binding cannot run yet (jest: `it.todo`). */
   readonly todo: (name: string) => void;
-  /**
-   * False for a message binding with no byte wire (HTTP POST plus SSE): its
-   * partial-frame, frame-cap, malformed-frame, handshake-auth, byte-channel
-   * and wire-backpressure cases are registered through `todo`. Its streams
-   * are flow-controlled by acknowledgement instead.
-   */
   readonly byteWire?: boolean;
-  /**
-   * False when the client cannot observe the server ending its connection
-   * until its next request (HTTP POST plus SSE, ADR 13a): cases that need
-   * that close are registered through `todo`.
-   */
   readonly serverClose?: boolean;
-  /**
-   * True when the binding can lose one request's reply while its connection
-   * stands, and its pairs offer `loseNextReply` (HTTP: a POST that gets no
-   * response). Otherwise the lost-reply case is registered through `todo`.
-   */
   readonly lostReplies?: boolean;
 }
 
 export interface CanopyJournalConformanceOptions {
-  /** Binding name shown in the suite title. */
   readonly name: string;
   readonly createPair: CanopyTransportConformanceOptions['createPair'];
   readonly target: CanopyJournalConformanceTarget;
@@ -129,10 +91,6 @@ export interface CanopyJournalConformanceOptions {
   readonly it: CanopyTransportConformanceOptions['it'];
 }
 
-/**
- * Cases whose shape is fixed now but which need a lane's lease registry,
- * endpoint, launcher, or kernel. Each owner adds its case to this kit.
- */
 export const CANOPY_TRANSPORT_CONFORMANCE_PENDING = [
   { name: 'client renews its lease before the TTL', owner: 'CAN-3728 K3' },
   {
@@ -240,12 +198,10 @@ type RegisterCase = (
   name: string,
   body: (
     pair: CreateTrackedPair,
-    /** Runs after the case's pairs close, even when the case fails. */
     afterPairs: (cleanup: () => Promise<void>) => void,
   ) => Promise<void>,
 ) => void;
 
-// Each case owns its pairs, so a runner may schedule cases concurrently.
 function trackedCases(
   it: CanopyTransportConformanceOptions['it'],
   createPair: CanopyTransportConformanceOptions['createPair'],
@@ -330,7 +286,6 @@ function registerJournalCases(
     return params.cursor;
   };
 
-  // Replay length is the core's choice; it must ascend to the head exactly.
   const receiveThrough = async (
     client: CanopyFramedConnection,
     subscriptionId: string,
@@ -361,8 +316,6 @@ function registerJournalCases(
     return cursors;
   };
 
-  // Either a typed open error or an open reply whose next frame is the
-  // terminal `snapshot_required` end for that subscription.
   const expectSnapshotRequired = async (
     client: CanopyFramedConnection,
     cursor: CanopyStreamCursor,
@@ -468,11 +421,6 @@ function registerJournalCases(
   );
 }
 
-/**
- * Registers the journal cases (cursor resume, late replay, snapshot_required)
- * against any core that serves a catalog stream, so production cores reuse
- * the cases the reference core passes.
- */
 export function runCanopyJournalConformance(
   options: CanopyJournalConformanceOptions,
 ): void {
@@ -487,10 +435,6 @@ export function runCanopyJournalConformance(
   );
 }
 
-/**
- * Registers the lease cases (CAN-3727 C6) against a control plane: TTL
- * eviction with idempotent re-acquire, and reconnect-grace retention.
- */
 export function runCanopyLeaseConformance(
   options: CanopyLeaseConformanceOptions,
 ): void {
@@ -580,7 +524,6 @@ export function runCanopyLeaseConformance(
             evicted.code === 'core.client.lease.invalidState',
           evicted.message,
         );
-        // Eviction is recoverable: a fresh acquire binds a new lease.
         const reacquired = await acquire(client, lease.leaseId);
         assert.notEqual(reacquired.leaseId, lease.leaseId);
       });
@@ -600,7 +543,6 @@ export function runCanopyLeaseConformance(
           const second = await initialized(instance);
           const retained = await acquire(second, lease.leaseId);
           assert.equal(retained.leaseId, lease.leaseId);
-          // Rebound: the old connection's grace no longer applies.
           await instance.advance(instance.reconnectGraceMs + 1);
           assert.equal((await renew(second, retained)).error, undefined);
 
@@ -615,11 +557,6 @@ export function runCanopyLeaseConformance(
   );
 }
 
-/**
- * Registers the doc 05 transport conformance cases for one binding.
- * Assertions use `node:assert/strict`, so any runner that reports thrown
- * errors (jest, `node:test`, Playwright) can host the kit.
- */
 export function runCanopyTransportConformance(
   options: CanopyTransportConformanceOptions,
 ): void {
@@ -653,12 +590,9 @@ export function runCanopyTransportConformance(
         await server.send({ jsonrpc: '2.0', id: ran.id, result: { echo: 1 } });
         const lost = await client.receive();
         assert.ok('id' in lost && lost.id === 1 && 'error' in lost);
-        // The client may not read it as the server's answer: the request
-        // ran, and only its own idempotency says whether to send it again.
         assert.equal(isCanopyLostReply(lost), true);
         assert.equal(decodeCanopyError(lost.error).kind, 'unavailable');
         assert.equal(client.signal.aborted, false);
-        // The connection stands, and a reply that arrives is the server's.
         await client.send(request(2));
         const next = await server.receive();
         assert.ok('id' in next && 'method' in next);
@@ -713,7 +647,6 @@ export function runCanopyTransportConformance(
       'carries payloads up to the frame cap and fails closed beyond it',
       async (pair) => {
         const maxFrameBytes = 64 * 1024;
-        // Pinned: a binding that splits messages refuses at its message cap.
         const { client, server, clientWire } = await pair({
           maxFrameBytes,
           maxMessageBytes: maxFrameBytes,
@@ -753,7 +686,6 @@ export function runCanopyTransportConformance(
       'applies backpressure to an unread stream and resumes in order',
       async (pair) => {
         const { client, server } = await pair({ maxBufferedMessages: 4 });
-        // 64 MiB ceiling: past any OS socket buffer, so only backpressure stops it.
         const ceiling = 1024;
         const item = 'z'.repeat(64 * 1024);
         let sent = 0;
@@ -768,7 +700,6 @@ export function runCanopyTransportConformance(
             sent += 1;
           }
         })();
-        // Paused means a send stays pending across event-loop turns, not a time window.
         for (let idleTurns = 0, last = -1; idleTurns < 20; last = sent) {
           await tick();
           assert.ok(sent < ceiling, `sender was not paused (sent ${sent})`);

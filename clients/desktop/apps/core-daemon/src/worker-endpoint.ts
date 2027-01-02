@@ -16,24 +16,11 @@ import {
   type CanopyFramedConnection,
 } from '@canopy/core-transport';
 
-/**
- * The private socket or pipe a split daemon's worker binds for its one core
- * connection (CAN-5073). The address sits in the data root's owner-only
- * runtime directory, or is an owner-only pipe; the handshake secret travels
- * only in the core's stdin handoff.
- */
 export interface DaemonWorkerEndpoint {
   readonly path: string;
-  /** Stops accepting and releases the address; resolves once it is closed. */
   close(): Promise<void>;
 }
 
-/**
- * Both ends of the binding run one build: the core launches its worker from
- * its own executable. So each end joins message parts and sends them up to
- * what the other joins, as the bundled pair does (CAN-5684), unless a caller
- * pins a smaller cap.
- */
 function workerBindingConnection(
   connection: CanopyControlPlaneConnectionOptions = {},
 ): CanopyControlPlaneConnectionOptions {
@@ -46,7 +33,6 @@ function workerBindingConnection(
   };
 }
 
-/** A fresh endpoint name per worker start; short enough for socket paths. */
 export function daemonWorkerEndpointAddress(
   endpoints: PlatformEndpointServices,
   dataRoot: string,
@@ -55,11 +41,6 @@ export function daemonWorkerEndpointAddress(
   return endpoints.address({ dataRoot, endpointName }).path;
 }
 
-/**
- * Binds the worker's endpoint and hands every authenticated connection to
- * `onConnection`, as the binding's server end; a failed handshake has
- * already closed its stream.
- */
 export async function listenDaemonWorkerEndpoint(options: {
   readonly endpoints: PlatformEndpointServices;
   readonly dataRoot: string;
@@ -85,7 +66,6 @@ export async function listenDaemonWorkerEndpoint(options: {
   return { path: listener.address.path, close: () => listener.close() };
 }
 
-/** Authenticates an open stream to a worker's endpoint as the binding's client end. */
 export function authenticateDaemonWorkerStream(
   stream: Duplex,
   auth: CanopyFramedAuthOptions,
@@ -98,7 +78,6 @@ export function authenticateDaemonWorkerStream(
   });
 }
 
-/** Connects to a worker's endpoint as the binding's client end. */
 export async function connectDaemonWorkerEndpoint(options: {
   readonly path: string;
   readonly auth: CanopyFramedAuthOptions;
@@ -106,7 +85,6 @@ export async function connectDaemonWorkerEndpoint(options: {
   readonly connection?: CanopyControlPlaneConnectionOptions;
 }): Promise<CanopyFramedConnection> {
   const socket = createConnection({ path: options.path });
-  // A late error after setup would otherwise be unhandled; the codec sees the close.
   socket.on('error', () => undefined);
   const abandon = (): void => {
     socket.destroy();

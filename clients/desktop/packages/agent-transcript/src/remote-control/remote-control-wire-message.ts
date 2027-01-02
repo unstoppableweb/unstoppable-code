@@ -1,13 +1,3 @@
-/**
- * The full Portal projection of one persisted message: the neutral
- * {@link persistedMessageToRemoteControlMessage} core plus managed delegation cards
- * bounded for the wire, account-proxy switch and skipped-Mod rows, and
- * canonical agent-artifact receipts.
- *
- * Browser-safe. The tool-family bucket is injected ({@link ToolFamilyResolver}):
- * the desktop passes its full `getRemoteControlChatToolFamily` so its output is
- * byte-for-byte unchanged; a host without one leaves `toolFamily` unset.
- */
 import { extractCanonicalAgentArtifacts } from '@canopy/protocol/agent-artifacts';
 import type {
   RemoteControlChatMessage,
@@ -68,6 +58,7 @@ function projectedChildPartCount(message: PersistedChatMessage): number {
       block.type === 'hook_info' ||
       block.type === 'automation_info' ||
       block.type === 'claude_terminal_sync_warning' ||
+      block.type === 'session_restart_info' ||
       block.type === 'revert_info' ||
       block.type === 'rebase_resolution_info' ||
       block.type === 'builtin_gh_chat_info' ||
@@ -170,16 +161,11 @@ function projectDelegationPartsOnWire(
         : part;
     const projected = projectRemoteControlDelegationPart(prepared);
     changed = true;
-    // This is already a managed card: never restore stale/unbounded children.
     return projected === null ? [] : [projected];
   });
   return changed ? { ...message, parts } : message;
 }
 
-/**
- * Project a persisted message into a neutral portal message, stamping the
- * canonical tool family on each `tool_use` part through `toolFamilyFor`.
- */
 export function persistedMessageToRemoteControlWireMessage(
   input: {
     scope: 'worktree' | 'standalone' | 'app_advisor';
@@ -188,7 +174,6 @@ export function persistedMessageToRemoteControlWireMessage(
     chatId: string;
     message: PersistedChatMessage;
     relatedMessages?: readonly PersistedChatMessage[];
-    /** False for live/synthetic rows that cannot support canonical reads. */
     outputLocators?: boolean;
   },
   toolFamilyFor: ToolFamilyResolver | undefined,
@@ -207,8 +192,6 @@ export function persistedMessageToRemoteControlWireMessage(
       relatedMessages: boundedChildren.relatedMessages,
       toolFamilyFor,
     },
-    // The owner's Portal and transcript show the switch lines; only the
-    // publish path, which calls the core projection, leaves them out.
     {
       ...limits,
       ...(input.outputLocators === undefined

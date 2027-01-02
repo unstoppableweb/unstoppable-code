@@ -37,7 +37,6 @@ function ownedBlockIds(message: ChatMessage): readonly string[] {
   });
 }
 
-/** Selects a run's messages and all nested transcript rows it owns. */
 function messagesForRun(
   messages: readonly ChatMessage[],
   agentBlockId: string,
@@ -63,7 +62,6 @@ function messagesForRun(
   return selected;
 }
 
-/** Promotes the selected run's own rows for merging while retaining nested links. */
 function promoteRunMessages(
   messages: readonly ChatMessage[],
   agentBlockId: string,
@@ -100,8 +98,6 @@ function transcriptMessageItems(
       left.timestamp - right.timestamp,
   );
   const firstSequence = ordered[0]?.delegationSequence;
-  // Delegation transcript sequence numbers begin at one. Only a larger first
-  // sequence proves that the loaded window omitted the beginning.
   const missingBeginning = firstSequence !== undefined && firstSequence > 1;
   const rawById = new Map(ordered.map((message) => [message.id, message]));
   const displayMessages = mergeToolResults(
@@ -238,7 +234,6 @@ function addCodexDisplayBlocks(
   }
 }
 
-/** Builds a managed or provider-native subagent transcript from root-chat data. */
 export function buildSubagentChatTranscript(input: {
   readonly tree: SubagentTree;
   readonly node: SubagentNode;
@@ -357,11 +352,6 @@ function findClaudeAgentBlock(
   return undefined;
 }
 
-/**
- * A Claude Task's transcript: its streamed rows when the display transform
- * attached them, else the rows it owns through `parentToolUseId`, else its
- * final answer.
- */
 function claudeNativeTranscript(
   rootMessages: readonly ChatMessage[],
   node: SubagentNode,
@@ -434,18 +424,11 @@ function codexSpawnPrompt(
   return fallback;
 }
 
-/**
- * A Codex receiver's transcript from its own thread's rows and the rows
- * nested under them. Receivers that share one call's agent block are told
- * apart by `codexThreadId`, which the display merge does not keep.
- */
 function codexThreadTranscript(
   rootMessages: readonly ChatMessage[],
   node: SubagentNode,
   parentTitle: string,
 ): SubagentChatTranscript | null {
-  // Rows are selected by identity: Codex item ids are unique only per thread,
-  // so sibling receivers persist rows with the same message id.
   const ownMessages = rootMessages.filter(
     (message) => message.codexThreadId === node.id,
   );

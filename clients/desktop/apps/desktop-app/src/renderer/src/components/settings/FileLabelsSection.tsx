@@ -65,20 +65,12 @@ function generateId(prefix: string): string {
   return `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
 }
 
-// ---------------------------------------------------------------------------
-// Matcher row
-// ---------------------------------------------------------------------------
-
 interface MatcherRowProps {
   matcher: FileLabelMatcher;
   onChange: (updated: FileLabelMatcher) => void;
   onDelete: () => void;
 }
 
-/**
- * One pattern of a label, in the label's dialog: drag to reorder, its
- * switch, the glob, whether a match stops further labels, and remove.
- */
 function MatcherRow({
   matcher,
   onChange,
@@ -147,7 +139,6 @@ function MatcherRow({
           </div>
         )}
         <Tooltip label="When this matcher matches, stop assigning further labels to the file.">
-          {/* The caption is the switch's label, so clicking it flips it. */}
           <span className="shrink-0">
             <SettingsRow
               htmlFor={stopId}
@@ -189,10 +180,6 @@ function MatcherRow({
     </div>
   );
 }
-
-// ---------------------------------------------------------------------------
-// Add-matcher input
-// ---------------------------------------------------------------------------
 
 interface AddMatcherInputProps {
   bucketId: string;
@@ -263,10 +250,6 @@ function AddMatcherInput({
   );
 }
 
-// ---------------------------------------------------------------------------
-// Label row
-// ---------------------------------------------------------------------------
-
 interface LabelRowProps {
   bucket: FileLabelBucket;
   onChange: (updated: FileLabelBucket) => void;
@@ -274,12 +257,6 @@ interface LabelRowProps {
   onDelete: () => void;
 }
 
-/**
- * One label in the list: its name, its switch, and a More menu with Edit
- * (opens the label in a dialog) and, for a label you added, Remove. Every row
- * ends the same way, so the switches line up down the list (Daniil,
- * 2026-11-26).
- */
 function LabelRow({
   bucket,
   onChange,
@@ -336,11 +313,6 @@ function LabelRow({
   );
 }
 
-// ---------------------------------------------------------------------------
-// The label dialog
-// ---------------------------------------------------------------------------
-
-/** The label a dialog edits: a new one, or one already in the list. */
 interface EditedLabel {
   readonly bucket: FileLabelBucket;
   readonly isNew: boolean;
@@ -352,13 +324,6 @@ interface LabelDialogProps {
   onClose: () => void;
 }
 
-/**
- * A label's name, whether a match stops further labels, and its patterns,
- * in a dialog. It edits a draft: nothing reaches the list until Add label or
- * Save, and Cancel leaves the list as it was. Built-in labels keep their
- * name; their patterns can be switched, reordered and added to. A label
- * needs a name, and every pattern of your own a valid glob.
- */
 function LabelDialog({
   edited,
   onSave,
@@ -451,8 +416,6 @@ function LabelDialog({
         </>
       }
     >
-      {/* A small form, like the other add dialogs: each label over its
-          field, in one column (Daniil, 2026-11-26). */}
       <div className="flex flex-col gap-4">
         {!bucket.builtin && (
           <FormField label="Name" id={nameId}>
@@ -529,16 +492,6 @@ function LabelDialog({
   );
 }
 
-// ---------------------------------------------------------------------------
-// Main section
-// ---------------------------------------------------------------------------
-
-/**
- * The Files tab's Labels section: one row per label with its switch, and
- * Add label. A label is added and edited in a dialog. Labels keep their
- * stored order ("they match in order"); a new label goes last. Changes save
- * through `onSave`.
- */
 export function FileLabelsSection({
   labels,
   saveStatus,
@@ -549,9 +502,6 @@ export function FileLabelsSection({
   const [edited, setEdited] = useState<EditedLabel | null>(null);
   const lastSavedLabelsRef = useRef<FileLabelBucket[]>(labels);
 
-  // Settings keeps this page while another is shown, and reads the labels
-  // again when it comes back: a list the page read replaces the copy here. A
-  // change made here comes back as the list it saved, which changes nothing.
   useEffect(() => {
     if (labels === lastSavedLabelsRef.current) return;
     lastSavedLabelsRef.current = labels;
@@ -614,8 +564,6 @@ export function FileLabelsSection({
     [localLabels, update],
   );
 
-  // A new label is a draft in the dialog: it joins the list, at the end,
-  // only once it is saved there.
   const handleAdd = useCallback((): void => {
     setEdited({
       isNew: true,
@@ -672,7 +620,6 @@ export function FileLabelsSection({
       </SettingsGroup>
       {edited === null ? null : (
         <LabelDialog
-          // A dialog holds one label's draft.
           key={edited.bucket.id}
           edited={edited}
           onSave={handleSave}

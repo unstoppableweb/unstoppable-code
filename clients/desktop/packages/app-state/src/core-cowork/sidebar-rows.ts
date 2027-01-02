@@ -7,7 +7,6 @@ import type {
 type ShellWorkspace = RemoteControlSessionShellState['workspaces'][number];
 type ShellWorktree = RemoteControlSessionShellState['worktrees'][number];
 
-/** The branch a repoless cloud task row carries, as the web projects it. */
 export const CORE_COWORK_TASK_BRANCH = 'cloud';
 
 export interface CoreCoworkSidebarRows {
@@ -16,23 +15,11 @@ export interface CoreCoworkSidebarRows {
 }
 
 export interface CoreCoworkSidebarRowsOptions {
-  /**
-   * The host's row id for a cloud id. Cloud ids carry their authority
-   * (CAN-4185 D6), so a host never mistakes a cloud row for a local one.
-   */
   readonly scopeId: (id: string) => string;
-  /** Collapsed projects, by scoped project id. */
   readonly collapsed?: Readonly<Record<string, true>>;
-  /** The first `order` the cloud projects take, after the host's own rows. */
   readonly orderFrom?: number;
 }
 
-/**
- * Cloud projects and their tasks as sidebar snapshot rows, the shape the web
- * projects cloud workspaces in: tree layout, cloud backend, each live task a
- * worktree row (REG-2819). Archived tasks are left out. A repository project
- * is listed with no rows; its tasks are not task-listed (CAN-6100).
- */
 export function coreCoworkSidebarRows(
   projects: readonly CoreCoworkProject[],
   tasksByProject: Readonly<Record<string, readonly CoreCoworkTask[]>>,

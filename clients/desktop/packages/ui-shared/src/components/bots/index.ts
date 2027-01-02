@@ -28,6 +28,8 @@ export {
   type BotApprovalLineButton,
   type BotApprovalLineContent,
   type BotApprovalLineProps,
+  type BotApprovalLineUploadContent,
+  type BotApprovalLineUploadForm,
 } from './BotApprovalLine';
 export {
   BOT_PROPOSAL_CARD_LABELS,
@@ -39,6 +41,7 @@ export {
   type BotProposalCardSource,
 } from './bot-proposal-card-model';
 export { readBotProposalToolCall } from './bot-proposal-tool-call';
+export { readBotDecisionOpenToolCall } from './bot-decision-tool-call';
 export {
   deriveRoutineChangeLineModel,
   readRoutineChangeToolCall,
@@ -58,10 +61,12 @@ export {
 } from './work-start-tool-call';
 export {
   BotIdentityDirectoryProvider,
+  BotImagesWithheldProvider,
   botTintColor,
   createBotIdentityDirectory,
   useBotColors,
   useBotIdentity,
+  useBotImagesWithheld,
   useBotIdentityDirectory,
   type BotIdentity,
   type BotIdentityDirectory,
@@ -82,3 +87,17 @@ export {
   type BotCreatorMarkCopy,
   type BotCreatorMarkProps,
 } from './BotCreatorMark';
+export {
+  BotSuggestionLine,
+  BotWorkLine,
+  type BotWorkLineProps,
+} from './BotWorkLine';
+export { BotCheckInCard, type BotCheckInCardProps } from './BotCheckInCard';
+export {
+  botWorkCallOffersCheckIns,
+  readBotWorkToolCall,
+  type BotWorkListCall,
+  type BotWorkSuggestCall,
+  type BotWorkToolCall,
+  type BotWorkTrackCall,
+} from './bot-work-tool-call';

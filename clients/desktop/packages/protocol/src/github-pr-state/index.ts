@@ -1,8 +1,3 @@
-// Structural mirrors of the desktop-shared GitHub snapshot types that the
-// core-runtime PR state module reads and writes (CAN-4176 PR 5). The originals
-// stay in desktop-shared. The Electron host adapter checks both ways that each
-// mirror and its original are mutually assignable, so any drift fails type
-// checking. A follow-up collapses the mirror into one definition.
 import type { RemoteControlPrMergeQueuePhase as PrMergeQueuePhase } from '../remote-control/shell';
 
 export type CheckStatus =
@@ -14,9 +9,7 @@ export type CheckStatus =
 
 export interface PrMergeQueueMembership {
   inQueue: boolean;
-  /** GitHub `MergeQueueEntry.id`; a new entry is created on every enqueue. */
   entryId: string | null;
-  /** Absent when the PR is not queued. */
   phase?: PrMergeQueuePhase;
   enqueuedAt: string | null;
   position: number | null;
@@ -26,7 +19,6 @@ export interface PrMergeQueueTimelineEvent {
   type: 'added' | 'removed';
   id: string;
   createdAt: string;
-  /** GitHub's removal reason (for example `merged`, `failed_checks`). */
   reason?: string | null;
 }
 
@@ -40,24 +32,17 @@ export type PrMergeQueueHistory =
   | { status: 'unavailable' };
 
 export interface PrMergeQueueCursor {
-  /** Filtered timeline count already interpreted. */
   count: number;
-  /** Id of the newest interpreted timeline event, used to verify continuity. */
   lastEventId: string | null;
 }
 
 export interface PrMergeQueuePendingExit {
   heldFor: 'merged_reason' | 'confirm';
-  /** Entry that was left. */
   entryId: string | null;
-  /** Sample that first saw the exit. */
   observedAt: string;
-  /** Open samples seen since; a held `merged` removal is released after 2. */
   samples: number;
-  /** Removal details to report if the hold is released. */
   removedAt: string | null;
   reason: string | null;
-  /** Timeline removals folded into a held `merged` removal; absent means 1. */
   removals?: number;
 }
 
@@ -67,12 +52,10 @@ export interface PrMergeQueueEnteredRecord {
   phase: PrMergeQueuePhase;
   position: number | null;
   reentry: boolean;
-  /** Snapshot `capturedAt` of the sample that reported it. */
   observedAt: string;
 }
 
 export interface PrMergeQueueRemovedRecord {
-  /** Entry that was left. */
   entryId: string | null;
   removedAt: string | null;
   reason: string | null;
@@ -85,7 +68,6 @@ export interface PrMergeQueueRemovedRecord {
 export interface PrMergeQueueSnapshot {
   required: boolean;
   membership: PrMergeQueueMembership;
-  /** The fetched timeline; never persisted. */
   history?: PrMergeQueueHistory;
   cursor?: PrMergeQueueCursor;
   pendingExit?: PrMergeQueuePendingExit;
@@ -180,7 +162,6 @@ export interface PersistedPrSnapshotFileV1 {
   version: 1;
   provider: 'github';
   capturedAt: string;
-  /** Opaque account and credential that fetched this snapshot; absent on legacy files. */
   credentialScope?: string;
   includesComments: boolean;
   includesReviews: boolean;
@@ -227,7 +208,6 @@ export interface PersistedPrSnapshotFileV1 {
     items: GitHubCheckSnapshot[];
   };
   mergeConflicts?: GitHubMergeConflictSnapshot;
-  /** Read for open and draft PRs, so a draft conversion can report a dequeue; older snapshots omit it. */
   mergeQueue?: PrMergeQueueSnapshot;
 }
 
@@ -248,11 +228,8 @@ export type PrMergeQueueHookTriggerName =
   | 'pr:queue:entered';
 
 export interface PrMergeQueueHookSampleInput {
-  /** Stored state; absent for a first sample, a new PR, or older snapshots. */
   previous?: PrMergeQueueSnapshot;
-  /** This sample's read; absent when queue state is unknown. */
   next?: PrMergeQueueSnapshot;
-  /** Draft PRs are `open`. */
   prState: 'open' | 'merged' | 'closed';
   observedAt: string;
   previousObservedAt: string;
@@ -260,9 +237,7 @@ export interface PrMergeQueueHookSampleInput {
 
 export interface PrMergeQueueHookSample {
   triggers: PrMergeQueueHookTriggerName[];
-  /** State to store; never carries `history`. */
   mergeQueue: PrMergeQueueSnapshot | undefined;
 }
 
-/** Mirror of desktop-shared's `SINGLE_REPO_USAGE_REPO_ID`; the adapter checks both literals match. */
 export const SINGLE_REPO_USAGE_REPO_ID = '__single_repo__';

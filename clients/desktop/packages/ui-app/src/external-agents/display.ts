@@ -26,18 +26,12 @@ export const EXTERNAL_AGENT_SERVER_COPY: Record<
   },
 };
 
-/**
- * The brand's cloud product name, which labels the Cloud agents switch.
- * `brandDisplayName` comes from the host's brand helpers, never a literal.
- */
 export function cloudProductName(brandDisplayName: string): string {
   return `${brandDisplayName} Cloud`;
 }
 
-/** Labels the Cloud agents switch outside a branded host. */
 export const CLOUD_AGENTS_FALLBACK_LABEL = 'Cloud agents';
 
-/** The text compatibility switch, on consent and on an agent's page. */
 export const TEXT_CONTENT_COMPATIBILITY_COPY = {
   title: 'Compatibility',
   label: 'Text content compatibility',
@@ -69,7 +63,6 @@ function deviceCount(desktops: ExternalAgentAccessSummary['desktops']): string {
   return desktops === 1 ? '1 device' : `${desktops} devices`;
 }
 
-/** "linux-managed and 2 devices": the hosts a Tasks connection reaches, without host codes. */
 function hostsPhrase(summary: ExternalAgentAccessSummary): string {
   const hosts: string[] = [];
   if (summary.managed === true) hosts.push(MANAGED_HOST_ID);
@@ -100,11 +93,6 @@ function organizationLine(
   return `${organizations} organizations.`;
 }
 
-/**
- * One list row's access, e.g. "Reads account. Writes tasks on linux-managed
- * and 2 devices." A Tasks row names the managed host and counts devices; it
- * never lists host codes.
- */
 function accessSummaryLine(summary: ExternalAgentAccessSummary): string {
   const lines: string[] = [];
   const hosts = hostsPhrase(summary);
@@ -132,12 +120,6 @@ function accessSummaryLine(summary: ExternalAgentAccessSummary): string {
   return lines.length === 0 ? 'No access.' : lines.join(' ');
 }
 
-/**
- * A list row's access line. A messaging channel's connection (Slack,
- * CAN-7606; Telegram, CAN-9005) holds a placeholder policy that grants
- * nothing over MCP: its messages reach the Orchestrator on the computer
- * chosen when connecting, so the row says that instead.
- */
 export function connectionAccessLine(
   connection: Pick<
     ExternalAgentConnectionSummary,
@@ -148,13 +130,10 @@ export function connectionAccessLine(
     return accessSummaryLine(connection.access);
   }
   const devices = deviceCount(connection.access.desktops);
-  // A Linear account link (CAN-10227) never chats: it lets the person's own
-  // Linear changes start their Bots.
   const reach =
     connection.firstPartyClient === 'linear'
       ? 'Starts your Bots from Linear'
       : `Chats with ${ORCHESTRATOR_LABEL}`;
-  // Connecting always stores exactly one computer; this is a fail-safe.
   if (devices === '') return `${reach}.`;
   return `${reach} on ${devices}.`;
 }
@@ -184,12 +163,6 @@ export function cursorMcpSnippet(
 
   return JSON.stringify({ mcpServers }, null, 2);
 }
-
-/*
- * Per-agent setup commands. Each names the server by its key, as the Cursor
- * snippet does. None pass a client ID: these agents sign in with their own
- * Client ID Metadata Document, which the authorization server accepts.
- */
 
 export function claudeCodeAddCommand(
   server: ExternalAgentServerAddress,
@@ -248,7 +221,6 @@ export function activityTargetsLine(
     .join(', ');
 }
 
-/** The write classes a person can set to Act or Ask first on an agent's page. */
 export const EXTERNAL_AGENT_CONFIRMATION_CLASS_LABELS: Record<
   ExternalAgentConfirmationClass,
   string
@@ -271,10 +243,6 @@ const RELATIVE_UNITS: readonly {
   { unit: 'minute', ms: 60_000 },
 ];
 
-/**
- * A time relative to `now`, past or future: "2 minutes ago", "in 8 minutes".
- * Under a minute reads "just now" in the past and "in under a minute" ahead.
- */
 export function relativeTimeLabel(value: string, now: number): string {
   const then = new Date(value).getTime();
   if (!Number.isFinite(then)) return 'just now';
@@ -290,7 +258,6 @@ export function relativeTimeLabel(value: string, now: number): string {
   return diff < 0 ? 'just now' : 'in under a minute';
 }
 
-/** "Asked 2 minutes ago. Expires in 8 minutes." for a waiting request. */
 export function waitingTimingLine(
   requestedAt: string,
   decisionExpiresAt: string,

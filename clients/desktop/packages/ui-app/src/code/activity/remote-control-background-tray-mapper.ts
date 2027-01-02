@@ -29,7 +29,6 @@ import { collectTurnAgentArtifacts } from '../agent-activity/turn-agent-artifact
 import { normalizePipelineRunStatus } from '../agent-activity/pipeline-run-receipt';
 import type { BackgroundTrayWatcher } from './background-tray/WatcherRow';
 
-/** Only the receiving chat's visible subscriptions belong in its drawer. */
 export function remoteControlBackgroundTrayWatchers(
   watchers: readonly RemoteControlWatcherEntity[] | undefined,
   target: {
@@ -71,12 +70,6 @@ export function remoteControlBackgroundTrayWatchers(
   });
 }
 
-/**
- * Projects a Portal background process (the paired desktop's
- * `background_process` row) onto the portable task the background drawer
- * renders. The Portal carries no output lines, and its Stop is not wired,
- * so the drawer's shell inspector shows its capability-gated state.
- */
 export function remoteControlBackgroundProcessToTask(
   process: RemoteControlBackgroundProcessEntity,
 ): BackgroundTask {
@@ -110,7 +103,6 @@ function text(record: Record<string, unknown>, key: string): string | null {
   return typeof value === 'string' && value.length > 0 ? value : null;
 }
 
-/** An agent part's tool calls, newest last. */
 function agentSteps(data: Record<string, unknown>): BackgroundTrayAgentStep[] {
   const subBlocks = Array.isArray(data.subBlocks) ? data.subBlocks : [];
   return subBlocks
@@ -179,11 +171,9 @@ function nativeRow(
         .join(' · '),
       taskId: null,
       canStop: false,
-      // The Portal opens Codex children from the Subagents panel only.
       target: null,
     };
   }
-  // A Claude agent is background work only when it runs in the background.
   if (data.runInBackground !== true) return null;
   const task = tasks.find((item) => item.ownerToolUseId === toolUseId);
   return {
@@ -202,11 +192,6 @@ function nativeRow(
   };
 }
 
-/**
- * A live Claude background agent known only from its background task: a
- * desktop-relayed Portal chat carries native agents as `background_process`
- * rows, not agent parts.
- */
 function taskAgentRow(task: BackgroundTask): BackgroundTrayAgent | null {
   if (task.ownerToolUseId === null) return null;
   return {
@@ -221,25 +206,14 @@ function taskAgentRow(task: BackgroundTask): BackgroundTrayAgent | null {
     meta: 'Claude',
     taskId: task.id,
     canStop: false,
-    // The Portal's subagent viewer finds agents by their transcript parts;
-    // one known only from its task has no chat there to open.
     target: null,
   };
 }
 
-/**
- * The live background subagents of a Portal chat, as drawer rows: running
- * Claude background agents (from their agent parts, else their background
- * task), running Codex children with agent parts, and background delegates
- * that are queued or running. A later part for the same agent replaces an
- * earlier one. Rows offer Open chat; delegates offer Stop too when the host
- * says it stops them.
- */
 export function remoteControlBackgroundTrayAgents(
   messages: readonly RemoteControlChatMessage[],
   tasks: readonly BackgroundTask[],
   options: {
-    /** The host stops delegates through `onStopAgent` (`delegationStop`). */
     readonly canStopDelegates?: boolean;
   } = {},
 ): BackgroundTrayAgent[] {
@@ -278,14 +252,6 @@ export function remoteControlBackgroundTrayAgents(
   return Array.from(latest.values()).filter((row) => row !== null);
 }
 
-/**
- * The chat's pipeline runs for the Portal's background drawer: each run its
- * transcript lists, by dedupe key, with the state the run host reports. The
- * panel lists the live ones and the finished ones it saw live until
- * dismissed; a run the host does not know stays in its record. GitHub runs
- * arrive through sanitized watcher entities. `executionIds` maps each pipeline row back to its run,
- * for Stop.
- */
 export function remoteControlBackgroundTrayRuns(
   messages: readonly RemoteControlChatMessage[],
   host: Pick<PipelineRunReceiptHost, 'summaries' | 'statesById'> | null,
@@ -334,7 +300,6 @@ export function remoteControlBackgroundTrayRuns(
     left.localeCompare(right),
   )) {
     const row = githubBackgroundTrayRun(key, run);
-    // Match desktop: an unfinished observation is live only while followed.
     if (row.status === 'running' && !followedRuns.has(key)) continue;
     runs.push(
       run.tiers && row.dag

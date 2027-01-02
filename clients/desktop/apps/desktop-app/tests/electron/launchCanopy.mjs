@@ -22,6 +22,7 @@ import path from 'node:path';
 import { setTimeout as waitFor } from 'node:timers/promises';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import electronPath from 'electron';
+import { parse as parseToml } from '@ltd/j-toml';
 import {
   _electron as electron,
   test as playwrightTest,
@@ -48,7 +49,7 @@ import {
   rendererPreloadSnapshot,
   rendererPreloadHosts,
 } from '../performance/renderer-collector-preload.mjs';
-import { CanopyAppDriver } from './canopyApp.mjs';
+import { CanopyAppDriver, noteAppDataDir } from './canopyApp.mjs';
 import { seedDemoWorkspaces } from './demoWorkspaces.mjs';
 import { RENDERER_GONE_MARKER } from './renderer-gone-marker.mjs';
 import {
@@ -67,15 +68,10 @@ const execFileAsync = promisify(execFile);
 const REMOVE_OPTIONS = {
   recursive: true,
   force: true,
-  // Electron shutdown can overlap briefly with background persistence or git
-  // setup. Node retries transient ENOTEMPTY/EBUSY/EPERM failures only when
-  // maxRetries is explicitly non-zero.
   maxRetries: 20,
   retryDelay: 100,
 };
 const DEFAULT_GRACEFUL_CLOSE_TIMEOUT_MS = 5_000;
-// The Windows launcher closes only after its supervisor finishes bounded
-// cleanup (15 s PowerShell enumerations, a 45 s release acknowledgement).
 const DEFAULT_WINDOWS_LAUNCHER_CLOSE_TIMEOUT_MS = 60_000;
 const SUPERVISED_PID_FILE_TIMEOUT_MS = 5_000;
 const CLOSE_TRACE_PATH_ENV = 'CANOPY_E2E_CLOSE_TRACE_PATH';
@@ -89,14 +85,10 @@ function traceCloseCanopy(event, detail = {}) {
       `${JSON.stringify({ at: new Date().toISOString(), event, ...detail })}\n`,
       'utf8',
     );
-  } catch {
-    // Diagnostic tracing must never change teardown behavior.
-  }
+  } catch {}
 }
 
 function isRecoverableRemovalError(error) {
-  // A read-only directory blocks removal as ENOTEMPTY on macOS and EACCES on
-  // Linux (libstdc++ remove_all reports the unlink errno).
   return (
     error &&
     typeof error === 'object' &&
@@ -131,15 +123,9 @@ export async function removeTestDataDir(
     }
   }
 
-  // Capability roots are deliberately published with read/execute-only
-  // directory modes. Restore owner write permission only inside this exact
-  // OS-temporary test tree before removing it; never follow links.
   makeWritable(dirPath);
   remove(dirPath, REMOVE_OPTIONS);
 }
-// E2E builds land in the private `out-e2e/` root (see scripts/build-e2e.mjs)
-// so a developer's `npm run dev` watch build rewriting `out/` cannot swap the
-// bundle under a running suite.
 const supervisorEntryPath = path.join(
   currentDirPath,
   '..',
@@ -150,54 +136,18 @@ const supervisorEntryPath = path.join(
 );
 const defaultViewportSize = { width: 1400, height: 900 };
 
-// Suite-wide client feature flag defaults. Because setting
-// CANOPY_E2E_CLIENT_FEATURE_FLAGS routes the flag service through the E2E
-// override snapshot (seeded from the LaunchDarkly enabled-but-unavailable
-// defaults) instead of the not-configured defaults, every flag whose two
-// default modes disagree must be pinned here to preserve the pre-override E2E
-// baseline. Otherwise specs would silently observe the enabled-unavailable
-// value.
-//
-// - `canopy-cloud-sign-in-required`: the blocking Cloud sign-in gate defaults
-//   to open (`false`) in the not-configured mode the E2E build runs in, but the
-//   E2E override snapshot is seeded from enabled-unavailable defaults where the
-//   gate is enforced. Disable it for the whole suite; the gate spec re-enables
-//   it explicitly via `options.env`.
-// - `canopy-desktop-claude-tui-workers`: not-configured default is `true` but
-//   the enabled-unavailable default is `false`. Pin it `true` so Claude Workers
-//   settings/page automation keeps the pre-flag baseline by default.
-// - `canopy-desktop-claude-tui-chats`: not-configured default is `true` but
-//   the enabled-unavailable default is `false`. Pin it `true` so Claude Code
-//   chat mode automation keeps the pre-flag baseline by default.
-// - `canopy-shared-auto-model-routing`: not-configured default is `true` but
-//   the enabled-unavailable default is `false`. Pin it `true` so Auto-routing
-//   specs exercise the ordinary no-LaunchDarkly desktop baseline.
-// - `canopy-desktop-chat-visuals`: not-configured default is `true` but the
-//   enabled-unavailable default is `false`. Pin it `true` so live turns offer
-//   ShowVisual and PreviewVisual as they do without LaunchDarkly.
 const DEFAULT_E2E_CLIENT_FEATURE_FLAGS = {
   'canopy-desktop-labs-early-access': 'offered',
-  // The Labs page experiments are `offered` (off until switched on) in
-  // production (CAN-3678). Pin them `on` so specs that drive these pages keep
-  // them without per-spec seeding; labs-pages.spec.mjs sets them back to
-  // `offered` to cover the production default.
   'canopy-desktop-labs-statistics-page': 'on',
   'canopy-desktop-labs-audit-trail-page': 'on',
-  // Match the unconfigured defaults; bundled E2E readiness still forces
-  // PostHog off unless the hermetic loopback collector is explicitly enabled.
   'canopy-desktop-posthog-capture-enabled': true,
   'canopy-desktop-posthog-session-replay-sample-rate': 100,
   'canopy-desktop-posthog-autocapture-enabled': true,
   'canopy-cloud-sign-in-required': false,
   'canopy-desktop-claude-tui-workers': true,
   'canopy-desktop-claude-tui-chats': true,
-  'canopy-shared-auto-model-routing': true,
   'canopy-desktop-chat-visuals': true,
-  // Unconfigured default (CAN-7604): Slack requests to the Orchestrator.
   'canopy-desktop-slack-orchestrator-requests': true,
-  // On by default since 2026-11-29. Pinned off so specs keep the consent
-  // screen and first-run page they drive; a spec of the split-step flow
-  // turns it on through CANOPY_E2E_CLIENT_FEATURE_FLAGS.
   'canopy-desktop-split-step-onboarding': false,
 };
 
@@ -207,9 +157,6 @@ export function isDaemonFilesDryRun(env = process.env) {
   return env[DAEMON_FILES_DRY_RUN_ENV] === '1';
 }
 
-/**
- * Suite-wide flag defaults. Dry-run evidence does not change product routing.
- */
 export function resolveDefaultE2eClientFeatureFlags() {
   return {
     ...DEFAULT_E2E_CLIENT_FEATURE_FLAGS,
@@ -239,6 +186,9 @@ function launchMeasurementDetails(options) {
       freshOnboarding: options.freshOnboarding === true,
       freshOnboardingTips: options.freshOnboardingTips === true,
       preserveProviderState: options.preserveProviderState === true,
+      ...(options.disableCodexPlugins === true
+        ? { disableCodexPlugins: true }
+        : {}),
       seedDemoWorkspaces: options.seedDemoWorkspaces === true,
       demoWorkspaceSet: options.demoWorkspaceSet,
       demoWorkspaceApps: options.demoWorkspaceApps,
@@ -261,10 +211,6 @@ export function parseSupervisedTreePid(rawPid) {
   return pid;
 }
 
-/**
- * Read the supervisor's process-tree PID file. Windows and early observers
- * retry a missing or empty file up to the deadline. Other callers read once.
- */
 export async function readSupervisedTreePid(
   pidFile,
   {
@@ -298,9 +244,7 @@ export async function readSupervisedTreePid(
   return read();
 }
 
-/** Observe the child PID while Playwright waits to attach to Electron. */
 export async function launchWithSupervisedPid(pidFile, launch, onPublished) {
-  // A reused user-data directory can still hold the previous launch's PID.
   rmSync(pidFile, { force: true });
   const controller = new AbortController();
   const published = readSupervisedTreePid(pidFile, {
@@ -310,13 +254,10 @@ export async function launchWithSupervisedPid(pidFile, launch, onPublished) {
     controller.signal.throwIfAborted();
     onPublished(pid);
   });
-  // Publication can fail before Playwright settles.
   void published.catch(() => {});
   let timer;
   try {
     const app = await launch();
-    // Keep the existing post-attach grace period without spending it while
-    // Playwright is still starting the supervisor.
     timer = setTimeout(
       () =>
         controller.abort(
@@ -340,9 +281,6 @@ export function createAbruptTreeKiller(
   return () => killTree(supervisedTreePid, 'SIGKILL');
 }
 
-// Maps each Playwright ElectronApplication back to its supervised process-tree
-// identity so closeCanopy can reap stragglers without changing its call
-// signature across every spec.
 const supervisedProcessTrees = new WeakMap();
 const productionSidecars = new WeakMap();
 const electronTerminalObservations = new WeakMap();
@@ -358,7 +296,6 @@ function boundedTerminalError(error) {
 const LAUNCHER_OUTPUT_TAIL_LINES = 30;
 const LAUNCHER_OUTPUT_PINNED_LINES = 12;
 const LAUNCHER_OUTPUT_LINE_LIMIT = 400;
-// Supervisor and watchdog exit reasons, and the main process's fatal errors.
 const LAUNCHER_OUTPUT_PINNED_PATTERN =
   /\[e2e-(?:supervisor|watchdog)\]|Fatal uncaught exception|Unhandled rejection|Application shutdown could not/;
 
@@ -368,11 +305,6 @@ function boundedOutputLine(line) {
     : `${line.slice(0, LAUNCHER_OUTPUT_LINE_LIMIT - 1)}…`;
 }
 
-/**
- * Retain a bounded record of the launcher's stdout and stderr: the last lines
- * plus every supervisor or fatal-error line. The listeners only read streams
- * Playwright already consumes.
- */
 function collectLauncherOutput(child) {
   const output = { pinned: [], tail: [] };
   const accept = (label, raw) => {
@@ -416,14 +348,6 @@ function collectLauncherOutput(child) {
   return output;
 }
 
-/**
- * Passively retain the terminal events emitted by Playwright's real Electron
- * launch child. This is a per-launch, in-memory observation only: it neither
- * waits for, signals, nor reaps the process. On Windows it also keeps the
- * launcher's bounded output, non-enumerably, so a nonzero result can report
- * why the supervisor or Electron exited. A result that could not listen for
- * `close` is marked `closeUnobservable`, also non-enumerably.
- */
 export function observeElectronTerminalResult(
   electronApp,
   { platform = process.platform } = {},
@@ -469,11 +393,6 @@ export function observeElectronTerminalResult(
   return result;
 }
 
-/**
- * Retain the first passive terminal observation for one launched application.
- * The WeakMap owns it for the application's lifetime so a failed or repeated
- * close cannot fall back to an unobserved terminal result.
- */
 export function registerElectronTerminalObservation(electronApp, observation) {
   if (electronTerminalObservations.has(electronApp))
     return electronTerminalObservations.get(electronApp);
@@ -546,10 +465,6 @@ function stringEntries(value) {
     : [];
 }
 
-/**
- * Close steps and launcher output for a failed terminal result, or undefined
- * when neither was recorded (every non-Windows close).
- */
 function terminalDiagnostics(observation, closeSteps) {
   const output = observation?.launcherOutput;
   const diagnostics = {
@@ -624,16 +539,9 @@ export function registerSupervisedProcessTree(
   });
 }
 
-// Daemons specs keep across an app quit (CAN-5862), by root PID and process
-// start time. Only killRetainedDaemons and the exit guard below end them: a
-// relaunched app's supervisor doesn't track a daemon it didn't start.
 const retainedDaemons = new Map();
 let retainedDaemonExitGuard = false;
 
-/**
- * Every process group in a retained daemon's tree, including processes it
- * held at retention that have since outlived it.
- */
 function retainedDaemonGroups(rows, root, known) {
   return [
     ...new Set(retainedTreeRows(rows, root, known).map((row) => row.pgid)),
@@ -652,19 +560,12 @@ function killRetainedDaemonsSync() {
     for (const pgid of retainedDaemonGroups(rows, { pid, startTime }, known)) {
       try {
         process.kill(-pgid, 'SIGKILL');
-      } catch {
-        // Already gone.
-      }
+      } catch {}
     }
   }
   retainedDaemons.clear();
 }
 
-/**
- * Kill every daemon a spec kept across an app quit, with its pipeline hosts
- * and steps, and wait (bounded) for their groups to go. Call it in the
- * spec's cleanup; the process-exit guard covers a cleanup that never ran.
- */
 export async function killRetainedDaemons({
   listProcesses = listPosixProcesses,
   killTree = killProcessTree,
@@ -686,7 +587,6 @@ export async function killRetainedDaemons({
     await delay(50);
 }
 
-/** Record the data root's daemon as retained before the app quits. */
 async function retainDaemonAcrossClose(userDataDir, supervisedTree) {
   const descriptor = path.join(
     realpathSync(userDataDir),
@@ -701,7 +601,6 @@ async function retainDaemonAcrossClose(userDataDir, supervisedTree) {
     ? rows.find((row) => row.pid === pid)
     : undefined;
   if (!root) throw new Error('retainDaemon: no running daemon to retain');
-  // The supervisor's watchdog reaps the daemon once this worker is gone.
   const controller = rows.find((row) => row.pid === process.pid);
   if (!controller)
     throw new Error(
@@ -810,7 +709,6 @@ function readSupervisedPosixGroups(
 }
 
 export function w5StartupClaimIsQuiescent(userDataDir, stat = lstatSync) {
-  // Release removes the record under the guard (CAN-7161): order matters.
   for (const name of ['startup-claim.json', 'startup-claim.guard']) {
     try {
       stat(path.join(userDataDir, 'runtime', name));
@@ -824,7 +722,6 @@ export function w5StartupClaimIsQuiescent(userDataDir, stat = lstatSync) {
 
 const PROCESS_STATE_ROW = /^\s*(\d+)\s+(\d+)\s+(\d+)\s+(\S+)\s+(.+?)\s*$/;
 
-/** Match the supervisor's start identity when coordinating a runtime crash. */
 export async function listPosixProcessStates() {
   if (process.platform === 'darwin') return listPosixProcesses();
   const { stdout } = await execFileAsync(
@@ -857,15 +754,6 @@ export async function listPosixProcessStates() {
 const isStoppedOrExited = (row) => /^[TZ]/.test(row.state);
 const isZombie = (row) => row.state.startsWith('Z');
 
-/**
- * Electron's process tree in one snapshot: its descendants by parent chain,
- * every process seen in it before (`known`, by PID and start time, updated in
- * place), every current process of a signalled group, and their descendants.
- * A group is signalled when its leader is a member or it is an owned recorded
- * group; any other member is signalled by PID, so a group the runtime does
- * not own is never signalled. `null` once the root is not the recorded, live
- * Electron.
- */
 export function w5RuntimeTree(rows, tracking, known) {
   const rootPid = tracking.root.pgid;
   const rootRow = rows.find((row) => row.pid === rootPid);
@@ -878,7 +766,6 @@ export function w5RuntimeTree(rows, tracking, known) {
   const ownedGroups = new Set([rootPid]);
   for (const group of tracking.groups)
     if (posixProcessGroupIsOwned(group, rows)) ownedGroups.add(group.pgid);
-  // Every process a group signal reaches is a member, so it is verified too.
   let members;
   let byPid;
   let groups;
@@ -932,19 +819,6 @@ export function w5RuntimeTree(rows, tracking, known) {
   };
 }
 
-/**
- * W5 crash semantics (POSIX): no graceful daemon stop after Electron
- * disconnects. Freezes the runtime tree (`w5RuntimeTree`) to a fixpoint,
- * checks the startup claim while every claim-taker is stopped, then SIGKILLs
- * the closed frozen set deepest target first, root group last, to keep a
- * stopped group from being orphaned (and resumed by the kernel) before its
- * own SIGKILL.
- * Resolves once no frozen member is alive (zombies count as exited) and the
- * claim is still absent. Any failure before the kill resumes every target it
- * stopped and rethrows. Out of scope, as for `closeCanopy`'s reaper: a
- * process that left the parent chain before any snapshot saw it and is in no
- * signalled group.
- */
 export async function crashW5SupervisedRuntime(
   supervisedTreePid,
   {
@@ -952,7 +826,6 @@ export async function crashW5SupervisedRuntime(
     trackedGroupsFile,
     runNonce,
     platform = process.platform,
-    // A negative id signals a process group.
     signal = (id, name) => process.kill(id, name),
     listProcessStates = listPosixProcessStates,
     readFile = readFileSync,
@@ -964,7 +837,6 @@ export async function crashW5SupervisedRuntime(
     pollIntervalMs = 50,
   },
 ) {
-  // Windows taskkill /T already targets the descendant tree; it has no POSIX sidecar.
   if (platform === 'win32')
     return killProcessTree(supervisedTreePid, 'SIGKILL');
 
@@ -974,7 +846,6 @@ export async function crashW5SupervisedRuntime(
     fatal.add(error);
     return error;
   };
-  // A rejected probe (a transient `ps` failure) is "not yet", never authority.
   const until = async (check, message, timeoutMs = deadlineMs) => {
     const deadline = now() + timeoutMs;
     let lastError;
@@ -1012,7 +883,6 @@ export async function crashW5SupervisedRuntime(
     }
   };
   const known = new Map();
-  // One snapshot of the tree, with the published daemon as a live member.
   const snapshot = async () => {
     const tracking = readTracking();
     if (!tracking) return null;
@@ -1042,7 +912,6 @@ export async function crashW5SupervisedRuntime(
     startTime: first.tracking.root.leaderStart,
   };
 
-  // Every target this helper stopped, in signal order, for the rollback.
   const stopped = new Map();
   let frozen;
   try {
@@ -1059,12 +928,9 @@ export async function crashW5SupervisedRuntime(
         )
       )
         throw fail('the runtime tree holds the test process');
-      // Parents first: a running parent can exit and orphan a stopped
-      // child's group, which the kernel then resumes.
       for (const target of [...current.tree.targets].sort(
         (a, b) => a.depth - b.depth,
       )) {
-        // Re-sent to a target with a running member: one may have joined it.
         if (target.rows.every(isStoppedOrExited)) continue;
         try {
           signal(target.id, 'SIGSTOP');
@@ -1074,10 +940,6 @@ export async function crashW5SupervisedRuntime(
         }
         if (!stopped.has(target.key)) stopped.set(target.key, target.id);
       }
-      // Two consecutive snapshots with the same, all-stopped members: Linux
-      // reads /proc non-atomically, and completes a group stop on the
-      // target's own threads after kill() returns. A snapshot with a running
-      // member resets the count.
       const allStopped = current.tree.members.every(isStoppedOrExited);
       const settled = allStopped && current.tree.identity === previousIdentity;
       previousIdentity = allStopped ? current.tree.identity : undefined;
@@ -1086,8 +948,6 @@ export async function crashW5SupervisedRuntime(
     if (!frozen.daemon || isZombie(frozen.daemon)) throw fail(noDaemon);
     if (!claimIsQuiescent()) throw fail('startup claim held while frozen');
   } catch (error) {
-    // No `ps` here: SIGCONT is a no-op for a running process, and each
-    // target was identity-checked just before its SIGSTOP.
     for (const id of [...stopped.values()].reverse()) {
       try {
         signal(id, 'SIGCONT');
@@ -1103,8 +963,6 @@ export async function crashW5SupervisedRuntime(
     throw error;
   }
 
-  // Point of no return, never resumed: one synchronous burst over the
-  // closed set, deepest first and the root group last.
   const signalErrors = [];
   for (const target of frozen.tree.targets
     .filter((target) => !target.rows.every(isZombie))
@@ -1128,18 +986,6 @@ export async function crashW5SupervisedRuntime(
     throw new Error('W5 coordinated crash: startup claim held after the kill');
 }
 
-/**
- * Hard-kill whatever is left of a supervised Electron process tree and wait
- * (bounded) for the group to actually die. Graceful shutdown has already run
- * by the time this is called, so anything still alive in the tree is a
- * straggler; mirroring claude-process-host's discipline, the whole group gets
- * SIGKILL so no test leaves orphans accumulating process/IPC state on the
- * host. On POSIX, the supervisor periodically persists detached descendant
- * groups with creation identities; this reader accepts only records from the
- * current launch and revalidates each group against a fresh process snapshot
- * before signaling it. The supervisor's own grace-period cleanup remains the
- * async backstop.
- */
 async function confirmPosixTreeExit({
   supervisedTreePid,
   trackedGroupsFile,
@@ -1161,9 +1007,7 @@ async function confirmPosixTreeExit({
       );
       if (runNonce && nonce === runNonce && rootPid === supervisedTreePid)
         return terminal;
-    } catch {
-      // The supervisor may have exited before writing terminal evidence.
-    }
+    } catch {}
     return null;
   };
   const watchdogTerminal = readTerminal('.watchdog.terminal');
@@ -1178,9 +1022,7 @@ async function confirmPosixTreeExit({
       receipt.rootPid === supervisedTreePid
     )
       watchdog = 'closed';
-  } catch {
-    // A launcher exit alone does not prove the detached watchdog's outcome.
-  }
+  } catch {}
   const files = [trackedGroupsFile, `${trackedGroupsFile}.watchdog`];
   const records = files.map((file) =>
     readSupervisedPosixGroups(
@@ -1236,8 +1078,6 @@ async function confirmPosixTreeExit({
           !signaled.has(pgid) &&
           now() < deadline
         ) {
-          // One ownership snapshot per signal. No other group is signaled on
-          // these rows after we await the operation below.
           signaled.add(pgid);
           await killTree(pgid, 'SIGKILL');
           break;
@@ -1326,9 +1166,7 @@ export async function reapSupervisedProcessTree(
         continue;
       await killTree(group.pgid, 'SIGKILL');
       signaledGroups.push(group.pgid);
-    } catch {
-      // A stale or temporarily unreadable sidecar must not fail a passing test.
-    }
+    } catch {}
   }
   if (treeExists(supervisedTreePid)) {
     let rootIsOwned = !tracking;
@@ -1369,15 +1207,6 @@ async function waitForSupervisedProcessExit(
   return !treeExists(supervisedTreePid);
 }
 
-/**
- * Wait, bounded, for the observed launcher's `close`. On Windows Playwright's
- * launched process is the `cmd.exe` running the supervisor, which closes only
- * after the supervisor's cleanup. Once Electron has exited,
- * `electronApp.close()` resolves on the CDP disconnect without waiting for
- * that launcher. A child `error` does not settle the wait: it can report an
- * undeliverable signal while the launcher keeps running. An observation
- * without a `close` listener returns unsettled at once.
- */
 export async function waitForElectronTerminalResult(
   observation,
   {
@@ -1437,8 +1266,6 @@ export function mergeE2eClientFeatureFlags(extraEnv, env = process.env) {
         });
       }
     } catch {
-      // The caller passed a non-JSON value; leave it untouched so the service's
-      // own invalid-JSON warning path is preserved.
       return raw;
     }
   }
@@ -1479,9 +1306,7 @@ function emitLaunchObservation(observer, stage, details) {
   try {
     const result = observer(stage, details);
     if (result !== undefined) void Promise.resolve(result).catch(() => {});
-  } catch {
-    /* Passive observer. */
-  }
+  } catch {}
 }
 
 function createLaunchObserver(record) {
@@ -1535,17 +1360,12 @@ function createLaunchObserver(record) {
 }
 
 function rendererEntryIdentity(value) {
-  // Electron 45 can expose the window before Playwright sees its first
-  // commit, so `page.url()` is still empty: not the entry yet, keep waiting.
   if (!URL.canParse(value)) return null;
   const url = new URL(value);
   url.hash = '';
   return url.href;
 }
 
-/** Select the native app window at its configured renderer entry, without
- * waiting for DOM readiness or temporary maintenance pages to finish.
- */
 export function getMainWindow(
   electronApp,
   {
@@ -1561,14 +1381,10 @@ export function getMainWindow(
       new Error('The application renderer entry is not configured.'),
     );
   const expectedUrl = rendererEntryIdentity(rendererUrl);
-  // Capture the owning test now; a later failure must not attach to another
-  // test. Public array push reports a Buffer body synchronously in Playwright.
   let diagnosticAttachments;
   try {
     diagnosticAttachments = playwrightTest.info().attachments;
-  } catch {
-    /* Non-Playwright callers have no reporting context. */
-  }
+  } catch {}
   const selection = new Promise((resolve, reject) => {
     let settled = false;
     const observeLaunch = launchObserver
@@ -1579,8 +1395,6 @@ export function getMainWindow(
       : undefined;
     observeLaunch?.('main-window-selection', 'entered');
     const observed = new Map();
-    // Retain only values obtained by the existing inspection/events. These are
-    // historical observations, never a fresh timeout-time liveness claim.
     const evidence = { expectedUrl: undefined, events: [], truncated: false };
     const diagnosticPages = new WeakMap();
     let windowCount = 0,
@@ -1658,9 +1472,7 @@ export function getMainWindow(
             enumerable: true,
             configurable: true,
           });
-        } catch {
-          /* Keep frozen or non-object rejection identity. */
-        }
+        } catch {}
       }
       settled = true;
       clearTimeout(timer);
@@ -1674,9 +1486,7 @@ export function getMainWindow(
             contentType: 'application/json',
             body: Buffer.from(JSON.stringify(evidence)),
           });
-        } catch {
-          /* Reporting cannot replace the original rejection. */
-        }
+        } catch {}
         reject(error);
       } else resolve(page);
     };
@@ -1742,9 +1552,7 @@ export function getMainWindow(
           let observedPageUrl = 'unavailable';
           try {
             observedPageUrl = safeUrl(page.url());
-          } catch {
-            /* Cached diagnostic value only. */
-          }
+          } catch {}
           note('inspection', page, {
             nativeOwner: native.nativeOwner,
             destroyed: native.destroyed,
@@ -1759,8 +1567,6 @@ export function getMainWindow(
             observeLaunch?.('main-window-native-dispose', 'fulfilled');
           } catch (error) {
             observeLaunch?.('main-window-native-dispose', 'rejected');
-            // Preserve the existing finally precedence: disposal rejection
-            // replaces an earlier inspection rejection with the same object.
             // eslint-disable-next-line no-unsafe-finally
             throw error;
           }
@@ -1789,9 +1595,6 @@ export function getMainWindow(
         note('window-close', page);
         forget(page);
       };
-      // Navigation can be observed before the native owner's URL is ready.
-      // A normal load event gives both identities another check, without
-      // accepting the page URL alone or polling while the window starts.
       const loaded = () => {
         note('main-frame-load', page);
         void inspect(page);
@@ -1867,11 +1670,7 @@ function isolatedProviderStatePaths(userDataDir) {
   return {
     claude: path.join(userDataDir, 'provider-state', 'claude'),
     codex: path.join(userDataDir, 'provider-state', 'codex'),
-    // The launch's HOME on macOS and Windows, and the `.cursor`, `.agents`,
-    // and `.grok` roots a Cursor chat inherits skills from, so a suite never
-    // reads the developer's own.
     home: path.join(userDataDir, 'provider-state', 'home'),
-    // macOS: the `security` refusal stub, first on the launch's PATH.
     bin: path.join(userDataDir, 'provider-state', 'bin'),
     keychainRefusalLog: path.join(
       userDataDir,
@@ -1881,8 +1680,55 @@ function isolatedProviderStatePaths(userDataDir) {
   };
 }
 
-export function prepareIsolatedProviderState(userDataDir) {
+const ISOLATED_CODEX_PLUGINS_DISABLED_CONFIG = [
+  '# Performance fixture (CAN-7010): no curated plugin sync to GitHub.',
+  '[features]',
+  'plugins = false',
+  '',
+].join('\n');
+
+function disableIsolatedCodexPlugins(codexHome) {
+  const configPath = path.join(codexHome, 'config.toml');
+  const config = lstatSync(configPath, { throwIfNoEntry: false });
+  if (!config) {
+    writeFileSync(configPath, ISOLATED_CODEX_PLUGINS_DISABLED_CONFIG, {
+      flag: 'wx',
+    });
+    return;
+  }
+  if (!config.isFile() || config.nlink !== 1) {
+    throw new Error(`Expected an isolated regular file at ${configPath}`);
+  }
+  const text = new TextDecoder('utf-8', { fatal: true }).decode(
+    readFileSync(configPath),
+  );
+  const { features } = parseToml(text, { joiner: '\n' });
+  if (features?.plugins !== false) {
+    throw new Error(
+      `The launch-local Codex config ${configPath} no longer sets features.plugins = false`,
+    );
+  }
+}
+
+export function prepareIsolatedProviderState(
+  userDataDir,
+  { disableCodexPlugins = false } = {},
+) {
   const providerState = isolatedProviderStatePaths(userDataDir);
+  if (disableCodexPlugins) {
+    for (const directory of [
+      path.dirname(providerState.codex),
+      providerState.codex,
+      providerState.claude,
+      providerState.home,
+      providerState.bin,
+    ]) {
+      const entry = lstatSync(directory, { throwIfNoEntry: false });
+      if (entry && !entry.isDirectory()) {
+        throw new Error(`Expected an isolated directory at ${directory}`);
+      }
+    }
+  }
   mkdirSync(providerState.claude, { recursive: true });
   mkdirSync(providerState.codex, { recursive: true });
   prepareIsolatedHome({
@@ -1890,6 +1736,17 @@ export function prepareIsolatedProviderState(userDataDir) {
     stubBinDir: providerState.bin,
     keychainRefusalLog: providerState.keychainRefusalLog,
   });
+  if (disableCodexPlugins) disableIsolatedCodexPlugins(providerState.codex);
+}
+
+export function isolatedCodexPluginStartupSyncStarted(userDataDir) {
+  return existsSync(
+    path.join(
+      isolatedProviderStatePaths(userDataDir).codex,
+      '.tmp',
+      'plugins.sync.lock',
+    ),
+  );
 }
 
 function resolveCanonicalDataPath(candidate) {
@@ -1907,26 +1764,6 @@ function resolveCanonicalDataPath(candidate) {
   return path.resolve(canonicalAncestor, ...missingSegments);
 }
 
-/**
- * Refuse to launch the app against a real Canopy data namespace.
- *
- * The app resolves its data root from `CANOPY_DATA_DIR` and writes the whole
- * workspace index from its own in-memory view, so a launch pointed at a live
- * namespace does not merely add test rows — it replaces the developer's
- * workspace list wholesale. That happened: a suite resolving to `~/.canopy`
- * rewrote `workspaces/index.json` down to its own fixtures, and nothing on the
- * machine (no snapshots, no Time Machine) could restore the sidebar order and
- * colours that went with it.
- *
- * The rule is the *shape*, not a brand list, so `.canopy-dev`, `.canopy-rc`,
- * a future brand, and neighbouring tool namespaces like `.claude`/`.codex` are
- * all covered without anyone remembering to extend an allowlist. A deep path
- * inside such a namespace is fine — Canopy keeps its own git worktrees under
- * `~/.canopy/workspaces/...`, so repo-relative directories legitimately live
- * there; only the namespace root is the data root that must stay untouched.
- *
- * `homeDir` is injectable so the unit test never depends on the real home.
- */
 export function assertIsolatedCanopyDataDir(
   variableName,
   value,
@@ -1996,19 +1833,10 @@ export function assertIsolatedCanopyDataDir(
         const namespacePath = path.join(homePath, entry.name);
         try {
           protectedNamespaceTargets.add(realpathSync(namespacePath));
-        } catch {
-          // Broken or concurrently removed entries cannot be a writable target.
-        }
+        } catch {}
       }
-    } catch {
-      // The normal host home is readable. Preserve the path-only checks when
-      // an injected home fixture is removed concurrently.
-    }
+    } catch {}
   }
-  // Check both lexical and canonical forms. The lexical form catches a live
-  // `~/.canopy` namespace that is itself a symlink to an external directory;
-  // the canonical form catches an innocent-looking external path that enters
-  // a live namespace through a symlinked ancestor.
   for (const candidatePath of candidatePaths) {
     for (const namespaceTarget of protectedNamespaceTargets) {
       if (pathsMatch(candidatePath, namespaceTarget)) {
@@ -2019,7 +1847,6 @@ export function assertIsolatedCanopyDataDir(
       if (pathsMatch(candidatePath, homePath)) {
         reject('is the home directory itself');
       }
-      // `/`, `/Users`, … — a data root above home is worse than the namespace case.
       if (containsHome(candidatePath, homePath)) {
         reject('contains the home directory');
       }
@@ -2085,9 +1912,7 @@ function assertUsableE2eUserDataFallback(primaryDataDir, fallbackDataDir) {
   }
   try {
     if (statSync(path.resolve(fallbackDataDir.trim())).isDirectory()) return;
-  } catch {
-    // Fall through to the actionable error below.
-  }
+  } catch {}
   throw new Error(
     'CANOPY_E2E_USER_DATA_DIR must be a non-empty existing directory when CANOPY_DATA_DIR is blank',
   );
@@ -2154,12 +1979,6 @@ function assertLaunchDataRootsBeforeMutation(userDataDir, extraEnv = {}) {
   assertUsableE2eUserDataFallback(primaryDataDir, fallbackDataDir);
 }
 
-/**
- * A Linux desktop launches only in the harness's private session (its
- * CANOPY_LINUX_UI_SESSION_ROOT runtime dir and its own D-Bus), so its
- * gnome-libsecret vault never writes into the user's real keyring (CAN-9625).
- * Run harness scripts through scripts/run-linux-ui-command.mjs.
- */
 export function assertPrivateLinuxSession(
   env,
   uid = process.getuid?.(),
@@ -2167,8 +1986,6 @@ export function assertPrivateLinuxSession(
 ) {
   const real = `/run/user/${uid}`;
   const under = (target) => `${target}/`.startsWith(`${real}/`);
-  // Refused as written first, so the user's runtime dir is never even stat'ed,
-  // then resolved as the kernel resolves it; one that won't resolve is refused.
   const inReal = (target) => {
     if (!target || under(path.resolve(target))) return true;
     try {
@@ -2177,8 +1994,6 @@ export function assertPrivateLinuxSession(
       return true;
     }
   };
-  // One unix endpoint naming its socket, decoded as D-Bus does; a fallback
-  // endpoint, a dir/tmpdir/runtime lookup or another transport is refused.
   const privateBus = (address = '') => {
     const match = /^unix:((?:[a-z]+=[^,;]*)(?:,[a-z]+=[^,;]*)*)$/.exec(address);
     if (!match) return false;
@@ -2200,8 +2015,6 @@ export function assertPrivateLinuxSession(
       keys[0] === 'path' && path.isAbsolute(params.path) && !inReal(params.path)
     );
   };
-  // The harness runs in its session root's own runtime dir; a launch may still
-  // give the app another private one (a fixture's), checked above.
   const ownRuntime = () => {
     const root = session.CANOPY_LINUX_UI_SESSION_ROOT;
     if (!root || inReal(root) || inReal(session.XDG_RUNTIME_DIR)) return false;
@@ -2214,7 +2027,6 @@ export function assertPrivateLinuxSession(
       return false;
     }
   };
-  // Cheapest first: a /run/user path is refused before anything is resolved.
   if (
     inReal(env.XDG_RUNTIME_DIR) ||
     !privateBus(env.DBUS_SESSION_BUS_ADDRESS) ||
@@ -2229,23 +2041,16 @@ export function assertPrivateLinuxSession(
 export function buildElectronEnv(
   userDataDir,
   extraEnv = {},
-  // `preserveProviderState: true` is only for the manually run real-model
-  // benchmark, whose prerequisite is the host's own provider login. It keeps
-  // today's full inherited environment and the login HOME: no allowlist, no
-  // per-run home, no Keychain refusal stub. No golden uses it.
-  // `hostHome` is the home a spec HOME must never be (a test stand-in only).
-  { preserveProviderState = false, hostHome = os.userInfo().homedir } = {},
+  {
+    preserveProviderState = false,
+    sharesClaudeFolderWithCoreDaemon = false,
+    hostHome = os.userInfo().homedir,
+  } = {},
 ) {
   const mockBaseUrl = (
     process.env.CANOPY_E2E_MOCK_BASE_URL ?? 'http://127.0.0.1:4011'
   ).replace(/\/+$/, '');
   const providerState = isolatedProviderStatePaths(userDataDir);
-  // The app and every child it starts copy this environment. Inherit only
-  // the allowlisted names (no credential, no pointer to the developer's
-  // files), then give the launch its own HOME inside the run root on macOS
-  // and Windows; see helpers/launchEnvironment.mjs. Electron `safeStorage`
-  // does not need the login HOME: `--use-mock-keychain` replaces the login
-  // Keychain on macOS.
   const inherited = preserveProviderState
     ? process.env
     : allowlistedInheritedEnvironment(process.env);
@@ -2261,64 +2066,33 @@ export function buildElectronEnv(
     CANOPY_ENV: 'development',
     CANOPY_DATA_DIR: userDataDir,
     CANOPY_SECURE_DATA_DIR: `${userDataDir}-secure`,
-    // Deterministic time/locale for date- and locale-formatted UI.
     TZ: 'UTC',
     LANG: 'en_US.UTF-8',
     LC_ALL: 'en_US.UTF-8',
     SHELL: '/bin/bash',
-    // A committed git identity so any in-app commit during setup never fails.
     GIT_AUTHOR_NAME: 'Canopy E2E',
     GIT_AUTHOR_EMAIL: 'e2e@canopy.test',
     GIT_COMMITTER_NAME: 'Canopy E2E',
     GIT_COMMITTER_EMAIL: 'e2e@canopy.test',
-    // Point the build-gated provider redirect seams at the shared mock server
-    // (started suite-wide by playwright.config.mjs at 127.0.0.1:4011). These are
-    // only honored in an E2E build (`if (__CANOPY_E2E__)`), so they're inert in
-    // production. The mock returns benign defaults for unregistered keys, so
-    // they're safe for every spec; live-turn specs register a scenario + embed a
-    // `[Canopy-C<id>]` marker to drive a scripted conversation.
     CANOPY_MOCK_LLM_BASE_URL: mockBaseUrl,
     CANOPY_MOCK_API_KEY: 'mock',
     CANOPY_E2E_CLAUDE_USAGE_FRESHNESS_MS: '0',
     CANOPY_GITHUB_API_BASE_URL: mockBaseUrl,
     CANOPY_LINEAR_API_BASE_URL: `${mockBaseUrl}/graphql`,
-    // Guest mode follows the `cloudAccount` capability since the
-    // `canopy-guest-mode-enabled` flag was retired (protocol 32). Keep the
-    // suite's flag-era baseline, where it was off and no guest was minted at
-    // launch; specs that exercise guest mode set it `on`.
+    CANOPY_JIRA_API_BASE_URL: `${mockBaseUrl}/jira`,
     CANOPY_E2E_GUEST_MODE: 'off',
     ...extraEnv,
-    // Provider CLIs persist global config, project trust, marketplace clones,
-    // and atomic-write staging files outside Electron's userData directory by
-    // default. Keep normal E2E launches self-contained so parallel and aborted
-    // tests cannot mutate or bloat the developer's real provider state. The
-    // manually run real-model benchmark opts out because host auth is its
-    // explicit prerequisite.
     ...(preserveProviderState
       ? {}
       : {
           CLAUDE_CONFIG_DIR: providerState.claude,
           CODEX_HOME: providerState.codex,
           CANOPY_CURSOR_USER_HOME: providerState.home,
-          // Claude Desktop keeps session records outside CLAUDE_CONFIG_DIR;
-          // the bulk project import (CAN-2439) reads them, so isolate that
-          // root as well or a developer's real desktop sessions leak into
-          // every discovery scan the suite runs. A spec may name its own
-          // isolated root instead (CAN-3076 seeds Cowork scratch folders
-          // there, which must sit outside the app data dir to be importable).
           CANOPY_CLAUDE_DESKTOP_DATA_DIR:
             extraEnv.CANOPY_CLAUDE_DESKTOP_DATA_DIR ??
             path.join(providerState.claude, 'desktop'),
-          // The import reads T3 Code's store too; isolate it the same way so
-          // a developer's own threads never reach a suite's scans. A spec
-          // seeding a T3 store names its own (seedT3CodeImportFixture).
           T3CODE_HOME:
             extraEnv.T3CODE_HOME ?? path.join(providerState.home, '.t3'),
-          // And OpenCode's, which resolves from `OPENCODE_DB`, else
-          // `XDG_DATA_HOME`. Pinning the database also overrides an
-          // `OPENCODE_DB` inherited from the developer's shell. A spec seeding
-          // an OpenCode store names its data home (seedOpenCodeImportFixture)
-          // or the database itself.
           OPENCODE_DB:
             extraEnv.OPENCODE_DB ??
             path.join(
@@ -2328,18 +2102,17 @@ export function buildElectronEnv(
               'opencode.db',
             ),
         }),
+    ...(sharesClaudeFolderWithCoreDaemon
+      ? {
+          HOME: providerState.home,
+          CLAUDE_CONFIG_DIR: path.join(providerState.home, '.claude'),
+        }
+      : {}),
   };
-  // A headed request must belong to this launch. Never inherit a stale shell
-  // setting into ordinary UI automation or performance runs.
   env.CANOPY_E2E_SHOW_WINDOW =
     extraEnv.CANOPY_E2E_SHOW_WINDOW === '1' ? '1' : '0';
   if (extraEnv.CANOPY_E2E_OFFSCREEN_WINDOW !== '1')
     delete env.CANOPY_E2E_OFFSCREEN_WINDOW;
-  // Some development shells (including selected-capability Codex chats) run
-  // under a legacy synthetic Codex home. Never pass that home to the app
-  // under test; E2E must exercise the same canonical-state boundary as
-  // production. Only an inherited HOME (Linux, or preserveProviderState)
-  // can carry it.
   const inheritedHome = env.HOME;
   if (
     typeof inheritedHome === 'string' &&
@@ -2348,15 +2121,9 @@ export function buildElectronEnv(
   ) {
     env.HOME = os.userInfo().homedir;
   }
-  // Always fold in the suite-wide client feature flag defaults (notably the
-  // disabled Cloud sign-in gate), merging any caller-provided override on top.
   env[E2E_CLIENT_FEATURE_FLAGS_ENV] = mergeE2eClientFeatureFlags(extraEnv);
   delete env.ELECTRON_RUN_AS_NODE;
-  // Agent shells launched by a running desktop inherit its Crashpad pipe.
-  // A disposable test renderer must never report into that desktop's database.
   delete env.CHROME_CRASHPAD_PIPE_NAME;
-  // Never inherit a live LaunchDarkly client. Startup fixtures may explicitly
-  // select a dummy client id only when all LD traffic uses a loopback server.
   delete env.LAUNCHDARKLY_DESKTOP_CLIENT_SIDE_ID;
   const fixtureClientId = extraEnv.LAUNCHDARKLY_DESKTOP_CLIENT_SIDE_ID?.trim();
   if (fixtureClientId) {
@@ -2373,25 +2140,13 @@ export function buildElectronEnv(
     }
     env.LAUNCHDARKLY_DESKTOP_CLIENT_SIDE_ID = fixtureClientId;
   }
-  // An API key outranks the claude.ai login, so Claude reports zero account
-  // connectors and every connector row renders "unavailable". A developer or
-  // runner exporting one would fail provider-connector specs for a reason that
-  // says nothing about the code — the same host-dependence that made the MCP
-  // settings spec fail whenever the app was running.
   delete env.ANTHROPIC_API_KEY;
   delete env.ANTHROPIC_AUTH_TOKEN;
-  // Scrub any `CANOPY_<TOOL>_BINARY_PATH` overrides inherited from the developer's
-  // login shell (the installed packaged Canopy.app exports these). They would
-  // repoint the entire bundled bin dir at the packaged install instead of the
-  // dev `.cache/bin`, breaking live SDK turns and bundled `rg`/`gh` resolution.
   for (const key of Object.keys(env)) {
     if (/^CANOPY_[A-Z0-9]+_BINARY_PATH$/.test(key)) {
       delete env[key];
     }
   }
-  // Keep GitHub auth tests deterministic and avoid leaking the developer/CI
-  // token source into tests that are asserting the no-env-override state.
-  // Individual specs can still opt into the env-token path via `options.env`.
   for (const key of [
     'GH_TOKEN',
     'GITHUB_TOKEN',
@@ -2402,28 +2157,18 @@ export function buildElectronEnv(
       delete env[key];
     }
   }
-  // The app's login-shell PATH probe runs `$SHELL -lic` under the launch's
-  // HOME, whose profile sets PATH from this value, so the probe keeps the
-  // final PATH (the refusal stub first) instead of the developer's profile.
   if (
     !preserveProviderState &&
     process.platform === 'darwin' &&
     typeof env.PATH === 'string'
   ) {
     env[LOGIN_SHELL_PATH_ENV] = env.PATH;
-    // A spec's own HOME (a native or Cowork fixture's) gets the same
-    // profile. The host home is refused: no profile is written there.
     if (typeof env.HOME === 'string' && env.HOME !== providerState.home) {
       if (isSameDirectory(env.HOME, hostHome))
         throw new Error('An E2E launch HOME must not be the host home');
       writeLoginProfiles(env.HOME, { keepExisting: true });
     }
   }
-  // Last thing before the env is handed to Electron, and deliberately on the
-  // FINAL values: `extraEnv` is spread after the defaults above, so a spec can
-  // repoint either data root. Checking the resolved values is the only way to
-  // catch that as well as a bad `userDataDir`. The guard compares with the
-  // host's home, never with the launch's own HOME inside the run root.
   const validationPolicy = resolveDataDirValidationPolicy(
     extraEnv,
     normalizedLaunchHome(extraEnv),
@@ -2452,15 +2197,6 @@ export function buildElectronEnv(
   return env;
 }
 
-/**
- * A per-launch MCP proxy port in a high range far from the app default
- * (37645) and the shared mock server (4011). The default port collides with
- * any OTHER Canopy instance running on the machine (e.g. the developer's own
- * app) — the proxy's availability probe then fails EVERY interactive chat
- * session with "MCP proxy port … is already in use by another Canopy MCP
- * proxy", breaking all live-turn specs. Randomizing also keeps two
- * concurrently-running E2E apps (--workers=2) from colliding with each other.
- */
 function pickEphemeralMcpProxyPort() {
   return 20000 + Math.floor(Math.random() * 15000);
 }
@@ -2472,9 +2208,6 @@ function seedOnboardingCompleted(userDataDir) {
     try {
       persisted = JSON.parse(readFileSync(preferencesPath, 'utf8'));
     } catch {
-      // Some recovery specs intentionally launch with invalid preferences.
-      // Leave those fixtures untouched so the app exercises its recovery path;
-      // CanopyAppDriver.waitForShell() handles the post-recovery legal gate.
       return;
     }
     if (!persisted || typeof persisted !== 'object') {
@@ -2517,9 +2250,6 @@ function seedOnboardingCompleted(userDataDir) {
         preferences: {
           onboardingCompleted: ['v1'],
           initializedCuratedPluginDefaults: [],
-          // Seed the blocking first-run legal acceptance so default launches
-          // land on the shell. Fresh-onboarding specs (`freshOnboarding: true`)
-          // skip this seed and clear the gate via `acceptLegalConsent()`.
           legalConsentAcceptedAt: '2026-07-06T00:00:00.000Z',
           legalConsentTosVersion: '2026-07-06',
           mcpProxyPort: pickEphemeralMcpProxyPort(),
@@ -2530,10 +2260,6 @@ function seedOnboardingCompleted(userDataDir) {
     ),
     'utf8',
   );
-  // The default harness launch represents a brand-new user, but it must
-  // pre-create preferences to bypass onboarding. Seed the production
-  // migration's not-applicable marker at the same time so this test-only file
-  // creation does not make a fresh user look like an upgrade.
   const migrationsPath = path.join(userDataDir, 'migrations.json');
   let migrations = {};
   if (existsSync(migrationsPath)) {
@@ -2558,14 +2284,6 @@ function seedOnboardingCompleted(userDataDir) {
   );
 }
 
-/**
- * Seed every one-time onboarding tip (CAN-4904) as dismissed. A fresh profile
- * shows one on Workflows and above every worktree chat composer, which would
- * shift the layouts and banner stacks other specs measure. It only fills a
- * missing field, so a value the app wrote survives a relaunch, and only patches
- * an existing preferences file. Specs about the tips opt out with
- * `freshOnboardingTips: true`.
- */
 function seedDismissedOnboardingTips(userDataDir) {
   const preferencesPath = path.join(userDataDir, 'preferences.json');
   if (!existsSync(preferencesPath)) return;
@@ -2573,7 +2291,6 @@ function seedDismissedOnboardingTips(userDataDir) {
   try {
     persisted = JSON.parse(readFileSync(preferencesPath, 'utf8'));
   } catch {
-    // Recovery specs intentionally launch with invalid preferences.
     return;
   }
   if (!persisted || typeof persisted !== 'object') return;
@@ -2604,17 +2321,9 @@ function seedDismissedOnboardingTips(userDataDir) {
   );
 }
 
-/**
- * Local-only switch for running existing specs with Settings → Experiments →
- * "Open windows faster" on: `CANOPY_E2E_RENDERER_CODE_CACHE_SCHEME=1` seeds
- * `rendererCodeCacheSchemeEnabled: true` before launch, so the app loads both
- * windows from the `app-renderer://bundle/` scheme through the same code path
- * a user's setting takes. CI never sets it; anything but `1` changes nothing.
- */
 export const RENDERER_CODE_CACHE_SCHEME_ENV =
   'CANOPY_E2E_RENDERER_CODE_CACHE_SCHEME';
 
-/** The renderer scheme's main window page (`@canopy/desktop-shared/lib/renderer-scheme`). */
 const RENDERER_SCHEME_MAIN_PAGE_URL = 'app-renderer://bundle/index.html';
 
 function rendererCodeCacheSchemeRequested(env) {
@@ -2653,15 +2362,6 @@ export function seedRendererCodeCacheScheme(userDataDir, env = process.env) {
   );
 }
 
-/**
- * With the switch on, Electron gets `--user-data-dir` inside the run's
- * profile. Chromium's origin-keyed storage, its code cache and the renderer
- * origin record live in `sessionData`, which E2E's later `userData` redirect
- * does not move; without this, an on run would migrate a profile that off
- * runs also use. Off, the args are unchanged, and `platformElectronArgs`
- * chooses the profile: the run's directory on macOS and Windows, its
- * `electron-profile` on Linux. A caller's own `--user-data-dir` wins.
- */
 function assertLinuxUiIdentity(options) {
   const uid = (options.uid ?? (() => process.getuid?.()))();
   const euid = (options.euid ?? (() => process.geteuid?.()))();
@@ -2682,10 +2382,6 @@ export function platformElectronArgs(
   options = {},
 ) {
   if ((options.platform ?? process.platform) !== 'linux') {
-    // Electron 45 writes a Session's cookies only inside Chromium's startup
-    // profile, and E2E moves `userData` to the run's directory only after
-    // ready. Starting Chromium there keeps browser logins across restarts.
-    // A caller's own `--user-data-dir` wins.
     const ownProfile = electronArgs.some((arg) =>
       arg.startsWith('--user-data-dir='),
     );
@@ -2787,11 +2483,6 @@ export function rendererCodeCacheSchemeElectronArgs(
   ];
 }
 
-/**
- * The main window's packaged page: `file://` as today, or the renderer
- * scheme when the launch seeded the experiment. A launch that falls back to
- * `file://` then fails to find its window, which is the point.
- */
 export function packagedMainWindowRendererUrl(
   mainEntryPath,
   env = process.env,
@@ -2799,7 +2490,6 @@ export function packagedMainWindowRendererUrl(
   return rendererCodeCacheSchemeRequested(env)
     ? RENDERER_SCHEME_MAIN_PAGE_URL
     : pathToFileURL(
-        // Electron resolves the main module's symlinks before computing __dirname.
         path.resolve(
           path.dirname(realpathSync(mainEntryPath)),
           '../renderer/index.html',
@@ -2810,8 +2500,6 @@ export function packagedMainWindowRendererUrl(
 export function seedCaptureColorMode(userDataDir, env = process.env) {
   const colorMode = env.CANOPY_E2E_CAPTURE_COLOR_MODE;
   if (colorMode !== 'light' && colorMode !== 'dark') return;
-  // A profile seeded since CAN-4472 reads colorMode from its client-local
-  // document, which wins over preferences.json.
   seedPreferencesColorMode(
     userDataDir,
     path.join(userDataDir, 'client-preferences.json'),
@@ -2861,19 +2549,7 @@ function seedPreferencesColorMode(
   );
 }
 
-/**
- * Launch the unpackaged Electron app for a spec.
- *
- * `options.rootPath` overrides the repository root used for both the main
- * bundle and the Electron process working directory (defaults to `repoRoot`).
- * A harness running against another checkout can therefore keep entrypoint and
- * process-relative resource resolution isolated to the same root. Production
- * launches resolve that root's existing `out/` bundle.
- * `options.showWindow: true` is reserved for a user-requested headed run;
- * ordinary launches force the BrowserWindow to remain hidden.
- */
 export function launchCanopy(options = {}) {
-  // Before anything is seeded, so a refused launch leaves the profile alone.
   if (process.platform === 'linux')
     assertPrivateLinuxSession(
       { ...process.env, ...options.env },
@@ -2895,21 +2571,6 @@ export function resolveLaunchRuntimeRoot(rootPath) {
   );
 }
 
-/**
- * Launch Canopy and wait for its first window to reach the interactive shell.
- * Lower-level startup, onboarding, and crash tests should keep using
- * `launchCanopy`; ordinary UI flows can use this helper without duplicating
- * first-window and driver readiness setup.
- *
- * A caller-provided `userDataDir` remains caller-owned if readiness fails.
- * Helper-created data roots are removed by `closeCanopy` after the supervised
- * process tree is reaped.
- */
-
-/**
- * Only main learns why a renderer died. Relay it to the test's stderr so a
- * `page.reload: Page crashed` failure names its cause in the job log.
- */
 async function relayRendererCrashes(electronApp) {
   electronApp.on('console', (message) => {
     const text = message.text();
@@ -2949,6 +2610,14 @@ export async function launchCanopyApp(
 }
 
 async function launchCanopyUnmeasured(options) {
+  if (
+    options.disableCodexPlugins === true &&
+    options.preserveProviderState === true
+  ) {
+    throw new Error(
+      'disableCodexPlugins requires the isolated provider state, not preserveProviderState',
+    );
+  }
   if ((options.platform ?? process.platform) === 'linux') {
     assertLinuxUiIdentity(options);
     if (options.userDataDir !== undefined)
@@ -2958,10 +2627,6 @@ async function launchCanopyUnmeasured(options) {
         options,
       );
   }
-  // Caller-owned paths must be rejected even when another launch prerequisite
-  // (such as a built E2E bundle) is absent. Besides keeping this safety guard
-  // independent from local build residue, it guarantees no validation path
-  // can inspect or prepare the live namespace first.
   if (options.userDataDir !== undefined) {
     assertLaunchDataRootsBeforeMutation(options.userDataDir, options.env);
   }
@@ -2992,8 +2657,6 @@ async function launchCanopyUnmeasured(options) {
   const userDataDir =
     options.userDataDir ??
     mkdtempSync(path.join(os.tmpdir(), 'canopy-electron-'));
-  // Reject unsafe caller-owned and override roots before any onboarding,
-  // provider-state, demo-workspace, or ordering seed can touch them.
   if (options.userDataDir === undefined) {
     assertLaunchDataRootsBeforeMutation(userDataDir, options.env);
   }
@@ -3012,7 +2675,6 @@ async function launchCanopyUnmeasured(options) {
     userDataDir,
     '.e2e-supervised-groups.ndjson',
   );
-  // The record closeCanopy({ retainDaemon }) writes before it quits the app.
   const supervisedRetainFile =
     options.retainDaemon === true && process.platform !== 'win32'
       ? path.join(userDataDir, '.e2e-supervised-retain.json')
@@ -3035,11 +2697,6 @@ async function launchCanopyUnmeasured(options) {
       ),
       options,
     );
-    // By default, suppress the onboarding wizard so existing UI tests don't
-    // have to dismiss it. Tests that want to exercise the onboarding flow
-    // itself can opt out with `freshOnboarding: true`. When the caller is
-    // reusing an existing user data dir (e.g. for a relaunch assertion) we
-    // never overwrite their state.
     if (!options.freshOnboarding) {
       seedOnboardingCompleted(userDataDir);
     }
@@ -3052,7 +2709,9 @@ async function launchCanopyUnmeasured(options) {
       ...options.env,
     });
     if (!options.preserveProviderState) {
-      prepareIsolatedProviderState(userDataDir);
+      prepareIsolatedProviderState(userDataDir, {
+        disableCodexPlugins: options.disableCodexPlugins === true,
+      });
     }
 
     demoSeed = options.seedDemoWorkspaces
@@ -3085,7 +2744,11 @@ async function launchCanopyUnmeasured(options) {
           [SUPERVISED_RETAIN_FILE_ENV]: supervisedRetainFile,
         }),
       },
-      { preserveProviderState: options.preserveProviderState === true },
+      {
+        preserveProviderState: options.preserveProviderState === true,
+        sharesClaudeFolderWithCoreDaemon:
+          options.sharesClaudeFolderWithCoreDaemon === true,
+      },
     );
     if (options.requirePosixTeardown)
       electronEnv[SUPERVISED_POSIX_TEARDOWN_ENV] = '1';
@@ -3128,8 +2791,6 @@ async function launchCanopyUnmeasured(options) {
       electronApp = await electron.launch({
         executablePath: supervisorEntryPath,
         cwd: runtimeRoot,
-        // Mock the macOS keychain so ad-hoc-signed test builds don't trigger
-        // the system "Keychain Not Found" dialog on every launch.
         args: [
           ...rendererPreloadArgs,
           ...electronArgs,
@@ -3138,12 +2799,12 @@ async function launchCanopyUnmeasured(options) {
           ...(options.applicationArgs ?? []),
         ],
         env: electronEnv,
-        // Playwright adds --no-sandbox to Linux Electron launches without this.
         chromiumSandbox: true,
         ...(options.recordVideoDir
           ? { recordVideo: { dir: options.recordVideoDir } }
           : {}),
       });
+      noteAppDataDir(electronApp.context(), userDataDir);
       if (options.requirePosixTeardown)
         registerElectronTerminalObservation(electronApp);
       if (preload) {
@@ -3184,7 +2845,6 @@ async function launchCanopyUnmeasured(options) {
       testInfo: options.testInfo ?? currentPlaywrightTestInfo(),
       intentionalDaemonFault: options.intentionalDaemonFault,
     });
-    // Diagnostics only: a failed relay must never fail the launch.
     await relayRendererCrashes(electronApp).catch(() => undefined);
     if (sidecar)
       sidecar.evidence = { ...sidecar.identity, pid: supervisedTreePid };
@@ -3221,6 +2881,7 @@ async function launchCanopyUnmeasured(options) {
       await cleanupFailedLaunch(electronApp, userDataDir, error, {
         reuseDir,
         keepRootsWithoutHandle: true,
+        boundaryRecord: options.boundaryRecord,
       });
     }
     if (sidecar) {
@@ -3282,12 +2943,6 @@ async function launchCanopyUnmeasured(options) {
   };
 }
 
-/**
- * Close a non-headless launch that failed, remove its data roots, and rethrow.
- * On Windows the roots are removed only after the observed launcher's `close`,
- * as in `closeCanopy`; if it does not close in time they are kept and the
- * failure names them.
- */
 export async function cleanupFailedLaunch(
   electronApp,
   userDataDir,
@@ -3295,6 +2950,7 @@ export async function cleanupFailedLaunch(
   {
     reuseDir = false,
     keepRootsWithoutHandle = false,
+    boundaryRecord,
     removeDataDir = removeTestDataDir,
     platform = process.platform,
     windowsLauncherCloseTimeoutMs = DEFAULT_WINDOWS_LAUNCHER_CLOSE_TIMEOUT_MS,
@@ -3315,12 +2971,15 @@ export async function cleanupFailedLaunch(
           throw new Error(
             `Electron shutdown unconfirmed; retained ${userDataDir} and ${userDataDir}-secure`,
           );
-        // Let close remove owned roots after confirmed shutdown, before it
-        // surfaces any evidence failures.
         await closeCanopy(electronApp, userDataDir, {
           keepUserData: reuseDir,
           removeDataDir,
         });
+        emitLaunchObservation(
+          boundaryRecord,
+          'failed-launch-teardown-confirmed',
+          {},
+        );
       },
     );
   const closeStartedAt = now();
@@ -3337,8 +2996,6 @@ export async function cleanupFailedLaunch(
       { wait, now, timeoutMs: windowsLauncherCloseTimeoutMs },
     );
     if (!launcherClosed) {
-      // Report the result seen at the deadline, even if the launcher closes
-      // while the failure is built.
       const observedAtDeadline = {
         ...terminalObservationSnapshot(terminalObservation),
         launcherOutput: terminalObservation.launcherOutput,
@@ -3393,7 +3050,6 @@ async function finalizeProductionSidecar(sidecar, pid) {
     );
 }
 
-/** Preserve both failures for the production adapter's mandatory teardown. */
 export async function closeWithRetainedFailures(close, cleanup, validate) {
   const failures = [];
   try {
@@ -3422,17 +3078,9 @@ export async function closeWithRetainedFailures(close, cleanup, validate) {
 }
 
 const DAEMON_DRY_RUN_EVIDENCE_TIMEOUT_MS = 2_000;
-// GA3's (CAN-5541) in-process answers to daemon-selected reads, wherever they
-// land in the snapshot: `daemon.fallback.<reason>`, and `daemon.bypassed` once
-// a latched failure skips the daemon, which a connection event can latch
-// without any read falling back first.
 const DAEMON_FALLBACK_COUNTER =
   /(?:^|\.)daemon\.(?:fallback(?:\.|$)|bypassed$)/;
 
-/**
- * Every nonzero numeric `daemon.fallback.*` or `daemon.bypassed` leaf, keyed
- * by its dotted path.
- */
 export function daemonFallbackCounters(snapshot) {
   const found = {};
   const visit = (value, at) => {
@@ -3447,10 +3095,6 @@ export function daemonFallbackCounters(snapshot) {
   return found;
 }
 
-// Register every Electron golden at launch, regardless of its name or lane.
-// Teardown then catches swallowed close errors and missing crash snapshots.
-// Capture and demo runs also use this harness but are outside the golden suite.
-/** @param {import('@playwright/test').TestInfo | undefined} testInfo */
 function requiresZeroDaemonFallbacks(testInfo) {
   if (!testInfo?.file) return false;
   const spec = path.relative(currentDirPath, testInfo.file);
@@ -3462,9 +3106,6 @@ function requiresZeroDaemonFallbacks(testInfo) {
   );
 }
 
-// Runs inside Electron main. Portal measures W5 work by resetting the shared
-// counters mid-launch. Save the bounded Files counters before each
-// reset, leaving the query's result and all other counter families alone.
 function observePortalResets({ app }) {
   const prior = { resets: 0, overflow: 0, route: {}, invocations: {} };
   const install = () => {
@@ -3477,8 +3118,6 @@ function observePortalResets({ app }) {
         reset(options) {
           const { counters } =
             globalThis.__CANOPY_FILES_MAIN_EVIDENCE__.snapshot();
-          // Keep invalid input visible across resets. Adding null or a
-          // negative count could otherwise yield a plausible total.
           prior.overflow +=
             Number.isSafeInteger(counters.overflow) && counters.overflow >= 0
               ? counters.overflow
@@ -3492,7 +3131,6 @@ function observePortalResets({ app }) {
       }),
     });
   };
-  // Main installs the E2E query before it creates the first app window.
   if (globalThis.__CANOPY_WORK_COUNTERS__) install();
   else app.once('browser-window-created', install);
   return prior;
@@ -3505,7 +3143,6 @@ async function readFilesEvidence(electronApp, launch) {
       globalThis.__CANOPY_FILES_MAIN_EVIDENCE__?.snapshot() ?? null;
     if (!snapshot?.counters?.route) return snapshot;
     const { counters } = snapshot;
-    // Keep malformed counts out of arithmetic and the JSON writer.
     if (!Number.isSafeInteger(counters.overflow) || counters.overflow < 0)
       counters.overflow = null;
     else if (saved) counters.overflow += saved.overflow;
@@ -3519,22 +3156,15 @@ async function readFilesEvidence(electronApp, launch) {
   }, prior);
 }
 
-// packages/core-platform endpoints: the daemon binds beside this probe name.
 const DAEMON_SOCKET_LIMIT = { darwin: 103, linux: 107 };
 
-/**
- * The data root's daemon socket probe length against the platform limit. The
- * host binds under the canonical data root, so a resolvable root is resolved.
- */
 export function daemonSocketBudget(userDataDir, platform = process.platform) {
   const limit = DAEMON_SOCKET_LIMIT[platform];
   if (typeof userDataDir !== 'string' || limit === undefined) return null;
   let root = userDataDir;
   try {
     root = realpathSync(userDataDir);
-  } catch {
-    // Already removed or never created: the lexical root is the best estimate.
-  }
+  } catch {}
   const bytes = Buffer.byteLength(path.join(root, 'runtime', '.000000000000'));
   return { bytes, limit, fits: bytes <= limit };
 }
@@ -3543,11 +3173,6 @@ const FILES_EVIDENCE_SOURCE = 'desktop-main-files-singleton-v1';
 const isRecord = (value) =>
   value !== null && typeof value === 'object' && !Array.isArray(value);
 
-/**
- * Why a snapshot is not `snapshotDesktopFilesEvidence`'s, or null. Before the
- * first Files read its route is null and its counters are zeroed, which is
- * valid: a launch need not read Files.
- */
 function filesEvidenceContractError(snapshot) {
   const problem = (() => {
     if (!isRecord(snapshot)) return 'no snapshot (missing evidence hook?)';
@@ -3570,7 +3195,6 @@ function filesEvidenceContractError(snapshot) {
     const { overflow } = snapshot.counters;
     if (!Number.isSafeInteger(overflow) || overflow < 0)
       return 'counters.overflow is not a count';
-    // A missed reset could erase a fallback even if the last read succeeded.
     if ((snapshot.counters.generation ?? 0) !== (snapshot.observedResets ?? 0))
       return 'Files counters reset without matching evidence';
     return null;
@@ -3581,7 +3205,6 @@ function filesEvidenceContractError(snapshot) {
   );
 }
 
-/** The dry-run line for one launch, from the Files counters. */
 function summarizeDaemonDryRunLaunch({
   snapshot,
   descriptorPresent,
@@ -3598,7 +3221,6 @@ function summarizeDaemonDryRunLaunch({
     evidenceError,
     evidenceInvalid,
     routeEnabled: snapshot?.route?.enabled ?? null,
-    // Reads the route sent to the daemon, which need its socket.
     daemonRouted: total('.daemon'),
     daemonServed: total('.daemon.served'),
     direct: total('.direct'),
@@ -3608,7 +3230,6 @@ function summarizeDaemonDryRunLaunch({
       ),
     ),
     fallbacks: daemonFallbackCounters(snapshot),
-    // Read without a cursor, the route journal lists no entries, only its total.
     routeEventsRecorded: snapshot?.route?.cursor?.sequence ?? 0,
     counters: snapshot?.counters ?? null,
   };
@@ -3619,15 +3240,12 @@ export const DAEMON_DRY_RUN_DIRECTORY = path.join(
   '.playwright',
   'daemon-dry-run',
 );
-// Set by the lane's global setup, so its teardown checks only that run's launches.
 export const DAEMON_DRY_RUN_ID_ENV = 'CANOPY_E2E_DAEMON_DRY_RUN_ID';
 
 export function daemonDryRunVerifierPath(directory, pid, runId) {
   return path.join(directory, `verifier-${pid}-${runId}`);
 }
 
-// Setup JSON survives teardown, and test.info() may already be gone during
-// worker cleanup. Defer only while the connected parent owns a live check.
 function hasDaemonDryRunVerifier(launch) {
   return (
     process.connected === true &&
@@ -3650,7 +3268,6 @@ function dryRunTestIdentity(testInfo) {
     : null;
 }
 
-// One file per runner process, so parallel workers never interleave lines.
 function appendDryRunLine(directory, prefix, record) {
   mkdirSync(directory, { recursive: true });
   appendFileSync(
@@ -3662,11 +3279,6 @@ function appendDryRunLine(directory, prefix, record) {
 const daemonDryRunLaunches = new WeakMap();
 const daemonDryRunEvidence = new WeakMap();
 
-/**
- * Registers the launch for the lane's fallback counter check and makes
- * every close of it, a spec's direct `electronApp.close()` included, record
- * its evidence first.
- */
 export function trackDaemonDryRunLaunch(
   electronApp,
   userDataDir,
@@ -3679,8 +3291,6 @@ export function trackDaemonDryRunLaunch(
 ) {
   const dryRun = isDaemonFilesDryRun(env);
   if (!dryRun && !requiresZeroDaemonFallbacks(testInfo)) return null;
-  // Annotations describe the fault for the report. Only this launch's
-  // reason can exempt it, and explicit Files dry runs always collect evidence.
   if (
     !dryRun &&
     typeof intentionalDaemonFault === 'string' &&
@@ -3707,8 +3317,6 @@ export function trackDaemonDryRunLaunch(
     test: dryRunTestIdentity(testInfo),
   });
   if (testInfo?.project?.name === 'portal') {
-    // Keep the accumulator in main, scoped to this launch. A failed hook
-    // cannot hide a reset: the generation check rejects incomplete evidence.
     launch.prior = electronApp
       .evaluateHandle(observePortalResets)
       .catch(() => null);
@@ -3722,11 +3330,6 @@ export function trackDaemonDryRunLaunch(
   return launch;
 }
 
-/**
- * Appends one JSON line per launch to the dry-run directory from Electron
- * main's Files evidence and the data root's daemon descriptor, read before
- * close. Unreadable evidence is recorded, never thrown.
- */
 async function recordDaemonDryRunLaunch(
   electronApp,
   userDataDir,
@@ -3753,7 +3356,6 @@ async function recordDaemonDryRunLaunch(
       }),
     ]);
   } catch (error) {
-    // Never empty: an empty reason would read as evidence that was read.
     evidenceError =
       String(error?.message ?? error ?? '') || 'Files evidence read failed';
   } finally {
@@ -3775,20 +3377,12 @@ async function recordDaemonDryRunLaunch(
       evidenceError: evidenceError ?? contractError,
       evidenceInvalid: contractError !== null,
     }),
-    // Spec-made data roots can be too deep for the daemon socket, which the
-    // lane's preflight of the launcher's own roots cannot see.
     socket: daemonSocketBudget(userDataDir, platform),
   };
   appendDryRunLine(directory, 'launches', record);
   return record;
 }
 
-/**
- * Reads a launch's evidence once, however many closes, kills or captures
- * reach it. When enabled, only the first close reports its failures, so
- * `closeCanopy` and the wrapped `electronApp.close()` it calls never report
- * them twice, and a kill or capture leaves them to the close that follows.
- */
 async function recordDaemonDryRunOnce(
   electronApp,
   userDataDir,
@@ -3811,15 +3405,12 @@ async function recordDaemonDryRunOnce(
         (error) => ({ record: null, error }),
       ),
     };
-    // A failed launch can reach closeCanopy without an app to key on.
     if (electronApp && typeof electronApp === 'object')
       daemonDryRunEvidence.set(electronApp, entry);
   }
   const outcome = await entry.settled;
   if (!report || !entry.reportPending) return { ...outcome, reports: false };
   entry.reportPending = false;
-  // Default goldens still have fixture cleanup after close (including
-  // retained daemons). Let global teardown fail them after that cleanup.
   const standalone = !hasDaemonDryRunVerifier(entry.launch);
   return {
     ...outcome,
@@ -3828,7 +3419,6 @@ async function recordDaemonDryRunOnce(
   };
 }
 
-/** The failures a close must report for its evidence: [before, after] close. */
 function daemonDryRunFailures(evidence) {
   if (!evidence?.reports) return [[], []];
   const { evidenceError, fallbacks = {} } = evidence.record ?? {};
@@ -3866,11 +3456,6 @@ async function closeWithDaemonDryRunEvidence(electronApp, close) {
   throwCloseFailures([...failures, ...after]);
 }
 
-/**
- * Wraps a way to end a launch other than a close, such as the harness's
- * `killAbruptly`, so a registered launch's evidence is read while the app
- * is still alive. Unregistered launches call `end` unchanged.
- */
 export function endingWithDaemonDryRunEvidence(electronApp, end) {
   return (...args) =>
     daemonDryRunLaunches.has(electronApp)
@@ -3878,14 +3463,6 @@ export function endingWithDaemonDryRunEvidence(electronApp, end) {
       : end(...args);
 }
 
-/**
- * For a spec that ends a launch itself (`process.kill(mainPid, 'SIGKILL')`,
- * `app.quit()`, `app.exit()`): reads its fallback counters while the app is
- * alive, since the lane teardown fails a launch whose evidence could only be
- * read after it exited. Call it right before the end: the first read is the
- * launch's only one. Never throws. Teardown checks the result, and explicit
- * dry runs also report at close. Resolves null for unregistered launches.
- */
 export async function captureDaemonDryRunEvidence(electronApp) {
   if (!daemonDryRunLaunches.has(electronApp)) return null;
   const { record } = await recordDaemonDryRunOnce(
@@ -3905,7 +3482,6 @@ export async function closeCanopy(electronApp, userDataDir, options = {}) {
       ? await recordDaemonDryRunOnce(electronApp, userDataDir, dryRunOptions)
       : null;
   const [before, after] = daemonDryRunFailures(evidence);
-  // Teardown runs even when the evidence could not be written.
   const failures = [...before];
   try {
     await closeCanopyUnrecorded(electronApp, userDataDir, options);
@@ -3950,14 +3526,9 @@ async function closeCanopyUnrecorded(electronApp, userDataDir, options) {
     async () => {
       const sidecar = productionSidecars.get(electronApp);
       const record = options.boundaryRecord;
-      // The selected fixture supplies its observer; the common launch harness
-      // stays independent of profile-test helpers and their filesystem imports.
       const observed = (stage, action) =>
         record?.observe ? record.observe(stage, action) : action();
       const supervisedTreePid = supervisedTree?.pid;
-      // CAN-5862: keep the daemon (and its runs) running after the app
-      // quits. The app still closes when retention can't be recorded; the
-      // failure is reported after it.
       let retainError;
       if (retainDaemon) {
         try {
@@ -3997,8 +3568,6 @@ async function closeCanopyUnrecorded(electronApp, userDataDir, options) {
           waitFor(2_000, null, { ref: false }),
         ]);
       }
-      // A Windows terminal failure reports these steps, so the next run shows
-      // whether the harness forced Electron or its launcher.
       const closeSteps = [];
       const closeStartedAt = now();
       const trace = (event, detail = {}) => {
@@ -4023,15 +3592,6 @@ async function closeCanopyUnrecorded(electronApp, userDataDir, options) {
       let expiredLauncherObservation;
       const close = async () => {
         if (platform === 'win32' && supervisedTreePid !== undefined) {
-          // Playwright closes Electron by calling app.quit() and then waiting
-          // for the process it launched. In this harness that process is the
-          // Windows supervisor wrapper, so a blocked app quit leaves
-          // Playwright waiting on the wrapper indefinitely. Forcing that
-          // wrapper with taskkill can deliver a console-control termination to
-          // the surrounding Windows test task. Ask the actual Electron process
-          // to quit first, then use Electron's direct exit only if shutdown
-          // hooks remain blocked. The supervisor observes the target exit and
-          // reaps its owned descendants without signaling the test controller.
           await electronApp
             .evaluate(({ app }) => app.quit())
             .catch(() => undefined);
@@ -4092,15 +3652,10 @@ async function closeCanopyUnrecorded(electronApp, userDataDir, options) {
           trace('reap-complete');
           return result;
         } else if (supervisedTreePid !== undefined) {
-          // A successful Playwright close means Electron has exited; the
-          // supervisor and its watchdog own any remaining descendants. Do not
-          // act on the old numeric PID: Windows can immediately reuse it for
-          // an unrelated process in this test task.
           trace('reap-skipped-retired-windows-pid');
         }
       };
       const cleanup = async () => {
-        // Reap a hung app first, but let a cleanly exiting launcher finish.
         const waitBeforeReap =
           requireLauncherExit &&
           terminalObservation &&
@@ -4110,17 +3665,11 @@ async function closeCanopyUnrecorded(electronApp, userDataDir, options) {
           terminalObservation &&
           (requireLauncherExit || (platform === 'win32' && !sidecar))
         ) {
-          // The terminal check below and the data-root removal both need the
-          // supervisor to have finished its cleanup.
           const startedAt = now();
           const launcherClosed = await waitForElectronTerminalResult(
             terminalObservation,
             { wait, now, timeoutMs: windowsLauncherCloseTimeoutMs },
           );
-          // An open launcher means its supervisor may still be cleaning up
-          // and using the data roots. Keep them for diagnosis and fail with
-          // the result seen at the deadline, even if the launcher closes
-          // before validation.
           if (!launcherClosed) {
             expiredLauncherObservation = {
               ...terminalObservationSnapshot(terminalObservation),
@@ -4206,8 +3755,6 @@ async function closeCanopyUnrecorded(electronApp, userDataDir, options) {
         if (retainError) throw retainError;
         return;
       }
-      // Preserve ordinary E2E teardown behavior; the retained-failure branch is
-      // specific to the mandatory production sidecar ownership protocol.
       try {
         await close();
       } finally {

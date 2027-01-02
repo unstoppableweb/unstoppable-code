@@ -45,13 +45,8 @@ import { REMOTE_CONTROL_PULL_REQUEST_CHECK_EXECUTION_STATES } from '@canopy/prot
 import { getWorkspaceItem } from './workspace-cli-reads';
 import { workspaceWorktreeCheckoutRootName } from './worktree-checkout-roots';
 import { cliRecordFileExists, readCliRecordFile } from './cli-record-images';
-import { listCodeGraphWorktreeRepositories } from '@canopy/code-graph/host/worktree-repositories';
-import type { CodeGraphRepositoryInput } from '@canopy/code-graph/types/code-graph';
 import { listExecutionSummaries } from '@canopy/execution-engine/node/pipelines/executor/execution-state';
 import { settleAll } from './detached-work';
-
-// CLI reads of worktree lists, paths and diff stats. Writers live in
-// ./worktree-service; this module must not import it.
 
 const execFileAsync = promisify(execFile);
 
@@ -74,11 +69,6 @@ export function getWorktreesFilePath(workspaceId: string): string {
   return path.join(getWorkspaceDir(workspaceId), 'worktrees.json');
 }
 
-/**
- * The workspace's checkout directory for a worktree, under the root its
- * manifest records (read through `workspace-cli-reads` before any path is
- * derived); see `./worktree-checkout-roots`.
- */
 function getWorktreeCheckoutDir(
   workspaceId: string,
   worktreeId: string,
@@ -138,12 +128,8 @@ export async function runGit(
     signal,
     timeout: timeoutMs,
     maxBuffer: 1024 * 1024 * 8,
-    // Ignored off Windows; a platform read here would be a new
-    // platform-boundary site.
     windowsHide: true,
   });
-  // execFile rejects on abort before the child closes. Recovery must wait for
-  // the actual Git child, not mistake promise rejection for process completion.
   const closed = new Promise<void>((resolve) =>
     pending.child.once('close', () => resolve()),
   );
@@ -517,7 +503,6 @@ function normalizePrMergeQueueStatus(
   ) {
     return undefined;
   }
-  // A phase only describes a queued PR; one from a newer build reads as unknown.
   let phase: PrMergeQueuePhase | undefined;
   if (value.inQueue && typeof value.phase === 'string') {
     phase = isPrMergeQueuePhase(value.phase) ? value.phase : 'unknown';
@@ -544,8 +529,6 @@ function normalizeCheckDetail(value: unknown): CheckDetail | null {
   if (typeof value.detailsUrl !== 'string' && value.detailsUrl !== null) {
     return null;
   }
-  // The detailed state is optional: an unknown or malformed one is dropped
-  // without discarding the otherwise valid row.
   return {
     name: value.name,
     status: value.status,
@@ -730,13 +713,6 @@ export async function readWorktrees(
   }
 }
 
-/**
- * The reference a CLI worktree argument names: the worktree's UUID or name,
- * matched against the workspace's list file only (no Git or record
- * hydration). A miss, including an unreadable list, is the existing
- * not-found error. A workspace with no list file (unknown or never used)
- * passes the reference through, so the command reports it as before.
- */
 export async function resolveWorktreeCliReference(
   workspaceId: string,
   reference: string,
@@ -769,10 +745,6 @@ interface MultiRepoGitEntry {
   worktreePath: string;
 }
 
-/**
- * The source repository and every member, each with its checkout path.
- * Members sharing a repository name the same checkout, at their owner's folder.
- */
 export function multiRepoMemberEntries(
   workspace: SidebarItem & { type: 'multi-repo' },
   worktreeId: string,
@@ -793,7 +765,6 @@ export function multiRepoMemberEntries(
   );
 }
 
-/** The source repository and one entry per member repository: its owner's. */
 export function multiRepoCheckoutEntries(
   workspace: SidebarItem & { type: 'multi-repo' },
   worktreeId: string,
@@ -841,9 +812,6 @@ export interface WorktreeCliRepoEntry {
   repoPath: string;
 }
 
-// Mirrors the Electron-only `isGitRepo` (`apps/desktop-app/src/main/lib/git.ts`)
-// using this file's own git runner. A nonexistent dir fails the spawn and
-// reports `false`, same as the Electron helper.
 async function isGitRepoDir(dir: string): Promise<boolean> {
   try {
     await runGit(['rev-parse', '--git-dir'], dir);
@@ -853,64 +821,6 @@ async function isGitRepoDir(dir: string): Promise<boolean> {
   }
 }
 
-/**
- * The repositories a worktree's code graph lists, for the CLI: the listing
- * Electron main and the core daemon use, with the layout from the workspace
- * record, so every host graphs a checkout under the same repository ids
- * (CAN-6010).
- */
-export async function listWorktreeCliCodeGraphRepositories(
-  workspaceId: string,
-  worktreePath: string,
-): Promise<{ multiRepo: boolean; listed: CodeGraphRepositoryInput[] }> {
-  const workspace = await getWorkspaceItem(workspaceId);
-  const multiRepo = workspace.type === 'multi-repo';
-  const listed = await listCodeGraphWorktreeRepositories(
-    worktreePath,
-    {
-      multiRepo,
-      hasSourceRepo: multiRepo && Boolean(workspace.sourceRepoPath),
-    },
-    isGitRepoDir,
-  );
-  if (workspace.type !== 'multi-repo') return { multiRepo, listed };
-  // The ids are the shared listing's; the order stays the configured one,
-  // so a command without --repo still targets the first configured
-  // repository. Unconfigured directories keep their listed order, last.
-  const configured = new Map(
-    workspace.repos.map((repo, index) => [repo.id, index]),
-  );
-  const rank = (repository: CodeGraphRepositoryInput): number =>
-    repository.repoId === WORKSPACE_ROOT_REPO_ID
-      ? -1
-      : (configured.get(repository.repoId) ?? configured.size);
-  return {
-    multiRepo,
-    listed: [...listed].sort((a, b) => rank(a) - rank(b)),
-  };
-}
-
-/**
- * CLI-safe repo enumeration for an *existing* worktree, mirroring the
- * Electron-only `listWorkspaceWorktreeRepoEntries`
- * (`apps/desktop-app/src/main/lib/worktree-repo-entries.ts`) contract of
- * `{ repoId, repoName, repoPath }` entries. The Electron helper cannot be
- * imported from the CLI (it depends on `readWorkspaceConfig`/`isGitRepo`,
- * both Electron-main-only), so this rebuilds the same semantics from this
- * file's existing path helpers and static `workspace.repos` config:
- *
- * - The workspace-root entry appears when the workspace is source-backed OR
- *   the worktree root itself is a git repo (Electron's `isGitRepo` fallback).
- * - Child repo entries are skipped when their computed checkout dir is
- *   missing on disk — Electron discovers children via `readdir`, so a repo
- *   without a checkout never appears there either.
- *
- * Single-repo and cowork workspaces have no distinct child repos and return
- * an empty array; callers that need a single implicit root repository should
- * fall back to `WORKSPACE_ROOT_REPO_ID` plus the worktree's own path, exactly
- * like the Electron-side `resolveRepositories` helper in
- * `apps/desktop-app/src/main/canopy-tools/code-graph-runtime.ts` does.
- */
 export async function listWorktreeCliRepoEntries(
   workspaceId: string,
   worktreeId: string,
@@ -1019,8 +929,6 @@ export async function getWorktreeCliRecord(
   worktreeId: string,
 ): Promise<WorktreeCliRecord> {
   const workspace = await getWorkspaceItem(workspaceId);
-  // A saved target, such as a child pipeline step's, may name the row by the
-  // ID it had before the UUID switch.
   const worktree = (await readWorktrees(workspaceId)).find((candidate) =>
     isSavedReferenceOfWorktreeRow(candidate, worktreeId),
   );

@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { SelectionRefOwnerSchema } from '../../../plugins/selection-ref-owner';
 import { CanopyRequestMetadataSchema } from '../../common';
 import {
   CanopyJsonValueSchema,
@@ -33,8 +34,6 @@ export const PLUGIN_WRITE_HARNESSES = [
   'copilot',
   'opencode',
 ] as const satisfies readonly HarnessCompatibilityHarness[];
-// Compile-time parity with `ITEM_INSTALL_HARNESSES`' harness type: adding a
-// harness there fails typecheck here until the wire enum lists it.
 type UnlistedWriteHarness = Exclude<
   HarnessCompatibilityHarness,
   (typeof PLUGIN_WRITE_HARNESSES)[number]
@@ -69,59 +68,28 @@ export const PluginWriteStandInCandidateSchema = z.strictObject({
   name: z.string().min(1).max(80),
   curatedKey: z.string().min(1).max(200).optional(),
 });
-export type PluginWriteStandInCandidate = z.output<
-  typeof PluginWriteStandInCandidateSchema
->;
 
-/**
- * Originating caller of a plugin write (CAN-9911): the desktop window or the
- * paired Remote Control device whose IPC call Electron main forwards. The
- * daemon session is main's proven peer, so without this the host would see
- * only main. Main fills it from the IPC sender itself, never from renderer
- * input; the daemon checks it against the session and the `remote` flag and
- * declines `core.catalog.pluginWrite.originRejected` before any effect when
- * main's peer may not assert it. It names a caller and carries no grants.
- */
 export const PluginWriteOriginSchema = z.discriminatedUnion('kind', [
   z.strictObject({
     kind: z.literal('window'),
-    /** Main's window client instance, `electron-web-contents:<id>`. */
     clientInstanceId: z.string().min(1).max(64),
   }),
   z.strictObject({
     kind: z.literal('remoteDevice'),
-    /** The paired controller device behind the Remote Control bridge. */
     deviceId: z.string().min(1).max(256),
-    /** The bridge's client instance, `remote-bridge:<id>`. */
     clientInstanceId: z.string().min(1).max(64),
   }),
 ]);
 export type PluginWriteOrigin = z.output<typeof PluginWriteOriginSchema>;
 
-/**
- * The optional `revision` param of the four marketplace writes: minor
- * revision 2, `CORE_CATALOG_PLUGIN_MARKETPLACE_ROW_REVISION` in
- * `plugin-write-operations.ts` (CAN-9911 T07). The literal stays here so Electron
- * main can read that constant without bundling these schemas.
- */
 const MarketplaceRowRevisionSchema = z.literal(2).optional();
 
-/**
- * One field of a catalog row a write op returns. The T03 store commits rows
- * whose fields reach {@link WORKER_CATALOG_CACHE_LIMITS}, far past the
- * 32 KiB {@link CanopyJsonValueSchema} admits, so a reply bounded any tighter
- * would refuse a row the store already committed (CAN-9911 T07). Host-form
- * paths can be longer than their portable form, so each field gets the whole
- * document's bound, not the store's per-field one.
- */
 const CatalogRowValueSchema = canopyJsonValueSchemaWithin(
   WORKER_CATALOG_CACHE_LIMITS.documentBytes,
 );
 
-/** A plugin row inside a marketplace row: the store's own nesting. */
 const CatalogRowPluginSchema = z.object({}).catchall(CatalogRowValueSchema);
 
-/** Portable record envelope for a marketplace row returned by write ops. */
 export const PluginWriteMarketplaceRecordSchema = z
   .object({
     id: z.string(),
@@ -130,7 +98,6 @@ export const PluginWriteMarketplaceRecordSchema = z
   })
   .catchall(CatalogRowValueSchema);
 
-/** Portable record envelope for a plugin row returned by write ops. */
 export const PluginWritePluginRecordSchema = z
   .object({
     name: z.string(),
@@ -138,7 +105,6 @@ export const PluginWritePluginRecordSchema = z
   })
   .catchall(CanopyJsonValueSchema);
 
-/** Portable record envelope for a plugins cache snapshot. */
 export const PluginWriteCacheRecordSchema = z
   .object({
     version: z.number().int(),
@@ -146,7 +112,6 @@ export const PluginWriteCacheRecordSchema = z
   })
   .catchall(CatalogRowValueSchema);
 
-/** Portable record envelope for per-harness install states. */
 export const PluginWriteHarnessInstallsRecordSchema = z
   .object({
     version: z.number().int(),
@@ -154,7 +119,6 @@ export const PluginWriteHarnessInstallsRecordSchema = z
   })
   .catchall(CanopyJsonValueSchema);
 
-/** Shared IPCResult-compatible envelope for marketplace/plugin write replies. */
 function writeOutcomeSchema<T extends z.ZodType>(
   dataSchema: T,
 ): z.ZodObject<
@@ -174,14 +138,8 @@ function writeOutcomeSchema<T extends z.ZodType>(
     .catchall(CanopyJsonValueSchema);
 }
 
-// --- 1. core.catalog.pluginMarketplace.add ---------------------------------
-
 export const CatalogPluginMarketplaceAddParamsSchema = z.strictObject({
   repo: z.string().min(1).max(2048),
-  /**
-   * Revision 3 (CAN-9911 A2): the share ref naming this marketplace. The
-   * daemon checks it names `repo` and records it before any fetch.
-   */
   fromShare: CanopyJsonValueSchema.optional(),
   revision: MarketplaceRowRevisionSchema,
   _meta: KeyedMetaSchema,
@@ -202,8 +160,6 @@ export type CatalogPluginMarketplaceAddResult = z.output<
   typeof CatalogPluginMarketplaceAddResultSchema
 >;
 
-// --- 2. core.catalog.pluginMarketplace.remove ------------------------------
-
 export const CatalogPluginMarketplaceRemoveParamsSchema = z.strictObject({
   id: IdSchema,
   providers: PluginProvidersSchema.optional(),
@@ -218,7 +174,6 @@ export const CatalogPluginMarketplaceRemoveResultSchema = writeOutcomeSchema(
   z
     .object({
       marketplaceId: z.string(),
-      /** The retained row, or null once the row is deleted. */
       marketplace: PluginWriteMarketplaceRecordSchema.nullable().optional(),
       removedProviders: z.array(PluginProviderSchema),
     })
@@ -227,8 +182,6 @@ export const CatalogPluginMarketplaceRemoveResultSchema = writeOutcomeSchema(
 export type CatalogPluginMarketplaceRemoveResult = z.output<
   typeof CatalogPluginMarketplaceRemoveResultSchema
 >;
-
-// --- 3. core.catalog.pluginMarketplace.update ------------------------------
 
 export const CatalogPluginMarketplaceUpdateParamsSchema = z.strictObject({
   id: IdSchema,
@@ -245,8 +198,6 @@ export const CatalogPluginMarketplaceUpdateResultSchema = writeOutcomeSchema(
 export type CatalogPluginMarketplaceUpdateResult = z.output<
   typeof CatalogPluginMarketplaceUpdateResultSchema
 >;
-
-// --- 4. core.catalog.pluginMarketplace.refresh -----------------------------
 
 export const CatalogPluginMarketplaceRefreshParamsSchema = z.strictObject({
   providerUpdates: z.enum(['always', 'if-stale']).optional(),
@@ -265,16 +216,10 @@ export type CatalogPluginMarketplaceRefreshResult = z.output<
   typeof CatalogPluginMarketplaceRefreshResultSchema
 >;
 
-/** A marketplace row exactly as version 1 declared it. */
 const Revision1MarketplaceRecordSchema = z
   .object({ id: z.string(), name: z.string() })
   .catchall(CanopyJsonValueSchema);
 
-/**
- * The four marketplace replies exactly as version 1 declared them (CAN-9911
- * T07): what a caller that sends no `revision` validates against. The host
- * checks a reply against these before it answers such a caller.
- */
 export const CATALOG_PLUGIN_MARKETPLACE_REVISION1_RESULT_SCHEMAS = {
   'core.catalog.pluginMarketplace.add': writeOutcomeSchema(
     z
@@ -305,21 +250,12 @@ export const CATALOG_PLUGIN_MARKETPLACE_REVISION1_RESULT_SCHEMAS = {
   ),
 } as const;
 
-// --- 5. core.catalog.plugin.installExternal --------------------------------
-
 export const CatalogPluginInstallExternalParamsSchema = z.strictObject({
   marketplaceId: IdSchema,
   pluginName: NameSchema,
-  /**
-   * For a local caller, the external source URL to clone. For a remote
-   * principal (`remote: true`), either empty (`''`, meaning "the source stored
-   * on this computer") or a URL matching the stored source; never cloned
-   * directly without passing the stored-source & SSRF gate.
-   */
   sourceUrl: z.string().max(4096),
   remote: z.boolean(),
   asCompanion: z.boolean().optional(),
-  /** Main imports have no window. Strict imports take the remote source gate. */
   origin: z.discriminatedUnion('kind', [
     ...PluginWriteOriginSchema.options,
     z.strictObject({ kind: z.literal('main'), strict: z.boolean() }),
@@ -336,8 +272,6 @@ export const CatalogPluginInstallExternalResultSchema = writeOutcomeSchema(
 export type CatalogPluginInstallExternalResult = z.output<
   typeof CatalogPluginInstallExternalResultSchema
 >;
-
-// --- 6. core.catalog.plugin.installBuiltIn ---------------------------------
 
 export const CatalogPluginInstallBuiltInParamsSchema = z.strictObject({
   marketplaceId: IdSchema,
@@ -361,17 +295,6 @@ export type CatalogPluginInstallBuiltInResult = z.output<
   typeof CatalogPluginInstallBuiltInResultSchema
 >;
 
-// --- 7. core.catalog.plugin.installForHarnesses ----------------------------
-
-/**
- * The harnesses a verified native copy serves instead of the item (CAN-9832
- * fix 2), read by Electron main from the companion rule over its served
- * catalog (CAN-9911). The core records each one `skipped` and never stages
- * it. Absent: every harness is staged. Optional within revision 2: only a
- * daemon that hosts these writes reads it, and main never runs them in
- * process, so a daemon without the host refuses either way.
- */
-/** When a caller's harness write began, as an ISO timestamp (CAN-9911). */
 const HarnessStartedAtSchema = z
   .string()
   .min(1)
@@ -390,14 +313,8 @@ export const CatalogPluginInstallForHarnessesParamsSchema = z.strictObject({
   mode: z.enum(['add', 'catch-up']).optional(),
   standIn: PluginWriteStandInCandidateSchema.optional(),
   companionServed: CompanionServedSchema.optional(),
-  /**
-   * When the caller's Add began, before its own set-up checks (CAN-9911): an
-   * uninstall of the item the core saw at or after it wins, and the Add
-   * writes nothing. Absent: when the core starts it.
-   */
   startedAt: HarnessStartedAtSchema.optional(),
   remote: z.boolean(),
-  /** Must agree with `remote`: a `remoteDevice` origin iff `remote: true`. */
   origin: PluginWriteOriginSchema,
   _meta: KeyedMetaSchema,
 });
@@ -412,23 +329,15 @@ export type CatalogPluginInstallForHarnessesResult = z.output<
   typeof CatalogPluginInstallForHarnessesResultSchema
 >;
 
-// --- 8. core.catalog.plugin.retryHarnessInstall ----------------------------
-
 export const CatalogPluginRetryHarnessInstallParamsSchema = z.strictObject({
   item: PluginWriteHarnessItemRefSchema,
   harness: PluginHarnessSchema,
   companionServed: CompanionServedSchema.optional(),
-  /** When the caller's Try again began, before its repair: a later uninstall wins. */
   startedAt: HarnessStartedAtSchema.optional(),
-  /** Remote callers re-check installs but never trigger fetching a plugin source. */
   remote: z.boolean(),
-  /** Must agree with `remote`: a `remoteDevice` origin iff `remote: true`. */
   origin: PluginWriteOriginSchema,
   _meta: KeyedMetaSchema,
 });
-export type CatalogPluginRetryHarnessInstallParams = z.output<
-  typeof CatalogPluginRetryHarnessInstallParamsSchema
->;
 
 export const CatalogPluginRetryHarnessInstallResultSchema = z.strictObject({
   record: PluginWriteHarnessInstallsRecordSchema,
@@ -437,9 +346,6 @@ export type CatalogPluginRetryHarnessInstallResult = z.output<
   typeof CatalogPluginRetryHarnessInstallResultSchema
 >;
 
-// --- 8b. core.catalog.plugin.harnessRecords.update -------------------------
-
-/** At most this many items one resync names (CAN-9911). */
 export const PLUGIN_HARNESS_RESYNC_ITEMS_MAX = 512;
 
 const PluginItemRefSchema = z.strictObject({
@@ -448,7 +354,6 @@ const PluginItemRefSchema = z.strictObject({
   pluginName: NameSchema,
 });
 
-/** A record key, as `harnessInstallItemKey` spells it. */
 const HarnessRecordKeySchema = z.string().min(1).max(1024);
 
 const HarnessRecordCompanionSchema = z.strictObject({
@@ -456,15 +361,6 @@ const HarnessRecordCompanionSchema = z.strictObject({
   harnesses: PluginHarnessesSchema.min(1),
 });
 
-/**
- * One change to the per-harness install records (CAN-9911): the core daemon
- * is their one writer, so every record write main used to make in process is
- * one of these. `resync` checks each named item against the copy now
- * installed (after an update), `releaseLinks` lets every other item go of a
- * plugin added on its own, `linkCompanions` links the native copies one Add
- * installed, and `forget` ends an uninstall (keeping only the links named in
- * `keep`, or every link).
- */
 export const PluginHarnessRecordChangeSchema = z.discriminatedUnion('kind', [
   z.strictObject({
     kind: z.literal('resync'),
@@ -485,7 +381,6 @@ export const PluginHarnessRecordChangeSchema = z.discriminatedUnion('kind', [
     kind: z.literal('linkCompanions'),
     item: PluginItemRefSchema,
     companions: z.array(HarnessRecordCompanionSchema).min(1).max(4),
-    /** When the Add that installed the copies began: a later uninstall wins. */
     startedAt: HarnessStartedAtSchema.optional(),
   }),
   z.strictObject({
@@ -502,15 +397,7 @@ export const CatalogPluginHarnessRecordsUpdateParamsSchema = z.strictObject({
   change: PluginHarnessRecordChangeSchema,
   _meta: KeyedMetaSchema,
 });
-export type CatalogPluginHarnessRecordsUpdateParams = z.output<
-  typeof CatalogPluginHarnessRecordsUpdateParamsSchema
->;
 
-/**
- * `record`: the item's record after `linkCompanions` (`null` when the item
- * has none). `removed`: whether `forget` took the record off the disk.
- * `synced`: how many items `resync` rewrote.
- */
 export const CatalogPluginHarnessRecordsUpdateResultSchema = z.strictObject({
   record: PluginWriteHarnessInstallsRecordSchema.nullable().optional(),
   removed: z.boolean().optional(),
@@ -519,8 +406,6 @@ export const CatalogPluginHarnessRecordsUpdateResultSchema = z.strictObject({
 export type CatalogPluginHarnessRecordsUpdateResult = z.output<
   typeof CatalogPluginHarnessRecordsUpdateResultSchema
 >;
-
-// --- 9. core.catalog.plugin.codexCompat.setDisabled ------------------------
 
 export const CatalogPluginCodexCompatSetDisabledParamsSchema = z.strictObject({
   marketplaceId: IdSchema,
@@ -539,8 +424,6 @@ export type CatalogPluginCodexCompatResult = z.output<
   typeof CatalogPluginCodexCompatResultSchema
 >;
 
-// --- 10. core.catalog.plugin.codexCompat.prepare ---------------------------
-
 export const CatalogPluginCodexCompatPrepareParamsSchema = z.strictObject({
   marketplaceId: IdSchema,
   pluginName: NameSchema,
@@ -549,8 +432,6 @@ export const CatalogPluginCodexCompatPrepareParamsSchema = z.strictObject({
 export type CatalogPluginCodexCompatPrepareParams = z.output<
   typeof CatalogPluginCodexCompatPrepareParamsSchema
 >;
-
-// --- 11. core.catalog.recommendedPlugins.apply -----------------------------
 
 const RecommendationKeyListSchema = z
   .array(z.string().min(1).max(512))
@@ -563,18 +444,15 @@ export const CatalogRecommendedPluginsApplyParamsSchema = z.strictObject({
   selectedKeys: RecommendationKeyListSchema,
   optOutKeys: RecommendationKeyListSchema.optional(),
   clearOptOutKeys: RecommendationKeyListSchema.optional(),
-  /** The window or paired device the selection is applied for. */
   origin: PluginWriteOriginSchema,
   _meta: KeyedMetaSchema,
 });
-export type CatalogRecommendedPluginsApplyParams = z.output<
-  typeof CatalogRecommendedPluginsApplyParamsSchema
->;
 
 export const CatalogRecommendedPluginsApplyItemResultSchema = z
   .object({
     key: z.string(),
     status: z.enum(['installed-and-selected', 'selected', 'skipped', 'error']),
+    installedItem: PluginWriteHarnessItemRefSchema.optional(),
     message: z.string().optional(),
   })
   .catchall(CanopyJsonValueSchema);
@@ -584,12 +462,14 @@ export const CatalogRecommendedPluginsSelectionResultSchema = z
     collectionIds: z.array(z.string()),
     skillRefs: z.array(
       z.strictObject({
+        owner: SelectionRefOwnerSchema.optional(),
         sourceId: z.string(),
         skillName: z.string(),
       }),
     ),
     pluginRefs: z.array(
       z.strictObject({
+        owner: SelectionRefOwnerSchema.optional(),
         marketplaceId: z.string(),
         pluginName: z.string(),
       }),
@@ -597,6 +477,7 @@ export const CatalogRecommendedPluginsSelectionResultSchema = z
     mcpServerRefs: z
       .array(
         z.strictObject({
+          owner: SelectionRefOwnerSchema.optional(),
           serverId: z.string(),
           configId: z.string(),
         }),

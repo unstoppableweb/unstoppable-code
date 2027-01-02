@@ -9,60 +9,36 @@ import type {
 import type { PipelineDocumentLocator } from '@/lib/pipelineDocument';
 import type { PipelineEditDeepLink } from '@/stores/navigationStore';
 
-/**
- * What a "New" automation starts from (CAN-4072). The worktree side panel
- * seeds its project, and the worktree the automation targets when it has one.
- */
 export type AutomationDraftSeed =
   | {
       readonly projectId: string;
       readonly isCowork: boolean;
       readonly existingWorktreeId?: string;
-      /** Prefill from a repeated Home task (CAN-4009). */
       readonly name?: string;
       readonly prompt?: string;
     }
-  /**
-   * A schedule from the Designer's trigger card (CAN-4224): its name and
-   * whether it repeats or runs once. The person picks the workflow in the
-   * form's own picker, which sets up its inputs, model aliases and plugins.
-   */
   | {
       readonly name: string;
       readonly trigger: 'cron' | 'one_time';
     }
-  /**
-   * New workflow in a Bot workspace's side panel (BOTS-19): a prompt that
-   * runs in that Bot, in a new task each run (BOTS-15).
-   */
   | { readonly botId: string };
 
-/** Fields every edit target carries, whatever it edits. */
 export interface WorkflowEditTargetCommon {
-  /** Section the shell shows; unset opens Definition. */
   section?: WorkflowEditSection;
-  /**
-   * Item the shell's Back reopens. It wins over a pipeline's own return
-   * fields, and a chain resolves one level per Back.
-   */
   returnTo?: WorkflowEditTarget;
 }
 
-/**
- * The item the Workflows edit shell shows (CAN-4072). A pipeline with a null
- * `pipelineId` and no `sharedRemoteId` is a new draft, and its `draftKey`
- * tells two drafts apart.
- */
 export type WorkflowEditTarget =
   | (WorkflowEditTargetCommon &
       PipelineEditDeepLink & {
         kind: 'pipeline';
         draftKey?: string;
-        /**
-         * A workflow page's schedule to expand on its Trigger section
-         * (CAN-5782). Not part of the item's identity.
-         */
         focusScheduleId?: string;
+        focusSendStep?: {
+          jobId: string;
+          stepIndex: number;
+          activityId: string;
+        };
       })
   | (WorkflowEditTargetCommon & { kind: 'automation'; activityId: string })
   | (WorkflowEditTargetCommon & {
@@ -73,13 +49,11 @@ export type WorkflowEditTarget =
   | (WorkflowEditTargetCommon & {
       kind: 'shared-automation';
       remoteId: string;
-      /** The Library row's name, shown while the share loads. */
       name?: string;
     });
 
 let draftSequence = 0;
 
-/** A draft key no earlier call returned, so each New opens a fresh draft. */
 export function newWorkflowDraftKey(): string {
   draftSequence += 1;
   return `draft-${Date.now().toString(36)}-${draftSequence.toString(36)}`;
@@ -91,7 +65,6 @@ function isNewPipelineDraft(
   return target.pipelineId === null && !target.sharedRemoteId;
 }
 
-/** Whether the target is an item that has not been saved yet. */
 export function isWorkflowEditDraft(target: WorkflowEditTarget): boolean {
   if (target.kind === 'automation-draft') return true;
   return target.kind === 'pipeline' && isNewPipelineDraft(target);
@@ -186,12 +159,6 @@ export function acknowledgeRememberedWorkflowDraftReconciliation(
   }
 }
 
-/**
- * Records that a draft key has been promoted to a saved workflow under
- * `ownerKey` (CAN-8244 phase 02b), so restoring that draft key from
- * navigation history or `returnTo` opens the saved workflow rather than a
- * blank draft editor.
- */
 export function recordPromotedWorkflowDraft(
   draftKey: string,
   savedTarget: Extract<WorkflowEditTarget, { kind: 'pipeline' }>,
@@ -217,10 +184,6 @@ export function recordPromotedWorkflowDraft(
   }
 }
 
-/**
- * Resolves a previously promoted draft target (and its `returnTo` chain) back
- * to its saved workflow identity for `ownerKey`.
- */
 export function resolvePromotedWorkflowDraftTarget(
   target: WorkflowEditTarget,
   ownerKey: string,
@@ -235,8 +198,6 @@ export function resolvePromotedWorkflowDraftTarget(
     target.draftKey !== undefined
   ) {
     const pending = findWorkflowDraftReconciliation(ownerKey, target.draftKey);
-    // Reopen the saved document while the receipt keeps its chat and
-    // acknowledgement bound to the original draft key.
     const promoted:
       | Extract<WorkflowEditTarget, { kind: 'pipeline' }>
       | undefined = pending
@@ -271,7 +232,6 @@ export function clearPromotedWorkflowDrafts(): void {
   notifyWorkflowDraftReconciliation();
 }
 
-/** Gives unkeyed new pipeline drafts a unique key. */
 export function withWorkflowDraftKey(
   target: WorkflowEditTarget,
 ): WorkflowEditTarget {
@@ -283,11 +243,6 @@ export function withWorkflowDraftKey(
     : target;
 }
 
-/**
- * Stable identity of the edited item. Section and `returnTo` are not part of
- * it, so moving between sections or arriving from somewhere else never reads
- * as a different item.
- */
 export function workflowEditKey(target: WorkflowEditTarget): string {
   switch (target.kind) {
     case 'pipeline':
@@ -310,7 +265,6 @@ export function workflowEditKey(target: WorkflowEditTarget): string {
   }
 }
 
-/** Storage-only identity of the resolved document, not the link that opened it. */
 export function workflowViewPreferenceKey(info: PipelineInfo): string | null {
   switch (info.source) {
     case 'shared':
@@ -337,14 +291,6 @@ function hasPipelineLocation(
   );
 }
 
-/**
- * Whether two targets show the same item. Callers describe a saved pipeline
- * differently: App Advisor names only its id, while the Library adds where it
- * lives. A bare id therefore matches the pipeline shown with that id, and a
- * shared pipeline matches by its remote id; two located links must agree.
- * A bare id is ambiguous when a project pipeline shares a library pipeline's
- * id; it then keeps the one shown rather than switching, as run matching does.
- */
 export function isSameWorkflowEditItem(
   a: WorkflowEditTarget,
   b: WorkflowEditTarget,
@@ -361,10 +307,6 @@ export function isSameWorkflowEditItem(
   );
 }
 
-/**
- * The deep link for a pipeline document locator, the form Library rows and
- * saved drafts resolve to, so Edit and Share open the same document.
- */
 export function pipelineEditLinkFromLocator(
   locator: PipelineDocumentLocator,
 ): PipelineEditDeepLink {
@@ -383,11 +325,6 @@ export function pipelineEditLinkFromLocator(
   };
 }
 
-/**
- * The Workflow page that edits a schedule (CAN-5782): the user pipeline a
- * workflow schedule runs. The page edits where each schedule runs (its
- * project and Run in, or no project), so every target opens there.
- */
 export function workflowPageIdForActivity(
   activity: Pick<
     ScheduledActivity,
@@ -400,11 +337,6 @@ export function workflowPageIdForActivity(
   return activity.workflowSchedule.pipelineId;
 }
 
-/**
- * Where an automation edit target for this record opens instead (CAN-5782):
- * its Workflow page, on the Trigger section with the schedule expanded, or
- * on Runs when Runs was asked for. `undefined` keeps the Automation page.
- */
 export function workflowEditTargetForActivity(
   activity: Pick<
     ScheduledActivity,

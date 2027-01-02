@@ -24,11 +24,6 @@ export {
   countPluginsNeedingInstall,
 } from '@canopy/ui-shared/lib/plugin-install-status';
 
-/**
- * How this app's sessions load the plugin, for Works with's support labels:
- * the rating one Add checks, read from the same facets. `rating` is the
- * listing's own, with a manifest preview's results when one was read.
- */
 export function loadedHarnessCompatibility(
   plugin: Pick<PluginInfo, 'facets' | 'harnessCompatibility'>,
   rating: HarnessCompatibility | undefined = plugin.harnessCompatibility,
@@ -40,16 +35,10 @@ export function loadedHarnessCompatibility(
   });
 }
 
-/** A checkout can provide content before the provider owns an installation. */
 export function projectDesktopMarketplaceInventory(
   marketplaces: readonly MarketplaceInfo[],
   state: InstalledItemSnapshotState,
-  /**
-   * New Customize: the offered harnesses. Each plugin then carries its
-   * harness rows, read as its plugin page reads them, for the tile chips.
-   */
   harnesses?: readonly PluginHarnessId[],
-  /** The host's `officialCodexPluginAdd`. */
   canAddOfficialCodex = false,
 ): UnifiedMarketplaceInput[] {
   const owned = new Set<string>();
@@ -80,8 +69,6 @@ export function projectDesktopMarketplaceInventory(
                 plugin,
                 harnesses,
                 true,
-                // A listing with cached content isn't installed for a harness:
-                // only an install status or a recorded install says so.
                 false,
                 pluginNeedsInstall(plugin),
                 parseHarnessCompatibility(plugin.harnessCompatibility),
@@ -95,8 +82,6 @@ export function projectDesktopMarketplaceInventory(
     marketplace: MarketplaceInfo,
     plugin: MarketplaceInfo['plugins'][number],
   ): UnifiedMarketplaceInput['plugins'][number] {
-    // Every catalog a refresh reads a Codex status from is Codex official,
-    // the signed-out one included (CAN-8488).
     const provider = officialMarketplaceProvider(marketplace.id);
     if (!provider) return { ...plugin, installed: !pluginNeedsInstall(plugin) };
     const harness = provider === 'Claude' ? 'claude' : 'codex';
@@ -114,8 +99,6 @@ export function projectDesktopMarketplaceInventory(
           pluginName: plugin.name,
         }),
       );
-    // The existing external install action stages a Claude facet only; Codex
-    // itself installs its own listing.
     const browseInstallAvailable =
       provider === 'Claude'
         ? pluginNeedsInstall(plugin) &&
@@ -127,11 +110,6 @@ export function projectDesktopMarketplaceInventory(
   }
 }
 
-/**
- * The official Codex listing an Add of this row names, or undefined where Add
- * isn't offered (CAN-7546). Tiles offer and the page sends this one value;
- * main checks it against Codex's own list before anything is installed.
- */
 export function officialCodexListing(
   canAddOfficialCodex: boolean,
   marketplace: MarketplaceInfo,
@@ -156,12 +134,6 @@ export function officialCodexListing(
   return { marketplacePath, marketplaceName, pluginName: facet.name };
 }
 
-/**
- * A Codex-official row's install status comes only from a New Customize
- * refresh, which can answer after New Customize is turned off, and the cached
- * row keeps it. Off, every reader of a row (the inventory, the plugin page)
- * reads it as it was before that refresh.
- */
 export function withoutStaleListingStatus(
   marketplace: Pick<MarketplaceInfo, 'id'>,
   plugin: PluginInfo,

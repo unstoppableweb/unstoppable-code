@@ -52,13 +52,6 @@ const WINDOWS_LAUNCH_FAILURE_MARKER =
 const WINDOWS_LAUNCH_FAILURE_MAX_BYTES = 8_192;
 const WINDOWS_ADMISSION_EMISSION_ENV =
   'CANOPY_E2E_WINDOWS_ADMISSION_EMISSION_DIAGNOSTICS';
-const WINDOWS_ADMISSION_EMISSION_MAX_BYTES = 4 * 1024;
-const WINDOWS_ADMISSION_EMISSION_STAGES = Object.freeze([
-  'script-enter',
-  'pre-cim',
-  'first-row-callback',
-  'post-pipeline',
-]);
 const POST_DECISION_STDOUT_MAX_BYTES = 16 * 1024;
 const POST_DECISION_STDERR_MAX_BYTES = 8 * 1024;
 
@@ -123,9 +116,7 @@ function boundedError(error, caps = {}) {
 function safeObserve(observer, value) {
   try {
     observer?.(value);
-  } catch {
-    // Diagnostic observation must not change ownership behavior.
-  }
+  } catch {}
 }
 
 function finiteNumber(value) {
@@ -233,24 +224,17 @@ export async function killProcessTree(pid, signal = 'SIGTERM') {
     try {
       await execFileAsync('taskkill', args, { windowsHide: true });
       return;
-    } catch {
-      // The process may have exited between the liveness check and taskkill.
-    }
+    } catch {}
     return;
   } else {
     if (pid <= 1) return;
     try {
       process.kill(-pid, signal);
-    } catch {
-      // Detached children always lead their own process group. If the group is
-      // gone, do not signal the positive PID because it may already be reused.
-    }
+    } catch {}
     return;
   }
 }
 
-// Buffered scans use the same ordered markers as initial streamed admission.
-// Full scans may contain rejected unrelated rows, but never incomplete protocol.
 function validateWindowsEnumeration(stdout, stderr, rootPid) {
   const parsed = parseWindowsProcessList(stdout, rootPid);
   let phase = 'awaiting-ready';
@@ -332,7 +316,6 @@ export async function listPosixProcesses({ requireComplete = false } = {}) {
     ['-axo', 'pid=,ppid=,pgid=,lstart='],
     {
       encoding: 'utf8',
-      // Keep creation-time identities stable across supervisor and reaper environments.
       env: { ...process.env, LC_ALL: 'C', LANG: 'C', TZ: 'UTC' },
       timeout: PROCESS_LIST_TIMEOUT_MS,
     },
@@ -489,8 +472,6 @@ async function listWindowsProcesses({
   }
 }
 
-// Only the initial gated exact-PID query spends a separate startup allowance.
-// Later ownership scans retain listWindowsProcesses' whole-query timeout.
 function listInitialWindowsIdentity(
   { rootPid, observe, signal, onFailure, setAdmissionDeadline },
   options,
@@ -571,7 +552,6 @@ function listInitialWindowsIdentity(
         query.removeListener('error', onError);
         query.removeListener('exit', onExit);
         query.removeListener('close', onClose);
-        // A queued OS error after the bounded decision must not crash the host.
         query.on('error', ignoreLateError);
         for (const pipe of [query.stdout, query.stderr]) {
           pipe.removeListener(
@@ -866,7 +846,6 @@ function listInitialWindowsIdentity(
         fail('overflow', 'Initial Windows ownership stderr exceeds 8 KiB');
         return;
       }
-      // Stderr never advances the protocol; retain only bounded evidence.
       const retained = bytes.subarray(0, Math.max(0, 1024 - stderr.length));
       stderrEvidenceTruncated ||= retained.length < bytes.length;
       stderr = Buffer.concat([stderr, retained]);
@@ -895,7 +874,6 @@ function listInitialWindowsIdentity(
     };
     const onClose = (code, exitSignal) => {
       if (settled) return;
-      // Check the cleanup deadline before observing a late close as confirmed.
       if (failure && now() >= failureAt + budgets.terminationMs) {
         finish();
         return;
@@ -1047,88 +1025,6 @@ export function buildWindowsProcessTreeListScript(
   return lines.join('\n');
 }
 
-export function parseWindowsAdmissionEmissionRecords(text, expectedQueryPid) {
-  const invalid = (error, truncated = false) => ({
-    status: 'invalid',
-    recordCount: 0,
-    records: [],
-    completedEmpty: false,
-    error,
-    truncated,
-  });
-  if (typeof text !== 'string') return invalid('evidence-not-text');
-  if (Buffer.byteLength(text) > WINDOWS_ADMISSION_EMISSION_MAX_BYTES)
-    return invalid('evidence-exceeds-4-kib', true);
-  if (positivePid(expectedQueryPid) === null)
-    return invalid('invalid-expected-query-pid');
-  if (text === '')
-    return {
-      status: 'partial',
-      recordCount: 0,
-      records: [],
-      completedEmpty: false,
-      error: null,
-      truncated: false,
-    };
-  const lines = text.endsWith('\n')
-    ? text.slice(0, -1).split('\n')
-    : text.split('\n');
-  if (lines.length > 4) return invalid('too-many-records', true);
-  if (lines.some((line) => line.length === 0)) return invalid('empty-record');
-  const records = [];
-  let previousTicks;
-  for (let index = 0; index < lines.length; index++) {
-    let record;
-    try {
-      record = JSON.parse(lines[index]);
-    } catch {
-      return invalid('malformed-json');
-    }
-    if (!record || Array.isArray(record) || typeof record !== 'object')
-      return invalid('record-not-object');
-    const keys = Object.keys(record).sort();
-    if (
-      keys.join(',') !== 'powershellPid,schemaVersion,sequence,stage,utcTicks'
-    )
-      return invalid('invalid-record-keys');
-    if (
-      record.schemaVersion !== 1 ||
-      record.sequence !== index + 1 ||
-      !WINDOWS_ADMISSION_EMISSION_STAGES.includes(record.stage) ||
-      record.powershellPid !== expectedQueryPid ||
-      typeof record.utcTicks !== 'string' ||
-      !/^[1-9][0-9]{0,18}$/.test(record.utcTicks)
-    )
-      return invalid('invalid-record-value');
-    const ticks = BigInt(record.utcTicks);
-    if (previousTicks !== undefined && ticks < previousTicks)
-      return invalid('ticks-out-of-order');
-    previousTicks = ticks;
-    records.push({ ...record });
-  }
-  const stages = records.map(({ stage }) => stage);
-  const full = WINDOWS_ADMISSION_EMISSION_STAGES;
-  const completedEmpty =
-    stages.length === 3 &&
-    stages[0] === 'script-enter' &&
-    stages[1] === 'pre-cim' &&
-    stages[2] === 'post-pipeline';
-  const complete =
-    stages.length === full.length &&
-    stages.every((stage, index) => stage === full[index]);
-  const prefix = stages.every((stage, index) => stage === full[index]);
-  if (!completedEmpty && !complete && !prefix)
-    return invalid('stages-out-of-order');
-  return {
-    status: completedEmpty || complete ? 'valid' : 'partial',
-    recordCount: records.length,
-    records,
-    completedEmpty,
-    error: null,
-    truncated: false,
-  };
-}
-
 const WINDOWS_CREATION_IDENTITY_PATTERN =
   /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})\.(\d{7})Z$/;
 
@@ -1214,15 +1110,6 @@ function processTreePids(rows, rootLineages) {
   return { pids: Array.from(selected.keys()).reverse(), unverified };
 }
 
-/**
- * Revalidate a remembered POSIX process group without trusting its bare pgid.
- * `kill(-pgid, 0)` is deliberately insufficient: it proves that some group
- * exists, not that the group is still the one this harness observed.
- *
- * When the leader is gone, ownership is intentionally leak-biased and needs a
- * recorded member identity. Signaling an unproven, potentially recycled group
- * is worse than leaving behind a process spawned between refreshes.
- */
 export function posixProcessGroupIsOwned(group, rows) {
   const leader = rows.find((row) => row.pid === group.pgid);
   if (leader) {
@@ -1235,12 +1122,6 @@ export function posixProcessGroupIsOwned(group, rows) {
   );
 }
 
-/**
- * The daemon a spec keeps across an app quit (CAN-5862), from the retain
- * record `closeCanopy` writes before it quits the app. `null` when there is
- * no record or it is not this launch's: a record that can't be trusted
- * retains nothing.
- */
 export function readRetainedRoot(retainFile, runNonce, readFile) {
   if (!retainFile || !runNonce) return null;
   const identity = (value) =>
@@ -1254,21 +1135,12 @@ export function readRetainedRoot(retainFile, runNonce, readFile) {
     const record = JSON.parse(String(readFile(retainFile, 'utf8')));
     const root = identity(record);
     if (record?.v !== 1 || record.nonce !== runNonce || !root) return null;
-    // The test worker that retained it; without one the tree has no owner.
     return { ...root, controller: identity(record.controller) };
   } catch {
     return null;
   }
 }
 
-/**
- * After the app exits, keep a retained daemon's tree only for as long as the
- * test worker that retained it lives, then reap it (CAN-5862): a worker that
- * is killed or crashes before its cleanup can't leak the daemon into later
- * tests. The watchdog runs this once it has ended the rest of the tree.
- * Resolves once the retained tree is gone: `none` with no record, `gone`
- * when the worker's cleanup ended it, `reaped` when this did.
- */
 export async function holdRetainedTree({
   retainFile,
   runNonce,
@@ -1278,8 +1150,6 @@ export async function holdRetainedTree({
   delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
   pollIntervalMs = 1_000,
   maxListFailures = 30,
-  // Retained processes the tree owner already identified (PID to start
-  // time), so one the daemon left behind before the first snapshot counts.
   known: seed = new Map(),
 } = {}) {
   const root = readRetainedRoot(retainFile, runNonce, readFile);
@@ -1292,7 +1162,6 @@ export async function holdRetainedTree({
       rows = await listProcesses();
       failures = 0;
     } catch {
-      // Without snapshots nothing can be revalidated; leave the tree alone.
       if ((failures += 1) >= maxListFailures) return 'unverified';
       await delay(pollIntervalMs);
       continue;
@@ -1311,11 +1180,6 @@ export async function holdRetainedTree({
   }
 }
 
-/**
- * The retained root and every process below it, when the root is still the
- * process the record names. The daemon, its pipeline host and each step run
- * in their own process groups, all below the daemon.
- */
 export function retainedProcessPids(rows, root) {
   if (!root) return new Set();
   const row = rows.find((candidate) => candidate.pid === root.pid);
@@ -1323,13 +1187,6 @@ export function retainedProcessPids(rows, root) {
   return new Set(processTreePids(rows, root.pid));
 }
 
-/**
- * Every process of a retained tree: the processes below the root while it
- * lives, every process the tree held before (by PID and start time), and
- * their descendants. A pipeline host or step that outlives the daemon is
- * reparented away from it, so `known`, which this updates in place, keeps
- * it in the tree.
- */
 export function retainedTreeRows(rows, root, known = new Map()) {
   const selected = retainedProcessPids(rows, root);
   for (const row of rows)
@@ -1348,7 +1205,6 @@ export function retainedTreeRows(rows, root, known = new Map()) {
   return tree;
 }
 
-/** Whether a tracked group has a current member in the retained tree. */
 export function groupIsRetained(group, rows, retained) {
   return (
     retained.size > 0 &&
@@ -1522,9 +1378,7 @@ export function createWindowsProcessTreeOwner(child, options = {}) {
   const observeOperation = (stage, details = {}) => {
     try {
       options.observeOperation?.(stage, details);
-    } catch {
-      /* A rejected observer cannot alter ownership or trigger operations. */
-    }
+    } catch {}
   };
   const observeFinalResult = (project) => {
     try {
@@ -1535,9 +1389,7 @@ export function createWindowsProcessTreeOwner(child, options = {}) {
         )?.value === true
       )
         observeOperation('final-result', project());
-    } catch {
-      /* Final diagnostics cannot replace ownership outcomes. */
-    }
+    } catch {}
   };
   let wrapperExitObserved = false;
   let wrapperCloseObserved = false;
@@ -1605,9 +1457,7 @@ export function createWindowsProcessTreeOwner(child, options = {}) {
         enumerationOutcome: enumeration?.outcome ?? null,
         failureCategory: enumeration?.failureCategory ?? null,
       });
-    } catch {
-      /* Evidence never authorizes or changes ownership. */
-    }
+    } catch {}
   };
   const observedIdentities = options.observeRefresh
     ? new Map([[child.pid, undefined]])
@@ -1647,9 +1497,7 @@ export function createWindowsProcessTreeOwner(child, options = {}) {
         observedAt: new Date().toISOString(),
         identities,
       });
-    } catch {
-      /* A rejected observer cannot alter ownership or trigger queries. */
-    }
+    } catch {}
   };
   const initialAbortController = new AbortController();
   let initialAdmissionPending = filterInitialIdentity;
@@ -1834,7 +1682,6 @@ export function createWindowsProcessTreeOwner(child, options = {}) {
           nextRetiredPids.add(pid);
         }
       }
-      // Commit only after every reachable row and chronology check succeeds.
       for (const pid of nextRetiredPids) {
         if (!retiredPids.has(pid)) {
           const row = byPid.get(pid);
@@ -1862,9 +1709,7 @@ export function createWindowsProcessTreeOwner(child, options = {}) {
             enumeration.durationMs,
             timeoutMs,
           );
-        } catch {
-          // Fallback metadata is collected only after the ownership decision.
-        }
+        } catch {}
       }
       if (initialRefresh) {
         retainInitialDiagnostic(() => {
@@ -1940,7 +1785,6 @@ export function createWindowsProcessTreeOwner(child, options = {}) {
         });
       }
       observeRefresh(undefined, 'unavailable');
-      // Do not use bare PIDs when stable identities cannot be revalidated.
       return false;
     }
   };
@@ -1967,8 +1811,6 @@ export function createWindowsProcessTreeOwner(child, options = {}) {
     await initialized;
     return Array.from(trackedProcesses.keys()).some(isProcessAlive);
   };
-  // A filtered query validates only this captured identity. It must never
-  // flow through refresh(), whose rows are authoritative for the whole tree.
   const revalidateCandidate = async (pid, creationDate) => {
     const queryId = ++enumerationSequence;
     const phase = 'cleanup-refresh';
@@ -2024,8 +1866,6 @@ export function createWindowsProcessTreeOwner(child, options = {}) {
         )
           return false;
         trackedProcesses.delete(pid);
-        // Absence retires the candidate, but its admitted lineage can still
-        // identify a late descendant in the next full refresh. PID reuse cannot.
         if (row) ownedLineages.delete(pid);
         retiredPids.add(pid);
         return false;
@@ -2049,8 +1889,6 @@ export function createWindowsProcessTreeOwner(child, options = {}) {
         enumeration: safeProperty(error, 'enumerationMetadata') ?? enumeration,
         error: boundedError(error, { messageBytes: 512 }).error,
       });
-      // An unavailable candidate is not permission to signal it, nor a reason
-      // to starve another independently revalidated owned identity.
       return false;
     }
   };
@@ -2113,8 +1951,6 @@ export function createWindowsProcessTreeOwner(child, options = {}) {
     stop() {
       cancelInitialAdmission();
       stopping ??= (async () => {
-        // The supervisor stops its refresh producers at cleanup entry. Drain
-        // their old snapshot so the first TERM query is fresh for release.
         if (options.onCleanupSnapshot && inFlightRefresh) {
           const queryId = inFlightRefreshId;
           observeOperation('in-flight-refresh', {
@@ -2137,8 +1973,6 @@ export function createWindowsProcessTreeOwner(child, options = {}) {
           }
         }
         await stopTree();
-        // A polling snapshot started before the last signal is not proof of
-        // cleanup. Drain it before requesting the final bounded enumeration.
         if (inFlightRefresh) {
           const queryId = inFlightRefreshId;
           observeOperation('in-flight-refresh', {
@@ -2334,9 +2168,7 @@ export function formatWindowsLaunchFailureDiagnostic(context) {
     if (Buffer.byteLength(line) <= WINDOWS_LAUNCH_FAILURE_MAX_BYTES) {
       return line;
     }
-  } catch {
-    // Fall through to the fixed, classification-preserving record.
-  }
+  } catch {}
   return `${WINDOWS_LAUNCH_FAILURE_MARKER}${JSON.stringify({
     schemaVersion: 1,
     stage: 'initial-launch',
@@ -2372,9 +2204,7 @@ export function writeWindowsLaunchFailureEvidence(context, write) {
     output(
       '[e2e-supervisor] Failed to establish Windows process ownership before launch\n',
     );
-  } catch {
-    // Failure evidence must not change the already-failed release decision.
-  }
+  } catch {}
   let ownerSnapshot;
   try {
     ownerSnapshot = safeProperty(
@@ -2393,9 +2223,7 @@ export function writeWindowsLaunchFailureEvidence(context, write) {
   });
   try {
     output(line);
-  } catch {
-    // Failure evidence must not change cleanup or exit behavior.
-  }
+  } catch {}
 }
 
 const ACCEPTANCE_COMMAND_OBSERVER_LIFETIME_MS = 29 * 60_000;
@@ -2478,7 +2306,6 @@ function isAcceptanceCommand(args, env) {
   );
 }
 
-// Explanatory fixture diagnostics only. Never used as terminal cleanup proof.
 function createWindowsOwnershipObserver(
   config,
   { currentPid, parentPid, now, write, start },
@@ -3236,7 +3063,6 @@ export function createPosixProcessTreeOwner(child, options = {}) {
   ]);
   const retiredPgids = new Set();
   const retiredGroups = options.requirePosixTeardown ? new Map() : null;
-  // Members of the groups spared as retained (CAN-5862), by start time.
   const retainedMembers = new Map();
   let rootStart;
   let inFlightRefresh;
@@ -3257,8 +3083,6 @@ export function createPosixProcessTreeOwner(child, options = {}) {
     try {
       writeSidecar(trackedGroupsFile, contents);
     } catch (cause) {
-      // The caller immediately enters shutdown. Disable further persistence so
-      // owner.stop() can still reap processes and complete that shutdown path.
       sidecarWriteFailed = true;
       const error = new Error('failed to rewrite supervised groups sidecar', {
         cause,
@@ -3312,8 +3136,6 @@ export function createPosixProcessTreeOwner(child, options = {}) {
         root?.pgid === child.pid &&
         root.startTime === rootStart;
       if (rootIsOwned) {
-        // processTreePids returns deepest-first. Reverse it while recording so
-        // the tracked Map is parent-first and kill iteration can be leaves-first.
         const lineagePids = processTreePids(rows, child.pid).reverse();
         for (const pid of lineagePids) {
           const row = byPid.get(pid);
@@ -3351,7 +3173,6 @@ export function createPosixProcessTreeOwner(child, options = {}) {
       }
       if (initial && process.platform === 'darwin')
         initialSnapshotError = error;
-      // Do not use bare pgids when stable identities cannot be revalidated.
       return false;
     }
   };
@@ -3377,16 +3198,13 @@ export function createPosixProcessTreeOwner(child, options = {}) {
         let alive = false;
         for (const group of trackedGroups.values()) {
           if (groupIsRetained(group, rows, retained)) {
-            // Kept for the watchdog's hold, which may see the daemon gone.
             rememberCurrentMembers(group, rows);
             for (const [pid, startTime] of group.members)
               retainedMembers.set(pid, startTime);
           } else if (groupExists(group.pgid)) alive = true;
         }
         return alive;
-      } catch {
-        // Without a snapshot, count every group, the retained one included.
-      }
+      } catch {}
     }
     return Array.from(trackedGroups.keys()).some(groupExists);
   };
@@ -3406,8 +3224,6 @@ export function createPosixProcessTreeOwner(child, options = {}) {
         if (current === candidate) retireGroup(candidate.pgid);
         continue;
       }
-      // A daemon the spec keeps across the quit (CAN-5862) is the spec's to
-      // kill, with killRetainedDaemons or the exit guard in launchCanopy.mjs.
       if (groupIsRetained(candidate, rows, retainedProcessPids(rows, root))) {
         rememberCurrentMembers(candidate, rows);
         for (const [pid, startTime] of candidate.members)
@@ -3479,8 +3295,6 @@ export function createPosixProcessTreeOwner(child, options = {}) {
   );
 }
 
-// Selected E2E entry only. An inherited observer value cannot activate a
-// release entry or production logging launch. Each producer owns its file/cap.
 export function createWindowsBoundaryRecorder(
   args,
   producer,
@@ -3651,9 +3465,7 @@ export function createWindowsBoundaryRecorder(
             start,
           }),
         });
-      } catch {
-        /* Optional diagnostics must not disable the original recorder. */
-      }
+      } catch {}
     }
     if (
       env[WINDOWS_ADMISSION_EMISSION_ENV] === '1' &&
@@ -3740,9 +3552,7 @@ async function runWindowsSupervisedChild(args) {
         process.disconnect();
         return;
       }
-    } catch {
-      // IPC can disconnect between the flush callback and this release.
-    }
+    } catch {}
     process.channel?.unref();
   };
   const failControl = () => {
@@ -3767,8 +3577,6 @@ async function runWindowsSupervisedChild(args) {
     if (reported) return;
     reported = true;
     terminalResult ??= { code, signal };
-    // One old bounded query may drain before the fresh TERM snapshot. This is
-    // a protocol deadline, not additional TERM grace or an enumeration retry.
     acknowledgementDeadline =
       performance.now() + WINDOWS_RELEASE_ACK_TIMEOUT_MS;
     acknowledgementTimer = setTimeout(
@@ -3791,9 +3599,7 @@ async function runWindowsSupervisedChild(args) {
         );
         return;
       }
-    } catch {
-      // A closed IPC channel must not retain an otherwise completed wrapper.
-    }
+    } catch {}
     failControl();
   };
 
@@ -3976,7 +3782,6 @@ async function runWatchdog(args) {
     trackedGroupsFile,
     runNonce,
     requirePosixTeardown,
-    // Inherited from the supervisor that spawned this watchdog.
     retainFile: process.env[SUPERVISED_RETAIN_FILE_ENV],
     ...(record
       ? {
@@ -4025,9 +3830,7 @@ async function runWatchdog(args) {
           process.stderr.write(
             `[e2e-supervisor] Watchdog process cleanup failed: ${error.message}\n`,
           );
-        } catch {
-          // Reporting failure must not prevent the nonzero shutdown result.
-        }
+        } catch {}
       }
       clearInterval(holdOpen);
       record?.('watchdog-exit-selected', { exitCode });
@@ -4207,11 +4010,6 @@ async function finishWatchdog(watchdog, terminal) {
   }
 }
 
-/**
- * The wrapper's close as a supervisor exit cause: whether the target reported
- * its own exit first, or the wrapper ended (for example force-killed) without
- * reporting one.
- */
 export function describeWrapperClose({ code, signal, targetExit }) {
   const target = targetExit
     ? `target exited (code=${targetExit.code ?? null}, signal=${targetExit.signal ?? null})`
@@ -4301,16 +4099,13 @@ async function runSupervisor(args) {
       child.send({ type: WINDOWS_RELEASE_ACK_MESSAGE, ready }, (error) => {
         if (error) {
           releaseControlFailed = true;
-          // The IPC callback can run after shutdown has selected its result.
           if (process.exitCode === 0) {
             process.exitCode = WINDOWS_RELEASE_FAILURE_EXIT_CODE;
             try {
               process.stderr.write(
                 `${describeSupervisorExit({ exitCode: WINDOWS_RELEASE_FAILURE_EXIT_CODE, cause: shutdownCause, releaseUnconfirmed: true })}\n`,
               );
-            } catch {
-              // Reporting failure must not change the selected exit code.
-            }
+            } catch {}
           }
         }
       });
@@ -4355,8 +4150,6 @@ async function runSupervisor(args) {
         wrapperPid: child.pid,
       });
       cleanup = owner.stop();
-      // Observe rejection immediately, even without diagnostics: cleanup may
-      // settle before wrapper stdio closes and shutdown awaits this promise.
       void cleanup.then(
         () => {
           if (useWindowsLaunchGate && !releaseDecisionSent)
@@ -4418,9 +4211,7 @@ async function runSupervisor(args) {
         process.stderr.write(
           `[e2e-supervisor] Process cleanup failed: ${error.message}\n`,
         );
-      } catch {
-        // Reporting failure must not prevent the nonzero shutdown result.
-      }
+      } catch {}
     }
     const releaseUnconfirmed =
       useWindowsLaunchGate && (!releaseCheckpoint || releaseControlFailed);
@@ -4441,21 +4232,15 @@ async function runSupervisor(args) {
             childSignal: child.signalCode,
           }),
         );
-      } catch {
-        /* Terminal diagnostics cannot change the shutdown result. */
-      }
+      } catch {}
     }
     process.exitCode = exitCode;
-    // Windows harness failures report only the launcher's exit code; name the
-    // path that selected it.
     if (useWindowsLaunchGate && exitCode !== 0) {
       try {
         process.stderr.write(
           `${describeSupervisorExit({ exitCode, cause, cleanupFailed, releaseUnconfirmed })}\n`,
         );
-      } catch {
-        // Reporting failure must not change the selected exit code.
-      }
+      } catch {}
     }
   };
   const parentWatch = startParentLivenessWatch({
@@ -4488,7 +4273,6 @@ async function runSupervisor(args) {
       'disconnect',
       () => void shutdown(1, 'controller channel disconnected'),
     );
-    // The parent channel must not hold normal completion open after cleanup.
     process.channel?.unref();
   }
 
@@ -4527,9 +4311,7 @@ async function runSupervisor(args) {
               ...terminal,
             }),
           );
-        } catch {
-          // A diagnostics write cannot replace the watchdog's terminal proof.
-        }
+        } catch {}
       });
     if (useWindowsLaunchGate) {
       let releaseSnapshot;
@@ -4590,9 +4372,7 @@ async function runSupervisor(args) {
             { type: WATCHDOG_TRACK_PID_MESSAGE, pid: message.pid },
             () => undefined,
           );
-        } catch {
-          // Parent liveness cleanup still covers a watchdog IPC race.
-        }
+        } catch {}
         return;
       }
       if (message?.type !== WINDOWS_TARGET_EXIT_MESSAGE || targetExit) return;

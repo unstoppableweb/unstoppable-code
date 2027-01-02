@@ -1,12 +1,12 @@
 import type { SidebarItemGroup } from '@canopy/protocol/sidebar';
 import { orderSidebarRows, type SidebarSortMode } from './sidebar-ordering';
 
-/** Hosts supply complete root-first stack units, before caps or collapse. */
 export interface SidebarItemGroupUnit {
   rootId: string;
   itemIds: readonly string[];
   pinned?: boolean;
   hidden?: boolean;
+  groupable?: boolean;
   recencyMs?: number;
 }
 
@@ -14,31 +14,24 @@ export interface SidebarItemGroupBlock {
   kind: 'item' | 'group';
   id: string;
   group?: SidebarItemGroup;
+  memberGroupId?: string;
+  allMembersPinned?: boolean;
   units: readonly SidebarItemGroupUnit[];
   visibleItemIds: readonly string[];
   retainedSelection?: boolean;
 }
 
-/** The slot a row asked for when it joined a group; neither side means the last slot. */
 export interface SidebarItemGroupPendingPlacement {
   itemId: string;
   before?: string;
   after?: string;
 }
 
-/** Presentation-only membership retained while a host awaits registry reload. */
 export interface SidebarItemGroupView extends SidebarItemGroup {
   retainedMemberIds?: readonly string[];
-  /** Requests for rows that joined after `retainedMemberIds` was current. */
   pendingPlacements?: readonly SidebarItemGroupPendingPlacement[];
 }
 
-/**
- * A row that joined while the manual order still predates it has no slot of
- * its own yet. Show it where it asked to go, which is where the registry will
- * put it, instead of wherever the stale order happens to leave it. A row with
- * no recorded request (a created one arrives already ordered) stays put.
- */
 function placePendingMembers(
   ordered: readonly SidebarItemGroupUnit[],
   retainedIds: ReadonlySet<string>,
@@ -94,8 +87,6 @@ export function buildSidebarItemGroupBlocks(
       if (groupId && !anchors.has(groupId)) anchors.set(groupId, unit.rootId);
     }
     for (const group of groups) {
-      // A pending membership change retains its old slot until registry reload.
-      // Authoritative snapshots use registry order, which also drives drop targets.
       if (!group.retainedMemberIds) continue;
       const retainedIds = new Set(group.retainedMemberIds);
       const retainedAnchor = eligible.find(
@@ -108,11 +99,15 @@ export function buildSidebarItemGroupBlocks(
     }
   }
   for (const unit of eligible) {
-    const group = unit.pinned ? undefined : membership.get(unit.rootId);
+    const memberGroup = membership.get(unit.rootId);
+    const group = unit.pinned ? undefined : memberGroup;
     if (!group) {
       blocks.push({
         kind: 'item',
         id: unit.rootId,
+        ...(unit.pinned && memberGroup
+          ? { memberGroupId: memberGroup.id }
+          : {}),
         units: [unit],
         visibleItemIds: unit.itemIds,
       });
@@ -158,10 +153,16 @@ export function buildSidebarItemGroupBlocks(
       return times.length ? Math.max(...times) : undefined;
     },
   });
-  // An empty kept group, and one whose first row is still joining it, holds
-  // the slot it had before it emptied: above its anchor's block, else last.
   for (const group of groups) {
-    const empty = group.keepWhenEmpty === true && !emitted.has(group.id);
+    const allMembersPinned =
+      !emitted.has(group.id) &&
+      eligible.some(
+        (unit) =>
+          unit.pinned === true && membership.get(unit.rootId)?.id === group.id,
+      );
+    const empty =
+      (group.keepWhenEmpty === true || allMembersPinned) &&
+      !emitted.has(group.id);
     const joining = mode === 'manual' && group.retainedMemberIds?.length === 0;
     if (!empty && !joining) continue;
     const anchorId = group.emptyAnchorId;
@@ -173,10 +174,10 @@ export function buildSidebarItemGroupBlocks(
       kind: 'group' as const,
       id: group.id,
       group,
+      ...(allMembersPinned ? { allMembersPinned: true } : {}),
       units: [],
       visibleItemIds: [],
     };
-    // A row that was the anchor joined in place, which is where main keeps it.
     if (holds(block)) continue;
     if (from >= 0) ordered.splice(from, 1);
     const anchor = ordered.findIndex(
@@ -187,7 +188,6 @@ export function buildSidebarItemGroupBlocks(
   return ordered;
 }
 
-/** A block that starts within the cap is rendered whole. Authority is untouched. */
 export function capSidebarItemGroupBlocks(
   blocks: readonly SidebarItemGroupBlock[],
   cap: number,
@@ -203,17 +203,11 @@ export function capSidebarItemGroupBlocks(
         ? 1
         : Math.max(1, block.visibleItemIds.length);
     } else if (block.kind === 'group' && block.units.length === 0) {
-      // A saved group with no rows yet. Past the cap it would leave nothing
-      // on the More page and no way to reach it, so it keeps its header.
       visible.push(block);
     } else if (
       selectedId &&
       block.units.some((unit) => unit.itemIds.includes(selectedId))
     ) {
-      // The selection stays in the list past the cap, and only the
-      // selection: its group (if any) shows its header and that one row,
-      // whether or not the group is expanded, so opening one Earlier chat
-      // never lifts the cap. The rest stay on the More page.
       const retained: SidebarItemGroupBlock = {
         ...block,
         group: block.group ? { ...block.group, collapsed: true } : undefined,
@@ -221,10 +215,6 @@ export function capSidebarItemGroupBlocks(
         visibleItemIds: [selectedId],
       };
       visible.push(retained);
-      // Only rows the retained copy leaves out are past the cap, so the
-      // hidden block drops the units it shows: every consumer then counts and
-      // lists just those, and a block shown whole has nothing behind the More
-      // row.
       const shown = new Set(retained.visibleItemIds);
       const units = block.units.filter(
         (unit) => !unit.itemIds.some((id) => shown.has(id)),
@@ -245,7 +235,6 @@ export function capSidebarItemGroupBlocks(
 
 export type SidebarItemGroupDropTarget =
   | { kind: 'row'; rootId: string; half: 'before' | 'after' }
-  /** `inside` is any group's header or body, collapsed or not: it joins at the end. */
   | {
       kind: 'collapsed-group';
       groupId: string;
@@ -264,7 +253,6 @@ export interface SidebarItemGroupKeyboardDragState {
   targetIndex: number;
 }
 
-/** Keyboard sensors share the pointer drop table and never synthesize nesting. */
 export function stepSidebarItemGroupKeyboardDrag(
   blocks: readonly SidebarItemGroupBlock[],
   source: { kind: 'item' | 'group'; id: string },
@@ -305,7 +293,6 @@ export function stepSidebarItemGroupKeyboardDrag(
             { kind: 'row', rootId: unit.rootId, half: 'after' },
           );
         }
-      // After the rows, so the slot it shares with the last row keeps its line.
       if (block.group)
         zones.push({
           kind: 'collapsed-group',
@@ -317,16 +304,34 @@ export function stepSidebarItemGroupKeyboardDrag(
   }
   const sourceIds = new Set(
     source.kind === 'group'
-      ? sourceBlock.units.map((unit) => unit.rootId)
+      ? sourceBlock.units.length > 0
+        ? sourceBlock.units.map((unit) => unit.rootId)
+        : [source.id]
       : [source.id],
   );
   const rootsFor = (groupId: string | null): string[] =>
-    (groupId
-      ? (blocks.find((block) => block.group?.id === groupId)?.units ?? [])
-      : blocks.flatMap((block) => [...block.units])
-    ).map((unit) => unit.rootId);
+    source.kind === 'group'
+      ? blocks
+          .filter((block) => block.units[0]?.pinned !== true)
+          .flatMap((block) =>
+            block.units.length > 0
+              ? block.units.map((unit) => unit.rootId)
+              : block.group
+                ? [block.group.id]
+                : [],
+          )
+      : (sourceUnit?.pinned === true
+          ? blocks
+              .filter((block) => block.units[0]?.pinned === true)
+              .flatMap((block) => [...block.units])
+          : groupId
+            ? (blocks.find((block) => block.group?.id === groupId)?.units ?? [])
+            : blocks.flatMap((block) => [...block.units])
+        ).map((unit) => unit.rootId);
   const currentGroupId =
-    source.kind === 'item' ? (sourceBlock.group?.id ?? null) : null;
+    source.kind === 'item'
+      ? (sourceBlock.group?.id ?? sourceBlock.memberGroupId ?? null)
+      : null;
   const membershipOnly = mode !== 'manual' && sourceUnit?.pinned !== true;
   const currentRoots = rootsFor(currentGroupId);
   const currentSlot = currentRoots.findIndex((id) => sourceIds.has(id));
@@ -399,13 +404,14 @@ export function sidebarItemGroupDragCapabilities(
   mode: SidebarSortMode,
   unit: SidebarItemGroupUnit,
 ): { membership: boolean; reorder: boolean } {
+  if (unit.hidden) return { membership: false, reorder: false };
+  const groupable = unit.groupable !== false;
   return {
-    membership: !unit.pinned && !unit.hidden,
-    reorder: !unit.hidden && (unit.pinned === true || mode === 'manual'),
+    membership: groupable && !unit.pinned,
+    reorder: unit.pinned === true || (groupable && mode === 'manual'),
   };
 }
 
-/** Pointer and keyboard sensors project the same zones into this pure table. */
 export function resolveSidebarItemGroupDrop(
   blocks: readonly SidebarItemGroupBlock[],
   source: { kind: 'item' | 'group'; id: string },
@@ -436,9 +442,13 @@ export function resolveSidebarItemGroupDrop(
         (target.kind === 'block' ? target.blockId : target.groupId),
   );
   const sourcePinned = source.kind === 'item' && sourceUnit?.pinned === true;
-  // An empty group has no rows to place against; it only accepts members.
   const inside = target.kind === 'collapsed-group' && target.third === 'inside';
-  if (block?.units.length === 0 && !inside) return null;
+  if (
+    block?.units.length === 0 &&
+    !inside &&
+    (source.kind !== 'group' || !block.group)
+  )
+    return null;
   if (
     !block ||
     block.units.some((unit) => unit.pinned === true) !== sourcePinned ||
@@ -460,11 +470,15 @@ export function resolveSidebarItemGroupDrop(
       : block.units[block.units.length - 1]?.rootId) !== target.rootId
   )
     return null;
-  let groupId: string | null = null;
+  let groupId: string | null = sourcePinned
+    ? (sourceBlock.memberGroupId ?? null)
+    : null;
   let before: string | undefined;
   let after: string | undefined;
   if (target.kind === 'row' && source.kind === 'item') {
-    groupId = block.group?.id ?? null;
+    groupId = sourcePinned
+      ? (sourceBlock.memberGroupId ?? null)
+      : (block.group?.id ?? null);
     if (target.half === 'before') before = target.rootId;
     else after = target.rootId;
   } else if (target.kind === 'collapsed-group' && target.third === 'inside') {
@@ -478,9 +492,16 @@ export function resolveSidebarItemGroupDrop(
         : target.kind === 'block'
           ? target.edge
           : target.third;
-    if (edge === 'before') before = block.units[0]?.rootId;
-    else after = block.units[block.units.length - 1]?.rootId;
+    if (edge === 'before') before = block.units[0]?.rootId ?? block.group?.id;
+    else after = block.units[block.units.length - 1]?.rootId ?? block.group?.id;
   }
+  if (
+    (mode === 'manual' || sourcePinned) &&
+    !inside &&
+    before === undefined &&
+    after === undefined
+  )
+    return null;
   if (source.kind === 'item' && (before === source.id || after === source.id))
     return null;
   return {
@@ -491,15 +512,6 @@ export function resolveSidebarItemGroupDrop(
   };
 }
 
-/**
- * Moves that carry a bulk selection (CAN-3975) to where the dragged row's
- * `drop` put it, together and in rail order. `itemIds` are the selection's
- * movable roots in rail order. A membership-only drop moves each row not
- * already in the group; an ordered drop places the first row at the slot and
- * each next one after the one before, so the selection lands contiguous. A
- * slot beside another selected row is re-anchored on the nearest row staying
- * put, since that row is about to move too.
- */
 export function sidebarItemGroupMultiMoves(
   blocks: readonly SidebarItemGroupBlock[],
   itemIds: readonly string[],
@@ -508,7 +520,10 @@ export function sidebarItemGroupMultiMoves(
   if (drop.membershipOnly) {
     const groupOf = new Map(
       blocks.flatMap((block) =>
-        block.units.map((unit) => [unit.rootId, block.group?.id ?? null]),
+        block.units.map((unit) => [
+          unit.rootId,
+          block.group?.id ?? block.memberGroupId ?? null,
+        ]),
       ),
     );
     return itemIds
@@ -557,18 +572,11 @@ export function sidebarItemGroupMultiMoves(
   });
 }
 
-/**
- * Groups collapsed or expanded in this window only, for a list that cannot
- * write its groups' collapse (a paired computer's, CAN-8093). Each entry
- * holds the group as it was when toggled, so a change to that group drops
- * the entry and the group shows as its owner has it again.
- */
 export type SidebarItemGroupLocalCollapse = ReadonlyMap<
   string,
   { readonly base: SidebarItemGroup; readonly collapsed: boolean }
 >;
 
-/** The entries whose group is unchanged in `blocks`. */
 export function currentSidebarItemGroupLocalCollapse(
   collapse: SidebarItemGroupLocalCollapse,
   blocks: readonly SidebarItemGroupBlock[],
@@ -580,11 +588,6 @@ export function currentSidebarItemGroupLocalCollapse(
   );
 }
 
-/**
- * `blocks` as this window shows them: a group's collapse from `collapse`
- * where it holds one, which a caller has checked is current. A collapsed
- * group still shows its selected row.
- */
 export function applySidebarItemGroupLocalCollapse(
   blocks: readonly SidebarItemGroupBlock[],
   collapse: SidebarItemGroupLocalCollapse,
@@ -604,7 +607,6 @@ export function applySidebarItemGroupLocalCollapse(
   });
 }
 
-/** `collapse` with group `id` toggled; `undefined` when no block holds it. */
 export function toggleSidebarItemGroupLocalCollapse(
   collapse: SidebarItemGroupLocalCollapse,
   blocks: readonly SidebarItemGroupBlock[],

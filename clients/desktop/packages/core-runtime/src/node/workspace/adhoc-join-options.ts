@@ -35,28 +35,18 @@ export const CORE_WORKSPACE_ADHOC_JOIN_OPTIONS_OPERATIONS: readonly string[] = [
 ];
 
 export interface CoreWorkspaceAdhocJoinOptionsModuleOptions {
-  /** The canonical data root the daemon serves. */
   readonly dataRoot: string;
-  /** The manifest normalizer Electron main reads with. */
   readonly normalizer: Pick<
     WorkspaceConfigNormalizer,
     'normalizeWorkspaceConfig'
   >;
-  /** Source checkout canopy.json reader for applying the source overlay. */
   readonly canopyJson: CanopyJsonSourcePort;
-  /** Resolves a configured sourceRepoPath to its reference checkout root. */
   readonly repoRoot?: (
     sourceRepoPath: string,
     signal?: AbortSignal,
   ) => Promise<string>;
-  /** Path flavor of the serving host (`win32` folds path comparisons). */
   readonly pathFlavor?: 'posix' | 'win32';
-  /** Counts committed archived containers for a workspace; never throws. */
   readonly countArchivedContainers: (workspaceId: string) => Promise<number>;
-  /**
-   * Reads `remote.origin.url` through the daemon's trusted Git read host.
-   * Returns `null` when unavailable or when the repo has no origin remote.
-   */
   readonly readOriginUrl: (
     repoPath: string,
     signal?: AbortSignal,
@@ -165,7 +155,6 @@ export interface RepositorySelectionReader {
   ): Promise<RepoIdentity[]>;
 }
 
-/** Join and temporary-create must see the same source overlays and exclusions. */
 export function createRepositorySelectionReader(
   options: CoreWorkspaceAdhocJoinOptionsModuleOptions,
   canonicalize = false,
@@ -335,8 +324,6 @@ export function createRepositorySelectionReader(
           );
         } catch {
           throwIfAborted(signal);
-          // A workspace whose checkout config cannot be read is left out,
-          // matching Electron main's sidebar read.
           return null;
         }
         throwIfAborted(signal);
@@ -380,12 +367,6 @@ export function createRepositorySelectionReader(
   }
   return { list, resolveRepoIdentity, resolveWorkspaceIdentities };
 }
-/**
- * The daemon's `core.workspace.adhocMultiRepoJoinOptions.list` (CAN-9912):
- * lists saved workspaces that add at least one repository not already present
- * in `sourceWorkspaceId`. Uses the daemon's W5 workspace index/manifests and
- * trusted `GitRepositoryReader` (`origin-url`) with zero host paths on the wire.
- */
 export function createCoreWorkspaceAdhocJoinOptionsModule(
   options: CoreWorkspaceAdhocJoinOptionsModuleOptions,
 ): RuntimeModule {

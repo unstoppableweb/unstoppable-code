@@ -1,23 +1,8 @@
-/**
- * Brand-aware document head bootstrap.
- *
- * Sets `document.title` and injects a favicon `<link>` reflecting the active
- * desktop brand. Called from `main.tsx` before React mounts so the initial
- * paint shows the correct brand chrome.
- *
- * The favicon is derived from the brand's inline SVG markup as a base64 data
- * URI. The Electron renderer is served from a file:// origin and cannot reach
- * the absolute filesystem `.cache/brand/.../web-icon.png` path directly; the
- * inline SVG works universally, scales for any DPI, and avoids depending on
- * the renderer protocol setup.
- */
 import type { DesktopBrandRuntime } from '@canopy/protocol/brand';
 
 const FAVICON_LINK_ID = 'brand-favicon';
 
 function buildSvgFaviconHref(svgContent: string): string {
-  // Encoding via Base64 keeps the data URI clean and avoids accidental
-  // breakage on characters like `#` (which become URL fragments otherwise).
   if (typeof window !== 'undefined' && typeof window.btoa === 'function') {
     return `data:image/svg+xml;base64,${window.btoa(unescape(encodeURIComponent(svgContent)))}`;
   }

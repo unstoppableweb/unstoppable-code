@@ -11,13 +11,6 @@ function isFrontmatterRecord(value: unknown): value is Record<string, unknown> {
   return Object.prototype.toString.call(value) === '[object Object]';
 }
 
-// Frontmatter is untrusted on public share surfaces, so traversal is budgeted
-// in units that approximate serialized characters (strings and keys charge
-// their length; other scalars and containers charge one unit). Repeated YAML
-// aliases would otherwise amplify a compact document — via object fan-out or
-// via re-referenced scalar collections — both here and in any later
-// JSON.stringify of the result. 64K units keeps every legitimate metadata
-// block intact while capping hostile output around that size.
 const MAX_FRONTMATTER_BUDGET = 65_536;
 const MAX_FRONTMATTER_DEPTH = 64;
 
@@ -26,11 +19,8 @@ function scalarCost(value: unknown): number {
 }
 
 interface SanitizeState {
-  /** Objects on the current traversal path — a hit means a true cycle. */
   inProgress: WeakSet<object>;
-  /** Sanitized result plus its expanded node cost, per source object. */
   memo: WeakMap<object, { value: unknown; cost: number }>;
-  /** Remaining expanded-output node budget across the whole document. */
   remaining: number;
 }
 
@@ -57,8 +47,6 @@ function sanitizeFrontmatterValue(
   if (depth >= MAX_FRONTMATTER_DEPTH || state.remaining <= 0) return undefined;
   const memoized = state.memo.get(value);
   if (memoized) {
-    // Re-referencing a sanitized subtree charges its full expanded size so
-    // the total materialized output stays within the document budget.
     if (state.remaining < memoized.cost) return undefined;
     state.remaining -= memoized.cost;
     return memoized.value;
@@ -119,17 +107,6 @@ function sanitizeFrontmatterRecord(
   return sanitized;
 }
 
-/**
- * Split a markdown string into its leading YAML frontmatter and the remaining
- * body. When no frontmatter fence is present the whole input is returned as the
- * body. When the fence is present but the YAML fails to parse, the fence is
- * still stripped and the frontmatter falls back to an empty object.
- *
- * Browser-safe mirror of `apps/desktop-app/src/main/lib/frontmatter.ts`; UI
- * surfaces cannot import main-process modules, so the logic is duplicated here.
- * Sanitization matters: parsed YAML can contain cyclic aliases (which would
- * throw in `JSON.stringify` during render) and prototype-sensitive keys.
- */
 export function parseFrontmatterAndBody(raw: string): {
   frontmatter: Record<string, unknown>;
   body: string;
@@ -143,9 +120,7 @@ export function parseFrontmatterAndBody(raw: string): {
       frontmatter = isFrontmatterRecord(parsed)
         ? sanitizeFrontmatterRecord(parsed)
         : {};
-    } catch {
-      // Keep the body-stripping behavior, but ignore malformed metadata.
-    }
+    } catch {}
   }
 
   return { frontmatter, body: split.body };

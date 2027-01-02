@@ -1,25 +1,37 @@
 import {
+  getProviderForModel,
+  hasAnySelections,
   isAgentModel,
   PIPELINE_EDITOR_PROJECT_ID,
+  type ChatModel,
   type ChatQueueTarget,
   type ChatTabPluginSelections,
   type ChatSendMessageRequest,
-  type SettingsHeldChange,
+  type PersistedChatTab,
 } from '@canopy/desktop-shared/types';
+import { pluginSelectionsEqual } from '@canopy/desktop-shared/lib/effective-plugin-selections';
+import { isBotProjectId } from '@canopy/protocol/chat-targets';
+import { takesSavedPlugins } from '../canopy-runtime/chat-send-wire-fields';
 import {
-  pluginSelectionsEqual,
-  subtractPluginSelections,
-} from '@canopy/desktop-shared/lib/effective-plugin-selections';
-import { orderedSettingsHeldChanges } from '@canopy/protocol/remote-control/shell';
+  withChatBillingChoice,
+  withCurrentChatBilling,
+} from './chat-turn-billing';
 import { logMainProcessWarn } from './main-process-logging';
+import {
+  billedProviderFor,
+  effectiveTabAiCreditsRouting,
+} from '../agents/effective-ai-credits-routing';
+import { resolveGatewayModelEntry } from '@canopy/execution-engine/lib/gateway-model-availability';
 import { normalizePluginSelections } from '@canopy/execution-engine/lib/plugin-selections-normalization';
 import {
+  agentSessionHostPort,
   agentSessionRuntime,
   buildSessionKey,
   chatHasNativeBackgroundWork,
-  canPreserveSessionCapabilitySnapshot,
   canReuseSession,
+  getActiveSessionInfos,
   getSession,
+  getSessionAiCreditsRoutedState,
   getSessionDeferredToolsAllowed,
   getSessionExecutionHarness,
   getSessionPluginSelections,
@@ -27,38 +39,27 @@ import {
   getSessionRecreateReasons,
   getSessionSelectedModel,
   getSessionTurnSettings,
-  updateSessionModel,
+  isSessionAccountProxyRouted,
+  isSessionAiCreditsRouted,
+  type AgentSessionOptions,
   type SessionRecreateReason,
   type SessionTurnSettings,
 } from '@canopy/core-runtime/node/agent/session';
 
-/** What starting a turn for a request would do to the chat's live session. */
 export type TurnSessionReuseDecision =
   | { kind: 'absent' }
   | { kind: 'reuse' }
   | {
       kind: 'recycle';
-      /** Names of the session options that differ; never their values. */
       changedOptions: readonly string[];
       recreateReasons: readonly SessionRecreateReason[];
     };
 
-/**
- * Decides, before any prompt commit, whether dispatching `request` would reuse
- * or recycle the chat's live session, using the same session preparation and
- * matcher as `dispatchWorktreeChatTurn`. With `deferRecreateMarkers` (a send
- * that runs with the live session's settings), every recreate marker except
- * `stop` waits while native background work lives, as dispatch does.
- */
 export async function decideTurnSessionReuse(
   request: ChatSendMessageRequest,
   options: { deferRecreateMarkers?: boolean } = {},
 ): Promise<TurnSessionReuseDecision> {
-  // Keep the dispatch module lazy: queue and settings callers need the cheap
-  // helpers below without loading the provider dispatch funnel.
   const { prepareWorktreeTurnSession } = await import('./worktree-chat-turn');
-  // Model-less requests retain dispatch's lane-default preference persistence
-  // and passive auth observation (which preserves native background work).
   const prepared = await prepareWorktreeTurnSession(
     {
       ...request,
@@ -78,43 +79,21 @@ export async function decideTurnSessionReuse(
     request.worktreeId,
     request.chatId,
   );
-  const recreate =
-    recreateReasons.length > 0 &&
-    !(
-      recreateReasons.every((reason) =>
-        isRecreateDeferrable(reason, options.deferRecreateMarkers === true),
-      ) &&
-      chatHasNativeBackgroundWork(
-        request.projectId,
-        request.worktreeId,
-        request.chatId,
-      )
-    );
-  if (prepared.existingCodeGraphToolsAdvertised !== undefined) {
-    const initialOptions = prepared.buildSessionOptions();
-    const canReuse = !recreate && (await canReuseSession(initialOptions));
-    if (
-      !canReuse &&
-      !(await canPreserveSessionCapabilitySnapshot(initialOptions))
-    ) {
-      prepared.sessionConfiguration =
-        await prepared.resolveSessionConfiguration(
-          prepared.currentCodeGraphToolsAvailable,
-        );
-    }
-  }
-  // Dispatch creates the session with the chat's turn approval authority, and
-  // a session whose rules differ is replaced; predict with the same rules.
+  const recreate = replacesSession(
+    request,
+    recreateReasons,
+    options.deferRecreateMarkers === true,
+  );
   const { resolveChatTurnApprovalAuthority } =
     await import('./chat-turn-approval-authority');
   const approval = await resolveChatTurnApprovalAuthority(request, {
     checkAdmission: false,
   });
-  const sessionOptions = {
+  const sessionOptions = await withCurrentChatBilling({
     ...prepared.buildSessionOptions(),
     approvalMode: approval.approvalMode,
     sessionApprovalRules: approval.sessionApprovalRules,
-  };
+  });
   if (!recreate && (await canReuseSession(sessionOptions))) {
     return { kind: 'reuse' };
   }
@@ -126,12 +105,26 @@ export async function decideTurnSessionReuse(
   };
 }
 
-/**
- * Whether a recreate marker may wait while native background work lives. An
- * aborted query (`stop`) never waits; approval already applies live; a send on
- * the live session's settings defers the rest to a later turn.
- */
-export function isRecreateDeferrable(
+function replacesSession(
+  {
+    projectId,
+    worktreeId,
+    chatId,
+  }: Pick<ChatQueueTarget, 'projectId' | 'worktreeId' | 'chatId'>,
+  reasons: readonly SessionRecreateReason[],
+  usesLiveSessionSettings: boolean,
+): boolean {
+  return (
+    reasons.length > 0 &&
+    !(
+      reasons.every((reason) =>
+        isRecreateDeferrable(reason, usesLiveSessionSettings),
+      ) && chatHasNativeBackgroundWork(projectId, worktreeId, chatId)
+    )
+  );
+}
+
+function isRecreateDeferrable(
   reason: SessionRecreateReason,
   usesLiveSessionSettings: boolean,
 ): boolean {
@@ -140,10 +133,6 @@ export function isRecreateDeferrable(
   );
 }
 
-/**
- * A recycle that would stop live native background work. An aborted session
- * (`stop`) must be recreated and has no live work to protect.
- */
 export function holdsForBackgroundWork(
   target: ChatQueueTarget,
   decision: TurnSessionReuseDecision,
@@ -159,15 +148,25 @@ export function holdsForBackgroundWork(
   );
 }
 
-/**
- * Whether a send to a Cowork, Bot or Pipeline Editor chat would recycle its
- * live session while native background work runs. Those dispatchers commit
- * the prompt before they acquire a session, so this predicts the recycle up
- * front: a recreate marker, or another model, provider, harness, plugin
- * selection or deferred-tools setting (CAN-8966). Plugins compare as the
- * dispatcher would start the session, through its own transforms; if those
- * fail, the send is not held, as before.
- */
+export async function sendStopsBackgroundWork(
+  request: ChatSendMessageRequest,
+): Promise<boolean> {
+  const { projectId, worktreeId, chatId } = request;
+  if (!chatHasNativeBackgroundWork(projectId, worktreeId, chatId)) return false;
+  try {
+    return holdsForBackgroundWork(
+      request,
+      await decideTurnSessionReuse(request),
+    );
+  } catch (error) {
+    logMainProcessWarn(
+      '[chat] Session reuse decision failed before a send:',
+      error,
+    );
+    return true;
+  }
+}
+
 export async function specialNativeSendHoldsForBackgroundWork(
   request: ChatSendMessageRequest,
 ): Promise<boolean> {
@@ -178,16 +177,11 @@ export async function specialNativeSendHoldsForBackgroundWork(
   )
     return false;
   const reasons = getSessionRecreateReasons(projectId, worktreeId, chatId);
-  // An aborted session must be recreated and has no live work to protect;
-  // these dispatchers replace the session for any other marker.
   if (reasons.includes('stop')) return false;
   if (reasons.length > 0) return true;
-  // An unknown live value predicts nothing, so it holds nothing.
   const changes = <T>(requested: T | undefined, live: T | undefined): boolean =>
     requested !== undefined && live !== undefined && requested !== live;
   if (
-    // A model set while native work runs isn't applied to the live session,
-    // so its next acquisition replaces the session.
     changes(
       request.model,
       getSessionSelectedModel(projectId, worktreeId, chatId),
@@ -206,6 +200,7 @@ export async function specialNativeSendHoldsForBackgroundWork(
           false))
   )
     return true;
+  if (await savedBillingHoldsForBackgroundWork(request)) return true;
   if (request.pluginSelections === undefined) return false;
   let effective: ChatTabPluginSelections | undefined;
   try {
@@ -225,7 +220,89 @@ export async function specialNativeSendHoldsForBackgroundWork(
   );
 }
 
-/** The plugin selection a special native dispatcher starts a session with. */
+export async function savedBillingHoldsForBackgroundWork(
+  request: ChatQueueTarget,
+): Promise<boolean> {
+  const { projectId, worktreeId, chatId } = request;
+  if (
+    (!isBotProjectId(projectId) && projectId !== PIPELINE_EDITOR_PROJECT_ID) ||
+    !chatHasNativeBackgroundWork(projectId, worktreeId, chatId)
+  )
+    return false;
+  const live = getActiveSessionInfos(projectId, worktreeId).find(
+    (session) => session.chatId === chatId,
+  );
+  if (!live) return false;
+  try {
+    await billingForSessionAcquisition({
+      cwd: '',
+      projectId,
+      worktreeId,
+      chatId,
+      model: live.model,
+      providerType: live.providerType,
+      executionHarness: live.executionHarness,
+    });
+    return false;
+  } catch (error) {
+    if (isTurnHeldForBackgroundWorkError(error)) return true;
+    logMainProcessWarn('[chat] Could not predict a billing session recycle.');
+    return false;
+  }
+}
+
+export function turnRunsOnCredits(
+  { projectId, worktreeId, chatId }: ChatQueueTarget,
+  turnMessageId: string,
+): boolean {
+  if (isSessionAccountProxyRouted(projectId, worktreeId, chatId)) return false;
+  return (
+    getSession(projectId, worktreeId, chatId)?.getTypedSteerAppliedSettings?.(
+      turnMessageId,
+    )?.aiCreditsRouted ??
+    getSessionAiCreditsRoutedState(projectId, worktreeId, chatId) === true
+  );
+}
+
+export async function turnPaysAsChosen(
+  { projectId, worktreeId, chatId }: ChatQueueTarget,
+  turnMessageId: string,
+  readChosen: () => Promise<
+    | Pick<PersistedChatTab, 'aiCreditsRouting' | 'subscriptionBillingOverride'>
+    | undefined
+  >,
+): Promise<boolean> {
+  const live = getActiveSessionInfos(projectId, worktreeId).find(
+    (session) => session.chatId === chatId,
+  );
+  if (!live) return true;
+  const chosen = await readChosen();
+  if (!chosen) return false;
+  const next = withChatBillingChoice(
+    {
+      cwd: '',
+      projectId,
+      worktreeId,
+      chatId,
+      model: live.model,
+      providerType: live.providerType,
+      executionHarness: live.executionHarness,
+    },
+    chosen,
+  );
+  if (isSessionAccountProxyRouted(projectId, worktreeId, chatId))
+    return next.aiCreditsRouting?.active !== true;
+  const changes = await agentSessionRuntime().getSessionChangedOptions(next);
+  if (!changes.includes('routing')) return true;
+  return (
+    next.subscriptionBillingOverride === true &&
+    getSessionAiCreditsRoutedState(projectId, worktreeId, chatId) === false &&
+    getSession(projectId, worktreeId, chatId)?.getTypedSteerAppliedSettings?.(
+      turnMessageId,
+    )?.aiCreditsRouted === false
+  );
+}
+
 async function specialNativeSessionPluginSelections(
   request: ChatSendMessageRequest,
 ): Promise<ChatTabPluginSelections | undefined> {
@@ -259,51 +336,45 @@ async function specialNativeSessionPluginSelections(
     : merged;
 }
 
-// Session option names and recreate reasons, by what a person would call
-// them. Unlisted entries (`stop`, live-applied `approval`, `unspecified`) name
-// nothing a held send waits to apply.
-const SETTINGS_HELD_CHANGE_BY_CAUSE: Readonly<
-  Partial<Record<string, SettingsHeldChange>>
-> = {
-  model: 'model',
-  selectedModel: 'model',
-  providerType: 'agent',
-  executionHarness: 'agent',
-  assistantMode: 'agent',
-  plan: 'plan_mode',
-  pluginSelections: 'plugins',
-  plugins: 'plugins',
-  toolProfile: 'tools',
-  deferredToolsAllowed: 'tools',
-  codeGraphToolsAdvertised: 'tools',
-  systemPromptAppend: 'instructions',
-  sessionApprovalRules: 'approval_rules',
-  managedDelegationMode: 'delegation',
-  managed_delegation: 'delegation',
-  codex_preferences: 'codex_preferences',
-  // Mods belong to plugins, so a held send names the plugin change.
-  claude_mods: 'plugins',
-  authGeneration: 'account',
-  routing: 'account',
-  account: 'account',
-  workOwner: 'organization',
-  executionContext: 'organization',
-  organization: 'organization',
-};
-
-/** What a recycle would change, in display order; empty when not a recycle. */
-export function settingsHeldChanges(
-  decision: TurnSessionReuseDecision,
-): SettingsHeldChange[] {
-  if (decision.kind !== 'recycle') return [];
-  return orderedSettingsHeldChanges(
-    [...decision.changedOptions, ...decision.recreateReasons].flatMap(
-      (cause) => SETTINGS_HELD_CHANGE_BY_CAUSE[cause] ?? [],
-    ),
-  );
+export async function steerChangesLivePlugins(
+  request: ChatSendMessageRequest,
+): Promise<boolean> {
+  const { projectId, worktreeId, chatId, pluginSelections: asked } = request;
+  if (
+    request.sendWhileRunning !== 'steer' ||
+    asked === undefined ||
+    !takesSavedPlugins(projectId)
+  )
+    return false;
+  if (!getSession(projectId, worktreeId, chatId))
+    return hasAnySelections(asked);
+  const same = (
+    a: ChatTabPluginSelections | undefined,
+    b: ChatTabPluginSelections | undefined,
+  ): boolean =>
+    pluginSelectionsEqual(
+      normalizePluginSelections(a ?? NO_PLUGINS),
+      normalizePluginSelections(b ?? NO_PLUGINS),
+    );
+  const settings = getSessionTurnSettings(projectId, worktreeId, chatId);
+  if (settings) return !same(asked, settings.pluginSelections);
+  const live = getSessionPluginSelections(projectId, worktreeId, chatId);
+  try {
+    const { normalizeAccountMcpSelectionsKeepingPins } =
+      await import('../mcp/account-catalog');
+    return (
+      !same(await normalizeAccountMcpSelectionsKeepingPins(asked), live) &&
+      !same(await specialNativeSessionPluginSelections(request), live)
+    );
+  } catch (error) {
+    logMainProcessWarn(
+      '[chat] Could not compare the plugins of a steered message, so it waits:',
+      error,
+    );
+    return true;
+  }
 }
 
-/** A pre-commit refusal: the row stays queued until the work ends. */
 export class TurnHeldForBackgroundWorkError extends Error {
   readonly code = 'turn_held_for_background_work';
 
@@ -315,100 +386,41 @@ export class TurnHeldForBackgroundWorkError extends Error {
   }
 }
 
+async function billingForSessionAcquisition(
+  options: AgentSessionOptions,
+  { holdAnyChange = false }: { holdAnyChange?: boolean } = {},
+): Promise<AgentSessionOptions> {
+  const current = await withCurrentChatBilling(options);
+  await holdChangeForBackgroundWork(current, holdAnyChange);
+  return current;
+}
+
+async function holdChangeForBackgroundWork(
+  options: AgentSessionOptions,
+  holdAnyChange: boolean,
+): Promise<void> {
+  const { projectId, worktreeId, chatId } = options;
+  if (!chatHasNativeBackgroundWork(projectId, worktreeId, chatId)) return;
+  const changes = await agentSessionRuntime().getSessionChangedOptions(options);
+  if (
+    (holdAnyChange ? changes.length > 0 : changes.includes('routing')) &&
+    holdsForBackgroundWork(options, {
+      kind: 'recycle',
+      changedOptions: changes,
+      recreateReasons: getSessionRecreateReasons(projectId, worktreeId, chatId),
+    })
+  )
+    throw new TurnHeldForBackgroundWorkError();
+}
+
 export function isTurnHeldForBackgroundWorkError(
   error: unknown,
 ): error is TurnHeldForBackgroundWorkError {
   return error instanceof TurnHeldForBackgroundWorkError;
 }
 
-/**
- * Returns `request` with its user-editable settings (model, provider, harness,
- * plugins, plan mode, model config) replaced by the ones the chat's live
- * session runs with, so the send cannot restart it. Account, work-owner and
- * routing identity are never rewritten. Without a live session the request is
- * returned unchanged.
- */
-export function applyLiveSessionSettings<T extends ChatSendMessageRequest>(
-  request: T,
-): T {
-  const settings = liveSessionSettingsOverlay(request);
-  return settings ? { ...request, ...settings } : request;
-}
-
-/**
- * Whether a refused ordinary send may run on the live session's captured
- * settings: only when its Plan and proposal restrictions match the live
- * session and the live plugins are within its own, so the fallback never
- * runs a restricted request more broadly.
- */
-export function liveSettingsKeepRestrictions(
-  request: ChatSendMessageRequest,
-): boolean {
-  const live = getSessionTurnSettings(
-    request.projectId,
-    request.worktreeId,
-    request.chatId,
-  );
-  return (
-    live !== undefined &&
-    (request.planMode === true) === (live.planMode === true) &&
-    (request.codexProposalMode === 'required') ===
-      (live.codexProposalMode === 'required') &&
-    livePluginsWithin(request)
-  );
-}
-
 const NO_PLUGINS = { collectionIds: [], skillRefs: [], pluginRefs: [] };
 
-/**
- * Whether the live session grants nothing the request lacks: no plugin,
- * connector or deferred tools the chat has since removed (CAN-8630).
- */
-export function livePluginsWithin(request: ChatSendMessageRequest): boolean {
-  const live = getSessionTurnSettings(
-    request.projectId,
-    request.worktreeId,
-    request.chatId,
-  );
-  return (
-    live !== undefined &&
-    pluginSelectionsEqual(
-      subtractPluginSelections(
-        live.pluginSelections ?? NO_PLUGINS,
-        request.pluginSelections ?? NO_PLUGINS,
-      ),
-      NO_PLUGINS,
-    ) &&
-    (live.deferredToolsAllowed === false ||
-      request.deferredToolsAllowed !== false)
-  );
-}
-
-/**
- * As `livePluginsWithin`, and the request sets no MCP auth handler the live
- * session lacks: a handler either side sets alone changes how a connector
- * signs in (CAN-8768).
- */
-export function liveSettingsWithin(request: ChatSendMessageRequest): boolean {
-  const live = getSessionTurnSettings(
-    request.projectId,
-    request.worktreeId,
-    request.chatId,
-  );
-  return (
-    live !== undefined &&
-    livePluginsWithin(request) &&
-    subtractPluginSelections(
-      request.pluginSelections ?? NO_PLUGINS,
-      live.pluginSelections ?? NO_PLUGINS,
-    ).mcpHttpAuthPreferences === undefined
-  );
-}
-
-/**
- * The live session's user-editable settings, without approval: approval
- * always follows the live approval registry and is never held.
- */
 export function liveSessionSettingsOverlay(
   target: ChatQueueTarget &
     Pick<ChatSendMessageRequest, 'thinkingLevel' | 'modelConfig'>,
@@ -435,32 +447,71 @@ export function liveSessionSettingsOverlay(
   return overlay;
 }
 
-/**
- * Moves the chat's live session to the request's model in place, as the
- * model picker does for an idle session, so a send that runs on the live
- * session's settings still runs on the model the person chose. Only a model
- * change within the live provider and harness qualifies; Agent models need a
- * new session and keep the live model. Returns whether the model changed.
- */
-export async function applyRequestModelToLiveSession(
-  request: ChatSendMessageRequest,
-): Promise<boolean> {
-  const { projectId, worktreeId, chatId, model } = request;
-  const live = getSessionTurnSettings(projectId, worktreeId, chatId);
-  const session = getSession(projectId, worktreeId, chatId);
+function creditsCanStandInForLogin(model: string | undefined): boolean {
+  const route = resolveGatewayModelEntry(model);
+  return (
+    route !== undefined && !route.gatewayOnly && route.origin !== 'org-gateway'
+  );
+}
+
+export async function creditsPayNextTurn(
+  {
+    projectId,
+    worktreeId,
+    chatId,
+  }: Pick<ChatQueueTarget, 'projectId' | 'worktreeId' | 'chatId'>,
+  model: ChatModel,
+  billing: Parameters<typeof withChatBillingChoice>[1],
+): Promise<'chosen' | 'running' | undefined> {
+  const provider = billedProviderFor(getProviderForModel(model));
+  if (!provider || billing.subscriptionBillingOverride) return undefined;
+  const chosen = effectiveTabAiCreditsRouting(
+    billing.aiCreditsRouting,
+    provider,
+  );
+  if (!creditsCanStandInForLogin(chosen?.modelId ?? model)) return undefined;
+  if (chosen?.active)
+    return agentSessionHostPort().accountProxyChatUsesNativeSignIn(
+      provider,
+      buildSessionKey(projectId, worktreeId, chatId),
+    )
+      ? undefined
+      : 'chosen';
+  const live = getActiveSessionInfos(projectId, worktreeId).find(
+    (session) => session.chatId === chatId,
+  );
   if (
-    !live?.model ||
-    !session ||
-    !model ||
-    model === live.model ||
-    isAgentModel(model) ||
-    isAgentModel(live.model) ||
-    (request.providerType ?? live.providerType) !== live.providerType ||
-    (request.executionHarness ?? live.executionHarness) !==
-      live.executionHarness
+    !live ||
+    live.providerType !== provider ||
+    !creditsCanStandInForLogin(live.model) ||
+    !isSessionAiCreditsRouted(projectId, worktreeId, chatId)
   )
-    return false;
-  await session.setModel(model);
-  updateSessionModel(buildSessionKey(projectId, worktreeId, chatId), model);
-  return true;
+    return undefined;
+  const selected = getSessionSelectedModel(projectId, worktreeId, chatId);
+  if (
+    (selected !== undefined && selected !== model) ||
+    replacesSession(
+      { projectId, worktreeId, chatId },
+      getSessionRecreateReasons(projectId, worktreeId, chatId),
+      false,
+    )
+  )
+    return undefined;
+  const changes = await agentSessionRuntime().getSessionChangedOptions(
+    withChatBillingChoice(
+      {
+        cwd: '',
+        projectId,
+        worktreeId,
+        chatId,
+        model: live.model,
+        providerType: live.providerType,
+        executionHarness: live.executionHarness,
+      },
+      billing,
+    ),
+  );
+  return changes.includes('routing') || changes.includes('authGeneration')
+    ? undefined
+    : 'running';
 }

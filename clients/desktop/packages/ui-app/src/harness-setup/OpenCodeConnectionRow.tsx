@@ -21,13 +21,6 @@ import {
   type HarnessSetupFailure,
 } from './host';
 
-/**
- * The OpenCode provider row: Connect downloads OpenCode, and "Sign in to a
- * provider" runs OpenCode's own sign-in through the host's sign-in surface.
- * `onSignInClosed` runs when that sign-in closes, so the host can load the
- * provider's models again. Nothing renders while OpenCode is unsupported on
- * the computer.
- */
 export function OpenCodeConnectionRow({
   client,
   onSignInClosed,
@@ -36,22 +29,9 @@ export function OpenCodeConnectionRow({
   hostStatus,
 }: {
   readonly client: HarnessSetupClient['opencode'];
-  /**
-   * The status a host has read, such as a page that read it to place the
-   * row. The row then shows the host's reads and never reads the status
-   * itself, so it cannot disagree with where the host listed it.
-   */
   readonly hostStatus?: HarnessOpenCodeStatus;
-  /**
-   * A `Badge` after the provider's name, such as the host's mark for a
-   * provider that is still in preview.
-   */
   readonly titleBadge?: ReactNode;
   readonly onSignInClosed?: () => void;
-  /**
-   * Wraps the row when it renders, such as in its own section; nothing is
-   * framed while OpenCode is unsupported.
-   */
   readonly frame?: (row: JSX.Element) => ReactNode;
 }): ReactNode {
   const host = useHarnessSetupHost();
@@ -63,13 +43,8 @@ export function OpenCodeConnectionRow({
   const [login, setLogin] = useState(false);
   const [busy, setBusy] = useState(false);
   const [failure, setFailure] = useState<HarnessSetupFailure | null>(null);
-  // False while the row is unmounted or its page is kept hidden: a hidden
-  // page's effects are cleaned up and run again when it is shown, and the
-  // row's state survives the hide.
   const mounted = useRef(true);
   const operation = useRef(false);
-  // A cancelled setup rejects with an abort; that is the person's choice, not
-  // a failure to report.
   const cancelRequested = useRef(false);
   useEffect(() => {
     mounted.current = true;
@@ -80,8 +55,6 @@ export function OpenCodeConnectionRow({
       mounted.current = false;
       off();
       if (operation.current) {
-        // Leaving stops the setup, as Cancel does: its rejection is no
-        // failure to show, even when it arrives after the page is back.
         cancelRequested.current = true;
         void client.cancel().catch((reason: unknown) => {
           hostRef.current.reportError(reason);
@@ -91,7 +64,6 @@ export function OpenCodeConnectionRow({
   }, [client]);
   useEffect(() => {
     if (hostStatus !== undefined) {
-      // A setup in flight reports its own progress.
       if (!operation.current) setStatus(hostStatus);
       return undefined;
     }
@@ -136,15 +108,11 @@ export function OpenCodeConnectionRow({
         setFailure(shown);
     } finally {
       operation.current = false;
-      // Never guarded: a row hidden when the action ended is shown again with
-      // this state, and nothing else would clear the flag.
       setBusy(false);
     }
   };
   if (status && !status.supported) return null;
   const connected = status?.enabled && status.installed;
-  // Before OpenCode is connected the line says what Connect costs, so no
-  // paragraph stands under the row.
   const downloadSize = status?.archiveBytes
     ? ` · ${Math.round(status.archiveBytes / 1_000_000)} MB download`
     : '';
@@ -161,8 +129,6 @@ export function OpenCodeConnectionRow({
           : status.phase === 'verifying'
             ? 'Verifying download…'
             : 'Preparing OpenCode…';
-  // A failure takes the subtitle's place; it clears when the next action
-  // starts.
   const rowFailure = harnessRowFailure(failure, 'opencode-connection-error');
   const subtitle = rowFailure ? (
     <SettingsRowFailureText failure={rowFailure} />
@@ -171,9 +137,6 @@ export function OpenCodeConnectionRow({
       {label}
     </span>
   );
-  // Not installed and nothing running: the whole row connects, with the plus
-  // of a provider not set up yet. Once OpenCode is installed the row has two
-  // actions (connect, and sign in to a provider), so it keeps its buttons.
   if (status && !connected && !busy && !status.installed) {
     return (
       <>
@@ -234,10 +197,6 @@ export function OpenCodeConnectionRow({
               {rowFailure ? (
                 <SettingsRowFailureActions failure={rowFailure} />
               ) : null}
-              {/* While something runs, Cancel is the row's one action.
-                  Connected: the providers action as a capsule, then the
-                  More menu with Disconnect, as on every connected provider
-                  row. Installed but not connected keeps its two actions. */}
               {busy || !status ? null : connected ? (
                 <>
                   <ProviderRowAction

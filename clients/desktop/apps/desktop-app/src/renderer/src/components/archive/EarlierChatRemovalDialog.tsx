@@ -10,18 +10,11 @@ export interface EarlierChatRemovalDialogProps {
   readonly workspaceId: string;
   readonly chat: CoworkEarlierChat;
   readonly mode: WorkEntryRemovalMode;
-  /** The project's deletion-retention window, named in the Delete dialog. */
   readonly retentionDays: number;
   readonly testIdPrefix: string;
-  /** The confirmation was cancelled or the removal settled. */
   readonly onClose: () => void;
 }
 
-/**
- * The Archive or Delete confirmation for one earlier chat on the More page:
- * the sidebar row's confirmation, through the same hook and dialog. Mounted
- * only while it is open, so the live-work check reads this one chat.
- */
 export function EarlierChatRemovalDialog({
   workspaceId,
   chat,
@@ -33,7 +26,6 @@ export function EarlierChatRemovalDialog({
   const deleteWorkEntry = useStandaloneChatStore((s) => s.deleteWorkEntry);
   const onDelete = useCallback(
     (entryId: string, options: { mode: WorkEntryRemovalMode }): Promise<void> =>
-      // A failed removal leaves the chat listed and closes the dialog.
       deleteWorkEntry(entryId, workspaceId, {
         lockAfterArchive: options.mode === 'archive',
       }).catch((error: unknown): void => {

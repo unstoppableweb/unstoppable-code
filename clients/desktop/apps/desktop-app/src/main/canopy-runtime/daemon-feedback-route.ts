@@ -17,12 +17,6 @@ import {
 } from './electron-daemon-access';
 import type { ElectronDaemonClient } from './electron-daemon-host';
 
-/**
- * `core.feedback.*` routed to core-daemon on macOS, Linux and Windows
- * (CAN-9905 / CAN-4171). Core-daemon owns the Cloud account calls, the
- * `turn_feedback_outbox` file and automatic outbox flushes; Electron main
- * fails closed with no local fallback and never writes the outbox file.
- */
 export const DAEMON_FEEDBACK_PLATFORMS: Readonly<
   Record<PlatformOperatingSystem, boolean>
 > = { darwin: true, linux: true, win32: true };
@@ -33,11 +27,6 @@ export type FeedbackDaemonClient = Pick<
   ElectronDaemonClient,
   'query' | 'instruction' | 'manifest'
 >;
-
-export interface DaemonFeedbackRouteDeps {
-  readonly platform?: PlatformOperatingSystem | null;
-  readonly session?: (signal?: AbortSignal) => Promise<FeedbackDaemonClient>;
-}
 
 function hostPlatform(): PlatformOperatingSystem | null {
   try {
@@ -153,23 +142,20 @@ function normalizeRouteError(
 }
 
 async function openClient(
-  deps: DaemonFeedbackRouteDeps,
   operation: string,
   idempotency: FeedbackIdempotency,
   signal: AbortSignal,
 ): Promise<FeedbackDaemonClient> {
-  const platform = deps.platform !== undefined ? deps.platform : hostPlatform();
-  if (!selectDaemonFeedback(platform)) {
+  if (!selectDaemonFeedback()) {
     throw new CanopyOperationError({
       kind: 'capability_unavailable',
       message: 'Feedback is not routed to the background service on this host.',
       retry: { kind: 'never' },
     });
   }
-  const session = deps.session ?? defaultFeedbackSession;
   let client: FeedbackDaemonClient;
   try {
-    client = await session(signal);
+    client = await defaultFeedbackSession(signal);
   } catch (error) {
     normalizeRouteError(error, idempotency, false);
   }
@@ -179,19 +165,14 @@ async function openClient(
   return client;
 }
 
-/**
- * Desktop dispatcher handlers for `core.feedback.*` that forward every call
- * to core-daemon over the proven desktop peer session, failing closed with no
- * in-process fallback.
- */
-export function createDaemonFeedbackRouteHandlers(
-  deps: DaemonFeedbackRouteDeps = {},
-): Pick<CoreFeedbackHandlers, 'queries' | 'instructions'> {
+export function createDaemonFeedbackRouteHandlers(): Pick<
+  CoreFeedbackHandlers,
+  'queries' | 'instructions'
+> {
   return {
     queries: {
       'core.feedback.turn.list': async (params, context) => {
         const client = await openClient(
-          deps,
           'core.feedback.turn.list',
           'inherent',
           context.signal,
@@ -210,7 +191,6 @@ export function createDaemonFeedbackRouteHandlers(
     instructions: {
       'core.feedback.turn.rate': async (params, context) => {
         const client = await openClient(
-          deps,
           'core.feedback.turn.rate',
           'inherent',
           context.signal,
@@ -227,7 +207,6 @@ export function createDaemonFeedbackRouteHandlers(
       },
       'core.feedback.turn.update': async (params, context) => {
         const client = await openClient(
-          deps,
           'core.feedback.turn.update',
           'inherent',
           context.signal,
@@ -244,7 +223,6 @@ export function createDaemonFeedbackRouteHandlers(
       },
       'core.feedback.turn.delete': async (params, context) => {
         const client = await openClient(
-          deps,
           'core.feedback.turn.delete',
           'inherent',
           context.signal,
@@ -261,7 +239,6 @@ export function createDaemonFeedbackRouteHandlers(
       },
       'core.feedback.submit': async (params, context) => {
         const client = await openClient(
-          deps,
           'core.feedback.submit',
           'keyed',
           context.signal,

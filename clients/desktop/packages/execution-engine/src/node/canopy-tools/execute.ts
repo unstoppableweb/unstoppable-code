@@ -1,8 +1,3 @@
-/**
- * The daemon-resident Canopy tool executor (CAN-9911 A8). It parses and runs
- * the resident families over the executor ports and hands every other family
- * to the host's `hostFamilies` port, failing closed when no host serves it.
- */
 import { invalidAgentActionArguments as invalidArguments } from '@canopy/agent-actions/tools/definition';
 import type { McpQuestion } from '@canopy/agent-transcript/chat-state/types';
 import { formatAskUserAnswers } from '../../lib/ask-user-answers';
@@ -33,11 +28,8 @@ import {
   searchMemorySchema,
   showFilesSchema,
 } from './input-schemas';
+import { canopyToolWatcherKey, executeCanopyToolWatcher } from './watchers';
 
-/**
- * The families this executor runs itself. Every other key goes to the host's
- * `hostFamilies` port. A host advertises a key only when it can serve it.
- */
 export const RESIDENT_CANOPY_TOOL_KEYS = Object.freeze([
   'ask_user_question',
   'get_script_output',
@@ -68,7 +60,8 @@ export function isResidentCanopyToolKey(
   return RESIDENT_KEYS.has(key);
 }
 
-/** The result of a family no host serves in this session. */
+export { invalidArguments as invalidCanopyToolArguments };
+
 export function canopyToolUnavailable(): CanopyToolTextResult {
   return {
     isError: true,
@@ -94,6 +87,14 @@ export async function executeCanopyToolCall(
       canonicalKey,
       rawArgs,
       ports.runtime,
+      context,
+    );
+  const watcherKey = canopyToolWatcherKey(canonicalKey);
+  if (watcherKey && ports.runtime.watchers)
+    return executeCanopyToolWatcher(
+      watcherKey,
+      rawArgs,
+      ports.runtime.watchers,
       context,
     );
   return (
@@ -128,7 +129,7 @@ function executeResidentCanopyTool(
     case 'read_pipeline_yaml':
       return executeReadPipelineYaml(rawArgs, runtime);
     case 'show_files':
-      return executeShowFiles(rawArgs, runtime);
+      return executeShowFiles(rawArgs, runtime, context);
     case 'get_file_comments':
       return executeGetFileComments(rawArgs, runtime);
     case 'respond_to_file_comment':
@@ -148,6 +149,16 @@ function executeResidentCanopyTool(
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
+
+const ASK_USER_ENDINGS: ReadonlySet<string> = new Set([
+  'cancelled',
+  'User dismissed',
+  'ask_user_cancelled',
+  'session_destroyed',
+  'turn_cancelled',
+  'Dismissed.',
+  'The question wait ended.',
+]);
 
 async function executeAskUserQuestion(
   rawArgs: unknown,
@@ -200,8 +211,14 @@ async function executeAskUserQuestion(
         isError: true,
       };
     }
+    if (
+      error instanceof Error &&
+      (ASK_USER_ENDINGS.has(error.message) ||
+        error.name === 'AskUserDismissedError')
+    )
+      return { text: 'User dismissed the question.', isError: true };
     return {
-      text: 'User dismissed the question.',
+      text: 'The question could not be delivered, so the user has not answered or dismissed it. Try once more, or continue without the answer and say so.',
       isError: true,
     };
   }
@@ -438,6 +455,7 @@ async function executeReadPipelineYaml(
 async function executeShowFiles(
   rawArgs: unknown,
   runtime: CanopyToolExecutorRuntime,
+  context?: CanopyToolExecutorContext,
 ): Promise<CanopyToolTextResult> {
   const parsed = showFilesSchema.safeParse(rawArgs);
   if (!parsed.success) {
@@ -452,7 +470,10 @@ async function executeShowFiles(
     };
   }
   try {
-    const result = await runtime.showFiles(parsed.data.files);
+    const result = await runtime.showFiles(
+      parsed.data.files,
+      context?.signal ? { signal: context.signal } : undefined,
+    );
     return {
       text: JSON.stringify(result, null, 2),
       isError: result.opened === 0 && result.presentation !== 'deferred',

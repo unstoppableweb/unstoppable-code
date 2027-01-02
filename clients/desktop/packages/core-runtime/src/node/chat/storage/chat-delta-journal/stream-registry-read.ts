@@ -1,6 +1,4 @@
-/** Stream metadata reads, paths and codecs. Nothing here writes a file. */
 import { createHash } from 'node:crypto';
-import { readFile } from 'node:fs/promises';
 import { join, relative, sep } from 'node:path';
 import {
   TranscriptStreamCatalogSchema,
@@ -13,6 +11,7 @@ import {
   type TranscriptStreamRegistryHeader,
 } from '@canopy/protocol/canopy-core';
 import type { PersistedToolOutputReference } from '@canopy/agent-transcript/types';
+import { readFile } from '../confined-fs';
 import { delegationStreamKey } from '../transcript-stream-paths';
 import {
   chatDelegationFileRecord,
@@ -81,8 +80,6 @@ export function streamRegistryPaths(
   parentChatId: string,
   streamKey: string,
 ): StreamRegistryPaths {
-  // The parent path is independently host-validated by the caller; this
-  // helper also refuses traversal for direct use by storage/recovery code.
   if (
     !/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(parentChatId) ||
     !/^[a-f0-9]{64}$/.test(streamKey)
@@ -104,21 +101,10 @@ export function streamCatalogPath(root: string): string {
   return join(root, 'delegations', 'stream-catalog.json');
 }
 
-/**
- * The sealing of the scope whose `transcripts` directory is `root`. A sealed
- * scope's stream metadata and child logs are sealed (phase 01d3c); every
- * other scope's bytes are unchanged.
- */
 export function streamMetadataSealing(root: string): ChatScopeSealing {
   return chatScopeSealingForTranscriptsRoot(root);
 }
 
-/**
- * The whole-file record of a stream metadata file at `path` under `root`:
- * the catalog, a registry or its locator, or a descriptor. Its AAD names the
- * file's final path under `transcripts`, never a staged copy's. `undefined`
- * for a scope that is not sealed, whose bytes are stored as they are.
- */
 function sealedStreamMetadataRecord(
   root: string,
   path: string,
@@ -131,12 +117,6 @@ function sealedStreamMetadataRecord(
   return chatDelegationFileRecord(sealing, name);
 }
 
-/**
- * The bytes to store for stream metadata `bytes` at `path`: the bytes
- * themselves for every other scope, one envelope of them for a sealed scope.
- * Digests a checkpoint marker pins are over these stored bytes; digests the
- * catalog pins are over the registry's own bytes.
- */
 export async function encodeStreamMetadata(
   root: string,
   path: string,
@@ -148,7 +128,6 @@ export async function encodeStreamMetadata(
     : bytes;
 }
 
-/** The metadata bytes of a file's stored bytes; a sealed one is opened. */
 export async function decodeStreamMetadata(
   root: string,
   path: string,
@@ -165,7 +144,6 @@ export async function decodeStreamMetadata(
   }
 }
 
-/** A stream metadata file's bytes, opened for a sealed scope. */
 export async function readStreamMetadata(
   root: string,
   path: string,
@@ -173,10 +151,6 @@ export async function readStreamMetadata(
   return decodeStreamMetadata(root, path, await readFile(path));
 }
 
-/**
- * The row codec of a child stream's log under `root`; `undefined` for a
- * scope that is not sealed.
- */
 export function streamLogCodec(
   root: string,
   parentChatId: string,
@@ -200,15 +174,6 @@ export function assertStreamRegistration(
     integrity('Stream registration target/key mismatch');
 }
 
-/**
- * Whether stream metadata stamped at `revision` belongs under a catalog
- * published at `catalogRevision`. A checkpoint may leave a registry or a
- * descriptor it did not change at the checkpoint that last wrote it, so an
- * older stamp is valid: the catalog pins each registry by digest, and each
- * descriptor is checked against its log. A stamp newer than the catalog is a
- * publication still in progress, and a descriptor is never older than its
- * stream's registration.
- */
 export function publishedAtOrBefore(
   revision: number,
   catalogRevision: number,
@@ -318,11 +283,8 @@ async function optionalRead(
 }
 
 export interface StreamRegistryReadOptions {
-  /** Lease-free readers pass true so a stale locator is ignored, not rebuilt. */
   readOnly?: boolean;
-  /** Verify digest and row count without buffering the whole log. */
   deep?: boolean;
-  /** An unpublished checkpoint may already have appended finals past the descriptor. */
   logMayExtend?: boolean;
 }
 
@@ -336,7 +298,6 @@ export function parseStreamDescriptor(
   );
 }
 
-/** Enumerate the canonical answer bodies retained by a stream descriptor. */
 export function streamDescriptorAnswerReferences(
   descriptor: TranscriptStreamDescriptor,
 ): readonly PersistedToolOutputReference[] {

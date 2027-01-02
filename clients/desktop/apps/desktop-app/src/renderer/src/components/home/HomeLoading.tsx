@@ -3,7 +3,7 @@ import { COMPOSER_DENSITY_CLASS_NAMES } from '@canopy/ui-rich/editor';
 import {
   ChatComposerShell,
   ComposerDrawer,
-  ComposerIconButton,
+  ControlButton,
   ComposerSendButton,
   ComposerHeroFrame,
   Heading,
@@ -27,7 +27,6 @@ import { HOME_HEADINGS } from './homeHeadings';
 
 const noop = (): void => undefined;
 
-/** Home's display components without a live editor, project reads or requests. */
 export function HomeLoading(): JSX.Element | null {
   const slow = useDelayedFlag(true, SLOW_LOAD_NOTE_DELAY_MS);
   if (!useContext(PlaceholderVisibilityContext)) return null;
@@ -56,12 +55,9 @@ export function HomeLoading(): JSX.Element | null {
                 </div>
               }
               aboveContext={
-                // The real drawer tucks under the editor. Clip that extension
-                // so it can't show through the translucent loading surface.
                 <div className="overflow-hidden">
                   <ComposerDrawer edge="top">
                     <HomeComposerContextRow visible>
-                      {/* The project and branch pickers, as two bars. */}
                       <div className="flex gap-3">
                         <span className="flex h-8 items-center px-2">
                           Project
@@ -90,16 +86,14 @@ export function HomeLoading(): JSX.Element | null {
                     </p>
                   </div>
                   <div className="flex items-center justify-between gap-2 p-2">
-                    {/* Active gives the + a fill, so it draws as a circle
-                        like send; the skeleton leaves out an unfilled icon. */}
-                    <ComposerIconButton
-                      capsule
-                      active
+                    <ControlButton
+                      presentation="composer-plus"
+                      appearance={{ tapTarget: 'desktop', active: false }}
                       disabled
                       aria-label="Add"
                     >
                       <PlusIcon size="sm" />
-                    </ComposerIconButton>
+                    </ControlButton>
                     <span className="min-w-0 flex-1 px-2 text-xs">Model</span>
                     <ComposerSendButton
                       kind="send"

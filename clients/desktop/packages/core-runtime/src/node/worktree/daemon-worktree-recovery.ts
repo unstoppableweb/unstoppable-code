@@ -29,14 +29,6 @@ import { isDesktopPeerCaller } from '../../runtime/dispatch-tag-scope';
 import type { CanopyHandlerContext } from '../../runtime/types';
 import { validateId } from '../identifiers';
 
-/*
- * CAN-9912: core-daemon worktree recovery operations
- * (`core.worktree.recovery.list`, `.resolve`, `.finish`, `.setAside`).
- *
- * The production host exposes the query independently. It withholds all
- * instructions until the journal, receipts and quarantine share a writer.
- */
-
 export const CORE_WORKTREE_RECOVERY_QUERY_OPERATIONS = [
   'core.worktree.recovery.list',
 ] as const;
@@ -121,10 +113,6 @@ function assertRecoveryWorkspaceId(workspaceId: string): void {
   }
 }
 
-/**
- * Serializes recovery mutations per workspace so concurrent `resolve`,
- * `setAside`, and `finish` calls against the same workspace never interleave.
- */
 function createWorkspaceRecoveryQueue(): <T>(
   workspaceId: string,
   work: () => Promise<T>,
@@ -145,10 +133,6 @@ function createWorkspaceRecoveryQueue(): <T>(
   };
 }
 
-/**
- * Composes `core.worktree.recovery.{list,resolve,finish,setAside}` as a
- * core-plane `RuntimeModule`.
- */
 export function createCoreWorktreeRecoveryModule(
   options: CoreWorktreeRecoveryModuleOptions,
 ): RuntimeModule {

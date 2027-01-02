@@ -55,24 +55,8 @@ import type { PluginCacheStore } from './plugin-cache-store';
 import type { MarketplaceProviderName } from './provider-launch';
 import type { CoreCatalogPluginWriteHost } from './plugin-write-host';
 
-/*
- * CAN-9911 T06/T07: marketplace writes and their catalog source aliases share
- * one FIFO slot, the cross-process marketplace lock (D3) and the T03
- * plugin-cache store (D1). Provider effects go through
- * {@link MarketplaceProviderPort}, which the launch environment (CAN-7798)
- * fills; disk discovery goes through {@link MarketplaceScanPort}.
- *
- * Curated plugin sync is not part of a daemon refresh (Ruling 09:18 Q2):
- * Electron main's curated scheduler keeps it and publishes through T03.
- */
-
 export type MarketplaceProvider = MarketplaceProviderName;
 
-/**
- * The cross-process marketplace mutation lock (D3). core-platform's
- * `createMarketplaceMutationLock` is the production one; Electron main's
- * remaining marketplace mutations hold the same lock files.
- */
 export interface MarketplaceMutationLock {
   run<T>(operation: () => Promise<T>): Promise<T>;
 }
@@ -82,7 +66,6 @@ export interface MarketplaceProviderOutcome {
   readonly error?: string;
   readonly alreadySatisfied?: boolean;
   readonly marketplaceName?: string;
-  /** Codex structural suppression, as main's CodexMarketplaceOperationResult. */
   readonly structurallyInvalidAtRevision?: string;
   readonly structuralRevisionFallback?: string;
   readonly structuralFailureRevision?: string;
@@ -96,7 +79,6 @@ export interface MarketplaceProviderStatus {
   readonly [key: string]: unknown;
 }
 
-/** A plugins-cache marketplace row in host form (paths are host paths). */
 export interface MarketplaceRecord {
   readonly id: string;
   readonly name: string;
@@ -115,10 +97,6 @@ export interface StoredPluginCatalog {
   readonly marketplaces: readonly MarketplaceRecord[];
 }
 
-/**
- * Provider registration effects. Each call is bounded by the launcher; a
- * thrown error counts as a rejection by that provider.
- */
 export interface MarketplaceProviderPort {
   unregister(
     provider: MarketplaceProvider,
@@ -129,82 +107,51 @@ export interface MarketplaceProviderPort {
     repo: string,
     options?: { readonly refresh?: boolean },
   ): Promise<MarketplaceProviderOutcome>;
-  /**
-   * A provider update of one registered marketplace (refresh
-   * `providerUpdates`), by the name that provider registered it under, which
-   * can differ from the catalog id.
-   */
   update(
     provider: MarketplaceProvider,
     marketplaceName: string,
     caller?: 'refresh',
   ): Promise<MarketplaceProviderOutcome>;
-  /**
-   * The source revision when Codex install metadata is gone: the updated
-   * Claude checkout's HEAD, or the Git remote's HEAD for a Codex-only source.
-   * Absent or null keeps a structurally invalid Codex revision suppressed.
-   */
   sourceRevision?(
     source: MarketplaceRefreshSource,
     via: 'claude-checkout' | 'remote',
   ): Promise<string | null>;
-  /** Main's isStructuralCodexMarketplaceFailure; absent counts as not structural. */
   isStructuralCodexFailure?(error: string | undefined): boolean;
 }
 
-/**
- * One marketplace source a refresh rechecks, as main's
- * MarketplaceRefreshSource: discovered from provider registrations and the
- * stored catalog, on disk only. Extra keys travel to {@link MarketplaceScanPort.scanAll}.
- */
 export interface MarketplaceRefreshSource {
   readonly id: string;
   readonly sourceUrl: string;
-  /** Whether each provider holds a registration for this source now. */
   readonly registered: Readonly<Record<MarketplaceProvider, boolean>>;
-  /** The name Claude registered this source under (main's knownId). */
   readonly claudeMarketplaceName?: string;
-  /** The name Codex lists this source under (Codex discovery). */
   readonly codexMarketplaceName?: string;
-  /** Codex-discovered or persisted scan-only: never registered with Claude. */
   readonly codexScanOnly?: boolean;
-  /** Codex `marketplace/upgrade` accepts Git-backed sources only (default true). */
   readonly codexUpgradeable?: boolean;
-  /** The revision Codex last found structurally invalid. */
   readonly codexStructurallyInvalidAtRevision?: string;
-  /** The stored structural rejection message, kept while suppressed. */
   readonly codexStructuralError?: string;
-  /** Codex install metadata revision; null or absent when it is gone. */
   readonly codexRevision?: string | null;
   readonly [key: string]: unknown;
 }
 
-/** One source's provider outcomes, retained for status assembly. */
 export interface MarketplaceRecheck {
   readonly source: MarketplaceRefreshSource;
   readonly outcomes: Readonly<
     Record<MarketplaceProvider, MarketplaceProviderOutcome>
   >;
-  /** Codex was neither added nor upgraded (official listing status may apply). */
   readonly codexUntouched: boolean;
 }
 
 export interface MarketplaceScanResult {
   readonly marketplaces: readonly MarketplaceRecord[];
-  /** A reply-only overlay (Codex official listing status); never published. */
   readonly decorate?: (catalog: StoredPluginCatalog) => StoredPluginCatalog;
 }
 
-/** Disk discovery; no provider process runs behind it. */
 export interface MarketplaceScanPort {
-  /** The committed plugins-cache document in host form, or null when absent. */
   readCatalog(): Promise<StoredPluginCatalog | null>;
-  /** Null when neither the catalog nor Claude's registry knows `id`. */
   updateFacts(
     id: string,
     existing: MarketplaceRecord | null,
   ): Promise<MarketplaceUpdateFacts | null>;
-  /** The row after an update, from the providers' outcomes. */
   assembleUpdated(input: {
     readonly id: string;
     readonly existing: MarketplaceRecord | null;
@@ -213,17 +160,11 @@ export interface MarketplaceScanPort {
       Record<MarketplaceProvider, MarketplaceProviderOutcome>
     >;
   }): Promise<MarketplaceRecord>;
-  /** The bundled built-in marketplace, rescanned; null when its resources are missing. */
   scanBuiltIn(): Promise<MarketplaceRecord | null>;
-  /** The row with `removed` providers' facets cleared and its counts recomputed. */
   withoutProviders(
     record: MarketplaceRecord,
     removed: readonly MarketplaceProvider[],
   ): MarketplaceRecord;
-  /**
-   * Every external source a refresh rechecks: provider registrations on disk
-   * plus the stored catalog's rows, merged as main's buildMarketplaces does.
-   */
   discoverSources(): Promise<readonly MarketplaceRefreshSource[]>;
   normalizeRepo(repo: string): {
     readonly id: string;
@@ -237,13 +178,11 @@ export interface MarketplaceScanPort {
       Record<MarketplaceProvider, MarketplaceProviderOutcome>
     >;
   }): Promise<MarketplaceRecord>;
-  /** Assembles every row from the rechecked outcomes; runs no provider. */
   scanAll(input: {
     readonly providerUpdates: boolean;
     readonly includeCodexOfficialStatus: boolean;
     readonly rechecked: readonly MarketplaceRecheck[];
   }): Promise<MarketplaceScanResult>;
-  /** Carries per-plugin state from the previous document (main's mergePreservedCacheState). */
   mergePreserved?(
     next: readonly MarketplaceRecord[],
     previous: StoredPluginCatalog | null,
@@ -251,16 +190,8 @@ export interface MarketplaceScanPort {
 }
 
 export interface MarketplaceOperationContext {
-  /** The write's idempotency key; progress frames are keyed by it. */
   readonly operationId: string;
-  /** The caller principal; progress subscribers see only their own scope. */
   readonly scope: string;
-}
-
-export interface MarketplaceRefreshLifecycleEvent {
-  readonly phase: 'started' | 'ended';
-  readonly generation: number;
-  readonly operationId: string;
 }
 
 export interface MarketplaceRefreshState {
@@ -269,9 +200,7 @@ export interface MarketplaceRefreshState {
   readonly operationId: string | null;
 }
 
-/** Saved-selection cleanup after a marketplace row is deleted. */
 export interface MarketplaceSelectionPrunePort {
-  /** Queues the canonical prune owners' cleanup; never runs it inline. */
   scheduleForMarketplace(marketplaceId: string): void;
 }
 
@@ -288,23 +217,11 @@ export interface MarketplaceServiceOptions {
   readonly parseGitHubRepo: GitHubRepositoryParser;
   readonly listSources: () => Promise<CatalogSourceRecord[]>;
   readonly progress?: MarketplaceProgressHub;
-  /**
-   * The authenticated caller that recorded a source refresh operation (its
-   * ledger owner), or null when unknown. Progress for that plan goes to this
-   * scope only; with no answer the plan emits no progress.
-   */
-  readonly refreshScope?: (operationId: string) => Promise<string | null>;
-  readonly clock?: () => Date;
-  /** Provider updates run on `if-stale` once this long has passed; 24 h as main. */
-  readonly providerRefreshTtlMs?: number;
 }
 
 export type MarketplacePluginWriteHost = Pick<
   CoreCatalogPluginWriteHost,
-  | 'addMarketplace'
-  | 'refreshMarketplaces'
-  | 'updateMarketplace'
-  | 'removeMarketplace'
+  'refreshMarketplaces' | 'removeMarketplace'
 >;
 
 type MarketplaceSourceHost = Pick<
@@ -312,43 +229,22 @@ type MarketplaceSourceHost = Pick<
   'listSources' | 'refreshSources' | 'addGitSource' | 'deleteSource'
 >;
 
+interface MarketplaceRefreshRequest {
+  readonly providerUpdates?: 'always' | 'if-stale';
+  readonly includeCodexOfficialStatus?: boolean;
+}
+
 export interface MarketplaceService {
-  /**
-   * The catalog source host. One host serves every caller: a refresh plan's
-   * progress scope comes from its recorded operation (`refreshScope`), never
-   * from the host or the wire.
-   */
   sourceHost(): MarketplaceSourceHost;
   update(
     id: string,
     context: MarketplaceOperationContext,
   ): Promise<CatalogPluginMarketplaceUpdateResult>;
-  remove(
-    request: {
-      readonly id: string;
-      readonly providers?: readonly MarketplaceProvider[];
-    },
-    context: MarketplaceOperationContext,
-  ): Promise<CatalogPluginMarketplaceRemoveResult>;
-
   add(
     repo: string,
     context: MarketplaceOperationContext,
   ): Promise<CatalogPluginMarketplaceAddResult>;
-  refresh(
-    request: {
-      readonly providerUpdates?: 'always' | 'if-stale';
-      readonly includeCodexOfficialStatus?: boolean;
-    },
-    context: MarketplaceOperationContext,
-  ): Promise<CatalogPluginMarketplaceRefreshResult>;
-  /** core.catalog.source.upsert's effect: add, then the source record. */
-  addGitSource(repository: string): Promise<CatalogSourceRecord>;
   refreshState(sourceId?: string): MarketplaceRefreshState;
-  onRefreshLifecycle(
-    listener: (event: MarketplaceRefreshLifecycleEvent) => void,
-  ): () => void;
-  /** The plugin-write host ports this service implements, and only those. */
   pluginWriteHost(): MarketplacePluginWriteHost;
 }
 
@@ -360,7 +256,6 @@ export const MARKETPLACE_PROVIDER_REFRESH_TTL_MS = 24 * 60 * 60 * 1000;
 
 const PROVIDERS: readonly MarketplaceProvider[] = ['claude', 'codex'];
 const SOURCE_UPSERT_SCOPE = 'core.catalog.source.upsert';
-/** Main's MARKETPLACE_REFRESH_CONCURRENCY. */
 const RECHECK_CONCURRENCY = 4;
 const CODEX_ONLY_MESSAGE = 'Marketplace is available only through Codex.';
 
@@ -378,7 +273,6 @@ const MAX_LOCATOR_LENGTH = 512;
 const MAX_DIAGNOSTIC_LENGTH = 1024;
 const URL_USERINFO = /\b([a-z][a-z0-9+.-]*:\/\/)[^\s/?#@]+@/gi;
 
-/** Masks secret tokens only; an SSH user such as `git@` is not one. */
 function maskSecretSpans(text: string): string {
   let masked = '';
   let at = 0;
@@ -389,16 +283,10 @@ function maskSecretSpans(text: string): string {
   return masked + text.slice(at);
 }
 
-/**
- * A credential-free description of a source for progress, rows and replies:
- * no HTTP user info, password, query or fragment. Private launch inputs stay
- * with the provider port.
- */
 export function safeSourceLocator(locator: string): string {
   let text = locator.trim();
   try {
     const url = new URL(text);
-    // An HTTP user is often a token; an SSH user (`git`) is not a secret.
     if (url.protocol === 'http:' || url.protocol === 'https:') {
       url.username = '';
     }
@@ -412,7 +300,6 @@ export function safeSourceLocator(locator: string): string {
   return maskSecretSpans(text).slice(0, MAX_LOCATOR_LENGTH);
 }
 
-/** A provider or store diagnostic with credentials and PII masked, bounded. */
 export function safeDiagnostic(message: string): string {
   return redactSecrets(message.replace(URL_USERINFO, '$1')).slice(
     0,
@@ -428,19 +315,10 @@ function safeOutcome(
     : { ...outcome, error: safeDiagnostic(outcome.error) };
 }
 
-/**
- * A local marketplace path (POSIX, home-relative, Windows drive or UNC). It
- * carries no credential, and `?` or `#` are ordinary file name characters
- * there, so it is the source's identity as written.
- */
 function isLocalSourcePath(locator: string): boolean {
   return /^(?:\/(?!\/)|~(?:[\\/]|$)|[A-Za-z]:[\\/]|\\\\)/.test(locator);
 }
 
-/**
- * The row as it may leave the service: safe locator and provider errors. A
- * local path stays raw: the stored row's sourceUrl is the source identity.
- */
 function safeRow(row: MarketplaceRecord): MarketplaceRecord {
   const status = (provider: MarketplaceProvider): MarketplaceProviderStatus => {
     const current = row.providerStatus[provider];
@@ -457,10 +335,6 @@ function safeRow(row: MarketplaceRecord): MarketplaceRecord {
   };
 }
 
-/**
- * A host's pre-write hand-back of this one request (CAN-9911 S1): it reaches
- * the caller as itself, with no error frame, since main reruns the request.
- */
 function isHandBack(error: unknown): boolean {
   return (
     error instanceof CanopyOperationError &&
@@ -475,7 +349,6 @@ function isStale(error: unknown): boolean {
   );
 }
 
-/** Main's providerSummary wording, so the refusal reads the same. */
 function providerSummary(status: MarketplaceProviderStatus): string {
   if (status.accepted && status.pluginCount === 0)
     return 'accepted, 0 plugins detected';
@@ -495,7 +368,6 @@ function isExternal(marketplace: {
   );
 }
 
-/** A provider that throws counts as rejecting, as main's settleAll does. */
 async function settleProvider(
   work: () => Promise<MarketplaceProviderOutcome>,
 ): Promise<MarketplaceProviderOutcome> {
@@ -506,10 +378,6 @@ async function settleProvider(
   }
 }
 
-/**
- * A stable identity for a discovered source and the provider names it
- * resolved to: equal keys mean an unchanged recheck input.
- */
 function recheckKey(
   source: MarketplaceRefreshSource,
   names: Readonly<Record<MarketplaceProvider, string>>,
@@ -555,7 +423,6 @@ interface RowPublication<T> {
   readonly value: (committed: StoredPluginCatalog) => T;
 }
 
-/** An update's committed row, or the reply that refused it before any commit. */
 type UpdateSettlement =
   | { readonly committed: MarketplaceRecord }
   | { readonly refused: CatalogPluginMarketplaceUpdateResult };
@@ -573,18 +440,11 @@ type AddOutcome =
 export function createMarketplaceService(
   options: MarketplaceServiceOptions,
 ): MarketplaceService {
-  const clock = options.clock ?? ((): Date => new Date());
-  const ttlMs =
-    options.providerRefreshTtlMs ?? MARKETPLACE_PROVIDER_REFRESH_TTL_MS;
-  const lifecycle = new Set<
-    (event: MarketplaceRefreshLifecycleEvent) => void
-  >();
   let generation = 0;
   let runningOperation: string | null = null;
   let runningIds: ReadonlySet<string> | undefined;
   let tail: Promise<unknown> = Promise.resolve();
 
-  /** One FIFO slot, then the cross-process lock, around every mutation. */
   const enqueue = <T>(work: () => Promise<T>): Promise<T> => {
     const run = tail.then(work, work);
     tail = run.then(
@@ -597,7 +457,6 @@ export function createMarketplaceService(
   const mutate = <T>(work: () => Promise<T>): Promise<T> =>
     enqueue(() => options.lock.run(work));
 
-  // Every frame leaves through here: locators and messages are made safe.
   const report = (
     context: MarketplaceOperationContext | undefined,
     progress: CatalogMarketplaceOperationProgress,
@@ -617,21 +476,6 @@ export function createMarketplaceService(
     );
   };
 
-  const announce = (event: MarketplaceRefreshLifecycleEvent): void => {
-    for (const listener of Array.from(lifecycle)) {
-      try {
-        listener(event);
-      } catch {
-        // A failing listener never blocks the refresh or other listeners.
-      }
-    }
-  };
-
-  /**
-   * Publishes the catalog `build` returns against the token observed before
-   * `build` scanned. A stale token means another writer published meanwhile:
-   * re-read and rebuild once, then refuse.
-   */
   const publishFresh = async <
     T extends {
       readonly catalog: StoredPluginCatalog;
@@ -649,7 +493,6 @@ export function createMarketplaceService(
   ): Promise<
     | (T & {
         readonly published: true;
-        /** The document the store normalized and installed. */
         readonly committed: StoredPluginCatalog;
       })
     | { readonly published: false; readonly reason: string }
@@ -672,7 +515,6 @@ export function createMarketplaceService(
               advanceProviderStamp: built.advanceProviderStamp,
               allowLegacy: built.allowLegacy,
             });
-        // A store that reports no normalized document installed the input.
         const committed = (publication.committedCatalog ??
           built.catalog) as StoredPluginCatalog;
         return { ...built, published: true, committed };
@@ -703,9 +545,6 @@ export function createMarketplaceService(
         repo: sourceUrl,
         message,
       });
-    // Pre-effect admission, as main's assertCatalogHealth before an add: a
-    // legacy catalog blocks plugin changes until a refresh revalidates it, so
-    // no provider may register first. publish() keeps its own final guard.
     await options.store.assertCurrent();
     step('running', 1, 'Registering marketplace with Claude and Codex...');
     const [claude, codex] = await Promise.all(
@@ -741,7 +580,7 @@ export function createMarketplaceService(
         publish: true,
         catalog: {
           version: 2,
-          lastRefreshed: clock().toISOString(),
+          lastRefreshed: new Date().toISOString(),
           marketplaces: [...marketplaces, added],
         },
         advanceProviderStamp: false,
@@ -813,16 +652,12 @@ export function createMarketplaceService(
       current?.version === 2 && current.lastProviderRefreshAt
         ? Date.parse(current.lastProviderRefreshAt)
         : Number.NaN;
-    return !Number.isFinite(last) || clock().getTime() - last > ttlMs;
+    return (
+      !Number.isFinite(last) ||
+      Date.now() - last > MARKETPLACE_PROVIDER_REFRESH_TTL_MS
+    );
   };
 
-  /**
-   * The names each provider registered a source under, with main's fallbacks
-   * (plugin-service claudeName/codexName): discovery first for Claude, the
-   * stored row first for Codex, the catalog id last. Like main's
-   * buildMarketplaces, only a v2 row is evidence: a v1 row has no provider
-   * status and its listing name is not a provider registration.
-   */
   const registeredNames = (
     source: MarketplaceRefreshSource,
     catalog: StoredPluginCatalog | null,
@@ -845,12 +680,6 @@ export function createMarketplaceService(
     };
   };
 
-  /**
-   * Main's recheckMarketplaceProviders: a registered provider is updated (or
-   * satisfied inside the TTL), an unregistered eligible one is registered on
-   * every refresh, a Codex-only source never registers with Claude, and a
-   * structurally invalid Codex revision is retried only once it moves.
-   */
   const recheckProviders = async (
     source: MarketplaceRefreshSource,
     providerUpdates: boolean,
@@ -889,7 +718,6 @@ export function createMarketplaceService(
           return null;
         }
       };
-      // Never let a failed Claude update stand in for the Codex revision.
       if (claudeRegistered) {
         if ((await claudePromise).accepted)
           revision = await resolve('claude-checkout');
@@ -958,17 +786,9 @@ export function createMarketplaceService(
     };
   };
 
-  /**
-   * The full refresh up to its publication: the document T03 normalized and
-   * installed, or the refusal that kept it from publishing.
-   */
   const refreshCommitted = async (
-    request: Omit<
-      Parameters<MarketplaceService['refresh']>[0],
-      'providerUpdates'
-    > & {
+    request: Omit<MarketplaceRefreshRequest, 'providerUpdates'> & {
       readonly providerUpdates?: 'always' | 'if-stale' | 'never';
-      /** When set, only these admitted source ids run provider updates. */
       readonly updateSourceIds?: ReadonlySet<string>;
     },
   ): Promise<
@@ -984,14 +804,6 @@ export function createMarketplaceService(
       request.providerUpdates ?? 'if-stale',
       before,
     );
-    // Discover, recheck, then scan, as main's buildMarketplaces. Managed
-    // marketplaces are nudged by their own owners, never here. Discovery sits
-    // inside the publication token: a stale write rediscovers, rechecks only
-    // new or changed sources and reuses the outcomes of unchanged ones, so a
-    // row another T03 publisher added meanwhile is assembled, not overwritten.
-    // A source is unchanged only if its registered names, re-resolved against
-    // this attempt's catalog, are too: a publisher can correct a stored name
-    // without touching discovery.
     let rechecked: readonly MarketplaceRecheck[] = [];
     let recheckedKeys: readonly string[] = [];
     let decorate: MarketplaceScanResult['decorate'];
@@ -1034,7 +846,7 @@ export function createMarketplaceService(
         external.every((marketplace) => marketplace.validProviders.length === 0)
       )
         return { publish: false, reason: V1_MIGRATION_REFUSAL };
-      const now = clock().toISOString();
+      const now = new Date().toISOString();
       return {
         publish: true,
         catalog: {
@@ -1055,12 +867,10 @@ export function createMarketplaceService(
   };
 
   const refreshUnlocked = async (
-    request: Parameters<MarketplaceService['refresh']>[0],
+    request: MarketplaceRefreshRequest,
   ): Promise<CatalogPluginMarketplaceRefreshResult> => {
     const settled = await refreshCommitted(request);
     if (!settled.published) return { success: false, error: settled.reason };
-    // The reply is this publication's document; a later read could see
-    // another writer's.
     const { committed, decorate } = settled;
     return CatalogPluginMarketplaceRefreshResultSchema.parse({
       success: true,
@@ -1068,28 +878,20 @@ export function createMarketplaceService(
     });
   };
 
-  // Only the FIFO owner may advance the generation. A source plan holds one
-  // slot and one lock across all its legs, with a single terminal frame.
   const runRefresh = <T>(
     operationId: string,
-    resolveScope: () => Promise<string | null>,
+    scope: string | null,
     ids: readonly string[] | undefined,
     work: (context: MarketplaceOperationContext | undefined) => Promise<T>,
     failure: (result: T) => string | undefined,
   ): Promise<T> =>
     enqueue(async () => {
-      // Each request's own caller; an unknown caller gets no frames.
-      let context: MarketplaceOperationContext | undefined;
-      try {
-        const scope = await resolveScope();
-        context = scope ? { operationId, scope } : undefined;
-      } catch {
-        context = undefined;
-      }
+      let context: MarketplaceOperationContext | undefined = scope
+        ? { operationId, scope }
+        : undefined;
       runningOperation = operationId;
       runningIds = ids && new Set(ids);
       generation += 1;
-      announce({ phase: 'started', generation, operationId });
       let error: string | undefined = 'The marketplace refresh failed.';
       try {
         const result = await options.lock.run(() => work(context));
@@ -1103,7 +905,6 @@ export function createMarketplaceService(
         runningOperation = null;
         runningIds = undefined;
         generation += 1;
-        announce({ phase: 'ended', generation, operationId });
         report(
           context,
           error !== undefined
@@ -1119,11 +920,14 @@ export function createMarketplaceService(
       }
     });
 
-  const refresh: MarketplaceService['refresh'] = async (request, context) => {
+  const refresh = async (
+    request: MarketplaceRefreshRequest,
+    context: MarketplaceOperationContext,
+  ): Promise<CatalogPluginMarketplaceRefreshResult> => {
     try {
       return await runRefresh(
         context.operationId,
-        () => Promise.resolve(context.scope),
+        context.scope,
         undefined,
         (scoped) => {
           report(scoped, {
@@ -1150,44 +954,24 @@ export function createMarketplaceService(
     plan: CatalogRefreshPlan,
   ): Promise<CatalogRefreshOutcome> => {
     const ids = [...plan.updateSourceIds, ...plan.scanOnlySourceIds];
-    const resolveScope = (): Promise<string | null> =>
-      options.refreshScope?.(plan.operationId) ?? Promise.resolve(null);
     return runRefresh(
       plan.operationId,
-      resolveScope,
+      null,
       ids,
-      async (context) => {
+      async () => {
         const outcome: CatalogRefreshOutcome = { refreshed: [], failed: [] };
         const record = (id: string, valid: boolean): void => {
           (valid ? outcome.refreshed : outcome.failed).push(id);
         };
-        let step = 0;
-        const progress = (id: string): void =>
-          report(context, {
-            operation: 'refresh',
-            status: 'running',
-            marketplaceId: id,
-            currentStep: ++step,
-            totalSteps: ids.length,
-            message: 'Checking installed marketplaces...',
-          });
         const fullUpdate = plan.all && plan.mode === 'update_then_scan';
         if (!fullUpdate) {
           for (const id of plan.updateSourceIds) {
-            progress(id);
-            // A delete may have won the queue since admission.
-            // A typed store refusal (a fence still stale after the rebuild,
-            // a legacy catalog) fails this source only: the outcomes already
-            // gathered stand and the remaining sources still run.
             let refreshed = false;
             try {
               const listed = (await options.listSources()).some(
                 (source) =>
                   source.sourceId === id && source.locator.kind === 'git',
               );
-              // The outcome is the row this update committed, never whether
-              // a reply built from it would validate. Pass 'refresh' so Codex
-              // pins every other Git marketplace during the targeted upgrade.
               const settled = listed
                 ? await updateSettled(id, undefined, 'refresh')
                 : undefined;
@@ -1203,7 +987,6 @@ export function createMarketplaceService(
         }
         const scanIds = fullUpdate ? ids : plan.scanOnlySourceIds;
         if (plan.all || scanIds.length > 0) {
-          for (const id of scanIds) progress(id);
           let committed: StoredPluginCatalog | undefined;
           try {
             const settled = await refreshCommitted({
@@ -1256,8 +1039,6 @@ export function createMarketplaceService(
     return added;
   };
 
-  // Read every input again on a stale observation, including the copy index.
-  // Provider outcomes and pre-removal identity evidence stay outside the retry.
   const publishLatest = async <T>(
     build: (
       latest: StoredPluginCatalog | null,
@@ -1273,9 +1054,6 @@ export function createMarketplaceService(
       };
     });
     if (!published.published) throw new Error(published.reason);
-    // The document T03 normalized for this publication settles the reply and
-    // any cleanup; a later read could see another writer's document, and the
-    // proposed one can fail reply validation after the commit.
     return published.value(published.committed);
   };
 
@@ -1289,12 +1067,14 @@ export function createMarketplaceService(
         ? latest.marketplaces.filter((entry) => entry.id !== id)
         : [];
     if (row !== null) marketplaces.push(row);
-    return { version: 2, lastRefreshed: clock().toISOString(), marketplaces };
+    return {
+      version: 2,
+      lastRefreshed: new Date().toISOString(),
+      marketplaces,
+    };
   };
 
   const updateBuiltIn = async (id: string): Promise<UpdateSettlement> => {
-    // Scan inside the publication fence: main's built-in install publishes
-    // without the marketplace lock, so a stale token rescans.
     const published = await publishFresh<{
       readonly catalog: StoredPluginCatalog;
       readonly marketplace: MarketplaceRecord;
@@ -1344,10 +1124,6 @@ export function createMarketplaceService(
     }
   };
 
-  /**
-   * An update up to its publication: the row T03 committed, or the reply
-   * that refused it. Source refresh outcomes read the committed row.
-   */
   const updateSettled = async (
     id: string,
     context?: MarketplaceOperationContext,
@@ -1361,9 +1137,6 @@ export function createMarketplaceService(
     if (refusal !== undefined)
       return { refused: { success: false, error: refusal } };
     try {
-      // As main's assertCatalogHealth: a legacy catalog refuses an explicit
-      // update inside the lock, before any provider effect. Only a full
-      // refresh revalidates (and migrates) a version 1 catalog.
       await options.store.assertCurrent();
       if (isBuiltInPluginMarketplaceId(id)) return await updateBuiltIn(id);
       if (context)
@@ -1456,7 +1229,6 @@ export function createMarketplaceService(
           marketplaceId: id,
           message: errorMessage(error),
         });
-      // Store refusals keep their codes; anything else is a failed update.
       if (error instanceof CanopyOperationError) throw error;
       return {
         refused: {
@@ -1490,8 +1262,6 @@ export function createMarketplaceService(
     provider: MarketplaceProvider,
     name: string,
   ): Promise<MarketplaceProviderRemoval> => {
-    // A Claude "not found" means already absent whether the port throws it
-    // or returns it as a rejection.
     const absent = (message: string | undefined): boolean =>
       provider === 'claude' &&
       message !== undefined &&
@@ -1534,7 +1304,6 @@ export function createMarketplaceService(
     }
   };
 
-  /** `context` absent: a source delete, whose caller has no progress stream. */
   const removeLocked = async (
     request: {
       readonly id: string;
@@ -1577,7 +1346,6 @@ export function createMarketplaceService(
       if (typeof recorded === 'string' && recorded.length > 0) return recorded;
       return provider === 'claude' ? marketplace.id : marketplace.name;
     };
-    // Unregister can destroy the only evidence for a legacy binding.
     const retirementPort = createMarketplaceCopyRetirementPort({
       identities: await readClaudeEntryIdentities(
         options.identities,
@@ -1586,7 +1354,6 @@ export function createMarketplaceService(
       readIndex: options.readIndex,
       platform: options.platform,
     });
-    // Claude first, then Codex, as Electron main runs them.
     for (const provider of PROVIDERS)
       if (requested.has(provider))
         outcomes[provider] = await unregister(provider, nameOf(provider));
@@ -1628,8 +1395,6 @@ export function createMarketplaceService(
           (provider) =>
             outcomes[provider].removed || outcomes[provider].alreadyAbsent,
         );
-      // Only a deleted row or a Claude removal unbinds copies; a plan keeps
-      // every copy whose ownership it cannot prove.
       const retirement =
         rowDeleted || removedProviders.includes('claude')
           ? await retirementPort.plan({
@@ -1657,9 +1422,7 @@ export function createMarketplaceService(
     if (settled.rowDeleted) {
       try {
         options.prune.scheduleForMarketplace(id);
-      } catch {
-        // Cleanup is deferred and retried by its owner; the removal stands.
-      }
+      } catch {}
     }
     report(context, {
       operation: 'remove',
@@ -1688,8 +1451,6 @@ export function createMarketplaceService(
   return {
     add,
     update,
-    remove,
-    refresh,
     sourceHost: () => ({
       listSources: options.listSources,
       addGitSource,
@@ -1701,7 +1462,6 @@ export function createMarketplaceService(
         remove: (request) => removeLocked(request, undefined),
       }),
     }),
-    addGitSource,
     refreshState: (sourceId) => {
       const operationId =
         sourceId !== undefined && runningIds && !runningIds.has(sourceId)
@@ -1709,37 +1469,12 @@ export function createMarketplaceService(
           : runningOperation;
       return { running: operationId !== null, generation, operationId };
     },
-    onRefreshLifecycle: (listener) => {
-      lifecycle.add(listener);
-      return (): void => {
-        lifecycle.delete(listener);
-      };
-    },
     pluginWriteHost: () => ({
-      updateMarketplace: (request) =>
-        update(
-          request.id,
-          request.operation ?? { scope: 'daemon', operationId: randomUUID() },
-        ),
       removeMarketplace: (request) =>
         remove(
           request,
           request.operation ?? { scope: 'daemon', operationId: randomUUID() },
         ),
-      addMarketplace: async (request) => {
-        // CAN-9911 A2: this host can't record a share, so main adds it.
-        if (request.fromShare !== undefined)
-          throw new CanopyOperationError({
-            kind: 'capability_unavailable',
-            code: CORE_CATALOG_PLUGIN_WRITE_CODES.hostDeclined,
-            message: 'This marketplace change is handled by the desktop app.',
-            retry: { kind: 'never' },
-          });
-        return await add(request.repo, {
-          operationId: request.operation?.operationId ?? randomUUID(),
-          scope: request.operation?.scope ?? SOURCE_UPSERT_SCOPE,
-        });
-      },
       refreshMarketplaces: (request) =>
         refresh(
           {

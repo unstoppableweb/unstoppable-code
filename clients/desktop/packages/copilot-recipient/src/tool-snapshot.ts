@@ -6,12 +6,10 @@ import {
 } from './capability-snapshot';
 import { managedMcpServerFriendlyLabel } from './mcp-server-name';
 
-/** The name a person sees for a server: its friendly managed label, else the raw name. */
 function shownServerName(name: string): string {
   return managedMcpServerFriendlyLabel(name) ?? name;
 }
 
-/** Only the pinned SDK's readiness operations cross this boundary. */
 export interface CopilotToolMetadataRpc {
   tools: Pick<
     CopilotSession['rpc']['tools'],
@@ -28,7 +26,6 @@ type ListedMcpServer = Awaited<
   ReturnType<CopilotToolMetadataRpc['mcp']['list']>
 >['servers'][number];
 
-/** One selected server with the status the runtime reported after initialization. */
 export interface CopilotMcpServerReadiness {
   name: string;
   status: ListedMcpServer['status'];
@@ -36,21 +33,10 @@ export interface CopilotMcpServerReadiness {
 }
 
 export interface CopilotToolReadiness {
-  /** The bound tool set: only servers that connected contribute to it. */
   snapshot: CopilotCapabilitySnapshot;
-  /** Every selected server, so hosts can tell the user which ones sat out. */
   servers: CopilotMcpServerReadiness[];
 }
 
-/**
- * Capture the initialized model-facing table, without connection credentials
- * or URLs. A selected server that failed, needs sign-in, is disabled, was
- * stopped (including by managed policy) or is not configured for the session
- * sits out of the snapshot and is reported; the turn continues with the
- * rest, as the other harnesses do. A server the runtime never listed or is
- * still connecting leaves the bound tool set unknown, so that stays
- * fail-closed.
- */
 export async function readCopilotToolSnapshot(
   rpc: CopilotToolMetadataRpc,
   selectedServers: readonly string[],
@@ -80,9 +66,6 @@ export async function readCopilotToolSnapshot(
       }
     } catch (error) {
       signal.throwIfAborted();
-      // Native startup can outlast the setup budget. A normal prompt may use
-      // its other tools; an activation's separate required-target gate will
-      // refuse to continue with this server still unavailable.
       if (!startupDeadline.aborted || !onMcpToolsReady) throw error;
     }
   }
@@ -181,14 +164,6 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-/**
- * A value that reads like a credential rather than a word: it carries a
- * digit, mixes cases, or is long enough that no ordinary word matches. After
- * whitespace or a bare colon the keyword may be followed by prose ("Basic
- * Authentication Required", "token: Unauthorized"), so a single capitalized
- * word there is still a word; after an equals sign or inside quoted JSON,
- * "password=Correcthorse" is a value.
- */
 function looksLikeCredential(value: string, relaxed: boolean): boolean {
   const cased = relaxed ? value.slice(1) : value;
   return (
@@ -198,11 +173,8 @@ function looksLikeCredential(value: string, relaxed: boolean): boolean {
   );
 }
 
-/** Env keys whose values are treated as secrets; other env values are plain config. */
 const CREDENTIAL_ENV_KEY = /key|token|secret|password|passwd|credential|auth/i;
-/** The credential behind an HTTP auth scheme, when a header value carries one. */
 const HEADER_SCHEME = /^(?:bearer|basic|token)\s+(\S+)$/i;
-/** Closers that end a URL only when their opener is not inside it. */
 const URL_CLOSERS = new Map([
   [')', '('],
   [']', '['],
@@ -211,14 +183,6 @@ const URL_CLOSERS = new Map([
 ]);
 const URL_OPENERS = new Set(URL_CLOSERS.values());
 
-/**
- * Split the punctuation that follows a URL in prose from the URL itself:
- * sentence punctuation, a quote or backtick, and a closer whose opener is
- * not inside the URL, so "(see https://x.example/y)" gives its bracket back
- * while "https://x.example/y(z)" and "?token=[redacted]" keep theirs. Each
- * bracket is counted once, so a long run of closers in untrusted runtime
- * text costs linear time.
- */
 function splitUrlTrailer(url: string): [string, string] {
   const counts = new Map<string, number>();
   for (let i = 0; i < url.length; i += 1) {
@@ -242,35 +206,20 @@ function splitUrlTrailer(url: string): [string, string] {
   return [url.slice(0, end), url.slice(end)];
 }
 
-/** Headers that carry content negotiation or routing, never a credential. */
 const BENIGN_HEADER =
   /^(?:accept(?:-[a-z]+)?|content-(?:type|length)|user-agent|cache-control|connection|host|origin|referer)$/i;
 
-/**
- * The runtime's connection error, made safe for a transcript notice, a log
- * line or a thrown message: known secret values are redacted, URLs are
- * reduced to their origin so query strings and paths never carry a key,
- * values after a credential keyword are masked, whitespace is collapsed and
- * the text is bounded. Undefined when nothing useful remains.
- */
 export function describeCopilotMcpServerError(
   error: string | undefined,
   secretValues: readonly string[] = [],
 ): string | undefined {
   if (typeof error !== 'string') return undefined;
   let text = error;
-  // Longest first, so a shorter secret that prefixes a longer one cannot
-  // leave the longer one's remainder behind.
   for (const secret of Array.from(secretValues).sort(
     (a, b) => b.length - a.length,
   ))
     if (secret.length >= 4) text = text.split(secret).join('[redacted]');
   text = text
-    // Any HTTP or WebSocket URL, down to its origin, so a path or query never
-    // carries a key. Only whitespace or a double quote, which is never legal
-    // unencoded in a URL, ends it; the punctuation that follows it in prose
-    // stays outside. Runs before the keyword mask so a masked value inside a
-    // URL cannot end the match early.
     .replace(/\b(?:https?|wss?):\/\/[^\s"]+/gi, (url) => {
       const [bare, trailing] = splitUrlTrailer(url);
       try {
@@ -279,11 +228,6 @@ export function describeCopilotMcpServerError(
         return `[url]${trailing}`;
       }
     })
-    // A credential after a credential keyword (bearer, token, basic,
-    // api_key, secret, password; also as the tail of access_token, x-api-key
-    // or a quoted JSON key), with a space, colon or equals between; only a
-    // value that reads like a credential is masked, so "Basic Authentication
-    // Required" and "secret=plainword" survive.
     .replace(
       /(?<![A-Za-z0-9])(bearer|token|basic|api[_-]?key|secret|password|passwd)(["']?\s*[:=]\s*["']?|\s+)([A-Za-z0-9._~+/=!@#$%^&*-]{8,})/gi,
       (match, keyword: string, separator: string, value: string) =>
@@ -296,21 +240,10 @@ export function describeCopilotMcpServerError(
   if (!text) return undefined;
   if (text.length <= MCP_ERROR_MAX_LENGTH) return text;
   let head = text.slice(0, MCP_ERROR_MAX_LENGTH - 1);
-  // Never end on a high surrogate: drop it rather than split the character.
   if (/[\uD800-\uDBFF]$/.test(head)) head = head.slice(0, -1);
   return `${head}…`;
 }
 
-/**
- * Header values of a session's MCP server config, the bare credential behind
- * a header's auth scheme, and the values of credential-named env keys, so a
- * connection error that echoes one of them can be redacted before it is
- * shown or logged. Left out, because masking them would hit ordinary words
- * or garble the reason: values under four characters, content-negotiation
- * headers such as Accept and Content-Type, ordinary env config, and stdio
- * `args`. A credential passed on a command line is not collected; the
- * keyword mask in {@link describeCopilotMcpServerError} is its only cover.
- */
 export function collectCopilotMcpSecretValues(
   mcpServers: Readonly<Record<string, unknown>> | undefined,
 ): string[] {
@@ -335,11 +268,6 @@ export function collectCopilotMcpSecretValues(
   return Array.from(values);
 }
 
-/**
- * A pipeline step or delegated task has nobody to sign in mid-turn, so a
- * selected server that sat out fails the run by name instead of silently
- * narrowing the tools the author selected.
- */
 export function assertCopilotMcpServersConnected(
   servers: readonly CopilotMcpServerReadiness[],
   secretValues: readonly string[] = [],

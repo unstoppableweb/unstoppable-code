@@ -1,13 +1,3 @@
-// S0.3 probe: one browser profile binding (a Session) with its probe-owned
-// enforcement surface. Electron main process only.
-//
-// Per Session this installs exactly ONE onBeforeRequest listener, modelling
-// BrowserProfileNetworkPolicy as the sole owner: the maintenance pause and the
-// lease URL policy compose inside that single callback. Everything else here
-// (resolving gateway, header attribution, permission/download/device handlers,
-// window-open and frame-navigation guards, CDP chooser interception) is a
-// disposable probe fixture, not a production composition claim.
-
 import { randomBytes } from 'node:crypto';
 import { mkdirSync } from 'node:fs';
 import path from 'node:path';
@@ -28,32 +18,19 @@ export const ATTRIBUTION_HEADER = 'x-s03-lease';
 const SAFE_CONTROL_PERMISSIONS = new Set(['notifications']);
 const MAX_EVENTS = 20000;
 
-/**
- * @param {{
- *   kind: 'shared'|'task',
- *   partition: string,
- *   workDir: string,
- *   ports: { local: number, public: number },
- *   deniedOrigins: string[],
- * }} options
- */
 export async function createBinding(options) {
   const { kind, partition, workDir, ports } = options;
   const ses = session.fromPartition(partition, { cache: false });
   const downloadsDir = path.join(workDir, 'downloads', kind);
   mkdirSync(downloadsDir, { recursive: true });
 
-  /** @type {Map<number, { token: string, exceptionOrigin: string, deniedOrigins: string[] }>} */
   const leases = new Map();
-  /** Task profile: every request in the Session belongs to the task lease. */
   let sessionLease = null;
   const controlIds = new Set();
   const windows = new Set();
   const listenerEvents = [];
   const handlerEvents = [];
   const setupNotes = [];
-  // Mirrors BrowserProfileNetworkPolicy's maintenance fence so the single
-  // callback shows how a lease decision composes with it. Never fenced here.
   const maintenance = { paused: false, controls: new Set() };
 
   const push = (list, entry) => {
@@ -70,7 +47,6 @@ export async function createBinding(options) {
     (id !== undefined && id !== null && leases.has(id)) ||
     (kind === 'task' && sessionLease !== null);
 
-  // ── Resolving gateway: the only component that sees the actual address ──
   const resolver = createSyntheticResolver({
     'public.s03.test': ['203.0.113.10'],
     'local.s03.test': ['127.0.0.1'],
@@ -88,7 +64,7 @@ export async function createBinding(options) {
     ) {
       return { host: '127.0.0.1', port };
     }
-    return null; // never dial anything else: no egress
+    return null;
   };
   const decide = (ctx) => {
     const lease =
@@ -124,7 +100,6 @@ export async function createBinding(options) {
     proxyResolution[probe] = await ses.resolveProxy(probe);
   }
 
-  // ── The sole onBeforeRequest listener for this Session ──
   ses.webRequest.onBeforeRequest((details, callback) => {
     const id = details.webContentsId;
     const maintenanceCancel =
@@ -152,8 +127,6 @@ export async function createBinding(options) {
     });
     callback({ cancel });
   });
-  // Attribution for the gateway: plain-HTTP proxy requests carry the lease
-  // token. CONNECT tunnels cannot. Page-supplied copies are always removed.
   ses.webRequest.onBeforeSendHeaders((details, callback) => {
     const requestHeaders = {};
     for (const [name, value] of Object.entries(details.requestHeaders)) {
@@ -165,7 +138,6 @@ export async function createBinding(options) {
     callback({ requestHeaders });
   });
 
-  // ── Permission, device, download handlers (attributed by webContents) ──
   ses.setPermissionRequestHandler((contents, permission, callback, details) => {
     const id = contents ? contents.id : null;
     const leased = isLeasedId(id ?? undefined);
@@ -264,11 +236,6 @@ export async function createBinding(options) {
     });
   });
 
-  /**
-   * Opens a hidden tab. Leased tabs get a lease before any navigation.
-   * @param {'leased'|'control'} role
-   * @param {string|null} exceptionOrigin
-   */
   async function openTab(role, exceptionOrigin) {
     const win = new BrowserWindow({
       show: false,
@@ -310,8 +277,6 @@ export async function createBinding(options) {
         detail: redactUrl(details.url),
       });
       if (leased) return { action: 'deny' };
-      // The child inherits the opener's Session and web preferences; only
-      // visibility is overridden so the control pop-up stays hidden.
       return { action: 'allow', overrideBrowserWindowOptions: { show: false } };
     });
     contents.on('did-create-window', (child) => {
@@ -334,8 +299,6 @@ export async function createBinding(options) {
         deniedOrigins: lease.deniedOrigins,
       });
       if (decision.allow) return;
-      // Only non-network schemes are decided here; network URLs are the sole
-      // listener's job so its evidence is not double counted.
       if (decision.reason !== 'scheme-denied') return;
       event.preventDefault();
       push(handlerEvents, {
@@ -357,8 +320,6 @@ export async function createBinding(options) {
       callback('');
     });
 
-    // Chooser interception must be active before any page can open one: a
-    // native panel would otherwise appear on screen.
     await contents.loadURL('about:blank');
     contents.debugger.attach('1.3');
     contents.debugger.on('message', (_event, method, params) => {

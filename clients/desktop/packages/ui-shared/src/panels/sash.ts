@@ -29,28 +29,18 @@ import { ABOVE_BROWSER_ATTRIBUTE } from '../lib/above-browser';
 import { Emitter, type Event } from '../lib/emitter';
 import { getWindow, scheduleWindowTimeout } from '../lib/window-registry';
 
-/**
- * Allow the sashes to be visible at runtime.
- * @remark Use for development purposes only.
- */
 const DEBUG = false;
 
 const isMacintosh =
   typeof navigator === 'object' &&
   /Macintosh|Mac OS X/.test(navigator.userAgent);
 
-/**
- * A vertical sash layout provider provides position and height for a sash.
- */
 export interface IVerticalSashLayoutProvider {
   getVerticalSashLeft(sash: Sash): number;
   getVerticalSashTop?(sash: Sash): number;
   getVerticalSashHeight?(sash: Sash): number;
 }
 
-/**
- * A horizontal sash layout provider provides position and width for a sash.
- */
 export interface IHorizontalSashLayoutProvider {
   getHorizontalSashTop(sash: Sash): number;
   getHorizontalSashLeft?(sash: Sash): number;
@@ -84,40 +74,14 @@ export interface IBoundarySashes {
 }
 
 export interface ISashOptions {
-  /**
-   * Whether a sash is horizontal or vertical.
-   */
   readonly orientation: Orientation;
 
-  /**
-   * The width or height of a vertical or horizontal sash, respectively.
-   */
   readonly size?: number;
 
-  /**
-   * A reference to another sash, perpendicular to this one, which
-   * aligns at the start of this one. A corner sash will be created
-   * automatically at that location.
-   *
-   * The start of a horizontal sash is its left-most position.
-   * The start of a vertical sash is its top-most position.
-   */
   readonly orthogonalStartSash?: Sash;
 
-  /**
-   * A reference to another sash, perpendicular to this one, which
-   * aligns at the end of this one. A corner sash will be created
-   * automatically at that location.
-   *
-   * The end of a horizontal sash is its right-most position.
-   * The end of a vertical sash is its bottom-most position.
-   */
   readonly orthogonalEndSash?: Sash;
 
-  /**
-   * Provides a hint as to what mouse cursor to use whenever the user
-   * hovers over a corner sash provided by this and an orthogonal sash.
-   */
   readonly orthogonalEdge?: OrthogonalEdge;
 }
 
@@ -135,30 +99,12 @@ export enum Orientation {
 }
 
 export enum SashState {
-  /**
-   * Disable any UI interaction.
-   */
   Disabled,
 
-  /**
-   * Allow dragging down or to the right, depending on the sash orientation.
-   *
-   * Some OSs allow customizing the mouse cursor differently whenever
-   * some resizable component can't be any smaller, but can be larger.
-   */
   AtMinimum,
 
-  /**
-   * Allow dragging up or to the left, depending on the sash orientation.
-   *
-   * Some OSs allow customizing the mouse cursor differently whenever
-   * some resizable component can't be any larger, but can be smaller.
-   */
   AtMaximum,
 
-  /**
-   * Enable dragging.
-   */
   Enabled,
 }
 
@@ -176,10 +122,6 @@ export function setGlobalHoverDelay(size: number): void {
   onDidChangeHoverDelay.fire(size);
 }
 
-/**
- * The minimal shape of a pointer event consumed by the sash drag logic.
- * Native `PointerEvent`s satisfy this structurally.
- */
 interface ISashPointerEvent extends EventLike {
   readonly pageX: number;
   readonly pageY: number;
@@ -203,9 +145,6 @@ class PointerEventFactory implements IPointerEventFactory {
   get onPointerMove(): Event<ISashPointerEvent> {
     if (!this._onPointerMove) {
       const emitter = this.disposables.add(new Emitter<ISashPointerEvent>());
-      // Drag listeners attach to the window OWNING the sash element (window
-      // registry), so drags keep tracking when the sash lives in an
-      // auxiliary window (doc 05 §7.7).
       this.disposables.add(
         addDisposableWindowListener(getWindow(this.el), 'pointermove', (e) =>
           emitter.fire(e),
@@ -247,25 +186,14 @@ class OrthogonalPointerEventFactory implements IPointerEventFactory {
     return this.factory.onPointerUp;
   }
 
-  dispose(): void {
-    // noop
-  }
+  dispose(): void {}
 }
 
 const PointerEventsDisabledCssClass = 'pointer-events-disabled';
 
-// Upstream tags the raw event object with `__orthogonalSashEvent` /
-// `__linkedSashEvent` expando flags through `any` casts. Canopy lint forbids
-// those casts, so the same re-entrancy guards are tracked in WeakSets instead.
 const orthogonalSashForwardedEvents = new WeakSet<ISashPointerEvent>();
 const linkedSashForwardedEvents = new WeakSet<ISashPointerEvent>();
 
-/**
- * A minimal port of the upstream `Delayer` used for the delayed hover state.
- * Timeouts are scheduled on the window resolved by `resolveTarget` (the
- * sash's own window via the window registry), so hover delays stay tied to
- * the window the sash lives in rather than the global timer queue.
- */
 class Delayer<T> implements IDisposable {
   private pendingTimeout: IDisposable | undefined = undefined;
   private completionPromise: Promise<T> | undefined = undefined;
@@ -333,27 +261,12 @@ class Delayer<T> implements IDisposable {
   }
 }
 
-/**
- * The {@link Sash} is the UI component which allows the user to resize other
- * components. It's usually an invisible horizontal or vertical line which, when
- * hovered, becomes highlighted and can be dragged along the perpendicular dimension
- * to its direction.
- *
- * Features:
- * - Pointer event handling (mouse and touch)
- * - Corner sash support
- * - Hover with different mouse cursor support
- * - Configurable hover size
- * - Linked sash support, for 2x2 corner sashes
- */
 export class Sash extends Disposable {
   private el: HTMLElement;
   private layoutProvider: ISashLayoutProvider;
   private orientation: Orientation;
   private size: number;
   private hoverDelay = globalHoverDelay;
-  // Lazy target resolution: `this.el` is assigned in the constructor body,
-  // before any hover can trigger the delayer.
   private hoverDelayer = this._register(
     new Delayer<void>(this.hoverDelay, () => this.el),
   );
@@ -393,10 +306,6 @@ export class Sash extends Disposable {
     return this._orthogonalEndSash;
   }
 
-  /**
-   * The state of a sash defines whether it can be interacted with by the user
-   * as well as what mouse cursor to use, when hovered.
-   */
   set state(state: SashState) {
     if (this._state === state) {
       return;
@@ -410,51 +319,24 @@ export class Sash extends Disposable {
     this.onDidEnablementChange.fire(state);
   }
 
-  /**
-   * An event which fires whenever the user starts dragging this sash.
-   */
   get onDidStart(): Event<ISashEvent> {
     return this._onDidStart.event;
   }
 
-  /**
-   * An event which fires whenever the user moves the mouse while
-   * dragging this sash.
-   */
   get onDidChange(): Event<ISashEvent> {
     return this._onDidChange.event;
   }
 
-  /**
-   * An event which fires whenever the user double clicks this sash.
-   */
   get onDidReset(): Event<void> {
     return this._onDidReset.event;
   }
 
-  /**
-   * An event which fires whenever the user stops dragging this sash.
-   */
   get onDidEnd(): Event<void> {
     return this._onDidEnd.event;
   }
 
-  /**
-   * A linked sash will be forwarded the same user interactions and events
-   * so it moves exactly the same way as this sash.
-   *
-   * Useful in 2x2 grids. Not meant for widespread usage.
-   */
   linkedSash: Sash | undefined = undefined;
 
-  /**
-   * A reference to another sash, perpendicular to this one, which
-   * aligns at the start of this one. A corner sash will be created
-   * automatically at that location.
-   *
-   * The start of a horizontal sash is its left-most position.
-   * The start of a vertical sash is its top-most position.
-   */
   set orthogonalStartSash(sash: Sash | undefined) {
     if (this._orthogonalStartSash === sash) {
       return;
@@ -496,14 +378,6 @@ export class Sash extends Disposable {
     this._orthogonalStartSash = sash;
   }
 
-  /**
-   * A reference to another sash, perpendicular to this one, which
-   * aligns at the end of this one. A corner sash will be created
-   * automatically at that location.
-   *
-   * The end of a horizontal sash is its right-most position.
-   * The end of a vertical sash is its bottom-most position.
-   */
   set orthogonalEndSash(sash: Sash | undefined) {
     if (this._orthogonalEndSash === sash) {
       return;
@@ -545,26 +419,12 @@ export class Sash extends Disposable {
     this._orthogonalEndSash = sash;
   }
 
-  /**
-   * Create a new vertical sash.
-   *
-   * @param container A DOM node to append the sash to.
-   * @param verticalLayoutProvider A vertical layout provider.
-   * @param options The options.
-   */
   constructor(
     container: HTMLElement,
     verticalLayoutProvider: IVerticalSashLayoutProvider,
     options: IVerticalSashOptions,
   );
 
-  /**
-   * Create a new horizontal sash.
-   *
-   * @param container A DOM node to append the sash to.
-   * @param horizontalLayoutProvider A horizontal layout provider.
-   * @param options The options.
-   */
   constructor(
     container: HTMLElement,
     horizontalLayoutProvider: IHorizontalSashLayoutProvider,
@@ -579,8 +439,6 @@ export class Sash extends Disposable {
 
     this.el = container.ownerDocument.createElement('div');
     this.el.classList.add('canopy-sash');
-    // A hovered or dragged sash's handle overhangs onto the views beside it,
-    // which may be an in-app browser page; draw it above the page there.
     this.el.setAttribute(ABOVE_BROWSER_ATTRIBUTE, 'hover');
     container.appendChild(this.el);
 
@@ -690,7 +548,6 @@ export class Sash extends Disposable {
       return;
     }
 
-    // disable mouse events on iframes as long as we drag the sash
     const iframes = this.el.ownerDocument.getElementsByTagName('iframe');
     for (const iframe of iframes) {
       iframe.classList.add(PointerEventsDisabledCssClass);
@@ -710,7 +567,6 @@ export class Sash extends Disposable {
     this.el.classList.add('active');
     this._onDidStart.fire(startEvent);
 
-    // fix https://github.com/microsoft/vscode/issues/21675
     const style = createStyleSheet(this.el);
     const updateStyle = (): void => {
       let cursor = '';
@@ -805,9 +661,7 @@ export class Sash extends Disposable {
         .trigger(() => {
           sash.el.classList.add('hover');
         }, sash.hoverDelay)
-        .then(undefined, () => {
-          // Cancellation is expected when the pointer leaves before the delay.
-        });
+        .then(undefined, () => {});
     }
 
     if (!fromLinkedSash && sash.linkedSash) {
@@ -827,19 +681,10 @@ export class Sash extends Disposable {
     }
   }
 
-  /**
-   * Forcefully stop any user interactions with this sash.
-   * Useful when hiding a parent component, while the user is still
-   * interacting with the sash.
-   */
   clearSashHoverState(): void {
     Sash.onMouseLeave(this);
   }
 
-  /**
-   * Layout the sash. The sash will size and position itself
-   * based on its provided {@link ISashLayoutProvider layout provider}.
-   */
   layout(): void {
     if (this.orientation === Orientation.VERTICAL) {
       if (!('getVerticalSashLeft' in this.layoutProvider)) {
@@ -879,11 +724,6 @@ export class Sash extends Disposable {
   private getOrthogonalSash(e: ISashPointerEvent): Sash | undefined {
     const target = e.target;
 
-    // PHASE8: `instanceof HTMLElement` resolves against this module's realm.
-    // Safe today because all panel DOM (including DOM adopted into child
-    // windows) is created in the opener realm per the doc 13 rule; if a
-    // child-realm-created node can ever be a drag target, switch to a
-    // realm-agnostic check (e.g. `nodeType === 1` + classList duck-typing).
     if (!target || !(target instanceof HTMLElement)) {
       return undefined;
     }

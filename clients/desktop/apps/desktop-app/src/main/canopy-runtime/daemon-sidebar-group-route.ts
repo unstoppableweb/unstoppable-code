@@ -25,11 +25,6 @@ import {
   onDaemonShared,
 } from './electron-daemon-worktree-access';
 
-/**
- * Platforms on which a local window's `sidebar-item-groups:list` reads from
- * core-daemon's W5 host (`core.sidebar.group.list`, CAN-9905). Enabled on
- * macOS, Linux and Windows (`win32: true`).
- */
 export const DAEMON_SIDEBAR_GROUP_LIST_PLATFORMS: Readonly<
   Record<PlatformOperatingSystem, boolean>
 > = {
@@ -38,7 +33,6 @@ export const DAEMON_SIDEBAR_GROUP_LIST_PLATFORMS: Readonly<
   win32: true,
 };
 
-/** How long a sidebar-group list waits on core-daemon before falling back in process. */
 export const SIDEBAR_GROUP_LIST_DEADLINE = { ms: 2_000 };
 
 function hostPlatform(): PlatformOperatingSystem | null {
@@ -49,12 +43,6 @@ function hostPlatform(): PlatformOperatingSystem | null {
   }
 }
 
-/**
- * Resolves the IPC scope to a canonical wire scope, preserving main's
- * synchronous id/scope validation and legacy Cowork migration map lookup.
- * Returns `null` when the shape is malformed so main's schema check raises its
- * existing validation error.
- */
 function resolveWireScope(scope: unknown): SidebarGroupScope | null {
   if (typeof scope !== 'object' || scope === null || Array.isArray(scope))
     return null;
@@ -107,11 +95,6 @@ function positiveIntegerDetail(
     : undefined;
 }
 
-/**
- * Bounds Electron main's local read-only fallback with the same finite
- * deadline as the daemon call, aborting the controller on timeout so stalled
- * disk reads stop starting new stages and the IPC settles cleanly (CAN-9905).
- */
 export async function withSidebarGroupListFallbackDeadline(
   run: (signal: AbortSignal) => Promise<SidebarItemGroup[]>,
 ): Promise<SidebarItemGroup[]> {
@@ -135,7 +118,6 @@ export async function withSidebarGroupListFallbackDeadline(
     return result;
   } catch (error) {
     if (controller.signal.aborted) {
-      // Prevent unhandled rejection if the aborted read settles later.
       void read.catch(() => undefined);
     }
     throw error;
@@ -144,16 +126,6 @@ export async function withSidebarGroupListFallbackDeadline(
   }
 }
 
-/**
- * A local window's `sidebar-item-groups:list` from core-daemon (CAN-9905), or
- * `null` to read in process. A daemon that is unreachable, doesn't advertise
- * the read, declines an unprivileged attached session (`permission_denied`) or
- * misses the deadline leaves main's own read-only snapshot; this read writes
- * nothing. Definite domain refusals (`readOnlyScope`, `unsupportedVersion`,
- * `workspaceUnavailable`) with valid kind propagate directly without redundant
- * local disk I/O (constructing `SidebarItemGroupsVersionError` when
- * `unsupportedVersion` carries an integer `details.version` above 1).
- */
 export async function listSidebarItemGroupsOnDaemon(
   scope: SidebarItemGroupScope,
 ): Promise<SidebarItemGroup[] | null> {
@@ -185,8 +157,6 @@ export async function listSidebarItemGroupsOnDaemon(
   try {
     const read = (async (): Promise<unknown> => {
       if ('workspaceId' in wireScope) {
-        // Keep main's read-only path while process-local removal tombstones or
-        // an active local grouping-preference override are pending.
         if (hasRecentlyRemovedWorktrees(wireScope.workspaceId)) return null;
         if (
           await hasPendingGroupChildBranchesPreferenceOverrideReadOnly(
@@ -206,7 +176,6 @@ export async function listSidebarItemGroupsOnDaemon(
     })();
     answer = await Promise.race([read, expired]);
     if (timedOut) {
-      // Prevent unhandled rejection if the underlying read rejects after timeout.
       void read.catch(() => undefined);
       return null;
     }
@@ -230,8 +199,6 @@ export async function listSidebarItemGroupsOnDaemon(
           new SidebarItemGroupsVersionError(version),
           payload,
         );
-      // Never silently bypass a recognized protocol refusal when version
-      // details are absent or cannot be parsed into an unsupported version.
       throw error;
     }
     if (

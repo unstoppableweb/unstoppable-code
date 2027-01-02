@@ -59,7 +59,6 @@ export function EnlargeValueModal({
   return (
     <DialogModal onClose={onClose} title="Edit value" maxWidth="2xl">
       <div className="flex flex-col gap-4">
-        {/* The key is authored: never recorded. */}
         <span
           className={`text-xs font-medium fg-secondary ${REPLAY_BLOCK_CLASS}`}
         >

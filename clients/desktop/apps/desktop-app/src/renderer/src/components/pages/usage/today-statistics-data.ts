@@ -84,7 +84,6 @@ function addRepoActivity(
 function isPrActivityEntry(entry: AgentAuditEntry): boolean {
   return (
     entry.eventType === 'pr_generation' &&
-    // Stored audit label written by github-pr-generator, not display copy.
     entry.label !== 'PR Content Generation'
   );
 }

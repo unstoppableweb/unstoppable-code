@@ -5,7 +5,6 @@ import {
   ChatArchiveListErrorSchema,
   ChatArchiveListResultSchema,
 } from './archive-lists';
-// Nested core modules use ../../ for common canopy-core definitions.
 
 import {
   defineCanopyInstruction,
@@ -104,32 +103,16 @@ import { CORE_CHAT_SCOPE_GRANTS } from './scope';
 import { CoreCloudRecordSchema } from '../workspace/reads';
 import { z } from 'zod';
 
-/**
- * `core.chat.update`'s result. A `pluginSelections` patch on the web core
- * also answers the capability state it left and whether it staged, with the
- * fields `PUT /cloud/chats/:id/capabilities` answers (CAN-6092).
- */
 const CoreChatUpdateResultSchema = CoreChatLifecycleResultSchema.extend({
   capabilities: CoreChatCapabilityStateSchema.extend({
     outcome: z.enum(['staged', 'reverted', 'unchanged']),
   }).optional(),
 });
 
-/**
- * `core.chat.fork`'s result. At revision 2 the web core also answers the
- * chat, as `POST /cloud/chats/:id/fork` sends it in `{ chat }` (CAN-6924);
- * the desktop core never sets it.
- */
 const CoreChatForkResultSchema = CoreChatLifecycleResultSchema.extend({
   chat: CoreCloudRecordSchema.optional(),
 });
 
-/**
- * `core.chat.create`'s result. At revision 2 the web core also answers the
- * chat and, for a create into a sidebar group, the groups, as
- * `POST /cloud/workspaces/:id/chats` sends them (CAN-6924); the desktop core
- * never sets them.
- */
 const CoreChatCreateResultSchema = CoreChatLifecycleResultSchema.extend({
   chat: CoreCloudRecordSchema.optional(),
   itemGroups: CoreCloudRecordSchema.optional(),
@@ -315,8 +298,6 @@ export const CORE_CHAT_QUERY_DEFINITIONS = defineCanopyQueryRegistry('core', {
     result: CoreChatVisualReadResultSchema,
     error: CoreChatVisualReadErrorSchema,
   }),
-  // A paired phone's attachment pictures (PM 262): one file a live chat's
-  // message lists, refused unless the record names it.
   'core.chat.attachmentPreview.read': defineCanopyQuery({
     plane: 'core',
     domain: 'chat',
@@ -328,10 +309,6 @@ export const CORE_CHAT_QUERY_DEFINITIONS = defineCanopyQueryRegistry('core', {
     result: CoreChatAttachmentPreviewReadResultSchema,
     error: CoreChatAttachmentPreviewReadErrorSchema,
   }),
-  // CAN-9199: the same read's unscreened bytes, served by the daemon chat
-  // host to the launching desktop's proven peer only (core.chat.host). The
-  // desktop screens them for stored secrets before it answers the public
-  // read above, which stays the only name a paired phone reaches.
   'core.chat.attachmentPreview.bytes': defineCanopyQuery({
     plane: 'core',
     domain: 'chat',
@@ -367,7 +344,6 @@ export const CORE_CHAT_QUERY_DEFINITIONS = defineCanopyQueryRegistry('core', {
     result: ChatArchiveListResultSchema,
     error: ChatArchiveListErrorSchema,
   }),
-  // CAN-9199 S39: one archived chat of a worktree chat scope.
   'core.chat.archive.get': defineCanopyQuery({
     plane: 'core',
     domain: 'chat',
@@ -379,7 +355,6 @@ export const CORE_CHAT_QUERY_DEFINITIONS = defineCanopyQueryRegistry('core', {
     result: CoreChatArchiveGetResultSchema,
     error: CoreChatArchiveGetErrorSchema,
   }),
-  // CAN-9199 B2-A: the queued messages of one worktree chat scope.
   'core.chat.queue.snapshot.get': defineCanopyQuery({
     plane: 'core',
     domain: 'chat',

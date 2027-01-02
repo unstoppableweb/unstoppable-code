@@ -48,6 +48,8 @@ import { useShallow } from 'zustand/react/shallow';
 import { QueuedEditComposerSlot } from '@canopy/ui-app/chat-panel';
 import { ChatInput } from './ChatInput';
 import { DesktopBotHeldTaskNotice } from '@/components/bots/DesktopBotHeldTaskNotice';
+import { DesktopBotSignInNotices } from '@/components/bots/DesktopBotSignInNotices';
+import { WorkflowUploadApprovals } from '@/components/bots/WorkflowUploadApprovals';
 import { BotHeldTaskQueuedMessage, useBotHeldTask } from '@canopy/ui-app/bots';
 import { DesktopBillingSetupGate } from '@/components/billing/DesktopBillingSetupGate';
 import { useDesktopBillingGate } from '@/hooks/useDesktopBillingReadiness';
@@ -55,6 +57,7 @@ import { isWebCoreScope } from '@/lib/chat-authority';
 import { ChatStateNotices } from './ChatStateNotices';
 import { ComposerWorkDrawerProvider } from './composer-work-drawer-context';
 import { StaleTranscriptCatchUpControls } from './StaleTranscriptCatchUpControls';
+import { useClearNewestPageError } from './useClearNewestPageError';
 import { LoadingSpinner } from '../shared/loading/spinners/LoadingSpinner';
 import { useTranscriptSearch } from '@/hooks/useTranscriptSearch';
 import { useScopeCapabilities } from '@/hooks/useScopeCapabilities';
@@ -70,7 +73,7 @@ import { usePanelHostState } from '@/lib/panels/panel-host-context';
 import type { SearchExecutor } from '@/components/shared/search/search-types';
 import type { ActiveComposerView, ActiveTranscriptView } from './types';
 import type { ScheduledQueuedMessage } from '@/lib/worktreeSessionPromptAutomations';
-import { extractUserMessageHistory } from './message-history';
+import { useUserMessageHistory } from './useUserMessageHistory';
 import { useQueuedMessageComposerEditor } from './useQueuedMessageComposerEditor';
 import { useWorkspaceIsReadOnly } from '@/lib/workspace-access';
 import type { ChatInterfaceModeControl } from './chatInterfaceModes';
@@ -82,11 +85,6 @@ import {
 const LazyChatMessageList = lazy(() =>
   loadChatMessageListModule().then((m) => ({ default: m.ChatMessageList })),
 );
-
-// ---------------------------------------------------------------------------
-// Chat content area (reused by ChatPanel/WorktreeChatSurface and
-// StandaloneChatPage)
-// ---------------------------------------------------------------------------
 
 interface ChatContentProps {
   transcript: ActiveTranscriptView | null;
@@ -104,36 +102,22 @@ interface ChatContentProps {
     inputMode: 'typed' | 'voice',
     scheduledSendDraft: { runAt: string } | undefined,
     expected?: QueuedChatMessage,
+    localAccountEpoch?: number,
   ) => void;
   onResetToPoint?: (userMessageId: string) => Promise<void>;
   beforeComposer?: ReactNode;
-  /**
-   * A Claude chat's interface modes, which the composer offers in its + menu
-   * for the Canopy display surface. Worktree chat panels supply this;
-   * standalone chats omit it.
-   */
   interfaceModeControl?: ChatInterfaceModeControl;
   extraFileReferences?: FileReference[];
   targetOverride?: { projectId: string; worktreeId: string; chatId: string };
-  /**
-   * Marks the `targetOverride` composer as a live persisted chat session
-   * rather than a mirror/embedded surface. Forwarded to `ChatInput`, which
-   * enables existing-session scheduled sends and usage-limit resume.
-   */
   nativeSessionComposer?: boolean;
-  /** Opt in only for the ordinary Code/worktree chat surface. */
   allowCursor?: boolean;
   hideBranchActions?: boolean;
   hidePlanMode?: boolean;
   hideDirectoryPicker?: boolean;
   disableTerminalMode?: boolean;
   disableFileTypeahead?: boolean;
-  /**
-   * Skills forced on for this surface that the user cannot remove. Forwarded to
-   * the composer's plugins modal so matching rows render as locked. Used by the
-   * embedded pipeline-editor chat drawer for its required skill.
-   */
   lockedSkillRefs?: { sourceId: string; skillName: string }[];
+  offerNewChatRemoval?: boolean;
   onSendMessage?: (
     text: string,
     fileReferences?: FileReference[],
@@ -141,7 +125,6 @@ interface ChatContentProps {
     attachmentPaths?: string[],
     attachmentPromptContexts?: ChatAttachmentPromptContext[],
   ) => Promise<void>;
-  /** Scheduled `worktree_session_prompt` rows to render in chat history. */
   scheduledMessages?: ScheduledQueuedMessage[];
   onEditScheduledMessage?: (automationId: string) => void;
   onCancelEditScheduledMessage?: () => void;
@@ -154,6 +137,7 @@ interface ChatContentProps {
     inputMode: 'typed' | 'voice',
     scheduledSendDraft: { runAt: string } | undefined,
     expected?: QueuedChatMessage,
+    localAccountEpoch?: number,
   ) => void;
   onClearScheduledMessage?: (automationId: string) => void;
   onSendScheduledMessageNow?: (automationId: string) => void;
@@ -161,59 +145,19 @@ interface ChatContentProps {
   runningScheduledMessageIds?: ReadonlySet<string>;
   scheduledMessageError?: string | null;
   queuedMessageSchedulingEnabled?: boolean;
-  /**
-   * Host renders the native composer through shared ChatPanel.renderComposer
-   * and the queued-message editor through its hostQueuedMessageEditor.
-   */
   hideComposer?: boolean;
-  /**
-   * Optional suggested-prompt chips (CAN-1809) rendered inside the
-   * message-free empty state, under the "Send a message" copy. Hosts that
-   * should not show suggestions (App Advisor, pipeline drawer, modals)
-   * simply omit the prop. Rendered even when `hideComposer` is set — the
-   * chips insert into the externally hosted composer via the
-   * `canopy:insert-chat-text` event.
-   */
   emptyStateSuggestions?: ReactNode;
-  /** Centered content replacing the default empty-chat hint. */
   emptyStateCenter?: ReactNode;
-  /**
-   * Where `emptyStateCenter` sits in the empty transcript: `bottom` (the
-   * default) rests it on the composer; `center` centers it vertically, for
-   * a shared `EmptyState`. Both scroll from the top when the pane is short.
-   */
   emptyStateCenterPlacement?: 'bottom' | 'center';
-  /**
-   * Whether this surface is the focused one for Cmd/Ctrl+F (CAN-3048):
-   * worktree panels pass the hosting panel's `isActive` bit. Defaults to
-   * `true` for single-instance contexts (standalone chat, pipeline drawer)
-   * where exactly one surface is mounted.
-   */
   searchShortcutActive?: boolean;
-  /**
-   * Whether this surface is on screen and may register with the floating
-   * find bar, so a chat beside the active browser group still offers its
-   * toggle. Worktree panels pass the hosting panel's `isVisible` bit;
-   * defaults to `searchShortcutActive`.
-   */
   findSurfaceVisible?: boolean;
 }
 
-/**
- * The billing setup gate's place in the chat's one-notice slot: it replaces
- * the composer and always renders, so it only registers. Notices ranked
- * above it still show beside it; those below it wait, and a failure drops.
- */
 function BillingGateNoticeSlot(): null {
   useComposerNoticeSlot('billing-setup-gate');
   return null;
 }
 
-/**
- * The chat-state notices when no composer renders them: a read-only chat, or
- * one the billing gate replaces the composer of. Same gutter and shape as
- * the composer's own stack.
- */
 function FallbackChatStateNotices({
   projectId,
   worktreeId,
@@ -259,6 +203,7 @@ export function ChatContent({
   disableTerminalMode,
   disableFileTypeahead,
   lockedSkillRefs,
+  offerNewChatRemoval,
   onSendMessage,
   scheduledMessages = [],
   onEditScheduledMessage,
@@ -277,8 +222,6 @@ export function ChatContent({
   searchShortcutActive = true,
   findSurfaceVisible = searchShortcutActive,
 }: ChatContentProps): JSX.Element {
-  // A read-only scope never renders the composer (and with it the plan
-  // approval bar, tool-approval dock and queue actions) or branch actions.
   const readOnly = useWorkspaceIsReadOnly();
   const hideComposer = hideComposerProp || readOnly;
   const hideBranchActions = hideBranchActionsProp === true || readOnly;
@@ -310,13 +253,9 @@ export function ChatContent({
     composerTab,
     scheduleEnabled: queuedMessageSchedulingEnabled,
   });
-  const userMessageHistory = useMemo(
-    (): string[] =>
-      hideComposer ? [] : extractUserMessageHistory(transcript?.messages ?? []),
-    [hideComposer, transcript?.messages],
+  const userMessageHistory = useUserMessageHistory(
+    hideComposer ? null : transcript,
   );
-  // Scope for the revisioned chat-state recovery treatments (refresh toast,
-  // inline refresh-error, conflict/command-failure notices).
   const recoveryScope = useChatStore(
     useShallow((s) => {
       const target = targetOverride ?? s.selectedWorktree;
@@ -326,8 +265,6 @@ export function ChatContent({
     }),
   );
 
-  // CAN-10389: a held Bot task's chat shows its first message greyed as
-  // queued, in place of the empty state and its suggestions.
   const heldTask = useBotHeldTask(
     readOnly || recoveryScope === null
       ? null
@@ -337,8 +274,6 @@ export function ChatContent({
         },
   );
 
-  // Messages live share viewers wrote in this chat (CAN-10119): merged for
-  // display only, with the owner's Attach to prompt and Delete.
   const liveShareComments = useOwnerLiveShareComments(
     readOnly ? null : recoveryScope,
     transcript?.id,
@@ -346,8 +281,6 @@ export function ChatContent({
     transcript?.transcriptWindow?.before !== undefined,
   );
 
-  // Room mode (CAN-10563): the composer for this chat reads its room,
-  // wherever its host draws it.
   const liveShareRoom = liveShareComments.room;
   useEffect(
     () =>
@@ -355,11 +288,7 @@ export function ChatContent({
     [liveShareRoom],
   );
 
-  // The dock's pending approvals pause this chat's running turn timer in the
-  // same render that shows the card (CAN-4996).
   const approvalChatId = targetOverride?.chatId ?? transcript?.id;
-  // One composer notice at a time, per chat: the composer's own scope reuses
-  // this one, so the fallback stack and the billing gate share its slot.
   const noticeScopeKey = composerTab?.id ?? approvalChatId ?? 'chat-content';
   const waitingForApproval = useChatStore(
     (s): boolean =>
@@ -385,13 +314,8 @@ export function ChatContent({
   );
   const search = canonicalSearchEnabled ? transcriptSearch : domSearch;
 
-  // A host's rows after the transcript, and a Bot chat's own empty state;
-  // both are null without a provider, so other chats are unchanged.
   const transcriptFooter = useContext(TranscriptFooterContext);
   const botEmptyState = useContext(BotEmptyStateContext);
-  // A chunk loaded ahead of this mount (a Home first send waits for it) renders
-  // without suspending, so the first frame shows the transcript. Chosen once
-  // per mount: swapping component types later would remount the list.
   const [ChatMessageList] = useState(
     () => loadedChatMessageListModule()?.ChatMessageList ?? LazyChatMessageList,
   );
@@ -455,6 +379,7 @@ export function ChatContent({
     transcript,
     pageProjectId === undefined ? undefined : { projectId: pageProjectId },
   );
+  useClearNewestPageError(needsTurnPage, setPageError);
   useEffect(() => {
     setTurnPageId(null);
     if (!pageInFlight.current) setPageLoading(false);
@@ -465,9 +390,6 @@ export function ChatContent({
     };
   }, [loadPage]);
   useEffect(() => {
-    // Keep an older read or the paging sentinel on the same in-flight slot.
-    // The store loader retries a reset itself; changing needsTurnPage must not
-    // clear this guard and issue a duplicate reload.
     if (needsTurnPage) void loadPage();
   }, [loadPage, needsTurnPage]);
   const loadTurn = useCallback(
@@ -499,8 +421,6 @@ export function ChatContent({
     </StaleTranscriptCatchUpControls>
   );
 
-  // A queued edit that wasn't saved keeps the chat out of its empty state, so
-  // its card stays where the person can copy or restore it (CAN-6799).
   const transcriptChatId = transcript?.id;
   const hasUnsavedQueuedEdit = useChatStore(
     (s) =>
@@ -519,6 +439,7 @@ export function ChatContent({
       transcript.messages.length === 0 &&
       transcript.queuedMessages.length === 0 &&
       !hasUnsavedQueuedEdit &&
+      !scheduledMessageError &&
       !scheduledMessages.some(
         (scheduled) => scheduled.scheduleKind === 'one_time',
       ))
@@ -534,19 +455,12 @@ export function ChatContent({
   const searchRef = useRef(search);
   searchRef.current = search;
 
-  // Cmd/Ctrl+F opens the shared floating find bar (CAN-3048). While this
-  // surface is active it registers a controller that delegates to its own
-  // transcript search. Methods read the latest search through a ref so a
-  // re-render never re-registers (which would close an open bar).
-  // A hidden page host (MainPage while Home or Settings is shown) keeps this
-  // chat mounted; it must not stay searchable, or the bar would outlive it.
   const hostVisible = usePanelHostState().visible !== false;
   const findSearchable =
     findSurfaceVisible &&
     hostVisible &&
     showsTranscript &&
     transcriptId !== null;
-  // Names this chat in the bar's scope menu beside other chats.
   const findTitle = composerTab?.title.trim() || 'Chat';
   const findTitleRef = useRef(findTitle);
   findTitleRef.current = findTitle;
@@ -593,12 +507,6 @@ export function ChatContent({
     searchError,
   ]);
 
-  // Rehydrate turn ratings recorded elsewhere (CAN-1521). The tab's own
-  // `turnFeedback` map already survives a restart on this machine; this pulls
-  // the server rows (plus anything still queued in the main-process outbox) so
-  // a rating made on another device shows up here too. The store fetches once
-  // per chat per renderer session and a local pending/failed entry always wins
-  // the merge, so a remount costs nothing and never clobbers newer intent.
   const loadTurnFeedback = useChatStore((s) => s.loadTurnFeedback);
   const selectedProjectId = useChatStore((s) => s.selectedWorktree?.projectId);
   const selectedWorktreeId = useChatStore(
@@ -626,11 +534,6 @@ export function ChatContent({
     turnFeedback,
   ]);
 
-  // Restore highlights when this panel regains focus. The CSS Custom Highlight
-  // registry is document-global and single-keyed, so a sibling chat panel's
-  // search clobbers this panel's highlights while it is inactive. Re-run the
-  // query on the inactive→active transition so the returning panel's matches
-  // (and active match) re-appear without the user re-interacting.
   const wasSearchActiveRef = useRef(searchShortcutActive);
   useEffect(() => {
     const becameActive = searchShortcutActive && !wasSearchActiveRef.current;
@@ -641,11 +544,6 @@ export function ChatContent({
   }, [searchShortcutActive, searchOpen]);
 
   if (!transcript || !showsTranscript) {
-    // Billing setup gate: while nothing can run a model, an empty chat shows
-    // the provider list instead of the composer. A chat whose first turn is
-    // already on its way (Remote Control, an automation, a send awaiting its
-    // acknowledgement) keeps its composer, and main's typed refusal explains
-    // what happened.
     const firstTurnUnderway =
       composerTab !== null &&
       (composerTab.status === 'streaming' ||
@@ -653,8 +551,6 @@ export function ChatContent({
         composerTab.failedFirstSend !== undefined ||
         transcript?.pendingTurnTimerId !== undefined ||
         transcript?.startingTurnUserMessageId !== undefined);
-    // A cloud (web-core) chat is funded by the web account, which desktop
-    // readiness does not read; `ChatInput`'s send block skips it too.
     const cloudChat =
       feedbackProjectId !== undefined && isWebCoreScope(feedbackProjectId);
     const billingGated =
@@ -668,6 +564,18 @@ export function ChatContent({
         <div ref={cancelShortcutFallbackRootRef} className="contents">
           {recoveryScope && !readOnly && (
             <DesktopBotHeldTaskNotice
+              projectId={recoveryScope.projectId}
+              worktreeId={recoveryScope.worktreeId}
+            />
+          )}
+          {recoveryScope && !readOnly && (
+            <DesktopBotSignInNotices
+              projectId={recoveryScope.projectId}
+              worktreeId={recoveryScope.worktreeId}
+            />
+          )}
+          {recoveryScope && !readOnly && (
+            <WorkflowUploadApprovals
               projectId={recoveryScope.projectId}
               worktreeId={recoveryScope.worktreeId}
             />
@@ -688,7 +596,6 @@ export function ChatContent({
                       : {})}
                     composerRef={cancelShortcutFallbackRootRef}
                     onReturnFocus={(): void => {
-                      // The composer's editor is back; focus it as it was.
                       cancelShortcutFallbackRootRef.current
                         ?.querySelector<HTMLElement>(
                           '[data-chat-composer-root] [contenteditable="true"]',
@@ -712,8 +619,6 @@ export function ChatContent({
               ) : (
                 <div className="my-auto w-full py-4">
                   {botEmptyState ?? <ChatEmptyState />}
-                  {/* An empty transcript has no list to draw the host's rows
-                    after, so they show under the empty state. */}
                   {transcriptFooter === null ? null : (
                     <div className="mx-auto w-full max-w-[var(--chat-reading-width)] pt-6">
                       {transcriptFooter}
@@ -722,16 +627,12 @@ export function ChatContent({
                 </div>
               )}
             </div>
-            {/* Suggestions anchor to the bottom of the empty transcript area,
-              directly above the composer. */}
             {!billingGated && heldTask === null && (
               <div className="mx-auto w-full max-w-[var(--chat-reading-width)] chat-width-transition">
                 {emptyStateSuggestions}
               </div>
             )}
           </div>
-          {/* With a composer, its stack renders these notices; without one
-            (read-only, or the billing gate), this fallback does. */}
           {recoveryScope && (readOnly || billingGated) && (
             <FallbackChatStateNotices
               projectId={recoveryScope.projectId}
@@ -755,6 +656,7 @@ export function ChatContent({
               disableTerminalMode={disableTerminalMode}
               disableFileTypeahead={disableFileTypeahead}
               lockedSkillRefs={lockedSkillRefs}
+              offerNewChatRemoval={offerNewChatRemoval}
               onSendMessage={onSendMessage}
             />
           )}
@@ -766,11 +668,21 @@ export function ChatContent({
   return (
     <ComposerNoticeScope scopeKey={noticeScopeKey}>
       <ComposerWorkDrawerProvider>
-        {/* A host that draws the composer owns the tray around this view. */}
         <ComposerTrayProvider enabled={!hideComposer}>
-          {/* Outside the find surface: Find never matches the line. */}
           {recoveryScope && !readOnly && (
             <DesktopBotHeldTaskNotice
+              projectId={recoveryScope.projectId}
+              worktreeId={recoveryScope.worktreeId}
+            />
+          )}
+          {recoveryScope && !readOnly && (
+            <DesktopBotSignInNotices
+              projectId={recoveryScope.projectId}
+              worktreeId={recoveryScope.worktreeId}
+            />
+          )}
+          {recoveryScope && !readOnly && (
+            <WorkflowUploadApprovals
               projectId={recoveryScope.projectId}
               worktreeId={recoveryScope.worktreeId}
             />
@@ -783,7 +695,6 @@ export function ChatContent({
           >
             <div
               ref={searchHostRef}
-              // The find bar returns focus here when it closes without an opener.
               tabIndex={-1}
               className="relative flex min-h-0 flex-1 flex-col outline-none"
             >
@@ -804,8 +715,6 @@ export function ChatContent({
                       value={liveShareComments.people}
                     >
                       <ChatMessageList
-                        // Hosts with `hideComposer` draw the composer themselves; only
-                        // a read-only scope has none below the transcript.
                         composerBelow={!readOnly}
                         canonicalSearch={canonicalSearchEnabled}
                         searchSelection={transcriptSearch.selection}
@@ -903,6 +812,7 @@ export function ChatContent({
                   disableTerminalMode={disableTerminalMode}
                   disableFileTypeahead={disableFileTypeahead}
                   lockedSkillRefs={lockedSkillRefs}
+                  offerNewChatRemoval={offerNewChatRemoval}
                   onSendMessage={onSendMessage}
                 />
               </QueuedEditComposerSlot>

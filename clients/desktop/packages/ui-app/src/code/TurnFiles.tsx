@@ -14,13 +14,16 @@ import {
   formatTurnFilesHeading,
 } from '@canopy/ui-shared/components';
 import { FileTypeIcon } from '@canopy/ui-shared/icons';
+import {
+  fileLinkFailureOf,
+  isDeadFileLink,
+} from '../file-link-status/file-link-status';
 import { useTranscriptFileLinkInteraction } from './TranscriptFileLinks';
 import {
   InlineReplyFilePreview,
   isInlineReplyOutput,
 } from './InlineReplyFilePreview';
 
-/** Host adapter: reuse its existing authorized resolver and viewer. */
 export interface TranscriptTurnFilesInteraction {
   readonly filesByTurn?: Readonly<Record<string, readonly TurnFileRecord[]>>;
   readonly collect: (
@@ -70,8 +73,12 @@ function TranscriptFileControl({
             (opened) => {
               setStatus(opened ? undefined : 'This file is unavailable.');
             },
-            () => {
-              setStatus('Unable to open this file. Try again.');
+            (error: unknown) => {
+              setStatus(
+                isDeadFileLink(fileLinkFailureOf(error))
+                  ? 'This file is unavailable.'
+                  : 'Unable to open this file. Try again.',
+              );
             },
           )
           .finally(() => {
@@ -82,10 +89,6 @@ function TranscriptFileControl({
   );
 }
 
-/**
- * File evidence is discovered from tools, independently of model prose. The
- * summary appears only once the turn is done.
- */
 export function TurnFiles({
   messages,
   retained,
@@ -143,7 +146,6 @@ export function TurnFiles({
         }
         return result;
       };
-      // Bounded sequential checks avoid bursting a remote host for long turns.
       for (const file of files) {
         try {
           const result = await resolve(file);
@@ -160,7 +162,6 @@ export function TurnFiles({
           }
           entries.push({ file, ...result, sourceIdentities });
         } catch {
-          /* Transport failure is not existence evidence. Retry on the next projection. */
           if (file.state !== 'ready' || file.saved || file.change)
             unresolvedMutation = true;
         }

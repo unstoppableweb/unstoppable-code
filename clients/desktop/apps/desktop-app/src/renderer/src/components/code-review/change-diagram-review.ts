@@ -3,7 +3,6 @@ import type {
   CodeReviewFile,
 } from '@canopy/desktop-shared/types';
 
-/** Marks cached artifacts stale when the worktree diff fingerprint advances. */
 export function reviewForFingerprint(
   review: CodeReviewFile | null,
   fingerprint: string | undefined,

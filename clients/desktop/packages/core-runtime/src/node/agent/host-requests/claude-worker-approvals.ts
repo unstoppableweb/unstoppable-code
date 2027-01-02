@@ -1,3 +1,5 @@
+import { realpath } from 'node:fs/promises';
+import { isAbsolute } from 'node:path';
 import {
   WORKER_AGENT_CLAUDE_WORKER_APPROVAL_SESSIONS_MAX,
   WorkerAgentClaudeWorkerApprovalCheckRequestSchema,
@@ -5,93 +7,99 @@ import {
   type WorkerAgentClaudeWorkerApprovalAllowance,
 } from '@canopy/protocol/canopy-core';
 
+import type { PlatformOperatingSystem } from '../../../platform/platform-services';
+import { isHomePath } from '../approvals/home-path';
 import {
   AgentHostRequestRefusedError,
   type AgentHostRequestBroker,
 } from './broker';
 
-/*
- * Claude worker tool approvals (CAN-9909 B2): the approval leg of a Claude
- * worker core-daemon runs. Each tool call the worker's PreToolUse hook
- * reports goes to the owning desktop over `worker.agent.hostRequests`, where
- * the shared approval service decides it on an unattended session (no
- * window: a check that would prompt is denied). Nothing here evaluates
- * policy.
- *
- * Fail closed throughout: a call the owner did not answer `allow` to is
- * denied, whether it was refused, unknown, malformed, withdrawn, timed out,
- * raised to an owner that did not opt in, or raised after its session or
- * this port closed. `decide` never rejects.
- *
- * Inert until the daemon Claude worker runner (B4) opens sessions; no caller
- * raises these requests yet.
- */
-
-/** How long opening or closing a session waits for the owner. */
 const OPEN_DEADLINE_MS = 10_000;
-/** How long one tool check waits for the owner before it is denied. */
 const CHECK_DEADLINE_MS = 30_000;
 
-/** The denial for a call no owner allowed; never carries owner or tool text. */
 export const CLAUDE_WORKER_APPROVAL_FAILED_MESSAGE =
   'Approval check failed; denied by default.';
-/** The denial for a call made after its session closed. */
 export const CLAUDE_WORKER_APPROVAL_CLOSED_MESSAGE =
   'Approval session is unavailable.';
-/** The denial for a tool call the channel cannot carry. */
 export const CLAUDE_WORKER_APPROVAL_UNREADABLE_MESSAGE =
   'Invalid tool name or input.';
 
-/** What one Claude worker launch's approval session is checked against. */
+export const CLAUDE_WORKER_LEFT_FOLDER_MESSAGE =
+  "This call starts from another folder than the one this helper began in, so it didn't run. Use a full path.";
+
+export const APPROVAL_UNAVAILABLE_REASON = 'approval_unavailable';
+export const APPROVAL_UNAVAILABLE_MESSAGE =
+  "No one can approve this tool call right now, so it didn't run. Continue without it.";
+
 export interface ClaudeWorkerApprovalSessionInit {
-  /** The daemon's own id for this worker launch. */
   readonly workerSessionId: string;
   readonly workspaceId?: string;
   readonly worktreeId?: string;
-  /** The worker's working directory. */
   readonly cwd: string;
   readonly mode: 'ask' | 'auto' | 'full-access';
   readonly planMode: boolean;
-  /** Fixed session rules, as the desktop worker service seeds them. */
   readonly allowances: readonly WorkerAgentClaudeWorkerApprovalAllowance[];
 }
 
-/** One tool call as Claude's PreToolUse hook reported it. */
 export interface ClaudeWorkerToolCall {
   readonly toolName: string;
   readonly toolInput: unknown;
   readonly toolUseId?: string;
+  readonly cwd?: string;
 }
 
-/** The decision on one tool call. */
+const READ_PATHS: ReadonlyMap<string, string> = new Map([
+  ['Read', 'file_path'],
+  ['NotebookRead', 'notebook_path'],
+  ['Grep', 'path'],
+  ['Glob', 'path'],
+]);
+
+function readsFromCurrentFolder(
+  { toolName, toolInput }: ClaudeWorkerToolCall,
+  os: PlatformOperatingSystem | null | undefined,
+): boolean {
+  const key = READ_PATHS.get(toolName);
+  if (key === undefined) return false;
+  const path: unknown = Reflect.get(Object(toolInput), key);
+  if (path === undefined || path === null) return key === 'path';
+  if (typeof path !== 'string') return false;
+  const trimmed = path.trim();
+  return !isAbsolute(trimmed) && !isHomePath(trimmed, os);
+}
+
+async function isSameFolder(
+  folder: string | undefined,
+  other: string,
+): Promise<boolean> {
+  if (folder === undefined) return false;
+  const [first, second] = await Promise.all(
+    [folder, other].map((each) => realpath(each).catch(() => undefined)),
+  );
+  return first !== undefined && first === second;
+}
+
 export interface ClaudeWorkerToolDecision {
   readonly decision: 'allow' | 'deny';
   readonly message?: string;
-  /** The denial also stops the worker's turn. */
   readonly stopTurn?: true;
+  readonly reason?: typeof APPROVAL_UNAVAILABLE_REASON;
 }
 
 export interface ClaudeWorkerApprovalSession {
   readonly workerSessionId: string;
-  /** The owner's decision; any failure is a denial. Never rejects. */
   decide(
     call: ClaudeWorkerToolCall,
     signal?: AbortSignal,
   ): Promise<ClaudeWorkerToolDecision>;
-  /** Closes the session here and on the owner. Idempotent; never rejects. */
   close(): Promise<void>;
 }
 
 export interface ClaudeWorkerToolApprovalPort {
-  /**
-   * Opens the owner's approval session for one worker launch. Rejects when
-   * the owner refuses or cannot be reached: the launch must not run.
-   */
   open(
     init: ClaudeWorkerApprovalSessionInit,
     signal?: AbortSignal,
   ): Promise<ClaudeWorkerApprovalSession>;
-  /** Denies every later call and refuses every later open. */
   close(): void;
 }
 
@@ -99,25 +107,26 @@ function denied(message: string): ClaudeWorkerToolDecision {
   return { decision: 'deny', message };
 }
 
+function approvalUnavailable(): ClaudeWorkerToolDecision {
+  return {
+    decision: 'deny',
+    message: APPROVAL_UNAVAILABLE_MESSAGE,
+    reason: APPROVAL_UNAVAILABLE_REASON,
+  };
+}
+
 export function createClaudeWorkerToolApprovalPort(
   broker: AgentHostRequestBroker,
-  options: { openDeadlineMs?: number; checkDeadlineMs?: number } = {},
+  options: {
+    openDeadlineMs?: number;
+    checkDeadlineMs?: number;
+    os?: PlatformOperatingSystem | null;
+  } = {},
 ): ClaudeWorkerToolApprovalPort {
   const openDeadlineMs = options.openDeadlineMs ?? OPEN_DEADLINE_MS;
   const checkDeadlineMs = options.checkDeadlineMs ?? CHECK_DEADLINE_MS;
-  /**
-   * Session ids opened (or opening) here and not yet closed, each with the
-   * token of the open that holds it: a continuation acts only on its own
-   * reservation, never on a later open of the same id.
-   */
   const live = new Map<string, symbol>();
   let portClosed = false;
-  /*
-   * The owner a session was opened on. When that owner's subscription ends
-   * or is replaced, the owner drops every session it held, so every session
-   * and every request out to it ends here too: in-flight requests are
-   * withdrawn (a late answer finds them settled) and later checks deny.
-   */
   let epoch = 0;
   let epochAbort = new AbortController();
   const stopWatchingOwner = broker.onOwnerLost(() => {
@@ -128,8 +137,6 @@ export function createClaudeWorkerToolApprovalPort(
     ended.abort(new Error('The desktop owner went away.'));
   });
 
-  // The deadline is the broker's own, so the request's `deadlineAt` says
-  // when this side withdraws it.
   const raiseSignal = (signal: AbortSignal | undefined): AbortSignal =>
     signal ? AbortSignal.any([signal, epochAbort.signal]) : epochAbort.signal;
 
@@ -140,10 +147,7 @@ export function createClaudeWorkerToolApprovalPort(
         raiseSignal(undefined),
         { deadlineMs: openDeadlineMs },
       );
-    } catch {
-      // The owner drops every session when its subscription ends; a lost
-      // close leaves a session no check reaches, since this side is closed.
-    }
+    } catch {}
   };
 
   return {
@@ -177,9 +181,6 @@ export function createClaudeWorkerToolApprovalPort(
         );
       const token = Symbol(workerSessionId);
       live.set(workerSessionId, token);
-      // The owner this open goes to. A raise that waits for the first owner
-      // keeps it (a first subscription ends no owner); a replaced owner
-      // aborts the raise.
       const openedEpoch = epoch;
       const ours = (): boolean =>
         epoch === openedEpoch && live.get(workerSessionId) === token;
@@ -193,10 +194,7 @@ export function createClaudeWorkerToolApprovalPort(
           throw new AgentHostRequestRefusedError(
             `The desktop owner answered with an unexpected ${result.status} result.`,
           );
-        // Settled, then cancelled, closed or orphaned before it got here.
         signal?.throwIfAborted();
-        // The owner went away after answering, or the port closed: the
-        // session it opened is gone, and a later open of the id is not ours.
         if (portClosed || !ours())
           throw new AgentHostRequestRefusedError(
             CLAUDE_WORKER_APPROVAL_CLOSED_MESSAGE,
@@ -204,18 +202,23 @@ export function createClaudeWorkerToolApprovalPort(
       } catch (error) {
         if (ours()) {
           live.delete(workerSessionId);
-          // The owner may have opened it before the answer was lost.
           void closeOnOwner(workerSessionId);
         }
         throw error;
       }
 
       let closed = false;
-      const current = (): boolean => !closed && !portClosed && ours();
+      const unanswerable = (): boolean => portClosed || !ours();
       return {
         workerSessionId,
         async decide(call, callSignal): Promise<ClaudeWorkerToolDecision> {
-          if (!current()) return denied(CLAUDE_WORKER_APPROVAL_CLOSED_MESSAGE);
+          const leftFolder =
+            init.mode !== 'full-access' &&
+            readsFromCurrentFolder(call, options.os) &&
+            !(await isSameFolder(call.cwd, init.cwd));
+          if (closed) return denied(CLAUDE_WORKER_APPROVAL_CLOSED_MESSAGE);
+          if (unanswerable()) return approvalUnavailable();
+          if (leftFolder) return denied(CLAUDE_WORKER_LEFT_FOLDER_MESSAGE);
           let parsed: ReturnType<
             typeof WorkerAgentClaudeWorkerApprovalCheckRequestSchema.safeParse
           >;
@@ -231,7 +234,6 @@ export function createClaudeWorkerToolApprovalPort(
                   : {}),
               });
           } catch {
-            // An input that throws while it is read (a hostile getter).
             return denied(CLAUDE_WORKER_APPROVAL_UNREADABLE_MESSAGE);
           }
           if (!parsed.success)
@@ -242,12 +244,10 @@ export function createClaudeWorkerToolApprovalPort(
               raiseSignal(callSignal),
               { deadlineMs: checkDeadlineMs },
             );
-            // An answer that settled after the call was cancelled, or after
-            // its session or owner went away, allows nothing.
             if (callSignal?.aborted)
               return denied(CLAUDE_WORKER_APPROVAL_FAILED_MESSAGE);
-            if (!current())
-              return denied(CLAUDE_WORKER_APPROVAL_CLOSED_MESSAGE);
+            if (closed) return denied(CLAUDE_WORKER_APPROVAL_CLOSED_MESSAGE);
+            if (unanswerable()) return approvalUnavailable();
             if (result.status !== 'claudeWorker.approval.decision')
               return denied(CLAUDE_WORKER_APPROVAL_FAILED_MESSAGE);
             if (result.decision !== 'allow')
@@ -259,14 +259,15 @@ export function createClaudeWorkerToolApprovalPort(
               };
             return { decision: 'allow' };
           } catch {
-            return denied(CLAUDE_WORKER_APPROVAL_FAILED_MESSAGE);
+            if (callSignal?.aborted)
+              return denied(CLAUDE_WORKER_APPROVAL_FAILED_MESSAGE);
+            if (closed) return denied(CLAUDE_WORKER_APPROVAL_CLOSED_MESSAGE);
+            return approvalUnavailable();
           }
         },
         async close(): Promise<void> {
           if (closed) return;
           closed = true;
-          // A session the owner already dropped, or a later open of the
-          // id, is not this handle's to close.
           if (!ours()) return;
           live.delete(workerSessionId);
           await closeOnOwner(workerSessionId);

@@ -1,12 +1,5 @@
-import { ORCHESTRATOR_LABEL } from '../ui-labels';
 import type { TelemetryToolCategory } from './index';
 
-/**
- * Brand-neutral display labels for telemetry tool categories.
- *
- * The `canopy` key is retained on the wire for backward compatibility, but it
- * describes first-party tools rather than a product-branded category.
- */
 export const TELEMETRY_TOOL_CATEGORY_LABELS = {
   thinking: 'Thinking',
   bash: 'Bash',
@@ -33,7 +26,7 @@ export const TELEMETRY_TOOL_CATEGORY_LABELS = {
   watcher: 'Watcher',
   canopy: 'Built-in',
   graph: 'Graph',
-  appAdvisor: ORCHESTRATOR_LABEL,
+  appAdvisor: 'Bots',
   pipelineEditor: 'Workflow editor',
   mcp: 'MCP',
   other: 'Other',
@@ -66,10 +59,6 @@ function isTelemetryToolCategory(
   );
 }
 
-/**
- * Return the canonical display label, with a readable fallback for telemetry
- * produced by a newer client.
- */
 export function getTelemetryToolCategoryLabel(category: string): string {
   const normalizedCategory = normalizeTelemetryToolCategory(category);
   if (isTelemetryToolCategory(normalizedCategory)) {

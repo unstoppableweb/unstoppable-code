@@ -1,37 +1,22 @@
-import type {
-  WorktreeCreateBranchFacts,
-  WorktreeCreateCheckoutDirs,
-  WorktreeCreateGitPort,
-  WorktreeCreateRootFiles,
-  WorktreeCreateTarget,
+import {
+  reusesExistingBranch,
+  WorktreeOriginUncheckedError,
+  type WorktreeCreateBranchFacts,
+  type WorktreeCreateCheckoutDirs,
+  type WorktreeCreateGitPort,
+  type WorktreeCreateRootFiles,
+  type WorktreeCreateTarget,
 } from './create-orchestration';
 
-/*
- * Worktree repair orchestration (CAN-10303) for `workspace:repair-worktree`:
- * a multi-repository worktree's root files and member checkouts restored
- * after its create stopped at the source-root repair, or after a checkout
- * went missing. Core decides the order, the add mode for each checkout, the
- * retained creation's guard and its completion. The host keeps admission,
- * every read and path, the after-answer effects (the ready event, the held
- * sends, discovery, telemetry), and binds these ports, reusing create's own
- * port shapes so a daemon binding serves both (desktop:
- * `main/ipc/workspaces.ts`).
- */
-
-/** The repair request, as the renderer sends it. */
 export interface WorktreeRepairRequest {
   readonly workspaceId: string;
   readonly worktreeId: string;
-  /** The branch a new checkout makes. */
   readonly branchName: string;
-  /** The existing (or reused suggested) branch the create checked out. */
   readonly existingBranch?: string;
   readonly restoreClaudeMd: boolean;
-  /** Each member's tracked base branch, by configured repository id. */
   readonly trackedRepoBaseBranches?: Readonly<Record<string, string>>;
 }
 
-/** The fields of a worktree's listed row that repair reads. */
 export interface WorktreeRepairRow {
   readonly createdAt: string;
   readonly setupPhase?: string;
@@ -42,7 +27,6 @@ export interface WorktreeRepairRow {
   };
 }
 
-/** The row a completed source-root repair left, as its decision answers. */
 export interface WorktreeRepairCompletedRow {
   readonly createdAt: string;
   readonly branchName: string;
@@ -52,16 +36,9 @@ export interface WorktreeRepairCompletedRow {
   };
 }
 
-/**
- * One checkout repair restores: a `repos/` folder (`target.repoId` names the
- * folder), the configured repository it is made from, and each member it
- * serves with that member's own folder.
- */
 export interface WorktreeRepairCheckout {
   readonly target: WorktreeCreateTarget;
-  /** The configured repository id, which keys its tracked base. */
   readonly repoId: string;
-  /** The repository's name, for messages. */
   readonly name: string;
   readonly members: readonly {
     readonly target: WorktreeCreateTarget;
@@ -73,16 +50,12 @@ export interface WorktreeRepairPorts<
   Row extends WorktreeRepairRow,
   Issue extends { readonly blocking: boolean; readonly message: string },
 > {
-  /** The worktree's listed row now; undefined when the list has none. */
   readRow(): Promise<Row | undefined>;
-  /** Makes the worktree's metadata directory. */
   ensureDataDir(): Promise<void>;
   rootFiles: Pick<WorktreeCreateRootFiles<Issue>, 'repair'>;
-  /** The checkouts to restore for the row first read (or none). */
   checkouts(row: Row | undefined): Promise<readonly WorktreeRepairCheckout[]>;
   folders: {
     exists(target: WorktreeCreateTarget): Promise<boolean>;
-    /** Whether `target` is a registered worktree of `checkout`'s repository. */
     isRegistered(
       target: WorktreeCreateTarget,
       checkout: WorktreeRepairCheckout,
@@ -92,12 +65,10 @@ export interface WorktreeRepairPorts<
   branchFacts: Pick<WorktreeCreateBranchFacts, 'existsAfterFetch'>;
   git: WorktreeCreateGitPort;
   decisions: {
-    /** Records the repository a present checkout was made from (CAN-9520). */
     recordCheckoutRepository(
       checkout: WorktreeRepairCheckout,
       createdAt: string,
     ): Promise<void>;
-    /** Completes a retained creation; the row it left, or none. */
     completeSourceRootRepair(
       createdAt: string,
       operationId: string,
@@ -106,20 +77,16 @@ export interface WorktreeRepairPorts<
 }
 
 export interface WorktreeRepairOutcome {
-  /** The completed creation's incarnation, when the repair completed one. */
   readonly createdAt?: string;
-  /** The completed row's branch, for its ready event. */
   readonly completedBranchName?: string;
 }
 
-/** The workspace root's target in a multi-repository worktree. */
 export function worktreeRepairRootTarget(
   request: Pick<WorktreeRepairRequest, 'workspaceId' | 'worktreeId'>,
 ): WorktreeCreateTarget {
   return { workspaceId: request.workspaceId, worktreeId: request.worktreeId };
 }
 
-/** A row whose creation waits on its source-root repair: repair completes it. */
 export function isRetainedWorktreeCreation(row: WorktreeRepairRow): boolean {
   return (
     row.creation?.state === 'recovery-required' &&
@@ -128,10 +95,6 @@ export function isRetainedWorktreeCreation(row: WorktreeRepairRow): boolean {
   );
 }
 
-/**
- * Repairs a worktree's root files and its missing member checkouts, then
- * completes a creation retained at its source-root repair.
- */
 export async function repairWorktree<
   Row extends WorktreeRepairRow,
   Issue extends { readonly blocking: boolean; readonly message: string },
@@ -187,10 +150,6 @@ export async function repairWorktree<
       const recordedPresent = await ports.folders.exists(checkout.target);
       if (recordedPresent)
         await assertRegisteredWorktree(checkout.target, checkout.name);
-      // Each member's existing own folder, which health counts too: an
-      // earlier repair's checkout is kept in place, never moved, and
-      // anything else refuses rather than marking the row ready or adding a
-      // checkout readers skip.
       let unplaced = false;
       for (const member of checkout.members) {
         if (
@@ -206,11 +165,14 @@ export async function repairWorktree<
       await assertRetainedIncarnation();
       const trackedBase = request.trackedRepoBaseBranches?.[checkout.repoId];
       if (request.existingBranch) {
-        const { local, remote } = await ports.branchFacts.existsAfterFetch(
-          checkout.target,
+        const hasExistingBranch = reusesExistingBranch(
+          await ports.branchFacts.existsAfterFetch(
+            checkout.target,
+            request.existingBranch,
+          ),
           request.existingBranch,
+          checkout.name,
         );
-        const hasExistingBranch = local || remote;
         const createdBranchName = hasExistingBranch
           ? await ports.git.add(checkout.target, request.existingBranch, {
               kind: 'existingBranch',
@@ -245,20 +207,20 @@ export async function repairWorktree<
     (result): result is PromiseRejectedResult => result.status === 'rejected',
   );
   if (failed.length > 0) {
-    throw new Error(
-      failed
-        .map((result) =>
-          result.reason instanceof Error
-            ? result.reason.message
-            : String(result.reason),
-        )
-        .join('\n'),
-    );
+    const message = failed
+      .map((result) =>
+        result.reason instanceof Error
+          ? result.reason.message
+          : String(result.reason),
+      )
+      .join('\n');
+    throw failed.every(
+      (result) => result.reason instanceof WorktreeOriginUncheckedError,
+    )
+      ? new WorktreeOriginUncheckedError(message)
+      : new Error(message);
   }
 
-  // Each checkout folder that exists was just made from its repository or
-  // passed the registration check for it, so its record names it (CAN-9520),
-  // before a retained creation completes.
   if (repairedRow)
     for (const checkout of checkouts)
       if (await ports.folders.exists(checkout.target))

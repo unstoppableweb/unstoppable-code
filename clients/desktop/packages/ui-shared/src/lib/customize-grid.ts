@@ -1,15 +1,5 @@
-/**
- * Customize rows: one column, so a list reads top to bottom by name and each
- * row has room for its source line and its controls.
- */
 export const CUSTOMIZE_ROW_GRID_CLASS = 'grid grid-cols-1 gap-y-2';
 
-/**
- * The row ArrowDown (`step` 1) or ArrowUp (-1) moves to in a Customize grid:
- * the nearest item in the next visual row, closest to the current column.
- * In one column that is the adjacent item. Without layout (a zero-height
- * box), it falls back to the adjacent item.
- */
 export function gridRowNeighbor(
   items: readonly HTMLElement[],
   index: number,

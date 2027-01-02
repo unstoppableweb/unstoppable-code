@@ -1,39 +1,3 @@
-/**
- * The paired computer's Orchestrator (App Advisor) over desktop IPC
- * (CAN-5985), following mobile's Computer Connect Orchestrator:
- *
- * - Chats live in the computer's Orchestrator Work Entries
- *   (`APP_ADVISOR_PROJECT_ID`, one Work Entry per nav row). `appAdvisor.chats`
- *   reads `work-entries:list` and each entry's `chat:get-state`; sends use
- *   `chat:send-message` (the composer path that records this controller as
- *   the chat's driver, so the computer routes its renderer tools here), and
- *   stops use `chat:cancel`.
- * - Ask-user questions arrive on the controller's App Advisor surface (a
- *   second transport, the `appAdvisorTransport` port). Subscribing to
- *   `appAdvisor.changed` declares that surface ready, so the computer
- *   delivers the questions already waiting, and keeps them per chat. Answers
- *   and dismissals go back on that surface (`app-advisor:tool-response`) with
- *   the question's chat. Any other renderer request (file panels, browser
- *   tools) is refused at once, as mobile refuses them, rather than left to
- *   time out.
- * - Persisted async questions belong to the chat. They come from its state
- *   snapshot and settle through `chat:command`.
- *
- * Without the surface port the client reports no `appAdvisorChats` and every
- * operation here refuses before the transport.
- *
- * Bots (CAN-7400): a missing `botId` or the default Bot's reaches the
- * Orchestrator's project. Another Bot's reaches that Bot's project
- * (`projectIdForBotId`) only when the computer's session announced Bot
- * targets (`features.bots`, read at call time); otherwise the operation
- * refuses before the transport, as an older computer would run it as an
- * Orchestrator turn. The chat list reads the visible Bots first, so a Bot
- * hidden by the Bots experiment lists nothing; it also lists the Bot's
- * Primary chat from its Primary scope, which is not a Work Entry. Sends,
- * new chats and Stop add no Bot check of their own: the computer admits them
- * as it admits its own windows' (unknown Bot, Bots off, or a scope that is
- * not the Bot's own are refused there).
- */
 import type {
   CommandMap,
   DomainEventMap,
@@ -93,42 +57,35 @@ export type OrchestratorCommandHandlers = {
 
 export interface OrchestratorDeps {
   readonly channels: ChannelClient;
-  /** The controller's App Advisor surface; null when the host has none. */
   readonly surface: ChannelClient | null;
   readonly randomId: () => string;
   readonly now: () => string;
-  /** A concrete model's provider from the computer's registry, or null. */
   readonly modelProvider: (
     model: string,
     projectId?: string,
   ) => Promise<string | null>;
-  /** This client's `@` references as computer paths; null when one is unknown. */
   readonly resolveReferences: (
     refs: readonly RemoteControlChatFileReference[] | undefined,
   ) => Record<string, unknown>[] | null | undefined;
-  /**
-   * Whether the computer's session announced Bot targets now. Absent or
-   * false: only the default Bot is reachable.
-   */
   readonly botsAnnounced?: () => boolean;
+  readonly admitsChatId?: (chatId: string) => boolean;
 }
 
-export const ORCHESTRATOR_UNAVAILABLE =
+const ORCHESTRATOR_UNAVAILABLE =
   "The Orchestrator isn't available on this connection.";
-const CHAT_NOT_FOUND = 'This Orchestrator chat is no longer available.';
+const DEFAULT_BOT_UNAVAILABLE = "This Bot isn't available on this connection.";
+export const FOREIGN_CHAT =
+  "Your message wasn't sent. The computer opened a chat that isn't its own.";
+const CHAT_NOT_FOUND = 'This chat is no longer available.';
 const QUESTION_GONE = 'This question is no longer waiting for an answer.';
 const UNKNOWN_MODEL = "This model isn't available on this computer.";
 const FILE_REFERENCE_UNKNOWN = 'Pick the file again, then send.';
 const OTHER_BOT_UNAVAILABLE =
-  'Only the Orchestrator is available here. Open other Bots on the computer.';
+  'Only your default Bot is available here. Open other Bots on the computer.';
 const BOT_NOT_VISIBLE = "This Bot isn't available on this computer.";
 const UNSUPPORTED_VIEW =
   'This view is unavailable in the browser. Open it on your computer.';
 
-/**
- * At most this many Work Entries are read for one chat list; a list this
- * long may have been cut, so a reader can't call the Bot idle from it.
- */
 export const APP_ADVISOR_CHATS_MAX_ENTRIES = 100;
 
 const ACTIVE_RUNTIME_STATUSES: ReadonlySet<string> = new Set([
@@ -183,10 +140,6 @@ function unsupported(operation: string, message: string): Promise<never> {
   return Promise.reject(new UnsupportedOperationError(operation, message));
 }
 
-/**
- * Whether a caller's `botId` names the default Bot. It takes `unknown`
- * because payloads arrive from untyped callers too.
- */
 export function isDefaultBotTarget(botId: unknown): boolean {
   return botId === undefined || botId === APP_ADVISOR_BOT_ID;
 }
@@ -215,7 +168,6 @@ function isApplied(result: WireChatCommandResult): boolean {
 
 type ChatTab = WireChatState['tabsFile']['tabs'][number];
 
-/** A Bot project's chat scope: a Work Entry, or a custom Bot's Primary scope. */
 interface ChatScope {
   readonly projectId: string;
   readonly entryId: string;
@@ -248,7 +200,6 @@ function messageCountOf(tab: ChatTab): number {
   );
 }
 
-/** One pending question, keyed by its chat and request. */
 interface PendingQuestion {
   readonly chatId: string;
   readonly state: RemoteControlAskUserQuestionState;
@@ -272,20 +223,15 @@ export function createOrchestratorHandlers(
   const pending = new Map<string, PendingQuestion>();
   const questionKey = (chatId: string, requestId: string): string =>
     `${chatId}\u0000${requestId}`;
-  // Keep only the routing information from the last complete projection.
-  // Settlement always checks the host's current record.
   let questionEntries = new Map<string, ChatScope>();
-  // List reads overlap (a Bot page's beside a hover card's, CAN-10656): a
-  // project's routes come only from a read started after the one that last
-  // set them, so an older read finishing last never drops a newer question.
   let listReadsStarted = 0;
   const routesFromRead = new Map<string, number>();
 
-  /**
-   * The project an operation's `botId` reaches, or null when this client
-   * must refuse it: the default Bot always; another Bot only while the
-   * computer's session announces Bot targets.
-   */
+  const unavailable = (): string =>
+    deps.botsAnnounced?.() === true
+      ? DEFAULT_BOT_UNAVAILABLE
+      : ORCHESTRATOR_UNAVAILABLE;
+
   const projectFor = (botId: unknown): string | null => {
     if (isDefaultBotTarget(botId)) return APP_ADVISOR_PROJECT_ID;
     if (
@@ -297,7 +243,6 @@ export function createOrchestratorHandlers(
     return projectIdForBotId(botId);
   };
 
-  // One surface listener however many subscribers; dropped with the last.
   const subscribers = new Set<
     (event: DomainEventMap['appAdvisor.changed']) => void
   >();
@@ -374,7 +319,6 @@ export function createOrchestratorHandlers(
         if (changed) notify();
       },
     );
-    // After the listeners: the computer delivers waiting questions again.
     void on.invokeVoid(C.appAdvisorWindowRendererReady).catch(() => undefined);
     return (): void => {
       stopRequests();
@@ -385,7 +329,6 @@ export function createOrchestratorHandlers(
   const subscribe = (
     handler: (event: DomainEventMap['appAdvisor.changed']) => void,
   ): Unsubscribe => {
-    // Without the surface no question can arrive: nothing to report.
     if (surface === null) return (): void => undefined;
     subscribers.add(handler);
     stopListening ??= startListening(surface);
@@ -415,13 +358,11 @@ export function createOrchestratorHandlers(
       worktreeId: scope.entryId,
     });
 
-  /** A Bot's Primary scope, the Orchestrator's included (BOTS-20). */
   const primaryScope = (projectId: string): ChatScope => ({
     projectId,
     entryId: BOT_PRIMARY_SCOPE_ID,
   });
 
-  /** The visible Bot's name and current Primary chat, else null. */
   const visibleBot = async (
     botId: string | undefined,
   ): Promise<{ name: string; primaryChatId: string | null } | null> => {
@@ -437,12 +378,6 @@ export function createOrchestratorHandlers(
         };
   };
 
-  /**
-   * The Orchestrator with its Primary, or null: the computer must announce
-   * Bots and list a Primary for it, which its host does only while the Bots
-   * experiment is on (BOTS-20 slice 2). A failed read answers null, so the
-   * Orchestrator keeps its Work Entries as before.
-   */
   const visibleOrchestrator = async (): Promise<{
     name: string;
     primaryChatId: string;
@@ -458,12 +393,6 @@ export function createOrchestratorHandlers(
     }
   };
 
-  /**
-   * The Work Entry (or a Bot's Primary scope) that holds `chatId`, or null.
-   * The Primary scope resolves only the registry's current Primary: a tab
-   * demoted by a Primary repair stays there unarchived, and the host refuses
-   * a send to it.
-   */
   const findEntry = async (
     projectId: string,
     chatId: string,
@@ -473,13 +402,11 @@ export function createOrchestratorHandlers(
       state.tabsFile.tabs.some((tab) => tab.id === chatId && isChatTab(tab));
     const primary = primaryScope(projectId);
     if (projectId === APP_ADVISOR_PROJECT_ID) {
-      // The Orchestrator's Work Entries first, so a chat in one reads as
-      // before; its Primary only while the computer lists it.
       for (const entry of await listEntries(projectId)) {
         if (holds(await readEntry({ projectId, entryId: entry.id })))
           return entry.id;
       }
-      return (await visibleOrchestrator())?.primaryChatId === chatId &&
+      return (await visibleOrchestrator()) !== null &&
         holds(await readEntry(primary))
         ? primary.entryId
         : null;
@@ -532,13 +459,8 @@ export function createOrchestratorHandlers(
       return unsupported('appAdvisor.chats', OTHER_BOT_UNAVAILABLE);
     }
     if (surface === null) {
-      return unsupported('appAdvisor.chats', ORCHESTRATOR_UNAVAILABLE);
+      return unsupported('appAdvisor.chats', unavailable());
     }
-    // A custom Bot lists only while the computer shows it with a Primary:
-    // with the Bots experiment off the read answers the default Bot alone,
-    // and the host leaves out a Bot whose Primary it cannot repair. The
-    // Orchestrator always lists, with its Primary only while the computer
-    // names one (BOTS-20 slice 2).
     const defaultBot = projectId === APP_ADVISOR_PROJECT_ID;
     const bot = defaultBot
       ? await visibleOrchestrator()
@@ -551,7 +473,6 @@ export function createOrchestratorHandlers(
     const entries = await listEntries(projectId);
     const chats: RemoteControlAppAdvisorChatSummary[] = [];
     const projectedQuestionEntries = new Map<string, ChatScope>();
-    // Every entry, so one whose chats all closed stays in the nav (CAN-7604).
     const workEntries: RemoteControlAppAdvisorWorkEntry[] = entries.map(
       (entry, order) => ({
         id: entry.id,
@@ -563,8 +484,6 @@ export function createOrchestratorHandlers(
         order,
       }),
     );
-    // The Bot's Primary scope first: not a Work Entry, so no nav row of its
-    // own, and its chats carry the Bot's name as their entry title.
     const sources: {
       readonly scope: ChatScope;
       readonly entry: WireWorkEntry | null;
@@ -582,10 +501,10 @@ export function createOrchestratorHandlers(
       const unread = new Set(
         (entry?.unreadChats ?? []).map((chat) => chat.chatId),
       );
-      // The Primary scope shows only the registry's current Primary.
       const tabs = state.tabsFile.tabs.filter(
         (tab) =>
-          isChatTab(tab) && (entry !== null || tab.id === bot?.primaryChatId),
+          isChatTab(tab) &&
+          (entry !== null || defaultBot || tab.id === bot?.primaryChatId),
       );
       for (const [order, tab] of tabs.entries()) {
         const runtime = state.runtimeByChatId?.[tab.id];
@@ -657,7 +576,6 @@ export function createOrchestratorHandlers(
         });
       }
     }
-    // Each Bot's list replaces only its own question routes.
     if (read < (routesFromRead.get(projectId) ?? 0))
       return { chats, workEntries };
     routesFromRead.set(projectId, read);
@@ -714,8 +632,6 @@ export function createOrchestratorHandlers(
       notify();
       return accepted(result.commandId);
     } catch (error) {
-      // A dropped reply can follow a committed answer. Reconcile before
-      // letting the composer present a retry.
       const current = await readQuestion().catch(() => undefined);
       if (
         current?.answeredAt !== undefined ||
@@ -741,7 +657,7 @@ export function createOrchestratorHandlers(
         answers === undefined
           ? 'appAdvisor.dismissQuestion'
           : 'appAdvisor.answerQuestion',
-        ORCHESTRATOR_UNAVAILABLE,
+        unavailable(),
       );
     }
     const commandId = randomId();
@@ -756,9 +672,6 @@ export function createOrchestratorHandlers(
         answers,
       );
     }
-    // A live question carries no project: an addressed Bot settles it only
-    // while the Bot holds its chat. A caller that names no Bot keeps the
-    // earlier behaviour.
     if (
       botId !== undefined &&
       (await findEntry(projectId, chatId, botId)) === null
@@ -811,7 +724,7 @@ export function createOrchestratorHandlers(
         return unsupported('appAdvisor.send', OTHER_BOT_UNAVAILABLE);
       }
       if (surface === null) {
-        return unsupported('appAdvisor.send', ORCHESTRATOR_UNAVAILABLE);
+        return unsupported('appAdvisor.send', unavailable());
       }
       const fileReferences = deps.resolveReferences(payload.fileReferences);
       if (fileReferences === null) {
@@ -834,7 +747,6 @@ export function createOrchestratorHandlers(
       }
       entryId ??= await createEntry(projectId, undefined);
       if (chatId === undefined) {
-        // Portal's computer mints the tab; here the client does, first.
         const minted = randomId();
         const created = await chatCommand(
           { projectId, entryId },
@@ -850,6 +762,8 @@ export function createOrchestratorHandlers(
           );
         }
         chatId = created.reply.entityId ?? minted;
+        if (deps.admitsChatId?.(chatId) === false)
+          return refused(created.commandId, FOREIGN_CHAT);
       }
       const userMessageId = payload.userMessageId ?? randomId();
       const result = await channels.invoke(
@@ -877,8 +791,6 @@ export function createOrchestratorHandlers(
           ...(payload.inputMode === undefined
             ? {}
             : { inputMode: payload.inputMode }),
-          // A custom Bot's project chip only; the Orchestrator's sends stay
-          // as before (CAN-8412).
           ...(payload.contextProjectId === undefined ||
           isDefaultBotTarget(payload.botId)
             ? {}
@@ -895,8 +807,6 @@ export function createOrchestratorHandlers(
           'Sign in to the required provider on your computer, then try again.',
         );
       }
-      // Refused before anything was saved (CAN-6701); the host's sentence
-      // names the organization and its gateway.
       if (
         isRecord(result) &&
         isRecord(result.refusedSend) &&
@@ -912,7 +822,7 @@ export function createOrchestratorHandlers(
         return unsupported('appAdvisor.cancel', OTHER_BOT_UNAVAILABLE);
       }
       if (surface === null) {
-        return unsupported('appAdvisor.cancel', ORCHESTRATOR_UNAVAILABLE);
+        return unsupported('appAdvisor.cancel', unavailable());
       }
       const commandId = randomId();
       const entryId = await findEntry(projectId, payload.chatId, payload.botId);
@@ -930,7 +840,7 @@ export function createOrchestratorHandlers(
         return unsupported('appAdvisor.setModel', OTHER_BOT_UNAVAILABLE);
       }
       if (surface === null) {
-        return unsupported('appAdvisor.setModel', ORCHESTRATOR_UNAVAILABLE);
+        return unsupported('appAdvisor.setModel', unavailable());
       }
       const commandId = randomId();
       const entryId = await findEntry(projectId, payload.chatId, payload.botId);
@@ -963,7 +873,7 @@ export function createOrchestratorHandlers(
         return unsupported('appAdvisor.createTab', OTHER_BOT_UNAVAILABLE);
       }
       if (surface === null) {
-        return unsupported('appAdvisor.createTab', ORCHESTRATOR_UNAVAILABLE);
+        return unsupported('appAdvisor.createTab', unavailable());
       }
       const entryId =
         payload.workEntryId ??

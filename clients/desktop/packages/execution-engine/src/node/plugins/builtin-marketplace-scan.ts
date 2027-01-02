@@ -1,5 +1,6 @@
 import * as path from 'node:path';
 import { BRAND } from '@canopy/brand/current';
+import { readClaudePluginFile } from '@canopy/core-runtime/node/claude-settings-file';
 import { mapWithConcurrency } from '@canopy/core-runtime/node/concurrency';
 import { isPathInside } from '@canopy/core-runtime/node/path-safety';
 import {
@@ -26,6 +27,7 @@ import {
   manifestAuthor,
   manifestText,
   mergeProviderPluginFacets,
+  nextPluginScanTurn,
   nowIso,
   priorClaudeInstallationOwners,
   providerStatus,
@@ -40,17 +42,8 @@ import {
 } from '../claude/claude-enabled-plugins';
 import { scanPluginDetails } from './plugin-scanner';
 
-/*
- * CAN-9911 I2: the built-in marketplace scan, its manifest readers, the
- * provider install-status reads and the install-error carry-forward, moved
- * from Electron main's plugin-service.ts so core-daemon builds the same row.
- * Each process binds the host: main keeps its recovering evidence reads,
- * curated roots and receipts; the daemon reads, never registers.
- */
-
 export const MARKETPLACE_REFRESH_CONCURRENCY = 4;
 
-/** The built-in marketplace's provider name and labels for the running brand. */
 export function builtInMarketplaceBrandNames(): Pick<
   BuiltInMarketplaceScanHost,
   | 'builtInMarketplaceName'
@@ -81,7 +74,6 @@ export interface CodexMarketplaceManifest {
   plugins?: CodexMarketplaceManifestPluginEntry[];
 }
 
-/** What each process calls; main keeps its cached wrappers around these. */
 export interface BuiltInMarketplaceScan {
   readClaudeMarketplaceManifest(
     file: string,
@@ -94,11 +86,16 @@ export interface BuiltInMarketplaceScan {
     marketplacePath: string;
     pluginEntry: CodexMarketplaceManifestPluginEntry;
   }): PluginProviderFacet | null;
+  readCodexLocalPluginFacets(args: {
+    marketplaceRoot: string;
+    marketplacePath: string;
+    pluginEntries: readonly CodexMarketplaceManifestPluginEntry[];
+  }): Promise<PluginProviderFacet[]>;
   readClaudeBuiltInPluginInstallStatus(
     pluginName: string,
     version?: string,
     marketplaceName?: string,
-  ): BuiltInProviderInstallStatus;
+  ): Promise<BuiltInProviderInstallStatus>;
   readCodexBuiltInPluginInstallStatus(
     pluginName: string,
     version?: string,
@@ -122,13 +119,11 @@ export interface BuiltInMarketplaceScanHost {
   bundledPluginsDir(): string;
   bundledClaudeManifestPath(): string;
   bundledCodexManifestPath(): string;
-  /** Unset where the curated marketplace is not served (core-daemon). */
   curatedMarketplaceName(): string | undefined;
   curatedMarketplaceDir(): string | undefined;
   claudeInstalledPluginsPath(): string;
   claudeSettingsPath(): string;
   listCodexPlugins(): Promise<CodexPluginList>;
-  /** The host's own synchronous reads (main counts them on its thread). */
   readJsonSync<T>(file: string): T | null;
   pathExists(file: string): boolean;
   readManifestJson<T>(
@@ -147,6 +142,16 @@ export interface BuiltInMarketplaceScanHost {
     plugins: PluginInfo[],
     codexResult: CodexPluginListResult | undefined,
   ): Promise<void>;
+}
+
+interface ClaudeInstallFiles {
+  installedPlugins(): unknown;
+  settings(): Promise<unknown>;
+}
+
+function readOnce<T>(read: () => T): () => T {
+  let known: { readonly value: T } | undefined;
+  return () => (known ??= { value: read() }).value;
 }
 
 function errorMessage(error: unknown): string {
@@ -249,15 +254,33 @@ export function createBuiltInMarketplaceScan(
     };
   }
 
-  function scanBundledCodexMarketplace(
-    manifest: CodexMarketplaceManifest | null = host.readJsonSync<CodexMarketplaceManifest>(
-      host.bundledCodexManifestPath(),
-    ),
-  ): {
+  async function readCodexLocalPluginFacets({
+    marketplaceRoot,
+    marketplacePath,
+    pluginEntries,
+  }: Parameters<
+    BuiltInMarketplaceScan['readCodexLocalPluginFacets']
+  >[0]): Promise<PluginProviderFacet[]> {
+    const facets: PluginProviderFacet[] = [];
+    for (const pluginEntry of pluginEntries) {
+      await nextPluginScanTurn();
+      const facet = readCodexLocalPluginFacet({
+        marketplaceRoot,
+        marketplacePath,
+        pluginEntry,
+      });
+      if (facet) facets.push(facet);
+    }
+    return facets;
+  }
+
+  async function scanBundledCodexMarketplace(
+    manifest: CodexMarketplaceManifest | null,
+  ): Promise<{
     facets: PluginProviderFacet[];
     status: MarketplaceProviderStatus;
     name?: string;
-  } {
+  }> {
     const manifestPath = host.bundledCodexManifestPath();
     if (!manifest || !Array.isArray(manifest.plugins)) {
       return {
@@ -274,15 +297,11 @@ export function createBuiltInMarketplaceScan(
       };
     }
 
-    const facets = manifest.plugins
-      .map((pluginEntry) =>
-        readCodexLocalPluginFacet({
-          marketplaceRoot: host.bundledPluginsDir(),
-          marketplacePath: manifestPath,
-          pluginEntry,
-        }),
-      )
-      .filter((facet): facet is PluginProviderFacet => facet !== null);
+    const facets = await readCodexLocalPluginFacets({
+      marketplaceRoot: host.bundledPluginsDir(),
+      marketplacePath: manifestPath,
+      pluginEntries: manifest.plugins,
+    });
 
     return {
       facets,
@@ -302,18 +321,33 @@ export function createBuiltInMarketplaceScan(
     };
   }
 
-  function readClaudeBuiltInPluginInstallStatus(
+  function claudeInstallFiles(): ClaudeInstallFiles {
+    return {
+      installedPlugins: readOnce(() =>
+        host.readJsonSync<unknown>(host.claudeInstalledPluginsPath()),
+      ),
+      settings: readOnce(async (): Promise<unknown> => {
+        try {
+          const bytes = await readClaudePluginFile(host.claudeSettingsPath());
+          return JSON.parse(bytes.toString('utf8'));
+        } catch {
+          return null;
+        }
+      }),
+    };
+  }
+
+  async function readClaudeBuiltInPluginInstallStatus(
     pluginName: string,
     version?: string,
     marketplaceName: string = host.builtInMarketplaceName(),
-  ): BuiltInProviderInstallStatus {
+    files: ClaudeInstallFiles = claudeInstallFiles(),
+  ): Promise<BuiltInProviderInstallStatus> {
     const key = `${pluginName}@${marketplaceName}`;
     try {
       const installedPluginsPath = host.claudeInstalledPluginsPath();
-      const installedPlugins = host.readJsonSync<unknown>(installedPluginsPath);
+      const installedPlugins = files.installedPlugins();
       if (installedPlugins === null && host.pathExists(installedPluginsPath)) {
-        // The file is there but could not be read or parsed: the install state
-        // is unknown, which is not the same as "not installed".
         return {
           available: true,
           installed: false,
@@ -321,13 +355,9 @@ export function createBuiltInMarketplaceScan(
           error: `Could not read ${installedPluginsPath}.`,
         };
       }
-      // Parse the file with the helpers and user-scope rule chats use when they
-      // inherit Claude plugins without a project.
       const entry = claudeInstalledPluginsMap(installedPlugins)?.[key];
       const entries = Array.isArray(entry) ? entry : entry ? [entry] : [];
       for (const candidate of entries) {
-        // Installs here are user-scoped; a project or local install belongs to
-        // one repository and does not make the plugin available everywhere.
         if (!isRecord(candidate) || !isUserScopedInstall(candidate)) {
           continue;
         }
@@ -336,13 +366,8 @@ export function createBuiltInMarketplaceScan(
           continue;
         }
         const settingsPath = host.claudeSettingsPath();
-        const settings = host.readJsonSync<{
-          enabledPlugins?: Record<string, boolean>;
-        }>(settingsPath);
+        const settings = await files.settings();
         if (settings === null && host.pathExists(settingsPath)) {
-          // The settings file is there but could not be read or parsed, so
-          // whether the user turned the plugin off is unknown: a failed read,
-          // not "on".
           return {
             available: true,
             installed: true,
@@ -354,7 +379,10 @@ export function createBuiltInMarketplaceScan(
         return {
           available: true,
           installed: true,
-          enabled: settings?.enabledPlugins?.[key] !== false,
+          enabled:
+            !isRecord(settings) ||
+            !isRecord(settings.enabledPlugins) ||
+            settings.enabledPlugins[key] !== false,
           version,
           installPath,
         };
@@ -370,7 +398,6 @@ export function createBuiltInMarketplaceScan(
     return { available: true, installed: false, version };
   }
 
-  /** The on-disk root of a marketplace Canopy manages, by its provider name. */
   function managedMarketplaceRootForName(
     marketplaceName: string,
   ): string | undefined {
@@ -382,11 +409,6 @@ export function createBuiltInMarketplaceScan(
     return undefined;
   }
 
-  /**
-   * Why Codex could not load the managed marketplace `marketplaceName`, when
-   * `plugin/list` reports a load error under its root; `undefined` when it
-   * loaded, or when the failures belong to other marketplaces.
-   */
   function managedMarketplaceLoadError(
     list: CodexPluginList,
     marketplaceName: string,
@@ -428,8 +450,6 @@ export function createBuiltInMarketplaceScan(
         (entry) => entry.name === marketplaceName,
       );
       if (marketplace === undefined) {
-        // A marketplace Codex failed to load is missing from the list, which
-        // would read as "not installed" for every plugin in it.
         const loadError = managedMarketplaceLoadError(list, marketplaceName);
         if (loadError !== undefined) {
           return {
@@ -443,8 +463,6 @@ export function createBuiltInMarketplaceScan(
       const summary = marketplace?.plugins.find(
         (entry) => entry.name.toLowerCase() === pluginName.toLowerCase(),
       );
-      // First install registers Codex. Absence without a load error is known
-      // uninstalled; an existing marketplace omitting this plugin is incomplete.
       if (
         marketplaceName === host.curatedMarketplaceName() &&
         marketplace &&
@@ -476,15 +494,17 @@ export function createBuiltInMarketplaceScan(
 
   async function readBuiltInPluginInstallStatus(
     plugin: PluginInfo,
-    codexPluginListResult?: CodexPluginListResult,
-    marketplaceName: string = host.builtInMarketplaceName(),
+    codexPluginListResult: CodexPluginListResult | undefined,
+    marketplaceName: string,
+    files: ClaudeInstallFiles,
   ): Promise<BuiltInPluginInstallStatus> {
     const status: BuiltInPluginInstallStatus = { checkedAt: nowIso() };
     if (plugin.facets.claude) {
-      status.claude = readClaudeBuiltInPluginInstallStatus(
+      status.claude = await readClaudeBuiltInPluginInstallStatus(
         plugin.facets.claude.name,
         plugin.facets.claude.version,
         marketplaceName,
+        files,
       );
     } else {
       status.claude = { available: false, installed: false };
@@ -502,11 +522,6 @@ export function createBuiltInMarketplaceScan(
     return status;
   }
 
-  /**
-   * Populates `globalInstallStatus` for the plugins of a locally managed
-   * marketplace (built-in or curated), sharing one `host.listCodexPlugins()` call
-   * across every plugin that has a Codex facet.
-   */
   async function withManagedPluginInstallStatus(
     plugins: PluginInfo[],
     marketplaceName: string,
@@ -521,6 +536,7 @@ export function createBuiltInMarketplaceScan(
               error: errorMessage(error),
             }))
         : undefined;
+    const files = claudeInstallFiles();
     const pluginsWithStatus: PluginInfo[] = [];
     for (const plugin of plugins) {
       pluginsWithStatus.push({
@@ -529,6 +545,7 @@ export function createBuiltInMarketplaceScan(
           plugin,
           codexPluginListResult,
           marketplaceName,
+          files,
         ),
       });
     }
@@ -546,12 +563,6 @@ export function createBuiltInMarketplaceScan(
     'codex',
   ];
 
-  /**
-   * A failed install stays on the plugin's cached status until an install into
-   * that provider succeeds. A scan rebuilds every status from the provider
-   * apps, which know nothing of the attempt, so the recorded failure is carried
-   * over from the cache while the plugin remains uninstalled there.
-   */
   async function carryOverBuiltInPluginInstallErrors(
     plugins: PluginInfo[],
   ): Promise<PluginInfo[]> {
@@ -662,7 +673,7 @@ export function createBuiltInMarketplaceScan(
           ? 'No Claude plugins were detected.'
           : undefined,
     });
-    const codex = scanBundledCodexMarketplace(codexManifest);
+    const codex = await scanBundledCodexMarketplace(codexManifest);
     const plugins = mergeProviderPluginFacets({
       marketplaceId: BUILTIN_PLUGIN_MARKETPLACE_ID,
       claudePlugins: claudeFacets,
@@ -702,6 +713,7 @@ export function createBuiltInMarketplaceScan(
     readClaudeMarketplaceManifest,
     readCodexMarketplaceManifest,
     readCodexLocalPluginFacet,
+    readCodexLocalPluginFacets,
     readClaudeBuiltInPluginInstallStatus,
     readCodexBuiltInPluginInstallStatus,
     withManagedPluginInstallStatus,

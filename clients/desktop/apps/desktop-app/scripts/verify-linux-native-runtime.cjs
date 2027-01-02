@@ -1,4 +1,3 @@
-// Fixed packaged diagnostic implementation; no standalone/external-code entry.
 const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
@@ -28,9 +27,7 @@ async function probe(appDir, outputDir, complete) {
     clearTimeout(timer);
     try {
       terminal?.kill();
-    } catch {
-      // PTY exit can race failure cleanup.
-    }
+    } catch {}
     if (code !== 0) {
       console.error(result.diagnostic);
       for (const entry of result.loadErrors)
@@ -98,8 +95,6 @@ async function probe(appDir, outputDir, complete) {
         throw new Error(`Loaded native hash mismatch: ${filename}`);
       let value;
       try {
-        // Omitted flags must stay omitted: forwarding undefined as a third
-        // argument coerces to mode 0, which Linux dlopen rejects.
         value = originalDlopen.call(this, module, filename, ...options);
       } catch (error) {
         if (result.loadErrors.length < 16)
@@ -145,7 +140,6 @@ async function probe(appDir, outputDir, complete) {
     const pid = library.func('int getpid(void)')();
     result.ffi = { passed: pid === process.pid, pid, expectedPid: process.pid };
     if (!result.ffi.passed) throw new Error('Koffi libc getpid() failed');
-    // node-pty forks directly; keep the private result pipe out of its exec.
     const fcntl = library.func('int fcntl(int, int, int)');
     const flags = fcntl(3, 1, 0);
     if (flags < 0 || fcntl(3, 2, flags | 1) !== 0)
@@ -181,9 +175,6 @@ async function probe(appDir, outputDir, complete) {
           written = true;
           terminal.write('can3208-input\r');
         }
-        // Keep the slave open until the parent has actually received the marker.
-        // Waiting for node-pty's exit/socket close cannot recover output lost at
-        // Linux PTY hangup when the shell prints and immediately exits.
         if (written && !acknowledged && output.includes(marker)) {
           acknowledged = true;
           terminal.write('can3208-ack\r');

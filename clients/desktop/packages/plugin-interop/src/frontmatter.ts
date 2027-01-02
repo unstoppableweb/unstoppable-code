@@ -30,9 +30,7 @@ export function parseFrontmatterAndBody(raw: string): {
   try {
     const parsed: unknown = yaml.load(source);
     if (isRecord(parsed)) frontmatter = parsed;
-  } catch {
-    // Preserve the existing body-stripping behavior for malformed metadata.
-  }
+  } catch {}
   return {
     frontmatter,
     body: raw.slice(match[0].length).replace(/^\r?\n/, ''),

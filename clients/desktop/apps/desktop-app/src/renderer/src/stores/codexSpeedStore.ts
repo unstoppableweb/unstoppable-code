@@ -1,14 +1,3 @@
-// Renderer mirror of the main-owned Codex speed capability catalog
-// (`window.api.codexSpeed`).
-//
-// Main owns discovery, the cache, the single active-consumer set, and the ONE
-// expiry timer. This store only mirrors it: it reads on request, follows
-// `onChanged` pushes through one refcounted subscription, and never schedules
-// timers or polls. Read answers and pushes both go through `applyCatalog`,
-// which adopts a catalog only when it is at least as new as the mirrored one
-// (generation first, then `fetchedAt`), so out-of-order IPC can never regress
-// the mirror to an older account generation or an older fetch.
-
 import { create, type StoreApi, type UseBoundStore } from 'zustand';
 import {
   isCodexSpeedCatalog,
@@ -26,22 +15,15 @@ const READ_FAILURE_MESSAGE =
 
 export interface CodexSpeedStoreState {
   catalog: CodexSpeedCatalog | null;
-  /** Number of readCapabilities calls in flight from this renderer. */
   pendingReads: number;
-  /** Sanitized renderer-side failure (IPC rejected), else null. */
   error: string | null;
-  /** Adopt `catalog` unless it is older than the mirror (generation, then fetchedAt). */
+  savedRouteSettings: number;
+  routeSettingsSaved: () => void;
   applyCatalog: (catalog: CodexSpeedCatalog) => void;
-  /**
-   * Ask main for the catalog; never rejects. Concurrent normal reads share one
-   * request, and an in-flight forced read (explicit refresh) answers them too.
-   * Once a surface asks for a route's own list, every later read includes it.
-   */
   read: (options?: {
     force?: boolean;
     route?: CodexSpeedCatalogRoute;
   }) => Promise<void>;
-  /** Tell main whether one mounted, visible surface is active; never rejects. */
   setConsumerActive: (consumerId: string, active: boolean) => Promise<void>;
 }
 
@@ -49,15 +31,10 @@ function getCodexSpeedApi(): CodexSpeedApi | undefined {
   return typeof window !== 'undefined' ? window.api?.codexSpeed : undefined;
 }
 
-/** Bumped by the test reset so late answers from earlier work stay inert. */
 let epoch = 0;
-/** The in-flight normal read, which every concurrent normal read shares. */
 let normalRead: Promise<void> | null = null;
-/** The in-flight forced read, which concurrent refreshes share. */
 let forcedRead: Promise<void> | null = null;
-/** Whether reads include the account proxy route's own list. */
 let accountProxyRouteRequested = false;
-/** Whether each in-flight read was started with the route list. */
 let normalReadHasRoute = false;
 let forcedReadHasRoute = false;
 let subscriptionHolders = 0;
@@ -99,8 +76,6 @@ export const useCodexSpeedStore: UseBoundStore<StoreApi<CodexSpeedStoreState>> =
           return;
         }
         applyCatalog(catalog);
-        // applyCatalog adopted this answer or kept a newer catalog, so the
-        // mirror is current and an earlier read failure no longer applies.
         if (get().error !== null) set({ error: null });
       } catch (error) {
         if (startedEpoch !== epoch) return;
@@ -114,8 +89,6 @@ export const useCodexSpeedStore: UseBoundStore<StoreApi<CodexSpeedStoreState>> =
     const startRead = (api: CodexSpeedApi, force: boolean): Promise<void> => {
       const startedEpoch = epoch;
       set((state) => ({ pendingReads: state.pendingReads + 1 }));
-      // `finally` callbacks always run asynchronously, so `flight` is assigned
-      // before its slot is cleared, even when the bridge throws synchronously.
       const flight: Promise<void> = performRead(
         api,
         force,
@@ -140,15 +113,15 @@ export const useCodexSpeedStore: UseBoundStore<StoreApi<CodexSpeedStoreState>> =
       catalog: null,
       pendingReads: 0,
       error: null,
+      savedRouteSettings: 0,
+      routeSettingsSaved: (): void =>
+        set((state) => ({ savedRouteSettings: state.savedRouteSettings + 1 })),
       applyCatalog,
       read: (options): Promise<void> => {
         const force = options?.force === true;
         if (options?.route === 'account-proxy') {
           accountProxyRouteRequested = true;
         }
-        // A forced read bypasses main's fresh cache, so it also answers a
-        // normal read; a normal read can never stand in for a forced one.
-        // A read started without the route list cannot answer one that needs it.
         const usable = (
           flight: Promise<void> | null,
           hasRoute: boolean,
@@ -181,7 +154,6 @@ export const useCodexSpeedStore: UseBoundStore<StoreApi<CodexSpeedStoreState>> =
     };
   });
 
-/** Refcounted single window.api.codexSpeed.onChanged subscription; returns a release fn. */
 export function retainCodexSpeedSubscription(): () => void {
   const retainedEpoch = epoch;
   subscriptionHolders += 1;
@@ -206,10 +178,6 @@ export function retainCodexSpeedSubscription(): () => void {
   };
 }
 
-/**
- * True when catalog is null, has expiresAt null, or expiresAt <= now; with a
- * route, also when that route's own list is missing or expired.
- */
 export function isCodexSpeedCatalogStale(
   catalog: CodexSpeedCatalog | null,
   now: number,
@@ -231,10 +199,6 @@ export function isCodexSpeedCatalogStale(
   );
 }
 
-/**
- * Test-only: clear the mirror, in-flight reads, and the subscription. Reads and
- * releases started before the reset become inert.
- */
 export function resetCodexSpeedStoreForTests(): void {
   epoch += 1;
   const dispose = disposeSubscription;

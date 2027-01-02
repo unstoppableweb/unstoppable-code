@@ -9,10 +9,6 @@ import { DialogModal } from '../shared';
 import { parseGitHubRepo } from '@/lib/format';
 import { POSTHOG_REPLAY_MASK_CLASS } from '@canopy/desktop-instrumentation/posthog-replay-privacy';
 
-/**
- * Per-item install progress surfaced inside the dialog. Items are keyed by
- * `HookChatPluginDependencyItem.key` (the canonical shareable ref key).
- */
 type InstallStatus =
   | { state: 'idle' }
   | { state: 'in-progress' }
@@ -52,12 +48,6 @@ function describeUsage(item: HookChatPluginDependencyItem): string {
   return `Used by ${triggers.join(', ')}${repoSuffix}`;
 }
 
-/**
- * Look up a marketplace ID in the plugins cache by matching the
- * `installSpec.repo` (an `owner/repo` shorthand) against
- * `MarketplaceInfo.sourceUrl` (a normalized GitHub URL). Returns null when
- * the marketplace has not been registered yet.
- */
 function findMarketplaceIdByRepo(
   cache: Awaited<ReturnType<typeof window.plugins.loadMarketplaces>>['data'],
   repo: string,
@@ -87,11 +77,6 @@ function findMarketplaceIdByRepo(
   return null;
 }
 
-/**
- * Find how a plugin should be made available. Marketplace-local plugins are
- * available as soon as their marketplace is registered; external plugins need
- * a clone through `installPlugin`.
- */
 function findPluginInstallLookup(
   cache: Awaited<ReturnType<typeof window.plugins.loadMarketplaces>>['data'],
   marketplaceId: string,
@@ -132,7 +117,6 @@ async function installSkillItem(
       item.installSpec.skillName,
     ]);
     if (!result.success) {
-      // The failure shows as plain text here; link main's record to this session.
       linkRecordedAppError(result.appError, 'hook-chat-plugin-install');
       return { ok: false, error: result.error || 'Failed to install skill.' };
     }
@@ -154,7 +138,6 @@ async function installPluginItem(
   const { repo, pluginName } = item.installSpec;
 
   try {
-    // Step 1: load existing marketplaces.
     const initial = await window.plugins.loadMarketplaces();
     if (!initial.success) {
       return {
@@ -164,9 +147,6 @@ async function installPluginItem(
     }
     let marketplaceId = findMarketplaceIdByRepo(initial.data, repo);
 
-    // Step 2: register the marketplace if it's not already known. After
-    // adding we refresh once to populate the cache with the new marketplace
-    // entry (including the plugin manifest we need for the source URL).
     if (!marketplaceId) {
       const added = await window.plugins.addMarketplace(repo);
       if (!added.success) {
@@ -192,21 +172,12 @@ async function installPluginItem(
       }
     }
 
-    // Step 3: locate the external sourceUrl for the plugin within the
-    // marketplace manifest. Fall back to a refresh if the entry is missing
-    // (the plugin manifest may have been updated upstream after the cache
-    // was built).
     let lookup = findPluginInstallLookup(
       initial.data,
       marketplaceId,
       pluginName,
     );
     if (lookup.state === 'missing') {
-      // Recovery refresh: force the provider update past the 24h TTL, since
-      // the whole point of this fallback is to pick up a manifest that changed
-      // upstream after the cache was built. The refresh above (right after
-      // `addMarketplace`) keeps the TTL-respecting default - discovery alone
-      // populates a freshly added marketplace.
       const refreshed = await window.plugins.refreshMarketplaces('always');
       if (!refreshed.success) {
         return {
@@ -230,7 +201,6 @@ async function installPluginItem(
       return { ok: true };
     }
 
-    // Step 4: install the plugin into the local cache.
     const installed = await window.plugins.installPlugin(
       marketplaceId,
       lookup.pluginName,
@@ -263,9 +233,6 @@ export function HookChatPluginInstallDialog({
     [items],
   );
 
-  // Selection is keyed by the canonical shareable ref key. Default to all
-  // installable items selected — most users want to opt-in to everything the
-  // hook authors declared.
   const [selected, setSelected] = useState<Set<string>>(() => {
     const next = new Set<string>();
     for (const item of installable) {
@@ -307,8 +274,6 @@ export function HookChatPluginInstallDialog({
     setInstalling(true);
     setCompleted(false);
 
-    // Mark every target as in-progress up front so the dialog gives immediate
-    // feedback even for the items still queued behind earlier installs.
     setStatuses((current) => {
       const next: Record<string, InstallStatus> = { ...current };
       for (const item of targets) {

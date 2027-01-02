@@ -1,14 +1,3 @@
-/**
- * Single-writer daemon outbox for turn ratings that could not reach Canopy
- * Cloud (`turn_feedback_outbox`, CAN-1521 / CAN-4171 / CAN-9905).
- *
- * File: `<dataRoot>/turn-feedback-outbox.json`, format `{ version: 1, entries }`,
- * identical to Electron main's legacy file so ratings queued before cutover
- * flush seamlessly. Writes are gated by `assertStorageWriteAllowed`, staged
- * with owner-only permissions (`0600`) and replaced atomically via
- * `renameReplacing`.
- */
-
 import { randomUUID } from 'node:crypto';
 import { lstat, mkdir, readFile, unlink, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
@@ -30,10 +19,8 @@ import { isErrnoException } from '../type-guards';
 
 export const TURN_FEEDBACK_OUTBOX_FILE_NAME = 'turn-feedback-outbox.json';
 
-/** Hard cap on queued entries. Oldest are dropped first. */
 export const MAX_TURN_FEEDBACK_OUTBOX_ENTRIES = 200;
 
-/** Queued ratings older than this are dropped unsent. */
 export const MAX_TURN_FEEDBACK_OUTBOX_AGE_MS = 30 * 24 * 60 * 60 * 1000;
 
 interface TurnFeedbackOutboxFile {
@@ -43,9 +30,7 @@ interface TurnFeedbackOutboxFile {
 
 export interface DaemonTurnFeedbackOutboxOptions {
   readonly dataRoot: string;
-  /** Host operating system for Windows rename retries (`PlatformServices.os`). */
   readonly platform: string | null;
-  /** Compiled storage ownership rows by default; writes refuse unless daemon owns the row. */
   readonly ownership?: readonly StorageOwnershipRow[];
   readonly now?: () => number;
   readonly onWriteError?: (error: unknown) => void;
@@ -65,7 +50,6 @@ export interface DaemonTurnFeedbackOutbox {
     accountId: string | undefined,
   ): Promise<void>;
   removeBatch(clientUserMessageIds: readonly string[]): Promise<void>;
-  /** Waits for any in-flight write to settle before daemon shutdown. */
   drain(): Promise<void>;
 }
 
@@ -136,7 +120,6 @@ function sameTurn(
   return a.clientUserMessageId === b.clientUserMessageId;
 }
 
-/** An unbound entry or the caller's own: another account's rating waits for it. */
 function callerOwns(
   entry: CoreFeedbackQueuedRating,
   accountId: string | undefined,
@@ -215,8 +198,6 @@ export function createDaemonTurnFeedbackOutbox(
         dir,
         `.${TURN_FEEDBACK_OUTBOX_FILE_NAME}.${randomUUID()}.tmp`,
       );
-      // Owner-only (0600): a queued entry holds the user's free-text comment in
-      // plaintext until it flushes. Atomic rename ensures readers never see torn JSON.
       await writeFile(staged, JSON.stringify(next, null, 2), {
         encoding: 'utf8',
         mode: 0o600,

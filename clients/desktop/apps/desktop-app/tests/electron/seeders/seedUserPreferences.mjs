@@ -3,7 +3,6 @@ import os from 'node:os';
 import path from 'node:path';
 import { writeJson } from './fsHelpers.mjs';
 
-/** Normal user setup; legacy checklist fixtures are isolated in seedWelcomeChecklist. */
 export function seedUserPreferences({
   roles = ['software-engineer'],
   enabledPlugins = [],

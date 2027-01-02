@@ -30,11 +30,6 @@ export interface RelayDefinitions {
   readonly streams: CanopyStreamDefinitionMap;
 }
 
-/**
- * Everything the renderer relay can reach: the desktop dispatcher's
- * registries, runtime health/events, and capability registration. The
- * handshake is not listed; the client runs it before any of these.
- */
 export const RELAY_DEFINITIONS: RelayDefinitions = {
   queries: composeCanopyQueryRegistries(
     DESKTOP_QUERY_DEFINITIONS,
@@ -54,20 +49,12 @@ export const RELAY_DEFINITIONS: RelayDefinitions = {
   ),
 };
 
-/**
- * A bound connection plus a host-local stream release. The relay calls
- * `releaseStream` with the open result's `subscriptionId` when the renderer
- * closes a stream, including one whose open settled after the renderer gave
- * up. Unknown or ended ids no-op.
- */
 export interface RelayBindingConnection extends CanopyFramedConnection {
   releaseStream?(subscriptionId: string): void;
 }
 
-/** Opens one authenticated framed connection bound to `caller`. */
 export type RelayBindingProvider = (input: {
   caller: CanopyCallerDescriptor;
-  /** The WebContents this connection serves; set by the relay host, never by the renderer. */
   webContentsId: number;
   signal: AbortSignal;
 }) => Promise<RelayBindingConnection>;

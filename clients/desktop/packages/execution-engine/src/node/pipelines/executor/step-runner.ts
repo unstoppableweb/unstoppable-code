@@ -1,4 +1,11 @@
+import {
+  addAgentEnvironmentSecrets,
+  readLaunchSecretValues,
+  secretRedactionValues,
+  type PipelineLaunchSecrets,
+} from './launch-secrets';
 import type { WorkerPipelineBotModeStep } from '@canopy/protocol/canopy-core';
+import { PipelineCreditsRefusalError } from '@canopy/execution-engine/pipelines/credits-refusal';
 import { executionBotModeBlock } from '../../../pipelines/bot-mode-block';
 import { botModeStepOfAction, effectiveRunsUsing } from './bot-mode-step-kinds';
 import {
@@ -38,6 +45,7 @@ import {
 import * as fs from 'node:fs';
 import * as fsp from 'node:fs/promises';
 import * as path from 'node:path';
+import { getStepLogFilePath, sanitizePathSegment } from './step-log-path';
 import { randomUUID } from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { finished } from 'node:stream/promises';
@@ -49,19 +57,13 @@ import {
   redactSerializedJsonLine,
 } from '@canopy/execution-engine/lib/redaction';
 import {
-  // Whitespace-insensitive matching that preserves every unmatched byte. The
-  // verbatim helpers these replaced gave durable copies strictly weaker
-  // protection than the inline field they mirror.
   redactNormalizedPreservingFormat as redactWorkerSecretValues,
   redactNormalizedStructuredValue as redactWorkerStructuredValue,
 } from '../../../builtin-actions/agent-prompt/logic';
-import {
-  appendUserOverallPreferencesBlock,
-  buildPipelineGlobalInstructionsBlock,
-} from '@canopy/execution-engine/lib/global-instructions';
 import { killChildProcessGroup } from '@canopy/execution-engine/node/lib/process-kill';
 import { getPipelineExecutionPluginRuntimeDir } from '@canopy/execution-engine/node/lib/paths';
 import { resolvePlugins } from '../../plugins/plugin-resolver';
+import { fillStandaloneMcpValues } from '../../plugins/standalone-mcp-values';
 import {
   DisplacedClaudeLaunchRefusedError,
   type DisplacedClaudeAgentActionRoute,
@@ -76,6 +78,18 @@ import {
   getBrandEnv,
   setBrandEnv,
 } from '@canopy/execution-engine/brand/env';
+import {
+  agentStepVariableRefusal,
+  findVariableThatSteersClaude,
+} from '../agent-step-variables';
+import { AGENT_SETTINGS_RULES_MAX } from '@canopy/protocol/claude-mods';
+import {
+  STEP_AGENT_SETTINGS_ENV,
+  STEP_AGENT_SETTINGS_MAX_BYTES,
+  stepAgentSettingsText,
+  stepAgentSettingsValue,
+} from '@canopy/execution-engine/builtin-actions/agent-prompt/step-agent-settings';
+import { TOOL_APPROVALS_ENV } from '@canopy/execution-engine/builtin-actions/agent-prompt/tool-approvals';
 import { BRAND } from '@canopy/brand/current';
 import {
   getBundledBinDir,
@@ -87,6 +101,7 @@ import {
   getLoginShellPath,
   getRtkManagedEnv,
 } from '@canopy/execution-engine/node/pipelines/config-paths';
+import { resolveChildCwd, resolveStepCwd } from './child-folder';
 import { resolveChildPipeline } from './child-pipeline-resolver';
 import { hostArtifactsDir, runHostAction } from './host-action-runner';
 import { buildPipelineHostIdempotencyKey } from '@canopy/execution-engine/pipelines/host-actions';
@@ -107,18 +122,22 @@ import {
 import type {
   Pipeline,
   PipelineExecutionScope,
+  PipelineLaunchPlace,
   PipelineModelAlias,
   PipelineModelAliasDefaults,
   PipelineModelAliasPreference,
   PipelineTriggerType,
   PipelineStatusReason,
   PipelinePauseResponse,
+  ActionStepProgress,
   AgentRecoveryCheckpoint,
   ResolvedPipelineExecutionTarget,
   PipelinePackageCapabilityOverlay,
 } from '@canopy/execution-engine/types/pipeline';
 import type { AgentActionFailureMetadata } from '@canopy/execution-engine/agent-failures';
 import { getTriggerTypes } from '@canopy/execution-engine/types/pipeline';
+import { untilCallAborted } from '@canopy/core-runtime/runtime/until-call-aborted';
+import { hasSensitiveEnvSuffix } from '@canopy/core-runtime/user-environment';
 import { BASE_BRANCH_MANAGED_ENV_KEYS } from '@canopy/execution-engine/pipelines/base-branch-env';
 import {
   buildExpressionAssets,
@@ -145,11 +164,13 @@ import {
   parseCondenseStrategy,
   parseRouterRoutes,
 } from '@canopy/execution-engine/builtin-actions/_lib/host-helper-model';
-import {
-  evaluateCondition,
-  interpolateExpression,
-} from './expression-evaluator';
+import { evaluateCondition } from './expression-evaluator';
 import { interpolateNormalizedStep } from './step-interpolation';
+import {
+  childStepInputReader,
+  type ChildTextReader,
+  interpolateKeptText,
+} from '../../../pipelines/inline-child-workflow';
 import { buildModelRegistrySnapshot } from '@canopy/execution-engine/node/pipelines/executor/model-registry-snapshot';
 import {
   normalizePipeline,
@@ -180,7 +201,7 @@ import type { ModelHarness } from '@canopy/execution-engine/types/model-harnesse
 import type { UsageInitiationSource } from '@canopy/execution-engine/types/observability';
 import { AGENT_MODEL_PREFIX } from '@canopy/execution-engine/types/agent-models';
 import type {
-  AgentPromptWorkerPermission,
+  ExecutionHandle,
   ClaudeModAdmissionContext,
   CodexPromptRunner,
   CodexPromptRunnerRequest,
@@ -197,6 +218,7 @@ import type {
   DelegatedChildPipelineRequest,
   PipelineHostActionResult,
   PipelineLedgerAttempt,
+  PipelineAgentStep,
   PipelineLedgerSubprocessTools,
   PipelineModelPolicyScope,
   PipelineStepNotification,
@@ -209,8 +231,8 @@ import type {
   StepOutputLogPosition,
   StepResult,
 } from './types';
+import { ExecutionRunChangedError } from './run-claim';
 import {
-  commitWholeStepLog,
   invalidateStepLogGeneration,
   openAppendingStepLogCursor,
   resetStepLogForPositionedWriter,
@@ -224,11 +246,9 @@ import {
   parseSettingSources,
   parseStructuredSchema,
   parseThinkingEffort,
-  READ_ONLY_TOOLS,
   redactNormalizedText,
   resolvePrompt,
   validateStructuredOutputInputs,
-  type PermissionPreset,
 } from '../../../builtin-actions/agent-prompt/logic';
 import type {
   LogFormatHint,
@@ -253,7 +273,6 @@ import {
 import { SurrogatePairGuard } from '@canopy/execution-engine/node/pipelines/executor/surrogate-safe-text';
 import { trackLateStorageCleanup } from '@canopy/execution-engine/node/pipelines/executor/record-store';
 import {
-  appendPipelineLedgerInstructions,
   openPipelineLedgerAttempt,
   pipelineLedgerAttemptIdentity,
   pipelineLedgerAttemptOutcome,
@@ -261,7 +280,24 @@ import {
   resolvePipelineLedgerTarget,
 } from './pipeline-ledger';
 import { hostOperatingSystem } from '@canopy/core-platform/host-platform';
+import { ACTION_CANNOT_CONTINUE, openActionProgress } from './action-progress';
+import { actionLogStepId, hostStepIdOf, type EarlierStep } from './action-use';
+import type { PipelineStepCapacitySlot } from './capacity-gate';
+import { childEnvironment, refuseChildOfSecretRun } from './child-environment';
+import {
+  CHILD_KEPT_CHANGING,
+  childPauseReasons,
+  decideSavedChild,
+  waitingStep,
+  type SavedChildDecision,
+  type SavedChildResume,
+  savedChildPlace,
+} from './child-resume';
 import { MAX_NESTED_STEP_DEPTH } from './nesting-limit';
+import {
+  pairedSessionRefusal,
+  resumesAgentSession,
+} from './paired-run-session';
 import {
   executionFailureCode,
   isExecutionFailureCode,
@@ -269,6 +305,8 @@ import {
   isRunStateSaveError,
   reportExecutionEngineError,
 } from './execution-failure';
+
+export { getStepLogFilePath };
 
 const FORCE_KILL_DELAY_MS = 5_000;
 const DEFAULT_AGENT_TERMINAL_RESULT_GRACE_MS = 30_000;
@@ -296,33 +334,17 @@ export const REPORT_OUTPUT_KEY =
   REPORT_OUTPUT_KEYS[0] ?? brandEnvName('OUTPUT_REPORT');
 export const REPORT_JSON_OUTPUT_KEY =
   REPORT_JSON_OUTPUT_KEYS[0] ?? brandEnvName('OUTPUT_REPORT_JSON');
-export const NOTIFICATION_OUTPUT_KEY =
-  NOTIFICATION_OUTPUT_KEYS[0] ?? brandEnvName('NOTIFICATION');
 
-const SENSITIVE_ENV_SUFFIXES = [
-  '_KEY',
-  '_TOKEN',
-  '_SECRET',
-  '_PASSWORD',
-  '_CREDENTIALS',
-];
 const EXECUTOR_MANAGED_ENV_KEYS = new Set<string>([
   ...BASE_BRANCH_MANAGED_ENV_KEYS,
   ...brandEnvCandidates('PIPELINE_AGENT_HARNESS'),
 ]);
 
-// The route keys live with the browser-safe billing-route reader (CAN-7256);
-// re-exported for existing importers such as desktop observability.
 export {
   ACCOUNT_PROXY_ROUTED_OUTPUT_KEY,
   AI_CREDITS_ROUTED_OUTPUT_KEY,
   MODEL_GATEWAY_ROUTED_OUTPUT_KEY,
 };
-/**
- * The broker route the step's agent used through the account proxy, so
- * desktop observability can record which accounts served it (CAN-4021). An
- * opaque route id; never an account name.
- */
 export const ACCOUNT_PROXY_SESSION_OUTPUT_KEY = 'canopy_account_proxy_session';
 
 function accountProxyRouteOutputs(
@@ -441,12 +463,6 @@ export function sanitizeReportOutputKeys(
   ]);
 }
 
-export function sanitizePauseOutputKeys(
-  outputs: Record<string, string>,
-): Record<string, string> {
-  return sanitizeOutputKeys(outputs, PAUSE_OUTPUT_KEYS);
-}
-
 export function sanitizeRestartOutputKeys(
   outputs: Record<string, string>,
 ): Record<string, string> {
@@ -535,11 +551,6 @@ function buildBrandManagedEnv(
   return env;
 }
 
-/**
- * Deletes every key a child process could read as one of `names`: any case
- * (Windows env names are case-insensitive) and a malformed key whose part
- * before `=` is the name (CAN-9909).
- */
 function deleteEnvNamesAnyCase(
   env: Record<string, string | undefined>,
   names: readonly string[],
@@ -550,10 +561,6 @@ function deleteEnvNamesAnyCase(
   }
 }
 
-/**
- * A host value a displaced Claude worker step's launch pins (CAN-9909), read
- * as a Windows child would: an exact key, else any case of it there.
- */
 function pinnedHostEnvValue(
   host: Readonly<Record<string, string | undefined>>,
   name: string,
@@ -565,10 +572,6 @@ function pinnedHostEnvValue(
   return key === undefined ? undefined : host[key];
 }
 
-// A displaced action starts with the gate's managed terminal, never the
-// workflow, secrets or process environment. Add only the action launcher's
-// own process settings and model registry here. The executor supplies the
-// action protocol, selected model route and redaction list below.
 function displacedActionEnv(
   launch: DisplacedClaudeLaunchEnv,
   host: Readonly<Record<string, string>>,
@@ -583,9 +586,6 @@ function displacedActionEnv(
   return { ...env, ...buildBrandManagedEnv(buildModelRegistrySnapshot()) };
 }
 
-// Only canonical action inputs may reach the displaced runner. In
-// particular, an alternate spelling must not replace the session, model,
-// settings or permissions after the host has checked them.
 function displacedAgentInputs(
   inputs: Readonly<Record<string, string>>,
 ): Record<string, string> {
@@ -609,12 +609,6 @@ function displacedAgentInputs(
   return result;
 }
 
-/**
- * Applies a displaced step's host-owned projection after its managed env:
- * Local Memory and the pipelines Global Instructions as the worker's host
- * read them, and the strict launch-time credentials (CAN-9909). Every
- * spelling of those names is removed first, so only the host's value runs.
- */
 function applyDisplacedStepHostEnv(
   env: Record<string, string>,
   launch: DisplacedClaudeStepLaunch,
@@ -640,7 +634,6 @@ function applyDisplacedStepHostEnv(
   Object.assign(env, extra.secretEnv);
 }
 
-/** A displaced Claude step the host's gate refused (CAN-9909). */
 export { DisplacedClaudeLaunchRefusedError };
 
 function buildStepManagedEnv(
@@ -670,16 +663,12 @@ function buildExecutionMetadataEnv(
   return buildBrandManagedEnv({
     EXECUTION_ID: options.executionId,
     PIPELINE_ID: options.pipelineId ?? '',
+    PROJECT_ID: options.canopy?.project_id || options.projectId || '',
     EVENT_NAME: options.canopy?.event_name ?? '',
     ...buildPipelineAssetEnvValues(options.pipelineAssets),
   });
 }
 
-/**
- * Brand env suffixes for the run's asset context: `ASSET_<ID>` per declared
- * asset, `ASSETS_DIR` and `PIPELINE_DATA_DIR`. A dir main did not resolve is
- * omitted rather than set empty.
- */
 export function buildPipelineAssetEnvValues(
   pipelineAssets: PipelineAssetExecutionContext | undefined,
 ): Record<string, string> {
@@ -697,35 +686,43 @@ export function buildPipelineAssetEnvValues(
   return values;
 }
 
-/** The secret values step output masks (CAN-5095: also a daemon run's Ledger masking). */
 export function getSecretValues(
   secretEnv: Record<string, string> | undefined,
 ): string[] {
-  return Object.values(secretEnv ?? {}).filter((value) => value.length >= 6);
+  return secretRedactionValues(Object.values(secretEnv ?? {}));
 }
 
-/** Env vars allowlisted into pipeline subprocesses for the Claude mock redirect. */
+function runSecretValues(
+  options: Pick<RunStepOptions, 'secretEnv' | 'launchSecrets'>,
+): string[] {
+  return [
+    ...getSecretValues(options.secretEnv),
+    ...options.launchSecrets.values,
+  ];
+}
+
+async function hostAgentSecretValues(
+  options: RunStepOptions,
+): Promise<string[]> {
+  await addAgentEnvironmentSecrets(
+    options.runtime,
+    options.launchSecrets,
+    options.projectId,
+    getSecretValues(options.secretEnv),
+  );
+  return runSecretValues(options);
+}
+
 const CLAUDE_MOCK_PASSTHROUGH_KEYS = [
   'ANTHROPIC_BASE_URL',
   'ANTHROPIC_AUTH_TOKEN',
   'ANTHROPIC_API_KEY',
 ] as const;
 
-/**
- * Force the Claude mock-redirect env vars into the safe pipeline-subprocess env,
- * overriding the sensitive-suffix filter (`ANTHROPIC_AUTH_TOKEN` ends in
- * `_TOKEN`). The Claude-backed builtin action subprocess otherwise takes no SDK
- * `env`, so without this passthrough it would hit the real Anthropic endpoint.
- *
- * Pure (no gate, reads only from the supplied `sourceEnv`) so it is
- * unit-testable directly. Only copies a key when present in `sourceEnv`;
- * mutates and returns `safe`.
- */
 export function applyClaudeMockPipelineEnv(
   safe: Record<string, string>,
   sourceEnv: Record<string, string | undefined>,
 ): Record<string, string> {
-  // Only redirect when a mock base url is actually configured for this run.
   if (!sourceEnv.ANTHROPIC_BASE_URL?.trim()) {
     return safe;
   }
@@ -738,21 +735,12 @@ export function applyClaudeMockPipelineEnv(
   return safe;
 }
 
-/**
- * Whether an inherited variable looks like a credential a step must not get
- * by inheritance: its value is the one `inherited` holds, under a sensitive
- * suffix. A value the user configured differently still passes.
- */
 export function isInheritedSensitiveEnv(
   key: string,
   value: string,
   inherited: Readonly<Record<string, string | undefined>> = process.env,
 ): boolean {
-  const upper = key.toUpperCase();
-  return (
-    inherited[key] === value &&
-    SENSITIVE_ENV_SUFFIXES.some((suffix) => upper.endsWith(suffix))
-  );
+  return inherited[key] === value && hasSensitiveEnvSuffix(key);
 }
 
 function buildSafeProcessEnv(
@@ -770,12 +758,9 @@ function buildSafeProcessEnv(
     if (isInheritedSensitiveEnv(key, value)) continue;
     safe[key] = value;
   }
-  // Propagate model IDs and aliases so action subprocesses can validate
-  // and resolve models without needing Electron's app.getAppPath().
   for (const [key, value] of Object.entries(buildModelRegistrySnapshot()))
     setBrandEnv(safe, key, value);
   if (source?.PATH !== undefined) {
-    // A supplied base environment brings the PATH its core resolved.
     safe.PATH = source.PATH;
   } else {
     const loginPath = getLoginShellPath();
@@ -785,10 +770,6 @@ function buildSafeProcessEnv(
       safe.PATH = loginPath ? `${binDir}${path.delimiter}${loginPath}` : binDir;
     }
   }
-  // UI-automation seam: translate the harness mock LLM base URL into the
-  // Anthropic SDK env vars consumed by Claude-backed builtin action
-  // subprocesses. The `__CANOPY_E2E__` gate and mock markers live inside the
-  // shared helper, which production bundles fold to `return undefined`.
   const mockEnvOverride = resolveAnthropicMockEnvOverride();
   if (mockEnvOverride) {
     applyClaudeMockPipelineEnv(safe, mockEnvOverride);
@@ -796,12 +777,6 @@ function buildSafeProcessEnv(
   return safe;
 }
 
-/**
- * Build the process spec used for Node-based steps and actions.
- *
- * Desktop supplies its private interpreter explicitly. SEA builds have no
- * general-purpose embedded interpreter and retain their PATH Node behavior.
- */
 function getNodeProcessSpec(
   args: string[],
   override?: ExecutionRuntime['nodeProcess'],
@@ -827,9 +802,7 @@ function getNodeProcessSpec(
         args,
       };
     }
-  } catch {
-    // node:sea module not available — not a SEA build.
-  }
+  } catch {}
 
   return {
     command: process.execPath,
@@ -842,15 +815,14 @@ export interface RunStepOptions {
   jobId: string;
   jobName?: string;
   step: NormalizedStep;
+  readChildInput: ChildTextReader;
   cwd: string;
   env: Record<string, string>;
   pipelineFileDir?: string;
-  /** In-memory file source locator, independent of the execution target. */
   pipelineSource?: { cwd: string; filePath: string };
-  /** In-memory inherited provenance for inline children; never sourced from YAML. */
   inlinePipelineResource?: ResourceContextInput['resource'];
-  /** Sensitive env vars merged at spawn time only — never persisted. */
   secretEnv?: Record<string, string>;
+  launchSecrets: PipelineLaunchSecrets;
   runtime: ExecutionRuntime;
   repoPath?: string;
   executionCheckoutRoot?: string | null;
@@ -859,6 +831,8 @@ export interface RunStepOptions {
   modelConfig?: AgentModelConfig;
   signal: AbortSignal;
   parentStepId?: string;
+  actionPath?: string;
+  earlierSteps?: readonly EarlierStep[];
   depth?: number;
   attempt?: number;
   iteration?: number;
@@ -867,11 +841,11 @@ export interface RunStepOptions {
   childId?: string;
   resumeChildExecutionId?: string;
   resumeChildReasonIds?: string[];
-  /** Answers to the child's own pause, given on its parent (CAN-6868). */
   resumeChildPauseResponses?: PipelinePauseResponse[];
+  actionProgress?: ActionStepProgress;
+  keepEarlierSteps?: () => Promise<void>;
   jobContext?: ExpressionJobState;
   canopy?: ExpressionCanopyContext;
-  /** Resolved asset paths and data dirs; inherited by child runs. */
   pipelineAssets?: PipelineAssetExecutionContext;
   onStepOutput?: (event: StepOutputEvent) => void;
   onEvent?: (event: ExecutionEvent) => void;
@@ -885,11 +859,6 @@ export interface RunStepOptions {
   childPipelineAuthorizations?: readonly ChildPipelineAuthorization[];
   allowUnverifiedForegroundChildren?: boolean;
   agentTerminalMode?: boolean;
-  /**
-   * Host-only; see ExecutionOptions.claudeWorkerStrictMcp (CAN-9909). Nested
-   * composite steps inherit it; child pipelines do not, as they never ran in
-   * the terminal worker.
-   */
   claudeWorkerStrictMcp?: boolean;
   pipelineId?: string;
   pipelineName?: string;
@@ -902,21 +871,15 @@ export interface RunStepOptions {
   modelAliasPreferences?: Record<string, PipelineModelAliasPreference>;
   onStepPostProcess?: (ctx: StepPostProcessContext) => void | Promise<void>;
   onLogMetadataResolved?: (metadata: StepLogMetadata) => Promise<void>;
-  /**
-   * Called just before the step spawns each process, so the memory admission
-   * gate times its settle window from the process start (CAN-6325).
-   */
   onProcessStart?: () => void;
+  capacitySlot?: PipelineStepCapacitySlot;
   onRunningStepPatch?: (
     stepId: string,
     patch: Partial<StepResult>,
   ) => Promise<void>;
   pipelinePackageOverlay?: PipelinePackageCapabilityOverlay;
-  /** The job as the pipeline declares it; defaults to `jobId`. */
   logicalJobId?: string;
-  /** The Ledger agent session the step's recovery checkpoint resumes. */
   ledgerAgentSessionId?: string;
-  /** The Ledger agent session of the attempt a job retry replaces. */
   ledgerPredecessorAgentSessionId?: string;
 }
 
@@ -951,7 +914,6 @@ const CLAUDE_ONLY_AGENT_ACTIONS = new Set([
   'builtin/router',
 ]);
 
-/** Codex cannot disable native tools, so an authored `none` is refused. */
 const CODEX_NONE_PRESET_REFUSAL =
   'permission_preset "none" is not supported on the Codex harness because that runtime cannot disable native tools. Assign the model to the Claude harness or choose a different permission preset.';
 
@@ -960,7 +922,6 @@ const MODEL_AWARE_AGENT_ACTIONS = new Set([
   'builtin/agent-resume',
 ]);
 
-/** Bundled node actions that invoke the Claude SDK directly. */
 const DIRECT_CLAUDE_PROVIDER_ACTIONS = new Set([
   'builtin/agent-loop',
   'builtin/plan-with-review',
@@ -972,19 +933,34 @@ const DIRECT_CLAUDE_PROVIDER_ACTIONS = new Set([
   'builtin/github-create-pr',
 ]);
 
-/**
- * Actions whose manifest carries `log_format_hint: agent` so that agent-step
- * *counting* recognizes them, but which fan work out to child agents instead of
- * producing their own agent transcript. Their stdout is an aggregate JSON
- * report, not provider stream-JSON.
- *
- * The hint is therefore deliberately not propagated onto the step *result*:
- * doing so would make the observability service open a `pipeline_agent_turn`
- * audit entry that can never be filled (0 messages, 0 tokens, $0 — which then
- * scores as a real agent turn), and would make the renderer try to parse the
- * aggregate log as an agent transcript. Counting is unaffected because it
- * matches on the action ref (`BUNDLED_AGENT_ACTION_REFS`), not on this field.
- */
+const ACTIONS_WITH_OWN_OUTPUT_SCHEMA = new Set([
+  'builtin/condenser',
+  'builtin/plan-with-review',
+  'builtin/quality-gate',
+  'builtin/router',
+]);
+
+const AGENT_STEP_WITHOUT_APPROVALS =
+  "Nothing can check this step's tool calls while the desktop app is closed, so the step didn't start. Open the desktop app, then run the workflow again.";
+
+const answersInSchema = (
+  uses: string | undefined,
+  inputs: Readonly<Record<string, string>>,
+): boolean =>
+  ACTIONS_WITH_OWN_OUTPUT_SCHEMA.has(uses ?? '') ||
+  Boolean(inputs.structured_output_schema?.trim());
+
+const REVIEW_POSTING_ACTIONS = new Set([
+  'builtin/github-publish-review',
+  'builtin/github-post-review-comment',
+]);
+
+const GITHUB_TEXT_ACTIONS = new Set([
+  'builtin/github-post-review-comment',
+  'builtin/github-create-pr',
+  'builtin/git-commit-push',
+]);
+
 const FANOUT_AGENT_ACTIONS = new Set(['builtin/parallel-agents']);
 
 const AGENT_MODEL_SYNTHETIC_PLUGIN_COLLECTION_PREFIX =
@@ -998,7 +974,6 @@ async function getTsxCommand(
 ): Promise<ProcessSpec> {
   const { nodeProcess, tsxCli } =
     (await runtime.resolveNodeRuntime?.()) ?? runtime;
-  // A runtime that stages its own tsx runs it on its own Node (CAN-6316 G1).
   if (tsxCli) return getNodeProcessSpec([tsxCli], nodeProcess);
   const localCli = findLocalNodeModuleFile(
     ['tsx', 'dist', 'cli.mjs'],
@@ -1093,32 +1068,6 @@ function findLocalNodeModuleFile(
   return undefined;
 }
 
-function sanitizePathSegment(value: string): string {
-  return value.replace(/[^A-Za-z0-9._-]+/g, '_');
-}
-
-export function getStepLogFilePath(
-  runtime: ExecutionRuntime,
-  executionId: string,
-  jobId: string,
-  stepId: string,
-  attempt = 0,
-  iteration = 1,
-  recovery = 0,
-  childId?: string,
-): string {
-  const attemptSuffix = attempt > 0 ? `--attempt${attempt}` : '';
-  const iterationSuffix = iteration > 1 ? `--iter${iteration}` : '';
-  const recoverySuffix = recovery > 0 ? `--recovery${recovery}` : '';
-  const childSegment = childId ? `--${sanitizePathSegment(childId)}` : '';
-  return path.join(
-    runtime.executionsDir,
-    executionId,
-    'logs',
-    `${sanitizePathSegment(jobId)}${childSegment}--${sanitizePathSegment(stepId)}${attemptSuffix}${iterationSuffix}${recoverySuffix}.log`,
-  );
-}
-
 async function ensureLogFile(
   runtime: ExecutionRuntime,
   executionId: string,
@@ -1141,8 +1090,6 @@ async function ensureLogFile(
     recovery,
     childId,
   );
-  // A rerun of the same identity truncates the previous content, so readers
-  // must stop joining events against the previous generation first.
   invalidateStepLogGeneration(logFile);
   await fsp.writeFile(logFile, '', 'utf8');
   return logFile;
@@ -1315,9 +1262,9 @@ async function buildRunProcessSpec(
   }
 }
 
-function resolveActionInputs(
+export function resolveActionInputs(
   action: ResolvedActionRuntime,
-  step: NormalizedStep,
+  step: Pick<NormalizedStep, 'uses' | 'with'>,
 ): Record<string, string> {
   const result: Record<string, string> = {};
   const definitions = action.definition.inputs ?? {};
@@ -1390,21 +1337,6 @@ function buildNestedStepId(
   return `${parentStepId}/${childJobId}/${childStepId}`;
 }
 
-function resolveChildCwd(
-  parentCwd: string,
-  rawChildCwd: string | undefined,
-): string {
-  if (!rawChildCwd?.trim()) {
-    return parentCwd;
-  }
-
-  const resolvedCwd = path.resolve(parentCwd, rawChildCwd);
-  if (path.isAbsolute(rawChildCwd) || !isPathInside(parentCwd, resolvedCwd)) {
-    throw new Error(`Invalid child cwd "${rawChildCwd}"`);
-  }
-  return resolvedCwd;
-}
-
 export function buildNestedPipelineOutputs(
   state: ExecutionState,
 ): Record<string, string> {
@@ -1450,7 +1382,7 @@ function isPipelineTriggerType(value: string): value is PipelineTriggerType {
 }
 
 function extractTriggerType(
-  canopy: ExpressionCanopyContext | undefined,
+  canopy: Pick<ExpressionCanopyContext, 'event_name'> | undefined,
 ): PipelineTriggerType | undefined {
   if (!canopy) {
     return undefined;
@@ -1461,17 +1393,15 @@ function extractTriggerType(
   return undefined;
 }
 
-function resolveChildEventName(
+export function resolveChildEventName(
   pipeline: Pipeline,
-  canopy: ExpressionCanopyContext | undefined,
+  canopy: Pick<ExpressionCanopyContext, 'event_name'> | undefined,
 ): PipelineTriggerType | undefined {
   const inheritedTrigger = extractTriggerType(canopy);
   const childTriggers = getTriggerTypes(pipeline.on);
   if (inheritedTrigger && childTriggers.includes(inheritedTrigger)) {
     return inheritedTrigger;
   }
-  // A child that declares only `workflow` runs as `workflow`, so its inputs
-  // resolve from `on.workflow.inputs` rather than an undeclared `dispatch`.
   if (
     !childTriggers.includes('dispatch') &&
     childTriggers.includes('workflow')
@@ -1481,15 +1411,113 @@ function resolveChildEventName(
   return undefined;
 }
 
+const MAX_CHILD_RESUMES = 3;
+
+type NestedStepOptions = RunStepOptions & {
+  resolvedCwd: string;
+  logFile: string;
+  logMetadata: StepLogMetadata;
+};
+
+function childStepResult(
+  childState: ExecutionState,
+  options: NestedStepOptions,
+  startedAt: string,
+): StepResult {
+  return createStepResult({
+    ...options.logMetadata,
+    status:
+      childState.status === 'paused'
+        ? 'paused'
+        : childState.status === 'failure'
+          ? 'failure'
+          : childState.status === 'cancelled'
+            ? 'cancelled'
+            : 'success',
+    conclusion:
+      childState.status === 'paused'
+        ? undefined
+        : childState.status === 'failure'
+          ? 'failure'
+          : childState.status === 'cancelled'
+            ? 'cancelled'
+            : 'success',
+    outcome:
+      childState.status === 'paused'
+        ? undefined
+        : childState.status === 'failure'
+          ? 'failure'
+          : childState.status === 'cancelled'
+            ? 'cancelled'
+            : 'success',
+    started_at: startedAt,
+    completed_at: new Date().toISOString(),
+    outputs: buildNestedPipelineOutputs(childState),
+    dynamic_env: {},
+    log_file: options.logFile,
+    child_execution_id: childState.id,
+    ...childInputPause(childState),
+    pause_reasons: childPauseReasons(childState, options),
+    error:
+      childState.status === 'failure'
+        ? 'Child workflow failed'
+        : childState.status === 'cancelled'
+          ? 'Child workflow cancelled'
+          : undefined,
+    bot_mode_block: executionBotModeBlock(childState),
+  });
+}
+
+async function savedChildResult(
+  decision: Exclude<SavedChildDecision, { kind: 'resume' }>,
+  options: NestedStepOptions,
+  startedAt: string,
+): Promise<StepResult> {
+  await fsp.appendFile(
+    options.logFile,
+    decision.kind === 'wait'
+      ? `[run-pipeline] ${decision.request.message}\n`
+      : `[run-pipeline] took over ${decision.child.id}, which is ${decision.child.status}\n`,
+    'utf8',
+  );
+  if (decision.kind === 'outcome')
+    return childStepResult(decision.child, options, startedAt);
+  return {
+    ...createStepResult({
+      ...options.logMetadata,
+      status: 'paused',
+      started_at: startedAt,
+      log_file: options.logFile,
+    }),
+    ...waitingStep(decision.request, options),
+  };
+}
+
+function stoppedBeforeChildResume(
+  options: NestedStepOptions,
+  startedAt: string,
+): StepResult {
+  return createStepResult({
+    ...options.logMetadata,
+    status: 'cancelled',
+    conclusion: 'cancelled',
+    outcome: 'cancelled',
+    started_at: startedAt,
+    completed_at: new Date().toISOString(),
+    log_file: options.logFile,
+    child_execution_id: options.resumeChildExecutionId,
+  });
+}
+
 async function runNestedPipelineAction(
   action: ResolvedActionRuntime,
-  options: RunStepOptions & {
-    resolvedCwd: string;
-    logFile: string;
-    logMetadata: StepLogMetadata;
-  },
+  options: NestedStepOptions,
 ): Promise<StepResult> {
   const startedAt = new Date().toISOString();
+  options.capacitySlot?.leave();
+  const saved = await decideSavedChild(options);
+  if (saved && saved.kind !== 'resume')
+    return savedChildResult(saved, options, startedAt);
   const inputValues = resolveActionInputs(action, options.step);
   if (
     inputValues.cwd?.trim() &&
@@ -1500,9 +1528,6 @@ async function runNestedPipelineAction(
       'run-pipeline cannot define both with.cwd and target.path; use target.path',
     );
   }
-  // A host that checks each child itself (a cloud runner's, CAN-6868)
-  // resolves children only from the run's checkout, its folder, the step's
-  // YAML and the bundled workflows: no person's store is read.
   if (
     options.executionContext !== undefined &&
     parseWorkspaceContext(options.executionContext)?.kind === 'organization' &&
@@ -1512,7 +1537,10 @@ async function runNestedPipelineAction(
   ) {
     throw new Error(backgroundExecutionDeniedMessage('unsupported-target'));
   }
-  const childInputs = parseChildPipelineInputs(inputValues.inputs);
+  refuseChildOfSecretRun(options);
+  const childInputs = parseChildPipelineInputs(
+    options.readChildInput('inputs') ?? inputValues.inputs,
+  );
   const getProjectPipelinesDirCandidates = (repoPath: string): string[] =>
     options.runtime.getProjectPipelinesDirCandidates?.(repoPath) ?? [
       options.runtime.getProjectPipelinesDir(repoPath),
@@ -1556,7 +1584,11 @@ async function runNestedPipelineAction(
         ? {}
         : { authorizations: options.childPipelineAuthorizations }),
       pipelineRef: inputValues.pipeline,
-      pipelineYaml: inputValues.pipeline_yaml,
+      pipelineYaml:
+        (inputValues.pipeline?.trim()
+          ? undefined
+          : options.readChildInput('pipeline_yaml')) ??
+        inputValues.pipeline_yaml,
       cwd: options.resolvedCwd,
       pipelineFileDir: options.pipelineFileDir,
       repoPath: options.pipelineSource?.cwd ?? options.repoPath,
@@ -1569,15 +1601,7 @@ async function runNestedPipelineAction(
       projectId: options.projectId,
       worktreeId: options.worktreeId,
     });
-  // An explicit worktree target is where expressions can name another owner's
-  // project; an inherited target is the parent run's own. It is checked by id
-  // before resolution, so a missing target fails exactly like another owner's
-  // and nothing of the other owner's is read. A legacy `with.cwd` path is not
-  // a workspace id and is not owner-checked here.
   const requestedTarget = options.step.target;
-  // A host that runs a child on another target as a run of its own (a
-  // cloud runner, CAN-6868 part 3) hands it to its owner, which checks the
-  // target as authorizeTarget does: nothing of the target is read here.
   const delegatedTarget: DelegatedChildPipelineRequest['target'] | null =
     requestedTarget?.scope === 'worktree'
       ? {
@@ -1595,14 +1619,10 @@ async function runNestedPipelineAction(
     delegatedTarget !== null &&
     options.runtime.delegateChildPipeline !== undefined
   ) {
-    // The owner runs the child at its target's root: a legacy `with.cwd`
-    // has nowhere to go, so it fails here rather than being dropped.
     if (inputValues.cwd?.trim() && delegatedTarget.scope !== 'directory')
       throw new Error(
         `Step "${options.step.id}" can't use with.cwd with a ${delegatedTarget.scope} target in a cloud run; the child runs at its target's root.`,
       );
-    // A folder target resolves against the step's working directory, as in
-    // process, and crosses relative to the run's checkout.
     const target =
       delegatedTarget.scope === 'directory'
         ? delegatedFolderTarget(options, delegatedTarget.path)
@@ -1619,6 +1639,7 @@ async function runNestedPipelineAction(
   if (requestedTarget?.scope === 'worktree') {
     await options.runtime.pipelineOwnership?.authorizeTarget({
       executionContext: options.executionContext,
+      initiator: options.initiator,
       target: {
         scope: 'worktree',
         workspace_id: requestedTarget.workspace_id,
@@ -1661,9 +1682,16 @@ async function runNestedPipelineAction(
           : legacyCwd,
     };
   }
-  // Recheck child ownership against the final target, including step overrides.
-  // Packaged children live in the package cache, not a project root; they are
-  // owned by the parent, so only the parent is rechecked against the target.
+  let resumesElsewhere = false;
+  if (saved && options.runtime.admitChildPipeline) {
+    const { place, elsewhere } = await savedChildPlace(
+      saved.state,
+      resolvedTarget,
+      options.runtime,
+    );
+    resolvedTarget = place;
+    resumesElsewhere = elsewhere;
+  }
   if (parentResource) {
     const childFile =
       preferenceLocator?.type === 'file' && !packaged
@@ -1714,7 +1742,6 @@ async function runNestedPipelineAction(
   const { executePipeline, resumePipeline } =
     await import('./pipeline-executor');
   const effectiveIteration = options.iteration ?? 1;
-  // Read only when the parent names no origin, as before CAN-10162.
   const childAuthor =
     options.agentOrigin === undefined &&
     preferenceLocator?.type === 'stored' &&
@@ -1727,8 +1754,7 @@ async function runNestedPipelineAction(
     pipelineId,
     scope: resolvedTarget.scope,
     target: resolvedTarget.target,
-    env: options.env,
-    secretEnv: options.secretEnv,
+    launchSecrets: options.launchSecrets,
     inputs: childInputs,
     ...(parentResource && !inputValues.pipeline?.trim()
       ? { inlinePipelineResource: parentResource }
@@ -1748,7 +1774,6 @@ async function runNestedPipelineAction(
     repoPath: resolvedTarget.repoPath,
     runtime: options.runtime,
     pipelinePackageOverlay: options.pipelinePackageOverlay,
-    // Children read the root run's assets and data dir (decision 11).
     ...(options.pipelineAssets
       ? {
           assetPaths: options.pipelineAssets.asset_paths,
@@ -1771,10 +1796,7 @@ async function runNestedPipelineAction(
     worktreeId: resolvedTarget.worktreeId,
     initiationSource: options.initiationSource,
     initiator: options.initiator,
-    // A parent's origin wins over the child's own author.
     agentOrigin: options.agentOrigin ?? childAuthor?.chat,
-    // A child keeps every Bot that started its parent; one whose origin is
-    // its own author also carries that author's (CAN-10162 R4).
     botModeOrigins: unionStoredBotModeOrigins(
       options.botModeOrigins,
       authorBotModeOrigins(childAuthor),
@@ -1791,12 +1813,11 @@ async function runNestedPipelineAction(
     planId: options.planId,
     pipelinePreferenceLocator: preferenceLocator,
     modelConfig: options.modelConfig,
+    agentTerminalMode: options.agentTerminalMode,
+    claudeWorkerStrictMcp: options.claudeWorkerStrictMcp,
     onEvent: options.onEvent,
     onStepOutput: options.onStepOutput
       ? (event: StepOutputEvent): void => {
-          // Built field by field so the child's `logPosition` is dropped: its
-          // offsets index the child execution's log, not any file this
-          // re-identified event names.
           const projectedEvent: StepOutputEvent = {
             executionId: options.executionId,
             jobId: options.jobId,
@@ -1817,34 +1838,21 @@ async function runNestedPipelineAction(
         }
       : undefined,
   };
-  const resumeChildExecutionId =
-    options.resumeChildReasonIds?.length ||
-    options.resumeChildPauseResponses?.length
-      ? options.resumeChildExecutionId
-      : undefined;
-  // A host that classified its launch without the child checks it here,
-  // before the step names it (CAN-6868): on a resume, the stored snapshot
-  // and inputs that run again, not the definition read now.
-  const childExecutionId = resumeChildExecutionId ?? randomUUID();
-  // A starting child runs the definition its check answers, when it answers
-  // one (the cloud models its run's person chose, CAN-7044).
-  let admittedPipeline = pipeline;
-  if (options.runtime.admitChildPipeline) {
+  const childExecutionId =
+    (saved && options.resumeChildExecutionId) ?? randomUUID();
+  let childEnv = childEnvironment(options);
+  const admitChild = async (stored?: ExecutionState): Promise<Pipeline> => {
+    if (!options.runtime.admitChildPipeline) return pipeline;
     const repoPath =
       resolvedTarget.repoPath === undefined
         ? {}
         : { repoPath: resolvedTarget.repoPath };
-    const stored = resumeChildExecutionId
-      ? await (
-          await import('./execution-state')
-        ).loadExecutionState(
-          resumeChildExecutionId,
-          options.runtime.executionsDir,
-        )
-      : null;
     const step = {
       childExecutionId,
       depth: childExecutionOptions.depth,
+      place: resolvedTarget,
+      ...(resumesElsewhere && { resumesElsewhere: true as const }),
+      ...(preferenceLocator && { preferenceLocator }),
       step: {
         executionId: options.executionId,
         jobId: options.jobId,
@@ -1863,6 +1871,9 @@ async function runNestedPipelineAction(
             pipeline: stored.pipeline_snapshot,
             inputs: stored.inputs,
             ...repoPath,
+            ...(options.pipelinePackageOverlay && {
+              packageOverlay: options.pipelinePackageOverlay,
+            }),
           }
         : {
             ...step,
@@ -1871,40 +1882,89 @@ async function runNestedPipelineAction(
             pipeline,
             inputs: childInputs,
             ...repoPath,
+            ...(options.pipelinePackageOverlay && {
+              packageOverlay: options.pipelinePackageOverlay,
+            }),
           },
     );
-    if (!stored && admission.pipeline !== undefined)
-      admittedPipeline = admission.pipeline;
-  }
+    childEnv = childEnvironment(options, admission.env);
+    return stored ? pipeline : (admission.pipeline ?? pipeline);
+  };
+  const assertChildStart = async (): Promise<void> => {
+    await options.runtime.assertChildPipelineStart?.(
+      pipelineId,
+      preferenceLocator,
+    );
+  };
+  const admittedPipeline = await admitChild(saved?.state);
   await options.onRunningStepPatch?.(parentStepId, {
     child_execution_id: childExecutionId,
+    child_start_pending: undefined,
   });
-  await options.runtime.assertChildPipelineStart?.(
-    pipelineId,
-    preferenceLocator,
-  );
-  // CAN-9910: checked again inside the executor, after the child's scope,
-  // sandbox and stored state are prepared, right before it commits.
+  try {
+    await assertChildStart();
+  } catch (error) {
+    if (!saved)
+      await options.onRunningStepPatch?.(parentStepId, {
+        child_execution_id: undefined,
+      });
+    throw error;
+  }
   const assertNow = options.runtime.assertChildPipelineStartNow;
   const admitStart = assertNow
     ? (): void => assertNow(pipelineId, preferenceLocator)
     : undefined;
-  const childHandle = resumeChildExecutionId
-    ? await resumePipeline(resumeChildExecutionId, {
-        ...childExecutionOptions,
-        ...(admitStart ? { admitStart } : {}),
-        ...(options.resumeChildReasonIds?.length
-          ? { statusReasonIds: options.resumeChildReasonIds }
-          : {}),
-        ...(options.resumeChildPauseResponses?.length
-          ? { pauseResponses: options.resumeChildPauseResponses }
-          : {}),
-      })
+  const resumeChild = async (
+    first: SavedChildResume,
+  ): Promise<ExecutionHandle | StepResult> => {
+    let decision = first;
+    for (let attempt = 1; ; attempt += 1) {
+      if (attempt > 1) {
+        try {
+          await admitChild(decision.state);
+          await assertChildStart();
+        } catch (error) {
+          if (!options.signal.aborted) throw error;
+        }
+        if (options.signal.aborted)
+          return stoppedBeforeChildResume(options, startedAt);
+      }
+      try {
+        return await resumePipeline(childExecutionId, {
+          ...childExecutionOptions,
+          ...childEnv,
+          claimRevision: decision.claim,
+          ...(admitStart ? { admitStart } : {}),
+          ...(decision.statusReasonIds.length
+            ? { statusReasonIds: decision.statusReasonIds }
+            : {}),
+          ...(decision.pauseResponses.length
+            ? { pauseResponses: decision.pauseResponses }
+            : {}),
+        });
+      } catch (error) {
+        const changed = await decideSavedChild(options);
+        if (changed && changed.kind !== 'resume')
+          return savedChildResult(changed, options, startedAt);
+        if (!changed || !(error instanceof ExecutionRunChangedError))
+          throw error;
+        if (options.signal.aborted)
+          return stoppedBeforeChildResume(options, startedAt);
+        if (attempt >= MAX_CHILD_RESUMES)
+          return savedChildResult(CHILD_KEPT_CHANGING, options, startedAt);
+        decision = changed;
+      }
+    }
+  };
+  const childHandle = saved
+    ? await resumeChild(saved)
     : await executePipeline(admittedPipeline, {
         ...childExecutionOptions,
+        ...childEnv,
         ...(admitStart ? { admitStart } : {}),
         executionId: childExecutionId,
       });
+  if ('outputs' in childHandle) return childHandle;
 
   const cancelChild = (): void => {
     void (isShutdownSignal(options.signal) && childHandle.pauseForShutdown
@@ -1916,81 +1976,18 @@ async function runNestedPipelineAction(
 
   try {
     const childState = await childHandle.waitForCompletion();
-    const outputs = buildNestedPipelineOutputs(childState);
     await fsp.appendFile(
       options.logFile,
       `[run-pipeline] completed ${pipelineId} with ${childState.status}\n`,
       'utf8',
     );
 
-    return createStepResult({
-      ...options.logMetadata,
-      status:
-        childState.status === 'paused'
-          ? 'paused'
-          : childState.status === 'failure'
-            ? 'failure'
-            : childState.status === 'cancelled'
-              ? 'cancelled'
-              : 'success',
-      conclusion:
-        childState.status === 'paused'
-          ? undefined
-          : childState.status === 'failure'
-            ? 'failure'
-            : childState.status === 'cancelled'
-              ? 'cancelled'
-              : 'success',
-      outcome:
-        childState.status === 'paused'
-          ? undefined
-          : childState.status === 'failure'
-            ? 'failure'
-            : childState.status === 'cancelled'
-              ? 'cancelled'
-              : 'success',
-      started_at: startedAt,
-      completed_at: new Date().toISOString(),
-      outputs,
-      dynamic_env: {},
-      log_file: options.logFile,
-      child_execution_id: childState.id,
-      // The child's first input, which its parent offers as this step's pause.
-      ...childInputPause(childState),
-      pause_reasons:
-        childState.status === 'paused'
-          ? childState.status_reasons.map((reason) => ({
-              ...reason,
-              id: randomUUID(),
-              source: {
-                job_id: options.jobId,
-                step_id: parentStepId,
-                attempt: options.attempt ?? 0,
-                iteration: effectiveIteration,
-                child_execution_id: childState.id,
-                child_reason_id: reason.id,
-              },
-            }))
-          : undefined,
-      error:
-        childState.status === 'failure'
-          ? 'Child workflow failed'
-          : childState.status === 'cancelled'
-            ? 'Child workflow cancelled'
-            : undefined,
-      // A child that failed only on a Bot's mode makes its parent's step so.
-      bot_mode_block: executionBotModeBlock(childState),
-    });
+    return childStepResult(childState, options, startedAt);
   } finally {
     options.signal.removeEventListener('abort', cancelChild);
   }
 }
 
-/**
- * A delegated child's folder target: the step's `target.path` resolved
- * against its working directory, as the in-process resolver does, and
- * named relative to the run's checkout. Throws for one outside it.
- */
 function delegatedFolderTarget(
   options: RunStepOptions & { resolvedCwd: string },
   folder: string,
@@ -2014,7 +2011,6 @@ function delegatedFolderTarget(
   };
 }
 
-/** A child on another target, run by the host's owner (CAN-6868 part 3). */
 async function runDelegatedChildPipeline(
   options: RunStepOptions & { logFile: string; logMetadata: StepLogMetadata },
   child: {
@@ -2029,7 +2025,6 @@ async function runDelegatedChildPipeline(
   const parentStepId = options.parentStepId ?? options.step.id;
   const attempt = options.attempt ?? 0;
   const iteration = options.iteration ?? 1;
-  // Kept across a resume, so the owner finds the same child run again.
   const childExecutionId = options.resumeChildExecutionId ?? randomUUID();
   await options.onRunningStepPatch?.(parentStepId, {
     child_execution_id: childExecutionId,
@@ -2037,7 +2032,7 @@ async function runDelegatedChildPipeline(
   const idempotencyKey = buildPipelineHostIdempotencyKey({
     executionId: options.executionId,
     jobId: options.jobId,
-    stepId: parentStepId,
+    stepId: options.actionPath ?? parentStepId,
     attempt,
     iteration,
   });
@@ -2054,8 +2049,6 @@ async function runDelegatedChildPipeline(
       document: JSON.stringify(child.pipeline),
       inputs: child.inputs,
       target: child.target,
-      // The run's owner and origin, as a host step's caller carries them:
-      // its owner checks the target against the run's owner.
       caller: {
         executionId: options.executionId,
         jobId: options.jobId,
@@ -2100,7 +2093,6 @@ async function runDelegatedChildPipeline(
       status: cancelled ? 'cancelled' : 'failure',
       conclusion: cancelled ? 'cancelled' : 'failure',
       outcome: cancelled ? 'cancelled' : 'failure',
-      // The host's delegation port threw, rather than answer (CAN-7118).
       ...(!cancelled && {
         failure_origin: 'host_port',
         failure_code: reportExecutionEngineError(
@@ -2143,17 +2135,8 @@ async function runDelegatedChildPipeline(
   });
 }
 
-/**
- * Seams on the INLINE host.
- *
- * The utility host has the same two; covering only that one and calling the
- * result "both hosts" is how this one went untested. Production leaves them
- * unset and gets the real threshold and `SpillingRecordStore`.
- */
 export interface InlineHostStorageSeams {
-  /** Retained-line size above which a record moves to private storage. */
   spillAfterChars?: number;
-  /** The store a record is assembled in, so failures can be injected. */
   createRecordStore?: RecordStoreFactory;
 }
 
@@ -2172,7 +2155,6 @@ async function runSpawnedProcess(
         conclusion: options.signal.aborted ? 'cancelled' : 'failure',
         outcome: options.signal.aborted ? 'cancelled' : 'failure',
         exit_code: options.signal.aborted ? undefined : 1,
-        // The process host threw, rather than run the step (CAN-7118).
         ...(!options.signal.aborted && {
           failure_origin: 'host_port',
           failure_code: reportExecutionEngineError(
@@ -2192,14 +2174,6 @@ async function runSpawnedProcess(
   return runSpawnedProcessInline(processSpec, options);
 }
 
-/**
- * The INLINE host: the implementation used when no spawned-process runner is
- * injected, which is the CLI's production path.
- *
- * Exported so it can be driven directly. It and the utility host are two
- * separate wirings of the same redactor, and covering one of them and calling
- * the result "both hosts" is how this one went untested.
- */
 export async function runSpawnedProcessInline(
   processSpec: ProcessSpec,
   options: SpawnedProcessRunOptions &
@@ -2233,35 +2207,7 @@ export async function runSpawnedProcessInline(
       options.createRecordStore,
     );
     let redactionFailure: Error | undefined;
-    /**
-     * Runs redaction so a failure becomes THIS step's failure rather than an
-     * uncaught error out of a `data` callback or the finalize flush. Output is
-     * never continued unmasked and the failure is never swallowed.
-     */
-    /**
-     * Pauses the child's streams while the log write queue is saturated and
-     * resumes on drain. Retention for a line being assembled is O(line); this
-     * keeps a fast producer from also growing the queued-write set on top of it,
-     * and keeps bulk writing off the event loop's critical path.
-     */
-    /**
-     * Independent pause reasons over one pair of pipes.
-     *
-     * The log sink draining must not resume a child another reason still needs
-     * held — the previous single-flag version let one drain callback override a
-     * different, still-saturated queue. A child resumes only when NO reason
-     * holds it.
-     */
     const pauseReasons = new Set<string>();
-    /**
-     * Set once the step is being STOPPED (cancelled or past its deadline).
-     *
-     * A paused pipe never reaches EOF, so the child's `close` never fires —
-     * and a pipe paused on a stalled `mkdtemp` stayed paused until the
-     * filesystem answered, holding a cancelled step open indefinitely. Once
-     * terminating, every hold is released and further holds are ignored: the
-     * only reader that matters now is the one draining the pipe to EOF.
-     */
     let terminating = false;
     const beginTermination = (): void => {
       terminating = true;
@@ -2282,41 +2228,15 @@ export async function runSpawnedProcessInline(
       child?.stdout?.resume();
       child?.stderr?.resume();
     };
-    /**
-     * Every output site goes through this.
-     *
-     * Each write is encoded to UTF-8 on its own, so a surrogate pair split
-     * across two writes reached the saved file as two replacement characters
-     * while concatenating the live fragments still looked perfect. Holding a
-     * trailing lone high surrogate back until the next write keeps both copies
-     * correct AND identical.
-     */
     const pairGuards: Record<'stdout' | 'stderr', SurrogatePairGuard> = {
       stdout: new SurrogatePairGuard(),
       stderr: new SurrogatePairGuard(),
     };
-    /**
-     * Set when the step settles. Storage work that outlives a cancelled or
-     * timed-out step is still owned and still cleaned up, but none of it may
-     * reach the output of a step whose caller has already been answered.
-     */
     let outputSealed = false;
-    /** Stored completions currently emitting, per stream. */
     const storedInFlight: Record<'stdout' | 'stderr', number> = {
       stdout: 0,
       stderr: 0,
     };
-    /**
-     * Streams whose output ends at a stored record because the step is being
-     * stopped while that record is still owned by storage.
-     *
-     * Stopping resumes the pipes so the child can reach EOF, and the redactor
-     * holds everything that arrives behind an unfinished stored record. That
-     * hold must not grow for as long as a slow replay or a child ignoring
-     * SIGTERM keeps it going, and the finalizer already ends such a stream at
-     * the record boundary. Deciding it here, once, keeps the two consistent:
-     * nothing after the record is published, however the timing falls.
-     */
     const endedAtRecord: Record<'stdout' | 'stderr', boolean> = {
       stdout: false,
       stderr: false,
@@ -2345,7 +2265,6 @@ export async function runSpawnedProcessInline(
       applyOutputBackpressure(logStream.write(safe));
       options.onOutput?.(stream, safe);
     };
-    /** Releases a genuinely unpaired trailing surrogate at the very end. */
     const flushPairGuards = (): void => {
       for (const stream of ['stdout', 'stderr'] as const) {
         const trailing = pairGuards[stream].flush();
@@ -2356,10 +2275,6 @@ export async function runSpawnedProcessInline(
     };
     let logSinkHeld = false;
     const applyOutputBackpressure = (queueAccepted: boolean): void => {
-      // Attach at most ONE drain listener while the sink is held. A record
-      // that emits in many pieces produces many refused writes before a single
-      // drain fires, and one listener per refusal accumulated them on the log
-      // stream (a MaxListenersExceededWarning, and a growing callback list).
       if (queueAccepted || !child || logSinkHeld) return;
       logSinkHeld = true;
       holdChild('log-sink');
@@ -2368,29 +2283,8 @@ export async function runSpawnedProcessInline(
         releaseChild('log-sink');
       });
     };
-    /**
-     * Delivers a stored record's masked output in order.
-     *
-     * The pipes are held until the replay resolves, which keeps output ordered
-     * AND cannot deadlock: replaying storage progresses without further input,
-     * unlike the retained-line pause this replaces.
-     */
-    /**
-     * In-flight stored drains, so finalization waits for them.
-     *
-     * Without this the write raced `logStream.end()`: the data handler had
-     * already CLAIMED the completion, so the finalizer's own sweep found
-     * nothing to wait for, and a record that resolved after the stream closed
-     * was silently dropped — a whole record of output lost with a `success`
-     * result.
-     */
     let storedDrains: Promise<void> = Promise.resolve();
-    /** When the step's declared budget ends; finalization still honours it. */
     let deadlineAt = Number.POSITIVE_INFINITY;
-    /**
-     * Waits for a saturated record store to drain before letting the child
-     * write more, and turns a storage-write failure into THIS step's failure.
-     */
     const drainStorageWrites = (
       redactor: SecretValueRedactor,
       stream: 'stdout' | 'stderr',
@@ -2423,8 +2317,6 @@ export async function runSpawnedProcessInline(
         writeOut(stream, text);
       })
         .catch((error: unknown) => {
-          // A storage or transformation failure fails THIS step through the
-          // existing precedence; it never degrades to unprocessed output.
           redactionFailure ??=
             error instanceof Error ? error : new Error(String(error));
         })
@@ -2432,9 +2324,6 @@ export async function runSpawnedProcessInline(
           storedInFlight[stream] -= 1;
           releaseChild(reason);
         });
-      // Declared before it is chained. `.then` callbacks run on a later
-      // microtask, so the previous order was not a live defect — but it read
-      // as one, and a future refactor that inlined the chain would make it one.
       storedDrains = storedDrains.then(() => settle);
     };
     const guardRedaction = (redact: () => string): string => {
@@ -2444,13 +2333,6 @@ export async function runSpawnedProcessInline(
       } catch (error) {
         redactionFailure =
           error instanceof Error ? error : new Error(String(error));
-        // Only a child that is still RUNNING gets escalated. The final flush
-        // happens inside `finalize`, which runs after `child.on('close')` has
-        // already cleared the force-kill timer — so a failure there armed a
-        // fresh 5-second timer that nothing would ever clear. It held the
-        // event loop open past the end of the step (jest's delayed-exit
-        // warning) and then sent SIGKILL to an exited process group, which is
-        // a recycled-PID hazard rather than a no-op.
         if (child && child.exitCode === null && child.signalCode === null) {
           killChildProcessGroup(child, 'SIGTERM');
           scheduleForceKill(child);
@@ -2510,11 +2392,6 @@ export async function runSpawnedProcessInline(
       options.signal.removeEventListener('abort', onAbort);
       child?.stdout?.unpipe(logStream);
       child?.stderr?.unpipe(logStream);
-      // A step that is being STOPPED settles without waiting on storage; a step
-      // that finished normally waits for every byte — but never past its own
-      // deadline or a cancellation, because a filesystem call that does not
-      // return must not hold the caller forever. Either way the storage stays
-      // owned: whatever is not awaited here is tracked and cleaned up late.
       let abandon =
         partial.status === 'cancelled' || timedOut || options.signal.aborted;
       let abandonedAs: 'cancelled' | 'timeout' | undefined;
@@ -2555,8 +2432,6 @@ export async function runSpawnedProcessInline(
         [stdoutRedactor, 'stdout'],
         [stderrRedactor, 'stderr'],
       ] as const;
-      // A stored record still in flight must land BEFORE the final flush, or
-      // its bytes would follow the tail that comes after them.
       const sweepStoredRecords = async (): Promise<void> => {
         for (const [redactor, stream] of streams) {
           if (abandon) return;
@@ -2567,8 +2442,6 @@ export async function runSpawnedProcessInline(
             writeOut(stream, text);
           })
             .catch((error: unknown) => {
-              // A failure after the step settled cannot change its result;
-              // before that, it fails the step like any masking failure.
               if (abandon) return;
               redactionFailure ??=
                 error instanceof Error ? error : new Error(String(error));
@@ -2579,16 +2452,9 @@ export async function runSpawnedProcessInline(
           if (!(await untilAbandoned(run))) trackLateStorageCleanup(run);
         }
       };
-      // Any drain already in flight must land BEFORE the final flush, or its
-      // bytes would be written after `logStream.end()` and silently dropped.
       if (await untilAbandoned(storedDrains.catch(() => undefined)))
-        // Records finished during the run land before the tail that follows
-        // them...
         await sweepStoredRecords();
       for (const [redactor, stream] of streams) {
-        // A stream whose record is still owned by storage cannot have its
-        // tail emitted without that record, so a stopped step ends its output
-        // at the record boundary instead of publishing bytes out of order.
         if (
           abandon &&
           (endedAtRecord[stream] ||
@@ -2601,22 +2467,13 @@ export async function runSpawnedProcessInline(
           guardRedaction(() => redactor.flush()),
         );
       }
-      // ...and `flush()` itself finishes the record a child left unterminated,
-      // so its completion has to be swept too. Sweeping only before the flush
-      // dropped that record entirely while the step reported success.
       await sweepStoredRecords();
       if (!abandon) flushPairGuards();
       outputSealed = true;
       logStream.end();
       try {
         await logStreamFinished;
-      } catch {
-        // Preserve the original process result even if flushing the log fails.
-      }
-      // Storage is released on every exit path — success, failure,
-      // cancellation, timeout and abnormal child exit. A disposal still waiting
-      // on uninterruptible filesystem work is tracked rather than awaited past
-      // the caller's cancellation or deadline.
+      } catch {}
       const disposal = Promise.all([
         storedDrains.catch(() => undefined),
         stdoutRedactor.disposeStorage(),
@@ -2644,7 +2501,6 @@ export async function runSpawnedProcessInline(
 
       let outputs: Record<string, string> = {};
       let dynamic_env: Record<string, string> = {};
-      /** A real (non-ENOENT) failure to read the declared output/env maps. */
       let outputReadFailure: Error | undefined;
       try {
         [outputs, dynamic_env] = await Promise.all([
@@ -2658,12 +2514,6 @@ export async function runSpawnedProcessInline(
           error instanceof Error ? error : new Error(String(error));
       }
 
-      // Precedence, because this catch used to return BEFORE the redaction
-      // check and so could report success for a step whose output was never
-      // masked as promised: a broken masking promise outranks an unreadable
-      // output map, since output may already have been streamed. Either one
-      // fails the step; neither may report success. A cancelled step stays
-      // cancelled and carries the reason instead of being relabelled.
       const requiredFailure = redactionFailure ?? outputReadFailure;
       if (requiredFailure) {
         resolve({
@@ -2775,8 +2625,6 @@ export async function runSpawnedProcessInline(
         cwd: options.cwd,
         env: { ...options.env, ...processSpec.env },
         stdio: ['ignore', 'pipe', 'pipe'],
-        // Windows drops piped output for detached children; taskkill /t still
-        // lets us terminate the process tree without CREATE_NEW_PROCESS_GROUP.
         detached: hostOperatingSystem() !== 'win32',
         windowsHide: true,
       });
@@ -2787,7 +2635,6 @@ export async function runSpawnedProcessInline(
         outcome: 'failure',
         exit_code: 1,
         error: String(error),
-        // The process never started (CAN-7118).
         failure_origin: 'spawn',
         failure_code: executionFailureCode(error),
       });
@@ -2855,7 +2702,6 @@ export async function runSpawnedProcessInline(
         conclusion: options.signal.aborted ? 'cancelled' : 'failure',
         outcome: options.signal.aborted ? 'cancelled' : 'failure',
         error: String(error),
-        // The process could not start, or be signalled (CAN-7118).
         ...(!options.signal.aborted && {
           failure_origin: 'spawn',
           failure_code: executionFailureCode(error),
@@ -2927,7 +2773,6 @@ async function postProcessSpawnedResult(
     };
   }
 
-  // A hook that throws at once fails nothing either (CAN-7118).
   await Promise.resolve()
     .then(() =>
       options.onStepPostProcess?.({
@@ -2944,7 +2789,6 @@ async function postProcessSpawnedResult(
       }),
     )
     .catch(async (error: unknown) => {
-      // The step's result stands; its log says what didn't happen (CAN-7118).
       const code = reportExecutionEngineError(
         options.runtime,
         error,
@@ -2965,7 +2809,7 @@ async function postProcessSpawnedResult(
   };
 }
 
-function isAgentFailureMetadata(
+export function isAgentFailureMetadata(
   value: unknown,
   allowUnclassified = false,
 ): value is AgentActionFailureMetadata {
@@ -3038,18 +2882,7 @@ export async function buildAgentRecoveryStepResult(options: {
   childId?: string;
   shutdown?: boolean;
   crashed?: boolean;
-  /**
-   * This run continued a checkpoint whose session already holds work. A
-   * failure here, even before any new activity, must keep continuing that
-   * session rather than restart the step and repeat the earlier work.
-   */
   priorAgentActivity?: boolean;
-  /**
-   * The step ran through the account proxy (CAN-4030). A proxy account's
-   * sign-in or limit is not the user's own login. A quota failure pauses only
-   * with its captured connection identity; authentication never uses native
-   * account recovery.
-   */
   accountProxyRouted?: boolean;
   accountProxyConnectionId?: string;
 }): Promise<Partial<StepResult> | null> {
@@ -3087,8 +2920,6 @@ export async function buildAgentRecoveryStepResult(options: {
           : null;
     if (!isAgentFailureMetadata(parsed, options.shutdown)) return null;
     const metadata = parsed;
-    // A crash can precede the final output flush. Absence of logged activity is
-    // not proof the provider did nothing, so never replay a crashed agent turn.
     if (options.crashed) metadata.had_agent_activity = true;
     if (options.priorAgentActivity) metadata.had_agent_activity = true;
     const transcriptFile =
@@ -3245,9 +3076,6 @@ function recoveryCheckpointForStep(
   if (checkpoint.step_id) {
     return checkpoint.step_id === stepId ? checkpoint : undefined;
   }
-  // Legacy checkpoints did not identify the nested step. They remain valid
-  // for top-level recovery, but cannot safely be applied to every sibling in
-  // a composite replay.
   return options.parentStepId ? undefined : checkpoint;
 }
 
@@ -3303,6 +3131,7 @@ function createStepResult(
     log_format_hint: partial.log_format_hint,
     agent_provider: partial.agent_provider,
     agent_harness: partial.agent_harness,
+    agent_account_type: partial.agent_account_type,
     agent_model: partial.agent_model,
     agent_runtime_model: partial.agent_runtime_model,
     agent_model_config: partial.agent_model_config,
@@ -3322,15 +3151,12 @@ function createStepResult(
     selected_child_reason_ids: partial.selected_child_reason_ids,
     child_pause: partial.child_pause,
     child_pause_reason_id: partial.child_pause_reason_id,
+    credits_refusal: partial.credits_refusal,
+    failed_child_execution_id: partial.failed_child_execution_id,
   };
 }
 
-/**
- * A paused child's first input request and its status reason, which its
- * `run-pipeline` step offers as its own pause (CAN-6868). Approvals are left
- * to their own reasons, so each resumes the child's pause it names.
- */
-function childInputPause(
+export function childInputPause(
   childState: ExecutionState,
 ): Pick<StepResult, 'child_pause' | 'child_pause_reason_id'> {
   if (childState.status !== 'paused') return {};
@@ -3565,12 +3391,6 @@ export async function resolvePipelineModelInputs(options: {
     };
   }
 
-  // Built-in `$` aliases (`$cheap`/`$fast`/`$default-codex`) are rewritten at
-  // normalization time only for values authored literally in the pipeline
-  // YAML. A dispatch-supplied input value (`--input model=$cheap`) reaches the
-  // executor as the raw alias string, so resolve it here too; an unknown
-  // `$...` id throws the normalizer's "Unknown pipeline model alias" error
-  // instead of reaching the provider as a bogus model id.
   const pipelineModel = resolvePipelineModelAlias(selectedModel);
   const resolvedModel = pipelineRuntimeModel(
     options.runtime.resolveOwnerGatewayModel
@@ -3593,10 +3413,6 @@ export async function resolvePipelineModelInputs(options: {
   };
 }
 
-/**
- * Whether plugin selections add anything. The Agent store gives every Agent
- * selections, empty when it adds no plugins (CAN-5832).
- */
 export function pipelinePluginSelectionsAddPlugins(
   selections: ChatTabPluginSelections | undefined,
 ): boolean {
@@ -3610,30 +3426,15 @@ export function pipelinePluginSelectionsAddPlugins(
   );
 }
 
-/** What a workflow model alias names for a run before its steps (CAN-5832). */
 export interface PipelineModelAliasTarget {
-  /** The base model the alias's steps run on. */
   readonly base: string;
-  /** The alias adds plugins: an inline plugin collection or an Agent's plugins. */
   readonly plugins: boolean;
-  /** It names an Agent, whose base model each step resolves again. */
   readonly agent: boolean;
-  /**
-   * Where those plugins come from (CAN-6168): the Agent's selections, or the
-   * alias's inline collection id. An Agent's selections are here even when
-   * they add no plugin, so the launch sees the MCP auth overrides they carry.
-   */
   readonly pluginSource?:
     | { readonly kind: 'agent'; readonly selections: ChatTabPluginSelections }
     | { readonly kind: 'collection'; readonly collectionId: string };
 }
 
-/**
- * Resolves `alias` with the precedence an agent step uses
- * ({@link resolvePipelineModelInputs}): the run preference, then the
- * workflow default; an Agent through `resolveAgent`. Null when the step
- * would fail to resolve it, so a caller can leave such a run in process.
- */
 export async function resolvePipelineModelAliasTarget(
   alias: PipelineModelAlias,
   preference: PipelineModelAliasPreference | undefined,
@@ -3679,17 +3480,6 @@ export async function resolvePipelineModelAliasTarget(
   };
 }
 
-/**
- * Resolves a host step's `model` input as the agent steps do, for a chat send.
- *
- * A pipeline alias uses the run preference, then its default. An Agent alias
- * sends the Agent's model id (`defaults.agent_id`, already `agent_model_…`);
- * desktop main validates and authorizes it. An alias that carries
- * `instructions` or a plugin collection is refused, since a chat message has
- * nowhere to put them. Anything else resolves `$` and global aliases; a raw
- * Agent model id is refused as agent steps refuse it, and an unknown name
- * passes through for the host to validate. Errors name the alias only.
- */
 export function resolveHostStepModel(options: {
   value: string;
   modelAliases?: readonly PipelineModelAlias[];
@@ -3725,52 +3515,22 @@ export function resolveHostStepModel(options: {
   return resolvedModel;
 }
 
-/**
- * Declared action input that carries a model id into a provider SDK call.
- *
- * The org-policy gate used to look only for an input literally named `model`,
- * which let two shipped Claude-backed actions run completely ungated:
- * `builtin/git-commit-push` takes `commit_model` and `builtin/github-create-pr`
- * takes `pr_model`. Both are reachable from the bundled
- * `implementation-autopilot` preset, so a step could send an org-blocked model
- * real repository content with no refusal and no `model_policy_refused`
- * diagnostic. The gate now probes every declared key in this table.
- */
 interface ModelInputKeySpec {
-  /** Manifest input name. */
   input: string;
-  /**
-   * Brand env preference the action's runner falls back to when the input is
-   * absent. `apps/desktop-app/src/main/pipelines/preference-env.ts` injects it
-   * into the execution env, and `cascadeEnv` carries it down to
-   * `RunStepOptions.env`, so the effective value is visible from here.
-   */
   preferenceEnvSuffix?: string;
-  /** Hardcoded default in the action's runner when nothing else names a model. */
   runnerDefault?: string;
-  /**
-   * The action whose runner resolution `preferenceEnvSuffix` + `runnerDefault`
-   * mirror exactly. Only that action gets the probed id pinned back into its
-   * inputs; a third-party action that happens to declare the same input name is
-   * still probed, but never rewritten.
-   */
   pinForAction?: string;
 }
 
 const MODEL_INPUT_KEY_SPECS: readonly ModelInputKeySpec[] = [
-  // `builtin/agent-prompt` and the direct-provider node actions. There is no
-  // documented fallback to mirror: `agent-prompt/runner.ts` passes
-  // `model: undefined` through and the provider picks its own default.
   { input: 'model' },
   {
-    // packages/desktop-shared/src/builtin-actions/git-commit-push/runner.ts
     input: 'commit_model',
     preferenceEnvSuffix: 'PREF_COMMIT_GENERATION_MODEL',
     runnerDefault: 'haiku',
     pinForAction: 'builtin/git-commit-push',
   },
   {
-    // packages/desktop-shared/src/builtin-actions/github-create-pr/runner.ts
     input: 'pr_model',
     preferenceEnvSuffix: 'PREF_PR_GENERATION_MODEL',
     runnerDefault: 'sonnet',
@@ -3778,42 +3538,16 @@ const MODEL_INPUT_KEY_SPECS: readonly ModelInputKeySpec[] = [
   },
 ];
 
-/** How a probed model id was determined, which decides the refusal wording. */
 type ModelPolicyProbeSource = 'step' | 'action-default' | 'provider-default';
 
 interface ModelPolicyProbe {
-  /** Manifest input name this probe covers. */
   input: string;
-  /** Real, reviewable model id handed to the org-policy gate. */
   probeModel: string;
-  /** Id shown in the refusal message (the alias id when one was used). */
   displayModel: string;
   source: ModelPolicyProbeSource;
-  /**
-   * Write `probeModel` back into the action inputs before the step runs, so
-   * the id that was checked is the id that actually runs. Only ever set while
-   * an org policy is actively enforcing — see `collectModelPolicyProbes`.
-   */
   pin: boolean;
 }
 
-/**
- * Resolve a raw model string against the *pipeline's* `model_aliases` before
- * probing it.
- *
- * `isModelBlocked` already resolves global aliases, but pipeline aliases live
- * on the execution options and only `MODEL_AWARE_AGENT_ACTIONS` get them
- * resolved by `resolvePipelineModelInputs`. Composite actions forward
- * `model: ${{ inputs.model }}` to a nested `builtin/agent-prompt`, so the outer
- * step can legitimately carry a pipeline alias id — probing that raw string
- * would miss the reviewed snapshot and refuse even for an org that approved the
- * alias's base model.
- *
- * An alias that cannot be resolved (no run preference and no pipeline default,
- * or an Agent this runtime cannot look up) falls back to the raw id, which
- * fails closed under an active policy and reaches the existing "requires a
- * model configuration" error otherwise.
- */
 async function resolvePipelineAliasProbeModel(options: {
   value: string;
   modelAliases?: readonly PipelineModelAlias[];
@@ -3843,13 +3577,6 @@ async function resolvePipelineAliasProbeModel(options: {
   return defaults.base;
 }
 
-/**
- * Where an Agent alias's inherited default is read for a probe: a send step's
- * destination, as the host resolves it (an Orchestrator chat for any bot),
- * else the run's own scope. A converted chat automation runs with no project,
- * so without this an inheriting Agent would be probed as the worktree
- * default, not the default of where the message goes (CAN-5479).
- */
 function aliasProbeScope(
   uses: string | undefined,
   rawInputValues: Record<string, string>,
@@ -3869,30 +3596,6 @@ function aliasProbeScope(
   };
 }
 
-/**
- * Build one probe per model-carrying input the resolved action declares.
- *
- * Effective value per key, mirroring the action runner's own precedence:
- * the step's interpolated input, then the brand preference env var the runner
- * reads, then the runner's hardcoded default, and finally `DEFAULT_CLAUDE_MODEL`
- * when none of those exist. Probing the default rather than skipping the key is
- * deliberate: skipping is exactly what let `commit_model` / `pr_model` through.
- *
- * A step input that is present but blank is treated the way the runners treat
- * it — `INPUT_* ?? PREF_*` uses the blank string, so the preference is skipped
- * and the hardcoded default wins.
- *
- * Every pin — the `provider-default` one and the `pinForAction` ones alike — is
- * gated on `runtime.isOrgModelPolicyActive()`, so an unpoliced run resolves its
- * models exactly as it did before the gate existed.
- *
- * When nothing names a model AND an org policy is actively enforcing, the
- * probed `DEFAULT_CLAUDE_MODEL` is pinned back into the inputs. Probing it
- * without pinning it is a guess about what the provider would have chosen, and
- * the guess can under-refuse: the reviewed snapshot is an allowlist frozen at
- * last save, so if the provider's own default drifts to a newer id, that id is
- * unreviewed by construction and would have run behind a passing probe.
- */
 async function collectModelPolicyProbes(options: {
   action: ResolvedActionRuntime;
   uses: string | undefined;
@@ -3911,9 +3614,6 @@ async function collectModelPolicyProbes(options: {
     options.rawInputValues,
     options.scope,
   );
-  // Resolved at most once per step, and only when a key could actually be
-  // pinned — a step whose action declares no pinnable model input must not pay
-  // for an extra account read.
   let orgPolicyActive: Promise<boolean> | undefined;
   const isOrgPolicyActive = (): Promise<boolean> => {
     orgPolicyActive ??= options.runtime.isOrgModelPolicyActive(options.scope);
@@ -3925,27 +3625,10 @@ async function collectModelPolicyProbes(options: {
       continue;
     }
 
-    // Only the two builtin actions whose `INPUT_* ?? PREF_* ?? default` chain
-    // this table mirrors are candidates for a write-back, and even there the
-    // pin is scoped to policed runs.
-    //
-    // The mirror is close but not exact, so pinning is NOT behaviour-preserving
-    // in general: (1) the preference is read from `options.env`, while the
-    // runner's env is `{...buildSafeProcessEnv(), ...options.env, ...}`, so a
-    // CLI user who exported `<BRAND>_PREF_*` in their shell (the CLI never
-    // calls `buildPipelinePreferenceEnv`) previously had it honored and would
-    // otherwise get the hardcoded runner default pinned over it; and (2) a
-    // named value that is a pipeline `model_aliases` id is probed — and would
-    // be pinned — as the alias base, where the runner previously received the
-    // raw id. Those divergences can only matter while a policy is enforcing,
-    // which is exactly what the pin exists to close, so gating it on
-    // `isOrgModelPolicyActive()` keeps unpoliced runs byte-identical at no cost.
     const pinnable =
       spec.pinForAction !== undefined && options.uses === spec.pinForAction;
 
     if (spec.input === 'model' && options.resolved.runtimeModel) {
-      // `resolvePipelineModelInputs` already resolved pipeline aliases and
-      // Agent ids for the model-aware agent actions.
       probes.push({
         input: spec.input,
         probeModel: options.resolved.runtimeModel,
@@ -3998,33 +3681,10 @@ async function collectModelPolicyProbes(options: {
       continue;
     }
 
-    // A host step that names no model leaves the choice to the host (a chat
-    // send keeps the chat's model or gets the user's policy-checked default),
-    // so there is no provider default to probe; a named host-step model is
-    // still probed above.
     if (options.action.definition.runs.using === 'host') {
       continue;
     }
 
-    // Nothing names a model and the action documents no fallback, so the
-    // provider picks its own default. `DEFAULT_CLAUDE_MODEL` is a real,
-    // reviewable id: an org that approved its catalog still runs, and an org
-    // that did not approve the default still refuses. Under an active policy it
-    // is also pinned, so the checked id is the id that runs instead of a guess
-    // at the provider's own (drifting, possibly unreviewed) default. With no
-    // policy active nothing is pinned and the step resolves exactly as before.
-    //
-    // `builtin/agent-resume` is intentionally included. Its runner has a
-    // dedicated no-model branch (`actionMode === 'resume' && !env.INPUT_MODEL`
-    // in `builtin-actions/agent-prompt/runner.ts`) that resumes a Claude
-    // session without sending any model, so the thread silently continues on
-    // whatever model it was started with — an id this gate never saw and the
-    // org may never have reviewed. Under an active policy the pin deliberately
-    // overrides that branch: the resumed turn runs on the checked id instead,
-    // which is the fail-closed choice and is visible in the step's
-    // `agent_model` metadata. Resume itself is unaffected — the runner still
-    // resumes `INPUT_SESSION_ID`, exactly as it does for a resume step that
-    // names its model explicitly. Unpoliced resumes keep the no-model branch.
     probes.push({
       input: spec.input,
       probeModel: DEFAULT_CLAUDE_MODEL,
@@ -4104,10 +3764,6 @@ export function mergePipelinePluginSelections(
   };
 }
 
-/**
- * The CLAUDE_CONFIG_DIR a step's child gets: the child env spreads `secretEnv`
- * and then `env`, so `env` wins.
- */
 function stepClaudeConfigDir(options: RunStepOptions): string | undefined {
   return (
     options.env?.CLAUDE_CONFIG_DIR ??
@@ -4116,25 +3772,17 @@ function stepClaudeConfigDir(options: RunStepOptions): string | undefined {
   );
 }
 
-/**
- * The base a step's child env is built on: the run's own environment when the
- * start supplied one (a daemon run's, CAN-5086), else this process's.
- * buildSafeProcessEnv adds no user variables to either.
- */
 function stepBaseEnv(
   options: RunStepOptions,
 ): Readonly<Record<string, string | undefined>> {
   return options.runtime.processEnvironment ?? process.env;
 }
 
-/** Compare a child env's CLAUDE_CONFIG_DIR with the folder admission read. */
 function sameClaudeConfigDir(
   childEnv: Record<string, string | undefined>,
   inspected: string | undefined,
   cwd: string,
 ): boolean {
-  // The child's home as admission read it: HOME, else USERPROFILE on
-  // Windows (CAN-9909), never this process's home.
   const home = claudeChildHome(childEnv, hostOperatingSystem() === 'win32');
   return isSameClaudePath(
     effectiveClaudeConfigDir(childEnv.CLAUDE_CONFIG_DIR, cwd, home),
@@ -4142,11 +3790,6 @@ function sameClaudeConfigDir(
   );
 }
 
-/**
- * The home a step's child resolves Claude's config folder from, over the
- * same layers the child env merges (base, then `secretEnv`, then `env`), by
- * the one resolver the final launch check uses (CAN-9909).
- */
 function stepHome(options: RunStepOptions): string | undefined {
   return claudeChildHome(
     {
@@ -4158,17 +3801,14 @@ function stepHome(options: RunStepOptions): string | undefined {
   );
 }
 
-/**
- * Only a Terminal-mode worker hands standalone MCP servers to Claude; an SDK
- * step never loads them (CAN-6277). A host with no such worker, such as the
- * background service's pipeline host, so never reads their files or the
- * credentials they hold (CAN-6011).
- */
 function withoutUnusedMcpServerRefs(
   selections: ChatTabPluginSelections,
-  runtime: ExecutionRuntime,
+  options: Pick<RunStepOptions, 'claudeWorkerStrictMcp'>,
 ): ChatTabPluginSelections {
-  if (runtime.agentPromptWorker || !selections.mcpServerRefs?.length)
+  if (
+    options.claudeWorkerStrictMcp === true ||
+    !selections.mcpServerRefs?.length
+  )
     return selections;
   return { ...selections, mcpServerRefs: [] };
 }
@@ -4181,12 +3821,6 @@ async function materializePluginCollectionRuntime(
     agentProvider?: AgentProviderType;
     pluginCollectionIds?: string[];
     syntheticSelectionsByCollectionId?: Record<string, ChatTabPluginSelections>;
-    legacyExtraPluginSelections?: ChatTabPluginSelections;
-    /**
-     * The host gate's config folder, home and resume session for a step a
-     * turned-off Claude worker would have run: its launch pins them, and a
-     * resume re-checks the Mods its session recorded (CAN-9909).
-     */
     hostClaudeConfig?: {
       configDir?: string;
       home?: string;
@@ -4196,10 +3830,12 @@ async function materializePluginCollectionRuntime(
 ): Promise<{
   env: Record<string, string>;
   mcpServers: Record<string, unknown>;
+  unfilledMcpServers?: boolean;
   hasLocalClaudePlugins: boolean;
   selections?: ChatTabPluginSelections;
   claudeModAdmission?: ClaudeModAdmissionLaunch;
   claudeModAdmissionConfigDir?: string;
+  checksClaudeMods?: boolean;
 }> {
   const collectionIds = options.pluginCollectionIds ?? [
     ...resolveStepPluginCollectionIds(options.step),
@@ -4215,8 +3851,6 @@ async function materializePluginCollectionRuntime(
       ? await options.runtime.resolveClaudeModAdmissionContext?.({
           cwd: options.effectiveCwd,
           settingSources: options.settingSources,
-          // Always the folder the step child uses, so admission and the child
-          // never resolve it from different environments.
           claudeConfigDir: options.hostClaudeConfig
             ? effectiveClaudeConfigDir(
                 options.hostClaudeConfig.configDir,
@@ -4238,7 +3872,6 @@ async function materializePluginCollectionRuntime(
       : undefined;
   if (
     collectionIds.length === 0 &&
-    !options.legacyExtraPluginSelections &&
     !options.syntheticSelectionsByCollectionId &&
     !options.pipelinePackageOverlay &&
     !claudeModAdmissionContext
@@ -4272,10 +3905,6 @@ async function materializePluginCollectionRuntime(
       selections = mergePipelinePluginSelections(selections, synthetic);
     }
   }
-  selections = mergePipelinePluginSelections(
-    selections,
-    options.legacyExtraPluginSelections,
-  );
 
   const rootDir = getPipelineExecutionPluginRuntimeDir(
     options.runtime.executionsDir,
@@ -4288,11 +3917,6 @@ async function materializePluginCollectionRuntime(
     rootDir,
     claudePluginDir: path.join(rootDir, 'claude-sdk-plugin'),
   };
-  // Codex and Cursor steps never run the Claude SDK, so resolving Claude
-  // plugins/skills/MCP servers for them is both wasted work and wrong: a
-  // Cursor step with a resolved plugin_collection_id must fall straight
-  // through to maybeRunAccountProviderPrompt's own PLUGIN_WARNING (the `selections`
-  // merge above still carries the collection through for that warning).
   const claudeRuntime = shouldResolveClaudeRuntime
     ? resolvePlugins(
         withoutUnusedMcpServerRefs(
@@ -4301,20 +3925,19 @@ async function materializePluginCollectionRuntime(
             skillRefs: [],
             pluginRefs: [],
           },
-          options.runtime,
+          options,
         ),
         options.projectId ?? 'pipeline',
         options.worktreeId ?? options.executionId,
         options.parentStepId ?? options.step.id,
         {
           purpose: 'claude-session',
-          // Pipeline steps have no interactive OAuth UX or long-lived proxy
-          // session; HTTP MCP auth falls back to provider-side handling for v1.
           runtimeDirs,
           packageOverlay: options.pipelinePackageOverlay,
           claudeModAdmissionContext,
           claudeModAdmissionCwd: options.effectiveCwd,
           claudeModAdmissionSettingSources: options.settingSources,
+          standaloneMcpValues: 'defer',
         },
       )
     : undefined;
@@ -4322,6 +3945,18 @@ async function materializePluginCollectionRuntime(
     await fsp.appendFile(
       options.logFile,
       `[plugin-collection] ${warning}\n`,
+      'utf8',
+    );
+  }
+  const standalone = claudeRuntime
+    ? await fillStandaloneMcpValues(claudeRuntime, undefined, {
+        signal: options.signal,
+      })
+    : undefined;
+  for (const { serverId, message } of standalone?.valuesUnavailable ?? []) {
+    await fsp.appendFile(
+      options.logFile,
+      `[plugin-collection] MCP server "${serverId}" skipped: ${message}\n`,
       'utf8',
     );
   }
@@ -4337,11 +3972,13 @@ async function materializePluginCollectionRuntime(
   };
   return {
     env,
-    mcpServers: claudeRuntime?.mcpServers ?? {},
+    mcpServers: standalone?.mcpServers ?? {},
+    unfilledMcpServers: (standalone?.valuesUnavailable.length ?? 0) > 0,
     hasLocalClaudePlugins: (claudeRuntime?.sdkPlugins.length ?? 0) > 0,
     ...(claudeRuntime?.claudeModAdmission
       ? {
           claudeModAdmission: claudeRuntime.claudeModAdmission,
+          checksClaudeMods: claudeModAdmissionContext?.enabled === true,
           ...(claudeModAdmissionContext?.claudeConfigDir
             ? {
                 claudeModAdmissionConfigDir:
@@ -4354,53 +3991,12 @@ async function materializePluginCollectionRuntime(
   };
 }
 
-function reportToolAllowName(): string {
-  return `mcp__${BRAND.tools.namespace}__ReportStructuredResult`;
-}
-
-function mapWorkerPermission(
-  preset: PermissionPreset,
-  structured: boolean,
-): AgentPromptWorkerPermission {
-  const reportTool = structured ? [reportToolAllowName()] : [];
-  switch (preset) {
-    case 'read_only':
-      // Read-only by construction: only the read-only built-ins exist. The
-      // Canopy hook continues to govern any selected MCP tools.
-      return {
-        tools: [...READ_ONLY_TOOLS],
-        allowedTools: [...READ_ONLY_TOOLS, ...reportTool],
-      };
-    case 'dangerous_all':
-      return {
-        permissionMode: 'bypassPermissions',
-        allowDangerouslySkipPermissions: true,
-      };
-    case 'plan':
-      // Plan mode is its own read-only, non-prompting mode (and structured
-      // output is rejected for plan, so it is always text-mode here).
-      return { permissionMode: 'plan' };
-    case 'none':
-    default:
-      // No built-in tools at all — the agent can only reason and report.
-      return {
-        tools: [],
-        allowedTools: reportTool,
-      };
-  }
-}
-
 async function writeWorkerAgentOutputs(options: {
   tempDir: string;
   logFile: string;
   sessionId: string;
   transcript: string;
   rawText: string;
-  // Redacted separately by the caller from the ORIGINAL (pre-redaction)
-  // rawText, not derived here from the already-redacted `rawText` above —
-  // see the callers' comment for why normalizing an already-redacted string
-  // can reconstitute a secret whose whitespace differs from the agent's
-  // raw echo.
   textResponse: string;
   structured?: unknown;
   proposedPlan?: string;
@@ -4435,13 +4031,6 @@ async function writeWorkerAgentOutputs(options: {
   return outputs;
 }
 
-/**
- * Fast mode for a host-run Codex agent step. An explicit step `fast_mode`
- * keeps its boolean meaning (true → Fast, false → Regular) and wins over the
- * run's model config. Pipelines cannot run Ultra fast, so a step that would
- * otherwise run under an Ultra fast run config is rejected before the agent
- * launches instead of silently running at another speed.
- */
 function resolveCodexStepFastMode(
   rawFastMode: string | undefined,
   runModelConfig: AgentModelConfig | undefined,
@@ -4471,7 +4060,6 @@ async function maybeRunCodexPrompt(options: {
   attempt: number;
   iteration: number;
   logMetadata: StepLogMetadata;
-  /** The step's open Ledger attempt; the host serves it on the thread. */
   ledgerAttempt?: PipelineLedgerAttempt | null;
 }): Promise<StepResult | null> {
   const { runStepOptions, inputValues, ledgerAttempt } = options;
@@ -4506,19 +4094,6 @@ async function maybeRunCodexPrompt(options: {
   const parsedPermissionPreset = parsePermissionPreset(
     inputValues.permission_preset,
   );
-  // Only an EXPLICITLY authored `permission_preset: none` is a routing error.
-  // `inputValues` cannot answer that question: `resolveActionInputs`
-  // materializes every declared `default:`, and the shipped
-  // `resources/actions/agent-prompt|agent-resume/action.yml` declare
-  // `default: none`, so `inputValues.permission_preset` is the literal string
-  // "none" for every step that never mentioned the input. Reading the authored
-  // `step.with` keeps the explicit-vs-defaulted distinction this guard needs.
-  //
-  // Fragility to watch: a composite action that declares `default: none` and
-  // forwards `permission_preset` would materialize "none" into the NESTED
-  // step's `with`, re-breaking this test one level down. No shipped composite
-  // does today (coder/qa-fixer default dangerous_all, discovery/
-  // requirements-from-task default read_only).
   const authoredPermissionPreset =
     runStepOptions.step.with?.permission_preset === undefined ||
     runStepOptions.step.with?.permission_preset === null
@@ -4530,13 +4105,6 @@ async function maybeRunCodexPrompt(options: {
   ) {
     throw new Error(CODEX_NONE_PRESET_REFUSAL);
   }
-  // A DEFAULTED `none` must not silently become the most permissive sandbox:
-  // `codexSandboxForPermission` maps 'none' -> workspace-write (more permissive
-  // than read_only) and pairs it with approvalPolicy 'never'. The action's own
-  // documentation tells Codex authors to pick read_only or dangerous_all, so
-  // fall back to read_only rather than granting unattended workspace write to a
-  // step whose declared intent was "no tools at all". An explicit `none` still
-  // throws above, so this only affects steps that never authored the input.
   const permissionPreset =
     parsedPermissionPreset === 'none' ? 'read_only' : parsedPermissionPreset;
   validateStructuredOutputInputs(permissionPreset, schema);
@@ -4562,11 +4130,6 @@ async function maybeRunCodexPrompt(options: {
   });
 }
 
-/**
- * One Codex turn through the host runner, shared by `agent-prompt` /
- * `agent-resume` and helper model turns: the same harness invocation,
- * AI Credits routing, transcript redaction and log, and failure mapping.
- */
 async function runCodexTurn(options: {
   runStepOptions: RunStepOptions;
   pluginCollectionRuntime: {
@@ -4590,17 +4153,13 @@ async function runCodexTurn(options: {
   systemPrompt: string | undefined;
   thinkingLevel: CodexPromptRunnerRequest['thinkingLevel'];
   ledgerAttempt?: PipelineLedgerAttempt | null;
-  /** A later turn of the same step appends to the step log. */
   appendTranscript?: boolean;
-  /** The runner's timeout; defaults to the step's whole timeout. */
   timeoutMs?: number;
-  /** Sees the runner's own result before the step result is built. */
   onRunnerResult?: (
     result: CodexPromptRunnerResult,
     invocation: {
       accountProxyRouted: boolean;
       accountProxyConnectionId: string | undefined;
-      /** The transcript's redaction set, including the harness overrides. */
       secretValues: readonly string[];
     },
   ) => void;
@@ -4636,13 +4195,12 @@ async function runCodexTurn(options: {
   });
   const routingContext = buildStepAiCreditsRoutingContext(runStepOptions);
   let streamedTranscriptLength = 0;
-  /** A required transcript transformation/persistence failure, recorded
-   * because the runners' `pushTranscriptLine` swallows callback exceptions. */
   let transcriptFailure: Error | undefined;
   let result: CodexPromptRunnerResult;
   let harnessInvocation: ModelHarnessInvocation | undefined;
   let transcriptSecretValues: readonly string[] = [];
   try {
+    const hostSecretValues = await hostAgentSecretValues(runStepOptions);
     harnessInvocation = runStepOptions.runtime.resolveModelHarnessInvocation
       ? await runStepOptions.runtime.resolveModelHarnessInvocation(
           resolvedModel,
@@ -4652,18 +4210,8 @@ async function runCodexTurn(options: {
           },
         )
       : undefined;
-    // Constructed only after `harnessInvocation` resolves, and includes its
-    // `envOverride` alongside `runStepOptions.secretEnv`, so this stays in
-    // sync with the `secretValues` passed to `finishHostRunnerStep` below.
-    // `resolveAiCreditsRoutingOverride`'s `env` is always `{}` for Codex today
-    // (see `buildCodexProxyConfig` in `ai-credits-routing.ts`: the app-server
-    // child gets only an opaque loopback route, and the parent injects the
-    // real bearer token upstream — the token itself never reaches this
-    // process's env), so there is nothing live to redact from `envOverride`
-    // yet. This is seam-symmetry/defense-in-depth against that changing, not
-    // a fix for a currently reachable leak.
     transcriptSecretValues = [
-      ...getSecretValues(runStepOptions.secretEnv),
+      ...hostSecretValues,
       ...getSecretValues(harnessInvocation?.envOverride ?? {}),
     ];
     result = await runner.runCodexPrompt({
@@ -4687,8 +4235,6 @@ async function runCodexTurn(options: {
       packageOverlay: runStepOptions.pipelinePackageOverlay,
       projectId: runStepOptions.projectId,
       worktreeId: runStepOptions.worktreeId,
-      // Same source as the generic seam, so this path and
-      // `resolveActionAiCreditsEnv` can never disagree about attendedness.
       allowNoNativeAuthFallback: routingContext.allowNoNativeAuthFallback,
       ...(ledgerAttempt ? { ledgerAttemptKey: ledgerAttempt.attemptKey } : {}),
       ...(routingContext.executionContext !== undefined
@@ -4709,30 +4255,13 @@ async function runCodexTurn(options: {
         pipelineExecutionId: runStepOptions.executionId,
       },
       onTranscriptLine: (line) => {
-        // The count advances here so the not-yet-streamed remainder boundary stays
-        // right even when the work below fails; the line is consumed either way.
-        // What was wrong was treating the whole callback as best-effort:
-        // `pushTranscriptLine` swallows whatever this throws, so a failed masking or
-        // durable append silently dropped the record AND left the step reporting
-        // success. Masking and the log append are required and recorded; only the
-        // live emission is best-effort.
         streamedTranscriptLength += line.length + 1;
         try {
-          // Every host-runner transcript line is a single, complete
-          // `JSON.stringify` result (never a partial line split across
-          // calls), so this matches against each string token's DECODED value
-          // and splices the mask back in at the ORIGINAL serialized offsets,
-          // rather than matching the raw serialized text — see
-          // `redactSerializedJsonLine`'s doc comment for why that's required
-          // to avoid corrupting the JSON. Nothing is re-serialized, so a line
-          // with no match is passed through byte-for-byte.
           const redacted = `${redactSerializedJsonLine(line, transcriptSecretValues)}\n`;
           const logPosition = transcriptLog.append(redacted);
           try {
             transcriptLog.emit(redacted, logPosition);
-          } catch {
-            /* Live step output is a UI stream: best-effort by design. */
-          }
+          } catch {}
         } catch (error) {
           transcriptFailure ??=
             error instanceof Error ? error : new Error(String(error));
@@ -4769,46 +4298,22 @@ async function runCodexTurn(options: {
     attempt,
     iteration,
     logMetadata,
-    // The exact same value set `onTranscriptLine` above used, including
-    // `harnessInvocation.envOverride` alongside `runStepOptions.secretEnv`
-    // (see that comment for why `envOverride` is always `{}` for Codex
-    // today — defense-in-depth, not an active leak).
     secretValues: transcriptSecretValues,
   });
 }
 
-/**
- * The transcript log of one host-runner step (`maybeRunCodexPrompt` and
- * `maybeRunCursorPrompt`): one serialized append chain plus live emission.
- */
 interface HostRunnerTranscriptLog {
-  /**
-   * Queues `chunk` behind every earlier append and returns the byte range it
-   * will occupy. Emission may happen before the append lands; the chain is the
-   * file's only writer, so readers only ever see a prefix of it.
-   */
   append(chunk: string): StepOutputLogPosition | undefined;
-  /** Emits already-appended bytes as a live step output event. */
   emit(data: string, logPosition?: StepOutputLogPosition): void;
-  /** Resolves once every queued append landed; rethrows the first failure. */
   awaitLog(): Promise<void>;
 }
 
-/**
- * Opens a host runner's transcript log. The transcript owns the whole file,
- * so it is truncated here — dropping setup lines such as plugin-collection
- * warnings exactly as the first transcript write used to — and every chunk is
- * positioned from offset zero. A failed truncation is recorded like a failed
- * append (the step fails once the log is awaited) and leaves events
- * unpositioned.
- */
 async function openHostRunnerTranscriptLog(options: {
   runStepOptions: RunStepOptions;
   logFile: string;
   stepId: string;
   attempt: number;
   iteration: number;
-  /** Keep the log's earlier turns; a later turn of the same step appends. */
   append?: boolean;
 }): Promise<HostRunnerTranscriptLog> {
   const { runStepOptions, logFile, stepId, attempt, iteration } = options;
@@ -4816,7 +4321,6 @@ async function openHostRunnerTranscriptLog(options: {
   let logWriteError: Error | undefined;
   const recordLogWriteError = (error: unknown): void => {
     logWriteError ??= error instanceof Error ? error : new Error(String(error));
-    // Positions claimed after a failed write no longer describe the file.
     invalidateStepLogGeneration(logFile);
   };
   let positions: StepLogPositionCursor | undefined;
@@ -4860,29 +4364,14 @@ async function openHostRunnerTranscriptLog(options: {
   };
 }
 
-/**
- * Shared result mapping for the host-runner interceptors (`maybeRunCodexPrompt`
- * and `maybeRunAccountProviderPrompt`): flush the not-yet-streamed transcript remainder,
- * await the pending log write, then map the runner's result to a cancelled,
- * failed-with-recovery, or successful `StepResult`.
- */
 async function finishHostRunnerStep(options: {
   runStepOptions: RunStepOptions;
   result: CodexPromptRunnerResult;
-  /** The step ran through the account proxy; see `buildAgentRecoveryStepResult`. */
   accountProxyRouted?: boolean;
   accountProxyConnectionId?: string;
-  /** The broker route the proxied step used; see the session output key. */
   accountProxySessionId?: string;
   resolvedModel: string;
   streamedTranscriptLength: number;
-  /**
-   * Reads back a required transcript transformation/persistence failure the
-   * caller's `onTranscriptLine` recorded. It cannot throw from there: the
-   * runners' `pushTranscriptLine` swallows callback exceptions by design so a
-   * dead UI stream cannot abort a turn. A masking or durable-append failure is
-   * not that, and must not leave the step reporting success.
-   */
   transcriptFailure?: () => Error | undefined;
   transcriptLog: HostRunnerTranscriptLog;
   tempDir: string;
@@ -4892,20 +4381,6 @@ async function finishHostRunnerStep(options: {
   attempt: number;
   iteration: number;
   logMetadata: StepLogMetadata;
-  /**
-   * MUST be the exact same value set the caller used for `onTranscriptLine`
-   * — not just `runStepOptions.secretEnv`. A caller with an
-   * AI-Credits-routed harness invocation (Codex) also includes
-   * `harnessInvocation.envOverride`'s values there and here, so both
-   * surfaces stay symmetric; passing a narrower set here than was used to
-   * redact the streamed lines (or vice versa) reopens exactly the gap this
-   * redaction exists to close. The transcript log's already-streamed
-   * portion is already redacted via `onTranscriptLine`/`transcriptLog`,
-   * but the not-yet-streamed remainder below and
-   * `result.rawText`/`result.structured`/`result.proposedPlan` reach
-   * `writeWorkerAgentOutputs` untouched otherwise — this is what redacts
-   * them.
-   */
   secretValues: readonly string[];
 }): Promise<StepResult> {
   const {
@@ -4924,13 +4399,6 @@ async function finishHostRunnerStep(options: {
     secretValues,
   } = options;
 
-  // Streamed lines are a prefix of the resolved transcript, so only the
-  // not-yet-streamed remainder is persisted and emitted here. Runners that
-  // never stream fall back to one whole-transcript emission. `result.transcript`
-  // always ends with exactly one trailing `\n` (see `runCliCodexPrompt`/
-  // `runCursorPromptWithDriver`'s `${transcript.join('\n')}\n`), so splitting
-  // on `\n` yields whole lines plus one trailing empty segment, which is left
-  // untouched (nothing to redact, and re-joining must reproduce it exactly).
   const transcriptRemainder = result.transcript.slice(streamedTranscriptLength);
   const remainderLines = transcriptRemainder.split('\n');
   const redactedRemainder = remainderLines
@@ -4962,12 +4430,6 @@ async function finishHostRunnerStep(options: {
     });
   }
   if (result.status !== 'success') {
-    // The agent's own terminal error text (a Cursor/Codex turn failure
-    // message, or a JSON-parse error embedding a snippet of malformed
-    // structured output) can echo a pipeline secret the same way
-    // rawText/structured/proposedPlan can, but unlike those it was not
-    // covered by the redaction fix above — it reaches agent-failure.json and
-    // the step's `error` output unredacted otherwise.
     const redactedFailureMessage = redactWorkerSecretValues(
       result.failure.message,
       secretValues,
@@ -5000,13 +4462,6 @@ async function finishHostRunnerStep(options: {
       });
     }
     const metadataFile = path.join(tempDir, 'agent-failure.json');
-    // `classification.diagnostic_message` is derived from the same
-    // agent-authored error/transcript text as `message` above (see
-    // classifyAgentFailure's `events`/`error` inputs) and reaches this same
-    // durable file; classifyAgentFailure only applies shape-based
-    // redactSecrets(), which by design cannot catch an arbitrary
-    // pipeline-configured secret value, so it needs the same value-based
-    // redaction applied here.
     const redactedClassification = result.failure.classification
       ? {
           ...result.failure.classification,
@@ -5085,12 +4540,6 @@ async function finishHostRunnerStep(options: {
       completed_at: new Date().toISOString(),
     });
   }
-  // `transcriptLog.append`/`awaitLog` above already wrote the full redacted
-  // transcript to `logFile` in order, so reading it back is the same value
-  // the in-memory accumulation used to hold, without each caller needing its
-  // own accumulator variable.
-  // awaitLog() has resolved every queued write, so the file is complete here;
-  // keep this read after that await.
   const redactedTranscript = await fsp.readFile(logFile, 'utf8');
   const redactedWorkerRawText = redactWorkerSecretValues(
     result.rawText,
@@ -5102,14 +4551,6 @@ async function finishHostRunnerStep(options: {
     sessionId: result.sessionId,
     transcript: redactedTranscript,
     rawText: redactedWorkerRawText,
-    // A multi-line secret echoed verbatim only exact-matches before
-    // normalizing collapses its internal newlines, while a secret whose
-    // internal whitespace the agent reformatted only exact-matches after
-    // normalizing reconstitutes it. `redactNormalizedText` closes both in
-    // one pass by matching the normalized text against the value list
-    // expanded with each value's own normalized form, rather than
-    // sequential redact passes that can leak when two configured values
-    // share a whitespace-differing prefix/suffix (see its doc comment).
     textResponse: redactNormalizedText(result.rawText, secretValues),
     structured: redactWorkerStructuredValue(result.structured, secretValues),
     proposedPlan:
@@ -5141,17 +4582,6 @@ async function finishHostRunnerStep(options: {
   });
 }
 
-/**
- * Cursor's pipeline seam, mirroring `maybeRunCodexPrompt`: intercepts
- * `builtin/agent-prompt`/`builtin/agent-resume` before the generic action
- * path when the resolved harness is `cursor`, and shares
- * `finishHostRunnerStep` for the result mapping. Cursor has no fast tier, no
- * host-side thinking control, and bills only through the Cursor account, so
- * (unlike Codex) there is no `harnessInvocation`, `thinkingLevel`,
- * `fastMode`, or `allowNoNativeAuthFallback` on the request, and an authored
- * `permission_preset: none` is honored rather than rejected — Cursor's hook
- * can deny every tool, so `none` is a real, supportable preset there.
- */
 const CURSOR_RECOVERY_MODEL_MISSING =
   'This step paused while running on Cursor, and its model no longer resolves. Set its model to a Cursor model, then resume.';
 
@@ -5169,7 +4599,6 @@ async function maybeRunAccountProviderPrompt(options: {
   attempt: number;
   iteration: number;
   logMetadata: StepLogMetadata;
-  /** The step's Ledger attempt; only the OpenCode host serves its tools. */
   ledgerAttempt?: PipelineLedgerAttempt | null;
 }): Promise<StepResult | null> {
   const { runStepOptions, inputValues } = options;
@@ -5180,9 +4609,6 @@ async function maybeRunAccountProviderPrompt(options: {
   const resolvedModel = resolveExplicitAgentModel(inputValues.model);
   const checkpointHarness = recoveryCheckpointForStep(runStepOptions)?.harness;
   if (!resolvedModel) {
-    // Recovery replays the step's own `with` block, so a Cursor checkpoint
-    // has no model only when the step's model expression now evaluates empty.
-    // Declining here would hand a Cursor session to the generic Claude runner.
     if (isNativeOnlyHarness(checkpointHarness))
       throw new Error(
         checkpointHarness === 'cursor'
@@ -5210,8 +4636,6 @@ async function maybeRunAccountProviderPrompt(options: {
     throw new Error('session_id is required for builtin/agent-resume');
   }
   const schema = parseStructuredSchema(inputValues.structured_output_schema);
-  // Unlike Codex, Cursor's hook can deny every tool, so an authored `none` is
-  // honored rather than rejected or coerced to `read_only`.
   const permissionPreset = parsePermissionPreset(inputValues.permission_preset);
   validateStructuredOutputInputs(permissionPreset, schema);
   const prompt = applyPlanPromptRequirement(
@@ -5237,7 +4661,6 @@ async function maybeRunAccountProviderPrompt(options: {
   });
 }
 
-/** A commit or pull request helper's apply run needs at least this long. */
 const HOST_HELPER_APPLY_MIN_MS = 30_000;
 
 type AccountProviderHarness = 'cursor' | 'copilot' | 'opencode' | 'antigravity';
@@ -5253,11 +4676,6 @@ function isAccountProviderHarness(
   );
 }
 
-/**
- * One prompt turn on an account-provider host runner (Cursor, Copilot,
- * OpenCode, Google): the shared approvals, transcript redaction and log, and
- * result mapping that `agent-prompt` and host-run helper turns both use.
- */
 async function runAccountProviderTurn(options: {
   runStepOptions: RunStepOptions;
   harness: AccountProviderHarness;
@@ -5267,11 +4685,8 @@ async function runAccountProviderTurn(options: {
   resumeSessionId?: string;
   permissionPreset: ReturnType<typeof parsePermissionPreset>;
   thinkingLevel?: ReturnType<typeof parseThinkingEffort>;
-  /** A later turn of the same step appends to the step log. */
   appendTranscript?: boolean;
-  /** The runner's timeout; defaults to the step's whole timeout. */
   timeoutMs?: number;
-  /** Receives the runner's own result before redaction and mapping. */
   onRunnerResult?: (result: CodexPromptRunnerResult) => void;
   inputValues: Record<string, string>;
   pluginCollectionRuntime: {
@@ -5328,10 +4743,8 @@ async function runAccountProviderTurn(options: {
       `${harness === 'antigravity' ? 'Google' : harness === 'opencode' ? 'OpenCode' : harness === 'copilot' ? 'Copilot' : 'Cursor'} pipeline actions require a host ${harness === 'antigravity' ? 'Google' : harness === 'opencode' ? 'OpenCode' : harness === 'copilot' ? 'Copilot' : 'Cursor'} runtime; no runner was configured.`,
     );
   }
-  const transcriptSecretValues = getSecretValues(runStepOptions.secretEnv);
+  const transcriptSecretValues = await hostAgentSecretValues(runStepOptions);
   let streamedTranscriptLength = 0;
-  /** A required transcript transformation/persistence failure, recorded
-   * because the runners' `pushTranscriptLine` swallows callback exceptions. */
   let transcriptFailure: Error | undefined;
   const transcriptLog = await openHostRunnerTranscriptLog({
     runStepOptions,
@@ -5386,31 +4799,15 @@ async function runAccountProviderTurn(options: {
     childId: runStepOptions.childId,
     signal: runStepOptions.signal,
     secretValues: transcriptSecretValues,
+    ...(runStepOptions.secretEnv && { secretEnv: runStepOptions.secretEnv }),
     onTranscriptLine: (line) => {
-      // The count advances here so the not-yet-streamed remainder boundary stays
-      // right even when the work below fails; the line is consumed either way.
-      // What was wrong was treating the whole callback as best-effort:
-      // `pushTranscriptLine` swallows whatever this throws, so a failed masking or
-      // durable append silently dropped the record AND left the step reporting
-      // success. Masking and the log append are required and recorded; only the
-      // live emission is best-effort.
       streamedTranscriptLength += line.length + 1;
       try {
-        // Every host-runner transcript line is a single, complete
-        // `JSON.stringify` result (never a partial line split across calls),
-        // so this matches against each string token's DECODED value and
-        // splices the mask back in at the ORIGINAL serialized offsets, rather
-        // than matching the raw serialized text — see
-        // `redactSerializedJsonLine`'s doc comment for why that's required to
-        // avoid corrupting the JSON. Nothing is re-serialized, so a line with
-        // no match is passed through byte-for-byte.
         const redacted = `${redactSerializedJsonLine(line, transcriptSecretValues)}\n`;
         const logPosition = transcriptLog.append(redacted);
         try {
           transcriptLog.emit(redacted, logPosition);
-        } catch {
-          /* Live step output is a UI stream: best-effort by design. */
-        }
+        } catch {}
       } catch (error) {
         transcriptFailure ??=
           error instanceof Error ? error : new Error(String(error));
@@ -5432,25 +4829,10 @@ async function runAccountProviderTurn(options: {
     attempt,
     iteration,
     logMetadata,
-    // The exact same value set `onTranscriptLine` above used. Unlike the
-    // in-process worker/standalone subprocess seams, this omits an
-    // AI-Credits routing credential: `resolveActionAiCreditsEnv` returns
-    // `empty` for `provider === 'cursor'`, so there is no such secret value
-    // to redact on this path.
     secretValues: transcriptSecretValues,
   });
 }
 
-/**
- * A bundled helper action whose single model turn runs on the step's own
- * Codex or account-provider harness (CAN-6702). The turn uses the same host
- * runner, approvals, transcript log and failure mapping as `agent-prompt`
- * (without an agent recovery checkpoint, which only agent steps get, and
- * without the proxy-quota pause); on success the redacted result is written
- * for the action, which then runs as usual and applies its own output mapping
- * without calling Claude. Models on the Claude harness, including native
- * Ollama, keep their existing paths.
- */
 async function maybeRunHostHelperModelTurn(options: {
   runStepOptions: RunStepOptions;
   inputValues: Record<string, string>;
@@ -5487,11 +4869,8 @@ async function maybeRunHostHelperModelTurn(options: {
     uses === 'builtin/condenser'
       ? parseCondenseStrategy(inputValues.strategy)
       : undefined;
-  // The line-filter strategies run locally in the action; no model turn.
   if (strategy !== undefined && !condenserUsesModel(strategy)) return null;
-  // Rejected here as in the action, so invalid input costs no model turn.
   parseMaxTurns(inputValues.max_turns);
-  // Resolved like the action, which runs with the step's working directory.
   const textFile = inputValues.text_file;
   const text =
     textFile && textFile.trim().length > 0
@@ -5526,17 +4905,8 @@ async function maybeRunHostHelperModelTurn(options: {
   const schema = request.schema
     ? parseStructuredSchema(JSON.stringify(request.schema))
     : undefined;
-  // These helpers need no write tools, so their host turn never runs with
-  // more than read access. `none` stays as authored, except on Codex, which
-  // cannot disable native tools: there an authored `none` is refused and a
-  // defaulted one runs `read_only` (a composite that forwards a defaulted
-  // `none` into `with` is refused, as for agent-prompt). `plan` (which only
-  // means read-only for a helper) and every other preset run as `read_only`.
-  // `max_turns` does not apply to host runners.
   const parsedPreset = parsePermissionPreset(inputValues.permission_preset);
   if (harness === 'codex' && parsedPreset === 'none') {
-    // As for agent-prompt: Codex cannot disable native tools, so only an
-    // authored `none` is refused; a defaulted one runs read_only.
     const authored = runStepOptions.step.with?.permission_preset;
     if (
       authored !== undefined &&
@@ -5547,10 +4917,8 @@ async function maybeRunHostHelperModelTurn(options: {
   }
   const permissionPreset =
     parsedPreset === 'none' && harness !== 'codex' ? 'none' : 'read_only';
-  // The turn and the action share the step's single timeout.
   const deadlineAt = Date.now() + runStepOptions.step.timeout_minutes * 60_000;
   let runnerResult: CodexPromptRunnerResult | undefined;
-  // Set by a Codex turn only; account-provider runners route nothing.
   let codexRouting:
     | {
         aiCreditsRouted: boolean;
@@ -5580,9 +4948,7 @@ async function maybeRunHostHelperModelTurn(options: {
       ),
       resumeSessionId: undefined,
       systemPrompt: inputValues.system_prompt,
-      // Neither helper declares a thinking effort input.
       thinkingLevel: undefined,
-      // Helper turns never carry the step's Feed tools.
       ledgerAttempt: null,
       onRunnerResult: (value, invocation) => {
         runnerResult = value;
@@ -5609,12 +4975,8 @@ async function maybeRunHostHelperModelTurn(options: {
   if (result.status !== 'success') return { kind: 'done', result };
   if (runnerResult?.status !== 'success')
     throw new Error(`${actionName} did not receive a model result.`);
-  // One normalized redaction pass over the runner's own values, as the
-  // action applies to a Claude result, so the action's later pass finds
-  // nothing new (a second pass over masked text can miss overlapping values).
-  // The same set the transcript was redacted with.
   const secretValues =
-    codexRouting?.secretValues ?? getSecretValues(runStepOptions.secretEnv);
+    codexRouting?.secretValues ?? runSecretValues(runStepOptions);
   const resultFile = path.join(tempDir, 'host-helper-model-result.json');
   await fsp.writeFile(
     resultFile,
@@ -5636,7 +4998,6 @@ async function maybeRunHostHelperModelTurn(options: {
     kind: 'ready',
     resultFile,
     deadlineAt,
-    // The action calls no model; the turn's own routing is what it reports.
     aiCredits: codexRouting
       ? {
           ...hostHelperNoAiCredits(),
@@ -5653,12 +5014,6 @@ async function maybeRunHostHelperModelTurn(options: {
   };
 }
 
-/**
- * The model and harness a commit or pull request helper's turns run on when
- * that harness has a host runner, or null when the action calls its own
- * model (CAN-6702 stage 1b). The probe for the action's model input mirrors
- * the action's own input, preference and default chain.
- */
 function resolveHostHelperBatch(
   uses: string | undefined,
   policyProbes: readonly ModelPolicyProbe[],
@@ -5669,20 +5024,12 @@ function resolveHostHelperBatch(
     (candidate) => candidate.input === modelInput,
   );
   if (!probe) return null;
-  // Resolved like every other host-run path, so a global alias runs as its
-  // target.
   const model = resolveModelAlias(probe.probeModel);
   const harness = getExecutionHarnessForModel(model);
   if (harness !== 'codex' && !isAccountProviderHarness(harness)) return null;
   return { model, harness };
 }
 
-/**
- * A failed prepare run, carrying the failure origin and code the spawn or
- * process host classified it with (CAN-7118). It stays a plain `Error` by
- * name, so it is never an engine failure; the step's catch reads the two
- * fields, which it validates there.
- */
 class HostHelperPrepareError extends Error {
   readonly failureOrigin: unknown;
   readonly failureCode: unknown;
@@ -5697,23 +5044,6 @@ class HostHelperPrepareError extends Error {
   }
 }
 
-/**
- * Runs a commit or pull request helper's model turns on the host runner
- * (CAN-6702 stage 1b):
- *
- * 1. The action runs once with an executor-owned prepare file. It writes one
- *    request per repository that needs a model turn and makes no commit,
- *    push, pull request or model call.
- * 2. Each request runs as one read-only turn on the step's harness. The
- *    executor checks the step's deadline and a cancel before each turn and
- *    gives the runner only the time left; the runner enforces that timeout
- *    and the cancel signal during the turn. A failed, cancelled or timed-out
- *    turn ends the step here, and a result that arrives after a cancel is
- *    discarded, so the apply run never starts and nothing is committed,
- *    pushed or created.
- * 3. The redacted results are written to a private file; the caller hands it
- *    to the apply run, which refuses any repository whose request changed.
- */
 async function runHostHelperBatch(options: {
   runStepOptions: RunStepOptions;
   inputValues: Record<string, string>;
@@ -5742,7 +5072,6 @@ async function runHostHelperBatch(options: {
     }
 > {
   const { runStepOptions, tempDir, batch, deadlineAt } = options;
-  // The request carries its own system prompt; a step value must not add one.
   const turnInputValues = Object.fromEntries(
     Object.entries(options.inputValues).filter(
       ([key]) => key !== 'system_prompt',
@@ -5780,12 +5109,10 @@ async function runHostHelperBatch(options: {
   });
   if (runStepOptions.signal.aborted) throw new Error('The step was cancelled.');
   if (prepared.status !== 'success') {
-    // The prepare run's output belongs in the step log when it fails.
     await fsp
       .readFile(prepareLog, 'utf8')
       .then((text) => fsp.appendFile(options.logFile, text, 'utf8'))
       .catch(() => undefined);
-    // Its own timeout is the rest of the step's budget; report the step's.
     if (prepared.error === stepTimedOutMessage(prepareTimeoutMs))
       throw new Error(stepTimedOutMessage(stepTimeoutMs));
     throw new HostHelperPrepareError(
@@ -5795,8 +5122,6 @@ async function runHostHelperBatch(options: {
   }
   const prepareText = await fsp.readFile(prepareFile, 'utf8');
   const requests = parseHostHelperBatchRequests(prepareText);
-  // Repositories that need no model turn still recorded where they would
-  // push; apply refuses to push them anywhere else.
   const targets = parseHostHelperPreparedTargets(prepareText);
   const results: Array<{
     digest: string;
@@ -5809,8 +5134,6 @@ async function runHostHelperBatch(options: {
     accountProxyRouted: false,
   };
   let accountProxyConnectionId: string | undefined;
-  // Earlier turns' routing still happened when the batch ends early; the
-  // step reports it with the failure.
   const routingOutputs = (): Record<string, string> => ({
     ...(routing.aiCreditsRouted
       ? { [AI_CREDITS_ROUTED_OUTPUT_KEY]: 'true' }
@@ -5848,8 +5171,6 @@ async function runHostHelperBatch(options: {
           prompt: request.userMessage,
           systemPrompt: request.systemPrompt,
           schema,
-          // These turns only read the request; Codex cannot disable its native
-          // tools, so the closest it gets is read_only.
           permissionPreset: 'read_only',
           fastMode: resolveCodexStepFastMode(
             undefined,
@@ -5875,7 +5196,6 @@ async function runHostHelperBatch(options: {
           inputValues: turnInputValues,
           harness: batch.harness,
           resolvedModel: batch.model,
-          // Account-provider runners take one prompt; the system prompt leads.
           prompt: `${request.systemPrompt}\n\n${request.userMessage}`,
           schema,
           permissionPreset: 'read_only',
@@ -5897,9 +5217,7 @@ async function runHostHelperBatch(options: {
         };
       if (runnerResult?.status !== 'success')
         throw new Error('The helper did not receive a model result.');
-      // One normalized redaction pass, with the set the transcript used.
-      const secretValues =
-        turnSecretValues ?? getSecretValues(runStepOptions.secretEnv);
+      const secretValues = turnSecretValues ?? runSecretValues(runStepOptions);
       results.push({
         digest: request.digest,
         rawText: redactWorkerSecretValues(runnerResult.rawText, secretValues),
@@ -5916,8 +5234,6 @@ async function runHostHelperBatch(options: {
     if (runStepOptions.signal.aborted)
       throw new Error('The step was cancelled.');
     if (remainingMs() <= 0) throw new Error(stepTimedOutMessage(stepTimeoutMs));
-    // Apply commits, pushes and creates pull requests; it is not started with
-    // too little time to finish one repository.
     if (remainingMs() < HOST_HELPER_APPLY_MIN_MS)
       throw new Error(
         `Less than ${String(HOST_HELPER_APPLY_MIN_MS / 1000)} seconds of the step's timeout were left after the model turns, so nothing was committed, pushed or created. Raise the step's timeout_minutes, then run it again.`,
@@ -5949,7 +5265,6 @@ async function runHostHelperBatch(options: {
   return {
     kind: 'ready',
     resultsFile,
-    // The action calls no model; the turns' own routing is what it reports.
     aiCredits: {
       ...hostHelperNoAiCredits(),
       routed: routing.aiCreditsRouted,
@@ -5960,408 +5275,6 @@ async function runHostHelperBatch(options: {
         : {}),
     },
   };
-}
-
-async function maybeRunAgentPromptWorker(options: {
-  action: ResolvedActionRuntime;
-  /** The step ran through the account proxy; see `buildAgentRecoveryStepResult`. */
-  accountProxyRouted?: boolean;
-  accountProxyConnectionId?: string;
-  runStepOptions: RunStepOptions;
-  inputValues: Record<string, string>;
-  pluginCollectionRuntime: {
-    env: Record<string, string>;
-    mcpServers: Record<string, unknown>;
-    hasLocalClaudePlugins: boolean;
-    selections?: ChatTabPluginSelections;
-    claudeModAdmission?: ClaudeModAdmissionLaunch;
-  };
-  effectiveCwd: string;
-  tempDir: string;
-  logFile: string;
-  startedAt: string;
-  stepId: string;
-  attempt: number;
-  iteration: number;
-  logMetadata: StepLogMetadata;
-  claudeEnvOverride?: Record<string, string>;
-  aiCreditsRouteSessionId?: string;
-  secretValues?: readonly string[];
-  /** The step's open Ledger attempt; the worker's route serves it. */
-  ledgerAttempt?: PipelineLedgerAttempt | null;
-}): Promise<StepResult | null> {
-  const {
-    runStepOptions,
-    inputValues,
-    pluginCollectionRuntime,
-    effectiveCwd,
-    tempDir,
-    logFile,
-    startedAt,
-    stepId,
-    attempt,
-    iteration,
-    logMetadata,
-    claudeEnvOverride,
-    aiCreditsRouteSessionId,
-    secretValues = [],
-    ledgerAttempt,
-  } = options;
-  const isResume = runStepOptions.step.uses === 'builtin/agent-resume';
-  if (
-    (runStepOptions.step.uses !== 'builtin/agent-prompt' && !isResume) ||
-    !runStepOptions.agentTerminalMode ||
-    !runStepOptions.runtime.agentPromptWorker
-  ) {
-    return null;
-  }
-  const resolvedModel = resolveExplicitAgentModel(inputValues.model);
-  // Worker mode is Claude-only. A resume with no explicit model continues the
-  // (Claude) session it was given, mirroring the SDK runner which tries Claude
-  // first for model-less resume; an explicit non-Claude model bails to the SDK.
-  if (
-    resolvedModel &&
-    (recoveryCheckpointForStep(runStepOptions)?.harness ??
-      getExecutionHarnessForModel(resolvedModel)) !== 'claude'
-  ) {
-    return null;
-  }
-  // Resume continues an existing on-disk Claude session via `--resume`, so a
-  // valid prior session id is required; without one, fall back to the SDK (whose
-  // runner emits the canonical "session_id is required" error).
-  const rawSessionId =
-    isResume && typeof inputValues.session_id === 'string'
-      ? inputValues.session_id.trim()
-      : '';
-  const resumeSessionId = rawSessionId.length > 0 ? rawSessionId : undefined;
-  if (isResume && !resumeSessionId) {
-    return null;
-  }
-  if (pluginCollectionRuntime.hasLocalClaudePlugins) {
-    return null;
-  }
-  if (runStepOptions.signal.aborted) {
-    return createStepResult({
-      ...logMetadata,
-      status: 'cancelled',
-      conclusion: 'cancelled',
-      outcome: 'cancelled',
-      started_at: startedAt,
-      completed_at: new Date().toISOString(),
-      outputs: {},
-      dynamic_env: {},
-      log_file: logFile,
-      agentTerminalMode: true,
-    });
-  }
-
-  const schema = parseStructuredSchema(inputValues.structured_output_schema);
-  const requestedMaxTurns = parseMaxTurns(inputValues.max_turns);
-  const maxTurns = schema ? Math.max(requestedMaxTurns, 2) : requestedMaxTurns;
-  const thinkingLevel = parseThinkingEffort(inputValues.thinking_effort);
-  const settingSources = parseSettingSources(inputValues.setting_sources);
-  const permissionPreset = parsePermissionPreset(inputValues.permission_preset);
-  validateStructuredOutputInputs(permissionPreset, schema);
-  const prompt = applyPlanPromptRequirement(
-    await resolvePrompt({
-      prompt: inputValues.prompt,
-      promptFile: inputValues.prompt_file,
-    }),
-    permissionPreset,
-  );
-  const result = await runStepOptions.runtime.agentPromptWorker.runAgentPrompt({
-    cwd: effectiveCwd,
-    prompt,
-    // Global Instructions (Instructions settings), pipelines section — terminal
-    // worker mode composes the block here; subprocess mode composes it inside
-    // the agent-prompt runner from INPUT_SYSTEM_PROMPT + the same env var.
-    systemPrompt: isResume
-      ? inputValues.system_prompt
-      : appendPipelineLedgerInstructions(
-          appendUserOverallPreferencesBlock(
-            inputValues.system_prompt,
-            buildPipelineGlobalInstructionsBlock(
-              getBrandEnv(
-                runStepOptions.env,
-                'PREF_GLOBAL_INSTRUCTIONS_PIPELINES',
-              ),
-              {
-                harness: resolvedModel
-                  ? (getProviderForModel(resolvedModel) ?? 'claude')
-                  : 'claude',
-                model: resolvedModel ?? '',
-              },
-            ),
-          ),
-          ledgerAttempt,
-        ),
-    schema,
-    resumeSessionId,
-    model: resolvedModel,
-    thinkingLevel,
-    permission: mapWorkerPermission(permissionPreset, schema !== undefined),
-    // Built-in presets do not constrain selected MCP servers. Keep those
-    // calls under restrictive approval handling unless the pipeline author
-    // explicitly selected the blanket dangerous_all posture.
-    approvalMode: permissionPreset === 'dangerous_all' ? 'full-access' : 'auto',
-    settingSources,
-    maxTurns,
-    mcpServers: pluginCollectionRuntime.mcpServers,
-    // The worker terminal decides admission itself, in its own environment
-    // (the step's decision read the Node step child's config folder). It
-    // only runs with no local Claude plugins, so nothing selected is lost.
-    claudeEnvOverride,
-    ...(ledgerAttempt ? { ledgerAttemptKey: ledgerAttempt.attemptKey } : {}),
-    aiCreditsRouteSessionId,
-    projectId: runStepOptions.projectId,
-    worktreeId: runStepOptions.worktreeId,
-    executionId: runStepOptions.executionId,
-    jobId: runStepOptions.jobId,
-    stepId,
-    attempt,
-    childId: runStepOptions.childId,
-    stepLabel: runStepOptions.step.name ?? stepId,
-    signal: runStepOptions.signal,
-    linkTarget: {
-      page: 'pipelines',
-      kind: 'pipeline-execution',
-      projectId: runStepOptions.projectId,
-      worktreeId: runStepOptions.worktreeId,
-      pipelineExecutionId: runStepOptions.executionId,
-    },
-    onWorkerStarted: async (workerId) => {
-      await runStepOptions.onRunningStepPatch?.(stepId, {
-        workerId,
-        agentTerminalMode: true,
-        workerQueued: false,
-      });
-    },
-    onWorkerQueued: async (workerId) => {
-      await runStepOptions.onRunningStepPatch?.(stepId, {
-        workerId,
-        agentTerminalMode: true,
-        workerQueued: true,
-      });
-    },
-  });
-  // The Claude in-process worker's `result.transcript` is itself
-  // `JSON.stringify`'d JSONL built by `normalizeClaudeTerminalTranscriptToSdkJsonl`
-  // / `serializeTranscript` upstream (`claude-worker-session-service.ts`),
-  // exactly like the Codex/Cursor host-runner interceptors' transcript
-  // lines — each line is a complete, whole `JSON.stringify` result (never a
-  // partial line; `agent-prompt.test.ts` pins that for multi-line and
-  // terminal-control text, and every failure path sends ''), so this matches against each string token's DECODED
-  // value and splices the mask back in at that token's ORIGINAL serialized
-  // offsets, rather than matching the raw serialized text; a
-  // raw substring pass here (even one expanded with escaped variants) can
-  // coincidentally match part of the JSON's own escape sequences or
-  // structural delimiters and corrupt otherwise-valid JSON — see
-  // `redactSerializedJsonLine`'s doc comment. `result.transcript` always
-  // ends with exactly one trailing `\n` (see `serializeTranscript`), so the
-  // final empty segment from splitting on `\n` is left untouched.
-  const transcriptWorkerLines = result.transcript.split('\n');
-  const redactedTranscript = transcriptWorkerLines
-    .map((line, index) =>
-      index === transcriptWorkerLines.length - 1 && line.length === 0
-        ? line
-        : redactSerializedJsonLine(line, secretValues),
-    )
-    .join('\n');
-  const recovery = runStepOptions.recovery ?? 0;
-  const workerOutputIdentity = {
-    executionId: runStepOptions.executionId,
-    jobId: runStepOptions.jobId,
-    jobName: runStepOptions.jobName ?? runStepOptions.jobId,
-    stepId,
-    stepName: runStepOptions.step.name ?? stepId,
-    attempt,
-    iteration,
-    ...(recovery > 0 ? { recovery } : {}),
-  };
-  if (result.status !== 'success') {
-    invalidateStepLogGeneration(logFile);
-    await fsp.writeFile(logFile, redactedTranscript, 'utf8');
-    const logPosition = commitWholeStepLog(logFile, redactedTranscript);
-    if (redactedTranscript.length > 0) {
-      runStepOptions.onStepOutput?.({
-        ...workerOutputIdentity,
-        stream: 'stdout',
-        data: redactedTranscript,
-        logPosition,
-      });
-    }
-    // Mirrors finishHostRunnerStep's redaction of the same two fields on the
-    // Codex/Cursor host-runner path: result.failure.message and
-    // classification.diagnostic_message are agent-authored text that can echo
-    // a pipeline secret, and classifyAgentFailure only applies shape-based
-    // redactSecrets() to the diagnostic message, which by design cannot catch
-    // an arbitrary configured secret value.
-    const redactedFailureMessage = redactWorkerSecretValues(
-      result.failure.message,
-      secretValues,
-    );
-    if (
-      result.status === 'cancelled' &&
-      !isShutdownSignal(runStepOptions.signal)
-    ) {
-      return createStepResult({
-        ...logMetadata,
-        status: 'cancelled',
-        conclusion: 'cancelled',
-        outcome: 'cancelled',
-        started_at: startedAt,
-        completed_at: new Date().toISOString(),
-        error: redactedFailureMessage,
-        log_file: logFile,
-        agentTerminalMode: true,
-        workerId: result.workerId,
-      });
-    }
-    const metadataFile = path.join(tempDir, 'agent-failure.json');
-    const redactedClassification = result.failure.classification
-      ? {
-          ...result.failure.classification,
-          diagnostic_message: redactWorkerSecretValues(
-            result.failure.classification.diagnostic_message,
-            secretValues,
-          ),
-        }
-      : undefined;
-    const metadata = {
-      ...result.failure,
-      message: redactedFailureMessage,
-      ...(redactedClassification
-        ? { classification: redactedClassification }
-        : {}),
-      transcript_file: logFile,
-    };
-    await fsp.writeFile(
-      metadataFile,
-      `${JSON.stringify(metadata, null, 2)}\n`,
-      'utf8',
-    );
-    const failedResult: CompletedProcessResult = {
-      status: 'failure',
-      conclusion: 'failure',
-      outcome: 'failure',
-      exit_code: 1,
-      error: redactedFailureMessage,
-      outputs: {
-        agent_failure_metadata_file: metadataFile,
-        agent_failure_transcript_file: logFile,
-      },
-      dynamic_env: {},
-      log_file: logFile,
-    };
-    const recoveryResult = await buildAgentRecoveryStepResult({
-      result: failedResult,
-      shutdown: isShutdownSignal(runStepOptions.signal),
-      step: runStepOptions.step,
-      tempDir,
-      executionDir: path.join(
-        runStepOptions.runtime.executionsDir,
-        runStepOptions.executionId,
-      ),
-      attempt,
-      iteration: runStepOptions.iteration ?? 1,
-      jobId: runStepOptions.jobId,
-      stepId,
-      model: logMetadata.agent_model,
-      childId: runStepOptions.childId,
-      priorAgentActivity:
-        recoveryCheckpointForStep(runStepOptions)?.had_agent_activity === true,
-      accountProxyRouted: options.accountProxyRouted === true,
-      accountProxyConnectionId: options.accountProxyConnectionId,
-    });
-    const publicOutputs = sanitizeAgentFailureOutputKeys(failedResult.outputs);
-    return createStepResult({
-      ...failedResult,
-      ...(recoveryResult ?? {}),
-      outputs: recoveryResult?.outputs ?? publicOutputs,
-      ...logMetadata,
-      started_at: startedAt,
-      completed_at: new Date().toISOString(),
-      agentTerminalMode: true,
-      workerId: result.workerId,
-    });
-  }
-  const redactedWorkerRawText = redactWorkerSecretValues(
-    result.rawText,
-    secretValues,
-  );
-  // The worker never streamed into this log, so replacing it with the whole
-  // transcript starts a new generation.
-  invalidateStepLogGeneration(logFile);
-  const outputs = await writeWorkerAgentOutputs({
-    tempDir,
-    logFile,
-    sessionId: result.sessionId,
-    transcript: redactedTranscript,
-    rawText: redactedWorkerRawText,
-    // A multi-line secret echoed verbatim only exact-matches before
-    // normalizing collapses its internal newlines, while a secret whose
-    // internal whitespace the agent reformatted only exact-matches after
-    // normalizing reconstitutes it. `redactNormalizedText` closes both in
-    // one pass by matching the normalized text against the value list
-    // expanded with each value's own normalized form, rather than
-    // sequential redact passes that can leak when two configured values
-    // share a whitespace-differing prefix/suffix (see its doc comment).
-    textResponse: redactNormalizedText(result.rawText, secretValues),
-    structured: redactWorkerStructuredValue(result.structured, secretValues),
-    proposedPlan:
-      result.proposedPlan === undefined
-        ? undefined
-        : redactWorkerSecretValues(result.proposedPlan, secretValues),
-  });
-  const transcriptPosition = commitWholeStepLog(logFile, redactedTranscript);
-  if (redactedTranscript.length > 0) {
-    runStepOptions.onStepOutput?.({
-      ...workerOutputIdentity,
-      stream: 'stdout',
-      data: redactedTranscript,
-      logPosition: transcriptPosition,
-    });
-  }
-  if ((result.projectedMessages?.length ?? 0) > 0) {
-    // `redactWorkerStructuredValue` already redacts every real leaf value
-    // and key structurally, and `type` below is a fixed literal, never
-    // agent-authored data — so nothing here can still carry an unredacted
-    // secret. Do NOT run a second `redactWorkerSecretValues` pass over the
-    // JSON.stringify'd result: a configured secret can be a literal
-    // substring of the *serialized* text (spanning real leaf content and
-    // JSON structural characters like a closing quote, comma, or key) without
-    // being the value or key of any actual leaf, so a naive substring pass
-    // here can corrupt the JSON's syntax or silently swallow a property that
-    // was never actually a match — a transport-breaking bug, not a security
-    // fix, since the structural pass has already covered every real leak
-    // surface.
-    const redactedProjectedMessages = redactWorkerStructuredValue(
-      result.projectedMessages,
-      secretValues,
-    );
-    // Emitted but never persisted, so it carries no log position.
-    runStepOptions.onStepOutput?.({
-      ...workerOutputIdentity,
-      stream: 'stdout',
-      data: `${JSON.stringify({
-        type: 'claude_terminal_projected_messages',
-        messages: redactedProjectedMessages,
-      })}\n`,
-    });
-  }
-  return createStepResult({
-    ...logMetadata,
-    status: 'success',
-    conclusion: 'success',
-    outcome: 'success',
-    started_at: startedAt,
-    completed_at: new Date().toISOString(),
-    outputs,
-    dynamic_env: {},
-    log_file: logFile,
-    agentTerminalMode: true,
-    workerId: result.workerId,
-  });
 }
 
 function resolveStepLogMetadata(
@@ -6378,9 +5291,6 @@ function resolveStepLogMetadata(
     return {};
   }
 
-  // Fan-out wrappers are counted as agent work by action ref, but emit an
-  // aggregate report rather than a transcript, so they must not advertise
-  // `agent` on the step result. See FANOUT_AGENT_ACTIONS.
   if (step.uses && FANOUT_AGENT_ACTIONS.has(step.uses)) {
     return {};
   }
@@ -6411,9 +5321,6 @@ function resolveStepLogMetadata(
               ? 'claude'
               : getProviderForModel(agentModel);
       const executionHarness = getExecutionHarnessForModel(agentModel);
-      // Cursor is headless-capable through its own host runner
-      // (`maybeRunAccountProviderPrompt`), unlike the chat-only harness
-      // `requireHeadlessHarness` otherwise rejects.
       metadata.agent_harness = isNativeOnlyHarness(executionHarness)
         ? executionHarness
         : requireHeadlessHarness(executionHarness);
@@ -6435,7 +5342,6 @@ function resolveStepLogMetadata(
   }
 
   if (CLAUDE_ONLY_AGENT_ACTIONS.has(step.uses)) {
-    // A helper whose turn runs on its own host runner reports that provider.
     const helperModel = HOST_HELPER_MODEL_ACTIONS.has(step.uses)
       ? resolveExplicitAgentModel(inputValues.model)
       : undefined;
@@ -6472,9 +5378,6 @@ async function resolveActionOllamaEnv(
   action: ResolvedActionRuntime | undefined,
   runtime: ExecutionRuntime,
   resolvedInputValues?: Record<string, string>,
-  // Ollama only ever routes through the Claude harness; a Cursor-managed
-  // captured harness (from a recovery checkpoint) falls through the
-  // `harness !== 'claude'` guard below like any other non-Claude harness.
   capturedHarness?: ModelHarness,
 ): Promise<Record<string, string>> {
   if (!action || !step.uses || !MODEL_AWARE_AGENT_ACTIONS.has(step.uses)) {
@@ -6508,18 +5411,6 @@ async function resolveActionOllamaEnv(
   return invocation.envOverride ?? {};
 }
 
-/**
- * Pure builder that turns a resolved AI Credits routing override into the
- * subprocess env layer + secret values. Kept separate from the async action
- * resolution so it is directly unit-testable (mirrors `applyClaudeMockPipelineEnv`).
- *
- * The returned `env` MUST be merged *after* `buildSafeProcessEnv()` so direct
- * gateway credentials and broker auth placeholders survive the sensitive-key
- * sanitizer. It carries the proxy env, a brand-managed model-override var, and
- * — for Codex — the provider-config JSON the action subprocess parses back.
- * `secretValues` carries any value-bearing direct credentials for log redaction;
- * parent-brokered terminal workers receive no reusable account credential.
- */
 export function buildAiCreditsActionEnv(
   override: PipelineAiCreditsRoutingOverride,
 ): { env: Record<string, string>; secretValues: string[] } {
@@ -6535,23 +5426,11 @@ export function buildAiCreditsActionEnv(
   return { env, secretValues: getSecretValues(override.env) };
 }
 
-/**
- * Triggers that run with no user present, so a step must not spend AI Credits
- * merely because there is no native login (ECW-9091 review round 7). Everything
- * else — including an unset source — keeps the interactive default, so a
- * credits-only user running a pipeline by hand is unaffected.
- */
 const UNATTENDED_INITIATION_SOURCES: ReadonlySet<string> = new Set([
   'automation',
   'hook',
 ]);
 
-/**
- * Build the per-step AI Credits routing context: which workspace's Environments
- * apply, whether this trigger may fall back to credits without a native login,
- * and the parent-owned route that must be revoked when the provider invocation
- * settles.
- */
 function buildStepAiCreditsRoutingContext(
   options: RunStepOptions,
 ): PipelineAiCreditsRoutingContext {
@@ -6584,7 +5463,6 @@ function buildStepAiCreditsRoutingContext(
   };
 }
 
-/** A host-run helper's action calls no model, so it routes nothing. */
 function hostHelperNoAiCredits(): Awaited<
   ReturnType<typeof resolveActionAiCreditsEnv>
 > {
@@ -6597,16 +5475,6 @@ function hostHelperNoAiCredits(): Awaited<
   };
 }
 
-/**
- * Resolve gateway routing for every bundled provider-backed action step.
- * Returns empty when routing does not apply (native path), the runtime has no
- * routing bridge (tests/headless), or the step is not provider-backed;
- * otherwise delegates to {@link buildAiCreditsActionEnv}.
- *
- * Exported only for direct unit testing (mirrors `resolvePipelineModelInputs`
- * below) — every production call site still goes through the one call in
- * `runStep`.
- */
 export async function resolveActionAiCreditsEnv(
   step: NormalizedStep,
   action: ResolvedActionRuntime | undefined,
@@ -6620,7 +5488,6 @@ export async function resolveActionAiCreditsEnv(
   secretValues: string[];
   routed: boolean;
   modelGatewayRouted: boolean;
-  /** The step owns an account proxy route, released like an AI Credits one. */
   accountProxyRouted: boolean;
   accountProxyConnectionId?: string;
   model?: string;
@@ -6653,13 +5520,6 @@ export async function resolveActionAiCreditsEnv(
   const modelHarness = agentModel
     ? getExecutionHarnessForModel(agentModel)
     : undefined;
-  // Both non-Claude harnesses, not just Codex. The `codex` half is pre-existing;
-  // `cursor` was missing, so a direct-Claude action authored with a Cursor model
-  // handed that model straight to the Claude SDK and failed downstream with
-  // whatever the SDK made of an unknown name. The design doc credited
-  // `getModelProviderInput` with guarding these actions, but that helper has
-  // exactly one caller (`agent-prompt/runner.ts`), which the executor
-  // intercepts first — so nothing was guarding them.
   if (
     directClaude &&
     (modelHarness === 'codex' || isNativeOnlyHarness(modelHarness))
@@ -6683,7 +5543,6 @@ export async function resolveActionAiCreditsEnv(
     : (capturedHarness ??
       modelHarness ??
       (routingProbe?.source === 'provider-default' ? 'claude' : undefined));
-  // OpenCode owns its managed inference lease in the turn host.
   if (provider === 'opencode' && runtime.opencodePromptRunner) return empty;
   if (!runtime.resolveAiCreditsRouting) {
     if (gatewayOnly) {
@@ -6696,12 +5555,6 @@ export async function resolveActionAiCreditsEnv(
   if (!provider) {
     return empty;
   }
-  // Cursor bills only through the user's own Cursor account; there is no
-  // AI-credits routing concept for it. Every other call site already keeps
-  // 'cursor' out of `capturedHarness` (see :3809/:4579/:4703), but `provider`
-  // can still resolve to 'cursor' via `modelHarness`/`routingProbe` here, and
-  // `requireHeadlessHarness` throws for 'cursor' — treat it as "no routing"
-  // instead, matching those call sites' cursor handling.
   if (isNativeOnlyHarness(provider)) {
     return empty;
   }
@@ -6719,8 +5572,6 @@ export async function resolveActionAiCreditsEnv(
     return empty;
   }
   if (override.accountProxyRouted) {
-    // The proxy serves the model the step asked for; nothing here is AI
-    // Credits, so the step keeps its native model and thinking levels.
     return {
       ...empty,
       env: { ...override.env },
@@ -6808,18 +5659,35 @@ async function runCompositeAction(
     options.step,
     compositeRuns.steps,
   );
-  const stepContext: Record<
-    string,
-    { outputs: Record<string, string>; outcome?: string; conclusion?: string }
-  > = {};
-  const dynamicEnv: Record<string, string> = {};
+  const progress = openActionProgress(options, compositeRuns.steps);
+  if (!progress)
+    return {
+      ...createStepResult({
+        ...options.logMetadata,
+        status: 'paused',
+        started_at: startedAt,
+        log_file: options.logFile,
+      }),
+      ...waitingStep(ACTION_CANNOT_CONTINUE, options),
+    };
+  const { steps: stepContext, dynamicEnv } = progress;
+  const actionPath = options.actionPath ?? options.step.id;
+  const earlierSteps = options.earlierSteps && [...options.earlierSteps];
+  const noteEarlierStep = (stepId: string): void => {
+    const outcome = stepContext[stepId]?.outcome;
+    if (outcome === 'skipped') return;
+    earlierSteps?.push({
+      actionPath: `${actionPath}/${stepId}`,
+      failed: outcome === 'failure',
+    });
+  };
 
   const buildCompositeOutputs = (): Record<string, string> =>
     Object.fromEntries(
       Object.entries(action.definition.outputs ?? {}).map(([name, output]) => [
         name,
         output.value
-          ? interpolateExpression(
+          ? interpolateKeptText(
               output.value,
               buildExpressionContext({
                 env: cascadeEnv(compositeEnv, dynamicEnv),
@@ -6837,6 +5705,10 @@ async function runCompositeAction(
     );
 
   for (const nestedStep of normalizedSteps) {
+    if (progress.isFinished(nestedStep.id)) {
+      noteEarlierStep(nestedStep.id);
+      continue;
+    }
     const expressionContext = buildExpressionContext({
       env: cascadeEnv(compositeEnv, dynamicEnv),
       inputs: inputValues,
@@ -6881,9 +5753,17 @@ async function runCompositeAction(
     await fsp.appendFile(options.logFile, `[run] ${nestedStep.id}\n`, 'utf8');
     const nestedResult = await runStep({
       ...options,
+      ...progress.optionsFor(nestedStep.id),
       step: resolvedNestedStep,
+      readChildInput: childStepInputReader(
+        nestedStep,
+        expressionContext,
+        options.readChildInput,
+      ),
       env: cascadeEnv(compositeEnv, dynamicEnv, resolvedNestedStep.env),
       parentStepId: `${options.step.id}/${nestedStep.id}`,
+      actionPath: `${actionPath}/${nestedStep.id}`,
+      earlierSteps,
       depth: (options.depth ?? 0) + 1,
       jobContext: options.jobContext,
     });
@@ -6893,6 +5773,7 @@ async function runCompositeAction(
       outcome: nestedResult.outcome,
       conclusion: nestedResult.conclusion,
     };
+    noteEarlierStep(nestedStep.id);
     Object.assign(dynamicEnv, nestedResult.dynamic_env);
 
     if (nestedResult.status === 'paused') {
@@ -6913,7 +5794,7 @@ async function runCompositeAction(
             },
           }
         : undefined;
-      return createStepResult({
+      const paused = createStepResult({
         ...nestedResult,
         ...options.logMetadata,
         status: 'paused',
@@ -6923,9 +5804,21 @@ async function runCompositeAction(
         dynamic_env: dynamicEnv,
         log_file: options.logFile,
         pause_reason: pauseReason,
-        pause_reasons: pauseReason ? [pauseReason] : undefined,
+        pause_reasons: pauseReason
+          ? [pauseReason]
+          : nestedResult.pause_reasons?.map((reason) => ({
+              ...reason,
+              source: { ...reason.source, step_id: options.step.id },
+            })),
         agent_recovery: agentRecovery,
       });
+      return nestedResult.pause_requested
+        ? {
+            ...paused,
+            pause_requested: true,
+            input_request: nestedResult.input_request,
+          }
+        : paused;
     }
 
     if (nestedResult.conclusion === 'cancelled') {
@@ -6955,8 +5848,11 @@ async function runCompositeAction(
         error: nestedResult.error,
         failure_origin: nestedResult.failure_origin,
         failure_code: nestedResult.failure_code,
-        // A composite's own step the gate refused is the composite's reason.
         bot_mode_block: nestedResult.bot_mode_block,
+        credits_refusal: nestedResult.credits_refusal,
+        failed_child_execution_id:
+          nestedResult.failed_child_execution_id ??
+          nestedResult.child_execution_id,
         log_file: options.logFile,
       });
     }
@@ -7039,6 +5935,8 @@ async function runCompositeAction(
         log_file: options.logFile,
       });
     }
+
+    await progress.save();
   }
 
   const outputs = buildCompositeOutputs();
@@ -7056,21 +5954,29 @@ async function runCompositeAction(
   });
 }
 
-/** A step's open Ledger attempt, shared by `runStep` and its body. */
 interface StepLedgerState {
   attempt: PipelineLedgerAttempt | null;
   failureCode?: ReturnType<typeof executionFailureCode>;
+  launchSecretsUnreadReason?: string;
+  readonly launchSecretsUnread: Set<keyof typeof LAUNCH_SECRETS_UNREAD_NOTES>;
 }
 
+const LAUNCH_SECRETS_UNREAD_NOTES = {
+  review_withheld: "This step couldn't post reviews.",
+  text_unmasked: 'They may not be hidden in the text this step posted.',
+  log_unmasked: 'They may not be hidden in this log.',
+} as const;
+
 export async function runStep(options: RunStepOptions): Promise<StepResult> {
-  const ledger: StepLedgerState = { attempt: null };
+  const ledger: StepLedgerState = {
+    attempt: null,
+    launchSecretsUnread: new Set(),
+  };
   let result: StepResult | undefined;
   try {
     result = await runStepBody(options, ledger);
     if (ledger.failureCode !== undefined) {
       const code = ledger.failureCode;
-      // Native transcript writers can replace the log. Append only after
-      // they finish. Logging is best effort; the host already has the code.
       await fsp
         .appendFile(
           result.log_file ?? '',
@@ -7079,24 +5985,114 @@ export async function runStep(options: RunStepOptions): Promise<StepResult> {
         )
         .catch(() => {});
     }
-    // The attempt's session is recorded, so resuming its checkpoint keeps it.
+    if (ledger.launchSecretsUnread.size > 0 && result.log_file) {
+      await fsp
+        .appendFile(
+          result.log_file,
+          `[secrets] Couldn't read the secrets an earlier agent step used. ${[...ledger.launchSecretsUnread].map((note) => LAUNCH_SECRETS_UNREAD_NOTES[note]).join(' ')}\n`,
+          'utf8',
+        )
+        .catch((error: unknown) => {
+          reportExecutionEngineError(options.runtime, error, 'launch_secrets');
+        });
+    }
     return ledger.attempt === null
       ? result
       : { ...result, ledger_agent_session_id: ledger.attempt.agentSessionId };
   } finally {
-    // The attempt's route and binding end with its run. A pause revokes them
-    // as well; only resuming the same checkpoint opens them again.
     ledger.attempt?.close(pipelineLedgerAttemptOutcome(result));
   }
 }
 
-/**
- * Opens the Agent Ledger tools of an agent step's attempt when the host
- * exposes them: one of the five agent actions, on a route with tool support,
- * with a host Ledger route, recording to its task or its owner's global
- * Ledger. Null otherwise (`resolvePipelineLedgerAgent` names why), and then
- * the step runs exactly as it would without the Ledger.
- */
+async function recoverLaunchPlace(
+  options: RunStepOptions,
+  cwd: string,
+  place: PipelineLaunchPlace,
+): Promise<void> {
+  const {
+    admitDisplacedClaudeLaunch: admit,
+    readAgentEnvironmentSecretValues,
+  } = options.runtime;
+  if (place.runtime === 'pipeline') {
+    if (!readAgentEnvironmentSecretValues)
+      throw new Error(
+        `${BRAND.displayName} can't read the environment variables that step used here.`,
+      );
+    const values = await readAgentEnvironmentSecretValues(
+      place.project_id === undefined ? {} : { projectId: place.project_id },
+    );
+    await options.launchSecrets.add(place, secretRedactionValues(values));
+    return;
+  }
+  if (!admit)
+    throw new DisplacedClaudeLaunchRefusedError(
+      'host_gate_unavailable',
+      'workflow_step',
+    );
+  const launch = await admit({
+    site: 'workflow_step',
+    ...(place.project_id !== undefined ? { projectId: place.project_id } : {}),
+    ...(place.worktree_id !== undefined
+      ? { worktreeId: place.worktree_id }
+      : {}),
+    cwd,
+    fullAccess: true,
+    inProcessToolGuard: false,
+    executionId: options.executionId,
+  });
+  if (launch.projectId !== place.project_id)
+    throw new DisplacedClaudeLaunchRefusedError(
+      'host_gate_unavailable',
+      'workflow_step',
+    );
+  const { values } = await readLaunchSecretValues(launch);
+  await options.launchSecrets.add(place, values);
+}
+
+async function readUnreadLaunchSecrets(
+  options: RunStepOptions,
+  cwd: string,
+): Promise<string | undefined> {
+  const { launchSecrets, runtime, signal } = options;
+  const reasons = await Promise.all(
+    launchSecrets.unreadPlaces.map((place) =>
+      untilCallAborted(recoverLaunchPlace(options, cwd, place), signal).then(
+        () => undefined,
+        (error: unknown) => {
+          if (!signal.aborted && launchSecrets.firstFailure(place))
+            reportExecutionEngineError(runtime, error, 'launch_secrets');
+          return error instanceof Error ? error.message : '';
+        },
+      ),
+    ),
+  );
+  return reasons.find((reason) => reason !== undefined);
+}
+
+async function unreadLaunchSecretsReason(
+  options: RunStepOptions,
+  cwd: string,
+  ledger: StepLedgerState,
+): Promise<string | undefined> {
+  ledger.launchSecretsUnreadReason ??= await readUnreadLaunchSecrets(
+    options,
+    cwd,
+  );
+  return ledger.launchSecretsUnreadReason;
+}
+
+async function launchSecretsRecovered(
+  options: RunStepOptions,
+  cwd: string,
+  ledger: StepLedgerState,
+  unread: keyof typeof LAUNCH_SECRETS_UNREAD_NOTES,
+): Promise<boolean> {
+  const reason = await unreadLaunchSecretsReason(options, cwd, ledger);
+  if (reason === undefined) return true;
+  ledger.launchSecretsUnread.add(unread);
+  return false;
+}
+
 async function openStepLedgerAttempt(
   options: RunStepOptions,
   facts: {
@@ -7106,6 +6102,7 @@ async function openStepLedgerAttempt(
     stepId: string;
     attempt: number;
     iteration: number;
+    cwd: string;
   },
   ledger: StepLedgerState,
 ): Promise<PipelineLedgerAttempt | null> {
@@ -7131,6 +6128,8 @@ async function openStepLedgerAttempt(
   if (agent.kind === 'excluded' || port === undefined || target === undefined) {
     return null;
   }
+  if (agent.permissionPreset === 'dangerous_all')
+    await launchSecretsRecovered(options, facts.cwd, ledger, 'review_withheld');
   const checkpoint = facts.recoveryCheckpoint;
   const identity = pipelineLedgerAttemptIdentity({
     resumedAgentSessionId:
@@ -7142,8 +6141,6 @@ async function openStepLedgerAttempt(
         : undefined,
   });
   const thinkingEffort = facts.inputValues.thinking_effort?.trim();
-  // The agent can echo a configured secret into an entry; the host masks it.
-  const secretValues = getSecretValues(options.secretEnv);
   const attempt = await openPipelineLedgerAttempt(
     port,
     {
@@ -7160,7 +6157,6 @@ async function openStepLedgerAttempt(
       jobName: options.jobName ?? options.jobId,
       stepId: facts.stepId,
       stepName: options.step.name ?? facts.stepId,
-      // The job's retry count is zero-based; Ledger attempts start at 1.
       attempt: facts.attempt + 1,
       iteration: facts.iteration,
       ...identity,
@@ -7168,10 +6164,9 @@ async function openStepLedgerAttempt(
       ...(model ? { model } : {}),
       ...(thinkingEffort ? { thinkingEffort } : {}),
       permissionPreset: agent.permissionPreset,
-      ...(secretValues.length > 0 ? { secretValues } : {}),
+      secretValues: getSecretValues(options.secretEnv),
+      launchSecrets: options.launchSecrets,
     },
-    // The step runs without its Ledger tools; runStep records why after its
-    // transcript writer has finished (CAN-7118).
     (error) => {
       ledger.failureCode = reportExecutionEngineError(
         options.runtime,
@@ -7182,8 +6177,6 @@ async function openStepLedgerAttempt(
     },
   );
   if (attempt === null) return null;
-  // Saved with the running step, so a checkpoint rebuilt after a crash keeps
-  // the session. A composite's nested steps share the parent's record.
   if (!options.parentStepId) {
     await options
       .onRunningStepPatch?.(facts.stepId, {
@@ -7194,11 +6187,6 @@ async function openStepLedgerAttempt(
   return attempt;
 }
 
-/**
- * The attempt's route for a Claude action subprocess, with the Ledger block
- * for its queries. Undefined when there is no attempt or the route cannot be
- * registered; the step then runs without Ledger tools.
- */
 async function openLedgerSubprocessTools(
   attempt: PipelineLedgerAttempt | null,
   cwd: string,
@@ -7215,31 +6203,24 @@ async function openLedgerSubprocessTools(
   }
 }
 
-/**
- * A displaced step's agent action route from the gate, when the worker would
- * have served it. A route that can't open leaves the step without the tools,
- * as a Ledger route that can't open does.
- */
 async function openDisplacedAgentActionTools(
+  options: RunStepOptions,
   launch: DisplacedClaudeStepLaunch | undefined,
   cwd: string,
+  ledger: StepLedgerState,
 ): Promise<DisplacedClaudeAgentActionRoute | undefined> {
   if (launch?.openAgentActionTools === undefined) return undefined;
+  if (!(await launchSecretsRecovered(options, cwd, ledger, 'review_withheld')))
+    return undefined;
   try {
-    return await launch.openAgentActionTools(cwd);
+    return await launch.openAgentActionTools(cwd, () =>
+      runSecretValues(options),
+    );
   } catch {
     return undefined;
   }
 }
 
-/**
- * CAN-10162 R5, the one step port: a step of a run Bots started runs only if
- * the run's owner admits its kind now, under the lowest current mode of the
- * Bots in the step's set, read again for every step and attempt. A run no
- * Bot started, or a host without the port (no Bot modes), asks nothing. A
- * refusal, or an owner that fails to answer, fails the step before anything
- * runs; its message is the owner's fixed text.
- */
 async function botModeStepRefusal(
   options: RunStepOptions,
   step: WorkerPipelineBotModeStep,
@@ -7264,16 +6245,12 @@ async function botModeStepRefusal(
       },
       options.signal,
     )
-    .catch(
-      (): PipelineBotModeStepAdmission => ({
-        allowed: false,
-        message:
-          "This work's Bot mode couldn't be checked, so the step didn't run.",
-      }),
-    );
+    .catch((): PipelineBotModeStepAdmission => ({
+      allowed: false,
+      message:
+        "This work's Bot mode couldn't be checked, so the step didn't run.",
+    }));
   if (admission.allowed) return null;
-  // A run cancelled or checkpointed while it asked ends the step as such,
-  // not as a refusal; nothing ran either way.
   const cancelled = options.signal.aborted;
   return createStepResult({
     status: cancelled ? 'cancelled' : 'failure',
@@ -7284,6 +6261,49 @@ async function botModeStepRefusal(
     ...(!cancelled && { error: admission.message }),
     ...(!cancelled &&
       admission.block !== undefined && { bot_mode_block: admission.block }),
+  });
+}
+
+function stepAdmissionRefusal(
+  options: RunStepOptions,
+  action: ResolvedActionRuntime | null,
+  startedAt: string,
+  logFile: string,
+): StepResult | null {
+  const error = options.runtime.admitStep?.({
+    executionId: options.executionId,
+    step: options.step,
+    action,
+    nested: options.parentStepId !== undefined,
+    ...(options.pipelinePackageOverlay && {
+      packageOverlay: options.pipelinePackageOverlay,
+    }),
+  });
+  if (error === undefined || error === null) return null;
+  return createStepResult({
+    status: 'failure',
+    conclusion: 'failure',
+    outcome: 'failure',
+    started_at: startedAt,
+    completed_at: new Date().toISOString(),
+    error,
+    log_file: logFile,
+  });
+}
+
+async function cancelledBeforeCapacity(
+  { capacitySlot }: RunStepOptions,
+  startedAt: string,
+  logFile: string,
+): Promise<StepResult | null> {
+  if (!capacitySlot || (await capacitySlot.retake())) return null;
+  return createStepResult({
+    status: 'cancelled',
+    conclusion: 'cancelled',
+    outcome: 'cancelled',
+    started_at: startedAt,
+    completed_at: new Date().toISOString(),
+    log_file: logFile,
   });
 }
 
@@ -7302,21 +6322,17 @@ async function runStepBody(
   }
 
   const startedAt = new Date().toISOString();
-  const effectiveCwd = options.step.working_directory
-    ? path.resolve(options.cwd, options.step.working_directory)
-    : options.cwd;
-
-  if (
-    path.isAbsolute(options.step.working_directory ?? '') ||
-    !isPathInside(options.cwd, effectiveCwd)
-  ) {
+  let effectiveCwd: string;
+  try {
+    effectiveCwd = resolveStepCwd(options.cwd, options.step.working_directory);
+  } catch (error) {
     return createStepResult({
       status: 'failure',
       conclusion: 'failure',
       outcome: 'failure',
       started_at: startedAt,
       completed_at: new Date().toISOString(),
-      error: `Invalid working_directory "${options.step.working_directory}"`,
+      error: error instanceof Error ? error.message : String(error),
     });
   }
 
@@ -7325,13 +6341,6 @@ async function runStepBody(
   const attempt = options.attempt ?? 0;
   const iteration = options.iteration ?? 1;
   const recovery = options.recovery ?? 0;
-  /**
-   * Positions the spawned-process writers' chunks. Both hosts write each chunk
-   * to the log and emit exactly those bytes, in order, through `onOutput`
-   * (the utility host batches only contiguous same-stream chunks), so offsets
-   * are the base plus the bytes emitted so far. Opened right before the process
-   * starts, after every unemitted setup line was appended.
-   */
   let spawnedLogPositions: StepLogPositionCursor | undefined;
   const onOutput = options.onStepOutput
     ? (stream: StepOutputEvent['stream'], data: string): void => {
@@ -7362,7 +6371,7 @@ async function runStepBody(
       options.runtime,
       options.executionId,
       options.jobId,
-      stepId,
+      actionLogStepId(options.actionPath ?? stepId),
       attempt,
       iteration,
       recovery,
@@ -7379,6 +6388,25 @@ async function runStepBody(
         startedAt,
       );
       if (refused) return refused;
+      const notAdmitted = stepAdmissionRefusal(
+        options,
+        null,
+        startedAt,
+        logFile,
+      );
+      if (notAdmitted) return notAdmitted;
+      const unadmitted = await cancelledBeforeCapacity(
+        options,
+        startedAt,
+        logFile,
+      );
+      if (unadmitted) return unadmitted;
+      await launchSecretsRecovered(
+        options,
+        effectiveCwd,
+        ledger,
+        'log_unmasked',
+      );
       const processSpec = await buildRunProcessSpec(
         options.step,
         tempDir,
@@ -7409,7 +6437,7 @@ async function runStepBody(
         logFile,
         outputFile,
         envFile,
-        secretValues: getSecretValues(options.secretEnv),
+        secretValues: runSecretValues(options),
         onOutput,
         resource: {
           executionId: options.executionId,
@@ -7465,15 +6493,28 @@ async function runStepBody(
       });
     }
 
-    // Before any of the step's inputs or models resolve (CAN-10162 R5).
     const refused = await botModeStepRefusal(
       options,
       botModeStepOfAction(action, options.runtime),
       startedAt,
     );
     if (refused) return { ...refused, log_file: logFile };
+    const notAdmitted = stepAdmissionRefusal(
+      options,
+      action,
+      startedAt,
+      logFile,
+    );
+    if (notAdmitted) return notAdmitted;
 
     const rawInputValues = resolveActionInputs(action, options.step);
+    if (recoveryCheckpoint === undefined && resumesAgentSession(action)) {
+      const foreign = await pairedSessionRefusal(
+        options,
+        rawInputValues.session_id?.trim() ?? '',
+      );
+      if (foreign !== null) throw new Error(foreign);
+    }
     let resolvedAgentInputs = await resolvePipelineModelInputs({
       step: options.step,
       inputValues: rawInputValues,
@@ -7488,30 +6529,6 @@ async function runStepBody(
         }),
       },
     });
-    // Gate on the model the step will ACTUALLY run on, not just on the two
-    // alias-resolving agent actions, and not just on an input named `model`.
-    //
-    // Only `MODEL_AWARE_AGENT_ACTIONS` get pipeline alias resolution, but many
-    // other builtin actions (`quality-gate`, `router`, `condenser`,
-    // `plan-with-review`, `agent-loop`, `parallel-agents`, ...) declare a
-    // `model` input and hand it straight to the provider SDK, and two more
-    // (`git-commit-push`, `github-create-pr`) name theirs `commit_model` /
-    // `pr_model`. `collectModelPolicyProbes` covers every declared key.
-    //
-    // Probes that pass are pinned back into the inputs so the id the gate
-    // checked is the id that runs. Every pin is gated on
-    // `runtime.isOrgModelPolicyActive()`, and applies to:
-    //  - keys whose effective value is reproduced from the action runner's own
-    //  `INPUT_* ?? PREF_* ?? default` chain (`commit_model`, `pr_model`),
-    //  closing the drift between the id the gate resolved and the id the
-    //  subprocess would recompute from a different env; and
-    //  - the `provider-default` probe (`DEFAULT_CLAUDE_MODEL`). Unpinned, that
-    //  probe is only a guess at what the provider would pick; if the provider
-    //  default drifts to a newer id, that id is unreviewed by construction
-    //  (the snapshot is an allowlist frozen at last save) and the step would
-    //  run on it behind a passing check.
-    // With no policy active nothing is ever pinned, so an unpoliced run is
-    // byte-identical to its pre-gate behavior.
     const policyProbes = await collectModelPolicyProbes({
       action,
       uses: options.step.uses,
@@ -7557,26 +6574,12 @@ async function runStepBody(
             : `Step "${options.step.id}" does not specify a model, and your organization has not approved the default model "${DEFAULT_CLAUDE_MODEL}". Set an explicit "${probe.input}" input for this step.`,
       );
     }
-    // Native-only harnesses, and an Ollama model on the Codex harness (the
-    // default Ollama harness), never pass through AI Credits or gateway
-    // routing, so the owner's gateway requirement is checked here, before the
-    // Ledger attempt and any dispatch, as the chat session does (CAN-6701).
-    // Other Claude and Codex steps keep their routed checks. A gateway
-    // refusal is not an organization model-policy decision, so it is not
-    // recorded with `recordModelPolicyRefusal`; the chat session does not
-    // record one either. Like the organization policy, a send step is checked
-    // against the run's owner; the destination chat checks its own.
     if (options.runtime.checkNativeModelGatewayRoute) {
       for (const probe of policyProbes) {
         const harness =
           probe.input === 'model' && recoveryCheckpoint?.harness
             ? recoveryCheckpoint.harness
             : getExecutionHarnessForModel(probe.probeModel);
-        // The host checks a Codex-harness Ollama invocation again when it
-        // resolves it; that covers the daemon owner request and does not
-        // replace this check, which runs before the Ledger attempt. Every
-        // probed input counts, so an Ollama `commit_model` or `pr_model` on
-        // its default Codex harness is refused too.
         const unrouted =
           isNativeOnlyHarness(harness) ||
           (harness === 'codex' &&
@@ -7660,6 +6663,31 @@ async function runStepBody(
       );
     }
 
+    if (
+      options.step.uses !== undefined &&
+      REVIEW_POSTING_ACTIONS.has(options.step.uses)
+    ) {
+      const reason = await unreadLaunchSecretsReason(
+        options,
+        effectiveCwd,
+        ledger,
+      );
+      if (reason !== undefined)
+        throw new Error(
+          `This review wasn't posted. An earlier agent step may have quoted a secret in it, and ${BRAND.displayName} couldn't read that step's secrets to hide them. Open the app and retry, or run the workflow again. ${reason}`.trim(),
+        );
+    } else {
+      await launchSecretsRecovered(
+        options,
+        effectiveCwd,
+        ledger,
+        options.step.uses !== undefined &&
+          GITHUB_TEXT_ACTIONS.has(options.step.uses)
+          ? 'text_unmasked'
+          : 'log_unmasked',
+      );
+    }
+
     if (runsUsing === 'composite') {
       return await runCompositeAction(action, {
         ...options,
@@ -7680,7 +6708,6 @@ async function runStepBody(
       });
     }
 
-    // Once taken, the host path is final: a refusal or error never falls back.
     if (runsUsing === 'host') {
       return await runHostAction(action, {
         step: options.step,
@@ -7689,6 +6716,23 @@ async function runStepBody(
         executionId: options.executionId,
         jobId: options.jobId,
         stepId,
+        resolveStepId: () =>
+          hostStepIdOf({
+            actionPath: options.actionPath ?? stepId,
+            earlierSteps: options.earlierSteps,
+            logFileOf: (id) =>
+              getStepLogFilePath(
+                options.runtime,
+                options.executionId,
+                options.jobId,
+                id,
+                attempt,
+                iteration,
+                0,
+                options.childId,
+              ),
+          }),
+        keepEarlierSteps: options.keepEarlierSteps,
         attempt,
         iteration,
         childId: options.childId,
@@ -7700,6 +6744,7 @@ async function runStepBody(
         botModeOrigins: options.botModeOrigins,
         initiator: options.initiator,
         cwd: effectiveCwd,
+        secretValues: runSecretValues(options),
         resolveModel: async (value) => {
           const route = resolveHostStepModel({
             value,
@@ -7751,28 +6796,48 @@ async function runStepBody(
       });
     }
 
+    const refusedStep = (error: string): StepResult =>
+      createStepResult({
+        status: 'failure',
+        conclusion: 'failure',
+        outcome: 'failure',
+        ...logMetadata,
+        started_at: startedAt,
+        completed_at: new Date().toISOString(),
+        error,
+        log_file: logFile,
+      });
+    const isAgentStep =
+      action.definition.log_format_hint === 'agent' ||
+      options.step.log_format_hint === 'agent' ||
+      MODEL_AWARE_AGENT_ACTIONS.has(options.step.uses ?? '') ||
+      DIRECT_CLAUDE_PROVIDER_ACTIONS.has(options.step.uses ?? '');
+    if (
+      isAgentStep &&
+      options.runtime.withoutApp &&
+      !options.runtime.openAgentStep
+    )
+      return refusedStep(AGENT_STEP_WITHOUT_APPROVALS);
+
+    const unadmitted = await cancelledBeforeCapacity(
+      options,
+      startedAt,
+      logFile,
+    );
+    if (unadmitted) return unadmitted;
+
     const ollamaEnv = await resolveActionOllamaEnv(
       options.step,
       action,
       options.runtime,
       resolvedAgentInputs.inputValues,
-      // Not `requireHeadlessHarness`: a Cursor checkpoint is headless here and
-      // would be rejected outright. `resolveActionOllamaEnv` returns `{}` for
-      // every non-Claude harness anyway.
       recoveryCheckpoint?.harness,
     );
     const settingSources =
       parseSettingSources(resolvedAgentInputs.inputValues.setting_sources) ??
       DEFAULT_AGENT_SETTING_SOURCES;
-    const usesTerminalWorker =
-      options.agentTerminalMode &&
-      options.runtime.agentPromptWorker &&
-      (options.step.uses === 'builtin/agent-prompt' ||
-        (options.step.uses === 'builtin/agent-resume' &&
-          resolvedAgentInputs.inputValues.session_id?.trim()));
     if (
       resolvedAgentInputs.agentModelOverride &&
-      !usesTerminalWorker &&
       (recoveryCheckpoint?.harness ??
         getExecutionHarnessForModel(resolvedAgentInputs.runtimeModel ?? '')) ===
         'claude' &&
@@ -7781,17 +6846,13 @@ async function runStepBody(
       ).some((selections) => (selections.mcpServerRefs?.length ?? 0) > 0)
     ) {
       throw new Error(
-        "This workflow cannot load the Agent's selected MCP servers. Choose another model or run it with a terminal worker.",
+        "This workflow cannot load the Agent's selected MCP servers. Choose another model.",
       );
     }
-    // CAN-9909: a Claude step the turned-off terminal worker would have run
-    // (it skips local Claude plugins), decided from the host option alone.
     const displacedWorkerCandidate =
       options.claudeWorkerStrictMcp === true &&
-      !usesTerminalWorker &&
       (options.step.uses === 'builtin/agent-prompt' ||
         options.step.uses === 'builtin/agent-resume') &&
-      // A step with no model runs on Claude, as the worker takes it.
       (recoveryCheckpoint?.harness ??
         (resolvedAgentInputs.runtimeModel
           ? getExecutionHarnessForModel(resolvedAgentInputs.runtimeModel)
@@ -7804,8 +6865,6 @@ async function runStepBody(
         effectiveCwd,
         settingSources,
         logFile,
-        // Recovery follows the saved harness, even if the current catalog
-        // now labels its model as Codex.
         agentProvider: displacedWorkerCandidate
           ? 'claude'
           : logMetadata.agent_provider,
@@ -7830,11 +6889,6 @@ async function runStepBody(
           : {}),
       });
     let pluginCollectionRuntime = await materializeStepPlugins(undefined);
-    // A candidate the worker would have run (it skips local Claude plugins)
-    // asks the host's one gate for the worker's launch: its config folder
-    // (the workspace terminal's), routing, resume session and approval
-    // posture, or is refused (CAN-9909). Mod admission and the launch then
-    // read that one answer.
     let displacedWorkerStep: DisplacedClaudeStepLaunch | undefined;
     if (
       displacedWorkerCandidate &&
@@ -7893,7 +6947,6 @@ async function runStepBody(
         cwd: effectiveCwd,
         fullAccess: preset === 'dangerous_all',
         planMode: preset === 'plan',
-        // The SDK runs in the action's own process, out of the host's reach.
         inProcessToolGuard: false,
         trustedEnvOverride: ollamaEnv,
         ...(resumeSessionId ? { sessionId: resumeSessionId } : {}),
@@ -7917,8 +6970,6 @@ async function runStepBody(
           displacedSite,
         );
       }
-      // Admission again, in the worker's folder and with the resumed
-      // session's own Mods. Local plugins it now finds can't run there.
       if (options.runtime.resolveClaudeModAdmissionContext) {
         pluginCollectionRuntime =
           await materializeStepPlugins(displacedWorkerStep);
@@ -7930,11 +6981,10 @@ async function runStepBody(
         }
       }
     }
-    // Only the worker loads a collection's standalone MCP servers; the SDK
-    // path would silently run without them.
     if (
       displacedWorkerStep &&
-      Object.keys(pluginCollectionRuntime.mcpServers).length > 0
+      (Object.keys(pluginCollectionRuntime.mcpServers).length > 0 ||
+        pluginCollectionRuntime.unfilledMcpServers)
     ) {
       throw new Error(
         "This step's plugin collection needs MCP servers that only a Claude terminal worker loads, and Claude terminal workers are off on this build.",
@@ -7966,6 +7016,7 @@ async function runStepBody(
         stepId,
         attempt,
         iteration,
+        cwd: effectiveCwd,
       },
       ledger,
     );
@@ -8020,16 +7071,12 @@ async function runStepBody(
     if (hostHelperTurn?.kind === 'done') {
       return hostHelperTurn.result;
     }
-    // A commit or pull request helper on a host-run harness prepares its
-    // requests, runs its turns and applies the results below (CAN-6702).
     const hostHelperBatch = hostHelperTurn
       ? null
       : resolveHostHelperBatch(options.step.uses, policyProbes);
     const aiCreditsRoutingContext = buildStepAiCreditsRoutingContext(options);
     let aiCredits: Awaited<ReturnType<typeof resolveActionAiCreditsEnv>>;
     try {
-      // A helper whose model turn already ran on its own host runner calls
-      // no model in the action, so it needs no Claude route or refusal.
       aiCredits = hostHelperTurn
         ? hostHelperTurn.aiCredits
         : hostHelperBatch
@@ -8040,13 +7087,6 @@ async function runStepBody(
               options.runtime,
               resolvedAgentInputs.inputValues,
               aiCreditsRoutingContext,
-              // maybeRunAccountProviderPrompt already had first refusal on this step and
-              // refuses a Cursor checkpoint it cannot resume, so a Cursor
-              // checkpoint only reaches here on an action it does not handle. The
-              // generic runner has no AI-credits concept for Cursor (it bills only
-              // through the Cursor account), so treat it as "no captured harness"
-              // instead of letting requireHeadlessHarness reject it outright, as
-              // the other cursor-aware call sites do.
               isNativeOnlyHarness(recoveryCheckpoint?.harness)
                 ? undefined
                 : requireHeadlessHarness(recoveryCheckpoint?.harness),
@@ -8060,104 +7100,63 @@ async function runStepBody(
       }
       throw error;
     }
-    // A host helper turn released its own route when it ended; the step
-    // only reports it.
     const ownsRoute =
       !hostHelperTurn &&
       !hostHelperBatch &&
       (aiCredits.routed || aiCredits.accountProxyRouted);
-    const workerRouteSessionId = ownsRoute
-      ? aiCreditsRoutingContext.routeSessionId
-      : undefined;
-    let workerResult: StepResult | null;
-    try {
-      workerResult = await maybeRunAgentPromptWorker({
-        action,
-        accountProxyRouted: aiCredits.accountProxyRouted,
-        accountProxyConnectionId: aiCredits.accountProxyConnectionId,
-        runStepOptions: { ...options, recoveryCheckpoint },
-        inputValues:
-          aiCredits.model &&
-          options.step.uses &&
-          MODEL_AWARE_AGENT_ACTIONS.has(options.step.uses)
-            ? { ...resolvedAgentInputs.inputValues, model: aiCredits.model }
-            : resolvedAgentInputs.inputValues,
-        pluginCollectionRuntime,
-        effectiveCwd,
-        tempDir,
-        logFile,
-        startedAt,
-        stepId,
-        attempt,
-        iteration,
-        logMetadata,
-        claudeEnvOverride: { ...ollamaEnv, ...aiCredits.env },
-        aiCreditsRouteSessionId: aiCreditsRoutingContext.routeSessionId,
-        secretValues: [
-          ...getSecretValues(options.secretEnv),
-          ...aiCredits.secretValues,
-        ],
-        ledgerAttempt: ledger.attempt,
-      });
-    } catch (error) {
-      if (workerRouteSessionId) {
-        await options.runtime.releaseAiCreditsRouting?.(workerRouteSessionId);
-      }
-      throw error;
-    }
-    if (workerResult) {
-      if (workerRouteSessionId) {
-        await options.runtime.releaseAiCreditsRouting?.(workerRouteSessionId);
-      }
-      return aiCredits.routed
-        ? {
-            ...workerResult,
-            outputs: {
-              ...workerResult.outputs,
-              [AI_CREDITS_ROUTED_OUTPUT_KEY]: 'true',
-              ...(aiCredits.modelGatewayRouted
-                ? { [MODEL_GATEWAY_ROUTED_OUTPUT_KEY]: 'true' }
-                : {}),
-            },
-          }
-        : aiCredits.accountProxyRouted
-          ? {
-              ...workerResult,
-              outputs: {
-                ...workerResult.outputs,
-                ...accountProxyRouteOutputs(
-                  aiCreditsRoutingContext.routeSessionId,
-                ),
-              },
-            }
-          : workerResult;
-    }
     const fallbackRouteSessionId = ownsRoute
       ? aiCreditsRoutingContext.routeSessionId
       : undefined;
     let displacedActionRoute: DisplacedClaudeAgentActionRoute | undefined;
+    let agentStep: Extract<PipelineAgentStep, { kind: 'opened' }> | undefined;
     try {
-      // Same value set passed to `runSpawnedProcess`'s `secretValues` below
-      // (which redacts this subprocess's stdout/stderr as they stream). The
-      // subprocess itself cannot tell a "secret" env var's value apart from
-      // an ordinary one once `secretEnv` is merged into its `process.env`
-      // alongside `env`, so the exact value list also travels via
-      // `AGENT_SECRET_VALUES` — the Claude/Ollama agent-prompt runner reads
-      // it back (`parseAgentSecretValuesEnv`) to redact the rawText/
-      // structured/proposedPlan it writes directly to output files, which
-      // bypass the stdout-level redaction entirely.
+      if (options.runtime.openAgentStep && isAgentStep) {
+        const opened = await options.runtime.openAgentStep({
+          executionId: options.executionId,
+          jobId: options.jobId,
+          stepId,
+          attempt,
+          iteration,
+          model: resolvedAgentInputs.inputValues.model?.trim() || 'none',
+          cwd: effectiveCwd,
+          planMode:
+            resolvedAgentInputs.inputValues.permission_preset?.trim() ===
+            'plan',
+          structuredOutput: answersInSchema(
+            options.step.uses,
+            resolvedAgentInputs.inputValues,
+          ),
+          signal: options.signal,
+        });
+        if (opened.kind === 'refused') return refusedStep(opened.reason);
+        agentStep = opened;
+      }
+      const launchSecrets = displacedWorkerStep
+        ? await readLaunchSecretValues(displacedWorkerStep)
+        : { env: {}, values: [] };
+      if (displacedWorkerStep)
+        await options.launchSecrets.add(
+          {
+            ...(displacedWorkerStep.projectId !== undefined
+              ? { project_id: displacedWorkerStep.projectId }
+              : {}),
+            ...(options.worktreeId !== undefined
+              ? { worktree_id: options.worktreeId }
+              : {}),
+          },
+          launchSecrets.values,
+        );
       const ledgerRoute = await openLedgerSubprocessTools(
         ledger.attempt,
         effectiveCwd,
       );
-      // The worker served a full-access project step SearchActions and
-      // DispatchAction independently of the Ledger (CAN-9909): with Feed
-      // recording off, the gate's own action route stands in.
       displacedActionRoute =
         ledgerRoute === undefined
           ? await openDisplacedAgentActionTools(
+              options,
               displacedWorkerStep,
               effectiveCwd,
+              ledger,
             )
           : undefined;
       const ledgerSubprocess =
@@ -8170,24 +7169,19 @@ async function runStepBody(
               instructions: '',
             }
           : undefined);
-      // A displaced step's credentials come from the worker's strict
-      // launch-time read, never the best-effort spawn injector: a saved
-      // GitHub PAT that can't be read refuses the step (CAN-9909).
-      const displacedLaunchSecretEnv =
-        displacedWorkerStep?.readLaunchSecretEnv() ?? {};
       const stepSecretValues = [
         ...getSecretValues(options.secretEnv),
         ...aiCredits.secretValues,
         ...(ledgerSubprocess?.secretValues ?? []),
-        ...Object.values(displacedLaunchSecretEnv).filter(Boolean),
-        // The workspace terminal profile's secrets the gate's env carries,
-        // under the same length floor as the pipeline profile's.
-        ...getSecretValues(
-          Object.fromEntries(
-            Object.entries(displacedWorkerStep?.terminalSecretValues ?? []),
-          ),
-        ),
+        ...launchSecrets.values,
       ];
+      const agentSecretValuesEnv = (): Record<string, string> =>
+        buildBrandManagedEnv({
+          AGENT_SECRET_VALUES: JSON.stringify([
+            ...stepSecretValues,
+            ...options.launchSecrets.values,
+          ]),
+        });
       const processEnv = buildSafeProcessEnv(
         options.runtime.processEnvironment,
       );
@@ -8216,9 +7210,6 @@ async function runStepBody(
           : {}),
         ...buildModelAliasDiagnosticEnv(resolvedAgentInputs),
         ...(displacedWorkerStep ? {} : pluginCollectionRuntime.env),
-        // AI Credits routing carries a reusable credential. Apply its trusted
-        // endpoint and token after every pipeline-controlled env layer so a
-        // pipeline cannot redirect the token to an attacker-controlled host.
         ...aiCredits.env,
         ...buildStepManagedEnv({
           OUTPUT: outputFile,
@@ -8227,37 +7218,16 @@ async function runStepBody(
           ACTION_PATH: action.actionDir,
           PIPELINE_AGENT_RECOVERY: 'true',
         }),
-        // `DIRECT_CLAUDE_PROVIDER_ACTIONS` also invoke the Claude SDK
-        // directly in this same subprocess and write agent-authored text
-        // straight to output files (bypassing the stdout-level
-        // `SecretValueRedactor` the same way `MODEL_AWARE_AGENT_ACTIONS` do)
-        // — each of their runners reads this back via
-        // `parseAgentSecretValuesEnv` to redact before writing. This gate used
-        // to cover only `MODEL_AWARE_AGENT_ACTIONS`,
-        // leaving every direct-Claude action's own output unredacted even
-        // though `secretEnv` (above) was already reaching their process.
-        //
-        // The aggregate stays in this action process. Everything the action
-        // starts — the Claude CLI and its tools (`buildQueryOptions` passes an
-        // explicit `env`), the agent loop's check command, and helpers built
-        // on `getEnhancedEnv` — gets the environment without it
-        // (`withoutAgentSecretValues`); each value stays available under its
-        // own configured name, as `secretEnv` already provides. Output masking
-        // also matches each value's JSON-escaped forms, so a value that is
-        // printed escaped is still masked (`withJsonEscapedVariants`).
         ...(options.step.uses &&
         (MODEL_AWARE_AGENT_ACTIONS.has(options.step.uses) ||
-          DIRECT_CLAUDE_PROVIDER_ACTIONS.has(options.step.uses))
-          ? buildBrandManagedEnv({
-              AGENT_SECRET_VALUES: JSON.stringify(stepSecretValues),
-            })
+          DIRECT_CLAUDE_PROVIDER_ACTIONS.has(options.step.uses) ||
+          options.step.uses === 'builtin/github-post-review-comment')
+          ? agentSecretValuesEnv()
           : {}),
         ...bundledEnv,
         ...buildExecutionMetadataEnv(options),
         ...getRtkManagedEnv(),
       };
-      // Only the host hands an action its host-run model result (CAN-6702);
-      // a value a pipeline set itself never reaches the action.
       for (const name of [
         ...brandEnvCandidates(HOST_HELPER_MODEL_RESULT_ENV),
         ...brandEnvCandidates(HOST_HELPER_PREPARE_ENV),
@@ -8272,8 +7242,6 @@ async function runStepBody(
           hostHelperTurn.resultFile,
         );
       }
-      // Only the host hands an action a Ledger route; a value a pipeline set
-      // itself never reaches the action, in any case (CAN-9909).
       deleteEnvNamesAnyCase(
         runtimeEnv,
         brandEnvCandidates('PIPELINE_LEDGER_TOOLS'),
@@ -8289,10 +7257,14 @@ async function runStepBody(
           }),
         );
       }
-      // Only the host keeps a turned-off terminal worker's strict MCP boundary
-      // (CAN-9909), from its own option and only on a step the worker would
-      // have run (it skips local Claude plugins); a value a pipeline set
-      // itself never reaches the action.
+      deleteEnvNamesAnyCase(runtimeEnv, brandEnvCandidates(TOOL_APPROVALS_ENV));
+      if (agentStep) {
+        setBrandEnv(
+          runtimeEnv,
+          TOOL_APPROVALS_ENV,
+          JSON.stringify(agentStep.approvals),
+        );
+      }
       deleteEnvNamesAnyCase(
         runtimeEnv,
         brandEnvCandidates('PIPELINE_CLAUDE_STRICT_MCP'),
@@ -8300,12 +7272,48 @@ async function runStepBody(
       if (displacedWorkerStep) {
         setBrandEnv(runtimeEnv, 'PIPELINE_CLAUDE_STRICT_MCP', '1');
       }
-      // The worker's host-owned preferences reach a displaced step only
-      // through the gate's projection, applied after the managed env so no
-      // terminal or pipeline value stands in for them (CAN-9909).
+      deleteEnvNamesAnyCase(
+        runtimeEnv,
+        brandEnvCandidates(STEP_AGENT_SETTINGS_ENV),
+      );
+      const { uses } = options.step;
+      if (
+        options.runtime.checkAgentSettings &&
+        uses &&
+        (MODEL_AWARE_AGENT_ACTIONS.has(uses) ||
+          DIRECT_CLAUDE_PROVIDER_ACTIONS.has(uses) ||
+          uses === 'builtin/github-post-review-comment')
+      ) {
+        const withheld = await options.runtime.checkAgentSettings({
+          executionId: options.executionId,
+          jobId: options.jobId,
+          stepId,
+          attempt,
+          iteration,
+          cwd: effectiveCwd,
+          signal: options.signal,
+        });
+        const value = stepAgentSettingsValue(withheld);
+        if (
+          (withheld &&
+            (withheld.deny.length > AGENT_SETTINGS_RULES_MAX ||
+              withheld.ask.length > AGENT_SETTINGS_RULES_MAX)) ||
+          Buffer.byteLength(value) > STEP_AGENT_SETTINGS_MAX_BYTES
+        )
+          throw new Error(
+            'This project has too many permission rules to start Claude without its agent settings. Open a chat in this project to look at the change.',
+          );
+        setBrandEnv(runtimeEnv, STEP_AGENT_SETTINGS_ENV, value);
+        if (withheld)
+          await fsp.appendFile(
+            logFile,
+            `${stepAgentSettingsText(withheld)}\n`,
+            'utf8',
+          );
+      }
       if (displacedWorkerStep) {
         applyDisplacedStepHostEnv(runtimeEnv, displacedWorkerStep, {
-          secretEnv: displacedLaunchSecretEnv,
+          secretEnv: launchSecrets.env,
         });
       }
       if (options.runtime.resolveClaudeModAdmissionContext) {
@@ -8313,8 +7321,6 @@ async function runStepBody(
           delete runtimeEnv[name];
         }
         if (pluginCollectionRuntime.claudeModAdmission) {
-          // Admission read ambient plugins from one config folder; refuse a
-          // step whose final env would point Claude at another.
           if (
             !sameClaudeConfigDir(
               runtimeEnv,
@@ -8326,8 +7332,8 @@ async function runStepBody(
               'Claude Mod admission checked a different Claude config folder than this step uses.',
             );
           }
-          // Pipeline env merges come after getEnhancedEnv()'s filter.
-          delete runtimeEnv.CLAUDE_CODE_PLUGIN_DIRS;
+          if (pluginCollectionRuntime.checksClaudeMods)
+            delete runtimeEnv.CLAUDE_CODE_PLUGIN_DIRS;
           setBrandEnv(
             runtimeEnv,
             'CLAUDE_MOD_ADMISSION',
@@ -8335,6 +7341,10 @@ async function runStepBody(
           );
         }
       }
+      const steering =
+        agentStep && findVariableThatSteersClaude(runtimeEnv, processEnv);
+      if (steering !== undefined)
+        return refusedStep(agentStepVariableRefusal(steering));
       let processSpec: ProcessSpec;
       if (runsUsing === 'node') {
         processSpec = getNodeProcessSpec(
@@ -8373,20 +7383,18 @@ async function runStepBody(
           batch: hostHelperBatch,
           processSpec,
           runtimeEnv,
-          secretValues: stepSecretValues,
+          secretValues: [...stepSecretValues, ...options.launchSecrets.values],
           deadlineAt: helperDeadlineAt,
         });
         if (batch.kind === 'done') return batch.result;
         aiCredits = batch.aiCredits;
         setBrandEnv(runtimeEnv, HOST_HELPER_RESULTS_ENV, batch.resultsFile);
+        Object.assign(runtimeEnv, agentSecretValuesEnv());
       }
 
       if (onOutput) {
         spawnedLogPositions = await openAppendingStepLogCursor(logFile);
       }
-      // After a host helper turn the action gets only what is left of the
-      // step's timeout, so the whole step stays within `timeout_minutes`.
-      // Every other step passes its own timeout through unchanged.
       const stepTimeoutMs = options.step.timeout_minutes * 60_000;
       const helperRemainingMs =
         helperDeadlineAt !== undefined
@@ -8398,8 +7406,6 @@ async function runStepBody(
           : helperRemainingMs / 60_000;
       let result: CompletedProcessResult;
       if (helperRemainingMs !== undefined && helperRemainingMs <= 0) {
-        // The turn used the whole budget. A cancel that arrived at the same
-        // boundary is still a cancel, as the spawn path would report it.
         const cancelled = options.signal.aborted;
         result = {
           status: cancelled ? 'cancelled' : 'failure',
@@ -8416,7 +7422,9 @@ async function runStepBody(
           cwd: effectiveCwd,
           env: runtimeEnv,
           runtime: options.runtime,
-          signal: options.signal,
+          signal: agentStep
+            ? AbortSignal.any([options.signal, agentStep.stopped])
+            : options.signal,
           timeout_minutes: actionTimeoutMinutes,
           agentTerminalResultGraceMs:
             logMetadata.log_format_hint === 'agent'
@@ -8425,7 +7433,7 @@ async function runStepBody(
           logFile,
           outputFile,
           envFile,
-          secretValues: stepSecretValues,
+          secretValues: [...stepSecretValues, ...options.launchSecrets.values],
           onOutput,
           resource: {
             executionId: options.executionId,
@@ -8439,15 +7447,15 @@ async function runStepBody(
             label: `${options.jobId} / ${stepId}`,
           },
         });
-        // The action's own timeout is the rest of the step's budget; report
-        // it as the step's timeout. This matches the exact message both spawn
-        // hosts build from `timeout_minutes`; any other error passes through.
         result =
           helperRemainingMs !== undefined &&
           spawned.error === stepTimedOutMessage(actionTimeoutMinutes * 60_000)
             ? { ...spawned, error: stepTimedOutMessage(stepTimeoutMs) }
             : spawned;
       }
+      const refusal = await agentStep?.close(options.signal.aborted);
+      if (refusal !== undefined && refusal !== null && !options.signal.aborted)
+        return refusedStep(refusal);
 
       const postProcessedResult = await postProcessSpawnedResult(
         result,
@@ -8497,32 +7505,27 @@ async function runStepBody(
               }
             : (agentRecoveryResult?.outputs ?? publicOutputs),
         ...logMetadata,
+        agent_account_type: agentStep?.accountType,
         started_at: startedAt,
         completed_at: new Date().toISOString(),
       });
     } finally {
+      await agentStep?.close(true);
       displacedActionRoute?.close();
       if (fallbackRouteSessionId) {
         await options.runtime.releaseAiCreditsRouting?.(fallbackRouteSessionId);
       }
     }
   } catch (error) {
-    // The step runner threw, rather than return a result (CAN-7118). A plain
-    // `Error` is one of its own refusals (a model it can't route, say): the
-    // step just failed, with no engine origin and no report. Another class is
-    // a defect: it is labelled and its host is told. A run-state save that
-    // failed is the settle's to report, not the step's.
     const code = executionFailureCode(error);
     const engineFailure =
       !options.signal.aborted &&
       !isRunStateSaveError(error) &&
       !(error instanceof DisplacedClaudeLaunchRefusedError) &&
+      !(error instanceof PipelineCreditsRefusalError) &&
       code !== 'Error';
     if (engineFailure)
       reportExecutionEngineError(options.runtime, error, 'step_runner');
-    // A helper's prepare run that could not spawn, or whose process host
-    // failed, keeps that origin and closed code. Both were reported (host
-    // port) or are not reported (spawn) where they were classified.
     const carried =
       !options.signal.aborted &&
       error instanceof HostHelperPrepareError &&
@@ -8549,6 +7552,10 @@ async function runStepBody(
       completed_at: new Date().toISOString(),
       error: String(error),
       log_file: logFile,
+      ...(!options.signal.aborted &&
+      error instanceof PipelineCreditsRefusalError
+        ? { credits_refusal: error.creditsRefusal }
+        : {}),
     });
   }
 }

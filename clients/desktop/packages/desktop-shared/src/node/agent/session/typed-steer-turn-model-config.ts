@@ -24,14 +24,11 @@ const dispatchedModelConfigs = new WeakMap<
   {
     turnId: string;
     modelConfig: Readonly<ResolvedAgentModelConfig>;
-    /** What a follow-up must share with the dispatch ({@link typedSteerSignature}). */
     signature?: string;
-    /** A host's own dispatch-time checks a follow-up must still pass. */
     admitsFollowUp?: TypedSteerFollowUpCheck;
   }
 >();
 
-/** Resolves true only when a dispatch of `followUp` would pass the same checks. */
 export type TypedSteerFollowUpCheck = (
   followUp: ChatSendMessageRequest,
 ) => Promise<boolean>;
@@ -53,7 +50,6 @@ async function resolveFollowUp(
   if (
     model === undefined ||
     isInheritingAgentModel(model) ||
-    request.modelSelectionMode === 'auto' ||
     request.aiCreditsRouting !== undefined
   )
     return undefined;
@@ -92,21 +88,6 @@ async function resolveFollowUp(
   }
 }
 
-/**
- * What a dispatched request and a typed follow-up must share, computed the
- * same way for both; undefined never matches. A turn that does not run the
- * request's own settings never takes a typed steer: a quick turn's one-turn
- * cap (CAN-10286), Run now's live session settings and a one-turn override
- * (CAN-10287).
- *
- * A Bot chat (CAN-8542, CAN-10288) also needs: the person typing on this
- * computer (never an agent, watcher, automation, Slack, resumed, Portal or
- * paired-computer input), the model and thinking named by the request
- * (the dispatch would otherwise fill them in from Bot settings no follow-up
- * reads), and the same project context. Plugins may be left to the Bot:
- * the dispatching host's check, which every Bot turn needs
- * ({@link captureTypedSteerTurnModelConfig}), compares them.
- */
 function typedSteerSignature(
   request: ChatSendMessageRequest,
 ): string | undefined {
@@ -130,7 +111,6 @@ function typedSteerSignature(
     request.asyncQuestionId !== undefined ||
     isSlackAmbientMessageId(request.userMessageId) ||
     request.model === undefined ||
-    // The thinking level a dispatch resolves first (`resolveProviderModelConfig`).
     (request.modelConfig?.thinkingLevel ?? request.thinkingLevel) === undefined
   )
     return undefined;
@@ -144,8 +124,6 @@ export function captureTypedSteerTurnModelConfig(
   request?: ChatSendMessageRequest,
   admitsFollowUp?: TypedSteerFollowUpCheck,
 ): void {
-  // A Bot turn takes a steer only under its dispatching host's check: the
-  // Bot's mode, record and plugins live outside the request.
   const signature =
     request === undefined ||
     (isBotProjectId(request.projectId) && admitsFollowUp === undefined)
@@ -201,10 +179,6 @@ export async function typedSteerMatchesTurn(
   };
 }
 
-/**
- * The settings a turn must have applied for `followUp` to join it: what a
- * dispatch of the follow-up would start, never through AI Credits.
- */
 function expectedAppliedSettings(
   provider: TypedSteerProvider,
   followUp: ResolvedAgentModelConfig,
@@ -235,12 +209,6 @@ function sameAppliedSettings(
   );
 }
 
-/**
- * The one typed steer admission rule for every provider (CAN-8967,
- * CAN-10286): the turn's applied settings are known and equal both its
- * dispatch record and the follow-up resolved from current preferences, and
- * the follow-up's other settings equal the dispatched request's.
- */
 function matchingTarget(
   session: AgentSession | undefined,
   provider: TypedSteerProvider,

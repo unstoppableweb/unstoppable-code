@@ -17,20 +17,12 @@ import type {
   BrowserWaitForState,
 } from '@canopy/protocol/browser';
 import type {
+  AgentBrowserProfileSelection,
   BrowserMaintenanceOperation,
   BrowserProfileSelection,
 } from '@canopy/protocol/browser-profiles';
 
-/**
- * One browser agent action payload. App Advisor addresses a browser in a
- * workspace by projectId and worktreeId; chat surfaces supply them
- * server-side.
- */
 export type AgentBrowserAction = {
-  /**
-   * Omit both fields to target App Advisor's own Work Entry browser. Supply
-   * both to target a browser owned by a workspace/worktree in the main window.
-   */
   expectedRuntimeGeneration?: number;
   projectId?: string;
   worktreeId?: string;
@@ -49,14 +41,15 @@ export type AgentBrowserAction = {
   | { type: 'browser.profile.get'; profileId: string }
   | ({
       type: 'browser.profile.switch';
-    } & BrowserProfileSwitchRequest)
+      selection: BrowserProfileSelection | { kind: 'bot' };
+    } & Omit<BrowserProfileSwitchRequest, 'selection'>)
   | { type: 'browser.list' }
   | {
       type: 'browser.open';
       handoff?: boolean;
       browserId?: string;
       url?: string;
-      selection?: BrowserProfileSelection;
+      selection?: AgentBrowserProfileSelection;
     }
   | { type: 'browser.navigate'; browserId?: string; url: string }
   | { type: 'browser.back'; browserId?: string }
@@ -132,12 +125,7 @@ export type AgentBrowserAction = {
       state?: BrowserWaitForState;
       url?: string;
       loadState?: BrowserLoadState;
-      /**
-       * A download to finish. Without `downloadId`, the next download this
-       * browser starts after the wait begins.
-       */
       download?: { downloadId?: string };
-      /** An upload to be attached, or to end without attaching. */
       upload?: { uploadId: string };
       actionId?: string;
       timeoutMs?: number;
@@ -250,7 +238,6 @@ export type AgentBrowserAction = {
       type: 'browser.save_download';
       browserId?: string;
       downloadId: string;
-      /** Relative to the workspace root. */
       path: string;
       overwrite?: boolean;
       actionId?: string;
@@ -279,12 +266,25 @@ export type AgentBrowserAction = {
       browserId?: string;
       expectedRuntimeGeneration?: number;
     } & Omit<BrowserSavePdfRequest, 'browserId' | 'expectedRuntimeGeneration'>)
+  | {
+      type: 'browser.read_elements';
+      browserId?: string;
+      expectedRuntimeGeneration?: number;
+      locator: string;
+      frame?: string;
+      attributes?: string[];
+      fields?: Record<
+        string,
+        string | { locator: string; attributes?: string[] }
+      >;
+      offset?: number;
+      limit?: number;
+    }
   | ({
       type: 'browser.request_files';
       browserId?: string;
       expectedRuntimeGeneration?: number;
       actionId?: string;
-      /** Why the agent asks, shown to the user as the agent's words. */
       purpose?: string;
     } & BrowserFileInputTarget)
   | { type: 'browser.start_recording'; browserId?: string }

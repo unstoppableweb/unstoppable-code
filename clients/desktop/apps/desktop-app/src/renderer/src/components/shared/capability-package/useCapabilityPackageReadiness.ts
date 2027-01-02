@@ -6,13 +6,6 @@ import type {
 import type { PipelinePackageRef } from '@canopy/protocol/pipelines';
 import { isPipelinePackageRunBlocked } from '@canopy/desktop-shared/pipelines/package-readiness';
 
-/**
- * Local readiness of a pipeline's packaged content, plus the pure Run-gating
- * predicate derived from it. The predicate itself now lives in
- * `@canopy/desktop-shared` so Electron main can apply the identical rule when
- * Remote Control dispatches a pipeline the renderer never opened (CAN-3021);
- * it is re-exported here because this is where every renderer caller looks.
- */
 export { isPipelinePackageRunBlocked };
 
 export type CapabilityPackageReadinessOwner =
@@ -21,17 +14,10 @@ export type CapabilityPackageReadinessOwner =
       kind: 'automation';
       remoteId: string;
       packageRef: PipelinePackageRef;
-      /** Where the automation came from; absent means a team share. */
       source?: 'shared' | 'public' | 'curated';
-      /** @deprecated Use `source: 'public'`. */
       publicShare?: boolean;
     };
 
-/**
- * Loads readiness for the selected pipeline. Resolves to `null` whenever the
- * running app has no readiness IPC or the pipeline has no package, so callers
- * degrade to today's unblocked behavior instead of a false "setup required".
- */
 export function useCapabilityPackageReadiness(
   owner: CapabilityPackageReadinessOwner | null,
 ): { readiness: PipelinePackageReadinessData | null; loading: boolean } {

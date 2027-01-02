@@ -3,54 +3,60 @@ import {
   LIVE_SHARE_MAX_TITLES_PER_REQUEST,
   type LiveShareEntryRef,
 } from '@canopy/protocol/live-share';
-import type { SidebarItem } from '@canopy/desktop-shared/types';
+import { isBotProjectId } from '@canopy/protocol/chat-targets';
+import type {
+  CoworkWorkEntryMeta,
+  SidebarItem,
+} from '@canopy/desktop-shared/types';
 import { reportClientAppError } from '@canopy/desktop-instrumentation/client';
 import { useWorktreeRowNamings } from '@/components/sidebar/worktreeChatNames';
 import { useLabsExperimentEnabled } from '@/stores/labsExperimentsStore';
 import { useProjectsStore } from '@/stores/projectsStore';
+import {
+  getSidebarProjectEntries,
+  useStandaloneChatStore,
+} from '@/stores/standaloneChatStore';
 import { useLiveShareOwnerAvailable } from './useLiveShareOwnerAvailable';
 
-/*
- * A shared entry's title is what the owner's sidebar row shows for it
- * (CAN-10561): under early access the name of the chat that started it,
- * otherwise its label, falling back to the worktree's own name. The owner's
- * window works these out for every entry and sends main the ones that
- * changed; main keeps the shared ones current on the host list and the web,
- * so a rename reaches viewers within one "Shared with you" read.
- */
-
-/** Titles keyed `projectId/entryId`, as last worked out by the sync. */
 let rowTitles: ReadonlyMap<string, string> = new Map();
 
 function titleKey(projectId: string, entryId: string): string {
   return `${projectId}/${entryId}`;
 }
 
-/** The longest title the share contracts take. */
 const MAX_TITLE_LENGTH = 256;
 
 function boundedTitle(title: string): string {
   return title.trim().slice(0, MAX_TITLE_LENGTH);
 }
 
-/**
- * An entry as the Share dialog and main name it: the row's title, or the
- * worktree's own name, or the project's for a Cowork work entry.
- */
+type CoworkEntryLists = Pick<
+  ReturnType<typeof useStandaloneChatStore.getState>,
+  'activeChatProjectId' | 'workEntries' | 'sidebarEntriesByProject'
+>;
+
 export function liveShareEntryRef(
   project: SidebarItem,
   entryId: string,
   rowTitle?: string,
 ): LiveShareEntryRef {
-  // A Cowork work entry is named by its project here, as before: the
-  // project row lists no entries to read a title from.
-  if (project.type === 'cowork')
+  if (project.type === 'cowork') {
+    const listedTitle = (): string =>
+      getSidebarProjectEntries(
+        useStandaloneChatStore.getState(),
+        project.id,
+      ).find((item) => item.id === entryId)?.title ?? '';
     return {
       kind: 'coworkEntry',
       projectId: project.id,
       entryId,
-      title: boundedTitle(project.name) || 'Untitled',
+      title:
+        boundedTitle(rowTitle ?? '') ||
+        boundedTitle(listedTitle()) ||
+        boundedTitle(project.name) ||
+        'Untitled',
     };
+  }
   const worktree = project.worktrees.find((item) => item.uuid === entryId);
   const title =
     boundedTitle(rowTitle ?? '') ||
@@ -60,7 +66,6 @@ export function liveShareEntryRef(
   return { kind: 'worktree', projectId: project.id, entryId, title };
 }
 
-/** The title the last sync worked out for an entry, if any. */
 export function currentLiveShareRowTitle(
   projectId: string,
   entryId: string,
@@ -71,10 +76,19 @@ export function currentLiveShareRowTitle(
 function allEntries(
   projects: readonly SidebarItem[],
   namingTitle: (projectId: string, entryId: string) => string | undefined,
+  lists: CoworkEntryLists,
 ): Map<string, LiveShareEntryRef> {
   const entries = new Map<string, LiveShareEntryRef>();
   for (const project of projects) {
-    if (project.type === 'cowork') continue;
+    if (project.type === 'cowork') {
+      if (isBotProjectId(project.id)) continue;
+      for (const entry of getSidebarProjectEntries(lists, project.id))
+        entries.set(
+          titleKey(project.id, entry.id),
+          liveShareEntryRef(project, entry.id, entry.title),
+        );
+      continue;
+    }
     for (const worktree of project.worktrees)
       entries.set(
         titleKey(project.id, worktree.uuid),
@@ -88,14 +102,13 @@ function allEntries(
   return entries;
 }
 
-/** The first full send waits this long, off the launch path. */
 const FIRST_SEND_DELAY_MS = 10_000;
-/** A send main didn't take is tried again after this long. */
 const RETRY_DELAY_MS = 60_000;
 
 const NO_ENTRIES: ReadonlyMap<string, LiveShareEntryRef> = new Map();
+const NO_WORK_ENTRIES: CoworkWorkEntryMeta[] = [];
+const NO_SIDEBAR_ENTRIES: Record<string, CoworkWorkEntryMeta[]> = {};
 
-/** Sends one chunk; true when main took every title in it. */
 async function sendTitles(
   entries: readonly LiveShareEntryRef[],
 ): Promise<boolean> {
@@ -111,38 +124,43 @@ async function sendTitles(
   }
 }
 
-/**
- * Keeps shared entries' titles current (CAN-10561). Mounted once, beside
- * the Share dialog, and idle while Share is unavailable. The first pass, 10
- * seconds after Share becomes available, sends every entry, which main
- * answers with one read of its host list; after that only titles that
- * changed go. A title counts as sent only once main took it: a send main
- * refused or failed goes again a minute later.
- */
 export function useLiveShareTitleSync(): void {
   const available = useLiveShareOwnerAvailable();
   const earlyAccess = useLabsExperimentEnabled('sidebar');
-  // No chat-store subscription while there is nothing to keep current.
   const namings = useWorktreeRowNamings(earlyAccess && available);
   const projects = useProjectsStore((state) => state.projects);
+  const activeChatProjectId = useStandaloneChatStore((state) =>
+    available ? state.activeChatProjectId : '',
+  );
+  const workEntries = useStandaloneChatStore((state) =>
+    available ? state.workEntries : NO_WORK_ENTRIES,
+  );
+  const sidebarEntriesByProject = useStandaloneChatStore((state) =>
+    available ? state.sidebarEntriesByProject : NO_SIDEBAR_ENTRIES,
+  );
   const entries = useMemo(
     () =>
       available
         ? allEntries(
             projects,
             (projectId, entryId) => namings[`${projectId}/${entryId}`]?.title,
+            { activeChatProjectId, workEntries, sidebarEntriesByProject },
           )
         : NO_ENTRIES,
-    [available, namings, projects],
+    [
+      available,
+      namings,
+      projects,
+      activeChatProjectId,
+      workEntries,
+      sidebarEntriesByProject,
+    ],
   );
   const latest = useRef(entries);
   latest.current = entries;
-  /** The titles main took, by key; null until the first full send. */
   const sent = useRef<Map<string, string> | null>(null);
-  /** Titles on their way to main, so a re-render doesn't send them twice. */
   const inflight = useRef(new Map<string, string>());
   const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
-  /** Bumped when Share becomes unavailable: answers from before are dropped. */
   const generation = useRef(0);
 
   useEffect(() => {

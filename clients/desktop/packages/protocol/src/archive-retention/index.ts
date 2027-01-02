@@ -1,3 +1,5 @@
+import { STANDALONE_CHAT_PROJECT_ID } from '../chat-targets';
+
 export const MIN_ARCHIVE_RETENTION_DAYS = 1;
 export const DEFAULT_ARCHIVE_RETENTION_DAYS = 7;
 export const MAX_ARCHIVE_RETENTION_DAYS = 36_500;
@@ -24,22 +26,9 @@ export function retainedItemStateOf(
 ): RetainedItemState {
   return expiresAtMs === null ? 'archived' : 'deleted';
 }
-export function isRetainedItemExpired(
-  expiresAtMs: number | null,
-  nowMs: number,
-): boolean {
-  return (
-    expiresAtMs !== null && Number.isFinite(expiresAtMs) && expiresAtMs <= nowMs
-  );
-}
 
-/**
- * The manifest fields retention expiry depends on. A locked container is an
- * "Archived" item and never expires; an unlocked container is a "Deleted"
- * item whose `expiresAt` the retention sweep honors. `expiresAt` only becomes
- * meaningful again after an unlock recomputes it from the unlock time.
- */
 export interface ArchiveRetentionExpiryInput {
+  projectId?: string;
   expiresAt: string;
   lockedAt?: string;
 }
@@ -49,6 +38,7 @@ export function isArchivedContainerExpired(
   now: number,
 ): boolean {
   if (manifest.lockedAt !== undefined) return false;
+  if (manifest.projectId === STANDALONE_CHAT_PROJECT_ID) return false;
   const expiry = Date.parse(manifest.expiresAt);
   return Number.isFinite(expiry) && expiry <= now;
 }

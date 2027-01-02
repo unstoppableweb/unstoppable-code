@@ -10,14 +10,9 @@ import {
 const NEVER_RETRY = { kind: 'never' } as const;
 const SAME_REQUEST_RETRY = { kind: 'same_request' } as const;
 
-/** Code-free control-plane refusal, shared by the daemon and lease-aware clients. */
 export const DAEMON_LEASE_REQUIRED_MESSAGE =
   'This operation requires a live client lease on this connection.';
 
-/**
- * Code-free answers to an admitted call whose lease ended or moved while it
- * ran: the handler may already have committed (CAN-9911, CAN-10242).
- */
 export const DAEMON_LEASE_FENCED_MESSAGES = {
   released: 'The client lease was released.',
   evicted: 'The client lease expired.',
@@ -104,10 +99,6 @@ export function canopyUnavailableError(
   return operationError('unavailable', message, retry);
 }
 
-/**
- * The refusal of a call the runtime never admitted, carrying
- * `core.runtime.notAdmitted` when the operation's error schema declares it.
- */
 export function canopyNotAdmittedError(
   payload: CanopyErrorPayload,
   declared: boolean,
@@ -146,20 +137,17 @@ export function canopyInternalError(
   return operationError('internal', message, NEVER_RETRY, runtimeCause);
 }
 
-/** The value-free facts of a failed process spawn: no path, argument or message. */
 export interface SpawnFailureDetails {
   readonly errno: string;
   readonly stage: 'spawn';
 }
 
-// The errnos a caller can act on; any other reads as `other` (CAN-7113).
 const ERRNOS: ReadonlySet<string> = new Set(['ENOENT', 'EACCES', 'ENOTDIR']);
 
 export function isAllowlistedErrno(value: unknown): value is string {
   return typeof value === 'string' && ERRNOS.has(value);
 }
 
-/** An error's own `code` when it is an allowlisted errno, else `other`. */
 export function allowlistedErrnoOrOther(error: unknown): string {
   const code: unknown =
     typeof error === 'object' && error !== null
@@ -168,27 +156,27 @@ export function allowlistedErrnoOrOther(error: unknown): string {
   return isAllowlistedErrno(code) ? code : 'other';
 }
 
-/** A spawn error's own `code` when it is an allowlisted errno, else `other`. */
 export function spawnFailureDetails(error: unknown): SpawnFailureDetails {
   return { errno: allowlistedErrnoOrOther(error), stage: 'spawn' };
 }
 
-/**
- * Error `details` keys that carry ephemeral diagnostics for the immediate
- * caller only (for example local `commit-message` pre-commit hook output that
- * may echo secret-scanner matches, CAN-4731 / CAN-7113) and must be stripped
- * before persisting an error payload to a ledger or retaining it in a receipt.
- */
 export const EPHEMERAL_ERROR_DETAIL_KEYS: ReadonlySet<string> = new Set([
   'commitOutput',
 ]);
 
-/**
- * Returns `payload` with every key in {@link EPHEMERAL_ERROR_DETAIL_KEYS}
- * removed from `payload.details`, dropping `details` altogether if empty.
- */
+export const REMOTE_HIDDEN_ERROR_DETAIL_KEYS: ReadonlySet<string> = new Set([
+  'diagnostic',
+]);
+
 export function stripEphemeralErrorDetails(
   payload: CanopyErrorPayload,
+): CanopyErrorPayload {
+  return withoutErrorDetails(payload, EPHEMERAL_ERROR_DETAIL_KEYS);
+}
+
+export function withoutErrorDetails(
+  payload: CanopyErrorPayload,
+  hidden: ReadonlySet<string>,
 ): CanopyErrorPayload {
   const details = payload.details;
   if (
@@ -198,17 +186,10 @@ export function stripEphemeralErrorDetails(
     Array.isArray(details)
   )
     return payload;
-  let hasEphemeral = false;
-  for (const key of EPHEMERAL_ERROR_DETAIL_KEYS) {
-    if (key in details) {
-      hasEphemeral = true;
-      break;
-    }
-  }
-  if (!hasEphemeral) return payload;
+  if (!Array.from(hidden).some((key) => key in details)) return payload;
   const sanitized: Record<string, (typeof details)[string]> = {};
   for (const [key, value] of Object.entries(details)) {
-    if (!EPHEMERAL_ERROR_DETAIL_KEYS.has(key)) sanitized[key] = value;
+    if (!hidden.has(key)) sanitized[key] = value;
   }
   const next: CanopyErrorPayload = { ...payload };
   if (Object.keys(sanitized).length === 0) delete next.details;
@@ -216,12 +197,6 @@ export function stripEphemeralErrorDetails(
   return next;
 }
 
-/**
- * The fixed-message `internal` error for a failure nobody typed. Its
- * `details.diagnostic` keeps the original's class and frames over the wire,
- * but only where the operation's error schema admits it: a client fails any
- * other error closed as undeclared. The original stays the `runtimeCause`.
- */
 export function canopyUnexpectedError(
   error: unknown,
   errorSchema: { safeParse(value: unknown): { success: boolean } },

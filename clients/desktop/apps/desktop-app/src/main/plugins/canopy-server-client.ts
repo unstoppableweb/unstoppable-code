@@ -1,8 +1,4 @@
 import { BRAND } from '@canopy/brand/current';
-import {
-  SHARED_PLUGIN_READER_VERSION,
-  SHARED_PLUGIN_READER_VERSION_HEADER,
-} from '@canopy/protocol';
 import type { ResourceLane } from '@canopy/desktop-shared/lib/resource-lanes';
 import {
   assertResourceContext,
@@ -35,22 +31,12 @@ type PluginLaneRow = {
   plugin: SharedPluginSummary;
 };
 const listPluginLanes = createResourceLaneInventory<PluginLaneRow>();
-/**
- * A fail-closed read's own lanes: it never shares an in-flight page with a
- * read that may fall back in process (CAN-9913 7.11aq).
- */
 const failClosedPluginLanes = createResourceLaneInventory<PluginLaneRow>();
 
 export type SharedPluginLaneConditionalResult =
   | { status: 'not-modified' }
   | { status: 'fresh'; data: SharedPluginSummary[]; etag: string | null };
 
-/**
- * Capability negotiation for every shared-plugin Cloud call: a Cloud that does
- * not advertise `plugins-crud-v1` fails here with the negotiated error rather
- * than at an unsupported endpoint. Shared by the IPC handlers and the portal's
- * `share_plugin` service path.
- */
 export async function assertSharedPluginsSupported(): Promise<void> {
   await assertCanopyCloudCapability(PLUGINS_CAPABILITY);
 }
@@ -118,30 +104,14 @@ export async function listSharedPlugins(
   return response.data;
 }
 
-/**
- * `readPluginPins` reads as plugin reader 2 (CAN-10142 rule S2): `ref` then
- * carries the commit the sharer reviewed as `revision`. Only a caller that
- * hands `ref` to the pin-honouring shared install may ask; every other read
- * stays reader 1, byte for byte.
- */
 export async function getSharedPlugin(
   remoteId: string,
-  { readPluginPins = false }: { readonly readPluginPins?: boolean } = {},
 ): Promise<SharedPluginDetail> {
   const snapshot = resourceContextEnabled()
     ? await resourceContextSnapshot()
     : undefined;
   const detail = await requestJson<SharedPluginDetail>(
     `${API_PREFIX}/plugins/${encodeURIComponent(remoteId)}`,
-    readPluginPins
-      ? {
-          headers: {
-            [SHARED_PLUGIN_READER_VERSION_HEADER]: String(
-              SHARED_PLUGIN_READER_VERSION,
-            ),
-          },
-        }
-      : undefined,
   );
   if (snapshot !== undefined) {
     await assertResourceContext({ owner: detail.owner });
@@ -198,8 +168,12 @@ export async function updateSharedPlugin(
   );
 }
 
-export async function deleteSharedPlugin(remoteId: string): Promise<void> {
+export async function deleteSharedPlugin(
+  remoteId: string,
+  assertCanRemove?: () => void,
+): Promise<void> {
   if (resourceContextEnabled()) await getSharedPlugin(remoteId);
+  assertCanRemove?.();
   await requestNoContent(
     `${API_PREFIX}/plugins/${encodeURIComponent(remoteId)}`,
     { method: 'DELETE' },

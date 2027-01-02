@@ -17,7 +17,9 @@ import {
 } from '../../types';
 import { clampUiScale } from '../../lib/ui-scale';
 import {
+  normalizeSidebarActivityCollapsed,
   normalizeSidebarBotOrder,
+  normalizeSidebarPinnedChatOrder,
   normalizeSidebarSectionLayout,
 } from '@canopy/protocol/sidebar';
 import { DEFAULT_CLIENT_LOCAL_PREFERENCES } from './defaults';
@@ -53,8 +55,14 @@ export function normalizeClientLocalPreferences(
 ): ClientLocalPreferences {
   const layout = normalizeLayoutPreferences(data);
   const workflowEditChatWidthPercent = data?.workflowEditChatWidthPercent;
+  const sidebarActivityCollapsed = normalizeSidebarActivityCollapsed(
+    data?.sidebarActivityCollapsed,
+  );
   const sidebarSectionLayout = normalizeSidebarSectionLayout(
     data?.sidebarSectionLayout,
+  );
+  const sidebarPinnedChatOrder = normalizeSidebarPinnedChatOrder(
+    data?.sidebarPinnedChatOrder,
   );
   const sidebarBotOrder = normalizeSidebarBotOrder(data?.sidebarBotOrder);
   return {
@@ -77,14 +85,8 @@ export function normalizeClientLocalPreferences(
     sidebarAppearance: isSidebarAppearance(data?.sidebarAppearance)
       ? data.sidebarAppearance
       : DEFAULT.sidebarAppearance,
-    // The Settings redesign removed Worktree diff stats and Scrollbars
-    // (2026-11-23, see removed-settings.ts): both behave the default way for
-    // everyone, so a value saved while the setting existed is not kept.
     worktreeDiffStatsStyle: DEFAULT.worktreeDiffStatsStyle,
     scrollbarBehavior: DEFAULT.scrollbarBehavior,
-    // Clamped and snapped through the shared helper the Display slider and
-    // the View-menu zoom items also use, so no surface can offer a scale the
-    // store would rewrite behind it.
     uiScale: clampUiScale(
       typeof data?.uiScale === 'number' ? data.uiScale : undefined,
     ),
@@ -109,15 +111,12 @@ export function normalizeClientLocalPreferences(
       typeof data?.sidebarOrchestratorCollapsed === 'boolean'
         ? data.sidebarOrchestratorCollapsed
         : DEFAULT.sidebarOrchestratorCollapsed,
-    // Optional: only persisted once the user has toggled the App Advisor
-    // popout nav (absent = expanded default).
+    ...(sidebarActivityCollapsed === null ? {} : { sidebarActivityCollapsed }),
     ...(typeof data?.appAdvisorNavCollapsed === 'boolean'
       ? { appAdvisorNavCollapsed: data.appAdvisorNavCollapsed }
       : {}),
-    // Optional: only persisted once the user customizes the sections
-    // (absent = the default order with every section shown).
     ...(sidebarSectionLayout === null ? {} : { sidebarSectionLayout }),
-    // Optional: only persisted once the person drags a Bot (CAN-10632).
+    ...(sidebarPinnedChatOrder === null ? {} : { sidebarPinnedChatOrder }),
     ...(sidebarBotOrder.length === 0
       ? {}
       : { sidebarBotOrder: [...sidebarBotOrder] }),
@@ -177,7 +176,6 @@ export function normalizeClientLocalPreferences(
   };
 }
 
-/** The client-local document's codec. It never refuses a save. */
 export const CLIENT_LOCAL_PREFERENCES_CODEC: PreferencesCodec<ClientLocalPreferences> =
   {
     defaults: DEFAULT_CLIENT_LOCAL_PREFERENCES,
@@ -188,16 +186,16 @@ export const CLIENT_LOCAL_PREFERENCES_CODEC: PreferencesCodec<ClientLocalPrefere
       normalizeClientLocalPreferences({ ...existing, ...patch }),
   };
 
-/** The domain value without its frozen client-local copy. */
 function omitClientLocalPreferences(
   value: StoredDomainPreferences,
 ): DomainPreferencesData {
   const domain: StoredDomainPreferences = { ...value };
   for (const key of CHECKED_CLIENT_LOCAL_KEYS) delete domain[key];
+  delete domain.pipelineAdvisorEnabled;
+  delete domain.pipelineAdvisorAutomaticRuns;
   return domain;
 }
 
-/** The merged view every reader gets: the client-local part always wins. */
 export function mergeClientLocalPreferences(
   domain: StoredDomainPreferences,
   clientLocal: ClientLocalPreferences,
@@ -213,7 +211,6 @@ function copyKey<K extends ClientLocalPreferenceKey>(
   to[key] = from[key];
 }
 
-/** Splits a save by document: client-local keys and everything else. */
 export function splitPreferencesPatch(patch: Partial<PreferencesData>): {
   domain: Partial<DomainPreferencesData>;
   clientLocal: Partial<ClientLocalPreferences>;

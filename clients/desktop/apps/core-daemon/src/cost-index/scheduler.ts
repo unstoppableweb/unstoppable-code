@@ -1,11 +1,8 @@
 import { costScopeKey, type CostScopeRef } from '@canopy/protocol/cost-view';
 import type { CostInternalTrigger } from '@canopy/desktop-shared/lib/cost-read/types';
 
-/** Every pass checks audit growth this often (Ruling 15:13 b: the 60 s timer). */
 export const COST_INDEX_IDLE_INTERVAL_MS = 60 * 1000;
-/** While a view shows a scope, growth reaches it this soon. */
 export const COST_INDEX_WATCHED_INTERVAL_MS = 5 * 1000;
-/** A lifecycle operation's own refresh waits out a burst of them. */
 const LIFECYCLE_DEBOUNCE_MS = 1000;
 
 export interface CostSchedulerDependencies {
@@ -14,28 +11,16 @@ export interface CostSchedulerDependencies {
     scope?: CostScopeRef,
   ) => Promise<unknown>;
   readonly hasAuditGrowth: () => Promise<boolean>;
-  /** The scopes a view shows now. */
   readonly watchedScopes: () => readonly CostScopeRef[];
   readonly idleIntervalMs?: number;
   readonly watchedIntervalMs?: number;
 }
 
 export interface CostIndexScheduler {
-  /** A lifecycle operation changed what the index holds: refresh soon. */
   schedule(): void;
   dispose(): void;
 }
 
-/**
- * The daemon's cost index cadence. Electron main sends no hints (Ruling 15:13
- * b), so the index watches the audit directory itself:
- *
- * - a first full pass when the scheduler starts;
- * - every minute, a full pass when an audit day file grew;
- * - while a view shows a scope, every few seconds, a scoped pass of each shown
- *   entry when the audit grew, so a finished turn reaches the panel promptly;
- * - after an archive, restore or retire, one debounced full pass.
- */
 export function createCostIndexScheduler(
   dependencies: CostSchedulerDependencies,
 ): CostIndexScheduler {
@@ -51,9 +36,7 @@ export function createCostIndexScheduler(
     if (disposed) return Promise.resolve();
     return dependencies.refreshInternal(trigger, scope).then(
       () => undefined,
-      () => {
-        // Background index maintenance must not destabilize the daemon.
-      },
+      () => {},
     );
   };
 
@@ -68,9 +51,7 @@ export function createCostIndexScheduler(
         if (!hasGrowth) return;
         await refresh('idle');
       })
-      .catch(() => {
-        // A later interval retries; nothing logged can carry audit content.
-      })
+      .catch(() => {})
       .finally((): void => {
         idleRunning = false;
       });

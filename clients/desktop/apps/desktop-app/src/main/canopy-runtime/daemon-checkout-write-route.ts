@@ -38,12 +38,6 @@ type InstalledCheckoutWriteRoute = Pick<
 
 let installed: InstalledCheckoutWriteRoute | undefined;
 
-/**
- * A paired Remote Control controller's file revert this desktop cannot send
- * to its daemon (CAN-9912): refused, never run in process. The same kind as
- * the daemon's own refusal of the code (git-bridge-admission.ts), so one code
- * reads one way; `operation-codes.ts` gives the reply its copy.
- */
 export function pairedRevertRefused(): CanopyOperationError {
   return new CanopyOperationError({
     kind: 'permission_denied',
@@ -53,10 +47,6 @@ export function pairedRevertRefused(): CanopyOperationError {
   });
 }
 
-/**
- * A window file revert the daemon does not take (CAN-9912 L6 revert-file,
- * Ruling 08:20 Q1, Ruling 13:58): refused, never run in process.
- */
 export function windowRevertRefused(): CanopyOperationError {
   return new CanopyOperationError({
     kind: 'unavailable',
@@ -65,11 +55,6 @@ export function windowRevertRefused(): CanopyOperationError {
   });
 }
 
-/**
- * A checkout write refused before any effect, retryable as sent: the daemon
- * outage refusal (CAN-9912 Ruling 18:32) or the daemon's own unavailable
- * answer. A caller can hand it on typed, since it changed nothing.
- */
 export function isCheckoutWriteUnsent(
   error: unknown,
 ): error is CanopyOperationError {
@@ -80,12 +65,6 @@ export function isCheckoutWriteUnsent(
   );
 }
 
-/**
- * The owner of main's core Git session (`coreCheckoutWriteCaller`), the
- * runtime's and not any window's: aborted once when the app quits or exits
- * fatally. Paired controllers' Files writes reuse the same session (CAN-9912,
- * CAN-10106), so both pass this one owner.
- */
 export const coreGitSessionOwner = new AbortController();
 
 export const coreCheckoutWriteCaller: CanopyCallerDescriptor = {
@@ -96,7 +75,6 @@ export const coreCheckoutWriteCaller: CanopyCallerDescriptor = {
   grants: [WORKER_GIT_GRANTS.write],
 };
 
-/** Composition installs the daemon checkout-write route (CAN-9912). */
 export function installDaemonCheckoutWriteRoute(
   route: InstalledCheckoutWriteRoute,
 ): () => void {
@@ -175,20 +153,18 @@ export function routeCoreTurnRefPersist(
 export function routeCoreCheckoutReset(
   params: WorkerGitCheckoutResetParams,
   direct: () => Promise<void>,
-  signal?: AbortSignal,
 ): Promise<void> {
   return installed
-    ? installed.resetCheckout(coreCheckoutWriteCaller, params, direct, signal)
+    ? installed.resetCheckout(coreCheckoutWriteCaller, params, direct)
     : direct();
 }
 
 export function routeCoreCheckoutClean(
   params: WorkerGitCheckoutCleanParams,
   direct: () => Promise<void>,
-  signal?: AbortSignal,
 ): Promise<void> {
   return installed
-    ? installed.cleanCheckout(coreCheckoutWriteCaller, params, direct, signal)
+    ? installed.cleanCheckout(coreCheckoutWriteCaller, params, direct)
     : direct();
 }
 

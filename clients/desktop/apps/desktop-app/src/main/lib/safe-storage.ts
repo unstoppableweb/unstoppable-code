@@ -22,11 +22,6 @@ export interface WritableSafeStorage extends ReadableSafeStorage {
   encryptString: (text: string) => Buffer;
 }
 
-/**
- * `secure` permits native encryption; `unavailable` covers failed readiness,
- * probes, or a missing supported backend. On Linux `locked` is the live
- * Secret Service default collection's Locked property.
- */
 export type SafeStorageBackendState = 'secure' | 'unavailable' | 'locked';
 
 export interface SafeStorageStatus {
@@ -45,17 +40,9 @@ const refusalMessages: Record<DeniedSafeStorageStatus['state'], string> = {
     'Secure storage write refused: backend locked or temporarily unavailable.',
 };
 
-/**
- * Refuses encryption before passing plaintext to native storage. The policy is
- * evaluated lazily on each facade write, with backend probes only after app
- * readiness. Secret consumers use the typed secure-storage policy layer.
- */
 export class SafeStorageWriteError extends Error {
-  /** Stable discriminator for a policy refusal, rather than a native error. */
   readonly code = 'SECURE_STORAGE_WRITE_REFUSED';
-  /** The non-secure classification that refused this write. */
   readonly state: DeniedSafeStorageStatus['state'];
-  /** Observed Linux backend name, or null when absent or on macOS/Windows. */
   readonly backend: string | null;
 
   constructor(status: DeniedSafeStorageStatus) {
@@ -128,7 +115,6 @@ function getSelectedStorageBackend(storage: unknown): string | null {
 
 function getElectronContext(): ElectronContext | null {
   try {
-    // Electron can be absent or resolve to its Node launcher path.
     // eslint-disable-next-line @typescript-eslint/no-require-imports
     const electronModule: unknown = require('electron');
     if (!isRecord(electronModule)) return null;
@@ -142,7 +128,6 @@ function isCallable(value: unknown): value is (...args: unknown[]) => unknown {
   return typeof value === 'function';
 }
 
-/** Startup-only native operation: never exposes a handle or enables fallback. */
 export function disableSafeStoragePlainTextEncryption(): void {
   const storage = getElectronContext()?.safeStorage;
   if (!isRecord(storage) || !isCallable(storage.setUsePlainTextEncryption)) {
@@ -155,28 +140,10 @@ export function disableSafeStoragePlainTextEncryption(): void {
   }
 }
 
-/** Background child-environment injection additionally reuses recovery outcomes. */
 export interface SafeStorageReadOptions {
   readonly forSpawn?: boolean;
 }
 
-/*
- * Linux keeps the last Secret Service observation in memory (CAN-6087). Each
- * probe forks the whole main process, three times, so while the remembered
- * state is secure no read, write, status check or cloud request launches one.
- * The state is checked again only:
- * - at startup, and before Chromium's first native initialization (see
- *   nativeInitialized);
- * - while it is negative (locked or unavailable), by any operation, read or
- *   write, at most every NEGATIVE_RECHECK_MS, so sign-in and tunneled reads
- *   recover after an unlock without Retry;
- * - after an encrypt or decrypt failure, at most every FAILURE_RECHECK_MS;
- * - when a secure storage notice is shown, at most every SHOWN_RECHECK_MS,
- *   and on its explicit Retry, unthrottled (recheckSafeStorage).
- * Noticing a keyring locked mid-session is a non-goal: Chromium keeps
- * encrypting with the key it already holds, so saves stay encrypted and
- * readable after the next launch.
- */
 const NEGATIVE_RECHECK_MS = 5_000;
 const FAILURE_RECHECK_MS = 30_000;
 const SHOWN_RECHECK_MS = 30_000;
@@ -185,9 +152,6 @@ let providerObservation: {
   storage: ReadableSafeStorage;
   state: SafeStorageBackendState;
 } | null = null;
-// Bumped by every synchronous observation and every drop. An asynchronous
-// re-check applies only if none happened while it ran, and only if no newer
-// asynchronous re-check already applied.
 let synchronousObservations = 0;
 let asyncRechecks = 0;
 let appliedAsyncRecheck = 0;
@@ -195,7 +159,6 @@ const negativeRecheckAt = new WeakMap<ReadableSafeStorage, number>();
 const failureRecheckAt = new WeakMap<ReadableSafeStorage, number>();
 const shownRecheckAt = new WeakMap<ReadableSafeStorage, number>();
 
-// Helper readiness is not proof that Chromium in this parent initialized.
 const nativeConfirmed = new WeakSet<object>();
 const nativeAttempted = new WeakSet<object>();
 const recoveryRequired = new WeakSet<object>();
@@ -221,7 +184,6 @@ function recordProviderObservation(
 ): void {
   recordProviderState(storage, state);
   providerObservation = { storage, state };
-  // Every observation, synchronous or not, opens the negative re-check window.
   negativeRecheckAt.set(storage, performance.now() + NEGATIVE_RECHECK_MS);
   if (synchronous) synchronousObservations += 1;
 }
@@ -234,16 +196,10 @@ function probeLinuxSecretService(
   return state;
 }
 
-/**
- * Chromium consumes its one-shot native initialization even on failure, so
- * its first availability call needs a live positive, never a remembered one.
- * Recovery-routed storage never calls that getter.
- */
 function nativeInitialized(storage: ReadableSafeStorage): boolean {
   return nativeAttempted.has(storage) || recoveryRequired.has(storage);
 }
 
-/** The remembered provider state; see the trigger list above. */
 function observeLinuxSecretService(
   storage: ReadableSafeStorage,
 ): SafeStorageBackendState {
@@ -274,27 +230,13 @@ function readyLinuxStorage(): ReadableSafeStorage | null {
   return isReadableSafeStorage(storage) ? storage : null;
 }
 
-/**
- * Re-check the provider after a native encrypt or decrypt failure, so the
- * error that follows reports the current state. Throttled; Retry is not.
- */
 export function recheckSafeStorageAfterFailure(): void {
   const storage = readyLinuxStorage();
   if (storage) recheckAfterFailure(storage);
 }
 
-/** What asked for a re-check: the notice's Retry, or the notice being shown. */
 export type SafeStorageRecheckTrigger = 'retry' | 'shown';
 
-/**
- * Re-check the provider off the main thread and report whether its state
- * changed. `retry` is unthrottled and lifts every throttle and helper backoff,
- * so the caller's next operation re-routes, through CAN-5422 helper recovery
- * when the parent's native initialization failed. `shown` keeps a displayed
- * notice current and runs at most every SHOWN_RECHECK_MS. A newer re-check,
- * such as a Retry overlapping a shown check, always supersedes an older one.
- * A no-op on macOS and Windows.
- */
 export async function recheckSafeStorage(
   trigger: SafeStorageRecheckTrigger,
 ): Promise<boolean> {
@@ -314,8 +256,6 @@ export async function recheckSafeStorage(
   const request = ++asyncRechecks;
   const synchronousAtStart = synchronousObservations;
   const state = await getLinuxSecretServiceStateAsync();
-  // A synchronous observation since this request started is at least as
-  // fresh, and a newer request that already applied supersedes this one.
   if (
     synchronousObservations === synchronousAtStart &&
     request > appliedAsyncRecheck
@@ -326,21 +266,14 @@ export async function recheckSafeStorage(
   return providerObservation?.state !== previous;
 }
 
-// Readiness metadata only: every actual recovery cipher runs in a fresh helper.
 const recoveryReady = new WeakSet<ReadableSafeStorage>();
 const recoveryRetryAt = new WeakMap<ReadableSafeStorage, number>();
 
 interface SpawnDecryption {
   readonly expiresAt: number;
-  // null denotes a genuine, non-retryable ciphertext failure, not unavailability.
   readonly plaintext: string | null;
 }
 
-// Bound both metadata and retained plaintext per native storage instance. Hashes
-// avoid retaining caller-owned ciphertext buffers. Positive results also prevent
-// replaying healthy records before a bad record when an injector drops its cache.
-// Each outcome has 64 slots: positive churn must never evict failure backoff.
-// Oversized/evicted positives remain live rather than growing secret retention.
 const spawnDecryptions = new WeakMap<
   ReadableSafeStorage,
   Map<string, SpawnDecryption>
@@ -462,7 +395,6 @@ function decryptString(
   const digest = createHash('sha256').update(encrypted).digest('hex');
   const results = spawnDecryptions.get(storage);
   const recent = results?.get(digest);
-  // Explicit reads/Retry bypass and evict either outcome, even before expiry.
   if (options.forSpawn && recent && performance.now() < recent.expiresAt) {
     if (recent.plaintext === null) throw unreadableRecoveryCiphertext();
     return recent.plaintext;
@@ -482,7 +414,6 @@ function decryptString(
       failure.state === 'secure' &&
       failure.backend === 'gnome_libsecret' &&
       failure.retryable === false;
-    // A healthy helper rejecting these bytes says nothing about sibling secrets.
     if (!unreadableCiphertext) invalidateRecovery(storage);
     else if (options.forSpawn) rememberSpawnDecryption(storage, digest, null);
     throw error;
@@ -521,8 +452,6 @@ function classifySafeStorage(
         backend,
       };
     }
-    // Chromium consumes its one-shot initialization config even on failure.
-    // Do not poison it by probing while the service is absent or locked.
   }
 
   let available: boolean;
@@ -586,13 +515,6 @@ function isEncryptionAvailable(
   return available === false ? recoveryAvailable(storage, options) : available;
 }
 
-/**
- * Lazily classifies a fresh Electron context without encryption. On Linux it
- * reads the remembered provider state and launches nothing. Before app
- * readiness it returns `unavailable`; backend probes run only after readiness.
- * Each facade write independently evaluates the same policy again. Secret
- * consumers use the typed secure-storage policy layer.
- */
 export function getSafeStorageStatus(
   options: SafeStorageReadOptions = {},
 ): SafeStorageStatus {
@@ -605,9 +527,7 @@ function refuseSafeStorageWrite(status: DeniedSafeStorageStatus): never {
       state: status.state,
       backend: status.backend,
     });
-  } catch {
-    // An unavailable logger must not replace the typed write refusal.
-  }
+  } catch {}
   throw new SafeStorageWriteError(status);
 }
 
@@ -635,7 +555,6 @@ function encryptString(text: string): Buffer {
 
 export function getReadableSafeStorage(
   options: SafeStorageReadOptions & {
-    /** Environment writes must distinguish provider denial from native false. */
     readonly requireSecureProvider?: boolean;
   } = {},
 ): ReadableSafeStorage | null {

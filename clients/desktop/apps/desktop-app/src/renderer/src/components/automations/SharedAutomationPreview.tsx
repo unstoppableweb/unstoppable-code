@@ -1,3 +1,4 @@
+import { useBotsOn } from '@canopy/ui-app/workflows';
 import { Badge, type BadgeTone } from '@canopy/ui-shared/primitives/Badge';
 import type { JSX } from 'react';
 import {
@@ -25,14 +26,6 @@ import { AutomationPublicShareRow } from './AutomationPublicShareRow';
 import { canManagePublicLink } from '@/components/shared/share/canManagePublicLink';
 import { POSTHOG_REPLAY_BLOCK_CLASS } from '@canopy/desktop-instrumentation/posthog-replay-privacy';
 
-/**
- * Local relationship between a shared Automation and this machine's
- * activities, derived by the caller from `remote` / `installedFrom` metadata:
- *  - `shared-by-you`: a local activity is the source of this share.
- *  - `installed`: a local copy was installed from this share and is current.
- *  - `update-available`: a local copy was installed from this share and the
- *    server document has changed since (contentHash mismatch).
- */
 export type SharedAutomationLocalBadge =
   | 'shared-by-you'
   | 'installed'
@@ -55,11 +48,6 @@ const BADGE_TONES: Record<SharedAutomationLocalBadge, BadgeTone> = {
   'update-available': 'info',
 };
 
-/**
- * Render the trigger in the recipient-local timezone. Shared documents pin
- * `timezone: 'local'` by design: a cron fires on the recipient's clock, and a
- * one-time run shows as the local wall-clock instant.
- */
 function describeTrigger(trigger: SharedAutomationTrigger): string {
   if (trigger.kind === 'cron') {
     return `${getAutomationTriggerLabel(trigger)} · ${trigger.expression}`;
@@ -69,10 +57,15 @@ function describeTrigger(trigger: SharedAutomationTrigger): string {
   ).toLocaleString()}`;
 }
 
-function describeSharedAction(action: SharedAutomationAction): string {
+function describeSharedAction(
+  action: SharedAutomationAction,
+  botsOn: boolean,
+): string {
   switch (action.type) {
     case 'app_advisor_prompt':
-      return `${ORCHESTRATOR_LABEL} prompt`;
+      return botsOn
+        ? 'Prompt to their default Bot'
+        : `${ORCHESTRATOR_LABEL} prompt`;
     case 'standalone_prompt':
       return `${CHAT_LABEL} prompt (recipient picks the project)`;
     case 'worktree_prompt':
@@ -85,8 +78,6 @@ function describeSharedAction(action: SharedAutomationAction): string {
           return `Workflow · ${action.pipeline.name ?? action.pipeline.curatedKey} (curated)`;
         case 'unresolved':
           return `Workflow · ${action.pipeline.name ?? 'a workflow you choose'} (recipient picks the workflow)`;
-        // The definition travels with the share, so an absent name must not
-        // fall through to the `shared` wording (or render as empty).
         case 'inline':
         case 'packaged':
           return `Workflow · ${action.pipeline.name ?? 'included workflow'} (included in this share)`;
@@ -101,17 +92,11 @@ function promptPreview(action: SharedAutomationAction): string | null {
   return action.prompt;
 }
 
-/**
- * Read-only detail pane for one shared Automation: the portable document
- * rendered field-by-field (trigger in recipient-local time, action summary,
- * portable plugins, input keys) plus ownership, lineage, and the local
- * install/share relationship badge. Pure display — installing is the PR9
- * wizard's job.
- */
 export function SharedAutomationPreview({
   detail,
   localBadge,
 }: SharedAutomationPreviewProps): JSX.Element {
+  const botsOn = useBotsOn();
   const { automation } = detail;
   const plugins =
     automation.action.type === 'worktree_pipeline'
@@ -173,7 +158,7 @@ export function SharedAutomationPreview({
               label="Action"
               control={
                 <SettingsRowsValue dataTestId="shared-automation-preview-action">
-                  {describeSharedAction(automation.action)}
+                  {describeSharedAction(automation.action, botsOn)}
                 </SettingsRowsValue>
               }
             />
@@ -182,8 +167,6 @@ export function SharedAutomationPreview({
               label="Owner"
               control={
                 <SettingsRowsValue>
-                  {/* A person owner's name is blocked from replay; a team's or
-                organization's is recorded. */}
                   {'name' in detail.owner && detail.owner.name !== null ? (
                     <span
                       className={
@@ -206,7 +189,6 @@ export function SharedAutomationPreview({
               label="Shared by"
               control={
                 <SettingsRowsValue>
-                  {/* The sharer is a person: replay records a box for the name. */}
                   {detail.createdBy.name === null &&
                   detail.createdBy.email === null ? (
                     'Unknown'
@@ -226,8 +208,6 @@ export function SharedAutomationPreview({
           facts={detail}
           name={detail.automation.name}
           initialShare={detail.publicShare ?? null}
-          // The author can manage it, and so can an organization admin who
-          // may delete a departed creator's share, as in the share dialog.
           canManage={canManagePublicLink(detail)}
         />
 

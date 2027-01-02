@@ -52,7 +52,6 @@ interface AccountRoute {
   fingerprint: string;
 }
 
-/** Captures explicit account connections, leaving OAuth tokens on the hosted service. */
 export class CliOpenCodeAccountMcp {
   readonly routes = new Map<string, AccountRoute>();
   private rows: AccountMcpConnection[] | undefined;

@@ -1,4 +1,5 @@
 import { hostPlatformOperatingSystem } from '@canopy/core-platform';
+import { isBotProjectId } from '@canopy/protocol/chat-targets';
 import { isScriptActionRelativePath } from '@canopy/protocol/script-actions';
 import { TERMINAL_SHELL_UNAVAILABLE_PREFIX } from '@canopy/protocol/terminal';
 import {
@@ -15,10 +16,9 @@ import { waitForWorktreeGitSetup } from '../lib/worktree-git-setup';
 import { stat } from 'node:fs/promises';
 import path from 'node:path';
 import {
+  ClaudeTerminalLaunchError,
   TERMINAL_USER_CLOSE_SIGNAL,
   type ManagedTerminalCommand,
-  type RemoteControlEntityEnvelope,
-  type RemoteControlTarget,
   type TerminalKillRequest,
   type TerminalResizeRequest,
   type TerminalRestoreRequest,
@@ -29,7 +29,6 @@ import {
   type TerminalWriteRequest,
   type TerminalWriteDisposition,
 } from '@canopy/desktop-shared/types';
-import { worktreeScopedParentLocalId } from '@canopy/protocol/remote-control/shell';
 import { validateId, validateOptionalRepoId } from '../lib/validation';
 import { assertNotSplitLocked } from './split-lock-service';
 import {
@@ -39,11 +38,18 @@ import {
 } from '@canopy/core-runtime/node/terminal';
 import {
   desktopManagedTerminalEnvironmentFor,
+  desktopShellTerminalEnvironmentFor,
   desktopTerminalEnvironmentFor,
   desktopTerminalShells,
   workerTerminal,
 } from '../terminal/worker-terminal';
+import {
+  matchesBotTerminalHome,
+  type DaemonClaudeTerminalPlacement,
+} from '../terminal/daemon-claude-terminal-bot-target';
+import { reserveDaemonTerminalSlot } from '../terminal/daemon-terminal-capacity';
 import type { DaemonTerminalRouteContext } from '../terminal/daemon-terminal-route';
+import { isDaemonTerminalUnavailable } from '../terminal/daemon-terminal-unavailable';
 import { listDaemonTerminalProfiles } from '../terminal/daemon-terminal-profile-route';
 import { detectGitExecutable } from '../lib/git-executable';
 import {
@@ -59,21 +65,11 @@ import { guardBotEntry, isCustomBotProject } from '../bots/bot-entry-guard';
 
 export const MAX_TERMINAL_WRITE_BYTES = 64 * 1024;
 const MAX_TERMINAL_WRITE_RECEIPTS = 4096;
-/**
- * Each write's key, whether its caller's authority refused it, and how many
- * of its writes still wait in a queue.
- */
 interface TerminalWriteReceipt {
   refused: boolean;
   pending: number;
 }
 const terminalWriteReceipts = new Map<string, TerminalWriteReceipt>();
-/**
- * Receipts whose writes have all settled, oldest first. Only these count
- * toward the limit and are evicted: one whose write still waits would let a
- * retry under its key be taken as new and sent twice (CAN-9247), and however
- * many wait, a settled one keeps its place among the newest settled.
- */
 const settledTerminalWriteReceipts = new Set<string>();
 
 function settleTerminalWriteReceipt(receiptKey: string): void {
@@ -85,6 +81,20 @@ function settleTerminalWriteReceipt(receiptKey: string): void {
     terminalWriteReceipts.delete(oldest);
   }
 }
+
+const PROMPT_WRITE_STEPS = [
+  'clear-0',
+  'clear-1',
+  'clear-2',
+  'guarded-0',
+  'guarded-1',
+  'guarded-2',
+  'forced-0',
+  'paste',
+  'undo-0',
+  'undo-1',
+  'undo-2',
+] as const;
 
 export function rememberTerminalInitialPrompt(
   terminalId: string,
@@ -99,11 +109,17 @@ export function rememberTerminalInitialPrompt(
       error instanceof Error ? error.message : String(error),
     );
   }
-  for (const suffix of ['clear-0', 'clear-1', 'clear-2', 'paste', 'submit']) {
-    const receiptKey = `${terminalId}:${idempotencyKey}-${suffix}`;
-    terminalWriteReceipts.set(receiptKey, { refused: false, pending: 0 });
-    settleTerminalWriteReceipt(receiptKey);
-  }
+  for (const suffix of [...PROMPT_WRITE_STEPS, 'submit'])
+    countTerminalWriteAsDone(terminalId, `${idempotencyKey}-${suffix}`);
+}
+
+export function countTerminalWriteAsDone(
+  terminalId: string,
+  idempotencyKey: string,
+): void {
+  const receiptKey = `${terminalId}:${idempotencyKey}`;
+  terminalWriteReceipts.set(receiptKey, { refused: false, pending: 0 });
+  settleTerminalWriteReceipt(receiptKey);
 }
 
 export class TerminalServiceError extends Error {
@@ -309,29 +325,6 @@ function validateManagedCommand(
   }
 }
 
-function sessionMatchesTarget(
-  session: TerminalSession,
-  target?: RemoteControlTarget,
-): boolean {
-  if (!target) {
-    return true;
-  }
-  if (
-    target.workspaceLocalId &&
-    target.workspaceLocalId !== session.projectId
-  ) {
-    return false;
-  }
-  if (target.worktreeLocalId && target.worktreeLocalId !== session.worktreeId) {
-    return false;
-  }
-  if (target.terminalLocalId && target.terminalLocalId !== session.id) {
-    return false;
-  }
-  return true;
-}
-
-/** The checks every terminal a request opens passes, wherever it runs. */
 function validateSpawnRequest(request: TerminalSpawnRequest): void {
   try {
     validateId(request.projectId, 'projectId');
@@ -364,7 +357,10 @@ function validateSpawnRequest(request: TerminalSpawnRequest): void {
   }
 }
 
-export function spawnTerminal(request: TerminalSpawnRequest): TerminalSession {
+export function spawnTerminal(
+  request: TerminalSpawnRequest,
+  { localWindow = false }: { localWindow?: boolean } = {},
+): TerminalSession {
   validateSpawnRequest(request);
   let relativeCwd: string | undefined;
   if (request.relativeCwd !== undefined && request.relativeCwd !== '') {
@@ -395,6 +391,13 @@ export function spawnTerminal(request: TerminalSpawnRequest): TerminalSession {
     repoId: request.selectedRepoId,
     managedCommand: request.managedCommand,
     cwd: relativeCwd,
+    ...(localWindow &&
+      !request.managedCommand && {
+        environment: desktopShellTerminalEnvironmentFor(
+          request.projectId,
+          request.worktreeId,
+        ),
+      }),
     ...(request.managedCommand
       ? {}
       : {
@@ -442,20 +445,12 @@ async function authorizeRelativeTerminalTarget(
   }
 }
 
-/**
- * Opens a terminal for a user entry point (renderer IPC, Portal). On Linux x64
- * a Default shell may need the account lookup, so it is awaited off the main
- * thread first; shell selection remains synchronous and cache-only.
- */
 export async function spawnTerminalForRenderer(
   request: TerminalSpawnRequest,
   route?: DaemonTerminalRouteContext,
   canStart?: () => boolean,
 ): Promise<TerminalSession> {
   validateSpawnRequest(request);
-  // Creation returns its reservation before Git materializes the checkout.
-  // Wait before resolving relative paths or selecting either execution host.
-  // Do not claim the outcome: a subsequent chat send must still see failures.
   const setup = await waitForWorktreeGitSetup(
     request.projectId,
     request.worktreeId,
@@ -472,7 +467,6 @@ export async function spawnTerminalForRenderer(
     request.worktreeId,
     request.selectedRepoId,
   );
-  // Check the relative path before terminal resolution follows links.
   await guardBotEntry(request.projectId, [
     path.resolve(cwd, request.relativeCwd ?? ''),
   ]);
@@ -485,7 +479,6 @@ export async function spawnTerminalForRenderer(
     ) {
       throw new TerminalServiceError(
         'invalid_target',
-        // Terminal surfaces show safe startup diagnostics with this marker.
         `${TERMINAL_SHELL_UNAVAILABLE_PREFIX}Couldn't open terminal: working directory does not exist: ${cwd}`,
       );
     }
@@ -509,9 +502,6 @@ export async function spawnTerminalForRenderer(
     request.terminalProfileId === 'git-bash' &&
     isWindowsHost()
   ) {
-    // Profile listing now runs in core-daemon via inputs.selectGitExecutable;
-    // ensure Electron main has published CANOPY_GIT_EXECUTABLE before either
-    // daemon-placed or in-process Windows launches resolve Git Bash.
     await detectGitExecutable().catch(() => undefined);
   }
   if (canStart?.() === false) {
@@ -524,25 +514,34 @@ export async function spawnTerminalForRenderer(
     const placed = await spawnDaemonTerminal(request, route);
     if (placed) return placed;
   } else {
-    // The bridge, Portal and other non-local callers stay in process (CAN-5093).
     recordDaemonRoute('terminals', 'caller');
   }
-  return spawnTerminal(request);
+  return spawnTerminal(request, { localWindow: route?.localWindow === true });
 }
 
-/**
- * An eligible local window terminal in the daemon's terminal host
- * (CAN-5088, CAN-5718), after the checks the
- * in-process engine runs; `null` keeps it in process. A daemon that can't be
- * reached opens it in process with the background service warning, and one
- * that cannot start its terminal host opens it in process too; any other
- * refusal from a reached daemon fails the request.
- */
+async function withDaemonTerminalStart(
+  projectId: string,
+  worktreeId: string,
+  start: (onMirrored: () => void) => Promise<TerminalSession | null>,
+  reservedRelease?: () => void,
+): Promise<TerminalSession | null> {
+  const release = reservedRelease ?? reserveDaemonTerminalSlot('other');
+  if (release === null) return null;
+  try {
+    return await withWorkspaceTargetRuntimeStartReservation(
+      projectId,
+      worktreeId,
+      () => start(release),
+    );
+  } finally {
+    release();
+  }
+}
+
 async function spawnDaemonTerminal(
   request: TerminalSpawnRequest,
   route: DaemonTerminalRouteContext,
 ): Promise<TerminalSession | null> {
-  // Renderer ids pass the shared validators before any routing or path work.
   validateSpawnRequest(request);
   const routing =
     getDaemonDomainRoute<TerminalDaemonRoute>(DAEMON_DOMAIN_IDS.terminal) ??
@@ -551,12 +550,12 @@ async function spawnDaemonTerminal(
   if (!target) return null;
   const shell = desktopTerminalShells.profile(request.terminalProfileId);
   try {
-    // Held until the terminal is mirrored, so archiving waits for it.
-    const session = await withWorkspaceTargetRuntimeStartReservation(
+    const session = await withDaemonTerminalStart(
       request.projectId,
       request.worktreeId,
-      () =>
+      (onMirrored) =>
         routing.getDaemonTerminals().create({
+          onMirrored,
           projectId: request.projectId,
           worktreeId: request.worktreeId,
           scope: target.scope,
@@ -564,7 +563,7 @@ async function spawnDaemonTerminal(
           cwdRelativePath: '',
           cwd: target.rootPath,
           shell,
-          environment: desktopTerminalEnvironmentFor(
+          environment: desktopShellTerminalEnvironmentFor(
             request.projectId,
             request.worktreeId,
           ),
@@ -578,6 +577,7 @@ async function spawnDaemonTerminal(
           }),
         }),
     );
+    if (!session) return null;
     routing.noteDaemonTerminalServed();
     return session;
   } catch (error) {
@@ -586,19 +586,12 @@ async function spawnDaemonTerminal(
   }
 }
 
-// The newest scrollback a recreated daemon terminal replays (its window's size).
 const DAEMON_RESTORE_SCROLLBACK_MAX_CHARS = 1024 * 1024;
 
-/**
- * Restarts an eligible persisted shell in the daemon, as the engine
- * restarts one in process; `null` leaves it to the
- * engine, which also refuses a terminal that is not restorable.
- */
 async function restoreDaemonTerminal(
   request: TerminalRestoreRequest,
   route: DaemonTerminalRouteContext,
 ): Promise<TerminalSession | null> {
-  // Metadata only: a daemon that keeps the record replays its own history.
   const persisted = terminalPersistenceStore.getTerminalMetadata(
     request.terminalId,
   );
@@ -623,8 +616,6 @@ async function restoreDaemonTerminal(
     route,
   );
   if (!target) return null;
-  // An older daemon still takes the history with the restore. The source is
-  // chosen, prepared and dispatched on one session.
   const bound = await routing.negotiateDaemonRestore();
   const recorded = bound.records;
   if (
@@ -650,16 +641,17 @@ async function restoreDaemonTerminal(
     session.cwd,
   );
   try {
-    const restored = await withWorkspaceTargetRuntimeStartReservation(
+    const restored = await withDaemonTerminalStart(
       session.projectId,
       session.worktreeId,
-      (): Promise<TerminalSession | null> => {
+      (onMirrored): Promise<TerminalSession | null> => {
         const current = terminalPersistenceStore.getTerminalMetadata(
           request.terminalId,
         );
         if (!current || current.revision !== persisted.revision)
           return Promise.resolve(null);
         return routing.recreateDaemonTerminal(bound, {
+          onMirrored,
           terminalId: request.terminalId,
           projectId: session.projectId,
           worktreeId: session.worktreeId,
@@ -668,10 +660,16 @@ async function restoreDaemonTerminal(
           cwdRelativePath: directory.cwdRelativePath,
           cwd: directory.cwd,
           shell: desktopTerminalShells.persisted(session),
-          environment: desktopTerminalEnvironmentFor(
-            session.projectId,
-            session.worktreeId,
-          ),
+          environment:
+            session.initialCommand === undefined
+              ? desktopShellTerminalEnvironmentFor(
+                  session.projectId,
+                  session.worktreeId,
+                )
+              : desktopTerminalEnvironmentFor(
+                  session.projectId,
+                  session.worktreeId,
+                ),
           cols: request.cols,
           rows: request.rows,
           createdAt: Date.now(),
@@ -694,6 +692,8 @@ async function restoreDaemonTerminal(
   }
 }
 
+const restoringTerminals = new Map<string, Promise<TerminalSession>>();
+
 export async function restoreTerminalForRenderer(
   request: TerminalRestoreRequest,
   session: TerminalSession | undefined,
@@ -702,19 +702,60 @@ export async function restoreTerminalForRenderer(
   if (session && isCustomBotProject(session.projectId)) {
     await guardBotEntry(session.projectId, [session.cwd]);
   }
-  // A live daemon terminal stays there; a persisted one goes where the
-  // eligibility rules send the next terminal.
+  const pending = restoringTerminals.get(request.terminalId);
+  if (pending) {
+    if (route?.localWindow) return pending;
+    try {
+      return await pending;
+    } catch (error) {
+      if (!isDaemonTerminalUnavailable(error)) throw error;
+      const current =
+        workerTerminal.get(request.terminalId) ??
+        terminalPersistenceStore.getTerminalMetadata(request.terminalId)
+          ?.session ??
+        session;
+      if (current)
+        assertNotSplitLocked(
+          current.projectId,
+          current.worktreeId,
+          'restoring a terminal',
+        );
+      return restoreTerminalForRenderer(request, current, route);
+    }
+  }
   const daemon = workerTerminal.daemonTerminals;
   if (daemon?.has(request.terminalId))
     return daemon.reattach(request.terminalId, request.cols, request.rows);
-  if (!workerTerminal.get(request.terminalId)) {
-    if (route?.localWindow) {
-      const restored = await restoreDaemonTerminal(request, route);
-      if (restored) return restored;
-    } else recordDaemonRoute('terminals', 'caller');
-  }
+  if (workerTerminal.get(request.terminalId))
+    return restoreInProcess(request, session, route);
+
+  const restoring = restorePersistedTerminal(request, session, route).finally(
+    () => {
+      restoringTerminals.delete(request.terminalId);
+    },
+  );
+  restoringTerminals.set(request.terminalId, restoring);
+  return restoring;
+}
+
+async function restorePersistedTerminal(
+  request: TerminalRestoreRequest,
+  session: TerminalSession | undefined,
+  route?: DaemonTerminalRouteContext,
+): Promise<TerminalSession> {
+  if (route?.localWindow) {
+    const restored = await restoreDaemonTerminal(request, route);
+    if (restored) return restored;
+  } else recordDaemonRoute('terminals', 'caller');
+  return restoreInProcess(request, session, route);
+}
+
+async function restoreInProcess(
+  request: TerminalRestoreRequest,
+  session: TerminalSession | undefined,
+  route?: DaemonTerminalRouteContext,
+): Promise<TerminalSession> {
   return withPrefetchedHistory(request.terminalId, () => {
-    // Adoption can finish while preparation or history prefetch is awaiting.
     const currentDaemon = workerTerminal.daemonTerminals;
     if (currentDaemon?.has(request.terminalId))
       return currentDaemon.reattach(
@@ -726,15 +767,19 @@ export async function restoreTerminalForRenderer(
       terminalId: request.terminalId,
       cols: request.cols,
       rows: request.rows,
+      ...(route?.localWindow === true &&
+        session !== undefined &&
+        (session.kind === undefined || session.kind === 'shell') &&
+        session.initialCommand === undefined && {
+          environment: desktopShellTerminalEnvironmentFor(
+            session.projectId,
+            session.worktreeId,
+          ),
+        }),
     });
   });
 }
 
-/**
- * Runs an in-process restore with the terminal's history seeded from the
- * record (CAN-7051): main keeps no output of terminals that are not live.
- * A live terminal needs none.
- */
 async function withPrefetchedHistory<T>(
   terminalId: string,
   restore: () => T,
@@ -799,76 +844,6 @@ function validateManagedSpawnRequest(
   validateManagedCommand(request.managedCommand, { allowPathPrepend: true });
 }
 
-export function spawnManagedTerminal(
-  request: TerminalSpawnRequest & { cwd?: string },
-  botEntryGuarded = false,
-): TerminalSession | Promise<TerminalSession> {
-  validateManagedSpawnRequest(request);
-  // BOTS-49: a custom Bot's managed terminal starts only after the Bot
-  // folder guard; every other project keeps the synchronous entry.
-  if (!botEntryGuarded && isCustomBotProject(request.projectId))
-    return guardManagedTerminalCwd(request).then(() =>
-      spawnManagedTerminal(request, true),
-    );
-  return workerTerminal.create({
-    projectId: request.projectId,
-    worktreeId: request.worktreeId,
-    cols: request.cols,
-    rows: request.rows,
-    repoId: request.selectedRepoId,
-    managedCommand: request.managedCommand,
-    cwd:
-      request.relativeCwd === undefined || request.relativeCwd === ''
-        ? request.cwd
-        : ((): string | undefined => {
-            if (request.cwd !== undefined)
-              throw new TerminalServiceError(
-                'invalid_target',
-                'Cannot combine relative and absolute terminal directories.',
-              );
-            try {
-              return resolveTerminalRelativeCwd(
-                resolveWorktreeCwd(
-                  request.projectId,
-                  request.worktreeId,
-                  request.selectedRepoId,
-                ),
-                request.relativeCwd,
-              );
-            } catch {
-              throw new TerminalServiceError(
-                'invalid_target',
-                'Invalid relative terminal directory.',
-              );
-            }
-          })(),
-  });
-}
-
-/** The Bot folder guard for a custom Bot's managed terminal directory. */
-async function guardManagedTerminalCwd(
-  request: TerminalSpawnRequest & { cwd?: string },
-): Promise<void> {
-  const base =
-    request.cwd ??
-    resolveWorktreeCwd(
-      request.projectId,
-      request.worktreeId,
-      request.selectedRepoId,
-    );
-  const relativeCwd =
-    request.relativeCwd === '' ? undefined : request.relativeCwd;
-  await guardBotEntry(request.projectId, [
-    path.resolve(base, relativeCwd ?? ''),
-  ]);
-}
-
-/** Who asked for a managed Claude terminal, for its placement (CAN-5097 D4). */
-export interface ManagedTerminalPlacement {
-  /** The launch came from the Remote Control bridge; it stays in process. */
-  readonly fromRemoteBridge?: boolean;
-}
-
 function managedCommandOf(
   request: TerminalSpawnRequest & { cwd?: string },
 ): ManagedTerminalCommand {
@@ -881,92 +856,101 @@ function managedCommandOf(
   return command;
 }
 
-/**
- * Opens a managed Claude terminal in the daemon's terminal host when it is
- * eligible (CAN-5097), otherwise in process as `spawnManagedTerminal` does.
- * The same validation runs first either way.
- */
-export async function spawnPlacedManagedTerminal(
-  request: TerminalSpawnRequest & { cwd?: string },
-  placement: ManagedTerminalPlacement = {},
+function daemonCannotPlace(): ClaudeTerminalLaunchError {
+  return new ClaudeTerminalLaunchError(
+    'cannot_start',
+    "This terminal can't start because the background service can't place it.",
+  );
+}
+
+export async function spawnDaemonOwnedClaudeTerminal(
+  request: TerminalSpawnRequest & { cwd: string },
+  placement: DaemonClaudeTerminalPlacement,
 ): Promise<TerminalSession> {
   validateManagedSpawnRequest(request);
   const command = managedCommandOf(request);
   const routing =
     getDaemonDomainRoute<TerminalDaemonRoute>(DAEMON_DOMAIN_IDS.terminal) ??
     (await import('../terminal/daemon-terminal-route'));
-  // Wherever this start is placed, what an earlier lost start of the same
-  // chat left in the daemon is killed first, or it is refused (CAN-10139).
   const key = routing.managedStartKey({
     projectId: request.projectId,
     worktreeId: request.worktreeId,
     ...(command.chatId !== undefined && { chatId: command.chatId }),
   });
   await routing.prepareManagedStart(key);
-  if (request.cwd === undefined) return spawnManagedTerminal(request);
-  const target = await routing.selectDaemonManagedTerminalTarget({
+  const placed = {
     projectId: request.projectId,
     worktreeId: request.worktreeId,
     selectedRepoId: request.selectedRepoId,
     relativeCwd: request.relativeCwd,
     cwd: request.cwd,
     managedKind: command.kind,
-    fromRemoteBridge: placement.fromRemoteBridge === true,
-  });
-  if (!target) return spawnManagedTerminal(request);
-  if (isCustomBotProject(request.projectId)) {
+    reachedDaemon: true,
+  };
+  const isBot = isBotProjectId(request.projectId);
+  const { reservation } = placement;
+  const target = isBot
+    ? reservation?.target
+    : await routing.selectDaemonManagedTerminalTarget({
+        ...placed,
+        ...(reservation && { holdsSlot: true }),
+      });
+  if (
+    !target ||
+    (isBot &&
+      (target.scope.workspaceId !== request.projectId ||
+        target.scope.worktreeId !== request.worktreeId ||
+        !(await matchesBotTerminalHome(request.projectId, request.cwd))))
+  )
+    throw daemonCannotPlace();
+  if (isCustomBotProject(request.projectId))
     await guardBotEntry(request.projectId, [request.cwd, target.rootPath]);
-  }
   await routing.sweepOrphanedDaemonManagedTerminals();
-  try {
-    const managed = await withWorkspaceTargetRuntimeStartReservation(
-      request.projectId,
-      request.worktreeId,
-      () =>
-        routing.trackManagedDaemonStart(key, () =>
-          routing.getDaemonTerminals().create({
-            projectId: request.projectId,
-            worktreeId: request.worktreeId,
-            scope: target.scope,
-            cwdRootId: target.cwdRootId,
-            cwdRelativePath: '',
-            cwd: target.rootPath,
-            shell: {
-              shell: command.executable,
-              args: command.args,
-              shellBasename: path.basename(command.executable),
-            },
-            environment: desktopManagedTerminalEnvironmentFor(
-              request.projectId,
-              request.worktreeId,
-              command,
-            ),
-            cols: request.cols,
-            rows: request.rows,
-            managed: {
-              kind: command.kind,
-              title: command.title,
-              ...(command.focusOnSpawn !== undefined && {
-                focusOnSpawn: command.focusOnSpawn,
-              }),
-              ...(command.chatId !== undefined && { chatId: command.chatId }),
-              ...(command.sessionKey !== undefined && {
-                sessionKey: command.sessionKey,
-              }),
-            },
-          }),
-        ),
-    );
-    routing.noteDaemonTerminalServed();
-    return managed;
-  } catch (error) {
-    if (routing.noteDaemonTerminalFallback(error))
-      return spawnManagedTerminal(request);
-    throw error;
-  }
+  const managed = await withDaemonTerminalStart(
+    request.projectId,
+    request.worktreeId,
+    (onMirrored) =>
+      routing.trackManagedDaemonStart(key, () =>
+        routing.getDaemonTerminals().create({
+          onMirrored,
+          projectId: request.projectId,
+          worktreeId: request.worktreeId,
+          scope: target.scope,
+          cwdRootId: target.cwdRootId,
+          cwdRelativePath: '',
+          cwd: target.rootPath,
+          shell: {
+            shell: command.executable,
+            args: command.args,
+            shellBasename: path.basename(command.executable),
+          },
+          environment: desktopManagedTerminalEnvironmentFor(
+            request.projectId,
+            request.worktreeId,
+            command,
+          ),
+          cols: request.cols,
+          rows: request.rows,
+          managed: {
+            kind: command.kind,
+            title: command.title,
+            ...(command.focusOnSpawn !== undefined && {
+              focusOnSpawn: command.focusOnSpawn,
+            }),
+            ...(command.chatId !== undefined && { chatId: command.chatId }),
+            ...(command.sessionKey !== undefined && {
+              sessionKey: command.sessionKey,
+            }),
+          },
+        }),
+      ),
+    reservation?.release,
+  );
+  if (!managed) throw daemonCannotPlace();
+  routing.noteDaemonTerminalServed();
+  return managed;
 }
 
-/** Read-only receipt probe so callers can skip pre-write policy on a replay. */
 export function hasTerminalWriteReceipt(
   terminalId: string,
   idempotencyKey: string,
@@ -974,9 +958,21 @@ export function hasTerminalWriteReceipt(
   return terminalWriteReceipts.has(`${terminalId}:${idempotencyKey}`);
 }
 
+export function forgetTerminalPromptWrites(
+  terminalId: string,
+  inputId: string,
+): void {
+  for (const step of PROMPT_WRITE_STEPS) {
+    const receiptKey = `${terminalId}:${inputId}-${step}`;
+    terminalWriteReceipts.delete(receiptKey);
+    settledTerminalWriteReceipts.delete(receiptKey);
+  }
+}
+
 export function writeTerminal(
   request: TerminalWriteRequest & TerminalOperationScope,
   canCommit?: () => boolean,
+  onSettled?: (taken: boolean) => void,
 ): TerminalWriteDisposition {
   validateTerminalId(request.terminalId);
   validateTerminalOperationScope(request);
@@ -1003,10 +999,6 @@ export function writeTerminal(
   const receipt = receiptKey
     ? terminalWriteReceipts.get(receiptKey)
     : undefined;
-  // A guarded daemon write waits in its shell's queue, where its caller's
-  // authority is asked again. A retry under its key goes behind it and is
-  // sent, under its own caller's authority, only if every earlier one was
-  // refused: never twice, and never lost to a refusal.
   if (
     receipt &&
     !(canCommit && workerTerminal.daemonTerminals?.has(request.terminalId))
@@ -1026,8 +1018,6 @@ export function writeTerminal(
       state.refused = false;
       return true;
     });
-  // A write the daemon refused before running it was not sent: its key's
-  // next write goes (CAN-9237). Its receipt is kept while it waits.
   state.pending += 1;
   if (receiptKey) {
     settledTerminalWriteReceipts.delete(receiptKey);
@@ -1053,15 +1043,16 @@ export function writeTerminal(
           passed = false;
           state.refused = true;
         }),
-      settled,
+      (taken) => {
+        settled();
+        onSettled?.(taken);
+      },
     );
   } catch (error) {
-    // Refused before it was queued: a new key leaves no receipt.
     if (receiptKey && !receipt) terminalWriteReceipts.delete(receiptKey);
     settled();
     throw error;
   }
-  // A retry after its key's write was refused is the one that goes.
   return receipt && !state.refused ? 'already_written' : 'written';
 }
 
@@ -1095,10 +1086,6 @@ export function closeTerminal(
   });
 }
 
-/**
- * `closeTerminal` for a caller that must know the close ran: a daemon shell's
- * close is queued, and may be dropped before it runs (CAN-9478).
- */
 export function closeTerminalSettled(
   request: TerminalKillRequest & TerminalOperationScope,
   canCommit: () => boolean,
@@ -1113,49 +1100,4 @@ export function closeTerminalSettled(
       onSettled: resolve,
     });
   });
-}
-
-export function terminalSessionToRemoteControlEntity(
-  session: TerminalSession,
-  options: {
-    includeBuffer?: boolean;
-    running?: boolean;
-    exited?: boolean;
-  } = {},
-): RemoteControlEntityEnvelope {
-  const buffer = options.includeBuffer
-    ? workerTerminal.replayText(session.id)
-    : null;
-  return {
-    entityType: 'terminal_session',
-    localId: session.id,
-    parentLocalId: worktreeScopedParentLocalId(
-      session.projectId,
-      session.worktreeId,
-    ),
-    payload: {
-      id: session.id,
-      terminalLocalId: session.id,
-      workspaceLocalId: session.projectId,
-      worktreeLocalId: session.worktreeId,
-      cwd: session.cwd,
-      title: session.shellBasename,
-      running: options.running ?? true,
-      exited: options.exited ?? false,
-      ...(buffer !== null ? { buffer } : {}),
-    },
-  };
-}
-
-export function listTerminalRemoteControlEntities(
-  target?: RemoteControlTarget,
-): RemoteControlEntityEnvelope[] {
-  return workerTerminal
-    .list()
-    .filter((session) => sessionMatchesTarget(session, target))
-    .map((session) =>
-      terminalSessionToRemoteControlEntity(session, {
-        includeBuffer: target?.terminalLocalId === session.id,
-      }),
-    );
 }

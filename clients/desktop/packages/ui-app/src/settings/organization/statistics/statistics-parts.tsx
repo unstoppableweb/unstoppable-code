@@ -27,13 +27,6 @@ import type {
 } from '@canopy/protocol/settings/organization';
 import { formatCount, formatDuration, formatTokens, formatUsd } from './format';
 
-/*
- * The Statistics tab's toolbar, panels and table columns: display parts
- * without data reads, kept apart from `TeamStatisticsSection` so its loading
- * skeleton draws the same parts without loading the section.
- */
-
-/** A workflow's kind: routine metadata, so plain text, not a marker. */
 const PIPELINE_TYPE_LABEL: Record<PipelineUsageType, string> = {
   bundled: 'Bundled',
   shared: 'Shared',
@@ -58,7 +51,6 @@ const METRIC_TABS: ReadonlyArray<{ key: MetricTab; label: string }> = [
   { key: 'activity', label: 'Activity' },
 ];
 
-/** Personal statistics cover one person, so there is no People leaderboard. */
 const PERSONAL_METRIC_TABS = METRIC_TABS.filter((tab) => tab.key !== 'people');
 
 const MS_PER_HOUR = 60 * 60 * 1000;
@@ -87,13 +79,11 @@ const GRANULARITY_OPTIONS: ReadonlyArray<{
   { value: 'week', label: 'Weekly' },
 ];
 
-// --- URL query defaults (omitted from the URL when a value matches) ---
 export const DEFAULT_TAB: MetricTab = 'overview';
 export const DEFAULT_SCOPE: 'organization' | 'team' = 'organization';
 export const DEFAULT_GRANULARITY: TelemetryTimeGranularity = 'day';
 export const DEFAULT_RANGE_KEY: RangeKey = '7d';
 
-/** Validate the `tab` query param, falling back to the default metric tab. */
 export function parseMetricTab(value: string | null): MetricTab {
   switch (value) {
     case 'overview':
@@ -108,12 +98,10 @@ export function parseMetricTab(value: string | null): MetricTab {
   }
 }
 
-/** Validate the `scope` query param, falling back to organization scope. */
 export function parseScope(value: string | null): 'organization' | 'team' {
   return value === 'team' ? 'team' : DEFAULT_SCOPE;
 }
 
-/** Validate the `gran` query param, falling back to daily granularity. */
 export function parseGranularity(
   value: string | null,
 ): TelemetryTimeGranularity {
@@ -127,7 +115,6 @@ export function parseGranularity(
   }
 }
 
-/** Validate the `range` short key, falling back to the default 7-day range. */
 export function parseRangeKey(value: string | null): RangeKey {
   switch (value) {
     case '1h':
@@ -146,9 +133,6 @@ export function rangeMsForKey(key: RangeKey): number {
   if (match) {
     return match.ms;
   }
-  // Unreachable in practice (RANGE_OPTIONS covers every RangeKey and callers
-  // pass validated keys), but fall back to the configured default range rather
-  // than a hard-coded literal so this never drifts if DEFAULT_RANGE_KEY changes.
   const fallback = RANGE_OPTIONS.find(
     (entry) => entry.key === DEFAULT_RANGE_KEY,
   );
@@ -160,7 +144,6 @@ export function rangeKeyForMs(ms: number): RangeKey {
   return option ? option.key : DEFAULT_RANGE_KEY;
 }
 
-/** The Workflows tab's table columns. */
 export const PIPELINE_USAGE_COLUMNS: ReadonlyArray<
   DataTableColumn<TeamUsageResponse['pipelines'][number]>
 > = [
@@ -201,7 +184,6 @@ export const PIPELINE_USAGE_COLUMNS: ReadonlyArray<
   },
 ];
 
-/** The Activity tab's table columns. */
 export const ACTIVITY_COLUMNS: ReadonlyArray<
   DataTableColumn<TeamUsageResponse['eventTypeStatusCounts'][number]>
 > = [
@@ -232,7 +214,6 @@ export interface StatisticsToolbarProps {
   readonly filters: Omit<FilterPopoverProps, 'personal'>;
 }
 
-/** Six peer views: page tabs, with the range and filter beneath. */
 export function StatisticsToolbar({
   personal,
   activeTab,
@@ -285,26 +266,11 @@ export interface FilterPopoverProps {
   userId: string;
   onUserChange: (userId: string) => void;
   members: readonly OrganizationMember[];
-  /** Offer granularity only: personal statistics have no team or person scope. */
   personal: boolean;
-  /** Replay-privacy class for the Person select, which lists member names. */
   blockClassName: string;
-  /**
-   * Renders the active-filter dot when a collapsed popover filter
-   * (scope / granularity / person) is off its default. Range is excluded — it
-   * is a visible standalone control, so it never drives the dot on its own.
-   */
   hasActiveFilters: boolean;
 }
 
-/**
- * Collapses the Scope / Granularity / Person filters behind a single icon
- * trigger so the tab-bar row stays a clean single line. The shared `Popover`
- * owns focus, Escape, outside presses (its selects' menus count as inside)
- * and focus return. A small dot on the trigger signals when one of these
- * collapsed filters is non-default; range lives outside the popover and is
- * excluded.
- */
 function FilterPopover({
   scope,
   onScopeChange,
@@ -436,12 +402,7 @@ interface SelectControlProps {
   onChange: (value: string) => void;
   options: ReadonlyArray<{ value: string; label: string }>;
   testId: string;
-  /**
-   * Stacks the label above a full-width select instead of the default inline
-   * label-beside-select layout. Used inside the narrow filter popover.
-   */
   stacked?: boolean;
-  /** Extra classes for the `<select>` (for example replay privacy). */
   selectClassName?: string;
 }
 
@@ -474,7 +435,6 @@ function SelectControl({
       </FormField>
     );
   }
-  // A toolbar filter: the name sits beside its dropdown on one line.
   return (
     <span className="inline-flex items-center gap-1.5 text-xs font-medium fg-secondary">
       <span id={labelId}>{label}</span>
@@ -530,7 +490,6 @@ interface StatisticsPanelProps {
   testId?: string;
 }
 
-/** A titled statistics card: a chart or a table, with an optional action. */
 export function StatisticsPanel({
   title,
   subtitle,

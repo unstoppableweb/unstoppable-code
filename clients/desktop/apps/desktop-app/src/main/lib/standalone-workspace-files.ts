@@ -41,7 +41,7 @@ import {
 } from './paths';
 import { createDirectoryDurably } from './atomic-file';
 import { createWorkspaceItemStoreLocks } from '@canopy/core-runtime/node/workspace/workspace-note-items';
-import { type InstalledItemFile, installItemFile } from './item-file-install';
+import { installItemFile } from './item-file-install';
 import { logMainProcessWarn } from './main-process-logging';
 import { isRecord } from './type-guards';
 import { getCoworkManagedSubdir } from '@canopy/desktop-shared/node/lib/cowork-managed-dir';
@@ -62,11 +62,6 @@ export interface ResolvedCoworkWorkspaceOverride {
 const resolvedCoworkWorkspaceOverride =
   new AsyncLocalStorage<ResolvedCoworkWorkspaceOverride>();
 
-/**
- * Supplies a disk-resolved Cowork workspace identity and root for the duration
- * of a read-only mixed-kind list while Electron's in-memory registry or
- * migration map cache is cold (`CAN-9912`).
- */
 export function runWithResolvedCoworkWorkspaceOverride<Result>(
   override: ResolvedCoworkWorkspaceOverride,
   operation: () => Promise<Result>,
@@ -81,13 +76,6 @@ export function getResolvedCoworkWorkspaceOverride(
   return override?.requestedId === projectId ? override : null;
 }
 
-/**
- * Resolves the legacy chat-project id (`projectId`) to the migrated cowork
- * workspace's working directory (its managed home, or an attached external
- * folder — see {@link getCoworkWorkspaceRootDir}). A Bot uses its home: a
- * custom Bot its own (CAN-7410), the default Bot the Orchestrator home.
- * Notes/prompts/attachments live under the brand-managed subdir.
- */
 function getProjectHomeDir(projectId: string): string {
   if (isBotProjectId(projectId)) {
     return getBotHomeDirForProjectId(projectId);
@@ -102,20 +90,11 @@ function getProjectHomeDir(projectId: string): string {
   return getCoworkWorkspaceRootDir(resolveCoworkWorkspaceId(projectId));
 }
 
-/**
- * A notes, prompts or attachments folder of the project's home. For a
- * custom Bot every read and write runs the Bot entry guard on the folder
- * first (CAN-7448): nothing is read or written for a Bot that is gone,
- * archived or hidden by Labs, or through a link in its folder. Every other
- * project returns the folder at once.
- */
 async function projectItemsDir(
   projectId: string,
   kind: 'notes' | 'prompts' | 'attachments',
 ): Promise<string> {
   const dir = getCoworkManagedSubdir(getProjectHomeDir(projectId), kind);
-  // Covers the hidden date record too: its folder is this folder's parent,
-  // and the record itself is opened without following a link (CAN-4735).
   await guardBotEntry(projectId, [dir]);
   return dir;
 }
@@ -127,14 +106,11 @@ function inferTitleFromMarkdown(id: string, content: string): string {
 
 async function ensureDir(path: string): Promise<void> {
   await ensureWorkspaceWriteDirectory(path);
-  // A folder under the data root is made durable up to it (CAN-4735); a
-  // user's own Cowork folder keeps only the item folder's flush.
   const dataRoot = getDataDir();
   if (isPathInside(dataRoot, path))
     await createDirectoryDurably(path, { dataRoot });
 }
 
-/** Refuses a Cowork note or prompt write once Electron main no longer owns the Cowork folder (CAN-4735). */
 export function assertCoworkItemWriteAllowed(): void {
   assertStorageWriteAllowed(
     'cowork_managed_dir',
@@ -153,35 +129,14 @@ function isoTime(value: unknown): string | undefined {
   return time && !Number.isNaN(time.getTime()) ? time.toISOString() : undefined;
 }
 
-/**
- * When each note or prompt was created, in a hidden record beside its folder
- * (`.notes-dates.json`, `.prompts-dates.json`): a save replaces the file, so
- * its birth time no longer dates it (CAN-4735). The items keep their format,
- * and one with no entry is dated by its file. Each record is written only
- * under its folder's lock.
- */
 function itemDatesFile(dir: string): string {
   return join(dirname(dir), `.${basename(dir)}-dates.json`);
 }
 
-/**
- * One writer of a folder's date record at a time, in this process: every
- * Cowork save and delete reads and writes the record under it, the fork's
- * saves included. Order: the core provider's store lock (when held), then
- * this one; nothing under it takes a provider lock (CAN-4735).
- */
 const withItemDatesLock = createWorkspaceItemStoreLocks();
 
-/** Creation dates by item ID; a Map, so no ID resolves to an inherited key. */
 type ItemDates = Map<string, string>;
 
-/**
- * The stored dates, or null when the record can't be used: unreadable, not
- * a regular file, not JSON, or not version 1 with an items object. Only a
- * regular file is opened, without following a link or waiting on a FIFO
- * where the platform has those flags (Windows doesn't), and the open file
- * must be the one checked.
- */
 async function readItemDates(dir: string): Promise<ItemDates | null> {
   let raw: string;
   try {
@@ -215,7 +170,6 @@ async function readItemDates(dir: string): Promise<ItemDates | null> {
   } catch {
     return null;
   }
-  // Another format (a newer app's, an outside edit) is left as it is.
   if (!isRecord(parsed) || parsed.version !== 1 || !isRecord(parsed.items))
     return null;
   const dates: ItemDates = new Map();
@@ -226,13 +180,6 @@ async function readItemDates(dir: string): Promise<ItemDates | null> {
   return dates;
 }
 
-/**
- * Records creation dates (undefined drops one) in `dates` and on disk; an
- * empty record is removed. Never fails the write: the item is then dated by
- * its file, and a record that cannot be read is left as it is. A new record
- * is private to the user. Resolves whether the record on disk now holds
- * these dates.
- */
 async function recordItemDates(
   dir: string,
   dates: ItemDates | null,
@@ -269,7 +216,6 @@ async function recordItemDates(
   }
 }
 
-/** Drops a removed Cowork item's creation date (CAN-4735); never fails. */
 export async function forgetItemDate(dir: string, id: string): Promise<void> {
   await withItemDatesLock(itemDatesFile(dir), async () => {
     await recordItemDates(dir, await readItemDates(dir).catch(() => null), [
@@ -278,11 +224,6 @@ export async function forgetItemDate(dir: string, id: string): Promise<void> {
   });
 }
 
-/**
- * Whether the item a save replaces has a file, and the date it keeps: its
- * recorded one, else its file's. With no usable record there is none, so the
- * save reports the new file's date, as reads will.
- */
 async function replacedItemDates(
   dir: string,
   existingAbsolutePath: string | undefined,
@@ -307,14 +248,6 @@ async function replacedItemDates(
   };
 }
 
-/**
- * Saves one Cowork note or prompt file (CAN-4735). For a rename, the new ID
- * gets its date before the new file is installed, and the old ID's date is
- * dropped only after the old file is removed, so a failure at any step leaves
- * the surviving item dated. A failure before the new file lands takes the new
- * ID's date back out. Resolves the creation date readers will see, if the
- * record holds one: after a failed record write, read back.
- */
 function installCoworkItem(
   ...args: Parameters<typeof installCoworkItemUnlocked>
 ): ReturnType<typeof installCoworkItemUnlocked> {
@@ -329,7 +262,6 @@ async function installCoworkItemUnlocked(
   data: string,
   itemId: string | undefined,
   existingAbsolutePath: string | undefined,
-  onLanded?: (installed: InstalledItemFile) => void,
 ): Promise<string | undefined> {
   const { dates, replacedExists, createdAt } = await replacedItemDates(
     dir,
@@ -343,19 +275,15 @@ async function installCoworkItemUnlocked(
     isPathInside(dir, existingAbsolutePath)
       ? itemId
       : undefined;
-  // An edit the user may not make is refused before the record is touched.
   if (replacedExists && renamedFrom === undefined)
     await access(target.absolutePath, fsConstants.W_OK);
-  // A new file drops a stale date for its name.
   let recordFailed = !(await recordItemDates(dir, dates, [
     [target.id, createdAt],
   ]));
-  // An object, so the read after the install is not narrowed away.
   const install = { landed: false };
   try {
-    await installItemFile(target.absolutePath, data, 'default', (installed) => {
+    await installItemFile(target.absolutePath, data, 'default', () => {
       install.landed = true;
-      onLanded?.(installed);
     });
   } catch (error) {
     if (!install.landed && renamedFrom !== undefined)
@@ -368,14 +296,12 @@ async function installCoworkItemUnlocked(
       recordFailed = true;
   }
   if (!recordFailed) return createdAt;
-  // A write can fail after its record landed, or a later write can carry an
-  // earlier one's dates, so the record says what readers will see.
   return (await readItemDates(dir))?.get(target.id);
 }
 
 const PORTABLE_FILENAME_MAX_BYTES = 255;
 
-function truncateToUtf8Bytes(value: string, maxBytes: number): string {
+export function truncateToUtf8Bytes(value: string, maxBytes: number): string {
   let result = '';
   let bytes = 0;
   for (const character of value) {
@@ -385,17 +311,6 @@ function truncateToUtf8Bytes(value: string, maxBytes: number): string {
     bytes += characterBytes;
   }
   return result;
-}
-
-function preservedWorkspaceItemTarget(
-  dir: string,
-  id: string,
-): { id: string; absolutePath: string; filename: string } {
-  if (!/^[A-Za-z0-9_-]+$/.test(id)) {
-    throw new Error('Invalid preserved workspace item id');
-  }
-  const filename = `${id}.md`;
-  return { id, absolutePath: join(dir, filename), filename };
 }
 
 async function listMarkdownIds(dir: string): Promise<string[]> {
@@ -478,11 +393,6 @@ function errnoCode(error: unknown): unknown {
     : undefined;
 }
 
-/**
- * {@link resolveUniquePath} for attachments, creating the file exclusively:
- * a concurrent import that claims the free name first moves this one to the
- * next suffix instead of being overwritten (CAN-4105).
- */
 async function createUniqueAttachment(
   dir: string,
   baseName: string,
@@ -502,9 +412,7 @@ async function createUniqueAttachment(
     try {
       await stat(candidate.absolutePath);
       continue;
-    } catch {
-      // Free as far as the listing shows; the exclusive create decides.
-    }
+    } catch {}
     try {
       if ((await create(candidate.absolutePath)) !== false) return candidate;
     } catch (error) {
@@ -664,7 +572,6 @@ async function writeClipboardAttachmentToDirUnchecked(
       try {
         await writeFile(absolutePath, item.data, { flag: 'wx' });
       } catch (error) {
-        // EEXIST means another writer owns the file; never remove it.
         if (errnoCode(error) !== 'EEXIST')
           await rm(absolutePath, { force: true }).catch(() => undefined);
         throw error;
@@ -745,25 +652,17 @@ async function saveNoteUnchecked(
   title: string,
   content: string,
   noteId?: string,
-  options?: {
-    preserveId?: boolean;
-    /** Runs once the file is in place, before its flush (CAN-4735). */
-    onLanded?: (installed: InstalledItemFile) => void;
-  },
 ): Promise<StandaloneNoteMeta> {
   const dir = await projectItemsDir(projectId, 'notes');
   await ensureDir(dir);
 
   const existingAbsolutePath = noteId ? join(dir, `${noteId}.md`) : undefined;
-  const target =
-    options?.preserveId && noteId
-      ? preservedWorkspaceItemTarget(dir, noteId)
-      : await resolveUniquePath(
-          dir,
-          title || noteId || 'note',
-          '.md',
-          existingAbsolutePath,
-        );
+  const target = await resolveUniquePath(
+    dir,
+    title || noteId || 'note',
+    '.md',
+    existingAbsolutePath,
+  );
 
   const createdAt = await installCoworkItem(
     dir,
@@ -771,7 +670,6 @@ async function saveNoteUnchecked(
     content,
     noteId,
     existingAbsolutePath,
-    options?.onLanded,
   );
   const info = await stat(target.absolutePath);
   return {
@@ -841,26 +739,18 @@ async function savePromptUnchecked(
   title: string,
   content: string,
   promptId?: string,
-  options?: {
-    preserveId?: boolean;
-    /** Runs once the file is in place, before its flush (CAN-4735). */
-    onLanded?: (installed: InstalledItemFile) => void;
-  },
 ): Promise<StandalonePromptSnippetMeta> {
   const dir = await projectItemsDir(projectId, 'prompts');
   await ensureDir(dir);
   const existingAbsolutePath = promptId
     ? join(dir, `${promptId}.md`)
     : undefined;
-  const target =
-    options?.preserveId && promptId
-      ? preservedWorkspaceItemTarget(dir, promptId)
-      : await resolveUniquePath(
-          dir,
-          title || promptId || 'prompt',
-          '.md',
-          existingAbsolutePath,
-        );
+  const target = await resolveUniquePath(
+    dir,
+    title || promptId || 'prompt',
+    '.md',
+    existingAbsolutePath,
+  );
 
   const raw = `---\ntitle: ${JSON.stringify(title.trim() || target.id)}\ntags: []\n---\n${content}`;
   const createdAt = await installCoworkItem(
@@ -869,7 +759,6 @@ async function savePromptUnchecked(
     raw,
     promptId,
     existingAbsolutePath,
-    options?.onLanded,
   );
   const info = await stat(target.absolutePath);
   return {
@@ -964,12 +853,6 @@ export async function deleteAttachment(
   return deleteAttachmentUnchecked(projectId, relativePath);
 }
 
-/**
- * A Bot's notes, prompts and attachments live in its home (CAN-7410). A
- * custom Bot's write runs the Bot entry guard first (CAN-7448), and again on
- * the item folder before the write, so nothing is written for a Bot that is
- * gone, archived or hidden by Labs, or whose folder holds a link.
- */
 async function withBotWrite<T>(
   projectId: string,
   write: () => Promise<T>,

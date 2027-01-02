@@ -10,10 +10,8 @@ import type { LifecycleRole } from '@canopy/execution-engine/node/harness-contra
 
 export const CODEX_LIFECYCLE = {
   notificationMethods: {
-    // These are the protocol's authoritative turn boundary notifications.
     'turn/started': 'turn start',
     'turn/completed': 'turn end',
-    // Thread, auth, configuration, approval, and connection changes describe session state.
     'thread/started': 'session state',
     'thread/status/changed': 'session state',
     'thread/archived': 'session state',
@@ -54,7 +52,6 @@ export const CODEX_LIFECYCLE = {
     'thread/realtime/closed': 'session state',
     'windowsSandbox/setupCompleted': 'session state',
     'account/login/completed': 'session state',
-    // Other notifications are content, progress, diagnostics, or streaming snapshots.
     error: 'informational',
     'hook/started': 'informational',
     'hook/completed': 'informational',
@@ -106,7 +103,6 @@ export const CODEX_LIFECYCLE = {
   } satisfies Record<ServerNotification['method'], LifecycleRole>,
 
   requestMethods: {
-    // Approval and user-input requests pause the current turn until session input arrives.
     'item/commandExecution/requestApproval': 'session state',
     'item/fileChange/requestApproval': 'session state',
     'item/tool/requestUserInput': 'session state',
@@ -115,13 +111,11 @@ export const CODEX_LIFECYCLE = {
     applyPatchApproval: 'session state',
     execCommandApproval: 'session state',
     'account/chatgptAuthTokens/refresh': 'session state',
-    // These client capability calls do not define turn or session boundaries.
     'item/tool/call': 'informational',
     'attestation/generate': 'informational',
   } satisfies Record<ServerRequest['method'], LifecycleRole>,
 
   itemTypes: {
-    // Thread items are content and tool snapshots; turn boundaries come from turn notifications.
     userMessage: 'informational',
     hookPrompt: 'informational',
     agentMessage: 'informational',
@@ -136,17 +130,14 @@ export const CODEX_LIFECYCLE = {
     imageView: 'informational',
     sleep: 'informational',
     imageGeneration: 'informational',
-    // Collaboration items and activity are children of the current agent turn.
     collabAgentToolCall: 'child',
     subAgentActivity: 'child',
-    // Review mode and context compaction change thread-local session state.
     enteredReviewMode: 'session state',
     exitedReviewMode: 'session state',
     contextCompaction: 'session state',
   } satisfies Record<ThreadItem['type'], LifecycleRole>,
 
   threadStatuses: {
-    // Each status describes whether a thread is loaded, idle, active, or in error.
     notLoaded: 'session state',
     idle: 'session state',
     systemError: 'session state',
@@ -154,7 +145,6 @@ export const CODEX_LIFECYCLE = {
   } satisfies Record<ThreadStatus['type'], LifecycleRole>,
 
   turnStatuses: {
-    // In-progress opens the turn; completed, interrupted, and failed are terminal outcomes.
     inProgress: 'turn start',
     completed: 'turn end',
     interrupted: 'turn end',
@@ -162,13 +152,11 @@ export const CODEX_LIFECYCLE = {
   } satisfies Record<TurnStatus, LifecycleRole>,
 
   threadActiveFlags: {
-    // Both flags indicate that a thread is paused for an approval or user answer.
     waitingOnApproval: 'session state',
     waitingOnUserInput: 'session state',
   } satisfies Record<ThreadActiveFlag, LifecycleRole>,
 
   collabAgentTools: {
-    // Every collaboration tool operates on a child agent or its communication lifecycle.
     spawnAgent: 'child',
     sendInput: 'child',
     resumeAgent: 'child',
@@ -181,7 +169,6 @@ export const CODEX_LIFECYCLE = {
   } satisfies Record<CollabAgentTool, LifecycleRole>,
 
   subAgentActivityKinds: {
-    // These events are lifecycle updates for a nested sub-agent.
     started: 'child',
     interacted: 'child',
     interrupted: 'child',

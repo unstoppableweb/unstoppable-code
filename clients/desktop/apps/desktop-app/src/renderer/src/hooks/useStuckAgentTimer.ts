@@ -1,58 +1,73 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import {
+  useChatTabRenderState,
+  useChatTabRenderStore,
+  type ChatRenderTarget,
+} from '@/stores/chatStore';
+import { latestChatActivityAt } from '@/stores/chat/canonical-changes';
+import type { ChatTabRenderEntry } from '@/stores/chat/render-stores';
 
-const STUCK_THRESHOLD_MS = 5 * 60 * 1000; // 5 minutes
-const POLL_INTERVAL_MS = 10_000; // 10 seconds
+const STUCK_THRESHOLD_MS = 5 * 60 * 1000;
+const POLL_INTERVAL_MS = 10_000;
 
-/** The confirmation answer for one quiet period of one tab. */
+interface QuietPeriod {
+  key: string;
+  minutes: number;
+}
+
 interface QuietPeriodConfirmation {
   key: string;
   active: boolean;
 }
 
-/**
- * Returns the number of whole minutes since the last agent event,
- * or null if the threshold has not been reached, the tab is not streaming,
- * or the quiet period has not been confirmed.
- *
- * `tabId` scopes the timer to a specific chat tab so switching between
- * streaming tabs resets the stuck-agent state immediately instead of
- * leaking the previous tab's elapsed time until the next poll tick.
- *
- * Once a quiet period reaches the threshold, `confirmQuietPeriod` runs once
- * for it (an awaited read of canonical runtime). The warning shows only if it
- * answers true; false or a rejection keeps it hidden until a new agent event
- * starts another quiet period, which confirms again.
- */
+function lastEventAtOf({
+  tab,
+  runtime,
+}: ChatTabRenderEntry): number | undefined {
+  return latestChatActivityAt(tab?.lastEventAt, runtime?.lastActivityAt);
+}
+
+function quietPeriodOf(
+  entry: ChatTabRenderEntry,
+  keyPrefix: string,
+): QuietPeriod | null {
+  const lastEventAt = lastEventAtOf(entry);
+  if (lastEventAt === undefined) return null;
+  const elapsed = Date.now() - lastEventAt;
+  return elapsed >= STUCK_THRESHOLD_MS
+    ? {
+        key: `${keyPrefix}${String(lastEventAt)}`,
+        minutes: Math.floor(elapsed / 60_000),
+      }
+    : null;
+}
+
 export function useStuckAgentTimer(
   isStreaming: boolean,
-  lastEventAt: number | undefined,
-  tabId: string | undefined,
+  target: ChatRenderTarget | null,
   confirmQuietPeriod: () => Promise<boolean>,
 ): number | null {
-  const [minutesSinceLastEvent, setMinutesSinceLastEvent] = useState<
-    number | null
-  >(null);
+  const store = useChatTabRenderStore(target);
+  const keyPrefix = `${target?.chatId ?? ''}\u0000`;
+  const tracking = useChatTabRenderState(
+    target,
+    (entry) => isStreaming && lastEventAtOf(entry) !== undefined,
+  );
+  const [storedPeriod, setStoredPeriod] = useState<QuietPeriod | null>(null);
   const [confirmation, setConfirmation] =
     useState<QuietPeriodConfirmation | null>(null);
-  const lastEventAtRef = useRef(lastEventAt);
-  lastEventAtRef.current = lastEventAt;
   const confirmQuietPeriodRef = useRef(confirmQuietPeriod);
   confirmQuietPeriodRef.current = confirmQuietPeriod;
 
-  const quietPeriodKey =
-    isStreaming && lastEventAt != null
-      ? `${tabId ?? ''}\u0000${String(lastEventAt)}`
-      : null;
+  const quietPeriod =
+    tracking && storedPeriod?.key.startsWith(keyPrefix) ? storedPeriod : null;
+  const quietPeriodKey = quietPeriod?.key ?? null;
   const needsConfirmation =
-    quietPeriodKey !== null &&
-    minutesSinceLastEvent !== null &&
-    confirmation?.key !== quietPeriodKey;
+    quietPeriodKey !== null && confirmation?.key !== quietPeriodKey;
 
-  // A turn that stops qualifying forgets its answer, so qualifying again
-  // reads canonical runtime afresh.
   useLayoutEffect(() => {
-    if (quietPeriodKey === null) setConfirmation(null);
-  }, [quietPeriodKey]);
+    if (!tracking) setConfirmation(null);
+  }, [tracking]);
 
   useEffect(() => {
     if (!needsConfirmation || quietPeriodKey === null) return;
@@ -68,39 +83,17 @@ export function useStuckAgentTimer(
     };
   }, [needsConfirmation, quietPeriodKey]);
 
-  // Agent events can arrive much more frequently than the polling interval.
-  // Re-evaluate synchronously so a warning from the previous quiet period does
-  // not linger for up to ten seconds after the agent visibly responds.
   useLayoutEffect(() => {
-    if (!isStreaming || lastEventAt == null) {
-      setMinutesSinceLastEvent(null);
-      return;
-    }
-
-    const elapsed = Date.now() - lastEventAt;
-    setMinutesSinceLastEvent(
-      elapsed >= STUCK_THRESHOLD_MS ? Math.floor(elapsed / 60_000) : null,
-    );
-  }, [isStreaming, lastEventAt, tabId]);
-
-  useLayoutEffect(() => {
-    if (!isStreaming || lastEventAt == null) {
-      setMinutesSinceLastEvent(null);
-      return;
-    }
-
-    const check = (): void => {
-      const ts = lastEventAtRef.current;
-      if (ts == null) {
-        setMinutesSinceLastEvent(null);
-        return;
-      }
-      const elapsed = Date.now() - ts;
-      setMinutesSinceLastEvent(
-        elapsed >= STUCK_THRESHOLD_MS ? Math.floor(elapsed / 60_000) : null,
-      );
+    let shown: QuietPeriod | null = null;
+    const show = (next: QuietPeriod | null): void => {
+      if (next?.key === shown?.key && next?.minutes === shown?.minutes) return;
+      shown = next;
+      setStoredPeriod(next);
     };
+    setStoredPeriod(null);
+    if (!tracking) return;
 
+    const check = (): void => show(quietPeriodOf(store.getState(), keyPrefix));
     let id: number | undefined;
 
     const startPolling = (): void => {
@@ -127,23 +120,22 @@ export function useStuckAgentTimer(
 
     if (document.visibilityState === 'visible') {
       startPolling();
+    } else {
+      check();
     }
 
+    const unsubscribe = store.subscribe((entry, previous) => {
+      if (lastEventAtOf(entry) !== lastEventAtOf(previous)) check();
+    });
     document.addEventListener('visibilitychange', handleVisibility);
     return (): void => {
+      unsubscribe();
       document.removeEventListener('visibilitychange', handleVisibility);
       stopPolling();
     };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [isStreaming, tabId]); // lastEventAt intentionally read via ref; tabId resets on tab switch
+  }, [tracking, store, keyPrefix]);
 
-  if (confirmation === null || !confirmation.active) return null;
-  if (confirmation.key === quietPeriodKey) return minutesSinceLastEvent;
-  // A runtime write can move `lastEventAt` while the tab stays quiet past the
-  // threshold. Keep the confirmed warning (and its notice's checked state)
-  // while the newer period of the same tab confirms; its answer decides next.
-  return needsConfirmation &&
-    confirmation.key.startsWith(`${tabId ?? ''}\u0000`)
-    ? minutesSinceLastEvent
-    : null;
+  if (quietPeriod === null || confirmation === null || !confirmation.active)
+    return null;
+  return confirmation.key.startsWith(keyPrefix) ? quietPeriod.minutes : null;
 }

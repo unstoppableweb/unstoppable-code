@@ -1,14 +1,3 @@
-/**
- * The worktree header's git action decisions (REG-3025): which branch-sync
- * action applies to a repository, from its git facts alone. Moved from the
- * desktop renderer so the shared `PullRequestActions` decides the same way on
- * every host.
- */
-
-/**
- * The git facts these decisions read for one repository. Desktop's
- * `RepoBranchInfo` satisfies it; other hosts fill what they sample.
- */
 export interface PullRequestBranchFacts {
   readonly repoId: string;
   readonly commitsAhead?: boolean;
@@ -60,22 +49,16 @@ export function repoHasChanges(branch?: PullRequestBranchFacts): boolean {
   );
 }
 
-/** True when `branch.hasOriginRemote === false`. */
 export function repoIsLocalOnly(branch?: PullRequestBranchFacts): boolean {
   return branch?.hasOriginRemote === false;
 }
 
-/** True when local-only AND `hasUncommittedChanges === true`. */
 export function repoRequiresCommitOnly(
   branch?: PullRequestBranchFacts,
 ): boolean {
   return repoIsLocalOnly(branch) && branch?.hasUncommittedChanges === true;
 }
 
-/**
- * True when local-only AND `hasUncommittedChanges !== true` AND
- * `commitsAhead === true` AND `baseBranchExistsLocally === true`.
- */
 export function repoCanMergeLocalBranch(
   branch?: PullRequestBranchFacts,
 ): boolean {
@@ -181,7 +164,6 @@ export function getSingleRepoGitAction(params: {
   commitsAhead?: boolean;
   baseBranchExistsLocally?: boolean;
 }): SingleRepoGitAction {
-  // Local-only repos: bypass the remote-backed decision tree entirely.
   if (params.hasOriginRemote === false) {
     if (params.hasUncommittedChanges) {
       return 'commit';

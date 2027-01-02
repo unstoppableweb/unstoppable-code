@@ -6,6 +6,7 @@ export * from './schemas';
 export * from './cloud-model-preflight';
 export * from './schedules';
 export * from './shared';
+export * from './share-targets';
 export * from './cloud-run-start';
 export * from './definition-revisions';
 export * from './projects';

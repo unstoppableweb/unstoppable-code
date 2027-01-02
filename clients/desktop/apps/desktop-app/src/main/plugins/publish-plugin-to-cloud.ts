@@ -21,27 +21,15 @@ import {
   ShareStageError,
 } from '../sharing/share-operation-result';
 
-/** What a local plugin publish calls; tests inject fakes. Defaults load lazily. */
 export interface PublishPluginPackageDeps {
-  /**
-   * The selected files of a live analysis made for a cloud copy of `subject`
-   * over the plugin as it is now; throws `dependency-review` for an expired,
-   * blocked or stale one, or one made for anything else.
-   */
   readPackage: (
     pkg: CatalogPublishPackage,
     subject: CloudCopySubject,
-    /** The account the analysis must have been issued for. */
     accountId: string | undefined,
   ) => Promise<{
     manifest: PipelinePackageManifestV1;
     readBlob: (sha256: string) => Uint8Array | Promise<Uint8Array>;
   }>;
-  /**
-   * The signed-in account's credentials, resolved once per publish so every
-   * request lands in the account the person consented under; throws
-   * `missing-api-key` when signed out.
-   */
   credentials: () => Promise<CanopyCloudCredentialContext>;
   missingBlobs: (
     hashes: readonly string[],
@@ -89,13 +77,6 @@ const defaultDeps: PublishPluginPackageDeps = {
     ),
 };
 
-/**
- * Hooks, MCP and LSP configs never leave the desktop. The analyzer already
- * reduces the manifest to its name, version, description and the component
- * paths it declares inside the plugin, and collects only skills, commands and
- * agents; this drops anything else of that kind
- * before upload, and the cloud drops it again whatever arrives.
- */
 function isWithheldPluginPath(path: string): boolean {
   const segments = path.toLowerCase().split('/');
   const name = segments[segments.length - 1] ?? '';
@@ -107,11 +88,6 @@ function isWithheldPluginPath(path: string): boolean {
   );
 }
 
-/**
- * The plugin's own files from the consented package, by path relative to the
- * plugin root: its Claude tree, which the cloud builds from. Another plugin's
- * or skill's resources in the package stay behind.
- */
 function pluginFiles(
   manifest: PipelinePackageManifestV1,
   target: CatalogPluginTarget,
@@ -131,8 +107,6 @@ function pluginFiles(
       for (const entry of tree.entries) {
         if (isWithheldPluginPath(entry.path)) continue;
         const known = files.get(entry.path);
-        // One analysis reads each file once; two hashes for a path mean the
-        // package is not one consistent read of the plugin.
         if (known !== undefined && known !== entry.sha256)
           throw new CatalogHostRefusedError('publish-package-stale');
         files.set(entry.path, entry.sha256);
@@ -153,17 +127,6 @@ const COMPONENT_KEYS = ['skills', 'commands', 'agents'] as const;
 const withinRoot = (path: string, root: string): boolean =>
   path === root || path.startsWith(`${root}/`);
 
-/**
- * The manifest as the cloud builder should read it. The analyzer keeps the
- * plugin's own declared component paths, only those inside the plugin, so
- * nothing here adds a path the plugin didn't declare: a linked doc or a
- * named agent is uploaded as a supporting file, never declared. Two
- * adjustments match how the plugin runs on the desktop. A declaration
- * replaces the default root in the cloud but adds to it locally, so a
- * default root holding uploaded files is declared too. And a declared path
- * with no uploaded files (all withheld, say) is dropped, since the cloud
- * refuses an empty one. Returns null when the analysed manifest stands.
- */
 function uploadedManifest(
   analysed: Uint8Array,
   uploaded: readonly string[],
@@ -172,7 +135,6 @@ function uploadedManifest(
   try {
     parsed = JSON.parse(new TextDecoder().decode(analysed));
   } catch {
-    // The analyzer writes this manifest itself; upload it as it is.
     return null;
   }
   if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed))
@@ -219,12 +181,9 @@ const isSecretDetected = (error: unknown): boolean =>
 
 function cloudRefusal(thrown: unknown): CatalogHostRefusedError {
   if (thrown instanceof CatalogHostRefusedError) return thrown;
-  // A share stage tag never hides the failure's own kind.
   const error =
     thrown instanceof ShareStageError ? thrown.failureCause : thrown;
   return new CatalogHostRefusedError(
-    // A SKILL.md or plugin.json that looks like it holds a secret is named
-    // (CAN-7226); any other blocked analysis keeps its own reason.
     (error instanceof PackageAnalysisBlockedError && error.secretDetected) ||
       isSecretDetected(error)
       ? 'publish-secret-detected'
@@ -245,26 +204,15 @@ function cloudRefusal(thrown: unknown): CatalogHostRefusedError {
   );
 }
 
-/**
- * Uploads a local or private-marketplace plugin as the account's private
- * cloud copy (CAN-6176 D13, PR 9b). Only the consented package's files of
- * this plugin travel, read from an analysis made for a cloud copy of this
- * plugin over the plugin as it is now, so an analysis made for sharing,
- * another item or anything else, or a plugin edited after the consent dialog,
- * answers `publish-package-stale` and nothing uploads. Content the account's
- * desktop marketplace already holds is sent by hash alone.
- */
 export async function publishPluginPackageToCloud(
   target: CatalogPluginTarget,
   pkg: CatalogPublishPackage,
-  /** The plugin's local marketplace; a same-named plugin from another is refused. */
   source: { id: string; label: string },
   deps: PublishPluginPackageDeps = defaultDeps,
   options: CatalogPublishOptions = {},
 ): Promise<CatalogPublication> {
   let read: Awaited<ReturnType<PublishPluginPackageDeps['readPackage']>>;
   try {
-    // The analysis must be the consent dialog's own, for this account.
     read = await deps.readPackage(
       pkg,
       {
@@ -278,7 +226,6 @@ export async function publishPluginPackageToCloud(
     throw cloudRefusal(error);
   }
   const files = pluginFiles(read.manifest, target);
-  // An analysis of something else, or a plugin with nothing the cloud runs.
   if (files.size === 0)
     throw new CatalogHostRefusedError('publish-package-stale');
   const extra = new Map<string, Uint8Array>();
@@ -340,8 +287,6 @@ export async function publishPluginPackageToCloud(
   };
   const hashes = [...new Set(files.values())];
   try {
-    // Every request below uses this one context, so an account switch
-    // mid-publish cannot split the upload across accounts.
     const context = await deps.credentials();
     if (
       options.expectedAccountId !== undefined &&
@@ -360,8 +305,6 @@ export async function publishPluginPackageToCloud(
         isNameTaken(error)
       )
         throw error;
-      // Content the marketplace held was collected in between: send it once.
-      // A 409 with nothing missing is another change that landed first.
       const missing = await deps.missingBlobs(hashes, context);
       if (missing.length === 0) throw error;
       uploaded = await deps.upload(await request(new Set(missing)), context);

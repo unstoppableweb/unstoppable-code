@@ -1,8 +1,3 @@
-// One write gateway for github_pr_state (CAN-4176 PR 4): every write under a
-// PR state directory goes through here. A path is judged after it is
-// resolved: it must be absolute, carry no '..' segment, sit in a state
-// directory the host recognises, and reach it through no symbolic link from
-// the state directory down. Refusals never name the path.
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { createHash } from 'node:crypto';
 import {
@@ -20,7 +15,6 @@ import {
 } from '../rename-replacing';
 import { isErrnoException } from '../w5/maintenance-guards';
 
-/** Canonical read-only snapshot paths under a worktree's GitHub PR state directory. */
 export function githubPrStateSnapshotPaths(
   worktreeDataDir: string,
   repoStorageKey: string,
@@ -42,13 +36,6 @@ export interface GitHubPrStateWrite {
   readonly path: string;
 }
 
-/**
- * The PR poller's guard for the writes made inside `run` (CAN-9912): every
- * write through a gateway checks it after the path is validated, right
- * before the filesystem call, and refuses with {@link GitHubPrStateStaleWriteError}
- * once it no longer stands. Writes outside `run`, or inside
- * {@link withoutPrStateWriteGuard}, are not guarded.
- */
 const writeGuard = new AsyncLocalStorage<(() => boolean) | null>();
 
 export function withPrStateWriteGuard<T>(
@@ -58,7 +45,6 @@ export function withPrStateWriteGuard<T>(
   return guard ? writeGuard.run(guard, run) : run();
 }
 
-/** Settles work already committed (a ledger-accepted advance): never refused. */
 export function withoutPrStateWriteGuard<T>(run: () => Promise<T>): Promise<T> {
   return writeGuard.run(null, run);
 }
@@ -94,47 +80,29 @@ export interface GitHubPrStateWriter {
     path: string,
     options?: { force?: boolean; recursive?: boolean },
   ): Promise<void>;
-  /**
-   * Moves a staged file set into place as one unit. Every path (the marker,
-   * each source and each destination) is validated first; the guard then
-   * decides once, right before the first filesystem call, and a set it let
-   * through completes whatever the guard says later.
-   */
   promote(set: GitHubPrStatePromotionSet): Promise<void>;
 }
 
-/** One file of a {@link GitHubPrStatePromotionSet}. */
 export interface GitHubPrStatePromotion {
   readonly from: string;
   readonly to: string;
-  /** False when the set holds no such file: a missing `from` then removes `to`. */
   readonly present: boolean;
 }
 
 export interface GitHubPrStatePromotionSet {
-  /**
-   * Records the set for recovery: written before the first move (`data`
-   * null: already written) and removed once every move is done, so a set
-   * interrupted after its decision can be finished.
-   */
   readonly marker: {
     readonly path: string;
     readonly data: { version: 1; current: boolean; previous: boolean } | null;
-    /** Expected contents in move order when resuming a journaled promotion. */
     readonly digests?: readonly (string | null)[];
   };
   readonly moves: readonly GitHubPrStatePromotion[];
 }
 
 export interface GitHubPrStateWriterOptions {
-  /** True only for a directory the host resolves as a PR state directory. */
   readonly isStateDir: (directory: string) => boolean;
   readonly onWrite?: (write: GitHubPrStateWrite) => void;
-  /** Host platform. Only `win32` retries transient rename errors. */
   readonly platform?: RenameReplacingOptions['platform'];
-  /** Optional rename override for tests. */
   readonly rename?: RenameReplacingOptions['rename'];
-  /** Optional retry backoff delay override for tests. */
   readonly sleep?: RenameReplacingOptions['sleep'];
 }
 
@@ -172,7 +140,6 @@ export function createGitHubPrStateWriter(
 ): GitHubPrStateWriter {
   const { isStateDir, onWrite } = options;
 
-  /** `anchor` is the path itself for mkdir and rm, and its parent for file writes. */
   async function admit(
     op: GitHubPrStateWriteOp,
     path: string,
@@ -210,9 +177,7 @@ export function createGitHubPrStateWriter(
   const record = (op: GitHubPrStateWriteOp, path: string): void => {
     try {
       onWrite?.({ op, path });
-    } catch {
-      // An observer must not change the write.
-    }
+    } catch {}
   };
 
   return {
@@ -260,8 +225,6 @@ export function createGitHubPrStateWriter(
         createHash('sha256')
           .update(await readFile(path))
           .digest('hex');
-      // Record the staged contents before any move. A missing source on a
-      // retry is only evidence of completion if the destination matches.
       const journal =
         set.marker.data === null
           ? null

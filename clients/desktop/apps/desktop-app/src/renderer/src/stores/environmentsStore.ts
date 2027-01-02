@@ -28,11 +28,6 @@ export function environmentEditorBaseline(data: EnvironmentConfigView): string {
   });
 }
 
-/**
- * A save can rename a kept secret, which gives it a new reference: maps each
- * reference the save submitted to the one it returned for the same
- * environment and key.
- */
 function renamedStoredSecretRefs(
   submitted: EnvironmentConfigView,
   saved: EnvironmentConfigView,
@@ -55,7 +50,6 @@ function renamedStoredSecretRefs(
   return renamed;
 }
 
-/** Points every kept reference in `data` at its current reference. */
 function rebaseStoredSecretRefs(
   data: EnvironmentConfigView,
   renamed: ReadonlyMap<string, string>,
@@ -117,12 +111,6 @@ interface EnvironmentsState {
   setLocal: (next: EnvironmentConfigView) => void;
 }
 
-/**
- * Single source of truth for the Environments page configuration. Shared by
- * the main Environments page, the workspace Environment tab in both single
- * and multi-repo settings modals, and the App Advisor renderer wiring, so a
- * save in one surface reflects in the other without an explicit refresh.
- */
 export const useEnvironmentsStore = create<EnvironmentsState>((set, get) => {
   let writeQueue: Promise<void> = Promise.resolve();
   let completedAssignmentVersion = 0;
@@ -130,9 +118,6 @@ export const useEnvironmentsStore = create<EnvironmentsState>((set, get) => {
   let completedBaselineRequest = 0;
   let latestCompletedAssignments: EnvironmentConfigView['workspaceAssignments'] =
     [];
-  // The references each completed save renamed, in order. A save applies
-  // only the renames that completed after it was submitted: references name
-  // slots, so an older rename must not move a key the user has since reused.
   let renameLog: Map<string, string>[] = [];
   let renameLogStart = 0;
   let savesInFlight = 0;
@@ -173,8 +158,6 @@ export const useEnvironmentsStore = create<EnvironmentsState>((set, get) => {
     const write = writeQueue.then(
       async (): Promise<SaveEnvironmentConfigResponse> => {
         if (kind === 'workspaceAssignments') {
-          // Assignment callers own only assignments. Read after preceding writes
-          // finish so an earlier snapshot cannot undo saved environment edits.
           failureAction = 'load';
           const persisted = await window.api.loadEnvironmentConfig();
           if (!('data' in persisted)) return persisted;
@@ -193,8 +176,6 @@ export const useEnvironmentsStore = create<EnvironmentsState>((set, get) => {
           return response;
         }
         if (completedAssignmentVersion !== assignmentVersion) {
-          // Preserve confirmed assignments; backend validation owns conflicts
-          // with definitions deleted by this environment submission.
           submitted = copyEnvironmentConfig({
             ...submitted,
             workspaceAssignments: latestCompletedAssignments,
@@ -244,8 +225,6 @@ export const useEnvironmentsStore = create<EnvironmentsState>((set, get) => {
       }
       if (kind === 'environment') completedBaselineRequest = baselineRequest;
       set((state) => {
-        // Durable environment saves settle their editor even when a newer
-        // assignment save or read owns the shared request state.
         const projectedData = {
           ...(state.data
             ? rebaseStoredSecretRefs(state.data, savedRenames)
@@ -254,7 +233,6 @@ export const useEnvironmentsStore = create<EnvironmentsState>((set, get) => {
         };
         const environmentSaveState = {
           data: projectedData,
-          // Assignment-first hydration needs the confirmed baseline, not the draft.
           environmentBaseline:
             kind === 'environment' || state.environmentBaseline === null
               ? environmentEditorBaseline(response.data)
@@ -361,8 +339,6 @@ export const useEnvironmentsStore = create<EnvironmentsState>((set, get) => {
           });
           return;
         }
-        // A delayed read may confirm the baseline but cannot regress a newer
-        // successful read/save observation or replace an intervening draft.
         const baselineUpdate =
           completedBaselineRequest < baselineRequest
             ? { environmentBaseline: environmentEditorBaseline(response.data) }
@@ -441,8 +417,6 @@ export const useEnvironmentsStore = create<EnvironmentsState>((set, get) => {
         get().storageFailureAction === 'load' ||
         get().storageFailureAction === 'save'
       ) {
-        // A preliminary assignment read can fail before any save is submitted.
-        // Without a payload, recover the read; never save the current draft.
         await get().load();
       }
     },

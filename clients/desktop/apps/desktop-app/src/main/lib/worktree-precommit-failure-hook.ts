@@ -4,6 +4,10 @@ import {
   WORKSPACE_ROOT_REPO_ID,
 } from '@canopy/desktop-shared/types';
 import type { HookAction, HookScope } from '@canopy/desktop-shared/hooks';
+import {
+  isHookKeyPaused,
+  type HookRunCause,
+} from '@canopy/protocol/canopy-core';
 import type { HookTriggerName } from '@canopy/desktop-shared/hooks';
 import { isMultiRepoWorkspace } from './workspace-registry';
 import { readWorkspaceConfig } from './workspace-persistence';
@@ -139,6 +143,7 @@ export async function triggerWorktreePrecommitFailureHook(args: {
   repo: RepoTarget;
   error: unknown;
   commitMessage?: string;
+  cause?: HookRunCause;
   getWindow?: () => BrowserWindow | null;
 }): Promise<void> {
   const resolved = await resolveFailureHook(args);
@@ -164,7 +169,6 @@ export async function triggerWorktreePrecommitFailureHook(args: {
           )
     : undefined;
 
-  // What the watchers are told; the core hook source decides the pause.
   const pausedHookKeys = await readPausedHookKeys(
     args.projectId,
     args.worktreeId,
@@ -175,7 +179,7 @@ export async function triggerWorktreePrecommitFailureHook(args: {
     repoId: args.repo.repoId,
   });
   const hookKey = hook?.hookKey ?? fallbackHookKey;
-  const paused = hookKey ? pausedHookKeys.has(hookKey) : false;
+  const paused = hookKey ? isHookKeyPaused(pausedHookKeys, hookKey) : false;
   const env: NodeJS.ProcessEnv = {
     [WORKTREE_PRECOMMIT_FAILURE_ERROR_ENV]: getPrecommitFailureErrorText(
       args.error,
@@ -216,6 +220,7 @@ export async function triggerWorktreePrecommitFailureHook(args: {
     cwd: args.repo.repoPath,
     invocation: 'automatic',
     pause: 'enforce',
+    ...(args.cause ? { cause: args.cause } : {}),
     timeoutSeconds: prefs.scriptTimeoutMinutes * 60,
     env,
     getWindow: args.getWindow ?? ((): null => null),

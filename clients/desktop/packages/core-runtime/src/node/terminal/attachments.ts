@@ -7,28 +7,15 @@ import type {
 } from './ports';
 import type { TerminalReplayWindow } from './replay';
 
-/**
- * Stream bounds, sized to the bundled worker binding a `worker.terminal.attach`
- * stream will cross: the dispatcher buffers at most 1,024 items per stream and
- * the binding opens at most 128 streams. 128 unacknowledged items of 64 KiB is
- * 8 MiB of raw output, about 11 MiB as base64, inside the client's 16 MiB
- * stream budget. 64 attachments leave half of the binding's streams to other
- * operations.
- */
 export const TERMINAL_ATTACHMENT_ITEM_MAX_BYTES = 64 * 1024;
 export const TERMINAL_ATTACHMENT_MAX_PENDING_ITEMS = 128;
 export const TERMINAL_ATTACH_REPLAY_MAX_BYTES = 1024 * 1024;
 export const TERMINAL_MAX_ATTACHMENTS = 64;
 export const TERMINAL_MAX_ATTACHMENTS_PER_TERMINAL = 8;
 
-/**
- * The output every attachment to one terminal reads. Attachments keep it
- * after the terminal is gone, so they can drain to its exit.
- */
 export interface TerminalAttachmentSource {
   readonly terminalId: string;
   readonly window: TerminalReplayWindow;
-  /** Offset just past the last byte the terminal has emitted as output. */
   emitted: number;
   exit: TerminalExitEvent | null;
 }
@@ -39,7 +26,6 @@ interface AttachmentState {
   readonly sink: TerminalAttachmentSink;
   cursor: number;
   truncatedBefore: boolean;
-  /** `toOffset` of each delivered, unacknowledged item. */
   pending: number[];
   ended: boolean;
   pumping: boolean;
@@ -66,7 +52,6 @@ function assertOffset(value: number, label: string): void {
   }
 }
 
-/** The attachments of every terminal of one engine. */
 export class TerminalAttachments {
   private readonly byId = new Map<string, AttachmentState>();
 
@@ -77,7 +62,6 @@ export class TerminalAttachments {
 
   private readonly createAttachmentId: () => string;
 
-  /** The output being published, readable while its pumps run. */
   private flushed: {
     source: TerminalAttachmentSource;
     from: number;
@@ -152,11 +136,6 @@ export class TerminalAttachments {
     return state.id;
   }
 
-  /**
-   * New output or the exit reached `source`. `flushed` is the output just
-   * emitted, ending at `source.emitted`: attachments that keep up read it
-   * even where it is larger than the replay window.
-   */
   public publish(source: TerminalAttachmentSource, flushed?: Buffer): void {
     const states = this.bySource.get(source);
     if (!states) return;
@@ -268,7 +247,6 @@ export class TerminalAttachments {
     try {
       state.sink.item(item);
     } catch {
-      // A failing sink loses only its own attachment.
       this.forget(state);
     }
   }
@@ -286,9 +264,7 @@ export class TerminalAttachments {
         outcome,
         offset: state.cursor,
       });
-    } catch {
-      // The attachment is already gone.
-    }
+    } catch {}
   }
 
   private forget(state: AttachmentState): void {

@@ -31,12 +31,21 @@ import {
   type RuntimeModule,
 } from '../../../index';
 import {
+  evaluateStorageWrite,
+  STORAGE_OWNERSHIP,
+  type StorageOwnershipRow,
+} from '../../../storage';
+import {
   DelegationHostPortsConflictError,
   installDelegationHostPorts,
   type DelegationHostPorts,
 } from '../../chat/delegation/delegation-host-ports';
 import type { StoredManagedDelegationMessageResult } from '../../chat/delegation/managed-message-receipt-v2';
 import { isValidId } from '../../identifiers';
+import type {
+  CanopyDispatcherInstructionParams,
+  CanopyDispatcherInstructionResult,
+} from '../../../runtime/types';
 import { KeyedOutcomes } from '../../operations';
 import {
   DelegationControlHostBroker,
@@ -219,19 +228,12 @@ function messageFailureToOperationError(
   }
 }
 
-/**
- * The owner deduplicates host requests by id. A keyed control derives its id
- * from the caller and idempotency key, so a same-key retry after a lost owner
- * response replays the owner's recorded result rather than running again.
- */
 function keyedHostRequestId(
   context: CanopyHandlerContext,
   payload: Readonly<Record<string, unknown>>,
 ): string | undefined {
   const key = context.metadata.idempotencyKey;
   if (key === undefined) return undefined;
-  // Bound to the payload too: a reused key with other parameters is a
-  // different request and is never answered from the earlier result.
   const digest = createHash('sha256')
     .update(
       `${context.caller.principalId}\u0000${key}\u0000${JSON.stringify(payload)}`,
@@ -248,8 +250,6 @@ function stopFailureToOperationError(
   if (errorCode !== undefined) {
     return new CanopyOperationError(
       managedDelegationErrorPayload(
-        // A retryable owner failure (stop-all with delegates still running)
-        // stays retryable, so keyed caches let a same-key retry run again.
         { code: errorCode, message: error, retryable },
         'instruction',
       ),
@@ -285,7 +285,6 @@ export type LocalDelegationStopAllOutcome =
       readonly retryable?: boolean;
     };
 
-/** Optional in-daemon runtime hook once agent-host runs live delegates natively. */
 export interface CoreDelegationLocalRuntime {
   message?(
     request: {
@@ -348,51 +347,45 @@ export interface CoreDelegationLocalRuntime {
   ): Promise<void>;
 }
 
+export type CoreDelegationTurnSpawn = (
+  params: CanopyDispatcherInstructionParams<
+    typeof CORE_MANAGED_DELEGATION_INSTRUCTION_DEFINITIONS,
+    'core.managedDelegation.spawn'
+  >,
+  context: CanopyHandlerContext,
+) => Promise<CanopyDispatcherInstructionResult<
+  typeof CORE_MANAGED_DELEGATION_INSTRUCTION_DEFINITIONS,
+  'core.managedDelegation.spawn'
+> | null>;
+
 export interface CoreDelegationControlModuleOptions {
-  /** Optional delegation host ports to install before storage operations run. */
+  readonly turnSpawn?: CoreDelegationTurnSpawn;
   readonly hostPorts?: DelegationHostPorts;
-  /** Resolves `<dataRoot>/(workspaces|app-workspaces)/<projectId>/worktree-data/<key>/delegation`. */
   readonly delegationDirectory: (scope: {
     readonly projectId: string;
     readonly worktreeId: string;
   }) => string;
-  /**
-   * Refuses a scope before any directory or storage-key resolution (custom
-   * Bots stay with Electron main until Bots admission moves to core-daemon).
-   */
   readonly isRefusedScope?: (scope: {
     readonly projectId: string;
     readonly worktreeId: string;
   }) => boolean;
-  /** Checks whether the worktree scope currently exists and is available for lifetime extension. */
   readonly worktreeExists: (scope: {
     readonly projectId: string;
     readonly worktreeId: string;
   }) => Promise<boolean>;
-  /**
-   * Validates scope admission and symlink-free ancestors before any message
-   * receipt storage read/write (refuses custom Bots and symlinked ancestors).
-   */
   readonly validateMessageScope: (scope: {
     readonly projectId: string;
     readonly worktreeId: string;
   }) => Promise<boolean>;
-  /** Reads the configured `managedDelegationLifetimeLimit` preference value. */
   readonly readConfiguredLifetimeLimit: () => Promise<
     | { readonly readable: true; readonly value: unknown }
     | { readonly readable: false }
   >;
-  /** Optional daemon-local runtime (for tests or daemon-hosted agent turns). */
   readonly localRuntime?: CoreDelegationLocalRuntime;
-  /** Optional measured cap override for lifetime extension. */
   readonly lifetimeCap?: number;
-  /** Optional timeout for owner host requests. */
   readonly hostRequestTimeoutMs?: number;
-  /**
-   * Holds the scope closed (a chat close: its repairs only) from after the
-   * idempotency check until the close's drains and owner cleanup settle.
-   */
   readonly scopeFence?: DelegationScopeFence;
+  readonly ownership?: readonly StorageOwnershipRow[];
 }
 
 type DelegationScopeFence = (
@@ -401,18 +394,10 @@ type DelegationScopeFence = (
 ) => Promise<() => void>;
 
 export interface CoreDelegationControlModules {
-  /** Core-plane `core.managedDelegation.*` control & owner host-request module. */
   readonly coreModule: RuntimeModule;
-  /** Worker-plane `worker.agent.subagent.interrupt` module sharing the same owner broker. */
   readonly workerSubagentControlModule: RuntimeModule;
 }
 
-/**
- * A failed owner host request as an operation error (CAN-9909). Only "no
- * owner attached" is ownerUnavailable, which the desktop settles in process.
- * A timed-out, full or closed request may still run on the owner, so it is
- * a codeless unavailable retried with the same key, never repeated in process.
- */
 export function delegationHostRequestFailure(
   error: DelegationHostRequestError,
   domain: 'core.managedDelegation' | 'worker.agent',
@@ -437,12 +422,6 @@ export function delegationHostRequestFailure(
   });
 }
 
-/**
- * Composes `core.managedDelegation.*` control instructions, proven-owner host
- * request settlement (`core.managedDelegation.hostRequests` /
- * `core.managedDelegation.hostRequest.respond`), and worker-plane native
- * subagent interruption (`worker.agent.subagent.interrupt`) (CAN-9909).
- */
 export function createCoreDelegationControlModules(
   options: CoreDelegationControlModuleOptions,
 ): CoreDelegationControlModules {
@@ -450,10 +429,6 @@ export function createCoreDelegationControlModules(
     try {
       installDelegationHostPorts(options.hostPorts);
     } catch (error) {
-      // The ports are process-wide. A process that starts a second daemon
-      // under another brand (tests) keeps the first install: this module's
-      // storage reads only the host OS port, which every daemon shares, and
-      // never the brand tool namespace.
       if (!(error instanceof DelegationHostPortsConflictError)) throw error;
     }
   }
@@ -463,12 +438,19 @@ export function createCoreDelegationControlModules(
       : undefined,
   );
   const closingScopes = new Map<string, number>();
-  /** The same closing fence keyed by worktree scope, readable before any directory resolution. */
   const closingScopeKeys = new Map<string, number>();
   const scopeKeyOf = (scope: {
     readonly projectId: string;
     readonly worktreeId: string;
   }): string => `${scope.projectId}\u0000${scope.worktreeId}`;
+  const ownerMayHoldDelegates = (): boolean => {
+    const decision = evaluateStorageWrite(
+      'delegation_records',
+      'electron_main',
+      options.ownership ?? STORAGE_OWNERSHIP,
+    );
+    return decision.allowed || decision.reason === 'unknown_namespace';
+  };
   const inFlightStopAll = new Map<string, Promise<{ stopped: number }>>();
   const pendingLifetimeSyncs = new Map<
     string,
@@ -522,9 +504,7 @@ export function createCoreDelegationControlModules(
       if (response.ok && pendingLifetimeSyncs.get(key) === entry) {
         pendingLifetimeSyncs.delete(key);
       }
-    } catch {
-      /* Retained in pendingLifetimeSyncs and retried when owner reconnects. */
-    }
+    } catch {}
   }
 
   function flushPendingLifetimeSyncs(): void {
@@ -550,9 +530,6 @@ export function createCoreDelegationControlModules(
         uncertain: true,
       });
     },
-    // The committed preference file is authoritative: a delayed policy.update
-    // request may carry an older limit than the one the owner settled, so the
-    // daemon never caches the request's value.
     readConfiguredLimit: options.readConfiguredLifetimeLimit,
     ...(options.lifetimeCap !== undefined
       ? { measuredCap: options.lifetimeCap }
@@ -565,8 +542,6 @@ export function createCoreDelegationControlModules(
     isScopeClosing,
     isScopeKeyClosing: (scope): boolean =>
       shuttingDown || (closingScopeKeys.get(scopeKeyOf(scope)) ?? 0) > 0,
-    // No owner to reach the live runner: retryable, with no receipt stored,
-    // so the desktop delivers the message in process instead.
     refuseWithoutBroker: (): Error | undefined =>
       !options.localRuntime?.message && !hostBroker.hasOwner()
         ? new CanopyOperationError({
@@ -576,6 +551,18 @@ export function createCoreDelegationControlModules(
             retry: { kind: 'same_idempotency_key', delayMs: 500 },
           })
         : undefined,
+    refuseUndeliverable: ():
+      | StoredManagedDelegationMessageResult
+      | undefined => {
+      if (options.localRuntime?.message || ownerMayHoldDelegates())
+        return undefined;
+      return {
+        ok: false,
+        code: 'parent_unavailable',
+        error:
+          'Live managed delegation is unavailable while delegation records are daemon-owned.',
+      };
+    },
     deliverToLiveBroker: async (
       request,
       signal,
@@ -697,7 +684,6 @@ export function createCoreDelegationControlModules(
     });
   }
 
-  /** Stop/stopAll with no connected owner: retry with the same key. */
   function noStopOwnerError(): CanopyOperationError {
     return new CanopyOperationError({
       kind: 'unavailable',
@@ -826,7 +812,6 @@ export function createCoreDelegationControlModules(
                 );
               }
             }
-            // No owner yet (or one reconnecting): retryable, never "nothing to stop".
             if (!hostBroker.hasOwner()) throw noStopOwnerError();
             try {
               const response = await hostBroker.request(
@@ -875,6 +860,7 @@ export function createCoreDelegationControlModules(
             if (running) return running;
 
             const started = (async (): Promise<{ stopped: number }> => {
+              let localStopped = 0;
               if (options.localRuntime?.stopAll) {
                 const local = await options.localRuntime.stopAll(
                   {
@@ -885,20 +871,19 @@ export function createCoreDelegationControlModules(
                   new AbortController().signal,
                 );
                 if (local !== null) {
-                  if (local.ok) return { stopped: local.stopped };
-                  throw stopFailureToOperationError(
-                    local.error,
-                    local.errorCode,
-                    local.retryable,
-                  );
+                  if (!local.ok)
+                    throw stopFailureToOperationError(
+                      local.error,
+                      local.errorCode,
+                      local.retryable,
+                    );
+                  if (!ownerMayHoldDelegates())
+                    return { stopped: local.stopped };
+                  localStopped = local.stopped;
                 }
               }
-              // No owner yet (or one reconnecting): retryable, never "nothing to stop".
               if (!hostBroker.hasOwner()) throw noStopOwnerError();
               try {
-                // Do not bind the shared inFlightStopAll work to the first
-                // caller's signal so a disconnecting caller cannot abort a
-                // joined stop-all for concurrent callers.
                 const response = await hostBroker.request(
                   {
                     action: 'delegation.stopAll',
@@ -916,7 +901,7 @@ export function createCoreDelegationControlModules(
                   },
                 );
                 if (response.result.ok) {
-                  return { stopped: response.result.stopped };
+                  return { stopped: localStopped + response.result.stopped };
                 }
                 throw stopFailureToOperationError(
                   response.result.error,
@@ -1013,8 +998,6 @@ export function createCoreDelegationControlModules(
                   });
                 }
                 settled = true;
-                // Report what the owner applied, not the request's values: a
-                // delayed request settles against the newest committed policy.
                 if (response.applied !== undefined)
                   return { ok: true, ...response.applied };
               } catch (error) {
@@ -1114,7 +1097,6 @@ export function createCoreDelegationControlModules(
             );
             let releaseFence: (() => void) | undefined;
             try {
-              // A failed actor teardown stays retryable with the same key.
               releaseFence = await options
                 .scopeFence?.(
                   {
@@ -1131,10 +1113,6 @@ export function createCoreDelegationControlModules(
                     retry: { kind: 'same_idempotency_key' },
                   });
                 });
-              // Fence admission first (closingScopes incremented above), then
-              // drain any in-flight baseline write and admitted message
-              // receipt work before settling teardown so no write can race
-              // subsequent worktree-data deletion.
               await lifetimeExtender.drain(directory);
               await messageController.drain({
                 projectId: params.scope.workspaceId,
@@ -1216,7 +1194,9 @@ export function createCoreDelegationControlModules(
             }
           }),
 
-        'core.managedDelegation.spawn': agentTurnOnly('A spawn'),
+        'core.managedDelegation.spawn': async (params, context) =>
+          (await options.turnSpawn?.(params, context)) ??
+          agentTurnOnly('A spawn')(),
         'core.managedDelegation.steering.request':
           agentTurnOnly('A steering request'),
         'core.managedDelegation.workspace.manage': agentTurnOnly(

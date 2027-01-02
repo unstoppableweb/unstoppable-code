@@ -1,20 +1,11 @@
 import { normalizeGitHubHeaders, type GitHubHeaders } from './rate-limit';
 import type { GitHubRequestPriority } from './scheduler';
 
-/**
- * GitHub's quota buckets: `core` for REST, `graphql` for GraphQL points, and
- * smaller ones such as `search`. Each is spent and reset on its own.
- */
 export type GitHubRateLimitResource = string;
 
 export const DEFAULT_GITHUB_RATE_LIMIT_RESOURCE: GitHubRateLimitResource =
   'core';
 
-/**
- * Share of a bucket each priority leaves untouched. Agents spend from the same
- * token, so background work stops well before the last tenth that watchers
- * may spend, and only interactive requests may go below that.
- */
 export const GITHUB_QUOTA_RESERVE_RATIOS: Readonly<
   Record<GitHubRequestPriority, number>
 > = {
@@ -33,7 +24,6 @@ export interface GitHubQuotaSnapshot {
   resetAtMs: number;
 }
 
-/** The bucket a response reports, or null when its headers name none. */
 export function readGitHubQuota(
   headers: GitHubHeaders | undefined,
 ): GitHubQuotaSnapshot | null {
@@ -58,16 +48,9 @@ export function readGitHubQuota(
   return { resource, limit, remaining, resetAtMs: reset * 1000 };
 }
 
-/**
- * What GitHub last said is left of each bucket, per credential scope. The
- * numbers are GitHub's own, so they include what agents spent through `gh`
- * with the same token. Nothing is debited locally: a 304 or a request that
- * never reached GitHub spends nothing, and a local count would drift.
- */
 export class GitHubQuotaLedger {
   private snapshots = new Map<string, GitHubQuotaSnapshot>();
 
-  /** Record one response's headers; returns the snapshot when it was kept. */
   observe(
     scope: string,
     headers: GitHubHeaders | undefined,
@@ -76,16 +59,11 @@ export class GitHubQuotaLedger {
     if (!quota) return null;
     const key = ledgerKey(scope, quota.resource);
     const previous = this.snapshots.get(key);
-    // GitHub answers from several regions, so a later answer can report more
-    // left in the same window; keeping the lower count would hold background
-    // work at the reserve until the reset. An answer from an older window
-    // says nothing about this one.
     if (previous && quota.resetAtMs < previous.resetAtMs) return null;
     this.snapshots.set(key, quota);
     return quota;
   }
 
-  /** The current window's snapshot; undefined once the window has reset. */
   get(
     scope: string,
     resource: GitHubRateLimitResource,
@@ -95,11 +73,6 @@ export class GitHubQuotaLedger {
     return snapshot && snapshot.resetAtMs > nowMs ? snapshot : undefined;
   }
 
-  /**
-   * When a request of this priority may be sent again, or null when it may be
-   * sent now. Interactive requests may spend the whole reserve, but not a
-   * bucket GitHub already reported empty.
-   */
   refusedUntil(
     scope: string,
     resource: GitHubRateLimitResource,
@@ -134,9 +107,7 @@ export interface GitHubSpendEntry {
   caller: string;
   priority: GitHubRequestPriority;
   resource: GitHubRateLimitResource;
-  /** Responses GitHub returned, including 304s and errors. */
   requests: number;
-  /** 304 responses, which cost no quota. */
   notModified: number;
 }
 
@@ -145,10 +116,6 @@ export interface GitHubSpendSummary {
   entries: GitHubSpendEntry[];
 }
 
-/**
- * Requests that reached GitHub, per caller, priority, and bucket. One summary
- * line is logged per window instead of one line per request.
- */
 export class GitHubSpendCounters {
   private entries = new Map<string, GitHubSpendEntry>();
   private windowStartedAt: number | null = null;
@@ -189,7 +156,6 @@ export class GitHubSpendCounters {
     this.entries.set(key, entry);
   }
 
-  /** Log the current window and start a new one. */
   flush(nowMs: number, quota: GitHubQuotaSnapshot[]): void {
     if (this.windowStartedAt === null || this.entries.size === 0) {
       this.windowStartedAt = null;

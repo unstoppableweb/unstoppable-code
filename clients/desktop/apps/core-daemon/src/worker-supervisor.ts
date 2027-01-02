@@ -26,16 +26,13 @@ import {
   encodeDaemonWorkerHandoff,
 } from './worker-handoff';
 
-/** The supervisor's service: required, so a worker that never starts fails startup. */
 export const DAEMON_WORKER_SERVICE = 'core.daemon.localWorker';
 
 export interface DaemonWorkerCommand {
-  /** Fully qualified; the worker mode's arguments follow `args`. */
   readonly executable: string;
   readonly args: readonly string[];
 }
 
-/** This daemon executable, relaunched; a source run repeats its loader options and script. */
 export function daemonWorkerCommand(): DaemonWorkerCommand {
   return isSea()
     ? { executable: process.execPath, args: [] }
@@ -49,10 +46,8 @@ export function daemonWorkerCommand(): DaemonWorkerCommand {
 }
 
 export interface DaemonWorkerRestartPolicy {
-  /** Restarts allowed within `windowMs`; one more leaves the worker down. */
   readonly maxRestarts: number;
   readonly windowMs: number;
-  /** The first restart's delay, doubled per consecutive crash up to 2 s. */
   readonly backoffMs: number;
 }
 
@@ -63,24 +58,18 @@ const DEFAULT_RESTART: DaemonWorkerRestartPolicy = {
 };
 const MAX_BACKOFF_MS = 2_000;
 const START_TIMEOUT_MS = 30_000;
-/** How long a worker may take to stop on its own once its core binding ends. */
 const STOP_GRACE_MS = 3_000;
-/** How long a lost binding waits for its worker's exit before stopping it. */
 const EXIT_GRACE_MS = 1_000;
 
 export interface DaemonWorkerSupervisorOptions {
   readonly services: PlatformExecutionProcessServices;
   readonly command: DaemonWorkerCommand;
-  /** The core's canonical data root; also every worker's working directory. */
   readonly dataRoot: string;
   readonly runtimeMode: CanopyRuntimeMode;
   readonly authorityId: string;
   readonly coworkManagedDirName: string;
-  /** The core's own environment; each worker gets it in full and nothing else. */
   readonly environment: Readonly<Record<string, string | undefined>>;
-  /** Names each worker's private endpoint; the worker binds it. */
   readonly endpoints: PlatformEndpointServices;
-  /** The route the graph uses; each start attaches its binding. */
   readonly worker: SupervisedLocalWorker;
   readonly definitions: WorkerBindingDefinitions;
   readonly restart?: DaemonWorkerRestartPolicy;
@@ -96,7 +85,6 @@ export type DaemonWorkerState =
   | 'stopping'
   | 'stopped';
 
-/** Which step of the last failed worker start did not finish. */
 type DaemonWorkerStartFailure =
   | 'handoff'
   | 'ready_timeout'
@@ -105,11 +93,8 @@ type DaemonWorkerStartFailure =
 
 export interface DaemonWorkerStatus {
   readonly state: DaemonWorkerState;
-  /** The running worker's root PID, for correlation only. */
   readonly pid: number | null;
-  /** Worker starts so far, the first included. */
   readonly starts: number;
-  /** How the last worker ended, when one has. */
   readonly lastOutcome: PlatformExecutionOutcome | null;
 }
 
@@ -120,7 +105,6 @@ export interface DaemonWorkerSupervisor {
 
 interface Generation {
   readonly child: PlatformExecutionProcess;
-  /** The private endpoint this start's worker binds. */
   readonly path: string;
   client: LocalWorkerBindingClient | null;
   exited: boolean;
@@ -139,7 +123,6 @@ function hex(bytes: number): string {
   return randomBytes(bytes).toString('hex');
 }
 
-/** Resolves once `stdout` has delivered exactly the ready line; anything else refuses. */
 async function readReady(
   stdout: PlatformExecutionOutput,
   signal: AbortSignal,
@@ -162,16 +145,6 @@ async function readReady(
     throw new Error('Worker wrote unexpected output.');
 }
 
-/**
- * Starts and supervises the split daemon's `--profile worker` process
- * (CAN-5073). Each start runs in its own owned process tree, gets a fresh
- * private endpoint and handshake secret over stdin, and attaches its binding
- * once the worker is ready. A worker that exits or drops its binding
- * unasked is restarted with backoff, within a restart budget; past it the
- * worker stays down and health fails. Phase 5 ends the binding, lets the
- * worker stop on its own, stops its tree if it does not, and then refuses
- * every later start, so no worker or descendant outlives the core.
- */
 export function createDaemonWorkerSupervisor(
   options: DaemonWorkerSupervisorOptions,
 ): DaemonWorkerSupervisor {
@@ -189,14 +162,11 @@ export function createDaemonWorkerSupervisor(
   const stopping = new AbortController();
 
   const halted = (): boolean => state === 'stopping' || state === 'stopped';
-  /** Each start names a fresh socket, so nothing else can hold this path. */
   const removeSocket = async (path: string): Promise<void> => {
     if (endpoints.semantics !== 'filesystem-socket') return;
     try {
       if ((await lstat(path)).isSocket()) await unlink(path);
-    } catch {
-      // Already gone, or the next start's fresh name is unaffected.
-    }
+    } catch {}
   };
 
   const launch = async (): Promise<void> => {
@@ -255,7 +225,6 @@ export function createDaemonWorkerSupervisor(
       await readReady(child.stdout, deadline);
       child.stdout.discard();
       stage = 'connect';
-      // A long data root's socket alias is checked before connecting (CAN-5694).
       if (endpoints.semantics === 'filesystem-socket')
         await endpoints.prepare(
           endpoints.address({ dataRoot: options.dataRoot, endpointName }),
@@ -278,9 +247,6 @@ export function createDaemonWorkerSupervisor(
       });
       generation.client = client;
       worker.attach(client);
-      // A binding that ends while its worker runs leaves that worker useless.
-      // A dead worker's exit usually lands just after, so it is awaited first
-      // and the crash is recorded as one.
       client.signal.addEventListener(
         'abort',
         () => {
@@ -301,7 +267,6 @@ export function createDaemonWorkerSupervisor(
     }
   };
 
-  /** Every worker start, the first and each restart; stop waits for it. */
   const begin = (): Promise<void> => {
     const started = launch();
     launching = started;
@@ -342,11 +307,9 @@ export function createDaemonWorkerSupervisor(
     generation.exited = true;
     lastOutcome = outcome;
     generation.client?.close();
-    // A worker that stops cleanly removes its socket; a killed one cannot.
     void removeSocket(generation.path);
     if (current !== generation) return;
     current = null;
-    // A start still in flight fails on its own and schedules the restart.
     if (halted() || generation.client === null) return;
     schedule();
   }
@@ -359,7 +322,6 @@ export function createDaemonWorkerSupervisor(
     await launching?.catch(() => undefined);
     const generation = current;
     if (generation !== null && !generation.exited) {
-      // The core end closing is the worker's stop request.
       generation.client?.close();
       const grace = new Promise<void>((resolve) => {
         const wait = setTimeout(resolve, STOP_GRACE_MS);
@@ -376,7 +338,6 @@ export function createDaemonWorkerSupervisor(
     state = 'stopped';
   };
 
-  /** Closed facts only: counts, enum names and the exit code or signal, never output. */
   const details = (): NonNullable<RuntimeHealthCheck['details']> => ({
     starts,
     ...(startFailure !== null && { startFailure }),

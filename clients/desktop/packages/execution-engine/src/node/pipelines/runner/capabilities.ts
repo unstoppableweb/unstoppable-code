@@ -36,45 +36,13 @@ import {
 import { getSkillSourceDirectoryName } from '../../skills/paths';
 import { sha256 } from './archive';
 
-/*
- * A cloud run's capabilities on the runner (CAN-6439, cloud pipelines CP-25).
- * The web core resolves the run's plugin collections into capability
- * bundles and delivers them with `worker.pipeline.capabilities.import`
- * before the run's start, on every incarnation. Each bundle lands in the
- * data root where the engine's plugin resolver reads installed skills and
- * plugins (`plugin-resolver.ts`), so the selection refs the start's plugin
- * collection snapshots carry (`cloudRunCapabilityPlan`) resolve as an
- * installed skill or plugin does on desktop:
- *
- * - `skills/cloud-run:<key>/<name>/`: each skill, its `SKILL.md` naming it
- *   as the bundle does;
- * - `cloud-capabilities/<key>/plugins/...`: each plugin's Claude and Codex
- *   trees, as the bundle roots them, written from their blobs;
- * - `cloud-capabilities/<key>/mcp/`: a Claude plugin whose MCP
- *   configuration names the bundle's servers, all behind the activation's
- *   proxy origin, with the run's AI Credits session key as their bearer;
- * - `plugins-cache.json`: the plugin catalog, one marketplace per bundle.
- *
- * Nothing is written until the whole delivery checks out: its SHA-256,
- * every bundle against its digest and the bundle validation (with the proxy
- * origin as the only MCP origin), and every blob against its SHA-256 and the
- * size each tree entry records. Bundles are immutable by digest, so a bundle
- * already held is kept and an import only adds. A Claude plugin's stdio MCP
- * servers start inside the sandbox with its step, under the host's fence.
- */
-
-/** The run's MCP proxy credential: the activation's AI Credits session. */
 export interface PipelineRunnerMcpProxy {
-  /** The web origin; the only origin a bundle's MCP servers may name. */
   readonly origin: string;
-  /** The session key, sent as the bearer to that origin only. */
   readonly token: string;
 }
 
-/** The data root's plugin catalog, which the engine's resolver reads. */
 const PLUGIN_CATALOG_FILE = 'plugins-cache.json';
 
-/** Where a bundle's MCP plugin sits in its folder. */
 const MCP_PLUGIN_DIR = 'mcp';
 
 interface Staging {
@@ -83,7 +51,6 @@ interface Staging {
   received: number;
 }
 
-/** One bundle, checked and ready to write. */
 interface CheckedBundle {
   readonly bundle: CapabilityBundleV1;
   readonly plan: CloudRunCapabilityPlan;
@@ -115,7 +82,6 @@ function digestOf(bundle: CapabilityBundleV1): string {
   );
 }
 
-/** A path under `root` for a relative POSIX path the bundle validation passed. */
 function inside(root: string, relative: string): string {
   const target = path.resolve(root, ...relative.split('/'));
   if (target === root || !target.startsWith(`${root}${path.sep}`))
@@ -123,7 +89,6 @@ function inside(root: string, relative: string): string {
   return target;
 }
 
-/** A frontmatter mapping, or null for anything else. */
 function frontmatterOf(text: string): Record<string, unknown> | null {
   let parsed: unknown;
   try {
@@ -137,13 +102,6 @@ function frontmatterOf(text: string): Record<string, unknown> | null {
     : null;
 }
 
-/**
- * The skill's `SKILL.md`: its document as stored, with its frontmatter
- * `name` set to the bundle's name and a `description` when it has none, so
- * the name a step's agent sees is the one the bundle names. The frontmatter
- * is parsed and written again as YAML, so a quoted key or a block scalar
- * keeps it valid; one that doesn't parse is replaced. The body is kept.
- */
 export function cloudRunSkillDocument(skill: CapabilityBundleSkill): string {
   const match = /^---\r?\n([\s\S]*?)\r?\n?---(?:\r?\n|$)/.exec(skill.content);
   const stored = match === null ? {} : (frontmatterOf(match[1] ?? '') ?? {});
@@ -161,13 +119,11 @@ export function cloudRunSkillDocument(skill: CapabilityBundleSkill): string {
   return `---\n${yaml.dump(frontmatter, { schema: yaml.JSON_SCHEMA, lineWidth: -1 })}---\n${body}`;
 }
 
-/** The manifest files that name a plugin, per provider tree. */
 const PLUGIN_MANIFESTS = [
   '.claude-plugin/plugin.json',
   '.codex-plugin/plugin.json',
 ];
 
-/** A plugin manifest's `name`, or null when it has none or doesn't parse. */
 function manifestNameOf(bytes: Buffer | undefined): string | null {
   if (bytes === undefined) return null;
   let parsed: unknown;
@@ -183,17 +139,12 @@ function manifestNameOf(bytes: Buffer | undefined): string | null {
   return typeof name === 'string' ? name : null;
 }
 
-/** One plugin manifest of a provider's trees: where it is and its names. */
 interface PluginManifest {
-  /** `<root>/<manifest path>`. */
   readonly key: string;
-  /** The manifest's own `name`. */
   readonly name: string;
-  /** The name the plan gave its plugin. */
   readonly planned: string;
 }
 
-/** The named manifests of one provider's plugin trees, in plan order. */
 function pluginManifestsOf(
   provider: 'claude' | 'codex',
   bundle: CapabilityBundleV1,
@@ -221,7 +172,6 @@ function pluginManifestsOf(
   return manifests;
 }
 
-/** `base`, suffixed `-2`, `-3`, ... until no name in `taken` uses it. */
 function unusedName(base: string, taken: ReadonlySet<string>): string {
   let name = base;
   for (let suffix = 2; taken.has(name.toLowerCase()); suffix += 1)
@@ -229,12 +179,6 @@ function unusedName(base: string, taken: ReadonlySet<string>): string {
   return name;
 }
 
-/**
- * The renames that keep every final name distinct from each other and from
- * `reserved`: the first manifest to use a free name keeps it; each later
- * one, and one whose name is reserved, takes its planned name, suffixed
- * until it is free. Answers the renames and every final name, lowercased.
- */
 function distinctNames(
   manifests: readonly PluginManifest[],
   reserved: ReadonlySet<string>,
@@ -263,33 +207,17 @@ function distinctNames(
   };
 }
 
-/** The final manifest names of the bundles a runner holds, per provider. */
 interface HeldManifestNames {
   readonly claude: ReadonlySet<string>;
   readonly codex: ReadonlySet<string>;
 }
 
-/** How one bundle's plugins are named on the runner. */
 interface BundleNaming {
-  /** The manifests to rename, by `<root>/<manifest path>`. */
   readonly renames: Map<string, string>;
-  /** The generated MCP plugin's manifest name, when the bundle has one. */
   readonly mcpName?: string;
-  /** Every final name the bundle adds, lowercased, per provider. */
   readonly names: { readonly claude: string[]; readonly codex: string[] };
 }
 
-/**
- * How a bundle's plugins are named on the runner. The provider names a
- * plugin's skills and MCP servers after its manifest `name`, and a step
- * can load two collections at once (its own and its model alias's), so
- * every final name stays distinct across the bundles the runner holds. The
- * generated MCP plugin is named after the bundle's digest; a plugin whose
- * manifest name another plugin already uses takes its planned name,
- * suffixed until it is free. Every other plugin keeps its own name, as
- * desktop loads it. Bundles arrive in the order the web core sends them on
- * every incarnation, so the names do not change between incarnations.
- */
 function bundleNaming(
   bundle: CapabilityBundleV1,
   plan: CloudRunCapabilityPlan,
@@ -325,7 +253,6 @@ function bundleNaming(
   };
 }
 
-/** A manifest's bytes with its `name` set to `name`. */
 function renamedManifest(bytes: Buffer, name: string): Buffer {
   const parsed: unknown = JSON.parse(bytes.toString('utf8'));
   return Buffer.from(
@@ -333,38 +260,23 @@ function renamedManifest(bytes: Buffer, name: string): Buffer {
   );
 }
 
-/** Files that start with `#!` stay executable: a plugin's scripts and servers. */
 function modeOf(bytes: Buffer): number {
   return bytes.subarray(0, 2).toString('latin1') === '#!' ? 0o755 : 0o644;
 }
 
-/**
- * Each run's capabilities on one runner: the bundles its imports delivered,
- * by digest key. The launch resolver asks it whether a start's plugin
- * collection snapshots name only bundles it holds.
- */
 export class PipelineRunnerCapabilityStore implements PipelineRunnerCapabilityPort {
   readonly #dataRoot: string;
   readonly #proxy: PipelineRunnerMcpProxy | undefined;
   #staging: Staging | undefined;
-  /** The import checking and writing its delivery, and the delivery it holds. */
   #finishing:
     | {
         readonly delivery: WorkerPipelineCapabilityDeliveryRef;
         readonly done: Promise<void>;
       }
     | undefined;
-  /** The last delivery that completed, so its last chunk sent again is answered. */
   #completed: WorkerPipelineCapabilityDeliveryRef | undefined;
-  /** The bundles installed, by digest key, in the order they arrived. */
   readonly #held = new Map<string, CloudRunCapabilityPlan>();
-  /**
-   * The bundles the committed plugin catalog lists: what a start may name.
-   * A bundle installed but not yet listed resolves to nothing, so a start
-   * that names it is refused until a catalog that lists it commits.
-   */
   #listed: ReadonlySet<string> = new Set();
-  /** The final manifest names of the installed bundles, per provider. */
   readonly #manifestNames = {
     claude: new Set<string>(),
     codex: new Set<string>(),
@@ -382,7 +294,6 @@ export class PipelineRunnerCapabilityStore implements PipelineRunnerCapabilityPo
     const { delivery, offset } = params;
     const chunk = decodeChunk(params.chunk);
     const end = offset + chunk.byteLength;
-    // The last chunk sent again while it installs, or after it did.
     const finishing = this.#finishing;
     if (
       finishing &&
@@ -413,7 +324,6 @@ export class PipelineRunnerCapabilityStore implements PipelineRunnerCapabilityPo
       throw refuse(
         "This run's capabilities must be sent from their first chunk.",
       );
-    // A chunk sent again after its reply was lost.
     if (end <= staging.received && offset < staging.received)
       return { received: staging.received, complete: false };
     if (offset !== staging.received)
@@ -438,11 +348,6 @@ export class PipelineRunnerCapabilityStore implements PipelineRunnerCapabilityPo
     return { received: delivery.byteSize, complete: true };
   }
 
-  /**
-   * Fails a start whose plugin collection snapshots name a `cloud-run:`
-   * skill source or marketplace this runner holds no bundle for, or that
-   * arrives while an import installs: its steps would run without them.
-   */
   assertDelivered(snapshots: unknown): void {
     if (this.#finishing)
       throw pipelineStartFailedError(
@@ -474,8 +379,6 @@ export class PipelineRunnerCapabilityStore implements PipelineRunnerCapabilityPo
         added = true;
       }
     } catch (error) {
-      // The bundles installed before the failure are held: list them, so a
-      // start that names one finds it, unless the lease ended meanwhile.
       if (added && context.leaseHeld())
         await this.#writeCatalog(context).catch(() => undefined);
       throw error;
@@ -483,7 +386,6 @@ export class PipelineRunnerCapabilityStore implements PipelineRunnerCapabilityPo
     await this.#writeCatalog(context);
   }
 
-  /** The delivery's bundles by key and its blobs by SHA-256, all checked. */
   #check(bytes: Buffer): {
     bundles: Map<string, CheckedBundle>;
     blobs: Map<string, Buffer>;
@@ -539,12 +441,6 @@ export class PipelineRunnerCapabilityStore implements PipelineRunnerCapabilityPo
     return { bundles, blobs };
   }
 
-  /**
-   * Writes one bundle beside its folders, then swaps each in. The import
-   * writes outside the host's lease fence, so it asks for the lease before
-   * it swaps the folders in and again after: a lease that ended meanwhile
-   * removes what it installed, and the import is refused.
-   */
   async #write(
     { bundle, plan }: CheckedBundle,
     blobs: ReadonlyMap<string, Buffer>,
@@ -629,11 +525,6 @@ export class PipelineRunnerCapabilityStore implements PipelineRunnerCapabilityPo
     }
   }
 
-  /**
-   * The bundle's MCP servers as one Claude plugin. The bundle validation
-   * already held every server to the proxy origin; the session key is added
-   * for that origin only, and its file is readable by the runner alone.
-   */
   async #writeMcpPlugin(
     bundle: CapabilityBundleV1,
     folder: string,
@@ -677,11 +568,6 @@ export class PipelineRunnerCapabilityStore implements PipelineRunnerCapabilityPo
     );
   }
 
-  /**
-   * The plugin catalog for every bundle held, written whole and swapped in,
-   * only while the lease holds: a stale incarnation's catalog would name
-   * nothing its fenced host runs, so the import is refused instead.
-   */
   async #writeCatalog(context: {
     readonly leaseHeld: () => boolean;
   }): Promise<void> {
@@ -715,19 +601,16 @@ export class PipelineRunnerCapabilityStore implements PipelineRunnerCapabilityPo
   }
 }
 
-/** An array's entries as unknown values, or none for anything else. */
 function entriesOf(value: unknown): unknown[] {
   return Array.isArray(value) ? value.map((entry: unknown) => entry) : [];
 }
 
-/** A member of an object, or undefined for anything else. */
 function memberOf(value: unknown, key: string): unknown {
   return typeof value === 'object' && value !== null
     ? Reflect.get(value, key)
     : undefined;
 }
 
-/** Every `cloud-run:` skill source and marketplace a start's snapshots name. */
 function cloudRunSourcesOf(snapshots: unknown): Set<string> {
   const sources = new Set<string>();
   const add = (value: unknown): void => {
@@ -751,7 +634,6 @@ function cloudRunSourcesOf(snapshots: unknown): Set<string> {
   return sources;
 }
 
-/** One provider facet of a catalog plugin: native, installed at `location`. */
 function facet(
   name: string,
   provider: 'claude' | 'codex',
@@ -767,7 +649,6 @@ function facet(
   };
 }
 
-/** One bundle's marketplace in the plugin catalog (`PluginsCache` v2). */
 function catalogMarketplace(
   plan: CloudRunCapabilityPlan,
   folder: string,

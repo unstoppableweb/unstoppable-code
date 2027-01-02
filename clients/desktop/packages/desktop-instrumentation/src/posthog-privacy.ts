@@ -23,9 +23,6 @@ import {
   POSTHOG_MAIN_ROUTE,
 } from './posthog-routes';
 
-/** Exact names for the SDK's property_denylist; the sanitizer also checks
- * spelling variants and nested properties. Content must be dropped, since
- * arbitrary private prose need not match a secret or PII pattern. */
 export const POSTHOG_PROPERTY_DENYLIST: readonly string[] = Object.freeze([
   'prompt',
   'prompt_text',
@@ -60,9 +57,6 @@ export const POSTHOG_PROPERTY_DENYLIST: readonly string[] = Object.freeze([
   'set-cookie',
   '$ip',
   'ip',
-  // Click events also send `$elements` as one unstructured string, where an
-  // href would escape URL redaction. `$elements` is sanitized field by field
-  // and PostHog derives the chain from it when this copy is absent.
   '$elements_chain',
 ]);
 
@@ -137,11 +131,6 @@ function elementHasClickMask(element: unknown): boolean {
   );
 }
 
-/**
- * PostHog orders `$elements` innermost-first (`[target, parent, ...]`). Walk
- * from the outermost ancestor inward so every element at or beneath a
- * `ph-mask` / `ph-no-capture` container inherits masked click sanitization.
- */
 function computeClickElementMaskFlags(elements: readonly unknown[]): boolean[] {
   const flags = new Array<boolean>(elements.length).fill(false);
   let masked = false;
@@ -183,8 +172,6 @@ function sanitizeValue(
           : value
       : value;
     if (key.endsWith('_url') || URL_ATTRIBUTES.has(key)) {
-      // Normalize URLs after text redaction as well, so URL-encoded redaction
-      // markers are stable on a second pass. No provider-specific patterns.
       return redactUrl(redactText(redactUrl(maskedValue)));
     }
     if (key === 'url') return redactText(redactUrlQueries(maskedValue));
@@ -195,8 +182,6 @@ function sanitizeValue(
   if (typeof value !== 'object' || depth >= 32 || ancestors.has(value))
     return undefined;
 
-  // Only JSON data is supported. Never retain an object's toJSON hook, which
-  // could serialize unsanitized data after this pass.
   if (
     !Array.isArray(value) &&
     Object.getPrototypeOf(value) !== Object.prototype &&
@@ -277,9 +262,6 @@ function toHeatmapSample(value: unknown): HeatmapSample | undefined {
   return { x, y, target_fixed: targetFixed, type };
 }
 
-/** The SDK keys heatmap samples by `window.location.href`, which names the
- * local install. Every sample moves under the synthetic route and keeps only
- * its coordinates and type. */
 function sanitizeHeatmapData(
   value: unknown,
   location: string,
@@ -299,9 +281,6 @@ function sanitizeProperties(
   preserveProjectToken = false,
   maskClickContent = false,
 ): Record<string, unknown> {
-  // Fail closed on click events that omit `$elements` (for example PostHog's
-  // string-only `$elements_chain` mode), so masked header names never leak via
-  // top-level `$el_text` or `attr__*` properties.
   const targetInMaskedClickSubtree = maskClickContent
     ? Array.isArray(properties.$elements) && properties.$elements.length > 0
       ? computeClickElementMaskFlags(properties.$elements)[0] === true
@@ -340,8 +319,6 @@ const SAFE_EXCEPTION_TYPES = new Set<string>([
 ]);
 const EXCEPTION_TEXT_FRAME_KEYS = ['function', 'module'] as const;
 const EXCEPTION_PATH_FRAME_KEYS = ['filename', 'abs_path'] as const;
-// Copied verbatim after the generic pass: PostHog symbolicates by `chunk_id`,
-// which text redaction could mangle.
 const EXCEPTION_VERBATIM_FRAME_KEYS = [
   'chunk_id',
   'lineno',
@@ -374,7 +351,6 @@ function sanitizeExceptionPath(
     /^[a-zA-Z0-9_.-]+\.js$/.test(normalized.slice(RENDERER_ASSET_PREFIX.length))
   )
     return normalized;
-  // The SDK can turn private absolute paths into cwd-relative filenames.
   return 'file:///<redacted>';
 }
 
@@ -383,11 +359,8 @@ function sanitizeExceptionFrame(
   handled: boolean,
 ): Record<string, unknown> | undefined {
   if (!isRecord(frame)) return undefined;
-  // PostHog requires a function string even when privacy hides its name.
   const result: Record<string, unknown> = handled ? { function: '?' } : {};
   for (const key of EXCEPTION_TEXT_FRAME_KEYS) {
-    // V8's cached stack text can embed private header labels that look like
-    // function names. Handled events keep coordinates and SDK chunk identity.
     if (handled) continue;
     const value = frame[key];
     if (typeof value === 'string') result[key] = redactText(value);
@@ -424,7 +397,6 @@ function sanitizeExceptionEntry(
   const isChained =
     isRecord(entry.mechanism) && entry.mechanism.type === 'chained';
   if (isChained || textReplaced) {
-    // Pattern redaction cannot make arbitrary cause prose or custom names safe.
     result.type =
       typeof entry.type === 'string' && SAFE_EXCEPTION_TYPES.has(entry.type)
         ? entry.type
@@ -456,7 +428,6 @@ function sanitizeExceptionEntry(
       ...(typeof entry.stacktrace.type === 'string' && {
         type: entry.stacktrace.type,
       }),
-      // Keep the innermost frames; the SDK orders frames outermost first.
       frames: frames
         .slice(-MAX_EXCEPTION_FRAMES)
         .map((frame) => sanitizeExceptionFrame(frame, handled || textReplaced))
@@ -468,19 +439,12 @@ function sanitizeExceptionEntry(
   return result;
 }
 
-/** The SDK's `$exception` shape is an allowlist: unknown `$exception_*` keys
- * and frame fields are dropped rather than passed through. `$exception_message`
- * is redacted, not dropped by the `message` denylist entry. Runs before the
- * generic pass, whose output is then overlaid with these fields. */
 function sanitizePostHogExceptionProperties(
   properties: Record<string, unknown>,
   replaceUncodedExceptionText: boolean,
 ): Record<string, unknown> {
   const exceptionProperties: Record<string, unknown> = {};
   const handled = typeof properties.error_reference_id === 'string';
-  // An uncaught message can quote parsed input, git output or paths that
-  // pattern redaction cannot recognize. The SDK also parses a message line
-  // that starts with `at` into a frame, so frames get the handled policy.
   const textReplaced = replaceUncodedExceptionText && !handled;
   const list = properties.$exception_list;
   if (Array.isArray(list)) {
@@ -536,19 +500,11 @@ interface SanitizePostHogEventOptions {
     'appVersion' | 'appBrand' | 'releaseChannel'
   >;
   preserveBrowserProjectToken?: boolean;
-  /** Renderer only: an `$exception` without a catalog `error_reference_id`
-   * gets an allowlisted type, a fixed message and the handled frame policy. */
   replaceUncodedExceptionText?: boolean;
-  /** Recorder payloads are already masked and may contain gzip latin1 bytes. */
   passthroughProperties?: readonly string[];
-  /** Current renderer route. Runtime validation is intentional: callers may
-   * cross an untyped SDK boundary before reaching this pure sanitizer. */
   screenRoute?: unknown;
 }
 
-/** Pure outbound property sanitizer shared by the future browser and Node
- * adapters. Event-envelope fields (including timestamp) are preserved. This
- * does not enable capture or replace replay/DOM masking. */
 export function sanitizePostHogEvent<
   T extends {
     properties?: Record<string, unknown>;
@@ -561,9 +517,6 @@ export function sanitizePostHogEvent<
     event.properties?.surface === 'app-advisor' ? 'app-advisor' : 'main';
   const fallbackLocation =
     surface === 'app-advisor' ? POSTHOG_APP_ADVISOR_ROUTE : POSTHOG_MAIN_ROUTE;
-  // Resolution order is the capture-time event route, then the caller's
-  // current route, then the existing safe-surface fallback. Keeping a valid
-  // event route first makes retries and session-buffer replays idempotent.
   const incomingRoute = event.properties?.screen_route;
   const eventRoute = isPostHogRoute(incomingRoute) ? incomingRoute : undefined;
   const optionRoute = isPostHogRoute(options.screenRoute)

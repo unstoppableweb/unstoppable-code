@@ -6,11 +6,6 @@ import {
   readPreferencesEnvelopeRecord,
 } from '@canopy/protocol/preferences';
 
-/**
- * Read-only lookup of the user's default HTTP MCP auth handler from
- * `<dataRoot>/preferences.json`. Kept in its own read-only module so the MCP
- * config repository never touches the preferences namespace in a writing file.
- */
 export async function readMcpDefaultHttpAuthHandler(
   dataRoot: string,
 ): Promise<McpHttpAuthHandler> {
@@ -27,8 +22,6 @@ export async function readMcpDefaultHttpAuthHandler(
     ) {
       return handler;
     }
-  } catch {
-    // Absent or unreadable preferences fall back to the default handler.
-  }
+  } catch {}
   return DEFAULT_MCP_HTTP_AUTH_HANDLER;
 }

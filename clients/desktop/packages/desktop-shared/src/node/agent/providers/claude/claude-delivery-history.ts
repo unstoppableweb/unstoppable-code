@@ -17,22 +17,15 @@ function isRecord(value: unknown): value is ClaudeSessionLogRecord {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-/** Decides from the Claude CLI session log whether a steer reached the provider. */
 export async function readClaudeDeliveryHistory(query: {
   sessionId: string;
   cwd: string;
   attemptId: string;
-  /** The row id; a managed-delegation parent can yield it as the native uuid. */
   rowId: string;
-  /** How many attempts the row has (a row-id match is ambiguous when > 1). */
   rowAttemptCount: number;
-  /** The attempt was created before the current app process started. */
   previousRun: boolean;
   configDir?: string;
 }): Promise<DeliveryHistoryVerdict> {
-  // Claude Code's project folders are the host's (CAN-9909). Read the port
-  // outside the try, so a host that never configured it fails loudly instead
-  // of reading as an unreadable log.
   const host = claudeRuntimeHostPort();
   try {
     const candidates = await host.findClaudeCodeSessionTranscriptCandidates(
@@ -44,7 +37,6 @@ export async function readClaudeDeliveryHistory(query: {
       query.configDir,
       query.cwd,
     );
-    // Claude resumes the first current-cwd slug; migration retains old originals.
     const currentPath = (await host.claudeProjectDirCandidates(query.cwd))
       .map((slug) => path.join(projectsDir, slug, `${query.sessionId}.jsonl`))
       .find((candidate) => candidates.paths.includes(candidate));

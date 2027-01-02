@@ -15,30 +15,17 @@ import type {
   PullRequestSectionReviewStatus,
 } from './PullRequestSectionBody';
 
-/**
- * Pure mapper from the neutral {@link RemoteControlPrStatus} snapshot onto the props
- * of the shared {@link PullRequestSectionBody} (CAN-1528). The portal feeds
- * the extracted desktop card from cached `pr_status` entities; the desktop
- * wrapper feeds the same card from the githubStore, so every mapping here has
- * a desktop twin whose semantics it must mirror.
- *
- * Lenient by design: cross-pod payloads may come from older builds, so every
- * field is optional on the wire and absent fields degrade to the same
- * rendering the portal had before the CAN-1528 L2 projection widening.
- */
 export interface RemoteControlPullRequestSectionModel {
   readonly repos?: readonly PullRequestSectionRepo[];
   readonly isCreating: boolean;
   readonly creationProgress?: PullRequestSectionCreationProgress;
 }
 
-/**
- * Common flat PR fields shared by the top-level {@link RemoteControlPrStatus} and
- * the per-repo {@link RemoteControlPullRequestRepoStatus} — the L2 widening keeps
- * the two shapes field-compatible so one mapping covers both.
- */
 type RemoteControlPrStatusFields = Pick<
   RemoteControlPullRequestRepoStatus,
+  | 'additions'
+  | 'deletions'
+  | 'relatedPullRequests'
   | 'number'
   | 'url'
   | 'state'
@@ -60,9 +47,7 @@ function toSectionPrState(
     value === 'closed' ||
     value === 'draft'
     ? value
-    : // Free-form states from unknown builds still render a card; `open` is
-      // the neutral fallback the desktop store also assumes for live PRs.
-      'open';
+    : 'open';
 }
 
 function toSectionCheckDetails(
@@ -88,12 +73,6 @@ function toSectionCheckDetails(
   return mapped;
 }
 
-/**
- * The shared card's Checks block renders only when per-check rows exist, so a
- * snapshot carrying just the aggregate `checkStatus` would lose its CI signal
- * (which the pre-adoption portal card DID render as a badge). Synthesize one
- * aggregate row for that case; `'none'` (no checks configured) stays empty.
- */
 function aggregateFallbackCheckDetails(
   checkStatus: RemoteControlPrStatusFields['checkStatus'],
 ): PullRequestSectionCheckDetail[] {
@@ -113,16 +92,9 @@ function toSectionReviewStatus(
 ): PullRequestSectionReviewStatus {
   if (value === 'approved' || value === 'pending') return value;
   if (value === 'changes-requested') return 'changes_requested';
-  // Both the explicit 'none' (CAN-1528 L2) and older payloads that collapse
-  // "no reviewers" into an absent field render the "No reviews" badge.
   return 'none';
 }
 
-/**
- * All creation phases the shared checklist understands. Steps from future
- * builds with unknown phases are dropped instead of feeding the checklist
- * labels it cannot resolve.
- */
 const KNOWN_CREATION_PHASES: ReadonlySet<string> = new Set<string>([
   'gathering_changes',
   'summarizing',
@@ -139,12 +111,6 @@ function isKnownCreationPhase(
   return KNOWN_CREATION_PHASES.has(value);
 }
 
-/**
- * Map the legacy 4-value `creationPhase` onto the desktop creation-phase
- * vocabulary so pre-widening payloads still light up the checklist. Typed as
- * a partial string record so a rogue value from an unknown build degrades to
- * `undefined` (no progress) instead of an unresolvable checklist phase.
- */
 const LEGACY_CREATION_PHASE_MAP: Partial<
   Record<string, PullRequestCreationPhase>
 > = {
@@ -179,8 +145,9 @@ function toSectionStatus(
   const checkDetails = toSectionCheckDetails(fields.checkDetails);
   return {
     prNumber: fields.number,
-    // Absent URL stays '' — the shared body hides its GitHub links for the
-    // empty string instead of rendering a self-navigating anchor.
+    additions: fields.additions,
+    deletions: fields.deletions,
+    relatedPullRequests: fields.relatedPullRequests,
     prUrl: fields.url ?? '',
     state: toSectionPrState(fields.state),
     title: fields.title ?? '',
@@ -192,8 +159,6 @@ function toSectionStatus(
     labels: fields.labels,
     hasConflicts: fields.hasConflicts === true,
     commentCount: fields.commentCount ?? 0,
-    // Desktop-computed via the shared `isPrReadyToMerge`; absent on older
-    // payloads, which renders the conservative muted approved tone.
     isMergeReady: fields.mergeReady === true,
   };
 }
@@ -205,9 +170,6 @@ export function remoteControlPrStatusToSectionModel(
     return { isCreating: false };
   }
 
-  // Prefer the per-repo array (CAN-1528 L2) — all repos, enabling the
-  // multi-repo grouped rows — and fall back to the flat primary-repo fields
-  // older emitters populate.
   const repos: PullRequestSectionRepo[] | undefined =
     prStatus.repos !== undefined && prStatus.repos.length > 0
       ? prStatus.repos.map((repo) => ({

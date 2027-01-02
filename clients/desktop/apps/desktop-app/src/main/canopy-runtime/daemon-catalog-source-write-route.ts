@@ -26,23 +26,6 @@ import { getElectronDaemonHealth } from './electron-daemon-health';
 import { isDaemonRoutableCaller } from './daemon-routable-caller';
 import type { ElectronDaemonClient } from './electron-daemon-host';
 
-/**
- * CAN-9911 L5: core-daemon serves `core.catalog.source.upsert`,
- * `core.catalog.source.delete`, and `core.catalog.source.refresh` with the
- * op's receipt in the daemon's ledger.
- *
- * For upsert and delete, main runs one in process when the daemon declines it
- * before any effect (`capability_unavailable`: no CLIs here, a source a share
- * may name, BF1's transitional credential and Codex hand-backs), when main
- * already holds a receipt for the key (a retry across the upgrade or after a
- * decline), and for a delete Codex pins.
- *
- * For `core.catalog.source.refresh`, core-daemon owns the entire refresh for
- * every admitted caller with zero main fallback: the route scopes the
- * idempotency key per original caller principal, fails closed as `unavailable`
- * when the daemon cannot take the call, and learns the catalog token and
- * refreshes the invocable inventory once the daemon operation settles.
- */
 export const DAEMON_CATALOG_SOURCE_WRITE_PLATFORMS: Readonly<
   Record<PlatformOperatingSystem, boolean>
 > = { darwin: true, linux: true, win32: true };
@@ -67,31 +50,22 @@ export type PreCutoverRefreshReceipt =
       readonly context: unknown;
     };
 
-/** Main's steps around a send; defaults load lazily, tests inject fakes. */
 export interface CatalogSourceWriteSteps {
-  /** Whether main's own receipt already holds this key. */
   recorded(
     kind: SourceOp,
     params: { _meta: { idempotencyKey: string } },
     context: CanopyHandlerContext,
   ): Promise<boolean>;
-  /**
-   * Optional lookup of an unscoped pre-cutover `core.catalog.source.refresh`
-   * receipt in the shared daemon ledger so retries across the cutover replay
-   * or conflict instead of double-admitting.
-   */
   preCutoverReceipt?(
     params: { _meta: { idempotencyKey: string } },
     context: CanopyHandlerContext,
   ): Promise<PreCutoverRefreshReceipt>;
-  /** Main's Codex pin refusal for a delete, or undefined. */
   pinned(sourceId: string, providers: string[]): Promise<string | undefined>;
   listed(sourceId: string): Promise<boolean>;
-  prune(sourceId: string): void;
+  check(): Promise<void>;
+  prune(sourceId: string): Promise<void>;
   refreshInventory(reason: SourceOp): void;
-  /** The daemon may have published the catalog: main learns its token. */
   afterSend(): Promise<void>;
-  /** Resolves when an admitted daemon refresh operation reaches a terminal state. */
   onRefreshSettled(operationId: string): Promise<void>;
   session(
     op: SourceOp,
@@ -145,8 +119,6 @@ async function defaultSession(
     )
       return null;
     if (signal?.aborted) throw canopyCancelledError();
-    // Keep the session owner signal stable across concurrent requests so
-    // callers share one catalog-write session without closing each other.
     const { client } = await raceAbort(
       getElectronDaemonConnections().get(
         {
@@ -191,10 +163,20 @@ export const defaultCatalogSourceWriteSteps = (
       sourceId,
       providers as ('claude' | 'codex')[],
     ),
-  prune: (sourceId) => {
-    void import('../plugins/plugin-service').then((module) =>
-      module.scheduleSelectionRefsPruneForMarketplace(sourceId, undefined),
-    );
+  check: async () =>
+    (
+      await import('../plugins/saved-chat-selections')
+    ).assertSavedChatsCanFollow(),
+  prune: async (sourceId) => {
+    try {
+      await (
+        await import('../plugins/saved-chat-selections')
+      ).pruneMarketplaceFromSavedChats(sourceId);
+    } finally {
+      (
+        await import('../plugins/plugin-service')
+      ).scheduleSelectionRefsPruneForMarketplace(sourceId, undefined);
+    }
   },
   refreshInventory: (reason) => {
     void import('../plugins/invocable-inventory-service').then((module) =>
@@ -210,7 +192,6 @@ export const defaultCatalogSourceWriteSteps = (
   session: defaultSession,
 });
 
-/** The daemon's answer, or `declined` for its refusal before any effect. */
 async function sent<T>(
   client: ElectronDaemonClient,
   steps: CatalogSourceWriteSteps,
@@ -232,7 +213,6 @@ async function sent<T>(
         ? markUnreachable(error, 'connection_lost')
         : error;
     if (daemonUnreachableReason(tagged) !== null)
-      // Sent, then the connection dropped: never run again in process.
       throw new CanopyOperationError({
         kind: 'unavailable',
         message:
@@ -245,7 +225,6 @@ async function sent<T>(
   }
 }
 
-/** The daemon's session for a routable caller with no receipt in main. */
 async function routable(
   op: SourceOp,
   params: { _meta: { idempotencyKey: string } },
@@ -275,35 +254,67 @@ export function withDaemonCatalogSourceUpsert(
   };
 }
 
+function savedChatsRefusal(
+  message: string,
+  cause: unknown,
+): CanopyOperationError {
+  return new CanopyOperationError(
+    {
+      kind: 'unavailable',
+      message,
+      retry: { kind: 'same_idempotency_key' },
+    },
+    cause,
+  );
+}
+
 export function withDaemonCatalogSourceDelete(
   inProcess: DeleteHandler,
   steps: CatalogSourceWriteSteps,
 ): DeleteHandler {
   const op = 'core.catalog.source.delete';
+  const finishSavedChats = async (sourceId: string): Promise<void> => {
+    try {
+      if (!(await steps.listed(sourceId))) await steps.prune(sourceId);
+    } catch (error) {
+      throw savedChatsRefusal(
+        'The marketplace was removed, but some saved chats may still use its plugins. Try again to finish.',
+        error,
+      );
+    }
+  };
   return async (params, context) => {
     const client = await routable(op, params, context, steps);
-    // A source Codex pins is refused by main's own removal.
-    const answer =
-      client &&
-      (await steps.pinned(params.sourceId, [...params.providers])) ===
-        undefined &&
-      (await sent(client, steps, () =>
-        client.instruction('core.catalog.source.delete', params),
-      ));
-    if (!answer || answer.declined) return inProcess(params, context);
+    if (
+      !client ||
+      (await steps.pinned(params.sourceId, [...params.providers])) !== undefined
+    )
+      return inProcess(params, context);
+    try {
+      await steps.check();
+    } catch (error) {
+      throw savedChatsRefusal(
+        "Couldn't reach the saved chats, so nothing was removed. Try again.",
+        error,
+      );
+    }
+    const answer = await sent(client, steps, () =>
+      client.instruction('core.catalog.source.delete', params),
+    ).catch(async (error: unknown): Promise<never> => {
+      if (
+        error instanceof CanopyOperationError &&
+        error.payload.code === 'core.catalog.sourceNotFound'
+      )
+        await finishSavedChats(params.sourceId);
+      throw error;
+    });
+    if (answer.declined) return inProcess(params, context);
     steps.refreshInventory(op);
-    if (!(await steps.listed(params.sourceId).catch(() => true)))
-      steps.prune(params.sourceId);
+    await finishSavedChats(params.sourceId);
     return answer.result;
   };
 }
 
-/**
- * CAN-9911 L5: `core.catalog.source.refresh` is served only by core-daemon for
- * every admitted caller, with zero main fallback. Keys are scoped per caller
- * principal, and main learns the catalog token and refreshes its invocable
- * inventory once the daemon operation reaches a terminal state.
- */
 function readStringArray(value: unknown): string[] | undefined {
   return Array.isArray(value) &&
     value.every((entry): entry is string => typeof entry === 'string')

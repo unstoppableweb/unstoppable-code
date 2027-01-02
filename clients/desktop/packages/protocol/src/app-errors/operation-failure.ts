@@ -19,7 +19,6 @@ export type AppErrorOperationFailure = z.infer<
   typeof AppErrorOperationFailureSchema
 >;
 
-/** Project only telemetry fields from a larger operation failure. */
 export function normalizeAppErrorOperationFailure(
   value: unknown,
 ): AppErrorOperationFailure | undefined {
@@ -35,9 +34,7 @@ export function normalizeAppErrorOperationFailure(
       );
       if (code.success && code.data !== undefined)
         return { status: status.data, code: code.data };
-    } catch {
-      // An unreadable code must not discard a valid status.
-    }
+    } catch {}
     return { status: status.data };
   } catch {
     return undefined;

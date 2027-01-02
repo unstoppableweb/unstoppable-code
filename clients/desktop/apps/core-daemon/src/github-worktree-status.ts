@@ -1,3 +1,4 @@
+import { stat } from 'node:fs/promises';
 import { basename, join } from 'node:path';
 import type { RuntimeModule } from '@canopy/core-runtime';
 import type { GitRepositoryRead } from '@canopy/core-runtime/node/git/repository-reads';
@@ -20,7 +21,6 @@ import type { WorktreeRepoEntriesLister } from '@canopy/core-runtime/node/worktr
 import { CORE_PULL_REQUEST_WORKTREE_STATUS_GRANTS } from '@canopy/protocol/canopy-core';
 import { isBotProjectId } from '@canopy/protocol/chat-targets';
 
-/** Only the launching desktop's proven peer gets it (`connectionCaller`). */
 export const CORE_PULL_REQUEST_WORKTREE_STATUS_CALLER_GRANTS = [
   CORE_PULL_REQUEST_WORKTREE_STATUS_GRANTS.read,
 ] as const;
@@ -59,6 +59,19 @@ function isDetachedHeadExit(error: unknown): boolean {
   return (code === 'exit_status' && exitCode === 1) || code === 1;
 }
 
+export async function isDirectory(path: string): Promise<boolean> {
+  try {
+    return (await stat(path)).isDirectory();
+  } catch (error) {
+    const code =
+      typeof error === 'object' && error !== null && 'code' in error
+        ? error.code
+        : undefined;
+    if (code === 'ENOENT' || code === 'ENOTDIR') return false;
+    throw error;
+  }
+}
+
 async function resolveCheckoutName(
   workspacesRoot: string,
   projectId: string,
@@ -75,9 +88,7 @@ async function resolveCheckoutName(
       );
       if (row) return worktreeCheckoutNameOfRow(row);
     }
-  } catch {
-    // Fall through to the captured/default checkout name lookup.
-  }
+  } catch {}
   return worktreeCheckoutName(projectId, worktreeId);
 }
 
@@ -89,6 +100,18 @@ export function createDaemonGitHubWorktreeStatusHost(
     root: () => workspacesRoot,
     store: { read: readNodeW5File },
   }).manifest();
+
+  async function hasOrigin(
+    repoPath: string,
+    signal: AbortSignal,
+  ): Promise<boolean> {
+    const names = await options.readGit(
+      { kind: 'remote-names' },
+      repoPath,
+      signal,
+    );
+    return names.split('\n').some((name) => name.trim() === 'origin');
+  }
 
   return {
     async resolveTarget(
@@ -160,7 +183,8 @@ export function createDaemonGitHubWorktreeStatusHost(
       } catch (error) {
         if (signal.aborted) throw error;
         if (isDetachedHeadExit(error)) return 'HEAD';
-        return '';
+        if (!(await isDirectory(repoPath))) return '';
+        throw error;
       }
     },
     async readOriginUrl(repoPath, signal) {
@@ -170,7 +194,7 @@ export function createDaemonGitHubWorktreeStatusHost(
         ).trim();
         return url.length > 0 ? url : null;
       } catch (error) {
-        if (signal.aborted) throw error;
+        if (signal.aborted || (await hasOrigin(repoPath, signal))) throw error;
         return null;
       }
     },
@@ -179,12 +203,6 @@ export function createDaemonGitHubWorktreeStatusHost(
   };
 }
 
-/**
- * Live read-only pull request status for a worktree (CAN-9912 L6 row 16,
- * `github:get-pr-state`): core-daemon resolves the worktree's checkout(s),
- * reads branch and origin remote through the daemon's read-only Git host, and
- * queries GitHub through the PR tracking reader.
- */
 export function createDaemonGitHubWorktreeStatusModule(
   options: DaemonGitHubWorktreeStatusOptions,
 ): RuntimeModule {

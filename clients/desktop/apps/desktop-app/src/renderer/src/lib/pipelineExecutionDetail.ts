@@ -60,12 +60,6 @@ export function hasRenderableRichTranscript(
   return messages.length > 0;
 }
 
-export function getDefaultPipelineLogViewMode(
-  messages: DisplayMessage[],
-): PipelineLogViewMode {
-  return hasRenderableRichTranscript(messages) ? 'rich' : 'plain';
-}
-
 export function getDisplayablePipelineStepInputs(
   values: Record<string, unknown> | undefined,
   stepResult: StepResult | undefined,
@@ -81,8 +75,6 @@ export function getDisplayablePipelineStepOutputs(
   values: Record<string, unknown> | undefined,
   stepResult: StepResult | undefined,
 ): Record<string, unknown> | undefined {
-  // The route keys show as the billing line instead (CAN-7256), for every
-  // step: model actions that are not agent-formatted set them too.
   const visible = omitKeys(values, STEP_BILLING_ROUTE_OUTPUT_KEYS);
   if (stepResult?.log_format_hint !== 'agent') {
     return visible;

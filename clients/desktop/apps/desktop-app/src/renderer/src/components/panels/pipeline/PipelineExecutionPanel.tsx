@@ -1,35 +1,3 @@
-/**
- * PipelineExecutionPanel — the `pipeline-execution` panel kind's host: one
- * pipeline run's full detail inside a workspace panel tab.
- *
- * - **Owner and binding.** The owner is the panel's layout owner (Code
- *   worktree, or Cowork Work Entry in the worktree slot); the run is the
- *   descriptor's `instance.executionId`. Drilling into child runs changes the
- *   view, never the binding.
- * - **No modal chrome.** The tab owns the title (the run's name once known)
- *   and the close control. There is no fullscreen wrapper, drag bar,
- *   document-wide Escape, or focus trap; opening another surface never closes
- *   the tab.
- * - **Visibility gate.** `visible` is the tab's own visibility (selected,
- *   group expanded, not covered by a maximized sibling) AND the host page's
- *   (main page for main-layout panels, the window itself for popped-out ones)
- *   AND the owning window's document. While it is false the detail is
- *   suspended inside `<Activity mode="hidden">`: its lease, step-log
- *   interests, store subscriptions, report reads, and timers are all released,
- *   and nothing updates until it is shown again. Its React state is kept, and
- *   the small view state that must also survive unmounting (worktree switch)
- *   lives in the per-panel session store.
- * - **Report in place.** View Report selects the shown run's Summary and
- *   brings its report into view, rather than opening the report dialog. The
- *   job list keeps whatever presentation it had.
- * - **Recoverable errors.** A run that cannot be read shows a notice with
- *   Try again, never a crash or an empty tab.
- * - **Job list by width.** The list docks when the panel is wide enough and
- *   presents collapsed (toggle plus hover/focus preview) below
- *   `PIPELINE_PANEL_NAV_AUTO_COLLAPSE_WIDTH_PX`, without writing that to the
- *   session store; widening docks it again. The user's own toggle is stored
- *   as an explicit choice and wins at any width for this panel.
- */
 import {
   Activity,
   useCallback,
@@ -38,7 +6,6 @@ import {
   useMemo,
   useRef,
   useState,
-  useSyncExternalStore,
   type JSX,
 } from 'react';
 import { Notice, NoticeButton } from '@canopy/ui-shared/components';
@@ -72,28 +39,13 @@ import { PipelinePanelWidthTracker } from './pipelinePanelWidthTracker';
 
 export interface PipelineExecutionPanelProps {
   panelId: string;
-  /** The bound root run (`instance.executionId`). */
   executionId: string;
-  /** The panel's layout owner; a Cowork Work Entry fills `worktreeId`. */
   owner: { readonly projectId: string; readonly worktreeId: string };
-  /**
-   * Tab visible AND host page visible AND owning document visible. The
-   * detail holds data demand only while this is true.
-   */
   visible: boolean;
-  /**
-   * The tab is its layout's active tab (the focused one). Reported to App
-   * Advisor's current-UI state; it gates nothing.
-   */
   active?: boolean;
-  /** The document of the window currently showing the panel. */
   ownerDocument?: Document;
 }
 
-/**
- * Keeps the run's name in the panel's session state, so the tab title shows
- * it even after the snapshot is released while the panel is hidden.
- */
 function PipelineRunTitleSync({
   uiKey,
   executionId,
@@ -158,8 +110,6 @@ export function PipelineExecutionPanel({
 }: PipelineExecutionPanelProps): JSX.Element {
   const ownerKey = `${owner.projectId}/${owner.worktreeId}`;
   const uiKey = pipelinePanelUiKey(ownerKey, panelId);
-  // Each shown panel reports under its own key (hidden panels report
-  // nothing: the suspended detail releases its slice).
   const auxiliaryWindow =
     ownerDocument !== undefined && ownerDocument !== document;
   const uiStateMetadata = useMemo(
@@ -216,27 +166,25 @@ export function PipelineExecutionPanel({
     [patch],
   );
 
-  // The panel's width class decides the job list's default presentation.
-  // Observed on the panel root, in whichever window document shows it.
   const rootRef = useRef<HTMLDivElement | null>(null);
   const [widthTracker] = useState(() => new PipelinePanelWidthTracker());
-  const widthClass = useSyncExternalStore(
-    widthTracker.subscribe,
-    widthTracker.getSnapshot,
-    widthTracker.getSnapshot,
-  );
+  const [widthClass, setWidthClass] = useState(widthTracker.getSnapshot);
   useLayoutEffect(() => {
+    const syncWidthClass = (): void =>
+      setWidthClass(widthTracker.getSnapshot());
+    const unsubscribe = widthTracker.subscribe(syncWidthClass);
     widthTracker.observe(rootRef.current);
-    return (): void => widthTracker.disconnect();
-  }, [ownerDocument, widthTracker]);
+    syncWidthClass();
+    return (): void => {
+      unsubscribe();
+      widthTracker.disconnect();
+    };
+  }, [ownerDocument, visible, widthTracker]);
   const navExpanded = resolvePipelinePanelNavExpanded(
     entry.navExpandedOverride,
     widthClass,
   );
 
-  // One job-list preview controller per panel (never the app sidebar's).
-  // It reads the presented state and records a toggle as the user's
-  // explicit choice.
   const [navController] = useState(
     () =>
       new PipelineNavPreviewController({
@@ -259,8 +207,6 @@ export function PipelineExecutionPanel({
   useEffect(() => {
     navController.setEnabled(visible);
   }, [navController, visible]);
-  // Adopted into another window: the preview and its listeners belonged to
-  // the old document.
   const previousDocumentRef = useRef(ownerDocument);
   useEffect(() => {
     if (previousDocumentRef.current === ownerDocument) return;
@@ -268,8 +214,6 @@ export function PipelineExecutionPanel({
     navController.dismiss();
   }, [navController, ownerDocument]);
   useEffect(() => (): void => navController.dispose(), [navController]);
-  // The presentation followed the width: a preview left open from the
-  // collapsed presentation must not reappear later.
   const previousWidthClassRef = useRef(widthClass);
   useEffect(() => {
     if (previousWidthClassRef.current === widthClass) return;
@@ -288,8 +232,6 @@ export function PipelineExecutionPanel({
 
   const session = useMemo(() => getPipelinePanelSession(uiKey), [uiKey]);
 
-  // An explicit target (opener reveal) reaches the mounted detail through
-  // the entry's nonce; its view values are already applied to the entry.
   const revealNonce = entry.revealNonce;
   const revealSource = useRef(entry);
   revealSource.current = entry;
@@ -317,8 +259,6 @@ export function PipelineExecutionPanel({
     };
   }, [revealNonce]);
 
-  // Never-shown panels (a restored layout's background tab) mount nothing:
-  // no run reads and no detail bundle work until first shown.
   const [everShown, setEverShown] = useState(visible);
   if (visible && !everShown) setEverShown(true);
 

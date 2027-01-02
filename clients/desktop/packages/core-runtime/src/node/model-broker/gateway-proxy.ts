@@ -12,9 +12,14 @@ import {
 import { LOOPBACK_BROKER_SECRET_HEADER } from './broker-routes';
 import { flattenOpenCodeInferenceTools } from './inference-tool-schemas';
 import {
+  presentedKeysScrubber,
+  type PresentedKeyScrubber,
+} from './presented-key-scrub';
+import {
   adaptBobResponse,
   bobClientRequestForPath,
   bobUpstreamPathForClientPath,
+  classifyBobFailure,
   moveBearerToApiKeyHeader,
   prepareBobRequest,
   type BobPreparedRequest,
@@ -29,6 +34,7 @@ import {
   type Server,
   type ServerResponse,
 } from 'node:http';
+import { setImmediate as nextTurn } from 'node:timers/promises';
 import {
   AI_CREDITS_CONCURRENCY_GUARD,
   AI_CREDITS_CORRELATION_HEADER,
@@ -59,92 +65,22 @@ export const CODEX_PROXY_ROUTE_UNAVAILABLE_MESSAGE =
   'AI Credits proxy route is no longer available.';
 
 const MAX_REQUEST_BYTES = 8 * 1024 * 1024;
-/**
- * The status of the size refusal (CAN-10317). Not 413: the bundled Codex
- * (0.177.1) retries a 413 or 422 five times, resending the same oversized
- * history each time, and renders only the body's `message`, which drops the
- * marker the notice needs. It sends a 400 once and keeps the whole marked
- * body. Claude and OpenCode retry neither status.
- */
 const REQUEST_TOO_LARGE_STATUS = 400;
-/**
- * Status the hosted proxy returns when no spendable ledger backs the request
- * (`noBillingSourceResponse`).
- */
 const NO_BILLING_SOURCE_STATUS = 402;
-/**
- * Statuses whose marked hosted body is buffered and recorded for the session:
- * the no-billing-source 402 and the marked 403 refusals (a refused work owner,
- * CAN-3462; a guest model outside the allowlist). These bodies are small and
- * non-streaming, so they are safe to buffer whole before relaying; no other
- * status on this path is.
- */
 const BUFFERED_REFUSAL_STATUSES: ReadonlySet<number> = new Set([
   401,
   NO_BILLING_SOURCE_STATUS,
   403,
   503,
 ]);
-/**
- * Ceiling on a buffered {@link BUFFERED_REFUSAL_STATUSES} body. The real body
- * is a couple hundred bytes; the cap only stops a misbehaving or spoofed
- * upstream from making the proxy hold an unbounded response in memory. A body
- * that exceeds it is relayed unread rather than classified.
- */
 const MAX_BUFFERED_ERROR_BYTES = 64 * 1024;
 const EPHEMERAL_ROUTE_TTL_MS = 30 * 60_000;
 const CODEX_RESPONSES_LITE_HEADER = 'x-openai-internal-codex-responses-lite';
 const CANOPY_PROXY_MARKER = AI_CREDITS_PROXY_ERROR_MARKER;
 const RETRYABLE_HTTP_STATUSES = new Set([500, 502, 503, 504, 529]);
-/**
- * Cap on pre-route diagnostic records per process. Those paths run before any
- * credential or route-id check, so they are reachable by any local caller that
- * finds the loopback port; the triage signal only needs the first few.
- */
 const MAX_PRE_ROUTE_DIAGNOSTICS = 50;
-/**
- * Sliding window for {@link MAX_PRE_ROUTE_DIAGNOSTICS}. Long enough that a
- * burst still gets bounded, short enough that a genuine expired-route failure
- * hours into a session still reaches support.
- */
 const PRE_ROUTE_DIAGNOSTIC_WINDOW_MS = 60 * 60_000;
-/**
- * Connection errors that prove the request never reached the gateway.
- *
- * This POST is not idempotent and it is billed: once the gateway accepts a
- * request it starts a turn, and `debitCapturedCost` on the hosted side runs on
- * the background cost-capture pipeline whether or not this proxy is still
- * reading. Retrying an error that could have fired *after* the request was
- * transmitted (`ECONNRESET`, `EPIPE`, `ETIMEDOUT`, `UND_ERR_HEADERS_TIMEOUT`,
- * `UND_ERR_SOCKET`, `ECONNABORTED`) can therefore start a second turn and debit
- * the user twice. The per-user in-flight guard catches some of that, but it is
- * per-instance in memory and does not hold across `apps/web` replicas.
- *
- * So retry only pre-connect failures: DNS, refused, unroutable, and connect
- * timeout. A dropped connection mid-flight surfaces as a structured 502 and is
- * not replayed HERE.
- *
- * Note the scope precisely: this allowlist governs THIS proxy's own socket to
- * `apps/web`. A drop on the `apps/web` -> gateway hop is not a connection error
- * here at all — it arrives as a well-formed 502 that `RETRYABLE_HTTP_STATUSES`
- * would replay on status alone, bypassing this rule entirely. That hop carries
- * its own provenance via `AI_CREDITS_GATEWAY_DELIVERY`; see
- * `hasAmbiguousDelivery`.
- *
- * Note what that does and does not buy: it keeps this proxy from silently
- * double-charging inside a single request. It does not make the turn-level
- * replay impossible, because that 502 carries `upstream_unavailable`, which the
- * classifier maps to `provider_temporarily_unavailable`, and
- * `agent-failures/transient-retry.ts` auto-retries exactly that kind. That
- * higher-level replay is pre-existing behavior and out of scope for this
- * allowlist — do not read this comment as a guarantee that a mid-flight drop is
- * only ever retried by an explicit user action.
- */
 const RETRYABLE_CONNECTION_CODES = new Set([
-  // DNS: `ENOTFOUND` is what Node actually reports for a failed name
-  // resolution (a resolver blip after wake-from-sleep, a network change, a VPN
-  // flap); `EAI_AGAIN` is the rarer temporary-failure variant. Both are
-  // pre-connect, so neither can have produced a billed turn.
   'EAI_AGAIN',
   'ENOTFOUND',
   'ECONNREFUSED',
@@ -214,26 +150,7 @@ export interface CodexGatewayProxyDiagnosticRecord {
   codexGatewayErrorCode?: string;
   codexGatewayRouteRef?: string;
   codexGatewayCorrelationId?: string;
-  /**
-   * Whether a relayed 402 body actually parsed as the marked hosted
-   * `no_billing_source` failure.
-   *
-   * Recorded on EVERY relayed 402, including the ones that do not classify,
-   * because the two outcomes fail identically from the outside: the user sees a
-   * raw error either way, and nothing else on the path distinguishes "the proxy
-   * never saw the response" from "it saw it and the body was unmarked" from "it
-   * classified it and the verdict was keyed to a session that never read it".
-   * The record's `sessionKey` is the route's own session id, so a mismatch
-   * against the chat that emitted the failure is visible directly.
-   */
   codexGatewayNoBillingSourceClassified?: boolean;
-  /**
-   * `codex_gateway_client_disconnected` only (CAN-9084): the harness side of
-   * the loopback closed before the relay finished. `streaming` means after
-   * headers; the stream and idle times show whether the upstream was still
-   * sending, and `downstreamProxied` whether the request reached this proxy
-   * through another HTTP proxy.
-   */
   codexGatewayDisconnectPhase?: CodexGatewayStreamPhase;
   codexGatewayStreamMs?: number;
   codexGatewayIdleMs?: number;
@@ -243,11 +160,6 @@ export interface CodexGatewayProxyDiagnosticRecord {
 
 export type CodexGatewayStreamPhase = 'before_headers' | 'streaming';
 
-/**
- * How one relayed request ended, recorded per session after every request so
- * the newest always replaces the last. `idleMs` is the time since the
- * upstream last sent bytes (or since the request started, before any).
- */
 export type CodexGatewayStreamOutcome =
   | {
       kind: 'completed';
@@ -265,12 +177,6 @@ export type CodexGatewayStreamOutcome =
       correlationId?: string;
     };
 
-/**
- * Whether a request reached the loopback proxy through another HTTP proxy.
- * Nothing should sit between a harness and this listener; a forward proxy
- * usually leaves one of these marks. A heuristic for the diagnostic only:
- * proxies can omit them, so it must never gate behavior.
- */
 function isForwardProxiedRequest(request: IncomingMessage): boolean {
   const { headers } = request;
   return (
@@ -334,7 +240,6 @@ export function deriveProxyDiagnosticIdentity(
   };
 }
 
-/** Trusted host policy for an explicit managed OpenCode turn. */
 interface OpenCodeGatewayInferencePolicy {
   providerType: 'opencode';
   modelId: string;
@@ -384,20 +289,19 @@ interface CodexGatewayRouteFields {
   allowedQueries: readonly string[];
   forwardHeaders: readonly string[];
   stripCacheControl: boolean;
-  /** Whether `x-canopy-*` request headers reach the upstream. */
+  apiKeyHeader?: boolean;
+  refuseRedirects?: boolean;
   forwardCanopyHeaders: boolean;
   extraHeaders: Readonly<Record<string, string>>;
   inferencePolicy?: OpenCodeGatewayInferencePolicy;
   inferenceAdapter?: GatewayInferenceAdapter;
+  scrubPresentedKey?: boolean;
+  hiddenInErrors?: readonly string[];
   submittedBodies?: Set<string>;
   inferenceFailure?: OpenCodeGatewayInferenceFailure;
   prepareRequest?: GatewayRequestPreparer;
-  /**
-   * Synchronous gate checked in the same tick right before `fetch` dispatches
-   * upstream. Receives the `dispatchTag` of the credential this request holds.
-   * Return a `{ kind: 'respond' }` refusal to abort dispatch without sending
-   * upstream, or `null` to allow dispatch.
-   */
+  allowsPath?: (path: string) => boolean;
+  signRequest?: GatewayRequestSigner;
   beforeDispatch?: (
     dispatchTag: unknown,
   ) => Extract<GatewayPreparedRequest, { kind: 'respond' }> | null;
@@ -408,7 +312,6 @@ interface CodexGatewayRouteFields {
   ) => Promise<void> | void;
   onUpstreamResponse?: (response: {
     readonly status: number;
-    /** The allowed API path the request went to, such as `/v1/messages`. */
     readonly path: string;
     readonly headers: Headers;
   }) => void;
@@ -426,44 +329,24 @@ type CodexGatewayRoute = CodexGatewayRouteFields &
 interface CodexGatewayResolvedToken {
   token: string;
   credentialVersion?: string;
-  /** Handed back to the route's `beforeDispatch` for this request. */
   dispatchTag?: unknown;
 }
 
-/**
- * Hosted 403 refusals that block only the route's policy, never the account
- * credential: an organization model-policy block (top-level `code`) and a
- * refused work owner (CAN-3462), which arrives in the marked `error` envelope.
- */
 export type HostedPolicyRefusalCode =
   | 'model_policy_blocked'
   | 'work_owner_not_member';
 
-/**
- * Daemon-owned route policy (the daemon broker). Every daemon behaviour in
- * the proxy is keyed on this object; routes without it keep the base relay.
- */
 export interface GatewayDaemonRoutePolicy {
-  /** Route capability, delivered to children only through their environment. */
   readonly clientSecret: string;
-  /** Before the body is read; `false` answers 401 `credentials_unavailable`. */
   preflight(): Promise<boolean>;
-  /** The body's `model`; `false` answers the local `model_policy_blocked` 403. */
   admitModel(model: string): Promise<boolean>;
-  /**
-   * Before each attempt: an unapplied lease, `'model-refused'` for a local
-   * refusal of this model, or `null` once the route is revoked (after its
-   * checkpoint). The proxy applies the lease only in the tick it sends.
-   */
   prepare(
     model: string,
   ): Promise<CloudAccountHeaderAuthorization | 'model-refused' | null>;
-  /** Synchronous fence, checked in the same tick as the send. */
   current(): boolean;
-  /** Revokes a fenced route and resolves once its checkpoint is recorded. */
   settled(): Promise<void>;
-  /** A marked hosted policy 403, before its body is relayed. */
   onPolicyRefusal(code: HostedPolicyRefusalCode): Promise<void>;
+  readonly withdrawalCutsRefusals?: true;
   onCredentialRejected(status: 401, credentialVersion?: string): Promise<void>;
 }
 
@@ -471,40 +354,14 @@ interface CodexGatewayRouteOptionsBase {
   sessionId: string;
   upstreamUrl: string;
   trackGatewayTurn?: boolean;
-  /**
-   * The current signal for whether the upstream may still be sent to. Read
-   * before the token; once it aborts, nothing more is sent: the request in
-   * flight is cancelled and no retry starts. For an upstream that can go
-   * away, such as a proxy whose port is released when it stops.
-   */
   upstreamSignal?: () => AbortSignal;
-  /** Exact child-request paths this bearer-bearing route may forward. */
   allowedPaths?: readonly string[];
-  /** Exact query strings, without `?`, that are valid on approved paths. */
   allowedQueries?: readonly string[];
   forwardHeaders?: readonly string[];
   stripCacheControl?: boolean;
-  /**
-   * Whether `x-canopy-*` request headers (workspace and worktree names,
-   * work owner) reach the upstream. They exist for this app's own cloud;
-   * a third-party upstream such as an account proxy must not get them.
-   * Defaults to true.
-   */
   forwardCanopyHeaders?: boolean;
-  /** Headers this route adds to every upstream request. */
   extraHeaders?: Readonly<Record<string, string>>;
-  /**
-   * Relay request bodies of any size instead of refusing those over
-   * {@link MAX_REQUEST_BYTES}. For an upstream the user runs, such as an
-   * account proxy: the body is the chat's whole context, which can pass
-   * 8 MiB on a large context window, and that upstream sets its own limit.
-   * Defaults to false.
-   */
   unlimitedRequestBody?: boolean;
-  /**
-   * Called with each upstream response's status and headers before its
-   * body is relayed. Best effort: a throw is swallowed.
-   */
   onUpstreamResponse?: (response: {
     readonly status: number;
     readonly path: string;
@@ -512,58 +369,46 @@ interface CodexGatewayRouteOptionsBase {
   }) => void;
 }
 
-/** What {@link CodexGatewayBaseRouteOptions.prepareRequest} decides for one request. */
 export type GatewayPreparedRequest =
   | {
       readonly kind: 'forward';
       readonly body: Buffer;
-      /**
-       * This request's wait after an upstream 429, in place of the route's
-       * own; the request is prepared again once it ends.
-       */
       readonly waitForQuotaRecovery?: (signal: AbortSignal) => Promise<void>;
     }
   | {
-      /** Answered here with this status and JSON body; nothing is sent. */
       readonly kind: 'respond';
       readonly status: number;
       readonly body: string;
     };
 
 export type GatewayRequestPreparer = (request: {
-  /** The allowed API path, such as `/v1/messages`. */
   readonly path: string;
   readonly body: Buffer;
 }) => Promise<GatewayPreparedRequest>;
 
-/**
- * A gateway that answers neither client protocol: each request is translated
- * to its API and its answer back, and the key goes in its own header.
- */
+export type GatewayRequestSigner = (request: {
+  readonly url: URL;
+  readonly headers: Headers;
+  readonly body: Buffer;
+}) => Promise<Headers>;
+
 export interface GatewayInferenceAdapter {
   readonly kind: 'ibm-bob';
-  /** The client identity sent upstream in place of the harness's own. */
   readonly userAgent: string;
 }
 
 interface CodexGatewayBaseRouteOptions extends CodexGatewayRouteOptionsBase {
   daemon?: undefined;
   resolveToken: () => Promise<CodexGatewayResolvedToken | string | null>;
-  /** Organization and Personal gateways only; never a daemon route. */
   inferenceAdapter?: GatewayInferenceAdapter;
+  apiKeyHeader?: boolean;
+  refuseRedirects?: boolean;
+  scrubPresentedKey?: never;
+  hiddenInErrors?: readonly string[];
   waitForQuotaRecovery?: (signal: AbortSignal) => Promise<void>;
-  /**
-   * Called with each request's body once it is read, and again after a
-   * quota wait: rewrites the body or answers the request here instead of
-   * sending it upstream. A user-run upstream only, such as an account proxy.
-   */
   prepareRequest?: GatewayRequestPreparer;
-  /**
-   * Synchronous gate checked in the same tick right before `fetch` dispatches
-   * upstream. Receives the `dispatchTag` of the credential this request holds.
-   * Return a `{ kind: 'respond' }` refusal to abort dispatch without sending
-   * upstream, or `null` to allow dispatch.
-   */
+  allowsPath?: (path: string) => boolean;
+  signRequest?: GatewayRequestSigner;
   beforeDispatch?: (
     dispatchTag: unknown,
   ) => Extract<GatewayPreparedRequest, { kind: 'respond' }> | null;
@@ -574,27 +419,30 @@ interface CodexGatewayBaseRouteOptions extends CodexGatewayRouteOptionsBase {
   ) => Promise<void> | void;
 }
 
-/**
- * A daemon route: a custody lease per attempt, route-secret authentication,
- * refused redirects, and a withdrawal answered while the body uploads.
- */
 interface CodexGatewayDaemonRouteOptions extends CodexGatewayRouteOptionsBase {
   daemon: GatewayDaemonRoutePolicy;
   resolveToken?: never;
   waitForQuotaRecovery?: never;
   inferencePolicy?: never;
-  inferenceAdapter?: never;
+  inferenceAdapter?: GatewayInferenceAdapter;
+  scrubPresentedKey?: boolean;
+  hiddenInErrors?: never;
   onCredentialRejected?: never;
   prepareRequest?: never;
+  allowsPath?: never;
+  signRequest?: never;
   beforeDispatch?: never;
 }
 
-/** One daemon attempt's last check; `ready` means its lease is applied. */
+type RelayChunk =
+  | { readonly kind: 'bytes'; readonly bytes: Buffer }
+  | { readonly kind: 'done' }
+  | { readonly kind: 'withheld' };
+
 type DaemonCommit = 'ready' | 'gone' | 'revoked' | 'stale';
 
 interface DaemonAttemptHook {
   prepare(): Promise<CloudAccountHeaderAuthorization | 'model-refused' | null>;
-  /** Synchronous: the caller sends a `ready` attempt in the same tick. */
   commit(lease: CloudAccountHeaderAuthorization): DaemonCommit;
   settled(): Promise<void>;
 }
@@ -604,19 +452,12 @@ export interface CodexGatewayProxyServiceOptions {
     sessionId: string,
     failure: CanopyProxyError,
   ) => void;
-  /** Called once per relayed request with how it ended (CAN-9084). */
   recordSessionStreamOutcome?: (
     sessionId: string,
     outcome: CodexGatewayStreamOutcome,
   ) => void;
   retryDelaysMs?: readonly number[];
   retryBudgetMs?: number;
-  /**
-   * Clock seam. Exists so the pre-attempt deadline guard is testable: the guard
-   * only fires when a backoff sleep OVERSHOOTS the deadline (event-loop stall,
-   * machine sleep, long GC), which real timers cannot reproduce deterministically.
-   * Production always uses `Date.now`.
-   */
   now?: () => number;
 }
 
@@ -647,7 +488,6 @@ function writeModelNotAdmitted(
   response: ServerResponse,
   correlationId: string,
 ): void {
-  // The hosted model_policy_blocked shape, so children render it alike.
   response.writeHead(403, {
     'content-type': 'application/json',
     [AI_CREDITS_CORRELATION_HEADER]: correlationId,
@@ -671,29 +511,51 @@ function readRequestModel(body: Buffer): string | undefined {
   }
 }
 
-/**
- * Bounded walk for a connection error's code.
- *
- * Kept deliberately identical to the hosted hop's `readGatewayErrorCode`
- * (`apps/web/src/lib/llm-proxy/gateway-forward.ts`): the two ends decide the
- * same thing — whether a failure provably never left — from the same error
- * shapes, so a divergence here silently means one hop retries a pre-connect
- * refusal and the other does not.
- *
- * Two details are load-bearing:
- *  - the `errors[0]` hop, because undici reports a connect failure against a
- *    multi-A-record host as an `AggregateError` whose per-address errors carry
- *    the code, which is the common real `ECONNREFUSED` shape;
- *  - `Reflect.get` rather than a spread or a cast, because `cause` from
- *    `new Error(msg, { cause })` is non-enumerable and spreading would end the
- *    walk at depth 1.
- */
+function presentAsApiKey(
+  lease: CloudAccountHeaderAuthorization,
+): CloudAccountHeaderAuthorization {
+  let presented: Headers | undefined;
+  return {
+    ...(lease.credentialVersion === undefined
+      ? {}
+      : { credentialVersion: lease.credentialVersion }),
+    apply: (headers: Headers): void => {
+      headers.delete('x-api-key');
+      lease.apply(headers);
+      presented = headers;
+      moveBearerToApiKeyHeader(headers);
+    },
+    release: (): void => {
+      lease.release();
+      presented?.delete('x-api-key');
+      presented = undefined;
+    },
+  };
+}
+
+function writeWithheldGatewayError(
+  response: ServerResponse,
+  status: number,
+  headers: Readonly<Record<string, string>>,
+): void {
+  response.writeHead(status, {
+    ...headers,
+    'content-type': 'application/json',
+  });
+  response.end(
+    JSON.stringify({
+      type: 'error',
+      error: {
+        type: 'api_error',
+        message:
+          "Couldn't show the AI gateway's response. It may contain the gateway key.",
+      },
+    }),
+  );
+}
+
 function readErrorCode(
   error: unknown,
-  // Shared across both hop kinds, so an `errors[0]` hop consumes the same
-  // budget as a `cause` hop — recursing with a fresh budget would make the
-  // bound meaningless. `seen` additionally stops a self-referential chain from
-  // recursing until the stack overflows.
   budget = 4,
   seen = new WeakSet<object>(),
 ): string | undefined {
@@ -730,10 +592,6 @@ function retryAfterMs(response: Response): number {
   const milliseconds = Number.isFinite(seconds)
     ? seconds * 1000
     : Date.parse(value) - Date.now();
-  // A malformed Retry-After (neither a number nor a parseable date) yields NaN.
-  // NaN survives Math.min/Math.max, and Node coerces a NaN setTimeout delay to
-  // 1ms — which would silently bypass the configured backoff and hot-loop the
-  // retries. Treat an unusable header as "no server-supplied delay" instead.
   if (!Number.isFinite(milliseconds)) return 0;
   return Math.max(0, Math.min(CODEX_GATEWAY_MAX_RETRY_AFTER_MS, milliseconds));
 }
@@ -745,21 +603,6 @@ function isConcurrencyGuard(response: Response): boolean {
   );
 }
 
-/**
- * True when the hosted proxy synthesized this failure and could NOT prove the
- * request never reached the gateway.
- *
- * `RETRYABLE_CONNECTION_CODES` keeps this proxy from replaying a mid-flight drop
- * on its own socket, but that only covers the desktop -> `apps/web` hop. A drop
- * on the `apps/web` -> gateway hop comes back as a well-formed 502, which
- * `RETRYABLE_HTTP_STATUSES` would replay on status alone — starting a second
- * billed turn against a request the gateway may already be running. The header
- * carries that provenance across the hop so the same rule can be applied here.
- *
- * Deliberately narrow: only an explicit `ambiguous` suppresses the retry. The
- * header is absent on statuses the gateway itself produced, and those stay
- * retryable, so this cannot disable the recovery the whole change exists for.
- */
 function hasAmbiguousDelivery(response: Response): boolean {
   return (
     response.headers.get(AI_CREDITS_GATEWAY_DELIVERY.header) ===
@@ -807,14 +650,6 @@ function writeProxyError(
     [AI_CREDITS_CORRELATION_HEADER]: correlationId,
   });
   response.end(
-    // Field order is load-bearing. Codex embeds this body inside
-    // `unexpected status <code>: <body>` and truncates it, so the fields the UI
-    // cannot do without go first: the marker, `code` and any `reason` select
-    // the notice, and `correlation_id` is the only actionable detail the user is asked to
-    // report — for `invalid_request` and `proxy_internal_error` it is the sole
-    // action, and the notice hides both the id and the Copy button when it is
-    // absent. `message`/`attempts`/`elapsed_ms` are diagnostic padding and are
-    // safe to lose to truncation.
     JSON.stringify({
       error: {
         canopy_proxy: CANOPY_PROXY_MARKER,
@@ -831,6 +666,28 @@ function writeProxyError(
       },
     }),
   );
+}
+
+async function signedHeaders(
+  sign: GatewayRequestSigner,
+  { url, headers, body }: Parameters<GatewayRequestSigner>[0],
+): Promise<Headers | Extract<GatewayPreparedRequest, { kind: 'respond' }>> {
+  const unsigned = new Headers(headers);
+  unsigned.delete('authorization');
+  try {
+    return await sign({ url, headers: unsigned, body });
+  } catch (error) {
+    const message =
+      error instanceof Error ? error.message : 'The request was not signed.';
+    return {
+      kind: 'respond',
+      status: 401,
+      body: JSON.stringify({
+        type: 'error',
+        error: { type: 'authentication_error', message },
+      }),
+    };
+  }
 }
 
 function hasDotPathSegment(requestTarget: string): boolean {
@@ -854,7 +711,6 @@ interface OpenCodeGatewayInferenceFailure {
 export interface CodexGatewayRouteLease {
   routeId: string;
   baseUrl: string;
-  /** Host-only evidence retained after revocation; absent for native broker routes. */
   readInferenceFailure?: () => OpenCodeGatewayInferenceFailure | undefined;
 }
 
@@ -882,7 +738,6 @@ interface GatewayRequestTracking {
   outcome?: GatewayRequestFailure | 'success';
 }
 
-/** Body collection stopped because the route's upstream was withdrawn. */
 class RouteWithdrawnError extends Error {}
 
 function readBody(
@@ -894,7 +749,6 @@ function readBody(
     const chunks: Buffer[] = [];
     let size = 0;
     let exceeded = false;
-    // Attached before reading: a stalled upload must not outlive its route.
     const onWithdrawn = (): void => {
       exceeded = true;
       chunks.length = 0;
@@ -913,15 +767,7 @@ function readBody(
       size += chunk.length;
       if (size > maxBytes) {
         exceeded = true;
-        // Drop the buffered chunks immediately: the request is rejected, so
-        // holding up to MAX_REQUEST_BYTES reachable from the still-attached
-        // listener serves no purpose.
         chunks.length = 0;
-        // Deliberately keep draining rather than destroying the request. The
-        // 413 still has to reach the client, and tearing the socket down (or
-        // pausing it) mid-upload can leave the client blocked on its own write
-        // before it ever reads the response. The remaining bytes are bounded by
-        // what the client already intended to send, and they are discarded.
         reject(new RangeError('Gateway request exceeded the size limit'));
         return;
       }
@@ -935,7 +781,6 @@ function readBody(
   });
 }
 
-/** Relay a locally built web `Response` to the child. */
 async function writeWebResponse(
   response: ServerResponse,
   answer: Response,
@@ -973,7 +818,6 @@ export class CodexGatewayProxyService {
   private readonly activeGatewayRequests = new Map<string, number>();
   private readonly expiryTimers = new Map<string, NodeJS.Timeout>();
   private startPromise: Promise<void> | null = null;
-  /** Advances on shutdown, so a bind that settles later closes itself. */
   private lifecycle = 0;
   private readonly retryDelaysMs: readonly number[];
   private readonly retryBudgetMs: number;
@@ -1046,7 +890,6 @@ export class CodexGatewayProxyService {
     };
   }
 
-  /** Keep temporary routes alive while their owner waits and continues work. */
   retainRoutesForSession(sessionId: string): () => void {
     const releases = Array.from(this.routes.entries())
       .filter(([, route]) => route.sessionId === sessionId)
@@ -1092,7 +935,6 @@ export class CodexGatewayProxyService {
     }
   }
 
-  /** Release one host-owned turn without revoking another turn's lease. */
   unregisterRoute(routeId: string): void {
     this.removeRoute(routeId);
   }
@@ -1134,11 +976,6 @@ export class CodexGatewayProxyService {
     if (turn) turn.uncertain = true;
   }
 
-  /**
-   * `closeActiveConnections` also drops open requests and streams, so a
-   * stalled client cannot hold the close. For hosts that already withdrew
-   * every route; the desktop's quit keeps draining.
-   */
   async shutdown(
     options: { readonly closeActiveConnections?: boolean } = {},
   ): Promise<void> {
@@ -1156,7 +993,6 @@ export class CodexGatewayProxyService {
     this.server = null;
     this.port = null;
     this.startPromise = null;
-    // A pending bind closes its own listener before settling.
     await starting?.catch(() => undefined);
     if (!server) return;
     const closing = new Promise<void>((resolve) =>
@@ -1176,11 +1012,6 @@ export class CodexGatewayProxyService {
     this.expiryTimers.delete(routeId);
   }
 
-  /**
-   * Record how one relayed request ended, for the session's next failure to
-   * read, and log a harness-side disconnect: the loopback closing while the
-   * upstream was still healthy points at something on this computer.
-   */
   private recordStreamOutcome(
     routeId: string,
     route: CodexGatewayRoute,
@@ -1196,7 +1027,6 @@ export class CodexGatewayProxyService {
       relayCorrelationId: string | undefined;
     },
   ): void {
-    // Runs in the relay's `finally`: bookkeeping must never skip its cleanup.
     try {
       const at = this.now();
       const elapsedMs = at - relay.requestStartedAt;
@@ -1236,9 +1066,7 @@ export class CodexGatewayProxyService {
           ? { codexGatewayCorrelationId: relay.relayCorrelationId }
           : {}),
       });
-    } catch {
-      // A failed record only loses the diagnostic and the session outcome.
-    }
+    } catch {}
   }
 
   private emitDiagnostic(
@@ -1270,34 +1098,13 @@ export class CodexGatewayProxyService {
           .slice(0, 8),
         ...record,
       });
-    } catch {
-      // Diagnostics are best-effort and must never alter proxy behavior.
-    }
+    } catch {}
   }
 
-  /**
-   * Records a failure that happened before a route (and therefore a session)
-   * could be resolved. The notice copy for these codes tells the user to report
-   * the correlation id, so the id has to reach a diagnostic record or support
-   * receives an id that joins to nothing. Route/session attribution is
-   * deliberately omitted rather than faked: there is no route yet.
-   */
   private emitPreRouteDiagnostic(record: {
     codexGatewayFailureCode: ProxyFailureCode;
     codexGatewayCorrelationId: string;
   }): void {
-    // These paths fire before any credential or route-id check, so anything
-    // that can reach the loopback port can drive diagnostic writes. The triage
-    // signal they exist for (an expired route, a malformed caller) only needs
-    // the first few records, so cap them rather than letting a chatty local
-    // caller grow the session-events day file without bound.
-    //
-    // The cap is per WINDOW, not per process. An expired-route 404 is reachable
-    // in normal operation on the 30-minute route TTL, and its notice copy tells
-    // the user to report the error id — so a process-lifetime cap meant a long
-    // session eventually handed support ids that join to nothing, which is the
-    // exact gap this emit exists to close. The window keeps the abuse bound
-    // while guaranteeing the support contract recovers.
     const now = this.now();
     if (
       now - this.preRouteDiagnosticWindowStart >=
@@ -1317,9 +1124,7 @@ export class CodexGatewayProxyService {
         codexGatewayAttemptCount: 0,
         ...record,
       });
-    } catch {
-      // Diagnostics are best-effort and must never alter proxy behavior.
-    }
+    } catch {}
   }
 
   private async fetchUpstreamWithRetry(options: {
@@ -1329,22 +1134,16 @@ export class CodexGatewayProxyService {
     signal: AbortSignal;
     clientGone: () => boolean;
     budgetExpired: () => boolean;
-    /** Sees every upstream response, retried ones included. */
     onResponse?: (response: Response) => void;
     onDispatch?: () => void;
     inferenceRouteActive?: () => boolean;
-    /** Daemon routes: a custody lease per attempt, applied as it is sent. */
+    refuseRedirects?: boolean;
+    signRequest?: GatewayRequestSigner;
     daemon?: DaemonAttemptHook;
-    /** Synchronous gate checked in the same tick right before `fetch`. */
     beforeDispatch?: () => Extract<
       GatewayPreparedRequest,
       { kind: 'respond' }
     > | null;
-    /**
-     * Checked in the same tick right before `fetch`, ahead of
-     * `beforeDispatch`: false once the route was released, so no attempt
-     * sends its bearer for a session that let it go (CAN-9909).
-     */
     routeActive?: () => boolean;
   }): Promise<UpstreamAttemptOutcome> {
     const startedAt = this.now();
@@ -1356,13 +1155,6 @@ export class CodexGatewayProxyService {
     for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
       if (options.inferenceRouteActive && !options.inferenceRouteActive())
         return { kind: 'route-revoked' };
-      // Re-check the deadline immediately before every attempt after the first.
-      // The pre-sleep checks below are PREDICTIVE (`elapsedMs + delayMs`), and
-      // since the budget timer is deliberately passive nothing interrupts a
-      // backoff sleep any more — so an overshoot (event-loop stall, machine
-      // sleep, long GC) could otherwise start a post-deadline attempt. This
-      // POST is billed and non-idempotent, so that attempt is a real cost.
-      // Only new attempts are gated; an already-running one is never aborted.
       if (
         attempt > 1 &&
         (this.now() - startedAt >= this.retryBudgetMs ||
@@ -1385,16 +1177,18 @@ export class CodexGatewayProxyService {
           headers: options.headers,
           body: options.body,
           signal: options.signal,
-          // A followed redirect would carry the body past the route's checks.
           redirect:
-            options.inferenceRouteActive || options.daemon ? 'error' : 'follow',
+            options.inferenceRouteActive ||
+            options.daemon ||
+            options.refuseRedirects
+              ? 'error'
+              : 'follow',
         };
         if (options.daemon) {
           const lease = await options.daemon.prepare();
           if (lease === 'model-refused')
             return { kind: 'model-refused', attempts: attempt - 1 };
           if (lease === null) return { kind: 'route-revoked' };
-          // Custody revalidation may consume the remaining retry budget.
           if (
             attempt > 1 &&
             (this.now() - startedAt >= this.retryBudgetMs ||
@@ -1412,8 +1206,6 @@ export class CodexGatewayProxyService {
               elapsedMs: this.now() - startedAt,
             };
           }
-          // No await from here to the send: an account change retires a
-          // lease, and strips its header, only between ticks.
           const committed = options.daemon.commit(lease);
           if (committed === 'gone')
             return {
@@ -1422,12 +1214,10 @@ export class CodexGatewayProxyService {
               elapsedMs: this.now() - startedAt,
             };
           if (committed === 'revoked') {
-            // Fenced across the lease read: wait for the step's checkpoint.
             await options.daemon.settled();
             return { kind: 'route-revoked' };
           }
           if (committed === 'stale') {
-            // The account changed after the lease was read; nothing was sent.
             lastRetryReason = 'stale_lease';
             const elapsedMs = this.now() - startedAt;
             const delayMs = this.retryDelaysMs[attempt - 1] ?? 0;
@@ -1458,6 +1248,17 @@ export class CodexGatewayProxyService {
         }
         if (options.routeActive && !options.routeActive())
           return { kind: 'route-revoked' };
+        if (options.signRequest) {
+          const signed = await signedHeaders(options.signRequest, {
+            url: options.upstreamUrl,
+            headers: options.headers,
+            body: options.body,
+          });
+          if ('kind' in signed)
+            return { kind: 'dispatch-refused', response: signed };
+          init.headers = signed;
+          options.signal.throwIfAborted();
+        }
         const refusal = options.beforeDispatch?.();
         if (refusal) {
           return { kind: 'dispatch-refused', response: refusal };
@@ -1466,9 +1267,7 @@ export class CodexGatewayProxyService {
         const upstream = await fetch(options.upstreamUrl, init);
         try {
           options.onResponse?.(upstream);
-        } catch {
-          // Observers are best effort and must never alter the relay.
-        }
+        } catch {}
         const elapsedMs = this.now() - startedAt;
         const retryable =
           RETRYABLE_HTTP_STATUSES.has(upstream.status) &&
@@ -1618,7 +1417,6 @@ export class CodexGatewayProxyService {
         resolve();
       });
     }).finally(() => {
-      // After shutdown, a newer start may own the slot.
       if (lifecycle === this.lifecycle) this.startPromise = null;
     });
     return this.startPromise;
@@ -1702,11 +1500,6 @@ export class CodexGatewayProxyService {
     const routeId = match?.[1];
     const route = routeId ? this.routes.get(routeId) : undefined;
     if (!route || !routeId) {
-      // Genuinely reachable, not just a misconfiguration: ephemeral routes
-      // expire on EPHEMERAL_ROUTE_TTL_MS and `unregisterRoutesForSession` drops
-      // them on teardown, so a long-lived thread can outlive its route. Without
-      // the structured body that lands the user back in the opaque raw-JSON
-      // failure this whole change exists to remove.
       const correlationId = randomUUID();
       this.emitPreRouteDiagnostic({
         codexGatewayFailureCode: 'invalid_request',
@@ -1838,7 +1631,10 @@ export class CodexGatewayProxyService {
     if (
       (requestQuery.length > 0 &&
         !route.allowedQueries.includes(requestQuery)) ||
-      !route.allowedPaths.includes(apiPath)
+      !(
+        route.allowedPaths.includes(apiPath) ||
+        route.allowsPath?.(apiPath) === true
+      )
     ) {
       const correlationId = randomUUID();
       this.emitDiagnostic(routeId, route, {
@@ -1891,7 +1687,6 @@ export class CodexGatewayProxyService {
       return true;
     };
     const resolveLegacyToken = route.daemon ? undefined : route.resolveToken;
-    // Daemon routes present custody per attempt; base routes resolve once.
     let legacyAuthorization: CloudAccountHeaderAuthorization | undefined;
     let credentialsAvailable: boolean;
     if (daemon) {
@@ -1931,31 +1726,22 @@ export class CodexGatewayProxyService {
         response,
         401,
         'credentials_unavailable',
-        'AI Credits credentials are unavailable.',
+        'The model credentials are unavailable.',
         { correlationId },
       );
       return;
     }
-    // A child gone during preflight never gets close or end again, so a read
-    // would hang holding the withdrawal listener. With the body unread, both
-    // flags mean the client disconnected.
     if (daemon && (request.destroyed || response.destroyed)) return;
     let credentialVersion = legacyAuthorization?.credentialVersion;
-    // The tag of the credential this request holds now, checked per request
-    // right before dispatch (not route-wide), so a concurrent request loading
-    // a newer key cannot vouch for this one's older key (CAN-9909).
     let dispatchTag = legacyAuthorization?.dispatchTag;
     let body: Buffer<ArrayBuffer>;
     try {
       body = await readBody(
         request,
         route.unlimitedRequestBody ? Infinity : MAX_REQUEST_BYTES,
-        // A stalled upload must not outlive a daemon route.
         daemon ? upstreamSignal : undefined,
       );
     } catch (error) {
-      // The answer a withdrawal after the body gets, without waiting for the
-      // rest of the upload.
       if (error instanceof RouteWithdrawnError) {
         refuseInferenceRequest(
           404,
@@ -1973,8 +1759,6 @@ export class CodexGatewayProxyService {
           codexGatewayRetryReason: GATEWAY_REQUEST_TOO_LARGE_REASON,
           codexGatewayCorrelationId: correlationId,
         });
-        // OpenCode's host rebuilds the turn's error from this evidence, so it
-        // carries the reason the relayed body does.
         if (route.inferencePolicy)
           route.inferenceFailure ??= {
             status: REQUEST_TOO_LARGE_STATUS,
@@ -2019,7 +1803,6 @@ export class CodexGatewayProxyService {
           admitted = false;
         }
       }
-      // The child left during admission; the send's own check also covers it.
       if (response.destroyed) return;
       if (!admitted || model === undefined) {
         refuseModel(0);
@@ -2075,12 +1858,8 @@ export class CodexGatewayProxyService {
         };
         strip(parsed);
         body = Buffer.from(JSON.stringify(parsed), 'utf8');
-      } catch {
-        // Invalid JSON is relayed unchanged and rejected by the upstream.
-      }
+      } catch {}
     }
-    // Kept as read, so a request prepared again after a quota wait starts
-    // from what the harness sent.
     const preparableBody = body;
     let requestQuotaWait: ((signal: AbortSignal) => Promise<void>) | undefined;
     const respondPrepared = (
@@ -2101,7 +1880,6 @@ export class CodexGatewayProxyService {
         path: apiPath,
         body: preparableBody,
       });
-      // The client may have left while the route was checked.
       if (response.destroyed) return;
       if (prepared.kind === 'respond') {
         respondPrepared(prepared);
@@ -2111,8 +1889,6 @@ export class CodexGatewayProxyService {
       requestQuotaWait = prepared.waitForQuotaRecovery;
     }
     if (route.submittedBodies) {
-      // Native retries can follow an HTTP 200 containing a stream error. Keep
-      // only hashes, bounded to this lease; never retain prompt bytes here.
       const digest = createHash('sha256').update(body).digest('hex');
       if (
         route.submittedBodies.has(digest) ||
@@ -2164,16 +1940,12 @@ export class CodexGatewayProxyService {
     legacyAuthorization?.apply(headers);
     headers.set('content-type', contentType);
     const adapter = route.inferenceAdapter;
-    // An adapted upstream gets only its own headers: the key where it reads
-    // it and the client identity it admits. The harness's headers, the
-    // route's `extraHeaders` and an inference policy's attribution headers
-    // are deliberately not sent to it.
+    let presentedApiKey: string | null = null;
     const applyAdapterHeaders = (): void => {
+      if (route.apiKeyHeader) moveBearerToApiKeyHeader(headers);
       if (!adapter) return;
-      // Deliberate exception to the lease's `authorization` presentation:
-      // Bob reads the key only from `x-api-key`. This request's headers then
-      // hold the key until it settles, when the finally block below clears it.
       moveBearerToApiKeyHeader(headers);
+      presentedApiKey = headers.get('x-api-key') ?? presentedApiKey;
       headers.set('content-type', 'application/json');
       headers.set('accept', 'application/json, text/event-stream');
       headers.set('user-agent', adapter.userAgent);
@@ -2231,7 +2003,6 @@ export class CodexGatewayProxyService {
         abortUpstream();
       }
     };
-    // The upstream was withdrawn: the client is still there and gets an error.
     const abortWithdrawn = (): void => {
       if (!completed) abortController.abort();
     };
@@ -2240,18 +2011,15 @@ export class CodexGatewayProxyService {
     response.once('close', abortOnPrematureClose);
     upstreamSignal?.addEventListener('abort', abortWithdrawn, { once: true });
     if (upstreamSignal?.aborted) abortController.abort();
-    // The presentation of the latest daemon attempt; retired on the next
-    // attempt and when the request settles.
     let attemptLease: CloudAccountHeaderAuthorization | undefined;
     const daemonAttempt: DaemonAttemptHook | undefined =
       daemon && admittedModel !== undefined
         ? {
             prepare: () => daemon.prepare(admittedModel),
-            commit: (lease): DaemonCommit => {
+            commit: (leased): DaemonCommit => {
               attemptLease?.release();
+              const lease = adapter ? presentAsApiKey(leased) : leased;
               attemptLease = lease;
-              // `request.destroyed` is set once the body is read, so only
-              // the response tells a departed child apart.
               if (response.destroyed || clientGone) return 'gone';
               if (
                 abortController.signal.aborted ||
@@ -2264,21 +2032,16 @@ export class CodexGatewayProxyService {
               } catch {
                 return 'stale';
               }
+              presentedApiKey = adapter
+                ? headers.get('x-api-key')
+                : (headers.get('authorization')?.replace(/^Bearer\s+/i, '') ??
+                  null);
               credentialVersion = lease.credentialVersion;
               return 'ready';
             },
             settled: () => daemon.settled(),
           }
         : undefined;
-    // Marks the retry budget as spent so no FURTHER attempt is scheduled. It
-    // must not abort the controller: that signal also governs the in-flight
-    // `fetch`, so aborting here would kill a healthy request that simply has a
-    // slow time-to-first-byte (and, once headers arrived, its streamed body).
-    // An abort is also non-retryable, so it would surface as a fabricated
-    // `upstream_unavailable` 502 that the CAN-1662 classifier re-dispatches
-    // straight back into the same wall. The `elapsedMs >= retryBudgetMs` and
-    // `budgetExpired()` checks in `fetchUpstreamWithRetry` are what actually
-    // enforce the budget; client disconnect still aborts via `abortUpstream`.
     const startRetryBudgetTimer = (): ReturnType<typeof setTimeout> => {
       const timer = setTimeout(() => {
         if (!completed) budgetExpired = true;
@@ -2293,8 +2056,8 @@ export class CodexGatewayProxyService {
       if (upstreamApiPath !== '/') {
         upstreamUrl.pathname = `${upstreamUrl.pathname.replace(/\/+$/, '')}${upstreamApiPath}`;
       }
-      // Claude Code's `?beta=true` belongs to the Messages API, not Bob's.
-      upstreamUrl.search = adapted ? '' : requestUrl.search;
+      if (adapted || requestUrl.search !== '')
+        upstreamUrl.search = adapted ? '' : requestUrl.search;
       let outcome: UpstreamAttemptOutcome;
       for (;;) {
         const candidate = await this.fetchUpstreamWithRetry({
@@ -2306,6 +2069,8 @@ export class CodexGatewayProxyService {
           budgetExpired: () => budgetExpired,
           onDispatch: tracking?.dispatched,
           inferenceRouteActive,
+          ...(route.refuseRedirects ? { refuseRedirects: true } : {}),
+          ...(route.signRequest ? { signRequest: route.signRequest } : {}),
           ...(daemonAttempt ? { daemon: daemonAttempt } : {}),
           ...(route.beforeDispatch
             ? {
@@ -2316,8 +2081,6 @@ export class CodexGatewayProxyService {
                 > | null => route.beforeDispatch?.(dispatchTag) ?? null,
               }
             : {}),
-          // Every attempt is reported, so an account that answered a request
-          // that was then retried is still counted for the chat.
           onResponse: (attempt) =>
             route.onUpstreamResponse?.({
               status: attempt.status,
@@ -2335,8 +2098,6 @@ export class CodexGatewayProxyService {
           outcome = candidate;
           break;
         }
-        // An explicit 429 before headers is a rejected provider request, so
-        // retry that request after capacity returns. Never replay a stream.
         await candidate.response.body?.cancel();
         clearTimeout(retryBudgetTimer);
         releaseQuotaRoute ??= this.retainRoute(routeId);
@@ -2352,8 +2113,6 @@ export class CodexGatewayProxyService {
         if (this.routes.get(routeId) !== route)
           throw new Error('Proxy route was released.');
         if (route.prepareRequest) {
-          // The route may have changed while it waited, such as a pinned
-          // account the user moved; the retry follows the current one.
           const prepared = await route.prepareRequest({
             path: apiPath,
             body: preparableBody,
@@ -2378,12 +2137,6 @@ export class CodexGatewayProxyService {
         budgetExpired = false;
         retryBudgetTimer = startRetryBudgetTimer();
       }
-      // The retry budget bounds the pre-header retry phase only. Once the
-      // retry loop has returned, disarm it: `abortController.signal` also
-      // governs the upstream response body, so leaving the timer armed would
-      // abort a perfectly healthy stream mid-turn once it outlived the budget
-      // (`completed` is not set until the body has been fully relayed).
-      // Downstream-disconnect cancellation stays wired through `abortUpstream`.
       clearTimeout(retryBudgetTimer);
       if (outcome.kind === 'client-gone') return;
       if (outcome.kind === 'dispatch-refused') {
@@ -2452,18 +2205,27 @@ export class CodexGatewayProxyService {
         return;
       }
 
-      // Translated before any status handling, so a 401 still marks the key
-      // and a 403 from the gateway's network edge reads as a refusal.
-      // The key is redacted from Bob's error text before it reaches the
-      // harness and its transcript, as the cloud forward does.
-      const bobKey = adapted ? headers.get('x-api-key') : null;
-      const upstream = adapted
-        ? (
+      let upstream = outcome.response;
+      if (adapted) {
+        try {
+          upstream = (
             await adaptBobResponse(adapted, outcome.response, {
-              redact: bobKey ? [bobKey] : [],
+              redact: presentedApiKey ? [presentedApiKey] : [],
             })
-          ).response
-        : outcome.response;
+          ).response;
+        } catch (error) {
+          if (
+            daemon &&
+            classifyBobFailure(
+              upstream.status,
+              upstream.headers.get('content-type'),
+              '',
+            ) === 'credential'
+          )
+            await daemon.onCredentialRejected(401, credentialVersion);
+          throw error;
+        }
+      }
       if (tracking) {
         const status = outcome.response.status;
         tracking.outcome =
@@ -2485,13 +2247,15 @@ export class CodexGatewayProxyService {
       }
       if (upstream.status === 401 || upstream.status === 403) {
         if (daemon) {
-          // Revocation must stop other inference, not erase this terminal
-          // refusal body and turn an actionable 401/403 into a fabricated
-          // 502. Downstream disconnect still cancels it via abortUpstream.
-          upstreamSignal?.removeEventListener('abort', abortWithdrawn);
-          // A 403 policy refusal is classified from its buffered body below.
-          if (upstream.status === 401)
+          if (upstream.status === 401 || !daemon.withdrawalCutsRefusals)
+            upstreamSignal?.removeEventListener('abort', abortWithdrawn);
+          if (upstream.status === 401) {
             await daemon.onCredentialRejected(401, credentialVersion);
+            if (daemon.withdrawalCutsRefusals && daemon.current())
+              upstreamSignal?.addEventListener('abort', abortWithdrawn, {
+                once: true,
+              });
+          }
         } else {
           await route.onCredentialRejected?.(
             upstream.status,
@@ -2499,8 +2263,31 @@ export class CodexGatewayProxyService {
           );
         }
       }
-      const correlationId =
-        upstream.headers.get(AI_CREDITS_CORRELATION_HEADER) ?? undefined;
+      if (route.scrubPresentedKey && !presentedApiKey) {
+        await upstream.body?.cancel().catch(() => {});
+        completed = true;
+        writeWithheldGatewayError(
+          response,
+          upstream.ok ? 502 : upstream.status,
+          {},
+        );
+        return;
+      }
+      const hidden = route.scrubPresentedKey
+        ? presentedApiKey
+          ? [presentedApiKey]
+          : undefined
+        : upstream.ok
+          ? undefined
+          : route.hiddenInErrors;
+      const scrubber = hidden?.length
+        ? presentedKeysScrubber(hidden, upstream.headers.get('content-type'))
+        : null;
+      const relayed = (name: string): string | null => {
+        const value = upstream.headers.get(name);
+        return value !== null && scrubber?.holds(value) ? null : value;
+      };
+      const correlationId = relayed(AI_CREDITS_CORRELATION_HEADER) ?? undefined;
       if (outcome.attempts > 1) {
         this.emitDiagnostic(routeId, route, {
           kind: 'codex_gateway_proxy_retry',
@@ -2539,15 +2326,14 @@ export class CodexGatewayProxyService {
         });
       }
       const responseHeaders: Record<string, string> = {
-        'content-type':
-          upstream.headers.get('content-type') ?? 'application/json',
+        'content-type': relayed('content-type') ?? 'application/json',
       };
       for (const name of [
         'retry-after',
         AI_CREDITS_CONCURRENCY_GUARD.markerHeader,
         AI_CREDITS_CORRELATION_HEADER,
       ]) {
-        const value = upstream.headers.get(name);
+        const value = relayed(name);
         if (value !== null) responseHeaders[name] = value;
       }
       const upstreamBody = upstream.body;
@@ -2558,38 +2344,76 @@ export class CodexGatewayProxyService {
         return;
       }
       reader = upstreamBody.getReader();
-      // Classify a no-billing-source rejection HERE, while the marked hosted
-      // body is still intact. Codex discards it: as of the bundled 0.148.0 it
-      // parses the JSON and renders only `error.message`, dropping the marker
-      // the renderer's detector keys on, so a verdict recovered from the
-      // provider's rendered error text never arrives. The proxy is the last
-      // point that still holds the evidence.
-      //
-      // Buffering is confined to this one small, non-streaming status so the
-      // SSE turn body is never held up. The bytes are relayed unchanged either
-      // way: on a complete read they are replayed verbatim, and on an oversized
-      // one the prefix already read is written before the rest of the stream
-      // resumes, so no path can truncate what the client receives.
+      const bodyReader = reader;
+      let bodyEnded = false;
+      const scrubChunk = async (
+        active: PresentedKeyScrubber,
+        chunk: Uint8Array,
+      ): Promise<Buffer | null> => {
+        const slices = active.push(chunk);
+        const parts: Buffer[] = [];
+        for (;;) {
+          const step = slices.next();
+          if (step.done)
+            return step.value === null
+              ? null
+              : Buffer.concat([...parts, step.value]);
+          parts.push(step.value);
+          await nextTurn();
+          abortController.signal.throwIfAborted();
+        }
+      };
+      const readRelayChunk = async (): Promise<RelayChunk> => {
+        while (!bodyEnded) {
+          const chunk = await bodyReader.read();
+          if (chunk.done) bodyEnded = true;
+          if (!scrubber) {
+            if (chunk.done) break;
+            return { kind: 'bytes', bytes: Buffer.from(chunk.value) };
+          }
+          const clean = chunk.done
+            ? scrubber.end()
+            : await scrubChunk(scrubber, chunk.value);
+          if (clean === null) return { kind: 'withheld' };
+          if (clean.length > 0) return { kind: 'bytes', bytes: clean };
+        }
+        return { kind: 'done' };
+      };
+      const withhold = async (): Promise<void> => {
+        await bodyReader.cancel().catch(() => {});
+        if (response.headersSent) {
+          response.destroy();
+          return;
+        }
+        completed = true;
+        writeWithheldGatewayError(
+          response,
+          upstream.ok ? 502 : upstream.status,
+          responseHeaders,
+        );
+      };
       let bufferedPrefix: Buffer | null = null;
       if (BUFFERED_REFUSAL_STATUSES.has(upstream.status)) {
         const chunks: Buffer[] = [];
         let bufferedBytes = 0;
         let readWholeBody = false;
         while (true) {
-          const chunk = await reader.read();
-          if (chunk.done) {
+          const chunk = await readRelayChunk();
+          if (chunk.kind === 'withheld') {
+            await withhold();
+            return;
+          }
+          if (chunk.kind === 'done') {
             readWholeBody = true;
             break;
           }
-          chunks.push(Buffer.from(chunk.value));
-          bufferedBytes += chunk.value.length;
+          chunks.push(chunk.bytes);
+          bufferedBytes += chunk.bytes.length;
           if (bufferedBytes > MAX_BUFFERED_ERROR_BYTES) break;
         }
         bufferedPrefix = Buffer.concat(chunks);
         if (readWholeBody) {
           const parsed = parseCanopyProxyError(bufferedPrefix.toString('utf8'));
-          // Only a MARKED body is recorded; an unmarked 402/403 (a provider
-          // rejection passed through) keeps its own rendering.
           const recorded =
             parsed !== null &&
             (upstream.status !== NO_BILLING_SOURCE_STATUS ||
@@ -2601,10 +2425,6 @@ export class CodexGatewayProxyService {
               this.options.recordSessionProxyFailure?.(route.sessionId, parsed);
           }
           if (upstream.status === NO_BILLING_SOURCE_STATUS) {
-            // Emitted for BOTH outcomes. The record carries the route's own
-            // session id, so triage can tell a body that never classified
-            // apart from a verdict filed against a session key the failing
-            // chat does not share.
             this.emitDiagnostic(routeId, route, {
               kind: 'codex_gateway_no_billing_source',
               elapsedMs: outcome.elapsedMs,
@@ -2616,8 +2436,6 @@ export class CodexGatewayProxyService {
                 : {}),
             });
           }
-          // A hosted policy refusal pauses the step before the child sees it;
-          // it blocks only this route's policy, never the credential.
           const policyCode =
             daemon && upstream.status === 403
               ? hostedPolicyRefusalCode(bufferedPrefix.toString('utf8'))
@@ -2629,26 +2447,39 @@ export class CodexGatewayProxyService {
           return;
         }
       }
-      response.writeHead(upstream.status, responseHeaders);
-      relayStartedAt = this.now();
-      lastUpstreamBytesAt = relayStartedAt;
-      relayStatus = upstream.status;
-      relayCorrelationId = correlationId;
+      let relaying = false;
+      const startRelay = (): void => {
+        if (relaying) return;
+        relaying = true;
+        response.writeHead(upstream.status, responseHeaders);
+        relayStartedAt = this.now();
+        lastUpstreamBytesAt = relayStartedAt;
+        relayStatus = upstream.status;
+        relayCorrelationId = correlationId;
+      };
+      if (!scrubber) startRelay();
       if (bufferedPrefix !== null && bufferedPrefix.length > 0) {
+        startRelay();
         bytesRelayed += bufferedPrefix.length;
         if (!response.write(bufferedPrefix)) {
           await waitForResponseDrain(response);
         }
       }
       while (true) {
-        const chunk = await reader.read();
-        if (chunk.done) break;
+        const chunk = await readRelayChunk();
+        if (chunk.kind === 'done') break;
+        if (chunk.kind === 'withheld') {
+          await withhold();
+          return;
+        }
+        startRelay();
         lastUpstreamBytesAt = this.now();
-        bytesRelayed += chunk.value.length;
-        if (!response.write(Buffer.from(chunk.value))) {
+        bytesRelayed += chunk.bytes.length;
+        if (!response.write(chunk.bytes)) {
           await waitForResponseDrain(response);
         }
       }
+      startRelay();
       completed = true;
       response.end();
     } finally {
@@ -2663,8 +2494,6 @@ export class CodexGatewayProxyService {
         relayCorrelationId,
       });
       attemptLease?.release();
-      // The lease's release clears only `authorization`; clear the key the
-      // adapter moved into `x-api-key` too.
       if (adapter) headers.delete('x-api-key');
       releaseQuotaRoute?.();
       clearTimeout(retryBudgetTimer);

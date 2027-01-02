@@ -48,30 +48,16 @@ import {
 } from './entry-mutation-guards';
 import type { FilesystemEntryMutationHost } from './entry-mutations';
 
-// `worker.filesystem.entry.copy` and `.move`, ported from the desktop
-// explorer's `mutateFileTree` (CAN-4101) with the same order of checks and
-// publish strategies; the operation specs' desktop-host sections state the
-// same rules.
-
 type EntryPathPair = (sourcePath: string, targetPath: string) => Promise<void>;
 
-/** Test seams around each filesystem effect; defaults are `node:fs`. */
 export interface FilesystemEntryTransferIo {
-  /** Move only: runs after the conflict check, before re-validation. */
   beforeMove?: () => Promise<void>;
-  /** Copies the validated source into staging. */
   copyEntry?: EntryPathPair;
-  /** Move only: the rename of the entry itself. */
   renameEntry?: EntryPathPair;
-  /** Move only: the hard link of a file to its destination. */
   linkEntry?: EntryPathPair;
-  /** Publishes a staged folder. */
   publishRenameEntry?: EntryPathPair;
-  /** Publishes a staged file. */
   publishLinkEntry?: EntryPathPair;
-  /** Move only: removes the source name, or rolls the destination back. */
   unlinkEntry?: (pathValue: string) => Promise<void>;
-  /** Move only: removes the source after a cross-device copy. */
   removeEntry?: (
     pathValue: string,
     options: { recursive: true; force: false },
@@ -84,7 +70,6 @@ export interface FilesystemEntryTransferContext {
   io?: FilesystemEntryTransferIo;
 }
 
-/** Both instructions' endpoints, under the copy page's names. */
 interface TransferEndpoints {
   readonly scope: CanopyWorkspaceScope;
   readonly sourceFileRootId: string;
@@ -97,7 +82,6 @@ interface TransferRequest {
   readonly endpoints: TransferEndpoints;
   readonly operation: 'copy' | 'move';
   readonly conflictPolicy: 'error' | 'increment';
-  /** Option refusals, after the host's and before any other check. */
   readonly refuseUnsupportedOptions: () => void;
 }
 
@@ -109,7 +93,6 @@ interface TransferPlan {
   readonly targetRelativePath: string;
   readonly sourcePath: string;
   readonly targetPath: string;
-  /** The source's real path, read last, right before the effect. */
   readonly validatedSourcePath: string;
   readonly sourceIsDirectory: boolean;
   readonly sourceIsSymlink: boolean;
@@ -122,10 +105,6 @@ function errorCode(error: unknown): unknown {
     : undefined;
 }
 
-/**
- * An option this host cannot honour, refused before any effect. No version
- * is computed for an entry before the effect, so none can be compared.
- */
 function unsupportedOption(option: string, message: string): never {
   throw new CanopyOperationError({
     kind: 'capability_unavailable',
@@ -135,7 +114,6 @@ function unsupportedOption(option: string, message: string): never {
   });
 }
 
-/** A cancelled caller already has its answer; the next effect must not run. */
 function throwIfAborted(signal: AbortSignal | undefined): void {
   if (signal?.aborted) throw canopyCancelledError();
 }
@@ -157,10 +135,6 @@ async function pathExists(pathValue: string): Promise<boolean> {
   }
 }
 
-/**
- * True only while both names still link the same inode, so removing one
- * cannot drop the last copy. A vanished or replaced source keeps the target.
- */
 async function isSameFilesystemEntry(
   firstPath: string,
   secondPath: string,
@@ -253,7 +227,6 @@ function incrementalCopyPath(
   return directory === '.' ? nextName : posix.join(directory, nextName);
 }
 
-/** The first free name; a dangling symlink counts as taken. */
 async function resolveAvailableCopyTarget(
   root: FilesystemEntryRoot,
   requestedRelativePath: string,
@@ -288,10 +261,6 @@ async function copyForTransfer(
   });
 }
 
-/**
- * The root-relative source and destination a transfer acts on, as the engine
- * normalizes them, source first. Throws the engine's path refusals.
- */
 export function normalizeEntryTransferPaths(
   sourceRelativePath: string,
   destinationRelativePath: string,
@@ -317,10 +286,6 @@ function findRoot(
   return root;
 }
 
-/**
- * Every check before the first effect, then the destination's parent
- * folders (created, never removed on failure) and a last re-validation.
- */
 async function prepareTransfer(
   {
     endpoints: params,
@@ -369,7 +334,6 @@ async function prepareTransfer(
     targetPath = available.absolutePath;
   }
   await assertCreatableEntryInsideRoot(targetPath, targetRootReal);
-  // Copy reads through a final source symlink; move acts on the link.
   const assertEndpointsOutsideExcludedRoots = async (
     resolvedSourcePath: string,
   ): Promise<void> => {
@@ -435,12 +399,6 @@ async function prepareTransfer(
   };
 }
 
-/**
- * Copies into `<destination folder>/.canopy-copy-*` and publishes the result
- * exclusively, so a destination created meanwhile is kept and reported as a
- * conflict. Staging is removed on failure; after a publish its removal is
- * best effort.
- */
 async function copyIntoStaging(
   plan: TransferPlan,
   { host, signal, io }: FilesystemEntryTransferContext,
@@ -455,7 +413,6 @@ async function copyIntoStaging(
         await publishLinkEntry(stagingPath, targetPath);
       } catch (error) {
         const code = errorCode(error);
-        // libuv maps FAT/exFAT's ERROR_INVALID_FUNCTION from CreateHardLinkW to EISDIR.
         if (
           code !== 'EPERM' &&
           code !== 'ENOTSUP' &&
@@ -466,14 +423,12 @@ async function copyIntoStaging(
           throw error;
         }
         if (await pathExists(targetPath)) destinationExists(targetRelativePath);
-        // COPYFILE_EXCL can follow Windows links; lstat leaves a check-to-publish window.
         await copyFile(stagingPath, targetPath, constants.COPYFILE_EXCL);
       }
       await unlink(stagingPath);
       return;
     }
 
-    // Windows renames a folder only onto a missing name, so no reservation.
     if (host.os === 'win32') {
       try {
         await publishRenameEntry(stagingPath, targetPath);
@@ -500,9 +455,7 @@ async function copyIntoStaging(
     } catch (error) {
       try {
         await rmdir(targetPath);
-      } catch {
-        // Only remove our empty reservation; concurrent content is preserved.
-      }
+      } catch {}
       throw error;
     }
   };
@@ -517,9 +470,7 @@ async function copyIntoStaging(
   } catch (error) {
     try {
       await rm(stagingDirectory, { recursive: true, force: true });
-    } catch {
-      // Preserve the original copy/publish failure when cleanup cannot finish.
-    }
+    } catch {}
     const code = errorCode(error);
     if (
       code === 'EEXIST' ||
@@ -532,19 +483,14 @@ async function copyIntoStaging(
   }
   try {
     await rm(stagingDirectory, { recursive: true, force: true });
-  } catch {
-    // The copy is already published; an empty staging cleanup is best-effort.
-  }
+  } catch {}
 }
 
-/** The `<size>:<mtimeMs>` version the file reader reports, of the entry itself. */
 async function entryVersion(pathValue: string): Promise<string> {
   const stats = await lstat(pathValue);
   return `${stats.size}:${Math.round(stats.mtimeMs)}`;
 }
 
-// A switch, not a keyed map: the copy page has its own code for each of
-// these shared-guard refusals; the kind and message stay the guard's.
 function copyErrorCode(
   code: string | undefined,
 ): WorkerFilesystemEntryCopyErrorCode | undefined {
@@ -572,12 +518,6 @@ function asCopyError(error: unknown): unknown {
     : error;
 }
 
-/**
- * Copies one entry, folder trees included, to a destination below a root of
- * the same scope. The source is read through its real path, so a final
- * symlink is copied as what it points to; nested symlinks stay verbatim.
- * Retains no keyed outcome (CAN-4733).
- */
 export async function copyFilesystemEntry(
   params: WorkerFilesystemEntryCopyParams,
   context: FilesystemEntryTransferContext,
@@ -605,7 +545,6 @@ export async function copyFilesystemEntry(
       destinationFileRootId: plan.targetRoot.fileRootId,
       requestedDestinationRelativePath: plan.requestedTargetRelativePath,
       destinationRelativePath: plan.targetRelativePath,
-      // One entry: its descendants are not counted, as for a delete.
       copiedEntryCount: 1,
       version: await entryVersion(plan.targetPath),
     };
@@ -620,11 +559,9 @@ interface MoveSteps {
   readonly renameEntry: EntryPathPair;
   readonly linkEntry: EntryPathPair;
   readonly unlinkEntry: (pathValue: string) => Promise<void>;
-  /** Copy, then `rm` the source; a cancellation before `rm` keeps both. */
   readonly copyAcrossDevices: () => Promise<void>;
 }
 
-// Recreate links where hard linking would follow them or is unsupported.
 async function moveSymlink(
   { plan, signal, unlinkEntry }: MoveSteps,
   type?: 'file',
@@ -655,22 +592,17 @@ async function moveSymlink(
       if (sourceRemains && targetRemains) {
         await unlinkEntry(targetPath);
       }
-    } catch {
-      // Preserve the source-cleanup error if rollback also fails.
-    }
+    } catch {}
     throw error;
   }
 }
 
-// Windows directory destinations cannot be reserved by an empty folder.
 async function moveWindowsDirectory({
   plan,
   renameEntry,
   copyAcrossDevices,
 }: MoveSteps): Promise<void> {
   const { sourcePath, targetPath, targetRelativePath } = plan;
-  // MoveFileEx may replace a file even for a directory link. A native
-  // no-replace rename is still needed to close the check-to-rename window.
   if (await pathExists(targetPath)) destinationExists(targetRelativePath);
   try {
     await renameEntry(sourcePath, targetPath);
@@ -708,9 +640,7 @@ async function movePosixDirectory({
   } catch (error) {
     try {
       await rmdir(targetPath);
-    } catch {
-      // Only remove our still-empty reservation. A changed target is kept.
-    }
+    } catch {}
     const moveCode = errorCode(error);
     if (moveCode === 'EEXIST' || moveCode === 'ENOTEMPTY') {
       destinationExists(targetRelativePath);
@@ -735,7 +665,6 @@ async function moveFile({
     if (code === 'EEXIST' || code === 'ERR_FS_CP_EEXIST') {
       destinationExists(targetRelativePath);
     }
-    // libuv maps FAT/exFAT's ERROR_INVALID_FUNCTION from CreateHardLinkW to EISDIR.
     if (
       code !== 'EXDEV' &&
       code !== 'EPERM' &&
@@ -753,24 +682,15 @@ async function moveFile({
     throwIfAborted(signal);
     await unlinkEntry(sourcePath);
   } catch (error) {
-    // Roll back only while the source still names the linked inode, so a
-    // vanished or replaced source never loses the moved file (W2).
     try {
       if (await isSameFilesystemEntry(sourcePath, targetPath)) {
         await unlinkEntry(targetPath);
       }
-    } catch {
-      // Preserve the source-cleanup error if rollback also fails.
-    }
+    } catch {}
     throw error;
   }
 }
 
-/**
- * Moves or renames one entry, acting on a symlink as a link. Never replaces
- * a destination; across devices it copies, then removes the source. Retains
- * no keyed outcome (CAN-4733).
- */
 export async function moveFilesystemEntry(
   params: WorkerFilesystemEntryMoveParams,
   context: FilesystemEntryTransferContext,
@@ -841,8 +761,6 @@ export async function moveFilesystemEntry(
     if (targetIsDirectory) {
       await moveWindowsDirectory(steps);
     } else {
-      // Hard linking preserves the reparse entry without symlink privilege.
-      // Unsupported links must recreate the link, never copy its referent.
       await moveFile({
         ...steps,
         copyAcrossDevices: () => moveSymlink(steps, 'file'),

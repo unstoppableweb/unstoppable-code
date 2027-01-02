@@ -7,7 +7,6 @@ import { SpecimenCell, SpecimenPanel } from './componentsLabParts';
 
 const noop = (): void => undefined;
 
-/** The removable project chip a Bot's composer shows above the input. */
 export function BotContextProjectChipSpecimen(): JSX.Element {
   return (
     <SpecimenPanel
@@ -50,7 +49,6 @@ function SilentRunFoldCell({
   );
 }
 
-/** The quiet line a run of silent background Bot turns folds into. */
 export function BotSilentRunFoldSpecimen(): JSX.Element {
   return (
     <SpecimenPanel

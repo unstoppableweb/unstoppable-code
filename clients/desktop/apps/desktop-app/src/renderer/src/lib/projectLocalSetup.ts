@@ -32,31 +32,16 @@ import { useChatStore } from '@/stores/chatStore';
 import { useNavigationStore } from '@/stores/navigationStore';
 import { useProjectsStore } from '@/stores/projectsStore';
 
-// ---------------------------------------------------------------------------
-// The Shared setup panel's scripts and hooks on desktop (CAN-6239, phase 08).
-//
-// Read-only, through operations this computer's core already serves over the
-// renderer relay: `core.script.definition.list` (the scripts a run would
-// use, with the layer that supplied each), `core.initiatedWork.source.list`
-// (the hooks, likewise) and `worker.git.remote.get` (the origin a repository's
-// "Edit in repo" links to). No channel is added. Each repository's config file
-// is the first of the brand's `storage.configFileNames` its checkout has, as
-// the runtime picks it (`findExistingProjectConfigFile`), read in the
-// worktree "Edit in repo" opens.
-// ---------------------------------------------------------------------------
-
 type CodeWorkspace = SingleRepoSidebarItem | MultiRepoSidebarItem;
 
 interface Target {
   readonly repository: Omit<ProjectLocalRepository, 'edit' | 'configFile'>;
-  /** Row grouping; null in a single-repository project. */
   readonly rowKey: string | null;
   readonly scripts: CoreScriptTarget;
   readonly remote: {
     readonly repoId?: string;
     readonly repository: WorkerGitRemoteRepositorySelector;
   } | null;
-  /** The file tree root its config file sits in, by repo id. */
   readonly rootRepoId: string | null;
 }
 
@@ -91,25 +76,22 @@ function targetsOf(workspace: CodeWorkspace): Target[] {
       repository: { key: WORKSPACE_ROOT_REPO_ID, name: workspace.name },
       rowKey: WORKSPACE_ROOT_REPO_ID,
       scripts: { kind: 'workspace-root', workspaceId: workspace.id },
-      // Only a project with a source repository has a root config file.
       remote: workspace.sourceRepoPath
         ? { repository: { kind: 'source' } }
         : null,
       rootRepoId: workspace.sourceRepoPath ? WORKSPACE_ROOT_REPO_ID : null,
     },
-    ...workspace.repos.map(
-      (repo): Target => ({
-        repository: { key: repo.id, name: repo.name },
-        rowKey: repo.id,
-        scripts: {
-          kind: 'workspace-repo',
-          workspaceId: workspace.id,
-          repoId: repo.id,
-        },
-        remote: { repoId: repo.id, repository: { kind: 'recorded' } },
-        rootRepoId: repo.id,
-      }),
-    ),
+    ...workspace.repos.map((repo): Target => ({
+      repository: { key: repo.id, name: repo.name },
+      rowKey: repo.id,
+      scripts: {
+        kind: 'workspace-repo',
+        workspaceId: workspace.id,
+        repoId: repo.id,
+      },
+      remote: { repoId: repo.id, repository: { kind: 'recorded' } },
+      rootRepoId: repo.id,
+    })),
   ];
 }
 
@@ -118,7 +100,6 @@ async function remoteUrl(
   remote: Target['remote'],
 ): Promise<string | null> {
   if (remote === null) return null;
-  // Without an origin to link to, the local file opens instead.
   return query('worker.git.remote.get', {
     scope: {
       workspaceId,
@@ -138,7 +119,6 @@ async function remoteUrl(
   );
 }
 
-/** The worktree a local config file opens in, and its file tree roots. */
 interface Checkout {
   readonly worktree: WorktreeData;
   readonly roots: readonly FileTreeRoot[];
@@ -154,7 +134,6 @@ async function checkoutOf(workspace: CodeWorkspace): Promise<Checkout | null> {
   return { worktree, roots };
 }
 
-/** The root a repository's config file sits in, in `checkout`. */
 function rootOf(
   workspace: CodeWorkspace,
   checkout: Checkout,
@@ -168,11 +147,6 @@ function rootOf(
   );
 }
 
-/**
- * The config file a repository uses on this computer: the first brand name
- * its checkout has, else the brand's primary name (also when there is no
- * checkout or it can't be read).
- */
 async function configFileOf(
   workspace: CodeWorkspace,
   checkout: Checkout | null,
@@ -187,8 +161,6 @@ async function configFileOf(
       const absolutePath = joinRoot(root.absolutePath, name);
       if (!absolutePath || !pathInsideRoot(absolutePath, root.absolutePath))
         return null;
-      // A file that can't be read counts as absent, as the runtime's
-      // `access` check does.
       return window.api
         .readFileContent({
           absolutePath,
@@ -213,11 +185,6 @@ async function readTarget(
   workspace: CodeWorkspace,
   target: Target,
   files: { readonly repository: string; readonly project: string },
-  /**
-   * The checkout the config file names were read from. Scripts and hooks are
-   * read from the same one, so a row's source and Edit in repo name the file
-   * that holds it.
-   */
   worktreeId: string | null,
 ): Promise<{
   readonly repository: ProjectLocalRepository;
@@ -264,7 +231,6 @@ async function readTarget(
   };
 }
 
-/** The worktree a local config file opens in: the one used last. */
 function latestWorktree(workspace: CodeWorkspace): WorktreeData | null {
   let latest: WorktreeData | null = null;
   for (const worktree of workspace.worktrees) {
@@ -295,8 +261,6 @@ async function openLocalConfigFile(
     !pathInsideRoot(absolutePath, root.absolutePath)
   )
     throw new Error('No checkout to open it in');
-  // The file opens in its worktree's tabs; go there first, as the Feed's
-  // file links do, or the tab would open out of sight.
   const chatStore = useChatStore.getState();
   useNavigationStore.getState().navigate('main');
   chatStore.selectWorktree(target.projectId, target.worktreeId);
@@ -309,10 +273,6 @@ async function openLocalConfigFile(
   chatStore.switchTab(tabId, target);
 }
 
-/**
- * What a read depends on: a new port (and so a new read) only when one of
- * these changes, not on every sidebar update.
- */
 export function projectLocalSetupKey(workspace: CodeWorkspace): string {
   return JSON.stringify([
     workspace.id,
@@ -327,12 +287,6 @@ export function projectLocalSetupKey(workspace: CodeWorkspace): string {
   ]);
 }
 
-/**
- * The Shared setup panel's port for one local project, read through
- * `getWorkspace` at each call so a port outlives sidebar updates.
- * `onOpened` runs once a local config file opened in its worktree, so
- * project settings can close over it.
- */
 export function createDesktopProjectLocalSetup(
   getWorkspace: () => CodeWorkspace | null,
   onOpened: () => void,
@@ -342,7 +296,6 @@ export function createDesktopProjectLocalSetup(
       const workspace = getWorkspace();
       if (workspace === null) return null;
       const targets = targetsOf(workspace);
-      // Without a readable checkout every repository uses the primary name.
       const checkout = await checkoutOf(workspace).then(
         (found) => found,
         (): null => null,
@@ -352,8 +305,6 @@ export function createDesktopProjectLocalSetup(
           configFileOf(workspace, checkout, target.rootRepoId),
         ),
       );
-      // A multi-repository project's own file is its root's (the first
-      // target); a single repository's is its own.
       const projectFile =
         files[0] ?? activeProjectConfigFile([], brand.storage.configFileNames);
       const read = await Promise.all(
@@ -389,7 +340,6 @@ export function createDesktopProjectLocalSetup(
   };
 }
 
-/** This computer's checkout of an organization project, if it has one. */
 function localOrganizationProject(
   organizationId: string,
   projectId: string,
@@ -405,12 +355,6 @@ function localOrganizationProject(
   return null;
 }
 
-/**
- * The organization Settings project editor's ports (CAN-6239): each reads the
- * project's checkout on this computer, or answers that it has none. One port
- * per project, so the editor does not read again on every render; opening a
- * local config file closes Settings.
- */
 export function createDesktopProjectLocalSetupSlot(): (
   organizationId: string,
   projectId: string,

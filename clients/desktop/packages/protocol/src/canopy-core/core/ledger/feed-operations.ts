@@ -30,24 +30,9 @@ import {
   LedgerUuidSchema,
 } from './schemas';
 
-/*
- * The Agent Ledger Feed on core-daemon (CAN-9905 LG-4, folded into LG-3b2 by
- * boss Rulings 20:27 and 21:29 UK Dec 14). The daemon merges this device's
- * scopes, read from its own store as the local user, with the cloud mirror's
- * rows of the person's other devices and teammates, read through its own
- * account custody. Main's IPC keeps the renderer's request gate and forwards.
- *
- * The rows include other devices' and teammates' work, so a plain
- * `core.ledger.read` holder must gain none of it (backend-surface RC-9):
- * each operation needs `core.ledger.read` and `core.ledger.host` together,
- * which only the launching desktop's proven peer holds. A view error is the
- * result's value, as the renderer reads it; only an outage throws.
- */
-
 const IdSchema = z.string().min(1).max(256);
 const TextSchema = z.string().max(4_096);
 
-/** A work scope: a task's project and worktree, or one global Ledger. */
 const ViewScopeSchema = z.union([
   z.strictObject({ projectId: IdSchema, worktreeId: IdSchema }),
   z.strictObject({
@@ -189,8 +174,6 @@ export const LEDGER_FEED_QUERY_DEFINITIONS = defineCanopyQueryRegistry('core', {
       ),
     }),
   }),
-  // Its own operation (Ruling 20:27 Q3): it shares the Feed's account,
-  // cache and actor view.
   'core.ledger.feed.work': defineCanopyQuery({
     plane: 'core',
     domain: 'ledger',
@@ -220,7 +203,6 @@ export const LEDGER_FEED_QUERY_DEFINITIONS = defineCanopyQueryRegistry('core', {
       ),
     }),
   }),
-  // A row of another device or a teammate, from the mirror.
   'core.ledger.feed.entry.get': defineCanopyQuery({
     plane: 'core',
     domain: 'ledger',
@@ -238,7 +220,6 @@ export const LEDGER_FEED_QUERY_DEFINITIONS = defineCanopyQueryRegistry('core', {
       result: viewResult(
         z.strictObject({
           entry: LedgerEntryGetResultSchema,
-          // Another device's or a teammate's source never opens here.
           source: z
             .strictObject({
               availability: LedgerSourceAvailabilitySchema,

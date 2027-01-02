@@ -5,37 +5,51 @@ import {
 } from '@canopy/core-runtime/node/cloud-account/daemon';
 import type { McpAccountProbeSend } from '@canopy/core-runtime/node/catalog/mcp-servers';
 
-/** The Cloud's MCP proxy routes, `/api/v1/mcp-proxy/<routeId>[/…]`. */
 export const ACCOUNT_MCP_PROXY_PATH = '/api/v1/mcp-proxy/';
 
-/** The account and credential generation a probe resolved its route under. */
 export interface AccountMcpProxyBinding {
   readonly credentialGeneration: number;
-  /** The account the caller expects; null accepts the custody account. */
   readonly accountId: string | null;
+  readonly observeReauth?: (required: boolean) => Promise<void>;
+}
+
+const REAUTH_ANSWER_MAX_BYTES = 64 * 1024;
+
+async function answersReauth(response: Response): Promise<boolean> {
+  try {
+    const reader = response.clone().body?.getReader();
+    if (!reader) return false;
+    const chunks: Uint8Array[] = [];
+    let size = 0;
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      size += value.byteLength;
+      if (size > REAUTH_ANSWER_MAX_BYTES) {
+        void reader.cancel().catch(() => undefined);
+        return false;
+      }
+      chunks.push(value);
+    }
+    const body: unknown = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+    return (
+      typeof body === 'object' &&
+      body !== null &&
+      'error' in body &&
+      body.error === 'mcp_reauth_required'
+    );
+  } catch {
+    return false;
+  }
 }
 
 export interface AccountMcpProxyTransport {
-  /** A sender for one resolved proxy route, bound to `binding`. */
   sender(
     routeUrl: string,
     binding: AccountMcpProxyBinding,
   ): McpAccountProbeSend;
 }
 
-/**
- * The daemon's credentialed transport to its own Cloud MCP proxy
- * (CAN-10372). Each request leases the custody credential for one header and
- * releases it in `finally`; the lease refuses another account or a replaced
- * credential. Redirects are refused, and only the resolved route's own path
- * is sent to.
- *
- * Unlike the `requests` port, a 401 here never records a credential
- * rejection, so it never signs the daemon out (Mike's D-custody ruling,
- * q-20 1a, an exception to CAN-6997's rule). The proxy passes a third-party
- * upstream's own 401 body back, so no 401 here proves the key was refused;
- * the account refresh still catches a revoked key.
- */
 export function createAccountMcpProxyTransport(options: {
   readonly authority: CloudAccountAuthority;
   readonly fetch?: (
@@ -58,7 +72,6 @@ export function createAccountMcpProxyTransport(options: {
         )
           throw new Error('MCP request left its account proxy route.');
         port ??= createCloudAccountAuthorizationPort(options.authority);
-        // The lease takes no signal: a cancelled probe never leases.
         init.signal.throwIfAborted();
         const lease = await port.lease(
           binding.credentialGeneration,
@@ -68,19 +81,21 @@ export function createAccountMcpProxyTransport(options: {
               read.accountId === binding.accountId),
         );
         const headers = new Headers(init.headers);
-        // Only the lease presents a credential.
         headers.delete('authorization');
         try {
-          // Cancelled while the lease read custody: nothing is sent.
           init.signal.throwIfAborted();
           lease.apply(headers);
-          return await send(url, {
+          const response = await send(url, {
             method: init.method,
             headers,
             ...(init.body !== undefined ? { body: init.body } : {}),
             redirect: 'error',
             signal: init.signal,
           });
+          if (response.ok) await binding.observeReauth?.(false);
+          else if (response.status === 401 && (await answersReauth(response)))
+            await binding.observeReauth?.(true);
+          return response;
         } finally {
           lease.release();
         }

@@ -26,32 +26,21 @@ export type CostViewProblem =
 
 export interface CostRefreshState {
   readonly status: 'idle' | 'refreshing' | 'failed';
-  /** Why the last refresh failed; null otherwise. */
   readonly problem: CostViewProblem | null;
-  /** Manual refreshes that finished successfully (each increase lets a view announce `Cost updated`). */
   readonly completedManual: number;
 }
 
 export interface CostViewState<Value> {
   readonly scope: CostScopeRef;
-  /** `idle` before the first read; `loading` while a read runs and nothing has been read yet OR a re-read is in flight; `ready` after a successful read; `problem` after a failed read with no value to keep. */
   readonly status: 'idle' | 'loading' | 'ready' | 'problem';
-  /** The last successful value. Kept on screen while a later read runs and after a later read fails; never replaced by an empty value on error. */
   readonly value: Value | null;
-  /** The last read's failure, null after a successful read. May be set while `value` is still non-null. */
   readonly problem: CostViewProblem | null;
-  /** True while any read is in flight (lets a view keep the last view and show nothing blank). */
   readonly reading: boolean;
-  /** The latest of value.updatedAt and the last successful refresh receipt's updatedAt (ISO compare), so a refresh that changed nothing still reads `Updated just now`. */
   readonly updatedAt: string | null;
   readonly refresh: CostRefreshState;
-  /** Reads the value. A newer read supersedes older ones (their results are dropped). */
   readonly load: () => Promise<void>;
-  /** Asks the client to refresh the scope, then re-reads on success. A retained scope never calls client.refresh (resolves immediately, no state change). */
   readonly requestRefresh: (trigger: CostRefreshTrigger) => Promise<void>;
-  /** Called by a mounted view. First attach: subscribes to client.subscribeUpdates, calls client.watchScope(scope) (every scope, so a reattached update stream invalidates it), loads, and requests an `open` refresh (entry scopes only). Ref-counted: nested attaches share one subscription; the returned release undoes it when the last attacher releases. */
   readonly attach: () => () => void;
-  /** Releases everything (subscription, watch) and drops in-flight results. Safe to call twice. */
   readonly dispose: () => void;
 }
 
@@ -59,12 +48,10 @@ export type CostViewStore<Value> = UseBoundStore<
   StoreApi<CostViewState<Value>>
 >;
 
-/** Generic factory; `read` turns a client result into the value or a problem. */
 export function createCostViewStore<Value>(options: {
   readonly client: CostClient;
   readonly scope: CostScopeRef;
   readonly read: (client: CostClient) => Promise<CostViewResult<Value>>;
-  /** Value's own updatedAt, for the `updatedAt` field. */
   readonly updatedAtOf: (value: Value) => string | null;
 }): CostViewStore<Value> {
   let readGeneration = 0;
@@ -275,8 +262,6 @@ export function createCostViewStore<Value>(options: {
           },
         );
 
-        // Every mounted scope is watched, so a reattached update stream
-        // invalidates it; the host refreshes entry scopes only.
         unwatchScope = options.client.watchScope(options.scope);
 
         void load();

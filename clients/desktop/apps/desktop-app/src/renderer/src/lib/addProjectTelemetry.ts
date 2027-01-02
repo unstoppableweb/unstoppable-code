@@ -3,16 +3,6 @@ import {
   succeedClientOperation,
 } from '@canopy/desktop-instrumentation/client';
 
-/**
- * Add project funnel: `workspace:add_project_dialog_open` when the dialog
- * opens, `workspace:add_project_method_click` when the user picks another way
- * to add, and `workspace:add_project_dialog_cancel` when they close it without
- * adding. Added Code projects emit `workspace:project_update`; Cowork projects
- * emit `cowork:project_update`. Only the fixed method is sent: no names,
- * paths, URLs or organization data.
- */
-
-/** The way to add a project the dialog is showing. */
 export type AddProjectMethod =
   | 'catalog'
   | 'cloud'

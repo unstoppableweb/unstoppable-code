@@ -41,6 +41,11 @@ function existingClaim(
 ): ExistingHookChatClaim {
   let state: HookChatClaimState;
   if (result.status === 'in-progress') state = 'pending';
+  else if (
+    result.operation.status === 'failed' &&
+    result.operation.error?.code === 'core.operation.interrupted'
+  )
+    state = 'interrupted';
   else if (result.status === 'replay-expired') state = 'expired';
   else {
     const outcome = InitiatedWorkHookChatOutcomeSchema.safeParse(
@@ -51,9 +56,7 @@ function existingClaim(
       outcome.success &&
       outcome.data.accepted
         ? 'accepted'
-        : result.operation.error?.code === 'core.operation.interrupted'
-          ? 'interrupted'
-          : 'not_accepted';
+        : 'not_accepted';
   }
   return {
     status: 'already_claimed',
@@ -87,7 +90,6 @@ export interface HookChatClaimRequest {
   scope: { workspaceId: string; worktreeId: string };
 }
 
-/** Start claims remain receipted after their saved outcomes expire. */
 export class HookChatClaims {
   private readonly operations: OperationServicePort;
 

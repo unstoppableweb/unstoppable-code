@@ -20,33 +20,6 @@ import {
 } from './renderer-origin-migration';
 import type { RendererCodeCacheSchemeStatus } from './renderer-code-cache-scheme-status';
 
-/**
- * Per-launch owner of the renderer's origin: `file://` (today's path) or
- * the renderer scheme, behind Settings → Labs → "Open windows
- * faster" (`rendererCodeCacheSchemeEnabled`).
- *
- * - `prepare` runs once, before the first window, and moves origin-keyed
- *   storage when the origin changed since the last launch. With the
- *   setting off on an install that never opted in it does nothing.
- * - `loadWindow` loads every app window, on either origin. It first waits
- *   for `prepare` and for any fallback in flight, so no window loads on an
- *   origin whose storage copy has not finished, and none is open on
- *   `file://` while a copy replaces that origin's storage. Over the scheme
- *   it arms the fail-safe.
- * - The fail-safe: a main frame that fails to load, a rejected load, a
- *   handler error, a renderer process that dies before its page was ready
- *   (or dies again before it recovered), a page that never finishes
- *   loading, or a `#root` that stays empty after loading. Every scheme
- *   window is blanked, storage is copied back to `file://`, the setting is
- *   turned off, and the windows load their `file://` pages. The fallback
- *   turns the setting off because a failure to load is most likely
- *   deterministic (a damaged bundle or an unsupported platform); retrying
- *   every launch would pay two storage copies per launch. The user can turn
- *   it back on in Settings.
- * - `trustedRendererPageUrls` names the two pages IPC trusts: the scheme's
- *   while scheme pages may still be live, then `file://`'s.
- */
-
 export type RendererWindowSurface = 'main' | 'app-advisor';
 
 export interface RendererLoadableContents {
@@ -113,7 +86,6 @@ export type RendererOriginDiagnostic =
     };
 
 export interface RendererOriginControllerOptions {
-  /** The renderer output directory `loadFile` uses. */
   rendererDir: string;
   store: RendererOriginRecordStore;
   createBridge: () => OriginStorageBridge;
@@ -121,44 +93,25 @@ export interface RendererOriginControllerOptions {
     rootDir: string;
     onError: (error: unknown) => void;
   }) => void;
-  /** Loads a window's `file://` page: today's `loadFile` call. */
   loadFile: (target: RendererWindowTarget) => Promise<void>;
-  /** Persists `rendererCodeCacheSchemeEnabled: false`. */
   disableSetting: () => Promise<void>;
-  /** Persists `rendererCodeCacheSchemeEnabled: true`. */
   reenableSetting: () => Promise<void>;
   recordDiagnostic: (event: RendererOriginDiagnostic) => void;
-  readyTimeoutMs?: number;
-  readyPollIntervalMs?: number;
-  /** How long the fallback waits for a scheme window to blank. */
-  blankTimeoutMs?: number;
-  now?: () => Date;
 }
 
 export interface RendererOriginController {
-  /** Starts reading the record early, off the startup critical path. */
   startRecordProbe(): void;
-  /** Decides this launch's origin; call once before the first window. */
   prepare(schemeEnabled: boolean): Promise<RendererOrigin>;
-  current(): RendererOrigin;
-  /**
-   * Loads a window on this launch's origin once no origin change is in
-   * flight; over the scheme it arms the fail-safe for it.
-   */
   loadWindow(target: RendererWindowTarget): Promise<void>;
   trustedRendererPageUrls(): string[];
   status(): RendererCodeCacheSchemeStatus;
-  /** True while a fallback is blanking, copying or reloading windows. */
   fallbackInProgress(): boolean;
-  /** Resolves once a fallback in progress has finished. */
-  whenSettled(): Promise<void>;
 }
 
-const DEFAULT_READY_TIMEOUT_MS = 20_000;
-const DEFAULT_READY_POLL_INTERVAL_MS = 250;
-const DEFAULT_BLANK_TIMEOUT_MS = 5_000;
+const READY_TIMEOUT_MS = 20_000;
+const READY_POLL_INTERVAL_MS = 250;
+const BLANK_TIMEOUT_MS = 5_000;
 
-/** Whether `promise` settles, either way, within `ms`. */
 function settlesWithin(
   promise: Promise<unknown>,
   ms: number,
@@ -174,7 +127,6 @@ function settlesWithin(
 }
 const ERR_ABORTED = -3;
 
-/** How many elements React rendered into the page's root, or 0. */
 const ROOT_PROBE_SCRIPT =
   "document.getElementById('root')?.childElementCount ?? 0";
 
@@ -184,7 +136,6 @@ function pageFor(surface: RendererWindowSurface): string {
     : APP_ADVISOR_RENDERER_PAGE;
 }
 
-/** The URL a window loads over the scheme. */
 export function rendererSchemePageUrl(surface: RendererWindowSurface): string {
   const page = `${RENDERER_SCHEME_ORIGIN}/${pageFor(surface)}`;
   return surface === 'app-advisor'
@@ -213,14 +164,9 @@ function delay(ms: number): Promise<void> {
 export function createRendererOriginController(
   options: RendererOriginControllerOptions,
 ): RendererOriginController {
-  const now = options.now ?? ((): Date => new Date());
-  const readyTimeoutMs = options.readyTimeoutMs ?? DEFAULT_READY_TIMEOUT_MS;
-  const readyPollIntervalMs =
-    options.readyPollIntervalMs ?? DEFAULT_READY_POLL_INTERVAL_MS;
-  const blankTimeoutMs = options.blankTimeoutMs ?? DEFAULT_BLANK_TIMEOUT_MS;
+  const now = (): Date => new Date();
 
   let origin: RendererOrigin = 'file';
-  /** The origin whose pages IPC trusts; lags `origin` during a fallback. */
   let trustedOrigin: RendererOrigin = 'file';
   let fellBack = false;
   let switchBackFailed = false;
@@ -230,9 +176,6 @@ export function createRendererOriginController(
   let fallback: Promise<void> | null = null;
   let fallbackRunning: Promise<void> | null = null;
   let markPrepared: () => void = () => undefined;
-  // Every window load waits for this launch's origin decision. Only
-  // non-dev launches load through the controller, and they all call
-  // `prepare` before the first window.
   const prepared = new Promise<void>((resolve) => {
     markPrepared = resolve;
   });
@@ -255,10 +198,6 @@ export function createRendererOriginController(
     });
   }
 
-  /**
-   * The bridge, or one whose every call rejects when it cannot be created,
-   * so the fallback still records `file://` as authoritative and reloads.
-   */
   function createBridgeOrUnavailable(): OriginStorageBridge {
     try {
       return options.createBridge();
@@ -290,15 +229,10 @@ export function createRendererOriginController(
         const targets = Array.from(schemeTargets.values()).filter(
           (target) => !target.window.isDestroyed(),
         );
-        // Stop the app on the scheme before copying its storage, so nothing
-        // writes to it during the copy. A window that is not verifiably on
-        // about:blank afterwards (the navigation failed, or the renderer is
-        // too hung to finish it in time) has its renderer stopped instead;
-        // the window reloads on file:// afterwards.
         for (const target of targets) {
           await settlesWithin(
             target.window.loadURL('about:blank'),
-            blankTimeoutMs,
+            BLANK_TIMEOUT_MS,
           );
           const contents = target.window.webContents;
           if (!contents.isDestroyed() && contents.getURL() !== 'about:blank') {
@@ -354,37 +288,34 @@ export function createRendererOriginController(
     );
   }
 
-  /** Falls back if the page has not finished loading in time. */
   function armLoadWatchdog(contents: RendererLoadableContents): void {
     const generation = nextGeneration(contents);
     const timer = setTimeout(() => {
       if (isStale(contents, generation)) return;
       void fallBack('renderer-not-ready', 'The page did not finish loading.');
-    }, readyTimeoutMs);
+    }, READY_TIMEOUT_MS);
     timer.unref();
   }
 
-  /** Polls `#root` until React rendered into it, or falls back. */
   async function checkReady(contents: RendererLoadableContents): Promise<void> {
     const generation = nextGeneration(contents);
     let expired = false;
     const deadline = setTimeout(() => {
       expired = true;
-    }, readyTimeoutMs);
+    }, READY_TIMEOUT_MS);
     deadline.unref();
     try {
       while (!expired) {
         if (isStale(contents, generation)) return;
-        // A hung renderer never answers; count that as not ready yet.
         const children = await Promise.race([
           contents.executeJavaScript(ROOT_PROBE_SCRIPT).catch(() => 0),
-          delay(readyPollIntervalMs).then(() => 0),
+          delay(READY_POLL_INTERVAL_MS).then(() => 0),
         ]);
         if (typeof children === 'number' && children > 0) {
           ready.add(contents);
           return;
         }
-        if (!expired) await delay(readyPollIntervalMs);
+        if (!expired) await delay(READY_POLL_INTERVAL_MS);
       }
     } finally {
       clearTimeout(deadline);
@@ -422,9 +353,6 @@ export function createRendererOriginController(
     contents.on('render-process-gone', (_event, details) => {
       if (details.reason === 'clean-exit' || origin !== 'scheme') return;
       if (!schemeTargets.has(target.window)) return;
-      // A page that was working gets the window's normal recovery reload
-      // once; a renderer that dies before its page was ready, or again
-      // before it recovered, cannot run the app over the scheme.
       if (ready.has(contents)) {
         ready.delete(contents);
         return;
@@ -446,8 +374,6 @@ export function createRendererOriginController(
         now,
       });
     } catch (error) {
-      // Never block the first window: an unexpected failure keeps this
-      // launch on today's file:// path.
       origin = 'file';
       options.recordDiagnostic({
         kind: 'migration-failed',
@@ -506,12 +432,9 @@ export function createRendererOriginController(
       }
     },
 
-    current: (): RendererOrigin => origin,
-
     async loadWindow(target: RendererWindowTarget): Promise<void> {
       await prepared;
       while (fallbackRunning) await fallbackRunning;
-      // From here to the load starting, nothing else runs.
       if (target.window.isDestroyed()) return;
       if (origin !== 'scheme') {
         await options.loadFile(target);
@@ -544,7 +467,5 @@ export function createRendererOriginController(
     }),
 
     fallbackInProgress: (): boolean => fallbackRunning !== null,
-
-    whenSettled: (): Promise<void> => fallback ?? Promise.resolve(),
   };
 }

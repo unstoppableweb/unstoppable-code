@@ -1,14 +1,3 @@
-/**
- * Desktop-renderer transcript parser.
- *
- * The parser core, reducer, and transcript types now live in the browser-safe
- * `@canopy/agent-transcript` package so the hosted web run viewer (CAN-396) can
- * reuse the exact same projection. This module is the thin desktop adapter over
- * that package: it injects the desktop's full-fidelity model resolver and adds
- * the renderer-only display-message shaping (`mergeToolResults` /
- * `reorderMessagesForDisplay`) that depends on renderer components and so cannot
- * live in the neutral package.
- */
 import {
   parseAgentTranscriptLines as parseAgentTranscriptLinesCore,
   setTranscriptModelResolver,
@@ -40,19 +29,17 @@ export {
   createEmptyTranscriptReducerState,
   deriveCurrentTaskTodosFromMessages,
   deriveCurrentTodosFromMessages,
+  parseAgentTranscriptLinesIncremental,
   pauseOpenTurnTimer,
   pauseTurnTimerBlock,
   resumePausedTurnTimer,
   resumeTurnTimerBlock,
+  type TranscriptParseCache,
   type TranscriptParseOptions,
   type TranscriptReducerOptions,
   type TranscriptReducerState,
 } from '@canopy/agent-transcript';
 
-// Inject the desktop's real model metadata (populated from package.json via
-// `initModelAliases`) so model-change markers and context-window tracking keep
-// full fidelity. Hosts that never import this module (e.g. the web run viewer)
-// fall back to the package's identity resolver. Idempotent module-load effect.
 setTranscriptModelResolver({
   resolveModelAlias,
   resolveKnownModel,
@@ -64,10 +51,6 @@ setTranscriptModelResolver({
       : getModelContextWindow(model),
 });
 
-/**
- * Renderer parse result: the neutral core plus the renderer-only
- * `displayMessages` shaping used by the chat/activity views.
- */
 export interface ParsedTranscript extends CoreParsedTranscript {
   displayMessages: DisplayMessage[];
 }

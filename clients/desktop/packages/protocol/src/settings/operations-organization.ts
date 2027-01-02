@@ -145,6 +145,7 @@ import {
   StoredProjectConnectorSetupSchema,
   StoredProjectRecommendedConnectorSetupSchema,
 } from '../canopy-core/core/catalog/capability-setup';
+import { IssueTrackerConnectionSchema } from '../canopy-core/core/integration/issue-tracker-provider-id';
 import {
   CatalogOrganizationRecommendedConnectorsListResultSchema,
   CatalogRecommendedConnectorCandidatesParamsSchema,
@@ -174,28 +175,6 @@ import {
   SharedConnectionUsageListParamsSchema,
   SharedConnectionUsageListResultSchema,
 } from '../canopy-core/core/integration/shared-connections';
-
-/**
- * The organization half of the hosted settings operation table: one entry per
- * non-financial call the organization pages make today (`team-api.ts`, the
- * member-profile, memory-explorer and digest clients, the
- * invite routes, and the Personal-to-team promotion route).
- *
- * Paths are relative to the backend origin and include `/api`; web executes
- * an entry through `fetchBackendUrl(path without '/api')`, desktop main
- * through the isolated settings session.
- *
- * Deliberately absent (financial; web-only behind `inlineCheckout`):
- * `billing/setup-intent`, `billing/payment-method` (confirm and delete),
- * `billing/credits/top-up` and the `billing/credits/auto-top-up` mutation. The
- * automatic top-up SETTINGS are read through `organization.billing.credits`
- * (`CreditsSummary.autoTopUp`).
- *
- * Not table entries: the feed SSE stream (a `settings.subscribe` scope, see
- * `events.ts`), the organization invoice detail (no API route exists; it is
- * served only by `settings.pageData`), and Personal project conversion (a
- * desktop-local orchestration over the existing upgrade IPC).
- */
 
 const ORGANIZATIONS_PATH = '/api/account/organizations';
 const INVITES_PATH = '/api/account/invites';
@@ -243,11 +222,6 @@ function memoryExplorerPath(organizationId: string, suffix: string): string {
   return organizationPath(organizationId, `/memory-explorer${suffix}`);
 }
 
-/**
- * The organization's project defaults (CAN-6237): a compatibility route over
- * the service behind `core.catalog.organizationDefaults.*`. Desktop main
- * answers these two entries through that web core operation instead.
- */
 function organizationProjectDefaultsPath(organizationId: string): string {
   return `/api/v1/settings/organization/${settingsPathSegment(organizationId)}/project-defaults`;
 }
@@ -259,28 +233,13 @@ function organizationRecommendedConnectorsPath(
   return `/api/v1/settings/organization/${settingsPathSegment(organizationId)}/recommended-connectors${suffix}`;
 }
 
-/**
- * Server codes a refused organization defaults or project setup save
- * carries, on both hosts: the stored setup changed since it was read (409),
- * or an item is not the organization's (400).
- */
 export const CAPABILITY_SETUP_REVISION_CONFLICT_CODE = 'revision_conflict';
 export const CAPABILITY_SETUP_INVALID_ITEM_CODE = 'invalid_item';
 
-/**
- * An organization project's shared setup (CAN-6239): a compatibility route
- * over the service behind `core.catalog.projectSetup.*`. Desktop main
- * answers these entries through that web core operation instead.
- */
 function projectSetupPath(projectId: string): string {
   return `/api/v1/settings/projects/${settingsPathSegment(projectId)}/setup`;
 }
 
-/**
- * The organization's connections (CAN-6245): a compatibility route over the
- * service behind `core.integration.sharedConnection.*`. Desktop main answers
- * these entries through those web core operations instead.
- */
 function organizationConnectionsPath(
   organizationId: string,
   suffix = '',
@@ -288,7 +247,6 @@ function organizationConnectionsPath(
   return `/api/v1/settings/organization/${settingsPathSegment(organizationId)}/connections${suffix}`;
 }
 
-/** A candidates page's search and paging, as query parameters. */
 const recommendedConnectorCandidatesPage = {
   query: CatalogRecommendedConnectorCandidatesParamsSchema.shape.query,
   cursor: CatalogRecommendedConnectorCandidatesParamsSchema.shape.cursor,
@@ -307,7 +265,6 @@ const idempotencyKeyField = {
   idempotencyKey: z.string().min(1).max(512),
 };
 
-/** An organization's AI gateway list (CAN-10011). */
 function organizationAiGatewaysPath(
   organizationId: string,
   gatewayId?: string,
@@ -323,11 +280,6 @@ function cloudGatewayKeyPath(organizationId: string): string {
   return `/api/v1/settings/ai-gateway/organization/${settingsPathSegment(organizationId)}/cloud-key`;
 }
 
-/**
- * Organization transcripts (docs/organization-transcripts.md): compatibility
- * routes over the service behind `core.organizationTranscripts.*`. Desktop
- * main resolves these through the web core as the signed-in account.
- */
 function organizationTranscriptsPath(
   organizationId: string,
   suffix: string,
@@ -339,11 +291,6 @@ function get(path: string): SettingsOperationRequest {
   return { method: 'GET', path };
 }
 
-/**
- * The quarantine object path the upload-url route returned. The routes
- * answer `{ filePath, uploadUrl }`; `objectKey` is accepted for symmetry with
- * the generic signed-upload shape.
- */
 function signedUploadFilePath(signed: SettingsSignedUpload): string {
   const filePath: unknown = signed['filePath'];
   if (typeof filePath === 'string' && filePath.length > 0) return filePath;
@@ -351,14 +298,11 @@ function signedUploadFilePath(signed: SettingsSignedUpload): string {
   throw new Error('The signed upload response has no object path.');
 }
 
-/* -------------------------------------------------------------------------- */
-/* Shared input pieces                                                         */
-/* -------------------------------------------------------------------------- */
-
 const organizationIdField = { organizationId: settingsRouteIdSchema };
 const organizationInputSchema = z.strictObject(organizationIdField);
 const cloudGatewayKeyStatusSchema = z.looseObject({
   status: z.enum(['none', 'saved', 'rejected', 'stale_url']),
+  gatewayId: z.uuid().nullable().optional(),
 });
 const cursorSchema = z.string().min(1).max(2048);
 const transcriptSessionFilterInput = OrgTranscriptSessionsListParamsSchema.omit(
@@ -448,18 +392,9 @@ const botModeSchema = z.enum(BOT_MODES);
 
 const modelIdListSchema = z.array(z.string().min(1).max(256)).max(2000);
 
-/**
- * Policies-subtab PATCH fields. Every field is optional and independent, as
- * the config route requires: callers send only what they change. Saves that
- * the server diffs as a whole (the model gateway) or that mark a reviewed
- * catalog (blocked models) send their companion fields exactly as
- * `team-api.ts` does today.
- */
 const policiesUpdateFields = {
   allowExternalContainerSharing: z.boolean().optional(),
-  /** Live share outside the organization (CAN-10166). */
   allowExternalLiveSharing: z.boolean().optional(),
-  /** Public shared artifact links for this organization (CAN-8016). */
   allowPublicArtifactSharing: z.boolean().optional(),
   enforceMemberDataSharing: z.boolean().optional(),
   enforcedSync: enforcedSyncScopesInputSchema.optional(),
@@ -479,16 +414,11 @@ const policiesUpdateFields = {
   prohibitMemberSessionReplay: z.boolean().optional(),
   prohibitMemberActiveUseSignal: z.boolean().optional(),
   prohibitMemberFeatureFlagIdentity: z.boolean().optional(),
-  /** Bot modes (CAN-10152): a known id sets it, `null` clears it. */
   botDefaultMode: botModeSchema.nullable().optional(),
   botMaxMode: botModeSchema.nullable().optional(),
 };
 
 const POLICY_FIELD_NAMES = Object.keys(policiesUpdateFields);
-
-/* -------------------------------------------------------------------------- */
-/* Result shapes                                                               */
-/* -------------------------------------------------------------------------- */
 
 const nullableString = z.string().nullable();
 
@@ -561,7 +491,6 @@ const modelCatalogSchema = settingsDtoSchema<{
   models: OrgModelCatalogEntry[];
 }>(z.looseObject({ models: z.array(orgModelCatalogEntryShape) }));
 
-/** Lenient feed-item frame check, mirroring `isFeedItem` in `team-api.ts`. */
 const feedItemShape = z.looseObject({
   id: z.string(),
   type: z.enum(FEED_ITEM_TYPES),
@@ -598,7 +527,6 @@ const worktreeSummaryHistorySchema =
     }),
   );
 
-/** One page of a member-profile list (`{ data, nextCursor }`). */
 export interface OrganizationMemberListPage<T> {
   data: T[];
   nextCursor: string | null;
@@ -640,7 +568,6 @@ const orgProjectSummaryShape = z.looseObject({
       verification: z.enum(['VERIFIED', 'STALE', 'UNVERIFIED']),
     })
     .nullable(),
-  // DELETED is a legal lifecycle outcome even though catalogs omit it.
   state: z.enum(['ACTIVE', 'ARCHIVED', 'DELETED']),
   revision: z.number().int(),
   authorizationVersion: z.number().int(),
@@ -760,10 +687,6 @@ const digestSharingResultSchema = settingsDtoSchema<{
   }),
 );
 
-/* -------------------------------------------------------------------------- */
-/* The table                                                                   */
-/* -------------------------------------------------------------------------- */
-
 export const ORGANIZATION_SETTINGS_OPERATIONS = {
   'organization.settings.ai-gateway.connect': defineSettingsWrite({
     transport: 'backend',
@@ -775,9 +698,6 @@ export const ORGANIZATION_SETTINGS_OPERATIONS = {
       body: input,
     }),
   }),
-  // An organization's gateway list (CAN-10011), for an owner or admin. The
-  // flat `modelGateway*` policy fields keep reading and writing the default
-  // gateway, the list's first.
   'organization.settings.ai-gateways.list': defineSettingsRead({
     transport: 'backend',
     input: organizationInputSchema,
@@ -845,9 +765,6 @@ export const ORGANIZATION_SETTINGS_OPERATIONS = {
       body,
     }),
   }),
-  // The member's own key for cloud chats (CAN-5809). Personal uses these too,
-  // with the Personal organization's id, so a key is never saved into a
-  // Personal promoted since the page loaded. Responses carry status only.
   'organization.settings.ai-gateway.cloud-key.read': defineSettingsRead({
     transport: 'backend',
     input: organizationInputSchema,
@@ -859,16 +776,10 @@ export const ORGANIZATION_SETTINGS_OPERATIONS = {
     input: z.strictObject({
       ...organizationIdField,
       apiKey: z.string().min(1).max(4096),
-      /** The gateway the key was entered for; a different stored one refuses before the probe. */
       expectedBaseUrl: z
         .string()
         .max(MODEL_GATEWAY_MAX_BASE_URL_LENGTH)
         .optional(),
-      /**
-       * The gateway in the owner's list the key was entered for (CAN-10012).
-       * Cloud chats use the default; a key entered for another gateway, even
-       * one at the same URL, refuses before the probe.
-       */
       expectedGatewayId: z.uuid().optional(),
     }),
     result: cloudGatewayKeyStatusSchema,
@@ -895,7 +806,6 @@ export const ORGANIZATION_SETTINGS_OPERATIONS = {
       path: cloudGatewayKeyPath(input.organizationId),
     }),
   }),
-  /* Organizations list, lifecycle, and branding --------------------------- */
 
   'organization.list': defineSettingsRead({
     transport: 'backend',
@@ -950,12 +860,6 @@ export const ORGANIZATION_SETTINGS_OPERATIONS = {
       path: organizationPath(input.organizationId, '/leave'),
     }),
   }),
-  /**
-   * Upload a new organization logo: sign (`logo/upload-url`), PUT the bytes
-   * to the signed URL with `Content-Type` equal to `mimeType` and no account
-   * credentials, then commit (`logo/commit`), which moderates (422 on
-   * failure) and returns the refreshed detail.
-   */
   'organization.logo.upload': defineSettingsWrite({
     transport: 'upload',
     input: z.strictObject({
@@ -996,13 +900,6 @@ export const ORGANIZATION_SETTINGS_OPERATIONS = {
     }),
   }),
 
-  /* Personal-to-team promotion and invitations ---------------------------- */
-
-  /**
-   * Promote the viewer's Personal organization to a team. Desktop main
-   * dispatches this through the existing promotion orchestration in
-   * `services/personal-organization-upgrade.ts`.
-   */
   'organization.promote': defineSettingsWrite({
     transport: 'backend',
     input: UpgradePersonalOrganizationRequestSchema,
@@ -1013,11 +910,6 @@ export const ORGANIZATION_SETTINGS_OPERATIONS = {
       body: input,
     }),
   }),
-  /**
-   * Invite a member. For an ACTIVE per-seat paid organization the server
-   * charges the prorated seat before the invitation stands; the seat quote
-   * that confirms that charge is financial and web-only.
-   */
   'organization.members.invite': defineSettingsWrite({
     transport: 'backend',
     input: z.strictObject({
@@ -1040,7 +932,6 @@ export const ORGANIZATION_SETTINGS_OPERATIONS = {
       },
     }),
   }),
-  /** Read-only reconciliation after a lost invite response; never sends email. */
   'organization.invitations.status': defineSettingsRead({
     transport: 'backend',
     input: z.strictObject({
@@ -1056,7 +947,6 @@ export const ORGANIZATION_SETTINGS_OPERATIONS = {
         }),
       ),
   }),
-  /** Outgoing invites in the selected organization, authorized by the server. */
   'organization.invitations.list': defineSettingsRead({
     transport: 'backend',
     input: z.strictObject({
@@ -1086,7 +976,6 @@ export const ORGANIZATION_SETTINGS_OPERATIONS = {
       path: `${organizationPath(input.organizationId)}/invites/${settingsPathSegment(input.inviteId)}`,
     }),
   }),
-  /** Invitations addressed to the viewer (Organizations list). */
   'organization.invitations.incoming': defineSettingsRead({
     transport: 'backend',
     input: settingsEmptyInputSchema,
@@ -1106,8 +995,6 @@ export const ORGANIZATION_SETTINGS_OPERATIONS = {
       body: { action: input.action },
     }),
   }),
-
-  /* Members ---------------------------------------------------------------- */
 
   'organization.members.updateRole': defineSettingsWrite({
     transport: 'backend',
@@ -1146,7 +1033,6 @@ export const ORGANIZATION_SETTINGS_OPERATIONS = {
       body: { enabled: input.enabled },
     }),
   }),
-  /** Set a member's org-scoped display name, or clear the avatar override. */
   'organization.members.profile.update': defineSettingsWrite({
     transport: 'backend',
     input: z
@@ -1170,7 +1056,6 @@ export const ORGANIZATION_SETTINGS_OPERATIONS = {
       },
     }),
   }),
-  /** Same signed flow and limits as the organization logo. */
   'organization.members.profile.avatar.upload': defineSettingsWrite({
     transport: 'upload',
     input: z.strictObject({
@@ -1277,7 +1162,6 @@ export const ORGANIZATION_SETTINGS_OPERATIONS = {
         ),
       ),
   }),
-  /** Digests the viewer may see on a member's profile (`{ items }`). */
   'organization.members.digests': defineSettingsRead({
     transport: 'backend',
     input: memberInputSchema,
@@ -1285,8 +1169,6 @@ export const ORGANIZATION_SETTINGS_OPERATIONS = {
     request: (input) =>
       get(memberPath(input.organizationId, input.userId, '/digests')),
   }),
-
-  /* Teams (sub-teams) ------------------------------------------------------- */
 
   'organization.teams.create': defineSettingsWrite({
     transport: 'backend',
@@ -1339,12 +1221,6 @@ export const ORGANIZATION_SETTINGS_OPERATIONS = {
     }),
   }),
 
-  /* Feed --------------------------------------------------------------------- */
-
-  /**
-   * One page of the activity feed. Filters are re-sent with every cursor so
-   * server-side narrowing stays consistent across pages.
-   */
   'organization.feed.page': defineSettingsRead({
     transport: 'backend',
     input: z.strictObject({
@@ -1371,7 +1247,6 @@ export const ORGANIZATION_SETTINGS_OPERATIONS = {
         }),
       ),
   }),
-  /** One feed item with its surrounding window, for permalinks. */
   'organization.feed.item': defineSettingsRead({
     transport: 'backend',
     input: z.strictObject({
@@ -1408,8 +1283,6 @@ export const ORGANIZATION_SETTINGS_OPERATIONS = {
       ),
   }),
 
-  /* Statistics ---------------------------------------------------------------- */
-
   'organization.statistics.usage': defineSettingsRead({
     transport: 'backend',
     input: z
@@ -1442,7 +1315,6 @@ export const ORGANIZATION_SETTINGS_OPERATIONS = {
         ),
       ),
   }),
-  /** The viewer's own data-sharing evidence for the organization (CAN-3383). */
   'organization.dataSharing.viewer': defineSettingsRead({
     transport: 'backend',
     input: organizationInputSchema,
@@ -1451,15 +1323,12 @@ export const ORGANIZATION_SETTINGS_OPERATIONS = {
       get(organizationPath(input.organizationId, '/data-sharing')),
   }),
 
-  /* Settings: configuration, policies, usage ----------------------------------- */
-
   'organization.settings.config': defineSettingsRead({
     transport: 'backend',
     input: organizationInputSchema,
     result: organizationConfigDetailSchema,
     request: (input) => get(organizationPath(input.organizationId, '/config')),
   }),
-  /** Usage subtab: minimum role that may view Statistics. */
   'organization.settings.usage.update': defineSettingsWrite({
     transport: 'backend',
     input: z.strictObject({
@@ -1473,7 +1342,6 @@ export const ORGANIZATION_SETTINGS_OPERATIONS = {
       body: { usageStatsMinRole: input.usageStatsMinRole },
     }),
   }),
-  /** Policies subtab: sharing enforcement, model access, model gateway. */
   'organization.settings.policies.update': defineSettingsWrite({
     maxInputBytes: 512 * 1024,
     transport: 'backend',
@@ -1495,11 +1363,6 @@ export const ORGANIZATION_SETTINGS_OPERATIONS = {
       body,
     }),
   }),
-  /**
-   * Project defaults subtab (CAN-6237): the skills and plugins every project
-   * gets, and the organization's own items an owner or admin can mark. The
-   * results are `core.catalog.organizationDefaults.get` / `.update`'s.
-   */
   'organization.settings.projectDefaults': defineSettingsRead({
     transport: 'backend',
     input: organizationInputSchema,
@@ -1507,10 +1370,6 @@ export const ORGANIZATION_SETTINGS_OPERATIONS = {
     request: (input) =>
       get(organizationProjectDefaultsPath(input.organizationId)),
   }),
-  /**
-   * Replaces the whole defaults list at the revision read; another revision
-   * refuses with 409 `revision_conflict`. The key replays a committed write.
-   */
   'organization.settings.projectDefaults.update': defineSettingsWrite({
     transport: 'backend',
     input: z.strictObject({
@@ -1519,27 +1378,19 @@ export const ORGANIZATION_SETTINGS_OPERATIONS = {
       items: z
         .array(CapabilitySetupItemRefSchema)
         .max(CAPABILITY_SETUP_ITEM_LIMIT),
-      /** The default connections (CAN-6246); absent leaves them unchanged. */
       connectors: z
         .array(CapabilitySetupConnectorRefSchema)
         .max(CAPABILITY_SETUP_ITEM_LIMIT)
         .optional(),
-      /**
-       * The connectors recommended to every project (CAN-8460); absent
-       * leaves them unchanged.
-       */
       recommendedConnectors: z
         .array(CapabilitySetupRecommendedConnectorRefSchema)
         .max(CAPABILITY_SETUP_RECOMMENDED_CONNECTOR_LIMIT)
         .optional(),
-      /**
-       * The Bots suggested to every member (CAN-9817); absent leaves them
-       * unchanged.
-       */
       suggestedBots: z
         .array(CapabilitySetupSuggestedBotRefSchema)
         .max(CAPABILITY_SETUP_SUGGESTED_BOT_LIMIT)
         .optional(),
+      issueTracker: IssueTrackerConnectionSchema.nullable().optional(),
       idempotencyKey: z.string().min(1).max(512),
     }),
     result: CatalogOrganizationDefaultsUpdateResultSchema,
@@ -1549,11 +1400,6 @@ export const ORGANIZATION_SETTINGS_OPERATIONS = {
       body,
     }),
   }),
-  /**
-   * The catalog servers an owner or admin may recommend to every project
-   * (CAN-8460): `core.catalog.recommendedConnectors.candidates`'s result for
-   * the organization scope.
-   */
   'organization.settings.projectDefaults.recommendedConnectorCandidates':
     defineSettingsRead({
       transport: 'backend',
@@ -1570,11 +1416,6 @@ export const ORGANIZATION_SETTINGS_OPERATIONS = {
           ),
         ),
     }),
-  /**
-   * Every recommended connector across the organization and its active,
-   * organization-visible projects (owners and admins). The result is
-   * `core.catalog.recommendedConnectors.organization.list`'s.
-   */
   'organization.settings.recommendedConnectors': defineSettingsRead({
     transport: 'backend',
     input: z.strictObject({
@@ -1594,11 +1435,6 @@ export const ORGANIZATION_SETTINGS_OPERATIONS = {
         ),
       ),
   }),
-  /**
-   * Sets where one connector is recommended across the organization: every
-   * project or chosen ones, with per-project changes, in one transaction
-   * (`core.catalog.recommendedConnectors.projects.update`).
-   */
   'organization.settings.recommendedConnectors.projects': defineSettingsWrite({
     transport: 'backend',
     maxInputBytes: 256 * 1024,
@@ -1627,7 +1463,6 @@ export const ORGANIZATION_SETTINGS_OPERATIONS = {
       body,
     }),
   }),
-  /* Organization transcripts (owners only) ------------------------------ */
   'organization.transcripts.sessions': defineSettingsRead({
     transport: 'backend',
     input: transcriptSessionFilterInput.extend({
@@ -1644,7 +1479,6 @@ export const ORGANIZATION_SETTINGS_OPERATIONS = {
         ),
       ),
   }),
-  /** One page of a session's transcript; the first page records a view. */
   'organization.transcripts.session': defineSettingsRead({
     transport: 'backend',
     input: z.strictObject({
@@ -1700,11 +1534,6 @@ export const ORGANIZATION_SETTINGS_OPERATIONS = {
         ),
       ),
   }),
-  /**
-   * Queues an export. Refusals carry `core.organizationTranscripts.exports.*`
-   * codes: `tooLarge` (422, with `details.sessionCount`), `activeExportExists`
-   * (409), `rateLimited` (429). The key replays a committed request.
-   */
   'organization.transcripts.exports.create': defineSettingsWrite({
     transport: 'backend',
     input: transcriptExportRequestInput.extend({
@@ -1717,7 +1546,6 @@ export const ORGANIZATION_SETTINGS_OPERATIONS = {
       body,
     }),
   }),
-  /** Deletes a Ready, Failed or Expired export; a preparing one refuses with 409. */
   'organization.transcripts.exports.delete': defineSettingsWrite({
     transport: 'backend',
     input: z.strictObject({
@@ -1735,28 +1563,12 @@ export const ORGANIZATION_SETTINGS_OPERATIONS = {
       body: { idempotencyKey },
     }),
   }),
-  /**
-   * An organization project's shared setup (CAN-6239): its organization
-   * defaults, its own additions and the defaults it switched off, what every
-   * member gets with each item's source, and whether the caller may change
-   * it. The results are `core.catalog.projectSetup.get` / `.update`'s.
-   */
   'organization.projects.setup': defineSettingsRead({
     transport: 'backend',
     input: z.strictObject({ projectId: settingsRouteIdSchema }),
     result: CatalogProjectSetupGetResultSchema,
     request: (input) => get(projectSetupPath(input.projectId)),
   }),
-  /**
-   * Replaces the project's additions, switched-off defaults and dismissed
-   * recommendations at the revision read; another revision refuses with 409
-   * `revision_conflict`. The key replays a committed write.
-   */
-  /**
-   * The catalog servers a project setup editor may recommend for this project
-   * (CAN-8460): `core.catalog.recommendedConnectors.candidates`'s result for
-   * the project scope.
-   */
   'organization.projects.setup.recommendedConnectorCandidates':
     defineSettingsRead({
       transport: 'backend',
@@ -1788,17 +1600,10 @@ export const ORGANIZATION_SETTINGS_OPERATIONS = {
       dismissedRecommendations: z
         .array(z.string().min(1).max(1024))
         .max(CAPABILITY_SETUP_DISMISSED_RECOMMENDATION_LIMIT),
-      /**
-       * The project's connections and their tool limits (CAN-6246,
-       * CAN-6248); absent leaves them unchanged.
-       */
       connectors: StoredProjectConnectorSetupSchema.optional(),
-      /**
-       * The project's recommended connectors (CAN-8460); absent leaves them
-       * unchanged.
-       */
       recommendedConnectors:
         StoredProjectRecommendedConnectorSetupSchema.optional(),
+      issueTracker: IssueTrackerConnectionSchema.nullable().optional(),
       idempotencyKey: z.string().min(1).max(512),
     }),
     result: CatalogProjectSetupUpdateResultSchema,
@@ -1808,28 +1613,17 @@ export const ORGANIZATION_SETTINGS_OPERATIONS = {
       body,
     }),
   }),
-  /**
-   * Connectors subtab (CAN-6245): the connections the organization holds and
-   * the catalog servers an owner or admin can connect. The results are
-   * `core.integration.sharedConnection.*`'s.
-   */
   'organization.settings.connections': defineSettingsRead({
     transport: 'backend',
     input: organizationInputSchema,
     result: SharedConnectionListResultSchema,
     request: (input) => get(organizationConnectionsPath(input.organizationId)),
   }),
-  /**
-   * Every tool an organization connection's server offers, for a project's
-   * tool limit (CAN-6248). The result is
-   * `core.integration.sharedConnection.tools`'s.
-   */
   'organization.settings.connections.tools': defineSettingsRead({
     transport: 'backend',
     input: z.strictObject({
       ...organizationIdField,
       ...connectionIdField,
-      /** A project the caller is on, for an automation's writes (CAN-6252). */
       projectId: z.string().min(1).max(128).optional(),
     }),
     result: SharedConnectionToolsResultSchema,
@@ -1844,11 +1638,6 @@ export const ORGANIZATION_SETTINGS_OPERATIONS = {
         ),
       ),
   }),
-  /**
-   * The uses of the organization's connections (CAN-6249), newest first,
-   * filtered and a page at a time. The result is
-   * `core.integration.sharedConnection.usage.list`'s.
-   */
   'organization.settings.connectionUsage': defineSettingsRead({
     transport: 'backend',
     input: SharedConnectionUsageListParamsSchema,
@@ -1861,7 +1650,6 @@ export const ORGANIZATION_SETTINGS_OPERATIONS = {
         ),
       ),
   }),
-  /** Starts a fresh sign-in as the organization for a catalog server. */
   'organization.settings.connections.connect': defineSettingsWrite({
     transport: 'backend',
     input: z.strictObject({
@@ -1869,7 +1657,6 @@ export const ORGANIZATION_SETTINGS_OPERATIONS = {
       serverKey: z.string().min(1).max(512),
       label: z.string().min(1).max(80).optional(),
       returnTo: z.string().min(1).max(2048).optional(),
-      /** Adds the new connection to this project (CAN-6251). */
       projectId: z.string().min(1).max(128).optional(),
       ...idempotencyKeyField,
     }),
@@ -1880,7 +1667,6 @@ export const ORGANIZATION_SETTINGS_OPERATIONS = {
       body,
     }),
   }),
-  /** Signs an organization connection in again. */
   'organization.settings.connections.reconnect': defineSettingsWrite({
     transport: 'backend',
     input: z.strictObject({
@@ -1899,7 +1685,6 @@ export const ORGANIZATION_SETTINGS_OPERATIONS = {
       body,
     }),
   }),
-  /** Drops an organization connection's sign-in; it stays listed. */
   'organization.settings.connections.disconnect': defineSettingsWrite({
     transport: 'backend',
     input: z.strictObject({
@@ -1917,14 +1702,8 @@ export const ORGANIZATION_SETTINGS_OPERATIONS = {
       body,
     }),
   }),
-  /**
-   * Sets where an organization connection is used: every project or the
-   * chosen ones, with the caller's per-project changes, in one transaction
-   * (`core.integration.sharedConnection.projects.update`).
-   */
   'organization.settings.connections.projects': defineSettingsWrite({
     transport: 'backend',
-    // 2048 changes of about 80 bytes each, as the web route accepts.
     maxInputBytes: 256 * 1024,
     input: z.strictObject({
       ...organizationIdField,
@@ -1944,7 +1723,6 @@ export const ORGANIZATION_SETTINGS_OPERATIONS = {
       body,
     }),
   }),
-  /** Deletes an organization connection and its bindings everywhere. */
   'organization.settings.connections.remove': defineSettingsWrite({
     transport: 'backend',
     input: z.strictObject({
@@ -1962,14 +1740,12 @@ export const ORGANIZATION_SETTINGS_OPERATIONS = {
       body,
     }),
   }),
-  /** The catalog the model policy is expressed against (authenticated). */
   'organization.settings.modelCatalog': defineSettingsRead({
     transport: 'backend',
     input: settingsEmptyInputSchema,
     result: modelCatalogSchema,
     request: () => get(MODEL_CATALOG_PATH),
   }),
-  /** Usage subtab: provider subscription pricing used for cost estimates. */
   'organization.settings.subscriptionPricing': defineSettingsRead({
     transport: 'backend',
     input: organizationInputSchema,
@@ -1991,7 +1767,6 @@ export const ORGANIZATION_SETTINGS_OPERATIONS = {
       body: { planKey: input.planKey, monthlyPriceUsd: input.monthlyPriceUsd },
     }),
   }),
-  /** Policies subtab: per-member organization-memory participation. */
   'organization.settings.memoryParticipation': defineSettingsRead({
     transport: 'backend',
     input: organizationInputSchema,
@@ -2000,13 +1775,6 @@ export const ORGANIZATION_SETTINGS_OPERATIONS = {
       get(organizationPath(input.organizationId, '/memory/participation')),
   }),
 
-  /* GitHub connection and repositories ---------------------------------------- */
-
-  /**
-   * Start the org GitHub App install. The route sets a signed-nonce cookie on
-   * the CALLING session and returns the install URL; the install callback
-   * must arrive with that cookie.
-   */
   'organization.github.connect': defineSettingsWrite({
     transport: 'backend',
     input: organizationInputSchema,
@@ -2025,9 +1793,7 @@ export const ORGANIZATION_SETTINGS_OPERATIONS = {
       path: gitHubPath(input.organizationId, '/connect'),
     }),
   }),
-  /** Code review approval policy (shared with the other scope). */
   ...organizationReviewApprovalOperations(),
-  /** Repository picker over the org GitHub App installation (CAN-2945). */
   'organization.github.repositories': defineSettingsRead({
     transport: 'backend',
     input: z.strictObject({
@@ -2047,7 +1813,6 @@ export const ORGANIZATION_SETTINGS_OPERATIONS = {
         ),
       ),
   }),
-  /** Projects tab admin Repositories list (CAN-3414). */
   'organization.repositories.list': defineSettingsRead({
     transport: 'backend',
     input: z.strictObject({
@@ -2067,7 +1832,6 @@ export const ORGANIZATION_SETTINGS_OPERATIONS = {
         ),
       ),
   }),
-  /** "Refresh from GitHub": run seeding now. */
   'organization.repositories.refresh': defineSettingsWrite({
     transport: 'backend',
     input: organizationInputSchema,
@@ -2100,9 +1864,6 @@ export const ORGANIZATION_SETTINGS_OPERATIONS = {
     }),
   }),
 
-  /* Projects ---------------------------------------------------------------------- */
-
-  /** Management view: full definitions with grants. */
   'organization.projects.list': defineSettingsRead({
     transport: 'backend',
     input: pagedInputSchema,
@@ -2121,7 +1882,6 @@ export const ORGANIZATION_SETTINGS_OPERATIONS = {
         ),
       ),
   }),
-  /** Member view: the catalog rows the viewer can use. */
   'organization.projects.memberList': defineSettingsRead({
     transport: 'backend',
     input: pagedInputSchema,
@@ -2247,12 +2007,6 @@ export const ORGANIZATION_SETTINGS_OPERATIONS = {
     }),
   }),
 
-  /* Memory explorer -------------------------------------------------------------- */
-
-  /**
-   * One page of facts. A non-empty `q` switches the route to ranked search,
-   * which is metered (429/503 with `Retry-After`) and returns no cursor.
-   */
   'organization.memory.facts': defineSettingsRead({
     transport: 'backend',
     input: z.strictObject({
@@ -2297,7 +2051,6 @@ export const ORGANIZATION_SETTINGS_OPERATIONS = {
         ),
       ),
   }),
-  /** Fact details for a graph selection (`?ids=a,b`). */
   'organization.memory.factsBatch': defineSettingsRead({
     transport: 'backend',
     input: z.strictObject({
@@ -2315,7 +2068,6 @@ export const ORGANIZATION_SETTINGS_OPERATIONS = {
         ),
       ),
   }),
-  /** The transcript behind one fact source (fact detail page). */
   'organization.memory.factSource': defineSettingsRead({
     transport: 'backend',
     input: z.strictObject({
@@ -2397,15 +2149,10 @@ export const ORGANIZATION_SETTINGS_OPERATIONS = {
     request: (input) =>
       get(memoryExplorerPath(input.organizationId, '/config')),
   }),
-  /**
-   * "What would the agent see" for a query. A POST that reads nothing it
-   * writes: idempotent and safe to retry, but metered (429).
-   */
   'organization.memory.previewSearch': defineSettingsRead({
     transport: 'backend',
     input: z.strictObject({
       ...organizationIdField,
-      // The preview route accepts the same length the preview UI truncates to.
       query: z.string().trim().min(1).max(MAX_PREVIEW_QUERY_LENGTH),
     }),
     result: explorerRetrievalPreviewSchema,
@@ -2415,8 +2162,6 @@ export const ORGANIZATION_SETTINGS_OPERATIONS = {
       body: { query: input.query },
     }),
   }),
-
-  /* Digests ------------------------------------------------------------------------ */
 
   'organization.digests.list': defineSettingsRead({
     transport: 'backend',
@@ -2439,10 +2184,6 @@ export const ORGANIZATION_SETTINGS_OPERATIONS = {
         ),
       ),
   }),
-  /**
-   * Request an on-demand organization digest (editors). Spends AI credits; a
-   * 402 `insufficient_credits` is a refusal, never a payment prompt.
-   */
   'organization.digests.request': defineSettingsWrite({
     transport: 'backend',
     input: z.strictObject({
@@ -2510,19 +2251,12 @@ export const ORGANIZATION_SETTINGS_OPERATIONS = {
     }),
   }),
 
-  /* Billing: non-payment reads -------------------------------------------------- */
-
-  /**
-   * Plan, trial, seats, next billing, cached card display and coverage.
-   * Member-viewable server-side; the Billing subtab is OWNER/ADMIN.
-   */
   'organization.billing.summary': defineSettingsRead({
     transport: 'backend',
     input: organizationInputSchema,
     result: z.custom<BillingSummary>(isBillingSummary),
     request: (input) => get(organizationPath(input.organizationId, '/billing')),
   }),
-  /** Charge history, newest first. OWNER/ADMIN. */
   'organization.billing.history': defineSettingsRead({
     transport: 'backend',
     input: pagedInputSchema,
@@ -2535,7 +2269,6 @@ export const ORGANIZATION_SETTINGS_OPERATIONS = {
         ),
       ),
   }),
-  /** Derived billing-period invoices. OWNER/ADMIN; detail is page data only. */
   'organization.billing.invoices': defineSettingsRead({
     transport: 'backend',
     input: pagedInputSchema,
@@ -2548,10 +2281,6 @@ export const ORGANIZATION_SETTINGS_OPERATIONS = {
         ),
       ),
   }),
-  /**
-   * The AI-credit pool summary for OWNER/ADMIN, including automatic top-up SETTINGS
-   * (read only; changing them is financial and web-only).
-   */
   'organization.billing.credits': defineSettingsRead({
     transport: 'backend',
     input: organizationInputSchema,
@@ -2559,7 +2288,6 @@ export const ORGANIZATION_SETTINGS_OPERATIONS = {
     request: (input) =>
       get(organizationPath(input.organizationId, '/billing/credits')),
   }),
-  /** AI-credit activity, newest first. OWNER/ADMIN. */
   'organization.billing.credits.ledger': defineSettingsRead({
     transport: 'backend',
     input: pagedInputSchema,
@@ -2577,7 +2305,6 @@ export const ORGANIZATION_SETTINGS_OPERATIONS = {
 export type OrganizationSettingsOperationName =
   keyof typeof ORGANIZATION_SETTINGS_OPERATIONS;
 
-/** Names that reuse the promotion and invitation orchestration on desktop. */
 export const ORGANIZATION_PROMOTION_OPERATION_NAMES = [
   'organization.promote',
   'organization.members.invite',

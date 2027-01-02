@@ -4,9 +4,12 @@ export type WorktreeArchiveRefusal =
   | 'not-found'
   | 'busy'
   | 'source-unavailable'
-  | 'restore-finish-pending';
+  | 'checkout-shared'
+  | 'restore-finish-pending'
+  | 'payload-not-saved'
+  | 'chats-not-saved'
+  | 'archive-restored';
 
-/** An admission check refused the archive before any effect. */
 export class WorktreeArchiveRefusedError extends Error {
   constructor(
     readonly reason: WorktreeArchiveRefusal,

@@ -1,5 +1,13 @@
 export {
+  agentAnswerOwner,
+  noteAgentAccount,
+  noteWindowsTold,
   agentModelRegistryContextCurrent,
-  refreshAgentModelsFromStore,
+  dropRemovedAgent,
+  refreshAgentModelsAndPublish,
   refreshAgentModelsAtStartup,
+  refreshAgentModelsOrRecover,
+  refuseSharedAgent,
+  withCurrentAgents,
+  type AgentModelsRefresh,
 } from '../agents/agent-model-store';

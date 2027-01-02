@@ -35,15 +35,6 @@ import {
   useReviewApprovalPolicy,
 } from './use-review-approval-policy';
 
-// ---------------------------------------------------------------------------
-// "Code reviews": whether the GitHub App approves a pull request when a
-// packaged code review passes. One section for both owners, mounted inside
-// the organization's GitHub connection card and the personal "GitHub for
-// cloud work" card. It renders nothing until the policy is known, while the
-// rollout flag is off, or when the server sees no connection, so accounts
-// without the feature get no layout jump.
-// ---------------------------------------------------------------------------
-
 const MIN_SCORE_OPTIONS: readonly SettingsSelectOption[] = Array.from(
   {
     length: REVIEW_APPROVAL_MIN_SCORE_MAX - REVIEW_APPROVAL_MIN_SCORE_MIN + 1,
@@ -72,7 +63,6 @@ const SCOPE_OPTIONS: readonly SegmentedControlOption<ReviewApprovalRepoScope>[] 
     },
   ];
 
-/** A stored repository as a picker item; only its id and name are used. */
 function pickerItem(
   repository: ReviewApprovalRepository,
 ): GitHubRepositoryMultiPickerItem {
@@ -98,11 +88,6 @@ function policyRepository(
 
 export interface CodeReviewApprovalsSectionProps {
   readonly owner: ReviewApprovalOwner;
-  /**
-   * `section` (the default) is its own "Code reviews" heading and group.
-   * `rows` is just its rows, for a settings group that already holds the
-   * GitHub connection (the account Git page's card).
-   */
   readonly layout?: 'section' | 'rows';
 }
 
@@ -200,9 +185,6 @@ export function CodeReviewApprovalsSection({
       label="AI review approvals"
       htmlFor={toggleId}
       dataTestId="code-review-approvals-toggle-row"
-      // The neutral description: that App approvals count toward
-      // required reviews is unverified (plan Step 3), so it makes no
-      // claim about branch protection.
       description={`Adds an approving review from ${brand.displayName} when a code review passes.`}
       control={
         <ToggleSwitch

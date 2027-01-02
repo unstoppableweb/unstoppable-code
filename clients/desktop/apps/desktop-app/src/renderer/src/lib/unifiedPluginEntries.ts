@@ -11,20 +11,13 @@ import { skillSharePath } from '@canopy/protocol/skills';
 
 export * from '@canopy/ui-app/capability';
 
-/** The source a publisher skill's installed copy lives in. */
 const CUSTOM_SKILL_SOURCE = 'custom:app';
-// The `skill:<sourceId>:<name>` entry id format of `entryIdForSelection`.
 const CUSTOM_SKILL_ENTRY_PREFIX = `skill:${CUSTOM_SKILL_SOURCE}:`;
 
 function publisherEntryId(skill: DesktopPublisherSkill): string {
   return `public-share:skill:${skill.externalId}`;
 }
 
-/**
- * The entry that shows a local skill. A publisher skill's installed copy is
- * folded into its publisher entry and has no entry of its own, so a request
- * to open the copy opens the publisher entry instead.
- */
 export function visibleEntryId(
   entryId: string,
   publisherSkills: readonly DesktopPublisherSkill[],
@@ -59,27 +52,25 @@ export function buildUnifiedPluginEntries(
           installedPublisherNames.has(entry.ref.skillName)
         ),
     ),
-    ...(inputs.publisherSkills ?? []).map(
-      (skill): UnifiedPluginEntry => ({
-        id: publisherEntryId(skill),
-        kind: 'skill',
-        origin: 'shared',
-        name: marketplaceTitleCase(skill.name),
-        description: skill.description,
-        categories: [],
-        typeLabel: 'Skill',
-        sourceLabel: skill.publisher,
-        components: { skills: 1, mcpServers: 0, commands: 0, agents: 0 },
-        providerSupport: { claude: true, codex: true },
-        state: skill.installedSkillName ? 'installed' : 'available',
-        recommended: false,
-        ref: {
-          type: 'public-share',
-          shareKind: 'skill',
-          externalId: skill.externalId,
-          sharePath: skillSharePath(skill.externalId),
-        },
-      }),
-    ),
+    ...(inputs.publisherSkills ?? []).map((skill): UnifiedPluginEntry => ({
+      id: publisherEntryId(skill),
+      kind: 'skill',
+      origin: 'shared',
+      name: marketplaceTitleCase(skill.name),
+      description: skill.description,
+      categories: [],
+      typeLabel: 'Skill',
+      sourceLabel: skill.publisher,
+      components: { skills: 1, mcpServers: 0, commands: 0, agents: 0 },
+      providerSupport: { claude: true, codex: true },
+      state: skill.installedSkillName ? 'installed' : 'available',
+      recommended: false,
+      ref: {
+        type: 'public-share',
+        shareKind: 'skill',
+        externalId: skill.externalId,
+        sharePath: skillSharePath(skill.externalId),
+      },
+    })),
   ];
 }

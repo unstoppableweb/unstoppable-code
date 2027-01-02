@@ -74,7 +74,6 @@ export function createSkillsAPI(): SkillsAPI {
     saveCustomSkill: (payload: SaveCustomSkillRequest) =>
       ipcRenderer.invoke(SKILLS_CHANNELS.SAVE_CUSTOM, payload),
 
-    // ---- Raw SKILL.md helpers ---------------------------------------------
     readRawSkill: (skillId: string): Promise<string> =>
       ipcRenderer.invoke(SKILLS_CHANNELS.READ_RAW, skillId),
     writeRawSkill: (
@@ -82,7 +81,6 @@ export function createSkillsAPI(): SkillsAPI {
     ): Promise<WriteRawSkillResult> =>
       ipcRenderer.invoke(SKILLS_CHANNELS.WRITE_RAW, input),
 
-    // ---- Shared (Canopy Cloud) CRUD ---------------------------------------
     listShared: (
       request: ListSharedSkillsRequest,
     ): Promise<ListSharedSkillsResponse> =>
@@ -106,7 +104,6 @@ export function createSkillsAPI(): SkillsAPI {
     revokePublicShare: (skillId: string): Promise<void> =>
       ipcRenderer.invoke(SKILLS_CHANNELS.SHARED_REVOKE_PUBLIC, skillId),
 
-    // ---- Capability package -----------------------------------------------
     analyzeCapabilityPackage: (
       request: AnalyzeSkillCapabilityPackageRequest,
     ): Promise<PipelinePackageAnalysisSummary> =>

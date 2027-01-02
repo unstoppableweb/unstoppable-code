@@ -4,11 +4,6 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { deriveWorktreeUuid } from '@canopy/core-runtime/node/w5/worktree-identity';
 
-/**
- * A row as version 1 lists hold it, from before the UUID became the ID. The
- * fixture seeds these so the suites cover upgraded data: the row's ID is the
- * UUID the reader derives, and its old ID keys its storage and checkout.
- */
 export interface LegacyWorktreeRow {
   readonly id: string;
   readonly branchName: string;
@@ -16,7 +11,6 @@ export interface LegacyWorktreeRow {
   readonly [field: string]: unknown;
 }
 
-/** The ID a seeded legacy row reads as in workspace `a`. */
 export function legacyWorktreeId(
   row: Pick<LegacyWorktreeRow, 'id' | 'createdAt'>,
   workspaceId = 'a',
@@ -25,13 +19,11 @@ export function legacyWorktreeId(
 }
 
 let incarnation = Date.now();
-/** Canonical files and a real source repository shared by W5 boundary suites. */
 export function createW5BoundaryFixture(
   worktrees: (createdAt: string) => readonly LegacyWorktreeRow[] = () => [],
   additionalWorkspaceIds: readonly string[] = [],
 ): { dir: string; root: string; repo: string } {
   const createdAt = new Date(incarnation++).toISOString();
-  // Git reports canonical paths, including /private/var for macOS temp folders.
   const dir = realpathSync(mkdtempSync(join(tmpdir(), 'w5-boundaries-')));
   const root = join(dir, 'data', 'workspaces');
   const repo = join(dir, 'repo');

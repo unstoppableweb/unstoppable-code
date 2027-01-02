@@ -7,16 +7,17 @@ import type {
 import { GitHubWorkflowRunActivityRow } from '@canopy/ui-app';
 import { useAppAdvisorWatchersStore } from '@/stores/appAdvisorWatchersStore';
 import { useChatStore } from '@/stores/chatStore';
-import { useGitHubStore } from '@/stores/githubStore';
-import { extractIpcErrorMessage } from '@/lib/errors';
+import { chatFailurePlace, failureDetails } from '@/stores/actionFailureStore';
 import { WatcherManagementButton } from '@/components/watchers/WatcherManagementButton';
 import { refreshGitHubWorkflowRunReceipt } from './agent-artifact-projection';
-import { openAgentArtifactNavigation } from './agent-artifact-navigation';
+import {
+  openAgentArtifactNavigation,
+  raiseCardFailure,
+} from './agent-artifact-navigation';
 
 interface GitHubWorkflowRunArtifactCardProps {
   receipt: GitHubWorkflowRunArtifactReceiptV1;
   chatTarget?: { projectId: string; worktreeId: string; chatId: string };
-  /** The user turn that owns this card; enables refreshed-snapshot carry. */
   ownerUserMessageId?: string;
 }
 
@@ -33,14 +34,6 @@ function watchesRun(
   );
 }
 
-/**
- * One watched GitHub Actions run in the Agent activity section. Live state
- * comes from the watcher summaries the main process already broadcasts on
- * every poll (active or recently completed), never from a request of its own;
- * whatever it learns is written back into the turn's carry so the card keeps
- * its final state once the watcher has retired. Clicking the row or a job in
- * its list opens GitHub's own page in the user's browser.
- */
 export const GitHubWorkflowRunArtifactCard = memo(
   function GitHubWorkflowRunArtifactCard({
     receipt,
@@ -53,7 +46,6 @@ export const GitHubWorkflowRunArtifactCard = memo(
         completedWatchers: state.completedWatchers,
       })),
     );
-    const addToast = useGitHubStore((state) => state.addToast);
     const live = useMemo(
       () =>
         refreshGitHubWorkflowRunReceipt(receipt, [
@@ -84,11 +76,14 @@ export const GitHubWorkflowRunArtifactCard = memo(
       [chatTarget, live, watchers],
     );
 
-    const openExternal = (url: string): void => {
-      void window.api.browser.openLink({ url }).catch((error: unknown) =>
-        addToast(extractIpcErrorMessage(error), 'error', undefined, {
-          category: 'GitHub',
-          caught: error,
+    const origin = chatTarget && chatFailurePlace(chatTarget);
+    const openExternal = async (url: string): Promise<void> => {
+      await window.api.browser.openLink({ url }).catch((error: unknown) =>
+        raiseCardFailure(origin, {
+          source: 'chat-github-job-open',
+          message: "Couldn't open GitHub.",
+          ...failureDetails(error),
+          retry: () => openExternal(url),
         }),
       );
     };
@@ -97,9 +92,9 @@ export const GitHubWorkflowRunArtifactCard = memo(
       <GitHubWorkflowRunActivityRow
         run={live}
         onOpen={(): void =>
-          void openAgentArtifactNavigation(live.navigationTarget)
+          void openAgentArtifactNavigation(live.navigationTarget, origin)
         }
-        onJobClick={(job): void => openExternal(job.htmlUrl)}
+        onJobClick={(job): void => void openExternal(job.htmlUrl)}
         renderWatcherButton={(): JSX.Element | null =>
           matchingWatchers.length > 0 ? (
             <WatcherManagementButton

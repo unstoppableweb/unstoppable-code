@@ -3,22 +3,26 @@ import {
   IPC_CHANNELS,
   type CopilotConnectionStatus,
 } from '@canopy/desktop-shared/types';
+import {
+  COPILOT_SERVICE_REPAIRS,
+  type CopilotServiceRepair,
+} from '@canopy/desktop-shared/types/copilot-connection';
+import type { WorkerAgentCopilotConnectionAction } from '@canopy/protocol/canopy-core';
 import { readErrorClassification } from '@canopy/protocol/app-errors/classification';
 import { readCopilotSetupStep } from '@canopy/desktop-shared/node/copilot/setup-step';
 import { registerIpcHandler } from './register';
 import { logMainProcessWarn } from '../lib/main-process-logging';
 import { sendToWebContents } from '../lib/web-contents-send';
-import { COPILOT_SETUP_TIMEOUT_MS } from '../copilot/connection';
-import { copilotSetupInProgressError } from '../copilot/service-errors';
+import {
+  getCopilotConnectionDaemonRoute,
+  peekCopilotConnectionDaemonRoute,
+} from '../copilot/daemon-copilot-connection-access';
+import type { CopilotServiceRepairs } from '../copilot/service-repair';
 import { broadcastModelRegistryUpdated } from '../models/model-registry';
 import { notifyModelCatalogChanged } from '../remote-projection/agent-catalog-compatibility';
 
-const operations = new Set<{
-  owner: number;
-  controller: AbortController;
-  done: Promise<unknown>;
-  mutation: boolean;
-}>();
+const running = new Set<Promise<unknown>>();
+const serviceRepairsEnd = new AbortController();
 let shuttingDown = false;
 
 function assertOwner(event: IpcMainInvokeEvent): void {
@@ -31,50 +35,59 @@ function assertOwner(event: IpcMainInvokeEvent): void {
     throw new Error('Copilot setup window is unavailable.');
 }
 
+function ownerKey(event: IpcMainInvokeEvent): string {
+  return `window:${event.sender.id}`;
+}
+
+function serviceRepair(value: unknown): CopilotServiceRepair {
+  const repair = COPILOT_SERVICE_REPAIRS.find((known) => known === value);
+  if (!repair) throw new Error('Unknown background service repair.');
+  return repair;
+}
+
+async function serviceRepairs(): Promise<CopilotServiceRepairs> {
+  const { getCopilotServiceRepairs } =
+    await import('../copilot/service-repair-access');
+  return getCopilotServiceRepairs(serviceRepairsEnd.signal);
+}
+
 async function owned<T>(
   event: IpcMainInvokeEvent,
-  mutation: boolean,
+  action: WorkerAgentCopilotConnectionAction,
   run: (
     signal: AbortSignal,
     progress: (status: CopilotConnectionStatus) => void,
   ) => Promise<T>,
 ): Promise<T> {
   assertOwner(event);
-  if (Array.from(operations).some((operation) => operation.mutation))
-    throw copilotSetupInProgressError('Copilot setup is already running.');
-  const controller = new AbortController();
-  const stop = (): void => controller.abort();
   const owner = event.sender;
+  const gone = new AbortController();
+  const stop = (): void => gone.abort();
   owner.once('destroyed', stop);
   owner.once('render-process-gone', stop);
   owner.once('did-start-navigation', stop);
-  const previous = mutation ? Array.from(operations) : [];
-  const done = Promise.resolve().then(async () => {
-    for (const operation of previous) operation.controller.abort();
-    await Promise.allSettled(previous.map((operation) => operation.done));
-    assertOwner(event);
-    controller.signal.throwIfAborted();
-    return run(
-      AbortSignal.any([
-        controller.signal,
-        AbortSignal.timeout(mutation ? COPILOT_SETUP_TIMEOUT_MS : 60_000),
-      ]),
-      (status) => {
-        if (!owner.isDestroyed() && !controller.signal.aborted)
+  const done = getCopilotConnectionDaemonRoute().run(
+    ownerKey(event),
+    action,
+    (signal) => {
+      assertOwner(event);
+      return run(signal, (status) => {
+        if (!owner.isDestroyed() && !signal.aborted)
           sendToWebContents(
             owner,
             IPC_CHANNELS.copilotConnectionProgress,
             status,
           );
-      },
-    );
-  });
-  const operation = { owner: owner.id, controller, done, mutation };
-  operations.add(operation);
+      });
+    },
+    { stop: gone.signal },
+  );
+  const tracked = done.catch(() => undefined);
+  running.add(tracked);
   try {
     return await done;
   } finally {
-    operations.delete(operation);
+    running.delete(tracked);
     owner.off('destroyed', stop);
     owner.off('render-process-gone', stop);
     owner.off('did-start-navigation', stop);
@@ -84,13 +97,6 @@ async function owned<T>(
 const ERROR_NAME = /^[A-Za-z][A-Za-z0-9_]{0,63}$/;
 const ERROR_CODE = /^[A-Z][A-Z0-9_]{1,39}$/;
 
-/**
- * One `main.log` line for a connect that ended without connecting
- * (CAN-7884): the step it stopped at, its catalog code when it is a known
- * outcome, the names of the error and its cause, and its system code. Never
- * the message, which can carry a path or a provider response, and never a
- * token. A cancel leaves no line.
- */
 function logConnectFailure(error: unknown, change: boolean): void {
   try {
     const name: unknown = Reflect.get(Object(error), 'name');
@@ -112,9 +118,7 @@ function logConnectFailure(error: unknown, change: boolean): void {
           ? causeName
           : undefined,
     });
-  } catch {
-    /* Logging must never change the rejection. */
-  }
+  } catch {}
 }
 
 function publish(): void {
@@ -124,11 +128,13 @@ function publish(): void {
 
 export async function shutdownCopilotConnections(): Promise<void> {
   shuttingDown = true;
-  for (const operation of Array.from(operations)) operation.controller.abort();
+  serviceRepairsEnd.abort();
+  const stopping = peekCopilotConnectionDaemonRoute()?.abortAll();
   const { shutdownCopilotRuntimes } = await import('../copilot/connection');
   await Promise.allSettled([
     shutdownCopilotRuntimes(),
-    ...Array.from(operations).map((operation) => operation.done),
+    stopping,
+    ...Array.from(running),
   ]);
 }
 
@@ -139,7 +145,7 @@ export function registerCopilotConnectionHandlers(): void {
     return copilotConnectionStatus();
   });
   registerIpcHandler(IPC_CHANNELS.copilotConnectionModels, (event) =>
-    owned(event, false, async (signal) => {
+    owned(event, 'models', async (signal) => {
       const { listCopilotModels } = await import('../copilot/connection');
       const models = await listCopilotModels(signal);
       publish();
@@ -147,7 +153,7 @@ export function registerCopilotConnectionHandlers(): void {
     }),
   );
   registerIpcHandler(IPC_CHANNELS.copilotConnectionAccount, (event) =>
-    owned(event, false, async () => {
+    owned(event, 'account', async () => {
       const { readCopilotAccount } = await import('../copilot/connection');
       return readCopilotAccount();
     }),
@@ -156,21 +162,24 @@ export function registerCopilotConnectionHandlers(): void {
     event: IpcMainInvokeEvent,
     change: boolean,
   ): Promise<CopilotConnectionStatus> =>
-    owned(event, true, async (signal, progress) => {
-      const { connectCopilot, listCopilotModels } =
-        await import('../copilot/connection');
-      try {
-        const status = await connectCopilot(signal, progress, change);
-        // A temporary catalog failure does not undo a confirmed account sign-in.
-        await listCopilotModels(signal).catch(() => undefined);
-        return status;
-      } catch (error) {
-        logConnectFailure(error, change);
-        throw error;
-      } finally {
-        publish();
-      }
-    });
+    owned(
+      event,
+      change ? 'changeAccount' : 'connect',
+      async (signal, progress) => {
+        const { connectCopilot, listCopilotModels } =
+          await import('../copilot/connection');
+        try {
+          const status = await connectCopilot(signal, progress, change);
+          await listCopilotModels(signal).catch(() => undefined);
+          return status;
+        } catch (error) {
+          logConnectFailure(error, change);
+          throw error;
+        } finally {
+          publish();
+        }
+      },
+    );
   registerIpcHandler(IPC_CHANNELS.copilotConnectionConnect, (event) =>
     connect(event, false),
   );
@@ -179,14 +188,36 @@ export function registerCopilotConnectionHandlers(): void {
   );
   registerIpcHandler(IPC_CHANNELS.copilotConnectionCancel, async (event) => {
     assertOwner(event);
-    const pending = Array.from(operations).filter(
-      (operation) => operation.owner === event.sender.id,
-    );
-    for (const operation of pending) operation.controller.abort();
-    await Promise.allSettled(pending.map((operation) => operation.done));
+    await getCopilotConnectionDaemonRoute().cancel(ownerKey(event));
   });
+  registerIpcHandler(
+    IPC_CHANNELS.copilotConnectionRepairCheck,
+    async (event, value: unknown) => {
+      assertOwner(event);
+      const repair = serviceRepair(value);
+      return (await serviceRepairs()).check(repair);
+    },
+  );
+  registerIpcHandler(
+    IPC_CHANNELS.copilotConnectionRepair,
+    async (event, value: unknown) => {
+      assertOwner(event);
+      const repair = serviceRepair(value);
+      const pending = serviceRepairs().then((repairs) =>
+        repairs.repair(repair),
+      );
+      running.add(pending);
+      try {
+        const outcome = await pending;
+        if (outcome === 'done') publish();
+        return outcome;
+      } finally {
+        running.delete(pending);
+      }
+    },
+  );
   registerIpcHandler(IPC_CHANNELS.copilotConnectionDisconnect, (event) =>
-    owned(event, true, async () => {
+    owned(event, 'disconnect', async () => {
       const { disconnectCopilot } = await import('../copilot/connection');
       await disconnectCopilot();
       publish();

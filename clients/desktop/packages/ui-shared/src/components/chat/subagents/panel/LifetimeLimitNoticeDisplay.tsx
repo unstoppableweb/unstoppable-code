@@ -14,7 +14,7 @@ export type LifetimeLimitNoticeDisplayProps =
       readonly onExtend?: () => void;
     };
 
-export const LIFETIME_LIMIT_NOTICE_COPY = {
+const LIFETIME_LIMIT_NOTICE_COPY = {
   fullTitle: 'Lifetime limit reached',
   fullMessage:
     "Extend this worktree's lifetime limit to start new helper agents. Refused starts aren't retried.",

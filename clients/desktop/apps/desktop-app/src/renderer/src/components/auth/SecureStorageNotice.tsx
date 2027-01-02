@@ -10,13 +10,6 @@ interface SecureStorageNoticeProps {
   retrying?: boolean;
 }
 
-/**
- * Desktop OS-store adapter; presentation is the shared, browser-safe Notice.
- * Main remembers the credential store's state rather than checking it on
- * every read (CAN-6087). When the notice appears, main re-checks it (throttled)
- * and the caller reloads if it changed; Try again re-checks before the
- * caller's own reload.
- */
 export function SecureStorageNotice({
   failure,
   onRetry,
@@ -38,7 +31,6 @@ export function SecureStorageNotice({
         if (active && changed) onRetryRef.current?.();
       })
       .catch((error: unknown) => {
-        // The notice keeps showing the state its caller last read.
         reportClientAppError(error);
       });
     return (): void => {
@@ -52,7 +44,6 @@ export function SecureStorageNotice({
     try {
       await window.api.recheckSecureStorage({ trigger: 'retry' });
     } catch (error) {
-      // The caller's reload still reports the current state.
       reportClientAppError(error);
     } finally {
       setRechecking(false);

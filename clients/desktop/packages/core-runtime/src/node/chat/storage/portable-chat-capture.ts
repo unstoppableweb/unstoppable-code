@@ -1,5 +1,3 @@
-// A portable capture serializes canonical rows, not cached views or obsolete logs.
-import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { join, sep } from 'node:path';
 import type { PersistedChatMessage } from '@canopy/agent-transcript/types';
 import type {
@@ -12,6 +10,7 @@ import {
   TranscriptStreamStore,
 } from './chat-transcript-log';
 import { storedArtifactRefsOf } from './chat-artifact-references';
+import { mkdir, readFile, writeFile } from './confined-fs';
 import {
   delegationStreamKey,
   delegationTranscriptPaths,
@@ -45,8 +44,6 @@ interface Indexes {
   recovery: ChatRecoveryIndex;
 }
 
-// Registry metadata and pre-stream delegation item logs are not chat rows.
-// Child transcript bytes and their indexes are rebuilt below.
 export function portableAncillaryPath(path: string): boolean {
   const [family, directory, owner, member, filename, ...tail] = path.split(sep);
   if (family !== 'transcripts')
@@ -114,7 +111,6 @@ export async function writePortableRows(
     ): Promise<PersistedChatMessage> {
       const logical = await from.artifacts.expandBlocks(parent, message);
       const projected = projection.projectMessage(logical);
-      // Reuse clean block pages, but never copy a page with a removed field.
       const row = projected === logical ? message : projected;
       for await (const ref of from.artifacts.referenceClosure(parent, row))
         await from.artifacts.copyToChat(parent, parent, ref, to.artifacts);

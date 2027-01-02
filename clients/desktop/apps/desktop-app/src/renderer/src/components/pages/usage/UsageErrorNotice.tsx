@@ -1,5 +1,4 @@
-/* eslint-disable react-refresh/only-export-components -- desktop adapter and
-   compatibility exports for the shared usage notice and retry contract. */
+/* eslint-disable react-refresh/only-export-components -- desktop adapter and compatibility exports for the shared usage notice and retry contract */
 import type { JSX } from 'react';
 import type { ProviderUsageErrorInfo } from '@canopy/desktop-shared/types';
 import {
@@ -17,12 +16,6 @@ export {
   useUsageRetryWait,
 } from '@canopy/ui-shared/components';
 
-/**
- * Resolve the structured error info for a usage surface, falling back to
- * string classification for legacy summaries that only carry the raw
- * `error` message. In the fallback the raw text becomes the collapsed
- * diagnostics detail, never the headline.
- */
 export function resolveUsageErrorInfo(
   errorInfo: ProviderUsageErrorInfo | undefined,
   error: string | undefined,
@@ -41,7 +34,6 @@ type UsageErrorNoticeProps = Omit<
   'defaultHeadline' | 'formatRetryTimeLabel'
 >;
 
-/** Adapts the desktop error contract to the shared, browser-safe notice. */
 export function UsageErrorNotice(props: UsageErrorNoticeProps): JSX.Element {
   return (
     <SharedUsageErrorNotice

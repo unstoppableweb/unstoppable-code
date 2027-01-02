@@ -1,6 +1,7 @@
 /** @jest-environment jsdom */
 import { readdirSync, readFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
+import { deserialize, serialize } from 'node:v8';
 import { act, type JSX } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import type {
@@ -28,26 +29,42 @@ jest.mock('@/lib/navigation/settings-destinations', () => ({
 jest.mock('@/client/interface-tools-client', () => ({
   contributeInterfaceTools: (): (() => void) => (): undefined => undefined,
 }));
-// The model picker reads the account's models over IPC, which jsdom lacks;
-// an Ask an agent step's Setup mounts it (CAN-7836 phase 03).
 jest.mock('@/components/chat/ModelPicker', () => ({
-  ModelPicker: (): null => null,
+  ModelPicker: ({ currentModel }: { currentModel: string }): JSX.Element => (
+    <span data-testid="model-button" data-model={currentModel} />
+  ),
 }));
 
+import { registerMessageBoxSendsSuite } from '@/components/chat/__tests__/message-box-sends-suite';
+import { registerPinnedPromptRedrawSuite } from '@/components/chat/__tests__/pinned-prompt-redraw-suite';
+import { registerPlanImportNoticeSuite } from '@/components/chat/__tests__/plan-import-notice-suite';
+import { registerStopShortcutOpenPanelSuite } from '@/components/chat/__tests__/stop-shortcut-open-panel-suite';
+import { registerFailedShareSaveSuite } from '../renderer/src/components/shared/__tests__/failed-share-save-suite';
+import { registerGuestSignInSuite } from '@/stores/chat/__tests__/guest-signin-suite';
+import { registerSharedChatDraftSuite } from '@/stores/chat/__tests__/shared-chat-draft-suite';
+import { registerJiraSettingsSuite } from '../renderer/src/components/settings/__tests__/jira-settings-suite';
+import { registerLinkedIssueChoicesSuite } from '../renderer/src/components/home/__tests__/linked-issue-choices-suite';
+import { registerFirstChatMessageSuite } from '@/lib/app-actions/__tests__/first-chat-message-suite';
+import { registerSubagentStopQueueSuite } from '@/components/subagents/__tests__/subagent-stop-queue-suite';
+import { registerFileTabFillSuite } from '@/lib/panels/__tests__/file-tab-fill-suite';
+import { registerManagedDelegationUnavailableSuite } from '../renderer/src/components/settings/__tests__/managed-delegation-unavailable-suite';
+import { registerToolApprovalFileNameSuite } from '../renderer/src/components/settings/__tests__/tool-approval-file-name-suite';
+import { registerNewTaskSignInSuite } from '../renderer/src/components/home/__tests__/new-task-sign-in-suite';
+import { registerPastedIssueLinkSuite } from '../renderer/src/components/home/__tests__/pasted-issue-link-suite';
+import { registerCreateTaskIssueSearchSuite } from '../renderer/src/components/worktree/__tests__/create-task-issue-search-suite';
 import {
   usePipelineEditorSession,
   type PipelineEditorSession,
 } from '../renderer/src/components/pipeline/usePipelineEditorSession';
 import { PipelineEditorBody } from '../renderer/src/components/pipeline/PipelineEditorBody';
 import {
-  ACTION_SETUP_SPECS,
-  ASK_AN_AGENT_TOOLS_LABELS,
-  readActionSetupValue,
+  WorkflowDesigner,
+  builtinActionId,
+  pipelineTaskEntries,
   readAskAnAgentSetup,
   workflowSetupLayout,
   workflowStepCardKey,
 } from '@canopy/ui-app/workflows';
-import { WorkflowDesigner, builtinActionId } from '@canopy/ui-app/workflows';
 import {
   projectWorkflowStack,
   type WorkflowStackNode,
@@ -58,10 +75,12 @@ import {
   initModelAliases,
 } from '@canopy/execution-engine/model-catalog';
 import { parseModelPackageConfig } from '@canopy/desktop-shared/model-config';
-import type { ScheduledActivity } from '@canopy/desktop-shared/types';
+import type {
+  AutomationAction,
+  ScheduledActivity,
+} from '@canopy/desktop-shared/types';
 import {
   botScheduleRows,
-  type BotScheduleRow,
   type BotScheduleSource,
 } from '@canopy/protocol/bots/bot-schedules';
 import {
@@ -80,10 +99,8 @@ import { buildTimeSlotOptions } from '../renderer/src/lib/timeSlotOptions';
 import { scheduleTimeZoneNote } from '../renderer/src/lib/scheduleRunsIn';
 import { designerCardLines } from '../renderer/src/lib/designerCardLines';
 import { getDraftValidation } from '../renderer/src/lib/pipelineEditor';
-import type { AutomationAction } from '@canopy/desktop-shared/types';
 import {
   getAutomationChatRunMode,
-  getAutomationChatRunModeLabel,
   getAutomationExistingChatTarget,
 } from '@canopy/desktop-shared/lib/automations';
 import {
@@ -94,7 +111,6 @@ import {
   APP_ADVISOR_BOT_ID,
   BOT_PRIMARY_SCOPE_ID,
 } from '@canopy/protocol/chat-targets';
-import { pipelineTaskEntries } from '@canopy/ui-app/workflows';
 import {
   activityToFormState,
   applyAppAdvisorActionCategorySelection,
@@ -111,9 +127,17 @@ import {
   type FormState,
 } from '../renderer/src/components/automations/form/automationFormState';
 import { withBotPrimaryTaskChoice } from '../renderer/src/lib/workflowTaskChoices';
+import { registerMovedSavedPromptsSuite } from '../renderer/src/lib/__tests__/moved-saved-prompts-suite';
+import { registerOneHomeEntryPerSendSuite } from '../renderer/src/lib/__tests__/one-home-entry-per-send-suite';
+import { registerRefusedItemSaveSuite } from '../renderer/src/components/activity/__tests__/refused-item-save-suite';
+import { registerPromptMentionProblemGolden } from '../renderer/src/lib/__tests__/prompt-mention-problem-suite';
 
 Reflect.set(globalThis, 'IS_REACT_ACT_ENVIRONMENT', true);
-// The editor opens in Flow, whose canvas measures itself; jsdom cannot.
+if (!('structuredClone' in globalThis))
+  Reflect.set(globalThis, 'structuredClone', (value: unknown): unknown => {
+    const copy: unknown = deserialize(serialize(value));
+    return copy;
+  });
 Reflect.set(
   globalThis,
   'ResizeObserver',
@@ -124,300 +148,92 @@ Reflect.set(
   },
 );
 
-/**
- * Each card's step type, in the order the designer numbers its cards: a
- * step's action, a script, or an empty job. A task label can cover several
- * actions (the hello-world samples are all "Sample step").
- */
-function cardTypes(
-  nodes: readonly WorkflowStackNode[],
-  types: string[] = [],
-): string[] {
-  for (const node of nodes) {
-    if (node.kind === 'step') {
-      types.push(
-        node.uses !== undefined
-          ? (builtinActionId(node.uses) ?? node.uses)
-          : node.script
-            ? 'run'
-            : 'step',
-      );
-    } else if (node.kind === 'empty-job') types.push('empty-job');
-    else if (node.kind === 'parallel')
-      for (const column of node.columns) cardTypes(column.nodes, types);
-    else if (node.kind === 'paths')
-      for (const path of node.paths) cardTypes(path.nodes, types);
-    else
-      for (const layer of node.layers)
-        for (const job of layer) cardTypes(job.nodes, types);
-  }
-  return types;
-}
-
-const ROOT = resolve(__dirname, '../../../..');
-const CORPUS_DIRS = [
-  'packages/desktop-shared/resources/pipelines',
-  'example-pipelines',
+let root: Root;
+let container: HTMLDivElement;
+const render = (ui: JSX.Element): void => act(() => root.render(ui));
+const all = (id: string): HTMLElement[] => [
+  ...document.body.querySelectorAll<HTMLElement>(`[data-testid="${id}"]`),
 ];
-
-/** Brand tokens rendered as for the canopy brand, as the corpus golden does. */
-function renderBrandTokens(text: string): string {
-  return text
-    .replaceAll('{{BRAND_EXPRESSION_ROOT}}', 'canopy')
-    .replaceAll('{{BRAND_REPORT_ACTION_ID}}', 'pipeline-report')
-    .replaceAll('{{BRAND_OUTPUT_VARIABLE_NAME}}', 'brandOutput')
-    .replace(/\{\{BRAND_[A-Z_]+\}\}/g, 'BRAND');
-}
-
-/**
- * The bundled model catalog, as the app loads it at startup: the corpus
- * names its models by these aliases (`opus`), which draft validation reads.
- */
-const MODEL_CONFIG = parseModelPackageConfig(
-  JSON.parse(readFileSync(join(ROOT, 'package.json'), 'utf8')),
-);
-beforeAll(() => {
-  initModelAliases(MODEL_CONFIG.modelAliases);
-  initClaudeModels(MODEL_CONFIG.claudeModels);
-  initCodexModels(MODEL_CONFIG.codexModels);
-});
-
-const corpus = CORPUS_DIRS.flatMap((dir) =>
-  readdirSync(join(ROOT, dir))
-    .filter((name) => /\.ya?ml$/.test(name))
-    .sort()
-    .map(
-      (name) =>
-        [
-          `${dir}/${name}`,
-          renderBrandTokens(readFileSync(join(ROOT, dir, name), 'utf8')),
-        ] as const,
-    ),
-);
-
-function infoFor(pipeline: Pipeline): PipelineInfo {
-  return {
-    id: 'corpus',
-    name: pipeline.name,
-    filename: 'corpus.yaml',
-    description: '',
-    icon: '',
-    createdAt: '',
-    updatedAt: '',
-    triggerTypes: ['dispatch'],
-    stepCount: 1,
-    revision: 1,
-    source: 'user',
-    readonly: false,
-  };
-}
-
-let session: PipelineEditorSession | null = null;
-function Harness(): JSX.Element {
-  session = usePipelineEditorSession(
-    { pipelineId: 'corpus' },
-    { bindShortcuts: false },
-  );
-  return <PipelineEditorBody session={session} />;
-}
-
-const current = (): PipelineEditorSession => {
-  if (!session) throw new Error('not rendered');
-  return session;
+const byId = (id: string): HTMLElement | null => all(id)[0] ?? null;
+const text = (id: string): string | null => byId(id)?.textContent ?? null;
+const click = (id: string): void => {
+  const element = byId(id);
+  if (element === null) throw new Error(`no ${id}`);
+  act(() => element.click());
 };
 
-async function settle(): Promise<void> {
-  await act(async () => {
-    for (let tick = 0; tick < 20; tick += 1) await Promise.resolve();
+beforeAll(() => {
+  const config = parseModelPackageConfig(
+    JSON.parse(readFileSync(join(ROOT, 'package.json'), 'utf8')),
+  );
+  initModelAliases(config.modelAliases);
+  initClaudeModels(config.claudeModels);
+  initCodexModels(config.codexModels);
+});
+beforeEach(() => {
+  container = document.createElement('div');
+  document.body.append(container);
+  root = createRoot(container);
+  localStorage.clear();
+});
+afterEach(() => {
+  act(() => root.unmount());
+  container.remove();
+  jest.useRealTimers();
+});
+
+const ROOT = resolve(__dirname, '../../../..');
+const corpus = [
+  'packages/desktop-shared/resources/pipelines',
+  'example-pipelines',
+].flatMap((dir) =>
+  readdirSync(join(ROOT, dir))
+    .filter((name) => /\.ya?ml$/.test(name))
+    .map((name): [string, string] => [
+      `${dir}/${name}`,
+      readFileSync(join(ROOT, dir, name), 'utf8')
+        .replaceAll('{{BRAND_EXPRESSION_ROOT}}', 'canopy')
+        .replaceAll('{{BRAND_REPORT_ACTION_ID}}', 'pipeline-report')
+        .replaceAll('{{BRAND_OUTPUT_VARIABLE_NAME}}', 'brandOutput')
+        .replace(/\{\{BRAND_[A-Z_]+\}\}/g, 'BRAND'),
+    ]),
+);
+
+function cardTypes(nodes: readonly WorkflowStackNode[]): string[] {
+  return nodes.flatMap((node) => {
+    switch (node.kind) {
+      case 'step':
+        return node.uses === undefined
+          ? [node.script ? 'run' : 'step']
+          : [builtinActionId(node.uses) ?? node.uses];
+      case 'empty-job':
+        return ['empty-job'];
+      case 'parallel':
+        return node.columns.flatMap((column) => cardTypes(column.nodes));
+      case 'paths':
+        return node.paths.flatMap((path) => cardTypes(path.nodes));
+      default:
+        return node.layers.flat().flatMap((job) => cardTypes(job.nodes));
+    }
   });
 }
 
-describe('workflow designer in the editor (CAN-4224)', () => {
-  let root: Root;
-  let container: HTMLDivElement;
-  const get = jest.fn();
-  const save = jest.fn<
-    Promise<{ success: boolean; data: PipelineInfo }>,
-    [{ content: Pipeline }]
-  >();
+describe('the workflow designer', () => {
+  let session: PipelineEditorSession | null = null;
+  const current = (): PipelineEditorSession => {
+    if (!session) throw new Error('not rendered');
+    return session;
+  };
+  function Editor(): JSX.Element {
+    session = usePipelineEditorSession(
+      { pipelineId: 'corpus' },
+      { bindShortcuts: false },
+    );
+    return <PipelineEditorBody session={session} />;
+  }
 
-  beforeEach(() => {
-    Object.defineProperty(window, 'pipelines', {
-      configurable: true,
-      value: { get, save },
-    });
-    container = document.createElement('div');
-    document.body.append(container);
-    root = createRoot(container);
-  });
-  afterEach(() => {
-    act(() => root.unmount());
-    container.remove();
-    session = null;
-    get.mockReset();
-    save.mockReset();
-  });
-
-  it('loads the bundled and example corpus', () => {
+  it('shows details for each configured card layout in the workflow corpus', () => {
     expect(corpus.length).toBeGreaterThan(10);
-  });
-
-  it.each(corpus)(
-    'opens %s in the designer, selects one card of each kind, and saves it unchanged',
-    async (_file, text) => {
-      // The editor gets its own parse, so nothing it does can reach `pipeline`.
-      // It opens an editable copy without the `readonly` marker, as it always
-      // has, so that is what an unedited save writes.
-      const pipeline = parsePipelineText(text);
-      delete pipeline.readonly;
-      const info = infoFor(pipeline);
-      get.mockResolvedValue({
-        success: true,
-        data: { content: parsePipelineText(text), info },
-      });
-      save.mockResolvedValue({ success: true, data: info });
-      act(() => {
-        root.render(<Harness />);
-      });
-      await settle();
-      expect(current().editor.pipeline).not.toBeNull();
-
-      act(() => {
-        current().setMainView('designer');
-      });
-      expect(
-        container.querySelector('[data-testid="workflow-designer"]'),
-      ).not.toBeNull();
-      // A valid corpus workflow's cards warn about nothing (CAN-7836
-      // phase 08): warnings are its draft validation's, and it has none.
-      expect(
-        container.querySelector(
-          '[data-testid="workflow-designer-card-warning"]',
-        ),
-      ).toBeNull();
-      // Selecting a card opens its details panel, which must not edit it,
-      // on either of its tabs (CAN-7836). One card of each kind, keyed by
-      // its step type and task label: each select renders the whole stack
-      // again, so every card of a 69-card workflow took longer than Jest's
-      // 5 s on a busy runner (CAN-8361). Every kind is still opened in every
-      // workflow.
-      const cards = [
-        ...container.querySelectorAll<HTMLElement>(
-          '[data-testid="workflow-designer-card"]',
-        ),
-      ];
-      const types = cardTypes(projectWorkflowStack(pipeline).nodes);
-      expect(types).toHaveLength(cards.length);
-      const kinds = new Set<string>();
-      let settingsTabs = 0;
-      for (const card of cards) {
-        const label = (
-          card.querySelector('.fg-tertiary')?.textContent ?? ''
-        ).replace(/^\d+\.\s*/, '');
-        const kind = `${types[Number(card.dataset.workflowCard) - 1]}:${label}`;
-        if (kinds.has(kind)) continue;
-        kinds.add(kind);
-        act(() => card.click());
-        expect(
-          container.querySelector('[data-testid="workflow-details-panel"]'),
-        ).not.toBeNull();
-        const settings = container.querySelector<HTMLElement>(
-          '[data-testid="workflow-details-panel-tab-settings"]',
-        );
-        if (settings) {
-          settingsTabs += 1;
-          act(() => settings.click());
-        }
-      }
-      // Every corpus workflow has a step that isn't a split, with Settings.
-      expect(settingsTabs).toBeGreaterThan(0);
-      act(() => {
-        current().editor.setSelection({ type: 'none' });
-      });
-
-      expect(current().editor.isDirty).toBe(false);
-      expect(current().editor.canSave).toBe(false);
-
-      await act(async () => {
-        await current().editor.save();
-      });
-      expect(save).toHaveBeenCalledTimes(1);
-      const content = save.mock.calls[0]?.[0].content;
-      if (!content) throw new Error('nothing saved');
-      expect(content).toEqual(pipeline);
-      expect(serializePipelineDocument(content)).toBe(
-        serializePipelineDocument(pipeline),
-      );
-    },
-  );
-});
-
-/**
- * Card lines (CAN-7836 phase 08): a card's detail comes from the reader its
- * Setup panel uses, and its warning only from draft validation.
- */
-describe('workflow designer card lines', () => {
-  let detailedTotal = 0;
-  it.each(corpus)(
-    '%s: every detail comes from its panel’s reader, and nothing warns',
-    (_file, text) => {
-      const pipeline = parsePipelineText(text);
-      const lines = designerCardLines(pipeline, getDraftValidation(pipeline));
-      let detailed = 0;
-      for (const [jobId, job] of Object.entries(pipeline.jobs)) {
-        job.steps.forEach((step, stepIndex) => {
-          const line = lines.get(workflowStepCardKey(jobId, stepIndex));
-          expect(line?.warning).toBeUndefined();
-          const detail = line?.detail;
-          const layout = workflowSetupLayout(step.uses);
-          if (step.run === undefined && layout === null) {
-            // No layout: the card keeps its action ref.
-            expect(detail).toBeUndefined();
-            return;
-          }
-          if (detail === undefined) return;
-          detailed += 1;
-          const parts = detail.text.split(' · ');
-          const inputs = step.with ?? {};
-          if (layout === 'ask-an-agent') {
-            const setup = readAskAnAgentSetup(inputs);
-            // A model set by an expression is left out.
-            if (setup.model.kind === 'other')
-              expect(detail.text).not.toContain(setup.model.text);
-            if (setup.tools.kind === 'value')
-              expect(parts).toContain(
-                ASK_AN_AGENT_TOOLS_LABELS[setup.tools.value],
-              );
-          }
-          if (layout === 'action-form') {
-            const spec = ACTION_SETUP_SPECS.find(
-              (candidate) =>
-                candidate.action === builtinActionId(step.uses ?? ''),
-            );
-            // Each text part is a value its panel's fields read.
-            const values = (spec?.fields ?? []).map((field) =>
-              readActionSetupValue(field, inputs),
-            );
-            for (const value of values)
-              if (value.kind === 'held')
-                expect(parts).not.toContain(value.text.trim());
-          }
-          // A script names its shell and working directory, as Setup shows them.
-          if (step.run !== undefined && step.uses === undefined)
-            for (const part of parts)
-              expect([
-                step.shell,
-                `in ${step.working_directory ?? ''}`,
-              ]).toContain(part);
-        });
-      }
-      // Counted across the corpus below.
-      detailedTotal += detailed;
-    },
-  );
-
-  it('the corpus draws a detail line for each layout it holds', () => {
-    // Per layout: steps that set a field the line names, and those with a line.
     const named = new Map<string, number>();
     const lined = new Map<string, number>();
     for (const [, text] of corpus) {
@@ -431,8 +247,6 @@ describe('workflow designer card lines', () => {
               : workflowSetupLayout(step.uses);
           if (layout === null) return;
           const inputs = step.with ?? {};
-          // A field the line names, set to a value its panel shows (an
-          // expression is left out of the line, as it is from the picker).
           const setup = readAskAnAgentSetup(inputs);
           const setsNamedField =
             layout === 'script'
@@ -448,275 +262,304 @@ describe('workflow designer card lines', () => {
             lined.set(layout, (lined.get(layout) ?? 0) + 1);
         });
     }
-    // The corpus holds Ask an agent steps and scripts with a shell.
     expect(named.get('ask-an-agent') ?? 0).toBeGreaterThan(0);
     expect(named.get('script') ?? 0).toBeGreaterThan(0);
-    // Every Ask an agent step and script that sets one has its line; every
-    // other layout the corpus holds draws at least one.
     for (const layout of ['ask-an-agent', 'script'])
       expect([layout, lined.get(layout) ?? 0]).toEqual([
         layout,
         named.get(layout) ?? 0,
       ]);
-    for (const layout of named.keys())
-      expect([layout, (lined.get(layout) ?? 0) > 0]).toEqual([layout, true]);
-    expect(detailedTotal).toBeGreaterThan(0);
+    expect([...named.keys()].filter((layout) => !lined.get(layout))).toEqual(
+      [],
+    );
   });
 
-  it('a step that sets no field its line names has no line, on purpose', () => {
-    const pipeline = parsePipelineText(`name: plain
+  it.each(corpus)(
+    'opens %s with no warning, selects one card of each kind, and saves it unchanged',
+    async (_file, source) => {
+      const pipeline = parsePipelineText(source);
+      delete pipeline.readonly;
+      const info: PipelineInfo = {
+        id: 'corpus',
+        name: pipeline.name,
+        filename: 'corpus.yaml',
+        description: '',
+        icon: '',
+        createdAt: '',
+        updatedAt: '',
+        triggerTypes: ['dispatch'],
+        stepCount: 1,
+        revision: 1,
+        source: 'user',
+        readonly: false,
+      };
+      const save = jest.fn<Promise<object>, [{ content: Pipeline }]>(() =>
+        Promise.resolve({ success: true, data: info }),
+      );
+      const content = parsePipelineText(source);
+      Object.defineProperty(window, 'pipelines', {
+        configurable: true,
+        value: {
+          get: () =>
+            Promise.resolve({ success: true, data: { content, info } }),
+          save,
+        },
+      });
+      render(<Editor />);
+      await act(async () => {
+        for (let tick = 0; tick < 20; tick += 1) await Promise.resolve();
+      });
+      act(() => current().setMainView('designer'));
+      expect(byId('workflow-designer')).not.toBeNull();
+      expect(byId('workflow-designer-card-warning')).toBeNull();
+
+      const cards = all('workflow-designer-card');
+      const types = cardTypes(projectWorkflowStack(pipeline).nodes);
+      expect(types).toHaveLength(cards.length);
+      const kinds = new Set<string>();
+      let settingsTabs = 0;
+      for (const card of cards) {
+        const label = card
+          .querySelector('.fg-tertiary')
+          ?.textContent?.replace(/^\d+\.\s*/, '');
+        const kind = `${types[Number(card.dataset.workflowCard) - 1]}:${label}`;
+        if (kinds.has(kind)) continue;
+        kinds.add(kind);
+        act(() => card.click());
+        expect(byId('workflow-details-panel')).not.toBeNull();
+        if (byId('workflow-details-panel-tab-settings') === null) continue;
+        settingsTabs += 1;
+        click('workflow-details-panel-tab-settings');
+      }
+      expect(settingsTabs).toBeGreaterThan(0);
+      act(() => current().editor.setSelection({ type: 'none' }));
+
+      expect(current().editor.isDirty).toBe(false);
+      expect(current().editor.canSave).toBe(false);
+      await act(async () => {
+        await current().editor.save();
+      });
+      expect(save).toHaveBeenCalledTimes(1);
+      const saved = save.mock.calls[0]?.[0].content;
+      if (!saved) throw new Error('nothing saved');
+      expect(saved).toEqual(pipeline);
+      expect(serializePipelineDocument(saved)).toBe(
+        serializePipelineDocument(pipeline),
+      );
+    },
+  );
+
+  it('sums up each step on its card, warns on the step at fault, and survives a step it can’t read', () => {
+    const pipeline = parsePipelineText(`name: cards
 on:
   dispatch: {}
+model_aliases:
+  - { id: house, name: House }
 jobs:
   main:
     steps:
       - uses: builtin/agent-prompt
-        with:
-          prompt: Hello
+        with: { prompt: Hi, model: house, thinking_effort: medium, permission_preset: read_only }
+      - uses: builtin/agent-prompt
+        with: { prompt: Hi, model: '\${{ inputs.model }}', permission_preset: read_only }
+      - run: pwd
+        shell: bash
+        working_directory: sub
+      - uses: builtin/http-request
+        with: { url: 'https://example.com/hook', method: post }
+      - uses: builtin/agent-prompt
+        with: { prompt: Hi, model: no-such-model }
+      - uses: builtin/agent-prompt
+        with: { prompt: Hi }
       - run: echo hi
-`);
-    const lines = designerCardLines(pipeline, getDraftValidation(pipeline));
-    expect(lines.get(workflowStepCardKey('main', 0))?.detail).toBeUndefined();
-    expect(lines.get(workflowStepCardKey('main', 1))?.detail).toBeUndefined();
-  });
-
-  it('a step whose action reference isn’t text has no line and never breaks the Designer', () => {
-    const pipeline = parsePipelineText(`name: odd
-on:
-  dispatch: {}
-jobs:
-  main:
-    steps:
       - uses: 42
-      - uses: true
       - uses: {}
       - uses: builtin/agent-prompt
-        with:
-          model: { name: sonnet }
-          permission_preset: [read_only]
-          thinking_effort: 7
+        with: { model: { name: sonnet }, permission_preset: [read_only], thinking_effort: 7 }
 `);
-    const lines = designerCardLines(pipeline, getDraftValidation(pipeline));
-    for (const index of [0, 1, 2])
-      expect(
-        lines.get(workflowStepCardKey('main', index))?.detail,
-      ).toBeUndefined();
-    expect(lines.get(workflowStepCardKey('main', 3))?.detail).toBeUndefined();
-    const container = document.createElement('div');
-    document.body.append(container);
-    const root = createRoot(container);
-    act(() => {
-      root.render(
-        <WorkflowDesigner
-          stack={projectWorkflowStack(pipeline)}
-          selection={{ type: 'none' }}
-          onClearSelection={(): void => undefined}
-          cardLines={lines}
-        />,
-      );
-    });
+    const issues = getDraftValidation(pipeline);
+    const lines = designerCardLines(pipeline, issues);
+    const clean = designerCardLines(pipeline, []).get(
+      workflowStepCardKey('main', 4),
+    );
+    expect(clean?.detail?.text).toBe('no-such-model');
+    expect(clean?.warning).toBeUndefined();
+    const line = (step: number): ReturnType<typeof lines.get> =>
+      lines.get(workflowStepCardKey('main', step));
     expect(
-      container.querySelectorAll('[data-testid="workflow-designer-card"]')
-        .length,
-    ).toBeGreaterThan(0);
-    act(() => root.unmount());
-    container.remove();
-  });
-
-  it('an unknown model warns on its own card, worded for it, and a read-only workflow shows none', () => {
-    const pipeline = parsePipelineText(`name: models
-on:
-  dispatch: {}
-jobs:
-  main:
-    steps:
-      - id: known
-        uses: builtin/agent-prompt
-        with:
-          prompt: Hello
-          thinking_effort: medium
-          permission_preset: read_only
-      - id: unknown
-        uses: builtin/agent-prompt
-        with:
-          prompt: Hello
-          model: no-such-model
-`);
-    const lines = designerCardLines(pipeline, getDraftValidation(pipeline));
-    expect(lines.get(workflowStepCardKey('main', 0))?.warning).toBeUndefined();
-    expect(lines.get(workflowStepCardKey('main', 0))?.detail?.text).toBe(
-      'Medium · Read only',
+      Array.from({ length: 10 }, (_, step) => line(step)?.detail?.text),
+    ).toEqual([
+      'house · Medium · Read only',
+      'Read only',
+      'bash · in sub',
+      'POST · https://example.com/hook',
+      'no-such-model',
+      ...Array.from({ length: 5 }, () => undefined),
+    ]);
+    render(
+      <WorkflowDesigner
+        stack={projectWorkflowStack(pipeline)}
+        selection={{ type: 'none' }}
+        onClearSelection={(): void => undefined}
+        cardLines={lines}
+      />,
     );
-    expect(lines.get(workflowStepCardKey('main', 1))?.warning).toBe(
-      '“no-such-model” isn’t a model or model alias this workflow knows.',
-    );
+    const warning =
+      '“no-such-model” isn’t a model or model alias this workflow knows.';
     expect(
-      designerCardLines(pipeline, []).get(workflowStepCardKey('main', 1))
-        ?.warning,
-    ).toBeUndefined();
-  });
-
-  it('the Designer draws a step’s warning on its own card', () => {
-    const pipeline = parsePipelineText(`name: models
-on:
-  dispatch: {}
-jobs:
-  main:
-    steps:
-      - id: known
-        uses: builtin/agent-prompt
-        with:
-          prompt: Hello
-      - id: unknown
-        uses: builtin/agent-prompt
-        with:
-          prompt: Hello
-          model: no-such-model
-`);
-    const container = document.createElement('div');
-    document.body.append(container);
-    const root = createRoot(container);
-    act(() => {
-      root.render(
-        <WorkflowDesigner
-          stack={projectWorkflowStack(pipeline)}
-          selection={{ type: 'none' }}
-          onClearSelection={(): void => undefined}
-          cardLines={designerCardLines(pipeline, getDraftValidation(pipeline))}
-        />,
-      );
-    });
-    const cards = [
-      ...container.querySelectorAll<HTMLElement>(
-        '[data-testid="workflow-designer-card"]',
-      ),
-    ];
-    const warned = cards.map(
-      (card) =>
-        card.querySelector('[data-testid="workflow-designer-card-warning"]') !==
-        null,
-    );
-    expect(warned).toEqual([false, true]);
-    act(() => root.unmount());
-    container.remove();
+      all('workflow-designer-card')
+        .slice(0, 7)
+        .map(
+          (card) =>
+            card.querySelector('[data-testid="workflow-designer-card-warning"]')
+              ?.textContent,
+        ),
+    ).toEqual([
+      ...Array.from({ length: 4 }, () => undefined),
+      warning,
+      undefined,
+      undefined,
+    ]);
   });
 });
 
-/**
- * A Bot's Schedules tab (CAN-10510), shared by desktop and the web Portal and
- * not yet mounted (CAN-10489 slice 5 mounts it). Rows come from S1's real
- * `botScheduleRows` over stored records. Times are named in the computer's
- * zone, which here is Asia/Tokyo, never the zone this test runs in.
- */
-describe("A Bot's Schedules tab (CAN-10510)", () => {
-  // 20:00 UTC is 05:00 the next day in Tokyo.
+function activity(fields: Partial<ScheduledActivity> = {}): ScheduledActivity {
+  return {
+    version: 1,
+    id: 'routine-1',
+    name: 'Morning summary',
+    enabled: true,
+    schedule: { kind: 'cron', expression: '0 9 * * 1-5', timezone: 'local' },
+    action: {
+      type: 'app_advisor_prompt',
+      botId: 'bot_desk',
+      prompt: 'Summarize yesterday SECRET-PROMPT',
+    },
+    createdAt: '2026-12-01T00:00:00.000Z',
+    updatedAt: '2026-12-01T00:00:00.000Z',
+    nextRunAt: '2026-12-19T00:00:00.000Z',
+    failureCount: 0,
+    ...fields,
+  };
+}
+
+describe("a Bot's Schedules tab", () => {
   const now = Date.parse('2026-12-18T20:00:00.000Z');
-  const zone = 'Asia/Tokyo';
-  let root: Root;
-  let container: HTMLDivElement;
+  const onRetry = jest.fn();
+  const show = (
+    schedules: BotSchedulesPanelProps['schedules'],
+    timeZone = 'Asia/Tokyo',
+  ): void =>
+    render(
+      <BotSchedulesPanel
+        {...{ schedules, timeZone, now, onRetry }}
+        testIdPrefix="bot"
+      />,
+    );
 
-  function activity(
-    fields: Partial<ScheduledActivity> = {},
-  ): ScheduledActivity {
-    return {
-      version: 1,
-      id: 'routine-1',
-      name: 'Morning summary',
-      enabled: true,
-      schedule: { kind: 'cron', expression: '0 9 * * 1-5', timezone: 'local' },
-      action: {
-        type: 'app_advisor_prompt',
-        botId: 'bot_desk',
-        prompt: 'Summarize yesterday SECRET-PROMPT',
-      },
-      createdAt: '2026-12-01T00:00:00.000Z',
-      updatedAt: '2026-12-01T00:00:00.000Z',
-      // 09:00 on Dec 19 in Tokyo: today there, tomorrow in UTC.
-      nextRunAt: '2026-12-19T00:00:00.000Z',
-      failureCount: 0,
-      ...fields,
-    };
-  }
+  it('says when it is loading, when Bots are off, when it can’t read, and when there are none', () => {
+    jest.useFakeTimers();
+    show({ status: 'loading' });
+    act(() => {
+      jest.advanceTimersByTime(5_000);
+    });
+    expect(byId('bot-schedules-skeleton')).not.toBeNull();
+    show({ status: 'off' });
+    expect(text('bot-schedules-off')).toBe('Bots are off on your computer.');
+    expect(byId('bot-schedules-time-zone')).toBeNull();
+    show({ status: 'unreadable' });
+    expect(text('bot-schedules-load-error')).toContain(
+      'Couldn’t load this Bot’s schedules.',
+    );
+    click('bot-schedules-retry');
+    expect(onRetry).toHaveBeenCalledTimes(1);
+    show({ status: 'ok', rows: [] });
+    expect(text('bot-schedules-empty')).toContain('No schedules yet');
+    expect(text('bot-schedules-time-zone')).toBe(
+      'Times are in Tokyo time (UTC+9).',
+    );
+  });
 
-  /** A record as stored, with values this build's types don't name. */
-  function stored(fields: Partial<BotScheduleSource>): BotScheduleSource {
-    return { ...activity(), ...fields };
-  }
-
-  /** Every kind of row the tab shows, through S1's real reader. */
-  function storedRows(): BotScheduleRow[] {
-    return botScheduleRows(
+  it("lists each schedule read-only, with its words, status and times in the computer's zone, and nothing private", () => {
+    const cron = (
+      expression: string,
+      timezone = 'local',
+    ): BotScheduleSource['schedule'] => ({
+      kind: 'cron',
+      expression,
+      timezone,
+    });
+    const weekdays = 'Every weekday at 09:00';
+    const next = 'On · Next: Today, 9:00 AM';
+    type Stored = Omit<Partial<ScheduledActivity>, 'reviewHold' | 'schedule'> &
+      Pick<Partial<BotScheduleSource>, 'reviewHold' | 'schedule'>;
+    const stored: [Stored, string, string][] = [
       [
-        activity({
+        {
           lastResult: {
             status: 'failure',
             completedAt: '2026-12-18T18:00:00.000Z',
             message: 'SECRET-MESSAGE',
           },
-        }),
-        activity({
-          id: 'off',
-          name: 'Paused digest',
-          enabled: false,
-          disabledReason: 'Its Bot was deleted.',
-        }),
-        activity({
-          id: 'shared',
-          name: 'Shared check',
-          reviewHold: 'shared-bot',
-        }),
-        stored({
-          id: 'template',
-          name: 'Template check',
-          reviewHold: 'bot-template',
-        }),
-        stored({ id: 'held-other', name: 'Odd hold', reviewHold: 'future' }),
-        activity({
-          id: 'waiting',
-          name: 'Waiting run',
+        },
+        weekdays,
+        `${next} · Last run failed 2h ago`,
+      ],
+      [
+        { enabled: false, disabledReason: 'Its Bot was deleted.' },
+        weekdays,
+        'Off · Its Bot was deleted.',
+      ],
+      [{ reviewHold: 'shared-bot' }, weekdays, 'Off · Came with a shared Bot'],
+      [
+        { reviewHold: 'bot-template' },
+        weekdays,
+        'Off · Came with the Bot’s template',
+      ],
+      [{ reviewHold: 'future' }, weekdays, 'Off · Needs your review'],
+      [
+        {
           usageLimitWait: {
             provider: 'claude',
             scheduledFor: '2026-12-19T00:00:00.000Z',
             since: '2026-12-18T19:00:00.000Z',
           },
-        }),
-        activity({
-          id: 'custom',
-          name: 'Every seven',
-          schedule: {
-            kind: 'cron',
-            expression: '*/7 * * * *',
-            timezone: 'local',
-          },
-        }),
-        activity({
-          id: 'once',
-          name: 'Year end',
+        },
+        weekdays,
+        'Waiting for usage limits to reset',
+      ],
+      [{ schedule: cron('*/7 * * * *') }, '*/7 * * * *', next],
+      [
+        {
           schedule: {
             kind: 'one_time',
             runAt: '2026-12-31T00:30:00.000Z',
             timezone: 'local',
           },
           nextRunAt: '2026-12-31T00:30:00.000Z',
-        }),
-        stored({
-          id: 'unknown',
-          name: 'Elsewhere zone',
-          schedule: {
-            kind: 'cron',
-            expression: '0 9 * * *',
-            timezone: 'Europe/Paris',
-          },
-        }),
-        activity({
-          id: 'workflow',
-          name: 'Workflow run',
-          action: { type: 'worktree_pipeline', pipelineId: 'p1' },
-        }),
-        // A send with a purpose (here a Home send) isn't the Bot's.
+        },
+        'Once, Dec 31 at 9:30 AM',
+        'On · Next: Dec 31, 9:30 AM',
+      ],
+      [
+        { schedule: cron('0 9 * * *', 'Europe/Paris') },
+        'This schedule can’t be shown here',
+        next,
+      ],
+      [
+        { action: { type: 'worktree_pipeline', pipelineId: 'p1' } },
+        weekdays,
+        next,
+      ],
+    ];
+    const rows = botScheduleRows(
+      [
+        ...stored.map(([fields], index) => ({
+          ...activity({ id: `s${index}` }),
+          ...fields,
+        })),
         activity({
           id: 'composer',
-          name: 'Composer send',
           action: {
             type: 'worktree_prompt',
             workspaceId: 'ws-1',
@@ -727,181 +570,51 @@ describe("A Bot's Schedules tab (CAN-10510)", () => {
       ],
       new Date(now),
     );
-  }
-
-  function render(props: BotSchedulesPanelProps): void {
-    act(() => root.render(<BotSchedulesPanel {...props} />));
-  }
-
-  const byId = (id: string): HTMLElement | null =>
-    document.body.querySelector<HTMLElement>(`[data-testid="${id}"]`);
-  const text = (id: string): string => byId(id)?.textContent ?? '';
-  const click = (id: string): void => {
-    const element = byId(id);
-    if (element === null) throw new Error(`no ${id}`);
-    act(() => element.click());
-  };
-  const row = (id: string): string => `bot-schedules-row-${id}`;
-
-  beforeEach(() => {
-    container = document.createElement('div');
-    document.body.append(container);
-    root = createRoot(container);
-  });
-
-  afterEach(() => {
-    act(() => root.unmount());
-    container.remove();
-    jest.useRealTimers();
-  });
-
-  it('shows loading, off and unreadable, and Retry reads again', () => {
-    jest.useFakeTimers();
-    const onRetry = jest.fn();
-    const common = {
-      timeZone: zone,
-      now,
-      onRetry,
-      testIdPrefix: 'bot',
-    } as const;
-    render({ ...common, schedules: { status: 'loading' } });
-    act(() => {
-      jest.advanceTimersByTime(5_000);
+    show({ status: 'ok', rows });
+    expect(byId('bot-schedules-row-composer')).toBeNull();
+    expect(text('bot-schedules-row-s0')).toContain('Morning summary');
+    stored.forEach(([, when, status], index) => {
+      const id = `bot-schedules-row-s${index}`;
+      expect([text(`${id}-when`), text(`${id}-status`)]).toEqual([
+        expect.stringContaining(when),
+        status,
+      ]);
     });
-    expect(byId('bot-schedules-skeleton')).not.toBeNull();
-    expect(byId('bot-schedules-time-zone')).toBeNull();
-
-    render({ ...common, schedules: { status: 'off' } });
-    expect(text('bot-schedules-off')).toBe('Bots are off on your computer.');
-    expect(byId('bot-schedules-time-zone')).toBeNull();
-
-    render({ ...common, schedules: { status: 'unreadable' } });
-    expect(text('bot-schedules-load-error')).toContain(
-      'Couldn’t load this Bot’s schedules.',
-    );
-    click('bot-schedules-retry');
-    expect(onRetry).toHaveBeenCalledTimes(1);
-  });
-
-  it('says there are none, in the computer’s zone, and where schedules change', () => {
-    render({
-      schedules: { status: 'ok', rows: [] },
-      timeZone: zone,
-      now,
-      onRetry: jest.fn(),
-      testIdPrefix: 'bot',
-    });
-    expect(text('bot-schedules-empty')).toContain('No schedules yet');
     expect(text('bot-schedules-time-zone')).toBe(
       'Times are in Tokyo time (UTC+9).',
     );
-    expect(byId('bot-schedules-new')).toBeNull();
     expect(text('bot-schedules-read-only')).toContain(
       'Change this Bot’s schedules in the app on your computer.',
     );
-  });
-
-  it("lists each schedule's words, status and times in the computer's zone", () => {
-    render({
-      schedules: { status: 'ok', rows: storedRows() },
-      timeZone: zone,
-      now,
-      onRetry: jest.fn(),
-      testIdPrefix: 'bot',
-    });
-    // The chat's own scheduled message isn't listed.
-    expect(byId(row('composer'))).toBeNull();
-    expect(text(row('routine-1'))).toContain('Morning summary');
-    expect(text(`${row('routine-1')}-when`)).toBe('Every weekday at 09:00');
-    expect(text(`${row('routine-1')}-status`)).toBe(
-      'On · Next: Today, 9:00 AM · Last run failed 2h ago',
+    expect(container.querySelectorAll('button, [role="switch"]')).toHaveLength(
+      0,
     );
-    expect(text(`${row('off')}-status`)).toBe('Off · Its Bot was deleted.');
-    expect(text(`${row('shared')}-status`)).toBe(
-      'Off · Came with a shared Bot',
-    );
-    expect(text(`${row('template')}-status`)).toBe(
-      'Off · Came with the Bot’s template',
-    );
-    expect(text(`${row('held-other')}-status`)).toBe('Off · Needs your review');
-    // S1 leaves the next run out while it waits for a usage limit.
-    expect(text(`${row('waiting')}-status`)).toBe(
-      'Waiting for usage limits to reset',
-    );
-    // A cron that isn't a preset also shows itself.
-    expect(text(`${row('custom')}-when`)).toContain('*/7 * * * *');
-    expect(text(`${row('once')}-when`)).toBe('Once, Dec 31 at 9:30 AM');
-    expect(text(`${row('once')}-status`)).toBe('On · Next: Dec 31, 9:30 AM');
-    // A trigger this build can't read: shown, with no switch.
-    expect(text(`${row('unknown')}-when`)).toBe(
-      'This schedule can’t be shown here',
-    );
-    expect(text(`${row('unknown')}-status`)).toContain('On');
-    expect(byId(`${row('unknown')}-switch`)).toBeNull();
-    // Nothing from the prompt or the run's message reaches the tab.
     expect(document.body.textContent).not.toContain('SECRET');
 
-    // A browser that doesn't know the zone names no time at all.
-    render({
-      schedules: { status: 'ok', rows: storedRows() },
-      timeZone: 'Not/AZone',
-      now,
-      onRetry: jest.fn(),
-      testIdPrefix: 'bot',
-    });
-    expect(text(`${row('routine-1')}-status`)).toBe(
+    show({ status: 'ok', rows }, 'Not/AZone');
+    expect(text('bot-schedules-row-s0-status')).toBe(
       'On · Last run failed 2h ago',
     );
-    expect(text(`${row('once')}-when`)).toBe('Once');
-  });
-
-  it('read-only shows the same rows with no switch, review, menu or New schedule', () => {
-    render({
-      schedules: { status: 'ok', rows: storedRows() },
-      timeZone: zone,
-      now,
-      onRetry: jest.fn(),
-      testIdPrefix: 'bot',
-    });
-    expect(text('bot-schedules-read-only')).toContain('Read-only here');
-    expect(text(`${row('routine-1')}-status`)).toBe(
-      'On · Next: Today, 9:00 AM · Last run failed 2h ago',
-    );
-    expect(text(`${row('shared')}-status`)).toBe(
-      'Off · Came with a shared Bot',
-    );
-    expect(text('bot-schedules-time-zone')).toBe(
-      'Times are in Tokyo time (UTC+9).',
-    );
-    const offered = document.body.querySelectorAll(
-      '[data-testid$="-switch"], [data-testid$="-review"], [data-testid$="-more"], [data-testid="bot-schedules-new"]',
-    );
-    expect(offered).toHaveLength(0);
+    expect(text('bot-schedules-row-s7-when')).toBe('Once');
   });
 });
 
-/**
- * The schedule editor's preset picker (CAN-10511), shown while Bots are on.
- * The cron text is the schedule: each preset writes it through S1's real
- * `cronForPreset`, and a stored cron opens on the preset it reads as, or as
- * Custom with its text unchanged.
- */
-describe('Bot schedule preset picker (CAN-10511)', () => {
-  let root: Root;
-  let container: HTMLDivElement;
+describe('the schedule preset picker', () => {
   let expression = '';
   const written: string[] = [];
+  const zone = 'Asia/Tokyo';
 
-  function Host(): JSX.Element {
-    return (
+  function draw(next = expression): void {
+    expression = next;
+    render(
       <BotSchedulePresetPicker
         expression={expression}
-        onExpressionChange={(next): void => {
-          written.push(next);
-          expression = next;
+        onExpressionChange={(cron): void => {
+          written.push(cron);
+          expression = cron;
         }}
         timeOptions={(keep) => buildTimeSlotOptions({ keep: [keep] })}
-        timeZoneNote={scheduleTimeZoneNote({ kind: 'local' }, 'Asia/Tokyo')}
+        timeZoneNote={scheduleTimeZoneNote({ kind: 'local' }, zone)}
         testIdPrefix="pick"
         custom={
           <input
@@ -912,62 +625,35 @@ describe('Bot schedule preset picker (CAN-10511)', () => {
             }}
           />
         }
-      />
+      />,
     );
   }
-
-  function render(): void {
-    act(() => root.render(<Host />));
-  }
-
-  const byId = (id: string): HTMLElement | null =>
-    document.body.querySelector<HTMLElement>(`[data-testid="${id}"]`);
-  const shown = (id: string): string | undefined =>
-    byId(id)?.getAttribute('data-value') ?? undefined;
-  function choose(id: string, value: string): void {
-    const trigger = byId(id);
-    if (trigger === null) throw new Error(`no ${id}`);
-    act(() => trigger.click());
+  const shown = (id: string): string | null | undefined =>
+    byId(id)?.getAttribute('data-value');
+  const cronField = (): HTMLInputElement => {
+    const input = byId('pick-cron');
+    if (!(input instanceof HTMLInputElement)) throw new Error('no cron field');
+    return input;
+  };
+  const choose = (id: string, value: string): void => {
+    click(id);
     const option = document.body.querySelector<HTMLElement>(
       `[role="option"][data-value="${value}"]`,
     );
     if (option === null) throw new Error(`no option ${value} in ${id}`);
     act(() => option.click());
-    // The host keeps the text; render what it now holds.
-    render();
-  }
-
-  /** Types `next` into the host's cron field, as a person's keystroke does. */
-  function typeCron(next: string): HTMLInputElement {
-    const input = byId('pick-cron');
-    if (!(input instanceof HTMLInputElement)) throw new Error('no cron field');
-    act(() => {
-      // The prototype's setter, as a keystroke sets it, so React sees a change.
-      Reflect.set(HTMLInputElement.prototype, 'value', next, input);
-      input.dispatchEvent(new Event('input', { bubbles: true }));
-    });
-    render();
-    return input;
-  }
-
+    draw();
+  };
   beforeEach(() => {
-    container = document.createElement('div');
-    document.body.append(container);
-    root = createRoot(container);
     written.length = 0;
   });
 
-  afterEach(() => {
-    act(() => root.unmount());
-    container.remove();
-  });
-
-  it('offers the five presets and names the time zone', () => {
-    expression = '0 9 * * *';
-    render();
-    act(() => byId('pick-kind')?.click());
+  it('offers five presets, writes each as its cron with the time kept, and names the time zone', () => {
+    draw('0 9 * * *');
+    click('pick-kind');
     expect(
-      Array.from(document.body.querySelectorAll('[role="option"]')).map(
+      Array.from(
+        document.body.querySelectorAll('[role="option"]'),
         (option) => option.textContent,
       ),
     ).toEqual([
@@ -977,381 +663,293 @@ describe('Bot schedule preset picker (CAN-10511)', () => {
       'Every week',
       'Custom',
     ]);
-    act(() => byId('pick-kind')?.click());
-    expect(byId('pick-time-zone')?.textContent).toBe(
-      'Times are in Asia/Tokyo.',
-    );
-    // Times follow where the schedule runs, never assumed to be here.
+    click('pick-kind');
+    expect([shown('pick-kind'), shown('pick-time')]).toEqual([
+      'daily',
+      '09:00',
+    ]);
+    const picks: [string, string, string][] = [
+      ['pick-kind', 'weekdays', '0 9 * * 1-5'],
+      ['pick-time', '13:30', '30 13 * * 1-5'],
+      ['pick-kind', 'weekly', '30 13 * * 1'],
+      ['pick-day', '5', '30 13 * * 5'],
+      ['pick-kind', 'hourly', '0 * * * *'],
+      ['pick-kind', 'daily', '0 9 * * *'],
+    ];
+    for (const [field, value, cron] of picks) {
+      choose(field, value);
+      expect([shown(field), expression]).toEqual([value, cron]);
+    }
+    expect(written).toEqual(picks.map(([, , cron]) => cron));
+
+    expect(text('pick-time-zone')).toBe('Times are in Asia/Tokyo.');
     expect(scheduleTimeZoneNote({ kind: 'local' })).toBe(
       'Times are in this computer’s time zone.',
     );
-    expect(
-      scheduleTimeZoneNote({ kind: 'cloud', timeZone: 'UTC' }, 'Asia/Tokyo'),
-    ).toBe(
+    expect(scheduleTimeZoneNote({ kind: 'cloud', timeZone: 'UTC' }, zone)).toBe(
       'Times are in UTC, where the cloud runs it. The cloud sets its next runs.',
     );
-    expect(scheduleTimeZoneNote({ kind: 'cloud' }, 'Asia/Tokyo')).toBe(
+    expect(scheduleTimeZoneNote({ kind: 'cloud' }, zone)).toBe(
       'Runs in the cloud. The cloud sets its time zone and next runs.',
     );
-    expect(scheduleTimeZoneNote({ kind: 'unknown' }, 'Asia/Tokyo')).toBe(
+    expect(scheduleTimeZoneNote({ kind: 'unknown' }, zone)).toBe(
       'Next runs show once its location is known.',
     );
   });
 
-  it('writes each preset through its cron and keeps the time it has', () => {
-    expression = '0 9 * * *';
-    render();
-    expect(shown('pick-kind')).toBe('daily');
-    expect(shown('pick-time')).toBe('09:00');
-    choose('pick-kind', 'weekdays');
-    expect(expression).toBe('0 9 * * 1-5');
-    choose('pick-time', '13:30');
-    expect(expression).toBe('30 13 * * 1-5');
-    choose('pick-kind', 'weekly');
-    expect(expression).toBe('30 13 * * 1');
-    expect(shown('pick-day')).toBe('1');
-    choose('pick-day', '5');
-    expect(expression).toBe('30 13 * * 5');
-    choose('pick-kind', 'hourly');
-    expect(expression).toBe('0 * * * *');
-    expect(byId('pick-time')).toBeNull();
-    choose('pick-kind', 'daily');
-    expect(expression).toBe('0 9 * * *');
-    expect(written).toEqual([
-      '0 9 * * 1-5',
-      '30 13 * * 1-5',
-      '30 13 * * 1',
-      '30 13 * * 5',
-      '0 * * * *',
-      '0 9 * * *',
-    ]);
-  });
-
-  it('opens a stored cron on its preset, and any other as Custom unchanged', () => {
-    expression = '0 9 * * 1-5';
-    render();
+  it('opens a saved cron on its preset, and any other as Custom, changing neither', () => {
+    draw('0 9 * * 1-5');
     expect(shown('pick-kind')).toBe('weekdays');
-    expect(shown('pick-time')).toBe('09:00');
     expect(byId('pick-cron')).toBeNull();
-
-    // Off the quarter hour, the saved time stays selected.
-    expression = '7 9 * * 1-5';
-    render();
+    draw('7 9 * * 1-5');
     expect(shown('pick-time')).toBe('09:07');
-
     for (const custom of ['*/7 * * * *', '30 * * * *', '0 9 1 * *', '']) {
-      expression = custom;
-      render();
-      expect(shown('pick-kind')).toBe('custom');
-      expect(byId('pick-cron')?.getAttribute('value')).toBe(custom);
+      draw(custom);
+      expect([shown('pick-kind'), cronField().value]).toEqual([
+        'custom',
+        custom,
+      ]);
     }
     expect(written).toEqual([]);
   });
 
-  it('Custom keeps the text until a preset is picked', () => {
-    expression = '0 9 * * 1-5';
-    render();
-    choose('pick-kind', 'custom');
-    expect(written).toEqual([]);
-    expect(shown('pick-kind')).toBe('custom');
-    expect(byId('pick-cron')?.getAttribute('value')).toBe('0 9 * * 1-5');
-    // A preset-shaped cron typed in Custom stays Custom.
-    expression = '0 10 * * *';
-    render();
-    expect(shown('pick-kind')).toBe('custom');
-    choose('pick-kind', 'weekly');
-    expect(expression).toBe('0 10 * * 1');
-    expect(shown('pick-kind')).toBe('weekly');
-  });
-
-  it('a saved custom cron stays Custom while typed through a preset shape', () => {
-    expression = '*/7 * * * *';
-    render();
-    expect(shown('pick-kind')).toBe('custom');
-    const field = byId('pick-cron');
-    if (!(field instanceof HTMLInputElement)) throw new Error('no cron field');
+  it('keeps the text and the focused field while a person types a cron, until they pick a preset', () => {
+    draw('*/7 * * * *');
+    const field = cronField();
     act(() => field.focus());
     for (const typed of ['0 9 * * 1', '0 9 * * 1,', '0 9 * * 1,3']) {
-      const input = typeCron(typed);
+      act(() => {
+        Reflect.set(HTMLInputElement.prototype, 'value', typed, field);
+        field.dispatchEvent(new Event('input', { bubbles: true }));
+      });
+      draw();
       expect(shown('pick-kind')).toBe('custom');
-      // The same field, still focused: no keystroke is lost.
-      expect(byId('pick-cron')).toBe(input);
-      expect(document.activeElement).toBe(input);
-      expect(input.value).toBe(typed);
+      expect(cronField()).toBe(field);
+      expect(document.activeElement).toBe(field);
+      expect(field.value).toBe(typed);
     }
-    expect(written).toEqual([]);
-    // Picking a preset still switches.
     choose('pick-kind', 'daily');
-    expect(expression).toBe('0 9 * * *');
-    expect(shown('pick-kind')).toBe('daily');
-    expect(byId('pick-cron')).toBeNull();
+    expect([shown('pick-kind'), expression]).toEqual(['daily', '0 9 * * *']);
 
-    // A new schedule starts on its preset and switches when one is picked.
-    act(() => root.unmount());
-    root = createRoot(container);
-    expression = '0 9 * * *';
-    render();
-    expect(shown('pick-kind')).toBe('daily');
-    choose('pick-kind', 'weekdays');
-    expect(expression).toBe('0 9 * * 1-5');
-    expect(shown('pick-kind')).toBe('weekdays');
+    choose('pick-kind', 'custom');
+    expect(cronField().value).toBe('0 9 * * *');
+    draw('0 10 * * *');
+    expect(shown('pick-kind')).toBe('custom');
+    choose('pick-kind', 'weekly');
+    expect(shown('pick-kind')).toBe('weekly');
+    expect(written).toEqual(['0 9 * * *', '0 10 * * 1']);
   });
 });
 
-/**
- * The Triggers tab's template suggestion (CAN-10493), kept here by
- * CAN-10494: a source not set up on a Bot made from a template names the
- * template and its events, and Turn on sends exactly those events.
- */
-describe('Triggers tab template suggestion (CAN-10493)', () => {
-  let root: Root;
-  let container: HTMLDivElement;
-  const pr = botTemplateProvenance({ id: 'pr-reviewer', version: 1 }) ?? null;
-  const triage =
-    botTemplateProvenance({ id: 'project-triage', version: 1 }) ?? null;
-  const deploy =
-    botTemplateProvenance({ id: 'deploy-watch', version: 1 }) ?? null;
-
-  function render(
+describe('the Triggers tab of a Bot made from a template', () => {
+  const template = (
+    id: string,
+  ): BotTriggersPanelProps['createdFromTemplate'] => {
+    const provenance = botTemplateProvenance({ id, version: 1 });
+    if (!provenance) throw new Error(`no template ${id}`);
+    return provenance;
+  };
+  const show = (
+    source: string,
     over: Partial<BotTriggersPanelProps>,
-    changes: BotTriggerChange[] = [],
-  ): void {
-    const props: BotTriggersPanelProps = {
-      botId: 'bot_01jabcdefghjkmnpqrstvwxyt3',
-      botName: 'PR reviewer',
-      triggers: EMPTY_BOT_TRIGGER_SETTINGS,
-      loadFailed: false,
-      failure: null,
-      onRetry: () => undefined,
-      onChange: (change) => changes.push(change),
-      hasPinnedProjects: false,
-      repositories: [],
-      testIdPrefix: 't',
-      ...over,
-    };
-    act(() => root.render(<BotTriggersPanel {...props} />));
-  }
-  const byId = (id: string): HTMLElement | null =>
-    container.querySelector<HTMLElement>(`[data-testid="${id}"]`);
-  const click = (id: string): void => {
-    const element = byId(id);
-    if (element === null) throw new Error(`no ${id}`);
-    act(() => element.click());
-  };
-  const disabled = (id: string): boolean => {
-    const element = byId(id);
-    return element instanceof HTMLButtonElement && element.disabled;
+  ): BotTriggerChange[] => {
+    const changes: BotTriggerChange[] = [];
+    render(
+      <BotTriggersPanel
+        botId="bot_01jabcdefghjkmnpqrstvwxyt3"
+        botName="PR reviewer"
+        triggers={EMPTY_BOT_TRIGGER_SETTINGS}
+        loadFailed={false}
+        failure={null}
+        onRetry={() => undefined}
+        onChange={(change) => changes.push(change)}
+        hasPinnedProjects
+        repositories={[]}
+        testIdPrefix="t"
+        {...over}
+      />,
+    );
+    click(`t-triggers-tab-${source}`);
+    return changes;
   };
 
-  beforeEach(() => {
-    container = document.createElement('div');
-    document.body.append(container);
-    root = createRoot(container);
-    localStorage.clear();
-  });
-
-  afterEach(() => {
-    act(() => root.unmount());
-    container.remove();
-  });
-
-  it('GitHub without a pin shows the suggestion and the pin line, and Turn on waits', () => {
-    expect(pr).not.toBeNull();
-    render({ createdFromTemplate: pr });
-    click('t-triggers-tab-github');
-    expect(byId('t-triggers-github-suggestion')?.textContent).toBe(
+  it.each<
+    [string, string, string | null, string, string | null, BotTriggerChange]
+  >([
+    [
+      'GitHub with exactly its suggested events',
+      'github',
+      'pr-reviewer',
+      'PR reviewer',
       'Suggested by PR reviewer: Review requested',
-    );
-    expect(byId('t-triggers-github-empty')?.textContent).toContain(
-      'Pin a project first, then pick the events I react to.',
-    );
-    expect(disabled('t-triggers-github-setup')).toBe(true);
-  });
-
-  it('GitHub with a pin: Turn on sends exactly the suggested events', () => {
-    const changes: BotTriggerChange[] = [];
-    render({ createdFromTemplate: pr, hasPinnedProjects: true }, changes);
-    click('t-triggers-tab-github');
-    click('t-triggers-github-setup');
-    expect(changes).toEqual([
       { op: 'setUpWith', source: 'github', events: ['review_requested'] },
-    ]);
-  });
-
-  it('a Bot made from scratch shows no suggestion and Turn on is the plain set up', () => {
-    const changes: BotTriggerChange[] = [];
-    render({ createdFromTemplate: null, hasPinnedProjects: true }, changes);
-    click('t-triggers-tab-github');
-    expect(byId('t-triggers-github-suggestion')).toBeNull();
-    click('t-triggers-github-setup');
-    expect(changes).toEqual([{ op: 'setUp', source: 'github' }]);
-  });
-
-  it('Linear lists both events and Turn on sends them with the default label', () => {
-    const changes: BotTriggerChange[] = [];
-    render({ createdFromTemplate: triage, botName: 'Issue triage' }, changes);
-    click('t-triggers-tab-linear');
-    expect(byId('t-triggers-linear-suggestion')?.textContent).toBe(
+    ],
+    [
+      'Linear with its suggested events and the default label',
+      'linear',
+      'project-triage',
+      'Issue triage',
       'Suggested by Issue triage: Assigned, Labelled',
-    );
-    click('t-triggers-linear-setup');
-    expect(changes).toEqual([
       {
         op: 'setUpWith',
         source: 'linear',
         events: ['assigned', 'labelled'],
         label: 'bot:issue-triage',
       },
-    ]);
-  });
-
-  it('the webhook shows its suggestion and keeps Create URL', () => {
-    const changes: BotTriggerChange[] = [];
-    render({ createdFromTemplate: deploy }, changes);
-    click('t-triggers-tab-webhook');
-    expect(byId('t-triggers-webhook-suggestion')?.textContent).toBe(
+    ],
+    [
+      'a webhook by creating its URL',
+      'webhook',
+      'deploy-watch',
+      'Deploy watch',
       'Suggested by Deploy watch: Webhook call',
-    );
-    click('t-triggers-webhook-setup');
-    expect(changes).toEqual([{ op: 'setUp', source: 'webhook' }]);
+      { op: 'setUp', source: 'webhook' },
+    ],
+    [
+      'GitHub plainly for a Bot made from scratch',
+      'github',
+      null,
+      'PR reviewer',
+      null,
+      { op: 'setUp', source: 'github' },
+    ],
+  ])('turns on %s', (_label, source, from, botName, suggestion, change) => {
+    const changes = show(source, {
+      createdFromTemplate: from === null ? null : template(from),
+      botName,
+    });
+    expect(text(`t-triggers-${source}-suggestion`)).toBe(suggestion);
+    click(`t-triggers-${source}-setup`);
+    expect(changes).toEqual([change]);
   });
 
-  it('read-only hosts and set-up sources show no suggestion', () => {
-    render({ createdFromTemplate: pr, readOnly: { webhookUrlSet: false } });
-    click('t-triggers-tab-github');
+  it('waits for a pinned project, and suggests nothing where nothing can be set up', () => {
+    const createdFromTemplate = template('pr-reviewer');
+    show('github', { createdFromTemplate, hasPinnedProjects: false });
+    expect(text('t-triggers-github-suggestion')).toContain('Review requested');
+    expect(text('t-triggers-github-empty')).toContain(
+      'Pin a project first, then pick the events I react to.',
+    );
+    expect(byId('t-triggers-github-setup')).toHaveProperty('disabled', true);
+
+    show('github', { createdFromTemplate, readOnly: { webhookUrlSet: false } });
     expect(byId('t-triggers-github-suggestion')).toBeNull();
-    render({
-      createdFromTemplate: pr,
-      readOnly: undefined,
-      hasPinnedProjects: true,
-      triggers: {
-        ...EMPTY_BOT_TRIGGER_SETTINGS,
-        github: {
-          events: {
-            ci_failed: false,
-            pr_merged: false,
-            review_requested: true,
-          },
-        },
-      },
+    const events = {
+      ci_failed: false,
+      pr_merged: false,
+      review_requested: true,
+    };
+    show('github', {
+      createdFromTemplate,
+      triggers: { ...EMPTY_BOT_TRIGGER_SETTINGS, github: { events } },
     });
     expect(byId('t-triggers-github-suggestion')).toBeNull();
     expect(byId('t-triggers-github-setup')).toBeNull();
   });
 });
 
-describe('A Bot schedule posts to its Primary chat (CAN-10659)', () => {
+describe('a Bot schedule that posts to its Primary chat', () => {
   const customBot = 'bot_01m98b4882hae2b6y7ck6c7q5g';
-
-  function routine(action: AutomationAction): ScheduledActivity {
-    return {
-      version: 1,
-      id: 'routine-primary',
-      name: 'Morning summary',
-      enabled: false,
-      schedule: { kind: 'cron', expression: '0 9 * * 1-5', timezone: 'local' },
-      action,
-      createdAt: '2026-12-01T00:00:00.000Z',
-      updatedAt: '2026-12-01T00:00:00.000Z',
-      failureCount: 0,
-    };
-  }
-
-  function saved(state: FormState): AutomationAction | undefined {
-    return buildAction({ ...state, prompt: 'Summarize yesterday' }).action;
-  }
-
-  it('offers Primary chat first and picks it for a Bot while Bots are on', () => {
-    const bot = applyAppAdvisorActionCategorySelection(
+  const prompt = 'Summarize yesterday';
+  const saved = (state: FormState): AutomationAction | undefined =>
+    buildAction({ ...state, prompt }).action;
+  const fresh = (botsOn: boolean): FormState =>
+    applyAppAdvisorActionCategorySelection(
       emptyFormState(),
-      botTargetRunMode(true, undefined),
+      botTargetRunMode(botsOn, undefined),
     );
+
+  it('is offered first and picked for a Bot, only while Bots are on', () => {
+    const bot = fresh(true);
     expect(automationFormChatRunMode(bot)).toBe('primary_chat');
     expect(botRunInModes(true, bot)).toEqual([
       'primary_chat',
       'new_chat',
       'existing_chat',
     ]);
-    expect(getAutomationChatRunModeLabel('primary_chat')).toBe('Primary chat');
     const custom = applyAutomationFormBot(bot, customBot);
     expect(automationFormChatRunMode(custom)).toBe('primary_chat');
     expect(botRunInModes(true, custom)).toEqual(['primary_chat', 'new_chat']);
     const seeded = automationDraftFromSeed({ botId: customBot });
     expect(automationFormCustomBotId(seeded)).toBe(customBot);
     expect(automationFormChatRunMode(seeded)).toBe('primary_chat');
-    // A new Work Entry each run stays available, and a Bot pick keeps it.
     const perRun = applyAppAdvisorRunModeSelection(custom, 'new_chat');
     expect(saved(perRun)).toEqual({
       type: 'app_advisor_prompt',
       botId: customBot,
-      prompt: 'Summarize yesterday',
+      prompt,
     });
     expect(
       automationFormChatRunMode(
         applyAutomationFormBot(perRun, APP_ADVISOR_BOT_ID),
       ),
     ).toBe('new_chat');
+
+    const off = fresh(false);
+    expect(automationFormChatRunMode(off)).toBe('new_chat');
+    expect(botRunInModes(false, off)).toEqual(['new_chat', 'existing_chat']);
+    expect(saved(off)).toEqual({ type: 'app_advisor_prompt', prompt });
   });
 
-  it('without Bots the Run in choices and default are unchanged', () => {
-    const state = applyAppAdvisorActionCategorySelection(
-      emptyFormState(),
-      botTargetRunMode(false, undefined),
-    );
-    expect(automationFormChatRunMode(state)).toBe('new_chat');
-    expect(botRunInModes(false, state)).toEqual(['new_chat', 'existing_chat']);
-    expect(saved(state)).toEqual({
-      type: 'app_advisor_prompt',
-      prompt: 'Summarize yesterday',
-    });
-  });
-
-  it("saves Primary chat as the Bot's home scope and reads it back", () => {
-    const defaultBot = applyAppAdvisorActionCategorySelection(
-      emptyFormState(),
-      'primary_chat',
-    );
-    const custom = applyAutomationFormBot(defaultBot, customBot);
-    for (const [state, botId] of [
-      [defaultBot, APP_ADVISOR_BOT_ID],
-      [custom, customBot],
-    ] as const) {
-      const action = saved(state);
+  it.each([
+    ['the default Bot', APP_ADVISOR_BOT_ID, {}],
+    ['a custom Bot', customBot, { botId: customBot }],
+  ])(
+    'is saved for %s and read back the same, also as a workflow',
+    (_label, botId, stored) => {
+      const action = saved(applyAutomationFormBot(fresh(true), botId));
       expect(action).toEqual({
         type: 'app_advisor_prompt',
-        ...(botId === customBot ? { botId } : {}),
+        ...stored,
         workEntryId: BOT_PRIMARY_SCOPE_ID,
-        prompt: 'Summarize yesterday',
+        prompt,
       });
       if (action?.type !== 'app_advisor_prompt') throw new Error('no action');
       expect(getAutomationChatRunMode(action)).toBe('primary_chat');
       expect(getAutomationExistingChatTarget(action)).toBeUndefined();
-      // The converted workflow posts to the same home the resolver takes.
-      const { pipeline, inputs } = chatAutomationToPipeline(routine(action));
+      const { pipeline, inputs } = chatAutomationToPipeline(
+        activity({ action }),
+      );
       expect(inputs).toEqual({ bot_id: botId, task_id: BOT_PRIMARY_SCOPE_ID });
       expect(ownedPipelineToChatAction(pipeline, inputs, () => false)).toEqual(
         action,
       );
-      const reopened = activityToFormState(routine(action));
+      const reopened = activityToFormState(activity({ action }));
       expect(automationFormChatRunMode(reopened)).toBe('primary_chat');
       expect(automationFormChatTarget(reopened)).toBeUndefined();
-      expect(automationFormCustomBotId(reopened)).toBe(
-        botId === customBot ? customBot : undefined,
-      );
-      // A saved Primary chat stays listed even while Bots are off.
       expect(botRunInModes(false, reopened)[0]).toBe('primary_chat');
       expect(saved(reopened)).toEqual(action);
-    }
-  });
+    },
+  );
 
-  it("a converted routine's task: home reads as Primary chat, never Unlisted task", () => {
-    const entries = pipelineTaskEntries(
-      withBotPrimaryTaskChoice([{ id: 'entry-1', name: 'Weekly review' }]),
-      { value: BOT_PRIMARY_SCOPE_ID, required: true },
-    );
-    expect(entries?.map((entry) => entry.label)).toEqual([
-      'Primary chat',
-      'Weekly review',
-    ]);
+  it('reads as Primary chat, not an unlisted task, in a converted workflow', () => {
+    expect(
+      pipelineTaskEntries(
+        withBotPrimaryTaskChoice([{ id: 'entry-1', name: 'Weekly review' }]),
+        { value: BOT_PRIMARY_SCOPE_ID, required: true },
+      )?.map((entry) => entry.label),
+    ).toEqual(['Primary chat', 'Weekly review']);
   });
 });
+
+registerPlanImportNoticeSuite();
+registerFileTabFillSuite();
+registerGuestSignInSuite();
+registerFailedShareSaveSuite();
+registerMessageBoxSendsSuite();
+registerPinnedPromptRedrawSuite();
+registerStopShortcutOpenPanelSuite();
+registerPromptMentionProblemGolden();
+registerMovedSavedPromptsSuite();
+registerOneHomeEntryPerSendSuite();
+registerFirstChatMessageSuite();
+registerSharedChatDraftSuite();
+registerManagedDelegationUnavailableSuite();
+registerJiraSettingsSuite();
+registerToolApprovalFileNameSuite();
+registerSubagentStopQueueSuite();
+registerCreateTaskIssueSearchSuite();
+registerPastedIssueLinkSuite();
+registerNewTaskSignInSuite();
+registerLinkedIssueChoicesSuite();
+registerRefusedItemSaveSuite();

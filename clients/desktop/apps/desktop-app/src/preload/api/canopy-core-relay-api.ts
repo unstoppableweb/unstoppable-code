@@ -14,7 +14,6 @@ import {
   type CanopyCoreRelayRequest,
 } from '../../shared/canopy-core-relay';
 
-// A type-checked kind table instead of the protocol barrel's schemas, which the preload bundle does not need.
 const ERROR_KINDS: Readonly<Record<CanopyErrorKind, true>> = {
   invalid_argument: true,
   unauthenticated: true,
@@ -47,7 +46,6 @@ function isErrorKind(value: unknown): value is CanopyErrorKind {
   );
 }
 
-// Mirrors the protocol name grammar; main already validated the code.
 const OPERATION_CODE = /^(core|worker)(\.[a-z][A-Za-z0-9]*){2,}$/;
 function isOperationCode(value: unknown): value is CanopyOperationCode {
   return typeof value === 'string' && OPERATION_CODE.test(value);
@@ -64,10 +62,6 @@ function toRetry(value: unknown): CanopyRetryDirective {
   return { kind: 'never' };
 }
 
-/**
- * Main sends validated, redacted payloads; this only re-shapes the untyped IPC
- * result, keeping the same allowlisted `details` main does.
- */
 function toError(value: unknown): CanopyErrorPayload {
   if (!isRecord(value) || !isErrorKind(value.kind)) return INVALID_REPLY;
   if (typeof value.message !== 'string' || value.message.length === 0)
@@ -90,7 +84,6 @@ function toReply(reply: unknown): CanopyCoreRelayReply {
   return { ok: false, error: INVALID_REPLY };
 }
 
-/** IPC rejection can lose a committed result; retain a supplied mutation key. */
 function lostReplyRetry(request: CanopyCoreRelayRequest): CanopyRetryDirective {
   if (request.kind === 'request') {
     const meta = request.params._meta;
@@ -104,7 +97,6 @@ function lostReplyRetry(request: CanopyCoreRelayRequest): CanopyRetryDirective {
   return { kind: 'never' };
 }
 
-/** Forwards every relay request on one channel; main validates and authorizes it. */
 export function createCanopyCoreRelayApi(
   ipc: Pick<IpcRenderer, 'invoke'>,
 ): CanopyCoreRelayApi {

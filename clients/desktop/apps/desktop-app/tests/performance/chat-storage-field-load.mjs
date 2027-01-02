@@ -1,39 +1,4 @@
 #!/usr/bin/env node
-/**
- * Replays a captured field load (`field-load-capture.mjs`) against the real
- * chat-storage commit path and the real Codex owner-admission lanes.
- *
- *   pnpm run perf:desktop:chat-storage-field-load [--profile smoke|field]
- *     [--capture FILE] [--duration-ms N] [--byte-scale N] [--output FILE]
- *
- * `smoke` shrinks every byte dimension so local and CI checks stay quick.
- * `field` replays the capture at full size: the 2026-10-06 default has ten
- * concurrent turns over 1 to 78 MB committed transcripts, running delegated
- * agent cards inside committed history, and several Codex chats sharing one
- * pooled app-server. Transcripts hold deterministic synthetic text only.
- *
- * Each captured working-set chat becomes one owner, seeded to the captured
- * committed size, tab-index size, and card positions; chats captured in one
- * scope share a scope here too. Every owner then runs one open turn in a
- * closed loop: its next provider event is admitted only when the previous
- * event's durable commit settles, as both providers do while chat storage
- * does not group-commit. A captured share of the events patch a running
- * delegated-agent card in committed history; the rest append to the active
- * turn.
- *
- * Claude owners stand for one process each, so they only ever wait on their
- * own commits. Codex owners share one `OwnerAdmissionLanes` and one ordered
- * pipe, exactly as on a pooled app-server: the pump stops reading when the
- * lanes pause the source at the retained-frame cap, so a slow owner's backlog
- * stalls every owner on the pool. Every pooled frame commits, which is the
- * worst case: a live app-server also sends text deltas that commit nothing,
- * so the field pipe drains faster per frame than this one.
- *
- * The report uses the units of the `chat_storage_activity_summary` app
- * diagnostic (per-minute commits, bytes written, syncs, commit time), so the
- * replay can be read against the capture's own field medians. Plain Node
- * stands in for Electron main; times are E2E-relative, not release evidence.
- */
 import {
   mkdir,
   mkdtemp,
@@ -64,11 +29,8 @@ export const FIELD_LOAD_PROFILES = {
 
 const MIN_COMMITTED_BYTES = 64 * 1024;
 const MIN_ROW_BYTES = 256;
-/** Wire bytes of one Codex notification when the capture has no hold peak. */
 const DEFAULT_FRAME_BYTES = 1_536;
-/** Rounds of the pooled pipe's frame schedule before it yields the loop. */
 const PUMP_BATCH_ROUNDS = 16;
-/** Most frames one pooled owner gets per round, however busy it was. */
 const MAX_FRAME_WEIGHT = 32;
 const NO_CARDS = {
   bytes: { p50: 0 },
@@ -80,10 +42,6 @@ function clamp(value, low, high) {
   return Math.min(high, Math.max(low, value));
 }
 
-/**
- * Turns a capture into the owners to replay. Pure, so the mapping from field
- * numbers to workload is testable without touching storage.
- */
 export function fieldLoadReplayPlan(capture, profile) {
   const byteCap = capture.diagnostics?.codexStdoutHolds?.['stdout-byte-cap'];
   const frameBytes =
@@ -92,9 +50,6 @@ export function fieldLoadReplayPlan(capture, profile) {
       : DEFAULT_FRAME_BYTES;
   const working = capture.scopes.flatMap((scope) =>
     scope.chats
-      // The working set: chats whose transcript was shaped (an active turn
-      // or an observed rewrite, above the capture's size floor) and any
-      // smaller chat with an active turn.
       .filter((chat) => chat.transcript || chat.activeTurn)
       .map((chat) => ({ scope, chat })),
   );
@@ -103,8 +58,6 @@ export function fieldLoadReplayPlan(capture, profile) {
   );
   const chatsInScope = new Map();
   const owners = working.slice(0, profile.maxOwners).map(({ scope, chat }) => {
-    // Chats of one captured scope share a scope here too: one index and one
-    // serialized commit queue.
     const ordinal = (chatsInScope.get(scope.label) ?? 0) + 1;
     chatsInScope.set(scope.label, ordinal);
     const cards = chat.transcript?.delegationCards ?? NO_CARDS;
@@ -120,9 +73,6 @@ export function fieldLoadReplayPlan(capture, profile) {
           : chat.committedBytes / Math.max(1, chat.committedMessages),
       ),
     );
-    // Only cards that were still running can be patched. A chat whose cards
-    // had all settled by capture time still shows the rewrites they caused,
-    // so its most recent cards stand in for the ones that were running.
     const rewritesPerMinute = chat.committedRewrites?.perMinute.p50 ?? 0;
     const cardByteFractions =
       cards.liveByteFractions.length > 0
@@ -143,9 +93,6 @@ export function fieldLoadReplayPlan(capture, profile) {
       tabIndexBytes: Math.round(chat.tabIndexBytes * profile.byteScale),
       cardByteFractions,
       cardBytes: Math.max(MIN_ROW_BYTES, cards.bytes.p50),
-      // `persisted-projection` models delegate logs: a running card commits
-      // when it appears and when it settles, never for progress, so within a
-      // replay window it is not patched.
       patchShare:
         profile.cardPolicy === 'persisted-projection' ||
         profile.cardPolicy === 'stream-descriptor' ||
@@ -161,9 +108,6 @@ export function fieldLoadReplayPlan(capture, profile) {
       },
     };
   });
-  // A pooled app-server interleaves its owners' frames on one pipe in
-  // proportion to how much each chat is producing. The captured commit rates
-  // give that mix; the quietest pooled owner gets one frame per round.
   const pooled = owners.filter((owner) => owner.provider === 'codex');
   const quietest = Math.max(
     1,
@@ -227,13 +171,11 @@ function cardTranscript(chatId, ordinal, sequence, bytes) {
       delegationId,
       status: 'running',
       outputTruncated: false,
-      // A running card is only valid with the route it was assigned.
       routeSnapshot: {
         selectedModelId: 'synthetic-model',
         runtimeModelId: 'synthetic-model',
         harnessId: 'claude',
       },
-      // The sequence changes the row; the padding keeps its size constant.
       partialText: filler(
         `progress-${String(sequence).padStart(8, '0')}`,
         bytes,
@@ -242,7 +184,6 @@ function cardTranscript(chatId, ordinal, sequence, bytes) {
   };
 }
 
-/** One summary line of numbers for a list of durations. */
 function latency(values) {
   return {
     count: values.length,
@@ -257,8 +198,6 @@ function perMinute(value, elapsedMs) {
 }
 
 async function loadRuntime() {
-  // tsx loads these TypeScript sources as CommonJS; take the exports from
-  // whichever shape the loader produced.
   const load = async (specifier) => {
     const module = await import(specifier);
     return module.default ?? module;
@@ -284,7 +223,6 @@ async function loadRuntime() {
   };
 }
 
-/** Synthetic committed rows of one chat, with cards at the captured offsets. */
 async function* seedMessages(runtime, owner, chatId, seeded) {
   const cardOffsets = owner.cardByteFractions.map((fraction) =>
     Math.round(fraction * owner.committedBytes),
@@ -308,13 +246,11 @@ async function* seedMessages(runtime, owner, chatId, seeded) {
       seeded.rows,
       owner.meanRowBytes,
     );
-    // Seeding is not measured; keep the loop responsive anyway.
     if (seeded.rows % 512 === 0)
       await new Promise((resolve) => setImmediate(resolve));
   }
 }
 
-/** Seeds one scope with its owners' chats and opens a turn on each. */
 export function storageFormatOption(value = 'v2') {
   if (!['v2', 'v3', 'v4'].includes(value))
     throw new Error(`Unknown storage format: ${value}`);
@@ -349,9 +285,6 @@ async function seedScope(runtime, root, scope, owners, storageFormat, d11) {
               title: chatId,
               createdAt: '2026-10-06T00:00:00.000Z',
               providerType: owner.provider,
-              // Stands in for the captured tab-index footprint (delivery,
-              // artifact, and turn-diff bookkeeping) every commit
-              // republishes.
               globalInstructionsSnapshot: filler('index', owner.tabIndexBytes),
             },
             messages: d11
@@ -395,8 +328,6 @@ async function seedScope(runtime, root, scope, owners, storageFormat, d11) {
             chatIds: [chatId],
           });
     const turnStartedAt = seeded.rows + 1;
-    // Open the turn the way a prompt does: a committed user row plus an open
-    // timer in the active tail.
     await commit([
       {
         type: 'runtime.patched',
@@ -440,8 +371,6 @@ async function seedScope(runtime, root, scope, owners, storageFormat, d11) {
       starvedMs: 0,
       starvedAt: undefined,
     };
-    // Spread the patches evenly through the events instead of sampling, so a
-    // run is deterministic.
     const patchEvery =
       owner.patchShare > 0 ? Math.max(1, Math.round(1 / owner.patchShare)) : 0;
     state.next = async () => {
@@ -482,7 +411,6 @@ async function seedScope(runtime, root, scope, owners, storageFormat, d11) {
   return { backend, owners: states };
 }
 
-/** Runs the plan and returns the report artifact. */
 export async function runFieldLoadReplay(plan, { root, storageFormat = 'v2' }) {
   if (plan.cardPolicy === 'd11-cards' && storageFormat !== 'v4')
     throw new Error('d11-cards policy requires --storage-format v4');
@@ -495,7 +423,6 @@ export async function runFieldLoadReplay(plan, { root, storageFormat = 'v2' }) {
       rewrites.push(record);
       d11?.observeRewrite(record);
     },
-    // One record per rewrite: step past the per-chat rate limit each time.
     now: () =>
       (diagnosticClock +=
         runtime.CHAT_TRANSCRIPT_REWRITE_DIAGNOSTIC_INTERVAL_MS),
@@ -629,7 +556,6 @@ async function runChildDescriptorScenario(
     final,
     blocks: [{ type: 'text', text: filler(target.delegationId, bytes) }],
   });
-  // One long-open item remains present through every size-triggered cycle.
   await backend.commitChildStream(targets[0], 'long-open', [
     item(targets[0], 0, false, 8_192),
   ]);
@@ -913,8 +839,6 @@ async function replay(
       },
       onSourcePauseChange: () => undefined,
       onAdmissionFailure: (error) => failures.push(error),
-      onDeliveryFailure: (error) => failures.push(error),
-      // The replay reports the pause itself; long-hold lines add nothing.
       reportLongHold: () => undefined,
       warnLongHold: () => undefined,
     },
@@ -953,13 +877,10 @@ async function replay(
       }
     }
   });
-  // One round of the pipe: each pooled owner's frames in its captured share.
   const schedule = pooled.flatMap((owner) =>
     Array.from({ length: owner.frameWeight }, () => owner),
   );
   const pump = (async () => {
-    // One ordered pipe: frames for every pooled owner interleave, and none is
-    // read while the lanes hold the source paused.
     while (
       pooled.length > 0 &&
       performance.now() < deadline &&
@@ -991,8 +912,6 @@ async function replay(
               owner.delivered += 1;
               return track(
                 owner.next().then(() => {
-                  // Every frame read for this owner is committed, yet the
-                  // pipe stays paused behind another owner's backlog.
                   if (owner.delivered === owner.dispatched && pool.paused)
                     owner.starvedAt = performance.now();
                 }),
@@ -1005,8 +924,6 @@ async function replay(
     }
   })();
   await Promise.all([...loops, pump]);
-  // Frames still queued at the deadline are the backlog; drop them and let
-  // the commits already admitted finish.
   running = false;
   if (pool.paused) pool.pausedMs += performance.now() - pool.pausedAt;
   for (const owner of pooled)
@@ -1020,10 +937,7 @@ async function replay(
   loopDelay.disable();
   const utilization = performance.eventLoopUtilization(utilizationStart);
   const activity = runtime.takeChatStorageActivity();
-  // Thrown only now, with every admitted commit settled: the caller removes
-  // the fixture directory next.
   if (failures.length > 0) throw failures[0];
-  // The correctness oracle reads outside the measured window and counters.
   const d11Cards = d11 ? await d11.verify({ foregroundDrainedMs }) : undefined;
 
   const scopeActivity = new Map(
@@ -1078,7 +992,6 @@ async function replay(
       runningCards: owner.cardByteFractions.length,
       patchShare: Number(owner.patchShare.toFixed(3)),
       commitsPerMinute: perMinute(owner.events, elapsedMs),
-      // Bytes are counted per scope; chats sharing one share this mean.
       scopeBytesWrittenPerCommit: Math.round(
         (scopeActivity.get(owner.scope)?.bytesWritten ?? 0) /
           Math.max(1, scopeEvents.get(owner.scope)),
@@ -1087,8 +1000,6 @@ async function replay(
       cardPatch: latency(owner.patchMs),
       ...(owner.provider === 'codex'
         ? {
-            // Time this owner had nothing to commit while the shared pipe
-            // was paused at the cap by other owners' queued frames.
             frameWeight: owner.frameWeight,
             starvedShare: Number((owner.starvedMs / elapsedMs).toFixed(3)),
             backlogFrames: owner.dispatched - owner.delivered,
@@ -1163,7 +1074,6 @@ async function main() {
       `${JSON.stringify(
         {
           ...replay,
-          // The capture's own per-minute medians, to read the replay against.
           field: {
             chatStorage: capture.diagnostics?.chatStorage,
             codexStdoutHolds: capture.diagnostics?.codexStdoutHolds,
@@ -1202,7 +1112,6 @@ if (
   fileURLToPath(import.meta.url) === path.resolve(process.argv[1])
 ) {
   main().then(
-    // Storage maintenance timers must not keep a finished benchmark alive.
     () => process.exit(process.exitCode ?? 0),
     (error) => {
       process.stderr.write(

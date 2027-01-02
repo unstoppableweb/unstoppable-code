@@ -28,46 +28,20 @@ const TOGGLE_FAILED = "Couldn't save that change. Try again.";
 const LATEST_EDITS_UNSAVED =
   "Your latest edits aren't saved yet. Save again to keep them.";
 
-/**
- * Why a schedule's last save or toggle failed. A blocking field names its
- * section and shows there; a refused request (`section: null`) shows above
- * the sections.
- */
 export interface ScheduleDraftError {
   readonly message: string;
   readonly section: AutomationFormSection | null;
-  /** Set by a failed menu toggle, so a later successful one clears it. */
   readonly fromToggle?: true;
-  /**
-   * Set by a refused or failed Run now (CAN-8295), so the next Run now
-   * clears it without touching a save's error.
-   */
   readonly fromRun?: true;
 }
 
-/** One schedule the editor holds a draft for. */
 export interface ScheduleDraftSource {
-  /** Unique in the list: the record's id, or a new row's own key. */
   readonly key: string;
-  /** The saved record; null for a new, unsaved row. */
   readonly activity: ScheduledActivity | null;
-  /** How a new row starts. */
   readonly seed?: AutomationDraftSeed;
-  /** A new row's whole form, such as a copy of another schedule's. */
   readonly initial?: FormState;
-  /**
-   * Edits a new row got while its create was in flight, carried to the
-   * record it became, so they stay unsaved there instead of being lost.
-   */
   readonly pending?: FormState;
-  /** A save error carried into a newly opened saved editor. */
   readonly initialError?: ScheduleDraftError;
-  /**
-   * Edit the action main stores (a converted record's
-   * `ownedPipeline.storedAction`) instead of the chat action it shows as, so
-   * a save sends that `worktree_pipeline` and never regenerates its
-   * pipeline.
-   */
   readonly stored?: boolean;
 }
 
@@ -83,23 +57,11 @@ export interface ScheduleDraft {
 }
 
 interface DraftEntry {
-  /** The newest saved record seen from the source or a mutation reply. */
   readonly activity: ScheduledActivity | null;
-  /** The source last reconciled, which can lag behind a mutation reply. */
   readonly publishedActivity: ScheduledActivity | null;
   readonly state: FormState;
-  /**
-   * The clean form. Mount normalizations move it along with the form, so a
-   * freshly opened schedule is never dirty.
-   */
   readonly baseline: FormState;
-  /** A saved record that arrived after local editing began. */
   readonly latestSavedForm?: FormState;
-  /**
-   * CAN-10514: the stored revision (`updatedAt`) of the record whose form
-   * `baseline` holds, which a turn-on names. A newer record parked in
-   * `latestSavedForm` doesn't move it: the form doesn't show that one yet.
-   */
   readonly reviewedRevision?: string;
   readonly saving: boolean;
   readonly deleting: boolean;
@@ -110,38 +72,23 @@ interface DraftEntry {
 type Drafts = ReadonlyMap<string, DraftEntry>;
 
 export interface UseScheduleDraftsOptions {
-  /** Memoize it: a new list reconciles the drafts. */
   readonly sources: readonly ScheduleDraftSource[];
-  /**
-   * Runs first in a save, inside its single flight. A result stops the save
-   * with it, for checks only the caller can make.
-   */
   readonly beforeSave?: (key: string) => UnsavedChangesSaveResult | null;
-  /** A field in this section blocks the save: show it. */
   readonly onBlockedSection?: (section: AutomationFormSection) => void;
-  /**
-   * A new row saved as this record. `pending` is the row's form when it was
-   * edited again while the create was in flight. A publishing refusal may
-   * need to follow the record if the caller replaces the draft editor.
-   */
   readonly onCreated?: (
     key: string,
     activity: ScheduledActivity,
     pending: FormState | undefined,
     refusal?: ScheduleDraftError,
   ) => void;
-  /**
-   * Retire the draft row when its new record was deleted before the reply.
-   * Without a row handoff, keep the form available for an explicit retry.
-   */
   readonly onCreateDeleted?: (
     key: string,
     pending: FormState | undefined,
   ) => void;
+  readonly reviewedWorkflowText?: string;
 }
 
 export interface ScheduleDraftsApi {
-  /** In `sources` order. */
   readonly drafts: readonly ScheduleDraft[];
   readonly dirty: boolean;
   readonly saving: boolean;
@@ -152,26 +99,16 @@ export interface ScheduleDraftsApi {
     meta: ActivityFormChangeMeta,
   ) => void;
   readonly save: (key: string) => Promise<UnsavedChangesSaveResult>;
-  /** Resets every draft to its saved form. */
   readonly discard: () => void;
-  /** The exact saved form that Discard would restore for this schedule. */
   readonly readSaved: () => ReadonlyMap<
     string,
     { activity: ScheduledActivity; form: FormState }
   >;
   readonly toggle: (key: string, enabled: boolean) => void;
-  /** Every draft as it is now, including edits not rendered yet. */
   readonly current: () => ScheduleDraft[];
-  /** Captures the draft states before an asynchronous discard reload. */
   readonly captureDiscardCheck: () => () => boolean;
-  /** The draft's latest form, including edits not rendered yet. */
   readonly latest: (key: string) => FormState | undefined;
-  /** Sets only the draft's name on its latest form. */
   readonly setName: (key: string, name: string) => void;
-  /**
-   * Deletes the record; throws with the refusal. `keepPipeline` keeps a
-   * workflow page whose last schedule this is (CAN-5782).
-   */
   readonly remove: (
     key: string,
     options?: { keepPipeline?: boolean },
@@ -185,13 +122,6 @@ export interface ScheduleDraftsApi {
   ) => void;
 }
 
-/**
- * The form a stored-action draft opens with. It leaves
- * `pipelineDependencies` undefined, so a save never sends `dependencies`:
- * the stored action is not a prompt, and an edit that loaded the list would
- * otherwise send `dependencies: null` and delete the converted prompt's
- * pipeline dependencies, which sharing, duplication and the dispatcher read.
- */
 function storedActionFormState(activity: ScheduledActivity): FormState {
   return {
     ...activityToFormState(storedAutomationActivity(activity)),
@@ -207,7 +137,6 @@ function sourceFormState(source: ScheduleDraftSource): FormState {
     : activityToFormState(source.activity);
 }
 
-/** Edits carried to a record: its identity, and the rest as typed. */
 function carriedState(pending: FormState, baseline: FormState): FormState {
   return {
     ...pending,
@@ -249,17 +178,17 @@ function toDraft(source: ScheduleDraftSource, entries: Drafts): ScheduleDraft {
   };
 }
 
-/**
- * CAN-10514: a turn-on names the revision the form shows, so main can refuse
- * it when the routine was held and has changed since.
- */
 function turnOnRequest(
   request: AutomationUpdateRequest,
   { reviewedRevision }: DraftEntry,
+  reviewedWorkflowText: string | undefined,
 ): AutomationUpdateRequest {
-  return request.enabled === true && reviewedRevision !== undefined
-    ? { ...request, reviewedRevision }
-    : request;
+  if (request.enabled !== true) return request;
+  return {
+    ...request,
+    ...(reviewedRevision === undefined ? {} : { reviewedRevision }),
+    ...(reviewedWorkflowText === undefined ? {} : { reviewedWorkflowText }),
+  };
 }
 
 function isDirty(entry: DraftEntry): boolean {
@@ -303,11 +232,6 @@ function savedScheduleAfterWrite(
   return savedScheduleOrder(published, receipt) >= 0 ? published : receipt;
 }
 
-/**
- * Drafts for the new and changed sources, without the removed ones. Another
- * surface changed a saved record (the side panel's toggle, another window,
- * sync): a clean draft follows it; local edits win.
- */
 function reconcile(
   current: Drafts,
   sources: readonly ScheduleDraftSource[],
@@ -361,11 +285,6 @@ function reconcile(
   return changed ? next : current;
 }
 
-/**
- * The schedule drafts an automation or workflow editor holds: one per record,
- * plus new unsaved rows. Each has its own single-flight save, header toggle
- * and error; the editor decides which sections show them.
- */
 export function useScheduleDrafts(
   options: UseScheduleDraftsOptions,
 ): ScheduleDraftsApi {
@@ -383,8 +302,6 @@ export function useScheduleDrafts(
   const [entries, setEntries] = useState<Drafts>(() =>
     reconcile(new Map(), sources),
   );
-  // Every write moves the ref first, so a save, toggle or second
-  // normalization in the same commit reads the latest drafts.
   const entriesRef = useRef(entries);
   const commit = useCallback((update: (current: Drafts) => Drafts): void => {
     const next = update(entriesRef.current);
@@ -393,9 +310,6 @@ export function useScheduleDrafts(
     setEntries(next);
   }, []);
 
-  // New rows already created: until their source goes, they read as
-  // gone, so a save pass that runs before the list re-renders never
-  // creates them again.
   const createdKeysRef = useRef(new Set<string>());
   useEffect(() => {
     commit((current) => reconcile(current, sources));
@@ -455,19 +369,13 @@ export function useScheduleDrafts(
     [patch],
   );
 
-  // The header toggle's write per record while it is in flight, resolving
-  // to its error if it failed (it never rejects); a Save waits for it.
   const togglesRef = useRef(new Map<string, Promise<string | null>>());
 
   const runSave = useCallback(
     async (key: string): Promise<UnsavedChangesSaveResult> => {
-      // A generated cron or If command still being written is dropped, not
-      // applied after the form is saved: the save keeps what was typed.
       cancelFieldRequests();
       const blocked = optionsRef.current.beforeSave?.(key) ?? null;
       if (blocked !== null) return blocked;
-      // A Save started while the toggle is writing `enabled` sends the
-      // toggled value instead of reverting it.
       const toggling = togglesRef.current.get(key);
       const toggleError = toggling === undefined ? null : await toggling;
       const entry = read(key);
@@ -479,8 +387,6 @@ export function useScheduleDrafts(
         return { ok: false, message: built.error };
       }
       const choice = entry.state.artifactRepublish;
-      // Consume a reselection when sent. A failed reply can follow a partial
-      // write, and any new choice made during the save belongs to the next one.
       const current =
         built.mode === 'update' && choice?.reselected === true
           ? {
@@ -488,7 +394,6 @@ export function useScheduleDrafts(
               artifactRepublish: { artifactId: choice.artifactId },
             }
           : entry.state;
-      // A toggle that failed while this save waited keeps its error.
       patch(key, (latest) => ({
         ...latest,
         state: current,
@@ -500,7 +405,13 @@ export function useScheduleDrafts(
       const response =
         built.mode === 'create'
           ? await createActivity(built.request)
-          : await updateActivity(turnOnRequest(built.request, entry));
+          : await updateActivity(
+              turnOnRequest(
+                built.request,
+                entry,
+                optionsRef.current.reviewedWorkflowText,
+              ),
+            );
       if (!response.ok) {
         setError(key, { message: response.error, section: null });
         return { ok: false, message: response.error };
@@ -585,7 +496,6 @@ export function useScheduleDrafts(
             reviewedRevision: persisted?.updatedAt ?? latest.reviewedRevision,
           };
         }
-        // A new row keeps its draft identity until it is replaced by the record.
         const baseline =
           superseded || (grantFailure !== undefined && saved)
             ? withSavedArtifactRepublish(current, saved)
@@ -624,9 +534,6 @@ export function useScheduleDrafts(
         const after = read(key);
         const pending =
           after !== undefined && isDirty(after) ? after.state : undefined;
-        // The record may already be listed (its broadcast can land before
-        // the reply): transfer edits and refusals to the saved draft now.
-        // Otherwise its source carries them when it arrives.
         const listed = read(saved.id);
         const createRefusal: ScheduleDraftError | undefined =
           message !== undefined && superseded
@@ -686,9 +593,6 @@ export function useScheduleDrafts(
     [createActivity, patch, read, setError, updateActivity],
   );
 
-  // One save at a time per schedule. A second request while one is in
-  // flight (the unsaved-changes prompt's Save, ⌘S) joins it, so a new row is
-  // never created twice.
   const pendingSavesRef = useRef(
     new Map<string, Promise<UnsavedChangesSaveResult>>(),
   );
@@ -696,10 +600,6 @@ export function useScheduleDrafts(
     (key: string): Promise<UnsavedChangesSaveResult> => {
       const inFlight = pendingSavesRef.current.get(key);
       if (inFlight !== undefined) {
-        // The joined save wrote the form as it was when it started. On a
-        // saved record, edits made since are still unsaved, so a caller
-        // about to leave must not. (A new row remounts as its saved record
-        // instead.)
         return inFlight.then((result) => {
           const entry = read(key);
           return result.ok && entry !== undefined && isDirty(entry)
@@ -780,13 +680,15 @@ export function useScheduleDrafts(
         }));
         return;
       }
-      // Only `enabled` is written: other unsaved edits stay unsaved, and the
-      // next Save keeps this toggle because the baseline moves with it.
       if (togglesRef.current.has(key)) return;
       const stored =
         sourcesRef.current.find((item) => item.key === key)?.stored === true;
       const pending = updateActivity(
-        turnOnRequest({ id: activity.id, enabled: next }, entry),
+        turnOnRequest(
+          { id: activity.id, enabled: next },
+          entry,
+          optionsRef.current.reviewedWorkflowText,
+        ),
       )
         .then((response): string | null => {
           if (!response.ok) {
@@ -797,7 +699,6 @@ export function useScheduleDrafts(
             });
             return response.error;
           }
-          // The ref moves now, so a Save waiting on this write reads it.
           patch(key, (latest) => {
             const persisted = savedScheduleAfterWrite(
               activity,
@@ -828,7 +729,6 @@ export function useScheduleDrafts(
           return null;
         })
         .catch((error: unknown): string => {
-          // A write that never answered fails like a refused one.
           reportClientAppError(error);
           setError(key, {
             message: TOGGLE_FAILED,
@@ -856,7 +756,6 @@ export function useScheduleDrafts(
       try {
         const response = await deleteActivity(activity.id, options);
         if (!response.ok) throw new Error(response.error);
-        // Nothing is left to save, so leaving never asks.
         patch(key, (latest) => ({ ...latest, baseline: latest.state }));
       } finally {
         patch(key, (latest) => ({ ...latest, deleting: false }));
@@ -922,8 +821,6 @@ function withSavedArtifactBinding(
   saved: FormState,
 ): FormState {
   const binding = saved.artifactRepublishStored;
-  // Keep the draft's choice and its reference binding together when another
-  // writer changes the artifact. Mixing them would submit a new grant choice.
   if (
     binding === undefined ||
     state.artifactRepublishStored?.artifactId !== binding.artifactId ||
@@ -933,7 +830,6 @@ function withSavedArtifactBinding(
   return { ...state, artifactRepublishStored: binding };
 }
 
-/** A form state with the binding as main saved it (CAN-8019). */
 function withSavedArtifactRepublish(
   state: FormState,
   saved: ScheduledActivity | undefined,

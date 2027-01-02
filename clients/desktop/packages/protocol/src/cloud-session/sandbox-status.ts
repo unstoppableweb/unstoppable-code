@@ -1,4 +1,3 @@
-/** 409 codes under which the sandbox cannot serve files or a terminal right now. */
 export const CLOUD_SANDBOX_NOT_AWAKE_CODES = [
   'SANDBOX_NOT_READY',
   'SANDBOX_STOPPING',
@@ -16,7 +15,6 @@ export function isCloudSandboxNotAwakeCode(
   );
 }
 
-/** A cloud chat's sandbox as the files and terminal surfaces show it. */
 export type CloudSandboxStatus =
   | { readonly kind: 'ready' }
   | { readonly kind: 'waking' }
@@ -33,9 +31,6 @@ export function sandboxStatusOf(
   wakePending: boolean,
 ): CloudSandboxStatus {
   switch (notAwake.code) {
-    // The sandbox's session ended while it was idle: it sleeps, and a turn
-    // restarts it with its files (CAN-6654). Nothing here means the files
-    // are gone.
     case 'SANDBOX_SESSION_EXPIRED':
       return { kind: wakePending ? 'waking' : 'sleeping' };
     case 'SANDBOX_MATERIALIZATION_FAILED':
@@ -53,11 +48,6 @@ export function sandboxStatusOf(
   }
 }
 
-/**
- * Whether a read that asks to wake can wake this sandbox. A stopping sandbox
- * and one Core calls not ready (unless it says otherwise) wake; one whose
- * session ended, or that failed, waits for a turn to restart it (CAN-6654).
- */
 export function cloudSandboxWakeAllowed(
   code: CloudSandboxNotAwakeCode,
   details: unknown,
@@ -80,14 +70,8 @@ export function wakeAllowedFromDetails(details: unknown): boolean {
   return true;
 }
 
-/** The `details.reason` of a web core refusal because the sandbox is not awake. */
 export const CLOUD_SANDBOX_SLEEPING_REASON = 'sandbox_sleeping';
 
-/**
- * The not-awake sandbox a web core `sandbox_sleeping` refusal names, from its
- * `details`; null for any other refusal. A web core that sends no
- * `cloudCode` reads as Core's `SANDBOX_NOT_READY`.
- */
 export function cloudSandboxNotAwakeFromDetails(details: unknown): {
   readonly code: CloudSandboxNotAwakeCode;
   readonly wakeAllowed: boolean;

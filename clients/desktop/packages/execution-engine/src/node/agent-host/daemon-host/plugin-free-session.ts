@@ -1,5 +1,13 @@
+import {
+  claudeConfigFolder,
+  claudePlaceEnvironment,
+} from '@canopy/core-platform/claude-place';
 import { readdirSync, type Dirent } from 'node:fs';
 import * as path from 'node:path';
+import type {
+  Options as QueryOptions,
+  Settings,
+} from '@anthropic-ai/claude-agent-sdk';
 import { BRAND } from '@canopy/brand/current';
 import { hostOperatingSystem } from '@canopy/core-platform/host-platform';
 import { ASK_USER_HTTP_TIMEOUT_MS } from '../../../lib/canopy-injected-tool-surfaces';
@@ -12,12 +20,6 @@ import {
   listClaudeSessionMods,
 } from '../../plugins/claude-mod-admission';
 
-/**
- * The daemon-registered Canopy tool route a plugin-free turn may reach: the
- * server name the daemon registered it under, and the loopback URL and
- * per-route bearer its tool server minted (CAN-9909 8a-6 6-2b). Nothing else
- * is accepted, so a route the daemon did not register never reaches the SDK.
- */
 export interface PluginFreeCanopyRoute {
   readonly serverName: string;
   readonly type: 'http';
@@ -25,46 +27,37 @@ export interface PluginFreeCanopyRoute {
   readonly headers: { readonly Authorization: string };
 }
 
-/** The MCP server config the SDK receives, rebuilt from a checked route. */
 interface PluginFreeCanopyServer {
   readonly type: 'http';
   readonly url: string;
   readonly headers: { readonly Authorization: string };
-  /** The CLI's per-call wall clock: AskUserQuestion waits up to an hour (S2b-ii I3). */
   readonly timeout: number;
+  readonly alwaysLoad: true;
 }
 
-/** SDK options accepted and sanitized by `pluginFreeSession.tools.isolateSdkOptions`. */
 export interface PluginFreeSdkOptions {
   readonly env?: Readonly<Record<string, string | undefined>>;
   readonly extraArgs?: Readonly<Record<string, string | null>>;
   readonly settingSources?: readonly string[];
   readonly strictMcpConfig?: boolean;
   readonly plugins?: readonly unknown[];
-  /** A settings path is never kept: only an object's allowlisted keys are. */
   readonly settings?: unknown;
   readonly mcpServers?: Readonly<Record<string, unknown>>;
-  /** A stored session id (a UUID) to resume or fork. */
+  readonly persistSession?: unknown;
   readonly resume?: unknown;
   readonly forkSession?: unknown;
+  readonly resumeSessionAt?: unknown;
 }
 
-/** The flag-tier settings an isolated invocation gets. */
 export type PluginFreeSdkSettings = {
   readonly env: { readonly CLAUDE_CODE_PLUGIN_DIRS: '' };
   readonly autoMemoryEnabled: false;
-  /**
-   * Every `<name>@inline` Mod Claude wrote in a session, off: a resumed
-   * session reloads them, consent or not, unless flag-tier settings turn
-   * them off (as main does while Mods are off).
-   */
   readonly enabledPlugins?: Readonly<Record<string, false>>;
   readonly ultracode?: boolean;
   readonly permissions?: { readonly deny?: string[]; readonly ask?: string[] };
   readonly useAutoModeDuringPlan?: boolean;
 };
 
-/** The fields the isolation rebuilds for every SDK attempt. */
 export type PluginFreeIsolatedSdkOptions = {
   readonly env: Record<string, string>;
   readonly extraArgs?: Record<string, string | null>;
@@ -75,7 +68,6 @@ export type PluginFreeIsolatedSdkOptions = {
   readonly mcpServers: Record<string, PluginFreeCanopyServer>;
 };
 
-/** Standalone isolation contract for plugin-free Claude turns in the daemon host. */
 export interface PluginFreeSessionIsolation {
   readonly tools: {
     resolveEffectiveChatPluginContext(): Promise<{
@@ -101,9 +93,6 @@ export interface PluginFreeSessionIsolation {
   };
 }
 
-// The harness overlays isolation on the session's original QueryOptions.
-// Reject new keys before that merge can forward them, even if the SDK later
-// adds options the plugin-free session has never reviewed.
 const ALLOWED_SDK_OPTIONS = new Set<PropertyKey>([
   'abortController',
   'allowDangerouslySkipPermissions',
@@ -113,8 +102,6 @@ const ALLOWED_SDK_OPTIONS = new Set<PropertyKey>([
   'effort',
   'env',
   'extraArgs',
-  // A resume or whole-history fork of the chat's stored session (CAN-9909).
-  // A point-in-time fork (`resumeSessionAt`) stays refused.
   'forkSession',
   'hooks',
   'managedSettings',
@@ -124,9 +111,11 @@ const ALLOWED_SDK_OPTIONS = new Set<PropertyKey>([
   'pathToClaudeCodeExecutable',
   'perTaskStopAffordance',
   'permissionMode',
+  'persistSession',
   'plugins',
   'promptSuggestions',
   'resume',
+  'resumeSessionAt',
   'sandbox',
   'settingSources',
   'settings',
@@ -136,10 +125,10 @@ const ALLOWED_SDK_OPTIONS = new Set<PropertyKey>([
   'thinking',
 ]);
 
-/** Safe OS/process environment keys permitted on an isolated SDK invocation. */
 const ALLOWED_SDK_ENV_KEYS = new Set<string>([
   'APPDATA',
   'CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC',
+  'CLAUDE_CODE_DISABLE_TERMINAL_TITLE',
   'COLORTERM',
   'COMSPEC',
   'DISABLE_TELEMETRY',
@@ -166,18 +155,22 @@ const ALLOWED_SDK_ENV_KEYS = new Set<string>([
   'WINDIR',
 ]);
 
-/** CLI extraArgs permitted on an isolated plugin-free SDK invocation (none). */
+const RTK_SDK_ENV_KEYS = new Set<string>([
+  'RTK_DB_PATH',
+  'RTK_TEE_DIR',
+  'RTK_TELEMETRY_DISABLED',
+]);
+
 const ALLOWED_SDK_EXTRA_ARGS = new Set<string>();
 
-/*
- * The exact shapes the daemon's tool server mints for a route
- * (canopy-tools/tool-server.ts register()): `http://127.0.0.1:<port>`, a
- * random UUID path segment, and a 32-byte base64url bearer. Its listener
- * answers only these, so anything else is not a daemon-registered route.
- */
 const CANOPY_ROUTE_URL =
   /^http:\/\/127\.0\.0\.1:([1-9][0-9]{0,4})\/canopy-tools\/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\/mcp$/;
 const CANOPY_ROUTE_BEARER = /^Bearer [A-Za-z0-9_-]{43}$/;
+const CANOPY_SERVER_NAMES: ReadonlySet<string> = new Set([
+  BRAND.tools.namespace,
+  `${BRAND.tools.namespace}_app_advisor`,
+  `${BRAND.tools.namespace}_pipeline_editor`,
+]);
 const CANOPY_ROUTE_KEYS = ['headers', 'serverName', 'type', 'url'];
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -192,16 +185,11 @@ function hasExactKeys(
   return own.length === keys.length && own.every((key, i) => key === keys[i]);
 }
 
-/**
- * Returns the SDK server config for the daemon-registered route under this
- * build's tool namespace, or null. Each field is read once, then the config
- * is rebuilt from the checked values: no extra field, header or getter
- * reaches the SDK.
- */
 function registeredCanopyServer(route: unknown): PluginFreeCanopyServer | null {
   if (!isRecord(route) || !hasExactKeys(route, CANOPY_ROUTE_KEYS)) return null;
   const { serverName, type, url, headers } = route;
-  if (serverName !== BRAND.tools.namespace || type !== 'http') return null;
+  if (!CANOPY_SERVER_NAMES.has(String(serverName)) || type !== 'http')
+    return null;
   if (typeof url !== 'string') return null;
   const port = CANOPY_ROUTE_URL.exec(url)?.[1];
   if (port === undefined || Number(port) > 65535) return null;
@@ -218,6 +206,7 @@ function registeredCanopyServer(route: unknown): PluginFreeCanopyServer | null {
     url,
     headers: { Authorization: authorization },
     timeout: ASK_USER_HTTP_TIMEOUT_MS,
+    alwaysLoad: true,
   };
 }
 
@@ -227,9 +216,11 @@ function filterAllowedEnv(
   const seen = new Set<string>();
   const filtered: Record<string, string> = {};
   for (const [key, value] of Object.entries(env)) {
+    if (RTK_SDK_ENV_KEYS.has(key)) {
+      if (typeof value === 'string') filtered[key] = value;
+      continue;
+    }
     const upper = key.toUpperCase();
-    // Only a kept key is ambiguous (Windows env is case-insensitive); every
-    // other key is dropped, whatever its case.
     if (!ALLOWED_SDK_ENV_KEYS.has(upper)) continue;
     if (seen.has(upper))
       throw new Error('Duplicate environment variable key is not allowed.');
@@ -256,19 +247,12 @@ function stringList(value: unknown): string[] | undefined {
     : undefined;
 }
 
-/** The launch's instructions a plugin-free Claude session composes. */
 export interface PluginFreeSessionInstructions {
   readonly systemPromptAppend: string | null;
   readonly globalInstructionsBlock: string | null;
   readonly globalInstructionsSnapshot: string | null;
 }
 
-/**
- * The system prompt append of a plugin-free Claude session, as main's
- * session manager composes it: a resumed or forked session keeps the global
- * instructions it was created with (its snapshot), a new one gets the
- * current block.
- */
 export function pluginFreeSystemPromptAppend(
   instructions: PluginFreeSessionInstructions,
   resumed: boolean,
@@ -281,17 +265,12 @@ export function pluginFreeSystemPromptAppend(
   );
 }
 
-/** A Claude session id: the only `resume` value a plugin-free turn takes. */
 const CLAUDE_SESSION_ID =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
-/**
- * The config folders the CLI may read: it gets no `CLAUDE_CONFIG_DIR`, so
- * `.claude` under the home folder its environment names (as main resolves
- * the child's home), else the user's own, plus the profile folder (an extra
- * folder only adds disables).
- */
-function claudeConfigDirs(env: Readonly<Record<string, string>>): string[] {
+export function claudeConfigDirs(
+  env: Readonly<Record<string, string | undefined>>,
+): string[] {
   const home = claudeChildHome(env, hostOperatingSystem() === 'win32');
   const profile = env.USERPROFILE?.trim() ? env.USERPROFILE : undefined;
   return Array.from(
@@ -303,11 +282,6 @@ function claudeConfigDirs(env: Readonly<Record<string, string>>): string[] {
   );
 }
 
-/**
- * The `@inline` ids of every Mod Claude wrote in a session. The resumed
- * session's own folder must read, or the attempt fails: a Mod there would
- * load at its start.
- */
 function sessionModIds(
   configDirs: readonly string[],
   resume: string | undefined,
@@ -325,8 +299,6 @@ function sessionModIds(
         throw new Error("The resumed session's Mods can't be checked.");
       continue;
     }
-    // The Mod listing skips a link (or other special entry), which the CLI
-    // may still follow.
     if (entries.some((entry) => !entry.isDirectory() && !entry.isFile()))
       throw new ClaudeModUncheckablePluginError(
         `Claude can't start: ${folder} holds a link this app can't check. Remove it.`,
@@ -337,11 +309,28 @@ function sessionModIds(
   return Array.from(ids).sort();
 }
 
-/**
- * The session's settings, reduced to the keys that can only narrow what the
- * CLI may do (Ultra, native rules, Plan mode); auto-memory is always off,
- * and so is every Mod Claude wrote in a session.
- */
+export function inClaudeFolder(
+  options: QueryOptions,
+  folder: string,
+): QueryOptions {
+  const { settings, resume, env } = options;
+  const kept: Settings = typeof settings === 'object' ? settings : {};
+  const off = sessionModIds([claudeConfigFolder(folder)], resume);
+  return {
+    ...options,
+    env: { ...env, ...claudePlaceEnvironment(folder) },
+    ...(off.length > 0 && {
+      settings: {
+        ...kept,
+        enabledPlugins: {
+          ...kept.enabledPlugins,
+          ...Object.fromEntries(off.map((id): [string, false] => [id, false])),
+        },
+      },
+    }),
+  };
+}
+
 function isolatedSettings(
   settings: unknown,
   modIds: readonly string[],
@@ -369,13 +358,18 @@ function isolatedSettings(
   };
 }
 
-/**
- * The daemon session has no resolver, proxy or runtime directory. The
- * session supplies its own registered worktree route separately from
- * resolved servers and applies isolation last on every SDK attempt. Only
- * the route the daemon registered under this build's tool namespace, with
- * its minted loopback URL and bearer, is handed to the SDK (6-2b).
- */
+export function serviceLoginSettings(
+  settings: Settings | string | undefined,
+): Settings {
+  const restricted: Settings = {
+    ...(typeof settings === 'object' && settings),
+    disableBundledSkills: true,
+    disableWorkflows: true,
+  };
+  delete restricted.ultracode;
+  return restricted;
+}
+
 export const pluginFreeSession: PluginFreeSessionIsolation = {
   tools: {
     resolveEffectiveChatPluginContext: () =>
@@ -392,14 +386,23 @@ export const pluginFreeSession: PluginFreeSessionIsolation = {
         if (!ALLOWED_SDK_OPTIONS.has(key))
           throw new Error('Unsupported plugin-free SDK option.');
       }
-      const { env, extraArgs, settings, resume, forkSession } = options;
+      const { env, extraArgs, settings, resume, forkSession, resumeSessionAt } =
+        options;
       if (
+        resumeSessionAt !== undefined &&
+        (resume === undefined || forkSession !== true)
+      )
+        throw new Error('Unsupported plugin-free SDK option.');
+      if (
+        ('persistSession' in options && options.persistSession !== false) ||
         (resume !== undefined &&
           (typeof resume !== 'string' || !CLAUDE_SESSION_ID.test(resume))) ||
-        (forkSession !== undefined && typeof forkSession !== 'boolean')
+        (forkSession !== undefined && typeof forkSession !== 'boolean') ||
+        (resumeSessionAt !== undefined &&
+          (typeof resumeSessionAt !== 'string' ||
+            !CLAUDE_SESSION_ID.test(resumeSessionAt)))
       )
         throw new Error('Unsupported plugin-free SDK option value.');
-      // Omitting env would let the SDK inherit the daemon's process.env.
       const isolatedEnv = filterAllowedEnv(env ?? {});
       return {
         env: isolatedEnv,
@@ -416,7 +419,9 @@ export const pluginFreeSession: PluginFreeSessionIsolation = {
             typeof resume === 'string' ? resume : undefined,
           ),
         ),
-        mcpServers: { [BRAND.tools.namespace]: server },
+        mcpServers: {
+          [canopy?.serverName ?? BRAND.tools.namespace]: server,
+        },
       };
     },
   },

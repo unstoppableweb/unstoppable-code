@@ -5,11 +5,6 @@ import { seedWorktreeChat } from './index.mjs';
 import { seedSubagentViewerManagedRecords } from './subagentViewerRecords.mjs';
 
 export const SUBAGENT_VIEWER_CHAT_ID = 'subagent-viewer-root-chat';
-export const SUBAGENT_VIEWER_DELEGATION_IDS = {
-  root: 'subagent-viewer-root',
-  nested: 'subagent-viewer-nested',
-  peer: 'subagent-viewer-peer',
-};
 export const SUBAGENT_VIEWER_TREE_IDS = {
   idleParent: '11111111-1111-4111-8111-111111111101',
   liveChild: '11111111-1111-4111-8111-111111111102',
@@ -27,7 +22,6 @@ export const SUBAGENT_VIEWER_TREE_TITLES = {
   native: 'Review the native parser card',
 };
 
-/** Write paths long enough to overflow the subagent chat's open details. */
 export const SUBAGENT_VIEWER_LONG_WRITE_PATHS = [
   'src/parser/error-boundary/preserve-original-cause.ts',
   'src/parser/error-boundary/preserve-original-cause.ts',
@@ -45,7 +39,6 @@ export const SUBAGENT_VIEWER_LONG_WRITE_PATHS = [
   'src/index.ts',
 ];
 
-/** Run texts of the failed node, whose later runs a watcher and the user started. */
 export const SUBAGENT_VIEWER_FAILED_RUN_TEXT = {
   first: 'The first parser test review listed two failing cases.',
   watcher: 'The child review finished, so the failing cases are confirmed.',
@@ -53,7 +46,6 @@ export const SUBAGENT_VIEWER_FAILED_RUN_TEXT = {
   watcherLabel: 'Parser child review',
 };
 
-/** A fake watcher notification as a delegate receives it: hidden context only. */
 export function subagentViewerWatcherMessage() {
   return [
     '<system_instruction>',
@@ -76,13 +68,9 @@ export function subagentViewerWatcherMessage() {
 }
 
 const TIMESTAMP = 1788825600000;
-const ROOT_BLOCK_ID = `delegated-agent-${SUBAGENT_VIEWER_DELEGATION_IDS.root}`;
-const NESTED_BLOCK_ID = `delegated-agent-${SUBAGENT_VIEWER_DELEGATION_IDS.nested}`;
-const PEER_BLOCK_ID = `delegated-agent-${SUBAGENT_VIEWER_DELEGATION_IDS.peer}`;
 
 const ERROR_FINDING =
   'The parser should preserve the original error cause when input cannot be read.';
-const ROOT_DESCRIPTION = 'Review the demo parser error boundary';
 
 function routeSnapshot() {
   return {
@@ -108,102 +96,6 @@ function routeSnapshot() {
     capabilityGeneration: 1,
     policyRevision: 'capture-policy-v1',
   };
-}
-
-function delegatedBlock({
-  delegationId,
-  agentBlockId,
-  description,
-  status,
-  sequence,
-  depth,
-  parentDelegationId,
-  parentDescription,
-  runGeneration = 1,
-  prompt,
-  writePaths = ['src/index.ts'],
-}) {
-  return {
-    type: 'delegated_agent_call',
-    agentBlockId,
-    delegationId,
-    runGeneration,
-    sequence,
-    outputTruncated: false,
-    parentHarnessId: 'codex',
-    parentTurnId: 'subagent-viewer-request',
-    parentToolCallId: `${delegationId}-call`,
-    selectedModelId: 'sonnet',
-    runtimeModelId: 'claude-sonnet-4-6',
-    targetHarnessId: 'claude',
-    requestedThinkingLevel: 'high',
-    effectiveThinkingLevel: 'high',
-    routeSnapshot: routeSnapshot(),
-    status,
-    approvalPending: false,
-    description,
-    prompt: prompt ?? `Inspect src/index.ts and ${description.toLowerCase()}.`,
-    executionMode: 'background',
-    permissions: { writePaths },
-    workspaceObservation: {
-      consistency: 'live_shared_worktree',
-      headRevision: 'a'.repeat(40),
-      dirty: false,
-      observedAt: TIMESTAMP + sequence * 100,
-    },
-    depth,
-    ...(parentDelegationId ? { parentDelegationId } : {}),
-    ...(parentDescription ? { parentDescription } : {}),
-    usage: { inputTokens: 420, outputTokens: 120 },
-    ...(status === 'completed' ? { finalText: ERROR_FINDING } : {}),
-    createdAt: TIMESTAMP + sequence * 100,
-  };
-}
-
-function spawnToolBlocks(delegationId, status) {
-  const toolUseId = `${delegationId}-call`;
-  return [
-    {
-      type: 'tool_use',
-      toolUseId,
-      toolName: 'canopy_spawn_delegate',
-      input: JSON.stringify({
-        model: 'sonnet',
-        task_name: delegationId,
-        message: `Review ${delegationId} in the demo parser.`,
-        execution_mode: 'background',
-        reasoning_effort: 'high',
-      }),
-    },
-    {
-      type: 'tool_result',
-      toolUseId,
-      toolName: 'canopy_spawn_delegate',
-      output: JSON.stringify({
-        ok: true,
-        value: {
-          delegationId,
-          status,
-          approvalPending: false,
-          routeSnapshot: {
-            selectedModelId: 'sonnet',
-            runtimeModelId: 'claude-sonnet-4-6',
-            harnessId: 'claude',
-            effectiveThinkingLevel: 'high',
-          },
-          workspaceObservation: {
-            consistency: 'live_shared_worktree',
-            headRevision: 'a'.repeat(40),
-            dirty: false,
-            observedAt: TIMESTAMP + 100,
-          },
-          outputTruncated: false,
-          ...(status === 'completed' ? { finalText: ERROR_FINDING } : {}),
-        },
-      }),
-      isError: false,
-    },
-  ];
 }
 
 function childMessages(agentBlockId, prefix, timestamp) {
@@ -252,200 +144,6 @@ function childMessages(agentBlockId, prefix, timestamp) {
       blocks: [{ type: 'text', text: ERROR_FINDING }],
     },
   ];
-}
-
-/**
- * Seed a fake parent chat with retained managed-delegation transcript data.
- * The same local state is suitable for an Electron or Portal capture: it
- * creates no provider process or mock-server scenario.
- *
- * @param {object} options
- * @param {string} options.userDataDir isolated Canopy data directory
- * @param {string} [options.workspaceId] seeded workspace id
- * @param {string} [options.worktreeId] seeded worktree id
- * @param {string} [options.chatId] seeded root chat id
- * @param {'codex'|'claude'} [options.providerType] parent chat provider
- * @param {'completed'|'running'} [options.status] status of the root delegate
- * @param {boolean} [options.includeNestedDelegations] add a depth-2 child and
- *   depth-1 peer for Agent activity captures
- * @returns {ReturnType<typeof seedWorktreeChat> & {chatId: string}}
- */
-export function seedSubagentViewerChat(options) {
-  const {
-    userDataDir,
-    workspaceId = 'demo-ts-pnpm-vite',
-    worktreeId = 'demo-main',
-    chatId = SUBAGENT_VIEWER_CHAT_ID,
-    providerType = 'codex',
-    status = 'completed',
-    includeNestedDelegations = false,
-  } = options ?? {};
-
-  if (!userDataDir) {
-    throw new Error('seedSubagentViewerChat requires userDataDir');
-  }
-  if (!workspaceId || !worktreeId) {
-    throw new Error('seedSubagentViewerChat requires a workspace and worktree');
-  }
-
-  const activeStatus = includeNestedDelegations ? 'running' : status;
-  const rootBlock = delegatedBlock({
-    delegationId: SUBAGENT_VIEWER_DELEGATION_IDS.root,
-    agentBlockId: ROOT_BLOCK_ID,
-    description: ROOT_DESCRIPTION,
-    status: activeStatus,
-    sequence: 1,
-    depth: 1,
-  });
-  const parentBlocks = [
-    rootBlock,
-    ...spawnToolBlocks(rootBlock.delegationId, activeStatus),
-  ];
-  const messages = [
-    {
-      id: 'subagent-viewer-request',
-      role: 'user',
-      timestamp: TIMESTAMP,
-      blocks: [
-        {
-          type: 'text',
-          text: 'Ask a second model to review the demo parser error boundary.',
-        },
-      ],
-    },
-  ];
-
-  if (includeNestedDelegations) {
-    const peerBlock = delegatedBlock({
-      delegationId: SUBAGENT_VIEWER_DELEGATION_IDS.peer,
-      agentBlockId: PEER_BLOCK_ID,
-      description: 'Check the demo parser tests',
-      status: 'completed',
-      sequence: 2,
-      depth: 1,
-    });
-    // A watcher notification started the peer's second run.
-    const peerWatcherRun = delegatedBlock({
-      delegationId: SUBAGENT_VIEWER_DELEGATION_IDS.peer,
-      agentBlockId: `${PEER_BLOCK_ID}-run-2`,
-      description: 'Check the demo parser tests',
-      status: 'running',
-      sequence: 1,
-      depth: 1,
-      runGeneration: 2,
-      prompt: subagentViewerWatcherMessage(),
-    });
-    const nestedBlock = delegatedBlock({
-      delegationId: SUBAGENT_VIEWER_DELEGATION_IDS.nested,
-      agentBlockId: NESTED_BLOCK_ID,
-      description: 'Verify error context is preserved',
-      status: 'running',
-      sequence: 3,
-      depth: 2,
-      parentDelegationId: rootBlock.delegationId,
-      parentDescription: rootBlock.description,
-      writePaths: SUBAGENT_VIEWER_LONG_WRITE_PATHS,
-    });
-    parentBlocks.push(
-      peerBlock,
-      ...spawnToolBlocks(peerBlock.delegationId, 'completed'),
-      peerWatcherRun,
-    );
-    messages.push(
-      {
-        id: 'subagent-viewer-parent-events',
-        role: 'system',
-        timestamp: TIMESTAMP + 100,
-        blocks: parentBlocks,
-      },
-      ...childMessages(
-        ROOT_BLOCK_ID,
-        'subagent-viewer-root-child',
-        TIMESTAMP + 200,
-      ),
-      {
-        id: 'subagent-viewer-nested-spawn',
-        role: 'assistant',
-        timestamp: TIMESTAMP + 250,
-        parentBlockId: ROOT_BLOCK_ID,
-        delegationSequence: 4,
-        blocks: [
-          nestedBlock,
-          ...spawnToolBlocks(nestedBlock.delegationId, 'running'),
-        ],
-      },
-      ...childMessages(
-        NESTED_BLOCK_ID,
-        'subagent-viewer-nested-child',
-        TIMESTAMP + 300,
-      ),
-      ...childMessages(
-        PEER_BLOCK_ID,
-        'subagent-viewer-peer-child',
-        TIMESTAMP + 400,
-      ),
-    );
-  } else {
-    messages.push(
-      {
-        id: 'subagent-viewer-parent-events',
-        role: 'system',
-        timestamp: TIMESTAMP + 100,
-        blocks: parentBlocks,
-      },
-      ...childMessages(
-        ROOT_BLOCK_ID,
-        'subagent-viewer-root-child',
-        TIMESTAMP + 200,
-      ),
-    );
-  }
-
-  messages.push(
-    {
-      id: 'subagent-viewer-parent-answer',
-      role: 'assistant',
-      timestamp: TIMESTAMP + 600,
-      blocks: [
-        {
-          type: 'text',
-          text: `The independent review found one actionable issue: ${ERROR_FINDING}`,
-        },
-      ],
-    },
-    {
-      id: 'subagent-viewer-turn-timer',
-      role: 'system',
-      timestamp: TIMESTAMP + 700,
-      blocks: [
-        {
-          type: 'turn_timer',
-          startedAt: TIMESTAMP,
-          completedAt: TIMESTAMP + 700,
-        },
-      ],
-    },
-  );
-
-  const seeded = seedWorktreeChat({
-    userDataDir,
-    workspaceId,
-    worktreeId,
-    providerType,
-    activeTabId: chatId,
-    tabs: [
-      {
-        id: chatId,
-        title: 'Demo parser review',
-        providerType,
-        executionHarness: providerType,
-        model: providerType === 'claude' ? 'claude-sonnet-4-6' : 'gpt-6-sol',
-        messages,
-      },
-    ],
-  });
-
-  return { ...seeded, chatId };
 }
 
 function treeManagedBlock({
@@ -575,22 +273,6 @@ function nativeTreeMessages() {
   ];
 }
 
-/**
- * Seed a three-managed-level tree plus native Claude history. Callers seed the
- * demo worktree first. Terminal nodes are backed by durable records for the
- * root picker and isolated-worktree disclosure. Live child/grandchild nodes
- * are transcript blocks only: broker recovery correctly settles retained live
- * records on startup, while these root transcript observations remain running.
- *
- * @param {object} options
- * @param {string} options.userDataDir isolated CANOPY_DATA_DIR
- * @param {string} [options.workspaceId] seeded workspace id
- * @param {string} [options.worktreeId] seeded worktree id
- * @param {string} [options.chatId] seeded root chat id
- * @param {'workspaces' | 'app-workspaces'} [options.storageRoot] data-dir
- *   folder the workspace lives in; App Advisor needs `app-workspaces`
- * @returns {ReturnType<typeof seedWorktreeChat> & {chatId: string}}
- */
 export function seedSubagentViewerTreeChat(options) {
   const {
     userDataDir,
@@ -639,7 +321,6 @@ export function seedSubagentViewerTreeChat(options) {
       status: 'failed',
       sequence: 4,
       depth: 1,
-      // A watcher notification started run 2 and a user follow-up run 3.
       earlierRuns: [
         {
           prompt: `Review src/index.ts for ${SUBAGENT_VIEWER_TREE_TITLES.failed.toLowerCase()}.`,
@@ -665,9 +346,6 @@ export function seedSubagentViewerTreeChat(options) {
   const rootBlocks = nodeDefinitions
     .filter((node) => node.depth === 1)
     .map(treeManagedBlock);
-  // Child spawns live in their parent's child stream (parentBlockId), matching
-  // the transcript input's identity index and preserving links to the record-
-  // backed completed parent without creating a retained live run to recover.
   const nestedMessages = nodeDefinitions
     .filter((node) => node.depth > 1)
     .map((node) => {
@@ -754,8 +432,6 @@ export function seedSubagentViewerTreeChat(options) {
     ],
   });
   if (storageRoot !== 'workspaces') {
-    // `seedWorktreeChat` always writes under `workspaces/` and is byte-pinned
-    // by the performance harness, so move its file to the requested root.
     const filePath = path.join(
       userDataDir,
       storageRoot,

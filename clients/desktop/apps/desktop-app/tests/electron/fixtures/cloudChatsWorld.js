@@ -1,50 +1,24 @@
 import { randomUUID } from 'node:crypto';
-import * as webCoreWire from '../../../src/main/canopy-runtime/renderer-relay/__tests__/web-core-wire.ts';
 
-// The perf harness's tsx loads this TypeScript as CommonJS, and Playwright as
-// ESM; take the exports from whichever shape the loader produced (CAN-6838).
-const { isUuid, webCoreRequestSchema } = webCoreWire.default ?? webCoreWire;
+let isUuid, webCoreRequestSchema;
 
-/**
- * A seeded cloud chat world for the desktop E2E harness (CAN-6280): the web
- * core operations a desktop cloud chat page uses, answered from memory with
- * no network. `startCloudChatsWebCore` serves it over the real POST + SSE
- * binding; the golden in `src/main/canopy-cloud/__tests__` parses every
- * answer with the protocol's own schemas, so the fake can't drift from the
- * web core it stands in for.
- *
- * It refuses what the real web core refuses (CAN-6342): every request is
- * parsed with the relay's own protocol definitions, then checked against the
- * web core's rules for the operations served here, so a desktop request the
- * real web core would refuse fails in the harness too.
- *
- * The seed is one cowork project with one task. The task's root chat and a
- * second chat are its tabs, each with a few turns; the root chat has a
- * pending question; the task's folder serves two files. A send appends the
- * message and a seeded reply and pushes them as one `core.chat.events` batch.
- * `core.chat.create` adds a task, or a chat to a task, as the web core does
- * (CAN-6098): a spec can delay it with `state.createDelayMs` or have it
- * refused with `state.createRefusals`. `state.sandboxAsleep` makes the task
- * folder's sandbox refuse its reads and writes as the web core does for a
- * sleeping sandbox, until a sent turn wakes it (CAN-6543); its roots still
- * list. `worker.filesystem.entry.delete` removes from `state.files`.
- */
+async function loadWebCoreWire() {
+  if (webCoreRequestSchema) return;
+  const webCoreWire =
+    await import('../../../src/main/canopy-runtime/renderer-relay/__tests__/web-core-wire.ts');
+  ({ isUuid, webCoreRequestSchema } = webCoreWire.default ?? webCoreWire);
+}
 
-/** Stable ids a spec, a capture or another seeder can rely on. */
 export const SEEDED_CLOUD_CHATS = Object.freeze({
   workspaceId: '7e2c1f4a-3b5d-4c8e-9a1f-0d2e4b6c8a10',
   workspaceName: 'Launch plan',
-  /** Cloud ids are lowercase UUIDs; the web core finds no chat by any other. */
-  /** The task: its root chat, whose id is the task's worktree id. */
   taskId: '7e2c1f4a-3b5d-4c8e-9a1f-0d2e4b6c8a20',
   taskTitle: 'Plan the launch',
   rootChatId: '7e2c1f4a-3b5d-4c8e-9a1f-0d2e4b6c8a20',
   secondChatId: '7e2c1f4a-3b5d-4c8e-9a1f-0d2e4b6c8a30',
   secondChatTitle: 'Draft the announcement',
   questionId: '7e2c1f4a-3b5d-4c8e-9a1f-0d2e4b6c8a40',
-  /** The `AskUserQuestion` call in the transcript the question card binds to. */
   questionToolUseId: 'e2e-cloud-ask',
-  /** Ids of seeded messages, for a host seeder that keys notes by message. */
   messageIds: Object.freeze({
     firstUser: 'e2e-cloud-msg-1',
     firstReply: 'e2e-cloud-msg-2',
@@ -53,7 +27,6 @@ export const SEEDED_CLOUD_CHATS = Object.freeze({
     otherChatUser: 'e2e-cloud-msg-5',
     otherChatReply: 'e2e-cloud-msg-6',
   }),
-  /** The second chat's attachments, as `core.artifact.list` lists them (CAN-6175 R8d). */
   attachments: Object.freeze([
     Object.freeze({
       attachmentId: '7e2c1f4a-3b5d-4c8e-9a1f-0d2e4b6c8a50',
@@ -76,15 +49,11 @@ export const SEEDED_CLOUD_CHATS = Object.freeze({
 
 const EPOCH = 'web-core-e2e';
 const AT = '2026-11-11T09:00:00.000Z';
-/** When a task deleted to the Trash goes for good: its project's 7 days on. */
 const TRASH_EXPIRES_AT = '2026-11-18T09:00:00.000Z';
 const AT_MS = Date.parse(AT);
-/** The task folder's one file root. */
 const FILE_ROOT_ID = 'e2e-cloud-root';
-/** Where the task folder sits in the sandbox, as a transcript link names it. */
 const SANDBOX_WORKSPACE = '/vercel/sandbox/workspace/';
 
-/** The pending question, as the agent asked it. */
 const ROOM_QUESTION = Object.freeze({
   id: 'room',
   question: 'Which room should I book for the demo?',
@@ -100,11 +69,6 @@ const text = (id, role, body, offset) => ({
   timestamp: AT_MS + offset * 1000,
 });
 
-/**
- * A committed reply's meter, as the web core serves it at revision 2 of
- * `core.chat.transcript.page` and `core.chat.events` (CAN-6509): the model
- * it ran on, its token usage and its cost.
- */
 const replyMeter = (sourceKey, contextTokens) => ({
   model: { id: 'e2e-cloud-model', name: 'Cloud model', contextWindow: 200_000 },
   usage: {
@@ -118,7 +82,6 @@ const replyMeter = (sourceKey, contextTokens) => ({
   sourceKey,
 });
 
-/** The seeded replies' meters; the reply still asking a question has none. */
 function seedMeters() {
   const ids = SEEDED_CLOUD_CHATS.messageIds;
   return new Map([
@@ -174,10 +137,6 @@ function seedTranscripts() {
   };
 }
 
-/**
- * A Core agent task row as the web core serves it in a chat snapshot's
- * `tasks` and in `agent_tasks.replaced` (CAN-5976).
- */
 export function agentTaskRow(fields) {
   return {
     stateVersion: '1',
@@ -210,20 +169,12 @@ export function agentTaskRow(fields) {
   };
 }
 
-/** The spawn call of the background subagent `startBackgroundAgent` gives a chat. */
 export const BACKGROUND_AGENT = {
   spawnToolCallId: 'toolu_e2e_survey',
   description: 'Survey the repo',
   shellDescription: 'Watch the build',
 };
 
-/**
- * The capability rows of the workspace's catalog, as the web core's
- * capabilityEntries projects them (CAN-6397): a curated skill stands alone
- * beside the curated plugin of the same name it belongs to, and a
- * marketplace plugin's id is `marketplace:<uuid>` while its label names the
- * marketplace.
- */
 export const SEEDED_CATALOG = Object.freeze({
   curatedName: 'Release notes',
   marketplaceId: 'marketplace:5f0c6c1e-6a2a-4d4f-9c55-3a8a2b7f0e11',
@@ -296,25 +247,16 @@ const refuse = (kind, message, code) => ({
     retry: { kind: 'never' },
   },
 });
-/** A refusal with the web core's `details` or `retry`, as its `refuse` takes them. */
 const refuseWith = (kind, message, extra) => ({
   error: { kind, message, retry: { kind: 'never' }, ...extra },
 });
 
-/** The `chat.create_tab` fields the web core serves. */
 const CREATE_FIELDS = ['type', 'tabId', 'title'];
-/** As the web core's `MAX_CLOUD_CHAT_TITLE_LENGTH`. */
 const MAX_TITLE_LENGTH = 256;
-/** As the web core's `DEFAULT_CHAT_TITLE`, for a chat created untitled. */
 const DEFAULT_CHAT_TITLE = 'New chat';
 
-/** The authority this fake web core names in `core.runtime.initialize`. */
 export const WEB_CORE_AUTHORITY_ID = 'web-core-e2e';
 
-/**
- * The scope fields each served operation reads, and those it needs, as the
- * web core's `unservedScope` and its chat lookups check them.
- */
 const SCOPES = {
   'core.workspace.list': { served: ['organizationId', 'workspaceId'] },
   'core.chat.snapshot.get': {
@@ -337,7 +279,6 @@ const SCOPES = {
   'worker.filesystem.directory.list': { served: ['chatId'], needs: ['chatId'] },
   'worker.filesystem.search': { served: ['chatId'], needs: ['chatId'] },
   'worker.filesystem.file.read': { served: ['chatId'], needs: ['chatId'] },
-  // An attachment by its chat, a workspace file by its project (CAN-7008).
   'worker.artifact.delete': { served: ['chatId', 'workspaceId'] },
   'worker.artifact.upload.open': {
     served: ['workspaceId'],
@@ -356,23 +297,14 @@ const SCOPES = {
   'worker.filesystem.entry.delete': { served: ['chatId'], needs: ['chatId'] },
 };
 
-/** The error namespace of each sandbox operation, as the web core names it. */
 const SANDBOX_NAMESPACES = {
   'worker.filesystem.directory.list': 'worker.filesystem.directory',
   'worker.filesystem.search': 'worker.filesystem.search',
   'worker.filesystem.file.read': 'worker.filesystem.file',
-  // A transcript link resolves against the sandbox too (CAN-6587).
   'worker.filesystem.link.resolve': 'worker.filesystem.link',
   'worker.filesystem.entry.delete': 'worker.filesystem.entry',
 };
 
-/**
- * A sandbox call refused because the sandbox sleeps, as the web core's
- * `sandboxSleeping` answers Core's not-awake code
- * (apps/web/src/lib/web-core/operations.ts): by default `SANDBOX_NOT_READY`
- * for a sandbox a wake may start; `asleepAs` names another, such as
- * `SANDBOX_SESSION_EXPIRED` with no wake from a read (CAN-6654).
- */
 const sandboxSleeping = (
   method,
   asleepAs = { cloudCode: 'SANDBOX_NOT_READY', wakeAllowed: true },
@@ -389,7 +321,6 @@ const sandboxSleeping = (
   });
 };
 
-/** The catalog kinds a workspace scopes; an organization alone offers none. */
 const CAPABILITY_KINDS = ['skill', 'plugin', 'mcp_server', 'collection'];
 
 const unservedScope = (method, scope) => {
@@ -411,10 +342,6 @@ const unservedScope = (method, scope) => {
     : refuse('invalid_argument', `The scope needs ${missing.join(', ')}.`);
 };
 
-/**
- * The web core's own refusals of a request whose params parse, for the
- * operations this fake serves. Null when the web core would serve it.
- */
 function webCoreRefusal(method, params) {
   const scoped = unservedScope(method, params.scope);
   if (scoped !== null) return scoped;
@@ -507,14 +434,6 @@ function webCoreRefusal(method, params) {
   }
 }
 
-/**
- * One world per test. `accountId` must be the signed-in account's id: main
- * closes a connection whose initialize names another principal.
- */
-/**
- * The ids of `count` extra tasks seeded in the project for a perf scenario
- * (CAN-6838): lowercase UUIDs, newest first, each its own root chat.
- */
 export function extraCloudTaskIds(count) {
   return Array.from(
     { length: count },
@@ -523,12 +442,12 @@ export function extraCloudTaskIds(count) {
   );
 }
 
-export function createCloudChatsWorld({ accountId, extraTasks = 0 }) {
+export async function createCloudChatsWorld({ accountId, extraTasks = 0 }) {
+  await loadWebCoreWire();
   const seeded = SEEDED_CLOUD_CHATS;
   const state = {
     revision: 4,
     transcripts: seedTranscripts(),
-    /** Each committed reply's meter, by message id (CAN-6755). */
     meters: seedMeters(),
     runtime: { [seeded.rootChatId]: 'idle', [seeded.secondChatId]: 'idle' },
     questions: [
@@ -539,52 +458,23 @@ export function createCloudChatsWorld({ accountId, extraTasks = 0 }) {
         questions: [ROOM_QUESTION],
       },
     ],
-    /** Every `core.chat.message.send` the desktop made, in order. */
     sends: [],
-    /**
-     * Every `core.chat.secretRequest.submit` the desktop made, in order
-     * (agent secret requests): the only call that may carry a value.
-     */
     secretSubmits: [],
-    /** The secrets the chats' agents hold, as `core.chat.secret.list` lists them. */
     secrets: [],
-    /** Set to refuse the next secret submission as a refused value. */
     refuseNextSecretSubmit: false,
-    /** Tasks archived through `core.chat.archive` (CAN-6511); the list drops them. */
     archived: new Set(),
-    /**
-     * Of `archived`, the tasks deleted to the Trash through `core.chat.delete`
-     * (CAN-7052): listed unlocked, restorable until they expire.
-     */
     trashed: new Set(),
-    /** Every `core.chat.delete` the desktop made, in order (CAN-7052). */
     taskDeletes: [],
-    /** Each archived task's container revision, which a restore is fenced by. */
     archiveRevisions: new Map(),
-    /** Every `core.archive.container.restore` the desktop made, in order. */
     restores: [],
-    /** The chats' saved deliverables (CAN-6587); `addDeliverable` adds one. */
     deliverables: [],
-    /** Every `worker.artifact.download.read` made, main's and the renderer's. */
     artifactReads: [],
-    /** The project's shared workspace files (CAN-6568); `addWorkspaceFile` adds one. */
     workspaceFiles: [],
-    /** Every workspace file upload instruction made, in order (CAN-7008). */
     workspaceFileUploads: [],
-    /** Open workspace file uploads by upload id. */
     openUploads: new Map(),
-    /** Tool approvals raised in a chat, as the web core lists them (CAN-6515). */
     approvals: [],
-    /** Every `core.approval.request.respond` the desktop made, in order. */
     approvalAnswers: [],
-    /** Every `core.chat.question.respond` the desktop made, in order. */
     answers: [],
-    /**
-     * The chats the web core holds, by id: each one's task (a task's own
-     * chat is the task) and title. `core.chat.create` adds to it. A chat
-     * whose reply ran names the harness it ran on, which the snapshot
-     * serves in its settings (CAN-6761); one with none serves no settings.
-     */
     chats: new Map([
       [
         seeded.rootChatId,
@@ -603,7 +493,6 @@ export function createCloudChatsWorld({ accountId, extraTasks = 0 }) {
           createdAt: AT,
         },
       ],
-      // Extra tasks a perf scenario seeds (CAN-6838), each with no messages.
       ...extraCloudTaskIds(extraTasks).map((chatId, index) => [
         chatId,
         {
@@ -613,79 +502,35 @@ export function createCloudChatsWorld({ accountId, extraTasks = 0 }) {
         },
       ]),
     ]),
-    /** Each chat's attachments, by chat id (CAN-6175 R8d). */
     attachments: new Map([[seeded.secondChatId, [...seeded.attachments]]]),
-    /** Every `core.chat.create` the desktop made, in order. */
     creates: [],
-    /** How long each `core.chat.create` takes before it lands, in ms. */
     createDelayMs: 0,
-    /** Errors the next creates answer with, as the web core's handler throws them. */
     createRefusals: [],
-    /** Operations a spec adds or overrides: method → (params) => answer. */
     extraAnswers: new Map(),
-    /** Each chat's agent task rows, as its snapshot carries them. */
     tasks: {},
-    /** Each chat's running turn, by chat id: its conversation turn id. */
     activeTurns: {},
-    /** How long a sent turn runs before its reply commits, in ms. */
     replyDelayMs: 100,
-    /**
-     * How long a `core.chat.message.send` takes to answer, in ms (CAN-6592).
-     * The web core takes the message, and its turn starts, only once the
-     * send answers, so a Stop meanwhile has no turn to name yet.
-     */
     sendDelayMs: 0,
-    /**
-     * How long Core takes to start a sent turn after the send answers, in
-     * ms: the turn waits queued, with no id reported, meanwhile (CAN-6592).
-     */
     startDelayMs: 0,
-    /** Every `core.chat.turn.cancel` the desktop made, in order. */
     cancels: [],
-    /** How many `core.chat.snapshot.get` the desktop made. */
     snapshotReads: 0,
-    /**
-     * A running turn's live reply, by chat id, which `core.chat.live.events`
-     * opens on: its turn item and its tool calls (live revision 2).
-     */
     liveTurns: {},
-    /** The task folder's files, by path; a move renames one and a delete removes it. */
     files: { ...seeded.files },
-    /**
-     * Whether the task folder's sandbox sleeps: its reads and writes are
-     * refused with the web core's sleeping reason until a sent turn runs.
-     */
     sandboxAsleep: false,
-    /**
-     * Core's code and wake permission for the sleeping sandbox; unset reads
-     * `SANDBOX_NOT_READY`, wakeable (CAN-6654).
-     */
     sandboxAsleepAs: undefined,
-    /** Every `worker.filesystem.entry.delete` the desktop made, in order. */
     deletes: [],
   };
-  // An extra task starts with no messages, as a created one does (CAN-6838).
   for (const chatId of extraCloudTaskIds(extraTasks))
     state.transcripts[chatId] = [];
-  /** Each running turn's reply, committed when its timer fires or Stop lands. */
   const finishers = new Map();
-  /** Turns a send named that haven't started yet: turn id → chat and prompt. */
   const startingTurns = new Map();
-  /** Starting turns a cancel named: each ends as it starts, with nothing written. */
   const cancelledStarting = new Set();
-  /** @type {Map<string, { method: string, params: object }>} */
   const subscriptions = new Map();
-  /** @type {Set<(notification: object) => void>} */
   const listeners = new Set();
   let sequence = 0;
 
   const cursor = () => ({ daemonEpoch: EPOCH, sequence });
 
-  /** Sends `item` to every open subscription of `stream` that `matches`. */
-  /**
-   * `item` may be a function of the subscription's open params, for a stream
-   * whose items differ by the revision it was opened at.
-   */
   const emit = (stream, item, matches = () => true) => {
     sequence += 1;
     for (const [subscriptionId, subscription] of subscriptions) {
@@ -708,7 +553,6 @@ export function createCloudChatsWorld({ accountId, extraTasks = 0 }) {
     }
   };
 
-  /** The chats of a task, its own chat first, as the web core lists them. */
   const chatsOf = (worktreeId) =>
     [...state.chats.entries()]
       .filter(([, chat]) => chat.worktreeId === worktreeId)
@@ -717,7 +561,6 @@ export function createCloudChatsWorld({ accountId, extraTasks = 0 }) {
         (a, b) =>
           Number(b.chatId === worktreeId) - Number(a.chatId === worktreeId),
       );
-  /** Every task, newest first: each is the chat whose task is itself. */
   const tasks = () =>
     [...state.chats.entries()]
       .filter(
@@ -735,17 +578,11 @@ export function createCloudChatsWorld({ accountId, extraTasks = 0 }) {
       ? state.files
       : {};
 
-  /**
-   * The runtime of the batch that commits a turn's reply: Core's session
-   * status still reads `streaming` though no turn runs (staging, 11 Nov
-   * 2026); a turn that still runs names itself.
-   */
   const committedRuntime = (chatId) =>
     activeTurnOf(chatId) === undefined
       ? { status: 'streaming', queuedMessageIds: [] }
       : runtimeOf(chatId);
 
-  /** The turn that asked a pending question runs until it is answered. */
   const QUESTION_TURN = 'e2e-question-turn';
   const activeTurnOf = (chatId) =>
     state.activeTurns[chatId] ??
@@ -759,8 +596,6 @@ export function createCloudChatsWorld({ accountId, extraTasks = 0 }) {
     kind: 'chat',
     createdAt: chat.createdAt,
     transcriptRevision: state.transcripts[chat.chatId].length,
-    // The web core's tab settings: the harness the chat's last answer ran
-    // on, the rule the web's model picker applies (CAN-6761).
     ...(chat.executionHarness === undefined
       ? {}
       : {
@@ -779,15 +614,8 @@ export function createCloudChatsWorld({ accountId, extraTasks = 0 }) {
         }),
   });
 
-  /**
-   * A chat's runtime as the web core's `runtimeOf` reads it from Core
-   * (apps/web/src/lib/web-core/chat.ts): the running turn's id beside Core's
-   * session status, which waits on a pending question as `awaiting_input`.
-   */
   const runtimeOf = (chatId) => {
     const turnId = activeTurnOf(chatId);
-    // A sent prompt Core hasn't started waits queued, as the web core's
-    // runtime reports it (CAN-6592).
     const queuedMessageIds = [...startingTurns.values()]
       .filter((starting) => starting.chatId === chatId)
       .map((starting) => starting.messageId);
@@ -805,10 +633,6 @@ export function createCloudChatsWorld({ accountId, extraTasks = 0 }) {
     };
   };
 
-  /**
-   * Tells each live stream following `chatId` that no turn runs, as the web
-   * core's live stream does once a turn's reply commits (chat-live.ts).
-   */
   const liveIdle = (chatId) =>
     emit(
       'core.chat.live.events',
@@ -816,7 +640,6 @@ export function createCloudChatsWorld({ accountId, extraTasks = 0 }) {
       (each) => each.scope?.chatId?.toLowerCase() === chatId,
     );
 
-  /** Revision 2 of the transcript and events puts each reply's meter on it. */
   const EVENTS_REVISION = 2;
   const TRANSCRIPT_PAGE_REVISION = 2;
   const metered = (message, revision) => {
@@ -833,7 +656,6 @@ export function createCloudChatsWorld({ accountId, extraTasks = 0 }) {
     const occurredAt = new Date().toISOString();
     emit(
       'core.chat.events',
-      // Each reply's meter only on a stream opened at revision 2 (CAN-6509).
       (params) => ({
         schemaVersion: 1,
         eventId,
@@ -850,8 +672,6 @@ export function createCloudChatsWorld({ accountId, extraTasks = 0 }) {
       }),
       (params) => params.scope?.worktreeId?.toLowerCase() === worktreeId,
     );
-    // Every committed batch also names its task on the sidebar's stream
-    // (apps/web/src/lib/web-core/chat-task-events.ts), which re-reads it.
     emit(
       'core.chat.task.events',
       {
@@ -865,14 +685,6 @@ export function createCloudChatsWorld({ accountId, extraTasks = 0 }) {
     );
   };
 
-  /**
-   * Core settles an answered question and its turn runs on to the reply.
-   * Core records no result for its question call (staging, 11 Nov 2026): the
-   * batch that commits the reply upserts the asking message as it was, the
-   * call with nothing after it, and reports Core's session still running
-   * with no turn, as the web core's `runtimeOf` reads them
-   * (apps/web/src/lib/web-core/chat.ts, chat-events.ts).
-   */
   const finishAnsweredTurn = (question) => {
     const messages = state.transcripts[question.chatId];
     const asking = messages.find((message) =>
@@ -909,13 +721,6 @@ export function createCloudChatsWorld({ accountId, extraTasks = 0 }) {
     liveIdle(question.chatId);
   };
 
-  /**
-   * A sent turn as the web core reports Core's: queued while Core's session
-   * still reads `awaiting_input`, then running under its conversation turn
-   * id, then its reply committed in a batch whose runtime names no turn
-   * while Core's session status still reads `streaming`. No runtime change
-   * follows (staging, 11 Nov 2026). Stop ends it early with what it wrote.
-   */
   const runTurn = (chatId, user, turnId, replyText) => {
     const worktreeId = state.chats.get(chatId).worktreeId;
     const messages = state.transcripts[chatId];
@@ -933,7 +738,6 @@ export function createCloudChatsWorld({ accountId, extraTasks = 0 }) {
           startingTurns.delete(turnId);
           messages.push(user);
           state.activeTurns[chatId] = turnId;
-          // A turn runs in the sandbox, so it wakes it.
           state.sandboxAsleep = false;
           chatBatch(worktreeId, [
             { type: 'message.upserted', chatId, message: user },
@@ -973,7 +777,6 @@ export function createCloudChatsWorld({ accountId, extraTasks = 0 }) {
     }, 0);
   };
 
-  /** The task folder's entries directly under `directory` ('' is the root). */
   const filesUnder = (files, directory) => {
     const prefix = directory === '' ? '' : `${directory}/`;
     const entries = new Map();
@@ -1011,15 +814,12 @@ export function createCloudChatsWorld({ accountId, extraTasks = 0 }) {
               revision: 1,
               repositorySources: [],
               settings: {},
-              // How long the Trash keeps a deleted task (CAN-7052).
               deletionRetentionDays: 7,
             },
           ],
           nextCursor: null,
         });
       case 'core.archive.container.list': {
-        // As the web core lists retained items (archive.ts): an archived task
-        // is a locked work-entry container named by its chat.
         if (
           params.workspaceId !== undefined &&
           !same(params.workspaceId, seeded.workspaceId)
@@ -1048,7 +848,6 @@ export function createCloudChatsWorld({ accountId, extraTasks = 0 }) {
         });
       }
       case 'core.archive.container.restore': {
-        // In place only, at the listed revision, as the web core restores.
         state.restores.push(params);
         const [kind, chatId] = params.archiveId.split(':');
         if (kind !== 'work-entry' || !state.archived.has(chatId))
@@ -1079,8 +878,6 @@ export function createCloudChatsWorld({ accountId, extraTasks = 0 }) {
         });
       }
       case 'core.chat.archive': {
-        // As the web core serves it: archiving a task's own chat archives
-        // the task with its tabs (CAN-6511).
         const { action } = params;
         const chatId = String(action.tabId).toLowerCase();
         if (
@@ -1101,9 +898,6 @@ export function createCloudChatsWorld({ accountId, extraTasks = 0 }) {
         });
       }
       case 'core.chat.delete': {
-        // As the web core serves it (chat.ts): a task's own chat in discard
-        // mode moves the task with its tabs to the Trash; one already there
-        // is already applied, whatever its command id (CAN-7052).
         state.taskDeletes.push(params);
         const { action } = params;
         const chatId = String(action.tabId).toLowerCase();
@@ -1127,10 +921,6 @@ export function createCloudChatsWorld({ accountId, extraTasks = 0 }) {
         });
       }
       case 'core.artifact.list': {
-        // As the web core lists artifacts by owner: a project's shared files
-        // (CAN-6568), a chat's attachments (CAN-6175 R8d) and its saved
-        // deliverables (CAN-6587), every one
-        // available. Other owners hold none here.
         const owner = params.owner;
         if (owner?.kind === 'workspace' && !same(owner.id, seeded.workspaceId))
           return refuse('not_found', 'The artifact was not found.');
@@ -1210,7 +1000,6 @@ export function createCloudChatsWorld({ accountId, extraTasks = 0 }) {
         });
       }
       case 'core.approval.request.respond': {
-        // As the web core does (interactions.ts): one answer settles it.
         const approval = state.approvals.find(
           (each) => each.requestId === params.requestId,
         );
@@ -1237,27 +1026,35 @@ export function createCloudChatsWorld({ accountId, extraTasks = 0 }) {
         if (params.scope?.workspaceId !== seeded.workspaceId)
           return ok({ items: [], nextCursor: null });
         return ok({
-          items: tasks().map((task) => ({
-            workspaceId: seeded.workspaceId,
-            worktreeId: task.worktreeId,
-            title: task.title,
-            state: state.questions.some(
-              (question) =>
-                state.chats.get(question.chatId)?.worktreeId ===
-                task.worktreeId,
+          items: tasks()
+            .filter(
+              (task) =>
+                params.scope.worktreeIds?.includes(task.worktreeId) ?? true,
             )
-              ? 'awaiting_user'
-              : 'idle',
-            updatedAt: task.createdAt,
-            revision: state.revision,
-          })),
+            .map((task) => ({
+              workspaceId: seeded.workspaceId,
+              worktreeId: task.worktreeId,
+              title: task.title,
+              state: state.questions.some(
+                (question) =>
+                  state.chats.get(question.chatId)?.worktreeId ===
+                  task.worktreeId,
+              )
+                ? 'awaiting_user'
+                : 'idle',
+              updatedAt: task.createdAt,
+              revision: state.revision,
+            })),
           nextCursor: null,
+          recheckWorktreeIds: [],
+          ...(params.scope.worktreeIds === undefined
+            ? {}
+            : { visibleWorktreeIds: tasks().map((task) => task.worktreeId) }),
         });
       case 'core.chat.snapshot.get': {
         state.snapshotReads += 1;
         const worktreeId = params.scope.worktreeId.toLowerCase();
         const chats = chatsOf(worktreeId);
-        // A task snapshot opens the task's own chat; a chat snapshot, its chat.
         const opened = (params.chatId ?? worktreeId).toLowerCase();
         return ok({
           workspaceId: seeded.workspaceId,
@@ -1332,7 +1129,6 @@ export function createCloudChatsWorld({ accountId, extraTasks = 0 }) {
           user.timestamp = Date.now();
           const turnId = `turn-${params.commandId}`;
           runTurn(chatId, user, turnId, `Seeded reply: ${params.text}`);
-          // The receipt names the conversation turn, the id Stop cancels.
           return ok({
             commandId: params.commandId,
             revision: state.revision,
@@ -1353,9 +1149,6 @@ export function createCloudChatsWorld({ accountId, extraTasks = 0 }) {
         if (chat === undefined) return chatNotFound();
         const starting = startingTurns.has(params.turnId);
         const running = starting || activeTurnOf(chatId) === params.turnId;
-        // The run winds down and its reply commits with what it wrote; a
-        // turn still starting ends as it starts; a turn already over is not
-        // an error (the catalog page, #8885).
         if (starting) cancelledStarting.add(params.turnId);
         else if (running)
           setTimeout(() => finishers.get(params.turnId)?.('Stopped.'), 20);
@@ -1397,7 +1190,6 @@ export function createCloudChatsWorld({ accountId, extraTasks = 0 }) {
             'core.chat.secretRequest.notFound',
           );
         const requested = question.questions[0].secretRequest.secrets;
-        // A spec's one-shot refusal, as Agentic Core refuses a value.
         if (state.refuseNextSecretSubmit) {
           state.refuseNextSecretSubmit = false;
           return {
@@ -1460,7 +1252,6 @@ export function createCloudChatsWorld({ accountId, extraTasks = 0 }) {
             requestId: question.requestId,
           },
         ]);
-        // Core then runs the turn on to its reply, as after an answer.
         setTimeout(() => finishAnsweredTurn(question), 50);
         return ok({
           chatId: question.chatId,
@@ -1498,8 +1289,6 @@ export function createCloudChatsWorld({ accountId, extraTasks = 0 }) {
           );
         state.answers.push(params);
         state.questions = state.questions.filter((each) => each !== question);
-        // An answered interaction leaves Core's pending list, so the web core
-        // sends `pending_question.removed` (apps/web/src/lib/web-core/chat-events.ts).
         chatBatch(state.chats.get(question.chatId).worktreeId, [
           {
             type: 'pending_question.removed',
@@ -1507,9 +1296,7 @@ export function createCloudChatsWorld({ accountId, extraTasks = 0 }) {
             requestId: question.requestId,
           },
         ]);
-        // Core then runs the turn on to its reply.
         setTimeout(() => finishAnsweredTurn(question), 50);
-        // The web core answers with the chat, as `core.chat.turn.cancel` does.
         return ok({
           chatId: question.chatId,
           workspaceId: seeded.workspaceId,
@@ -1522,15 +1309,12 @@ export function createCloudChatsWorld({ accountId, extraTasks = 0 }) {
         });
       }
       case 'core.catalog.snapshot.get': {
-        // An empty `kinds` asks for every kind, as on the web core.
         const wants = (kind) =>
           (params.kinds ?? []).length === 0 || params.kinds.includes(kind);
         return ok({
           revision: 1,
           entries: CATALOG_ENTRIES.filter((entry) => wants(entry.kind)),
           generatedAt: AT,
-          // Revision 2 also answers the hosted model catalog, as the web
-          // core does (CAN-6093); the seeded world lists no models.
           ...(params.revision !== undefined && wants('model')
             ? {
                 cloudModels: {
@@ -1577,9 +1361,6 @@ export function createCloudChatsWorld({ accountId, extraTasks = 0 }) {
           truncated: false,
         });
       case 'worker.filesystem.link.resolve': {
-        // As the sandbox resolves a transcript link (CAN-6587): a path under
-        // the workspace, absolute or relative to it, names a file there; any
-        // other absolute path is outside every root.
         const href = String(params.href);
         const relativePath = href.startsWith(SANDBOX_WORKSPACE)
           ? href.slice(SANDBOX_WORKSPACE.length)
@@ -1635,8 +1416,6 @@ export function createCloudChatsWorld({ accountId, extraTasks = 0 }) {
         });
       }
       case 'worker.artifact.download.read': {
-        // A chat's own deliverable only, as artifact-uploads.ts serves it:
-        // another chat's id reads as missing.
         state.artifactReads.push(params);
         const [kind, id] = params.artifactId.split(':');
         const chatId = String(params.scope?.chatId ?? '').toLowerCase();
@@ -1830,15 +1609,8 @@ export function createCloudChatsWorld({ accountId, extraTasks = 0 }) {
     }
   };
 
-  /** Creates of a tab id in flight: another create of it meanwhile is refused. */
   const creating = new Set();
 
-  /**
-   * `core.chat.create`, as the web core's handler answers it: the tab id is
-   * the chat's external id, so a repeated create replays the chat it made,
-   * and one held under another task is a conflict. It settles after
-   * `state.createDelayMs`, or with the next of `state.createRefusals`.
-   */
   const createChat = async (params) => {
     state.creates.push(params);
     const tabId = params.action.tabId.toLowerCase();
@@ -1859,7 +1631,6 @@ export function createCloudChatsWorld({ accountId, extraTasks = 0 }) {
         outcome: 'conflict',
         reason: 'Another chat already uses this tab id.',
       });
-    // Another create inserted this tab id first: the retry replays its claim.
     if (held === undefined && creating.has(tabId))
       return refuseWith(
         'unavailable',
@@ -1904,12 +1675,9 @@ export function createCloudChatsWorld({ accountId, extraTasks = 0 }) {
     }
   };
 
-  /** The live stream's minor revision, which adds tool items (CAN-6116). */
   const LIVE_EVENTS_REVISION = 2;
-  /** Revision 2 lists each approval with the card the web shows (CAN-6092). */
   const APPROVAL_LIST_REVISION = 2;
 
-  /** Streams the page opens; each answers `{ subscriptionId, acceptedCursor }`. */
   const STREAMS = new Set([
     'core.chat.task.events',
     'core.chat.events',
@@ -1922,11 +1690,6 @@ export function createCloudChatsWorld({ accountId, extraTasks = 0 }) {
     const subscriptionId = randomUUID();
     subscriptions.set(subscriptionId, { method, params });
     if (method === 'core.chat.live.events') {
-      // The live stream opens on its current state: the running turn's reply
-      // and its tool calls, or idle when no turn runs. A turn that runs with
-      // no reply yet opens with nothing. Tool calls are revision 2 items: as
-      // the web core does (chat-live.ts), a stream opened without
-      // `revision: 2` gets none.
       const chatId = params.scope?.chatId ?? seeded.rootChatId;
       const revised = params.revision === LIVE_EVENTS_REVISION;
       const live = (
@@ -1935,7 +1698,6 @@ export function createCloudChatsWorld({ accountId, extraTasks = 0 }) {
           ? [{ kind: 'idle', chatId }]
           : [])
       ).filter((item) => revised || item.kind !== 'tool');
-      // After the open's reply, once the server has bound the subscription.
       setTimeout(() => {
         for (const item of live)
           emit('core.chat.live.events', item, (each) => each === params);
@@ -1948,14 +1710,12 @@ export function createCloudChatsWorld({ accountId, extraTasks = 0 }) {
     typeof value === 'string' && value.toLowerCase() === id;
   const heldChat = (chatId) =>
     typeof chatId === 'string' && state.chats.has(chatId.toLowerCase());
-  /** The web core finds a chat only inside its own project and task. */
   const chatInTask = (scope, chatId) =>
     same(scope?.workspaceId, seeded.workspaceId) &&
     heldChat(chatId) &&
     same(scope?.worktreeId, state.chats.get(chatId.toLowerCase()).worktreeId);
   const chatNotFound = () => refuse('not_found', 'The chat was not found.');
 
-  /** Not found for a chat or task the seed doesn't hold, as the web core answers. */
   const missing = (method, params) => {
     switch (method) {
       case 'core.chat.snapshot.get':
@@ -2012,11 +1772,6 @@ export function createCloudChatsWorld({ accountId, extraTasks = 0 }) {
     }
   };
 
-  /**
-   * Served operations answer only requests the web core would serve: params
-   * its definition parses, then its own rules. A method with no definition
-   * is answered only by `extraAnswers`.
-   */
   const call = (method, params = {}) => {
     const request = webCoreRequestSchema(method);
     if (request === undefined) {
@@ -2048,11 +1803,6 @@ export function createCloudChatsWorld({ accountId, extraTasks = 0 }) {
     );
   };
 
-  /**
-   * The methods the fake serves, as `core.runtime.initialize` reports them:
-   * each once, as the web core lists its handler map's keys, also when a spec
-   * overrides a served method.
-   */
   const servedMethods = () => [
     ...new Set([
       'core.workspace.list',
@@ -2098,7 +1848,6 @@ export function createCloudChatsWorld({ accountId, extraTasks = 0 }) {
     ]),
   ];
 
-  /** Replaces a chat's task rows and sends them, as the web core does with each Core batch. */
   const replaceAgentTasks = (chatId, tasks) => {
     state.tasks[chatId] = tasks;
     chatBatch(state.chats.get(chatId).worktreeId, [
@@ -2106,11 +1855,6 @@ export function createCloudChatsWorld({ accountId, extraTasks = 0 }) {
     ]);
   };
 
-  /**
-   * Gives `chatId` a background subagent and a background shell, as Core
-   * reports them: the spawn call and the subagent's own row (marked with the
-   * call's `parentToolUseId`) in the transcript, both tasks running.
-   */
   const startBackgroundAgent = (chatId, { replyCommitted = true } = {}) => {
     const { spawnToolCallId, description, shellDescription } = BACKGROUND_AGENT;
     const at = Date.parse(AT) + 200_000;
@@ -2143,9 +1887,6 @@ export function createCloudChatsWorld({ accountId, extraTasks = 0 }) {
       }),
     ];
     if (!replyCommitted) {
-      // The subagent writes before its parent's reply commits: its row is
-      // in the transcript while the spawn call is only in the running
-      // turn's live reply (55ea4e2123a).
       const turnId = 'e2e-spawn-turn';
       const prompt = state.transcripts[chatId].findLast(
         (message) => message.role === 'user',
@@ -2200,10 +1941,6 @@ export function createCloudChatsWorld({ accountId, extraTasks = 0 }) {
     );
   };
 
-  /**
-   * Raises a tool approval in `chatId`, as Core asks the web core for one
-   * while a Claude turn runs a command (CAN-6515).
-   */
   const raiseApproval = (chatId, { toolName, toolCallId, command }) => {
     const id = chatId.toLowerCase();
     const requestedAt = new Date();
@@ -2236,7 +1973,6 @@ export function createCloudChatsWorld({ accountId, extraTasks = 0 }) {
     return approval.requestId;
   };
 
-  /** Ends every open subscription of `stream` that `matches`, with `error`. */
   const endStreams = (stream, matches, error) => {
     for (const [subscriptionId, subscription] of subscriptions) {
       if (subscription.method !== stream || !matches(subscription.params))
@@ -2251,16 +1987,6 @@ export function createCloudChatsWorld({ accountId, extraTasks = 0 }) {
     }
   };
 
-  /**
-   * Deletes a chat on another device, as the web does (CAN-6614). The web
-   * core finds the chat no more, and its task's stream sends `tab.removed`
-   * for it (chat-feed.ts: a chat no longer live). A task's own chat takes
-   * the task and its other chats with it, each removed in the same batch
-   * (unless `removeTabs` is false, as when the web core only ends the
-   * stream), and with `endStream` the task's
-   * event streams then end `not_found`, as chat-events.ts ends a stream
-   * whose task is gone.
-   */
   const deleteChat = (chatId, { endStream = true, removeTabs = true } = {}) => {
     const id = chatId.toLowerCase();
     const task = state.chats.get(id)?.worktreeId;
@@ -2296,15 +2022,9 @@ export function createCloudChatsWorld({ accountId, extraTasks = 0 }) {
     state,
     accountId,
     deleteChat,
-    /**
-     * Ends every open subscription of a stream that `matches` with `error`,
-     * as a web core that restarts ends the sidebar's task stream.
-     */
     endStreams,
-    /** Adds a shared workspace file to the project, as an upload on the web would. */
     addWorkspaceFile: ({ name, mediaType = 'text/csv', sizeBytes = 2048 }) => {
       state.workspaceFiles.push({
-        // The web core's workspace file ids are UUIDs, which main checks.
         id: randomUUID(),
         versionId: randomUUID(),
         name,
@@ -2313,10 +2033,6 @@ export function createCloudChatsWorld({ accountId, extraTasks = 0 }) {
       });
     },
     raiseApproval,
-    /**
-     * Makes the seeded pending question an agent's secret request, as the
-     * web core projects a Core SECRET_REQUEST (agent secret requests).
-     */
     askForSecrets: (secrets) => {
       state.questions = state.questions.map((question) => ({
         ...question,
@@ -2339,35 +2055,24 @@ export function createCloudChatsWorld({ accountId, extraTasks = 0 }) {
     },
     replaceAgentTasks,
     startBackgroundAgent,
-    /**
-     * Saves a deliverable of `chatId`'s session, as Core does when a turn
-     * writes one: in the task folder at deliverables/<session>/<name>, and as
-     * the chat's saved copy. Answers its id.
-     */
     addDeliverable: (chatId, { session, name, content }) => {
       const id = randomUUID();
       state.deliverables.push({ id, chatId, name, content });
       state.files[`deliverables/${session}/${name}`] = content;
       return id;
     },
-    /** The operation's answer, `{ result }` or `{ error }`; undefined when not served. */
     call,
-    /** Delivers every stream item notification to `listener`; returns the unsubscribe. */
     onNotification: (listener) => {
       listeners.add(listener);
       return () => listeners.delete(listener);
     },
-    /** The methods the fake serves, as `core.runtime.initialize` reports them. */
     served: servedMethods,
     streams: () => [...STREAMS],
-    /** The minor revisions `core.runtime.initialize` advertises, as the web core's manifest does. */
     schemaRevisions: () => ({
       'core.chat.live.events': LIVE_EVENTS_REVISION,
       'core.approval.request.list': APPROVAL_LIST_REVISION,
-      // Each answer's meter (CAN-6509), which the desktop asks for (CAN-6755).
       'core.chat.transcript.page': TRANSCRIPT_PAGE_REVISION,
       'core.chat.events': EVENTS_REVISION,
-      // Each workspace file's current version (CAN-7008).
       'core.artifact.list': 2,
     }),
   };

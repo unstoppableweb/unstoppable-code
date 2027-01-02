@@ -5,14 +5,9 @@ import type { ChatTab } from './types';
 
 export type ComposerTurnActivity = 'active' | 'sending' | 'idle';
 
-/**
- * What the composer shows for a chat: canonical runtime decides, a pending
- * sending lease covers the gap until main acknowledges a send, and a scope
- * with no canonical runtime entry falls back to the tab's own status.
- */
 export function composerTurnActivity(
   tab: Pick<ChatTab, 'status' | 'sendingLease'>,
-  runtime: ChatRuntimeState | undefined,
+  runtime: Pick<ChatRuntimeState, 'status'> | undefined,
   now: number,
 ): ComposerTurnActivity {
   if (runtime) {
@@ -26,18 +21,12 @@ export function composerTurnActivity(
     : 'idle';
 }
 
-/**
- * The tab's turn as its renderer-local queue rows see it (CAN-5031):
- * `streaming` and `dispatching` are a turn in flight, `recoverable` is a
- * failed or uncertain dispatch, and `idle` is neither.
- */
 export type LocalTurnActivity =
   | 'streaming'
   | 'dispatching'
   | 'recoverable'
   | 'idle';
 
-/** Canonical errors and failed-send transcript messages already carry time. */
 function localDispatchFailureAt(
   tab: ChatTab,
   runtime: ChatRuntimeState | undefined,
@@ -68,19 +57,6 @@ function localDispatchFailureAt(
   return canonicalFailureAt;
 }
 
-/**
- * Classifies the tab's current dispatch, most specific evidence first:
- *
- * 1. Streaming wins, so stale expiry or error evidence never hides Interrupt.
- * 2. An unexpired pending lease is dispatching unless its dispatch failed;
- *    an earlier error does not end a newer lease.
- * 3. Expiry is uncertain delivery for that dispatch, not a newer bridge.
- * 4. An error ends the matching bridge. A later bridge can supersede an
- *    identifiable historical error; otherwise failure remains recoverable.
- * 5. A pending turn or provisional Starting… bridge is dispatching: main may
- *    have acknowledged it without streaming yet. Queued echoes are excluded.
- * 6. Otherwise the tab is idle, which is not failure evidence.
- */
 export function localTurnActivity(
   tab: ChatTab,
   now: number,
@@ -103,7 +79,6 @@ export function localTurnActivity(
   )
     ? tab.pendingTurn
     : undefined;
-  // Let terminal evidence below decide whether an error ends this bridge.
   const startingId = startingTurnUserMessageId(
     tab.status === 'error' ? { ...tab, status: 'idle' } : tab,
   );

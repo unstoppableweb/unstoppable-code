@@ -31,7 +31,6 @@ function mintCredentialId(): string {
 export class McpCredentialBroker<TSubject> implements McpConnectionCredentials {
   private readonly bindings = new Map<string, Binding<TSubject>>();
   private readonly epochs = new Map<string, number>();
-  private closed = false;
   private readonly owner: McpCredentialOwner<TSubject>;
   private readonly ttlMs: number;
   private readonly maxBindings: number;
@@ -39,13 +38,9 @@ export class McpCredentialBroker<TSubject> implements McpConnectionCredentials {
   private readonly newCredentialId: () => string;
   constructor(options: {
     owner: McpCredentialOwner<TSubject>;
-    /** Default MCP_AUTHORIZATION_TTL_MS. */
     ttlMs?: number;
-    /** Default MCP_CREDENTIAL_BINDINGS_MAX. */
     maxBindings?: number;
-    /** Monotonic milliseconds; default performance.now. */
     now?: () => number;
-    /** Default: 'mcpc1_' + randomBytes(16).toString('base64url'). */
     newCredentialId?: () => string;
   }) {
     this.owner = options.owner;
@@ -54,9 +49,7 @@ export class McpCredentialBroker<TSubject> implements McpConnectionCredentials {
     this.now = options.now ?? ((): number => performance.now());
     this.newCredentialId = options.newCredentialId ?? mintCredentialId;
   }
-  /** Owner side only. Throws McpCredentialCapacityError at the cap and Error('MCP credential broker closed.') after close. */
   bind(subject: TSubject): McpCredentialRef {
-    if (this.closed) throw new Error('MCP credential broker closed.');
     if (this.bindings.size >= this.maxBindings)
       throw new McpCredentialCapacityError();
     let credentialId: string | undefined;
@@ -84,16 +77,19 @@ export class McpCredentialBroker<TSubject> implements McpConnectionCredentials {
         : undefined;
     return binding ? this.epoch(binding.scope) : undefined;
   }
-  /** Owner side only: a revocation committed for this scope. */
   revokeScope(scope: string): void {
     this.epochs.set(scope, this.epoch(scope) + 1);
+  }
+  revokeAllScopes(): void {
+    const scopes = new Set(this.epochs.keys());
+    for (const { scope } of this.bindings.values()) scopes.add(scope);
+    for (const scope of scopes) this.revokeScope(scope);
   }
   async authorize(
     request: McpAuthorizationRequest,
   ): Promise<McpAuthorizationOutcome> {
     const credentialId: unknown = request.credential?.credentialId;
     if (
-      this.closed ||
       typeof credentialId !== 'string' ||
       !MCP_CREDENTIAL_ID_PATTERN.test(credentialId) ||
       !PURPOSES.includes(request.purpose)
@@ -107,7 +103,11 @@ export class McpCredentialBroker<TSubject> implements McpConnectionCredentials {
     for (let read = 1; ; read += 1) {
       epoch = this.epoch(scope);
       try {
-        token = await this.owner.resolve(subject, request.signal);
+        token = await this.owner.resolve(
+          subject,
+          request.signal,
+          request.upstreamUrl,
+        );
       } catch {
         throw new McpAuthorizationUnavailableError();
       }
@@ -142,9 +142,7 @@ export class McpCredentialBroker<TSubject> implements McpConnectionCredentials {
       state = 'done';
       try {
         await this.owner.invalidate(subject, presented, upstreamUrl);
-      } catch {
-        // The owner reports its own failures.
-      }
+      } catch {}
     };
     const authorization: McpUpstreamAuthorization = Object.freeze({
       apply,
@@ -152,12 +150,6 @@ export class McpCredentialBroker<TSubject> implements McpConnectionCredentials {
     });
     return Object.freeze({ status: 'authorized', authorization });
   }
-  /** Releases every binding; later authorizations are 'none' and bind throws. */
-  close(): void {
-    this.closed = true;
-    this.bindings.clear();
-  }
-  /** Live bindings. */
   get size(): number {
     return this.bindings.size;
   }

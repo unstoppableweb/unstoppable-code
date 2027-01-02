@@ -14,20 +14,11 @@ import { daemonUsageLimitedChats } from '../../../../../core-daemon/src/agent-us
 import type { ResumeQueueCall } from '../../canopy-runtime/daemon-resume-queue-route';
 import type { UsageLimitCall } from '../../canopy-runtime/daemon-usage-limited-chats-route';
 
-/*
- * Core-daemon's usage-limited chats module (CAN-9909), answering main's real
- * route in process: the module's own handlers over the test's data root,
- * behind a dispatcher that checks the caller's grants, every request and
- * every reply against the wire schemas, as the daemon does. A suite flips
- * `reachable`, picks the caller, or holds a call in `beforeSend`.
- */
-
 export type UsageLimitDaemonCaller = 'peer' | 'window' | 'cli';
 
 export const usageLimitDaemon: {
   reachable: boolean;
   caller: UsageLimitDaemonCaller;
-  /** Calls as sent, in order. */
   sent: UsageLimitCall['operation'][];
   beforeSend: ((call: UsageLimitCall) => Promise<void>) | undefined;
   reset(): void;
@@ -44,14 +35,16 @@ export const usageLimitDaemon: {
   },
 };
 
-function callerFor(kind: UsageLimitDaemonCaller): CanopyCallerDescriptor {
+function callerFor(
+  kind: UsageLimitDaemonCaller,
+  clientInstanceId = 'electron-main:usage-limited-chats',
+): CanopyCallerDescriptor {
   const base = {
     principalId: 'local-desktop-user',
-    clientInstanceId: 'electron-main:usage-limited-chats',
+    clientInstanceId,
     authorityId: 'test-usage-limited-chats',
   };
   switch (kind) {
-    // The launching desktop's window-less peer: the daemon tags it.
     case 'peer':
       return {
         ...base,
@@ -59,14 +52,12 @@ function callerFor(kind: UsageLimitDaemonCaller): CanopyCallerDescriptor {
         grants: [CORE_AGENT_USAGE_LIMIT_GRANTS.host],
         dispatchTagPrincipal: DESKTOP_DISPATCH_TAG_PRINCIPAL,
       };
-    // A window holding the grant but not the peer's tag: refused in the handler.
     case 'window':
       return {
         ...base,
         interfaceKind: 'desktop',
         grants: [CORE_AGENT_USAGE_LIMIT_GRANTS.host],
       };
-    // A CLI client without the grant: refused before the handler.
     case 'cli':
       return { ...base, interfaceKind: 'cli', grants: [] };
   }
@@ -105,7 +96,6 @@ function dispatcherForCurrentRoot(): UsageLimitDispatcher {
   return dispatcher;
 }
 
-/** The daemon end of main's route: one call through the module's handlers. */
 export async function sendToUsageLimitDaemon(
   call: UsageLimitCall,
 ): Promise<unknown> {
@@ -117,12 +107,11 @@ export async function sendToUsageLimitDaemon(
   });
 }
 
-/** The daemon end of main's resume-queue route: one call through the module's handlers. */
 export function sendToResumeQueueDaemon(
   call: ResumeQueueCall,
 ): Promise<unknown> {
   return dispatcherForCurrentRoot().instruction(call.operation, call.params, {
-    caller: callerFor(usageLimitDaemon.caller),
+    caller: callerFor(usageLimitDaemon.caller, 'electron-main:resume-queue'),
     metadata: {},
   });
 }

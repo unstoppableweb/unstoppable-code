@@ -1,3 +1,4 @@
+import { leftoverHarnessOf } from '@canopy/agent-transcript/lib/leftover-harness';
 import type {
   AgentProviderType,
   ChatInterfaceMode,
@@ -19,9 +20,6 @@ import { isContinuableHarnessPair } from '@canopy/desktop-shared/lib/chat-contin
 import { getProviderLabel } from '@/lib/providerLabels';
 import type { ChatTab } from '@/stores/chat/types';
 
-/**
- * Minimal slice of ChatTab needed to evaluate conversation state.
- */
 interface TabLike extends Pick<
   ChatTab,
   'provisionalFirstSend' | 'pendingUserMessages'
@@ -31,15 +29,10 @@ interface TabLike extends Pick<
   sdkSessionId?: string;
   providerType?: AgentProviderType;
   executionHarness?: ModelHarness;
+  executionHarnessExplicitlyChosen?: boolean;
   model?: ChatModel;
 }
 
-/**
- * True when the tab has user-visible conversation content. A preallocated
- * `sdkSessionId` alone does not count: Claude Code terminal mode can create
- * one before the user has sent anything, and that empty launch must not lock
- * model/provider selection.
- */
 function hasConversationState(tab?: TabLike): boolean {
   if (!tab) return false;
   if (
@@ -62,7 +55,6 @@ export function getLockedProvider(
   );
 }
 
-/** Return the captured execution harness independently of the model source. */
 export function getLockedHarness(tab?: TabLike): ModelHarness | undefined {
   if (!hasConversationState(tab)) return undefined;
   if (tab?.executionHarness) return tab.executionHarness;
@@ -73,11 +65,21 @@ export function getLockedHarness(tab?: TabLike): ModelHarness | undefined {
   });
 }
 
-/**
- * Copy for a model row that is unavailable purely because the chat is locked to
- * another provider. Follows the DirectoryPicker precedent ("Locked while this
- * session is active, start a new chat to change it").
- */
+export function getLockedLeftoverHarness(
+  tab?: TabLike,
+): ModelHarness | undefined {
+  return tab && hasConversationState(tab) ? leftoverHarnessOf(tab) : undefined;
+}
+
+export function getPickerLockedHarness(
+  tab?: TabLike,
+  picked: AgentProviderType = 'codex',
+): ModelHarness | undefined {
+  return picked === 'codex' && getLockedLeftoverHarness(tab)
+    ? 'codex'
+    : getLockedHarness(tab);
+}
+
 export function describeLockedProviderReason(
   lockedProvider: AgentProviderType,
   rowProvider: AgentProviderType,
@@ -85,14 +87,6 @@ export function describeLockedProviderReason(
   return `This chat is running on ${getProviderLabel(lockedProvider)}. Start a new chat to use ${getProviderLabel(rowProvider)} models.`;
 }
 
-/**
- * Why a continue was refused.
- *
- * `'not-continuable'` means the pairing itself can never be continued (Ollama,
- * most Bot chats, terminal mode, no conversation yet), so its `reason` is only the
- * generic locked-provider copy. Every other code is a transient state block
- * whose `reason` is specific enough to show verbatim in the picker.
- */
 export type ContinueBlockedCode =
   | 'not-continuable'
   | 'read-only'
@@ -104,48 +98,21 @@ export type ContinueOnOtherHarnessCheck =
   | { ok: true }
   | { ok: false; code: ContinueBlockedCode; reason: string };
 
-/**
- * Slice of a chat tab needed to decide whether it can be continued on another
- * execution harness. Accepts both the store's `ChatTab` and the composer's
- * `ActiveComposerView` projection.
- */
 export interface ContinuableTabLike extends TabLike {
   kind?: string;
   status?: string;
   readOnly?: boolean;
   interfaceMode?: ChatInterfaceMode;
   pendingPlanExit?: unknown;
-  /**
-   * True while an ask-user card for this chat is still awaiting an answer.
-   *
-   * Cannot be derived from `status`: `handleMcpAskUser` deliberately drops the
-   * tab back to `'idle'` and pauses its turn timer while the question waits in
-   * `ChatState.pendingQuestions`, because the provider is blocked on the user
-   * rather than working. That makes an unanswered question invisible to a
-   * status check even though the turn has not finished, so callers must pass it
-   * in explicitly.
-   */
   hasUnansweredQuestion?: boolean;
-  /** The Bot Primary mirror main writes on the tab (`ChatTab.role`). */
   role?: 'primary';
 }
 
-/**
- * Where a continue starts, for its one Bot exception: the chat's worktree and
- * whether the Bots experiment is on.
- */
 export interface BotPrimaryHandoffScope {
   worktreeId: string | undefined;
   botsEnabled: boolean;
 }
 
-/**
- * Whether `tab` is the current Primary of a custom Bot while Bots is on, the
- * only Bot chat whose cross-harness continue is a handoff (BOTS-24): main makes
- * the new chat the Primary. Mirrors main's `readPrimaryHandoffClaim`, which
- * stays the authority and refuses a moved Primary, a running turn or new
- * messages.
- */
 function isBotPrimaryHandoffSource(
   tab: ContinuableTabLike,
   projectId: string | undefined,
@@ -161,13 +128,6 @@ function isBotPrimaryHandoffSource(
   );
 }
 
-/**
- * Whether `tab` is an Orchestrator chat that may continue in a new chat on
- * another harness. Its Primary stays refused, as main's fork protection
- * refuses it: the Orchestrator's Primary has no handoff yet (BOTS-20 slice 3).
- * It never switches in place: the Orchestrator's turns don't carry the
- * provider-switch seed, so a switched chat would start with no history.
- */
 function isOrchestratorContinueSource(
   tab: ContinuableTabLike,
   projectId: string | undefined,
@@ -175,14 +135,6 @@ function isOrchestratorContinueSource(
   return projectId === APP_ADVISOR_PROJECT_ID && tab.role !== 'primary';
 }
 
-/**
- * Single predicate gating the "Continue on <Provider>" flow. The model-picker
- * row-enable decision, the confirm dialog and the store action all consult it so
- * they can never disagree about whether a continue is allowed.
- *
- * A continued chat is a brand-new chat id, so this never asks the main process
- * to approve a cross-provider change on an existing session.
- */
 export function canContinueOnOtherHarness(
   tab: ContinuableTabLike | undefined,
   targetProvider: AgentProviderType,
@@ -200,12 +152,6 @@ export function canContinueOnOtherHarness(
   );
 }
 
-/**
- * Whether a started chat may switch to `targetProvider` in place, keeping the
- * chat and carrying its conversation to the new provider (CAN-6445). Main
- * allows the same pairs (`canSwitchProviderInPlace`); the transient blockers
- * are the continue flow's, since both hand a settled conversation over.
- */
 export function canSwitchChatProvider(
   tab: ContinuableTabLike | undefined,
   targetProvider: AgentProviderType,
@@ -240,8 +186,6 @@ function checkProviderChange(
 
   const sourceProvider = getLockedProvider(tab);
   if (!sourceProvider) {
-    // No conversation state yet, so nothing to continue: the picker is not
-    // locked and the user can simply switch the model in place.
     return {
       ok: false,
       code: 'not-continuable',
@@ -270,16 +214,6 @@ function checkProviderChange(
     };
   }
 
-  // A mid-stream snapshot produces a summary that disagrees with whatever the
-  // source finishes writing, and queued turns keep advancing the source after
-  // the snapshot is taken. Both must settle first.
-  //
-  // `'error'` is deliberately NOT blocked: an errored tab is settled, not
-  // working — the turn is closed and the error system message is already
-  // appended. It is also the highest-value case for this feature (a chat that
-  // hit a usage limit or a provider error is exactly when the other harness is
-  // wanted), and blocking it was inconsistent anyway: persisted tabs restore as
-  // `'idle'`, so the same chat became continuable after a restart.
   if (tab.status === 'streaming') {
     return {
       ok: false,
@@ -297,12 +231,6 @@ function checkProviderChange(
     };
   }
 
-  // An unanswered ask-user card is a turn in progress that merely looks settled:
-  // the provider is parked waiting on the user, so the tab reads `'idle'` with a
-  // paused timer. Continuing here would snapshot a transcript whose last turn is
-  // mid-flight, and the question itself lives in `pendingQuestions` rather than
-  // in the messages the summarizer sees — so the continued chat would silently
-  // lose the very interaction the source is blocked on.
   if (tab.hasUnansweredQuestion === true) {
     return {
       ok: false,
@@ -312,8 +240,6 @@ function checkProviderChange(
     };
   }
 
-  // A pending plan approval is bound to the source provider's session and
-  // cannot be honored on another harness.
   if (tab.pendingPlanExit) {
     return {
       ok: false,

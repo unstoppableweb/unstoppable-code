@@ -21,15 +21,6 @@ import {
   type MigrationSourceIdentity,
 } from './migration-ports';
 
-/*
- * Migration admission from native evidence (CAN-4504 VA-2, plan §3.2–3.5).
- * VA-6b serves this in qualification only; production is disabled. The daemon admits
- * at most one channel, its fd 3, and only for the launcher of its own flavor
- * (C-11). Any doubt refuses and is reported as ambiguity (R-6). The published
- * endpoint's `callerFor` is untouched: endpoint connections have no evidence.
- */
-
-/** `CS_RUNTIME`: the hardened runtime. */
 export const MIGRATION_LAUNCHER_RUNTIME_FLAG = 0x10000;
 
 const SECURE_MODE = /^[a-z0-9][a-z0-9-]{0,31}$/;
@@ -41,7 +32,6 @@ export type {
   MigrationLauncherExpectation,
 } from './migration-platform';
 
-/** The constant principal for one admitted launcher channel (§3.3). */
 export interface MigrationCaller extends MigrationChannelFacts {
   readonly principal: 'migration-launcher';
 }
@@ -85,7 +75,6 @@ export type MigrationDestinationRefusal =
   | 'code:identifier'
   | 'code:binding';
 
-/** W2/L2 verifiers are absent: a launch channel alone never authorizes migration. */
 export interface MigrationUnavailable {
   readonly refusal: 'unavailable';
   readonly os: Exclude<MigrationHostOs, 'darwin'>;
@@ -118,28 +107,18 @@ export type MigrationDestinationResult =
   | ({ readonly authenticated: false } & MigrationUnavailable);
 
 export interface MigrationAdmissionOptions {
-  /** Supplied by the host; this package reads no platform. */
   readonly os: MigrationHostOs;
   readonly expected: MigrationLauncherExpectation;
   readonly evidence: MigrationEvidenceStore;
   readonly host: () => MigrationHostFacts;
-  /** VA-3 injection closure and CAN-4507 entitlements; any entry refuses. */
   readonly missingPrerequisites: () => readonly string[];
-  /** R-6: the host forwards this to the session registry's `reportAmbiguity`. */
   readonly onAmbiguity: (reason: string) => void;
 }
 
 export interface MigrationAdmission {
-  /** Returns the channel's `MigrationCaller` or a typed refusal. Once per handle. */
   admitMigrationConnection(handle: object): MigrationAdmissionResult;
-  /** For the session registry: facts only for the live admitted channel. */
   readonly port: MigrationAdmissionPort;
-  /**
-   * Launcher exit, before or after admission: either way the daemon's one
-   * channel is spent. The host also ends the channel's sessions.
-   */
   retire(handle: object): void;
-  /** Ambiguity found after admission: retires the channel and notifies. */
   reportAmbiguity(reason: string): void;
   close(): void;
 }
@@ -167,7 +146,6 @@ function anchor(teamId: string, identifier: string): string {
   return `anchor apple generic and certificate leaf[subject.OU]="${team}" and identifier "${id}"`;
 }
 
-/** §3.2.4. Patterns keep every interpolated value free of quotes. */
 export function migrationLauncherRequirement(
   expected: MigrationLauncherExpectation,
 ): string {
@@ -179,7 +157,6 @@ export function migrationLauncherRequirement(
   return `${anchor(expected.teamId, expected.flavorId)} and info[CanopyBuildId]="${build}"`;
 }
 
-/** §3.2.3: what Electron main requires of the daemon it spawned. */
 export function migrationDaemonRequirement(
   expected: MigrationDaemonExpectation,
 ): string {
@@ -196,7 +173,6 @@ export function migrationDaemonRequirement(
   return `${base} and entitlement["${key}"] = "${value}"`;
 }
 
-/** Host reads fail closed: a throwing read is unavailable. */
 function read<T>(get: () => T): { readonly value: T } | null {
   try {
     return { value: get() };
@@ -223,7 +199,6 @@ function capturedPeer(
   return peer;
 }
 
-/** The code check must name the instance that holds the token: no exec since. */
 function sameInstance(peer: Captured): boolean {
   return (
     peer.codeToken.pid === peer.token.pid &&
@@ -231,7 +206,6 @@ function sameInstance(peer: Captured): boolean {
   );
 }
 
-/** The native verdict counts only for the requirement this side compiled. */
 function verdict(
   peer: Captured,
   requirement: string,
@@ -253,7 +227,6 @@ function channelRefusal(
   return evidence.fd3CloexecAtStartup ? null : 'channel:fd3-inheritable';
 }
 
-/** §3.2.4 lineage and code identity for the process on fd 3. */
 function launcherRefusal(
   evidence: MigrationDarwinLauncherEvidence,
   expected: MigrationLauncherExpectation,
@@ -311,13 +284,10 @@ export function createMigrationAdmission(
   });
   const unavailable = unavailableOn(options.os);
   let live: LiveChannel | null = null;
-  /** The daemon has one fd 3: once any capture is judged, no other is. */
   let judged = false;
   let closed = false;
-  /** Bumped by every `retireLive`: ambiguity, retire, close and R-8. */
   let epoch = 0;
 
-  /** Copied inside the guarded read, so field getters run before any check. */
   const hostFacts = (): MigrationHostFacts => hostCopy(options.host());
 
   const retireLive = (): void => {
@@ -354,7 +324,6 @@ export function createMigrationAdmission(
       return refuseAmbiguous(handle, 'host:buildId');
     const peer = launcherRefusal(captured, expected, requirement);
     if (typeof peer === 'string') return refuseAmbiguous(handle, peer);
-    // A host read above may have re-entered: ambiguity, retirement or close.
     if (epoch !== start || evidence.lookup(handle) === null)
       return refuseAmbiguous(handle, 'ambiguity:during-admission');
     const caller: MigrationCaller = Object.freeze({
@@ -374,7 +343,6 @@ export function createMigrationAdmission(
     return Object.freeze({ admitted: true, caller });
   };
 
-  /** A refused capture is spent: its handle never admits later. */
   const refuseAmbiguous = (
     handle: object,
     reason: MigrationAdmissionRefusal,
@@ -400,10 +368,6 @@ export function createMigrationAdmission(
     return judge(handle, captured);
   };
 
-  /**
-   * R-8: a package or update change since admission retires the channel, as
-   * does the transport retiring the handle in the store.
-   */
   const channel = (handle: object): MigrationChannelFacts | null => {
     if (unavailable !== null || closed || live?.handle !== handle) return null;
     const admitted = live.caller;
@@ -425,11 +389,6 @@ export function createMigrationAdmission(
     return admitted;
   };
 
-  /**
-   * Throws, which the registry treats as an unreadable host, unless a channel
-   * is live and stays live through the read: a re-entrant retire, close or
-   * ambiguity must not leave facts that authorize issue or release.
-   */
   const host = (): MigrationHostFacts => {
     const start = epoch;
     if (closed || live === null)
@@ -456,10 +415,6 @@ export function createMigrationAdmission(
   });
 }
 
-/**
- * R-12, topology L: Electron main authenticates the daemon it spawned before
- * any SafeStorage use. Inert until VA-4 wires the launcher side.
- */
 export function authenticateMigrationDestination(
   capture: unknown,
   options: {

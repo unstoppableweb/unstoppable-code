@@ -20,36 +20,21 @@ import {
 } from '@canopy/memory-store/memory-files';
 import { readMemorySyncState, sha256Hex } from './replica-files';
 
-/*
- * The documents edited in a replica and not yet committed (design §13.1): an
- * explorer save, a snapshot restore or an edit in another editor all leave a
- * document whose bytes differ from the base this replica last applied. Each
- * pass commits them as one `manual_edit` at the replica's base revision, as
- * many as one commit request carries; the rest wait for the next pass.
- */
-
 export type MemoryReplicaEditRefusal =
-  /** A topic name a replica cannot carry. */
   | 'name'
   | 'too_large'
-  /** Bytes that are not UTF-8 text, which a commit cannot carry. */
   | 'not_text'
-  /** Content the cloud would refuse as a secret (design §10.5). */
   | 'secret'
-  /** A new topic past the scope's topic limit (design §19). */
   | 'topic_limit';
 
 export interface MemoryReplicaEdits {
   changes: MemoryDocumentChange[];
   refused: Array<{ path: string; reason: MemoryReplicaEditRefusal }>;
-  /** Edits left for a later commit because this one is full. */
   deferred: number;
 }
 
-/** What one commit may carry (design §19). */
 export interface MemoryCommitBudget {
   maxChanges: number;
-  /** The serialized request, envelope included. */
   maxBytes: number;
   maxTopics: number;
 }
@@ -60,21 +45,13 @@ const COMMIT_BUDGET: MemoryCommitBudget = {
   maxTopics: MEMORY_SYNC_LIMITS.topicDocumentsPerScopeMax,
 };
 
-/** Bytes of a manual edit's request without its changes, with room to spare. */
 const COMMIT_ENVELOPE_BYTES = 1024;
 
-/** A change and what it does to the scope's topic count. */
 export interface MemoryCommitCandidate {
   change: MemoryDocumentChange;
   topics: -1 | 0 | 1;
 }
 
-/**
- * The candidates one commit carries, in order, within `budget`. A change
- * no request could carry is refused, and so is a new topic the scope has no
- * room for once the deletes before it are counted; whatever else does not
- * fit is deferred, so one large document never holds back the others.
- */
 export function fitMemoryCommit(
   candidates: readonly MemoryCommitCandidate[],
   baseTopics: number,
@@ -125,7 +102,6 @@ async function liveDocumentPaths(scopeDir: string): Promise<string[]> {
 
 const INDEX_IDENTITY = memoryDocumentIdentity(MEMORY_INDEX_PATH);
 
-/** A live document's bytes, and as the cloud would hold it when it is text. */
 async function readNormalized(
   scopeDir: string,
   path: string,
@@ -137,24 +113,12 @@ async function readNormalized(
   };
 }
 
-/** Why the cloud would refuse `content` as a document, if it would. */
 function documentRefusal(content: string): MemoryReplicaEditRefusal | null {
   const outside = memoryDocumentContentRefusal(content);
   if (outside !== null) return outside;
   return redactMemoryContent(content) === content ? null : 'secret';
 }
 
-/**
- * The replica's uncommitted document edits that one commit carries. Each
- * document is compared and sent with LF line endings, as the cloud stores
- * them, so a document saved with CRLF elsewhere is no edit, and its file is
- * left as it was saved. A topic's
- * spellings are one document: a spelling holding what the replica last
- * applied under any of them is no edit, and a commit carries one change per
- * document, so a second edited spelling waits for the next commit. Deletes
- * go first, then edits of documents the cloud holds, then new topics, so a
- * topic deleted here makes room for a new one in the same commit.
- */
 export function collectReplicaEdits(
   scopeDir: string,
 ): Promise<MemoryReplicaEdits> {
@@ -187,9 +151,6 @@ export function collectReplicaEdits(
       const read = await readNormalized(scopeDir, path);
       if (read === null) continue;
       const { text: content } = read;
-      // Bytes no UTF-8 decode can round-trip: the lossy U+FFFD text a decode
-      // leaves is not the document, so the file stays here untouched and the
-      // scope reports it, as the cloud carries UTF-8 LF text only.
       if (content === null) {
         refused.push({ path, reason: 'not_text' });
         continue;

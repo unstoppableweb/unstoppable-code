@@ -13,20 +13,13 @@ import {
   type ScriptInputMap,
   type ScriptValue,
 } from '@canopy/protocol/scripts';
+import { CONDUCTOR_JSON_FILE_NAME } from '@canopy/protocol/canopy-json';
 import type {
   CoreScriptDefinition,
   CoreScriptSourceKind,
   CoreScriptSourceLayer,
 } from '@canopy/protocol/canopy-core';
 import { assignEffectiveSourceLayerStatus } from '../initiated-work/hook-sources';
-
-/*
- * Script source precedence. Hosts read the sources (local settings, the
- * workspace manifest, source-controlled `canopy.json` candidates and
- * `conductor.json`) and core decides which layer supplies each script. Core
- * never writes a source: local settings change only through the W5 command
- * `core.workspace.scripts.update`, and source-controlled files are read-only.
- */
 
 export interface ResolvedScriptField {
   definition?: ScriptDefinition;
@@ -36,24 +29,16 @@ export interface ResolvedScriptField {
 
 export type ResolvedScriptMap = Record<string, ResolvedScriptField>;
 
-/** A script map as a source stores it; `null` disables an inherited script. */
 export type ScriptSourceMap = Readonly<Record<string, ScriptValue | undefined>>;
 
-/** Lifecycle scripts mapped from `conductor.json` (`run` is `launch`). */
 export type ConductorScripts = Partial<
   Record<ProjectLifecycleScriptName, string>
 >;
 
-/** Reads `conductor.json` only when a lifecycle script is still missing. */
 export type ConductorScriptsReader = () => Promise<
   ConductorScripts | null | undefined
 >;
 
-/**
- * One source-controlled configuration file candidate, in priority order.
- * `present` is false when the file does not exist; `scripts` is the map the
- * layer reads from it.
- */
 export interface ScriptConfigFile {
   fileName: string;
   present: boolean;
@@ -61,21 +46,18 @@ export interface ScriptConfigFile {
 }
 
 export interface ProjectScriptSources {
-  /** The first configuration file that exists, as resolution reads it. */
   repoScripts: ScriptSourceMap | undefined;
   localScripts: ScriptSourceMap | undefined;
   readConductor: ConductorScriptsReader;
 }
 
 export interface WorkspaceRepoScriptSources extends ProjectScriptSources {
-  /** The repository's entry in the workspace manifest. */
   workspaceManifestScripts: ScriptSourceMap | undefined;
 }
 
 export interface WorkspaceRootScriptSources {
   workspaceManifestScripts: ScriptSourceMap | undefined;
   localScripts: ScriptSourceMap | undefined;
-  /** Absent when the workspace has no root checkout to read. */
   readConductor: ConductorScriptsReader | undefined;
 }
 
@@ -215,10 +197,6 @@ async function applyConductorFallbackScripts(
   }
 }
 
-// ---------------------------------------------------------------------------
-// Source layers: every layer that defines one script, without collapsing.
-// ---------------------------------------------------------------------------
-
 type LayerSource = CoreScriptSourceLayer['source'];
 
 function scriptLayer(
@@ -239,8 +217,6 @@ function scriptLayer(
   if (typeof value === 'string') {
     return { ...base, command: value, status: 'active' };
   }
-  // Layers stay command-only; timeouts and shells are reported on the
-  // resolved definition.
   if (isScriptDefinition(value)) {
     return { ...base, command: value.command, status: 'active' };
   }
@@ -260,19 +236,13 @@ async function conductorLayer(
     ? {
         sourceKey,
         source: sourceKey,
-        file: 'conductor.json',
+        file: CONDUCTOR_JSON_FILE_NAME,
         command: value,
         status: 'active',
       }
     : null;
 }
 
-/**
- * The layers of the configuration file candidates. Resolution reads only the
- * first file that exists, so a script found only in a lower-priority file is
- * an overridden fallback once a higher-priority file exists, and a missing
- * higher-priority file and the file in use are listed for context.
- */
 function configFileLayers(
   source: 'repo-canopy' | 'workspace-hook' | 'workspace-manifest',
   files: readonly ScriptConfigFile[],
@@ -371,7 +341,6 @@ export async function collectProjectScriptLayers(input: {
 export async function collectWorkspaceRootScriptLayers(input: {
   scriptName: string;
   localScripts: ScriptSourceMap | undefined;
-  /** The root checkout's configuration files; absent without a root checkout. */
   workspaceConfigFiles: readonly ScriptConfigFile[] | undefined;
   workspaceManifestScripts: ScriptSourceMap | undefined;
   readConductor: ConductorScriptsReader | undefined;
@@ -423,7 +392,6 @@ export async function collectWorkspaceRootScriptLayers(input: {
 export async function collectWorkspaceRepoScriptLayers(input: {
   scriptName: string;
   localScripts: ScriptSourceMap | undefined;
-  /** The repository's entries in the root checkout's configuration files. */
   workspaceConfigFiles: readonly ScriptConfigFile[] | undefined;
   workspaceManifestScripts: ScriptSourceMap | undefined;
   repoConfigFiles: readonly ScriptConfigFile[];
@@ -470,19 +438,10 @@ export async function collectWorkspaceRepoScriptLayers(input: {
   return layers;
 }
 
-// ---------------------------------------------------------------------------
-// Portable projection: what a run would select, without starting one.
-// ---------------------------------------------------------------------------
-
 function lifecycleRole(scriptName: string): CoreScriptDefinition['lifecycle'] {
   return isLifecycleScriptName(scriptName) ? scriptName : 'custom';
 }
 
-/**
- * The resolved script as a run would see it: the effective interactive mode,
- * the timeout rule and the shell chosen on each operating system. Mirrors the
- * scripts service and runner, which stay the execution owners (CAN-4143).
- */
 export function toCoreScriptDefinition(
   name: string,
   field: ResolvedScriptField,
@@ -522,7 +481,6 @@ export function toCoreScriptDefinition(
   };
 }
 
-/** Resolved scripts in lifecycle order, then by name. */
 export function listCoreScriptDefinitions(
   resolved: ResolvedScriptMap,
 ): CoreScriptDefinition[] {
@@ -534,10 +492,6 @@ export function listCoreScriptDefinitions(
     });
 }
 
-/**
- * A target's own settings as a resolved map: the layer `upsert` and `delete`
- * change. Names and values are normalized as the settings writer stores them.
- */
 export function resolveLocalScriptMap(
   scripts: ScriptSourceMap | undefined,
 ): ResolvedScriptMap {
@@ -563,40 +517,20 @@ export function resolveLocalScriptMap(
   return resolved;
 }
 
-/** A change to one script in a target's own settings. */
 export type CoreScriptLocalChange =
   | { kind: 'set'; name: string; value: ScriptValue }
   | { kind: 'remove'; name: string };
 
-/**
- * Options controlling how {@link planLocalScriptChanges} plans updates and
- * removals on a replan.
- */
 export interface PlanLocalScriptChangesOptions {
-  /**
-   * When set, only script names present in this set may be removed.
-   */
   readonly removableNames?: ReadonlySet<string>;
-  /**
-   * The target's own settings observed when this draft started. When provided,
-   * only scripts whose value changed relative to `base` are set or removed on
-   * replan, so concurrent additions, edits, and deletions by other clients on
-   * untouched scripts are preserved.
-   */
   readonly base?: ScriptSourceMap | undefined;
 }
 
-/**
- * The per-script changes that turn a target's own settings into `desired`,
- * comparing both as the settings writer stores them. Unchanged scripts get no
- * change, so applying the plan never touches a script the caller kept.
- */
 export function planLocalScriptChanges(
   current: ScriptSourceMap | undefined,
   desired: ScriptInputMap | undefined,
   options?: PlanLocalScriptChangesOptions,
 ): CoreScriptLocalChange[] {
-  // Maps, so a name such as `constructor` is never mistaken for a setting.
   const stored = new Map(
     Object.entries(normalizeScriptInputMap(current) ?? {}),
   );

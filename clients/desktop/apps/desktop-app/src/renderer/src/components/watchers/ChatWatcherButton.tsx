@@ -1,12 +1,3 @@
-// Eye button rendered next to the fork action on a worktree chat's active turn
-// (the active turn timer and the Claude terminal floating bar). Unlike
-// {@link WatcherManagementButton} — which lists watchers whose *destination* is
-// this chat and hides when empty — this button is always shown for an active
-// turn and reflects watchers whose *target* is this chat (i.e. what is watching
-// it). Clicking opens the app-level modal hosted by {@link WatcherModalHost};
-// the modal (not this button) owns the open lifetime and the firing hold, so it
-// stays open even after the turn ends and this button unmounts.
-
 import { useEffect, useMemo, type JSX } from 'react';
 import {
   Button,
@@ -16,6 +7,7 @@ import {
 import { WatcherEyeIcon } from '@canopy/ui-shared/icons';
 import { useAppAdvisorWatchersStore } from '@/stores/appAdvisorWatchersStore';
 import { useWatcherModalStore } from '@/stores/watcherModalStore';
+import { isVisibleWatcher } from './watcherFilters';
 
 export interface ChatWatcherButtonProps {
   projectId: string;
@@ -31,8 +23,6 @@ export function ChatWatcherButton({
   const allWatchers = useAppAdvisorWatchersStore((s) => s.watchers);
   const openModal = useWatcherModalStore((s) => s.open);
 
-  // Keep the watcher store hydrated/subscribed (safe to mount from multiple
-  // consumers — each call mounts its own listener).
   useEffect(() => {
     const unsubscribe = useAppAdvisorWatchersStore.getState().subscribeBridge();
     void useAppAdvisorWatchersStore.getState().hydrate();
@@ -47,7 +37,7 @@ export function ChatWatcherButton({
           watcher.target.projectId === projectId &&
           watcher.target.worktreeId === worktreeId &&
           watcher.target.chatId === chatId &&
-          (watcher.status === 'active' || watcher.status === 'delivery_failed'),
+          isVisibleWatcher(watcher),
       ),
     [allWatchers, projectId, worktreeId, chatId],
   );

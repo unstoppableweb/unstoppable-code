@@ -5,6 +5,7 @@ import {
   isAppAdvisorDocked,
   useAppAdvisorStore,
 } from '@/stores/appAdvisorStore';
+import { useFirstJobOpeningStore } from '@/stores/firstJobOpeningStore';
 import {
   isBackAvailable,
   useNavigationHistoryStore,
@@ -35,15 +36,10 @@ function HistoryArrowButton({
   );
 }
 
-/**
- * Back/forward navigation-history arrows for the persistent titlebar corner.
- * Rendered in both sidebar states (expanded and collapsed) so the history is
- * always one click away, mirroring browser-style app chrome.
- */
 export function NavigationHistoryButtons(): JSX.Element {
   const canGoBack = useNavigationHistoryStore((s) => s.canGoBack);
-  // Back also closes a docked Bot page history holds no step for (CAN-9059).
   const docked = useAppAdvisorStore(isAppAdvisorDocked);
+  const opening = useFirstJobOpeningStore((s) => s.opening !== null);
   const canGoForward = useNavigationHistoryStore((s) => s.canGoForward);
   const goBack = useNavigationHistoryStore((s) => s.goBack);
   const goForward = useNavigationHistoryStore((s) => s.goForward);
@@ -55,7 +51,7 @@ export function NavigationHistoryButtons(): JSX.Element {
     >
       <HistoryArrowButton
         direction="back"
-        enabled={isBackAvailable(canGoBack, docked)}
+        enabled={isBackAvailable(canGoBack, docked, opening)}
         onClick={() => void goBack()}
       />
       <HistoryArrowButton

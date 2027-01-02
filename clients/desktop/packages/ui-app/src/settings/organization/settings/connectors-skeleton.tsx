@@ -16,12 +16,6 @@ import {
 } from '@canopy/ui-shared/components/settings/SettingsCard';
 import { RecommendedConnectorsCardSkeleton } from './recommended-connectors-skeleton';
 
-/**
- * The Integrations connectors' loading states, and the parts they share with
- * the loaded cards. Light so the organization Settings route skeleton can
- * draw them before the page's sections load.
- */
-
 export const SHARED_CONNECTIONS_TITLE = 'Shared connections';
 export const SHARED_CONNECTIONS_SUBTITLE =
   'Signed in as the organization. People on its projects use them without the login.';
@@ -36,14 +30,6 @@ export const CONNECTION_USAGE_SUBTITLE =
 export const CONNECTION_USAGE_EMPTY =
   'The organization’s connections haven’t been used yet';
 
-/**
- * A card's rows, capped at five and a half: an organization can hold, and
- * connect, many tools, and the page has more below. The cap cuts the sixth
- * row through its middle, so the list reads as scrollable and never ends on
- * a row's hairline just above the box's own edge. The scroller spans the
- * box's side inset so its overlay thumb rides the box's edge while the rows
- * keep theirs.
- */
 export function ConnectorRowsScroller({
   children,
   testId,
@@ -67,7 +53,6 @@ export function ConnectorRowsScroller({
 
 const noop = (): void => undefined;
 
-/** One tool in Connect a tool: its name and its Connect button. */
 export function CatalogToolRow({
   name,
   available,
@@ -76,7 +61,6 @@ export function CatalogToolRow({
   testKey,
 }: {
   readonly name: string;
-  /** Whether it can connect here; a bot-only tool waits for its bot. */
   readonly available: boolean;
   readonly disabled: boolean;
   readonly onConnect: () => void;
@@ -116,10 +100,6 @@ export function CatalogToolRow({
   );
 }
 
-/**
- * Enough sample tools to fill the scroller to its cap: the catalog lists the
- * curated tools, more than the cap shows.
- */
 const SAMPLE_CATALOG = Array.from({ length: 6 }, (_, index) => index);
 
 function SampleSkeleton({
@@ -141,7 +121,6 @@ function SampleSkeleton({
   );
 }
 
-/** The filters row of the Usage card, which draws before its calls load. */
 export function ConnectionUsageFiltersSample(): JSX.Element {
   return (
     <div className={`${SETTINGS_CARD_ROW_CLASS} flex-wrap justify-start`}>
@@ -159,10 +138,6 @@ export function ConnectionUsageFiltersSample(): JSX.Element {
   );
 }
 
-/**
- * The Usage card's calls while they load, as the unused organization's one
- * line, about as tall as a first call.
- */
 function ConnectionUsageSample(): JSX.Element {
   return (
     <div className={SETTINGS_CARD_ROW_CLASS}>
@@ -179,11 +154,6 @@ export function ConnectionUsageSkeleton(): JSX.Element {
   );
 }
 
-/**
- * The connectors while they load, card for card as the loaded page lays them
- * out: the search row, Shared connections, Recommended connectors, Connect a
- * tool and Usage. Card titles show; their contents are bars.
- */
 export function ConnectorsSkeleton(): JSX.Element {
   return (
     <div className="flex flex-col gap-10">

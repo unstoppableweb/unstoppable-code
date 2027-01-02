@@ -25,24 +25,12 @@ import {
   type AnnotationPathProjection,
 } from './paths';
 
-/*
- * The `core.annotation.*` operations over the engine. Params arrive validated
- * by the dispatcher; file references resolve to host paths only inside this
- * module, and results leave it projected again.
- */
-
 export interface AnnotationOperationsHost {
   readonly engine: FileAnnotationEngine;
-  /** The scope's file roots with their host paths, from trusted host records. */
   roots(
     this: void,
     scope: AnnotationScope,
   ): Promise<readonly AnnotationFileRoot[]>;
-  /**
-   * Whether the host lets this scope's annotations change. Checked by every
-   * write, whichever binding (IPC projection, renderer relay, agent tool)
-   * dispatched it.
-   */
   isWritable(this: void, scope: AnnotationScope): boolean;
 }
 
@@ -86,7 +74,6 @@ export function createAnnotationOperations(
   ): Promise<AnnotationPathProjection> =>
     createAnnotationPathProjection(scope, await host.roots(scope));
   const { engine } = host;
-  /** The projection for a write, once the host allows the scope to change. */
   const writableProjectionFor = (
     scope: AnnotationScope,
   ): Promise<AnnotationPathProjection> => {

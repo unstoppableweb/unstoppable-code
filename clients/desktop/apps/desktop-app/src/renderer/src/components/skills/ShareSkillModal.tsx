@@ -50,11 +50,6 @@ import {
   skillShareRepairEligibility,
 } from '@/lib/fixShareDependenciesWithAI';
 
-// ---------------------------------------------------------------------------
-// Visible copy. Keep resource-specific strings as constants so the test suite
-// can reference the same source of truth.
-// ---------------------------------------------------------------------------
-
 const SNAPSHOT_NOTE_LABEL =
   'Sharing publishes a copy of this skill under your account.';
 const PACKAGE_PREPARE_FAILURE_LABEL =
@@ -77,31 +72,14 @@ const skillLinks = createShareLinkResolver(
 );
 
 interface ShareSkillModalProps {
-  /**
-   * The local skill being shared. Built-in skills are shared as snapshots;
-   * plugin-owned and external skills remain excluded from this flow.
-   */
   skill: Pick<InstalledSkillInfo, 'sourceId' | 'name' | 'remote'>;
   onClose: () => void;
   onOpenAccountSettings: () => void;
-  /**
-   * Called when the user dismisses a successful share with the
-   * freshly-returned `SharedSkillDetail`. Sharing always keeps the local skill.
-   */
-  onShared: (detail: SharedSkillDetail) => void;
-  /** The public link was removed; the Shared list should drop the row. */
+  onShared?: (detail: SharedSkillDetail) => void;
   onPublicLinkRemoved?: () => void;
-  /** Document the dialog opens in; a popped-out chat passes its own. */
   ownerDocument?: Document;
 }
 
-/**
- * Skill-specific wrapper over the desktop share panel. General access,
- * account gating, the Includes review and result states are shared; what
- * makes a *skill* share a skill share is the raw-bytes upload, the snapshot
- * note and the content hash that says whether the shared copy is behind.
- * Sharing never removes the local skill.
- */
 export function ShareSkillModal({
   skill,
   onClose,
@@ -119,16 +97,10 @@ export function ShareSkillModal({
     null,
   );
   const [remoteLink, setRemoteLink] = useState<ShareDialogLink | null>(null);
-  // The hash of the local SKILL.md when the panel opened, to tell whether
-  // the shared copy is behind it (Changes not published).
   const [localHash, setLocalHash] = useState<string | null>(null);
   const hashRead = useRef(0);
-  // The SKILL.md bytes the last analysis scanned. The share re-reads and
-  // refuses to ship a package reviewed against different bytes.
   const analyzedRawSkill = useRef<string | null>(null);
   const pendingShared = useRef<{ detail: SharedSkillDetail } | null>(null);
-  // The last share this dialog wrote (CAN-10116); `skill.remote` keeps the
-  // link the dialog opened with.
   const writtenLink = useRef<WrittenShareLink | null>(null);
   const openedLink = useOpenedShareLink(skill.remote);
   const isCustomSource = skill.sourceId === 'custom:app';
@@ -146,9 +118,6 @@ export function ShareSkillModal({
         const detail = await window.skills.getShared(link.remoteId);
         assertCurrent?.();
         setRemoteDetail(detail);
-        // Best effort: without the local hash the panel still offers
-        // Publish update, it just can't say whether anything changed.
-        // A later load (another skill or account) makes this read stale.
         const read = ++hashRead.current;
         void window.skills
           .readRawSkill(skillPath)
@@ -183,9 +152,6 @@ export function ShareSkillModal({
         ? deriveExistingShare({
             ...remoteDetail,
             link: remoteLink,
-            // The cloud hashes SKILL.md only, so a match can't vouch for
-            // supporting files: only a difference is reported, and Publish
-            // update stays offered otherwise.
             ...(localHash !== null && localHash !== remoteDetail.contentHash
               ? { unpublishedChanges: true }
               : {}),
@@ -207,9 +173,6 @@ export function ShareSkillModal({
     [onPublicLinkRemoved, remoteDetail],
   );
 
-  // What actually travels with this skill: its own folder, anything its
-  // instructions invoke, and the MCP/plugin names they reference. The read is
-  // part of the analysis so Retry re-runs both.
   const packagePort = useMemo(
     (): CapabilityPackageSharePort => ({
       analyze: async ({
@@ -230,11 +193,6 @@ export function ShareSkillModal({
             ? { dismissedInvocations: [...dismissedInvocations] }
             : {}),
         });
-        // Main binds the subject Skill into every manifest so package commits
-        // remain content-addressed. When those bare SKILL.md entries are the
-        // whole manifest, they are the definition being shared rather than a
-        // dependency. Preserve the analysis identity/hash, but present the
-        // common review with the truthful empty dependency set.
         if (!skillPackageHasContent(analysis.manifest) && analysis.manifest) {
           return {
             ...analysis,
@@ -251,14 +209,11 @@ export function ShareSkillModal({
       },
       cancel: (analysisId) =>
         window.skills.cancelCapabilityPackageAnalysis(analysisId),
-      // The analysis always binds the skill itself, so a manifest holding
-      // only its SKILL.md carries nothing the share does not already send.
       hasContent: skillPackageHasContent,
     }),
     [skill.name, skill.sourceId, skillPath],
   );
 
-  // Fix it with AI: custom skills only, since only they are editable here.
   const repair = useMemo(
     () =>
       shareRepairBinding(
@@ -273,14 +228,9 @@ export function ShareSkillModal({
 
   const share = useCallback(
     async (input: ShareResourceShareInput): Promise<ShareResourceOutcome> => {
-      // Build the share payload from the exact SKILL.md bytes: the server
-      // hashes the raw bytes and the SHA-256 must round-trip identically.
       const outgoingRawSkill = await window.skills.readRawSkill(skillPath);
       const link = currentShareLink(writtenLink.current, skillPath, openedLink);
       void sha256Hex(outgoingRawSkill).then(setLocalHash, () => undefined);
-      // Taking a linked skill down to "Only me" with its stored text keeps the
-      // cloud's package: committing it again would send nothing new, and
-      // would refuse a skill stored before the secret check (CAN-7226).
       const keepsStoredPackage = skillShareKeepsStoredPackage({
         scope: input.scope,
         linked: link !== undefined,
@@ -291,8 +241,6 @@ export function ShareSkillModal({
         ? null
         : (input.packageSelection ?? null);
       if (selection !== null && outgoingRawSkill !== analyzedRawSkill.current) {
-        // The bytes moved under the dialog, so the reviewed analysis no longer
-        // describes what is about to be shared.
         throw new Error(SKILL_CHANGED_LABEL);
       }
       let capabilityPackage: PipelinePackageRef | undefined;
@@ -310,8 +258,6 @@ export function ShareSkillModal({
           capabilityPackage = committed.capabilityPackage;
           committedPackageUploadId = committed.committedPackageUploadId;
         } catch (error) {
-          // The publisher believes their supporting files travelled, so a
-          // failed upload stops the share rather than silently degrading it.
           throw new Error(
             resourceContextRefusalMessage(error) ??
               (error instanceof Error && error.message
@@ -325,12 +271,6 @@ export function ShareSkillModal({
         ...(capabilityPackage ? { capabilityPackage } : {}),
         ...(committedPackageUploadId ? { committedPackageUploadId } : {}),
       };
-      // A new share; with "Only me" it may not reuse an identical skill the
-      // account already shares more widely (CAN-7037).
-      // Main links the skill only to a share it can update, and creating is
-      // content-addressed, so an unlinked create returns the same row again.
-      // Main's link names the connected account: a new share's creator, or
-      // the account an updated link already named.
       const recordWritten = (
         written: SharedSkillDetail,
         accountId: string | undefined,
@@ -385,7 +325,6 @@ export function ShareSkillModal({
                 ...ownerFields,
                 ...packageFields,
                 ...(keepsStoredPackage ? { preservePackage: true } : {}),
-                // "Only me" refuses a link published since the dialog loaded.
                 ...skillShareUpdateAudience(input.scope, remoteDetail),
               }),
             ),
@@ -414,10 +353,7 @@ export function ShareSkillModal({
         input.assertAllowed?.();
         try {
           const publicShare = await window.skills.publishPublicShare(detail.id);
-          // Remove public link right on the success notice revokes this share.
           detail = { ...detail, publicShare };
-          // Fall back to the server-minted relative path when the cloud base
-          // URL is not configured so the link is still visible and copyable.
           const link = await skillLinks.resolveLink({
             kind: 'public',
             id: detail.id,
@@ -482,7 +418,7 @@ export function ShareSkillModal({
   const handleCompleted = useCallback((): void => {
     const pending = pendingShared.current;
     if (!pending) return;
-    onShared(pending.detail);
+    onShared?.(pending.detail);
     pendingShared.current = null;
   }, [onShared]);
 
@@ -511,7 +447,6 @@ export function ShareSkillModal({
       notes={notes}
       capabilityPackage={{
         port: packagePort,
-        // A skill has no steps, so a resource has no location to name.
         bindingLabelFor: (): null => null,
         ...(repair ? { repair } : {}),
       }}

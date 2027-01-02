@@ -68,10 +68,6 @@ const SYNC_DETAILS =
   "Your changes were saved. Save again to retry what the cloud couldn't apply.";
 const MODELS_FAILED = "Couldn't load models. Reopen settings to retry.";
 
-/**
- * What a dialog's Save stores: none, or the defaults with no picks, is null.
- * Capabilities still waiting to install or sign in are picks too.
- */
 function storedSelections(
   selections: RemoteControlChatTabPluginSelections,
 ): RemoteControlChatTabPluginSelections | null {
@@ -93,18 +89,15 @@ const samePorts = (
   left.length === right.length &&
   left.every((port, index) => port === right[index]);
 
-/** The egress field's lines and commas as the hosts a save sends. */
 const typedHosts = (text: string): string[] =>
   text
     .split(/[\n,]/)
     .map((host) => host.trim())
     .filter(Boolean);
 
-/** Whether the web core refused a save because the project moved on. */
 const isRevisionConflict = (error: unknown): boolean =>
   error instanceof CoreCoworkRequestError && error.payload.kind === 'conflict';
 
-/** The Host tab's routes state, from the last read. */
 function hostRoutesOf(
   read: CloudProjectSandboxRoutes | null,
   failed: boolean,
@@ -119,7 +112,6 @@ function hostRoutesOf(
   };
 }
 
-/** The text of a web core refusal, for the dialog's details line. */
 function detailsOf(error: unknown): string | undefined {
   if (error instanceof CoreCoworkRequestError) return error.payload.message;
   return error instanceof Error ? error.message : undefined;
@@ -127,13 +119,6 @@ function detailsOf(error: unknown): string | undefined {
 
 const SAVE_REFUSED_DETAILS = 'The cloud refused the save.';
 
-/**
- * A refused save step's details, which `Copy details` hands to support: the
- * web core's words, unless they repeat a description or default model this
- * Save sent; then only the refusal's kind and code (CAN-7053). A plain
- * substring check on the values exactly as sent; matching too much only
- * hides more.
- */
 function detailsWithout(
   error: unknown,
   sent: readonly string[],
@@ -147,53 +132,21 @@ function detailsWithout(
 }
 
 export interface CloudProjectSettingsDialogProps {
-  /** The project's sidebar id (`web-core:` scoped). */
   readonly projectId: string;
   readonly name: string;
   readonly color: string | undefined;
   readonly initialTab?: string;
   readonly dangerCopy: WorkspaceSettingsDangerCopy;
-  /**
-   * Saves the project's name, colour and sandbox settings in one update,
-   * guarded by the revision this dialog read; answers its warnings and the
-   * revision it left.
-   */
   readonly onUpdateProject: (
     patch: CoreCoworkProjectPatch,
     options: { readonly expectedRevision?: number },
   ) => Promise<CoreCoworkProjectSaved>;
-  /** Moves the project to the trash; absent when it can't be removed. */
   readonly onDelete?: () => Promise<void>;
   readonly onClose: () => void;
-  /**
-   * False while the cloud connection is down: the dialog stays open with its
-   * draft, and Save says why it can't send rather than discarding it.
-   */
   readonly available?: boolean;
-  /** The web core invoker; the renderer relay unless a test gives one. */
   readonly invoker?: CoreCoworkInvoker;
 }
 
-/**
- * A cloud project's settings on desktop (CAN-7053), as the web's
- * CloudWorkspaceSettingsDialog offers them over the web core: General (name
- * and colour), Instructions, Network (the hosts its sandbox may reach),
- * Plugins (the defaults its chats start with), Host (forwarded ports and
- * their live URLs) and Danger. General also carries the project's
- * description, default model and Trash retention. It is the shared settings
- * dialog with the shared tabs and plugins picker.
- *
- * Save runs the web's order: the description, default model and retention,
- * then default plugins, then the project fields (name, colour, egress hosts,
- * host mode and ports) in one update, both guarded by the dialog's read
- * revision, then instructions. A save refused because the project
- * changed elsewhere reloads the stored Network and Host settings before a
- * retry, so it never overwrites that change. Each step is sent only when its fields changed, and a
- * refusal stops the steps after it. What landed becomes the new baseline,
- * so retrying never resends it. A step the web core answered with warnings
- * isn't settled: the next Save sends it again, changed or not, until it
- * lands without them.
- */
 export function CloudProjectSettingsDialog({
   projectId,
   name,
@@ -216,7 +169,6 @@ export function CloudProjectSettingsDialog({
   const [catalog, setCatalog] = useState<RemoteControlPluginCatalog | null>(
     null,
   );
-  // The default model picker's options; null when they couldn't be read.
   const [models, setModels] = useState<
     readonly CloudProjectModelOption[] | null
   >(null);
@@ -226,35 +178,20 @@ export function CloudProjectSettingsDialog({
     readonly message: string;
     readonly details?: string;
   } | null>(null);
-  // Name and colour as the web core last stored them, for the next Save's
-  // diff: a refreshed listing moves it, so a Save back to the old value is
-  // still sent.
   const metadata = useRef({ name, color });
-  // Steps whose last save came back with warnings, resent by the next Save.
   const unsynced = useRef({
     plugins: false,
     project: false,
     instructions: false,
   });
-  // The Cowork fields of the last save answered with warnings, resent with
-  // the next Save's.
   const unsyncedCowork = useRef<CloudProjectCoworkEdit | null>(null);
   const egressHostsId = useId();
   const hostPortsId = useId();
   const [egressHostsText, setEgressHostsText] = useState('');
   const [hostModeEnabled, setHostModeEnabled] = useState(false);
-  // The ports field and its edit baseline come only from the stored
-  // settings, never from the sandbox's routes: a sandbox that hasn't caught
-  // up still declares older ports, and a Save from them would put those back.
   const [hostPortsText, setHostPortsText] = useState('');
-  // Set while a save was refused as stale and the stored settings haven't
-  // been reloaded since: no draft is sent until a reload succeeds.
   const needsReload = useRef(false);
-  // The project revision of this dialog's own read, never the listing's: a
-  // listing refreshed after an edit elsewhere would let a stale draft land.
   const projectRevision = useRef<number | undefined>(undefined);
-  // The forwarded URLs live only here, for the Host tab: never stored,
-  // logged or reported.
   const [sandboxRoutes, setSandboxRoutes] =
     useState<CloudProjectSandboxRoutes | null>(null);
   const [sandboxRoutesFailed, setSandboxRoutesFailed] = useState(false);
@@ -271,8 +208,6 @@ export function CloudProjectSettingsDialog({
     }
     void readCloudProjectSettings(invoker, workspaceId).then(
       async (read): Promise<void> => {
-        // The pickers' options; a failed catalog leaves the defaults
-        // readable, as the web's settings do.
         const options = await readCloudProjectCatalog(
           invoker,
           workspaceId,
@@ -311,8 +246,6 @@ export function CloudProjectSettingsDialog({
         setSandboxRoutes(read);
         setSandboxRoutesFailed(false);
       },
-      // The tab says the sandbox couldn't be checked; the answer itself is
-      // never reported, since it can carry the forwarded URLs.
       (): void => {
         if (current) setSandboxRoutesFailed(true);
       },
@@ -348,7 +281,6 @@ export function CloudProjectSettingsDialog({
             },
       );
     } catch (error) {
-      // The next Save is refused again and retries this read.
       reportClientAppError(error);
     }
   };
@@ -357,7 +289,6 @@ export function CloudProjectSettingsDialog({
   const hostPortsError =
     hostModeEnabled && !hostPortsParse.ok ? hostPortsParse.error : null;
 
-  /** The project fields Save would send, as the web's buildPatch reads them. */
   const projectPatch = (
     values: WorkspaceSettingsValues,
     retrySync: boolean,
@@ -374,7 +305,6 @@ export function CloudProjectSettingsDialog({
     if (values.name !== metadata.current.name) patch.name = values.name;
     if (values.color !== undefined && values.color !== metadata.current.color)
       patch.color = values.color;
-    // Hosts compare as stored: lower-cased and deduplicated.
     if (
       JSON.stringify(egress.hosts) !==
       JSON.stringify(settings.egressAllowedHosts)
@@ -382,8 +312,6 @@ export function CloudProjectSettingsDialog({
       patch.egressAllowedHosts = egress.hosts;
     if (hostModeEnabled !== settings.hostModeEnabled || retrySync)
       patch.hostModeEnabled = hostModeEnabled;
-    // The ports are editable, and so saved, only while host mode is on;
-    // turning it off keeps the stored list for when it's back on.
     if (hostModeEnabled) {
       if (!hostPortsParse.ok)
         throw new WorkspaceSettingsFailure(hostPortsParse.error);
@@ -397,14 +325,9 @@ export function CloudProjectSettingsDialog({
     return patch;
   };
 
-  /**
-   * The description, default model and retention Save would send, as the
-   * web's buildPatch reads them, with the fields of a warned save resent.
-   */
   const coworkEdit = (
     values: WorkspaceSettingsValues,
   ): CloudProjectCoworkEdit => {
-    // The web stores the description trimmed.
     const description = (values.description ?? '').trim();
     const retention =
       settings.deletionRetentionDays ?? DEFAULT_ARCHIVE_RETENTION_DAYS;
@@ -422,10 +345,6 @@ export function CloudProjectSettingsDialog({
     };
   };
 
-  /**
-   * Shows what the web core stores, after a save it refused as stale.
-   * Answers whether it did; until it does, Save sends nothing.
-   */
   const reloadSandboxSettings = async (): Promise<boolean> => {
     try {
       const read = await readCloudProjectSettings(invoker, workspaceId);
@@ -455,7 +374,6 @@ export function CloudProjectSettingsDialog({
     }
   };
 
-  /** The Save failure after a stale refusal, by whether the reload landed. */
   const staleFailure = (reloaded: boolean): WorkspaceSettingsFailure =>
     reloaded
       ? new WorkspaceSettingsFailure(
@@ -467,18 +385,13 @@ export function CloudProjectSettingsDialog({
   const save = async (values: WorkspaceSettingsValues): Promise<void> => {
     if (!available)
       throw new WorkspaceSettingsFailure(OFFLINE, OFFLINE_DETAILS);
-    // A draft from before a stale refusal is never sent: reload first, and
-    // let the user check what is stored.
     if (needsReload.current) throw staleFailure(await reloadSandboxSettings());
     const warnings: string[] = [];
-    // A value the web core would refuse fails before anything is sent.
     const patch = projectPatch(values, unsynced.current.project);
     const cowork = coworkEdit(values);
-    // The description and model this Save sends, kept out of its details.
     const sent = [cowork.description, cowork.defaultModel].filter(
       (value): value is string => typeof value === 'string' && value !== '',
     );
-    // A refused step is the dialog's failure, with the web core's words.
     const step = async <T,>(run: () => Promise<T>): Promise<T> => {
       try {
         return await run();
@@ -489,9 +402,6 @@ export function CloudProjectSettingsDialog({
         );
       }
     };
-    // The Cowork fields first, as the web sends them: a refused model is the
-    // likeliest refusal, and it stops every step after it. They don't move
-    // the project revision, so the project save below still names it.
     if (Object.keys(cowork).length > 0) {
       let answered: readonly string[];
       try {
@@ -543,17 +453,12 @@ export function CloudProjectSettingsDialog({
         unsynced.current.plugins = answered.length > 0;
         warnings.push(...answered);
       } catch (error) {
-        // A stale revision would fail every retry: re-read the stored
-        // defaults and their revision, keeping the draft, so the next Save
-        // names the current one.
         await refreshPluginDefaults();
         throw new WorkspaceSettingsFailure(
           SAVE_FAILED,
           detailsWithout(error, sent),
         );
       }
-      // The new defaults' revision is unknown until the next read, so the
-      // next save of them goes unchecked, as the web's does.
       setSettings((stored) =>
         stored === null
           ? stored
@@ -614,11 +519,6 @@ export function CloudProjectSettingsDialog({
         setSandboxRoutesFailed(false);
         setSandboxRoutesReads((count) => count + 1);
       }
-      // Every project save moves the revision by one. The web core answers
-      // it from a read after the write, so any other value means another
-      // save landed in between, over settings this dialog hasn't seen: take
-      // the stored settings and their revision together instead, so a
-      // resend never pairs this dialog's values with a newer revision.
       if (sentRevision !== undefined && saved.revision === sentRevision + 1)
         projectRevision.current = saved.revision;
       else await reloadSandboxSettings();
@@ -636,8 +536,6 @@ export function CloudProjectSettingsDialog({
         stored === null ? stored : { ...stored, instructions: values.content },
       );
     }
-    // The save landed; a warning still says what the web core couldn't do,
-    // and the next Save retries it.
     if (warnings.length > 0)
       throw new WorkspaceSettingsFailure(
         [...new Set(warnings)].join(' '),
@@ -689,8 +587,6 @@ export function CloudProjectSettingsDialog({
           label: 'Plugins',
           content: (
             <CloudProjectPluginsTab>
-              {/* As a desktop cloud chat's picker: the legacy catalog lists
-                  account servers as rows, which cloud scope would hide. */}
               <RemoteControlPluginsPicker
                 catalog={catalog}
                 selections={pluginSelections}
@@ -742,7 +638,6 @@ export function CloudProjectSettingsDialog({
   );
 }
 
-/** The cloud project whose settings are open, and the tab they opened on. */
 export interface CloudProjectSettingsTarget {
   readonly projectId: string;
   readonly initialTab?: string;
@@ -752,18 +647,11 @@ export interface CloudProjectSettingsHostProps {
   readonly target: CloudProjectSettingsTarget;
   readonly sidebar: CloudCoworkSidebarModel;
   readonly onClose: () => void;
-  /** The web core invoker; the renderer relay unless a test gives one. */
   readonly invoker?: CoreCoworkInvoker;
 }
 
 const OFFLINE_REFUSAL = 'The cloud is unavailable.';
 
-/**
- * Keeps an open cloud project's settings mounted for as long as they're open.
- * A dropped cloud connection, or a listing that briefly lacks the project,
- * keeps the dialog and its unsaved draft, showing the project as last
- * listed; Save says the cloud is unavailable until it's back.
- */
 export function CloudProjectSettingsHost({
   target,
   sidebar,
@@ -780,7 +668,6 @@ export function CloudProjectSettingsHost({
   } | null>(
     listed === undefined ? null : { name: listed.name, color: listed.color },
   );
-  // The project as last listed, updated while it renders.
   if (
     listed !== undefined &&
     (known?.name !== listed.name || known.color !== listed.color)

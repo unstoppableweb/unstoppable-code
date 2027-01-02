@@ -5,7 +5,7 @@ import type {
   GitHubWorkflowRunSnapshot,
   GitHubWorkflowRunState,
 } from '@canopy/desktop-shared/types';
-import { withJitter } from './github-broker/rate-limit';
+import { withJitter } from '@canopy/core-runtime/node/github/broker/rate-limit';
 import { fetchGitHubWorkflowDefinitionGraph } from './github-broker/workflow-definitions';
 import {
   fetchGitHubWorkflowRun,
@@ -23,30 +23,18 @@ import {
 
 const WORKFLOW_RUN_OBSERVER_CALLER = 'workflow-run-observer';
 
-/** Definition reads attempted per resource before giving up for its lifetime. */
 export const MAX_DEFINITION_READ_ATTEMPTS = 3;
 
 export interface GitHubWorkflowRunWatcherSubscription {
   watcherId: string;
+  delivering?: boolean;
   repository: string;
   runId: string;
   requestedAttempt?: number;
   runAttempt: number;
   last: GitHubWorkflowRunSnapshot;
-  /**
-   * True when the watcher promised job-completion events, so a failed jobs
-   * read must surface like any other source failure. Jobs are read for every
-   * subscription regardless (they feed the chat's progress card); when no
-   * subscriber requires them a failed read simply yields no jobs this cycle.
-   */
   jobsRequired: boolean;
   jobs?: GitHubWorkflowJobSnapshot[];
-  /**
-   * True while the watcher still lacks the run's declared job graph; the
-   * observer then reads the pinned workflow files best-effort on its next
-   * cycles, from `definitionSource` when the persisted snapshot carries one
-   * or from the freshly polled run otherwise.
-   */
   wantsDefinition: boolean;
   definitionSource?: GitHubWorkflowDefinitionSource;
 }
@@ -72,7 +60,6 @@ export type GitHubWorkflowRunObservationItem =
       pinnedRunAttempt?: number;
     }
   | {
-      /** The broker holds this run's reads until `retryAt`. */
       kind: 'rate_limited';
       subscriberIds?: readonly string[];
       repository: string;
@@ -94,14 +81,10 @@ interface ObservedWorkflowRun extends GitHubObservedResource<GitHubWorkflowRunWa
   wantsDefinition: boolean;
   definitionSource?: GitHubWorkflowDefinitionSource;
   definitionAttempts: number;
-  /** Set once a read succeeded so re-subscriptions never read it again. */
   definitionRead: boolean;
   definition?: GitHubWorkflowDefinitionGraph;
   lastSignature: string;
 }
-
-export const githubWorkflowRunBackoffDelayMs = githubResourceBackoffDelayMs;
-export const githubWorkflowRunNextDelayMs = githubResourceNextDelayMs;
 
 export function githubWorkflowRunStateSignature(options: {
   state: GitHubWorkflowRunState;
@@ -155,10 +138,22 @@ function runIdentity(resource: ObservedWorkflowRun): {
   };
 }
 
+function jobsFailure(
+  resource: ObservedWorkflowRun,
+): GitHubWorkflowRunObservationItem[] {
+  const subscriberIds = Array.from(resource.subscribers.entries())
+    .filter(([, subscriber]) => subscriber.jobsRequired)
+    .map(([watcherId]) => watcherId);
+  return subscriberIds.length > 0
+    ? [{ kind: 'source_failure', subscriberIds, ...runIdentity(resource) }]
+    : [];
+}
+
 async function observeWorkflowRun(
   resource: ObservedWorkflowRun,
   signal: AbortSignal,
   isCurrent: () => boolean,
+  known: (observations: GitHubWorkflowRunObservationItem[]) => void,
 ): Promise<GitHubWorkflowRunObservationItem[]> {
   const result = await fetchGitHubWorkflowRun({
     repository: resource.repository,
@@ -185,6 +180,10 @@ async function observeWorkflowRun(
     if (signal.aborted) throw error;
     jobsReadError = error;
   }
+  const failure = isPermanentGitHubSourceFailure(jobsReadError)
+    ? jobsFailure(resource)
+    : [];
+  known(failure);
   let definition = resource.wantsDefinition ? resource.definition : undefined;
   const definitionSource =
     resource.definitionSource ?? result.snapshot.definitionSource;
@@ -206,10 +205,7 @@ async function observeWorkflowRun(
         })) ?? undefined;
     } catch (error) {
       if (signal.aborted) throw error;
-      // Display-only: the run keeps being observed without it.
     }
-    // Keep the bounded graph on the coalesced resource so a later
-    // subscriber can receive it without another repository read.
     if (definition) {
       resource.definition = definition;
       resource.definitionRead = true;
@@ -264,18 +260,7 @@ async function observeWorkflowRun(
       ...(definition ? { definition } : {}),
     });
   }
-  if (jobsReadError && isPermanentGitHubSourceFailure(jobsReadError)) {
-    const jobsRequiredSubscriberIds = Array.from(resource.subscribers.entries())
-      .filter(([, subscriber]) => subscriber.jobsRequired)
-      .map(([watcherId]) => watcherId);
-    if (jobsRequiredSubscriberIds.length > 0) {
-      observations.push({
-        kind: 'source_failure',
-        subscriberIds: jobsRequiredSubscriberIds,
-        ...runIdentity(resource),
-      });
-    }
-  }
+  observations.push(...failure);
   return observations;
 }
 
@@ -323,6 +308,12 @@ const workflowRunAdapter: GitHubResourceAdapter<
     )?.definitionSource;
   },
   observe: observeWorkflowRun,
+  settles: (observation) =>
+    observation.kind === 'snapshot' &&
+    observation.pinnedRunAttempt !== undefined &&
+    (observation.snapshot.runAttempt > observation.pinnedRunAttempt ||
+      (observation.snapshot.runAttempt === observation.pinnedRunAttempt &&
+        isTerminalSnapshot(observation.snapshot))),
   sourceFailure: (resource) => [
     {
       kind: 'source_failure',

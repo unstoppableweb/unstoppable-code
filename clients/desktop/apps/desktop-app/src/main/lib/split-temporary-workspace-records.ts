@@ -26,7 +26,6 @@ import { WorkspaceIndexUnreadableError } from './workspace-index-repository';
 import { WorktreeRegistryUnreadableError } from './worktree-list-repository';
 import { updateWorkspaceWorktrees } from './workspace-persistence';
 
-/** CAN-3823 part B: in-process split records; checkout and item moves stay with the caller. */
 export type SplitRecordSource = 'temporary_split';
 export {
   SplitRecordRefusedError,
@@ -92,7 +91,6 @@ function translateRefusal(error: unknown): never {
   throw error;
 }
 
-/** Called under the destination allocation lock; the list lock proves the id is free. */
 async function stageSplitDestinationReservation(request: {
   source: SplitRecordSource;
   workspaceId: string;
@@ -139,7 +137,6 @@ export function reserveSplitDestinationRecord(
   );
 }
 
-/** Undo only the reservation incarnation this split wrote, keeping replacement rows. */
 export async function removeSplitDestinationRecord(
   request: SplitRecordIdentity,
 ): Promise<void> {
@@ -158,7 +155,6 @@ export async function removeSplitDestinationRecord(
   }
 }
 
-/** Expose retained data after incomplete rollback, creating only this split's recovery row. */
 export async function markSplitRecoveryRecord(
   request: SplitRecordIdentity & {
     fallbackWorktree: SplitDestinationRow;
@@ -200,7 +196,6 @@ export async function markSplitRecoveryRecord(
   }
 }
 
-/** Publish a moved checkout only while this split still owns the destination incarnation. */
 export async function promoteSplitDestinationRecord(
   request: SplitRecordIdentity & { branchName: string },
 ): Promise<void> {
@@ -220,7 +215,6 @@ export async function promoteSplitDestinationRecord(
   }
 }
 
-/** The moved archive candidate, or the surviving checkout after a failed archive. */
 export async function recordSplitArchiveDestination(request: {
   source: SplitRecordSource;
   workspaceId: string;
@@ -252,10 +246,6 @@ export async function recordSplitArchiveDestination(request: {
   }
 }
 
-/**
- * Called under the existing allocation/creation locks. Keep the list lock through
- * the emptiness decision, index and records removal, and after-apply cleanup.
- */
 export async function removeSplitCreatedWorkspace(request: {
   source: SplitRecordSource;
   workspaceId: string;
@@ -284,7 +274,6 @@ export async function removeSplitCreatedWorkspace(request: {
     directory = beginDirectoryDeletion(getWorkspaceDir(request.workspaceId));
     await settleAll(
       request.worktreeIds.map(async (worktreeId) => {
-        // Keep successful captures cancellable even if a sibling fails.
         retirements.push(
           await terminalPersistenceStore.prepareTerminalRecordRetirement({
             projectId: request.workspaceId,
@@ -293,7 +282,6 @@ export async function removeSplitCreatedWorkspace(request: {
         );
       }),
     );
-    // The outer boundary retains the list lock; do not reenter its active updater.
     await applyWorkspaceIndexRemoval(request.workspaceId, {
       kind: 'split.created-workspace.cleanup',
     });
@@ -315,7 +303,6 @@ export async function removeSplitCreatedWorkspace(request: {
         for (const retirement of retirements) {
           const worktreeId = retirement.worktreeId;
           if (worktreeId === undefined) continue;
-          // The worktree's terminal record goes with its data (CAN-7051).
           await terminalPersistenceStore.retirePreparedTerminalRecord(
             retirement,
           );
@@ -333,7 +320,6 @@ export async function removeSplitCreatedWorkspace(request: {
         cleanupFailure = { error };
       }
     });
-    // Publish the committed index before surfacing a host cleanup failure.
     await afterW5Commit(() => {
       if (cleanupFailure) throw cleanupFailure.error;
     });

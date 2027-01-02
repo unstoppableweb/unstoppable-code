@@ -1,9 +1,7 @@
 import type { WorktreeRowMergeQueuePhase } from '../components/WorktreeRow';
 
-/** GitHub's merge queue entry state, normalized (see `WorktreeRow`). */
 export type MergeQueueEntryPhase = WorktreeRowMergeQueuePhase;
 
-/** The steps a queued pull request moves through, as the queue popover shows them. */
 export type MergeQueueStep = 'queued' | 'testing' | 'merging';
 
 export function mergeQueueStep(
@@ -21,11 +19,6 @@ export function mergeQueueStep(
   }
 }
 
-/**
- * Seconds left on an estimate GitHub gave at `observedAt`, counted down to
- * `now` so the display moves between reads. Null without an estimate; an
- * unreadable observation time leaves the estimate as given.
- */
 export function remainingEstimateSeconds(
   estimateSeconds: number | null | undefined,
   observedAt: string | number | null | undefined,
@@ -48,17 +41,14 @@ export function remainingEstimateSeconds(
   return Math.max(0, estimateSeconds - elapsedSeconds);
 }
 
-/** Whole minutes, never under one: a pull request still queued reads "1 min". */
 export function estimateMinutes(seconds: number): number {
   return Math.max(1, Math.round(seconds / 60));
 }
 
-/** `19 min`. */
 export function formatEstimateMinutes(seconds: number): string {
   return `${estimateMinutes(seconds)} min`;
 }
 
-/** The local time the estimate lands, in the user's clock format. */
 export function formatEstimateClock(seconds: number, now: number): string {
   return new Date(now + seconds * 1000).toLocaleTimeString(undefined, {
     hour: 'numeric',
@@ -66,11 +56,9 @@ export function formatEstimateClock(seconds: number, now: number): string {
   });
 }
 
-/** One queued pull request, as the PR bar's queue label reads it. */
 export interface MergeQueueLabelInput {
   readonly phase?: MergeQueueEntryPhase;
   readonly position?: number | null;
-  /** Seconds left, already counted down; null without an estimate. */
   readonly remainingSeconds: number | null;
 }
 
@@ -89,12 +77,6 @@ export type MergeQueueLabel =
       readonly remainingSeconds: number | null;
     };
 
-/**
- * The label for a worktree whose open pull requests are all queued. Several
- * pull requests read as one count with the latest estimate, since the
- * worktree is done when the last one lands; without every estimate there is
- * no such time to show.
- */
 export function mergeQueueLabel(
   pullRequests: readonly MergeQueueLabelInput[],
 ): MergeQueueLabel | null {

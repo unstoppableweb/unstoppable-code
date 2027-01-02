@@ -1,12 +1,11 @@
+/**
+ * Path data from simple-icons 11.0.0, icons/linkedin.svg
+ * Original source: CC0-1.0 License
+ * https://cdn.jsdelivr.net/npm/simple-icons@11.0.0/icons/linkedin.svg
+ */
+
 import type { JSX, SVGProps } from 'react';
 
-/**
- * LinkedIn brand mark.
- * Path data from simple-icons 11.0.0 `icons/linkedin.svg` (CC0-1.0,
- * https://cdn.jsdelivr.net/npm/simple-icons@11.0.0/icons/linkedin.svg). Later
- * simple-icons releases removed the mark, so it is not part of the vendored
- * glyph manifest. Filled shape — uses fill="currentColor" to inherit text color.
- */
 export function LinkedInLogo(props: SVGProps<SVGSVGElement>): JSX.Element {
   return (
     <svg

@@ -1,4 +1,4 @@
-import type { Usage } from '@agentclientprotocol/sdk';
+import type { Usage } from '@agentclientprotocol/sdk/unstable';
 
 export interface AntigravityTokenUsage {
   input_tokens: number;
@@ -12,10 +12,6 @@ function counter(value: number): boolean {
   return Number.isSafeInteger(value) && value >= 0;
 }
 
-/**
- * 1.5.1 reports total = input + output; reasoning/cache are subsets, not
- * extra tokens. Keep missing optional counters unknown and never invent cost.
- */
 export function antigravityTokenUsage(
   usage: Usage | null | undefined,
 ): AntigravityTokenUsage | undefined {

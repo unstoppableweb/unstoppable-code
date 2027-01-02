@@ -12,10 +12,8 @@ import type {
 } from '@canopy/desktop-shared/types';
 import type { CoreHookSourceLayerKey } from '@canopy/protocol/canopy-core';
 import {
-  collectHookSourceLayers,
   resolveLayeredHookSources,
   toHookOverridesWith,
-  type HookSourceField,
   type HookSourceLayerRead,
   type HookSourceMap,
 } from '@canopy/core-runtime/node/initiated-work/hook-sources';
@@ -33,14 +31,6 @@ import {
 } from './source-layer-resolution';
 import { readWorkspaceConfig } from './workspace-persistence';
 import { recordOrganizationHookBindings } from './workspace-ownership';
-
-/*
- * Host side of hook source resolution. The layering policy lives in
- * core-runtime behind `core.initiatedWork.source.*`; these functions read
- * each target's layers from local files and apply the W5 ownership decision.
- */
-
-export type ResolvedHookField = HookSourceField<HookAction>;
 
 export type ResolvedHookMap = HookSourceMap<HookAction>;
 
@@ -146,9 +136,10 @@ function resolveHookLayerRead(read: HookLayerRead): Promise<ResolvedHookMap> {
 export async function resolveProjectHooks(
   project: ProjectHookSource,
   repoPathOverride?: string,
+  readManifest?: CanopyManifestReader,
 ): Promise<ResolvedHookMap> {
   return resolveHookLayerRead(
-    await readProjectHookLayers(project, repoPathOverride),
+    await readProjectHookLayers(project, repoPathOverride, readManifest),
   );
 }
 
@@ -192,7 +183,6 @@ const HOOK_SOURCE_LAYER_LABELS: Record<CoreHookSourceLayerKey, string> = {
   'workspace-hook': 'canopy.json (project)',
 };
 
-/** Adds the display label to each core source layer. */
 export function labelHookSourceLayers(
   layers: ReadonlyArray<{
     sourceKey: CoreHookSourceLayerKey;
@@ -206,51 +196,6 @@ export function labelHookSourceLayers(
     actions: layer.actions,
     status: layer.status,
   }));
-}
-
-function collectHookLayers(
-  read: HookLayerRead,
-  triggerName: string,
-): HookSourceLayer[] {
-  return labelHookSourceLayers(
-    collectHookSourceLayers(read.layers, triggerName),
-  );
-}
-
-export async function collectProjectHookLayers(
-  project: Pick<ProjectData, 'repoPath' | 'hooks'>,
-  triggerName: string,
-  repoPathOverride?: string,
-): Promise<HookSourceLayer[]> {
-  return collectHookLayers(
-    await readProjectHookLayers(project, repoPathOverride),
-    triggerName,
-  );
-}
-
-export async function collectWorkspaceRootHookLayers(
-  workspaceId: string,
-  triggerName: string,
-  paths?: WorkspaceHookResolutionPaths,
-): Promise<HookSourceLayer[]> {
-  return collectHookLayers(
-    await readWorkspaceRootHookLayers(workspaceId, {
-      workspaceRootPath: paths?.workspaceRootPath,
-    }),
-    triggerName,
-  );
-}
-
-export async function collectWorkspaceRepoHookLayers(
-  workspaceId: string,
-  repoId: string,
-  triggerName: string,
-  paths?: WorkspaceHookResolutionPaths,
-): Promise<HookSourceLayer[]> {
-  return collectHookLayers(
-    await readWorkspaceRepoHookLayers(workspaceId, repoId, paths),
-    triggerName,
-  );
 }
 
 export async function resolveWorkspaceRepoDataHooks(

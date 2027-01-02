@@ -25,16 +25,11 @@ import { resolveEnvironmentForRuntime } from '@canopy/desktop-shared/lib/user-en
 import { readPreferencesFile } from '../lib/preferences-store';
 import { resolveWorktreeCwd } from '../lib/resolve-worktree';
 import { readEnvironmentConfig } from '../lib/user-environment-store';
-import { getCachedClaudeAuthStatusObserved } from '../auth/provider-auth-state';
-import {
-  getEffectiveClaudeWorkerModePreferences,
-  isClaudePipelineWorkerTurnedOff,
-} from '../lib/claude-tui-workers';
+import { isClaudePipelineWorkerTurnedOff } from '../lib/claude-tui-workers';
 import { getResourceMonitorService } from '../resource-monitor';
 import { guardStoredBotPath } from '../bots/bot-entry-guard';
 import { holdSplitStartsForWorkflowControl } from '../services/split-lock-service';
 import { buildPipelinePreferenceEnv } from './preference-env';
-import { getPipelineAdvisorService } from './pipeline-advisor';
 import {
   getActiveExecutionHandle,
   hasActiveExecution,
@@ -48,6 +43,7 @@ import { latchNativeQuotaFromResumedReasons } from './pipeline-quota-latch';
 import {
   controlPipelineThroughLocalWorker,
   followExecutionHandle,
+  remoteControlBrings,
 } from './pipeline-worker-dispatch';
 import {
   pipelineExecutorControls,
@@ -64,27 +60,12 @@ export interface ResumePipelineExecutionFromMainRequest {
   cwd?: string;
   env?: Record<string, string>;
   allowStaleNoop?: boolean;
-  /**
-   * False skips replaying the resumed native usage-limit reasons into the
-   * quota latch. The Bot run resume after a lock release passes false: the
-   * release just cleared the latch, and replaying its old reasons would set
-   * the lock again on stale evidence (CAN-9815). Every other caller replays.
-   */
   replayQuotaLatch?: boolean;
   transientRetryOwnToken?: number;
   initiationSource: 'user' | 'automation' | 'portal';
-  /**
-   * The resume's own origin, when its caller has one: an automatic transient
-   * retry resumes with its `pipeline.transient-retry` system origin (CAN-4175).
-   * Absent, the origin follows `initiationSource`.
-   */
   origin?: OperationOrigin;
-  /**
-   * Opts a trusted caller into changing attribution for the remaining
-   * execution. Internal recovery callers leave this unset so a user-started
-   * run stays attended across retries and maintenance resumes.
-   */
   persistInitiationSource?: boolean;
+  keepsStarter?: true;
   portalCommandId?: string;
   getWindow: () => BrowserWindow | null;
   onEvent?: ExecutionOptions['onEvent'];
@@ -137,27 +118,26 @@ async function resolveStoredCwd(state: ExecutionState): Promise<string> {
   return state.cwd;
 }
 
-/**
- * A recovery control's environment, built as the app's own resume and retry
- * build it (CAN-9910 S3): the public environment, pipeline preferences and
- * the worktree's base branch, current at the control.
- */
 export async function currentPipelineControlEnv(
   state: ExecutionState,
+  own: {
+    readonly cwd?: string;
+    readonly env?: Readonly<Record<string, string>>;
+  } = {},
 ): Promise<{ env: Record<string, string>; claudeWorkerStrictMcp: boolean }> {
   const runtime = await runtimeEnvironment(state.project_id);
   const preferences = await readPreferencesFile();
   return {
-    // Keep host policy separate from the environment sent to the daemon.
     claudeWorkerStrictMcp: isClaudePipelineWorkerTurnedOff(preferences),
     env: {
       ...runtime.env,
-      ...(await buildPipelinePreferenceEnv(preferences)),
+      ...(await buildPipelinePreferenceEnv(preferences, state.project_id)),
       ...(await buildPipelineBaseBranchEnv({
-        cwd: state.cwd,
+        cwd: own.cwd ?? state.cwd,
         projectId: state.project_id,
         worktreeId: state.worktree_id,
       })),
+      ...own.env,
     },
   };
 }
@@ -175,21 +155,8 @@ async function runtimeEnvironment(workspaceId?: string): Promise<{
       env: resolved.publicApplied,
     };
   } catch {
-    // Refuse like the secret bindings do instead of running without the
-    // user's environment.
     throw executionSecretUnavailableError();
   }
-}
-
-async function terminalMode(
-  preferred: 'canopy' | 'terminal',
-): Promise<boolean> {
-  if (preferred !== 'terminal') return false;
-  return (
-    await getCachedClaudeAuthStatusObserved('pipeline-terminal-mode', {
-      forceRefresh: true,
-    })
-  ).authenticated;
 }
 
 const RESUME_OUTCOMES = {
@@ -209,12 +176,6 @@ function resumeStatusOf(
   return 'started';
 }
 
-/**
- * Resume a paused execution, answering its pending inputs. Core records the
- * resume and dispatches it to the local worker as
- * `worker.pipeline.execution.resume` (CAN-4141); the pauses and answers it
- * runs are the dispatched command's.
- */
 export async function resumePipelineExecutionFromMain(
   request: ResumePipelineExecutionFromMainRequest,
 ): Promise<ResumePipelineExecutionFromMainResult> {
@@ -244,18 +205,16 @@ export async function resumePipelineExecutionFromMain(
       : {}),
   };
   const state = await readStoredPipelineExecution(request.executionId);
-  // An app restart clears the in-memory quota latch, so replay the stored
-  // native usage-limit reasons this Resume answers before routing resolves
-  // for the resumed step (CAN-7256). An empty or absent id list means all.
+  const keepsStarter = canKeepStarter(state) && request.keepsStarter;
   if (request.replayQuotaLatch !== false)
     await latchNativeQuotaFromResumedReasons(
       state?.status_reasons,
       request.statusReasonIds,
+      state?.project_id,
     );
   const secretBindings = await buildPipelineSecretBindings({
     workspaceId: state?.project_id,
   });
-  // A resume supersedes a pending automatic retry, wherever the run goes on.
   cancelPendingTransientRetryTimer(
     request.executionId,
     request.transientRetryOwnToken,
@@ -289,23 +248,25 @@ export async function resumePipelineExecutionFromMain(
     request.origin ??
       (request.initiationSource === 'automation' ? 'automation' : 'client'),
     secretBindings,
-    // What only the app's executor takes stays in the app (CAN-9910 S3): a
-    // Remote Control command's receipt and event forwarding, and input
-    // answers, inputs, a folder or environment the daemon's resume can't carry.
-    Boolean(
-      request.portalCommandId ||
-      request.onEvent ||
-      request.onStepOutput ||
-      request.inputAnswers ||
-      request.inputs ||
-      request.cwd ||
-      request.repoPath ||
-      request.env,
-    ),
-    // Where this Resume's replay resolves the run's actions (CAN-9909).
-    request.repoPath === undefined ? {} : { repoPath: request.repoPath },
+    {
+      ...remoteControlBrings(request),
+      ...(request.cwd && { cwd: request.cwd }),
+      ...(request.repoPath && { repoPath: request.repoPath }),
+      ...(request.inputs && { inputs: request.inputs }),
+      ...(request.inputAnswers && { inputAnswers: request.inputAnswers }),
+      ...(request.env && { env: request.env }),
+      ...(keepsStarter && { keepsStarter }),
+    },
   );
   return { status: resumeStatusOf(settled.outcome), state: settled.state };
+}
+
+export function canKeepStarter(state: ExecutionState | null): boolean {
+  return (
+    state?.initiator?.kind === 'automation' &&
+    (Boolean(state.initiator.startedWithoutAgent) ||
+      state.parent_execution_id !== undefined)
+  );
 }
 
 function validateStatusReasonIds(statusReasonIds: string[] | undefined): void {
@@ -326,15 +287,6 @@ function validateStatusReasonIds(statusReasonIds: string[] | undefined): void {
   }
 }
 
-/** The local worker's side of a resume: the entry point as it always ran. */
-/**
- * Split PR lockdown: a resume makes the run go on in its worktree, as a
- * retry or rerun does, so it is refused while a split holds that worktree.
- * When it is not, a Split PR is kept from locking the worktree until the
- * returned release runs, so it cannot lock it while the resumed run is still
- * pending. A run stored without a scope is a worktree run when it names one,
- * as the executor infers it.
- */
 function holdResumeSplitStarts(state: ExecutionState): () => void {
   const { project_id: projectId, worktree_id: worktreeId } = state;
   if ((state.scope ?? 'worktree') !== 'worktree' || !projectId || !worktreeId)
@@ -350,9 +302,6 @@ async function resumeOnLocalWorker(
   request: ResumePipelineExecutionFromMainRequest,
   secrets: RedeemedExecutionSecrets,
 ): Promise<ResumePipelineExecutionFromMainResult> {
-  // Defer the runtime to break the canopy-tools/worktree-actions ->
-  // pipeline-resume-service -> execution-runtime -> canopy-tools/worktree-actions
-  // initialization cycle during unrelated main-process module loads.
   const { createElectronExecutionRuntime } =
     await import('./execution-runtime');
   const runtime = createElectronExecutionRuntime(request.getWindow);
@@ -400,7 +349,6 @@ async function resumeOnLocalWorker(
       if (activeReasonIds.length === 0 && !hasPauseResponses) {
         return { status: 'already-running', state: activeState };
       }
-      // The run is still live, which a Split PR start refuses already.
       holdResumeSplitStarts(activeState)();
       const authorization = await authorizePipelineReplay(activeState);
       const resumedJobIds = new Set<string>();
@@ -470,8 +418,6 @@ async function resumeOnLocalWorker(
         });
       }
       try {
-        // CAN-9910: checked before entering the resume and re-checked under
-        // the execution write lock immediately before installing the state.
         const admitStart = (): void =>
           assertWorkflowRunNotHeldNow(
             activeState.pipeline_id,
@@ -483,7 +429,11 @@ async function resumeOnLocalWorker(
           request.pauseResponses,
           continuationInitiationSource,
           request.portalCommandId,
-          { ...(authorization ?? {}), admitStart },
+          {
+            ...(authorization ?? {}),
+            admitStart,
+            ...(request.keepsStarter && { keepsStarter: true }),
+          },
         );
         if (
           resumedState.status === 'success' ||
@@ -523,12 +473,12 @@ async function resumeOnLocalWorker(
     return { status: 'stale-noop', state };
   }
 
-  // Checked before admission, so capacity never masks it, and held until
-  // the executor has the run.
   const releaseSplitStarts = holdResumeSplitStarts(state);
   let resource: { release(): void };
   try {
-    resource = getResourceMonitorService().reservePipelineExecutionStart();
+    resource = getResourceMonitorService().reservePipelineExecutionStart(
+      request.executionId,
+    );
   } catch (error) {
     releaseSplitStarts();
     throw error;
@@ -538,8 +488,6 @@ async function resumeOnLocalWorker(
     reserveExecution(request.executionId);
     ownsExecutionReservation = true;
     const preferences = await readPreferencesFile();
-    // BOTS-49: a resumed cwd in a custom Bot's folder runs only for an
-    // active Bot and never through a link.
     const cwd = await guardStoredBotPath(
       request.cwd ?? (await resolveStoredCwd(state)),
     );
@@ -550,12 +498,10 @@ async function resumeOnLocalWorker(
     });
     const runtimeEnv = await runtimeEnvironment(state.project_id);
     const authorization = await authorizePipelineReplay(state);
-    const agentTerminalMode = await terminalMode(
-      getEffectiveClaudeWorkerModePreferences(preferences).pipelinesMode,
+    const preferenceEnv = await buildPipelinePreferenceEnv(
+      preferences,
+      state.project_id,
     );
-    const preferenceEnv = await buildPipelinePreferenceEnv(preferences);
-    // CAN-9910: checked here and re-checked inside the executor under the
-    // execution write lock immediately before each atomic install attempt.
     const admitStart = (): void =>
       assertWorkflowRunNotHeldNow(state.pipeline_id, state.initiator);
     admitStart();
@@ -565,6 +511,7 @@ async function resumeOnLocalWorker(
       cwd,
       statusReasonIds: selectedReasonIds,
       inputAnswers: request.inputAnswers,
+      ...(request.keepsStarter && { keepsStarter: true }),
       pauseResponses: request.pauseResponses,
       inputs: request.inputs,
       repoPath: request.repoPath,
@@ -572,7 +519,6 @@ async function resumeOnLocalWorker(
       ...(request.portalCommandId
         ? { portalCommandId: request.portalCommandId }
         : {}),
-      agentTerminalMode,
       claudeWorkerStrictMcp: isClaudePipelineWorkerTurnedOff(preferences),
       env: {
         ...runtimeEnv.env,
@@ -588,11 +534,6 @@ async function resumeOnLocalWorker(
     trackExecution(handle);
     followExecutionHandle(handle);
     ownsExecutionReservation = false;
-    getPipelineAdvisorService().watchExecution({
-      handle,
-      runtime,
-      getWindow: request.getWindow,
-    });
     return { status: 'started', state: handle.getState() };
   } catch (error) {
     if (ownsExecutionReservation) {

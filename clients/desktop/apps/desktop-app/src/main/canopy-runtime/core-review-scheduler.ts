@@ -9,14 +9,6 @@ import {
 } from '@canopy/core-runtime/node/review/scheduler';
 import { createDesktopReviewSchedulerPorts } from './core-review-scheduler-ports';
 
-/**
- * The code review triggers the desktop's call sites use, served by the core
- * scheduler. The names and parameters are the Electron scheduler's, so each
- * call site changes only its import. Updates go to every window, so the
- * window getter is accepted and unused. The scheduler is created on first
- * use: importing this module, or the cleanup registry that imports it lazily,
- * arms no timer.
- */
 type GetWindow = () => BrowserWindow | null;
 
 let scheduler: ReviewScheduler | null = null;
@@ -46,15 +38,6 @@ export const noteWorktreeActivityForCodeReview: (
   getWindow: GetWindow,
 ) => void = (projectId, worktreeId) =>
   reviewScheduler().noteActivity({ projectId, worktreeId });
-
-export function noteCodeReviewTurnStart(scopeKey: string): void {
-  reviewScheduler().turnStart(scopeKey);
-}
-
-export const noteCodeReviewTurnEnd: (
-  scopeKey: string,
-  getWindow: GetWindow,
-) => void = (scopeKey) => reviewScheduler().turnEnd(scopeKey);
 
 export function setCodeReviewModalOpen(
   scope: CodeReviewScopeRequest,

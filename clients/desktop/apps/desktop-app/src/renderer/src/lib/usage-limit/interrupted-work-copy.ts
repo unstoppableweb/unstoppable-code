@@ -2,7 +2,6 @@ import type { UsageLimitedSessionItem } from '@canopy/desktop-shared/types';
 import { interruptedWorkReasonSummary as reasonSummary } from '@canopy/ui-shared/lib/interrupted-work-copy';
 import { brandText } from '@/lib/brand';
 
-// Desktop supplies its brand and listing DTOs; display policy is host-neutral.
 export {
   chatResumeEffectLabel,
   countInterruptedWork,

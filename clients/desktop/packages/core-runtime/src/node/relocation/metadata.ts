@@ -19,15 +19,12 @@ import {
   type RelocationTransition,
 } from './transition';
 
-/** Captured through the W5 owners at the source, while maintenance excludes writers. */
 export interface RelocationWorkspaceEvidence {
   readonly workspaceId: string;
   readonly targetId: string;
   readonly manifestRaw: string;
   readonly listRaw: string | null;
-  /** Exact paths proven by the worker Git inventory, not a root-wide prefix grant. */
   readonly repositoryPaths: readonly string[];
-  /** Exact link, combined-root and common-directory paths proven by the worker's ownership inventory. */
   readonly ownedPaths?: readonly string[];
 }
 
@@ -70,7 +67,6 @@ function compatibilityLinks(
   );
 }
 
-// Mirrors the persisted desktop combine payload, including its joined-side retry payload.
 function combinePaths(
   value: unknown,
   project: PathProjection,
@@ -148,7 +144,6 @@ function worktreePaths(
   return next;
 }
 
-/** Enumerate exactly the list owner's named path fields, not arbitrary JSON strings. */
 export function relocationWorktreeOwnedPaths(
   raw: string | null,
   workspaceId: string,
@@ -168,7 +163,6 @@ export function relocationWorktreeOwnedPaths(
     worktreePaths(row, (path, field) => {
       if (typeof path !== 'string')
         throw new RelocationRefusedError('invalid-worktree-path');
-      // Relocation references include shared repositories, not just checkout ownership.
       if (
         !options.checkoutsOnly ||
         [
@@ -215,7 +209,6 @@ function localReplica(
   };
 }
 
-/** Stages only named owner fields. Caller wraps both repositories in one W5 decision. */
 export async function repairRelocatedWorkspace(
   transition: RelocationTransition,
   evidence: RelocationWorkspaceEvidence,
@@ -302,11 +295,9 @@ export async function repairRelocatedWorkspace(
   };
   let rows: W5WorktreeListRow[] | undefined;
   if (previousList.authority === 'ok') {
-    // Host projections may omit optional fields; inspect the frozen owner document.
     const rawRows: unknown[] = Array.isArray(previousList.document.worktrees)
       ? previousList.document.worktrees
       : [];
-    // The owner's rows normalized to version 2, matched by identity, never position alone.
     const normalized = normalizeWorktreeRows(
       evidence.workspaceId,
       previousList.version,

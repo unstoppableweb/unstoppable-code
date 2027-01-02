@@ -8,6 +8,7 @@ export {
   type CodexTransportErrorCode,
   type CodexTransportErrorDetail,
 } from './codex-transport-failure';
+export { isCodexCyberAccessProgramFailure } from './codex-cyber-access';
 export type * from '../types/agent-failures';
 export { toAuthDependencyFailure } from './auth-recovery-projection';
 export {
@@ -17,10 +18,10 @@ export {
 export {
   classifyMcpAuthFailure,
   type McpAuthFailureInput,
-} from './mcp-auth-classifier';
+} from '@canopy/protocol/auth-recovery';
 export {
   classifyGitHubIntegrationAuthFailure,
   GITHUB_INTEGRATION_DEPENDENCY_ID,
   GITHUB_NOT_AUTHENTICATED_CODE,
   type GitHubIntegrationAuthFailureInput,
-} from './integration-auth-classifier';
+} from '@canopy/protocol/auth-recovery';

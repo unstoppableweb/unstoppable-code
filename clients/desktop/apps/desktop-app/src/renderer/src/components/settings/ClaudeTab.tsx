@@ -1,3 +1,5 @@
+import { useLabsExperimentEnabled } from '@/stores/labsExperimentsStore';
+import { BOTS_EXPERIMENT_ID } from '@canopy/protocol/experiments';
 import { toAppError } from '@canopy/protocol/app-errors';
 import {
   reportClientAppError,
@@ -33,7 +35,10 @@ import {
   ToggleSwitch,
   type SettingsSelectOption,
 } from '@canopy/ui-shared/components';
-import { ClaudeModsKillSwitch } from '@canopy/ui-app/capability';
+import {
+  ClaudeModsKillSwitch,
+  ClaudeProjectServersAnswers,
+} from '@canopy/ui-app/capability';
 import {
   SettingsGroup,
   SettingsRow,
@@ -60,7 +65,6 @@ type WorkerModePreferenceKey =
 const WORKER_CONCURRENCY_MIN = 1;
 const WORKER_CONCURRENCY_MAX = 16;
 
-/** Where a new Claude chat runs: the app's transcript, the terminal, or both. */
 function interfaceModeOptions(
   signedIn: boolean,
 ): readonly SettingsSelectOption<ChatInterfaceMode>[] {
@@ -71,7 +75,6 @@ function interfaceModeOptions(
   ];
 }
 
-/** Where background and workflow work runs. */
 function workerModeOptions(
   signedIn: boolean,
 ): readonly SettingsSelectOption<WorkerExecutionMode>[] {
@@ -81,22 +84,14 @@ function workerModeOptions(
   ];
 }
 
-/** What the choices mean, said once, over the rows that offer them. */
 const RUN_MODE_HELP = `${brandText.appName} runs it here, Terminal in Claude Code. Auto runs each turn in the terminal and shows it in ${brandText.appName}.`;
 
-/** The turn limit as the field shows it: empty means no limit. */
 function turnLimitText(value: number | null): string {
   return value === null ? '' : String(value);
 }
 
-/**
- * Settings, Providers, Claude's dialog: its own settings, each a plain row
- * on the dialog. The account is on the Providers row that opens this, so it
- * is not repeated. Where Claude's chats and background work run is a section
- * of its own, shown only under its feature flags, with the choices explained
- * once over its rows.
- */
 export function ClaudeProviderCard(): JSX.Element {
+  const botsOn = useLabsExperimentEnabled(BOTS_EXPERIMENT_ID);
   const [prefs, setPrefs] = useState<PreferencesData | null>(null);
   const [loadError, setLoadError] = useState(false);
   const [saveError, setSaveError] = useState<InlineFailure | null>(null);
@@ -110,8 +105,6 @@ export function ClaudeProviderCard(): JSX.Element {
   useEffect((): void => {
     if (savedTurnLimit === undefined) return;
     setTurnLimitInput(turnLimitText(savedTurnLimit));
-    // The field shows the saved limit again: an error about a typed value
-    // (kept while a Settings page is hidden) is not about it.
     setTurnLimitError(null);
   }, [savedTurnLimit]);
 
@@ -144,10 +137,6 @@ export function ClaudeProviderCard(): JSX.Element {
     loadPreferences();
   }, [loadPreferences]);
 
-  /**
-   * One optimistic save: the new value shows at once, the normalized value
-   * replaces it, and a failure restores the previous value with its error.
-   */
   const commit = useCallback(
     (patch: Partial<PreferencesData>, afterSave?: () => void): void => {
       if (!prefs) return;
@@ -201,8 +190,6 @@ export function ClaudeProviderCard(): JSX.Element {
 
   const commitWorkerConcurrency = (rawValue: number): void => {
     if (!prefs || !Number.isFinite(rawValue)) return;
-    // Mirror the backend clamp (1 to 16) so the optimistic value never
-    // displays out of range before the normalized value comes back.
     const next = Math.min(
       WORKER_CONCURRENCY_MAX,
       Math.max(WORKER_CONCURRENCY_MIN, Math.round(rawValue)),
@@ -220,7 +207,6 @@ export function ClaudeProviderCard(): JSX.Element {
       pendingTurnLimitSaves.current += 1;
       setSavingTurnLimit(true);
       setSaveError(null);
-      // Saves queue in order, so the last value typed is the one persisted.
       turnLimitSaveQueue.current = turnLimitSaveQueue.current
         .then(async (): Promise<void> => {
           const normalized = await window.api.savePreferences({
@@ -338,6 +324,7 @@ export function ClaudeProviderCard(): JSX.Element {
             </SettingsRow>
           ) : null}
           <ClaudeModsKillSwitch placement="row" />
+          <ClaudeProjectServersAnswers />
           {prefs && window.platform === 'darwin' ? (
             <SettingsRow
               dataTestId="settings-claude-native-caffeinate"
@@ -396,7 +383,7 @@ export function ClaudeProviderCard(): JSX.Element {
                   }
                 />
                 <InterfaceModeRow
-                  label={`${ORCHESTRATOR_LABEL} chats`}
+                  label={`${botsOn ? 'Bot' : ORCHESTRATOR_LABEL} chats`}
                   testId="settings-claude-default-app-advisor-chat-mode"
                   value={prefs.defaultAppAdvisorInterfaceMode}
                   signedIn={claudeAuthenticated}
@@ -466,7 +453,6 @@ export function ClaudeProviderCard(): JSX.Element {
 
 interface InterfaceModeRowProps {
   readonly label: string;
-  /** What the row covers, when its label does not already say. */
   readonly description?: string;
   readonly testId: string;
   readonly value: ChatInterfaceMode;
@@ -474,7 +460,6 @@ interface InterfaceModeRowProps {
   readonly onChange: (next: ChatInterfaceMode) => void;
 }
 
-/** One chat surface's default mode, as a row with a dropdown. */
 function InterfaceModeRow({
   label,
   description,
@@ -505,7 +490,6 @@ function InterfaceModeRow({
 
 interface WorkerModeRowProps {
   readonly label: string;
-  /** What the row covers, when its label does not already say. */
   readonly description?: string;
   readonly testId: string;
   readonly value: WorkerExecutionMode;
@@ -513,7 +497,6 @@ interface WorkerModeRowProps {
   readonly onChange: (next: WorkerExecutionMode) => void;
 }
 
-/** Where one family of background work runs, as a row with a dropdown. */
 function WorkerModeRow({
   label,
   description,

@@ -10,7 +10,6 @@ const listeners = new Set<() => void>();
 
 function applyPreferences(preferences: PreferencesData): void {
   revision += 1;
-  // Absent means a file from before the setting existed: keep the default.
   const next = preferences.promptSuggestionsEnabled !== false;
   if (next === enabled) return;
   enabled = next;
@@ -26,11 +25,9 @@ function start(): void {
   void window.api
     .loadPreferences()
     .then((preferences) => {
-      // A broadcast that arrived first is newer than this read.
       if (revision === before) applyPreferences(preferences);
     })
     .catch((error: unknown) => {
-      // Keep the default (on) until a preference broadcast arrives.
       reportClientAppError(error);
     });
 }
@@ -43,10 +40,6 @@ function subscribe(listener: () => void): () => void {
   };
 }
 
-/**
- * Settings → Models → Next prompt suggestions, on by default. Follows saves
- * from this and other windows.
- */
 export function usePromptSuggestionsEnabled(): boolean {
   return useSyncExternalStore(subscribe, () => enabled);
 }

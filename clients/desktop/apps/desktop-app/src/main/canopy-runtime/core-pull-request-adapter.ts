@@ -3,38 +3,26 @@ import type {
   CorePullRequestCloseParams,
   CorePullRequestCreateParams,
   CorePullRequestGetParams,
-  CorePullRequestLabelsReplaceParams,
-  CorePullRequestListParams,
-  CorePullRequestListResult,
-  CorePullRequestReopenParams,
-  CorePullRequestReviewersRequestParams,
   CorePullRequestUpdateParams,
   CorePullRequestMergeParams,
   CorePullRequestMergeQueueGetParams,
   CorePullRequestMergeQueueGetResult,
-  CoreIntegrationResourceListParams,
-  CoreIntegrationResourceListResult,
 } from '@canopy/protocol/canopy-core';
 import type {
   CanopyInstructionOptions,
   CanopyQueryOptions,
 } from '@canopy/core-runtime';
-import { CanopyOperationError } from '@canopy/core-runtime/runtime/errors';
 import {
   createCorePullRequestHandlers,
   createCorePullRequestInstructionHandlers,
-  createPullRequestReceipts,
-  isGitHubRepositoryRef,
   type CorePullRequestHandlers,
   type CorePullRequestHost,
   type CorePullRequestInstructionHandlers,
   type PullRequestWriteReceipt,
-} from '@canopy/core-runtime/node/github';
-import {
-  desktopGitHubRequestHandle,
-  readPullRequestTitleSearch,
-} from '../github/request-handle';
-import { currentGitHubProjection } from '../github/projection-capture';
+} from '@canopy/core-runtime/node/github/core-pull-request';
+import { createPullRequestReceipts } from '@canopy/core-runtime/node/github/pull-request-receipts';
+import { isGitHubRepositoryRef } from '@canopy/core-runtime/node/github/pull-request-ids';
+import { desktopGitHubRequestHandle } from '../github/request-handle';
 import { getRemoteUrl } from '../lib/git';
 import { parseGitHubRemote } from '../lib/github-pr';
 import { IdentifierValidationError } from '../lib/identifier-validation-error';
@@ -43,7 +31,6 @@ import { validateId, validateOptionalRepoId } from '../lib/validation';
 import { readWorkspaceConfig } from '../lib/workspace-persistence';
 import { recordedRepositoryPath } from '../lib/workspace-recorded-repo';
 
-/** The dispatcher surface the `core.pullRequest.*` projections use. */
 export interface CorePullRequestDispatcher {
   query(
     name: 'core.pullRequest.mergeQueue.get',
@@ -60,16 +47,6 @@ export interface CorePullRequestDispatcher {
     params: CorePullRequestGetParams,
     options: CanopyQueryOptions,
   ): Promise<CorePullRequest>;
-  query(
-    name: 'core.pullRequest.list',
-    params: CorePullRequestListParams,
-    options: CanopyQueryOptions,
-  ): Promise<CorePullRequestListResult>;
-  query(
-    name: 'core.integration.resource.list',
-    params: CoreIntegrationResourceListParams,
-    options: CanopyQueryOptions,
-  ): Promise<CoreIntegrationResourceListResult>;
   instruction(
     name: 'core.pullRequest.create',
     params: CorePullRequestCreateParams,
@@ -85,24 +62,8 @@ export interface CorePullRequestDispatcher {
     params: CorePullRequestCloseParams,
     options: CanopyInstructionOptions,
   ): Promise<CorePullRequest>;
-  instruction(
-    name: 'core.pullRequest.reopen',
-    params: CorePullRequestReopenParams,
-    options: CanopyInstructionOptions,
-  ): Promise<CorePullRequest>;
-  instruction(
-    name: 'core.pullRequest.labels.replace',
-    params: CorePullRequestLabelsReplaceParams,
-    options: CanopyInstructionOptions,
-  ): Promise<CorePullRequest>;
-  instruction(
-    name: 'core.pullRequest.reviewers.request',
-    params: CorePullRequestReviewersRequestParams,
-    options: CanopyInstructionOptions,
-  ): Promise<CorePullRequest>;
 }
 
-/** The record's repository path, or `null` for ids no record can hold. */
 async function recordedPath(
   workspaceId: string,
   repoId: string | undefined,
@@ -117,58 +78,25 @@ async function recordedPath(
   return recordedRepositoryPath(await readWorkspaceConfig(workspaceId), repoId);
 }
 
-function searchRepositoryUnavailable(): CanopyOperationError {
-  return new CanopyOperationError({
-    kind: 'failed_precondition',
-    code: 'core.pullRequest.repositoryUnavailable',
-    message:
-      'The repository record is gone, or its origin does not name a GitHub repository.',
-    retry: { kind: 'after_refresh', resource: 'workspace-repository' },
-  });
-}
+export type DesktopPullRequestHandlers = Pick<
+  CorePullRequestHandlers,
+  'core.pullRequest.get' | 'core.pullRequest.mergeQueue.get'
+>;
 
-/**
- * The desktop host for `core.pullRequest.*`: workspace records locate the
- * repository, and its `origin` (read as today's pull-request reads read it)
- * names the GitHub repository. Inside a projection it records where it
- * resolved the repository, so the projection can tell a changed record.
- */
+export type DesktopPullRequestInstructionHandlers = Pick<
+  CorePullRequestInstructionHandlers,
+  | 'core.pullRequest.close'
+  | 'core.pullRequest.create'
+  | 'core.pullRequest.merge'
+  | 'core.pullRequest.update'
+>;
+
 export const desktopCorePullRequestHost: CorePullRequestHost = {
   github: desktopGitHubRequestHandle,
-  searchPullRequests: async (repository, query, limit, signal) => {
-    const repoPath = await recordedPath(
-      repository.workspaceId,
-      repository.repoId,
-    );
-    const capture = currentGitHubProjection();
-    if (capture?.kind === 'search') capture.resolvedRepoPath = repoPath;
-    if (
-      repoPath === null ||
-      (capture?.kind === 'search' && capture.repoPath !== repoPath)
-    )
-      throw searchRepositoryUnavailable();
-    return readPullRequestTitleSearch(
-      repoPath,
-      async () => {
-        const remoteUrl = await getRemoteUrl(repoPath);
-        const remote = remoteUrl ? parseGitHubRemote(remoteUrl) : null;
-        if (!remote || !isGitHubRepositoryRef(remote.owner, remote.repo))
-          throw searchRepositoryUnavailable();
-        return remote;
-      },
-      query,
-      limit,
-      signal,
-    );
-  },
   resolveRepository: async ({ workspaceId, repoId }, access) => {
-    // The shared-container viewer is read-only (assertWritableScope's rule).
     if (access === 'write' && !isWritableScope(workspaceId)) return null;
     const repoPath = await recordedPath(workspaceId, repoId);
     if (repoPath === null) return null;
-    const capture = currentGitHubProjection();
-    if (capture?.kind === 'list' || capture?.kind === 'resolve')
-      capture.resolvedRepoPath = repoPath;
     const remoteUrl = await getRemoteUrl(repoPath);
     const remote = remoteUrl ? parseGitHubRemote(remoteUrl) : null;
     return remote && isGitHubRepositoryRef(remote.owner, remote.repo)
@@ -177,20 +105,26 @@ export const desktopCorePullRequestHost: CorePullRequestHost = {
   },
 };
 
-/**
- * `core.pullRequest.*` handlers over the desktop host. The adapter holds the
- * keyed write receipts: bounded, in memory, one store per dispatcher (D9).
- */
-export function createCorePullRequestAdapter(
-  host: CorePullRequestHost = desktopCorePullRequestHost,
-): {
-  queries: CorePullRequestHandlers;
-  instructions: CorePullRequestInstructionHandlers;
+export function createCorePullRequestAdapter(): {
+  queries: DesktopPullRequestHandlers;
+  instructions: DesktopPullRequestInstructionHandlers;
 } {
+  const queries = createCorePullRequestHandlers(desktopCorePullRequestHost);
+  const instructions = createCorePullRequestInstructionHandlers(
+    desktopCorePullRequestHost,
+    { receipts: createPullRequestReceipts<PullRequestWriteReceipt>() },
+  );
   return {
-    queries: createCorePullRequestHandlers(host),
-    instructions: createCorePullRequestInstructionHandlers(host, {
-      receipts: createPullRequestReceipts<PullRequestWriteReceipt>(),
-    }),
+    queries: {
+      'core.pullRequest.get': queries['core.pullRequest.get'],
+      'core.pullRequest.mergeQueue.get':
+        queries['core.pullRequest.mergeQueue.get'],
+    },
+    instructions: {
+      'core.pullRequest.close': instructions['core.pullRequest.close'],
+      'core.pullRequest.create': instructions['core.pullRequest.create'],
+      'core.pullRequest.merge': instructions['core.pullRequest.merge'],
+      'core.pullRequest.update': instructions['core.pullRequest.update'],
+    },
   };
 }

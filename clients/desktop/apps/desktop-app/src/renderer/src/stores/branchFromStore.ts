@@ -33,9 +33,6 @@ export const useBranchFromStore = create<BranchFromState>((set, get) => ({
     worktreeId,
   ): Promise<BranchFromChoice | null> =>
     new Promise<BranchFromChoice | null>((resolve) => {
-      // Only one confirmation can be visible at a time. If another branch
-      // request somehow arrives first, cancel it rather than leaving its
-      // caller waiting forever.
       get().pending?.resolve(null);
       set({
         pending: {

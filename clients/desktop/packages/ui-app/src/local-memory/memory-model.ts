@@ -4,20 +4,15 @@ import type {
   LocalMemoryScope,
 } from '@canopy/app-core/local-memory';
 
-/** One scope the panel lists, with how its memories say where they apply. */
 export interface MemoryPanelScope {
   readonly scope: LocalMemoryScope;
-  /** Row metadata and filter label: "Everywhere" or the project name. */
   readonly label: string;
-  /** The detail view's "Saved for" value: "Every project" or the project. */
   readonly savedFor: string;
 }
 
 export type MemoryKind = LocalMemoryFile['kind'];
 
-/** A scope's index, a topic or a recent note. */
 export interface MemoryEntry {
-  /** Unique across scopes: the scope's key (or position) and the file key. */
   readonly id: string;
   readonly scopeIndex: number;
   readonly file: LocalMemoryFile;
@@ -26,15 +21,9 @@ export interface MemoryEntry {
 
 export interface MemoryFilters {
   readonly kinds: ReadonlySet<MemoryKind>;
-  /** Scope indexes shown; every scope by default. */
   readonly scopes: ReadonlySet<number>;
 }
 
-/**
- * An opaque id for a memory row in tests. File names can hold the memory's
- * own words, and session replay records attributes as written, so rows carry
- * this 32-bit FNV-1a hash of the file key instead of the key itself.
- */
 export function memoryRowId(fileKey: string): string {
   let hash = 0x811c9dc5;
   for (let index = 0; index < fileKey.length; index += 1) {
@@ -57,7 +46,6 @@ export function defaultFilters(scopeCount: number): MemoryFilters {
   };
 }
 
-/** How many filter choices are turned off. */
 export function hiddenFilterCount(
   filters: MemoryFilters,
   scopeCount: number,
@@ -73,7 +61,6 @@ function fileName(fileKey: string): string {
   return fileKey.replace(/^(topics|inbox)\//, '');
 }
 
-/** A scope's lasting key, so its rows keep their ids as scopes change. */
 export function memoryScopeKey(scope: LocalMemoryScope): string {
   switch (scope.scope) {
     case 'user':
@@ -85,10 +72,6 @@ export function memoryScopeKey(scope: LocalMemoryScope): string {
   }
 }
 
-/**
- * Every scope's index, topics and recent notes, newest first. Ids start with
- * the scope's key from `scopeKeys` when given, else its position.
- */
 export function memoryEntries(
   lists: readonly (readonly LocalMemoryFile[])[],
   scopeKeys?: readonly string[],
@@ -188,24 +171,17 @@ function dayLabel(time: Date, now: Date): string {
   ).format(time);
 }
 
-/** A row's time: the clock time today, then "Yesterday", then the date. */
 export function rowTime(iso: string, now: Date): string {
   const time = new Date(iso);
   const label = dayLabel(time, now);
   return label === 'Today' ? TIME.format(time) : label;
 }
 
-/** The detail view's time: "Today at 10:42 AM", "Oct 20 at 11:30 AM". */
 export function savedTime(iso: string, now: Date): string {
   const time = new Date(iso);
   return `${dayLabel(time, now)} at ${TIME.format(time)}`;
 }
 
-/**
- * A level-1 ATX heading's text, following CommonMark: up to three spaces of
- * indent, a closing `#` run only after a space or tab, and Unicode
- * whitespace kept as content. Undefined for any other line.
- */
 export function levelOneHeading(line: string): string | undefined {
   const marker = /^ {0,3}#(?:[ \t]+|$)/.exec(line);
   if (!marker) return undefined;
@@ -226,11 +202,8 @@ export function levelOneHeading(line: string): string | undefined {
     : title;
 }
 
-/** A document as the detail view and editor use it: a title and a body. */
 export interface MemoryContent {
-  /** The level-1 heading that starts the file, when it has one. */
   readonly title?: string;
-  /** The Markdown after the title, exactly as written. */
   readonly body: string;
 }
 
@@ -238,7 +211,6 @@ function withoutLeadingBlankLines(text: string): string {
   return text.replace(/^(?:[ \t]*\n)+/, '');
 }
 
-/** Block text of an older host's items, which carry no raw Markdown. */
 function itemsMarkdown(items: LocalMemoryFileDocument['items']): string {
   return items
     .flatMap((item) => [item.text, itemsMarkdown(item.children)])

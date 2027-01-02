@@ -10,11 +10,9 @@ import type {
   RepoPrTrackingData,
 } from './pr-tracking-model';
 
-// Pure ports of desktop github-pr.ts + desktop-shared merge-queue parsers. No
-// I/O: the caller pages OPEN_PR_GRAPHQL_STATE_QUERY (./pr-sweep, `last: 10`).
 export const QUEUE_EVENTS_PAGE_SIZE = 10;
 export const OPEN_PR_GRAPHQL_MAX_PAGES = 10;
-const REVIEW_THREADS_PAGE_SIZE = 100; // reviewThreads(first: 100)
+const REVIEW_THREADS_PAGE_SIZE = 100;
 const VALID_CURSOR = /^[A-Za-z0-9+/=_:-]{1,512}$/;
 
 const MAX_ENTRY_ID_LENGTH = 128;
@@ -25,7 +23,6 @@ const MAX_ESTIMATED_SECONDS_TO_MERGE = 7 * 24 * 60 * 60;
 const QUEUE_REMOVAL_REASON_PATTERN = /^[a-z][a-z0-9_]{0,63}$/;
 const QUEUE_EVENTS_ERROR_PATH = ['repository', 'pullRequest', 'queueEvents'];
 
-/** Filtered timeline indices `[filteredCount - events.length, filteredCount)`. */
 export interface GitHubQueueTimelinePage {
   filteredCount: number;
   startCursor: string | null;
@@ -36,7 +33,6 @@ export interface OpenPrGraphQlState {
   unresolvedReviewThreadCount: number | undefined;
   mergeQueue: PrMergeQueueStatus | undefined;
   mergeQueueSnapshot: PrMergeQueueSnapshot | undefined;
-  /** The read failed or returned an unusable answer; retry it next sweep. */
   incomplete?: true;
 }
 
@@ -60,7 +56,6 @@ function positionOrNull(value: unknown): number | null {
     : null;
 }
 
-/** GitHub's `MergeQueueEntry.estimatedTimeToMerge` in whole seconds, or null. */
 export function readMergeQueueEstimatedSeconds(value: unknown): number | null {
   return typeof value === 'number' &&
     Number.isSafeInteger(value) &&
@@ -70,7 +65,6 @@ export function readMergeQueueEstimatedSeconds(value: unknown): number | null {
     : null;
 }
 
-/** Any entry counts as queued; membership without one has phase `unknown`. */
 export function readPrMergeQueueMembership(raw: {
   isInMergeQueue?: unknown;
   mergeQueueEntry?: unknown;
@@ -88,7 +82,6 @@ export function readPrMergeQueueMembership(raw: {
   };
 }
 
-/** Every GraphQL error is confined to the merge queue timeline field. */
 export function hasOnlyQueueEventsErrors(
   body: Record<string, unknown>,
 ): boolean {
@@ -130,10 +123,6 @@ function queueTimelineEvent(node: unknown): PrMergeQueueTimelineEvent | null {
   return { type: 'removed', id, createdAt, reason };
 }
 
-/**
- * Parse one `queueEvents` page read with `last: pageSize`; null for any partial
- * or inconsistent page (indices derive from `filteredCount`).
- */
 export function parseQueueTimelinePage(
   connection: unknown,
   pageSize: number,
@@ -181,7 +170,6 @@ export function parseQueueTimelinePage(
   return { filteredCount, startCursor: cursor, events };
 }
 
-/** GitHub's estimate; empty when GitHub gave none. */
 function mergeQueueEstimate(
   entry: Record<string, unknown> | null,
 ): Pick<PrMergeQueueStatus, 'estimatedSecondsToMerge'> {
@@ -202,7 +190,6 @@ export function toMergeQueueStatus(
   const entry = isRecord(pullRequest.mergeQueueEntry)
     ? pullRequest.mergeQueueEntry
     : null;
-  // Any entry state counts as queued; GitHub removes unmergeable entries.
   const inQueue =
     entry !== null
       ? true
@@ -214,18 +201,14 @@ export function toMergeQueueStatus(
     ...(required !== undefined ? { required } : {}),
     ...(inQueue !== undefined ? { inQueue } : {}),
     ...(inQueue ? { position: positionOrNull(entry?.position) } : {}),
-    // Membership without an entry still means queued; the phase is just unknown.
     ...(inQueue && entry !== null
       ? { phase: toPrMergeQueuePhase(entry.state) }
       : {}),
     ...(inQueue ? mergeQueueEstimate(entry) : {}),
-    // Every queued read is stamped, estimate or not, so the bar can tell it
-    // from an older queue list read.
     ...(inQueue ? { observedAt } : {}),
   };
 }
 
-/** Queue evidence for hooks; undefined unless membership was fully read. */
 export function toMergeQueueSnapshot(
   pullRequest: Record<string, unknown>,
   queueEventsFailed: boolean,
@@ -257,7 +240,6 @@ export function toMergeQueueSnapshot(
   };
 }
 
-/** First-page rejection `data` when every GraphQL error is on queueEvents. */
 export function salvageQueueEventsErrorData(
   error: unknown,
 ): Record<string, unknown> | null {
@@ -277,7 +259,6 @@ export function readOpenPrPullRequest(
   return isRecord(pullRequest) ? pullRequest : null;
 }
 
-/** State folded across the review-thread pages of one open-PR read. */
 export interface OpenPrGraphQlProgress {
   unresolved: number;
   mergeQueue: PrMergeQueueStatus | undefined;
@@ -296,7 +277,6 @@ export const initialOpenPrGraphQlProgress = (): OpenPrGraphQlProgress => ({
   queueHistoryFailed: false,
 });
 
-/** The read failed or was unusable: thread count unknown, queue kept. */
 export const unknownOpenPrGraphQlState = (
   progress: OpenPrGraphQlProgress,
 ): OpenPrGraphQlState => ({
@@ -304,7 +284,6 @@ export const unknownOpenPrGraphQlState = (
   incomplete: true,
 });
 
-/** Final state; the thread count is unknown while pages remained. */
 export function finishOpenPrGraphQlState(
   progress: OpenPrGraphQlProgress,
   hasMorePages: boolean,
@@ -317,10 +296,6 @@ export function finishOpenPrGraphQlState(
   };
 }
 
-/**
- * Fold one page's `data` into `progress` (page 0 also reads the queue;
- * `queueEventsFailed` = salvaged). Malformed threads end the read as unknown.
- */
 export function applyOpenPrGraphQlPage(
   progress: OpenPrGraphQlProgress,
   page: number,
@@ -358,14 +333,12 @@ export function applyOpenPrGraphQlPage(
   if (!threads.pageInfo.hasNextPage) {
     return { done: true, state: finishOpenPrGraphQlState(next, false) };
   }
-  // More pages but no usable cursor: stop as unknown instead of re-reading.
   const { endCursor } = threads.pageInfo;
   if (typeof endCursor !== 'string' || !VALID_CURSOR.test(endCursor))
     return { done: true, state: unknownOpenPrGraphQlState(next) };
   return { done: false, progress: next, cursor: endCursor };
 }
 
-/** Merge queue and review-thread state from a previous read of the same PR. */
 export function reusablePrGraphQlState(
   previous: RepoPrTrackingData,
 ): OpenPrGraphQlState {

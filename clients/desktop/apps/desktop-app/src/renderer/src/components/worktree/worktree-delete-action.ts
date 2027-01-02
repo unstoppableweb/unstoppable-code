@@ -61,24 +61,9 @@ interface ShowStandaloneDeleteParams {
   hasUncommittedChanges?: boolean;
   hasCommitsAhead?: boolean;
   hasUnpushedCommits?: boolean;
-  /**
-   * True when this worktree was recently created and its diff stats are
-   * expected to be populated imminently. Lets the button render right away for
-   * a brand-new worktree without also showing it for every existing worktree
-   * during the brief startup window where their stats are still `undefined`.
-   */
   isFreshWorktree?: boolean;
 }
 
-// Visibility check for the hover-revealed Delete button. Known uncommitted work
-// (confirmed `hasUncommittedChanges` flag or loaded line changes) always hides
-// the button. When stats are missing we only render the button for freshly
-// created worktrees — on app startup every worktree briefly has
-// `stats === undefined`, and showing the button for all of them at once would
-// be misleading. The strict `shouldBypassDeleteConfirmation` check stays in
-// charge of skipping the confirmation dialog, so freshly created worktrees
-// show the button immediately but still confirm until the stats batch reports
-// back.
 export function canShowStandaloneDeleteButton({
   isDone,
   isPendingGitSetup,
@@ -115,12 +100,6 @@ export function canShowStandaloneDeleteButton({
 
 const FRESH_WORKTREE_WINDOW_MS = 30_000;
 
-/**
- * True when `createdAt` is within the last {@link FRESH_WORKTREE_WINDOW_MS}.
- * Used to identify worktrees whose diff stats are expected to populate
- * shortly after creation, so the standalone Delete button can render before
- * the stats batch round-trips.
- */
 export function isWorktreeFresh(
   createdAt: string,
   nowMs: number = Date.now(),

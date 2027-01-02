@@ -8,13 +8,6 @@ import {
   SUBSCHEMA_MAP_KEYWORDS,
 } from '../../json-schema-positions';
 
-/**
- * - `valid` / `invalid`: the host compiled the schema and checked the input.
- * - `unsupported`: the host cannot enforce this schema (unknown dialect,
- *   uncompilable or asynchronous); the caller decides whether the upstream
- *   server may enforce it instead.
- * - `error`: evaluation itself failed; callers must refuse.
- */
 export type McpSchemaInputClassification =
   | 'valid'
   | 'invalid'
@@ -25,15 +18,12 @@ function record(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
 }
 
-/** MCP defaults to 2020-12; explicit older supported dialects keep their semantics. */
 function ajvForDialect(declared: unknown): Ajv | undefined {
   const dialect =
     typeof declared === 'string' ? declared.replace(/#$/, '') : declared;
   const options: Options = {
     allErrors: false,
     strict: false,
-    // Ajv logs unknown keywords in this mode but still throws for unknown formats.
-    // Vendor annotations are legal JSON Schema; do not print server-supplied text.
     strictSchema: 'log',
     logger: false,
     ownProperties: true,
@@ -62,13 +52,6 @@ function ajvForDialect(declared: unknown): Ajv | undefined {
   return ajv;
 }
 
-/**
- * ASCII punctuation PCRE allows escaping but the `u` regex flag rejects as an
- * identity escape. Left out: `-` (valid escaped inside a class, a range when
- * bare), `,` (`a{2\,3}` is literal in PCRE but a quantifier unescaped), and
- * `= ! : < >`, which unescaped could form group syntax such as `(?=` or read
- * as word boundaries in some flavors; those stay unsupported.
- */
 const PCRE_IDENTITY_ESCAPE = new Set('"#%&\';@_`~');
 class PatternCollision extends Error {}
 
@@ -85,18 +68,12 @@ function defineEntry(
   });
 }
 
-/** Rewrites `\X` to `X` for those characters only; escape pairs are consumed in order. */
 function normalizePattern(pattern: string): string {
   return pattern.replace(/\\([\s\S])/g, (escape: string, next: string) =>
     PCRE_IDENTITY_ESCAPE.has(next) ? next : escape,
   );
 }
 
-/**
- * Normalizes a `patternProperties` map: keys are patterns, values subschemas.
- * Two keys that normalize alike would silently drop one constraint, so that
- * throws `PatternCollision`.
- */
 function normalizePatternKeys(
   map: Record<string, unknown>,
 ): Record<string, unknown> {
@@ -110,7 +87,6 @@ function normalizePatternKeys(
   return out;
 }
 
-/** Normalizes the subschemas of a name-to-schema map; names stay as they are. */
 function normalizeSchemaMap(
   map: Record<string, unknown>,
 ): Record<string, unknown> {
@@ -131,16 +107,9 @@ function normalizeKeyword(key: string, value: unknown): unknown {
     return Array.isArray(value)
       ? value.map(normalizeSchema)
       : normalizeSchema(value);
-  // Instance data (`const`, `enum`, `default`, …) and unknown keywords.
   return value;
 }
 
-/**
- * Copies a schema with every `pattern` string and `patternProperties` key
- * normalized, walking schema positions only, as the Antigravity projection
- * does. Patterns still compile with the `u` flag, so no other escape changes
- * meaning; anything left unnormalized that fails to compile stays unsupported.
- */
 function normalizeSchema(value: unknown): unknown {
   if (!record(value)) return value;
   const copy: Record<string, unknown> = {};
@@ -149,11 +118,9 @@ function normalizeSchema(value: unknown): unknown {
   return copy;
 }
 
-/** Runs inside the bounded validation worker; inputs are JSON text. */
 export function classifyMcpSchemaInput(
   request: unknown,
 ): McpSchemaInputClassification {
-  // The host always sends JSON text; anything else is a failed evaluation.
   if (
     !record(request) ||
     typeof request.schema !== 'string' ||
@@ -171,7 +138,6 @@ export function classifyMcpSchemaInput(
   if (!record(schema) && typeof schema !== 'boolean') return 'unsupported';
   const ajv = ajvForDialect(record(schema) ? schema.$schema : undefined);
   if (!ajv) return 'unsupported';
-  // PCRE-style identity escapes such as `\_` mean the literal character.
   let compiled: unknown = schema;
   try {
     if (request.lenientPatterns === true) compiled = normalizeSchema(schema);
@@ -186,7 +152,6 @@ export function classifyMcpSchemaInput(
   } catch {
     return 'unsupported';
   }
-  // Async schemas and unresolved references cannot authorize a call.
   if ('$async' in check && check.$async) return 'unsupported';
   try {
     return check(input) === true ? 'valid' : 'invalid';

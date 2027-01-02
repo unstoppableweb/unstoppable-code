@@ -9,6 +9,7 @@ import {
 } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { promisify } from 'node:util';
+import { listLinuxProcesses } from './linux-process-list';
 
 const execFileAsync = promisify(execFile);
 
@@ -108,10 +109,11 @@ export interface SafeWorktreeRemovalRequest {
     checkoutPath: string,
     signal: AbortSignal,
   ) => Promise<SafeWorktreeRemoveResult>;
-  readonly pruneWorktrees?: (
+  readonly unregisterCheckout?: (
     repoPath: string,
+    checkoutPath: string,
     signal: AbortSignal,
-  ) => Promise<unknown>;
+  ) => Promise<SafeWorktreeRemoveResult>;
 }
 
 export interface WorktreeRemovalCoordinator {
@@ -139,10 +141,6 @@ function isErrnoException(error: unknown): error is NodeJS.ErrnoException {
   );
 }
 
-/**
- * Refuses option-like or NUL-containing worktree paths so no Git subcommand
- * can interpret a checkout path as a CLI flag.
- */
 export function refuseOptionLikeWorktreePath(worktreePath: string): void {
   const trimmed = worktreePath.trim();
   if (
@@ -155,11 +153,6 @@ export function refuseOptionLikeWorktreePath(worktreePath: string): void {
   }
 }
 
-/**
- * Resolves the worktree delete timeout from the first configured brand
- * `<PREFIX>_WORKTREE_DELETE_TIMEOUT_MS` variable within `[1s, 60m]`,
- * defaulting to 5 minutes (`DEFAULT_WORKTREE_DELETE_TIMEOUT_MS`).
- */
 export function getWorktreeDeleteTimeoutMs(
   env: Readonly<Record<string, string | undefined>> = process.env,
   envPrefixes: readonly string[] = [],
@@ -191,12 +184,6 @@ const defaultReparsePointFs: WorktreeReparsePointFs = {
   rm: (entryPath, options) => rm(entryPath, options),
 };
 
-/**
- * Removes symlinks and NTFS directory junctions under `directoryPath` on
- * Windows without following them. Git for Windows follows directory junctions
- * during `git worktree remove --force`, which can delete external targets
- * such as a shared pnpm store unless reparse points are stripped first.
- */
 export async function removeWindowsWorktreeReparsePoints(
   directoryPath: string,
   options: {
@@ -233,15 +220,6 @@ export async function removeWindowsWorktreeReparsePoints(
   }
 }
 
-function buildWindowsProcessListScript(): string {
-  return [
-    'Get-CimInstance Win32_Process | ForEach-Object {',
-    '  $command = [string]$_.CommandLine -replace "`r|`n|`t", " "',
-    '  Write-Output ("{0}`t{1}`t{2}" -f $_.ProcessId, $_.ParentProcessId, $command)',
-    '}',
-  ].join('\n');
-}
-
 async function readPosixProcessRows(
   pidOutput: string,
   readProcess: (pid: number) => Promise<string>,
@@ -275,9 +253,7 @@ async function readPosixProcessRows(
           parentPid: Number(match[2]),
           command,
         };
-      } catch {
-        // Process exited between PID snapshot and command read.
-      }
+      } catch {}
     }
   };
 
@@ -286,50 +262,17 @@ async function readPosixProcessRows(
   return rows.filter((row): row is ProcessRow => row !== undefined);
 }
 
-async function listSystemProcesses(
-  platform: NodeJS.Platform,
-): Promise<ProcessRow[]> {
-  if (platform === 'win32') {
-    const script = buildWindowsProcessListScript();
-    const { stdout } = await execFileAsync(
-      'powershell.exe',
-      ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', script],
-      {
-        windowsHide: true,
-        encoding: 'utf8',
-        timeout: PROCESS_LIST_TIMEOUT_MS,
-      },
-    );
-    return stdout
-      .split('\n')
-      .map((line) => line.trim())
-      .filter(Boolean)
-      .flatMap((line) => {
-        const [pid, parentPid, ...command] = line.split('\t');
-        return /^\d+$/.test(pid) && /^\d+$/.test(parentPid)
-          ? [
-              {
-                pid: Number(pid),
-                parentPid: Number(parentPid),
-                command: command.join('\t'),
-              },
-            ]
-          : [];
-      });
-  }
-
-  const { stdout } = await execFileAsync('ps', ['-axo', 'pid='], {
-    encoding: 'utf8',
-    timeout: PROCESS_LIST_TIMEOUT_MS,
-  });
-  return readPosixProcessRows(stdout, async (pid) => {
-    const result = await execFileAsync(
-      'ps',
-      ['-ww', '-p', String(pid), '-o', 'pid=,ppid=,command='],
-      { encoding: 'utf8', timeout: PROCESS_LIST_TIMEOUT_MS },
-    );
-    return result.stdout;
-  });
+async function listSystemProcesses(): Promise<ProcessRow[]> {
+  const readWithPs = (pidOutput: string): Promise<ProcessRow[]> =>
+    readPosixProcessRows(pidOutput, async (pid) => {
+      const result = await execFileAsync(
+        'ps',
+        ['-ww', '-p', String(pid), '-o', 'pid=,ppid=,command='],
+        { encoding: 'utf8', timeout: PROCESS_LIST_TIMEOUT_MS },
+      );
+      return result.stdout;
+    });
+  return listLinuxProcesses(readWithPs);
 }
 
 function descendantPids(
@@ -353,12 +296,8 @@ function descendantPids(
 function protectedPidsForProcess(
   rows: readonly ProcessRow[],
   currentPid: number,
-  platform: NodeJS.Platform,
 ): Set<number> {
-  const protectedPids =
-    platform === 'linux'
-      ? new Set<number>([currentPid])
-      : descendantPids(rows, currentPid);
+  const protectedPids = new Set<number>([currentPid]);
   const byPid = new Map(rows.map((row) => [row.pid, row]));
   let cursor = byPid.get(currentPid);
   while (
@@ -398,29 +337,20 @@ async function readLinuxProcessIdentity(
 function defaultKillProcess(pid: number, signal: NodeJS.Signals): void {
   try {
     process.kill(pid, signal);
-  } catch {
-    // Best effort: process may have exited between enumeration and signal.
-  }
+  } catch {}
 }
 
-async function defaultIsProcessAlive(
-  pid: number,
-  platform: NodeJS.Platform,
-): Promise<boolean> {
-  if (platform === 'linux') {
-    try {
-      const statText = await readFile(`/proc/${pid}/stat`, 'utf8');
-      const state = statText
-        .slice(statText.lastIndexOf(')') + 2)
-        .split(/\s+/)[0];
-      if (state === 'Z' || state === 'X') return false;
-    } catch (error) {
-      if (
-        isErrnoException(error) &&
-        (error.code === 'ENOENT' || error.code === 'ESRCH')
-      ) {
-        return false;
-      }
+async function defaultIsProcessAlive(pid: number): Promise<boolean> {
+  try {
+    const statText = await readFile(`/proc/${pid}/stat`, 'utf8');
+    const state = statText.slice(statText.lastIndexOf(')') + 2).split(/\s+/)[0];
+    if (state === 'Z' || state === 'X') return false;
+  } catch (error) {
+    if (
+      isErrnoException(error) &&
+      (error.code === 'ENOENT' || error.code === 'ESRCH')
+    ) {
+      return false;
     }
   }
   try {
@@ -433,7 +363,6 @@ async function defaultIsProcessAlive(
 
 async function resolveCleanupWorktreePaths(
   worktreePath: string,
-  platform: NodeJS.Platform,
   resolveRealPath: (path: string) => Promise<string> = realpath,
 ): Promise<string[]> {
   const absolutePath = resolve(worktreePath);
@@ -443,9 +372,7 @@ async function resolveCleanupWorktreePaths(
       resolveRealPath(dirname(absolutePath)),
     ]);
     const expectedPath = resolve(resolvedParent, basename(absolutePath));
-    const normalize = (value: string): string =>
-      platform === 'win32' ? value.toLowerCase() : value;
-    return normalize(resolvedPath) === normalize(expectedPath)
+    return resolvedPath === expectedPath
       ? Array.from(new Set([worktreePath, resolvedPath]))
       : [worktreePath];
   } catch {
@@ -457,14 +384,9 @@ function selectProcessesReferencingPath(
   rows: readonly ProcessRow[],
   worktreePaths: readonly string[],
   protectedPids: ReadonlySet<number>,
-  platform: NodeJS.Platform,
 ): number[] {
-  const normalize = (value: string): string =>
-    platform === 'win32' ? value.toLowerCase() : value;
-  const normalizedPaths = worktreePaths.map(normalize);
-  const referencesWorktree = (rawCommand: string): boolean => {
-    const command = normalize(rawCommand);
-    return normalizedPaths.some((candidate) => {
+  const referencesWorktree = (command: string): boolean => {
+    return worktreePaths.some((candidate) => {
       let offset = command.indexOf(candidate);
       while (offset >= 0) {
         const previous = command[offset - 1];
@@ -508,40 +430,33 @@ function defaultDelay(ms: number): Promise<void> {
   });
 }
 
-/**
- * Terminates processes referencing `worktreePath` before worktree removal,
- * mirroring Electron main's `terminateProcessesReferencingPath` policy.
- */
 export async function terminateProcessesReferencingPath(
   worktreePath: string,
   overrides: WorktreeProcessCleanupOps,
 ): Promise<number> {
-  const { platform } = overrides;
+  if (overrides.platform !== 'linux') return 0;
   const currentPid = overrides.currentPid ?? process.pid;
   const listProcesses =
     overrides.listProcesses ??
-    ((): Promise<readonly ProcessRow[]> => listSystemProcesses(platform));
+    ((): Promise<readonly ProcessRow[]> => listSystemProcesses());
   const protectedPids =
     overrides.protectedPids ??
     ((rows: readonly ProcessRow[]): ReadonlySet<number> =>
-      protectedPidsForProcess(rows, currentPid, platform));
+      protectedPidsForProcess(rows, currentPid));
   const kill = overrides.kill ?? defaultKillProcess;
   const isAlive =
     overrides.isAlive ??
-    ((pid: number): Promise<boolean> => defaultIsProcessAlive(pid, platform));
+    ((pid: number): Promise<boolean> => defaultIsProcessAlive(pid));
   const processIdentity =
     overrides.processIdentity ??
     ((pid: number): Promise<string | undefined> =>
-      platform === 'linux'
-        ? readLinuxProcessIdentity(pid)
-        : Promise.resolve(undefined));
+      readLinuxProcessIdentity(pid));
   const delay = overrides.delay ?? defaultDelay;
   const resolveRealPath = overrides.resolveRealPath ?? realpath;
 
   const rows = await listProcesses();
   const worktreePaths = await resolveCleanupWorktreePaths(
     worktreePath,
-    platform,
     resolveRealPath,
   );
   const owned = descendantPids(rows, currentPid);
@@ -549,20 +464,17 @@ export async function terminateProcessesReferencingPath(
     rows,
     worktreePaths,
     protectedPids(rows),
-    platform,
-  ).filter((pid) => platform !== 'linux' || owned.has(pid));
+  ).filter((pid) => owned.has(pid));
 
   if (pids.length === 0) return 0;
 
   const initialRows = new Map(rows.map((row) => [row.pid, row]));
   const initialIdentities = new Map(
     await Promise.all(
-      pids.map(
-        async (pid): Promise<[number, string | undefined]> => [
-          pid,
-          await processIdentity(pid),
-        ],
-      ),
+      pids.map(async (pid): Promise<[number, string | undefined]> => [
+        pid,
+        await processIdentity(pid),
+      ]),
     ),
   );
 
@@ -587,33 +499,31 @@ export async function terminateProcessesReferencingPath(
     }
   }
 
-  if (platform === 'linux') {
-    const deadline = Date.now() + 2_000;
-    for (let check = 0; ; check += 1) {
-      const alive: number[] = [];
-      for (const pid of pids) {
-        const initial = initialRows.get(pid);
-        const remaining = remainingRows.get(pid);
-        if (
-          initial &&
-          remaining &&
-          initial.command === remaining.command &&
-          (await isAlive(pid)) &&
-          (initialIdentities.get(pid) === undefined ||
-            initialIdentities.get(pid) === (await processIdentity(pid)))
-        ) {
-          alive.push(pid);
-        }
+  const deadline = Date.now() + 2_000;
+  for (let check = 0; ; check += 1) {
+    const alive: number[] = [];
+    for (const pid of pids) {
+      const initial = initialRows.get(pid);
+      const remaining = remainingRows.get(pid);
+      if (
+        initial &&
+        remaining &&
+        initial.command === remaining.command &&
+        (await isAlive(pid)) &&
+        (initialIdentities.get(pid) === undefined ||
+          initialIdentities.get(pid) === (await processIdentity(pid)))
+      ) {
+        alive.push(pid);
       }
-      if (alive.length === 0) break;
-      if (check >= EXIT_CHECK_COUNT || Date.now() >= deadline) {
-        throw new WorktreeProcessCleanupError(
-          `Worktree processes are still alive after termination (${alive.join(', ')}).`,
-          'WORKTREE_PROCESSES_ALIVE',
-        );
-      }
-      await delay(EXIT_CHECK_DELAY_MS);
     }
+    if (alive.length === 0) break;
+    if (check >= EXIT_CHECK_COUNT || Date.now() >= deadline) {
+      throw new WorktreeProcessCleanupError(
+        `Worktree processes are still alive after termination (${alive.join(', ')}).`,
+        'WORKTREE_PROCESSES_ALIVE',
+      );
+    }
+    await delay(EXIT_CHECK_DELAY_MS);
   }
 
   return pids.length;
@@ -652,9 +562,7 @@ async function findLinuxOwnedWriters(
         if (state === 'Z' || state === 'X' || !Number.isInteger(ppid)) return;
         parentByPid.set(pid, ppid);
         livePids.add(pid);
-      } catch {
-        // Process exited or unreadable.
-      }
+      } catch {}
     }),
   );
 
@@ -679,9 +587,7 @@ async function findLinuxOwnedWriters(
       ) {
         referencesTarget = true;
       }
-    } catch {
-      // Ignore vanished or inaccessible cwd.
-    }
+    } catch {}
 
     if (!referencesTarget) {
       try {
@@ -706,13 +612,9 @@ async function findLinuxOwnedWriters(
                 break;
               }
             }
-          } catch {
-            // Closed fd.
-          }
+          } catch {}
         }
-      } catch {
-        // Process exited or inaccessible fd dir.
-      }
+      } catch {}
     }
 
     if (referencesTarget) writers.push(pid);
@@ -721,10 +623,6 @@ async function findLinuxOwnedWriters(
   return writers;
 }
 
-/**
- * Verifies on Linux that no daemon-owned child processes still hold active
- * writers into `worktreePath` before or after removal.
- */
 export async function withLinuxWorktreeRemovalVerification<T>(
   worktreePath: string,
   remove: () => Promise<T>,
@@ -734,11 +632,7 @@ export async function withLinuxWorktreeRemovalVerification<T>(
   if (platform !== 'linux') return remove();
 
   const paths = (
-    await resolveCleanupWorktreePaths(
-      worktreePath,
-      platform,
-      overrides.resolveRealPath,
-    )
+    await resolveCleanupWorktreePaths(worktreePath, overrides.resolveRealPath)
   ).map((candidate) => resolve(candidate));
   const findWriters = overrides.findWriters ?? findLinuxOwnedWriters;
   const delay = overrides.delay ?? defaultDelay;
@@ -819,18 +713,6 @@ function createTimeoutSignal(
   };
 }
 
-/**
- * Coordinates safe worktree checkout removal for `core-daemon` without
- * importing Electron main:
- *  - serializes concurrent removals per repository (`withWorktreeRemovalLock`),
- *  - terminates processes referencing the checkout path,
- *  - verifies Linux daemon-owned writers before and after removal,
- *  - strips Windows symlinks/junctions before `git worktree remove --force`
- *    (and before any `rm` fallback) so Git for Windows cannot traverse into
- *    external targets such as a shared pnpm store,
- *  - bounds removal by `getWorktreeDeleteTimeoutMs` with post-timeout
- *    completion detection, and prunes stale worktree admin entries.
- */
 export function createWorktreeRemovalCoordinator(
   defaults: WorktreeRemovalCoordinatorOptions,
 ): WorktreeRemovalCoordinator {
@@ -902,10 +784,7 @@ export function createWorktreeRemovalCoordinator(
         defaults.onProcessCleanupWarning?.(checkoutPath, error);
       });
 
-      const removeCheckout = async (): Promise<void> => {
-        // Must succeed before Git (or fallback rm) touches the checkout, so
-        // Git for Windows cannot traverse directory junctions into external
-        // targets such as a shared pnpm store.
+      const removeCheckout = async (): Promise<boolean> => {
         await removeReparsePoints(checkoutPath);
 
         const resolvedCheckout = resolve(repoPath, checkoutPath);
@@ -953,24 +832,32 @@ export function createWorktreeRemovalCoordinator(
               ? removeError
               : new Error(String(removeError));
           }
-          // Re-verify no reparse points remain before fallback directory rm.
           await removeReparsePoints(checkoutPath);
           await removeDirectoryFallback(checkoutPath);
         }
+        return !removeSucceeded;
       };
 
-      await verifyLinuxRemoval(checkoutPath, removeCheckout);
-
-      if (request.pruneWorktrees) {
-        const { signal: pruneSignal, cleanup: cleanupPrune } =
-          createTimeoutSignal(GIT_PRUNE_TIMEOUT_MS, request.parentSignal);
-        try {
-          await request
-            .pruneWorktrees(repoPath, pruneSignal)
-            .catch(() => undefined);
-        } finally {
-          cleanupPrune();
-        }
+      const isLeftToUs = await verifyLinuxRemoval(checkoutPath, removeCheckout);
+      if (
+        isLeftToUs &&
+        request.unregisterCheckout &&
+        (await isMissingPath(resolve(repoPath, checkoutPath)))
+      ) {
+        const unregister = createTimeoutSignal(
+          GIT_PRUNE_TIMEOUT_MS,
+          request.parentSignal,
+        );
+        await request
+          .unregisterCheckout(repoPath, checkoutPath, unregister.signal)
+          .then(({ exitCode }) => exitCode, String)
+          .then((failure) => {
+            if (failure !== 0)
+              process.stderr.write(
+                `${JSON.stringify({ level: 'warn', message: 'Git did not free the registration of a removed checkout', error: failure })}\n`,
+              );
+          })
+          .finally(unregister.cleanup);
       }
     });
   }

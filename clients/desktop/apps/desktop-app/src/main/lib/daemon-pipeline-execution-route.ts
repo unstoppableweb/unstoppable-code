@@ -1,10 +1,7 @@
 import { corePipelineExecutionSourceUnavailableError } from '@canopy/core-runtime/node/pipeline';
 import { CanopyOperationError } from '@canopy/core-runtime';
 import type {
-  CorePipelineAdvisorGetResult,
-  CorePipelineAdvisorListResult,
   CorePipelineExecutionGetResult,
-  CorePipelineExecutionListParams,
   CorePipelineExecutionListResult,
   CorePipelineExecutionLogLocator,
   CorePipelineExecutionLogReadResult,
@@ -47,36 +44,6 @@ function requirePipelineRead<T>(
   return result.data;
 }
 
-export async function getPipelineAdvisorInDaemon(
-  executionId: string,
-  options?: { readonly signal?: AbortSignal },
-): Promise<CorePipelineAdvisorGetResult> {
-  return requirePipelineRead(
-    await runQueryOnDaemon('core.pipeline.execution.advisor.get', (session) =>
-      options?.signal
-        ? session.query(
-            'core.pipeline.execution.advisor.get',
-            { executionId },
-            { signal: options.signal },
-          )
-        : session.query('core.pipeline.execution.advisor.get', { executionId }),
-    ),
-  );
-}
-
-export async function listPipelineAdvisorsInDaemon(
-  executionIds?: string[],
-): Promise<CorePipelineAdvisorListResult> {
-  return requirePipelineRead(
-    await runQueryOnDaemon('core.pipeline.execution.advisor.list', (session) =>
-      session.query(
-        'core.pipeline.execution.advisor.list',
-        executionIds ? { executionIds } : {},
-      ),
-    ),
-  );
-}
-
 export async function getPipelineExecutionInDaemon(
   executionId: string,
 ): Promise<
@@ -88,14 +55,12 @@ export async function getPipelineExecutionInDaemon(
   );
 }
 
-export async function listPipelineExecutionSummariesInDaemon(
-  params: CorePipelineExecutionListParams = {},
-): Promise<
+export async function listPipelineExecutionSummariesInDaemon(): Promise<
   | { readonly served: true; readonly data: CorePipelineExecutionListResult }
   | { readonly served: false }
 > {
   return runQueryOnDaemon('core.pipeline.execution.list', (session) =>
-    session.query('core.pipeline.execution.list', params),
+    session.query('core.pipeline.execution.list', {}),
   );
 }
 
@@ -196,12 +161,6 @@ export async function listQueuedPipelineExecutionsInDaemon(
   );
 }
 
-/**
- * CAN-9910 W623: `pipelines:list-queued-executions` on core-daemon, which
- * writes the hook queue and lists only the entries its ledger still holds as
- * queued. Fail closed: an unserved session is a typed refusal, never a list
- * read from main.
- */
 export async function listQueuedPipelineExecutions(): Promise<
   CorePipelineExecutionQueuedListResult['entries']
 > {
@@ -259,8 +218,6 @@ export async function listWorktreePipelinesInDaemon(
   );
 }
 
-// The dispatcher admits these queries under core.pipeline.execution.read.
-// An unserved session is a typed refusal, never permission to read in main.
 function bindRead<P, T>(
   send: (params: P) => Promise<{ served: true; data: T } | { served: false }>,
 ): (params: P) => Promise<T> {

@@ -19,12 +19,10 @@ import type {
 } from '@canopy/protocol/settings/organization';
 import { useSettingsPrivacy } from '../host';
 
-/** Class tokens joined without stray whitespace when one is empty. */
 function joinClasses(...classes: string[]): string {
   return classes.filter(Boolean).join(' ');
 }
 
-/** Select value for the everyone grant; member ids are UUIDs, so it cannot collide. */
 const ORGANIZATION_OPTION = 'organization';
 
 export function principalKey(principal: OrgProjectGrantPrincipal): string {
@@ -147,7 +145,6 @@ export function TeamProjectsGrantsEditor({
                   <p className="fg-secondary">Includes people who join later</p>
                 )}
               </div>
-              {/* The everyone grant is never listed by default: members add it themselves. */}
               {!everyone && (
                 <ChoiceField
                   label="Listed by default"

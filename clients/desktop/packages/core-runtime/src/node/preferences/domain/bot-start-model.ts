@@ -7,9 +7,6 @@ import type {
   PersonalGatewayLane,
 } from '@canopy/protocol/models';
 
-/** Shared by actual Bot starts and the daemon's read-only Agent preview.
- * Only a start may provide a resolver that remembers the lane or repairs it.
- */
 export async function decideBotStartModel(
   configured: string,
   facts: {

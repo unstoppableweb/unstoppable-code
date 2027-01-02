@@ -24,7 +24,6 @@ import {
 
 const noop = (): void => undefined;
 
-// A stand-in screenshot (the lab has no network).
 const SHOT = `data:image/svg+xml;utf8,${encodeURIComponent(
   '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48"><rect width="48" height="48" fill="#6b8cae"/><circle cx="16" cy="18" r="6" fill="#f1d7c1"/><path d="M0 48l16-16 10 10 8-8 14 14z" fill="#2f3e57"/></svg>',
 )}`;
@@ -51,7 +50,6 @@ function steeringRequest(request: string, sender: string): string {
   return `<system_instruction>A managed subordinate (${sender}) requested steering. <subordinate_request>${request}</subordinate_request></system_instruction>`;
 }
 
-/** The row inside the list it always ships in. */
 function RowList({
   children,
   drawer = false,
@@ -620,7 +618,6 @@ const CORNER_CASES: readonly ActionsCase[] = [
   ],
 ];
 
-/** A bubble-sized frame so the corner badges and footer sit as they ship. */
 function BubbleFrame({
   children,
   revealed = false,
@@ -726,6 +723,9 @@ export function QueuedMessageReasonSpecimen(): JSX.Element {
         <SpecimenCell label="Host reason: background work">
           <QueuedMessageReason waitingReason="background_work" />
         </SpecimenCell>
+        <SpecimenCell label="Host reason: what pays for the chat changed">
+          <QueuedMessageReason waitingReason="billing_check" />
+        </SpecimenCell>
         <SpecimenCell label="Inline in a row: one line, full text on hover">
           <div className="flex w-56 min-w-0">
             <QueuedMessageReason
@@ -741,6 +741,30 @@ export function QueuedMessageReasonSpecimen(): JSX.Element {
               layout="inline"
             />
           </div>
+        </SpecimenCell>
+        <SpecimenCell label="Host reason: the Settings variables cannot be read">
+          <QueuedMessageReason waitingReason="settings_variables" />
+        </SpecimenCell>
+        <SpecimenCell label="Host reason: the gateway settings cannot be read">
+          <QueuedMessageReason waitingReason="gateway_settings" />
+        </SpecimenCell>
+        <SpecimenCell label="Host reason: the agent's login cannot be checked">
+          <QueuedMessageReason waitingReason="sign_in_check" />
+        </SpecimenCell>
+        <SpecimenCell label="Host reason: the worktree is still being created">
+          <QueuedMessageReason waitingReason="worktree_setup" />
+        </SpecimenCell>
+        <SpecimenCell label="Host reason: no model chosen">
+          <QueuedMessageReason waitingReason="model_needed" />
+        </SpecimenCell>
+        <SpecimenCell label="Host reason: the chat is set to Claude Code or Auto">
+          <QueuedMessageReason waitingReason="terminal_view" />
+        </SpecimenCell>
+        <SpecimenCell label="Host reason: Claude's terminal is in a turn">
+          <QueuedMessageReason waitingReason="terminal_turn" />
+        </SpecimenCell>
+        <SpecimenCell label="Host reason: plan mode can't use the MCP servers">
+          <QueuedMessageReason waitingReason="plan_mode" />
         </SpecimenCell>
         <SpecimenCell label="Host reason: held after a restart, sender named">
           <QueuedMessageReason
@@ -848,7 +872,6 @@ const UNSAVED_EDITS = [
   },
 ];
 
-/** A cleared edit, kept as empty text: Restore has nothing to put back. */
 const CLEARED_EDITS = [{ id: 'entry-2', text: '' }];
 
 const UNCONFIRMED_EDITS = [
@@ -859,10 +882,6 @@ const UNCONFIRMED_EDITS = [
   },
 ];
 
-/**
- * A queued message's edit that wasn't saved (CAN-6799), the same on every
- * host since CAN-6801 gave the web Restore.
- */
 export function UnsavedMessageEditsSpecimen(): JSX.Element {
   return (
     <SpecimenPanel title="Unsaved edit: another client's Stop cancelled the message during the edit">

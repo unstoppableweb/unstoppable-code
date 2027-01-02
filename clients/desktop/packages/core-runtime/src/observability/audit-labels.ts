@@ -14,7 +14,7 @@ export function labelForEventType(eventType: AgentAuditEventType): string {
     case 'standalone_chat':
       return `${CHAT_LABEL} ${CHAT_UNIT_LABEL}`;
     case 'app_advisor':
-      return ORCHESTRATOR_LABEL;
+      return 'Bots';
     case 'pipeline_editor':
       return 'Workflow Editor';
     case 'pipeline_agent_turn':
@@ -60,15 +60,12 @@ export function labelForEventType(eventType: AgentAuditEventType): string {
   }
 }
 
-/**
- * Both names of a renamed audit target. Persisted entries keep the label they
- * were written with, so history search matches either the old or the current
- * name for every entry of that type.
- */
 export function renamedLabelsForEventType(
   eventType: AgentAuditEventType,
 ): readonly string[] {
   switch (eventType) {
+    case 'app_advisor':
+      return [ORCHESTRATOR_LABEL, 'Bots'];
     case 'pipeline_editor':
       return ['Pipeline Editor', 'Workflow Editor'];
     case 'pipeline_agent_turn':

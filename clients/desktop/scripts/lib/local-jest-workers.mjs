@@ -8,10 +8,8 @@ import {
 export const LOCAL_JEST_MAX_WORKERS_ENV = 'CANOPY_DEV_JEST_MAX_WORKERS';
 export const DEFAULT_LOCAL_JEST_MAX_WORKERS = 6;
 export const DEFAULT_CI_ROOT_JEST_MAX_WORKERS = 6;
-// Budget half of available host memory, allowing 1 GiB per Jest worker.
 const AVAILABLE_MB_PER_WORKER = 2048;
 
-/** Leave CI's existing worker selection unchanged for shared callers (such as web Jest). */
 export function getLocalJestMaxWorkers({
   env = process.env,
   cores = availableParallelism,
@@ -44,12 +42,6 @@ export function getLocalJestMaxWorkers({
   );
 }
 
-/**
- * Cap root Jest workers in CI to half the runner's vCPUs (at most 6), giving
- * 4 workers on 8-vCPU runners so concurrent daemon-spawning goldens do not
- * starve each other's event loops on 4 physical cores (CAN-9907). Local runs
- * keep `getLocalJestMaxWorkers` unchanged.
- */
 export function getRootJestMaxWorkers({
   env = process.env,
   cores = availableParallelism,
@@ -86,8 +78,6 @@ function applyJestWorkerCap(args, limit, options) {
       ? Number(value.replace(/%$/, ''))
       : NaN;
     if (!Number.isSafeInteger(numeric) || numeric < 1) {
-      // Jest accepts parseInt prefixes and some short/dashed spellings can
-      // defeat a later CLI cap. Reject malformed values before launching it.
       throw new Error(
         'Jest maxWorkers must be a positive integer or percentage.',
       );
@@ -146,8 +136,6 @@ function applyJestWorkerCap(args, limit, options) {
     } else if (/^-w.+/.test(argument)) {
       lowerRequestedLimit(argument.slice(2));
     } else if (/^-[^-].+/.test(optionName) && /[wi]/i.test(optionName)) {
-      // Yargs expands groups such as -uw32 before resolving worker options;
-      // its alias precedence can defeat a later long-form cap.
       throw new Error(
         'Grouped Jest short options containing w or i are unsupported. Use separate --maxWorkers and --runInBand options.',
       );
@@ -158,12 +146,10 @@ function applyJestWorkerCap(args, limit, options) {
   return [...result, ...executionOptions()];
 }
 
-/** Explicit CLI caps also bound Jest's listTests haste-map pool. */
 export function withLocalJestWorkerCap(args, options) {
   return applyJestWorkerCap(args, getLocalJestMaxWorkers(options), options);
 }
 
-/** Applies the local budget locally and the half-vCPU cap to root Jest in CI. */
 export function withRootJestWorkerCap(args, options) {
   return applyJestWorkerCap(args, getRootJestMaxWorkers(options), options);
 }

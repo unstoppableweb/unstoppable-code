@@ -172,6 +172,10 @@ export const globalShortcut = {
   isRegistered: (): boolean => false,
 };
 
+export const utilityProcess = {
+  fork: (): EventEmitter => new EventEmitter(),
+};
+
 export const systemPreferences = {
   askForMediaAccess: (): Promise<boolean> => Promise.resolve(true),
   getMediaAccessStatus: (): string => 'granted',

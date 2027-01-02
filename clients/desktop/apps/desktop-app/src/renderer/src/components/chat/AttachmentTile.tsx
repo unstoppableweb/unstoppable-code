@@ -4,17 +4,11 @@ import { ComposerAttachmentSurface } from '@canopy/ui-shared/components';
 import { CloseIcon } from '@canopy/ui-shared/icons/AppIcons';
 import { POSTHOG_REPLAY_BLOCK_CLASS } from '@canopy/desktop-instrumentation/posthog-replay-privacy';
 
-/**
- * The corner remove button every tile in the composer's attachment strip
- * shares, in the chat bubbles' corner-badge chrome. It shows while its tile
- * is hovered or focused (the tile is the `group`).
- */
 export function AttachmentTileRemoveButton({
   label,
   onRemove,
   testId,
 }: {
-  /** What is removed, for the accessible name (`Remove <label>`). */
   readonly label: string;
   readonly onRemove: () => void;
   readonly testId?: string;
@@ -32,10 +26,6 @@ export function AttachmentTileRemoveButton({
   );
 }
 
-/**
- * Any other attachment (a file, a code selection): a card with a glimpse of
- * its content above its name.
- */
 export function AttachmentCardTile({
   kind,
   preview,
@@ -43,19 +33,13 @@ export function AttachmentCardTile({
   name,
   badge,
 }: {
-  /** `file` or `selection`, for automation and styling hooks. */
   readonly kind: 'file' | 'selection';
-  /** Its first lines, its type's icon, or nothing while it loads. */
   readonly preview: ReactNode;
   readonly icon: ReactNode;
   readonly name: string;
-  /** A short state beside the name (`stale`, `unsaved`). */
   readonly badge?: ReactNode;
 }): JSX.Element {
   return (
-    // Spans, so a tile can also be the face of a button (a code selection).
-    // The edge matches the image tiles' beside it. The 12px corner is the
-    // composer box's 20px less the strip's 8px inset, so the arcs nest.
     <ComposerAttachmentSurface kind={kind}>
       <span className="flex min-h-0 flex-1 items-center justify-center overflow-hidden">
         {preview}
@@ -69,8 +53,6 @@ export function AttachmentCardTile({
   );
 }
 
-/** A text glimpse for a card: its first lines, in the code face, blocked from
- * session replay. */
 export function AttachmentTextPreview({
   text,
 }: {

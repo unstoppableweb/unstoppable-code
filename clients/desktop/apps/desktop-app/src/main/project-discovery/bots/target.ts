@@ -21,7 +21,8 @@ import {
 } from '../../bots/bot-effect-admission';
 import {
   ADVISOR_ACCESS_DISABLED,
-  ADVISOR_ACCESS_DISABLED_MESSAGE,
+  advisorAccessDisabledMessage,
+  advisorOwnerUnknownMessage,
   decideAppAdvisorAccessForCaller,
 } from '../../lib/app-advisor-project-agent-access';
 import {
@@ -50,16 +51,11 @@ export interface BotAccessContext {
   gate: { allowed: true };
 }
 
-/**
- * The project agent whose access gates bot targets, or null when none does:
- * a Bot itself, and pipeline runs that no project agent started.
- */
 export function botAccessAgent(
   caller: ProjectDiscoveryCaller,
 ): { projectId: string; worktreeId: string } | null {
   if (caller.kind === 'app_advisor') return null;
   if (caller.kind === 'pipeline') {
-    // A Bot origin has no project-agent setting.
     return caller.agentOrigin && !isBotProjectId(caller.agentOrigin.projectId)
       ? {
           projectId: caller.agentOrigin.projectId,
@@ -70,10 +66,6 @@ export function botAccessAgent(
   return { projectId: caller.projectId, worktreeId: caller.worktreeId };
 }
 
-/**
- * Advisor is never evaluated by the project-agent setting, nor is a
- * user-originated pipeline run; an agent-originated one is gated by its agent.
- */
 async function assertGate(caller: ProjectDiscoveryCaller): Promise<void> {
   const agent = botAccessAgent(caller);
   if (!agent) return;
@@ -82,12 +74,11 @@ async function assertGate(caller: ProjectDiscoveryCaller): Promise<void> {
     throw new DiscoveryError(
       ADVISOR_ACCESS_DISABLED,
       decision.reason === 'owner_unknown'
-        ? 'The project owner could not be determined. Orchestrator bot actions are unavailable until the owner can be verified.'
-        : ADVISOR_ACCESS_DISABLED_MESSAGE,
+        ? advisorOwnerUnknownMessage()
+        : advisorAccessDisabledMessage(),
     );
 }
 
-/** Gate before cursor lookup or bot storage, draining queued account changes. */
 export async function requireBotAccess(
   caller: ProjectDiscoveryCaller,
 ): Promise<BotAccessContext> {
@@ -109,16 +100,14 @@ export async function requireBotAccess(
       'cursor_context_changed',
       'This bot context changed. Restart the request.',
     );
-  // Do not allow a transient unknown owner to pass a later successful probe.
   if (owner?.kind === 'unknown')
     throw new DiscoveryError(
       ADVISOR_ACCESS_DISABLED,
-      'The project owner could not be determined. Orchestrator bot actions are unavailable until the owner can be verified.',
+      advisorOwnerUnknownMessage(),
     );
   return { accountEpoch, caller, owner, gate: { allowed: true } };
 }
 
-/** Shared by counts, enumeration and every explicit bot target. */
 export function isBotTaskEligible(entry: CoworkWorkEntryData): boolean {
   return isBotTaskId(entry.id);
 }
@@ -146,8 +135,6 @@ export async function resolveBotReadBinding(
     return await bindBotRead(action, admission);
   } catch (error) {
     if (!(error instanceof DiscoveryError)) throw error;
-    // An existence answer must not outlive the caller's access: a caller
-    // revoked during the read gets the same refusal as at the first check.
     await admitBotEffect(admission, () => undefined);
     throw error;
   }
@@ -186,8 +173,6 @@ async function bindBotRead(
       (action.taskId !== BOT_PRIMARY_SCOPE_ID && !entry)
     )
       throw new DiscoveryError('not_found', 'Task was not found.');
-    // Every Bot's home holds its Primary and the chat tabs a person added
-    // beside it (owner decision 2026-12-03); the tab must be live below.
     const snapshot = await readTaskRuntimeSnapshot(
       bot.projectId,
       address.taskId,
@@ -207,8 +192,6 @@ async function bindBotRead(
         worktreeId: address.taskId,
         chatId: tab.id,
       },
-      tab,
-      snapshot,
       row,
       turnOutcomes: chatTurnOutcomes(tab),
     };

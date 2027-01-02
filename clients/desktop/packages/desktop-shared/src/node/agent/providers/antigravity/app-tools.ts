@@ -1,8 +1,7 @@
 import { randomBytes, randomUUID } from 'node:crypto';
-import type { McpServer } from '@agentclientprotocol/sdk';
+import type { McpServer } from '@agentclientprotocol/sdk/unstable';
 import {
   CANOPY_INJECTED_TOOL_REGISTRY,
-  isCodeGraphInjectedToolKey,
   isLedgerInjectedToolKey,
 } from '@canopy/execution-engine/lib/canopy-injected-tools';
 import { CANOPY_INJECTED_TOOL_SURFACE_ALLOWLISTS } from '@canopy/execution-engine/lib/canopy-injected-tool-surfaces';
@@ -20,29 +19,17 @@ import type { LedgerChatToolsSession } from '@canopy/execution-engine/node/ledge
 export interface AntigravityAppTools {
   servers: McpServer[];
   instructions: string;
-  /** What the route may list after every gate; the session adds its modes. */
   grants: Pick<
     EffectiveCapabilityGrants,
-    | 'toolSurface'
-    | 'appTools'
-    | 'codeGraph'
-    | 'feed'
-    | 'deferredTools'
-    | 'delegation'
+    'toolSurface' | 'appTools' | 'feed' | 'deferredTools' | 'delegation'
   >;
   close: () => void;
 }
 
-/**
- * Names of the app-tool MCP servers a Google chat turn delivers. The native
- * tool gate admits only these and selected extension servers, so the turn
- * lists them from this same helper before the runtime opens.
- */
 export function antigravityAppToolServerNames(): { main: string; ui: string } {
   return cursorCanopyMcpServerNames();
 }
 
-/** The runtime opener allows routed MCP calls; gate the actual host effect here. */
 export async function openAntigravityAppTools(input: {
   sessionKey: string;
   options: AgentSessionOptions;
@@ -52,11 +39,7 @@ export async function openAntigravityAppTools(input: {
   stopTurn: () => void;
   onAwaitingUser: () => void;
   ownsSessionResources: () => boolean;
-  /** The session passed the code graph exposure gate (worktree chats only). */
-  codeGraphToolsAdvertised: boolean;
-  /** The chat allows deferred Search/Load; a Load restarts the turn. */
   deferredToolsAllowed: boolean;
-  /** Feed tools the session opened once; null when its gate refused them. */
   ledgerTools: LedgerChatToolsSession | null;
   delegation?: {
     session: ProviderManagedDelegationSession;
@@ -88,8 +71,6 @@ export async function openAntigravityAppTools(input: {
   };
   const worktree = toolSurface === 'antigravity-acp';
   const delegation = worktree ? input.delegation : undefined;
-  // Cowork routes never list Feed or graph tools; the allowlist refuses them.
-  const codeGraph = worktree && input.codeGraphToolsAdvertised;
   const ledgerTools = worktree ? input.ledgerTools : null;
   const authorize = async (
     tool: string,
@@ -129,9 +110,7 @@ export async function openAntigravityAppTools(input: {
       projectId: options.projectId,
       worktreeId: options.worktreeId,
       chatId: options.chatId,
-      // A chat tab's own turns: the Bot mode gate reads them (CAN-10162 C4).
       chatTurn: true,
-      // CAN-8019: the automation turn's republish context.
       ...artifactRepublishRuntimeFields(options),
       interfaceTools: options.interfaceTools ?? [],
       cwd: options.cwd,
@@ -144,7 +123,6 @@ export async function openAntigravityAppTools(input: {
       hookHandler: () => undefined,
       turnSignal: signal,
       toolSurface,
-      codeGraphToolsAdvertised: codeGraph,
       deferredToolsAllowed: input.deferredToolsAllowed,
       ...(ledgerTools ? { ledgerTools } : {}),
       autoArchiveAvailable: true,
@@ -199,41 +177,47 @@ export async function openAntigravityAppTools(input: {
     });
     signal.addEventListener('abort', close, { once: true });
     signal.throwIfAborted();
+    const access = proxy.getCanopyWorktreeRouteAccess?.(input.sessionKey);
     return {
       servers: [
         {
           type: 'http',
           name: names.main,
           url: proxy.getCanopyWorktreeMcpUrl(input.sessionKey),
-          headers: [{ name: 'Authorization', value: `Bearer ${token}` }],
+          headers: [
+            {
+              name: 'Authorization',
+              value: access?.mainAuthorization ?? `Bearer ${token}`,
+            },
+          ],
         },
         {
           type: 'http',
           name: names.ui,
           url: proxy.getCanopyWorktreeUiMcpUrl(input.sessionKey),
-          headers: [{ name: 'Authorization', value: `Bearer ${token}` }],
+          headers: [
+            {
+              name: 'Authorization',
+              value: access?.uiAuthorization ?? `Bearer ${token}`,
+            },
+          ],
         },
       ],
       grants: {
         toolSurface,
         appTools: CANOPY_INJECTED_TOOL_SURFACE_ALLOWLISTS[toolSurface].filter(
           (key) =>
-            (codeGraph || !isCodeGraphInjectedToolKey(key)) &&
             (ledgerTools !== null || !isLedgerInjectedToolKey(key)) &&
             (input.deferredToolsAllowed ||
               (key !== 'search_deferred_tools' &&
                 key !== 'load_deferred_tools')),
         ),
-        codeGraph,
         feed: ledgerTools !== null,
         deferredTools: input.deferredToolsAllowed,
         delegation: delegation !== undefined,
       },
       instructions: [
-        `Use the supplied ${names.main} MCP tools for app operations. SearchActions describes supported actions before DispatchAction. Use ${names.ui} AskUserQuestion when you need a user decision. Tool descriptions define the available scope and required arguments.`,
-        ...(codeGraph
-          ? host.tools.buildCodeGraphToolPromptLines('antigravity')
-          : []),
+        `Use the supplied ${names.main} MCP tools for app operations. ${access?.servesActions === false ? '' : 'SearchActions describes supported actions before DispatchAction. '}Use ${names.ui} AskUserQuestion when you need a user decision. Tool descriptions define the available scope and required arguments.`,
         ledgerTools?.systemPrompt(),
         ledgerTools && input.planMode
           ? host.tools.buildLedgerPlanModeInstruction('antigravity')

@@ -1,9 +1,12 @@
 import { randomUUID } from 'node:crypto';
-import { cp, lstat, mkdir, readdir, rename, rm } from 'node:fs/promises';
+import { cp, lstat, mkdir, readdir, rename, rm, rmdir } from 'node:fs/promises';
 import type { Dirent } from 'node:fs';
 import { dirname, join } from 'node:path';
+import { renameWithRetry } from './atomic-file';
+import { errorKindForLog } from './error-properties';
+import { logMainProcessWarn } from './main-process-logging';
 import { isErrnoException } from './type-guards';
-import type { ArchivePayloadCopyEntry } from '../archive/archive-io-protocol';
+import type { ArchivePayloadCopyEntry } from '@canopy/core-runtime/node/archive/io/archive-io-protocol';
 
 export type ArchivedWorkspaceRootCopyExecutor = (args: {
   sourceRoots: readonly string[];
@@ -69,6 +72,27 @@ async function repositoryEntries(path: string): Promise<string[]> {
     );
   }
   return readdir(path);
+}
+
+export async function moveWorkspaceRootBack(
+  source: string,
+  destination: string,
+): Promise<boolean> {
+  for (const folder of ['repos', '.']) {
+    const from = join(source, folder);
+    if (!(await entryExists(from))) continue;
+    const names = await repositoryEntries(from);
+    await mkdir(join(destination, folder), { recursive: true });
+    for (const name of names) {
+      const target = join(destination, folder, name);
+      if (await entryExists(target)) continue;
+      await renameWithRetry(join(from, name), target).catch((error: unknown) =>
+        logMainProcessWarn('Archived file not moved', errorKindForLog(error)),
+      );
+    }
+    if ((await repositoryEntries(from)).length === 0) await rmdir(from);
+  }
+  return !(await entryExists(source));
 }
 
 export async function restoreArchivedWorkspaceRootPayload(args: {
@@ -181,10 +205,6 @@ export async function captureArchivedWorkspaceRootPayload(args: {
       await copyArchivedWorkspaceRootEntries({
         source,
         destination: stagedDestination,
-        // Child Git worktrees have their own archival lifecycle. The root .git
-        // entry is also host-specific and must never be installed into a
-        // restored checkout; unmanaged entries under repos/ remain
-        // user-visible payload.
         exclude: new Set(['repos', '.git']),
       });
       await copyArchivedWorkspaceRootEntries({

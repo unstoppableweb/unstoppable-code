@@ -20,13 +20,6 @@ const deviceConnectSchema = aiGatewayConnectSchema.extend({
   expectedOrganizationId: z.uuid(),
 });
 
-/**
- * The device AI gateway behind the settings client contract, so the shared
- * gateway editor and setup run unchanged while the account names no Personal
- * organization. Only the Personal gateway operations answer. Cloud chat keys
- * answer 404, the documented "cloud keys off" signal, so that section stays
- * hidden. Everything else is unauthenticated, as it is signed out.
- */
 export function createDeviceAiGatewaySettingsClient(): AccountOrganizationSettingsClient {
   const api = window.api.localModelGateway;
 
@@ -65,7 +58,6 @@ export function createDeviceAiGatewaySettingsClient(): AccountOrganizationSettin
         if (!parsed.success)
           throw new SettingsOperationError({ code: 'failed' });
         const gateway = await settle(api.update(parsed.data));
-        // The update answers the strict config alone; its kind is read beside.
         const { gatewayKind } = await api.read();
         return { gateway, gatewayKind: gatewayKind ?? null };
       }
@@ -102,7 +94,6 @@ export function createDeviceAiGatewaySettingsClient(): AccountOrganizationSettin
       return result;
     },
     subscribe(): () => void {
-      // The device gateway has no hosted feed.
       return () => undefined;
     },
   };

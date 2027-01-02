@@ -6,9 +6,10 @@ import {
   BuildStorageStartupRefused,
   buildStorageRefusalDiagnostic,
 } from '@canopy/core-runtime/node/build-storage-startup';
+import { pinDataDirectoryOverrides } from '@canopy/core-runtime/node/secure-data-dir';
 
-// Refuse before import-time services can turn maintenance into a crash dialog.
 try {
+  pinDataDirectoryOverrides(process.env);
   getCanopyDataDir();
 } catch (error) {
   if (!(error instanceof BuildStorageStartupRefused)) throw error;

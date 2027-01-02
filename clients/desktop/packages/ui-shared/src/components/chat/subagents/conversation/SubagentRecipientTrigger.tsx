@@ -21,14 +21,12 @@ export interface SubagentRecipientTriggerProps {
   readonly buttonRef?: Ref<HTMLButtonElement>;
 }
 
-/** The compact To capsule in the subagent composer. */
 export function SubagentRecipientTrigger({
   recipient,
   open,
   onClick,
   buttonRef,
 }: SubagentRecipientTriggerProps): JSX.Element {
-  // Named "Send to <title>" from the masked title, so no attribute records it.
   const sendToId = useId();
   const titleId = useId();
   return (

@@ -20,7 +20,6 @@ const posix =
     ? describe
     : describe.skip;
 
-/** Accepts only `present`, recording every candidate it was asked about. */
 function probeFor(present: readonly string[]): {
   probe: ExecutableProbe;
   asked: string[];
@@ -50,7 +49,6 @@ describe('isBareCommand', () => {
     ['win32', '', false],
     ['win32', 'g\0it', false],
     ['linux', 'git', true],
-    // POSIX names may contain backslashes and colons.
     ['linux', 'a\\b:c', true],
     ['linux', './git', false],
     ['linux', 'bin/git', false],
@@ -82,9 +80,6 @@ describe('searchDirectories', () => {
     ]);
   });
 
-  // libuv v1.51 `src/win/process.c` `search_path`: a quoted entry runs to its
-  // closing quote, then to the next `;`; one leading and one trailing quote
-  // are then removed.
   it.each<[string, string, string[]]>([
     ['a double-quoted entry containing ;', '"C:\\a;b";C:\\c', ['C:\\a;b', 'C:\\c']], // prettier-ignore
     ['a single-quoted entry containing ;', "'C:\\a;b';C:\\c", ['C:\\a;b', 'C:\\c']], // prettier-ignore
@@ -128,7 +123,6 @@ describe('resolveBareCommand', () => {
       probe,
     );
     expect(found).toBe('D:\\Git\\git.exe');
-    // A name without an extension is never tried as-is; relative entries never.
     expect(asked).toEqual([
       'C:\\Windows\\System32\\git.com',
       'C:\\Windows\\System32\\git.exe',
@@ -160,8 +154,6 @@ describe('resolveBareCommand', () => {
     expect(asked).toEqual(['C:\\Windows\\System32\\where.exe']);
   });
 
-  // libuv `search_path`: `wcschr(name, '.')` with a non-NUL next character;
-  // `search_path_join_test` adds the dot only after a name not ending in one.
   it.each<[string, string[]]>([
     ['where.exe', ['where.exe', 'where.exe.com', 'where.exe.exe']],
     ['a.b.', ['a.b.', 'a.b.com', 'a.b.exe']],
@@ -179,7 +171,6 @@ describe('resolveBareCommand', () => {
     expect(asked).toEqual(names.map((candidate) => `C:\\Bin\\${candidate}`));
   });
 
-  // libuv `search_path_join_test`: no separator after `\`, `/` or `:`.
   it('adds no separator after a Windows directory ending in a separator or colon', async () => {
     const { probe, asked } = probeFor([]);
     await resolveBareCommand('win32', 'git', 'C:\\A\\;D:/B/;E:\\C:', probe);

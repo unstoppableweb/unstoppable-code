@@ -4,22 +4,8 @@ import {
   type SharedRunCommentState,
 } from '@canopy/protocol/canopy-core';
 
-/*
- * A shared run's comment state, built from the hosted run detail
- * (CAN-4169). Shared by Electron main's in-process adapter and core-daemon's
- * comment writes (CAN-10301), so both answer the same state for one detail.
- * The detail's diff, transcript and plans never cross: only the threads, the
- * revision, the viewer and a short preview of each anchored message do.
- */
-
 const ANCHOR_TEXT_LENGTH = 256;
 
-/**
- * A message's text with whitespace runs collapsed and trimmed, cut at
- * ANCHOR_TEXT_LENGTH code units. It walks code points, so a cut never splits
- * a surrogate pair, and stops at the bound instead of normalizing the whole
- * message.
- */
 function anchorPreview(text: string): string | null {
   let preview = '';
   let gap = false;
@@ -36,15 +22,9 @@ function anchorPreview(text: string): string | null {
   return preview.length > 0 ? preview : null;
 }
 
-/**
- * The comment state of a run detail, checked against the protocol's state
- * schema; its transcript, diff and plans stay behind. Throws when the detail
- * breaks that schema.
- */
 export function sharedRunCommentState(
   detail: SharedRunCommentDetail,
 ): SharedRunCommentState {
-  // Many threads can anchor to one message: preview each message once.
   const texts = new Map<string, string>();
   for (const message of detail.messages)
     if (!texts.has(message.messageId))

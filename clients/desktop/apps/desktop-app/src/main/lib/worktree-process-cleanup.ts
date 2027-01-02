@@ -1,4 +1,5 @@
 import { hostOperatingSystem } from '@canopy/core-platform/host-platform';
+import { listLinuxProcesses } from '@canopy/core-runtime/node/git/linux-process-list';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { execFile } from 'node:child_process';
 import { readFile, readdir, readlink, realpath } from 'node:fs/promises';
@@ -18,11 +19,6 @@ const POSIX_COMMAND_READ_CONCURRENCY = 16;
 const EXIT_CHECK_COUNT = 20;
 const EXIT_CHECK_DELAY_MS = 25;
 
-/**
- * Why cleanup stopped, as a privacy-safe code: an app-owned writer still
- * holds the worktree, the inspection could not finish so nothing is proved,
- * or a terminated process outlived its kill.
- */
 export type WorktreeProcessCleanupCode =
   | 'WORKTREE_WRITERS_ACTIVE'
   | 'WORKTREE_WRITER_INSPECTION_INCOMPLETE'
@@ -44,41 +40,17 @@ interface LinuxWriterVerificationOps {
   additionalPaths: readonly string[];
 }
 
-/** One inspection of the app's process tree for writers into the given paths. */
 export type LinuxWriterInspector = (
   input: LinuxWriterInspectionInput,
 ) => Promise<LinuxWriterInspectionResult>;
 
-// The walk runs on a worker thread with synchronous /proc reads, so its cost
-// no longer depends on how busy the main thread is (CAN-6899). Past either
-// bound nothing is proved, and removal is refused.
 const INSPECTION_BUDGET_MS = 10_000;
 const INSPECTION_TIMEOUT_MS = 15_000;
 const INCOMPLETE_INSPECTION_MESSAGE =
   'App-owned writer inspection did not finish; cleanup is incomplete.';
 
-let inspectionWorkerEntry: string | undefined;
-let inspectionProcRoot = '/proc';
-let inspectionTimeoutMs = INSPECTION_TIMEOUT_MS;
-
-/** Test seam: the worker entry to run, the /proc tree it reads, and its time limit. */
-export function __setLinuxWriterInspectionWorkerForTests(
-  entry: string | undefined,
-  procRoot = '/proc',
-  timeoutMs = INSPECTION_TIMEOUT_MS,
-): void {
-  inspectionWorkerEntry = entry;
-  inspectionProcRoot = procRoot;
-  inspectionTimeoutMs = timeoutMs;
-}
-
 let inspectorForTests: LinuxWriterInspector | undefined;
 
-/**
- * Test seam: Jest runs sources, where the bundled worker does not exist, so
- * its setup inspects in-process with the same walk. A worker entry set
- * through `__setLinuxWriterInspectionWorkerForTests` takes precedence.
- */
 export function __setLinuxWriterInspectorForTests(
   inspector: LinuxWriterInspector | undefined,
 ): void {
@@ -116,10 +88,8 @@ function isInspectionResult(
   );
 }
 
-/** Runs one inspection on its own worker; any failure to answer is incomplete. */
-/** The app inspects on its worker; see `__setLinuxWriterInspectorForTests`. */
 const defaultInspector: LinuxWriterInspector = (input) =>
-  inspectionWorkerEntry === undefined && inspectorForTests !== undefined
+  inspectorForTests !== undefined
     ? inspectorForTests(input)
     : inspectOnWorker(input);
 
@@ -136,14 +106,13 @@ const inspectOnWorker: LinuxWriterInspector = (input) =>
     };
     const timer = setTimeout(
       () => finish(incompleteInspection()),
-      inspectionTimeoutMs,
+      INSPECTION_TIMEOUT_MS,
     );
     try {
       worker = new Worker(
-        inspectionWorkerEntry ??
-          join(__dirname, 'linux-writer-inspection-worker.js'),
+        join(__dirname, 'linux-writer-inspection-worker.js'),
         {
-          workerData: { input, procRoot: inspectionProcRoot },
+          workerData: { input, procRoot: '/proc' },
           name: 'linux-writer-inspection',
         },
       );
@@ -202,7 +171,6 @@ function createLinuxWriterTracking(): LinuxWriterTracking {
   };
 }
 
-/** Keep birth identities through removal and across retries of a failed worktree. */
 export async function withLinuxWorktreeWriterTracking<T>(
   run: () => Promise<T>,
   worktreeKey?: string,
@@ -212,14 +180,11 @@ export async function withLinuxWorktreeWriterTracking<T>(
     worktreeKey === undefined
       ? undefined
       : unresolvedLinuxWorktrees.get(worktreeKey);
-  // A live-state drain can be nested in this worktree's archive lifecycle.
   if (retained !== undefined && linuxWriterTracking.getStore() === retained)
     return run();
   const tracking = retained ?? createLinuxWriterTracking();
   if (worktreeKey !== undefined)
     unresolvedLinuxWorktrees.set(worktreeKey, tracking);
-  // A rejected lifecycle keeps its snapshot, even when cancellation failed before
-  // verification. No expiry can prove that an orphan has closed its handles.
   tracking.activeAttempts += 1;
   try {
     const result = await linuxWriterTracking.run(tracking, run);
@@ -254,13 +219,10 @@ async function inspectLinuxWriters(
     new Promise<LinuxWriterInspectionResult>((resolveTimeout) => {
       timer = setTimeout(
         () => resolveTimeout(incompleteInspection()),
-        inspectionTimeoutMs,
+        INSPECTION_TIMEOUT_MS,
       );
     }),
   ]).finally(() => clearTimeout(timer));
-  // As far as the walk got, also when it failed: a writer it saw stays
-  // tracked through a reparent before the retry. A worker that never
-  // answered leaves the earlier owners as they were.
   if (result.ok || result.owners !== undefined) {
     tracking.owners.clear();
     for (const [pid, owner] of result.owners ?? [])
@@ -291,13 +253,10 @@ async function readLinuxProcessIdentity(
     .slice(stat.lastIndexOf(')') + 2)
     .trim()
     .split(/\s+/);
-  // A process can become a zombie between reading stat and opening fd. Linux
-  // may deny fd inspection then, but an exited process has no writable handles.
   if (fields[0] === 'Z' || fields[0] === 'X') return undefined;
   return fields[19];
 }
 
-/** Capture live owners before cancellation, including writers later reparented. */
 export async function captureLinuxWorktreeWriterVerification(
   worktreePath: string,
   inspect: LinuxWriterInspector = defaultInspector,
@@ -314,7 +273,6 @@ export async function captureLinuxWorktreeWriterVerification(
   };
 }
 
-/** A successful unlink on Linux says nothing about an old writable descriptor. */
 export async function withLinuxWorktreeRemovalVerification<T>(
   worktreePath: string,
   remove: () => Promise<T>,
@@ -414,9 +372,7 @@ export async function readPosixProcessRows(
           parentPid: Number(match[2]),
           command,
         };
-      } catch {
-        // The process may exit between the PID snapshot and its detail read.
-      }
+      } catch {}
     }
   };
   const workerCount = Math.min(POSIX_COMMAND_READ_CONCURRENCY, pids.length);
@@ -425,67 +381,23 @@ export async function readPosixProcessRows(
 }
 
 async function listProcesses(): Promise<ProcessRow[]> {
-  if (process.platform === 'win32') {
-    const script = buildWindowsProcessListScript();
-    const { stdout } = await execFileAsync(
-      'powershell.exe',
-      ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', script],
-      {
-        windowsHide: true,
-        encoding: 'utf8',
-        timeout: PROCESS_LIST_TIMEOUT_MS,
-      },
-    );
-    return stdout
-      .split('\n')
-      .map((line) => line.trim())
-      .filter(Boolean)
-      .flatMap((line) => {
-        const [pid, parentPid, ...command] = line.split('\t');
-        return /^\d+$/.test(pid) && /^\d+$/.test(parentPid)
-          ? [
-              {
-                pid: Number(pid),
-                parentPid: Number(parentPid),
-                command: command.join('\t'),
-              },
-            ]
-          : [];
-      });
-  }
-  const { stdout } = await execFileAsync('ps', ['-axo', 'pid='], {
-    encoding: 'utf8',
-    timeout: PROCESS_LIST_TIMEOUT_MS,
-  });
-  return readPosixProcessRows(stdout, async (pid) => {
-    const result = await execFileAsync(
-      'ps',
-      ['-ww', '-p', String(pid), '-o', 'pid=,ppid=,command='],
-      { encoding: 'utf8', timeout: PROCESS_LIST_TIMEOUT_MS },
-    );
-    return result.stdout;
-  });
-}
-
-export function buildWindowsProcessListScript(): string {
-  return [
-    'Get-CimInstance Win32_Process | ForEach-Object {',
-    '  $command = [string]$_.CommandLine -replace "`r|`n|`t", " "',
-    '  Write-Output ("{0}`t{1}`t{2}" -f $_.ProcessId, $_.ParentProcessId, $command)',
-    '}',
-  ].join('\n');
+  const readWithPs = (pidOutput: string): Promise<ProcessRow[]> =>
+    readPosixProcessRows(pidOutput, async (pid) => {
+      const result = await execFileAsync(
+        'ps',
+        ['-ww', '-p', String(pid), '-o', 'pid=,ppid=,command='],
+        { encoding: 'utf8', timeout: PROCESS_LIST_TIMEOUT_MS },
+      );
+      return result.stdout;
+    });
+  return listLinuxProcesses(readWithPs);
 }
 
 export function protectedPidsForCurrentProcess(
   rows: readonly ProcessRow[],
   currentPid = process.pid,
 ): Set<number> {
-  // Linux removal targets app-owned descendants; only our own process and
-  // ancestors must be protected there. Other platforms retain their policy.
-  const protectedPids =
-    hostOperatingSystem() === 'linux'
-      ? new Set([currentPid])
-      : descendantPids(rows, currentPid);
+  const protectedPids = new Set([currentPid]);
   const byPid = new Map(rows.map((row) => [row.pid, row]));
 
   let cursor = byPid.get(currentPid);
@@ -522,21 +434,14 @@ function descendantPids(
 function defaultKill(pid: number, signal: NodeJS.Signals): void {
   try {
     process.kill(pid, signal);
-  } catch {
-    // Best effort: processes can exit between enumeration and signaling.
-  }
+  } catch {}
 }
 
 async function defaultIsAlive(pid: number): Promise<boolean> {
-  if (hostOperatingSystem() === 'linux') {
-    const stat = await readProc(() =>
-      linuxProcFs.readFile(`/proc/${pid}/stat`),
-    );
-    if (stat === undefined) return false;
-    const state = stat.slice(stat.lastIndexOf(')') + 2).split(/\s+/)[0];
-    // A zombie holds no writable descriptors and cannot write again.
-    if (state === 'Z' || state === 'X') return false;
-  }
+  const stat = await readProc(() => linuxProcFs.readFile(`/proc/${pid}/stat`));
+  if (stat === undefined) return false;
+  const state = stat.slice(stat.lastIndexOf(')') + 2).split(/\s+/)[0];
+  if (state === 'Z' || state === 'X') return false;
   try {
     process.kill(pid, 0);
     return true;
@@ -560,10 +465,7 @@ const defaultOps: WorktreeProcessCleanupOps = {
   protectedPids: protectedPidsForCurrentProcess,
   kill: defaultKill,
   isAlive: defaultIsAlive,
-  processIdentity: (pid) =>
-    hostOperatingSystem() === 'linux'
-      ? readLinuxProcessIdentity(pid)
-      : Promise.resolve(undefined),
+  processIdentity: (pid) => readLinuxProcessIdentity(pid),
   delay: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
   resolveRealPath: realpath,
 };
@@ -579,9 +481,7 @@ export async function resolveCleanupWorktreePaths(
       resolveRealPath(dirname(absolutePath)),
     ]);
     const expectedPath = resolve(resolvedParent, basename(absolutePath));
-    const normalize = (value: string): string =>
-      process.platform === 'win32' ? value.toLowerCase() : value;
-    return normalize(resolvedPath) === normalize(expectedPath)
+    return resolvedPath === expectedPath
       ? Array.from(new Set([worktreePath, resolvedPath]))
       : [worktreePath];
   } catch {
@@ -596,12 +496,8 @@ export function selectProcessesReferencingPath(
 ): number[] {
   const paths: readonly string[] =
     typeof worktreePaths === 'string' ? [worktreePaths] : worktreePaths;
-  const normalize = (value: string): string =>
-    process.platform === 'win32' ? value.toLowerCase() : value;
-  const normalizedPaths = paths.map(normalize);
-  const referencesWorktree = (rawCommand: string): boolean => {
-    const command = normalize(rawCommand);
-    return normalizedPaths.some((candidate) => {
+  const referencesWorktree = (command: string): boolean => {
+    return paths.some((candidate) => {
       let offset = command.indexOf(candidate);
       while (offset >= 0) {
         const previous = command[offset - 1];
@@ -642,6 +538,7 @@ export async function terminateProcessesReferencingPath(
   worktreePath: string,
   overrides: Partial<WorktreeProcessCleanupOps> = {},
 ): Promise<number> {
+  if (hostOperatingSystem() !== 'linux') return 0;
   const ops = { ...defaultOps, ...overrides };
   const rows = await ops.listProcesses();
   const worktreePaths = await resolveCleanupWorktreePaths(
@@ -653,16 +550,14 @@ export async function terminateProcessesReferencingPath(
     rows,
     worktreePaths,
     ops.protectedPids(rows),
-  ).filter((pid) => hostOperatingSystem() !== 'linux' || owned.has(pid));
+  ).filter((pid) => owned.has(pid));
   const initialRows = new Map(rows.map((row) => [row.pid, row]));
   const initialIdentities = new Map(
     await Promise.all(
-      pids.map(
-        async (pid): Promise<[number, string | undefined]> => [
-          pid,
-          await ops.processIdentity(pid),
-        ],
-      ),
+      pids.map(async (pid): Promise<[number, string | undefined]> => [
+        pid,
+        await ops.processIdentity(pid),
+      ]),
     ),
   );
   for (const pid of pids) ops.kill(pid, 'SIGTERM');
@@ -685,32 +580,30 @@ export async function terminateProcessesReferencingPath(
       ops.kill(pid, 'SIGKILL');
     }
   }
-  if (hostOperatingSystem() === 'linux') {
-    const deadline = Date.now() + 2_000;
-    for (let check = 0; ; check += 1) {
-      const alive: number[] = [];
-      for (const pid of pids) {
-        const initial = initialRows.get(pid);
-        const remaining = remainingRows.get(pid);
-        if (
-          initial &&
-          remaining &&
-          initial.command === remaining.command &&
-          (await ops.isAlive(pid)) &&
-          (initialIdentities.get(pid) === undefined ||
-            initialIdentities.get(pid) === (await ops.processIdentity(pid)))
-        )
-          alive.push(pid);
-      }
-      if (alive.length === 0) break;
-      if (check >= EXIT_CHECK_COUNT || Date.now() >= deadline) {
-        throw new WorktreeProcessCleanupError(
-          `Worktree processes are still alive after termination (${alive.join(', ')}).`,
-          'WORKTREE_PROCESSES_ALIVE',
-        );
-      }
-      await ops.delay(EXIT_CHECK_DELAY_MS);
+  const deadline = Date.now() + 2_000;
+  for (let check = 0; ; check += 1) {
+    const alive: number[] = [];
+    for (const pid of pids) {
+      const initial = initialRows.get(pid);
+      const remaining = remainingRows.get(pid);
+      if (
+        initial &&
+        remaining &&
+        initial.command === remaining.command &&
+        (await ops.isAlive(pid)) &&
+        (initialIdentities.get(pid) === undefined ||
+          initialIdentities.get(pid) === (await ops.processIdentity(pid)))
+      )
+        alive.push(pid);
     }
+    if (alive.length === 0) break;
+    if (check >= EXIT_CHECK_COUNT || Date.now() >= deadline) {
+      throw new WorktreeProcessCleanupError(
+        `Worktree processes are still alive after termination (${alive.join(', ')}).`,
+        'WORKTREE_PROCESSES_ALIVE',
+      );
+    }
+    await ops.delay(EXIT_CHECK_DELAY_MS);
   }
   return pids.length;
 }

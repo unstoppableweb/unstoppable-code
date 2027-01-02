@@ -18,7 +18,6 @@ export function WorkflowNavFrame({
   );
 }
 
-/** Activity plan container, including its independent action controls. */
 export function ActivityPlanCard(props: DivProps): JSX.Element {
   return (
     <div
@@ -30,35 +29,4 @@ export function ActivityPlanCard(props: DivProps): JSX.Element {
 
 export function WorkflowReportRegion(props: DivProps): JSX.Element {
   return <div {...props} className="focus-ring focus-ring-inset rounded-xl" />;
-}
-
-export function WorkflowCreateCluster(props: DivProps): JSX.Element {
-  return (
-    <div
-      {...props}
-      className="inline-flex h-7 items-stretch rounded-full bg-accent fg-emphasis"
-    />
-  );
-}
-
-export function SplitActionDivider(): JSX.Element {
-  return (
-    <span
-      aria-hidden="true"
-      className="h-4 w-px self-center bg-current opacity-30"
-    />
-  );
-}
-
-export function AdvisorCodeExcerpt(
-  props: Omit<ComponentPropsWithRef<'span'>, 'className'>,
-): JSX.Element {
-  return (
-    <span className="block py-1">
-      <span
-        {...props}
-        className="block overflow-x-auto rounded bg-fg-primary/[0.06] p-2 font-mono text-xs fg-primary/85"
-      />
-    </span>
-  );
 }

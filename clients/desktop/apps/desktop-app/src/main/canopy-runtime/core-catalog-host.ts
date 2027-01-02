@@ -1,10 +1,9 @@
 import { currentMcpRemovalAdmission } from './mcp-removal-admission';
+import { isPersistedChatTab } from '../lib/persisted-chat-tab-validation';
 import {
   isOrganizationSkillSourceId,
   withOnlyAllowedOrganizationRefs,
 } from '@canopy/desktop-shared/lib/organization-capabilities';
-import type { ConnectorScope } from '@canopy/desktop-shared/lib/connector-scope';
-import type { OrganizationLayer } from '../organization-capabilities/service';
 import { connectorScopeForOwnership } from '@canopy/desktop-shared/lib/connector-scope';
 import {
   boundedCatalogPluginHarnesses,
@@ -23,12 +22,10 @@ import type {
 } from '@canopy/protocol/mcp-removal';
 import {
   pluginEntryId,
-  type CanopyCallerDescriptor,
   type CatalogEntry,
   type CatalogPluginHarnesses,
   type CatalogSelectionRefs,
-  type CoreWorkspacePluginsUpdateParams,
-  type CoreWorkspacePluginsUpdateResult,
+  type WorkerPipelineCatalogComposerChat,
   type WorkerPipelineOwnerRequest,
   type WorkerPipelineOwnerResult,
 } from '@canopy/protocol/canopy-core';
@@ -44,6 +41,7 @@ import { normalizePluginSelections } from '@canopy/execution-engine/lib/plugin-s
 import type {
   ChatTabPluginSelections,
   ChatTabsFile,
+  PersistedChatTab,
   PluginSelectionTombstones,
   PreferencesData,
   WorkspaceConfigFile,
@@ -55,11 +53,10 @@ import type {
   PluginsCache,
 } from '@canopy/execution-engine/types/plugins';
 import { projectSlashCommandDiscovery } from '@canopy/core-runtime/node/worktree/worktree-slash-commands';
+import { marketplaceRefreshState } from '../lib/daemon-marketplace-progress';
 import { logMainProcessWarn } from '../lib/main-process-logging';
 import { pluginDefaultsWorkspaceId } from '../plugins/plugin-defaults-revision';
-import { runningCatalogRefresh } from './core-catalog-mutation-host';
 
-/** What the desktop catalog host reads; tests inject fakes. Defaults load lazily. */
 export interface DesktopCatalogHostDeps {
   loadMarketplacesCacheOnly(): Promise<IPCResult<PluginsCache>>;
   readPluginHarnessFacts(
@@ -73,7 +70,6 @@ export interface DesktopCatalogHostDeps {
   readWorkspaceConfig(workspaceId: string): Promise<{
     config: WorkspaceConfigFile;
     authority: 'ok' | 'absent' | 'unreadable';
-    /** The owner binding failed validation and was dropped from `config`. */
     ownerMalformed?: boolean;
   }>;
   readWorkspaceRevision(workspaceId: string): Promise<number>;
@@ -84,32 +80,8 @@ export interface DesktopCatalogHostDeps {
   normalizeAccountTombstones(
     value: PluginSelectionTombstones | undefined,
   ): Promise<PluginSelectionTombstones | undefined>;
-  dispatchWorkspacePluginsUpdate(
-    params: CoreWorkspacePluginsUpdateParams,
-    caller: CanopyCallerDescriptor,
-  ): Promise<CoreWorkspacePluginsUpdateResult>;
-  /**
-   * The organization layer of a workspace of `scope` (CAN-6237); absent
-   * reads it from the organization capabilities service.
-   */
-  readOrganizationLayer?(
-    workspaceId: string,
-    scope: ConnectorScope,
-  ): Promise<OrganizationLayer | undefined>;
-  /** The catalog snapshot core-daemon serves (CAN-9911 T05). */
-  readDaemonSnapshot?(): Promise<CatalogEntry[]>;
-  /** Main's resource-context-filtered Collection index; absent reads the Collection store's. */
-  readCollectionIndex?(): Promise<{ collections: readonly { id: string }[] }>;
-  /**
-   * Main's live authorization of one indexed Collection: true when it may be
-   * served, false when it is gone, and throws when live authorization denies
-   * it or can't decide. Absent reads it through `readCollectionConfig`, which
-   * runs the resource-context check.
-   */
-  authorizeCollection?(id: string): Promise<boolean>;
 }
 
-/** The desktop-shared selection merge rules the core-runtime host runs (CAN-9911 T05). */
 export const DESKTOP_CATALOG_SELECTION_POLICY: CatalogSelectionPolicy = {
   normalizePluginSelections,
   chatSurfaceUsesGlobalPluginDefaults,
@@ -121,24 +93,7 @@ export const DESKTOP_CATALOG_SELECTION_POLICY: CatalogSelectionPolicy = {
   pluginSelectionsEqual,
 };
 
-function readOrganizationLayer(
-  deps: Pick<DesktopCatalogHostDeps, 'readOrganizationLayer'>,
-  workspaceId: string,
-  scope: ConnectorScope,
-): Promise<OrganizationLayer | undefined> {
-  return (
-    deps.readOrganizationLayer
-      ? deps.readOrganizationLayer(workspaceId, scope)
-      : import('../organization-capabilities/service').then((service) =>
-          service.organizationLayerForWorkspace(workspaceId, scope),
-        )
-  ).catch(() => undefined);
-}
-
-const defaultDeps: Omit<
-  DesktopCatalogHostDeps,
-  'dispatchWorkspacePluginsUpdate'
-> = {
+const defaultDeps: DesktopCatalogHostDeps = {
   loadMarketplacesCacheOnly: async () =>
     (await import('../plugins/plugin-service')).loadMarketplacesCacheOnly(),
   readPluginHarnessFacts: async (marketplace, plugin) =>
@@ -172,13 +127,8 @@ const defaultDeps: Omit<
     (await import('../mcp/account-catalog')).normalizeAccountMcpTombstones(
       value,
     ),
-  readDaemonSnapshot: async () =>
-    (
-      await import('../lib/daemon-catalog-selection-route')
-    ).readDaemonSnapshot(),
 };
 
-/** The strict layers of a chat's selection (D9); throws the core-runtime selection errors. */
 export function readDesktopChatSelectionLayers(
   deps: Pick<
     DesktopCatalogHostDeps,
@@ -188,7 +138,6 @@ export function readDesktopChatSelectionLayers(
     | 'readChatTabs'
     | 'normalizeAccountSelections'
     | 'normalizeAccountTombstones'
-    | 'readOrganizationLayer'
   >,
   scope: { workspaceId: string; worktreeId: string; chatId: string },
 ): Promise<{
@@ -209,7 +158,11 @@ export function readDesktopChatSelectionLayers(
       normalizeAccountTombstones: (value) =>
         deps.normalizeAccountTombstones(value),
       readOrganizationLayer: (workspaceId, connectorScope) =>
-        readOrganizationLayer(deps, workspaceId, connectorScope),
+        import('../organization-capabilities/service')
+          .then((service) =>
+            service.organizationLayerForWorkspace(workspaceId, connectorScope),
+          )
+          .catch(() => undefined),
     },
     scope,
     pluginDefaultsWorkspaceId({
@@ -219,10 +172,6 @@ export function readDesktopChatSelectionLayers(
   );
 }
 
-/**
- * The facts the cached marketplace plugin behind each catalog plugin row
- * adds. One plugin root that can't be read leaves that plugin's out.
- */
 async function readPluginFacts(
   deps: Pick<DesktopCatalogHostDeps, 'readPluginHarnessFacts'>,
   cache: PluginsCache,
@@ -235,7 +184,6 @@ async function readPluginFacts(
         try {
           harnesses = await deps.readPluginHarnessFacts(marketplace, plugin);
         } catch (error) {
-          // One unreadable plugin root must not fail every snapshot read.
           logMainProcessWarn('Catalog snapshot: plugin facts unreadable', {
             marketplaceId: marketplace.id,
             pluginName: plugin.name,
@@ -271,7 +219,45 @@ type CatalogMainFacts = Extract<
 const NAME_MAX = 512;
 const DESCRIPTION_MAX = 4096;
 
-/** A selection set as the owner channel carries it: no legacy bundle ids. */
+async function invocableChatTab(
+  deps: Pick<DesktopCatalogHostDeps, 'readChatTabs'>,
+  target: {
+    workspaceId: string;
+    worktreeId: string;
+    chatId: string;
+    tab?: WorkerPipelineCatalogComposerChat;
+  },
+): Promise<{ tab: PersistedChatTab; started?: boolean } | undefined> {
+  const { workspaceId, worktreeId, chatId, tab: sent } = target;
+  const isChat = (candidate: PersistedChatTab): boolean =>
+    candidate.id === chatId && (candidate.kind ?? 'chat') === 'chat';
+  if (sent !== undefined) {
+    const { started, ...fields } = sent;
+    const { discovery, ...rest } = fields;
+    const rebuilt: unknown = {
+      ...rest,
+      title: '',
+      createdAt: '',
+      messages: [],
+      ...(discovery && {
+        discovery: {
+          slashCommands: [],
+          mcpServers: [],
+          discoveredAt: '',
+          ...discovery,
+        },
+      }),
+    };
+    if (!isPersistedChatTab(rebuilt) || rebuilt.id !== chatId)
+      throw new Error('The chat tab is not valid.');
+    return isChat(rebuilt) ? { tab: rebuilt, started } : undefined;
+  }
+  const tab = (await deps.readChatTabs(workspaceId, worktreeId)).tabs.find(
+    isChat,
+  );
+  return tab && { tab };
+}
+
 function wireSelections(
   selections: ChatTabPluginSelections,
 ): NonNullable<CatalogMainFacts['organization']>['layer'] {
@@ -291,17 +277,10 @@ function wireSelections(
   };
 }
 
-/**
- * What only Electron main can read for core-daemon's catalog reads
- * (CAN-9911 T05, interim; Rulings 00:16 and 00:29). Main keeps the cloud
- * reads, the project access check and its caches. A piece that can't be read
- * throws, so the daemon refuses the whole read.
- */
 export async function readDesktopCatalogMainFacts(
   request: CatalogMainFactsRequest,
-  overrides: Partial<DesktopCatalogHostDeps> = {},
 ): Promise<CatalogMainFacts> {
-  const deps = { ...defaultDeps, ...overrides };
+  const deps = defaultDeps;
   const answer: CatalogMainFacts = { kind: 'catalog.mainFacts' };
   if (request.snapshot) {
     const advisor = request.advisorDiscovery;
@@ -312,11 +291,9 @@ export async function readDesktopCatalogMainFacts(
           : service.readCatalogMainSnapshotRows(),
       ),
       advisor ? undefined : deps.loadMarketplacesCacheOnly(),
-      deps.readCollectionIndex
-        ? deps.readCollectionIndex()
-        : import('../collections/collection-store').then((store) =>
-            store.readCollectionIndex(),
-          ),
+      import('../collections/collection-store').then((store) =>
+        store.readCollectionIndex(),
+      ),
       advisor
         ? import('../models/advisor-discovery').then((module) =>
             module.readAdvisorDiscovery(),
@@ -326,26 +303,19 @@ export async function readDesktopCatalogMainFacts(
     if (discovery) answer.advisorDiscovery = discovery;
     if (cache && (!cache.success || !cache.data))
       throw new Error('The plugin cache cannot be read right now.');
-    // Picker rows use compatibility metadata. They do not need installed
-    // member inventories or Codex invocability checks.
     const cached = cache?.data;
     const [facts, codexDisabled] = cached
       ? await Promise.all([
           readPluginFacts(deps, cached),
           import('../installed-items/installed-item-policy').then((policy) =>
-            policy.readCodexDisabledPluginRefs(cached.marketplaces),
+            policy.codexDisabledPluginRefsIfItAnswers(cached.marketplaces),
           ),
         ])
       : [undefined, undefined];
-    // The index only says a local snapshot exists. Every id still passes
-    // main's live authorization, as the members read did before T05; one
-    // denial (a throw) refuses the whole read, never a shorter list.
-    const authorize =
-      deps.authorizeCollection ??
-      (async (id: string): Promise<boolean> =>
-        (await (
-          await import('../collections/collection-store')
-        ).readCollectionConfig(id)) !== null);
+    const authorize = async (id: string): Promise<boolean> =>
+      (await (
+        await import('../collections/collection-store')
+      ).readCollectionConfig(id)) !== null;
     const authorized = await Promise.all(
       collections.collections.map(({ id }) => authorize(id)),
     );
@@ -353,7 +323,13 @@ export async function readDesktopCatalogMainFacts(
       allowedCollectionIds: collections.collections
         .filter((_collection, i) => authorized[i])
         .map(({ id }) => id),
-      codexDisabledPluginRefs: codexDisabled ?? [],
+      codexDisabledPluginRefs:
+        codexDisabled === 'unread'
+          ? rows.plugins.map(({ marketplaceId, pluginName }) => ({
+              marketplaceId,
+              pluginName,
+            }))
+          : (codexDisabled ?? []),
       skills: rows.skills.map((skill) => ({
         sourceId: skill.sourceId,
         skillName: skill.skillName,
@@ -389,7 +365,6 @@ export async function readDesktopCatalogMainFacts(
             : {}),
         };
       }),
-      // Account rows only ever carry these three states.
       accountMcpServers: rows.accountMcpServers.flatMap((server) =>
         server.connectionId !== undefined &&
         (server.connectionState === 'connected' ||
@@ -432,7 +407,6 @@ export async function readDesktopCatalogMainFacts(
       })) ?? null;
   }
   if (request.organization) {
-    // No catch: a layer that can't be read refuses the read (Ruling 00:16).
     const layer = await (
       await import('../organization-capabilities/service')
     ).organizationLayerForWorkspace(
@@ -450,9 +424,6 @@ export async function readDesktopCatalogMainFacts(
       : null;
   }
   if (request.chatTabs) {
-    // Main still owns chats (CAN-9911 T05): a read-only projection of the
-    // worktree's tabs, only the fields a selection read uses. No catch: a
-    // tabs file main can't read refuses the read.
     const { tabs } = await deps.readChatTabs(
       request.chatTabs.workspaceId,
       request.chatTabs.worktreeId,
@@ -481,20 +452,20 @@ export async function readDesktopCatalogMainFacts(
     });
   }
   if (request.invocableChat) {
-    // CAN-9911 chatList: one chat's composer facts, read-only, while main
-    // owns chats. No catch: a piece main can't read refuses the read.
-    const { workspaceId, worktreeId, chatId, enableRef } =
-      request.invocableChat;
-    const tab = (await deps.readChatTabs(workspaceId, worktreeId)).tabs.find(
-      (candidate) =>
-        candidate.id === chatId && (candidate.kind ?? 'chat') === 'chat',
-    );
+    const { workspaceId, worktreeId, enableRef } = request.invocableChat;
+    const found = await invocableChatTab(deps, request.invocableChat);
+    const tab = found?.tab;
     const service = await import('../plugins/invocable-inventory-service');
     const facts =
-      tab &&
+      found &&
       (await (
         await import('../services/editor-service')
-      ).readInvocableChatFacts({ workspaceId, worktreeId }, tab, enableRef));
+      ).readInvocableChatFacts(
+        { workspaceId, worktreeId },
+        found.tab,
+        enableRef,
+        found.started,
+      ));
     answer.invocableChat = facts
       ? {
           ...(facts.localSelections && {
@@ -511,21 +482,20 @@ export async function readDesktopCatalogMainFacts(
           ...(facts.discoveryProviderType && {
             discoveryProviderType: facts.discoveryProviderType,
           }),
-          ...(tab?.discovery && {
-            discovery: projectSlashCommandDiscovery(tab.discovery),
-          }),
+          ...(found?.started === undefined &&
+            tab?.discovery && {
+              discovery: projectSlashCommandDiscovery(tab.discovery),
+            }),
           ...(facts.skippedMods && { skippedMods: facts.skippedMods }),
           extraDisabledPluginRefs: await service.readExtraDisabledPluginRefs(),
         }
       : null;
   }
   if (request.invocableResolve) {
-    const { workspaceId, worktreeId, chatId, ...row } =
+    const { workspaceId, worktreeId, providerType, entry, selections } =
       request.invocableResolve;
-    const tab = (await deps.readChatTabs(workspaceId, worktreeId)).tabs.find(
-      (candidate) =>
-        candidate.id === chatId && (candidate.kind ?? 'chat') === 'chat',
-    );
+    const row = { providerType, entry, selections };
+    const tab = (await invocableChatTab(deps, request.invocableResolve))?.tab;
     if (!tab) throw new Error('The chat was not found.');
     answer.invocableResolve = await (
       await import('../services/editor-service')
@@ -538,7 +508,6 @@ export async function readDesktopCatalogMainFacts(
   return answer;
 }
 
-/** The refs a snapshot's entries name, for id resolution. */
 function entryRefs(entries: readonly CatalogEntry[]): CatalogSelectionRefs {
   const refs: CatalogSelectionRefs = {
     collectionIds: [],
@@ -564,23 +533,11 @@ const MUTATIONS_LATER = 'Catalog mutations are served from CAN-4123 PR4.';
 const SERVED_BY_DAEMON =
   'Catalog selections are served by core-daemon (CAN-9911).';
 
-/**
- * Electron main's catalog host (CAN-4123). Its snapshot is core-daemon's
- * (CAN-9911 T05), for the publish checks still served here; the selection
- * reads and writes are served only by core-daemon.
- */
-export function createDesktopCatalogHost(
-  overrides: Partial<DesktopCatalogHostDeps> = {},
-): CoreCatalogHost {
-  const deps: Omit<DesktopCatalogHostDeps, 'dispatchWorkspacePluginsUpdate'> &
-    Partial<Pick<DesktopCatalogHostDeps, 'dispatchWorkspacePluginsUpdate'>> = {
-    ...defaultDeps,
-    ...overrides,
-  };
-  const readDaemonSnapshot = deps.readDaemonSnapshot;
+export function createDesktopCatalogHost(): CoreCatalogHost {
   return {
     snapshot: async (): Promise<CatalogSnapshotRead> => {
-      if (!readDaemonSnapshot) throw new Error(SERVED_BY_DAEMON);
+      const { readDaemonSnapshot } =
+        await import('../lib/daemon-catalog-selection-route');
       const entries = await readDaemonSnapshot();
       return { entries, refs: entryRefs(entries) };
     },
@@ -589,14 +546,14 @@ export function createDesktopCatalogHost(
     replaceWorkspaceSelection: () =>
       Promise.reject(new Error(SERVED_BY_DAEMON)),
     listSources: async () => {
-      const cache = await deps.loadMarketplacesCacheOnly();
+      const cache = await defaultDeps.loadMarketplacesCacheOnly();
       if (!cache.success || !cache.data)
         throw new Error('The plugin cache cannot be read right now.');
       return cache.data.marketplaces
         .map((marketplace) =>
           marketplaceCatalogSource(
             marketplace,
-            runningCatalogRefresh(marketplace.id),
+            marketplaceRefreshState().operationId,
             parseGitHubRepo,
           ),
         )
@@ -610,12 +567,6 @@ export function createDesktopCatalogHost(
   };
 }
 
-/**
- * Forced removal for main's dispatcher (CAN-10223): the daemon serves it and
- * main clears the OAuth tokens between its steps. A lazy import keeps catalog
- * startup independent of MCP inventory and OAuth state. Discovery and
- * inspection route to the daemon in the catalog adapter.
- */
 export async function forceDesktopMcpRemoval(
   request: ForceMcpRemovalRequest,
 ): Promise<ForceMcpRemovalResult> {

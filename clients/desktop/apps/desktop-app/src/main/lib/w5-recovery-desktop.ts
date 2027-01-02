@@ -47,7 +47,6 @@ async function progress<T>(
 ): Promise<T> {
   const owner = new AbortController();
   let finished = false;
-  // macOS needs a parent: unparented dialogs block the event loop and ignore abort.
   const shown = dialog
     .showMessageBox(parent, {
       type: 'info',
@@ -174,11 +173,9 @@ async function record(
   );
 }
 
-/** Before W11 admission, any default host, normal windows or background clients. */
 export async function runDesktopW5RecoveryLaunch(
   configuredDataRoot: string,
 ): Promise<boolean> {
-  // One spelling for the request, launch argv, handoff hash and result.
   const dataRoot = await w5RecoveryDataRoot(configuredDataRoot);
   let parent: BrowserWindow | undefined;
   let status: W5RecoveryStatus;
@@ -187,7 +184,6 @@ export async function runDesktopW5RecoveryLaunch(
     if (!intent) return true;
     if (!isW5RecoveryAvailable())
       throw Object.assign(new Error(), { reason: 'exposure-gated' });
-    // No preload or app renderer is loaded; this blank sandboxed parent makes no W5 calls.
     const window = new BrowserWindow({
       webPreferences: {
         sandbox: true,

@@ -3,7 +3,7 @@ import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { lstat, readFile, realpath, stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { isAbsolute, join, resolve } from 'node:path';
-import { listCodeGraphWorktreeRepositories } from '@canopy/code-graph/host/worktree-repositories';
+import { listWorktreeRepositories } from '@canopy/core-runtime/node/worktree/worktree-repositories';
 import {
   CanopyOperationError,
   type PlatformOperatingSystem,
@@ -22,13 +22,17 @@ import { worktreeCheckoutName } from '@canopy/core-runtime/node/w5/worktree-stor
 import { worktreeCheckoutRootOfManifest } from '@canopy/core-runtime/node/workspace/worktree-checkout-location';
 import { claudeMarketplaceNames } from '@canopy/execution-engine/lib/claude-marketplace-names';
 import {
-  computeClaudePluginContentDigest,
+  claudePluginAdmissionDigest,
   effectiveClaudeConfigDir,
+  evaluateClaudeModAdmission,
   findClaudeProjectGitRoot,
   inspectClaudePluginHooks,
+  inspectClaudePluginWithEntry,
   listClaudeAutoLoadedPlugins,
   listClaudeSessionMods,
   parseClaudeJsonFile,
+  readClaudeMarketplaceEntryHooks,
+  type ClaudeModAdmissionInput,
 } from '@canopy/execution-engine/node/plugins/claude-mod-admission';
 import {
   isUsablePluginCopyAsync,
@@ -44,6 +48,7 @@ import {
 import {
   APP_ADVISOR_BOT_ID,
   APP_ADVISOR_PROJECT_ID,
+  PIPELINE_EDITOR_PROJECT_ID,
   STANDALONE_CHAT_PROJECT_ID,
   botIdForProjectId,
   isBotProjectId,
@@ -53,14 +58,6 @@ import { isClaudeModPluginId } from '@canopy/protocol/claude-mods/admission';
 import { WORKSPACE_ROOT_REPO_ID } from '@canopy/protocol/ui-labels';
 import type { DaemonBotsCoreBundle } from './bots';
 import type { DaemonPreferenceDocument } from './preferences';
-
-/*
- * CAN-9911: core-daemon module for `core.catalog.claudeMods.get` and
- * `core.catalog.claudeMods.update`. Reads and commits `claudeModAdmissions` and
- * `claudeModsDisabled` through the daemon's own preferences document, inspects
- * Claude plugin installations and catalog copies on disk, and enforces custom
- * Bot and workspace/worktree scope boundaries.
- */
 
 export const CORE_CATALOG_CLAUDE_MODS_CALLER_GRANTS = [
   CORE_CATALOG_CLAUDE_MODS_GRANTS.read,
@@ -79,11 +76,6 @@ function isErrnoCode(error: unknown, code: string): boolean {
   return isRecord(error) && error.code === code;
 }
 
-/**
- * Canonical SHA-256 hex digest of a Claude config directory path, matching
- * Electron main's hash so `claudeConfigDirHash` verifies directory identity
- * without sending host paths over the protocol boundary.
- */
 export async function hashClaudeConfigDirPath(
   configDir: string,
   os: NodeJS.Platform = process.platform,
@@ -267,12 +259,7 @@ async function canKeepBoundPluginCopy(
   return false;
 }
 
-/**
- * Read-only local Claude facet path resolution matching Electron main's
- * `resolvePluginInfoPath(plugin, marketplace, [], false, 'claude')`: never
- * installs external plugins and never writes to disk.
- */
-async function resolveClaudeCatalogPluginPath(
+export async function resolveClaudeCatalogPluginPath(
   marketplace: RawMarketplace,
   plugin: RawPlugin,
 ): Promise<string | null> {
@@ -374,6 +361,17 @@ interface WorkspaceManifestInfo {
   readonly externalPath?: string;
   readonly sourceRepoPath?: string;
   readonly worktreeCheckoutRoot?: string;
+  readonly name?: string;
+}
+
+function nameOf({
+  label,
+  name,
+}: Readonly<Record<string, unknown>>): Pick<WorkspaceManifestInfo, 'name'> {
+  const shown = [label, name]
+    .flatMap((each) => (typeof each === 'string' ? [each.trim()] : []))
+    .find((each) => each !== '');
+  return shown === undefined ? {} : { name: shown.slice(0, 200) };
 }
 
 async function readWorkspaceManifestInfo(
@@ -398,6 +396,7 @@ async function readWorkspaceManifestInfo(
       ...(typeof parsed.worktreeCheckoutRoot === 'string'
         ? { worktreeCheckoutRoot: parsed.worktreeCheckoutRoot }
         : {}),
+      ...nameOf(parsed),
     };
   } catch {
     return null;
@@ -422,9 +421,7 @@ async function resolveCoworkIdFromMap(
     ) {
       return parsed.idMap[worktreeId];
     }
-  } catch {
-    // Missing or unreadable map falls back to the given id.
-  }
+  } catch {}
   return worktreeId;
 }
 
@@ -490,8 +487,7 @@ async function resolveDaemonClaudeModsChatScope(
           worktreeCheckoutName(projectId, worktreeId),
         );
         if (repoId !== undefined && repoId !== WORKSPACE_ROOT_REPO_ID) {
-          // Only a repository of this worktree, never a caller-chosen folder.
-          const repositories = await listCodeGraphWorktreeRepositories(
+          const repositories = await listWorktreeRepositories(
             worktreePath,
             {
               multiRepo: manifest?.type === 'multi-repo',
@@ -517,18 +513,19 @@ async function resolveDaemonClaudeModsChatScope(
     const gitRoot = findClaudeProjectGitRoot(cwd);
     return gitRoot && gitRoot !== resolve(cwd) ? [cwd, gitRoot] : [cwd];
   } catch {
-    // A refused Bot scope must not fall back to an unscoped plugin lookup.
     return null;
   }
 }
 
 export interface DaemonClaudeModsModuleOptions {
+  readonly runSurfaceCommand?: CoreCatalogClaudeModsHost['runSurfaceCommand'];
   readonly dataRoot: string;
   readonly preferences?: Pick<
     DaemonPreferenceDocument,
     'readClaudeModsPreferences' | 'updateClaudeModsPreferences'
   >;
   readonly botsBundle?: DaemonBotsCoreBundle;
+  readonly agentSettings?: CoreCatalogClaudeModsHost['agentSettings'];
   readonly environment?: Readonly<Record<string, string | undefined>>;
   readonly os?: PlatformOperatingSystem;
   readonly logWarn?: (message: string) => void;
@@ -559,6 +556,9 @@ export function createDaemonClaudeModsModule(
   >();
 
   const host: CoreCatalogClaudeModsHost = {
+    ...(options.runSurfaceCommand && {
+      runSurfaceCommand: options.runSurfaceCommand,
+    }),
     readPreferences: () => requirePreferences().readClaudeModsPreferences(),
     updatePreferences: (updater) =>
       requirePreferences().updateClaudeModsPreferences(updater),
@@ -583,6 +583,25 @@ export function createDaemonClaudeModsModule(
         context,
         options.botsBundle,
       ),
+    ...(options.agentSettings && { agentSettings: options.agentSettings }),
+    findProjectServers: async (folder, rules) => {
+      const { claudeProjectServersIn } =
+        await import('./agent-claude-turn-harness');
+      return claudeProjectServersIn(folder, environment, rules);
+    },
+    mayAskForProjectServers: ({ projectId }) =>
+      !isBotProjectId(projectId) &&
+      !isCustomBotProject(projectId) &&
+      projectId !== PIPELINE_EDITOR_PROJECT_ID,
+    projectNameOf: async ({ projectId, worktreeId }) => {
+      const id =
+        projectId === STANDALONE_CHAT_PROJECT_ID
+          ? await resolveCoworkIdFromMap(options.dataRoot, worktreeId)
+          : projectId;
+      return isValidId(id)
+        ? (await readWorkspaceManifestInfo(options.dataRoot, id))?.name
+        : undefined;
+    },
     resolveClaudeConfigDir: ({ cwd }) =>
       effectiveClaudeConfigDir(
         environment.CLAUDE_CONFIG_DIR,
@@ -608,12 +627,42 @@ export function createDaemonClaudeModsModule(
       }),
     listClaudeSessionMods: (claudeConfigDir) =>
       listClaudeSessionMods(claudeConfigDir),
-    inspectClaudePluginHooks: (installPath) =>
-      inspectClaudePluginHooks(installPath),
-    computeClaudePluginContentDigest: (installPath) =>
-      computeClaudePluginContentDigest(installPath),
+    readMarketplaceEntryHooks: (claudeConfigDir, pluginId) =>
+      readClaudeMarketplaceEntryHooks(claudeConfigDir, pluginId),
+    inspectClaudePluginHooks: (installPath, entryHooks) =>
+      inspectClaudePluginWithEntry(installPath, entryHooks),
+    computeClaudePluginContentDigest: (installPath, entryHooks) =>
+      claudePluginAdmissionDigest(installPath, entryHooks),
     ...(options.logWarn ? { logWarn: options.logWarn } : {}),
   };
 
   return createCoreCatalogClaudeModsModule(host);
+}
+
+export type ClaudeModChoices = Pick<
+  ClaudeModAdmissionInput,
+  'admissions' | 'modsDisabled'
+>;
+
+export function holdsUnapprovedMods(
+  installPath: string,
+  pluginName: string,
+  choices: ClaudeModChoices | undefined,
+): boolean {
+  const inspection = inspectClaudePluginHooks(installPath);
+  if (inspection.success && !inspection.hasMods) return false;
+  if (!choices) return true;
+  const { admissions, modsDisabled } = choices;
+  return !admissions.some(
+    ({ pluginId }) =>
+      pluginId.startsWith(`${pluginName}@`) &&
+      evaluateClaudeModAdmission({
+        enabled: true,
+        authority: 'ok',
+        admissions,
+        modsDisabled,
+        selectedPlugins: [{ pluginId, installPath }],
+        ambientPlugins: [],
+      }).stripSelectedPlugins.length === 0,
+  );
 }

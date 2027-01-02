@@ -1,4 +1,5 @@
 import { constants as fsConstants } from 'node:fs';
+import type { WorktreeDataScope } from '../worktree-data-admission';
 import { lstat, mkdir, open, readdir, rm, stat } from 'node:fs/promises';
 import { extname, join, relative, resolve } from 'node:path';
 import {
@@ -7,6 +8,8 @@ import {
   CORE_WORKSPACE_ITEM_INSTRUCTIONS,
   CORE_WORKSPACE_ITEM_QUERIES,
   CORE_WORKSPACE_ITEM_ROLLBACK_INSTRUCTIONS,
+  CORE_WORKSPACE_PROMPT_FILE_GRANTS,
+  CORE_WORKSPACE_PROMPT_FILE_QUERY_DEFINITIONS,
   type CanopyCallerDescriptor,
 } from '@canopy/protocol/canopy-core';
 import {
@@ -59,24 +62,11 @@ import {
   type CoworkAttachmentCommit,
 } from './cowork-attachments';
 import { readCoworkMigrationWorkspaceId } from './cowork-migration-lookup';
+import { createDaemonWorkspacePromptFileReader } from './daemon-workspace-prompt-file';
 import {
   createWorkspaceTextItemProviders,
   type CoreWorkspaceTextItemsHost,
 } from './workspace-note-items';
-
-/*
- * CAN-9912 / CAN-4735: the daemon's module for `core.workspace.item.{get,list,
- * import,upsert,delete,rollbackPromoted}`. It serves:
- * - code-workspace worktree attachment folders under
- *   `<dataRoot>/workspaces/<workspaceId>/attachments/<storageKey>`,
- * - Cowork workspace attachments under `<coworkRoot>/.{brand}/attachments/`
- *   (`get`, `list`, `import` including draft promotion, `delete`, and
- *   receipt-matched `rollbackPromoted`, advertised at `schemaRevision: 2`),
- * - code workspace notes and prompts (`workspace_notes`, `workspace_prompts`),
- *   whose one writer it is (daemon-workspace-text-items.ts).
- * Cowork and Bot notes and prompts, Bot attachments, and chat-draft staging
- * stay with Electron main (`kindUnavailable` / `unsupportedScope` here).
- */
 
 const SHARED_CONTAINER_VIEWER_PROJECT_ID = 'shared-container-viewer';
 const APP_MANAGED_SENTINELS = new Set([
@@ -89,12 +79,6 @@ const PORTABLE_FILENAME_MAX_BYTES = 255;
 const ATTACHMENT_EXTENSION_TOO_LONG_MESSAGE =
   'Attachment extension is too long';
 
-/**
- * Marker grant held only by the launching desktop's proven peer (CAN-9912).
- * Item writes (`import`, `upsert`, `delete`) require both
- * `core.workspace.write` and this peer marker, so renderer windows and other
- * peers cannot mutate items directly.
- */
 export const DAEMON_WORKSPACE_ITEMS_PEER_GRANT =
   CORE_WORKSPACE_ITEM_GRANTS.peerWrite;
 
@@ -106,6 +90,10 @@ export const CORE_WORKSPACE_ITEMS_WRITE_CALLER_GRANTS: Readonly<
   CanopyCallerDescriptor['grants']
 > = [CORE_WORKSPACE_ITEM_GRANTS.write, DAEMON_WORKSPACE_ITEMS_PEER_GRANT];
 
+export const CORE_WORKSPACE_PROMPT_FILE_CALLER_GRANTS: Readonly<
+  CanopyCallerDescriptor['grants']
+> = [CORE_WORKSPACE_PROMPT_FILE_GRANTS.read];
+
 export const CORE_WORKSPACE_ITEMS_DAEMON_OPERATIONS: readonly string[] = [
   'core.workspace.item.get',
   'core.workspace.item.list',
@@ -113,6 +101,7 @@ export const CORE_WORKSPACE_ITEMS_DAEMON_OPERATIONS: readonly string[] = [
   'core.workspace.item.upsert',
   'core.workspace.item.delete',
   'core.workspace.item.rollbackPromoted',
+  'core.workspace.promptFile.read',
 ];
 
 class UnknownDaemonAttachmentSourceError extends Error {
@@ -155,7 +144,6 @@ function truncateUtf8(value: string, maxBytes: number): string {
   while (end > 0) {
     const candidate = value.slice(0, end);
     if (Buffer.byteLength(candidate, 'utf8') <= maxBytes) {
-      // Never end on half of a surrogate pair.
       return /[\uD800-\uDBFF]$/.test(candidate)
         ? candidate.slice(0, -1)
         : candidate;
@@ -211,9 +199,7 @@ async function createUniqueAttachment<T>(
     try {
       await stat(candidate.absolutePath);
       continue;
-    } catch {
-      // Free as far as stat shows; exclusive creation decides.
-    }
+    } catch {}
     try {
       const result = await create(candidate.absolutePath);
       return { ...candidate, result };
@@ -264,12 +250,6 @@ function attachmentDirForScope(
   return isPathInside(workspaceDir, dir) ? dir : null;
 }
 
-/**
- * Copies one open file into another by position. A stream pipeline over
- * `createReadStream`/`createWriteStream({ autoClose: false })` waits for a
- * `close` the write stream never emits, so the copy hung until the caller's
- * lease ended (CAN-9912).
- */
 async function copyFileHandle(
   source: Awaited<ReturnType<typeof open>>,
   target: Awaited<ReturnType<typeof open>>,
@@ -293,35 +273,18 @@ async function copyFileHandle(
 }
 
 export interface DaemonWorkspaceItemsHostOptions {
-  /** The canonical data root the daemon serves. */
   readonly dataRoot: string;
-  /**
-   * Host operating system (`PlatformServices.os`, passed by the daemon
-   * composition). Required for Cowork manifest path normalization and
-   * cross-process lock keying; fails closed when absent.
-   */
   readonly platform?: PlatformOperatingSystem;
-  /**
-   * Brand-managed directory name inside Cowork workspaces (for example
-   * `.canopy`). Defaults to `.canopy`.
-   */
   readonly coworkManagedDirName?: string;
-  /**
-   * Handle-relative no-follow folder entry commit primitive (`rename` into
-   * private staging + verified `unlink`, wired to `loadFolderEntryCommit` in
-   * `core-daemon`). Without it, Cowork rollback and delete refuse before
-   * removing any file (no path-unlink fallback).
-   */
   readonly coworkCommitVerified?: CoworkAttachmentCommit;
+  readonly admitWorktreeImport?: (
+    scope: WorktreeDataScope,
+  ) => Promise<() => void>;
 }
 
 export interface DaemonWorkspaceItemsModuleOptions extends DaemonWorkspaceItemsHostOptions {
-  /**
-   * The code-workspace notes and prompts store (daemon-workspace-text-items.ts),
-   * composed by the daemon. Without it notes and prompts answer
-   * `core.workspace.item.kindUnavailable`.
-   */
   readonly textItems?: CoreWorkspaceTextItemsHost;
+  readonly customBotHome?: (projectId: string) => Promise<string>;
 }
 
 export function createDaemonWorkspaceItemsHost(
@@ -330,7 +293,8 @@ export function createDaemonWorkspaceItemsHost(
   readonly scopes: CoreWorkspaceItemScopeHost;
   readonly attachments: CoreWorkspaceAttachmentsHost;
 } {
-  const { dataRoot, platform, coworkCommitVerified } = options;
+  const { dataRoot, platform, coworkCommitVerified, admitWorktreeImport } =
+    options;
   const coworkManagedDirName = resolveManagedDirName(
     options.coworkManagedDirName,
   );
@@ -493,9 +457,6 @@ export function createDaemonWorkspaceItemsHost(
     }
   };
 
-  // A worktree-scoped write never reaches the code store for a persisted
-  // Cowork workspace or its legacy alias: the same resolver as `get`/`list`
-  // refuses it as `core.workspace.item.unsupportedScope` (CAN-9912).
   const assertCodeStoreWriteScope = async (
     scope: CoreWorkspaceItemAdmittedScope,
   ): Promise<void> => {
@@ -579,12 +540,23 @@ export function createDaemonWorkspaceItemsHost(
       });
       return result.kind === 'cowork' ? result.entries : [];
     },
+    async admitImport(scope) {
+      if (
+        admitWorktreeImport === undefined ||
+        scope.worktreeId === null ||
+        isCoworkDraftScopePrefix(scope.worktreeId)
+      )
+        return () => undefined;
+      return admitWorktreeImport({
+        projectId: scope.workspaceId,
+        worktreeId: scope.worktreeId,
+      });
+    },
     async importSource(
       scope,
       source,
       signal,
     ): Promise<CoreWorkspaceAttachmentEntry> {
-      // Reserve the full `draft-` prefix before code-worktree store selection.
       if (
         scope.worktreeId !== null &&
         isCoworkDraftScopePrefix(scope.worktreeId)
@@ -632,9 +604,6 @@ export function createDaemonWorkspaceItemsHost(
           }
           return imported.entry;
         }
-        // `source.kind === 'item'` into a Cowork workspace:
-        // supports staged chat draft promotion (`draft-<chatId>`), ephemeral
-        // `> 4 MiB` staging, and copying from an existing attachment item.
         const isDraftSource =
           source.scope.worktreeId !== null &&
           isCoworkDraftScopePrefix(source.scope.worktreeId);
@@ -799,7 +768,6 @@ export function createDaemonWorkspaceItemsHost(
         }
       }
 
-      // Inline bytes import (portable across the daemon transport).
       const rawName = source.filename.replace(/^.*[/\\]/, '');
       const extension = extname(rawName);
       const stem =
@@ -923,12 +891,6 @@ function requireDesktopPeerWrite(context: CanopyHandlerContext): void {
   }
 }
 
-/**
- * `core.workspace.item.{get,list,import,upsert,delete,rollbackPromoted}` on
- * the daemon (CAN-9912 / CAN-4735): code-workspace attachments, Cowork
- * workspace attachments, and code-workspace notes and prompts. Every write is
- * the launching desktop's proven peer's alone.
- */
 export function createCoreWorkspaceItemsDaemonModule(
   options: DaemonWorkspaceItemsModuleOptions,
 ): RuntimeModule {
@@ -942,6 +904,9 @@ export function createCoreWorkspaceItemsDaemonModule(
     ...(options.coworkCommitVerified
       ? { coworkCommitVerified: options.coworkCommitVerified }
       : {}),
+    ...(options.admitWorktreeImport
+      ? { admitWorktreeImport: options.admitWorktreeImport }
+      : {}),
   });
   const handlers = createCoreWorkspaceItemHandlers({
     scopes: host.scopes,
@@ -949,6 +914,13 @@ export function createCoreWorkspaceItemsDaemonModule(
     ...(options.textItems
       ? { providers: createWorkspaceTextItemProviders(options.textItems) }
       : {}),
+  });
+
+  const readPromptFile = createDaemonWorkspacePromptFileReader({
+    dataRoot: options.dataRoot,
+    coworkManagedDirName,
+    ...(options.platform ? { platform: options.platform } : {}),
+    ...(options.customBotHome ? { customBotHome: options.customBotHome } : {}),
   });
 
   return defineRuntimeModule({
@@ -960,6 +932,7 @@ export function createCoreWorkspaceItemsDaemonModule(
           CORE_WORKSPACE_ITEM_QUERIES['core.workspace.item.get'],
         'core.workspace.item.list':
           CORE_WORKSPACE_ITEM_QUERIES['core.workspace.item.list'],
+        ...CORE_WORKSPACE_PROMPT_FILE_QUERY_DEFINITIONS,
       },
       instructions: {
         'core.workspace.item.import':
@@ -1019,6 +992,7 @@ export function createCoreWorkspaceItemsDaemonModule(
           }
           return handlers.queries['core.workspace.item.list'](params, context);
         },
+        'core.workspace.promptFile.read': (params) => readPromptFile(params),
       },
       instructions: {
         'core.workspace.item.import': (params, context) => {

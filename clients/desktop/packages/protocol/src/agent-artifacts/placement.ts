@@ -1,10 +1,5 @@
 import type { AgentArtifactReceiptV1 } from './index';
 
-/**
- * How a turn relates to a receipt it lists: a `pipeline.watch` or
- * `github.watch` receipt only watches its run; every other receipt is
- * something the turn did.
- */
 export type AgentArtifactTurnRelation = 'launched' | 'watching';
 
 export function agentArtifactTurnRelation(
@@ -16,14 +11,8 @@ export function agentArtifactTurnRelation(
     : 'launched';
 }
 
-/** Where a chat's Agent activity receipts render (CAN-4690). */
 export interface AgentActivityPlacement {
-  /** What each turn's transcript box lists. */
   readonly byTurn: Readonly<Record<string, readonly AgentArtifactReceiptV1[]>>;
-  /**
-   * The live runs the turns list, one receipt per run in transcript order.
-   * The host's live section renders them instead of the turns.
-   */
   readonly live: readonly AgentArtifactReceiptV1[];
 }
 
@@ -44,21 +33,6 @@ function sameReceipts(
   );
 }
 
-/**
- * Places each pipeline and GitHub run a chat's turns list in exactly one
- * spot, keyed by the run's `dedupeKey`:
- * - A run in `liveRunKeys` belongs to the host's live section: no turn lists
- *   it, and `live` carries one receipt for it (the latest receipt a turn
- *   launched it with, else the latest that watched it). A host without a
- *   live section passes no keys.
- * - A finished run is listed once: in the latest turn that launched it
- *   (ran, retried or resumed it), else in the latest turn that lists it.
- *
- * Other receipts (capability tiles, automation runs) stay in every turn that
- * lists them. A turn whose receipts are unchanged keeps its input array, and
- * `previous` lets unchanged results keep their identity, so memoized turns
- * skip re-rendering.
- */
 export function placeAgentActivity(
   byTurn: Readonly<Record<string, readonly AgentArtifactReceiptV1[]>>,
   turnIds: readonly string[],

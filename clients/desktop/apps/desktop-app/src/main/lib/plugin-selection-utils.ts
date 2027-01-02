@@ -18,8 +18,6 @@ export function mergePluginSelections(
     mcpHttpAuthPreferences.set(mcpHttpAuthTargetKey(entry.target), entry);
   }
 
-  // Source `collectionIds` from the new canonical field first, falling back
-  // to the deprecated `bundleIds` alias for callers that haven't migrated yet.
   const baseCollectionIds: string[] = [
     ...(base?.collectionIds ?? []),
     ...(base?.bundleIds ?? []),

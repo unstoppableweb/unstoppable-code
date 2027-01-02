@@ -10,19 +10,8 @@ import {
 } from '@canopy/desktop-shared/lib/stable-hash';
 import { buildCurrentUiStateSnapshot } from '@/lib/current-ui-state/buildCurrentUiStateSnapshot';
 
-/**
- * Hard cap (bytes) on the serialized hidden-UI-state envelope sent to the
- * App Advisor. Lists that push the snapshot above this limit are collapsed
- * to counts so the assistant still sees the *shape* of the UI without
- * inflating prompt cost.
- */
 const MAX_SERIALIZED_ENVELOPE_BYTES = 16 * 1024;
 
-/**
- * Default empty envelope. Used until the first reporter or snapshot builder
- * has populated state — at which point {@link recomputeEnvelope} replaces
- * this with the real envelope.
- */
 function emptyEnvelope(): AppAdvisorUiStateEnvelope {
   return {
     version: 1,
@@ -47,27 +36,11 @@ function emptyEnvelope(): AppAdvisorUiStateEnvelope {
 }
 
 interface CurrentUiStateStore {
-  /** Monotonically increasing revision; bumps only when the digest changes. */
   revision: number;
-  /** Latest published envelope. */
   envelope: AppAdvisorUiStateEnvelope;
-  /**
-   * Component-local UI slices registered via {@link useCurrentUiStateReporter}.
-   * The snapshot builder reads these alongside zustand stores to produce
-   * the final snapshot.
-   */
   slices: Record<string, AppAdvisorJson>;
-  /**
-   * Upsert (or clear when `value` is `null`) a named slice and recompute the
-   * envelope. The envelope only advances if the resulting digest changed.
-   */
   updateSlice(key: string, value: AppAdvisorJson | null): void;
-  /**
-   * Force a recompute after a tracked zustand store has changed but no slice
-   * was updated. Idempotent — only bumps `revision` on a digest change.
-   */
   recomputeEnvelope(): void;
-  /** Snapshot the latest envelope without recomputing. */
   getEnvelope(): AppAdvisorUiStateEnvelope;
 }
 
@@ -107,7 +80,6 @@ function bumpEnvelopeIfChanged(
   const serialized = stableStringify(snapshot);
   const digest = fnv1aHex(serialized);
   if (digest === state.envelope.digest) {
-    // Slices may have changed but the produced snapshot is byte-identical.
     if (slices !== state.slices) {
       return { slices };
     }
@@ -124,15 +96,6 @@ function bumpEnvelopeIfChanged(
   return { revision, envelope, slices };
 }
 
-// ---------------------------------------------------------------------------
-// Stable JSON + digest helpers
-// ---------------------------------------------------------------------------
-
-/**
- * If serialization exceeds {@link MAX_SERIALIZED_ENVELOPE_BYTES}, collapse
- * countable collections, shorten large strings, and finally drop optional
- * fields until the serialized envelope is guaranteed to fit under the cap.
- */
 function clampSerializedSnapshot(
   snapshot: AppAdvisorUiStateSnapshot,
 ): AppAdvisorUiStateSnapshot {
@@ -141,8 +104,6 @@ function clampSerializedSnapshot(
   }
 
   let next = collapseArrays(snapshot) as AppAdvisorUiStateSnapshot;
-  // Availability is a bounded page vocabulary used as a contract by action
-  // discovery, rather than a countable UI collection. Keep its array shape.
   next = { ...next, availablePages: snapshot.availablePages };
   if (serializedEnvelopeLength(next) <= MAX_SERIALIZED_ENVELOPE_BYTES) {
     return next;
@@ -164,7 +125,6 @@ function clampSerializedSnapshot(
     'activePipeline',
     'activeChat',
     'selectedWorktree',
-    'codeGraphPanel',
     'settings',
     'sidebar',
   ];

@@ -14,7 +14,6 @@ import {
   type ProjectActionType,
 } from './actions';
 
-/** One catalog field row. */
 export function field(
   name: string,
   type: string,
@@ -90,7 +89,6 @@ const PROJECT_READ_NOTES: readonly string[] = [
   'Visible user/assistant text and basename-only file references only; no tool calls, tool results, thinking, hidden context, system/hook/info blocks, or child agents. Empty visible projections are excluded. Each message is capped at 8,000 characters with truncation marked.',
 ];
 
-/** The explicit-target project actions' catalog rows: discovery, reads and writes. */
 export const PROJECT_ACTION_CATALOG: readonly AgentActionCatalogEntry<
   ProjectActionType,
   ProjectAction
@@ -540,7 +538,7 @@ export const PROJECT_ACTION_CATALOG: readonly AgentActionCatalogEntry<
     notes: [
       'Returns SteeredInputReceipt: address, queuedMessageId, disposition steered and steeredAt. No compare-and-set is promised.',
       'Keeps the original input sender and provenance; records the steering actor separately. Self-steer is allowed because it creates no input.',
-      'An ineligible input stays queued with missing_capability. Root chats and Orchestrator only; managed delegates cannot discover or dispatch this action.',
+      'An ineligible input stays queued with missing_capability. So does one the chat cannot take into a running turn: it goes back in the queue, is sent in queue order, and is never reported as steered. Root chats and Orchestrator only; managed delegates cannot discover or dispatch this action.',
     ],
   },
   {

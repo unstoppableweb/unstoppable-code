@@ -1,20 +1,11 @@
 import { z } from 'zod';
 
-/*
- * CAN-9912 L6: the one seeded transcript a daemon chat create serves besides
- * an empty one. A PR status bar chat (merge conflicts, review comment triage,
- * failing CI checks, merge queue) starts with a single system message that
- * holds its `builtin_gh_chat_info` source banner, as the desktop's
- * `lib/builtin-gh-chat.ts` builds it. The banner holds no secret, no host
- * path and no provider session, so the daemon may commit it as the new tab's
- * transcript. Every other seeded transcript stays with Electron main.
- */
-
 const id = z.string().min(1).max(512);
 const timestamp = z.number().finite().nonnegative();
 const label = z.string().max(1_024);
 
-/** The PR status bar chat kinds, as `builtin_gh_chat_info.kind`. */
+export const CORE_CHAT_SEED_NOTICE_MAX_LENGTH = 4_096;
+
 export const CORE_CHAT_SOURCE_BANNER_KINDS = [
   'merge_conflict',
   'review_comment_triage',
@@ -22,7 +13,6 @@ export const CORE_CHAT_SOURCE_BANNER_KINDS = [
   'merge_queue',
 ] as const;
 
-/** One `builtin_gh_chat_info` block, as the desktop transcript stores it. */
 export const CoreChatSourceBannerBlockSchema = z.strictObject({
   type: z.literal('builtin_gh_chat_info'),
   kind: z.enum(CORE_CHAT_SOURCE_BANNER_KINDS),
@@ -31,27 +21,62 @@ export const CoreChatSourceBannerBlockSchema = z.strictObject({
   timestamp,
 });
 
-/** The system message that carries the banner, and nothing else. */
-export const CoreChatSourceBannerMessageSchema = z.strictObject({
-  id,
-  role: z.literal('system'),
-  blocks: z.tuple([CoreChatSourceBannerBlockSchema]),
+const rebaseBannerBlock = z.strictObject({
+  type: z.literal('rebase_resolution_info'),
+  kind: z.enum(['rebase_conflict', 'stash_pop_conflict']),
+  repoName: label,
+  branchName: label,
   timestamp,
 });
 
-/** A create seed's `messages` when it is exactly one source banner. */
-export const CoreChatSourceBannerSeedSchema = z.tuple([
-  CoreChatSourceBannerMessageSchema,
+const hookBannerBlock = z.strictObject({
+  type: z.literal('hook_info'),
+  triggerName: label,
+  timestamp,
+});
+
+const systemMessage = { id, role: z.literal('system'), timestamp };
+
+const hookBannerMessage = z.strictObject({
+  ...systemMessage,
+  blocks: z.tuple([hookBannerBlock]),
+});
+
+export const CoreChatSourceBannerMessageSchema = z.strictObject({
+  ...systemMessage,
+  blocks: z.tuple([
+    z.discriminatedUnion('type', [
+      CoreChatSourceBannerBlockSchema,
+      rebaseBannerBlock,
+      hookBannerBlock,
+    ]),
+  ]),
+});
+
+export const CoreChatSourceBannerSeedSchema = z.union([
+  z.tuple([CoreChatSourceBannerMessageSchema]),
+  z.tuple([
+    hookBannerMessage,
+    z.strictObject({
+      ...systemMessage,
+      blocks: z.tuple([
+        z.strictObject({
+          type: z.literal('text'),
+          text: z.string().min(1).max(CORE_CHAT_SEED_NOTICE_MAX_LENGTH),
+        }),
+      ]),
+    }),
+  ]),
 ]);
 
 export type CoreChatSourceBannerMessage = z.infer<
   typeof CoreChatSourceBannerMessageSchema
 >;
 
-/**
- * Whether a create seed's `messages` is one a daemon chat create serves: an
- * empty transcript, or exactly one source banner message.
- */
+export function isCoreChatHookSeedTranscript(value: unknown): boolean {
+  return Array.isArray(value) && hookBannerMessage.safeParse(value[0]).success;
+}
+
 export function isCoreChatDaemonSeedTranscript(value: unknown): boolean {
   return (
     (Array.isArray(value) && value.length === 0) ||

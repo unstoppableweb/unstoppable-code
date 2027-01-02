@@ -39,8 +39,6 @@ export interface TranscriptPerformanceCorrelation {
 }
 
 declare global {
-  // Installed only by the desktop performance harness. The build-time E2E
-  // guard lets production bundling eliminate every call's recording branch.
   var __CANOPY_TRANSCRIPT_PERF__: TranscriptPerformanceAccumulator | undefined;
 }
 
@@ -97,10 +95,6 @@ function recordTranscriptPerformanceStage(
   accumulator.stages[stage] = aggregate;
 }
 
-/**
- * Time one transcript stage when the E2E performance harness is active.
- * Production builds inline `__CANOPY_E2E__` to false and remove this branch.
- */
 export function beginTranscriptPerformanceStage(
   stage: TranscriptPerformanceStage,
   initialWork: Readonly<Record<string, number>> = {},

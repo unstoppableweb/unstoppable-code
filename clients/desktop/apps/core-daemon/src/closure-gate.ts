@@ -12,25 +12,13 @@ import {
 } from '@canopy/core-runtime';
 
 export interface ClosureGate {
-  /** The only host platform the daemon composes. */
   readonly platform: PlatformServices;
-  /** The host's trusted TokenUser observation, gated like identity reads. */
   readonly windowsPrincipal?: () => Promise<string>;
-  /** Idempotent: no identity, permission, power or Trash helper starts after it. */
   seal(): void;
 }
 
 const SEALED = 'daemon closure sealed';
 
-/**
- * The sole holder of the raw host platform and principal observer for one
- * owned daemon run. Identity, permission and process-table reads, power and
- * Trash requests, the platform's helper launches, check the run's closure
- * context and are refused once sealed. Assertions already held end with their own release. Tree
- * termination is never offered: nothing in the daemon uses it, and its
- * taskkill has no edge. A proven termination of one process (CAN-9905) is
- * gated like the reads: refused as unverifiable once sealed, nothing ended.
- */
 export function createClosureGate(
   raw: PlatformServices,
   host: { readonly windowsPrincipal?: () => Promise<string> } = {},

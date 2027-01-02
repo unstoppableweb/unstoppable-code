@@ -31,7 +31,6 @@ export type { AgentModelsAPI };
 
 export function createAgentsAPI(): AgentModelsAPI {
   return {
-    // ---- Local Agent model CRUD -------------------------------------------
     list: (): Promise<ListAgentModelsResponse> =>
       ipcRenderer.invoke(IPC_CHANNELS.agentsList),
     get: (id: string): Promise<AgentModelDefinition | null> =>
@@ -67,7 +66,6 @@ export function createAgentsAPI(): AgentModelsAPI {
     uninstallPublic: (request: UninstallPublicAgentRequest): Promise<void> =>
       ipcRenderer.invoke(IPC_CHANNELS.agentsUninstallPublic, request),
 
-    // ---- Shared (Canopy Cloud) Agent CRUD ---------------------------------
     listShared: (
       request: ListSharedAgentsRequest,
     ): Promise<ListSharedAgentsResponse> =>
@@ -91,7 +89,6 @@ export function createAgentsAPI(): AgentModelsAPI {
     revokePublicShare: (agentId: string): Promise<void> =>
       ipcRenderer.invoke(IPC_CHANNELS.agentsPublicShareRevoke, agentId),
 
-    // ---- Local registry change notifications ------------------------------
     onChanged: (callback: () => void): (() => void) => {
       const handler = (): void => {
         callback();

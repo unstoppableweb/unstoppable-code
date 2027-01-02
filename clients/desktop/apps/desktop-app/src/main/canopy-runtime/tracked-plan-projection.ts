@@ -31,7 +31,6 @@ function isPlanSource(source: string): source is PlanSource {
   return PLAN_SOURCE_NAMES.has(source);
 }
 
-/** Refused before dispatch with the engine's own message, as it always was. */
 export function knownSource(source: string): PlanSource {
   if (isPlanSource(source)) return source;
   throw new CanopyOperationError({
@@ -41,15 +40,9 @@ export function knownSource(source: string): PlanSource {
   });
 }
 
-/**
- * The error a caller answered before it dispatched: a scope with no plans,
- * an import path plan-import refused, or a failure the dispatcher reports as
- * internal, keeps its original error; a typed refusal is answered as it is.
- */
 export function legacyError(error: unknown): unknown {
   if (
     error instanceof CanopyOperationError &&
-    // A Node errno error may come from another realm, which instanceof misses.
     (error.runtimeCause instanceof Error ||
       types.isNativeError(error.runtimeCause)) &&
     (error.payload.kind === 'internal' ||
@@ -70,7 +63,6 @@ export function writtenTrackedPlan(record: PlanRecord | null): TrackedPlanData {
   return plan;
 }
 
-/** A create the engine refuses for its source is refused before dispatch. */
 export function planCreateParams(
   scope: PlanScope,
   request: CreateTrackedPlanRequest,
@@ -93,10 +85,6 @@ export function planUpdateParams(
   };
 }
 
-/**
- * Refused before dispatch with plan-import's own messages, as it always was:
- * the operation takes only a worktree-relative path that stays inside it.
- */
 export function planImportParams(
   scope: PlanScope,
   request: ImportTrackedPlanRequest & { filePath: string },

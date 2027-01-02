@@ -5,7 +5,6 @@ type HeldQueueComposerPort = Parameters<
   typeof bindHeldQueueComposerRecovery
 >[0];
 
-/** Keep held history until the chat identity or its store changes. */
 export function useHeldQueueComposerRecovery(
   key: string | undefined,
   port: HeldQueueComposerPort,

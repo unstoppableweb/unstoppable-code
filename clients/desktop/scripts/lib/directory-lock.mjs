@@ -1,24 +1,3 @@
-/**
- * A cross-process lock for dev scripts that never deletes a lock to take it
- * over, so a waiter acting on an outdated view can't remove a lock another
- * process has just taken.
- *
- * `lockPath` is a directory of numbered generations. Generation `n` is held
- * by the process that created `<lockPath>/<n>` with `mkdir`, which exactly one
- * process can do. Its `holder.json` names the holder's pid and a token. To
- * release, the holder writes a `released` marker into its own generation.
- * To take the lock, a process creates the generation after the newest one,
- * which it may do only when the newest is released, its holder is gone (after
- * `graceMs`, which covers a holder that died between `mkdir` and writing
- * `holder.json`), or, with `staleMs`, it is older than that even though a
- * process with the holder's pid is alive (a hung holder, or a reused pid).
- * Two processes that both judge the newest generation free race on the same
- * `mkdir`, and one loses and looks again.
- *
- * The new holder deletes older generations. A process whose view predates
- * that cleanup could recreate one of them, so after creating a generation,
- * a process checks that none newer exists, and gives it up if one does.
- */
 import { randomUUID } from 'node:crypto';
 import {
   existsSync,
@@ -65,7 +44,6 @@ function readHolder(generationPath) {
   }
 }
 
-/** Whether generation `n` may be succeeded, and its holder when it may not. */
 function judge(lockPath, n, { graceMs, staleMs }) {
   const generationPath = join(lockPath, String(n));
   if (existsSync(join(generationPath, RELEASED))) return { free: true };
@@ -75,7 +53,6 @@ function judge(lockPath, n, { graceMs, staleMs }) {
     try {
       startedAtMs = statSync(generationPath).mtimeMs;
     } catch {
-      // Cleaned up since the listing; the caller looks again.
       return { free: false, holder: null, vanished: true };
     }
   }
@@ -86,11 +63,6 @@ function judge(lockPath, n, { graceMs, staleMs }) {
   return { free: holderGone || stale, holder };
 }
 
-/**
- * Takes the lock at `lockPath`, waiting up to `timeoutMs`. `onWait` is called
- * once, with the holder (or null), the first time the lock is found held.
- * Throws `timeoutMessage` when the wait runs out.
- */
 export function acquireDirectoryLock({
   lockPath,
   timeoutMs,
@@ -134,21 +106,15 @@ export function acquireDirectoryLock({
         { encoding: 'utf8', mode: 0o600, flag: 'wx' },
       );
     } catch (error) {
-      // A recreated old generation that a newer holder cleaned up again
-      // (ENOENT), or that another delayed process recreated and claimed
-      // first (EEXIST). Either way it isn't ours; look again.
       if (error?.code === 'ENOENT' || error?.code === 'EEXIST') continue;
       throw error;
     }
     const release = () => {
       try {
         writeFileSync(join(generationPath, RELEASED), '', { flag: 'wx' });
-      } catch {
-        // Already released, or cleaned up after a newer holder took over.
-      }
+      } catch {}
     };
     if (generations(lockPath).some((n) => n > mine)) {
-      // This number was recreated after a newer holder cleaned it up.
       release();
       continue;
     }

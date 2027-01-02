@@ -18,13 +18,6 @@ import { CUSTOMIZE_ROW_GRID_CLASS } from '@canopy/ui-shared/lib/customize-grid';
 import type { UnifiedPluginEntry } from '@canopy/ui-shared/lib/unified-plugin-entry';
 import { LAB_MCP, labEntry } from './componentsLabCustomize';
 
-/**
- * Prototype, not shipped UI: Customize split into Installed, Recommended and
- * Available, each one flat list. Every entry is made up. Each item has one
- * source (`LabSource`); its name rides in `authorName`, the row's publisher
- * line, because the entry has no source field yet.
- */
-
 type Mode = 'installed' | 'recommended' | 'available';
 type Kind = 'plugin' | 'app' | 'skill' | 'agent';
 type Owner = 'you' | 'org' | 'teammate' | 'app' | 'marketplace' | 'other';
@@ -32,11 +25,6 @@ type Project = 'canopy' | 'web-portal';
 
 type Status = 'active' | 'available' | 'disabled';
 
-/**
- * Where an item comes from: the one fact the row's second line, its lock,
- * the lock's reason and the From filter all read. `publisher` is for an item
- * not added yet, which has a maker and no owner.
- */
 type LabSource =
   | { readonly kind: 'you' | 'app' }
   | {
@@ -45,7 +33,6 @@ type LabSource =
     }
   | { readonly kind: 'project'; readonly name: Project };
 
-/** The second line: a name, with no verb before it. */
 function sourceText(source: LabSource): string {
   switch (source.kind) {
     case 'you':
@@ -61,7 +48,6 @@ function sourceText(source: LabSource): string {
   }
 }
 
-/** Why the person cannot change an item from this source; none when they can. */
 function sourceLock(source: LabSource): string | undefined {
   switch (source.kind) {
     case 'org':
@@ -75,10 +61,6 @@ function sourceLock(source: LabSource): string | undefined {
   }
 }
 
-/**
- * The sentence the source's one name stands for, shown on hover. An item not
- * added yet is recommended by its source; "You" needs no sentence.
- */
 function sourceDetail(source: LabSource, adding: boolean): string | undefined {
   switch (source.kind) {
     case 'you':
@@ -119,26 +101,17 @@ function ownerOf(source: LabSource): Owner {
 
 interface LabInstance {
   readonly name: string;
-  /** The projects that use this copy. */
   readonly projects: readonly Project[];
 }
 
 interface LabItem {
   readonly entry: UnifiedPluginEntry;
   readonly source: LabSource;
-  /** The person's own setting; absent on an item not added yet. */
   readonly status?: Status;
-  /** The harnesses that have it, or could; every harness when absent. */
   readonly harnesses?: readonly Harness[];
   readonly signIn?: boolean;
   readonly update?: boolean;
-  /** Who the person shared their own item with: an account or a team. */
   readonly sharedWith?: string;
-  /**
-   * The separately set-up copies of one item, when it has more than one.
-   * Today only an MCP server has them (one per account); the list reads
-   * nothing MCP-specific from them, so a plugin or skill could carry them.
-   */
   readonly instances?: readonly LabInstance[];
 }
 
@@ -146,7 +119,6 @@ const noop = (): void => undefined;
 const SKILL = { kind: 'skill', typeLabel: 'Skill' } as const;
 type Harness = 'claude' | 'codex' | 'cursor' | 'copilot' | 'opencode';
 
-/** The harnesses this made-up person has set up. */
 const HARNESS_OPTIONS: readonly FilterOption<Harness>[] = [
   { value: 'claude', label: 'Claude Code' },
   { value: 'codex', label: 'Codex' },
@@ -162,10 +134,6 @@ function harnessLabel(harness: Harness): string {
   );
 }
 
-/**
- * Which harnesses have an item, said only when it is not all of them: the
- * one it is in, the one it is missing from, or a count.
- */
 function harnessNote(harnesses: readonly Harness[]): string | undefined {
   const [only] = harnesses;
   if (harnesses.length === ALL_HARNESSES.length) return undefined;
@@ -178,14 +146,12 @@ function harnessNote(harnesses: readonly Harness[]): string | undefined {
     : `${String(harnesses.length)} of ${String(ALL_HARNESSES.length)} harnesses`;
 }
 
-/** Which harnesses a count stands for; the other notes already name theirs. */
 function harnessDetail(harnesses: readonly Harness[]): string | undefined {
   return harnessNote(harnesses)?.endsWith('harnesses')
     ? `In ${harnesses.map(harnessLabel).join(', ')}`
     : undefined;
 }
 
-/** No harness data, so the row draws no harness logos. */
 const NO_HARNESS_CHIPS = {
   harnessRows: undefined,
   harnessCompatibility: { version: 1, rulesVersion: 1, harnesses: {} },
@@ -208,12 +174,6 @@ const STATUS_COPY: Readonly<
   },
 };
 
-/**
- * A row's status choices for the scope on screen. A plugin has no On demand:
- * Claude Code loads every enabled plugin, so the status could not keep one
- * out. A project chooses only between Always on and On demand; Disabled is
- * for every project.
- */
 function statusOptions(
   entry: UnifiedPluginEntry,
   project: Project | null,
@@ -238,7 +198,6 @@ function statusOptions(
     .map((value) => ({ value, ...copy[value] }));
 }
 
-/** What a project sets for itself, over the person's own setting. */
 const PROJECT_SETTINGS: Readonly<Record<string, Status>> = {
   'canopy:lab-tile-src-terraform': 'active',
 };
@@ -284,10 +243,6 @@ function withSkills(skills: number): UnifiedPluginEntry['components'] {
   return { skills, mcpServers: 0, commands: 0, agents: 0 };
 }
 
-/**
- * What adding an item involves, in place of its kind: a server asks for a
- * login and a plugin brings skills with it. A skill needs no hint.
- */
 function addHint(entry: UnifiedPluginEntry): string | undefined {
   if (entry.kind === 'app') return 'Login needed';
   const { skills } = entry.components;
@@ -298,12 +253,8 @@ function addHint(entry: UnifiedPluginEntry): string | undefined {
 
 const CONNECTED = { ...LAB_MCP, connection: { status: 'connected' } } as const;
 
-// Alphabetical: an item that needs something says so on its own row and
-// keeps its place.
 const INSTALLED: readonly LabItem[] = [
   installed('src-acme-review', 'Acme code review', ACME, 'active', SKILL),
-  // Set up in Codex's own config: still the person's, and the line says it
-  // is Codex only.
   installed('src-context7', 'Context7', YOU, 'active', CONNECTED, {
     harnesses: ['codex'],
   }),
@@ -401,14 +352,12 @@ const INSTALLED: readonly LabItem[] = [
     'available',
     SKILL,
   ),
-  // On demand for the person; canopy turns it on (`PROJECT_SETTINGS`).
   installed('src-terraform', 'Terraform plan', YOU, 'available', SKILL, {
     sharedWith: 'Web team',
   }),
   installed('src-my-skill', 'Write changelog', YOU, 'disabled', SKILL),
 ];
 
-// Someone picked these for you; the line names who.
 const RECOMMENDED: readonly LabItem[] = [
   available(
     'br-design',
@@ -427,8 +376,6 @@ const RECOMMENDED: readonly LabItem[] = [
   ),
 ];
 
-// Everything you can add; the line names who publishes it. Recommended items
-// are here too, so a search of this tab never misses one.
 const AVAILABLE: readonly LabItem[] = [
   ...RECOMMENDED,
   available('br-jira', 'Jira', publisher('Atlassian'), LAB_MCP),
@@ -461,22 +408,17 @@ const KIND_OPTIONS: readonly FilterOption<Kind>[] = [
   { value: 'agent', label: 'Agents' },
 ];
 
-// A project's own items and a plugin's parts show under Anyone; the project
-// switch covers the first, and nobody filters for the second.
 const OWNER_OPTIONS: Readonly<Record<Mode, readonly FilterOption<Owner>[]>> = {
-  // Who controls it.
   installed: [
     { value: 'you', label: 'You' },
     { value: 'org', label: 'Acme' },
     { value: 'teammate', label: 'Teammates' },
     { value: 'app', label: 'Built in' },
   ],
-  // Who suggested it.
   recommended: [
     { value: 'org', label: 'Acme' },
     { value: 'teammate', label: 'Teammates' },
   ],
-  // Where it is published.
   available: [
     { value: 'org', label: 'Acme' },
     { value: 'teammate', label: 'Teammates' },
@@ -518,7 +460,6 @@ function matches(
     (kind === null || entry.kind === kind) &&
     (owner === null || ownerOf(source) === owner) &&
     (harness === null || harnesses.includes(harness)) &&
-    // A project shows its own items and everything that applies everywhere.
     (project === null ||
       source.kind !== 'project' ||
       source.name === project) &&
@@ -528,7 +469,6 @@ function matches(
   );
 }
 
-/** Prototype: Customize as Installed, Recommended and Available. */
 export function CustomizeSourcesPrototypeSpecimen(): JSX.Element {
   const [mode, setMode] = useState<Mode>('installed');
   const [kind, setKind] = useState<Kind | null>(null);
@@ -537,15 +477,11 @@ export function CustomizeSourcesPrototypeSpecimen(): JSX.Element {
   const [harness, setHarness] = useState<Harness | null>(null);
   const [statusFilter, setStatusFilter] = useState<StatusFilter | null>(null);
   const [sharedOnly, setSharedOnly] = useState(false);
-  // What clears each cue: a log-in fixes a problem, and opening
-  // Recommended marks its items seen. Removal is on the detail page.
   const [loggedIn, setLoggedIn] = useState<ReadonlySet<string>>(new Set());
   const [seenRecommended, setSeenRecommended] = useState(false);
   const needsLogIn = (item: LabItem): boolean =>
     item.signIn === true && !loggedIn.has(item.entry.id);
   const [query, setQuery] = useState('');
-  // Settings by scope and entry id: `all:<id>` is the person's own, and
-  // `<project>:<id>` is that project's.
   const [statuses, setStatuses] =
     useState<Readonly<Record<string, Status>>>(PROJECT_SETTINGS);
   const scope = project ?? 'all';
@@ -556,7 +492,6 @@ export function CustomizeSourcesPrototypeSpecimen(): JSX.Element {
   }: LabItem): {
     readonly value: Status;
     readonly lockReason?: string;
-    /** The project sets something other than the person's own setting. */
     readonly setForProject: boolean;
   } => {
     const own = statuses[`all:${entry.id}`] ?? status ?? 'active';
@@ -583,10 +518,8 @@ export function CustomizeSourcesPrototypeSpecimen(): JSX.Element {
       (statusFilter === null ||
         (statusFilter === 'attention'
           ? needsLogIn(item) || item.update === true
-          : // An item not added yet has no status to match.
-            item.status !== undefined && control(item).value === statusFilter)),
+          : item.status !== undefined && control(item).value === statusFilter)),
   );
-  // A problem is something the person can fix; a disabled item has none.
   const hasProblem = INSTALLED.some(
     (item) => needsLogIn(item) && control(item).value !== 'disabled',
   );
@@ -624,7 +557,6 @@ export function CustomizeSourcesPrototypeSpecimen(): JSX.Element {
       onClear: (): void => setHarness(null),
       testId: 'lab-customize-sources-harness',
     }),
-    // Only an installed item has a status or a share of the person's own.
     ...(mode === 'installed'
       ? [
           pageFilter<StatusFilter>({
@@ -667,7 +599,6 @@ export function CustomizeSourcesPrototypeSpecimen(): JSX.Element {
       {setForProject && (
         <span className="text-xs fg-tertiary">Set for {project}</span>
       )}
-      {/* A locked item keeps the control, disabled, and says why on hover. */}
       <Tooltip
         label={lockReason}
         clamp={false}
@@ -677,7 +608,6 @@ export function CustomizeSourcesPrototypeSpecimen(): JSX.Element {
           <SettingsSelect<Status>
             aria-label={`Status for ${entry.name}`}
             appearance="quiet"
-            // A locked row keeps every choice, so its value always has a label.
             options={statusOptions(
               entry,
               lockReason === undefined ? project : null,
@@ -703,7 +633,6 @@ export function CustomizeSourcesPrototypeSpecimen(): JSX.Element {
         onChange={(next): void => {
           setMode(next);
           if (next === 'recommended') setSeenRecommended(true);
-          // These three mean something else, or nothing, on another tab.
           setOwner(null);
           setStatusFilter(null);
           setSharedOnly(false);
@@ -713,8 +642,6 @@ export function CustomizeSourcesPrototypeSpecimen(): JSX.Element {
             id: 'installed',
             label: 'Installed',
             count: INSTALLED.length,
-            // Orange: waiting on the person. The sidebar's Customize dot
-            // would follow this one alone.
             ...(hasProblem
               ? { icon: <Dot tone="attention" label="Needs attention" /> }
               : {}),
@@ -723,7 +650,6 @@ export function CustomizeSourcesPrototypeSpecimen(): JSX.Element {
             id: 'recommended',
             label: 'Recommended',
             count: RECOMMENDED.length,
-            // Blue: something new to read, gone once the tab is opened.
             ...(!seenRecommended
               ? { icon: <Dot tone="unread" label="New recommendations" /> }
               : {}),
@@ -739,9 +665,6 @@ export function CustomizeSourcesPrototypeSpecimen(): JSX.Element {
             aria-label="Search Customize"
           />
         </div>
-        {/* One Filter menu on every tab, with no row icons: none of these
-            filters needs one to be told apart. The project switch stays out
-            because it changes what each row's status means. */}
         <FilterMenuButton
           testId="lab-customize-sources-filter"
           groups={filters.map((filter) => filter.group)}
@@ -775,9 +698,6 @@ export function CustomizeSourcesPrototypeSpecimen(): JSX.Element {
             const { entry, source, update, instances } = item;
             const signIn = needsLogIn(item);
             const adding = item.status === undefined;
-            // After the source, the line carries what the list would
-            // otherwise need a kind label for: what Add involves, or the
-            // copy a project uses.
             const shared =
               item.sharedWith === undefined
                 ? undefined
@@ -832,8 +752,6 @@ export function CustomizeSourcesPrototypeSpecimen(): JSX.Element {
                     }
                   : instances !== undefined && project === null
                     ? {
-                        // Each copy has its own setting, so the row opens the
-                        // item's page instead of offering one.
                         status: (
                           <Button
                             variant="ghost"
@@ -847,9 +765,6 @@ export function CustomizeSourcesPrototypeSpecimen(): JSX.Element {
                         ),
                       }
                     : { status: rowStatus(entry, control(item)) })}
-                // What the row needs from the person sits beside its status,
-                // so every row keeps two lines. Line 2 says what is wrong;
-                // the button stays plain.
                 {...(signIn || update
                   ? {
                       inlineAction: (

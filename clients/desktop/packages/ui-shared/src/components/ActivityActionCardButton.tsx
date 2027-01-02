@@ -16,29 +16,12 @@ export interface ActivityActionCardButtonProps extends Omit<
   ButtonHTMLAttributes<HTMLButtonElement>,
   'children'
 > {
-  /** The section's own icon, in the leading slot. */
   readonly icon: ReactNode;
-  /** The action, as a visible label and the button's accessible name. */
   readonly label: string;
-  /**
-   * Why the card is empty, on the same line after the label in quieter ink.
-   * It truncates before the label does and is exposed as the button's
-   * accessible description.
-   */
   readonly description?: ReactNode;
-  /**
-   * Content continues in the same card below the button, so the button keeps
-   * only its top corners and drops its own elevation.
-   */
   readonly attached?: boolean;
 }
 
-/**
- * Set by the Activity card around a section body. The card keeps an empty
- * section's body hidden and runs its action when the person picks it from
- * the card's More menu (`runOnMount`), so the action draws as a plain row.
- * The card clears the request itself once the commit's effects have run.
- */
 export interface ActivityCardAction {
   readonly runOnMount: boolean;
 }
@@ -61,15 +44,12 @@ function ActivityCardActionRow({
   const ran = useRef(false);
   const { runOnMount } = cardAction;
   useEffect(() => {
-    // A kept-mounted body sees the request arrive later, and again on a
-    // second pick, so it rearms when the request clears.
     if (!runOnMount) {
       ran.current = false;
       return;
     }
     if (ran.current) return;
     ran.current = true;
-    // A real click, so the host's handler gets the event it expects.
     ref.current?.click();
   }, [runOnMount]);
   return (
@@ -85,12 +65,6 @@ function ActivityCardActionRow({
   );
 }
 
-/**
- * The empty activity section rendered as one full-card action (the desktop
- * "Add MCP server" and "Generate summary" cards): the whole card is the
- * button, with the section icon and the action label on one line. Hosts
- * supply the handler; geometry, surface and motion live here.
- */
 export const ActivityActionCardButton = forwardRef<
   HTMLButtonElement,
   ActivityActionCardButtonProps
@@ -119,8 +93,8 @@ export const ActivityActionCardButton = forwardRef<
       type="button"
       aria-label={label}
       {...(hasDescription ? { 'aria-describedby': descriptionId } : {})}
-      presentation="activity-action-card"
-      appearance={{ attached }}
+      presentation="capability-trigger"
+      appearance={{ layout: 'inline', attached }}
       data-activity-action-card-button="true"
     >
       <span className="inline-flex h-4 w-4 shrink-0 items-center justify-center fg-secondary [&_svg]:h-4 [&_svg]:w-4">

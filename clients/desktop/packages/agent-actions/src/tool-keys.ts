@@ -1,11 +1,6 @@
 import { buildInjectedToolNamesForBrand } from '@canopy/protocol/brand';
 import type { AgentActionBrand } from './brand';
 
-/**
- * Injected-tool canonical keys of the agent action tools. They are a subset
- * of the desktop injected-tool registry keys and carry the same display
- * names, so every host advertises the same tool names.
- */
 export const AGENT_ACTION_TOOL_KEYS = [
   'search_actions',
   'dispatch_action',
@@ -35,7 +30,6 @@ export const AGENT_ACTION_TOOL_KEYS = [
 
 export type AgentActionToolKey = (typeof AGENT_ACTION_TOOL_KEYS)[number];
 
-/** The tools a cloud chat exposes; a branched agent needs a local worktree. */
 export const CLOUD_AGENT_ACTION_TOOL_KEYS = [
   'search_actions',
   'dispatch_action',
@@ -89,7 +83,6 @@ export const AGENT_ACTION_TOOL_DISPLAY_NAMES = {
   request_steering: 'RequestSteering',
 } as const satisfies Record<AgentActionToolKey, string>;
 
-/** The Codex dynamic-tool name of an agent action tool for a brand. */
 export function agentActionCodexToolName(
   brand: AgentActionBrand,
   key: AgentActionToolKey,

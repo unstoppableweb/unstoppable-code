@@ -54,11 +54,6 @@ import { DisplayAvatar } from '../primitives/DisplayAvatar';
 import { Divider } from '../primitives/Surface';
 import { Menu } from '../primitives/Menu';
 
-/**
- * Row kinds. MCP servers are one kind however the host built the row: the
- * portal's catalog refs and the desktop's device and account servers both
- * project as `mcp` (REG-3033). Device versus account is the Source column.
- */
 export type UnifiedTableKind = 'skill' | 'plugin' | 'collection' | 'mcp';
 export type UnifiedTableSelectedFilter = 'all' | 'yes' | 'no';
 export type UnifiedTableSourceIcon =
@@ -88,16 +83,8 @@ export interface UnifiedTableRow {
   description: string;
   logoUrl?: string;
   curatedKey?: string;
-  /**
-   * Keep this row out of the "N selected" summary even while it is in
-   * `selectedKeys`. For rows that are checked to state a fact rather than to
-   * record a choice — a capability linked on the user's provider account is
-   * checked, unchangeable, and never written to any saved configuration, so
-   * counting it tells the user they selected something they did not.
-   */
   excludeFromSelectionCount?: boolean;
   source: string;
-  /** Stable filter identity; falls back to `source` for legacy desktop rows. */
   sourceId?: string;
   sourceSubtitle: string;
   sourceIcon: UnifiedTableSourceIcon;
@@ -105,20 +92,12 @@ export interface UnifiedTableRow {
   badges?: UnifiedTableBadge[];
   toggleMode?: UnifiedTableToggleMode;
   toggleReason?: string;
-  /** Display-only host action for a row that needs setup before selection. */
   selectionAction?: ReactNode;
-  /**
-   * Host action for a row that stays selectable while it needs attention,
-   * such as connecting a server chosen before it is connected. Renders in the
-   * trailing cell, before View.
-   */
   rowAction?: ReactNode;
   providerSupport?: UnifiedProviderSupport;
   codexCompatDisabled?: boolean;
   viewDisabled?: boolean;
-  /** Optional plugin contents, already resolved for the host's provider. */
   members?: { name: string; description: string; kind: string }[];
-  /** Test id for the row element, for a host's own kind of row. */
   testId?: string;
 }
 
@@ -135,41 +114,23 @@ export interface UnifiedTableProps {
   selectedKeys: Set<string>;
   onToggle: (key: string) => void;
   onView: (row: UnifiedTableRow) => void;
-  /**
-   * Keep every row's View action visible but disabled, such as while the
-   * host saves the selection and a details view opened now would be lost.
-   */
   viewActionsDisabled?: boolean;
   showCollectionKind: boolean;
   loading?: boolean;
   defaultSelectedFilter?: UnifiedTableSelectedFilter;
   hideSelectionSummary?: boolean;
   providerIconScope?: ProviderSupportScope;
-  /** Mark the name search as the initial focus target inside a picker dialog. */
   autoFocusSearch?: boolean;
-  /** Host renderer for desktop's resolved MCP logos. */
+  actionsWidth?: string;
   renderMcpLogo?: (row: UnifiedTableRow) => ReactNode;
-  /** Host renderer for a brand-aware first-party source mark. */
   renderAppLogo?: () => ReactNode;
   rowCheckboxTestId?: string;
-  /**
-   * Mark only the rows' table body with the session-replay block class, so a
-   * recorder keeps a same-size placeholder while the controls stay recorded.
-   */
   blockRowsFromReplay?: boolean;
-  /** Rendered at the end of the filter row, such as a scope chip. */
   toolbarTrailing?: ReactNode;
-  /**
-   * Shown in place of the empty copy when there are no rows at all, whatever
-   * the filters, such as the host's failed load with its Try again. A list
-   * filtered down to nothing keeps the filter message.
-   */
   emptyState?: ReactNode;
-  /** What selecting means here; words only, never selection behavior. */
   selectionCopy?: SelectionTableCopy;
 }
 
-/** The source filter's glyphs; an app's logo comes from the host. */
 const SOURCE_OPTION_GLYPHS: Readonly<
   Record<Exclude<UnifiedTableSourceIcon, 'none' | 'app'>, JSX.Element>
 > = {
@@ -241,8 +202,6 @@ function SourceMultiSelect({
         anchorRef={buttonRef}
         placement="bottom-left"
         interaction="manual"
-        // A filter form: the search field and the checkboxes take Tab, and
-        // Escape or a press outside closes it.
         trapFocus
         openOnArrowKeys={false}
         initialFocusRef={searchRef}
@@ -257,7 +216,6 @@ function SourceMultiSelect({
             onValueChange={setSearch}
             placeholder="Search sources…"
             aria-label="Search sources"
-            // Escape closes the dropdown, as it does from its rows.
             clearOnEscape={false}
           />
         </div>
@@ -270,8 +228,6 @@ function SourceMultiSelect({
             </p>
           )}
           {filtered.map((option) => (
-            // The row draws the inset and hover fill; the field's text
-            // toggles it.
             <div
               key={option.value}
               className="rounded-md px-2 py-1.5 transition-colors hover:bg-subtle"
@@ -317,7 +273,6 @@ function SourceMultiSelect({
                 size="compact"
                 onClick={() => {
                   onChange(new Set());
-                  // The button leaves with the selection; keep focus here.
                   searchRef.current?.focus();
                 }}
               >
@@ -331,14 +286,12 @@ function SourceMultiSelect({
   );
 }
 
-/** A row's kind glyph; an MCP server's logo comes from the host. */
 const KIND_GLYPHS: Readonly<Partial<Record<UnifiedTableKind, JSX.Element>>> = {
   skill: <SkillIcon size="sm" />,
   plugin: <PluginsIcon size="sm" />,
   collection: <BundleIcon size="sm" />,
 };
 
-/** A row's source glyph; an app's logo comes from the host. */
 const SOURCE_GLYPHS: Readonly<
   Record<Exclude<UnifiedTableSourceIcon, 'none' | 'app'>, JSX.Element>
 > = {
@@ -362,7 +315,6 @@ const SOURCE_GLYPHS: Readonly<
   ),
 };
 
-/** Selection, Name, Source, Last updated and Actions. */
 const COLUMN_COUNT = 5;
 const VIRTUALIZED_ROW_THRESHOLD = 120;
 const ESTIMATED_ROW_HEIGHT_PX = 48;
@@ -382,7 +334,6 @@ interface RowViewProps {
   virtualIndex?: number;
   rowCheckboxTestId?: string;
   selectionCopy: SelectionTableCopy;
-  /** False when no row of the table has a date, so the column is left out. */
   showLastUpdated: boolean;
 }
 
@@ -426,8 +377,6 @@ const UnifiedTableRowView = memo(function UnifiedTableRowView({
             checked={locked || checked}
             onChange={handleToggle}
             disabled={disabled}
-            // Centred in its cell; the row's text carries the unsupported
-            // dimming.
             className="mx-auto"
             data-toggle-mode={toggleMode}
             data-testid={rowCheckboxTestId}
@@ -448,66 +397,67 @@ const UnifiedTableRowView = memo(function UnifiedTableRowView({
               onClick={handleToggle}
               disabled={disabled}
               aria-pressed={locked || checked}
-              // The checkbox is the tab stop; this is its larger click target.
               tabIndex={row.selectionAction && !checked ? undefined : -1}
-              presentation="table-filter-toggle"
-              appearance={{
-                disabled: !!disabled,
-                toggleMode:
-                  toggleMode === 'unsupported' ? 'unsupported' : 'supported',
-              }}
+              presentation="disclosure-inline"
+              appearance={{ extent: 'fill' }}
             >
-              <span className="shrink-0 fg-secondary">
-                {KIND_GLYPHS[row.kind] ??
-                  (row.kind === 'mcp' && renderMcpLogo ? (
-                    renderMcpLogo(row)
-                  ) : (
-                    <DisplayAvatar name={row.name} size="xs" subject="group" />
-                  ))}
-              </span>
-              <Stack as="span" gap="tight" className="min-w-0 flex-1">
-                {row.badges && row.badges.length > 0 && (
-                  <span className="flex flex-wrap gap-1">
-                    {row.badges.map((badge, index) => (
-                      <Badge
-                        key={`${badge.label}-${String(index)}`}
-                        tone={badge.tone}
-                      >
-                        {badge.label}
-                      </Badge>
-                    ))}
-                  </span>
-                )}
-                <span className="block">
-                  <span className="flex min-w-0 items-center gap-1.5">
-                    <span
-                      className="block min-w-0 truncate text-s font-medium fg-primary"
-                      title={row.name}
-                    >
-                      {row.name}
-                    </span>
-                    {row.kind === 'plugin' && row.providerSupport && (
-                      <ProviderSupportIcons
-                        support={row.providerSupport}
-                        codexCompatDisabled={row.codexCompatDisabled}
-                        scope={providerIconScope}
-                        size={12}
-                        className="shrink-0"
+              <span
+                className={`flex min-w-0 flex-1 items-center gap-2 ${toggleMode === 'unsupported' ? 'opacity-70' : ''}`}
+              >
+                <span className="shrink-0 fg-secondary">
+                  {KIND_GLYPHS[row.kind] ??
+                    (row.kind === 'mcp' && renderMcpLogo ? (
+                      renderMcpLogo(row)
+                    ) : (
+                      <DisplayAvatar
+                        name={row.name}
+                        size="xs"
+                        subject="group"
                       />
-                    )}
-                  </span>
-                  {row.description && (
-                    // A block, so the ellipsis cuts it at the cell's edge;
-                    // inline, it ran on over the Source column.
-                    <span
-                      className="block min-w-0 truncate text-xs fg-secondary pointer-coarse:line-clamp-2 pointer-coarse:whitespace-normal"
-                      title={row.description}
-                    >
-                      {row.description}
+                    ))}
+                </span>
+                <Stack as="span" gap="tight" className="min-w-0 flex-1">
+                  {row.badges && row.badges.length > 0 && (
+                    <span className="flex flex-wrap gap-1">
+                      {row.badges.map((badge, index) => (
+                        <Badge
+                          key={`${badge.label}-${String(index)}`}
+                          tone={badge.tone}
+                        >
+                          {badge.label}
+                        </Badge>
+                      ))}
                     </span>
                   )}
-                </span>
-              </Stack>
+                  <span className="block">
+                    <span className="flex min-w-0 items-center gap-1.5">
+                      <span
+                        className="block min-w-0 truncate text-s font-medium fg-primary"
+                        title={row.name}
+                      >
+                        {row.name}
+                      </span>
+                      {row.kind === 'plugin' && row.providerSupport && (
+                        <ProviderSupportIcons
+                          support={row.providerSupport}
+                          codexCompatDisabled={row.codexCompatDisabled}
+                          scope={providerIconScope}
+                          size={12}
+                          className="shrink-0"
+                        />
+                      )}
+                    </span>
+                    {row.description && (
+                      <span
+                        className="block min-w-0 truncate text-xs font-normal fg-secondary pointer-coarse:line-clamp-2 pointer-coarse:whitespace-normal"
+                        title={row.description}
+                      >
+                        {row.description}
+                      </span>
+                    )}
+                  </span>
+                </Stack>
+              </span>
             </ControlButton>
             {row.members && row.members.length > 0 && (
               <Disclosure
@@ -631,7 +581,6 @@ function SelectionFilterCount({
   );
 }
 
-/** The Kind filter's options: Collection and MCP server only when offered. */
 function kindFilterOptionsFor(
   showCollectionKind: boolean,
   showMcpKind: boolean,
@@ -651,28 +600,33 @@ function kindFilterOptionsFor(
 function UnifiedTableHead({
   selectionLabel,
   showLastUpdated,
+  actionsWidth,
 }: {
   selectionLabel: string;
   showLastUpdated: boolean;
+  actionsWidth?: string;
 }): JSX.Element {
   return (
     <DataTableHead sticky>
       <DataTableHeaderCell width="2.5rem" labelHidden>
         {selectionLabel}
       </DataTableHeaderCell>
-      <DataTableHeaderCell width="40%">Name</DataTableHeaderCell>
-      <DataTableHeaderCell width="30%">Source</DataTableHeaderCell>
+      <DataTableHeaderCell width={actionsWidth ? undefined : '40%'}>
+        Name
+      </DataTableHeaderCell>
+      <DataTableHeaderCell width={actionsWidth ? '20%' : '30%'}>
+        Source
+      </DataTableHeaderCell>
       {showLastUpdated && (
         <DataTableHeaderCell width="7rem">Last updated</DataTableHeaderCell>
       )}
-      <DataTableHeaderCell width="3.5rem" labelHidden>
+      <DataTableHeaderCell width={actionsWidth ?? '3.5rem'} labelHidden>
         Actions
       </DataTableHeaderCell>
     </DataTableHead>
   );
 }
 
-/** Plain rows the loading skeleton measures: a name, a line, a source. */
 const SAMPLE_ROWS: readonly UnifiedTableRow[] = [
   {
     kind: 'plugin',
@@ -708,10 +662,6 @@ const SAMPLE_ROWS: readonly UnifiedTableRow[] = [
 
 const noop = (): void => undefined;
 
-/**
- * Rows that have not arrived: the table itself, with its real header and
- * rows, rendered from plain samples inside the measured `Skeleton`.
- */
 function UnifiedTableSkeleton({
   providerIconScope,
 }: {
@@ -767,6 +717,7 @@ export function UnifiedTable({
   hideSelectionSummary = false,
   providerIconScope = 'mixed',
   autoFocusSearch = false,
+  actionsWidth,
   renderMcpLogo,
   renderAppLogo,
   rowCheckboxTestId,
@@ -822,16 +773,11 @@ export function UnifiedTable({
     () => new Set(rows.map((row) => row.kind)),
     [rows],
   );
-  // A catalog whose rows carry no dates, such as a cloud chat's on desktop,
-  // would show a column of dashes; it is left out instead (CAN-6397). Every
-  // row counts, not only the filtered ones, so a filter never moves columns.
   const showLastUpdated = useMemo(
     () => rows.some((row) => row.lastUpdated !== ''),
     [rows],
   );
   const columnCount = showLastUpdated ? COLUMN_COUNT : COLUMN_COUNT - 1;
-  // While rows load, offer MCP server too: the Kind filter is as wide as its
-  // longest choice, so adding it on arrival would widen the filter.
   const showMcpKind =
     availableKinds.has('mcp') || (loading && rows.length === 0);
   const kindFilterOptions = useMemo(
@@ -992,7 +938,6 @@ export function UnifiedTable({
     setSelectedFilter('all');
     setKindFilter('all');
     setActiveSources(new Set());
-    // The button leaves with the empty state; keep focus off the body.
     nameSearchRef.current?.focus();
   };
   const showEmptyState = emptyState !== undefined && rows.length === 0;
@@ -1030,7 +975,6 @@ export function UnifiedTable({
           placeholder="Search by name…"
           aria-label="Search by name"
           data-dialog-initial-focus={autoFocusSearch ? 'true' : undefined}
-          // Escape keeps closing the dialog that hosts the table.
           clearOnEscape={false}
           className="min-w-35 flex-1"
         />
@@ -1082,6 +1026,7 @@ export function UnifiedTable({
             <UnifiedTableHead
               selectionLabel={selectionCopy.headerLabel}
               showLastUpdated={showLastUpdated}
+              actionsWidth={actionsWidth}
             />
             <DataTableBody replay={blockRowsFromReplay ? 'block' : undefined}>
               {paddingTop > 0 && (

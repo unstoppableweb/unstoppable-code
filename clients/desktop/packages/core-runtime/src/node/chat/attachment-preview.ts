@@ -18,46 +18,26 @@ import { CanopyOperationError } from '../../runtime/errors';
 import type { FileHandle } from 'node:fs/promises';
 import type { Stats } from 'node:fs';
 
-/*
- * CAN-9199: the containment of a chat attachment preview, shared by Electron
- * main (PM 262, CAN-8364) and the daemon chat host, so both read under the
- * same rules. Each host injects how a proven file is opened.
- */
-
-/** A regular file opened for reading, and its real path. */
 export interface AttachmentPreviewOpenedFile {
   readonly absolutePath: string;
   readonly fileHandle: FileHandle;
   readonly fileStat: Stats;
 }
 
-/**
- * Opens `path`, a regular file inside one of `roots`, for reading: refuses a
- * file outside them, a non-regular file, and one that changed between the
- * lookup and the open (any Error). `absolutePath` is the opened file's real
- * path.
- */
 export type AttachmentPreviewOpenFile = (
   path: string,
   roots: { readonly paths: readonly string[] },
 ) => Promise<AttachmentPreviewOpenedFile>;
 
-/**
- * Why a chat attachment preview was refused. Host details (paths, error
- * text) never cross the portable boundary; only this reason does.
- */
 export type ChatAttachmentPreviewFailureReason =
   | 'not-attachment'
   | 'missing'
   | 'refused'
   | 'unsupported-type'
   | 'too-large'
-  /** The request was cancelled (its session ended). */
   | 'cancelled'
-  /** The chat's scope is not loaded, so its record is not read. */
   | 'unavailable';
 
-/** Where a host fault the read diagnoses happened. */
 export type ChatAttachmentPreviewDiagnosticStage =
   | 'attachment-root'
   | 'attachment-parent'
@@ -83,7 +63,6 @@ export class ChatAttachmentPreviewError extends Error {
   }
 }
 
-/** Each refusal's typed kind and code on the wire. */
 const ATTACHMENT_PREVIEW_ERRORS: Readonly<
   Record<
     ChatAttachmentPreviewFailureReason,
@@ -119,14 +98,9 @@ const ATTACHMENT_PREVIEW_ERRORS: Readonly<
     code: 'core.chat.attachmentPreview.read.tooLarge',
   },
   cancelled: { kind: 'cancelled' },
-  // A cold or draining scope: its record is not loaded for a phone's read.
   unavailable: { kind: 'unavailable' },
 };
 
-/**
- * A refusal as the typed error both hosts answer: a fixed message and code
- * only, since a filesystem message can carry a host path.
- */
 export function attachmentPreviewRefusal(
   error: ChatAttachmentPreviewError,
   cause: unknown = error,
@@ -143,18 +117,9 @@ export function attachmentPreviewRefusal(
   );
 }
 
-/**
- * Attachment preview reads in flight in this process, across every caller
- * and every path that serves them (CAN-9199: Electron main's in-process read
- * and its daemon-bytes route take the same slots): each holds at most one
- * picture of up to 5 MiB and its base64 copy, so the memory they hold
- * together stays bounded. A read over the limit is answered retryable
- * unavailable at once, before it allocates anything.
- */
 export const ATTACHMENT_PREVIEW_READ_LIMIT = 4;
 let attachmentPreviewReads = 0;
 
-/** One preview read slot and its idempotent release, or none when full. */
 export function acquireAttachmentPreviewRead(): (() => void) | undefined {
   if (attachmentPreviewReads >= ATTACHMENT_PREVIEW_READ_LIMIT) return undefined;
   attachmentPreviewReads += 1;
@@ -171,7 +136,6 @@ export interface ChatAttachmentPreviewTarget {
   readonly worktreeId: string;
   readonly chatId: string;
   readonly messageId: string;
-  /** Selects one of the message's stored `attachmentPaths`, byte for byte. */
   readonly path: string;
 }
 
@@ -180,36 +144,19 @@ export interface ChatAttachmentPreview {
   readonly bytes: Uint8Array;
 }
 
-/** One attachment folder and the trusted parent it must sit under. */
 export interface AttachmentPreviewRootCandidate {
   readonly anchor: string;
   readonly root: string;
 }
 
-/** Where the read looks up the record and the folders it may serve from. */
 export interface ChatAttachmentPreviewSources {
-  /**
-   * The stored `attachmentPaths` of one message of a live chat, or undefined
-   * when the chat or the message does not exist in that scope.
-   */
   attachmentPaths(
     target: Omit<ChatAttachmentPreviewTarget, 'path'>,
   ): Promise<readonly string[] | undefined>;
-  /**
-   * Every folder the scope's chats store attachments in, each with the
-   * folder it must be reached from through real directories (its trusted
-   * parent: the registered Work Entry folder, or the workspace's data
-   * folder).
-   */
   attachmentRoots(scope: {
     projectId: string;
     worktreeId: string;
   }): readonly AttachmentPreviewRootCandidate[];
-  /**
-   * Folders no preview may read from, even inside an attachment folder:
-   * the shared Bot attachments folder (the Orchestrator home's), where no
-   * record says which chat a file belongs to.
-   */
   excludedRoots?(): readonly string[];
 }
 
@@ -232,7 +179,6 @@ function ascii(text: string): number[] {
   return Array.from(text, (character) => character.charCodeAt(0));
 }
 
-/** The picture's type from its own signature, never from its name. */
 export function sniffAttachmentPreviewMediaType(
   bytes: Uint8Array,
 ): CoreChatAttachmentPreviewMediaType | null {
@@ -264,11 +210,6 @@ function isGone(error: unknown): boolean {
   return code === 'ENOENT' || code === 'ENOTDIR';
 }
 
-/**
- * Errors a listed file or a folder can give in normal use: gone, a link
- * loop, no permission, or one of the open's own refusals (a plain Error, no
- * code). Anything else is a host fault worth a diagnostic.
- */
 const EXPECTED_CODES: ReadonlySet<string> = new Set([
   'ENOENT',
   'ENOTDIR',
@@ -308,7 +249,6 @@ type Report = (
   code: string,
 ) => void;
 
-/** Refuses the whole read after a diagnostic naming the stage and a code. */
 function failClosed(
   report: Report,
   stage: ChatAttachmentPreviewDiagnosticStage,
@@ -318,7 +258,6 @@ function failClosed(
   throw new ChatAttachmentPreviewError('refused');
 }
 
-/** A folder form this check validates: absolute, local, no device prefix. */
 function validatableFolder(path: string): boolean {
   return (
     isAbsolute(path) && !path.includes('\0') && !isNetworkOrDevicePath(path)
@@ -326,21 +265,10 @@ function validatableFolder(path: string): boolean {
 }
 
 interface AnchoredRoot {
-  /** The folder as the host names it. */
   readonly declared: string;
-  /** Its parent's real path joined with the proven directories below it. */
   readonly real: string;
 }
 
-/**
- * The scope's folders that exist, each proven to be reached from its
- * trusted parent's real path through real directories, none a link. A
- * candidate that is absent (ENOENT at its parent or any folder below) is
- * optional and skipped quietly. Any other failure (a folder form that can't
- * be validated, a folder outside its parent, a link or a non-directory on
- * the way, an error other than absent) refuses the whole read with a
- * diagnostic of stage and code only.
- */
 async function anchoredRoots(
   candidates: readonly AttachmentPreviewRootCandidate[],
   report: Report,
@@ -385,11 +313,6 @@ async function anchoredRoots(
   return proven;
 }
 
-/**
- * The folders no preview reads, as declared and as resolved. Absent ones
- * hold nothing; any other failure to resolve one refuses the read, since a
- * file in it could not be told apart.
- */
 async function excludedRoots(
   declared: readonly string[],
   report: Report,
@@ -409,16 +332,6 @@ async function excludedRoots(
   return all;
 }
 
-/**
- * Whether a path below an attachment folder is one the scoped file read
- * (`file:read-content` with a workspace target) also reaches through that
- * folder's file-browser root, so a preview never serves what that read
- * would not. As strict as `isSafeFilesystemRelativePath` in
- * `@canopy/core-runtime` (no empty, `.` or `..` segment, no drive prefix,
- * at most 4096 characters), stricter on `\\` in a name (refused), and
- * never under a top-level `.git`, which alone leaves the folder's root
- * unlisted (`hasVisibleRootEntries`).
- */
 function fileBrowserReadable(below: string): boolean {
   if (
     below === '' ||
@@ -440,75 +353,17 @@ function throwIfCancelled(signal: AbortSignal | undefined): void {
   if (signal?.aborted) throw new ChatAttachmentPreviewError('cancelled');
 }
 
-/**
- * Reads one picture a live chat's message carries, for a paired phone
- * (PM 262, CAN-8364). Reads only. The file is served only when:
- *
- * 1. the scope's chat has the message and the message's stored
- *    `attachmentPaths` lists `target.path` exactly (the record's value is the
- *    one read; the request only selects it). The record shows that this
- *    committed message lists the path, not where the file came from: sends
- *    check attachment paths only lexically, so membership is proven below;
- * 2. every attachment folder of the scope is proven first: each is reached
- *    from its trusted parent's real path through real directories, none a
- *    link. An absent folder is skipped; any other failure (a folder form
- *    that can't be validated, a folder outside its parent, a link on the
- *    way, an error other than absent) refuses the read, and so does an
- *    excluded folder that fails to resolve;
- * 3. the listed path is absolute, local and already normal (no `.` or `..`
- *    segment, no trailing separator), names a file below a proven folder and
- *    lies outside every excluded one: a path anywhere else is `refused`
- *    before anything about it is looked up;
- * 4. its parent is proven before any status that depends on the file: every
- *    directory from the proven folder's real path down to the file's parent
- *    is a real directory, not a link, and the parent's real path is outside
- *    the excluded folders. A parent that is a link, not a directory, absent
- *    or fails to resolve is `refused`, whether or not the file exists;
- * 5. the file, looked up in that proven parent, is named as a PNG, JPEG,
- *    GIF or WebP picture and is itself a regular file, not a link (gone:
- *    `missing`);
- * 6. after the open, the descriptor is the file the lookup saw (same device
- *    and inode, a regular file), the opened file's real path is exactly the
- *    proven path (so no directory on the way had become a link), and the
- *    parent still has the device and inode it had when proven;
- * 7. it is at most {@link CORE_CHAT_ATTACHMENT_PREVIEW_MAX_BYTES}, by its
- *    opened size and by what is read; and
- * 8. its signature is one of those picture types.
- *
- * What this guarantees is path membership at read time: the bytes served are
- * the current bytes of the file at a path the record lists, inside the
- * scope's proven folder. The checks are a sequence of lookups and one open,
- * not one atomic walk (the host has no descriptor-relative open here), so a
- * directory swapped away and back between two checks is not seen; every
- * state each check saw was inside the proven folder. Named-folder
- * containment says nothing about which volume holds the file.
- *
- * The read stops with `cancelled` once `signal` aborts, checked between
- * every step. Anything else throws a {@link ChatAttachmentPreviewError}.
- * `diagnose` hears host faults (a folder or parent that failed to resolve or
- * prove, a listed file that failed for a reason other than being gone or
- * refused) by stage and code only; never a path.
- */
 export async function readChatAttachmentPreview(
   sources: ChatAttachmentPreviewSources,
   target: ChatAttachmentPreviewTarget,
   options: {
-    /** How the proven file is opened on this host. */
     readonly openFile: AttachmentPreviewOpenFile;
     readonly signal?: AbortSignal;
     readonly diagnose?: (
       stage: ChatAttachmentPreviewDiagnosticStage,
       code: string,
     ) => void;
-    /**
-     * Runs after the listed file's identity is taken and before it is
-     * opened; tests change the file here to prove the open checks it.
-     */
     readonly afterLeafCheck?: () => Promise<void>;
-    /**
-     * Runs after the file is opened and before its parent's identity is
-     * checked again; tests change the parent here to prove it is checked.
-     */
     readonly afterOpen?: () => Promise<void>;
   },
 ): Promise<ChatAttachmentPreview> {
@@ -519,9 +374,7 @@ export async function readChatAttachmentPreview(
   ): void => {
     try {
       options.diagnose?.(stage, code);
-    } catch {
-      // The answer does not depend on diagnostics.
-    }
+    } catch {}
   };
   const diagnose = (
     stage: ChatAttachmentPreviewDiagnosticStage,
@@ -545,9 +398,6 @@ export async function readChatAttachmentPreview(
   if (!isAbsolute(path) || path.includes('\0') || isNetworkOrDevicePath(path))
     throw new ChatAttachmentPreviewError('refused');
 
-  // Every folder is proven before anything about the path is told: a
-  // folder that failed to resolve, or is not reached from its trusted parent
-  // through real directories, refuses the whole read.
   const roots = await anchoredRoots(
     sources.attachmentRoots({
       projectId: target.projectId,
@@ -560,9 +410,6 @@ export async function readChatAttachmentPreview(
     report,
   );
   throwIfCancelled(signal);
-  // Lexically outside every proven folder (as declared or as resolved), or
-  // inside an excluded one, or not already normal: refused before any
-  // lookup of the path itself.
   if (resolve(path) !== path) throw new ChatAttachmentPreviewError('refused');
   let below: string | undefined;
   let home: AnchoredRoot | undefined;
@@ -581,10 +428,6 @@ export async function readChatAttachmentPreview(
   )
     throw new ChatAttachmentPreviewError('refused');
 
-  // The selected file's parent, proven before any status that depends on
-  // the file: walked from the proven folder's real path through real
-  // directories, none a link. Absent or failing to resolve is indeterminate
-  // and refused like a link, so whether the file exists is never told.
   const parts = below.split(sep);
   const name = parts.pop() ?? '';
   let parent = home.real;
@@ -612,8 +455,6 @@ export async function readChatAttachmentPreview(
   if (!PREVIEW_EXTENSIONS.has(extname(name).toLowerCase()))
     throw new ChatAttachmentPreviewError('unsupported-type');
 
-  // The file, looked up in the proven parent rather than through the
-  // listed spelling.
   const proven = join(parent, name);
   if (basename(proven) !== name)
     throw new ChatAttachmentPreviewError('refused');
@@ -637,9 +478,6 @@ export async function readChatAttachmentPreview(
   }
   try {
     await options.afterOpen?.();
-    // The descriptor is the file the lookup saw (same device and inode,
-    // still regular), its real path is the proven path itself, and the
-    // parent is still the directory proven above.
     if (
       !opened.fileStat.isFile() ||
       opened.fileStat.dev !== leaf.dev ||
@@ -660,7 +498,6 @@ export async function readChatAttachmentPreview(
       parentAgain.ino !== parentStat.ino
     )
       throw new ChatAttachmentPreviewError('refused');
-    // The opened file's real path, too, stays out of excluded folders.
     if (exclusions.some((excluded) => within(opened.absolutePath, excluded)))
       throw new ChatAttachmentPreviewError('refused');
     throwIfCancelled(signal);
@@ -668,8 +505,6 @@ export async function readChatAttachmentPreview(
     if (size > CORE_CHAT_ATTACHMENT_PREVIEW_MAX_BYTES)
       throw new ChatAttachmentPreviewError('too-large');
     if (size === 0) throw new ChatAttachmentPreviewError('unsupported-type');
-    // The opened size plus one byte, so a file that grew after the stat is
-    // caught without allocating the full limit for every picture.
     const buffer = Buffer.allocUnsafe(size + 1);
     let filled = 0;
     while (filled < buffer.byteLength) {

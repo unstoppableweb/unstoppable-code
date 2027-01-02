@@ -1,11 +1,5 @@
-/*
- * Shared field decoders for W5 outcomes, matching the zod 4 schemas they
- * replaced: objects strip unknown keys and emit shape order, and an optional
- * key is kept, even as undefined, exactly when it is present in the input.
- */
 import { isRecord } from './commit-log/is-record';
 
-/** Names only the first invalid field, never its value. */
 export class W5OutcomeDecodeError extends Error {
   constructor(readonly path: string) {
     super(
@@ -35,7 +29,6 @@ export function flag(value: unknown, path: string): boolean {
   return typeof value === 'boolean' ? value : fail(path);
 }
 
-/** The replaced number schema refused NaN and infinities. */
 export function finiteNumber(value: unknown, path: string): number {
   return typeof value === 'number' && Number.isFinite(value)
     ? value
@@ -59,7 +52,6 @@ export function list<T>(
   if (!Array.isArray(value)) return fail(path);
   const items: readonly unknown[] = value;
   const decoded: T[] = [];
-  // Indexed, so a hole is read as undefined and refused like any bad item.
   for (let index = 0; index < items.length; index += 1) {
     decoded.push(decode(items[index], at(path, index)));
   }
@@ -70,7 +62,6 @@ export function textList(value: unknown, path: string): string[] {
   return list(value, path, text);
 }
 
-/** The replaced record schema refused class instances and modified prototypes. */
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   if (!isRecord(value)) return false;
   const constructor: unknown = value.constructor;
@@ -88,8 +79,6 @@ export function textRecord(
 ): Record<string, string> {
   if (!isPlainObject(value)) return fail(path);
   const decoded: Record<string, string> = {};
-  // Own keys, including non-enumerable and symbol keys, as the replaced
-  // schema read them; an own `__proto__` key is skipped.
   for (const key of Reflect.ownKeys(value)) {
     if (key === '__proto__') continue;
     if (typeof key !== 'string') return fail(path);
@@ -98,7 +87,6 @@ export function textRecord(
   return decoded;
 }
 
-/** Undefined is accepted; a present key is kept even when undefined. */
 export function optional<T>(
   value: unknown,
   path: string,

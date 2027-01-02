@@ -1,19 +1,12 @@
-/**
- * Renderer-wide notifications for "an external integration's credentials just
- * changed".
- *
- * Settings opens as an overlay above the still-mounted page tree (see
- * `App.tsx` — `SettingsOverlay` is a sibling of `<main>`, not an `activePage`),
- * so a surface that reads a credential once in a mount-only effect never
- * observes a key connected afterwards. Anything that gates UI on Linear or
- * GitHub connectivity must re-read on these events instead of trusting its
- * mount-time snapshot.
- *
- * Mirrors the existing `CANOPY_CLOUD_ACCOUNT_CHANGED_EVENT` pattern.
- */
+import { reportClientAppError } from '@canopy/desktop-instrumentation/client';
 
 export const LINEAR_CONNECTION_CHANGED_EVENT =
   'canopy:linear-connection-changed';
+
+export const ISSUE_TRACKER_SITES_CHANGED_EVENT =
+  'canopy:issue-tracker-sites-changed';
+
+const ISSUE_TRACKER_SITES_CHANGE_KEY = 'canopy:issue-tracker-sites-change';
 
 export const GITHUB_CONNECTION_CHANGED_EVENT =
   'canopy:github-connection-changed';
@@ -21,32 +14,53 @@ export const GITHUB_CONNECTION_CHANGED_EVENT =
 export const MODEL_GATEWAY_CREDENTIAL_CHANGED_EVENT =
   'canopy:model-gateway-credential-changed';
 
-/** Announce that the stored Linear API key was written (connected or cleared). */
-export function notifyLinearConnectionChanged(): void {
-  window.dispatchEvent(new Event(LINEAR_CONNECTION_CHANGED_EVENT));
+export function notifyLinearConnectionChanged(connected: boolean): void {
+  window.dispatchEvent(
+    new CustomEvent(LINEAR_CONNECTION_CHANGED_EVENT, { detail: { connected } }),
+  );
 }
 
-/** Announce that GitHub auth changed (PAT written/cleared, or a gh CLI login). */
+export function notifyIssueTrackerSitesChanged(): void {
+  window.dispatchEvent(new Event(ISSUE_TRACKER_SITES_CHANGED_EVENT));
+  try {
+    window.localStorage.setItem(
+      ISSUE_TRACKER_SITES_CHANGE_KEY,
+      crypto.randomUUID(),
+    );
+  } catch (error) {
+    reportClientAppError(error);
+  }
+}
+
+export function followIssueTrackerSitesInOtherWindows(): void {
+  window.addEventListener('storage', ({ key }) => {
+    if (key === ISSUE_TRACKER_SITES_CHANGE_KEY)
+      window.dispatchEvent(new Event(ISSUE_TRACKER_SITES_CHANGED_EVENT));
+  });
+}
+
 export function notifyGitHubConnectionChanged(): void {
   window.dispatchEvent(new Event(GITHUB_CONNECTION_CHANGED_EVENT));
 }
 
-/** Announce that an organization gateway credential was written or cleared. */
 export function notifyModelGatewayCredentialChanged(): void {
   window.dispatchEvent(new Event(MODEL_GATEWAY_CREDENTIAL_CHANGED_EVENT));
 }
 
-/**
- * Subscribe to one of the connection-changed events for the life of the
- * calling effect. Returns the unsubscribe function so callers can use it
- * directly as a `useEffect` cleanup.
- */
 export function subscribeToConnectionChange(
   eventName: string,
-  onChange: () => void,
+  onChange: (connected: boolean) => void,
 ): () => void {
-  window.addEventListener(eventName, onChange);
+  const listener = (event: Event): void => {
+    const detail: unknown = event instanceof CustomEvent ? event.detail : null;
+    onChange(
+      typeof detail !== 'object' ||
+        detail === null ||
+        Reflect.get(detail, 'connected') !== false,
+    );
+  };
+  window.addEventListener(eventName, listener);
   return (): void => {
-    window.removeEventListener(eventName, onChange);
+    window.removeEventListener(eventName, listener);
   };
 }

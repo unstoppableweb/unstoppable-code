@@ -6,6 +6,7 @@ import type { SharedAutomationDetail } from '@canopy/protocol/automations';
 import {
   WorkflowEditShell,
   resolveWorkflowEditPlan,
+  useBotsOn,
 } from '@canopy/ui-app/workflows';
 import {
   CenteredLoadingSpinner,
@@ -25,7 +26,6 @@ import { replaceSavedDraft } from './replaceSavedDraft';
 export interface SharedAutomationEditAdapterProps {
   readonly targetKey: string;
   readonly remoteId: string;
-  /** The Library row's name, shown until the share loads. */
   readonly fallbackName?: string;
   readonly section: WorkflowEditSection;
   readonly backLabel: string;
@@ -49,11 +49,6 @@ function describeSchedule(detail: SharedAutomationDetail): string {
   ).toLocaleString()}`;
 }
 
-/**
- * A shared automation that is not added yet, read-only in the edit shell
- * (CAN-4072). Duplicate is the one action: it adds a copy that stays off,
- * then opens that copy ready to edit.
- */
 export function SharedAutomationEditAdapter({
   targetKey,
   remoteId,
@@ -61,6 +56,7 @@ export function SharedAutomationEditAdapter({
   section,
   backLabel,
 }: SharedAutomationEditAdapterProps): JSX.Element {
+  const botsOn = useBotsOn();
   const capabilities = useCapabilities();
   const workspaces = useInstallWorkspaces();
   const [detail, setDetail] = useState<SharedAutomationDetail | null>(null);
@@ -153,7 +149,12 @@ export function SharedAutomationEditAdapter({
         </div>
       );
     }
-    return <AutomationDefinitionSummary automation={detail.automation} />;
+    return (
+      <AutomationDefinitionSummary
+        automation={detail.automation}
+        botsOn={botsOn}
+      />
+    );
   };
 
   return (
@@ -183,8 +184,6 @@ export function SharedAutomationEditAdapter({
           onClose={(): void => setDuplicating(false)}
           onDone={(activityId): void => {
             if (activityId === undefined) return;
-            // The copy is the user's own, so it opens editable in place of
-            // the share, unless the user has left the share meanwhile.
             replaceSavedDraft(targetKey, { kind: 'automation', activityId });
           }}
         />

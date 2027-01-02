@@ -16,7 +16,6 @@ import {
   internalRootCommitAbandonments,
 } from './internal-root-migration-commits';
 
-/** Inventory only: SQLite diagnosis uses a disposable copy, never the live writer. */
 export async function diagnoseInternalRootW5(
   source: string,
   abandonArchives: readonly string[] = [],
@@ -55,7 +54,6 @@ export async function diagnoseInternalRootW5(
   for (const row of diagnosis.commits)
     if (!abandonCommits.includes(row.commitId)) {
       const detail = `W5 pending ${describeInternalRootCommit(source, row)}`;
-      // The core inventory summary is bounded; retain every opt-in hint in stderr.
       process.stderr.write(`Internal-root migration inventory: ${detail}\n`);
       blockers.push(detail);
     }
@@ -72,7 +70,6 @@ export async function diagnoseInternalRootW5(
           !(await statIfPresent(join(source, 'workspaces')))))
     )
       continue;
-    // Eligible disk images are adopted only by --apply, under cold exclusion.
     if (
       issue.reason === 'log-mismatch' &&
       /^[A-Za-z0-9_-]+\/(workspace|worktrees)\.json$/.test(issue.path) &&

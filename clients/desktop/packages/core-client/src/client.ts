@@ -1,4 +1,3 @@
-// Browser-safe: protocol values plus transport types only.
 import {
   isCanopyLostReply,
   isCanopyPreWriteRefusal,
@@ -23,8 +22,13 @@ import {
   CORE_CLIENT_LEASE_EVICTED,
   CORE_ERROR_REFERENCE_CAPABILITY,
   WORKER_GIT_BRANCH_LIST_CANCEL,
+  CORE_CHAT_HANDOFF_SUMMARY_CANCEL,
+  CORE_PLAN_FILE_PREPARE_CANCEL,
+  CORE_PLAN_FILE_MATERIALIZE_CANCEL,
   CORE_CATALOG_ENTRY_IMPORT_CANCEL,
+  CORE_CHAT_TOOL_OUTPUT_READ_CANCEL,
   CORE_CHAT_TRANSCRIPT_SEARCH_CANCEL,
+  CORE_INTEGRATION_MODEL_GATEWAY_CREDENTIAL_PROBE_CANCEL,
   CORE_PULL_REQUEST_COMMIT_MESSAGES_GENERATE_CANCEL,
   CORE_SUMMARY_REGENERATE_CANCEL,
   CORE_WORKSPACE_ITEM_COWORK_ATTACHMENTS_SCHEMA_REVISION,
@@ -114,9 +118,7 @@ interface CallOptions {
   readonly signal?: AbortSignal;
   readonly execution?: object;
   readonly headers?: Readonly<Record<string, string>>;
-  /** Internal: sent as the transport's `background`. */
   readonly background?: boolean;
-  /** Sent as the transport's `keepalive`. */
   readonly keepalive?: boolean;
 }
 interface PendingCall {
@@ -127,34 +129,22 @@ interface RequestSpec<T> {
   readonly markDispatched?: () => void;
   readonly signal?: AbortSignal;
   readonly headers?: Readonly<Record<string, string>>;
-  /** Sent as the transport's `background`. */
   readonly background?: boolean;
-  /** Sent as the transport's `keepalive`. */
   readonly keepalive?: boolean;
   readonly deadlineAt?: number;
   readonly definition?: Definition;
   accept(response: Response): T;
-  /** The call `id` was given up before its reply: abort or deadline. */
   abandoned?(id: number): void;
 }
 
 const INITIALIZE = 'core.runtime.initialize';
 const UNSUBSCRIBE = 'core.events.unsubscribe';
-// Late replies to abandoned calls are matched exactly. Contiguous ids share a
-// range; a core that fragments them past this bound closes the session rather
-// than letting the client forget an id or accept a stray reply.
 const MAX_ABANDONED_RANGES = 1_024;
 const MAX_TIMER_DELAY_MS = 2_147_483_647;
-// Matches the in-process dispatcher's per-stream bound.
 const MAX_BUFFERED_STREAM_ITEMS = 1_024;
-// Refused opens stay routable until their remote end; past either bound the
-// session fails closed rather than forget an id the core may still reuse.
 const MAX_REFUSED_STREAMS = 1_024;
 const MAX_REFUSED_ID_BYTES = 1024 * 1024;
-// Locally ended streams the core still serves; the oldest past it is
-// forgotten, and its frames are then only held while an open waits.
 const MAX_ORPHANED_STREAMS = 1_024;
-// Subscriptions already asked to be dropped, so a resent end asks no more.
 const MAX_ASKED_UNSUBSCRIBES = 1_024;
 const OUTCOME_UNKNOWN_GRACE_MS = 250;
 
@@ -194,7 +184,6 @@ const streamBufferExhausted = (): CanopyClientError =>
     resource: 'stream',
   });
 
-/** A call lost to disconnect or deadline may have run; retry follows idempotency. */
 function forDefinition(
   error: CanopyClientError,
   definition: Definition | undefined,
@@ -241,7 +230,6 @@ function onDeadline(deadlineAt: number, fire: () => void): () => void {
   return () => clearTimeout(timer);
 }
 
-/** Close must not wait on a send the transport never settles. */
 function untilSettledOrAborted(
   promise: Promise<void>,
   signal: AbortSignal,
@@ -257,7 +245,6 @@ function untilSettledOrAborted(
   });
 }
 
-/** A locally generated end; only `cancelled` is not an error. */
 function endFrame(error: CanopyClientError, cursor: CanopyStreamCursor): Frame {
   const { kind } = error.payload;
   return {
@@ -274,21 +261,14 @@ interface StreamSpec {
   readonly notification: CanopySchema;
   readonly options: CanopyClientStreamOptions<Frame>;
   readonly deadlineAt?: number;
-  /** Holds the terminal reservation from admission. */
   readonly budget: StreamBudget;
-  /**
-   * Removes the stream from its session's routing table. `orphaned`: it ended
-   * locally, so the core may still send its frames.
-   */
+  readonly sizeOf: (message: CanopyJsonRpcNotification) => number;
   readonly forget: (orphaned: boolean) => void;
-  /** Observes a listener that threw; never throws itself. */
   readonly listenerFailed: (error: unknown) => void;
 }
 
-/** A stream opened by the core but refused locally; its frames are dropped. */
 type RefusedStream = Pick<StreamSpec, 'name' | 'definition' | 'notification'>;
 
-/** Whether `message` is a valid end frame of `route`'s stream. */
 function validEnd(
   route: RefusedStream,
   message: CanopyJsonRpcNotification,
@@ -307,38 +287,24 @@ function validEnd(
   return CanopyStreamEndSchema.safeParse({ cursor, outcome, error }).success;
 }
 
-/** A buffered frame and the bytes it holds against both budgets. */
 interface Entry {
   readonly frame: Frame;
   readonly bytes: number;
 }
 
-/**
- * One subscription on one connection. The receive loop never waits on it:
- * undelivered frames are bounded by count and encoded bytes, and listener
- * errors are contained. Close, abort, and deadline end it locally and later
- * frames are dropped. When the definitions list `core.events.unsubscribe`,
- * the core is asked to drop the subscription (CAN-5970, CAN-6194); a core that
- * does not serve it answers an error, ignored, and runs its handler until its
- * own end. An end frame from the core asks the same once, so the core can drop
- * the row it kept to send that frame again (CAN-4181).
- */
 class ClientStream {
   readonly handle: StreamHandle;
   private readonly queue: Entry[] = [];
   private readonly listeners = new Set<(frame: Frame) => void>();
   private readonly waiters: (() => void)[] = [];
   private consumption: 'pull' | 'push' | null = null;
-  /** An end is queued; its reservation became that end's charge. */
   private ended = false;
-  /** The end was consumed or cancelled; nothing more is delivered. */
   private settled = false;
   private draining = false;
   private delivered: CanopyStreamCursor;
   private readonly releaseDeadline: () => void = () => {};
   private readonly onAbort = (): void => this.cancel(cancelled());
 
-  /** `cursor` starts at the accepted cursor or a local-only sentinel. */
   constructor(
     private readonly spec: StreamSpec,
     private cursor: CanopyStreamCursor,
@@ -367,13 +333,13 @@ class ClientStream {
   }
 
   receive(message: CanopyJsonRpcNotification): void {
-    const { name, definition, notification, budget } = this.spec;
+    const { name, definition, notification, budget, sizeOf } = this.spec;
     const malformed = (): void =>
       this.terminate(
         clientError('internal', `The core sent a malformed ${name} frame.`),
       );
-    if (!safeParseCanopySchema(notification, message).success)
-      return malformed();
+    const received = safeParseCanopySchema(notification, message);
+    if (!received.success) return malformed();
     const { params } = message;
     if (message.method === `${name}.end`) {
       const fields = Object.fromEntries(
@@ -391,33 +357,25 @@ class ClientStream {
       const frame: Frame = { ...end, ...base.data, kind: 'end' };
       return this.finish(frame, encodedSize(message), false);
     }
-    const item = safeParseCanopySchema(definition.item, params.item);
+    const read =
+      isRecord(received.data) && isRecord(received.data.params)
+        ? received.data.params
+        : undefined;
     const cursor = CanopyStreamCursorSchema.safeParse(params.cursor);
-    if (!item.success || !cursor.success) return malformed();
-    const bytes = encodedSize(message);
-    // Ends at the last accepted item, so a resume from its cursor skips nothing.
+    if (!read || !cursor.success) return malformed();
+    const bytes = sizeOf(message);
     if (this.queue.length >= MAX_BUFFERED_STREAM_ITEMS || !budget.admit(bytes))
       return this.terminate(streamBufferExhausted());
     this.cursor = cursor.data;
-    const frame: Frame = { kind: 'item', cursor: cursor.data, item: item.data };
+    const frame: Frame = { kind: 'item', cursor: cursor.data, item: read.item };
     this.append({ frame, bytes });
   }
 
-  /**
-   * Ends locally at the last accepted cursor after any queued frames; only
-   * `cancelled` is not an error.
-   */
   terminate(error: CanopyClientError): void {
     const frame = endFrame(error, this.cursor);
     this.finish(frame, encodedSize(frame), true);
   }
 
-  /**
-   * Close, abort, and deadline discard every unread frame, even a queued end,
-   * and release all charges at once: unlike the in-process queue, so a
-   * cancelled handle nobody drains cannot starve its siblings. The one
-   * uncharged end is at the last delivered cursor.
-   */
   private cancel(error: CanopyClientError): void {
     if (this.settled) return;
     this.settle();
@@ -429,11 +387,6 @@ class ClientStream {
     this.append({ frame: endFrame(error, this.delivered), bytes: 0 });
   }
 
-  /**
-   * Converts the reservation into the end's charge. An end that does not fit
-   * becomes `resource_exhausted` at the last accepted cursor, which the
-   * reservation always holds. Abort and deadline stay armed until it is read.
-   */
   private finish(frame: Frame, bytes: number, orphaned: boolean): void {
     if (this.ended) return;
     this.ended = true;
@@ -456,7 +409,6 @@ class ClientStream {
     this.drain();
   }
 
-  /** Releases the next frame's charge as it is delivered. */
   private next(): Frame | undefined {
     const entry = this.queue.shift();
     if (!entry) return undefined;
@@ -474,7 +426,6 @@ class ClientStream {
   }
 
   private drain(): void {
-    // A listener that re-enters (close, subscribe) is served by the outer loop.
     if (this.draining) return;
     this.draining = true;
     try {
@@ -487,7 +438,6 @@ class ClientStream {
           try {
             listener(frame);
           } catch (error) {
-            // A failing consumer must not stop the receive loop or its siblings.
             this.spec.listenerFailed(error);
           }
     } finally {
@@ -509,10 +459,6 @@ class ClientStream {
     };
   }
 
-  /**
-   * Leaving early keeps the subscription live and bounded, as in process; a
-   * later iterator resumes in order. Only `close()` or an end releases it.
-   */
   private async *iterate(): AsyncGenerator<Frame, void, undefined> {
     if (this.consumption === 'push')
       throw clientError(
@@ -543,21 +489,13 @@ class ClientSession {
   private readonly streams = new Map<string, ClientStream>();
   private readonly refused = new Map<string, RefusedStream>();
   private readonly early = new PendingFrames();
-  /** Locally ended subscriptions awaiting the core's end, by stream name. */
   private readonly orphans = new Map<string, string>();
-  /** Stream opens given up before their reply, by request id. */
   private readonly abandonedOpens = new Map<number, string>();
-  /** Subscriptions asked to be dropped, oldest first. */
   private readonly asked = new Set<string>();
   private refusedIdBytes = 0;
   private readonly budget = new ByteBudget(CONNECTION_BUDGET_BYTES);
   private closeReason: CanopyClientError | null = null;
   readonly leaseEvictions = new Set<(event: CoreClientLeaseEvicted) => void>();
-  /**
-   * Whether this connection announced it decodes failure references
-   * (CAN-8606). A reference any other connection receives is dropped, so
-   * only a host that asked for references gets them.
-   */
   errorReferences = false;
 
   constructor(
@@ -568,13 +506,10 @@ class ClientSession {
     this.done = this.receiveLoop();
   }
 
-  /** Hands a listener's failure to the host; a failing hook is contained. */
   readonly listenerFailed = (error: unknown): void => {
     try {
       this.onListenerError?.(error);
-    } catch {
-      // Observing a failure must not stop the receive loop either.
-    }
+    } catch {}
   };
 
   request<T>(
@@ -595,7 +530,6 @@ class ClientSession {
       return Promise.reject(local(deadlineExceeded()));
     const id = this.nextId++;
     return new Promise<T>((resolve, reject) => {
-      // Opted-in keyed instructions may commit after local cancellation.
       const sameKeyOnAbandon =
         spec.definition?.kind === 'instruction' &&
         spec.definition.idempotency === 'keyed' &&
@@ -623,17 +557,19 @@ class ClientSession {
         releaseDeadline();
         spec.signal?.removeEventListener('abort', onAbort);
       };
-      // CAN-9912: the cancel a revision-2 branch list waits on the core for.
       let draining: CanopyClientError | null = null;
-      // CAN-9912: a rollback retired without the core's answer may still be
-      // moving files, so it never reports the cancel as settled.
       let unacknowledged: CanopyClientError | null = null;
       const abandon = (error: CanopyClientError, expired = false): void => {
         if (!this.pending.has(id)) return;
-        // Keep the connection and sibling requests alive. Only this revision
-        // admits remote-default effects and understands their cancellation.
-        // CAN-9912: a Cowork rollback drains the same way, so an aborted
-        // caller never settles while the core may still remove files.
+        const helperCancel = !this.accepted?.manifest.has('operations', method)
+          ? undefined
+          : method === 'core.chat.handoffSummary.generate'
+            ? CORE_CHAT_HANDOFF_SUMMARY_CANCEL
+            : method === 'core.plan.fileSystemInstruction.prepare'
+              ? CORE_PLAN_FILE_PREPARE_CANCEL
+              : method === 'core.plan.file.materialize'
+                ? CORE_PLAN_FILE_MATERIALIZE_CANCEL
+                : undefined;
         const drainCancel =
           method === 'worker.git.branch.list' &&
           this.accepted?.manifest.schemaRevisions?.get(method) ===
@@ -654,18 +590,15 @@ class ClientSession {
                     : method === 'core.worktree.branchNaming.run' &&
                         this.accepted?.manifest.has('operations', method)
                       ? CORE_WORKTREE_BRANCH_NAMING_RUN_CANCEL
-                      : undefined;
+                      : helperCancel;
         if (!draining && drainCancel !== undefined) {
           void this.sendCancel(drainCancel, id).catch((failure: unknown) =>
             this.failClosed(toCanopyClientError(failure)),
           );
           if (!expired) {
-            // Settle once the core answers this id. It answers after the
-            // handler ends, so the cancel has reached it, each write it
-            // started has drained, and none can start later. The deadline
-            // still bounds the wait, and connection loss still settles it.
             draining = error;
             if (
+              helperCancel !== undefined ||
               drainCancel === CORE_WORKSPACE_ITEM_ROLLBACK_PROMOTED_CANCEL ||
               drainCancel === CORE_SUMMARY_REGENERATE_CANCEL ||
               drainCancel === CORE_WORKTREE_SUMMARY_REFRESH_CANCEL ||
@@ -687,10 +620,6 @@ class ClientSession {
             return;
           }
         }
-        // CAN-9199: a revision-2 search is told to stop scanning. A read has
-        // no writes to drain, so the call settles now; the core's late answer
-        // is retired as abandoned, and a lost cancel never fails the
-        // connection (the core's own limits bound the scan).
         if (
           !draining &&
           method === 'core.chat.transcript.search' &&
@@ -700,10 +629,14 @@ class ClientSession {
           void this.sendCancel(CORE_CHAT_TRANSCRIPT_SEARCH_CANCEL, id).catch(
             () => undefined,
           );
-        // CAN-9912: a revision-2 import is told to start no further copy, so
-        // its later sources are `notAttempted`. A copy in progress completes
-        // and the key replays it, so the call settles now; a lost cancel never
-        // fails the connection.
+        if (
+          !draining &&
+          method === 'core.chat.toolOutput.read' &&
+          this.accepted?.manifest.has('operations', method)
+        )
+          void this.sendCancel(CORE_CHAT_TOOL_OUTPUT_READ_CANCEL, id).catch(
+            () => undefined,
+          );
         if (
           !draining &&
           method === 'core.workspace.item.import' &&
@@ -713,8 +646,6 @@ class ClientSession {
           void this.sendCancel(CORE_WORKSPACE_ITEM_IMPORT_CANCEL, id).catch(
             () => undefined,
           );
-        // CAN-9911: abort an in-flight collection entry import on the daemon so
-        // pending downloads stop before writing to disk.
         if (
           !draining &&
           method === 'core.catalog.entry.import' &&
@@ -723,22 +654,20 @@ class ClientSession {
           void this.sendCancel(CORE_CATALOG_ENTRY_IMPORT_CANCEL, id).catch(
             () => undefined,
           );
-        // CAN-9912: an abandoned discovery is told to stop its provider. A
-        // read has nothing to drain, so the call settles now; a lost cancel
-        // never fails the connection (the core's own timeout bounds it).
         const discoveryCancel =
           method === 'core.workspace.homeEnvironment.discover'
             ? CORE_WORKSPACE_HOME_ENVIRONMENT_DISCOVER_CANCEL
             : method === 'core.workspace.worktreeEnvironment.discover'
               ? CORE_WORKSPACE_WORKTREE_ENVIRONMENT_DISCOVER_CANCEL
-              : undefined;
+              : method === 'core.integration.modelGateway.credential.probe'
+                ? CORE_INTEGRATION_MODEL_GATEWAY_CREDENTIAL_PROBE_CANCEL
+                : undefined;
         if (
           !draining &&
           discoveryCancel !== undefined &&
           this.accepted?.manifest.has('operations', method)
         )
           void this.sendCancel(discoveryCancel, id).catch(() => undefined);
-        // Expired or not opted in: a late answer is retired as abandoned.
         this.pending.delete(id);
         this.rememberAbandoned(id);
         if (!draining) spec.abandoned?.(id);
@@ -746,7 +675,6 @@ class ClientSession {
         reject(unacknowledged ?? draining ?? error);
       };
       const onAbort = (): void => abandon(interrupted(cancelled()));
-      // Registered before sending, so no reply can outrun its call.
       this.pending.set(id, {
         respond: (response) => {
           release();
@@ -775,8 +703,6 @@ class ClientSession {
           reject(local(failure));
           return;
         }
-        // A cancelled send may have delivered the request before failing.
-        // Keep its id routable so a late reply cannot poison the session.
         if (
           (sameKeyOnAbandon && failure.payload.kind === 'cancelled') ||
           mayHaveSent()
@@ -888,8 +814,6 @@ class ClientSession {
     if (!notification || !openResult)
       throw clientError('internal', `${name} has an incomplete definition.`);
     const pending = this.early.begin();
-    // Runs inside the receive loop: the stream is routable before the next
-    // frame, after the frames that outran this reply.
     const accept = (response: Response): StreamHandle => {
       if ('error' in response)
         throw this.responseError(name, prepared.definition, response);
@@ -905,8 +829,6 @@ class ClientSession {
           'internal',
           `${name} returned an invalid open result.`,
         );
-      // An error or invalid reply settles below, dropping them once no open
-      // waits.
       const early = this.early.settle(pending, subscriptionId);
       if (
         this.streams.has(subscriptionId) ||
@@ -919,12 +841,10 @@ class ClientSession {
         this.failClosed(reused);
         throw reused;
       }
-      // Reserved before any listener or timer exists, so refusal leaks nothing.
       const budget = StreamBudget.open(this.budget);
       if (!budget) {
         const route = { name, definition: prepared.definition, notification };
         const retained = this.retainRefused(subscriptionId, route);
-        // A held end frees the id it would otherwise keep.
         if (retained)
           early.forEach((message) => this.dropRefused(subscriptionId, message));
         const exhausted = clientError(
@@ -939,7 +859,6 @@ class ClientSession {
       }
       const acceptedCursor = accepted.data ?? null;
       const daemonEpoch = this.accepted?.identity.daemonEpoch ?? '';
-      // A local-only "nothing observed" sentinel; never sent as a resume cursor.
       const cursor = acceptedCursor ?? { daemonEpoch, sequence: 0 };
       const stream = new ClientStream(
         {
@@ -948,13 +867,13 @@ class ClientSession {
           notification,
           options,
           budget,
+          sizeOf: (message): number =>
+            this.connection.receivedBytes?.(message) ?? encodedSize(message),
           listenerFailed: this.listenerFailed,
           forget: (orphaned): void => {
             if (this.streams.get(subscriptionId) !== stream) return;
             this.streams.delete(subscriptionId);
             if (orphaned) this.orphan(subscriptionId, name);
-            // The core ended it and its end frame is here: the core may drop
-            // what it kept to send that frame again.
             else this.unsubscribe(subscriptionId);
           },
         },
@@ -964,14 +883,11 @@ class ClientSession {
           openResult: { subscriptionId, acceptedCursor },
         },
       );
-      // The core may reuse an orphaned id; the new stream takes it.
       this.orphans.delete(subscriptionId);
       this.streams.set(subscriptionId, stream);
-      // Ends at its accepted cursor, so a resume from it skips nothing.
       if (pending.overflowed) stream.terminate(streamBufferExhausted());
       else
         for (const message of early) {
-          // Routing stops at an end, as it does for frames off the wire.
           if (this.streams.get(subscriptionId) !== stream) break;
           stream.receive(message);
         }
@@ -980,7 +896,6 @@ class ClientSession {
     const opening = this.request(name, prepared.params, {
       ...prepared,
       accept,
-      // Its late reply names a subscription the core serves: an orphan.
       abandoned: (id) => {
         this.abandonedOpens.set(id, name);
         const oldest = this.abandonedOpens.keys().next().value;
@@ -991,8 +906,6 @@ class ClientSession {
           this.abandonedOpens.delete(oldest);
       },
     });
-    // Releases an open whose reply is an error, never comes, or never
-    // registers. A side chain, so the handle resolves on the same turn.
     const settle = (): unknown => this.early.settle(pending);
     opening.then(settle, settle);
     return opening;
@@ -1004,7 +917,6 @@ class ClientSession {
     return this.done;
   }
 
-  /** Local gates and validation; failures never reach the wire. */
   private prepare<D extends Definition>(
     kind: 'query' | 'instruction' | 'stream',
     definition: D | undefined,
@@ -1020,8 +932,6 @@ class ClientSession {
   } {
     if (this.closeReason) throw forDefinition(this.closeReason, definition);
     const manifestKind = kind === 'stream' ? 'streams' : 'operations';
-    // Unsubscribe is sent unlisted too: every web core serves it (CAN-6194),
-    // and an older core's method-not-found is ignored.
     const listed =
       this.accepted !== null &&
       (name === UNSUBSCRIBE || this.accepted.manifest.has(manifestKind, name));
@@ -1040,7 +950,6 @@ class ClientSession {
       }
       this.envelopes.set(cacheKey, envelopes);
     }
-    // `_execution` comes only from the typed option, never from params.
     const wireParams =
       isRecord(params) &&
       !Object.prototype.hasOwnProperty.call(
@@ -1063,7 +972,6 @@ class ClientSession {
         'invalid_argument',
         `Invalid ${name} parameters or request metadata.`,
       );
-    // Read from the validated wire params: `_meta` may come from either source.
     const meta = wireParams._meta;
     const deadline =
       isRecord(meta) && typeof meta.deadlineAt === 'string'
@@ -1078,11 +986,6 @@ class ClientSession {
     };
   }
 
-  /**
-   * An error response's error. One the binding made up for a reply it lost
-   * is a lost call, retried as the operation's idempotency allows, whatever
-   * errors the operation declares (CAN-6940).
-   */
   private responseError(
     name: string,
     definition: Definition,
@@ -1095,16 +998,15 @@ class ClientSession {
       : markCanopyAnswer(this.operationError(name, definition, response.error));
   }
 
-  /**
-   * Sends a cancel notification. A binding that throws synchronously rejects
-   * the returned promise instead, so the caller's abort handling always runs
-   * to the end and its own failure policy applies.
-   */
   private async sendCancel(
     method:
       | typeof WORKER_GIT_BRANCH_LIST_CANCEL
       | typeof CORE_CATALOG_ENTRY_IMPORT_CANCEL
       | typeof CORE_WORKSPACE_ITEM_ROLLBACK_PROMOTED_CANCEL
+      | typeof CORE_CHAT_HANDOFF_SUMMARY_CANCEL
+      | typeof CORE_PLAN_FILE_PREPARE_CANCEL
+      | typeof CORE_PLAN_FILE_MATERIALIZE_CANCEL
+      | typeof CORE_CHAT_TOOL_OUTPUT_READ_CANCEL
       | typeof CORE_CHAT_TRANSCRIPT_SEARCH_CANCEL
       | typeof CORE_WORKSPACE_ITEM_IMPORT_CANCEL
       | typeof CORE_SUMMARY_REGENERATE_CANCEL
@@ -1112,7 +1014,8 @@ class ClientSession {
       | typeof CORE_PULL_REQUEST_COMMIT_MESSAGES_GENERATE_CANCEL
       | typeof CORE_WORKTREE_BRANCH_NAMING_RUN_CANCEL
       | typeof CORE_WORKSPACE_HOME_ENVIRONMENT_DISCOVER_CANCEL
-      | typeof CORE_WORKSPACE_WORKTREE_ENVIRONMENT_DISCOVER_CANCEL,
+      | typeof CORE_WORKSPACE_WORKTREE_ENVIRONMENT_DISCOVER_CANCEL
+      | typeof CORE_INTEGRATION_MODEL_GATEWAY_CREDENTIAL_PROBE_CANCEL,
     requestId: number,
   ): Promise<void> {
     await this.connection.send({
@@ -1122,7 +1025,6 @@ class ClientSession {
     });
   }
 
-  /** A reply's error, without a reference this connection did not ask for. */
   private decodeError(error: unknown): CanopyClientError {
     const decoded = decodeCanopyClientResponseError(error);
     if (this.errorReferences || decoded.payload.referenceId === undefined)
@@ -1132,7 +1034,6 @@ class ClientSession {
     return new CanopyClientError(payload);
   }
 
-  /** Errors outside the operation's declared schema fail closed as `internal`. */
   private operationError(
     name: string,
     definition: Definition,
@@ -1230,15 +1131,11 @@ class ClientSession {
             try {
               listener(parsed.data);
             } catch (error) {
-              // Isolate lifecycle observers.
               this.listenerFailed(error);
             }
           });
           continue;
         }
-        // Unknown or locally ended subscriptions are never answered; their
-        // frames are held while an open waits for its reply, else dropped,
-        // and an unknown one's end asks the core once to drop it.
         const { subscriptionId } = message.params;
         if (typeof subscriptionId !== 'string') continue;
         const stream = this.streams.get(subscriptionId);
@@ -1246,22 +1143,18 @@ class ClientSession {
         else if (this.refused.has(subscriptionId))
           this.dropRefused(subscriptionId, message);
         else if (this.orphans.has(subscriptionId)) {
-          // Dropped, never held: no open claims them. Any end frees the id;
-          // a stray one only lets later frames be held, never delivered.
           if (message.method === `${this.orphans.get(subscriptionId)}.end`)
             this.orphans.delete(subscriptionId);
         } else if (!this.early.hold(subscriptionId, message))
           this.dropUnknownEnd(subscriptionId, message);
         continue;
       }
-      // One reply in flight: a core that stops draining stops being read.
       if (reply) await untilSettledOrAborted(reply, this.signal);
       if (this.closeReason) return;
       reply = this.replyMethodNotFound(message.id);
     }
   }
 
-  /** A subscription the core may still serve that nothing here reads. */
   private orphan(subscriptionId: string, name: string): void {
     this.orphans.set(subscriptionId, name);
     this.unsubscribe(subscriptionId);
@@ -1270,11 +1163,6 @@ class ClientSession {
       this.orphans.delete(oldest);
   }
 
-  /**
-   * Asks the core once to drop a subscription; any answer is final. Refused
-   * locally, never sent, unless the definitions list it. A later turn,
-   * outside the receive loop.
-   */
   private unsubscribe(subscriptionId: string): void {
     this.asked.delete(subscriptionId);
     this.asked.add(subscriptionId);
@@ -1282,7 +1170,6 @@ class ClientSession {
     if (this.asked.size > MAX_ASKED_UNSUBSCRIBES && oldest !== undefined)
       this.asked.delete(oldest);
     void Promise.resolve()
-      // Cleanup the app never asked for: sent as background.
       .then(() =>
         this.call(
           'instruction',
@@ -1294,7 +1181,6 @@ class ClientSession {
       .catch(() => {});
   }
 
-  /** False when retaining the id would pass a bound. */
   private retainRefused(subscriptionId: string, route: RefusedStream): boolean {
     const bytes = this.refusedIdBytes + encodedSize(subscriptionId);
     if (
@@ -1307,10 +1193,6 @@ class ClientSession {
     return true;
   }
 
-  /**
-   * Drops a refused stream's frames; only its valid end frees the id, and
-   * then the core is asked once to drop what it kept to send that end again.
-   */
   private dropRefused(
     subscriptionId: string,
     message: CanopyJsonRpcNotification,
@@ -1322,20 +1204,12 @@ class ClientSession {
     this.unsubscribe(subscriptionId);
   }
 
-  /**
-   * A valid end of a subscription this client never learned, with no open
-   * waiting that could claim it: the core committed an open whose reply was
-   * lost. The core is asked once to drop it, as for a stream that ended here.
-   * shortcut: such an end held for a waiting open is dropped unasked, and the
-   * core's next resend of it asks; upgrade if waiting opens hide them.
-   */
   private dropUnknownEnd(
     subscriptionId: string,
     message: CanopyJsonRpcNotification,
   ): void {
     const name = message.method.slice(0, -'.end'.length);
     const definition = ownDefinition(this.definitions.streams, name);
-    // Only a stream this connection opened has composed its envelopes.
     const notification = this.envelopes.get(`stream:${name}`)?.notification;
     if (
       !message.method.endsWith('.end') ||
@@ -1348,10 +1222,6 @@ class ClientSession {
     this.unsubscribe(subscriptionId);
   }
 
-  /**
-   * This client serves no methods; answer as any JSON-RPC peer would. The
-   * constant message keeps an arbitrarily long method name off the wire.
-   */
   private replyMethodNotFound(id: CanopyJsonRpcRequest['id']): Promise<void> {
     return this.connection
       .send({
@@ -1373,7 +1243,6 @@ class ClientSession {
         this.pending.delete(id);
         return call.respond(response);
       }
-      // Taking an interior id splits its range, so the bound is checked here too.
       if (this.abandoned.take(id)) {
         const name = this.abandonedOpens.get(id);
         this.abandonedOpens.delete(id);
@@ -1434,7 +1303,6 @@ class ClientSession {
 
 const SERVER_CHALLENGE = /^[A-Za-z0-9_-]{43}$/;
 
-/** A challenge the daemon will answer, or null: a failing identity leaves the connection unproven. */
 function serverChallengeOf(
   serverIdentity: CanopyServerIdentity | undefined,
 ): string | null {
@@ -1460,12 +1328,6 @@ function serverProofVerifies(
   }
 }
 
-/**
- * Connects a typed facade over an authenticated framed connection: runs
- * `core.runtime.initialize`, then correlates queries, instructions, and
- * stream opens and frames on one receive loop. The client owns the
- * connection; a failed handshake closes it.
- */
 export function createCanopyClient<
   Q extends CanopyQueryDefinitionMap,
   I extends CanopyInstructionDefinitionMap = Record<never, never>,

@@ -1,37 +1,16 @@
-// ---------------------------------------------------------------------------
-// One-time automatic conversion pass per organization (hybrid model,
-// 2026-10-02).
-//
-// Automatic conversion (CAN-3416, CAN-3532) moves existing Personal projects
-// into the organization that owns their repository once. Each organization
-// gets its own pass, started the first time this device sees the member in
-// it; only the Personal workspaces that existed then are eligible, and once
-// the pass completes nothing is moved into that organization automatically
-// again.
-//
-// This module holds the device-local ledger of those passes. A missing file
-// is an empty ledger; any other read failure is `unreadable`, and the caller
-// fails closed: restarting every pass from a corrupt file would move projects
-// created since.
-// ---------------------------------------------------------------------------
-
 import { mkdir, readFile } from 'node:fs/promises';
 import { dirname } from 'node:path';
 import { writeFileAtomically } from './atomic-file';
 import { isErrnoException, isRecord } from './type-guards';
 
 export interface OrgProjectMigrationPass {
-  /** ISO time the pass started: first sight of the membership on this device. */
   startedAt: string;
-  /** Personal workspaces that existed when the pass started; the only ones it may move. */
   eligibleWorkspaceIds: string[];
-  /** ISO time the pass finished; afterwards nothing moves into this organization. */
   completedAt?: string;
 }
 
 export interface OrgProjectMigrationPassesFile {
   version: 1;
-  /** Keyed by lower-cased organization id. */
   organizations: Record<string, OrgProjectMigrationPass>;
 }
 
@@ -41,7 +20,6 @@ export type OrgProjectMigrationPassesRead =
 
 export interface OrgProjectMigrationPassStore {
   read(): Promise<OrgProjectMigrationPassesRead>;
-  /** Serialized read-modify-write; throws on failure. */
   update(
     change: (
       file: OrgProjectMigrationPassesFile,
@@ -49,7 +27,6 @@ export interface OrgProjectMigrationPassStore {
   ): Promise<void>;
 }
 
-/** The error an update of an unreadable ledger, and its report, carry. */
 export const ORG_PROJECT_MIGRATION_PASSES_UNREADABLE =
   'migration-passes-unreadable';
 
@@ -57,7 +34,6 @@ const ID = /^[a-z0-9][a-z0-9-]*$/;
 const RESERVED_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 const MAX_ID_LENGTH = 256;
 const MAX_TIME_LENGTH = 64;
-/** Bounds the file; a device with more Personal workspaces is not expected. */
 const MAX_ELIGIBLE_WORKSPACES = 10_000;
 
 function isId(value: unknown): value is string {
@@ -77,12 +53,10 @@ function isTime(value: unknown): value is string {
   );
 }
 
-/** Whether the ledger can hold a pass for this (lower-cased) organization id. */
 export function isMigrationPassOrganizationId(organizationId: string): boolean {
   return isId(organizationId);
 }
 
-/** Whether the ledger can hold this workspace id in a pass. */
 export function isMigrationPassWorkspaceId(workspaceId: string): boolean {
   return isId(workspaceId);
 }
@@ -107,12 +81,6 @@ function normalizePass(value: unknown): OrgProjectMigrationPass | null {
   };
 }
 
-/**
- * The ledger in its version-1 shape, or `null` when anything in it is not.
- * Nothing is dropped: a malformed entry would otherwise start that
- * organization's pass again and move projects created since, so it makes
- * the whole ledger unreadable and the caller fails closed.
- */
 export function normalizeOrgProjectMigrationPasses(
   value: unknown,
 ): OrgProjectMigrationPassesFile | null {
@@ -128,11 +96,6 @@ export function normalizeOrgProjectMigrationPasses(
   return { version: 1, organizations };
 }
 
-/**
- * The ledger at `filePath()`, written atomically with owner-only permissions.
- * Updates are serialized, and an update never overwrites a file it cannot
- * read.
- */
 const writesByPath = new Map<string, Promise<void>>();
 export function createOrgProjectMigrationPassStore(
   filePath: () => string,

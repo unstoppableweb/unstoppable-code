@@ -34,45 +34,23 @@ import {
 import { LedgerInPlaceTrigger } from './LedgerInPlaceTrigger';
 
 export interface LedgerOwnerPickerProps {
-  /** The current owner's name. */
   ownerName: string;
-  /** The current owner's actor; null when it is the person ("You"). */
   ownerActorId: string | null;
-  /**
-   * The pause the current owner was chosen at, when it is a paused pipeline
-   * agent. A later pause of the same agent is then offered as another owner.
-   * Omit when the owner is known only by its actor.
-   */
   ownerPipelineAgent?: LedgerOwnerPipelineAgent;
   candidates: readonly LedgerOwnerCandidate[];
   status: 'idle' | 'loading' | 'ready' | 'problem';
-  /** Reads the candidates; called when the picker opens. */
   onOpen: () => void;
-  /** The chosen owner; null is the person ("You"). */
   onSelect: (candidate: LedgerOwnerCandidate | null) => void;
-  /** A change is being saved; the picker waits for it. */
   saving?: boolean;
-  /** Why no owner can be chosen yet, such as no task chosen; it waits. */
   disabledReason?: string;
-  /** `field` inside a form, `capsule` beside details, or `inline` on a row. */
   variant?: PickerTriggerVariant | 'inline';
-  /** Names the trigger for screen readers when no visible label does. */
   'aria-label'?: string;
-  /** The visible label that names the trigger, inside a form. */
   'aria-labelledby'?: string;
-  /** Replaces the current owner's name on the trigger. */
   triggerLabel?: string;
-  /** The trigger's test id; defaults to `ledger-owner-picker`. */
   triggerTestId?: string;
   id?: string;
 }
 
-/**
- * Chooses who owns an entry: the person ("You", always offered), the scope's
- * chats, retained delegates and paused pipeline agents. Each row is one line;
- * a pipeline agent names its exact run, job and step, and its full locator,
- * checkpoint included, is in the row's tooltip.
- */
 export function LedgerOwnerPicker({
   ownerName,
   ownerActorId,
@@ -96,10 +74,6 @@ export function LedgerOwnerPicker({
   const others = candidates.filter((candidate) => !candidate.isSelf);
   const inlineAriaLabel =
     ariaLabel === undefined ? `Change owner, now ${ownerName}` : ariaLabel;
-  // Unavailable, the trigger stays focusable (aria-disabled, not disabled),
-  // so keyboard and hover both reach the reason's tooltip.
-  // Saving keeps it focusable too: focus returns to the trigger after a
-  // pick, and disabling it then would drop focus to the page.
   const unavailable = disabledReason !== undefined || saving;
   const onTriggerClick = (event: MouseEvent<HTMLButtonElement>): void => {
     event.stopPropagation();
@@ -134,7 +108,6 @@ export function LedgerOwnerPicker({
   return (
     <div
       className={
-        // Inline, a flex box: the trigger sets the height and no line box does.
         variant === 'inline' ? 'relative flex min-w-0' : 'relative min-w-0'
       }
     >
@@ -148,12 +121,9 @@ export function LedgerOwnerPicker({
             aria-expanded={open}
             aria-label={inlineAriaLabel}
             data-testid={triggerTestId}
-            // The trigger's -mx-1 makes its wrapper 0.5rem narrower than it;
-            // `max-w-full` alone would cut a short name such as You.
-            extent="flush-owner"
             onClick={onTriggerClick}
           >
-            <span className="flex min-w-0 items-center gap-1 text-2xs">
+            <span className="flex min-w-0 items-center gap-1">
               <span className="shrink-0 fg-tertiary">Owner:</span>
               {triggerLabel === undefined ? (
                 <span
@@ -200,8 +170,6 @@ export function LedgerOwnerPicker({
       )}
       <Picker
         open={open}
-        // Arrow keys on the trigger open it too: never while unavailable,
-        // and loading the owners as a click does.
         openOnArrowKeys={!unavailable}
         onOpenChange={(next) => {
           if (next && !open) onOpen();
@@ -211,7 +179,6 @@ export function LedgerOwnerPicker({
         placement="bottom-left"
         heightLimit={360}
         interaction="menu"
-        // Wide enough for a pipeline agent's run, job and step on one line.
         minimumWidth="17.5rem"
         maximumWidth="22rem"
         data-testid="ledger-owner-menu"

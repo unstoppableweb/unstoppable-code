@@ -9,32 +9,6 @@ import { hostPlatformOperatingSystem } from '@canopy/core-platform';
 import { lookUpMenuLabel } from '@canopy/ui-shared/lib/look-up-label';
 import { isE2eBuild } from './e2e-gate';
 
-/**
- * Right-click menu for text fields (CAN-3378): Cut, Copy, Paste and Select
- * All in every editable field of every app window (main window, App Advisor
- * popout, panel pull-outs). On macOS a selection adds Look up, the system
- * dictionary row native text fields offer. Non-editable areas keep showing
- * nothing.
- *
- * Attached from `browser-window-created`, which in-app browser tabs
- * (`WebContentsView`) never fire, so they keep their own behavior. A renderer
- * that cancels the DOM `contextmenu` event (the integrated terminal, Monaco)
- * never reaches the `context-menu` event here.
- *
- * Items call the emitting `webContents`' own edit commands rather than using
- * Electron roles, so the template is plain data and Paste dispatches a real
- * DOM `paste` event: composers attach pasted images exactly as for Cmd/Ctrl+V.
- *
- * E2E seam: `Menu.popup()` runs a native (modal on macOS) loop that would hang
- * a hidden Playwright window. In an E2E build (`isE2eBuild()`, a build-time
- * constant that is `false` in production) the menu is not shown. Instead each
- * presented menu is recorded on
- * `globalThis.__CANOPY_E2E_EDITABLE_CONTEXT_MENU__` as `{ count, windowId,
- * items }`, and specs choose an item by emitting
- * {@link E2E_EDITABLE_CONTEXT_MENU_CLICK_CHANNEL} on `ipcMain` with the item
- * id, which runs it against the window that presented the last menu.
- */
-
 export type EditableContextMenuAction =
   | 'cut'
   | 'copy'
@@ -44,15 +18,9 @@ export type EditableContextMenuAction =
 
 export interface EditableContextMenuItem {
   id: EditableContextMenuAction;
-  /**
-   * The labels of the app's own Edit menu (`role: 'editMenu'`), and Look up
-   * with the selection it reads.
-   */
   label: string;
-  /** Windows only: a display hint, as Chromium's own menu shows. */
   accelerator?: string;
   enabled: boolean;
-  /** Starts a new group: a separator goes above the row. */
   separatorBefore?: boolean;
 }
 
@@ -68,7 +36,6 @@ interface EditableContextMenuE2eRecord {
 }
 
 declare global {
-  // Evidence for the Electron UI automation spec; written only in E2E builds.
   var __CANOPY_E2E_EDITABLE_CONTEXT_MENU__:
     | EditableContextMenuE2eRecord
     | undefined;
@@ -88,11 +55,6 @@ const MENU_ITEMS: ReadonlyArray<{
   { id: 'selectAll', label: 'Select All', accelerator: 'CmdOrCtrl+A' },
 ];
 
-/**
- * The menu for a right-click, or `null` outside editable fields. Blink sets
- * `canPaste` whenever the field is editable, so Paste also requires clipboard
- * content, as in Chrome's own menu.
- */
 export function buildEditableContextMenuItems(
   params: Pick<ContextMenuParams, 'isEditable' | 'editFlags' | 'selectionText'>,
   environment: EditableContextMenuEnvironment,
@@ -105,7 +67,6 @@ export function buildEditableContextMenuItems(
     paste: editFlags.canPaste && environment.clipboardHasContent,
     selectAll: editFlags.canSelectAll,
   };
-  // macOS context menus show no shortcuts.
   const showAccelerators = environment.platform === 'win32';
   const items = MENU_ITEMS.map(
     ({ id, label, accelerator }): EditableContextMenuItem => ({
@@ -115,8 +76,6 @@ export function buildEditableContextMenuItems(
       enabled: enabled[id],
     }),
   );
-  // Only macOS has a system dictionary lookup. It comes last, so the edit
-  // rows keep their places with or without a selection.
   const lookUpLabel =
     environment.platform === 'darwin'
       ? lookUpMenuLabel(params.selectionText)
@@ -157,8 +116,6 @@ export function runEditableContextMenuAction(
       contents.selectAll();
       return;
     case 'lookUp':
-      // The field's own contents holds the selection; no other platform has
-      // the lookup, and none builds this row.
       if (hostPlatformOperatingSystem() === 'darwin') {
         contents.showDefinitionForSelection();
       }
@@ -169,7 +126,6 @@ export function runEditableContextMenuAction(
 let e2eLastMenuContents: WebContents | null = null;
 let e2eClickListenerRegistered = false;
 
-/** Once per process: a per-window listener would run each click per window. */
 function registerE2eClickListener(): void {
   if (e2eClickListenerRegistered) return;
   e2eClickListenerRegistered = true;
@@ -213,16 +169,9 @@ function presentEditableContextMenu(
       },
     },
   ]);
-  // No x/y: the menu opens at the pointer, so renderer coordinates never need
-  // converting under the app's page zoom.
   Menu.buildFromTemplate(template).popup({ window });
 }
 
-/**
- * A window's own page, or a page hosted in a view rather than in a window's
- * contents (early access: App Advisor's page, which moves between windows),
- * with the window holding it when the menu opens.
- */
 type EditableContextMenuTarget =
   | BrowserWindow
   | {
@@ -237,8 +186,6 @@ export function attachEditableContextMenu(
   const hostWindow =
     'contents' in target ? target.hostWindow : (): BrowserWindow => target;
   if (isE2eBuild()) registerE2eClickListener();
-  // Every context-menu event supersedes a clipboard read still in flight, so
-  // a slow read never opens a menu for an earlier click.
   let latestRequest = 0;
   contents.on('context-menu', (_event, params): void => {
     const request = ++latestRequest;
@@ -257,7 +204,6 @@ export function attachEditableContextMenu(
   });
 }
 
-/** An unreadable clipboard leaves Paste to Blink's own `canPaste`. */
 async function clipboardHasContent(): Promise<boolean> {
   try {
     const items = await clipboard.read();
@@ -267,7 +213,6 @@ async function clipboardHasContent(): Promise<boolean> {
   }
 }
 
-/** {@link attachEditableContextMenu} for a page hosted in a view. */
 export function attachEditableContextMenuToContents(
   contents: WebContents,
   hostWindow: () => BrowserWindow | null,

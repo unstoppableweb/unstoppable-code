@@ -17,7 +17,6 @@ import { chatBackendFor } from '@/stores/chat/backend';
 import { loadChatTranscriptPage } from '@/stores/chat/transcript-pages';
 
 export interface TranscriptSearchSelection extends ChatTranscriptSearchMatch {
-  /** Source-relative index across rendered pieces and folded results. */
   occurrence: number;
   query: string;
   generation: number;
@@ -25,12 +24,8 @@ export interface TranscriptSearchSelection extends ChatTranscriptSearchMatch {
 
 const EMPTY_RESULT: ChatTranscriptSearchResult = { matches: [], totalCount: 0 };
 const QUERY_DEBOUNCE_MS = 150;
-/** Committed-transcript changes coalesce so a streaming turn does not rescan
- * the canonical JSONL (under the scope lease) for every message it commits. */
 const CONTENT_REFRESH_DEBOUNCE_MS = 2_000;
-/** Frames the active match must hold still before the scroll stops following it. */
 const MATCH_SETTLED_FRAMES = 10;
-/** Upper bound on following virtualizer corrections after the first scroll. */
 const MATCH_FOLLOW_MAX_FRAMES = 300;
 
 interface ResolvedTranscriptMatch {
@@ -38,13 +33,6 @@ interface ResolvedTranscriptMatch {
   occurrence: number;
 }
 
-/**
- * Main groups counts per (row, rendered owner) in transcript order, and the
- * renderer resolves an occurrence across the DOM pieces of each rendered owner,
- * which holds the owner's own text plus every tool result folded into it.
- * Offsets therefore accumulate per owner across groups; restarting at zero per
- * group re-highlights the owner's first hit and leaves later ones unreachable.
- */
 function resolveMatchAtIndex(
   matches: readonly ChatTranscriptSearchMatch[],
   index: number,
@@ -61,7 +49,6 @@ function resolveMatchAtIndex(
   return null;
 }
 
-/** Global index of a previously selected occurrence in a fresh result, or -1. */
 function indexOfSelection(
   matches: readonly ChatTranscriptSearchMatch[],
   selection: Pick<
@@ -117,8 +104,6 @@ export function useTranscriptSearch(
   pageSource?: TranscriptSearchPageSource,
 ): TranscriptSearchState {
   const [query, setQuery] = useState('');
-  // The shared empty result: the mount effects below reset to it, and a
-  // different object here would re-render the whole chat right after mount.
   const [result, setResult] =
     useState<ChatTranscriptSearchResult>(EMPTY_RESULT);
   const [currentIndex, setCurrentIndex] = useState(-1);
@@ -138,9 +123,6 @@ export function useTranscriptSearch(
   const projectId = target?.projectId;
   const worktreeId = target?.worktreeId;
   const chatId = target?.chatId;
-  // Streaming deltas advance `transcriptRevision` every debounce window; only
-  // committed rows change what a canonical scan can find. Use the revision
-  // when the tab has no descriptor or only portable row counts.
   const committedKey = useChatTabRenderState(
     projectId && worktreeId && chatId
       ? { projectId, worktreeId, chatId }
@@ -178,9 +160,6 @@ export function useTranscriptSearch(
       query,
       refreshKey,
     ]);
-    // Same chat and query, new committed content: rescan in place. The current
-    // selection, its highlight, and any in-flight page load stay put until the
-    // fresh counts arrive.
     const refresh = lastScanKey.current === scanKey;
     lastScanKey.current = scanKey;
     const request = ++generation.current;
@@ -262,15 +241,13 @@ export function useTranscriptSearch(
       ((): TranscriptSearchPageTab | undefined =>
         useChatStore
           .getState()
-          .worktreeChats[
-            `${projectId}/${worktreeId}`
-          ]?.tabs.find((tab) => tab.id === chatId));
+          .worktreeChats[`${projectId}/${worktreeId}`]?.tabs.find(
+            (tab) => tab.id === chatId,
+          ));
     setError(null);
     loading.current = loading.current
       .catch(() => undefined)
       .then(async () => {
-        // Load only the selected turn's missing pages. Other turns retain their
-        // summaries and remain collapsed; the matcher never hydrates the store.
         while (request === navigation.current) {
           const tab = currentTab();
           if (!tab) return;
@@ -310,9 +287,6 @@ export function useTranscriptSearch(
     let executor: ReturnType<typeof createDomSearchExecutor> | undefined;
     let highlightedMessage: HTMLElement | undefined;
     let highlightedOccurrence = selection.occurrence;
-    // The virtualized transcript keeps correcting estimated row heights after
-    // the first scroll, which can carry a freshly loaded match off screen.
-    // Follow it until its position settles, unless the user takes over.
     let followFrames = 0;
     let settledFrames = 0;
     let lastTop: number | undefined;
@@ -344,9 +318,6 @@ export function useTranscriptSearch(
       if (!highlightedMessage || !messages.includes(highlightedMessage)) {
         executor?.clearHighlights();
         highlightedMessage = undefined;
-        // A source message may render as several step/text pieces. Search
-        // occurrences are source-relative, so carry the offset across every
-        // piece rather than stopping at the first row with the source id.
         let occurrence = selection.occurrence;
         for (const message of messages) {
           executor = createDomSearchExecutor(

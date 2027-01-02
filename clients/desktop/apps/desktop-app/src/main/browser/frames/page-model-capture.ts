@@ -25,16 +25,11 @@ import { requestPiercedDocument } from './pierced-document';
 export interface SessionCapture {
   sessionId: string;
   tree: DecodedDomTree;
-  /** Geometry already in CSS pixels; see `decodeDOMSnapshot`. */
   snapshot: DecodedDOMSnapshot;
   layoutViewport?: { width: number; height: number };
-  /** Layout units per CSS pixel the snapshot was normalized with. */
   layoutZoom: number;
-  /** `#document` nodes in this session, by frame ID. */
   documents: Map<string, DomTreeNode>;
-  /** Frame owner elements (`iframe`, `frame`, ...) by the child's frame ID. */
   owners: Map<string, DomTreeNode>;
-  /** Frame ID of every `#document` node in this session. */
   documentFrameIds: Map<DomTreeNode, string>;
 }
 
@@ -42,21 +37,13 @@ export interface FrameContext {
   registered: RegisteredFrame;
   depth: number;
   capture: SessionCapture;
-  /** The frame's `#document` node in its session's tree. */
   document: DomTreeNode;
   snapshotDocument?: SnapshotDocumentInfo;
-  /**
-   * Maps the frame's own viewport coordinates to the top-level viewport:
-   * `top = translation + scale * local`. Owners that are not axis-aligned
-   * with a positive scale are omitted, so this is always enough.
-   */
   translationX: number;
   translationY: number;
   scaleX: number;
   scaleY: number;
-  /** Visible part of the frame in top-level viewport coordinates. */
   clip: BrowserRectangle;
-  /** The owner element in the parent frame's document. */
   owner?: DomTreeNode;
 }
 
@@ -64,11 +51,6 @@ function isDocumentElement(node: DomTreeNode): boolean {
   return node.parent?.nodeType === 9;
 }
 
-/**
- * Chromium sets `frameId` on frame owner elements and on each `<html>`, never
- * on `#document`. A document's frame is the snapshot document rooted at it,
- * else its owner's frame, else its `<html>` element's frame.
- */
 function documentFrameId(
   document: DomTreeNode,
   snapshotFrameByRoot: Map<number, string>,
@@ -135,13 +117,6 @@ export function indexCapture(
   };
 }
 
-/**
- * Captures one session: the pierced document (structure), the DOM snapshot
- * (layout, styles and live values by backend node ID) and layout metrics.
- * One 10 s attempt and one 2 s retry; a failed session is omitted. Snapshot
- * geometry is normalized to CSS pixels with the session's layout zoom, else
- * `fallbackLayoutZoom` (the root session's) when its metrics are missing.
- */
 export async function captureSession(
   deps: PageModelDeps,
   sessionId: string,

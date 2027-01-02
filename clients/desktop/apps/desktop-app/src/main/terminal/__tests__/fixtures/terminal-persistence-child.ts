@@ -1,6 +1,3 @@
-// A real child authority and producer: ordinary forgets arm after load;
-// pending-import forgets assert unfenced v1, queue before release, then arm
-// only at the record image that actually installs the queued forget.
 import { readFileSync, writeFileSync } from 'node:fs';
 import assert from 'node:assert/strict';
 import { join } from 'node:path';
@@ -52,8 +49,6 @@ const records: TerminalRecordClientPort = {
   available: () => Promise.resolve(true),
   open: (client) => reach(() => authority.open(client)),
   historyRead: (params) => reach(() => authority.historyRead(params)),
-  // A current runtime: every batch under the newest `record.apply` revision.
-  // (The real record-client is not bundled into this child.)
   apply: (params) =>
     reach(() =>
       authority.apply({

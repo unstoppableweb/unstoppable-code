@@ -20,11 +20,6 @@ import type {
   ExplorerSourceTranscript,
 } from '@canopy/protocol/settings/organization-memory';
 
-// Structural payload guards. The settings client validates every result
-// against the operation table's schemas (`organization-memory.ts` mirrors
-// these checks), so the views no longer call them; they stay exported for
-// callers that hold a raw payload.
-
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
@@ -270,25 +265,15 @@ export function isRetrievalPreviewPayload(
 export const MEMORY_RATE_LIMIT_MESSAGE =
   'Rate limit reached — try again in a moment.';
 
-/** The copy a failed memory explorer read shows. */
 export interface MemoryRequestMessages {
-  /** The server answered with a body the explorer cannot read. */
   readonly unexpected: string;
-  /** The request never produced a response (offline, refused input). */
   readonly fallback: string;
 }
 
-/**
- * A failed memory explorer read. Its message is fixed local copy; the
- * transport's facts (`status`, `code`, `serverCode`) stay on the error for
- * `settings/errors`, and the server's own text is the log-only
- * `serverDetail`.
- */
 export class MemoryRequestError extends Error {
   readonly status: number | undefined;
   readonly code: SettingsErrorCode;
   readonly serverCode: string | undefined;
-  /** The server's message, for logs only: never render it. */
   readonly serverDetail: string | undefined;
 
   constructor(message: string, failed: SettingsOperationError) {
@@ -302,13 +287,6 @@ export class MemoryRequestError extends Error {
   }
 }
 
-/**
- * Maps a settings client failure onto the explorer's local copy: a 429 is
- * the rate-limit notice, a malformed body is the caller's "unexpected
- * response" message, and anything else is the caller's fallback. Server text
- * never becomes the message. Errors that did not come from the settings
- * client keep their own message.
- */
 export function memoryRequestError(
   error: unknown,
   messages: MemoryRequestMessages,
@@ -341,7 +319,6 @@ export const FACT_PAGE_MESSAGES: MemoryRequestMessages = {
   fallback: "Couldn't load facts",
 };
 
-/** One page of facts, or ranked search results when `q` is set. */
 export function fetchMemoryFacts(
   client: AccountOrganizationSettingsClient,
   input: ReadInput<'organization.memory.facts'>,
@@ -423,7 +400,6 @@ export function fetchMemoryJobs(
   );
 }
 
-/** Runs the turn-time retrieval pipeline for `query` (metered). */
 export function previewMemorySearch(
   client: AccountOrganizationSettingsClient,
   organizationId: string,

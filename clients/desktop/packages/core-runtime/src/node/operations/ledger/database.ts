@@ -5,7 +5,6 @@ import { DatabaseSync } from 'node:sqlite';
 
 import { OperationLedgerError } from './errors';
 
-/** The schema this build writes; a newer database is never opened. */
 export const OPERATION_LEDGER_SCHEMA_VERSION = 3;
 
 const SCHEMA = [
@@ -13,9 +12,6 @@ const SCHEMA = [
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
   ) STRICT`,
-  // One row per accepted operation. The receipt columns (caller, kind,
-  // idempotency_key, fingerprint) survive the saved outcome, so a retry
-  // after the retention window still never reruns the work.
   `CREATE TABLE operations (
     operation_id TEXT PRIMARY KEY,
     kind TEXT NOT NULL,
@@ -64,8 +60,6 @@ const SCHEMA = [
   `CREATE INDEX operations_by_created ON operations (created_at, operation_id)`,
   `CREATE INDEX operations_to_compact ON operations (completed_at, operation_id)
     WHERE completed_at IS NOT NULL AND outcome_expired = 0`,
-  // Durable lifecycle changes, each with the record as it left it. The
-  // sequence is the stream cursor; AUTOINCREMENT never reuses one.
   `CREATE TABLE operation_events (
     sequence INTEGER PRIMARY KEY AUTOINCREMENT,
     operation_id TEXT NOT NULL REFERENCES operations (operation_id),
@@ -78,11 +72,6 @@ const SCHEMA = [
     ON operation_events (operation_id, sequence)`,
 ];
 
-/**
- * Version 2 (CAN-4132): the execution-target registry, delegation leases and
- * one dispatch record per delegated child operation. The builtin
- * `in_process_worker` target is always registered.
- */
 const SCHEMA_V2 = [
   `CREATE TABLE execution_targets (
     target_id TEXT PRIMARY KEY,
@@ -113,12 +102,6 @@ const SCHEMA_V2 = [
     WHERE state IN ('prepared', 'dispatched', 'reconciling', 'unreachable')`,
 ];
 
-/**
- * Version 3 (CAN-4145): the last state each initiated-work source has seen
- * per subject, such as a pull request's tracked snapshot. A source records
- * it in the same transaction as the runs that state fired, so seeing an
- * event and accepting its work commit together.
- */
 const SCHEMA_V3 = [
   `CREATE TABLE initiated_work_heads (
     source TEXT NOT NULL,
@@ -129,13 +112,6 @@ const SCHEMA_V3 = [
   ) STRICT`,
 ];
 
-/**
- * Identity retention's lookups (CAN-5721): candidate roots by kind and finish
- * time, then each tree by its root. New ledgers create them with their
- * schema; an older schema-3 ledger gets them from its first retention batch,
- * never at open, since building them over a large ledger takes a while. An
- * index is not a format change, so older schema-3 builds still open the file.
- */
 export const OPERATION_LEDGER_RETENTION_INDEXES: readonly {
   name: string;
   create: string;
@@ -156,15 +132,10 @@ export const OPERATION_LEDGER_RETENTION_INDEXES: readonly {
 function closeQuietly(db: DatabaseSync): void {
   try {
     if (db.isOpen) db.close();
-  } catch {
-    // The connection is being discarded after a failure.
-  }
+  } catch {}
 }
 
-/** SQLITE_BUSY or SQLITE_LOCKED: another connection holds the database. */
 function isLockedError(error: unknown): boolean {
-  // Checked structurally: node:sqlite raises its errors from another realm
-  // under some hosts, so `instanceof Error` cannot be relied on.
   if (typeof error !== 'object' || error === null) return false;
   const code: unknown = Reflect.get(error, 'errcode');
   return typeof code === 'number' && (code & 0xff) >= 5 && (code & 0xff) <= 6;
@@ -188,12 +159,6 @@ function readMeta(db: DatabaseSync, key: string): string | null {
   return typeof value === 'string' ? value : null;
 }
 
-/**
- * Whether the operations table keeps each keyed admission's attempt token
- * (CAN-8006). The column is additive, like the retention indexes: a schema-3
- * build without it still opens the file, since its inserts name their
- * columns and its reads go by name, and the rows it writes carry no token.
- */
 function hasAttemptTokenColumn(db: DatabaseSync): boolean {
   return db
     .prepare('PRAGMA table_info(operations)')
@@ -208,11 +173,6 @@ function addAttemptTokenColumn(db: DatabaseSync): void {
     });
 }
 
-/**
- * Whether the operations table keeps the reference of each recorded failure
- * (CAN-8606), beside `error_json` rather than in it. Additive like the
- * attempt token: a schema-3 build without it still reads and writes rows.
- */
 export function hasErrorReferenceIdColumn(db: DatabaseSync): boolean {
   return db
     .prepare('PRAGMA table_info(operations)')
@@ -265,8 +225,6 @@ function migrate(db: DatabaseSync): void {
       'INSERT INTO operation_meta (key, value) VALUES (?, ?)',
     );
     insert.run('schema_version', String(OPERATION_LEDGER_SCHEMA_VERSION));
-    // The ledger's stable identity: the epoch of its event cursors, so a
-    // cursor stays valid across restarts and fails against another ledger.
     insert.run('ledger_id', randomUUID());
     insert.run('events_pruned_through', '0');
   });
@@ -283,13 +241,6 @@ function upgrade(db: DatabaseSync, run: () => void): void {
   }
 }
 
-/**
- * Opens the operation ledger as its single exclusive writer: WAL,
- * `synchronous=FULL`, `locking_mode=EXCLUSIVE` and the write lock taken
- * before returning, as the W5 commit log does. Another connection or process
- * makes the open fail with `WRITER_UNAVAILABLE` after `openBusyTimeoutMs`,
- * having written nothing.
- */
 export function openOperationLedgerDatabase(
   databasePath: string,
   openBusyTimeoutMs = 2_000,
@@ -324,8 +275,6 @@ export function openOperationLedgerDatabase(
     }
     db.exec('PRAGMA synchronous = FULL');
     db.exec('PRAGMA foreign_keys = ON');
-    // Take the write lock now and keep it: in exclusive mode SQLite never
-    // releases it until the connection closes.
     db.exec('BEGIN IMMEDIATE');
     db.exec('COMMIT');
     db.exec('PRAGMA busy_timeout = 0');

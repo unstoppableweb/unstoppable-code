@@ -14,7 +14,6 @@ packages:
   - packages/core-transport
   - packages/core-client
   - packages/copilot-recipient
-  - packages/code-graph
   - packages/execution-engine
   - packages/desktop-shared
   - packages/desktop-instrumentation
@@ -49,7 +48,6 @@ allowBuilds:
   prisma: false
   protobufjs: false
   sharp: false
-  tree-sitter-cli: false
   unrs-resolver: false
 patchedDependencies:
   '@posthog/core@1.55.2': patches/@posthog__core@1.55.2.patch
@@ -58,8 +56,10 @@ patchedDependencies:
   builder-util-runtime@9.5.1: patches/builder-util-runtime@9.5.1.patch
   electron-vite@5.0.0: patches/electron-vite@5.0.0.patch
   node-pty@1.1.0: patches/node-pty@1.1.0.patch
+  playwright@1.64.1: patches/playwright@1.64.1.patch
   playwright-core@1.64.1: patches/playwright-core@1.64.1.patch
   skullet@0.0.3: patches/skullet@0.0.3.patch
+  zod@4.6.7: patches/zod@4.6.7.patch
 permissions:
   dotenv:
     skills: false

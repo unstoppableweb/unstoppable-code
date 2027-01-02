@@ -11,16 +11,6 @@ import {
   RefreshIcon,
 } from '../icons/AppIcons';
 
-/**
- * Every item state and action an installed item shows, with one icon and one
- * ink each (Sergii's Customize QA). The only place these are drawn: list
- * rows, split controls and their menus, detail-page Status pickers, the
- * status filter and the components lab all render through `ItemStateMark`.
- *
- * Shapes differ, not just colors: Active is a green lightning bolt, Available
- * a neutral slash in a square ("Type / to use it"), Disabled a muted ban
- * sign. Add, Run and Installed are neutral; Sign in is the warning triangle.
- */
 export type ItemStateTone =
   | 'active'
   | 'available'
@@ -33,11 +23,6 @@ export type ItemStateTone =
   | 'failed'
   | 'update';
 
-/**
- * Whether shared status surfaces (the status picker and filter) draw the new
- * marks. Only New Customize (the `customize-discovery` Labs experiment) turns
- * it on; with the experiment off they keep the original dot glyphs.
- */
 const ItemStateMarksContext = createContext(false);
 
 export function ItemStateMarksProvider({
@@ -58,11 +43,6 @@ export function useItemStateMarks(): boolean {
   return useContext(ItemStateMarksContext);
 }
 
-/**
- * The ink a state's label takes beside its icon. Text is never color-coded
- * (Sergii's QA): only the icon carries the state's color, and the label is
- * plain text, muted only for states that are off.
- */
 export const ITEM_STATE_LABEL_CLASS: Readonly<Record<ItemStateTone, string>> = {
   active: 'fg-primary',
   available: 'fg-primary',
@@ -76,10 +56,6 @@ export const ITEM_STATE_LABEL_CLASS: Readonly<Record<ItemStateTone, string>> = {
   update: 'fg-primary',
 };
 
-/**
- * A status said as a colored icon and plain text (New Customize): "✓
- * Installed", "⚠ Sign in required". Neutral states show the text alone.
- */
 export function StatusToneText({
   tone,
   children,
@@ -89,10 +65,8 @@ export function StatusToneText({
 }: {
   readonly tone: BadgeTone;
   readonly children: ReactNode;
-  /** Type size; the surrounding text's by default. */
   readonly size?: 'xs' | 's';
   readonly testId?: string;
-  /** Kept on the element for hosts that read it (`data-status`). */
   readonly status?: string;
 }): JSX.Element {
   return (
@@ -124,7 +98,6 @@ export function StatusToneText({
   );
 }
 
-/** Lucide's 24-unit line art (Zap, SquareSlash, Ban). */
 function LineMark({
   tone,
   size,
@@ -155,7 +128,6 @@ function LineMark({
   );
 }
 
-/** One state's icon; 14px unless a surface asks for another size. */
 export function ItemStateMark({
   tone,
   size = 14,
@@ -186,7 +158,6 @@ export function ItemStateMark({
         </LineMark>
       );
     case 'unavailable':
-      // A status that cannot be read: a muted question mark, never a state.
       return (
         <span aria-hidden data-item-state-icon={tone} className="inline-flex">
           <QuestionMarkIcon
@@ -228,9 +199,6 @@ export function ItemStateMark({
           className="shrink-0 fg-warning"
         />
       );
-    // New Customize draws a failure as a red cross and the update icon in
-    // full ink; with the experiment off both keep their original look on
-    // every surface that shows them (detail-page errors, version facts).
     case 'failed':
       return marks ? (
         <span aria-hidden data-item-state-icon={tone} className="inline-flex">

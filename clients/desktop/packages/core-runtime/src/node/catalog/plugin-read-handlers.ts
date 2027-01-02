@@ -43,12 +43,6 @@ import {
   type PluginReadStorageOptions,
 } from './plugin-read-storage';
 
-/*
- * CAN-3166 S8: `core.catalog.plugin.*` read handlers and operation-progress
- * stream over a host port (or directly over a `dataRoot`). Kept separate from
- * sibling write-operation modules (S9).
- */
-
 const NEVER: CanopyRetryDirective = { kind: 'never' };
 const PROGRESS_HISTORY_LIMIT = 64;
 
@@ -72,10 +66,6 @@ function fail(
   );
 }
 
-/**
- * Bounded in-memory pub/sub hub for marketplace operation-progress events.
- * Streams on `core.catalog.plugin.operationProgress.events` subscribe here.
- */
 export class PluginOperationProgressHub {
   private readonly listeners = new Set<
     (progress: CatalogMarketplaceOperationProgress) => void
@@ -90,9 +80,7 @@ export class PluginOperationProgressHub {
     for (const listener of Array.from(this.listeners)) {
       try {
         listener(progress);
-      } catch {
-        // A failing subscriber never blocks delivery to others.
-      }
+      } catch {}
     }
   }
 
@@ -182,8 +170,6 @@ export function createDataRootPluginReadHost(
           needsRefresh: true,
         };
       }
-      // Cached reads stay silent like the in-process path. The host fallback
-      // owns running/error/completion progress when a refresh is needed.
       return {
         cache: toPortablePluginsCache(read.cache),
         needsRefresh: false,

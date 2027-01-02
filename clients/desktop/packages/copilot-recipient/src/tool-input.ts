@@ -24,7 +24,6 @@ function text(value: unknown): value is string {
   return typeof value === 'string' && value.length > 0 && !value.includes('\0');
 }
 
-/** Read/stop/list never write stdin and address only this native session's shells. */
 export function isCopilotShellControl(name: string, value: unknown): boolean {
   if (
     !/^(read|stop|list)_(bash|powershell)$/.test(name) ||
@@ -47,7 +46,6 @@ export function isCopilotShellControl(name: string, value: unknown): boolean {
   );
 }
 
-/** Pinned native schemas, shared by interactive, pipeline and child policy. */
 export function copilotNativeOperations(
   name: string,
   value: unknown,
@@ -103,7 +101,6 @@ export function copilotNativeOperations(
     }));
   }
   if (name === 'bash' || name === 'powershell') {
-    // Detached tools would outlive cancellation and the owning grant.
     if (
       !text(input.command) ||
       (input.detach !== undefined && input.detach !== false)
@@ -133,7 +130,6 @@ export function copilotNativeOperations(
     ];
   }
   if (name === 'web_search' && text(input.query))
-    // Copilot does not expose enforceable domain filters on this tool.
     return [
       { tool: 'WebSearch', input: { query: input.query }, mutates: false },
     ];

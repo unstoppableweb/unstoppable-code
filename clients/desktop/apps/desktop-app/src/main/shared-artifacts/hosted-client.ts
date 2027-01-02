@@ -1,6 +1,13 @@
 import { z } from 'zod';
 import {
+  AnySharedArtifactGetResultSchema,
+  AnySharedArtifactListResultSchema,
+  AnySharedArtifactSchema,
+  type AnySharedArtifact,
+  type AnySharedArtifactGetResult,
+  type AnySharedArtifactListResult,
   CanopyErrorPayloadSchema,
+  LIVE_ARTIFACT_ERROR_CODES,
   SHARED_ARTIFACT_ERROR_CODES,
   SharedArtifactCommitParamsSchema,
   SharedArtifactGetParamsSchema,
@@ -10,6 +17,12 @@ import {
   SharedArtifactGrantRevokeParamsSchema,
   SharedArtifactListParamsSchema,
   SharedArtifactListResultSchema,
+  SharedArtifactPeopleAddParamsSchema,
+  SharedArtifactPeopleAddResultSchema,
+  SharedArtifactPeopleListParamsSchema,
+  SharedArtifactPeopleRemoveParamsSchema,
+  SharedArtifactPeopleRemoveResultSchema,
+  SharedArtifactPeopleSchema,
   SharedArtifactRepublishParamsSchema,
   SharedArtifactSchema,
   SharedArtifactSetPublicParamsSchema,
@@ -18,8 +31,6 @@ import {
   SharedArtifactStagePosterResultSchema,
   SharedArtifactStageResultSchema,
   SharedArtifactTakedownParamsSchema,
-  SharedArtifactUnshareParamsSchema,
-  SharedArtifactUnshareResultSchema,
   SharedArtifactUpdateAudienceParamsSchema,
   type CanopyErrorKind,
   type SharedArtifact,
@@ -30,6 +41,12 @@ import {
   type SharedArtifactGrantRevokeParams,
   type SharedArtifactListParams,
   type SharedArtifactListResult,
+  type SharedArtifactPeople,
+  type SharedArtifactPeopleAddParams,
+  type SharedArtifactPeopleAddResult,
+  type SharedArtifactPeopleListParams,
+  type SharedArtifactPeopleRemoveParams,
+  type SharedArtifactPeopleRemoveResult,
   type SharedArtifactRepublishGrant,
   type SharedArtifactRepublishParams,
   type SharedArtifactSetPublicParams,
@@ -38,8 +55,6 @@ import {
   type SharedArtifactStagePosterResult,
   type SharedArtifactStageResult,
   type SharedArtifactTakedownParams,
-  type SharedArtifactUnshareParams,
-  type SharedArtifactUnshareResult,
   type SharedArtifactUpdateAudienceParams,
   type SharedArtifactUpload,
 } from '@canopy/protocol/canopy-core';
@@ -58,26 +73,11 @@ import {
   type CanopyCloudCredentialContext,
 } from '../canopy-cloud/client';
 
-/**
- * Electron main's client of the hosted shared artifact service (CAN-8018,
- * docs/shared-artifacts.md). Every operation goes to the web's operations
- * route with the signed-in account's desktop key; bytes go to the staged
- * upload's path. Main is a client here: it holds no artifact authority.
- *
- * Params are validated before a call and results after it with the protocol
- * schemas. Failures reject with {@link SharedArtifactHostedError}, which
- * carries only a protocol kind and code: server text never passes through.
- * Neither the key nor the artifact bytes are ever logged.
- */
-
-/** The web route that serves `core.sharedArtifact.*` to desktop keys. */
 export const SHARED_ARTIFACT_OPERATIONS_PATH =
   '/api/v1/shared-artifacts/operations';
 
 const OPERATION_TIMEOUT_MS = 20_000;
-/** An 8 MiB upload on a slow uplink. */
 const UPLOAD_TIMEOUT_MS = 120_000;
-/** A list page of 50 DTOs is well under this. */
 const MAX_OPERATION_RESPONSE_BYTES = 1024 * 1024;
 const MAX_UPLOAD_RESPONSE_BYTES = 16 * 1024;
 
@@ -92,18 +92,23 @@ function isKnownCode(value: unknown): value is SharedArtifactHostedErrorCode {
   return typeof value === 'string' && KNOWN_CODES.has(value);
 }
 
-/**
- * A serializable failure: what crosses IPC to the renderer. `detail` and
- * `page` are local site refusal facts (CAN-8079): a constant from
- * `SHARED_ARTIFACT_SITE_REFUSAL_REASONS` beside `unsupportedContent`, and the
- * normalized site-relative path of the page that failed. Never sent to the
- * server, never server text.
- */
+export type LiveArtifactHostedErrorCode =
+  (typeof LIVE_ARTIFACT_ERROR_CODES)[keyof typeof LIVE_ARTIFACT_ERROR_CODES];
+
+const KNOWN_LIVE_CODES: ReadonlySet<string> = new Set(
+  Object.values(LIVE_ARTIFACT_ERROR_CODES),
+);
+
+function isLiveCode(value: unknown): value is LiveArtifactHostedErrorCode {
+  return typeof value === 'string' && KNOWN_LIVE_CODES.has(value);
+}
+
 export interface SharedArtifactFailure {
   readonly kind: CanopyErrorKind;
   readonly code?: SharedArtifactHostedErrorCode;
   readonly detail?: SharedArtifactSiteRefusalReason;
   readonly page?: string;
+  readonly liveCode?: LiveArtifactHostedErrorCode;
 }
 
 export class SharedArtifactHostedError extends Error {
@@ -111,6 +116,7 @@ export class SharedArtifactHostedError extends Error {
   public readonly code: SharedArtifactHostedErrorCode | undefined;
   public readonly detail: SharedArtifactSiteRefusalReason | undefined;
   public readonly page: string | undefined;
+  public readonly liveCode: LiveArtifactHostedErrorCode | undefined;
 
   public constructor(failure: SharedArtifactFailure) {
     super(
@@ -123,6 +129,7 @@ export class SharedArtifactHostedError extends Error {
     this.code = failure.code;
     this.detail = failure.detail;
     this.page = failure.page;
+    this.liveCode = failure.liveCode;
   }
 
   public toFailure(): SharedArtifactFailure {
@@ -143,11 +150,6 @@ export function sharedArtifactFailure(
   return new SharedArtifactHostedError(code ? { kind, code } : { kind });
 }
 
-/**
- * A local site preparation refusal (CAN-8079): `unsupportedContent` with its
- * detail, and the failing page when one did. A `page` that isn't a valid
- * site-relative page path is dropped.
- */
 export function sharedArtifactSiteRefusal(
   detail: SharedArtifactSiteRefusalReason,
   page?: string,
@@ -162,7 +164,6 @@ export function sharedArtifactSiteRefusal(
   });
 }
 
-/** Any thrown value as a serializable failure; unknown values are `unavailable`. */
 export function toSharedArtifactFailure(error: unknown): SharedArtifactFailure {
   if (error instanceof SharedArtifactHostedError) return error.toFailure();
   return { kind: 'unavailable' };
@@ -170,6 +171,9 @@ export function toSharedArtifactFailure(error: unknown): SharedArtifactFailure {
 
 const ArtifactResultSchema = z.strictObject({
   artifact: SharedArtifactSchema,
+});
+const AnyArtifactAnswerSchema = z.strictObject({
+  artifact: AnySharedArtifactSchema,
 });
 
 const RouteFailureSchema = z.object({ error: CanopyErrorPayloadSchema });
@@ -185,7 +189,6 @@ function parseJson(text: string | null): unknown {
   }
 }
 
-/** The protocol failure a non-200 operations answer carries, else `unavailable`. */
 function operationFailureFrom(
   status: number,
   body: unknown,
@@ -193,15 +196,15 @@ function operationFailureFrom(
   const parsed = RouteFailureSchema.safeParse(body);
   if (parsed.success) {
     const { kind, code } = parsed.data.error;
+    if (isLiveCode(code))
+      return new SharedArtifactHostedError({ kind, liveCode: code });
     return sharedArtifactFailure(kind, isKnownCode(code) ? code : undefined);
   }
-  // A proxy or gateway page: the status is not authoritative.
   if (status === 401) return sharedArtifactFailure('unauthenticated');
   if (status === 429) return sharedArtifactFailure('resource_exhausted');
   return sharedArtifactFailure('unavailable');
 }
 
-/** The upload route answers `{ error, code? }` with these statuses. */
 function uploadFailureFrom(
   status: number,
   body: unknown,
@@ -223,7 +226,6 @@ function uploadFailureFrom(
     case 404:
       return sharedArtifactFailure('not_found');
     case 409:
-      // The upload is no longer open (expired, or already committed).
       return sharedArtifactFailure(
         'failed_precondition',
         SHARED_ARTIFACT_ERROR_CODES.uploadNotReady,
@@ -231,8 +233,6 @@ function uploadFailureFrom(
     case 411:
       return sharedArtifactFailure('invalid_argument');
     case 422:
-      // The bytes do not match the stage's length or hash: the source
-      // changed under a retried key. The caller mints a new key.
       return sharedArtifactFailure('conflict');
     case 429:
       return sharedArtifactFailure('resource_exhausted');
@@ -244,11 +244,6 @@ function uploadFailureFrom(
 const UPLOAD_PATH =
   /^\/api\/v1\/shared-artifacts\/uploads\/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
-/**
- * The server-supplied upload path, accepted only as exactly the relative
- * path `sharedArtifactUploadPath(upload.id)` builds, so the desktop key goes
- * only to the configured cloud origin.
- */
 export function acceptedUploadPath(upload: SharedArtifactUpload): string {
   if (
     !UPLOAD_PATH.test(upload.uploadPath) ||
@@ -258,7 +253,6 @@ export function acceptedUploadPath(upload: SharedArtifactUpload): string {
   return upload.uploadPath;
 }
 
-/** A poster as read for a gallery tile (CAN-8231). */
 export interface SharedArtifactPosterBytes {
   readonly mediaType: SharedArtifactPosterMediaType;
   readonly bytes: Uint8Array;
@@ -277,7 +271,6 @@ function isPosterMediaType(
 const ARTIFACT_ID =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
-/** The poster route's statuses as the content route's map (CAN-8231). */
 function posterFailureFrom(status: number): SharedArtifactHostedError {
   switch (status) {
     case 401:
@@ -291,39 +284,26 @@ function posterFailureFrom(status: number): SharedArtifactHostedError {
   }
 }
 
-/**
- * A 429 from the poster route is retried once (CAN-8238), as the web client
- * retries its first one: after what `Retry-After` asks, never less than this
- * floor, with jitter of up to half the wait (at most `RETRY_JITTER_MS`) so
- * tiles refused together don't retry in lockstep. A longer ask than
- * `MAX_RETRY_AFTER_MS`, or none, fails at once.
- */
 const POSTER_RETRY_FLOOR_MS = 1_000;
 const MAX_RETRY_AFTER_MS = 10_000;
 const RETRY_JITTER_MS = 1_000;
 
-/** The wait before retrying a refused poster read, or null for none. */
 export function posterRetryDelayMs(
   status: number,
   headers: Headers | undefined,
-  random: () => number,
-  now: number = Date.now(),
 ): number | null {
   if (status !== 429) return null;
   const header = headers?.get('retry-after')?.trim();
   if (header === undefined || header === '') return null;
   const askedMs = /^\d+$/.test(header)
     ? Number(header) * 1000
-    : Date.parse(header) - now;
+    : Date.parse(header) - Date.now();
   if (!Number.isFinite(askedMs) || askedMs > MAX_RETRY_AFTER_MS) return null;
   const delayMs = Math.max(askedMs, POSTER_RETRY_FLOOR_MS);
   return (
-    delayMs + Math.floor(random() * Math.min(delayMs / 2, RETRY_JITTER_MS))
+    delayMs + Math.floor(Math.random() * Math.min(delayMs / 2, RETRY_JITTER_MS))
   );
 }
-
-/** Resolves after `ms`; the hosted client's retry wait. */
-export type SharedArtifactRetryWait = (ms: number) => Promise<void>;
 
 function waitForRetry(ms: number): Promise<void> {
   return new Promise((resolve) => {
@@ -335,7 +315,6 @@ export interface SharedArtifactHostedClient {
   get(params: SharedArtifactGetParams): Promise<SharedArtifactGetResult>;
   list(params: SharedArtifactListParams): Promise<SharedArtifactListResult>;
   stage(params: SharedArtifactStageParams): Promise<SharedArtifactStageResult>;
-  /** Stages a poster for a content upload already staged (CAN-8238). */
   stagePoster(
     params: SharedArtifactStagePosterParams,
   ): Promise<SharedArtifactStagePosterResult>;
@@ -344,27 +323,37 @@ export interface SharedArtifactHostedClient {
     params: SharedArtifactUpdateAudienceParams,
   ): Promise<SharedArtifact>;
   setPublic(params: SharedArtifactSetPublicParams): Promise<SharedArtifact>;
-  unshare(
-    params: SharedArtifactUnshareParams,
-  ): Promise<SharedArtifactUnshareResult>;
   takedown(params: SharedArtifactTakedownParams): Promise<SharedArtifact>;
-  /** Publishes a grant-bound upload as an automation's revision (CAN-8019). */
   republish(params: SharedArtifactRepublishParams): Promise<SharedArtifact>;
-  /** D5: returns the caller's own active grant for the automation, if any. */
   grantCreate(
     params: SharedArtifactGrantCreateParams,
   ): Promise<SharedArtifactRepublishGrant>;
   grantRevoke(
     params: SharedArtifactGrantRevokeParams,
   ): Promise<SharedArtifactRepublishGrant>;
-  /**
-   * `GET`s the latest revision's poster (CAN-8231) from
-   * `sharedArtifactPosterPath`, under the content's authorization. Refuses a
-   * body over `MAX_SHARED_ARTIFACT_POSTER_BYTES` or of another media type.
-   * A 429 is retried once, as `posterRetryDelayMs` allows (CAN-8238).
-   */
   readPoster(artifactId: string): Promise<SharedArtifactPosterBytes>;
-  /** `PUT`s exactly `bytes` to the staged upload. */
+  anyGet(artifactId: string): Promise<AnySharedArtifactGetResult>;
+  anyList(
+    params: Omit<SharedArtifactListParams, 'includeLive'>,
+  ): Promise<AnySharedArtifactListResult>;
+  anyUpdateAudience(
+    params: Omit<SharedArtifactUpdateAudienceParams, 'includeLive'>,
+  ): Promise<AnySharedArtifact>;
+  anySetPublic(
+    params: Omit<SharedArtifactSetPublicParams, 'includeLive'>,
+  ): Promise<AnySharedArtifact>;
+  anyTakedown(
+    params: Omit<SharedArtifactTakedownParams, 'includeLive'>,
+  ): Promise<AnySharedArtifact>;
+  peopleList(
+    params: SharedArtifactPeopleListParams,
+  ): Promise<SharedArtifactPeople>;
+  peopleAdd(
+    params: SharedArtifactPeopleAddParams,
+  ): Promise<SharedArtifactPeopleAddResult>;
+  peopleRemove(
+    params: SharedArtifactPeopleRemoveParams,
+  ): Promise<SharedArtifactPeopleRemoveResult>;
   upload(
     upload: SharedArtifactUpload,
     bytes: Uint8Array,
@@ -372,17 +361,12 @@ export interface SharedArtifactHostedClient {
   ): Promise<void>;
 }
 
-export type SharedArtifactRawRequest = typeof requestCanopyCloudRaw;
+type SharedArtifactRawResponse = Awaited<
+  ReturnType<typeof requestCanopyCloudRaw>
+>;
 
-/**
- * A client bound to one credential context, captured when an action starts,
- * so a flow never continues under another account's key.
- */
 export function createSharedArtifactHostedClient(
   credentials: CanopyCloudCredentialContext,
-  request: SharedArtifactRawRequest = requestCanopyCloudRaw,
-  wait: SharedArtifactRetryWait = waitForRetry,
-  random: () => number = Math.random,
 ): SharedArtifactHostedClient {
   async function call<R>(
     method: string,
@@ -392,9 +376,9 @@ export function createSharedArtifactHostedClient(
   ): Promise<R> {
     const validParams = paramsSchema.safeParse(params);
     if (!validParams.success) throw sharedArtifactFailure('invalid_argument');
-    let response: Awaited<ReturnType<SharedArtifactRawRequest>>;
+    let response: SharedArtifactRawResponse;
     try {
-      response = await request(SHARED_ARTIFACT_OPERATIONS_PATH, {
+      response = await requestCanopyCloudRaw(SHARED_ARTIFACT_OPERATIONS_PATH, {
         method: 'POST',
         headers: {
           Accept: 'application/json',
@@ -474,13 +458,6 @@ export function createSharedArtifactHostedClient(
           params,
         )
       ).artifact,
-    unshare: (params) =>
-      call(
-        'core.sharedArtifact.unshare',
-        SharedArtifactUnshareParamsSchema,
-        SharedArtifactUnshareResultSchema,
-        params,
-      ),
     takedown: async (params) =>
       (
         await call(
@@ -517,14 +494,76 @@ export function createSharedArtifactHostedClient(
           params,
         )
       ).grant,
+    anyGet: (artifactId) =>
+      call(
+        'core.sharedArtifact.get',
+        SharedArtifactGetParamsSchema,
+        AnySharedArtifactGetResultSchema,
+        { artifactId, includeLive: true },
+      ),
+    anyList: (params) =>
+      call(
+        'core.sharedArtifact.list',
+        SharedArtifactListParamsSchema,
+        AnySharedArtifactListResultSchema,
+        { ...params, includeLive: true },
+      ),
+    anyUpdateAudience: async (params) =>
+      (
+        await call(
+          'core.sharedArtifact.updateAudience',
+          SharedArtifactUpdateAudienceParamsSchema,
+          AnyArtifactAnswerSchema,
+          { ...params, includeLive: true },
+        )
+      ).artifact,
+    anySetPublic: async (params) =>
+      (
+        await call(
+          'core.sharedArtifact.setPublic',
+          SharedArtifactSetPublicParamsSchema,
+          AnyArtifactAnswerSchema,
+          { ...params, includeLive: true },
+        )
+      ).artifact,
+    anyTakedown: async (params) =>
+      (
+        await call(
+          'core.sharedArtifact.takedown',
+          SharedArtifactTakedownParamsSchema,
+          AnyArtifactAnswerSchema,
+          { ...params, includeLive: true },
+        )
+      ).artifact,
+    peopleList: (params) =>
+      call(
+        'core.sharedArtifact.viewer.list',
+        SharedArtifactPeopleListParamsSchema,
+        SharedArtifactPeopleSchema,
+        params,
+      ),
+    peopleAdd: (params) =>
+      call(
+        'core.sharedArtifact.viewer.add',
+        SharedArtifactPeopleAddParamsSchema,
+        SharedArtifactPeopleAddResultSchema,
+        params,
+      ),
+    peopleRemove: (params) =>
+      call(
+        'core.sharedArtifact.viewer.remove',
+        SharedArtifactPeopleRemoveParamsSchema,
+        SharedArtifactPeopleRemoveResultSchema,
+        params,
+      ),
     readPoster: async (artifactId) => {
       const id = artifactId.toLowerCase();
       if (!ARTIFACT_ID.test(id))
         throw sharedArtifactFailure('invalid_argument');
-      let response: Awaited<ReturnType<SharedArtifactRawRequest>>;
+      let response: SharedArtifactRawResponse;
       for (let attempt = 0; ; attempt += 1) {
         try {
-          response = await request(sharedArtifactPosterPath(id), {
+          response = await requestCanopyCloudRaw(sharedArtifactPosterPath(id), {
             method: 'GET',
             headers: { Accept: 'application/octet-stream' },
             timeoutMs: OPERATION_TIMEOUT_MS,
@@ -537,10 +576,10 @@ export function createSharedArtifactHostedClient(
         }
         const delayMs =
           attempt === 0
-            ? posterRetryDelayMs(response.status, response.headers, random)
+            ? posterRetryDelayMs(response.status, response.headers)
             : null;
         if (delayMs === null) break;
-        await wait(delayMs);
+        await waitForRetry(delayMs);
       }
       if (response.status !== 200) throw posterFailureFrom(response.status);
       const mediaType =
@@ -557,16 +596,14 @@ export function createSharedArtifactHostedClient(
       const path = acceptedUploadPath(upload);
       if (bytes.byteLength !== upload.maxBytes)
         throw sharedArtifactFailure('conflict');
-      // A copy on its own ArrayBuffer, as fetch takes it.
       const body = new Uint8Array(bytes.byteLength);
       body.set(bytes);
-      let response: Awaited<ReturnType<SharedArtifactRawRequest>>;
+      let response: SharedArtifactRawResponse;
       try {
-        response = await request(path, {
+        response = await requestCanopyCloudRaw(path, {
           method: 'PUT',
           headers: {
             Accept: 'application/json',
-            // A byte-array body is sent with its exact Content-Length.
             'Content-Type': 'application/octet-stream',
             [SHARED_ARTIFACT_MEDIA_TYPE_HEADER]: mediaType,
           },

@@ -1,9 +1,4 @@
-/**
- * A Bot's Triggers tab on desktop (CAN-10653, CAN-10654): the table of what
- * starts the Bot, its New trigger and Edit dialogs, its schedules and its
- * Slack settings. Shared by a custom Bot's settings and the default Bot's
- * (CAN-10646), so both offer the same triggers in the same way.
- */
+import { APP_ADVISOR_BOT_ID } from '@canopy/protocol/chat-targets';
 import {
   useEffect,
   useMemo,
@@ -44,6 +39,7 @@ import {
   type BotTriggerKind,
   type BotTriggersPanelProps,
   type BotTriggersPinProject,
+  type LeaveBotSettings,
   type LinearTriggerConnection,
 } from '@canopy/ui-app/bots';
 import {
@@ -81,7 +77,6 @@ import { DesktopLinearConnection } from './DesktopLinearConnection';
 import { desktopSignedOutLinearConnection } from '@/lib/bots/desktop-linear-log-in';
 import { DesktopTelegramTrigger } from './DesktopTelegramTrigger';
 
-/** New trigger's dialog for one source, or a row's Edit; `null` when closed. */
 type TriggerDialog =
   | {
       readonly mode: 'add';
@@ -93,7 +88,6 @@ type TriggerDialog =
       readonly kind: string;
     };
 
-/** What New trigger offers on desktop; Telegram where it's offered here. */
 const NEW_KINDS: readonly BotTriggerKind[] = [
   'schedule',
   'github',
@@ -107,15 +101,6 @@ function eventName(kind: string): string {
   return names[kind] ?? kind;
 }
 
-/**
- * CAN-10216: a Bot's Triggers tab (the default Bot's too, CAN-10646),
- * read from and saved to its settings at once: the table of what starts
- * the Bot (CAN-10653), and its dialogs (CAN-10654): New trigger for one
- * source, and a row's Edit. GitHub events come from the pinned projects; a
- * source not set up shows what the Bot's template suggests (CAN-10493). The
- * Bot's Slack settings sit under the table. Mounted keyed by the Bot, so
- * nothing carries over to another Bot.
- */
 function BotTriggersTab({
   botId,
   botName,
@@ -128,12 +113,9 @@ function BotTriggersTab({
   readonly botId: string;
   readonly botName: string;
   readonly hasPinnedProjects: boolean;
-  /** The Bot's schedules: rows of the same table. */
   readonly schedules: DesktopBotSchedules;
-  /** Turn on's inline project picker for a source that needs a pin. */
   readonly pinProject?: BotTriggersPinProject;
   readonly repositories: readonly string[];
-  /** The Bot's Slack settings, under the table (CAN-10305). */
   readonly slack: ReactNode | null;
 }): JSX.Element {
   const state = useDesktopBotTriggers(botId);
@@ -155,16 +137,12 @@ function BotTriggersTab({
       : null;
   const thisDeviceId = useDesktopThisDeviceId();
   const [dialog, setDialog] = useState<TriggerDialog | null>(null);
-  // An Edit shows the trigger as read now; once it's gone (deleted here or
-  // in another window) the dialog closes.
   const editTarget =
     dialog?.mode === 'edit'
       ? botTriggerEditTarget({ triggers: state.triggers, gmail }, dialog.source)
       : null;
   if (dialog?.mode === 'edit' && editTarget === null) setDialog(null);
   const close = (): void => setDialog(null);
-  // A trigger shown here keeps its row while it's off, until the tab
-  // closes; one deleted here doesn't.
   const [shownIds, setShownIds] = useState<ReadonlySet<string>>(new Set());
   const [deletedIds, setDeletedIds] = useState<ReadonlySet<string>>(new Set());
   const forget = (id: string): void => {
@@ -175,14 +153,12 @@ function BotTriggersTab({
       return next;
     });
   };
-  // What this window shows when a Delete's saved read answers.
   const shownTriggers = useRef(state.triggers);
   useEffect(() => {
     shownTriggers.current = state.triggers;
   }, [state.triggers]);
   const deleteEvent = (source: BotTriggerSource, kind: string): void => {
     forget(`${source}-${kind}`);
-    // Planned from the saved settings read now, not from this render.
     void readSavedDesktopBotTriggers(botId).then((saved) => {
       const plan = planBotTriggerDelete({
         saved,
@@ -196,7 +172,6 @@ function BotTriggersTab({
       else if (plan.kind === 'revokeWebhook') webhook?.remove();
     });
   };
-  // A deleted trigger added again shows again.
   const addEvents = (
     source: BotTriggerSource,
     picked: readonly string[],
@@ -221,7 +196,6 @@ function BotTriggersTab({
     onTriggerChange: state.change,
     onDeleteEvent: deleteEvent,
     onEditEvent: (source, kind): void => {
-      // GitHub's only option is the Bot's pinned projects (General).
       if (source !== 'github') setDialog({ mode: 'edit', source, kind });
     },
     shownIds,
@@ -288,9 +262,6 @@ function BotTriggersTab({
     linear: LinearTriggerConnection,
     telegram?: BotTelegramTrigger,
   ): JSX.Element => {
-    // Telegram is offered once its read says it can start this Bot here,
-    // and only for a Bot with an Answer Telegram switch (CAN-10646: not the
-    // default Bot, which answers every Telegram message no other Bot takes).
     const telegramOffered =
       state.hasTelegramSwitch === true &&
       telegram !== undefined &&
@@ -318,7 +289,6 @@ function BotTriggersTab({
           failure={state.failure}
           testId="bot-settings-triggers-failure"
         />
-        {/* A failed URL change from a row's Delete; a dialog shows its own. */}
         {dialog !== null || (webhook?.failure ?? null) === null ? null : (
           <Notice
             intent="attention"
@@ -360,7 +330,6 @@ function BotTriggersTab({
   };
   if (client === null || accountId === null || accountId === '')
     return tab(desktopSignedOutLinearConnection(client, accountId));
-  // Keyed by the account, so nothing read for one account shows for another.
   return (
     <DesktopMessagingAppsProvider key={accountId}>
       <DesktopLinearConnection
@@ -375,7 +344,12 @@ function BotTriggersTab({
               thisDeviceId={thisDeviceId}
               answers={state.answersTelegram}
               onAnswersChange={state.setAnswersTelegram}
-              render={(telegram): JSX.Element => tab(linear, telegram)}
+              render={(telegram): JSX.Element =>
+                tab(linear, {
+                  ...telegram,
+                  answersUnnamed: botId === APP_ADVISOR_BOT_ID,
+                })
+              }
             />
           )
         }
@@ -388,12 +362,6 @@ const GMAIL_UNAVAILABLE: Promise<GmailTriggerStatusReply> = Promise.resolve({
   state: 'unavailable',
 });
 
-/**
- * The Gmail tab for this computer (CAN-10507): the computer's Gmail poller
- * status, read again whenever this Bot's Gmail is set up, removed or turned
- * on or off; Check again; and Connect Gmail in Claude, which opens
- * claude.ai's connectors page through the Plugins page's own channel.
- */
 function useDesktopGmailTrigger(
   bots: BotsClient | undefined,
   settings: BotGmailTriggerSettings | null | undefined,
@@ -423,13 +391,6 @@ function useDesktopGmailTrigger(
   };
 }
 
-/**
- * A Bot's Triggers tab (CAN-10653, CAN-10513 schedules included):
- * one table of what starts the Bot. Its schedules are read once, for their
- * rows; New trigger's Schedule and a schedule's Edit open the Workflows
- * editor, which closes Settings first. With trigger sources off (the
- * release flag), the table lists messages and schedules only.
- */
 function BotStartTab({
   botId,
   botName,
@@ -438,7 +399,7 @@ function BotStartTab({
   repositories,
   slack,
   triggersOn,
-  onClose,
+  leave,
 }: {
   readonly botId: string;
   readonly botName: string;
@@ -447,26 +408,22 @@ function BotStartTab({
   readonly repositories: readonly string[];
   readonly slack: ReactNode | null;
   readonly triggersOn: boolean;
-  readonly onClose: () => void;
+  readonly leave: LeaveBotSettings;
 }): JSX.Element {
-  const schedules = useDesktopBotSchedules(botId, onClose);
+  const schedules = useDesktopBotSchedules(botId, leave);
   const mode = useDesktopBotMode(botId, useDesktopBotModesEnabled());
   const read = schedules.schedules.status;
   const notices = (
     <>
       <DesktopBotPausedNotice botId={botId} />
-      {/* CAN-10162 R5: the routines this Bot's mode keeps from running on
-          their own, wherever they run, and the way to its mode. */}
       <DesktopBotModeImpact
         botId={botId}
         mode={mode.view?.effective.mode ?? null}
         onReview={(): void => {
-          onClose();
-          requestBotModeReview({ botId });
+          leave(() => requestBotModeReview({ botId }));
         }}
         onOpenSchedule={(id): void => {
-          onClose();
-          openBotModeImpactSchedule(id);
+          leave(() => openBotModeImpactSchedule(id));
         }}
       />
       {schedules.failure === null ? null : (
@@ -535,36 +492,22 @@ function BotStartTab({
   );
 }
 
-/**
- * The Triggers tab for `bot`, with the pin and project names its GitHub
- * events need: Turn on's inline project picker pins through the same edit
- * General's Save sends (CAN-10616 P7), and the pinned projects' names show
- * whichever context the sidebar shows. Mount it keyed by the Bot.
- */
 export function DesktopBotStartTab({
   bot,
   bots,
   pinScope = null,
   slack,
-  onClose,
+  leave,
 }: {
   readonly bot: BotRecord;
   readonly bots: BotsClient | undefined;
-  /**
-   * The Bot's decided scope (`BotScopeView.scope`): the picker offers only
-   * its projects (CAN-10683 rule D); `null` offers the selected context's.
-   */
   readonly pinScope?: WorkspaceContext | null;
-  /** The Bot's Slack settings, under the table (CAN-10305). */
   readonly slack: ReactNode | null;
-  /** Closes the settings, before the Workflows editor or a mode review opens. */
-  readonly onClose: () => void;
+  readonly leave: LeaveBotSettings;
 }): JSX.Element {
-  // The Bot window and the docked Bot page never load the sidebar list.
   const { all: allProjects, offeredItems } = useBotPinProjects(pinScope);
   const triggersEnabled = useDesktopBotTriggersEnabled();
   const pin = useBotPinProject(bots, bot);
-  // CAN-10616 P7: Home's project picker, over what General offers.
   const pinProject = useMemo(
     (): BotTriggersPinProject | undefined =>
       pin === null || offeredItems.length === 0
@@ -584,8 +527,6 @@ export function DesktopBotStartTab({
           },
     [offeredItems, pin],
   );
-  // The Bot's saved pins, whichever context the sidebar shows. Their names
-  // only when every pin has one, so a partial list never reads as complete.
   const repositories = useMemo(() => {
     const names = bot.pins.flatMap((pin) => {
       const name = allProjects.find(
@@ -604,7 +545,7 @@ export function DesktopBotStartTab({
       repositories={repositories}
       slack={slack}
       triggersOn={triggersEnabled}
-      onClose={onClose}
+      leave={leave}
     />
   );
 }

@@ -7,6 +7,7 @@ import {
   type GatewayTurnFailedNoticeResume,
 } from '@canopy/ui-app/chat-panel';
 import { useIsGuestCredential } from '@/hooks/useIsGuestCredential';
+import { newComposerMessageId } from '@/stores/chat/ids';
 import { mintFenceTokenFor } from '@/stores/chat/paired-computer/dispatch-fence';
 import { useChatStore } from '@/stores/chatStore';
 import {
@@ -26,25 +27,13 @@ import {
 import type { DesktopProviderChoiceContext } from './providerChoice/providerChoiceFacts';
 
 interface GatewayTurnFailedSlotProps {
-  /** The chat whose composer this is; `null` renders nothing. */
   readonly target: ChatBannerTarget | null;
   readonly failure: DesktopGatewayTurnFailure | null;
   readonly providerChoice: DesktopProviderChoiceContext | undefined;
-  /**
-   * The chat's provider and model source. A change retires the failure: it
-   * described the old route, and the next send goes elsewhere.
-   */
   readonly sourceKey: string;
-  /** The usage-limit Resume, only while that limit is active and allowed. */
   readonly resume?: GatewayTurnFailedNoticeResume;
 }
 
-/**
- * Desktop binding of the shared gateway turn failure notice (CAN-9268). The
- * notice shows only for the chat's latest turn; Try again re-sends that turn's
- * prompt through the same path as the AI Credits proxy notice, and Choose
- * another provider opens the composer's Switch provider dialog.
- */
 export function GatewayTurnFailedSlot({
   target,
   failure,
@@ -69,8 +58,6 @@ export function GatewayTurnFailedSlot({
     return retry !== undefined && !retry.exhausted;
   });
 
-  // A provider or model change retires this chat's failure. Keyed by chat,
-  // so switching the visible chat neither clears nor leaks another's notice.
   const sourceRef = useRef<{ chatKey: string | null; sourceKey: string }>({
     chatKey,
     sourceKey,
@@ -90,7 +77,6 @@ export function GatewayTurnFailedSlot({
 
   const choice = useDesktopProviderChoice({
     context: failure !== null ? providerChoiceContext : undefined,
-    // Neutral: the dialog reads "Choose a provider" with no limit reason.
     condition: 'own_key_limit',
     credits: {
       balance: 'unknown',
@@ -102,12 +88,11 @@ export function GatewayTurnFailedSlot({
 
   const handleRetry = useCallback((): void => {
     if (!target || !failure || retrying) return;
-    // Re-read live state: the chat may have started or moved on since render.
     const liveTab = useChatStore
       .getState()
-      .worktreeChats[
-        `${target.projectId}/${target.worktreeId}`
-      ]?.tabs.find((candidate) => candidate.id === target.chatId);
+      .worktreeChats[`${target.projectId}/${target.worktreeId}`]?.tabs.find(
+        (candidate) => candidate.id === target.chatId,
+      );
     const liveRetry =
       useTransientRetryBannerStore.getState().stateByChat[
         chatBannerKey(target)
@@ -160,7 +145,9 @@ export function GatewayTurnFailedSlot({
             target,
             prompt.inputMode ?? 'typed',
             {
-              userMessageId: `${FAILED_TURN_RETRY_PREFIX}-${crypto.randomUUID()}`,
+              userMessageId: newComposerMessageId(
+                `${FAILED_TURN_RETRY_PREFIX}-${crypto.randomUUID()}`,
+              ),
               ...(pairedFence ? { pairedFence } : {}),
               ...(prompt.attachmentPaths?.length
                 ? { attachmentPaths: prompt.attachmentPaths }
@@ -171,8 +158,6 @@ export function GatewayTurnFailedSlot({
             },
           );
       } catch (error) {
-        // `sendMessage` shows its own failure in the transcript; record it
-        // rather than let it escape as an unhandled rejection.
         reportClientAppError(error);
       } finally {
         useGatewayTurnFailureStore.getState().finishRetry(target);
@@ -209,8 +194,6 @@ export function GatewayTurnFailedSlot({
         {...(choice !== null ? { onChooseProvider: choice.openDialog } : {})}
         {...(resume !== undefined ? { resume } : {})}
       />
-      {/* A sibling of the alert, never inside its live region. Credits
-          purchases stay with the credits notices. */}
       <DesktopProviderChoiceDialog
         choice={choice}
         renderCreditsAction={(): null => null}

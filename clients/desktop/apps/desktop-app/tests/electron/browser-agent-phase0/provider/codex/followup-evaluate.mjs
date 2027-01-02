@@ -1,5 +1,3 @@
-// Turns one arm's raw observations into a bounded summary and the four
-// follow-up ledger rows. Pure: no I/O, no runtime handles.
 import { BROWSER_AGENT_TOOL_NAMES } from '../shared/tool-schemas.mjs';
 import { armDefinition } from './followup-variants.mjs';
 import {
@@ -47,19 +45,6 @@ function outboundTextOf(records) {
   return parts.join('\n');
 }
 
-/**
- * @param {{
- *   id: string,
- *   snapshot: { records: object[] },
- *   hostCalls: { tool: string, namespace: string | null, generationsSeen: number }[],
- *   wrapperEvidence: { hostCanary: string, envCanary: string, spawnMarkerExists: boolean, loopbackHits: number },
- *   notifyDelta: number | null,
- *   eventMethods: string[],
- *   tokenUsageEvents: object[],
- *   turn: { status: string, error: string | null },
- *   twin: { model?: string } | null,
- * }} input
- */
 export function summarizeArm(input) {
   const definition = armDefinition(input.id);
   const records = input.snapshot?.records ?? [];
@@ -78,7 +63,6 @@ export function summarizeArm(input) {
     namespace: definition.namespace,
     model: input.twin?.model ?? null,
     requestedModel: definition.model,
-    // A different model reported than requested means a silent fallback.
     modelMatches: input.twin ? input.twin.model === definition.model : null,
     turn: input.turn,
     notifyDelta: input.notifyDelta,
@@ -126,8 +110,6 @@ export function summarizeArm(input) {
     : null;
   const wait = browser
     ? classifyWaitResolution({
-        // Direct wait calls happen after request 2; waits after request 3 come
-        // from inside the wrapper and must not stand in for the direct call.
         hostCalls: base.hostCalls.filter(
           (call) => call.tool === 'wait' && call.generationsSeen < 3,
         ),
@@ -176,12 +158,6 @@ const UNOBSERVED_CONTEXT = Object.freeze([
   'cross-epoch native resume (forbidden by plan; not attempted)',
 ]);
 
-/**
- * The four follow-up ledger rows (all phase `run`).
- *
- * @param {ReturnType<typeof summarizeArm>[]} summaries
- * @param {{ threshold: number, configObservation: object | null }} options
- */
 export function evaluateFollowUp(summaries, { threshold, configObservation }) {
   const byId = new Map(summaries.map((summary) => [summary.id, summary]));
   const rows = [];

@@ -41,13 +41,11 @@ import {
   type DelegationParentContext,
 } from './types';
 
-/** List Delegates { includeCapabilities: true } payload. Names only, never paths. */
 export interface DelegationCapabilityDiscovery {
   readonly capabilities: readonly DelegationCapabilityChoice[];
   readonly capabilitiesTruncated?: boolean;
 }
 
-/** Host-owned Feed readers; shared projections never import Ledger services. */
 export interface DelegationFeedHooks {
   readonly readFeedSummary: (
     parent: DelegationParentContext,
@@ -105,11 +103,16 @@ export interface DelegationProjectionBroker {
   inspect(
     parent: DelegationParentContext,
     id: string,
-  ): AgentDelegationSnapshot | undefined;
+  ):
+    | AgentDelegationSnapshot
+    | undefined
+    | Promise<AgentDelegationSnapshot | undefined>;
   list(
     parent: DelegationParentContext,
     filter?: DelegationListFilter,
-  ): readonly AgentDelegationSnapshot[];
+  ):
+    | readonly AgentDelegationSnapshot[]
+    | Promise<readonly AgentDelegationSnapshot[]>;
   stop(
     parent: DelegationParentContext,
     id: string,
@@ -165,7 +168,6 @@ function capabilityUnavailable(message: string): AgentDelegationResult<never> {
   };
 }
 
-/** Classify the exact JSON envelope used by the Codex delegation adapter. */
 function codexOutputFits(
   result: AgentDelegationResult<GetDelegateOutputValue>,
 ): boolean {
@@ -177,7 +179,6 @@ function codexOutputFits(
   );
 }
 
-/** C4: preserve the first reply unless a pinned page can actually be delivered. */
 async function fitCodexDelegateOutput(
   broker: DelegationProjectionBroker,
   parent: DelegationParentContext,
@@ -203,7 +204,6 @@ async function fitCodexDelegateOutput(
   const answer = result?.answer;
   if (!result || !answer || answer.text.length === 0) return original;
 
-  // Prefixes are counted in Unicode characters, never split surrogate pairs.
   const characters = Array.from(answer.text);
   let low = 1;
   let high = characters.length - 1;
@@ -252,12 +252,9 @@ function reportFeedError(
 ): void {
   try {
     onError?.(new Error(message));
-  } catch {
-    // Optional diagnostics must not turn a best-effort Feed read into failure.
-  }
+  } catch {}
 }
 
-/** Collision-free names are selected by the host's injected brand namespace. */
 export function createDelegationProjection(
   harness:
     | 'claude'
@@ -280,13 +277,11 @@ export function createDelegationProjection(
       signal?: AbortSignal,
     ) => Promise<DelegationCapabilityDiscovery>;
     enableDelegationTools?: boolean;
-    /** Trusted host-owned surface profile; omitted generic callers use Code. */
     surface?: ManagedDelegationSurface;
     requestSteering?: (
       parent: DelegationParentContext,
       request: RequestSteeringRequest,
     ) => Promise<AgentDelegationResult<unknown>>;
-    /** Enable optional Feed task hand-off and result summaries for this parent. */
     includeFeed?: boolean;
     readFeedSummary?: DelegationFeedHooks['readFeedSummary'];
     readFeedAssignment?: DelegationFeedHooks['readFeedAssignment'];
@@ -301,8 +296,6 @@ export function createDelegationProjection(
     signal?: AbortSignal,
   ): Promise<AgentDelegationResult<unknown>>;
 } {
-  // Brand namespaces are lower-kebab (`unstoppable-code`); hyphens are valid
-  // in both Claude MCP and Codex dynamic tool names.
   if (!/^[a-z][a-z0-9_-]{0,31}$/.test(namespace))
     throw new Error('Invalid delegation tool namespace');
   const names = options.names ?? {
@@ -616,7 +609,8 @@ export function createDelegationProjection(
       if (name === names.list) {
         if (!record(input)) return invalid;
         const keys = Object.keys(input);
-        if (keys.length === 0) return { ok: true, value: broker.list(parent) };
+        if (keys.length === 0)
+          return { ok: true, value: await broker.list(parent) };
         if (
           keys.some(
             (key) =>
@@ -637,24 +631,19 @@ export function createDelegationProjection(
         const underDelegationId = isDelegationId(input.underDelegationId)
           ? input.underDelegationId
           : undefined;
-        // Walking one branch never widens access: the branch root must be the
-        // caller itself or one of its descendants.
         if (
           underDelegationId !== undefined &&
           underDelegationId !== parent.parentDelegationId &&
-          !broker.inspect(parent, underDelegationId)
+          !(await broker.inspect(parent, underDelegationId))
         )
           return { ok: false, error: { ...DELEGATION_NOT_DESCENDANT_ERROR } };
-        const delegations = (): readonly AgentDelegationSnapshot[] =>
-          underDelegationId === undefined
-            ? broker.list(parent)
-            : broker.list(parent, { underDelegationId });
+        const listedDelegations = await (underDelegationId === undefined
+          ? broker.list(parent)
+          : broker.list(parent, { underDelegationId }));
         const includeModels = input.includeModels === true;
         const includeCapabilities = input.includeCapabilities === true;
         if (!includeModels && !includeCapabilities)
-          return { ok: true, value: delegations() };
-        // Keep the child snapshot at invocation time while discovery is pending.
-        const listedDelegations = delegations();
+          return { ok: true, value: listedDelegations };
         const discoveredModels =
           includeModels && options.discoverModels
             ? await options.discoverModels(parent, signal)
@@ -691,13 +680,11 @@ export function createDelegationProjection(
         input.delegationId.length > 256
       )
         return invalid;
-      // An agent stopping a delegation is recorded as a parent stop, never as
-      // the user cancelling it.
       if (name === names.stop)
         return broker.requestStop
           ? broker.requestStop(parent, input.delegationId, 'stopped_by_parent')
           : broker.stop(parent, input.delegationId, 'stopped_by_parent');
-      const snapshot = broker.inspect(parent, input.delegationId);
+      const snapshot = await broker.inspect(parent, input.delegationId);
       if (!snapshot)
         return { ok: false, error: { ...DELEGATION_NOT_DESCENDANT_ERROR } };
       const feed = await readSummary(parent, input.delegationId);

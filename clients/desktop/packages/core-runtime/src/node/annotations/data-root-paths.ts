@@ -5,14 +5,6 @@ import type { PlatformOperatingSystem } from '../../platform/platform-services';
 import type { StoredFileAnnotationDocument } from './document';
 import type { AnnotationFileRoot } from './paths';
 
-/**
- * Match only a directory prefix that is the data root itself. Never realpath
- * the annotated file or its checkout: either may be missing, and a symlink or
- * junction below the root is part of the document key. Cache probes for one
- * operation only, so a later call never relies on an old symlink target.
- * Works across macOS, Linux, and Windows (including Windows junctions and
- * case-variant spellings of the same NTFS data root).
- */
 export function annotationDataRootPaths(
   dataRoot: string,
   platform: PlatformOperatingSystem,
@@ -47,9 +39,6 @@ export function annotationDataRootPaths(
       : normalizedRoot;
 
   async function project(recorded: string, directory = false): Promise<string> {
-    // Entity paths can include redundant separators or dot components.
-    // Never collapse a parent step across a possible symlink, or change
-    // unrecognized host paths and free-form text.
     const segments =
       platform === 'win32' ? recorded.split(/[\\/]/) : recorded.split(sep);
     if (!isAbsolute(recorded) || segments.includes('..')) return recorded;
@@ -99,7 +88,6 @@ export function annotationDataRootPaths(
   return { project, document };
 }
 
-/** Root IDs travel over the wire. Each endpoint resolves them in its own spelling. */
 export async function projectAnnotationRoots(
   roots: readonly AnnotationFileRoot[],
   dataRoot: string,

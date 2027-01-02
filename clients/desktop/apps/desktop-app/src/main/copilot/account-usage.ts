@@ -3,8 +3,8 @@ import {
   CopilotSignInExpiredError,
   CopilotSignInChangedError,
 } from './credential-broker';
+import { copilotServiceRefusalOf } from './service-refusal';
 
-/** Normalize GitHub's own quota data; never estimate dollars from model prices. */
 export async function readCopilotUsageSummary(
   signal: AbortSignal,
 ): Promise<ProviderUsageSummary> {
@@ -45,10 +45,16 @@ export async function readCopilotUsageSummary(
     const needsSignIn =
       error instanceof CopilotSignInExpiredError ||
       error instanceof CopilotSignInChangedError;
+    const refusal = copilotServiceRefusalOf(error);
     return {
       ...base,
       authState: needsSignIn ? 'unauthenticated' : 'error',
-      errorInfo: { kind: needsSignIn ? 'auth' : 'service' },
+      errorInfo: {
+        kind: needsSignIn ? 'auth' : 'service',
+        ...(refusal
+          ? { message: refusal.message, copilotRepair: refusal.repair }
+          : {}),
+      },
     };
   }
 }

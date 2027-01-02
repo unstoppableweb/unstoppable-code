@@ -1,24 +1,4 @@
-/**
- * UsagePanel — the `usage` panel kind's surface: the standalone Usage page's
- * provider groups (+ AI Credits) in the panel, under one Updated line with
- * the panel's only refresh control, and the interrupted-sessions notice.
- * One component serves all five variants (`instance.variant`):
- *
- * - `all` — every account provider plus AI Credits, divider-separated.
- * - `active-chat` — follows the worktree's active (or most-recently-active)
- *   chat provider, switching between Claude, Codex, and Cursor live. A scope
- *   whose chats don't run on this computer's subscriptions (a cloud task)
- *   shows AI Credits instead (CAN-6942).
- * - `codex` / `claude` / `cursor` — pinned to one provider.
- *
- * A self-owned `ResizeObserver` (the panel engine passes no size to content)
- * drives only the side padding across four regimes — `full` uses roomier
- * padding; the smaller regimes tighten it. Everything scrolls, so no regime
- * clips content.
- */
-/* eslint-disable react-refresh/only-export-components -- exports the pure
-   `resolveUsagePanelSizeMode` resolver alongside the component for direct
-   unit testing (same posture as the panel registry module). */
+/* eslint-disable react-refresh/only-export-components -- also exports the pure `resolveUsagePanelSizeMode` resolver for direct unit testing */
 import { isPairedComputerTask } from '@/lib/panels/paired-computer-support';
 import { memo, useEffect, useRef, useState, type JSX } from 'react';
 import type { AgentProviderType } from '@canopy/desktop-shared/types';
@@ -32,10 +12,12 @@ import {
   ProviderUsageCard,
   AntigravityUsageSection,
   OpenCodeUsageSection,
+} from '@/components/pages/usage/ProviderUsageCards';
+import {
   selectAccountProviderUsageSummaries,
   type AccountProviderUsageSummary,
   type UsageAccountProvider,
-} from '@/components/pages/usage/ProviderUsageCards';
+} from '@/components/pages/usage/account-provider-usage';
 import { AiCreditsUsageCard } from '@/components/pages/usage/AiCreditsUsageCard';
 import { InterruptedSessionsNotice } from '@/components/pages/usage/InterruptedSessionsNotice';
 import { useUsageRefresh } from '@/components/pages/usage/useUsageRefresh';
@@ -46,24 +28,15 @@ interface ContainerSize {
   readonly height: number;
 }
 
-/** Discrete container regimes the panel layout branches on. */
 export type UsagePanelSizeMode =
   | 'full'
   | 'wide-short'
   | 'narrow-tall'
   | 'compact';
 
-/** Min width that fits two comfortable cards side by side. */
 const WIDE_MIN_PX = 560;
-/** Min height above which the page-like (subtitle, comfortable) layout fits. */
 const TALL_MIN_PX = 460;
 
-/**
- * Maps a measured container box to a {@link UsagePanelSizeMode}. Exported for
- * direct unit testing of the thresholds. A 0×0 box (pre-measurement, or a
- * non-layout test env with no `ResizeObserver`) is treated as `full` so
- * content renders in its roomiest form rather than the most cramped one.
- */
 export function resolveUsagePanelSizeMode(
   size: ContainerSize,
 ): UsagePanelSizeMode {
@@ -78,11 +51,6 @@ export function resolveUsagePanelSizeMode(
   return 'compact';
 }
 
-/**
- * Tracks a container's live client box via a self-owned `ResizeObserver`
- * (guarded for environments that lack it), matching the repo's component-local
- * observer pattern rather than threading size through the panel engine.
- */
 function useContainerSize(
   ref: React.RefObject<HTMLElement | null>,
 ): ContainerSize {
@@ -118,7 +86,6 @@ export interface UsagePanelProps {
   readonly variant: UsagePanelVariant;
   readonly projectId: string;
   readonly worktreeId: string;
-  /** Tab, host page and window visible; the clock runs only while true. */
   readonly visible: boolean;
 }
 
@@ -134,7 +101,6 @@ function isUsageAccountProvider(
   );
 }
 
-/** The single provider the `active-chat` variant follows, else `null`. */
 function resolveActiveProvider(
   variant: UsagePanelVariant,
   activeChatProvider: AgentProviderType | undefined,
@@ -144,7 +110,6 @@ function resolveActiveProvider(
     : null;
 }
 
-/** Which provider(s) a variant shows: every account provider, one, or none. */
 function resolveTargetProvider(
   variant: UsagePanelVariant,
   resolvedActiveProvider: UsageAccountProvider | null,
@@ -201,13 +166,8 @@ export const UsagePanel = memo(function UsagePanel({
     (s) => s.refreshingProviders,
   );
 
-  // A cloud task's chats run on AI Credits, never on this computer's
-  // provider accounts, so the active chat has no account of its own here.
   const runsOnLocalAccounts =
     useScopeCapabilities({ projectId }).subscriptionProviders === true;
-  // A task on another computer runs its chats there, on whichever account or
-  // AI Credits route that computer chose, so this computer's usage doesn't
-  // apply (CAN-8568; CAN-8588 shows its usage).
   const pairedActiveChat =
     variant === 'active-chat' && isPairedComputerTask(projectId);
   const cloudActiveChat =
@@ -222,8 +182,6 @@ export const UsagePanel = memo(function UsagePanel({
     void initialize();
   }, [initialize]);
 
-  // A hidden panel keeps its clock stopped, so time-based limits re-render
-  // only once it is shown again, with the current time.
   useEffect(() => {
     if (!visible) return;
     setNowMs(Date.now());
@@ -231,9 +189,6 @@ export const UsagePanel = memo(function UsagePanel({
     return (): void => clearInterval(interval);
   }, [visible]);
 
-  // The active (or most-recently-active) chat provider for this worktree.
-  // File tabs can be active, so the chat store retains the prior chat
-  // provider independently of this component's mount lifecycle.
   const activeChatProvider = useWorktreeChatRenderState(
     `${projectId}/${worktreeId}`,
     (worktreeChat): AgentProviderType | undefined => {
@@ -255,7 +210,6 @@ export const UsagePanel = memo(function UsagePanel({
   const showOpenCode =
     usage.openCodeAccounts !== undefined &&
     (variant === 'all' || activeProvider === 'opencode');
-  // Per-chat views follow account-usage providers, which exclude Antigravity.
   const showAntigravity =
     usage.antigravityAccount !== undefined && variant === 'all';
   const targetProvider = resolveTargetProvider(variant, activeProvider);
@@ -280,7 +234,6 @@ export const UsagePanel = memo(function UsagePanel({
         data-testid="usage-panel-cards"
         className={`flex min-h-0 flex-1 flex-col gap-6 overflow-auto py-3 ${padX}`}
       >
-        {/* The other computer's usage isn't this computer's to refresh. */}
         {!pairedActiveChat && (
           <UsageUpdatedLine
             updatedAt={updatedAt}

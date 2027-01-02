@@ -32,7 +32,6 @@ import {
 import { classifyInstalledResourceOrigin } from '../lib/resource-install-context';
 import { hasPendingSkillReplacement } from './skill-replacement-state';
 
-/** A missing inventory row must not erase the identity of a receipted install. */
 export async function getSharedSkillWithInstallState(
   remoteId: string,
 ): Promise<DesktopSharedSkillDetail> {
@@ -45,16 +44,11 @@ export async function getSharedSkillWithInstallState(
   return { ...detail, installedCopyIds: Array.from(copies).sort() };
 }
 
-/**
- * `expired` lets a caller that has already given up (a serialized install past
- * its check budget) fail before the cloud read instead of starting it.
- */
 export async function assertStoredSkillContext(
   localId: string,
   projectId?: string,
   expired?: () => boolean,
   context?: WorkspaceContext,
-  /** Aborts the hosted read, also before it is sent (CAN-4170 PR 4d). */
   signal?: AbortSignal,
 ): Promise<void> {
   if (!skillResourceContextEnabled()) return;
@@ -77,10 +71,8 @@ export async function assertStoredSkillContext(
   if (!accountId || binding.accountId !== accountId) {
     throw new Error('Skill unavailable (access-removed)');
   }
-  // Fail closed: a skipped lookup must never read as a passed check.
   if (expired?.())
     throw new Error("Couldn't check the skill in time. Try again.");
-  // An install receipt is provenance, never a grant: reauthorize the remote id.
   const detail = context
     ? await getSharedSkillForContext(binding.receipt.remoteId, context)
     : await getSharedSkill(binding.receipt.remoteId, undefined, signal);
@@ -94,7 +86,6 @@ export async function assertStoredSkillContext(
   );
 }
 
-/** Origin reuse includes dependencies; recipient actions only target primary copies. */
 export async function getSharedSkillInstallIds(
   remoteId: string,
   primaryOnly = false,
@@ -109,8 +100,6 @@ export async function getSharedSkillInstallIds(
     remoteId,
     true,
   );
-  // An explicit empty list survives compensation of a failed first install.
-  // Only an unknown alias list requires recovery before another installation.
   if (receipt && receipt.localResourceIds === undefined)
     throw new Error(
       'Skill unavailable (missing-copy). Restore the installed copy and review the skill again.',
@@ -120,8 +109,6 @@ export async function getSharedSkillInstallIds(
       (id) => !receipt.uninstalledLocalResourceIds?.includes(id),
     ) ?? [];
   if (!primaryOnly || !receipt) return new Set(active);
-  // Older package receipts did not distinguish dependencies from primary copies.
-  // The package ledger records the actual primary's local identity independently.
   const legacyIds = active.filter(
     (id) => receipt.localResourceRoles?.[id] === undefined,
   );
@@ -211,13 +198,11 @@ export async function recordSharedSkillInstall(
   return (): Promise<void> => store.rollbackInstall(receipt, previous);
 }
 
-/** The receipt an uninstall marks removed; an uninstall record keeps it for a replay. */
 export interface SkillRemovalBinding {
   accountId: string;
   receipt: InstallReceipt;
 }
 
-/** Capture account and origin before removal; keep provenance after an intentional uninstall. */
 export async function prepareSkillUninstall(
   localId: string,
   context?: WorkspaceContext,
@@ -238,12 +223,6 @@ export async function prepareSkillUninstall(
   return binding ?? null;
 }
 
-/**
- * Marks the alias uninstalled under the account that installed it. The writer
- * merges untouched aliases and removal markers, so a replay changes nothing
- * more; it never erases organization origin or grants access after
- * revocation.
- */
 export async function recordSkillRemoval(
   binding: SkillRemovalBinding,
   localId: string,
@@ -262,13 +241,6 @@ export async function recordSkillRemoval(
   });
 }
 
-/**
- * Name the share each receipted local skill was installed from, and the
- * supporting-file package that completed for it, so a recipient surface reads
- * this account's receipts instead of guessing from content. A copy with no
- * receipt for a share is not that share's install: a scoped import never
- * reuses it. Read-only; failed verification must not masquerade as absence.
- */
 export async function annotateSharedSkillInstalls(
   rows: InstalledSkillInfo[],
 ): Promise<InstalledSkillInfo[]> {
@@ -281,8 +253,6 @@ export async function annotateSharedSkillInstalls(
     if (!accountId) return rows;
     const receipts =
       await createResourceInstallReceiptsStore(accountId).listForAccount(true);
-    // A local name freed by a deletion can be claimed by another share while
-    // an older receipt still lists it; the latest authorization owns it.
     const bindings = new Map<string, { receipt: InstallReceipt; at: number }>();
     for (const receipt of receipts) {
       if (receipt.family !== 'skills') continue;
@@ -317,9 +287,6 @@ export async function annotateSharedSkillInstalls(
               : {}),
             shareScope: receipt.shareScope,
             ownerContext: receipt.ownerContext,
-            // The legacy store has one snapshot per share and merges aliases.
-            // A later import can advance that hash without changing older copies.
-            // Legacy multiple aliases therefore have no per-copy baseline.
             ...(receipt.localContentHashes?.[`${row.sourceId}/${row.name}`]
               ? {
                   contentHash:
@@ -339,19 +306,12 @@ export async function annotateSharedSkillInstalls(
       }),
     );
   } catch {
-    // Leaving an unreadable receipt store unannotated would look like absence
-    // and permit duplicate installs. Surface a retryable inventory failure.
     throw new Error(
       'Skill install verification failed. Try loading skills again.',
     );
   }
 }
 
-/**
- * Whether an install receipt binds this local skill to an owned remote source.
- * A receipted copy belongs to its receipt's context; a public install must not
- * adopt it even when the bytes are identical.
- */
 export async function hasSkillInstallReceipt(
   localId: string,
 ): Promise<boolean> {
@@ -365,7 +325,6 @@ export async function hasSkillInstallReceipt(
   return binding !== undefined;
 }
 
-/** A rename's receipt copy: the receipt to record and the one it extends. */
 export interface SkillOriginPlan {
   accountId: string;
   destination: string;
@@ -388,7 +347,6 @@ export function isSkillOriginPlan(value: unknown): value is SkillOriginPlan {
   );
 }
 
-/** `row`, the origin's receipt, extended to the renamed copy. */
 function originCopy(
   row: InstallReceipt,
   destination: string,
@@ -398,7 +356,6 @@ function originCopy(
   return {
     ...row,
     localResourceIds: [destination],
-    // The new copy is live; removal markers belong to their original aliases.
     ...(row.uninstalledLocalResourceIds
       ? { uninstalledLocalResourceIds: [] }
       : {}),
@@ -411,10 +368,6 @@ type SkillResourceRole = NonNullable<
   InstallReceipt['localResourceRoles']
 >[string];
 
-/**
- * Plans a rename's receipt copy, writing nothing: the context check may read
- * the cloud, so it runs before the save moves anything.
- */
 export async function planSkillInstallOriginCopy(
   source: string,
   destination: string,
@@ -441,7 +394,6 @@ export async function planSkillInstallOriginCopy(
       receipt: originCopy(binding.receipt, destination, hash, role),
       previous: binding.receipt,
     };
-    // Refused before anything moves; the record's own refusal stays the backstop.
     if ((await skillOriginBinding(plan)) === 'foreign')
       throw new Error(
         "Couldn't rename the skill because another installed skill's record uses that name. Choose another name.",
@@ -451,11 +403,6 @@ export async function planSkillInstallOriginCopy(
   return undefined;
 }
 
-/**
- * The new name's binding: this plan's live alias, another origin's (which
- * `record` refuses to replace), or none (a removed alias of this plan's
- * origin included, which recording makes live again).
- */
 export async function skillOriginBinding(
   plan: SkillOriginPlan,
 ): Promise<'ours' | 'foreign' | 'unbound'> {
@@ -473,14 +420,8 @@ export async function skillOriginBinding(
     : 'ours';
 }
 
-/**
- * The receipt binding `localId` under any account, as stored. A rename refuses
- * to commit when its old name's binding differs from its plan's: added,
- * removed or changed.
- */
 export async function skillOriginSnapshot(localId: string): Promise<string> {
   if (!skillResourceContextEnabled()) return 'null';
-  // findLocal reads every account's receipts: the handle's id only has to be set.
   return JSON.stringify(
     (await createResourceInstallReceiptsStore('any').findLocal(
       'skills',
@@ -489,19 +430,11 @@ export async function skillOriginSnapshot(localId: string): Promise<string> {
   );
 }
 
-/**
- * Always records, so the store refuses a name another origin holds. The copy
- * extends the origin's receipt as stored now, so an update recorded since the
- * plan (before an exit, say) isn't rewound.
- */
 export async function applySkillInstallOriginCopy(
   plan: SkillOriginPlan,
 ): Promise<void> {
   const store = createResourceInstallReceiptsStore(plan.accountId);
-  // Not strict, as develop's copy read it: record() carries a malformed row
-  // through, so an unrelated one never blocks a rename or its replay.
   const current = await store.find('skills', plan.receipt.remoteId);
-  // No app path deletes a receipt row: a lost one gets the plan's copy, so the org copy stays bound.
   if (!current) return store.record(plan.receipt);
   const { destination } = plan;
   await store.record(
@@ -514,7 +447,6 @@ export async function applySkillInstallOriginCopy(
   );
 }
 
-/** Idempotent: only the alias the copy added goes. */
 export function undoSkillInstallOriginCopy(
   plan: SkillOriginPlan,
 ): Promise<void> {
@@ -537,8 +469,6 @@ export async function filterStoredSkillContexts<
       throw new Error('Skill unavailable (account-changed)');
     return rows.filter((_row, index) => allowed[index]);
   }
-  // A context change while the slow per-row filter runs only invalidates that
-  // pass; retry so the result still matches exactly one snapshot.
   for (let pass = 1; ; pass++) {
     const snapshot = await skillContextSnapshot();
     const allowed = await filterRowsInContext(rows);
@@ -570,7 +500,6 @@ function filterRowsInContext<T extends { sourceId: string; name: string }>(
   );
 }
 
-/** Context-independent Personal inventory used by desktop cloud sync. */
 export async function filterPersonalStoredSkills<
   T extends { sourceId: string; name: string },
 >(rows: T[]): Promise<T[]> {
@@ -582,7 +511,6 @@ export async function filterPersonalStoredSkills<
   return rows.filter((_row, index) => origins[index] !== 'excluded');
 }
 
-/** An organization-origin copy must not be republished as a portable private copy. */
 export async function assertSkillShareOrigin(
   localId: string,
   destinationOwner: unknown,

@@ -35,7 +35,6 @@ import {
   WorkerGitWorktreeHealthGetResultSchema,
   type CanopyCallerDescriptor,
   type CanopyErrorKind,
-  type CanopyHostExecution,
   type WorkerGitBranchListParams,
   type WorkerGitBranchListResult,
   type WorkerGitDiffGetParams,
@@ -63,17 +62,23 @@ import {
 import { assertWorkingDirectoryAvailable } from '@canopy/desktop-shared/node/lib/working-directory';
 import { estimateUntrackedChanges } from '../lib/untracked-line-estimate';
 import { readDefaultBranchHint } from '../lib/git-default-branch';
-import { resolveDiffRepository, resolveRepository } from './worker-git-adapter';
+import { resolveDiffRepository } from './worker-git-adapter';
 import { isElectronDaemonRefusal } from './electron-daemon-connection';
-import { daemonGitRequestExecution } from './daemon-git-environment';
+import { classifyError } from '@canopy/protocol/app-errors/classification';
+import {
+  DaemonGitEnvironmentError,
+  daemonGitRequestExecution,
+} from './daemon-git-environment';
 import {
   evaluateReadRoute,
   isLocalWindowCaller,
   READ_ROUTE_PREREQUISITES,
   READ_ROUTE_TABLE,
   resolveReadRoutePlatform,
+  type ReadRouteInput,
   type ReadRouteLookups,
   type ReadRoutePlatform,
+  type ReadRouteTarget,
 } from './daemon-read-route-guard';
 import type {
   ElectronDaemonCallerLifetime,
@@ -83,12 +88,10 @@ import type {
 export interface DaemonGitQueryClient {
   readonly signal: AbortSignal;
   readonly manifest?: Pick<CanopyEffectiveManifest, 'schemaRevisions'>;
-  /** The attached daemon's handshake; absent on a test double. */
   readonly identity?: Pick<
     CanopyRuntimeIdentity,
     'runtimeId' | 'daemonEpoch' | 'buildVersion'
   >;
-  /** Each route validates the answer against its operation's result schema. */
   query(
     name:
       | 'worker.git.branch.list'
@@ -110,7 +113,6 @@ export interface DaemonGitQueryClient {
   ): Promise<unknown>;
 }
 
-/** The reads this route may send to the daemon. */
 export type DaemonGitRouteOperation =
   | 'git.branch.list'
   | 'git.worktree.health.get'
@@ -120,7 +122,6 @@ export type DaemonGitRouteOperation =
   | 'git.remote.get'
   | 'git.executable.get';
 
-/** One comparison of `activity:changed-files`, with its base resolved. */
 export type DaemonChangeSetParams = Omit<
   WorkerGitDiffGetParams,
   'revision' | 'paths' | 'contextLines'
@@ -128,10 +129,6 @@ export type DaemonChangeSetParams = Omit<
 
 export interface DaemonGitRouteRequest {
   readonly sender: CallerLifetimeSender & { readonly id: number };
-  /**
-   * The sender's document owner when the request arrived (`ownerFor`), so
-   * work the handler does first cannot pass to a replacement document.
-   */
   readonly owner?: AbortSignal;
 }
 
@@ -147,31 +144,13 @@ export interface DaemonGitRouteOptions {
   readonly workspaceType: (workspaceId: string) => WorkspaceType | null;
   readonly resolveWorktreeTargetIds: ReadRouteLookups['resolveWorktreeTargetIds'];
   readonly platform?: ReadRoutePlatform | null;
-  /** Test-only selection; production uses {@link DAEMON_GIT_PRODUCTION_SELECTION}. */
-  readonly selectable?: ReadonlySet<DaemonGitRouteOperation>;
-  readonly queryDeadlineMs?: number;
-  readonly execution?: () => CanopyHostExecution;
-  readonly repositoryPath?: (
+  readonly repositoryPath: (
     params: WorkerGitBranchListParams,
   ) => Promise<string | null>;
-  /**
-   * Whether main reads the workspace manifest the way the daemon will. The
-   * daemon refuses a workspace whose manifest it cannot read, while main still
-   * records an issue, so health stays in process then; without this input
-   * health is never routed.
-   */
   readonly workspaceManifestReadable?: (
     workspaceId: string,
   ) => Promise<boolean>;
-  /** The checkout a diff scope names in main; defaults to the in-process host's. */
-  readonly diffRepositoryPath?: (
-    params: DaemonChangeSetParams,
-  ) => Promise<string | null>;
-  /**
-   * Whether the daemon's recorded resolver names `repoPath` for this
-   * comparison; without this input changed files are never routed.
-   */
-  readonly diffScopeAdmitted?: (
+  readonly diffScopeAdmitted: (
     params: DaemonChangeSetParams,
     repoPath: string,
     context: CanopyHandlerContext,
@@ -185,12 +164,6 @@ export interface DaemonGitRoute {
     request: DaemonGitRouteRequest,
     direct: () => Promise<WorkerGitBranchListResult>,
   ): Promise<WorkerGitBranchListResult>;
-  /**
-   * Codes only (q-49): the private issue detail stays in main (CAN-7188).
-   * `settle` runs main's follow-up on a daemon answer within the request's
-   * lifetime; a retired document or the deadline ends it, and the route
-   * checks the request again before handing the answer back to be recorded.
-   */
   worktreeHealth(
     params: WorkerGitWorktreeHealthGetParams,
     options: CanopyQueryOptions,
@@ -198,37 +171,19 @@ export interface DaemonGitRoute {
     direct: () => Promise<WorkerGitWorktreeHealthGetResult>,
     settle?: (result: WorkerGitWorktreeHealthGetResult) => Promise<void>,
   ): Promise<WorkerGitWorktreeHealthGetResult>;
-  /**
-   * A comparison's reads for the legacy changed-files lists (CAN-4729):
-   * revision 3's answer as the sample the in-process call captures. A scope
-   * main resolves to a checkout other than `repoPath` reads in process.
-   */
   changeSet(
     params: DaemonChangeSetParams,
     repoPath: string,
     options: CanopyQueryOptions,
     request: DaemonGitRouteRequest,
-    /** `signal` stops the in-process Git reads, for a fallback after the daemon was tried. */
     direct: (signal?: AbortSignal) => Promise<GitChangeSetSample | null>,
   ): Promise<GitChangeSetSample | null>;
-  /**
-   * A recorded checkout's `origin` for the GitHub slug (CAN-4729), the one
-   * caller that needs only the endpoint's host and path; callers that need
-   * the URL as Git printed it keep the in-process read.
-   */
   remoteGet<T>(
     params: WorkerGitRemoteGetParams,
     options: CanopyQueryOptions,
     request: DaemonGitRouteRequest,
     direct: () => Promise<T>,
   ): Promise<WorkerGitRemoteGetResult | T>;
-  /**
-   * A recorded checkout's merge base with HEAD for the first existing
-   * candidate (CAN-6803): committed changed files and the window diff-stats
-   * base. Which candidates to send, and any default-branch fallback, stay
-   * with the caller. Admitted as changed files are: a worktree scope main
-   * resolves to `repoPath`, which the daemon's own resolver names too.
-   */
   mergeBase(
     params: WorkerGitMergeBaseGetParams,
     repoPath: string,
@@ -236,7 +191,6 @@ export interface DaemonGitRoute {
     request: DaemonGitRouteRequest,
     direct: () => Promise<WorkerGitMergeBaseGetResult>,
   ): Promise<WorkerGitMergeBaseGetResult>;
-  /** Whether the current branch has a local `origin` tracking ref (CAN-6803), for pull request creation. */
   branchPublication(
     params: WorkerGitBranchPublicationGetParams,
     repoPath: string,
@@ -244,18 +198,12 @@ export interface DaemonGitRoute {
     request: DaemonGitRouteRequest,
     direct: () => Promise<WorkerGitBranchPublicationGetResult>,
   ): Promise<WorkerGitBranchPublicationGetResult>;
-  /**
-   * The machine's Git executable status for a local window (CAN-9905):
-   * revision 2's answer, with the selected Git's path and message. Remote
-   * bridge callers keep the in-process detection.
-   */
   executable<T>(
     params: { readonly recheck: boolean },
     options: CanopyQueryOptions,
     request: DaemonGitRouteRequest,
     direct: () => Promise<T>,
   ): Promise<WorkerGitExecutableGetResult | T>;
-  /** The sender's current document owner, for `DaemonGitRouteRequest.owner`. */
   ownerFor(sender: DaemonGitRouteRequest['sender']): AbortSignal;
   dispose(): void;
 }
@@ -265,30 +213,11 @@ const EXCLUDED_WORKSPACES = new Set([
   PLAN_EXPLORE_CHAT_PROJECT_ID,
   SHARED_CONTAINER_VIEWER_PROJECT_ID,
 ]);
-// The daemon's recorded Git reader refuses cowork records, so cowork branch
-// lists and health checks (and the standalone-chat sentinel resolving to one)
-// stay in process.
-// shortcut: the daemon's reader refuses every scope while one index row is unreadable, with no fallback; CAN-7675 fixes the reader for branch lists and health.
 const ROUTED_WORKSPACE_TYPES: ReadonlySet<WorkspaceType> = new Set([
   'single-repo',
   'multi-repo',
 ]);
 
-/**
- * Per-platform production selection (CAN-4729, GA4b, CAN-9905): reads that may
- * leave for the daemon on macOS, Linux and Windows. Windows joined in CAN-9905
- * once the five fact commands (`head-commit`, `symbolic-head`, `ref-object`,
- * `origin-ref-object`, `merge-base`) entered the Windows native-job repository
- * manifest (`REPOSITORY_CLOSURE`) and `READ_ROUTE_TABLE` qualified the six
- * routed Git reads. Every eligible Windows `git.branch.list` routes too
- * (CAN-9912): its `origin` lookup is silent, and sign-in is the user's own
- * separate step.
- * `git.executable.get` (CAN-9905) reports the daemon's own Git selection,
- * with its path and message (revision 2), on every platform: the daemon runs
- * the routed Git, and it selects with the same shared policy and saved
- * preference main does. Listed literally, so a new read never becomes
- * selectable by accident.
- */
 export const DAEMON_GIT_PRODUCTION_SELECTION: Readonly<
   Record<ReadRoutePlatform, ReadonlySet<DaemonGitRouteOperation>>
 > = {
@@ -320,7 +249,6 @@ export const DAEMON_GIT_PRODUCTION_SELECTION: Readonly<
     'git.executable.get',
   ]),
 };
-const NO_SELECTION: ReadonlySet<DaemonGitRouteOperation> = new Set();
 const BRANCH_LIST = "Couldn't list branches.";
 const WORKTREE_HEALTH = "Couldn't check the worktree.";
 export const CHANGED_FILES = "Couldn't list changed files.";
@@ -333,6 +261,17 @@ function failure(kind: CanopyErrorKind, message: string): CanopyOperationError {
   return new CanopyOperationError({ kind, message, retry: { kind: 'never' } });
 }
 
+export function daemonGitUnavailable(): CanopyOperationError {
+  return new CanopyOperationError({
+    kind: 'unavailable',
+    code: 'worker.git.daemonUnavailable',
+    message:
+      "The app's background service is unavailable. Try again in a moment.",
+    retry: { kind: 'same_request' },
+    details: { effects: 'none' },
+  });
+}
+
 export class BranchListRevisionMismatch extends CanopyOperationError {}
 
 export function branchListUnavailable(): CanopyOperationError {
@@ -343,18 +282,19 @@ export function branchListUnavailable(): CanopyOperationError {
   });
 }
 
-/** Wire errors have no host cause. Keep only this operation's declared codes. */
 function typedFailure(
   error: unknown,
   codes: readonly string[],
   action: string,
 ): CanopyOperationError {
-  if (
-    !(
-      error instanceof CanopyClientError ||
-      error instanceof CanopyOperationError
-    )
-  )
+  if (error instanceof DaemonGitEnvironmentError)
+    return classifyError(
+      failure('internal', action),
+      DaemonGitEnvironmentError.appErrorCode,
+    );
+  if (!(
+    error instanceof CanopyClientError || error instanceof CanopyOperationError
+  ))
     return failure('internal', action);
   const { code, ...payload } = error.payload;
   return new CanopyOperationError({
@@ -390,7 +330,6 @@ export function untilAborted<T>(
   });
 }
 
-/** A revision-3 read as the in-process outcome: over its bound, legacy blanks it. */
 function readOutcome(read: WorkerGitDiffRead): GitReadOutcome {
   return read.ok && read.overCap !== true
     ? { ok: true, stdout: read.fields.map((field) => `${field}\0`).join('') }
@@ -406,7 +345,6 @@ function rangeOf({
     : { kind: 'objects', base, head };
 }
 
-/** Every read failed with `error`, as the in-process call captures it. */
 function failedSample(
   params: DaemonChangeSetParams,
   error: unknown,
@@ -439,8 +377,6 @@ async function changeSetSample(
     numstat: readOutcome(reads.numstat),
     untracked: reads.untracked && readOutcome(reads.untracked),
     unmerged: reads.unmerged && readOutcome(reads.unmerged),
-    // A confined skip is re-estimated as in process, over the whole prefix:
-    // the 100,000-line running ceiling is the estimator's own, not per file.
     untrackedEstimates:
       listed !== null && estimated.some(({ confined }) => confined === true)
         ? await estimateUntrackedChanges(repoPath, listed)
@@ -448,7 +384,8 @@ async function changeSetSample(
   };
 }
 
-/** Decide once before contact. Selected reads never fall back, even on disconnect. */
+const QUERY_DEADLINE_MS = 60_000;
+
 export function createDaemonGitRoute(
   options: DaemonGitRouteOptions,
 ): DaemonGitRoute {
@@ -456,13 +393,37 @@ export function createDaemonGitRoute(
     options.platform === undefined
       ? resolveReadRoutePlatform()
       : options.platform;
-  const selectable =
-    options.selectable ??
-    (platform === null
-      ? NO_SELECTION
-      : DAEMON_GIT_PRODUCTION_SELECTION[platform]);
   const lifetime = new AbortController();
-  /** One CAN-6803 fact read: the guard decides once, then the daemon answers or the read fails typed. */
+  const assertServing = (operation: DaemonGitRouteOperation): void => {
+    if (
+      lifetime.signal.aborted ||
+      (platform !== null &&
+        !DAEMON_GIT_PRODUCTION_SELECTION[platform].has(operation))
+    )
+      throw daemonGitUnavailable();
+  };
+  const routeTarget = (
+    operation: DaemonGitRouteOperation,
+    scope: ReadRouteInput['scope'],
+    context: CanopyQueryOptions,
+    request: DaemonGitRouteRequest,
+  ): ReadRouteTarget | null => {
+    const target = evaluateReadRoute({
+      operation,
+      platform,
+      caller: context.caller,
+      senderId: request.sender.id,
+      scope,
+      lookups: {
+        workspaceType: options.workspaceType,
+        resolveWorktreeTargetIds: options.resolveWorktreeTargetIds,
+        excludedWorkspaceIds: EXCLUDED_WORKSPACES,
+        routedWorkspaceTypes: ROUTED_WORKSPACE_TYPES,
+      },
+    });
+    if (target !== null) assertServing(operation);
+    return target;
+  };
   async function factRead<R>(
     operation: 'git.mergeBase.get' | 'git.branch.publication.get',
     action: string,
@@ -478,45 +439,24 @@ export function createDaemonGitRoute(
     ) => Promise<unknown>,
     parse: (result: unknown) => R | null,
   ): Promise<R> {
-    const target =
-      !lifetime.signal.aborted && selectable.has(operation)
-        ? evaluateReadRoute({
-            operation,
-            platform,
-            caller: context.caller,
-            senderId: request.sender.id,
-            scope,
-            lookups: {
-              workspaceType: options.workspaceType,
-              resolveWorktreeTargetIds: options.resolveWorktreeTargetIds,
-              excludedWorkspaceIds: EXCLUDED_WORKSPACES,
-              routedWorkspaceTypes: ROUTED_WORKSPACE_TYPES,
-            },
-          })
-        : null;
+    const target = routeTarget(operation, scope, context, request);
     const { diffScopeAdmitted } = options;
-    if (
-      target?.shape !== 'repository' ||
-      target.worktreeId === undefined ||
-      diffScopeAdmitted === undefined
-    )
+    if (target?.shape !== 'repository' || target.worktreeId === undefined)
       return direct();
     const routedScope = {
       workspaceId: target.workspaceId,
       worktreeId: target.worktreeId,
       repoId: target.repoId ?? WORKSPACE_ROOT_REPO_ID,
     };
-    const deadlineMs = options.queryDeadlineMs ?? 60_000;
-    const deadlineAt = new Date(Date.now() + deadlineMs).toISOString();
+    const deadlineAt = new Date(Date.now() + QUERY_DEADLINE_MS).toISOString();
     const owner = request.owner ?? options.lifetime.ownerFor(request.sender);
-    const deadline = AbortSignal.timeout(deadlineMs);
+    const deadline = AbortSignal.timeout(QUERY_DEADLINE_MS);
     const signal = AbortSignal.any([
       owner,
       lifetime.signal,
       deadline,
       ...(context.signal ? [context.signal] : []),
     ]);
-    // The changed-files admission: the checkout main and the daemon both name.
     const checkout: DaemonChangeSetParams = {
       scope: { workspaceId: target.workspaceId, worktreeId: target.worktreeId },
       repoId: routedScope.repoId,
@@ -524,9 +464,7 @@ export function createDaemonGitRoute(
       head: 'HEAD',
     };
     const admission = (async (): Promise<boolean> => {
-      const resolved = await (
-        options.diffRepositoryPath ?? resolveDiffRepository
-      )(checkout).catch(() => null);
+      const resolved = await resolveDiffRepository(checkout).catch(() => null);
       return (
         resolved === repoPath &&
         (await diffScopeAdmitted(checkout, repoPath, {
@@ -559,7 +497,6 @@ export function createDaemonGitRoute(
         .get({ ...context.caller, authorityId: host.authorityId }, owner);
       signal.throwIfAborted();
       if (client.signal.aborted) throw disconnected();
-      // A folder being retired fails its reads, as Git in process would.
       await assertWorkingDirectoryAvailable(repoPath);
       signal.throwIfAborted();
       const querySignal = AbortSignal.any([signal, client.signal]);
@@ -572,9 +509,7 @@ export function createDaemonGitRoute(
             {
               signal: querySignal,
               metadata: { deadlineAt },
-              execution:
-                options.execution?.() ??
-                daemonGitRequestExecution('repository-read'),
+              execution: daemonGitRequestExecution('repository-read'),
             },
           ),
           querySignal,
@@ -616,22 +551,12 @@ export function createDaemonGitRoute(
       request,
       direct,
     ): Promise<WorkerGitBranchListResult> {
-      const target =
-        !lifetime.signal.aborted && selectable.has('git.branch.list')
-          ? evaluateReadRoute({
-              operation: 'git.branch.list',
-              platform,
-              caller: context.caller,
-              senderId: request.sender.id,
-              scope: params.scope,
-              lookups: {
-                workspaceType: options.workspaceType,
-                resolveWorktreeTargetIds: options.resolveWorktreeTargetIds,
-                excludedWorkspaceIds: EXCLUDED_WORKSPACES,
-                routedWorkspaceTypes: ROUTED_WORKSPACE_TYPES,
-              },
-            })
-          : null;
+      const target = routeTarget(
+        'git.branch.list',
+        params.scope,
+        context,
+        request,
+      );
       if (target?.shape !== 'repository') return direct();
       const scope = {
         workspaceId: target.workspaceId,
@@ -653,22 +578,18 @@ export function createDaemonGitRoute(
       };
       const now = Date.now();
       const owner = request.owner ?? options.lifetime.ownerFor(request.sender);
-      const deadline = AbortSignal.timeout(options.queryDeadlineMs ?? 60_000);
+      const deadline = AbortSignal.timeout(QUERY_DEADLINE_MS);
       const signal = AbortSignal.any([
         owner,
         lifetime.signal,
         deadline,
         ...(context.signal ? [context.signal] : []),
       ]);
-      // CAN-9912: the dispatched query, which a caller's cancellation waits
-      // for, and the connection whose loss ends that wait.
       let inFlight: { query: Promise<unknown>; lost: AbortSignal } | undefined;
       const read = async (): Promise<WorkerGitBranchListResult> => {
         signal.throwIfAborted();
         const requireRepository = async (): Promise<string> => {
-          const repoPath = await (options.repositoryPath ?? resolveRepository)(
-            selected,
-          );
+          const repoPath = await options.repositoryPath(selected);
           signal.throwIfAborted();
           if (repoPath === null)
             throw new CanopyOperationError({
@@ -679,8 +600,6 @@ export function createDaemonGitRoute(
             });
           return repoPath;
         };
-        // Checkout resolution only reads workspace records. Home may run
-        // rev-parse to find the reference root, so defer it until negotiation.
         const checkout =
           selected.repository.kind === 'checkout'
             ? await requireRepository()
@@ -702,8 +621,6 @@ export function createDaemonGitRoute(
             );
         };
         assertActive();
-        // Dev worktrees share the data root and package version. Check the
-        // attached session before even running Git to resolve the hint.
         if (
           client.manifest?.schemaRevisions?.get('worker.git.branch.list') !==
           WORKER_GIT_BRANCH_LIST_SCHEMA_REVISION
@@ -711,10 +628,10 @@ export function createDaemonGitRoute(
           throw new BranchListRevisionMismatch(branchListUnavailable().payload);
         const repoPath = checkout ?? (await requireRepository());
         assertActive();
-        // Resolve the hint against the same effective origin as the daemon.
-        const execution =
-          options.execution?.() ??
-          daemonGitRequestExecution('branch-list', platform ?? undefined);
+        const execution = daemonGitRequestExecution(
+          'branch-list',
+          platform ?? undefined,
+        );
         const hint = await readDefaultBranchHint(
           repoPath,
           {},
@@ -722,9 +639,6 @@ export function createDaemonGitRoute(
           platform === 'win32' ? execution.childEnvironment : undefined,
         );
         signal.throwIfAborted();
-        // CAN-9912 (Ruling 18:45): every eligible Windows list runs in the
-        // daemon, whose lookup is silent (no prompt); a fresh hint still
-        // forbids contacting `origin`, so the TTL boundary cannot start one.
         const warmWindows =
           platform === 'win32' &&
           hint !== null &&
@@ -744,7 +658,6 @@ export function createDaemonGitRoute(
               ...(hint && {
                 defaultBranchHint: {
                   defaultBranch: hint.defaultBranch,
-                  // The legacy store accepts any Date.parse spelling; the wire is UTC.
                   resolvedAt: new Date(hint.resolvedAt).toISOString(),
                 },
               }),
@@ -752,9 +665,7 @@ export function createDaemonGitRoute(
             {
               signal: querySignal,
               metadata: {
-                deadlineAt: new Date(
-                  now + (options.queryDeadlineMs ?? 60_000),
-                ).toISOString(),
+                deadlineAt: new Date(now + QUERY_DEADLINE_MS).toISOString(),
               },
               execution,
             },
@@ -779,16 +690,10 @@ export function createDaemonGitRoute(
         return parsed.data;
       };
       try {
-        // CAN-9912: the daemon alone records a remote-verified default and
-        // repairs origin/HEAD, before it answers.
         const result = await untilAborted(read(), signal, BRANCH_LIST);
         signal.throwIfAborted();
         return result;
       } catch (error) {
-        // CAN-9912: a cancelled list settles once the daemon has answered it,
-        // which the client waits for after delivering the cancel, so no
-        // daemon write for it starts later. Deadline or connection loss
-        // still ends the wait.
         if (inFlight && signal.aborted && !deadline.aborted)
           await untilAborted(
             inFlight.query.catch(() => undefined),
@@ -806,7 +711,6 @@ export function createDaemonGitRoute(
             "Couldn't list branches. The request was cancelled.",
           );
         if (error instanceof BranchListRevisionMismatch) throw error;
-        // W5 can start between selecting the route and attaching or sending.
         if (isElectronDaemonRefusal(error)) throw branchListUnavailable();
         throw typedFailure(
           error,
@@ -822,32 +726,20 @@ export function createDaemonGitRoute(
       direct,
       settle,
     ): Promise<WorkerGitWorktreeHealthGetResult> {
-      const target =
-        !lifetime.signal.aborted && selectable.has('git.worktree.health.get')
-          ? evaluateReadRoute({
-              operation: 'git.worktree.health.get',
-              platform,
-              caller: context.caller,
-              senderId: request.sender.id,
-              scope: params.scope,
-              lookups: {
-                workspaceType: options.workspaceType,
-                resolveWorktreeTargetIds: options.resolveWorktreeTargetIds,
-                excludedWorkspaceIds: EXCLUDED_WORKSPACES,
-                routedWorkspaceTypes: ROUTED_WORKSPACE_TYPES,
-              },
-            })
-          : null;
+      const target = routeTarget(
+        'git.worktree.health.get',
+        params.scope,
+        context,
+        request,
+      );
       if (target?.shape !== 'worktree') return direct();
       const scope = {
         workspaceId: target.workspaceId,
         worktreeId: target.worktreeId,
       };
-      const deadlineMs = options.queryDeadlineMs ?? 60_000;
-      const deadlineAt = new Date(Date.now() + deadlineMs).toISOString();
-      // Held before the manifest read, so a document retired during it cancels the check.
+      const deadlineAt = new Date(Date.now() + QUERY_DEADLINE_MS).toISOString();
       const owner = request.owner ?? options.lifetime.ownerFor(request.sender);
-      const deadline = AbortSignal.timeout(deadlineMs);
+      const deadline = AbortSignal.timeout(QUERY_DEADLINE_MS);
       const signal = AbortSignal.any([
         owner,
         lifetime.signal,
@@ -903,9 +795,7 @@ export function createDaemonGitRoute(
               {
                 signal: querySignal,
                 metadata: { deadlineAt },
-                execution:
-                  options.execution?.() ??
-                  daemonGitRequestExecution('repository-read'),
+                execution: daemonGitRequestExecution('repository-read'),
               },
             ),
             querySignal,
@@ -923,13 +813,11 @@ export function createDaemonGitRoute(
             'internal',
             `${WORKTREE_HEALTH} The background service returned an unreadable response.`,
           );
-        // Git it has started may finish after an abort; its answer is dropped.
         await settle?.(parsed.data);
         return parsed.data;
       };
       try {
         const result = await untilAborted(read(), signal, WORKTREE_HEALTH);
-        // No event turn lies between this check and the caller's record.
         signal.throwIfAborted();
         return result;
       } catch (error) {
@@ -950,50 +838,30 @@ export function createDaemonGitRoute(
       request,
       direct,
     ): Promise<GitChangeSetSample | null> {
-      const target =
-        !lifetime.signal.aborted && selectable.has('git.diff.get')
-          ? evaluateReadRoute({
-              operation: 'git.diff.get',
-              platform,
-              caller: context.caller,
-              senderId: request.sender.id,
-              scope: params.scope,
-              lookups: {
-                workspaceType: options.workspaceType,
-                resolveWorktreeTargetIds: options.resolveWorktreeTargetIds,
-                excludedWorkspaceIds: EXCLUDED_WORKSPACES,
-                routedWorkspaceTypes: ROUTED_WORKSPACE_TYPES,
-              },
-            })
-          : null;
+      const target = routeTarget(
+        'git.diff.get',
+        params.scope,
+        context,
+        request,
+      );
       const { diffScopeAdmitted } = options;
-      if (
-        target?.shape !== 'repository' ||
-        target.worktreeId === undefined ||
-        diffScopeAdmitted === undefined
-      )
+      if (target?.shape !== 'repository' || target.worktreeId === undefined)
         return direct();
       const scope = {
         workspaceId: target.workspaceId,
         worktreeId: target.worktreeId,
       };
-      const deadlineMs = options.queryDeadlineMs ?? 60_000;
-      const deadlineAt = new Date(Date.now() + deadlineMs).toISOString();
-      // Held before resolution and admission, so a document retired during
-      // them cancels the read.
+      const deadlineAt = new Date(Date.now() + QUERY_DEADLINE_MS).toISOString();
       const owner = request.owner ?? options.lifetime.ownerFor(request.sender);
-      const deadline = AbortSignal.timeout(deadlineMs);
+      const deadline = AbortSignal.timeout(QUERY_DEADLINE_MS);
       const signal = AbortSignal.any([
         owner,
         lifetime.signal,
         deadline,
         ...(context.signal ? [context.signal] : []),
       ]);
-      // A scope main cannot resolve or admit gets the in-process call's own answer.
       const admission = (async (): Promise<boolean> => {
-        const resolved = await (
-          options.diffRepositoryPath ?? resolveDiffRepository
-        )(params).catch(() => null);
+        const resolved = await resolveDiffRepository(params).catch(() => null);
         return (
           resolved === repoPath &&
           (await diffScopeAdmitted({ ...params, scope }, repoPath, {
@@ -1004,8 +872,6 @@ export function createDaemonGitRoute(
           }).catch(() => false))
         );
       })();
-      // Both stages read the filesystem; a retired document or the deadline
-      // settles the request without waiting for them.
       const admitted = await untilAborted(
         admission,
         signal,
@@ -1028,13 +894,11 @@ export function createDaemonGitRoute(
         signal.throwIfAborted();
         const host = await options.hostContext();
         signal.throwIfAborted();
-        // shortcut: the first read after launch sets up the daemon connection (~1.1 s vs ~0.37 s in process), warm the daemon connection at launch once routed reads are the default
         const { client } = await options
           .connections()
           .get({ ...context.caller, authorityId: host.authorityId }, owner);
         signal.throwIfAborted();
         if (client.signal.aborted) throw disconnected();
-        // A folder being retired fails its reads, as Git in process would.
         try {
           await assertWorkingDirectoryAvailable(repoPath);
         } catch (error) {
@@ -1056,9 +920,7 @@ export function createDaemonGitRoute(
               {
                 signal: querySignal,
                 metadata: { deadlineAt },
-                execution:
-                  options.execution?.() ??
-                  daemonGitRequestExecution('repository-read'),
+                execution: daemonGitRequestExecution('repository-read'),
               },
             ),
             querySignal,
@@ -1103,22 +965,8 @@ export function createDaemonGitRoute(
       direct: () => Promise<T>,
     ): Promise<WorkerGitRemoteGetResult | T> {
       const target =
-        !lifetime.signal.aborted &&
-        selectable.has('git.remote.get') &&
         params.repository.kind === 'recorded'
-          ? evaluateReadRoute({
-              operation: 'git.remote.get',
-              platform,
-              caller: context.caller,
-              senderId: request.sender.id,
-              scope: params.scope,
-              lookups: {
-                workspaceType: options.workspaceType,
-                resolveWorktreeTargetIds: options.resolveWorktreeTargetIds,
-                excludedWorkspaceIds: EXCLUDED_WORKSPACES,
-                routedWorkspaceTypes: ROUTED_WORKSPACE_TYPES,
-              },
-            })
+          ? routeTarget('git.remote.get', params.scope, context, request)
           : null;
       if (target?.shape !== 'repository' || target.worktreeId !== undefined)
         return direct();
@@ -1126,10 +974,9 @@ export function createDaemonGitRoute(
         workspaceId: target.workspaceId,
         ...(target.repoId !== undefined && { repoId: target.repoId }),
       };
-      const deadlineMs = options.queryDeadlineMs ?? 60_000;
-      const deadlineAt = new Date(Date.now() + deadlineMs).toISOString();
+      const deadlineAt = new Date(Date.now() + QUERY_DEADLINE_MS).toISOString();
       const owner = request.owner ?? options.lifetime.ownerFor(request.sender);
-      const deadline = AbortSignal.timeout(deadlineMs);
+      const deadline = AbortSignal.timeout(QUERY_DEADLINE_MS);
       const signal = AbortSignal.any([
         owner,
         lifetime.signal,
@@ -1163,9 +1010,7 @@ export function createDaemonGitRoute(
               {
                 signal: querySignal,
                 metadata: { deadlineAt },
-                execution:
-                  options.execution?.() ??
-                  daemonGitRequestExecution('repository-read'),
+                execution: daemonGitRequestExecution('repository-read'),
               },
             ),
             querySignal,
@@ -1247,21 +1092,17 @@ export function createDaemonGitRoute(
       request: DaemonGitRouteRequest,
       direct: () => Promise<T>,
     ): Promise<WorkerGitExecutableGetResult | T> {
-      // Git selection is per machine: only the local window's own call
-      // leaves, with the empty scope the host serves.
       if (
-        lifetime.signal.aborted ||
         platform === null ||
-        !selectable.has('git.executable.get') ||
         READ_ROUTE_PREREQUISITES['git.executable.get'].kind !== 'eligible' ||
         READ_ROUTE_TABLE['git.executable.get'][platform].kind !== 'eligible' ||
         !isLocalWindowCaller(context.caller, request.sender.id)
       )
         return direct();
-      const deadlineMs = options.queryDeadlineMs ?? 60_000;
-      const deadlineAt = new Date(Date.now() + deadlineMs).toISOString();
+      assertServing('git.executable.get');
+      const deadlineAt = new Date(Date.now() + QUERY_DEADLINE_MS).toISOString();
       const owner = request.owner ?? options.lifetime.ownerFor(request.sender);
-      const deadline = AbortSignal.timeout(deadlineMs);
+      const deadline = AbortSignal.timeout(QUERY_DEADLINE_MS);
       const signal = AbortSignal.any([
         owner,
         lifetime.signal,
@@ -1285,7 +1126,6 @@ export function createDaemonGitRoute(
         const querySignal = AbortSignal.any([signal, client.signal]);
         let result: unknown;
         try {
-          // No `_execution`: selection keeps the daemon's own environment (CAN-5496).
           result = await untilAborted(
             client.query(
               'worker.git.executable.get',
@@ -1306,8 +1146,6 @@ export function createDaemonGitRoute(
         signal.throwIfAborted();
         if (client.signal.aborted) throw disconnected();
         const parsed = WorkerGitExecutableGetResultSchema.safeParse(result);
-        // Revision 2 always carries both fields; a revision 1 answer cannot
-        // fill the legacy status.
         if (
           !parsed.success ||
           parsed.data.path === undefined ||

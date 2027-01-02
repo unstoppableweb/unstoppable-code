@@ -28,9 +28,11 @@ import {
 import type { z } from 'zod';
 import {
   CATALOG_GRANTS,
+  CORE_CATALOG_SKILL_CONTEXT_REVISION,
   type CatalogSkillDependencyReadinessResultSchema,
   type CORE_CATALOG_SKILL_QUERY_DEFINITIONS,
   type CanopyCallerDescriptor,
+  type CatalogSkillExpectedContext,
   type CatalogSkillRow,
   type CatalogSkillRef,
 } from '@canopy/protocol/canopy-core';
@@ -44,6 +46,7 @@ import {
 } from '../canopy-runtime/electron-daemon-access';
 import { getElectronDaemonHealth } from '../canopy-runtime/electron-daemon-health';
 import { isDaemonRoutableCaller } from '../canopy-runtime/daemon-routable-caller';
+import { preserveRuntimeCauseError } from '../canopy-runtime/runtime-cause-error';
 import { skillLockMigrationSettled } from '../skills/lock-file';
 import { skillLinkGeneration } from '../skills/skill-link-log';
 import { skillMutationPending } from '../skills/skill-mutations';
@@ -51,31 +54,12 @@ import { accountMcpConnectionsAvailable } from '../local-only/hosted-features';
 import { logMainProcessWarn } from './main-process-logging';
 import { getDataDir, isSameDataRoot } from './paths';
 
-/**
- * Electron main's `core.catalog.skill.list` on the daemon (CAN-4483). On a
- * selected host main's own windows read the skill list from the daemon, which
- * reads the same skill stores under the same data root, and the bundled
- * skills staged beside it at build time, without writing. The route decision stays
- * here. It reads in process while the workspace-context gate is on (that
- * check needs the cloud account and install receipts only main holds), while
- * a skill change is pending or a lock migration has not settled, and when a
- * rename or uninstall lands under the read. So do a host that isn't selected,
- * a daemon latched or found unreachable, a data root main spells differently,
- * a session that closes under the read, a lapsed lease, an older daemon
- * without the operation, a connection the daemon does not take for the
- * launching desktop's peer, and the daemon's own refusal, which it gives
- * rather than migrate, recover or follow a link. Any other refusal is the
- * answer. Each in-process read is logged with its code and reason only.
- * CAN-9913: main's own window (not App Advisor) refuses on those outages.
- */
-
 type SkillListHandler = CanopyDispatcherHandlerMap<
   typeof CORE_CATALOG_SKILL_QUERY_DEFINITIONS
 >['core.catalog.skill.list'];
 type SkillListParams = Parameters<SkillListHandler>[0];
 type SkillListResult = Awaited<ReturnType<SkillListHandler>>;
 
-/** Which hosts read the skill list from the daemon: all three. */
 export const DAEMON_SKILL_CATALOG_LIST_PLATFORMS: Readonly<
   Record<PlatformOperatingSystem, boolean>
 > = {
@@ -84,11 +68,6 @@ export const DAEMON_SKILL_CATALOG_LIST_PLATFORMS: Readonly<
   win32: true,
 };
 
-/**
- * The health consumer the skill list reports under: the catalog source
- * list's, another catalog read for main's own callers, so the shared
- * consumer list stays as it is.
- */
 const SKILL_LIST_CONSUMER = 'catalog_source_list';
 
 function hostPlatform(): PlatformOperatingSystem | null {
@@ -99,19 +78,7 @@ function hostPlatform(): PlatformOperatingSystem | null {
   }
 }
 
-/** Reads only local state: a selected host and the daemon not latched unreachable. */
-export function selectDaemonSkillCatalogList(): boolean {
-  const platform = hostPlatform();
-  return (
-    platform !== null &&
-    DAEMON_SKILL_CATALOG_LIST_PLATFORMS[platform] === true &&
-    !getElectronDaemonHealth().isLatched()
-  );
-}
-
-/** Why a selected read ran in process; logged with nothing else. */
 export type SkillListFallbackCode =
-  | 'context_gate_on'
   | 'skill_change_pending'
   | 'skills_changed'
   | 'data_root_mismatch'
@@ -122,7 +89,6 @@ function noteFallback(code: SkillListFallbackCode, reason: string): void {
   logMainProcessWarn('Skill list read in process', { code, reason });
 }
 
-/** Electron main's labels for built-in and custom skills, which only main's brand names. */
 function labelled(row: CatalogSkillRow): CatalogSkillRow {
   if (row.origin === 'builtin')
     return { ...row, source: `${BRAND.displayName} (built-in)`.slice(0, 1024) };
@@ -131,10 +97,26 @@ function labelled(row: CatalogSkillRow): CatalogSkillRow {
   return row;
 }
 
-async function contextGateOn(): Promise<boolean> {
-  return (
-    await import('../skills/resource-lanes')
-  ).skillResourceContextEnabled();
+interface SkillContextRequest {
+  readonly expectedContext?: CatalogSkillExpectedContext;
+}
+
+async function currentContext(): Promise<SkillContextRequest> {
+  const { skillExpectedContext } = await import('../skills/resource-lanes');
+  const expectedContext = await skillExpectedContext();
+  return expectedContext ? { expectedContext } : {};
+}
+
+function assertServesContext(session: ElectronDaemonClient): void {
+  if (
+    (session.manifest.schemaRevisions?.get('core.catalog.skill.list') ?? 1) <
+    CORE_CATALOG_SKILL_CONTEXT_REVISION
+  )
+    throw new CanopyOperationError({
+      kind: 'capability_unavailable',
+      message: 'The background service cannot check the workspace context.',
+      retry: { kind: 'never' },
+    });
 }
 
 const owner = new AbortController();
@@ -172,12 +154,6 @@ async function askDaemon<T>(query: Ask<T>): Promise<T | typeof IN_PROCESS> {
   }
 }
 
-/**
- * The daemon declined rather than answered: its own refusal (it will not
- * migrate, recover or follow a link), a connection it does not take for the
- * launching peer, a lapsed lease, or an older daemon without the operation.
- * A skill's own `not_found` code would be an answer, never a decline.
- */
 function declinedReason(error: unknown): string | null {
   const payload =
     error instanceof CanopyClientError || error instanceof CanopyOperationError
@@ -186,6 +162,7 @@ function declinedReason(error: unknown): string | null {
   if (payload === undefined) return null;
   if (payload.code === 'core.catalog.skillsUnavailable') {
     const reason: unknown = Reflect.get(Object(payload.details), 'reason');
+    if (reason === 'owner_unreadable') return null;
     return typeof reason === 'string' ? reason : 'skills_unavailable';
   }
   if (payload.code !== undefined) return null;
@@ -196,7 +173,22 @@ function declinedReason(error: unknown): string | null {
     : null;
 }
 
-/** A lease missing at admission, or one the daemon fenced as expired. */
+function contextRefusal(error: unknown): CanopyOperationError | null {
+  if (
+    !(error instanceof CanopyClientError) ||
+    error.payload.code !== 'core.catalog.skillContextRefused'
+  )
+    return null;
+  const { kind, code, message, retry, details } = error.payload;
+  const reason: unknown = Reflect.get(Object(details), 'reason');
+  return new CanopyOperationError(
+    { kind, code, message, retry },
+    new Error(
+      `Skill unavailable (${typeof reason === 'string' ? reason : 'context-mismatch'})`,
+    ),
+  );
+}
+
 function leaseLapsed(error: unknown): boolean {
   const payload =
     error instanceof CanopyClientError || error instanceof CanopyOperationError
@@ -210,7 +202,6 @@ function leaseLapsed(error: unknown): boolean {
   );
 }
 
-/** The skill list: the daemon's answer where selected, else `inProcess` (an outage refuses with `failClosed`). */
 export async function listSkillsInDaemon(
   params: SkillListParams,
   inProcess: () => Promise<SkillListResult>,
@@ -221,12 +212,15 @@ export async function listSkillsInDaemon(
     platform === null ||
     DAEMON_SKILL_CATALOG_LIST_PLATFORMS[platform] !== true ||
     (getElectronDaemonHealth().isLatched() &&
-      (!failClosed || (await contextGateOn()) || skillMutationPending()))
+      (!failClosed || skillMutationPending()))
   )
     return inProcess();
-  return guardedRead(
-    async (session) => {
-      const answer = await session.query('core.catalog.skill.list', params);
+  return contextRead(
+    async (session, scope) => {
+      const answer = await session.query('core.catalog.skill.list', {
+        ...(params._meta && { _meta: params._meta }),
+        ...scope,
+      });
       return { skills: answer.skills.map(labelled) };
     },
     (down) => {
@@ -241,17 +235,31 @@ export async function listSkillsInDaemon(
   );
 }
 
-// `down`: latched, unreachable, another data root or a lapsed lease (CAN-9913),
-// for every caller; the skill list refuses on it only with `failClosed`.
+async function contextRead<T>(
+  query: (
+    session: ElectronDaemonClient,
+    scope: SkillContextRequest,
+  ) => Promise<T>,
+  inProcess: (down?: boolean) => T | Promise<T>,
+): Promise<T> {
+  let scope: SkillContextRequest = {};
+  return guardedRead(
+    async (session) => {
+      assertServesContext(session);
+      scope = await currentContext();
+      return query(session, scope);
+    },
+    inProcess,
+    async () => isDeepStrictEqual(await currentContext(), scope),
+  );
+}
+
 async function guardedRead<T>(
   query: Ask<T>,
   inProcess: (down?: boolean) => T | Promise<T>,
+  unmoved: () => Promise<boolean> = () => Promise.resolve(true),
 ): Promise<T> {
   if (getElectronDaemonHealth().isLatched()) return inProcess(true);
-  if (await contextGateOn()) {
-    noteFallback('context_gate_on', 'the workspace-context gate is on');
-    return inProcess();
-  }
   if (skillMutationPending()) {
     noteFallback('skill_change_pending', 'a skill change is pending');
     return inProcess();
@@ -273,6 +281,8 @@ async function guardedRead<T>(
       noteFallback('daemon_declined', declined);
       return inProcess(leaseLapsed(error));
     }
+    const refusal = contextRefusal(error);
+    if (refusal !== null) throw refusal;
     throw error instanceof CanopyClientError
       ? new CanopyOperationError(error.payload, error)
       : error;
@@ -281,7 +291,7 @@ async function guardedRead<T>(
   if (
     skillLinkGeneration() !== generation ||
     skillMutationPending() ||
-    (await contextGateOn())
+    !(await unmoved())
   ) {
     noteFallback('skills_changed', 'skills changed under the read');
     return inProcess();
@@ -289,7 +299,6 @@ async function guardedRead<T>(
   return answer;
 }
 
-/** The skill list with main's own windows routed to the daemon where selected; App Advisor never fails closed. */
 export function withDaemonSkillCatalogList(
   inProcess: SkillListHandler,
 ): SkillListHandler {
@@ -309,10 +318,6 @@ export const DAEMON_SKILL_READ_PLATFORMS: Readonly<
   linux: true,
   win32: true,
 };
-function selected(): boolean {
-  const platform = hostPlatform();
-  return platform !== null && DAEMON_SKILL_READ_PLATFORMS[platform] === true;
-}
 
 type SkillReads = Omit<
   CanopyDispatcherHandlerMap<typeof CORE_CATALOG_SKILL_QUERY_DEFINITIONS>,
@@ -322,14 +327,13 @@ type SkillReads = Omit<
 export function withDaemonSkillReads(local: SkillReads): SkillReads {
   function route<T>(
     caller: CanopyCallerDescriptor,
-    query: Ask<T>,
+    query: Parameters<typeof contextRead<T>>[0],
     fallback: () => T | Promise<T>,
+    read: typeof contextRead<T> = contextRead,
   ): Promise<T> | T {
-    // The dispatcher parses a fresh copy. Match the complete descriptor,
-    // including the grants, against the one the skill pages actually send.
     const page = isDeepStrictEqual(caller, SKILL_CATALOG_DESKTOP_CALLER);
-    return selected() && (isDaemonRoutableCaller(caller) || page)
-      ? guardedRead(query, async (down) => {
+    return isDaemonRoutableCaller(caller) || page
+      ? read(query, async (down) => {
           if (down)
             throw new CanopyOperationError({
               kind: 'unavailable',
@@ -344,19 +348,28 @@ export function withDaemonSkillReads(local: SkillReads): SkillReads {
     'core.catalog.skill.read': (params, ctx) =>
       route(
         ctx.caller,
-        (session) => session.query('core.catalog.skill.read', params),
+        (session, scope) =>
+          session.query('core.catalog.skill.read', { ...params, ...scope }),
         () => local['core.catalog.skill.read'](params, ctx),
       ),
     'core.catalog.skill.files.list': (params, ctx) =>
       route(
         ctx.caller,
-        (session) => session.query('core.catalog.skill.files.list', params),
+        (session, scope) =>
+          session.query('core.catalog.skill.files.list', {
+            ...params,
+            ...scope,
+          }),
         () => local['core.catalog.skill.files.list'](params, ctx),
       ),
     'core.catalog.skill.file.read': (params, ctx) =>
       route(
         ctx.caller,
-        (session) => session.query('core.catalog.skill.file.read', params),
+        (session, scope) =>
+          session.query('core.catalog.skill.file.read', {
+            ...params,
+            ...scope,
+          }),
         () => local['core.catalog.skill.file.read'](params, ctx),
       ),
     'core.catalog.skill.discover': (params, ctx) => {
@@ -381,6 +394,8 @@ export function withDaemonSkillReads(local: SkillReads): SkillReads {
           };
         },
         fallback,
+        (query, inProcess) =>
+          guardedRead((session) => query(session, {}), inProcess),
       );
     },
   };
@@ -389,8 +404,6 @@ export function withDaemonSkillReads(local: SkillReads): SkillReads {
 const SKILLS_DOWN = 'Skills cannot be read right now.';
 type LoadResult = IPCResult<InstalledSkillInfo[]>;
 
-// The wire omits sourceUrl. Use main's existing read-only lock snapshot
-// solely to restore the IPC shareableSource for installed GitHub entries.
 function shareable(
   entry: unknown,
 ): Pick<InstalledSkillInfo, 'shareableSource'> {
@@ -420,17 +433,16 @@ function shareable(
 export async function loadWindowSkills(
   inProcess: () => Promise<LoadResult>,
 ): Promise<LoadResult> {
-  if (!selected()) return inProcess();
-  // loadSkills may migrate or recover. An outage alone must not trigger it.
-  const reply = await guardedRead<LoadResult | null>(
-    async (session) => {
-      const { skills } = await session.query('core.catalog.skill.list', {});
-      // A linked skill or possibly clipped strings require the legacy result.
+  const reply = await contextRead<LoadResult | null>(
+    async (session, scope) => {
+      const { skills } = await session.query('core.catalog.skill.list', {
+        ...scope,
+        includeShareState: true,
+      });
       if (
         skills.length === 10000 ||
         skills.some(
           (row) =>
-            row.cloudShare ||
             row.description.length === 4096 ||
             row.source.length === 1024 ||
             row.updatedAt.length === 64 ||
@@ -444,30 +456,32 @@ export async function loadWindowSkills(
       if (lock?.state === 'unreadable') return null;
       return {
         success: true,
-        data: skills.map(
-          (row): InstalledSkillInfo => ({
-            name: row.skillName,
-            sourceId: row.sourceId,
-            description: row.description,
-            source: labelled(row).source,
-            installedAt: row.installedAt,
-            updatedAt: row.updatedAt,
-            updateAvailable: row.updateAvailable,
-            ...(row.origin === 'builtin'
-              ? {
-                  builtIn: true,
-                  shareableSource: {
-                    type: 'builtin' as const,
-                    id: 'app' as const,
-                  },
-                }
-              : row.origin === 'custom'
-                ? { custom: true }
-                : shareable(
-                    lock?.entries.get(row.sourceId + '/' + row.skillName),
-                  )),
+        data: skills.map((row): InstalledSkillInfo => ({
+          name: row.skillName,
+          sourceId: row.sourceId,
+          description: row.description,
+          source: labelled(row).source,
+          installedAt: row.installedAt,
+          updatedAt: row.updatedAt,
+          updateAvailable: row.updateAvailable,
+          ...(row.shareState?.author && { remote: row.shareState.author }),
+          ...(row.shareState?.install && {
+            installedFromShare: row.shareState.install,
           }),
-        ),
+          ...(row.origin === 'builtin'
+            ? {
+                builtIn: true,
+                shareableSource: {
+                  type: 'builtin' as const,
+                  id: 'app' as const,
+                },
+              }
+            : row.origin === 'custom'
+              ? { custom: true }
+              : shareable(
+                  lock?.entries.get(row.sourceId + '/' + row.skillName),
+                )),
+        })),
       };
     },
     (down) => (down ? { success: false, error: SKILLS_DOWN } : null),
@@ -480,12 +494,14 @@ export async function readWindowSkill(
   skill: CatalogSkillRef,
   inProcess: () => Promise<ContentResult>,
 ): Promise<ContentResult> {
-  if (!selected()) return inProcess();
-  const reply = await guardedRead<
-    Awaited<ReturnType<SkillReads['core.catalog.skill.read']>> | 'down' | null
-  >(
-    (session) => session.query('core.catalog.skill.read', { skill }),
-    (down) => (down ? ('down' as const) : null),
+  const reply = await preserveRuntimeCauseError(
+    contextRead<
+      Awaited<ReturnType<SkillReads['core.catalog.skill.read']>> | 'down' | null
+    >(
+      (session, scope) =>
+        session.query('core.catalog.skill.read', { skill, ...scope }),
+      (down) => (down ? ('down' as const) : null),
+    ),
   );
   if (reply === 'down') return { success: false, error: SKILLS_DOWN };
   if (!reply || reply.truncated) return inProcess();
@@ -495,35 +511,28 @@ export async function readWindowSkill(
   };
 }
 
-/**
- * `skills:read-raw` for main's own windows (CAN-9911): main's identity rule
- * first (custom, built-in or a local-folder install), then the daemon's
- * SKILL.md through `core.catalog.skill.file.read`. Anything the daemon
- * declines, a binary file and an id the wire can't carry read in process,
- * which also gives main's own not-found and invalid-id errors.
- */
 export async function readWindowRawSkill(
   skillId: string,
   inProcess: () => Promise<string>,
 ): Promise<string> {
-  if (!selected()) return inProcess();
-  // Loaded on use, like resource-lanes: the skill store and MCP status
-  // modules pull main's preferences store, which this route never needs.
   const { parseRawSkillIdentity } = await import('../skills/skill-service');
   const skill = parseRawSkillIdentity(skillId);
   if (!skill || skill.sourceId.length > 512 || skill.skillName.length > 512)
     return inProcess();
-  const reply = await guardedRead<
-    | Awaited<ReturnType<SkillReads['core.catalog.skill.file.read']>>
-    | 'down'
-    | null
-  >(
-    (session) =>
-      session.query('core.catalog.skill.file.read', {
-        skill,
-        filePath: 'SKILL.md',
-      }),
-    (down) => (down ? ('down' as const) : null),
+  const reply = await preserveRuntimeCauseError(
+    contextRead<
+      | Awaited<ReturnType<SkillReads['core.catalog.skill.file.read']>>
+      | 'down'
+      | null
+    >(
+      (session, scope) =>
+        session.query('core.catalog.skill.file.read', {
+          skill,
+          filePath: 'SKILL.md',
+          ...scope,
+        }),
+      (down) => (down ? ('down' as const) : null),
+    ),
   );
   if (reply === 'down') throw new Error(SKILLS_DOWN);
   return reply && !reply.binary && !reply.truncated
@@ -531,7 +540,6 @@ export async function readWindowRawSkill(
     : inProcess();
 }
 
-/** Which hosts read the publisher catalog and skill dependency readiness from the daemon: all three. */
 export const DAEMON_SKILL_PEER_READ_PLATFORMS: Readonly<
   Record<PlatformOperatingSystem, boolean>
 > = {
@@ -539,22 +547,10 @@ export const DAEMON_SKILL_PEER_READ_PLATFORMS: Readonly<
   linux: true,
   win32: true,
 };
-function peerReadSelected(): boolean {
-  const platform = hostPlatform();
-  return (
-    platform !== null && DAEMON_SKILL_PEER_READ_PLATFORMS[platform] === true
-  );
-}
 
-/**
- * `skills:marketplace-list` rows for main's own windows (CAN-9911): the
- * daemon's `core.catalog.skill.publisher.list`, else main's own read. Main
- * overlays its install records either way.
- */
 export async function listWindowPublisherSkills(
   inProcess: () => Promise<PublisherSkillSummary[]>,
 ): Promise<PublisherSkillSummary[]> {
-  if (!peerReadSelected()) return inProcess();
   const reply = await guardedRead<PublisherSkillSummary[] | 'down' | null>(
     async (session) =>
       (await session.query('core.catalog.skill.publisher.list', {})).skills,
@@ -564,17 +560,10 @@ export async function listWindowPublisherSkills(
   return reply ?? inProcess();
 }
 
-/**
- * `skills:dependency-readiness` for main's own windows (CAN-9911). As with
- * the MCP status list, account MCP rows and any server whose health or
- * sign-in main itself holds read in process, so the answer is what main's
- * status-by-name would give.
- */
 export async function readWindowSkillDependencies(
   request: SkillDependencyReadinessRequest,
   inProcess: () => Promise<PipelinePackageReadiness>,
 ): Promise<PipelinePackageReadiness> {
-  if (!peerReadSelected()) return inProcess();
   if (
     request.dependencies.some(({ kind }) => kind === 'mcp') &&
     accountMcpConnectionsAvailable()

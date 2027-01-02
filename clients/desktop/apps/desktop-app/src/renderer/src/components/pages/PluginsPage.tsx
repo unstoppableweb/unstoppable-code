@@ -1,3 +1,4 @@
+import { ActionFailureBanner } from '@/components/shared/ActionFailureBanner';
 import {
   McpDeleteCleanupNotice,
   McpRemovalRepair,
@@ -85,6 +86,7 @@ import { useMcpServerList } from '../../hooks/useMcpServerList';
 import { useMcpNeedsYouHost } from './use-mcp-needs-you-host';
 import { curatedMcpDesktopOnly } from '@canopy/protocol/mcp-catalog';
 import { useHarnessCatchUp } from '../../hooks/useHarnessCatchUp';
+import { useSettledList } from '../../hooks/useSettledList';
 import { useSkillList } from '../../hooks/useSkillList';
 import { useCustomizeSkillUpdates } from '../../hooks/useCustomizeSkillUpdates';
 import { usePublisherSkills } from '../../hooks/usePublisherSkills';
@@ -151,7 +153,6 @@ import { accountMcpConnectionKey } from '@/hooks/useAccountMcpActions';
 import { useCurrentUiStateReporter } from '@/hooks/useCurrentUiStateReporter';
 import { useWorkspaceContextReset } from '@/hooks/useWorkspaceContextReset';
 import { useProviderConnectors } from '@/hooks/useProviderConnectors';
-import { advertisesProviderConnector } from '@/lib/unifiedPluginEntries';
 import { SharePluginModal } from '@/components/plugins/SharePluginModal';
 import {
   desktopSectionRoot,
@@ -160,6 +161,7 @@ import {
   type CapabilityMarketplaceReturnTarget,
   type PluginsPresentationLocation,
   type PipelineReturnTarget,
+  type SettingsReturnTarget,
 } from '@/stores/navigationStore';
 import {
   DEFAULT_MCP_HTTP_AUTH_HANDLER,
@@ -214,6 +216,7 @@ import {
   type InstalledStatusFilterValue,
 } from '@canopy/ui-shared/lib/installed-item-status';
 import { useShareAction } from '@/hooks/useShareAction';
+import { IssueTrackerConnectedReturn } from '@/components/settings/issue-tracker/IssueTrackerConnectedReturn';
 import { useSidebarScopingContext } from '@/components/sidebar/useSidebarScopingContext';
 import { useMarketplaceOwnedShare } from '../plugins/useMarketplaceOwnedShare';
 import {
@@ -230,6 +233,10 @@ import { useSkillsChangedRefresh } from '@/lib/skillsChanged';
 import { COLLECTIONS_CHANGED_EVENT } from '../share/installReveal';
 import { openInAppAgentInstall } from '../share/usePublicShareLanding';
 import { marketplaceEntryInstallLink } from '@/lib/sharedResourceInstallLink';
+import {
+  GoneGlobalDefaultsNotice,
+  type ListedDefaults,
+} from './GoneGlobalDefaultsNotice';
 import { useDesktopInstalledItemStatuses } from '@/hooks/useDesktopInstalledItemStatuses';
 import { useOfferedPluginHarnesses } from '@/hooks/useOfferedPluginHarnesses';
 import { useInstalledShareSourceHashes } from '@/hooks/useInstalledShareSourceHashes';
@@ -246,6 +253,7 @@ import type { SaveAgentModelRequest } from '@canopy/execution-engine/types/agent
 import type { SharedSkillSummary } from '@canopy/desktop-shared/types/skills';
 import { resolveSharedResourceErrorMessage } from '@/lib/sharedResourceErrors';
 import { installDesktopCustomizeTelemetry } from '@/lib/customizeTelemetry';
+import { trackProductEvent } from '@canopy/ui-app/product-events';
 import { useChatStore } from '@/stores/chatStore';
 import { readRemoteControlContext } from '@/stores/remoteControlStore';
 import {
@@ -272,21 +280,13 @@ import {
 } from '@/lib/mcpSignInPlacement';
 import { reloadMcpAccountProjects } from '@/lib/workspaceDefaultMcp';
 
-// Customize analytics (CAN-6806); no visible effect.
 installDesktopCustomizeTelemetry();
 
-/**
- * Curated MCP browse. The event used to be handled by `McpServersTab`, but the
- * redesign removed the curated Browse affordance from the MCP section and gave
- * discovery ownership of it (API-2153, design section 5).
- */
 function entryUsesDetailPage(
   entry: UnifiedPluginEntry,
   mcpServers: readonly McpServerIndexEntry[],
 ): boolean {
   const ref = entry.ref;
-  // Every installed skill, custom ones included, opens as a page (CAN-3483);
-  // editing a custom skill opens its editor dialog over that page.
   if (ref.type === 'skill') return true;
   if (ref.type === 'local-mcp')
     return !findAccountMcpRow(mcpServers, ref.serverId);
@@ -294,16 +294,10 @@ function entryUsesDetailPage(
   return true;
 }
 
-/** Every curated name any role can recommend, in first-seen order. */
 const ROLE_RECOMMENDATION_NAMES = Array.from(
   new Set(Object.values(ROLE_PLUGIN_RECOMMENDATIONS).flat()),
 );
 
-// ---------------------------------------------------------------------------
-// Discovery helpers
-// ---------------------------------------------------------------------------
-
-/** The local-agent dialog the page hosts over discovery or a detail. */
 type AgentDialog =
   | { mode: 'create' }
   | { mode: 'edit'; agentId: string }
@@ -311,37 +305,16 @@ type AgentDialog =
 
 function noopOpenAccountSettings(): void {}
 
-// ---------------------------------------------------------------------------
-// PluginsPage main export
-// ---------------------------------------------------------------------------
-
 interface PluginsPageProps {
   onOpenAccountSettings?: () => void;
 }
 
-/**
- * Unified capability marketplace (API-2153 / CAN-1565 / CAN-1567).
- *
- * The page IS discovery: search over one unified list of
- * curated plugins, curated/local MCP "apps", local/shared skills, pipelines,
- * and Collections. Installed content collapses into the Installed section, and
- * the technical add-flows live behind the "Add" dropdown — each item
- * opening the pre-existing dialog.
- */
 const SCROLL_PRESENTATION_WRITE_DELAY_MS = 150;
-/**
- * One value for the Updates section and the Update available filter offer,
- * so the two cannot drift (CAN-5309).
- */
 const CUSTOMIZE_SUPPORTED_UPDATE_KINDS: readonly CustomizeUpdateKind[] = [
   'skill',
   'automation',
   'collection',
 ];
-/**
- * The test id of each connectable harness's row on Settings, Providers,
- * where "Connect a harness" lands.
- */
 const HARNESS_PROVIDER_ROW_TEST_IDS: Readonly<Record<'cursor', string>> = {
   cursor: 'cursor-connection',
 };
@@ -368,7 +341,6 @@ function unshareTarget(
   };
 }
 
-/** The account share behind a Shared by me row, from the page's lists. */
 function rowUnshareTarget(
   entry: UnifiedPluginEntry,
   inventory: Pick<
@@ -400,12 +372,6 @@ function rowUnshareTarget(
   return null;
 }
 
-/**
- * The page Customize shows, in its content's precedence: an entry, an open
- * marketplace source, a category, the Marketplaces page, the Installed view
- * or the root list, each but an entry within its tab. Repair hides and starts
- * over when this changes (CAN-7362).
- */
 function customizeShownPageKey(page: {
   readonly entryId: string | null;
   readonly tab: CapabilityMarketplaceTabId;
@@ -423,32 +389,18 @@ function customizeShownPageKey(page: {
   return JSON.stringify([page.installed ? 'installed' : 'root', page.tab]);
 }
 
-/** Looks the bridge up when a read starts, not when the page mounts. */
 function listMcpStatuses(): Promise<McpServerStatusEntry[]> {
   return window.mcpServers.listStatus();
 }
 
-/**
- * The cleanup notice sits near the top of the list, so a Delete confirmed far
- * down the list, or one made on a detail whose close restores the list's
- * scroll position, can leave it off screen, and the deleted server has no row
- * left to lead back to Repair (CAN-7362). Call this after the detail scroll
- * restore: once the list shows, a notice reported since the list last showed
- * scrolls into view once. Notices present at mount, an older notice shown
- * again after a dismissal, and every other return keep the position. Returns
- * the ref for the notice element.
- */
 function useRevealReportedMcpCleanupNotice(
   detailEntryId: string | null,
 ): RefObject<HTMLDivElement | null> {
   const noticeRef = useRef<HTMLDivElement>(null);
   const pending = usePendingMcpDeleteCleanups();
   const notice = pending[pending.length - 1] ?? null;
-  // Reports are new objects, so one missing here is new since the list last
-  // showed. Those present at mount count as seen.
   const seenReportsRef = useRef(pending);
   useEffect(() => {
-    // A detail shows the notice itself; the list reveals it when it closes.
     if (detailEntryId !== null) return;
     if (notice !== null && !seenReportsRef.current.includes(notice))
       noticeRef.current?.scrollIntoView({ block: 'nearest' });
@@ -466,10 +418,6 @@ export function PluginsPage({
   const [query, setQuery] = useState(savedPresentation?.browse.query ?? '');
   const deferredQuery = useDeferredValue(query);
 
-  // --- Data sources (composed through existing hooks and wire contracts) ---
-  // Exactly one `useMarketplaceList` for the whole surface: the hook loads on
-  // mount and its `upsert`/`removal` mutators are per-instance, so every
-  // section is fed from here rather than mounting a second copy.
   const {
     cache,
     loading,
@@ -494,8 +442,6 @@ export function PluginsPage({
     accountConnectionsAvailable,
     accountConnectionsUnavailableReason,
   } = useMcpServerList();
-  // A sign-in's "All projects" choice claims once its account connects,
-  // whichever connector page is open (CAN-8552).
   const placementScopeKey = useDesktopSettledScopeKey();
   const placementAccounts = useMemo(
     () =>
@@ -517,7 +463,6 @@ export function PluginsPage({
     },
     onPlaced: (): void => void reloadMcpAccountProjects(),
   });
-  // Repair lists device servers by ID; an account row's device copies count.
   const mcpServerNames = useMemo(() => {
     const names = new Map<string, string>();
     for (const server of servers) {
@@ -532,9 +477,8 @@ export function PluginsPage({
     loading: curatedMcpLoading,
     error: curatedMcpError,
     refresh: refreshCuratedMcp,
+    reload: reloadCuratedMcp,
   } = useCuratedMcpServers();
-  // One Add for every harness: try one refused harness again, for an MCP
-  // server (CAN-6815) or a plugin (CAN-6816).
   const [harnessRetryError, setHarnessRetryError] = useState<string | null>(
     null,
   );
@@ -583,11 +527,9 @@ export function PluginsPage({
     (): McpServerIndexEntry[] => pickerMcpServers(servers),
     [servers],
   );
-  // --- Discovery state ---
   const [category, setCategory] = useState<string | null>(
     savedPresentation?.browse.category ?? null,
   );
-  /** Restricts discovery to the capability type selected in the peer tabs. */
   const [kindFilter, setKindFilter] = useState<Exclude<
     CapabilityMarketplaceTabId,
     'all'
@@ -596,18 +538,12 @@ export function PluginsPage({
       ? null
       : (savedPresentation?.browse.tab ?? null),
   );
-  // New Customize (CAN-6809, Labs): its own tabs, filter pills and one filter menu. Off, the
-  // page is exactly as before.
   const discoveryEnabled = useCustomizeDiscoveryEnabled();
-  // The Filter menu's harness row points at the first harness Settings
-  // still offers to connect, and hides once every harness is connected.
   const cursorHarness = useCursorHarnessState(discoveryEnabled);
   const harnessToConnect =
     cursorHarness.showCursor && !cursorHarness.cursorAvailable
       ? 'cursor'
       : undefined;
-  // New Customize (CAN-6811): an integration row shows and installs its copy
-  // for the harness new code chats use; Ollama and others read as Claude.
   const defaultHarness = useChatStore((s) =>
     s.modelDefaults?.worktreeProvider === 'codex' ? 'codex' : 'claude',
   );
@@ -615,10 +551,6 @@ export function PluginsPage({
     useCustomizeDiscoveryFilters();
   const { active: sharedWithMeActive } = useCustomizeSharedWithMe();
   const resetDiscovery = useResetCustomizeDiscovery();
-  // A saved tab, deep link or in-page jump to a tab New Customize removed
-  // (Collections, Project templates, and Agents where agents are not listed)
-  // lands on All, with Only collections or agents shown, before paint, so
-  // none opens an empty view. Marketplaces keeps its view.
   useLayoutEffect(() => {
     if (
       !discoveryEnabled ||
@@ -637,8 +569,6 @@ export function PluginsPage({
     useState<PipelineFilterValues>(
       savedPresentation?.browse.pipelineFilters ?? DEFAULT_PIPELINE_FILTERS,
     );
-  // Every filter narrows pipelines only, so they apply on the Pipelines tab
-  // alone and a choice made there never hides rows on another tab.
   const pipelineFilters =
     kindFilter === 'workflow' ? pipelineFilterValues : DEFAULT_PIPELINE_FILTERS;
   const capabilities = useCapabilities();
@@ -653,9 +583,6 @@ export function PluginsPage({
   const [selectedEntryId, setSelectedEntryId] = useState<string | null>(
     savedPresentation?.entry?.id ?? null,
   );
-  // An agent page remembers its tab only for the back arrow from one of its
-  // plugins or skills: closing the detail (a breadcrumb, a new view) or
-  // leaving the page makes the next visit a fresh one.
   useEffect(() => {
     if (selectedEntryId === null) clearAgentDetailTabRestore();
   }, [selectedEntryId]);
@@ -679,8 +606,6 @@ export function PluginsPage({
           }),
     [discoveryEnabled, marketplaceSourcesAvailable],
   );
-  // The Marketplaces tab (CAN-4262) is navigation state, not a catalog kind:
-  // it swaps the catalog for the shared source list and loads nothing else.
   const showingSources =
     kindFilter === 'sources' && marketplaceSourcesAvailable;
   const sourcesVisible = showingSources && selectedEntryId === null;
@@ -741,16 +666,12 @@ export function PluginsPage({
     }),
     [],
   );
-  // Local agents (CAN-4266): the page hosts their dialogs; a pending editor
-  // request waits here until the inventory can resolve it.
   const [agentDialog, setAgentDialog] = useState<AgentDialog | null>(null);
   const [pendingAgentEditId, setPendingAgentEditId] = useState<string | null>(
     null,
   );
   const selectedLocalAgentId =
     selectedEntryId === null ? null : localAgentIdFromEntryId(selectedEntryId);
-  // New Customize's type is a filter over one list: every type stays loaded,
-  // so picking one re-reads nothing. The old type tabs each loaded their own.
   const inventoryKind =
     discoveryEnabled && kindFilter !== 'workflow' && kindFilter !== 'sources'
       ? null
@@ -764,30 +685,21 @@ export function PluginsPage({
       (inventoryKind === null ||
         inventoryKind === 'skill' ||
         inventoryKind === 'collection'),
-    // Automations list on the All and Automations tabs only, so their catalog
-    // stays unloaded everywhere else. "Shared by me" lists no curated rows.
     curatedAutomationsEnabled:
       inventoryKind === null || inventoryKind === 'workflow',
     ownedAutomationSharesEnabled:
       ownershipAvailable &&
       (inventoryKind === null || inventoryKind === 'workflow'),
-    // Shared agents and plugin references load only where they list.
     sharedAgentsEnabled: inventoryKind === null || inventoryKind === 'agent',
     ownedAgentSharesEnabled:
       ownershipAvailable &&
       (inventoryKind === null || inventoryKind === 'agent'),
-    // Local agents also load for an open agent detail or a pending editor,
-    // so a deep link resolves whichever tab was selected before.
     localAgentsEnabled:
       inventoryKind === null ||
       inventoryKind === 'agent' ||
       selectedLocalAgentId !== null ||
       pendingAgentEditId !== null ||
       agentDialog !== null,
-    // Shared plugins also load for an open plugin detail, so an installed
-    // plugin's Shared by you finds the owner's share under any type filter
-    // (CAN-4842), and for MCP servers, whose Shared by me lists the plugin
-    // shares that match a listed server (CAN-4843).
     sharedPluginsEnabled:
       inventoryKind === null ||
       inventoryKind === 'plugin' ||
@@ -799,75 +711,41 @@ export function PluginsPage({
       inventoryKind === null || inventoryKind === 'blueprint',
   });
   const [retainedDetail, setRetainedDetail] = useState<{
-    /** The id the page was opened on; its row's id can change (CAN-9920). */
     openedId: string;
     entry: UnifiedPluginEntry;
     listingId: string;
   } | null>(null);
-  // A rename saved from an open detail's edit overlay, applied on top of the
-  // resolved entry so the breadcrumb tracks the fresh name even while the
-  // inventory row is stale or (server-filtered) missing entirely.
   const [detailNameOverride, setDetailNameOverride] = useState<{
     id: string;
     name: string;
   } | null>(null);
-  // `connect` is an Add a link or App Advisor opened, not the person's click.
   const [entryDetailIntent, setEntryDetailIntent] = useState<
     'view' | 'add' | 'connect'
   >('view');
-  // Bumped by each entry-detail navigation so a repeat visit to the entry
-  // already open remounts its detail on the default tab.
   const [entryDetailNonce, setEntryDetailNonce] = useState(0);
-  /**
-   * Entry ids behind the currently open detail: a related-item click swaps
-   * the detail in place and pushes the previous entry here so its Back
-   * affordance can restore it (CAN-2382).
-   */
   const [entryDetailStack, setEntryDetailStack] = useState<string[]>(
     savedPresentation?.entry?.stack ?? [],
   );
-  /**
-   * Pipeline to reopen when the current detail was opened from a pipeline
-   * editor's related-capability click (CAN-2382). Back on the detail
-   * restores that editor instead of stranding the user on this page.
-   */
   const [entryDetailPipelineReturn, setEntryDetailPipelineReturn] =
     useState<PipelineReturnTarget | null>(
       savedPresentation?.entry?.pipelineReturn ?? null,
     );
-  /**
-   * Whether the open detail page was reached from an installed list (the
-   * Installed strip or the Installed section), so its breadcrumb keeps the
-   * Installed level: `Customize > Installed > Skills > <name>` (CAN-3484).
-   */
   const [entryDetailFromInstalled, setEntryDetailFromInstalled] = useState(
     savedPresentation?.entry?.fromInstalled === true,
   );
-  /** Management section restored by the detail's Back control, when any. */
   const [entryDetailBrowseReturn, setEntryDetailBrowseReturn] =
     useState<CapabilityMarketplaceReturnTarget | null>(
       savedPresentation?.entry?.browseReturn ?? null,
     );
-  /**
-   * Installed skill opened by identity (the Installed Skills list or a deep
-   * link), resolved by `selectedEntry` until the projection lists it.
-   */
+  const [settingsReturnHeld, setSettingsReturnHeld] = useState(false);
+  const [entryDetailSettingsReturn, setEntryDetailSettingsReturn] =
+    useState<SettingsReturnTarget | null>(null);
   const [installedSkillDetailEntry, setInstalledSkillDetailEntry] =
     useState<UnifiedPluginEntry | null>(null);
-  /**
-   * Shared skill a deep link read by id. The shared inventory is filtered by
-   * the page's search, so it may not list the skill the link names.
-   */
   const [linkedSharedSkill, setLinkedSharedSkill] =
     useState<SharedSkillSummary | null>(null);
-  /**
-   * Advance when a detail request starts or navigation changes. Only the
-   * current request may open a detail after an asynchronous read.
-   */
   const detailSelectionGeneration = useRef(0);
-  /** Shared skill whose link read is in flight, consumed if the page closes. */
   const sharedSkillLinkInFlight = useRef<string | null>(null);
-  /** Supporting file an installed skill's deep link opens its page on. */
   const [skillDetailFilePath, setSkillDetailFilePath] = useState<{
     entryId: string;
     filePath: string;
@@ -879,11 +757,6 @@ export function PluginsPage({
         }
       : null,
   );
-  /**
-   * Installed custom skill whose edit page replaces its detail page
-   * (CAN-3485): `Customize > Installed > Skills > <name> > Edit`. Keyed by
-   * entry id, so moving to any other detail (a rename included) ends it.
-   */
   const [mcpNavigation, setMcpNavigation] = useState<{
     entryId: string;
     target: PluginMcpNavigationTarget;
@@ -894,9 +767,6 @@ export function PluginsPage({
   const searchInputRef = useRef<HTMLInputElement>(null);
   const categorySearchInputRef = useRef<HTMLInputElement>(null);
   const pageScrollRef = useRef<HTMLDivElement>(null);
-  // Whether the page has scrolled past its top. The pinned titlebar draws its
-  // bottom hairline only then: at rest the bar is just the window's top
-  // inset, and a divider there would underline nothing.
   const [pageScrolled, setPageScrolled] = useState(false);
   useEffect(() => {
     const node = pageScrollRef.current;
@@ -918,20 +788,10 @@ export function PluginsPage({
   );
   const detailPageEntryIdRef = useRef<string | null>(null);
 
-  /**
-   * Capture the browse scroll position synchronously in the opening event
-   * handler: by the time any effect runs, the detail DOM has replaced the
-   * browse content and the scroller has already clamped `scrollTop`.
-   * Related-entry hops keep the original capture, so closing a chain of
-   * details restores the pre-detail browse position.
-   */
   const captureDetailReturnScrollTop = useCallback((): void => {
     if (detailPageEntryIdRef.current !== null) return;
     detailReturnScrollTopRef.current = pageScrollRef.current?.scrollTop ?? 0;
   }, []);
-  // The Customize row clicked on the Customize home (QA, 2026-10-23): back
-  // to All at the top, in place. From a detail, a source or the installed
-  // view the page mounts fresh instead; the store sees an open category.
   useSidebarSectionRoot(
     desktopSectionRoot,
     selectedEntryId === null && !sourceDetailOpen && !installedExpanded,
@@ -939,7 +799,6 @@ export function PluginsPage({
       setQuery('');
       setCategory(null);
       setKindFilter(null);
-      // The status filter belongs to the tab being left (CAN-4838).
       setInstalledStatusFilter(null);
       scrollSectionToTop(pageScrollRef.current);
     },
@@ -961,12 +820,9 @@ export function PluginsPage({
         savedPresentation?.browse.installedStatusFilter,
       ) ?? null,
     );
-  // Held here, not in the list, so a row changed while filtered keeps its
-  // place across an entry detail page, which unmounts the list (CAN-4838).
   const [installedStatusSnapshot, setInstalledStatusSnapshot] =
     useState<InstalledStatusSnapshot>(EMPTY_INSTALLED_STATUS_SNAPSHOT);
 
-  // --- Dialog state (every dialog is an existing component) ---
   const [addMarketplaceOpen, setAddMarketplaceOpen] = useState(false);
   const [marketplaceInitialRepo, setMarketplaceInitialRepo] = useState('');
   const [mcpDialogOpen, setMcpDialogOpen] = useState(false);
@@ -974,11 +830,6 @@ export function PluginsPage({
   const [mcpEditAccount, setMcpEditAccount] =
     useState<AccountMcpConnection | null>(null);
   const [mcpRowError, setMcpRowError] = useState('');
-  // The app-wide HTTP auth default routes every server that names no handler
-  // of its own, so a kept Test result is keyed on it (CAN-7363). Settings
-  // opens above this page, and its save reaches here as a preferences update.
-  // It is null until the first read lands or fails: a Test whose key depends on
-  // it waits, so no result is kept under a default that was not read.
   const [mcpAuthDefault, setMcpAuthDefault] =
     useState<McpHttpAuthHandler | null>(null);
   useEffect((): (() => void) => {
@@ -988,7 +839,6 @@ export function PluginsPage({
         preferences.mcpHttpAuthDefaultHandler ?? DEFAULT_MCP_HTTP_AUTH_HANDLER,
       );
     const unsubscribe = subscribePreferencesUpdated((preferences): void => {
-      // An update is newer than the first read, whichever settles last.
       current = false;
       apply(preferences);
     });
@@ -998,7 +848,6 @@ export function PluginsPage({
         if (current) apply(preferences);
       })
       .catch((error: unknown): void => {
-        // Main falls back to the same default, so Test is never blocked.
         if (current) setMcpAuthDefault(DEFAULT_MCP_HTTP_AUTH_HANDLER);
         reportClientAppError(error);
       });
@@ -1007,8 +856,6 @@ export function PluginsPage({
       unsubscribe();
     };
   }, []);
-  // The row Test and Connect decisions' scope generation, status snapshot and
-  // sign-in inventory: one hook, so the golden runs the same wiring.
   const {
     statuses: mcpStatuses,
     refreshStatuses: refreshMcpStatuses,
@@ -1061,6 +908,7 @@ export function PluginsPage({
       setEntryDetailPipelineReturn(null);
       setEntryDetailFromInstalled(false);
       setEntryDetailBrowseReturn(null);
+      setEntryDetailSettingsReturn(null);
       setSkillDetailFilePath(null);
       setInstalledSkillDetailEntry(null);
       setLinkedSharedSkill(null);
@@ -1092,15 +940,8 @@ export function PluginsPage({
     results: providerConnectors,
     loading: providerConnectorsLoading,
     refresh: refreshProviderConnectors,
-  } = useProviderConnectors({
-    // The third call site. Same gate the picker uses: with no advertised
-    // connector nothing can join the read, so the Claude CLI spawn and the
-    // Codex cache parse would be paid for a discarded result.
-    enabled: curatedMcpServers.some(advertisesProviderConnector),
-  });
+  } = useProviderConnectors();
 
-  // Customize › Workflows rows run, toggle, edit and delete through the same
-  // stores and commands as the Workflows page (CAN-4845).
   const { workflowActions, pipelineLastRuns, dispatchPipelineModal } =
     useCustomizeWorkflowActions({
       pipelines: capabilityInventory.pipelines,
@@ -1113,8 +954,6 @@ export function PluginsPage({
 
   const publisherSkills = usePublisherSkills();
   const { personalOrganizationId } = useResourceContext();
-  // A shared copy's row shows Update available from the same source read as
-  // its detail (CAN-5309); unresolved sources leave the hash out.
   const shareSourceHashes = useInstalledShareSourceHashes(
     skills,
     capabilityInventory.skillCloudAccount,
@@ -1136,6 +975,30 @@ export function PluginsPage({
     [skills, shareSourceHashes],
   );
   const installedStatuses = useDesktopInstalledItemStatuses();
+  const listedMarketplaces = useSettledList(
+    loading,
+    error === null ? cache?.marketplaces : undefined,
+  );
+  const listedServers = useSettledList(
+    mcpLoading,
+    mcpError === null ? servers : undefined,
+  );
+  const listedDefaults = useMemo(
+    (): ListedDefaults | undefined =>
+      installedStatuses.state.kind === 'loading'
+        ? undefined
+        : {
+            ...(listedMarketplaces && { marketplaces: listedMarketplaces }),
+            ...(listedServers && { servers: listedServers }),
+            accountsRead: accountConnectionsUnavailableReason === undefined,
+          },
+    [
+      accountConnectionsUnavailableReason,
+      installedStatuses.state.kind,
+      listedMarketplaces,
+      listedServers,
+    ],
+  );
   const offeredHarnesses = useOfferedPluginHarnesses();
   const canAddOfficialCodex = capabilities.officialCodexPluginAdd === true;
   const splitSearchMcp =
@@ -1145,8 +1008,6 @@ export function PluginsPage({
     tab: kindFilter ?? 'all',
     query: deferredQuery,
   });
-  // A Collection installed from someone else's public link is never in the
-  // shared list: read its link once per open to offer Update (CAN-10145).
   const loadPublicCollectionShare = useCallback(
     async (remoteId: string): Promise<unknown> => {
       const response = await window.api.deepLinkResolveShare({
@@ -1173,7 +1034,6 @@ export function PluginsPage({
         marketplaces: projectDesktopMarketplaceInventory(
           marketplaces,
           installedStatuses.state,
-          // New Customize: harness rows for the tile chips.
           discoveryEnabled ? offeredHarnesses : undefined,
           canAddOfficialCodex,
         ),
@@ -1181,13 +1041,10 @@ export function PluginsPage({
         mcpServers: pickerServers,
         mcpStatuses,
         curatedMcpServers,
-        // Desktop's integration detail can still install the folded plugin
-        // (REG-3033) wherever New Customize keeps no separate plugin row.
         foldSingleKeyPlugins,
         customizeAllSearch: splitSearchMcp,
         providerConnectors: providerConnectors ?? [],
         pipelines: capabilityInventory.pipelines,
-        // An automation's own pipeline lists under it (CAN-4551).
         ownedPipelineIds: new Set(
           capabilityInventory.automationActivities.flatMap((activity) =>
             activity.ownedPipeline ? [activity.ownedPipeline.pipelineId] : [],
@@ -1202,8 +1059,6 @@ export function PluginsPage({
         localAutomations: capabilityInventory.localAutomations,
         sharedAutomations: capabilityInventory.sharedAutomations,
         curatedAutomations: capabilityInventory.curatedAutomations.rows,
-        // An owned share keeps its shared row, folded into its local copy, so
-        // "Shared by me" and direct links still resolve it.
         localAgents: capabilityInventory.localAgents,
         sharedAgents: capabilityInventory.sharedAgents,
         sharedPlugins: capabilityInventory.sharedPlugins,
@@ -1243,14 +1098,11 @@ export function PluginsPage({
       skillUpdates.project,
     ],
   );
-  // What organizations pushed to this computer's projects joins the list.
   const listedEntries = useOrganizationProvidedEntries(entries);
   const listingIds = useMemo(
     () => recordedListingIds(marketplaces),
     [marketplaces],
   );
-  // New Customize (CAN-6817): offer to add existing installs to harnesses
-  // set up after they were added.
   const harnessCatchUp = useHarnessCatchUp({
     enabled: discoveryEnabled,
     entries,
@@ -1278,8 +1130,6 @@ export function PluginsPage({
         : null,
     [capabilityInventory.viewerId, linkedSharedSkill, personalOrganizationId],
   );
-  // The detail reads its summary from this list; the inventory's copy wins
-  // once the search lists the skill again.
   const detailSharedSkills = useMemo(
     () =>
       linkedSharedSkill &&
@@ -1359,8 +1209,6 @@ export function PluginsPage({
     collectionSummaryPorts,
   );
 
-  // A collection installed from the share install review (CAN-3710) is listed
-  // before its detail opens, even when this page was already mounted.
   const refreshLocalCollections = capabilityInventory.refreshLocalCollections;
   useEffect(() => {
     const handleCollectionsChanged = (): void => {
@@ -1378,8 +1226,6 @@ export function PluginsPage({
     };
   }, [refreshLocalCollections]);
 
-  // The user's own skills, pipelines, automations and collections share
-  // through the dialogs their own pages use.
   const ownedShare = useMarketplaceOwnedShare({
     shareAction,
     onOpenAccountSettings: onOpenAccountSettings ?? noopOpenAccountSettings,
@@ -1393,9 +1239,6 @@ export function PluginsPage({
     onSharedAgentsChanged: capabilityInventory.refreshSharedAgents,
   });
   const { canShare: canShareOwned, share: shareOwned } = ownedShare;
-  // CAN-3704: one resolver per inventory snapshot. Every plugin, MCP and
-  // skill entry resolves to a target or a blocked reason, installed or not;
-  // the card, the detail and the click all read the same result.
   const resolveEntryShare = useMemo(
     () =>
       createMarketplaceEntryShareResolver({
@@ -1431,8 +1274,6 @@ export function PluginsPage({
   );
   const entryShareStates = useMemo(() => {
     const states = new Map<string, MarketplaceEntryShareState>();
-    // A linked shared skill the search hides still needs its detail's share
-    // state; it never joins the browse list.
     const shareEntries =
       linkedSharedSkillEntry &&
       !entries.some((entry) => entry.id === linkedSharedSkillEntry.id)
@@ -1447,10 +1288,6 @@ export function PluginsPage({
     return states;
   }, [canShareResolution, entries, linkedSharedSkillEntry, resolveEntryShare]);
 
-  // A newer click or unmount cancels an in-flight share. An inventory
-  // snapshot that changes mid-click (opening a detail page refreshes one)
-  // does not: the click proceeds only if the newest snapshot still resolves
-  // the entry as shareable, so it fails closed without being dropped.
   const shareRequest = useRef(0);
   const shareSnapshot = useRef(0);
   const latestEntryShareable = useRef<(entry: UnifiedPluginEntry) => boolean>(
@@ -1518,7 +1355,6 @@ export function PluginsPage({
     ],
   );
 
-  // Membership is determined before section-specific filters.
   const visibleEntries = useMemo(
     () =>
       entries.filter((entry) =>
@@ -1532,8 +1368,6 @@ export function PluginsPage({
     [visibleEntries],
   );
 
-  // Category chips can outlive the entries that produced them (a marketplace
-  // removal, a catalog refresh); drop a filter that no longer matches anything.
   useEffect(() => {
     if (
       category !== null &&
@@ -1561,9 +1395,6 @@ export function PluginsPage({
     [visibleEntries, deferredQuery, category],
   );
 
-  // Suggested follows Getting Started's role shortlist: resolved against the
-  // whole catalog (installed or not) so the role/fallback choice is stable,
-  // then stripped of anything already installed from any source.
   const suggestedNames = useMemo(() => {
     if (savedRoles === undefined) return [];
     const catalogKeys = new Set<string>();
@@ -1589,8 +1420,6 @@ export function PluginsPage({
   const [installedStatusError, setInstalledStatusError] = useState<
     string | null
   >(null);
-  // Outlives the detail page a deletion closes, and this page too: leaving
-  // Customize and coming back keeps the way to Repair (CAN-7362).
   const mcpDeleteCleanup = useMcpDeleteCleanupNotice(
     sourceClient,
     installedStatuses.state,
@@ -1650,12 +1479,6 @@ export function PluginsPage({
     [activeBrowseGroup, deferredCategoryQuery],
   );
 
-  // Manual refresh for the Pipelines tab, the one tab whose content does not
-  // stay current by itself: the curated catalog is served from a saved copy
-  // that only a forced refresh replaces. The other inventories load with the
-  // page and stay current through their mutation callbacks or existing change,
-  // focus, and account events. The ref swallows a second click that lands
-  // before the disabled state renders.
   const refreshPipelineLists = capabilityInventory.refreshPipelines;
   const curatedPipelineRefreshRef = useRef<(() => void) | undefined>(undefined);
   useEffect(() => {
@@ -1683,7 +1506,6 @@ export function PluginsPage({
     })();
   }, [refreshPipelineLists]);
 
-  // A removed row disappears once its inventory re-reads (CAN-4840).
   const refreshAfterRemoval = useCallback(
     (entry: UnifiedPluginEntry): void => {
       const ref = entry.ref;
@@ -1703,13 +1525,11 @@ export function PluginsPage({
         case 'curated-plugin':
           void reloadMarketplaces();
           return;
-        // These rows never carry an installed-items status, so they offer no
-        // removal from the row menu. A plugin-bundled skill follows its plugin
-        // (CAN-4844).
         case 'plugin-skill':
         case 'public-share':
         case 'curated-pipeline':
         case 'provider-connector':
+        case 'claude-code-mcp':
         case 'pipeline':
         case 'local-agent':
         case 'automation':
@@ -1741,9 +1561,6 @@ export function PluginsPage({
         pendingKeys: installedStatuses.pendingKeys,
         onSetStatus: installedStatuses.setStatus,
         onError: setInstalledStatusError,
-        // A row confirmation, with the copies it captured, belongs to the
-        // source it opened under: a project or account switch closes it, and
-        // no removal is offered while the source is changing (CAN-9864).
         ...(installedStatuses.sourceKey !== null
           ? {
               onUninstall: installedStatuses.uninstall,
@@ -1751,8 +1568,6 @@ export function PluginsPage({
             }
           : {}),
         onUninstalled: refreshAfterRemoval,
-        // The row's confirmation lists the linked copies it removes from
-        // this snapshot, as the detail page does (CAN-9864).
         snapshot: installedStatuses.state,
         onWarning: (message: string): void => addToast(message, 'warning'),
       }),
@@ -1771,8 +1586,6 @@ export function PluginsPage({
     refreshSharedSkills,
     refreshSharedCollections,
   } = capabilityInventory;
-  // The owner's Unshare in a Shared by me row menu, with the same
-  // follow-up as the shared detail's Unshare minus closing a detail.
   const renderRowUnshare = useCallback(
     (
       entry: UnifiedPluginEntry,
@@ -1817,7 +1630,6 @@ export function PluginsPage({
       refreshSharedCollections,
     ],
   );
-  // Existing shares list whether or not this viewer can create one now.
   const mcpSharedEntryIds = useMemo(
     () =>
       activeCatalogTab === 'app'
@@ -1881,8 +1693,6 @@ export function PluginsPage({
   const reportedResultCount = activeBrowseGroup
     ? categoryPageEntries.length
     : resultCount;
-  // Never report the search text — only whether a search is active and how
-  // many rows it produced.
   useCurrentUiStateReporter(
     'plugins.page',
     useMemo(
@@ -1901,14 +1711,9 @@ export function PluginsPage({
             : entryDetailPipelineReturn
               ? 'pipeline'
               : null,
-        // The create-mode collection editor is page-owned modal state, so
-        // App Advisor sees it like every other dialog this page can open.
         createCollectionOpen,
-        // A custom skill's edit page replaces its detail (CAN-3485).
         skillEditorOpen:
           selectedEntryId !== null && skillEditorEntryId === selectedEntryId,
-        // Local agent dialogs the page hosts (CAN-4266); ids only, never the
-        // agent's instructions or plugin configuration.
         agentDialog: agentDialog?.mode ?? null,
         agentDialogAgentId:
           agentDialog && agentDialog.mode !== 'create'
@@ -1931,7 +1736,6 @@ export function PluginsPage({
     ),
   );
 
-  // App Advisor sees the Marketplaces tab beside the legacy snapshot keys.
   const reportedSources = marketplaceSources.sources;
   useCurrentUiStateReporter(
     sourcesVisible ? 'plugins.marketplaceSources' : null,
@@ -2014,8 +1818,6 @@ export function PluginsPage({
     }),
     [currentBrowseState, selectedSourceId, sourcePluginFilters],
   );
-  // Row actions read the latest return destination without invalidating
-  // every Browse row when only the search text changes.
   const currentDetailReturnRef = useRef(currentDetailReturn);
   useLayoutEffect(() => {
     currentDetailReturnRef.current = currentDetailReturn;
@@ -2044,9 +1846,6 @@ export function PluginsPage({
       if (destination.source)
         setSourcePluginFilters(destination.source.filters);
       if (destination.focusSection === 'recommended') {
-        // The sidebar dot's click always ends at the Recommended section:
-        // filters left on can't hide it, and no scroll position saved for
-        // this page is restored over it.
         resetDiscovery();
         pendingScrollTop.current = null;
         detailReturnScrollTopRef.current = 0;
@@ -2055,10 +1854,6 @@ export function PluginsPage({
     },
     [marketplaceSourcesAvailable, resetDiscovery],
   );
-  // Scrolling records the page offset for history, but one store write per
-  // scroll event re-runs every navigation selector and rewrites the current
-  // history entry. Keep the latest offset and write it once the scroll
-  // settles, or when the page unmounts so Back/Forward still restore it.
   const pendingScrollTopRef = useRef<number | null>(null);
   const scrollWriteTimerRef = useRef<ReturnType<typeof setTimeout> | null>(
     null,
@@ -2136,9 +1931,6 @@ export function PluginsPage({
   useEffect(() => {
     if (!pendingPluginsNavigation) return;
     closePageOwnedDialogs(pendingPluginsNavigation.kind === 'restore');
-    // A `switch` rather than an if/else chain so the union stays closed: a
-    // new `PluginsNavigationIntent` kind must add its own case instead of
-    // silently inheriting the discovery reset below.
     switch (pendingPluginsNavigation.kind) {
       case 'restore':
         if (
@@ -2187,8 +1979,6 @@ export function PluginsPage({
         );
         break;
       case 'management':
-        // A fresh visit, even to the filter already applied; a restore keeps
-        // the snapshot so Back from an entry detail keeps its rows.
         setInstalledStatusSnapshot(EMPTY_INSTALLED_STATUS_SNAPSHOT);
         applyBrowseDestination(
           marketplaceManagementDestination(
@@ -2221,10 +2011,6 @@ export function PluginsPage({
         }
         break;
       case 'entry-detail': {
-        // A fresh visit, even to the agent already open: only a history
-        // restore (Back) or the page's own back arrow keeps its saved tab.
-        // The null-selection effect cannot see this, since React batches the
-        // clear and the reselect into one update.
         clearAgentDetailTabRestore();
         setEntryDetailNonce((nonce) => nonce + 1);
         setMcpNavigation(
@@ -2242,8 +2028,6 @@ export function PluginsPage({
           agentId !== null ||
           pendingPluginsNavigation.entryId.startsWith('agent:shared:')
         ) {
-          // A local agent (CAN-4266) opens on the Agents tab with no stale
-          // search narrowing it.
           setQuery('');
           setCategory(null);
           setKindFilter('agent');
@@ -2258,12 +2042,6 @@ export function PluginsPage({
         setEntryDetailIntent(
           pendingPluginsNavigation.intent === 'connect' ? 'connect' : 'view',
         );
-        // Related-item navigation from pipeline surfaces (CAN-2382). The
-        // resolved entry decides whether management closes for an inline page
-        // or remains behind a dialog-owned detail. The `from` context becomes
-        // the detail's Back target: a source entry seeds the detail stack, a
-        // source pipeline reopens its editor. The browse DOM is still mounted
-        // when this intent is consumed, so the scroll capture is still valid.
         captureDetailReturnScrollTop();
         setSelectedEntryId(pendingPluginsNavigation.entryId);
         const from = pendingPluginsNavigation.from;
@@ -2280,8 +2058,6 @@ export function PluginsPage({
             ? marketplaceManagementDestination(from.managementReturn)
             : (from.marketplace ?? null);
           setEntryDetailBrowseReturn(returnBrowse);
-          // The page unmounted while the pipeline editor was open, so the
-          // browse state behind the detail comes back through the intent.
           if (returnBrowse) {
             const normalized = normalizeMarketplaceNavigation(
               returnBrowse.tab,
@@ -2301,6 +2077,8 @@ export function PluginsPage({
             returnToEntryContext: from.returnToEntryContext,
             returnToPipeline: from.returnToPipeline,
           });
+        } else if (from?.kind === 'settings') {
+          setEntryDetailSettingsReturn(from);
         }
         break;
       }
@@ -2310,10 +2088,6 @@ export function PluginsPage({
         setInstalledStatusFilter(null);
         setInstalledExpanded(false);
         setSelectedSourceId(null);
-        // Both open discovery and differ only in the kind filter:
-        // `browse-apps` narrows to MCP apps, while `discovery` is the
-        // unfiltered browse surface and must not inherit an app-only filter
-        // (that filter hides exactly the skills and plugins its callers want).
         setQuery(
           pendingPluginsNavigation.kind === 'discovery'
             ? (pendingPluginsNavigation.searchQuery ?? '')
@@ -2345,19 +2119,8 @@ export function PluginsPage({
     marketplaceSourcesAvailable,
   ]);
 
-  // Discovery's `useSkillList()` is its own hook instance with its own cache,
-  // so a skill installed, created, imported or removed elsewhere (App Advisor,
-  // an installed skill's detail page) only
-  // reaches this projection by refreshing on the shared skills-changed event.
-  // The refresh is tracked so a sender can wait for it.
   useSkillsChangedRefresh(refreshSkillsOrThrow);
 
-  /**
-   * Entry for an installed skill opened by identity (the Installed Skills list
-   * or a deep link). That list and deep links can run ahead of this page's
-   * inventory, and publisher installs are not listed as plain skill entries,
-   * so the entry is built from the identity until the projection has it.
-   */
   const installedSkillEntry = useCallback(
     (sourceId: string, name: string): UnifiedPluginEntry => {
       const record = skills.find(
@@ -2374,12 +2137,6 @@ export function PluginsPage({
     [entries, skills],
   );
 
-  /**
-   * Open an installed skill's detail page as part of Your Installed Skills
-   * (CAN-3483): `Customize > Installed > Skills > <name>`, with Back and the
-   * Skills crumb returning to that list. `edit` opens a custom skill's edit
-   * page over that detail (CAN-3485), so Cancel lands on the detail.
-   */
   const openInstalledSkillDetail = useCallback(
     (skill: {
       sourceId: string;
@@ -2405,15 +2162,7 @@ export function PluginsPage({
     [captureDetailReturnScrollTop, installedSkillEntry],
   );
 
-  // Store-backed skill deep link (Cmd+K palette, chat artifacts, App Advisor):
-  // the pending payload survives this page's lazy mount. An installed skill
-  // opens its detail page here; a shared skill opens its shared detail.
   const pendingSkillViewer = useNavigationStore((s) => s.pendingSkillViewer);
-  // A shared skill is read by id, not from the search-filtered inventory. Its
-  // own effect keeps inventory loads from cancelling and resending the read.
-  // The link is consumed once its detail opens or its failure is shown, or
-  // dropped when the page navigated, the context or Cloud account changed,
-  // or the page closed during the read.
   const pendingSharedSkillId =
     pendingSkillViewer &&
     'kind' in pendingSkillViewer &&
@@ -2482,8 +2231,6 @@ export function PluginsPage({
   }, [closePageOwnedDialogs, openInstalledSkillDetail, pendingSkillViewer]);
   const selectEntry = useCallback(
     (selected: UnifiedPluginEntry, fromInstalled: boolean): void => {
-      // A bundled skill has no detail of its own; it opens its plugin, and
-      // does nothing once that plugin is gone from the list (CAN-4844).
       const entry =
         selected.ref.type === 'plugin-skill'
           ? entries.find(
@@ -2491,7 +2238,6 @@ export function PluginsPage({
             )
           : selected;
       if (entry === undefined) return;
-      // The user's own choice outranks a shared-skill link still being read.
       detailSelectionGeneration.current += 1;
       if (entry.ref.type === 'curated-pipeline') {
         const key = entry.ref.key;
@@ -2504,8 +2250,6 @@ export function PluginsPage({
       setEntryDetailIntent('view');
       if (entryUsesDetailPage(entry, servers)) {
         captureDetailReturnScrollTop();
-        // The Installed section lists only installed content, so a detail it
-        // opens keeps the Installed breadcrumb level just like the strip.
         setEntryDetailFromInstalled(fromInstalled || installedExpanded);
         setEntryDetailBrowseReturn(currentDetailReturnRef.current);
       }
@@ -2565,7 +2309,6 @@ export function PluginsPage({
         if (!isLocalCollectionConfig(copy) || !copy.revision)
           throw new Error('The desktop returned an incomplete copy response.');
         if (currentCollectionContext.current !== context) return;
-        // Creation is already committed. A failed refresh must never create again.
         try {
           await refreshCollectionList();
         } catch {
@@ -2577,8 +2320,6 @@ export function PluginsPage({
         if (currentCollectionContext.current === context)
           setCollectionEditor({ id: copy.id, context: collectionContextKey });
       } catch (error) {
-        // An IPC rejection cannot establish whether the non-idempotent create
-        // committed. Inventory reads alone cannot identify that outcome.
         collectionCopyReconciliation.current.add(key);
         if (currentCollectionContext.current !== context) return;
         const message =
@@ -2625,7 +2366,6 @@ export function PluginsPage({
     },
     [handleDuplicateCollection],
   );
-  // A custom skill's row menu Edit opens its edit page (CAN-3485, CAN-4844).
   const handleEditEntry = useCallback(
     (entry: UnifiedPluginEntry): void => {
       if (entry.ref.type === 'skill')
@@ -2678,9 +2418,6 @@ export function PluginsPage({
           setCollectionActionError(limits);
         } catch (error) {
           if (currentCollectionContext.current === context) {
-            // CAN-10146 R3: without the IPC wrapper, and with one piece of
-            // refresh advice: a message that already gives one (main adds
-            // its own when it made changes) gets no second.
             const message = extractIpcErrorMessage(error);
             setCollectionActionError(
               /\brefresh\b/i.test(message)
@@ -2703,17 +2440,9 @@ export function PluginsPage({
         return;
       }
       if (entry.ref.type === 'pipeline') {
-        // TODO(follow-up under CAN-4837, "Apply team-shared pipeline updates
-        // from Customize Workflows"): the existing pipeline APIs can read install
-        // provenance and the current team share, but none can re-import that
-        // share over its installed local copy. Keep this branch explicit so a
-        // pipeline update never degrades into opening details and pretending
-        // the update was applied.
         throw new Error('Pipeline updates are not available yet.');
       }
       if (entry.ref.type !== 'automation') return;
-      // The install wizard applies the update in place; a load failure
-      // rejects into the Updates failure report.
       const activityId = entry.ref.activityId;
       const activity = automationActivities.find(
         (candidate) => candidate.id === activityId,
@@ -2730,8 +2459,6 @@ export function PluginsPage({
       refreshCollectionResources,
     ],
   );
-  // A requirement chip on a multi-connection plugin card opens that
-  // integration's card (REG-3033).
   const handleOpenEntryId = useCallback(
     (entryId: string): void => {
       const target = entries.find((entry) => entry.id === entryId);
@@ -2739,13 +2466,10 @@ export function PluginsPage({
     },
     [entries, selectEntry],
   );
-  // An item created from the Add menu opens its detail, as its row would.
   const openCreatedCustomItem = useOpenCreatedCustomItem(
     entries,
     handleSelectEntry,
   );
-  // A source plugin opens the catalog entry the inventory built for it; a
-  // plugin the catalog does not list stays non-interactive.
   const sourcePluginEntry = useCallback(
     (sourceId: string, pluginKey: string): UnifiedPluginEntry | undefined => {
       const source = marketplaceSources.sources?.find(
@@ -2782,7 +2506,6 @@ export function PluginsPage({
       (entry) =>
         entry.key.toLowerCase() === pendingSourcePlugin.pluginKey.toLowerCase(),
     );
-    // A link can name a plugin by its listing, which its installed row does not.
     const entry = sourcePluginEntry(
       source.id,
       plugin?.key ?? pendingSourcePlugin.pluginKey,
@@ -2804,8 +2527,6 @@ export function PluginsPage({
     handleSelectEntry,
   ]);
 
-  // Only the shared lists, so the card handler is not rebuilt on every
-  // unrelated inventory change.
   const {
     sharedSkills,
     sharedCollections,
@@ -2833,9 +2554,6 @@ export function PluginsPage({
   );
   const handleAddEntry = useCallback(
     (entry: UnifiedPluginEntry): void => {
-      // A shared resource's Add opens the install review straight from the
-      // card (CAN-3710); the detail page is not visited first. A private
-      // share has nothing to install from here, so it opens its detail.
       const installLink = marketplaceEntryInstallLink(
         entry.ref,
         sharedInstallInventory,
@@ -2846,7 +2564,6 @@ export function PluginsPage({
           return;
         }
         if (installLink.entity === 'agent') {
-          // The card's Add confirms the revision the list read.
           const shown = sharedInstallInventory.sharedAgents.find(
             (agent) => agent.id === installLink.externalId,
           );
@@ -2885,12 +2602,32 @@ export function PluginsPage({
     ],
   );
 
+  const reloadedForSettings = useRef(entryDetailSettingsReturn);
+  useEffect(() => {
+    if (
+      entryDetailSettingsReturn === null ||
+      reloadedForSettings.current === entryDetailSettingsReturn ||
+      curatedMcpLoading ||
+      !selectedEntryId?.startsWith('mcp-catalog:') ||
+      curatedMcpServers.some(
+        ({ key }) => selectedEntryId === `mcp-catalog:${key}`,
+      )
+    )
+      return;
+    reloadedForSettings.current = entryDetailSettingsReturn;
+    void reloadCuratedMcp();
+  }, [
+    curatedMcpLoading,
+    curatedMcpServers,
+    entryDetailSettingsReturn,
+    reloadCuratedMcp,
+    selectedEntryId,
+  ]);
+
   const openDetail =
     retainedDetail?.openedId === selectedEntryId ? retainedDetail : null;
   const openRowId = openDetail?.entry.id;
   const openListingId = openDetail?.listingId;
-  // Resolved against the full projection, not `visibleEntries`: a detail
-  // surface must survive the user switching away from the MCP servers tab.
   const followedEntry = useMemo(
     () =>
       selectedEntryId === null
@@ -2907,8 +2644,6 @@ export function PluginsPage({
   );
   const foundSelectedEntry = useMemo(() => {
     if (followedEntry) return followedEntry.row;
-    // Dedupe affects browsing only. Direct shared-agent links still resolve
-    // from the unfiltered shared inventory and retain their install review.
     if (!selectedEntryId?.startsWith('agent:shared:')) return null;
     return (
       buildUnifiedPluginEntries({
@@ -2923,9 +2658,6 @@ export function PluginsPage({
       }).find((item) => item.id === selectedEntryId) ?? null
     );
   }, [followedEntry, selectedEntryId, capabilityInventory.sharedAgents]);
-  // Shared skills and collections are filtered server-side. Retain the last
-  // resolved entry so a rename that stops matching the query does not close
-  // its open detail page when the refreshed inventory omits that row.
   useEffect(() => {
     if (selectedEntryId === null) {
       setRetainedDetail(null);
@@ -2963,9 +2695,6 @@ export function PluginsPage({
       (linkedSharedSkillEntry?.id === selectedEntryId
         ? linkedSharedSkillEntry
         : null) ??
-      // A shared automation the browse inventory does not list, such as the
-      // user's own public-link-only share outside "Shared by me", still opens
-      // by id: its detail loads the share and reports the real name.
       (selectedEntryId === null
         ? null
         : (pendingSharedAutomationEntry(selectedEntryId) ??
@@ -3136,17 +2865,13 @@ export function PluginsPage({
   });
   const mcpBannerError =
     mcpRowError || mcpRowReadError || accountRequests.error;
-  // A cloud refusal's code stays out of the sentence but at hand.
   const mcpBannerErrorCode =
     mcpRowError === '' && mcpRowReadError === null && mcpBannerError !== ''
       ? accountRequests.errorCode
       : null;
 
   const mcpRowActions = useMemo((): CustomizeMcpRowActions => {
-    // Connect and Edit do not key a kept result, so the fallback is harmless.
     const authDefault = mcpAuthDefault ?? DEFAULT_MCP_HTTP_AUTH_HANDLER;
-    // The probe alone: the row keeps its outcome, and the caller refreshes the
-    // status cache separately so a failed read cannot read as a failed probe.
     const runTest = async (target: McpTestTarget): Promise<void> => {
       setMcpRowError('');
       const result = await window.mcpServers.testConnection(
@@ -3157,10 +2882,8 @@ export function PluginsPage({
     };
     return {
       formatTimestamp: formatRelativeTime,
-      // The shared row shows a thrown message verbatim.
       onError: (message) => setMcpRowError(extractIpcErrorMessage(message)),
       test: (entry) => {
-        // One decision for every reason Test is held back or offered.
         const gate = mcpRowTestEligibility(entry, mcpRowReadiness);
         if (!gate.available) return gate;
         const { target } = gate;
@@ -3221,8 +2944,6 @@ export function PluginsPage({
         if (!mcpDeviceConnectTarget(entry, servers, authDefault)) {
           const accountRow = accountRowOf(entry, servers);
           const connection = accountRow?.accountConnection;
-          // A custom connection has no catalog entry for Add to open, so its
-          // Connect and Reconnect start here. Curated rows keep their detail.
           if (accountRow && connection?.kind === 'CUSTOM') {
             if (accountPendingOf(accountRow))
               return {
@@ -3236,14 +2957,11 @@ export function PluginsPage({
                 const started = connectAccountRow(accountRow);
                 if (started.kind === 'unsupported')
                   throw new Error(started.message);
-                // Blocked starts nothing: the detail says what it waits for.
                 if (started.kind === 'blocked') handleSelectEntry(entry);
               },
             };
           }
         }
-        // A device server's sign-in decision reads the status and the sign-in
-        // state, both resolved under the current default.
         const gate = mcpRowConnectEligibility(
           entry,
           mcpRowConnectReadiness,
@@ -3252,9 +2970,7 @@ export function PluginsPage({
         if (!gate.available) return gate;
         if (gate.target === null)
           return { available: true, run: () => handleAddEntry(entry) };
-        // The sign-in read's entry for this very target, as the gate found it.
         const { target, detected: server } = gate;
-        // The scope and the saved revision this click was made under.
         const isCurrent = mcpRowConnectIsCurrent(
           mcpRowReadiness,
           latestMcpRowReadiness,
@@ -3385,8 +3101,6 @@ export function PluginsPage({
       selectedDetailPageEntryId !== null &&
       previousId !== selectedDetailPageEntryId
     ) {
-      // Entering a detail page or hopping between related details: both start
-      // reading from the top.
       if (pageScrollRef.current) pageScrollRef.current.scrollTop = 0;
     } else if (previousId !== null && selectedDetailPageEntryId === null) {
       if (pageScrollRef.current) {
@@ -3415,7 +3129,6 @@ export function PluginsPage({
     capabilityInventory.loading,
     marketplaceSources.loading,
   ]);
-  // After the scroll restores above, so the notice wins (CAN-7362).
   const mcpCleanupNoticeRef = useRevealReportedMcpCleanupNotice(
     selectedDetailPageEntryId,
   );
@@ -3429,6 +3142,7 @@ export function PluginsPage({
     setEntryDetailPipelineReturn(null);
     setEntryDetailFromInstalled(false);
     setEntryDetailBrowseReturn(null);
+    setEntryDetailSettingsReturn(null);
     setSkillDetailFilePath(null);
     setInstalledSkillDetailEntry(null);
     setLinkedSharedSkill(null);
@@ -3457,13 +3171,40 @@ export function PluginsPage({
     }
   }, [selectedSource, selectedEntry, closeEntryDetail]);
 
+  const leaveForSettings = useCallback(
+    (reason?: string): void => {
+      if (entryDetailSettingsReturn === null) return;
+      const { section, scrollTo, onceConnected } = entryDetailSettingsReturn;
+      closeEntryDetail();
+      useNavigationStore.getState().openSettings(section, {
+        scrollTo,
+        ...(reason !== undefined && onceConnected !== undefined
+          ? { loginEnded: { curatedKey: onceConnected, reason } }
+          : {}),
+      });
+    },
+    [closeEntryDetail, entryDetailSettingsReturn],
+  );
+  const returnToSettings = useCallback(
+    (): void => leaveForSettings(),
+    [leaveForSettings],
+  );
   const navigateBackFromEntryDetail = useCallback((): void => {
+    if (entryDetailSettingsReturn !== null) {
+      returnToSettings();
+      return;
+    }
     const managementReturn = entryDetailBrowseReturn;
     closeEntryDetail();
     if (managementReturn !== null) applyBrowseDestination(managementReturn);
-  }, [applyBrowseDestination, closeEntryDetail, entryDetailBrowseReturn]);
+  }, [
+    applyBrowseDestination,
+    closeEntryDetail,
+    entryDetailBrowseReturn,
+    entryDetailSettingsReturn,
+    returnToSettings,
+  ]);
 
-  // --- Local agents (CAN-4266) ---
   const {
     localAgentDefinitions,
     localAgentsLoaded,
@@ -3479,8 +3220,6 @@ export function PluginsPage({
           (agent) => agent.id === agentDialog.agentId,
         ) ?? null)
       : null;
-  // A pending editor asks for a fresh agent list: the cached one may predate
-  // an agent created elsewhere while this page held no subscription.
   const [pendingAgentEditRefreshed, setPendingAgentEditRefreshed] =
     useState(false);
   useEffect(() => {
@@ -3494,15 +3233,8 @@ export function PluginsPage({
       current = false;
     };
   }, [pendingAgentEditId, refreshLocalAgents]);
-  // A pending editor opens once that fresh load settled without an error and
-  // the inventory resolves it, exactly once: the editor seeds its fields when it opens, so
-  // a cached definition could save stale values over a newer one. A later
-  // refresh never reopens a dismissed editor, and only an inventory that
-  // settled after the fresh load leaves its detail to report it missing.
   useEffect(() => {
     if (pendingAgentEditId === null || !pendingAgentEditRefreshed) return;
-    // A failed read keeps the cached list, which may predate the agent; the
-    // request waits for a successful one (the detail offers Try again).
     if (localAgentsLoading || localAgentsError) return;
     if (
       localAgentDefinitions.some((agent) => agent.id === pendingAgentEditId)
@@ -3520,7 +3252,6 @@ export function PluginsPage({
     pendingAgentEditId,
     pendingAgentEditRefreshed,
   ]);
-  // An agent deleted elsewhere takes its editor or confirmation with it.
   useEffect(() => {
     if (
       agentDialog &&
@@ -3541,8 +3272,6 @@ export function PluginsPage({
   ]);
   const [agentDeletePending, setAgentDeletePending] = useState(false);
   const [agentDeleteError, setAgentDeleteError] = useState<string | null>(null);
-  // Electron main already recorded the rejection: show it, never record it
-  // a second time from the dialog.
   const [agentDeleteRecorded, setAgentDeleteRecorded] = useState(false);
   const agentDeleteInFlightRef = useRef(false);
   const selectedEntryForAgentDeleteRef = useRef<string | null>(null);
@@ -3557,8 +3286,13 @@ export function PluginsPage({
   const handleSaveAgent = useCallback(
     async (request: SaveAgentModelRequest): Promise<void> => {
       const saved = await saveAgent(request);
-      if (request.id === undefined)
+      if (request.id === undefined) {
+        trackProductEvent('Capability installed', {
+          capability_type: 'agent',
+          install_source: 'custom',
+        });
         openCreatedCustomItem({ kind: 'agent', agentId: saved.id });
+      }
     },
     [openCreatedCustomItem, saveAgent],
   );
@@ -3573,7 +3307,6 @@ export function PluginsPage({
         try {
           await removeAgent(agentId);
           setAgentDialog(null);
-          // The detail closes only once the agent is really gone.
           if (selectedEntryForAgentDeleteRef.current === agentId) {
             navigateBackFromEntryDetail();
           }
@@ -3591,9 +3324,6 @@ export function PluginsPage({
     },
     [navigateBackFromEntryDetail, removeAgent],
   );
-  // A Personal/organization switch takes the previous context's dialogs,
-  // including any open Share dialog, pending editor and open agent detail
-  // with it.
   useWorkspaceContextReset((): void => {
     closePageOwnedDialogs();
     setSelectedSourceId(null);
@@ -3604,10 +3334,6 @@ export function PluginsPage({
     if (ownedShare.openKind !== null) ownedShare.close();
     if (selectedLocalAgentId !== null) closeEntryDetail();
   });
-  // A Cloud sign-out or account switch invalidates shared rows outright; a
-  // retained shared detail must not survive it the way it survives a
-  // same-account filtered refresh (CAN-2779 review round 6). The latest
-  // selected entry rides in a ref so the listener registers once.
   const selectedEntryForAccountRef = useRef<UnifiedPluginEntry | null>(null);
   useEffect(() => {
     selectedEntryForAccountRef.current = selectedEntry;
@@ -3645,10 +3371,6 @@ export function PluginsPage({
     };
   }, [closeEntryDetail]);
 
-  // The curated automation catalog owns the one detail it has loaded. Keep
-  // its selection on whichever curated automation is open, however the entry
-  // was reached (a card, its Add, a deep link, or a related-item hop), and
-  // release it when the detail closes.
   const selectedCuratedAutomationKey =
     selectedEntry?.ref.type === 'curated-automation'
       ? selectedEntry.ref.key
@@ -3676,13 +3398,6 @@ export function PluginsPage({
     useNavigationStore.getState().openAutomationEdit({ activityId });
   }, []);
 
-  // Escape leaves the detail sub-page only while nothing sits above it: the
-  // shared overlay stack lets a dialog opened from inside the detail (add
-  // flows, share modal) consume Escape first instead of unmounting the page.
-  // It acts as Back, so a detail opened from an installed list returns there,
-  // and a skill's edit page returns to the skill's detail (CAN-3485). As a
-  // page layer it stays beneath a dialog that opened first, such as the
-  // install review over a detail an install just landed on (CAN-3710).
   useOverlayEscape(
     selectedDetailPageEntryId !== null,
     (): void => {
@@ -3709,12 +3424,8 @@ export function PluginsPage({
     setSelectedSourceId(null);
   };
   const openMarketplacesView = (): void => selectTypeTab('sources');
-  // The open detail's identity; its row's id can change under it (CAN-9920).
   const openedIdOf = (entry: UnifiedPluginEntry): string =>
     selectedEntryId ?? entry.id;
-  // One prop wiring for both presentations: the inline sub-page (shell-owned
-  // branches) and the dialog fallback (skill/MCP-owned branches) must stay
-  // behaviorally identical, so they render from the same closure.
   const renderEntryDetail = (
     detailEntry: UnifiedPluginEntry,
     presentation: 'modal' | 'page',
@@ -3736,6 +3447,10 @@ export function PluginsPage({
       }
       presentation={presentation}
       initialIntent={entryDetailIntent === 'view' ? 'view' : 'add'}
+      onLoginEnded={
+        entryDetailSettingsReturn?.onceConnected ? leaveForSettings : undefined
+      }
+      onHoldReturn={setSettingsReturnHeld}
       {...(canAddOfficialCodex
         ? {
             officialCodexAdd: {
@@ -3792,8 +3507,6 @@ export function PluginsPage({
       providerConnectors={providerConnectors ?? []}
       providerConnectorsLoading={providerConnectorsLoading}
       onProviderConnectorsChanged={refreshProviderConnectors}
-      // A page leaves to where it was opened from (a delete, a related
-      // navigation): the list, or the management section that opened it.
       onClose={
         presentation === 'page' ? navigateBackFromEntryDetail : closeEntryDetail
       }
@@ -3811,8 +3524,6 @@ export function PluginsPage({
             : requestedEntryId;
         if (targetId === undefined) return;
         const entryId = visibleEntryId(targetId, publisherSkills.skills);
-        // No-op while a detail page is already open; captures when a
-        // dialog-owned detail hops to a page-owned related entry.
         captureDetailReturnScrollTop();
         setEntryDetailStack((prev) =>
           detailEntry.id === entryId
@@ -3845,17 +3556,12 @@ export function PluginsPage({
       }}
       onDisplayNameChange={(name): void => {
         const displayName = marketplaceTitleCase(name);
-        // Bail out on identical content so repeated reports cannot feed a
-        // render loop through a fresh object identity.
         setDetailNameOverride((prev) =>
           prev && prev.id === detailEntry.id && prev.name === displayName
             ? prev
             : { id: detailEntry.id, name: displayName },
         );
       }}
-      // A page's breadcrumb sits right above the title, so it shows no Back
-      // (CAN-4261): leaving goes through the breadcrumb, the app's history,
-      // or `onClose` after a delete. A dialog keeps Back for its own stack.
       onNavigateBack={
         presentation === 'page'
           ? undefined
@@ -3885,8 +3591,6 @@ export function PluginsPage({
         setSkillEditorEntryId(editing ? detailEntry.id : null)
       }
       onInstalledSkillRenamed={(skill): void => {
-        // Follow the renamed skill in place, keeping the detail's Back and
-        // breadcrumb context.
         const renamed = installedSkillEntry(skill.sourceId, skill.name);
         setInstalledSkillDetailEntry(renamed);
         setSelectedEntryId(renamed.id);
@@ -3911,8 +3615,6 @@ export function PluginsPage({
       capabilityInventory.loading ||
       publisherSkills.loading) &&
     entries.length === 0;
-  // A failed local load is never shown as an empty inventory, and never
-  // hides the shared agents that did load.
   const showLocalAgentsError =
     localAgentsError !== null &&
     (kindFilter === null || kindFilter === 'agent');
@@ -3923,20 +3625,12 @@ export function PluginsPage({
   ]
     .filter((message): message is string => message !== null)
     .join('\n');
-  // Early access: every source that failed, in one notice. Sources that
-  // failed for the same reason (usually the Cloud not being set up) are named
-  // together rather than repeating the raw error once per source.
   const inventoryErrorSummary = summarizeLoadErrors([
     ...(skillsError ? [{ source: 'Skills', message: skillsError }] : []),
     ...(mcpError ? [{ source: 'MCP servers', message: mcpError }] : []),
     ...capabilityInventory.loadErrors,
   ]);
 
-  // Entity-type level of a detail page's breadcrumb (CAN-3484). It leads to
-  // the list of that type: the matching management section when the detail
-  // was reached from an installed list, otherwise the Marketplace narrowed to
-  // that type tab. The search and category are cleared so the crumb always
-  // lands on the full list; Back is what returns to the search that led here.
   const selectedEntryKindFilter = selectedEntry
     ? marketplaceTabForKind(selectedEntry.kind)
     : null;
@@ -3969,13 +3663,10 @@ export function PluginsPage({
       selectedEntryKindFilter === 'all' ? null : selectedEntryKindFilter,
     );
   };
-  // A requested curated pipeline preview (App Advisor) opens once the
-  // catalog is available here.
   const pendingCuratedPipelinePreviewKey = useNavigationStore(
     (state) => state.pendingCuratedPipelinePreviewKey,
   );
   const selectCuratedPipeline = capabilityInventory.curated?.onSelectKey;
-  // The request waits for the catalog, as it did on the Pipelines page.
   const { curatedReady } = capabilityInventory;
   useEffect(() => {
     if (
@@ -3988,8 +3679,6 @@ export function PluginsPage({
     useNavigationStore.getState().consumeCuratedPipelinePreview();
     selectCuratedPipeline(pendingCuratedPipelinePreviewKey);
   }, [curatedReady, pendingCuratedPipelinePreviewKey, selectCuratedPipeline]);
-  // A template keeps the launch on/off preference the Pipelines list's
-  // template preview owned before Workflows › Library replaced that list.
   const [curatedTemplateToggling, setCuratedTemplateToggling] = useState(false);
   const selectedCuratedTemplateId =
     capabilityInventory.curated?.selectedKey !== null &&
@@ -4027,9 +3716,6 @@ export function PluginsPage({
     setKindFilter('workflow');
   };
 
-  // A breadcrumb (entry detail or category page) needs the taller bar; the
-  // root Marketplace keeps the shared 40px so its title stays on the
-  // sidebar's Search row, which the Suggested E2E test pins.
   const titlebarHasBreadcrumb = Boolean(
     (selectedEntryUsesDetailPage && selectedEntry) ||
     sourceDetailOpen ||
@@ -4039,7 +3725,6 @@ export function PluginsPage({
     selectedEntryUsesDetailPage &&
     (selectedEntry?.ref.type === 'local-mcp' ||
       selectedEntry?.ref.type === 'curated-mcp');
-  // Repair starts with this page's device server chosen, when it lists it.
   const mcpPageServerIds = !mcpDetailShown
     ? []
     : selectedEntry?.ref.type === 'local-mcp'
@@ -4049,7 +3734,6 @@ export function PluginsPage({
           .map((connection) => connection.serverId);
   const mcpPageServerId =
     mcpPageServerIds.length === 1 ? (mcpPageServerIds[0] ?? null) : null;
-  // The margin keeps a notice scrolled into view clear of the pinned titlebar.
   const mcpCleanupNotice = mcpDeleteCleanup.notice ? (
     <div ref={mcpCleanupNoticeRef} className="scroll-mt-12">
       <McpDeleteCleanupNotice
@@ -4076,21 +3760,12 @@ export function PluginsPage({
       data-testid="page-plugins"
       data-tall-titlebar={titlebarHasBreadcrumb ? 'true' : undefined}
     >
-      {/*
-        Pinned: the page root is the only vertical scroller, so without the
-        bar staying put the breadcrumb ("Customize > Productivity", or an
-        entry's trail) scrolls away with the first screen of a long category
-        or detail page and the way back disappears with it. The pinned bar is
-        opaque and carries the bottom hairline that fades in once the page has
-        scrolled; `z-20` keeps it above the list's own stacking.
-
-        With a breadcrumb the bar is 46px rather than the shared 40px: the
-        breadcrumb keeps the sidebar's 9px top inset so it stays on the
-        sidebar controls' line, and gets the same 9px below it before the
-        divider. The page content under it pulls up by the 6px difference so
-        the category and detail headings sit exactly where the root
-        Marketplace heading sits.
-      */}
+      {entryDetailSettingsReturn?.onceConnected && !settingsReturnHeld ? (
+        <IssueTrackerConnectedReturn
+          curatedKey={entryDetailSettingsReturn.onceConnected}
+          onConnected={returnToSettings}
+        />
+      ) : null}
       <PageTitlebar
         pinned
         scrolled={pageScrolled}
@@ -4107,6 +3782,16 @@ export function PluginsPage({
               <CustomizeBreadcrumbs
                 testId="plugins-entry-detail-breadcrumbs"
                 items={[
+                  ...(entryDetailSettingsReturn
+                    ? [
+                        {
+                          key: 'settings',
+                          label: entryDetailSettingsReturn.label,
+                          testId: 'plugins-entry-detail-breadcrumb-settings',
+                          onSelect: returnToSettings,
+                        },
+                      ]
+                    : []),
                   {
                     key: 'root',
                     label: CUSTOMIZE_LABEL,
@@ -4258,9 +3943,9 @@ export function PluginsPage({
         ) : null}
       </PageTitlebar>
       <PageContent bottomInset="spacious" stack>
+        <ActionFailureBanner place="page:customize" inset="contentUnderBar" />
         {selectedEntryUsesDetailPage && selectedEntry ? (
           <div data-testid="plugins-entry-detail-page" className="-mt-1.5">
-            {/* A remount can restore the MCP detail the user left mid-delete. */}
             {mcpDeleteCleanup.notice &&
             (selectedEntry.ref.type === 'local-mcp' ||
               selectedEntry.ref.type === 'curated-mcp') ? (
@@ -4340,8 +4025,6 @@ export function PluginsPage({
             </div>
           </div>
         ) : discoveryEnabled && sourcesVisible ? (
-          // New Customize (CAN-6814): Marketplaces is its own page, opened
-          // from the Filter menu and from the old tab's links.
           <>
             {mcpCleanupNotice}
             <MarketplacesManagePage
@@ -4364,7 +4047,6 @@ export function PluginsPage({
             <div className="flex flex-col gap-0">
               <PageHeader
                 title={CUSTOMIZE_LABEL}
-                // New Customize has no subheader; each status explains itself in its menu.
                 description={
                   discoveryEnabled ? undefined : CUSTOMIZE_SECTION_SUBTITLE
                 }
@@ -4402,8 +4084,6 @@ export function PluginsPage({
               )}
             </div>
 
-            {/* Marketplace controls and results use the full shared page width,
-            matching the other top-level utility pages. */}
             <div
               className={
                 showingSources
@@ -4419,8 +4099,6 @@ export function PluginsPage({
                   onChange={(tab) => selectTypeTab(tab)}
                 />
 
-                {/* The search sits under the tabs it searches within, as the
-              page's toolbar. */}
                 {!showingSources && (
                   <CustomizeSearchRow
                     tab={activeTypeTab}
@@ -4515,6 +4193,7 @@ export function PluginsPage({
                       </Notice>
                     )}
                   </div>
+                  <GoneGlobalDefaultsNotice listed={listedDefaults} />
                   {publisherSkills.error ? (
                     <Notice
                       errorSource="publisher-skills-error"
@@ -4549,7 +4228,6 @@ export function PluginsPage({
                     </Notice>
                   )}
 
-                  {/* The parent keeps this 16px under the page search row. */}
                   <Stack gap="section">
                     <div>
                       <ErrorBanner
@@ -4604,10 +4282,7 @@ export function PluginsPage({
                           mcpError ||
                           capabilityInventory.installedInventory === 'error'
                             ? 'error'
-                            : // New Customize: an installed-items change
-                              // reloads the catalog in the background; the
-                              // rows on screen stay until it lands.
-                              (loading && !(discoveryEnabled && cache)) ||
+                            : (loading && !(discoveryEnabled && cache)) ||
                                 skillsLoading ||
                                 mcpLoading ||
                                 capabilityInventory.installedInventory ===
@@ -4820,8 +4495,6 @@ export function PluginsPage({
             </div>
           </Stack>
         )}
-        {/* Lines up with the shown column: a detail page's is centred and
-            narrower. Empty, it takes no gap. */}
         <div
           className={
             selectedDetailPageEntryId !== null
@@ -4897,6 +4570,9 @@ export function PluginsPage({
               setMarketplaceInitialRepo('');
             }}
             onComplete={async (result, isCurrent) => {
+              trackProductEvent('Marketplace added', {
+                from_skills: marketplaceInitialRepo !== '',
+              });
               await marketplaceSources.reload();
               if (!isCurrent()) return;
               setAddMarketplaceOpen(false);
@@ -4913,7 +4589,16 @@ export function PluginsPage({
           curatedEntries={curatedMcpServers}
           onClose={() => setMcpDialogOpen(false)}
           onSaved={() => refreshServers()}
-          onCreated={openCreatedCustomItem}
+          onCreated={(item) => {
+            trackProductEvent('Capability installed', {
+              capability_type: 'mcp_server',
+              install_source:
+                item.kind === 'mcp-server' && item.curatedKey !== undefined
+                  ? 'catalog'
+                  : 'custom',
+            });
+            openCreatedCustomItem(item);
+          }}
         />
       )}
 
@@ -4942,7 +4627,13 @@ export function PluginsPage({
       <AddSkillsModal
         isOpen={addSkillsOpen}
         onClose={() => setAddSkillsOpen(false)}
-        onInstalled={refreshSkills}
+        onInstalled={async () => {
+          trackProductEvent('Capability installed', {
+            capability_type: 'skill',
+            install_source: 'github',
+          });
+          await refreshSkills();
+        }}
         onAddMarketplace={handleAddMarketplaceFromSkills}
       />
 
@@ -5035,7 +4726,6 @@ export function PluginsPage({
         />
       )}
 
-      {/* Dialog-owned branches remain over the browse/management surface. */}
       {selectedEntry &&
         !selectedEntryUsesDetailPage &&
         renderEntryDetail(selectedEntry, 'modal')}

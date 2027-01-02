@@ -1,30 +1,14 @@
-/**
- * Composer menus and the plugin picker catalog over IPC (CAN-5985): the reads
- * Portal's editor and chat executors serve (`portal.editor.list_slash_commands`,
- * `portal.editor.list_invocables`, `portal.editor.resolve_invocable`,
- * `portal.chat.list_plugin_catalog`), for controllers that reach this computer
- * without Portal, such as a browser over direct Remote Control.
- *
- * Each read uses the same service as Portal's adapter. Resolving an invocable
- * writes no chat state: it prepares the row as the desktop composer does and
- * returns, with the insert text, the plugin selections that would enable it
- * and the selections they were computed from. The controller commits them
- * with the revisioned `chat.patch_tab_settings` command, which conflicts when
- * the chat's selections changed in between, exactly as Portal's executor
- * commits them.
- */
 import type { IpcMainInvokeEvent } from 'electron';
 import {
   type ChatTabPluginSelections,
   type InvocableInventoryProvider,
-  type PersistedChatTab,
   type RemoteControlEditorListInvocablesResult,
   type RemoteControlEditorListSlashCommandsPayload,
   type RemoteControlEditorSlashCommandOption,
   type RemoteControlPluginCatalog,
 } from '@canopy/desktop-shared/types';
 import { IPC_CHANNELS } from '@canopy/desktop-shared/types';
-import type { DesktopCanopyDispatcher } from '../canopy-runtime/desktop-runtime';
+import type { CanopyCallerDescriptor } from '@canopy/protocol/canopy-core';
 import { validateId } from '../lib/validation';
 import { readInvocableChatTarget } from '../remote-projection/chat-plugin-selections';
 import {
@@ -40,17 +24,15 @@ import {
   listChatInvocablesInDaemon,
   resolveChatInvocableInDaemon,
 } from '../lib/daemon-invocable-inventory-route';
-import { CanopyOperationError } from '@canopy/core-runtime';
+import {
+  CanopyOperationError,
+  canopyPermissionDeniedError,
+} from '@canopy/core-runtime';
 import { failClosedReadFallback } from '../lib/daemon-mcp-curated-route';
 
-/** One invocable resolved for a chat; nothing is written. */
 export interface EditorResolveInvocableResult {
   readonly insertText: string;
   readonly invocationKey: string;
-  /**
-   * Present when the chat does not run the item yet: the chat's own
-   * selections with the item appended, and the selections they extend.
-   */
   readonly enable?: {
     readonly projectId: string;
     readonly worktreeId: string;
@@ -61,10 +43,6 @@ export interface EditorResolveInvocableResult {
 }
 
 export interface EditorMenuRuntime {
-  readonly dispatcher: Pick<
-    DesktopCanopyDispatcher,
-    'queryChatStateForLegacyIpc'
-  >;
   readonly resolveCaller: DesktopIpcCallerResolver;
 }
 
@@ -97,34 +75,18 @@ function readProvider(value: unknown): InvocableInventoryProvider | undefined {
 
 interface ResolvedChat {
   readonly scope: InvocableChatScope;
-  readonly tab: PersistedChatTab;
+  readonly chatId: string;
+  readonly caller: CanopyCallerDescriptor;
 }
 
-async function readChatTab(
-  runtime: EditorMenuRuntime,
-  event: IpcMainInvokeEvent,
-  scope: InvocableChatScope,
-  chatId: string,
-): Promise<PersistedChatTab> {
-  const { legacyResult } = await runtime.dispatcher.queryChatStateForLegacyIpc(
-    { scope: { workspaceId: scope.projectId, worktreeId: scope.worktreeId } },
-    { caller: runtime.resolveCaller(event) },
-  );
-  const tab = legacyResult.tabsFile.tabs.find(
-    (candidate) =>
-      candidate.id === chatId && (candidate.kind ?? 'chat') === 'chat',
-  );
-  if (!tab)
-    throw new RemoteControlServiceError('not_found', 'The chat was not found.');
-  return tab;
-}
-
-/** The chat a request names, resolved to its canonical scope and tab. */
 async function resolveChat(
   runtime: EditorMenuRuntime,
   event: IpcMainInvokeEvent,
   value: unknown,
 ): Promise<ResolvedChat> {
+  const caller = runtime.resolveCaller(event);
+  if (!caller.grants.includes('core.chat.read'))
+    throw canopyPermissionDeniedError();
   const target = readInvocableChatTarget(value);
   if (!target) invalid('Invalid chat target.');
   let scope: InvocableChatScope;
@@ -150,10 +112,7 @@ async function resolveChat(
       standalone: true,
     };
   }
-  return {
-    scope,
-    tab: await readChatTab(runtime, event, scope, target.chatId),
-  };
+  return { scope, chatId: target.chatId, caller };
 }
 
 function invocableError(error: unknown): RemoteControlServiceError {
@@ -211,21 +170,17 @@ export function registerEditorMenuHandlers(runtime: EditorMenuRuntime): void {
   >(IPC_CHANNELS.editorListInvocables, async (event, payload) => {
     if (!isRecord(payload)) invalid('Invalid invocable list payload.');
     const providerType = readProvider(payload.providerType);
-    // The caller's read of its chat stays here; core-daemon assembles the
-    // menu from main's read-only facts (CAN-9911). Nothing runs in process.
     const chat = await resolveChat(runtime, event, payload.target);
-    // As before: the worktree's discovery only for a caller that may read it.
-    const caller = runtime.resolveCaller(event);
     try {
       return await listChatInvocablesInDaemon({
         scope: {
           workspaceId: chat.scope.projectId,
           worktreeId: chat.scope.worktreeId,
         },
-        chatId: chat.tab.id,
+        chatId: chat.chatId,
         readWorktreeDiscovery:
           !chat.scope.standalone &&
-          caller.grants.includes('core.worktree.read'),
+          chat.caller.grants.includes('core.worktree.read'),
         ...(providerType ? { providerType } : {}),
       });
     } catch (error) {
@@ -261,7 +216,7 @@ export function registerEditorMenuHandlers(runtime: EditorMenuRuntime): void {
           workspaceId: chat.scope.projectId,
           worktreeId: chat.scope.worktreeId,
         },
-        chatId: chat.tab.id,
+        chatId: chat.chatId,
         entryId: payload.entryId,
         ...(providerType ? { providerType } : {}),
       });
@@ -276,7 +231,7 @@ export function registerEditorMenuHandlers(runtime: EditorMenuRuntime): void {
       enable: {
         projectId: chat.scope.projectId,
         worktreeId: chat.scope.worktreeId,
-        tabId: chat.tab.id,
+        tabId: chat.chatId,
         pluginSelections: enable.pluginSelections,
         expectedPluginSelections: enable.expectedPluginSelections,
       },
@@ -288,8 +243,6 @@ export function registerEditorMenuHandlers(runtime: EditorMenuRuntime): void {
     async (event, payload) => {
       if (!isRecord(payload)) invalid('Invalid plugin catalog payload.');
       validateId(payload.projectId, 'projectId');
-      // This computer's own windows fail closed on a daemon outage; Remote
-      // Control keeps its path (CAN-9913 PR 7.11v).
       return listPluginCatalogInDaemon(
         payload.projectId,
         failClosedReadFallback(event.sender, async () => {

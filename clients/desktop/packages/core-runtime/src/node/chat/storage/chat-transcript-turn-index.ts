@@ -35,11 +35,8 @@ import { collectTurnFiles } from './transcript-projection';
 import { isTurnFileRecord } from '@canopy/protocol/turn-files';
 
 export interface IndexedTurn extends Omit<TranscriptTurnSummary, 'before'> {
-  /** Required in persisted version-12 projections, including all-zero turns. */
   outcomes: TurnOutcomeCounts;
-  /** Internal receipt correlation, including calls still in the active overlay. */
   deniedToolUseIds: string[];
-  /** Raw ordinals, including source rows of merged tool results. */
   retained: number[];
   frame: number[];
   frameTimer?: PersistedChatMessage;
@@ -49,7 +46,6 @@ export interface TranscriptTurnIndex {
   version: 12;
   committedByteLength: number;
   committedMessageCount: number;
-  /** Ended-turn projections use exactly the same display helpers as the UI. */
   turns: IndexedTurn[];
 }
 
@@ -69,9 +65,7 @@ function projectTurn(
 ): {
   turn: IndexedTurn;
   steps: Map<string, TurnOutcomeStep['outcome'] | undefined>;
-  /** What each step does, to recount recovered errors after a late receipt. */
   calls: Map<string, TurnStepCall>;
-  /** Each tools-loaded continuation's steps, for a late receipt. */
   continuationSteps: Map<
     string,
     Map<string, TurnOutcomeStep['outcome'] | undefined>
@@ -82,8 +76,6 @@ function projectTurn(
     row.blocks.some((block) => block.type === 'turn_timer'),
   );
   const frameTimer: PersistedChatMessage | undefined =
-    // A lone historical prompt provides no evidence of agent activity. Adding
-    // a frame timer would turn it into a phantom running (or completed) turn.
     !hasTimer && rows.length > 1 && rows[0].role === 'user'
       ? {
           id: `${rows[0].id}-implicit-turn-timer`,
@@ -101,8 +93,6 @@ function projectTurn(
       : undefined;
   const rendered = groupIntoTurns(
     mergeToolResults(
-      // Display folds some runs into the turn they follow; the index keeps
-      // the placement it has always used (see `indexOrder`).
       reorderMessagesForDisplay(frameTimer ? [...rows, frameTimer] : rows, {
         indexOrder: true,
       }),
@@ -128,15 +118,11 @@ function projectTurn(
       )
         retainedIds.add(block.result.messageId);
     }
-  // Questions can outlive completion and optimistic answer reservations. Keep
-  // their source rows; the existing renderer filters settled/dismissed cards.
   for (const row of rows)
     if (
       row.blocks.some((block) => block.type === 'text' && block.asyncQuestion)
     )
       retainedIds.add(row.id);
-  // A collapsed turn keeps its visuals, so keep the rows that render one: the
-  // owning result and the call it answers.
   const recognizedDispatchToolUseIds = new Set(
     rows.flatMap((row) =>
       row.blocks.flatMap((block) =>
@@ -177,8 +163,6 @@ function projectTurn(
         )
       )
         retainedIds.add(row.id);
-  // A tools-loaded continuation shows as its own turn in this span; keep its
-  // own projection, and its answer, for when its rows are compacted.
   const continuations: Record<string, TranscriptTurnContinuation> = {};
   const continuationSteps = new Map<
     string,
@@ -278,11 +262,6 @@ function projectTurn(
   };
 }
 
-/**
- * Stream the raw source one turn at a time; never hydrate the whole chat.
- * Retain only compact eligible-step states after each turn so a later receipt
- * can update its explicit owner without retaining the owner's messages.
- */
 export async function buildTurnIndex(
   source: AsyncIterable<PersistedChatMessage> | Iterable<PersistedChatMessage>,
   start = 0,
@@ -318,7 +297,6 @@ export async function buildTurnIndex(
       finish(true);
       ordinal += rows.length;
       rows = [];
-      // Let IPC and cancellation callbacks run between completed turns.
       await new Promise<void>((resolve) => setImmediate(resolve));
     }
     for (const block of message.blocks) {
@@ -336,7 +314,6 @@ export async function buildTurnIndex(
       const value = projected.get(owner);
       if (!value) continue;
       value.turn.deniedToolUseIds = Array.from(ids);
-      // The step is the prompt's own, or one of its continuations'.
       const toolUseId = block.toolUseId;
       const continuation = Array.from(value.continuationSteps).find(
         ([, steps]) => steps.has(toolUseId),
@@ -359,7 +336,6 @@ export async function buildTurnIndex(
       if (previous !== undefined) targetOutcomes[previous] -= 1;
       targetOutcomes.blocked += 1;
       target.steps.set(toolUseId, 'blocked');
-      // A blocked step is neither an error nor a success any more.
       const recovered = countTurnRecoveredFailures(target.calls, target.steps);
       if (recovered > 0) target.projection.recoveredFailed = recovered;
       else delete target.projection.recoveredFailed;

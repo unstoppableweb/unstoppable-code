@@ -15,26 +15,10 @@ import {
   CanopyQueryRetryDirectiveSchema,
 } from '../shared';
 
-/*
- * `core.worktree.branchNaming.run` (CAN-9912 L6): runs automatic task branch
- * naming (`worktree:schedule-task-branch-naming`) on `core-daemon`. Restricted
- * to the launching desktop's proven peer.
- *
- * Portable boundary: carries workspace/worktree/chat/repo IDs, task text, and
- * optional preference overrides; never host paths, credentials, or Electron
- * handles. The daemon inspects worktree branches, deduplicates concurrent runs
- * per worktree, generates a sanitized branch name via its structured helper
- * host (`branch_naming`) or reuses an existing sibling branch in multi-repo
- * worktrees, checks local and remote conflicts, renames the checkout(s), and
- * commits the W5 worktree branch update.
- */
-
-/** Only the launching desktop's proven peer holds it. */
 export const CORE_WORKTREE_BRANCH_NAMING_GRANTS = {
   run: 'core.worktree.branchNaming.run',
 } as const;
 
-/** Request-scoped cancellation notification for `core.worktree.branchNaming.run`. */
 export const CORE_WORKTREE_BRANCH_NAMING_RUN_CANCEL =
   'core.worktree.branchNaming.run.cancel';
 
@@ -74,7 +58,6 @@ export const CoreWorktreeBranchNamingRunParamsSchema = z.strictObject({
   chatId: ID.optional(),
   selectedRepoId: ID.optional(),
   text: TASK_TEXT,
-  /** Optional explicit model override; defaults to daemon preferences. */
   model: MODEL.optional(),
   thinkingLevel: z.enum(THINKING_LEVELS).optional(),
   instructions: INSTRUCTIONS.optional(),
@@ -111,7 +94,6 @@ export const CORE_WORKTREE_BRANCH_NAMING_INSTRUCTION_DEFINITIONS =
       domain: 'worktree',
       version: 1,
       placement: 'core-only',
-      // A model call + branch rename is never replayed automatically.
       idempotency: 'none',
       requiredGrants: [CORE_WORKTREE_BRANCH_NAMING_GRANTS.run],
       params: CoreWorktreeBranchNamingRunParamsSchema,

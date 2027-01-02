@@ -6,11 +6,6 @@ import { recommendedConnectorsHintSeen } from '@/lib/recommendedConnectorsHint';
 import { SettingsRow } from './SettingsLayout';
 import { useTipsToShowAgain } from './show-tips-again';
 
-/**
- * "Show tips again" (CAN-4904): brings back every onboarding tip the user
- * dismissed, on this desktop and in Portal sessions it serves. Shows only
- * once a contextual tip or the plan hint has been retired.
- */
 export function ShowTipsAgainRow(): JSX.Element | null {
   const tips = useTipsToShowAgain();
   const reset = useOnboardingTipsStore((state) => state.reset);
@@ -25,7 +20,6 @@ export function ShowTipsAgainRow(): JSX.Element | null {
     try {
       await reset();
       await resetPlanModeHint();
-      // The recommended tools hint shows once per project (CAN-8460).
       recommendedConnectorsHintSeen().clear();
     } catch {
       setError("Couldn't bring the tips back. Try again.");

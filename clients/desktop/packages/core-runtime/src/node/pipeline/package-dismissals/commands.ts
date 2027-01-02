@@ -15,9 +15,7 @@ import {
 } from './store';
 
 export interface PipelinePackageDismissalHost {
-  /** The data root the store lives under; never taken from a caller. */
   readonly dataRoot: string;
-  /** Optional warning sink for refused saves against newer/unreadable stores. */
   readonly warn?: (message: string) => void;
 }
 

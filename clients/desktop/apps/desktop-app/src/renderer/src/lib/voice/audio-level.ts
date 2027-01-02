@@ -1,13 +1,6 @@
-/** Quieter than this reads as silence (room noise, a fan). */
 const FLOOR_DB = -55;
-/** Louder than this reads as a full bar (raised voice, close to the mic). */
 const CEILING_DB = -18;
 
-/**
- * How loud a chunk of 16-bit little-endian mono PCM is, from 0 (silence) to
- * 1 (loud speech), for a live waveform. Loudness is heard on a log scale, so
- * the RMS is mapped through decibels between a noise floor and a ceiling.
- */
 export function pcm16Level(buffer: ArrayBuffer): number {
   const samples = Math.floor(buffer.byteLength / 2);
   if (samples === 0) return 0;

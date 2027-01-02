@@ -43,13 +43,11 @@ import {
 } from '../../../storage/owner-records';
 import { damagedCopyPath } from '../../damaged-copies';
 
-/** A write's admission claim: the namespace, the writer and its module (CAN-5092). */
 export interface StoredPipelineInstallClaim {
   readonly namespace: 'pipeline_definitions';
   readonly writer: StorageWriterPrincipal;
   readonly module: string;
   readonly ownership?: readonly StorageOwnershipRow[];
-  /** The writing host's own OS, which decides the platform-scoped rows (CAN-7524). */
   readonly platform?: StorageHostPlatform;
 }
 
@@ -59,7 +57,6 @@ export interface StoredPipelineLockOptions {
   readonly timeoutMessage: string;
 }
 
-/** The owner lock both hosts take over the same lock files (core-platform's). */
 export interface StoredPipelineLock {
   ensurePrivateLockDirectorySync(directory: string): void;
   withOwnerLockFileSync<T>(
@@ -69,81 +66,52 @@ export interface StoredPipelineLock {
   ): T;
 }
 
-/**
- * What a host supplies to the portable definitions store (CAN-5092): its
- * folders, its writer lock, and every write into the user definitions
- * folder, so the store reads no process-global root, makes no platform
- * decision and writes nothing itself.
- */
 export interface PipelineDefinitionStoreEnvironment {
-  /** The user definitions folder, `<data>/pipelines`. */
   userPipelinesDir(): string;
-  /** The user definitions index, `<data>/pipelines/index.json`. */
   userPipelineIndexPath(): string;
-  /** The bundled definitions folder, read only. */
   bundledPipelinesDir(): string;
-  /**
-   * Runs `operation` holding the cross-process writer lock,
-   * `<data>/locks/pipeline-definitions/writer.lock`, the one every host
-   * takes; throws `options.timeoutMessage` when it stays held.
-   */
   withWriterLock<T>(operation: () => T, options: StoredPipelineLockOptions): T;
-  /**
-   * Installs `data` as `fileName` in the user definitions folder,
-   * atomically and durably, admitted by `claim`. An installed file whose
-   * folder flush failed rejects with a storage outcome-unknown error.
-   */
   installUserFile(
     fileName: string,
     data: string,
     claim: StoredPipelineInstallClaim,
   ): void;
-  /** Removes `fileName` from the user definitions folder. */
   removeUserFile(fileName: string): void;
-  /** Flushes the user definitions folder. */
   flushUserDirectory(): void;
-  /** Creates the user definitions folder; false when it can't. */
   ensureUserDirectory(): boolean;
-  /** Prunes the index's damaged copies past the newest five. */
   pruneDamagedIndexCopies(): void;
-  /** The principal a write claims outside a writer context. */
   defaultWriter(): StorageWriterPrincipal;
-  /**
-   * The host's own OS, which a write with no writer context claims; absent,
-   * the install supplies it (CAN-7524).
-   */
   defaultPlatform?(): StorageHostPlatform;
-  /** The module a write claims for admission. */
   readonly writerModule: string;
-  /**
-   * The definitions row's owner record (CAN-7690). Every write reads it under
-   * the writer lock and is refused when it names another owner or can't be
-   * read; with no record, the compiled ownership table decides.
-   */
   ownerFlipRecordPath?(): string;
-  /**
-   * Whether this host's writes stamp the index with
-   * {@link PIPELINE_DEFINITIONS_INDEX_VERSION} (CAN-9910): only the
-   * definitions' owner, the daemon, does, so a build from before the flip,
-   * which refuses to write an index above version 1, never writes beside it.
-   */
   readonly claimsIndexVersion?: boolean;
 }
 
-/**
- * The newest definitions index format this build reads and writes
- * (CAN-9910). Version 2 is version 1 stamped by the daemon once it owns the
- * definitions: every earlier build still reads it but refuses to write it,
- * so an older CLI or app left on the machine can't change a workflow behind
- * the daemon's back. A later format refuses here the same way.
- */
 export const PIPELINE_DEFINITIONS_INDEX_VERSION = 2;
 
-function safeReadFile(filePath: string): string | null {
+function safeReadFile(
+  filePath: string,
+  strict?: 'index' | 'document',
+): string | null {
   try {
     return readFileSync(filePath, 'utf-8');
-  } catch {
-    return null;
+  } catch (error) {
+    if (!strict) return null;
+    const code =
+      typeof error === 'object' && error && 'code' in error
+        ? error.code
+        : undefined;
+    if (strict === 'index') {
+      if (code === 'ENOENT') return null;
+      throw error;
+    }
+    if (code === 'ERR_STRING_TOO_LONG' || code === 'ERR_FS_FILE_TOO_LARGE')
+      throw new Error('Workflow document is too large to read.');
+    if (code === 'ENOENT' || code === 'ENOTDIR')
+      throw Object.assign(new Error('Workflow changed during read.'), {
+        code: 'ESTALE',
+      });
+    throw error;
   }
 }
 
@@ -179,16 +147,11 @@ export type StoredPipelineWriteResult<T> =
       readonly ok: false;
       readonly reason: StoredPipelineWriteRefusal;
       readonly message: string;
-      /** For `owner_moved`: the owner that keeps the definitions now. */
       readonly owner?: StorageTransitionOwner;
     };
 
 export type StoredPipelineInfo = PipelineInfo & { readonly revision: number };
 
-/**
- * Atomic index marker tying a committed user-pipeline revision and its exact
- * YAML digest to the keyed write that installed it (CAN-8244 phase 01h3).
- */
 export interface StoredPipelineCommitMarker {
   readonly revision: number;
   readonly commitToken: string;
@@ -212,12 +175,10 @@ export interface StoredPipelinePrepareContext {
 }
 
 export interface StoredPipelineWriteOptions {
-  /** Trusted host precondition checked before publication under the writer lock. */
   readonly prepare?: (
     id: string,
     context: StoredPipelinePrepareContext,
   ) => StoredPipelineWriteResult<() => void>;
-  /** Trusted host effect that must succeed under the writer lock. */
   readonly finalize?: (
     saved: StoredPipelineInfo,
     previousName: string | undefined,
@@ -247,21 +208,12 @@ type IndexRead =
   | { status: 'damaged'; bytes: string; rebuilt: RawIndex }
   | { status: 'unreadable'; code: string };
 
-/**
- * The principal a host's writes claim and the rows that decide them
- * (CAN-5092), for pipeline_definitions and its lock only. The rows the
- * caller passes decide, so only trusted composition may pass them: tests
- * now, the daemon at the flip. check:daemon-writer-boundary refuses any
- * other production caller of `withStoredPipelineWriter`.
- */
 export interface StoredPipelineWriterContext {
   readonly writer: StorageWriterPrincipal;
   readonly ownership: readonly StorageOwnershipRow[];
-  /** The writing host's own OS, which decides the platform-scoped rows. */
   readonly platform: StorageHostPlatform;
 }
 
-/** A stored definition's index entry and raw text, read for core. */
 export type StoredPipelineDocumentRead =
   | { kind: 'missing' }
   | { kind: 'unreadable'; message: string }
@@ -283,27 +235,15 @@ export type StoredPipelineDocumentState =
   | { readonly kind: 'unlisted'; readonly rawContent: string }
   | { readonly kind: 'unreadable'; readonly message: string };
 
-/** The definitions store's API, one instance per host (CAN-5092). */
 export interface PipelineDefinitionStore {
   readonly readStoredPipelineIndexStatus: () => StoredPipelineIndexStatus;
-  /**
-   * Runs `run` with `context` as the store's writer. The context holds only
-   * while `run` executes synchronously, so `run` must finish its writes before
-   * it returns; work it leaves for later runs without the context.
-   */
   readonly withStoredPipelineWriter: <T>(
     context: StoredPipelineWriterContext,
     run: () => T,
   ) => T;
-  /** Runs a synchronous definition or sidecar write under the shared lock. */
   readonly withStoredPipelineDefinitionLock: <T>(
     run: () => StoredPipelineWriteResult<T>,
   ) => StoredPipelineWriteResult<T>;
-  /**
-   * Runs `run` with user id lookups sharing one read of the index (CAN-7087).
-   * The snapshot holds only while `run` executes synchronously, and a write
-   * through the store drops it.
-   */
   readonly withStoredPipelineIndexSnapshot: <T>(run: () => T) => T;
   readonly findStoredUserPipelineIdByFilename: (
     filename: string,
@@ -313,41 +253,23 @@ export interface PipelineDefinitionStore {
   readonly getStoredPipelineBySource: (
     source: 'bundled' | 'user',
     id: string,
+    strict?: boolean,
   ) => IPCResult<PipelineData>;
-  /** A stored definition's index entry, without reading its file. */
   readonly getStoredPipelineIndexEntry: (
     id: string,
     source: 'user' | 'bundled',
   ) => PipelineIndexEntry | null;
-  /**
-   * Read one stored definition by source, or by id with user before bundled.
-   * Unlike the IPC readers, a missing entry is told apart from an unreadable
-   * file, and the text is returned unparsed.
-   */
   readonly readStoredPipelineDocument: (
     id: string,
     source?: 'user' | 'bundled',
   ) => StoredPipelineDocumentRead;
-  /** Inspect the user document for recovery without locking or writing. */
   readonly inspectStoredPipelineDocument: (
     id: string,
   ) => StoredPipelineDocumentState;
-  /** Remove only an unlisted document whose bytes still match under the writer lock. */
   readonly removeUnlistedStoredPipelineDocument: (
     id: string,
     expectedSha256: string,
   ) => StoredPipelineWriteResult<{ readonly removed: boolean }>;
-  /**
-   * Restore `previousBytes` on disk only while the index entry is still at
-   * `expectedRevision` and the YAML file holds `expectedInterruptedSha256`.
-   */
-  readonly restoreStoredPipelineDocumentBytesIfRevision: (
-    id: string,
-    expectedRevision: number,
-    expectedInterruptedSha256: string,
-    previousBytes: string,
-  ) => StoredPipelineWriteResult<{ readonly restored: boolean }>;
-  /** Presence for publish checks; damaged or unreadable state fails closed. */
   readonly readStoredPipelinePresence: (
     id: string,
   ) => 'present' | 'absent' | 'unreadable';
@@ -364,39 +286,23 @@ export interface PipelineDefinitionStore {
     input: PipelineSaveInput,
     trustedCreate?: { id: string },
   ) => IPCResult<StoredPipelineInfo>;
-  /** Persist the author-side cloud link beside a stored user pipeline. */
   readonly writeStoredPipelineRemoteMetadata: (
     id: string,
     remote: ShareRemoteMetadata,
   ) => IPCResult<PipelineInfo>;
-  /** Clear every stored user pipeline linked to the deleted cloud share. */
   readonly clearStoredPipelineRemoteMetadataByRemoteId: (
     remoteId: string,
   ) => IPCResult<number>;
-  /**
-   * The core writer's share link: never replaces a link with an older one,
-   * and keeps a refusal's reason and owner.
-   */
   readonly setStoredPipelineRemoteLink: (
     id: string,
     remote: ShareRemoteMetadata,
   ) => StoredPipelineWriteResult<PipelineInfo>;
-  /** The core writer's clear by remote id, keeping a refusal's reason and owner. */
   readonly clearStoredPipelineRemoteLinks: (
     remoteId: string,
   ) => StoredPipelineWriteResult<number>;
-  /**
-   * Every user pipeline's share link by id. An index that can't be read is
-   * refused rather than read as having no links.
-   */
   readonly readStoredPipelineRemoteLinks: () => StoredPipelineWriteResult<
     ReadonlyMap<string, ShareRemoteMetadata>
   >;
-  /**
-   * The stored revision of a user pipeline, `bundled` for a bundled id, or
-   * `null` when neither store has it. Writes check the expected revision
-   * again under the cross-process writer lock.
-   */
   readonly readStoredPipelineRevision: (
     id: string,
   ) => { source: 'user'; revision: number } | { source: 'bundled' } | null;
@@ -413,14 +319,12 @@ export interface PipelineDefinitionStore {
     readonly updated: number;
     readonly rebuilt: boolean;
   }>;
-  /** Stamps the index with this build's format where this host claims it. */
   readonly claimStoredPipelineIndexVersion: () => StoredPipelineWriteResult<{
     readonly claimed: boolean;
   }>;
   readonly duplicateStoredPipeline: (id: string) => IPCResult<PipelineInfo>;
 }
 
-/** The pipeline definitions store over `env`; one instance per host. */
 export function createPipelineDefinitionStore(
   env: PipelineDefinitionStoreEnvironment,
 ): PipelineDefinitionStore {
@@ -459,7 +363,6 @@ export function createPipelineDefinitionStore(
     return isPathInside(userDirPath, filePath) ? filePath : null;
   }
 
-  /** A path's name in the user definitions folder; refuses any other path. */
   function userFileName(filePath: string): string {
     const resolved = path.resolve(filePath);
     if (path.dirname(resolved) !== path.resolve(env.userPipelinesDir()))
@@ -468,15 +371,22 @@ export function createPipelineDefinitionStore(
   }
 
   function isRegularFile(filePath: string, failOnUnreadable = false): boolean {
+    let regular = false;
     try {
-      const regular = statSync(filePath).isFile();
-      if (failOnUnreadable && !regular)
-        throw new Error(`Workflow document is not a regular file: ${filePath}`);
-      return regular;
+      regular = statSync(filePath).isFile();
     } catch (error) {
-      if (failOnUnreadable && errorCode(error) !== 'ENOENT') throw error;
-      return false;
+      const code = errorCode(error);
+      if (!failOnUnreadable || code === 'ENOENT') return false;
+      if (
+        !['ELOOP', 'ENAMETOOLONG', 'EINVAL', 'ERR_INVALID_ARG_VALUE'].includes(
+          code,
+        )
+      )
+        throw error;
     }
+    if (failOnUnreadable && !regular)
+      throw new Error(`Workflow document is not a regular file: ${filePath}`);
+    return regular;
   }
 
   function pipelineDocumentIdentity(filePath: string): string | null {
@@ -557,7 +467,6 @@ export function createPipelineDefinitionStore(
 
     const curatedOrigin = parseCuratedOrigin(value.curatedOrigin);
     const remote = parseShareRemoteMetadata(value.remote);
-    // The cached step count lets list reads skip reparsing each definition.
     const stepCount =
       typeof value.stepCount === 'number' &&
       Number.isInteger(value.stepCount) &&
@@ -619,7 +528,6 @@ export function createPipelineDefinitionStore(
       : { ok: false, reason, message, owner };
   }
 
-  /** A file's text, or the code of the error that kept it from being read. */
   function readTextFile(
     filePath: string,
   ): { readonly text: string } | { readonly code: string } {
@@ -630,10 +538,6 @@ export function createPipelineDefinitionStore(
     }
   }
 
-  /**
-   * The refusal for a write whose writer the definitions row's owner record
-   * doesn't name (CAN-7690); undefined when the write may go ahead.
-   */
   function ownerRefusal(): ReturnType<typeof refused> | undefined {
     const recordPath = env.ownerFlipRecordPath?.();
     if (recordPath === undefined) return undefined;
@@ -654,7 +558,7 @@ export function createPipelineDefinitionStore(
       : refused('owner_moved', decision.message, decision.owner);
   }
 
-  function readRawIndex(): IndexRead {
+  function readRawIndex(inspectedId?: string): IndexRead {
     const read = readTextFile(userPipelineIndexPath());
     if (!('text' in read))
       return read.code === 'ENOENT'
@@ -686,7 +590,11 @@ export function createPipelineDefinitionStore(
       Array.isArray(value) ||
       !Array.isArray(value.pipelines)
     ) {
-      return { status: 'damaged', bytes, rebuilt: rebuildIndexFromDocuments() };
+      return {
+        status: 'damaged',
+        bytes,
+        rebuilt: rebuildIndexFromDocuments(inspectedId),
+      };
     }
     const { pipelines, ...rest } = value;
     return { status: 'ok', raw: { rest, entries: pipelines }, bytes };
@@ -734,16 +642,17 @@ export function createPipelineDefinitionStore(
     return count;
   }
 
-  function rebuildIndexFromDocuments(): RawIndex {
+  function rebuildIndexFromDocuments(inspectedId?: string): RawIndex {
     const entries: PipelineIndexEntry[] = [];
     for (const file of readdirSync(env.userPipelinesDir(), {
       withFileTypes: true,
     })) {
       if (!file.isFile() || !/^[A-Za-z0-9_-]+\.yaml$/.test(file.name)) continue;
       const id = file.name.slice(0, -5);
+      if (inspectedId !== undefined && id !== inspectedId) continue;
       if (!isSafePipelineId(id)) continue;
       const filePath = path.join(env.userPipelinesDir(), file.name);
-      const loaded = loadPipelineFromFile(filePath);
+      const loaded = loadPipelineFromFile(filePath, id === inspectedId);
       if (!loaded.success || !loaded.data) continue;
       const stepCount = recoverableStepCount(loaded.data);
       if (stepCount === null) continue;
@@ -759,9 +668,6 @@ export function createPipelineDefinitionStore(
         description:
           typeof content.description === 'string' ? content.description : '',
         icon: '',
-        // CAN-5239: a document has no install date, and its mtime is only
-        // the last edit. The rebuilt row's date stays unknown, as do later
-        // saves of it.
         createdAt: '',
         updatedAt: modified,
         revision: 1,
@@ -797,9 +703,6 @@ export function createPipelineDefinitionStore(
     return readRawIndex().status;
   }
 
-  // CAN-7087: inside withStoredPipelineIndexSnapshot, user id lookups share
-  // one read of the index. Any write through the store drops it. The bundled
-  // index is read once per snapshot too; the store never writes it.
   let indexSnapshotDepth = 0;
   let indexSnapshot: ReadonlyMap<string, PipelineIndexEntry> | undefined;
   let bundledIndexSnapshot: PipelineIndex | undefined;
@@ -818,25 +721,17 @@ export function createPipelineDefinitionStore(
   }
 
   function findUserEntry(id: string): PipelineIndexEntry | undefined {
-    // A write in progress reads its own changes.
     if (indexSnapshotDepth === 0 || writerLockDepth > 0)
       return readIndex().pipelines.find((p) => p.id === id);
-    // Visible entries have unique ids, so the map keeps `find`'s match.
     indexSnapshot ??= new Map(
       readIndex().pipelines.map((entry) => [entry.id, entry]),
     );
     const entry = indexSnapshot.get(id);
-    // A copy, as a fresh read gives each caller.
     return entry === undefined ? undefined : structuredClone(entry);
   }
 
   let writerContext: StoredPipelineWriterContext | undefined;
 
-  /**
-   * Runs `run` with `context` as the store's writer. The context holds only
-   * while `run` executes synchronously, so `run` must finish its writes before
-   * it returns; work it leaves for later runs without the context.
-   */
   function withStoredPipelineWriter<T>(
     context: StoredPipelineWriterContext,
     run: () => T,
@@ -850,7 +745,6 @@ export function createPipelineDefinitionStore(
     }
   }
 
-  /** Refuses a writer context the rows don't admit, before anything is touched. */
   function assertWriterContext(): void {
     if (writerContext)
       assertAdmittedWriter(
@@ -885,12 +779,6 @@ export function createPipelineDefinitionStore(
     }
   }
 
-  /**
-   * A removed document persists only with its folder. Without the flush, power
-   * loss could bring back a copy an install rollback removed after its record
-   * is gone (CAN-5678). A failed flush leaves the removal made but unconfirmed,
-   * which is logged, as for a write.
-   */
   function flushRemovedDocuments(): void {
     const directory = env.userPipelinesDir();
     try {
@@ -932,7 +820,6 @@ export function createPipelineDefinitionStore(
     }
   }
 
-  /** The index's bytes, stamped with this build's format where it claims it. */
   function serializeIndex(raw: RawIndex): string {
     return JSON.stringify(
       {
@@ -947,12 +834,6 @@ export function createPipelineDefinitionStore(
     );
   }
 
-  /**
-   * Stamps the index with this build's format where this host claims it
-   * (CAN-9910), creating an empty one if there is none, so earlier builds
-   * refuse to write from then on. Nothing is written where the index already
-   * carries it or this host doesn't claim it.
-   */
   function claimStoredPipelineIndexVersion(): StoredPipelineWriteResult<{
     readonly claimed: boolean;
   }> {
@@ -1092,10 +973,6 @@ export function createPipelineDefinitionStore(
       : { success: false, error: result.message };
   }
 
-  /**
-   * Inside an index snapshot the parsed bundled index is shared by every
-   * reader, so callers must not mutate it. `findBundledEntry` hands out copies.
-   */
   function readBundledIndex(): PipelineIndex {
     if (indexSnapshotDepth === 0) return readBundledIndexFromDisk();
     bundledIndexSnapshot ??= readBundledIndexFromDisk();
@@ -1105,20 +982,18 @@ export function createPipelineDefinitionStore(
   function findBundledEntry(id: string): PipelineIndexEntry | undefined {
     const entry = readBundledIndex().pipelines.find((p) => p.id === id);
     if (entry === undefined || indexSnapshotDepth === 0) return entry;
-    // A copy, as a fresh read gives each caller.
     return structuredClone(entry);
   }
 
-  function readBundledIndexFromDisk(): PipelineIndex {
+  function readBundledIndexFromDisk(strict = false): PipelineIndex {
     const raw = safeReadFile(
       path.join(env.bundledPipelinesDir(), 'index.json'),
+      strict ? 'index' : undefined,
     );
     if (raw) {
       try {
         return JSON.parse(raw) as PipelineIndex;
-      } catch {
-        /* corrupt */
-      }
+      } catch {}
     }
     return { pipelines: [] };
   }
@@ -1149,12 +1024,25 @@ export function createPipelineDefinitionStore(
     return null;
   }
 
+  function strictUserEntry(id: string): PipelineIndexEntry | undefined {
+    const read = readRawIndex(id);
+    if (read.status === 'unreadable')
+      throw Object.assign(new Error('The workflow index is unavailable.'), {
+        code: read.code,
+      });
+    return visibleEntries(
+      read.status === 'damaged' ? read.rebuilt : read.raw,
+      id,
+    ).find((entry) => entry.id === id);
+  }
+
   function resolvePipelineEntryBySource(
     source: 'user' | 'bundled',
     id: string,
+    strict = false,
   ): ResolvedPipelineEntry | null {
     if (source === 'user') {
-      const userEntry = findUserEntry(id);
+      const userEntry = strict ? strictUserEntry(id) : findUserEntry(id);
       if (!userEntry) {
         return null;
       }
@@ -1169,15 +1057,23 @@ export function createPipelineDefinitionStore(
       };
     }
 
-    const bundledEntry = findBundledEntry(id);
-    if (!bundledEntry) {
+    const bundledEntry = strict
+      ? readBundledIndexFromDisk(true).pipelines.find(
+          (entry) => entry.id === id,
+        )
+      : findBundledEntry(id);
+    if (
+      !bundledEntry ||
+      (strict && typeof bundledEntry.filename !== 'string')
+    ) {
       return null;
     }
-    return {
-      entry: bundledEntry,
-      source,
-      filePath: path.join(env.bundledPipelinesDir(), bundledEntry.filename),
-    };
+    const filePath = path.join(
+      env.bundledPipelinesDir(),
+      bundledEntry.filename,
+    );
+    if (strict && !isRegularFile(filePath, true)) return null;
+    return { entry: bundledEntry, source, filePath };
   }
 
   function isSafePipelineId(id: string): boolean {
@@ -1214,8 +1110,11 @@ export function createPipelineDefinitionStore(
     }
   }
 
-  function loadPipelineFromFile(filePath: string): IPCResult<Pipeline> {
-    const raw = safeReadFile(filePath);
+  function loadPipelineFromFile(
+    filePath: string,
+    strict = false,
+  ): IPCResult<Pipeline> {
+    const raw = safeReadFile(filePath, strict ? 'document' : undefined);
     return raw
       ? parsePipelineFile(raw, filePath)
       : {
@@ -1339,14 +1238,18 @@ export function createPipelineDefinitionStore(
   function getStoredPipelineBySource(
     source: 'bundled' | 'user',
     id: string,
+    strict = false,
   ): IPCResult<PipelineData> {
     try {
-      const resolved = resolvePipelineEntryBySource(source, id);
+      const resolved = resolvePipelineEntryBySource(source, id, strict);
       if (!resolved) {
         return { success: false, error: `Workflow not found: ${id}` };
       }
 
-      const rawContent = safeReadFile(resolved.filePath);
+      const rawContent = safeReadFile(
+        resolved.filePath,
+        strict ? 'document' : undefined,
+      );
       if (!rawContent) {
         return {
           success: false,
@@ -1373,11 +1276,11 @@ export function createPipelineDefinitionStore(
         },
       };
     } catch (error) {
+      if (strict && errorCode(error) !== 'unknown') throw error;
       return { success: false, error: String(error) };
     }
   }
 
-  /** A stored definition's index entry, without reading its file. */
   function getStoredPipelineIndexEntry(
     id: string,
     source: 'user' | 'bundled',
@@ -1385,11 +1288,6 @@ export function createPipelineDefinitionStore(
     return resolvePipelineEntryBySource(source, id)?.entry ?? null;
   }
 
-  /**
-   * Read one stored definition by source, or by id with user before bundled.
-   * Unlike the IPC readers, a missing entry is told apart from an unreadable
-   * file, and the text is returned unparsed.
-   */
   function readStoredPipelineDocument(
     id: string,
     source?: 'user' | 'bundled',
@@ -1413,7 +1311,6 @@ export function createPipelineDefinitionStore(
     };
   }
 
-  /** Inspect the user document for recovery without locking or writing. */
   function inspectStoredPipelineDocument(
     id: string,
   ): StoredPipelineDocumentState {
@@ -1450,8 +1347,6 @@ export function createPipelineDefinitionStore(
       const parsedMarker = isRecord(rawEntry)
         ? parseCommitMarker(rawEntry.commitMarker)
         : undefined;
-      // Expose commitMarker only when it proves both this exact revision and
-      // the exact YAML bytes currently on disk.
       const commitMarker =
         parsedMarker !== undefined &&
         parsedMarker.revision === revision &&
@@ -1471,7 +1366,6 @@ export function createPipelineDefinitionStore(
     }
   }
 
-  /** Remove only an unlisted document whose bytes still match under the writer lock. */
   function removeUnlistedStoredPipelineDocument(
     id: string,
     expectedSha256: string,
@@ -1506,63 +1400,6 @@ export function createPipelineDefinitionStore(
     });
   }
 
-  function restoreStoredPipelineDocumentBytesIfRevision(
-    id: string,
-    expectedRevision: number,
-    expectedInterruptedSha256: string,
-    previousBytes: string,
-  ): StoredPipelineWriteResult<{ readonly restored: boolean }> {
-    if (
-      !isSafePipelineId(id) ||
-      !Number.isSafeInteger(expectedRevision) ||
-      expectedRevision < 0 ||
-      !SHA256_HEX.test(expectedInterruptedSha256)
-    )
-      return refused('invalid', `Invalid pipeline restore arguments for ${id}`);
-    return withDefinitionLock<{ readonly restored: boolean }>(() => {
-      const read = readRawIndex();
-      if (read.status === 'unreadable')
-        return refused(
-          'index_unreadable',
-          `The workflow list cannot be read (${read.code}). Nothing was restored.`,
-        );
-      if (read.status === 'newer')
-        return refused(
-          'index_newer',
-          'The workflow list was saved by a newer version of the app. Update the app to change workflows.',
-        );
-      if (read.status === 'damaged')
-        return refused(
-          'index_damaged',
-          'The workflow list is damaged; interrupted YAML was not restored.',
-        );
-      const entry = visibleEntries(read.raw, id).find(
-        (candidate) => candidate.id === id,
-      );
-      if (!entry || (entry.revision ?? 0) !== expectedRevision)
-        return { ok: true, value: { restored: false } };
-      const filePath = resolveUserPipelineFilePath(entry.filename);
-      if (!filePath)
-        return refused('invalid', `Invalid pipeline path for id: ${id}`);
-      const current = readTextFile(filePath);
-      if ('code' in current)
-        return refused('io', `Could not read workflow file (${current.code}).`);
-      const currentBytes = current.text;
-      if (currentBytes === previousBytes)
-        return { ok: true, value: { restored: false } };
-      if (sha256Hex(currentBytes) !== expectedInterruptedSha256)
-        return { ok: true, value: { restored: false } };
-      try {
-        const confirmed = installDurably(filePath, previousBytes);
-        if (!confirmed) env.flushUserDirectory();
-      } catch (error) {
-        return refused('io', errorMessage(error));
-      }
-      return { ok: true, value: { restored: true } };
-    });
-  }
-
-  /** Presence for publish checks; damaged or unreadable state fails closed. */
   function readStoredPipelinePresence(
     id: string,
   ): 'present' | 'absent' | 'unreadable' {
@@ -1705,14 +1542,10 @@ export function createPipelineDefinitionStore(
         const raw = read.status === 'damaged' ? read.rebuilt : read.raw;
         const visible = visibleEntries(raw);
         const existing = visible.find((entry) => entry.id === requested);
-        // A create killed between its document and index installs leaves the
-        // document with no entry: the same request may adopt it as it is.
         let adoptable = false;
         if (options.createId !== undefined) {
           const createId = options.createId;
           const documentName = `${createId}.yaml`;
-          // On a case-insensitive disk a case variant opens another id's
-          // document, so only the exact name is this create's.
           const caseVariant = (value: unknown, name: string): boolean =>
             typeof value === 'string' &&
             value !== name &&
@@ -1785,7 +1618,6 @@ export function createPipelineDefinitionStore(
           existing && onDisk ? onDisk.toString('utf8') : null;
         if (finalize && existing && previousBytes === null)
           return refused('io', 'The previous workflow could not be read.');
-        // Only a document holding exactly this create's bytes is adopted.
         const adopted =
           adoptable &&
           onDisk !== null &&
@@ -1820,10 +1652,7 @@ export function createPipelineDefinitionStore(
           ...(commitMarker ? { commitToken: commitMarker.commitToken } : {}),
         });
         if (prepared && !prepared.ok) return prepared;
-        // An adopted document can survive without its index entry.
         if (!adopted) restorePreparation = prepared?.value;
-        // Arm file undo BEFORE installing YAML bytes so a partial or failed
-        // write restores previousBytes (or removes a half-created file).
         undo = adopted
           ? undefined
           : existing
@@ -1850,9 +1679,6 @@ export function createPipelineDefinitionStore(
           filename,
           description: input.description,
           icon: input.icon,
-          // CAN-5239: the install date is this host's time at the copy's
-          // first save. Later saves keep the stored value, even an unknown
-          // one; the input carries no date.
           createdAt: existing?.createdAt ?? now,
           updatedAt: now,
           ...(curatedOrigin ? { curatedOrigin } : {}),
@@ -1883,13 +1709,9 @@ export function createPipelineDefinitionStore(
                   installDurably(indexPath, previousIndex);
                 };
           finalizing = true;
-          // The document and index share a directory. Confirm their publication
-          // before a host effect can change which metadata applies to them.
           if (!indexConfirmed) env.flushUserDirectory();
           const finalized = finalize(saved, existing?.name);
           if (!finalized.ok) {
-            // The host could not undo its effect. Keep the confirmed revision
-            // instead of restoring a definition whose prior metadata may be gone.
             if (finalized.reason === 'finalization_unconfirmed')
               return finalized;
             throw new Error(finalized.message);
@@ -1960,7 +1782,6 @@ export function createPipelineDefinitionStore(
     });
   }
 
-  /** Persist the author-side cloud link beside a stored user pipeline. */
   function writeStoredPipelineRemoteMetadata(
     id: string,
     remote: ShareRemoteMetadata,
@@ -2030,18 +1851,12 @@ export function createPipelineDefinitionStore(
     };
   }
 
-  /** Clear every stored user pipeline linked to the deleted cloud share. */
   function clearStoredPipelineRemoteMetadataByRemoteId(
     remoteId: string,
   ): IPCResult<number> {
     return toIPCResult(clearStoredPipelineRemoteLinks(remoteId));
   }
 
-  /**
-   * The stored revision of a user pipeline, `bundled` for a bundled id, or
-   * `null` when neither store has it. Writes check the expected revision
-   * again under the cross-process writer lock.
-   */
   function readStoredPipelineRevision(
     id: string,
   ): { source: 'user'; revision: number } | { source: 'bundled' } | null {
@@ -2235,7 +2050,6 @@ export function createPipelineDefinitionStore(
     readStoredPipelineDocument,
     inspectStoredPipelineDocument,
     removeUnlistedStoredPipelineDocument,
-    restoreStoredPipelineDocumentBytesIfRevision,
     readStoredPipelinePresence,
     getStoredPipelineText,
     getStoredPipelinePath,

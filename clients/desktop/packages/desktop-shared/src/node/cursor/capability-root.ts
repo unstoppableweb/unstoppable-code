@@ -1,24 +1,3 @@
-/**
- * Materializes a chat's selected skills and commands into the private
- * `~/.cursor` of its per-chat HOME overlay, where the pinned Cursor CLI
- * discovers them natively (`skills/<id>/SKILL.md`, `commands/<id>.md`).
- *
- * Skills are copied, not linked: the CLI realpath-checks skill entries against
- * their root and only follows links conditionally. The copy is bounded and
- * skips symbolic links so a skill cannot pull arbitrary files into the root.
- * Every turn rebuilds the root to exactly the current selection — an entry
- * that is no longer selected is removed, an unchanged one is left alone.
- * "Unchanged" is decided from a fingerprint of file paths, sizes, and mtimes
- * kept in a sidecar, so a turn whose selection has not changed on disk reads
- * no skill content at all: this runs on the Electron main process. That is a
- * heuristic, not an equivalence: an edit that keeps a file's size and mtime
- * (an mtime-preserving restore, a same-size rewrite within the filesystem's
- * mtime granularity) is not noticed, and the previous copy stays in the root
- * until the tree changes in a way the fingerprint sees. The trade is made
- * deliberately for the main process; a content digest would read every
- * selected file on every turn. Copilot opts into bounded content verification
- * of both the source and private copy, including executable mode, on each turn.
- */
 import { createHash, randomUUID } from 'node:crypto';
 import { constants } from 'node:fs';
 import {
@@ -41,24 +20,16 @@ import {
 } from '../../lib/cursor-capabilities';
 
 export interface CursorCapabilityRootOptions {
-  /** Total bytes of regular files a skill may contain. Default 25 MiB. */
   maxSkillBytes?: number;
-  /** Regular files a skill may contain. Default 2,000. */
   maxSkillFiles?: number;
-  /** Verify source and private-copy bytes instead of relying on metadata. */
   verifyContent?: boolean;
-  /** Cancel bounded file reads while preparing a turn. */
   signal?: AbortSignal;
 }
 
 export interface CursorCapabilityRootResult {
-  /** Deterministic generation of the materialized sidecar (skill metadata, command content). */
   fingerprint: string;
-  /** Ids now present under `skills/`, in projection order. */
   skillIds: string[];
-  /** Ids now present under `commands/`, in projection order. */
   commandIds: string[];
-  /** Selections that were not loaded, or were loaded with a difference. */
   warnings: string[];
 }
 
@@ -68,11 +39,8 @@ const SIDECAR = '.canopy-capabilities.json';
 const TEMP_PREFIX = '.tmp-';
 
 interface Sidecar {
-  /** 2: skills are keyed by a metadata fingerprint, not a content digest. */
   version: 2;
-  /** Skill id → fingerprint of the tree that was copied. */
   skills: Record<string, string>;
-  /** Command id → digest of the file that was written. */
   commands: Record<string, string>;
 }
 const SIDECAR_VERSION = 2;
@@ -80,7 +48,6 @@ type SkillLimits = Required<
   Pick<CursorCapabilityRootOptions, 'maxSkillBytes' | 'maxSkillFiles'>
 >;
 
-/** Own-key check that ignores `Object.prototype` names such as `constructor`. */
 function hasOwn(record: Record<string, string>, key: string): boolean {
   return Object.prototype.hasOwnProperty.call(record, key);
 }
@@ -145,12 +112,9 @@ async function writeAtomically(file: string, content: string): Promise<void> {
 }
 
 interface SkillTree {
-  /** Regular files, source-relative, sorted. */
   files: string[];
-  /** Symbolic links that were skipped, source-relative. */
   skipped: string[];
   bytes: number;
-  /** Hash of every file's path, size, and mtime: cheap, and no content read. */
   fingerprint: string;
 }
 
@@ -247,7 +211,6 @@ async function* readSkillFile(
   }
 }
 
-/** Copy verified-mode files with the same bound and cancellation as hashing. */
 async function copyBoundedFile(
   source: string,
   target: string,
@@ -261,7 +224,6 @@ async function copyBoundedFile(
   const output = await open(target, 'wx', sourceInfo.mode & 0o777);
   let bytes = 0;
   try {
-    // Creation applies the process umask; verification needs the source's exec bits.
     await output.chmod(sourceInfo.mode & 0o777);
     for await (const data of readSkillFile(source, signal)) {
       bytes += data.byteLength;
@@ -335,8 +297,6 @@ export async function materializeCursorCapabilityRoot(
   );
 }
 
-/** Portable selected-capability projection, also used by the Copilot SDK. */
-/** Freeze selected plugin code with the same bounded, verified copy as skills. */
 export async function materializeSelectedPluginRoots(
   root: string,
   sources: readonly string[],
@@ -391,9 +351,6 @@ export async function materializeSelectedCapabilityRoot(
     maxSkillFiles: options?.maxSkillFiles ?? DEFAULT_MAX_SKILL_FILES,
   };
   await privateDirectory(cursorDir);
-  // Trusted host paths may contain an OS alias (macOS /var -> /private/var).
-  // Anchor verification to that root's canonical path, while still refusing
-  // links in the private directories and in the selected skill content.
   const privateRoot = options?.verifyContent
     ? await realpath(cursorDir)
     : cursorDir;
@@ -421,10 +378,6 @@ export async function materializeSelectedCapabilityRoot(
     const target = join(skillsDir, skill.id);
     let tree: SkillTree | { tooLarge: true };
     try {
-      // The source is handed over canonical (see `CursorProjectedSkill`), so
-      // a link anywhere in it — not only its last segment — makes it resolve
-      // somewhere else and is refused; the walk only skips links it finds
-      // inside the tree.
       if ((await realpath(skill.sourceDir)) !== skill.sourceDir)
         throw new Error('source path is not canonical');
       if (!(await lstat(skill.sourceDir)).isDirectory())
@@ -540,8 +493,6 @@ export async function materializeSelectedCapabilityRoot(
     commandIds.push(command.id);
   }
 
-  // Everything else under the two roots is stale: an earlier selection, a
-  // temporary directory from an interrupted copy, or something the CLI wrote.
   for (const entry of await readdir(skillsDir))
     if (!hasOwn(next.skills, entry))
       await rm(join(skillsDir, entry), { recursive: true, force: true });

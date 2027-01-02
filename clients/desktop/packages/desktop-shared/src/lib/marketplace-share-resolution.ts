@@ -32,12 +32,6 @@ export interface MarketplaceShareResolver {
   ) => { key: string; sharing: MarketplaceEntryShareResolution } | undefined;
 }
 
-/**
- * Build once per cached snapshot; neither installation nor authentication is
- * eligibility. `displayName` names a plugin target the way the host's share
- * dialog does (the shared `pluginDisplayName`), injected because this
- * package does not depend on UI packages.
- */
 export function createMarketplaceShareResolver(
   marketplaces: readonly MarketplaceInfo[],
   displayName: (plugin: PluginInfo) => string,
@@ -57,7 +51,6 @@ export function createMarketplaceShareResolver(
       byPlugin.set(key, [...(byPlugin.get(key) ?? []), match]);
       if (!marketplace.curated && !isCuratedPluginMarketplaceId(marketplace.id))
         continue;
-      // Same identity and single-key fold as curatedCatalogFromMarketplaces.
       const keys = Array.from(
         new Set(
           (plugin.details?.mcpServers ?? []).map((server) => server.name),

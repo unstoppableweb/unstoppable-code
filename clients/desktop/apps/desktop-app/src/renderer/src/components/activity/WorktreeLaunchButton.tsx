@@ -1,24 +1,14 @@
-/**
- * WorktreeLaunchButton — the standalone launch-scripts control extracted from
- * the old ActivityPanel header (the panel-unit rework removed that header).
- * Renders the Launch / Stop toggle for the worktree's launch lifecycle
- * scripts plus the aggregated dev-server "Open" control for running scripts
- * (the header rendered them side by side; both belong to the launch
- * lifecycle). Renders nothing when the worktree has no launch scripts and no
- * running dev servers.
- *
- * Mounted by the worktree top bar; it owns no layout beyond an inline flex
- * row and is safe inside an Electron drag region (`electron-no-drag` on the
- * interactive elements).
- */
+import { LaunchIcon } from '@canopy/ui-shared/icons';
 import { useCallback, useMemo, type JSX } from 'react';
+import { useStoreWithEqualityFn } from 'zustand/traditional';
 import type { ScriptRunResponse } from '@canopy/desktop-shared/types';
 import {
+  ActivityActionRow,
   ExecutionActionButton,
   HeaderActionButton,
   Tooltip,
 } from '@canopy/ui-shared/components';
-import { RocketLaunchIcon } from '@canopy/ui-shared/icons/AppIcons';
+import { RocketLaunchIcon, StopIcon } from '@canopy/ui-shared/icons/AppIcons';
 import { LoadingSpinner } from '@/components/shared/loading/spinners/LoadingSpinner';
 import { useProjectsStore } from '@/stores/projectsStore';
 import {
@@ -28,6 +18,7 @@ import {
   useScriptsStore,
   type ScriptRunState,
 } from '@/stores/scriptsStore';
+import { sameRunsApartFromOutput } from '@/lib/run-output-equality';
 import {
   ActivityOpenControl,
   type ActivityOpenSection,
@@ -47,9 +38,9 @@ import {
 export interface WorktreeLaunchButtonProps {
   projectId: string;
   worktreeId: string;
-  /** Host-owned launch flow, used by read-only shared recipients for consent. */
   onLaunch?: () => void;
   launchLabel?: string;
+  card?: boolean;
   launchTestId?: string;
 }
 
@@ -58,6 +49,7 @@ export function WorktreeLaunchButton({
   worktreeId,
   onLaunch,
   launchLabel = 'Launch',
+  card = false,
   launchTestId = 'worktree-top-launch',
 }: WorktreeLaunchButtonProps): JSX.Element {
   useWorktreeEffective(projectId, worktreeId);
@@ -114,9 +106,11 @@ export function WorktreeLaunchButton({
           run.lifecycle === 'after-setup'),
     );
   });
-  const worktreeRuns = useScriptsStore(
+  const worktreeRuns = useStoreWithEqualityFn(
+    useScriptsStore,
     (state): Record<string, ScriptRunState> | undefined =>
       state.runs[worktreeKey],
+    sameRunsApartFromOutput,
   );
 
   const openSections = useMemo((): ActivityOpenSection[] => {
@@ -149,7 +143,6 @@ export function WorktreeLaunchButton({
 
   const runLaunch = useCallback(async (): Promise<void> => {
     if (!selectedProject) return;
-    // CAN-6933: what runs is the worktree's own command, read now.
     const freshProject = await readFreshLaunchProject(projectId, worktreeId);
     if (!freshProject) return;
     const entries = buildScriptEntries(
@@ -269,13 +262,30 @@ export function WorktreeLaunchButton({
     return <></>;
   }
 
+  if (card) {
+    const stop = isRunning || isStopping;
+    return (
+      <>
+        {showRunButton && (
+          <ActivityActionRow
+            icon={stop ? <StopIcon /> : <LaunchIcon />}
+            label={isStopping ? 'Stopping' : stop ? 'Stop' : launchLabel}
+            title={stop ? 'Stop scripts' : 'Launch scripts'}
+            testId={launchTestId}
+            disabled={isStopping || (!stop && isSetupRunning)}
+            onClick={stop ? handleStop : handleRun}
+          />
+        )}
+        <ActivityOpenControl
+          sections={openSections}
+          context={devServerContext}
+          variant="header"
+        />
+      </>
+    );
+  }
   return (
     <div
-      // Last tier of the header's progressive disclosure (the earlier tiers
-      // live in PrStatusBar's `HEADER_PRIORITY`): below 200px of bar width
-      // even this 28px control cannot fit beside the layout menu, so it goes
-      // rather than overflowing the bar. Reached only when the sidebar has
-      // been dragged wide enough to leave the content region a sliver.
       className="hidden items-center gap-1.5 @[200px]/topbar:flex"
       data-testid="worktree-launch-button"
     >
@@ -286,10 +296,6 @@ export function WorktreeLaunchButton({
               tone="destructive"
               onClick={handleStop}
               disabled={isStopping}
-              // Same ghost shell as the header's other actions (Create PR,
-              // Merge, Commit & Push), toned with the failed-status token —
-              // this was the last header control on hardcoded palette colors
-              // (rose-500) and a bordered/filled body.
               aria-label={isStopping ? 'Stopping scripts' : 'Stop scripts'}
             >
               <span className="inline-flex items-center gap-2.5">
@@ -299,8 +305,6 @@ export function WorktreeLaunchButton({
             </HeaderActionButton>
           </Tooltip>
         ) : (
-          // Icon-only below 640px of bar width, so the label has to live in
-          // a tooltip; the shared one matches the rest of the chrome.
           <Tooltip
             label={onLaunch === undefined ? 'Launch scripts' : launchLabel}
           >
@@ -313,9 +317,6 @@ export function WorktreeLaunchButton({
               dataTestId={launchTestId}
               disabled={isSetupRunning}
               onClick={handleRun}
-              // Below 640px of top-bar width the label drops and the button
-              // becomes a square icon, freeing room for the status region. The
-              // accessible name and tooltip carry the meaning either way.
               iconOnlyWhenNarrow
               icon={<RocketLaunchIcon size="sm" aria-hidden="true" />}
             />

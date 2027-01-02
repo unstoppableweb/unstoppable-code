@@ -10,7 +10,6 @@ import {
 } from '@canopy/core-runtime/node/annotations';
 import {
   ANNOTATION_GRANTS,
-  type AnnotationFileRef,
   type AnnotationScope,
   type CanonicalFileAnnotationDocument,
   type CanopyCallerDescriptor,
@@ -19,13 +18,6 @@ import {
 } from '@canopy/protocol/canopy-core';
 import type { FileAnnotationDocument } from '@canopy/desktop-shared/types';
 import { readAnnotationFileRoots } from './core-annotation-adapter';
-
-/*
- * The trusted host side of `core.annotation.*` for desktop callers that speak
- * host file paths: the `file-annotations:*` IPC handlers and the agent comment
- * tools. Host paths are projected to portable file references before a call
- * reaches the dispatcher, and back to host paths for these callers.
- */
 
 export function annotationCaller(
   caller: CanopyCallerDescriptor,
@@ -43,7 +35,6 @@ export async function createHostAnnotationProjection(
   );
 }
 
-/** The valid entries of submitted collections, with their paths projected. */
 export function portableAnnotations(
   value: unknown,
   projection: AnnotationPathProjection,
@@ -60,13 +51,6 @@ export function portableCommentThreads(
   return validAnnotationCommentThreads(value).map((thread) =>
     toPortableThread(thread, projection),
   );
-}
-
-export function hostFilePath(
-  file: AnnotationFileRef,
-  projection: AnnotationPathProjection,
-): string {
-  return projection.resolveFile(file);
 }
 
 export function toHostFileAnnotationDocument(

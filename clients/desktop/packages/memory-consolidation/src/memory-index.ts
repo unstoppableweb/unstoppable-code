@@ -13,10 +13,6 @@ export function isMemoryIndexWithinLimits(value: string): boolean {
   );
 }
 
-/**
- * An index fitted to its line and byte limits, and whether those limits cut
- * it, so recall can say more is saved even when the clipped text is small.
- */
 export function fitMemoryIndex(content: string): BoundaryClip {
   return clipAtBoundaries(content, {
     maxLines: MEMORY_INDEX_MAX_LINES,
@@ -24,7 +20,6 @@ export function fitMemoryIndex(content: string): BoundaryClip {
   });
 }
 
-/** Fits an index to its line and byte limits, cutting only at boundaries. */
 export function clipMemoryIndex(content: string): string {
   return fitMemoryIndex(content).text;
 }

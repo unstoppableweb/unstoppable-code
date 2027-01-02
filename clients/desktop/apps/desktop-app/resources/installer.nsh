@@ -1,6 +1,3 @@
-; Register the installed desktop app as a Windows Default Apps browser choice.
-; `config.protocols` covers macOS/Linux, while Windows requires an advertised
-; RegisteredApplications capability before Settings will offer HTTP/HTTPS.
 
 !macro customInstall
   WriteRegStr SHELL_CONTEXT "Software\Classes\${APP_ID}.URL" "" "${PRODUCT_NAME} URL"
@@ -25,14 +22,6 @@
   DeleteRegKey SHELL_CONTEXT "Software\Classes\${APP_ID}.URL"
 !macroend
 
-; Bundled processes (CAN-4965). The core daemon in resources\bin outlives the
-; app by design; left running, it would serve the next version from the old
-; install. Every install, in-app update and uninstall reaches this hook, once
-; per build: the installer through installSection.nsh, the uninstaller through
-; un.checkAppRunning. Defining it drops the template's getProcessInfo.nsh
-; include and $pid, which _CHECK_APP_RUNNING still uses. Use macros only: an
-; unreferenced Function fails the -WX build. Without usable PowerShell only the
-; template's name-based check runs, and a running daemon is left alone.
 !include "getProcessInfo.nsh"
 Var pid
 
@@ -43,16 +32,10 @@ Var pid
   !insertmacro canopyStopBundled
 !macroend
 
-; PowerShell reads the install directory from the environment, so no path
-; character can break its quoting.
 !macro canopyExportInstallDir
   System::Call 'Kernel32::SetEnvironmentVariable(t "CANOPY_INSTALL_DIR", t "$INSTDIR")'
 !macroend
 
-; When idle daemons (the executables shipped with an .identity.json) are the
-; only processes left under the install, stop them, so an app that has quit
-; does not prompt "is running". Anything else running keeps the template's
-; prompt, and keeps the daemon it may be using, until the user confirms.
 !macro canopyStopIdleDaemon
   ${if} $IsPowerShellAvailable == 0
     !insertmacro canopyExportInstallDir
@@ -61,11 +44,6 @@ Var pid
   ${endIf}
 !macroend
 
-; After the template's check, nothing under resources\bin or resources\cli may
-; still run. Stop what remains for up to 5 s (exit 2 if it survives, for
-; example when started elevated), then abort and keep the installed version
-; rather than replace files beneath it. Other failures fall through, as the
-; template's own checks do.
 !macro canopyStopBundled
   ${if} $IsPowerShellAvailable == 0
     canopy_stop_bundled:

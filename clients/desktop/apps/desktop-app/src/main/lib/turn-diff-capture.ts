@@ -16,7 +16,7 @@ import {
   captureWorkingTreeSha,
   diffTreeObjects,
   setGitTreeSnapshotRuntime,
-} from './git-tree-snapshot';
+} from './desktop-git-tree-snapshot';
 import {
   WORKER_GIT_TURN_REF_MAX_PAIR_START_TREES,
   WorkerGitCheckoutScopeSchema,
@@ -27,17 +27,10 @@ import { CanopyOperationError } from '@canopy/core-runtime/runtime/errors';
 import { getResolvedGitExecutableForSpawn } from './git-executable';
 import { mapWithConcurrency } from './concurrency';
 
-/**
- * Repos captured at once per turn start or end. Local to this module: a
- * process-wide Git limit belongs in the daemon once CAN-6803 lands.
- */
 const REPO_CAPTURE_CONCURRENCY = 4;
 
-/**
- * Maps repos in input order with the capture limit. After a repo fails, no
- * other repo starts, and the failure surfaces only once in-flight repos
- * settle, so a failed capture's Git never overlaps the session's next one.
- */
+export const TURN_START_REF_WAIT_MS = 2_000;
+
 async function mapReposBounded<T, R>(
   repos: readonly T[],
   mapper: (repo: T) => Promise<R>,
@@ -74,7 +67,6 @@ setGitTreeSnapshotRuntime({
   environment: () => process.env,
 });
 
-/** Tags a capture's Git launches for diagnostic attribution (CAN-4397). */
 function withTurnDiffGitRequest<T>(callback: () => Promise<T>): Promise<T> {
   return runWithGitRequestContext(
     {
@@ -97,6 +89,7 @@ interface TurnStartSnapshot {
   projectId: string;
   worktreeId: string;
   repos: RepoTreeSnapshot[];
+  refsRecorded: Promise<boolean>;
 }
 
 const turnStartSnapshots = new Map<string, TurnStartSnapshot>();
@@ -134,17 +127,13 @@ function sortChangedFiles(files: ChangedFileInfo[]): ChangedFileInfo[] {
   });
 }
 
-async function captureRepoTree(
-  repoPath: string,
+async function persistTurnRef(
+  treeSha: string,
   projectId: string,
   worktreeId: string,
   pairStartTrees?: readonly string[],
   repoId?: string,
-): Promise<string> {
-  const treeSha = await captureWorkingTreeSha(repoPath);
-  // CAN-9912 G2b: main never writes a turn ref. Where the daemon does not
-  // take the write, the ref is refused and not written; the diff is still
-  // captured, and only a remote pair read of this turn is refused.
+): Promise<void> {
   const refused = new CanopyOperationError({
     kind: 'unavailable',
     message: "This turn's snapshot wasn't recorded by the background service.",
@@ -184,17 +173,60 @@ async function captureRepoTree(
       error,
     });
   }
-  return treeSha;
+}
+
+class TurnStartRefs {
+  private readonly writes: Promise<void>[] = [];
+  private deadline: number | undefined;
+
+  async record(write: Promise<void>): Promise<void> {
+    this.writes.push(write);
+    this.deadline ??= performance.now() + TURN_START_REF_WAIT_MS;
+    const remaining = this.deadline - performance.now();
+    if (remaining <= 0) {
+      write.catch(() => undefined);
+      return;
+    }
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const waited = new Promise<void>((resolve) => {
+      timer = setTimeout(resolve, remaining);
+    });
+    try {
+      await Promise.race([write, waited]);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  recorded(): Promise<boolean> {
+    return Promise.all(this.writes).then(
+      () => true,
+      (error: unknown) => {
+        // eslint-disable-next-line no-console
+        console.error(
+          '[turn-diff-capture] failed to record turn start snapshot:',
+          error,
+        );
+        return false;
+      },
+    );
+  }
 }
 
 async function captureRepoSnapshot(
   repoPath: string,
   projectId: string,
   worktreeId: string,
+  refs: TurnStartRefs,
   repoId?: string,
 ): Promise<{ treeSha: string; headCommitSha?: string }> {
   const [treeSha, headCommitSha] = await Promise.all([
-    captureRepoTree(repoPath, projectId, worktreeId, undefined, repoId),
+    captureWorkingTreeSha(repoPath).then(async (tree): Promise<string> => {
+      await refs.record(
+        persistTurnRef(tree, projectId, worktreeId, undefined, repoId),
+      );
+      return tree;
+    }),
     captureHeadCommitSha(repoPath),
   ]);
   return {
@@ -219,6 +251,7 @@ async function captureTurnStartInContext(
   worktreeId: string,
 ): Promise<void> {
   turnStartSnapshots.delete(sessionKey);
+  const refs = new TurnStartRefs();
 
   try {
     const worktreePath = resolveWorktreeCwd(projectId, worktreeId);
@@ -227,11 +260,13 @@ async function captureTurnStartInContext(
         worktreePath,
         projectId,
         worktreeId,
+        refs,
       );
       turnStartSnapshots.set(sessionKey, {
         projectId,
         worktreeId,
         repos: [{ repoPath: worktreePath, ...snapshot }],
+        refsRecorded: refs.recorded(),
       });
       return;
     }
@@ -247,6 +282,7 @@ async function captureTurnStartInContext(
           entry.repoPath,
           projectId,
           worktreeId,
+          refs,
           entry.repoId,
         );
         return {
@@ -262,6 +298,7 @@ async function captureTurnStartInContext(
       projectId,
       worktreeId,
       repos,
+      refsRecorded: refs.recorded(),
     });
   } catch (error: unknown) {
     turnStartSnapshots.delete(sessionKey);
@@ -273,48 +310,37 @@ async function captureTurnStartInContext(
   }
 }
 
-/** Drop the baseline of a dispatch that parked: its turn never started. */
-export function discardTurnStart(sessionKey: string): void {
-  turnStartSnapshots.delete(sessionKey);
-}
-
 const endCaptureTails = new Map<string, Promise<TurnEndDiffs | null>>();
-/** Each repo's tree at the last end capture since that turn start. */
 const lastEndTrees = new WeakMap<TurnStartSnapshot, Map<string, string>>();
 
-/** The turn an end capture belongs to, as its caller attributes the diff. */
 export interface EndedTurn {
   userMessageId: string;
-  /** A wake's own turn, whose diff files under it (turn-state phase 40f). */
   wakeTurnId?: string;
 }
 
 interface TurnEndDiffs {
-  /** From the turn's start: the prompt's diff, including its wakes. */
   turn: TurnDiffData;
-  /** From the previous end: a wake's own edits (turn-state phase 40f). */
   sinceLastEnd?: TurnDiffData;
 }
 
-/**
- * The start snapshot outlives the turn's end: a wake's own end diffs from its
- * prompt's start, so the prompt's diff and "Reset to this point" cover the
- * wake's edits. A later end also diffs from the previous end, which is the
- * wake's own diff. The next turn's start replaces both, but an end capture
- * keeps the baseline of the turn that ended even if it runs after that. A
- * session's end captures run one at a time, so a later, larger diff is never
- * overwritten by an earlier one that finishes after it.
- */
-export function captureTurnEndAndDiffs(
+function captureTurnEndAndDiffs(
   sessionKey: string,
   endedTurn?: EndedTurn,
 ): Promise<TurnEndDiffs | null> {
   const startSnapshot = turnStartSnapshots.get(sessionKey);
   const previous = endCaptureTails.get(sessionKey) ?? Promise.resolve(null);
+  const endTrees = startSnapshot
+    ? withTurnDiffGitRequest(() =>
+        mapReposBounded(startSnapshot.repos, (repo) =>
+          captureWorkingTreeSha(repo.repoPath),
+        ),
+      )
+    : Promise.resolve([]);
+  endTrees.catch(() => undefined);
   const capture = previous.then(() =>
     startSnapshot
       ? withTurnDiffGitRequest(() =>
-          diffAgainstTurnStart(startSnapshot, endedTurn),
+          diffAgainstTurnStart(startSnapshot, endTrees, endedTurn),
         )
       : null,
   );
@@ -335,24 +361,33 @@ export async function captureTurnEndAndDiff(
 
 async function diffAgainstTurnStart(
   startSnapshot: TurnStartSnapshot,
+  capturedEndTrees: Promise<readonly string[]>,
   endedTurn: EndedTurn | undefined,
 ): Promise<TurnEndDiffs | null> {
   const previousEnds = lastEndTrees.get(startSnapshot);
   try {
+    const endTrees = await capturedEndTrees;
+    if (!(await startSnapshot.refsRecorded))
+      throw new Error('the turn start snapshot was not recorded');
+    const ends = startSnapshot.repos.map((repo, index) => {
+      const endTree = endTrees[index];
+      if (endTree === undefined)
+        throw new Error('a repo has no turn end snapshot');
+      return { repo, endTree };
+    });
     const results = await mapReposBounded(
-      startSnapshot.repos,
-      async (
+      ends,
+      async ({
         repo,
-      ): Promise<{
+        endTree,
+      }): Promise<{
         files: ChangedFileInfo[];
         treeRef: TurnDiffTreeRef;
         since?: { files: ChangedFileInfo[]; treeRef: TurnDiffTreeRef };
       }> => {
-        // The pairs a turn diff records, the turn's own and a wake's since
-        // the last end: a remote reader is held to them (CAN-8806).
         const previousEnd = previousEnds?.get(repo.repoPath);
-        const endTree = await captureRepoTree(
-          repo.repoPath,
+        await persistTurnRef(
+          endTree,
           startSnapshot.projectId,
           startSnapshot.worktreeId,
           previousEnd === undefined
@@ -423,10 +458,6 @@ async function diffAgainstTurnStart(
           }),
     };
   } catch (error: unknown) {
-    // This end has no saved tree (e.g. its turn ref was refused during a
-    // daemon outage), so the previous end is no longer a wake's baseline:
-    // diffing from it would file this turn's edits under the next wake. The
-    // next end diffs only from the turn's start and becomes the new baseline.
     lastEndTrees.delete(startSnapshot);
     // eslint-disable-next-line no-console
     console.error(

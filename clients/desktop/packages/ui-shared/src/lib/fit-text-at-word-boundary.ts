@@ -1,6 +1,3 @@
-// Spaces a line may break at, including the typographic Zs spaces. No-break
-// spaces (U+00A0, figure U+2007, narrow U+202F) are deliberately absent: they
-// glue their neighbours into one word, as `\s` would not.
 const BREAKABLE_SPACES = new Set([
   ' ',
   '\t',
@@ -25,13 +22,6 @@ function isBreakableSpace(char: string): boolean {
   return BREAKABLE_SPACES.has(char);
 }
 
-/**
- * End index of the longest prefix of `text` that ends at a word boundary and
- * whose width fits `budget`; `null` when no whole word fits. A boundary is the
- * first space of each run, so punctuation stays with its word ("Aug 10.").
- * `measure(end)` returns the rendered width of `text.slice(0, end)` and must
- * grow with `end`. Whether the whole text fits is the caller's check.
- */
 export function fitTextAtWordBoundary(
   text: string,
   budget: number,
@@ -64,11 +54,6 @@ export function fitTextAtWordBoundary(
   return fitted;
 }
 
-/**
- * End index of `text` after its `maxWords`-th word, at the same boundary
- * `fitTextAtWordBoundary` uses; `null` when the text has no more words than
- * that, or `maxWords` is not a whole number of at least one.
- */
 export function wordLimitEnd(text: string, maxWords: number): number | null {
   if (!Number.isSafeInteger(maxWords) || maxWords < 1) return null;
   let words = 0;

@@ -38,13 +38,6 @@ export interface DelegationReplayEvidence {
   readonly loggedRuns: ReadonlySet<string>;
 }
 
-/**
- * Summarize one leased parent scan. Keep only retained-run lookup keys and
- * matches, never parent messages or a transcript-sized message-id index.
- * The caller excludes committed-id active echoes before this consumer runs.
- * Stream descriptor overlays need not be expanded: they preserve the anchor
- * and storage identity fields inspected here.
- */
 export async function scanDelegationReplayEvidence(
   messages: AsyncIterable<PersistedChatMessage>,
   transcripts: readonly AgentDelegationTranscript[],
@@ -75,8 +68,6 @@ export async function scanDelegationReplayEvidence(
   const match = (indices: readonly number[] | undefined): void => {
     for (const index of indices ?? []) anchored.add(index);
   };
-  // Do not stop after the first anchor: a later card may supply a logged
-  // storage marker for that same run, including an older run generation.
   for await (const message of messages) {
     match(turns.get(message.id));
     for (const block of message.blocks) {
@@ -112,7 +103,6 @@ export function delegationTranscriptHasRetainedAnchor(
   );
 }
 
-/** Restore retained evidence without constructing a broker, runner, or delivery transport. */
 export function delegationRecoveryMutations(
   scope: { projectId: string; worktreeId: string },
   tabs: ChatTabsFile,
@@ -150,7 +140,6 @@ export function delegationRecoveryMutations(
     }
   }
   const recover = (tab: PersistedChatTab): PersistedChatTab => {
-    // A chat no record names is unchanged, and a caller may not have read it.
     if (
       tab.kind === 'file' ||
       !scopedRecords.some(({ record }) => record.parent.chatId === tab.id)
@@ -182,8 +171,6 @@ export function delegationRecoveryMutations(
             .slice(0, toolIndex + 1)
             .reverse()
             .find((message) => message.role === 'user')?.id;
-      // Old Codex records carry only a provider turn id; resolve their host turn from the retained native call.
-      // Cleared/deleted turns must not be resurrected by the independent evidence registry.
       if (
         !parentTurnId &&
         !tab.messages.some((message) =>
@@ -195,9 +182,6 @@ export function delegationRecoveryMutations(
         )
       )
         continue;
-      // A card whose children are in the chat's delegate log is recovered
-      // as a card patch: its children stay in the log. Each run generation
-      // keeps its own storage; an earlier one may still hold child rows.
       const logged = (runGeneration: number): boolean =>
         state.messages.some((message) =>
           message.blocks.some(
@@ -229,9 +213,6 @@ export function delegationRecoveryMutations(
         });
         state = { ...state, messages: recovered.messages };
       }
-      // A stream-backed current generation has no recovery-owned outcome. Its
-      // legacy prefix above remains recoverable, but startup must not invent a
-      // new interruption or cancellation for the stream generation.
       if (recordReadMetadata?.current.store === 'stream') continue;
       const snapshot = {
         ...projectStoredDelegationSnapshot(record),
@@ -239,9 +220,6 @@ export function delegationRecoveryMutations(
       };
       const interrupted =
         snapshot.status === 'pending' || snapshot.status === 'running';
-      // Work that never reached a native runtime (still queued for a slot, or
-      // reserved but never dispatched) is cleanly cancelled rather than shown
-      // as an uncertain interruption; either way it settles as idle.
       const neverDispatched =
         delegationPhase(record) === 'queued' ||
         (record.state.status === 'pending' &&
@@ -322,11 +300,19 @@ async function retainedDelegationRecords(scope: {
     'delegation',
     'runs',
   );
-  await stat(directory);
-  const records = await new FileDelegationStorage(directory).load();
-  return records.filter(
-    (record) => !hasLiveDelegations(record.parent.sessionKey),
-  );
+  const { records, missing } = await new FileDelegationStorage(
+    directory,
+  ).loadReadOnly({ skipInvalid: true });
+  if (missing) return [];
+  return [...records]
+    .sort((left, right) =>
+      left.state.delegationId < right.state.delegationId
+        ? -1
+        : left.state.delegationId > right.state.delegationId
+          ? 1
+          : 0,
+    )
+    .filter((record) => !hasLiveDelegations(record.parent.sessionKey));
 }
 
 function warnUnrecoverable(error: unknown): void {
@@ -337,14 +323,12 @@ function warnUnrecoverable(error: unknown): void {
     error.code === 'ENOENT'
   )
     return;
-  // The optional child registry must not make an otherwise valid chat unreadable.
   logMainProcessWarn(
     '[delegation] Unable to recover retained child transcript',
     error,
   );
 }
 
-/** The records startup recovery may restore; none when they cannot be read. */
 export async function loadDelegationRecoveryRecords(scope: {
   projectId: string;
   worktreeId: string;
@@ -357,7 +341,6 @@ export async function loadDelegationRecoveryRecords(scope: {
   }
 }
 
-/** Pass `records` from loadDelegationRecoveryRecords to read the registry once. */
 export async function loadDelegationRecoveryMutations(
   scope: { projectId: string; worktreeId: string },
   tabs: ChatTabsFile,
@@ -379,7 +362,6 @@ export async function loadDelegationRecoveryMutations(
   }
 }
 
-/** Avoid loading every transcript on ordinary cold scopes with no retained children. */
 export async function hasDelegationRecoveryRecords(scope: {
   projectId: string;
   worktreeId: string;

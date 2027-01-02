@@ -1,6 +1,5 @@
 import { createHash } from 'node:crypto';
 
-/** Trusted low-level source capability. Paths and Electron never enter core policy or wire DTOs. */
 export interface CopilotLegacyCiphertextPort {
   read(): Promise<
     | { readonly kind: 'present'; readonly bytes: Uint8Array }

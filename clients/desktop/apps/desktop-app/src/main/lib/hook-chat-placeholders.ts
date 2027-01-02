@@ -1,16 +1,27 @@
 import type { BrowserWindow } from 'electron';
+import { flushHookChatNotices } from './hook-chat-notices';
+
+export { holdHookChatNotices } from './hook-chat-notices';
 
 type HookChatPlaceholderReplayer = (window: BrowserWindow | null) => void;
-let replayer: HookChatPlaceholderReplayer | null = null;
+type Target = { projectId: string; worktreeId: string; chatId: string };
+let waiting: ((target: Target) => boolean) | undefined;
 
-/** Set by hook-chat.ts when it loads; no hook chat can be queued before. */
-export function registerHookChatPlaceholderReplayer(
-  next: HookChatPlaceholderReplayer,
-): void {
-  replayer = next;
+export function isWaitingHookPlaceholder(target: Target): boolean {
+  return waiting?.(target) ?? false;
 }
 
-/** Show a window that just came up every hook chat still queued (CAN-4138). */
+let replayer: HookChatPlaceholderReplayer | null = null;
+
+export function registerHookChatPlaceholderReplayer(
+  next: HookChatPlaceholderReplayer,
+  hasPlaceholder: (target: Target) => boolean,
+): void {
+  replayer = next;
+  waiting = hasPlaceholder;
+}
+
 export function replayHookChatPlaceholders(window: BrowserWindow | null): void {
+  flushHookChatNotices(window);
   replayer?.(window);
 }

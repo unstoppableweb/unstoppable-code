@@ -3,7 +3,6 @@ import { readFile, readlink } from 'node:fs/promises';
 import path from 'node:path';
 import { uptime } from 'node:os';
 
-/** Host-only test seams; production composition uses NODE_SUPERVISION. */
 export interface SupervisionOperations {
   readonly run: (
     file: string,
@@ -13,20 +12,17 @@ export interface SupervisionOperations {
   ) => Promise<string>;
   readonly kill: (pid: number, signal: 'SIGTERM' | 'SIGKILL' | 0) => void;
   readonly readText: (file: string, signal?: AbortSignal) => Promise<string>;
-  /** The target of a symbolic link, such as `/proc/PID/exe`. */
   readonly readLink?: (file: string) => Promise<string>;
   readonly systemRoot: () => string;
   readonly selfPid: number;
   readonly now?: () => number;
   readonly uptimeSeconds?: () => number;
 
-  /** This process's real user ID; absent where there is none (Windows). */
   readonly selfUid?: number;
   readonly windowsProcess?: (
     pid: number,
     signal?: AbortSignal,
   ) => Promise<string>;
-  /** The helper's `--terminate` receipt (CAN-9905). */
   readonly windowsTerminate?: (
     pid: number,
     ticks: string,
@@ -35,10 +31,6 @@ export interface SupervisionOperations {
 }
 
 export const NODE_SUPERVISION: SupervisionOperations = {
-  // The callback form, not promisify: its `{ stdout }` result comes from
-  // execFile's own promisify hook, which a wrapped execFile (logging or
-  // instrumentation) drops, so every read would see undefined (CAN-6745).
-  // A failure keeps stdout and stderr on the error, as that hook does.
   run: (file, args, signal, env): Promise<string> =>
     new Promise((resolve, reject) => {
       execFile(
@@ -111,11 +103,6 @@ export function windowsExecutable(root: string, name: string): string {
   return path.win32.join(root, 'System32', name);
 }
 
-/**
- * libuv v1.51 `src/win/process.c` `required_vars`: a Windows child whose
- * block lacks one of these gets the host's value, so callers that hand over
- * a complete environment add each missing one empty.
- */
 export const LIBUV_REQUIRED_KEYS = [
   'HOMEDRIVE',
   'HOMEPATH',

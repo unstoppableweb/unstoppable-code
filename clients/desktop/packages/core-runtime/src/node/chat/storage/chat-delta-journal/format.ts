@@ -1,23 +1,3 @@
-/**
- * On-disk format of the per-scope chat delta journal (storage manifest
- * version 3). See `docs/desktop-chat-state-ownership.md` § Delta journal.
- *
- * A journal file is a sequence of frames:
- *
- * ```text
- * offset 0   4 bytes   magic "CDJ1"
- * offset 4   4 bytes   payload length, unsigned little-endian
- * offset 8  32 bytes   SHA-256 of the payload (checksum and record digest)
- * offset 40  n bytes   payload: one UTF-8 JSON record
- * ```
- *
- * The first frame is a segment header; every later frame is a commit record.
- * Each record names the digest of the frame before it (`prev`), so the frames
- * form a hash chain anchored by the segment header. The checksum doubles as
- * the record digest, so verifying one verifies the other.
- *
- * This module is pure: it reads, writes and validates bytes and values only.
- */
 import { createHash } from 'node:crypto';
 import type { PersistedChatMessage } from '@canopy/agent-transcript/types';
 import type { DelegationChildRow } from '@canopy/agent-transcript';
@@ -54,19 +34,11 @@ import {
 
 export const DELTA_JOURNAL_FILE_NAME = 'delta-journal.log';
 export const DELTA_JOURNAL_V2_FILE_NAME = 'delta-journal-v2.log';
-/**
- * A journal tail that recovery dropped with reason `checksum_mismatch` is
- * first copied, byte for byte, to `<prefix><n>.bin` in the scope directory.
- */
 export const DELTA_JOURNAL_QUARANTINE_PREFIX = 'delta-journal-tail-quarantine-';
-/** Active rows startup recovery could not reconcile with history (CAN-6902). */
 export const DELTA_JOURNAL_ECHO_QUARANTINE_PREFIX =
   'delta-journal-echo-quarantine-';
-/** Present only while a checkpoint is being written. */
 export const DELTA_CHECKPOINT_MARKER_NAME = 'delta-checkpoint.json';
-/** Suffix of an index file a checkpoint staged but has not yet published. */
 export const DELTA_CHECKPOINT_STAGED_SUFFIX = '.checkpoint';
-/** Scratch area a checkpoint uses for rewrite inputs; never authoritative. */
 export const DELTA_CHECKPOINT_WORK_DIRECTORY = 'delta-checkpoint-work';
 export const DELTA_JOURNAL_MANIFEST_VERSION = 3;
 export const DELTA_JOURNAL_FORMAT = 'chat-delta-journal-v1';
@@ -76,10 +48,9 @@ export const MAX_SUPPORTED_CHAT_STORAGE_MANIFEST_VERSION = 4;
 
 const MAGIC = Buffer.from('CDJ1', 'ascii');
 export const FRAME_HEADER_BYTES = 40;
-/** A record is bounded so a reader never buffers an unbounded frame. */
+export const FRAME_DIGEST_OFFSET = 8;
 export const MAX_RECORD_PAYLOAD_BYTES = 64 * 1024 * 1024;
 
-/** Digest the first segment of a new journal chains from. */
 export const DELTA_JOURNAL_GENESIS_DIGEST: string = createHash('sha256')
   .update(`${DELTA_JOURNAL_FORMAT}:genesis`)
   .digest('hex');
@@ -87,15 +58,8 @@ export const DELTA_JOURNAL_V2_GENESIS_DIGEST: string = createHash('sha256')
   .update(`${DELTA_JOURNAL_V2_FORMAT}:genesis`)
   .digest('hex');
 
-/**
- * The journal or its checkpoint is internally inconsistent: a corrupt frame
- * followed by a valid one, a broken hash chain, a revision gap, an invalid
- * record, or a missing referenced artifact. The scope enters
- * `recovery_error`; the files are preserved and never read as empty.
- */
 export class ChatDeltaJournalIntegrityError extends Error {
   public override readonly name = 'ChatDeltaJournalIntegrityError';
-  // `declare`: only some programs' libs (via type-fest) give Error a `cause`.
   declare public readonly cause?: unknown;
 
   public constructor(message: string, options?: { cause?: unknown }) {
@@ -104,18 +68,10 @@ export class ChatDeltaJournalIntegrityError extends Error {
   }
 }
 
-/**
- * The scope was written by a newer storage format than this code may change:
- * a version 3 (delta-journal) scope opened by a path that only writes the
- * version 2 files, a future authority manifest, or a journal record of a
- * version this reader does not know.
- * It fails closed; nothing is written and nothing is read as empty.
- */
 export class ChatStorageNewerFormatError extends Error {
   public override readonly name = 'ChatStorageNewerFormatError';
 }
 
-/** Refuse only a well-formed future authority claim for this scope. */
 export function assertNoNewerChatStorageManifest(
   value: unknown,
   scopeId: string,
@@ -182,7 +138,6 @@ export function isChatStorageV2Manifest(
   );
 }
 
-/** Strict format-4 authority parsing; older manifest-3 bytes stay compatible. */
 export function parseChatStorageManifest(
   value: unknown,
 ): ChatJournalStorageManifest {
@@ -267,13 +222,8 @@ export interface DeltaJournalStorageManifest {
   migrationId: string;
   sourceRevision: number;
   sourceDigest: string;
-  /** Version 3 is only ever published over a cleaned-up version 2 scope. */
   cleanupComplete: true;
   journal: typeof DELTA_JOURNAL_FORMAT;
-  /**
-   * The version 2 manifest the scope was promoted from, verbatim, so a
-   * demotion restores its exact bytes. Readers ignore it.
-   */
   demotesTo?: unknown;
 }
 
@@ -297,53 +247,27 @@ export interface DeltaJournalSegmentRecord {
   type: 'segment';
   v: 1;
   scopeId: string;
-  /** Revision of the checkpoint this segment continues from. */
   baseRevision: number;
-  /** Digest of the last record of the previous segment, or the genesis. */
   prev: string;
 }
 
-/** Messages appended to, or written into the mutable suffix of, one chat. */
 export interface DeltaJournalMessagesEffect {
   chatId: string;
-  /**
-   * `append` finalizes rows into the committed log. `active` and
-   * `active-replace` replace the active projection (the latter may drop
-   * uncommitted rows). `active-upsert` replaces active rows by id in place
-   * and appends new ones, carrying only the rows that changed.
-   */
   kind: 'append' | 'active' | 'active-replace' | 'active-upsert';
-  /** The chat had no transcript before this record. */
   create: boolean;
   messages: PersistedChatMessage[];
-  /**
-   * Active kinds only, written by the phase 09 write path: the transcript
-   * revision the chat's log index holds once this effect is applied. It lets
-   * a checkpoint write a run of active updates once, with the revision the
-   * individual writes would have reached. Readers that apply records one by
-   * one ignore it.
-   */
   transcriptRevision?: number;
 }
 
-/** An intentional whole-transcript rewrite (import, reset, replacement). */
 export interface DeltaJournalReplaceEffect {
   chatId: string;
   kind: 'replace';
   create: boolean;
   messages: PersistedChatMessage[];
-  /** The last `activeTailCount` rows become the active projection. */
   activeTailCount: number;
-  /** Transcript revision the replaced log had, for the rewrite revision. */
   priorTranscriptRevision: number;
 }
 
-/**
- * A rewrite expressed against the committed rows the chat has when the
- * record applies: drop `removedMessageIds`, replace rows by id from
- * `patches`, move any row whose id is in `tail` to the end, then append
- * `tail`. The last `activeTailCount` rows of the result are active.
- */
 export interface DeltaJournalPatchEffect {
   chatId: string;
   kind: 'patch';
@@ -371,20 +295,9 @@ export interface DeltaJournalCommitRecord {
   prev: string;
   fromRevision: number;
   toRevision: number;
-  /** Mutation identities this record applied, for idempotent retry. */
   mutationIds: string[];
-  /**
-   * Group commit: the byte offset of the first frame of the batch this
-   * record was appended with. A batch is written with one append and one
-   * sync, so none of it is acknowledged before all of it is durable. Absent
-   * on a batch's first record and on a record written alone. Recovery uses
-   * it only to tell an unsynced batch's damaged tail from corruption
-   * followed by acknowledged data (see {@link scanDeltaJournalFrames}).
-   */
   batchStart?: number;
-  /** Index metadata change; never whole indexes, never descriptors. */
   delta: IndexDelta;
-  /** One effect per chat, applied in order. */
   transcripts: DeltaJournalTranscriptEffect[];
 }
 
@@ -428,7 +341,6 @@ export interface DeltaJournalV2CommitRecord {
   transcripts: DeltaJournalV2TranscriptEffect[];
   streamRegistrations: TranscriptStreamRegistration[];
   descriptorUpdates: TranscriptStreamDescriptorUpdate[];
-  /** Canonical registry entries admitted atomically with transcript effects. */
   registryEffects?: DelegationRegistryJournalEffect[];
 }
 export type DeltaJournalV2Record =
@@ -436,7 +348,6 @@ export type DeltaJournalV2Record =
   | DeltaJournalV2CommitRecord;
 export type AnyDeltaJournalRecord = DeltaJournalRecord | DeltaJournalV2Record;
 
-/** Stable identity for per-record duplicate detection and stream lookup. */
 export function transcriptTargetKey(target: TranscriptTarget): string {
   return JSON.stringify(
     target.kind === 'primary'
@@ -458,28 +369,12 @@ export function normalizeV1TranscriptEffect(
 }
 
 export interface DeltaJournalFrame {
-  /** Byte offset of the frame in the file. */
   offset: number;
-  /** Byte offset just past the frame. */
   end: number;
   digest: string;
   payload: Buffer;
 }
 
-/**
- * Why the bytes after the verified prefix are not a frame.
- *
- * - `incomplete`: the header or the payload it declares runs past the end
- *   of the file, as an append cut short leaves it.
- * - `checksum_mismatch`: a complete header whose magic, length or checksum
- *   is invalid, as a full-length write whose sync never completed can leave
- *   it after power loss.
- *
- * Either way no verified frame follows, so the record was never
- * acknowledged and the log ends before it. A verified frame whose payload is
- * not a valid record is neither: its checksum proves those bytes were
- * written, so it fails closed instead.
- */
 export type DeltaJournalTailReason = 'incomplete' | 'checksum_mismatch';
 
 export interface DeltaJournalTornTail {
@@ -490,12 +385,7 @@ export interface DeltaJournalTornTail {
 
 export interface DeltaJournalFrameScan {
   frames: DeltaJournalFrame[];
-  /** Length of the longest prefix made only of complete, verified frames. */
   validEnd: number;
-  /**
-   * Bytes after `validEnd` that do not form a verified frame and are not
-   * followed by one: an append that was never acknowledged.
-   */
   tornTail?: DeltaJournalTornTail;
 }
 
@@ -506,10 +396,6 @@ export function encodeDeltaJournalFrame(record: AnyDeltaJournalRecord): {
   return frameDeltaJournalPayload(Buffer.from(JSON.stringify(record), 'utf8'));
 }
 
-/**
- * Frame payload bytes as they are stored: a record's JSON, or, for a sealed
- * scope, its envelope. The checksum and the chain digest cover these bytes.
- */
 export function frameDeltaJournalPayload(payload: Buffer): {
   frame: Buffer;
   digest: string;
@@ -544,18 +430,8 @@ function probeFrame(bytes: Buffer, offset: number): FrameProbe {
   return { offset, end, digest: checksum.toString('hex'), payload };
 }
 
-/**
- * Split a journal file into verified frames. An invalid or incomplete frame
- * that no verified frame follows is a torn tail: a write that was never
- * synced, so never acknowledged. Anything after it is reported, not
- * returned. A verified frame after an invalid one means acknowledged data
- * follows corruption, which fails closed, unless that frame is a later
- * record of the batch the invalid bytes are in: the batch was one unsynced
- * append, so the tail starts at the invalid bytes.
- */
 export async function scanDeltaJournalFrames(
   bytes: Buffer,
-  /** A sealed scope's frame payloads are envelopes; this opens one. */
   openPayload: (frame: DeltaJournalFrame) => Promise<Buffer> = (frame) =>
     Promise.resolve(frame.payload),
 ): Promise<DeltaJournalFrameScan> {
@@ -580,9 +456,6 @@ export async function scanDeltaJournalFrames(
   ) {
     const probe = probeFrame(bytes, candidate);
     if (typeof probe !== 'object') continue;
-    // Group commit writes a batch with one append and one sync. A verified
-    // frame of the batch the damage is in was never acknowledged either.
-    // Any other verified frame was appended after that batch's sync.
     if (!(await continuesBatchFrom(probe, offset, openPayload)))
       throw new ChatDeltaJournalIntegrityError(
         `Delta journal is corrupt at byte ${offset} before a later valid record`,
@@ -595,7 +468,6 @@ export async function scanDeltaJournalFrames(
     tornTail: {
       offset,
       bytes: bytes.length - offset,
-      // Whole frames follow the damage: keep them for inspection.
       reason:
         stop === 'incomplete' && !batchFollows
           ? 'incomplete'
@@ -604,12 +476,6 @@ export async function scanDeltaJournalFrames(
   };
 }
 
-/**
- * Whether a verified frame found after damage at `damagedAt` is a later
- * record of a batch that began at or before the damage: it names that
- * batch's first frame (`batchStart`), which only a record that is not the
- * first of its batch does.
- */
 async function continuesBatchFrom(
   frame: DeltaJournalFrame,
   damagedAt: number,
@@ -732,7 +598,6 @@ function parseEffect(value: unknown): DeltaJournalTranscriptEffect {
 
 const UTF8 = new TextDecoder('utf-8', { fatal: true });
 
-/** Decode one verified frame. Unknown record versions fail closed. */
 export function decodeDeltaJournalRecord(
   frame: DeltaJournalFrame,
 ): DeltaJournalRecord {
@@ -876,8 +741,6 @@ function parseV2Effect(value: unknown): DeltaJournalV2TranscriptEffect {
     throw new ChatDeltaJournalIntegrityError(
       'Primary effect requires primary target',
     );
-  // The legacy payload validator retains all six effect semantics. Its
-  // synthesized chatId is never used for addressing the child stream.
   const parsed = parseEffect({ ...value, chatId: targetResult.data.chatId });
   if (parsed.kind === 'delete')
     return { kind: 'delete', target: targetResult.data };
@@ -911,7 +774,6 @@ function parseV2Effect(value: unknown): DeltaJournalV2TranscriptEffect {
   };
 }
 
-/** Child payloads never enter the primary effect parser. */
 function parseChildEffect(
   value: Record<string, unknown>,
 ): DeltaJournalV2TranscriptEffect {
@@ -1096,7 +958,6 @@ function isSettledStatus(value: unknown): value is DelegateSettledStatus {
   );
 }
 
-/** Stored results never carry the spawn-only lifetime refusal. */
 function isDelegationErrorCode(
   value: unknown,
 ): value is SettledDelegationErrorCode {
@@ -1364,7 +1225,6 @@ function parseResultEntry(value: unknown): DelegationTranscriptResultEntry {
 
 function parseRegistryEffect(value: unknown): DelegationRegistryJournalEffect {
   const effect = parseRegistryEffectFields(value);
-  // The store bounds the whole effect: refuse here, before the record syncs.
   if (!registryEntryWithinLimit(effect))
     throw new ChatDeltaJournalIntegrityError(
       'Delegation registry effect exceeds its metadata bound',
@@ -1572,7 +1432,6 @@ function validateRegistryEffectClosure(
   }
 }
 
-/** Decode a strict format-4 record without changing the v1 decoder. */
 export function decodeDeltaJournalV2Record(
   frame: DeltaJournalFrame,
 ): DeltaJournalV2Record {
@@ -1680,8 +1539,6 @@ export function decodeDeltaJournalV2Record(
   if (registryEffects) {
     const registryIdentities = new Set<string>();
     for (const effect of registryEffects) {
-      // A large batch's admissions span several effects for one target, so
-      // admissions are duplicates only per item revision.
       const keys =
         effect.kind === 'delegation-generation'
           ? [
@@ -1809,7 +1666,6 @@ export function decodeJournalRecordForSegment(
     : decodeDeltaJournalV2Record(frame);
 }
 
-/** Effects that change only a chat's active projection. */
 export function isActiveEffect(
   effect: DeltaJournalTranscriptEffect,
 ): effect is DeltaJournalMessagesEffect & {
@@ -1823,7 +1679,6 @@ export function isActiveEffect(
   );
 }
 
-/** Every message an effect carries, for artifact verification. */
 export function effectMessages(
   effect: DeltaJournalTranscriptEffect,
 ): PersistedChatMessage[] {
@@ -1832,11 +1687,6 @@ export function effectMessages(
   return effect.messages;
 }
 
-/**
- * The effect's rows with the finality its write gives them: appended,
- * patched and replaced committed rows are final; active rows and the
- * active suffix (`activeTailCount`) are open.
- */
 export function effectRowsWithFinality(
   effect: DeltaJournalTranscriptEffect,
 ): Array<{ message: PersistedChatMessage; final: boolean }> {

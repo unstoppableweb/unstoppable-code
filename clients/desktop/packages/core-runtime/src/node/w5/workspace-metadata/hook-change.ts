@@ -17,10 +17,6 @@ type WireHookMap = NonNullable<
 
 export type StoredHookActionGuard = (action: unknown) => action is HookAction;
 
-/**
- * A wire hook map as the desktop stores it. An action the stored read would
- * drop is refused before any key is used, as Electron main's host refuses it.
- */
 function hookMap(
   map: WireHookMap | undefined,
   isStoredHookAction: StoredHookActionGuard,

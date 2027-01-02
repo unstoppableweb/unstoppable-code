@@ -1,16 +1,5 @@
 #!/usr/bin/env node
 
-/**
- * Builds the Windows named-pipe security addon
- * (packages/core-platform/native/windows-pipe) with the root node-gyp,
- * against the headers of the Node running this script. Other hosts build
- * nothing: the addon is Windows-only and the daemon loads it only on win32.
- *
- * Usage: node scripts/build-windows-pipe-security.mjs [--out <file>]
- * `--out` copies the built addon there (the daemon build stages it beside
- * the executable as windows-pipe-security.node).
- */
-
 import { execFileSync } from 'node:child_process';
 import { copyFileSync, existsSync, mkdirSync } from 'node:fs';
 import { createRequire } from 'node:module';
@@ -32,10 +21,6 @@ export const WINDOWS_PIPE_SECURITY_BUILD_OUTPUT = join(
   'windows_pipe_security.node',
 );
 
-/**
- * Rebuilds the addon and returns its path, or `null` off Windows.
- * Throws when node-gyp fails or produces no addon.
- */
 export function buildWindowsPipeSecurity({ out } = {}) {
   if (process.platform !== 'win32') return null;
   const nodeGyp = createRequire(import.meta.url).resolve(

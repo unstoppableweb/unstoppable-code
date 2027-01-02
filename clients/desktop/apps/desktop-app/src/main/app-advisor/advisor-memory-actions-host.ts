@@ -10,7 +10,6 @@ import type {
   PersonConfirmation,
 } from './advisor-memory-actions';
 
-/** This chat's AskUserQuestion, with each answer's provenance. */
 export type RequestUserAnswers = (
   questions: Array<{
     question: string;
@@ -22,13 +21,8 @@ export type RequestUserAnswers = (
   Array<{ selectedOptions: string[]; answeredBy?: 'person' | 'agent' }>
 >;
 
-/**
- * The core.memory maintenance operations as the advisor chat, each call with
- * only its operation's grant (CAN-6005), and the person's confirmation.
- */
 export function mainAdvisorMemoryActionHost(options: {
   chatId: string;
-  /** This tool call's key, shared by its retries. */
   callKey: string;
   requestUserAnswers: RequestUserAnswers;
 }): AdvisorMemoryActionHost {
@@ -127,12 +121,9 @@ export function mainAdvisorMemoryActionHost(options: {
           },
         ]);
       } catch (error) {
-        // A dismissal declines; any failure to ask someone fails closed.
         return isAskUserDismissal(error) ? 'declined' : 'no_person';
       }
       const answer = answers[0];
-      // Only a person's answer confirms; an agent's or one of unknown origin
-      // never does.
       if (answer?.answeredBy !== 'person') return 'no_person';
       return answer.selectedOptions.includes(labels.confirm)
         ? 'confirmed'

@@ -23,14 +23,8 @@ import {
   useOptionalSettingsStore,
 } from '@canopy/app-state/settings';
 
-// The Notifications page's loading parts. Light on purpose: the host's
-// loading frame draws `NotificationsPageSkeleton` before the page's chunk
-// loads, and the Email section draws the same rows while its reads run.
-// Sample data only; nothing here reads or writes.
-
 const noop = (): void => undefined;
 
-/** A switch row with its mark, as the page's rows draw them. */
 function SampleSwitchRow({
   mark,
   title,
@@ -50,7 +44,6 @@ function SampleSwitchRow({
   );
 }
 
-/** The Email section's heading over its box. */
 export function EmailNotificationsSectionFrame({
   children,
 }: {
@@ -67,13 +60,6 @@ export function EmailNotificationsSectionFrame({
   );
 }
 
-/**
- * The Email rows known before their reads answer: the work digest's when the
- * settings bootstrap says digests are on (hosts without the settings store,
- * the web, don't know), and "Updates to installed items" when the host offers
- * it. "Artifacts shared with me" is never known early: its read decides
- * whether it exists for this account.
- */
 export function useKnownEmailRows(): {
   readonly digest: boolean;
   readonly installUpdates: boolean;
@@ -89,20 +75,13 @@ export function useKnownEmailRows(): {
   };
 }
 
-/**
- * The Email box until its reads answer: the rows known to show (see
- * {@link useKnownEmailRows}), in the loaded box's order.
- */
 export function EmailRowsSkeleton({
   digest,
   installUpdates,
   artifactShare = false,
 }: {
-  /** The work digest and Past digests. */
   readonly digest: boolean;
-  /** "Updates to installed items". */
   readonly installUpdates: boolean;
-  /** "Artifacts shared with me", once its read has said it shows. */
   readonly artifactShare?: boolean;
 }): JSX.Element {
   return (
@@ -150,15 +129,8 @@ export function EmailRowsSkeleton({
   );
 }
 
-/**
- * `/account/notifications` while its route loads: "Show notifications" with
- * the account's phone row, then Email with the rows known to show, as the
- * Email section draws them while its reads run. A host's own rows and
- * sections (this computer's, on desktop) are not known here.
- */
 export function NotificationsPageSkeleton(): JSX.Element {
   const known = useKnownEmailRows();
-  // `NotificationsPage`'s wrapper.
   return (
     <div className="flex flex-col gap-10">
       <SettingsRowsSection

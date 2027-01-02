@@ -1,7 +1,3 @@
-/* V-3/V-6 identity rules align with TypeScript policy.ts.
- * D3 selects the login Keychain; D6 limits the fixture to native CI coverage.
- * D4's serialized unlock-only UI is owned by the executor, not this policy.
- */
 #ifndef CANOPY_SECRET_PROTECTION_POLICY_H
 #define CANOPY_SECRET_PROTECTION_POLICY_H
 
@@ -18,7 +14,6 @@ static bool policy_valid_service(const char *service) {
     return false;
 }
 
-/* Keep aligned with keychainAccount and authority validation in policy.ts. */
 static bool policy_valid_account(const char *service, const char *account) {
     size_t prefix = strlen(service), len = strlen(account);
     size_t authority = prefix + 1, slot = authority + 65;
@@ -40,7 +35,6 @@ static OSStatus policy_open_keychain(const char *fixture_path, SecKeychainRef *k
     return SecKeychainOpen(fixture_path, keychain);
 #else
     (void)fixture_path;
-    /* Explicit login Keychain; never the mutable default or global search list. */
     struct passwd pwd, *found = NULL;
     char storage[16384], path[PATH_SIZE];
     if (getpwuid_r(getuid(), &pwd, storage, sizeof storage, &found) || !found || !found->pw_dir || found->pw_dir[0] != '/')
@@ -52,10 +46,9 @@ static OSStatus policy_open_keychain(const char *fixture_path, SecKeychainRef *k
 }
 
 static OSStatus policy_create_access(CFStringRef service, SecAccessRef *access) {
-    /* NULL list restricts the ACL to the creator's designated requirement. */
     return SecAccessCreate(service, NULL, access);
 }
 
-#endif /* __APPLE__ */
+#endif
 
 #endif

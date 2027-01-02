@@ -8,7 +8,6 @@ import type {
 } from '@canopy/ui-app/capability';
 import { registeredHostedSettingsClient } from '@/client/hosted-settings-client-registry';
 
-/** A shared connection in force for the project, before its tools load. */
 interface InForceConnection {
   readonly id: string;
   readonly name: string;
@@ -20,24 +19,10 @@ type ToolsRead =
   | { readonly kind: 'failed' };
 
 export interface AutomationSharedWritesSource {
-  /** The project's shared connections in force, each with its tools' read. */
   readonly connections: AutomationSharedWritesConnection[];
-  /** Reads one connection's tools again. */
   readonly retry: (connectionId: string) => void;
 }
 
-/**
- * The shared connections an automation's scheduled runs may be allowed to
- * write through (CAN-6252), with each one's tools. They are the connections
- * the organization project's shared setup puts in force for everyone in it
- * (`organization.projects.setup`'s `connectors.effective`), available and
- * connected, when the person may use them in the project. Each one's tools
- * come from `organization.settings.connections.tools` with the project, which
- * a person on the project may read. A setup that can't be read is reported
- * and lists nothing: the run still reads, and writes nothing it wasn't
- * allowed. A connection whose tools can't be read says so in the form with a
- * retry, and holds up nothing else.
- */
 export function useAutomationSharedWrites(
   owner: WorkspaceOwnerBinding | undefined,
   active: boolean,
@@ -57,7 +42,6 @@ export function useAutomationSharedWrites(
     readonly key: string;
     readonly byId: Readonly<Record<string, ToolsRead>>;
   }>({ key: '', byId: {} });
-  // The project whose reads may still land; a read for another one is dropped.
   const currentKey = useRef<string | null>(null);
 
   const readTools = useCallback(
@@ -82,8 +66,6 @@ export function useAutomationSharedWrites(
         settle({ kind: 'failed' });
         return;
       }
-      // A failure shows in the form's ErrorBanner, which records it; it is
-      // not reported again here.
       client
         .read('organization.settings.connections.tools', {
           organizationId: readOrganizationId,

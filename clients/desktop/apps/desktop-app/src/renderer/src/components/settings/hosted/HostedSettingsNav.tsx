@@ -44,27 +44,12 @@ import {
 } from './hosted-settings-model';
 import { startHostedSettingsSignIn } from './hosted-settings-sign-in';
 
-/** Test-id prefix shared with the local rows (`settings-nav-<key>`). */
 export const HOSTED_SETTINGS_NAV_TEST_ID_PREFIX = 'settings-nav-';
 
-/**
- * Your AI Credits page went by Billing, so search still finds it by that
- * name and by what it holds.
- */
 const AI_CREDITS_SEARCH_KEYWORDS = 'billing payment methods invoices';
 
-/** An organization's results list pages only, so no setting is opened. */
-function noSettingToOpen(): void {
-  // Nothing to do.
-}
+function noSettingToOpen(): void {}
 
-/**
- * Keeps the browsed organization in step with the hosted destination: an
- * organization route browses its organization; account pages and the
- * Organizations list and local app settings browse Personal.
- * The store browses the route Settings opened on from its creation,
- * so this does nothing (and fetches nothing more) on the first render.
- */
 function useBrowsedOrganizationSync(): void {
   const store = useSettingsStoreApi();
   const route = useNavigationStore(
@@ -78,27 +63,11 @@ function useBrowsedOrganizationSync(): void {
 }
 
 export interface HostedSettingsNavProps {
-  /** Settings is open; the bootstrap is fetched only then. */
   readonly open: boolean;
-  /**
-   * Draws the rail for your own account: the settings rail's groups, which
-   * place each hosted page's row beside the local tabs.
-   */
   readonly renderPersonalRail: PersonalRailRenderer;
-  /** What the rail's search field holds. */
   readonly query: string;
 }
 
-/**
- * The settings rail with hosted settings available: your account's rows
- * under You, the scope picker heading one organization's rows (the browsed
- * one, else the active one), then this computer's settings. Without the
- * workspace context it shows one scope at a time: the picker, then your
- * account's rail or the browsed organization's rows. Hosted rows are links
- * through the desktop host, so choosing one navigates inside the overlay.
- * The current row is selected only while a hosted destination shows, so
- * exactly one rail row is selected across hosted and local groups.
- */
 export function HostedSettingsNav({
   open,
   renderPersonalRail,
@@ -117,15 +86,10 @@ export function HostedSettingsNav({
   const entry = useSettingsBootstrap(browsedOrganizationId, {
     enabled: open && signedIn,
   });
-  // While the browsed organization's bootstrap loads, keep the account rows
-  // from the account-only bootstrap rather than collapsing to the defaults.
   const accountBootstrap = useSettingsStore(
     (state) => selectSettingsBootstrap(state, null).data,
   );
   const bootstrap = signedIn ? (entry.data ?? accountBootstrap) : null;
-  // Before the bootstrap says, draw the rows it will most likely confirm:
-  // this account's persisted entry, else the flag snapshot. Bootstraps from
-  // an earlier open are already in the store.
   const persisted = useHostedSettingsPersistedNavModel();
   const billingFlag = useFeatureFlagsStore((state) =>
     state.isEnabled(CLIENT_FEATURE_FLAGS.canopyBillingEnabled.key),
@@ -133,7 +97,6 @@ export function HostedSettingsNav({
   const digestsFlag = useFeatureFlagsStore((state) =>
     state.isEnabled(CLIENT_FEATURE_FLAGS.canopyDigestsEnabled.key),
   );
-  // The browsed organization's own bootstrap decides its group once known.
   const organizationKnown = entry.data !== null;
   const organizationName =
     browsedOrganizationId === null
@@ -170,8 +133,6 @@ export function HostedSettingsNav({
     () => hostedSettingsNavModel(bootstrap, browsedOrganizationId, fallback),
     [bootstrap, browsedOrganizationId, fallback],
   );
-  // The organization shown under You: the browsed one, Personal on its
-  // account pages, else the active one. Signed out there is none.
   const workspaceTarget = useSettingsRailTarget(
     browsedOrganizationId,
     location === null ? null : settingsRouteToPath(location.route),
@@ -207,8 +168,6 @@ export function HostedSettingsNav({
     location?.route ?? null,
     browsedOrganizationId,
   );
-  // You draws only the account group's rows: Personal's AI Credits row keeps
-  // the account's Billing key but belongs to the organization below.
   const accountRowsByKey = new Map(
     shared.account
       .flatMap((group) => group.rows)
@@ -221,8 +180,6 @@ export function HostedSettingsNav({
     const Icon = row.icon;
     const accountPage = accountNavPageForRowKey(row.key);
     return {
-      // Personal's account rows (AI Credits) answer to their account
-      // page's id, so that page's search entries still find them.
       id: accountPage ?? row.key,
       label: row.label,
       keywords:
@@ -230,8 +187,6 @@ export function HostedSettingsNav({
       icon: <Icon size={16} />,
       open: (scrollTo) => {
         if (row.disabled) return;
-        // A setting found by search opens its page scrolled to it, as You's
-        // own hosted rows do.
         const route = parseSettingsPathname(row.href);
         if (scrollTo === undefined || route === null) router.push(row.href);
         else
@@ -254,10 +209,6 @@ export function HostedSettingsNav({
     );
   };
   const searching = query.trim() !== '';
-  // Account and organization names are user-authored: replay masks their
-  // text. The literal is `POSTHOG_REPLAY_MASK_CLASS` (static for the design
-  // lint); the overlay's hosted test pins the two together. It is the
-  // recorder's marker, not styling, so the restyle contract does not apply.
   const picker = (
     <SettingsScopePicker
       model={rail.nav}
@@ -288,8 +239,6 @@ export function HostedSettingsNav({
     />
   );
   if (rail.kind === 'combined')
-    // The organization under its picker, your account, then this computer.
-    // A search lists the organization's rows with the rest.
     return (
       <>
         {renderPersonalRail(
@@ -306,14 +255,10 @@ export function HostedSettingsNav({
     );
   return (
     <>
-      {/* Held from the first render while the account loads, so rows never
-          jump down when it arrives (the rail keeps its scroll anchor). */}
       {account.status !== 'signed_out' ? picker : null}
       {browsedOrganizationId === null ? (
         renderPersonalRail(hostedRow)
       ) : searching ? (
-        // An organization's pages, found by name: the same results list the
-        // personal rail shows, with the rows this rail would have drawn.
         <SettingsSearchResults
           tabs={organizationTabs}
           matches={searchSettings(organizationTabs, [], query)}
@@ -324,7 +269,6 @@ export function HostedSettingsNav({
               ?.open();
           }}
           onOpenSetting={noSettingToOpen}
-          // The ids the personal rail's results carry.
           testIdPrefix="settings-"
         />
       ) : (

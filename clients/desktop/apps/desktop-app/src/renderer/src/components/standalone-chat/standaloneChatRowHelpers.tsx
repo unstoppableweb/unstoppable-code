@@ -6,11 +6,6 @@ import { ClaudeLogo } from '../ClaudeLogo';
 import { CodexLogo } from '../CodexLogo';
 import { getStandaloneChatDisplayLabel } from './chat-label';
 
-/**
- * Resolve the display label for a standalone chat row. Mirrors the rail's
- * `getChatLabel`: prefers the persisted description/title, falling back to a
- * live tab title when the persisted values are placeholders.
- */
 export function getStandaloneRowLabel(
   chat: StandaloneChatMeta,
   liveTitle?: string,
@@ -24,11 +19,6 @@ export function getStandaloneRowLabel(
   });
 }
 
-/**
- * Narrow the desktop's broader {@link AgentProviderType} (which can include
- * `'ollama'`) to the shared row's `'claude' | 'codex'` union. Any non-Codex
- * provider falls through to the Claude branch.
- */
 export function toStandaloneRowProvider(
   provider: AgentProviderType | undefined,
 ): 'claude' | 'codex' | undefined {

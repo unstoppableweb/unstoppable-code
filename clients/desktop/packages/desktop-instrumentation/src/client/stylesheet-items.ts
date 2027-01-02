@@ -1,4 +1,3 @@
-/** At-rules whose blocks hold style rules that can each be masked. */
 export const BLOCK_AT_RULES: ReadonlySet<string> = new Set([
   'media',
   'supports',
@@ -7,7 +6,6 @@ export const BLOCK_AT_RULES: ReadonlySet<string> = new Set([
   'scope',
 ]);
 
-/** Ends of each top-level item (rule, at-rule or statement), or null if unbalanced. */
 export function splitTopLevel(css: string): string[] | null {
   const items: string[] = [];
   let depth = 0;
@@ -48,7 +46,6 @@ export function splitTopLevel(css: string): string[] | null {
   return items;
 }
 
-/** The index of an item's first top-level `{`, skipping strings and comments. */
 export function blockStart(item: string): number {
   let quote = '';
   for (let i = 0; i < item.length; i += 1) {
@@ -77,7 +74,6 @@ export function atRuleName(item: string): string | null {
   return match?.[1]?.toLowerCase() ?? null;
 }
 
-/** Whether an item holds only comments and whitespace. */
 export const isBlank = (item: string): boolean =>
   item.replace(/\/\*[\s\S]*?\*\//g, '').trim() === '';
 

@@ -26,6 +26,7 @@ const root = resolve(__dirname, '..');
 const selectedBrandId = process.env.CANOPY_BRAND ?? 'canopy';
 const args = new Set(process.argv.slice(2));
 const watchMode = args.has('--watch');
+const checkMode = args.has('--check');
 const skipBrandPrepare =
   args.has('--skip-brand-prepare') || args.has('--no-prepare-brand');
 const selectedBrand = skipBrandPrepare
@@ -47,10 +48,13 @@ const resourcesRoot = join(
   'actions',
 );
 const brandPrepareLockDir = join(root, '.cache', 'brand', '.prepare.lock');
-// Outside the rendered resources, which are packaged, embedded and re-rendered
-// by enumeration, but on the same file system so a rename replaces atomically.
-// Brand preparation leaves dot-entries of the brand cache alone.
 const outputWritesDir = join(root, '.cache', 'brand', '.builtin-action-writes');
+const ZOD_FREE_ACTIONS = new Set([
+  'find-tickets',
+  'gather-linear-context',
+  'read-linear-ticket',
+  'read-ticket',
+]);
 const OUTPUT_HEALTH_CHECK_INTERVAL_MS = 2_000;
 let buildInProgress = false;
 
@@ -103,7 +107,6 @@ function isBuiltNodeEntry(runs) {
   );
 }
 
-/** A built action runs `index.js` directly or as a host action's Node fallback. */
 function runsUseBuiltEntry(runs) {
   return (
     isBuiltNodeEntry(runs) ||
@@ -146,12 +149,6 @@ function trackBuildActivityPlugin() {
   };
 }
 
-// Pipeline steps, dev processes and concurrent test suites run these bundles
-// while another build rewrites them. esbuild writes an output in place
-// (truncate, then write), so a step could load an empty or partial bundle and
-// fail with a SyntaxError. Each output goes to a temporary file and is renamed
-// over the target, so a reader opens either the old bundle or the new one,
-// whole (CAN-7241).
 function writeOutputFileAtomically(file) {
   mkdirSync(dirname(file.path), { recursive: true });
   mkdirSync(outputWritesDir, { recursive: true });
@@ -168,7 +165,6 @@ function writeOutputFileAtomically(file) {
   }
 }
 
-/** Writes the build's outputs, unless an earlier plugin or esbuild failed it. */
 function writeOutputsAtomicallyPlugin() {
   return {
     name: 'write-outputs-atomically',
@@ -260,6 +256,36 @@ function forbidMainProcessImportsInBuiltinActionsPlugin() {
   };
 }
 
+function forbidZodInTicketActionsPlugin() {
+  return {
+    name: 'forbid-zod-in-ticket-actions',
+    setup(buildContext) {
+      buildContext.onEnd((result) => {
+        const errors = Object.entries(result.metafile?.outputs ?? {})
+          .filter(
+            ([outputPath, output]) =>
+              ZOD_FREE_ACTIONS.has(basename(dirname(outputPath))) &&
+              Object.entries(output.inputs).some(
+                ([input, { bytesInOutput }]) =>
+                  bytesInOutput > 0 &&
+                  /(?:^|\/)node_modules\/zod\//.test(input),
+              ),
+          )
+          .map(([outputPath, output]) => ({
+            text:
+              `Builtin action "${basename(dirname(outputPath))}" bundles zod, which brings it to ${output.bytes} bytes. ` +
+              'Import the module that defines what the step needs, not a barrel such as @canopy/protocol/canopy-core. Its workspace modules are:\n' +
+              Object.keys(output.inputs)
+                .filter((input) => /^(?:apps|packages)\//.test(input))
+                .map((input) => `- ${input}`)
+                .join('\n'),
+          }));
+        return errors.length > 0 ? { errors } : undefined;
+      });
+    },
+  };
+}
+
 function getBuildOptions(entryPoints) {
   return {
     entryPoints,
@@ -271,7 +297,6 @@ function getBuildOptions(entryPoints) {
     format: 'cjs',
     sourcemap: true,
     metafile: true,
-    // writeOutputsAtomicallyPlugin writes the outputs.
     write: false,
     alias: {
       '@canopy/protocol': join(root, 'packages', 'protocol', 'src'),
@@ -283,7 +308,6 @@ function getBuildOptions(entryPoints) {
         'copilot-recipient',
         'src',
       ),
-      '@canopy/code-graph': join(root, 'packages', 'code-graph', 'src'),
       '@canopy/execution-engine': join(
         root,
         'packages',
@@ -301,22 +325,9 @@ function getBuildOptions(entryPoints) {
       ),
     },
     external: ['node:*'],
-    // The bundled ESM Claude SDK calls createRequire(import.meta.url). esbuild's cjs
-    // output rewrites import.meta to {}, so import.meta.url becomes undefined
-    // and createRequire throws at module load. Resolve every import.meta.url
-    // to the emitted bundle's own file URL instead.
     define: {
       'import.meta.url': '__canopyBundleImportMetaUrl',
-      // Mirror the renderer/main `__CANOPY_E2E__` build gate
-      // (electron.vite.config.ts) so build-time-gated UI-automation seams in
-      // shared code are inlined
-      // to a boolean literal here too. `false` in every production build → the
-      // gated branch (and its `CANOPY_MOCK_*` markers) is dead-code-eliminated
-      // from builtin-action subprocess bundles; only `CANOPY_E2E_BUILD=1` sets
-      // it true. See docs/ui-automation-coverage/11-build-time-gating-principle.md.
       __CANOPY_E2E__: JSON.stringify(process.env.CANOPY_E2E_BUILD === '1'),
-      // The local-only build profile, parsed by the same helper as
-      // electron.vite.config.ts so action bundles match the desktop.
       __CANOPY_LOCAL_ONLY__: JSON.stringify(readLocalOnlyBuildEnv(process.env)),
       __CANOPY_SELF_HOST__: JSON.stringify(readSelfHostBuildEnv(process.env)),
       __CANOPY_MOCK_LLM_BASE_URL__:
@@ -329,17 +340,22 @@ function getBuildOptions(entryPoints) {
           ? (JSON.stringify(process.env.CANOPY_LINEAR_API_BASE_URL) ??
             'undefined')
           : 'undefined',
+      __CANOPY_JIRA_API_BASE_URL__:
+        process.env.CANOPY_E2E_BUILD === '1'
+          ? (JSON.stringify(process.env.CANOPY_JIRA_API_BASE_URL) ??
+            'undefined')
+          : 'undefined',
     },
     banner: {
       js: "var __canopyBundleImportMetaUrl = require('node:url').pathToFileURL(__filename).href;",
     },
     logLevel: 'info',
-    // End callbacks run in this order: the import check's errors stop the
-    // write, and a watch build counts as in progress until its outputs land.
     plugins: [
       forbidMainProcessImportsInBuiltinActionsPlugin(),
-      writeOutputsAtomicallyPlugin(),
-      trackBuildActivityPlugin(),
+      forbidZodInTicketActionsPlugin(),
+      ...(checkMode
+        ? []
+        : [writeOutputsAtomicallyPlugin(), trackBuildActivityPlugin()]),
     ],
   };
 }
@@ -393,7 +409,20 @@ async function main() {
     return;
   }
 
-  const options = getBuildOptions(entryPoints);
+  const zodFreeEntryPoints = entryPoints.filter((entryPoint) =>
+    ZOD_FREE_ACTIONS.has(getActionName(entryPoint)),
+  );
+  if (zodFreeEntryPoints.length !== ZOD_FREE_ACTIONS.size) {
+    throw new Error(
+      `ZOD_FREE_ACTIONS names an action that has no entry point: ${[
+        ...ZOD_FREE_ACTIONS.difference(
+          new Set(zodFreeEntryPoints.map(getActionName)),
+        ),
+      ].join(', ')}`,
+    );
+  }
+
+  const options = getBuildOptions(checkMode ? zodFreeEntryPoints : entryPoints);
 
   if (watchMode) {
     const buildContext = await context(options);
@@ -404,6 +433,11 @@ async function main() {
   }
 
   await build(options);
+  if (checkMode) {
+    process.stdout.write(
+      `Ticket step bundles: ${zodFreeEntryPoints.length} built without zod.\n`,
+    );
+  }
 }
 
 await main();

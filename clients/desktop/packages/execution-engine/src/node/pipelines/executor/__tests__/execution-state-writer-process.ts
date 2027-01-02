@@ -1,36 +1,73 @@
-import { access, appendFile, readFile, writeFile } from 'node:fs/promises';
+import { promises as fsPromises } from 'node:fs';
+import { appendFile, readdir, readFile, writeFile } from 'node:fs/promises';
+import { syncBuiltinESMExports } from 'node:module';
+import { basename, dirname, join } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import {
   loadExecutionState,
   saveExecutionState,
+  saveExecutionStateIfUnchanged,
   setExecutionHidden,
   isExecutionStateWriteRefusal,
 } from '../execution-state';
+import { resumePipeline, retryPipelineExecution } from '../pipeline-executor';
+import {
+  ExecutionControlAlreadyAppliedError,
+  ExecutionRunChangedError,
+} from '../run-claim';
+import type { ExecutionOptions } from '../types';
 
-async function waitUntil(time: number): Promise<void> {
-  await new Promise((resolve) =>
-    setTimeout(resolve, Math.max(0, time - Date.now())),
-  );
+async function meet(point: string, writers: number): Promise<void> {
+  await writeFile(`${point}.${process.pid}`, '');
+  const deadline = Date.now() + 40_000;
+  const arrived = async (): Promise<number> =>
+    (await readdir(dirname(point))).filter((name) =>
+      name.startsWith(`${basename(point)}.`),
+    ).length;
+  while ((await arrived()) < writers) {
+    if (Date.now() > deadline) throw new Error(`Nobody else at ${point}`);
+    await delay(10);
+  }
 }
 
-/** Waits for a barrier file another writer process creates. */
-async function waitForFile(filePath: string): Promise<void> {
-  const deadline = Date.now() + 30_000;
-  for (;;) {
-    try {
-      await access(filePath);
-      return;
-    } catch {
-      if (Date.now() > deadline)
-        throw new Error(`Timed out waiting for ${filePath}`);
-      await new Promise((resolve) => setTimeout(resolve, 10));
-    }
+const runtimeIn = (dir: string): ExecutionOptions['runtime'] => ({
+  isModelBlockedByOrgPolicy: () => Promise.resolve(false),
+  isOrgModelPolicyActive: () => Promise.resolve(false),
+  executionsDir: dir,
+  tempRootDir: join(dir, 'tmp'),
+  bundledActionsDir: dir,
+  getProjectActionsDir: (repoPath) => repoPath,
+  getProjectPipelinesDir: (repoPath) => repoPath,
+});
+
+async function claim(
+  control: string,
+  dir: string,
+  {
+    id,
+    claimRevision,
+    receipt,
+  }: { id: string; claimRevision?: string; receipt?: string },
+): Promise<string> {
+  const run = control === 'resume' ? resumePipeline : retryPipelineExecution;
+  try {
+    const handle = await run(id, {
+      cwd: dir,
+      claimRevision,
+      portalCommandId: receipt ?? `local:${process.pid}`,
+      runtime: runtimeIn(dir),
+    });
+    return (await handle.waitForCompletion()).status;
+  } catch (error) {
+    if (error instanceof ExecutionRunChangedError) return 'changed';
+    if (error instanceof ExecutionControlAlreadyAppliedError) return 'applied';
+    throw error;
   }
 }
 
 async function main(): Promise<void> {
-  const [role, dir, fixturePath, countText, startText, releaseText] =
-    process.argv.slice(2);
-  await waitUntil(Number(startText));
+  const [role, dir, fixturePath, writersText] = process.argv.slice(2);
+  const writers = Number(writersText);
   const parsed: unknown = JSON.parse(await readFile(fixturePath, 'utf8'));
   if (
     typeof parsed !== 'object' ||
@@ -40,65 +77,46 @@ async function main(): Promise<void> {
   ) {
     throw new Error('Expected an execution fixture');
   }
+  await meet(`${fixturePath}.begin`, writers);
+  if (role.startsWith('claim-')) {
+    const { id, ...given } = parsed;
+    process.stdout.write(
+      await claim(role.slice('claim-'.length), dir, { id, ...given }),
+    );
+    return;
+  }
   const state = await loadExecutionState(parsed.id, dir);
   if (!state) throw new Error('Expected the installed execution fixture');
+  if (role === 'first') {
+    let attempted = false;
+    Object.defineProperty(fsPromises, 'link', {
+      value: (): Promise<never> => {
+        attempted = true;
+        return Promise.reject(
+          Object.assign(new Error('No hard links'), { code: 'ENOTSUP' }),
+        );
+      },
+    });
+    syncBuiltinESMExports();
+    const won = await saveExecutionStateIfUnchanged(
+      { ...state, id: 'competing', env: { WRITER: String(process.pid) } },
+      dir,
+      null,
+    );
+    if (won && !attempted) throw new Error('Expected a try with a hard link');
+    process.stdout.write(won ? 'won' : 'lost');
+    return;
+  }
+  if (role === 'show') {
+    await setExecutionHidden(state.id, false, dir, async (next) =>
+      appendFile(`${fixturePath}.receipts`, `${next.hidden ?? false}\n`),
+    );
+    return;
+  }
   Object.assign(state, parsed);
   state.status = 'running';
   state.owner_pid = process.pid;
   delete state.owner_start_identity;
-  if (role === 'main-visibility' || role === 'daemon-visibility') {
-    // CAN-9910 #12836: main takes the run, hides it, waits until the daemon
-    // has been refused by the owner fence, settles the run and keeps hiding
-    // while the daemon unhides it. Barrier files order those phases, not
-    // wall-clock time. Each applied write appends to a log from inside the
-    // store's cross-process lock (where the daemon commits its visibility
-    // receipt), so the log is the lock order.
-    const log = `${fixturePath}.visibility.log`;
-    const mainOwned = `${fixturePath}.main-owned`;
-    const daemonRefused = `${fixturePath}.daemon-refused`;
-    const isMain = role === 'main-visibility';
-    const record = async (next: { status: string }): Promise<void> => {
-      await appendFile(
-        log,
-        `${JSON.stringify({ writer: isMain ? 'main' : 'daemon', status: next.status, hidden: isMain })}\n`,
-      );
-    };
-    const count = Number(countText);
-    if (isMain) {
-      // Main starts the run: it records this process as the live owner.
-      await saveExecutionState(state, dir);
-      await writeFile(mainOwned, '');
-      await setExecutionHidden(state.id, true, dir, record);
-      await waitForFile(daemonRefused);
-      for (let index = 1; index < count; index += 1)
-        await setExecutionHidden(state.id, true, dir, record);
-      const settled = await loadExecutionState(state.id, dir);
-      if (!settled) throw new Error('Expected the running execution');
-      settled.status = 'success';
-      settled.env = { ...settled.env, TEST_SEQUENCE: 'settled' };
-      await saveExecutionState(settled, dir);
-      process.stdout.write('settled\n');
-      for (let index = 0; index < count; index += 1)
-        await setExecutionHidden(state.id, true, dir, record);
-      return;
-    }
-    await waitForFile(mainOwned);
-    const refusals: Record<string, number> = {};
-    let applied = 0;
-    const deadline = Date.now() + 30_000;
-    while (applied < count && Date.now() < deadline) {
-      try {
-        await setExecutionHidden(state.id, false, dir, record);
-        applied += 1;
-      } catch (error) {
-        if (!isExecutionStateWriteRefusal(error)) throw error;
-        refusals[error.reason] = (refusals[error.reason] ?? 0) + 1;
-        await writeFile(daemonRefused, '');
-      }
-    }
-    process.stdout.write(`${JSON.stringify({ applied, refusals })}\n`);
-    return;
-  }
   if (role === 'resumer') {
     try {
       await saveExecutionState(state, dir);
@@ -107,7 +125,7 @@ async function main(): Promise<void> {
       if (!isExecutionStateWriteRefusal(error)) throw error;
       process.stdout.write(`refused:${error.reason}\n`);
     }
-    await waitUntil(Number(releaseText));
+    await meet(`${fixturePath}.tried`, writers);
     return;
   }
   const results: {
@@ -119,7 +137,7 @@ async function main(): Promise<void> {
     hideSucceeded: 0,
     refusals: {},
   };
-  for (let index = 0; index < Number(countText); index += 1) {
+  for (let index = 0; index < 50; index += 1) {
     state.env = {
       ...state.env,
       TEST_SEQUENCE: role === 'owner' ? String(index) : 'intruder',

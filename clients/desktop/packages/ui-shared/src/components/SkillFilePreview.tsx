@@ -27,7 +27,6 @@ export function SkillFilePreview({
   filePath,
   state,
 }: SkillFilePreviewProps): JSX.Element {
-  // A spinner, not a measured skeleton: the file's kind and length are unknown until it loads.
   if (state.loading)
     return (
       <DelayedLoadingPlaceholder>

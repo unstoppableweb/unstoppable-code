@@ -1,12 +1,8 @@
-/** Tracks whether this renderer has a mounted audit or usage-detail consumer. */
 import { useEffect } from 'react';
 
 export interface ObservabilityEntriesInterestRegistry {
-  /** Register one consumer and return its idempotent release. */
   readonly register: () => () => void;
-  /** Whether at least one consumer is currently registered. */
   readonly active: () => boolean;
-  /** Subscribe to zero/nonzero consumer transitions. */
   readonly subscribe: (listener: (active: boolean) => void) => () => void;
 }
 
@@ -41,11 +37,9 @@ export function createObservabilityEntriesInterestRegistry(): ObservabilityEntri
   };
 }
 
-/** Shared by every audit and usage-detail consumer in this renderer. */
 export const observabilityEntriesInterestRegistry: ObservabilityEntriesInterestRegistry =
   createObservabilityEntriesInterestRegistry();
 
-/** Register an observability entries consumer until its component unmounts. */
 export function useObservabilityEntriesInterest(): void {
   useEffect(() => observabilityEntriesInterestRegistry.register(), []);
 }

@@ -28,7 +28,10 @@
     "./conversation": "./src/conversation/index.ts",
     "./conversation/conformance": "./src/conversation/conformance.ts",
     "./core-cowork": "./src/core-cowork/index.ts",
+    "./core-cowork/invoker": "./src/core-cowork/invoker.ts",
+    "./core-cowork/keyed-write-outcome": "./src/core-cowork/keyed-write-outcome.ts",
     "./cloud-pipeline-runs": "./src/cloud-pipeline-runs/index.ts",
+    "./cloud-pipeline-runs/request": "./src/cloud-pipeline-runs/request.ts",
     "./mcp-sign-in": "./src/mcp-sign-in/index.ts"
   },
   "dependencies": {

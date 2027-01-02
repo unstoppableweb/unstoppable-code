@@ -10,16 +10,6 @@ import {
 } from './canopyApp.mjs';
 import { closeCanopy, launchCanopy } from './launchCanopy.mjs';
 
-// CAN-4224: the workflow Designer is every pipeline's default view.
-//   - A new workflow opens in the Designer. Steps are added from its picker,
-//     a job splits into paths, a step's input is edited in its panel, and the
-//     workflow saves and reopens in the Designer with what was built.
-//   - A bundled pipeline opens read-only in the Designer, with its trigger
-//     card; Duplicate makes a copy that opens editable in the Designer.
-//   - An automation opens as its trigger card and one action card, whose
-//     fields are its panel; the action follows its target, and the "+" after
-//     it says why nothing can follow.
-
 const AUTOPILOT_NAME = 'Implementation (Autopilot)';
 
 test.describe.configure({ mode: 'serial' });
@@ -36,7 +26,6 @@ test('Workflow designer core flow (CAN-4224)', async () => {
     const app = new CanopyAppDriver(window);
     await app.waitForShell({ timeout: 30_000 });
 
-    // A new workflow opens in the Designer, with nothing in it yet.
     await app.openPipelinesPage();
     await app.startNewWorkflow('build');
     const shell = window.getByTestId('workflow-edit-shell');
@@ -51,7 +40,6 @@ test('Workflow designer core flow (CAN-4224)', async () => {
       designer.getByTestId('workflow-designer-trigger'),
     ).toBeVisible();
 
-    // The first step, a script, from the picker.
     await designer.getByTestId('workflow-designer-add-first').click();
     await window
       .getByTestId('workflow-step-picker-option')
@@ -61,11 +49,9 @@ test('Workflow designer core flow (CAN-4224)', async () => {
     await expect(
       shell.getByTestId('workflow-designer-step-layout'),
     ).toHaveAttribute('data-placement', 'beside');
-    // Its input, edited in the step's panel.
     const script = shell.locator('textarea').first();
     await script.fill('echo built in the designer');
 
-    // A split after it, from the "+" after the last step.
     await designer.getByTestId('workflow-designer-insert').first().click();
     await window
       .getByTestId('workflow-step-picker-option')
@@ -73,7 +59,6 @@ test('Workflow designer core flow (CAN-4224)', async () => {
       .click();
     await expect(designer.getByTestId('workflow-designer-path')).toHaveCount(2);
     await shell.getByTestId('split-panel-text').fill('The request');
-    // A third path, and a script on it through its own "+".
     await designer.getByTestId('workflow-designer-add-path').click();
     await expect(designer.getByTestId('workflow-designer-path')).toHaveCount(3);
     const thirdPath = designer.getByTestId('workflow-designer-path').nth(2);
@@ -82,7 +67,6 @@ test('Workflow designer core flow (CAN-4224)', async () => {
       .getByTestId('workflow-step-picker-option')
       .filter({ hasText: 'Run script' })
       .click();
-    // The script, the router, two empty paths and path 3's step.
     await expect(designer.getByTestId('workflow-designer-card')).toHaveCount(5);
     await shell.locator('textarea').first().fill('echo on path 3');
 
@@ -103,7 +87,6 @@ test('Workflow designer core flow (CAN-4224)', async () => {
     expect(build.steps[0].run).toBe('echo built in the designer');
     expect(build.steps[1].uses).toBe('builtin/router');
     expect(build.steps[1].with.text).toBe('The request');
-    // Each path is guarded by its route, and only Path 3's holds the script.
     const routes = JSON.parse(build.steps[1].with.routes);
     expect(routes).toEqual(['Path 1', 'Path 2', 'Path 3']);
     const pathJobs = Object.values(content.jobs).filter((job) =>
@@ -115,7 +98,6 @@ test('Workflow designer core flow (CAN-4224)', async () => {
         job.if.endsWith("== 'Path 3'") ? ['echo on path 3'] : [],
       );
 
-    // Reopened, it is in the Designer with what was built.
     await app.openPipelinesPage();
     await app.searchWorkflowsLibrary(content.name);
     await app.openWorkflowsLibraryRow(
@@ -125,7 +107,6 @@ test('Workflow designer core flow (CAN-4224)', async () => {
     await expect(designer.getByTestId('workflow-designer-path')).toHaveCount(3);
     await expect(designer.getByTestId('workflow-designer-card')).toHaveCount(5);
 
-    // A bundled pipeline opens read-only in the Designer, with its trigger.
     await app.openPipelinesPage();
     await app.searchWorkflowsLibrary('Autopilot');
     await app.openWorkflowsLibraryRow(
@@ -141,7 +122,6 @@ test('Workflow designer core flow (CAN-4224)', async () => {
     await expect(readOnly.getByTestId('workflow-designer-insert')).toHaveCount(
       0,
     );
-    // Its cards have no panel to open, so they show disabled.
     await expect(
       readOnly.getByTestId('workflow-designer-card').first(),
     ).toBeDisabled();
@@ -149,8 +129,6 @@ test('Workflow designer core flow (CAN-4224)', async () => {
       readOnly.getByTestId('workflow-designer-trigger'),
     ).toBeDisabled();
 
-    // Duplicate makes a copy that opens editable in the Designer.
-    // An action of the page's toolbar, outside the shell (CAN-4319).
     await window.getByTestId('pipeline-editor-duplicate').first().click();
     await expect
       .poll(async () => (await workflowEditTarget(window))?.source ?? null, {
@@ -164,8 +142,6 @@ test('Workflow designer core flow (CAN-4224)', async () => {
       shell.getByTestId('workflow-designer-insert').first(),
     ).toBeVisible();
 
-    // An automation opens as its trigger and its one action, whose fields
-    // are its panel. Nothing can follow the action, and the "+" says so.
     await app.openPipelinesPage();
     await app.startNewWorkflow('schedule');
     await expect(shell).toBeVisible({ timeout: 20_000 });
@@ -183,18 +159,13 @@ test('Workflow designer core flow (CAN-4224)', async () => {
     await expect(
       automation.getByTestId('workflow-designer-insert-blocked-reason'),
     ).toBeVisible();
-    // The card's fields are its panel: Enter moves into them, and Escape
-    // returns to the card.
     await action.focus();
     await window.keyboard.press('Enter');
     await expect(shell.getByTestId('automations-form-name')).toBeFocused();
     await window.keyboard.press('Escape');
     await expect(action).toBeFocused();
-    // Choosing a chat target redraws the card as a chat.
     await shell.getByTestId('automations-form-action-type-app_advisor').click();
     await expect(action).toContainText('Start chat');
-    // The trigger card opens when it runs in its panel (CAN-7836 phase 07),
-    // over the same form the Trigger tab edits; the action's fields stay.
     await automation.getByTestId('workflow-designer-trigger').click();
     await expect(automation.getByTestId('schedule-setup')).toBeVisible();
     await expect(
@@ -252,8 +223,6 @@ test('Workflow designer drill-in editing (CAN-4224)', async () => {
     await expect(
       shell.getByTestId('workflow-designer-drill-in-position'),
     ).toHaveText('2 of 2');
-    // A script step saves only with a script; filling it leaves focus in
-    // the panel for Escape.
     await shell.locator('textarea').first().fill('echo second step');
     await window.keyboard.press('Escape');
     await expect(layout).toHaveAttribute('data-placement', 'beside');

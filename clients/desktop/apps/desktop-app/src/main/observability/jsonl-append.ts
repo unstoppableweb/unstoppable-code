@@ -2,10 +2,6 @@ import { appendFile, open, type FileHandle } from 'node:fs/promises';
 
 const NEWLINE = 0x0a;
 
-/**
- * Whether the file ends inside a line, as an append cut short by a crash
- * leaves it. A file that is missing or cannot be checked is treated as clean.
- */
 async function endsInsideLine(filePath: string): Promise<boolean> {
   let handle: FileHandle | undefined;
   try {
@@ -22,10 +18,6 @@ async function endsInsideLine(filePath: string): Promise<boolean> {
   }
 }
 
-/**
- * Append complete JSONL lines to `filePath`. A torn last line is ended first,
- * so it stays one unreadable line instead of swallowing the first new record.
- */
 export async function appendJsonlLines(
   filePath: string,
   lines: string,

@@ -1,4 +1,13 @@
 import './chat-storage-host-ports';
+import { AsyncLocalStorage } from 'node:async_hooks';
+import { canopyCapabilityUnavailableError } from '@canopy/core-runtime/runtime/errors';
+import { isChatStateConstructionAdmitted } from '../services/chat-state-construction-gate';
+import {
+  answerTabFields,
+  chatTabFieldUnread,
+  isChatTabFieldRead,
+  refuseUnreadTabFields,
+} from '../canopy-runtime/daemon-chat-tab-fields';
 import type {
   ChatReadSelection,
   TranscriptConsumeOptions,
@@ -17,6 +26,8 @@ import {
   type ThinkingLevel,
 } from '@canopy/desktop-shared/types';
 import { chatInheritsProjectDefaults } from '@canopy/desktop-shared/lib/effective-plugin-selections';
+import { hasPersistentEffort } from '../remote-control/host/persistent-effort-compatibility';
+import { SERVICE_AWAY_KINDS } from './rebase-resolution-launch-error';
 import { isRecord } from './type-guards';
 import { validateWorktreeChatScope } from './validation';
 import { isPersistedChatTab } from '@canopy/core-runtime/node/chat/storage/persisted-chat-tab-validation';
@@ -31,11 +42,6 @@ const pendingRoleReads = new Map<
 >();
 const LEGACY_ROLE_MAX_MESSAGES = 500;
 
-/** Additive legacy recovery through the canonical pinned, read-only preview.
- * No successful or unresolved result is retained across requests. Identity
- * includes the storage root and transcript revision, never just a chat id.
- * Larger legacy histories stay unknown until their next normal write.
- */
 export async function readChatLastMessageRole(
   projectId: string,
   worktreeId: string,
@@ -90,13 +96,144 @@ export { isPersistedChatMessage } from './persisted-chat-message-validation';
 
 export type { ChatTabsFile } from '@canopy/desktop-shared/types';
 
+interface HostedReadScope {
+  projectId: string;
+  worktreeId: string;
+  chatId?: string | null;
+  onDisconnected?: () => never;
+  onServiceAway?: () => void;
+  onServiceBusy?: () => void;
+}
+const hostedReads = new AsyncLocalStorage<HostedReadScope>();
+
+export function withMainHostedChatReads<T>(
+  { projectId, worktreeId, chatId, onServiceBusy }: HostedReadScope,
+  run: () => Promise<T>,
+  onDisconnected?: () => never,
+  onServiceAway?: () => void,
+): Promise<T> {
+  return hostedReads.run(
+    {
+      projectId,
+      worktreeId,
+      chatId,
+      onDisconnected,
+      onServiceAway,
+      onServiceBusy,
+    },
+    run,
+  );
+}
+
+async function withStoredTurnFields(
+  scope: { projectId: string; worktreeId: string },
+  tab: PersistedChatTab,
+): Promise<PersistedChatTab> {
+  const { readHostedTurnSettings } =
+    await import('../canopy-runtime/daemon-chat-hosted-turn-settings');
+  const read = await readHostedTurnSettings(
+    { ...scope, chatId: tab.id },
+    { includeBillingChoice: true },
+  );
+  if (read.status === 'unread' && read.disconnected)
+    hostedReads.getStore()?.onDisconnected?.();
+  if (read.status === 'unread' && SERVICE_AWAY_KINDS.has(read.kind))
+    hostedReads.getStore()?.onServiceAway?.();
+  if (read.status === 'unread' && read.busy)
+    hostedReads.getStore()?.onServiceBusy?.();
+  return read.status === 'read' && read.stored.providerType === tab.providerType
+    ? answerTabFields(tab, read.stored, read.answered, read.unreadable)
+    : tab;
+}
+
+function isMainHostedRead(projectId: string, worktreeId: string): boolean {
+  const scope = hostedReads.getStore();
+  return (
+    scope?.projectId === projectId &&
+    scope.worktreeId === worktreeId &&
+    !isChatStateConstructionAdmitted()
+  );
+}
+
+function isHostedTurnChat(
+  projectId: string,
+  worktreeId: string,
+  chatId: string | undefined,
+): boolean {
+  return (
+    chatId !== undefined &&
+    hostedReads.getStore()?.chatId === chatId &&
+    isMainHostedRead(projectId, worktreeId)
+  );
+}
+
+async function readHostedTranscript(
+  projectId: string,
+  worktreeId: string,
+  chatId: string,
+  fullOutputs: boolean,
+): Promise<PersistedChatMessage[]> {
+  const { readHostedTurnMessages } =
+    await import('../canopy-runtime/daemon-chat-hosted-turn-settings');
+  return readHostedTurnMessages(
+    { projectId, worktreeId, chatId },
+    fullOutputs ? 'full' : 'copied',
+  );
+}
+
 export async function readChatTabsFile(
   projectId: string,
   worktreeId: string,
   selection: ChatReadSelection = {},
 ): Promise<ChatTabsFile> {
   validateWorktreeChatScope(projectId, worktreeId);
-  // Lazy import breaks the compatibility reader/state projection cycle.
+  if (isMainHostedRead(projectId, worktreeId)) {
+    const [onlyChatId, ...otherChatIds] = selection.chatIds ?? [];
+    const ownTranscript =
+      selection.fullTranscript === true &&
+      otherChatIds.length === 0 &&
+      isHostedTurnChat(projectId, worktreeId, onlyChatId);
+    if (
+      (selection.fullTranscript && !ownTranscript) ||
+      selection.rawStreamCards ||
+      selection.pageOnly ||
+      selection.messageAnchor
+    )
+      throw canopyCapabilityUnavailableError();
+    const { readSessionChatScope } =
+      await import('../services/session-chat-scope-reads');
+    const { tabsFile } = await readSessionChatScope(projectId, worktreeId);
+    if (
+      selection.chatIds?.some(
+        (chatId) => !tabsFile.tabs.some((tab) => tab.id === chatId),
+      )
+    )
+      throw canopyCapabilityUnavailableError();
+    const turnChatId =
+      selection.chatIds?.length === 1
+        ? selection.chatIds[0]
+        : hostedReads.getStore()?.chatId;
+    const tabs = await Promise.all(
+      tabsFile.tabs.map(async (tab) =>
+        tab.id === turnChatId
+          ? withStoredTurnFields({ projectId, worktreeId }, tab)
+          : Promise.resolve(tab),
+      ),
+    );
+    const guarded = tabs.map(refuseUnreadTabFields);
+    if (ownTranscript)
+      for (const tab of guarded)
+        if (tab.id === onlyChatId) {
+          tab.messages = await readHostedTranscript(
+            projectId,
+            worktreeId,
+            tab.id,
+            false,
+          );
+          tab.transcriptLoaded = true;
+        }
+    return { ...tabsFile, tabs: guarded };
+  }
   const { getChatStateService } =
     await import('../services/chat-state-service');
   return getChatStateService().getCompatibilityTabs(
@@ -108,43 +245,20 @@ export async function readChatTabsFile(
   );
 }
 
-/**
- * The tabs file read at or past `revision`, a commit to this scope (CAN-10290
- * S2b): a daemon commit main's resident copy may not have seen yet.
- */
-export async function readChatTabsFileAt(
-  projectId: string,
-  worktreeId: string,
-  revision: number,
-): Promise<ChatTabsFile> {
-  validateWorktreeChatScope(projectId, worktreeId);
-  const { getChatStateService } =
-    await import('../services/chat-state-service');
-  return getChatStateService().getCompatibilityTabsAt(
-    { projectId, worktreeId },
-    revision,
-  );
-}
-
-/** Reads the committed tab and queue effort without hydrating the live queue. */
 export async function readLegacyIncompatibleEffort(
   projectId: string,
   worktreeId: string,
   chatId: string,
-  entryId?: string,
 ): Promise<boolean> {
   validateWorktreeChatScope(projectId, worktreeId);
-  const { getChatStateService } =
-    await import('../services/chat-state-service');
-  return getChatStateService().hasLegacyIncompatibleEffort(
-    { projectId, worktreeId },
-    chatId,
-    entryId,
-  );
+  const { readSessionChatSettings } =
+    await import('../services/session-chat-scope-reads');
+  const tab = await readSessionChatSettings(projectId, worktreeId, chatId);
+  if (!tab || !isChatTabFieldRead(tab, 'thinkingLevel'))
+    throw chatTabFieldUnread('thinkingLevel');
+  return hasPersistentEffort(tab);
 }
 
-/** Explicit full-history consumer. Only this chat is read; artifact bodies
- * are restored for portability/reconstruction, never for ordinary UI pages. */
 export async function readChatTranscript(
   projectId: string,
   worktreeId: string,
@@ -152,7 +266,6 @@ export async function readChatTranscript(
   fullOutputs = false,
   options?: TranscriptConsumeOptions,
 ): Promise<PersistedChatMessage[]> {
-  // Lazy import breaks the compatibility reader/state projection cycle.
   const { getChatStateService } =
     await import('../services/chat-state-service');
   return getChatStateService().consumeTranscript(
@@ -168,8 +281,18 @@ export async function readChatTranscript(
   );
 }
 
-/** Strict canonical metadata reader. Recovery failures propagate so search,
- * export and destructive callers can never mistake damaged history for empty. */
+export async function readTurnChatTranscript(
+  projectId: string,
+  worktreeId: string,
+  chatId: string,
+  fullOutputs = false,
+  options?: TranscriptConsumeOptions,
+): Promise<PersistedChatMessage[]> {
+  return isHostedTurnChat(projectId, worktreeId, chatId)
+    ? readHostedTranscript(projectId, worktreeId, chatId, fullOutputs)
+    : readChatTranscript(projectId, worktreeId, chatId, fullOutputs, options);
+}
+
 export async function readChatTabsFileForIndex(
   projectId: string,
   worktreeId: string,
@@ -178,7 +301,6 @@ export async function readChatTabsFileForIndex(
 }
 
 export interface PersistedChatDispatchMetadata {
-  /** Canonical transcript count, including thin metadata-only projections. */
   hasConversation?: boolean;
   executionHarnessExplicitlyChosen?: boolean;
   providerType?: AgentProviderType;
@@ -188,19 +310,16 @@ export interface PersistedChatDispatchMetadata {
   modelConfig?: AgentModelConfig;
   deferredToolsAllowed?: boolean;
   approvalMode?: ApprovalMode;
-  /** The next turn owes the conversation after a provider switch (CAN-6445). */
   providerSwitchSeedPending?: true;
+  unreadFields?: readonly (
+    | 'deferredToolsAllowed'
+    | 'providerSwitchSeedPending'
+  )[];
+  notStored?: true;
 }
 
-/**
- * The persisted global-default rejections for one chat tab, or `undefined`
- * when the tab/file is missing or has none. Best-effort accessor used by
- * plugin resolution to subtract chat-level tombstones from the global
- * default-plugin overlay.
- */
 export interface PersistedChatPluginInheritance {
   tombstones?: PluginSelectionTombstones;
-  /** See `chatInheritsProjectDefaults`; true for a chat not written yet. */
   inheritsProjectDefaults: boolean;
 }
 
@@ -209,8 +328,16 @@ export async function readPersistedChatPluginInheritance(
   worktreeId: string,
   chatId: string,
 ): Promise<PersistedChatPluginInheritance> {
-  const tabsFile = await readChatTabsFile(projectId, worktreeId);
+  const hosted = isMainHostedRead(projectId, worktreeId);
+  const tabsFile = await readChatTabsFile(projectId, worktreeId).catch(
+    (error: unknown): never => {
+      if (hosted) throw chatTabFieldUnread('disabledGlobalPluginSelections');
+      throw error;
+    },
+  );
   const tab = tabsFile.tabs.find((candidate) => candidate.id === chatId);
+  if (hosted && !tab)
+    throw chatTabFieldUnread('disabledGlobalPluginSelections');
   return {
     ...(tab?.disabledGlobalPluginSelections
       ? { tombstones: tab.disabledGlobalPluginSelections }
@@ -224,6 +351,8 @@ export async function readPersistedChatDispatchMetadata(
   worktreeId: string,
   chatId: string,
 ): Promise<PersistedChatDispatchMetadata> {
+  if (isMainHostedRead(projectId, worktreeId))
+    return readMainHostedDispatchMetadata(projectId, worktreeId, chatId);
   const tabsFile = await readChatTabsFile(projectId, worktreeId);
   const tab = tabsFile.tabs.find((candidate) => candidate.id === chatId);
   if (!tab) {
@@ -250,34 +379,61 @@ export async function readPersistedChatDispatchMetadata(
   };
 }
 
-/**
- * The chat tab's persisted serialized execution context, or `undefined` when
- * the tab/file is missing or has none. Org memory reads it lazily, only for a
- * Personal project linked to an organization (CAN-3457).
- */
-export async function readPersistedChatExecutionContext(
+const MAIN_HOSTED_DISPATCH_UNREAD = [
+  'deferredToolsAllowed',
+  'providerSwitchSeedPending',
+] as const;
+
+async function readMainHostedDispatchMetadata(
   projectId: string,
   worktreeId: string,
   chatId: string,
-): Promise<string | undefined> {
-  const tabsFile = await readChatTabsFile(projectId, worktreeId);
-  const tab = tabsFile.tabs.find((candidate) => candidate.id === chatId);
-  return tab?.executionContext;
+): Promise<PersistedChatDispatchMetadata> {
+  const tabs = await readChatTabsFile(projectId, worktreeId).then(
+    (file) => file.tabs,
+    () => undefined,
+  );
+  if (!tabs) return { unreadFields: MAIN_HOSTED_DISPATCH_UNREAD };
+  const tab = tabs.find((candidate) => candidate.id === chatId);
+  if (!tab)
+    return { notStored: true, unreadFields: ['providerSwitchSeedPending'] };
+  const read = <K extends keyof PersistedChatTab>(
+    field: K,
+  ): PersistedChatTab[K] | undefined =>
+    isChatTabFieldRead(tab, field) ? tab[field] : undefined;
+  const executionHarness = read('executionHarness');
+  const thinkingLevel = read('thinkingLevel');
+  const approvalMode = read('approvalMode');
+  const deferredToolsAllowed = read('deferredToolsAllowed');
+  const storesSession = read('sdkSessionId') !== undefined;
+  return {
+    ...(tab.providerType ? { providerType: tab.providerType } : {}),
+    ...(tab.model ? { model: tab.model } : {}),
+    ...(executionHarness ? { executionHarness } : {}),
+    ...(thinkingLevel ? { thinkingLevel } : {}),
+    ...(approvalMode ? { approvalMode } : {}),
+    ...(typeof deferredToolsAllowed === 'boolean'
+      ? { deferredToolsAllowed }
+      : {}),
+    ...(read('providerSwitchSeedPending') === true
+      ? { providerSwitchSeedPending: true }
+      : {}),
+    unreadFields: MAIN_HOSTED_DISPATCH_UNREAD.filter(
+      (field) =>
+        !isChatTabFieldRead(tab, field) ||
+        (field === 'providerSwitchSeedPending' && storesSession),
+    ),
+  };
 }
 
-/**
- * The persisted "Shared to …" metadata for a chat tab, or `null` when the chat
- * has never been shared (or the tab/file is missing). Presence of this metadata
- * is how the main process knows a chat is currently shared and should have new
- * turns auto-published — see `SharedRunAutoUpdater`.
- */
 export async function readSharedRunMetadata(
   projectId: string,
   worktreeId: string,
   chatId: string,
 ): Promise<SharedRunMetadata | null> {
-  const tabsFile = await readChatTabsFile(projectId, worktreeId);
-  const tab = tabsFile.tabs.find((candidate) => candidate.id === chatId);
+  const { readSessionChatSettings } =
+    await import('../services/session-chat-scope-reads');
+  const tab = await readSessionChatSettings(projectId, worktreeId, chatId);
   return tab?.sharedRun ?? null;
 }
 

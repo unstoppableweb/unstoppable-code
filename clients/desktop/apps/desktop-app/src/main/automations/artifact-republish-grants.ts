@@ -19,16 +19,6 @@ import {
   type SharedArtifactHostedClient,
 } from '../shared-artifacts/hosted-client';
 
-/**
- * A local automation's standing republish grant (CAN-8019,
- * docs/shared-artifacts.md#scheduled-republish-can-8019). The automations
- * service owns the binding on the activity and the pending revocations in
- * its file; this module holds the rules and the hosted calls, which run only
- * while the shared artifacts gate passes. Main is a client of the web core
- * here and holds no artifact authority.
- */
-
-/** A revocation main still owes the server, kept in the automations file. */
 export interface PendingGrantRevocation {
   readonly accountId: string;
   readonly artifactId: string;
@@ -36,16 +26,10 @@ export interface PendingGrantRevocation {
 }
 
 export interface ArtifactRepublishGrantDeps {
-  /** The gate: rejects `capability_unavailable` when closed. */
   readonly requireAccount: () => Promise<SharedArtifactAccount>;
   readonly client: (
     account: SharedArtifactAccount,
   ) => SharedArtifactHostedClient;
-  /**
-   * The digest of the stored content of the user workflow `activity` runs,
-   * recorded on the binding it gets (CAN-8220); undefined for an action
-   * that runs no workflow, or content that can't be read.
-   */
   readonly workflowContentHash: (
     activity: Pick<ScheduledActivity, 'action'>,
   ) => Promise<string | undefined>;
@@ -63,13 +47,6 @@ export const DEFAULT_ARTIFACT_REPUBLISH_GRANT_DEPS: ArtifactRepublishGrantDeps =
     },
   };
 
-/**
- * Actions whose runs can republish: the native chat automations and the
- * pipeline action a chat automation converts to. Orchestrator automations
- * (`app_advisor_prompt`) have no project chat to resolve a source in (A7);
- * a Bot keeps an artifact updated with a workflow schedule in its own home
- * instead (CAN-10644, `bot-home-schedule.ts`).
- */
 const ELIGIBLE_ACTION_TYPES: ReadonlySet<string> = new Set([
   'worktree_prompt',
   'standalone_prompt',
@@ -77,13 +54,6 @@ const ELIGIBLE_ACTION_TYPES: ReadonlySet<string> = new Set([
   'worktree_pipeline',
 ]);
 
-/**
- * Whether `activity` may hold a binding: a local automation of an eligible
- * kind. A workflow automation qualifies only for a workflow saved in this
- * app (`pipelineSource: 'user'`), whose content main stores; a project
- * pipeline is a repository file, and shared, curated and bundled workflows
- * are written elsewhere.
- */
 export function isArtifactRepublishEligible(
   activity: Pick<ScheduledActivity, 'action' | 'executionLocation'>,
 ): boolean {
@@ -96,7 +66,6 @@ export function isArtifactRepublishEligible(
   );
 }
 
-/** The label a grant carries: the automation's name, trimmed to the bound. */
 export function artifactRepublishGrantLabel(name: string): string {
   return name.trim().slice(0, MAX_SHARED_ARTIFACT_AUTOMATION_LABEL_LENGTH);
 }
@@ -138,7 +107,6 @@ export function isPendingGrantRevocation(
   );
 }
 
-/** Each binding's grant, by grant id. */
 export function grantsOf(
   activities: readonly ScheduledActivity[],
 ): Map<string, PendingGrantRevocation> {
@@ -155,11 +123,6 @@ export function grantsOf(
   return grants;
 }
 
-/**
- * The pending list after a write (A6): every grant a previous write bound
- * that this one no longer binds is owed a revocation, deduplicated by grant
- * id, recorded in the same file write as the binding's removal.
- */
 export function withDroppedGrants(
   pending: readonly PendingGrantRevocation[],
   before: ReadonlyMap<string, PendingGrantRevocation>,
@@ -168,7 +131,6 @@ export function withDroppedGrants(
   const next = new Map(pending.map((entry) => [entry.grantId, entry]));
   for (const [grantId, grant] of before)
     if (!after.has(grantId) && !next.has(grantId)) next.set(grantId, grant);
-  // A grant bound again (D5 returned it) is no longer owed a revocation.
   for (const grantId of after.keys()) next.delete(grantId);
   return [...next.values()];
 }
@@ -198,11 +160,6 @@ function failureOf(error: unknown): AutomationArtifactRepublishFailure {
     : { kind: failure.kind, code: failure.code };
 }
 
-/**
- * Creates (or, under D5, returns) the signed-in account's grant for this
- * automation and artifact. The keys derive from the activity, the artifact
- * and a nonce minted once per save, so a save's own retry replays.
- */
 export async function issueArtifactRepublishGrant(
   deps: ArtifactRepublishGrantDeps,
   input: {
@@ -211,7 +168,6 @@ export async function issueArtifactRepublishGrant(
     readonly artifactId: string;
     readonly nonce: string;
     readonly accountId: string;
-    /** The workflow content the binding is for (CAN-8220). */
     readonly workflowContentHash: string | undefined;
     readonly prepareGrantReplacement: (
       grant: GrantRevocationAttempt,
@@ -234,8 +190,6 @@ export async function issueArtifactRepublishGrant(
         _meta: { idempotencyKey: `${key}${suffix}` },
       });
     let grant = await create(':create');
-    // A5: D5 returned this automation's active grant with its old label (a
-    // rename). The label is fixed at creation, so revoke it, then create.
     if (grant.automation.label !== label) {
       const previous = { id: grant.id, accountId: account.accountId };
       let prepared: boolean;
@@ -287,14 +241,8 @@ export async function issueArtifactRepublishGrant(
   }
 }
 
-/** What a revocation attempt means for its pending entry. */
 export type GrantRevokeOutcome = 'done' | 'keep';
 
-/**
- * Revokes one pending grant when its account is the signed-in one. Success,
- * `not_found` and `grantRequired` are final ('done'); a closed gate, another
- * account or any other failure keeps the entry for a later retry.
- */
 export async function revokeArtifactRepublishGrant(
   deps: ArtifactRepublishGrantDeps,
   entry: PendingGrantRevocation,

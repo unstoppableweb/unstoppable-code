@@ -2,16 +2,14 @@ import { canopyModelName } from '@canopy/execution-engine/lib/cursor-models';
 import { parseCursorModelVariant } from '@canopy/execution-engine/lib/cursor-thinking';
 import { getMockApiKey, getMockLlmOrigin } from '../lib/e2e-mock-control-plane';
 import { isRecord } from '../lib/type-guards';
-import { readCursorAccessToken } from './account-credentials';
+import { readCursorAccessToken } from '@canopy/core-platform/cursor-credentials';
 import { cursorBackendHeaders, readCursorBackendJson } from './backend-request';
 
 const AVAILABLE_MODELS =
   'https://api2.cursor.sh/aiserver.v1.AiService/AvailableModels';
-// The parameterized listing was about 390 KB for 43 models when verified.
 const MAX_RESPONSE_BYTES = 4 * 1024 * 1024;
 const LOOKUP_TIMEOUT_MS = 5_000;
 const MAX_NAME_LENGTH = 100;
-/** The account can accept the policy itself; any other reason needs an admin. */
 const SELF_SERVE_REASON = 'individual_settings_blocked';
 const FALLBACK_NAME = 'this model';
 
@@ -30,14 +28,6 @@ function displayName(value: unknown): string {
   return canopyModelName(name);
 }
 
-/**
- * Explains why Cursor refused a model with its settings notice, when the
- * reason is a data retention policy the account has not accepted. The pinned
- * CLI drops the backend's own detail, so this asks the backend's model listing
- * (one bounded, read-only request with the existing sign-in) whether the
- * selected model is blocked on consent. Any failure yields `undefined` so the
- * caller keeps its generic copy; nothing here changes account state.
- */
 export async function cursorDataPolicyMessage(
   rawModelId: string,
   env: NodeJS.ProcessEnv,

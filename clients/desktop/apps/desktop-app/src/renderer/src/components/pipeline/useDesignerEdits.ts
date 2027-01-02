@@ -27,53 +27,30 @@ import {
   type WorkflowDesignerEditAction,
   type WorkflowDesignerEditing,
   type WorkflowStepChoice,
+  useBotsOn,
 } from '@canopy/ui-app/workflows';
 import { runContextRoots } from '@canopy/pipeline-interop/workflow-designer-trigger';
 import { createJobId } from '../../lib/pipelineEditor';
 
-/** The names the executor reads a run's context under. */
 const ROOTS = runContextRoots(BRAND.internalName);
 import type { UsePipelineEditorReturn } from '../../hooks/usePipelineEditor';
 
 export interface DesignerEdits {
-  /** Undefined when the workflow can't be edited. */
   readonly editing: WorkflowDesignerEditing | undefined;
   readonly notice: { message: string; onDismiss: () => void } | undefined;
-  /**
-   * Bumped by every applied insert, move and remove. Such an edit can put a
-   * different step at the selected position, so whatever the host decided
-   * for the selected step (its panel, its router lock) is decided again.
-   */
   readonly revision: number;
-  /**
-   * Sets a step's ID through the designer's check. Returns why it was
-   * refused, or null once applied.
-   */
   readonly renameStep: (
     jobId: string,
     stepIndex: number,
     id: string | undefined,
   ) => string | null;
-  /**
-   * Adds a path to a split, or removes one, as the canvas does. Whether it
-   * was applied; a refusal shows as the canvas's does.
-   */
   readonly addPath: (jobId: string) => boolean;
   readonly removePath: (jobId: string, pathJobId: string) => boolean;
-  /**
-   * Renames one of a split's paths, its route and guard together. Returns
-   * why it was refused, or null once applied.
-   */
   readonly renamePath: (
     jobId: string,
     pathJobId: string,
     label: string,
   ) => string | null;
-  /**
-   * Sets, or with `undefined` clears, a step's condition through the
-   * designer's checks (CAN-7836 phase 02). Returns why it was refused, or
-   * null once applied.
-   */
   readonly setCondition: (
     jobId: string,
     stepIndex: number,
@@ -81,11 +58,11 @@ export interface DesignerEdits {
   ) => string | null;
 }
 
-/** The step a picker choice adds, named after its task. */
 function stepFor(
   pipeline: Pipeline,
   jobId: string,
   choice: Exclude<WorkflowStepChoice, { readonly kind: 'split' }>,
+  botsOn: boolean,
 ): Step {
   if (choice.kind === 'script')
     return {
@@ -96,7 +73,7 @@ function stepFor(
   if (choice.kind === 'custom')
     return { id: newWorkflowStepId(pipeline, jobId, 'action'), uses: '' };
   const uses = `builtin/${choice.actionId}`;
-  const known = workflowStepCatalogEntry({ uses, script: false });
+  const known = workflowStepCatalogEntry({ uses, script: false }, botsOn);
   return {
     id: newWorkflowStepId(pipeline, jobId, choice.actionId),
     ...(known ? { name: known.label } : {}),
@@ -104,12 +81,6 @@ function stepFor(
   };
 }
 
-/**
- * Every path edit, from the canvas, a card's menu or Split Setup, replaces
- * the split's router step: its Setup drafts (a refused path name) and any
- * save they hold go to the new one. A removed path's draft goes with the
- * path, and so does its hold when no other path's name is still refused.
- */
 function carryRouterDrafts(
   previous: Pipeline,
   next: Pipeline,
@@ -129,16 +100,10 @@ function carryRouterDrafts(
   if (removedPathJobId !== undefined) dropSplitPathDraft(to, removedPathJobId);
 }
 
-/**
- * The designer's structural edits for the desktop editor (CAN-4224 phase
- * 02). Each one runs the pure edit, then applies the result as one editor
- * mutation, so undo, dirty tracking and validation see it like any edit. A
- * refused edit leaves the draft as it was and says why.
- */
-
 export function useDesignerEdits(
   editor: UsePipelineEditorReturn,
 ): DesignerEdits {
+  const botsOn = useBotsOn();
   const [refusal, setRefusal] = useState<string | null>(null);
   const [revision, setRevision] = useState(0);
   const { pipeline, readonly, replaceEntirePipeline, setSelection } = editor;
@@ -147,7 +112,6 @@ export function useDesignerEdits(
     (
       action: WorkflowDesignerEditAction,
       result: WorkflowDesignerEditResult,
-      /** The split a path edit changed, and the path it removed. */
       split?: { readonly jobId: string; readonly removedPathJobId?: string },
     ): number | undefined | false => {
       if (!result.ok) {
@@ -169,7 +133,6 @@ export function useDesignerEdits(
     [pipeline, replaceEntirePipeline],
   );
 
-  // One projection, and only while the Designer shows its "+" buttons.
   const splittableJobs = useMemo(
     (): ReadonlySet<string> =>
       pipeline && !readonly && editor.mainView === 'designer'
@@ -184,7 +147,6 @@ export function useDesignerEdits(
       splittableJobs,
       onInsertStep: (jobId, index, choice) => {
         if (choice.kind === 'split') {
-          // The router's step opens, to choose what it decides on.
           const at = apply('split', splitWorkflowJob(pipeline, jobId));
           if (at !== false && at !== undefined)
             setSelection({ type: 'step', jobId, stepIndex: at });
@@ -196,7 +158,7 @@ export function useDesignerEdits(
             pipeline,
             jobId,
             index,
-            stepFor(pipeline, jobId, choice),
+            stepFor(pipeline, jobId, choice, botsOn),
           ),
         );
         if (at !== false && at !== undefined)
@@ -236,7 +198,6 @@ export function useDesignerEdits(
           setSelection({ type: 'none' });
       },
       onAddFirstStep: (choice) => {
-        // A workflow with no steps has no job to end in paths.
         if (choice.kind === 'split') return;
         const jobId = createJobId(Object.keys(pipeline.jobs));
         const empty: Pipeline = {
@@ -249,7 +210,7 @@ export function useDesignerEdits(
           ...empty,
           jobs: {
             ...empty.jobs,
-            [jobId]: { steps: [stepFor(empty, jobId, choice)] },
+            [jobId]: { steps: [stepFor(empty, jobId, choice, botsOn)] },
           },
         });
         setSelection({ type: 'step', jobId, stepIndex: 0 });
@@ -257,6 +218,7 @@ export function useDesignerEdits(
     };
   }, [
     apply,
+    botsOn,
     pipeline,
     readonly,
     replaceEntirePipeline,

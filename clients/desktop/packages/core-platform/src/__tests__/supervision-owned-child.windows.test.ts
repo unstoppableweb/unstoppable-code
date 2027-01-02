@@ -27,16 +27,6 @@ import {
   windowsStartIdentity,
 } from '../supervision/windows-process';
 
-// Native Windows evidence for the owned-child backend (CAN-4929). Off Windows
-// nothing runs. On Windows the suite builds the addon, its job probe and the
-// identity helper when they are missing. CANOPY_OWNED_CHILD_ACCEPTANCE=1 (the
-// PlatformServices job) requires the prebuilt CANOPY_OWNED_CHILD_ADDON and
-// CANOPY_OWNED_CHILD_PROBE instead. The Electron and real-daemon cases need
-// their binaries (`--perf-smoke`, `build:core-daemon`); without them they log
-// a skip and pass, unless CANOPY_OWNED_CHILD_REQUIRE_ELECTRON=1 or
-// CANOPY_OWNED_CHILD_REQUIRE_DAEMON=1 makes the absence a failure. Every case
-// writes `[owned-child evidence]` lines to stderr.
-
 const windows = process.platform === 'win32';
 const windowsDescribe = windows ? describe : describe.skip;
 const acceptance = process.env.CANOPY_OWNED_CHILD_ACCEPTANCE === '1';
@@ -54,7 +44,6 @@ const HELPER = path.join(
     : 'win32-x64',
   WINDOWS_PROCESS_FILE,
 );
-// Loaded addons stay mapped on Windows, so they live outside the deleted `dir`.
 const NATIVE = path.join(ROOT, '.cache', 'native-owned-child');
 const KILL_ON_JOB_CLOSE = 0x2000;
 const DIE_ON_UNHANDLED_EXCEPTION = 0x400;
@@ -70,7 +59,6 @@ let gitPath = '';
 let systemRoot = '';
 let probe: Record<string, unknown> = {};
 const children = new Set<Runtime.PlatformOwnedChild>();
-/** Every fixture process seen: pid -> creation ticks, for leak checks. */
 const tracked = new Map<number, string>();
 const stopFiles = new Set<string>();
 let launches = 0;
@@ -109,10 +97,8 @@ function callProbe(name: string, ...args: unknown[]): unknown {
   return Reflect.apply(method, probe, args);
 }
 
-/** The Jest process's own immediate job, as the probe reports it. */
 const jobInfo = (): unknown => callProbe('jobInfo');
 
-/** Creation ticks of a live or held process; null once no process has the PID. */
 function created(pid: number): string | null {
   const found = callProbe('inspect', pid);
   return found === null ? null : text(field(found, 'created')) || null;
@@ -121,11 +107,6 @@ function created(pid: number): string | null {
 const identity = (pid: number, ticks: string): string | null =>
   windowsStartIdentity(`canopy-process-v1 ${pid} ${ticks}\n`, pid);
 
-/**
- * The shipped identity helper, independent of the backend under test:
- * `absent`, a start identity, or `unobservable` (for example a process that
- * exited while someone still holds its handle).
- */
 async function oracle(pid: number): Promise<string> {
   try {
     const receipt = await windowsProcessObserver(HELPER)(pid);
@@ -136,7 +117,6 @@ async function oracle(pid: number): Promise<string> {
   }
 }
 
-/** Gone once the helper reports no process, or another one, under the PID. */
 async function gone(pid: number, ticks: string): Promise<boolean> {
   const seen = await oracle(pid);
   return (
@@ -175,9 +155,7 @@ if (options.probe) {
   process.dlopen(loaded, options.probe);
   probe = loaded.exports;
 }
-// CAN-5865 I8: what this process holds at the launcher's sentinel handle value.
 if (probe && options.inherit) fs.writeFileSync(file('.inherit'), JSON.stringify(probe.eventName(options.inherit)));
-// A reader holding the previous report can fail the rename; the next one retries.
 const report = () => {
   if (!probe) return;
   try {
@@ -189,11 +167,6 @@ const report = () => {
   } catch {}
 };
 const encode = (value) => Buffer.from(JSON.stringify(value)).toString('base64');
-// On its first spawn libuv creates a job (silent breakaway allowed) and puts
-// this process and every attached child in it, so their probes see that job.
-// A detached child gets no libuv job: it breaks away from this one silently
-// and stops in the owned job. A witness is such a leaf; it spawns nothing, so
-// its immediate job stays the owned job.
 if (options.witness) spawn(process.execPath, [__filename, out, encode({ role: 'job', probe: options.probe })], { stdio: 'ignore', windowsHide: true, detached: true });
 if (options.next) spawn(process.execPath, [__filename, out, encode(options.next)], { stdio: 'ignore', windowsHide: true, detached: !!options.next.detached });
 if (options.git) spawn(options.git, ['-c', 'alias.canopy-hold=!sleep 30', 'canopy-hold'], { stdio: 'ignore', windowsHide: true, cwd: options.cwd });
@@ -206,7 +179,6 @@ setInterval(() => {
   if (fs.existsSync(out + '.stop')) process.exit(0);
   if (options.exit !== undefined && ready() && Date.now() - started >= (options.settleMs || 0)) process.exit(options.exit);
 }, 100);
-// Nothing reaps a stranded fixture, so it ends itself.
 setTimeout(() => process.exit(70), options.lifetimeMs || 60000);
 `;
 
@@ -216,15 +188,12 @@ const out = process.argv[2];
 const stdin = fs.readFileSync(0);
 const env = Object.fromEntries(Object.entries(process.env));
 fs.writeFileSync(out, JSON.stringify({ argv: process.argv.slice(3), env, cwd: process.cwd(), stdin: stdin.length }));
-// NUL accepts everything; a missing handle would fail these writes.
 const block = 'x'.repeat(256 * 1024);
 process.stdout.write(block);
 process.stderr.write(block);
 console.log('done');
 `;
 
-// Reads stdin to EOF, which returns only once no writer remains open anywhere,
-// and records the bytes it read.
 const STDIN_ECHO = `'use strict';
 const fs = require('node:fs');
 const out = process.argv[2];
@@ -232,8 +201,6 @@ const stdin = fs.readFileSync(0);
 fs.writeFileSync(out, JSON.stringify({ hex: stdin.toString('hex') }));
 `;
 
-// Loads the addon in a foreign host (renamed node.exe or electron.exe) and
-// exercises spawn, observe, release and rollback there.
 const LOADER = `'use strict';
 const [, , addon, cmd, ping] = process.argv;
 const loaded = { exports: {} };
@@ -256,8 +223,6 @@ const [, , module, nativePath, fixture, out, encoded, readyRole, mode, probePath
 const { createOwnedChildServices } = await import(module);
 const { existsSync, readFileSync, writeFileSync } = await import('node:fs');
 const { spawnSync } = await import('node:child_process');
-// Like Electron main or the CLI, a launcher that has started any child sits
-// in its own libuv job, which kills on close when the launcher exits.
 spawnSync(process.execPath, ['-e', ''], { stdio: 'ignore', windowsHide: true });
 const loaded = { exports: {} };
 process.dlopen(loaded, probePath);
@@ -286,16 +251,13 @@ interface FixtureOptions {
   readonly exit?: number;
   readonly settleMs?: number;
   readonly detached?: boolean;
-  /** Also start a detached leaf (role `job`) that reports the owned job. */
   readonly witness?: boolean;
-  /** A launcher sentinel handle value to look up (CAN-5865 I8). */
   readonly inherit?: number;
 }
 
 const encode = (options: FixtureOptions): string =>
   Buffer.from(JSON.stringify({ role: 'root', ...options })).toString('base64');
 
-/** The launcher's own minimal child environment (child.ts), as the daemon gets it. */
 const minimalEnvironment = (): Readonly<Record<string, string>> =>
   createChildServices('win32').childEnvironment({ source: process.env });
 
@@ -330,7 +292,6 @@ function readJson(file: string): unknown {
   }
 }
 
-/** A fixture's latest job report, once written; records its processes. */
 function report(out: string, role: string): unknown {
   const info = readJson(`${out}.${role}.job`);
   if (info === undefined) return undefined;
@@ -347,7 +308,6 @@ function membersOf(info: unknown): unknown[] {
   return Array.isArray(members) ? members : [];
 }
 
-/** Whether a job report lists the PID; nested jobs' processes are listed too. */
 function listed(info: unknown, pid: number): boolean {
   const pids = field(info, 'pids');
   return Array.isArray(pids) && pids.includes(pid);
@@ -390,7 +350,6 @@ const summary = (info: unknown): unknown => ({
   console: field(info, 'console'),
 });
 
-/** The backend's job: kills on close, dies on unhandled exceptions, no breakaway. */
 function expectOwnedJob(info: unknown, killOnClose = true): void {
   const flags = flagsOf(info);
   expect(field(info, 'inJob')).toBe(true);
@@ -452,15 +411,12 @@ function builtDaemon(): string | null {
   return name === undefined ? null : path.join(daemonDir, name);
 }
 
-/** Earlier runs' scratch addons are no longer loaded; a locked one is skipped. */
 function removeStaleScratch(): void {
   for (const entry of readdirSync(NATIVE)) {
     if (!entry.startsWith('jest-') || entry === `jest-${process.pid}`) continue;
     try {
       rmSync(path.join(NATIVE, entry), { recursive: true, force: true });
-    } catch {
-      /* still loaded by another run */
-    }
+    } catch {}
   }
 }
 
@@ -470,7 +426,6 @@ const prebuilt = (name: string): string | undefined => {
   return file !== undefined && existsSync(file) ? file : undefined;
 };
 
-/** The addon and probe: prebuilt (required in acceptance) or built here. */
 async function resolveAddons(): Promise<{
   addon: string;
   probe: string;
@@ -546,7 +501,6 @@ afterEach(async () => {
   }));
   tracked.clear();
   const states = await goneWithin(remaining, 5_000);
-  // Last resort, only at the recorded creation time; a survivor fails the case.
   const survivors = states.filter(({ state }) => state !== 'gone');
   for (const { pid } of survivors) {
     const ticks = remaining.find((entry) => entry.pid === pid)?.created ?? '';
@@ -564,8 +518,6 @@ afterAll(() => {
 
 windowsDescribe('windows owned child', () => {
   it('records the Jest process job (Q4) and owns a probe root and its nested libuv child in one job', async () => {
-    // CAN-5865 I8: the root's handle list keeps out an inheritable launcher
-    // handle (the channel suite shows a libuv child does inherit it).
     const sentinel = callProbe('inheritableEvent');
     const handle = field(sentinel, 'handle');
     if (typeof handle !== 'number') throw new Error('probe gave no sentinel');
@@ -593,8 +545,6 @@ windowsDescribe('windows owned child', () => {
     );
     const rootInfo = await until(() => report(out, 'root'), 'root report');
     const root = self(rootInfo);
-    // Rollback and release trust the owned job's accounting to include the
-    // root and the child, which sit in the root's nested libuv job.
     const info = await until(() => {
       const latest = report(out, 'job');
       return listed(latest, root.pid) && listed(latest, helper.pid)
@@ -607,7 +557,6 @@ windowsDescribe('windows owned child', () => {
       },
     );
     const witness = self(info);
-    // Taken while the root runs: a nested root would be listed here.
     const jestJob = jobInfo();
     const rootInJestJob = listed(jestJob, child.pid);
     evidence('context', {
@@ -621,7 +570,6 @@ windowsDescribe('windows owned child', () => {
     });
     expect(root.pid).toBe(child.pid);
     expectOwnedJob(info);
-    // Q4 (a): a launcher job that permits breakaway does not keep the root.
     if ((flagsOf(jestJob) & BREAKAWAY_OK) !== 0)
       expect(rootInJestJob).toBe(false);
     expect(field(field(rootInfo, 'console'), 'visible')).toBe(false);
@@ -657,9 +605,6 @@ windowsDescribe('windows owned child', () => {
       child: summary(middle),
       grandchild: summary(leaf),
     });
-    // libuv put the child in the root's own job; the child's detached child
-    // got no job of its own, broke away from that one silently and stopped in
-    // the owned job.
     expect(flagsOf(middle) & SILENT_BREAKAWAY_OK).toBe(SILENT_BREAKAWAY_OK);
     expectOwnedJob(leaf);
     expect(await gone(self(leaf).pid, self(leaf).created)).toBe(false);
@@ -679,8 +624,6 @@ windowsDescribe('windows owned child', () => {
       git: gitPath,
       cwd: dir,
     });
-    // git.exe sits in the root's libuv job; what it starts breaks away from
-    // that job silently, so only the owned job lists sh.exe.
     const info = await until(
       () => {
         const latest = report(out, 'job');
@@ -745,7 +688,6 @@ windowsDescribe('windows owned child', () => {
         hosted.stderr.on('data', (chunk: string) => (stderr += chunk));
         hosted.stdout.on('data', (chunk: string) => {
           stdout += chunk;
-          // A host crash: the kernel closes its job handle.
           if (mode === 'crash' && stdout.includes('ready')) hosted.kill();
         });
         const timer = setTimeout(() => hosted.kill(), 30_000);
@@ -822,7 +764,6 @@ windowsDescribe('windows owned child', () => {
         const helper = self(
           await until(() => report(out, 'child'), 'child report'),
         );
-        // Reports refresh every 100 ms; wait for one taken after the commit.
         const after = await until(() => {
           const latest = report(out, 'job');
           return latest !== undefined &&
@@ -847,14 +788,11 @@ windowsDescribe('windows owned child', () => {
           rootInLauncherJob: field(launcher, 'rootInLauncherJob'),
         });
         expectOwnedJob(after, false);
-        // Q4 (a): the root broke away from the launcher's own libuv job, whose
-        // close at launcher exit would otherwise end the daemon.
         expect(flagsOf(launcherJob) & BREAKAWAY_OK).toBe(BREAKAWAY_OK);
         expect(field(launcher, 'rootInLauncherJob')).toBe(false);
         await delay(500);
         for (const each of [root, helper, witness])
           expect(await gone(each.pid, each.created)).toBe(false);
-        // The daemon's own later exit, simulated through fixture control.
         writeFileSync(`${out}.stop`, '');
         expect(await goneWithin([root, helper, witness])).toEqual(
           [root, helper, witness].map(({ pid }) => ({ pid, state: 'gone' })),
@@ -873,8 +811,6 @@ windowsDescribe('windows owned child', () => {
     const root = self(await until(() => report(out, 'root'), 'root report'));
     expect(await oracle(root.pid)).toBe(identity(root.pid, root.created));
     await expect(child.exited).resolves.toEqual({ code: 0, signal: null });
-    // Exited, yet the same process object (same creation time) still owns the
-    // PID: the helper sees a held, exited process, not absence or another one.
     const held = await oracle(root.pid);
     expect(created(root.pid)).toBe(root.created);
     expect(held).toBe('unobservable');
@@ -927,8 +863,6 @@ windowsDescribe('windows owned child', () => {
           ? Object.keys(echoedEnv).sort()
           : null,
     });
-    // Windows ARM64 CreateProcessW unconditionally injects PROCESSOR_ARCHITECTURE=ARM64
-    // into the child PEB environment even with an explicit lpEnvironment block.
     const expectedEnvironment =
       process.arch === 'arm64'
         ? { ...environment, PROCESSOR_ARCHITECTURE: 'ARM64' }
@@ -941,9 +875,6 @@ windowsDescribe('windows owned child', () => {
     expect(field(echoed, 'stdin')).toBe(0);
   }, 60_000);
 
-  // CAN-5771 D19: a plain spawn carries the owner handoff on a private pipe.
-  // The child reading to EOF proves the launcher closed its writer and kept no
-  // handle to the pipe; the payload arrives exactly once.
   it.each([
     [
       'an owner handoff',
@@ -1034,7 +965,6 @@ windowsDescribe('windows owned child', () => {
       );
     });
 
-    // An exited root: commit is refused; its console host may leave late.
     const spawned = invoke(
       native,
       'spawn',
@@ -1107,7 +1037,6 @@ windowsDescribe('windows owned child', () => {
         ),
       ),
     ).toBe('ERR_OWNED_CHILD_SPAWN');
-    // UTF-16 input: a lone surrogate is passed through, not refused.
     const lone = invoke(
       native,
       'spawn',
@@ -1215,7 +1144,6 @@ windowsDescribe('windows owned child', () => {
     );
     const runtime = path.join(dataRoot, 'runtime');
     mkdirSync(runtime);
-    // The daemon refuses a data root other principals can reach.
     const sid = await windowsPrincipalObserver(HELPER)();
     const icacls = path.join(systemRoot, 'System32', 'icacls.exe');
     for (const target of [dataRoot, runtime]) {

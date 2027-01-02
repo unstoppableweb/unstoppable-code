@@ -2,21 +2,6 @@ import { Buffer } from 'node:buffer';
 import type { PersistedChatMessage } from '@canopy/agent-transcript/types';
 import { MAX_TRANSCRIPT_ROW_BYTES } from './chat-transcript-prefix-replace';
 
-/**
- * Stable position metadata for one active transcript row.
- *
- * Anchors are scoped to one chat; message IDs are not globally unique. Every
- * ID field is limited to 512 UTF-16 code units so a persisted position remains
- * bounded independently of the transcript message body.
- * `runId` is the owning run generation's delegated-agent card message ID, not
- * the delegation ID. The anchor belongs to the sidecar record, not its message.
- * `after` names the preceding logical row (or `null` for the start of the
- * transcript). `tie` orders rows sharing that gap: smaller signed safe
- * integers are closer to the predecessor. Ties are global across delegation
- * runs and generations, not scoped to `runId`.
- * An absent anchor is a legacy row whose ordinary sidecar order still applies;
- * present-but-invalid metadata must never fall back to that legacy behavior.
- */
 export interface ActiveRowAnchor {
   version: 1;
   runId: string;
@@ -24,58 +9,40 @@ export interface ActiveRowAnchor {
   tie: number;
 }
 
-/** Minimal logical transcript information needed to calculate row positions. */
 export interface LogicalPositionRow {
   id: string;
   parentBlockId?: string;
   run?: { delegationId: string; generation: number };
 }
 
-/** Logical placement of live rows around an externally ordered committed body. */
 export interface LogicalPlacement<T extends { id: string }> {
-  /** Live rows grouped after their committed predecessor, including descendants. */
   afterCommitted: Map<string, T[]>;
-  /** Rows anchored at the start of the body, including descendants. */
   start: T[];
-  /** Ordinary active tail rows and any followers, in logical order. */
   tail: T[];
 }
 
-/** A half-open interval in the merged body-rank space. */
 export interface BodyRankRange {
   start: number;
   endExclusive: number;
 }
 
-/** Sparse rank helpers for a logical placement over a committed transcript. */
 export interface LogicalPlacementRanks {
-  /** Zero-based ranks for all active rows; ordinary tail rows follow the body. */
   activeRankById: Map<string, number>;
-  /** Number of committed and start/after-committed rows, excluding the ordinary tail. */
   bodyCount: number;
-  /** Returns the zero-based merged-body rank for a committed ordinal. */
   committedRankByOrdinal: (ordinal: number) => number;
-  /** Returns a committed ordinal for a committed body rank, or undefined for active rows. */
   committedOrdinalByBodyRank: (bodyRank: number) => number | undefined;
-  /** Returns the committed row and its follower subtree as a merged-body interval. */
   bodyRankRangeByCommittedOrdinal: (ordinal: number) => BodyRankRange;
 }
 
-/** Result when reading optional anchor metadata from a persisted record. */
 export type ParseActiveRowAnchorResult =
   | { status: 'absent' }
   | { status: 'valid'; anchor: ActiveRowAnchor }
   | { status: 'invalid'; reason: string };
 
-/** Result when decoding the JSON-safe tuple representation of anchors. */
 export type DecodeActiveRowAnchorsResult =
   | { status: 'valid'; anchors: Map<string, ActiveRowAnchor> }
   | { status: 'invalid'; reason: string };
 
-/**
- * Active sidecar row shape. `finalizing` is a write-side marker; the encoded
- * message and optional position remain part of the complete JSON record.
- */
 export interface ActiveSidecarMessageRecord {
   version: 2;
   kind: 'message';
@@ -196,15 +163,6 @@ function predecessorAt(
     : null;
 }
 
-/**
- * Finds the predecessor for inserting/updating `messageId` in the supplied
- * current order. The row is removed from that order before the position is
- * calculated. An omitted hint appends; explicit `null` inserts at the start;
- * an explicit ID must exist and inserts after its contiguous direct children
- * (`parentBlockId === hint`), matching backend message-upsert grouping.
- * Self, duplicate, malformed, or dangling IDs are rejected rather than
- * silently falling back to the tail.
- */
 export function effectiveActiveRowPredecessor(
   logicalRows: readonly LogicalPositionRow[],
   messageId: string,
@@ -233,17 +191,6 @@ export function effectiveActiveRowPredecessor(
   return predecessorAt(rows, insertAt);
 }
 
-/**
- * Computes the predecessor for the first appearance of a delegation card.
- * The caller must already have selected the originating tool/turn parent.
- * Insertion starts immediately after that parent (or at chat start), then
- * goes before the first same-delegation card with a higher generation, or
- * after the contiguous children of lower-generation cards without moving
- * before the parent insertion point. A higher-generation card takes precedence
- * over that parent point, including recovery where the parent is later in the
- * transcript. Calling this for an existing
- * `cardId` is an error; updates keep their frozen anchor instead.
- */
 export function delegationCardInsertionPredecessor(
   logicalRows: readonly LogicalPositionRow[],
   run: { cardId: string; delegationId: string; generation: number },
@@ -283,28 +230,6 @@ export function delegationCardInsertionPredecessor(
   return predecessorAt(logicalRows, insertionIndex);
 }
 
-/**
- * Gets a row's frozen anchor or creates one for its first appearance. Existing
- * rows ignore the insertion hint and keep the same run and position; changing
- * their run ID is rejected. A new row uses the effective current predecessor
- * and receives the minimum sibling tie minus one, across every run and
- * generation sharing that gap (or tie zero when first). Safe-integer tie
- * exhaustion is rejected; existing rows are never renumbered on update.
- * For a late child, the caller supplies the last existing child of its card
- * (or the card when there are no children) as the insertion hint. The gap is
- * calculated after any direct children of that hint, before allocating a tie;
- * allocating a smaller tie at the raw hint would split its existing group.
- * `logicalPredecessor` supplies an already-resolved, exact gap instead of an
- * insertion hint, and must not be combined with `afterMessageId` for new rows.
- * This is necessary for reducer card insertion: unlike backend hinted upserts,
- * the reducer can insert a card before the originating parent's child group.
- * Pass delegationCardInsertionPredecessor's result through this exact-gap seam
- * without expanding a child group a second time.
- * This module represents positions, not child-sequence reconciliation: the
- * reducer sorts replayed children by sequence, while backend hinted upserts
- * append new children after the current group and freeze existing rows. The
- * caller must select the applicable ordering policy, then derive its gaps.
- */
 export function deriveActiveRowAnchor(input: {
   messageId: string;
   runId: string;
@@ -368,15 +293,6 @@ export function deriveActiveRowAnchor(input: {
   return { version: 1, runId, after, tie };
 }
 
-/**
- * Rebuilds surviving anchored rows as a predecessor chain after an explicit
- * structural removal. The complete surviving logical order is authoritative,
- * including committed and ordinary rows; every anchored row gets tie zero and
- * points at the immediately preceding logical row. Removed anchor entries are
- * dropped. The order must include every surviving anchored row. Callers must
- * retain an owning delegation card or remove the whole run when removing a
- * card, so no surviving anchor points at a deleted run card.
- */
 export function retargetActiveRowAnchorsAfterRemoval(
   logicalRows: readonly LogicalPositionRow[],
   anchors: ReadonlyMap<string, ActiveRowAnchor>,
@@ -415,12 +331,6 @@ export function retargetActiveRowAnchorsAfterRemoval(
   return retargeted;
 }
 
-/**
- * Reads optional `anchor` metadata from a record. Only a record with no own
- * `anchor` key is absent; explicit `undefined`/`null`, malformed containers,
- * and anchors with missing or extra fields are invalid. Valid anchors are
- * returned as fresh plain objects.
- */
 export function parseActiveRowAnchor(
   record: unknown,
 ): ParseActiveRowAnchorResult {
@@ -438,22 +348,12 @@ export function parseActiveRowAnchor(
   return { status: 'valid', anchor: copyAnchor(value) };
 }
 
-/**
- * Encodes anchors for JSON persistence as fresh `[messageId, anchor]` tuples.
- * The returned array, tuples, and anchor records are all fresh plain values;
- * a `Map` must never be handed directly to JSON serialization.
- */
 export function encodeActiveRowAnchors(
   anchors: ReadonlyMap<string, ActiveRowAnchor>,
 ): [string, ActiveRowAnchor][] {
   return anchorRows(anchors).map(([id, anchor]) => [id, copyAnchor(anchor)]);
 }
 
-/**
- * Decodes the strict JSON-safe tuple representation. It rejects malformed
- * tuple lengths, invalid IDs/anchor shapes, duplicate message IDs, and extra
- * tuple properties, returning fresh anchor objects in a fresh `Map`.
- */
 export function decodeActiveRowAnchors(
   value: unknown,
 ): DecodeActiveRowAnchorsResult {
@@ -495,13 +395,6 @@ export function decodeActiveRowAnchors(
   return { status: 'valid', anchors };
 }
 
-/**
- * Validates an anchor set against the current committed/active transcript.
- * Anchored messages must be active, their predecessor must be committed or
- * active and not self, chains must be acyclic, run ownership must exactly
- * match, each owner must be a known committed/active run card, and ties must
- * be unique for each shared gap across all runs and generations.
- */
 export function validateActiveRowAnchors(
   anchors: ReadonlyMap<string, ActiveRowAnchor>,
   context: {
@@ -589,13 +482,6 @@ export function validateActiveRowAnchors(
   return { valid: true };
 }
 
-/**
- * Resolves anchored active rows around an externally ordered committed body.
- * Committed duplicates in `activeRows` are omitted from the placement, while
- * the full active-ID set is used for anchor validation to match the sidecar
- * validator's semantics. Followers use depth-first traversal with ascending
- * sibling ties. Unanchored active rows retain their sidecar order at the tail.
- */
 export function resolveLogicalPlacement<T extends { id: string }>(input: {
   activeRows: readonly T[];
   anchors: ReadonlyMap<string, ActiveRowAnchor>;
@@ -716,13 +602,6 @@ function assertCommittedOrdinal(ordinal: number, committedCount: number): void {
     throw new Error(`Committed ordinal is out of range: ${ordinal}`);
 }
 
-/**
- * Ranks active rows around the body without materializing the committed
- * transcript. `bodyCount` excludes the ordinary tail; tail rows receive ranks
- * starting at `bodyCount`. `committedOrdinalById` only needs entries for the
- * predecessor IDs in `placement.afterCommitted`; sparse insertion groups are
- * indexed by ordinal and rank conversion helpers use binary search over them.
- */
 export function rankLogicalPlacement<T extends { id: string }>(
   placement: LogicalPlacement<T>,
   committedCount: number,
@@ -901,13 +780,6 @@ export function rankLogicalPlacement<T extends { id: string }>(
   };
 }
 
-/**
- * Returns the complete active sidecar record's UTF-8 JSON byte length,
- * excluding its newline delimiter. This measures escaped IDs and the whole
- * persisted message, not just the anchor metadata. Since JSON escaping can
- * expand even bounded 512-code-unit IDs beyond the 1024-byte reader padding,
- * callers must check the complete record independently.
- */
 export function activeSidecarMessageRecordBytes(
   record: ActiveSidecarMessageRecord,
 ): number {
@@ -917,16 +789,6 @@ export function activeSidecarMessageRecordBytes(
   return Buffer.byteLength(serialized, 'utf8');
 }
 
-/**
- * Checks the complete sidecar JSON row against the transcript writer's byte
- * ceiling plus the reader's current literal 1024-byte line-padding allowance.
- * The newline delimiter is excluded from both the measured row and budget;
- * bounded, escaped ID fields may use more than that 1024-byte allowance.
- * The message itself must separately satisfy MAX_TRANSCRIPT_ROW_BYTES in the
- * existing writer; this check is not a replacement for that message limit.
- * The message constant is imported; the reader's currently unexported padding
- * is mirrored here. A caller may provide a different complete-record ceiling.
- */
 export function checkActiveSidecarMessageRecordBudget(
   record: ActiveSidecarMessageRecord,
   ceiling = MAX_TRANSCRIPT_ROW_BYTES + READER_ROW_PADDING_BYTES,

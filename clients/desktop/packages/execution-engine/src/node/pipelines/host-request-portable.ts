@@ -28,19 +28,9 @@ import type {
   PipelineHostActionControls,
   PipelineHostActionRequest,
   PipelineHostActionResult,
+  PipelineHostRunResult,
 } from './executor/types';
 
-/*
- * The portable shape of a host step, shared by Electron main's in-process
- * port and the daemon's pipeline host (CAN-5771): what crosses
- * `worker.pipeline.hostRequests`, and how a settlement becomes the executor's
- * result again. Host-path inputs and outputs never cross.
- */
-
-/**
- * `send-agent-message`'s inputs that hold host paths: its contained
- * attachments, and a converted chat automation's composer payload (CAN-5479).
- */
 export type SendHostPaths = Pick<
   ResolvedSendAgentMessageInputs,
   | 'attachments'
@@ -49,7 +39,6 @@ export type SendHostPaths = Pick<
   | 'fileReferences'
 >;
 
-/** Each host-path input and the count that crosses in its place. */
 export const SEND_HOST_PATH_COUNTS = [
   ['attachments', 'attachmentCount'],
   ['attachmentPaths', 'attachmentPathCount'],
@@ -72,16 +61,6 @@ export function isPathOutput(key: string): boolean {
   return WORKER_PIPELINE_HOST_PATH_OUTPUTS.some((pathKey) => pathKey === key);
 }
 
-/**
- * The host-path outputs of a step whose owner can't name host paths (the
- * cloud, CAN-6780), derived on this host: each file the result carries is
- * written into the step's host folder `dir`, and the output it names is set
- * to its path. Every other host-path output the action declares is `''`, as
- * a host that reports no file sets it; `path` is always `''`, since the
- * checkout such an owner creates is never on this host. A file that can't
- * be written leaves its output `''`, as desktop does with a log it can't
- * copy.
- */
 export async function deriveHostPathOutputs(
   action: string,
   files: readonly WorkerPipelineHostFile[] | undefined,
@@ -99,7 +78,6 @@ export async function deriveHostPathOutputs(
     return outputs;
   }
   for (const file of files) {
-    // The schema already bounds the name to one segment; this keeps it so.
     const target = path.join(dir, file.name);
     if (path.dirname(target) !== dir) continue;
     try {
@@ -115,8 +93,7 @@ export async function deriveHostPathOutputs(
   return outputs;
 }
 
-/** Split a host result into its portable form and what stays on this host. */
-export function toPortableHostResult(result: PipelineHostActionResult): {
+export function toPortableHostResult(result: PipelineHostRunResult): {
   portable: WorkerPipelineHostResult;
   pathOutputs: Record<string, string>;
   invalidChatSend?: PipelineChatSendRecord;
@@ -125,6 +102,16 @@ export function toPortableHostResult(result: PipelineHostActionResult): {
   const pathOutputs: Record<string, string> = {};
   for (const [key, value] of Object.entries(result.outputs))
     (isPathOutput(key) ? pathOutputs : outputs)[key] = value;
+  if (result.status === 'paused')
+    return {
+      portable: WorkerPipelineHostResultSchema.parse({
+        status: 'paused',
+        pauseId: result.pauseId,
+        message: result.message,
+        outputs,
+      }),
+      pathOutputs,
+    };
   const chatSend =
     result.chatSend === undefined
       ? undefined
@@ -139,6 +126,9 @@ export function toPortableHostResult(result: PipelineHostActionResult): {
           message: result.error || 'The host step failed.',
           outputs,
           ...sent,
+          ...(result.creditsRefusal === undefined
+            ? {}
+            : { creditsRefusal: result.creditsRefusal }),
         },
   );
   return chatSend === undefined || chatSend.success
@@ -146,11 +136,6 @@ export function toPortableHostResult(result: PipelineHostActionResult): {
     : { portable, pathOutputs, invalidChatSend: result.chatSend };
 }
 
-/**
- * The run's owner as it crosses, resolved as the host's owner policy
- * resolves it: a run without one is Personal, and an owner that isn't a
- * workspace context is `null`, whose project targets core refuses.
- */
 export function portableOwner(
   executionContext: string | undefined,
 ): string | null {
@@ -158,7 +143,6 @@ export function portableOwner(
   return parseWorkspaceContext(owner) !== null ? owner : null;
 }
 
-/** A send's host-path inputs, only those it sets; an empty list stays. */
 function sendHostPaths(inputs: ResolvedSendAgentMessageInputs): SendHostPaths {
   const paths: SendHostPaths = {};
   if (inputs.attachments !== undefined) paths.attachments = inputs.attachments;
@@ -180,7 +164,6 @@ export function sendHostPathCounts(paths: SendHostPaths): SendHostPathCounts {
   return counts;
 }
 
-/** The request's portable inputs; host paths stay on this host. */
 function portableInputs(request: PipelineHostActionRequest): object {
   if (request.action !== 'send-agent-message') return request.inputs;
   const inputs = Object.entries(request.inputs).filter(
@@ -200,7 +183,6 @@ export function hostPathsOf(
     : undefined;
 }
 
-/** The portable action request, or null when the boundary refuses it. */
 export function portableHostActionRequest(
   request: PipelineHostActionRequest,
 ): WorkerPipelineHostActionRequest | null {
@@ -211,7 +193,18 @@ export function portableHostActionRequest(
   return portable.success ? portable.data : null;
 }
 
-/** The executor's portable host request for one call (`createWorkerPipelineHostActions`' envelope). */
+export function withSendHostPaths(
+  request: WorkerPipelineHostActionRequest,
+  paths: SendHostPaths,
+): WorkerPipelineHostActionRequest | null {
+  if (request.action !== 'send-agent-message') return null;
+  const parsed = WorkerPipelineHostActionRequestSchema.safeParse({
+    ...request,
+    hostPaths: paths,
+  });
+  return parsed.success ? parsed.data : null;
+}
+
 export function hostRequestEnvelope(
   request: WorkerPipelineHostActionRequest,
   caller: PipelineHostActionCaller,
@@ -231,11 +224,6 @@ export function hostRequestEnvelope(
   };
 }
 
-/**
- * A settlement as the executor receives it: outputs with the kept path
- * outputs, the send record, and a thrown error for an unexpected host error
- * (`failureReason: null`), whose message is `errorMessage` when given.
- */
 export function fromPortableHostResult(
   result: Exclude<WorkerPipelineHostResult, { status: 'owner' }>,
   extras: {
@@ -244,15 +232,19 @@ export function fromPortableHostResult(
     readonly error?: unknown;
     readonly errorMessage?: string;
   },
-): PipelineHostActionResult {
+): PipelineHostRunResult {
   const outputs = { ...result.outputs, ...extras.pathOutputs };
-  // A record the boundary refused reaches the executor, which reports it as
-  // an invalid receipt, as before.
+  if (result.status === 'paused')
+    return {
+      status: 'paused',
+      pauseId: result.pauseId,
+      message: result.message,
+      outputs,
+    };
   const chatSend = result.chatSend ?? extras.invalidChatSend;
   const sent = chatSend === undefined ? {} : { chatSend };
   if (result.status === 'success')
     return { status: 'success', outputs, ...sent };
-  // An unexpected host error keeps its own message.
   if (result.failureReason === null)
     throw extras.error instanceof Error
       ? extras.error
@@ -263,13 +255,15 @@ export function fromPortableHostResult(
     error: result.message,
     outputs,
     ...sent,
+    ...(result.creditsRefusal === undefined
+      ? {}
+      : { creditsRefusal: result.creditsRefusal }),
   };
 }
 
-/** The desktop host's request for a portable one; null when the counts disagree. */
 export function fromPortableHostActionRequest(
   request: WorkerPipelineHostActionRequest,
-  hostPaths: SendHostPaths | undefined,
+  keptPaths: SendHostPaths | undefined,
 ): PipelineHostActionRequest | null {
   switch (request.action) {
     case 'move-to-group': {
@@ -296,24 +290,26 @@ export function fromPortableHostActionRequest(
         attachmentPathCount,
         attachmentPromptContextCount,
         fileReferenceCount,
+        hostPaths: carriedPaths,
         ...inputs
       } = request;
-      // A host that reads its own paths never sends copies: a request that
-      // carries them isn't one this host raised.
-      if (attachmentFiles !== undefined) return null;
+      if (
+        attachmentFiles !== undefined ||
+        (keptPaths !== undefined && carriedPaths !== undefined)
+      )
+        return null;
+      const hostPaths = keptPaths ?? carriedPaths;
       const counts: SendHostPathCounts = {
         attachmentCount,
         attachmentPathCount,
         attachmentPromptContextCount,
         fileReferenceCount,
       };
-      // The paths the worker kept, for the counts the request names.
       const kept = sendHostPathCounts(hostPaths ?? {});
       if (
         SEND_HOST_PATH_COUNTS.some(([, count]) => kept[count] !== counts[count])
       )
         return null;
-      // An explicit empty list stays: the host fingerprints it.
       return { action, inputs: { ...inputs, ...(hostPaths ?? {}) } };
     }
     case 'wait-for-agent-reply': {
@@ -321,33 +317,23 @@ export function fromPortableHostActionRequest(
       return { action, inputs };
     }
     case 'github-publish-review': {
-      // No host paths: the review crosses as the executor fitted it.
+      const { action, ...inputs } = request;
+      return { action, inputs };
+    }
+    case 'browser-actions': {
       const { action, ...inputs } = request;
       return { action, inputs };
     }
     default:
-      // Pipeline owner requests (CAN-5095) are not host steps.
       return null;
   }
 }
 
-/**
- * Why a step's attachments can't be copied for an owner that can't read
- * its host paths. Never names a file: its name is the author's data.
- */
 export type HostAttachmentRefusal = {
   readonly ok: false;
   readonly message: string;
 };
 
-/**
- * A copy of each file a `send-agent-message` step attaches, for an owner
- * that can't read the step's host paths (the cloud, CAN-6857, G6). The
- * executor already contained each path in the step's working folder; this
- * reads each one once, by its name and allowlisted media type, within the
- * bounds one request may carry. A file that can't be sent refuses the whole
- * step before anything crosses.
- */
 export async function hostAttachmentCopies(
   paths: readonly string[],
 ): Promise<
@@ -401,10 +387,6 @@ export async function hostAttachmentCopies(
   return { ok: true, files };
 }
 
-/**
- * The portable request with copies of the files it attaches, or null when
- * the boundary refuses them.
- */
 export function withHostAttachmentCopies(
   request: WorkerPipelineHostActionRequest,
   files: readonly WorkerPipelineHostAttachment[],

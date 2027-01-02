@@ -15,7 +15,6 @@ import {
   requirePrivateW5RecoveryRuntime,
 } from './w5-recovery-request';
 
-/** One 45 s budget, with no connection, lease, signal authority or runtime repair. */
 export async function waitForW5RecoveryDaemonRelease(
   dataRoot: string,
   signal: AbortSignal,

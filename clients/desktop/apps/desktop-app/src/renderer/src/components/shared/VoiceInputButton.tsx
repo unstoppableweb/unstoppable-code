@@ -14,14 +14,7 @@ interface VoiceInputButtonProps {
   onStart: () => void;
   onStop: () => void;
   disabled?: boolean;
-  /** Uses the 32px capsule geometry shared by the Home composer toolbar. */
-  capsule?: boolean;
-  /** Its keyboard shortcut, shown in the tooltip while it can start. */
   shortcut?: string;
-  /**
-   * The speech model is downloading for this composer (CAN-7341): the
-   * starting look, labelled for the download, and clicks do nothing.
-   */
   preparing?: boolean;
 }
 
@@ -33,7 +26,6 @@ export function VoiceInputButton({
   onStart,
   onStop,
   disabled = false,
-  capsule = false,
   shortcut,
   preparing = false,
 }: VoiceInputButtonProps): JSX.Element {
@@ -62,8 +54,6 @@ export function VoiceInputButton({
             ? 'Starting microphone…'
             : 'Start voice dictation';
 
-  // Idle, the tooltip names the action and its key; every other state keeps
-  // the state readout (listening, starting, error).
   const idle =
     !disabled &&
     !preparing &&
@@ -71,20 +61,14 @@ export function VoiceInputButton({
   const tooltipLabel = idle ? 'Dictate' : title;
   const tooltipShortcut = idle ? shortcut : undefined;
 
-  // Listening is the destructive tone held active (the wash stays on); an
-  // error rests in it; starting up is pending, with no hover feedback.
   const tone: ComposerIconButtonTone = preparing
     ? 'pending'
     : state === 'listening' || state === 'error'
       ? 'destructive'
       : state === 'connecting'
         ? 'pending'
-        : // At rest the mic takes the primary ink, like the + beside it.
-          'strong';
+        : 'strong';
 
-  // Rich tooltip, not a native `title`: the native one lags on macOS and the
-  // label doubles as the state readout (listening / error) that must appear
-  // the moment the pointer lands (CAN-2799).
   return (
     <Tooltip
       label={tooltipLabel}
@@ -93,7 +77,6 @@ export function VoiceInputButton({
       <ComposerIconButton
         tone={tone}
         active={state === 'listening'}
-        capsule={capsule}
         data-testid="voice-input-button"
         data-state={preparing ? 'preparing' : state}
         onClick={handleClick}

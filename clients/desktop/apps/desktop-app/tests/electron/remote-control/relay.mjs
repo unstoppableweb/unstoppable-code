@@ -1,7 +1,3 @@
-// A real device relay (apps/device-relay) for Remote Control end-to-end
-// specs. Test-only: it runs the production relay entry point on an ephemeral
-// loopback port with a freshly generated token secret, and reads the relay's
-// own structured logs to report which devices are connected.
 import { spawn } from 'node:child_process';
 import { createHmac, randomBytes } from 'node:crypto';
 import path from 'node:path';
@@ -17,18 +13,12 @@ const SUPERVISOR_ENTRY = path.join(
   'apps/desktop-app/tests/performance/process-tree-supervisor.mjs',
 );
 const RELAY_START_TIMEOUT_MS = 30_000;
-/** Relay tokens live five minutes in production (DEVICE_RELAY_TOKEN_TTL_MS). */
 const TOKEN_TTL_MS = 5 * 60_000;
 
-/** A token secret the relay accepts (at least 32 characters). */
 export function generateRelayTokenSecret() {
   return randomBytes(32).toString('base64url');
 }
 
-/**
- * Signs relay token claims exactly as `apps/web/src/lib/device-relay/token.ts`
- * does, for test-driven relay clients that act as a device of an account.
- */
 export function signRelayToken({
   secret,
   userExternalId,
@@ -65,12 +55,6 @@ function parseLogLine(line) {
   }
 }
 
-/**
- * Starts the relay. Returns its `ws://` URL and secret (pass both to the web
- * server through `directWebServerEnv`), live connection bookkeeping from the
- * relay's logs, and `stop()`. `maxDevicesPerAccount` runs the same server
- * with a lower per-account device cap (see relayCappedEntry.mjs).
- */
 export async function startDeviceRelay(options = {}) {
   const secret = options.secret ?? generateRelayTokenSecret();
   const capped = options.maxDevicesPerAccount !== undefined;
@@ -105,9 +89,7 @@ export async function startDeviceRelay(options = {}) {
   );
 
   const connected = new Map();
-  /** Every relay connection each device opened, including replacements. */
   const connections = new Map();
-  /** Connections refused with `too_many_devices`, per device. */
   const overLimit = new Map();
   const logs = [];
   const listeners = new Set();
@@ -173,14 +155,10 @@ export async function startDeviceRelay(options = {}) {
     url: `ws://127.0.0.1:${String(port)}`,
     secret,
     getLogs: () => logs.join(''),
-    /** Relay device IDs connected right now. */
     connectedDeviceIds: () => new Set(connected.keys()),
     connectionCount: () => connected.size,
-    /** How many relay connections `deviceId` has opened so far. */
     connectionsOpenedBy: (deviceId) => connections.get(deviceId) ?? 0,
-    /** Devices the relay refused over the account's device cap. */
     refusedOverLimit: () => new Set(overLimit.keys()),
-    /** Resolves once `predicate(connectedDeviceIds)` holds. */
     async waitFor(
       predicate,
       { timeoutMs = 30_000, label = 'relay state' } = {},

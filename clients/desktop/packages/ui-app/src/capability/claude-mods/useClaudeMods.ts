@@ -21,7 +21,6 @@ export interface UseClaudeModsResult {
 }
 
 interface ClaudeModsSnapshot {
-  /** The plugin and chat the snapshot was read for. */
   readonly scopeKey: string;
   readonly state: ClaudeModsState | null;
   readonly pending: boolean;
@@ -38,8 +37,6 @@ const READ_AFTER_UPDATE_ERRORS: ReadonlySet<ClaudeModsUpdateErrorCode> =
     'flag-off',
   ]);
 
-// The kill switch and plugin controls are separate mounts on one client; after
-// any of them changes admission, the others read the new state.
 const changeListeners = new WeakMap<CanopyClient, Set<() => void>>();
 
 function changeListenersFor(client: CanopyClient): Set<() => void> {
@@ -51,10 +48,6 @@ function changeListenersFor(client: CanopyClient): Set<() => void> {
   return listeners;
 }
 
-/**
- * The chat context, rebuilt from its ids so a host that passes a new but
- * equal object each render reads and updates the same scope.
- */
 function useStableChatContext(
   context: ClaudeModsChatContext | undefined,
 ): ClaudeModsChatContext | undefined {
@@ -81,8 +74,10 @@ function useStableChatContext(
 function scopeKeyFor(
   pluginId: string | undefined,
   context: ClaudeModsChatContext | undefined,
+  projectServers: boolean,
 ): string {
   return JSON.stringify([
+    projectServers,
     pluginId ?? null,
     context?.projectId ?? null,
     context?.worktreeId ?? null,
@@ -95,25 +90,25 @@ function withContext(
   update: ClaudeModsUpdate,
   context: ClaudeModsChatContext | undefined,
 ): ClaudeModsUpdate {
-  if (context === undefined || update.action === 'set-mods-disabled') {
+  if (
+    context === undefined ||
+    update.action === 'set-mods-disabled' ||
+    (update.action === 'answer-project-servers' && update.folder !== undefined)
+  ) {
     return update;
   }
   return update.context === undefined ? { ...update, context } : update;
 }
 
-/**
- * Claude Mod admission state for one plugin, or the kill switch without one.
- * `context` names the chat a request comes from, so the desktop resolves the
- * folder that chat launches in.
- */
 export function useClaudeMods(
   pluginId?: string,
   context?: ClaudeModsChatContext,
+  projectServers = false,
 ): UseClaudeModsResult {
   const client = useCanopyClient();
   const hasCapability = useCapabilities().claudeModAdmission === true;
   const chatContext = useStableChatContext(context);
-  const scopeKey = scopeKeyFor(pluginId, chatContext);
+  const scopeKey = scopeKeyFor(pluginId, chatContext, projectServers);
   const [snapshot, setSnapshot] = useState<ClaudeModsSnapshot>(() => ({
     scopeKey,
     state: null,
@@ -142,6 +137,7 @@ export function useClaudeMods(
       const args: ClaudeModsGetArgs = {
         ...(pluginId ? { pluginId } : {}),
         ...(chatContext ? { context: chatContext } : {}),
+        ...(projectServers ? { projectServers } : {}),
       };
       try {
         const currentState = await client.query('claudeMods.get', args);
@@ -156,11 +152,9 @@ export function useClaudeMods(
             state: currentState,
           }));
         }
-      } catch {
-        // Keep the last good state. A missing first read stays hidden.
-      }
+      } catch {}
     },
-    [chatContext, client, hasCapability, pluginId, scopeKey],
+    [chatContext, client, hasCapability, pluginId, projectServers, scopeKey],
   );
 
   useEffect(() => {
@@ -239,7 +233,6 @@ export function useClaudeMods(
               state: result.state,
               error: null,
             }));
-            // This instance's read is skipped while its update is pending.
             for (const listener of changeListenersFor(client)) listener();
           } else {
             setSnapshot((current) => ({

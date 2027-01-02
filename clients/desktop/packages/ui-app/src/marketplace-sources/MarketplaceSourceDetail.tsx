@@ -1,6 +1,6 @@
 'use client';
 
-import { TextLink, ControlButton } from '@canopy/ui-shared/components';
+import { ListRowStatic, ListRow, TextLink } from '@canopy/ui-shared/components';
 import {
   useCallback,
   useEffect,
@@ -71,15 +71,9 @@ export interface MarketplaceSourceDetailProps {
   readonly sourceId: string;
   readonly onNavigateBack: () => void;
   readonly breadcrumbs?: ReactNode;
-  /**
-   * Host-owned plugin navigation. Rows are interactive only when this is set
-   * and `canOpenPlugin` (if given) resolves a destination.
-   */
   readonly onOpenPlugin?: (sourceId: string, pluginKey: string) => void;
   readonly canOpenPlugin?: (sourceId: string, pluginKey: string) => boolean;
-  /** New Customize's Related: opens another marketplace's page. */
   readonly onOpenSource?: (sourceId: string) => void;
-  /** Controlled filters let a host keep them across plugin detail visits. */
   readonly filters?: MarketplaceSourcePluginFilters;
   readonly onFiltersChange?: (filters: MarketplaceSourcePluginFilters) => void;
 }
@@ -112,7 +106,6 @@ export function MarketplaceSourceDetail({
         ) : state.sources === null && state.listError ? (
           <ErrorState
             message={
-              // A failed read can quote command output: replay blocks it.
               <span className={REPLAY_BLOCK_CLASS}>{state.listError}</span>
             }
             onRetry={() => void state.reload()}
@@ -151,16 +144,11 @@ export function MarketplaceSourceDetail({
   );
 }
 
-/** Where a source comes from, less its name: `github.com/obra`. */
 function sourceOwner(source: MarketplaceSource): string | undefined {
   const parts = source.sourceLabel.trim().toLowerCase().split('/');
   return parts.length > 1 ? parts.slice(0, -1).join('/') : undefined;
 }
 
-/**
- * New Customize's Related on a marketplace: the other marketplaces added
- * here, the same publisher's first, each opening its own page.
- */
 function MarketplaceSourceRelated({
   source,
   sources,
@@ -187,7 +175,6 @@ function MarketplaceSourceRelated({
       items={related.map((other) => ({
         key: other.id,
         title: other.name,
-        // A marketplace's name and where it comes from are the user's own.
         privateTitle: true,
         subtitle: other.sourceLabel,
         subtitleReplayClass: REPLAY_MASK_CLASS,
@@ -320,77 +307,82 @@ function MarketplaceSourceDetailBody({
 
   const renderPlugin = (plugin: MarketplaceSourcePlugin): JSX.Element => {
     const errorKey = marketplaceSourcePluginErrorKey(source.id, plugin.key);
-    const label = (
-      <>
-        <span
-          className={`block truncate text-s fg-primary ${REPLAY_MASK_CLASS}`}
-        >
-          {plugin.name}
-        </span>
-        {plugin.description && (
-          <span
-            className={`mt-0.5 line-clamp-2 block text-xs fg-secondary ${REPLAY_MASK_CLASS}`}
-          >
-            {plugin.description}
+    const label = <span className={REPLAY_MASK_CLASS}>{plugin.name}</span>;
+    const facts = [plugin.version && `v${plugin.version}`, plugin.author]
+      .filter(Boolean)
+      .join(' · ');
+    const slots = {
+      shape: 'square',
+      description:
+        plugin.description || facts ? (
+          <>
+            {plugin.description && (
+              <span
+                className={`line-clamp-2 block whitespace-normal ${REPLAY_MASK_CLASS}`}
+              >
+                {plugin.description}
+              </span>
+            )}
+            {facts && (
+              <span
+                className={`mt-0.5 block truncate text-3xs fg-tertiary ${REPLAY_MASK_CLASS}`}
+              >
+                {facts}
+              </span>
+            )}
+          </>
+        ) : undefined,
+      actionsReveal: false,
+      actions:
+        canInstall && plugin.installState ? (
+          <span className="flex items-center pr-2">
+            <PluginInstallStatusCell
+              pluginName={plugin.key}
+              needsInstall={sourcePluginNeedsInstall(plugin)}
+              installing={installingKey === plugin.key}
+              disabled={operation !== undefined || bulk.running}
+              error={state.pluginErrors[errorKey]}
+              onInstall={() => void state.installPlugin(source.id, plugin.key)}
+            />
           </span>
-        )}
-        {(plugin.version || plugin.author) && (
-          <span
-            className={`mt-0.5 block text-3xs fg-tertiary ${REPLAY_MASK_CLASS}`}
-          >
-            {[plugin.version && `v${plugin.version}`, plugin.author]
-              .filter(Boolean)
-              .join(' · ')}
-          </span>
-        )}
-      </>
-    );
+        ) : undefined,
+    } as const;
     return (
       <li
         key={plugin.key}
-        className="flex items-start justify-between gap-3 py-2"
         data-testid="marketplace-source-plugin"
         data-plugin-key={plugin.key}
       >
         {isInteractive(plugin) ? (
-          <ControlButton
-            presentation="directory-entry-open"
+          <ListRow
+            {...slots}
             onClick={() => onOpenPlugin?.(source.id, plugin.key)}
           >
             {label}
-          </ControlButton>
+          </ListRow>
         ) : (
-          <div className="min-w-0 flex-1">{label}</div>
+          <ListRowStatic {...slots}>{label}</ListRowStatic>
         )}
-        {canInstall && plugin.installState && (
-          <PluginInstallStatusCell
-            pluginName={plugin.key}
-            needsInstall={sourcePluginNeedsInstall(plugin)}
-            installing={installingKey === plugin.key}
-            disabled={operation !== undefined || bulk.running}
-            error={state.pluginErrors[errorKey]}
-            onInstall={() => void state.installPlugin(source.id, plugin.key)}
-          />
-        )}
-        {state.pluginErrors[errorKey] && (
-          <Notice
-            errorSource="marketplace-source-detail"
-            errorRecordingDisabled={state.recordedErrors.has(
-              state.pluginErrors[errorKey],
-            )}
-            intent="destructive"
-            actions={
-              <NoticeButton onClick={() => void state.reload()}>
-                Refresh status
-              </NoticeButton>
-            }
-          >
-            {/* An install failure can quote paths and command output. */}
-            <span className={REPLAY_BLOCK_CLASS}>
-              {state.pluginErrors[errorKey]}
-            </span>
-          </Notice>
-        )}
+        <div className="px-3 pb-2 empty:hidden">
+          {state.pluginErrors[errorKey] && (
+            <Notice
+              errorSource="marketplace-source-detail"
+              errorRecordingDisabled={state.recordedErrors.has(
+                state.pluginErrors[errorKey],
+              )}
+              intent="destructive"
+              actions={
+                <NoticeButton onClick={() => void state.reload()}>
+                  Refresh status
+                </NoticeButton>
+              }
+            >
+              <span className={REPLAY_BLOCK_CLASS}>
+                {state.pluginErrors[errorKey]}
+              </span>
+            </Notice>
+          )}
+        </div>
       </li>
     );
   };
@@ -415,7 +407,6 @@ function MarketplaceSourceDetailBody({
           title={<span className={REPLAY_MASK_CLASS}>{source.name}</span>}
           titleId="plugin-detail-title"
           typeLabel={<MarketplaceKindLabel />}
-          // The list row's line 2: where the marketplace comes from.
           publisher={
             <span className={REPLAY_MASK_CLASS}>{source.sourceLabel}</span>
           }
@@ -488,8 +479,6 @@ function MarketplaceSourceDetailBody({
           factsFooter={
             <>
               {source.status.state === 'invalid' && (
-                // New Customize: an invalid marketplace is said under the
-                // facts; Update stays in the action bar.
                 <span className="inline-flex flex-wrap items-center gap-1.5 text-s">
                   <span className={REPLAY_BLOCK_CLASS}>
                     <DetailFactError
@@ -513,11 +502,7 @@ function MarketplaceSourceDetailBody({
               )}
               {(state.sourceErrors[source.id] ||
                 state.sourceWarnings[source.id]) && (
-                // New Customize: a failed read or a warning is said under
-                // the facts with its retry, not in a banner.
                 <span className="inline-flex flex-wrap items-center gap-1.5 text-s">
-                  {/* Raw read or command output: DetailFactError blocks it
-                      from replay. */}
                   <DetailFactError
                     error={
                       state.sourceErrors[source.id] ||
@@ -620,7 +605,7 @@ function MarketplaceSourceDetailBody({
                 >
                   Recommended ({groups.recommended.length})
                 </Heading>
-                <ul className="divide-y">
+                <ul className="-mx-3 divide-y">
                   {groups.recommended.map(renderPlugin)}
                 </ul>
               </section>
@@ -635,12 +620,13 @@ function MarketplaceSourceDetailBody({
                   {groups.recommended.length > 0 ? 'More plugins' : 'Plugins'} (
                   {groups.others.length})
                 </Heading>
-                <ul className="divide-y">{groups.others.map(renderPlugin)}</ul>
+                <ul className="-mx-3 divide-y">
+                  {groups.others.map(renderPlugin)}
+                </ul>
               </section>
             )}
           </div>
         )}
-        {/* Related last, after the plugins it lists. */}
         {onOpenSource && (
           <MarketplaceSourceRelated
             source={source}

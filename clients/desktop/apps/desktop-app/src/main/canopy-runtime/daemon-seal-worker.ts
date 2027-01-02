@@ -1,7 +1,3 @@
-// Bundled thread-worker entry (CAN-9055 B3): the packaged daemon's sealed
-// read, off main's thread because the strict check hashes the whole app.
-// Registered in scripts/lib/utility-worker-entries.mjs and built by
-// electron.vite.config.ts; migration-channel.ts posts the request.
 import { parentPort, workerData } from 'node:worker_threads';
 import { createPeerIdentityServices } from '@canopy/core-platform';
 

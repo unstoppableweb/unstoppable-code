@@ -32,18 +32,14 @@ import { Notice } from '../primitives/Notice';
 import { RunSpinner } from './RunSpinner';
 import { Stack } from '../primitives/Stack';
 
-/** One pull request in a queue list. */
 export interface MergeQueuePopoverEntry {
   readonly position: number;
   readonly number: number;
   readonly title: string;
   readonly url: string;
-  /** Author login; null when GitHub withheld it. */
   readonly author: string | null;
   readonly phase: MergeQueueEntryPhase;
-  /** Seconds left, already counted down; null without an estimate. */
   readonly remainingSeconds: number | null;
-  /** The worktree's own pull request. */
   readonly isCurrent: boolean;
 }
 
@@ -52,25 +48,19 @@ export type MergeQueuePopoverList =
   | { readonly status: 'error' }
   | {
       readonly status: 'ready';
-      /** Pull requests in the queue; may exceed the loaded `entries`. */
       readonly totalCount: number;
-      /** How many entries GitHub tests together; null when unknown. */
       readonly buildCount: number | null;
       readonly entries: readonly MergeQueuePopoverEntry[];
     };
 
-/** One queue the worktree has a pull request in. */
 export interface MergeQueuePopoverSection {
   readonly key: string;
-  /** Shown only when the popover lists several queues. */
   readonly repoName: string;
   readonly baseBranch: string;
   readonly phase: MergeQueueEntryPhase | undefined;
   readonly position: number | null;
-  /** The worktree pull request's seconds left; null without an estimate. */
   readonly remainingSeconds: number | null;
   readonly list: MergeQueuePopoverList;
-  /** The queue's page on GitHub. */
   readonly queueUrl: string | null;
 }
 
@@ -79,22 +69,14 @@ export interface MergeQueueStatusProps {
   readonly sections: readonly MergeQueuePopoverSection[];
   readonly open: boolean;
   readonly onOpenChange: (open: boolean) => void;
-  /** Clock for "around HH:MM" and "Updated" (epoch ms); the host ticks it. */
   readonly now: number;
-  /** When the lists were last read (epoch ms); null before the first read. */
   readonly updatedAt: number | null;
-  /**
-   * Display classes for the label's position segment (default
-   * `inline-flex`). A host with a narrow tier (the desktop header) hides it
-   * there and keeps the estimate.
-   */
   readonly positionClassName?: string;
   readonly 'data-testid'?: string;
 }
 
 type Tone = 'pending' | 'merging';
 
-/** Rows shown after the worktree's own row before "Show more". */
 const ROWS_AFTER_CURRENT = 2;
 
 function Separator(): JSX.Element {
@@ -240,8 +222,8 @@ const MergeQueueStatusTrigger = forwardRef<
       data-testid={testId}
       data-merge-queue-label={label.kind}
       onClick={onToggle}
-      presentation="merge-queue-trigger"
-      appearance={{ tone: parts.tone, open }}
+      presentation="bar-picker"
+      appearance={{ tone: parts.tone, extent: 'fixed' }}
     >
       {parts.glyph === 'merge' && (
         <GitMergeQueueIcon size="sm" className="shrink-0" />
@@ -519,7 +501,6 @@ function OpenQueueLink({
   );
 }
 
-/** The note under the estimate while the pull request is in a merge group. */
 function testingNote(section: MergeQueuePopoverSection): string | null {
   if (section.list.status !== 'ready') return null;
   const current = section.list.entries.find((entry) => entry.isCurrent);
@@ -626,7 +607,7 @@ function SingleQueue({
         </Stack>
       </div>
       <div className="-mx-1 border-t border-line-base" />
-      <div className="max-h-80 overflow-y-auto py-1">
+      <div className="max-h-80 overflow-y-auto py-1 focus-rings-inset">
         <QueueList list={section.list} collapsible />
       </div>
     </>
@@ -723,11 +704,6 @@ function SeveralQueues({
   );
 }
 
-/**
- * The PR bar's merge queue label and the popover it opens: when the pull
- * request lands, what can still push it back, and who is ahead. Hosts read
- * the queue only while the popover is open and pass the lists in.
- */
 export function MergeQueueStatus({
   label,
   sections,

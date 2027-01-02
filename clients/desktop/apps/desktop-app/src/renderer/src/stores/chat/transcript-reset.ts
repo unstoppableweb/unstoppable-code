@@ -3,7 +3,6 @@ import type {
   PersistedChatTab,
 } from '@canopy/desktop-shared/types';
 
-/** A reset reload counts endpoint requests, not messages or turn summaries. */
 export const MAX_TRANSCRIPT_RESET_PAGES = 20;
 
 const inFlightReloads = new Map<string, Promise<void>>();
@@ -17,7 +16,6 @@ export function transcriptResetReloadKey(
   return `${scopeKey}\u0000${chatId}\u0000${createdAt}`;
 }
 
-/** Unknown/hydrated windows conservatively count as their initial newest page. */
 export function loadedTranscriptPageCount(store: object, key: string): number {
   return loadedPageCounts.get(store)?.get(key) ?? 1;
 }
@@ -64,7 +62,6 @@ export function pendingTranscriptResetRevision(
     : undefined;
 }
 
-/** Keep concurrent callers on one reload; the loader itself observes newer reset revisions. */
 export function coalesceTranscriptResetReload(
   key: string,
   reload: () => Promise<void>,
@@ -100,16 +97,34 @@ export function coalesceTranscriptResetReload(
   return pending;
 }
 
+const newestPageLoads = new Map<string, Promise<void>>();
+
+export function newestTranscriptPageLoad(
+  key: string,
+): Promise<void> | undefined {
+  return newestPageLoads.get(key);
+}
+
+export function trackNewestTranscriptPageLoad(
+  key: string,
+  load: Promise<void>,
+): Promise<void> {
+  const release = (): void => {
+    if (newestPageLoads.get(key) === settled) newestPageLoads.delete(key);
+  };
+  const settled: Promise<void> = load.then(release, release);
+  newestPageLoads.set(key, settled);
+  return load;
+}
+
 const locallyRebasedWindows = new WeakSet<object>();
 
-/** Older reads retain their original ranks even when a reset can be applied locally. */
 export function isLocallyRebasedTranscriptWindow(
   window: object | undefined,
 ): boolean {
   return window !== undefined && locallyRebasedWindows.has(window);
 }
 
-/** Prove the loaded boundary is unaffected using only this commit's mutations. */
 export function canKeepTranscriptWindowAfterReset(
   tab: Pick<
     PersistedChatTab,
@@ -145,8 +160,6 @@ export function canKeepTranscriptWindowAfterReset(
       const removed = tab.messages.find(
         (message) => message.id === change.messageId,
       );
-      // Rebuilding a root turn's final rows/summary needs its omitted interior.
-      // Nested delegate rows do not alter the main-flow turn projection.
       if (hasTurnFrames && !removed?.parentBlockId && !removed?.parentToolUseId)
         return false;
       availableIds.delete(change.messageId);
@@ -173,11 +186,9 @@ export function canKeepTranscriptWindowAfterReset(
       hasRankChange = true;
     }
   }
-  // A bare reset could describe a replacement or rank shifts outside the window.
   return hasRankChange;
 }
 
-/** Rebase known ranks, including omitted turn interiors, without fetching bodies. */
 export function rebaseTranscriptWindow(
   previous: Pick<PersistedChatTab, 'messages' | 'transcriptWindow'>,
   messages: PersistedChatTab['messages'],

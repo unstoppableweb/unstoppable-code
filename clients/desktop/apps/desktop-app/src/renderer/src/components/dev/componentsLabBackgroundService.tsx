@@ -15,22 +15,11 @@ import {
 } from '@canopy/ui-shared/lib';
 import { SpecimenCell, SpecimenPanel } from './componentsLabParts';
 
-/**
- * The background service notice (CAN-7061) as it renders: inside the
- * blocked-changes banner through `W5RecoveryNotice`'s `service`, the same
- * composition desktop and Portal mount. Handlers only resolve fixtures.
- */
-
 const NEVER = new Promise<never>(() => undefined);
 const settle = (): Promise<void> => Promise.resolve();
 const restartScheduled = (): Promise<boolean> => Promise.resolve(true);
-// Fixture CLI name; hosts pass their branded one.
 const REPAIR_COMMAND = backgroundServiceRepairCommand('app-cli');
 
-/**
- * Presses or focuses the named button once on mount, so a busy, refused or
- * focused state shows without a pointer.
- */
 function ActOnMount({
   act,
   children,
@@ -69,7 +58,6 @@ const backupWarning: BackgroundServiceStatus = {
   sequence: 3,
 };
 
-// Reached, settings saves held: an earlier version's service after an update.
 const settingsHeld: BackgroundServiceStatus = {
   state: 'ok',
   settingsHeld: true,
@@ -77,12 +65,25 @@ const settingsHeld: BackgroundServiceStatus = {
   sequence: 5,
 };
 
-// Reached, operation ledger events recovering on their own (CAN-9518).
 const trackingLost: BackgroundServiceStatus = {
   state: 'ok',
   operationTrackingLost: true,
   retry: 'idle',
   sequence: 6,
+};
+
+const ownLogin: BackgroundServiceStatus = {
+  state: 'ok',
+  ownLogin: true,
+  retry: 'idle',
+  sequence: 7,
+};
+
+const ownedByAnotherApp: BackgroundServiceStatus = {
+  state: 'ok',
+  ownerRefusal: 'another_app',
+  retry: 'idle',
+  sequence: 8,
 };
 
 const degradedHandoff: BackgroundServiceStatus = {
@@ -107,10 +108,8 @@ const dataFolderShared: BackgroundServiceStatus = {
   retry: 'idle',
   sequence: 4,
 };
-// Sample text; the desktop host supplies this computer's real folder.
 const DATA_FOLDER = 'C:\\Users\\Sample\\.canopy';
 
-// CAN-10339: the handoff's daemon refused a copied or moved data folder.
 const dataFolderMismatch: BackgroundServiceStatus = {
   state: 'unavailable',
   reason: 'data_folder_mismatch',
@@ -133,7 +132,6 @@ const securityPolicyBlocked: BackgroundServiceStatus = {
   securityTools: ['crowdstrike_falcon'],
   sequence: 5,
 };
-// Killed before ready with no tool recognized: a likely block, hedged.
 const securityPolicyLikely: BackgroundServiceStatus = {
   state: 'unavailable',
   reason: 'security_policy_blocked',
@@ -141,7 +139,6 @@ const securityPolicyLikely: BackgroundServiceStatus = {
   securityPolicyLikely: true,
   sequence: 7,
 };
-// Sample text; the desktop host reads the real details from main.
 const IT_DETAILS =
   'Sample: a security policy is blocking its background service\nObserved error: macOS ended it with SIGKILL before it was ready';
 const IT_HELP = {
@@ -163,7 +160,6 @@ const blocked: W5RecoveryStatus = {
   ],
 };
 
-// Like the desktop host: both handlers, whichever the status calls for.
 const local = {
   repairCommand: REPAIR_COMMAND,
   onRetry: settle,
@@ -174,11 +170,9 @@ interface Case {
   readonly label: string;
   readonly props: W5RecoveryNoticeProps;
   readonly narrow?: boolean;
-  /** A notice button to press or focus on mount, by test id. */
   readonly act?: {
     readonly kind: 'press' | 'focus';
     readonly testId: string;
-    /** A nested notice button selected by its accessible name. */
     readonly buttonLabel?: string;
   };
 }
@@ -231,6 +225,32 @@ const desktopCases: readonly Case[] = [
     label: 'Degraded startup with settings changes kept: Restart app',
     props: {
       service: { ...local, status: { ...degradedHandoff, settingsHeld: true } },
+    },
+  },
+  {
+    label: "Chats use this computer's Claude login: service started on its own",
+    props: { service: { ...local, status: ownLogin } },
+  },
+  {
+    label: 'Another copy of the app controls the background service',
+    props: { service: { ...local, status: ownedByAnotherApp } },
+  },
+  {
+    label: "Background service started outside the app can't be taken over",
+    props: {
+      service: {
+        ...local,
+        status: { ...ownedByAnotherApp, ownerRefusal: 'not_offered' },
+      },
+    },
+  },
+  {
+    label: 'Nobody could confirm who controls the background service',
+    props: {
+      service: {
+        ...local,
+        status: { ...ownedByAnotherApp, ownerRefusal: 'not_confirmed' },
+      },
     },
   },
   {
@@ -442,10 +462,13 @@ const desktopCases: readonly Case[] = [
   },
 ];
 
-// No onRetry: diagnostics use place: 'remote-control', as in the web host.
 const remote = { repairCommand: REPAIR_COMMAND };
 
 const remoteControlCases: readonly Case[] = [
+  {
+    label: "Chats use the paired computer's Claude login",
+    props: { service: { ...remote, status: ownLogin } },
+  },
   {
     label: 'Settings changes waiting on the paired computer (after 3 s)',
     props: { service: { ...remote, status: settingsHeld } },

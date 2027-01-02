@@ -14,19 +14,12 @@ import {
 import { createWindowsPowerServices } from './windows';
 
 export interface PowerHostOptions {
-  /** win32: the owned-child addon, fully qualified. Absent leaves power unavailable. */
   readonly ownedChildPath?: string;
-  /** linux: who holds the inhibitor, as `systemd-inhibit --list` shows it. */
   readonly applicationName?: string;
 }
 
 const UNSTAGED = 'Owned child support is not staged on this host.';
 
-/**
- * Power for `os`: a `caffeinate` assertion on darwin, a logind inhibitor on
- * linux (both helpers under execution-process custody), and the thread
- * execution state on win32. Nothing loads or starts until the first request.
- */
 export function createPowerServices(
   os: PlatformOperatingSystem,
   host: PowerHostOptions = {},

@@ -11,28 +11,15 @@ import type {
 } from './lifecycle-effect-ports';
 import type { WorktreeRecordTarget } from './lifecycle-ports';
 
-/*
- * The cross-process live-state drain (CAN-9912 D3-2, CAN-10006): core-daemon
- * asks Electron main, which owns a worktree's browser tasks, agent sessions,
- * terminals, pipelines and app-advisor watchers, to fence, drain, release and
- * commit them, over the owner channel's reserved scope `core:w5`. Nothing here
- * ever reads a missing, refused or late answer as done (invariants I2, I4).
- */
-
-/** The reserved owner scope the live-state requests are raised in. */
 export const W5_LIVE_STATE_OWNER_SCOPE = 'core:w5';
 
-/** How long one step waits for main; a drain stops agents and terminals. */
 export const W5_LIVE_STATE_DEADLINE_MS = 120_000;
 
 export type W5LiveStateStep = 'fence' | 'drain' | 'release' | 'commit';
 
 export type W5LiveStateErrorCode =
-  /** No app is connected that answers live-state requests: nothing was asked. */
   | 'w5.liveState.unavailable'
-  /** The app answered that the step failed. */
   | 'w5.liveState.refused'
-  /** The step may or may not have run: no answer in time, or the app left. */
   | 'w5.liveState.outcomeUnknown';
 
 export type W5LiveStateErrorReason =
@@ -53,15 +40,12 @@ const MESSAGES: Readonly<Record<W5LiveStateErrorReason, string>> = {
     'The app’s answer did not confirm that this worktree’s work stopped.',
 };
 
-/** A live-state step that did not run, or whose outcome is not known. */
 export class W5LiveStateError extends Error {
   readonly code: W5LiveStateErrorCode;
-  /** Retrying can succeed: the app may connect, or the step may finish. */
   readonly retryable: boolean;
   constructor(
     readonly step: W5LiveStateStep,
     readonly reason: W5LiveStateErrorReason,
-    /** The app's own failure message, for a refusal. */
     readonly ownerMessage?: string,
   ) {
     super(MESSAGES[reason]);
@@ -89,18 +73,12 @@ type LiveStateRequest = Extract<
   { action: `owner.w5.liveState.${W5LiveStateStep}` }
 >;
 
-/**
- * The lease port over the daemon's owner channel. A lease is bound to the
- * owner session it started under: once that session ends, main has released
- * the lease's fences, so every later call refuses as `owner-lost`.
- */
 export function createW5OwnerLiveStatePort(
   options: W5OwnerLiveStatePortOptions,
 ): W5LiveStateLeasePort {
   const { owner } = options;
   const deadlineMs = options.deadlineMs ?? W5_LIVE_STATE_DEADLINE_MS;
   let epoch = 0;
-  /** Aborts every request in flight when its owner session ends. */
   const inFlight = new Set<AbortController>();
   owner.onOwnerEpochEnd(() => {
     epoch += 1;
@@ -156,7 +134,6 @@ export function createW5OwnerLiveStatePort(
         throw new W5LiveStateError(step, 'owner-lost');
       if (error instanceof W5TimeoutSignal)
         throw new W5LiveStateError(step, 'timeout');
-      // Raised to nobody: no owner serves the scope, or it is full.
       if (error instanceof PipelineHostUnavailableError)
         throw new W5LiveStateError(step, 'not-connected');
       throw new W5LiveStateError(step, 'unconfirmed');
@@ -196,9 +173,6 @@ export function createW5OwnerLiveStatePort(
       try {
         return await work(lease);
       } finally {
-        // Ending the holder lifts only its own fences. When it can't be sent,
-        // the fences stay down until main's owner session ends, which also
-        // releases them: the safe side, so the work's outcome stands.
         await raise('release', holderId, null, leaseEpoch).catch(
           () => undefined,
         );

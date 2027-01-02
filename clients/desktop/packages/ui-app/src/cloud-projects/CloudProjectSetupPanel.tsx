@@ -1,33 +1,25 @@
-import type { JSX } from 'react';
-import { Button, EmptyState, Notice } from '@canopy/ui-shared';
+'use client';
+
+import { useState, type JSX } from 'react';
+import { Badge, Button, EmptyState, Notice } from '@canopy/ui-shared';
 import {
   ChoiceList,
   ChoiceField,
   FormField,
   Inline,
-  Surface,
+  ProjectBrowseList,
 } from '@canopy/ui-shared/components';
 import {
   REPLAY_BLOCK_CLASS,
   REPLAY_MASK_CLASS,
 } from '@canopy/ui-shared/lib/replay-privacy';
 
-/**
- * Set up one of the account's cloud projects on this computer (CAN-5192):
- * the list of projects from the user's other computers, then the repositories
- * to clone and where. Presentational: the host reads the catalog and the
- * project's repositories, runs the setup and reports its progress. Nothing is
- * cloned until the user picks Set up, and only the repositories they kept.
- */
-
 export interface CloudProjectSetupListEntry {
   readonly projectId: string;
   readonly name: string;
   readonly repositoryCount: number;
   readonly state: 'available' | 'setting-up' | 'here' | 'needs-attention';
-  /** Repositories added on another computer that this one has not taken. */
   readonly offeredRepositoryCount: number;
-  /** Why a setup here stopped; set only with `needs-attention`. */
   readonly errorCode?: CloudProjectSetupErrorCode;
 }
 
@@ -62,10 +54,6 @@ export type CloudProjectSetupErrorCode =
   | 'completion-pending'
   | 'setup-failed';
 
-/**
- * The setup in flight: the repository being cloned, or null once every
- * clone is done and the setup is finishing.
- */
 export interface CloudProjectSetupProgressLine {
   readonly repository: {
     readonly name: string;
@@ -92,7 +80,6 @@ export type CloudProjectSetupPanelState =
       readonly selectedIds: readonly string[];
       readonly destinationRoot: string | null;
       readonly busy: boolean;
-      /** The setup in flight, shown as one line such as `Cloning api (1 of 2)…`. */
       readonly progress: CloudProjectSetupProgressLine | null;
       readonly error: CloudProjectSetupErrorCode | null;
     };
@@ -100,6 +87,7 @@ export type CloudProjectSetupPanelState =
 export interface CloudProjectSetupPanelProps {
   readonly state: CloudProjectSetupPanelState;
   readonly onChoose: (projectId: string) => void;
+  readonly onCancel?: (() => void) | undefined;
   readonly onBack: () => void;
   readonly onToggleRepository: (repositoryId: string) => void;
   readonly onChangeDestination: () => void;
@@ -113,7 +101,6 @@ function repositories(count: number): string {
   return `${count} ${count === 1 ? 'repository' : 'repositories'}`;
 }
 
-/** Why the list cannot be shown right now. */
 export function cloudProjectSetupUnavailableMessage(
   reason: CloudProjectSetupUnavailableReason,
 ): string {
@@ -131,7 +118,6 @@ export function cloudProjectSetupUnavailableMessage(
   }
 }
 
-/** The sentence under the form for a setup that did not finish. */
 export function cloudProjectSetupErrorMessage(
   code: CloudProjectSetupErrorCode,
   projectName: string,
@@ -210,10 +196,25 @@ function entryStatus(entry: CloudProjectSetupListEntry): string {
 function ProjectList({
   projects,
   onChoose,
-}: {
+  onCancel,
+}: Pick<CloudProjectSetupPanelProps, 'onChoose' | 'onCancel'> & {
   readonly projects: readonly CloudProjectSetupListEntry[];
-  readonly onChoose: (projectId: string) => void;
 }): JSX.Element {
+  const [query, setQuery] = useState('');
+  const [selected, setSelected] = useState<string>();
+  const search = query.trim().toLowerCase();
+  const visible = projects.filter((entry) =>
+    entry.name.toLowerCase().includes(search),
+  );
+  const available = (entry: CloudProjectSetupListEntry): boolean =>
+    entry.state === 'available' || entry.state === 'needs-attention';
+  const inlineStatus = (entry: CloudProjectSetupListEntry): boolean =>
+    entry.state === 'available' ||
+    entry.state === 'setting-up' ||
+    (entry.state === 'here' && !entry.offeredRepositoryCount);
+  const choice = visible.find(
+    (entry) => entry.projectId === selected && available(entry),
+  );
   if (projects.length === 0)
     return (
       <EmptyState
@@ -222,44 +223,63 @@ function ProjectList({
       />
     );
   return (
-    <Surface as="ul" variant="outline" data-testid="cloud-project-setup-list">
-      {projects.map((entry) => (
-        <li
-          key={entry.projectId}
-          className="flex items-center gap-3 px-3 py-2"
-          data-testid={`cloud-project-setup-row-${entry.projectId}`}
-        >
-          <div className="min-w-0 flex-1">
-            <p
-              id={`cloud-project-setup-name-${entry.projectId}`}
-              className={`truncate text-s fg-primary ${REPLAY_MASK_CLASS}`}
-            >
-              {entry.name}
-            </p>
-            <p className="text-xs fg-secondary">{entryStatus(entry)}</p>
-          </div>
-          {entry.state === 'available' || entry.state === 'needs-attention' ? (
-            // Named by reference, not `aria-label`: session replay masks the
-            // project name only on the element that carries the mask class.
-            <Button
-              id={`cloud-project-setup-choose-${entry.projectId}`}
-              variant="secondary"
-              size="sm"
-              onClick={(): void => onChoose(entry.projectId)}
-              aria-labelledby={`cloud-project-setup-choose-${entry.projectId} cloud-project-setup-name-${entry.projectId}`}
-              data-testid={`cloud-project-setup-choose-${entry.projectId}`}
-            >
-              {entry.state === 'available' ? 'Choose' : 'Set up again'}
+    <div
+      className="flex min-h-0 flex-1 flex-col"
+      data-testid="cloud-project-setup"
+    >
+      <ProjectBrowseList
+        label="Projects"
+        kind="radio"
+        searchLabel="Search projects"
+        search={query}
+        onSearchChange={setQuery}
+        emptyMessage="No projects found"
+        testId="cloud-project-setup-list"
+        status={`${visible.length} ${visible.length === 1 ? 'project' : 'projects'}`}
+        rows={visible.map((entry) => ({
+          id: entry.projectId,
+          testId: `cloud-project-setup-row-${entry.projectId}`,
+          name: entry.name,
+          label: (
+            <>
+              <span className={`truncate ${REPLAY_MASK_CLASS}`}>
+                {entry.name}
+              </span>
+              {inlineStatus(entry) && <Badge>{entryStatus(entry)}</Badge>}
+            </>
+          ),
+          description: inlineStatus(entry) ? undefined : entryStatus(entry),
+          disabled: !available(entry),
+          checked: selected === entry.projectId,
+          choose: () => setSelected(entry.projectId),
+        }))}
+      />
+      <div className="shrink-0 px-6 pb-6 pt-4">
+        <Inline justify="end">
+          {onCancel && (
+            <Button variant="secondary" size="compact" onClick={onCancel}>
+              Cancel
             </Button>
-          ) : null}
-        </li>
-      ))}
-    </Surface>
+          )}
+          <Button
+            variant="primary"
+            size="compact"
+            disabled={!choice}
+            onClick={() => {
+              if (choice) onChoose(choice.projectId);
+            }}
+          >
+            {choice?.state === 'needs-attention' ? 'Set up again' : 'Continue'}
+          </Button>
+        </Inline>
+      </div>
+    </div>
   );
 }
 
 export function CloudProjectSetupPanel({
   state,
+  onCancel,
   onChoose,
   onBack,
   onToggleRepository,
@@ -269,7 +289,7 @@ export function CloudProjectSetupPanel({
   if (state.kind === 'loading')
     return (
       <p
-        className="text-s fg-secondary"
+        className="px-6 pb-6 text-s fg-secondary"
         data-testid="cloud-project-setup-loading"
       >
         Finding your cloud projects…
@@ -278,7 +298,7 @@ export function CloudProjectSetupPanel({
   if (state.kind === 'unavailable')
     return (
       <p
-        className="text-s fg-secondary"
+        className="px-6 pb-6 text-s fg-secondary"
         data-testid="cloud-project-setup-unavailable"
       >
         {cloudProjectSetupUnavailableMessage(state.reason)}
@@ -286,21 +306,13 @@ export function CloudProjectSetupPanel({
     );
   if (state.kind === 'list')
     return (
-      <div className="flex flex-col gap-3" data-testid="cloud-project-setup">
-        {state.projects.length > 0 && (
-          <p className="text-s text-pretty fg-secondary">
-            Choose a project you use on another computer. Next, pick which
-            repositories to clone here.
-          </p>
-        )}
-        <ProjectList projects={state.projects} onChoose={onChoose} />
-      </div>
+      <ProjectList
+        projects={state.projects}
+        onChoose={onChoose}
+        onCancel={onCancel}
+      />
     );
   const selected = new Set(state.selectedIds);
-  // A project root is always cloned, so its row carries the selection on its
-  // own. With none kept, there is nothing to set up: Set up is off and the
-  // panel asks for a repository instead of letting the user press it and read
-  // a failure (CAN-5192 round 6).
   const nothingSelected = !state.repositories.some(
     (repository) => repository.root || selected.has(repository.repositoryId),
   );
@@ -332,7 +344,6 @@ export function CloudProjectSetupPanel({
                   <span className={`block truncate ${REPLAY_MASK_CLASS}`}>
                     {repository.name}
                   </span>
-                  {/* `host/owner/name` names the account and its private repository. */}
                   <span
                     className={`block truncate text-xs fg-secondary ${REPLAY_BLOCK_CLASS}`}
                   >
@@ -344,9 +355,6 @@ export function CloudProjectSetupPanel({
           ))}
         </ChoiceList>
       </div>
-      {/* The button is named by the label and the path, not a `<label for>`:
-          that would drop the path from its name and open the folder picker
-          when the label is clicked. */}
       <FormField label="Destination folder" labelId={DESTINATION_LABEL_ID}>
         <Button
           id="cloud-project-setup-destination"
@@ -359,7 +367,6 @@ export function CloudProjectSetupPanel({
           className="w-full"
         >
           <Inline as="span" justify="between" className="w-full min-w-0">
-            {/* A local path names the user's account folder; its tooltip too. */}
             <span
               id={DESTINATION_PATH_ID}
               className={`min-w-0 truncate font-mono ${state.destinationRoot === null ? '' : REPLAY_BLOCK_CLASS}`}
@@ -388,8 +395,6 @@ export function CloudProjectSetupPanel({
       {notice !== null ? (
         <Notice
           errorSource="cloud-project-setup-error"
-          // What to choose next, not a failure: a hint carries no alert and
-          // records no surfaced error.
           intent={
             notice === 'completion-pending' || notice === 'invalid-selection'
               ? 'neutral'

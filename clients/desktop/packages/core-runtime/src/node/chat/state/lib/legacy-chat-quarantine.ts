@@ -1,35 +1,13 @@
-/**
- * A legacy chat snapshot no reader can recover (CAN-7851). When a scope's
- * tabs or archives file, and its `.bak`, both fail to parse or validate, the
- * scope's migration fails on every attempt and the format 4 sweep can never
- * finish. This module tells that case apart from a missing or unreadable
- * file, and sets such a family aside under a new name so the next migration
- * keeps its bytes as required recovery evidence and builds the scope from
- * whatever else it can read.
- *
- * It reads each file through the same streaming reader and validators the
- * migration uses, so a file is only ever called corrupt when migration would
- * reject it too. An errno other than ENOENT is never corrupt. Migration's own
- * loader must read the scope with the corrupt families set aside before any
- * of them is: journal records for chats only they held are then skipped and
- * counted (CAN-8009), and a journal that still can't be replayed keeps the
- * files where they are.
- */
 import { createHash } from 'node:crypto';
-import {
-  lstat,
-  mkdir,
-  mkdtemp,
-  readdir,
-  rename,
-  rm,
-  stat,
-  writeFile,
-} from 'node:fs/promises';
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { basename, dirname, join, resolve, sep } from 'node:path';
 import { persistedFileRevision } from '@canopy/agent-transcript/chat-state/persisted-chat-state';
 import type { ChatCoreMutation } from '@canopy/agent-transcript/chat-state/types';
 import { isArchivedSnapshot, isChatTabsSnapshot } from './chat-state-snapshots';
+import {
+  confinedFsFor,
+  rethrowConfinementError,
+} from '../../storage/confined-fs';
 import { fsyncDirectory } from '../../storage/directory-sync';
 import { LegacyChatInput } from './legacy-chat-input';
 import {
@@ -40,22 +18,13 @@ import { isErrnoException } from '../../../type-guards';
 
 export type LegacyFamilyState = 'missing' | 'valid' | 'corrupt' | 'io';
 
-/** What a scope's legacy snapshots read as, with a content-free fingerprint. */
 export interface LegacyScopeProbe {
-  /** `corrupt` when at least one family is corrupt and none reads as `io`. */
   readonly state: LegacyFamilyState;
-  /** The corrupt families' primary paths. */
   readonly corrupt: readonly string[];
-  /** A hash of the corrupt files' identity and times; never their bytes. */
   readonly fingerprint?: string;
-  /**
-   * `journal` when migration fails with the corrupt families set aside: the
-   * journal can't be replayed without them, so they are never set aside.
-   */
   readonly blocked?: 'journal';
 }
 
-/** What a failed legacy load learns about its corrupt snapshots. */
 export type LegacyUnrecoverable =
   | { readonly kind: 'set_aside'; readonly fingerprint: string }
   | { readonly kind: 'journal' };
@@ -64,7 +33,6 @@ const QUARANTINE_SUFFIX = /\.unrecoverable-(\d+)$/;
 
 type FileState = 'missing' | 'valid' | 'invalid' | 'io';
 
-/** A snapshot's state, and the chats it holds when it is valid. */
 interface FileRead {
   readonly state: FileState;
   readonly chats: readonly string[];
@@ -78,10 +46,6 @@ const archivedChats = (value: unknown): readonly string[] | undefined =>
     ? value.archived.map((entry) => entry.tab.id)
     : undefined;
 
-/**
- * A filesystem errno such as ENOENT or EACCES. Node's own `ERR_*` codes, the
- * fatal UTF-8 decoder's among them, are about the bytes, not the disk.
- */
 function isFilesystemError(error: unknown): error is NodeJS.ErrnoException {
   return (
     isErrnoException(error) &&
@@ -113,17 +77,13 @@ async function readState(
       ? { state: 'invalid', chats: [] }
       : { state: 'valid', chats };
   } catch (error) {
+    rethrowConfinementError(error);
     if (isFilesystemError(error))
       return { state: error.code === 'ENOENT' ? 'missing' : 'io', chats: [] };
     return { state: 'invalid', chats: [] };
   }
 }
 
-/**
- * The chats a journal mutation makes known (created or removed), and the
- * groups of chat ids it refers to; a group resolves when any of its ids is
- * known.
- */
 function mutationChats(mutation: ChatCoreMutation): {
   readonly known: readonly string[];
   readonly refers: ReadonlyArray<readonly string[]>;
@@ -158,7 +118,6 @@ function mutationChats(mutation: ChatCoreMutation): {
   }
 }
 
-/** A journal mutation, where replay applies it, and the chats it refers to. */
 interface JournalReference {
   readonly revision: number;
   readonly component: 'tabs' | 'archives' | 'runtime';
@@ -166,11 +125,6 @@ interface JournalReference {
   readonly refers: ReadonlyArray<readonly string[]>;
 }
 
-/**
- * The chats and revision of the one file migration's own loader built a
- * family from, as its consumed sources name it: the primary or the `.bak`,
- * never both. A family it built from neither has no chats, at revision 0.
- */
 async function chosenSnapshot(
   input: LegacyChatInput,
   consumed: ReadonlySet<string>,
@@ -187,22 +141,12 @@ async function chosenSnapshot(
       chats,
       revision: validate(value) ? persistedFileRevision(value) : 0,
     };
-  } catch {
+  } catch (error) {
+    rethrowConfinementError(error);
     return { chats, revision: 0 };
   }
 }
 
-/**
- * How many journal mutations replay would apply to a chat that no readable
- * snapshot holds and the journal never creates: a chat only the set-aside
- * files held. Replay skips every one of them, and drops some (a runtime
- * patch, an archive's read state or removal) without counting them itself,
- * so this count is what the repository reports (CAN-8009). It mirrors
- * replay's own filter: a mutation at or below its component's snapshot
- * revision is never applied, and a runtime patch for a chat the journal
- * removes waits on that removal. A revision the journal repeats counts once,
- * as replay applies it once.
- */
 async function lostChatRecords(
   input: LegacyChatInput,
   paths: LegacyChatScopePaths,
@@ -265,7 +209,9 @@ function familyState(primary: FileState, backup: FileState): LegacyFamilyState {
 
 async function identity(file: string): Promise<string | undefined> {
   try {
-    const value = await stat(file, { bigint: true });
+    const value = await confinedFsFor(dirname(file)).stat(file, {
+      bigint: true,
+    });
     return `${basename(file)}:${value.dev}:${value.ino}:${value.size}:${value.mtimeNs}:${value.ctimeNs}`;
   } catch (error) {
     if (isErrnoException(error) && error.code === 'ENOENT') return undefined;
@@ -273,11 +219,6 @@ async function identity(file: string): Promise<string | undefined> {
   }
 }
 
-/**
- * Writes an empty set-aside marker, refusing any target outside the probe's
- * own scratch folder so a probe never writes beside the user's files
- * (CAN-8009).
- */
 export async function writeProbeMarker(
   scratch: string,
   target: string,
@@ -288,11 +229,6 @@ export async function writeProbeMarker(
   await writeFile(resolved, '');
 }
 
-/**
- * Reads the scope's tabs and archives families as migration would. The
- * journal family is never judged here: a journal that can't be replayed stays
- * a migration failure.
- */
 export async function probeLegacyScope(
   paths: LegacyChatScopePaths,
 ): Promise<LegacyScopeProbe> {
@@ -323,8 +259,6 @@ export async function probeLegacyScope(
     const without = (path: string): string =>
       corrupt.includes(path) ? join(setAside, basename(path)) : path;
     try {
-      // Migration reads the scope as it will once the corrupt families are
-      // set aside: each has its marker, in this probe's scratch folder only.
       await mkdir(setAside, { recursive: true });
       for (const path of corrupt)
         await writeProbeMarker(
@@ -337,6 +271,7 @@ export async function probeLegacyScope(
         journal: paths.journal,
       });
     } catch (error) {
+      rethrowConfinementError(error);
       if (hasFilesystemCause(error)) return { state: 'io', corrupt: [] };
       return { state: 'corrupt', corrupt, blocked: 'journal' };
     }
@@ -356,10 +291,6 @@ export async function probeLegacyScope(
   }
 }
 
-/**
- * Whether the scope's snapshots are unrecoverable, and whether setting them
- * aside would let the scope migrate.
- */
 export async function unrecoverableLegacyScope(
   paths: LegacyChatScopePaths,
 ): Promise<LegacyUnrecoverable | undefined> {
@@ -373,7 +304,8 @@ export async function unrecoverableLegacyScope(
 async function nextIndex(path: string): Promise<number> {
   const prefix = `${basename(path)}.`;
   let highest = 0;
-  for (const name of await readdir(dirname(path))) {
+  const folder = dirname(path);
+  for (const name of await confinedFsFor(folder).readdir(folder)) {
     if (!name.startsWith(prefix)) continue;
     const match = QUARANTINE_SUFFIX.exec(name);
     if (match) highest = Math.max(highest, Number(match[1]));
@@ -381,13 +313,6 @@ async function nextIndex(path: string): Promise<number> {
   return highest + 1;
 }
 
-/**
- * Sets aside each corrupt family, primary and `.bak`, as
- * `<file>.unrecoverable-<n>`, but only when the scope still probes corrupt
- * with exactly `expected` as its fingerprint. Returns whether it did. The
- * caller holds the scope's lease and loads the scope at once, so migration
- * copies the set-aside bytes into recovery evidence before anything else.
- */
 export async function quarantineLegacyScope(
   paths: LegacyChatScopePaths,
   expected: string,
@@ -395,10 +320,11 @@ export async function quarantineLegacyScope(
   const probe = await probeLegacyScope(paths);
   if (probe.state !== 'corrupt' || probe.fingerprint !== expected) return false;
   for (const path of probe.corrupt) {
+    const files = confinedFsFor(dirname(path));
     const index = await nextIndex(path);
     for (const file of [path, `${path}.bak`]) {
       if ((await identity(file)) === undefined) continue;
-      await rename(file, `${file}.unrecoverable-${index}`);
+      await files.rename(file, `${file}.unrecoverable-${index}`);
     }
     await fsyncDirectory(dirname(path));
   }
@@ -416,7 +342,7 @@ async function hasSetAsideCopy(path: string): Promise<boolean> {
 
 async function exists(path: string): Promise<boolean> {
   try {
-    await lstat(path);
+    await confinedFsFor(dirname(path)).lstat(path);
     return true;
   } catch (error) {
     if (isErrnoException(error) && error.code === 'ENOENT') return false;
@@ -424,11 +350,6 @@ async function exists(path: string): Promise<boolean> {
   }
 }
 
-/**
- * Whether a family of the scope has a set-aside copy and a legacy file is
- * still on disk: a set-aside scope not yet reported (CAN-8009). Only names
- * are read.
- */
 export async function hasSetAsideFiles(
   paths: LegacyChatScopePaths,
 ): Promise<boolean> {
@@ -442,17 +363,6 @@ export async function hasSetAsideFiles(
   return false;
 }
 
-/**
- * The journal records a set-aside scope's migration skipped for chats only
- * its set-aside files held (CAN-8009). The repository takes it where a
- * format 4 scope's legacy files are removed, just before they go, so the
- * sweep, an ordinary open and a retry from any format all count the scope
- * once, from the set-aside copies and the files still on disk. Each family's
- * chats and revision come from the file migration's loader chose for it, so
- * a chat only a superseded `.bak` holds counts as lost, as replay skips it.
- * Undefined when neither family has a set-aside copy, or no legacy file is
- * left.
- */
 export async function setAsideLostRecords(
   paths: LegacyChatScopePaths,
 ): Promise<number | undefined> {
@@ -490,7 +400,6 @@ export async function setAsideLostRecords(
   }
 }
 
-/** Whether a legacy file name is a set-aside copy, and the name it came from. */
 export function quarantinedSource(name: string): string | undefined {
   const match = QUARANTINE_SUFFIX.exec(name);
   return match ? name.slice(0, match.index) : undefined;

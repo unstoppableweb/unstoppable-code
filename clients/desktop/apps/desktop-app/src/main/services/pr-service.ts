@@ -27,19 +27,10 @@ function toRemoteControlReviewStatus(
   if (status === 'approved') return 'approved';
   if (status === 'changes_requested') return 'changes-requested';
   if (status === 'pending') return 'pending';
-  // CAN-1528 L2: surface "no reviews" explicitly instead of collapsing it
-  // into an absent field; renderers treat absent and 'none' the same.
   if (status === 'none') return 'none';
   return undefined;
 }
 
-/**
- * Map the desktop's per-check `CheckStatus` (`'passing' | 'failing' |
- * 'pending' | 'neutral' | 'none'`) onto the portal protocol's narrower
- * per-check status union. `'none'` is dropped — `none` is meaningful for
- * the aggregate "no checks configured" state but not for an individual
- * check row.
- */
 function toRemoteControlCheckDetails(
   details: CheckDetail[] | undefined,
 ): RemoteControlPullRequestCheckDetail[] | undefined {
@@ -65,17 +56,14 @@ function toRemoteControlCheckDetails(
   return mapped.length > 0 ? mapped : undefined;
 }
 
-/**
- * Project one repo's `PrStatusData` onto the flat per-repo portal shape
- * (CAN-1528 L2). Merge readiness is computed here with the shared
- * `isPrReadyToMerge` — its inputs (`mergeable`/`mergeableState`) are
- * desktop-only, so browser code never re-implements the semantics.
- */
 function toRemoteControlRepoStatus(
   status: PrStatusData,
 ): RemoteControlPullRequestRepoStatus {
   return {
     number: status.prNumber,
+    additions: status.additions,
+    deletions: status.deletions,
+    relatedPullRequests: status.relatedPullRequests,
     url: status.prUrl,
     state: status.state,
     baseRefName: status.baseRefName,
@@ -116,10 +104,6 @@ export async function refreshPullRequestState(
   return buildRemoteControlPrState(request, status);
 }
 
-/**
- * Project an already-fetched worktree PR status onto the portal shape,
- * attaching live creation/merge feeds.
- */
 function buildRemoteControlPrState(
   request: RemoteControlPrRefreshPayload,
   status: WorktreePrStatus | null,
@@ -129,6 +113,9 @@ function buildRemoteControlPrState(
     workspaceLocalId: request.workspaceLocalId,
     worktreeLocalId: request.worktreeLocalId,
     number: first?.prNumber ?? null,
+    additions: first?.additions,
+    deletions: first?.deletions,
+    relatedPullRequests: first?.relatedPullRequests,
     url: first?.prUrl ?? null,
     state: first?.state,
     baseBranch: first?.baseRefName,
@@ -139,15 +126,10 @@ function buildRemoteControlPrState(
     hasConflicts: first?.hasConflicts,
     commentCount: first?.commentCount,
     updatedAt: first?.updatedAt,
-    // CAN-1528 L2 additive fields. The flat fields above stay populated from
-    // the primary repo for back-compat readers; `repos` carries every repo.
     labels: first?.labels,
     mergeReady: first ? isPrReadyToMerge(first) : undefined,
     repos: status?.repos.map(toRemoteControlRepo),
   };
-  // Drop a completed or stale-error creation feed once every repo has a PR, then attach
-  // the (possibly cleared) feed — mirrors the renderer store's stale-progress
-  // clearing so both surfaces settle to the PR card together.
   const clearedCreationProgress = clearStalePrCreationProgress(
     request.workspaceLocalId,
     request.worktreeLocalId,

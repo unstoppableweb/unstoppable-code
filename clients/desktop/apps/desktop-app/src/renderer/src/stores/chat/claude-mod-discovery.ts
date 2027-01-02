@@ -1,5 +1,3 @@
-// Re-runs Claude command discovery when Mod admission changes, so an allowed
-// Mod's commands appear in the composer before the chat's next message.
 import type { PreferencesData } from '@canopy/desktop-shared/types';
 import {
   noteClaudeModAdmissionChange,
@@ -12,11 +10,6 @@ import { worktreeKey } from './utils';
 
 let admissionSignature: string | undefined;
 
-/**
- * Follows the saved Mod admissions. The first call only records them; on a
- * change the selected chat discovers again now, and other Claude tabs when
- * they are next shown.
- */
 export function followClaudeModAdmissionPreferences(
   preferences: Pick<
     PreferencesData,

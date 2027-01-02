@@ -9,32 +9,20 @@ import type {
   BotArchiveStep,
   BotRecord,
 } from '@canopy/protocol/canopy-core';
+import { CanopyOperationError } from '@canopy/core-runtime';
 import {
   BotRegistryError,
   botArchiveLifecycle,
   type BotRegistryStore,
 } from '@canopy/core-runtime/node/bots/registry-store';
 
-/** How long one stop, count or release may take before the archive gives up. */
 export const BOT_ARCHIVE_STEP_TIMEOUT_MS = 30_000;
 
-/** The Bot an archive stops. */
 export interface BotArchiveTarget {
   readonly botId: BotId;
-  /** The Bot's internal project, where all its chats live. */
   readonly projectId: string;
 }
 
-/**
- * One kind of activity, for one archive attempt. `count` answers how much of
- * it can still run or start now; holds this attempt placed itself (a frozen
- * queue, schedules it turned off) do not count. `commit` makes those holds
- * final once the Bot is archived; `rollback` undoes them after a failure.
- *
- * A `stop` that times out keeps running: the archive cannot cancel it. Once
- * the attempt's signal is aborted (before any rollback) a stop makes no
- * further change, and `rollback` also undoes a change it makes after that.
- */
 export interface BotActivityStop {
   readonly kind: BotArchiveActivityKind;
   count(): Promise<number>;
@@ -43,21 +31,13 @@ export interface BotActivityStop {
   rollback(): Promise<void>;
 }
 
-/** How one archive attempt runs. */
 export interface BotArchiveOptions {
-  /**
-   * BOTS-27 (D6): a delete's archive. A Bot with a running turn is refused
-   * before anything is stopped (the turns check runs first, after the Bot
-   * stopped admitting new work), instead of having its turns stopped.
-   */
   readonly refuseRunningTurns?: boolean;
 }
 
-/** The step reason of an archive refused because the Bot has running turns. */
 export const BOT_TURNS_RUNNING_REASON =
   'The Bot has running chats. Wait for them to finish, then try again.';
 
-/** Thrown by the running-turns check of a delete's archive. */
 export class BotTurnsRunningError extends Error {
   constructor() {
     super(BOT_TURNS_RUNNING_REASON);
@@ -65,7 +45,6 @@ export class BotTurnsRunningError extends Error {
   }
 }
 
-/** Whether an archive failed only because the Bot had running turns. */
 export function isBotTurnsRunningRefusal(error: unknown): boolean {
   return (
     error instanceof BotArchiveIncompleteError &&
@@ -78,18 +57,17 @@ export interface BotArchiveDependencies {
     BotRegistryStore,
     'load' | 'snapshot' | 'setArchiveState'
   >;
-  /**
-   * The stops for one attempt, in the order they run. `signal` is aborted
-   * when the attempt fails, before the rollbacks run.
-   */
   readonly beginStops: (
     target: BotArchiveTarget,
     signal: AbortSignal,
     options: BotArchiveOptions,
   ) => BotActivityStop[];
+  readonly discardQueuedMessages?: (
+    target: BotArchiveTarget,
+    assertWanted: () => Promise<void>,
+  ) => Promise<void>;
   readonly log: (message: string, error?: unknown) => void;
   readonly timeoutMs?: number;
-  /** The Bots Labs gate; every operation is refused while it is off. */
   readonly isEnabled?: () => boolean;
 }
 
@@ -104,35 +82,17 @@ export type BotArchiveProgressListener = (
 ) => void;
 
 export interface BotArchiveService {
-  /**
-   * Stop everything the custom Bot is doing, then archive it. While it runs
-   * the Bot is `archiving` and starts nothing new. If any stop fails or
-   * times out, the Bot goes back to active and this rejects with
-   * {@link BotArchiveIncompleteError}. Converges: an archived Bot is returned
-   * as is, and a second call during an archive joins it (with that
-   * archive's options).
-   */
   archive(
     botId: string,
     options?: BotArchiveOptions,
   ): Promise<BotArchiveOutcome>;
-  /**
-   * Bring an archived Bot back. Its schedules stay off; the person turns
-   * them back on. An active Bot is returned as is; refused while an archive
-   * of it runs.
-   */
   unarchive(botId: string): Promise<BotRecord>;
-  /** The running archive's steps, or null when none runs for this Bot. */
+  reactivate<T>(botId: string, reactivate: () => Promise<T>): Promise<T>;
   progress(botId: string): BotArchiveStep[] | null;
   onProgress(listener: BotArchiveProgressListener): () => void;
-  /**
-   * At startup: every Bot left `archiving` by a quit or crash goes back to
-   * active, as a failed archive would. Returns their IDs.
-   */
   recoverInterrupted(): Promise<BotId[]>;
 }
 
-/** An archive stopped before the Bot was archived; `steps` says what is still running. */
 export class BotArchiveIncompleteError extends Error {
   constructor(readonly steps: readonly BotArchiveStep[]) {
     super(describeIncomplete(steps));
@@ -158,6 +118,16 @@ function describeIncomplete(steps: readonly BotArchiveStep[]): string {
 }
 
 class StepTimeoutError extends Error {}
+
+function discardTimedOut(): CanopyOperationError {
+  return new CanopyOperationError({
+    kind: 'unavailable',
+    message:
+      'The queued messages of this Bot could not be cleared in time. Try again.',
+    details: { reason: 'queue_discard_timeout' },
+    retry: { kind: 'same_request' },
+  });
+}
 
 function bounded<T>(work: Promise<T>, timeoutMs: number): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -188,11 +158,9 @@ function stillRunning(count: number): string {
     : `${count} are still running after the stop.`;
 }
 
-/** The step reasons this module writes itself, which name no host detail. */
 const FIXED_REASON =
   /^(?:The Bot has running chats\. Wait for them to finish, then try again\.|1 is still running after the stop\.|\d+ are still running after the stop\.|Did not stop within \d+ seconds\.)$/;
 
-/** Said instead of a raw error, which can name a host path. */
 const REMOTE_FAILED_REASONS: Record<BotArchiveActivityKind, string> = {
   schedules: 'Could not turn them off. The details are in the app log.',
   workflow_runs: 'Could not stop them. The details are in the app log.',
@@ -201,12 +169,6 @@ const REMOTE_FAILED_REASONS: Record<BotArchiveActivityKind, string> = {
   watchers: 'Could not clear them. The details are in the app log.',
 };
 
-/**
- * A step as a Remote Control controller reads it (CAN-8299): a reason this
- * module wrote itself is kept, and a raw error is replaced with a fixed
- * sentence for the step, so no host path leaves the computer. The raw error
- * stays in the host log.
- */
 export function remoteBotArchiveStep(step: BotArchiveStep): BotArchiveStep {
   if (
     step.reason === null ||
@@ -218,7 +180,6 @@ export function remoteBotArchiveStep(step: BotArchiveStep): BotArchiveStep {
   return { ...step, reason: REMOTE_FAILED_REASONS[step.kind] };
 }
 
-/** The archive refusal sentence over Remote Control, with remote-safe reasons. */
 export function describeRemoteBotArchiveIncomplete(
   steps: readonly BotArchiveStep[],
 ): string {
@@ -237,15 +198,15 @@ export function createBotArchiveService(
 ): BotArchiveService {
   const timeoutMs = dependencies.timeoutMs ?? BOT_ARCHIVE_STEP_TIMEOUT_MS;
   const running = new Map<BotId, Promise<BotArchiveOutcome>>();
+  const reactivating = new Map<BotId, Promise<unknown>>();
+  const reactivationsAsked = new Map<BotId, Set<Promise<unknown>>>();
   const progress = new Map<BotId, BotArchiveStep[]>();
   const listeners = new Set<BotArchiveProgressListener>();
 
   function log(message: string, error?: unknown): void {
     try {
       dependencies.log(message, error);
-    } catch {
-      // Logging never changes an archive's outcome.
-    }
+    } catch {}
   }
 
   function publish(botId: BotId, steps: BotArchiveStep[]): void {
@@ -276,15 +237,97 @@ export function createBotArchiveService(
     return record;
   }
 
+  function askReactivation<T>(
+    botId: BotId,
+    answer: () => Promise<T>,
+  ): Promise<T> {
+    const asked = reactivationsAsked.get(botId) ?? new Set<Promise<unknown>>();
+    reactivationsAsked.set(botId, asked);
+    const answered = answer();
+    asked.add(answered);
+    const forget = (): void => {
+      asked.delete(answered);
+      if (asked.size === 0 && reactivationsAsked.get(botId) === asked)
+        reactivationsAsked.delete(botId);
+    };
+    void answered.then(forget, forget);
+    return answered;
+  }
+
+  async function reactivationEnded(botId: BotId): Promise<void> {
+    for (
+      let earlier = reactivating.get(botId);
+      earlier;
+      earlier = reactivating.get(botId)
+    )
+      await bounded(earlier, timeoutMs).catch(() => {
+        throw new BotRegistryError('archive_in_progress');
+      });
+  }
+
+  async function isPutAway(botId: BotId): Promise<boolean> {
+    await dependencies.store.load();
+    const record = dependencies.store
+      .snapshot()
+      .find((candidate) => candidate.botId === botId);
+    return (
+      record !== undefined &&
+      (record.deletedAt !== null || botArchiveLifecycle(record) === 'archived')
+    );
+  }
+
+  async function reactivateBot<T>(
+    botId: BotId,
+    reactivate: () => Promise<T>,
+    alreadyDone?: () => Promise<T | undefined>,
+  ): Promise<T> {
+    do {
+      await reactivationEnded(botId);
+      const done = await alreadyDone?.();
+      if (done !== undefined) return done;
+    } while (reactivating.has(botId));
+    if (running.has(botId)) throw new BotRegistryError('archive_in_progress');
+    let gaveUp = false;
+    const assertWanted = async (): Promise<void> => {
+      if (gaveUp || !(await isPutAway(botId)) || gaveUp)
+        throw new BotRegistryError('archive_in_progress');
+    };
+    const discard = Promise.resolve(
+      dependencies.discardQueuedMessages?.(
+        { botId, projectId: projectIdForBotId(botId) },
+        assertWanted,
+      ),
+    );
+    const reactivated = bounded(discard, timeoutMs).then(
+      reactivate,
+      (error: unknown) => {
+        gaveUp = true;
+        throw error instanceof StepTimeoutError ? discardTimedOut() : error;
+      },
+    );
+    const ended = Promise.allSettled([discard, reactivated]);
+    reactivating.set(botId, ended);
+    void ended.then(() => {
+      if (reactivating.get(botId) === ended) reactivating.delete(botId);
+    });
+    return reactivated;
+  }
+
   async function runArchive(
     botId: BotId,
     options: BotArchiveOptions,
   ): Promise<BotArchiveOutcome> {
+    const askedBefore = reactivationsAsked.get(botId);
+    if (askedBefore)
+      await bounded(Promise.allSettled([...askedBefore]), timeoutMs).catch(
+        () => {
+          throw new BotRegistryError('archive_in_progress');
+        },
+      );
+    await reactivationEnded(botId);
     const record = await current(botId);
     const lifecycle = botArchiveLifecycle(record);
     if (lifecycle === 'archived') return { bot: record, steps: [] };
-    // An `archiving` Bot with no running attempt (its rollback write failed)
-    // is resumed: it already refuses new work.
     if (lifecycle === 'active')
       await dependencies.store.setArchiveState(botId, 'active', 'archiving');
 
@@ -336,7 +379,6 @@ export function createBotArchiveService(
       }
     }
 
-    // Nothing may have started again behind an earlier step.
     if (!failed) {
       for (const [index, stop] of stops.entries()) {
         try {
@@ -383,15 +425,12 @@ export function createBotArchiveService(
         try {
           await bounded(stop.commit(), timeoutMs);
         } catch (error) {
-          // The Bot is archived and refuses all new work; a hold that could
-          // not be made final starts nothing.
           log(`Could not finish clearing a Bot's ${stop.kind}`, error);
         }
       }
       return { bot: archived, steps: steps.map((step) => ({ ...step })) };
     }
 
-    // A stop that timed out may still be running; from here it changes nothing.
     attempt.abort();
     for (const stop of [...stops].reverse()) {
       try {
@@ -406,16 +445,12 @@ export function createBotArchiveService(
     try {
       await dependencies.store.setArchiveState(botId, 'archiving', 'active');
     } catch (error) {
-      // Still `archiving`: it refuses all new work, and startup recovery or
-      // the next archive settles it.
       log('Could not return a Bot to active after a failed archive', error);
     }
     throw new BotArchiveIncompleteError(steps.map((step) => ({ ...step })));
   }
 
   return {
-    // Async so a refusal rejects; everything before the first await runs
-    // synchronously, so a concurrent call always finds the running attempt.
     async archive(
       botId: string,
       options: BotArchiveOptions = {},
@@ -434,10 +469,29 @@ export function createBotArchiveService(
     async unarchive(botId: string): Promise<BotRecord> {
       const id = customBotId(botId);
       if (running.has(id)) throw new BotRegistryError('archive_in_progress');
-      const record = await current(id);
-      const lifecycle = botArchiveLifecycle(record);
-      if (lifecycle === 'active') return record;
-      return dependencies.store.setArchiveState(id, lifecycle, 'active');
+      return askReactivation(id, async () => {
+        const record = await current(id);
+        const lifecycle = botArchiveLifecycle(record);
+        if (lifecycle === 'active') return record;
+        if (lifecycle === 'archiving')
+          return dependencies.store.setArchiveState(id, lifecycle, 'active');
+        return reactivateBot(
+          id,
+          () => dependencies.store.setArchiveState(id, 'archived', 'active'),
+          async () => {
+            const now = await current(id);
+            return botArchiveLifecycle(now) === 'active' ? now : undefined;
+          },
+        );
+      });
+    },
+    async reactivate<T>(
+      botId: string,
+      reactivate: () => Promise<T>,
+    ): Promise<T> {
+      requireEnabled();
+      const id = customBotId(botId);
+      return askReactivation(id, () => reactivateBot(id, reactivate));
     },
     progress(botId: string): BotArchiveStep[] | null {
       requireEnabled();

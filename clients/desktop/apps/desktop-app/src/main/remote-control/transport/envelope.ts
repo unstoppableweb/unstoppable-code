@@ -1,24 +1,10 @@
-/**
- * Session envelope carried inside a relay data frame:
- * `[type u8][sessionId 16 bytes][body]`.
- *
- * Handshake bodies are JSON. Data bodies are secure-channel frames whose
- * associated data is the envelope header, binding each ciphertext to its
- * session.
- */
 export const ENVELOPE_TYPES = {
   hello1: 0x10,
   hello2: 0x11,
   hello3: 0x12,
   hello4: 0x13,
   data: 0x20,
-  /** Unauthenticated refusal during the handshake; never ends a live session. */
   abort: 0x30,
-  /**
-   * Session resume after a relay drop, sent only on sessions whose peers
-   * negotiated it: the controller's request and the host's answer, each
-   * authenticated with the session's resume key.
-   */
   resume1: 0x40,
   resume2: 0x41,
 } as const;
@@ -26,7 +12,6 @@ export const ENVELOPE_TYPES = {
 export type EnvelopeType = keyof typeof ENVELOPE_TYPES;
 
 export const SESSION_ID_BYTES = 16;
-/** Envelope header: type byte and session ID. */
 export const ENVELOPE_HEADER_BYTES = 1 + SESSION_ID_BYTES;
 const HEADER_BYTES = ENVELOPE_HEADER_BYTES;
 

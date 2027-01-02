@@ -22,7 +22,10 @@ import {
   type CoreCatalogHost,
 } from '@canopy/core-runtime/node/catalog/host';
 import type { CoreInvocableInventoryHost } from '@canopy/core-runtime/node/catalog/invocable-inventory-handlers';
-import { createWorktreeSlashCommandsReader } from '@canopy/core-runtime/node/worktree/worktree-slash-commands';
+import {
+  createWorktreeSlashCommandsReader,
+  projectSlashCommandDiscovery,
+} from '@canopy/core-runtime/node/worktree/worktree-slash-commands';
 import type { CollectionStore } from '@canopy/core-runtime/node/catalog/collection-store';
 import { readDaemonMcpServersIndex } from '@canopy/core-runtime/node/catalog/plugin-read-storage';
 import type { OperationServicePort } from '@canopy/core-runtime/node/operations';
@@ -34,6 +37,9 @@ import type { W5AccountMcpRefs } from '@canopy/core-runtime/node/w5/workspace-me
 import { createW5HostedWorktreeSettingsModule } from '@canopy/core-runtime/node/w5/workspace-metadata/worktree-settings-module';
 import {
   CoreWorkspacePluginsUpdateResultSchema,
+  canopyJsonValueSchemaWithin,
+  type CanopyJsonValue,
+  type WorkerPipelineCatalogComposerChat,
   workerPipelineOwnerRequestRevision,
   pluginEntryId,
   type CatalogPluginCodexCompatPrepareParams,
@@ -51,10 +57,7 @@ import {
 } from '@canopy/protocol/remote-control/shell';
 import { STANDALONE_CHAT_PROJECT_ID } from '@canopy/protocol/chat-targets';
 import type { ChatStateV2Repository } from '@canopy/core-runtime/node/chat/state/services/chat-state-v2-repository';
-// CAN-9911 T05, Ruling 00:27: this file is the daemon's ONLY importer of
-// these three desktop-shared modules (oxlint exception, pinned by the
-// daemon-desktop-shared-closure golden). Remove when the selection merge
-// rules move to core-runtime (CAN-9911 follow-up).
+import type { PersistedChatTab } from './chat-host-ports';
 import {
   INHERITED_PLUGIN_DEFAULTS_VERSION,
   accountMcpConnectionForRef,
@@ -64,10 +67,21 @@ import {
   hasLegacyAccountMcpRefs,
   normalizeAccountMcpSelectionRefs,
   normalizeAccountMcpTombstoneRefs,
+  normalizePluginSelectionTombstones,
   pluginSelectionsEqual,
   splitChosenChatPluginSelections,
+  subtractPluginSelections,
+  unionPluginSelections,
 } from '@canopy/desktop-shared/lib/effective-plugin-selections';
 import { connectorScopeForOwnership } from '@canopy/desktop-shared/lib/connector-scope';
+export {
+  effectiveChatPluginSelections,
+  keepReturningChat,
+  pluginSelectionsEqual,
+  keepTabMcpServerChoices,
+  unionPluginSelections,
+  type McpChoiceKeepInputs,
+} from '@canopy/desktop-shared/lib/effective-plugin-selections';
 import {
   organizationIdOfSkillSource,
   organizationLayerSelections,
@@ -75,13 +89,14 @@ import {
   withOnlyAllowedOrganizationRefs,
 } from '@canopy/desktop-shared/lib/organization-capabilities';
 import { assertDerivedChatStorageConfined } from './chat-host-reads';
+import { chatStorageRefusalError } from './chat-storage-refusals';
 import { readCoworkWorkspaceId } from './chat-host-fork';
 import {
   desktopSharedPluginSelectionsNormalizer,
   desktopSharedWorkspaceConfigNormalizer,
 } from './canopy-json-source';
+import type { SavedChatSelectionRules } from '@canopy/core-runtime/node/catalog/installed-items/saved-chat-selections';
 import type { DaemonPreferenceDocument } from './preferences';
-// CAN-9911 chatList: the composer menu merge rules, as Electron main ran them.
 import {
   appendEnableRef,
   buildSlashInventoryCommands,
@@ -89,33 +104,6 @@ import {
   type SlashInventoryCommand,
 } from '@canopy/desktop-shared/lib/slash-invocable-inventory';
 
-/*
- * CAN-9911 T05: core.catalog.snapshot.get, .selection.get and
- * .selection.update on core-daemon. The snapshot and selection bodies are
- * core-runtime's (catalog-read-selection-host), shared with Electron main.
- * The daemon reads preferences through its own document (whose commit event
- * is the session invalidation main applies), workspace defaults through its
- * W5 host, and chat tabs through its chat repository where the daemon owns
- * chats; while Electron main still owns them (the default ownership table),
- * main answers a read-only projection of the worktree's tabs in the same
- * owner request.
- *
- * What only Electron main can read comes from ONE interim owner request,
- * `owner.catalog.mainFacts` (Rulings 00:16, 00:29): skill rows (until
- * #12549), account MCP rows, account connections and the organization layer
- * (until CAN-6997), and plugin rows with harness facts (until plugin-resolver
- * member discovery and the bundled-plugin overlay move to core-runtime).
- * Without main, or without any piece, the whole operation is `unavailable`:
- * no partial snapshot, no fallback read. The facts are data only; the daemon
- * resolves, reads and runs no path from them.
- *
- * The Collection rows come from the daemon's own store, kept to the ids
- * main's resource context allows in the same answer; the installed-item
- * policy is the daemon's (#13239) plus the plugins Codex disabled, from that
- * same answer.
- */
-
-/** The selection merge rules: desktop-shared's, as Electron main runs them. */
 const DAEMON_CATALOG_SELECTION_POLICY: CatalogSelectionPolicy = {
   normalizePluginSelections: desktopSharedPluginSelectionsNormalizer,
   chatSurfaceUsesGlobalPluginDefaults,
@@ -129,7 +117,6 @@ const DAEMON_CATALOG_SELECTION_POLICY: CatalogSelectionPolicy = {
 
 const OWNER_SCOPE = 'core:catalog';
 const MAIN_FACTS = 'owner.catalog.mainFacts';
-/** As long as main's account list waits, with room for the plugin facts read. */
 const DEFAULT_FACTS_DEADLINE_MS = 15_000;
 
 type MainFactsRequest = Extract<
@@ -143,35 +130,20 @@ type MainFacts = Extract<
 
 export interface DaemonCatalogSelectionOptions {
   readonly dataRoot: string;
-  /** The daemon's one owner subscription (`worker.pipeline.hostRequests`). */
   readonly owner: Pick<PipelineOwnerChannel, 'broker' | 'ownerSubscribed'>;
   readonly preferences: Pick<
     DaemonPreferenceDocument,
     'readTyped' | 'updateTyped'
   >;
   readonly operations: OperationServicePort;
-  /** The W5 host's plain view, as the hosted settings modules take it. */
   readonly w5: {
     readonly host: W5CommitLogHostPort;
     readonly getReceiptStore?: (store: W5ReceiptStore) => W5ReceiptStore;
     readonly pathFlavor: 'posix' | 'win32';
     readonly guard?: RuntimeInstructionGuard;
   };
-  /**
-   * The chat host's repository where the daemon owns chats; undefined while
-   * it isn't serving, which refuses the read. Absent while Electron main
-   * owns chats: main's read-only projection of the tabs is read instead.
-   */
   readonly chats?: () => ChatStateV2Repository | undefined;
-  /**
-   * The Collection store's daemon owner (T02/T04); absent, every snapshot
-   * is `unavailable`.
-   */
   readonly collections?: DaemonCatalogCollections;
-  /**
-   * The installed-item policy's daemon owner (#13239), with the plugins
-   * Codex disabled added; absent, every snapshot is `unavailable`.
-   */
   readonly installedItemPolicy?: (
     codexDisabledPluginRefs: readonly CodexDisabledPluginRef[],
   ) => Promise<{
@@ -187,7 +159,6 @@ export interface DaemonCatalogSelectionOptions {
     list: InvocableChatList,
     resolve: InvocableChatResolve,
   ) => void;
-  /** Hands provider environment discovery the same chat selection layers (CAN-9912). */
   readonly attachDiscoverySelections?: (
     resolve: DaemonDiscoverySelections,
   ) => void;
@@ -197,11 +168,6 @@ export interface DaemonCatalogSelectionOptions {
   ) => Promise<CatalogPluginCodexCompatResult>;
   readonly factsDeadlineMs?: number;
   readonly warn?: (message: string, details: unknown) => void;
-  /**
-   * The plugin lookup and cloud publish behind `core.catalog.entry.publish`
-   * for a plugin without a package (CAN-9911 S-E3a), with active Cloud
-   * custody; absent, the publish is declined.
-   */
   readonly pluginPublish?: Required<
     Pick<CoreCatalogHost, 'findPlugin' | 'publishPlugin'>
   >;
@@ -212,13 +178,11 @@ type CodexDisabledPluginRef = {
   readonly pluginName: string;
 };
 
-/** The listed Collections and one Collection's members, from the daemon's store. */
 export interface DaemonCatalogCollections {
   readIndex(): Promise<readonly RemoteControlPluginCatalogCollection[]>;
   readMembers(id: string): Promise<CatalogCollectionMembers | null>;
 }
 
-/** The snapshot's view of the daemon's one Collection store; a config it can't read throws. */
 export function daemonCatalogCollections(
   store: Pick<CollectionStore, 'readIndex' | 'readConfig'>,
 ): DaemonCatalogCollections {
@@ -233,7 +197,6 @@ export function daemonCatalogCollections(
         mcpServerCount: row.mcpServerCount,
       })),
     readMembers: async (id) => {
-      // Only a missing file goes through legacy recovery, as main reads it.
       let { read } = await store.readConfig(id, false);
       if (read.status === 'missing')
         ({ read } = await store.readConfig(id, true));
@@ -248,13 +211,11 @@ export function daemonCatalogCollections(
 const unavailable = (cause?: unknown): CatalogSelectionUnavailableError =>
   new CatalogSelectionUnavailableError(cause);
 
-/** The Codex-disabled plugins of the main answer each snapshot's sources came from. */
 const codexDisabledBySources = new WeakMap<
   CatalogSnapshotSources,
   readonly CodexDisabledPluginRef[]
 >();
 
-/** One `owner.catalog.mainFacts` round trip; anything but a full answer throws. */
 async function raiseMainFacts(
   options: DaemonCatalogSelectionOptions,
   request: Omit<MainFactsRequest, 'action'>,
@@ -288,15 +249,12 @@ async function raiseMainFacts(
       AbortSignal.any([AbortSignal.timeout(deadlineMs), ...(signal ? [signal] : [])]), // prettier-ignore
     );
   } catch (error) {
-    // A lost owner subscription (PipelineHostUnavailableError), a timeout
-    // or a cancel: the read is refused, never answered without main.
     throw unavailable(error);
   }
   const result = settlement.result;
   if (result.status !== 'owner' || result.value.kind !== 'catalog.mainFacts')
     throw unavailable();
   const facts = result.value;
-  // Every piece asked for must be in the answer.
   if (
     (request.snapshot &&
       (facts.snapshot === undefined ||
@@ -312,7 +270,6 @@ async function raiseMainFacts(
   return facts;
 }
 
-/** The account's MCP connections for legacy `account:` refs; null when main can't read them. */
 async function accountConnections(
   options: DaemonCatalogSelectionOptions,
 ): Promise<NonNullable<MainFacts['accountConnections']> | null> {
@@ -327,7 +284,6 @@ async function accountConnections(
   );
 }
 
-/** A legacy `account:` ref the account names maps; one it doesn't stays, as main does. */
 async function withAccountSelections(
   options: DaemonCatalogSelectionOptions,
   value: ChatTabPluginSelections,
@@ -339,12 +295,6 @@ async function withAccountSelections(
     : value;
 }
 
-/**
- * CAN-10590: the W5 plugins and Cowork saves' legacy account refs, mapped
- * with main's rule (`normalizeAccountMcpSelectionRefs`) over one read of the
- * daemon's own account list. Here because this file is the daemon's only
- * importer of effective-plugin-selections.
- */
 export function daemonAccountMcpRefs(
   readList: (
     accountId: string,
@@ -370,7 +320,6 @@ export function daemonAccountMcpRefs(
   };
 }
 
-/** The daemon's ports over its own owners and main's facts. */
 function daemonPorts(
   options: DaemonCatalogSelectionOptions,
 ): CatalogReadSelectionPorts {
@@ -382,8 +331,6 @@ function daemonPorts(
       getReceiptStore: options.w5.getReceiptStore,
     }),
   });
-  // The same guarded `core.workspace.plugins.update` the daemon serves, for
-  // a workspace selection; its own peer-marker check applies to the caller.
   const pluginsUpdate = createW5HostedWorktreeSettingsModule({
     normalizePluginSelections: desktopSharedPluginSelectionsNormalizer,
     host: options.w5.host,
@@ -412,7 +359,6 @@ function daemonPorts(
         },
         signal,
       ),
-      // An unusable device index refuses the snapshot, never lists none.
       readDaemonMcpServersIndex(options.dataRoot).catch(
         (error: unknown): never => {
           throw unavailable(error);
@@ -422,8 +368,6 @@ function daemonPorts(
     ]);
     const snapshot = facts.snapshot;
     if (!snapshot) throw unavailable();
-    // Only the Collections main's resource context allows: never the
-    // store's whole list.
     const allowed = new Set(snapshot.allowedCollectionIds);
     const pluginFacts = new Map<string, CatalogPluginFacts>();
     for (const plugin of snapshot.plugins)
@@ -467,9 +411,6 @@ function daemonPorts(
     },
     readPreferences: () => options.preferences.readTyped(),
     updatePreferences: (updater) => options.preferences.updateTyped(updater),
-    // The preferences commit event is the session invalidation: Electron
-    // main applies a daemon's commit of the global defaults as any other
-    // client's (bumps its plugin defaults revision and broadcasts).
     afterGlobalSelectionChanged: () => Promise.resolve(),
     readWorkspaceConfig: async (workspaceId) => {
       const detail =
@@ -478,7 +419,6 @@ function daemonPorts(
         );
       if (detail.authority !== 'ok') return detail;
       const { config } = detail;
-      // Legacy `account:` refs read as main reads them (withAccountMcpRefs).
       if (
         !hasLegacyAccountMcpRefs(config.defaultPluginSelections) &&
         !hasLegacyAccountMcpRefs(config.disabledGlobalPluginSelections)
@@ -516,12 +456,13 @@ function daemonPorts(
           worktreeId,
         });
         return (
-          await repository.getState({ projectId: workspaceId, worktreeId })
+          await repository.getState(
+            { projectId: workspaceId, worktreeId },
+            {},
+            { initializeIfMissing: false },
+          )
         ).tabsFile;
       }
-      // Main owns chats: its read-only projection, or the read is refused.
-      // The daemon touches no chat file here; main's own tabs read checks
-      // the scope (validateWorktreeChatScope).
       const { chatTabs } = await raiseMainFacts(options, {
         snapshot: false,
         accountConnections: false,
@@ -539,7 +480,6 @@ function daemonPorts(
         ? normalizeAccountMcpTombstoneRefs(value, connections)
         : value;
     },
-    // No catch: a layer main can't read refuses the read (Ruling 00:16).
     readOrganizationLayer: async (workspaceId, connectorScope) =>
       (
         await raiseMainFacts(options, {
@@ -551,7 +491,6 @@ function daemonPorts(
     dispatchWorkspacePluginsUpdate: async (params, caller) => {
       const context: CanopyHandlerContext = {
         requestId: randomUUID(),
-        // The selection's own caller, unchanged: no grant is added here.
         caller,
         metadata: { idempotencyKey: params._meta.idempotencyKey },
         signal: AbortSignal.timeout(60_000),
@@ -564,8 +503,7 @@ function daemonPorts(
   };
 }
 
-/** The workspace a chat's layers read: a legacy chat project's cowork workspace, as main. */
-async function chatLayerWorkspaceId(
+export async function chatLayerWorkspaceId(
   dataRoot: string,
   scope: { workspaceId: string; worktreeId: string },
 ): Promise<string> {
@@ -577,7 +515,6 @@ async function chatLayerWorkspaceId(
   );
 }
 
-/** `core.catalog.snapshot.get`, `.selection.get` and `.selection.update` (CAN-9911 T05). */
 export function createDaemonCatalogSelection(
   options: DaemonCatalogSelectionOptions,
 ): RuntimeModule {
@@ -591,8 +528,6 @@ export function createDaemonCatalogSelection(
       chatLayerWorkspaceId(options.dataRoot, scope),
     ),
     operations: options.operations,
-    // Only the launching desktop's proven peer, which routes these for every
-    // caller Electron main admits; other same-user sessions are refused.
     requiredGrant: CATALOG_READ_SELECTION_PEER_GRANT,
     ...(options.pluginPublish && { pluginPublish: options.pluginPublish }),
   });
@@ -606,11 +541,9 @@ type Discovery = NonNullable<MainFacts['invocableChat']>['discovery'];
 
 const chatListRefusal = (kind: 'not_found' | 'invalid_argument', code: CoreCatalogInvocableInventoryErrorCode, message: string): CanopyOperationError => new CanopyOperationError({ kind, code, message, retry: { kind: 'never' } }); // prettier-ignore
 
-/** A local skill source names a host folder; it never crosses the wire. */
 const portableCategory = (label: string | undefined): string | undefined =>
   label && !/^(?:\/|[A-Za-z]:[\\/]|\\\\)/.test(label) ? label : undefined;
 
-/** One inventory-backed menu row as the Remote Control editor lists it. */
 function inventoryOption(command: SlashInventoryCommand): ChatOption {
   const entry = command.inventoryEntry;
   const category = portableCategory(command.category);
@@ -640,15 +573,6 @@ function inventoryOption(command: SlashInventoryCommand): ChatOption {
   };
 }
 
-/**
- * `core.catalog.invocableInventory.chatList` (CAN-9911): one chat's composer
- * `/` menu, as Electron main's editor service assembled it. Main answers only
- * what it alone reads, read-only: the chat tab while it owns chats (with an
- * Agent's selections merged after its context check), the derived providers,
- * the Mod forecast, Codex's disabled plugins and its skill authorization. The
- * chat's plugin overlay, the inventory, Collections, worktree discovery and
- * the menu merge run here.
- */
 type ChatTarget = {
   scope: { workspaceId: string; worktreeId: string };
   chatId: string;
@@ -656,20 +580,157 @@ type ChatTarget = {
 };
 type ChatTab = NonNullable<MainFacts['chatTabs']>[number];
 
+const composerJson = (value: unknown): CanopyJsonValue | undefined => {
+  if (value === undefined) return undefined;
+  const parsed = composerJsonSchema.safeParse(
+    JSON.parse(JSON.stringify(value)),
+  );
+  if (!parsed.success) throw unavailable();
+  return parsed.data;
+};
+const composerJsonSchema = canopyJsonValueSchemaWithin(262_144);
+
+function composerChatRow(
+  tab: PersistedChatTab,
+): WorkerPipelineCatalogComposerChat {
+  const pluginSelections = composerJson(tab.pluginSelections);
+  const tombstones = composerJson(tab.disabledGlobalPluginSelections);
+  const discovery = tab.discovery && {
+    ...(tab.discovery.providerType !== undefined && {
+      providerType: tab.discovery.providerType,
+    }),
+    ...(tab.discovery.skippedMods !== undefined && {
+      skippedMods: tab.discovery.skippedMods.map(({ pluginId, reason }) => ({
+        pluginId,
+        reason,
+      })),
+    }),
+  };
+  return {
+    id: tab.id,
+    ...(tab.kind !== undefined && { kind: tab.kind }),
+    ...(tab.model !== undefined && { model: tab.model }),
+    ...(tab.providerType !== undefined && { providerType: tab.providerType }),
+    ...(tab.executionHarness !== undefined && {
+      executionHarness: tab.executionHarness,
+    }),
+    started:
+      Boolean(tab.sdkSessionId) ||
+      (tab.transcript?.messageCount ?? tab.messages.length) > 0,
+    ...(tab.selectedRepoId !== undefined && {
+      selectedRepoId: tab.selectedRepoId,
+    }),
+    ...(pluginSelections !== undefined && { pluginSelections }),
+    ...(tombstones !== undefined && {
+      disabledGlobalPluginSelections: tombstones,
+    }),
+    ...(typeof tab.inheritedPluginDefaultsVersion === 'number' && {
+      inheritedPluginDefaultsVersion: tab.inheritedPluginDefaultsVersion,
+    }),
+    ...(discovery && { discovery }),
+  };
+}
+
+async function ownedChatTab(
+  options: DaemonCatalogSelectionOptions,
+  scope: { workspaceId: string; worktreeId: string },
+  chatId: string,
+): Promise<PersistedChatTab | undefined | null> {
+  if (!options.chats) return null;
+  const repository = options.chats();
+  if (!repository) throw unavailable();
+  try {
+    await assertDerivedChatStorageConfined(options.dataRoot, scope);
+    const { tabsFile } = await repository.getState(
+      { projectId: scope.workspaceId, worktreeId: scope.worktreeId },
+      {},
+      { initializeIfMissing: false },
+    );
+    return tabsFile.tabs.find(
+      (tab) => tab.id === chatId && (tab.kind ?? 'chat') === 'chat',
+    );
+  } catch (error) {
+    throw chatStorageRefusalError(error) ?? error;
+  }
+}
+
+function catalogChatTab(tab: PersistedChatTab): ChatTab {
+  const tombstones = normalizePluginSelectionTombstones(
+    tab.disabledGlobalPluginSelections,
+  );
+  const selections =
+    tab.pluginSelections &&
+    desktopSharedPluginSelectionsNormalizer(tab.pluginSelections);
+  return {
+    id: tab.id,
+    ...(selections && {
+      pluginSelections: {
+        collectionIds: selections.collectionIds,
+        skillRefs: selections.skillRefs,
+        pluginRefs: selections.pluginRefs,
+        ...(selections.mcpServerRefs && {
+          mcpServerRefs: selections.mcpServerRefs,
+        }),
+        ...(selections.mcpHttpAuthPreferences && {
+          mcpHttpAuthPreferences: selections.mcpHttpAuthPreferences,
+        }),
+        ...(selections.unresolvedCapabilities && {
+          unresolvedCapabilities: selections.unresolvedCapabilities,
+        }),
+      },
+    }),
+    ...(tombstones && { disabledGlobalPluginSelections: tombstones }),
+    ...(typeof tab.inheritedPluginDefaultsVersion === 'number' && {
+      inheritedPluginDefaultsVersion: tab.inheritedPluginDefaultsVersion,
+    }),
+  };
+}
+
+function withOwnDiscovery(
+  answered: NonNullable<MainFacts['invocableChat']>,
+  owned: PersistedChatTab,
+): NonNullable<MainFacts['invocableChat']> {
+  const { discovery: mainDiscovery, ...rest } = answered;
+  void mainDiscovery;
+  return owned.discovery
+    ? { ...rest, discovery: projectSlashCommandDiscovery(owned.discovery) }
+    : rest;
+}
+
 async function readInvocableChat(
   options: DaemonCatalogSelectionOptions,
   { scope, chatId, providerType }: ChatTarget,
   enableRef?: InvocableInventoryEnableRef,
-): Promise<{ chat: NonNullable<MainFacts['invocableChat']>; tab: ChatTab }> {
+): Promise<{
+  chat: NonNullable<MainFacts['invocableChat']>;
+  tab: ChatTab;
+  row?: WorkerPipelineCatalogComposerChat;
+}> {
+  const owned = await ownedChatTab(options, scope, chatId);
+  if (owned === undefined)
+    throw chatListRefusal(
+      'not_found',
+      'core.catalog.invocableInventory.chatNotFound',
+      'The chat was not found.',
+    );
+  const row = owned ? composerChatRow(owned) : undefined;
   const facts = await raiseMainFacts(options, {
     snapshot: false,
     accountConnections: false,
     organization: null,
-    chatTabs: scope,
-    invocableChat: { ...scope, chatId, ...(enableRef && { enableRef }) },
+    ...(owned === null && { chatTabs: scope }),
+    invocableChat: {
+      ...scope,
+      chatId,
+      ...(enableRef && { enableRef }),
+      ...(row !== undefined && { tab: row }),
+    },
   });
-  const chat = facts.invocableChat;
-  const tab = facts.chatTabs?.find(({ id }) => id === chatId);
+  const answered = facts.invocableChat;
+  const chat = owned && answered ? withOwnDiscovery(answered, owned) : answered;
+  const tab = owned
+    ? catalogChatTab(owned)
+    : facts.chatTabs?.find(({ id }) => id === chatId);
   if (!chat || !tab)
     throw chatListRefusal(
       'not_found',
@@ -682,7 +743,7 @@ async function readInvocableChat(
       'core.catalog.invocableInventory.providerMismatch',
       'providerType does not match the chat.',
     );
-  return { chat, tab };
+  return { chat, tab, ...(row !== undefined && { row }) };
 }
 
 async function chatEffectiveSelections(
@@ -703,24 +764,6 @@ async function chatEffectiveSelections(
   ).effective;
 }
 
-/**
- * The effective selections provider environment discovery resolves for one
- * chat (CAN-9912), by the same layers a chat's turn reads
- * (`readCatalogChatSelectionLayers`): the workspace defaults and global layer
- * the surface takes, the chat's own tombstones and inheritance stamp, and the
- * organization layer and eligibility of the workspace's owner.
- *
- * - `draft`: the Home composer's draft for a chat not created yet, seeded
- *   from the project defaults; a default the draft leaves out is turned off,
- *   as for the chat created from it.
- * - `chat`: an existing chat's tombstones and stamp, read from the chat
- *   store, over the request's own `local`; a chat not stored yet inherits as
- *   a new chat does.
- * - `scope`: a worktree-level discovery naming no chat: a new chat's layers.
- *
- * A layer that can't be read refuses the discovery (fail closed), never
- * resolves without it.
- */
 export type DaemonDiscoverySelections = (input: {
   readonly workspaceId: string;
   readonly worktreeId: string;
@@ -763,9 +806,6 @@ function createDaemonDiscoverySelections(
       mode === 'chat' &&
       policy.chatSurfaceUsesGlobalPluginDefaults(workspaceId)
     ) {
-      // Tombstones and the stamp only act on inherited layers: an app
-      // surface takes none, so its chat file is not read (as main's overlay
-      // skipped it).
       let stored: { tabs: readonly CatalogSelectionChatTabInput[] };
       try {
         stored = await ports.readChatTabs(workspaceId, worktreeId);
@@ -806,7 +846,6 @@ export type InvocableChatResolve = NonNullable<
   CoreInvocableInventoryHost['resolveForChat']
 >;
 
-/** `core.catalog.invocableInventory.chatResolve` (CAN-9911): one row's text and enabling selections. */
 function createDaemonInvocableChatResolve(
   options: DaemonCatalogSelectionOptions,
 ): InvocableChatResolve {
@@ -830,8 +869,6 @@ function createDaemonInvocableChatResolve(
       try {
         if (!options.prepareCodexCompat) throw unavailable();
         const { marketplaceId, pluginName } = ref;
-        // The daemon's own prepare, in process or on its worker thread; it
-        // never hands the build back to main (CAN-9911).
         const prepared = await options.prepareCodexCompat(
           { marketplaceId, pluginName, _meta: { idempotencyKey: randomUUID() } }, // prettier-ignore
           context,
@@ -849,8 +886,7 @@ function createDaemonInvocableChatResolve(
         );
       }
     }
-    // One snapshot after preparation: a provider names items by their place.
-    const { chat, tab } = await readInvocableChat(options, params, ref);
+    const { chat, tab, row } = await readInvocableChat(options, params, ref);
     const effective = await chatEffectiveSelections(options, ports, params, tab, chat.localSelections); // prettier-ignore
     const withRow = appendEnableRef(effective, ref);
     const enables =
@@ -869,6 +905,7 @@ function createDaemonInvocableChatResolve(
         providerType: chat.provider,
         entry,
         selections,
+        ...(row !== undefined && { tab: row }),
       },
     });
     if (!invocableResolve) throw unavailable();
@@ -904,7 +941,6 @@ function createDaemonInvocableChatList(
         extraDisabledPluginRefs: chat.extraDisabledPluginRefs,
       }),
     });
-    // One ref per skill, whichever providers list it.
     const skillRefs = [
       ...new Map(
         inventory.entries.flatMap(({ enableRef }) =>
@@ -944,10 +980,16 @@ function createDaemonInvocableChatList(
       discovery?.discovered === true &&
       (!chat.discoveryProviderType ||
         (discovery.providerType ?? 'claude') === chat.discoveryProviderType);
-    const discovered =
-      ((matches(chat.discovery) ? chat.discovery : matches(worktree) ? worktree : undefined)?.commands ?? []) // prettier-ignore
-        .filter(({ name }) => name.length > 0)
-        .sort((a, b) => a.name.localeCompare(b.name));
+    const discovered = (
+      (matches(chat.discovery)
+        ? chat.discovery
+        : matches(worktree)
+          ? worktree
+          : undefined
+      )?.commands ?? []
+    )
+      .filter(({ name }) => name.length > 0)
+      .sort((a, b) => a.name.localeCompare(b.name));
     const lists = buildSlashInventoryCommands({
       entries: inventory.entries.filter(
         ({ enableRef }) =>
@@ -966,9 +1008,10 @@ function createDaemonInvocableChatList(
       isDiscovering: false,
     });
     const commands: ChatOption[] = [
-      ...discovered.map(
-        (command): ChatOption => ({ ...command, section: 'discovered' }),
-      ),
+      ...discovered.map((command): ChatOption => ({
+        ...command,
+        section: 'discovered',
+      })),
       ...lists.promotedInventoryCommands.map(inventoryOption),
       ...lists.availableInventoryCommands.map(inventoryOption),
     ];
@@ -988,7 +1031,6 @@ function createDaemonInvocableChatList(
     const fits = (value: unknown): boolean =>
       Buffer.byteLength(JSON.stringify(value), 'utf8') <=
       REMOTE_CONTROL_CATALOG_RESULT_MAX_BYTES;
-    // The forecast is a notice: over budget it goes first, never a menu row.
     for (const candidate of [
       result(commands, false, true),
       result(commands, false, false),
@@ -1006,10 +1048,12 @@ function createDaemonInvocableChatList(
 }
 
 export { CATALOG_READ_SELECTION_PEER_GRANT };
-export { accountMcpConnectionForRef, organizationIdOfSkillSource };
+export {
+  accountMcpConnectionForRef,
+  isOrganizationSkillSourceId,
+  organizationIdOfSkillSource,
+};
 
-// Use the same W5 manifest and selection rules for installed status as a new chat.
-// Scope is checked again after admission so an ownership change drops the row.
 export function createOrganizationWorkspaceReader(
   w5: DaemonCatalogSelectionOptions['w5'],
   accountRefs: W5AccountMcpRefs | undefined,
@@ -1080,3 +1124,13 @@ export function createOrganizationWorkspaceReader(
     };
   };
 }
+
+export const DAEMON_SAVED_CHAT_SELECTION_RULES: SavedChatSelectionRules = {
+  version: INHERITED_PLUGIN_DEFAULTS_VERSION,
+  normalize: desktopSharedPluginSelectionsNormalizer,
+  normalizeTombstones: normalizePluginSelectionTombstones,
+  union: unionPluginSelections,
+  subtract: subtractPluginSelections,
+  equal: pluginSelectionsEqual,
+  effective: effectiveChatPluginSelections,
+};

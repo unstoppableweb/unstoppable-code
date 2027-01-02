@@ -59,11 +59,6 @@ export class GitActionCancellationScope {
     return this.active.operationId;
   }
 
-  /**
-   * Aborts when cancellation is requested for this Git action. Passed to
-   * daemon-routed Git writes so queued waits cancel over the protocol while
-   * already-started Git mutations settle cleanly.
-   */
   get signal(): AbortSignal {
     return this.active.cancelController.signal;
   }
@@ -117,10 +112,6 @@ export class GitActionCancellationScope {
     }
   }
 
-  /**
-   * Git and GitHub mutations are deliberately not aborted. A pending cancel is
-   * observed only after the command settles, before any following phase starts.
-   */
   async runGitStep<T>(run: () => Promise<T>): Promise<T> {
     this.checkpoint();
     this.active.phase = 'git';
@@ -154,7 +145,6 @@ export class GitActionCancellationScope {
 
 const activeGitActions = new Map<string, ActiveGitAction>();
 
-/** Read-only eligibility for remote controls sharing the desktop Git lock. */
 export function isGitActionActive(request: {
   projectId: string;
   worktreeId: string;
@@ -230,13 +220,6 @@ export function requestGitActionCancellation(
   return { accepted: true, reason: 'cancel_requested' };
 }
 
-/**
- * Returns the cancellation signal for an active Git action if it matches the
- * given `(projectId, worktreeId, operationId)` triple, or `undefined` when no
- * matching scope is registered. Used by the daemon route to include the local
- * desktop scope in the caller signal so pre-dispatch cancellation is honoured
- * before the write reaches the daemon connection.
- */
 export function getActiveGitActionCancelSignal(
   projectId: string,
   worktreeId: string,
@@ -245,8 +228,4 @@ export function getActiveGitActionCancelSignal(
   const active = activeGitActions.get(actionKey(projectId, worktreeId));
   if (!active || active.operationId !== operationId) return undefined;
   return active.cancelController.signal;
-}
-
-export function resetGitActionCancellationsForTests(): void {
-  activeGitActions.clear();
 }

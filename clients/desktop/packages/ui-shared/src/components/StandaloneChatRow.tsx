@@ -12,41 +12,19 @@ import { WorkEntryRowMenuItems } from './WorkEntryRow';
 export type StandaloneChatProviderType = ModelCatalogProvider;
 
 export interface StandaloneChatRowProps {
-  /** Title to display. */
   title: string;
-  /** Optional model label sub-text. */
   modelLabel?: string;
-  /** Provider that owns the chat. Drives the leading provider icon. */
   providerType?: StandaloneChatProviderType;
-  /** True for archived chats (read-only, muted treatment). */
   archived?: boolean;
-  /** True when an archive request is in flight (disables selection). */
   archivingInFlight?: boolean;
-  /** Whether the row is the currently-selected chat. */
   selected?: boolean;
-  /** Click handler for selecting this chat. */
   onSelect?: () => void;
-  /** Click handler for archiving this chat. When omitted, the archive
-   * button is hidden. */
   onArchive?: () => void;
-  /** Stable testid hook for automation on the outer wrapper. */
   dataTestId?: string;
-  /** Forwarded as `data-standalone-chat-id` for automation. */
   dataChatId?: string;
-  /**
-   * Enforce a ≥44px touch target on the row (CAN-1206). Opt-in so the desktop
-   * side rail stays pixel-identical; the web portal passes it only for the
-   * mobile-drawer variant.
-   */
   touchTarget?: boolean;
 }
 
-/**
- * Standalone chat list row. Renders the provider icon, the title and an
- * optional model label, and an archive button revealed on hover and always
- * visible on coarse pointers. Pure display: hosts wire up selection, archive,
- * and provider icon dispatch.
- */
 export function StandaloneChatRow({
   title,
   modelLabel,
@@ -63,7 +41,6 @@ export function StandaloneChatRow({
   const [menuOpen, setMenuOpen] = useState(false);
   const menuAnchor = useRef<HTMLButtonElement>(null);
   const handleKeyDown = (event: KeyboardEvent<HTMLDivElement>): void => {
-    // Keys on the nested Archive button are that button's own activation.
     if (archivingInFlight || event.target !== event.currentTarget) return;
     if (
       onArchive &&
@@ -80,9 +57,6 @@ export function StandaloneChatRow({
     }
   };
 
-  // The shared sidebar row: 32px, the Work Entry row's 6px inset and gap,
-  // selection by background alone. A model label adds a second line, so the
-  // row grows from the same floor instead of taking its own padding.
   return (
     <CompositeListRow
       data-testid={dataTestId}

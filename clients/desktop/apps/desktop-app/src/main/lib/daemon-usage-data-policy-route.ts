@@ -45,31 +45,6 @@ import {
 import { getUsageDataPolicy } from './usage-data-policy';
 import { getWorkspaceContextService } from './workspace-context-service';
 
-/**
- * Electron main's daemon route for `observability:get-usage-data-policy` and
- * renderer `observability:usage-data-policy-changed` broadcasts via
- * `core.config.usageDataPolicy.get` (CAN-9905).
- *
- * Selected on macOS, Linux, and Windows (`win32: true`) over main's proven
- * launching desktop peer (`electron-main:config-reads`) using
- * `createElectronDaemonRouteSessions` for bounded owner-handover reprobe and
- * lease recovery. Core-daemon computes the effective usage-data policy snapshot
- * from its own preferences document, CAN-6997 cloud-account custody, workspace
- * context store, and build egress profile. There is no in-process fallback: any
- * daemon outage, latch, data-root mismatch, unadvertised operation, or lapsed
- * lease fails closed as `unavailable` on IPC reads and immediately invalidates
- * in-flight reads and broadcasts a fail-closed all-off snapshot on connection
- * or lease loss, requiring a fresh daemon result to reopen capture.
- *
- * Reads are fenced against concurrent preference-authority mutations,
- * daemon-side custody/workspace-context invalidations, connection loss, and
- * policy publications via monotonic `(policyGeneration, publishSequence)`
- * counters (failing closed on retry exhaustion). Local opt-outs, consent
- * withdrawals, and tighter organization policies immediately and monotonically
- * narrow the last daemon-backed snapshot before refreshing asynchronously,
- * while enabling any flow always requires a fresh daemon result.
- */
-
 export const DAEMON_USAGE_DATA_POLICY_PLATFORMS: Readonly<
   Record<PlatformOperatingSystem, boolean>
 > = {
@@ -174,12 +149,6 @@ function ensureRouteLifecycleWatchers(): void {
   }
 }
 
-/**
- * Main's current restriction ceiling (narrowing only, never used as an
- * in-process fallback when the daemon is unavailable). Seeds the very first
- * read before any main policy change event arrives (for example, unreadable
- * startup keychain prohibitions).
- */
 function currentMainRestrictionsSnapshot(): UsageDataPolicySnapshot | null {
   if (latestMainPushSnapshot !== null) {
     return latestMainPushSnapshot;
@@ -270,12 +239,6 @@ function buildFailClosedUnavailableSnapshot(
   };
 }
 
-/**
- * Unions two prohibition attributions for the same flow key without ever
- * overwriting or dropping an organization prohibition. Under `consentPending`,
- * `preferencesUnreadable`-only markers do not apply while organization
- * prohibitions survive.
- */
 function mergeProhibitionSource(
   left: UsageDataProhibitionSource | undefined,
   right: UsageDataProhibitionSource | undefined,
@@ -311,14 +274,6 @@ function mergeProhibitionSource(
   };
 }
 
-/**
- * Monotonically narrows a daemon-computed policy snapshot with any pending or
- * acknowledged host-authority restrictions (revoked flows, denied acknowledged
- * values, or consent withdrawal). Never turns a flow on or weakens a daemon
- * denial. A known consent withdrawal also forces every flow (including
- * `skillSafetyCheck`) off even when the daemon reported unreadable preferences,
- * matching `withdrawStoredUsageDataConsent()`.
- */
 export function narrowUsageDataPolicySnapshotWithPendingRestrictions(
   snapshot: UsageDataPolicySnapshot,
   authority: HostAuthority | null,
@@ -371,14 +326,6 @@ export function narrowUsageDataPolicySnapshotWithPendingRestrictions(
   };
 }
 
-/**
- * Monotonically intersects a base snapshot with a stricter restriction
- * snapshot (for example, main's current restrictions, a tighter org re-probe,
- * or a stricter already-published snapshot at the same generation). Organization
- * prohibitions from both sources are always unioned (never overwritten or
- * dropped); the merged snapshot can only narrow further and never re-enable a
- * denied flow.
- */
 function intersectWithStricterSnapshot(
   baseSnapshot: UsageDataPolicySnapshot,
   stricterSnapshot: UsageDataPolicySnapshot | null,
@@ -468,9 +415,7 @@ function publishToRenderers(
   for (const listener of Array.from(rendererSubscribers)) {
     try {
       listener(snapshot);
-    } catch {
-      // A failing subscriber must not block policy delivery to other windows.
-    }
+    } catch {}
   }
 }
 
@@ -734,35 +679,11 @@ async function readUsageDataPolicySnapshotOnDaemonInternal(
   throw usageDataPolicyUnavailable();
 }
 
-/**
- * Read the effective usage-data policy snapshot from `core-daemon`.
- * Fails closed as `unavailable` on any daemon outage, refusal, route loss, or
- * exhausted generation fence; never falls back to reading policy in process.
- */
 export async function readUsageDataPolicySnapshotOnDaemon(): Promise<UsageDataPolicySnapshot> {
   const { result } = await readUsageDataPolicySnapshotOnDaemonInternal();
   return result;
 }
 
-/**
- * Subscribe to daemon-backed usage-data policy updates for renderer windows
- * (`observability:usage-data-policy-changed`). Replaces raw main-side
- * broadcasts so renderer reads and pushes converge on the same daemon policy
- * and generation fence:
- * - Local opt-outs, consent withdrawals, and tighter organization policies
- *   narrow the last daemon-backed snapshot synchronously before refreshing
- *   asynchronously; enabling any flow always requires a fresh daemon result.
- * - Connection loss, same-socket lease expiry, connection disposal, and
- *   non-ok health transitions immediately invalidate in-flight reads, clear
- *   the cached daemon snapshot, bump the generation fence, and broadcast
- *   fail-closed all-off until a fresh daemon query succeeds after recovery.
- * - Recovery reads are fenced by generation so a second health or lease loss
- *   mid-recovery can never reopen capture.
- * - Refreshes on main policy changes, preference-authority mutations,
- *   workspace-context changes, cloud-account custody reconciliations,
- *   daemon-side `core.config.usageDataPolicy.changed` invalidations, owner
- *   handover adoption, and daemon recovery.
- */
 export function subscribeDaemonUsageDataPolicyForRenderer(
   broadcast: (snapshot: UsageDataPolicySnapshot) => void,
 ): () => void {
@@ -914,29 +835,4 @@ export function subscribeDaemonUsageDataPolicyForRenderer(
     unsubscribeHealth();
     unsubscribeLeaseActive();
   };
-}
-
-export function resetDaemonUsageDataPolicyRouteForTests(): void {
-  routeSessions?.resetForTests();
-  routeSessions = null;
-  hostAuthorityUnsubscribe?.();
-  hostAuthorityUnsubscribe = null;
-  healthLossUnsubscribe?.();
-  healthLossUnsubscribe = null;
-  connectionsDisposedUnsubscribe?.();
-  connectionsDisposedUnsubscribe = null;
-  daemonInvalidatedFenceUnsubscribe?.();
-  daemonInvalidatedFenceUnsubscribe = null;
-  invalidationStreamLossUnsubscribe?.();
-  invalidationStreamLossUnsubscribe = null;
-  clearWatchedSession();
-  rendererSubscribers.clear();
-  policyGeneration = 0;
-  lossGeneration = 0;
-  publishSequence = 0;
-  latestMainPushSnapshot = null;
-  lastDaemonBackedSnapshot = null;
-  lastPublishedSnapshot = null;
-  lastPublishedGeneration = 0;
-  lastPublishedKind = null;
 }

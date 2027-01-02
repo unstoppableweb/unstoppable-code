@@ -14,20 +14,10 @@ import {
 
 export const CORE_SEARCH_GRANTS = {
   read: 'core.search.read',
-  /**
-   * The index refresh and delete (CAN-9199 B1). Only the launching desktop's
-   * proven peer holds it, never a window, the renderer relay, Remote Control
-   * or the CLI.
-   */
   index: 'core.search.index',
 } as const;
 
-/** CAN-9199 B2: the `core.events` family the daemon's search index changes go out in. */
 export const CORE_SEARCH_EVENT_FAMILY = 'core.search';
-/**
- * One burst of daemon chat search index writes, debounced; its payload is
- * `{ indexRevision }`. A reader re-queries; nothing else is carried.
- */
 export const CORE_SEARCH_INDEX_CHANGED_EVENT = 'core.search.indexChanged';
 
 export const CORE_SEARCH_SOURCES = [
@@ -70,11 +60,7 @@ const TimestampSchema = z.iso
   .datetime({ offset: true })
   .describe('RFC 3339 timestamp with an offset.');
 
-// The palette needs the exact index coordinates, including retained child
-// locators. A portable document ref alone cannot reopen those results.
-const palette = z.strictObject({
-  linkedPersonalWorkspaceIds: z.array(OpaqueIdSchema).max(2000),
-});
+const linkedPersonalWorkspaceIds = z.array(OpaqueIdSchema).max(2000);
 const catalogRow = z.strictObject({
   docId: z.string(),
   projectId: OpaqueIdSchema,
@@ -105,19 +91,31 @@ const catalogRow = z.strictObject({
   messageCount: z.number(),
   reviewStatus: z.enum(['pending', 'approved', 'dismissed']).nullish(),
 });
+const paletteMatchRange = z.strictObject({
+  start: z.number().int().nonnegative(),
+  end: z.number().int().nonnegative(),
+});
 const paletteResult = catalogRow.extend({
   snippet: z.string(),
-  matchRanges: z.array(
-    z.strictObject({
-      start: z.number().int().nonnegative(),
-      end: z.number().int().nonnegative(),
-    }),
-  ),
+  matchRanges: z.array(paletteMatchRange),
+});
+const PALETTE_REQUEST_MATCH_RANGES_MAX = 256;
+const palette = z.strictObject({
+  linkedPersonalWorkspaceIds,
+  withoutBotMemory: z
+    .array(
+      paletteResult.extend({
+        matchRanges: z
+          .array(paletteMatchRange)
+          .max(PALETTE_REQUEST_MATCH_RANGES_MAX),
+      }),
+    )
+    .max(200)
+    .optional(),
 });
 export const CoreSearchCatalogParamsSchema = z.strictObject({
   scope: z.strictObject({ organizationId: OpaqueIdSchema.optional() }),
-  linkedPersonalWorkspaceIds:
-    palette.shape.linkedPersonalWorkspaceIds.optional(),
+  linkedPersonalWorkspaceIds: linkedPersonalWorkspaceIds.optional(),
   chatIds: z.array(OpaqueIdSchema).max(500).optional(),
 });
 export const CoreSearchCatalogResultSchema = z.strictObject({
@@ -176,8 +174,6 @@ export const CoreSearchQueryResultSchema = z.strictObject({
     .nullable(),
 });
 
-// The page's error data predates the frozen payload (CAN-4162 precedent); the
-// served errors carry no operation code.
 const CoreSearchErrorSchema = CanopyErrorPayloadSchema.omit({
   code: true,
 }).extend({ retry: CanopyQueryRetryDirectiveSchema });
@@ -207,10 +203,6 @@ export const CORE_SEARCH_QUERY_DEFINITIONS = defineCanopyQueryRegistry('core', {
   }),
 });
 
-/**
- * What a `core.search.index.refresh` re-reads (CAN-9199 B1). B2 serves
- * `archived_container` (a `containerId` names one) and `active_turn`.
- */
 export const CORE_SEARCH_INDEX_SOURCES = [
   'live',
   'archive',
@@ -238,12 +230,6 @@ export const CoreSearchIndexResultSchema = z.strictObject({
   indexRevision: z.number().int().min(0),
 });
 
-/**
- * The daemon's chat search index writes Electron main sends (CAN-9199 B1):
- * the daemon re-reads a source from disk, or drops a deleted scope's rows.
- * Both are refused `failed_precondition` while the storage rows do not make
- * the daemon the index's writer; nothing is written then.
- */
 export const CORE_SEARCH_INSTRUCTION_DEFINITIONS =
   defineCanopyInstructionRegistry('core', {
     'core.search.index.refresh': defineCanopyInstruction({

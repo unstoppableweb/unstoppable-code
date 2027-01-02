@@ -2,31 +2,65 @@ import type { ChatInputRefusalCode } from './input-delivery';
 
 export type ChatTurnPhase = 'idle' | 'background' | 'foreground';
 
-/** Transient host-owned reason an explicit queued retry cannot send yet. */
 export type QueuedMessageRetryBlockedReason = 'insufficient_credits';
 
-/**
- * Why a queued message is waiting when the host can say. `steer_unavailable`:
- * a turn is running and it cannot take a new message right now.
- * `background_work`: sending it would restart the agent with changed settings
- * and stop background work that is still running, so it waits for that work.
- * `settings_change`: the send changes settings the running turn cannot take
- * mid-turn, so it waits for the turn to end (CAN-7349; no host emits it yet).
- */
 export type QueuedMessageWaitingReason =
+  | 'policy_unavailable'
+  | 'approval_unavailable'
+  | 'voice_approval'
+  | 'pairing_unavailable'
   | 'steer_unavailable'
   | 'background_work'
   | 'settings_change'
-  // Sent from a paired computer before a restart; only a send from this
-  // computer releases it (CAN-7947).
-  | 'remote_held';
+  | 'remote_held'
+  | 'desktop_app'
+  | 'settings_variables'
+  | 'gateway_settings'
+  | 'sign_in_check'
+  | 'worktree_setup'
+  | 'model_needed'
+  | 'terminal_view'
+  | 'terminal_turn'
+  | 'plan_mode'
+  | 'usage_limit'
+  | 'memory'
+  | 'turn_limit'
+  | 'billing_check';
 
-/**
- * The refusals a typed steer's row, back in the queue, can show beside
- * `steer_unavailable` while the turn that refused it runs (CAN-9857). Only
- * codes a person can understand that don't mean the turn is gone; the rest
- * keep the generic reason.
- */
+export const QUEUED_MESSAGE_STALL_REASONS = [
+  'turn_not_released',
+  'turn_failed',
+  'turn_saving',
+  'question',
+  'approval',
+  'dispatch_starting',
+  'login_required',
+  'editing',
+] as const;
+
+export type QueuedMessageStallReason =
+  (typeof QUEUED_MESSAGE_STALL_REASONS)[number];
+
+export function isQueuedMessageStallReason(
+  value: unknown,
+): value is QueuedMessageStallReason {
+  return (
+    typeof value === 'string' &&
+    QUEUED_MESSAGE_STALL_REASONS.some((reason) => reason === value)
+  );
+}
+
+export function queuedMessageStallAllowsStartNow(
+  reason: QueuedMessageStallReason,
+): boolean {
+  return reason === 'turn_not_released' || reason === 'turn_failed';
+}
+
+export interface QueuedMessageQueueStall {
+  readonly reason: QueuedMessageStallReason;
+  readonly canStartNow?: true;
+}
+
 export const QUEUED_MESSAGE_STEER_REFUSALS = [
   'steering-unavailable',
   'session-not-steerable',
@@ -49,10 +83,6 @@ export function isQueuedMessageSteerRefusal(
   );
 }
 
-/**
- * The kinds of setting a held send can wait to apply, in display order.
- * Names only; never the old or new values.
- */
 export const SETTINGS_HELD_CHANGES = [
   'model',
   'thinking_level',
@@ -68,16 +98,8 @@ export const SETTINGS_HELD_CHANGES = [
   'organization',
 ] as const;
 
-/**
- * A kind of setting that differs from the one the chat's live agent runs
- * with, named so a host can say what a held send is waiting to apply.
- */
 export type SettingsHeldChange = (typeof SETTINGS_HELD_CHANGES)[number];
 
-/**
- * The known kinds among `names`, each once, in display order. Names a newer
- * host sends that this build does not know are dropped.
- */
 export function orderedSettingsHeldChanges(
   names: Iterable<string>,
 ): SettingsHeldChange[] {

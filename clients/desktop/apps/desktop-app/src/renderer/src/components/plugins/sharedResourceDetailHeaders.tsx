@@ -12,15 +12,6 @@ import {
   type SharedResourceProvenanceMetaOptions,
 } from '@canopy/ui-app/sharing';
 
-/**
- * The page-shell item headers (CAN-4266) for the kinds a recipient reaches
- * only through a share: what each is, who shared it, the organization that
- * owns it and with whom. The bodies are in `SharedResourceMarketplaceDetail`.
- * A host whose Shared by you card lists the audiences passes
- * `audienceListedBelow` so the header does not repeat them (CAN-5224).
- */
-
-/** A shared agent's header: its model, author, organization and audience. */
 export function sharedAgentDetailHeader(
   agent: SharedAgentSummary,
   personalOrganizationId: string | null,
@@ -40,7 +31,6 @@ export function sharedAgentDetailHeader(
   };
 }
 
-/** A shared project template's header: its description, author, organization, audience. */
 export function sharedBlueprintDetailHeader(
   blueprint: WorkspaceTemplateShareSummary,
   personalOrganizationId: string | null,
@@ -54,7 +44,6 @@ export function sharedBlueprintDetailHeader(
   };
 }
 
-/** A shared plugin's header: its description, author, organization and audience. */
 export function sharedPluginDetailHeader(
   plugin: SharedPluginSummary,
   personalOrganizationId: string | null,
@@ -74,10 +63,6 @@ export function sharedPluginDetailHeader(
   };
 }
 
-/**
- * A shared skill's header: its description, then author, organization and
- * audience. The skill page appends its own installed and public-link facts.
- */
 export function sharedSkillDetailHeader(
   skill: SharedSkillSummary,
   personalOrganizationId: string | null,

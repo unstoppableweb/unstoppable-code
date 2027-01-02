@@ -23,7 +23,9 @@ import { collectTurnFiles } from '@canopy/desktop-shared/lib/turn-files';
 import { useBotProposalRows } from './bot-proposal-rows';
 import { useWorkStartRows } from './work-start-rows';
 import { useBotApprovalRows } from './bot-approval-rows';
+import { useClaudeLoginRows } from './claude-login-rows';
 import { useBotDecisionRows } from './bot-decision-rows';
+import { useBotWorkRows } from './bot-work-rows';
 import { collapsedTurnMessages, keepsToolRow } from './collapsed-turn-messages';
 import {
   computeTurnOutcomes,
@@ -158,33 +160,17 @@ import {
   turnStepCounts,
 } from './tool-step-groups';
 import type { DisplayMessage, TurnGroup, TurnSummaryCounts } from './types';
-import { TASK_MGMT_TOOLS, toActiveComposerView } from './types';
+import { TASK_MGMT_TOOLS, toChatShareState } from './types';
 
 const PROGRESSIVE_TURN_MESSAGE_THRESHOLD = 100;
 const PROGRESSIVE_TURN_MESSAGE_BATCH = 16;
 
-// ---------------------------------------------------------------------------
-// Collapsed turn summary
-// ---------------------------------------------------------------------------
-
-/**
- * Travel time when expanding a turn scrolls its section head to the top of the
- * transcript. Long enough to read as a movement between two places rather than
- * a cut, short enough not to hold up the reader.
- */
 const SECTION_SCROLL_DURATION_MS = 320;
 
-/**
- * How long a landing keeps looking for its step's row after the turn's last
- * lifecycle change (opened, loaded, more rows mounted), before leaving the
- * reader at the section head.
- */
 const LANDING_RETRY_MS = 2000;
 
-/** A turn no approval holds. */
 const NO_APPROVALS: readonly ApprovalRequestEvent[] = [];
 
-/** A turn's timer, as the clean chat look's header reads it. */
 interface TurnHeaderTimer {
   startedAt?: number;
   completedAt?: number | null;
@@ -193,40 +179,8 @@ interface TurnHeaderTimer {
   accumulatedPausedDurationMs?: number;
 }
 
-/**
- * The scroll travel running in each transcript scroller. Starting another
- * (expanding a turn, then landing on its blocked step) replaces it instead
- * of fighting it frame by frame.
- */
 const activeScrollTravel = new WeakMap<HTMLElement, () => void>();
 
-/**
- * Drives `scroller` to the offset `measure` returns, re-measured every frame
- * so a destination that moves while expanded rows are measured is followed.
- *
- * Hand-animated rather than `scrollTo({behavior: 'smooth'})`, because a
- * native smooth scroll is cancelled outright by the first competing
- * `scrollTop` write — and there are two of those here:
- *
- *  - the transcript re-pins to the bottom whenever content grows while the
- *    reader was near the bottom, which is exactly the case here;
- *  - under virtualization the expanded rows are re-measured and every later
- *    row is repositioned, so the destination itself moves.
- *
- * Driving the scroll frame by frame wins against both, and also keeps the
- * transcript out of its near-bottom state so nothing pulls back once the
- * travel finishes. Reduced motion gets the destination, not the journey:
- * still applied over several frames, without easing. A wheel scroll of the
- * reader's own outranks the travel. Returns a cancel function.
- */
-/**
- * Where Fork and Branch cut the transcript for a group: after the selected
- * execution, up to the next prompt or autonomous execution. A wake's head is
- * display-only, so its timer anchors the cut. A compacted prompt turn holds
- * the peer wakes folded into it and shows their replies, so its cut follows
- * its owning timer, the group's last execution (a folded wake, or a Resume
- * after one); everything before that timer is kept too.
- */
 export function forkCutPoint(group: TurnGroup, compacted: boolean): string {
   if (group.userMessage.role !== 'user') return group.timerMessage.id;
   const owner = group.timerMessage.blocks[0];
@@ -235,7 +189,6 @@ export function forkCutPoint(group: TurnGroup, compacted: boolean): string {
     : group.userMessage.id;
 }
 
-/** The evidence entries whose key names one of the rows, in one pass. */
 function ownEvidence<Entry extends { readonly key: string }>(
   evidence: readonly Entry[],
   ownRowIds: readonly string[],
@@ -247,12 +200,6 @@ function ownEvidence<Entry extends { readonly key: string }>(
   });
 }
 
-/**
- * The prompts a wake group's later runs ran under (a Resume of an earlier
- * prompt joins the wake's group): their rows are the wake's, but the approval
- * service names the prompt on their receipts. Every run counts, so a newer
- * run joining the group never drops an earlier one's receipts.
- */
 export function resumedRunPromptIds(
   head: TurnGroup['userMessage'],
   receiptOwnerId: string,
@@ -262,21 +209,10 @@ export function resumedRunPromptIds(
   return runPromptIds.filter((id) => id !== receiptOwnerId);
 }
 const NO_PROMPT_IDS: readonly string[] = [];
-/**
- * The run that owns a group, and how it ended. The head's record is the
- * turn's end: main writes it, keyed by the prompt, and can record a run as
- * failed where its timer says completed (an empty provider completion). It
- * describes the prompt's latest run, so it applies only to the group that
- * run owns: a later run with no prompt owning the turn, or a Resume of the
- * prompt that runs in a later wake's group, leaves the prompt's group its own
- * timer's outcome, and that wake's group takes the record instead.
- */
 export function recordedTurnEnd(
   group: TurnGroup,
   turnOutcome: TurnTimerOutcome | undefined,
-  /** A later run of this group's prompt shows in a wake's group. */
   promptRunsLater = false,
-  /** A wake group owned by its prompt's latest run: the record's prompt. */
   recordPromptId?: string,
 ): { ownerIsHeadRun: boolean; recordedOutcome: TurnTimerOutcome | undefined } {
   const block = group.timerMessage.blocks[0];
@@ -302,24 +238,12 @@ export function recordedTurnEnd(
   };
 }
 type TurnTimerOutcome = 'completed' | 'cancelled' | 'failed';
-/**
- * The files a turn shows. A compacted turn (rows still unloaded before its
- * history cursor) keeps the files its unloaded rows showed from the index,
- * whose span can include wakes folded into the turn. A fully loaded group
- * reads its own rows, plus the indexed files whose evidence names one of
- * them (a row's blocks can still be paged out), so a wake split out of the
- * prompt's span shows its files once, in its own group. `spanFiles` is the
- * file list of the indexed turn whose span holds this group: its own, or
- * for a wake, its prompt's.
- */
 export function turnFilesForGroup(
   transcriptTurn: TranscriptTurnSummary | undefined,
   groupComplete: boolean,
   messages: Parameters<typeof collectTurnFiles>[0],
   spanFiles: TranscriptTurnSummary['files'] = transcriptTurn?.files,
-  /** The group's transcript rows, paged-out ones included. */
   ownRowIds: readonly string[] = messages.map((message) => message.id),
-  /** The span's evidence by encoded row id, built once per page of turns. */
   spanEvidenceByRow?: SpanTurnFiles['evidenceByRow'],
 ): ReturnType<typeof collectTurnFiles> {
   if (transcriptTurn?.before !== undefined) {
@@ -329,17 +253,13 @@ export function turnFilesForGroup(
   }
   const withEvidence = spanFiles?.find((file) => file.evidence);
   if (withEvidence?.evidence === undefined) {
-    // An older index without evidence can't attribute files to rows.
     return transcriptTurn?.files && transcriptTurn.complete && groupComplete
       ? transcriptTurn.files
       : collectTurnFiles(messages, transcriptTurn?.files);
   }
-  // An evidence key is the JSON array [message id, origin, ordinal]: read
-  // its encoded message id once and look it up among this group's rows.
   const evidence = spanEvidenceByRow
     ? ownRowIds.flatMap((id) => spanEvidenceByRow.get(JSON.stringify(id)) ?? [])
     : ownEvidence(withEvidence.evidence, ownRowIds);
-  // The group's own indexed files, as retained records, with their evidence.
   const records = evidence.map((file) => {
     const { key, ...record } = file;
     void key;
@@ -397,7 +317,6 @@ function startScrollTravel(
       1,
       (now - startedAt) / SECTION_SCROLL_DURATION_MS,
     );
-    // easeOutCubic: leaves quickly, settles gently.
     const eased = 1 - (1 - progress) ** 3;
     scroller.scrollTop = from + (to - from) * eased;
     if (progress < 1) {
@@ -410,7 +329,6 @@ function startScrollTravel(
   return cancel;
 }
 
-/** `element`'s offset in `scroller`'s content, stable while it scrolls. */
 function contentOffsetTop(element: HTMLElement, scroller: HTMLElement): number {
   return (
     element.getBoundingClientRect().top -
@@ -419,12 +337,6 @@ function contentOffsetTop(element: HTMLElement, scroller: HTMLElement): number {
   );
 }
 
-/**
- * Brings a turn's tool row into view below the pinned head (the prompt and
- * its turn's header), and focuses its toggle without a second
- * scroll. Leaves focus alone when the reader has moved it elsewhere than the
- * banner or the `control` they used.
- */
 function landOnToolRow(
   row: HTMLElement,
   origin: HTMLElement | null,
@@ -439,12 +351,10 @@ function landOnToolRow(
     const section = row.closest('[data-chat-sticky-section]');
     const scrollerInset =
       Number.parseFloat(window.getComputedStyle(scroller).paddingTop) || 0;
-    // The pinned head holds the prompt and its turn's header.
     const pinnedHead =
       section instanceof HTMLElement ? readStickyUserHeight(section) : 0;
     const overlayInset = scrollerInset + pinnedHead + 8;
     cancelTravel = startScrollTravel(scroller, () => {
-      // A third of the way down, never under the pinned prompt and summary.
       const room = scroller.clientHeight - row.getBoundingClientRect().height;
       return contentOffsetTop(row, scroller) - Math.max(overlayInset, room / 3);
     });
@@ -459,11 +369,6 @@ function landOnToolRow(
   return cancelTravel;
 }
 
-/**
- * A summary banner action's elements: `origin` is the banner (the pinned
- * summary a landing scrolls below), `control` the element the reader used,
- * for focus handoff on landing.
- */
 type SummaryActionHandler = (
   origin: HTMLElement,
   control: HTMLElement | null,
@@ -484,33 +389,22 @@ function DesktopCollapsedTurnSummary({
   memory,
 }: {
   counts: TurnSummaryCounts;
-  /** Blocked, errored and interrupted steps; omitted without metadata. */
   outcomes?: TurnOutcomeCounts;
-  /** How many of the errors a later call of the same kind recovered. */
   recoveredFailed?: number;
-  /** The steps behind `outcomes`, when the turn's rows are loaded. */
   outcomeSteps?: readonly TurnOutcomeStepDetail[];
   isExpanded: boolean;
   onToggle: SummaryActionHandler;
-  /** Lands on an outcome step: the given one, else the first. */
   onJumpToOutcome?: (
     origin: HTMLElement,
     control: HTMLElement | null,
     toolUseId?: string,
   ) => void;
-  /** The turn's user message, used to scope scroll cleanup. */
   userMessageId?: string;
-  /** Clean chat look: the turn's time, for "Worked for 3m 24s". */
   timer?: TurnHeaderTimer;
-  /** Clean chat look: how the turn ended, when not plainly complete. */
   outcome?: TurnTerminalStatus;
-  /** The header renders in its section's sticky head, under the prompt. */
   pinned?: boolean;
-  /** Used N memories, after the outcomes; renders its own "·" or not. */
   memory?: (leadingSeparator: boolean) => ReactNode;
 }): JSX.Element {
-  // The work header owns the disclosure toggle.
-
   const headerRef = useRef<HTMLButtonElement>(null);
   const banner = (): HTMLElement | null => headerRef.current;
   useEffect(() => {
@@ -521,9 +415,6 @@ function DesktopCollapsedTurnSummary({
       if (scroller instanceof HTMLElement) activeScrollTravel.get(scroller)?.();
     };
   }, [userMessageId]);
-
-  // Clean chat look: the turn's header, "Worked for 3m 24s", opens the
-  // steps; what they did reads as words on hover.
 
   const stepCounts = turnStepCounts(counts);
 
@@ -539,31 +430,9 @@ function DesktopCollapsedTurnSummary({
     if (!(section instanceof HTMLElement)) return;
     if (!(scroller instanceof HTMLElement)) return;
 
-    // Expanding inserts the turn's steps above whatever the reader was
-    // looking at, so without this the prompt they just opened scrolls out
-    // of view. Travel to its section head at the top of the scrollport
-    // (where it also becomes the pinned header). When the turn has a
-    // blocked or failed step, landing on it takes over from here.
-    //
-    // The offset is computed explicitly rather than via `scrollIntoView` —
-    // the section's head is `position: sticky`, so scrollIntoView targets
-    // the pinned box instead of the section's real top and lands short.
-    // The scrollport's own top padding is the resting gap above the first
-    // item. Landing on the section's raw offset scrolls that padding away,
-    // which pins the banners one notch higher than they sit at rest and
-    // closes the gap between the last banner and the content under it —
-    // the same turn then reads tighter after the travel than it does
-    // anywhere else. Stopping the padding short of the edge reproduces the
-    // resting layout exactly.
     const scrollerInset =
       Number.parseFloat(window.getComputedStyle(scroller).paddingTop) || 0;
 
-    // A turn that does not head its section (a watcher-fired follow-up,
-    // or any turn in a virtualized continuation) sits below a section head
-    // that belongs to an earlier prompt. Travelling to the section top
-    // would leave the opened turn far below the viewport, so land the
-    // turn itself just under the pinned head and its 8px gap, the way
-    // `jumpToUserMessage` lands in-flow bubbles.
     const headsSection =
       turnGroup instanceof HTMLElement &&
       section.querySelector(
@@ -585,8 +454,6 @@ function DesktopCollapsedTurnSummary({
     ? (toolUseId?: string): void => {
         const origin = banner();
         if (!origin) return;
-        // Read before the tooltip closes: a tooltip entry then leaves
-        // focus on the document, the outcome button keeps it.
         const active = document.activeElement;
         onJumpToOutcome(
           origin,
@@ -601,7 +468,6 @@ function DesktopCollapsedTurnSummary({
       recoveredFailed={recoveredFailed}
       outcomeSteps={outcomeSteps}
       onJumpToOutcome={jumpToOutcome}
-      // Right after the header's chevron: no "·" before the words.
       leadingSeparator={false}
     />
   ) : undefined;
@@ -638,13 +504,6 @@ function DesktopCollapsedTurnSummary({
   );
 }
 
-// ---------------------------------------------------------------------------
-// Reverted-turn wrapper — module-level so its component identity is stable
-// across re-renders (an inline definition would create a new component type
-// per render, forcing React to unmount/remount its children — see
-// CLAUDE.md "Performance Patterns").
-// ---------------------------------------------------------------------------
-
 function RevertedTurnWrapper({
   children,
 }: {
@@ -652,10 +511,6 @@ function RevertedTurnWrapper({
 }): JSX.Element {
   return <RevertedTurnSurface>{children}</RevertedTurnSurface>;
 }
-
-// ---------------------------------------------------------------------------
-// Turn group renderer
-// ---------------------------------------------------------------------------
 
 const TurnGroupContent = memo(function TurnGroupContent({
   transcriptTurn,
@@ -679,6 +534,7 @@ const TurnGroupContent = memo(function TurnGroupContent({
   group,
   outputlessAutoResume,
   pendingTimer = false,
+  submittedAt,
   starting = false,
   startingSetup,
   waitingForApproval = false,
@@ -703,42 +559,17 @@ const TurnGroupContent = memo(function TurnGroupContent({
   revealRequest,
 }: {
   transcriptTurn?: TranscriptTurnSummary;
-  /**
-   * Files of the indexed turn whose span holds a wake's group (its prompt's
-   * turn); a group with its own indexed turn reads that turn's files.
-   */
   spanFiles?: TranscriptTurnSummary['files'];
-  /** The group's transcript rows, including rows grouping drops while paged out. */
   ownRowIds?: readonly string[];
-  /** The prompts this group's runs ran under, from their timers. */
   runPromptIds?: readonly string[];
-  /** Those prompts' indexed denials, for receipts on a page not loaded yet. */
   indexedRunDenials?: readonly string[];
-  /** A later run of this prompt (a Resume after a wake) shows in a wake's group. */
   promptRunsLater?: boolean;
-  /**
-   * For a wake group whose owning run is a prompt's latest (a Resume after
-   * the wake), the prompt its recorded end and restart mark are filed under.
-   */
   recordPromptId?: string;
-  /** A wake's span evidence by encoded row id (see `spanTurnFiles`). */
   spanEvidenceByRow?: SpanTurnFiles['evidenceByRow'];
-  /**
-   * The indexed turn whose span holds this group when it has none of its own
-   * (a tools-loaded continuation, in its prompt's span). Pages only.
-   */
   historyTurn?: TranscriptTurnSummary;
-  /** The diff shows on a later group of the prompt (its continuation). */
   hideTurnDiffSummary?: boolean;
-  /** The prompt a continuation's diff and Undo belong to. */
   resetTurnId?: string;
-  /** This prompt's tools-loaded continuation still runs in its session. */
   continuationActive?: boolean;
-  /**
-   * Loads the owning turn's missing history page. Receives the turn's user
-   * message id so the list can hand every row the same stable callback
-   * instead of a per-row closure that would defeat this component's memo.
-   */
   onLoadHistory?: (userMessageId: string) => void | Promise<void>;
   searchMessageId?: string;
   historyLoading?: boolean;
@@ -748,36 +579,16 @@ const TurnGroupContent = memo(function TurnGroupContent({
   group: TurnGroup;
   outputlessAutoResume?: boolean;
   pendingTimer?: boolean;
-  /**
-   * The turn is a just-submitted first send: until its first visible output
-   * or a finished timer it shows the shared "Starting…" status instead of the
-   * working header and timer.
-   */
+  submittedAt?: number;
   starting?: boolean;
-  /**
-   * With `starting`: the chat's worktree is still being set up, so the status
-   * reads "Setting up this chat's copy of <project>" with its clock.
-   */
   startingSetup?: TurnStartingSetup;
-  /**
-   * The owning chat has a pending tool approval. The list sets it only on
-   * the latest turn, so historical turns keep a stable prop; it pauses this
-   * turn's timer only while the turn is unfinished.
-   */
   waitingForApproval?: boolean;
   chatPendingQuestions: PendingQuestion[];
   turnDiff?: TurnDiffData;
   appliedMemory?: AppliedOrgMemoryTurn;
-  /** Still drives turn-diff summary placement even when another turn owns fork actions. */
   isLastTurnGroup: boolean;
   isLastForkableTurnGroup: boolean;
   onResetToPoint?: (userMessageId: string) => Promise<void>;
-  /**
-   * True when this turn's code changes have been rolled back by a later
-   * `revert_info` marker in the transcript. Renders the whole turn with a
-   * faded + bordered treatment so the reverted attempt is visually
-   * distinguishable from active history.
-   */
   isReverted?: boolean;
   targetOverride?: { projectId: string; worktreeId: string; chatId: string };
   hideBranchActions?: boolean;
@@ -785,33 +596,11 @@ const TurnGroupContent = memo(function TurnGroupContent({
   suppressActiveForkAction?: boolean;
   invocableMentionIndex?: InvocableMentionIndex | null;
   filePathMentionIndex?: FilePathMentionIndex | null;
-  /**
-   * What the turn's box lists, live or finished: its capability tiles and
-   * the runs placed in it. Runs the composer's background drawer lists are
-   * placed in no turn, and each other run in one (`placeAgentActivity`,
-   * CAN-4690).
-   */
   agentArtifacts?: readonly AgentArtifactReceiptV1[];
-  /**
-   * True when the transcript list hoisted this turn's user message into a
-   * sticky section header and renders it there itself. The group then skips
-   * its own user bubble so the message appears exactly once, and renders its
-   * "Working for" / "Worked for" header into the head's slot under that
-   * prompt (`StickyTurnHeaderPortal`), so the two pin as one box. Never
-   * combined with `isReverted` — reverted turns keep their internal
-   * collapsed rendering and are not hoisted. Other turns in the section
-   * (watcher-fired follow-ups) keep their header in place.
-   */
   hideUserMessage?: boolean;
   forceExpandedUserMessage?: boolean;
-  /** Transcript-supplied click-to-jump handler for this turn's user bubble. */
   onJumpToMessage?: (element: HTMLElement) => void;
-  /** Brings a wake's spawning tool call (or its prompt) into view. */
   onShowSpawningCall?: (target: SpawningCallTarget) => void;
-  /**
-   * Opens this turn and the step row holding `messageId` so the host can
-   * bring that message into view. A new object for each request.
-   */
   revealRequest?: { messageId: string };
 }): JSX.Element {
   const forkTab = useChatStore((s) => s.forkTab);
@@ -847,8 +636,6 @@ const TurnGroupContent = memo(function TurnGroupContent({
   const { chatTabFork, chatTaskFork } = useScopeCapabilities({
     projectId: selectedWorktreeProjectId ?? '',
   });
-  // This turn's chat. Its selectors run only when this chat's tab changes,
-  // never for another chat's commit.
   const chatTarget = useMemo(
     (): ChatRenderTarget | null =>
       chatId !== undefined &&
@@ -871,16 +658,6 @@ const TurnGroupContent = memo(function TurnGroupContent({
     turnFiles,
     group.isComplete,
   );
-  const modelRoutingStartedAt = useChatTabRenderState(chatTarget, ({ tab }) =>
-    hasRoutingTarget ? tab?.modelRoutingStartedAt : undefined,
-  );
-  // The model Auto picked for this turn, recorded by main per user message.
-  const autoRoutedModel = useChatTabRenderState(chatTarget, ({ tab }) =>
-    hasRoutingTarget
-      ? tab?.autoRoutedModels?.[group.userMessage.id]
-      : undefined,
-  );
-  // Main files a run's end and restart mark by its prompt.
   const recordKey = recordPromptId ?? group.userMessage.id;
   const turnOutcome = useChatTabRenderState(
     chatTarget,
@@ -888,32 +665,12 @@ const TurnGroupContent = memo(function TurnGroupContent({
       tab?.turnEnds?.[recordKey]?.outcome ??
       tab?.unacceptedTurnEnds?.[recordKey],
   );
-  // Main records each turn a restart cut off, keyed by its own prompt, so a
-  // turn that resumed or started afterwards never inherits it.
   const turnInterrupted = useChatTabRenderState(
     chatTarget,
     ({ tab }) => tab?.interruptedTurns?.[recordKey] !== undefined,
   );
-  const [showChoosingModel, setShowChoosingModel] = useState(false);
 
   const groupToolCalls = useGroupToolCalls();
-  useEffect(() => {
-    if (modelRoutingStartedAt === undefined) {
-      setShowChoosingModel(false);
-      return;
-    }
-    const remaining = Math.max(0, 250 - (Date.now() - modelRoutingStartedAt));
-    const timeout = window.setTimeout(
-      () => setShowChoosingModel(true),
-      remaining,
-    );
-    return (): void => window.clearTimeout(timeout);
-  }, [modelRoutingStartedAt]);
-  // Threaded down to `ChatMessageItem` → `ChatBlockRenderer` → `ToolCallBlock`
-  // and used locally for the collapsed-turn summary chip so the shared
-  // plan/review comment tools (`RespondToComment`, `GetReviewComments`) get
-  // the code-flavored icon in a Code Review sidecar chat instead of the Plan
-  // Explore map glyph (see `ToolDisplayScope`).
   const isCodeReviewChat =
     selectedWorktreeProjectId === CODE_REVIEW_CHAT_PROJECT_ID;
   const forkTarget = targetOverride
@@ -935,27 +692,15 @@ const TurnGroupContent = memo(function TurnGroupContent({
       };
     }),
   );
-  // Share-session state for the completed-turn Share button. Reuse the
-  // composer view's idle/session fields so the guard stays consistent across
-  // both surfaces.
   const shareTabState = useChatTabRenderState(
     chatTarget,
     useShallow(({ tab }) => {
       if (!tab || tab.kind === 'file') {
         return null;
       }
-      const composerView = toActiveComposerView(tab);
-      return {
-        title: composerView.title,
-        hasMessages: composerView.hasStartedSession,
-        busy: composerView.shareSessionBusy,
-        sharedRun: composerView.sharedRun,
-      };
+      return toChatShareState(tab);
     }),
   );
-  // Read-only scopes keep the transcript and
-  // drop every footer control that forks, branches, shares, rates, comments
-  // on, watches or rewinds a turn.
   const readOnly = useWorkspaceIsReadOnly();
   const canBranch =
     !readOnly &&
@@ -963,12 +708,7 @@ const TurnGroupContent = memo(function TurnGroupContent({
     selectedWorktreeProjectId !== undefined &&
     !isCoworkChatTarget(selectedWorktreeProjectId);
   const [collapsed, setIsCollapsed] = useTurnCollapse(group.isComplete);
-  // A search hit opens the turn without changing its saved state, until the
-  // person folds it again: their click wins over the hit that opened it.
   const [searchFoldedFor, setSearchFoldedFor] = useState<string>();
-  // A fold lasts only for the hit it was made on: moving to another hit, or
-  // closing the search, forgets it, so coming back to this hit opens the
-  // turn again.
   const [foldSearchId, setFoldSearchId] = useState(searchMessageId);
   if (foldSearchId !== searchMessageId) {
     setFoldSearchId(searchMessageId);
@@ -980,7 +720,6 @@ const TurnGroupContent = memo(function TurnGroupContent({
       : collapsed;
   const [progressiveMessageTick, setProgressiveMessageTick] = useState(0);
   const userMessageId = group.userMessage.id;
-  // A tools-loaded continuation runs under its prompt; its receipts name it.
   const receiptOwnerId =
     continuationPromptId(group.userMessage) ?? userMessageId;
   const progressivelyMountedMessageIdsRef = useRef<Set<string>>(new Set());
@@ -989,12 +728,8 @@ const TurnGroupContent = memo(function TurnGroupContent({
     progressiveTurnIdRef.current = userMessageId;
     progressivelyMountedMessageIdsRef.current.clear();
   }
-  // Latest-ref so the refresh effect below keys on transcript state only. A
-  // parent re-rendering during a streaming turn may hand this row a new
-  // callback identity; that must not re-request the same history page.
   const onLoadHistoryRef = useRef(onLoadHistory);
   onLoadHistoryRef.current = onLoadHistory;
-  // The turn this group pages through: its own, or the span that holds it.
   const pagingTurn = transcriptTurn ?? historyTurn;
   const pagingTurnId = pagingTurn?.id ?? userMessageId;
   const loadHistory = useCallback(
@@ -1002,8 +737,6 @@ const TurnGroupContent = memo(function TurnGroupContent({
     [pagingTurnId],
   );
   useEffect(() => {
-    // A resumed, partially loaded turn can finish while this view is open.
-    // Refresh its completed preview/counts once; keep already inspected rows.
     if (
       group.isComplete &&
       transcriptTurn?.complete === false &&
@@ -1019,12 +752,6 @@ const TurnGroupContent = memo(function TurnGroupContent({
     historyError,
     loadHistory,
   ]);
-  // Landing (CAN-4810, CAN-5056): an explicit expand of a turn with a
-  // blocked or errored step, or a click on its outcome or a tooltip entry,
-  // reveals that step's row, focuses its toggle and rings it. The request
-  // outlives the history load and the expanded rows' mount; collapsing,
-  // another request, the reader acting elsewhere, or its deadline ends it.
-  // Each request is a fresh object, so a repeated jump lands again.
   const [landing, setLanding] = useState<{
     origin: HTMLElement;
     control: HTMLElement | null;
@@ -1044,8 +771,6 @@ const TurnGroupContent = memo(function TurnGroupContent({
   useEffect(() => {
     if (isCollapsed) landingTravel.current?.();
   }, [isCollapsed]);
-  // The step a landing revealed; its folded step group stays open until the
-  // turn collapses, since a forced open would otherwise close again.
   const [revealMessageId, setRevealMessageId] = useState<string | undefined>();
   const toggleCollapsed = (): void => {
     const request = ++expansionRequest.current;
@@ -1058,9 +783,6 @@ const TurnGroupContent = memo(function TurnGroupContent({
     if (!isCollapsed) setRevealMessageId(undefined);
     progressivelyMountedMessageIdsRef.current.clear();
     if (isCollapsed && pagingTurn?.before !== undefined && onLoadHistory) {
-      // Install the initial lazy page while the turn is still collapsed. The
-      // subsequent expansion then uses the existing section-head scroll; it
-      // must not be mistaken for an infinite-scroll prepend above the viewport.
       expansionPending.current = true;
       const finish = (): void => {
         if (expansionRequest.current !== request) return;
@@ -1071,8 +793,6 @@ const TurnGroupContent = memo(function TurnGroupContent({
       void Promise.resolve()
         .then(loadHistory)
         .then(finish, (): void => {
-          // The existing history error control owns retry. Open the section
-          // without landing rather than leaving an unhandled rejection.
           if (expansionRequest.current !== request) return;
           setLanding(null);
           finish();
@@ -1089,9 +809,6 @@ const TurnGroupContent = memo(function TurnGroupContent({
   const [isRevertedCollapsed, setIsRevertedCollapsed] = useState(isReverted);
   const prevRevertedRef = useRef(isReverted);
 
-  // When a turn newly transitions to reverted (a later marker covered it),
-  // collapse it. Doesn't auto-expand if the turn becomes un-reverted, which
-  // shouldn't happen in normal flow but is a defensive default.
   useEffect(() => {
     if (!prevRevertedRef.current && isReverted) {
       setIsRevertedCollapsed(true);
@@ -1099,10 +816,6 @@ const TurnGroupContent = memo(function TurnGroupContent({
     prevRevertedRef.current = isReverted;
   }, [isReverted]);
 
-  // Opened as saved state, so the person can collapse the turn again. A
-  // reverted turn's fold opens too: a reveal shows the message it names. A
-  // request naming the turn's own head row (CAN-9098) opens only the fold;
-  // the head shows whether or not the turn's steps are collapsed.
   useLayoutEffect(() => {
     if (!revealRequest) return;
     if (revealRequest.messageId !== userMessageId) setIsCollapsed(false);
@@ -1113,8 +826,6 @@ const TurnGroupContent = memo(function TurnGroupContent({
     useMemo(() => {
       if (transcriptTurn?.before === undefined)
         return splitFinalMessages(group.assistantMessages);
-      // A sparse preview can omit the tool row separating a question from the
-      // final response. Keep the selection computed from the complete turn.
       const finalIds = new Set(transcriptTurn.finalMessageIds);
       return {
         finalMessages: group.assistantMessages.filter((message) =>
@@ -1127,10 +838,6 @@ const TurnGroupContent = memo(function TurnGroupContent({
       };
     }, [group.assistantMessages, transcriptTurn]);
 
-  // Summary counts include both intermediate and trailing tool messages
-  // since both are hidden when collapsed. A paged turn shows the counts its
-  // index projected for the whole turn, so its loaded rows (hundreds, on the
-  // long turn a chat opens to) are not counted for a result nobody reads.
   const projectedSummary =
     transcriptTurn?.before !== undefined ? transcriptTurn.summary : undefined;
   const summary = useMemo(
@@ -1140,12 +847,6 @@ const TurnGroupContent = memo(function TurnGroupContent({
     [projectedSummary, intermediateMessages, trailingToolMessages],
   );
 
-  // Outcomes count the same steps as the summary; receipts may sit on any
-  // message of the turn, including a system notice beside the final answer.
-  // A complete turn's own rows can be loaded while its delayed receipt is
-  // omitted elsewhere. Merge projected denial IDs with loaded receipts so
-  // newer live denials still apply. Without those IDs, retain the projection;
-  // a sparse page also needs its full-turn counts. Missing metadata is unknown.
   const projectedDeniedToolUseIds = transcriptTurn?.deniedToolUseIds;
   const resumedPromptIds = useMemo(
     () => resumedRunPromptIds(group.userMessage, receiptOwnerId, runPromptIds),
@@ -1180,17 +881,12 @@ const TurnGroupContent = memo(function TurnGroupContent({
       ]),
     [group.assistantMessages, receiptOwnerId, deniedToolUseIds],
   );
-  // Settled only on an authoritative completion stamp; a turn that merely
-  // went quiet keeps its unresolved calls pending.
   const turnSettled =
     group.isComplete &&
     group.timerMessage.blocks.some(
       (block) =>
         block.type === 'turn_timer' && typeof block.completedAt === 'number',
     );
-  // The tooltip's steps, from fully loaded rows only: a paged turn's
-  // tooltip says its counts instead. A paged turn's missing results may be
-  // on another page, so they are no evidence of an interruption.
   const pagedTurn = transcriptTurn?.before !== undefined;
   const outcomeEvidence = useMemo(
     () => ({ settled: turnSettled, resultsComplete: !pagedTurn }),
@@ -1200,7 +896,6 @@ const TurnGroupContent = memo(function TurnGroupContent({
     transcriptTurn?.before !== undefined ||
     (transcriptTurn?.complete === true &&
       projectedDeniedToolUseIds === undefined);
-  // Likewise computed only for a turn that does not show projected outcomes.
   const computedOutcomes = useMemo(
     () =>
       usesProjectedOutcomes
@@ -1225,8 +920,6 @@ const TurnGroupContent = memo(function TurnGroupContent({
   const outcomes = usesProjectedOutcomes
     ? transcriptTurn?.outcomes
     : computedOutcomes;
-  // Errors a later call of the same kind recovered, from the same source as
-  // `outcomes`. A summary saved before this count existed has none.
   const computedRecoveredFailed = useMemo(
     () =>
       usesProjectedOutcomes || !computedOutcomes?.failed
@@ -1252,7 +945,6 @@ const TurnGroupContent = memo(function TurnGroupContent({
   const recoveredFailed = usesProjectedOutcomes
     ? transcriptTurn?.recoveredFailed
     : computedRecoveredFailed;
-  // Most turns have no outcome to list.
   const hasOutcomes = hasTurnOutcomes(outcomes);
   const outcomeSteps = useMemo(
     () =>
@@ -1276,9 +968,6 @@ const TurnGroupContent = memo(function TurnGroupContent({
       outcomeEvidence,
     ],
   );
-  // The step a landing aims at: the requested one when it is loaded, else
-  // the first blocked one in transcript order, else the first errored one,
-  // else the first interrupted one, among the rows loaded so far.
   const landingStep = useMemo(() => {
     if (landing === null) return undefined;
     const steps = getTurnOutcomeSteps(
@@ -1293,9 +982,6 @@ const TurnGroupContent = memo(function TurnGroupContent({
         ? undefined
         : steps.find((candidate) => candidate.toolUseId === landing.toolUseId);
     if (requested === undefined && usesProjectedOutcomes) {
-      // A sparse tail cannot establish the first affected step unless all
-      // outcomes of the preferred kind are present. Keep section-head focus
-      // rather than landing on a later failure or a later blocked row.
       const kind = outcomes?.blocked
         ? 'blocked'
         : outcomes?.failed
@@ -1341,13 +1027,11 @@ const TurnGroupContent = memo(function TurnGroupContent({
     if (landingMessageId !== undefined) setRevealMessageId(landingMessageId);
   }, [landingMessageId]);
   useEffect(() => {
-    // A row reused for another turn starts without its predecessor's landing.
     setLanding(null);
     setRevealMessageId(undefined);
   }, [userMessageId]);
   useEffect(() => {
     if (landing === null) return;
-    // The reader acting anywhere outranks a landing still waiting for its row.
     const cancel = (): void => setLanding(null);
     document.addEventListener('pointerdown', cancel, true);
     document.addEventListener('keydown', cancel, true);
@@ -1368,8 +1052,6 @@ const TurnGroupContent = memo(function TurnGroupContent({
       setLanding({ origin, control });
     }
   };
-  // Clicking the outcome or a tooltip entry: a collapsed turn expands (and
-  // loads) first; an open one keeps its state and lands again.
   const jumpToOutcome = (
     origin: HTMLElement,
     control: HTMLElement | null,
@@ -1384,8 +1066,6 @@ const TurnGroupContent = memo(function TurnGroupContent({
     intermediateMessages.length > 0 ||
     trailingToolMessages.length > 0;
 
-  // Pre-compute whether any final message has visible (non-task-mgmt) content,
-  // so we don't recompute inside the .map() on every render.
   const hasVisibleFinalContent = useMemo(
     () =>
       finalMessages.some(
@@ -1399,18 +1079,16 @@ const TurnGroupContent = memo(function TurnGroupContent({
     [finalMessages],
   );
 
-  // Bot proposals that wait for an answer keep their row (CAN-8163).
-  // Started work keeps its card in view too, and so does a Bot's Decided
-  // row with its Override (CAN-10156), and a held call's "Waiting for you"
-  // row (CAN-10159).
   const botsEnabled = useLabsExperimentEnabled(BOTS_EXPERIMENT_ID);
-  // One card per task in this turn (CAN-10391): read from all of its
-  // messages, whatever the fold shows, so folding never changes which call
-  // holds the card.
   const workCardFolds = useWorkCardFolds(group.assistantMessages, botsEnabled);
-  const keepsOwnRow = useBotApprovalRows(
-    useBotDecisionRows(
-      useWorkStartRows(useBotProposalRows(chatId), workCardFolds),
+  const keepsOwnRow = useClaudeLoginRows(
+    isLastTurnGroup,
+    useBotApprovalRows(
+      useBotWorkRows(
+        useBotDecisionRows(
+          useWorkStartRows(useBotProposalRows(chatId), workCardFolds),
+        ),
+      ),
     ),
   );
   const needsCollapsedMessages =
@@ -1418,10 +1096,6 @@ const TurnGroupContent = memo(function TurnGroupContent({
     (isCollapsed ||
       (searchMessageId === undefined &&
         group.assistantMessages.length >= PROGRESSIVE_TURN_MESSAGE_THRESHOLD));
-  // While this turn holds the active Read aloud key (`readAloudHolders`),
-  // neither its fold nor its reverted bar takes the message being read off
-  // the screen, so its Stop stays while it plays; once the reading ends,
-  // the fold drops a steer like any other step and the bar folds again.
   const voice = useVoiceFeatures();
   const readAloudItems = useMemo(() => readAloudHolders([group]), [group]);
   const readingKey = useReadAloudActiveKey(
@@ -1452,9 +1126,6 @@ const TurnGroupContent = memo(function TurnGroupContent({
     });
     const retainedQuestionIds = new Set(
       chatPendingQuestions
-        // Answer reservation is optimistic. Keep its component mounted until
-        // the card finishes submission, so rollback retains input and errors.
-        // Settled answered cards render nothing themselves.
         .filter((question) => question.dismissedAt === undefined)
         .map((question) => question.requestId),
     );
@@ -1487,9 +1158,6 @@ const TurnGroupContent = memo(function TurnGroupContent({
     group.assistantMessages.length >= PROGRESSIVE_TURN_MESSAGE_THRESHOLD;
 
   const renderedVisibleMessages = useMemo(() => {
-    // Mounted IDs live in a ref so admitting a batch does not itself force an
-    // extra commit. The revision invalidates this memo on the next animation
-    // frame after that ref has been populated.
     void progressiveMessageTick;
     if (!progressiveMountEligible) return visibleMessages;
     const retainedIds = new Set(
@@ -1528,8 +1196,6 @@ const TurnGroupContent = memo(function TurnGroupContent({
       !keepsToolRow(msg, keepsOwnRow),
     [isCollapsed, finalMessages, readingMessageId, keepsOwnRow],
   );
-  // The turn's rows in render order: a message segment is a row, and a step
-  // group between rows ends any work card stack (see `work-card-stack.ts`).
   const workCardRows = useMemo(
     () =>
       botsEnabled
@@ -1549,16 +1215,11 @@ const TurnGroupContent = memo(function TurnGroupContent({
     botsEnabled,
     workCardFolds,
   );
-  // The body's rows as drawn now, after this turn's fold: back-to-back
-  // agent-sent steers from one sender share a line and a footer. The prompt
-  // above and the rows after the turn are never part of a body run, so the
-  // fold can only change runs it draws itself.
   const agentSentBodyRows = useMemo(
     () => agentSentBodyRowsOf(cleanSegments, rendersVisualOnly),
     [cleanSegments, rendersVisualOnly],
   );
   const renderMessageItem = (msg: DisplayMessage): JSX.Element => {
-    // A reply can split a message across rows. Keep its original block keys.
     const piece = stepPieceOf(msg);
     return (
       <ChatMessageItem
@@ -1584,13 +1245,6 @@ const TurnGroupContent = memo(function TurnGroupContent({
     );
   };
   useEffect(() => {
-    // Wait for the existing lifecycle: the expansion committed, the turn's
-    // history page installed and the expanded rows mounted, progressively
-    // and in order for a large turn, so rows above the target are already in
-    // place when it appears. Each of those re-runs this effect; between them
-    // a bounded frame retry covers rows that mount a frame late, and a turn
-    // that stops making progress gives up. A failed load keeps the
-    // section-head landing.
     if (landing === null || isCollapsed || historyLoading) return;
     if (historyError) {
       setLanding(null);
@@ -1675,44 +1329,24 @@ const TurnGroupContent = memo(function TurnGroupContent({
     visibleMessages.length,
   ]);
 
-  // Reset is eligible only on turns whose snapshot was captured, that
-  // produced visible file changes, AND that haven't already been rolled
-  // back by a later marker — there's nothing to undo on a turn with no
-  // diff stats or on an already-reverted turn (its snapshot is what's
-  // currently checked out), and the action would be confusing.
   const turnEligibleForReset =
     (turnDiff?.treeRefs?.length ?? 0) > 0 &&
     (turnDiff?.files.length ?? 0) > 0 &&
     !isReverted;
-  // Reset to point restores a prompt's start and cuts the transcript after
-  // it, so it needs a prompt: a wake's turn (its head is the wake's display
-  // row, not a user message) has none unless it continues one.
   const hasResetTarget =
     group.userMessage.role === 'user' || resetTurnId !== undefined;
   const userResetHandler =
     !readOnly && onResetToPoint && turnEligibleForReset && hasResetTarget
       ? onResetToPoint
       : undefined;
-  // The clean changes card's Undo asks first, like the prompt's Revert.
   const [undoConfirmOpen, setUndoConfirmOpen] = useState(false);
-  // The header's "Used 3 memories" opens this. It lives here, not in the
-  // control, so the dialog and its unsent feedback survive the live header
-  // giving way to the finished one.
   const [memoryDialogOpen, setMemoryDialogOpen] = useState(false);
-  // Whichever header's "Used 3 memories" is mounted: the dialog's opener
-  // may be gone by the time it closes, so focus returns here.
   const memoryTriggerRef = useRef<HTMLButtonElement>(null);
-  // The reply's Copy button copies the turn's answer, the final messages'
-  // text, or every reply text when there is no final one (CAN-4704). A
-  // person's steer shown among them is never part of it (CAN-10308).
   const replyCopyText = useMemo(
     (): string =>
       turnReplyText(finalMessages) || turnReplyText(group.assistantMessages),
     [finalMessages, group.assistantMessages],
   );
-  // A finished plan turn copies its plan, not its prose, through the same
-  // policy as the web transcript; only reading these blocks is desktop's
-  // (CAN-5354). Each call counts once, in the order the agent made it.
   const planCopy = useMemo((): PlanCopyState | undefined => {
     if (!group.isComplete) return undefined;
     const calls: PlanTurnToolCall[] = [];
@@ -1741,8 +1375,6 @@ const TurnGroupContent = memo(function TurnGroupContent({
       ? undefined
       : planCopyStateFromResolution(resolution);
   }, [group.isComplete, group.assistantMessages]);
-  // The reply is still typing in (Smooth streaming): its Copy and Read aloud
-  // wait, as the timer row's do.
   const textDrawing = useTurnTextDrawing();
   const fallbackCopyAction =
     planCopy !== undefined ? (
@@ -1759,7 +1391,6 @@ const TurnGroupContent = memo(function TurnGroupContent({
         dataTestId="turn-copy-message"
       />
     ) : undefined;
-  // Read aloud reads the reply's prose, even on a plan turn (CAN-8467).
   const readAloudAction =
     group.isComplete && replyCopyText.trim() !== '' ? (
       <TurnReadAloudAction
@@ -1769,18 +1400,23 @@ const TurnGroupContent = memo(function TurnGroupContent({
         chat={routedChatTarget}
       />
     ) : null;
-  const timerBlock =
+  const recordedTimer =
     group.timerMessage.blocks.length === 1 &&
     group.timerMessage.blocks[0].type === 'turn_timer'
       ? group.timerMessage.blocks[0]
       : null;
+  const timerBlock =
+    recordedTimer?.startedAt !== undefined &&
+    submittedAt !== undefined &&
+    !starting &&
+    !group.foldedTimerIds?.length &&
+    submittedAt < recordedTimer.startedAt
+      ? { ...recordedTimer, startedAt: submittedAt }
+      : recordedTimer;
   const isActiveTimer =
     timerBlock !== null &&
     (timerBlock.completedAt === null || timerBlock.completedAt === undefined);
-  // The dock's pending approval pauses only this chat's unfinished turn.
   const waitingForUser = waitingForApproval && isActiveTimer;
-  // Which of this turn's unresolved calls those approvals hold. Only the
-  // waiting turn subscribes; every other turn keeps the empty signal.
   const turnApprovals = useChatStore(
     useShallow((s): readonly ApprovalRequestEvent[] =>
       waitingForUser && !group.isComplete && chatTarget !== null
@@ -1800,12 +1436,9 @@ const TurnGroupContent = memo(function TurnGroupContent({
         : desktopTurnApprovalWait(turnApprovals, group.assistantMessages),
     [turnApprovals, group.assistantMessages],
   );
-  // One pending status from submission to the first visible reply or step.
-  // Auto routing names its own wait, so "Choosing a model…" replaces it.
   const showStarting =
-    starting &&
+    (pendingTimer || starting) &&
     isActiveTimer &&
-    !showChoosingModel &&
     !group.assistantMessages.some(
       (message) =>
         message.role === 'assistant' &&
@@ -1815,12 +1448,7 @@ const TurnGroupContent = memo(function TurnGroupContent({
             : isStartingTurnOutput(block.type, block),
         ),
     );
-  // Running prompt actions retain their live-session rules; every completed
-  // reply, including a background wake, gets its own snapshot actions.
   const promptHead = group.userMessage.role === 'user';
-  // One resolved end for the summary, header and footer, so none of them
-  // says "Completed" for a turn the others call interrupted (see
-  // `recordedTurnEnd`).
   const canonicalOwner = timerBlock?.turnId !== undefined ? timerBlock : null;
   const { ownerIsHeadRun, recordedOutcome } = recordedTurnEnd(
     group,
@@ -1828,8 +1456,6 @@ const TurnGroupContent = memo(function TurnGroupContent({
     promptRunsLater,
     recordPromptId,
   );
-  // A restart that cut off the head's run marks the head interrupted; it
-  // says nothing about a later continuation that owns the turn.
   const ownerInterrupted = ownerIsHeadRun && turnInterrupted;
   const completionStatus = resolveTurnCompletionStatus({
     settled: turnSettled,
@@ -1847,8 +1473,6 @@ const TurnGroupContent = memo(function TurnGroupContent({
       : completionStatus;
   const forksActiveTurn =
     !group.isComplete && (isActiveTimer || continuationActive);
-  // A whole-chat fork into a new task (a cloud chat, CAN-7007) has no fork
-  // point, so it sits on the latest completed turn only.
   const forkOpensItsTask = useStore(cloudCoworkStore, (state) =>
     cloudForkOpensItsTask(selectedWorktreeProjectId ?? '', state.projects),
   );
@@ -1861,15 +1485,11 @@ const TurnGroupContent = memo(function TurnGroupContent({
       ? group.isComplete && !forksActiveTurn && isLastForkableTurnGroup
       : chatTabFork === true &&
         (forksActiveTurn
-          ? // A prompt's run, including a Resume that runs in a wake's turn
-            // (its timer is the prompt's); an autonomous wake's run isn't.
-            (promptHead || canonicalOwner?.userMessageId !== undefined) &&
+          ? (promptHead || canonicalOwner?.userMessageId !== undefined) &&
             sourceSdkSessionId !== undefined &&
             !suppressActiveForkAction
           : group.isComplete &&
             (isLastForkableTurnGroup || hasForkableAssistantContent(group))));
-  // Branch, Share and Run comments act on a local session, so they ride
-  // only with the local fork; a cloud chat's whole-chat fork shows Fork alone.
   const showLocalTurnActions = showForkAction && !forksWholeChat;
   const liveShareCommentActions = useLiveShareCommentActions();
   const cloudForkTarget =
@@ -1888,21 +1508,11 @@ const TurnGroupContent = memo(function TurnGroupContent({
       ? false
       : state.forks[cloudForkKey(cloudForkTarget)]?.status === 'pending',
   );
-  // Note: in raw `source.messages` the turn timer is appended right after
-  // the user message (before any assistant content arrives) — only
-  // `reorderMessagesForDisplay` floats it to the end for rendering. So we
-  // identify the turn for fork/branch truncation by the user message id;
-  // the store cuts up to the next reply boundary.
-  // Wake heads are display-only. Their persisted timer anchors the selected
-  // execution; the store stops before the next prompt or autonomous execution.
   const forkAfterUserMessageId = forkCutPoint(
     group,
     transcriptTurn?.before !== undefined,
   );
 
-  // Watcher (eye) button next to the active-turn fork action. Only shown for a
-  // real worktree chat while its turn is active — a chat-completion watcher can
-  // only be created against a turn that is still running (or held open).
   const canWatch =
     !readOnly &&
     isActiveTimer &&
@@ -1950,17 +1560,6 @@ const TurnGroupContent = memo(function TurnGroupContent({
         }}
       />
     ) : undefined;
-  // Share affordance sits with the fork/branch actions on each substantive
-  // completed reply (its natural "share this finished session" home now that it
-  // has moved out of the composer). Only rendered for a real, non-file chat tab
-  // resolved from the store; enablement (busy/empty) is handled by the control.
-  // Turn-level thumbs up/down (CAN-1521). The `chatId === undefined` check is
-  // the ENTIRE read-only gate: `TranscriptViewer` passes no `chatId` and is the
-  // only consumer behind the audit trail, pipeline step detail, and workflow
-  // run views, so those surfaces are excluded by construction.
-  //
-  // Reverted turns intentionally keep the control — a reverted turn is the
-  // highest-signal thumbs-down there is.
   const feedbackControl =
     !readOnly &&
     group.isComplete &&
@@ -1998,11 +1597,6 @@ const TurnGroupContent = memo(function TurnGroupContent({
       />
     ) : undefined;
 
-  // Comments affordance rides next to the share control, but only once the
-  // session is actually shared as a run (CAN-397) — an unshared session has no
-  // comment surface, so the footer stays exactly as it was.
-  // A live share viewer's Reply (CAN-10119): their next message answers
-  // this turn's reply.
   const liveShareReply = liveShareCommentActions?.reply;
   const liveShareReplyTarget =
     [...group.assistantMessages]
@@ -2034,8 +1628,6 @@ const TurnGroupContent = memo(function TurnGroupContent({
       </Button>
     ) : undefined;
 
-  // Clean chat look: the reply row is Copy, Fork, then "•••" with Branch,
-  // Share (and Run comments) and Good / Bad response, then the time.
   const branchHandler =
     showLocalTurnActions && canBranch && !isActiveTimer && chatId
       ? (): void => {
@@ -2089,10 +1681,6 @@ const TurnGroupContent = memo(function TurnGroupContent({
             forkTab(chatId, forkTarget, { forkAfterUserMessageId });
           }
         : undefined;
-  // Clean chat look: while the turn runs, its watch, fork and auto-archive
-  // actions sit at the end of the "Working for" header, and the row under
-  // the reply holds the live line, so that row keeps one height from the
-  // first frame to the last.
   const cleanLiveActions =
     isActiveTimer &&
     (watcherButton !== undefined ||
@@ -2104,8 +1692,6 @@ const TurnGroupContent = memo(function TurnGroupContent({
         {archiveToggleButton}
       </>
     ) : undefined;
-  // Without grouping, the step still running on screen shimmers itself; the
-  // live line only says "Thinking" while none does.
   const lastShownBlocks =
     renderedVisibleMessages[renderedVisibleMessages.length - 1]?.blocks ?? [];
   const lastShownBlock = lastShownBlocks[lastShownBlocks.length - 1];
@@ -2116,28 +1702,16 @@ const TurnGroupContent = memo(function TurnGroupContent({
       lastShownBlock.type === 'thinking');
   const lastCleanSegment = cleanSegments[cleanSegments.length - 1];
   const liveLineInSteps = !groupToolCalls && lastCleanSegment?.kind === 'steps';
-  // A paused turn is not working, so it shows no "Thinking".
   const turnPaused = isTurnTimerPaused({
     finishedAt: timerBlock?.completedAt,
     pausedAt: timerBlock?.pausedAt,
     resumedAt: timerBlock?.resumedAt,
     waitingForUser,
   });
-  // Compact: one line a run, in the run's own place. The run the turn is
-  // adding to says what the turn does now (and where a held call says it
-  // waits); after a reply the same place reads "Thinking" until the next run
-  // takes it over, so the work never swaps a row under the turn for one
-  // inside it. The row under the turn then holds no line.
   const liveLineAfterSteps =
     groupToolCalls && lastCleanSegment?.kind !== 'steps' && !turnPaused;
-  // A run's line is named by what comes before it, not by its first step, so
-  // the "Thinking" line after a reply and the run that takes its place are
-  // one row: its held words, its wipe and its open state carry over when the
-  // first call arrives.
   const lineKeyAfter = (index: number): string => {
     const before = index === 0 ? undefined : cleanSegments[index - 1];
-    // A message split around its steps shows as several pieces with one id;
-    // the piece's own key tells them apart.
     return `clean-run-after-${
       before === undefined
         ? 'start'
@@ -2147,33 +1721,20 @@ const TurnGroupContent = memo(function TurnGroupContent({
     }`;
   };
   const timerRowHoldsNoLine = groupToolCalls || liveLineInSteps || turnPaused;
-  // In Detailed mode the "Thinking" line stands apart from the steps
-  // and shows only after a quiet moment with none running, so it does not
-  // flash between two quick calls. A wait the host names ("Choosing a
-  // model…") follows "Starting…" at once, so the turn never shows nothing.
   const thinkingDue = useLiveThinkingDue(
     !group.isComplete && !turnPaused && !stepShimmersOnScreen,
   );
   const cleanLiveLine =
     !showStarting &&
     !group.isComplete &&
-    (groupToolCalls
-      ? liveLineAfterSteps
-      : thinkingDue || (showChoosingModel && !stepShimmersOnScreen)) ? (
+    (groupToolCalls ? liveLineAfterSteps : thinkingDue) ? (
       <CleanToolStepGroup
-        // A line of its own after each reply, so the words it held for the
-        // run before never follow it down the turn.
         key={lineKeyAfter(cleanSegments.length)}
         live
-        workingLabel={showChoosingModel ? 'Choosing a model…' : undefined}
         isCodeReviewChat={isCodeReviewChat}
       />
     ) : null;
 
-  // When this turn was rolled back by a later revert_info marker, wrap the
-  // whole turn output in a faded + bordered container so the discarded
-  // attempt reads as inactive without altering the data model. Plain
-  // function so the wrapper component identity is stable across renders.
   const wrapReverted = (children: ReactNode): JSX.Element =>
     isReverted ? (
       <RevertedTurnWrapper>{children}</RevertedTurnWrapper>
@@ -2181,9 +1742,6 @@ const TurnGroupContent = memo(function TurnGroupContent({
       <>{children}</>
     );
 
-  // Reverted turns collapse to a single bar by default — the bad attempt
-  // shouldn't dominate the transcript. The bar shows a preview of the
-  // user's prompt so it's still scannable; click expands the full content.
   const userPromptPreview = useMemo(() => {
     const text = group.userMessage.blocks
       .flatMap((b) => (b.type === 'text' ? [b.text.trim()] : []))
@@ -2194,11 +1752,7 @@ const TurnGroupContent = memo(function TurnGroupContent({
     return text.slice(0, 80).trimEnd() + '…';
   }, [group.userMessage.blocks]);
 
-  // A turn heading its section renders its header under the hoisted prompt,
-  // in the sticky head, so they pin as one box.
   const pinnedHeader = hideUserMessage && !isReverted;
-  // "· Used 3 memories" after the outcomes on the turn's header, live or
-  // finished, so the memories added on send read as part of the turn.
   const memoryCount = appliedMemory?.facts.length ?? 0;
   const memoryAfter =
     memoryCount > 0
@@ -2211,10 +1765,17 @@ const TurnGroupContent = memo(function TurnGroupContent({
           />
         )
       : undefined;
-  // Headers without a chevron say it after their words, behind a "·".
   const memoryControl = memoryAfter?.(true);
   const liveHeader = (
     <TurnWorkHeader
+      key={
+        group.foldedTimerIds?.length
+          ? group.timerMessage.id
+          : group.userMessage.id
+      }
+      starting={showStarting}
+      keepInitialStart={false}
+      setup={startingSetup}
       startedAt={timerBlock?.startedAt}
       finishedAt={null}
       pausedAt={timerBlock?.pausedAt}
@@ -2222,15 +1783,13 @@ const TurnGroupContent = memo(function TurnGroupContent({
       accumulatedPausedDurationMs={timerBlock?.accumulatedPausedDurationMs}
       waitingForUser={waitingForUser}
       live
-      trailing={cleanLiveActions}
+      trailing={showStarting ? undefined : cleanLiveActions}
       outcome={memoryControl}
       pinned={pinnedHeader}
-      dataTestId="turn-work-header"
+      dataTestId={showStarting ? 'turn-starting-status' : 'turn-work-header'}
     />
   );
 
-  // A reverted turn whose message is being read stays open until the reading
-  // stops or ends, even after the person folds its bar.
   const revertedFolded = isRevertedCollapsed && readingKey === null;
   const revertedHeader = isReverted ? (
     <RevertedTurnHeader
@@ -2241,7 +1800,6 @@ const TurnGroupContent = memo(function TurnGroupContent({
   ) : null;
   if (revertedFolded && revertedHeader) return wrapReverted(revertedHeader);
 
-  // The head's slot exists from its first commit, before paint.
   const placeHeader = (header: JSX.Element): ReactNode =>
     pinnedHeader ? (
       <StickyTurnHeaderPortal>{header}</StickyTurnHeaderPortal>
@@ -2267,19 +1825,7 @@ const TurnGroupContent = memo(function TurnGroupContent({
           onShowSpawningCall={onShowSpawningCall}
         />
       )}
-      {/* Clean chat look: the running turn opens with "Working for 28s"; once
-          it is done the folded steps' header reads "Worked for 3m 24s". The
-          header opens a just-submitted first send with "Starting…" instead. */}
-      {showStarting ? (
-        <TurnWorkHeader
-          starting
-          setup={startingSetup}
-          outcome={memoryControl}
-          dataTestId="turn-starting-status"
-        />
-      ) : !group.isComplete ? (
-        placeHeader(liveHeader)
-      ) : null}
+      {showStarting || !group.isComplete ? placeHeader(liveHeader) : null}
 
       {hasIntermediateContent && group.isComplete
         ? placeHeader(
@@ -2299,9 +1845,7 @@ const TurnGroupContent = memo(function TurnGroupContent({
             />,
           )
         : group.isComplete && !showStarting
-          ? // A finished reply-only turn keeps its header, with nothing to
-            // fold, so the hairline and time stay where they were.
-            placeHeader(
+          ? placeHeader(
               <TurnWorkHeader
                 startedAt={timerBlock?.startedAt}
                 finishedAt={timerBlock?.completedAt ?? null}
@@ -2333,18 +1877,12 @@ const TurnGroupContent = memo(function TurnGroupContent({
           />
         )}
 
-      {/* One keyed list keeps question input mounted through turn completion
-          and expand/collapse, while preserving the original message order.
-          Questions never fold into a tool-step group, so they stay keyed at
-          this level. */}
       <WorkCardStackContext.Provider value={workCardSlots}>
         <WorkCardFoldContext.Provider value={workCardFolds}>
           <AgentSentRunsProvider
             rows={agentSentBodyRows}
             messageText={userMessageCopyText}
           >
-            {/* One keyed list, the line after the last reply at its end, so
-              that line is matched with the run that replaces it. */}
             {[...cleanSegments, null].map((segment, index) =>
               segment === null ? (
                 liveLineAfterSteps ? (
@@ -2370,9 +1908,6 @@ const TurnGroupContent = memo(function TurnGroupContent({
                   live={!group.isComplete && index === cleanSegments.length - 1}
                   outcomeEvidence={outcomeEvidence}
                   deniedToolUseIds={cleanDeniedToolUseIds}
-                  workingLabel={
-                    showChoosingModel ? 'Choosing a model…' : undefined
-                  }
                   forceExpanded={segment.messages.some((message) => {
                     const id = stepPieceOf(message).source.id;
                     return (
@@ -2400,8 +1935,6 @@ const TurnGroupContent = memo(function TurnGroupContent({
         </WorkCardFoldContext.Provider>
       </WorkCardStackContext.Provider>
 
-      {/* Placement keeps live runs in the drawer. What the turn made, and
-          its finished runs, list here while it streams and after. */}
       {agentArtifacts.length > 0 ? (
         <DesktopAgentActivitySection
           key={group.userMessage.id}
@@ -2412,7 +1945,6 @@ const TurnGroupContent = memo(function TurnGroupContent({
         />
       ) : null}
 
-      {/* The turn's files appear only once it is done. */}
       {group.isComplete &&
       ((!hideTurnDiffSummary && turnDiff && turnDiff.files.length > 0) ||
         locatedTurnFiles.length > 0) ? (
@@ -2463,9 +1995,7 @@ const TurnGroupContent = memo(function TurnGroupContent({
             waitingForUser={waitingForUser}
             completedAt={timerBlock.completedAt ?? null}
             completionStatus={completionStatus}
-            workingLabel={showChoosingModel ? 'Choosing a model…' : undefined}
             liveLine={timerRowHoldsNoLine ? null : cleanLiveLine}
-            autoRoutedModel={autoRoutedModel}
             watcherButton={watcherButton}
             archiveToggleButton={archiveToggleButton}
             shareButton={moreMenu ? undefined : shareButton}
@@ -2506,16 +2036,6 @@ const TurnGroupContent = memo(function TurnGroupContent({
             filePathMentionIndex={null}
             originChatTabId={chatId}
           />
-          {/*
-            `timerBlock` is null whenever the timer message carries anything
-            other than exactly one `turn_timer` block, and the feedback control
-            normally rides beside `TurnTimer`'s completion stamp. Without
-            this branch a completed turn in that shape would render no thumbs at
-            all, so the control is pinned to its own right-aligned row here and
-            the affordance stays available for every completed turn. The
-            reply's Copy joins it there for the same reason (CAN-4704). Like
-            the timer row's, both stay visible at rest.
-          */}
           {((fallbackCopyAction !== undefined && !textDrawing) ||
             (readAloudAction !== null && !textDrawing) ||
             forkHandler !== undefined ||
@@ -2523,8 +2043,6 @@ const TurnGroupContent = memo(function TurnGroupContent({
             feedbackControl !== undefined ||
             (liveShareReply !== undefined && commentsButton !== undefined)) && (
             <TurnFooterRow variant="actions" data-testid="turn-feedback-row">
-              {/* Like the timer row's, Copy and Read aloud wait until the
-                  reply has finished typing in. */}
               {textDrawing ? null : fallbackCopyAction}
               {textDrawing ? null : readAloudAction}
               {forkHandler ? (
@@ -2551,10 +2069,6 @@ const TurnGroupContent = memo(function TurnGroupContent({
   );
 });
 
-/**
- * One turn of the transcript. The scope lets its footer wait for a reply
- * that is still typing in.
- */
 export function TurnGroupRenderer(
   props: ComponentProps<typeof TurnGroupContent>,
 ): JSX.Element {

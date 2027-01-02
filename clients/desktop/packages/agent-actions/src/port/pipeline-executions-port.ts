@@ -9,13 +9,6 @@ type Action<T extends PipelineExecutionAction['type']> = Extract<
   { type: T }
 >;
 
-/**
- * The backend the pipeline execution actions read and control runs on. The
- * family validates each payload first; the host decides which runs the
- * calling chat reaches (desktop: its task's runs and the global runs it
- * started; cloud: the cloud runs its task started) and answers any other
- * as `not_found`. Each member answers the action's whole response.
- */
 export interface AgentPipelineExecutionsPort<H> {
   list(
     action: Action<

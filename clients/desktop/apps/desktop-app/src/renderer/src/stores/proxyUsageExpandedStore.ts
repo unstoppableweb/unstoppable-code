@@ -1,18 +1,11 @@
 import { create } from 'zustand';
 
-/**
- * Where each account-proxy account's open/folded card in the usage popover
- * is kept, so it survives a restart. A renderer-only UI choice, like the
- * other `canopy.*` keys.
- */
 export const PROXY_USAGE_EXPANDED_STORAGE_KEY =
   'canopy.usagePopover.expandedProxyAccounts';
 
-/** Whether the popover's whole Proxy accounts section is folded. */
 export const PROXY_USAGE_SECTION_COLLAPSED_STORAGE_KEY =
   'canopy.usagePopover.proxyAccountsCollapsed';
 
-/** The accounts shown open, by account-proxy account key. */
 type ExpandedAccounts = Readonly<Record<string, true>>;
 
 function readExpandedAccounts(): ExpandedAccounts {
@@ -36,9 +29,7 @@ function writeExpandedAccounts(expanded: ExpandedAccounts): void {
       PROXY_USAGE_EXPANDED_STORAGE_KEY,
       JSON.stringify(Object.keys(expanded)),
     );
-  } catch {
-    // Storage full or unavailable: the choice still holds for this session.
-  }
+  } catch {}
 }
 
 function readSectionCollapsed(): boolean {
@@ -62,15 +53,11 @@ function writeSectionCollapsed(collapsed: boolean): void {
     } else {
       window.localStorage.removeItem(PROXY_USAGE_SECTION_COLLAPSED_STORAGE_KEY);
     }
-  } catch {
-    // Storage full or unavailable: the choice still holds for this session.
-  }
+  } catch {}
 }
 
 interface ProxyUsageExpandedState {
-  /** Accounts never toggled start folded to their lead meter. */
   readonly expanded: ExpandedAccounts;
-  /** The section starts open. */
   readonly sectionCollapsed: boolean;
   readonly toggle: (accountKey: string) => void;
   readonly toggleSection: () => void;

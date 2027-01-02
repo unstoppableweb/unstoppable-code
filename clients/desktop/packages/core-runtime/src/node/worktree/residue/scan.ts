@@ -40,7 +40,6 @@ export async function scanResidue(
         disk.kind === 'directory' &&
         parsed.key
       ) {
-        // Only probe emptiness. Never walk metadata or checkout content.
         const child = await fs.list(disk.path, budget, 1);
         entry.empty = child.state === 'scanned' && child.entries.length === 0;
         if (child.state !== 'scanned' && child.entries.length === 0)

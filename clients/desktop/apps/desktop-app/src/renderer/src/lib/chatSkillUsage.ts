@@ -8,8 +8,6 @@ import {
 
 const EMPTY: readonly InvocableMentionTarget[] = [];
 
-// The rail section and its "has content" probe ask for the same chat's usage
-// in the same render pass; remember the last answer per message list.
 const cache = new WeakMap<
   readonly ChatMessage[],
   { index: InvocableMentionIndex; usage: readonly InvocableMentionTarget[] }
@@ -29,14 +27,6 @@ function skillNameFromToolInput(input: string): string | null {
   }
 }
 
-/**
- * The skills and commands a chat actually used, in first-use order.
- *
- * Two signals count: a `Skill` tool call, and a skill or command mention the
- * user typed. Assistant prose that merely names a skill does not, and neither
- * does a malformed tool input or a name the inventory cannot resolve. Each
- * inventory row appears once.
- */
 export function collectChatSkillUsage(
   messages: readonly ChatMessage[],
   index: InvocableMentionIndex | null | undefined,

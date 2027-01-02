@@ -17,20 +17,13 @@ import {
 import { stableStringify } from '@canopy/protocol/plans';
 import { CanopyOperationError } from '../../runtime/errors';
 
-/** No named type exists for this union (`packages/protocol/src/canopy-core/common.ts:48`). */
 export type CanopyInterfaceKind = (typeof CANOPY_INTERFACE_KINDS)[number];
 export type InterfaceToolPayload = Readonly<Record<string, CanopyJsonValue>>;
 
 export interface InterfaceLeaseDescriptor {
-  /** Host-made; never taken from an interface's params. */
   readonly leaseId: string;
   readonly surface: InterfaceSurface;
   readonly interfaceKind: CanopyInterfaceKind;
-  /**
-   * Whose windows the lease serves (CAN-5823): absent for this computer's
-   * own, or the device id of a computer driving it by remote control. A call
-   * is served only by a lease of its own audience.
-   */
   readonly audience?: string;
 }
 export interface InterfaceToolScope {
@@ -42,15 +35,11 @@ export interface InterfaceToolCall {
   readonly callId: string;
   readonly toolName: InterfaceToolName;
   readonly input: InterfaceToolPayload;
-  /** Epoch milliseconds. */
   readonly deadlineAt: number;
   readonly scope: InterfaceToolScope;
 }
-/** How core reaches one lease's interface. Supplied by the host that opened the lease. */
 export interface InterfaceToolCallPort {
-  /** Deliver one call. Returns false, or throws, when the interface cannot receive it now. */
   deliver(call: InterfaceToolCall): boolean;
-  /** Best-effort notice that a delivered call ended without its reply. Must not throw; a throw is reported to onError. */
   cancel(callId: string): void;
 }
 export type InterfaceToolOutcome =
@@ -69,17 +58,15 @@ export type InterfaceToolReplyDisposition =
   | 'wrong_lease'
   | 'invalid';
 export interface InterfaceToolAvailability {
-  /** Increments whenever toolNames changes. */
   readonly revision: number;
-  /** Catalog tools with at least one live serving lease of this computer's own windows, sorted. */
   readonly toolNames: readonly InterfaceToolName[];
 }
 export interface InterfaceToolInvokeRequest {
   readonly toolName: InterfaceToolName;
   readonly input: InterfaceToolPayload;
   readonly scope: InterfaceToolScope;
-  /** The audience whose leases may serve the call; absent for this computer's own windows. */
   readonly audience?: string;
+  readonly callId?: string;
   readonly signal?: AbortSignal;
 }
 export interface InterfaceToolDeliveredEvent {
@@ -89,24 +76,16 @@ export interface InterfaceToolDeliveredEvent {
   surface: InterfaceSurface;
   scope: InterfaceToolScope;
 }
-/**
- * Which lease answered a delivered call (CAN-5828). Identifiers and kinds
- * only: never the call's input, its reply or an error message.
- */
 export interface InterfaceToolSettledEvent {
   readonly toolName: InterfaceToolName;
   readonly callId: string;
   readonly leaseId: string;
   readonly surface: InterfaceSurface;
   readonly interfaceKind: CanopyInterfaceKind;
-  /** Absent for this computer's own windows. */
   readonly audience?: string;
   readonly scope: InterfaceToolScope;
-  /** `answered`, or the kind of the failure that settled the call. */
   readonly outcome: 'answered' | CanopyErrorPayload['kind'];
-  /** Epoch milliseconds. */
   readonly deliveredAt: number;
-  /** Epoch milliseconds. */
   readonly settledAt: number;
 }
 export interface InterfaceToolRegistryOptions {
@@ -114,9 +93,7 @@ export interface InterfaceToolRegistryOptions {
   setTimer?: (callback: () => void, delayMs: number) => { cancel(): void };
   newCallId?: () => string;
   onError?: (error: unknown, context: string) => void;
-  /** One line per delivered call; never receives inputs or replies. */
   onDelivered?: (event: InterfaceToolDeliveredEvent) => void;
-  /** Once per delivered call when it settles; never receives inputs or replies. */
   onSettled?: (event: InterfaceToolSettledEvent) => void;
 }
 export const INTERFACE_TOOL_MAX_LEASES = 64;
@@ -198,12 +175,6 @@ const sameNames = (
 ): boolean =>
   left.length === right.length && left.every((name, i) => name === right[i]);
 
-/**
- * Lease-bound interface agent tools (CAN-4131). A host opens a lease for each
- * connected interface and supplies the port that reaches it; the interface
- * registers catalog tools on that lease; core invokes a tool through exactly
- * one serving lease and settles the call only from that lease's reply.
- */
 export class InterfaceToolRegistry {
   private readonly now: () => number;
   private readonly setTimer: NonNullable<
@@ -244,7 +215,6 @@ export class InterfaceToolRegistry {
     this.onSettled = options.onSettled;
   }
 
-  /** Host only. Throws Error('Interface lease already open.') for a live id; CanopyOperationError resource_exhausted past 64 leases. */
   openLease(
     lease: InterfaceLeaseDescriptor,
     port: InterfaceToolCallPort,
@@ -268,7 +238,6 @@ export class InterfaceToolRegistry {
     });
   }
 
-  /** Host only. Atomic: removes every registration and fails every pending call. Returns the released registration count; 0 for an unknown id. */
   endLease(leaseId: string): number {
     const lease = this.leases.get(leaseId);
     if (!lease) return 0;
@@ -284,7 +253,6 @@ export class InterfaceToolRegistry {
     return this.leases.has(leaseId);
   }
 
-  /** For CAN-4127: whether any lease of this computer's own windows is open, registered or not. */
   hasLiveLease(): boolean {
     for (const lease of this.leases.values())
       if (lease.descriptor.audience === undefined) return true;
@@ -368,18 +336,15 @@ export class InterfaceToolRegistry {
     };
   }
 
-  /** This computer's own windows; {@link availableFor} covers a remote audience. */
   available(): InterfaceToolAvailability {
     return this.availability;
   }
 
-  /** Catalog tools a live lease of `audience` serves, sorted (CAN-5823). */
   availableFor(audience: string | undefined): readonly InterfaceToolName[] {
     if (audience === undefined) return this.availability.toolNames;
     return this.toolNamesOf(audience);
   }
 
-  /** Fires once per availability change, after the change. A throwing listener is reported to onError and skipped. */
   onChange(
     listener: (availability: InterfaceToolAvailability) => void,
   ): () => void {
@@ -389,7 +354,6 @@ export class InterfaceToolRegistry {
     };
   }
 
-  /** Never rejects. */
   invoke(request: InterfaceToolInvokeRequest): Promise<InterfaceToolOutcome> {
     const { toolName, input, scope, signal, audience } = request;
     if (signal?.aborted) return Promise.resolve(cancelled());
@@ -433,7 +397,7 @@ export class InterfaceToolRegistry {
         ),
       );
     const serving = lease;
-    const callId = this.newCallId();
+    const callId = request.callId ?? this.newCallId();
     const call: InterfaceToolCall = {
       callId,
       toolName,
@@ -528,7 +492,6 @@ export class InterfaceToolRegistry {
     }
   }
 
-  /** Host only: a reply arrived from the interface holding `leaseId`. */
   reply(
     leaseId: string,
     callId: string,
@@ -555,7 +518,6 @@ export class InterfaceToolRegistry {
     return 'settled';
   }
 
-  /** Ends every lease. Later calls to openLease throw Error('Interface tool registry closed.'). */
   close(): void {
     this.closed = true;
     for (const leaseId of [...this.leases.keys()]) this.endLease(leaseId);

@@ -1,7 +1,3 @@
-// The workflow assistant chat scope the Pipeline Assistant shows (workflow
-// assistant history plan): main resolves the open workflow's or draft's
-// `wf-<uuid>` scope for the owner selected now.
-
 import { create } from 'zustand';
 import {
   PIPELINE_EDITOR_PROJECT_ID,
@@ -29,15 +25,9 @@ export interface WorkflowAssistantBinding {
 }
 
 interface PipelineAssistantScopeState {
-  /** The scope the mounted assistant shows; null until it resolves. */
   readonly scopeId: string | null;
-  /**
-   * The item that scope was resolved for: an edit view's
-   * {@link workflowEditAssistantItemKey}, or {@link LIBRARY_ASSISTANT_ITEM_KEY}.
-   */
   readonly itemKey: string | null;
   readonly binding: WorkflowAssistantBinding | null;
-  /** Bumped when a draft save recovers scope registration after an earlier failure. */
   readonly retryVersion: number;
   readonly setScope: (
     scopeId: string | null,
@@ -67,11 +57,6 @@ interface PromotedWorkflowScopeHandoff {
 
 let pendingPromotedScopeHandoff: PromotedWorkflowScopeHandoff | null = null;
 
-/**
- * Records an in-flight draft-to-saved swap (CAN-8244 phase 02b) so the edit
- * view's assistant keeps its resolved `wf-<uuid>` scope mounted continuously
- * while confirming the promoted locator with main under the same owner.
- */
 export function notePromotedWorkflowScopeHandoff(
   fromItemKey: string,
   toItemKey: string,
@@ -112,17 +97,12 @@ export function clearPromotedWorkflowScopeHandoff(): void {
   pendingPromotedScopeHandoff = null;
 }
 
-/** The Library drawer's item key. */
-export const LIBRARY_ASSISTANT_ITEM_KEY = 'library';
-
-/** An edit view's item key: one per shown workflow, draft or other item. */
 export function workflowEditAssistantItemKey(
   target: WorkflowEditTarget,
 ): string {
   return `edit:${workflowEditKey(target)}`;
 }
 
-/** The resolved binding the editor's mounted assistant actually displays. */
 export function mountedWorkflowAssistantBinding(
   target: WorkflowEditTarget,
 ): WorkflowAssistantBinding | null {
@@ -142,12 +122,10 @@ export function pipelineAssistantTarget(
   return { projectId: PIPELINE_EDITOR_PROJECT_ID, worktreeId: scopeId };
 }
 
-/** The chat store key of a scope's chats. */
 export function pipelineAssistantChatKey(scopeId: string): string {
   return `${PIPELINE_EDITOR_PROJECT_ID}/${scopeId}`;
 }
 
-/** The target the mounted assistant shows, or null before it resolves. */
 export function currentPipelineAssistantTarget(
   edit: WorkflowEditTarget | undefined,
 ): PipelineAssistantTarget | null {
@@ -156,7 +134,6 @@ export function currentPipelineAssistantTarget(
   return binding === null ? null : pipelineAssistantTarget(binding.scopeId);
 }
 
-/** The scope main resolves for a locator and the owner selected now. */
 export async function resolvePipelineAssistantScope(
   locator: WorkflowChatLocator,
   expectedOwner: string = selectedOwnerKey(),
@@ -168,7 +145,6 @@ export async function resolvePipelineAssistantScope(
   return scopeId;
 }
 
-/** The owner this window shows, as main names it. */
 export function selectedOwnerKey(): string {
   return serializeWorkspaceContext(
     useWorkspaceContextStore.getState().state.context,
@@ -198,11 +174,6 @@ export function captureWorkflowOwnerSelection(): {
   };
 }
 
-/**
- * The scope the assistant shows for the item `itemKey`, or undefined while it
- * shows another item's or none: an editor is bound to its own item's scope
- * only.
- */
 export function shownWorkflowScopeIdForItem(
   itemKey: string,
 ): string | undefined {

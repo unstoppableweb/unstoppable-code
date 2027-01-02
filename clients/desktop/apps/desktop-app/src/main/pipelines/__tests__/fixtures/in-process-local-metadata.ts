@@ -17,7 +17,6 @@ import { getDataDir } from '../../../lib/paths';
 import type * as Client from '../../pipeline-local-metadata-client';
 import { pipelineLocalMetadataCodec } from '../../pipeline-local-metadata-store';
 
-/** The daemon service over the test's data root for goldens without a daemon. */
 function service(): ReturnType<typeof createPipelineLocalMetadataService> {
   const store = createPipelineLocalMetadataStore(
     createDaemonPipelineLocalMetadataEnvironment({

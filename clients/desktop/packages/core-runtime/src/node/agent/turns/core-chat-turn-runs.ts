@@ -44,7 +44,6 @@ export const WORKER_AGENT_TURN_CONTROL = 'worker.agent.turn.control';
 export const WORKER_AGENT_TURN_STEER = 'worker.agent.turn.steer';
 
 export interface TurnEventLocal {
-  /** In-process only: the router's persistence acknowledgement for this frame. */
   readonly markPersistenceSettled?: () => void;
 }
 export type TurnEventSink = (
@@ -69,9 +68,7 @@ export interface ChatTurnWaitObserver {
     wait: {
       waitId: string;
       waitKind: WorkerAgentTurnWaitKind;
-      /** What a `question` wait asks, when its worker sent it (CAN-9909 S2). */
       question?: WorkerAgentTurnQuestion;
-      /** What an `approval` wait asks to run (CAN-9909 S3-i). */
       approval?: WorkerAgentTurnApproval;
     },
   ): void;
@@ -79,57 +76,23 @@ export interface ChatTurnWaitObserver {
     run: ChatTurnRunRef,
     wait: { waitId: string; resolution: WorkerAgentTurnWaitResolution },
   ): void;
-  /** What the live turn takes now, on each change (CAN-9909 S1). */
   steering?(run: ChatTurnRunRef, capabilities: ChatSteeringCapabilities): void;
 }
-/** The approval a turn with a launch was admitted against. */
 export interface CoreChatTurnApproval<Admitted> {
-  /** The id the launch carries; the serving host reads the approval by it. */
   admissionId: string;
-  /** The approval authority revision the caller resolved it at. */
   policyRevision: number;
   admitted: Admitted;
-}
-/**
- * A turn the worker serves from its launch (CAN-6995 S1b-2c): the core is
- * its one writer of the accepted marker, and its host-class members cross
- * as data the serving host parses.
- */
-export interface CoreChatTurnServing {
-  readonly hostMembers: unknown;
 }
 export interface CoreChatTurnBeginRequest<Admitted = never> {
   params: WorkerAgentTurnRunParams;
   origin: OperationOrigin;
   owner: OperationOwner;
   transcript: ChatTurnTranscriptPort;
-  /** Required when params carry a launch. */
   approval?: CoreChatTurnApproval<Admitted>;
-  /** Requires a launch, its approval and an accepted writer. */
-  serving?: CoreChatTurnServing;
-  /** A served run's accepted-marker writer, supplied by its dispatch. */
-  acceptedWriter?: ChatTurnAcceptedWriter;
 }
-/**
- * Writes a served turn's accepted marker durably. The core calls it once per
- * run and counts the turn accepted only after it resolves.
- */
-export type ChatTurnAcceptedWriter = (
-  run: ChatTurnRunRef,
-  providerId: string,
-) => Promise<void>;
-export const CORE_CHAT_TURN_SERVING_UNAVAILABLE =
-  'core.chat.turnServingUnavailable';
-/** The host's approval authority: its revision, and the admitted approvals. */
 export interface CoreChatTurnApprovalAuthority<Admitted> {
-  /** The revision of the approval policy that governs this chat. */
   currentRevision(scope: WorkerAgentTurnScope): number;
   readonly admitted: AdmittedTurnApprovals<Admitted>;
-  /**
-   * What a launch whose revision has moved gets: 'refuse' (the default) fails
-   * the turn; 'dispatch-without' dispatches it without the launch or an
-   * admitted approval, so the worker serves it as a turn with no launch.
-   */
   readonly onStaleLaunch?: 'refuse' | 'dispatch-without';
 }
 export const CORE_CHAT_APPROVAL_POLICY_STALE = 'core.chat.approvalPolicyStale';
@@ -151,14 +114,6 @@ function withoutLaunch(
   void launch;
   return rest;
 }
-function turnServingUnavailableError(): CanopyOperationError {
-  return new CanopyOperationError({
-    kind: 'failed_precondition',
-    code: CORE_CHAT_TURN_SERVING_UNAVAILABLE,
-    message: 'This chat turn cannot be served from its launch.',
-    retry: { kind: 'never' },
-  });
-}
 function approvalAdmissionMismatchError(): CanopyOperationError {
   return new CanopyOperationError({
     kind: 'failed_precondition',
@@ -178,22 +133,7 @@ export type CoreChatTurnRunResult =
   | { status: 'cancelled'; ref: ChatTurnRunRef; eventCount: number | null };
 export interface CoreChatTurnRun {
   readonly ref: ChatTurnRunRef;
-  /** Resolves once the parent operation is finished. Never rejects. */
   readonly settled: Promise<CoreChatTurnRunResult>;
-  /**
-   * A served run only: resolves to 'accepted' once the core has written its
-   * accepted marker, or to the run's result if it settles first. Never
-   * rejects.
-   */
-  readonly accepted?: Promise<
-    'accepted' | CoreChatTurnRunResult | CoreChatTurnAcceptFailure
-  >;
-}
-
-/** A served run's accepted marker could not be written. The provider has the prompt and the turn runs on. */
-export interface CoreChatTurnAcceptFailure {
-  readonly status: 'accept_failed';
-  readonly error: unknown;
 }
 
 export const CORE_CHAT_HOST_QUITTING = 'core.chat.hostQuitting';
@@ -262,36 +202,43 @@ interface LiveTurnRun {
   nextSequence: number;
   terminalOutcome: WorkerAgentTurnOutcome | null;
   readonly openWaits: Set<string>;
-  /** The latest `steering` envelope (CAN-9909 S1). */
   steering?: ChatSteeringCapabilities;
   settled: boolean;
-  /** A served run's marker writer; a staged run has none, so its host writes. */
-  readonly writeMarker: ChatTurnAcceptedWriter | null;
-  acceptedWritten: boolean;
-  acceptedWriting: boolean;
-  readonly providerId: string;
-  readonly serving: CoreChatTurnServing | null;
-  /** Settles a served run's `accepted`; the first call wins. */
-  readonly accept: (
-    outcome: 'accepted' | CoreChatTurnRunResult | CoreChatTurnAcceptFailure,
-  ) => void;
 }
 
-/** An attached run's steer: the worker's answer, or its typed refusal. */
 export type ChatTurnAttachedSteer = (
   params: WorkerAgentTurnSteerParams,
 ) => Promise<unknown>;
 
+type AnswerWaitControl = Extract<
+  WorkerAgentTurnControlParams['control'],
+  { kind: 'answerWait' }
+>;
+type TurnWaitEvent = Extract<
+  WorkerAgentTurnEvent,
+  { kind: 'wait_opened' | 'wait_resolved' }
+>;
+
+export interface ChatTurnAttachedWaits {
+  readonly ref: ChatTurnRunRef;
+  readonly answer: (control: AnswerWaitControl) => Promise<unknown>;
+}
+
+export interface ChatTurnWaitAnswer {
+  readonly operation: Pick<
+    LocalWorkerDispatchResult['operation'],
+    'status' | 'error'
+  >;
+  readonly result: unknown;
+}
+
 interface AttachedTurnRun {
   readonly steer: ChatTurnAttachedSteer;
-  /**
-   * One outcome per steer attempt while attached, as the worker keeps them:
-   * other params under the same attempt are refused.
-   */
+  readonly waits?: ChatTurnAttachedWaits;
+  readonly openWaits: Set<string>;
   readonly sent: Map<
     string,
     {
-      /** The params' sha256, never their text. */
       readonly params: string;
       readonly outcome: Promise<{ result: unknown }>;
       settled: boolean;
@@ -300,24 +247,14 @@ interface AttachedTurnRun {
   steering?: ChatSteeringCapabilities;
 }
 
-/**
- * Chat turns as core operations (CAN-4115). Each run is one
- * `core.chat.turn.run` whose `worker.agent.turn.run` child is dispatched
- * through `LocalWorkerExecution`. The worker reports the turn as a closed
- * provider-neutral envelope stream: the core checks its order, forwards each
- * transcript frame unparsed to the chat's transcript writer, tracks waits and
- * settles the run from the terminal envelope, never from a frame's payload.
- */
 export class CoreChatTurnRuns<Admitted = never> {
   private readonly byKey = new Map<string, LiveTurnRun>();
   private readonly byRunId = new Map<string, LiveTurnRun>();
   private readonly byTurn = new Map<string, LiveTurnRun>();
-  /** Begins awaiting admission, by key: their scope and turn key. */
   private readonly reserved = new Map<
     string,
     { readonly scope: WorkerAgentTurnScope; readonly turnKey: string }
   >();
-  /** Runs started outside `begin`, attached for steering (CAN-9909). */
   private readonly attached = new Map<string, AttachedTurnRun>();
   private readonly waitObservers = new Set<ChatTurnWaitObserver>();
   private readonly admitting = new Set<Promise<void>>();
@@ -327,7 +264,6 @@ export class CoreChatTurnRuns<Admitted = never> {
     private readonly options: {
       operations: OperationServicePort;
       localWorker: LocalWorkerExecution;
-      /** Without it, a turn whose params carry a launch is refused. */
       approvals?: CoreChatTurnApprovalAuthority<Admitted>;
       onError?: (error: unknown, context: string) => void;
     },
@@ -358,10 +294,6 @@ export class CoreChatTurnRuns<Admitted = never> {
     }
   }
 
-  /**
-   * Refuses every later begin, waits for the begins already admitting, and
-   * returns the runs still live: the set a quit records before it stops any.
-   */
   async closeAdmission(): Promise<readonly ChatTurnRunRef[]> {
     this.admissionClosed = true;
     await Promise.all(Array.from(this.admitting));
@@ -391,16 +323,9 @@ export class CoreChatTurnRuns<Admitted = never> {
         message: 'This chat turn is already running.',
         retry: { kind: 'never' },
       });
-    if (
-      request.serving &&
-      (!params.launch || !request.approval || !request.acceptedWriter)
-    )
-      throw turnServingUnavailableError();
     let approval = this.checkApproval(request);
     const { signal } = runOptions;
-    // A caller that already stopped gets no operation (CAN-9909 D04a).
     if (signal?.aborted) throw canopyCancelledError(CALLER_STOPPED);
-    // Held until the run is live or its no-start settlement is durable.
     const reservation = { scope, turnKey };
     this.reserved.set(key, reservation);
     try {
@@ -423,13 +348,10 @@ export class CoreChatTurnRuns<Admitted = never> {
         turnId: params.turnId,
         eventNamespace: params.eventNamespace,
       };
-      // Stopped during admission: no approval, live run or dispatch.
-      if (signal?.aborted)
-        return await this.notStarted(ref, request, runOptions);
-      // Admission awaited: a rule saved meanwhile makes the approval stale.
+      if (signal?.aborted) return await this.notStarted(ref, runOptions);
       if (
         approval &&
-        this.dispatchesStaleWithout(request) &&
+        this.dispatchesStaleWithout() &&
         this.isStale(approval, scope)
       )
         approval = null;
@@ -441,20 +363,11 @@ export class CoreChatTurnRuns<Admitted = never> {
         });
         throw refusal;
       }
-      // The approval checks call back synchronously: the final boundary.
       if (signal?.aborted) {
         if (approval)
           this.options.approvals?.admitted.release(approval.admissionId);
-        return await this.notStarted(ref, request, runOptions);
+        return await this.notStarted(ref, runOptions);
       }
-      let accept: LiveTurnRun['accept'] = () => undefined;
-      const accepted = request.serving
-        ? new Promise<
-            'accepted' | CoreChatTurnRunResult | CoreChatTurnAcceptFailure
-          >((resolve) => {
-            accept = resolve;
-          })
-        : undefined;
       const live: LiveTurnRun = {
         key,
         turnKey,
@@ -464,12 +377,6 @@ export class CoreChatTurnRuns<Admitted = never> {
         terminalOutcome: null,
         openWaits: new Set(),
         settled: false,
-        writeMarker: request.serving ? (request.acceptedWriter ?? null) : null,
-        acceptedWritten: false,
-        acceptedWriting: false,
-        providerId: params.providerId,
-        serving: request.serving ?? null,
-        accept,
       };
       this.byKey.set(key, live);
       this.byRunId.set(params.turnRunId, live);
@@ -501,27 +408,20 @@ export class CoreChatTurnRuns<Admitted = never> {
           if (approval)
             this.options.approvals?.admitted.release(approval.admissionId);
           this.release(live);
-          live.accept(result);
           return result;
         });
       void settled.then(() => {
         if (this.byRunId.get(params.turnRunId) === live)
           this.byRunId.delete(params.turnRunId);
       });
-      return { ref, settled, ...(accepted ? { accepted } : {}) };
+      return { ref, settled };
     } finally {
       if (this.reserved.get(key) === reservation) this.reserved.delete(key);
     }
   }
 
-  /**
-   * Settles an admitted run its caller stopped before dispatch: the parent is
-   * finished cancelled and no worker starts. Only a reread that finds it
-   * cancelled reports so; an unconfirmed write propagates.
-   */
   private async notStarted(
     ref: ChatTurnRunRef,
-    request: CoreChatTurnBeginRequest<Admitted>,
     runOptions: { cancelledBy?: string },
   ): Promise<CoreChatTurnRun> {
     const { operations } = this.options;
@@ -544,20 +444,13 @@ export class CoreChatTurnRuns<Admitted = never> {
       ref,
       eventCount: null,
     });
-    return { ref, settled, ...(request.serving ? { accepted: settled } : {}) };
+    return { ref, settled };
   }
 
-  /** A live served run's serving data; null when the run is unknown, settled or staged. */
-  servingFor(turnRunId: string): CoreChatTurnServing | null {
-    return this.byRunId.get(turnRunId)?.serving ?? null;
-  }
-
-  /** The worker side's sink for a live run; null when the run is unknown or settled. */
   sinkFor(turnRunId: string): TurnEventSink | null {
     return this.byRunId.get(turnRunId)?.sink ?? null;
   }
 
-  /** The most recently begun live run of a chat turn, any namespace. */
   findLive(scope: WorkerAgentTurnScope, turnId: string): ChatTurnRunRef | null {
     const turnKey = [
       scope.workspaceId,
@@ -568,10 +461,6 @@ export class CoreChatTurnRuns<Admitted = never> {
     return this.byTurn.get(turnKey)?.ref ?? null;
   }
 
-  /**
-   * The distinct scopes with a live run of `chatId`, any turn: where a turn
-   * cancel looks for the chat besides the search index (CAN-9199 S32a).
-   */
   liveScopesForChat(chatId: string): WorkerAgentTurnScope[] {
     const scopes = new Map<string, WorkerAgentTurnScope>();
     for (const live of this.byKey.values()) {
@@ -579,7 +468,6 @@ export class CoreChatTurnRuns<Admitted = never> {
       if (live.settled || scope.chatId !== chatId) continue;
       scopes.set(`${scope.workspaceId}\u0000${scope.worktreeId}`, scope);
     }
-    // A begin awaiting admission is a run about to start: it counts too.
     for (const { scope } of this.reserved.values()) {
       if (scope.chatId !== chatId) continue;
       scopes.set(`${scope.workspaceId}\u0000${scope.worktreeId}`, scope);
@@ -587,12 +475,6 @@ export class CoreChatTurnRuns<Admitted = never> {
     return [...scopes.values()];
   }
 
-  /**
-   * Whether a begin of this exact chat turn is awaiting ledger admission
-   * (CAN-9199 S32a). It is not live yet, so `findLive` misses it, but it
-   * registers as live with no await once admitted: a turn cancel fences on
-   * both, or it could answer idle while the provider is about to start.
-   */
   isAdmitting(scope: WorkerAgentTurnScope, turnId: string): boolean {
     const turnKey = [
       scope.workspaceId,
@@ -605,10 +487,6 @@ export class CoreChatTurnRuns<Admitted = never> {
     return false;
   }
 
-  /**
-   * One `worker.agent.turn.control` for a live run, recorded as a child of the
-   * run's operation (CAN-9115). Null when the run is unknown or settled.
-   */
   control(
     turnRunId: string,
     control: WorkerAgentTurnControlParams['control'],
@@ -624,34 +502,40 @@ export class CoreChatTurnRuns<Admitted = never> {
     });
   }
 
-  /**
-   * Answers, decides or dismisses one open question or approval wait of a
-   * live run (CAN-9909 S2, S3-i): a `worker.agent.turn.control{answerWait}` child of the run. Its
-   * result is `{ kind: 'answerWait', outcome: 'settled' | 'not_open' }`.
-   * Null when the run is unknown or settled.
-   */
   answerWait(
     turnRunId: string,
     waitId: string,
-    response: Extract<
-      WorkerAgentTurnControlParams['control'],
-      { kind: 'answerWait' }
-    >['response'],
+    response: AnswerWaitControl['response'],
     idempotencyKey: string,
-  ): Promise<LocalWorkerDispatchResult> | null {
-    return this.control(
-      turnRunId,
-      { kind: 'answerWait', waitId, response },
-      idempotencyKey,
-    );
+  ): Promise<ChatTurnWaitAnswer> | null {
+    const control: AnswerWaitControl = {
+      kind: 'answerWait',
+      waitId,
+      response,
+    };
+    const attached = this.byRunId.has(turnRunId)
+      ? undefined
+      : this.attached.get(turnRunId);
+    if (attached?.waits) return this.answerAttached(attached.waits, control);
+    return this.control(turnRunId, control, idempotencyKey);
   }
 
-  /**
-   * A keyed `worker.agent.turn.steer` child of a live run, else null (CAN-9909
-   * S1). An attached run has no operation: its steer goes to its own port
-   * keyed by the attempt, as the worker keys a dispatched one, so one
-   * attempt reaches the provider once whatever the key.
-   */
+  private async answerAttached(
+    waits: ChatTurnAttachedWaits,
+    control: AnswerWaitControl,
+  ): Promise<ChatTurnWaitAnswer> {
+    try {
+      const result = await waits.answer(control);
+      return { operation: { status: 'completed', error: null }, result };
+    } catch (error) {
+      if (!(error instanceof CanopyOperationError)) throw error;
+      return {
+        operation: { status: 'failed', error: error.payload },
+        result: undefined,
+      };
+    }
+  }
+
   steer(
     turnRunId: string,
     steer: Omit<WorkerAgentTurnSteerParams, 'turnRunId'>,
@@ -675,7 +559,6 @@ export class CoreChatTurnRuns<Admitted = never> {
     attached: AttachedTurnRun,
     params: WorkerAgentTurnSteerParams,
   ): Promise<{ result: unknown }> {
-    // Checked as a dispatched steer is: invalid params are neither kept nor sent.
     const parsed = safeParseCanopySchema(
       WorkerAgentTurnSteerParamsSchema,
       params,
@@ -696,8 +579,6 @@ export class CoreChatTurnRuns<Admitted = never> {
     const outcome = attached.steer(parsed.data).then((result) => ({ result }));
     const entry = { params: fingerprint, outcome, settled: false };
     attached.sent.set(attemptId, entry);
-    // Bounded as the worker's: the oldest settled outcomes go first, on
-    // each add and each settle.
     const trim = (): void => {
       for (const [id, kept] of attached.sent) {
         if (attached.sent.size <= MAX_KEYED_OUTCOMES) return;
@@ -713,44 +594,48 @@ export class CoreChatTurnRuns<Admitted = never> {
     return outcome;
   }
 
-  /** A live run's latest `steering`: the provider and generation to steer at. */
   steeringOf(turnRunId: string): ChatSteeringCapabilities | undefined {
     const live = this.byRunId.get(turnRunId);
     if (!live) return this.attached.get(turnRunId)?.steering;
     return live.settled ? undefined : live.steering;
   }
 
-  /**
-   * CAN-9909: registers a run started outside `begin` (the daemon's chat
-   * turn hand-off) for steering only. Its sink reads the run's `steering`
-   * envelopes and drops every other frame; `steer` reaches the run through
-   * `steer` here. Null when a run of this id is live or attached already.
-   * The caller detaches once the run ends; nothing else removes it.
-   */
   attach(
     turnRunId: string,
     steer: ChatTurnAttachedSteer,
+    waits?: ChatTurnAttachedWaits,
   ): { readonly sink: TurnEventSink; detach(): void } | null {
     if (this.byRunId.has(turnRunId) || this.attached.has(turnRunId))
       return null;
-    const entry: AttachedTurnRun = { steer, sent: new Map() };
+    const entry: AttachedTurnRun = {
+      steer,
+      sent: new Map(),
+      openWaits: new Set(),
+      ...(waits && { waits }),
+    };
     this.attached.set(turnRunId, entry);
     return {
       sink: (event) => {
         if (
-          event.kind === 'steering' &&
-          event.turnRunId === turnRunId &&
-          this.attached.get(turnRunId) === entry
-        ) {
+          event.turnRunId !== turnRunId ||
+          this.attached.get(turnRunId) !== entry
+        )
+          return Promise.resolve();
+        if (event.kind === 'steering') {
           const { turnRunId: _run, sequence, kind, ...caps } = event;
           void [_run, sequence, kind];
           entry.steering = caps;
-        }
+        } else if (
+          waits &&
+          (event.kind === 'wait_opened' || event.kind === 'wait_resolved')
+        )
+          this.announceWait(waits.ref, entry.openWaits, event);
         return Promise.resolve();
       },
       detach: (): void => {
-        if (this.attached.get(turnRunId) === entry)
-          this.attached.delete(turnRunId);
+        if (this.attached.get(turnRunId) !== entry) return;
+        this.attached.delete(turnRunId);
+        if (waits) this.cancelWaits(waits.ref, entry.openWaits);
       },
     };
   }
@@ -762,14 +647,8 @@ export class CoreChatTurnRuns<Admitted = never> {
     };
   }
 
-  /** A served run is never dispatched without its launch. */
-  private dispatchesStaleWithout(
-    request: CoreChatTurnBeginRequest<Admitted>,
-  ): boolean {
-    return (
-      !request.serving &&
-      this.options.approvals?.onStaleLaunch === 'dispatch-without'
-    );
+  private dispatchesStaleWithout(): boolean {
+    return this.options.approvals?.onStaleLaunch === 'dispatch-without';
   }
 
   private isStale(
@@ -782,11 +661,6 @@ export class CoreChatTurnRuns<Admitted = never> {
     );
   }
 
-  /**
-   * A launch must name the approval it was admitted against, at the current
-   * revision. Checked before the parent operation is admitted; a stale one is
-   * refused, or with 'dispatch-without' dispatched without its launch.
-   */
   private checkApproval(
     request: CoreChatTurnBeginRequest<Admitted>,
   ): CoreChatTurnApproval<Admitted> | null {
@@ -802,13 +676,12 @@ export class CoreChatTurnRuns<Admitted = never> {
     )
       throw approvalAdmissionMismatchError();
     if (this.isStale(approval, request.params.scope)) {
-      if (this.dispatchesStaleWithout(request)) return null;
+      if (this.dispatchesStaleWithout()) return null;
       throw approvalPolicyStaleError();
     }
     return approval;
   }
 
-  /** Records the admission; the refusal when the revision moved or the id is taken. */
   private admitApproval(
     approval: CoreChatTurnApproval<Admitted>,
     params: WorkerAgentTurnRunParams,
@@ -832,8 +705,6 @@ export class CoreChatTurnRuns<Admitted = never> {
     event: WorkerAgentTurnEvent,
     local: TurnEventLocal | undefined,
   ): Promise<void> {
-    // Checked before any await: callbacks run in call order, so the core
-    // sees every event once and in order.
     if (
       event.turnRunId !== live.ref.turnRunId ||
       event.sequence !== live.nextSequence
@@ -842,29 +713,10 @@ export class CoreChatTurnRuns<Admitted = never> {
     live.nextSequence += 1;
     switch (event.kind) {
       case 'transcript':
-        // Late frames still reach the transcript writer after settlement.
         return request.transcript(event, local ?? {});
       case 'wait_opened':
-        if (!live.settled && !live.openWaits.has(event.waitId)) {
-          live.openWaits.add(event.waitId);
-          this.notifyWaits((observer) =>
-            observer.opened(live.ref, {
-              waitId: event.waitId,
-              waitKind: event.waitKind,
-              ...(event.question && { question: event.question }),
-              ...(event.approval && { approval: event.approval }),
-            }),
-          );
-        }
-        return Promise.resolve();
       case 'wait_resolved':
-        if (!live.settled && live.openWaits.delete(event.waitId))
-          this.notifyWaits((observer) =>
-            observer.resolved(live.ref, {
-              waitId: event.waitId,
-              resolution: event.resolution,
-            }),
-          );
+        if (!live.settled) this.announceWait(live.ref, live.openWaits, event);
         return Promise.resolve();
       case 'steering': {
         const { turnRunId, sequence, kind, ...caps } = event;
@@ -880,27 +732,41 @@ export class CoreChatTurnRuns<Admitted = never> {
           live.terminalOutcome = event.outcome;
         return Promise.resolve();
       case 'accepted':
-        return this.writeAccepted(live);
+        return Promise.resolve();
     }
   }
 
-  /** The core writes a served run's accepted marker once; the host writes a staged run's. */
-  private async writeAccepted(live: LiveTurnRun): Promise<void> {
-    const writer = live.writeMarker;
-    if (!writer || live.settled || live.acceptedWritten || live.acceptedWriting)
-      return;
-    live.acceptedWriting = true;
-    try {
-      await writer(live.ref, live.providerId);
-    } catch (error) {
-      live.acceptedWriting = false;
-      this.options.onError?.(error, 'turn accepted marker');
-      live.accept({ status: 'accept_failed', error });
+  private announceWait(
+    ref: ChatTurnRunRef,
+    openWaits: Set<string>,
+    event: TurnWaitEvent,
+  ): void {
+    const { waitId } = event;
+    if (event.kind === 'wait_resolved') {
+      if (openWaits.delete(waitId))
+        this.notifyWaits((observer) =>
+          observer.resolved(ref, { waitId, resolution: event.resolution }),
+        );
       return;
     }
-    live.acceptedWriting = false;
-    live.acceptedWritten = true;
-    live.accept('accepted');
+    if (openWaits.has(waitId)) return;
+    openWaits.add(waitId);
+    this.notifyWaits((observer) =>
+      observer.opened(ref, {
+        waitId,
+        waitKind: event.waitKind,
+        ...(event.question && { question: event.question }),
+        ...(event.approval && { approval: event.approval }),
+      }),
+    );
+  }
+
+  private cancelWaits(ref: ChatTurnRunRef, openWaits: Set<string>): void {
+    for (const waitId of openWaits)
+      this.notifyWaits((observer) =>
+        observer.resolved(ref, { waitId, resolution: 'cancelled' }),
+      );
+    openWaits.clear();
   }
 
   private notifyWaits(call: (observer: ChatTurnWaitObserver) => void): void {
@@ -979,9 +845,7 @@ export class CoreChatTurnRuns<Admitted = never> {
           };
         }
       }
-    } catch {
-      // Malformed typed-looking refusals still settle with the fixed payload.
-    }
+    } catch {}
     await this.finish(ref.operationId, { status: 'failed', error: failure });
     return { status: 'failed', ref, error: failure, eventCount: null };
   }
@@ -998,16 +862,10 @@ export class CoreChatTurnRuns<Admitted = never> {
   }
 
   private release(live: LiveTurnRun): void {
-    for (const waitId of live.openWaits)
-      this.notifyWaits((observer) =>
-        observer.resolved(live.ref, { waitId, resolution: 'cancelled' }),
-      );
-    live.openWaits.clear();
+    this.cancelWaits(live.ref, live.openWaits);
     live.settled = true;
     if (this.byKey.get(live.key) === live) this.byKey.delete(live.key);
     if (this.byTurn.get(live.turnKey) !== live) return;
-    // Another namespace of this turn may still be live: map the most
-    // recently begun one.
     let newest: LiveTurnRun | undefined;
     for (const other of this.byKey.values())
       if (other.turnKey === live.turnKey) newest = other;

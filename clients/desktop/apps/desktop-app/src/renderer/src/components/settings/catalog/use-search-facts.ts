@@ -1,3 +1,4 @@
+import { useOrchestratorName } from '@canopy/ui-app/orchestrator/OrchestratorName';
 import { useEffect, useMemo, useState } from 'react';
 import { useOptionalCanopyClient } from '@canopy/app-state/CanopyClientProvider';
 import { isVoiceDictationPlatform } from '@canopy/desktop-shared/platform-capabilities';
@@ -13,6 +14,7 @@ import { useBotAlwaysAllowSettingShown } from '@/components/bots/useBotAlwaysAll
 import { useAiCreditsAvailability } from '@/hooks/useAiCreditsAvailability';
 import { useCanopyOrgProjectsEnabled } from '@/hooks/useCanopyOrgProjectsEnabled';
 import { useDesktopSharedArtifactsEnabled } from '@/hooks/useDesktopSharedArtifactsHost';
+import { useJiraEnabled } from '@/hooks/useIssueTrackerOffers';
 import { getBrandHostedServicesUrl } from '@/lib/brand';
 import { useClaudeTuiChatsEnabled } from '@/lib/claude-tui-chats';
 import { useTelemetrySharingAvailable } from '@/lib/cloud-account';
@@ -37,17 +39,14 @@ import { useTipsToShowAgain } from '../show-tips-again';
 import { useOfferedProviders } from '../useProviderConnections';
 import type { SettingsSearchFacts } from './types';
 
-/** Labs choices with rows of their own, outside the Labs box. */
 const LABS_OWN_ROW_IDS = ['sidebar'] as const;
 
 const NO_IDS: ReadonlySet<string> = new Set();
 
-/** A feature flag, read as the rows it gates read it. */
 function useFlag(key: ClientFeatureFlagKey): boolean {
   return useFeatureFlagsStore((state) => state.isEnabled(key));
 }
 
-/** What a one-time read answered, or null until it has. */
 function useRead<T>(read: () => Promise<T>): T | null {
   const [value, setValue] = useState<T | null>(null);
   useEffect(() => {
@@ -57,7 +56,6 @@ function useRead<T>(read: () => Promise<T>): T | null {
         if (current) setValue(next);
       })
       .catch((error: unknown) => {
-        // Unread: the entries that depend on it stay out of search.
         reportClientAppError(error);
       });
     return (): void => {
@@ -78,8 +76,6 @@ function readOpenInAppIds(): Promise<ReadonlySet<string>> {
 }
 
 function readMemorySyncSwitchShown(): Promise<boolean> {
-  // `MemorySyncSettings` draws the switch unless sync is not offered or the
-  // person is signed out of it.
   return desktopMemorySyncClient
     .state()
     .then(
@@ -89,11 +85,6 @@ function readMemorySyncSwitchShown(): Promise<boolean> {
     );
 }
 
-/**
- * The facts Settings search filters its entries by, each read through the
- * hook or predicate that renders the rows it stands for. Mounted only while
- * a search is under way: several of them read from main.
- */
 export function useSettingsSearchFacts(): SettingsSearchFacts {
   const digests = useFlag(CLIENT_FEATURE_FLAGS.canopyDigestsEnabled.key);
   const orgProjects = useCanopyOrgProjectsEnabled();
@@ -124,6 +115,8 @@ export function useSettingsSearchFacts(): SettingsSearchFacts {
   const memorySync = useRead(readMemorySyncSwitchShown);
   const snapshot = useLabsExperimentsStore((state) => state.snapshot);
   const bots = useBotAlwaysAllowSettingShown();
+  const orchestratorName = useOrchestratorName();
+  const jira = useJiraEnabled();
   useEffect(() => {
     ensureLabsExperimentsSubscription();
   }, []);
@@ -141,21 +134,16 @@ export function useSettingsSearchFacts(): SettingsSearchFacts {
     hostedAccount,
     digests,
     installUpdateEmails: capabilities?.installUpdateEmails === true,
-    // An approximation: the row's real visibility comes from its server
-    // read, which search cannot see. Shared artifacts on is the same flag
-    // that read checks, so the two agree unless the read fails or differs.
     artifactShareEmails:
       capabilities?.artifactShareEmails === true && sharedArtifacts,
     orgProjects,
     ledger,
     learnFromChats,
-    codeGraph: true,
     claudeTuiChats,
     claudeTuiWorkers,
     claudeMods: capabilities?.claudeModAdmission === true && claudeMods,
     macOS: window.platform === 'darwin',
     dictation: isVoiceDictationPlatform(localPlatform()),
-    // Read aloud and voice mode ship on every desktop (CAN-8467).
     voice: true,
     launchAtLogin: launchAtLoginRendererPlatform() !== 'linux',
     tips: tips.ready && tips.retired,
@@ -169,6 +157,8 @@ export function useSettingsSearchFacts(): SettingsSearchFacts {
       prefs !== null && creditsModelRowShown(prefs, credits.eligible),
     memorySync: memorySync === true,
     bots,
+    orchestratorName,
+    jira,
     labs,
     openInApps: openInApps ?? NO_IDS,
   };

@@ -19,30 +19,19 @@ import { locateBundledExecutable, type BundledGhLocation } from './bundled-gh';
 import { createExecutionProcessServices } from './supervision/execution-process';
 import { createJobLauncher } from './supervision/owned-child';
 
-/*
- * CAN-9911 S1: the daemon's ProviderLaunchPort. A short-lived run of the
- * bundled `claude` or `codex` CLI, like `gh`: no PATH lookup, no override, no
- * credential. Its tree is owned (process group, or a Windows job) and stopped
- * at the bound.
- */
-
 const ALLOWED_KEYS = [
   ...['HOME', 'TMPDIR', 'TEMP', 'TMP', 'USERPROFILE', 'APPDATA'],
   ...['LOCALAPPDATA', 'SystemRoot', 'WINDIR', 'ComSpec', 'PATHEXT'],
   ...['ProgramFiles', 'ProgramFiles(x86)', 'XDG_DATA_HOME', 'XDG_CONFIG_HOME'],
   ...['XDG_CACHE_HOME', 'XDG_RUNTIME_DIR', 'CLAUDE_CONFIG_DIR', 'CODEX_HOME'],
-  // Ruling 16:12 UK: the proxy variables, both spellings, and nothing else.
   ...['HTTP_PROXY', 'HTTPS_PROXY', 'NO_PROXY', 'ALL_PROXY'].flatMap((key) => [
     key,
     key.toLowerCase(),
   ]),
-  // Ruling 17:27 UK: ssh-agent's socket path (not a secret), as main passed
-  // it; no other SSH variable.
   'SSH_AUTH_SOCK',
 ];
 const FORCED = { GIT_TERMINAL_PROMPT: '0', GCM_INTERACTIVE: 'never' };
 
-/** The child's whole environment; on Windows keys match in any case, once each. */
 export function providerCliChildEnvironment(
   environment: Readonly<Record<string, string | undefined>>,
   options: { readonly os: PlatformOperatingSystem; readonly binDir: string },
@@ -73,7 +62,6 @@ export function providerCliChildEnvironment(
   return env;
 }
 
-/** A provider CLI that cannot run here; the daemon declines before any effect. */
 export class ProviderCliUnavailableError extends Error {
   override readonly name = 'ProviderCliUnavailableError';
 }
@@ -81,7 +69,6 @@ export class ProviderCliUnavailableError extends Error {
 export interface ProviderCliLauncher extends ProviderLaunchPort {
   assertAvailable(providers: readonly MarketplaceProviderName[]): void;
   sourceRevision(target: string, remote: boolean): Promise<string | null>;
-  /** The selected Git with this child environment, its tree owned as the CLIs' (a Windows job, or none runs). */
   git(
     args: readonly string[],
     options: { readonly timeoutMs: number; readonly skipLfsSmudge?: boolean },
@@ -93,7 +80,6 @@ export function createProviderCliLauncher(options: {
   readonly os: PlatformOperatingSystem;
   readonly environment: Readonly<Record<string, string | undefined>>;
   readonly location: BundledGhLocation;
-  /** Windows: the owned-child addon; absent or unloadable declines. */
   readonly nativePath?: string;
   readonly selectGitExecutable?: (signal: AbortSignal) => Promise<string>;
   readonly processes?: PlatformExecutionProcessServices;
@@ -120,7 +106,6 @@ export function createProviderCliLauncher(options: {
       throw new ProviderCliUnavailableError(`${provider} cannot run here.`);
     return found;
   };
-  // Only sourceRevision passes `file`, the selected Git; the port cannot.
   const launcher: ProviderCliLauncher & {
     launch(
       r: ProviderLaunchRequest,
@@ -135,7 +120,6 @@ export function createProviderCliLauncher(options: {
       file: string = executable(provider),
       extra: Record<string, string> = {},
     ) => {
-      // CAN-9911 A1: only GIT_LFS_SKIP_SMUDGE=1; anything else refuses the launch.
       const requested =
         environment === undefined
           ? {}
@@ -214,7 +198,7 @@ export function createProviderCliLauncher(options: {
       if (!file || !isAbsolute(file))
         throw new ProviderCliUnavailableError('git cannot run here.');
       const child = await launcher.launch(
-        { provider: 'codex', args, timeoutMs, signal }, // `file` names Git
+        { provider: 'codex', args, timeoutMs, signal },
         file,
         skipLfsSmudge ? { GIT_LFS_SKIP_SMUDGE: '1' } : {},
       );
@@ -231,8 +215,6 @@ export function createProviderCliLauncher(options: {
       return { code: (await child.exited).code, stdout, stderr };
     },
     async sourceRevision(target, remote) {
-      // Unattended refresh must never invoke Git remote helpers or pass a
-      // stored credential on argv. Shorthand is normalized by discovery.
       if (
         remote
           ? !/^(?:https?:\/\/[^/@\s]+\/|(?:ssh|git):\/\/|git@[\w.-]+:(?!:))/.test(
@@ -246,7 +228,7 @@ export function createProviderCliLauncher(options: {
       if (!file || !isAbsolute(file)) return null;
       const child = await launcher.launch(
         {
-          provider: 'codex', // unused: `file` names the executable
+          provider: 'codex',
           args: remote
             ? ['ls-remote', '--', target, 'HEAD']
             : ['-C', target, 'rev-parse', '--verify', 'HEAD'],

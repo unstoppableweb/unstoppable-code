@@ -53,8 +53,6 @@ async function createFixtureTls() {
       timeout: 10_000,
     });
   try {
-    // Pass both subjects explicitly. With prompt = no, macOS LibreSSL uses
-    // the configured CN for both certs and Node rejects the leaf as self-signed.
     writeFileSync(
       path.join(dir, 'tls.cnf'),
       `
@@ -149,8 +147,6 @@ async function listen(server) {
   return address.port;
 }
 
-// A local provider, not a redirect of production traffic. Discovery, PKCE
-// exchange and authenticated MCP discovery use the ordinary HTTP paths.
 export async function startCuratedMcpFixture() {
   const reservation = createServer();
   const callbackPort = await listen(reservation);
@@ -232,8 +228,6 @@ export async function startCuratedMcpFixture() {
         let raw = '';
         for await (const chunk of request) raw += chunk;
         if (url.pathname === '/external-open' && request.method === 'POST') {
-          // The existing E2E OS-presenter port replaces only browser launch.
-          // Still request the real provider page over explicitly trusted TLS.
           stage = 'external-open';
           const target = new URL(JSON.parse(raw).url);
           assert.equal(target.origin, origin);
@@ -356,7 +350,6 @@ export async function startCuratedMcpFixture() {
           });
         }
       } catch (cause) {
-        // Never include state, codes, token request bodies or tokens in failures.
         if (stage === 'external-open') {
           const code = cause?.code;
           diagnostics.push({
@@ -407,7 +400,6 @@ export async function startCuratedMcpFixture() {
     get exchanges() {
       return exchanges;
     },
-    /** Authorization pages handed to the system browser, not an in-app view. */
     get systemBrowserOpens() {
       return systemBrowserOpens;
     },
@@ -442,7 +434,6 @@ export async function startCuratedMcpFixture() {
       const code = randomUUID();
       codes.set(code, grant);
       const callback = new URL(grant.searchParams.get('redirect_uri'));
-      // The registered localhost callback is bound on IPv4 by the app.
       callback.hostname = '127.0.0.1';
       callback.searchParams.set('code', code);
       callback.searchParams.set('state', grant.searchParams.get('state'));

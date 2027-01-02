@@ -19,7 +19,6 @@ const OPTIONS: ReadonlyArray<SegmentedControlOption<AutomationsViewMode>> = [
   },
 ];
 
-/** List | Calendar picker: the shared segmented control. */
 export function ViewModePicker({
   viewMode,
   onChange,

@@ -25,11 +25,6 @@ import { localProposalChat, readBotProposalCard } from './bot-proposal-rows';
 
 const IDLE: BotProposalCardLocal = { pending: null, error: null };
 
-/**
- * CAN-10626: a create proposal shows as one card that opens the New Bot
- * setup: while it is open, and once that (or Apply) made its Bot. An Apply
- * that was interrupted keeps the Apply card, whose Try again finishes it.
- */
 function showsCreateCard(view: BotProposalView): boolean {
   if (view.kind !== 'create') return false;
   if (view.state === 'open') return !view.acceptInterrupted;
@@ -40,12 +35,6 @@ function showsCreateCard(view: BotProposalView): boolean {
   );
 }
 
-/**
- * The Create Bot / Apply changes card under a bots.propose call (CAN-8133).
- * Main owns the proposal: this reads its state from the record and sends the
- * person's answer. Nothing shows with Bots off, for another computer's chat,
- * or when main has no proposal for this chat.
- */
 export const BotProposalToolCard = memo(function BotProposalToolCard({
   proposalId,
   chatId,
@@ -57,10 +46,7 @@ export const BotProposalToolCard = memo(function BotProposalToolCard({
   const localChat = localProposalChat(chatId);
   const [view, setView] = useState<BotProposalView | null>(null);
   const [local, setLocal] = useState<BotProposalCardLocal>(IDLE);
-  // Blocks a second answer before React re-renders the disabled buttons.
   const sending = useRef(false);
-  // CAN-10626: an open create card reads again when its window comes back,
-  // so a Bot set up in the main window shows here as Open.
   const [reads, setReads] = useState(0);
   const watchesSetUp = view?.kind === 'create' && view.state === 'open';
   useEffect(() => {
@@ -82,8 +68,6 @@ export const BotProposalToolCard = memo(function BotProposalToolCard({
       return;
     }
     let live = true;
-    // Only reads decide whether the turn's fold keeps this row (CAN-8163): an
-    // answer shows its final state here until the next read, a reopen.
     readBotProposalCard(
       { chatId, localChat, proposalId },
       (request) => window.api.botProposals.get(request),
@@ -110,8 +94,6 @@ export const BotProposalToolCard = memo(function BotProposalToolCard({
         ...current,
         pending: alwaysAllow ? 'accept' : answer,
       }));
-      // CAN-9953: Always allow goes only with Apply, on a card main offered
-      // it on; main checks again.
       window.api.botProposals
         .answer(
           alwaysAllow
@@ -123,7 +105,6 @@ export const BotProposalToolCard = memo(function BotProposalToolCard({
           setLocal((current) => ({
             ...current,
             pending: null,
-            // A Not now that landed has nothing left to say (CAN-9969).
             error:
               answer === 'decline' && result.view?.state === 'declined'
                 ? null
@@ -155,11 +136,6 @@ export const BotProposalToolCard = memo(function BotProposalToolCard({
   }, [createdBotId, onAnswer]);
 
   const bots = useSharedBotsSnapshot();
-  /**
-   * Set up opens the setup in the main window, prefilled; main checks the
-   * prefill again. The proposal is read first: once it made its Bot, that
-   * Bot opens instead (R-B6b), even on a card read before.
-   */
   const onSetUp = useCallback((): void => {
     if (localChat === undefined) return;
     const proposalRef = { chatId: localChat, proposalId };

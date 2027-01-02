@@ -1,11 +1,5 @@
 import { deserialize, serialize } from 'node:v8';
 
-/**
- * Hosts launched over the owned-process primitive exchange messages as lines
- * on stdin and stdout. A frame line is the marker followed by the base64 of
- * the V8 serialization of one message, so messages keep the structured-clone
- * shapes `utilityProcess` gives them. Other stdout lines are host output.
- */
 export const EXECUTION_HOST_CHANNEL_ENV = 'CANOPY_EXECUTION_HOST_CHANNEL';
 export const EXECUTION_HOST_STDIO_CHANNEL = 'stdio';
 export const EXECUTION_HOST_IPC_CHANNEL = 'ipc';
@@ -20,24 +14,13 @@ export function encodeExecutionHostFrame(message: unknown): Buffer {
   );
 }
 
-/** The largest frame a reader buffers; a frame past it fails its host. */
 export const MAX_EXECUTION_HOST_FRAME_BYTES = 128 * 1024 * 1024;
 
 const MARKER_BYTES = Buffer.from(FRAME_MARKER, 'utf8');
 
-/**
- * Splits a byte stream into lines and decodes frames. Output that is not a
- * frame goes to `onOther`; an unterminated line that is not a frame is passed
- * on as it arrives, so only a frame is buffered, and only up to
- * `maxFrameBytes`. A larger frame is dropped and reported to `onOversize`.
- * A frame that does not decode is dropped and reported to `onCorrupt`, never
- * to `onOther`: the message a waiting request needed is gone, so the owner
- * must fail it (CAN-7116).
- */
 export class ExecutionHostFrameReader {
   private pending: Buffer[] = [];
   private pendingBytes = 0;
-  /** The unterminated line: not yet known, a frame, other output, or dropped. */
   private mode: 'unknown' | 'frame' | 'other' | 'dropped' = 'unknown';
 
   constructor(
@@ -58,7 +41,6 @@ export class ExecutionHostFrameReader {
     }
   }
 
-  /** Hands an unterminated last line to `onOther`, or a cut frame to `onCorrupt`. */
   end(): void {
     const frame = this.mode === 'frame';
     const rest = this.reset();
@@ -105,7 +87,6 @@ export class ExecutionHostFrameReader {
     return bytes;
   }
 
-  /** One complete line, its newline included. */
   private line(line: Buffer): void {
     const text = line.toString('utf8');
     if (!text.startsWith(FRAME_MARKER)) {
@@ -125,10 +106,6 @@ export class ExecutionHostFrameReader {
   }
 }
 
-/**
- * The host side of the launcher's channel, shaped like Electron's
- * `ParentPort`: messages arrive as `{ data }`.
- */
 export interface ExecutionHostChannel {
   postMessage(message: unknown): void;
   on(event: 'message', listener: (event: { data: unknown }) => void): unknown;
@@ -136,16 +113,9 @@ export interface ExecutionHostChannel {
 }
 
 export interface ConnectedExecutionHostChannel extends ExecutionHostChannel {
-  /** Exits once every message posted before it has been written. */
   exit(code: number): void;
-  /** Whether posted messages wait past the channel's high-water mark. */
   congested(): boolean;
-  /** Calls `listener` once, when no posted message is waiting. */
   onceDrained(listener: () => void): void;
-  /**
-   * Called once when the launcher can no longer be reached. Without a
-   * handler the host exits, as a utility process does with its parent.
-   */
   onDisconnect(handler: () => void): void;
 }
 
@@ -165,15 +135,8 @@ function isParentPort(value: unknown): value is ParentPortLike {
   );
 }
 
-/** Queued frame bytes past which a stdio channel reports congestion. */
 export const EXECUTION_HOST_CHANNEL_HIGH_WATER_BYTES = 1024 * 1024;
 
-/**
- * The stdio channel over the given streams. Frames are written in order and
- * a full pipe holds later frames until it drains; past `highWaterBytes` of
- * held frames the channel reports congestion, so a producer that checks it
- * can stop producing. `exit` waits for every frame posted before it.
- */
 export function createStdioExecutionHostChannel(
   input: NodeJS.ReadableStream,
   output: NodeJS.WritableStream,
@@ -203,8 +166,6 @@ export function createStdioExecutionHostChannel(
     () => undefined,
     undefined,
     undefined,
-    // A launcher frame that does not decode may have been a request the
-    // launcher waits on; ending as for a lost launcher settles it by exit.
     lost,
   );
   const flush = (): void => {
@@ -222,9 +183,7 @@ export function createStdioExecutionHostChannel(
     if (failed) {
       exiting = true;
       exitProcess(code);
-    }
-    // Writes complete in order, so this callback follows every frame.
-    else if (!blocked) {
+    } else if (!blocked) {
       exiting = true;
       output.write('', () => exitProcess(code));
     }
@@ -237,7 +196,6 @@ export function createStdioExecutionHostChannel(
     blocked = false;
     flush();
   });
-  // The launcher stopped reading: nothing posted can reach it any more.
   output.on('error', () => {
     failed = true;
     queued.length = 0;
@@ -288,18 +246,10 @@ export interface NodeIpcProcessLike {
   once(event: 'disconnect', listener: () => void): unknown;
 }
 
-/** Max in-flight IPC sends before a Node-forked host reports congestion. */
 const NODE_IPC_CONGESTION_PENDING = 64;
 
-/** Longest `exit(code)` waits for pending IPC sends before forcing the exit. */
 const NODE_IPC_EXIT_FLUSH_MS = 5000;
 
-/**
- * The Node `child_process.fork` IPC channel on the child side. Messages
- * arrive wrapped in `{ data }` to match Electron's `process.parentPort`, and
- * `exit(code)` waits until every earlier `postMessage` send callback finishes
- * so the final message is never dropped before exit.
- */
 export function createNodeIpcExecutionHostChannel(
   ipc: NodeIpcProcessLike,
   exitProcess: (code: number) => void,
@@ -336,7 +286,6 @@ export function createNodeIpcExecutionHostChannel(
     if (disconnect) disconnect();
     else if (!exiting) {
       exiting = true;
-      // Losing the parent without being asked to exit is not success.
       exitProcess(exitCode ?? 1);
     }
     settle();
@@ -355,8 +304,6 @@ export function createNodeIpcExecutionHostChannel(
         const belowHighWater = ipc.send(message, (error) => {
           pendingSends = Math.max(0, pendingSends - 1);
           if (pendingSends === 0) congestedFlag = false;
-          // A failed send only stops further sends; the process leaves through
-          // exit(code) or a real 'disconnect', never with a code it did not ask for.
           if (error) failed = true;
           settle();
         });
@@ -382,8 +329,6 @@ export function createNodeIpcExecutionHostChannel(
     exit(code: number): void {
       exitCode ??= code;
       if (pendingSends > 0 && !failed && !exiting && !flushTimer) {
-        // A parent that stays connected but stops reading must not hold the
-        // worker open forever.
         flushTimer = setTimeout(() => {
           if (exiting) return;
           exiting = true;
@@ -405,16 +350,8 @@ export function createNodeIpcExecutionHostChannel(
   return channel;
 }
 
-/** The Node IPC channel is claimed once; later callers share it. */
 let nodeIpcChannel: ConnectedExecutionHostChannel | undefined;
 
-/**
- * The channel to whichever launcher started this host: Electron's
- * `process.parentPort` for a utility process, stdio for a host launched over
- * the owned-process primitive, or Node IPC for a helper forked with
- * `child_process.fork`. Undefined when the module was imported in process
- * rather than launched as a host.
- */
 export function connectExecutionHostChannel():
   | ConnectedExecutionHostChannel
   | undefined {
@@ -425,9 +362,7 @@ export function connectExecutionHostChannel():
       on: (event, listener) => parentPort.on(event, listener),
       once: (event, listener) => parentPort.once(event, listener),
       exit: (code) => process.exit(code),
-      // A utility process ends with its parent.
       onDisconnect: () => undefined,
-      // Electron's port queues without bound and reports nothing to wait for.
       congested: () => false,
       onceDrained: (listener) => listener(),
     };
@@ -444,7 +379,6 @@ export function connectExecutionHostChannel():
     channelMode === EXECUTION_HOST_IPC_CHANNEL &&
     typeof process.send === 'function'
   ) {
-    // Clear before child work starts so grandchildren never claim the parent's channel.
     delete process.env[EXECUTION_HOST_CHANNEL_ENV];
     const ipc: NodeIpcProcessLike = {
       send(

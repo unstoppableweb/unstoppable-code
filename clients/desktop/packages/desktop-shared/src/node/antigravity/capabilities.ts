@@ -6,7 +6,6 @@ import { expandLeadingCursorCommand } from '../../lib/cursor-capabilities';
 import { materializeSelectedCapabilityRoot } from '../cursor/capability-root';
 import { readAntigravityAttachments } from './prompt';
 
-// Skill payloads have a separate aggregate budget from user attachments.
 const MAX_SKILL_PROMPT_BYTES = 4 * 1024 * 1024;
 
 async function normalizeStagingNotices(
@@ -14,7 +13,6 @@ async function normalizeStagingNotices(
   root: string,
 ): Promise<string[]> {
   if (notices.length === 0) return notices;
-  // File-copy errors may name either spelling of this turn's private directory.
   const canonical = await realpath(root).catch(() => root);
   const roots = [canonical, root].sort((a, b) => b.length - a.length);
   return notices.map((notice) => {
@@ -28,7 +26,6 @@ async function normalizeStagingNotices(
   });
 }
 
-/** Host projection delivers selected content explicitly; native discovery is separate (CAP-02). */
 export async function prepareAntigravityCapabilities(input: {
   root: string;
   projection: CursorCapabilityProjection;
@@ -37,9 +34,7 @@ export async function prepareAntigravityCapabilities(input: {
   instructions: string;
   fingerprint: string;
   notices: string[];
-  /** Skills whose text this turn delivered, by projection id. */
   skillIds: string[];
-  /** Commands this turn can expand, by projection id. */
   commandIds: string[];
   expandPrompt: (text: string) => string;
 }> {
@@ -64,10 +59,6 @@ export async function prepareAntigravityCapabilities(input: {
   for (const skill of skills) {
     input.signal.throwIfAborted();
     try {
-      // One bounded read per skill retains UTF-8, link, containment and opened
-      // file identity checks without imposing the user attachment count limit.
-      // The reader caps each file at 4 MiB; the independent budget below also
-      // counts inline wrappers and skill metadata, in projection order.
       const content = await readAntigravityAttachments(
         {
           baseDir: input.root,
@@ -98,7 +89,6 @@ export async function prepareAntigravityCapabilities(input: {
       );
     }
   }
-  // Inline text is necessary: this runtime ignores embedded resource.text blocks.
   const instructions = [
     'These are the selected capabilities for this turn. Earlier selections may have been removed; use only the current list.',
     ...skillContent,

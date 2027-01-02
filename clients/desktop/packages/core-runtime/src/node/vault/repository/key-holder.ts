@@ -22,38 +22,21 @@ import {
 } from './vault-keys';
 import { zeroBytes } from './zero-bytes';
 
-/*
- * Key acquisition (plan r4 Q4, Q4c items 8 and 9). One prompt-free,
- * single-flight read of the vault's key slot, then an unwrap of the data key.
- * The subkeys are held exactly while the last observation unwrapped: any other
- * observation, a lock included, drops them before `status()` is asked
- * (2026-10-29 checkpoint). At most one backend call is outstanding, even past
- * a timeout.
- */
-
 export interface VaultKeyHolderOptions {
   readonly slots: PlatformSecretProtectionServices;
   readonly header: VaultStoredHeader;
   readonly clock: () => Date;
-  /** A probe still pending after this, waiting included, is `rejected`. */
   readonly probeTimeoutMs: number;
-  /** The least time between probes that `probeIfDue` starts. */
   readonly minProbeIntervalMs: number;
 }
 
 export interface VaultKeyHolder {
-  /** The last observation, synchronously; never calls the backend. */
   status(): VaultStatusGetResult;
-  /** Null while the key is held; otherwise the entry state it imposes. */
   entryBlock(): VaultKeySlotEntryBlock | null;
   keys(): VaultSubkeys | null;
-  /** For `get` while the key is not held: joins a probe in flight, else throttled. */
   probeIfDue(): Promise<void>;
-  /** Trusted re-probe, not throttled; joins a probe in flight. */
   refresh(): Promise<void>;
-  /** Holds a data key `initializeVault` just wrapped into the slot; zeroes it. */
   adopt(dataKey: Uint8Array): void;
-  /** Drops the key and aborts a probe in flight. Idempotent. */
   dispose(): void;
 }
 
@@ -64,7 +47,6 @@ const REJECTED: VaultKeySlotRead = {
 
 const noop = (): void => undefined;
 
-// `status()` only refines lock evidence and the unavailable reason.
 function needsStatus(observation: VaultKeySlotObservation): boolean {
   return (
     observation.kind === 'blocked' &&
@@ -72,10 +54,6 @@ function needsStatus(observation: VaultKeySlotObservation): boolean {
   );
 }
 
-/**
- * Settles with the call's result, or null once `signal` aborts, even when the
- * backend ignores the abort. A result that lands later goes to `discard`.
- */
 function bounded<T>(
   signal: AbortSignal,
   call: () => Promise<T>,
@@ -128,12 +106,9 @@ export function createVaultKeyHolder(
   let observedAt: string | null = null;
   let held: VaultSubkeys | null = null;
   let inFlight: Promise<void> | null = null;
-  /** One fresh probe shared by every refresh that arrived during `inFlight`. */
   let queued: Promise<void> | null = null;
   let lastProbeAt: number | null = null;
-  /** Settles with the last backend call, which may outlive its probe's timeout. */
   let outstanding: Promise<void> | null = null;
-  /** Bumped by every `record`, so a late refinement cannot overwrite a newer one. */
   let generation = 0;
 
   function drop(): void {
@@ -161,7 +136,6 @@ export function createVaultKeyHolder(
     }
   }
 
-  // Applies a `status()` result to the observation `record` already published.
   function refine(
     observation: VaultKeySlotObservation,
     status: PlatformSecretProtectionState,
@@ -189,7 +163,6 @@ export function createVaultKeyHolder(
     if (outstanding === settled) outstanding = null;
   }
 
-  // A result that lands after its abort or timeout counts as the timeout.
   async function readSlot(signal: AbortSignal): Promise<VaultKeySlotRead> {
     const read = await bounded(
       signal,
@@ -219,15 +192,12 @@ export function createVaultKeyHolder(
   }
 
   async function observe(signal: AbortSignal): Promise<void> {
-    // A backend call abandoned at an earlier timeout keeps the slot reserved;
-    // this probe waits for it within its own timeout, never beside it.
     const abandoned = outstanding;
     if (abandoned && (await bounded(signal, () => abandoned, noop)) === null) {
       record(REJECTED.observation, null);
       return;
     }
     const { observation, dataKey } = await readSlot(signal);
-    // The key drops on this observation; `status()` only refines how it reads.
     record(observation, dataKey);
     if (!needsStatus(observation)) return;
     const recorded = generation;
@@ -250,8 +220,6 @@ export function createVaultKeyHolder(
     return running;
   }
 
-  // The probe in flight may have read the slot before the event behind this
-  // refresh (a lock), so a refresh waits for a probe that starts after it.
   function refresh(): Promise<void> {
     if (!inFlight) return probe();
     queued ??= inFlight.then(() => {
@@ -261,7 +229,6 @@ export function createVaultKeyHolder(
     return queued;
   }
 
-  // A clock that stepped backwards makes a probe due rather than stalling it.
   function isProbeDue(): boolean {
     if (lastProbeAt === null) return true;
     const elapsed = clock().getTime() - lastProbeAt;

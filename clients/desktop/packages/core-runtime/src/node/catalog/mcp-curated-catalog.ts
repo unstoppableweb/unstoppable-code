@@ -143,10 +143,7 @@ export function normalizeCoreCuratedCatalogResponse(
 
 export interface CoreMcpCuratedCatalogOptions {
   readonly dataRoot: string;
-  /** Fetch the raw JSON response from Canopy Cloud, or return null if unavailable. */
   readonly fetchRawCatalog: () => Promise<unknown>;
-  readonly maxAgeMs?: number;
-  readonly now?: () => Date;
 }
 
 export interface CoreMcpCuratedCatalogService {
@@ -154,11 +151,6 @@ export interface CoreMcpCuratedCatalogService {
   refresh(): Promise<CuratedMcpServerListResponse>;
 }
 
-/**
- * Pure Node curated MCP catalog cache and fetcher for core-daemon.
- * Reads and writes `<dataRoot>/mcp-servers/curated-catalog.json` with a 1-hour TTL,
- * retaining the last valid catalog offline.
- */
 export function createCoreMcpCuratedCatalogService(
   options: CoreMcpCuratedCatalogOptions,
 ): CoreMcpCuratedCatalogService {
@@ -167,8 +159,6 @@ export function createCoreMcpCuratedCatalogService(
     'mcp-servers',
     'curated-catalog.json',
   );
-  const maxAgeMs = options.maxAgeMs ?? CORE_CURATED_CATALOG_MAX_AGE_MS;
-  const nowFn = options.now ?? ((): Date => new Date());
 
   const readCache = async (): Promise<CuratedCatalogCacheFile | null> => {
     try {
@@ -220,7 +210,10 @@ export function createCoreMcpCuratedCatalogService(
     nowMs: number,
   ): boolean => {
     const fetchedAt = Date.parse(cache.fetchedAt);
-    return Number.isFinite(fetchedAt) && nowMs - fetchedAt < maxAgeMs;
+    return (
+      Number.isFinite(fetchedAt) &&
+      nowMs - fetchedAt < CORE_CURATED_CATALOG_MAX_AGE_MS
+    );
   };
 
   const fetchCatalog = async (
@@ -232,9 +225,7 @@ export function createCoreMcpCuratedCatalogService(
       if (!normalized) return null;
       try {
         await writeCache(normalized, now.toISOString());
-      } catch {
-        // A read-only or temporarily unavailable cache must not hide live data.
-      }
+      } catch {}
       return normalized;
     } catch {
       return null;
@@ -243,7 +234,7 @@ export function createCoreMcpCuratedCatalogService(
 
   return {
     async list(): Promise<CuratedMcpServerListResponse> {
-      const now = nowFn();
+      const now = new Date();
       const cache = await readCache();
       if (cache && cacheIsFresh(cache, now.getTime())) {
         return cacheResponse(cache);
@@ -251,7 +242,7 @@ export function createCoreMcpCuratedCatalogService(
       return (await fetchCatalog(now)) ?? cacheResponse(cache);
     },
     async refresh(): Promise<CuratedMcpServerListResponse> {
-      const now = nowFn();
+      const now = new Date();
       return (await fetchCatalog(now)) ?? cacheResponse(await readCache());
     },
   };

@@ -3,36 +3,18 @@ import { LoadingSpinner } from '../shared/loading/spinners/LoadingSpinner';
 import { DialogModal } from '../shared/DialogModal';
 
 interface SourceInfoModalProps<TEntry, TRequest, TInfo> {
-  /** Caller-supplied entry; passed to `buildRequest` and `loadInfo`. */
   entry: TEntry;
   title: string;
   subtitle: string;
   titleId: string;
-  /** Error string surfaced when `buildRequest` returns null. */
   missingRequestMessage: string;
-  /** Empty-state copy passed through to {@link renderLayers}. */
   emptyText: string;
-  /** Build the IPC request payload. Return null to short-circuit with
-   * `missingRequestMessage`. */
   buildRequest: (entry: TEntry) => TRequest | null;
-  /** Resolves the IPC info payload from a request. Errors surface via the
-   * `Failed to load source info` fallback. */
   loadInfo: (request: TRequest) => Promise<TInfo>;
-  /** Caller renders the per-info body using its own layer/section primitives.
-   * Receives the loaded info plus the shared `emptyText` so the consumer can
-   * pass it directly to `SourceInfoLayers`. */
   renderLayers: (info: TInfo, emptyText: string) => JSX.Element;
   onClose: () => void;
 }
 
-/**
- * Shared "source info" modal used by both {@link HooksSection} and
- * {@link ScriptsSection}. Owns the dialog chrome, request-build/short-circuit
- * pattern, IPC fetch with cancellation, loading spinner, and rose-tinted
- * fetch-error string. Layer rendering is delegated back to the caller via
- * `renderLayers` so each section keeps its section-specific body — hooks
- * render hook actions, scripts render commands.
- */
 export function SourceInfoModal<TEntry, TRequest, TInfo>({
   entry,
   title,

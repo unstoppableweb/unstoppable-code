@@ -1,5 +1,7 @@
-import { realpath } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
+import { mkdir, realpath, rm, rmdir, writeFile } from 'node:fs/promises';
 import * as path from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
 import type { ConnectedExecutionHostChannel } from '@canopy/core-platform/execution-host/channel';
 import { LocalSandboxStateError } from '@canopy/core-platform/local-sandbox/store';
 import type {
@@ -17,17 +19,30 @@ import {
   pipelineHostLocalSandboxWriteCheck,
   unadmittedPipelineSetupFailure,
 } from '@canopy/core-runtime/node/pipeline/host';
-import { WorkerPipelineSurvivalAssessmentSchema } from '@canopy/protocol/canopy-core';
+import {
+  WORKER_PIPELINE_ERROR_MAX_LENGTH,
+  WORKER_PIPELINE_EVENT_FILES_MAX_BYTES,
+  WORKER_PIPELINE_LAUNCH_EVENT_TEXT_MAX_BYTES,
+  WorkerPipelineSurvivalAssessmentSchema,
+} from '@canopy/protocol/canopy-core';
 import type {
+  WorkerPipelineEventFiles,
   WorkerPipelineHostRequest,
-  WorkerPipelineLaunchEvent,
+  WorkerPipelineHostLaunch,
+  WorkerPipelineHostLaunchEvent,
 } from '@canopy/protocol/canopy-core';
 import { unionStoredBotModeOrigins } from '@canopy/protocol/bots/bot-mode-origins';
+import {
+  isSameWorkspaceContext,
+  parseWorkspaceContext,
+} from '@canopy/protocol/workspace-context';
 import { parsePipelineText } from '@canopy/execution-engine/pipelines/parse-pipeline';
 import { getTriggerTypes } from '@canopy/execution-engine/types/pipeline';
 import type {
   ExecutionState,
   Pipeline,
+  PipelinePackageBinding,
+  PipelinePackageCapabilityOverlay,
   PipelinePauseResponse,
   PipelinePreferenceLocator,
   ResolvedPipelineExecutionTarget,
@@ -39,14 +54,36 @@ import { normalizeAgentModelConfig } from '@canopy/execution-engine/execution-ty
 import {
   classifyDaemonPipeline,
   resolveDaemonPipelineInputs,
+  type DaemonDeferredStep,
+  type DaemonPipelineClassifierContext,
   type DaemonPipelineClassifierOptions,
 } from '../daemon-eligibility';
-import { createChildCapabilityStore } from './child-capabilities';
+import { reachedStepAdmissionFor } from './runtime-actions';
+import {
+  createChildCapabilityStore,
+  declaresOwnCapabilities,
+} from './child-capabilities';
 import { admitLocalChild, admittedParent } from './local-children';
-import { CHILD_REFUSED_MESSAGE, childAdmissionFor } from './child-pipelines';
+import {
+  CHILD_REFUSED_MESSAGE,
+  childAdmissionFor,
+  refuseUncheckedChildPlace,
+} from './child-pipelines';
+import { createOwnerChildren } from './owner-children';
 import { normalizeExecutionModelAliasPreferences } from '../executor/model-alias-preferences';
 import { normalizePipelinePluginCollectionPreferences } from '../plugin-collection-store';
 import { parseLaunchPluginCollections } from './plugin-collections';
+import { verifyCachedPipelinePackage } from '../package-cache';
+import {
+  hashPipelinePackageYaml,
+  pipelinePackageCarriesPipeline,
+} from '../package-contract';
+import { isPathInside } from '../../lib/path-safety';
+import {
+  buildPipelinePackageOverlay,
+  loadPipelinePackageExecutionOverlay,
+  pipelinePackageSnapshotPath,
+} from '../package-runtime';
 import { listPipelineExecutionPage } from '../execution-list';
 import {
   projectPipelineExecution,
@@ -57,6 +94,7 @@ import {
   cancelPipelineExecution,
   executePipeline,
   isKnownOrphanedExecution,
+  loadSharedPipelineSnapshotFromCache,
   MatrixExecutorInactiveError,
   PipelineExecutionNotFoundError,
   prepareMatrixVariantCancellation,
@@ -64,19 +102,52 @@ import {
   resumePipeline,
   retryMatrixJobExecution,
   retryPipelineExecution,
+  validatePipelineScopes,
 } from '../executor';
-import { recoverOrphanedPipelineExecutions } from '../executor/crash-recovery';
+import { ChildPipelineRunningError } from '../executor/child-retry';
+import { getDefaultShellTypeForCurrentProcess } from '../default-shell';
 import {
+  hasControlReceipt,
+  localControlReceipt,
+} from '../executor/control-receipt';
+import { recoverOrphanedPipelineExecutions } from '../executor/crash-recovery';
+import { PairedRunRefusedError } from '../executor/paired-run-continue';
+import {
+  childRunLineage,
+  keepsSavedChildGrants,
+} from '../executor/child-run-lineage';
+import { resolveReplayLocation } from '../executor/replay-location';
+import { savedPipeline } from '../executor/saved-pipeline';
+import { savedRunStaysInside } from './saved-run-paths';
+import {
+  cleanupExecutionTempDir,
+  finishInterruptedCancellation,
+  getExecutionOutputDir,
+} from '../executor/pipeline-executor';
+import {
+  ExecutionControlAlreadyAppliedError,
+  ExecutionRunChangedError,
+} from '../executor/run-claim';
+import {
+  childExecutionIdsOf,
+  executionClaimAfterSave,
+  finishExecutionCancellation,
+  listEndingExecutions,
   listExecutionSummaries,
+  loadExecutionClaim,
   loadExecutionState,
+  loadExecutionStateRevision,
   normalizeAgentChatAddress,
   normalizeCuratedPipelineSource,
   normalizeExecutionInitiator,
   normalizeSharedPipelineSource,
+  readEndingChildren,
   requestExecutionCancellation,
   saveExecutionState,
+  saveExecutionStateIfUnchanged,
 } from '../executor/execution-state';
 import {
+  claimPipelineOwner,
   configurePipelineOwnerFence,
   createLeasePipelineOwnerFence,
   installPipelineOwnerFence,
@@ -86,6 +157,7 @@ import {
 import type {
   ChildPipelineAdmission,
   ChildPipelineAdmissionRequest,
+  PipelineStepAdmissionRequest,
   DelegatedChildPipelineRequest,
   ExecutionHandle,
   ExecutionOptions,
@@ -99,6 +171,8 @@ import {
   type DaemonHostStepPort,
 } from './host-steps';
 import type { CodexRuntimeService } from '../../codex-runtime';
+import { isMissingPathError } from '@canopy/core-runtime/node/path-safety';
+import { readContainedFile } from '../../lib/contained-file';
 import {
   acquireDaemonPipelineCodexRuntime,
   shutdownDaemonPipelineCodexRuntime,
@@ -107,6 +181,8 @@ import {
   createPipelineOwnerClient,
   type PipelineOwnerClientHost,
 } from './owner-client';
+import { createDaemonAgentSettingsPort } from './agent-settings';
+import { createDaemonAgentStepPort } from './agent-steps';
 import {
   createDaemonIsolatedJobPort,
   createDaemonIsolatedJobVariantSource,
@@ -128,20 +204,12 @@ import {
 
 export interface ServePipelineHostOptions {
   readonly channel: ConnectedExecutionHostChannel;
-  /** Process start identity for the owner fence; null on hosts that cannot prove it. */
   readonly inspectProcess: PipelineOwnerInspector | null;
 }
 
 const DRAIN_TIMEOUT_MS = 10_000;
-/** How long runs get to pause once the core is lost before their steps are killed (CAN-6481). */
 const CORE_LOSS_DRAIN_MS = 5_000;
-/** When a host that lost its core exits regardless (CAN-6481). */
 const CORE_LOSS_EXIT_MS = 15_000;
-/**
- * How long a step's process group is kept after its leader exits, for
- * descendants that outlive it, unless its run ends first (CAN-6481). Short,
- * so a group id the system has since reused is never signalled.
- */
 const RETIRED_PROCESS_GROUP_MS = 60_000;
 
 const TERMINAL: ReadonlySet<ExecutionState['status']> = new Set<
@@ -165,14 +233,12 @@ function isRequestMessage(value: unknown): value is PipelineHostRequestMessage {
   );
 }
 
-/** A remote owner's owner-request floor, when it is one (CP-11). */
 function positiveDeadline(value: unknown): number | undefined {
   return typeof value === 'number' && Number.isSafeInteger(value) && value > 0
     ? value
     : undefined;
 }
 
-/** One line on stderr, without the launch, environment or inputs. */
 function warn(message: string): void {
   process.stderr.write(
     `${JSON.stringify({ level: 'warn', message, details: null })}\n`,
@@ -187,47 +253,124 @@ function eventFor(state: ExecutionState): string {
   return 'execution.updated';
 }
 
-/** A launch's preference locator; anything else is dropped. */
-/**
- * A launch's trigger event as the executor takes it (CAN-6327): the text
- * goes in as `plan_text` or `task_text`, which the executor writes into the
- * run's own folder and hands the steps as `plan_path` or `task_path`.
- */
+type LaunchFileEvent = Exclude<
+  WorkerPipelineHostLaunchEvent,
+  { name: 'dispatch' }
+>;
+
 function launchEventOptions(
-  event: WorkerPipelineLaunchEvent,
+  event: LaunchFileEvent,
+  planPath: string | undefined,
+  runFolder: string,
 ): Pick<ExecutionOptions, 'eventName' | 'eventData'> {
+  const planFile = {
+    ...(event.planCopy !== undefined && {
+      plan_path: path.join(runFolder, 'plan.md'),
+    }),
+    ...(event.planName !== undefined && { plan_path: event.planName }),
+    ...(planPath !== undefined && { plan_path: planPath }),
+  };
   return event.name === 'plan_ready'
     ? {
         eventName: 'plan_ready',
         eventData: {
           plan_ready: {
-            plan_text: event.planText,
+            ...(event.planText !== undefined && { plan_text: event.planText }),
+            ...planFile,
             ...(event.planId !== undefined && { planId: event.planId }),
           },
         },
       }
     : {
         eventName: 'task_ready',
-        eventData: { task_ready: { task_text: event.taskText } },
+        eventData: {
+          task_ready: {
+            ...(event.taskText !== undefined && { task_text: event.taskText }),
+            ...(event.taskCopy !== undefined && {
+              task_path: path.join(runFolder, 'task.md'),
+            }),
+            ...(event.taskName !== undefined && { task_path: event.taskName }),
+            ...(event.planText !== undefined && { plan_text: event.planText }),
+            ...planFile,
+          },
+        },
       };
 }
 
-/**
- * The trigger event a launch runs from: the one it carries, or `workflow`
- * for a definition that declares `workflow` and not `dispatch` (CAN-6868),
- * so its inputs and defaults resolve from `on.workflow.inputs`, as the
- * executor runs such a child in process. A cloud run's delegated child
- * workflow is launched so.
- */
 function launchTriggerOptions(
-  event: WorkerPipelineLaunchEvent | undefined,
+  { event, planPath }: Pick<WorkerPipelineHostLaunch, 'event' | 'planPath'>,
   pipeline: Pipeline,
-): Pick<ExecutionOptions, 'eventName' | 'eventData'> {
-  if (event !== undefined) return launchEventOptions(event);
+  runFolder: string,
+): Pick<ExecutionOptions, 'eventName' | 'eventData' | 'planId'> {
+  if (event !== undefined && event.name !== 'dispatch')
+    return launchEventOptions(event, planPath, runFolder);
   const triggers = getTriggerTypes(pipeline.on);
-  return !triggers.includes('dispatch') && triggers.includes('workflow')
-    ? { eventName: 'workflow' }
-    : {};
+  return {
+    ...(!triggers.includes('dispatch') &&
+      triggers.includes('workflow') && { eventName: 'workflow' as const }),
+    ...(event && { planId: event.planId }),
+  };
+}
+
+type EventCopies = ReadonlyMap<'plan.md' | 'task.md', Uint8Array>;
+
+function sentEventFile(
+  file: WorkerPipelineEventFiles['plan'],
+): Uint8Array | null {
+  if (file === undefined) return null;
+  const bytes = Buffer.concat(
+    file.parts.map((part) => Buffer.from(part, 'base64')),
+  );
+  return bytes.byteLength === file.bytes &&
+    createHash('sha256').update(bytes).digest('hex') === file.sha256
+    ? bytes
+    : null;
+}
+
+function eventCopiesOf({
+  event,
+  eventFiles,
+}: Pick<WorkerPipelineHostLaunch, 'event' | 'eventFiles'>): EventCopies | null {
+  const copies = new Map<'plan.md' | 'task.md', Uint8Array>();
+  const fileEvent =
+    event === undefined || event.name === 'dispatch' ? undefined : event;
+  const taskCopy =
+    fileEvent?.name === 'task_ready' ? fileEvent.taskCopy : undefined;
+  for (const [name, copy, file] of [
+    ['plan.md', fileEvent?.planCopy, eventFiles?.plan],
+    ['task.md', taskCopy, eventFiles?.task],
+  ] as const) {
+    if ((copy === 'sent') !== (file !== undefined)) return null;
+    if (copy === 'empty') copies.set(name, new Uint8Array());
+    if (copy !== 'sent') continue;
+    const bytes = sentEventFile(file);
+    if (bytes === null) return null;
+    copies.set(name, bytes);
+  }
+  return copies;
+}
+
+async function removeEventCopies(
+  copies: EventCopies,
+  runFolder: string,
+): Promise<void> {
+  if (copies.size === 0) return;
+  for (const name of copies.keys())
+    await rm(path.join(runFolder, name), { force: true });
+  await rmdir(runFolder).catch(() => undefined);
+}
+
+async function writeEventCopies(
+  copies: EventCopies,
+  runFolder: string,
+): Promise<void> {
+  if (copies.size === 0) return;
+  await mkdir(runFolder, { recursive: true });
+  for (const [name, bytes] of copies) {
+    const file = path.join(runFolder, name);
+    await rm(file, { force: true });
+    await writeFile(file, bytes, { flag: 'wx', mode: 0o600 });
+  }
 }
 
 function parsePreferenceLocator(
@@ -254,7 +397,6 @@ function parsePreferenceLocator(
   };
 }
 
-/** Whether `dataRoot` is the data root this host resolves for itself. */
 async function isOwnDataRoot(dataRoot: string): Promise<boolean> {
   try {
     const [own, sent] = await Promise.all([
@@ -267,22 +409,136 @@ async function isOwnDataRoot(dataRoot: string): Promise<boolean> {
   }
 }
 
-/**
- * How a launch begins: a start runs it fresh; a recovery control runs a
- * stored run again with the launch's runtime and options (CAN-6103).
- */
+interface HostRunPackage {
+  readonly overlay: PipelinePackageCapabilityOverlay;
+  readonly bindings: readonly PipelinePackageBinding[];
+  readonly input?: NonNullable<ExecutionOptions['pipelinePackage']>;
+}
+
+async function startPackage(
+  hostLaunch: PipelineHostLaunch,
+  pipeline: Pipeline,
+): Promise<HostRunPackage | null> {
+  const sent = hostLaunch.launch.pipelinePackage;
+  const cachedPackagePath = hostLaunch.packagePath;
+  if (sent === undefined || cachedPackagePath === undefined) return null;
+  const manifest = await verifyCachedPipelinePackage(
+    cachedPackagePath,
+    sent.digest,
+  );
+  if (
+    !manifest ||
+    !pipelinePackageCarriesPipeline(
+      manifest,
+      hashPipelinePackageYaml(sent.rawPipeline),
+    )
+  )
+    return null;
+  const reviewed = parsePipelineText(
+    JSON.stringify(parsePipelineText(sent.rawPipeline)),
+  );
+  if (!isDeepStrictEqual(reviewed, pipeline)) return null;
+  return {
+    overlay: buildPipelinePackageOverlay(
+      sent.digest,
+      cachedPackagePath,
+      manifest,
+    ),
+    bindings: manifest.bindings,
+    input: {
+      digest: sent.digest,
+      rawPipeline: sent.rawPipeline,
+      manifest,
+      cachedPackagePath,
+      source: sent.source,
+    },
+  };
+}
+
+async function replayPackage(
+  digest: string,
+  executionId: string,
+  dir: string,
+): Promise<HostRunPackage | null> {
+  const snapshot = (await loadExecutionState(executionId, dir))
+    ?.pipeline_package_snapshot;
+  if (
+    snapshot?.digest !== digest ||
+    path.resolve(snapshot.cachedPackagePath) !==
+      path.resolve(
+        pipelinePackageSnapshotPath(getExecutionOutputDir(dir, executionId)),
+      )
+  )
+    return null;
+  const overlay = await loadPipelinePackageExecutionOverlay(snapshot);
+  return overlay ? { overlay, bindings: snapshot.bindings } : null;
+}
+
 interface LaunchRun {
   readonly begin: (
     pipeline: Pipeline,
     options: ExecutionOptions,
   ) => Promise<ExecutionHandle>;
-  /** The host's answer for the run it began. */
   readonly answer: (state: ExecutionState) => unknown;
-  /** What the host answers when the executor refuses it. */
   readonly refused: PipelineHostErrorCode;
-  /** Runs before the failure response is posted when starting fails. */
-  readonly onFail?: () => Promise<void>;
+  readonly replayOf?: string;
+  readonly retried?: {
+    readonly pipeline: Pipeline;
+    readonly inputs: ExecutionState['inputs'];
+  };
+  readonly onFail?: () => Promise<ExecutionState | undefined>;
 }
+
+async function namesSavedFolders(
+  { params, launch, restored }: PipelineHostLaunch,
+  saved: ExecutionState,
+): Promise<boolean> {
+  if (!restored || params.runScope !== 'directory') return true;
+  try {
+    const {
+      target,
+      cwd,
+      repo_path: repoPath,
+    } = await resolveReplayLocation(saved, {});
+    const folder = target && target.scope !== 'global' ? target.path : cwd;
+    return (
+      folder === launch.cwd &&
+      (repoPath === undefined || launch.repoPath !== undefined)
+    );
+  } catch {
+    return false;
+  }
+}
+
+function namesSavedPlan(
+  { launch }: PipelineHostLaunch,
+  { event_data: event }: ExecutionState,
+  executionsDir: string,
+): boolean {
+  const file = event?.plan_ready?.plan_path ?? event?.task_ready?.plan_path;
+  return !file || file === launch.planPath || isPathInside(executionsDir, file);
+}
+
+function belongsToAnotherOwner(
+  { params, restored }: PipelineHostLaunch,
+  { execution_context: saved }: ExecutionState,
+): boolean {
+  if (!restored || saved === undefined || !params.owner) return false;
+  const context = parseWorkspaceContext(saved);
+  const owner = parseWorkspaceContext(params.owner);
+  return (
+    context !== null &&
+    owner !== null &&
+    !isSameWorkspaceContext(context, owner)
+  );
+}
+
+const LAUNCH_REFUSALS: ReadonlySet<PipelineHostErrorCode> = new Set([
+  'model_steps',
+  'host_steps',
+  'start_failed',
+  'run_changed',
+]);
 
 const START: LaunchRun = {
   begin: (pipeline, options) => executePipeline(pipeline, options),
@@ -290,17 +546,18 @@ const START: LaunchRun = {
   refused: 'start_failed',
 };
 
-/** A control's answer for the run it started (CAN-6103). */
 function controlStarted(state: ExecutionState): unknown {
   return { outcome: 'started', execution: projectPipelineExecution(state) };
 }
 
-/** A control's answer for a run it updated without starting (CAN-9910). */
+function controlReplayed(state: ExecutionState): unknown {
+  return { replayed: true, result: controlStarted(state) };
+}
+
 function controlUpdated(state: ExecutionState): unknown {
   return { outcome: 'updated', execution: projectPipelineExecution(state) };
 }
 
-/** The options a replay takes: the launch's, without what it reads from the stored run. */
 function replayOptionsOf(
   options: ExecutionOptions,
 ): Omit<
@@ -344,7 +601,15 @@ function replayOptionsOf(
   return rest;
 }
 
-/** The executor's pause answers for a control's (CAN-4141). */
+async function runsElsewhere(state: ExecutionState): Promise<boolean> {
+  return (
+    (state.status === 'running' || state.status === 'pending') &&
+    state.owner_pid !== undefined &&
+    state.owner_pid !== process.pid &&
+    !(await isKnownOrphanedExecution(state))
+  );
+}
+
 function pauseResponsesOf(
   control: Extract<
     PipelineHostControl,
@@ -361,10 +626,6 @@ function pauseResponsesOf(
   }));
 }
 
-/**
- * The named pauses still current on a run, for a resume that answers
- * `stale_noop` when none is; every pause when it names none (CAN-4141).
- */
 function currentReasonIds(
   state: ExecutionState,
   reasonIds: readonly string[] | undefined,
@@ -378,37 +639,22 @@ function currentReasonIds(
 interface LiveRun {
   readonly handle: ExecutionHandle;
   readonly runtime: ExecutionRuntime;
-  /** Withdraws the run's pending owner requests (CAN-5095). */
+  readonly strictMcp: boolean;
   readonly ownerRequests?: AbortController;
 }
 
-/** Serves one pipeline host over its execution host channel (CAN-5086). */
 export function servePipelineHost(options: ServePipelineHostOptions): void {
   const { channel } = options;
   let executionsDir: string | null = null;
-  /** The configured check of each local sandbox write (CAN-8965). */
   let admitLocalSandboxWrite: ExecutionRuntime['admitLocalSandboxWrite'];
   let admissionOpen = true;
-  /** Set once the core is lost (CAN-6481): step groups are kept for the kill pass. */
   let coreLossStarted = false;
   let lastBundledActionsDir = '';
   const runs = new Map<string, LiveRun>();
   const exitRequests: number[] = [];
-  /** Starts admitted but not yet answered; checkpoint and exit wait for them. */
   const admitting = new Set<Promise<void>>();
-  /**
-   * Each run until its executor settles. A run leaves `runs` on its outcome
-   * event but still writes under the data root until then; checkpoint and
-   * exit wait for it.
-   */
   const finishing = new Map<ExecutionHandle, Promise<void>>();
-  /**
-   * Executions a start or a recovery control is admitting (CAN-6103), with
-   * when it settles: two never launch an executor for the same execution,
-   * and a cancel waits for the run it would otherwise miss.
-   */
   const claimed = new Map<string, Promise<void>>();
-  /** Runs `work` with `executionIds` claimed; false when one already is. */
   const claiming = async (
     executionIds: readonly string[],
     work: () => Promise<void>,
@@ -429,25 +675,27 @@ export function servePipelineHost(options: ServePipelineHostOptions): void {
     }
     return true;
   };
-  /** Executions started `ownerBound`; only they take host steps and `pause` (CAN-5771). */
   const ownerBound = new Set<string>();
   let hostSteps: DaemonHostStepPort | null = null;
-  /** Owner requests of model steps (CAN-5095). */
   let ownerRequests: PipelineOwnerClientHost | null = null;
   const ledgerOwner = new PipelineLedgerOwnerLifetime();
-  /** A remote owner's lease TTL, the least a short owner request waits (CP-11). */
   let ownerRequestDeadlineMs: number | undefined;
   let codexMcpLauncher: PipelineHostLauncherCommand | null = null;
-  /** A cloud runner's lease fence (CAN-6198); null under the local fence. */
   let leaseFence: PipelineLeaseOwnerFence | null = null;
-  /** Whether this runner incarnation's lease lapsed or was superseded. */
   const fenced = (): boolean =>
     leaseFence !== null && leaseFence.state() !== 'held';
+  const localReceiptOf = (requestId: string): string | undefined =>
+    leaseFence !== null || ownerRequestDeadlineMs !== undefined
+      ? undefined
+      : localControlReceipt(requestId);
+  const commandIdOf = (control: PipelineHostControl): string | undefined =>
+    control.remoteCommand
+      ? control.params.requestId
+      : localReceiptOf(control.params.requestId);
   let dataRoot: string | null = null;
-  /** The provider CLIs the host's first model-step launch named (D21). */
+  let secureDataRoot: string | null = null;
   let providerBinaries: { claude: string; codex: string } | null = null;
   let bundledResourcesDir: string | null = null;
-  /** A sized host's memory, as configured (CAN-6325); null holds no step. */
   let readMemory: ReturnType<typeof createPipelineHostMemoryReader> | null =
     null;
 
@@ -457,7 +705,6 @@ export function servePipelineHost(options: ServePipelineHostOptions): void {
   const respond = (id: number, value: unknown): void => {
     post({ kind: 'response', id, ok: true, value });
   };
-  /** Tells the run's streams about a state no executor event reported. */
   const publish = (executionId: string, state: ExecutionState): void => {
     post({
       kind: 'execution',
@@ -466,16 +713,11 @@ export function servePipelineHost(options: ServePipelineHostOptions): void {
       execution: projectPipelineExecution(state),
     });
   };
-  /**
-   * Refuses a request. Only the cause's allowlisted name and errno leave the
-   * host, never its message (CAN-7113).
-   */
   const fail = (
     id: number,
     code: PipelineHostErrorCode,
     cause?: unknown,
   ): void => {
-    // Each field is read once, so the allowlist checks the value sent.
     const facts =
       cause instanceof Error
         ? pipelineHostErrorFacts({
@@ -489,17 +731,17 @@ export function servePipelineHost(options: ServePipelineHostOptions): void {
       ok: false,
       error: {
         code,
-        message: 'The pipeline host refused the request.',
+        message:
+          (code === 'workflow' || code === 'paired_device') &&
+          cause instanceof Error &&
+          cause.message
+            ? cause.message.slice(0, WORKER_PIPELINE_ERROR_MAX_LENGTH)
+            : 'The pipeline host refused the request.',
         ...facts,
       },
     });
   };
 
-  /**
-   * Each step process group, so a lost core leaves none behind (CAN-6481):
-   * kept while its leader runs, then briefly for descendants that outlive
-   * it, and dropped when its run ends.
-   */
   const processGroups = new Map<
     string,
     { readonly group: number; readonly executionId: string | undefined }
@@ -553,7 +795,6 @@ export function servePipelineHost(options: ServePipelineHostOptions): void {
       });
   };
 
-  /** Points the host's provider CLIs at the app's own, once (D21); false for other paths. */
   const useProviderBinaries = (binaries: {
     claude: string;
     codex: string;
@@ -569,7 +810,6 @@ export function servePipelineHost(options: ServePipelineHostOptions): void {
     return true;
   };
 
-  /** Points the host's builtin skills at the app's own resources, once (CAN-5832); false for another folder. */
   const useBundledResources = (dir: string): boolean => {
     if (bundledResourcesDir !== null) return bundledResourcesDir === dir;
     bundledResourcesDir = dir;
@@ -581,8 +821,6 @@ export function servePipelineHost(options: ServePipelineHostOptions): void {
     if (runs.get(executionId)?.handle !== handle) return;
     runs.delete(executionId);
     ownerBound.delete(executionId);
-    // Once the core is lost every group stays for its kill pass, including
-    // those of runs that finish pausing first.
     if (!coreLossStarted)
       for (const [id, entry] of processGroups)
         if (entry.executionId === executionId) processGroups.delete(id);
@@ -598,6 +836,29 @@ export function servePipelineHost(options: ServePipelineHostOptions): void {
       ...(admitLocalSandboxWrite && { admitLocalSandboxWrite }),
     });
 
+  const childRefusal = async (
+    dir: string,
+    child: ExecutionState,
+    launch: PipelineHostLaunch['launch'],
+  ): Promise<PipelineHostErrorCode | null> => {
+    const parents = new Set<string>();
+    let parentId = child.parent_execution_id;
+    while (parentId !== undefined && !parents.has(parentId)) {
+      if (claimed.has(parentId) || runs.has(parentId)) return 'control_failed';
+      parents.add(parentId);
+      const parent = await loadExecutionState(parentId, dir).catch(() => null);
+      parentId = parent?.parent_execution_id;
+    }
+    const continues =
+      leaseFence === null &&
+      ownerRequestDeadlineMs === undefined &&
+      launch.ownerBound !== true &&
+      !declaresOwnCapabilities(child.pipeline_snapshot) &&
+      keepsSavedChildGrants(child, launch.childPipelineAuthorizations) &&
+      (await childRunLineage(child, dir)) !== null;
+    return continues ? null : 'model_steps';
+  };
+
   const start = async (
     id: number,
     dir: string,
@@ -608,14 +869,41 @@ export function servePipelineHost(options: ServePipelineHostOptions): void {
       code: PipelineHostErrorCode,
       cause?: unknown,
     ): Promise<void> => {
-      await run.onFail?.().catch(() => undefined);
+      const kept = await run.onFail?.().catch(() => undefined);
+      if (kept && hostLaunch.restored && LAUNCH_REFUSALS.has(code))
+        return respond(id, controlUpdated(kept));
       fail(id, code, cause);
     };
     if (!admissionOpen || fenced()) return refuse('closed');
-    const { params, launch, processEnvironment } = hostLaunch;
-    // The daemon and a cloud runner send only runs they verified (D6, D17,
-    // CAN-6173). A worktree run names its workspace and worktree; a global or
-    // directory run may name them as its context (CAN-9910 P1-G1).
+    const { params, launch, processEnvironment, claimRevision } = hostLaunch;
+    const read =
+      hostLaunch.restored && run.replayOf !== undefined
+        ? await loadExecutionClaim(run.replayOf, dir)
+        : undefined;
+    if (read === null) return refuse('not_found');
+    if (claimRevision !== undefined && read?.claim !== claimRevision)
+      return refuse('run_changed');
+    const saved = read?.state;
+    if (saved && belongsToAnotherOwner(hostLaunch, saved))
+      return refuse('run_changed');
+    const refusal =
+      saved?.parent_execution_id === undefined
+        ? null
+        : await childRefusal(dir, saved, launch);
+    if (
+      refusal === 'control_failed' ||
+      (saved &&
+        !(
+          namesSavedPlan(hostLaunch, saved, dir) &&
+          (await namesSavedFolders(hostLaunch, saved))
+        ))
+    ) {
+      const kept = await run.onFail?.().catch(() => undefined);
+      return kept
+        ? respond(id, controlUpdated(kept))
+        : fail(id, 'control_failed');
+    }
+    if (refusal !== null) return refuse(refusal);
     const worktree =
       params.runScope === 'worktree' &&
       params.workspaceId !== null &&
@@ -641,25 +929,67 @@ export function servePipelineHost(options: ServePipelineHostOptions): void {
         : { scope: 'directory', path: launch.cwd };
     lastBundledActionsDir = launch.bundledActionsDir;
     const isOwnerBound = launch.ownerBound === true;
-    // A remote owner (a cloud runner's web core) arrives with a lease fence
-    // or an owner deadline (CAN-6422).
+    const strictMcp = launch.claudeWorkerStrictMcp === true;
     const remoteOwner =
       leaseFence !== null || ownerRequestDeadlineMs !== undefined;
-    // Cloud delegation and owner capabilities stay separate from a desktop
-    // run's preauthorized, same-target children (CAN-9910).
+    if (strictMcp && (!isOwnerBound || remoteOwner))
+      return refuse('start_failed');
+    const { planPath } = launch;
+    const { planRoot } = hostLaunch;
+    const planFile =
+      planPath !== undefined && planRoot !== undefined && !remoteOwner
+        ? { path: planPath, root: planRoot }
+        : undefined;
+    if (planPath !== undefined && !planFile) return refuse('start_failed');
+    if (planFile && run.replayOf === undefined)
+      try {
+        await readContainedFile(
+          planFile.root,
+          planFile.path,
+          WORKER_PIPELINE_LAUNCH_EVENT_TEXT_MAX_BYTES,
+        );
+      } catch (error) {
+        const { event } = launch;
+        if (
+          event === undefined ||
+          event.name === 'dispatch' ||
+          event.planText !== undefined ||
+          !isMissingPathError(error)
+        )
+          return refuse('start_failed', error);
+      }
+    const eventCopies: EventCopies | null =
+      run === START ? eventCopiesOf(launch) : new Map();
+    if (
+      eventCopies === null ||
+      (launch.eventFiles !== undefined && remoteOwner)
+    )
+      return refuse('start_failed');
     const runsChildren = isOwnerBound && remoteOwner;
+    const modelProviders =
+      isOwnerBound && !remoteOwner && launch.modelProviders === 'owner';
+    const modelTurns = modelProviders && launch.modelTurns === 'owner';
+    if (modelTurns && launch.runtimeActions === 'check')
+      return refuse('start_failed');
+    const takesRuntimeModels =
+      isOwnerBound &&
+      !remoteOwner &&
+      launch.runtimeModels === 'owner' &&
+      launch.precommitHooks === 'owner';
     const localChildren =
-      !remoteOwner && launch.childPipelineAuthorizations !== undefined;
+      !remoteOwner &&
+      (launch.childPipelineAuthorizations !== undefined ||
+        launch.childWorkflows === 'owner');
     let childAdmission:
       | ((
           request: ChildPipelineAdmissionRequest,
         ) => Promise<ChildPipelineAdmission>)
       | null = null;
+    let stepAdmission: ReturnType<typeof reachedStepAdmissionFor> | null = null;
     const launcher = codexMcpLauncher;
     const configuredRoot = dataRoot ?? path.dirname(dir);
+    const configuredSecureRoot = secureDataRoot;
     const runOwnerRequests = isOwnerBound ? new AbortController() : undefined;
-    // A same-target child's own collections and aliases, resolved by the
-    // run's core as the child starts (CAN-6868 follow-up 3).
     const childCapabilities =
       runsChildren && ownerRequests !== null
         ? createChildCapabilityStore({
@@ -669,14 +999,35 @@ export function servePipelineHost(options: ServePipelineHostOptions): void {
             ...(runOwnerRequests && { signal: runOwnerRequests.signal }),
           })
         : undefined;
-    // The run's collections as its core resolved them (CAN-5832); a snapshot
-    // that does not parse refuses the launch.
+    const ownerChildren =
+      launch.childWorkflows === 'owner' &&
+      isOwnerBound &&
+      !remoteOwner &&
+      ownerRequests !== null
+        ? createOwnerChildren(ownerRequests, {
+            executionId: params.executionId,
+            owner: params.owner,
+            childFolders: launch.childFolders === 'checked',
+            ...(runOwnerRequests && { signal: runOwnerRequests.signal }),
+          })
+        : undefined;
+    if (launch.childWorkflows === 'owner' && !ownerChildren)
+      return refuse('start_failed');
     const pluginCollections =
       isOwnerBound && launch.pluginCollectionSnapshots
         ? parseLaunchPluginCollections(launch.pluginCollectionSnapshots)
         : undefined;
     if (pluginCollections === null) return refuse('start_failed');
+    const ownerPlugins = launch.codexPlugins === 'owner';
+    if (ownerPlugins && (!isOwnerBound || remoteOwner))
+      return refuse('start_failed');
     const runtime = createDaemonPipelineRuntime({
+      executionId: params.executionId,
+      ...(planFile && { planFile }),
+      ...(!remoteOwner && {
+        runFilesMaxBytes: WORKER_PIPELINE_EVENT_FILES_MAX_BYTES,
+        confinesPlanFiles: true,
+      }),
       ...(!remoteOwner &&
         hostLaunch.survivalAssessment?.disposition === 'continues' && {
           nativeModelPlan: Object.freeze(
@@ -691,6 +1042,13 @@ export function servePipelineHost(options: ServePipelineHostOptions): void {
       ...(admitLocalSandboxWrite && { admitLocalSandboxWrite }),
       ...(pluginCollections && { pluginCollections }),
       ...(childCapabilities && { childCapabilities }),
+      ...(ownerChildren && {
+        childCapabilities: ownerChildren.capabilities,
+        ownerChildPorts: ownerChildren.ports,
+        ...(ownerChildren.resolveWorktree && {
+          resolveChildWorktree: ownerChildren.resolveWorktree,
+        }),
+      }),
       onStepNotifications: (stepId, notifications): void => {
         for (const { title, body } of notifications)
           post({
@@ -740,16 +1098,21 @@ export function servePipelineHost(options: ServePipelineHostOptions): void {
         admitChildPipeline: async (
           request: ChildPipelineAdmissionRequest,
         ): Promise<ChildPipelineAdmission> => {
-          // Set once the launch is classified, before anything runs.
           if (childAdmission === null)
             throw new Error(CHILD_REFUSED_MESSAGE(request.pipelineId));
+          if (localChildren)
+            refuseUncheckedChildPlace(
+              request,
+              ownerChildren?.resolveWorktree !== undefined,
+            );
           return childAdmission(request);
         },
       }),
+      ...(launch.runtimeActions === 'check' && {
+        admitStep: (request: PipelineStepAdmissionRequest): string | null =>
+          stepAdmission === null ? null : stepAdmission(request),
+      }),
       ...(worktree && { worktree }),
-      // A read-only job's variants run as child runs its owner places, each
-      // in a sandbox of its own; a variant's own run runs the request its
-      // owner holds (CAN-6892 part 2). Only a cloud runner's owner asks.
       ...(runsChildren &&
         ownerRequests &&
         launch.isolatedJobs === 'owner' && {
@@ -767,8 +1130,6 @@ export function servePipelineHost(options: ServePipelineHostOptions): void {
           }),
         }),
       ...(isOwnerBound && hostSteps && { pipelineHostActions: hostSteps }),
-      // A desktop owner decides each step of a run Bots started (CAN-10162
-      // R5); a remote owner keeps no Bot modes.
       ...(isOwnerBound &&
         ownerRequests &&
         !remoteOwner && {
@@ -777,20 +1138,20 @@ export function servePipelineHost(options: ServePipelineHostOptions): void {
             owner: params.owner,
           }),
         }),
-      // A brokered run's pre-commit failures go to its owner (CAN-6739).
       ...(isOwnerBound &&
         ownerRequests &&
-        launch.repositoryActions === 'brokered' && {
+        (takesRuntimeModels ||
+          (remoteOwner && launch.repositoryActions === 'brokered')) && {
           reportPrecommitFailures: createDaemonPrecommitReporter(
             ownerRequests,
             {
               executionId: params.executionId,
               owner: params.owner,
+              ...(takesRuntimeModels && { nested: true as const }),
               ...(runOwnerRequests && { signal: runOwnerRequests.signal }),
             },
           ),
         }),
-      // A plan or task run's plan writes go to its owner (CAN-6327).
       ...(isOwnerBound &&
         ownerRequests &&
         launch.event && {
@@ -799,21 +1160,44 @@ export function servePipelineHost(options: ServePipelineHostOptions): void {
             owner: params.owner,
           }),
         }),
-      // Model ports only for a launch with model steps: Electron main answers
-      // owner requests only for those (CAN-5095), and every other step must
-      // not wait on it, as an unbound launch does not.
+      ...(hostLaunch.withoutApp && { withoutApp: true as const }),
+      ...(ownerRequests && {
+        agentSettings: createDaemonAgentSettingsPort(ownerRequests, {
+          executionId: params.executionId,
+          owner: params.owner,
+        }),
+      }),
+      ...(ownerRequests &&
+        hostLaunch.agentSteps === 'daemon' && {
+          openAgentStep: createDaemonAgentStepPort(ownerRequests, {
+            executionId: params.executionId,
+            owner: params.owner,
+            ...(hostLaunch.agentPayer?.accountType && {
+              accountType: hostLaunch.agentPayer.accountType,
+            }),
+          }),
+        }),
       ...(isOwnerBound &&
         ownerRequests &&
         launch.providerBinaries && {
           owner: createDaemonPipelineOwnerPorts(ownerRequests, {
             executionId: params.executionId,
             owner: params.owner,
+            ...(params.workspaceId !== null && {
+              projectId: params.workspaceId,
+            }),
+            ...(params.worktreeId !== null && {
+              worktreeId: params.worktreeId,
+            }),
             ...(runOwnerRequests && { signal: runOwnerRequests.signal }),
-            // A remote owner (a cloud runner's web core, CAN-6422) arrives
-            // with a lease fence or an owner deadline: its Feed tools run
-            // here, over owner.ledger.operation.
             remoteOwner,
-            ...(!remoteOwner && { ledgerOwner }),
+            ...(!remoteOwner && {
+              ledgerOwner,
+              detachedLedger:
+                hostLaunch.survivalAssessment?.disposition === 'continues',
+            }),
+            ...(ownerPlugins && { codexPlugins: 'owner' as const }),
+            ...(modelTurns && { modelTurns }),
             ...(launch.codexEnvironment && {
               codexEnvironment: launch.codexEnvironment,
             }),
@@ -822,15 +1206,33 @@ export function servePipelineHost(options: ServePipelineHostOptions): void {
             codexRuntime: (): CodexRuntimeService =>
               acquireDaemonPipelineCodexRuntime({
                 dataRoot: configuredRoot,
+                ...(configuredSecureRoot !== null && {
+                  secureDataRoot: configuredSecureRoot,
+                }),
                 mcpLauncher: launcher,
                 onProcess: (event) => post({ kind: 'process', ...event }),
               }),
           }),
         }),
     });
+    if (
+      claimRevision !== undefined &&
+      !(
+        saved &&
+        (await savedRunStaysInside(saved, {
+          ...hostLaunch,
+          startsOver: run.replayOf !== params.executionId,
+        }))
+      )
+    )
+      return refuse('host_steps');
     let pipeline: Pipeline;
     try {
-      pipeline = parsePipelineText(JSON.stringify(launch.pipeline));
+      pipeline =
+        run.retried?.pipeline ??
+        (saved
+          ? savedPipeline(saved)
+          : parsePipelineText(JSON.stringify(launch.pipeline)));
       if (
         launch.parent &&
         (remoteOwner ||
@@ -846,61 +1248,83 @@ export function servePipelineHost(options: ServePipelineHostOptions): void {
     } catch (error) {
       return refuse('start_failed', error);
     }
-    // Model steps resolve against their core's model registry; a later launch's
-    // wins. Its supervisor revokes survival of runs admitted under another.
     if (
       isOwnerBound &&
       launch.modelCatalog &&
       !applyModelRegistrySnapshot(launch.modelCatalog)
     )
       return refuse('start_failed');
+    let runPackage: HostRunPackage | undefined;
+    const packageDigest =
+      launch.pipelinePackage?.digest ??
+      saved?.pipeline_package_snapshot?.digest;
+    if (packageDigest !== undefined) {
+      const checked = remoteOwner
+        ? null
+        : await (
+            run.replayOf === undefined
+              ? startPackage(hostLaunch, pipeline)
+              : replayPackage(packageDigest, run.replayOf, dir)
+          ).catch(() => null);
+      if (checked === null) return refuse('package');
+      runPackage = checked;
+    }
     const classifierOptions: DaemonPipelineClassifierOptions = {
       hostSteps: isOwnerBound ? 'owner' : 'refuse',
       modelSteps: isOwnerBound ? 'claude_codex' : 'refuse',
       commitHooks:
         isOwnerBound && launch.precommitHooks === 'owner' ? 'owner' : 'refuse',
-      // A cloud runner's sandbox holds the run's GitHub credentials, and
-      // this host reports pre-commit failures itself (CAN-6739).
       repositoryActions:
         isOwnerBound && launch.repositoryActions === 'brokered'
           ? 'brokered'
           : 'refuse',
-      // The executor resolves a composite's inputs as the classifier does;
-      // which runs reach the host is the dispatching core's choice (CAN-6316 G4).
       compositeModels: isOwnerBound ? 'resolve' : 'refuse',
-      // A remote owner gets a copy of each file a message attaches
-      // (CAN-6857), so a cloud runner takes `attachments`.
       hostAttachments: isOwnerBound && remoteOwner ? 'copy' : 'refuse',
+      sendInputs: isOwnerBound && !remoteOwner ? 'owner' : 'refuse',
       childPipelines: runsChildren || localChildren ? 'host' : 'refuse',
-      // Cloud model preflight checked a matrix axis model's values, and the
-      // owner admits each model as its step asks for a route (CAN-7018).
       matrixModels: runsChildren ? 'owner' : 'refuse',
-      // Its owner runs a child on another target in a sandbox of its own
-      // (CAN-6868 part 3).
       delegatedChildren: runsChildren && hostSteps ? 'owner' : 'refuse',
+      childTargets: ownerChildren?.resolveWorktree ? 'checked' : 'refuse',
+      modelProviders: modelProviders ? 'owner' : 'refuse',
+      modelTurns: modelTurns ? 'owner' : 'refuse',
+      runtimeModels: takesRuntimeModels ? 'owner' : 'refuse',
+      ...(ownerPlugins && { codexPlugins: 'owner' as const }),
+    };
+    const deferred: DaemonDeferredStep[] = [];
+    const classifierContext: DaemonPipelineClassifierContext = {
+      runtime,
+      repoPath: launch.repoPath ?? launch.cwd,
+      ...(launch.runtimeActions === 'check' &&
+        !remoteOwner && {
+          onStepDeferred: (step: DaemonDeferredStep): void => {
+            deferred.push(step);
+          },
+        }),
+      ...(isOwnerBound &&
+        launch.modelAliasResolutions && {
+          modelAliases: launch.modelAliasResolutions,
+        }),
+      ...(pluginCollections && {
+        pluginCollections: new Set(Object.keys(pluginCollections)),
+        codexPluginCollections:
+          codexServablePluginCollections(pluginCollections),
+      }),
+      ...(isOwnerBound && {
+        inputs:
+          run.retried?.inputs ??
+          (saved
+            ? { ...saved.inputs, ...launch.inputs }
+            : resolveDaemonPipelineInputs(pipeline, launch.inputs)),
+      }),
+      ...(isOwnerBound && { env: launch.env }),
+      ...(runPackage && {
+        packageOverlay: runPackage.overlay,
+        packageBindings: runPackage.bindings,
+      }),
     };
     const classification = classifyDaemonPipeline(
       pipeline,
-      {
-        runtime,
-        repoPath: launch.repoPath ?? launch.cwd,
-        // The run's aliases as its core resolved them at launch (CAN-5832).
-        ...(isOwnerBound &&
-          launch.modelAliasResolutions && {
-            modelAliases: launch.modelAliasResolutions,
-          }),
-        ...(pluginCollections && {
-          pluginCollections: new Set(Object.keys(pluginCollections)),
-          // Read here from the snapshots, as the core read them (CAN-6168).
-          codexPluginCollections:
-            codexServablePluginCollections(pluginCollections),
-        }),
-        // The run's inputs, resolved as its core and executor do (CAN-6012).
-        ...(isOwnerBound && {
-          inputs: resolveDaemonPipelineInputs(pipeline, launch.inputs),
-        }),
-        ...(isOwnerBound && { env: launch.env }),
-      },
+      classifierContext,
       classifierOptions,
     );
     if (!classification.eligible)
@@ -911,8 +1335,10 @@ export function servePipelineHost(options: ServePipelineHostOptions): void {
           ? 'host_steps'
           : 'model_steps',
       );
+    const sendsModel = classification.sendInputs?.includes('model') === true;
+    if (sendsModel && (!launch.modelCatalog || !launch.providerBinaries))
+      return refuse('start_failed');
     if (classification.modelSteps > 0) {
-      // Model steps run the app's own CLIs (D21), Codex ones the run's Codex environment (D20).
       if (
         !launch.modelCatalog ||
         !launch.providerBinaries ||
@@ -927,8 +1353,6 @@ export function servePipelineHost(options: ServePipelineHostOptions): void {
       )
         return refuse('start_failed');
     }
-    // A read-only job variant's own run (CAN-6892) was checked as its
-    // parent's whole workflow, and runs only the variant's job.
     let executed = pipeline;
     if (launch.isolatedJobs === 'variant') {
       const variant =
@@ -938,9 +1362,6 @@ export function servePipelineHost(options: ServePipelineHostOptions): void {
       if (variant === null) return refuse('start_failed');
       executed = variant;
     }
-    // A run with children may start model steps only they hold: the
-    // launch's CLIs are taken when it brings them, and its resources, where
-    // a bundled child resolves from, whenever it names them (CAN-6868).
     const children = (classification.childPipelines ?? 0) > 0;
     if (
       children &&
@@ -954,8 +1375,38 @@ export function servePipelineHost(options: ServePipelineHostOptions): void {
       launch.bundledResourcesDir !== undefined &&
       launch.providerBinaries !== undefined &&
       useProviderBinaries(launch.providerBinaries);
-    const modelsReady = classification.modelSteps > 0 || childModels;
-    if (children && localChildren)
+    const uncheckedSteps = deferred.some((step) => step.unchecked);
+    const uncheckedModels =
+      uncheckedSteps &&
+      launch.modelCatalog !== undefined &&
+      launch.bundledResourcesDir !== undefined &&
+      launch.providerBinaries !== undefined &&
+      useProviderBinaries(launch.providerBinaries) &&
+      useBundledResources(launch.bundledResourcesDir);
+    const modelsReady =
+      classification.modelSteps > 0 || childModels || uncheckedModels;
+    if (deferred.length > 0)
+      stepAdmission = reachedStepAdmissionFor({
+        executionId: params.executionId,
+        pipeline,
+        context: classifierContext,
+        options: classifierOptions,
+        nodeReady: launch.nodeProcess !== undefined,
+        modelsReady,
+        codexReady: launch.codexEnvironment !== undefined && launcher !== null,
+      });
+    if (children && ownerChildren)
+      childAdmission = (request): Promise<ChildPipelineAdmission> =>
+        ownerChildren.admit(request, {
+          runtime,
+          repoPath: launch.repoPath ?? launch.cwd,
+          env: launch.env,
+          options: classifierOptions,
+          modelsReady,
+          codexReady:
+            launch.codexEnvironment !== undefined && launcher !== null,
+        });
+    else if (children && localChildren)
       childAdmission = (request): Promise<ChildPipelineAdmission> =>
         admitLocalChild(request, runtime, launch.repoPath ?? launch.cwd);
     else if (children)
@@ -969,16 +1420,16 @@ export function servePipelineHost(options: ServePipelineHostOptions): void {
         ...(childCapabilities && { capabilities: childCapabilities }),
       });
     const { executionId } = params;
-    /** The children this run started here, at any depth (CAN-6868). */
     const childIds = new Set<string>();
     let handle: ExecutionHandle | null = null;
     const executionOptions: ExecutionOptions = {
-      // Shell-only runs have no app-owned model or host-action dependency to
-      // assess. Preserve their existing records on every composition.
+      createOnly: run === START,
       ...(!remoteOwner &&
         isOwnerBound &&
         (classification.modelSteps > 0 ||
-          (classification.hostSteps ?? 0) > 0) && {
+          uncheckedSteps ||
+          (classification.hostSteps ?? 0) > 0 ||
+          ownerChildren !== undefined) && {
           survivalAssessment: hostLaunch.survivalAssessment
             ? WorkerPipelineSurvivalAssessmentSchema.parse(
                 hostLaunch.survivalAssessment,
@@ -995,7 +1446,7 @@ export function servePipelineHost(options: ServePipelineHostOptions): void {
                 setupFailure: unadmittedPipelineSetupFailure(launch),
                 blockers: [
                   ...(launch.nativeRouteBlockers ?? []),
-                  ...((classification.hostSteps ?? 0) > 0
+                  ...((classification.hostSteps ?? 0) > 0 || ownerChildren
                     ? ['host-step' as const]
                     : []),
                   ...(classification.modelHarnesses.includes('claude') ||
@@ -1021,8 +1472,19 @@ export function servePipelineHost(options: ServePipelineHostOptions): void {
         ? { ...launch.secretEnv }
         : undefined,
       inputs: launch.inputs,
-      ...launchTriggerOptions(launch.event, pipeline),
+      ...launchTriggerOptions(
+        launch,
+        pipeline,
+        getExecutionOutputDir(dir, executionId),
+      ),
+      ...(runPackage?.input && { pipelinePackage: runPackage.input }),
       pipelineFileDir: launch.pipelineFileDir,
+      ...(launch.pipelineSource && {
+        pipelineSource: {
+          cwd: launch.pipelineSource.cwd,
+          filePath: launch.pipelineSource.filePath,
+        },
+      }),
       pipelineDataDir: launch.pipelineDataDir,
       assetsDir: launch.assetsDir,
       assetPaths: launch.assetPaths,
@@ -1031,10 +1493,11 @@ export function servePipelineHost(options: ServePipelineHostOptions): void {
       }),
       repoPath: launch.repoPath,
       runtime,
-      ...(modelsReady && {
+      ...((modelsReady || sendsModel) && {
         modelConfig: normalizeAgentModelConfig(launch.modelConfig),
         agentTerminalMode: false,
       }),
+      ...(strictMcp && { claudeWorkerStrictMcp: true }),
       ...(pluginCollections &&
         launch.pluginCollectionPreferences !== undefined && {
           pluginCollectionPreferences:
@@ -1043,7 +1506,6 @@ export function servePipelineHost(options: ServePipelineHostOptions): void {
             ),
         }),
       ...(launch.modelAliasPreferences !== undefined && {
-        // The executor's own normalizer: a run's reset entries must survive.
         modelAliasPreferences: normalizeExecutionModelAliasPreferences(
           launch.modelAliasPreferences,
         ),
@@ -1067,12 +1529,9 @@ export function servePipelineHost(options: ServePipelineHostOptions): void {
           : params.initiationSource,
       initiator: normalizeExecutionInitiator(launch.initiator),
       agentOrigin: normalizeAgentChatAddress(launch.agentOrigin),
-      // Kept as sent, validated where read; garbled reads as the floor.
       botModeOrigins: unionStoredBotModeOrigins(launch.botModeOrigins),
       onEvent: (event): void => {
         if (event.executionId !== executionId) {
-          // A child this run started here, at any depth (CAN-6868): its
-          // owner records it as the run's child.
           const parent = event.state.parent_execution_id;
           if (
             (runsChildren || localChildren) &&
@@ -1098,7 +1557,6 @@ export function servePipelineHost(options: ServePipelineHostOptions): void {
         if (handle && isSettled(event.state)) forget(executionId, handle);
       },
       onStepOutput: (event): void => {
-        // Output dropped under congestion stays in the persisted step log.
         if (event.executionId !== executionId || channel.congested()) return;
         post({
           kind: 'output',
@@ -1112,27 +1570,56 @@ export function servePipelineHost(options: ServePipelineHostOptions): void {
         });
       },
     };
-    // A start never writes over a run the store holds: a start over may have
-    // run its execution while it waited on its secrets (CAN-6103).
     if (
       run === START &&
       (runs.has(executionId) ||
         (await loadExecutionState(executionId, dir)) !== null)
     )
       return refuse('start_failed');
+    if (run === START && deferred.length > 0)
+      try {
+        await validatePipelineScopes({
+          pipeline: executed,
+          pipelineId: params.pipelineId,
+          cwd: launch.cwd,
+          pipelineFileDir: launch.pipelineFileDir,
+          repoPath: launch.repoPath,
+          packageOverlay: runPackage?.overlay,
+          runtime,
+          defaultShell: getDefaultShellTypeForCurrentProcess(),
+        });
+      } catch (error) {
+        return refuse('workflow', error);
+      }
+    const runFolder = getExecutionOutputDir(dir, executionId);
     try {
+      await writeEventCopies(eventCopies, runFolder);
       handle = await run.begin(executed, executionOptions);
     } catch (error) {
+      if (error instanceof ExecutionControlAlreadyAppliedError)
+        return respond(id, controlReplayed(error.state));
+      if (error instanceof ExecutionRunChangedError)
+        return refuse('run_changed');
       warn('The pipeline host could not start a workflow run.');
+      if (
+        (await loadExecutionState(executionId, dir).catch(() => undefined)) ===
+        null
+      )
+        await removeEventCopies(eventCopies, runFolder).catch(() =>
+          warn('The pipeline host could not remove a refused run’s files.'),
+        );
       return error instanceof PipelineExecutionNotFoundError
         ? refuse('not_found')
         : error instanceof LocalSandboxStateError
           ? refuse(error.code)
-          : refuse(run.refused, error);
+          : refuse(
+              error instanceof PairedRunRefusedError
+                ? 'paired_device'
+                : run.refused,
+              error,
+            );
     }
     const started = handle;
-    // The executor rejects completion only on its own failure; observe it so
-    // that failure never ends the host.
     const finished = started
       .waitForCompletion()
       .then(
@@ -1140,7 +1627,6 @@ export function servePipelineHost(options: ServePipelineHostOptions): void {
         () => {
           warn('A workflow run ended with an executor error.');
           const failed = started.getState();
-          // A fenced incarnation reports nothing more (CAN-6198).
           if (TERMINAL.has(failed.status) && !fenced())
             publish(executionId, failed);
           forget(executionId, started);
@@ -1157,6 +1643,7 @@ export function servePipelineHost(options: ServePipelineHostOptions): void {
       runs.set(executionId, {
         handle: started,
         runtime,
+        strictMcp,
         ...(runOwnerRequests && { ownerRequests: runOwnerRequests }),
       });
       if (isOwnerBound) ownerBound.add(executionId);
@@ -1164,7 +1651,6 @@ export function servePipelineHost(options: ServePipelineHostOptions): void {
     respond(id, run.answer(state));
   };
 
-  /** The stored state, or the live run's while it isn't terminal. */
   const currentState = async (
     dir: string,
     executionId: string,
@@ -1197,7 +1683,6 @@ export function servePipelineHost(options: ServePipelineHostOptions): void {
     executionId: string,
     mode: 'finalize' | 'drain',
   ): Promise<void> => {
-    // A fenced incarnation changes no run, cancellations included (CAN-6198).
     if (fenced()) return fail(id, 'closed');
     const live = runs.get(executionId)?.handle;
     const ownerRequests = runs.get(executionId)?.ownerRequests;
@@ -1210,7 +1695,6 @@ export function servePipelineHost(options: ServePipelineHostOptions): void {
             timer = setTimeout(() => resolve('timeout'), DRAIN_TIMEOUT_MS);
           });
           const cancelling = live.cancel();
-          // A step waiting on its owner ends only once that request does.
           ownerRequests?.abort();
           const outcome = await Promise.race([cancelling, timedOut]);
           clearTimeout(timer);
@@ -1234,15 +1718,14 @@ export function servePipelineHost(options: ServePipelineHostOptions): void {
         return respond(id, projectPipelineExecution(cancelled));
       }
       if (live) {
-        // Join a checkpoint already in flight before finalizing its durable
-        // pause. A stuck executor retains the existing recovered fallback.
+        const asking = requestExecutionCancellation(executionId, dir);
+        await asking.catch(() => undefined);
         const cancelling = live
           .cancel()
           .then(() => finishing.get(live))
           .catch(() => undefined);
         ownerRequests?.abort();
-        // Recovery must retain cancellation if the host exits during the join.
-        await requestExecutionCancellation(executionId, dir);
+        await asking;
         let timer: ReturnType<typeof setTimeout> | undefined;
         try {
           await Promise.race([
@@ -1264,14 +1747,15 @@ export function servePipelineHost(options: ServePipelineHostOptions): void {
         runtimeFor(dir, executionId),
         { onDescendantSettled: (child) => publish(child.id, child) },
       );
-      // A live executor reports its own terminal state, but a pause finalized
-      // here needs its own terminal publication after the checkpoint event.
       if (!live || !TERMINAL.has(live.getState().status))
         publish(executionId, cancelled);
       return respond(id, projectPipelineExecution(cancelled));
     } catch (error) {
       if (error instanceof PipelineExecutionNotFoundError)
         return fail(id, 'not_found');
+      await loadExecutionState(executionId, dir).catch(() =>
+        requestExecutionCancellation(executionId, dir).catch(() => undefined),
+      );
       return fail(id, 'cancel_failed', error);
     }
   };
@@ -1280,8 +1764,6 @@ export function servePipelineHost(options: ServePipelineHostOptions): void {
     admissionOpen = false;
     await Promise.allSettled([...admitting]);
     const live = [...runs.values()].map(({ handle }) => handle);
-    // Runs that already reported their outcome still clear their cancellation
-    // marker under the data root; the answer waits for them too.
     const retiring = [...finishing]
       .filter(([handle]) => !live.includes(handle))
       .map(([, finished]) => finished);
@@ -1290,12 +1772,9 @@ export function servePipelineHost(options: ServePipelineHostOptions): void {
         ? handle.pauseForShutdown()
         : Promise.reject(new Error('The run cannot pause.')),
     );
-    // A step waiting on its owner pauses only once that request ends; the
-    // supervisor has already withdrawn its relays, so nothing would settle it.
     ownerRequests?.close();
     const settled = await Promise.allSettled(pausing);
     await Promise.allSettled(retiring);
-    // Its app-servers end before the answer, so nothing outlives the checkpoint (D17).
     await shutdownDaemonPipelineCodexRuntime().catch(() =>
       warn('The pipeline host could not stop its Codex runtime.'),
     );
@@ -1304,28 +1783,16 @@ export function servePipelineHost(options: ServePipelineHostOptions): void {
     respond(id, { checkpointedCount: live.length });
   };
 
-  /**
-   * Kills every step process group still known. A negative PID names a POSIX
-   * group; Windows refuses it, and its job objects end the trees instead.
-   */
   const killProcessGroups = (): void => {
     for (const group of new Set(
       [...processGroups.values()].map((entry) => entry.group),
     )) {
       try {
         process.kill(-group, 'SIGKILL');
-      } catch {
-        // Already gone, or a platform without process groups.
-      }
+      } catch {}
     }
   };
 
-  /**
-   * The core that launched this host is gone (CAN-6481), so no owner or
-   * stream can reach its runs. Each run pauses as `core_lost`, ending its
-   * steps; a step still alive after CORE_LOSS_DRAIN_MS is killed, and the
-   * host exits. A resume reruns the interrupted step.
-   */
   const coreLost = async (): Promise<void> => {
     ledgerOwner.setAvailable(false);
     coreLossStarted = true;
@@ -1339,8 +1806,6 @@ export function servePipelineHost(options: ServePipelineHostOptions): void {
       const paused = handle.pauseForCoreLoss?.() ?? handle.pauseForShutdown?.();
       return paused ? [paused] : [];
     });
-    // After the pause is under way, so a withdrawn owner or host call stops
-    // its step as paused rather than failing it, as the checkpoint does.
     hostSteps?.close();
     ownerRequests?.close();
     const settled = Promise.allSettled(pausing);
@@ -1355,8 +1820,6 @@ export function servePipelineHost(options: ServePipelineHostOptions): void {
       clearTimeout(timer);
     };
     await within(CORE_LOSS_DRAIN_MS);
-    // A step that ignored its stop, or a descendant that outlived its step,
-    // is killed; its run then records the pause.
     killProcessGroups();
     await within(CORE_LOSS_DRAIN_MS);
     await shutdownDaemonPipelineCodexRuntime().catch(() => undefined);
@@ -1364,7 +1827,6 @@ export function servePipelineHost(options: ServePipelineHostOptions): void {
     channel.exit(0);
   };
 
-  /** Pauses the owner-bound runs named: their owner is gone (CAN-5771). Admission stays open. */
   const pause = async (
     id: number,
     executionIds: string[],
@@ -1377,7 +1839,6 @@ export function servePipelineHost(options: ServePipelineHostOptions): void {
         return run ? [run] : [];
       });
     const pausing = live.map(({ handle }) => {
-      // A remote owner's loss records its own reason (CAN-6102).
       const paused =
         reason === 'owner_lost'
           ? handle.pauseForOwnerLoss?.()
@@ -1391,19 +1852,13 @@ export function servePipelineHost(options: ServePipelineHostOptions): void {
     respond(id, { pausedCount: live.length });
   };
 
-  /**
-   * Checkpoints one run so its host can roll over (CAN-6199); admission stays
-   * open. A run that is not live answers as it is stored.
-   */
   const checkpointRun = async (
     id: number,
     dir: string,
     executionId: string,
     drainMs: number,
   ): Promise<void> => {
-    // A fenced incarnation checkpoints nothing: its runs already stopped (CAN-6198).
     if (fenced()) return fail(id, 'closed');
-    // A run whose start is still being admitted is live once that settles.
     await Promise.allSettled([...admitting]);
     const run = runs.get(executionId);
     if (!run) {
@@ -1413,7 +1868,6 @@ export function servePipelineHost(options: ServePipelineHostOptions): void {
     }
     const paused = run.handle.pauseForRollover?.({
       drainMs,
-      // A step waiting on its owner ends only once that request does.
       onCheckpoint: () => run.ownerRequests?.abort(),
     });
     if (!paused) return fail(id, 'checkpoint_failed');
@@ -1424,7 +1878,6 @@ export function servePipelineHost(options: ServePipelineHostOptions): void {
     }
   };
 
-  /** Waits for a run's executor to settle once it reported its outcome. */
   const settling = async (executionId: string): Promise<void> => {
     await Promise.all(
       [...finishing]
@@ -1433,11 +1886,6 @@ export function servePipelineHost(options: ServePipelineHostOptions): void {
     );
   };
 
-  /**
-   * The run's handle while its executor runs. One that already reported
-   * its outcome, which its store may show before the host retires it,
-   * settles first, so a control that follows it at once finds it stored.
-   */
   const liveHandle = async (
     executionId: string,
   ): Promise<ExecutionHandle | undefined> => {
@@ -1447,10 +1895,21 @@ export function servePipelineHost(options: ServePipelineHostOptions): void {
     return runs.get(executionId)?.handle;
   };
 
-  /**
-   * Resumes a run whose executor still runs its other jobs: its paused jobs
-   * continue in place, as desktop resumes an active run (CAN-4141).
-   */
+  const runsChildAlone = async (
+    dir: string,
+    state: ExecutionState,
+    seen: Set<string> = new Set([state.id]),
+  ): Promise<boolean> => {
+    for (const childId of childExecutionIdsOf(state)) {
+      if (seen.has(childId)) continue;
+      seen.add(childId);
+      if (claimed.has(childId) || (await liveHandle(childId))) return true;
+      const child = await loadExecutionState(childId, dir).catch(() => null);
+      if (child && (await runsChildAlone(dir, child, seen))) return true;
+    }
+    return false;
+  };
+
   const resumeLive = async (
     id: number,
     live: ExecutionHandle,
@@ -1462,6 +1921,13 @@ export function servePipelineHost(options: ServePipelineHostOptions): void {
   ): Promise<void> => {
     const current = live.getState();
     const { params } = control;
+    if (
+      control.cwd !== undefined ||
+      control.repoPath !== undefined ||
+      control.inputs ||
+      control.inputAnswers
+    )
+      return fail(id, 'control_failed');
     const answered = (): void =>
       respond(id, {
         outcome: 'already_running',
@@ -1493,23 +1959,24 @@ export function servePipelineHost(options: ServePipelineHostOptions): void {
         reasonIds,
         pauseResponses,
         params.persistInitiationSource ? params.initiationSource : undefined,
-        undefined,
-        // The control's own secrets replace the run's, none when it redeemed
-        // none, as for a stored run.
-        { secretEnv: { ...secretEnv } },
+        commandIdOf(control),
+        {
+          secretEnv: { ...secretEnv },
+          ...(control.keepsStarter && { keepsStarter: true }),
+        },
       );
     } catch (error) {
-      return fail(id, 'control_failed', error);
+      return fail(
+        id,
+        error instanceof PairedRunRefusedError
+          ? 'paired_device'
+          : 'control_failed',
+        error,
+      );
     }
-    // The run as it is now, so an end posted before this answer shows in it.
     respond(id, controlStarted(live.getState()));
   };
 
-  /**
-   * Retries a stored run (CAN-4141): `failed_only` runs its failed work
-   * again in place, `from_start` its snapshot as `hostLaunch`'s new
-   * execution, never over a run the store holds.
-   */
   const retryStored = async (
     id: number,
     dir: string,
@@ -1522,35 +1989,63 @@ export function servePipelineHost(options: ServePipelineHostOptions): void {
     const { executionId, mode, initiationSource } = control.params;
     const target = hostLaunch.params.executionId;
     const fromStart = mode === 'from_start';
-    // A start over runs as a new execution; a retry in place, as itself.
     if (fromStart ? target === executionId : target !== executionId)
       return fail(id, 'control_failed');
+    if (fromStart) {
+      const made = await currentState(dir, target);
+      if (made)
+        return made.rerun_source_id === executionId
+          ? respond(id, controlReplayed(made))
+          : fail(id, 'control_failed');
+    }
     if ((await liveHandle(executionId)) || (await liveHandle(target)))
       return fail(id, 'control_failed');
     await settling(executionId);
-    if ((await loadExecutionState(executionId, dir)) === null)
-      return fail(id, 'not_found');
-    if (fromStart && (await loadExecutionState(target, dir)) !== null)
-      return fail(id, 'control_failed');
+    const stored = await loadExecutionClaim(executionId, dir);
+    if (stored === null) return fail(id, 'not_found');
+    if (await runsChildAlone(dir, stored.state))
+      return fail(id, 'control_failed', new ChildPipelineRunningError());
+    if (
+      !fromStart &&
+      hostLaunch.claimRevision !== undefined &&
+      stored.state.shared_pipeline_source !== undefined
+    )
+      return fail(id, 'host_steps');
+    let checkedSharedCopy: Pipeline | undefined;
+    if (!fromStart && stored.state.shared_pipeline_source) {
+      try {
+        checkedSharedCopy = await loadSharedPipelineSnapshotFromCache(
+          stored.state,
+        );
+      } catch (error) {
+        return fail(id, 'control_failed', error);
+      }
+    }
     return start(id, dir, hostLaunch, {
       begin: (_pipeline, options) =>
         fromStart
           ? rerunPipelineExecution(executionId, {
               ...replayOptionsOf(options),
               executionId: target,
+              claimRevision: hostLaunch.claimRevision,
               ...(initiationSource !== undefined && { initiationSource }),
             })
-          : retryPipelineExecution(executionId, replayOptionsOf(options)),
+          : retryPipelineExecution(executionId, {
+              ...replayOptionsOf(options),
+              ...(checkedSharedCopy && { checkedSharedCopy }),
+              ...(control.keepsStarter && { keepsStarter: true }),
+              portalCommandId: commandIdOf(control),
+              claimRevision: stored.claim,
+            }),
       answer: controlStarted,
       refused: 'control_failed',
+      replayOf: executionId,
+      ...(checkedSharedCopy && {
+        retried: { pipeline: checkedSharedCopy, inputs: stored.state.inputs },
+      }),
     });
   };
 
-  /**
-   * Resumes a stored paused run (CAN-4141) with its launch, whatever paused
-   * it: a lost owner, a checkpoint, a provider or an input request. The
-   * executor checks each pause answer against the pause it names.
-   */
   const resumeStored = async (
     id: number,
     dir: string,
@@ -1562,10 +2057,10 @@ export function servePipelineHost(options: ServePipelineHostOptions): void {
   ): Promise<void> => {
     const { params } = control;
     const { executionId } = params;
-    // A run that just paused still settles its executor; resume the stored run after.
     await settling(executionId);
-    const stored = await loadExecutionState(executionId, dir);
-    if (stored === null) return fail(id, 'not_found');
+    const read = await loadExecutionClaim(executionId, dir);
+    if (read === null) return fail(id, 'not_found');
+    const { state: stored, claim } = read;
     const unchanged = (): void =>
       respond(id, {
         outcome: 'stale_noop',
@@ -1577,6 +2072,7 @@ export function servePipelineHost(options: ServePipelineHostOptions): void {
     if (statusReasonIds?.length === 0) return unchanged();
     if (TERMINAL.has(stored.status))
       return params.allowStaleNoop ? unchanged() : fail(id, 'control_failed');
+    if (await runsChildAlone(dir, stored)) return fail(id, 'control_failed');
     const pauseResponses = pauseResponsesOf(control);
     return start(id, dir, hostLaunch, {
       begin: (_pipeline, options) => {
@@ -1587,6 +2083,14 @@ export function servePipelineHost(options: ServePipelineHostOptions): void {
           ...rest,
           ...(statusReasonIds && { statusReasonIds }),
           ...(pauseResponses && { pauseResponses }),
+          ...(control.cwd !== undefined && { cwd: control.cwd }),
+          ...(control.inputs && { inputs: { ...control.inputs } }),
+          ...(control.keepsStarter && { keepsStarter: true }),
+          ...(control.inputAnswers && {
+            inputAnswers: { ...control.inputAnswers },
+          }),
+          portalCommandId: commandIdOf(control),
+          claimRevision: claim,
           initiationSource: params.persistInitiationSource
             ? params.initiationSource
             : stored.initiation_source,
@@ -1594,67 +2098,111 @@ export function servePipelineHost(options: ServePipelineHostOptions): void {
       },
       answer: controlStarted,
       refused: 'control_failed',
+      replayOf: executionId,
     });
   };
 
-  /**
-   * Runs a recovery control (CAN-4141) on a run this host's store holds, as
-   * a cloud runner serves it (CAN-6103): a resume continues the run's
-   * paused work, whatever paused it (a lost owner, a checkpoint or a
-   * provider), validating each pause answer against the pause it names; a
-   * retry runs its failed work again in place, or its snapshot again as a
-   * new run. `hostLaunch` is the run's launch, resolved again for the
-   * control, so the run continues with the runtime it started with.
-   */
+  const answeredControl = async (
+    id: number,
+    dir: string,
+    executionId: string,
+    receipt: string | undefined,
+  ): Promise<boolean> => {
+    if (receipt === undefined) return false;
+    const state = await currentState(dir, executionId);
+    if (!state || !hasControlReceipt(state, receipt)) return false;
+    respond(id, controlReplayed(state));
+    return true;
+  };
+
+  const finishEarlierCancel = async (
+    dir: string,
+    executionId: string,
+  ): Promise<boolean> => {
+    if (leaseFence !== null) return true;
+    const seen = new Set<string>();
+    let current: string | undefined = executionId;
+    try {
+      while (current !== undefined && !seen.has(current)) {
+        const ending: string = current;
+        seen.add(ending);
+        while (await readEndingChildren(ending, dir)) {
+          const held = claimed.get(ending);
+          if (held) {
+            await held;
+            continue;
+          }
+          await claiming([ending], () =>
+            finishInterruptedCancellation(ending, runtimeFor(dir, ending)),
+          );
+          break;
+        }
+        current = (await loadExecutionState(ending, dir))?.parent_execution_id;
+      }
+      return true;
+    } catch {
+      warn('The pipeline host could not finish an earlier cancellation.');
+      return false;
+    }
+  };
+
+  let earlierCancels: Promise<void> = Promise.resolve();
+  const finishEarlierCancels = async (dir: string): Promise<void> => {
+    const ending = await listEndingExecutions(dir).catch(() => []);
+    for (const executionId of ending)
+      await finishEarlierCancel(dir, executionId);
+  };
+
   const control = async (
     id: number,
     dir: string,
     request: PipelineHostControl,
     hostLaunch: PipelineHostLaunch,
   ): Promise<void> => {
-    // A fenced incarnation changes no run (CAN-6198).
     if (!admissionOpen || fenced()) return fail(id, 'closed');
+    if (!(await finishEarlierCancel(dir, request.params.executionId)))
+      return fail(id, 'control_failed');
     const ran = await claiming(
       [request.params.executionId, hostLaunch.params.executionId],
       async () => {
+        const { executionId } = request.params;
+        const receipt = commandIdOf(request);
+        if (await answeredControl(id, dir, executionId, receipt)) return;
+        const stored = await loadExecutionState(executionId, dir);
+        if (stored && (await runsElsewhere(stored)))
+          return fail(id, 'control_failed');
         if (request.operation === 'worker.pipeline.execution.retry')
           return retryStored(id, dir, request, hostLaunch);
-        const { executionId } = request.params;
         if (hostLaunch.params.executionId !== executionId)
           return fail(id, 'control_failed');
         const live = await liveHandle(executionId);
-        if (live)
+        if (live) {
+          if (
+            runs.get(executionId)?.strictMcp !==
+              (hostLaunch.launch.claudeWorkerStrictMcp === true) ||
+            !(await namesSavedFolders(hostLaunch, live.getState()))
+          )
+            return fail(id, 'control_failed');
           return resumeLive(id, live, request, hostLaunch.launch.secretEnv);
+        }
         return resumeStored(id, dir, request, hostLaunch);
       },
     );
     if (!ran) fail(id, 'control_failed');
   };
 
-  /**
-   * Cancels one matrix variant (CAN-9910 S3): in place when the run is live,
-   * or against stored state when the run has settled as paused (mirroring the
-   * desktop local-worker path). If cancelling the last paused blocker leaves
-   * remaining non-terminal work (`status === 'pending'`), resumes the run with
-   * its stored launch and rolls back to `paused` if resume fails. With
-   * `holdPaused` its owner admitted no new start: the cancel is recorded and
-   * such a run stays paused for a later Resume, so a cancel is never refused
-   * for capacity and never starts work its owner did not admit.
-   */
   const cancelVariant = async (
     id: number,
     dir: string,
     executionId: string,
     jobId: string,
     variantJobId: string,
-    hostLaunch: PipelineHostLaunch,
+    hostLaunch: PipelineHostLaunch | undefined,
     holdPaused: boolean,
   ): Promise<void> => {
     if (fenced()) return fail(id, 'closed');
     const live = await liveHandle(executionId);
     if (live) {
-      // A live run is cancelled in place and starts nothing new, so
-      // `holdPaused`, which only withholds a new start, has nothing to hold.
       if (!live.cancelMatrixVariant) return fail(id, 'control_failed');
       try {
         const state = await live.cancelMatrixVariant(jobId, variantJobId);
@@ -1668,8 +2216,6 @@ export function servePipelineHost(options: ServePipelineHostOptions): void {
             )
           )
             return respond(id, controlUpdated(latest));
-          // Executor became inactive concurrently (e.g. settled as paused);
-          // wait for it to finish settling and fall through to stored state.
         } else if (error instanceof PipelineExecutionNotFoundError) {
           return fail(id, 'not_found');
         } else {
@@ -1679,15 +2225,22 @@ export function servePipelineHost(options: ServePipelineHostOptions): void {
     }
     await settling(executionId);
     if (fenced()) return fail(id, 'closed');
-    const stored = await loadExecutionState(executionId, dir);
-    if (!stored) return fail(id, 'not_found');
+    const read = await loadExecutionClaim(executionId, dir);
+    if (!read) return fail(id, 'not_found');
+    const { state: stored } = read;
+    if (await runsElsewhere(stored)) return fail(id, 'control_failed');
+    const claimRevision = hostLaunch?.claimRevision;
     if (
-      (stored.status === 'running' || stored.status === 'pending') &&
-      stored.owner_pid !== undefined &&
-      stored.owner_pid !== process.pid &&
-      !(await isKnownOrphanedExecution(stored))
+      (claimRevision !== undefined && read.claim !== claimRevision) ||
+      (hostLaunch && belongsToAnotherOwner(hostLaunch, stored))
     )
-      return fail(id, 'control_failed');
+      return fail(id, 'run_changed');
+    if (
+      hostLaunch &&
+      claimRevision !== undefined &&
+      !(await savedRunStaysInside(stored, hostLaunch))
+    )
+      return fail(id, 'host_steps');
     const variant = stored.jobs[variantJobId];
     if (variant?.status === 'running') return fail(id, 'control_failed');
     const variantAlreadyTerminal =
@@ -1711,42 +2264,61 @@ export function servePipelineHost(options: ServePipelineHostOptions): void {
     }
     if (cancelled.status === 'pending') {
       if (!admissionOpen || fenced()) return fail(id, 'closed');
-      if (hostLaunch.params.executionId !== executionId)
+      if (hostLaunch?.params.executionId !== executionId)
+        return fail(id, 'control_failed');
+      if (await runsChildAlone(dir, cancelled))
         return fail(id, 'control_failed');
     }
+    if (claimRevision !== undefined && cancelled.status === 'pending')
+      claimPipelineOwner(cancelled);
+    let written: string | undefined;
     try {
-      await saveExecutionState(cancelled, dir);
+      if (!(await saveExecutionStateIfUnchanged(cancelled, dir, claimRevision)))
+        return fail(id, 'run_changed');
+      if (claimRevision !== undefined) {
+        const saved = await loadExecutionStateRevision(executionId, dir);
+        written =
+          saved === null
+            ? claimRevision
+            : executionClaimAfterSave(claimRevision, saved.revision);
+      }
     } catch (error) {
       return fail(id, 'control_failed', error);
     }
     publish(executionId, cancelled);
-    if (cancelled.status !== 'pending')
+    if (cancelled.status !== 'pending' || !hostLaunch)
       return respond(id, controlUpdated(cancelled));
-    return start(id, dir, hostLaunch, {
+    const resumed: PipelineHostLaunch =
+      written === undefined
+        ? hostLaunch
+        : { ...hostLaunch, claimRevision: written };
+    return start(id, dir, resumed, {
       begin: (_pipeline, options) => {
         const { inputs: _inputs, executionId: _id, ...rest } = options;
         void _inputs;
         void _id;
         return resumePipeline(executionId, {
           ...rest,
+          claimRevision: written,
           initiationSource: stored.initiation_source,
         });
       },
       answer: controlStarted,
       refused: 'control_failed',
+      replayOf: executionId,
       onFail: async () => {
-        if (fenced()) return;
+        if (fenced()) return undefined;
         const resumable = structuredClone(cancelled);
         resumable.status = 'paused';
         resumable.completed_at = undefined;
         beginExecutionPause(resumable);
         await saveExecutionState(resumable, dir);
         publish(executionId, resumable);
+        return resumable;
       },
     });
   };
 
-  /** A start, unless a start or control of its execution is under way. */
   const claimedStart = async (
     id: number,
     dir: string,
@@ -1768,12 +2340,10 @@ export function servePipelineHost(options: ServePipelineHostOptions): void {
       );
       if (sandboxWrites === null) return fail(id, 'closed');
       ledgerOwner.setAvailable(request.ledgerOwnerAvailable ?? true);
-      // The host never overrides its data root: it refuses another one.
       if (!(await isOwnDataRoot(request.dataRoot))) return fail(id, 'closed');
       admitLocalSandboxWrite = sandboxWrites.check;
-      executionsDir = path.join(request.dataRoot, 'pipeline-executions');
-      // A cloud runner fences with its delegation lease epoch, since every
-      // incarnation runs as the same PIDs in its own container (CAN-6198).
+      const configuredDir = path.join(request.dataRoot, 'pipeline-executions');
+      executionsDir = configuredDir;
       if (request.ownerLease) {
         leaseFence?.dispose();
         const fence = createLeasePipelineOwnerFence({
@@ -1781,8 +2351,6 @@ export function servePipelineHost(options: ServePipelineHostOptions): void {
         });
         leaseFence = fence;
         installPipelineOwnerFence(fence);
-        // The supervisor stops this host and starts none for this
-        // incarnation again, also when the lease was over at configure.
         const report = (): void => {
           const state = fence.state();
           if (state !== 'held') post({ kind: 'fenced', state });
@@ -1791,6 +2359,7 @@ export function servePipelineHost(options: ServePipelineHostOptions): void {
         else fence.fenced.addEventListener('abort', report, { once: true });
       } else await configurePipelineOwnerFence(options.inspectProcess);
       dataRoot = request.dataRoot;
+      secureDataRoot = request.secureDataRoot ?? null;
       codexMcpLauncher = request.codexMcpLauncher ?? null;
       readMemory = isPipelineHostMemoryBudget(request.memory)
         ? createPipelineHostMemoryReader({ budget: request.memory })
@@ -1802,17 +2371,21 @@ export function servePipelineHost(options: ServePipelineHostOptions): void {
           post({ kind: 'hostRequestWithdrawn', executionId, requestId }),
       };
       ownerRequestDeadlineMs = positiveDeadline(request.ownerRequestDeadlineMs);
-      // A remote owner (a cloud runner's web core) arrives with a lease
-      // fence or an owner deadline. It can't read this host's paths, so a
-      // message's attachments cross to it as copies (CAN-6857).
+      const remoteOwner =
+        request.remoteOwner === true ||
+        leaseFence !== null ||
+        ownerRequestDeadlineMs !== undefined;
       hostSteps ??= createDaemonHostStepPort(hostChannel, {
-        carryAttachments:
-          leaseFence !== null || ownerRequestDeadlineMs !== undefined,
+        carryAttachments: remoteOwner,
+        carryHostPaths: !remoteOwner,
       });
       ownerRequests ??= createPipelineOwnerClient(hostChannel, {
         minimumDeadlineMs: () => ownerRequestDeadlineMs,
       });
-      return respond(id, null);
+      respond(id, null);
+      if (leaseFence === null)
+        earlierCancels = finishEarlierCancels(configuredDir);
+      return;
     }
     const dir = executionsDir;
     if (dir === null) return fail(id, 'closed');
@@ -1843,9 +2416,6 @@ export function servePipelineHost(options: ServePipelineHostOptions): void {
           ),
         );
       case 'cancel': {
-        // A start or control admitting the run settles first, so the cancel
-        // reaches the run it starts instead of a store it then overwrites;
-        // the cancel then holds the run, so none starts it meanwhile.
         const { executionId } = request;
         for (
           let held = claimed.get(executionId);
@@ -1859,12 +2429,16 @@ export function servePipelineHost(options: ServePipelineHostOptions): void {
         return;
       }
       case 'sweep': {
+        await earlierCancels;
         const errors = await recoverOrphanedPipelineExecutions(
           request.executionIds,
           dir,
+          undefined,
+          ({ id: executionId }) =>
+            finishExecutionCancellation(executionId, dir, (ended) =>
+              cleanupExecutionTempDir(ended, runtimeFor(dir, executionId)),
+            ),
         );
-        // The wire carries only a count. Keep bounded, path-free diagnostics
-        // next to the sweep, using the executor's sanitized failure facts.
         for (const { executionId, name, code } of errors.slice(0, 20)) {
           const run = /^[a-zA-Z0-9_-]{1,128}$/.test(executionId)
             ? executionId
@@ -1899,7 +2473,6 @@ export function servePipelineHost(options: ServePipelineHostOptions): void {
       case 'checkpointRun':
         return checkpointRun(id, dir, request.executionId, request.drainMs);
       case 'lease':
-        // The fence stops each run loop itself once the lease is gone.
         if (!leaseFence) return fail(id, 'closed');
         leaseFence.observe(request.observation);
         return respond(id, { state: leaseFence.state() });
@@ -1916,9 +2489,9 @@ export function servePipelineHost(options: ServePipelineHostOptions): void {
           start: hostLaunch,
           holdPaused,
         } = request;
-        // Track in admitting so settleExits/checkpoint/coreLost wait for the
-        // variant cancellation (and any resulting auto-resume) to finish.
         const admitted = (async (): Promise<void> => {
+          if (!(await finishEarlierCancel(dir, executionId)))
+            return fail(id, 'control_failed');
           for (
             let held = claimed.get(executionId);
             held;
@@ -1948,21 +2521,35 @@ export function servePipelineHost(options: ServePipelineHostOptions): void {
       }
       case 'retryJob': {
         const {
+          requestId,
           executionId,
           jobId,
           mode,
           variantJobIds,
           secretEnv,
+          keepsStarter,
           start: hostLaunch,
         } = request;
-        // Track in admitting so settleExits/checkpoint/coreLost wait for the
-        // matrix-job retry to finish, matching the start/control case pattern.
         const admitted = (async (): Promise<void> => {
           if (!admissionOpen || fenced()) return fail(id, 'closed');
+          if (!(await finishEarlierCancel(dir, executionId)))
+            return fail(id, 'control_failed');
           const ran = await claiming([executionId], async () => {
+            const receipt = localReceiptOf(requestId);
+            if (await answeredControl(id, dir, executionId, receipt)) return;
             if (await liveHandle(executionId))
               return fail(id, 'control_failed');
             await settling(executionId);
+            const stored = await loadExecutionClaim(executionId, dir);
+            if (stored === null) return fail(id, 'not_found');
+            if (await runsChildAlone(dir, stored.state))
+              return fail(
+                id,
+                'control_failed',
+                new ChildPipelineRunningError(),
+              );
+            if (await runsElsewhere(stored.state))
+              return fail(id, 'control_failed');
             return start(id, dir, hostLaunch, {
               begin: (_pipeline, options) =>
                 retryMatrixJobExecution(
@@ -1977,10 +2564,14 @@ export function servePipelineHost(options: ServePipelineHostOptions): void {
                     ...(Object.keys(secretEnv).length && {
                       secretEnv: { ...secretEnv },
                     }),
+                    ...(keepsStarter && { keepsStarter }),
+                    portalCommandId: receipt,
+                    claimRevision: stored.claim,
                   },
                 ),
               answer: controlStarted,
               refused: 'control_failed',
+              replayOf: executionId,
             });
           });
           if (!ran) fail(id, 'control_failed');

@@ -8,10 +8,6 @@ export type CheckoutBranch =
   | { kind: 'detached' }
   | { kind: 'unavailable' };
 
-/**
- * The checkout's branch moved away from the one the user or agent confirmed
- * for removal. Nothing was removed; the caller confirms again.
- */
 export class WorktreeBranchChangedError extends Error {
   readonly code = 'external.worktree_branch_changed';
 
@@ -30,11 +26,9 @@ export class WorktreeBranchChangedError extends Error {
   }
 }
 
-/** Reads the branch git has checked out; a missing checkout is unavailable. */
 export async function readCheckoutBranch(
   checkoutPath: string,
 ): Promise<CheckoutBranch> {
-  // Without its own .git, git would answer for an enclosing repository.
   try {
     await access(join(checkoutPath, '.git'));
   } catch {
@@ -49,7 +43,6 @@ export async function readCheckoutBranch(
   }
 }
 
-/** Refuses when git shows a branch other than the confirmed one. */
 export function assertConfirmedBranch(
   confirmedBranchName: string | null,
   observed: CheckoutBranch,

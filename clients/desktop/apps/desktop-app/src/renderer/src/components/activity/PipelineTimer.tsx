@@ -16,13 +16,7 @@ interface PipelineTimerProps {
   status: PipelineTimingStatus;
   startedAt?: string;
   completedAt?: string;
-  /**
-   * `ExecutionState.paused_at` for an `execution` timer: the instant the whole
-   * run paused. The displayed duration freezes there instead of tracking
-   * wall-clock time while the run waits.
-   */
   pausedAt?: string;
-  /** `ExecutionState.paused_ms` — time already spent in closed pauses. */
   pausedMs?: number;
   source?: PipelineTimingSource;
   fallbackLabel?: string;
@@ -126,8 +120,6 @@ export function PipelineTimer({
     pausedAt,
     pausedMs,
     nowMs: displayNowMs ?? Date.now(),
-    // A paused run is not active, but `pausedAt` supplies its own stop point,
-    // so the frozen duration still renders instead of "Not available".
     fallbackToNow: isActive || displayNowMs !== null,
   });
   const formatted = formatElapsed(elapsed);

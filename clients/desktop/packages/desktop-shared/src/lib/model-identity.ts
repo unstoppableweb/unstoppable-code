@@ -1,36 +1,13 @@
-/**
- * Cross-provider model identity: whether a source's own route runs the same
- * model as a chat, when the two spell it differently (`claude-opus-4-7`,
- * `anthropic/claude-opus-4.7`, a dated or `[1m]` variant).
- *
- * Display and selection only. The match picks which of a source's exact
- * route ids to dispatch so the chat stays on its model; it never feeds model
- * policy or guest allowlists, which compare exact ids. A false match is worse
- * than a miss: a wrong "Stays on" silently runs a model the user didn't
- * choose, so every ambiguous case returns no match.
- *
- * Reads module-level catalog state (aliases, gateway and Cursor entries), so
- * React callers re-derive when the model or lane facts version changes.
- */
 import { normalizeCursorIdentity } from '../types';
 import { normalizeGovernedModelId } from './model-policy';
 
-/** A plausible `-YYYYMMDD` suffix, at the end or before a trailing `[…]`. */
 const DATE_SUFFIX = /-20\d{6}(?=(\[[^\]]*\])?$)/;
 const VARIANT_SUFFIX = /\[[^\]]*\]$/;
 
 export interface ModelIdentityKeyOptions {
-  /** Also drop a trailing `[…]` context-window variant (`[1m]`). */
   readonly stripVariant?: boolean;
 }
 
-/**
- * The comparable identity of a model id, or `undefined` when the id has no
- * governed identity (Ollama, an Agent that inherits the default).
- *
- * Aliases resolve before anything is stripped: stripping `opus[1m]` to
- * `opus` first would resolve to a different model.
- */
 export function modelIdentityKey(
   id: string,
   options: ModelIdentityKeyOptions = {},
@@ -44,13 +21,8 @@ export function modelIdentityKey(
   return key === '' ? undefined : key;
 }
 
-/** A source's own route: its exact id, and its gateway id when it has one. */
 export interface ModelIdentityCandidate {
   readonly id: string;
-  /**
-   * Optional: a registry id already reaches its gateway id through
-   * `modelIdentityKey`, so hosts may pass the id alone.
-   */
   readonly gatewayId?: string;
 }
 
@@ -80,26 +52,10 @@ function candidateKeys(
   return keys;
 }
 
-/**
- * The one candidate that runs the same model as `targetId`, or `undefined`.
- * Tiers, first result wins; an ambiguous tier stops with no match rather
- * than falling through to a looser one:
- *
- * 1. An exact `id`, then an exact `gatewayId` held by exactly one candidate.
- * 2. One candidate with the target's identity key.
- * 3. One candidate with the target's identity key once `[…]` variants are
- *    dropped, so "Opus 4.7 [1M]" can stay on "Opus 4.7".
- *
- * The returned candidate's own `id` is what a host dispatches.
- */
 export function findEquivalentModel<T extends ModelIdentityCandidate>(
   targetId: string,
   candidates: readonly T[],
   options: {
-    /**
-     * `false` skips tier 3, so a `[1m]` variant never matches its base model.
-     * For a swap that persists, where a smaller window would go unnoticed.
-     */
     readonly allowVariantFallback?: boolean;
   } = {},
 ): T | undefined {

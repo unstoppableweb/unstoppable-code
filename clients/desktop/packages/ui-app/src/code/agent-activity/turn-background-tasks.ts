@@ -1,6 +1,5 @@
 import type { BackgroundTaskKind } from '@canopy/protocol/background-tasks';
 
-/** The tool uses one turn owns, keyed by that turn's stable id. */
 export interface TurnToolUseOwnership {
   readonly turnKey: string;
   readonly toolUseIds: ReadonlySet<string>;
@@ -8,25 +7,10 @@ export interface TurnToolUseOwnership {
 
 const EMPTY_BY_TURN: Readonly<Record<string, readonly never[]>> = {};
 
-/**
- * Background Agent/Task launches already render in the transcript's dedicated
- * subagent block, so a second card in Agent activity would be redundant. The
- * Agent Background Processes panel still lists them.
- */
 function isTranscriptSubagentKind(kind: BackgroundTaskKind): boolean {
   return kind === 'agent' || kind === 'task';
 }
 
-/**
- * Group background work under the turn whose tool use launched it.
- *
- * Deliberately cheap on the two paths that dominate: with no background work
- * (the overwhelmingly common case) it returns a shared empty record without
- * touching a single turn, and otherwise it resolves each turn's tool uses
- * through `resolveTurn`, which hosts back with an identity cache so a
- * streaming delta re-walks the streaming turn alone. Turns `resolveTurn`
- * returns null for (plain messages) are skipped.
- */
 export function groupBackgroundWorkByTurn<
   TTurn,
   TItem extends { readonly kind: BackgroundTaskKind },

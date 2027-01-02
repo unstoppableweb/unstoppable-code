@@ -19,13 +19,13 @@ import {
   defineRuntimeModule,
   type RuntimeModule,
 } from '../../kernel/runtime-profile-graph';
+import { isPlatformOperatingSystem } from '../../platform/operating-system';
 import {
   evaluateStorageWrite,
   type StorageHostPlatform,
   type StorageOwnershipRow,
 } from '../../storage';
 import { renameReplacing } from '../rename-replacing';
-import { isPlatformOperatingSystem } from '../sqlite-store/platform-gate';
 import {
   createSharedMultiRepoCoordinator,
   SharedMultiRepoSelectionError,
@@ -39,23 +39,12 @@ import {
   sharedMultiRepoPrepareWireError,
 } from './shared-multi-repo-prepare';
 
-/*
- * CAN-9912 L6: portable core-runtime module for
- * `core.workspace.sharedMultiRepo.create`. Reuses the canonical
- * `createSharedMultiRepoCoordinator` state machine (immutable request digest,
- * serialized acceptance lock, unconfirmed-selection conflict guard, durable
- * journal write before hosted POST, validated server-error classification,
- * and startup `resumePending`) behind an ownership-gated 0600 atomic journal
- * store and typed host ports.
- */
-
 export const SHARED_MULTI_REPO_CREATE_NAMESPACE =
   'org_shared_multi_repo_creations' as const;
 
 export const CORE_SHARED_MULTI_REPO_CREATE_OPERATION =
   'core.workspace.sharedMultiRepo.create' as const;
 
-/** Result of setting up a newly created shared multi-repo organization project. */
 export interface SharedMultiRepoSetupResult {
   readonly state:
     | 'ready'
@@ -65,9 +54,6 @@ export interface SharedMultiRepoSetupResult {
   readonly errorCode?: string;
 }
 
-/**
- * The setup journal remains with its existing materialization owner.
- */
 export interface SharedMultiRepoSetupPort {
   setup(
     this: void,
@@ -108,11 +94,6 @@ function relativeWithin(base: string, target: string): string | null {
   return rel;
 }
 
-/**
- * Verifies every directory segment from canonical `dataRoot` down to `dirPath`
- * is a real directory (not a symlink or junction) confined inside `dataRoot`.
- * Returns `null` when `create` is false and a segment does not exist yet.
- */
 async function assertConfinedDirectory(
   dataRoot: string,
   dirPath: string,
@@ -159,24 +140,10 @@ async function assertConfinedDirectory(
   return current;
 }
 
-/**
- * The host platform the ownership row is decided on (CAN-7524). A host the
- * authority does not know decides the row as written, for the daemon.
- */
 function storageHostPlatformOf(platform: string | null): StorageHostPlatform {
   return isPlatformOperatingSystem(platform) ? platform : null;
 }
 
-/**
- * Atomic 0600 temp-file write + `renameReplacing` for one journal file.
- * Fails closed whenever compiled/injected storage ownership does not grant
- * `org_shared_multi_repo_creations` write authority to `daemon`.
- *
- * When `stagingDir` is supplied, temp files are written in that isolated
- * same-filesystem staging directory instead of inside the scanned account
- * directory so concurrent `list()` scans and crash leftovers cannot collide
- * with strict journal filename validation.
- */
 export async function writeGuardedSharedMultiRepoJournalFile(
   filePath: string,
   content: string,
@@ -243,16 +210,9 @@ export async function writeGuardedSharedMultiRepoJournalFile(
   }
 }
 
-/**
- * Wraps a {@link SharedMultiRepoJournalStore} with an explicit ownership check
- * before every write and canonical `dataRoot` confinement for the journal
- * namespace root before every read, list, and write so an unflipped ownership
- * table or redirected journal root can never read or persist daemon records.
- */
 export function createGuardedSharedMultiRepoJournalStore(options: {
   readonly store: SharedMultiRepoJournalStore;
   readonly ownership: readonly StorageOwnershipRow[];
-  /** The host's operating system, `null` when unknown. */
   readonly platform: string | null;
   readonly dataRoot?: string;
   readonly rootDir?: string;
@@ -300,11 +260,6 @@ export function createGuardedSharedMultiRepoJournalStore(options: {
   };
 }
 
-/**
- * Only the launching desktop's proven peer holds the peer-only
- * `core.orgProject.catalog.write` grant. Refused before reading the daemon's
- * Cloud account or touching disk.
- */
 function requireSharedMultiRepoCreatePeer(
   caller: CanopyCallerDescriptor,
 ): void {
@@ -317,7 +272,6 @@ function requireSharedMultiRepoCreatePeer(
   });
 }
 
-/** Main's caller rule: a local desktop window, or a paired portal session. */
 function requireDesktopOrPairedCaller(caller: CanopyCallerDescriptor): void {
   if (caller.interfaceKind === 'desktop') return;
   if (
@@ -334,7 +288,6 @@ function requireDesktopOrPairedCaller(caller: CanopyCallerDescriptor): void {
   });
 }
 
-/** Maps coordinator/selection/refusal errors onto the protocol error codes. */
 export function sharedMultiRepoCreateWireError(
   error: unknown,
 ): CanopyOperationError {
@@ -401,10 +354,6 @@ const CREATE_DEFINITIONS = {
     ],
 };
 
-/**
- * Composes `core.workspace.sharedMultiRepo.create` over the canonical
- * `createSharedMultiRepoCoordinator` with peer-grant and desktop-caller gates.
- */
 export function createCoreSharedMultiRepoCreateModule(
   options: CoreSharedMultiRepoCreateModuleOptions,
 ): CoreSharedMultiRepoCreateModule {

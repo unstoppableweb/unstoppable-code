@@ -1,19 +1,3 @@
-/**
- * The main-owned attempt journal of a `send-agent-message` host step.
- *
- * Every ID the send uses (the command, the user message, a created chat's
- * tab, the steer command) is chosen and journaled before the first dispatch,
- * so a replay after a crash sends with the same IDs and the chat answers with
- * the original receipt instead of a second message. Stored at
- * `<artifactsDir>/send.json`, written atomically and durably through an
- * in-process chain per file. A record owned by another attempt's idempotency
- * key reads as `absent`; unknown versions and corrupt records read as
- * `corrupt`, which the adapter fails closed on.
- *
- * Message text, file paths, pipeline names and chat titles are user data:
- * only IDs, flags, the request fingerprint and the terminal result (its
- * outputs and error message) are stored.
- */
 import { createHash } from 'node:crypto';
 import { mkdir, readFile } from 'node:fs/promises';
 import * as path from 'node:path';
@@ -26,13 +10,6 @@ import { canonicalJson } from './host-create-worktree-state';
 
 export const SEND_JOURNAL_FILE = 'send.json';
 
-/**
- * - `creating`: IDs chosen before a chat creation is dispatched.
- * - `sending`: the target chat is known (given, or resolved by a creation);
- *   the message may have been sent.
- * - `steering`: the message was accepted as queued; the steer may have run.
- * - `done`: the terminal result is recorded.
- */
 export const SEND_JOURNAL_PHASES = [
   'creating',
   'sending',
@@ -40,11 +17,8 @@ export const SEND_JOURNAL_PHASES = [
   'done',
 ] as const;
 
-export type SendJournalPhase = (typeof SEND_JOURNAL_PHASES)[number];
-
 const outputsSchema = z.record(z.string(), z.string());
 
-/** A host result with its send record; a malformed record is never journaled. */
 export const sendHostResultSchema = z.union([
   z.strictObject({
     status: z.literal('success'),
@@ -57,19 +31,23 @@ export const sendHostResultSchema = z.union([
     error: z.string(),
     outputs: outputsSchema,
     chatSend: pipelineChatSendRecordSchema.optional(),
+    creditsRefusal: z
+      .strictObject({
+        billingOwner: z.string().max(80),
+        signInProvider: z.enum(['claude', 'codex', 'either']).optional(),
+      })
+      .optional(),
   }),
 ]);
 
 const sendJournalRecordSchema = z.strictObject({
   version: z.literal(1),
-  /** The attempt that owns this record; another key reads as `absent`. */
   idempotencyKey: z.string(),
   fingerprint: z.string(),
   phase: z.enum(SEND_JOURNAL_PHASES),
   ids: z.strictObject({
     commandId: z.string(),
     userMessageId: z.string(),
-    /** A creation's chat: planned before dispatch, then the chat it chose. */
     tabId: z.string().optional(),
     reusedTab: z.literal(true).optional(),
     createTabCommandId: z.string().optional(),
@@ -78,6 +56,7 @@ const sendJournalRecordSchema = z.strictObject({
   chatId: z.string().optional(),
   chatCreated: z.boolean().optional(),
   queuedMessageId: z.string().optional(),
+  unsent: z.literal(true).optional(),
   result: sendHostResultSchema.optional(),
 });
 
@@ -88,21 +67,10 @@ export type SendJournalRead =
   | { kind: 'corrupt' }
   | { kind: 'present'; record: SendJournalRecord };
 
-/**
- * The executor-raised request plus the run's owner and agent origin; key
- * order never matters. Main-side resolution (references, settings) is not in
- * it, so a referenced file that changed before a replay still replays. The
- * executor reads `text_file` into the request, so a changed `text_file` is a
- * different input.
- */
 export function createSendFingerprint(parts: {
   inputs: unknown;
   owner: unknown;
   agentOrigin: unknown;
-  /**
-   * A converted agent automation's native grant (CAN-5479). Absent, it
-   * leaves the fingerprint of every other send as it was.
-   */
   nativeGrant?: unknown;
 }): string {
   return createHash('sha256')
@@ -143,28 +111,13 @@ export async function readSendJournal(
   }
   const record = sendJournalRecordSchema.safeParse(parsed);
   if (!record.success) return { kind: 'corrupt' };
-  // A job retry is a new attempt and sends again, even in a shared directory.
   return record.data.idempotencyKey === idempotencyKey
     ? { kind: 'present', record: record.data }
     : { kind: 'absent' };
 }
 
-let beforeSendJournalWrite: ((record: SendJournalRecord) => void) | undefined;
-
-/** Tests: runs before each durable write, so a test can crash between a phase and its effect. */
-export function setBeforeSendJournalWriteForTests(
-  hook: ((record: SendJournalRecord) => void) | undefined,
-): void {
-  beforeSendJournalWrite = hook;
-}
-
 const writeChains = new Map<string, Promise<void>>();
 
-/**
- * Writes the whole record atomically, serialized per file in this process.
- * Resolves once the record is on disk; a failed write rejects. A record that
- * fails the schema (a malformed send record) is refused before any write.
- */
 export function writeSendJournal(
   artifactsDir: string,
   record: SendJournalRecord,
@@ -181,9 +134,7 @@ export function writeSendJournal(
   const next = previous
     .catch(() => undefined)
     .then(async () => {
-      beforeSendJournalWrite?.(snapshot);
       await mkdir(artifactsDir, { recursive: true });
-      // Durable: each phase must survive a crash before its effect runs.
       await writeFileAtomically(
         filePath,
         `${JSON.stringify(snapshot, null, 2)}\n`,

@@ -6,17 +6,12 @@ import { useHomeComposerStore } from '@/stores/homeComposerStore';
 import { useProjectsStore } from '@/stores/projectsStore';
 import { useWorkspaceContextStore } from '@/stores/workspaceContextStore';
 
-/**
- * Review sources that follow an import, where the member has not chosen a
- * project yet and the review names the one they are about to work in.
- */
 const RETARGETING_SOURCES: ReadonlySet<AppAdvisorRepoRulesModalSource> =
   new Set<AppAdvisorRepoRulesModalSource>([
     'first-run-import',
     'import-results',
   ]);
 
-/** The state a rules review opened against, to reject a stale Apply. */
 export interface RepoRulesReviewOrigin {
   readonly source: AppAdvisorRepoRulesModalSource;
   readonly accountEpoch: number;
@@ -39,7 +34,6 @@ export function captureRepoRulesReviewOrigin(
   };
 }
 
-/** The draft and selection facts that decide whether a retarget is safe. */
 export interface RetargetComposerState {
   readonly text: string;
   readonly fileReferences: readonly unknown[];
@@ -50,11 +44,6 @@ export interface RetargetComposerState {
   readonly workspaceSelectionExplicit: boolean;
 }
 
-/**
- * Whether the composer holds nothing a retarget could discard and no project
- * the member chose. Selecting another workspace drops staged attachments and
- * schedules, so any draft content protects the current target.
- */
 export function isHomeComposerRetargetable(
   composer: RetargetComposerState,
 ): boolean {
@@ -91,13 +80,6 @@ function isWorkspaceAvailable(workspaceId: string): boolean {
   );
 }
 
-/**
- * Aims an untouched Home composer at the project whose post-import Cursor
- * rules were just turned on (CAN-4674), so an immediate task goes there.
- * Reads live state; leaves a protected or stale composer entirely unchanged.
- * Never navigates or changes context. Returns whether the visible target
- * changed; a same-project Apply also advances selection identity.
- */
 export function retargetHomeAfterRepoRulesApplied(
   origin: RepoRulesReviewOrigin,
   result: { readonly workspaceId: string; readonly status: RepoRulesStatus },
@@ -112,7 +94,6 @@ export function retargetHomeAfterRepoRulesApplied(
     composer.advanceWorkspaceSelectionGeneration();
     return false;
   }
-  // Not the person's pick: a Home that starts on the bot stays there.
   composer.selectWorkspace(result.workspaceId, {
     explicit: false,
     keepBotTarget: true,

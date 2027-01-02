@@ -14,14 +14,6 @@ import { useAutomationsStore } from '@/stores/automationsStore';
 import { requestAutomationProjectCreation } from '@/stores/automationInstallContinuationStore';
 import { InstallSharedAutomationModal } from './InstallSharedAutomationModal';
 
-/**
- * Opens the real install wizard for a fixture share injected through
- * {@link AUTOMATIONS_E2E_INSTALL_FIXTURE_EVENT}. Mounted only in E2E builds,
- * from the always-mounted install continuation host, so a spec can inject a
- * fixture from any page. Like the retired Automations › Shared tab, it
- * updates in place only when an installed copy is stale; a current copy gets
- * an independent new one.
- */
 export function AutomationsE2eInstallFixtureHost(): JSX.Element | null {
   const [detail, setDetail] = useState<SharedAutomationDetail | null>(null);
   const activities = useAutomationsStore((state) => state.activities);
@@ -70,9 +62,7 @@ export function AutomationsE2eInstallFixtureHost(): JSX.Element | null {
       }
       workspaces={toInstallWorkspaceOptions(scope.projectsInContext)}
       onClose={(): void => setDetail(null)}
-      onDone={(): void => {
-        // The automations store refreshes through the service broadcast.
-      }}
+      onDone={(): void => {}}
     />
   );
 }

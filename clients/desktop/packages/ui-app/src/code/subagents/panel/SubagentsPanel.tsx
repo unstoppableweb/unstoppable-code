@@ -102,53 +102,31 @@ import { subagentHasIsolatedChanges } from '../types';
 
 const LazyDiagramCanvas = lazy(() => import('@canopy/ui-rich/diagram'));
 const WIDE_PANEL_MINIMUM = 760;
-/** Below this list width the status column is dropped (`minimal`). */
 const MINIMAL_LIST_MAXIMUM = 480;
 const INSPECTOR_WIDTH = 320;
 const DEFAULT_MAX_DEPTH = 10;
-/** Props for the host-neutral Subagents panel. */
 export interface SubagentsPanelProps {
-  /** Stable view-state scope for one worktree, Work Entry, or App Advisor. */
   readonly scopeKey: string;
-  /** Open, non-archived chats with subagents, already filtered by the host. */
   readonly rootChats: readonly SubagentRootChatSummary[];
-  /** Optional host-owned notice, independent of root/tree availability. */
   readonly lifetimeNotice?: ReactNode;
-  /** Root chat selected by the host; null requests panel auto-selection. */
   readonly selectedRootId: string | null;
-  /** Tree data for the selected root chat, or null while it is unavailable. */
   readonly tree: SubagentTree | null;
-  /** Optional tree read status; omitted means ready. */
   readonly treeState?: SubagentTreeLoadState;
-  /** Host-derived capabilities; the panel never checks host identity. */
   readonly capabilities: SubagentViewerCapabilities;
-  /** Hide workspace and change details for Cowork/App Advisor roots. */
   readonly showWorkspaceDetails?: boolean;
-  /** Optional host-authorized per-node change totals. */
   readonly changeTotals?: SubagentChangeTotalsLookup;
-  /** Maximum numbered Levels choice; defaults to ten. */
   readonly maxDepth?: number;
-  /** Optional host-owned adapter for the panel's remembered view state. */
   readonly persistence?: SubagentViewStatePersistence;
-  /** Fixed epoch time for tests or captures; omitted values use a 30s clock. */
   readonly now?: number;
-  /** Selects a root chat in the host. */
   readonly onSelectRoot: (rootId: string) => void;
-  /** Opens the selected subagent's chat. */
   readonly onOpenChat: (node: SubagentNode) => void;
-  /** Opens a Claude Code workflow run in the host's workflow view. */
   readonly onOpenWorkflow?: (run: SubagentNode) => void;
-  /** Stops a live Claude Code workflow run. */
   readonly onStopWorkflow?: (
     run: SubagentNode,
   ) => Promise<SubagentCommandResult>;
-  /** Stops a live managed task and anything it started. */
   readonly onStop: (node: SubagentNode) => Promise<SubagentCommandResult>;
-  /** Opens the host's changes view for a selected subagent. */
   readonly onShowChanges?: (node: SubagentNode) => void;
-  /** Reports the inspector's selected node, or null when it is cleared. */
   readonly onSelectedNodeChange?: (node: SubagentNode | null) => void;
-  /** Optional lightweight canvas substitute for tests. */
   readonly CanvasComponent?: ComponentType<DiagramCanvasProps>;
 }
 
@@ -323,7 +301,6 @@ function canvasContent(
   ) : null;
 }
 
-/** Interactive feature panel for browsing one root chat's subagent tree. */
 export function SubagentsPanel({
   scopeKey,
   rootChats,
@@ -351,9 +328,6 @@ export function SubagentsPanel({
   const levelsTriggerRef = useRef<HTMLButtonElement>(null);
   const lastAutoSelection = useRef('');
   const [panelWidth, setPanelWidth] = useState(0);
-  // The view while none is chosen: List below WIDE_PANEL_MINIMUM, Tree at or
-  // above it, read once per scope from a fresh measurement and then held, so
-  // resizing never flips it.
   const [widthDefault, setWidthDefault] = useState<{
     readonly scopeKey: string;
     readonly view: SubagentsViewMode;
@@ -373,7 +347,6 @@ export function SubagentsPanel({
     { readonly nodeId: string; readonly error: string } | undefined
   >();
   const [clockNow, setClockNow] = useState(() => now ?? Date.now());
-  // List rows whose children are hidden, per root chat.
   const [collapsedByRoot, setCollapsedByRoot] = useState<
     ReadonlyMap<string, ReadonlySet<string>>
   >(() => new Map());
@@ -507,7 +480,6 @@ export function SubagentsPanel({
 
   useLayoutEffect(() => {
     if (widthDefault?.scopeKey === scopeKey) return;
-    // Fresh, not the last observed width, which may be another scope's.
     const width = panelRef.current?.getBoundingClientRect().width ?? 0;
     if (width <= 0) return;
     setWidthDefault({
@@ -539,8 +511,6 @@ export function SubagentsPanel({
     }
   }, [selectedRootId]);
 
-  // A loading tree may not hold the focused node yet (a workflow run is read
-  // after the rest), so only a ready tree can show that it is gone.
   const treeReady = treeState.status === 'ready';
   useEffect(() => {
     if (
@@ -864,7 +834,6 @@ export function SubagentsPanel({
             stubsByParentId,
           ),
           testId: canvasNodeTestId(layoutNode.target),
-          // Its labels carry chat and workflow titles (CAN-9507).
           className: REPLAY_MASK_CLASS,
         },
       ];
@@ -950,7 +919,6 @@ export function SubagentsPanel({
       <div className="relative shrink-0">
         <PickerTrigger
           ref={levelsTriggerRef}
-          // 28px, level with the filter and view controls beside it.
           size="compact"
           data-testid="subagents-levels"
           aria-label={SUBAGENTS_LEVELS_MENU_LABEL}

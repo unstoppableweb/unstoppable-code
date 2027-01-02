@@ -32,29 +32,10 @@ import {
   getElectronDaemonConnections,
   getElectronDaemonFilesContext,
 } from './electron-daemon-access';
+import { isReadLeaseLost } from './daemon-read-lease';
 import { getElectronDaemonHealth } from './electron-daemon-health';
 import type { ElectronDaemonClient } from './electron-daemon-host';
 
-/**
- * Electron main's observability audit list, usage and tab summary reads on the
- * daemon (CAN-9905). On a selected host the daemon reads the flushed JSONL day
- * files under the same data root without writing, locking or pruning anything.
- * Electron main stays the single writer, so it answers in process whenever its
- * own state could make the daemon's answer differ: pending writes, open turns,
- * an in-flight flush, startup hydration or a generation change while the daemon
- * read was in flight. The daemon owns the audit list's scan, filters and
- * paging; main enriches each page it returns (Vault-checked workflow
- * transcript availability, CAN-9055; context workspace; current worktree
- * owners); the summary overview's rows likewise (CAN-9913). Unverified or open
- * transcripts stay in process, as does any read the daemon can't serve
- * (`capability_unavailable`); the audit events stream is the daemon's feed
- * (daemon-observability-audit-events-route.ts). A latched or unreachable
- * daemon, a closed session or a lapsed lease fails closed as `unavailable`
- * (CAN-9913 PR 7.11d), except for the overview: main answers it from its live
- * rows, so load-snapshot's host-fed provider usage (CAN-4180) never fails.
- */
-
-/** Which hosts read observability audit lists, usage and tab summaries from the daemon. All desktop platforms select these reads. */
 export const DAEMON_OBSERVABILITY_READ_PLATFORMS: Readonly<
   Record<PlatformOperatingSystem, boolean>
 > = {
@@ -71,7 +52,6 @@ function hostPlatform(): PlatformOperatingSystem | null {
   }
 }
 
-/** Reads only local state: whether this host is selected. */
 export function selectDaemonObservabilityRead(): boolean {
   const platform = hostPlatform();
   return (
@@ -79,7 +59,6 @@ export function selectDaemonObservabilityRead(): boolean {
   );
 }
 
-/** A selected read the daemon can't serve now; nothing runs in process. */
 function observabilityReadUnavailable(): CanopyOperationError {
   return new CanopyOperationError({
     kind: 'unavailable',
@@ -109,8 +88,6 @@ async function onSession<T>(
     interfaceKind: 'desktop',
     grants: [CORE_OBSERVABILITY_GRANTS.read],
   };
-  // The pool is always joined under the route's one owner, so per-request
-  // signals never leave handles on the shared session.
   const session = (
     await getElectronDaemonConnections().get(caller, owner.signal)
   ).client;
@@ -123,9 +100,6 @@ async function onSession<T>(
   }
 }
 
-const DAEMON_LEASE_REQUIRED_MESSAGE =
-  'This operation requires a live client lease on this connection.';
-
 function payloadOf(
   error: unknown,
 ): CanopyOperationError['payload'] | undefined {
@@ -135,19 +109,8 @@ function payloadOf(
     : undefined;
 }
 
-/** A daemon that cannot serve the read. */
 export function readsObservabilityInProcess(error: unknown): boolean {
   return payloadOf(error)?.kind === 'capability_unavailable';
-}
-
-/** A lapsed lease: the same request can be retried. */
-function isLapsedLease(error: unknown): boolean {
-  const payload = payloadOf(error);
-  return (
-    payload?.kind === 'not_found' &&
-    payload.code === undefined &&
-    payload.message === DAEMON_LEASE_REQUIRED_MESSAGE
-  );
 }
 
 function sameState(
@@ -159,7 +122,6 @@ function sameState(
 
 const DEADLINE_EXPIRED: unique symbol = Symbol('deadline expired');
 
-/** On a daemon outage: fail closed, or read main's authoritative live state. */
 type DaemonOutage = 'fail_closed' | 'in_process';
 
 async function readObservabilityOnDaemon<T>(
@@ -170,7 +132,6 @@ async function readObservabilityOnDaemon<T>(
   ) => Promise<T | null>,
   inProcess: () => Promise<T>,
   outage: DaemonOutage = 'fail_closed',
-  /** With `in_process`: the whole daemon read's budget, session setup included. */
   deadlineMs?: number,
 ): Promise<T> {
   if (!selectDaemonObservabilityRead()) return inProcess();
@@ -182,8 +143,6 @@ async function readObservabilityOnDaemon<T>(
       : Promise.reject(observabilityReadUnavailable());
   if (getElectronDaemonHealth().isLatched()) return unavailable();
   let value: T | null;
-  // The whole attempt (setup, call, main's projection) races the budget; at
-  // expiry the call is aborted and main's rows answer.
   const budget = deadlineMs === undefined ? undefined : new AbortController();
   let timer: ReturnType<typeof setTimeout> | undefined;
   const expired =
@@ -201,7 +160,7 @@ async function readObservabilityOnDaemon<T>(
     if (expired === null) {
       value = await attempt;
     } else {
-      attempt.catch(() => undefined); // abandoned on expiry
+      attempt.catch(() => undefined);
       const raced = await Promise.race([attempt, expired]);
       if (raced === DEADLINE_EXPIRED) return await inProcess();
       value = raced;
@@ -214,9 +173,8 @@ async function readObservabilityOnDaemon<T>(
       getElectronDaemonHealth().noteFallback('observability_reads', reason);
       return await unavailable();
     }
-    if (isLapsedLease(error)) return await unavailable();
+    if (isReadLeaseLost(error)) return await unavailable();
     if (readsObservabilityInProcess(error)) return await inProcess();
-    // Pool or session at capacity, or the call's own deadline passed first.
     const refusal = payloadOf(error)?.kind;
     if (
       outage === 'in_process' &&
@@ -256,10 +214,8 @@ export async function readAuditTranscriptOnDaemon(
   );
 }
 
-/** How long main waits for the daemon's overview, session setup included, before reading its own. */
 export const OVERVIEW_DAEMON_DEADLINE_MS = 5_000;
 
-/** The overview keeps a row's saved context workspace, not history's projection. */
 function withoutHistoryContext(
   entry: AgentAuditEntry,
   saved: AgentAuditEntry | undefined,
@@ -273,12 +229,6 @@ function withoutHistoryContext(
   return projected;
 }
 
-/**
- * The desktop observability read model with audit list, overview, usage and
- * tab summary reads routed to the daemon. `enrichHistoryPage` is main's
- * projection of a daemon audit page; it runs inside the read, so a write or
- * purge that lands while it runs sends the list or overview back in process.
- */
 export function routeObservabilityReadsOnDaemon(
   model: ObservabilityReadModel,
   readState: () => ObservabilityReadRouteState,
@@ -288,9 +238,6 @@ export function routeObservabilityReadsOnDaemon(
 ): ObservabilityReadModel {
   return {
     loadAuditOverview: () => model.loadAuditOverview(),
-    // `prepare` (the owner lookup) runs inside the guarded read, so a write or
-    // purge while it waits discards the daemon rows. The daemon gets the same
-    // deadline, so its scan stops with the call.
     readAuditOverview: (prepare) => {
       const deadlineAt = new Date(
         Date.now() + OVERVIEW_DAEMON_DEADLINE_MS,

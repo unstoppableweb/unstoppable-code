@@ -4,11 +4,6 @@ import type { BrowserRecordingStep } from '@canopy/execution-engine/types/browse
 const BY_NAME =
   '// Files by name only: put them beside the script, or use their paths.';
 
-/**
- * A JavaScript literal for a page-chosen name. JSON leaves U+2028 and U+2029
- * as they are, and either one ends a `//` comment, so a name could otherwise
- * add code to the script.
- */
 function literal(value: unknown): string {
   return JSON.stringify(value)
     .replace(/\u2028/g, '\\u2028')
@@ -21,10 +16,6 @@ function recordingStep(
   return { id: randomUUID(), timestamp: Date.now(), ...step };
 }
 
-/**
- * Files an upload attached, by name only: a recording never holds a host or
- * workspace path. `chooser` answers the file chooser the step before opened.
- */
 export function uploadRecording(options: {
   names: string[];
   locator?: string;
@@ -56,7 +47,6 @@ export function uploadRecording(options: {
   });
 }
 
-/** A download a step started, by the name the task file got. */
 export function downloadRecording(name: string): BrowserRecordingStep {
   return recordingStep({
     action: 'download',
@@ -65,7 +55,6 @@ export function downloadRecording(name: string): BrowserRecordingStep {
   });
 }
 
-/** `save_pdf`, with Playwright's names for its options. */
 export function printRecording(
   options: Record<string, unknown>,
 ): BrowserRecordingStep {
@@ -78,7 +67,6 @@ export function printRecording(
   });
 }
 
-/** The event a step waits for, which starts during the step before it. */
 function awaitedEvent(
   step: BrowserRecordingStep,
 ): 'download' | 'filechooser' | undefined {
@@ -88,26 +76,15 @@ function awaitedEvent(
   return undefined;
 }
 
-/**
- * The steps as one script body. A download fires during the step before it,
- * and a chooser during the step that opened it, so each wait starts before
- * that step, as Playwright's own code generator writes it. A chooser
- * upload's opener is the last step recorded by the time its chooser opened;
- * an upload is itself a step a download can come from. A wait with no
- * recorded step to start it is a comment.
- */
 export function recordingScriptBody(steps: BrowserRecordingStep[]): string {
   const blocks = steps.map((step) => step.playwright);
   const before: string[][] = steps.map(() => []);
-  /** Per step, the last wait for each event started before it, to chain. */
   const hoisted = new Map<number, Map<string, string>>();
-  /** The last step a download can come from: anything but a download. */
   let trigger = -1;
   let count = 0;
   const hoist = (at: number, event: string, name: string): void => {
     const waits = hoisted.get(at) ?? new Map<string, string>();
     hoisted.set(at, waits);
-    // Each wait would take the first event, so a later one starts after it.
     const earlier = waits.get(event);
     waits.set(event, name);
     const wait = `page.waitForEvent('${event}')`;
@@ -153,11 +130,6 @@ export function recordingScriptBody(steps: BrowserRecordingStep[]): string {
     .join('\n');
 }
 
-/**
- * The step that opened a chooser upload's chooser: the last action recorded
- * by the time the chooser opened, or before the upload when that time is
- * not known; -1 when there is none.
- */
 function chooserOpener(steps: BrowserRecordingStep[], index: number): number {
   const openedAt = steps[index]?.chooserOpenedAt;
   for (let candidate = index - 1; candidate >= 0; candidate -= 1) {

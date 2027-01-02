@@ -85,19 +85,11 @@ async function readSelectedRootSkills(
         displayName: `$${qualifiedName}`,
         insertText: `$${qualifiedName} `,
       });
-    } catch {
-      // A malformed skill must not hide the other selected capabilities.
-    }
+    } catch {}
   }
   return commands;
 }
 
-/**
- * Selected capability roots are thread-scoped and intentionally are not
- * installed into the canonical Codex home. Read their immutable manifests
- * directly so the slash menu reflects the exact capabilities selected for the
- * tab, even when the global app-server skill catalog is unavailable.
- */
 export async function discoverSelectedCodexCapabilityRootSkills(
   roots: CodexSelectedCapabilityRoot[],
 ): Promise<SlashCommandData[]> {

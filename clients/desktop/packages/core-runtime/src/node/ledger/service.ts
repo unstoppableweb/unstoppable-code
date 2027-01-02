@@ -1,5 +1,6 @@
 import {
   LedgerAuthorDetailsSchema,
+  LedgerEntrySourceSchema,
   LedgerOriginSchema,
   ledgerSourceKindOfOrigin,
   type LedgerActorFilter,
@@ -18,7 +19,9 @@ import {
   type LedgerEntryAddResult,
   type LedgerEntryGetParams,
   type LedgerEntryGetResult,
+  type LedgerEntryGetWithSourceResult,
   type LedgerEntrySearchItem,
+  type LedgerEntrySource,
   type LedgerEntryUpdateParams,
   type LedgerEntryUpdateResult,
   type LedgerWorkSummaryGetParams,
@@ -38,6 +41,7 @@ import {
   redactLedgerEntryText,
   type LedgerRedaction,
 } from '@canopy/protocol/canopy-core';
+import type { LedgerViewSource } from '@canopy/protocol/ledger-view';
 import type { CanopyHandlerContext } from '../../runtime/types';
 import { redactSecrets } from '@canopy/protocol/value-redaction';
 import {
@@ -78,13 +82,6 @@ import { LOCAL_DESKTOP_AUTHORITY_ID } from './host-ports';
 import { LedgerStorageHostError } from './storage-host';
 import type { LedgerSyncHold } from './sync-policy';
 
-/**
- * Handler logic for the `core.ledger.*` operations. Every call is
- * gated by `canopy-ledger-enabled`, then resolved to a trusted caller binding;
- * scope, actor, origin, attribution and author details come from that
- * binding, never from params. Title, content and highlights are redacted
- * before any commit (LD02).
- */
 export interface LedgerService {
   searchEntries(
     params: LedgerEntriesSearchParams,
@@ -93,7 +90,7 @@ export interface LedgerService {
   getEntry(
     params: LedgerEntryGetParams,
     context: CanopyHandlerContext,
-  ): Promise<LedgerEntryGetResult>;
+  ): Promise<LedgerEntryGetWithSourceResult>;
   listOwners(
     params: LedgerOwnersListParams,
     context: CanopyHandlerContext,
@@ -124,49 +121,30 @@ export interface LedgerService {
   ): Promise<LedgerSummaryPublishResult>;
 }
 
-/** What a source-availability override is asked about. */
 export type LedgerSourceAvailabilitySubject =
   | { readonly kind: 'entry'; readonly entry: LedgerEntry }
   | {
       readonly kind: 'search_item';
       readonly item: LedgerEntrySearchItem;
-      /** The item's origin, which a search item itself leaves out. */
       readonly origin: LedgerOrigin;
     };
 
 export interface LedgerSourceAvailabilityRequest {
   readonly scope: LedgerBoundScope;
   readonly subject: LedgerSourceAvailabilitySubject;
-  /** The value the store reported. */
   readonly stored: LedgerSourceAvailability;
-  /**
-   * The read this request belongs to: every item of one search page shares
-   * it, so an override can read each source store once for the page.
-   */
   readonly page: object;
 }
 
-/** Decides where an entry's source can be opened, after the store read. */
 export type LedgerSourceAvailabilityOverride = (
   request: LedgerSourceAvailabilityRequest,
 ) => LedgerSourceAvailability | Promise<LedgerSourceAvailability>;
 
-/**
- * What the host knows about a scope's sync beyond the store's facts (LD02):
- * whether its unsent revisions may go anywhere now, and whether a change of
- * who may read it has reached the mirror.
- */
 export interface LedgerSyncStatusSource {
-  /** Why the scope's unsent revisions are not on their way; null when they are. */
   hold(scope: LedgerBoundScope): Promise<LedgerSyncHold | null>;
-  /** A change of who may read the scope has not reached the mirror yet. */
   audienceChangePending(scope: LedgerBoundScope): Promise<boolean>;
 }
 
-/**
- * A revision's sync state as reported: the store's fact, unless the scope
- * does not sync right now, which its unsent revisions then show instead.
- */
 function withSyncHold(
   stored: LedgerSyncState,
   hold: LedgerSyncHold | null,
@@ -182,41 +160,23 @@ export type LedgerCallerBindingResolver = Pick<
 >;
 
 export interface LedgerServiceOptions {
-  /** The store client. Called only once an operation reaches storage. */
   readonly store: () => LedgerStoreClient;
-  /** `canopy-ledger-enabled`; checked first on every call. */
   readonly isEnabled: () => boolean;
-  /** Signed-in account recorded when a ledger is minted. */
   readonly getAccountId: () => string | null | Promise<string | null>;
-  /**
-   * The account a global (workflow) Ledger belongs to; throws when it cannot
-   * be read. Defaults to `getAccountId`.
-   */
   readonly getGlobalAccountId?: () => Promise<string | null>;
   readonly liveChats: LedgerChatLivenessSource;
-  /** Retained managed delegates offered as owners; none when omitted. */
   readonly liveDelegates?: LedgerDelegateLivenessSource;
-  /** Paused pipeline agents offered as owners; none when omitted. */
   readonly pipelineAgents?: LedgerPipelineAgentSource;
-  /** Defaults to the app's registry. */
   readonly callerBindings?: LedgerCallerBindingResolver;
-  /** Defaults to the app's eligibility state. */
   readonly eligibility?: LedgerOwnerEligibility;
-  /** Defaults to keeping the store's value. */
   readonly resolveSourceAvailability?: LedgerSourceAvailabilityOverride;
-  /**
-   * Sync facts the store does not keep. Without it, results report the
-   * store's sync states and no scope sync.
-   */
+  readonly resolveSource?: (
+    scope: LedgerBoundScope,
+    origin: LedgerOrigin,
+  ) => Promise<LedgerViewSource>;
   readonly syncStatus?: LedgerSyncStatusSource;
-  /**
-   * Told about every command that changed an entry, after it committed. A
-   * throwing listener never fails the command.
-   */
   readonly onEntryChanged?: (change: LedgerEntryChange) => void;
-  /** Defaults to `redactSecrets`. */
   readonly redact?: (text: string) => string;
-  /** Epoch-millisecond clock for owner cursors. */
   readonly now?: () => number;
 }
 
@@ -224,14 +184,12 @@ let pendingTitleScheduler:
   | ((record: LedgerPendingTitleRecord) => void)
   | undefined;
 
-/** Connects committed local adds to the desktop's durable title queue. */
 export function setLedgerPendingTitleScheduler(
   schedule: ((record: LedgerPendingTitleRecord) => void) | undefined,
 ): void {
   pendingTitleScheduler = schedule;
 }
 
-/** Reads the durable marker only for an add that requested a provisional title. */
 export async function schedulePendingTitleFromStore(
   store: {
     listPendingTitles(): Promise<LedgerPendingTitleRecord[]>;
@@ -248,12 +206,9 @@ export async function schedulePendingTitleFromStore(
       (record) => record.ledgerId === ledgerId && record.entryId === entryId,
     );
     if (pending !== undefined) schedule(pending);
-  } catch {
-    // The committed marker remains eligible for the startup or periodic sweep.
-  }
+  } catch {}
 }
 
-/** The actor kind each caller role must be bound to. */
 const ROLE_ACTOR_KIND: {
   readonly [Role in LedgerCallerRole]: LedgerActorKind;
 } = {
@@ -264,7 +219,6 @@ const ROLE_ACTOR_KIND: {
   summary_publisher: 'background',
 };
 
-/** A Summary publisher may only publish; every other role may do the rest. */
 function roleMayUse(
   role: LedgerCallerRole,
   operation: LedgerOperation,
@@ -276,7 +230,6 @@ function roleMayUse(
 interface LedgerResolvedCaller {
   readonly binding: LedgerCallerBinding;
   readonly scope: LedgerBoundScope;
-  /** The caller's effective actor; the local user for the user role. */
   readonly actor: LedgerActorRef;
 }
 
@@ -303,7 +256,6 @@ function boundScopeFromRecord(scope: LedgerScopeRecord): LedgerBoundScope {
   };
 }
 
-/** Every actor an entry and its history page name, in reading order. */
 function entryActorIds(
   entry: LedgerEntry,
   mutations: readonly LedgerMutation[],
@@ -340,7 +292,6 @@ export class LedgerCoreService implements LedgerService {
   private readonly redact: (text: string) => string;
   private readonly resolveSourceAvailability: LedgerSourceAvailabilityOverride;
 
-  /** Construction only records dependencies; nothing touches storage. */
   constructor(options: LedgerServiceOptions) {
     this.options = options;
     this.callerBindings =
@@ -393,7 +344,6 @@ export class LedgerCoreService implements LedgerService {
                 );
         }
       }
-      // Without rootOnly, what anyone on the chat's line owns matches too.
       const rootChat = params.rootChat;
       const rootChatOwnerIn =
         rootChat?.chatId === undefined || rootChat.rootOnly
@@ -492,12 +442,15 @@ export class LedgerCoreService implements LedgerService {
   getEntry(
     params: LedgerEntryGetParams,
     context: CanopyHandlerContext,
-  ): Promise<LedgerEntryGetResult> {
+  ): Promise<LedgerEntryGetWithSourceResult> {
     const site: LedgerErrorSite = {
       operation: 'core.ledger.entry.get',
       mode: 'query',
     };
-    return this.run(site, context, async ({ scope }) => {
+    const withSource = params.revision !== undefined;
+    return this.run(site, context, async ({ binding, scope }) => {
+      if (withSource && binding.role !== 'user')
+        throw ledgerOperationError('FORBIDDEN', site, { field: 'revision' });
       const hold = this.syncHold(scope);
       const result = await this.options.store().getEntry({
         ledgerId: scope.ledgerId,
@@ -514,20 +467,43 @@ export class LedgerCoreService implements LedgerService {
         scope,
         entryActorIds(result.entry, result.history?.mutations ?? []),
       );
+      const sourceFields = withSource
+        ? await this.readSource(scope, result)
+        : {
+            sourceAvailability: await this.resolveSourceAvailability({
+              scope,
+              subject: { kind: 'entry', entry: result.entry },
+              stored: result.sourceAvailability,
+              page: {},
+            }),
+          };
       return {
         entry: result.entry,
-        sourceAvailability: await this.resolveSourceAvailability({
-          scope,
-          subject: { kind: 'entry', entry: result.entry },
-          stored: result.sourceAvailability,
-          page: {},
-        }),
+        ...sourceFields,
         history: result.history,
         actors,
         ...(result.titlePending === true ? { titlePending: true } : {}),
         ...(syncState === undefined ? {} : { syncState }),
       };
     });
+  }
+
+  private async readSource(
+    scope: LedgerBoundScope,
+    { entry, sourceAvailability }: LedgerEntryGetResult,
+  ): Promise<{
+    sourceAvailability: LedgerSourceAvailability;
+    source: LedgerEntrySource | null;
+  }> {
+    let source: LedgerEntrySource | null = null;
+    try {
+      const read = await this.options.resolveSource?.(scope, entry.origin);
+      if (read !== undefined) source = LedgerEntrySourceSchema.parse(read);
+    } catch {}
+    return {
+      sourceAvailability: source?.availability ?? sourceAvailability,
+      source,
+    };
   }
 
   listOwners(
@@ -613,8 +589,6 @@ export class LedgerCoreService implements LedgerService {
     try {
       const accountId = await this.options.getAccountId();
       const store = this.options.store();
-      // Authorize every scope before resolving any per-scope actor. In
-      // particular, a denied second ID cannot partially prepare the query.
       const records = await Promise.all(
         params.ledgerIds.map((ledgerId) => store.getScope(ledgerId)),
       );
@@ -633,7 +607,6 @@ export class LedgerCoreService implements LedgerService {
       }
       const scopes = await Promise.all(
         records.map(async (record) => {
-          // The previous all-ID check narrows null and inactive scopes.
           if (record === null || record.lifecycleState !== 'active') {
             throw ledgerOperationError('NOT_FOUND', site, {
               field: 'ledgerIds',
@@ -643,8 +616,6 @@ export class LedgerCoreService implements LedgerService {
             boundScopeFromRecord(record),
             binding.actor,
           );
-          // A scope can be bound before the person's actor registers in it;
-          // then nothing there is owned by the caller, but it still rolls up.
           if (user === null) {
             return { ledgerId: record.scope.ledgerId, callerActorId: null };
           }
@@ -727,9 +698,7 @@ export class LedgerCoreService implements LedgerService {
             receipt.entry.entryId,
             entry.title,
           );
-        } catch {
-          // The committed marker remains eligible for the startup sweep.
-        }
+        } catch {}
       }
       return result;
     });
@@ -760,7 +729,6 @@ export class LedgerCoreService implements LedgerService {
           params: update,
           newOwner,
           ownerEligible,
-          // Only the user may change entries regardless of their current owner.
           mayUpdateAnyOpenEntry: caller.binding.role === 'user',
           ...(delegateOwnerActorIds === undefined
             ? {}
@@ -794,12 +762,10 @@ export class LedgerCoreService implements LedgerService {
         delegationIds,
       );
     } catch {
-      // A partial or failed actor map must never widen update authority.
       return undefined;
     }
   }
 
-  /** Current owners the caller could update; undefined means any open owner. */
   private async updatableOwnerActorIds(
     caller: LedgerResolvedCaller,
   ): Promise<readonly string[] | undefined> {
@@ -849,7 +815,6 @@ export class LedgerCoreService implements LedgerService {
     });
   }
 
-  /** Why the scope does not sync right now; null when it does or unknown. */
   private async syncHold(
     scope: LedgerBoundScope,
   ): Promise<LedgerSyncHold | null> {
@@ -858,7 +823,6 @@ export class LedgerCoreService implements LedgerService {
     try {
       return await source.hold(scope);
     } catch {
-      // The store's facts stand.
       return null;
     }
   }
@@ -877,7 +841,6 @@ export class LedgerCoreService implements LedgerService {
     return { hold, audienceChangePending };
   }
 
-  /** A receipt with the scope's hold applied to its sync state. */
   private async held<Receipt extends LedgerCommandReceipt>(
     caller: LedgerResolvedCaller,
     receipt: Receipt,
@@ -889,12 +852,6 @@ export class LedgerCoreService implements LedgerService {
       : { ...receipt, syncState };
   }
 
-  /**
-   * Reports a command that changed an entry to the change listener, in the
-   * scope's current container, followed by every other entry the command
-   * revised (close cascades and operation auto-start). Returns the protocol
-   * receipt, without the store-internal `relatedChanges`.
-   */
   private committed(
     scope: LedgerBoundScope,
     receipt: LedgerStoreCommandReceipt,
@@ -917,17 +874,11 @@ export class LedgerCoreService implements LedgerService {
           entryId: change.entryId,
           revision: change.revision,
         });
-      } catch {
-        // The command has committed; a listener cannot undo it.
-      }
+      } catch {}
     }
     return protocolReceipt;
   }
 
-  /**
-   * Gates on the flag, resolves the caller binding and its scope and actor,
-   * then runs the operation, mapping every failure into the core envelope.
-   */
   private async run<Result>(
     site: LedgerErrorSite,
     context: CanopyHandlerContext,
@@ -945,12 +896,6 @@ export class LedgerCoreService implements LedgerService {
     }
   }
 
-  /**
-   * Binds the caller's scope and actor, registering each on first use. A
-   * database a newer build wrote opens read-only and refuses both; a query
-   * then reads with the scope and actor it already holds, so a downgrade
-   * keeps the Ledger readable. Writes still fail `UNSUPPORTED_SCHEMA`.
-   */
   private async resolveCaller(
     binding: LedgerCallerBinding,
     site: LedgerErrorSite,
@@ -985,18 +930,11 @@ export class LedgerCoreService implements LedgerService {
     }
   }
 
-  /**
-   * A global (workflow) Ledger serves only the account it was bound under,
-   * or the signed-out one while signed out: after an account switch, a
-   * binding opened before it fails closed rather than writing to, or
-   * reading, another account's Ledger.
-   */
   private async assertGlobalAccount(
     scope: LedgerBoundScope,
     site: LedgerErrorSite,
   ): Promise<void> {
     if (scope.container.kind !== 'global') return;
-    // An account that cannot be read is no account's: it fails closed.
     const accountId = await this.scopes
       .readGlobalAccountId()
       .catch((): undefined => undefined);
@@ -1013,10 +951,6 @@ export class LedgerCoreService implements LedgerService {
     }
   }
 
-  /**
-   * Unknown, revoked and expired bindings are forbidden, as is a role outside
-   * its operations or bound to the wrong kind of actor.
-   */
   private resolveBinding(
     context: CanopyHandlerContext,
     site: LedgerErrorSite,
@@ -1067,14 +1001,6 @@ export class LedgerCoreService implements LedgerService {
       });
   }
 
-  /**
-   * Resolves an explicit owner in the caller's own ledger and checks its
-   * eligibility token under the ledger's admission fence, holding the fence
-   * through the commit. A paused pipeline agent's execution fence is held as
-   * well, so the execution cannot resume or be cancelled in between. The
-   * store applies the verdict only after its receipt lookup, so an exact
-   * replay still returns its receipt once the token has gone stale.
-   */
   private withEligibleOwner<Result>(
     caller: LedgerResolvedCaller,
     target: { readonly actorId: string; readonly eligibilityToken: string },
@@ -1085,7 +1011,6 @@ export class LedgerCoreService implements LedgerService {
     return this.actors.withOwnerAdmission(scope.ledgerId, async () => {
       const owner = await this.actors.findActor(scope, target.actorId);
       if (owner === null) {
-        // Not an actor of this ledger, so never an accepted owner here.
         throw ledgerOperationError('OWNER_UNAVAILABLE', site, {
           field: 'owner',
         });
@@ -1102,7 +1027,6 @@ export class LedgerCoreService implements LedgerService {
     });
   }
 
-  /** The binding's author details; a malformed snapshot cannot write. */
   private authorDetails(
     caller: LedgerResolvedCaller,
     site: LedgerErrorSite,
@@ -1116,7 +1040,6 @@ export class LedgerCoreService implements LedgerService {
     return parsed.data;
   }
 
-  /** The caller's origin; a binding that cannot supply one cannot write. */
   private async origin(
     caller: LedgerResolvedCaller,
     site: LedgerErrorSite,
@@ -1130,12 +1053,6 @@ export class LedgerCoreService implements LedgerService {
     return parsed.data;
   }
 
-  /**
-   * Where a call comes from: the user or the chat from the binding itself, or
-   * the pipeline attempt or delegate lineage the host registered with it. A
-   * delegate's parent arrives as a host key and is resolved to its actor in
-   * this ledger; undefined for a binding that cannot supply an origin.
-   */
   private async callerOrigin(
     caller: LedgerResolvedCaller,
   ): Promise<LedgerOrigin | undefined> {
@@ -1155,8 +1072,6 @@ export class LedgerCoreService implements LedgerService {
         };
       case 'pipeline_agent': {
         const hostOrigin = binding.origin;
-        // The attempt must be the binding's own agent session, and a retry
-        // cannot name itself as its predecessor.
         return hostOrigin?.kind === 'pipeline_agent' &&
           hostOrigin.agentSessionId === binding.actor.originKey &&
           hostOrigin.predecessorAgentSessionId !== hostOrigin.agentSessionId
@@ -1185,7 +1100,6 @@ export class LedgerCoreService implements LedgerService {
   }
 }
 
-/** A masked entry, or the field masking left invalid as a refusal (LD02). */
 function redactedOrRefused<Value>(
   redaction: LedgerRedaction<Value>,
   site: LedgerErrorSite,
@@ -1197,10 +1111,6 @@ function redactedOrRefused<Value>(
   });
 }
 
-/**
- * A keyed instruction carries its key twice: in the request metadata the
- * dispatcher requires, and in its wire params' `_meta`. Both must agree.
- */
 function requireIdempotencyKey(
   context: CanopyHandlerContext,
   site: LedgerErrorSite,
@@ -1219,12 +1129,6 @@ function requireIdempotencyKey(
   return key;
 }
 
-/**
- * A delegate's lineage must describe the binding it came with: the actor is
- * the delegation itself, the binding's generation is the run generation, and
- * the parent is another actor (a chat, or another delegation). Anything else
- * is a host error, and the delegate cannot write.
- */
 function isConsistentDelegateLineage(
   binding: LedgerCallerBinding,
   origin: LedgerCallerDelegationOrigin,
@@ -1239,7 +1143,6 @@ function isConsistentDelegateLineage(
   );
 }
 
-/** A chat/delegate caller may offer its own new delegates to owner pickers. */
 function delegateLineageOwnerForCaller(
   binding: LedgerCallerBinding,
 ): LedgerDelegateLineageOwner | undefined {
@@ -1262,7 +1165,6 @@ function delegateLineageOwnerForCaller(
   }
 }
 
-/** Agents self-report; the user's own changes are attributed to the user. */
 function attributionFor(
   caller: LedgerResolvedCaller,
   executorDetails: LedgerAuthorDetails,
@@ -1283,10 +1185,6 @@ function attributionFor(
       };
 }
 
-/**
- * The Ledger service over a store client. Construction is lazy: it opens no
- * database, starts no worker and makes no storage call.
- */
 export function createLedgerService(
   options: LedgerServiceOptions,
 ): LedgerCoreService {

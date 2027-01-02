@@ -31,14 +31,8 @@ import type {
 } from './handlers';
 import type { SharedBotImporter } from './inspect-import';
 
-/**
- * What main's proven owner connection needs to share a Bot on core-daemon
- * (`core.bots.share.*`, CAN-9910). Main admits only its own app windows
- * before it asks.
- */
 export const CORE_BOTS_SHARE_OWNER_GRANTS = [BOT_GRANTS.shareWrite] as const;
 
-/** The default Bot, or a Bot that isn't custom, is never shared. */
 export class CoreBotShareNotAllowedError extends Error {
   constructor(message = 'This Bot can’t be shared.') {
     super(message);
@@ -46,7 +40,6 @@ export class CoreBotShareNotAllowedError extends Error {
   }
 }
 
-/** Rule U: the Bot's settings file couldn't be read (an I/O error). */
 export class CoreBotShareSettingsUnreadableError extends Error {
   constructor(message = 'Couldn’t read this Bot’s settings file.') {
     super(message);
@@ -54,24 +47,12 @@ export class CoreBotShareSettingsUnreadableError extends Error {
   }
 }
 
-/**
- * One share call on core-daemon: the copies Electron main built for it,
- * one per include choice the call may need (`core.bots.share.state` and
- * `.publish`). The state machine's `build` reads them; it never builds.
- */
 export interface BotShareCall {
   readonly builds: readonly BotShareBuild[];
 }
 
 const NO_BUILDS: BotShareCall = { builds: [] };
 
-/**
- * The copy main built for `include`, as the in-process build returns or
- * throws it. The document is checked again here (main is the daemon's
- * verified peer, but the daemon hashes, screens and sends what it gets). A
- * call that carries no copy for `include` fails: main builds every choice
- * the call can reach.
- */
 export function builtForCall(
   call: BotShareCall,
   include: BotShareInclude,
@@ -90,7 +71,6 @@ export function builtForCall(
     if (built.refusal === 'settings_unreadable')
       throw new CoreBotShareSettingsUnreadableError(built.message);
     if (built.refusal === 'failed') throw new Error(built.message);
-    // A guard refusal, typed as the in-process build's own (rule N).
     throw new BotHomeUnavailableError(built.refusal);
   }
   const checked = validateSharedBotDocument(built.document);
@@ -99,10 +79,6 @@ export function builtForCall(
   return { document: checked.document, excluded: built.excluded };
 }
 
-/**
- * The daemon's error classes for the state machine (`BotShareErrorClasses`),
- * with the host's cloud error class.
- */
 export function coreBotShareErrorClasses(
   CanopyCloudClientError: BotShareErrorClasses['CanopyCloudClientError'],
 ): BotShareErrorClasses {
@@ -114,11 +90,6 @@ export function coreBotShareErrorClasses(
   };
 }
 
-/**
- * A refusal the Share dialog shows as is: the state machine rejects with
- * its own words (an unreadable record, Bots off, an invalid request), as it
- * did over IPC. A Bot guard refusal keeps its typed code.
- */
 function toShareOperationError(error: unknown): CanopyOperationError {
   if (
     error instanceof CanopyOperationError ||
@@ -139,25 +110,10 @@ function toShareOperationError(error: unknown): CanopyOperationError {
 }
 
 export interface CoreBotsShareModuleOptions {
-  /**
-   * Re-reads the Labs gate before each call, so the cached gate the state
-   * machine checks matches the person's current choice (it starts closed).
-   */
   readonly refreshEnabled?: () => Promise<unknown>;
-  /**
-   * Shared Bot inspect/import state machine (CAN-9527 / CAN-9910), served as
-   * `core.bots.share.inspectImport` and `core.bots.share.import`.
-   */
   readonly importer?: SharedBotImporter;
 }
 
-/**
- * Core Bots share module (CAN-9910): the Share dialog's read, Share and
- * Publish update, Stop sharing, and a delete's share steps (CAN-9594), over
- * one per-Bot share queue. The host composes `handlers` on its settings
- * store (the share record's one writer) and cloud authority; the daemon's
- * archive and delete use the same instance, so they wait in that queue.
- */
 export function createCoreBotsShareModule(
   handlers: BotShareHandlers<BotShareCall>,
   options: CoreBotsShareModuleOptions = {},

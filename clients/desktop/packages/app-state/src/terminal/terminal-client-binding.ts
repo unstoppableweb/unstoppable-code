@@ -2,7 +2,6 @@ import type { TerminalClient } from '@canopy/app-core';
 
 export interface TerminalClientLifetime {
   client: TerminalClient;
-  /** False after this acquisition is released, disposed, or replaced. */
   isCurrent: () => boolean;
 }
 
@@ -17,7 +16,6 @@ let binding: Binding | undefined;
 const consumers = new Set<Consumer>();
 const resetCallbacks = new Set<() => void>();
 
-/** Internal store reset registration. Registration never accesses the host. */
 export function registerTerminalClientReset(reset: () => void): () => void {
   resetCallbacks.add(reset);
   return (): void => {
@@ -25,11 +23,6 @@ export function registerTerminalClientReset(reset: () => void): () => void {
   };
 }
 
-/**
- * Acquire a feed for the current host, reconnect it on replacement, and release
- * it on disposal. Unregister on consumer unmount. Use isCurrent after awaits or
- * inside retained callbacks so an obsolete acquisition cannot publish state.
- */
 export function registerTerminalClientLifecycle(
   acquire: (lifetime: TerminalClientLifetime) => () => void,
 ): () => void {
@@ -61,8 +54,6 @@ export function registerTerminalClientLifecycle(
   try {
     if (binding) consumer.start(binding);
   } catch (error: unknown) {
-    // No unregister handle reached the caller, so this registration must not
-    // survive its failed first acquisition.
     consumers.delete(consumer);
     throw error;
   }
@@ -88,11 +79,6 @@ function clearBinding(): void {
   if (errors.length > 0) throw errors[0];
 }
 
-/**
- * Terminal stores are an approved app-state singleton exception. Hosts must
- * dispose on sign-out/unmount. Initial binding is inert; only an explicitly
- * acquired consumer may query/subscribe, preserving lazy desktop preload access.
- */
 export function bindTerminalClient(client: TerminalClient): () => void {
   clearBinding();
   const current: Binding = { client };
@@ -102,10 +88,7 @@ export function bindTerminalClient(client: TerminalClient): () => void {
   } catch (error: unknown) {
     try {
       clearBinding();
-    } catch {
-      // clearBinding finishes all cleanup/reset callbacks before throwing.
-      // The acquisition failure is the reason this host could not be bound.
-    }
+    } catch {}
     throw error;
   }
   return (): void => {
@@ -121,7 +104,6 @@ export function requireTerminalClient(): TerminalClient {
   return binding.client;
 }
 
-/** Capture one binding for async work; even rebinding the same client invalidates it. */
 export function requireTerminalClientLifetime(): TerminalClientLifetime {
   const client = requireTerminalClient();
   const current = binding;

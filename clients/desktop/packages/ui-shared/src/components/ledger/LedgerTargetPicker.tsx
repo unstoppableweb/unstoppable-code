@@ -16,31 +16,21 @@ import { Tooltip } from '../../primitives/Tooltip';
 export interface LedgerTargetOption {
   readonly id: string;
   readonly label: string;
-  /** Why it can't be chosen now, such as "Has a draft", shown at its end. */
   readonly unavailable?: string;
 }
 
 export interface LedgerTargetPickerProps {
-  /** The trigger's ID, which the field's visible label activates. */
   readonly id: string;
-  /** The visible label; the trigger reads as that label, then its value. */
   readonly labelId: string;
   readonly options: readonly LedgerTargetOption[];
-  /** The chosen option's ID; null shows the placeholder. */
   readonly value: string | null;
   readonly placeholder: string;
   readonly disabled?: boolean;
-  /** Why the field can't change now, as its tooltip. */
   readonly disabledReason?: string;
   readonly onSelect: (id: string) => void;
-  /** The trigger's; the menu and its rows take `-menu` and `-option`. */
   readonly 'data-testid': string;
 }
 
-/**
- * One level of where a new entry goes, such as its project or task, as a
- * form field. Every row stays listed: one that can't be chosen says why.
- */
 export function LedgerTargetPicker({
   id,
   labelId,
@@ -61,8 +51,6 @@ export function LedgerTargetPicker({
       ref={triggerRef}
       id={id}
       variant="field"
-      // With a reason, it stays focusable (aria-disabled, not disabled),
-      // so keyboard and hover both reach the reason's tooltip.
       disabled={disabled && disabledReason === undefined}
       unavailable={disabled}
       coarsePointerTarget

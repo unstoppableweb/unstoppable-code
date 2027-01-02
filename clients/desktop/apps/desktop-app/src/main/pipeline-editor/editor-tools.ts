@@ -5,10 +5,12 @@ import {
 } from '@canopy/protocol/canopy-core';
 import {
   PIPELINE_EDITOR_PROJECT_ID,
-  PIPELINE_EDITOR_WORKTREE_ID,
   type PipelineEditorRendererToolResponse,
 } from '@canopy/desktop-shared/types';
-import { getSessionInterfaceToolRegistry } from '@canopy/desktop-shared/node/agent/interface-tool-binding';
+import {
+  getSessionInterfaceToolRegistry,
+  resolveSessionInterfaceTools,
+} from '@canopy/desktop-shared/node/agent/interface-tool-binding';
 import {
   pipelineEditorOutcomeToResponse,
   pipelineEditorSurfaceUnavailableResponse,
@@ -37,14 +39,14 @@ function inputSchemaFor(
   return schema;
 }
 
-/**
- * The interface tools the live session of this Pipeline Editor chat was
- * created with, in its own scope: the shared editor chat's, or a workflow
- * assistant scope's.
- */
+export const openPipelineEditorInterfaceTools = (
+  chatId: string,
+): readonly InterfaceToolName[] =>
+  resolveSessionInterfaceTools({ assistantMode: 'pipeline-editor', chatId });
+
 export function boundPipelineEditorInterfaceTools(
   chatId: string,
-  worktreeId: string = PIPELINE_EDITOR_WORKTREE_ID,
+  worktreeId: string,
 ): Promise<readonly InterfaceToolName[]> {
   return Promise.resolve().then(
     () =>
@@ -56,30 +58,17 @@ export function boundPipelineEditorInterfaceTools(
   );
 }
 
-/**
- * CAN-5822: one Pipeline Editor tool, served by the main window's interface
- * lease. A session that did not bind it, or no registry, gets today's
- * unavailable response with no delivery. The reply carries `requestId`, the
- * id the tool result always showed, not the lease's call id.
- */
 export async function invokePipelineEditorTool(input: {
   toolName: PipelineEditorInterfaceToolName;
   requestId: string;
   chatId: string;
-  /** The chat's scope; the shared editor chat's sentinel when absent. */
-  worktreeId?: string;
-  /**
-   * A workflow assistant turn's scope, sent so the editor acts only when it
-   * is bound to that workflow (phase 01f3).
-   */
+  worktreeId: string;
   originScopeId?: string;
-  /** The turn's owner, so the editor acts only while it is selected. */
   originOwner?: string;
   boundTools: readonly InterfaceToolName[];
   args?: Record<string, unknown>;
 }): Promise<PipelineEditorRendererToolResponse> {
-  const { toolName, requestId, chatId } = input;
-  const worktreeId = input.worktreeId ?? PIPELINE_EDITOR_WORKTREE_ID;
+  const { toolName, requestId, chatId, worktreeId } = input;
   const registry = getSessionInterfaceToolRegistry();
   if (!registry || !input.boundTools.includes(toolName))
     return pipelineEditorSurfaceUnavailableResponse(requestId);

@@ -1,3 +1,9 @@
+import { leftoverHarnessOf } from '@canopy/agent-transcript/lib/leftover-harness';
+import {
+  beginQueuedHookEdit,
+  pendingQueuedHookEdits,
+} from '../queued-hook-edits';
+import { sessionAfterReplacedModel } from '../fresh-session-choice';
 import { recordChatModelRecoverySettlement } from '@/lib/composerModelRecoveryTarget';
 import {
   isPairedCallTimeout,
@@ -54,7 +60,7 @@ import {
 } from '../tab-utils';
 import {
   canSwitchChatProvider,
-  getLockedHarness,
+  getPickerLockedHarness,
 } from '@/lib/chatProviderLock';
 import { hasPendingQuestionForChat } from '@/stores/chat/pending-questions';
 import {
@@ -95,7 +101,6 @@ import { chatScopeKey } from '../revisioned-sync';
 import {
   changePairedComputerChatModel,
   setPairedComputerChatMode,
-  setPairedComputerChatModelSelectionMode,
   setPairedComputerChatPluginSelections,
   waitForPairedAccountConfirmation,
 } from '../paired-computer';
@@ -132,7 +137,6 @@ import {
 import { pickWebCoreTabModel, webCoreTabModel } from '../web-core';
 import { useWebCoreFastModeStore } from '../web-core/fast-mode';
 
-/** Whether a cloud chat's model runs fast mode, as its catalog lists it. */
 function webCoreModelRunsFastMode(
   projectId: string,
   model: string | undefined,
@@ -143,17 +147,11 @@ function webCoreModelRunsFastMode(
   );
 }
 
-/**
- * Synthetic selection-failure state stamped on a tab when a chosen or fallback
- * model resolves no provider. Identified by message prefix so clearing it can
- * never swallow a genuine turn/session error (which carries different text).
- */
 const UNRESOLVED_PROVIDER_ERROR_PREFIX = 'Unknown model provider:';
 
 let nextPersistedModelSyncRequestId = 0;
 const persistedModelSyncRequests = new Map<string, number>();
 
-/** The catalog and owner the last registry reconciliation applied. */
 let lastRegistryReconcile:
   | [
       ModelRegistrySnapshot,
@@ -172,11 +170,6 @@ function invalidatePersistedModelSync(projectId: string, chatId: string): void {
 const unresolvedProviderError = (model: ChatModel): string =>
   `${UNRESOLVED_PROVIDER_ERROR_PREFIX} ${model}`;
 
-/**
- * Fields that transition a tab out of the synthetic selection-failure state,
- * or `undefined` when the tab carries no such state (including genuine
- * errors, which must survive model changes untouched).
- */
 const clearedUnresolvedProviderError = (
   tab: Pick<ChatTab, 'status' | 'error'>,
 ): Pick<ChatTab, 'status' | 'error'> | undefined =>
@@ -191,36 +184,21 @@ interface CloudModelChoice {
   readonly providerType: AgentProviderType | undefined;
 }
 
-/** Per tab, the cloud model the web core last confirmed while changes overlap. */
 const confirmedCloudModels = new Map<string, CloudModelChoice>();
-/** Per tab, the cloud model change in flight, which the next one waits for. */
 const cloudModelWrites = new Map<string, Promise<void>>();
-/**
- * Per tab, the request id of the newest cloud pick the composer showed. Only
- * it sends, shows the model the web core runs and clears the backend's
- * note, also when a later request for the tab returned before picking.
- */
 const cloudPickOwners = new Map<string, string>();
 
-/** A model or context pick the user made: a refusal names it under the chat. */
 const MODEL_FAILURE_NOTICE = {
   title: CHAT_MODEL_FAILED_TITLE,
   scope: 'chat',
 } as const;
 
-/**
- * A model or effort refusal, under the chat
- * (CAN-8345): its own reason when it gave one, such as Auto moving a
- * started chat to another provider.
- */
 function chatModelFailure(
   state: Pick<ChatState, 'chatStateNotices' | 'worktreeChats'>,
   target: { projectId: string; worktreeId: string; chatId: string },
   reason: string | undefined,
   title: string,
 ): Partial<ChatState> {
-  // A refusal that answers after its chat closed has no chat to show it,
-  // and would take the worktree's notice from a chat still open (CAN-8368).
   if (
     state.worktreeChats[worktreeKey(target)]?.tabs.some(
       (tab) => tab.id === target.chatId,
@@ -239,14 +217,6 @@ function chatModelFailure(
   );
 }
 
-/**
- * Writes a paired refusal only for the account that made the pick
- * (CAN-8345). While this window confirms the account, it waits for the
- * check and drops the notice if the check doesn't settle; then the pick's
- * fence must still hold, so a refusal for another account's or an unpaired
- * computer's pick writes nothing. CAN-8363 converges this with the paired
- * backend's fenced invoke.
- */
 async function publishPairedModelFailure(
   set: (update: (state: ChatState) => Partial<ChatState>) => void,
   fence: PairedFenceToken,
@@ -265,23 +235,14 @@ async function publishPairedModelFailure(
   set((state) => chatModelFailure(state, target, reason, title));
 }
 
-/**
- * Each paired chat's latest thinking or speed pick, by `<task>/<chat>`
- * (CAN-8142): only its answer shows or clears the chat's notice.
- */
 const pairedModeAttempts = new Map<string, number>();
 let lastPairedModeAttempt = 0;
 
-// It names a paired computer's chats: it goes with that computer's access.
 registerPairedTeardown('paired chat mode attempts', (drops) => {
   for (const key of Array.from(pairedModeAttempts.keys()))
     if (drops(key)) pairedModeAttempts.delete(key);
 });
 
-/**
- * Each paired chat's latest plugin Save, by `<task>/<chat>` (CAN-8379): only
- * its answer shows or clears the chat's notice.
- */
 const pairedPluginAttempts = new Map<string, number>();
 let lastPairedPluginAttempt = 0;
 
@@ -290,7 +251,6 @@ registerPairedTeardown('paired chat plugin attempts', (drops) => {
     if (drops(key)) pairedPluginAttempts.delete(key);
 });
 
-/** Drops the chat's notice of a refused thinking, speed or plugin change. */
 function withoutPairedModeFailure(
   state: Pick<ChatState, 'chatStateNotices'>,
   target: { projectId: string; worktreeId: string; chatId: string },
@@ -309,13 +269,6 @@ function withoutPairedModeFailure(
   return { chatStateNotices };
 }
 
-/**
- * Sends one thinking level or speed to a paired computer's chat (CAN-8142),
- * under the fence of the person's pick. Nothing changes here: the paired
- * computer's push shows the value it saved. A refusal shows its words, as
- * text only, or the fixed notice; a later pick that is saved clears it, and
- * only the chat's latest pick does either.
- */
 async function sendPairedChatMode(
   set: (update: (state: ChatState) => Partial<ChatState>) => void,
   fence: PairedFenceToken,
@@ -341,8 +294,6 @@ async function sendPairedChatMode(
     unconfirmed = isPairedCallTimeout(error);
     reportClientAppError(error, { source: 'chat_mode.paired_change' });
   }
-  // A later pick decides the notice, also one made while this refusal
-  // waits for the account check.
   const latest = (): boolean => pairedModeAttempts.get(attemptKey) === attempt;
   if (!latest()) return;
   if (unconfirmed) {
@@ -373,7 +324,6 @@ export const createModelsSlice: StateCreator<
   ChatModelsSlice
 > = (set, get) => ({
   pendingModelChanges: {},
-  pendingModelSelectionModes: {},
   modelDefaults: null,
 
   loadModelDefaults: async (): Promise<void> => {
@@ -412,9 +362,7 @@ export const createModelsSlice: StateCreator<
       try {
         await get().loadModelDefaults();
         modelDefaults = get().modelDefaults;
-      } catch {
-        // Proceed with null defaults; consumers use built-in fallbacks
-      }
+      } catch {}
     }
     return modelDefaults;
   },
@@ -456,9 +404,6 @@ export const createModelsSlice: StateCreator<
     projectId: string,
     chatId: string,
   ): Promise<boolean> => {
-    // The event names the workspace and the chat, not the scope. Cowork chats
-    // key as `${workspaceId}/${workEntryId}`, so find the hydrated scope under
-    // this workspace that actually holds the chat.
     const hydratedKey = Object.keys(get().worktreeChats).find((key) => {
       const selection = parseWorktreeChatKey(key);
       if (!selection || selection.projectId !== projectId) return false;
@@ -490,17 +435,9 @@ export const createModelsSlice: StateCreator<
         worktreeId: selection.worktreeId,
         chatId,
       });
-      // File tabs carry no chat-side model; never stamp one onto them.
       if (!context?.activeTab || context.activeTab.kind === 'file')
         return false;
 
-      // Only `portal.standalone_chat.set_model` writes all three fields; the
-      // other `standaloneChatMetaUpdated` emitters leave whatever the tab file
-      // already had. An absent persisted provider/harness therefore means "keep
-      // the tab's own value", never "clear it" — so compare against the values
-      // that would actually be applied. Comparing the raw persisted fields
-      // instead re-wrote a tab with identical content (and a fresh object
-      // identity, re-rendering the chat surface) on every unrelated nudge.
       const providerType =
         persisted.providerType ?? getProviderForModel(persisted.model);
       const nextProviderType = providerType ?? context.activeTab.providerType;
@@ -539,15 +476,6 @@ export const createModelsSlice: StateCreator<
     }
   },
 
-  /**
-   * Returns whether the model change was accepted, persisted, and not superseded.
-   *
-   * A locked cross-provider change can be refused by main. Recovery callers
-   * need that verdict so they do not close over a model change that never
-   * landed. Pre-flight bail-outs and rejected IPC calls likewise return false.
-   * So does a paired change its computer didn't answer in time, which may
-   * have landed there: it calls `onUnconfirmed` first (CAN-8536).
-   */
   setModelAndWait: async (
     requestedModel: ChatModel,
     target,
@@ -558,8 +486,6 @@ export const createModelsSlice: StateCreator<
     if (options?.isStillWanted?.() === false) return false;
     const pendingContext = getWorktreeChatContext(get(), target);
     if (!pendingContext) return false;
-    // A paired computer's chat changes under the fence of this pick, minted
-    // before anything below waits (CAN-8345).
     const pairedFence = mintFenceTokenFor(pendingContext.selection.projectId);
     const capturedTarget = {
       ...pendingContext.selection,
@@ -567,7 +493,13 @@ export const createModelsSlice: StateCreator<
     };
     const requestKey = `${pendingContext.key}/${pendingContext.chatId}`;
     const requestId = nextMsgId();
-    const pendingRequest = { requestId, model: requestedModel };
+    const pendingRequest = {
+      requestId,
+      model: requestedModel,
+      repair:
+        pendingContext.activeTab !== undefined &&
+        leftoverHarnessOf(pendingContext.activeTab) !== undefined,
+    };
     const isCurrentRequest = (): boolean =>
       get().pendingModelChanges[requestKey]?.requestId === requestId;
     set((state) => ({
@@ -579,22 +511,10 @@ export const createModelsSlice: StateCreator<
     try {
       const eagerCreation = pendingEagerChatCreation(capturedTarget);
       if (eagerCreation && !(await eagerCreation)) return false;
-      // Worktree selection starts hydration asynchronously. A model click can
-      // otherwise outrun it, causing the legacy model channel and the typed
-      // settings patch to target a renderer-only starter tab. Wait for that
-      // in-flight load, then make the active chat canonical before capturing
-      // the context used by both writes.
       if (loadingKeys.has(pendingContext.key)) {
         await waitForWorktreeHydration(pendingContext.key);
         await get().ensureWorktreeHasChatTab(pendingContext.selection);
       }
-      // A newly exposed composer can belong to a tab whose canonical creation
-      // is still resolving its approval default. Typed commands join this same
-      // barrier in dispatchChatCommand, but the compatibility model channel is
-      // sent first and used to race main with a renderer-only tab id. Main
-      // tolerated that as not_found, then the typed settings patch surfaced the
-      // conflict and refreshed the unsaved draft away. Do not start either half
-      // of the model change until the tab exists canonically.
       const creation = pendingTabCreation(
         pendingContext.selection.projectId,
         pendingContext.selection.worktreeId,
@@ -606,10 +526,7 @@ export const createModelsSlice: StateCreator<
       const context = getWorktreeChatContext(get(), capturedTarget);
       if (!context?.activeTab) return false;
       const { selection: sel, key, chatId, activeTab: currentTab } = context;
-      // File tabs are inert for chat-side state.
       if (currentTab?.kind === 'file') return false;
-      // A cloud chat's model is a web core catalog entry the desktop model
-      // registry does not know: the web core sets it (CAN-6175 R5).
       if (isWebCoreScope(sel.projectId)) {
         const option = webCoreModelOption(
           useWebCoreModelCatalogStore.getState(),
@@ -626,17 +543,12 @@ export const createModelsSlice: StateCreator<
               providerType: choice.providerType,
             })),
           );
-        // A tab's model changes reach the web core one at a time, so the model
-        // it last confirmed is always its newest answer. A pick a newer one
-        // replaced before it was sent is never sent, and only the newest pick
-        // rolls back, to that confirmed model.
         if (!confirmedCloudModels.has(requestKey))
           confirmedCloudModels.set(requestKey, {
             model: currentTab.model,
             providerType: currentTab.providerType,
           });
         show({ model: requestedModel, providerType });
-        // A refresh while this pick waits behind an older one keeps it shown.
         cloudPickOwners.set(requestKey, requestId);
         const ownsPick = (): boolean =>
           cloudPickOwners.get(requestKey) === requestId;
@@ -657,7 +569,6 @@ export const createModelsSlice: StateCreator<
           await previous;
           let outcome: ChatCommandDisposition | null = null;
           if (ownsPick()) {
-            // A refused pick rolls the shown model back below.
             outcome = await get().dispatchChatCommand(
               sel,
               {
@@ -677,10 +588,6 @@ export const createModelsSlice: StateCreator<
           if (!ownsPick()) return outcome === 'accepted';
           const confirmed = confirmedCloudModels.get(requestKey);
           confirmedCloudModels.delete(requestKey);
-          // The web core backend orders the tab's model by revision, so after
-          // the reply it names the model the web core runs, whatever reached
-          // the tab meanwhile (CAN-6345). Before it has read the tab, a
-          // refused pick rolls back to the model the web core last confirmed.
           const runs = webCoreTabModel({ ...sel, chatId });
           if (runs !== undefined) show(runs);
           else if (outcome !== 'accepted' && confirmed !== undefined)
@@ -696,10 +603,6 @@ export const createModelsSlice: StateCreator<
           }
         }
       }
-      // A paired computer's chat runs that computer's catalog, which it
-      // resolves and checks: this sends only the pick, never a harness lock
-      // or a transcript line, and a move to another provider only as the
-      // person confirmed it here (CAN-8345).
       if (pairedFence !== undefined) {
         if (options?.isStillWanted?.(requestId) === false) return false;
         let accepted: boolean;
@@ -765,9 +668,6 @@ export const createModelsSlice: StateCreator<
         currentTab !== undefined &&
         !currentTabHasContent;
 
-      // A switch is checked again as it is sent: a turn, queued message or
-      // question that arrived after the dialog opened (from another window or
-      // the Portal) keeps main from parking a running provider (CAN-6445).
       if (
         options?.switchesProvider === true &&
         !canSwitchChatProvider(
@@ -793,19 +693,38 @@ export const createModelsSlice: StateCreator<
           worktreeId: sel.worktreeId,
           chatId,
           model,
-          // A confirmed switch says so: a host this window controls
-          // remotely keeps a started chat on its harness otherwise (CAN-7868).
           ...(options?.switchesProvider === true
             ? { providerSwitchConfirmed: true }
-            : { lockedHarness: getLockedHarness(currentTab) }),
+            : {
+                lockedHarness: getPickerLockedHarness(
+                  currentTab,
+                  newProviderType,
+                ),
+              }),
           ...(executionHarness ? { executionHarness } : {}),
           ...(options?.notice ? { notice: options.notice } : {}),
         })
+        .catch((error: unknown) => {
+          reportClientAppError(error, { source: 'chat_model.local_change' });
+          return false;
+        })
         .then(async (accepted: boolean) => {
-          // Main may commit a newer click before an older IPC reply reaches
-          // this renderer. Never replay that older reply into the UI or issue
-          // its compatibility settings write over the newer canonical model.
-          if (!accepted || !isCurrentRequest()) return false;
+          if (!isCurrentRequest()) return false;
+          if (!accepted) {
+            if (
+              newProviderType === 'codex' &&
+              leftoverHarnessOf(currentTab) !== undefined
+            )
+              set((state) =>
+                chatModelFailure(
+                  state,
+                  { ...sel, chatId },
+                  'If a turn is running, wait for it to finish and try again.',
+                  CHAT_MODEL_FAILED_TITLE,
+                ),
+              );
+            return false;
+          }
           const selectedBilling = billingFramework
             ? {
                 aiCreditsRouting: undefined,
@@ -817,10 +736,6 @@ export const createModelsSlice: StateCreator<
           invalidatePersistedModelSync(sel.projectId, chatId);
           set((state) =>
             updateCapturedChatTab(state, context, (t) => {
-              // When the provider changes, swap in the per-provider default
-              // thinking level from preferences so each provider honors its
-              // own configured default. When the provider is unchanged, keep
-              // the user's current level (clamped for the provider).
               const providerChanged = previousProviderType !== newProviderType;
               const perProviderDefault = providerChanged
                 ? resolveProviderDefaults(
@@ -837,16 +752,6 @@ export const createModelsSlice: StateCreator<
                 baseLevel,
                 selectionHarness,
               );
-              // Provider swapping into Claude on a not-yet-started chat is
-              // morally a "new Claude chat" — apply the default chat
-              // interface mode so the managed terminal experience kicks in
-              // when the user has selected it. Restrict to fresh tabs (no
-              // messages or queued messages) so we never surprise an
-              // in-progress chat with a mid-conversation surface switch.
-              //
-              // A Claude Code terminal launch may preallocate `sdkSessionId`
-              // before the user has sent anything; that empty runtime does
-              // not make the tab non-fresh.
               const tabIsFresh = !chatTabHasConversationContent(t);
               const switchedIntoClaude =
                 providerChanged && newProviderType === 'claude';
@@ -861,12 +766,6 @@ export const createModelsSlice: StateCreator<
                 defaultInterfaceMode !== undefined
                   ? defaultInterfaceMode
                   : t.interfaceMode;
-              // Codex speed across the change (main's canonical `chat.set_model`
-              // is authoritative and applies the same rules): a Codex model
-              // change keeps the requested speed; returning to Codex restores
-              // the speed retained when the tab left it, before any default; a
-              // provider change on a tab without an explicit speed takes the new
-              // provider's default record (speed-first).
               const leavingCodex =
                 providerChanged && previousProviderType === 'codex';
               const enteringCodex =
@@ -907,8 +806,6 @@ export const createModelsSlice: StateCreator<
               const nextTab: ChatTab = {
                 ...t,
                 ...selectedBilling,
-                // The accepted change resolved a provider, so a synthetic
-                // selection-failure banner from an earlier rejected pick is stale.
                 ...clearedUnresolvedProviderError(t),
                 model,
                 providerType: newProviderType,
@@ -916,10 +813,6 @@ export const createModelsSlice: StateCreator<
                 modelConfig: nextModelConfig,
                 codexFastModeEnabled: nextModelConfig.fastMode,
                 modelExplicitlyChosen: true,
-                // The context meter must not keep the OLD model's window until
-                // the next result event (CAN-2799): counters carry, the window
-                // follows the model. Undefined stays undefined only when the
-                // model has no configured window.
                 usage: resolveTabUsageForModel(
                   t.usage,
                   model,
@@ -936,9 +829,6 @@ export const createModelsSlice: StateCreator<
                 delete nextTab.subscriptionBillingOverride;
                 delete nextTab.billingExplicitlyChosen;
               }
-              // Optimistic mirror of the main-owned retained Codex speed. When
-              // main's canonical change already replaced the tab, its mirrored
-              // value is authoritative and stays untouched.
               if (leavingCodex) {
                 if (resolveTabProviderType(t) === 'codex') {
                   if (t.fastModeExplicit) {
@@ -968,11 +858,10 @@ export const createModelsSlice: StateCreator<
                 nextTab.executionHarnessExplicitlyChosen = true;
               } else if (
                 tabIsFresh ||
+                leftoverHarnessOf(t) !== undefined ||
                 (providerChanged &&
                   resolveTabProviderType(t) !== newProviderType)
               ) {
-                // A preallocated provider session does not capture a harness.
-                // Resolve the current assignment when the first turn starts.
                 if (executionHarness) {
                   nextTab.executionHarness = executionHarness;
                   nextTab.executionHarnessExplicitlyChosen = true;
@@ -1000,8 +889,6 @@ export const createModelsSlice: StateCreator<
               .cleanup(sel.projectId, sel.worktreeId, chatId, 'provider-switch')
               .catch(() => undefined);
           } else {
-            // A live managed terminal only honors the new model after a
-            // relaunch with fresh CLI args.
             void restartClaudeTerminalForSettingsChange(sel, chatId).catch(
               () => undefined,
             );
@@ -1045,15 +932,8 @@ export const createModelsSlice: StateCreator<
                   : {}),
               },
             } as const;
-            // A fresh starter can still be renderer-only if its bounded
-            // hydration wait expires before canonical creation settles. That
-            // creation reads the latest local tab settings, so not_found here is
-            // an expected sequencing result—not an external edit. Treating it
-            // as a conflict forces a canonical refresh that erases the unsent
-            // composer draft. Content-bearing tabs remain strict.
             const commandOptions = {
               acceptNotFound: !currentTabHasContent,
-              // The pick itself already applied: this only syncs its copy.
               quietIfUnavailable: true,
               failureNotice: MODEL_FAILURE_NOTICE,
             } as const;
@@ -1080,6 +960,7 @@ export const createModelsSlice: StateCreator<
                 sel.projectId,
                 sel.worktreeId,
                 chatId,
+                'command_succeeded',
               );
             } else if (billingFramework) {
               return false;
@@ -1120,7 +1001,10 @@ export const createModelsSlice: StateCreator<
           });
           return true;
         })
-        .catch(() => false);
+        .catch((error: unknown) => {
+          reportClientAppError(error, { source: 'chat_model.change' });
+          return false;
+        });
     } finally {
       if (isCurrentRequest()) {
         set((state) => {
@@ -1194,17 +1078,6 @@ export const createModelsSlice: StateCreator<
         .filter((entry) => isSupportedOllamaModelEntry(entry))
         .map((entry) => entry.id),
     );
-    /**
-     * The first model the org still allows, in catalog order — the same
-     * `allowed[0]` rule the picker sorts to the top, so a chat that falls back
-     * lands on the row the member is about to see rather than on some other
-     * deterministic-but-surprising pick.
-     *
-     * `undefined` when nothing is blocked (the overwhelming majority) or when
-     * the org has blocked its entire catalog, which is deliberately not
-     * special-cased: the tab keeps its model and the main-process session guard
-     * refuses the turn with a real message.
-     */
     const policy = modelPolicy;
     const firstAllowedModel: ChatModel | undefined =
       policy && policy.size > 0
@@ -1250,7 +1123,6 @@ export const createModelsSlice: StateCreator<
       providerType?: AgentProviderType;
       model: ChatModel;
       notice?: ChatModelChangeNotice;
-      /** A gateway id migration: the tab returns to this if main refuses. */
       revertTo?: Pick<ChatTab, 'model' | 'providerType' | 'executionHarness'> &
         Partial<
           Pick<
@@ -1258,7 +1130,6 @@ export const createModelsSlice: StateCreator<
             'thinkingLevel' | 'modelConfig' | 'codexFastModeEnabled'
           >
         >;
-      /** The harness a gateway id migration keeps. */
       executionHarness?: ChatTab['executionHarness'];
     }> = [];
 
@@ -1268,25 +1139,14 @@ export const createModelsSlice: StateCreator<
 
       for (const [key, worktreeChat] of Object.entries(state.worktreeChats)) {
         const { projectId, worktreeId } = splitWorktreeKey(key);
-        // `modelPolicy` is the ACTIVE owner's policy, so it may only rewrite
-        // tabs that owner covers. A tab of another owner keeps its model here;
-        // main's session gate decides against that tab's real owner.
         let worktreeChanged = false;
         const tabs = worktreeChat.tabs.map((tab) => {
-          // OpenCode resume binds the model and funding authority. A policy or
-          // catalog refresh cannot substitute another runtime or paid route.
-          // Preserve the choice; send-time admission explains its unavailability.
           if (
             tab.executionHarness === 'opencode' ||
             tab.providerType === 'opencode'
           )
             return tab;
           const hasConversationContent = chatTabHasConversationContent(tab);
-          // A local Ollama conversation, or a chat where the member picked
-          // its local model, keeps that model (CAN-8293). A registry snapshot
-          // that lacks it, or a policy that blocks it, is a runtime fact, not
-          // consent to send the transcript, draft or queue to another model.
-          // The send fails locally and explains itself instead.
           const protectedLocalSelection =
             tab.model !== undefined &&
             isOllamaModel(tab.model) &&
@@ -1298,13 +1158,6 @@ export const createModelsSlice: StateCreator<
               tab.executionContext,
               hasConversationContent,
             );
-          // Gateway rows are always `<id>@<orgId>`. A chat saved on a bare id
-          // (before that rule) moves once to the owner's own row, and a chat
-          // on a row that is gone (the device gateway's, after sign-in) moves
-          // to the same model on the owner's gateway. A registered bare id is
-          // a hosted or package model and stays, unless the owner's org makes
-          // its gateway the only route. The target is always a gateway row,
-          // never a hosted model.
           const registeredModel = tab.model
             ? resolveKnownModel(tab.model)
             : undefined;
@@ -1312,7 +1165,6 @@ export const createModelsSlice: StateCreator<
             registeredModel === undefined
               ? (parseOrgGatewayModelId(tab.model)?.modelId ?? tab.model)
               : tab.model;
-          // A hosted or package model, or a package alias of one.
           const hostedOrPackage =
             registeredModel !== undefined &&
             parseOrgGatewayModelId(registeredModel) === undefined;
@@ -1332,7 +1184,6 @@ export const createModelsSlice: StateCreator<
             routedModelIds.has(scopedModel) &&
             !(policy && isModelBlocked(scopedModel, policy))
           ) {
-            // The chat keeps the harness it runs on; only its id changes.
             const scopedProviderType = getProviderForChatModel(
               scopedModel,
               tab.executionHarness,
@@ -1378,14 +1229,6 @@ export const createModelsSlice: StateCreator<
               };
             }
           }
-          /*
-           * An interactive chat whose persisted model just became org-blocked
-           * falls back to the first allowed model, deliberately the OPPOSITE of
-           * what pipelines and Agents do (they refuse). A human is present to
-           * read the change, and falling back TOWARD the allowed set is safe by
-           * construction — whereas refusing here would strand the member in a
-           * chat they cannot send from and cannot obviously fix.
-           */
           if (
             !protectedLocalSelection &&
             inOwnerScope &&
@@ -1400,9 +1243,6 @@ export const createModelsSlice: StateCreator<
                 (entry) => entry.id === firstAllowedModel,
               )?.recommendedHarness;
             if (!nextProviderType) {
-              // Mark the worktree changed so the error tab is committed and
-              // persisted — without this the mapped tabs array is discarded
-              // and the tab silently keeps its blocked model.
               worktreeChanged = true;
               return {
                 ...tab,
@@ -1410,6 +1250,10 @@ export const createModelsSlice: StateCreator<
                 error: unresolvedProviderError(firstAllowedModel),
               };
             }
+            const nextHarness = resolveSnapshotHarness(
+              firstAllowedModel,
+              nextProviderType,
+            );
             const notice: ChatModelChangeNotice = {
               id: nextMsgId(),
               timestamp: Date.now(),
@@ -1427,8 +1271,6 @@ export const createModelsSlice: StateCreator<
             });
             return {
               ...tab,
-              // The fallback model resolved a provider, so any synthetic
-              // selection-failure banner is stale from here on.
               ...clearedUnresolvedProviderError(tab),
               messages: [
                 ...tab.messages,
@@ -1446,10 +1288,7 @@ export const createModelsSlice: StateCreator<
               ],
               model: firstAllowedModel,
               providerType: nextProviderType,
-              executionHarness: resolveSnapshotHarness(
-                firstAllowedModel,
-                nextProviderType,
-              ),
+              executionHarness: nextHarness,
               thinkingLevel: normalizeThinkingForProvider(
                 tab.thinkingLevel,
                 nextProviderType,
@@ -1464,10 +1303,10 @@ export const createModelsSlice: StateCreator<
                   nextProviderType,
                 ).thinkingLevel,
               ),
-              // The old session ran on the blocked model; resuming it would
-              // carry that model straight back into the next turn.
-              sdkSessionId: undefined,
-              claudeForkSessionOnNextSend: undefined,
+              ...sessionAfterReplacedModel(tab, {
+                providerType: nextProviderType,
+                executionHarness: nextHarness,
+              }),
               usage: resolveTabUsageForModel(
                 tab.usage,
                 firstAllowedModel,
@@ -1477,11 +1316,6 @@ export const createModelsSlice: StateCreator<
           }
 
           if (!tab.model || !isOllamaModel(tab.model)) {
-            // A tab can be stranded on the synthetic selection-failure state
-            // by a rejected pick that never changed its model. Once the
-            // registry confirms the model it kept still routes to a provider,
-            // that banner is stale — reconcile it away. Genuine errors carry
-            // different text and pass through untouched.
             const cleared = clearedUnresolvedProviderError(tab);
             if (cleared && tab.model && getProviderForModel(tab.model)) {
               worktreeChanged = true;
@@ -1520,8 +1354,6 @@ export const createModelsSlice: StateCreator<
 
     for (const change of pendingDiscovery) {
       const { revertTo } = change;
-      // A migration main refused leaves the saved model in place, so the tab
-      // shows it too; the next reconciliation tries again.
       const revert = (): void => {
         if (!revertTo) return;
         set((state) => {
@@ -1587,9 +1419,6 @@ export const createModelsSlice: StateCreator<
             tab.providerType ??
             (tab.model ? getProviderForModel(tab.model) : undefined);
           if (!provider) return tab;
-          // A tab without an explicit speed follows its provider's default
-          // record, read speed-first so an Ultra fast default (whose boolean
-          // projection is `false`) still reaches it.
           const defaultSpeed =
             readCodexSpeedRecord(nextDefaults[provider]) ?? DEFAULT_CODEX_SPEED;
           const modelConfig = resolveProviderModelConfig(
@@ -1636,15 +1465,17 @@ export const createModelsSlice: StateCreator<
     });
   },
 
-  setPairedChatPluginSelections: async (target, selections): Promise<void> => {
+  setPairedChatPluginSelections: async (
+    target,
+    selections,
+    shown,
+  ): Promise<void> => {
     const fence = mintFenceTokenFor(target.projectId);
     if (fence === undefined) throw new Error('Not a paired computer chat.');
     const attemptKey = `${chatScopeKey(target.projectId, target.worktreeId)}/${target.chatId}`;
     lastPairedPluginAttempt += 1;
     const attempt = lastPairedPluginAttempt;
     pairedPluginAttempts.set(attemptKey, attempt);
-    // A later Save decides the notice, also one made while this refusal
-    // waits for the account check.
     const latest = (): boolean =>
       pairedPluginAttempts.get(attemptKey) === attempt;
     let reason: string | undefined;
@@ -1653,10 +1484,10 @@ export const createModelsSlice: StateCreator<
       const result = await setPairedComputerChatPluginSelections(fence, {
         ...target,
         selections,
+        shown,
       });
       taken =
         result.outcome === 'applied' || result.outcome === 'already_applied';
-      // The paired computer's words, only as text.
       if (typeof result.reason === 'string') reason = result.reason;
     } catch (error) {
       reportClientAppError(error, { source: 'chat_plugins.paired_save' });
@@ -1682,98 +1513,6 @@ export const createModelsSlice: StateCreator<
     throw new Error(CHAT_PLUGINS_FAILED_TITLE);
   },
 
-  setModelSelectionMode: async (mode, target): Promise<void> => {
-    const context = getWorktreeChatContext(get(), target);
-    if (!context) return;
-    const { activeTab } = context;
-    if (!activeTab || activeTab.kind === 'file') return;
-    if ((activeTab.modelSelectionMode === 'auto') === (mode === 'auto')) return;
-    const pairedFence = mintFenceTokenFor(context.selection.projectId);
-    // A paired computer turns Auto off itself whenever it takes a model, so
-    // this window never sends a separate Auto-off write: on a paired chat,
-    // leaving Auto is picking a model, and a refused pick leaves Auto on
-    // (CAN-8345).
-    if (pairedFence !== undefined && mode === 'manual') return;
-
-    // A paired computer's chat takes Auto through that computer's settings
-    // patch, which refuses an Auto that would move a started chat to
-    // another provider (CAN-8345). The chip shows only the paired
-    // computer's value: while the patch is out the picker shows it pending,
-    // and the paired computer's push shows the result. A refusal shows its
-    // reason.
-    if (pairedFence !== undefined) {
-      const target = { ...context.selection, chatId: context.chatId };
-      const pendingKey = `${context.key}/${context.chatId}`;
-      const pending = { requestId: nextMsgId() };
-      set((state) => ({
-        pendingModelSelectionModes: {
-          ...state.pendingModelSelectionModes,
-          [pendingKey]: pending,
-        },
-      }));
-      let reason: string | undefined;
-      let taken = false;
-      let unconfirmed = false;
-      try {
-        const result = await setPairedComputerChatModelSelectionMode(
-          pairedFence,
-          { ...target, mode },
-        );
-        taken =
-          result.outcome === 'applied' || result.outcome === 'already_applied';
-        // The paired computer's words, only as text: anything else is
-        // dropped for the fixed notice.
-        if (typeof result.reason === 'string') reason = result.reason;
-      } catch (error) {
-        unconfirmed = isPairedCallTimeout(error);
-        reportClientAppError(error, { source: 'chat_model.paired_auto' });
-      } finally {
-        set((state) => {
-          if (state.pendingModelSelectionModes[pendingKey] !== pending)
-            return {};
-          const pendingModelSelectionModes = {
-            ...state.pendingModelSelectionModes,
-          };
-          delete pendingModelSelectionModes[pendingKey];
-          return { pendingModelSelectionModes };
-        });
-      }
-      if (unconfirmed) void showUnconfirmedPairedChange(pairedFence, target);
-      else if (!taken)
-        await publishPairedModelFailure(set, pairedFence, target, reason);
-      return;
-    }
-
-    set((state) =>
-      updateCapturedChatTab(state, context, (tab) => {
-        const next = { ...tab };
-        if (mode === 'auto') next.modelSelectionMode = 'auto';
-        else delete next.modelSelectionMode;
-        return next;
-      }),
-    );
-    if (
-      isScopeRevisionedLive(
-        get(),
-        context.selection.projectId,
-        context.selection.worktreeId,
-      )
-    ) {
-      // `null` is the canonical "return to manual" signal on
-      // `ChatTabSettingsPatch.modelSelectionMode`; omitting the key would mean
-      // "unchanged" and leave a stale Auto chat routing after a durable loss.
-      await get().dispatchChatCommand(
-        context.selection,
-        {
-          type: 'chat.patch_tab_settings',
-          tabId: context.chatId,
-          patch: { modelSelectionMode: mode === 'auto' ? 'auto' : null },
-        },
-        { failureNotice: MODEL_FAILURE_NOTICE },
-      );
-    }
-  },
-
   setSpeed: async (speed, target): Promise<void> => {
     if (!isCodexSpeed(speed)) return;
     const context = getWorktreeChatContext(get(), target);
@@ -1786,16 +1525,11 @@ export const createModelsSlice: StateCreator<
     }
     const { selection: sel, chatId, activeTab } = context;
     if (!activeTab || activeTab.kind === 'file') return;
-    // A paired computer's chat: its speed alone, under the pick's fence
-    // (CAN-8142). That computer decides whether the chat runs it.
     const pairedFence = mintFenceTokenFor(sel.projectId);
     if (pairedFence !== undefined) {
       await sendPairedChatMode(set, pairedFence, { ...sel, chatId }, { speed });
       return;
     }
-    // A cloud chat's fast mode is the window's choice for its sends, not the
-    // tab's Codex speed, and runs only where the model's catalog says so
-    // (CAN-6322).
     if (isWebCoreScope(sel.projectId)) {
       if (!webCoreModelRunsFastMode(sel.projectId, activeTab.model)) return;
       await chatBackendFor(sel).chat.toggleCodexFastMode({
@@ -1826,12 +1560,8 @@ export const createModelsSlice: StateCreator<
       tabRequestedCodexSpeed(activeTab),
     );
 
-    // Speed and its derived boolean change together; Ultra fast never
-    // projects `fastMode: true`.
     showSpeed(speed);
 
-    // The existing canonical channel: main treats `speed` as authoritative
-    // and requires `enabled` to equal its projection.
     try {
       await chatBackendFor(sel).chat.toggleCodexFastMode({
         projectId: sel.projectId,
@@ -1841,8 +1571,6 @@ export const createModelsSlice: StateCreator<
         speed,
       });
     } catch (error: unknown) {
-      // Echoes were held back while writes were pending; once the newest
-      // one is refused, show the speed main last confirmed.
       const rollback = release(true);
       if (rollback !== undefined) showSpeed(rollback);
       throw error;
@@ -1877,8 +1605,6 @@ export const createModelsSlice: StateCreator<
   },
 
   setFastMode: async (enabled, target): Promise<void> => {
-    // Legacy boolean command: an explicit boolean replaces the speed, so
-    // `false` moves Ultra fast to Regular rather than keeping it.
     await get().setSpeed(codexSpeedFromFastMode(enabled), target);
   },
 
@@ -1893,7 +1619,6 @@ export const createModelsSlice: StateCreator<
     }
     const provider = resolveDiscoveryProviderType(context.activeTab);
     if (!provider || !modelConfigForProviderSupportsFastMode(provider)) return;
-    // Flips the derived boolean: Ultra fast (projected `false`) becomes Fast.
     const fastMode = codexSpeedFastMode(
       tabRequestedCodexSpeed(context.activeTab),
     );
@@ -1922,22 +1647,13 @@ export const createModelsSlice: StateCreator<
     const { selection: sel, chatId, activeTab: tab } = context;
     if (!tab) return;
     if (tab.kind === 'file') return;
-    // A paired computer's chat takes a level picked in the composer only;
-    // its cycle and shortcut are CAN-8414. Nothing changes here or there.
     if (isPairedComputerId(sel.projectId)) return;
 
-    // Cycle the model's canonical set using the same helper as the shared
-    // effort controls. Legacy capability fallbacks still exclude Low.
     const providerType =
       tab.executionHarness ??
       (tab.model ? getExecutionHarnessForModel(tab.model) : undefined) ??
       resolveDiscoveryProviderType(tab) ??
       'claude';
-    // The cycle must honor the billing route the session actually executes
-    // on: an AI-Credits-routed chat is constrained to the gateway-advertised
-    // set, not the model's native tiers.
-    // A cloud chat's model runs the levels its web core catalog lists; none
-    // until the catalog is read.
     const webCore = isWebCoreScope(sel.projectId);
     const cycle = webCore
       ? webCoreThinkingLevels(
@@ -1958,6 +1674,9 @@ export const createModelsSlice: StateCreator<
       cycle.includes('low'),
     );
 
+    const finish = tab.queuedHookPlaceholder
+      ? beginQueuedHookEdit(get, `${context.key}/${chatId}`, 'thinkingLevel')
+      : undefined;
     set((state) =>
       updateCapturedChatTab(state, context, (t) => ({
         ...t,
@@ -1974,9 +1693,8 @@ export const createModelsSlice: StateCreator<
         chatId,
         level: next,
       })
+      .finally(finish)
       .catch(reportUnlessUnavailable);
-    // A live managed terminal only honors the new thinking level after a
-    // relaunch with fresh CLI args.
     void restartClaudeTerminalForSettingsChange(sel, chatId).catch(
       () => undefined,
     );
@@ -1995,8 +1713,6 @@ export const createModelsSlice: StateCreator<
     const { selection: sel, chatId, activeTab: tab } = context;
     if (!tab) return;
     if (tab.kind === 'file') return;
-    // A paired computer's chat: the level as picked, alone, under the pick's
-    // fence (CAN-8142). That computer clamps one its model doesn't run.
     const pairedFence = mintFenceTokenFor(sel.projectId);
     if (pairedFence !== undefined) {
       await sendPairedChatMode(
@@ -2008,8 +1724,6 @@ export const createModelsSlice: StateCreator<
       return;
     }
 
-    // Normalize against the captured/effective execution harness so Codex
-    // effort semantics apply whenever the chat runs on the Codex harness.
     const providerType =
       tab.executionHarness ??
       (tab.model ? getExecutionHarnessForModel(tab.model) : undefined) ??
@@ -2017,6 +1731,9 @@ export const createModelsSlice: StateCreator<
       'claude';
     const next = normalizeThinkingForProvider(level, providerType);
     const modelConfig = { ...tab.modelConfig, thinkingLevel: next };
+    const finish = tab.queuedHookPlaceholder
+      ? beginQueuedHookEdit(get, `${context.key}/${chatId}`, 'thinkingLevel')
+      : undefined;
 
     set((state) =>
       updateCapturedChatTab(state, context, (t) => ({
@@ -2039,19 +1756,30 @@ export const createModelsSlice: StateCreator<
         ignoreUnavailable(error);
       } else {
         reportClientAppError(error, { source: 'chat_mode.persistent_change' });
-        // Proof can expire between opening the picker and committing. A later
-        // pick (even another Persistent pick) owns a different config object.
         set((state) => {
           const shown = state.worktreeChats[context.key]?.tabs.find(
             (candidate) => candidate.id === chatId,
           );
-          if (shown?.modelConfig !== modelConfig) return {};
+          if (
+            shown?.modelConfig !== modelConfig &&
+            !(
+              finish &&
+              shown?.queuedHookPlaceholder &&
+              shown.model === tab.model &&
+              shown.thinkingLevel === next &&
+              pendingQueuedHookEdits(get, `${context.key}/${chatId}`)
+                ?.thinkingLevel === finish
+            )
+          )
+            return {};
           return {
             ...updateCapturedChatTab(state, context, (current) => ({
               ...current,
               thinkingLevel: tab.thinkingLevel,
               thinkingLevelExplicit: tab.thinkingLevelExplicit,
-              modelConfig: tab.modelConfig,
+              modelConfig: finish
+                ? { ...current.modelConfig, thinkingLevel: tab.thinkingLevel }
+                : tab.modelConfig,
             })),
             ...chatModelFailure(
               state,
@@ -2063,9 +1791,9 @@ export const createModelsSlice: StateCreator<
         });
         return;
       }
+    } finally {
+      finish?.();
     }
-    // A live managed terminal only honors the new thinking level after a
-    // relaunch with fresh CLI args.
     void restartClaudeTerminalForSettingsChange(sel, chatId).catch(
       () => undefined,
     );

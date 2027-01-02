@@ -2,20 +2,11 @@ import { useEffect, useState } from 'react';
 import type { OrgMultiRepoRepositoryEligibility } from '@canopy/desktop-shared/types';
 import { orgOutsideRepositoriesText } from '@canopy/desktop-shared/lib/org-multi-repo-copy';
 
-/**
- * Which repositories an organization's multi-repo project can take, as main
- * decides it (CAN-3546). Main's refusal when a repository is added stays the
- * authority; this only spares the member choosing one it will refuse.
- */
 export interface OrgRepositoryEligibility {
   organizationName: string;
   repositories: Readonly<Record<string, OrgMultiRepoRepositoryEligibility>>;
 }
 
-/**
- * Checks the Existing choices of an organization's project while `active`.
- * `null` until checked, and for a Personal project: every choice is enabled.
- */
 export function useOrgRepositoryEligibility(
   workspaceId: string,
   organizationOwned: boolean,
@@ -38,7 +29,6 @@ export function useOrgRepositoryEligibility(
           repositories: result.repositories,
         });
       })
-      // Unchecked choices stay enabled; adding one is still checked.
       .catch((): void => undefined);
     return (): void => {
       cancelled = true;
@@ -52,10 +42,6 @@ export type OrgRepositoryCandidate =
   | { kind: 'folder'; repoPath: string; name: string }
   | { kind: 'remote'; remoteUrl: string; name: string };
 
-/**
- * Why an organization's project refuses a chosen folder or clone URL, said
- * before it is staged, or `null` when it may be staged.
- */
 export async function orgRepositoryRefusal(
   workspaceId: string,
   candidate: OrgRepositoryCandidate,
@@ -74,12 +60,10 @@ export async function orgRepositoryRefusal(
       ? orgOutsideRepositoriesText([candidate.name], result.organizationName)
       : null;
   } catch {
-    // Saving checks it again and says why.
     return null;
   }
 }
 
-/** The repository name a clone URL names, for a refusal. */
 export function repositoryNameFromUrl(remoteUrl: string): string {
   const last = remoteUrl.trim().split(/[/:]/).filter(Boolean).pop();
   return last ? last.replace(/\.git$/, '') : remoteUrl;

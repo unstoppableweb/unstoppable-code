@@ -150,8 +150,6 @@ interface Install {
   ): Promise<void>;
 }
 
-// The raw import has already selected and written the primary. A package
-// may add supporting files only to that copy and dependencies of this origin.
 export async function installVerifiedSkillPackage(
   input: Install,
 ): Promise<SkillPackageInstallResult> {
@@ -256,8 +254,6 @@ export async function installVerifiedSkillPackage(
               ))
           )
             return deny();
-          // A newly reserved folder has no prior local owner. Its authority
-          // comes from the remote owner that snapshot() just checked.
           if (
             !stored &&
             folders.some(
@@ -332,7 +328,6 @@ export async function installVerifiedSkillPackage(
         throw new Error('Incomplete file rollback');
       rollback = true;
     } catch {
-      // If the ledger outcome is unknown, keep both files and provenance.
       throw new CanopyOperationError({
         kind: 'internal',
         code: 'core.catalog.skill.packageInstall.rollbackIncomplete',

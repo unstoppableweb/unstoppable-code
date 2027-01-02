@@ -31,12 +31,10 @@ export function marketplaceProviderLabel(provider: PluginProvider): string {
   return provider === 'claude' ? 'Claude' : 'Codex';
 }
 
-/** Built-in and curated rows are provisioned by the app and always usable. */
 export function isManagedMarketplace(marketplace: MarketplaceInfo): boolean {
   return marketplace.builtIn === true || marketplace.curated === true;
 }
 
-/** External link for a GitHub-backed row; local sources have none. */
 export function marketplaceSourceHref(
   marketplace: MarketplaceInfo,
 ): string | null {
@@ -49,7 +47,6 @@ export function marketplaceSourceHref(
     : null;
 }
 
-/** Confirmation copy shown before removal, keyed to the providers it affects. */
 export function formatMarketplaceRemoveBodyCopy(
   validProviders: readonly PluginProvider[],
 ): string {
@@ -66,7 +63,6 @@ export function formatMarketplaceRemoveBodyCopy(
 function toProviderInstallState(
   status: BuiltInProviderInstallStatus,
 ): MarketplaceSourceProviderInstallState {
-  // `installPath` stays behind: DTOs carry no host paths.
   return {
     available: status.available,
     installed: status.installed,
@@ -125,7 +121,6 @@ export function toMarketplaceSourcePlugin(
 function toProviderStatus(
   status: MarketplaceProviderStatus,
 ): MarketplaceSourceProviderStatus {
-  // Provider manifest paths and install roots stay behind.
   return {
     state: status.state,
     accepted: status.accepted,
@@ -184,11 +179,9 @@ function toSourceLabel(marketplace: MarketplaceInfo): string {
       'GitHub'
     );
   }
-  // Local and unknown sources are host paths; show only their type.
   return marketplace.sourceType;
 }
 
-/** Path-free projection of a cached marketplace row. */
 export function toMarketplaceSource(
   marketplace: MarketplaceInfo,
 ): MarketplaceSource {
@@ -215,14 +208,12 @@ export function toMarketplaceSource(
       ? { lastUpdatedAt: marketplace.lastUpdated }
       : {}),
     pluginCount: marketplace.pluginCount,
-    // Legacy rules: curated rows never update; managed rows never remove.
     actions: {
       update: marketplace.curated !== true,
       remove:
         !managed &&
         marketplace.removable !== false &&
         marketplace.codexPinned !== true,
-      // Codex refuses to remove a share-pinned marketplace (CAN-10137).
       ...(!managed && marketplace.codexPinned === true
         ? { removeBlockedReason: CODEX_PINNED_MARKETPLACE_REMOVE_REASON }
         : {}),
@@ -235,7 +226,6 @@ export function toMarketplaceSource(
   };
 }
 
-/** Providers the removal confirmation names, from the projected status. */
 export function marketplaceSourceValidProviders(
   source: MarketplaceSource,
 ): PluginProvider[] {

@@ -9,6 +9,7 @@ import type { DeviceFlowGrant } from '@canopy/desktop-shared/node/copilot/device
 import {
   CopilotSignInChangedError,
   CopilotSignInExpiredError,
+  CopilotSignInMovingError,
   CopilotCredentialUnreadableError,
   createCopilotCredentialBroker,
   untilAborted,
@@ -30,8 +31,6 @@ import {
   type CopilotGrant,
 } from './credential-store';
 
-// Reads carry no grant authority; they are re-exported so the store has one
-// importer.
 export { isCopilotCredentialStorageAvailable };
 function readCopilotCredentialForAuthority(): Promise<CopilotCredentialRead> {
   assertLegacyDemand();
@@ -40,7 +39,6 @@ function readCopilotCredentialForAuthority(): Promise<CopilotCredentialRead> {
 export { readCopilotCredentialForAuthority as readCopilotCredential };
 export type { CopilotCredential, CopilotGrant };
 
-/** D24: the account and the store-minted entry; a new entry is a new epoch. */
 export interface CopilotAccountEpoch {
   host: string;
   id: string;
@@ -49,7 +47,6 @@ export interface CopilotAccountEpoch {
 
 export interface CopilotGrantAuthorityDeps {
   refresh(refreshToken: string, signal: AbortSignal): Promise<DeviceFlowGrant>;
-  /** Runs after a rejected refresh deleted the grant. */
   onCleared(): void;
 }
 
@@ -84,13 +81,8 @@ export interface CopilotGrantHandle extends CopilotCredentialBroker {
   binding(): Promise<CopilotAccountEpoch>;
 }
 
-/**
- * The account epoch's sole presenter, writer and clearer (D17). Rotations
- * already in flight survive recipient revocation and stay single-flight.
- */
 class CopilotGrantAuthority {
   readonly auth: CopilotGrantHandle;
-  /** Latched at the first read of an entry its pin may present. */
   private epoch: CopilotAccountEpoch | undefined;
   private retired = false;
   private attemptId: string | undefined;
@@ -140,7 +132,6 @@ class CopilotGrantAuthority {
         const source = settledSource;
         this.rotationSource = source;
         const grant = await deps.refresh(refreshToken, signal);
-        // Retirement may discard custody, but it cannot make a rotated predecessor importable.
         if (this.retired && source === settledSource)
           unsavedRetiredSuccessor = true;
         return grant;
@@ -192,8 +183,6 @@ class CopilotGrantAuthority {
     const { credential } = read;
     if (this.epoch) {
       if (sameEpoch(this.epoch, epochOf(credential))) return read;
-      // Another entry is another epoch, written outside this authority. Its
-      // own authority starts on the next open.
       this.retire();
       throw new CopilotSignInChangedError();
     }
@@ -210,7 +199,6 @@ class CopilotGrantAuthority {
 
 const bootId = randomUUID();
 let current: CopilotGrantAuthority | undefined;
-/** Set by the quit drain; it also fences authorities that start after it. */
 let permanentlyFenced = false;
 
 export function resetCopilotGrantFenceForTests(): void {
@@ -222,7 +210,6 @@ export function resumeCopilotGrant(): void {
   current?.auth.resume();
 }
 
-/** D30 bounds only the rotation wait; teardown runs alongside it. */
 export async function drainCopilotGrant(permanent = false): Promise<void> {
   permanentlyFenced ||= permanent;
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -238,21 +225,14 @@ export async function drainCopilotGrant(permanent = false): Promise<void> {
   }
 }
 
-/**
- * The current epoch's grant handle for `pin`. `deps` apply only when this
- * call starts the epoch's authority.
- */
 export function copilotGrantAuthority(
   pin: CopilotAccount | undefined,
   deps: CopilotGrantAuthorityDeps,
 ): CopilotGrantHandle {
   assertLegacyDemand();
   if (current?.active && samePin(current.pin, pin)) return current.auth;
-  // Each authority presents only entries matching its pin exactly, so the
-  // one replaced for another pin never shares an entry with its successor.
   current?.retire();
   current = new CopilotGrantAuthority(pin, deps);
-  // Quiescing fences synchronously; with nothing pending it settles at once.
   if (permanentlyFenced) void current.auth.quiesce(true);
   return current.auth;
 }
@@ -262,11 +242,6 @@ function endEpoch(): void {
   current = undefined;
 }
 
-/**
- * Setup commit: the created entry starts a new epoch. A failed create keeps
- * the current epoch and any successor it holds; one that landed anyway is
- * ended by the setup rollback.
- */
 export async function commitCopilotGrant(
   grant: CopilotGrant,
 ): Promise<CopilotCredential> {
@@ -281,17 +256,14 @@ export async function commitCopilotGrant(
   );
 }
 
-/** Setup rollback: deletes the entry only while it is still `expected`. */
 export function deleteCopilotGrant(expected: {
   entryId: string;
-  revision?: number;
 }): Promise<CopilotCredentialDelete> {
   assertLegacyDemand();
   endEpoch();
   return trackLegacyMutation(deleteCopilotCredential(expected));
 }
 
-/** Disconnect and Change account: deletes the latest revision. */
 export function clearCopilotGrant(): Promise<void> {
   assertLegacyDemand();
   return trackLegacyMutation(
@@ -307,14 +279,11 @@ async function clearGrant(): Promise<boolean> {
     const read = await readCopilotCredential();
     if (read.status === 'absent') return false;
     if (read.status === 'unreadable') {
-      // Explicit removal keeps the base escape hatch for unreadable ciphertext.
       await clearCopilotCredential();
       return true;
     }
     entryId ??= read.credential.entryId;
     if (read.credential.entryId !== entryId) return false;
-    // The store holds its writer queue across this same-entry CAS, so any
-    // successor already saving is removed too, without racing a revision read.
     const result = await deleteCopilotCredential({ entryId });
     if (result.status === 'deleted') return true;
     if (result.status === 'unreadable')
@@ -346,7 +315,7 @@ let migrationGate:
   | { readonly generation: number; active: boolean; detached: boolean }
   | undefined;
 function assertLegacyDemand(): void {
-  if (migrationGate?.active) throw new CopilotSignInChangedError();
+  if (migrationGate?.active) throw new CopilotSignInMovingError();
 }
 function trackLegacyDemand<T>(operation: Promise<T>): Promise<T> {
   ownedDemands.add(operation);
@@ -369,12 +338,9 @@ export interface CopilotMigrationBarrier {
     | { readonly kind: 'quiescent'; readonly proof: CopilotMigrationQuiescence }
     | { readonly kind: 'blocked' }
   >;
-  /** Explicit pre-handoff abandonment only; durable handoff routing owns later retirement. */
   release(): void;
-  /** Drop this volatile owner without reopening legacy after a durable handoff. */
   detach(): void;
 }
-/** Qualification-only. Fences before the first await; never obtains an adopting binding(). */
 export function beginCopilotMigrationBarrier(): CopilotMigrationBarrier {
   if (
     (migrationGate?.active && !migrationGate.detached) ||
@@ -392,12 +358,10 @@ export function beginCopilotMigrationBarrier(): CopilotMigrationBarrier {
   let proven = false;
   let sourceOwned = false;
   const currentGate = (): boolean => gate.active && migrationGate === gate;
-  // Owned saves keep access to the store queue until the drain has settled.
   const drained = (async (): Promise<boolean> => {
     const saved = await (authority?.auth.quiesceForMigration() ??
       Promise.resolve(true));
     let settled = true;
-    // An owned setup/clear can retire its authority while settling: drain that work too.
     while (ownedDemands.size || retiredWork.size) {
       const outcomes = await Promise.allSettled([
         ...ownedDemands,

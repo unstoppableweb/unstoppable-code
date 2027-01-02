@@ -10,11 +10,6 @@ import {
 } from 'react';
 import { TextInput, type TextInputProps } from '../primitives/Field';
 
-/**
- * `numeric` keeps only ASCII digits, up to `length`, preserving leading
- * zeros. `text` keeps every character the person types, for codes that mix
- * digits and letters (2FA backup codes); a paste is only trimmed.
- */
 export type OneTimeCodeFormat = 'numeric' | 'text';
 
 export interface OneTimeCodeInputProps extends Omit<
@@ -31,13 +26,7 @@ export interface OneTimeCodeInputProps extends Omit<
   readonly value: string;
   readonly onValueChange: (value: string) => void;
   readonly format?: OneTimeCodeFormat;
-  /** Digits in a complete `numeric` code. */
   readonly length?: number;
-  /**
-   * Called once when a `numeric` code reaches `length`, by typing or
-   * pasting. It fires again only after the code changes, so one completed
-   * code submits once.
-   */
   readonly onComplete?: (code: string) => void;
 }
 
@@ -51,11 +40,6 @@ function normalizeCode(
     : raw;
 }
 
-/**
- * One accessible field for a one-time code: numeric keyboard, `one-time-code`
- * autofill, monospace centred value, and paste support. Spread `FormField`'s
- * control props onto it like `TextInput`.
- */
 export const OneTimeCodeInput = forwardRef<
   HTMLInputElement,
   OneTimeCodeInputProps

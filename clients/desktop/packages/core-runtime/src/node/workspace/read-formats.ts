@@ -4,8 +4,8 @@ import {
   worktreeRowUuid,
   type WorktreeRowIdentity,
 } from '../w5/worktree-identity';
+import { MIXED_PROJECTS } from './mixed-projects';
 
-/** Host-supplied read state; these formats perform no filesystem operations. */
 export type WorkspaceFileRead =
   | { state: 'absent' }
   | { state: 'unreadable' }
@@ -33,9 +33,7 @@ export interface WorkspaceIndexRead<Section extends string> {
   authority: WorkspaceIndexReadAuthority;
   raw: string | null;
   document: Record<string, unknown> | undefined;
-  /** First readable raw entry per id; duplicates still remain in entries. */
   rawEntriesById: Map<string, Record<string, unknown>>;
-  /** The raw entry each of `entries` was read from, at the same position. */
   rawEntries: Record<string, unknown>[];
   unreadableEntries: Record<string, unknown>[];
 }
@@ -45,22 +43,17 @@ export type WorkspaceManifestRead =
   | { authority: 'unreadable' }
   | { authority: 'ok'; document: Record<string, unknown> };
 
-/** A readable row, normalized to version 2: identity, branch and creation time. */
 export interface WorkspaceWorktreeReadRow
   extends Record<string, unknown>, WorktreeRowIdentity {
-  /** A version 1 row's name; a normalized row is keyed by `uuid` instead. */
   id?: never;
   branchName: string;
   createdAt: string;
 }
 
-/** A readable row with its identity; every read row is normalized to it. */
 export type WorkspaceWorktreeReadRowWithIdentity = WorkspaceWorktreeReadRow;
 
-/** The list file versions this build reads; it writes version 2. */
 export type WorktreeListVersion = 1 | 2;
 
-/** The list version of a parsed document, or `null` when it is not one. */
 export function worktreeListVersion(
   document: Record<string, unknown>,
 ): WorktreeListVersion | null {
@@ -75,7 +68,6 @@ export type WorktreeListRead =
   | {
       authority: 'ok';
       worktrees: WorkspaceWorktreeReadRowWithIdentity[];
-      /** An incomplete list cannot establish selected-id absence. */
       complete: boolean;
       unreadableRowIds: string[];
       document: Record<string, unknown>;
@@ -118,8 +110,6 @@ function normalizeWorkspaceIndexEntry<Section extends string>(
   const name = typeof entry.name === 'string' ? entry.name : '';
   return {
     id: entry.id,
-    // Shared by sidebar/top-bar and filesystem readers; legacy Cowork names
-    // may be absent, but malformed metadata remains unreadable.
     name: entry.type === 'cowork' ? name.trim() : name,
     type: entry.type,
     color: entry.color,
@@ -181,6 +171,7 @@ export function readWorkspaceIndex<Section extends string>(
 
 export function readWorkspaceManifest(
   input: WorkspaceFileRead,
+  { mixedProjects = MIXED_PROJECTS }: { readonly mixedProjects?: boolean } = {},
 ): WorkspaceManifestRead {
   if (input.state !== 'present') return { authority: input.state };
   let parsed: unknown;
@@ -189,15 +180,12 @@ export function readWorkspaceManifest(
   } catch {
     return { authority: 'unreadable' };
   }
-  return isJsonObject(parsed) && parsed.version === 1
+  return isJsonObject(parsed) &&
+    (parsed.version === 1 || (mixedProjects && parsed.version === 2))
     ? { authority: 'ok', document: parsed }
     : { authority: 'unreadable' };
 }
 
-/**
- * Whether a raw row of a list file of the given version reads: a string
- * `branchName` and a readable identity.
- */
 export function isWorkspaceWorktreeReadRow(
   value: unknown,
   workspaceId: string,
@@ -269,9 +257,6 @@ export const WORK_ENTRY_ID_CACHE_OVERHEAD_BYTES = 64;
 export const MAX_CACHED_WORK_ENTRIES_ENTRY_BYTES = 1 * 1024 * 1024;
 export const MAX_CACHED_WORK_ENTRIES_TOTAL_BYTES = 4 * 1024 * 1024;
 
-// Scanner states are small integers (inlined by the bundler) rather than
-// string literals, which keeps this scanner compact in Electron main.
-// Grammar slot: what the next structural code may be.
 const SLOT_ROOT = 0;
 const SLOT_KEY_OR_END = 1;
 const SLOT_KEY = 2;
@@ -281,14 +266,12 @@ const SLOT_VALUE_OR_END = 5;
 const SLOT_AFTER_VALUE = 6;
 type JsonSlot = 0 | 1 | 2 | 3 | 4 | 5 | 6;
 
-// Token being consumed; also the scalar kind passed to onScalarValueComplete.
 const TOKEN_NONE = 0;
 const TOKEN_STRING = 1;
 const TOKEN_NUMBER = 2;
 const TOKEN_LITERAL = 3;
 type JsonToken = 0 | 1 | 2 | 3;
 
-// RFC 8259 number grammar position.
 const NUM_MINUS = 0;
 const NUM_ZERO = 1;
 const NUM_INT = 2;
@@ -299,7 +282,6 @@ const NUM_EXP_START = 6;
 const NUM_EXP = 7;
 type NumberSubState = 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7;
 
-/** A number may not end in these states (`-`, `1.`, `1e`, `1e+`). */
 function isNumberIncomplete(state: NumberSubState): boolean {
   return (
     state === NUM_MINUS ||
@@ -313,7 +295,6 @@ const ROW_ID_MISSING = 0;
 const ROW_ID_STRING = 1;
 const ROW_ID_INVALID = 2;
 
-/** RFC 8259 two-character escapes other than `\u`, keyed by the code after `\`. */
 const JSON_SIMPLE_ESCAPES: ReadonlyMap<number, string> = new Map([
   [0x22, '"'],
   [0x5c, '\\'],
@@ -342,27 +323,16 @@ export interface WorkEntryIdentityProjection {
     readonly id: string;
     readonly createdAt: string;
   }[];
-  readonly byId: ReadonlyMap<string, string>;
+  readonly byId: ReadonlyMap<string, string | null>;
   readonly approxBytes: number;
 }
 
-/**
- * Streaming RFC 8259 JSON scanner for `work-entries.json`.
- *
- * Cowork's `work-entries.json` embeds per-chat summaries and can legitimately
- * grow into many megabytes. Scanning in fixed 64 KiB chunks validates the full
- * JSON document and every entry's identity fields (`version === 1`, `entries`
- * array, and each row's `id`, `createdAt`, and optional `title`) in bounded
- * memory while discarding large nested fields such as `summary`.
- */
 export class WorkEntriesRegistryScanner {
-  /** Open containers, innermost last: `true` = array, `false` = object. */
   readonly #stack: boolean[] = [];
   #slot: JsonSlot = SLOT_ROOT;
   #token: JsonToken = TOKEN_NONE;
   #failed = false;
 
-  // String token state
   #stringIsKey = false;
   #stringCapture = false;
   #stringOverflow = false;
@@ -371,17 +341,14 @@ export class WorkEntriesRegistryScanner {
   #unicodeRemaining = 0;
   #unicodeCodeUnit = 0;
 
-  // Number token state
   #numberState: NumberSubState = NUM_INT;
   #numberCapture = false;
   #numberOverflow = false;
   #numberValue = '';
 
-  // Literal token state (`true`, `false`, `null`)
   #literalExpected = '';
   #literalIndex = 0;
 
-  // Semantic state matching `parseWorkEntriesFile` (last-key-wins on duplicates)
   #rootKey: string | null = null;
   #versionValid = false;
   #entriesSeen = false;
@@ -392,10 +359,10 @@ export class WorkEntriesRegistryScanner {
   #rowIdState: 0 | 1 | 2 = ROW_ID_MISSING;
   #rowIdValue: string | null = null;
   #rowCreatedAtValid = false;
-  #rowCreatedAtValue = '';
+  #rowCreatedAtValue: string | null = '';
   #rowTitleValid = true;
   #matchedValid = false;
-  #matchedCreatedAt = '';
+  #matchedCreatedAt: string | null = '';
   #complete = true;
   #sawInvalidTargetId = false;
   readonly #validIds = new Set<string>();
@@ -405,7 +372,7 @@ export class WorkEntriesRegistryScanner {
     readonly id: string;
     readonly createdAt: string;
   }> = [];
-  readonly #collectedById = new Map<string, string>();
+  readonly #collectedById = new Map<string, string | null>();
   #collectedBytes = 0;
   #collectedOverflow = false;
   readonly #collectEntries: boolean;
@@ -446,7 +413,6 @@ export class WorkEntriesRegistryScanner {
           i += 1;
           continue;
         }
-        // Re-process delimiter in normal grammar state.
         if (this.#failed) return false;
       }
       if (this.#token === TOKEN_LITERAL) {
@@ -498,6 +464,7 @@ export class WorkEntriesRegistryScanner {
     | { readonly state: 'uncertain' } {
     if (
       !this.#finalizeGrammar() ||
+      this.#matchedCreatedAt === null ||
       this.#sawInvalidTargetId ||
       !this.#complete
     ) {
@@ -630,10 +597,6 @@ export class WorkEntriesRegistryScanner {
     this.#numberValue += ch;
   }
 
-  /**
-   * Advances the RFC 8259 number grammar by one code. Returns false when the
-   * code ends a complete number (the caller re-reads it as a delimiter).
-   */
   #consumeNumberCode(code: number): boolean {
     const state = this.#numberState;
     let next: NumberSubState | null = null;
@@ -645,7 +608,6 @@ export class WorkEntriesRegistryScanner {
       } else if (state === NUM_EXP_SIGN || state === NUM_EXP_START) {
         next = NUM_EXP;
       } else if (state === NUM_ZERO) {
-        // A leading zero may not be followed by another digit.
         this.#failed = true;
         return true;
       } else {
@@ -925,7 +887,7 @@ export class WorkEntriesRegistryScanner {
         this.#rowCreatedAtValue =
           kind === TOKEN_STRING && !this.#stringOverflow
             ? this.#stringValue
-            : '';
+            : null;
       } else if (this.#rowKey === 'title') {
         this.#rowTitleValid = kind === TOKEN_STRING;
       }
@@ -944,13 +906,18 @@ export class WorkEntriesRegistryScanner {
         this.#rowTitleValid;
       if (isValidRow && rowId !== null) {
         if (rowId === this.#targetId) {
+          if (
+            this.#matchedValid &&
+            this.#matchedCreatedAt !== this.#rowCreatedAtValue
+          )
+            this.#matchedCreatedAt = null;
+          else this.#matchedCreatedAt = this.#rowCreatedAtValue;
           this.#matchedValid = true;
-          this.#matchedCreatedAt = this.#rowCreatedAtValue;
         }
         if (this.#collectEntries) {
           if (!this.#collectedOverflow) {
             const rowBytes =
-              (rowId.length + this.#rowCreatedAtValue.length) * 2 +
+              (rowId.length + (this.#rowCreatedAtValue?.length ?? 0)) * 2 +
               WORK_ENTRY_ID_CACHE_OVERHEAD_BYTES * 2;
             if (this.#collectedBytes + rowBytes > this.#maxCollectedBytes) {
               this.#collectedOverflow = true;
@@ -960,9 +927,15 @@ export class WorkEntriesRegistryScanner {
             } else {
               this.#collectedEntries.push({
                 id: rowId,
-                createdAt: this.#rowCreatedAtValue,
+                createdAt: this.#rowCreatedAtValue ?? '',
               });
-              this.#collectedById.set(rowId, this.#rowCreatedAtValue);
+              const previous = this.#collectedById.get(rowId);
+              this.#collectedById.set(
+                rowId,
+                previous === undefined || previous === this.#rowCreatedAtValue
+                  ? this.#rowCreatedAtValue
+                  : null,
+              );
               this.#collectedBytes += rowBytes;
             }
           }

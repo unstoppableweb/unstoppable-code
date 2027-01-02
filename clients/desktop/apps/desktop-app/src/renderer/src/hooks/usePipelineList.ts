@@ -11,7 +11,8 @@ import type { ScheduledActivity } from '@canopy/desktop-shared/types';
 import { workflowPageSchedules } from '@/lib/workflows/library-projection';
 import { useAutomationsStore } from '@/stores/automationsStore';
 import {
-  loadDisabledPipelineIdsBestEffort,
+  onPipelineEnablementCommitted,
+  readPipelineEnablement,
   setPipelineDisabled,
 } from '@/lib/pipelineEnablement';
 import {
@@ -21,37 +22,27 @@ import {
   type UseSharedPipelineListReturn,
 } from './useSharedPipelineList';
 import { useCanopyOrgProjectsEnabled } from '@/hooks/useCanopyOrgProjectsEnabled';
+import { extractIpcErrorMessage } from '@/lib/errors';
 
 interface UsePipelineListReturn {
   pipelines: PipelineInfo[];
   loading: boolean;
   error: string | null;
   refresh: () => Promise<void>;
-  /**
-   * `callerShowsFailure`: asked when the delete fails, whether the caller
-   * shows (and records) the failure itself, so it is not also kept as the
-   * list's load error. False once its confirmation is gone.
-   */
   deletePipeline: (
     id: string,
     options?: { callerShowsFailure?: () => boolean },
   ) => Promise<boolean>;
   duplicatePipeline: (pipeline: PipelineInfo) => Promise<PipelineInfo | null>;
 
-  /**
-   * Pipeline ids the user has disabled. Disabled pipelines still render on the
-   * management table but are hidden from every run picker.
-   */
   disabledPipelineIds: Set<string>;
-  /** Enable or disable a pipeline and persist the change. */
-  setPipelineEnabled: (id: string, enabled: boolean) => Promise<void>;
+  setPipelineEnabled: (
+    id: string,
+    enabled: boolean,
+    options?: PipelineEnabledOptions,
+  ) => Promise<PipelineEnabledResult>;
 
-  // Shared (Canopy Cloud) pipelines.
   shared: UseSharedPipelineListReturn;
-  /**
-   * Delete a shared pipeline, refresh the local list (in case the server
-   * also dropped local references), and optimistically remove the row.
-   */
   deleteSharedPipeline: (
     remoteId: string,
     options?: { callerShowsFailure?: () => boolean },
@@ -61,7 +52,6 @@ interface UsePipelineListReturn {
   loadMoreShared: () => Promise<void>;
 }
 
-/** Whether a workflow page in `before` has no schedule left in `after`. */
 function workflowPagePipelineLeft(
   before: readonly ScheduledActivity[],
   after: readonly ScheduledActivity[],
@@ -75,6 +65,14 @@ function workflowPagePipelineLeft(
 function getErrorMessage(err: unknown, fallback: string): string {
   return err instanceof Error ? err.message : fallback;
 }
+
+export interface PipelineEnabledOptions {
+  readonly reportsFailure?: boolean;
+}
+
+export type PipelineEnabledResult =
+  | { readonly ok: true }
+  | { readonly ok: false; readonly error: string };
 
 export function usePipelineList(
   cwd?: string,
@@ -100,24 +98,30 @@ export function usePipelineList(
 
   useEffect(() => {
     let cancelled = false;
-    void loadDisabledPipelineIdsBestEffort().then((ids) => {
-      if (!cancelled) setDisabledPipelineIds(ids);
+    const unsubscribe = onPipelineEnablementCommitted((ids) => {
+      if (!cancelled) setDisabledPipelineIds(new Set(ids));
     });
+    void readPipelineEnablement();
     return (): void => {
+      unsubscribe();
       cancelled = true;
     };
   }, []);
 
   const setPipelineEnabled = useCallback(
-    async (id: string, enabled: boolean): Promise<void> => {
+    async (
+      id: string,
+      enabled: boolean,
+      options?: PipelineEnabledOptions,
+    ): Promise<PipelineEnabledResult> => {
       try {
-        const next = await setPipelineDisabled(id, !enabled);
-        setDisabledPipelineIds(next);
-        setError(null);
+        await setPipelineDisabled(id, !enabled);
+        if (options?.reportsFailure !== true) setError(null);
+        return { ok: true };
       } catch (err) {
-        setError(
-          getErrorMessage(err, 'Failed to update workflow enabled state'),
-        );
+        const message = extractIpcErrorMessage(err);
+        if (options?.reportsFailure !== true) setError(message);
+        return { ok: false, error: message };
       }
     },
     [],
@@ -212,10 +216,6 @@ export function usePipelineList(
     artifactRepoId,
   ]);
 
-  // A workflow page's Delete removes its pipeline with its schedules
-  // (CAN-5782), and main deletes the pipeline before it broadcasts the
-  // schedules to every window. Reload when a page's pipeline leaves the
-  // snapshot, so no window keeps listing the deleted workflow (CAN-8558).
   const refreshRef = useRef(refresh);
   useEffect(() => {
     refreshRef.current = refresh;
@@ -235,7 +235,6 @@ export function usePipelineList(
   );
 
   useEffect(() => {
-    // Do not keep the previous account's managed catalog visible while refreshing.
     setStoredPipelines((rows) =>
       contextEnabled ? [] : rows.filter((row) => row.source !== 'curated'),
     );

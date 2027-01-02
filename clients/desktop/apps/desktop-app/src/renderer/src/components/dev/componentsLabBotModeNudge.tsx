@@ -8,15 +8,15 @@ import {
 import {
   BotModeChangedLine,
   BotModeDialog,
-  BotModeHeaderButton,
   BotModeIntroCard,
   BotModeNudgeCard,
+  BotModePicker,
+  BotModeReadOnlyLabel,
   type BotModeView,
 } from '@canopy/ui-app/bots';
 import { Button } from '@canopy/ui-shared/components';
 import { SpecimenCell, SpecimenPanel } from './componentsLabParts';
 
-/** How long a sample save takes, so the saving state can be seen. */
 const SAVE_MS = 1500;
 
 type Phase =
@@ -27,10 +27,6 @@ type Phase =
   | 'switched'
   | 'hidden';
 
-/**
- * One card with the host's states, its saves faked: `fails` makes the save
- * fail once, then succeed.
- */
 function NudgeSample({
   action,
   count,
@@ -89,7 +85,6 @@ export function BotModeNudgeSpecimen(): JSX.Element {
       <SpecimenCell label="Sharing, settings and deletes">
         <NudgeSample action="share-settings-delete" count={5} />
       </SpecimenCell>
-      {/* CAN-10204: the rows main records in a Bot's Primary chat. */}
       <SpecimenCell label="Recorded in the chat: a mode, and the default">
         <BotModeChangedLine mode="read-only" />
         <BotModeChangedLine mode={null} />
@@ -98,14 +93,6 @@ export function BotModeNudgeSpecimen(): JSX.Element {
   );
 }
 
-/**
- * CAN-10414: the one-time Bot modes tip as it sits among a chat's messages,
- * with the host's states and its save faked: ×, Not now and Settings end it.
- */
-/**
- * A Bot on the default, Decides small things: in Personal, or in an
- * organization whose maximum caps it (`orgMax`).
- */
 function sampleView(
   override: BotMode | null,
   orgMax: BotMode | null = null,
@@ -136,41 +123,28 @@ function sampleView(
   };
 }
 
-/**
- * CAN-10427: the Orchestrator's header badge and Bot mode dialog, the same
- * picker every Bot has; its save faked.
- */
-function OrchestratorModeSample({
+function ModePickerSample({
   orgMax = null,
+  loadFailed = false,
+  saveFailed = false,
 }: {
   readonly orgMax?: BotMode | null;
+  readonly loadFailed?: boolean;
+  readonly saveFailed?: boolean;
 }): JSX.Element {
-  const [open, setOpen] = useState(false);
   const [override, setOverride] = useState<BotMode | null>(null);
-  const [writes, setWrites] = useState(0);
-  const view = sampleView(override, orgMax);
+  const [failed, setFailed] = useState(loadFailed);
   return (
-    <div className="flex flex-col items-start gap-1">
-      <BotModeHeaderButton
-        mode={view.effective.mode}
-        onOpen={(): void => setOpen(true)}
+    <div className="flex">
+      <BotModePicker
+        botName="Release Bot"
+        view={failed ? null : sampleView(override, orgMax)}
+        loadFailed={failed}
+        saving={false}
+        saveFailed={saveFailed}
+        onRetry={(): void => setFailed(false)}
+        onChange={setOverride}
       />
-      <span className="text-xs fg-tertiary">Saves: {writes}</span>
-      {open ? (
-        <BotModeDialog
-          botName="Orchestrator"
-          view={view}
-          loadFailed={false}
-          saving={false}
-          saveFailed={false}
-          onRetry={(): void => undefined}
-          onChange={(mode): void => {
-            setWrites((count) => count + 1);
-            setOverride(mode);
-          }}
-          onClose={(): void => setOpen(false)}
-        />
-      ) : null}
     </div>
   );
 }
@@ -232,24 +206,28 @@ export function BotModeIntroSpecimen(): JSX.Element {
       <SpecimenCell label="Offered once in a chat">
         <IntroSample />
       </SpecimenCell>
-      {/* CAN-10427: the Orchestrator has the same picker as every Bot. */}
-      <SpecimenCell label="Orchestrator: badge and mode dialog">
-        <OrchestratorModeSample />
+      <SpecimenCell label="Beside the permission selector">
+        <ModePickerSample />
       </SpecimenCell>
-      <SpecimenCell label="Orchestrator in an organization capped at Asks first">
-        <OrchestratorModeSample orgMax="asks-first" />
+      <SpecimenCell label="In an organization capped at Asks first">
+        <ModePickerSample orgMax="asks-first" />
       </SpecimenCell>
-      {/* CAN-10414: the chat header's mode badge, Autopilot friendly too. */}
-      <SpecimenCell label="Chat header badge, each mode">
-        <div className="flex flex-wrap items-center gap-2">
-          {BOT_MODES.map((mode) => (
-            <BotModeHeaderButton
-              key={mode}
-              mode={mode}
-              onOpen={(): void => undefined}
-            />
-          ))}
-        </div>
+      <SpecimenCell label="Couldn't save">
+        <ModePickerSample saveFailed />
+      </SpecimenCell>
+      <SpecimenCell label="Couldn't load">
+        <ModePickerSample loadFailed />
+      </SpecimenCell>
+      <SpecimenCell label="Read-only, on another computer">
+        <BotModeReadOnlyLabel
+          view={{
+            mode: 'asks-first',
+            source: 'bot',
+            cappedByOrg: true,
+            org: { name: 'Acme', known: true },
+          }}
+          onRetry={(): void => undefined}
+        />
       </SpecimenCell>
     </SpecimenPanel>
   );

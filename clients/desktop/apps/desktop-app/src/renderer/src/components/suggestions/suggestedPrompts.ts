@@ -10,13 +10,6 @@ import {
 
 export const MAX_SUGGESTED_PROMPTS = 3;
 
-/**
- * Auth statuses that make an enabled curated server safe to suggest prompts
- * for. Excludes `not_connected` / `expired` / `error` so users never receive
- * a prompt that depends on an unavailable or unauthorized MCP; includes
- * no-auth HTTP servers (`not_configured`) and command servers
- * (`unsupported`), which work without explicit auth.
- */
 const ELIGIBLE_AUTH_STATUSES: ReadonlySet<DetectedMcpServerInfo['authStatus']> =
   new Set<DetectedMcpServerInfo['authStatus']>([
     'connected',
@@ -24,21 +17,11 @@ const ELIGIBLE_AUTH_STATUSES: ReadonlySet<DetectedMcpServerInfo['authStatus']> =
     'unsupported',
   ]);
 
-/**
- * One eligible curated server, reduced to the fields prompt picking needs:
- * the catalog key joins the prompt index, and the display name feeds the
- * synthesized fallback prompt when no hand-written entry exists.
- */
 export interface EligibleCuratedServer {
   key: string;
   displayName: string;
 }
 
-/**
- * Distinct curated servers, in first-seen order per catalog key, for servers
- * that are enabled, usable without further auth, and linked to a curated
- * entry.
- */
 export function eligibleCuratedServers(
   servers: readonly DetectedMcpServerInfo[],
 ): EligibleCuratedServer[] {
@@ -59,22 +42,12 @@ export function eligibleCuratedServers(
   return eligible;
 }
 
-/**
- * Stable signature of the eligible pool, used to keep a picked set while the
- * pool is unchanged and re-roll only when it genuinely changes.
- */
 export function suggestionPoolSignature(
   eligibleKeys: readonly string[],
 ): string {
   return [...eligibleKeys].sort().join('|');
 }
 
-/**
- * Project-owned starter prompts, projected into the shape the picker tops up
- * from. `curatedKey` is null by construction: a project-authored prompt has no
- * curated MCP behind it, which is exactly why the narrow `{ id, text }` form is
- * what travels on the wire (CAN-2964 §8.1).
- */
 export function starterPromptsAsSuggestions(
   starterPrompts: readonly WorkspaceTemplateStarterPrompt[],
 ): SuggestedPrompt[] {
@@ -86,12 +59,6 @@ export function starterPromptsAsSuggestions(
   }));
 }
 
-/**
- * The prompts {@link pickSuggestedPrompts} tops up from: the project's own
- * starter prompts, else a seeding Blueprint's, else the surface's generic
- * pool. `undefined`/`null` means "never set"; an explicit `[]` is a
- * deliberate "show no starters".
- */
 function topUpPool(
   surface: GenericPromptSurface,
   starterPrompts: readonly WorkspaceTemplateStarterPrompt[] | null | undefined,
@@ -112,11 +79,6 @@ function topUpPool(
   return GENERIC_FALLBACK_PROMPTS[surface];
 }
 
-/**
- * How many prompts a pick holds at least, whatever the MCP inventory turns
- * out to be: the top-up pool alone fills this many. Known before the
- * inventory is, so an empty state can keep their room from its first frame.
- */
 export function minimumSuggestedPromptCount(
   surface: GenericPromptSurface,
   starterPrompts?: readonly WorkspaceTemplateStarterPrompt[] | null,
@@ -139,17 +101,6 @@ function shuffled<T>(items: readonly T[], random: () => number): T[] {
   return result;
 }
 
-/**
- * Picks up to {@link MAX_SUGGESTED_PROMPTS} prompts, deterministic for a given
- * `random`. Interleaves across distinct eligible MCPs first (one prompt per
- * MCP in shuffled order, then a second round, …) so multiple enabled MCPs are
- * all discoverable, then tops up from `starterPrompts` when the project owns a
- * set, otherwise from the surface's generic fallback pool.
- * Eligible servers without a hand-written index entry contribute a single
- * synthesized name-based prompt instead of being dropped, so every curated
- * connector is discoverable. Always returns a full set — with no eligible
- * servers the result is entirely generic fallbacks.
- */
 export function pickSuggestedPrompts(
   eligible: readonly EligibleCuratedServer[],
   random: () => number,
@@ -159,9 +110,6 @@ export function pickSuggestedPrompts(
     | readonly WorkspaceTemplateStarterPrompt[]
     | null,
 ): SuggestedPrompt[] {
-  // Own-property lookups only: a curated key colliding with an inherited
-  // Object.prototype member (e.g. "constructor") must take the synthesized
-  // path instead of resolving the inherited function.
   const pools = shuffled(eligible, random).map(({ key, displayName }) =>
     Object.prototype.hasOwnProperty.call(MCP_PROMPT_INDEX, key) &&
     MCP_PROMPT_INDEX[key].length > 0
@@ -185,14 +133,6 @@ export function pickSuggestedPrompts(
     round += 1;
   }
 
-  // Resolution order for the top-up pool (CAN-2964 §8.1): the project's own
-  // starter prompts, then the surface's generic pool. Seeding copies a
-  // Blueprint's prompts into the project setting once, so by the time the
-  // picker runs the project setting IS the Blueprint's contribution.
-  //
-  // `undefined`/`null` (never edited, never seeded) falls back to the generic
-  // pool; an explicit `[]` is a deliberate "show no starters" and must NOT
-  // collapse into the fallback.
   const topUp = topUpPool(
     surface,
     starterPrompts,

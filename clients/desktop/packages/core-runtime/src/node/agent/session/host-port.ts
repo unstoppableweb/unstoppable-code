@@ -1,12 +1,3 @@
-/*
- * What the session core asks of the host process (CAN-9909, Lane 3 PR 3).
- *
- * Electron main composes this port in `canopy-runtime/desktop-runtime.ts`
- * (backed by main's services and Lane 2's `ChatTurnFrameSink`). A daemon agent
- * host composes it from its own services and host-request adapters. Session
- * core modules in `@canopy/desktop-shared/node/agent/session/*` never import
- * `electron` or anything from `apps/desktop-app`.
- */
 import type { ModelHarness } from '@canopy/agent-transcript/chat-state/model-harnesses';
 import type {
   AiCreditsRoutingState,
@@ -21,6 +12,7 @@ import type {
 import type { CodexSpeed } from '@canopy/protocol/automations';
 import type { WorkerAgentHelperKind } from '@canopy/protocol/canopy-core';
 import type { ChatModel } from '@canopy/protocol/chat-models';
+import type { ManagedDelegationMode } from '@canopy/protocol/delegation/discovery';
 import type { WorkOwner } from '@canopy/protocol/llm-gateway';
 import type {
   AgentAuditModelSource,
@@ -38,6 +30,7 @@ import type {
   AgentChatTarget,
   AgentProvider,
   AgentSessionHostInterfacePort,
+  AgentSessionOptions,
   ChatContextUsageBreakdown,
   HelperUsage,
   SessionStopCause,
@@ -255,7 +248,14 @@ export interface SessionChatDispatchParkedOutcome {
 }
 
 export interface SessionDeferredToolsReloadCoordinator {
-  shouldSuppressProviderTerminal(scope: AgentChatTarget): boolean;
+  shouldSuppressProviderTerminal(
+    scope: AgentChatTarget,
+    terminal?: {
+      userMessageId: string;
+      deliver: () => void | Promise<void>;
+      current?: () => boolean;
+    },
+  ): boolean;
   hasActiveReload(scope: AgentChatTarget): boolean;
 }
 
@@ -294,17 +294,12 @@ export interface SessionHelperInvocation {
 
 export interface SessionClaudeWorkerRunResult<T> {
   workerId: string;
-  sessionId: string;
-  sessionStarted: boolean;
   result: T | string | null;
   finalText: string;
   usage: HelperUsage;
-  transcript: unknown[];
   transcriptJsonl: string;
-  proposedPlan?: string;
   status: string;
   error?: string;
-  invalidOutput?: boolean;
 }
 
 export interface SessionCodexThreadHandle {
@@ -409,16 +404,7 @@ export interface SessionHostBillingAndRoutingPort {
     owner: WorkOwner | undefined,
   ): Promise<{ ok: true; orgRoute: boolean } | { ok: false; message: string }>;
   accountProxySettingsSignature(harness: 'claude' | 'codex'): string;
-  /**
-   * Loads the chats' account choices (CAN-10320) before a session is matched
-   * or created, so {@link accountProxyChatUsesNativeSignIn} is current.
-   */
   prepareAccountProxyChatRoutes(harness: 'claude' | 'codex'): Promise<void>;
-  /**
-   * Whether the chat chose the device's own Claude sign-in over the account
-   * proxy and the proxy routes Claude now. Synchronous, for the routing
-   * signature: changing the choice recreates only that chat's session.
-   */
   accountProxyChatUsesNativeSignIn(
     harness: 'claude' | 'codex',
     sessionKey: string,
@@ -429,7 +415,6 @@ export interface SessionHostBillingAndRoutingPort {
       model?: ChatModel;
       resolveWorkOwner: () => Promise<WorkOwner | undefined>;
       requiredConnectionId?: string;
-      /** The chat's session; a chat pinned to a proxy account fails closed. */
       sessionId?: string;
     },
     requireKnownAbsence?: boolean,
@@ -484,6 +469,13 @@ export interface SessionHostApprovalsAndToolsPort {
   hasPendingRequestsForSession(sessionKey: string): boolean;
   readonly rejectAllForSession: (sessionKey: string) => void;
   deferredToolsReloadCoordinator(): SessionDeferredToolsReloadCoordinator;
+  managedDelegationNote?(
+    savedMode: ManagedDelegationMode | undefined,
+    chat?: Pick<
+      AgentSessionOptions,
+      'providerType' | 'managedDelegationSurface'
+    >,
+  ): string | undefined;
 }
 
 export interface SessionHostBackgroundAndQueuePort {
@@ -508,11 +500,6 @@ export interface SessionHostBackgroundAndQueuePort {
   recordInterruptedChats(
     entries: readonly SessionInterruptedChatRecord[],
   ): Promise<void>;
-  /**
-   * CAN-10059: a quit's chats whose turn was running; the host holds them
-   * for its clean-quit record, and the next launch continues only a Bot's
-   * (CAN-10390).
-   */
   noteInterruptedBotChats?(
     entries: readonly SessionInterruptedChatRecord[],
   ): void;
@@ -522,7 +509,8 @@ export interface SessionHostBackgroundAndQueuePort {
   ): Promise<void>;
   releaseAuthenticationPauseForStop(
     target: AgentChatTarget,
-  ): string | undefined;
+    attemptId?: string,
+  ): string | undefined | Promise<string | undefined>;
   releaseAuthenticationPause(target: AgentChatTarget, attemptId: string): void;
   pauseForAuthentication(
     target: AgentChatTarget,
@@ -541,6 +529,7 @@ export interface SessionHostPreferencesPort {
     | {
         readonly authority: 'ok' | 'absent';
         readonly preferences: {
+          readonly promptSuggestionsEnabled?: boolean;
           readonly providerModelConfigDefaults?: Partial<
             Record<AgentProviderType, AgentModelConfig>
           >;
@@ -568,11 +557,8 @@ export interface SessionHelperWorkerRequest<T> {
   usageOf: (value: T) => HelperUsage | undefined;
 }
 
-/** One attempt's displaced Claude text helper launch (CAN-9909). */
 export interface SessionDisplacedClaudeTextLaunch {
-  /** The worker's complete managed launch environment, routing included. */
   readonly env: Readonly<Record<string, string>>;
-  /** Mod admission in the worker's config folder. */
   readonly claudeModAdmission?: {
     readonly settings?: {
       readonly enabledPlugins?: Record<string, false>;
@@ -583,7 +569,6 @@ export interface SessionDisplacedClaudeTextLaunch {
       readonly path: string;
     }[];
   };
-  /** Ends the launch. */
   readonly dispose: () => void;
 }
 
@@ -614,7 +599,6 @@ export interface SessionHostHelperExecutionPort {
       persistSession?: boolean;
       resume?: string;
       settings?: Record<string, unknown>;
-      /** Policy-tier settings no user, project or local setting overrides. */
       managedSettings?: Record<string, unknown>;
       plugins?: Array<{ type: 'local'; path: string }>;
       settingSources?: Array<'user' | 'project' | 'local'>;
@@ -646,7 +630,6 @@ export interface SessionHostHelperExecutionPort {
     settingSources?: Array<'user' | 'project' | 'local'>;
     maxTurns?: number;
     claudeEnvOverride?: Record<string, string>;
-    resumeSessionId?: string;
     projectId?: string;
   }): Promise<SessionClaudeWorkerRunResult<T>>;
   resolveClaudeModAdmissionLaunch(options: {
@@ -668,32 +651,12 @@ export interface SessionHostHelperExecutionPort {
       }
     | undefined
   >;
-  /**
-   * CAN-9909: a Claude text helper (a chat title, archive or handoff
-   * summary) whose saved Claude terminal mode the build displaced runs each
-   * SDK attempt on the host's displaced launch gate: the worker's managed
-   * terminal environment and routing for the workspace, and its Mod
-   * admission. Resolves `undefined` when no terminal worker was displaced;
-   * rejects with the gate's typed refusal. The caller disposes each launch.
-   */
   admitDisplacedClaudeTextLaunch(request: {
     cwd: string;
     workspaceId?: string;
-    /** The host's own routing for the helper (AI credits, proxy, Ollama). */
     trustedEnvOverride?: Record<string, string>;
-    /** The Claude session the attempt resumes. */
     sessionId?: string;
   }): Promise<SessionDisplacedClaudeTextLaunch | undefined>;
-  getEffectiveClaudeWorkerModePreferences(preferences: {
-    readonly canopyBackgroundProcessesMode: 'canopy' | 'terminal';
-    readonly pipelinesMode: 'canopy' | 'terminal';
-  }): { readonly canopyBackgroundProcessesMode?: 'canopy' | 'terminal' } | null;
-  /**
-   * CAN-9909 B4 Batch 2: whether a tool-free, settings-free Claude text helper
-   * for this workspace/override runs on core-daemon's Claude worker runner.
-   * A saved terminal mode the host converted away from the retained Electron
-   * worker still runs such helpers as terminal workers when this is true.
-   */
   canRunClaudeTextWorkerOnDaemon?(input: {
     readonly projectId?: string;
     readonly claudeEnvOverride?: Record<string, string>;
@@ -757,7 +720,6 @@ export interface SessionHostHelperExecutionPort {
   admitCodexSpeed(
     speed: CodexSpeed,
     evidence: {
-      modelSelection?: 'explicit' | 'auto';
       selectedModel?: string | null;
       runtimeModel?: string | null;
       modelSource?: AgentAuditModelSource;
@@ -782,10 +744,6 @@ export interface SessionHostHelperExecutionPort {
   ): Promise<Record<string, unknown>>;
 }
 
-/**
- * Full host port injected into the session core by the composing process
- * (`desktop-runtime.ts` on Electron main, or the daemon agent host).
- */
 export interface AgentSessionHostPort
   extends
     SessionHostProvidersPort,
@@ -796,7 +754,6 @@ export interface AgentSessionHostPort
     SessionHostPluginsPort,
     SessionHostApprovalsAndToolsPort,
     SessionHostPreferencesPort {
-  /** Lane 2's turn-frame sink (`@canopy/core-runtime/node/chat/host/turn-frames`). */
   readonly turnFrames: ChatTurnFrameSink;
   readonly logging: SessionHostLoggingPort;
   readonly backgroundAndQueue: SessionHostBackgroundAndQueuePort;

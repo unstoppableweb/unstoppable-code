@@ -63,11 +63,10 @@ export interface OrgMemberCodeCreatorDeps {
 }
 
 export interface OrgMemberCreationOptions {
-  /** Membership scope allows an explicit move to any member organization. */
   scope?: OrgOperationScope;
-  /** Durable orchestration distinguishes an unknown write from a refusal. */
   propagateErrors?: boolean;
   beforeMutation?: () => Promise<void>;
+  assertCanStart?: () => void;
   onMemberCreated?: (projectId: string) => Promise<void>;
   credentialContext?: CanopyCloudCredentialContext;
 }
@@ -129,6 +128,9 @@ export function createOrgMemberCodeCreator(
             : {}),
           ...(options?.beforeMutation
             ? { beforeMutation: options.beforeMutation }
+            : {}),
+          ...(options?.assertCanStart
+            ? { assertCanStart: options.assertCanStart }
             : {}),
           ...(options?.credentialContext
             ? { credentialContext: options.credentialContext }
@@ -193,8 +195,9 @@ export function createOrgMemberCodeCreator(
   return {
     async create(
       request: CreateOrgMemberCodeProjectRequest,
-      options?: OrgMemberCreationOptions,
+      requestedOptions?: OrgMemberCreationOptions,
     ): Promise<CreateOrgMemberCodeProjectResult> {
+      let options = requestedOptions;
       if (!(await deps.eligible(request.organizationId, options?.scope)))
         return { ok: false, code: 'unavailable' };
       const name = request.name.trim();
@@ -254,10 +257,14 @@ export function createOrgMemberCodeCreator(
               : {}),
             repository: inspection.repository,
           };
+          options?.assertCanStart?.();
           const created = options?.credentialContext
             ? await deps.cloud.create(createRequest, options.credentialContext)
             : await deps.cloud.create(createRequest);
-          if (created.ok) await options?.onMemberCreated?.(created.project.id);
+          if (created.ok) {
+            options = options && { ...options, assertCanStart: undefined };
+            await options?.onMemberCreated?.(created.project.id);
+          }
           if (!created.ok) {
             if (created.code === 'limit-reached')
               return { ok: false, code: 'limit-reached' };

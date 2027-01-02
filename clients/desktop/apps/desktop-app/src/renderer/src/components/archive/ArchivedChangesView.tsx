@@ -1,27 +1,3 @@
-/**
- * Read-only Changes explorer for an archived worktree container.
- *
- * Two-pane surface: the shared code-review changed-file tree
- * ({@link DiffFileTree}, the same folder/file display the Code Review modal
- * uses) on the left and a lazy per-file diff on the right, rendered through
- * the shared `DiffContentView`. All data arrives through the typed
- * archived-container transport (`listChanges` / `readChangeDiff`) — this
- * component never sees Git paths, refs, or object ids, never parses cursors,
- * and treats list ordering and file membership as backend-authoritative.
- * Rename/copy old-side resolution is backend-owned: `previousPath` is
- * display-only and is never sent back.
- *
- * The tree renders every loaded row (it is not virtualized), so paging is
- * bounded rather than scroll-driven: pages load automatically up to
- * {@link AUTO_PAGE_FILE_LIMIT} rows and anything beyond that waits for an
- * explicit "Load more" — a very large archive must not silently build a
- * six-figure DOM tree.
- *
- * The archive is immutable, so the explorer is strictly read-only — no
- * editing, reverting, commenting, reveal-in-Finder, live file tabs, or
- * network actions. The per-file diff cache lives only for this mounted view
- * and is dropped when the archive identity changes or the view unmounts.
- */
 import {
   useCallback,
   useEffect,
@@ -52,18 +28,8 @@ import {
 } from '@/components/code-review/codeReviewLayout';
 import { LoadingSpinner } from '@/components/shared/loading/spinners/LoadingSpinner';
 
-/**
- * Rows the explorer pages in on its own. Past this, the next page needs an
- * explicit click so the non-virtualized tree stays a bounded render.
- */
 const AUTO_PAGE_FILE_LIMIT = 2_000;
 
-/**
- * An archived capture is one combined diff, with no committed/uncommitted
- * split, so every file goes through the tree's `uncommitted` slot and the
- * `committed` slot is permanently empty. Module-level so the array identity
- * stays stable across renders.
- */
 const EMPTY_COMMITTED_FILES: ChangedFileInfo[] = [];
 
 type DiffEntry =
@@ -75,8 +41,6 @@ function diffKey(repoId: string, path: string): string {
   return `${repoId}\0${path}`;
 }
 
-/** Full status/path/rename/count description for titles & accessible labels
- * so row truncation never removes meaning. */
 function fileRowTitle(file: ChangedFileInfo): string {
   const pathText =
     file.previousPath !== undefined
@@ -92,7 +56,6 @@ function changedFilesText(count: number): string {
 export interface ArchivedChangesViewProps {
   workspaceId: string;
   containerId: string;
-  /** Immutable aggregate captured with the archive (version-2 manifests). */
   gitChanges?: ArchivedGitChangesSummary;
 }
 
@@ -121,8 +84,6 @@ export function ArchivedChangesView({
   } | null>(null);
   const userSelectedRef = useRef(false);
 
-  // File-tree chrome mirrors the Code Review panel, including its persisted
-  // width, so the two surfaces feel like the same list.
   const [fileTreeWidth, setFileTreeWidth] = useState<number>(() =>
     loadCodeReviewFileTreeWidth(),
   );
@@ -135,15 +96,9 @@ export function ArchivedChangesView({
     setFileTreeCollapsed((prev) => !prev);
   }, []);
 
-  // Mounted-view diff cache. The Map identity doubles as the stale-response
-  // guard: switching archives replaces the Map, so late completions for the
-  // previous archive can never write into (or blank) the new view's cache.
   const diffCacheRef = useRef<Map<string, DiffEntry>>(new Map());
   const [, setDiffVersion] = useState(0);
 
-  // Start the paged list for this archive identity; reset list, selection,
-  // and the mounted-view diff cache when the identity changes or the view
-  // unmounts.
   useEffect(() => {
     userSelectedRef.current = false;
     setSelected(null);
@@ -156,11 +111,6 @@ export function ArchivedChangesView({
   }, [workspaceId, containerId, openChanges, resetChanges]);
 
   const files = changes?.files;
-  // Single-repo archives drop the backend's repository display name so the
-  // tree is rooted at the repository's own paths — matching the single-repo
-  // code-review tree, which never receives a `repoName` at all. Multi-repo
-  // archives keep it, which is what groups each repository under its own
-  // top-level folder.
   const treeFiles = useMemo<ChangedFileInfo[]>(() => {
     const list = files ?? [];
     const multiRepo =
@@ -181,8 +131,6 @@ export function ArchivedChangesView({
     }));
   }, [files, gitChanges]);
 
-  // Auto-select the first changed file of the first page unless the user has
-  // already picked one. Later page appends keep the selection stable.
   useEffect(() => {
     if (userSelectedRef.current || selected !== null) {
       return;
@@ -193,9 +141,6 @@ export function ArchivedChangesView({
     }
   }, [changes?.status, treeFiles, selected]);
 
-  // Selections always originate from loaded pages, so a selected record that
-  // is no longer present means the archive view itself changed (e.g. the
-  // list restarted) — clear it rather than showing a diff for a ghost row.
   useEffect(() => {
     if (selected === null || changes?.status !== 'success') {
       return;
@@ -221,7 +166,7 @@ export function ArchivedChangesView({
       setDiffVersion((version) => version + 1);
       void readChangeDiff(workspaceId, containerId, repoId, path)
         .then((response) => {
-          if (diffCacheRef.current !== cache) return; // archive switched
+          if (diffCacheRef.current !== cache) return;
           cache.set(key, { status: 'success', response });
           setDiffVersion((version) => version + 1);
         })
@@ -234,9 +179,6 @@ export function ArchivedChangesView({
     [workspaceId, containerId, readChangeDiff],
   );
 
-  // Lazily issue exactly one request when a selection has no cached state.
-  // Cached success/error/loading entries render as-is (retry is explicit),
-  // so rapid switching back to a loaded file makes no second call.
   useEffect(() => {
     if (selected === null) {
       return;
@@ -260,14 +202,6 @@ export function ArchivedChangesView({
     !changes.loadingMore &&
     !changes.loadMoreError;
 
-  // Page in the rest of the list without waiting on scroll position: the tree
-  // needs whole folders to be meaningful. The store's in-flight guard means
-  // this effect can only ever have one page outstanding.
-  //
-  // `autoPagedAtRef` is the loaded count that triggered the previous automatic
-  // page. If a page comes back without growing the list while still reporting
-  // a cursor, auto-paging stops instead of spinning on the same cursor
-  // forever; the explicit Load more control remains available.
   const autoPagedAtRef = useRef<number | null>(null);
   useEffect(() => {
     autoPagedAtRef.current = null;
@@ -316,7 +250,6 @@ export function ArchivedChangesView({
       data-testid="archived-changes-view"
       className="flex min-h-0 flex-1 flex-col"
     >
-      {/* Summary bar */}
       <Surface variant="section" boundary="bottom" className="shrink-0">
         <div className="flex shrink-0 flex-wrap items-center gap-2 px-4 py-2">
           {summaryCount !== null && (
@@ -449,7 +382,6 @@ export function ArchivedChangesView({
         </div>
       ) : (
         <div className="flex min-h-0 flex-1">
-          {/* Left file pane — the shared code-review folder/file tree. */}
           <DiffFileTree
             uncommitted={treeFiles}
             committed={EMPTY_COMMITTED_FILES}
@@ -463,7 +395,6 @@ export function ArchivedChangesView({
             onWidthCommit={handleFileTreeWidthCommit}
           />
 
-          {/* Right diff pane */}
           <div
             data-testid="archived-changes-diff-pane"
             className="flex min-h-0 flex-1 flex-col"

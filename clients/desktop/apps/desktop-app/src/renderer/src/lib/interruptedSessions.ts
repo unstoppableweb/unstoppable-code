@@ -17,21 +17,14 @@ import {
 } from '@/lib/usage-limit/resume-availability';
 import { hasPendingUsageLimitResume } from './scheduledUsageLimitResume';
 
-/**
- * Display and destination details of one interrupted session, so Home can
- * name a single entry instead of only counting it. Readiness is the same
- * value the summary counts.
- */
 export type InterruptedSessionEntry =
   | {
       readonly key: string;
       readonly kind: 'chat';
       readonly title: string;
-      /** The listing group's workspace, when it has one. */
       readonly workspaceId?: string;
       readonly workspaceName: string;
       readonly target: UsageLimitedChatTarget;
-      /** Registry worktree display name; empty for cowork chats. */
       readonly worktreeName: string;
       readonly readiness: SessionResumeReadiness;
     }
@@ -45,25 +38,10 @@ export type InterruptedSessionEntry =
       readonly readiness: SessionResumeReadiness;
     };
 
-/**
- * Compact view of every idle interrupted session the app knows about —
- * usage limits, authentication failures, and application stops, across all
- * providers — as returned by `listUsageLimitedIdleSessions({})`.
- */
 export interface InterruptedSessionsSummary {
   count: number;
-  /** Sessions that can resume now versus those waiting on a usage reset. */
   readiness: ResumeReadinessSummary;
-  /**
-   * Order-independent identity of the interrupted set and each session's
-   * readiness. Two summaries with the same signature describe the same
-   * sessions in the same states, which is what a dismissal is keyed to: the
-   * Home banner stays hidden while the set is unchanged and returns as soon
-   * as a session appears, leaves, or changes between ready and waiting.
-   * Reset times are left out so the passing clock never resurrects it.
-   */
   signature: string;
-  /** Every counted session, in key order. Display only; not in the signature. */
   sessions: readonly InterruptedSessionEntry[];
 }
 
@@ -74,7 +52,6 @@ export const EMPTY_INTERRUPTED_SESSIONS: InterruptedSessionsSummary = {
   sessions: [],
 };
 
-/** Full target identity, including a pipeline's provider-scoped reason set. */
 export function interruptedSessionKey(
   session: UsageLimitedSessionItem | UsageLimitedSessionTarget,
 ): string {
@@ -83,13 +60,6 @@ export function interruptedSessionKey(
     : `pipeline:${session.executionId}/${JSON.stringify([...session.statusReasonIds].sort())}`;
 }
 
-/**
- * All-provider listings may combine a pipeline's reasons from several
- * providers under its first provider. Resolve those listed reasons before
- * claiming readiness, so each target can be gated and scheduled independently.
- * Single-reason targets are already unambiguous. This runs only on listing,
- * never on usage changes or readiness clock ticks.
- */
 export async function resolveInterruptedSessionProviders(
   groups: UsageLimitedSessionGroup[],
 ): Promise<UsageLimitedSessionGroup[]> {
@@ -138,8 +108,6 @@ export async function resolveInterruptedSessionProviders(
                           ? 'app_shutdown'
                           : 'usage_limit',
                 );
-                // A shutdown checkpoint has no provider or reset of its own.
-                // Keep it neutral instead of attributing another row's data.
                 if (
                   result.data?.shutdown_checkpoint &&
                   statusReasonIds.includes(result.data.shutdown_checkpoint.id)
@@ -178,9 +146,6 @@ export async function resolveInterruptedSessionProviders(
                 };
               });
             } catch {
-              // An execution can disappear or change between the listing and
-              // this read. Retry that ambiguous target on the next listing,
-              // while keeping every successfully resolved session available.
               return [];
             }
           }),
@@ -191,17 +156,6 @@ export async function resolveInterruptedSessionProviders(
   return resolved.filter((group) => group.sessions.length > 0);
 }
 
-/**
- * Drop chats that already have a pending usage-limit resume automation, so
- * Home offers an immediate resume only for sessions nothing will resume on
- * its own. Pipelines are never excluded. Preserves group and session order,
- * never mutates `groups`, and removes groups left empty. The registry entry
- * itself stays listed; this only narrows what Home advertises.
- *
- * `retainKeys` keeps the named sessions listed even while scheduled; the
- * resume dialog passes the chats it scheduled in its current opening so their
- * confirmation stays visible. Home's count and banner never pass it.
- */
 export function excludeScheduledResumeSessions(
   groups: UsageLimitedSessionGroup[],
   activities: readonly ScheduledActivity[],
@@ -229,11 +183,6 @@ export function excludeScheduledResumeSessions(
     .filter((group) => group.sessions.length > 0);
 }
 
-/**
- * Summarize the listed sessions against the provider usage snapshot at
- * `nowMs`. Without a snapshot every session counts as ready, matching the
- * Usage card's rule for missing data.
- */
 export function summarizeInterruptedSessions(
   groups: UsageLimitedSessionGroup[],
   usage?: AgentUsageOverview,
@@ -312,11 +261,6 @@ function interruptedSessionEntry(
       };
 }
 
-/**
- * The banner shows whenever something is interrupted, unless the user
- * dismissed exactly this interrupted set. An all-waiting set still shows so
- * the user can review it and schedule resumes.
- */
 export function shouldShowInterruptedSessionsBanner(
   summary: InterruptedSessionsSummary,
   dismissedSignature: string | null,

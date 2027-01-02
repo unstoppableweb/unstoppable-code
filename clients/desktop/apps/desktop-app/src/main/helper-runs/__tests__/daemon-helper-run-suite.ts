@@ -21,7 +21,7 @@ const request = {
   routing: { onDeviceOnly: false },
 } as const;
 export function registerDaemonHelperRouteSuite(): void {
-  describe('CAN-9909 brokered helper run client', () => {
+  describe('brokered helper run client', () => {
     it('sends a single owner call and applies the predicate in candidate order on every platform', async () => {
       expect(DAEMON_HELPER_RUN_PLATFORMS).toEqual({
         darwin: true,
@@ -107,7 +107,6 @@ export function registerDaemonHelperRouteSuite(): void {
             kind === 'operations' && names.includes(name),
         },
       });
-      // The shipped launch: no credential custody, so main keeps the route.
       expect(
         daemonServesBrokeredHelper(owner(['worker.agent.helper.request'])),
       ).toBe(false);

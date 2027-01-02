@@ -1,6 +1,10 @@
-import type { JSX, ReactNode } from 'react';
+import { useState, type JSX, type ReactNode } from 'react';
+import {
+  ProjectRepositoryInput,
+  PrivateMemoryInlineToggle,
+} from '@canopy/ui-shared/components';
 import type { ComponentsLabEntry } from './componentsLabCatalog';
-import { ChoiceMatrix, FieldStates, FieldsDemo } from './FieldsLabPage';
+import { ChoiceMatrix, FieldStates, FieldsDemo } from './componentsLabFields';
 import {
   SearchFieldButtonsPanel,
   TextInputButtonsPanel,
@@ -10,7 +14,6 @@ import { FieldsStage } from './componentsLabStagesControls';
 const SRC = 'packages/ui-shared/src/components';
 const PRIMITIVES_SRC = 'packages/ui-shared/src/primitives';
 
-/** The column every specimen sheet stacks its panels in. */
 function Panels({ children }: { readonly children: ReactNode }): JSX.Element {
   return <div className="flex flex-col gap-6">{children}</div>;
 }
@@ -29,7 +32,11 @@ function TextAreaSpecimen(): JSX.Element {
 }
 
 function SelectSpecimen(): JSX.Element {
-  return <FieldStates rows={['select', 'settings-select']} />;
+  return (
+    <FieldStates
+      rows={['select', 'settings-select', 'settings-field-button']}
+    />
+  );
 }
 
 function DateFieldSpecimen(): JSX.Element {
@@ -90,12 +97,6 @@ function ToolbarChipsSpecimen(): JSX.Element {
   );
 }
 
-/**
- * The form controls, one sheet a field. They used to share one sheet built
- * around a single state matrix twelve columns wide, which scrolled sideways;
- * each sheet now lays its field's states out in the page column. The fields
- * lab (`fields-lab.vite.mts`) keeps the full matrix.
- */
 export const FORMS_LAB_ENTRIES: readonly ComponentsLabEntry[] = [
   {
     id: 'text-input',
@@ -123,8 +124,8 @@ export const FORMS_LAB_ENTRIES: readonly ComponentsLabEntry[] = [
     name: 'Select',
     group: 'Unified',
     note: 'Drawn by the app, not the OS: a field trigger that opens the shared picker menu, with a checkmark on the chosen row. Select is the 36px form field; SettingsSelect is the 28px one for Settings rows, dialogs, toolbars and filters.',
-    source: `${PRIMITIVES_SRC}/{Field,SettingsSelect}.tsx`,
-    components: ['Select'],
+    source: `${PRIMITIVES_SRC}/{Field,SettingsSelect}.tsx, ${SRC}/SettingsFieldButton.tsx`,
+    components: ['Select', 'SettingsFieldButton'],
     prs: [],
     View: SelectSpecimen,
   },
@@ -182,6 +183,36 @@ export const FORMS_LAB_ENTRIES: readonly ComponentsLabEntry[] = [
     source: `${PRIMITIVES_SRC}/ToggleSwitch.tsx`,
     prs: [],
     View: ToggleSwitchSpecimen,
+  },
+  {
+    id: 'project-options',
+    name: 'Project options',
+    group: 'Unified',
+    note: 'Choose an existing repository or create one locally. Private memory stays in the footer.',
+    source: `${SRC}/AddProjectDialog.tsx`,
+    components: ['ProjectRepositoryInput', 'PrivateMemoryInlineToggle'],
+    prs: [],
+    View: function ProjectOptionsSpecimen(): JSX.Element {
+      const [privateMemory, setPrivateMemory] = useState(false);
+      const [git, setGit] = useState(false);
+      const [url, setUrl] = useState('');
+      return (
+        <div className="flex w-full max-w-100 flex-col gap-4">
+          <ProjectRepositoryInput
+            id="project-repository-example"
+            localGit={{ selected: git, onChange: setGit }}
+            value={url}
+            onChange={setUrl}
+            disabled={false}
+            onAdd={() => setUrl('')}
+          />
+          <PrivateMemoryInlineToggle
+            checked={privateMemory}
+            onChange={setPrivateMemory}
+          />
+        </div>
+      );
+    },
   },
   {
     id: 'toolbar-chips',

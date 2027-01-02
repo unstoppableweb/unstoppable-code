@@ -16,10 +16,6 @@ import {
   SpecimenPanel,
 } from './componentsLabParts';
 
-// These three modules hold no component of their own: they decide what every
-// tool row and live line says. The sheet reads them through small real
-// consumers. Captions name the modules <tool-display>, <live-tool-activity>
-// and <tool-approval-wait>.
 const MODULE_TAGS = '<tool-display> <live-tool-activity> <tool-approval-wait>';
 
 interface SampleCall extends ToolApprovalCall {
@@ -76,7 +72,6 @@ const HOLDING: ToolApprovalWait = {
     call.toolUseId !== undefined && WAITING_IDS.has(call.toolUseId),
 };
 
-/** What a host's rows say for one call: the wait label, or running. */
 function WaitReadout(): JSX.Element {
   const wait = useToolApprovalWait();
   return (

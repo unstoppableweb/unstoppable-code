@@ -1,8 +1,3 @@
-// This module exports both a registry-driven `getToolDisplayInfo` helper and a
-// handful of small JSX helpers used by the per-tool renderers. None of the
-// helpers are intended to be rendered as standalone React components, so the
-// react-refresh fast-refresh constraint does not apply here.
-import { ORCHESTRATOR_LABEL } from '@canopy/protocol';
 import type { JSX, ReactNode } from 'react';
 import {
   DocumentIcon,
@@ -12,7 +7,6 @@ import {
   DocumentSearchIcon,
   MagnifyingGlassIcon,
   GlobeIcon,
-  GraphIcon,
   QuestionMarkIcon,
   StopIcon,
   StopwatchIcon,
@@ -48,30 +42,13 @@ import {
 } from './secret-use-display';
 import { normalizeCommandReadToolBlock } from '@canopy/agent-transcript/lib/command-read-display';
 
-// ---------------------------------------------------------------------------
-// Types
-// ---------------------------------------------------------------------------
-
 export interface ToolDisplayInfo {
   icon: JSX.Element;
   label: ReactNode;
 }
 
-/**
- * Optional chat-surface hint threaded down from the host so a shared tool
- * (same raw name in more than one chat surface) can pick a surface-flavored
- * icon. Currently only consumed by the plan/review comment-tool family: the
- * `RespondToComment` reply tool is identical in Plan Explore and Code Review
- * chats, so `GetReviewComments`'s distinct name alone can't tell
- * `RespondToComment` apart — the host passes `isCodeReview` instead. Hosts
- * that cannot thread chat scope (e.g. the Portal web renderer, which does not
- * share Code Review chats) simply omit this and get the neutral Plan icon.
- */
 export interface ToolDisplayScope {
-  /** True when the tool call happened inside a Code Review sidecar chat
-   * rather than a Plan Explore chat. */
   isCodeReview?: boolean;
-  /** MCP namespace injected by the current branded app runtime. */
   trustedMcpNamespace?: string;
 }
 
@@ -94,11 +71,6 @@ const legacyMcpToolName = (name: string): string =>
   `mcp__${LEGACY_TOOL_NAMESPACE}__${name}`;
 const legacyCodexToolName = (suffix: string): string =>
   `${LEGACY_TOOL_NAMESPACE}_${suffix}`;
-/**
- * The pinned Cursor CLI's `"<server>: <tool>"` title for a call on the app's
- * MCP server under the default namespace. A branded namespace's titles fold
- * only through the host's trusted namespace.
- */
 const legacyCursorToolTitle = (name: string): string =>
   `${LEGACY_TOOL_NAMESPACE}: ${name}`;
 
@@ -107,31 +79,15 @@ const COMPUTER_USE_TOOL_NAMES = new Set([
   'mcp__cua_repl__js_reset',
 ]);
 
-/** Exact recognizer for the two tools exposed by the Computer Use REPL MCP. */
 export function isComputerUseToolName(toolName: string): boolean {
   return COMPUTER_USE_TOOL_NAMES.has(toolName);
 }
 
-// ---------------------------------------------------------------------------
-// Pure helpers (shared with hosts via this barrel)
-// ---------------------------------------------------------------------------
-
-/**
- * Strip app-managed MCP server prefixes from a raw server segment.
- *
- * The app injects servers under three prefixes:
- *
- * - `appdyn-<friendly>--<digest>` — dynamic worktree-scoped MCP servers.
- * - `appproxy-<friendly>--<digest>` — proxied OAuth-backed MCP servers.
- * - `appplugin-<friendly>--<digest>` — plugin-declared MCP servers routed
- *   through the app in both app-managed and provider HTTP-auth modes.
- */
 function normalizeCanopyMcpServerDisplayName(serverName: string): string {
   const prefixes = [
     'appdyn-',
     'appproxy-',
     'appplugin-',
-    // Historical persisted transcript names.
     `${LEGACY_TOOL_NAMESPACE}dyn-`,
     `${LEGACY_TOOL_NAMESPACE}proxy-`,
     `${LEGACY_TOOL_NAMESPACE}plugin-`,
@@ -148,11 +104,6 @@ function normalizeCanopyMcpServerDisplayName(serverName: string): string {
   return serverName;
 }
 
-/**
- * Parse an MCP tool name (`mcp__<server>__<tool>`) into its server + tool
- * components. Returns `null` for non-MCP names and for the in-process app MCP
- * server, which is rendered through dedicated predicate matchers instead.
- */
 export function parseMcpToolName(
   toolName: string,
 ): { server: string; tool: string } | null {
@@ -174,10 +125,6 @@ export function parseMcpToolName(
   return { server: normalizeCanopyMcpServerDisplayName(rawServer), tool };
 }
 
-/**
- * Strip shell wrappers that some providers add around command invocations so
- * the tool-call label shows the inner command.
- */
 export function unwrapShellWrappedCommand(command: string): string {
   const singleQuotedShellWrapMatch = command.match(
     /^\/bin\/\S+\s+-\S+\s+'((?:[^'\\]|\\.)*)'$/,
@@ -229,10 +176,6 @@ function unwrapWholeQuotedPayload(payload: string): string | null {
 
   return null;
 }
-
-// ---------------------------------------------------------------------------
-// Canopy-injected ask-user / script-output alias detection
-// ---------------------------------------------------------------------------
 
 type AppInjectedCapability =
   | 'ask_user_question'
@@ -348,33 +291,6 @@ const APP_ACTION_TOOL_ALIASES: ReadonlySet<string> = new Set([
   legacyMcpToolName('LoadDeferredTools'),
   legacyCodexToolName('load_deferred_tools'),
   'LoadDeferredTools',
-  legacyMcpToolName('GetCodeGraphContext'),
-  legacyCodexToolName('get_code_graph_context'),
-  'GetCodeGraphContext',
-  legacyMcpToolName('BuildOrUpdateCodeGraph'),
-  legacyCodexToolName('build_or_update_code_graph'),
-  'BuildOrUpdateCodeGraph',
-  legacyMcpToolName('QueryCodeGraph'),
-  legacyCodexToolName('query_code_graph'),
-  'QueryCodeGraph',
-  legacyMcpToolName('SearchCodeGraph'),
-  legacyCodexToolName('search_code_graph'),
-  'SearchCodeGraph',
-  legacyMcpToolName('ExplainCodeSymbol'),
-  legacyCodexToolName('explain_code_symbol'),
-  'ExplainCodeSymbol',
-  legacyMcpToolName('GetImpactRadius'),
-  legacyCodexToolName('get_impact_radius'),
-  'GetImpactRadius',
-  legacyMcpToolName('DetectChangedSymbols'),
-  legacyCodexToolName('detect_changed_symbols'),
-  'DetectChangedSymbols',
-  legacyMcpToolName('CompareChangeImpact'),
-  legacyCodexToolName('compare_change_impact'),
-  'CompareChangeImpact',
-  legacyMcpToolName('GetReviewContext'),
-  legacyCodexToolName('get_review_context'),
-  'GetReviewContext',
   legacyMcpToolName('AddFeedEntry'),
   legacyCodexToolName('add_feed_entry'),
   legacyCursorToolTitle('AddFeedEntry'),
@@ -387,7 +303,6 @@ const APP_ACTION_TOOL_ALIASES: ReadonlySet<string> = new Set([
   legacyCodexToolName('update_feed_entry'),
   legacyCursorToolTitle('UpdateFeedEntry'),
   'UpdateFeedEntry',
-  // The Agent Ledger tools' names before they took the Feed's.
   legacyMcpToolName('AddLedgerEntry'),
   legacyCodexToolName('add_ledger_entry'),
   legacyCursorToolTitle('AddLedgerEntry'),
@@ -450,19 +365,9 @@ const APP_MCP_DISPLAY_TO_CAPABILITY: ReadonlyMap<
   ['StartBranchedAgent', 'start_branched_agent'],
   ['SearchDeferredTools', 'search_deferred_tools'],
   ['LoadDeferredTools', 'load_deferred_tools'],
-  ['GetCodeGraphContext', 'get_code_graph_context'],
-  ['BuildOrUpdateCodeGraph', 'build_or_update_code_graph'],
-  ['QueryCodeGraph', 'query_code_graph'],
-  ['SearchCodeGraph', 'search_code_graph'],
-  ['ExplainCodeSymbol', 'explain_code_symbol'],
-  ['GetImpactRadius', 'get_impact_radius'],
-  ['DetectChangedSymbols', 'detect_changed_symbols'],
-  ['CompareChangeImpact', 'compare_change_impact'],
-  ['GetReviewContext', 'get_review_context'],
   ['AddFeedEntry', 'add_ledger_entry'],
   ['SearchFeedEntries', 'search_ledger_entries'],
   ['UpdateFeedEntry', 'update_ledger_entry'],
-  // The Agent Ledger tools' names before they took the Feed's.
   ['AddLedgerEntry', 'add_ledger_entry'],
   ['SearchLedgerEntries', 'search_ledger_entries'],
   ['UpdateLedgerEntry', 'update_ledger_entry'],
@@ -517,19 +422,9 @@ const APP_CODEX_SUFFIX_TO_CAPABILITY: ReadonlyMap<
   ['search_deferred_tools', 'search_deferred_tools'],
   ['load_deferred_tools', 'load_deferred_tools'],
   ['immediate_turn_restart', 'immediate_turn_restart'],
-  ['get_code_graph_context', 'get_code_graph_context'],
-  ['build_or_update_code_graph', 'build_or_update_code_graph'],
-  ['query_code_graph', 'query_code_graph'],
-  ['search_code_graph', 'search_code_graph'],
-  ['explain_code_symbol', 'explain_code_symbol'],
-  ['get_impact_radius', 'get_impact_radius'],
-  ['detect_changed_symbols', 'detect_changed_symbols'],
-  ['compare_change_impact', 'compare_change_impact'],
-  ['get_review_context', 'get_review_context'],
   ['add_feed_entry', 'add_ledger_entry'],
   ['search_feed_entries', 'search_ledger_entries'],
   ['update_feed_entry', 'update_ledger_entry'],
-  // The Agent Ledger tools' suffixes before they took the Feed's.
   ['add_ledger_entry', 'add_ledger_entry'],
   ['search_ledger_entries', 'search_ledger_entries'],
   ['update_ledger_entry', 'update_ledger_entry'],
@@ -546,13 +441,6 @@ function isTrustedImmediateTurnRestartToolName(
   );
 }
 
-/**
- * The Agent Ledger tools. Every surface records into the same Ledger, so a
- * Ledger call renders the same wherever it ran: App Advisor's names for them
- * fold into this app-tool Ledger UX rather than the `app-advisor` family (as
- * the watcher tools keep their `watcher` family there), and so does the
- * pinned Cursor CLI's `"<namespace>: <DisplayName>"` title for them.
- */
 const LEDGER_CAPABILITIES: ReadonlySet<AppInjectedCapability> = new Set([
   'add_ledger_entry',
   'search_ledger_entries',
@@ -574,11 +462,6 @@ const APP_ADVISOR_MEMORY_CAPABILITIES: ReadonlySet<AppInjectedCapability> =
     'read_memory',
   ]);
 
-/**
- * The shared capability an Orchestrator tool name shows as: the Ledger tools,
- * and a Bot chat's memory tools (BOTS-25 phase 02c), display as they do
- * everywhere else.
- */
 function asAppAdvisorSharedCapability(
   capability: AppInjectedCapability | undefined,
 ): AppInjectedCapability | null {
@@ -590,11 +473,6 @@ function asAppAdvisorSharedCapability(
   );
 }
 
-/**
- * A Cursor title for a Ledger tool on the host's own MCP server. The default
- * namespace's titles are exact aliases; a branded namespace folds only when it
- * is the one the host trusts, so another server's same-named tool does not.
- */
 function getTrustedCursorTitleLedgerCapability(
   toolName: string,
   scope?: ToolDisplayScope,
@@ -615,9 +493,6 @@ function getBrandedAppCapability(
   toolName: string,
   scope?: ToolDisplayScope,
 ): AppInjectedCapability | null {
-  // Cursor persists the MCP title (`<server>: PreviewVisual`) rather than its
-  // provider-native name. Treat ambiguous titles conservatively: hiding an
-  // unrelated tool's HTML is safer than exposing a preview document in a row.
   if (/^[^:]+: PreviewVisual$/.test(toolName)) return 'preview_visual';
   const mcpMatch = toolName.match(/^mcp__(.+)__(.+)$/);
   if (mcpMatch) {
@@ -643,7 +518,7 @@ function getBrandedAppCapability(
   }
 
   const codexMatch = toolName.match(
-    /^(.+?)_(ask_user_question|get_script_output|spawn_delegate|watch_delegates|get_delegate_output|wait_delegates|inspect_delegate|list_delegates|stop_delegate|manage_delegate_worktree|message_delegate|request_steering|manage_delegate|set_chat_auto_archive|set_auto_archive|set_work_entry_auto_delete|set_base_branch|start_forked_agent|start_branched_agent|archive_chat|show_files|show_capabilities|show_visual|preview_visual|get_file_comments|respond_to_file_comment|search_actions|dispatch_action|get_git_preferences|save_memory|search_memory|search_chats|read_chat_excerpt|read_memory|read_pipeline_yaml|search_watchers|setup_watchers|watch_github_items|get_github_pull_request_status|watch_command|schedule_wakeup|delete_watchers|search_deferred_tools|load_deferred_tools|immediate_turn_restart|get_code_graph_context|build_or_update_code_graph|query_code_graph|search_code_graph|explain_code_symbol|get_impact_radius|detect_changed_symbols|compare_change_impact|get_review_context|add_feed_entry|search_feed_entries|update_feed_entry|add_ledger_entry|search_ledger_entries|update_ledger_entry)$/,
+    /^(.+?)_(ask_user_question|get_script_output|spawn_delegate|watch_delegates|get_delegate_output|wait_delegates|inspect_delegate|list_delegates|stop_delegate|manage_delegate_worktree|message_delegate|request_steering|manage_delegate|set_chat_auto_archive|set_auto_archive|set_work_entry_auto_delete|set_base_branch|start_forked_agent|start_branched_agent|archive_chat|show_files|show_capabilities|show_visual|preview_visual|get_file_comments|respond_to_file_comment|search_actions|dispatch_action|get_git_preferences|save_memory|search_memory|search_chats|read_chat_excerpt|read_memory|read_pipeline_yaml|search_watchers|setup_watchers|watch_github_items|get_github_pull_request_status|watch_command|schedule_wakeup|delete_watchers|search_deferred_tools|load_deferred_tools|immediate_turn_restart|add_feed_entry|search_feed_entries|update_feed_entry|add_ledger_entry|search_ledger_entries|update_ledger_entry)$/,
   );
   if (codexMatch) {
     const namespace = codexMatch[1];
@@ -707,13 +582,6 @@ export function isSetAutoArchiveToolName(
   );
 }
 
-/**
- * Brand-agnostic recognizer for the plan-explore "Plan" tool family. Matches
- * the plan-comment tools (RespondToComment, GetPlanComments) and their
- * code-review counterpart (GetReviewComments, which reuses RespondToComment
- * for replies) across Claude MCP display names and Codex dynamic-tool names
- * by suffix so they all share the plan icon.
- */
 export function isPlanToolName(name: string | null | undefined): boolean {
   return (
     typeof name === 'string' &&
@@ -736,9 +604,6 @@ export function isAppActionToolName(
   if (APP_ACTION_TOOL_ALIASES.has(toolName)) {
     return true;
   }
-  // Every app capability except the two with their own dedicated families.
-  // A hand-kept list here once dropped ShowFiles and the file-comment tools,
-  // so non-default brands rendered them as generic MCP calls.
   const capability = getBrandedAppCapability(toolName, scope);
   return (
     capability !== null &&
@@ -767,10 +632,6 @@ function isShowVisualToolName(
   );
 }
 
-/**
- * The input a tool row may show. A visual's HTML can be hundreds of
- * kilobytes, so its row shows only the title, never the document.
- */
 export function getToolRowInput(
   toolName: string,
   input: string,
@@ -791,9 +652,7 @@ export function getToolRowInput(
             : '';
         return `${width}px${appearance}`;
       }
-    } catch {
-      // Never show the HTML even when input is malformed.
-    }
+    } catch {}
     return '';
   }
   if (!isShowVisualToolName(toolName, scope)) return input;
@@ -806,24 +665,9 @@ export function getToolRowInput(
       typeof parsed.title === 'string'
     )
       return parsed.title;
-  } catch {
-    // Malformed input never falls back to the raw document.
-  }
+  } catch {}
   return '';
 }
-
-// ---------------------------------------------------------------------------
-// App Advisor tool alias detection
-//
-// The App Advisor exposes capabilities through the local Canopy assistant
-// runtime. Most providers' raw tool names are folded into a single
-// 'app-advisor' family for icon dispatch and into per-capability renderers
-// below; watcher tools are routed to the dedicated 'watcher' family, and the
-// Agent Ledger tools to the app-tool Ledger UX (`LEDGER_CAPABILITIES`), so
-// they never match here. Names are hardcoded here to keep `@canopy/ui-shared`
-// dependency-free; the source of truth is
-// `packages/desktop-shared/src/lib/app-advisor-tools.ts`.
-// ---------------------------------------------------------------------------
 
 type AppAdvisorCapability =
   | 'ask_user_question'
@@ -880,15 +724,6 @@ type CanopyActionCapability =
   | 'search_deferred_tools'
   | 'load_deferred_tools'
   | 'immediate_turn_restart'
-  | 'get_code_graph_context'
-  | 'build_or_update_code_graph'
-  | 'query_code_graph'
-  | 'search_code_graph'
-  | 'explain_code_symbol'
-  | 'get_impact_radius'
-  | 'detect_changed_symbols'
-  | 'compare_change_impact'
-  | 'get_review_context'
   | 'add_ledger_entry'
   | 'search_ledger_entries'
   | 'update_ledger_entry';
@@ -1020,13 +855,6 @@ function getAppAdvisorCapability(
   return null;
 }
 
-// ---------------------------------------------------------------------------
-// Pipeline Editor assistant tools (embedded pipeline-editor chat). Clean
-// display names + the pipeline icon, mirroring the App Advisor treatment.
-// `AskUserQuestion` is intentionally excluded so it folds into the shared
-// ask-user family/card instead of a pipeline chip.
-// ---------------------------------------------------------------------------
-
 type PipelineEditorCapability =
   | 'list'
   | 'open'
@@ -1121,7 +949,6 @@ const APP_ACTION_TOOL_NAME_TO_CAPABILITY: ReadonlyMap<
   ['ShowFiles', 'show_files'],
   ['ShowCapabilities', 'show_capabilities'],
   ['SetWorkEntryAutoDelete', 'set_work_entry_auto_delete'],
-  // Orchestrator's targeted variant renders the same row.
   ['SetProjectWorkEntryAutoDelete', 'set_work_entry_auto_delete'],
   ['ShowVisual', 'show_visual'],
   ['PreviewVisual', 'preview_visual'],
@@ -1189,36 +1016,6 @@ const APP_ACTION_TOOL_NAME_TO_CAPABILITY: ReadonlyMap<
   [legacyMcpToolName('LoadDeferredTools'), 'load_deferred_tools'],
   [legacyCodexToolName('load_deferred_tools'), 'load_deferred_tools'],
   ['LoadDeferredTools', 'load_deferred_tools'],
-  [legacyMcpToolName('GetCodeGraphContext'), 'get_code_graph_context'],
-  [legacyCodexToolName('get_code_graph_context'), 'get_code_graph_context'],
-  ['GetCodeGraphContext', 'get_code_graph_context'],
-  [legacyMcpToolName('BuildOrUpdateCodeGraph'), 'build_or_update_code_graph'],
-  [
-    legacyCodexToolName('build_or_update_code_graph'),
-    'build_or_update_code_graph',
-  ],
-  ['BuildOrUpdateCodeGraph', 'build_or_update_code_graph'],
-  [legacyMcpToolName('QueryCodeGraph'), 'query_code_graph'],
-  [legacyCodexToolName('query_code_graph'), 'query_code_graph'],
-  ['QueryCodeGraph', 'query_code_graph'],
-  [legacyMcpToolName('SearchCodeGraph'), 'search_code_graph'],
-  [legacyCodexToolName('search_code_graph'), 'search_code_graph'],
-  ['SearchCodeGraph', 'search_code_graph'],
-  [legacyMcpToolName('ExplainCodeSymbol'), 'explain_code_symbol'],
-  [legacyCodexToolName('explain_code_symbol'), 'explain_code_symbol'],
-  ['ExplainCodeSymbol', 'explain_code_symbol'],
-  [legacyMcpToolName('GetImpactRadius'), 'get_impact_radius'],
-  [legacyCodexToolName('get_impact_radius'), 'get_impact_radius'],
-  ['GetImpactRadius', 'get_impact_radius'],
-  [legacyMcpToolName('DetectChangedSymbols'), 'detect_changed_symbols'],
-  [legacyCodexToolName('detect_changed_symbols'), 'detect_changed_symbols'],
-  ['DetectChangedSymbols', 'detect_changed_symbols'],
-  [legacyMcpToolName('CompareChangeImpact'), 'compare_change_impact'],
-  [legacyCodexToolName('compare_change_impact'), 'compare_change_impact'],
-  ['CompareChangeImpact', 'compare_change_impact'],
-  [legacyMcpToolName('GetReviewContext'), 'get_review_context'],
-  [legacyCodexToolName('get_review_context'), 'get_review_context'],
-  ['GetReviewContext', 'get_review_context'],
   [legacyMcpToolName('AddFeedEntry'), 'add_ledger_entry'],
   [legacyCodexToolName('add_feed_entry'), 'add_ledger_entry'],
   [legacyCursorToolTitle('AddFeedEntry'), 'add_ledger_entry'],
@@ -1231,7 +1028,6 @@ const APP_ACTION_TOOL_NAME_TO_CAPABILITY: ReadonlyMap<
   [legacyCodexToolName('update_feed_entry'), 'update_ledger_entry'],
   [legacyCursorToolTitle('UpdateFeedEntry'), 'update_ledger_entry'],
   ['UpdateFeedEntry', 'update_ledger_entry'],
-  // The Agent Ledger tools' names before they took the Feed's.
   [legacyMcpToolName('AddLedgerEntry'), 'add_ledger_entry'],
   [legacyCodexToolName('add_ledger_entry'), 'add_ledger_entry'],
   [legacyCursorToolTitle('AddLedgerEntry'), 'add_ledger_entry'],
@@ -1246,46 +1042,6 @@ const APP_ACTION_TOOL_NAME_TO_CAPABILITY: ReadonlyMap<
   ['UpdateLedgerEntry', 'update_ledger_entry'],
 ]);
 
-/**
- * Code-graph capabilities — the subset of app-action tools that read/build the
- * per-worktree code graph. They share the dedicated `graph` tool family so
- * every code-graph surface (tool block, collapsed-turn summary chip, worktree
- * build indicator) renders the same `GraphIcon`.
- */
-const CODE_GRAPH_CAPABILITIES: ReadonlySet<AppInjectedCapability> = new Set([
-  'get_code_graph_context',
-  'build_or_update_code_graph',
-  'query_code_graph',
-  'search_code_graph',
-  'explain_code_symbol',
-  'get_impact_radius',
-  'detect_changed_symbols',
-  'compare_change_impact',
-  'get_review_context',
-]);
-
-/**
- * True when the raw tool name is one of the code-graph capabilities across any
- * provider naming (Claude MCP display, Codex suffix, or bare display name).
- * Drives the dedicated `graph` tool family + `GraphIcon` dispatch.
- */
-export function isCodeGraphToolName(
-  toolName: string | null | undefined,
-  scope?: ToolDisplayScope,
-): boolean {
-  if (typeof toolName !== 'string') {
-    return false;
-  }
-  const capability =
-    APP_ACTION_TOOL_NAME_TO_CAPABILITY.get(toolName) ??
-    getBrandedAppCapability(toolName, scope);
-  return capability != null && CODE_GRAPH_CAPABILITIES.has(capability);
-}
-
-/**
- * The app's DispatchAction tool, from the Orchestrator or a project agent, in
- * any provider's naming (CAN-8133: the Bot proposal card reads its action).
- */
 export function isDispatchActionToolName(
   toolName: string | null | undefined,
   scope?: ToolDisplayScope,
@@ -1330,52 +1086,22 @@ function isWatcherToolName(toolName: string): boolean {
   );
 }
 
-// ---------------------------------------------------------------------------
-// Small JSX helpers shared across renderers
-// ---------------------------------------------------------------------------
-
 function baseName(path: string): string {
   return path.split(/[\\/]/).pop() || path;
 }
 
-/**
- * Compact a code-graph symbol/file target for display. Graph targets use the
- * `path/to/file.ts::Parent.name` qualified form; keep the symbol suffix intact
- * but shorten the file portion to its basename so the label stays readable.
- * A bare file path collapses to its basename.
- */
-function shortenGraphTarget(target: string): string {
-  const trimmed = target.trim();
-  const sepIndex = trimmed.indexOf('::');
-  if (sepIndex >= 0) {
-    const filePart = trimmed.slice(0, sepIndex);
-    const symbolPart = trimmed.slice(sepIndex + 2);
-    return `${baseName(filePart)}::${symbolPart}`;
-  }
-  return baseName(trimmed);
-}
-
-// The clean chat look draws every detail the same way: the row's own font
-// and size, with no chip or code font. A file name or pattern is part of the
-// sentence ("Read icons.ts"); only side notes take the tertiary ink.
 const CLEAN_DETAIL_CLASS = 'fg-tertiary';
 
 function CodeChunk({ children }: { children: ReactNode }): JSX.Element {
-  // Chat detail `detailed`: the target in a code badge.
   const badges = useStepBadges();
   if (badges) return <StepBadge>{children}</StepBadge>;
   return <span>{children}</span>;
 }
 
-/** Stable action words; status belongs to the row, not its label. */
 function ToolVerb({ clean }: { clean: string }): JSX.Element {
   return <>{clean}</>;
 }
 
-/**
- * Shell calls show the provider description followed by the same command
- * badge as undescribed calls. Expanded details retain the full command.
- */
 function ShellLabel({
   command,
   description,
@@ -1385,10 +1111,6 @@ function ShellLabel({
   description?: string;
 }): JSX.Element {
   const tense = useStepTense();
-  // What it did, then the command as the row's lighter detail: the
-  // agent's own description when it gave one, else "Ran a command" in the
-  // step's tense. A blocked or interrupted command, or one outside a step,
-  // never claims it ran.
   const words =
     description ??
     (tense === 'running'
@@ -1409,8 +1131,6 @@ function ShellLabel({
 }
 
 function MutedSnippet({ children }: { children: ReactNode }): JSX.Element {
-  // The step row's detail spacing (6px), so a snippet in a label sits where
-  // a row's own detail would. In the badge line it shrinks and ends in "…".
   const badges = useStepBadges();
   return (
     <span
@@ -1439,16 +1159,6 @@ function isParsedInput(value: unknown): value is ParsedInput {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-/**
- * Convert a Canopy-style tool identifier to a human-friendly label. Splits on
- * `.` to separate the prefix from the tool name, replaces `_` and `-` with
- * spaces, and capitalizes each word. The prefix and tool name are joined with
- * ` - `. Examples:
- *
- *   `chat.send_message`     → `Chat - Send Message`
- *   `pipeline.open_editor`  → `Pipeline - Open Editor`
- *   `tool_without_prefix`   → `Tool Without Prefix`
- */
 export function prettifyToolName(name: string): string {
   const capitalizeWords = (segment: string): string =>
     segment
@@ -1472,17 +1182,6 @@ function truncate(text: string, max: number): string {
   return text.length > max ? text.slice(0, max) + '…' : text;
 }
 
-// ---------------------------------------------------------------------------
-// Predicate-based renderers (Canopy-injected ask-user / script-output, plus
-// Codex built-in `request_user_input`). These run before exact-name matchers
-// so the alias helpers stay the single source of truth.
-// ---------------------------------------------------------------------------
-
-/**
- * One answer summary per answered question, in question order, joined for the
- * collapsed ask-user row. Uses the display-safe answers only: secret freeform
- * text stays `[hidden]`, the same as in the answers block.
- */
 export function askUserQuestionAnswerSummary(
   answers: readonly AnsweredQuestionDisplay[],
 ): string {
@@ -1497,12 +1196,6 @@ export function askUserQuestionAnswerSummary(
     .join(', ');
 }
 
-/**
- * Collapsed-row label for every ask-user row on desktop and web:
- * `Asked you 1 question`, or `Asked you 1 question · <answers>` once answered.
- * Only the combined answer suffix is truncated; the answers block keeps the
- * full text.
- */
 export function askUserQuestionRowLabel({
   count,
   answers,
@@ -1524,22 +1217,6 @@ export function askUserQuestionRowLabel({
       )}
     </>
   );
-}
-
-/** Question count of a serialized ask-user input; 0 when malformed. */
-export function askUserQuestionCount(input: string | undefined): number {
-  if (!input) return 0;
-  try {
-    const parsed: unknown = JSON.parse(input);
-    return parsed &&
-      typeof parsed === 'object' &&
-      'questions' in parsed &&
-      Array.isArray(parsed.questions)
-      ? parsed.questions.length
-      : 0;
-  } catch {
-    return 0;
-  }
 }
 
 const renderAskUserQuestion: ToolDisplayRenderer = (parsed) => {
@@ -1658,23 +1335,12 @@ const renderPlanTool: ToolDisplayRenderer = (
   toolName,
   scope,
 ) => {
-  // The plan-explore "Plan" family covers the two comment tools. Surface what
-  // the call actually does (reply vs read, target thread, resolve) instead of a
-  // bare "Plan" label.
   const isRespond =
     /RespondToComment$/.test(toolName) || /respond_to_comment$/.test(toolName);
-  // GetReviewComments is the code-review counterpart of GetPlanComments; render
-  // review-flavored copy so the label reads "Read review comments" there. Its
-  // name alone distinguishes it, but `RespondToComment` is the same tool name
-  // in both surfaces, so the host-provided `scope.isCodeReview` hint (see
-  // `ToolDisplayScope`) is what lets a reply call pick up the review icon.
   const isReview =
     /GetReviewComments$/.test(toolName) ||
     /get_review_comments$/.test(toolName) ||
     scope?.isCodeReview === true;
-  // Code Review chats get the code-brackets glyph; Plan Explore chats (and
-  // any host that can't thread chat scope, e.g. the Portal web renderer)
-  // keep the neutral Plan icon.
   const icon = isReview ? <CodeBracketsIcon /> : <PlanModeIcon />;
   const threadId = asString(parsed.threadId);
   const shortThread = threadId.length > 8 ? threadId.slice(0, 8) : threadId;
@@ -1706,13 +1372,6 @@ const renderPlanTool: ToolDisplayRenderer = (
     ),
   };
 };
-
-// ---------------------------------------------------------------------------
-// App Advisor renderers — one per capability. The label is rendered next to
-// the AppAdvisorIcon (dispatched via `getToolFamilyFromName` → 'app-advisor'),
-// so callers see "Ask user", "Dispatch chat.send_message", etc. instead of
-// raw provider tool names like `mcp__canopy_app_advisor__DispatchAction`.
-// ---------------------------------------------------------------------------
 
 const renderAppAdvisorAskUser: ToolDisplayRenderer = (parsed) => {
   const questions = Array.isArray(parsed.questions) ? parsed.questions : [];
@@ -2145,7 +1804,6 @@ const renderAppSetupWatchers: ToolDisplayRenderer = (parsed) => {
   };
 };
 
-/** Compact `owner/repository#number` label for a pull request watch item. */
 function pullRequestItemLabel(
   item: unknown,
   defaultRepository: string,
@@ -2348,7 +2006,7 @@ const renderAppAdvisorTool: ToolDisplayRenderer = (parsed, input, toolName) => {
       toolName,
     );
   }
-  return { icon: <WrenchIcon />, label: ORCHESTRATOR_LABEL };
+  return { icon: <WrenchIcon />, label: 'Bots' };
 };
 
 const renderPipelineEditorList: ToolDisplayRenderer = () => ({
@@ -2507,145 +2165,6 @@ const renderPipelineEditorTool: ToolDisplayRenderer = (
   return { icon: <PipelineIcon />, label: 'Workflow editor' };
 };
 
-const renderGetCodeGraphContext: ToolDisplayRenderer = () => ({
-  icon: <GraphIcon />,
-  label: 'Code Graph context',
-});
-
-const renderBuildOrUpdateCodeGraph: ToolDisplayRenderer = () => ({
-  icon: <GraphIcon />,
-  label: 'Build Code Graph',
-});
-
-const renderQueryCodeGraph: ToolDisplayRenderer = (parsed) => {
-  const mode = asString(parsed.mode);
-  const target = asString(parsed.target);
-  return {
-    icon: <GraphIcon />,
-    label: (
-      <>
-        Query Code Graph
-        {mode && <MutedSnippet>{mode}</MutedSnippet>}
-        {target && (
-          <>
-            {' '}
-            <CodeChunk>{shortenGraphTarget(target)}</CodeChunk>
-          </>
-        )}
-      </>
-    ),
-  };
-};
-
-const renderSearchCodeGraph: ToolDisplayRenderer = (parsed) => {
-  const query = asString(parsed.query);
-  return {
-    icon: <GraphIcon />,
-    label: query ? (
-      <>
-        Search Code Graph <CodeChunk>{truncate(query, 60)}</CodeChunk>
-      </>
-    ) : (
-      'Search Code Graph'
-    ),
-  };
-};
-
-const renderExplainCodeSymbol: ToolDisplayRenderer = (parsed) => {
-  const qualifiedName = asString(parsed.qualifiedName);
-  return {
-    icon: <GraphIcon />,
-    label: qualifiedName ? (
-      <>
-        Explain symbol{' '}
-        <CodeChunk>{shortenGraphTarget(qualifiedName)}</CodeChunk>
-      </>
-    ) : (
-      'Explain symbol'
-    ),
-  };
-};
-
-const renderGetImpactRadius: ToolDisplayRenderer = (parsed) => {
-  const target = asString(parsed.target);
-  const maxDepth = asNumberLabel(parsed.maxDepth);
-  return {
-    icon: <GraphIcon />,
-    label: target ? (
-      <>
-        Impact radius <CodeChunk>{shortenGraphTarget(target)}</CodeChunk>
-        {maxDepth && <MutedSnippet>{`depth ${maxDepth}`}</MutedSnippet>}
-      </>
-    ) : (
-      'Impact radius'
-    ),
-  };
-};
-
-const renderDetectChangedSymbols: ToolDisplayRenderer = (parsed) => {
-  const baseRef = asString(parsed.baseRef);
-  return {
-    icon: <GraphIcon />,
-    label: (
-      <>
-        Detect changed symbols
-        {baseRef && (
-          <>
-            {' '}
-            vs <CodeChunk>{baseRef}</CodeChunk>
-          </>
-        )}
-      </>
-    ),
-  };
-};
-
-const renderCompareChangeImpact: ToolDisplayRenderer = (parsed) => {
-  const baseRef = asString(parsed.baseRef);
-  const maxDepth = asNumberLabel(parsed.maxDepth);
-  return {
-    icon: <GraphIcon />,
-    label: (
-      <>
-        Compare change impact
-        {baseRef && (
-          <>
-            {' '}
-            vs <CodeChunk>{baseRef}</CodeChunk>
-          </>
-        )}
-        {maxDepth && <MutedSnippet>{`depth ${maxDepth}`}</MutedSnippet>}
-      </>
-    ),
-  };
-};
-
-const renderGetReviewContext: ToolDisplayRenderer = (parsed) => {
-  const baseRef = asString(parsed.baseRef);
-  return {
-    icon: <GraphIcon />,
-    label: (
-      <>
-        Review context
-        {baseRef && (
-          <>
-            {' '}
-            vs <CodeChunk>{baseRef}</CodeChunk>
-          </>
-        )}
-      </>
-    ),
-  };
-};
-
-// ---------------------------------------------------------------------------
-// Ledger renderers — Add/Search/Update share the generic `WrenchIcon` and
-// fold into the `canopy` family/turn-summary bucket, mirroring the local
-// memory tools (SaveMemory/SearchMemory/ReadMemory) rather than the larger
-// watcher/code-graph tool groups: three tools performing CRUD-style
-// operations on structured records, not a distinct interaction surface.
-// ---------------------------------------------------------------------------
-
 const renderAddLedgerEntry: ToolDisplayRenderer = (parsed) => {
   const title = asString(parsed.title);
   return {
@@ -2790,15 +2309,6 @@ const APP_ACTION_RENDERERS: Record<
   search_deferred_tools: renderSearchDeferredTools,
   load_deferred_tools: renderLoadDeferredTools,
   immediate_turn_restart: renderImmediateTurnRestart,
-  get_code_graph_context: renderGetCodeGraphContext,
-  build_or_update_code_graph: renderBuildOrUpdateCodeGraph,
-  query_code_graph: renderQueryCodeGraph,
-  search_code_graph: renderSearchCodeGraph,
-  explain_code_symbol: renderExplainCodeSymbol,
-  get_impact_radius: renderGetImpactRadius,
-  detect_changed_symbols: renderDetectChangedSymbols,
-  compare_change_impact: renderCompareChangeImpact,
-  get_review_context: renderGetReviewContext,
   add_ledger_entry: renderAddLedgerEntry,
   search_ledger_entries: renderSearchLedgerEntries,
   update_ledger_entry: renderUpdateLedgerEntry,
@@ -2850,15 +2360,12 @@ const renderAppActionTool: ToolDisplayRenderer = (
       return { icon: <WrenchIcon />, label: 'App' };
     }
     const rendered = APP_ACTION_RENDERERS[capability](parsed, input, toolName);
-    // Watchers keep their AppAdvisorWatcherIcon and code-graph tools keep their
-    // GraphIcon; every other app-action tool folds into the neutral app icon.
     return capability === 'search_watchers' ||
       capability === 'setup_watchers' ||
       capability === 'watch_github_items' ||
       capability === 'watch_command' ||
       capability === 'schedule_wakeup' ||
-      capability === 'delete_watchers' ||
-      CODE_GRAPH_CAPABILITIES.has(capability)
+      capability === 'delete_watchers'
       ? rendered
       : { ...rendered, icon: <WrenchIcon /> };
   }
@@ -2898,10 +2405,6 @@ const PREDICATE_MATCHERS: ToolDisplayMatcher[] = [
   { match: isSetAutoArchiveToolName, render: renderSetAutoArchive },
   { match: isPlanToolName, render: renderPlanTool },
 ];
-
-// ---------------------------------------------------------------------------
-// Per-tool renderers (file ops, shell, search, web, task management, agents)
-// ---------------------------------------------------------------------------
 
 const renderRead: ToolDisplayRenderer = (parsed) => {
   const filePath = asString(parsed.file_path ?? parsed.filePath);
@@ -2980,9 +2483,6 @@ const renderEdit: ToolDisplayRenderer = (parsed) => {
   };
 };
 
-// Shared by `Bash` (POSIX) and `PowerShell` (the Windows shell tool Claude
-// exposes instead of Bash). Both take the same `{ command, description }`
-// input, so only the no-description heading differs.
 const renderBash: ToolDisplayRenderer = (parsed, input, toolName) => {
   const command = unwrapShellWrappedCommand(
     asString(parsed.command ?? parsed.cmd) || readShellCommandInput(input),
@@ -3296,7 +2796,6 @@ const renderScheduleWakeup: ToolDisplayRenderer = (parsed) => {
   };
 };
 
-// Claude's own scheduler: a prompt the session runs on a cron schedule.
 const renderCronCreate: ToolDisplayRenderer = (parsed) => {
   const cron = asString(parsed.cron);
   const prompt = asString(parsed.prompt);
@@ -3372,10 +2871,6 @@ const renderWorkflow: ToolDisplayRenderer = (parsed) => {
   };
 };
 
-// Agent-to-agent message (Claude Agent SDK `SendMessage`). The raw input
-// carries `{ to, summary, message }`, where `to` is the recipient agent id.
-// Hosts that can resolve that id to a friendly agent name pass it through
-// `resolvedRecipient`; otherwise the raw id is shown as a fallback.
 function buildSendMessageInfo(
   parsed: ParsedInput,
   resolvedRecipient?: string,
@@ -3402,12 +2897,6 @@ function buildSendMessageInfo(
 const renderSendMessage: ToolDisplayRenderer = (parsed) =>
   buildSendMessageInfo(parsed);
 
-/**
- * Resolve the `SendMessage` display `{ icon, label }` with an optional
- * host-resolved recipient name. Hosts that can map the raw `to` agent id to a
- * friendly agent/task name (e.g. the desktop transcript) pass it here; the
- * generic registry path (`getToolDisplayInfo`) falls back to the raw id.
- */
 export function getSendMessageDisplayInfo(
   input: string,
   resolvedRecipient?: string,
@@ -3418,9 +2907,7 @@ export function getSendMessageDisplayInfo(
     if (isParsedInput(parsedInput)) {
       parsed = parsedInput;
     }
-  } catch {
-    // input may not be valid JSON
-  }
+  } catch {}
   return buildSendMessageInfo(parsed, resolvedRecipient);
 }
 
@@ -3429,9 +2916,6 @@ const renderListMcpResources: ToolDisplayRenderer = () => ({
   label: 'List MCP servers',
 });
 
-// Exact-name lookup. Aliases that share a renderer are listed once per name
-// so the registry stays the single source of truth for which names are
-// recognised.
 const NAME_RENDERERS: Record<string, ToolDisplayRenderer> = {
   ClaudeModelChange: renderClaudeModelChange,
   Read: renderRead,
@@ -3504,18 +2988,12 @@ function readShellCommandInput(input: string): string {
   }
 }
 
-/** Shell tool names a Codex harness reports for its command executions. */
 const CODEX_SHELL_TOOL_NAMES: ReadonlySet<string> = new Set([
   'bash',
   'exec_command',
   'shell',
 ]);
 
-/**
- * A Codex harness tool call in the shape desktop's Codex transcript records
- * it: a shell call becomes the `command` row whose input is the command, so
- * every host labels it "Command". Any other call is returned unchanged.
- */
 export function codexToolCall(
   toolName: string,
   input: string,
@@ -3552,12 +3030,6 @@ function normalizeCloudToolDisplay(
   return { toolName: canonicalName, input };
 }
 
-/**
- * A tool call's input as people read it, for the clean chat look's expanded
- * row: a shell call shows just its command, and other JSON input shows one
- * `name: value` line per field instead of raw JSON. Anything that isn't a
- * JSON object is shown as it is.
- */
 export function readableToolInput(toolName: string, input: string): string {
   const { toolName: canonical, input: canonicalInput } =
     normalizeCloudToolDisplay(toolName, input);
@@ -3587,19 +3059,8 @@ export function readableToolInput(toolName: string, input: string): string {
     .join('\n');
 }
 
-/**
- * The longest one-line command a shell row is taken to show whole, even in a
- * 320px panel. Longer commands may be cut short by the row's ellipsis, so the
- * opened row repeats them.
- */
 const ROW_COMMAND_MAX_LENGTH = 32;
 
-/**
- * Whether a tool's row already shows its whole input, so its opened body
- * need not repeat it: a short one-line shell command with no description.
- * A described command sits after its description and is often cut short, so
- * its opened body keeps it.
- */
 export function toolRowShowsWholeInput(
   toolName: string,
   input: string,
@@ -3616,23 +3077,12 @@ export function toolRowShowsWholeInput(
   try {
     const parsedInput: unknown = JSON.parse(input);
     if (isParsedInput(parsedInput)) parsed = parsedInput;
-  } catch {
-    // input may be a bare command rather than JSON
-  }
+  } catch {}
   if (asString(parsed.description).trim() !== '') return false;
   const command = readableToolInput(toolName, input);
   return !command.includes('\n') && command.length <= ROW_COMMAND_MAX_LENGTH;
 }
 
-// ---------------------------------------------------------------------------
-// Public entry point
-// ---------------------------------------------------------------------------
-
-/**
- * Resolve a tool name + raw input string to a rich display `{ icon, label }`.
- * The label is a React fragment that may contain inline code chunks for the
- * filename/command/pattern parameters surfaced for that tool family.
- */
 export function getToolDisplayInfo(
   rawToolName: string,
   rawInput: string,
@@ -3660,9 +3110,7 @@ export function getToolDisplayInfo(
     if (isParsedInput(parsedInput)) {
       parsed = parsedInput;
     }
-  } catch {
-    // input may not be valid JSON
-  }
+  } catch {}
 
   for (const matcher of PREDICATE_MATCHERS) {
     if (matcher.match(toolName, scope)) {
@@ -3691,12 +3139,6 @@ export function getToolDisplayInfo(
 
   return { icon: <WrenchIcon />, label: prettifyToolName(toolName) };
 }
-
-// ---------------------------------------------------------------------------
-// Tool family dispatch — used when feeding the shared `ToolCallCard` from the
-// hosts (desktop wrapper + web message-renderer). Keeps the icon dispatch a
-// closed-union lookup instead of a switch on free-form names.
-// ---------------------------------------------------------------------------
 
 const NAME_TO_FAMILY: Record<string, RemoteControlChatToolFamily> = {
   Read: 'read',
@@ -3733,9 +3175,6 @@ const NAME_TO_FAMILY: Record<string, RemoteControlChatToolFamily> = {
   CronList: 'monitor',
   Monitor: 'monitor',
   [legacyMcpToolName('Monitor')]: 'monitor',
-  // Plan-mode control tools. Canopy denies `ExitPlanMode` on purpose so the
-  // plan routes into its own review UI; mapping both names to `plan` stops the
-  // denial from rendering as a nondescript failed tool (CAN-3019).
   ExitPlanMode: 'plan',
   EnterPlanMode: 'plan',
   Skill: 'skill',
@@ -3743,11 +3182,6 @@ const NAME_TO_FAMILY: Record<string, RemoteControlChatToolFamily> = {
   ListMcpResourcesTool: 'unknown',
 };
 
-/**
- * Derive a `RemoteControlChatToolFamily` from a raw tool name. Used by the hosts
- * that feed the shared `ToolCallCard` so the icon dispatch can stay a
- * closed-union lookup instead of a switch on free-form names.
- */
 export function getToolFamilyFromName(
   rawToolName: string,
   scope?: ToolDisplayScope,
@@ -3755,9 +3189,6 @@ export function getToolFamilyFromName(
 ): RemoteControlChatToolFamily {
   const { toolName } = normalizeCloudToolDisplay(rawToolName, input);
   if (isComputerUseToolName(toolName)) return 'computer-use';
-  // A delegation spawn is agent work; every other delegation tool lists,
-  // reads, watches, messages or stops delegates, so it is app plumbing and
-  // counts with the app tools (matching the Portal family and turn summary).
   const delegationCapability = getBrandedAppCapability(toolName, scope) ?? '';
   if (delegationCapability === 'spawn_delegate' || toolName === 'DelegateTask')
     return 'agent';
@@ -3794,7 +3225,6 @@ export function getToolFamilyFromName(
   if (isAskUserQuestionToolName(toolName)) return 'ask-user';
   if (isGetScriptOutputToolName(toolName)) return 'script-output';
   if (isSetAutoArchiveToolName(toolName)) return 'canopy';
-  if (isCodeGraphToolName(toolName, scope)) return 'graph';
   if (isAppActionToolName(toolName, scope)) return 'canopy';
   const direct = NAME_TO_FAMILY[toolName];
   if (direct) return direct;

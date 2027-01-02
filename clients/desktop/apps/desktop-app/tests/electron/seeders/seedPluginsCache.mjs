@@ -59,33 +59,6 @@ function inlinePlugin(name) {
   };
 }
 
-/**
- * Seed a v2 plugins cache with one github marketplace containing two
- * external plugins needing install, one installed external plugin, and one
- * inline plugin. Writes `<userDataDir>/plugins-cache.json`.
- *
- * Main-process reader: `apps/desktop-app/src/main/plugins/plugin-service.ts`
- *   `getPluginsCacheFilePath()` → `path.join(getDataDir(), 'plugins-cache.json')`
- *
- * The E2E build skips `scheduleDeferredStartupBackgroundTasks` (isE2eBuild()
- * gate), so `refreshMarketplaces` never runs on startup and the seeded v2
- * cache is served directly by `loadMarketplaces` without modification.
- *
- * @param {object} options
- * @param {string} options.userDataDir absolute CANOPY_DATA_DIR
- * @param {Record<string, string>} [options.installedPluginCachePaths] optional
- * cache path overrides keyed by plugin name
- * @param {Array<{ name: string, displayName?: string, description?: string,
- *   providerSupport?: { claude: string, codex: string }, details?: object,
- *   facets?: object }>} [options.additionalPlugins]
- * extra inline plugins appended to the marketplace (e.g. a Codex-only plugin
- * to exercise provider-scoped pickers, or a plugin with `details` and
- * `facets` to exercise member previews); every key is spread onto the row
- * @param {Array<{ name: string, displayName?: string, description?: string }>} [options.builtInPlugins]
- * inline plugins for a second, built-in marketplace (`builtin/app`), the one
- * a project template's `{ type: 'builtin', id: 'app' }` refs resolve against
- * @returns {{ cacheFilePath: string }}
- */
 export function seedPluginsCache(options) {
   const {
     userDataDir,
@@ -116,16 +89,6 @@ export function seedPluginsCache(options) {
         name: 'Demo Market',
         description: 'Seeded marketplace',
         sourceType: 'github',
-        // Deliberately NOT github.com. Marketplace plugins now derive their
-        // logo from the owner avatar at `github.com/<owner>.png`
-        // (`marketplaceOwnerAvatarUrl`), and `github.com/demo` is a real
-        // account with a live avatar — pointing at it would make every plugins
-        // capture fetch a third party's image over the network and change
-        // whenever they change it. `.invalid` is reserved (RFC 2606) and is
-        // rejected by the host check before any request is attempted, so these
-        // fixtures keep rendering deterministic monogram tiles. The avatar
-        // derivation itself is covered by unit tests in
-        // `renderer/src/lib/__tests__/unifiedPluginEntries.test.ts`.
         sourceUrl: 'https://github.invalid/demo/market',
         installLocation: '/tmp/demo-market',
         lastUpdated: ISO,

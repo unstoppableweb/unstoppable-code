@@ -60,10 +60,6 @@ function sameOwnerBinding(
   );
 }
 
-/**
- * Organization readiness is based on saved owner and binding facts, plus
- * membership-scoped eligibility. Index presence by itself is never readiness.
- */
 export async function organizationChatsReadiness(
   organizationId: string,
   facts: OrganizationReadinessFacts,
@@ -186,7 +182,6 @@ async function organizationCodeReadiness(
     : 'pending';
 }
 
-/** Readiness for Personal Chats likewise requires a reliable saved config. */
 export function personalChatsReadiness(
   facts: OrganizationReadinessFacts,
 ): ProjectReadiness {

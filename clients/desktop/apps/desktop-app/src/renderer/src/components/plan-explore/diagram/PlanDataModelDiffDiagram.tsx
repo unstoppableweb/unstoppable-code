@@ -4,7 +4,6 @@ import { DiagramChunkFallback } from './DiagramChunkFallback';
 import type { PlanDataModelDiffDiagramProps } from './PlanDataModelDiffDiagramView';
 import { usePlanDiagramViews } from './usePlanDiagramViews';
 
-// React Flow (`@xyflow/react`) loads with the first diagram, not at startup.
 export const PlanDataModelDiffDiagram = forwardRef<
   DiagramSearchHandle,
   PlanDataModelDiffDiagramProps

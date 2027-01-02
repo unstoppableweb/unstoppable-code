@@ -1,4 +1,3 @@
-// Compatibility entry point; protocol owns this browser-safe input convention.
 export {
   isDefaultPlanFilePath,
   isPlanFileWrite,

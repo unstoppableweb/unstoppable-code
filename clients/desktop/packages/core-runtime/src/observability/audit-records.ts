@@ -68,7 +68,6 @@ export function defaultToolCounts(): AgentAuditToolCounts {
   };
 }
 
-/** Tool counters summed into a record's tool-use total. */
 export const AGENT_AUDIT_TOOL_COUNT_KEYS: Array<keyof AgentAuditToolCounts> = [
   'thinking',
   'bash',
@@ -98,7 +97,6 @@ export const AGENT_AUDIT_TOOL_COUNT_KEYS: Array<keyof AgentAuditToolCounts> = [
   'other',
 ];
 
-/** Project recorded routes without looking up a mutable Agent preference. */
 export function observedModelIdentity(value: {
   model?: string;
   requestedModel?: string;

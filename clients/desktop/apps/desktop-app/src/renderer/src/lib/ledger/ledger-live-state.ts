@@ -23,6 +23,7 @@ import {
 import type { LedgerChatLiveInput } from '@canopy/app-state/ledger-feed';
 import type { PendingPlanExit, PendingQuestion } from '@/stores/chatStore';
 import { useChatStore } from '@/stores/chatStore';
+import { onlyStreamedChatContentChanged } from '@/stores/chat/streamed-content-change';
 import {
   chatDelegationKey,
   useDelegationActivityStore,
@@ -57,7 +58,6 @@ export interface LedgerLiveChatTab {
   readonly interfaceMode?: string;
   readonly pendingPlanExit?: Record<string, unknown>;
   readonly pendingPlanExitRequestId?: string;
-  /** Deliberately excluded from the live key: streaming text is not row state. */
   readonly messages?: readonly unknown[];
 }
 
@@ -124,7 +124,6 @@ export type LedgerPipelineRunStatus =
   | 'failure'
   | 'cancelled';
 
-/** The store's run projection, normalized without deriving a live phase. */
 export interface LedgerPipelineRunFact {
   readonly id: string;
   readonly name: string;
@@ -143,7 +142,6 @@ export interface LedgerLivePipelineRunsState {
   readonly statesById: Readonly<
     Record<string, LedgerPipelineRunFact | undefined>
   >;
-  /** Store-owned rule: terminal failures in unseen, unselected worktrees. */
   readonly unseenFailedWorktreeKeys: ReadonlySet<string>;
 }
 
@@ -185,7 +183,6 @@ export interface LedgerLiveStateClock {
   clearTimeout(timer: ReturnType<typeof setTimeout>): void;
 }
 
-/** Injectable renderer-store seam for deterministic tests. */
 export interface LedgerLiveStateDependencies {
   readonly chatStore: LedgerLiveStoreReader<LedgerLiveChatState>;
   readonly delegationActivityStore: LedgerLiveStoreReader<LedgerLiveDelegationActivityState>;
@@ -267,11 +264,35 @@ function defaultPipelineRunsState(): LedgerLivePipelineRunsState {
   };
 }
 
+type LedgerChatInputs = Pick<
+  ReturnType<typeof useChatStore.getState>,
+  'worktreeChats' | 'pendingQuestions' | 'pendingPlanExits' | 'pendingApprovals'
+>;
+
+function ledgerChatInputsChanged(
+  state: LedgerChatInputs,
+  previous: LedgerChatInputs,
+): boolean {
+  return (
+    state.pendingQuestions !== previous.pendingQuestions ||
+    state.pendingPlanExits !== previous.pendingPlanExits ||
+    state.pendingApprovals !== previous.pendingApprovals ||
+    (state.worktreeChats !== previous.worktreeChats &&
+      !onlyStreamedChatContentChanged(
+        previous.worktreeChats,
+        state.worktreeChats,
+      ))
+  );
+}
+
 function defaultDependencies(): LedgerLiveStateDependencies {
   return {
     chatStore: {
       getState: () => useChatStore.getState(),
-      subscribe: (listener) => useChatStore.subscribe(listener),
+      subscribe: (listener) =>
+        useChatStore.subscribe((state, previous) => {
+          if (ledgerChatInputsChanged(state, previous)) listener();
+        }),
     },
     delegationActivityStore: {
       getState: () => useDelegationActivityStore.getState(),
@@ -523,8 +544,6 @@ function planWaitSources(state: LedgerLiveChatState): PendingPlanWait[] {
     if (separator < 0) continue;
     const projectId = scopeKey.slice(0, separator);
     const worktreeId = scopeKey.slice(separator + 1);
-    // A paired computer's plan stays off the Feed until it can be opened and
-    // answered from here like a local one (CAN-8738).
     if (isPairedComputerId(projectId)) continue;
     for (const tab of chats.tabs) {
       if (tab.kind === 'file' || tab.pendingPlanExit === undefined) continue;
@@ -587,8 +606,6 @@ function pipelineWaits(
     if (scope === null) return;
     for (const run of state.runsByWorktree[worktree] ?? []) {
       if (run.status !== 'failure') continue;
-      // Pipeline retries retain their execution id. Prefer the current store
-      // projection so a retry that has started or succeeded clears this wait.
       const latest =
         state.statesById[run.id] ??
         state.currentRuns.find((candidate) => candidate.id === run.id) ??
@@ -758,10 +775,6 @@ function delegationRunning(
   );
 }
 
-/**
- * Records whether one line of agents (keyed by its top: a root chat or a
- * pipeline run) is active now, and returns its ancestry state.
- */
 type LedgerAncestryTracker = (
   key: string,
   active: boolean,
@@ -784,8 +797,6 @@ function snapshotFor(
     projectAgentLiveState(
       chatLiveInput(host, chat, delegations, providers, lags, nowMs).input,
     );
-  // Each line is read once per snapshot, from its top alone, so every actor
-  // on it (and every reader) sees the same answer and no read restamps it.
   const lines = new Map<string, LedgerAgentAncestryState>();
   const line = (
     key: string,
@@ -801,13 +812,9 @@ function snapshotFor(
   for (const actorId of Object.keys(actorHosts).sort(compareText)) {
     const host = actorHosts[actorId];
     if (host === undefined) continue;
-    // When no matching tab, run or delegation row and no separately sourced
-    // wait/background task exists, the actor projects idle. Durable chat
-    // requests can still make a chat wait without a matching tab.
     switch (host.kind) {
       case 'chat': {
         const state = chatState(host);
-        // A chat's delegates and background tasks count in its own state.
         agents[actorId] = {
           ...state,
           ancestry: line(
@@ -822,10 +829,6 @@ function snapshotFor(
           kind: 'delegation',
           running: delegationRunning(host, deps.delegationTreeStore),
         });
-        // Its root chat counts every delegate under it as background work,
-        // so the root's state decides for the whole line. The delegate's own
-        // run, read from a store that refreshes later, only keeps its row
-        // from reading as idle.
         const rootChatId = host.rootChatId;
         const ancestry =
           rootChatId === null
@@ -911,7 +914,6 @@ function delegationRoots(
   return roots;
 }
 
-/** How many readers' actor sets the source keeps snapshots for. */
 const RETAINED_LIVE_READERS = 8;
 
 interface LedgerLiveReader {
@@ -920,11 +922,6 @@ interface LedgerLiveReader {
   contentKey: string | undefined;
 }
 
-/**
- * Reads desktop stores used by the sidebar, tabs, activity and pipeline
- * surfaces. The subscription is shared lazily by all Feed consumers; live
- * token/transcript writes are omitted from its projected key.
- */
 export function createDesktopLedgerLiveStateSource(
   injected?: Partial<LedgerLiveStateDependencies>,
 ): LedgerLiveStateSource {
@@ -933,14 +930,10 @@ export function createDesktopLedgerLiveStateSource(
   const listeners = new Set<() => void>();
   const storeUnsubscribers: Array<() => void> = [];
   const treeSubscriptions = new Map<string, DelegationTreeSubscription>();
-  // Each reader (the Feed page, each Feed panel) asks for its own actors and
-  // keeps its own snapshot; the stores are watched for all of them at once.
   const readers = new Map<string, LedgerLiveReader>();
   let actorHosts: Readonly<Record<string, LedgerViewActorHost>> = {};
   let observedContentKey: string | undefined;
   let staleTimer: ReturnType<typeof setTimeout> | undefined;
-  // shortcut: one entry per line of agents ever read, kept for the window's
-  // life; prune by the readers' hosts if that ever grows large.
   const ancestries = new Map<
     string,
     { readonly active: boolean; readonly lastActiveAt?: number }
@@ -952,7 +945,6 @@ export function createDesktopLedgerLiveStateSource(
       ancestries.set(key, { active: true, lastActiveAt: nowMs });
       return { idle: false };
     }
-    // Seen active until now: it rests from this moment.
     const lastActiveAt =
       previous?.active === true ? nowMs : previous?.lastActiveAt;
     ancestries.set(
@@ -1086,8 +1078,6 @@ export function createDesktopLedgerLiveStateSource(
       contentKey: undefined,
     };
     readers.set(key, reader);
-    // shortcut: more simultaneous readers than this evict each other; raise it
-    // if a window ever shows more Feed panels at once.
     while (readers.size > RETAINED_LIVE_READERS) {
       const oldest = readers.keys().next().value;
       if (oldest === undefined) break;
@@ -1131,7 +1121,6 @@ export function createDesktopLedgerLiveStateSource(
 
 let singleton: LedgerLiveStateSource | undefined;
 
-/** Lazily creates the renderer's shared desktop implementation. */
 export const desktopLedgerLiveStateSource: LedgerLiveStateSource = {
   subscribe: (listener): (() => void) => {
     singleton ??= createDesktopLedgerLiveStateSource();

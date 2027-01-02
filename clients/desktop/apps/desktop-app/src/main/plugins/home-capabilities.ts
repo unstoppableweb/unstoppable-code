@@ -21,12 +21,6 @@ export interface HomeCapabilities {
   inheritedPluginRefs: InheritedPluginRef[];
 }
 
-/**
- * The user's home-folder skills and commands, and the Claude Code plugins
- * enabled for `cwd`, that a Copilot or OpenCode chat inherits the way a
- * Cursor chat does. Discovered from trusted host roots; the native runtime
- * never reads ambient config.
- */
 export async function discoverHomeCapabilities(input: {
   cwd: string;
   selections: ChatTabPluginSelections;
@@ -44,6 +38,11 @@ export async function discoverHomeCapabilities(input: {
     console.error('[inherited-capabilities] discovery failed:', error);
   }
   input.signal?.throwIfAborted();
+  const enabled = await readClaudeEnabledPlugins(
+    roots.claudeConfigDir,
+    input.cwd,
+  );
+  if (!enabled?.size) return { inherited, inheritedPluginRefs: [] };
   const marketplaces = await loadMarketplacesCacheOnly()
     .then((result) =>
       result.success && result.data ? result.data.marketplaces : [],
@@ -54,7 +53,7 @@ export async function discoverHomeCapabilities(input: {
     marketplaces,
     input.selections,
     input.tombstones,
-    readClaudeEnabledPlugins(roots.claudeConfigDir, input.cwd),
+    enabled,
     (await readInstalledItemPolicy()).disabledPluginRefs,
   );
   return { inherited, inheritedPluginRefs };

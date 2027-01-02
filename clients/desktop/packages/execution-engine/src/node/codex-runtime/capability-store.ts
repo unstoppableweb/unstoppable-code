@@ -11,9 +11,6 @@ const ROOT_METADATA_FILE = '.capability-root.json';
 const DEFAULT_GC_GRACE_MS = 7 * 24 * 60 * 60 * 1_000;
 const LOCK_STALE_MS = 30_000;
 const LOCK_WAIT_ATTEMPTS = 300;
-// Publication can legitimately exceed the filesystem lock's retry budget.
-// Queue callers in this process (including separate store instances) before
-// competing for the cross-process lock, so our own publisher cannot time us out.
 const localGcLockTails = new Map<string, Promise<void>>();
 
 interface CapabilityRootMetadata {
@@ -76,21 +73,6 @@ export interface CapabilityGcResult {
   retainedContentIds: string[];
 }
 
-/**
- * The lease/pin surface a Codex client actually depends on.
- *
- * `CodexCapabilityStore` is a class with private state, so consumers that
- * typed against it structurally could only be satisfied with an
- * `as unknown as` double assertion — which defeats the type checking exactly
- * where a test is asserting on this contract. Depending on this interface lets
- * callers inject a real store or a checked test double without casting.
- */
-/**
- * A thread's lease, for a resume that asks for `snapshotId`. A lease from
- * before fingerprint v2 that names `legacySnapshotId`, this host's v1 id for
- * the same capabilities, moves to `snapshotId` first (CAN-6168). Any other
- * lease comes back as it is, so the caller refuses or rebuilds the thread.
- */
 export async function readResumeLease(
   store: Pick<CodexCapabilityLeaseStore, 'readLease' | 'upgradeLeaseSnapshot'>,
   threadId: string,
@@ -113,11 +95,6 @@ export async function readResumeLease(
   return store.readLease(threadId);
 }
 
-/**
- * The fingerprint a fork's lease records. A fork keeps its source's snapshot,
- * so it keeps the source's fingerprint too: a fork of a lease from before v2
- * still moves to v2 on resume. A fork with no source lease is v2.
- */
 export function forkedLeaseFingerprint(
   sourceLease: CodexCapabilityLeaseFile | null,
 ): CodexCapabilityLeaseFile['fingerprint'] {
@@ -279,11 +256,7 @@ function updateRootDigest(
 async function syncDirectory(directory: string): Promise<void> {
   try {
     await flushDirectory(directory);
-  } catch {
-    // Best effort, retained (CAN-5151): a failed flush never fails a
-    // publication, pin or lease, and each file is synced before its rename.
-    // Revisit when this store's owner qualifies its crash durability.
-  }
+  } catch {}
 }
 
 async function atomicWriteJson(
@@ -331,6 +304,19 @@ function isProcessAlive(pid: number): boolean {
   } catch (error) {
     return errorCode(error) === 'EPERM';
   }
+}
+
+function selectedRoot(
+  published: PublishedCapabilityRoot,
+): SelectedCapabilityRoot {
+  return {
+    id: published.contentId,
+    location: {
+      type: 'environment',
+      environmentId: 'local',
+      path: pathToFileURL(published.path).href,
+    },
+  };
 }
 
 export class CodexCapabilityStore implements CodexCapabilityLeaseStore {
@@ -576,20 +562,27 @@ export class CodexCapabilityStore implements CodexCapabilityLeaseStore {
         ? fileURLToPath(root.location.path)
         : path.resolve(root.location.path);
       const published = await this.publishDirectory(sourcePath);
-      publishedRoots.push({
-        id: published.contentId,
-        location: {
-          type: 'environment',
-          environmentId: 'local',
-          path: pathToFileURL(published.path).href,
-        },
-      });
+      publishedRoots.push(selectedRoot(published));
       rootContentIds.push(published.contentId);
     }
     return {
       roots: publishedRoots,
       rootContentIds: Array.from(new Set(rootContentIds)),
     };
+  }
+
+  async selectPublishedRoots(
+    contentIds: readonly string[],
+  ): Promise<SelectedCapabilityRoot[]> {
+    const roots: SelectedCapabilityRoot[] = [];
+    for (const contentId of contentIds) {
+      const rootPath = path.join(this.rootsDirectory, contentId);
+      if (this.contentIdForRetainedRoot(rootPath) !== contentId)
+        throw new Error('Invalid capability root content id');
+      const published = await this.publishDirectory(rootPath);
+      roots.push(selectedRoot(published));
+    }
+    return roots;
   }
 
   async writeLease(lease: CodexCapabilityLeaseFile): Promise<void> {
@@ -628,13 +621,6 @@ export class CodexCapabilityStore implements CodexCapabilityLeaseStore {
     });
   }
 
-  /**
-   * Moves a thread's fingerprint v1 lease to the host-neutral snapshot id
-   * (CAN-6168), only while its stored id is still `from`, the v1 id this
-   * host computed for the same capabilities. False when the lease is gone
-   * or names any other snapshot, so a lease never moves to another
-   * session's capabilities.
-   */
   async upgradeLeaseSnapshot(
     threadId: string,
     from: string,
@@ -644,7 +630,6 @@ export class CodexCapabilityStore implements CodexCapabilityLeaseStore {
     return this.withRecordLock(this.leasesDirectory, threadId, async () => {
       const existing = await this.readLease(threadId);
       if (!existing || existing.snapshotId !== from) return false;
-      // A v2 lease never moves: only a lease from before v2 does.
       if (existing.fingerprint !== undefined) return from === to;
       await atomicWriteJson(recordPath(this.leasesDirectory, threadId), {
         ...existing,
@@ -1085,10 +1070,7 @@ export class CodexCapabilityStore implements CodexCapabilityLeaseStore {
       if (typeof owner.pid === 'number') {
         return !isProcessAlive(owner.pid);
       }
-    } catch {
-      // A process may have been interrupted between creating the lock
-      // directory and durably writing its owner record.
-    }
+    } catch {}
     const stats = await fs.stat(lockDirectory).catch(() => null);
     return stats !== null && Date.now() - stats.mtimeMs > LOCK_STALE_MS;
   }

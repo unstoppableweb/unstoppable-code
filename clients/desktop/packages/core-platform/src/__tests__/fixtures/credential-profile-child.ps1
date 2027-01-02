@@ -1,6 +1,5 @@
 param([string]$Node, [string]$Addon, [string]$Child, [string]$Request, [string]$Sid)
 $ErrorActionPreference = 'Stop'
-# A fresh B profile has no module-analysis cache; never scan the runner's installed modules.
 $PSModuleAutoLoadingPreference = 'None'
 $clock = [Diagnostics.Stopwatch]::StartNew()
 $diagnostic = [IO.Path]::Combine([IO.Path]::GetDirectoryName($Request),'profile-child-ps.log')
@@ -19,7 +18,6 @@ $temporaryProbe = [IO.Path]::Combine($env:TEMP,'credential-profile-write-probe')
 [IO.File]::Delete($temporaryProbe)
 Write-Stage 'temp-probe:done'
 Write-Stage 'utility-import:start'
-# JSON and Add-Member only: a full manifest path bypasses PSModulePath discovery.
 Import-Module -Name ([IO.Path]::Combine($PSHOME,'Modules/Microsoft.PowerShell.Utility/Microsoft.PowerShell.Utility.psd1'))
 Write-Stage 'utility-import:done'
 $data = [IO.File]::ReadAllText($Request) | ConvertFrom-Json
@@ -46,7 +44,6 @@ try {
     $buffer = [char[]]::new(1024)
     [pscustomobject]@{ Reader = $_; Buffer = $buffer; Pending = $_.ReadAsync($buffer,0,$buffer.Length); Captured = [Text.StringBuilder]::new(); Truncated = $false }
   }
-  # Drain both pipes after the capture bound too, so a noisy child cannot deadlock.
   while ($streams[0].Pending -or $streams[1].Pending) {
     $pending = [Threading.Tasks.Task[]]@($streams | Where-Object { $null -ne $_.Pending } | ForEach-Object { $_.Pending })
     [Threading.Tasks.Task]::WaitAny($pending) | Out-Null

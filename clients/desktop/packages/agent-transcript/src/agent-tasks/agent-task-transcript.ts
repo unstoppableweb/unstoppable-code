@@ -1,10 +1,3 @@
-/**
- * A cloud chat's subagent cards from its portable transcript (CAN-5976). An
- * authority that serves a subagent's own rows marks each with its spawn
- * call's `parentToolUseId`; this nests those rows into the spawn call's
- * `agent` part and applies the task's state, so every host shows a cloud
- * subagent the same way.
- */
 import type { AgentTaskRow } from '@canopy/protocol/cloud-session';
 import type {
   RemoteControlChatAgentBlockData,
@@ -20,7 +13,6 @@ import {
   agentTaskCardUsage,
 } from './agent-task-cards';
 
-/** The Claude tools whose call spawns a subagent card. */
 const CLAUDE_SPAWN_TOOLS: ReadonlySet<string> = new Set(['Task', 'Agent']);
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
@@ -45,7 +37,6 @@ function parseInput(input: unknown): Record<string, unknown> {
   }
 }
 
-/** A spawn call as its `tool_use` part carries it. */
 interface SpawnCall {
   readonly toolUseId: string;
   readonly input: Record<string, unknown>;
@@ -70,7 +61,6 @@ function spawnCall(part: RemoteControlChatPart): SpawnCall | undefined {
   };
 }
 
-/** One child row's parts, its text included, as a delegated card's rows are. */
 function childParts(row: PersistedChatMessage): RemoteControlChatPart[] {
   return persistedParts(row, undefined, {
     partTextMaxChars: Number.POSITIVE_INFINITY,
@@ -140,13 +130,6 @@ function nestParts(
   });
 }
 
-/**
- * Projects a cloud chat's transcript with its subagents nested. `project`
- * is the host's projection of top-level rows; each Claude spawn call of a
- * known subagent task becomes its `agent` card, holding the rows marked with
- * its `parentToolUseId`. A spawn call without a known task stays a tool call,
- * and rows of a parent that is not shown are never shown on their own.
- */
 export function projectAgentTaskTranscript(input: {
   readonly messages: readonly PersistedChatMessage[];
   readonly tasks: readonly AgentTaskRow[];

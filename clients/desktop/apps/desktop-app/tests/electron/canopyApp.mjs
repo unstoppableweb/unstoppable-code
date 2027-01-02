@@ -1,38 +1,38 @@
-import { expect } from '@playwright/test';
+import { expect, test } from '@playwright/test';
 import {
   openActivitySectionTab,
   pipelineDispatchButton,
   WORKFLOW_RUNS_SECTION_ID,
 } from './workflowRunsSection.mjs';
 
-/** Hosted account pages whose "On this computer" region always renders. */
 const ACCOUNT_PAGES_WITH_DEVICE_SETTINGS = new Set([
   'account',
   'notifications',
   'git',
 ]);
 
-/**
- * Driver over the unified left sidebar (AppSidebar + More menu + account menu)
- * introduced by the left-panel rework (T1–T8). The sidebar no longer has a flat
- * list of per-page nav buttons; navigation is split across:
- *
- *   - Direct nav buttons: `sidebar-nav-{workflows,plugins,app-advisor,...}`,
- *     including the Labs page rows Statistics and Audit Trail (each shown only while its experiment is on; E2E builds pin them
- *     on), Remote Control (flag-gated) and Claude Workers (gated on
- *     terminal mode / active worker).
- *   - The "More" popover (`sidebar-more` → `sidebar-more-item-*`):
- *     Environments, Dev pages and Customize sidebar (CAN-3678).
- *   - The account row popover (`sidebar-account-row` → `sidebar-account-menu-item-*`):
- *     Settings, Usage, Feedback, Sign in / Sign out.
- *   - Code Workspaces / Cowork Projects sections for worktree / chat selection.
- *
- * `main` (worktrees) and `chat` no longer have a dedicated sidebar button, so
- * the driver reaches them via the same global page shortcuts users have
- * (`⌘2`/`Ctrl+2` → main, `⌘3`/`Ctrl+3` → chat; see `PAGE_SHORTCUTS` in
- * `useGlobalShortcuts.ts`). Those shortcuts call `navigation.navigate(page)`
- * directly and are page-agnostic, so they work from a fresh unseeded launch.
- */
+const dataDirs = new WeakMap();
+
+export function noteAppDataDir(context, userDataDir) {
+  dataDirs.set(context, userDataDir);
+}
+
+async function keepStartFailure(window, error) {
+  const { attachBackgroundServiceEvidence, readBackgroundServiceStatus } =
+    await import('./helpers/backgroundServiceEvidence.mjs');
+  const status = await readBackgroundServiceStatus(window);
+  if (status && status.state !== 'ok')
+    error.message += `\nBackground service: ${JSON.stringify(status)}`;
+  const userDataDir = dataDirs.get(window.context());
+  if (userDataDir)
+    await attachBackgroundServiceEvidence(test.info(), {
+      window,
+      owner: userDataDir,
+      userDataDir,
+      statusAtFailure: status,
+    });
+}
+
 export class CanopyAppDriver {
   constructor(window) {
     this.window = window;
@@ -43,7 +43,15 @@ export class CanopyAppDriver {
   }
 
   async waitForShell(options = {}) {
-    const { timeout } = options;
+    try {
+      await this.#waitForShell(options);
+    } catch (error) {
+      await keepStartFailure(this.window, error).catch(() => undefined);
+      throw error;
+    }
+  }
+
+  async #waitForShell({ timeout }) {
     await this.window.waitForLoadState('domcontentloaded');
     const sidebar = this.window.getByTestId('app-sidebar');
     const legalGate = this.window.getByTestId('legal-consent-gate');
@@ -51,18 +59,11 @@ export class CanopyAppDriver {
     if (await legalGate.isVisible().catch(() => false)) {
       await this.acceptLegalConsent({ timeout });
     }
-    // The unified sidebar aside is the stable shell-ready signal. It renders
-    // once the renderer mounts and only unmounts when the user hides it.
     await expect(sidebar).toBeVisible({
       timeout,
     });
   }
 
-  /**
-   * Accept the blocking first-run legal gate (ToS/Privacy). It renders before
-   * the shell on any launch where legal consent has not been seeded, so fresh
-   * launches must clear it before `waitForShell` / onboarding interactions.
-   */
   async acceptLegalConsent(options = {}) {
     const { timeout = 30_000 } = options;
     const gate = this.window.getByTestId('legal-consent-gate');
@@ -72,11 +73,6 @@ export class CanopyAppDriver {
     await expect(gate).toBeHidden({ timeout });
   }
 
-  /**
-   * Skip the first-run import page a new install lands on (no onboarding
-   * marker, no projects), the way a user who imports nothing would, so a spec
-   * can continue on Home.
-   */
   async skipFirstRunImport(options = {}) {
     const { timeout = 30_000 } = options;
     const page = this.window.getByTestId('first-run-import-page');
@@ -85,7 +81,6 @@ export class CanopyAppDriver {
     await expect(page).toBeHidden({ timeout });
   }
 
-  /** Opens the account-row popover. */
   async #openAccountMenu() {
     const menu = this.window.getByTestId('sidebar-account-menu');
     if (!(await menu.isVisible())) {
@@ -107,23 +102,11 @@ export class CanopyAppDriver {
     await this.expectChatPage();
   }
 
-  /**
-   * Opens the New task page with `projectId` picked, the way a user does: the
-   * sidebar "New task" item, then the project picker. A sole project renders
-   * no picker (CAN-2698) and is already selected. The project rows' own "+"
-   * creates a task directly, so it is not a route to this page.
-   *
-   * The default cowork project is deliberately absent from the picker's rows
-   * (CAN-2363): it is the catch-all, so the user reaches it by clearing the
-   * selected project rather than choosing it from the list.
-   */
   async openHomeForProject(projectId) {
     await this.window.getByTestId('sidebar-create-task').click();
     const homePage = this.window.getByTestId('page-home');
     await expect(homePage.getByTestId('home-surface')).toBeVisible();
     if (projectId === 'cowork-default') {
-      // Clearing selects the catch-all, so the draft still carries a real
-      // workspace id and the selected-state assertion below still holds.
       const clear = homePage.getByTestId('home-workspace-clear');
       if ((await clear.count()) > 0) {
         await clear.click();
@@ -145,10 +128,6 @@ export class CanopyAppDriver {
   }
 
   async #blurActiveElement() {
-    // `waitForFunction` is rerunnable across renderer navigations, unlike a
-    // one-shot `evaluate`. Fresh launches can finish a navigation after the
-    // shell first becomes visible, so keep this focus guard tied to a live
-    // execution context before sending a global page shortcut.
     await this.window.waitForFunction(() => {
       if (document.activeElement instanceof HTMLElement) {
         document.activeElement.blur();
@@ -157,20 +136,11 @@ export class CanopyAppDriver {
     });
   }
 
-  /**
-   * Opens Workflows › Library (CAN-3981), where pipelines and automations
-   * are rows of one table.
-   */
   async openPipelinesPage() {
     await this.openWorkflowsTab('workflows-library');
     await this.expectPipelinesPage();
   }
 
-  /**
-   * Opens one Workflows tab through the sidebar Workflows row and the page's
-   * tab bar. Takes a tab's page id (`workflows`, `workflows-schedule`,
-   * `workflows-library`) or its name (`runs`, `schedule`, `library`).
-   */
   async openWorkflowsTab(tab) {
     const id =
       {
@@ -181,7 +151,6 @@ export class CanopyAppDriver {
     await this.window.getByTestId('sidebar-nav-workflows').click();
     await expect(this.window.getByTestId('page-workflows')).toBeVisible();
     const tabButton = this.window.getByTestId(`workflows-tab-${id}`);
-    // Selecting the open tab is a no-op, so this is safe on every tab.
     await tabButton.click();
     await expect(tabButton).toHaveAttribute('aria-selected', 'true');
     await expect(
@@ -191,25 +160,18 @@ export class CanopyAppDriver {
     ).toBeVisible();
   }
 
-  /** The Library row for a pipeline (`source` defaults to the user's own). */
   workflowsLibraryPipelineRow(pipelineId, source = 'user') {
     return this.window.locator(
       `[data-testid="workflows-library-row"][data-row-key="pipeline:${source}:${pipelineId}"]`,
     );
   }
 
-  /** The Library row for an automation. */
   workflowsLibraryAutomationRow(activityId) {
     return this.window.locator(
       `[data-testid="workflows-library-row"][data-row-key="automation:${activityId}"]`,
     );
   }
 
-  /**
-   * Opens the Runs history's folded row that holds a run, so the run's own
-   * row is listed. Finished runs of one workflow on one day fold into one
-   * row; a run that is not folded is left as it is.
-   */
   async expandWorkflowsRunGroupHolding(runKey) {
     const group = this.window.locator(
       `[data-testid="workflows-run-group"][data-run-keys~="${runKey}"]`,
@@ -224,21 +186,18 @@ export class CanopyAppDriver {
     await expect(group).toHaveAttribute('aria-expanded', 'true');
   }
 
-  /** The Runs row for a run, by its row key. */
   workflowsRunRow(runKey) {
     return this.window.locator(
       `[data-testid="workflows-run-row"][data-run-key="${runKey}"]`,
     );
   }
 
-  /** The Runs row for a watcher. */
   workflowsWatcherRunRow(watcherId) {
     return this.window.locator(
       `[data-testid="workflows-run-row"][data-run-key="watcher:${watcherId}"]`,
     );
   }
 
-  /** The Library row whose name is exactly `name`, for rows keyed by a path. */
   workflowsLibraryRowByName(name) {
     return this.window.getByTestId('workflows-library-row').filter({
       has: this.window
@@ -247,26 +206,11 @@ export class CanopyAppDriver {
     });
   }
 
-  /**
-   * Narrows the Library to rows matching `query`. A search opens every
-   * group and lists every match, so a row in a collapsed group or past a
-   * group's first rows is listed. Pass an empty string to list everything
-   * again.
-   */
   async searchWorkflowsLibrary(query) {
     await this.window.getByTestId('workflows-library-search').fill(query);
   }
 
-  /**
-   * Sets one Library facet from the Filter button nested in the search
-   * field: `facet` is `trigger`, `status`, `project` or `source`, and
-   * `value` is an option value or `any`. A project is named by its label,
-   * since its rows carry positions in their test ids to keep project ids
-   * out of session replay. The menu stays open while values are picked, so
-   * this closes it again.
-   */
   async chooseWorkflowsLibraryFilter(facet, value) {
-    // The Filter menu lists one row per filter; each opens its values.
     const menu = this.window.getByTestId('workflows-library-filter-menu');
     await this.window.getByTestId('workflows-library-filter').click();
     await expect(menu).toBeVisible();
@@ -289,11 +233,6 @@ export class CanopyAppDriver {
     await expect(menu).toBeHidden();
   }
 
-  /**
-   * Picks an Audit trail filter value (`all` for its any row). Three filters
-   * sit inline after the search; with a selected context there are four,
-   * behind one Filter dropdown.
-   */
   async chooseAuditTrailFilter(filter, value) {
     const testId = `audit-trail-${filter}-filter`;
     const optionId =
@@ -301,7 +240,6 @@ export class CanopyAppDriver {
     const option = this.window.getByTestId(optionId);
     const filterMenu = this.window.getByTestId('audit-trail-filter');
     if (await filterMenu.isVisible()) {
-      // One row per filter in the Filter menu; each opens its values.
       const menu = this.window.getByTestId('audit-trail-filter-menu');
       await filterMenu.click();
       await expect(menu).toBeVisible();
@@ -325,15 +263,10 @@ export class CanopyAppDriver {
     await expect(this.window.getByTestId(`${testId}-menu`)).toBeHidden();
   }
 
-  /** Opens a Library row: the automation form, or the pipeline editor. */
   async openWorkflowsLibraryRow(row) {
     await row.getByTestId('workflows-library-name').click();
   }
 
-  /**
-   * Picks an item of a Library row's More menu: `edit`, `view-runs`,
-   * `duplicate`, `share` or `delete`.
-   */
   async chooseWorkflowsLibraryRowAction(row, action) {
     await row.getByTestId('workflows-library-menu').click();
     await this.window
@@ -341,12 +274,6 @@ export class CanopyAppDriver {
       .click();
   }
 
-  /**
-   * Starts a new workflow: `build` (a pipeline, in the creation view) or
-   * `schedule` (the automation form). Runs and Library open the creation
-   * view directly (CAN-4319); an automation starts from Schedule, whose New
-   * workflow menu offers it, so a `schedule` start from elsewhere moves there.
-   */
   async startNewWorkflow(kind) {
     const direct = this.window.getByTestId('workflows-new-create');
     if (kind === 'build' && (await direct.count()) > 0) {
@@ -397,16 +324,11 @@ export class CanopyAppDriver {
     await this.expectStatisticsPage();
   }
 
-  /**
-   * Opens Workflows › Library (CAN-3981); scheduled automations are its
-   * scheduled and one-time rows.
-   */
   async openAutomationsPage() {
     await this.openWorkflowsTab('workflows-library');
     await this.expectAutomationsPage();
   }
 
-  /** Opens Workflows › Runs, which lists watchers beside the runs. */
   async openWatchersPage() {
     await this.openWorkflowsTab('workflows');
   }
@@ -432,24 +354,18 @@ export class CanopyAppDriver {
     await this.window.getByTestId('local-agent-detail-delete').click();
   }
 
-  /** An agent created from the Add menu lands on its own detail. */
   async expectCreatedLocalAgentDetail(agentId) {
     const detail = this.window.getByTestId('local-agent-marketplace-detail');
     await expect(detail).toContainText(agentId);
     return detail;
   }
 
-  /**
-   * Any item created from the Add menu (skill, collection, MCP server) lands on
-   * its own Customize detail, the page a click on its row opens.
-   */
   async expectCreatedCustomizeDetail(name) {
     const detail = this.window.getByTestId('plugins-entry-detail-page');
     await expect(detail).toContainText(name);
     return detail;
   }
 
-  /** Opens a local agent's Marketplace detail from the Agents tab. */
   async openLocalAgentDetail(agentId) {
     await this.window
       .getByTestId(`customize-row-agent:local:${agentId}`)
@@ -459,10 +375,6 @@ export class CanopyAppDriver {
     return detail;
   }
 
-  /**
-   * Leaves an open Marketplace entry detail through its "Marketplace"
-   * breadcrumb, which keeps the selected type tab.
-   */
   async closeMarketplaceEntryDetail() {
     await this.window
       .getByTestId('plugins-entry-detail-breadcrumb-root')
@@ -472,10 +384,6 @@ export class CanopyAppDriver {
     ).toHaveCount(0);
   }
 
-  /**
-   * Opens the environments list (CAN-4269: it left the sidebar), which the
-   * Settings redesign moved onto Settings › Terminal.
-   */
   async openEnvironmentsSettings() {
     await this.openSettings();
     await this.openSettingsSection('terminal');
@@ -484,14 +392,6 @@ export class CanopyAppDriver {
     ).toBeVisible();
   }
 
-  /**
-   * Re-shows the sidebar if it is hidden, using the sidebar toggle
-   * (`sidebar-toggle`). Exactly one `sidebar-toggle` element exists
-   * app-wide: the single fixed titlebar-layer toggle rendered by App.tsx at
-   * constant window coordinates in both states. When hidden, the aside
-   * stays mounted at width 0, so `isVisible()` (empty bounding box) is the
-   * right hidden-state check — not element absence.
-   */
   async showSidebar() {
     const sidebar = this.window.getByTestId('app-sidebar');
     if (await sidebar.isVisible()) {
@@ -501,14 +401,6 @@ export class CanopyAppDriver {
     await expect(sidebar).toBeVisible();
   }
 
-  /**
-   * Opens App Advisor in its full workspace window. The sidebar row opens it
-   * as the docked page in the main window; this moves the same page into the
-   * separate full window, whose nav callers exercise, and returns that page
-   * once the cowork-style workspace surface has finished its scoped bootstrap
-   * (`app-advisor-workspace-surface` visible with the loading gate gone).
-   * Requires the `electronApp` handle.
-   */
   async openAppAdvisorWindow(electronApp) {
     await this.window.getByTestId('sidebar-nav-app-advisor').click();
     let advisor;
@@ -535,18 +427,11 @@ export class CanopyAppDriver {
     await advisor.evaluate(() =>
       window.api.appAdvisor.openWindow({ layout: 'full', focus: true }),
     );
-    // Full layout mounts navigation even when its saved state is collapsed.
     await expect(advisor.getByTestId('app-advisor-nav')).toBeAttached();
     return advisor;
   }
 
-  /**
-   * Selects a worktree row by its generated name, stable worktree id, branch
-   * attribute, or visible text. The sidebar now promotes the active chat
-   * title over the branch label, so callers that hold a name or id must not
-   * depend on that branch text remaining visible.
-   */
-  async selectWorktree(branchOrText) {
+  async selectWorktree(branchOrText, { panelWaitTimeoutMs } = {}) {
     const byWorktreeName = this.window.locator(
       `[data-testid="worktree-row"][data-worktree-name="${branchOrText}"]`,
     );
@@ -560,45 +445,29 @@ export class CanopyAppDriver {
       .getByTestId('worktree-row')
       .filter({ hasText: branchOrText });
     const exactRow = byWorktreeName.or(byWorktreeId).or(byBranch).first();
-    // Wait for an exact name, identity, or branch match through renderer
-    // hydration before falling back to visible text. Keeping the fuzzy locator
-    // separate prevents an earlier substring match from winning by DOM order.
     const exactRowVisible = await exactRow
       .waitFor({ state: 'visible', timeout: 2_000 })
       .then(() => true)
       .catch(() => false);
     const row = exactRowVisible ? exactRow : byVisibleText.first();
-    // CAN-1074 can deliberately cover the canonical flow row with a
-    // portalled selected-row or sticky-workspace copy. This driver method is
-    // setup/navigation by stable identity, not a hit-testing assertion, so
-    // dispatch directly to the resolved canonical row even while that copy
-    // occludes its screen coordinates.
     await row.evaluate((element) => {
       if (!(element instanceof HTMLElement)) {
         throw new Error('Expected a worktree row element');
       }
       element.click();
     });
-    // `HTMLElement.click()` deliberately bypasses actionability for covered
-    // canonical rows, so unlike Playwright's click it returns before React's
-    // navigation and panel-layout hydration have settled. First wait for the
-    // clicked canonical row itself to become selected; generic hydrated
-    // surfaces can already be visible while switching between worktrees.
     const selectedRowFrame = this.window
       .locator('[data-sidebar-selected-item]')
       .filter({ has: row });
     await expect(selectedRowFrame).toHaveCount(1);
-    // Then keep this shared driver method's historical postcondition: callers
-    // can immediately use the selected worktree surface.
-    await expect(this.window.getByTestId('worktree-part')).toBeVisible();
-    await expect(this.window.getByTestId('panel-grid-root')).toBeVisible();
+    for (const id of ['worktree-part', 'panel-grid-root']) {
+      const panel = this.window.getByTestId(id);
+      if (panelWaitTimeoutMs === undefined) await expect(panel).toBeVisible();
+      else
+        await panel.waitFor({ state: 'visible', timeout: panelWaitTimeoutMs });
+    }
   }
 
-  /**
-   * Returns the canonical in-flow git workspace header. Sticky workspace
-   * behavior and selected-item pinning intentionally render header copies in
-   * portals, so sidebar-wide text and control locators are ambiguous.
-   */
   workspaceHeader(name) {
     return this.window
       .locator(
@@ -612,7 +481,6 @@ export class CanopyAppDriver {
   }
 
   workspaceSettingsButton(name) {
-    // Not exact: a settings warning appends ", needs attention".
     return this.workspaceHeader(name).getByLabel(`Settings for ${name}`);
   }
 
@@ -632,8 +500,6 @@ export class CanopyAppDriver {
   }
 
   async openRemoteControlDialog() {
-    // CAN-3659: Remote Control opens from the account menu; the desktop
-    // sidebar nav no longer lists it.
     const menu = await this.#openAccountMenu();
     await menu.getByTestId('sidebar-account-menu-item-remote-control').click();
     await this.expectRemoteControlModal();
@@ -649,23 +515,11 @@ export class CanopyAppDriver {
     await this.expectSettingsSection(section);
   }
 
-  /**
-   * Open a hosted account settings page (CAN-4421) from the Settings rail:
-   * `account`, `profile`, `digests`, `notifications`, `integrations`, `git`,
-   * `security` or `billing`. Settings must already be open with hosted
-   * settings available (the launcher pins the flag on).
-   */
   async openAccountSettingsPage(page) {
     await this.window.getByTestId(`settings-nav-account-${page}`).click();
     await this.expectAccountSettingsPage(page);
   }
 
-  /**
-   * Assert a hosted account page is showing, in any host state. Pages with
-   * "On this computer" sections that always render (Account, Notifications,
-   * Git) also wait for that region; Public profile's catalog card is
-   * flag-gated, so it waits for the page frame only.
-   */
   async expectAccountSettingsPage(page) {
     const pageKey = `account/${page}`;
     await expect(
@@ -685,7 +539,6 @@ export class CanopyAppDriver {
     }
   }
 
-  /** Exercise the compatibility entry point and wait for canonical Customize UI. */
   async openPluginsTab(tab) {
     await this.window.evaluate((target) => {
       const management = target === 'installed' || target === 'marketplaces';
@@ -761,10 +614,6 @@ export class CanopyAppDriver {
     ).toBeVisible();
   }
 
-  /**
-   * Legacy names open Marketplaces or Customize's Installed tab; an item
-   * type is a tick in the Filter menu now, not a tab.
-   */
   async expectPluginsTab(tab) {
     const sources = tab === 'marketplace' || tab === 'marketplaces';
     await this.expectPluginsPage();
@@ -788,31 +637,6 @@ export class CanopyAppDriver {
   }
 }
 
-/**
- * Close a panel tab via its hover-revealed close control.
- *
- * The close button shares its slot with the tab's leading icon and is only
- * hit-testable while the tab is `:hover`-ed (`panels.css` swaps the two:
- * the icon goes `visibility: hidden`, the button gets `pointer-events`).
- * On loaded CI runners the `:hover` state repeatedly fails to be in effect
- * at hit-test time — re-renders replace the node under a stationary CDP
- * pointer and Chromium does not re-apply `:hover` until the next mouse move
- * — so a one-shot `click()` keeps reporting the icon (`<svg>`/`<path>` from
- * `.canopy-panel-tab-main`) as "subtree intercepts pointer events" until it
- * times out (CAN-2436: Internal Release 32456587191 attempts 1+3, standalone
- * verify run 32464410606 across five shards / six specs). Re-establish hover
- * and retry the pair until the reveal sticks; the click itself still goes
- * through real pointer dispatch, so a genuinely unclickable control still
- * fails after the deadline.
- *
- * A BUSY tab (a chat streaming its turn) keeps its spinner on hover and
- * renders no close button at all, so close it from its context menu instead
- * of through this helper — see `chat-tab-busy-hover.spec.mjs`.
- *
- * @param {import('playwright').Page} window - window that owns the tab strip
- * @param {string} panelId - panel id, i.e. the `panel-tab-${panelId}` testid
- *   suffix (`panel-chat-<chatId>` for chat tabs)
- */
 export async function closePanelTab(
   window,
   panelId,
@@ -820,8 +644,6 @@ export async function closePanelTab(
 ) {
   const tab = window.getByTestId(`panel-tab-${panelId}`);
   const close = window.getByTestId(`panel-tab-close-${panelId}`);
-  // Windows native hover/click dispatch can take >2s after actionability has
-  // passed. Let each real action finish within the existing total retry budget.
   const actionTimeout = process.platform === 'win32' ? 10_000 : 2_000;
   await expect(async () => {
     await tab.hover({ timeout: actionTimeout });
@@ -829,104 +651,20 @@ export async function closePanelTab(
   }).toPass({ timeout });
 }
 
-function boundingBoxesMatch(a, b, tolerance) {
-  return (
-    a !== null &&
-    b !== null &&
-    Math.abs(a.x - b.x) <= tolerance &&
-    Math.abs(a.y - b.y) <= tolerance &&
-    Math.abs(a.width - b.width) <= tolerance &&
-    Math.abs(a.height - b.height) <= tolerance
-  );
+export async function windowSendStamp(window) {
+  return window.evaluate(async () => {
+    const { identityGeneration } = await window.api.workspaceContext.get();
+    const startup = await window.api.waitForWorkspaceStartup();
+    return {
+      composerOwner: identityGeneration,
+      composerRunId: startup?.composerRunId,
+    };
+  });
 }
 
-function formatBoundingBox(box) {
-  return box === null
-    ? 'null'
-    : `{ x: ${box.x}, y: ${box.y}, width: ${box.width}, height: ${box.height} }`;
-}
-
-/**
- * Resolve once `locator`'s bounding box has been unchanged for `stableMs`.
- *
- * Measure-then-point interactions (`boundingBox()` → `mouse.move`/`down`) are
- * only correct while the geometry they measured still holds. The sidebar's
- * compact-viewport collapse-into-"More" is an async measurement pass that can
- * land after a spec has already measured a row, moving it out from under the
- * held pointer (CAN-2583). Waiting for a settled box replaces the arbitrary
- * sleeps that would otherwise paper over that race.
- *
- * Boxes are compared with a sub-pixel `tolerance` rather than strict
- * equality: Playwright reports fractional CSS pixels, and demanding
- * bit-identical doubles would let a hair of jitter burn the whole timeout —
- * reintroducing the flake this helper exists to remove. The candidate box is
- * pinned for the whole stable window, so cumulative drift is bounded by
- * `tolerance` and cannot creep poll by poll. The shift this guards against is
- * ~164px, so 0.5px is nowhere near it.
- *
- * @param {import('playwright').Locator} locator - element to measure
- * @returns {Promise<{x: number, y: number, width: number, height: number}>}
- *   the settled bounding box
- */
-/**
- * Per-candidate probe budget inside {@link revealRowActions}. Short on
- * purpose: a candidate that cannot answer promptly is one the sidebar is busy
- * replacing, and the enclosing retry will look again.
- */
 const CANDIDATE_PROBE_TIMEOUT_MS = 2_000;
+const ROW_ACTION_CLICK_TIMEOUT_MS = 5_000;
 
-/**
- * Wait until a locator resolves to an element that stays connected and stops
- * moving. Lifted out of `workspace-header-hover-click.spec.mjs` and
- * `sidebar-row-actions-menu-open.spec.mjs`, which each carried an identical
- * copy, so every hover-reveal path settles the same way.
- *
- * @param {import('playwright').Page} window
- * @param {import('playwright').Locator} locator
- * @returns {Promise<{x: number, y: number, width: number, height: number}>}
- *   the settled bounding box
- */
-export async function waitForStableLocator(window, locator) {
-  await expect(async () => {
-    const element = await locator.elementHandle();
-    expect(element).not.toBeNull();
-    await window.waitForTimeout(750);
-    expect(await element.evaluate((node) => node.isConnected)).toBe(true);
-  }).toPass({ timeout: 15_000 });
-  // Connectedness alone is not enough: the sidebar's async collapse-into-
-  // "More" measurement pass can move a still-connected row between this
-  // check and the hover that follows, so the hover lands off the row and the
-  // reveal never fires (CAN-2583). Require settled geometry too.
-  return waitForStableBoundingBox(locator);
-}
-
-/**
- * Reveal a sidebar row's hover-only trailing actions and return the control
- * that actually became clickable.
- *
- * Two things make this harder than `locator.hover()`:
- *
- *  - `WorkspaceSectionHeader` renders the trailing overlay
- *    `pointer-fine:invisible` until `group-hover/sidebar-item` lands, and
- *    `visibility: hidden` is the one state Playwright will not click through.
- *    A hover that lands anywhere else leaves the control hidden, and the whole
- *    budget is then spent reporting "element is not visible" against the
- *    control rather than against the hover that actually failed.
- *  - The same accessible name can exist several times over: the live row, a
- *    pinned copy of it, and the zero-sized host the collapse-into-"More"
- *    measurement pass renders into. Hovering the row a caller *thinks* owns
- *    the control is therefore not reliable — the sized instance can belong to
- *    a different row entirely.
- *
- * So work from the control outwards: for each instance that has a real box,
- * hover the `group/sidebar-item` that owns it and check whether that instance
- * became visible. Zero-sized instances are the measurement copies and are
- * skipped.
- *
- * @param {import('playwright').Page} window
- * @param {import('playwright').Locator} control - may match more than one node
- * @returns {Promise<import('playwright').Locator>} the revealed instance
- */
 export async function revealRowActions(window, control) {
   let revealed = null;
   await expect(async () => {
@@ -934,18 +672,6 @@ export async function revealRowActions(window, control) {
     expect(candidates.length).toBeGreaterThan(0);
     const diagnostics = [];
     for (const [index, candidate] of candidates.entries()) {
-      // Re-measure every attempt: the sidebar's async collapse-into-"More"
-      // pass can move a still-connected row between one poll and the next
-      // (CAN-2583), and a box captured once sends the pointer to where the
-      // row used to be.
-      //
-      // Every candidate operation is explicitly bounded. This repository sets
-      // no `actionTimeout`, so Playwright's default is "wait forever" — and a
-      // candidate that detaches during the very rerender we are racing would
-      // block here indefinitely. `toPass` cannot cancel a callback that is
-      // already pending, so an unbounded call does not fail this helper with
-      // its own diagnostic; it hangs until the enclosing test times out with a
-      // generic message. A detached candidate is a retryable miss, not a wait.
       let state = null;
       try {
         state = await candidate.evaluate(
@@ -960,8 +686,6 @@ export async function revealRowActions(window, control) {
                 width: rect.width,
                 height: rect.height,
               },
-              // Read from the control itself: the row can be laid out while
-              // the control inside it is still withheld.
               opacity: Number(style.opacity),
               pointerEvents: style.pointerEvents,
               visibility: style.visibility,
@@ -977,23 +701,12 @@ export async function revealRowActions(window, control) {
 
       const { row } = state;
       if (row.width === 0 || row.height === 0) {
-        // The zero-sized host the collapse-into-"More" measurement pass
-        // renders into. Never a real control.
         diagnostics.push(`#${index}: zero-sized row`);
         continue;
       }
 
-      // A leading coordinate inside the row: inside the hover group, and on
-      // nothing that swallows the pointer. `workspace-header-hover-click`
-      // drives this surface the same way for the same reason.
       await window.mouse.move(row.x + 20, row.y + row.height / 2);
 
-      // Actionability, not visibility. Playwright calls an element visible
-      // when it has a layout box, and this sidebar withholds its actions with
-      // `opacity-0 pointer-events-none` — which keeps the box. Returning on
-      // `isVisible()` therefore hands back a control the caller's `.click()`
-      // then fails on, with exactly the generic "element is not visible"
-      // timeout this helper exists to replace.
       let revealedState = null;
       try {
         revealedState = await candidate.evaluate(
@@ -1039,56 +752,16 @@ export async function revealRowActions(window, control) {
   return revealed;
 }
 
-export async function waitForStableBoundingBox(
-  locator,
-  { stableMs = 300, timeout = 10_000, pollMs = 50, tolerance = 0.5 } = {},
-) {
-  const deadline = Date.now() + timeout;
-  let candidate = null;
-  let candidateSince = 0;
-  let previous = null;
-  for (;;) {
-    // `boundingBox()` defaults to NO timeout (Playwright's own default is 0,
-    // and this repo sets no `actionTimeout`), so an absent or detached
-    // locator would block here forever — past this helper's deadline, past
-    // its diagnostic, all the way to the enclosing 60s test timeout and its
-    // useless generic message. Bound every poll by the remaining budget, and
-    // never by 0, which Playwright reads as "wait forever".
-    let box = null;
-    try {
-      box = await locator.boundingBox({
-        timeout: Math.max(1, deadline - Date.now()),
-      });
-    } catch {
-      // Unresolvable this poll: fall through as "not settled" and let the
-      // deadline check below report it with the collected geometry.
-      box = null;
-    }
-    const now = Date.now();
-    if (box !== null && boundingBoxesMatch(box, candidate, tolerance)) {
-      if (now - candidateSince >= stableMs) return box;
-    } else {
-      previous = candidate;
-      candidate = box;
-      candidateSince = now;
-    }
-    if (now >= deadline) {
-      throw new Error(
-        `Bounding box never held still for ${stableMs}ms within ${timeout}ms. ` +
-          `Last: ${formatBoundingBox(candidate)}, previous: ${formatBoundingBox(previous)}`,
-      );
-    }
-    await locator.page().waitForTimeout(pollMs);
-  }
+export async function clickRowAction(window, control) {
+  await expect(async () => {
+    const revealed = await revealRowActions(window, control);
+    await revealed.click({
+      scroll: 'none',
+      timeout: ROW_ACTION_CLICK_TIMEOUT_MS,
+    });
+  }).toPass({ timeout: 30_000 });
 }
 
-/*
- * Workflows edit shell (CAN-4072). Automations and pipelines open in one
- * full-page shell with Definition / Trigger / Runs sections. Adapters keep
- * their older test ids for Back and Save, so the helpers below match either.
- */
-
-// A pipeline (CAN-4319) leaves through the first crumb of the page's bar.
 const WORKFLOW_EDIT_BACK_SELECTOR = [
   '[data-testid="workflow-edit-back"]',
   '[data-testid="pipeline-editor-back"]',
@@ -1100,27 +773,10 @@ const WORKFLOW_EDIT_SAVE_SELECTOR = [
   '[data-testid="workflow-edit-save"]',
 ].join(', ');
 
-/** The edit target the navigation store holds, or null on the list. */
 export async function workflowEditTarget(page) {
   return page.evaluate(
     () => window.__canopyNavigationTestApi?.workflowEdit() ?? null,
   );
-}
-
-/**
- * Selects a shell section (`definition`, `trigger` or `runs`) and returns
- * its mounted panel. Visited sections stay mounted but hidden, so scope
- * field lookups to the returned panel.
- */
-export async function openWorkflowEditSection(page, section) {
-  const shell = page.getByTestId('workflow-edit-shell');
-  await expect(shell).toBeVisible();
-  const tab = shell.getByTestId(`workflow-edit-tab-${section}`);
-  await tab.click();
-  await expect(tab).toHaveAttribute('aria-selected', 'true');
-  const panel = shell.getByTestId(`workflow-edit-section-${section}`);
-  await expect(panel).toBeVisible();
-  return panel;
 }
 
 function isWorkflowEditDraftTarget(target) {
@@ -1133,19 +789,10 @@ function isWorkflowEditDraftTarget(target) {
   );
 }
 
-/**
- * Presses the shell's primary Save (`Create workflow` on a draft) and
- * waits until it lands: a draft swaps to its saved item in place, and a
- * saved item reports no unsaved edits. The shell stays open on the saved
- * item. A draft's `data-dirty` is always "false" (its save state is "new"),
- * so drafts are tracked through the navigation target instead.
- */
 export async function saveWorkflowEdit(page, { timeout = 30_000 } = {}) {
   const shell = page.getByTestId('workflow-edit-shell');
   await expect(shell).toBeVisible();
   const draft = isWorkflowEditDraftTarget(await workflowEditTarget(page));
-  // A pipeline's actions render in the page's toolbar, outside the shell
-  // (CAN-4319), so Save is found on the page.
   const save = page.locator(WORKFLOW_EDIT_SAVE_SELECTOR).first();
   await expect(save).toBeEnabled();
   await save.click();
@@ -1161,61 +808,10 @@ export async function saveWorkflowEdit(page, { timeout = 30_000 } = {}) {
   await expect(save).not.toHaveAttribute('aria-busy', 'true', { timeout });
 }
 
-/**
- * Opens the edit shell's ⋯ menu and returns the row with `testId` (Turn
- * on/off, Duplicate or Delete). The menu is portaled, so the row is found on
- * the page rather than inside the shell.
- */
-export async function workflowEditMenuItem(page, testId) {
-  const menu = page.getByTestId('workflow-edit-menu');
-  if (!(await menu.isVisible())) {
-    await page
-      .getByTestId('workflow-edit-shell')
-      .getByTestId('workflow-edit-more')
-      .click();
-  }
-  await expect(menu).toBeVisible();
-  return menu.getByTestId(testId);
-}
-
-/**
- * Deletes the open item through the ⋯ menu and the shell's confirmation.
- * `deleteTestId` is the adapter's Delete id; its confirm button takes the
- * same id with `-confirm`.
- */
-export async function deleteFromWorkflowEdit(page, deleteTestId) {
-  await (await workflowEditMenuItem(page, deleteTestId)).click();
-  await expect(page.getByTestId('workflow-edit-delete-dialog')).toBeVisible();
-  await page.getByTestId(`${deleteTestId}-confirm`).click();
-}
-
-/**
- * Presses the shell's Back. With `discard`, answers the unsaved-changes
- * dialog with Discard; without it, the shell must leave without asking.
- * Resolves once the navigation store has moved off this edit target (to the
- * list, or to the target's `returnTo`).
- */
-export async function backFromWorkflowEdit(page, { discard = false } = {}) {
-  const before = JSON.stringify(await workflowEditTarget(page));
-  const dialog = page.getByTestId('workflows-unsaved-dialog');
-  await page.locator(WORKFLOW_EDIT_BACK_SELECTOR).first().click();
-  if (discard) {
-    await expect(dialog).toBeVisible();
-    await page.getByTestId('workflows-unsaved-discard').click();
-  }
-  await expect(dialog).toBeHidden();
-  await expect
-    .poll(async () => JSON.stringify(await workflowEditTarget(page)))
-    .not.toBe(before);
-}
-
 async function discardWorkflowEditInWindow(page) {
   if (page.isClosed()) return;
   const dialog = page.getByTestId('workflows-unsaved-dialog');
   const shell = page.getByTestId('workflow-edit-shell');
-  // `data-dirty` stays "false" on an edited draft, so leave any open shell
-  // (or not-found state) through Back. A Back can land on the `returnTo`
-  // item, which may itself hold edits.
   for (let attempt = 0; attempt < 4; attempt += 1) {
     if (await dialog.isVisible().catch(() => false)) {
       await page.getByTestId('workflows-unsaved-discard').click();
@@ -1240,13 +836,6 @@ async function discardWorkflowEditInWindow(page) {
   }
 }
 
-/**
- * Leaves every window clean so app teardown is not held by the
- * unsaved-changes quit prompt. Accepts a page or the Electron app (every
- * window). If the shell is open, presses Back (and Discard when it asks);
- * if that cannot run (a modal covers Back), clears the dirty report main
- * uses to intercept the quit. Never throws.
- */
 export async function discardWorkflowEditIfOpen(pageOrApp) {
   if (!pageOrApp) return;
   const pages =
@@ -1255,9 +844,7 @@ export async function discardWorkflowEditIfOpen(pageOrApp) {
     if (page.isClosed()) continue;
     try {
       await discardWorkflowEditInWindow(page);
-    } catch {
-      // Fall through to the dirty-report reset below.
-    }
+    } catch {}
     await page
       .evaluate(() => window.api?.appWindow?.setUnsavedChanges?.(false))
       .catch(() => undefined);

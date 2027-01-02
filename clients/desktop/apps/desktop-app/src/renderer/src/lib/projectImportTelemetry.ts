@@ -12,21 +12,12 @@ import type {
 } from '@canopy/desktop-shared/types';
 import type { ImportProjectsSource } from '@/stores/importProjectsModalStore';
 
-/**
- * Project import telemetry (CAN-4635): the first-run page's visit
- * (`onboarding:first_run_import_view` / `_end`) and one `projects:import_end`
- * per submitted import request from either surface. Context is enums,
- * booleans and counts only: no names, paths, scan or workspace ids. Every
- * entry point is no-throw, so telemetry never changes import behavior.
- */
-
 const VISIT_VIEW = 'canopy.first_run_import_view';
 const VISIT_END = 'canopy.first_run_import';
 const SUBMISSION = 'canopy.project_import';
 
 export type ProviderConnection = 'connected' | 'not_connected' | 'unknown';
 
-/** Unresolved, or a check that failed without an answer, is `unknown`. */
 export function providerConnection(
   status: AgentProviderAuthStatus | null,
 ): ProviderConnection {
@@ -40,18 +31,12 @@ export interface ProviderConnections {
   readonly codex: ProviderConnection;
 }
 
-/**
- * The latest completed scan the surface shows. A failed rescan that leaves
- * an earlier result on screen (and importable) keeps that result; only a
- * surface with no successful scan reports `failed`.
- */
 export type ImportScanState =
   | { readonly kind: 'unknown' }
   | { readonly kind: 'failed' }
   | {
       readonly kind: 'completed';
       readonly scan: ExternalProjectDiscoverResponse;
-      /** What the surface offers to import from this scan. */
       readonly found: readonly ExternalProjectCandidate[];
     };
 
@@ -103,9 +88,7 @@ function randomKey(): string | undefined {
 function safely(run: () => void): void {
   try {
     run();
-  } catch {
-    // Telemetry must never change import behavior.
-  }
+  } catch {}
 }
 
 export type ProjectImportOutcome =
@@ -121,11 +104,6 @@ export interface ProjectImportResultCounts {
   readonly importedClaudeCount: number;
   readonly importedCodexCount: number;
   readonly failedCount: number;
-  /**
-   * `failedCount` split by a closed reason, from each result's status and
-   * `retryable` flag only (never its message): skipped, failed but
-   * retryable, failed for good, or a selection the response did not mention.
-   */
   readonly skippedCount: number;
   readonly failedRetryableCount: number;
   readonly failedFinalCount: number;
@@ -133,13 +111,6 @@ export interface ProjectImportResultCounts {
   readonly chatsImportedCount: number;
 }
 
-/**
- * Derives a submission's counts from the import response's per-item
- * results. A project used with both providers counts in both provider
- * buckets but once in the totals; selections the response did not confirm
- * as imported count as failed. A thrown request is `request_failed` with no
- * confirmed imports, which is not proof the backend committed nothing.
- */
 export function deriveProjectImportResult(
   selectedIds: readonly string[],
   candidates: readonly ExternalProjectCandidate[],
@@ -214,7 +185,6 @@ export function deriveProjectImportResult(
   };
 }
 
-/** The modal's opening entry, normalized; other entries are omitted. */
 export function projectImportModalEntry(
   source: ImportProjectsSource | undefined,
 ): 'invite' | 'settings' | 'app_advisor' | undefined {
@@ -241,18 +211,10 @@ export interface ProjectImportSubmissionSnapshot {
 }
 
 export interface ProjectImportSubmissionTracker {
-  /** Records the response; returns its derived counts. */
   settle(response: ExternalProjectImportResponse): ProjectImportResultCounts;
-  /** Records a thrown request; returns its derived counts. */
   fail(): ProjectImportResultCounts;
 }
 
-/**
- * Starts one `projects:import_end` lifecycle for a submitted request, with
- * its own operation key and duration. Scan, selection and connection
- * context are snapshotted now, so later selection changes do not leak into
- * the result. Only the first settle or fail emits.
- */
 export function startProjectImportSubmission(
   snapshot: ProjectImportSubmissionSnapshot,
 ): ProjectImportSubmissionTracker {
@@ -303,8 +265,6 @@ export function startProjectImportSubmission(
         unconfirmed_count: counts.unconfirmedCount,
         chats_imported_count: counts.chatsImportedCount,
       };
-      // A partial import is neither a success nor a total failure: it fails
-      // as `other`, so each of the three outcomes is separable downstream.
       if (counts.outcome === 'imported')
         succeedClientOperation(SUBMISSION, { operationKey, context });
       else
@@ -323,23 +283,14 @@ export function startProjectImportSubmission(
 }
 
 export interface FirstRunImportVisit {
-  /** Emits the view and starts completion timing; once per visit. */
   begin(connections: ProviderConnections): void;
   markPickedFolder(): void;
-  /** The AI Credits account row was shown, in any of its states. */
   markCreditsOffered(): void;
   readonly pickedFolder: boolean;
-  /** Folds a settled submission into the visit's totals. */
   recordSubmission(counts: ProjectImportResultCounts): void;
-  /** Emits the completion once, on the visit's first `finish()`. */
   complete(scan: ImportScanState, connections: ProviderConnections): void;
 }
 
-/**
- * One logical first-run page visit. The page holds it for its mount, so
- * React effect replay reuses it and a real remount gets a fresh key. An
- * unmount without `complete` emits nothing.
- */
 export function createFirstRunImportVisit(): FirstRunImportVisit {
   const operationKey = randomKey();
   let begun = false;

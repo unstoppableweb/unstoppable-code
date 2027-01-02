@@ -73,15 +73,6 @@ export function normalizeWindowBounds(value: unknown): WindowBounds | null {
   return { x, y, width, height };
 }
 
-/**
- * Validate the persisted App Advisor window bounds. The preference key
- * `appAdvisorDialogBounds` is legacy-named — it was retained from the
- * earlier floating-dialog implementation to avoid a preference migration —
- * but the persisted value is now the standalone App Advisor
- * `BrowserWindow` bounds. The size floor matches the App Advisor
- * window's minimum usable dimensions; invalid values return `null` so
- * the window can fall back to its built-in default size.
- */
 export function normalizeAppAdvisorDialogBounds(
   value: unknown,
 ): PreferencesData['appAdvisorDialogBounds'] {
@@ -130,7 +121,6 @@ function isValidMappingItem(item: unknown): item is BranchDisplayMapping {
     item.settings === null
   )
     return false;
-  // Validate examples/readonlyExampleCount if present; normalization backfills defaults
   if ('examples' in item && !Array.isArray(item.examples)) return false;
   if (
     'readonlyExampleCount' in item &&
@@ -300,9 +290,6 @@ export function normalizeChatTabPluginSelections(
   const mcpHttpAuthPreferences = normalizeMcpHttpAuthPreferences(
     value.mcpHttpAuthPreferences,
   );
-  // Accept either `collectionIds` (canonical) or the deprecated `bundleIds`
-  // alias on input, merge + de-duplicate them, and persist only
-  // `collectionIds` on output.
   const collectionIdsInput = normalizeStringArray(value.collectionIds);
   const legacyBundleIds = normalizeStringArray(value.bundleIds);
   const seen = new Set<string>();
@@ -393,6 +380,8 @@ function normalizeNotificationCategories(
     pipeline: normalizeBoolean(value.pipeline, fallback.pipeline),
     terminal: normalizeBoolean(value.terminal, fallback.terminal),
     runComment: normalizeBoolean(value.runComment, fallback.runComment),
+    botLogin: normalizeBoolean(value.botLogin, fallback.botLogin),
+    botDecision: normalizeBoolean(value.botDecision, fallback.botDecision),
     activation: normalizeBoolean(value.activation, fallback.activation),
   };
 }
@@ -421,10 +410,6 @@ export function normalizeInAppNotifications(
 
   const placementChosen = value.placementChosen === true;
   const storedPlacement = normalizeInAppNotificationPlacement(value.placement);
-  // Older builds wrote `bottom-right` automatically on every save. Discard
-  // that unchosen legacy value to follow the app default, even when it is also
-  // bottom-right. Retain other valid legacy corners: a missing chosen flag
-  // cannot distinguish their explicit choices from historical defaults.
   const placement =
     storedPlacement === 'bottom-right' && !placementChosen
       ? undefined
@@ -494,6 +479,14 @@ export function normalizeOsNotifications(
           rawCategorySounds.runComment,
           fallback.categorySounds.runComment,
         ),
+        botLogin: normalizeCategorySound(
+          rawCategorySounds.botLogin,
+          fallback.categorySounds.botLogin,
+        ),
+        botDecision: normalizeCategorySound(
+          rawCategorySounds.botDecision,
+          fallback.categorySounds.botDecision,
+        ),
         activation: normalizeCategorySound(
           rawCategorySounds.activation,
           fallback.categorySounds.activation,
@@ -522,7 +515,6 @@ function normalizeIsoTimestamp(value: unknown): string | undefined {
     : undefined;
 }
 
-/** Narrows persisted unknowns to plain objects without a type assertion. */
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
@@ -601,10 +593,6 @@ export function normalizeDataSharingOptInHistory(
     : undefined;
 }
 
-/**
- * #5222 is not on this base. Retain only its exact compatibility input until
- * its raw-input conversion is integrated; all live checklist state is dropped.
- */
 export function preserveLegacyPlanModeInput(
   value: unknown,
 ): LegacyPlanModeChecklistInput | undefined {
@@ -640,7 +628,6 @@ const ACCOUNT_PROXY_CONNECTION_KINDS: ReadonlySet<string> = new Set([
   'device',
 ]);
 
-/** A stored proxy connection, or null when it is missing or malformed. */
 export function normalizeAccountProxyConnection(
   value: unknown,
 ): AccountProxyConnection | null {

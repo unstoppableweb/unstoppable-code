@@ -21,47 +21,13 @@ import {
 } from '../lib/canopy-cloud-account-store';
 import { logMainProcessWarn } from '../lib/main-process-logging';
 
-/**
- * Desktop hosted settings session bridge.
- *
- * Main exchanges the captured desktop credential (`csk_`) for a same-account
- * web session through the existing auth-link mint and consume routes, and
- * keeps that session's cookies in an isolated, in-memory Electron partition.
- * Cookies never reach renderer content: only main issues requests from the
- * partition, and only to the configured cloud origin.
- *
- * Requests use `net.request` with the partition session rather than
- * `ses.fetch`. In Electron 42, `ses.fetch(..., { redirect: 'manual' })`
- * registers no `redirect` listener, so the request dies with "Redirect was
- * cancelled" and the consume route's 303 status and `Location` are never
- * observable. `net.request` exposes the redirect event, and its documented
- * `origin` option sends the `Origin` header Better Auth's origin check needs
- * (verified in the Electron spike; see
- * docs/planning/2026-10-16-desktop-account-organization-settings/spikes.md).
- */
-
 export const SETTINGS_BRIDGE_PARTITION = 'canopy-settings-bridge';
-/** Dispose after this long with no operation and no retained stream. */
 export const SETTINGS_BRIDGE_IDLE_MS = 15 * 60 * 1000;
-/** Upper bound on the best-effort sign-out during disposal. */
 export const SETTINGS_BRIDGE_SIGN_OUT_TIMEOUT_MS = 2_000;
-/** Upper bound on clearing the partition during disposal. */
 const CLEAR_STORAGE_TIMEOUT_MS = 2_000;
-/** Timeout for each request the mint makes (mint, consume, bootstrap). */
 const MINT_STEP_TIMEOUT_MS = 15_000;
-/**
- * A failed mint is not retried by background callers for this long, so a
- * renderer refetch loop cannot drive the auth-link mint rate limit. A user
- * action may retry immediately.
- */
 const MINT_FAILURE_COOLDOWN_MS = 30_000;
-/**
- * The bootstrap the mint reads to check the viewer answers the first
- * account-scoped `settings.bootstrap` read of the same mint, once, within
- * this window, so opening Settings does not fetch the bootstrap twice.
- */
 export const SETTINGS_BRIDGE_MINT_BOOTSTRAP_TTL_MS = 30_000;
-/** Where the minted web session would land; the redirect is never followed. */
 const AUTH_LINK_REDIRECT_PATH = '/';
 const SIGN_OUT_PATH = '/api/auth/sign-out';
 const SAFE_METHODS: ReadonlySet<string> = new Set(['GET', 'HEAD']);
@@ -87,12 +53,7 @@ export interface SettingsBridgeRequestInit {
   headers?: Record<string, string>;
   body?: string | Uint8Array;
   signal?: AbortSignal;
-  /**
-   * Send `Origin` = the configured web origin (Better Auth). Writes send it
-   * regardless, as a browser does for a same-origin POST.
-   */
   authOrigin?: boolean;
-  /** A 401 rejects a typed credential, so the session stays ready. */
   rejectedCredentialOn401?: boolean;
 }
 
@@ -114,7 +75,6 @@ function sessionEndedError(): SettingsOperationError {
   return settingsError('expired', 'The hosted settings session ended.');
 }
 
-/** A sent mutation whose response was discarded may still have landed. */
 function discardedResponseError(method: string): SettingsOperationError {
   return SAFE_METHODS.has(method)
     ? sessionEndedError()
@@ -140,7 +100,6 @@ function originOf(baseUrl: string): string {
   }
 }
 
-/** Abort when any input signal aborts, or after `timeoutMs`. */
 function combinedSignal(
   signals: readonly (AbortSignal | undefined)[],
   timeoutMs?: number,
@@ -187,16 +146,9 @@ interface SessionRequestInit {
   body?: string | Uint8Array;
   origin?: string;
   signal: AbortSignal;
-  /** Called once when the request and any body have fully finished. */
   onDone?: () => void;
 }
 
-/**
- * One request from the isolated partition: credentials included, redirects
- * reported (never followed), no HTTP cache. A redirect resolves to a bodiless
- * response carrying the status and absolute `Location`; Electron then cancels
- * the request. The body streams, so SSE works over the same call.
- */
 function requestInSession(
   ses: Session,
   url: string,
@@ -252,8 +204,6 @@ function requestInSession(
       } catch (error) {
         reject(error instanceof Error ? error : new Error('Invalid redirect'));
       }
-      // Not calling followRedirect(): Electron cancels the request when this
-      // listener returns and reports "Redirect was cancelled", ignored below.
     });
     request.on('response', (message) => {
       if (settled) return;
@@ -337,7 +287,6 @@ function requestInSession(
 
 let bridgePartitionSession: Session | null = null;
 
-/** The isolated in-memory partition (no `persist:` prefix, no HTTP cache). */
 function bridgePartition(): Session {
   if (bridgePartitionSession !== null) return bridgePartitionSession;
   const ses = electronSession.fromPartition(SETTINGS_BRIDGE_PARTITION, {
@@ -351,10 +300,6 @@ function bridgePartition(): Session {
   return ses;
 }
 
-/**
- * Every generation shares the one partition, so a new generation consumes
- * its auth link only after earlier teardowns cleared the jar.
- */
 let partitionTeardown: Promise<void> = Promise.resolve();
 
 function notePartitionTeardown(teardown: Promise<void>): void {
@@ -394,8 +339,6 @@ function mintFailure(error: unknown): SettingsOperationError {
         return settingsError('invalid_response');
       case 'http-error': {
         const status = error.status;
-        // 403: a pending two-factor requirement or a principal that may not
-        // hold a browser session. Terminal: never remint to get around it.
         if (status === 403) return settingsError('expired', undefined, 403);
         if (status === 401)
           return settingsError('unauthenticated', undefined, 401);
@@ -410,7 +353,6 @@ function mintFailure(error: unknown): SettingsOperationError {
   return settingsError('failed');
 }
 
-/** Captured once per mint; a later stage never uses another account's key. */
 export async function settingsBridgeCredentials(
   accountId: string,
 ): Promise<CanopyCloudCredentialContext> {
@@ -430,40 +372,32 @@ export async function settingsBridgeCredentials(
   };
 }
 
-/** The account-scoped bootstrap read, exactly as the settings table builds it. */
 function accountBootstrapRequest(): { method: string; path: string } {
   return settingsOperationRequest('settings.bootstrap', {});
 }
 
 export class SettingsBridgeSession {
   readonly accountId: string;
-  /** Increments per credential generation (one session per generation). */
   readonly generation: number;
-  /** Normalized cloud base URL the session was created for. */
   readonly baseUrl: string;
-  /** The only origin the partition ever sends credentials to. */
   readonly origin: string;
 
   private currentState: SettingsBridgeState = 'uninitialized';
   private readonly lifetime = new AbortController();
   private readonly listeners = new Set<(state: SettingsBridgeState) => void>();
   private minting: Promise<void> | null = null;
-  /** Bumped per mint; a response from an earlier mint is discarded. */
   private mintEpoch = 0;
-  /** One user-initiated remint, granted only by a 401 on a ready session. */
   private remintAvailable = false;
   private lastMintFailure: {
     error: SettingsOperationError;
     at: number;
   } | null = null;
-  /** Whether the partition may hold this session's cookies. */
   private cookiesIssued = false;
   private retainedStreams = 0;
   private inFlight = 0;
   private idleTimer: ReturnType<typeof setTimeout> | null = null;
   private disposed = false;
   private disposal: Promise<void> | null = null;
-  /** The mint's account-scoped bootstrap body, until one read takes it. */
   private mintBootstrap: { body: string; epoch: number; at: number } | null =
     null;
 
@@ -489,10 +423,6 @@ export class SettingsBridgeSession {
     };
   }
 
-  /**
-   * Mint once (single-flight). An expired session remints once, and only for
-   * a user-initiated call after a 401; never in a loop.
-   */
   ensureReady(options: { userInitiated?: boolean } = {}): Promise<void> {
     if (this.disposed) return Promise.reject(sessionEndedError());
     if (this.minting !== null) return this.minting;
@@ -518,13 +448,6 @@ export class SettingsBridgeSession {
     return minting;
   }
 
-  /**
-   * A same-origin request from the isolated partition. Marks activity. A 401
-   * while ready moves the session to `expired`, unless the request says a 401
-   * rejects a typed credential. A response that completes
-   * after disposal or for an earlier mint is discarded: `expired` for a read,
-   * `uncertain` for a mutation, which may have landed.
-   */
   async fetch(
     path: string,
     init: SettingsBridgeRequestInit,
@@ -574,7 +497,6 @@ export class SettingsBridgeSession {
     }
   }
 
-  /** Keep the session alive while a stream is open; returns release. */
   retainStream(): () => void {
     if (this.disposed) return () => undefined;
     this.retainedStreams += 1;
@@ -588,10 +510,6 @@ export class SettingsBridgeSession {
     };
   }
 
-  /**
-   * Abort in-flight work, sign this web session out (best effort, bounded),
-   * and clear the partition. Idempotent; never rejects.
-   */
   dispose(reason: SettingsBridgeDisposeReason): Promise<void> {
     if (this.disposal !== null) return this.disposal;
     this.disposed = true;
@@ -632,15 +550,6 @@ export class SettingsBridgeSession {
     return url;
   }
 
-  /**
-   * The mint's bootstrap for the first `settings.bootstrap` read after the
-   * mint, when that read is account-scoped: the mint read that exact
-   * request, so the payload is the same. The first bootstrap read of any
-   * scope consumes the entry, so a later read (a forced refresh or Retry)
-   * always goes to the network; an organization-scoped read is never
-   * answered from it. A write discards it, since the mint-time payload may
-   * no longer hold.
-   */
   private takeMintBootstrap(method: string, path: string): Response | null {
     if (!SAFE_METHODS.has(method)) this.mintBootstrap = null;
     const entry = this.mintBootstrap;
@@ -674,9 +583,7 @@ export class SettingsBridgeSession {
     for (const listener of Array.from(this.listeners)) {
       try {
         listener(next);
-      } catch {
-        // A listener failure must not break the session lifecycle.
-      }
+      } catch {}
     }
   }
 
@@ -686,7 +593,6 @@ export class SettingsBridgeSession {
     this.idleTimer = null;
   }
 
-  /** Restart the idle clock when nothing is in flight or retained. */
   private touch(): void {
     this.clearIdleTimer();
     if (this.disposed || this.inFlight > 0 || this.retainedStreams > 0) return;
@@ -794,7 +700,6 @@ export class SettingsBridgeSession {
     return this.trustedConsumeUrl(parsed.data.url);
   }
 
-  /** The consume URL must be the configured origin's consume route. */
   private trustedConsumeUrl(value: string): string {
     let url: URL;
     try {
@@ -813,7 +718,6 @@ export class SettingsBridgeSession {
     return url.toString();
   }
 
-  /** Accept only a same-origin 303 whose location is not `/login`. */
   private async consumeAuthLink(consumeUrl: string): Promise<void> {
     let response: Response;
     try {
@@ -841,7 +745,6 @@ export class SettingsBridgeSession {
       throw settingsError('expired', 'The login link was not accepted');
   }
 
-  /** `settings.bootstrap` through the table; its body and the viewer it names. */
   private async readMintBootstrap(): Promise<{
     viewerId: string;
     body: string;
@@ -882,7 +785,6 @@ export class SettingsBridgeSession {
     return { viewerId: parsed.data.viewer.id, body };
   }
 
-  /** Best-effort sign-out of this web session, then clear the partition. */
   private async signOutAndClear(): Promise<void> {
     const ses = bridgePartition();
     const controller = new AbortController();
@@ -902,11 +804,6 @@ export class SettingsBridgeSession {
 let currentSession: SettingsBridgeSession | null = null;
 let generationCounter = 0;
 
-/**
- * The live session for the current account generation, created lazily.
- * Rejects with `unauthenticated` when `accountId` is not the signed-in
- * account. A changed base URL disposes the old session.
- */
 export async function acquireSettingsBridgeSession(
   accountId: string,
 ): Promise<SettingsBridgeSession> {
@@ -930,7 +827,6 @@ export async function acquireSettingsBridgeSession(
   return created;
 }
 
-/** The live session, if any, without reading credentials or creating one. */
 export function peekSettingsBridgeSession(): SettingsBridgeSession | null {
   return currentSession;
 }
@@ -945,16 +841,6 @@ export async function disposeAllSettingsBridgeSessions(
 
 let lifecycleTeardown: (() => void) | null = null;
 
-/**
- * Dispose when the signed-in identity or its credential changes (sign-in,
- * sign-out, account switch, key rotation or revocation) and on `before-quit`.
- * Same-identity refreshes (status and capability merges) keep the session so
- * open streams survive them. The comparison starts from the account main has
- * already loaded; when none is loaded the previous credential is unknown, so
- * the first event disposes. Base-URL changes have no signal
- * (the URL is a build-time constant); acquisition compares it instead.
- * Idempotent.
- */
 export function installSettingsBridgeLifecycle(): () => void {
   if (lifecycleTeardown !== null) return lifecycleTeardown;
   let previous: CanopyCloudAccountEntry | null | undefined =

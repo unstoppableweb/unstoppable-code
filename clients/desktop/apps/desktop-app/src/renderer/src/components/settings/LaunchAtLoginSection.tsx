@@ -27,21 +27,9 @@ function failureCopy(requested: boolean): string {
     : 'Could not turn this off. Try again.';
 }
 
-/**
- * Settings → General → Startup (CAN-3449): whether the OS opens the app when
- * the user signs in. There is no saved preference; the toggle shows the OS's
- * own record, re-read on mount and whenever the window regains focus, so a
- * change made in System Settings or Task Manager is reflected here. The main
- * process writes to the OS and answers with its read-back.
- */
 export function LaunchAtLoginSection(): JSX.Element | null {
   const { status, hydrated, busy, error } = useLaunchAtLoginStatus();
-  // The store records that a round trip failed; the reason behind Copy
-  // details comes from the rejection this toggle saw.
   const [failure, setFailure] = useState<InlineFailure | null>(null);
-  // The status names the platform the OS answered for (the E2E fake can
-  // impersonate Windows); before it loads, the renderer's own platform keeps
-  // the first paint from showing the wrong label.
   const platform = status?.platform ?? launchAtLoginRendererPlatform();
   const supported = status?.supported ?? false;
   const pendingApproval = status?.pendingApproval ?? false;
@@ -58,7 +46,6 @@ export function LaunchAtLoginSection(): JSX.Element | null {
   });
 
   const handleChange = useCallback((next: boolean): void => {
-    // The store records a failed round trip for the error line below.
     setFailure(null);
     useLaunchAtLoginStore
       .getState()
@@ -133,9 +120,6 @@ export function LaunchAtLoginSection(): JSX.Element | null {
         testId="launch-at-login-error"
         secondaryAction={
           platform === 'win32' ? (
-            // The usual cause on Windows is the Startup apps switch in
-            // Windows Settings or Task Manager, which only the user can
-            // flip back.
             <NoticeButton
               onClick={openSystemSettings}
               data-testid="launch-at-login-open-startup-apps"

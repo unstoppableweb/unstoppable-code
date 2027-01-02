@@ -1,5 +1,4 @@
 export interface FastDiffStatsQueue {
-  /** Move the worktree to the front of the fast queue and kick the drain. */
   enqueue: (
     projectId: string,
     worktreeId: string,
@@ -8,16 +7,12 @@ export interface FastDiffStatsQueue {
 }
 
 export interface FastDiffStatsEnqueueOptions {
-  /** A confirmed mutation must be observed even inside the freshness window. */
   bypassFreshness?: boolean;
 }
 
 export interface FastDiffStatsQueueOptions {
-  /** Performs the scoped, skipFetch refresh for one worktree. */
   refresh: (projectId: string, worktreeId: string) => Promise<void>;
-  /** Injectable clock for tests. Defaults to Date.now. */
   now?: () => number;
-  /** Skip a refresh if the worktree was refreshed within this window (ms). */
   skipIfFreshMs?: number;
 }
 
@@ -27,13 +22,6 @@ interface QueueEntry {
   bypassFreshness: boolean;
 }
 
-/**
- * A priority "fast" queue for scoped diff-stats refreshes, mirroring the
- * GitHub PR poller's immediate queue: enqueue moves the worktree to the front
- * (deduped), a single drain runs one refresh at a time (never overlapping), and
- * a worktree refreshed within `skipIfFreshMs` is skipped so bursts (rapid
- * saves, multiple turn_diff events) collapse to one refresh.
- */
 export function createFastDiffStatsQueue(
   options: FastDiffStatsQueueOptions,
 ): FastDiffStatsQueue {
@@ -69,10 +57,7 @@ export function createFastDiffStatsQueue(
         try {
           await refresh(entry.projectId, entry.worktreeId);
           lastRefreshedAt.set(key, now());
-        } catch {
-          // Swallow so one failed refresh cannot stall the queue; a later
-          // trigger can re-enqueue the worktree.
-        }
+        } catch {}
       }
     } finally {
       draining = false;

@@ -1,16 +1,6 @@
 import type { PlatformOperatingSystem } from '@canopy/core-runtime';
 import { hostOperatingSystem } from '@canopy/core-platform/host-platform';
 
-/**
- * Loopback must never go through a proxy (CAN-9084). Harnesses reach the
- * app's own loopback services (the model gateway proxy, MCP proxies) over
- * plain HTTP. Codex's HTTP client applies the system proxy to every request,
- * including `http://127.0.0.1`, unless `NO_PROXY` matches: on Windows it reads
- * the registry proxy, and the registry's usual `<local>` and `127.*` bypass
- * entries do not match an IP literal; on macOS it ignores the system bypass
- * list entirely. A proxy, VPN or security app with a short timeout then cuts
- * every long model stream at the same point.
- */
 const LOOPBACK_NO_PROXY_HOSTS = ['localhost', '127.0.0.1', '::1'] as const;
 
 function noProxyKeys(
@@ -24,26 +14,9 @@ function noProxyKeys(
 }
 
 export interface LoopbackProxyBypassOptions {
-  /**
-   * Windows: set `NO_PROXY` even when the user has none. A Windows `NO_PROXY`
-   * replaces the registry bypass list for tools that read both, so only the
-   * Codex spawn opts in; every other child keeps the registry list.
-   */
   replaceWindowsBypassList?: boolean;
 }
 
-/**
- * Add the loopback hosts to `env`'s `NO_PROXY`, in place, keeping every entry
- * the user set. Callers pass an environment object they own, never a shared
- * or cached one. On POSIX both spellings get the merged list; on Windows,
- * where the names are one variable, the existing key keeps its spelling. A
- * `*` entry already bypasses everything and is left alone.
- *
- * Known limit: for the Codex spawn on Windows, with a system proxy and no
- * `NO_PROXY` of the user's own, the hosts listed only in the registry go
- * through that proxy from Codex and the commands it runs, which inherit
- * this environment.
- */
 export function applyLoopbackProxyBypass<
   T extends Record<string, string | undefined>,
 >(

@@ -11,14 +11,9 @@ interface MarketplaceSkillDetailProps {
   entity?: 'skill' | 'plugin';
   name: string;
   onClose: () => void;
-  /** Share, beside the primary; hidden unless usable (a catalog skill is already public). */
   shareAction?: MarketplaceShareAction;
 }
 
-/**
- * A Marketplace skill's page: its README and requirements, with Install
- * opening the same install review as a skill link.
- */
 export function MarketplaceSkillDetail({
   externalId,
   entity = 'skill',
@@ -34,8 +29,6 @@ export function MarketplaceSkillDetail({
     }),
     [entity, externalId],
   );
-  // Browsing the Marketplace is not the web handoff funnel, so this page
-  // reports no handoff events.
   const landing = usePublicShareLanding(link);
   const snapshot = landing.snapshot;
   const description =
@@ -43,9 +36,6 @@ export function MarketplaceSkillDetail({
       ? snapshot.description || undefined
       : undefined;
   const installed = landing.installed;
-  // The shared detail header (CAN-4261): title, description and meta, the
-  // actions beside the title, no Back (the breadcrumb leads out), and only a
-  // Share it can use; a catalog skill is already public.
   return (
     <MarketplaceDetailPageShell
       title={name}
@@ -79,8 +69,6 @@ export function MarketplaceSkillDetail({
         entity={entity}
         landing={landing}
         onNavigate={onClose}
-        // Install opens the same review every shared resource uses
-        // (CAN-3710); it installs and lands on the skill.
         onInstall={(): void => {
           useNavigationStore.getState().openShareInstall(link, 'in-app');
         }}

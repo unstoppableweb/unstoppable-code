@@ -7,7 +7,6 @@ import { Notice, NoticeButton } from '../../primitives/Notice';
 import { TRY_AGAIN_LABEL } from '../../primitives/useRetry';
 import { CHAT_META_TEXT_CLASS } from '../../primitives/control-button-shared';
 
-/** What the transcript says when a page of messages fails to load. */
 export const TRANSCRIPT_PAGE_LOAD_ERROR = "Couldn't load messages.";
 
 export interface TranscriptPagingControlsProps {
@@ -20,7 +19,6 @@ export interface TranscriptPagingControlsProps {
   onReload: () => void;
 }
 
-/** Place inside the transcript scrollport, at the gap being loaded. */
 export const TranscriptPagingControls = memo(function TranscriptPagingControls({
   loading,
   error,
@@ -36,8 +34,6 @@ export const TranscriptPagingControls = memo(function TranscriptPagingControls({
   const reload = useRef(onReload);
   reload.current = onReload;
   const requested = useRef(false);
-  // Try again had focus: hold it on this row while the page loads, then on
-  // the new Try again if the load fails again (CAN-10261).
   const keepFocus = useRef(false);
   const stopWatching = useRef<(() => void) | null>(null);
   const letGo = useCallback((): void => {
@@ -50,9 +46,6 @@ export const TranscriptPagingControls = memo(function TranscriptPagingControls({
     const row = sentinel.current;
     if (row !== null && row.contains(row.ownerDocument.activeElement)) {
       keepFocus.current = true;
-      // A click or focus elsewhere lets go from the retry on, also while no
-      // row shows yet and when it leaves focus on the body (as Try again's
-      // own unmount does).
       const doc = row.ownerDocument;
       const leave = (event: Event): void => {
         const current = sentinel.current;
@@ -78,7 +71,6 @@ export const TranscriptPagingControls = memo(function TranscriptPagingControls({
     const row = sentinel.current;
     if (!keepFocus.current || !row) return;
     const active = row.ownerDocument.activeElement;
-    // Focus the user moved elsewhere stays there.
     if (
       active !== null &&
       active !== row.ownerDocument.body &&
@@ -148,7 +140,6 @@ export const TranscriptPagingControls = memo(function TranscriptPagingControls({
           />
         </div>
       ) : error ? (
-        // The same 8px room above and below as the loading status.
         <div className="w-full py-2">
           <Notice
             errorSource="transcript-paging-controls"

@@ -1,42 +1,62 @@
 import { randomUUID } from 'node:crypto';
 import type { ExecutionSecretRead } from '@canopy/core-runtime/node/execution-secrets';
-import type { CoreIntegrationLinearCredentialPresenceResult } from '@canopy/protocol/canopy-core';
 import {
-  runLinearPeerQuery,
-  type LinearIssueSearchRoute,
+  LINEAR_ISSUE_TRACKER_PROVIDER_ID,
+  issueTrackerCredentialWriteOf,
+  type CoreIntegrationIssueTrackerCredentialPresenceParams,
+  type CoreIntegrationIssueTrackerCredentialPresenceResult,
+} from '@canopy/protocol/canopy-core';
+import type { RunIssueTrackerId } from './issue-tracker-rollout';
+import {
+  runIssueTrackerPeerOperation,
+  runLinearPeerOperation,
 } from './daemon-linear-issue-search-route';
 
-/*
- * CAN-10593 (L-3): main's daemon reads of the Linear key under owned
- * custody, used only while `LINEAR_TOKEN_OWNED_CUSTODY` is on. Presence,
- * including main's pipeline binding decision, reads the daemon; the raw key
- * reaches main only through the q-10 execution read, for the pipeline run it
- * is bound to. The owned save is L-3b's own peer-only instruction.
- */
+const SAVE = 'core.integration.linear.credential.save';
 
-const PRESENCE_QUERY = 'core.integration.linear.credential.presence';
+export async function saveLinearTokenOnDaemon(token: string): Promise<void> {
+  const write = issueTrackerCredentialWriteOf(token);
+  await runLinearPeerOperation(SAVE, 15_000, async (client, options) => {
+    if (!client.instruction)
+      throw new Error('Linear credential storage unavailable.');
+    const reply = await client.instruction(
+      SAVE,
+      { secret: write.kind === 'set' ? write.secret : '' },
+      {
+        signal: options.signal,
+        metadata: { ...options.metadata, idempotencyKey: randomUUID() },
+      },
+    );
+    if (reply.configured !== (write.kind === 'set'))
+      throw new Error('Linear credential storage did not confirm the change.');
+  });
+}
+
+const PRESENCE_QUERY = 'core.integration.issueTracker.credential.presence';
 const EXECUTION_READ_QUERY = 'core.vault.executionSecret.read';
 
-/** Covers attach, owner adoption and one vault lookup. */
 const DAEMON_LINEAR_PRESENCE_DEADLINE_MS = 15_000;
-/** Covers attach, owner adoption and one vault read. */
 const DAEMON_LINEAR_EXECUTION_READ_DEADLINE_MS = 15_000;
 
-/**
- * Whether the daemon holds the key; any failure to ask reads `unreadable`.
- * Only an owned row echoes `custody`: a mirror-only daemon (an older build's,
- * the CAN-8121 handoff admission) may say `stored` and then refuse the
- * execution read, so its answer is `unreadable` too.
- */
-export async function readLinearCredentialPresenceOnDaemon(
-  route: LinearIssueSearchRoute = {},
-): Promise<CoreIntegrationLinearCredentialPresenceResult['state']> {
+export function readLinearCredentialPresenceOnDaemon(): Promise<
+  CoreIntegrationIssueTrackerCredentialPresenceResult['state']
+> {
+  return readIssueTrackerCredentialPresenceOnDaemon(
+    LINEAR_ISSUE_TRACKER_PROVIDER_ID,
+  );
+}
+
+export async function readIssueTrackerCredentialPresenceOnDaemon(
+  providerId: string,
+): Promise<CoreIntegrationIssueTrackerCredentialPresenceResult['state']> {
+  const params: CoreIntegrationIssueTrackerCredentialPresenceParams = {
+    providerId,
+  };
   try {
-    const { state, custody } = await runLinearPeerQuery(
+    const { state, custody } = await runIssueTrackerPeerOperation(
       PRESENCE_QUERY,
-      route,
       DAEMON_LINEAR_PRESENCE_DEADLINE_MS,
-      (client, options) => client.query(PRESENCE_QUERY, {}, options),
+      (client, options) => client.query(PRESENCE_QUERY, params, options),
     );
     return custody === 'owned' ? state : 'unreadable';
   } catch {
@@ -44,19 +64,12 @@ export async function readLinearCredentialPresenceOnDaemon(
   }
 }
 
-/**
- * The q-10 read (`core.vault.executionSecret.read`) of the Linear key for a
- * pipeline run, never cached. A refusal or an unreachable daemon throws, so
- * the grants report the source as failed; the value is never logged.
- */
-export async function readLinearTokenForExecutionOnDaemon(
-  /** The run's own: its cancellation ends the read and releases the route. */
+export async function readIssueTrackerCredentialForExecutionOnDaemon(
+  provider: RunIssueTrackerId,
   signal?: AbortSignal,
-  route: LinearIssueSearchRoute = {},
 ): Promise<ExecutionSecretRead> {
-  const { reads } = await runLinearPeerQuery(
+  const { reads } = await runLinearPeerOperation(
     EXECUTION_READ_QUERY,
-    route,
     DAEMON_LINEAR_EXECUTION_READ_DEADLINE_MS,
     (client, options) =>
       client.query(
@@ -64,7 +77,7 @@ export async function readLinearTokenForExecutionOnDaemon(
         {
           purpose: 'pipeline.execution',
           key: randomUUID(),
-          sources: [{ kind: 'integration-token', provider: 'linear' }],
+          sources: [{ kind: 'integration-token', provider }],
         },
         options,
       ),
@@ -72,6 +85,6 @@ export async function readLinearTokenForExecutionOnDaemon(
   );
   const [read] = reads;
   if (reads.length !== 1 || !read)
-    throw new Error('The Linear key read was unavailable.');
+    throw new Error('The issue tracker credential read was unavailable.');
   return read;
 }

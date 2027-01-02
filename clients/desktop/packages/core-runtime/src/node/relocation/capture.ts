@@ -16,19 +16,15 @@ export interface RelocatedW5CaptureContext extends Pick<
   RelocationRepairContext,
   'transition' | 'recordAuthority'
 > {
-  /** Frozen source capture, persisted by the migration owner before repair. */
   readonly source: W5CaptureResult;
-  /** Checks the exact journaled mapping and published directory identity. */
   admit(
     transition: RelocationRepairContext['transition'],
     scope: W5RootEvidenceScope,
   ): Promise<void>;
   capture(): Promise<W5CaptureResult>;
-  /** W5 owners verify every changed image against their frozen repair inventory. */
   qualify(source: W5CaptureResult, destination: W5CaptureResult): Promise<void>;
 }
 
-/** Separate provenance, never a rewrite or synthetic merge of path-keyed log history. */
 export interface RelocatedW5Capture {
   readonly transition: RelocationRepairContext['transition'];
   readonly source: W5CaptureResult;
@@ -77,7 +73,6 @@ export async function captureRelocatedW5Destination(
     )
   )
     throw new RelocationRefusedError('destination-capture-mismatch');
-  // Qualifiers inspect copies so they cannot rewrite the retained evidence.
   await context.qualify(structuredClone(source), structuredClone(destination));
   await context.admit(transition, scope);
   await requireW5RootEvidenceScope(scope);

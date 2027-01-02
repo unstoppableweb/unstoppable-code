@@ -17,12 +17,10 @@ function record(value: unknown): value is Record<string, unknown> {
 
 const STABLE_VERSION = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/;
 
-/** Read compatibility for older electron-builder Debian package names. */
 function debianArchitecture(architecture: LinuxPackageArchitecture): string {
   return architecture === 'x64' ? 'amd64' : 'arm64';
 }
 
-/** Use the established baked CDN contract; never invent a missing release. */
 export function verifiedLinuxMetadata(
   value: unknown,
   baseUrl: string,
@@ -87,7 +85,6 @@ export function verifiedLinuxMetadata(
   };
 }
 
-/** Internal/RC retain the existing fixed repository + authenticated API policy. */
 export function verifiedLinuxRelease(
   value: unknown,
   flavor: UpdateReleaseFlavor,
@@ -149,7 +146,6 @@ export function verifiedLinuxRelease(
   return matches.length === 1 ? matches[0] : null;
 }
 
-/** Bound metadata memory and duration; no package payload is ever requested. */
 export async function readLinuxReleaseJson(
   response: Response,
   payload: 'release' | 'release-list' = 'release',

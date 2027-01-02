@@ -34,11 +34,6 @@ function supportsTargetedUpdates(): boolean {
   return releaseFlavor === 'internal' || releaseFlavor === 'rc';
 }
 
-/**
- * Build-time dependency versions injected by electron.vite.config.ts `define`.
- * These are resolved at compile time from package.json so the packaged app
- * does not need runtime access to that file.
- */
 const DEPENDENCY_VERSIONS: DependencyVersions = {
   claudeCli: __DEP_CLAUDE_CLI__,
   claudeSdk: __DEP_CLAUDE_SDK__,
@@ -54,7 +49,6 @@ function updateCaller(caller: CanopyCallerDescriptor): CanopyCallerDescriptor {
   return { ...caller, grants: [UPDATE_GRANTS.read, UPDATE_GRANTS.write] };
 }
 
-/** Rejects as the updater did: with its own message, which settings show. */
 function asUpdaterError(error: unknown): Error {
   if (error instanceof CanopyOperationError) {
     return new Error(error.payload.message);
@@ -62,12 +56,6 @@ function asUpdaterError(error: unknown): Error {
   return error instanceof Error ? error : new Error(String(error));
 }
 
-/**
- * The `update:*` actions project `core.update.*` on the desktop dispatcher,
- * so this computer's own update UI and a computer controlling it reach the
- * same implementation. Exact-version checks, busy reports, versions and the
- * state push stay on the updater directly.
- */
 export function createUpdateActions(
   dispatcher: UpdateDispatcher,
   callerDescriptor: CanopyCallerDescriptor,
@@ -87,8 +75,6 @@ export function createUpdateActions(
     const key = randomUUID();
     return { params: { ...params, _meta: { idempotencyKey: key } }, key };
   };
-  // A request names the candidate the host found; with none, the updater
-  // refuses with its own message.
   const candidate = async (): Promise<string> => {
     const status = await dispatcher.query(
       'core.update.status.get',
@@ -215,8 +201,7 @@ export function registerUpdateHandlers(
   registerIpcHandler(IPC_CHANNELS.updateGetLinuxPackageStatus, () =>
     getLinuxPackageStatus(),
   );
-  registerIpcHandler(
-    IPC_CHANNELS.updateGetState,
-    (): UpdateState => getUpdateState(),
+  registerIpcHandler(IPC_CHANNELS.updateGetState, (): UpdateState =>
+    getUpdateState(),
   );
 }

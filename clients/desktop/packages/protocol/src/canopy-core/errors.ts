@@ -52,7 +52,6 @@ export const CanopyQueryRetryDirectiveSchema = z.discriminatedUnion('kind', [
   CanopyRetryDirectiveSchema.options[3],
 ]);
 
-// Keyed operations replay only with their idempotency key.
 export const CanopyKeyedRetryDirectiveSchema = z.discriminatedUnion('kind', [
   CanopyRetryDirectiveSchema.options[0],
   CanopyRetryDirectiveSchema.options[2],
@@ -147,11 +146,6 @@ export function isBoundedCanopyJsonValue(
   }
 }
 
-/**
- * Marks the schemas the protocol catalog renders as a JSON value, so its
- * generators map {@link canopyJsonValueSchemaWithin} schemas as they map
- * {@link CanopyJsonValueSchema}.
- */
 export const CANOPY_JSON_VALUE_SCHEMA_MARKER = Symbol.for('canopy.jsonValue');
 
 function markJsonValueSchema<T extends object>(schema: T): T {
@@ -168,16 +162,11 @@ export const CanopyJsonValueSchema = markJsonValueSchema(
   ),
 );
 
-/** Nesting a byte-bounded JSON value may reach (CAN-5095). */
 const BYTE_BOUNDED_LIMITS: JsonValueLimits = {
   depth: 64,
   collectionSize: Number.POSITIVE_INFINITY,
 };
 
-/**
- * JSON-safe data of at most `maxBytes` as UTF-8 JSON, for payloads larger
- * than {@link CanopyJsonValueSchema} admits, such as tool calls (CAN-5095).
- */
 export function canopyJsonValueSchemaWithin(
   maxBytes: number,
 ): z.ZodCustom<CanopyJsonValue> {
@@ -186,7 +175,6 @@ export function canopyJsonValueSchemaWithin(
       if (!isJsonValue(value, 0, new Set(), BYTE_BOUNDED_LIMITS)) return false;
       try {
         const serialized = JSON.stringify(value);
-        // UTF-8 never takes fewer bytes than UTF-16 code units.
         return (
           serialized.length <= maxBytes &&
           utf8ByteLength(serialized) <= maxBytes
@@ -198,11 +186,6 @@ export function canopyJsonValueSchemaWithin(
   );
 }
 
-/**
- * JSON-safe data nested at most `depth` deep, of any size: the caller bounds
- * the bytes of the whole payload it carries in one pass (CAN-9909 Codex
- * reconstruction seeds), so no item is serialized twice.
- */
 export function canopyJsonValueSchemaNestedWithin(
   depth: number,
 ): z.ZodCustom<CanopyJsonValue> {
@@ -218,11 +201,6 @@ export function canopyJsonValueSchemaNestedWithin(
   );
 }
 
-/**
- * A JSON-safe object of at most `maxBytes`, typed as `T`: a shape another
- * protocol module defines and its reader checks (CAN-9910 Bot sharing's
- * documents and cloud rows). The catalog shows it as JSON.
- */
 export function canopyJsonObjectSchemaWithin<T extends object>(
   maxBytes: number,
 ): z.ZodCustom<T, T> {
@@ -239,20 +217,10 @@ export function canopyJsonObjectSchemaWithin<T extends object>(
   );
 }
 
-/**
- * The reference a daemon gives a failure it reports (CAN-8606): `ERR-` and
- * eight Crockford base32 characters, as app errors use. Never a request id,
- * idempotency key or receipt.
- */
 export const CanopyErrorReferenceIdSchema = z
   .string()
   .regex(/^ERR-[0-9A-HJKMNP-TV-Z]{8}$/);
 
-/**
- * The `core.runtime.initialize` client capability that asks for failure
- * references. A client that does not announce it gets refusals without
- * `referenceId`, which its strict payload schema would refuse.
- */
 export const CORE_ERROR_REFERENCE_CAPABILITY = 'core.error.reference';
 
 export const CanopyErrorPayloadSchema = z.strictObject({
@@ -266,29 +234,13 @@ export const CanopyErrorPayloadSchema = z.strictObject({
 
 export type CanopyErrorPayload = z.output<typeof CanopyErrorPayloadSchema>;
 
-/**
- * The runtime refused the call before admitting it (closed or draining, or
- * the connection holds no live lease the operation needs): nothing ran.
- * Sent only for operations whose error schema declares it; every other
- * operation keeps the code-free refusal its schema expects.
- */
 export const CANOPY_NOT_ADMITTED_CODE = 'core.runtime.notAdmitted';
 
-/** A dispatched keyed write may still commit. Only sent where declared. */
 export const CANOPY_OUTCOME_UNKNOWN_CODE = 'core.runtime.outcomeUnknown';
 
-/** The message of a control plane's connection-overload refusal. */
 export const CANOPY_OVERLOAD_MESSAGE =
   'Too many requests in flight on this connection.';
 
-/**
- * Keyed writes whose clients pin `resource_exhausted` + `same_request` for the
- * overload refusal sent before admission (they predate keyed overload
- * retries): the vault writes, whose schemas declare it, and the desktop's
- * Cowork create, whose client definition accepts that exact payload and
- * reads it as "nothing was admitted" (CAN-9912). No other keyed operation may
- * be told to resend without its key.
- */
 export const CANOPY_LEGACY_SAME_REQUEST_OVERLOAD_OPERATIONS: ReadonlySet<string> =
   new Set([
     'core.vault.entry.put',
@@ -304,8 +256,12 @@ const CODE_PROBE_MESSAGES = [
   CANOPY_OVERLOAD_MESSAGE,
 ] as const;
 
-function unwrapCodeSchema(schema: z.ZodType): z.ZodType {
+function unwrapCodeSchema(schema: z.ZodType): {
+  readonly schema: z.ZodType;
+  readonly hasWrapperChecks: boolean;
+} {
   let current: z.ZodType = schema;
+  let hasWrapperChecks = false;
   for (;;) {
     if (
       current instanceof z.ZodOptional ||
@@ -315,22 +271,46 @@ function unwrapCodeSchema(schema: z.ZodType): z.ZodType {
     ) {
       const inner: unknown = current.unwrap();
       if (inner instanceof z.ZodType) {
+        hasWrapperChecks ||= Boolean(current.def.checks?.length);
         current = inner;
         continue;
       }
     }
-    return current;
+    return { schema: current, hasWrapperChecks };
   }
 }
 
-/**
- * Whether an operation's error schema names `code` itself, rather than
- * admitting any operation code as the base payload schema does.
- */
+function codeSchemaAccepts(schema: z.ZodType, code: string): boolean {
+  if (!schema.def.checks?.length) {
+    if (schema instanceof z.ZodLiteral) return schema.values.has(code);
+    if (
+      schema instanceof z.ZodEnum &&
+      schema.options.every((option) => typeof option === 'string')
+    )
+      return schema.options.includes(code);
+  }
+  return schema.safeParse(code).success;
+}
+
+const errorCodeDeclarations = new WeakMap<z.ZodType, Map<string, boolean>>();
+
 export function canopyErrorSchemaDeclaresCode(
   schema: z.ZodType,
   code: string,
 ): boolean {
+  let byCode = errorCodeDeclarations.get(schema);
+  if (!byCode) {
+    byCode = new Map();
+    errorCodeDeclarations.set(schema, byCode);
+  }
+  const cached = byCode.get(code);
+  if (cached !== undefined) return cached;
+  const declared = declaresErrorCode(schema, code);
+  if (byCode.size < 16) byCode.set(code, declared);
+  return declared;
+}
+
+function declaresErrorCode(schema: z.ZodType, code: string): boolean {
   if (
     schema instanceof z.ZodUnion ||
     schema instanceof z.ZodDiscriminatedUnion
@@ -342,24 +322,38 @@ export function canopyErrorSchemaDeclaresCode(
         canopyErrorSchemaDeclaresCode(option, code),
     );
   }
-  if (schema instanceof z.ZodReadonly || schema instanceof z.ZodDefault) {
+  if (
+    (schema instanceof z.ZodReadonly || schema instanceof z.ZodDefault) &&
+    !schema.def.checks?.length
+  ) {
     const inner: unknown = schema.unwrap();
     if (inner instanceof z.ZodType)
       return canopyErrorSchemaDeclaresCode(inner, code);
   }
   if (schema instanceof z.ZodObject) {
     const shape: Record<string, unknown> = schema.shape;
-    if (Object.prototype.hasOwnProperty.call(shape, 'code')) {
-      const rawCodeSchema = shape.code;
-      if (rawCodeSchema instanceof z.ZodType) {
-        const codeSchema = unwrapCodeSchema(rawCodeSchema);
-        if (
-          codeSchema.safeParse(code).success &&
-          !codeSchema.safeParse(UNDECLARED_CODE_PROBE).success
-        )
-          return true;
-      }
-    }
+    const hasCode = Object.prototype.hasOwnProperty.call(shape, 'code');
+    const rawCodeSchema = hasCode ? shape.code : undefined;
+    const codeSchema =
+      rawCodeSchema instanceof z.ZodType
+        ? unwrapCodeSchema(rawCodeSchema)
+        : undefined;
+    if (
+      codeSchema &&
+      codeSchemaAccepts(codeSchema.schema, code) &&
+      !codeSchemaAccepts(codeSchema.schema, UNDECLARED_CODE_PROBE)
+    )
+      return true;
+    const catchall = schema.def.catchall?._zod.def;
+    if (
+      !schema.def.checks?.length &&
+      !codeSchema?.hasWrapperChecks &&
+      (!catchall ||
+        ((catchall.type === 'never' || catchall.type === 'unknown') &&
+          !catchall.checks?.length)) &&
+      (!hasCode || codeSchema !== undefined)
+    )
+      return false;
   }
   const probe = (candidate: string): boolean =>
     CODE_PROBE_MESSAGES.some(
@@ -378,11 +372,6 @@ export const CANOPY_ERROR_DIAGNOSTIC_MAX_FRAMES = 12;
 export const CANOPY_ERROR_DIAGNOSTIC_MAX_FRAME_LENGTH = 300;
 const CANOPY_ERROR_DIAGNOSTIC_FRAME = /^[ \t]*at [^\r\n]*$/;
 
-/**
- * What an unexpected handler failure keeps of its original error:
- * allowlisted class and system code, and V8 `at` frames. Never the message.
- * Carried as `details.diagnostic` of the fixed-message `internal` error.
- */
 export const CanopyErrorDiagnosticSchema = z.strictObject({
   name: AppErrorClassSchema,
   code: AppErrorErrnoSchema.optional(),
@@ -400,7 +389,6 @@ export type CanopyErrorDiagnostic = z.output<
   typeof CanopyErrorDiagnosticSchema
 >;
 
-/** The diagnostic of an error payload; an invalid one is ignored whole. */
 export function readCanopyErrorDiagnostic(
   details: unknown,
 ): CanopyErrorDiagnostic | undefined {
@@ -421,10 +409,6 @@ function readProperty(value: unknown, key: string): unknown {
   }
 }
 
-/**
- * The allowlisted facts of an unexpected failure: class, system code and V8
- * frames, never its message. Call it before anything reads `error.stack`.
- */
 export function canopyErrorDiagnostic(error: unknown): CanopyErrorDiagnostic {
   const name = AppErrorClassSchema.safeParse(readProperty(error, 'name'));
   const code = AppErrorErrnoSchema.safeParse(readProperty(error, 'code'));

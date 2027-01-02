@@ -8,7 +8,6 @@ export const DELEGATION_ADMISSION_LIMITS: Readonly<{
   waitingPerApplication: 512,
 };
 
-/** Buckets are keyed by the root chat in this release. */
 export interface DelegationAdmissionBucket {
   readonly projectId: string;
   readonly worktreeId: string;
@@ -16,15 +15,11 @@ export interface DelegationAdmissionBucket {
 }
 
 export interface DelegationAdmissionRequest {
-  /** Unique per run generation, e.g. `${delegationId}:${runGeneration}`. */
   readonly ticketId: string;
   readonly bucket: DelegationAdmissionBucket;
   readonly ifBusy: 'queue' | 'reject';
-  /** FIFO key in ms (the time the work was accepted). Ties break by request order. */
   readonly queuedAt: number;
-  /** Execution target; 'local' when omitted. */
   readonly workerId?: string;
-  /** Called (via the scheduler) when a waiting ticket is granted; never for an immediate grant. */
   readonly onGranted: (lease: DelegationAdmissionLease) => void;
 }
 
@@ -40,22 +35,13 @@ export interface DelegationAdmissionPosition {
 
 export interface DelegationAdmissionTicket {
   readonly ticketId: string;
-  /** Withdraw a waiting ticket. Idempotent; no-op once granted or cancelled. */
   cancel(): void;
-  /** Undefined once granted or cancelled. */
   position(): DelegationAdmissionPosition | undefined;
 }
 
 export interface DelegationAdmissionLease {
   readonly ticketId: string;
-  /** Free the slot. Idempotent. Triggers a pump. */
   release(): void;
-  /**
-   * Hand this slot to the next run of the same delegation (a follow-up accepted while
-   * this run was active). Keeps the slot when the bucket is still within its (possibly
-   * lowered) limit; otherwise releases it and queues `next` by its own queuedAt.
-   * The old lease is consumed either way.
-   */
   transfer(next: {
     readonly ticketId: string;
     readonly queuedAt: number;
@@ -74,18 +60,14 @@ export interface DelegationAdmissionController {
   bucketState(
     bucket: DelegationAdmissionBucket,
   ): DelegationAdmissionBucketState;
-  /** Re-evaluate after a limit change (e.g. the user raised the setting). Never preempts. */
   refresh(): void;
   readonly activeCount: number;
   readonly waitingCount: number;
 }
 
 export interface DelegationAdmissionControllerOptions {
-  /** Live per-bucket limit (clamp to 1–64). Default 5. */
   readonly limitForBucket?: (bucket: DelegationAdmissionBucket) => number;
-  /** Live per-worker cap. Default DELEGATION_ADMISSION_LIMITS.hostCapacity. */
   readonly hostCapacity?: (workerId: string) => number;
-  /** Defaults to queueMicrotask. Tests inject a synchronous or manual scheduler. */
   readonly schedule?: (callback: () => void) => void;
 }
 
@@ -121,10 +103,6 @@ interface AdmissionEntry {
 const DEFAULT_BUCKET_LIMIT = 5;
 const LOCAL_WORKER_ID = 'local';
 
-/**
- * Synchronous admission decisions with event-driven queue pumping. Bucket heads
- * live in per-worker heaps so an arrival does not need to scan unrelated queues.
- */
 export function createDelegationAdmissionController(
   options: DelegationAdmissionControllerOptions = {},
 ): DelegationAdmissionController {

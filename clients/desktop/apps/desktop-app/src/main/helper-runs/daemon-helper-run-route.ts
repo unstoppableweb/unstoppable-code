@@ -19,12 +19,10 @@ export const DAEMON_HELPER_RUN_PLATFORMS: Readonly<
   Record<PlatformOperatingSystem, boolean>
 > = { darwin: true, linux: true, win32: true };
 
-/** Why the daemon could not take a helper request. */
 export type DaemonHelperUnavailableReason =
   | 'platform-unserved'
   | 'daemon-unreachable';
 
-/** Typed `capability_unavailable`; never retried, never run in process. */
 export class DaemonHelperUnavailableError extends CanopyOperationError {
   public readonly reason: DaemonHelperUnavailableReason;
 
@@ -39,7 +37,6 @@ export class DaemonHelperUnavailableError extends CanopyOperationError {
   }
 }
 
-/** The owner connection's view of what the daemon it reached registered. */
 interface HelperOwnerManifest {
   readonly manifest: {
     has(kind: 'operations', name: string): boolean;
@@ -54,12 +51,6 @@ interface HelperOwner {
   ): Promise<BrokeredHelperResult>;
 }
 
-/**
- * True only when the daemon this owner connection reached registered the
- * brokered run. The daemon registers it only with credential custody
- * (`brokeredHelpers`), which the shipped launch does not supply yet, so main
- * keeps running these routes itself until a daemon advertises it.
- */
 export function daemonServesBrokeredHelper(
   owner: HelperOwnerManifest,
 ): boolean {
@@ -69,8 +60,6 @@ export function daemonServesBrokeredHelper(
   );
 }
 
-// Never retry a lost model call. Only a matching reply can supply candidates
-// to the desktop predicate. Neither a route nor an invocation crosses the wire.
 export async function runBrokeredHelper<T>(
   owner: () => Promise<HelperOwner>,
   request: DaemonHelperRequest,

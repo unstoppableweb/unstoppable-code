@@ -12,7 +12,6 @@ import {
   resumeSharedMultiRepoInDaemon,
 } from './electron-daemon-shared-multi-repo-create-access';
 
-/** Direct dispatcher clients (including paired sessions) use the same peer routes as IPC. */
 export const sharedMultiRepoClient: SharedMultiRepoCoordinator = {
   prepare: (caller, params) => {
     requireSharedMultiRepoCaller(caller);

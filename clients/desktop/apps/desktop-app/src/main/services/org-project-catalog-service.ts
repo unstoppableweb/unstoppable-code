@@ -20,30 +20,14 @@ import { getInstallId } from '../lib/install-identity';
 import { organizationProjectsAvailable } from '../local-only/hosted-features';
 import { reconcileOrgProjectPrivateMemory } from './org-project-private-memory-reconcile';
 
-export type { DesktopOrgProjectCatalogSnapshot } from '@canopy/desktop-shared/types';
-
-/*
- * CAN-9912 L6 A1: Electron main's client for the org project catalog, which
- * the core daemon owns (`core.orgProject.catalog.*`). It keeps the interface
- * its callers used, a mirror for synchronous `peek`, and the W5 private-memory
- * reconcile. There is no in-process fetch: a daemon outage answers `offline`.
- */
-
 export interface OrgProjectCatalogRefreshOptions {
-  /** Fetch without `If-None-Match`. */
   force?: boolean;
-  /** First ask the server to re-read the organization's GitHub repositories. */
   repositories?: boolean;
 }
 
 export interface OrgProjectCatalogService {
   initialize(): Promise<void>;
-  /** The cached snapshot for a context; refreshes in the background when stale. */
   list(context: WorkspaceContext): Promise<DesktopOrgProjectCatalogSnapshot>;
-  /**
-   * The mirrored snapshot for a context, or `null` while it has no answer yet.
-   * Never asks the daemon, so readers driven by the broadcast stay quiet.
-   */
   peek(context: WorkspaceContext): DesktopOrgProjectCatalogSnapshot | null;
   refresh(
     context: WorkspaceContext,
@@ -60,7 +44,6 @@ export interface OrgProjectCatalogService {
   dispose(): void;
 }
 
-/** Cloud reads and writes through the daemon's request port: every platform. */
 export const DAEMON_ORG_PROJECT_CATALOG_PLATFORMS = {
   darwin: true,
   linux: true,
@@ -101,7 +84,6 @@ export function createOrgProjectCatalogService(): OrgProjectCatalogService {
       mirror.clear();
       return;
     }
-    // The mirror updates before listeners fire, so `peek` sees the change.
     mirror.set(snapshot.context, snapshot);
     void reconcileOrgProjectPrivateMemory(snapshot);
     for (const listener of Array.from(listeners)) listener(snapshot);
@@ -124,9 +106,7 @@ export function createOrgProjectCatalogService(): OrgProjectCatalogService {
         for await (const frame of handle.frames) {
           if (frame.kind === 'item') onEvent(frame.item.snapshot);
         }
-      } catch {
-        // Unreachable or replaced: the lease reconnect opens a new stream.
-      }
+      } catch {}
     })();
   }
 
@@ -163,7 +143,6 @@ export function createOrgProjectCatalogService(): OrgProjectCatalogService {
     return pending;
   }
 
-  /** The daemon's answer, or `offline` when the daemon cannot answer. */
   async function call(
     context: WorkspaceContext,
     send: (
@@ -216,7 +195,6 @@ export function createOrgProjectCatalogService(): OrgProjectCatalogService {
     async setPreference(context, projectId, preference) {
       if (!organizationProjectsAvailable())
         return emptySnapshot(context, 'unavailable');
-      // A preference write that cannot reach the daemon rejects, as before.
       const snapshot = await (
         await session()
       ).client.instruction('core.orgProject.catalog.setPreference', {

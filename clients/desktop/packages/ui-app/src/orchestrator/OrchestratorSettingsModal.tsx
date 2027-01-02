@@ -1,14 +1,17 @@
 'use client';
 
-import { useState, type JSX, type ReactNode } from 'react';
+import { useId, useState, type JSX, type ReactNode } from 'react';
 import { ORCHESTRATOR_LABEL } from '@canopy/protocol';
 import type { SlackInterestAgent } from '@canopy/protocol/remote-control/slack-interest-terms';
 import { useSlackInterestTerms } from '@canopy/app-state';
 import {
   DialogModal,
+  type DialogPlacement,
+  OverlayScrollArea,
   OrchestratorInstructionsPanel,
-  OrchestratorRetentionCard,
+  OrchestratorRetentionRows,
   OrchestratorSettingsFooter,
+  SettingsRowsGroup,
   Stack,
   TabBar,
 } from '@canopy/ui-shared/components';
@@ -19,72 +22,38 @@ import {
   SlackInterestTermsPanel,
 } from './SlackInterestTermsPanel';
 import { useSlackConnectionSlot } from './slack-connection-slot';
+import { InsertOrchestrationGuidance } from './InsertOrchestrationGuidance';
+import { useOrchestratorName } from './OrchestratorName';
 
 export type OrchestratorSettingsTab =
   | 'defaults'
   | 'instructions'
   | 'slack'
   | 'triggers'
-  /** No tab of its own: schedules are in Triggers, so this opens Triggers. */
   | 'schedules'
   | 'advanced';
 type SettingsTab = OrchestratorSettingsTab;
 
-/**
- * The settings dialog of a Bot (BOTS-26): the Orchestrator's, generalized.
- * The default Bot keeps its fixed title (D3); a custom Bot's settings name
- * the Bot, show its identity on the first tab and add Delete under Advanced.
- */
 export interface OrchestratorSettingsModalProps {
   readonly onClose: () => void;
-  /** The dialog title; the default Bot's fixed name when absent. */
+  readonly onDismiss?: () => void;
   readonly title?: string;
-  /**
-   * The tabs shown, in order; all when absent. Slack shows only while the
-   * host serves the agent's terms and Slack is enabled there.
-   */
+  readonly titleIcon?: ReactNode;
+  readonly readOnly?: boolean;
   readonly sections?: readonly SettingsTab[];
-  /**
-   * The tab the dialog opens on. The first tab when absent, or when it names
-   * a tab this dialog doesn't show.
-   */
   readonly initialTab?: SettingsTab;
-  /** The first tab's label; "Defaults" when absent. */
-  readonly defaultsLabel?: string;
-  /** An action above the instructions editor ("Insert orchestration guidance"). */
-  readonly instructionsAction?: ReactNode;
-  /**
-   * A custom Bot's Triggers tab (CAN-10216), given the Slack settings to
-   * show as its first tab, or `null` when there are none (CAN-10305).
-   * Absent, Triggers shows only Slack, and only with `slackPlacement`
-   * `'triggers'`.
-   */
+  readonly showInstructionsGuidance?: boolean;
   readonly triggers?: (slack: ReactNode | null) => ReactNode;
-  /**
-   * Where the Slack settings show: their own tab (the Orchestrator, and a
-   * Bot without a Triggers tab), or inside Triggers (a custom Bot's
-   * editable settings, CAN-10305). Their own tab when absent.
-   */
   readonly slackPlacement?: 'tab' | 'triggers';
-  /**
-   * A custom Bot's schedules (CAN-10513), shown in Triggers before what
-   * `triggers` renders (CAN-10653: there is no Schedules tab).
-   */
   readonly schedules?: () => ReactNode;
-  /** More under Advanced, after retention (a custom Bot's Delete). */
+  readonly advancedSettings?: ReactNode;
   readonly advancedExtra?: ReactNode;
-  /**
-   * The agent whose Slack interest terms the Slack tab lists (CAN-9847).
-   * Absent, no Slack tab.
-   */
   readonly slackAgent?: SlackInterestAgent;
   readonly testIdPrefix: string;
-  /** Host catalogs and preference controls, without any dialog chrome. */
   readonly defaults: ReactNode;
+  readonly placement?: DialogPlacement;
   readonly loading?: ReactNode;
   readonly contentReady?: boolean;
-  /** Preserve the existing compact flow and stacked form presentations. */
-  readonly formLayout: 'stack' | 'flow';
   readonly instructions: string;
   readonly onInstructionsChange: (value: string) => void;
   readonly instructionsLoading?: boolean;
@@ -95,22 +64,22 @@ export interface OrchestratorSettingsModalProps {
   readonly autoArchiveEnabled: boolean;
   readonly onAutoArchiveEnabledChange: (value: boolean) => void;
   readonly autoArchiveDays: number;
+  readonly retentionLoading?: boolean;
+  readonly retentionError?: ReactNode;
   readonly onAutoArchiveDaysChange: (value: number) => void;
-  readonly showSave: boolean;
   readonly saveDisabled: boolean;
   readonly saving: boolean;
-  readonly onSave: () => void;
+  readonly onSave: () => Promise<SettingsTab | undefined>;
+  readonly defaultsFormId?: string;
   readonly error?: ReactNode;
   readonly footerError?: ReactNode;
-  /**
-   * How many workflows run in this Bot (BOTS-15), from the host's
-   * workflows-by-Bot feed. Omitted while Bots are off; none shows no line.
-   */
+  readonly overlay?: ReactNode;
   readonly workflowCount?: number;
+  readonly workflowBotName?: string;
 }
 
 const TABS: ReadonlyArray<{ id: SettingsTab; label: string }> = [
-  { id: 'defaults', label: 'Defaults' },
+  { id: 'defaults', label: 'General' },
   { id: 'instructions', label: 'Instructions' },
   { id: 'slack', label: SLACK_INTEREST_COPY.tab },
   { id: 'triggers', label: BOT_TRIGGERS_COPY.tab },
@@ -118,25 +87,29 @@ const TABS: ReadonlyArray<{ id: SettingsTab; label: string }> = [
 ];
 const DEFAULT_DAYS = 7;
 const MAX_DAYS = 36_500;
+const PANEL_CLASS = 'px-6 pb-1 pt-4';
+const ROWS_PANEL_CLASS = 'px-6';
 
-/** The Orchestrator dialog has one UX; adapters retain their save semantics. */
 export function OrchestratorSettingsModal({
   onClose,
+  onDismiss = onClose,
   title = ORCHESTRATOR_LABEL,
+  titleIcon,
+  readOnly = false,
   sections,
   initialTab,
-  defaultsLabel,
-  instructionsAction,
+  showInstructionsGuidance,
   triggers,
   schedules,
   slackPlacement = 'tab',
+  advancedSettings,
   advancedExtra,
   slackAgent,
   testIdPrefix: prefix,
   defaults,
+  placement = 'center',
   loading,
   contentReady = true,
-  formLayout,
   instructions,
   onInstructionsChange,
   instructionsLoading,
@@ -147,33 +120,32 @@ export function OrchestratorSettingsModal({
   autoArchiveEnabled,
   onAutoArchiveEnabledChange,
   autoArchiveDays,
+  retentionLoading = false,
+  retentionError,
   onAutoArchiveDaysChange,
-  showSave,
   saveDisabled,
   saving,
   onSave,
+  defaultsFormId,
   error,
   footerError,
+  overlay,
   workflowCount = 0,
+  workflowBotName,
 }: OrchestratorSettingsModalProps): JSX.Element {
   const named = title !== ORCHESTRATOR_LABEL;
-  const sectionsLabel = `${title} settings sections`;
-  const sectionsLabelId = `${prefix}-settings-sections-label`;
-  // No read when this dialog can't show the Slack tab.
+  const orchestratorName = useOrchestratorName();
+  const countedIn = workflowBotName ?? orchestratorName;
   const slack = useSlackInterestTerms(
     sections === undefined || sections.includes('slack')
       ? slackAgent
       : undefined,
   );
-  // Not yet listening, the tab is only its connection row: without a host
-  // that supplies one, it would be a dead end.
   const connectionSlot = useSlackConnectionSlot();
   const slackShown =
     slack.view.status !== 'hidden' &&
-    (slack.view.status !== 'notListening' || connectionSlot !== null);
-  // The one place Slack's placement is decided (CAN-10305): its own tab, or
-  // inside Triggers, which then shows even without trigger sources (the
-  // release flag off) so Slack is never lost.
+    (slack.view.status !== 'notListening' ||
+      (!readOnly && connectionSlot !== null));
   const slackInTriggers = slackPlacement === 'triggers' && slackShown;
   const tabs = TABS.filter(
     (tab) =>
@@ -183,10 +155,6 @@ export function OrchestratorSettingsModal({
         schedules !== undefined ||
         slackInTriggers) &&
       (tab.id !== 'slack' || (slackPlacement === 'tab' && slackShown)),
-  ).map((tab) =>
-    tab.id === 'defaults' && defaultsLabel !== undefined
-      ? { ...tab, label: defaultsLabel }
-      : tab,
   );
   const [chosenTab, setActiveTab] = useState<SettingsTab>(
     (initialTab === 'schedules' ? 'triggers' : initialTab) ??
@@ -201,83 +169,59 @@ export function OrchestratorSettingsModal({
       <SlackInterestTermsPanel
         agent={slackAgent}
         controls={slack}
+        readOnly={readOnly}
         testIdPrefix={prefix}
       />
     );
   const workflows =
     workflowCount > 0 ? (
       <p
-        className="text-s fg-secondary"
+        className={`text-s fg-secondary ${countedIn === ORCHESTRATOR_LABEL ? '' : REPLAY_MASK_CLASS}`}
         data-testid={`${prefix}-settings-workflows`}
       >
-        {BOTS_COPY.workflowCountInBot(workflowCount, ORCHESTRATOR_LABEL)}
+        {BOTS_COPY.workflowCountInBot(workflowCount, countedIn)}
       </p>
     ) : null;
-  return (
-    <DialogModal
-      inset="flush"
-      onClose={onClose}
-      // A custom Bot's name is user-authored, so session replay masks it.
-      title={named ? <span className={REPLAY_MASK_CLASS}>{title}</span> : title}
-      titleId={`${prefix}-settings-title`}
-      maxWidth="2xl"
-      minHeight="28rem"
-      dataTestId={`${prefix}-settings-modal`}
-      trapFocus
-    >
-      {named ? (
-        <span id={sectionsLabelId} hidden className={REPLAY_MASK_CLASS}>
-          {sectionsLabel}
-        </span>
-      ) : null}
-      <TabBar
-        items={tabs.map((tab) => ({
-          ...tab,
-          dataTestId: `${prefix}-settings-tab-${tab.id}`,
-        }))}
-        value={activeTab}
-        onChange={(next): void => setActiveTab(next)}
-        label={sectionsLabel}
-        labelledBy={named ? sectionsLabelId : undefined}
-        density="compact"
-        inset="dialog"
-      />
-      <div
-        className={`flex-1 p-6 ${activeTab === 'instructions' ? 'flex min-h-0 flex-col gap-3' : 'overflow-y-auto'}`}
-      >
-        {loading}
-        {contentReady && activeTab === 'defaults' ? (
-          workflows === null ? (
-            defaults
-          ) : (
-            <Stack gap="section">
-              {workflows}
-              {defaults}
-            </Stack>
-          )
-        ) : null}
-        {contentReady && activeTab === 'instructions' && instructionsAction
-          ? instructionsAction
-          : null}
-        {contentReady && activeTab === 'instructions'
-          ? (instructionsError ?? (
-              <OrchestratorInstructionsPanel
+  const id = useId();
+  const tabId = (tab: SettingsTab): string => `${id}-tab-${tab}`;
+  const panelId = (tab: SettingsTab): string => `${id}-panel-${tab}`;
+  const sectionsLabelId = `${prefix}-settings-sections-label`;
+  const onDefaults = activeTab === 'defaults';
+  const defaultsShown = tabs.some((tab) => tab.id === 'defaults');
+  const save = (): void => {
+    void onSave().then((problem) => {
+      if (problem !== undefined) setActiveTab(problem);
+    });
+  };
+  const body = (tab: SettingsTab): JSX.Element | null => {
+    switch (tab) {
+      case 'instructions':
+        return instructionsError === undefined || instructionsError === null ? (
+          <>
+            {showInstructionsGuidance ? (
+              <InsertOrchestrationGuidance
                 value={instructions}
                 onChange={onInstructionsChange}
-                disabled={instructionsLoading}
-                labelId={`${prefix}-claude-md-label`}
-                descriptionId={
-                  formLayout === 'stack'
-                    ? `${prefix}-claude-md-description`
-                    : undefined
-                }
-                testId={`${prefix}-settings-claude-md`}
-                placeholder={instructionsPlaceholder}
+                disabled={saving || (instructionsLoading ?? false)}
+                testId={`${prefix}-insert-guidance`}
               />
-            ))
-          : null}
-        {contentReady && activeTab === 'slack' ? slackPanel : null}
-        {contentReady && activeTab === 'triggers' ? (
+            ) : null}
+            <OrchestratorInstructionsPanel
+              value={instructions}
+              onChange={onInstructionsChange}
+              disabled={saving || instructionsLoading}
+              testId={`${prefix}-settings-claude-md`}
+              placeholder={instructionsPlaceholder}
+            />
+          </>
+        ) : (
+          <>{instructionsError}</>
+        );
+      case 'slack':
+        return slackPanel;
+      case 'triggers':
+      case 'schedules':
+        return (
           <Stack gap="section">
             {schedules?.()}
             {triggers === undefined
@@ -286,42 +230,173 @@ export function OrchestratorSettingsModal({
                 : null
               : triggers(slackInTriggers ? slackPanel : null)}
           </Stack>
-        ) : null}
-        {contentReady && activeTab === 'advanced' ? (
-          <Stack gap="group">
-            <OrchestratorRetentionCard
-              retentionDays={retentionDays}
-              onRetentionDaysChange={onRetentionDaysChange}
-              maxDays={MAX_DAYS}
-              fallbackRetentionDays={DEFAULT_DAYS}
-              autoArchiveEnabled={autoArchiveEnabled}
-              autoArchiveDays={autoArchiveDays}
-              fallbackAutoArchiveDays={DEFAULT_DAYS}
-              onAutoArchiveEnabledChange={onAutoArchiveEnabledChange}
-              onAutoArchiveDaysChange={onAutoArchiveDaysChange}
-              autoArchiveDaysLabel={formLayout === 'flow' ? 'days' : undefined}
-              testIdPrefix={prefix}
-              surfaceTestId={
-                formLayout === 'stack'
-                  ? `${prefix}-settings-retention`
-                  : undefined
-              }
-            />
+        );
+      case 'advanced':
+        return (
+          <SettingsRowsGroup surface="compact">
+            {advancedSettings}
+            {retentionError ?? (
+              <OrchestratorRetentionRows
+                retentionDays={retentionDays}
+                onRetentionDaysChange={onRetentionDaysChange}
+                maxDays={MAX_DAYS}
+                fallbackRetentionDays={DEFAULT_DAYS}
+                autoArchiveEnabled={autoArchiveEnabled}
+                autoArchiveDays={autoArchiveDays}
+                fallbackAutoArchiveDays={DEFAULT_DAYS}
+                onAutoArchiveEnabledChange={onAutoArchiveEnabledChange}
+                onAutoArchiveDaysChange={onAutoArchiveDaysChange}
+                loading={retentionLoading}
+                testIdPrefix={prefix}
+              />
+            )}
             {advancedExtra}
-          </Stack>
+          </SettingsRowsGroup>
+        );
+      case 'defaults':
+        return null;
+    }
+  };
+  return (
+    <DialogModal
+      inset="flush"
+      placement={placement}
+      footer={
+        readOnly ? undefined : (
+          <OrchestratorSettingsFooter
+            disabled={saveDisabled}
+            label="Save"
+            busy={saving}
+            onSave={save}
+            onCancel={onClose}
+            {...(onDefaults && defaultsFormId !== undefined
+              ? { form: defaultsFormId }
+              : {})}
+            cancelTestId={`${prefix}-settings-cancel`}
+            testId={`${prefix}-settings-save`}
+          />
+        )
+      }
+      closeButtonDisabled={saving}
+      closeOnBackdrop={!saving}
+      scrollableBody={false}
+      headerBorder={false}
+      onClose={onDismiss}
+      title={
+        named || titleIcon ? (
+          <span
+            className={`flex min-w-0 items-center gap-2 ${REPLAY_MASK_CLASS}`}
+          >
+            {titleIcon}
+            <span className="truncate">{title}</span>
+          </span>
+        ) : (
+          title
+        )
+      }
+      titleId={`${prefix}-settings-title`}
+      maxWidth="lg"
+      dataTestId={`${prefix}-settings-modal`}
+      trapFocus
+      initialFocus="dialog"
+    >
+      {tabs.some((tab) => tab.id !== 'defaults') ? (
+        <>
+          <span id={sectionsLabelId} className={`sr-only ${REPLAY_MASK_CLASS}`}>
+            {`${title} sections`}
+          </span>
+          <div className="px-6">
+            <TabBar<SettingsTab>
+              label="Settings sections"
+              labelledBy={sectionsLabelId}
+              density="compact"
+              scrollable
+              value={activeTab}
+              onChange={setActiveTab}
+              items={tabs.map((tab) => ({
+                id: tab.id,
+                label: tab.label,
+                tabId: tabId(tab.id),
+                panelId: panelId(tab.id),
+                dataTestId: `${prefix}-settings-tab-${tab.id}`,
+              }))}
+            />
+          </div>
+        </>
+      ) : null}
+      <div className="relative flex min-h-70 flex-1 flex-col">
+        {defaultsShown ? (
+          <div
+            className={
+              onDefaults
+                ? 'flex min-h-0 flex-1 flex-col'
+                : 'invisible flex min-h-0 flex-1 flex-col'
+            }
+          >
+            <OverlayScrollArea
+              className="flex-1"
+              viewportClassName="overscroll-contain"
+              viewportProps={{
+                ...(onDefaults ? { 'data-dialog-body': '' } : {}),
+                id: panelId('defaults'),
+                role: 'tabpanel',
+                'aria-labelledby': tabId('defaults'),
+                inert: saving || !onDefaults,
+              }}
+              contentClassName={ROWS_PANEL_CLASS}
+              edgeFadeSize={12}
+            >
+              {loading}
+              {contentReady ? (
+                <Stack gap="item">
+                  {workflows}
+                  {defaults}
+                </Stack>
+              ) : null}
+            </OverlayScrollArea>
+          </div>
         ) : null}
+        {onDefaults ? null : (
+          <div
+            className={
+              defaultsShown
+                ? 'absolute inset-0 flex flex-col'
+                : 'flex min-h-0 flex-1 flex-col'
+            }
+          >
+            <OverlayScrollArea
+              key={activeTab}
+              className="flex-1"
+              viewportClassName="overscroll-contain"
+              viewportProps={{
+                'data-dialog-body': '',
+                id: panelId(activeTab),
+                role: 'tabpanel',
+                'aria-labelledby': tabId(activeTab),
+                inert: saving,
+              }}
+              contentClassName={
+                activeTab === 'instructions'
+                  ? `${PANEL_CLASS} flex h-full min-h-0 flex-col gap-3`
+                  : activeTab === 'slack'
+                    ? PANEL_CLASS
+                    : ROWS_PANEL_CLASS
+              }
+              edgeFadeSize={12}
+            >
+              {loading}
+              {contentReady ? body(activeTab) : null}
+            </OverlayScrollArea>
+          </div>
+        )}
       </div>
-      {error}
-      {showSave && (
-        <OrchestratorSettingsFooter
-          disabled={saveDisabled}
-          label="Save"
-          busy={saving}
-          onSave={onSave}
-          testId={`${prefix}-settings-save`}
-          error={footerError}
-        />
+      {readOnly ? null : (
+        <div className="flex flex-col gap-2 px-6 pt-3 empty:hidden">
+          {error}
+          {footerError}
+        </div>
       )}
+      {overlay}
     </DialogModal>
   );
 }

@@ -22,10 +22,6 @@ export type {
   SettingsSectionAliases,
 } from './types';
 
-/**
- * Every setting the rail's search finds, in rail order. Each tab group keeps
- * its own list beside its aliases, so the groups change independently.
- */
 export const SETTINGS_SEARCH_ENTRIES: readonly DesktopSettingsSearchEntry[] = [
   ...ACCOUNT_SEARCH_ENTRIES,
   ...APP_SEARCH_ENTRIES.filter((entry) => entry.tabId === 'appearance'),
@@ -44,11 +40,6 @@ const SECTION_ALIASES: SettingsSectionAliases = {
   ...TOOLS_SECTION_ALIASES,
 };
 
-/**
- * Where a section that left the rail now lives, or `undefined` for a
- * section that is still its own tab or page. Requests for an aliased
- * section (deep links, App Advisor, the palette, campaigns) open its tab.
- */
 export function settingsSectionAlias(
   section: SettingsSection,
 ): SettingsSectionAlias | undefined {

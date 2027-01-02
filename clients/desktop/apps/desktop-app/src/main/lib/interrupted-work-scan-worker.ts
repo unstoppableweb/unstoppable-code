@@ -12,6 +12,7 @@ import {
   chatStorageScopeIds,
   readChatStorageDiscoveryIndex,
 } from './chat-storage-discovery';
+import { openFinishedRunIndex } from './finished-pipeline-run-index';
 import {
   isSealedChatScope,
   isSealedChatScopeId,
@@ -20,9 +21,9 @@ import {
 export interface InterruptedWorkScan {
   chatScopes: Array<{ projectId: string; worktreeId: string }>;
   pipelineIds: string[];
-  /** Daemon runs with a commit step whose hooks startup catches up on (CAN-6012 D3). */
   daemonCommitHookIds: string[];
   errors: string[];
+  indexProblems?: string[];
 }
 const interruptedStatuses = new Set([
   'queued',
@@ -41,8 +42,9 @@ function isInterruptedWorkScanStartMessage(
     record(value) &&
     Array.isArray(value.roots) &&
     Array.from(value.roots).every((root) => typeof root === 'string') &&
-    typeof value.executionsDir === 'string' &&
-    typeof value.workflowAssistantChatsDir === 'string'
+    ['string', 'undefined'].includes(typeof value.executionsDir) &&
+    typeof value.workflowAssistantChatsDir === 'string' &&
+    typeof value.finishedRunIndexPath === 'string'
   );
 }
 async function directories(path: string, errors: string[]): Promise<Dirent[]> {
@@ -62,17 +64,11 @@ async function exists(path: string): Promise<boolean> {
     return false;
   }
 }
-/**
- * Parse histories only in a worker. Return identities, never transcript
- * contents. A sealed workflow assistant scope, in the
- * `workflowAssistantChatsDir` main passes, is skipped unread: this worker has
- * no sealed storage to open it with. If main omits that root, sealed-looking
- * scope ids are still skipped fail-closed.
- */
 export async function scanInterruptedWork(
   roots: string[],
-  executionsDir: string,
+  executionsDir: string | undefined,
   workflowAssistantChatsDir?: string,
+  finishedRunIndexPath?: string,
 ): Promise<InterruptedWorkScan> {
   const result: InterruptedWorkScan = {
     chatScopes: [],
@@ -109,8 +105,6 @@ export async function scanInterruptedWork(
                 (interruptedStatuses.has(String(runtime.status)) ||
                   (Array.isArray(runtime.queuedMessageIds) &&
                     runtime.queuedMessageIds.length > 0) ||
-                  // An accepted send left `admitting` (or `dispatching`) has
-                  // no queued id and may leave the runtime idle (CAN-4112).
                   (Array.isArray(runtime.queuedMessages) &&
                     runtime.queuedMessages.length > 0)),
             ) ||
@@ -124,12 +118,7 @@ export async function scanInterruptedWork(
                   (tab.transcript.hasOrdinaryActiveRows ??
                     tab.transcript.hasActiveSidecar) === true),
             );
-          // Journal records after a delta-journal checkpoint are replayed
-          // into the index above, but descriptors of the chats they touched
-          // are only projected on load; let the repository replay them.
           if (index.pendingJournal) candidate = true;
-          // A pending transaction may contain newer runtime metadata than
-          // the published index. Let the repository replay it before admission.
           if (!candidate) {
             try {
               candidate =
@@ -156,7 +145,6 @@ export async function scanInterruptedWork(
         if (candidate)
           result.chatScopes.push({
             projectId: workspace.name,
-            // The scanned name is the storage key; emit the worktree ID.
             worktreeId: worktreeIdForStorageKey(workspace.name, worktreeId),
           });
       }
@@ -226,7 +214,7 @@ export async function scanInterruptedWork(
                 value = JSON.parse(line);
               } catch {
                 continue;
-              } // The repository handles a torn final record.
+              }
               if (!record(value) || !Array.isArray(value.mutations)) continue;
               for (const mutation of value.mutations as unknown[]) {
                 if (!record(mutation)) continue;
@@ -267,26 +255,49 @@ export async function scanInterruptedWork(
       }
     }
   }
+  if (executionsDir === undefined) return result;
   const executions = await directories(executionsDir, result.errors);
   const cancellationIds = new Set(
     executions
       .filter((entry) => entry.name.endsWith('.cancel'))
       .map((entry) => entry.name.slice(0, -7)),
   );
+  const finishedRuns =
+    finishedRunIndexPath === undefined
+      ? undefined
+      : await openFinishedRunIndex(finishedRunIndexPath);
   for (const entry of executions) {
     if (!entry.isFile() || !entry.name.endsWith('.json')) continue;
     try {
-      const text = await readFile(join(executionsDir, entry.name), 'utf8');
-      const state: unknown = JSON.parse(text);
+      const statePath = join(executionsDir, entry.name);
       const executionId = entry.name.slice(0, -5);
+      const signature = finishedRuns
+        ? await finishedRuns.signatureOf(statePath)
+        : null;
+      let commitsWithGit = finishedRuns?.find(
+        entry.name,
+        signature,
+      )?.commitsWithGit;
+      if (commitsWithGit === undefined) {
+        const text = await readFile(statePath, 'utf8');
+        const state: unknown = JSON.parse(text);
+        commitsWithGit = text.includes('builtin/git-commit-push');
+        if (
+          record(state) &&
+          (['running', 'pending'].includes(String(state.status)) ||
+            (state.status === 'paused' && cancellationIds.has(executionId)))
+        )
+          result.pipelineIds.push(executionId);
+        if (record(state))
+          finishedRuns?.remember(
+            entry.name,
+            signature,
+            state.status,
+            commitsWithGit,
+          );
+      }
       if (
-        record(state) &&
-        (['running', 'pending'].includes(String(state.status)) ||
-          (state.status === 'paused' && cancellationIds.has(executionId)))
-      )
-        result.pipelineIds.push(executionId);
-      if (
-        text.includes('builtin/git-commit-push') &&
+        commitsWithGit &&
         (await exists(
           join(executionsDir, executionId, 'host', 'commit-hooks-pending.json'),
         ))
@@ -296,10 +307,11 @@ export async function scanInterruptedWork(
       result.errors.push(`Pipeline recovery ${entry.name}: ${String(error)}`);
     }
   }
+  const indexProblems = await finishedRuns?.save();
+  if (indexProblems?.length) result.indexProblems = indexProblems;
   return result;
 }
 
-/** Points this utility process's key seams at the lists under `workspacesRoot`. */
 export function installScanWorktreeRowSource(
   workspacesRoot: string,
 ): () => void {
@@ -313,11 +325,10 @@ workerChannel?.once('message', (event: { data: unknown }) => {
   if (!isInterruptedWorkScanStartMessage(event.data)) {
     workerChannel.postMessage({
       error:
-        'Invalid interrupted work scan message: expected roots to be a string array and executionsDir and workflowAssistantChatsDir to be strings',
+        'Invalid interrupted work scan message: expected roots to be a string array, executionsDir, when given, to be a string, and workflowAssistantChatsDir and finishedRunIndexPath to be strings',
     });
     return;
   }
-  // The parent sends the workspaces root first; app workspaces have no lists.
   const [workspacesRoot] = event.data.roots;
   if (workspacesRoot !== undefined)
     installScanWorktreeRowSource(workspacesRoot);
@@ -325,6 +336,7 @@ workerChannel?.once('message', (event: { data: unknown }) => {
     event.data.roots,
     event.data.executionsDir,
     event.data.workflowAssistantChatsDir,
+    event.data.finishedRunIndexPath,
   ).then(
     (result) => workerChannel.postMessage({ result }),
     (error: unknown) => workerChannel.postMessage({ error: String(error) }),

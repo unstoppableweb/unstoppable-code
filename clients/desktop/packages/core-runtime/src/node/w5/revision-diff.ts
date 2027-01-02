@@ -1,7 +1,6 @@
 import { isDeepStrictEqual } from 'node:util';
 import { isJsonObject } from './file-store';
 
-/** Compare persisted JSON, ignoring whitespace and object key order. */
 export function equalW5Contents(
   previousRaw: string | null,
   nextRaw: string,
@@ -16,7 +15,6 @@ function rows(value: unknown): Record<string, unknown>[] {
   return Array.isArray(value) ? value.filter(isJsonObject) : [];
 }
 
-/** Index order is collection state, even when encoded on each entry. */
 function rowContent(
   row: Record<string, unknown>,
   excludeOrder: boolean,

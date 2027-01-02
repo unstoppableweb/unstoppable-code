@@ -43,35 +43,18 @@ import {
 } from './store-records';
 import { isVaultId } from './vault-keys';
 
-/*
- * The vault's durable store (CAN-4500 unit B). Each write is one synchronous
- * SQLite transaction inside the call, so an intent is durable before the
- * caller's promise exists. The daemon vault composition owns its lifetime.
- */
-
 export const VAULT_STORE_FILE = 'vault.sqlite';
 
 export type VaultStoreWriteStep =
-  /** The store is faulted or closed, or a write is already in progress. */
   | 'store'
-  /** The header, intent or entry state does not admit this write. */
   | 'precondition'
-  /** BEGIN or a statement failed; the transaction rolled back. */
   | 'write'
-  /** COMMIT (its sync) failed; it may have landed. */
   | 'commit'
-  /** The header committed, but may not be in the database file. */
   | 'checkpoint';
 
-/**
- * Every failed write. `not_written`: nothing changed. `uncertain`: the commit
- * may have landed, or landed only in the WAL, and the store faults until it is
- * reopened. `step` is internal context, never a branch for callers.
- */
 export interface VaultStoreWriteFailure {
   readonly kind: 'not_written' | 'uncertain';
   readonly step: VaultStoreWriteStep;
-  /** Set when SQLite threw at `write`; diagnostic only. */
   readonly io?: VaultIoClass;
 }
 
@@ -87,20 +70,14 @@ function writeFailure(
   return Object.freeze(io ? { kind, step, io } : { kind, step });
 }
 
-/** Test seam only; production passes none. A hook throws to inject its fault. */
 export interface VaultStoreFaults {
-  /** Inside the transaction, before its first statement. */
   readonly beforeWrite?: () => void;
-  /** After every statement, before COMMIT: written, not yet synced. */
   readonly beforeSync?: () => void;
-  /** Wraps COMMIT; throwing before or after `commit()` is a sync error. */
   readonly sync?: (commit: () => void) => void;
-  /** Wraps each WAL checkpoint: after a header or tombstone commits, and at each open of a store with a header. */
   readonly checkpoint?: VaultCheckpointHook;
 }
 
 export interface VaultStoreOpenOptions {
-  /** The vault's own folder, from the caller; its parent must be private. */
   readonly folder: string;
   readonly platform: Pick<PlatformServices, 'os' | 'secureFiles'>;
   readonly openBusyTimeoutMs?: number;
@@ -108,35 +85,15 @@ export interface VaultStoreOpenOptions {
   readonly faults?: VaultStoreFaults;
 }
 
-/** Internal authenticated journal CAS; bytes are validated by migration-storage. */
 export interface VaultMigrationUpdate {
   readonly expected: string | null;
   readonly next: string;
-  /** The journal's slot; absent is Copilot's original row. */
   readonly slot?: string;
-  /**
-   * An ADR 7 copy slot: its import may replace the family's one entry at
-   * the previous generation's revision. Every other slot is create-only.
-   */
   readonly copy?: true;
-  /**
-   * A copy slot's superseded generation: its pending, stopped import intent
-   * is removed with the journal write that cancels it, so it never lands.
-   */
   readonly retire?: number;
-  /**
-   * A family's custody record (r6 §6 C′): binds to an ordinary put or delete
-   * of the slot's own family, never an import, with none of the import rules.
-   * Its CAS is on {@link VaultStore.readMigrationSnapshot}; a `next` equal to
-   * `expected` fences without writing.
-   */
   readonly custody?: true;
 }
 
-/**
- * The record a {@link VaultStore.readMigrationSnapshot} value holds, or null
- * when its rows are malformed (a missing or unknown marker, a missing record).
- */
 export function vaultMigrationSnapshotRecord(snapshot: string): string | null {
   return snapshot.startsWith('\0') ? null : snapshot;
 }
@@ -144,10 +101,7 @@ export function vaultMigrationSnapshotRecord(snapshot: string): string | null {
 const MIGRATION_KEY = 'copilot_migration_v1';
 const MIGRATION_MARKER = 'copilot_migration_format';
 const COPILOT_SLOT = 'copilot-account';
-// A custody slot is its family's name, which may carry a dotted suffix
-// (`github-pat.owned`); pre-slot and v1.28+ builds never read another slot's rows.
 const SLOT_ID = /^[a-z0-9][a-z0-9-]{0,63}(?:\.[a-z0-9][a-z0-9-]{0,62})?$/;
-/** Copilot keeps its original two rows; every other slot gets its own pair. */
 function journalRows(slot = COPILOT_SLOT): readonly [string, string] {
   if (slot === COPILOT_SLOT) return [MIGRATION_KEY, MIGRATION_MARKER];
   if (!SLOT_ID.test(slot)) throw new TypeError('Invalid migration slot.');
@@ -157,61 +111,31 @@ const AUTHORITY_KEY = 'copilot_authority_v1';
 const AUTHORITY_MARKER = 'copilot_authority_format';
 
 export interface VaultStore {
-  /** Null until `writeHeader` commits; a store without one holds no record. */
   readonly header: VaultStoredHeader | null;
   readonly state: 'open' | 'faulted' | 'closed';
-  /** Only into an empty store, once its key slot exists (Q4c item 7). */
   writeHeader(draft: VaultHeaderDraft): VaultStoreWrite<VaultStoredHeader>;
   recordIntent(
     draft: VaultIntentDraft,
     migration?: VaultMigrationUpdate,
   ): VaultStoreWrite<VaultStoredIntent>;
-  /** Balanced begin/end fence; concurrent retries share the same intent. */
   setIntentRunning(sequence: number, running: boolean): void;
   isIntentRunning(sequence: number): boolean;
   readCopilotAuthority(): string | null;
   writeCopilotAuthority(update: VaultMigrationUpdate): VaultStoreWrite<void>;
   readMigrationJournal(slot?: string): string | null;
-  /**
-   * A slot's two rows as one CAS value, which never throws on their shape:
-   * null when absent, the record when well-formed, otherwise a NUL-prefixed
-   * token of both rows (a well-formed record starting with NUL is tokenized
-   * too), so a damaged or newer build's marker can still be replaced.
-   */
   readMigrationSnapshot(slot: string): string | null;
   writeMigrationJournal(update: VaultMigrationUpdate): VaultStoreWrite<void>;
-  /**
-   * Writes the revision and settles its pending put intent; `admit`, run in
-   * the same transaction, refuses a commit its intent no longer authorizes.
-   */
   commitEntry(
     sequence: number,
     draft: VaultEntryDraft,
     admit?: (intent: VaultStoredIntent, revision: number) => boolean,
   ): VaultStoreWrite<VaultStoredEntry>;
-  /**
-   * Erases the entry's row and settles its pending delete intent (Q5 rule 5),
-   * then checkpoints so the ciphertext leaves the files on disk.
-   */
   commitTombstone(
     sequence: number,
     revision: number,
   ): VaultStoreWrite<VaultStoredTombstone>;
-  /**
-   * Retention (unit E): removes each named tombstone and any row behind it,
-   * then checkpoints. The entry's intents stay, so its accepted keys keep
-   * replaying and its committed delete keeps it closed. A tombstone without a
-   * committed delete intent is kept. Returns how many tombstones it removed.
-   */
   pruneTombstones(entryIds: readonly string[]): VaultStoreWrite<number>;
-  /**
-   * Reconnects a faulted store to its existing file, which shows what an
-   * uncertain write left (unit E). True once the store is open. One attempt
-   * only: a store that cannot reopen (a missing file, another header, a busy
-   * lock) is closed for good. One without a header never reopens.
-   */
   reopen(): boolean;
-  // Reads throw once the store is faulted or closed.
   listEntries(): readonly VaultStoredEntry[];
   readEntry(entryId: string): VaultStoredEntry | null;
   listIntents(): readonly VaultStoredIntent[];
@@ -219,7 +143,6 @@ export interface VaultStore {
   readTombstone(entryId: string): VaultStoredTombstone | null;
   listTombstones(): readonly VaultStoredTombstone[];
   durability(): VaultStoreDurability;
-  /** Releases the exclusive lock. Idempotent. */
   close(): void;
 }
 
@@ -243,18 +166,16 @@ const ERRNO_IO_CLASSES: ReadonlyMap<string, VaultIoClass> = new Map([
   ['EIO', 'io'],
   ['EBUSY', 'busy'],
 ]);
-// SQLite primary result codes (the low byte of an extended code).
 const SQLITE_IO_CLASSES: ReadonlyMap<number, VaultIoClass> = new Map([
-  [3, 'not_permitted'], // SQLITE_PERM
-  [5, 'busy'], // SQLITE_BUSY
-  [6, 'busy'], // SQLITE_LOCKED
-  [8, 'read_only'], // SQLITE_READONLY
-  [10, 'io'], // SQLITE_IOERR
-  [13, 'no_space'], // SQLITE_FULL
-  [23, 'access_denied'], // SQLITE_AUTH
+  [3, 'not_permitted'],
+  [5, 'busy'],
+  [6, 'busy'],
+  [8, 'read_only'],
+  [10, 'io'],
+  [13, 'no_space'],
+  [23, 'access_denied'],
 ]);
 
-/** Closed class of a thrown filesystem or SQLite error; drops its message. */
 export function vaultIoClass(error: unknown): VaultIoClass {
   if (typeof error !== 'object' || error === null) return 'other';
   const code: unknown = Reflect.get(error, 'code');
@@ -267,7 +188,6 @@ export function vaultIoClass(error: unknown): VaultIoClass {
   return 'other';
 }
 
-/** A failed write as an `unavailable` outcome; only a thrown call has a class. */
 export function vaultStoreUnavailableOutcome(
   ref: VaultSecretRef,
   written: VaultStoreWriteFailure,
@@ -313,8 +233,6 @@ async function exists(path: string): Promise<boolean> {
   }
 }
 
-// A journal without its database is a vault whose file was lost: SQLite
-// would discard the journal and start empty (plan Q4c item 7).
 async function isOrphanedJournal(databasePath: string): Promise<boolean> {
   if (await exists(databasePath)) return false;
   return (
@@ -323,8 +241,6 @@ async function isOrphanedJournal(databasePath: string): Promise<boolean> {
   );
 }
 
-// The database file is created owner-only before SQLite writes a byte; its
-// WAL inherits that mode.
 async function prepareFolder(
   folder: string,
   databasePath: string,
@@ -355,9 +271,6 @@ async function prepareFolder(
   if (!(await isPrivate(secureFiles, databasePath, 'file')))
     return vaultStoreUnavailable('permissions');
   try {
-    // Flushes the folder and file entries on every open, which is cheap and
-    // covers a creation an earlier open did not finish. Steady-state writes
-    // never sync a folder. Windows flushes with CAN-5151 D1's label.
     await secureFiles.syncDirectory(dirname(folder));
     await secureFiles.syncDirectory(folder);
   } catch (error) {
@@ -366,7 +279,6 @@ async function prepareFolder(
   return null;
 }
 
-/** Opens or creates the store; every failure is the one `store_unavailable`. */
 export async function openVaultStore(
   options: VaultStoreOpenOptions,
 ): Promise<VaultStoreOpenResult> {
@@ -415,7 +327,6 @@ function sameHeader(
 
 const REFUSED = Symbol('vault store precondition');
 
-/** BLOB bytes for text a snapshot already validated. */
 function storedText(value: string): Uint8Array {
   const bytes = utf8Bytes(value);
   if (bytes === null) throw new TypeError('Invalid vault text.');
@@ -445,14 +356,12 @@ function createVaultStore(
     try {
       if (db.isTransaction) db.exec('ROLLBACK');
     } catch {
-      // Nothing committed, but the connection's state is now unknown.
       state = 'faulted';
     }
     return writeFailure('not_written', step, io);
   }
 
   function write<T>(run: () => T | typeof REFUSED): VaultStoreWrite<T> {
-    // A write re-entered from a hook or clock must not roll back the outer one.
     if (state !== 'open' || db.isTransaction)
       return writeFailure('not_written', 'store');
     let value: T | typeof REFUSED;
@@ -470,7 +379,6 @@ function createVaultStore(
       if (faults.sync) faults.sync(commit);
       else commit();
     } catch {
-      // The outcome_unknown path: only a reopen shows what landed.
       state = 'faulted';
       rollback('commit');
       return writeFailure('uncertain', 'commit');
@@ -478,27 +386,18 @@ function createVaultStore(
     return { kind: 'written', value };
   }
 
-  // A header that may be only in the WAL is not reported written; the open
-  // after the fault checkpoints it again.
   function checkpointHeader(): boolean {
     try {
       if (checkpointWal(db, faults.checkpoint)) return true;
-    } catch {
-      // Same outcome as an incomplete checkpoint.
-    }
+    } catch {}
     state = 'faulted';
     return false;
   }
 
-  // Until a checkpoint the database file keeps the erased ciphertext and the
-  // WAL keeps the frames that wrote it. Best effort: the tombstone is already
-  // durable, and every open checkpoints again.
   function flushErasure(): void {
     try {
       checkpointWal(db, faults.checkpoint);
-    } catch {
-      // Same outcome as an incomplete checkpoint.
-    }
+    } catch {}
   }
 
   function readable(): DatabaseSync {
@@ -519,7 +418,6 @@ function createVaultStore(
     return row ? decodeIntent(row) : null;
   }
 
-  // The schema trigger refuses these too; this check does not depend on it.
   function isTombstoned(entryId: Uint8Array): boolean {
     return (
       db
@@ -528,7 +426,6 @@ function createVaultStore(
     );
   }
 
-  // Outlives the tombstone, so a pruned entry is never written again.
   function hasCommittedDelete(entryId: Uint8Array): boolean {
     return (
       db
@@ -634,14 +531,11 @@ function createVaultStore(
     db.prepare(
       'INSERT OR REPLACE INTO vault_meta (key, value) VALUES (?, ?)',
     ).run(key, update.next);
-    // A custody record replaces a malformed or newer build's marker with its own.
     db.prepare(
       custody !== undefined
         ? 'INSERT OR REPLACE INTO vault_meta (key, value) VALUES (?, ?)'
         : 'INSERT OR IGNORE INTO vault_meta (key, value) VALUES (?, ?)',
     ).run(markerKey, '1');
-    // A pre-slot reader's hasRecords() counts a used intent sequence, never these rows;
-    // seq 0 leaves the next sequence where it was.
     if (key !== MIGRATION_KEY)
       db.prepare(
         `INSERT INTO sqlite_sequence (name, seq) SELECT 'vault_intents', 0
@@ -735,8 +629,6 @@ function createVaultStore(
       return write((): VaultStoredIntent | typeof REFUSED => {
         if (header === null) return REFUSED;
         if (migration?.custody === true) {
-          // The family's custody record commits with its own put or delete;
-          // a create only while the family has no entry (one per family).
           if (
             migration.slot === undefined ||
             migration.slot === COPILOT_SLOT ||
@@ -753,12 +645,9 @@ function createVaultStore(
           )
             return REFUSED;
         } else if (migration !== undefined) {
-          // A migration import binds its minted ID in the same intent transaction.
           const existing = db
             .prepare('SELECT entry_id FROM vault_entries WHERE family = ?')
             .all(intent.family);
-          // A copy slot's next generation replaces the family's one entry,
-          // only while the entry's current bytes are the slot's own import.
           const current = db
             .prepare(
               'SELECT revision FROM vault_entries WHERE family = ? AND entry_id = ?',
@@ -849,7 +738,6 @@ function createVaultStore(
         )
           return REFUSED;
         const at = now();
-        // An entry's family is fixed: a mismatched replace updates nothing.
         const { changes } = db
           .prepare(
             `INSERT INTO vault_entries (entry_id, family, revision, expires_at,
@@ -918,15 +806,12 @@ function createVaultStore(
         if (header === null) return REFUSED;
         let pruned = 0;
         for (const entryId of ids) {
-          // Only its committed delete intent keeps a pruned entry closed.
           if (!hasCommittedDelete(entryId)) continue;
           const { changes } = db
             .prepare('DELETE FROM vault_tombstones WHERE entry_id = ?')
             .run(entryId);
           if (Number(changes) === 0) continue;
           pruned += 1;
-          // A row behind a tombstone is a tamper or a partial rollback;
-          // removing the tombstone must not bring it back.
           db.prepare('DELETE FROM vault_entries WHERE entry_id = ?').run(
             entryId,
           );
@@ -940,13 +825,10 @@ function createVaultStore(
     reopen(): boolean {
       if (state !== 'faulted') return state === 'open';
       if (header === null) return false;
-      // Closing gives up the exclusive lock, so a failed attempt is final:
-      // a later one could find the file written by another process.
       state = 'closed';
       closeVaultStoreDatabase(db);
       const reopened = openVaultStoreDatabase(databasePath, {
         os: options.platform.os,
-        // Runs inside a write call, so it never waits on another holder.
         openBusyTimeoutMs: 0,
         checkpoint: faults.checkpoint,
         existing: true,

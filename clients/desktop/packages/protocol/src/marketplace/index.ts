@@ -1,13 +1,7 @@
 import { isUuid } from '../uuid';
 
-/** Public web destinations. Activated by share helpers after route integration. */
 export const MARKETPLACE_PUBLIC_PATH = '/portal/plugins/marketplace';
 
-/**
- * The web page for one of the account's MCP servers, where it connects and
- * signs in. Account keys belong to the account panel, never the
- * paired-desktop route.
- */
 export function accountMcpSettingsPath(
   serverKey: string,
   configId: string,
@@ -24,28 +18,23 @@ export const MARKETPLACE_PUBLIC_SHARE_PREFIXES = {
   pipeline: '/portal/plugins/pipelines/shared',
   collection: '/portal/plugins/collections/shared',
   agent: '/portal/plugins/agents',
-  // Shorter than the other kinds (CAN-10095): a Bot link is handed out.
   bot: '/portal/bots',
   automation: '/portal/plugins/workflows',
   blueprint: '/portal/plugins/project-templates',
 } as const;
 
-/** Stable old paths for redirects and attribution after canonical links switch. */
 export const LEGACY_PUBLIC_SKILL_SHARE_PATH_PREFIX = '/share/skills';
 export const LEGACY_PUBLIC_PLUGIN_SHARE_PATH_PREFIX = '/share/plugins';
 export const LEGACY_PUBLIC_PIPELINE_SHARE_PATH_PREFIX = '/share/pipelines';
 export const LEGACY_PUBLIC_COLLECTION_SHARE_PATH_PREFIX = '/share/collections';
 export const LEGACY_PUBLIC_AGENT_SHARE_PATH_PREFIX = '/share/agents';
 export const LEGACY_PUBLIC_AUTOMATION_SHARE_PATH_PREFIX = '/share/automations';
-/** Pre-CAN-7533 detail path for shared and curated workflows (then automations). */
 export const LEGACY_PORTAL_AUTOMATION_DETAIL_PATH_PREFIX =
   '/portal/plugins/automations';
-/** Bot page path before CAN-10095; old links redirect permanently. */
 export const LEGACY_PORTAL_BOT_SHARE_PATH_PREFIX = '/portal/plugins/bots';
 export const LEGACY_PUBLIC_WORKSPACE_TEMPLATE_SHARE_PATH_PREFIX =
   '/share/project-templates';
 
-/** Item links, independent of the stored audience; blueprints retain their own contract. */
 export const MARKETPLACE_SHARE_LINK_KINDS = [
   'skill',
   'plugin',
@@ -62,7 +51,6 @@ export function isMarketplaceShareLinkKind(
   return MARKETPLACE_SHARE_LINK_KINDS.some((kind) => kind === value);
 }
 
-/** Invalid item identifiers are programmer errors, including in the URL helper. */
 export function marketplaceShareLinkPath(
   kind: MarketplaceShareLinkKind,
   itemExternalId: string,
@@ -71,7 +59,6 @@ export function marketplaceShareLinkPath(
   return `${MARKETPLACE_PUBLIC_SHARE_PREFIXES[kind]}/${itemExternalId.toLowerCase()}`;
 }
 
-/** Strict origin contract; do not let URL parsing silently discard paths or credentials. */
 export function marketplaceShareOrigin(origin: string): string | null {
   if (!/^https?:\/\/[^/?#@\\\s]+\/*$/.test(origin)) return null;
   try {
@@ -99,7 +86,6 @@ export function marketplaceShareLinkUrl(
   return normalized === null ? null : `${normalized}${path}`;
 }
 
-/** Snapshot update time only; absence or invalid dates do not invent a version. */
 export function marketplacePublicLinkPinnedAt(
   value: unknown,
 ): string | undefined {

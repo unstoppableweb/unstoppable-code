@@ -7,17 +7,14 @@ import type {
   PipelineScalar,
 } from '@canopy/execution-engine/types/pipeline';
 import { BRAND } from '@canopy/brand/current';
-// One copy of the rule the workflow designer reads entries by (CAN-4224).
 import { toExpressionRoot } from '@canopy/pipeline-interop/workflow-designer-trigger';
 import type { CanopyEventData, NormalizedJob, JobResult } from './types';
-import { parsePipelineInputValue } from '@canopy/pipeline-interop/pipeline-inputs';
+import {
+  parsePipelineInputValue,
+  toEnvKey,
+} from '@canopy/pipeline-interop/pipeline-inputs';
 
-export type {
-  CanopyEventData,
-  CanopyEventInput,
-  PlanReadyEventData,
-  PlanReadyEventInput,
-} from './types';
+export type { CanopyEventData } from './types';
 
 export interface ExpressionStepState {
   outputs: Record<string, string>;
@@ -47,7 +44,6 @@ export interface ExpressionJobState {
   max_retries: number;
 }
 
-/** `canopy.initiator`: snake_case so expressions and `toJson()` read it. */
 export interface ExpressionCanopyInitiator {
   kind: string;
   automation_id?: string;
@@ -60,21 +56,15 @@ export interface ExpressionCanopyInitiator {
 export interface ExpressionCanopyContext {
   event_name: string;
   event: CanopyEventData;
-  /** Empty in a run with no project. */
   project_id: string;
-  /** Empty in a run with no task. */
   task_id: string;
-  /** Serialized run owner, `personal` when the run recorded none. */
   owner: string;
   initiator: ExpressionCanopyInitiator;
-  /** Per-pipeline state dir (`<data>/pipeline-data/<key>/state`), when resolved. */
   pipeline_data_dir?: string;
 }
 
-/** `assets.<id>.path` for each resolved asset of the run. */
 export type ExpressionAssetsContext = Record<string, { path: string }>;
 
-/** Project resolved asset paths into the `assets` expression root. */
 export function buildExpressionAssets(
   assetPaths: Record<string, string> | undefined,
 ): ExpressionAssetsContext | undefined {
@@ -87,7 +77,6 @@ export function buildExpressionAssets(
   );
 }
 
-/** Project the trusted run identity into `canopy.*` expression fields. */
 export function buildExpressionCanopyIdentity(identity: {
   projectId?: string;
   worktreeId?: string;
@@ -135,20 +124,12 @@ function expressionInitiator(
 
 export interface ExpressionContext {
   env: Record<string, string>;
-  /**
-   * Resolved trigger inputs. Widened to {@link PipelineInputValue} by the
-   * matrix transport contract so `type: 'json'` inputs can carry structured
-   * values into expressions. Scalar inputs are unaffected; job/step `env` and
-   * `with` stay scalar and receive structured values only via
-   * `JSON.stringify()` at projection time.
-   */
   inputs: Record<string, PipelineInputValue>;
   steps: Record<string, ExpressionStepState>;
   needs: Record<string, ExpressionNeedsState>;
   job: ExpressionJobState;
   canopy: ExpressionCanopyContext;
   matrix?: MatrixContext;
-  /** `${{ assets.<id>.path }}`; inherited by child runs. */
   assets?: ExpressionAssetsContext;
   [key: string]: unknown;
 }
@@ -185,18 +166,6 @@ export function cascadeEnv(
   return result;
 }
 
-function toEnvKey(inputName: string): string {
-  return `INPUT_${inputName.replace(/[^A-Za-z0-9]+/g, '_').toUpperCase()}`;
-}
-
-/**
- * Project an input value into its environment-variable string form.
- *
- * Scalars keep their existing `String(value)` rendering byte-for-byte.
- * Structured (`type: 'json'`) values are serialized with `JSON.stringify()`,
- * per the transport contract: job/step `env` and `with` stay scalar, and
- * structured values reach them only at projection time.
- */
 function inputValueToString(
   value: PipelineInputValue | undefined,
 ): string | undefined {
@@ -224,7 +193,6 @@ export function inputsToEnv(
   return result;
 }
 
-// One copy, shared with the shared Bot install gate (CAN-9550).
 export {
   getNormalizedTriggerInputDefs,
   resolvePipelineInputs,

@@ -111,7 +111,6 @@ function assertLinuxManagersClassified(
   }
 }
 
-/** Qualification evidence only: neither branch admits an incomplete snapshot. */
 function windowsColdRefusalFacts(error: unknown): string {
   if (!(error instanceof WindowsColdInspectionError)) throw error;
   expect(error.code).toBe('inspection-incomplete');
@@ -155,10 +154,6 @@ function windowsColdRefusalFacts(error: unknown): string {
     ).toBe(true);
     return `pid-reuse: before=${JSON.stringify(before)} after=${JSON.stringify(after)}`;
   }
-  // CAN-10259: a File query still blocked when the helper's 24 s budget runs
-  // out names its process the same way, after the same identity and image
-  // rechecks. It reports how long that query waited: at most what was left of
-  // the budget, plus any scheduling delay, always under the caller's 30 s deadline.
   if (error.reason === 'handle-blocked') {
     expect(['file-type', 'final-path', 'file-info', 'object-name']).toContain(
       error.stage,
@@ -174,7 +169,6 @@ function windowsColdRefusalFacts(error: unknown): string {
     );
     return `handle-blocked: pid=${error.pid} image=${JSON.stringify(error.image)} identity=${error.startIdentity} stage=${error.stage}`;
   }
-  // Rail can-5879-pid-reuse (b): no other typed or generic incompleteness qualifies.
   expect(error.reason).toBe('retry-exhausted');
   expect(Number.isSafeInteger(error.elapsedMs)).toBe(true);
   expect(error.elapsedMs).toBeGreaterThanOrEqual(1000);
@@ -195,7 +189,6 @@ function windowsColdRefusalFacts(error: unknown): string {
   return `retry-exhausted: pid=${error.pid} image=${JSON.stringify(error.image)} identity=${error.startIdentity} stage=${error.stage} attempts=${error.attempts} elapsedMs=${error.elapsedMs}`;
 }
 
-/** Ambient churn may defer a fixture assertion, never satisfy it. */
 async function observeWindowsFixtureSnapshot<T>(
   fixturePid: number,
   observe: () => Promise<T>,
@@ -218,7 +211,6 @@ async function observeWindowsFixtureSnapshot<T>(
   }
 }
 
-/** Product presence does not make a complete enumeration incomplete or cold. */
 function windowsEnumerationSuccessFacts(
   rows: readonly NativeColdProcess[],
 ): string {
@@ -248,7 +240,6 @@ function windowsEnumerationSuccessFacts(
 }
 
 async function protectedKernel(): Promise<void> {
-  // Non-admin Windows 11 is the acceptance host; elevated CI proves refusal.
   const ownerIsUser = await windowsObserverOwnerIsUser();
   const observation = promisify(execFile)(helper, ['--cold-classify', '4'], {
     env: {},
@@ -350,7 +341,6 @@ async function coldWindows(): Promise<void> {
       );
       return;
     }
-    // No process filtering or path fixtures: the entire native receipt reaches policy.
     let rows: readonly NativeColdProcess[];
     try {
       rows = await host.observe();
@@ -403,9 +393,7 @@ async function coldWindows(): Promise<void> {
       process.stdout.write(
         `whole-host observed product: pid=${observed.pid} scope=${observed.scope} image=${JSON.stringify(observed.executable)}\n`,
       );
-      // Independently recognize the native kernel image, not the policy's refusal text.
       expect(observedWindowsProductImage(observed.executable)).toBe(true);
-      // The image-only branch, not an inaccessible path, is the sole allowed refusal.
       expect(error.message).toContain('stop the app, CLI, daemon and helpers');
     }
   } finally {
@@ -803,7 +791,6 @@ int main(int argc, char **argv) {
               throw new Error('Expected unprivileged deleted-map refusal');
             } catch (error) {
               if (!(error instanceof LinuxColdInspectionError)) throw error;
-              // The child's bind mount is absent from the observer's mount table.
               expect(await readFile(`/proc/${pid}/mountinfo`, 'utf8')).not.toBe(
                 await readFile('/proc/self/mountinfo', 'utf8'),
               );
@@ -1093,7 +1080,6 @@ qualify('CAN-5879 manual exact-head cold proof qualification', () => {
           await deletedWindows();
           await reusedSlotWindows();
           await ownerRightsWindows();
-          // Run only after every product fixture has closed.
           await coldWindows();
         } else {
           await mountNamespacesLinux();
@@ -1186,9 +1172,7 @@ qualify('CAN-5879 manual exact-head cold proof qualification', () => {
         await assertExactHead();
         exactHead = true;
       }
-    } catch {
-      /* Receipt remains incomplete. */
-    }
+    } catch {}
     const qualified =
       exactHead &&
       runs.length === 5 &&

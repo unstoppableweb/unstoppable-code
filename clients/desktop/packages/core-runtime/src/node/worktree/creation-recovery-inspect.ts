@@ -36,11 +36,9 @@ export interface CreationRecoveryRow {
   };
 }
 
-/** Host facts the inspection reads. None of them writes. */
 export interface CreationRecoveryInspectPorts<
   Row extends CreationRecoveryRow = CreationRecoveryRow,
 > {
-  /** The worktree list, read without persisting any cleanup. */
   readWorktrees(
     workspaceId: string,
   ): Promise<{ authority: string; worktrees: readonly Row[] }>;
@@ -53,7 +51,6 @@ export interface CreationRecoveryInspectPorts<
   canonicalizePossiblyMissingPath(path: string): Promise<string>;
   listRegisteredWorktreePaths(repositoryPath: string): Promise<Set<string>>;
   listCheckedOutBranches(repositoryPath: string): Promise<Map<string, string>>;
-  /** Path rules of the host platform; defaults to this process's. */
   readonly path?: Pick<typeof nodePath, 'isAbsolute' | 'relative' | 'resolve'>;
 }
 
@@ -62,17 +59,17 @@ function issue(recovery: CreationRecovery): CreationRecoveryIssue {
     code: 'recovery-required',
     title: 'Recover interrupted worktree creation',
     message:
-      recovery.phase === 'reserved'
-        ? `${recovery.branchName}: ${recovery.checkoutPath}. Creation stopped before Git ran, so this checkout may not exist. Review this path before creating another worktree. Any files there have been kept.`
-        : `${recovery.branchName}: ${recovery.checkoutPath}. Review this checkout before creating another worktree. Its files and Git registration have been kept.`,
+      recovery.phase === 'orphan-checkout'
+        ? `${recovery.branchName}: ${recovery.checkoutPath}. Git lists this checkout, but no worktree of this project uses it. If its folder is missing, put the folder back or remove the entry from Git's worktree list.`
+        : recovery.phase === 'reserved'
+          ? `${recovery.branchName}: ${recovery.checkoutPath}. Creation stopped before Git ran, so this checkout may not exist. Review this path before creating another worktree. Any files there have been kept.`
+          : `${recovery.branchName}: ${recovery.checkoutPath}. Review this checkout before creating another worktree. Its files and Git registration have been kept.`,
     repoName: recovery.repositoryPath,
-    // This issue reports evidence only; recovery requires an explicit decision.
     fixPrompt: null,
     recovery,
   };
 }
 
-/** Read-only D3/B4 diagnostics. Never adopts, resumes or removes a checkout. */
 export async function inspectWorktreeCreationRecoveryWith<
   Row extends CreationRecoveryRow,
 >(
@@ -89,8 +86,6 @@ export async function inspectWorktreeCreationRecoveryWith<
   let registryComplete = true;
   if (!rows) {
     const read = await ports.readWorktrees(workspaceId);
-    // Partial rows still contain authoritative recovery metadata. They only
-    // cannot prove that an unlisted checkout is orphaned.
     registryComplete = read.authority === 'ok' || read.authority === 'absent';
     rows = read.worktrees;
   }
@@ -148,9 +143,6 @@ export async function inspectWorktreeCreationRecoveryWith<
         .flatMap((row) => [
           ports.worktreeDir(workspaceId, row.uuid),
           ports.rootRepoDir(workspaceId, row.uuid),
-          // Creation only checks out the selected child repositories; a missing
-          // scope means every configured repository, and [] is root-only. A
-          // shared repository's checkout may sit at its owner's or a member's folder.
           ...memberCheckoutSweep(
             config.repos,
             row.includedRepoIds ?? config.repos.map((repo) => repo.id),
@@ -163,12 +155,8 @@ export async function inspectWorktreeCreationRecoveryWith<
     ),
   );
   const root = await canonicalPath(ports.worktreesRootDir(workspaceId));
-  // Unresolved ownership cannot prove an orphan. Missing paths still resolve
-  // through their existing ancestors, including macOS /var aliases.
   if (root === null || ownedPaths.has(null)) return issues;
   for (const repositoryPath of Array.from(new Set(repositories))) {
-    // An unreadable repository cannot prove a checkout is orphaned. Keep the
-    // persisted diagnostics and continue scanning the other repositories.
     const listing = await Promise.all([
       ports.listRegisteredWorktreePaths(repositoryPath),
       ports.listCheckedOutBranches(repositoryPath),

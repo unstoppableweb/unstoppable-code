@@ -1,9 +1,23 @@
 import {
+  PairedSenderSchema,
+  VoiceBridgeIdentitySchema,
+} from '../voice/conversation';
+import {
   TrackedPlanImplementationInputSchema,
   ChatPlanReviewApprovalSchema,
 } from '../../chat-plan-review';
 import { z } from 'zod';
+import {
+  BOT_MODE_ORIGINS_FLOOR,
+  BOT_MODE_ORIGINS_MAX,
+} from '../../../bots/bot-mode-origins';
+import { isBotDecisionWatcher } from '../bots/decisions';
 import { SEND_WHILE_RUNNING_CHOICES } from '../../../remote-control/shell/input-delivery';
+import {
+  externalAgentSenderSchema,
+  managedDelegateSenderSchema,
+} from '../../../remote-control/shell/external-agent-sender';
+import type { AutoResumeReason } from '../../../remote-control/shell/transcript-metadata';
 import {
   CORE_CHAT_MESSAGE_SEND_ACCOUNT_BOUND_REVISION,
   CORE_CHAT_MESSAGE_SEND_SCHEMA_REVISION,
@@ -11,8 +25,11 @@ import {
   CoreChatCapabilityStateSchema,
   CoreChatModelConfigSchema,
 } from './commands-lifecycle';
+import { CoreChatExpectedAccountSchema } from './resume-account';
+import { CoreChatTurnComposerBillingSchema } from './turn-billing';
 import { CoreChatTurnLaunchIntentSchema } from './turn-launch';
 import { boundedRecord } from '../../bounded-record';
+import { canopyJsonValueSchemaWithin } from '../../errors';
 import {
   CanopyQueryRequestMetadataSchema,
   CanopyRequestMetadataSchema,
@@ -34,6 +51,17 @@ import {
   CoreChatTurnCancelAttemptSchema,
   CoreChatTurnLaunchReceiptSchema,
 } from './turn-launch';
+import {
+  CORE_CHAT_HOST_ATTACHMENTS_MAX_LENGTH,
+  CoreChatMessageSendHostAttachmentsSchema,
+  hostAttachmentFields,
+} from './host-attachments';
+
+export const CORE_CHAT_FOLLOW_UP_ENDED =
+  'The turn ended before the follow-up was queued.';
+
+export const CORE_CHAT_FOLLOW_UP_BILLING_UNSERVED =
+  'follow_up_billing_unserved';
 
 const IdentifierSchema = z.string().min(1).max(512);
 const RevisionSchema = z.number().int().nonnegative();
@@ -70,29 +98,54 @@ export const CoreChatCommandReceiptSchema = z
   })
   .catchall(CanopyJsonValueSchema);
 
-/** A main-owned agent-send fact the daemon reparses; never more than 64 keys. */
 const AgentSendJsonObjectSchema = boundedRecord(
   z.record(z.string(), CanopyJsonValueSchema),
   64,
 );
 
-/** The longest agent-sender context text a send carries, as its message text. */
 export const CORE_CHAT_AGENT_SEND_CONTEXT_MAX_LENGTH = 512 * 1024;
 
-/**
- * CAN-9909 SO-1: the facts of an agent-sent message (`projects.send_message`
- * and the Bot and automation sends), as Electron main resolved and
- * revalidated its sender against its own live sessions. Only the desktop's
- * own core-daemon reads it, from its proven peer holding
- * `core.chat.agentSend`; every other caller is refused
- * `agent_sender_unverifiable`, and main keeps revalidating the sender. The
- * daemon reparses each field and stores it; it never widens what it grants.
- */
+const AutomationGrantNameSchema = z.string().min(1).max(512);
+
+export const CoreChatAutomationGrantsSchema = z.strictObject({
+  packageOverlay: canopyJsonValueSchemaWithin(262_144).optional(),
+  pluginSelections: canopyJsonValueSchemaWithin(262_144).optional(),
+  sharedConnectionWrites: boundedRecord(
+    z.record(
+      AutomationGrantNameSchema,
+      z.array(AutomationGrantNameSchema).max(512),
+    ),
+    64,
+  ).optional(),
+  artifactRepublishAutomationId: IdentifierSchema.optional(),
+});
+export type CoreChatAutomationGrants = z.output<
+  typeof CoreChatAutomationGrantsSchema
+>;
+
+const AgentSendAutomationDispatchSchema = z.strictObject({
+  version: z.literal(1),
+  automationName: z.string().max(512),
+  presentation: z.enum(['foreground', 'background']),
+  scheduleId: IdentifierSchema.optional(),
+  executionContext: IdentifierSchema.optional(),
+  ...CoreChatAutomationGrantsSchema.shape,
+  ownApprovals: z.literal(true).optional(),
+  initiated: z
+    .strictObject({
+      origin: z.strictObject({
+        kind: z.literal('automation'),
+        sourceId: IdentifierSchema,
+        occurrenceKey: IdentifierSchema.optional(),
+      }),
+      presentation: z.enum(['focus', 'open', 'none']),
+    })
+    .optional(),
+});
+
 export const CoreChatMessageSendAgentSendSchema = z.strictObject({
   version: z.literal(1),
-  /** The display attribution (`ChatAgentSentInfo`); a cloud chat sender is refused. */
   agentSent: AgentSendJsonObjectSchema,
-  /** Main's acceptance evidence (`AgentSenderProvenance`). */
   provenance: z
     .object({
       version: z.literal(1),
@@ -106,21 +159,11 @@ export const CoreChatMessageSendAgentSendSchema = z.strictObject({
     kind: z.literal('agent-sender-context'),
     text: z.string().min(1).max(CORE_CHAT_AGENT_SEND_CONTEXT_MAX_LENGTH),
   }),
-  /** `ChatSendTurnOverride`, the per-turn settings a pipeline send was accepted with. */
   turnOverride: z
     .object({ version: z.literal(1) })
     .catchall(CanopyJsonValueSchema)
     .optional(),
-  /** `ChatSendAutomationDispatch`; a pipeline sender only. */
-  automationDispatch: z
-    .object({
-      version: z.literal(1),
-      automationName: z.string().min(1).max(512),
-      presentation: z.enum(['foreground', 'background']),
-    })
-    .catchall(CanopyJsonValueSchema)
-    .optional(),
-  /** `agentSendSetup`: held until the sender's code task finishes setup. */
+  automationDispatch: AgentSendAutomationDispatchSchema.optional(),
   setup: z
     .strictObject({
       version: z.literal(1),
@@ -129,7 +172,16 @@ export const CoreChatMessageSendAgentSendSchema = z.strictObject({
     .optional(),
 });
 
-/** What the core accepted an agent send as (`AgentSendAcceptanceFacts`). */
+export const CoreChatMessageSendAgentSenderOnlySchema = z.strictObject({
+  version: z.literal(1),
+  agentSent: externalAgentSenderSchema,
+});
+
+export const CoreChatMessageSendAgentSendFieldSchema = z.union([
+  CoreChatMessageSendAgentSendSchema,
+  CoreChatMessageSendAgentSenderOnlySchema,
+]);
+
 export const CoreChatAgentSendAcceptanceSchema = z.strictObject({
   acceptedInputId: IdentifierSchema,
   disposition: z.enum(['started', 'queued']),
@@ -137,35 +189,174 @@ export const CoreChatAgentSendAcceptanceSchema = z.strictObject({
   acceptedAt: z.iso.datetime({ offset: true }),
 });
 
+const AUTO_RESUME_REASONS = [
+  'app_shutdown',
+  'usage_limit',
+  'authentication',
+  'provider_sign_in',
+  'auth_recovery',
+] as const satisfies readonly AutoResumeReason[];
+
+const HOST_SEND_TEXT_MAX = 200_000;
+
+export const CORE_CHAT_HOST_SEND_HOOK_FEATURES = [
+  'builtin-gh-chat',
+  'hook-chat',
+  'rebase-conflict-chat',
+] as const;
+
+export const CORE_CHAT_HOST_SEND_FEATURES = [
+  'usage-resume',
+  'bot-resume',
+  'watcher-delivery',
+  'delegation',
+  'managed-delegation',
+  'split-agent',
+  'automation-run',
+  ...CORE_CHAT_HOST_SEND_HOOK_FEATURES,
+] as const;
+
+const HOOK_FEATURES: ReadonlySet<string> = new Set(
+  CORE_CHAT_HOST_SEND_HOOK_FEATURES,
+);
+
+export const CoreChatMessageSendBotModeOriginsSchema = z.union([
+  z.array(IdentifierSchema).max(BOT_MODE_ORIGINS_MAX),
+  z.literal(BOT_MODE_ORIGINS_FLOOR),
+]);
+
+export const CoreChatMessageSendHostSendSchema = z
+  .strictObject({
+    feature: z.enum(CORE_CHAT_HOST_SEND_FEATURES),
+    initiationSource: z.enum(['automation', 'hook']).optional(),
+    autoResume: z
+      .strictObject({
+        reason: z.enum(AUTO_RESUME_REASONS),
+        providerName: z.string().min(1).max(256).optional(),
+        resumesUserMessageId: IdentifierSchema.optional(),
+        resendsUserMessage: z.boolean(),
+      })
+      .optional(),
+    resumesInterruptedTurn: z.literal(true).optional(),
+    requiredAccountProxyConnectionId: IdentifierSchema.optional(),
+    expectedAccount: CoreChatExpectedAccountSchema.optional(),
+    hiddenContext: z
+      .strictObject({
+        kind: z.literal('canopy-watcher-event'),
+        text: z.string().min(1).max(HOST_SEND_TEXT_MAX),
+      })
+      .optional(),
+    watcherFired: z
+      .strictObject({
+        kind: z.string().min(1).max(256),
+        combinedWatchers: z
+          .array(
+            z.strictObject({
+              kind: z.string().min(1).max(256),
+              text: z.string().max(HOST_SEND_TEXT_MAX),
+            }),
+          )
+          .max(64)
+          .optional(),
+      })
+      .optional(),
+    internalRow: z
+      .strictObject({
+        kind: z.literal('delegation-request'),
+        delegationId: IdentifierSchema,
+        displayLine: z.string().min(1).max(512),
+      })
+      .optional(),
+    agentSent: managedDelegateSenderSchema.optional(),
+    managedDelegationDeliveryId: IdentifierSchema.optional(),
+    botModeOrigins: CoreChatMessageSendBotModeOriginsSchema.optional(),
+    automationRun: z
+      .strictObject({
+        scheduleId: IdentifierSchema,
+        automationName: z.string().min(1).max(512).optional(),
+        executionContext: z.string().min(1).max(512),
+      })
+      .optional(),
+    remoteInput: z.literal(true).optional(),
+  })
+  .refine(
+    (hostSend) =>
+      hostSend.remoteInput === undefined ||
+      (hostSend.feature === 'watcher-delivery' &&
+        isBotDecisionWatcher(hostSend.watcherFired)),
+    { message: "Only a decision's answer names another device's input." },
+  )
+  .refine(
+    (hostSend) =>
+      (hostSend.feature === 'automation-run') ===
+        (hostSend.automationRun !== undefined) &&
+      (hostSend.automationRun === undefined ||
+        (hostSend.initiationSource === 'automation' &&
+          hostSend.autoResume === undefined &&
+          hostSend.resumesInterruptedTurn === undefined &&
+          hostSend.watcherFired === undefined &&
+          hostSend.hiddenContext === undefined &&
+          hostSend.internalRow === undefined &&
+          hostSend.agentSent === undefined &&
+          hostSend.managedDelegationDeliveryId === undefined)),
+    { message: 'An automation run names its schedule and nothing else.' },
+  )
+  .refine(
+    (hostSend) =>
+      HOOK_FEATURES.has(hostSend.feature) ===
+      (hostSend.initiationSource === 'hook'),
+    { message: "Only a hook feature sends, and always sends, source 'hook'." },
+  )
+  .refine(
+    (hostSend) =>
+      hostSend.requiredAccountProxyConnectionId === undefined ||
+      (hostSend.feature === 'usage-resume' &&
+        hostSend.resumesInterruptedTurn === true),
+    { message: 'Only a usage resume stays on one account proxy connection.' },
+  )
+  .refine(
+    (hostSend) =>
+      hostSend.expectedAccount === undefined ||
+      (hostSend.feature === 'usage-resume' &&
+        hostSend.resumesInterruptedTurn === true),
+    { message: 'Only a usage resume names the account it has to run on.' },
+  );
+
+export {
+  CORE_CHAT_HOST_ATTACHMENTS_MAX_LENGTH,
+  CoreChatHostAttachmentPathSchema,
+  CoreChatHostAttachmentPromptContextSchema,
+  CoreChatHostFileReferenceSchema,
+  CoreChatMessageSendHostAttachmentsSchema,
+} from './host-attachments';
+
+const SAVE_ONLY_SEND_FIELDS: ReadonlySet<string> = new Set([
+  '_meta',
+  'scope',
+  'commandId',
+  'chatId',
+  'messageId',
+  'text',
+  'hostAttachments',
+  'saveOnly',
+  'writtenByPerson',
+]);
+
 export const CoreChatMessageSendParamsSchema = ChatCommandBaseSchema.extend({
   trackedPlanImplementation: TrackedPlanImplementationInputSchema.optional(),
   planReviewApproval: ChatPlanReviewApprovalSchema.optional(),
   messageId: IdentifierSchema,
   text: z.string(),
-  /** Attachments uploaded to this chat before the send; a host without uploads refuses them. */
   attachments: z
     .array(z.strictObject({ attachmentId: IdentifierSchema }))
     .min(1)
     .max(10)
     .optional(),
-  /**
-   * This message's model, as the core's catalog and `chat.set_model` name it;
-   * absent keeps the chat's (CAN-6092).
-   */
   model: IdentifierSchema.optional(),
-  /**
-   * This message's thinking and speed settings; absent keeps the chat's.
-   * Revision 4 also takes `thinkingLevel: null`, the reset to the default.
-   */
   modelConfig: CoreChatModelConfigSchema.extend({
     thinkingLevel: z.string().nullable().optional(),
   }).optional(),
-  /**
-   * Revision 4: a resend whose first answer was lost; the runtime answers the
-   * turn it accepted under this key, if any, before anything else.
-   */
   retryUncertain: z.literal(true).optional(),
-  /** The account's workspace files the message mentions; a host without them refuses. */
   fileReferences: z
     .array(
       z.strictObject({
@@ -176,48 +367,38 @@ export const CoreChatMessageSendParamsSchema = ChatCommandBaseSchema.extend({
     .min(1)
     .max(20)
     .optional(),
-  /**
-   * What the user chose for a send while a turn runs; absent means `queue`.
-   * Carried only: no core reads it yet (CAN-7349).
-   */
   sendWhileRunning: z.enum(SEND_WHILE_RUNNING_CHOICES).optional(),
-  /** The turn the user saw running when they chose to steer; unread for now. */
+  expectedTurnRunId: IdentifierSchema.optional(),
   steerTurnId: IdentifierSchema.optional(),
   origin: z
     .strictObject({
       kind: z.literal('terminalInitialPrompt'),
-      turnTimerMessageId: IdentifierSchema,
+      turnTimerMessageId: IdentifierSchema.optional(),
     })
     .optional(),
-  /**
-   * The account the send was pressed under, as `core.runtime.initialize`
-   * names it (`authentication.principal.userId`): revision 3, sent only when
-   * the runtime advertises it (CAN-6828).
-   */
   expectedPrincipalId: IdentifierSchema.optional(),
-  /**
-   * Row 34's send precondition (CAN-9909 8-C D2): the queue's admitted user
-   * message ids as the caller read them; a changed set refuses the send
-   * before any write. Only the desktop's own core-daemon reads it.
-   */
   admittedSince: CoreChatMessageSendAdmittedSinceSchema.optional(),
-  /**
-   * CAN-9199 L2-1': the launch settings stored on the send's attempt, so a
-   * queue drain (or a resume) launches it without another press. Only the
-   * desktop's own core-daemon reads it, from its proven peer, and a stored
-   * intent is admitted again at drain or resume (approval policy revision,
-   * root realpath), never trusted as stored.
-   */
   launchIntent: CoreChatTurnLaunchIntentSchema.optional(),
-  /** CAN-9909 SO-1: an agent send's facts. See {@link CoreChatMessageSendAgentSendSchema}. */
-  agentSend: CoreChatMessageSendAgentSendSchema.optional(),
-  /**
-   * CAN-9912 L6: hook-initiated workflow prompt (for example a PR status bar
-   * action); commits `userMessageSource: 'hook'` on the daemon chat host.
-   * Only on a standard send without `origin` or `agentSend`.
-   */
+  resendOf: CoreChatTurnLaunchReceiptSchema.optional(),
+  mainHosted: z.literal(true).optional(),
+  mainClaims: z.literal(true).optional(),
+  saveOnly: z.literal(true).optional(),
+  pairedSender: PairedSenderSchema.optional(),
+  stagePrompt: z.literal(true).optional(),
+  remoteBridge: VoiceBridgeIdentitySchema.optional(),
+  pairedFullWindow: z.literal(true).optional(),
+  agentSend: CoreChatMessageSendAgentSendFieldSchema.optional(),
+  mayQueueAgentSend: z.literal(true).optional(),
+  writtenByPerson: z.literal(true).optional(),
   initiationSource: z.literal('hook').optional(),
-  /** Revision 2, 3 or 4, sent only when the runtime advertises it. */
+  hostSend: CoreChatMessageSendHostSendSchema.optional(),
+  botModeOrigins: CoreChatMessageSendBotModeOriginsSchema.optional(),
+  hostAttachments: CoreChatMessageSendHostAttachmentsSchema.optional(),
+  pendingSystemInstructionIds: z
+    .array(IdentifierSchema)
+    .min(1)
+    .max(100)
+    .optional(),
   revision: z
     .union([
       z.literal(CORE_CHAT_MESSAGE_SEND_SCHEMA_REVISION),
@@ -226,6 +407,19 @@ export const CoreChatMessageSendParamsSchema = ChatCommandBaseSchema.extend({
     ])
     .optional(),
 })
+  .refine(
+    (params) =>
+      params.expectedTurnRunId === undefined ||
+      (params.sendWhileRunning !== undefined &&
+        !params.origin &&
+        !params.agentSend &&
+        !params.hostSend &&
+        !params.planReviewApproval &&
+        !params.trackedPlanImplementation &&
+        !params.stagePrompt &&
+        !params.remoteBridge),
+    { message: 'A run precondition requires a local follow-up.' },
+  )
   .refine(
     (params) =>
       params.expectedPrincipalId === undefined ||
@@ -243,7 +437,8 @@ export const CoreChatMessageSendParamsSchema = ChatCommandBaseSchema.extend({
     (params) =>
       !params.agentSend ||
       (params.origin === undefined &&
-        params.agentSend.provenance.acceptedInputId === params.messageId),
+        (!('provenance' in params.agentSend) ||
+          params.agentSend.provenance.acceptedInputId === params.messageId)),
     {
       message:
         'An agent send is a standard send of the message its provenance accepted.',
@@ -251,11 +446,130 @@ export const CoreChatMessageSendParamsSchema = ChatCommandBaseSchema.extend({
   )
   .refine(
     (params) =>
-      params.initiationSource === undefined ||
-      (params.origin === undefined && params.agentSend === undefined),
+      params.initiationSource === undefined || params.agentSend === undefined,
     {
       message:
         'A hook initiation applies only to a standard user-triggered send.',
+    },
+  )
+  .refine(
+    (params) =>
+      !params.origin ||
+      (params.origin.turnTimerMessageId === undefined) ===
+        (params.initiationSource === 'hook'),
+    {
+      message:
+        "A terminal prompt names its turn timer, except a hook's, which opens none.",
+    },
+  )
+  .refine(
+    (params) =>
+      params.hostSend === undefined ||
+      (params.origin === undefined &&
+        params.agentSend === undefined &&
+        params.initiationSource === undefined),
+    {
+      message:
+        "A host send is a standard send of main's own, apart from hook and agent sends.",
+    },
+  )
+  .refine(
+    (params) =>
+      (params.hostSend?.requiredAccountProxyConnectionId === undefined &&
+        params.hostSend?.expectedAccount === undefined) ||
+      (params.mainHosted === undefined && params.mainClaims === undefined),
+    {
+      message:
+        'A resume that stays on one connection or account runs on the core.',
+    },
+  )
+  .refine(
+    (params) =>
+      params.botModeOrigins === undefined ||
+      ((params.stagePrompt === true ||
+        params.mainHosted === true ||
+        params.launchIntent !== undefined) &&
+        params.hostSend === undefined &&
+        params.resendOf === undefined),
+    {
+      message:
+        "A send's Bots come only with a staged prompt, a turn the core starts or a follow-up Electron main runs.",
+    },
+  )
+  .refine(
+    (params) =>
+      params.pairedFullWindow === undefined ||
+      (params.remoteBridge !== undefined &&
+        params.trackedPlanImplementation !== undefined &&
+        params.planReviewApproval === undefined &&
+        params.sendWhileRunning === undefined),
+    {
+      message:
+        "A full paired window is named only with the plan its device's message starts.",
+    },
+  )
+  .refine(
+    (params) =>
+      params.pairedSender === undefined ||
+      (params.mainHosted === true &&
+        params.remoteBridge === undefined &&
+        params.planReviewApproval === undefined &&
+        params.trackedPlanImplementation === undefined),
+    {
+      message:
+        'A paired sender comes only with a follow-up Electron main runs.',
+    },
+  )
+  .refine(
+    (params) =>
+      params.mainHosted === undefined ||
+      (params.origin === undefined &&
+        params.stagePrompt === undefined &&
+        params.resendOf === undefined &&
+        (params.remoteBridge === undefined ||
+          params.sendWhileRunning !== undefined)),
+    {
+      message:
+        'Only an ordinary or paired follow-up can wait for Electron main.',
+    },
+  )
+  .refine(
+    (params) =>
+      params.mainClaims === undefined ||
+      (params.hostSend !== undefined &&
+        params.mainHosted === undefined &&
+        params.stagePrompt === undefined &&
+        params.remoteBridge === undefined),
+    { message: "Only main's own send can be one that main claims at once." },
+  )
+  .refine(
+    (params) =>
+      params.saveOnly === undefined ||
+      Object.entries(params).every(
+        ([field, value]) =>
+          value === undefined || SAVE_ONLY_SEND_FIELDS.has(field),
+      ),
+    {
+      message: 'A message that is only saved names its text and files alone.',
+    },
+  )
+  .refine(
+    (params) =>
+      params.resendOf === undefined ||
+      (params.expectedTurnRunId === undefined &&
+        params.planReviewApproval === undefined &&
+        params.trackedPlanImplementation === undefined &&
+        params.origin === undefined &&
+        params.agentSend === undefined &&
+        params.hostSend === undefined &&
+        params.stagePrompt === undefined &&
+        params.remoteBridge === undefined &&
+        params.steerTurnId === undefined &&
+        params.sendWhileRunning !== 'steer' &&
+        params.admittedSince === undefined),
+    {
+      message:
+        'A resend sends an existing message again, as a plain standard send.',
     },
   )
   .refine(
@@ -281,98 +595,55 @@ export const CoreChatMessageSendParamsSchema = ChatCommandBaseSchema.extend({
     },
   );
 
-/**
- * `core.chat.message.send`'s receipt. Revision 2 adds what the web core's
- * send accepted the turn with, as `POST /cloud/chats/:id/conversation/turns`
- * answers it (CAN-6092): each field is optional, and the desktop core never
- * sets them.
- */
 export const CoreChatMessageSendResultSchema =
   CoreChatCommandReceiptSchema.extend({
-    /** The Core session that accepted the turn; another after a worktree rebuild. */
     sessionId: IdentifierSchema.optional(),
-    /** The model definition the turn runs on; null on the chat's default. */
     modelDefinitionId: IdentifierSchema.nullable().optional(),
-    modelSelectionMode: z.enum(['auto', 'manual']).optional(),
-    /** The model Auto picked for this turn, for its attribution chip. */
-    autoRouting: z
-      .strictObject({
-        autoRoutedModel: IdentifierSchema,
-        autoRoutedModelLabel: z.string().optional(),
-      })
-      .optional(),
-    /** Why routing ran the turn on another model than asked. */
-    modelRoutingNotice: z.string().optional(),
-    /** The capability state the turn was accepted with. */
     capabilities: CoreChatCapabilityStateSchema.optional(),
-    /** Set with `applied` when the send was admitted but its dispatch failed, so no turn runs; `reason` says why (CAN-7735). */
     turnDispatch: z.literal('failed').optional(),
-    /**
-     * The single-use launch receipt a daemon-served standard send minted with
-     * its prompt (CAN-9909 8-C D2), for `core.chat.turn.launch`. The web core
-     * never sets it.
-     */
     launchReceipt: CoreChatTurnLaunchReceiptSchema.optional(),
-    /** CAN-9909 SO-1: an agent send's acceptance, durable with its receipt. */
+    queued: z.boolean().optional(),
     agentSendAcceptance: CoreChatAgentSendAcceptanceSchema.optional(),
   });
 
-/** A queued entry's revision as the caller last read it (CAN-4112). */
 const EntryRevisionSchema = z
   .number()
   .int()
   .min(1)
   .max(Number.MAX_SAFE_INTEGER);
 
+export const CoreChatQueueRemoteActorSchema = z.strictObject({
+  bridge: VoiceBridgeIdentitySchema,
+  holdOwner: IdentifierSchema.optional(),
+  senderLabel: z.string().min(1).max(64).optional(),
+  legacyCodexEffort: z.literal(true).optional(),
+  sessionEnded: z.literal(true).optional(),
+});
+export type CoreChatQueueRemoteActor = z.output<
+  typeof CoreChatQueueRemoteActorSchema
+>;
+
 export const CoreChatQueueEntryCancelParamsSchema =
   ChatCommandBaseSchema.extend({
     entryId: IdentifierSchema,
     entryRevision: EntryRevisionSchema.optional(),
+    remoteActor: CoreChatQueueRemoteActorSchema.optional(),
   });
 
-/** One host path a desktop queued entry names (Windows long paths fit). */
-const HostAttachmentPathSchema = z.string().min(1).max(32_768);
-const HostAttachmentListMax = 1_000;
-
-/**
- * A queued edit's host attachments (CAN-9199 S29a), as this computer's own
- * window captured them: `replace` sets the entry's file references,
- * attachment paths and prompt contexts to exactly these, and `clear` removes
- * them all. Absent keeps the entry's attachments. Only the desktop's trusted
- * binding to its own core-daemon sends it; any other core refuses it as
- * `capability_unavailable` rather than dropping it.
- */
 export const CoreChatQueueEntryEditAttachmentsSchema = z.discriminatedUnion(
   'mode',
   [
-    z.strictObject({
-      mode: z.literal('replace'),
-      fileReferences: z
-        .array(
-          z.strictObject({
-            displayPath: HostAttachmentPathSchema,
-            absolutePath: HostAttachmentPathSchema,
-            repoName: z.string().min(1).max(32_768).optional(),
-            kind: z.string().min(1).max(32_768).optional(),
-            textStart: z.number().int().nonnegative().optional(),
-          }),
-        )
-        .max(HostAttachmentListMax)
-        .optional(),
-      attachmentPaths: z
-        .array(HostAttachmentPathSchema)
-        .max(HostAttachmentListMax)
-        .optional(),
-      attachmentPromptContexts: z
-        .array(
-          z.strictObject({
-            attachmentPath: HostAttachmentPathSchema,
-            promptKind: z.enum(['in-app-browser-resource', 'linear-ticket']),
-          }),
-        )
-        .max(HostAttachmentListMax)
-        .optional(),
-    }),
+    z
+      .strictObject({ mode: z.literal('replace'), ...hostAttachmentFields })
+      .refine(
+        ({ fileReferences, attachmentPaths, attachmentPromptContexts }) =>
+          JSON.stringify({
+            fileReferences,
+            attachmentPaths,
+            attachmentPromptContexts,
+          }).length <= CORE_CHAT_HOST_ATTACHMENTS_MAX_LENGTH,
+        { message: 'Host attachments are too long.' },
+      ),
     z.strictObject({ mode: z.literal('clear') }),
   ],
 );
@@ -381,15 +652,15 @@ export const CoreChatQueueEntryUpdateParamsSchema =
   ChatCommandBaseSchema.extend({
     entryId: IdentifierSchema,
     entryRevision: EntryRevisionSchema.optional(),
+    remoteActor: CoreChatQueueRemoteActorSchema.optional(),
     mutation: z.discriminatedUnion('kind', [
       z.strictObject({
         kind: z.literal('edit'),
         text: z.string(),
         inputMode: z.enum(['typed', 'voice']).optional(),
-        /** The caller's hold on the entry, released with the edit (CAN-6106); a core without cloud holds refuses it. */
         acquisitionId: IdentifierSchema.optional(),
-        /** The edit's host attachments; absent keeps the entry's. See {@link CoreChatQueueEntryEditAttachmentsSchema}. */
         attachments: CoreChatQueueEntryEditAttachmentsSchema.optional(),
+        billing: CoreChatTurnComposerBillingSchema.optional(),
       }),
       z.strictObject({ kind: z.literal('steer') }),
       z.strictObject({
@@ -398,30 +669,21 @@ export const CoreChatQueueEntryUpdateParamsSchema =
       }),
       z.strictObject({
         kind: z.literal('lock'),
-        /** true holds the entry for editing; false releases it. */
         locked: z.boolean(),
-        /** The holder's acquisition; an unlock names the acquisition it releases. */
         acquisitionId: IdentifierSchema.optional(),
       }),
     ]),
   });
 
-/**
- * Revision 2 of `core.chat.queue.entry.force` (CAN-6924): Send now may stop
- * the running turn first (`interruptTurnId`, its exact run source key, which
- * the runtime checks atomically with the promotion), and may run a turn the
- * runtime holds for background work on the settings that work started with
- * (`settings: 'kept'`). Sent only when the runtime advertises it.
- */
 export const CORE_CHAT_QUEUE_ENTRY_FORCE_SEND_NOW_REVISION = 2;
 
 export const CoreChatQueueEntryForceParamsSchema = ChatCommandBaseSchema.extend(
   {
     entryId: IdentifierSchema,
     entryRevision: EntryRevisionSchema.optional(),
-    /** Revision 2: the running turn to stop first, by its run source key. */
+    remoteActor: CoreChatQueueRemoteActorSchema.optional(),
+    releaseHold: z.literal(true).optional(),
     interruptTurnId: z.string().trim().min(1).max(256).optional(),
-    /** Revision 2: run on the settings held background work started with. */
     settings: z.literal('kept').optional(),
     revision: z
       .literal(CORE_CHAT_QUEUE_ENTRY_FORCE_SEND_NOW_REVISION)
@@ -438,16 +700,7 @@ export const CoreChatTurnCancelParamsSchema = z
   .strictObject({
     chatId: IdentifierSchema,
     turnId: IdentifierSchema.optional(),
-    /**
-     * Stop (keep the text for Edit) or Dismiss a worktree's first message
-     * before it went in, instead of one turn (CAN-6106); a core that holds no
-     * first messages refuses it.
-     */
     firstMessage: z.enum(['stop', 'dismiss']).optional(),
-    /**
-     * CAN-9909 8-C D4-Stop: the exact Stop of one daemon launch attempt, by
-     * its receipt and run; only the proven desktop peer sends it.
-     */
     attempt: CoreChatTurnCancelAttemptSchema.optional(),
     reason: z.enum(['user', 'superseded', 'shutdown', 'policy', 'timeout']),
     _meta: CanopyQueryRequestMetadataSchema.optional(),
@@ -500,35 +753,57 @@ export const CoreChatTurnCancelErrorSchema = CanopyErrorPayloadSchema.extend({
   ]),
 });
 
-/**
- * `core.chat.send.supersede` (CAN-6856): stops a send the client gave up on
- * from applying, so sending its text again never runs it twice.
- */
 export const CoreChatSendSupersedeParamsSchema = z.strictObject({
   scope: ChatCommandScopeSchema,
   chatId: IdentifierSchema,
-  /** The `core.chat.message.send` commandId to supersede. */
   commandId: IdentifierSchema,
+  endUnstarted: z
+    .strictObject({
+      messageId: IdentifierSchema,
+      reportOutcome: z.literal(true).optional(),
+    })
+    .optional(),
   _meta: CanopyQueryRequestMetadataSchema.optional(),
 });
+
+export const CORE_CHAT_SEND_SUPERSEDE_END_UNSTARTED_REVISION = 2;
+
+export const CORE_CHAT_SEND_SUPERSEDE_OUTCOME_REVISION = 3;
+
+export const CoreChatUnchangedSendOutcomeSchema = z.enum([
+  'started',
+  'not_started',
+  'unknown',
+]);
+
+export type CoreChatUnchangedSendOutcome = z.output<
+  typeof CoreChatUnchangedSendOutcomeSchema
+>;
 
 export const CoreChatSendSupersedeResultSchema = z.discriminatedUnion(
   'outcome',
   [
-    /** No session accepted the send, and none will. */
     z.strictObject({
       outcome: z.literal('superseded'),
       commandId: IdentifierSchema,
     }),
-    /** The send was accepted before the supersede: it stands. */
     z.strictObject({
       outcome: z.literal('applied'),
       commandId: IdentifierSchema,
       entityId: IdentifierSchema,
       messageId: IdentifierSchema,
+      unstarted: z.enum(['ended', 'unchanged']).optional(),
+      unchangedOutcome: CoreChatUnchangedSendOutcomeSchema.optional(),
     }),
   ],
 );
+
+export type CoreChatSendSupersedeParams = z.output<
+  typeof CoreChatSendSupersedeParamsSchema
+>;
+export type CoreChatSendSupersedeResult = z.output<
+  typeof CoreChatSendSupersedeResultSchema
+>;
 
 export const CoreChatSendSupersedeErrorSchema = CanopyErrorPayloadSchema.extend(
   {
@@ -579,9 +854,6 @@ export const CORE_CHAT_MESSAGE_INSTRUCTION_DEFINITIONS =
         'core.chat.message.notFound',
         'core.chat.message.accountChanged',
         CORE_CHAT_MESSAGE_ADMITTED_SINCE_CHANGED,
-        // CAN-9199 S27a: the daemon chat host refused before admitting the
-        // send, since its scope's storage did not resolve while a deletion
-        // fence was held (kind unavailable, retry never).
         'core.chat.scope.storageUnresolved',
       ]),
     }),
@@ -598,9 +870,6 @@ export const CORE_CHAT_MESSAGE_INSTRUCTION_DEFINITIONS =
         'core.chat.scopeReadOnly',
         'core.chat.entryNotQueued',
         'core.chat.revisionConflict',
-        // CAN-9199 S27a: the daemon chat host refused before admitting the
-        // command, since its scope's storage did not resolve while a deletion
-        // fence was held (kind unavailable, retry never).
         'core.chat.scope.storageUnresolved',
       ]),
     }),
@@ -630,16 +899,21 @@ export const CORE_CHAT_MESSAGE_INSTRUCTION_DEFINITIONS =
       requiredGrants: ['core.chat.write'],
       params: CoreChatTurnCancelParamsSchema,
       result: CoreChatTurnCancelResultSchema.extend({
-        /**
-         * A first-message cancel's outcome: whether the message was taken
-         * back, and Stop's text for Edit, uncapped as the message is
-         * (CAN-6106).
-         */
         firstMessage: z
           .strictObject({ withdrawn: z.boolean(), text: z.string().optional() })
           .optional(),
-        /** CAN-9909 8-C D4-Stop: what an `attempt` Stop did. */
         attemptStop: z.enum(CORE_CHAT_TURN_ATTEMPT_STOP_OUTCOMES).optional(),
+        resumableTurn: z
+          .strictObject({ userMessageId: IdentifierSchema })
+          .optional(),
+        reachedAttempt: z
+          .strictObject({
+            attemptRef: IdentifierSchema,
+            admissionGeneration: z.number().int().positive(),
+            turnRunId: IdentifierSchema,
+            resumeOpen: z.boolean(),
+          })
+          .optional(),
       }),
       error: CoreChatTurnCancelErrorSchema,
     }),
@@ -662,10 +936,6 @@ export const CORE_CHAT_MESSAGE_INSTRUCTION_DEFINITIONS =
     }),
   });
 
-/**
- * Served by the web core only (CAN-6856), so kept out of the composed
- * registry: the desktop core answers `capability_unavailable`.
- */
 export const CORE_CHAT_SEND_SUPERSEDE_INSTRUCTION_DEFINITIONS =
   defineCanopyInstructionRegistry('core', {
     'core.chat.send.supersede': defineCanopyInstruction({

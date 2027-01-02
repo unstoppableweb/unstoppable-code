@@ -1,7 +1,3 @@
-// Controlled React wrappers around the imperative panels engine
-// (packages/ui-shared/src/panels/). Display-only: props + intent callbacks,
-// no stores, no window.api, no Electron, no data fetching. The owning app
-// feeds these components state and persists committed sizes.
 export { Sash } from './Sash';
 export type { SashDragEvent, SashOrientation, SashProps } from './Sash';
 export { SplitView } from './SplitView';
@@ -33,6 +29,7 @@ export {
   usePanelTabPosition,
   usePanelTabStyle,
 } from './PanelTabBar';
+export type { PanelTabAction } from './PanelTabActionButton';
 export type {
   PanelTabBarAddTab,
   PanelTabBarProps,

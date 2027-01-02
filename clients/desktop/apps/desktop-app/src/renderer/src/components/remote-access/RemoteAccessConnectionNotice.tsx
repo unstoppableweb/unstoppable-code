@@ -1,5 +1,6 @@
 import { useState, type JSX } from 'react';
 import { useShallow } from 'zustand/shallow';
+import { POSTHOG_REPLAY_MASK_CLASS } from '@canopy/desktop-instrumentation/posthog-replay-privacy';
 import { Notice, NoticeButton } from '@canopy/ui-shared/components';
 import { MacbookIcon } from '@canopy/ui-shared/icons/AppIcons';
 import { toAppError } from '@canopy/protocol/app-errors';
@@ -11,15 +12,6 @@ import {
   actionFailureText,
 } from './ComputerUpdateNotices';
 
-/**
- * Connection state inside a window that shows another computer. While the
- * connection is down it says so: it retries on its own and the window
- * reloads once it is back. When the other computer ended the session nothing
- * retries, so it gives the reason and a way to reconnect. Mounted beside App
- * (`MainWindowApp`) in its own top layer, so it also shows over App's startup
- * screens; it renders nothing in this computer's own windows or while
- * connected.
- */
 export function RemoteAccessConnectionNotice(): JSX.Element | null {
   const { remote, host, openMachine, updateHost } = useRemoteControlStore(
     useShallow((store) => {
@@ -41,6 +33,7 @@ export function RemoteAccessConnectionNotice(): JSX.Element | null {
 
   if (!remote || !host) return null;
   const name = host.name;
+  const maskedName = <span className={POSTHOG_REPLAY_MASK_CLASS}>{name}</span>;
   let notice: JSX.Element | null = null;
 
   if (host.update) {
@@ -85,7 +78,7 @@ export function RemoteAccessConnectionNotice(): JSX.Element | null {
       <Notice
         intent="attention"
         icon={<MacbookIcon size={16} aria-hidden="true" />}
-        title={`Disconnected from ${name}`}
+        title={<>Disconnected from {maskedName}</>}
         detail={error ?? undefined}
         className="pointer-events-auto"
         data-testid="remote-access-connection-notice"
@@ -109,7 +102,7 @@ export function RemoteAccessConnectionNotice(): JSX.Element | null {
       <Notice
         intent="neutral"
         icon={<MacbookIcon size={16} aria-hidden="true" />}
-        title={`Connecting to ${name}…`}
+        title={<>Connecting to {maskedName}…</>}
         className="pointer-events-auto"
         data-testid="remote-access-connection-notice"
         data-state="reconnecting"
@@ -122,7 +115,7 @@ export function RemoteAccessConnectionNotice(): JSX.Element | null {
       <Notice
         intent="attention"
         icon={<MacbookIcon size={16} aria-hidden="true" />}
-        title={`Can't reach ${name}`}
+        title={<>Can't reach {maskedName}</>}
         className="pointer-events-auto"
         data-testid="remote-access-connection-notice"
         data-state="reconnecting"
@@ -134,7 +127,6 @@ export function RemoteAccessConnectionNotice(): JSX.Element | null {
   }
 
   if (!notice) return null;
-  // Below the title bar, above App's startup screens (`z-modal`).
   return (
     <div className="pointer-events-none fixed inset-x-0 top-12 z-toast flex justify-center px-4">
       <div className="electron-no-drag w-full max-w-xl">{notice}</div>
